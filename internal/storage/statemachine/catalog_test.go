@@ -327,3 +327,62 @@ func TestDataShardEntryCatalogVersionPropagationAndRecovery(t *testing.T) {
 		t.Errorf("replayed digest %s != checkpoint+replay digest %s", d1, d2)
 	}
 }
+
+func TestViewsCatalogVersionIsPublishedBeforeWaitCloses(t *testing.T) {
+	fsys := vfs.NewMem()
+	m := openMachine(t, fsys, smallSegments)
+	if got := m.Views().CatalogVersion(); got != 0 {
+		t.Fatalf("initial Views().CatalogVersion() = %d, want 0", got)
+	}
+
+	steps := []struct {
+		e    logentry.Entry
+		want logentry.LSN
+	}{
+		{logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{put(rowKey, "1")}}, 0},
+		{logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{put(descriptorKey, "2")}}, 2},
+		{logentry.Entry{LeaderTime: t0.Add(2 * time.Second), Mutations: []logentry.Mutation{put(rowKey, "3")}}, 2},
+		{logentry.Entry{LeaderTime: t0.Add(3 * time.Second), CatalogVersion: 9, Mutations: []logentry.Mutation{put(nameKey, "9")}}, 9},
+		{logentry.Entry{LeaderTime: t0.Add(4 * time.Second), Mutations: []logentry.Mutation{put(rowKey, "5")}}, 9},
+	}
+	encoded := make([][]byte, len(steps))
+	for i, s := range steps {
+		encoded[i] = mustEncode(t, s.e)
+	}
+
+	ready := make(chan struct{})
+	if err := testworkers.Each(2, func(id int) error {
+		for i, s := range steps {
+			lsn := logentry.LSN(i + 1)
+			if id == 0 {
+				w := m.Views().Wait(lsn)
+				ready <- struct{}{}
+				<-w
+				if got := m.Views().CatalogVersion(); got != s.want {
+					return fmt.Errorf("at LSN %d immediately after Wait closes, Views().CatalogVersion() = %d, want %d", lsn, got, s.want)
+				}
+			} else {
+				<-ready
+				if err := m.Apply(lsn, encoded[i]); err != nil {
+					return fmt.Errorf("Apply(%d): %w", lsn, err)
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened := openMachine(t, fsys, smallSegments)
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("close reopened: %v", err)
+		}
+	}()
+	if got, want := reopened.Views().CatalogVersion(), reopened.CatalogVersion(); got != want || got != 9 {
+		t.Fatalf("reopened Views().CatalogVersion() = %d, Machine.CatalogVersion() = %d, want 9", got, want)
+	}
+}

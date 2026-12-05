@@ -35,8 +35,12 @@ type Request struct {
 	Catalog logentry.LSN
 	// ChangesCatalog is true when the mutations change the catalog. The LSN
 	// of the entry is then the catalog version that the later requests
-	// must be built with.
+	// must be built with, unless CatalogVersion is set.
 	ChangesCatalog bool
+	// CatalogVersion, when non-zero, is written to Entry.CatalogVersion and
+	// used as the catalog version checked against subsequent requests when
+	// ChangesCatalog is true.
+	CatalogVersion logentry.LSN
 }
 
 // NoWrite reports whether the outcome of r is no write: r has no mutation

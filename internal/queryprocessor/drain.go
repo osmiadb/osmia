@@ -47,11 +47,73 @@ func (p *Processor) end(kind string) {
 	}
 }
 
+// BeginSlot acquires one in-flight transaction or query slot on p without
+// changing osmia_queries_active, for top-level MultiView queries that borrow
+// slots on target shards.
+func (p *Processor) BeginSlot() (func(), error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.draining {
+		return nil, dberr.New(reasons.LeaderUnavailable, "the server is stopping, and starts no new transaction or query")
+	}
+	if p.active >= maxInProgress {
+		return nil, dberr.New(reasons.ServerBusy, fmt.Sprintf("the server did not run the request, because %d transactions and queries are in progress, at the limit of %d", p.active, maxInProgress),
+			dberr.Field(reasons.MetadataLimit, "transactions_in_progress"))
+	}
+	p.active++
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.active--
+		if p.active == 0 && p.idle != nil {
+			close(p.idle)
+			p.idle = nil
+		}
+	}, nil
+}
+
+func (p *Processor) allShardProcessors() []*Processor {
+	if !p.multiShard {
+		return []*Processor{p}
+	}
+	seen := map[*Processor]bool{p: true}
+	out := []*Processor{p}
+	add := func(sh Shard) {
+		if sp, ok := sh.(ShardProcessor); ok {
+			if sub := sp.Processor(); sub != nil && !seen[sub] {
+				seen[sub] = true
+				out = append(out, sub)
+			}
+		}
+	}
+	add(p.router.Meta())
+	add(p.router.Global())
+	for _, sh := range p.router.DataShards() {
+		add(sh)
+	}
+	return out
+}
+
 // Drain makes the Query Processor refuse each new transaction and query with
 // LEADER_UNAVAILABLE. Then it waits until the transactions and the queries
 // in progress end, and returns nil. It returns an error when ctx ends first.
 // After Drain returned nil, no transaction and no query reads the state.
 func (p *Processor) Drain(ctx context.Context) error {
+	procs := p.allShardProcessors()
+	for _, sp := range procs {
+		sp.mu.Lock()
+		sp.draining = true
+		sp.mu.Unlock()
+	}
+	for _, sp := range procs {
+		if err := sp.drainSelf(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Processor) drainSelf(ctx context.Context) error {
 	p.mu.Lock()
 	p.draining = true
 	if p.active == 0 {
@@ -84,4 +146,10 @@ func (p *Processor) Drain(ctx context.Context) error {
 // Each context is the one that the caller gave to ExecuteTx. The server
 // calls StopWaiting when the limit of the wait after SIGTERM passes, and
 // answers these commits before it closes their connections.
-func (p *Processor) StopWaiting() []context.Context { return p.adj.StopWaiting() }
+func (p *Processor) StopWaiting() []context.Context {
+	var all []context.Context
+	for _, sp := range p.allShardProcessors() {
+		all = append(all, sp.adj.StopWaiting()...)
+	}
+	return all
+}

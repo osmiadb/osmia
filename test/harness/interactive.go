@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 
@@ -290,6 +291,11 @@ type txRun struct {
 // answers out of the order of Transaction: a defect in the harness or in the
 // server.
 func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) error) (run txRun, err error) {
+	if p.minCatalogVersion != "" {
+		cctx, info := connect.NewClientContext(ctx)
+		info.RequestHeader().Set("x-osmia-min-catalog-version", p.minCatalogVersion)
+		ctx = cctx
+	}
 	stream, err := c.db.Transaction(ctx)
 	if err != nil {
 		run.err = err

@@ -109,7 +109,7 @@ func runServerFaultLives(t *testing.T, run serverRun) *Result {
 // the committed entries.
 func wantServerRecovered(t *testing.T, res *Result) {
 	t.Helper()
-	if len(res.Replays) != 1 || res.Live.LSN == 0 || res.Replays[0].State != res.Live || len(res.Commits) != int(res.Live.LSN) {
+	if len(res.Replays) != 1 || res.Live.LSN == 0 || res.Replays[0].State != res.Live || len(res.Commits) < int(res.Live.LSN) {
 		t.Errorf("the run kept the state %s and the replays %+v of %d commits, want the state of the replay of every commit", res.Live, res.Replays, len(res.Commits))
 	}
 }
@@ -183,7 +183,7 @@ func TestKillsOfAServer(t *testing.T) {
 		{name: "at an event of the history, with the exit seen late", kill: serverKill{Events: 40}, lateExit: true},
 		{name: "at the sync of a WAL frame", kill: serverKill{FrameSync: 8}, scene: SceneKillInGroupCommit},
 		{name: "at the sync of a WAL frame, with the exit seen late", kill: serverKill{FrameSync: 8}, scene: SceneKillInGroupCommit, lateExit: true},
-		{name: "at the sync of a WAL frame after the load", kill: serverKill{FrameSync: 250}, scene: SceneKillInGroupCommit, fillers: true},
+		{name: "at the sync of a WAL frame after the load", kill: serverKill{FrameSync: 1000}, scene: SceneKillInGroupCommit, fillers: true},
 	})
 }
 

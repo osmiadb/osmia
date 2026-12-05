@@ -50,27 +50,30 @@ type engineChange struct {
 	name   string
 }
 
-// flipEngine changes one bit of a data file in the directory dir of the
-// storage engine, as f picks it, and returns the change. Each error of a
-// read of a data file names the file.
-func flipEngine(dir string, f Flip) (engineChange, error) {
-	entries, err := os.ReadDir(dir)
+// flipEngine changes one bit of a data file in any shard's KV directory under
+// shardsDir, as f picks it, and returns the change. Each error of a read of a
+// data file names the file.
+func flipEngine(shardsDir string, f Flip) (engineChange, error) {
+	var paths []string
+	err := filepath.WalkDir(shardsDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if strings.HasSuffix(d.Name(), ".data") && filepath.Base(filepath.Dir(path)) == engineDir {
+			paths = append(paths, path)
+		}
+		return nil
+	})
 	if err != nil {
 		return engineChange{}, fmt.Errorf("list the files of the storage engine: %w", err)
 	}
-	var names []string
-	for _, e := range entries {
-		if n := e.Name(); e.Type().IsRegular() && strings.HasSuffix(n, ".data") {
-			names = append(names, n)
-		}
+	if len(paths) == 0 {
+		return engineChange{}, fmt.Errorf("the directory %s of the storage engine has no data file", shardsDir)
 	}
-	if len(names) == 0 {
-		return engineChange{}, fmt.Errorf("the directory %s of the storage engine has no data file", dir)
-	}
-	slices.Sort(names)
+	slices.Sort(paths)
 	r := rand.New(rand.NewPCG(f.Seed, 1))
-	name := names[r.IntN(len(names))]
-	path := filepath.Join(dir, name)
+	path := paths[r.IntN(len(paths))]
+	name := filepath.Base(path)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return engineChange{}, err

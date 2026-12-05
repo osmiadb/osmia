@@ -36,18 +36,44 @@ func (p *Processor) Query(ctx context.Context, tn tenant.ID, sql string, params 
 	if err != nil {
 		return err
 	}
+	req := newRequest(ctx, tn)
+	if p.multiShard {
+		if id, ok := tn.Get(); ok {
+			target, err := p.router.ShardForTenant(id)
+			if err != nil {
+				return err
+			}
+			if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
+				return sp.Processor().queryLocal(ctx, req, parsed, params, target.ID(), out)
+			}
+			if err := p.begin(kindQuery); err != nil {
+				return err
+			}
+			defer p.end(kindQuery)
+			return p.querySingleTenant(ctx, req, parsed, params, tn, out)
+		}
+		if err := p.begin(kindQuery); err != nil {
+			return err
+		}
+		defer p.end(kindQuery)
+		return p.queryMulti(ctx, req, parsed, params, out)
+	}
 	if err := p.begin(kindQuery); err != nil {
 		return err
 	}
 	defer p.end(kindQuery)
-	req := newRequest(ctx, tn)
-	if p.multiShard {
-		if tn == (tenant.ID{}) {
-			return p.queryMulti(ctx, req, parsed, params, out)
-		}
-		return p.querySingleTenant(ctx, req, parsed, params, tn, out)
-	}
 	if err := p.catchUpCatalog(ctx, shardmap.GlobalID); err != nil {
+		return err
+	}
+	return p.query(ctx, req, parsed, params, out)
+}
+
+func (p *Processor) queryLocal(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params []types.Value, targetShard string, out exec.Rows) error {
+	if err := p.begin(kindQuery); err != nil {
+		return err
+	}
+	defer p.end(kindQuery)
+	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return err
 	}
 	return p.query(ctx, req, parsed, params, out)

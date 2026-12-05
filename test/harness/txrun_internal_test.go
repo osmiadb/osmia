@@ -6,6 +6,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/node"
 )
 
 // The state of the run after a stop is the checkpoint of the stop with the
@@ -25,12 +27,13 @@ func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
 	if vs := CheckStop(stop); len(vs) > 0 {
 		t.Fatalf("the server stopped by itself: %v", vs)
 	}
-	rb, err := readCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	last := rb.commits[len(rb.commits)-1]
-	checkpoint, err := openMachine(vfs.OS{}, filepath.Join(dataDir, serverStateDir), nil)
+	sb := mr.byShard[shardmap.GlobalID]
+	last := sb.commits[len(sb.commits)-1]
+	checkpoint, err := openMachine(vfs.OS{}, node.ShardDir(dataDir, shardmap.GlobalID), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,14 +54,12 @@ func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := openStop(dataDir, append(rb.commits, Commit{LSN: last.LSN + 1, Data: tail}))
+	sb.commits = append(sb.commits, Commit{LSN: last.LSN + 1, Data: tail})
+	states, _, err := openStopAll(dataDir, mr.byShard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := m.AppliedLSN()
-	if err := m.Close(); err != nil {
-		t.Fatal(err)
-	}
+	got := states[shardmap.GlobalID].LSN
 	if got != last.LSN+1 {
 		t.Errorf("the state of the stop is at LSN %d, want the commit after its checkpoint at LSN %d", got, last.LSN+1)
 	}

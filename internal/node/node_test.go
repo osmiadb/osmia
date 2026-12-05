@@ -45,7 +45,7 @@ func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encode entry %d: %v", i, err)
 		}
-		if _, err := s.journal.Append(t.Context(), data); err != nil {
+		if _, err := s.global.log.Append(t.Context(), data); err != nil {
 			t.Fatalf("append entry %d: %v", i, err)
 		}
 	}
@@ -108,7 +108,7 @@ func TestTheNodeStopsTheProcessWhenTheStateMachineFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
-	if _, err := s.journal.Append(t.Context(), []byte{0xff}); err != nil {
+	if _, err := s.global.log.Append(t.Context(), []byte{0xff}); err != nil {
 		t.Fatalf("append an entry that does not decode: %v", err)
 	}
 	stopErr := <-s.Failed()
@@ -224,8 +224,8 @@ func TestCloseMakesACheckpoint(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open the node again: %v", err)
 			}
-			if checkpoint && s.saved != n {
-				t.Errorf("the next node starts at LSN %d, want the checkpoint at LSN %d", s.saved, n)
+			if checkpoint && s.global.saved != n {
+				t.Errorf("the next node starts at LSN %d, want the checkpoint at LSN %d", s.global.saved, n)
 			}
 			more, _ := sizedEntries(t, n+1)
 			applyEach(t, s, more[n:])
@@ -233,7 +233,7 @@ func TestCloseMakesACheckpoint(t *testing.T) {
 				t.Fatalf("close the node again: %v", err)
 			}
 			checkFiles(t, dir)
-			m, err := statemachine.Open(vfs.OS{}, filepath.Join(dir, StateDir), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+			m, err := statemachine.Open(vfs.OS{}, ShardDir(dir, DefaultShardID), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
 			if err != nil {
 				t.Fatalf("open the state machine: %v", err)
 			}
@@ -263,16 +263,18 @@ func checkFiles(t *testing.T, dir string) {
 			t.Errorf("the WAL directory holds %s, which is neither a segment nor the lock", e.Name())
 		}
 	}
-	state, err := os.ReadDir(filepath.Join(dir, StateDir))
-	if err != nil {
-		t.Fatalf("list the state directory: %v", err)
-	}
-	var names []string
-	for _, e := range state {
-		names = append(names, e.Name())
-	}
-	if want := []string{"kv", "streams"}; !slices.Equal(names, want) {
-		t.Errorf("the state directory holds %v, want %v", names, want)
+	for _, id := range AllShardIDs() {
+		state, err := os.ReadDir(ShardDir(dir, id))
+		if err != nil {
+			t.Fatalf("list shard %q directory: %v", id, err)
+		}
+		var names []string
+		for _, e := range state {
+			names = append(names, e.Name())
+		}
+		if want := []string{"kv", "streams"}; !slices.Equal(names, want) {
+			t.Errorf("shard %q directory holds %v, want %v", id, names, want)
+		}
 	}
 }
 
@@ -303,14 +305,14 @@ func sizedEntries(t *testing.T, n int) ([][]byte, int64) {
 func applyEach(t *testing.T, s *Node, entries [][]byte) {
 	t.Helper()
 	for _, data := range entries {
-		lsn, err := s.journal.Append(t.Context(), data)
+		lsn, err := s.global.log.Append(t.Context(), data)
 		if err != nil {
 			t.Fatalf("append an entry: %v", err)
 		}
-		if err := s.journal.WaitCommitted(t.Context(), lsn); err != nil {
+		if err := s.global.log.WaitCommitted(t.Context(), lsn); err != nil {
 			t.Fatalf("wait for the commit of LSN %d: %v", lsn, err)
 		}
-		<-s.machine.Views().Wait(lsn)
+		<-s.global.machine.Views().Wait(lsn)
 	}
 }
 
@@ -344,9 +346,9 @@ func TestTheNodeMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 	h, _, codes := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
 	entries, size := sizedEntries(t, 10)
-	// Each entry is a frame, and each frame starts a new segment. The
-	// fourth entry reaches the amount, and so does the eighth.
-	s, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * size, SegmentSize: 1})
+	// Each entry is a frame (+36 bytes header), and each frame starts a new segment.
+	// The fourth entry reaches the amount, and so does the eighth.
+	s, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * (size + 36), SegmentSize: 1})
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
@@ -365,19 +367,19 @@ func TestTheNodeMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 	if err := s.Close(t.Context(), false); err != nil {
 		t.Fatalf("close the storage: %v", err)
 	}
-	if s.saved != 8 {
-		t.Errorf("the last checkpoint is at LSN %d, want LSN 8", s.saved)
+	if s.global.saved != 8 {
+		t.Errorf("the last checkpoint is at LSN %d, want LSN 8", s.global.saved)
 	}
 	if after8 := walFiles(t, filepath.Join(dir, WALDir)); len(after8) == 0 || after8[0] <= after4[0] {
 		t.Errorf("the WAL segments are %v after the checkpoint at LSN 8 (after4: %v), want segments up to LSN 8 dropped", after8, after4)
 	}
 
-	s, err = Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * size, SegmentSize: 1})
+	s, err = Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * (size + 36), SegmentSize: 1})
 	if err != nil {
 		t.Fatalf("open the storage again: %v", err)
 	}
 	applyEach(t, s, entries[9:])
-	got, err := s.machine.Digest()
+	got, err := s.global.machine.Digest()
 	if err != nil {
 		t.Fatalf("digest of the state: %v", err)
 	}
@@ -396,7 +398,7 @@ func TestTheNodeMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 // entries from the empty state.
 func digestOf(t *testing.T, entries [][]byte) statemachine.Digest {
 	t.Helper()
-	m, err := statemachine.Open(vfs.NewMem(), StateDir, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(vfs.NewMem(), DefaultShardID, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
 	if err != nil {
 		t.Fatalf("open a state machine in memory: %v", err)
 	}
@@ -425,15 +427,15 @@ func TestTheNodeInMemoryMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T)
 		t.Fatalf("open the storage: %v", err)
 	}
 	applyEach(t, s, entries)
-	got, err := s.machine.Digest()
+	got, err := s.global.machine.Digest()
 	if err != nil {
 		t.Fatalf("digest of the state: %v", err)
 	}
 	if err := s.Close(t.Context(), true); err != nil {
 		t.Fatalf("close the storage: %v", err)
 	}
-	if s.saved != 4 {
-		t.Errorf("the last checkpoint is at LSN %d, want LSN 4", s.saved)
+	if s.global.saved != 4 {
+		t.Errorf("the last checkpoint is at LSN %d, want LSN 4", s.global.saved)
 	}
 	if want := digestOf(t, entries); got != want {
 		t.Errorf("the state has the digest %s, want %s", got, want)
@@ -464,11 +466,11 @@ func TestTheNodeStopsWhenTheRemovalOfTheRecordsFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lsn, err := s.journal.Append(t.Context(), data)
+	lsn, err := s.global.log.Append(t.Context(), data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.journal.WaitCommitted(t.Context(), lsn); err != nil {
+	if err := s.global.log.WaitCommitted(t.Context(), lsn); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Lead(t.Context()); err != nil {
@@ -500,6 +502,10 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 			if err != nil {
 				t.Fatalf("open the node: %v", err)
 			}
+			ck := make(chan struct{}, 8)
+			s.checkpointMu.Lock()
+			s.onCheckpoint = func() { ck <- struct{}{} }
+			s.checkpointMu.Unlock()
 			if got := s.pending(); got != 0 {
 				t.Fatalf("initial pending() = %d, want 0", got)
 			}
@@ -508,12 +514,13 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 			if after3 <= 0 {
 				t.Fatalf("pending() after 3 entries = %d, want > 0", after3)
 			}
-			// Entry 4 triggers the checkpoint before Apply returns; locking
-			// applyMu waits for that checkpoint to finish.
+			// Entry 4 triggers the checkpoint asynchronously to Views().Wait(4);
+			// wait for checkpointBody to finish before reading saved and pending().
 			applyEach(t, s, entries[3:4])
-			s.applyMu.Lock()
-			saved := s.saved
-			s.applyMu.Unlock()
+			<-ck
+			s.global.applyMu.Lock()
+			saved := s.global.saved
+			s.global.applyMu.Unlock()
 			if saved != 4 {
 				t.Fatalf("saved after entry 4 = %d, want 4", saved)
 			}

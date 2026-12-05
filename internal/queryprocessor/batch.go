@@ -82,20 +82,34 @@ func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Ste
 		}
 		parsed[i] = ps
 	}
-	if err := p.begin(kindBatch); err != nil {
-		return nil, TxMeta{}, err
-	}
-	defer p.end(kindBatch)
+	var target Shard
 	targetShard := shardmap.GlobalID
 	if hasDDL {
 		targetShard = shardmap.MetaID
+		if p.multiShard {
+			target = p.router.Meta()
+		}
 	} else if id, ok := tn.Get(); ok {
 		sh, err := p.router.ShardForTenant(id)
 		if err != nil {
 			return nil, TxMeta{}, err
 		}
+		target = sh
 		targetShard = sh.ID()
+	} else if p.multiShard {
+		target = p.router.Global()
 	}
+	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
+		return sp.Processor().executeTxLocal(ctx, tn, steps, parsed, hasDDL, targetShard, fit, key)
+	}
+	return p.executeTxLocal(ctx, tn, steps, parsed, hasDDL, targetShard, fit, key)
+}
+
+func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, steps []Step, parsed []*syntax.Parsed, hasDDL bool, targetShard string, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
+	if err := p.begin(kindBatch); err != nil {
+		return nil, TxMeta{}, err
+	}
+	defer p.end(kindBatch)
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return nil, TxMeta{}, err
 	}
@@ -205,6 +219,11 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 		return nil, abort(tx, err)
 	}
 	p.hold()
+	if p.multiShard && p.shardID != "" && p.shardID != shardmap.MetaID && !tx.WroteNothing() {
+		if err := p.catchUpCatalog(ctx, p.shardID); err != nil {
+			return nil, abort(tx, err)
+		}
+	}
 	ver, committed, err := p.commitCatalog(ctx, tx, p.adj.Commit)
 	if err != nil {
 		if c, ok := errors.AsType[conflictError](err); ok {
@@ -235,6 +254,11 @@ func (p *Processor) runAlone(ctx context.Context, b batchRun) ([]exec.Result, er
 }
 
 func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Result, error) {
+	if p.multiShard && p.shardID != "" && p.shardID != shardmap.MetaID {
+		if err := p.catchUpCatalog(ctx, p.shardID); err != nil {
+			return nil, err
+		}
+	}
 	alone, err := p.adj.Alone(ctx)
 	if err != nil {
 		return nil, err

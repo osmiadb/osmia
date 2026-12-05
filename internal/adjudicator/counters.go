@@ -213,7 +213,7 @@ func (r *Alone) held(ctx context.Context) flusher {
 func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) error {
 	now := a.clock.Now()
 	mutations, filled := a.fill(nil, marks, now)
-	lsn, err := a.append(ctx, now, mutations)
+	lsn, err := a.append(ctx, now, 0, mutations)
 	if err != nil {
 		return err
 	}
@@ -288,7 +288,7 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 		}
 		now := a.clock.Now()
 		mutations, filled := a.fill(nil, marks, now)
-		lsn, err := a.append(ctx, now, mutations)
+		lsn, err := a.append(ctx, now, 0, mutations)
 		if err == nil {
 			a.counters.appended(lsn, filled, nil)
 		}

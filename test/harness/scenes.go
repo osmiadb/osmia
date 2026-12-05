@@ -132,6 +132,9 @@ const (
 	// more tenants, or of a tenant and of no tenant, sent, and that the
 	// server answered.
 	SceneSameKeyOtherTenant = "same_key_other_tenant"
+	// SceneCrossTenantMultiShardQuery is a Query with empty tenant reading a
+	// tenant-partitioned table across Data Shards.
+	SceneCrossTenantMultiShardQuery = "cross_tenant_multi_shard_query"
 )
 
 // The scenes of the storage engine of the Table / State layer. The harness
@@ -190,7 +193,7 @@ var TxSceneNames = []string{
 	SceneBatchUnknown, SceneKillInCheckpoint, SceneDDLAndDML, SceneCreatesOfOneName,
 	SceneTenantsOverlap, SceneDDLDMLMixRejected, SceneTenantSharedRejected, ScenePurgeAndWrites, SceneKillAfterPurge,
 	SceneInteractiveConflict, SceneCutAfterCommit, SceneResendUnknown, SceneSameKeyAtOnce,
-	SceneResendAfterTTL, SceneBeginWaitsForKey, SceneSameKeyOtherTenant,
+	SceneResendAfterTTL, SceneBeginWaitsForKey, SceneSameKeyOtherTenant, SceneCrossTenantMultiShardQuery,
 }
 
 // SceneNames are the names of the scenes that CountScenes counts.
@@ -293,7 +296,7 @@ func CountScenes(h []Event, commits []Commit) Scenes {
 func countTxScenes(ops []Op, events int) Scenes {
 	s := Scenes{
 		SceneTxConflict: 0, SceneBatchUnknown: 0, SceneDDLAndDML: 0, SceneCreatesOfOneName: 0, SceneTenantsOverlap: 0, SceneDDLDMLMixRejected: 0, SceneTenantSharedRejected: 0, ScenePurgeAndWrites: 0,
-		SceneInteractiveConflict: 0, SceneCutInRequest: 0, SceneCutAfterCommit: 0,
+		SceneInteractiveConflict: 0, SceneCutInRequest: 0, SceneCutAfterCommit: 0, SceneCrossTenantMultiShardQuery: 0,
 	}
 	type batch struct {
 		op        Op
@@ -319,6 +322,9 @@ func countTxScenes(ops []Op, events int) Scenes {
 		}
 		if tenantSharedRejected(op) {
 			s[SceneTenantSharedRejected]++
+		}
+		if crossTenantMultiShardQuery(op) {
+			s[SceneCrossTenantMultiShardQuery]++
 		}
 		if op.Request.Method != MethodExecuteTx {
 			continue
@@ -470,6 +476,34 @@ func tenantSharedRejected(op Op) bool {
 		}
 		for _, name := range tables {
 			if !isTenantTable(name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// crossTenantMultiShardQuery reports whether op is a succeeded Query with
+// empty tenant reading any tenant-partitioned table.
+func crossTenantMultiShardQuery(op Op) bool {
+	if op.Outcome != OK || op.Request.Method != MethodQuery || op.Request.Tenant != "" {
+		return false
+	}
+	for _, step := range op.Request.Steps {
+		p, err := syntax.Parse(step.SQL)
+		if err != nil {
+			continue
+		}
+		q, ok := p.Statement.(*syntax.Query)
+		if !ok {
+			continue
+		}
+		spec, serr := readOf(q)
+		if serr != nil {
+			continue
+		}
+		for _, name := range spec.tables {
+			if isTenantTable(name) {
 				return true
 			}
 		}

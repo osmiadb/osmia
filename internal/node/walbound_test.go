@@ -185,11 +185,11 @@ func appendWaiting(t *testing.T, n *Node, key string) logentry.LSN {
 	if err != nil {
 		t.Fatalf("encode the entry: %v", err)
 	}
-	lsn, err := n.journal.Append(t.Context(), data)
+	lsn, err := n.global.log.Append(t.Context(), data)
 	if err != nil {
 		t.Fatalf("append the entry: %v", err)
 	}
-	if err := n.journal.WaitCommitted(t.Context(), lsn); err != nil {
+	if err := n.global.log.WaitCommitted(t.Context(), lsn); err != nil {
 		t.Fatalf("wait for the commit of LSN %d: %v", lsn, err)
 	}
 	return lsn
@@ -201,17 +201,22 @@ func appendWaiting(t *testing.T, n *Node, key string) logentry.LSN {
 // It returns the LSN of the entry.
 func checkpointWith(t *testing.T, n *Node, key string) logentry.LSN {
 	t.Helper()
-	n.applyMu.Lock()
-	defer n.applyMu.Unlock()
+	n.checkpointMu.Lock()
+	defer n.checkpointMu.Unlock()
+	n.global.applyMu.Lock()
+	defer n.global.applyMu.Unlock()
 	lsn := appendWaiting(t, n, key)
-	if err := n.checkpoint(); err != nil {
+	if err := n.checkpointBody(n.global); err != nil {
 		t.Fatalf("make a checkpoint: %v", err)
 	}
-	if n.saved >= lsn {
-		t.Fatalf("the checkpoint is at LSN %d, and holds the entry at LSN %d that waits for its apply", n.saved, lsn)
+	if n.global.saved >= lsn {
+		t.Fatalf("the checkpoint is at LSN %d, and holds the entry at LSN %d that waits for its apply", n.global.saved, lsn)
 	}
-	if want := (clock.Real{}).Now().Add(checkpointTime); !n.due.Equal(want) {
-		t.Errorf("after a checkpoint that leaves the committed entry at LSN %d, the next checkpoint is at %v, want %v: %s after this one", lsn, n.due, want, checkpointTime)
+	n.dueMu.Lock()
+	due := n.due
+	n.dueMu.Unlock()
+	if want := (clock.Real{}).Now().Add(checkpointTime); !due.Equal(want) {
+		t.Errorf("after a checkpoint that leaves the committed entry at LSN %d, the next checkpoint is at %v, want %v: %s after this one", lsn, due, want, checkpointTime)
 	}
 	return lsn
 }

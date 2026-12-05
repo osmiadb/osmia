@@ -17,16 +17,17 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 // The server keeps the WAL in the directory wal of the data directory, and
-// the State Machine in the directory state.
+// each shard's State Machine in shards/<shard_id>.
 const (
-	walDir   = "wal"
-	stateDir = "state"
+	walDir    = "wal"
+	shardsDir = "shards"
 )
 
 // checkpointEntries returns n entries. The first one starts the catalog, as
@@ -93,7 +94,7 @@ func writeWAL(t *testing.T, dir string, entries [][]byte) {
 // entries.
 func wantDigest(t *testing.T, entries [][]byte) statemachine.Digest {
 	t.Helper()
-	m, err := statemachine.Open(vfs.NewMem(), stateDir, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(vfs.NewMem(), shardmap.GlobalID, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
 	if err != nil {
 		t.Fatalf("open a state machine in memory: %v", err)
 	}
@@ -118,19 +119,35 @@ func wantDigest(t *testing.T, entries [][]byte) statemachine.Digest {
 // State Machine starts, and its state digest.
 func checkpointState(t *testing.T, dir string) (logentry.LSN, statemachine.Digest) {
 	t.Helper()
-	names, err := os.ReadDir(filepath.Join(dir, stateDir))
+	shardNames, err := os.ReadDir(filepath.Join(dir, shardsDir))
 	if err != nil {
-		t.Fatalf("list the state directory: %v", err)
+		t.Fatalf("list the shards directory: %v", err)
 	}
-	var got []string
-	for _, e := range names {
-		got = append(got, e.Name())
+	var gotShards []string
+	for _, e := range shardNames {
+		gotShards = append(gotShards, e.Name())
 	}
-	if want := []string{"kv", "streams"}; !slices.Equal(got, want) {
-		t.Fatalf("the state directory holds %v after the stop, want %v", got, want)
+	wantShards := slices.Clone(node.AllShardIDs())
+	slices.Sort(wantShards)
+	slices.Sort(gotShards)
+	if !slices.Equal(gotShards, wantShards) {
+		t.Fatalf("the shards directory holds %v after the stop, want %v", gotShards, wantShards)
+	}
+	for _, id := range wantShards {
+		names, err := os.ReadDir(node.ShardDir(dir, id))
+		if err != nil {
+			t.Fatalf("list shard %q directory: %v", id, err)
+		}
+		var got []string
+		for _, e := range names {
+			got = append(got, e.Name())
+		}
+		if want := []string{"kv", "streams"}; !slices.Equal(got, want) {
+			t.Fatalf("shard %q directory holds %v after the stop, want %v", id, got, want)
+		}
 	}
 	walSegments(t, dir)
-	m, err := statemachine.Open(vfs.OS{}, filepath.Join(dir, stateDir), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(vfs.OS{}, node.ShardDir(dir, shardmap.GlobalID), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
 	if err != nil {
 		t.Fatalf("open the state machine of the data directory: %v", err)
 	}
@@ -357,7 +374,7 @@ func gauge(t *testing.T, s *osmiaServer, name string) float64 {
 const (
 	pendingBodyBytes = 256
 	pendingUnderRows = 4
-	pendingRows      = 20
+	pendingRows      = 16
 )
 
 // osmia_checkpoint_pending_wal_bytes gives the entries that the server
@@ -409,8 +426,8 @@ func TestTheMetricOfTheCheckpointShowsTheEntriesSinceTheLastCheckpoint(t *testin
 				t.Fatalf("after %d commits, %s = %v, want more than %v, its value after the first commit", pendingUnderRows, name, prev, first)
 			}
 			pending := gauge(t, s, name)
-			if n := checkpoints(); n != 1 || pending >= smallCheckpointAmount {
-				t.Fatalf("after %d commits of %d bytes, %s = %v with %v checkpoints, want one checkpoint at %d bytes and a value under it", pendingRows, pendingBodyBytes, name, pending, n, smallCheckpointAmount)
+			if n := checkpoints(); n < 1 || n > float64(len(node.AllShardIDs())) || pending >= smallCheckpointAmount {
+				t.Fatalf("after %d commits of %d bytes, %s = %v with %v checkpoints, want one node checkpoint (1..%d shard flushes) at %d bytes and a value under it", pendingRows, pendingBodyBytes, name, pending, n, len(node.AllShardIDs()), smallCheckpointAmount)
 			}
 		},
 	})

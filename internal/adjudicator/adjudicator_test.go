@@ -337,3 +337,83 @@ func (c *tickClock) Now() time.Time {
 	c.now = c.now.Add(time.Nanosecond)
 	return c.now
 }
+
+// A Data Shard catalog sync entry carries CatalogVersion > 0 with
+// ChangesCatalog true: the entry encodes CatalogVersion, BuildAgain returns
+// the local LSN of that entry, and requests built with that CatalogVersion
+// commit without BuildAgain.
+func TestACatalogSyncRequestSetsEntryCatalogVersionAndChecksAgainstIt(t *testing.T) {
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	syncReq := write(0, "catalog")
+	syncReq.ChangesCatalog = true
+	syncReq.CatalogVersion = 42
+	ans := commit(t, a, syncReq)
+	if ans.Kind != Committed || ans.LSN != 1 {
+		t.Fatalf("catalog sync commit got %+v, want Committed at LSN 1", ans)
+	}
+	if got := j.entry(t, 1).CatalogVersion; got != 42 {
+		t.Fatalf("encoded Entry.CatalogVersion = %d, want 42", got)
+	}
+	stale := write(1, "row")
+	stale.Catalog = 41
+	if got := commit(t, a, stale); got.Kind != BuildAgain || got.Catalog != 1 {
+		t.Fatalf("stale catalog request got %+v, want BuildAgain at local LSN 1", got)
+	}
+	fresh := write(1, "row")
+	fresh.Catalog = 42
+	if got := commit(t, a, fresh); got.Kind != Committed || got.LSN != 2 {
+		t.Fatalf("fresh catalog request got %+v, want Committed at LSN 2", got)
+	}
+}
+
+func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	first := write(0, "catalog")
+	first.ChangesCatalog = true
+	first.CatalogVersion = 42
+	if got := commit(t, a, first); got.Kind != Committed || got.LSN != 1 {
+		t.Fatalf("first catalog sync got %+v, want Committed at LSN 1", got)
+	}
+
+	// Same CatalogVersion with stale or even current Catalog must BuildAgain
+	// without appending a duplicate entry.
+	dup := write(1, "catalog")
+	dup.ChangesCatalog = true
+	dup.Catalog = 42
+	dup.CatalogVersion = 42
+	if got := commit(t, a, dup); got.Kind != BuildAgain || got.Catalog != 1 {
+		t.Fatalf("duplicate CatalogVersion request got %+v, want BuildAgain at local LSN 1", got)
+	}
+	if got := len(j.entries); got != 1 {
+		t.Fatalf("journal has %d entries after duplicate sync, want 1", got)
+	}
+
+	// Lower CatalogVersion is also rejected.
+	lower := write(1, "catalog")
+	lower.ChangesCatalog = true
+	lower.Catalog = 42
+	lower.CatalogVersion = 41
+	if got := commit(t, a, lower); got.Kind != BuildAgain || got.Catalog != 1 {
+		t.Fatalf("lower CatalogVersion request got %+v, want BuildAgain at local LSN 1", got)
+	}
+
+	// Restarting with initial CatalogVersion preserves the guard across terms.
+	j2 := newJournal(5)
+	restarted := Start(Config{Journal: j2, Clock: fixedClock{}, Floor: 5, CatalogVersion: 42})
+	dupAfterRestart := write(5, "catalog")
+	dupAfterRestart.ChangesCatalog = true
+	dupAfterRestart.Catalog = 42
+	dupAfterRestart.CatalogVersion = 42
+	if got := commit(t, restarted, dupAfterRestart); got.Kind != BuildAgain || got.Catalog != 5 {
+		t.Fatalf("post-restart duplicate CatalogVersion request got %+v, want BuildAgain at Floor 5", got)
+	}
+	next := write(5, "catalog")
+	next.ChangesCatalog = true
+	next.Catalog = 42
+	next.CatalogVersion = 43
+	if got := commit(t, restarted, next); got.Kind != Committed || got.LSN != 6 {
+		t.Fatalf("higher post-restart CatalogVersion got %+v, want Committed at LSN 6", got)
+	}
+}

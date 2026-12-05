@@ -1,0 +1,513 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+	"uuid"
+
+	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+)
+
+type catalogDelta struct {
+	version   logentry.LSN
+	mutations []logentry.Mutation
+}
+
+// CatalogSyncer replicates committed Meta catalog mutations (NameKey,
+// DescriptorKey, IdCounter, auth keys, and dropped-table TableDeleteRange
+// spans) to Data Shards through each Data Shard's Adjudicator and Journal.
+type CatalogSyncer struct {
+	node *Node
+
+	mu          sync.Mutex
+	baseVersion logentry.LSN
+	deltas      []catalogDelta
+}
+
+func newCatalogSyncer(n *Node, baseVersion logentry.LSN) *CatalogSyncer {
+	return &CatalogSyncer{
+		node:        n,
+		baseVersion: baseVersion,
+	}
+}
+
+// RecordDelta records a committed Meta catalog-changing entry at version.
+// Mutations unrelated to catalog sync (such as Meta idempotency keys or
+// ShardMap) are excluded while catalog keys and dropped-table TableDeleteRange
+// spans are preserved.
+func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) {
+	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
+		return
+	}
+	var kept []logentry.Mutation
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			if logentry.ChangesCatalog(m) {
+				kept = append(kept, logentry.TablePut{
+					Key:   bytes.Clone(m.Key),
+					Value: bytes.Clone(m.Value),
+				})
+			}
+		case logentry.TableDelete:
+			if logentry.ChangesCatalog(m) {
+				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
+			}
+		case logentry.TableDeleteRange:
+			kept = append(kept, logentry.TableDeleteRange{
+				Lower: bytes.Clone(m.Lower),
+				Upper: bytes.Clone(m.Upper),
+			})
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.deltas) == 0 || s.deltas[len(s.deltas)-1].version < version {
+		s.deltas = append(s.deltas, catalogDelta{version: version, mutations: kept})
+	}
+}
+
+func (s *CatalogSyncer) deltasFor(cur, target logentry.LSN) ([]catalogDelta, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur < s.baseVersion {
+		return nil, false
+	}
+	var out []catalogDelta
+	for _, d := range s.deltas {
+		if d.version > cur && d.version <= target {
+			out = append(out, d)
+		}
+	}
+	if len(out) > 0 && out[len(out)-1].version < target {
+		return nil, false
+	}
+	return out, true
+}
+
+// LagVersions returns the number of committed Meta catalog versions after
+// applied up to metaVer.
+func (s *CatalogSyncer) LagVersions(applied, metaVer logentry.LSN) uint64 {
+	if applied >= metaVer {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if applied >= s.baseVersion {
+		var lag uint64
+		for _, d := range s.deltas {
+			if d.version > applied && d.version <= metaVer {
+				lag++
+			}
+		}
+		if lag == 0 {
+			return 1
+		}
+		return lag
+	}
+	lag := uint64(1)
+	for _, d := range s.deltas {
+		if d.version <= metaVer {
+			lag++
+		}
+	}
+	return lag
+}
+
+func (s *CatalogSyncer) prune() {
+	minVer := s.node.dataShards[0].catalogVersion()
+	for _, sh := range s.node.dataShards[1:] {
+		v := sh.catalogVersion()
+		if v < minVer {
+			minVer = v
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for n < len(s.deltas) && s.deltas[n].version <= minVer {
+		s.baseVersion = s.deltas[n].version
+		n++
+	}
+	if n > 0 {
+		s.deltas = slices.Clone(s.deltas[n:])
+	}
+}
+
+// SyncAllTo ensures every Data Shard (shard_0 and shard_1..shard_8) has applied
+// at least catalog version target.
+func (s *CatalogSyncer) SyncAllTo(ctx context.Context, target logentry.LSN) error {
+	if target == 0 {
+		return nil
+	}
+	return s.syncShards(ctx, target, s.node.dataShards)
+}
+
+// SyncShardsTo ensures each named shard has applied at least target.
+func (s *CatalogSyncer) SyncShardsTo(ctx context.Context, target logentry.LSN, shardIDs ...string) error {
+	if target == 0 || len(shardIDs) == 0 {
+		return nil
+	}
+	var targets []*shardUnit
+	seen := make(map[string]bool, len(shardIDs))
+	for _, id := range shardIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		sh := s.node.byID[id]
+		if sh == nil || sh == s.node.meta {
+			continue
+		}
+		if sh.catalogVersion() >= target {
+			continue
+		}
+		targets = append(targets, sh)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	return s.syncShards(ctx, target, targets)
+}
+
+func (s *CatalogSyncer) syncShards(ctx context.Context, target logentry.LSN, shards []*shardUnit) error {
+	var needed []*shardUnit
+	for _, sh := range shards {
+		if sh.catalogVersion() < target {
+			needed = append(needed, sh)
+		}
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+	if len(needed) == 1 {
+		return s.syncShard(ctx, needed[0], target)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(needed))
+	for i, sh := range needed {
+		wg.Add(1)
+		go func(idx int, shard *shardUnit) {
+			defer wg.Done()
+			errs[idx] = s.syncShard(ctx, shard, target)
+		}(i, sh)
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (s *CatalogSyncer) syncShard(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
+	if sh.catalogVersion() >= target {
+		return nil
+	}
+	select {
+	case sh.syncGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-sh.syncGate }()
+
+	if err := waitShardApplied(ctx, sh); err != nil {
+		return err
+	}
+	cur := sh.catalogVersion()
+	if cur >= target {
+		return nil
+	}
+
+	deltas, ok := s.deltasFor(cur, target)
+	if !ok {
+		if err := s.syncFromDiff(ctx, sh, target); err != nil {
+			return err
+		}
+		s.prune()
+		return nil
+	}
+	for _, d := range deltas {
+		if err := s.applyDelta(ctx, sh, d.version, d.mutations); err != nil {
+			return err
+		}
+	}
+	if sh.catalogVersion() < target {
+		if err := s.syncFromDiff(ctx, sh, target); err != nil {
+			return err
+		}
+	}
+	s.prune()
+	return nil
+}
+
+func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version logentry.LSN, mutations []logentry.Mutation) error {
+	writes := make([]commitrequest.Range, 0, len(mutations))
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDelete:
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDeleteRange:
+			writes = append(writes, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+		}
+	}
+	curCatalog := sh.catalogVersion()
+	if curCatalog >= version {
+		return nil
+	}
+	req := commitrequest.Request{
+		Snapshot:       sh.log.CommittedLSN(),
+		Writes:         writes,
+		Mutations:      mutations,
+		Catalog:        curCatalog,
+		ChangesCatalog: true,
+		CatalogVersion: version,
+	}
+	for {
+		ans, err := sh.adj.Commit(ctx, req)
+		if err != nil {
+			return err
+		}
+		switch ans.Kind {
+		case commitrequest.Aborted:
+			req.Snapshot = ans.LSN
+			continue
+		case commitrequest.BuildAgain:
+			if err := waitShardApplied(ctx, sh); err != nil {
+				return err
+			}
+			cur := sh.catalogVersion()
+			if cur >= version {
+				return nil
+			}
+			req.Catalog = cur
+			continue
+		case commitrequest.Unknown:
+			return ans.Err
+		case commitrequest.Committed:
+		}
+		defer sh.adj.Release(ans.LSN)
+		select {
+		case <-sh.machine.Views().Wait(ans.LSN):
+			return nil
+		case <-sh.adj.Stopped():
+			return dberr.New(reasons.LeaderUnavailable, "the server is stopping, so catalog sync did not wait for apply")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
+	if err := waitShardApplied(ctx, s.node.meta); err != nil {
+		return err
+	}
+	metaView, err := s.node.meta.machine.Views().View()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = metaView.Close() }()
+
+	if err := waitShardApplied(ctx, sh); err != nil {
+		return err
+	}
+	shView, err := sh.machine.Views().View()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = shView.Close() }()
+
+	metaVer := metaView.CatalogVersion()
+	shVer := shView.CatalogVersion()
+	if metaVer == 0 || shVer >= metaVer {
+		return nil
+	}
+
+	metaCatalog := make(map[string][]byte)
+	shCatalog := make(map[string][]byte)
+	for _, k := range keys.Kinds() {
+		if !k.Catalog() {
+			continue
+		}
+		if err := metaView.Scan(k.Tag(), k.End(), func(key, value []byte) error {
+			metaCatalog[string(key)] = bytes.Clone(value)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := shView.Scan(k.Tag(), k.End(), func(key, value []byte) error {
+			shCatalog[string(key)] = bytes.Clone(value)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	var mutations []logentry.Mutation
+	var allKeys []string
+	seen := make(map[string]bool, len(metaCatalog)+len(shCatalog))
+	for k := range metaCatalog {
+		seen[k] = true
+		allKeys = append(allKeys, k)
+	}
+	for k := range shCatalog {
+		if !seen[k] {
+			allKeys = append(allKeys, k)
+		}
+	}
+	slices.Sort(allKeys)
+
+	for _, k := range allKeys {
+		mv, inMeta := metaCatalog[k]
+		sv, inSh := shCatalog[k]
+		switch {
+		case inMeta && (!inSh || !bytes.Equal(mv, sv)):
+			mutations = append(mutations, logentry.TablePut{Key: []byte(k), Value: mv})
+		case !inMeta && inSh:
+			kb := []byte(k)
+			mutations = append(mutations, logentry.TableDelete{Key: kb})
+			if bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
+				id, err := catalog.DecodeDescriptorKey(kb)
+				if err == nil {
+					if d, derr := catalog.DecodeDescriptor(id, sv); derr == nil {
+						if _, ok := d.(*catalog.Table); ok {
+							for _, span := range access.TableSpans(id) {
+								mutations = append(mutations, logentry.TableDeleteRange{
+									Lower: span.Start,
+									Upper: span.End,
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return s.applyDelta(ctx, sh, metaVer, mutations)
+}
+
+func waitShardApplied(ctx context.Context, sh *shardUnit) error {
+	committed := sh.log.CommittedLSN()
+	select {
+	case <-sh.machine.Views().Wait(committed):
+		return nil
+	case <-sh.node.stopCh:
+		return sh.node.failureErr()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// metaAdjudicator enforces the schema lease around catalog-changing commits on
+// Meta: before Meta commits catalog version V_{k+1}, every Data Shard must have
+// applied at least V_k.
+type metaAdjudicator struct {
+	adj     *adjudicator.Adjudicator
+	syncer  *CatalogSyncer
+	meta    *shardUnit
+	ddlGate chan struct{}
+}
+
+func (m *metaAdjudicator) NewObjectID() (uint64, error) { return m.adj.NewObjectID() }
+
+func (m *metaAdjudicator) TakeNumber(ctx context.Context, mark commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+	return m.adj.TakeNumber(ctx, mark, limit, snapshot, read)
+}
+
+func (m *metaAdjudicator) RaiseCounter(ctx context.Context, mark commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
+	return m.adj.RaiseCounter(ctx, mark, limit, n, read)
+}
+
+func (m *metaAdjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Save) error {
+	return m.adj.SaveNumbers(ctx, saves)
+}
+
+func (m *metaAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if !req.ChangesCatalog {
+		return m.adj.Commit(ctx, req)
+	}
+	select {
+	case m.ddlGate <- struct{}{}:
+	case <-ctx.Done():
+		return commitrequest.Answer{}, ctx.Err()
+	}
+	defer func() { <-m.ddlGate }()
+
+	if err := m.syncPrevVersion(ctx); err != nil {
+		return commitrequest.Answer{}, err
+	}
+	return m.adj.Commit(ctx, req)
+}
+
+func (m *metaAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
+	select {
+	case m.ddlGate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := m.syncPrevVersion(ctx); err != nil {
+		<-m.ddlGate
+		return nil, err
+	}
+	alone, err := m.adj.Alone(ctx)
+	if err != nil {
+		<-m.ddlGate
+		return nil, err
+	}
+	return &metaAlone{alone: alone, ddlGate: m.ddlGate}, nil
+}
+
+func (m *metaAdjudicator) syncPrevVersion(ctx context.Context) error {
+	if err := waitShardApplied(ctx, m.meta); err != nil {
+		return err
+	}
+	v := m.meta.catalogVersion()
+	if v == 0 {
+		return nil
+	}
+	return m.syncer.SyncAllTo(ctx, v)
+}
+
+func (m *metaAdjudicator) Release(lsn logentry.LSN)         { m.adj.Release(lsn) }
+func (m *metaAdjudicator) StopWaiting() []context.Context     { return m.adj.StopWaiting() }
+func (m *metaAdjudicator) Stopped() <-chan struct{}           { return m.adj.Stopped() }
+func (m *metaAdjudicator) LeaderTime() time.Time              { return m.adj.LeaderTime() }
+func (m *metaAdjudicator) NewV7() uuid.UUID                   { return m.adj.NewV7() }
+
+type metaAlone struct {
+	alone   *adjudicator.Alone
+	ddlGate chan struct{}
+	once    sync.Once
+}
+
+func (a *metaAlone) LSN() logentry.LSN { return a.alone.LSN() }
+
+func (a *metaAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	ans, err := a.alone.Commit(ctx, req)
+	a.once.Do(func() { <-a.ddlGate })
+	return ans, err
+}
+
+func (a *metaAlone) TakeNumber(ctx context.Context, mark commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+	return a.alone.TakeNumber(ctx, mark, limit, snapshot, read)
+}
+
+func (a *metaAlone) RaiseCounter(ctx context.Context, mark commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
+	return a.alone.RaiseCounter(ctx, mark, limit, n, read)
+}
+
+func (a *metaAlone) End() {
+	a.alone.End()
+	a.once.Do(func() { <-a.ddlGate })
+}

@@ -1,51 +1,27 @@
 // Package node is the node. It puts the responsibilities together: the
-// Journal, Storage, and the leader, which runs the Adjudicator and the Query
-// Processor. It starts them, holds the role, and stops them.
+// shared CommitLog, per-shard Journals, Storage, Adjudicators, CatalogSyncer,
+// and Query Processors. It starts them, holds the role, and stops them.
 //
 // A node touches no state of the whole process. Its owner gives it the disk,
 // the clock, the registry of the metrics, and the function that stops the
 // owner after a failure. So one process can hold several nodes, as a test
 // does.
 //
-// # Start
+// # Shards
 //
-// Open opens the Journal and Storage. Storage starts at the root of its
-// durable state: the applied record of the KV Store names the LSN of the
-// state, and the State Machine cuts every other store back to that LSN. Then
-// the node passes the entries of the Journal after that LSN to the State
-// Machine, each when it commits. Lead waits until the State Machine applied
-// every entry that the Journal committed, and starts the leader. A start
-// after a restart, after a restore, and on a new replica differ only in where
-// the state at the first LSN comes from: the local disk, a backup, or the
-// leader. Only the local disk is built.
+// A node runs 10 shards: "meta" (catalog, auth, and ShardMap), "shard_0"
+// (global shared tables and tenantless events), and "shard_1".."shard_8"
+// (tenant Data Shards). All 10 shards share one CommitLog, one kv.Pool, and
+// one catalog.Versions cache, while each shard owns an independent State
+// Machine, ShardLog, Adjudicator, and Query Processor.
 //
 // # Checkpoints
 //
-// After each Options.CheckpointAmount bytes of entries that the State
-// Machine applied, the node makes a checkpoint: the State Machine flushes
-// the KV Store, which syncs the Stream Store before it writes. Then the node
-// passes the LSN of the checkpoint to the Journal, which can drop the entries
-// up to it. The Journal receives no copy of the state. The KV Store also
-// flushes by itself, and each of those flushes syncs the Stream Store first
-// too, so every flush leaves every store at one LSN after a crash.
-//
-// The node also makes a checkpoint checkpointTime after the State Machine
-// applied the first entry after the last checkpoint, however small the
-// amount of entries is. An entry that the Journal committed before a
-// checkpoint and that the checkpoint does not hold counts as applied at the
-// end of that checkpoint. So the checkpoints are at most checkpointTime apart
-// while entries come. The CommitLog rotates its last segment at a checkpoint
-// that holds an entry of it, so it keeps no segment for more than twice
-// checkpointTime after the apply of an entry of the segment. Twice
-// checkpointTime is one hour: the bound of the time for which deleted data
-// stays in the CommitLog.
-//
-// # Role
-//
-// The node of the single-node configuration has no election. It is the
-// leader of one term, from Lead until Close. While it leads, it runs the
-// removal of the expired records of the idempotency keys of the Query
-// Processor.
+// When pending CommitLog bytes reach Options.CheckpointAmount, or when
+// checkpointTime elapses after the first uncheckpointed entry, the node
+// checkpoints every shard whose AppliedLSN() advanced past its saved LSN and
+// reports each shard's checkpointed LSN to its ShardLog so CommitLog reclaims
+// old segments and resets pending WAL bytes to 0.
 package node
 
 import (
@@ -54,51 +30,63 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// DefaultShardID is the shard identifier used by a single-shard node on the
-// node-shared CommitLog.
+// DefaultShardID is the default Data Shard identifier used by single-shard
+// boundary helpers.
 const DefaultShardID = shardmap.GlobalID
 
 // The directories in the data directory.
 const (
-	// WALDir holds the WAL Journal.
+	// WALDir holds the node-shared CommitLog.
 	WALDir = "wal"
-	// StateDir holds the KV Store and the Stream Store of the State
-	// Machine.
-	StateDir = "state"
+	// ShardsDir holds per-shard State Machine directories (<DataDir>/shards/<shard_id>).
+	ShardsDir = "shards"
 )
 
-// The amount of entries after which the node makes a checkpoint while it
-// runs: the sum of the sizes of the entries that the State Machine applied
-// after the last checkpoint that the node made, or after Open.
-//
-// The amount is the size of a segment of the WAL, in each build. So the WAL
-// keeps about two segments, and a start after a crash applies about this
-// amount of entries again.
+// AllShardIDs returns the canonical 10 shard IDs of a node in deterministic
+// order: "meta", "shard_0", "shard_1".."shard_8".
+func AllShardIDs() []string {
+	data := shardmap.DefaultDataShardIDs()
+	ids := make([]string, 0, 2+len(data))
+	ids = append(ids, shardmap.MetaID, shardmap.GlobalID)
+	ids = append(ids, data...)
+	return ids
+}
+
+// ShardDir returns the State Machine directory path for shardID under dataDir.
+func ShardDir(dataDir, shardID string) string {
+	return filepath.Join(dataDir, ShardsDir, shardID)
+}
+
 const (
-	checkpointAmount = 64 << 20
-	// smallCheckpointAmount is the amount with the small thresholds of the
-	// test-only build.
+	checkpointAmount      = 64 << 20
 	smallCheckpointAmount = 4 << 10
 )
 
@@ -108,195 +96,301 @@ const checkpointTime = 30 * time.Minute
 
 // Options are the settings of a node.
 type Options struct {
-	// FS is the disk of the data directory Dir. Open makes the directory
-	// when it does not exist. With InMemory, the node keeps its data in
-	// memory, and does not use FS and Dir.
-	FS       vfs.FS
-	Dir      string
-	InMemory bool
-	// Clock is the clock of the leader and of the KV Store.
-	Clock clock.Clock
-	// Metrics is the registry in which the node records its metrics.
-	Metrics *metrics.Registry
-	// Stop is the function that the node calls when it finds a case where
-	// its owner stops: a write that could not be made durable, committed
-	// data that could not be read correctly, or a State Machine that
-	// refuses a committed entry. The node calls it once for each such
-	// failure, also from the goroutine of the KV Store, and returns its
-	// error. A server passes a function that stops the process.
-	Stop func(ctx context.Context, err error) error
-	// CheckpointAmount is the amount of entries, in bytes, after which the
-	// node makes a checkpoint. 0 means the amount of the build.
+	FS               vfs.FS
+	Dir              string
+	InMemory         bool
+	Clock            clock.Clock
+	Metrics          *metrics.Registry
+	Stop             func(ctx context.Context, err error) error
 	CheckpointAmount int64
-	// SegmentSize is the segment size of the WAL. 0 means the size of the
-	// build.
-	SegmentSize int64
-	// MemoryBudget is the memory that the owner gives the KV Store of the
-	// node, in bytes. The node passes it to the KV Store, and reads no
-	// memory limit of the process. 0 means no budget.
-	MemoryBudget int64
-	// MemoryLimit is the memory limit of the Go runtime that the owner set,
-	// in bytes, which system.server shows. 0 and math.MaxInt64 mean no
-	// limit.
-	MemoryLimit int64
+	SegmentSize      int64
+	MemoryBudget     int64
+	MemoryLimit      int64
 }
 
-// Node is a node. Open returns it.
+type shardUnit struct {
+	id       string
+	log      journal.Log
+	machine  *statemachine.Machine
+	applyMu  sync.Mutex
+	saved    logentry.LSN
+	syncGate chan struct{}
+	node     *Node
+	adj      *adjudicator.Adjudicator
+	proc     *queryprocessor.Processor
+}
+
+func (sh *shardUnit) catalogVersion() logentry.LSN {
+	return sh.machine.Views().CatalogVersion()
+}
+
+// Node is a multi-shard node. Open returns it.
 type Node struct {
-	commitLog *commitlog.CommitLog
-	journal   journal.Log
-	machine   *statemachine.Machine
-	// durable is true when the node keeps its data on a disk.
-	durable bool
-	// amount is the amount of entries, in bytes, after which the node makes
-	// a checkpoint.
-	amount int64
-	// stopRun ends the Run of the Journal.
-	stopRun context.CancelFunc
-	// ran receives the error with which Run of the Journal returned.
-	ran chan error
-	// failed receives the error of the stop when Run ends before Close.
-	failed chan error
-	// leader is the Query Processor of the leader that Lead started, or
-	// nil.
-	leader *queryprocessor.Processor
-	// stopRemoval ends the removal of the expired records of the
-	// idempotency keys of the leader, and removed is closed when it ended.
-	// Both are nil until Lead started the leader.
+	commitLog  *commitlog.CommitLog
+	pool       *kv.Pool
+	catalogs   *catalog.Versions
+	holding    atomic.Bool
+	shards     []*shardUnit
+	byID       map[string]*shardUnit
+	meta       *shardUnit
+	global     *shardUnit
+	dataShards []*shardUnit // shard_0 and shard_1..shard_8
+	router     *nodeRouter
+	syncer     *CatalogSyncer
+	metaAdj    *metaAdjudicator
+	metricsAgg *nodeMetricsAgg
+
+	durable     bool
+	amount      int64
+	stopRun     context.CancelFunc
+	ran         chan error
+	failed      chan error
+	stopOnce    sync.Once
+	stopCh      chan struct{}
+	stopErrMu   sync.Mutex
+	stopErr     error
+	leader      *queryprocessor.Processor
 	stopRemoval context.CancelFunc
 	removed     chan struct{}
 	o           Options
-	// dueSet gets a value when due changes from the zero time, to wake the
-	// goroutine of the time. It holds one value at most.
-	dueSet chan struct{}
-	// timed is closed when the goroutine of the time returns.
-	timed chan struct{}
 
-	// applyMu lets one goroutine at a time apply an entry to the State
-	// Machine or make a checkpoint: the goroutine of Run, the goroutine of
-	// the time, and Close. It guards the fields below. The metric of the
-	// checkpoint reads unsaved at any time.
-	applyMu sync.Mutex
-	// saved is the LSN of the last checkpoint that the Journal got: the LSN
-	// of the State Machine at Open, or of the last checkpoint that the node
-	// made.
-	saved logentry.LSN
-	// unsaved is the sum of the sizes of the entries that the State Machine
-	// applied after the last checkpoint that the node made, or after Open.
-	unsaved atomic.Int64
-	// due is the time of the next checkpoint, or the zero time when no
-	// entry after the last checkpoint is applied or committed.
-	due time.Time
+	dueSet chan struct{}
+	timed  chan struct{}
+
+	checkpointMu sync.Mutex
+	dueMu        sync.Mutex
+	due          time.Time
+	onCheckpoint func()
 }
 
-// Open opens the Journal and Storage of the node, and starts to pass the
-// committed entries of the Journal to the State Machine.
-//
-// The Journal stops the owner through o.Stop when it could not make a write
-// durable, when it could not read committed data correctly, and when the
-// State Machine refuses a committed entry. The KV Store writes its data in
-// its own goroutine, and calls o.Stop when that goroutine meets a failure.
-// So the stop does not wait for the next entry. Open itself returns each
-// failure, and halt.Fatal tells the failures after which the owner stops.
+// Open opens the CommitLog, shared KV Pool, and all 10 shard State Machines
+// and Journals, and starts passing committed entries to each shard's State
+// Machine.
 func Open(o Options) (*Node, error) {
 	if o.CheckpointAmount <= 0 {
 		o.CheckpointAmount = testport.Threshold(checkpointAmount, smallCheckpointAmount)
 	}
-	// Stop returns the error of the stop. The goroutine of the KV Store has
-	// no caller that could get it.
-	opts := statemachine.Options{Tables: kv.Options{OnBroken: func(err error) { _ = o.Stop(context.Background(), err) }, Clock: o.Clock, MemoryBudget: o.MemoryBudget}}
+	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget})
+	opts := statemachine.Options{
+		Tables: kv.Options{
+			OnBroken:     func(err error) { _ = o.Stop(context.Background(), err) },
+			Clock:        o.Clock,
+			MemoryBudget: o.MemoryBudget,
+			Pool:         pool,
+		},
+	}
+
+	ids := AllShardIDs()
+	var cl *commitlog.CommitLog
 	if o.InMemory {
-		m, err := statemachine.Open(vfs.NewMem(), StateDir, opts)
+		cl = commitlog.OpenMem()
+	} else {
+		if err := makeDataDir(o.FS, o.Dir); err != nil {
+			_ = pool.Close()
+			return nil, err
+		}
+		if err := makeDataDir(o.FS, filepath.Join(o.Dir, ShardsDir)); err != nil {
+			_ = pool.Close()
+			return nil, err
+		}
+		if err := makeShardDirs(o.FS, o.Dir, ids); err != nil {
+			_ = pool.Close()
+			return nil, err
+		}
+		var err error
+		cl, err = commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
+			SegmentSize: o.SegmentSize,
+			Clock:       o.Clock,
+			Metrics:     o.Metrics,
+		})
 		if err != nil {
-			return nil, fmt.Errorf("open the state machine in memory: %w", err)
+			_ = pool.Close()
+			return nil, fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
 		}
-		cl := commitlog.OpenMem()
-		sl, err := cl.Shard(DefaultShardID)
+	}
+
+	shards := make([]*shardUnit, 0, len(ids))
+	cleanup := func(cause error) error {
+		for _, sh := range shards {
+			if sh.log != nil {
+				if cerr := sh.log.Close(); cerr != nil {
+					cause = errors.Join(cause, fmt.Errorf("close shard %q log: %w", sh.id, cerr))
+				}
+			}
+		}
+		if cerr := cl.Close(); cerr != nil {
+			cause = errors.Join(cause, fmt.Errorf("close the CommitLog: %w", cerr))
+		}
+		for _, sh := range shards {
+			if sh.machine != nil {
+				if cerr := sh.machine.Close(); cerr != nil {
+					cause = errors.Join(cause, fmt.Errorf("close shard %q state machine: %w", sh.id, cerr))
+				}
+			}
+		}
+		if cerr := pool.Close(); cerr != nil {
+			cause = errors.Join(cause, fmt.Errorf("close the KV pool: %w", cerr))
+		}
+		return cause
+	}
+
+	logs := make([]*commitlog.ShardLog, 0, len(ids))
+	for _, id := range ids {
+		sl, err := cl.Shard(id)
 		if err != nil {
-			return nil, errors.Join(err, cl.Close(), m.Close())
+			for _, opened := range logs {
+				_ = opened.Close()
+			}
+			_ = cl.Close()
+			_ = pool.Close()
+			if !o.InMemory {
+				err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+			}
+			return nil, err
 		}
-		return start(cl, StopOnFailure(sl, o.Stop), m, false, o), nil
+		logs = append(logs, sl)
 	}
-	if err := makeDataDir(o.FS, o.Dir); err != nil {
-		return nil, err
+
+	machines := make([]*statemachine.Machine, len(ids))
+	openErrs := make([]error, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		go func(idx int, shardID string) {
+			defer wg.Done()
+			if o.InMemory {
+				machines[idx], openErrs[idx] = statemachine.Open(vfs.NewMem(), shardID, opts)
+			} else {
+				machines[idx], openErrs[idx] = statemachine.Open(o.FS, ShardDir(o.Dir, shardID), opts)
+			}
+		}(i, id)
 	}
-	cl, err := commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
-		SegmentSize: o.SegmentSize,
-		Clock:       o.Clock,
-		Metrics:     o.Metrics,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-	}
-	sl, err := cl.Shard(DefaultShardID)
-	if err != nil {
-		err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-		if cerr := cl.Close(); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("close the CommitLog: %w", cerr))
+	wg.Wait()
+
+	var firstErr error
+	for i, id := range ids {
+		if openErrs[i] != nil && firstErr == nil {
+			firstErr = openErrs[i]
+			if !o.InMemory {
+				firstErr = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), firstErr)
+			}
 		}
-		return nil, err
-	}
-	m, err := statemachine.Open(o.FS, filepath.Join(o.Dir, StateDir), opts)
-	if err != nil {
-		err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-		if cerr := sl.Close(); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("close the shard log: %w", cerr))
+		var saved logentry.LSN
+		if machines[i] != nil {
+			saved = machines[i].AppliedLSN()
 		}
-		if cerr := cl.Close(); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("close the CommitLog: %w", cerr))
-		}
-		return nil, err
+		shards = append(shards, &shardUnit{
+			id:       id,
+			log:      StopOnFailure(logs[i], o.Stop),
+			machine:  machines[i],
+			saved:    saved,
+			syncGate: make(chan struct{}, 1),
+		})
 	}
-	return start(cl, StopOnFailure(sl, o.Stop), m, true, o), nil
+	if firstErr != nil {
+		return nil, cleanup(firstErr)
+	}
+
+	return startNode(cl, pool, shards, !o.InMemory, o), nil
 }
 
-// start starts to pass the committed entries of l to m, and to make a
-// checkpoint after each amount of entries, and at the time of the next
-// checkpoint. When Run of l ends before Close, l has stopped the owner, and
-// failed receives the error of that stop.
-func start(cl *commitlog.CommitLog, l journal.Log, m *statemachine.Machine, durable bool, o Options) *Node {
+func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, durable bool, o Options) *Node {
 	ctx, stopRun := context.WithCancel(context.Background())
-	n := &Node{commitLog: cl, journal: l, machine: m, durable: durable, amount: o.CheckpointAmount, stopRun: stopRun, ran: make(chan error, 1), failed: make(chan error, 1), o: o, saved: m.AppliedLSN(), dueSet: make(chan struct{}, 1), timed: make(chan struct{})}
-	if o.Metrics != nil {
-		tables, _ := m.Layers()
-		o.Metrics.ObserveStorage(storageStats(tables))
-		o.Metrics.ObserveCheckpoint(n.pending)
+	byID := make(map[string]*shardUnit, len(shards))
+	for _, sh := range shards {
+		byID[sh.id] = sh
 	}
-	go func() {
-		err := l.Run(ctx, applier{n})
-		if ctx.Err() == nil {
-			n.failed <- err
+	failed := make(chan error, len(shards))
+	dataShards := make([]*shardUnit, 0, len(shards)-1)
+	for _, sh := range shards {
+		if sh.id != shardmap.MetaID {
+			dataShards = append(dataShards, sh)
 		}
-		n.ran <- err
-	}()
+	}
+	n := &Node{
+		commitLog:  cl,
+		pool:       pool,
+		catalogs:   catalog.NewVersions(),
+		shards:     shards,
+		byID:       byID,
+		meta:       byID[shardmap.MetaID],
+		global:     byID[shardmap.GlobalID],
+		dataShards: dataShards,
+		durable:    durable,
+		amount:     o.CheckpointAmount,
+		stopRun:    stopRun,
+		ran:        make(chan error, len(shards)),
+		failed:     failed,
+		stopCh:     make(chan struct{}),
+		o:          o,
+		dueSet:     make(chan struct{}, 1),
+		timed:      make(chan struct{}),
+	}
+	for _, sh := range shards {
+		sh.node = n
+	}
+	n.router = newNodeRouter(n)
+	n.syncer = newCatalogSyncer(n, n.meta.catalogVersion())
+	n.metricsAgg = newNodeMetricsAgg(o.Metrics)
+	if o.Metrics != nil {
+		o.Metrics.ObserveStorage(n.aggregateStorageStats)
+		o.Metrics.ObserveCheckpoint(n.pending)
+		o.Metrics.ObserveShards(n.shardMetrics)
+	}
+	for _, sh := range n.shards {
+		go func(shard *shardUnit) {
+			err := shard.log.Run(ctx, shardApplier{n: n, sh: shard})
+			if ctx.Err() == nil {
+				n.recordFailure(err)
+			}
+			n.ran <- err
+		}(sh)
+	}
 	go n.keepTime(ctx)
 	return n
 }
 
-// keepTime makes a checkpoint at each time of the next checkpoint, until ctx
-// ends. When a checkpoint fails, it stops the owner with the error, and
-// returns.
+func (n *Node) recordFailure(err error) {
+	n.stopErrMu.Lock()
+	if n.stopErr == nil {
+		n.stopErr = err
+	}
+	n.stopErrMu.Unlock()
+	n.stopOnce.Do(func() {
+		close(n.stopCh)
+	})
+	select {
+	case n.failed <- err:
+	default:
+	}
+}
+
+func (n *Node) failureErr() error {
+	n.stopErrMu.Lock()
+	err := n.stopErr
+	n.stopErrMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return dberr.New(reasons.LeaderUnavailable, "the node stopped")
+}
+
 func (n *Node) keepTime(ctx context.Context) {
 	defer close(n.timed)
 	for {
-		n.applyMu.Lock()
+		n.dueMu.Lock()
 		due := n.due
-		n.applyMu.Unlock()
+		n.dueMu.Unlock()
 		if !n.wait(ctx, due) {
 			return
 		}
 		if err := n.checkpointIfDue(); err != nil {
-			// Stop returns the error of the stop. This goroutine has no
-			// caller that could get it.
 			_ = n.o.Stop(context.WithoutCancel(ctx), err)
 			return
 		}
 	}
 }
 
-// wait waits until the time due passes, until due changes from the zero
-// time, or until ctx ends. A zero due never passes. It reports false when ctx
-// ended.
 func (n *Node) wait(ctx context.Context, due time.Time) bool {
 	var at <-chan time.Time
 	if !due.IsZero() {
@@ -313,104 +407,250 @@ func (n *Node) wait(ctx context.Context, due time.Time) bool {
 	return true
 }
 
-// checkpointIfDue makes a checkpoint when the time of the next checkpoint
-// has come.
 func (n *Node) checkpointIfDue() error {
-	n.applyMu.Lock()
-	defer n.applyMu.Unlock()
-	if n.due.IsZero() || n.o.Clock.Now().Before(n.due) {
+	n.dueMu.Lock()
+	due := n.due
+	n.dueMu.Unlock()
+	if due.IsZero() || n.o.Clock.Now().Before(due) {
 		return nil
 	}
 	return n.checkpoint()
 }
 
-// Failed receives the error of the stop that the node made, when the
-// Journal stopped passing entries before Close.
+// Failed receives the error of a stop triggered by a shard Journal before Close.
 func (n *Node) Failed() <-chan error { return n.failed }
 
-// Lead waits until the State Machine applied every entry that the Journal
-// committed, and starts the leader of the term on it: a new Adjudicator,
-// whose history starts at the last committed entry, and the Query Processor
-// on it. Both record their metrics in the registry of the node. A long wait
-// is the replay of the WAL after a start.
-//
-// Lead fails with the error of ctx when ctx ends first, and with the error
-// of the stop when the node stops its owner first. Lead starts one leader.
+// Lead waits until every shard's State Machine has applied its committed
+// entries, initializes or validates ShardMap, catches up any lagging
+// Data Shard catalogs, starts per-shard Adjudicators and Query Processors, and
+// returns the node's entry-point Processor.
 func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	if n.leader != nil {
 		return nil, errors.New("the node leads already")
 	}
-	views := n.machine.Views()
-	select {
-	case <-views.Wait(n.journal.CommittedLSN()):
-	case err := <-n.failed:
-		return nil, err
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	for _, sh := range n.shards {
+		if err := waitShardApplied(ctx, sh); err != nil {
+			return nil, err
+		}
 	}
-	state := stateViews{views}
-	highest, err := queryprocessor.HighestObjectID(state)
+
+	var maxLeaderTime time.Time
+	for _, sh := range n.shards {
+		if lt := sh.machine.Views().LeaderTime(); lt.After(maxLeaderTime) {
+			maxLeaderTime = lt
+		}
+	}
+	sharedClock := adjudicator.NewLeaderClock(n.o.Clock, maxLeaderTime)
+
+	// Start Data Shard Adjudicators first so CatalogSyncer can replicate
+	// Meta's catalog (including initial bootstrap) to Data Shards.
+	for _, sh := range n.dataShards {
+		views := sh.machine.Views()
+		state := stateViews{views}
+		highest, err := queryprocessor.HighestObjectID(state)
+		if err != nil {
+			return nil, err
+		}
+		var adjM adjudicator.Metrics
+		if sm := n.metricsAgg.forShard(sh.id); sm != nil {
+			adjM = sm
+		}
+		sh.adj = adjudicator.Start(adjudicator.Config{
+			Journal:        sh.log,
+			Closed:         journal.ErrClosed,
+			Clock:          n.o.Clock,
+			LeaderClock:    sharedClock,
+			LeaderTime:     views.LeaderTime(),
+			Floor:          sh.log.CommittedLSN(),
+			CatalogVersion: sh.catalogVersion(),
+			ObjectIDs:      highest,
+			Metrics:        adjM,
+		})
+	}
+
+	metaViews := n.meta.machine.Views()
+	metaHighest, err := queryprocessor.HighestObjectID(stateViews{metaViews})
 	if err != nil {
 		return nil, err
 	}
-	var (
-		adjMetrics adjudicator.Metrics
-		qpMetrics  queryprocessor.Metrics
-	)
-	if n.o.Metrics != nil {
-		adjMetrics, qpMetrics = n.o.Metrics, n.o.Metrics
+	var metaAdjM adjudicator.Metrics
+	var metaQPM queryprocessor.Metrics
+	if sm := n.metricsAgg.forShard(n.meta.id); sm != nil {
+		metaAdjM, metaQPM = sm, sm
 	}
-	adj := adjudicator.Start(adjudicator.Config{
-		Journal:    n.journal,
-		Closed:     journal.ErrClosed,
-		Clock:      n.o.Clock,
-		LeaderTime: views.LeaderTime(),
-		Floor:      n.journal.CommittedLSN(),
-		ObjectIDs:  highest,
-		Metrics:    adjMetrics,
+	rawMetaAdj := adjudicator.Start(adjudicator.Config{
+		Journal:        n.meta.log,
+		Closed:         journal.ErrClosed,
+		Clock:          n.o.Clock,
+		LeaderClock:    sharedClock,
+		LeaderTime:     metaViews.LeaderTime(),
+		Floor:          n.meta.log.CommittedLSN(),
+		CatalogVersion: n.meta.catalogVersion(),
+		ObjectIDs:      metaHighest,
+		Metrics:        metaAdjM,
 	})
-	lead, err := queryprocessor.Start(ctx, queryprocessor.Config{
-		Storage:     state,
-		Journal:     n.journal,
-		Adjudicator: adjudicatorOf{adj},
+	n.meta.adj = rawMetaAdj
+	n.metaAdj = &metaAdjudicator{
+		adj:     rawMetaAdj,
+		syncer:  n.syncer,
+		meta:    n.meta,
+		ddlGate: make(chan struct{}, 1),
+	}
+
+	metaProc, err := queryprocessor.Start(ctx, queryprocessor.Config{
+		Storage:     stateViews{metaViews},
+		Journal:     n.meta.log,
+		Adjudicator: n.metaAdj,
 		Clock:       n.o.Clock,
-		Metrics:     qpMetrics,
+		Metrics:     metaQPM,
 		Server:      n.server(),
+		Router:      n.router,
+		Catalogs:    n.catalogs,
+		ShardID:     shardmap.MetaID,
+		Holding:     &n.holding,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if n.o.Metrics != nil {
-		n.o.Metrics.ObserveSnapshots(lead.Snapshots().OldestAge)
-		n.o.Metrics.ObserveCatalog(lead.CatalogVersions, lead.CatalogBytes)
+	n.meta.proc = metaProc
+
+	sm, err := n.initOrLoadShardMap(ctx)
+	if err != nil {
+		return nil, err
 	}
-	n.leader = lead
-	n.removeExpiredRecords(lead)
-	return lead, nil
+	n.router.setMap(sm)
+
+	metaVer, err := n.router.MetaCatalogVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.syncer.SyncAllTo(ctx, metaVer); err != nil {
+		return nil, err
+	}
+
+	for _, sh := range n.dataShards {
+		var qpM queryprocessor.Metrics
+		if sm := n.metricsAgg.forShard(sh.id); sm != nil {
+			qpM = sm
+		}
+		proc, err := queryprocessor.Start(ctx, queryprocessor.Config{
+			Storage:       stateViews{sh.machine.Views()},
+			Journal:       sh.log,
+			Adjudicator:   adjudicatorOf{sh.adj},
+			Clock:         n.o.Clock,
+			Metrics:       qpM,
+			Server:        n.server(),
+			Router:        n.router,
+			Catalogs:      n.catalogs,
+			ShardID:       sh.id,
+			SkipBootstrap: true,
+			Holding:       &n.holding,
+		})
+		if err != nil {
+			return nil, err
+		}
+		sh.proc = proc
+	}
+
+	if n.o.Metrics != nil {
+		n.o.Metrics.ObserveSnapshots(n.oldestSnapshotAge)
+		n.o.Metrics.ObserveCatalog(metaProc.CatalogVersions, metaProc.CatalogBytes)
+	}
+	n.leader = metaProc
+	n.removeExpiredRecords(metaProc)
+	return metaProc, nil
 }
 
-// removeExpiredRecords starts the removal of the expired records of the
-// idempotency keys of the leader lead, until Close. When the removal fails,
-// the node stops its owner with the error, as the leader cannot keep its
-// promise on the records.
+func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
+	view, err := n.meta.machine.Views().View()
+	if err != nil {
+		return shardmap.Map{}, err
+	}
+	key := keyspace.ShardMapKey()
+	val, found, gerr := view.Get(key)
+	catVer := view.CatalogVersion()
+	lsn := view.LSN()
+	if cerr := view.Close(); gerr == nil {
+		gerr = cerr
+	}
+	if gerr != nil {
+		return shardmap.Map{}, gerr
+	}
+	if found {
+		sm, err := shardmap.Unmarshal(val)
+		if err != nil {
+			return shardmap.Map{}, diskerr.Corrupted(fmt.Errorf("decode shard map from meta: %w", err))
+		}
+		if err := n.validateShardMapOwnership(sm); err != nil {
+			return shardmap.Map{}, diskerr.Corrupted(err)
+		}
+		return sm, nil
+	}
+	sm := shardmap.Default()
+	data, err := shardmap.Marshal(sm)
+	if err != nil {
+		return shardmap.Map{}, err
+	}
+	if err := n.validateShardMapOwnership(sm); err != nil {
+		return shardmap.Map{}, err
+	}
+	ans, err := n.meta.adj.Commit(ctx, commitrequest.Request{
+		Snapshot:  lsn,
+		Reads:     []commitrequest.Range{commitrequest.Point(key)},
+		Writes:    []commitrequest.Range{commitrequest.Point(key)},
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
+		Catalog:   catVer,
+	})
+	if err != nil {
+		return shardmap.Map{}, err
+	}
+	if ans.Kind != commitrequest.Committed {
+		if ans.Err != nil {
+			return shardmap.Map{}, ans.Err
+		}
+		return shardmap.Map{}, fmt.Errorf("persist initial shard map got answer %d", ans.Kind)
+	}
+	defer n.meta.adj.Release(ans.LSN)
+	select {
+	case <-n.meta.machine.Views().Wait(ans.LSN):
+		return sm, nil
+	case <-n.stopCh:
+		return shardmap.Map{}, n.failureErr()
+	case <-ctx.Done():
+		return shardmap.Map{}, ctx.Err()
+	}
+}
+
+func (n *Node) validateShardMapOwnership(sm shardmap.Map) error {
+	if err := sm.Validate(); err != nil {
+		return err
+	}
+	for _, r := range sm.Ranges {
+		if n.byID[r.ShardID] == nil {
+			return fmt.Errorf("shard map range [%d, %d) references missing shard %q", r.Start, r.End, r.ShardID)
+		}
+	}
+	for tid, sid := range sm.Pins {
+		if n.byID[sid] == nil {
+			return fmt.Errorf("shard map pin for tenant %q references missing shard %q", tid, sid)
+		}
+	}
+	return nil
+}
+
 func (n *Node) removeExpiredRecords(lead *queryprocessor.Processor) {
 	ctx, stop := context.WithCancel(context.Background())
 	n.stopRemoval, n.removed = stop, make(chan struct{})
 	go func() {
 		defer close(n.removed)
 		if err := lead.RemoveExpiredRecords(ctx); err != nil {
-			// Stop returns the error of the stop. This goroutine has no
-			// caller that could get it.
 			_ = n.o.Stop(context.WithoutCancel(ctx), err)
 		}
 	}()
 }
 
-// stateViews is the State Machine as the Query Processor asks it for
-// snapshots.
 type stateViews struct{ *statemachine.Views }
 
-// View returns a view of the last state.
 func (s stateViews) View() (queryprocessor.View, error) {
 	v, err := s.Views.View()
 	if err != nil {
@@ -419,10 +659,8 @@ func (s stateViews) View() (queryprocessor.View, error) {
 	return v, nil
 }
 
-// adjudicatorOf is the Adjudicator as the Query Processor asks it.
 type adjudicatorOf struct{ *adjudicator.Adjudicator }
 
-// Alone begins a run alone.
 func (a adjudicatorOf) Alone(ctx context.Context) (queryprocessor.Alone, error) {
 	r, err := a.Adjudicator.Alone(ctx)
 	if err != nil {
@@ -431,25 +669,9 @@ func (a adjudicatorOf) Alone(ctx context.Context) (queryprocessor.Alone, error) 
 	return r, nil
 }
 
-// Close stops the node. It ends the removal of the expired records of the
-// idempotency keys, and waits until the transactions and the queries of the
-// leader end, so that none reads the state after the stores close. Then
-// it stops passing entries to the State Machine, and closes the Journal and
-// then the State Machine. The Journal first writes out and syncs every entry
-// that it received, so a committed entry and an entry in a group that waits
-// are both on the disk after Close.
-//
-// With checkpoint, on a disk, Close first lets the State Machine apply every
-// committed entry, and makes a checkpoint, so that the Journal drops the
-// segments of the WAL whose entries are all in the checkpoint. The next start
-// applies only the entries after it. An entry that the Journal commits while
-// it writes out is after the checkpoint, and stays in the WAL. A node whose
-// owner stops after a failure closes with no checkpoint, because its state
-// can be wrong.
-//
-// Close returns the first failure of the leader, of Run, of the checkpoint,
-// or of a close. A checkpoint that could not be made durable has the mark of
-// a failed write.
+// Close stops expired record removal, drains all shard processors, optionally
+// syncs pending catalog changes and checkpoints all dirty shards, stops shard
+// Run loops, and closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	var err error
 	if n.leader != nil {
@@ -458,21 +680,43 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr)
 		}
-	}
-	n.stopRun()
-	rerr := <-n.ran
-	<-n.timed
-	if !errors.Is(rerr, context.Canceled) {
-		err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
-	} else if err == nil && checkpoint && n.durable {
-		if err = n.applyCommitted(); err == nil {
-			n.applyMu.Lock()
-			err = n.checkpoint()
-			n.applyMu.Unlock()
+		syncStopped := false
+		if n.meta.adj != nil {
+			select {
+			case <-n.meta.adj.Stopped():
+				syncStopped = true
+			default:
+			}
+		}
+		if err == nil && checkpoint && n.durable && !syncStopped && (!testport.Enabled || !testport.Defect(defectIgnoreMinCatalogVer)) {
+			if metaVer, merr := n.router.MetaCatalogVersion(ctx); merr == nil {
+				if serr := n.syncer.SyncAllTo(ctx, metaVer); serr != nil {
+					err = errors.Join(err, serr)
+				}
+			} else {
+				err = errors.Join(err, merr)
+			}
 		}
 	}
-	if cerr := n.journal.Close(); cerr != nil {
-		err = errors.Join(err, fmt.Errorf("write out and close the journal: %w", cerr))
+	n.stopRun()
+	for range n.shards {
+		rerr := <-n.ran
+		if !errors.Is(rerr, context.Canceled) {
+			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
+		}
+	}
+	<-n.timed
+	if err == nil && checkpoint && n.durable {
+		if aerr := n.applyCommitted(); aerr != nil {
+			err = aerr
+		} else {
+			err = n.checkpoint()
+		}
+	}
+	for _, sh := range n.shards {
+		if cerr := sh.log.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("write out and close shard %q journal: %w", sh.id, cerr))
+		}
 	}
 	if n.commitLog != nil {
 		if cerr := n.commitLog.Close(); cerr != nil {
@@ -482,48 +726,55 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("close the CommitLog: %w", cerr))
 		}
 	}
-	if cerr := n.machine.Close(); cerr != nil {
-		err = errors.Join(err, fmt.Errorf("close the state machine: %w", cerr))
+	for _, sh := range n.shards {
+		if cerr := sh.machine.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("close shard %q state machine: %w", sh.id, cerr))
+		}
+	}
+	if n.pool != nil {
+		if cerr := n.pool.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("close the KV pool: %w", cerr))
+		}
 	}
 	return err
 }
 
-// applier is the State Machine to which Run of the Journal passes the
-// committed entries. It passes each call to the Machine of n. When the
-// entries that the Machine applied after the last checkpoint of n, or after
-// Open, reach the amount of n, it makes a checkpoint.
-//
-// The Machine is not safe for concurrent use, so Apply holds applyMu, and a
-// checkpoint at its time waits for the apply that runs. The checkpoint after
-// an amount runs in the goroutine of Run. Run passes no entry while a
-// checkpoint runs, so the commits that wait for the apply of their entry wait
-// for the checkpoint too. When the checkpoint fails, Apply returns the error,
-// and the Journal stops the owner.
-type applier struct{ n *Node }
-
-func (a applier) AppliedLSN() logentry.LSN {
-	a.n.applyMu.Lock()
-	defer a.n.applyMu.Unlock()
-	return a.n.machine.AppliedLSN()
+type shardApplier struct {
+	n  *Node
+	sh *shardUnit
 }
 
-func (a applier) Apply(lsn logentry.LSN, data []byte) error {
+func (a shardApplier) AppliedLSN() logentry.LSN {
+	a.sh.applyMu.Lock()
+	defer a.sh.applyMu.Unlock()
+	return a.sh.machine.AppliedLSN()
+}
+
+func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
+	sh := a.sh
 	n := a.n
-	n.applyMu.Lock()
-	defer n.applyMu.Unlock()
-	if err := n.machine.Apply(lsn, data); err != nil {
+	if sh.id == shardmap.MetaID {
+		e, err := logentry.DecodeEntry(lsn, data)
+		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
+			n.syncer.RecordDelta(lsn, e.Mutations)
+		}
+	}
+	sh.applyMu.Lock()
+	err := sh.machine.Apply(lsn, data)
+	sh.applyMu.Unlock()
+	if err != nil {
 		return err
 	}
 	n.setDue()
-	if n.unsaved.Add(int64(len(data))) < n.amount {
+	if n.pending() < n.amount {
 		return nil
 	}
 	return n.checkpoint()
 }
 
-// setDue sets the time of the next checkpoint to checkpointTime from now,
-// unless it is set. applyMu must be held.
 func (n *Node) setDue() {
+	n.dueMu.Lock()
+	defer n.dueMu.Unlock()
 	if !n.due.IsZero() {
 		return
 	}
@@ -534,53 +785,106 @@ func (n *Node) setDue() {
 	}
 }
 
-// checkpoint makes a checkpoint of the State Machine, and passes its LSN to
-// the Journal. It makes none when the State Machine applied no entry after
-// saved, because the Journal then has no entry to drop. Then it sets the time
-// of the next checkpoint when the Journal committed entries after the
-// checkpoint, and clears it otherwise. applyMu must be held.
 func (n *Node) checkpoint() error {
+	n.checkpointMu.Lock()
+	defer n.checkpointMu.Unlock()
+	return n.checkpointBody(nil)
+}
+
+func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
+	n.dueMu.Lock()
 	n.due = time.Time{}
-	lsn := n.machine.AppliedLSN()
-	if lsn > n.saved {
-		if err := n.machine.Checkpoint(); err != nil {
-			return fmt.Errorf("make a checkpoint at LSN %d: %w", lsn, err)
+	n.dueMu.Unlock()
+
+	flushed := make([]logentry.LSN, len(n.shards))
+	errs := make([]error, len(n.shards))
+	var wg sync.WaitGroup
+	for i, sh := range n.shards {
+		if sh != alreadyLocked {
+			sh.applyMu.Lock()
 		}
-		if err := n.journal.Checkpointed(lsn); err != nil {
-			return fmt.Errorf("pass the checkpoint at LSN %d to the journal: %w", lsn, err)
+		lsn := sh.machine.AppliedLSN()
+		if lsn <= sh.saved {
+			if sh != alreadyLocked {
+				sh.applyMu.Unlock()
+			}
+			continue
 		}
-		n.saved = lsn
-		n.unsaved.Store(0)
+		wg.Add(1)
+		go func(idx int, shard *shardUnit, target logentry.LSN) {
+			defer wg.Done()
+			defer func() {
+				if shard != alreadyLocked {
+					shard.applyMu.Unlock()
+				}
+			}()
+			if err := shard.machine.Checkpoint(); err != nil {
+				errs[idx] = fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", shard.id, target, err)
+				return
+			}
+			flushed[idx] = target
+		}(i, sh, lsn)
 	}
-	if n.journal.CommittedLSN() > lsn {
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+
+	pendingCommit := false
+	for i, sh := range n.shards {
+		if sh != alreadyLocked {
+			sh.applyMu.Lock()
+		}
+		if flushed[i] > 0 {
+			if err := sh.log.Checkpointed(flushed[i]); err != nil {
+				if sh != alreadyLocked {
+					sh.applyMu.Unlock()
+				}
+				return fmt.Errorf("pass the checkpoint on shard %q at LSN %d to the journal: %w", sh.id, flushed[i], err)
+			}
+			sh.saved = flushed[i]
+		}
+		if sh.log.CommittedLSN() > sh.saved {
+			pendingCommit = true
+		}
+		if sh != alreadyLocked {
+			sh.applyMu.Unlock()
+		}
+	}
+	if pendingCommit {
 		n.setDue()
 	}
+	if n.onCheckpoint != nil {
+		n.onCheckpoint()
+	}
 	return nil
 }
 
-// applyCommitted passes the committed entries after the state of the State
-// Machine to it, up to the last committed entry. Run must not run.
 func (n *Node) applyCommitted() error {
-	target := n.journal.CommittedLSN()
-	if n.machine.AppliedLSN() >= target {
-		return nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	err := n.journal.Run(ctx, &untilApplied{applier: applier{n}, target: target, done: cancel})
-	if !errors.Is(err, context.Canceled) || n.machine.AppliedLSN() < target {
-		return fmt.Errorf("pass the committed entries up to LSN %d to the state machine before the checkpoint: %w", target, err)
+	for _, sh := range n.shards {
+		target := sh.log.CommittedLSN()
+		if sh.machine.AppliedLSN() >= target {
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		err := sh.log.Run(ctx, &untilApplied{applier: shardApplier{n: n, sh: sh}, target: target, done: cancel})
+		cancel()
+		if !errors.Is(err, context.Canceled) || sh.machine.AppliedLSN() < target {
+			return fmt.Errorf("pass the committed entries on shard %q up to LSN %d to the state machine before the checkpoint: %w", sh.id, target, err)
+		}
 	}
 	return nil
 }
 
-// untilApplied is the applier of a node, which calls done when the Machine
-// has applied the entries up to target.
 type untilApplied struct {
-	applier
-	target logentry.LSN
-	done   func()
+	applier shardApplier
+	target  logentry.LSN
+	done    func()
 }
+
+func (u *untilApplied) AppliedLSN() logentry.LSN { return u.applier.AppliedLSN() }
 
 func (u *untilApplied) Apply(lsn logentry.LSN, data []byte) error {
 	err := u.applier.Apply(lsn, data)
@@ -590,44 +894,76 @@ func (u *untilApplied) Apply(lsn logentry.LSN, data []byte) error {
 	return err
 }
 
-// pending returns the uncheckpointed WAL bytes reported by the CommitLog.
 func (n *Node) pending() int64 { return n.commitLog.PendingBytes() }
 
-// Machine returns the State Machine of n, so that a check can read its
-// state. The caller must not apply entries to it or close it.
-func (n *Node) Machine() *statemachine.Machine { return n.machine }
+// Machine returns Shard 0's State Machine for tests and diagnostics.
+func (n *Node) Machine() *statemachine.Machine { return n.global.machine }
 
-// Journal returns the Journal of n, so that a check can append entries. The
-// caller must not close it, or run it.
-func (n *Node) Journal() journal.Log { return n.journal }
-
-// storageStats returns the function that reads the numbers of the metrics of
-// the storage engine of the KV Store from tables.
-func storageStats(tables *kv.EngineStore) func() (metrics.Storage, error) {
-	return func() (metrics.Storage, error) {
-		st, err := tables.Stats()
-		if err != nil {
-			return metrics.Storage{}, err
-		}
-		steps := make([]metrics.StepBytes, len(st.StepBytes))
-		for i, b := range st.StepBytes {
-			steps[i] = metrics.StepBytes{Kind: kv.StepKindNames[i], Bytes: b}
-		}
-		return metrics.Storage{
-			WriteBufferBytes: st.WriteBufferBytes, WriteBufferRangeDeletions: st.WriteBufferRangeDeletions,
-			WriteStall: st.WriteStall, Level0Runs: st.Level0Runs, MergePendingBytes: st.MergePendingBytes,
-			ExtraSlices: st.ExtraSlices, ManifestBytes: st.ManifestBytes, StepBytes: steps,
-			PinnedMemoryBytes: st.PinnedMemoryBytes, PinnedDiskBytes: st.PinnedDiskBytes,
-			CacheBytes: st.CacheBytes, OpenFiles: st.OpenFiles,
-			DeletedDataFiles: st.DeletedDataFiles, DeletedDataOldestAge: st.DeletedDataOldestAge,
-			ValueGarbageBytes: st.ValueGarbageBytes, DataFiles: st.DataFiles, ValueFiles: st.ValueFiles,
-		}, nil
+// ShardMachine returns the State Machine of shardID, or nil if unknown.
+func (n *Node) ShardMachine(shardID string) *statemachine.Machine {
+	if sh := n.byID[shardID]; sh != nil {
+		return sh.machine
 	}
+	return nil
 }
 
-// makeDataDir makes the data directory dir and its missing parents, and
-// makes each new name durable. It fails when dir names a file that is not a
-// directory.
+// Machines returns all shard State Machines in canonical order.
+func (n *Node) Machines() []*statemachine.Machine {
+	out := make([]*statemachine.Machine, len(n.shards))
+	for i, sh := range n.shards {
+		out[i] = sh.machine
+	}
+	return out
+}
+
+// Journal returns Shard 0's Journal for tests and diagnostics.
+func (n *Node) Journal() journal.Log { return n.global.log }
+
+// ShardJournal returns the Journal of shardID, or nil if unknown.
+func (n *Node) ShardJournal(shardID string) journal.Log {
+	if sh := n.byID[shardID]; sh != nil {
+		return sh.log
+	}
+	return nil
+}
+
+func makeShardDirs(fsys vfs.FS, dir string, ids []string) error {
+	shardsRoot := filepath.Join(dir, ShardsDir)
+	created := false
+	for _, id := range ids {
+		sdir := ShardDir(dir, id)
+		info, err := fsys.Stat(sdir)
+		switch {
+		case err == nil && !info.IsDir():
+			return fmt.Errorf("the data directory %s (%s) is a file that is not a directory", sdir, serverflags.DataDir.Name())
+		case err == nil:
+			continue
+		case !errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("read the data directory %s (%s): %w", sdir, serverflags.DataDir.Name(), err)
+		}
+		if err := fsys.Mkdir(sdir); err != nil {
+			return fmt.Errorf("make the data directory %s (%s): %w", sdir, serverflags.DataDir.Name(), err)
+		}
+		created = true
+	}
+	if !created {
+		return nil
+	}
+	d, err := fsys.OpenDir(shardsRoot)
+	if err != nil {
+		return fmt.Errorf("open the directory %s to sync the new shard directories: %w", shardsRoot, err)
+	}
+	serr := d.Sync()
+	cerr := d.Close()
+	if serr != nil {
+		return fmt.Errorf("sync the directory %s after it got the new shard directories: %w", shardsRoot, serr)
+	}
+	if cerr != nil {
+		return fmt.Errorf("close the directory %s after its sync: %w", shardsRoot, cerr)
+	}
+	return nil
+}
+
 func makeDataDir(fsys vfs.FS, dir string) error {
 	info, err := fsys.Stat(dir)
 	switch {
@@ -662,9 +998,6 @@ func makeDataDir(fsys vfs.FS, dir string) error {
 	return nil
 }
 
-// server returns the state of the server of the node, which system.server
-// shows. A node in memory keeps no data on a disk, so it measures no free
-// space.
 func (n *Node) server() sysview.Server {
 	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit}
 	if !n.o.InMemory {

@@ -82,9 +82,17 @@ func (r *storageServer) stopped(t *testing.T) {
 func engineFiles(t *testing.T, dir string) map[string][]byte {
 	t.Helper()
 	out := map[string][]byte{}
-	err := filepath.WalkDir(filepath.Join(dir, stateDir, "kv"), func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(filepath.Join(dir, shardsDir), func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
+		}
+		rel, rerr := filepath.Rel(filepath.Join(dir, shardsDir), path)
+		if rerr != nil {
+			return rerr
+		}
+		parts := strings.Split(rel, string(filepath.Separator))
+		if len(parts) < 2 || parts[1] != "kv" {
+			return nil
 		}
 		b, err := os.ReadFile(path)
 		out[path] = b

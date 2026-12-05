@@ -1,15 +1,19 @@
 package harness
 
 import (
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // The operations of scriptRequests, by their numbers in the history.
@@ -161,24 +165,23 @@ func runScript(t *testing.T, reqs []txOp, want []Outcome) ([]Op, []Commit, Model
 			t.Fatalf("operation %d of the script ended with %s (%s), want %s", i, op.Outcome, op.Error, want[i])
 		}
 	}
-	rb, err := readCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := openMachine(vfs.OS{}, filepath.Join(dataDir, serverStateDir), nil)
+	globalCommits, _, _, _, err := buildEpochCommits(mr.frames)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if err := m.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	layers, err := m.layers()
+	_, byShard, err := openStopAll(dataDir, mr.byShard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ops, rb.commits, layers
+	layers, mergeVs := mergeShardLayers(byShard)
+	if len(mergeVs) > 0 {
+		t.Fatalf("mergeShardLayers: %v", mergeVs)
+	}
+	return ops, globalCommits, layers
 }
 
 // commitOf returns the index in commits of the commit whose entry inserts
@@ -533,4 +536,415 @@ func TestCheckTransactionsReportsAReadOfNoCommittedStateInARollback(t *testing.T
 	h.Response = &Response{Results: append([]StepResult{res}, h.Response.Results[1:]...)}
 	ops[opRollbackH] = h
 	checkReports(t, ops, commits, "TX-4", "operation 12 see no committed state")
+}
+
+func TestCheckTransactionsAllowsExpiredShortTTLResend(t *testing.T) {
+	ops, commits := scriptRun(t)
+	ops = slices.Clone(ops)
+	commits = slices.Clone(commits)
+
+	cIdx := commitOf(t, commits, 20)
+	e, err := logentry.DecodeEntry(commits[cIdx].LSN, commits[cIdx].Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.ForTenant("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recKey := append(prefix, "key-purge-ttl"...)
+	e.Mutations = append(slices.Clone(e.Mutations), logentry.TablePut{Key: recKey, Value: []byte("stub")})
+	firstData, err := logentry.EncodeEntry(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commits[cIdx] = Commit{LSN: commits[cIdx].LSN, Data: firstData}
+
+	pOp := ops[opPurgeTenant]
+	pReq := *pOp.Request
+	pReq.Key = "key-purge-ttl"
+	pReq.TTLSeconds = shortTTLSeconds
+	pOp.Request = &pReq
+	ops[opPurgeTenant] = pOp
+
+	// Remove the prior marker-21 ops/commits so commits stay sequential, or
+	// append a fresh second commit after all existing commits.
+	nextLSN := commits[len(commits)-1].LSN + 1
+	lastE, err := logentry.DecodeEntry(commits[len(commits)-1].LSN, commits[len(commits)-1].Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := e
+	second.LeaderTime = lastE.LeaderTime.Add(2 * time.Second)
+	secondData, err := logentry.EncodeEntry(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredCommits := append(slices.Clone(commits), Commit{LSN: nextLSN, Data: secondData})
+
+	nextIdx := ops[len(ops)-1].Ended + 1
+	pReq2 := pReq
+	res2 := *pOp.Response
+	secondOp := Op{
+		ID:       len(ops),
+		Worker:   pOp.Worker,
+		Invoked:  nextIdx,
+		Ended:    nextIdx + 1,
+		Outcome:  OK,
+		Request:  &pReq2,
+		Response: &res2,
+	}
+	expiredOps := append(slices.Clone(ops), secondOp)
+
+	vs, err := CheckTransactions(expiredOps, expiredCommits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) > 0 {
+		t.Fatalf("CheckTransactions reported %v for expired short-TTL resend, want none", vs)
+	}
+
+	// If the second commit happens before the short TTL expires without an
+	// intervening purge, TX-6 must still be reported.
+	early := second
+	early.LeaderTime = e.LeaderTime.Add(200 * time.Millisecond)
+	earlyData, err := logentry.EncodeEntry(early)
+	if err != nil {
+		t.Fatal(err)
+	}
+	earlyCommits := append(slices.Clone(commits), Commit{LSN: nextLSN, Data: earlyData})
+	checkReports(t, expiredOps, earlyCommits, "TX-6", "key-purge-ttl")
+}
+
+func TestCheckTransactionsMultiCommitMatchesUnknownReplayPurgeAndFreshResend(t *testing.T) {
+	markerIn := func(m int64) Step {
+		return Step{SQL: "INSERT INTO " + tenantMarkerTable + " (id) VALUES (?)", Params: []Value{Int64Value(m)}}
+	}
+	readKeyOp := txOp{
+		method: MethodExecuteTx,
+		tenant: "a",
+		steps: []Step{
+			{SQL: "SELECT * FROM tn0 WHERE k >= ? AND k < ?", Params: []Value{Int64Value(8), Int64Value(9)}},
+			markerIn(3),
+		},
+		key:        "key-r3",
+		ttlSeconds: longTTLSeconds,
+	}
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES (?, ?, ?, ?)", Params: []Value{Int64Value(8), StringValue("p"), NullValue(), Int64Value(startAmount)}}, markerIn(2)}},
+		readKeyOp,
+		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}, markerIn(4)}, key: "key-p4"},
+		readKeyOp,
+	}
+	baseOps, commits, _ := runScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
+
+	// Rewrite op 2 as Unknown and insert a replayed OK op returning its
+	// pre-purge response between op 2 and the keyed PURGE TENANT op 3.
+	ops := make([]Op, 0, len(baseOps)+1)
+	for idx, op := range baseOps {
+		switch idx {
+		case 2:
+			origResp := *op.Response
+			unkOp := op
+			unkOp.Outcome = Unknown
+			unkOp.Response = nil
+			ops = append(ops, unkOp)
+
+			replayReq := *op.Request
+			replayResp := origResp
+			replayResp.Replayed = true
+			ops = append(ops, Op{
+				ID:       99,
+				Worker:   op.Worker,
+				Invoked:  op.Ended + 1,
+				Ended:    op.Ended + 2,
+				Outcome:  OK,
+				Request:  &replayReq,
+				Response: &replayResp,
+			})
+		case 3, 4:
+			shifted := op
+			shifted.Invoked += 2
+			shifted.Ended += 2
+			ops = append(ops, shifted)
+		default:
+			ops = append(ops, op)
+		}
+	}
+
+	vs, err := CheckTransactions(ops, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) > 0 {
+		t.Fatalf("CheckTransactions reported %v on Unknown -> Replayed -> Keyed Purge -> Fresh Resend, want none", vs)
+	}
+
+	// Verify TX-3 is still caught when the fresh post-purge resend lies about its rows.
+	badOps := slices.Clone(ops)
+	last := badOps[len(badOps)-1]
+	badResp := *last.Response
+	badResults := slices.Clone(badResp.Results)
+	badResults[0] = ops[3].Response.Results[0] // 1 pre-purge row instead of 0
+	badResp.Results = badResults
+	last.Response = &badResp
+	badOps[len(badOps)-1] = last
+	checkReports(t, badOps, commits, "TX-3", "returned other rows")
+}
+
+func TestCheckTransactionsMultiCommitPrefersCommittedOKOverUncommittedUnknown(t *testing.T) {
+	markerIn := func(m int64) Step {
+		return Step{SQL: "INSERT INTO " + tenantMarkerTable + " (id) VALUES (?)", Params: []Value{Int64Value(m)}}
+	}
+	readKeyOp := txOp{
+		method: MethodExecuteTx,
+		tenant: "a",
+		steps: []Step{
+			{SQL: "SELECT * FROM tn0 WHERE k >= ? AND k < ?", Params: []Value{Int64Value(8), Int64Value(9)}},
+			markerIn(3),
+		},
+		key:        "key-r3",
+		ttlSeconds: longTTLSeconds,
+	}
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES (?, ?, ?, ?)", Params: []Value{Int64Value(8), StringValue("p"), NullValue(), Int64Value(startAmount)}}, markerIn(2)}},
+		readKeyOp,
+		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}, markerIn(4)}, key: "key-p4"},
+		readKeyOp,
+	}
+	baseOps, commits, _ := runScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
+
+	// Insert an overlapping Unknown send of key-r3 immediately before op 2 so
+	// both overlap the first commit window while ops[2] and ops[4] are the two
+	// non-replayed OK sends that actually committed before and after purge.
+	ops := make([]Op, 0, len(baseOps)+1)
+	for idx, op := range baseOps {
+		switch idx {
+		case 0, 1:
+			ops = append(ops, op)
+		case 2:
+			unkReq := *op.Request
+			ops = append(ops, Op{
+				ID:      98,
+				Worker:  op.Worker,
+				Invoked: op.Invoked,
+				Ended:   op.Invoked + 1,
+				Outcome: Unknown,
+				Request: &unkReq,
+			})
+			shifted := op
+			shifted.Invoked += 2
+			shifted.Ended += 2
+			ops = append(ops, shifted)
+		default:
+			shifted := op
+			shifted.Invoked += 2
+			shifted.Ended += 2
+			ops = append(ops, shifted)
+		}
+	}
+
+	vs, err := CheckTransactions(ops, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) > 0 {
+		t.Fatalf("CheckTransactions reported %v on overlapping Unknown before two OK commits across purge, want none", vs)
+	}
+
+	// Verify TX-3 is still caught when the second OK commit lies about its rows.
+	badOps := slices.Clone(ops)
+	last := badOps[len(badOps)-1]
+	badResp := *last.Response
+	badResults := slices.Clone(badResp.Results)
+	badResults[0] = ops[3].Response.Results[0]
+	badResp.Results = badResults
+	last.Response = &badResp
+	badOps[len(badOps)-1] = last
+	checkReports(t, badOps, commits, "TX-3", "returned other rows")
+}
+
+func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
+	sm := shardmap.Default()
+	// Pick 4 distinct tenants mapping to 4 distinct Data Shards.
+	byShard := map[string]string{}
+	for idx := range 200 {
+		tn := fmt.Sprintf("tenant-%d", idx)
+		sid := sm.ShardForTenant(tn)
+		if _, ok := byShard[sid]; !ok {
+			byShard[sid] = tn
+		}
+		if len(byShard) == 4 {
+			break
+		}
+	}
+	if len(byShard) < 4 {
+		t.Fatal("failed to find 4 distinct shards")
+	}
+	shards := make([]string, 0, 4)
+	for sid := range byShard {
+		shards = append(shards, sid)
+	}
+	slices.Sort(shards)
+
+	// Start from a real setup commit containing tn0 schema, then append
+	// 11 distinct versions per shard (> 10^4 > 4096 total combinations).
+	setupOps, setupCommits, _ := runScript(t, []txOp{
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
+	}, []Outcome{OK})
+
+	setupShardOf := make(map[logentry.LSN]string, len(setupCommits))
+	for _, cm := range setupCommits {
+		setupShardOf[cm.LSN] = shardmap.MetaID
+	}
+	c, err := checkTransactionsMulti(setupOps, setupCommits, setupShardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ops = append(slices.Clone(c.ops), Op{
+		ID:      99,
+		Worker:  0,
+		Invoked: setupOps[len(setupOps)-1].Ended + 1,
+		Ended:   setupOps[len(setupOps)-1].Ended + 2,
+		Outcome: OK,
+		Request: &Request{
+			Method: MethodQuery,
+			Steps:  []Step{{SQL: "SELECT * FROM tn0 ORDER BY k"}},
+		},
+	})
+	c.marker = make([]int64, len(c.ops))
+	c.byMarker = map[int64]int{}
+	if err := c.readRequests(); err != nil {
+		t.Fatal(err)
+	}
+	lastSetupLSN := setupCommits[len(setupCommits)-1].LSN
+	c.committed[0] = []logentry.LSN{lastSetupLSN}
+	tn0 := c.model.version("tn0", lastSetupLSN).table
+	if tn0 == nil {
+		t.Fatal("tn0 table missing from setup model")
+	}
+
+	var curRows [][]Value
+	nextLSN := lastSetupLSN + 1
+	var midTarget map[string]logentry.LSN
+	// Build 11 rounds across the 4 shards; record a snapshot near round 5
+	// with a 1-commit skew on shards[1] and shards[2].
+	var roundLSNs [11][4]logentry.LSN
+	for r := range 11 {
+		for sIdx, sid := range shards {
+			tn := byShard[sid]
+			k := int64(r*10 + sIdx + 1)
+			row := []Value{StringValue(tn), Int64Value(k), StringValue(fmt.Sprintf("w-%d-%d", r, sIdx)), BoolValue(true), Int64Value(100)}
+			curRows = append(slices.Clone(curRows), row)
+			c.lsns = append(c.lsns, nextLSN)
+			c.shardOf[nextLSN] = sid
+			c.model.versions["tn0"] = append(c.model.versions["tn0"], &tableVersion{lsn: nextLSN, table: tn0, rows: slices.Clone(curRows)})
+			roundLSNs[r][sIdx] = nextLSN
+			nextLSN++
+		}
+	}
+	midTarget = map[string]logentry.LSN{
+		shards[0]: roundLSNs[5][0],
+		shards[1]: roundLSNs[6][1], // +1 ahead of pivot
+		shards[2]: roundLSNs[4][2], // -1 behind pivot
+		shards[3]: roundLSNs[5][3],
+	}
+
+	// Build expected rows for midTarget.
+	var wantRows [][]Value
+	for _, sid := range shards {
+		sv := c.model.version("tn0", midTarget[sid])
+		for _, row := range sv.rows {
+			if tn, ok := rowTenantString(tn0, row); ok && sm.ShardForTenant(tn) == sid {
+				wantRows = append(wantRows, row)
+			}
+		}
+	}
+
+	q, ok := c.statements[1][0].(*syntax.Query)
+	if !ok {
+		t.Fatalf("statement type = %T, want *syntax.Query", c.statements[1][0])
+	}
+	spec := readSpec{q: q, tables: []string{"tn0"}}
+	done := []int{0}
+	matched, err := c.matchCrossTenantIn(1, []observation{{spec: spec, exists: true, rows: rowSet(wantRows)}}, done)
+	if err != nil {
+		t.Fatalf("matchCrossTenantIn: %v", err)
+	}
+	if !matched {
+		t.Fatal("matchCrossTenantIn returned false on wide skewed multi-shard snapshot, want true")
+	}
+
+	// A bogus row that never existed on any shard must still return false.
+	bogusRows := append(slices.Clone(wantRows), []Value{StringValue(byShard[shards[0]]), Int64Value(99999), StringValue("bogus"), BoolValue(false), Int64Value(1)})
+	bogusMatched, err := c.matchCrossTenantIn(1, []observation{{spec: spec, exists: true, rows: rowSet(bogusRows)}}, done)
+	if err != nil {
+		t.Fatalf("matchCrossTenantIn bogus: %v", err)
+	}
+	if bogusMatched {
+		t.Fatal("matchCrossTenantIn returned true for nonexistent row, want false")
+	}
+}
+
+func TestMergeShardLayersPendingDropVsOrphanRows(t *testing.T) {
+	m := scriptState(t)
+	tbl := tableOf(t, m, "t0")
+	descKey := string(catalog.DescriptorKey(tbl.ID))
+	nameKey := string(catalog.NameKey(catalog.PublicID, "t0"))
+	rowSpan := access.RowSpan(tbl.ID)
+	var rowKey, rowVal string
+	for k, v := range m.Tables {
+		if rowSpan.Contains([]byte(k)) {
+			rowKey, rowVal = k, v
+			break
+		}
+	}
+	if rowKey == "" {
+		t.Fatal("no row key found for t0 in scriptState")
+	}
+
+	metaTables := map[string]string{}
+	for k, v := range m.Tables {
+		if isCatalogKey([]byte(k)) && k != descKey && k != nameKey {
+			metaTables[k] = v
+		}
+	}
+
+	// Case 1: meta dropped t0, shard_1 still holds t0's descriptor and row.
+	shard1PendingDrop := map[string]string{
+		descKey: m.Tables[descKey],
+		rowKey:  rowVal,
+	}
+	merged, mergeVs := mergeShardLayers(map[string]Model{
+		shardmap.MetaID: {Tables: metaTables},
+		"shard_1":       {Tables: shard1PendingDrop},
+	})
+	if len(mergeVs) > 0 {
+		t.Fatalf("unexpected merge violations for pending drop: %+v", mergeVs)
+	}
+	if _, ok := merged.Tables[rowKey]; ok {
+		t.Fatalf("pending-drop row %x was not excluded from merged tables", []byte(rowKey))
+	}
+	if vs := CheckState(merged); len(vs) > 0 {
+		t.Fatalf("expected 0 CheckState violations for pending drop, got: %+v", vs)
+	}
+
+	// Case 2: neither meta nor shard_1 has t0's descriptor, so the row is an orphan.
+	shard1Orphan := map[string]string{
+		rowKey: rowVal,
+	}
+	mergedOrphan, mergeVs := mergeShardLayers(map[string]Model{
+		shardmap.MetaID: {Tables: metaTables},
+		"shard_1":       {Tables: shard1Orphan},
+	})
+	if len(mergeVs) > 0 {
+		t.Fatalf("unexpected merge violations for orphan check: %+v", mergeVs)
+	}
+	if _, ok := mergedOrphan.Tables[rowKey]; !ok {
+		t.Fatalf("orphan row %x was wrongly excluded from merged tables", []byte(rowKey))
+	}
+	orphanVs := CheckState(mergedOrphan)
+	stateReports(t, orphanVs, "which has no descriptor:")
 }

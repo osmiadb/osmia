@@ -268,7 +268,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		}
 		var changed *engineChange
 		if life.engineFlip != nil {
-			c, err := flipEngine(filepath.Join(l.dataDir, serverStateDir, engineDir), *life.engineFlip)
+			c, err := flipEngine(filepath.Join(l.dataDir, serverShardsDir), *life.engineFlip)
 			if err != nil {
 				return 0, fmt.Errorf("change a bit of a committed file of the storage engine before life %d: %w", i, err)
 			}
@@ -575,7 +575,7 @@ func (l *serverLives) fill(ctx context.Context, p *serverProcess, injected strin
 		if i == fillerLimit {
 			return fmt.Errorf("the fault of the life did not land after %d batches after the workers of the load", fillerLimit)
 		}
-		if _, err := c.sendOp(ctx, 0, l.driver(), fillerOp(l.fillers), l.rec); err != nil {
+		if _, _, err := c.sendOp(ctx, 0, l.driver(), fillerOp(l.fillers), l.rec); err != nil {
 			return err
 		}
 		l.fillers++

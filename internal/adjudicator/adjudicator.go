@@ -67,10 +67,18 @@ type Config struct {
 	Clock clock.Clock
 	// LeaderTime is the leader time of the last entry before the term. The
 	// leader time of each entry of the term is at it or after it.
+	// LeaderClock, when non-nil, is shared across Adjudicators on the node so
+	// LeaderTime and uuidv7() remain monotonic across shards.
+	LeaderClock *LeaderClock
+	// LeaderTime is the leader time of the last entry before the term, or
+	// the zero Time before the first entry, when LeaderClock is nil.
 	LeaderTime time.Time
 	// Floor is the LSN of the last entry before the term. Every snapshot of
 	// a request of the term is at Floor or after it.
 	Floor logentry.LSN
+	// CatalogVersion is the catalog version already applied before the term,
+	// or 0 before any catalog update.
+	CatalogVersion logentry.LSN
 	// ObjectIDs is the highest object ID that the instance gave before the
 	// term.
 	ObjectIDs uint64
@@ -94,10 +102,12 @@ type Adjudicator struct {
 	// or the floor before the first one. Only the holder of the token of
 	// serial uses it.
 	appended logentry.LSN
-	// catalog is the LSN of the last entry of the term that changed the
-	// catalog, or 0 when none did. Only the holder of the token of serial
-	// uses it.
-	catalog logentry.LSN
+	// catalog is the catalog version of the last entry of the term that
+	// changed the catalog, or 0 when none did. catalogLSN is the LSN of that
+	// entry on this Adjudicator's journal. Only the holder of the token of
+	// serial uses them.
+	catalog    logentry.LSN
+	catalogLSN logentry.LSN
 	// history is the history of the entries of the term. Only the holder
 	// of the token of serial uses it.
 	history history
@@ -114,17 +124,27 @@ type Adjudicator struct {
 
 // Start starts the Adjudicator of a term on c.
 func Start(c Config) *Adjudicator {
+	lc := c.LeaderClock
+	if lc == nil {
+		lc = NewLeaderClock(c.Clock, c.LeaderTime)
+	}
+	var catalogLSN logentry.LSN
+	if c.CatalogVersion > 0 {
+		catalogLSN = c.Floor
+	}
 	a := &Adjudicator{
-		journal:  c.Journal,
-		closed:   c.Closed,
-		clock:    NewLeaderClock(c.Clock, c.LeaderTime),
-		metrics:  c.Metrics,
-		serial:   make(chan struct{}, 1),
-		appended: c.Floor,
-		history:  history{floor: c.Floor, max: maxHistoryBytes},
-		ids:      objectIDs{highest: c.ObjectIDs},
-		counters: counters{held: map[string]*counter{}, max: maxHeldCounters, flush: flushCounters, floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
-		waits:    newWaits(),
+		journal:    c.Journal,
+		closed:     c.Closed,
+		clock:      lc,
+		metrics:    c.Metrics,
+		serial:     make(chan struct{}, 1),
+		appended:   c.Floor,
+		catalog:    c.CatalogVersion,
+		catalogLSN: catalogLSN,
+		history:    history{floor: c.Floor, max: maxHistoryBytes},
+		ids:        objectIDs{highest: c.ObjectIDs},
+		counters:   counters{held: map[string]*counter{}, max: maxHeldCounters, flush: flushCounters, floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
+		waits:      newWaits(),
 	}
 	if a.metrics == nil {
 		a.metrics = noMetrics{}
@@ -325,19 +345,24 @@ func (a *Adjudicator) decide(ctx context.Context, p prepared) (commitrequest.Ans
 	if p.req.NoWrite() {
 		return commitrequest.Answer{Kind: commitrequest.Committed}, nil, nil
 	}
-	if p.req.Catalog < a.catalog {
-		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.catalog}, nil, nil
+	if p.req.Catalog < a.catalog || (p.req.ChangesCatalog && p.req.CatalogVersion > 0 && p.req.CatalogVersion <= a.catalog) {
+		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.catalogLSN}, nil, nil
 	}
 	now := a.clock.Now()
 	mutations, filled := a.fill(p.req.Mutations, p.req.Marks, now)
-	lsn, err := a.append(ctx, now, mutations)
+	lsn, err := a.append(ctx, now, p.req.CatalogVersion, mutations)
 	if err != nil {
 		return commitrequest.Answer{}, nil, err
 	}
 	a.counters.appended(lsn, filled, p.req.Mutations)
 	a.history.add(lsn, p.writes)
 	if p.req.ChangesCatalog {
-		a.catalog = lsn
+		a.catalogLSN = lsn
+		if p.req.CatalogVersion > 0 {
+			a.catalog = p.req.CatalogVersion
+		} else {
+			a.catalog = lsn
+		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
 	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn}, nil, nil
@@ -391,8 +416,8 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 //
 // When append fails, the entry has no LSN, and the Journal never commits it.
 // It fails with LEADER_UNAVAILABLE when the Journal is closed.
-func (a *Adjudicator) append(ctx context.Context, now time.Time, mutations []logentry.Mutation) (logentry.LSN, error) {
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: now, Mutations: mutations})
+func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion logentry.LSN, mutations []logentry.Mutation) (logentry.LSN, error) {
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: now, CatalogVersion: catalogVersion, Mutations: mutations})
 	if err != nil {
 		return 0, fmt.Errorf("encode the entry of %d mutations: %w", len(mutations), err)
 	}

@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -227,6 +228,10 @@ type txOp struct {
 	// probe says that the request is an intentional boundary test that
 	// expects INVALID_REQUEST.
 	probe bool
+	// minLatestCatalog asks the worker to attach the latest catalog version
+	// seen from a prior DDL response via x-osmia-min-catalog-version.
+	minLatestCatalog  bool
+	minCatalogVersion string
 }
 
 // planner makes the requests of the load. It gives each batch that writes
@@ -282,8 +287,16 @@ func newTxLoad(seed Seed) txLoad {
 	for i := range setupTenantTables + tr.IntN(2) {
 		p.tenantTables = append(p.tenantTables, fmt.Sprintf("%s%d", tenantTablePrefix, i))
 	}
-	for i := range 2 + tr.IntN(3) {
-		p.tenants = append(p.tenants, fmt.Sprintf("tenant-%d", i))
+	wantTenants := 2 + tr.IntN(3)
+	seenShards := map[string]bool{}
+	for idx := 0; len(p.tenants) < wantTenants; idx++ {
+		cand := fmt.Sprintf("tenant-%d", idx)
+		sid := shardmap.Default().ShardForTenant(cand)
+		if seenShards[sid] {
+			continue
+		}
+		seenShards[sid] = true
+		p.tenants = append(p.tenants, cand)
 	}
 	typeShape := seed.Rand(streamTypeShape)
 	p.types = newTypeLoad(typeShape, p.hot)
@@ -307,7 +320,7 @@ func newTxLoad(seed Seed) txLoad {
 
 	l.setup = []txOp{
 		p.ddlOp(ddlSteps),
-		{method: MethodExecuteTx, steps: p.marked(sharedSteps)},
+		{method: MethodExecuteTx, steps: p.marked(sharedSteps), minLatestCatalog: true},
 	}
 	for _, tn := range p.tenants {
 		var tenantSteps []Step
@@ -315,7 +328,7 @@ func newTxLoad(seed Seed) txLoad {
 			tenantSteps = append(tenantSteps, p.hotRows(name, tn))
 		}
 		tenantSteps = append(tenantSteps, p.ruleTenantSetup(tn)...)
-		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps)})
+		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), minLatestCatalog: true})
 	}
 	for w := range workers {
 		rng := seed.Rand(streamWorker + uint64(w))
@@ -362,6 +375,9 @@ func newTxLoad(seed Seed) txLoad {
 				op.limit = time.Duration(1 + rng.Int64N(int64(2*time.Millisecond)))
 			}
 			tw.ops = append(tw.ops, p.sendMode(modes, op))
+			if follow, ok := p.postDDLFollowUp(rng, op); ok {
+				tw.ops = append(tw.ops, follow)
+			}
 		}
 		l.workers = append(l.workers, tw)
 	}
@@ -415,7 +431,7 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 		return batch(p.markedIn(tn, append(p.reads(rng, scope), p.writes(rng, tn)...)))
 	case k < 86:
 		readScope := p.tenantTables
-		if tn == "" {
+		if tn == "" && rng.IntN(2) == 0 {
 			readScope = p.all()
 		}
 		return txOp{method: MethodQuery, tenant: tn, steps: []Step{p.read(rng, readScope)}}
@@ -439,6 +455,39 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 		return p.ddlOp([]Step{{SQL: createData(name, rng.IntN(2) == 0)}})
 	}
 	return p.ddlOp(p.dropOrCreate(rng))
+}
+
+// postDDLFollowUp returns an immediate follow-up Query or ExecuteTx on a
+// newly created permanent table so post-DDL reads and writes are exercised both
+// with and without x-osmia-min-catalog-version.
+func (p *planner) postDDLFollowUp(rng *rand.Rand, op txOp) (txOp, bool) {
+	if op.method != MethodExecuteTx || len(op.steps) != 1 || !strings.HasPrefix(op.steps[0].SQL, "CREATE TABLE ") {
+		return txOp{}, false
+	}
+	name := createdTable(op.steps[0].SQL)
+	if name == "" || slices.Contains(p.dropped, name) {
+		return txOp{}, false
+	}
+	tn := ""
+	if isTenantTable(name) {
+		tn = p.tenants[rng.IntN(len(p.tenants))]
+	}
+	minLatest := rng.IntN(2) == 0
+	if rng.IntN(2) == 0 {
+		return txOp{
+			method:           MethodQuery,
+			tenant:           tn,
+			steps:            []Step{{SQL: "SELECT * FROM " + name + " WHERE k = ?", Params: []Value{p.hotKey(rng)}}},
+			minLatestCatalog: minLatest,
+		}, true
+	}
+	ins, _ := p.insert(rng, name, 0, tn)
+	return txOp{
+		method:           MethodExecuteTx,
+		tenant:           tn,
+		steps:            p.markedIn(tn, []Step{ins}),
+		minLatestCatalog: minLatest,
+	}, true
 }
 
 // removal returns statements that remove rows in a batch with the tenant ID
@@ -821,11 +870,18 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 			}
 			in.Statements = append(in.Statements, &osmiav1.SqlStep{Sql: s.SQL, Params: params})
 		}
-		out, err := c.db.ExecuteTx(ctx, in)
+		callCtx, info := connect.NewClientContext(ctx)
+		if req.MinCatalogVersion != "" {
+			info.RequestHeader().Set("x-osmia-min-catalog-version", req.MinCatalogVersion)
+		}
+		out, err := c.db.ExecuteTx(callCtx, in)
 		if err != nil {
 			return nil, err
 		}
 		res := &Response{Replayed: out.GetReplayed()}
+		if vals := info.ResponseHeader().Values("x-osmia-catalog-version"); len(vals) > 0 {
+			res.CatalogVersion = vals[0]
+		}
 		for _, r := range out.GetResults() {
 			sr, err := resultOf(r.GetCount(), r.GetRows().GetColumns(), r.GetRows().GetRows())
 			if err != nil {
@@ -842,7 +898,11 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if err != nil {
 			return nil, err
 		}
-		stream, err := c.db.Query(ctx, &osmiav1.QueryRequest{Sql: req.Steps[0].SQL, Params: params, Tenant: req.Tenant})
+		callCtx, info := connect.NewClientContext(ctx)
+		if req.MinCatalogVersion != "" {
+			info.RequestHeader().Set("x-osmia-min-catalog-version", req.MinCatalogVersion)
+		}
+		stream, err := c.db.Query(callCtx, &osmiav1.QueryRequest{Sql: req.Steps[0].SQL, Params: params, Tenant: req.Tenant})
 		if err != nil {
 			return nil, err
 		}
@@ -975,6 +1035,7 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 			c.close()
 		}
 	}()
+	var lastCatalogVersion string
 	for _, p := range ops {
 		e := entry
 		if p.method == MethodTransaction {
@@ -990,15 +1051,28 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 		if p.wait > 0 {
 			<-clock.NewTimer(clock.Real{}, p.wait).C()
 		}
-		o, err := c.sendOp(ctx, life, w, p, rec)
+		if p.minLatestCatalog && lastCatalogVersion != "" {
+			p.minCatalogVersion = lastCatalogVersion
+		}
+		o, ver, err := c.sendOp(ctx, life, w, p, rec)
 		if err != nil {
 			return err
+		}
+		if ver != "" {
+			lastCatalogVersion = ver
 		}
 		again := p
 		again.cut, again.wait = nil, 0
 		for n := 0; o == Unknown && p.key != "" && n < maxResends; n++ {
-			if o, err = c.sendOp(ctx, life, w, again, rec); err != nil {
+			if p.minLatestCatalog && lastCatalogVersion != "" {
+				again.minCatalogVersion = lastCatalogVersion
+			}
+			var rver string
+			if o, rver, err = c.sendOp(ctx, life, w, again, rec); err != nil {
 				return err
+			}
+			if rver != "" {
+				lastCatalogVersion = rver
 			}
 		}
 	}
@@ -1006,16 +1080,25 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 }
 
 // sendOp sends the request p as worker w of the life life, records it in
-// rec, as sendAll does, and returns its outcome. After a cut of its
-// connections, the client connects again for its next request.
-func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *recorder) (Outcome, error) {
-	req := &Request{Method: p.method, EntryPoint: c.entry, Life: life, Tenant: p.tenant, Key: p.key, TTLSeconds: p.ttlSeconds}
+// rec, as sendAll does, and returns its outcome and any catalog version header.
+// After a cut of its connections, the client connects again for its next
+// request.
+func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *recorder) (Outcome, string, error) {
+	req := &Request{
+		Method:            p.method,
+		EntryPoint:        c.entry,
+		Life:              life,
+		Tenant:            p.tenant,
+		Key:               p.key,
+		TTLSeconds:        p.ttlSeconds,
+		MinCatalogVersion: p.minCatalogVersion,
+	}
 	if p.method != MethodTransaction {
 		req.Steps = p.steps
 	}
 	op, err := rec.request(w, req)
 	if err != nil {
-		return "", fmt.Errorf("worker %d: record the start of a request: %w", w, err)
+		return "", "", fmt.Errorf("worker %d: record the start of a request: %w", w, err)
 	}
 	var end Event
 	if p.method == MethodTransaction {
@@ -1024,15 +1107,19 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		end, err = c.sendRequest(ctx, req, p)
 	}
 	if err != nil {
-		return "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+		return "", "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 	}
 	rec.answer(op, w, end)
 	if end.Cut {
 		if err := c.reconnect(); err != nil {
-			return "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+			return "", "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 		}
 	}
-	return Outcome(end.Type), nil
+	var ver string
+	if end.Response != nil {
+		ver = end.Response.CatalogVersion
+	}
+	return Outcome(end.Type), ver, nil
 }
 
 // sendRequest sends the batch or the Query req of p, and returns the end of

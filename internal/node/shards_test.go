@@ -1,0 +1,863 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+)
+
+func distinctShardTenants(t *testing.T) (tenantA, tenantB tenant.ID, shardA, shardB string) {
+	t.Helper()
+	sm := shardmap.Default()
+	for i := range 200 {
+		raw := fmt.Sprintf("tenant-%03d", i)
+		cand, err := tenant.Parse(raw, "test tenant")
+		if err != nil {
+			t.Fatalf("parse tenant: %v", err)
+		}
+		sid := sm.ShardForTenant(raw)
+		if shardA == "" {
+			tenantA, shardA = cand, sid
+			continue
+		}
+		if sid != shardA {
+			tenantB, shardB = cand, sid
+			return tenantA, tenantB, shardA, shardB
+		}
+	}
+	t.Fatal("failed to find two tenants mapped to distinct data shards")
+	return tenant.ID{}, tenant.ID{}, "", ""
+}
+
+func scrapeMetricLines(t *testing.T, reg *metrics.Registry) map[string]string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	lines := make(map[string]string)
+	for line := range strings.SplitSeq(rec.Body.String(), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, _, ok := strings.Cut(line, " ")
+		if ok {
+			lines[name] = line
+		}
+	}
+	return lines
+}
+
+// Open creates the canonical 10-shard directory layout under <DataDir>/shards/<shard_id>
+// alongside the single node-wide WAL directory <DataDir>/wal.
+func TestTenShardTopologyAndDiskLayout(t *testing.T) {
+	h, _, codes := testHalter()
+	dir := filepath.Join(t.TempDir(), "data")
+	n, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	if err != nil {
+		t.Fatalf("open node: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Errorf("close node: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("unexpected exit codes: %v", *codes)
+		}
+	})
+
+	wantIDs := []string{
+		"meta", "shard_0",
+		"shard_1", "shard_2", "shard_3", "shard_4",
+		"shard_5", "shard_6", "shard_7", "shard_8",
+	}
+	if got := AllShardIDs(); !slices.Equal(got, wantIDs) {
+		t.Fatalf("AllShardIDs() = %v, want %v", got, wantIDs)
+	}
+	if len(n.shards) != 10 || len(n.dataShards) != 9 {
+		t.Fatalf("shard counts = (%d total, %d data), want (10, 9)", len(n.shards), len(n.dataShards))
+	}
+	if _, err := (vfs.OS{}).Stat(filepath.Join(dir, WALDir)); err != nil {
+		t.Fatalf("stat wal dir: %v", err)
+	}
+	for _, id := range wantIDs {
+		sdir := ShardDir(dir, id)
+		for _, sub := range []string{"kv", "streams"} {
+			if info, err := (vfs.OS{}).Stat(filepath.Join(sdir, sub)); err != nil || !info.IsDir() {
+				t.Fatalf("expected dir %s: err=%v", filepath.Join(sdir, sub), err)
+			}
+		}
+	}
+
+	lead, err := n.Lead(t.Context())
+	if err != nil {
+		t.Fatalf("lead: %v", err)
+	}
+	if lead != n.meta.proc {
+		t.Fatalf("Lead returned non-meta processor")
+	}
+}
+
+// ShardMap is persisted in meta across restarts, and a corrupted ShardMap
+// record in meta fails Lead with diskerr.ErrDataCorrupted.
+func TestShardMapPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
+	h, _, codes := testHalter()
+	dir := filepath.Join(t.TempDir(), "data")
+
+	n, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	if err != nil {
+		t.Fatalf("open node: %v", err)
+	}
+	if _, err := n.Lead(t.Context()); err != nil {
+		t.Fatalf("lead: %v", err)
+	}
+	if err := n.Close(t.Context(), true); err != nil {
+		t.Fatalf("close node: %v", err)
+	}
+
+	n2, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	if err != nil {
+		t.Fatalf("reopen node: %v", err)
+	}
+	if _, err := n2.Lead(t.Context()); err != nil {
+		t.Fatalf("reopen lead: %v", err)
+	}
+	data, err := logentry.EncodeEntry(logentry.Entry{
+		LeaderTime: n2.meta.machine.Views().LeaderTime().Add(time.Second),
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.ShardMapKey(), Value: []byte("corrupt-shard-map")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("encode corrupt shard map entry: %v", err)
+	}
+	lsn, err := n2.meta.log.Append(t.Context(), data)
+	if err != nil {
+		t.Fatalf("append corrupt shard map: %v", err)
+	}
+	if err := n2.meta.log.WaitCommitted(t.Context(), lsn); err != nil {
+		t.Fatalf("wait corrupt shard map commit: %v", err)
+	}
+	if err := n2.Close(t.Context(), true); err != nil {
+		t.Fatalf("close before corruption check: %v", err)
+	}
+
+	n3, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	if err != nil {
+		t.Fatalf("open corrupted node: %v", err)
+	}
+	defer func() {
+		if err := n3.Close(t.Context(), false); err != nil {
+			t.Errorf("close corrupted node: %v", err)
+		}
+	}()
+	_, err = n3.Lead(t.Context())
+	if !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("Lead with corrupted ShardMap = %v, want errors.Is(_, ErrDataCorrupted)", err)
+	}
+	if len(*codes) != 0 {
+		t.Errorf("unexpected exit codes: %v", *codes)
+	}
+}
+
+// Normal DDL commits with one CommitLog fsync without waiting for Data Shards.
+func TestDDLCommitsWithSingleCommitLogFsync(t *testing.T) {
+	h, _, codes := testHalter()
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatalf("new metrics registry: %v", err)
+	}
+	dir := filepath.Join(t.TempDir(), "data")
+	n, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Metrics: reg, Stop: h.Stop})
+	if err != nil {
+		t.Fatalf("open node: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Errorf("close node: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("unexpected exit codes: %v", *codes)
+		}
+	})
+	lead, err := n.Lead(t.Context())
+	if err != nil {
+		t.Fatalf("lead: %v", err)
+	}
+
+	before := scrapeMetricLines(t, reg)["osmia_commitlog_fsync_duration_seconds_count"]
+	_, meta1, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		{SQL: "CREATE TABLE t1 (id INT64, tn STRING, PRIMARY KEY (id)) TENANT BY tn"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("CREATE TABLE t1: %v", err)
+	}
+	after := scrapeMetricLines(t, reg)["osmia_commitlog_fsync_duration_seconds_count"]
+	if !meta1.DDL {
+		t.Fatalf("expected DDL=true in TxMeta")
+	}
+	var prevCount, curCount int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(before, "osmia_commitlog_fsync_duration_seconds_count "), "%d", &prevCount); err != nil {
+		t.Fatalf("parse before fsync count %q: %v", before, err)
+	}
+	if _, err := fmt.Sscanf(strings.TrimPrefix(after, "osmia_commitlog_fsync_duration_seconds_count "), "%d", &curCount); err != nil {
+		t.Fatalf("parse after fsync count %q: %v", after, err)
+	}
+	if curCount-prevCount != 1 {
+		t.Fatalf("DDL waited for %d CommitLog fsyncs, want 1", curCount-prevCount)
+	}
+}
+
+// Before Meta commits catalog version V_{k+1}, every Data Shard must have
+// applied at least V_k.
+func TestSchemaLeaseWaitsForAllDataShardsBeforeNextDDL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, codes := testHalter()
+		n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop})
+		if err != nil {
+			t.Fatalf("open node: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := n.Close(context.Background(), true); err != nil {
+				t.Errorf("close node: %v", err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected exit codes: %v", *codes)
+			}
+		})
+		lead, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatalf("lead: %v", err)
+		}
+
+		_, meta1, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+			{SQL: "CREATE TABLE t1 (id INT64, tn STRING, PRIMARY KEY (id)) TENANT BY tn"},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("CREATE TABLE t1: %v", err)
+		}
+		if !meta1.DDL {
+			t.Fatalf("expected DDL=true in TxMeta")
+		}
+
+		v1 := n.meta.catalogVersion()
+		for _, sh := range n.dataShards {
+			if got := sh.catalogVersion(); got >= v1 {
+				t.Fatalf("data shard %q unexpectedly synced eagerly to %d >= %d right after DDL V_1", sh.id, got, v1)
+			}
+		}
+
+		// Acquire syncGate on one Data Shard to force deterministic ordering:
+		// DDL V_2 must block until syncGate is released so every Data Shard applies V_1.
+		blockedShard := n.byID["shard_3"]
+		blockedShard.syncGate <- struct{}{}
+
+		calls := testworkers.Start(1, func(int) error {
+			_, _, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+				{SQL: "CREATE TABLE t2 (id INT64, tn STRING, PRIMARY KEY (id)) TENANT BY tn"},
+			}, nil, nil)
+			return err
+		})
+		synctest.Wait()
+
+		if got := n.meta.catalogVersion(); got != v1 {
+			<-blockedShard.syncGate
+			_ = calls.Wait()
+			t.Fatalf("meta advanced to %d while shard_3 was held below %d", got, v1)
+		}
+
+		<-blockedShard.syncGate
+		if err := calls.Wait(); err != nil {
+			t.Fatalf("CREATE TABLE t2: %v", err)
+		}
+		for _, sh := range n.dataShards {
+			if got := sh.catalogVersion(); got < v1 {
+				t.Fatalf("after V_2 commit, data shard %q catalog = %d < v1 (%d)", sh.id, got, v1)
+			}
+		}
+	})
+}
+
+// Stalling writes on one tenant shard does not block writes on another tenant shard.
+func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, codes := testHalter()
+		n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop})
+		if err != nil {
+			t.Fatalf("open node: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := n.Close(context.Background(), true); err != nil {
+				t.Errorf("close node: %v", err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected exit codes: %v", *codes)
+			}
+		})
+		lead, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatalf("lead: %v", err)
+		}
+		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+			{SQL: "CREATE TABLE items (id INT64, tn STRING, v STRING, PRIMARY KEY (id)) TENANT BY tn"},
+		}, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE items: %v", err)
+		}
+
+		tenantA, tenantB, shardA, shardB := distinctShardTenants(t)
+
+		// Catch up both shards first, then lock Alone on shard A to stall commits on shard A.
+		if err := n.router.CatchUpCatalog(t.Context(), 0, shardA, shardB); err != nil {
+			t.Fatalf("catch up shards: %v", err)
+		}
+		alone, err := n.byID[shardA].adj.Alone(t.Context())
+		if err != nil {
+			t.Fatalf("acquire Alone on %s: %v", shardA, err)
+		}
+
+		// Start a concurrent write on tenant A (must block on shardA.adj).
+		callsA := testworkers.Start(1, func(int) error {
+			_, err := lead.ExecuteTx(t.Context(), tenantA, []queryprocessor.Step{
+				{SQL: "INSERT INTO items (id, v) VALUES (1, 'a')"},
+			}, nil, nil)
+			return err
+		})
+		synctest.Wait()
+
+		// Write on tenant B must commit cleanly while tenant A is blocked on shard A.
+		if _, err := lead.ExecuteTx(t.Context(), tenantB, []queryprocessor.Step{
+			{SQL: "INSERT INTO items (id, v) VALUES (2, 'b')"},
+		}, nil, nil); err != nil {
+			alone.End()
+			_ = callsA.Wait()
+			t.Fatalf("ExecuteTx on tenant B (%s) while %s was stalled: %v", shardB, shardA, err)
+		}
+
+		alone.End()
+		if err := callsA.Wait(); err != nil {
+			t.Fatalf("ExecuteTx on tenant A (%s) after Alone released: %v", shardA, err)
+		}
+	})
+}
+
+// Multi-shard checkpoint flushes dirty shards, advances Checkpointed on every
+// ShardLog, reclaims old WAL segments, and resets pending WAL bytes to 0.
+func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
+	h, _, codes := testHalter()
+	dir := filepath.Join(t.TempDir(), "data")
+	n, err := Open(Options{
+		FS:               vfs.OS{},
+		Dir:              dir,
+		Clock:            clock.Real{},
+		SegmentSize:      4 << 10,
+		CheckpointAmount: 2 << 10,
+		Stop:             h.Stop,
+	})
+	if err != nil {
+		t.Fatalf("open node: %v", err)
+	}
+	lead, err := n.Lead(t.Context())
+	if err != nil {
+		t.Fatalf("lead: %v", err)
+	}
+	if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		{SQL: "CREATE TABLE shared_log (id INT64, body STRING, PRIMARY KEY (id))"},
+		{SQL: "CREATE TABLE items (id INT64, tn STRING, body STRING, PRIMARY KEY (id)) TENANT BY tn"},
+	}, nil, nil); err != nil {
+		t.Fatalf("DDL: %v", err)
+	}
+	tenantA, tenantB, shardA, shardB := distinctShardTenants(t)
+	payload := strings.Repeat("x", 600)
+	for i := range 6 {
+		idVal := int64(i + 1)
+		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+			{SQL: "INSERT INTO shared_log (id, body) VALUES (?, ?)", Params: []types.Value{types.Int64Value(idVal), types.StringValue(payload)}},
+		}, nil, nil); err != nil {
+			t.Fatalf("insert shard_0 #%d: %v", i, err)
+		}
+		if _, err := lead.ExecuteTx(t.Context(), tenantA, []queryprocessor.Step{
+			{SQL: "INSERT INTO items (id, body) VALUES (?, ?)", Params: []types.Value{types.Int64Value(idVal), types.StringValue(payload)}},
+		}, nil, nil); err != nil {
+			t.Fatalf("insert %s #%d: %v", shardA, i, err)
+		}
+		if _, err := lead.ExecuteTx(t.Context(), tenantB, []queryprocessor.Step{
+			{SQL: "INSERT INTO items (id, body) VALUES (?, ?)", Params: []types.Value{types.Int64Value(idVal), types.StringValue(payload)}},
+		}, nil, nil); err != nil {
+			t.Fatalf("insert %s #%d: %v", shardB, i, err)
+		}
+	}
+	if err := n.checkpoint(); err != nil {
+		t.Fatalf("explicit checkpoint: %v", err)
+	}
+	if got := n.pending(); got != 0 {
+		t.Fatalf("PendingBytes after checkpoint = %d, want 0", got)
+	}
+	if err := n.Close(t.Context(), true); err != nil {
+		t.Fatalf("close node: %v", err)
+	}
+
+	// Verify checkpointed LSNs on CommitLog and recovery across reopen.
+	cl, err := commitlog.Open(vfs.OS{}, filepath.Join(dir, WALDir), commitlog.Options{SegmentSize: 4 << 10})
+	if err != nil {
+		t.Fatalf("open CommitLog after close: %v", err)
+	}
+	for _, sid := range []string{shardmap.MetaID, shardmap.GlobalID, shardA, shardB} {
+		sl, err := cl.Shard(sid)
+		if err != nil {
+			_ = cl.Close()
+			t.Fatalf("Shard(%q): %v", sid, err)
+		}
+		if sl.CommittedLSN() == 0 {
+			_ = sl.Close()
+			_ = cl.Close()
+			t.Fatalf("expected non-zero CommittedLSN on %q", sid)
+		}
+		if err := sl.Close(); err != nil {
+			_ = cl.Close()
+			t.Fatalf("close shard log %q: %v", sid, err)
+		}
+	}
+	if got := cl.PendingBytes(); got != 0 {
+		_ = cl.Close()
+		t.Fatalf("reopened CommitLog PendingBytes = %d, want 0", got)
+	}
+	if err := cl.Close(); err != nil {
+		t.Fatalf("close CommitLog: %v", err)
+	}
+	if len(*codes) != 0 {
+		t.Errorf("unexpected exit codes: %v", *codes)
+	}
+}
+
+// Expired idempotency_key records are swept across meta, shard_0, and all
+// tenant shards within the retention bound.
+func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, codes := testHalter()
+		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+		if err != nil {
+			t.Fatalf("new metrics registry: %v", err)
+		}
+		vclock := clock.NewVirtual(clock.Real{})
+		n, err := Open(Options{InMemory: true, Clock: vclock, Metrics: reg, Stop: h.Stop})
+		if err != nil {
+			t.Fatalf("open node: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := n.Close(context.Background(), true); err != nil {
+				t.Errorf("close node: %v", err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected exit codes: %v", *codes)
+			}
+		})
+		lead, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatalf("lead: %v", err)
+		}
+
+		// Record one keyed DDL (meta), one keyed tenantless write (shard_0),
+		// and two keyed tenant writes (shardA and shardB) with 1s TTL.
+		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+			{SQL: "CREATE TABLE g (id INT64, PRIMARY KEY (id))"},
+			{SQL: "CREATE TABLE u (id INT64, tn STRING, PRIMARY KEY (id)) TENANT BY tn"},
+		}, nil, &queryprocessor.Idempotency{
+			Key:      "k-meta",
+			TTL:      time.Second,
+			Hash:     sha256.Sum256([]byte("meta")),
+			Response: func() ([]byte, error) { return []byte("m"), nil },
+		}); err != nil {
+			t.Fatalf("keyed DDL: %v", err)
+		}
+		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+			{SQL: "INSERT INTO g (id) VALUES (1)"},
+		}, nil, &queryprocessor.Idempotency{
+			Key:      "k-global",
+			TTL:      time.Second,
+			Hash:     sha256.Sum256([]byte("global")),
+			Response: func() ([]byte, error) { return []byte("g"), nil },
+		}); err != nil {
+			t.Fatalf("keyed global write: %v", err)
+		}
+		tenantA, tenantB, shardA, shardB := distinctShardTenants(t)
+		for _, tc := range []struct {
+			tn  tenant.ID
+			key string
+		}{
+			{tenantA, "k-ta"},
+			{tenantB, "k-tb"},
+		} {
+			if _, err := lead.ExecuteTx(t.Context(), tc.tn, []queryprocessor.Step{
+				{SQL: "INSERT INTO u (id) VALUES (1)"},
+			}, nil, &queryprocessor.Idempotency{
+				Key:      tc.key,
+				TTL:      time.Second,
+				Hash:     sha256.Sum256([]byte(tc.key)),
+				Response: func() ([]byte, error) { return []byte(tc.key), nil },
+			}); err != nil {
+				t.Fatalf("keyed write %q: %v", tc.key, err)
+			}
+		}
+
+		countIdem := func(sh *shardUnit) int {
+			view, err := sh.machine.Views().View()
+			if err != nil {
+				t.Fatalf("view %q: %v", sh.id, err)
+			}
+			defer func() { _ = view.Close() }()
+			count := 0
+			if err := view.Scan(keys.IdempotencyKey.Tag(), keys.IdempotencyKey.End(), func(_, _ []byte) error {
+				count++
+				return nil
+			}); err != nil {
+				t.Fatalf("scan idempotency on %q: %v", sh.id, err)
+			}
+			return count
+		}
+		for _, sid := range []string{shardmap.MetaID, shardmap.GlobalID, shardA, shardB} {
+			if got := countIdem(n.byID[sid]); got != 1 {
+				t.Fatalf("initial idempotency count on %q = %d, want 1", sid, got)
+			}
+		}
+
+		if _, err := vclock.Advance(time.Hour); err != nil {
+			t.Fatalf("advance clock: %v", err)
+		}
+		<-clock.NewTimer(clock.Real{}, 30*time.Minute+time.Second).C()
+		synctest.Wait()
+
+		for _, sid := range []string{shardmap.MetaID, shardmap.GlobalID, shardA, shardB} {
+			if got := countIdem(n.byID[sid]); got != 0 {
+				t.Fatalf("post-expiry idempotency count on %q = %d, want 0", sid, got)
+			}
+		}
+	})
+}
+
+// Shard and catalog metrics report accurate counts, epochs, catalog versions,
+// per-shard sync lag, single-pool KV gauges, and cross-shard maxima/sums.
+func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
+	h, _, codes := testHalter()
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatalf("new metrics registry: %v", err)
+	}
+	n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Metrics: reg, Stop: h.Stop})
+	if err != nil {
+		t.Fatalf("open node: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Errorf("close node: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("unexpected exit codes: %v", *codes)
+		}
+	})
+	lead, err := n.Lead(t.Context())
+	if err != nil {
+		t.Fatalf("lead: %v", err)
+	}
+
+	// Perform a DDL on Meta without hitting any Data Shard yet, so Data Shards
+	// show lag = 1 and local catalog version stays behind meta.
+	_, ddlMeta, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		{SQL: "CREATE TABLE m (id INT64, tn STRING, PRIMARY KEY (id)) TENANT BY tn"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("CREATE TABLE m: %v", err)
+	}
+	if !ddlMeta.DDL || ddlMeta.CatalogVersion == 0 {
+		t.Fatalf("unexpected DDL TxMeta: %+v", ddlMeta)
+	}
+	if got := n.meta.catalogVersion(); got != ddlMeta.CatalogVersion {
+		t.Fatalf("meta catalogVersion = %d, want %d from TxMeta", got, ddlMeta.CatalogVersion)
+	}
+
+	metaVer := ddlMeta.CatalogVersion
+	lines := scrapeMetricLines(t, reg)
+	if got := lines[`osmia_shards{role="leader"}`]; got != `osmia_shards{role="leader"} 10` {
+		t.Errorf("got %q, want 10 leader shards", got)
+	}
+	if got := lines[`osmia_shards{role="follower"}`]; got != `osmia_shards{role="follower"} 0` {
+		t.Errorf("got %q, want 0 follower shards", got)
+	}
+	if got := lines[`osmia_shards{role="learner"}`]; got != `osmia_shards{role="learner"} 0` {
+		t.Errorf("got %q, want 0 learner shards", got)
+	}
+	if got := lines["osmia_shard_split_in_progress"]; got != "osmia_shard_split_in_progress 0" {
+		t.Errorf("got %q, want 0", got)
+	}
+	if got, want := lines[`osmia_catalog_version{role="meta"}`], fmt.Sprintf(`osmia_catalog_version{role="meta"} %d`, metaVer); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	for _, id := range AllShardIDs() {
+		key := fmt.Sprintf(`osmia_shard_epoch{shard_id="%s"}`, id)
+		if got, want := lines[key], fmt.Sprintf(`osmia_shard_epoch{shard_id="%s"} 1`, id); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	for _, sh := range n.dataShards {
+		key := fmt.Sprintf(`osmia_catalog_sync_lag_versions{shard_id="%s"}`, sh.id)
+		if got, want := lines[key], fmt.Sprintf(`osmia_catalog_sync_lag_versions{shard_id="%s"} 1`, sh.id); got != want {
+			t.Errorf("before sync got %q, want %q", got, want)
+		}
+	}
+
+	// Write on tenantA to catch up shardA cleanly to lag 0 while other shards remain at lag 1.
+	tenantA, _, shardA, _ := distinctShardTenants(t)
+	if _, err := lead.ExecuteTx(t.Context(), tenantA, []queryprocessor.Step{
+		{SQL: "INSERT INTO m (id) VALUES (42)"},
+	}, nil, nil); err != nil {
+		t.Fatalf("insert m: %v", err)
+	}
+	lines = scrapeMetricLines(t, reg)
+	if got, want := lines[fmt.Sprintf(`osmia_catalog_sync_lag_versions{shard_id="%s"}`, shardA)], fmt.Sprintf(`osmia_catalog_sync_lag_versions{shard_id="%s"} 0`, shardA); got != want {
+		t.Errorf("after write on %s got %q, want %q", shardA, got, want)
+	}
+
+	// Flush shard data to SSTables and read back so the shared KV pool reports non-zero cache and open files.
+	if err := n.checkpoint(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if _, err := lead.ExecuteTx(t.Context(), tenantA, []queryprocessor.Step{
+		{SQL: "SELECT id FROM m WHERE id = 42"},
+	}, nil, nil); err != nil {
+		t.Fatalf("select m: %v", err)
+	}
+	lines = scrapeMetricLines(t, reg)
+
+	// Verify single-pool KV metrics match Pool.Stats() directly rather than
+	// multiplying across the 10 shard stores.
+	poolStats := n.pool.Stats()
+	if poolStats.CacheBytes == 0 || poolStats.OpenFiles == 0 {
+		t.Fatalf("expected non-zero shared pool stats after checkpoint+read, got cache=%d open_files=%d", poolStats.CacheBytes, poolStats.OpenFiles)
+	}
+	if got, want := lines["osmia_storage_cache_bytes"], fmt.Sprintf("osmia_storage_cache_bytes %d", poolStats.CacheBytes); got != want {
+		t.Errorf("cache_bytes = %q, want %q (single shared pool)", got, want)
+	}
+	if got, want := lines["osmia_storage_open_files"], fmt.Sprintf("osmia_storage_open_files %d", poolStats.OpenFiles); got != want {
+		t.Errorf("open_files = %q, want %q (single shared pool)", got, want)
+	}
+	if got, want := lines[`osmia_storage_pinned_bytes{kind="memory"}`], fmt.Sprintf(`osmia_storage_pinned_bytes{kind="memory"} %d`, poolStats.PinnedMemoryBytes); got != want {
+		t.Errorf("pinned_memory_bytes = %q, want %q (single shared pool)", got, want)
+	}
+
+	// Verify max aggregation for tx_history_bytes and snapshot_oldest_age_seconds
+	// plus sum aggregation for in-progress counters.
+	n.metricsAgg.forShard("shard_1").TxHistorySize(1024)
+	n.metricsAgg.forShard("shard_2").TxHistorySize(4096)
+	n.metricsAgg.forShard("shard_3").TxHistorySize(512)
+	n.metricsAgg.forShard("shard_1").InProgress("batch", 2)
+	n.metricsAgg.forShard("shard_2").InProgress("batch", 3)
+	lines = scrapeMetricLines(t, reg)
+	if got := lines["osmia_tx_history_bytes"]; got != "osmia_tx_history_bytes 4096" {
+		t.Errorf("osmia_tx_history_bytes = %q, want max 4096", got)
+	}
+	if got := lines[`osmia_queries_active{kind="batch"}`]; got != `osmia_queries_active{kind="batch"} 5` {
+		t.Errorf("osmia_queries_active = %q, want sum 5", got)
+	}
+
+	// Non-catalog entries on Meta do not inflate osmia_catalog_sync_lag_versions.
+	lagBefore := n.syncer.LagVersions(n.byID["shard_0"].catalogVersion(), n.meta.catalogVersion())
+	snap := n.meta.log.CommittedLSN()
+	smKey := keyspace.ShardMapKey()
+	ans, err := n.meta.adj.Commit(t.Context(), commitrequest.Request{
+		Snapshot:  snap,
+		Writes:    []commitrequest.Range{commitrequest.Point(smKey)},
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: bytes.Clone(smKey), Value: mustMarshalDefaultMap(t)}},
+		Catalog:   n.meta.catalogVersion(),
+	})
+	if err != nil {
+		t.Fatalf("commit non-catalog meta entry: %v", err)
+	}
+	if ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit non-catalog meta entry kind = %d, want Committed", ans.Kind)
+	}
+	n.meta.adj.Release(ans.LSN)
+	if err := waitShardApplied(t.Context(), n.meta); err != nil {
+		t.Fatalf("wait meta apply: %v", err)
+	}
+	lagAfterNonCatalog := n.syncer.LagVersions(n.byID["shard_0"].catalogVersion(), n.meta.catalogVersion())
+	if lagAfterNonCatalog != lagBefore {
+		t.Errorf("LagVersions changed after non-catalog Meta write: got %d, want %d", lagAfterNonCatalog, lagBefore)
+	}
+	if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		{SQL: "CREATE TABLE m2 (id INT64, tn STRING, PRIMARY KEY (id)) TENANT BY tn"},
+	}, nil, nil); err != nil {
+		t.Fatalf("CREATE TABLE m2: %v", err)
+	}
+	// After DDL #2 finishes, every Data Shard was caught up to V1 by the schema
+	// lease, so lag relative to V2 is 1 (not raw Meta LSN delta >= 2).
+	if got := n.syncer.LagVersions(n.byID["shard_0"].catalogVersion(), n.meta.catalogVersion()); got != 1 {
+		t.Errorf("LagVersions after DDL #2 = %d, want 1", got)
+	}
+}
+
+func mustMarshalDefaultMap(t *testing.T) []byte {
+	t.Helper()
+	b, err := shardmap.Marshal(shardmap.Default())
+	if err != nil {
+		t.Fatalf("marshal default shard map: %v", err)
+	}
+	return b
+}
+
+func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *testing.T) {
+	h, _, codes := testHalter()
+	dir := filepath.Join(t.TempDir(), "data")
+	n, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("unexpected exit codes: %v", *codes)
+		}
+	})
+
+	lead, err := n.Lead(t.Context())
+	if err != nil {
+		t.Fatalf("Lead: %v", err)
+	}
+
+	if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		{SQL: "CREATE TABLE items (id INT64, PRIMARY KEY (id))"},
+	}, nil, nil); err != nil {
+		t.Fatalf("CREATE TABLE items: %v", err)
+	}
+
+	v1 := n.meta.catalogVersion()
+	if v1 == 0 {
+		t.Fatal("meta catalogVersion = 0 after DDL, want > 0")
+	}
+
+	if err := n.syncer.SyncShardsTo(t.Context(), v1, "shard_0"); err != nil {
+		t.Fatalf("first SyncShardsTo: %v", err)
+	}
+
+	sh := n.byID["shard_0"]
+	// Invoking syncFromDiff, Adjudicator.Commit, or applyDelta for the
+	// already-committed version (even with stale or equal req.Catalog) must not
+	// append a second CatalogVersion v1 frame to shard_0.
+	if err := n.syncer.syncFromDiff(t.Context(), sh, v1); err != nil {
+		t.Fatalf("syncFromDiff after already synced: %v", err)
+	}
+	muts := n.syncer.deltas[len(n.syncer.deltas)-1].mutations
+	writes := make([]commitrequest.Range, 0, len(muts))
+	for _, m := range muts {
+		if p, ok := m.(logentry.TablePut); ok {
+			writes = append(writes, commitrequest.Point(p.Key))
+		}
+	}
+	ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
+		Snapshot:       sh.log.CommittedLSN(),
+		Writes:         writes,
+		Mutations:      muts,
+		Catalog:        v1,
+		ChangesCatalog: true,
+		CatalogVersion: v1,
+	})
+	if err != nil {
+		t.Fatalf("Adjudicator.Commit duplicate CatalogVersion: %v", err)
+	}
+	if ans.Kind != commitrequest.BuildAgain {
+		t.Fatalf("duplicate CatalogVersion Commit kind = %d, want BuildAgain", ans.Kind)
+	}
+	if err := n.syncer.applyDelta(t.Context(), sh, v1, muts); err != nil {
+		t.Fatalf("applyDelta after already-committed version: %v", err)
+	}
+
+	var count int
+	if err := n.commitLog.ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
+		for _, f := range frames {
+			if f.ShardID != "shard_0" {
+				continue
+			}
+			e, derr := logentry.DecodeEntry(f.LSN, f.Data)
+			if derr != nil {
+				return derr
+			}
+			if e.CatalogVersion == v1 {
+				count++
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanFrames: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("shard_0 committed CatalogVersion %d %d times, want 1", v1, count)
+	}
+}
+
+func TestNodeMetricsAggConcurrentUpdatesMatchFinalState(t *testing.T) {
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatalf("new metrics registry: %v", err)
+	}
+	agg := newNodeMetricsAgg(reg)
+	ids := AllShardIDs()
+	if err := testworkers.Each(len(ids), func(i int) error {
+		sm := agg.forShard(ids[i])
+		for iter := range 200 {
+			sm.TxHistorySize(int64((iter%5 + 1) * (i + 1) * 100))
+			sm.InProgress("QUERY", iter%4+1)
+			sm.InProgress("BATCH", iter%3+1)
+			sm.IdempotencyRecords(int64(iter%7+1), int64((iter%7+1)*64))
+		}
+		sm.TxHistorySize(int64((i + 1) * 1000))
+		sm.InProgress("QUERY", 0)
+		sm.InProgress("BATCH", i)
+		sm.IdempotencyRecords(int64(i+1), int64((i+1)*128))
+		return nil
+	}); err != nil {
+		t.Fatalf("concurrent metric updates: %v", err)
+	}
+
+	lines := scrapeMetricLines(t, reg)
+	if got, want := lines["osmia_tx_history_bytes"], "osmia_tx_history_bytes 10000"; got != want {
+		t.Errorf("osmia_tx_history_bytes = %q, want %q", got, want)
+	}
+	if got, want := lines[`osmia_queries_active{kind="QUERY"}`], `osmia_queries_active{kind="QUERY"} 0`; got != want {
+		t.Errorf(`osmia_queries_active{kind="QUERY"} = %q, want %q`, got, want)
+	}
+	if got, want := lines[`osmia_queries_active{kind="BATCH"}`], `osmia_queries_active{kind="BATCH"} 45`; got != want {
+		t.Errorf(`osmia_queries_active{kind="BATCH"} = %q, want %q`, got, want)
+	}
+	if got, want := lines["osmia_idempotency_records"], "osmia_idempotency_records 55"; got != want {
+		t.Errorf("osmia_idempotency_records = %q, want %q", got, want)
+	}
+	if got, want := lines["osmia_idempotency_record_bytes"], "osmia_idempotency_record_bytes 7040"; got != want {
+		t.Errorf("osmia_idempotency_record_bytes = %q, want %q", got, want)
+	}
+}

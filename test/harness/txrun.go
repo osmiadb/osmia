@@ -11,6 +11,8 @@ import (
 	"syscall"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
 )
@@ -57,8 +59,8 @@ type ServerConfig struct {
 
 // The directories of the data directory of a server.
 const (
-	serverWALDir   = "wal"
-	serverStateDir = "state"
+	serverWALDir    = "wal"
+	serverShardsDir = "shards"
 )
 
 // removedWALDir is the directory of a run that keeps the segments that the
@@ -118,59 +120,70 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 // checkpoint, and with serial, it runs the serial run. killed are the lives
 // that a kill ended.
 func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, killed []int) error {
-	commits, err := readCommits(ctx, filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if v, ok := engineFailure(err); ok {
 		res.Violations = append(res.Violations, v)
 		return nil
 	}
 	if err != nil {
+		if strings.Contains(err.Error(), "CommitLog segment") {
+			res.Violations = append(res.Violations, shardViolation("SH-4", "CommitLog verification failed: %v", err))
+			return nil
+		}
 		return err
 	}
-	res.Commits = commits.commits
+	globalCommits, shardOf, _, _, err := buildEpochCommits(mr.frames)
+	if err != nil {
+		return err
+	}
+	res.Commits = globalCommits
+	commitsByShard := make(map[string][]Commit, len(mr.byShard))
+	replayLayers := make(map[string]Model, len(mr.byShard))
+	for sid, sb := range mr.byShard {
+		commitsByShard[sid] = sb.commits
+		replayLayers[sid] = sb.layers
+	}
 	ops, err := Ops(res.History)
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	tc, err := checkTransactions(ops, res.Commits)
+	tc, err := checkTransactionsMulti(ops, res.Commits, shardOf)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}
 	res.Violations = append(res.Violations, tc.violations...)
-	replay := Replay{Path: PathEmpty, State: commits.state}
-	if commits.refused != nil {
-		replay.Error = commits.refused.Error()
+	res.Violations = append(res.Violations, CheckCatalogSync(mr.frames, ops)...)
+
+	globalRB := mr.byShard[shardmap.GlobalID]
+	replay := Replay{Path: PathEmpty, State: globalRB.state}
+	if globalRB.refused != nil {
+		replay.Error = globalRB.refused.Error()
 	}
 	res.Replays = []Replay{replay}
 	if clean {
-		// The state of the run is the state that the server kept in its
-		// checkpoint at its last stop, which SIGTERM began, with the
-		// committed entries after the checkpoint, as the next start applies
-		// them. The checkpoint has every committed entry of the requests,
-		// which the stop waits for. An entry that the leader committed by
-		// itself while it stopped, as a removal of the expired records of the
-		// idempotency keys, can stay in the WAL after the checkpoint.
-		m, err := openStop(dataDir, res.Commits)
+		liveStates, liveLayers, err := openStopAll(dataDir, mr.byShard)
+		if v, ok := engineFailure(err); ok {
+			res.Violations = append(res.Violations, v)
+			return nil
+		}
 		if err != nil {
 			res.Violations = append(res.Violations, Violation{Check: CheckNameReplay, Invariant: "TX-1", Message: fmt.Sprintf("the state that the server kept at its stop does not open, or does not apply the committed entries after it: %v", err)})
 		} else {
-			state, err := stateOf(m.Machine)
-			if err == nil {
-				res.Layers, err = m.layers()
+			for _, sid := range node.AllShardIDs() {
+				sb := mr.byShard[sid]
+				shardReplay := Replay{Path: PathEmpty, State: sb.state}
+				if sb.refused != nil {
+					shardReplay.Error = sb.refused.Error()
+				}
+				res.Violations = append(res.Violations, CheckReplay(liveStates[sid], []Replay{shardReplay})...)
+				res.Violations = append(res.Violations, CheckRemovedKeys(sb.commits, liveStates[sid], liveLayers[sid])...)
 			}
-			if cerr := m.Close(); cerr != nil {
-				err = errors.Join(err, cerr)
-			}
-			if v, ok := engineFailure(err); ok {
-				res.Violations = append(res.Violations, v)
-				return nil
-			}
-			if err != nil {
-				return fmt.Errorf("read the state that the server kept at its stop: %w", err)
-			}
-			res.Live = state
-			res.Violations = append(res.Violations, CheckReplay(res.Live, res.Replays)...)
+			res.Violations = append(res.Violations, CheckShardPlacement(liveLayers, commitsByShard)...)
+			merged, mergeVs := mergeShardLayers(liveLayers)
+			res.Layers = merged
+			res.Violations = append(res.Violations, mergeVs...)
+			res.Live = liveStates[shardmap.GlobalID]
 			res.Violations = append(res.Violations, CheckState(res.Layers)...)
-			res.Violations = append(res.Violations, CheckRemovedKeys(res.Commits, res.Live, res.Layers)...)
 			if serial {
 				sv, err := checkSerial(ctx, filepath.Join(dir, "serial"), tc, res.Layers)
 				if err != nil {
@@ -179,8 +192,12 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 				res.Violations = append(res.Violations, sv...)
 			}
 		}
+	} else {
+		res.Violations = append(res.Violations, CheckShardPlacement(replayLayers, commitsByShard)...)
 	}
-	res.Violations = append(res.Violations, CheckLeaderTime(res.Commits)...)
+	for _, sid := range node.AllShardIDs() {
+		res.Violations = append(res.Violations, CheckLeaderTime(mr.byShard[sid].commits)...)
+	}
 	res.Scenes.Add(CountScenes(res.History, res.Commits))
 	res.Scenes.Add(countTxScenes(ops, len(res.History)))
 	res.Scenes.Add(countRuleScenes(ops, len(res.History)))
@@ -189,23 +206,39 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	return nil
 }
 
-// openStop opens the state that a server kept in the data directory dataDir
-// at its stop, and applies to it the commits after its last entry, in
-// order, as the next start of the server does.
-func openStop(dataDir string, commits []Commit) (*machine, error) {
-	m, err := openMachine(vfs.OS{}, filepath.Join(dataDir, serverStateDir), nil)
-	if err != nil {
-		return nil, err
-	}
-	for _, c := range commits {
-		if c.LSN <= m.AppliedLSN() {
-			continue
+// openStopAll opens the state that the server kept for every shard under
+// dataDir at its stop, applies any trailing committed entries from byShard, and
+// returns each shard's live State and decoded Model.
+func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]State, map[string]Model, error) {
+	states := make(map[string]State, len(node.AllShardIDs()))
+	layers := make(map[string]Model, len(node.AllShardIDs()))
+	for _, sid := range node.AllShardIDs() {
+		m, err := openMachine(vfs.OS{}, node.ShardDir(dataDir, sid), nil)
+		if err != nil {
+			return nil, nil, fmt.Errorf("shard %q: %w", sid, err)
 		}
-		if err := m.Apply(c.LSN, c.Data); err != nil {
-			return nil, errors.Join(fmt.Errorf("apply the committed entry at LSN %d: %w", c.LSN, err), m.Close())
+		if byShard != nil {
+			if sb := byShard[sid]; sb != nil {
+				for _, c := range sb.commits {
+					if c.LSN <= m.AppliedLSN() {
+						continue
+					}
+					if err := m.Apply(c.LSN, c.Data); err != nil {
+						return nil, nil, errors.Join(fmt.Errorf("shard %q apply committed entry at LSN %d: %w", sid, c.LSN, err), m.Close())
+					}
+				}
+			}
 		}
+		st, serr := stateOf(m.Machine)
+		ly, lerr := m.layers()
+		cerr := m.Close()
+		if err := errors.Join(serr, lerr, cerr); err != nil {
+			return nil, nil, fmt.Errorf("shard %q: %w", sid, err)
+		}
+		states[sid] = st
+		layers[sid] = ly
 	}
-	return m, nil
+	return states, layers, nil
 }
 
 // serverArgs returns the settings of a server on the data directory dataDir,
@@ -301,23 +334,22 @@ func copySegments(from, into string) error {
 	return nil
 }
 
-// readBackRecord is what readCommits read from a WAL.
-type readBackRecord struct {
+type shardReadBack struct {
 	commits []Commit
-	// state is the state of the replay of the commits from the empty state,
-	// and refused says why the State Machine refused an entry, or is nil.
 	state   State
+	layers  Model
 	refused error
 }
 
-// readCommits reads every committed entry of the WAL in the directory
-// walDir, from the first entry, and replays the entries into a new State
-// Machine. It copies the segments that the WAL removed, the files *.wal in
-// the directory removed, and then the segments of the WAL, into the new
-// directory into, and reads the copy. So
-// the replay starts at the first entry, and the data directory does not
-// change.
-func readCommits(ctx context.Context, walDir, removed, into string) (_ *readBackRecord, err error) {
+type multiReadBack struct {
+	frames  []commitlog.FrameEntry
+	byShard map[string]*shardReadBack
+}
+
+// readMultiCommits reads all CommitLog frames and per-shard committed entries
+// from walDir + removed by copying segments into into, and replays each shard's
+// entries into a fresh empty State Machine.
+func readMultiCommits(ctx context.Context, walDir, removed, into string) (_ *multiReadBack, err error) {
 	if err := os.Mkdir(into, 0o755); err != nil {
 		return nil, fmt.Errorf("make the directory of the copy of the WAL: %w", err)
 	}
@@ -338,22 +370,68 @@ func readCommits(ctx context.Context, walDir, removed, into string) (_ *readBack
 			err = errors.Join(err, fmt.Errorf("close the copy of the CommitLog: %w", cerr))
 		}
 	}()
-	m, err := newMachine()
+	var frames []commitlog.FrameEntry
+	if err := cl.ScanFrames(ctx, func(fes []commitlog.FrameEntry) error {
+		frames = append(frames, fes...)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("scan frames of the copy of the CommitLog: %w", err)
+	}
+	shardFrames, err := bucketFramesByShard(frames)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if cerr := m.Close(); cerr != nil {
-			err = errors.Join(err, cerr)
+	byShard := make(map[string]*shardReadBack, len(node.AllShardIDs()))
+	for _, sid := range node.AllShardIDs() {
+		m, merr := newMachine()
+		if merr != nil {
+			return nil, merr
 		}
-	}()
-	t := &tap{m: m.Machine, applied: m.AppliedLSN()}
-	if err := cl.ScanShard(ctx, node.DefaultShardID, t.Apply); err != nil {
-		return nil, fmt.Errorf("read the committed entries of the copy of the CommitLog: %w", err)
+		t := &tap{m: m.Machine, applied: m.AppliedLSN()}
+		var scErr error
+		for _, fe := range shardFrames[sid] {
+			if err := ctx.Err(); err != nil {
+				scErr = err
+				break
+			}
+			if err := t.Apply(fe.LSN, fe.Data); err != nil {
+				scErr = err
+				break
+			}
+		}
+		var st State
+		var ly Model
+		if scErr == nil {
+			st, scErr = stateOf(m.Machine)
+		}
+		if scErr == nil {
+			ly, scErr = m.layers()
+		}
+		if cerr := m.Close(); cerr != nil {
+			scErr = errors.Join(scErr, cerr)
+		}
+		if scErr != nil {
+			return nil, fmt.Errorf("read the committed entries of shard %q from the copy of the CommitLog: %w", sid, scErr)
+		}
+		byShard[sid] = &shardReadBack{
+			commits: t.commits,
+			state:   st,
+			layers:  ly,
+			refused: t.refused,
+		}
 	}
-	state, err := stateOf(m.Machine)
-	if err != nil {
-		return nil, err
+	return &multiReadBack{frames: frames, byShard: byShard}, nil
+}
+
+func bucketFramesByShard(frames []commitlog.FrameEntry) (map[string][]commitlog.FrameEntry, error) {
+	byShard := make(map[string][]commitlog.FrameEntry, len(node.AllShardIDs()))
+	for _, fe := range frames {
+		list := byShard[fe.ShardID]
+		want := logentry.LSN(len(list) + 1)
+		if fe.LSN != want {
+			return nil, fmt.Errorf("shard %q frame has LSN %d, want contiguous LSN %d", fe.ShardID, fe.LSN, want)
+		}
+		byShard[fe.ShardID] = append(list, fe)
 	}
-	return &readBackRecord{commits: t.commits, state: state, refused: t.refused}, nil
+	return byShard, nil
 }

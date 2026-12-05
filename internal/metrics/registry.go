@@ -44,6 +44,10 @@ type Registry struct {
 	// osmia_catalog_bytes. It is nil until the server sets it, and the
 	// gauges are 0 then.
 	catalog atomic.Pointer[catalogObserver]
+	// shards gives the values of osmia_shards, osmia_shard_epoch,
+	// osmia_shard_split_in_progress, osmia_catalog_version, and
+	// osmia_catalog_sync_lag_versions.
+	shards atomic.Pointer[func() Shards]
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions
@@ -145,6 +149,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerCommitLog(); err != nil {
+		return nil, err
+	}
+	if err := r.registerShards(); err != nil {
 		return nil, err
 	}
 	if err := registerProcess(r.reg); err != nil {

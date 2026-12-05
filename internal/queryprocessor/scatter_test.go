@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -159,6 +160,7 @@ type multiRouter struct {
 	placement    shardmap.Map
 	catchUpErr   error
 	catchUpCalls []catchUpCall
+	onCatchUp    func(ctx context.Context) error
 }
 
 func (r *multiRouter) Meta() Shard   { return r.meta }
@@ -200,6 +202,11 @@ func (r *multiRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, err
 
 func (r *multiRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...string) error {
 	r.catchUpCalls = append(r.catchUpCalls, catchUpCall{minVersion: minVersion, shardIDs: slices.Clone(shardIDs)})
+	if r.onCatchUp != nil {
+		if err := r.onCatchUp(ctx); err != nil {
+			return err
+		}
+	}
 	if r.catchUpErr != nil {
 		return r.catchUpErr
 	}
@@ -355,10 +362,38 @@ func (e *multiEnv) ddl(steps ...Step) {
 	if _, err := e.query.ExecuteTx(e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("meta ExecuteTx DDL: %v", err)
 	}
-	for _, s := range e.shards[1:] {
-		if _, err := s.proc.ExecuteTx(e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
-			e.t.Fatalf("shard %s mirror DDL: %v", s.id, err)
+	metaLSN := logentry.LSN(len(e.router.meta.log.entries))
+	<-e.router.meta.machine.Views().Wait(metaLSN)
+	ent, err := logentry.DecodeEntry(metaLSN, e.router.meta.log.entries[metaLSN-1])
+	if err != nil {
+		e.t.Fatalf("decode meta DDL entry %d: %v", metaLSN, err)
+	}
+	var writes []commitrequest.Range
+	for _, m := range ent.Mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDelete:
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDeleteRange:
+			writes = append(writes, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
 		}
+	}
+	for _, s := range e.shards[1:] {
+		<-s.machine.Views().Wait(s.log.CommittedLSN())
+		ans, err := s.adj.Commit(e.t.Context(), commitrequest.Request{
+			Snapshot:       s.log.CommittedLSN(),
+			Writes:         writes,
+			Mutations:      ent.Mutations,
+			Catalog:        s.machine.CatalogVersion(),
+			ChangesCatalog: true,
+			CatalogVersion: metaLSN,
+		})
+		if err != nil || ans.Kind != commitrequest.Committed {
+			e.t.Fatalf("shard %s sync DDL %d = (%+v, %v)", s.id, metaLSN, ans, err)
+		}
+		<-s.machine.Views().Wait(ans.LSN)
+		s.adj.Release(ans.LSN)
 	}
 	if _, err := e.ref.ExecuteTx(e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("ref ExecuteTx DDL: %v", err)
@@ -1003,5 +1038,32 @@ func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
 	}, nil, key)
 	if err != nil || !replayed || !replayMeta.DDL || replayMeta.CatalogVersion != advanceMeta.CatalogVersion {
 		t.Fatalf("replayed DDL meta = (%+v, replayed=%v, %v), want DDL=true CatalogVersion=%d", replayMeta, replayed, err, advanceMeta.CatalogVersion)
+	}
+}
+
+func TestQueryScatterRetriesWhenTargetShardAdvancesCatalog(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(step("CREATE TABLE d0 (k INT64, PRIMARY KEY (k))"))
+	e.execShared(step("INSERT INTO d0 (k) VALUES (2)"))
+
+	dropped := false
+	e.router.onCatchUp = func(ctx context.Context) error {
+		if dropped {
+			return nil
+		}
+		dropped = true
+		if _, err := e.query.ExecuteTx(ctx, tenant.ID{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
+			return err
+		}
+		if _, err := e.router.global.proc.ExecuteTx(ctx, tenant.ID{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	got, err := runQueryResult(t.Context(), e.query, tenant.ID{}, "SELECT * FROM d0 WHERE k >= 2 AND k < 5")
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.ObjectNotFound {
+		t.Fatalf("Query after concurrent DROP TABLE = (rows=%v, err=%v), want OBJECT_NOT_FOUND", got.Rows, err)
 	}
 }

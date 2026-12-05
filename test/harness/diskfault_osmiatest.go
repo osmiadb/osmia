@@ -107,8 +107,9 @@ type injector struct {
 
 	mu sync.Mutex
 	// seen holds the number of operations that each fault has seen.
-	seen []int
-	se10 se10State
+	seen       []int
+	se10       se10State
+	failedRoot string
 	// failure is the error of the failed operation that changes a file of
 	// the storage engine, from se10Failed on.
 	failure *faultError
@@ -126,12 +127,13 @@ func (e *faultError) Unwrap() error { return e.errno }
 func (in *injector) inject(class vfs.Class, path string) error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	changes := class != vfs.ClassRead && engineFile(path)
+	root, isEngine := engineRoot(path)
+	changes := class != vfs.ClassRead && isEngine
 	for i, f := range in.faults {
 		if class != in.classes[i] || !strings.Contains(filepath.Base(path), f.File) {
 			continue
 		}
-		if f.Step != "" && (!engineFile(path) || !stepIs(f.Step, stepNow())) {
+		if f.Step != "" && (!isEngine || !stepIs(f.Step, stepNow())) {
 			continue
 		}
 		if f.Served && !served.Load() {
@@ -147,12 +149,12 @@ func (in *injector) inject(class vfs.Class, path string) error {
 			}
 			err := &faultError{errno: f.Errno}
 			if changes && in.se10 == se10Clean {
-				in.se10, in.failure = se10Failed, err
+				in.se10, in.failure, in.failedRoot = se10Failed, err, root
 			}
 			return err
 		}
 	}
-	if changes {
+	if changes && root == in.failedRoot {
 		in.changed(fmt.Sprintf("the %s of %s", class, path))
 	}
 	return nil
@@ -236,8 +238,15 @@ func stepIs(want, kind string) bool {
 	return false
 }
 
-// engineFile reports whether path is in the directory of the storage engine.
-func engineFile(path string) bool {
+// engineRoot returns the root directory of the storage engine store containing
+// path (up through the engineDir segment), and false if path is not inside
+// a storage engine directory.
+func engineRoot(path string) (string, bool) {
 	sep := string(filepath.Separator)
-	return strings.Contains(path, sep+engineDir+sep)
+	mark := sep + engineDir + sep
+	i := strings.LastIndex(path, mark)
+	if i < 0 {
+		return "", false
+	}
+	return path[:i+len(sep)+len(engineDir)], true
 }

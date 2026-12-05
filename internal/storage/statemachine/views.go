@@ -72,10 +72,12 @@ type Views struct {
 	tables kv.Store
 
 	mu sync.Mutex
-	// published is the last LSN that the Machine published, and leaderTime
-	// is the leader time of the entry at that LSN.
+	// published is the last LSN that the Machine published, leaderTime is
+	// the leader time of the entry at that LSN, and catalog is the catalog
+	// version at that LSN.
 	published  logentry.LSN
 	leaderTime time.Time
+	catalog    logentry.LSN
 	// stopped holds the error of a Machine that stopped after a failed write,
 	// or that closed. Then View fails.
 	stopped error
@@ -98,9 +100,9 @@ var closedChan = func() chan struct{} {
 }()
 
 // newViews returns the Views of a Machine on tables that starts at the LSN
-// lsn, whose entry has the leader time at.
-func newViews(tables kv.Store, lsn logentry.LSN, at time.Time) *Views {
-	return &Views{tables: tables, published: lsn, leaderTime: at}
+// lsn, whose entry has the leader time at and catalog version catalog.
+func newViews(tables kv.Store, lsn logentry.LSN, at time.Time, catalog logentry.LSN) *Views {
+	return &Views{tables: tables, published: lsn, leaderTime: at, catalog: catalog}
 }
 
 // View returns a View of the state at the last LSN that the Machine
@@ -175,13 +177,21 @@ func (v *Views) LeaderTime() time.Time {
 	return v.leaderTime
 }
 
-// publish publishes lsn, the LSN of the state that the Table / State layer
-// holds, with at, the leader time of the entry at lsn. It closes the channels
-// of Wait up to lsn.
-func (v *Views) publish(lsn logentry.LSN, at time.Time) {
+// CatalogVersion returns the catalog version at the LSN that Applied returns.
+func (v *Views) CatalogVersion() logentry.LSN {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.published, v.leaderTime = lsn, at
+	return v.catalog
+}
+
+// publish publishes lsn, the LSN of the state that the Table / State layer
+// holds, with at, the leader time of the entry at lsn, and catalog, the
+// catalog version after the entry at lsn. It closes the channels of Wait up
+// to lsn.
+func (v *Views) publish(lsn logentry.LSN, at time.Time, catalog logentry.LSN) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.published, v.leaderTime, v.catalog = lsn, at, catalog
 	n := 0
 	for n < len(v.waiters) && v.waiters[n].lsn <= lsn {
 		close(v.waiters[n].done)

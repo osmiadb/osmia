@@ -207,6 +207,16 @@ names {
   description: "The bound of the bytes that a step of the storage engine writes counts only the raw bytes of its input, with no overhead of an item or of a file"
 }
 names {
+  name: "route_tenant_to_wrong_shard"
+  port: PORT_DEFECT
+  description: "A request with a tenant ID routes to a different Data Shard than the ShardMap assigns to that tenant"
+}
+names {
+  name: "ignore_min_catalog_version"
+  port: PORT_DEFECT
+  description: "A Data Shard request skips catching up its local catalog to Meta before opening its snapshot"
+}
+names {
   name: "wal_segment_started"
   port: PORT_SCENE
   description: "The WAL starts a new segment, because the last segment reached the segment size"

@@ -227,7 +227,9 @@ jobs:
             release)
               go test -count=1 -shuffle=on ./... ./api/go/... ./sdk/go/... ;;
             osmiatest)
-              go test -count=1 -shuffle=on -tags osmiatest ./cmd/... ./internal/... ./test/... ;;
+              packages=$(go list -tags osmiatest ./cmd/... ./internal/... ./test/... | grep -v -e '/test/harness$')
+              go test -count=1 -shuffle=on -tags osmiatest $packages
+              go test -count=1 -shuffle=on -tags osmiatest ./test/harness ;;
           esac
         env:
           CGO_ENABLED: "0"

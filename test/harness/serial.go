@@ -15,7 +15,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 
-	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -352,17 +351,12 @@ func checkSerial(ctx context.Context, dir string, c *txChecker, state Model) ([]
 		}
 		return append(vs, sv...), nil
 	}
-	m, err := openMachine(vfs.OS{}, filepath.Join(dataDir, serverStateDir), nil)
+	_, serialByShard, err := openStopAll(dataDir, nil)
 	if err != nil {
 		return append(vs, Violation{Check: CheckNameSerial, Invariant: "TX-1", Message: fmt.Sprintf("the state that the server of the serial run kept at its stop does not open: %v", err)}), nil
 	}
-	serial, err := m.layers()
-	if cerr := m.Close(); cerr != nil {
-		err = errors.Join(err, cerr)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read the state that the server of the serial run kept at its stop: %w", err)
-	}
+	serial, mergeVs := mergeShardLayers(serialByShard)
+	vs = append(vs, mergeVs...)
 	return append(vs, CheckSerialState(state, serial)...), nil
 }
 
@@ -381,7 +375,7 @@ func sendSerial(ctx context.Context, addr string, request func(SerialStep) Reque
 		// The serial run sends each transaction once, and so with no
 		// idempotency key.
 		req := request(steps[k])
-		req.Key, req.TTLSeconds = "", 0
+		req.Key, req.TTLSeconds, req.MinCatalogVersion = "", 0, ""
 		c, ok := clients[req.EntryPoint]
 		if !ok {
 			var err error

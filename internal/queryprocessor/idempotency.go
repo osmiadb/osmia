@@ -347,12 +347,14 @@ const removalChunk = 1000
 // treats as a stop of the leader.
 func (p *Processor) RemoveExpiredRecords(ctx context.Context) error {
 	for {
-		err := p.removeExpired(ctx)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if _, ok := errors.AsType[*dberr.Error](err); err != nil && !ok {
-			return err
+		for _, sp := range p.allShardProcessors() {
+			err := sp.removeExpired(ctx)
+			if ctx.Err() != nil {
+				return nil
+			}
+			if _, ok := errors.AsType[*dberr.Error](err); err != nil && !ok {
+				return err
+			}
 		}
 		if !p.waitRemoval(ctx) {
 			return nil

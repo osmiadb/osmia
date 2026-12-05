@@ -241,6 +241,9 @@ func TestStopWaitAnswersCommitResultUnknownToACommitAtTheLimit(t *testing.T) {
 			control(`{"op":"fault","kind":"clock","name":"stop_wait","on":true}`)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM t"}); got.code != 0 {
+				t.Fatalf("warm-up query after DDL = %v", got)
+			}
 			control(`{"op":"fault","kind":"disk","name":"` + faultStall + `","on":true}`)
 			var (
 				res *osmiav1.ExecuteTxResponse

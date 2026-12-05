@@ -40,6 +40,9 @@ type Request struct {
 	// request leaves it out.
 	Key        string `json:"key,omitempty"`
 	TTLSeconds int64  `json:"ttl_seconds,omitzero"`
+	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
+	// header, or "" when the request omits it.
+	MinCatalogVersion string `json:"min_catalog_version,omitempty"`
 	// Steps are the statements of a batch, the one statement of a Query, or
 	// the statements that a Transaction sent. A Transaction decides each
 	// statement after the results of the statements before it, so the start
@@ -65,6 +68,9 @@ type Response struct {
 	// idempotency key of the request, and ran nothing. A replayed
 	// Transaction has no results.
 	Replayed bool `json:"replayed,omitempty"`
+	// CatalogVersion holds the x-osmia-catalog-version response header
+	// returned by a committed DDL request, or "".
+	CatalogVersion string `json:"catalog_version,omitempty"`
 }
 
 // defaultTTL is the TTL of the record of an idempotency key whose request

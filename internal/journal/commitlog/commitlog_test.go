@@ -1066,3 +1066,73 @@ func TestScanShard(t *testing.T) {
 		}
 	})
 }
+
+func TestScanFramesPreservesMultiShardFrameOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		armed, blocked := false, false
+		release := make(chan struct{})
+		endSync := sync.OnceFunc(func() { close(release) })
+		defer endSync()
+
+		fsys := &hookFS{FS: vfs.NewMem(), hook: func(op, _ string) error {
+			mu.Lock()
+			if !armed {
+				mu.Unlock()
+				return nil
+			}
+			block := op == opSync && !blocked
+			blocked = blocked || block
+			mu.Unlock()
+			if block {
+				<-release
+			}
+			return nil
+		}}
+
+		c := mustOpen(t, fsys, Options{})
+		sMeta := mustShard(t, c, "meta")
+		s0 := mustShard(t, c, "shard_0")
+		s1 := mustShard(t, c, "shard_1")
+
+		appendCommitted(t, sMeta, payload("meta", 1))
+		appendCommitted(t, s0, payload("shard_0", 1))
+		appendCommitted(t, s1, payload("shard_1", 1))
+
+		mu.Lock()
+		armed = true
+		mu.Unlock()
+
+		mustAppend(t, sMeta, payload("meta", 2))
+		synctest.Wait()
+
+		mustAppend(t, s0, payload("shard_0", 2))
+		mustAppend(t, s1, payload("shard_1", 2))
+		endSync()
+
+		if err := s0.WaitCommitted(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		if err := s1.WaitCommitted(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+
+		var frames [][]FrameEntry
+		if err := c.ScanFrames(t.Context(), func(frame []FrameEntry) error {
+			frames = append(frames, frame)
+			return nil
+		}); err != nil {
+			t.Fatalf("ScanFrames: %v", err)
+		}
+		mustClose(t, c)
+
+		// Expect 3 single-entry pre-reg frames, 1 meta#2 frame, and 1 grouped frame with shard_0#2 + shard_1#2.
+		if len(frames) != 5 {
+			t.Fatalf("got %d frames, want 5: %+v", len(frames), frames)
+		}
+		last := frames[4]
+		if len(last) != 2 || last[0].ShardID != "shard_0" || last[0].LSN != 2 || last[1].ShardID != "shard_1" || last[1].LSN != 2 {
+			t.Fatalf("last grouped frame = %+v, want [shard_0#2 shard_1#2]", last)
+		}
+	})
+}

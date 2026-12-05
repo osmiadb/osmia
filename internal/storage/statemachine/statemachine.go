@@ -146,7 +146,7 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	}
 	m.tables, m.applied, m.leaderTime, m.catalog = tables, r.lsn, r.leaderTime, r.catalog
 	m.streams.Store(streams)
-	m.views = newViews(tables, r.lsn, r.leaderTime)
+	m.views = newViews(tables, r.lsn, r.leaderTime, r.catalog)
 	return m, nil
 }
 
@@ -240,7 +240,7 @@ func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
 		return fmt.Errorf("apply the entry at LSN %d: %w", lsn, err)
 	}
 	m.applied, m.leaderTime, m.catalog = lsn, e.LeaderTime, r.catalog
-	m.views.publish(lsn, e.LeaderTime)
+	m.views.publish(lsn, e.LeaderTime, r.catalog)
 	return nil
 }
 

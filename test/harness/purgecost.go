@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
@@ -86,13 +87,21 @@ const (
 	purgeCostScans     = 200
 )
 
-// purgeTenants holds 2*purgeCostGaps+1 deterministic tenant names sorted in
-// KV key order (bucket_id, tenant_id), so even indices are kept tenants and
-// odd indices are gap tenants strictly between two kept tenants.
+var purgeTargetShard = shardmap.DefaultDataShardIDs()[0]
+
+// purgeTenants holds 2*purgeCostGaps+1 deterministic tenant names all mapped to
+// the same Data Shard and sorted in KV key order (bucket_id, tenant_id), so
+// even indices are kept tenants and odd indices are gap tenants strictly
+// between two kept tenants in the same KV store.
 var purgeTenants = func() []string {
-	names := make([]string, 2*purgeCostGaps+1)
-	for i := range names {
-		names[i] = fmt.Sprintf("k%02d", i)
+	sm := shardmap.Default()
+	want := 2*purgeCostGaps + 1
+	names := make([]string, 0, want)
+	for i := 0; len(names) < want; i++ {
+		cand := fmt.Sprintf("k%03d", i)
+		if sm.ShardForTenant(cand) == purgeTargetShard {
+			names = append(names, cand)
+		}
 	}
 	slices.SortFunc(names, func(a, b string) int {
 		return cmp.Or(cmp.Compare(keyspace.BucketOf(a), keyspace.BucketOf(b)), strings.Compare(a, b))
@@ -192,7 +201,10 @@ func (m *purgeCostRun) fill() error {
 	if err := m.run("CREATE TABLE t (g STRING, k INT64, v STRING, PRIMARY KEY (k)) TENANT BY g"); err != nil {
 		return err
 	}
-	if err := m.run("CREATE TABLE u (k INT64, PRIMARY KEY (k))"); err != nil {
+	if err := m.run("CREATE TABLE u (g STRING, k INT64, PRIMARY KEY (k)) TENANT BY g"); err != nil {
+		return err
+	}
+	if err := m.runIn(purgeKept(0), "SELECT k FROM u WHERE k = 0"); err != nil {
 		return err
 	}
 	if err := m.flush(); err != nil {
@@ -238,7 +250,7 @@ func (m *purgeCostRun) fill() error {
 	if err := m.flush(); err != nil {
 		return err
 	}
-	if err := m.run("TRUNCATE TABLE u"); err != nil {
+	if err := m.runIn(purgeKept(0), "TRUNCATE TABLE u"); err != nil {
 		return err
 	}
 	if err := m.flush(); err != nil {
@@ -255,23 +267,40 @@ func (m *purgeCostRun) run(sql string, params ...types.Value) error {
 	return nil
 }
 
-// flush waits until the storage engine flushed each batch that it took.
+// runIn runs the statement sql in a batch with the tenant ID name.
+func (m *purgeCostRun) runIn(name, sql string, params ...types.Value) error {
+	tn, err := tenant.Parse(name, "the tenant")
+	if err != nil {
+		return err
+	}
+	if _, err := m.p.ExecuteTx(m.ctx, tn, []queryprocessor.Step{{SQL: sql, Params: params}}, nil, nil); err != nil {
+		return fmt.Errorf("%s: %w", sql, err)
+	}
+	return nil
+}
+
+// flush waits until the target shard's storage engine flushed each batch that it
+// took.
 func (m *purgeCostRun) flush() error {
-	tables, _ := m.n.Machine().Layers()
+	tables, _ := m.n.ShardMachine(purgeTargetShard).Layers()
 	if err := tables.Flush(); err != nil {
 		return fmt.Errorf("flush the table / state layer: %w", err)
 	}
 	return nil
 }
 
-// waitMerged waits until level 0 of the storage engine has no run: the
-// merge of level 0 that fill starts ended. The storage engine then has no
-// step to run.
+// waitMerged waits until level 0 of the target shard's storage engine has no
+// run: the merge of level 0 that fill starts ended. The storage engine then
+// has no step to run.
 func (m *purgeCostRun) waitMerged() error {
+	tables, _ := m.n.ShardMachine(purgeTargetShard).Layers()
 	for {
-		runs, err := m.metric("osmia_storage_level0_runs")
-		if err != nil || runs == 0 {
+		st, err := tables.Stats()
+		if err != nil {
 			return err
+		}
+		if st.Level0Runs == 0 {
+			return nil
 		}
 		if err := m.ctx.Err(); err != nil {
 			return fmt.Errorf("wait for the merge of level 0: %w", err)

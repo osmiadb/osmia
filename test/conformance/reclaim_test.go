@@ -61,9 +61,16 @@ func startReclaimServer(t *testing.T) *reclaimServer {
 func (r *reclaimServer) tableSpace(t *testing.T) int64 {
 	t.Helper()
 	var n int64
-	err := filepath.WalkDir(filepath.Join(r.dir, stateDir, "kv"), func(_ string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(filepath.Join(r.dir, shardsDir), func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
+		}
+		rel, rerr := filepath.Rel(filepath.Join(r.dir, shardsDir), path)
+		if rerr != nil {
+			return rerr
+		}
+		if len(rel) == 0 || filepath.Base(filepath.Dir(rel)) != "kv" {
+			return nil
 		}
 		info, err := d.Info()
 		if errors.Is(err, fs.ErrNotExist) {

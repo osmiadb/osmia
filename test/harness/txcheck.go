@@ -6,16 +6,18 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"maps"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -77,10 +79,16 @@ func CheckTransactions(ops []Op, commits []Commit) ([]Violation, error) {
 // checkTransactions runs the checks of CheckTransactions, and returns the
 // checker with what it read.
 func checkTransactions(ops []Op, commits []Commit) (*txChecker, error) {
+	return checkTransactionsMulti(ops, commits, nil)
+}
+
+func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN]string) (*txChecker, error) {
 	c := &txChecker{
 		ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, genRows: map[logentry.LSN][]genRow{}, numbers: map[logentry.LSN]map[string][]Value{},
-		given: map[string]map[string]logentry.LSN{}, skipSerial: map[logentry.LSN]bool{}, scenes: Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0},
+		given: map[string]map[string]logentry.LSN{}, skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{},
+		scenes: Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0},
+		multiShard: shardOf != nil, shardOf: shardOf,
 	}
 	if err := c.readRequests(); err != nil {
 		return nil, err
@@ -91,6 +99,7 @@ func checkTransactions(ops []Op, commits []Commit) (*txChecker, error) {
 		}
 	}
 	c.assignMultiCommitOps()
+	c.checkEntryReads()
 	c.checkOutcomes()
 	c.checkKeys(c.done())
 	if err := c.checkReads(); err != nil {
@@ -119,9 +128,11 @@ type txChecker struct {
 	byMarker map[int64]int
 	// committed holds the LSNs of the commits of the marker of each
 	// operation, and commitOp the operation of each commit with a marker.
-	committed  map[int][]logentry.LSN
-	commitOp   map[logentry.LSN]int
-	skipSerial map[logentry.LSN]bool
+	committed     map[int][]logentry.LSN
+	commitOp      map[logentry.LSN]int
+	multiAssigned map[logentry.LSN]bool
+	skipSerial    map[logentry.LSN]bool
+	entryReads    []entryReadCheck
 	// lsns are the LSNs of the commits, in order, and leaderTime holds the
 	// leader time of each.
 	lsns       []logentry.LSN
@@ -142,6 +153,8 @@ type txChecker struct {
 	// scenes holds the scenes of the keys and of the rules of the tables.
 	scenes     Scenes
 	violations []Violation
+	multiShard bool
+	shardOf    map[logentry.LSN]string
 }
 
 func (c *txChecker) add(invariant, format string, args ...any) {
@@ -318,7 +331,7 @@ func (c *txChecker) checkOutcomes() {
 		at, g := c.committed[i], c.group[i]
 		switch {
 		case len(at) > 1 && g >= 0:
-			if !reported[g] && c.committedWithoutPurge(op.Request.Tenant, at) {
+			if !reported[g] && c.committedWithoutReset(c.groups[g], at) {
 				c.add("TX-6", "the marker %d of the key %q of the tenant %q is committed %d times, at the LSNs %v", c.marker[i], op.Request.Key, op.Request.Tenant, len(at), at)
 			}
 			reported[g] = true
@@ -334,22 +347,34 @@ func (c *txChecker) checkOutcomes() {
 	}
 }
 
-// committedWithoutPurge reports whether at holds two commits that are not
-// separated by a committed PURGE TENANT of tn. For a non-empty tenant, a purge
-// removes both the idempotency record and tn_marker, so a subsequent resend
-// of the same key legitimately commits again.
-func (c *txChecker) committedWithoutPurge(tn string, at []logentry.LSN) bool {
+// entryReadCheck holds a read or RETURNING result produced by re-executing
+// step of op at lsn against the model before lsn, checked against the client
+// response after all commits and multi-commit assignments are resolved.
+type entryReadCheck struct {
+	lsn  logentry.LSN
+	op   int
+	step int
+	what string
+	res  *relation
+}
+
+// committedWithoutReset reports whether at holds two commits that are not
+// separated by either a committed PURGE TENANT of kg.tenant or the expiry of
+// kg.ttl between commit leader times.
+func (c *txChecker) committedWithoutReset(kg keyGroup, at []logentry.LSN) bool {
 	if len(at) <= 1 {
 		return false
 	}
-	if tn == "" {
-		return true
-	}
 	for k := range len(at) - 1 {
-		purged := c.purgeAfter(tn, at[k])
-		if purged == 0 || purged >= at[k+1] {
-			return true
+		if kg.tenant != "" {
+			if purged := c.purgeAfter(kg.tenant, at[k]); purged > 0 && purged < at[k+1] {
+				continue
+			}
 		}
+		if kg.ttl > 0 && !c.leaderTime[at[k+1]].Before(c.leaderTime[at[k]].Add(kg.ttl)) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -390,27 +415,47 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 }
 
 // assignMultiCommitOps matches each committed LSN of a key group that committed
-// multiple times across PURGE TENANT calls to the send in the group whose
-// execution window bounds that commit.
+// multiple times across PURGE TENANT calls or TTL expiries to the send in the
+// group whose execution window bounds that commit.
 func (c *txChecker) assignMultiCommitOps() {
 	for _, kg := range c.groups {
 		at := c.committed[kg.ops[0]]
-		if len(at) <= 1 || kg.tenant == "" || c.committedWithoutPurge(kg.tenant, at) {
+		if len(at) <= 1 || c.committedWithoutReset(kg, at) {
 			continue
 		}
-		candidates := map[logentry.LSN][]int{}
-		for _, lsn := range at {
-			for _, i := range kg.ops {
+		var eligible []int
+		reqOK := map[int]bool{}
+		for _, i := range kg.ops {
+			op := c.ops[i]
+			if replayed(op) || !c.sentMarker(i) || (op.Outcome != OK && op.Outcome != Unknown) {
+				continue
+			}
+			eligible = append(eligible, i)
+			if op.Outcome == OK {
+				reqOK[i] = true
+			}
+		}
+		candidates := make([][]int, len(at))
+		for k, lsn := range at {
+			for _, i := range eligible {
 				op := c.ops[i]
-				if replayed(op) || !c.sentMarker(i) || (op.Outcome != OK && op.Outcome != Unknown) {
+				if k == 0 && c.hasReplayBefore(kg, op.Invoked) {
 					continue
 				}
 				var before, after logentry.LSN
 				for d, dop := range c.ops {
-					if c.group[d] >= 0 || len(c.committed[d]) != 1 || dop.Outcome != OK {
+					if len(c.committed[d]) != 1 || replayed(dop) {
+						continue
+					}
+					if g := c.group[d]; g >= 0 && c.executor(g) != d {
+						continue
+					} else if g < 0 && dop.Outcome != OK {
 						continue
 					}
 					dlsn := c.committed[d][0]
+					if c.multiShard && c.shardOf[dlsn] != c.shardOf[lsn] {
+						continue
+					}
 					if dop.Ended >= 0 && dop.Ended < op.Invoked && dlsn > before {
 						before = dlsn
 					}
@@ -419,42 +464,123 @@ func (c *txChecker) assignMultiCommitOps() {
 					}
 				}
 				if lsn > before && (after == 0 || lsn < after) {
-					candidates[lsn] = append(candidates[lsn], i)
+					candidates[k] = append(candidates[k], i)
 				}
 			}
 		}
-		claimed := map[int]bool{}
-		for _, lsn := range at {
-			if m := candidates[lsn]; len(m) == 1 {
-				c.commitOp[lsn] = m[0]
-				claimed[m[0]] = true
+		if len(at) <= 8 {
+			if agreed, ok := c.solveMultiCommitOps(at, candidates, reqOK); ok {
+				for k, opIdx := range agreed {
+					if opIdx >= 0 {
+						c.commitOp[at[k]] = opIdx
+						c.multiAssigned[at[k]] = true
+					}
+				}
+				continue
 			}
 		}
-		for _, lsn := range at {
-			if len(candidates[lsn]) == 1 {
-				continue
+		c.assignMultiCommitGreedy(at, candidates)
+	}
+}
+
+func (c *txChecker) hasReplayBefore(kg keyGroup, invoked int) bool {
+	for _, r := range kg.ops {
+		rop := c.ops[r]
+		if replayed(rop) && rop.Ended >= 0 && rop.Ended < invoked {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *txChecker) solveMultiCommitOps(at []logentry.LSN, candidates [][]int, reqOK map[int]bool) ([]int, bool) {
+	const maxSolutions = 64
+	used := map[int]bool{}
+	cur := make([]int, len(at))
+	agreed := make([]int, len(at))
+	for k := range agreed {
+		agreed[k] = -1
+	}
+	solutions := 0
+	var search func(k, okUsed int)
+	search = func(k, okUsed int) {
+		if solutions >= maxSolutions {
+			return
+		}
+		if k == len(at) {
+			if okUsed != len(reqOK) {
+				return
 			}
-			var rest []int
-			for _, i := range candidates[lsn] {
-				if !claimed[i] {
-					rest = append(rest, i)
+			for j, opIdx := range cur {
+				if solutions == 0 {
+					agreed[j] = opIdx
+				} else if agreed[j] != opIdx {
+					agreed[j] = -1
 				}
 			}
-			if len(rest) == 0 {
+			solutions++
+			return
+		}
+		for _, i := range candidates[k] {
+			if used[i] {
 				continue
 			}
-			// Prefer an Unknown candidate when multiple unclaimed sends overlap,
-			// since at most one Unknown resend executed before being purged.
-			picked := rest[0]
-			for _, i := range rest {
-				if c.ops[i].Outcome == Unknown {
-					picked = i
+			ordered := true
+			for prev := range k {
+				if c.ops[i].Ended >= 0 && c.ops[i].Ended < c.ops[cur[prev]].Invoked {
+					ordered = false
 					break
 				}
 			}
-			c.commitOp[lsn] = picked
-			claimed[picked] = true
+			if !ordered {
+				continue
+			}
+			used[i] = true
+			cur[k] = i
+			addOK := 0
+			if reqOK[i] {
+				addOK = 1
+			}
+			search(k+1, okUsed+addOK)
+			delete(used, i)
 		}
+	}
+	search(0, 0)
+	return agreed, solutions > 0
+}
+
+func (c *txChecker) assignMultiCommitGreedy(at []logentry.LSN, candidates [][]int) {
+	claimed := map[int]bool{}
+	for k, lsn := range at {
+		if m := candidates[k]; len(m) == 1 && !claimed[m[0]] {
+			c.commitOp[lsn] = m[0]
+			c.multiAssigned[lsn] = true
+			claimed[m[0]] = true
+		}
+	}
+	for k, lsn := range at {
+		if c.multiAssigned[lsn] {
+			continue
+		}
+		var rest []int
+		for _, i := range candidates[k] {
+			if !claimed[i] {
+				rest = append(rest, i)
+			}
+		}
+		if len(rest) == 0 {
+			continue
+		}
+		picked := rest[0]
+		for _, i := range rest {
+			if c.ops[i].Outcome == OK {
+				picked = i
+				break
+			}
+		}
+		c.commitOp[lsn] = picked
+		c.multiAssigned[lsn] = true
+		claimed[picked] = true
 	}
 }
 
@@ -485,58 +611,31 @@ func results(op Op) []StepResult {
 	return op.Response.Results
 }
 
-// entryResultsAt returns the read results to check against the commit at
-// lsn of operation i. When a tenant key group has multiple sends across
-// PURGE TENANT calls, an OK send whose execution window does not span lsn
-// committed a different LSN, not lsn.
-func (c *txChecker) entryResultsAt(lsn logentry.LSN, i int) []StepResult {
-	g := c.group[i]
-	if g < 0 {
-		return results(c.ops[i])
-	}
-	if e := c.executor(g); e >= 0 {
-		if c.endedBeforeLSN(e, lsn) || c.startedAfterLSN(e) {
-			return nil
+// checkEntryReads compares each recorded model read result from checkEntry
+// against the client response of the operation matched to that commit.
+func (c *txChecker) checkEntryReads() {
+	for _, rc := range c.entryReads {
+		opIdx := rc.op
+		var got []StepResult
+		switch {
+		case c.group[rc.op] < 0:
+			got = results(c.ops[rc.op])
+		case len(c.committed[rc.op]) == 1:
+			got = c.entryResults(rc.op)
+		default:
+			if !c.multiAssigned[rc.lsn] {
+				continue
+			}
+			opIdx = c.commitOp[rc.lsn]
+			got = results(c.ops[opIdx])
 		}
-		return results(c.ops[e])
-	}
-	if len(c.committed[i]) > 1 {
-		return nil
-	}
-	return c.entryResults(i)
-}
-
-// endedBeforeLSN reports whether operation i ended before a committed non-keyed
-// OK operation whose commit LSN precedes lsn.
-func (c *txChecker) endedBeforeLSN(i int, lsn logentry.LSN) bool {
-	end := c.ops[i].Ended
-	if end < 0 {
-		return false
-	}
-	for d, dop := range c.ops {
-		if c.group[d] >= 0 || len(c.committed[d]) != 1 || dop.Outcome != OK {
+		if rc.step >= len(got) {
 			continue
 		}
-		if dop.Invoked > end && c.committed[d][0] < lsn {
-			return true
+		if seen := resultSet(got[rc.step].Rows); !rc.res.gives(seen) {
+			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, which returned other rows than the state before the entry has: %s", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, describeRowDiff("the "+rc.what, seen, "the state", rowSet(rc.res.rows)))
 		}
 	}
-	return false
-}
-
-// startedAfterLSN reports whether a non-keyed marked OK operation that ended
-// before operation i was invoked has not yet committed at the current LSN.
-func (c *txChecker) startedAfterLSN(i int) bool {
-	inv := c.ops[i].Invoked
-	for d, dop := range c.ops {
-		if c.group[d] >= 0 || c.marker[d] == 0 || dop.Outcome != OK {
-			continue
-		}
-		if dop.Ended >= 0 && dop.Ended < inv && len(c.committed[d]) == 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // checkEntry checks the entry at lsn with the changes ch against the
@@ -555,7 +654,6 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	b := newBatchRun(c.model, ch, op.Request.Tenant)
 	b.ids = &recorded{rows: c.genRows[lsn], calls: map[types.Kind]int{}}
 	b.numbers = maps.Clone(c.numbers[lsn])
-	got := c.entryResultsAt(lsn, i)
 	for j, s := range c.statements[i] {
 		res, err := b.run(s, op.Request.Steps[j].Params)
 		if errors.Is(err, errNotRun) {
@@ -565,14 +663,14 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			add("TX-3", "has its statement %d, which fails on the state before the entry: %v", j, err)
 			return nil
 		}
-		if res != nil && j < len(got) {
-			if seen := resultSet(got[j].Rows); !res.gives(seen) {
-				what := "read"
-				if _, read := s.(*syntax.Query); !read {
-					what = "statement with RETURNING"
-				}
-				add("TX-3", "has its %s %d, which returned other rows than the state before the entry has: %s", what, j, describeRowDiff("the "+what, seen, "the state", rowSet(res.rows)))
+		if res != nil {
+			what := "read"
+			if _, read := s.(*syntax.Query); !read {
+				what = "statement with RETURNING"
 			}
+			c.entryReads = append(c.entryReads, entryReadCheck{
+				lsn: lsn, op: i, step: j, what: what, res: res,
+			})
 		}
 	}
 	c.scenes[SceneManagerAndReports] += uint64(b.selfDeletes)
@@ -1046,6 +1144,12 @@ func (c *txChecker) checkReads() error {
 		found, err := c.matchIn(obs, lower, upper)
 		if err != nil {
 			return fmt.Errorf("operation %d: %w", op.ID, err)
+		}
+		if !found && c.multiShard && op.Request.Tenant == "" && op.Request.Method == MethodQuery {
+			found, err = c.matchCrossTenantIn(i, obs, done)
+			if err != nil {
+				return fmt.Errorf("operation %d: %w", op.ID, err)
+			}
 		}
 		if found {
 			continue
@@ -1767,4 +1871,406 @@ func (v *tableVersion) rowsOf(tn string) []keyedRow {
 	}
 	slices.SortFunc(out, func(a, b keyedRow) int { return strings.Compare(a.key, b.key) })
 	return out
+}
+
+func (c *txChecker) shardWindow(i int, done []int, shardID string) (lower, upper logentry.LSN) {
+	for _, d := range done {
+		if c.ops[d].Ended > c.ops[i].Invoked {
+			break
+		}
+		if at := c.committed[d][0]; c.shardOf[at] == shardID && at > lower {
+			lower = at
+		}
+	}
+	end := c.ops[i].Ended
+	upper = lower
+	for _, lsn := range c.lsns {
+		if c.shardOf[lsn] != shardID {
+			continue
+		}
+		if j, ok := c.commitOp[lsn]; ok && end >= 0 && c.started(j) > end {
+			continue
+		}
+		upper = max(upper, lsn)
+	}
+	return lower, max(upper, lower)
+}
+
+func (c *txChecker) dedupeShardCandidates(sid string, touched []string, cands []logentry.LSN, sm shardmap.Map) []logentry.LSN {
+	if len(cands) <= 1 || sid == shardmap.MetaID {
+		return cands
+	}
+	shardFingerprint := func(lsn logentry.LSN) string {
+		var b strings.Builder
+		for _, name := range touched {
+			v := c.model.version(name, lsn)
+			b.WriteString(name)
+			if v.table == nil {
+				b.WriteString("=nil;")
+				continue
+			}
+			b.WriteByte('=')
+			if !v.table.HasTenant() {
+				if sid == shardmap.GlobalID {
+					for _, kr := range v.keyed("") {
+						b.WriteString(rowText(kr.row))
+						b.WriteByte(',')
+					}
+				}
+				b.WriteByte(';')
+				continue
+			}
+			if sid == shardmap.GlobalID {
+				b.WriteByte(';')
+				continue
+			}
+			var owned []string
+			for _, row := range v.rows {
+				if tn, ok := rowTenantString(v.table, row); ok && sm.ShardForTenant(tn) == sid {
+					owned = append(owned, rowText(row))
+				}
+			}
+			slices.Sort(owned)
+			for _, r := range owned {
+				b.WriteString(r)
+				b.WriteByte(',')
+			}
+			b.WriteByte(';')
+		}
+		return b.String()
+	}
+	out := make([]logentry.LSN, 0, len(cands))
+	var prev string
+	for k, lsn := range cands {
+		fp := shardFingerprint(lsn)
+		if k == 0 || fp != prev {
+			out = append(out, lsn)
+			prev = fp
+		}
+	}
+	return out
+}
+
+func (c *txChecker) matchCrossTenantIn(i int, obs []observation, done []int) (bool, error) {
+	const maxCompositeEvals = 8192
+	sm := shardmap.Default()
+	allShards := node.AllShardIDs()
+	touchedTables := make(map[string]bool)
+	for _, o := range obs {
+		for _, name := range c.model.linked(o.spec.tables) {
+			touchedTables[name] = true
+		}
+	}
+	touchedNames := slices.Collect(maps.Keys(touchedTables))
+	slices.Sort(touchedNames)
+
+	cands := make(map[string][]logentry.LSN, len(allShards))
+	for _, sid := range allShards {
+		lo, hi := c.shardWindow(i, done, sid)
+		set := map[logentry.LSN]bool{lo: true}
+		for name := range touchedTables {
+			for _, v := range c.model.versions[name] {
+				if v.lsn > lo && v.lsn <= hi && c.shardOf[v.lsn] == sid {
+					set[v.lsn] = true
+				}
+			}
+		}
+		list := slices.Collect(maps.Keys(set))
+		slices.Sort(list)
+		cands[sid] = c.dedupeShardCandidates(sid, touchedNames, list, sm)
+	}
+
+	var branching []string
+	total := 1
+	fixed := make(map[string]logentry.LSN, len(allShards))
+	for _, sid := range allShards {
+		list := cands[sid]
+		if len(list) == 1 {
+			fixed[sid] = list[0]
+			continue
+		}
+		branching = append(branching, sid)
+		if total <= maxCompositeEvals {
+			total *= len(list)
+		}
+	}
+
+	snap := maps.Clone(fixed)
+	if len(branching) == 0 {
+		return c.model.matchesComposite(obs, snap, sm)
+	}
+
+	evals := 0
+	visited := make(map[[10]logentry.LSN]bool)
+	eval := func(vec map[string]logentry.LSN) (matched, exhausted bool, err error) {
+		var key [10]logentry.LSN
+		for idx, sid := range allShards {
+			if idx < len(key) {
+				key[idx] = vec[sid]
+			}
+		}
+		if visited[key] {
+			return false, evals >= maxCompositeEvals, nil
+		}
+		if evals >= maxCompositeEvals {
+			return false, true, nil
+		}
+		visited[key] = true
+		evals++
+		ok, err := c.model.matchesComposite(obs, vec, sm)
+		return ok, evals >= maxCompositeEvals, err
+	}
+
+	if total > maxCompositeEvals {
+		pivotSet := make(map[logentry.LSN]bool)
+		for _, sid := range branching {
+			for _, lsn := range cands[sid] {
+				pivotSet[lsn] = true
+			}
+		}
+		pivots := slices.Collect(maps.Keys(pivotSet))
+		slices.Sort(pivots)
+
+		baseAt := func(pivot logentry.LSN) map[string]int {
+			idxByShard := make(map[string]int, len(branching))
+			for _, sid := range branching {
+				list := cands[sid]
+				pos, found := slices.BinarySearch(list, pivot)
+				if !found && pos > 0 {
+					pos--
+				}
+				idxByShard[sid] = pos
+			}
+			return idxByShard
+		}
+
+		// Pass 1: exact cut at each pivot across all branching shards.
+		for _, pivot := range pivots {
+			pIdx := baseAt(pivot)
+			for _, sid := range branching {
+				snap[sid] = cands[sid][pIdx[sid]]
+			}
+			ok, exhausted, err := eval(snap)
+			if err != nil || ok {
+				return ok, err
+			}
+			if exhausted {
+				return false, nil
+			}
+		}
+
+		// Pass 2: small per-shard snapshot skews around each pivot.
+		oneShifts := []int{-1, 1, -2, 2, -3, 3}
+		for _, pivot := range pivots {
+			pIdx := baseAt(pivot)
+			for _, sid := range branching {
+				snap[sid] = cands[sid][pIdx[sid]]
+			}
+			for _, b := range branching {
+				list := cands[b]
+				orig := snap[b]
+				for _, d := range oneShifts {
+					k := pIdx[b] + d
+					if k < 0 || k >= len(list) {
+						continue
+					}
+					snap[b] = list[k]
+					ok, exhausted, err := eval(snap)
+					if err != nil || ok {
+						return ok, err
+					}
+					if exhausted {
+						return false, nil
+					}
+				}
+				snap[b] = orig
+			}
+		}
+
+		pairPasses := [][]int{{-1, 1}, {-2, 2}}
+		for _, shifts := range pairPasses {
+			for _, pivot := range pivots {
+				pIdx := baseAt(pivot)
+				for _, sid := range branching {
+					snap[sid] = cands[sid][pIdx[sid]]
+				}
+				for i1 := range len(branching) {
+					b1 := branching[i1]
+					l1 := cands[b1]
+					o1 := snap[b1]
+					for _, d1 := range shifts {
+						k1 := pIdx[b1] + d1
+						if k1 < 0 || k1 >= len(l1) {
+							continue
+						}
+						snap[b1] = l1[k1]
+						for i2 := i1 + 1; i2 < len(branching); i2++ {
+							b2 := branching[i2]
+							l2 := cands[b2]
+							o2 := snap[b2]
+							for _, d2 := range shifts {
+								k2 := pIdx[b2] + d2
+								if k2 < 0 || k2 >= len(l2) {
+									continue
+								}
+								snap[b2] = l2[k2]
+								ok, exhausted, err := eval(snap)
+								if err != nil || ok {
+									return ok, err
+								}
+								if exhausted {
+									return false, nil
+								}
+							}
+							snap[b2] = o2
+						}
+					}
+					snap[b1] = o1
+				}
+			}
+		}
+
+		tripleShifts := []int{-1, 1}
+		for _, pivot := range pivots {
+			pIdx := baseAt(pivot)
+			for _, sid := range branching {
+				snap[sid] = cands[sid][pIdx[sid]]
+			}
+			for i1 := range len(branching) {
+				b1 := branching[i1]
+				l1 := cands[b1]
+				o1 := snap[b1]
+				for _, d1 := range tripleShifts {
+					k1 := pIdx[b1] + d1
+					if k1 < 0 || k1 >= len(l1) {
+						continue
+					}
+					snap[b1] = l1[k1]
+					for i2 := i1 + 1; i2 < len(branching); i2++ {
+						b2 := branching[i2]
+						l2 := cands[b2]
+						o2 := snap[b2]
+						for _, d2 := range tripleShifts {
+							k2 := pIdx[b2] + d2
+							if k2 < 0 || k2 >= len(l2) {
+								continue
+							}
+							snap[b2] = l2[k2]
+							for i3 := i2 + 1; i3 < len(branching); i3++ {
+								b3 := branching[i3]
+								l3 := cands[b3]
+								o3 := snap[b3]
+								for _, d3 := range tripleShifts {
+									k3 := pIdx[b3] + d3
+									if k3 < 0 || k3 >= len(l3) {
+										continue
+									}
+									snap[b3] = l3[k3]
+									ok, exhausted, err := eval(snap)
+									if err != nil || ok {
+										return ok, err
+									}
+									if exhausted {
+										return false, nil
+									}
+								}
+								snap[b3] = o3
+							}
+						}
+						snap[b2] = o2
+					}
+				}
+				snap[b1] = o1
+			}
+		}
+		return false, nil
+	}
+
+	var search func(idx int) (bool, error)
+	search = func(idx int) (bool, error) {
+		if idx == len(branching) {
+			ok, _, err := eval(snap)
+			return ok, err
+		}
+		sid := branching[idx]
+		for _, lsn := range cands[sid] {
+			snap[sid] = lsn
+			ok, err := search(idx + 1)
+			if err != nil || ok {
+				return ok, err
+			}
+		}
+		return false, nil
+	}
+	return search(0)
+}
+
+func (m *txModel) matchesComposite(obs []observation, snapByShard map[string]logentry.LSN, sm shardmap.Map) (bool, error) {
+	src := m.compositeSource(snapByShard, sm)
+	for _, o := range obs {
+		res, err := o.spec.run(newQueryRun(src, evaluator{params: o.params, ids: anyVolatile{}, everyTenant: true}))
+		if errors.Is(err, errNoTable) {
+			if o.exists {
+				return false, nil
+			}
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !o.exists || !res.ok || !res.gives(o.rows) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (m *txModel) compositeSource(snapByShard map[string]logentry.LSN, sm shardmap.Map) source {
+	metaLSN := snapByShard[shardmap.MetaID]
+	return func(name string) (*catalog.Table, []keyedRow, error) {
+		mv := m.version(name, metaLSN)
+		if mv.table == nil {
+			return nil, nil, fmt.Errorf("%w %s", errNoTable, name)
+		}
+		if !mv.table.HasTenant() {
+			gv := m.version(name, snapByShard[shardmap.GlobalID])
+			return mv.table, gv.keyed(""), nil
+		}
+		var combined []keyedRow
+		for _, sid := range shardmap.DefaultDataShardIDs() {
+			sv := m.version(name, snapByShard[sid])
+			if sv.table == nil {
+				continue
+			}
+			for _, row := range sv.rows {
+				tn, ok := rowTenantString(sv.table, row)
+				if !ok || sm.ShardForTenant(tn) != sid {
+					continue
+				}
+				key, err := rowKey(sv.table, row)
+				if err != nil {
+					key = rowText(row)
+				}
+				combined = append(combined, keyedRow{key: key, row: row})
+			}
+		}
+		slices.SortFunc(combined, func(a, b keyedRow) int { return strings.Compare(a.key, b.key) })
+		return mv.table, combined, nil
+	}
+}
+
+func rowTenantString(t *catalog.Table, row []Value) (string, bool) {
+	pos, ok := t.ColumnIndex(t.TenantColumn)
+	if !ok || pos >= len(row) {
+		return "", false
+	}
+	v := row[pos]
+	switch {
+	case v.String != nil:
+		return *v.String, true
+	case v.Int64 != nil:
+		return fmt.Sprintf("%d", *v.Int64), true
+	default:
+		return "", false
+	}
 }

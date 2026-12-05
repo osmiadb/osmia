@@ -1,0 +1,140 @@
+package node
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+const (
+	defectRouteWrongShard      = "route_tenant_to_wrong_shard"
+	defectIgnoreMinCatalogVer  = "ignore_min_catalog_version"
+)
+
+type nodeShard struct {
+	unit *shardUnit
+}
+
+var _ queryprocessor.ShardProcessor = nodeShard{}
+
+func (s nodeShard) ID() string                     { return s.unit.id }
+func (s nodeShard) Storage() queryprocessor.Storage { return stateViews{s.unit.machine.Views()} }
+func (s nodeShard) Journal() queryprocessor.Journal { return s.unit.log }
+func (s nodeShard) LeaderTime() time.Time          { return s.unit.adj.LeaderTime() }
+func (s nodeShard) Processor() *queryprocessor.Processor { return s.unit.proc }
+
+func (s nodeShard) BeginInFlight() (func(), error) {
+	if s.unit.proc == nil {
+		return nil, dberr.New(reasons.LeaderUnavailable, "the shard leader is starting")
+	}
+	return s.unit.proc.BeginSlot()
+}
+
+type nodeRouter struct {
+	node       *Node
+	meta       nodeShard
+	global     nodeShard
+	data       []nodeShard
+	byID       map[string]nodeShard
+	mu         sync.RWMutex
+	placement  shardmap.Map
+}
+
+var _ queryprocessor.ShardRouter = (*nodeRouter)(nil)
+
+func newNodeRouter(n *Node) *nodeRouter {
+	byID := make(map[string]nodeShard, len(n.shards))
+	for _, sh := range n.shards {
+		byID[sh.id] = nodeShard{unit: sh}
+	}
+	data := make([]nodeShard, 0, len(shardmap.DefaultDataShardIDs()))
+	for _, id := range shardmap.DefaultDataShardIDs() {
+		data = append(data, byID[id])
+	}
+	return &nodeRouter{
+		node:      n,
+		meta:      byID[shardmap.MetaID],
+		global:    byID[shardmap.GlobalID],
+		data:      data,
+		byID:      byID,
+		placement: shardmap.Default(),
+	}
+}
+
+func (r *nodeRouter) setMap(m shardmap.Map) {
+	r.mu.Lock()
+	r.placement = m
+	r.mu.Unlock()
+}
+
+func (r *nodeRouter) currentMap() shardmap.Map {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.placement
+}
+
+func (r *nodeRouter) Meta() queryprocessor.Shard   { return r.meta }
+func (r *nodeRouter) Global() queryprocessor.Shard { return r.global }
+
+func (r *nodeRouter) DataShards() []queryprocessor.Shard {
+	out := make([]queryprocessor.Shard, len(r.data))
+	for i, sh := range r.data {
+		out[i] = sh
+	}
+	return out
+}
+
+func (r *nodeRouter) ShardForTenant(tenantID string) (queryprocessor.Shard, error) {
+	m := r.currentMap()
+	id := m.ShardForTenant(tenantID)
+	sh, ok := r.byID[id]
+	if !ok {
+		return nil, fmt.Errorf("shard %q for tenant %q is not open on this node", id, tenantID)
+	}
+	if testport.Enabled && testport.Defect(defectRouteWrongShard) && len(r.data) > 1 {
+		for i, cand := range r.data {
+			if cand.ID() == id {
+				return r.data[(i+1)%len(r.data)], nil
+			}
+		}
+	}
+	return sh, nil
+}
+
+func (r *nodeRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
+	if err := waitShardApplied(ctx, r.node.meta); err != nil {
+		return 0, err
+	}
+	v, err := r.node.meta.machine.Views().View()
+	if err != nil {
+		return 0, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
+	}
+	ver := v.CatalogVersion()
+	if cerr := v.Close(); cerr != nil {
+		return 0, cerr
+	}
+	return ver, nil
+}
+
+func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...string) error {
+	metaVer, err := r.MetaCatalogVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if minVersion > metaVer {
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the requested x-osmia-min-catalog-version %d exceeds the committed catalog version %d", minVersion, metaVer))
+	}
+	if testport.Enabled && testport.Defect(defectIgnoreMinCatalogVer) {
+		return nil
+	}
+	target := max(minVersion, metaVer)
+	return r.node.syncer.SyncShardsTo(ctx, target, shardIDs...)
+}

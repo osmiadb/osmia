@@ -639,6 +639,165 @@ func (c *CommitLog) readShard(st *shardState, cur *cursor, next logentry.LSN) ([
 	return entries, err
 }
 
+// FrameEntry is one shard entry decoded from a physical CommitLog frame.
+type FrameEntry struct {
+	ShardID string
+	LSN     logentry.LSN
+	Data    []byte
+}
+
+// ScanFrames reads every committed physical frame present in the surviving
+// segments of c in frame order, passing the shard entries of each frame to fn.
+// In memory mode, it passes each committed entry across shards in shard order.
+func (c *CommitLog) ScanFrames(ctx context.Context, fn func([]FrameEntry) error) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return journal.ErrClosed
+	}
+	if c.mem {
+		var nums []uint32
+		for num := range c.shardsByNum {
+			nums = append(nums, num)
+		}
+		slices.Sort(nums)
+		var out []FrameEntry
+		for _, num := range nums {
+			st := c.shardsByNum[num]
+			if st.committed == 0 {
+				continue
+			}
+			if st.checkpointed > 0 {
+				checkpointed := st.checkpointed
+				c.mu.Unlock()
+				return dropped(st.id, 1, checkpointed)
+			}
+			for i, data := range st.memEntries[:st.committed] {
+				out = append(out, FrameEntry{
+					ShardID: st.id,
+					LSN:     logentry.LSN(i + 1),
+					Data:    bytes.Clone(data),
+				})
+			}
+		}
+		c.mu.Unlock()
+		for _, e := range out {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := fn([]FrameEntry{e}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	segs := make([]segment, len(c.segments))
+	for i, s := range c.segments {
+		segs[i] = segment{path: s.path, seq: s.seq, start: s.start, end: s.end}
+	}
+	shardIDs := make(map[uint32]string, len(c.shardsByNum))
+	targets := make(map[uint32]logentry.LSN, len(c.shardsByNum))
+	for num, st := range c.shardsByNum {
+		shardIDs[num] = st.id
+		targets[num] = st.committed
+	}
+	c.mu.Unlock()
+
+	for _, seg := range segs {
+		for off := seg.start; off < seg.end; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if closed {
+				return journal.ErrClosed
+			}
+			frames, nextOff, err := c.readFrameBatch(seg, off, shardIDs, targets)
+			if err != nil {
+				return err
+			}
+			for _, frame := range frames {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := fn(frame); err != nil {
+					return err
+				}
+			}
+			off = nextOff
+		}
+	}
+	return nil
+}
+
+func (c *CommitLog) readFrameBatch(seg segment, off int64, shardIDs map[uint32]string, targets map[uint32]logentry.LSN) ([][]FrameEntry, int64, error) {
+	c.readMu.RLock()
+	defer c.readMu.RUnlock()
+
+	f, err := c.fsys.Open(seg.path)
+	if err != nil {
+		return nil, off, corrupted(fmt.Errorf("open CommitLog segment %s for frame scan: %w", seg.path, err))
+	}
+	var frames [][]FrameEntry
+	header := make([]byte, frameHeaderSize)
+	for read := int64(0); off < seg.end && read < readSize; {
+		where := func(err error) error {
+			return corrupted(fmt.Errorf("read the frame at offset %d of the CommitLog segment %s: %w", off, seg.path, err))
+		}
+		if err := readAt(f, header, off); err != nil {
+			_ = f.Close()
+			return nil, off, where(err)
+		}
+		h, err := decodeFrameHeader(header)
+		if err != nil {
+			_ = f.Close()
+			return nil, off, where(err)
+		}
+		size := h.size()
+		if off+size > seg.end {
+			_ = f.Close()
+			return nil, off, where(fmt.Errorf("the frame has %d bytes, and the committed frames of the segment end %d bytes after its start", size, seg.end-off))
+		}
+		buf := make([]byte, size)
+		if err := readAt(f, buf, off); err != nil {
+			_ = f.Close()
+			return nil, off, where(err)
+		}
+		_, entries, err := decodeFrame(buf)
+		if err != nil {
+			_ = f.Close()
+			return nil, off, where(err)
+		}
+		var frame []FrameEntry
+		for _, e := range entries {
+			if e.lsn > targets[e.shardNum] {
+				continue
+			}
+			id, ok := shardIDs[e.shardNum]
+			if !ok {
+				_ = f.Close()
+				return nil, off, where(fmt.Errorf("frame entry references unknown shard number %d", e.shardNum))
+			}
+			frame = append(frame, FrameEntry{
+				ShardID: id,
+				LSN:     e.lsn,
+				Data:    bytes.Clone(e.data),
+			})
+		}
+		if len(frame) > 0 {
+			frames = append(frames, frame)
+		}
+		off += size
+		read += size
+	}
+	if cerr := f.Close(); cerr != nil {
+		return nil, off, corrupted(fmt.Errorf("close the CommitLog segment %s after frame scan: %w", seg.path, cerr))
+	}
+	return frames, off, nil
+}
+
 // ScanShard reads every committed entry of shardID present in the surviving
 // segments of c in LSN order from LSN 1 up to the shard's committed LSN
 // (ignoring recorded checkpoint floors so archived segment sets can be

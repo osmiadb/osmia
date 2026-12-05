@@ -81,17 +81,27 @@ const (
 // is valid, Transaction gives its first response to Replay, and ends with no
 // effect, before run. Otherwise the commit writes the record.
 func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interactive) (End, error)) error {
-	if err := p.begin(kindInteractive); err != nil {
-		return err
-	}
+	var target Shard
 	targetShard := shardmap.GlobalID
 	if id, ok := b.Tenant.Get(); ok {
 		sh, err := p.router.ShardForTenant(id)
 		if err != nil {
-			p.end(kindInteractive)
 			return err
 		}
+		target = sh
 		targetShard = sh.ID()
+	} else if p.multiShard {
+		target = p.router.Global()
+	}
+	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
+		return sp.Processor().transactionLocal(ctx, b, targetShard, run)
+	}
+	return p.transactionLocal(ctx, b, targetShard, run)
+}
+
+func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard string, run func(*Interactive) (End, error)) error {
+	if err := p.begin(kindInteractive); err != nil {
+		return err
 	}
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		p.end(kindInteractive)
@@ -201,7 +211,11 @@ func (it *Interactive) commit(ctx context.Context) error {
 		return it.err
 	}
 	tx := it.tx
+	wroteBeforeRecord := !tx.WroteNothing()
 	err := it.writeRecord()
+	if err == nil && wroteBeforeRecord && it.p.multiShard && it.p.shardID != "" && it.p.shardID != shardmap.MetaID {
+		err = it.p.catchUpCatalog(ctx, it.p.shardID)
+	}
 	if err == nil {
 		err = it.p.commit(ctx, tx, it.p.adj.Commit)
 	}

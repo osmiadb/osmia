@@ -123,6 +123,11 @@ func runDefectOf(t *testing.T, defect string, kind violationKind, size harness.S
 		t.Errorf("the faults %+v have no variant whose name holds %q", size, variant)
 	}
 	if found == 0 {
+		for i, res := range rep.Failed {
+			for j, v := range res.Violations {
+				t.Logf("failed run %d violation %d: check=%q invariant=%q msg=%q", i, j, v.Check, v.Invariant, v.Message)
+			}
+		}
 		t.Errorf("with the defect %s, no run of the faults %+v of the variants %q reported a violation of %s", defect, size, variant, kind.name)
 	}
 }
@@ -311,4 +316,21 @@ func TestRunFaultsReportsAPurgeThatKeepsRowsOfLaterTables(t *testing.T) {
 // the defect.
 func TestRunFaultsReportsARecordOfAKeyThatTheLeaderIgnores(t *testing.T) {
 	runDefect(t, "idempotency_record_ignored", "TX-6", harness.Size{ClockJumps: 20})
+}
+
+func TestRunFaultsReportsATenantRoutedToWrongShard(t *testing.T) {
+	runDefect(t, "route_tenant_to_wrong_shard", "SH-1", harness.Size{ClockJumps: 20})
+}
+
+func TestRunFaultsReportsIgnoredMinCatalogVersion(t *testing.T) {
+	runDefect(t, "ignore_min_catalog_version", "SH-3", harness.Size{ClockJumps: 20})
+}
+
+func TestRunFaultsReportsCommitLogDropsSecondShard(t *testing.T) {
+	runDefectOf(t, "commitlog_drops_second_shard", violationKind{
+		name: "SH-4 or TX-1",
+		is: func(v harness.Violation) bool {
+			return v.Invariant == "SH-4" || v.Invariant == "TX-1" || (v.Check == harness.CheckNameStop && strings.Contains(v.Message, "code 1"))
+		},
+	}, harness.Size{Kills: 20}, "")
 }

@@ -57,6 +57,14 @@ type Shard interface {
 	BeginInFlight() (release func(), err error)
 }
 
+// ShardProcessor is an optional interface implemented by Shards that own
+// an independent per-shard Processor for direct batch, interactive, and
+// single-tenant query execution.
+type ShardProcessor interface {
+	Shard
+	Processor() *Processor
+}
+
 // ShardRouter routes shard lookups and catalog catch-up across Meta, Shard 0,
 // and tenant Data Shards.
 type ShardRouter interface {
@@ -129,7 +137,10 @@ func futureCatalogVersionError(requested, committed logentry.LSN) error {
 
 func (p *Processor) catchUpCatalog(ctx context.Context, shardIDs ...string) error {
 	minVer, set := minCatalogVersion(ctx)
-	if !set {
+	if !set && !p.multiShard {
+		return nil
+	}
+	if !set && len(shardIDs) == 1 && shardIDs[0] == shardmap.MetaID {
 		return nil
 	}
 	return p.router.CatchUpCatalog(ctx, minVer, shardIDs...)
@@ -322,127 +333,151 @@ func (p *Processor) queryScatter(ctx context.Context, req *account.Request, pars
 		}
 	}
 
-	metaSnap, err := openShardSnapshot(ctx, p.router.Meta())
-	if err != nil {
-		return err
-	}
-	catVer := p.catalogs.Take(metaSnap.view.CatalogVersion())
-	releaseMeta := func() {
-		p.catalogs.Release(catVer)
-		metaSnap.closeView(errQueryEnded)
-	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
-	qctx, qcancel := context.WithCancel(ctx)
-	mv := &MultiView{
-		router:      p.router,
-		ctx:         qctx,
-		cancel:      qcancel,
-		meta:        metaSnap,
-		byID:        map[string]*shardSnap{metaSnap.shard.ID(): metaSnap},
-		all:         []*shardSnap{metaSnap},
-		snapshots:   p.snapshots,
-		catalog:     catVer,
-		catalogs:    p.catalogs,
-		tableTenant: map[catalog.ObjectID]bool{},
-	}
-	mv.acct = req.Transaction(mv.checkExpired)
+		metaSnap, err := openShardSnapshot(ctx, p.router.Meta())
+		if err != nil {
+			return err
+		}
+		metaCatVer := metaSnap.view.CatalogVersion()
+		catVer := p.catalogs.Take(metaCatVer)
+		releaseMeta := func() {
+			p.catalogs.Release(catVer)
+			metaSnap.closeView(errQueryEnded)
+		}
 
-	bindTx := &metaBindView{mv: mv}
-	pl, err := prepare(bindTx, parsed, params, true)
-	if err != nil {
-		qcancel()
-		releaseMeta()
-		return err
-	}
+		qctx, qcancel := context.WithCancel(ctx)
+		mv := &MultiView{
+			router:      p.router,
+			ctx:         qctx,
+			cancel:      qcancel,
+			meta:        metaSnap,
+			byID:        map[string]*shardSnap{metaSnap.shard.ID(): metaSnap},
+			all:         []*shardSnap{metaSnap},
+			snapshots:   p.snapshots,
+			catalog:     catVer,
+			catalogs:    p.catalogs,
+			tableTenant: map[catalog.ObjectID]bool{},
+		}
+		mv.acct = req.Transaction(mv.checkExpired)
 
-	var targetShards []Shard
-	var tenantShard Shard
-	if id, ok := singleTenant.Get(); ok {
-		needs := planNeeds(pl)
-		if needs.dataShards {
-			sh, serr := p.router.ShardForTenant(id)
-			if serr != nil {
-				qcancel()
-				releaseMeta()
-				return serr
-			}
-			tenantShard = sh
-			targetShards = append(targetShards, sh)
-		}
-		if needs.global && p.router.Global().ID() != metaSnap.shard.ID() {
-			targetShards = append(targetShards, p.router.Global())
-		}
-	} else {
-		needs := planNeeds(pl)
-		if needs.global && p.router.Global().ID() != metaSnap.shard.ID() {
-			targetShards = append(targetShards, p.router.Global())
-		}
-		if needs.dataShards {
-			for _, sh := range p.router.DataShards() {
-				if sh.ID() != metaSnap.shard.ID() {
-					targetShards = append(targetShards, sh)
-				}
-			}
-		}
-	}
-
-	if minVer, set := minCatalogVersion(ctx); set {
-		ids := make([]string, len(targetShards))
-		for i, sh := range targetShards {
-			ids[i] = sh.ID()
-		}
-		if len(ids) == 0 {
-			ids = []string{shardmap.MetaID}
-		}
-		if err := p.router.CatchUpCatalog(ctx, minVer, ids...); err != nil {
+		bindTx := &metaBindView{mv: mv}
+		pl, err := prepare(bindTx, parsed, params, true)
+		if err != nil {
 			qcancel()
 			releaseMeta()
 			return err
 		}
-	}
 
-	if len(targetShards) > 0 {
-		opened, oerr := openShardsParallel(ctx, targetShards)
-		if oerr != nil {
-			qcancel()
-			releaseMeta()
-			return oerr
-		}
-		for _, snap := range opened {
-			mv.byID[snap.shard.ID()] = snap
-			mv.all = append(mv.all, snap)
-		}
-	}
-	if global, ok := mv.byID[p.router.Global().ID()]; ok {
-		mv.global = global
-	}
-	if tenantShard != nil {
-		mv.dataShards = []*shardSnap{mv.byID[tenantShard.ID()]}
-	} else if needs := planNeeds(pl); needs.dataShards {
-		for _, sh := range p.router.DataShards() {
-			if snap, ok := mv.byID[sh.ID()]; ok {
-				mv.dataShards = append(mv.dataShards, snap)
+		var targetShards []Shard
+		var tenantShard Shard
+		if id, ok := singleTenant.Get(); ok {
+			needs := planNeeds(pl)
+			if needs.dataShards {
+				sh, serr := p.router.ShardForTenant(id)
+				if serr != nil {
+					qcancel()
+					releaseMeta()
+					return serr
+				}
+				tenantShard = sh
+				targetShards = append(targetShards, sh)
+			}
+			if needs.global && p.router.Global().ID() != metaSnap.shard.ID() {
+				targetShards = append(targetShards, p.router.Global())
+			}
+		} else {
+			needs := planNeeds(pl)
+			if needs.global && p.router.Global().ID() != metaSnap.shard.ID() {
+				targetShards = append(targetShards, p.router.Global())
+			}
+			if needs.dataShards {
+				for _, sh := range p.router.DataShards() {
+					if sh.ID() != metaSnap.shard.ID() {
+						targetShards = append(targetShards, sh)
+					}
+				}
 			}
 		}
-	}
-	for _, s := range plan.Scans(pl) {
-		mv.tableTenant[s.Table.Def.ID] = s.Table.Def.HasTenant()
-	}
-	for _, path := range plan.Paths(pl) {
-		mv.tableTenant[path.Target.Def.ID] = path.Target.Def.HasTenant()
-	}
 
-	mv.snapEntry = p.snapshots.add(metaSnap.view.LSN(), metaSnap.taken)
-	p.snapshots.watch(mv.snapEntry, holderQuery, mv.expire)
+		minVer, set := minCatalogVersion(ctx)
+		if set || (p.multiShard && len(targetShards) > 0) {
+			ids := make([]string, len(targetShards))
+			for i, sh := range targetShards {
+				ids[i] = sh.ID()
+			}
+			if len(ids) == 0 {
+				ids = []string{shardmap.MetaID}
+			}
+			if err := p.router.CatchUpCatalog(ctx, minVer, ids...); err != nil {
+				qcancel()
+				releaseMeta()
+				return err
+			}
+		}
 
-	err = exec.Stream(mv, mv.acct.Statement(), pl, params, p.lead, out)
-	if werr := mv.wrote(); err == nil {
-		err = werr
+		var opened []*shardSnap
+		if len(targetShards) > 0 {
+			opened, err = openShardsParallel(ctx, targetShards)
+			if err != nil {
+				qcancel()
+				releaseMeta()
+				return err
+			}
+			advanced := false
+			for _, snap := range opened {
+				if snap.view.CatalogVersion() > metaCatVer {
+					advanced = true
+					break
+				}
+			}
+			if advanced {
+				for _, snap := range opened {
+					snap.closeView(errQueryEnded)
+				}
+				qcancel()
+				releaseMeta()
+				continue
+			}
+			for _, snap := range opened {
+				mv.byID[snap.shard.ID()] = snap
+				mv.all = append(mv.all, snap)
+			}
+		}
+		if global, ok := mv.byID[p.router.Global().ID()]; ok {
+			mv.global = global
+		}
+		if tenantShard != nil {
+			mv.dataShards = []*shardSnap{mv.byID[tenantShard.ID()]}
+		} else if needs := planNeeds(pl); needs.dataShards {
+			for _, sh := range p.router.DataShards() {
+				if snap, ok := mv.byID[sh.ID()]; ok {
+					mv.dataShards = append(mv.dataShards, snap)
+				}
+			}
+		}
+		for _, s := range plan.Scans(pl) {
+			mv.tableTenant[s.Table.Def.ID] = s.Table.Def.HasTenant()
+		}
+		for _, path := range plan.Paths(pl) {
+			mv.tableTenant[path.Target.Def.ID] = path.Target.Def.HasTenant()
+		}
+
+		mv.snapEntry = p.snapshots.add(metaSnap.view.LSN(), metaSnap.taken)
+		p.snapshots.watch(mv.snapEntry, holderQuery, mv.expire)
+
+		err = exec.Stream(mv, mv.acct.Statement(), pl, params, p.lead, out)
+		if werr := mv.wrote(); err == nil {
+			err = werr
+		}
+		if cerr := mv.close(); cerr != nil {
+			return errors.Join(err, cerr)
+		}
+		return err
 	}
-	if cerr := mv.close(); cerr != nil {
-		return errors.Join(err, cerr)
-	}
-	return err
 }
 
 func openShardsParallel(ctx context.Context, shards []Shard) ([]*shardSnap, error) {

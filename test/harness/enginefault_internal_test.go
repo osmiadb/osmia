@@ -16,7 +16,10 @@ import (
 func TestTheChangeOfABitOfADataFileThatTheEngineRemovedHasNothingToUndo(t *testing.T) {
 	dir := t.TempDir()
 	original := bytes.Repeat([]byte{0x5a}, 64)
-	path := filepath.Join(dir, "1.data")
+	path := filepath.Join(dir, "shard_0", engineDir, "1.data")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}

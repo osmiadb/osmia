@@ -150,3 +150,56 @@ func TestCommitLogMetricsMatchDefinition(t *testing.T) {
 		t.Errorf("/metrics missing osmia_commitlog_fsync_duration_seconds_sum 0.025 in:\n%s", body)
 	}
 }
+
+func TestShardMetricsReadObservedValues(t *testing.T) {
+	r, err := NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if got := scrapeLine(t, r, "osmia_shard_split_in_progress"); got != "osmia_shard_split_in_progress 0" {
+		t.Errorf("before ObserveShards, got %q, want 0", got)
+	}
+	if got := scrapeLine(t, r, `osmia_shards{role="leader"}`); got != "" {
+		t.Errorf("before ObserveShards, got %q, want no osmia_shards series", got)
+	}
+
+	r.ObserveShards(func() Shards {
+		return Shards{
+			LeaderShards:        10,
+			FollowerShards:      0,
+			LearnerShards:       0,
+			SplitInProgress:     0,
+			MetaCatalogVersion:  7,
+			LocalCatalogVersion: 6,
+			ShardEpochs: []ShardEpoch{
+				{ShardID: "meta", Epoch: 1},
+				{ShardID: "shard_0", Epoch: 1},
+				{ShardID: "shard_1", Epoch: 2},
+			},
+			CatalogSyncLags: []ShardCatalogLag{
+				{ShardID: "shard_0", Lag: 0},
+				{ShardID: "shard_1", Lag: 1},
+			},
+		}
+	})
+
+	want := []string{
+		`osmia_shards{role="leader"} 10`,
+		`osmia_shards{role="follower"} 0`,
+		`osmia_shards{role="learner"} 0`,
+		`osmia_shard_epoch{shard_id="meta"} 1`,
+		`osmia_shard_epoch{shard_id="shard_0"} 1`,
+		`osmia_shard_epoch{shard_id="shard_1"} 2`,
+		`osmia_shard_split_in_progress 0`,
+		`osmia_catalog_version{role="meta"} 7`,
+		`osmia_catalog_version{role="local"} 6`,
+		`osmia_catalog_sync_lag_versions{shard_id="shard_0"} 0`,
+		`osmia_catalog_sync_lag_versions{shard_id="shard_1"} 1`,
+	}
+	for _, line := range want {
+		name, _, _ := strings.Cut(line, " ")
+		if got := scrapeLine(t, r, name); got != line {
+			t.Errorf("/metrics has %q, want %q", got, line)
+		}
+	}
+}

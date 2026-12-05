@@ -211,6 +211,15 @@ type Config struct {
 	// Catalogs is the shared catalog version cache across shards. When nil,
 	// Processor allocates its own cache.
 	Catalogs *catalog.Versions
+	// ShardID is the canonical shard ID of this Processor when part of a
+	// multi-shard node.
+	ShardID string
+	// SkipBootstrap skips bootstrapping the empty catalog in Start (used by
+	// Data Shards that receive their catalog from Meta via CatalogSyncer).
+	SkipBootstrap bool
+	// Holding, when non-nil, shares the batch_hold active flag across shards
+	// so holding one batch does not block other shards.
+	Holding *atomic.Bool
 }
 
 // Processor runs the batches and the queries. Its methods are safe for
@@ -223,10 +232,11 @@ type Processor struct {
 	wall       clock.Clock
 	metrics    Metrics
 	router     ShardRouter
+	shardID    string
 	multiShard bool
-	// holding is true while a batch waits at the hold point of the
-	// test-only build.
-	holding atomic.Bool
+	// holding points to the active batch_hold flag (either ownHolding or shared).
+	holding    *atomic.Bool
+	ownHolding atomic.Bool
 	// inProgress holds the keys of the records of the idempotency keys in
 	// progress.
 	inProgress keysInProgress
@@ -272,8 +282,13 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		wall:       c.Clock,
 		metrics:    c.Metrics,
 		router:     c.Router,
+		shardID:    c.ShardID,
 		multiShard: c.Router != nil,
+		holding:    c.Holding,
 		kinds:      map[string]int{},
+	}
+	if p.holding == nil {
+		p.holding = &p.ownHolding
 	}
 	p.reader = newReader(c.Journal, c.Storage, c.Adjudicator.LeaderTime, services{
 		v7:        c.Adjudicator.NewV7,
@@ -288,7 +303,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		p.metrics = noMetrics{}
 	}
 	p.records = &recordCount{metrics: p.metrics}
-	if !found {
+	if !found && !c.SkipBootstrap {
 		if err := p.bootstrap(ctx, committed); err != nil {
 			return nil, fmt.Errorf("start the leader: %w", err)
 		}

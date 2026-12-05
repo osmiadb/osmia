@@ -29,7 +29,7 @@ import (
 // each sync of a file of the KV Store under dir fails with errDisk while
 // failing is true.
 func kvSyncFails(dir string, failing *atomic.Bool, errDisk error) vfs.FS {
-	kvDir := filepath.Join(dir, StateDir, "kv")
+	kvDir := filepath.Join(ShardDir(dir, DefaultShardID), "kv")
 	return vfs.NewFault(vfs.OS{}, func(class vfs.Class, path string) error {
 		if failing.Load() && class == vfs.ClassSync && strings.HasPrefix(path, kvDir) {
 			return errDisk
@@ -74,8 +74,8 @@ func TestCloseFailsWhenTheCheckpointFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the node a third time: %v", err)
 	}
-	if s.saved != n {
-		t.Errorf("the node starts at LSN %d, want the checkpoint at LSN %d", s.saved, n)
+	if s.global.saved != n {
+		t.Errorf("the node starts at LSN %d, want the checkpoint at LSN %d", s.global.saved, n)
 	}
 	if err := s.Close(t.Context(), true); err != nil {
 		t.Fatalf("close the node a third time: %v", err)
@@ -95,7 +95,7 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	// and the manifest under a name with .manifest.
 	started, release := make(chan struct{}), make(chan struct{})
 	var failed atomic.Int64
-	tables := filepath.Join(StateDir, "kv")
+	tables := filepath.Join(ShardDir("", DefaultShardID), "kv")
 	fsys := vfs.NewFault(vfs.OS{}, func(class vfs.Class, path string) error {
 		newFile := strings.HasSuffix(filepath.Dir(path), tables) && strings.HasSuffix(path, ".tmp") && !strings.Contains(filepath.Base(path), ".manifest")
 		if class == vfs.ClassWrite && newFile {
@@ -117,8 +117,10 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	// The Journal stops passing entries, so that only the test calls the
 	// State Machine, and no call runs when the write fails.
 	s.stopRun()
-	if err := <-s.ran; !errors.Is(err, context.Canceled) {
-		t.Fatalf("the journal stopped passing entries with %v, want %v", err, context.Canceled)
+	for range s.shards {
+		if err := <-s.ran; !errors.Is(err, context.Canceled) {
+			t.Fatalf("the journal stopped passing entries with %v, want %v", err, context.Canceled)
+		}
 	}
 	<-s.timed
 	// Each entry has one put of 1 MiB. The Table / State layer freezes its
@@ -134,7 +136,7 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encode entry %d: %v", i, err)
 		}
-		if err := s.machine.Apply(logentry.LSN(i+1), data); err != nil {
+		if err := s.global.machine.Apply(logentry.LSN(i+1), data); err != nil {
 			t.Fatalf("apply entry %d: %v", i, err)
 		}
 	}
@@ -151,14 +153,26 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	if got := buf.String(); !strings.Contains(got, `"event":"write_failed"`) || !strings.Contains(got, tables) {
 		t.Errorf("the stop wrote %q, want a line of write_failed with the file of the tables", got)
 	}
-	if err := s.journal.Close(); err != nil {
-		t.Errorf("close the journal: %v", err)
+	for _, sh := range s.shards {
+		if err := sh.log.Close(); err != nil {
+			t.Errorf("close shard %q journal: %v", sh.id, err)
+		}
 	}
 	if err := s.commitLog.Close(); err != nil {
 		t.Errorf("close the CommitLog: %v", err)
 	}
-	if err := s.machine.Close(); !errors.Is(err, errDisk) || !errors.Is(err, diskerr.ErrWriteFailed) {
-		t.Errorf("close the State Machine = %v, want an error with %v and %v", err, errDisk, diskerr.ErrWriteFailed)
+	for _, sh := range s.shards {
+		cerr := sh.machine.Close()
+		if sh == s.global {
+			if !errors.Is(cerr, errDisk) || !errors.Is(cerr, diskerr.ErrWriteFailed) {
+				t.Errorf("close the State Machine = %v, want an error with %v and %v", cerr, errDisk, diskerr.ErrWriteFailed)
+			}
+		} else if cerr != nil {
+			t.Errorf("close shard %q State Machine = %v", sh.id, cerr)
+		}
+	}
+	if err := s.pool.Close(); err != nil {
+		t.Errorf("close the KV pool: %v", err)
 	}
 	if n := len(stopped); n != 0 {
 		t.Errorf("the process stopped %d times, want 1", 1+n)
@@ -203,8 +217,8 @@ func TestTheNodeStopsWhenACheckpointWhileItRunsFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the node again: %v", err)
 	}
-	<-s.machine.Views().Wait(s.journal.CommittedLSN())
-	got, err := s.machine.Digest()
+	<-s.global.machine.Views().Wait(s.global.log.CommittedLSN())
+	got, err := s.global.machine.Digest()
 	if err != nil {
 		t.Fatalf("digest of the state: %v", err)
 	}
@@ -229,11 +243,11 @@ func appendCommitted(t *testing.T, s *Node, from, to int) {
 		if err != nil {
 			t.Fatalf("encode entry %d: %v", i, err)
 		}
-		if last, err = s.journal.Append(t.Context(), data); err != nil {
+		if last, err = s.global.log.Append(t.Context(), data); err != nil {
 			t.Fatalf("append entry %d: %v", i, err)
 		}
 	}
-	if err := s.journal.WaitCommitted(t.Context(), last); err != nil {
+	if err := s.global.log.WaitCommitted(t.Context(), last); err != nil {
 		t.Fatalf("wait for the commit of LSN %d: %v", last, err)
 	}
 }
@@ -247,7 +261,7 @@ func TestTheNodeStopsWhenACheckpointAtItsTimeFails(t *testing.T) {
 		h, buf, codes := testHalter()
 		mem := vfs.NewMem()
 		var failing atomic.Bool
-		kvDir := path.Join(boundDir, StateDir, "kv")
+		kvDir := path.Join(ShardDir(boundDir, DefaultShardID), "kv")
 		fsys := vfs.NewFault(mem, func(class vfs.Class, name string) error {
 			if failing.Load() && class == vfs.ClassSync && strings.HasPrefix(name, kvDir) {
 				return errDisk
@@ -270,8 +284,8 @@ func TestTheNodeStopsWhenACheckpointAtItsTimeFails(t *testing.T) {
 		if !strings.Contains(buf.String(), `"event":"write_failed"`) {
 			t.Errorf("the stop wrote %q, want a line of write_failed", buf.String())
 		}
-		if s.saved != 0 {
-			t.Errorf("the last checkpoint is at LSN %d after the failed checkpoint, want none", s.saved)
+		if s.global.saved != 0 {
+			t.Errorf("the last checkpoint is at LSN %d after the failed checkpoint, want none", s.global.saved)
 		}
 		if err := s.Close(t.Context(), false); !errors.Is(err, errDisk) {
 			t.Errorf("Close after the stop = %v, want an error with %v", err, errDisk)
@@ -282,8 +296,8 @@ func TestTheNodeStopsWhenACheckpointAtItsTimeFails(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open the node again: %v", err)
 		}
-		<-s.machine.Views().Wait(s.journal.CommittedLSN())
-		got, err := s.machine.Digest()
+		<-s.global.machine.Views().Wait(s.global.log.CommittedLSN())
+		got, err := s.global.machine.Digest()
 		if err != nil {
 			t.Fatalf("digest of the state: %v", err)
 		}
@@ -325,13 +339,13 @@ func TestTheNodeStopsWhenAWriteOfTheWALFailsAfterItsCallerGaveUp(t *testing.T) {
 		}
 		entries, _ := sizedEntries(t, 1)
 		armed.Store(true)
-		lsn, err := s.journal.Append(t.Context(), entries[0])
+		lsn, err := s.global.log.Append(t.Context(), entries[0])
 		if err != nil {
 			t.Fatalf("append an entry: %v", err)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := s.journal.WaitCommitted(ctx, lsn); !errors.Is(err, context.Canceled) {
+		if err := s.global.log.WaitCommitted(ctx, lsn); !errors.Is(err, context.Canceled) {
 			t.Fatalf("WaitCommitted with a context that ended = %v, want %v", err, context.Canceled)
 		}
 		synctest.Wait()

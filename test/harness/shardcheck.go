@@ -1,0 +1,646 @@
+package harness
+
+import (
+	"bytes"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+)
+
+// CheckNameShards is the name of the shard topology, catalog synchronization,
+// and CommitLog group recovery checks.
+const CheckNameShards = "shards"
+
+func shardViolation(invariant, format string, args ...any) Violation {
+	return Violation{
+		Check:     CheckNameShards,
+		Invariant: invariant,
+		Message:   fmt.Sprintf(format, args...),
+	}
+}
+
+// isCatalogKey reports whether key belongs to a catalog kind (or ClusterState)
+// that lives on Meta and is replicated to Data Shards.
+func isCatalogKey(key []byte) bool {
+	for _, k := range keys.Kinds() {
+		if k.Catalog() && bytes.HasPrefix(key, k.Tag()) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeShardLayers combines the KV and Stream layers across all shards into a
+// single unified Model for state-wide validation (catalog and ShardMap from
+// meta, data and streams from Data Shards), reporting any cross-shard data key
+// collision as an SH-1 violation.
+func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
+	out := Model{
+		Tables:  map[string]string{},
+		Streams: map[logentry.StreamID][]string{},
+	}
+	var vs []Violation
+	meta, hasMeta := byShard[shardmap.MetaID]
+	if hasMeta {
+		for k, v := range meta.Tables {
+			kb := []byte(k)
+			if isCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) {
+				out.Tables[k] = v
+			}
+		}
+		for sid, evs := range meta.Streams {
+			out.Streams[sid] = slices.Clone(evs)
+		}
+	}
+	dataOwner := make(map[string]string)
+	for _, shardID := range node.AllShardIDs() {
+		if shardID == shardmap.MetaID {
+			continue
+		}
+		m, ok := byShard[shardID]
+		if !ok {
+			continue
+		}
+		// Under asynchronous catalog sync, a Data Shard may still hold rows
+		// for a table whose drop committed on meta before syncing to that
+		// shard; skip those pending-drop spans in merged state validation
+		// while still surfacing genuine orphan rows missing from both meta
+		// and the Data Shard.
+		var pendingDropSpans []keyspace.Span
+		if hasMeta {
+			for k := range m.Tables {
+				kb := []byte(k)
+				if !bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
+					continue
+				}
+				if _, onMeta := meta.Tables[k]; onMeta {
+					continue
+				}
+				id, err := catalog.DecodeDescriptorKey(kb)
+				if err != nil {
+					continue
+				}
+				pendingDropSpans = append(pendingDropSpans, access.TableSpans(id)...)
+			}
+		}
+		for k, v := range m.Tables {
+			kb := []byte(k)
+			if isCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) {
+				continue
+			}
+			if slices.ContainsFunc(pendingDropSpans, func(sp keyspace.Span) bool { return sp.Contains(kb) }) {
+				continue
+			}
+			if prev, dup := dataOwner[k]; dup {
+				vs = append(vs, shardViolation("SH-1", "data key %x appears on both %q and %q", kb, prev, shardID))
+				continue
+			}
+			dataOwner[k] = shardID
+			out.Tables[k] = v
+		}
+		for sid, evs := range m.Streams {
+			if len(evs) > 0 {
+				out.Streams[sid] = append(out.Streams[sid], evs...)
+			}
+		}
+	}
+	return out, vs
+}
+
+func collectTableDescriptors(layersByShard map[string]Model, commitsByShard map[string][]Commit) map[catalog.ObjectID]*catalog.Table {
+	tables := map[catalog.ObjectID]*catalog.Table{}
+	scanKV := func(kv map[string]string) {
+		for k, v := range kv {
+			kb := []byte(k)
+			if !bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
+				continue
+			}
+			id, err := catalog.DecodeDescriptorKey(kb)
+			if err != nil {
+				continue
+			}
+			if d, err := catalog.DecodeDescriptor(id, []byte(v)); err == nil {
+				if tbl, ok := d.(*catalog.Table); ok {
+					tables[id] = tbl
+				}
+			}
+		}
+	}
+	if meta, ok := layersByShard[shardmap.MetaID]; ok {
+		scanKV(meta.Tables)
+	} else {
+		for _, m := range layersByShard {
+			scanKV(m.Tables)
+		}
+	}
+	if metaCommits, ok := commitsByShard[shardmap.MetaID]; ok {
+		for _, cm := range metaCommits {
+			e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
+			if err != nil {
+				continue
+			}
+			for _, mut := range e.Mutations {
+				put, ok := mut.(logentry.TablePut)
+				if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
+					continue
+				}
+				id, err := catalog.DecodeDescriptorKey(put.Key)
+				if err != nil {
+					continue
+				}
+				if d, err := catalog.DecodeDescriptor(id, put.Value); err == nil {
+					if tbl, ok := d.(*catalog.Table); ok {
+						tables[id] = tbl
+					}
+				}
+			}
+		}
+	}
+	return tables
+}
+
+// CheckShardPlacement verifies SH-1 across all shard KV layers and CommitLog
+// entries: ShardMap in meta is valid, tenant-bearing keys reside strictly on
+// ShardMap.ShardForTenant(tenant), tenantless data keys reside strictly on
+// shard_0, and there are no cross-shard data key collisions.
+func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[string][]Commit) []Violation {
+	var vs []Violation
+	metaModel, ok := layersByShard[shardmap.MetaID]
+	if !ok {
+		return []Violation{shardViolation("SH-1", "missing meta shard model")}
+	}
+	smBytes, found := metaModel.Tables[string(keyspace.ShardMapKey())]
+	if !found {
+		return []Violation{shardViolation("SH-1", "meta shard is missing ShardMap key")}
+	}
+	sm, err := shardmap.Unmarshal([]byte(smBytes))
+	if err != nil {
+		return []Violation{shardViolation("SH-1", "meta ShardMap failed to decode: %v", err)}
+	}
+	if err := sm.Validate(); err != nil {
+		return []Violation{shardViolation("SH-1", "meta ShardMap is invalid: %v", err)}
+	}
+	knownShards := map[string]bool{}
+	for _, id := range node.AllShardIDs() {
+		knownShards[id] = true
+	}
+	for _, r := range sm.Ranges {
+		if !knownShards[r.ShardID] {
+			vs = append(vs, shardViolation("SH-1", "ShardMap range references unknown shard %q", r.ShardID))
+		}
+	}
+	for tid, sid := range sm.Pins {
+		if !knownShards[sid] {
+			vs = append(vs, shardViolation("SH-1", "ShardMap pin for %q references unknown shard %q", tid, sid))
+		}
+	}
+
+	tables := collectTableDescriptors(layersByShard, commitsByShard)
+
+	checkKey := func(shardID string, key []byte, where string) {
+		switch {
+		case bytes.HasPrefix(key, keys.ShardMap.Tag()):
+			if shardID != shardmap.MetaID {
+				vs = append(vs, shardViolation("SH-1", "ShardMap key found on non-meta shard %q (%s)", shardID, where))
+			}
+		case isCatalogKey(key):
+			// Catalog keys live on meta and are replicated to Data Shards.
+		case bytes.HasPrefix(key, keys.IdempotencyKey.Tag()):
+			tn, _, derr := keyspace.DecodeIdempotencyKeyPrefix(key)
+			if derr != nil {
+				vs = append(vs, shardViolation("SH-1", "shard %q (%s) has malformed idempotency key %x: %v", shardID, where, key, derr))
+				return
+			}
+			tenantID, hasTenant := tn.ID()
+			if !hasTenant {
+				if shardID != shardmap.MetaID && shardID != shardmap.GlobalID {
+					vs = append(vs, shardViolation("SH-1", "tenantless idempotency key %x on shard %q (%s), want meta or %q", key, shardID, where, shardmap.GlobalID))
+				}
+				return
+			}
+			want := sm.ShardForTenant(tenantID)
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "idempotency key for tenant %q placed on shard %q (%s), want %q", tenantID, shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.TableRow.Tag()):
+			id, _, _, derr := keyspace.DecodeTableRowPrefix(key, false)
+			if derr != nil {
+				return
+			}
+			tbl, ok := tables[catalog.ObjectID(id)]
+			if !ok {
+				return
+			}
+			if !tbl.HasTenant() {
+				if shardID != shardmap.GlobalID {
+					vs = append(vs, shardViolation("SH-1", "shared table %d row key placed on shard %q (%s), want %q", id, shardID, where, shardmap.GlobalID))
+				}
+				return
+			}
+			_, tn, _, derr := keyspace.DecodeTableRowPrefix(key, true)
+			if derr != nil {
+				vs = append(vs, shardViolation("SH-1", "tenanted table %d row key on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
+				return
+			}
+			tenantID, hasTenant := tn.ID()
+			if !hasTenant {
+				vs = append(vs, shardViolation("SH-1", "tenanted table %d row key on shard %q (%s) has no tenant", id, shardID, where))
+				return
+			}
+			want := sm.ShardForTenant(tenantID)
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "table %d row for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.IndexEntry.Tag()):
+			id, _, _, _, derr := keyspace.DecodeIndexEntryPrefix(key, false)
+			if derr != nil {
+				return
+			}
+			tbl, ok := tables[catalog.ObjectID(id)]
+			if !ok {
+				return
+			}
+			if !tbl.HasTenant() {
+				if shardID != shardmap.GlobalID {
+					vs = append(vs, shardViolation("SH-1", "shared table %d index key placed on shard %q (%s), want %q", id, shardID, where, shardmap.GlobalID))
+				}
+				return
+			}
+			_, _, tn, _, derr := keyspace.DecodeIndexEntryPrefix(key, true)
+			if derr != nil {
+				return
+			}
+			tenantID, _ := tn.ID()
+			want := sm.ShardForTenant(tenantID)
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "table %d index entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.UniqueEntry.Tag()):
+			id, _, _, _, derr := keyspace.DecodeUniqueEntryPrefix(key, false)
+			if derr != nil {
+				return
+			}
+			tbl, ok := tables[catalog.ObjectID(id)]
+			if !ok {
+				return
+			}
+			if !tbl.HasTenant() {
+				if shardID != shardmap.GlobalID {
+					vs = append(vs, shardViolation("SH-1", "shared table %d unique key placed on shard %q (%s), want %q", id, shardID, where, shardmap.GlobalID))
+				}
+				return
+			}
+			_, _, tn, _, derr := keyspace.DecodeUniqueEntryPrefix(key, true)
+			if derr != nil {
+				return
+			}
+			tenantID, _ := tn.ID()
+			want := sm.ShardForTenant(tenantID)
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "table %d unique entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.AutoIncrement.Tag()):
+			id, _, _, derr := keyspace.DecodeAutoIncrementKey(key, false)
+			if derr != nil {
+				return
+			}
+			tbl, ok := tables[catalog.ObjectID(id)]
+			if !ok {
+				return
+			}
+			if !tbl.HasTenant() {
+				if shardID != shardmap.GlobalID {
+					vs = append(vs, shardViolation("SH-1", "shared table %d auto-increment key placed on shard %q (%s), want %q", id, shardID, where, shardmap.GlobalID))
+				}
+				return
+			}
+			_, _, tn, derr := keyspace.DecodeAutoIncrementKey(key, true)
+			if derr != nil {
+				return
+			}
+			tenantID, _ := tn.ID()
+			want := sm.ShardForTenant(tenantID)
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "table %d auto-increment key for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
+			}
+		}
+	}
+
+	for _, sid := range node.AllShardIDs() {
+		if m, ok := layersByShard[sid]; ok {
+			for k := range m.Tables {
+				checkKey(sid, []byte(k), "state")
+			}
+		}
+		for _, cm := range commitsByShard[sid] {
+			e, derr := logentry.DecodeEntry(cm.LSN, cm.Data)
+			if derr != nil {
+				continue
+			}
+			for _, mut := range e.Mutations {
+				switch mut := mut.(type) {
+				case logentry.TablePut:
+					checkKey(sid, mut.Key, fmt.Sprintf("commit LSN %d", cm.LSN))
+				case logentry.TableDelete:
+					checkKey(sid, mut.Key, fmt.Sprintf("commit LSN %d", cm.LSN))
+				}
+			}
+		}
+	}
+	return vs
+}
+
+// CheckCatalogSync verifies SH-3 across CommitLog frames and client operation history:
+//   - Before Meta commits catalog version V_{k+1}, every Data Shard already committed >= V_k.
+//   - Data Shard catalog sync entries carry strictly increasing CatalogVersion <= metaCatalogVer
+//     and mutate only catalog keys and dropped-table TableDeleteRange spans.
+//   - A Data Shard op starting after a CREATE TABLE succeeded, or carrying
+//     x-osmia-min-catalog-version, never fails with OBJECT_NOT_FOUND unless a
+//     DROP TABLE overlapped or preceded it.
+func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
+	var vs []Violation
+	var metaVer logentry.LSN
+	dataVer := make(map[string]logentry.LSN)
+	var dataShardIDs []string
+	for _, id := range node.AllShardIDs() {
+		if id != shardmap.MetaID {
+			dataShardIDs = append(dataShardIDs, id)
+		}
+	}
+
+	for _, fe := range frames {
+		e, err := logentry.DecodeEntry(fe.LSN, fe.Data)
+		if err != nil {
+			continue
+		}
+		if fe.ShardID == shardmap.MetaID {
+			if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
+				if metaVer > 0 {
+					for _, sid := range dataShardIDs {
+						if got := dataVer[sid]; got < metaVer {
+							vs = append(vs, shardViolation("SH-3", "meta committed catalog version %d while data shard %q had committed only %d", fe.LSN, sid, got))
+						}
+					}
+				}
+				metaVer = fe.LSN
+			}
+			continue
+		}
+		if e.CatalogVersion > 0 {
+			prev := dataVer[fe.ShardID]
+			if e.CatalogVersion <= prev {
+				vs = append(vs, shardViolation("SH-3", "data shard %q committed non-increasing catalog version %d after %d", fe.ShardID, e.CatalogVersion, prev))
+			}
+			if e.CatalogVersion > metaVer {
+				vs = append(vs, shardViolation("SH-3", "data shard %q committed catalog version %d ahead of meta catalog version %d", fe.ShardID, e.CatalogVersion, metaVer))
+			}
+			for _, mut := range e.Mutations {
+				switch m := mut.(type) {
+				case logentry.TablePut:
+					if !logentry.ChangesCatalog(m) {
+						vs = append(vs, shardViolation("SH-3", "catalog sync entry on %q at LSN %d wrote non-catalog key %x", fe.ShardID, fe.LSN, m.Key))
+					}
+				case logentry.TableDelete:
+					if !logentry.ChangesCatalog(m) {
+						vs = append(vs, shardViolation("SH-3", "catalog sync entry on %q at LSN %d deleted non-catalog key %x", fe.ShardID, fe.LSN, m.Key))
+					}
+				case logentry.TableDeleteRange:
+					// Dropped-table span cleanup is permitted during catalog sync.
+				default:
+					vs = append(vs, shardViolation("SH-3", "catalog sync entry on %q at LSN %d has unexpected mutation %T", fe.ShardID, fe.LSN, mut))
+				}
+			}
+			dataVer[fe.ShardID] = e.CatalogVersion
+		}
+	}
+
+	// Visibility check against client request history.
+	type ddlEvent struct {
+		table   string
+		life    int
+		invoked int
+		ended   int
+		isDrop  bool
+		ok      bool
+	}
+	var ddls []ddlEvent
+	for _, op := range ops {
+		if op.Request == nil || op.Request.Method != MethodExecuteTx {
+			continue
+		}
+		for _, st := range op.Request.Steps {
+			p, err := syntax.Parse(st.SQL)
+			if err != nil {
+				continue
+			}
+			switch s := p.Statement.(type) {
+			case *syntax.CreateTable:
+				if s.Name != nil && s.Name.Name != nil {
+					ddls = append(ddls, ddlEvent{
+						table:   s.Name.Name.Name,
+						life:    op.Request.Life,
+						invoked: op.Invoked,
+						ended:   op.Ended,
+						ok:      op.Outcome == OK,
+					})
+				}
+			case *syntax.DropTable:
+				if s.Name != nil && s.Name.Name != nil {
+					ddls = append(ddls, ddlEvent{
+						table:   s.Name.Name.Name,
+						life:    op.Request.Life,
+						invoked: op.Invoked,
+						ended:   op.Ended,
+						isDrop:  true,
+						ok:      op.Outcome == OK || op.Outcome == Unknown,
+					})
+				}
+			}
+		}
+	}
+
+	for _, op := range ops {
+		if op.Request == nil || op.Outcome != Fail || op.Reason != reasons.ObjectNotFound.Reason() {
+			continue
+		}
+		if replayed(op) {
+			continue
+		}
+		// Determine which table caused OBJECT_NOT_FOUND when named in the error,
+		// falling back to all referenced tables when the error does not identify one.
+		var refTables []string
+		if missing, ok := missingTableFromError(op.Error); ok {
+			refTables = []string{missing}
+		} else if op.Error == "" || !strings.Contains(op.Error, " does not exist") {
+			for _, st := range op.Request.Steps {
+				p, err := syntax.Parse(st.SQL)
+				if err != nil {
+					continue
+				}
+				stmt := p.Statement
+				if ex, ok := stmt.(*syntax.Explain); ok {
+					stmt = ex.Statement
+				}
+				if names, ok := rowStatement(stmt); ok {
+					refTables = append(refTables, names...)
+				} else if q, ok := stmt.(*syntax.Query); ok {
+					if spec, serr := readOf(q); serr == nil {
+						refTables = append(refTables, spec.tables...)
+					}
+				}
+			}
+		}
+		for _, tname := range refTables {
+			latestCreateEnd := -1
+			latestCreateInvoked := -1
+			for _, d := range ddls {
+				if d.life != op.Request.Life || d.table != tname || d.isDrop || !d.ok || d.ended < 0 {
+					continue
+				}
+				if d.ended < op.Invoked && d.ended > latestCreateEnd {
+					latestCreateEnd = d.ended
+					latestCreateInvoked = d.invoked
+				}
+			}
+			if latestCreateEnd < 0 {
+				continue
+			}
+			droppedSinceCreate := false
+			for _, d := range ddls {
+				if d.life != op.Request.Life || d.table != tname || !d.isDrop || !d.ok {
+					continue
+				}
+				if d.ended >= latestCreateInvoked && d.invoked <= op.Ended {
+					droppedSinceCreate = true
+					break
+				}
+				if d.ended < 0 && d.invoked <= op.Ended {
+					droppedSinceCreate = true
+					break
+				}
+			}
+			if !droppedSinceCreate {
+				msg := fmt.Sprintf("operation %d referencing table %q failed with OBJECT_NOT_FOUND after CREATE TABLE succeeded with no overlapping DROP TABLE", op.ID, tname)
+				if op.Request.MinCatalogVersion != "" {
+					if _, err := strconv.ParseUint(op.Request.MinCatalogVersion, 10, 64); err == nil {
+						msg += fmt.Sprintf(" (x-osmia-min-catalog-version=%s)", op.Request.MinCatalogVersion)
+					}
+				}
+				vs = append(vs, shardViolation("SH-3", "%s", msg))
+			}
+		}
+	}
+	return vs
+}
+
+// missingTableFromError extracts the unqualified table name from an
+// OBJECT_NOT_FOUND table error message ("the table [schema.]<name> does not exist").
+func missingTableFromError(errMsg string) (string, bool) {
+	const prefix = "the table "
+	const suffix = " does not exist"
+	_, rest, ok := strings.Cut(errMsg, prefix)
+	if !ok {
+		return "", false
+	}
+	name, _, ok := strings.Cut(rest, suffix)
+	if !ok {
+		return "", false
+	}
+	if _, short, ok := strings.Cut(name, "."); ok {
+		return short, true
+	}
+	return name, true
+}
+
+// buildEpochCommits arranges multi-shard CommitLog frames into epoch-grouped
+// causal order for txChecker and CheckSerial:
+//
+//	Meta epoch V -> non-sync Data Shard entries of epoch V (preserving per-shard LSN order)
+//
+// CatalogSyncer entries on Data Shards (CatalogVersion > 0 on non-meta shards)
+// are omitted from the unified model commit stream because Meta's entry in that
+// epoch already applied the catalog changes and dropped-table spans, and
+// CheckCatalogSync + per-shard CheckReplay validate the sync entries directly.
+func buildEpochCommits(frames []commitlog.FrameEntry) (commits []Commit, shardOf map[logentry.LSN]string, localOf map[logentry.LSN]logentry.LSN, shardLSNToGlobal map[string]map[logentry.LSN]logentry.LSN, err error) {
+	type tagged struct {
+		epoch logentry.LSN
+		order int
+		fe    commitlog.FrameEntry
+	}
+	shardCatalog := make(map[string]logentry.LSN)
+	var metaItems, dataItems []tagged
+	for idx, fe := range frames {
+		e, derr := logentry.DecodeEntry(fe.LSN, fe.Data)
+		if derr != nil {
+			return nil, nil, nil, nil, fmt.Errorf("decode commit frame on %q at LSN %d: %w", fe.ShardID, fe.LSN, derr)
+		}
+		if fe.ShardID == shardmap.MetaID {
+			if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
+				shardCatalog[shardmap.MetaID] = fe.LSN
+				metaItems = append(metaItems, tagged{epoch: shardCatalog[shardmap.MetaID], order: idx, fe: fe})
+			} else {
+				dataItems = append(dataItems, tagged{epoch: shardCatalog[shardmap.MetaID], order: idx, fe: fe})
+			}
+			continue
+		}
+		if e.CatalogVersion > 0 {
+			shardCatalog[fe.ShardID] = e.CatalogVersion
+			continue
+		}
+		dataItems = append(dataItems, tagged{epoch: shardCatalog[fe.ShardID], order: idx, fe: fe})
+	}
+
+	epochSet := make(map[logentry.LSN]bool)
+	byEpochMeta := make(map[logentry.LSN][]tagged)
+	byEpochData := make(map[logentry.LSN][]tagged)
+	for _, it := range metaItems {
+		epochSet[it.epoch] = true
+		byEpochMeta[it.epoch] = append(byEpochMeta[it.epoch], it)
+	}
+	for _, it := range dataItems {
+		epochSet[it.epoch] = true
+		byEpochData[it.epoch] = append(byEpochData[it.epoch], it)
+	}
+	epochs := slices.Collect(maps.Keys(epochSet))
+	slices.Sort(epochs)
+
+	shardOf = make(map[logentry.LSN]string)
+	localOf = make(map[logentry.LSN]logentry.LSN)
+	shardLSNToGlobal = make(map[string]map[logentry.LSN]logentry.LSN)
+	var nextLSN logentry.LSN = 1
+	emit := func(it tagged) {
+		g := nextLSN
+		nextLSN++
+		commits = append(commits, Commit{LSN: g, Data: it.fe.Data})
+		shardOf[g] = it.fe.ShardID
+		localOf[g] = it.fe.LSN
+		if shardLSNToGlobal[it.fe.ShardID] == nil {
+			shardLSNToGlobal[it.fe.ShardID] = make(map[logentry.LSN]logentry.LSN)
+		}
+		shardLSNToGlobal[it.fe.ShardID][it.fe.LSN] = g
+	}
+	for _, ep := range epochs {
+		for _, it := range byEpochMeta[ep] {
+			emit(it)
+		}
+		data := byEpochData[ep]
+		slices.SortFunc(data, func(a, b tagged) int { return a.order - b.order })
+		for _, it := range data {
+			emit(it)
+		}
+	}
+	return commits, shardOf, localOf, shardLSNToGlobal, nil
+}

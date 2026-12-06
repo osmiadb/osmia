@@ -212,6 +212,11 @@ var fixedSeeds = []Seed{
 	// purge deleted, and failed with UNIQUE_VIOLATION on a row of its
 	// snapshot.
 	37,
+	// The history check of TX-2: a same-batch INSERT and DELETE on a tenanted
+	// bitmap-indexed table allocated and deleted a transient row ID whose
+	// number already existed in another tenant, and takeTransientRowID masked
+	// it because existing row IDs were not keyed by tenant.
+	3190760469506628503,
 }
 
 // FixedSeeds returns the fixed seeds, in the order of the list.

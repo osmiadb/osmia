@@ -376,3 +376,38 @@ func TestCountRuleScenesCountsTheScenesOfTheHistory(t *testing.T) {
 		}
 	}
 }
+
+// A same-batch INSERT followed by DELETE on a tenanted bitmap-indexed table
+// allocates and deletes a transient row ID in that tenant's own counter space.
+// A pre-existing row with the same numeric row ID in another tenant must not
+// mask that transient row ID during TX-2 entry prediction.
+func TestCheckTransactionsTransientTenantRowIDDoesNotCollideAcrossTenants(t *testing.T) {
+	i, s := Int64Value, StringValue
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	batch := func(tn string, steps ...Step) txOp { return txOp{method: MethodExecuteTx, tenant: tn, steps: steps} }
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(10)},
+		batch("tenant-0",
+			step("INSERT INTO ap (n, w) VALUES (?, ?), (?, ?)", i(100), s("t0-1"), i(100), s("t0-2")),
+			markerStepIn("tenant-0", 1)),
+		batch("tenant-1",
+			step("INSERT INTO ap (n, w) VALUES (?, ?)", i(100), s("t1-1")),
+			markerStepIn("tenant-1", 2)),
+		batch("tenant-1",
+			step("INSERT INTO ap (n, w) VALUES (?, ?)", i(100), s("t1-2")),
+			step("DELETE FROM ap WHERE id = ?", i(2)),
+			markerStepIn("tenant-1", 3)),
+	}
+	want := []Outcome{OK, OK, OK, OK}
+	ops, commits, state := runScript(t, reqs, want)
+	c, err := checkTransactions(ops, commits)
+	if err != nil {
+		t.Fatalf("CheckTransactions returned error: %v", err)
+	}
+	if len(c.violations) > 0 {
+		t.Fatalf("CheckTransactions reported violations on same-batch INSERT+DELETE across tenants: %v", c.violations)
+	}
+	if vs := CheckState(state); len(vs) > 0 {
+		t.Fatalf("CheckState reported violations: %v", vs)
+	}
+}

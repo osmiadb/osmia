@@ -660,21 +660,34 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 func (b *batchRun) takeTransientRowID(t *catalog.Table, rawRowKey []byte) uint64 {
 	if !b.transientInit[t.ID] {
 		b.transientInit[t.ID] = true
-		existing := map[uint64]bool{}
-		for _, sr := range b.m.rows[t.ID] {
-			if sr.rowID != 0 {
-				existing[sr.rowID] = true
+		type tenantRowID struct {
+			tenant string
+			rowID  uint64
+		}
+		existing := map[tenantRowID]bool{}
+		for rawKey, sr := range b.m.rows[t.ID] {
+			if sr.rowID == 0 {
+				continue
 			}
+			_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.HasTenant())
+			if err != nil {
+				continue
+			}
+			tnID, _ := kt.ID()
+			existing[tenantRowID{tenant: tnID, rowID: sr.rowID}] = true
 		}
 		for k, written := range b.ch.entries {
 			if written || !bytes.HasPrefix([]byte(k), keys.RowIdMap.Tag()) {
 				continue
 			}
 			tid, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(k), t.HasTenant())
-			if err != nil || catalog.ObjectID(tid) != t.ID || existing[rid] {
+			if err != nil || catalog.ObjectID(tid) != t.ID {
 				continue
 			}
 			tnID, _ := kt.ID()
+			if existing[tenantRowID{tenant: tnID, rowID: rid}] {
+				continue
+			}
 			tk := transientKey{table: t.ID, tenant: tnID}
 			b.transientRowIDs[tk] = append(b.transientRowIDs[tk], rid)
 		}

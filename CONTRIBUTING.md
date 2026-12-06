@@ -115,6 +115,7 @@ Use a proposal issue for a concrete change that is neither a problem in the curr
 * Review every open deferred issue.
 * If the precondition of a deferred issue is in the scope of the current milestone, take the issue into the milestone. Remove the `deferred` label. Give it the label of its new kind and the GitHub milestone. If the new kind is `spec` or `bug`, also add the `accepted` label.
 * Leave the other deferred issues as they are.
+* Review every open `accepted` proposal, spec, and bug issue without a GitHub milestone. Either take it into the current milestone, convert it to a deferred issue if it belongs to a later milestone, or close it if its closing condition already holds.
 * Before you close the GitHub milestone of [Milestone 33](docs/roadmap.ja.md#milestone-33全体の検証), close or take in every deferred issue. No deferred issue is open after that.
 
 ### What is not an issue

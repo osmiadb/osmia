@@ -178,10 +178,9 @@ func planNeeds(p plan.Plan) shardNeeds {
 			needs.dataShards = true
 		case s.Pinned && s.TenantNull:
 			needs.global = true
-		case s.Pinned:
-			// The value of the tenant is known only when the scan runs.
-			needs.dataShards = true
 		default:
+			// The value of a tenant is known only when the scan runs, and a
+			// value that does not evaluate makes it read every tenant.
 			needs.global, needs.dataShards = true, true
 		}
 	}

@@ -66,8 +66,8 @@ func TestTruncateTableRemovesEveryRowOfTheTable(t *testing.T) {
 
 // The tables of the tests of tenants in this file: invoices has the STRING
 // tenant column tenant_id, members the INT64 tenant column org, and plans
-// has no TENANT BY.
-const createMembers = "CREATE TABLE members (org INT64, id INT64, PRIMARY KEY (org, id)) TENANT BY org"
+// has no TENANT KEY.
+const createMembers = "CREATE TABLE members (org INT64, id INT64, TENANT KEY (org), PRIMARY KEY (org, id))"
 
 var (
 	membersColumns = []*osmiav1.Column{{Name: "org", Type: "INT64"}, {Name: "id", Type: "INT64"}}
@@ -86,8 +86,8 @@ func plan(id int64, name string) *osmiav1.Row { return values(int64Value(id), st
 // decimal. A row that the batch writes after it stays. In a transaction with
 // a tenant ID, FOR TENANT names that tenant, and another tenant ID fails
 // with TENANT_MISMATCH. TRUNCATE TABLE without FOR TENANT in such a
-// transaction removes every row of a table without TENANT BY. FOR TENANT on
-// a table without TENANT BY fails with INVALID_REQUEST, and a NULL or a
+// transaction removes every row of a table without TENANT KEY. FOR TENANT on
+// a table without TENANT KEY fails with INVALID_REQUEST, and a NULL or a
 // value that breaks the rule of tenant IDs with INVALID_VALUE. A batch that
 // fails removes nothing.
 func TestTruncateTableForTenantRemovesTheRowsOfThatTenant(t *testing.T) {
@@ -151,8 +151,8 @@ func TestTruncateTableForTenantRemovesTheRowsOfThatTenant(t *testing.T) {
 	})
 }
 
-// PURGE TENANT removes the rows of the tenant in every table with TENANT BY,
-// and keeps the rows of the other tenants and the tables without TENANT BY.
+// PURGE TENANT removes the rows of the tenant in every table with TENANT KEY,
+// and keeps the rows of the other tenants and the tables without TENANT KEY.
 // A STRING and an INT64 name the same tenant of an INT64 tenant column. A
 // row that the batch writes after it stays, and a row of the tenant that the
 // batch wrote before it is gone. The statement has the count 0 and no rows.
@@ -214,9 +214,9 @@ func TestPurgeTenantRemovesTheRowsOfTheTenantInEveryTable(t *testing.T) {
 	})
 }
 
-// PURGE TENANT removes the rows of the tenant in each table with TENANT BY
+// PURGE TENANT removes the rows of the tenant in each table with TENANT KEY
 // that exists at its commit: also in a table that another batch created
-// after the snapshot of the PURGE, and also when no table had TENANT BY at
+// after the snapshot of the PURGE, and also when no table had TENANT KEY at
 // that snapshot. It reads nothing, so it does not conflict with that batch.
 func TestPurgeTenantReachesATableCreatedAfterItsSnapshot(t *testing.T) {
 	parallel(t)
@@ -232,7 +232,7 @@ func TestPurgeTenantReachesATableCreatedAfterItsSnapshot(t *testing.T) {
 			before := batchTxCounts(t, s)
 			for _, table := range []string{"invoices", "late"} {
 				got, _ := heldBatch(t, cl, control, inTenant("a", sqlStep("PURGE TENANT 'a'")), func() {
-					cl.execDDL(t, sqlStep("CREATE TABLE "+table+" (tenant_id STRING, id INT64, amount INT64, PRIMARY KEY (id)) TENANT BY tenant_id"))
+					cl.execDDL(t, sqlStep("CREATE TABLE "+table+" (tenant_id STRING, id INT64, amount INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"))
 					cl.batchIn(t, "a", sqlStep("INSERT INTO "+table+" (id, amount) VALUES (1, 10)"))
 					cl.batchIn(t, "b", sqlStep("INSERT INTO "+table+" (id, amount) VALUES (1, 10)"))
 				})

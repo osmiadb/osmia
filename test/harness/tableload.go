@@ -68,13 +68,13 @@ var createRuleTables = []string{
 	"CREATE TABLE " + npTable + " (id INT64, u Nullable(INT64), c INT64, w STRING, PRIMARY KEY (id), UNIQUE (u), INDEX (c))",
 	"CREATE TABLE " + ncTable + " (id INT64, p REF(" + npTable + "), w STRING, PRIMARY KEY (id))",
 	"CREATE TABLE " + apTable + " (g STRING, id INT64 AUTO_INCREMENT, n INT64, d INT64 AS (n * 2) STORED, w STRING, " +
-		"PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + "), INDEX (d)) TENANT BY g",
-	"CREATE TABLE " + acTable + " (g STRING, p REF(" + apTable + "), k INT64, w STRING, PRIMARY KEY (p, k)) TENANT BY g",
-	"CREATE TABLE " + emTable + " (g STRING, id INT64, m Nullable(REF(" + emTable + ")), w STRING, PRIMARY KEY (id)) TENANT BY g",
+		"TENANT KEY (g), PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + "), INDEX (d))",
+	"CREATE TABLE " + acTable + " (g STRING, p REF(" + apTable + "), k INT64, w STRING, TENANT KEY (g), PRIMARY KEY (p, k))",
+	"CREATE TABLE " + emTable + " (g STRING, id INT64, m Nullable(REF(" + emTable + ")), w STRING, TENANT KEY (g), PRIMARY KEY (id))",
 	"CREATE TABLE " + bmTable + " (id INT64, cat INT64, flag Nullable(BOOL), tags Array(STRING), p Nullable(REF(" + npTable + ")), w STRING, " +
 		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags))",
 	"CREATE TABLE " + tbmTable + " (g STRING, id INT64, cat INT64, flag Nullable(BOOL), tags Array(INT64), p Nullable(REF(" + apTable + ")), w STRING, " +
-		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags)) TENANT BY g",
+		"TENANT KEY (g), PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags))",
 }
 
 // ruleTables are the names of the tables of the load of the rules of the

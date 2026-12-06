@@ -50,7 +50,7 @@ type pageQuerySpec struct {
 }
 
 // pageOp returns a multi-page forward and backward paginated read operation
-// across Query, ExecuteTx, or interactive Transaction on both TENANT BY tables
+// across Query, ExecuteTx, or interactive Transaction on both TENANT KEY tables
 // and shared tables (key-order and non-key-order, with and without indexes).
 func (p *planner) pageOp(rng *rand.Rand) txOp {
 	tn := ""

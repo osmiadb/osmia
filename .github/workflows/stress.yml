@@ -1,10 +1,12 @@
 name: stress
 
 # The stress run looks for the failures that only some runs of a test show.
-# The checks of ci.yml run each test one time. This workflow runs each test
-# many times, with one CPU and with four, and in a random order, until the
-# time of its part ends. Most of its parts have the race detector. No pull
-# request waits for it.
+# The checks of ci.yml run each test one time with deterministic seeds. Four
+# times a day, this workflow runs each test many times, with one CPU and with
+# four, in a random order, and with fresh harness seeds (-seed=new), until the
+# time of its part ends. Most of its parts have the race detector. Once a day
+# off-peak, it runs the completion size of the verification harness with a new
+# seed. No pull request waits for it.
 #
 # A job that fails here found a defect, in the code or in a test. The output
 # of the job is an artifact of the run. The job report opens a bug issue for
@@ -13,7 +15,15 @@ on:
   schedule:
     # Four times a day, at a minute when few workflows start.
     - cron: "23 */6 * * *"
+    # Once a day off-peak (04:47 JST), away from the 6-hour stress schedule,
+    # for the completion run of the verification harness.
+    - cron: "47 19 * * *"
   workflow_dispatch:
+    inputs:
+      completion:
+        description: Run the completion run of the verification harness instead of the stress parts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,6 +41,7 @@ defaults:
 jobs:
   stress:
     name: stress (${{ matrix.part }})
+    if: ${{ github.event.schedule != '47 19 * * *' && inputs.completion != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -94,12 +105,12 @@ jobs:
               stress 13m 25m -race -count=5 -tags osmiatest $packages ;;
             recovery)
               stress 12m 25m -race -count=5 -tags osmiatest ./test/recovery ;;
-            # With -cpu 1,4 -race, a pass runs TestShortRun twice, so these
-            # parts have later deadlines than the non-race parts.
+            # With -cpu 1,4 -race and -seed=new, each pass draws fresh random
+            # seeds for TestShortRun instead of repeating the fixed seeds.
             harness-a)
-              stress 12m 30m -race -count=1 -tags osmiatest -run "$HARNESS_A" ./test/harness ;;
+              stress 12m 30m -race -count=1 -tags osmiatest -run "$HARNESS_A" ./test/harness -args -seed=new ;;
             harness-b)
-              stress 12m 35m -race -count=1 -tags osmiatest -skip "$HARNESS_A" ./test/harness ;;
+              stress 12m 35m -race -count=1 -tags osmiatest -skip "$HARNESS_A" ./test/harness -args -seed=new ;;
             conformance-release)
               stress 12m 25m -count=2 ./test/conformance ;;
             conformance-osmiatest)
@@ -197,6 +208,83 @@ jobs:
             ${{ runner.temp }}/recovery
           if-no-files-found: ignore
 
+  # completion runs the completion size of the verification harness with a new
+  # seed once a day, or on manual dispatch with completion=true. Its job name
+  # matches stress (<part>) so the report job tracks its failures with the
+  # same issue-filing logic as the stress matrix.
+  completion:
+    name: stress (completion)
+    if: ${{ github.event.schedule == '47 19 * * *' || inputs.completion == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/go
+        with:
+          kind: test-osmiatest
+          save: "false"
+      # -timeout 70m leaves room inside timeout-minutes: 75 for setup and
+      # artifact upload. It also makes go test print goroutine stacks on
+      # timeout.
+      - name: Run the completion run of the verification harness
+        run: |
+          output="$RUNNER_TEMP/stress.txt"
+          go test -v -count=1 -shuffle=on -timeout 70m -tags osmiatest -run '^TestCompletionRun$' ./test/harness -args -completion 2>&1 | tee -a "$output"
+        env:
+          CGO_ENABLED: "0"
+          OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
+          OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
+      - name: Show what failed
+        if: failure()
+        run: |
+          {
+            echo '```'
+            grep -E -e '^(--- FAIL|FAIL|panic:)' -e '-test\.shuffle' -e 'DATA RACE' "$RUNNER_TEMP/stress.txt" | sort | uniq -c | sort -rn | head -40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Name the tests that failed
+        if: failure()
+        run: |
+          touch "$RUNNER_TEMP/stress.txt"
+          awk '
+            /^--- FAIL: / { failures[$3]++; next }
+            /^\trunning tests:$/ { running = 1; next }
+            running && /^\t\t/ {
+              name = $1
+              sub(/\/.*/, "", name)
+              if (!(name in timedOut)) { timedOut[name] = 1; failures[name]++ }
+              next
+            }
+            { running = 0 }
+            /^(ok|FAIL) *\t/ {
+              if ($1 == "FAIL") {
+                named = 0
+                for (name in failures) { total[name "\t" $2] += failures[name]; named = 1 }
+                if (!named) total["-\t" $2]++
+              }
+              split("", failures)
+              split("", timedOut)
+            }
+            END { for (key in total) print key "\t" total[key] }
+          ' "$RUNNER_TEMP/stress.txt" | sort > "$RUNNER_TEMP/failed-completion.tsv"
+      - name: Keep the names of the tests that failed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: failed-completion
+          path: ${{ runner.temp }}/failed-completion.tsv
+          retention-days: 7
+      - name: Keep the output of the tests
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stress-completion
+          path: |
+            ${{ runner.temp }}/stress.txt
+            ${{ runner.temp }}/harness
+            ${{ runner.temp }}/recovery
+          if-no-files-found: ignore
+
   # report runs after a round with a job that did not pass. It opens one bug
   # issue for the tests that failed, with a link to the run. A test that has
   # an open issue gets a comment on that issue instead. The open issue of a
@@ -204,10 +292,15 @@ jobs:
   # of the test. When a call to GitHub fails, the job fails. Only this job can
   # write issues.
   report:
-    needs: stress
+    needs: [stress, completion]
     # The condition holds after a job that failed and after a job that ran
-    # out of time, but not in a run that a person cancelled.
-    if: ${{ !cancelled() && needs.stress.result != 'success' }}
+    # out of time, but not when every active job passed or a person cancelled
+    # the run.
+    if: >-
+      ${{ !cancelled() && (
+        (needs.stress.result != 'success' && needs.stress.result != 'skipped') ||
+        (needs.completion.result != 'success' && needs.completion.result != 'skipped')
+      ) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -235,7 +328,7 @@ jobs:
           # package failed, and the name of the job when no package of the
           # part failed, as when the job ran out of time.
           gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" --paginate \
-            --jq '.jobs[] | select(.name | startswith("stress (")) | select(.conclusion != "success") | .name' |
+            --jq '.jobs[] | select(.name | startswith("stress (")) | select(.conclusion != "success" and .conclusion != "skipped") | .name' |
             while IFS= read -r job; do
               part=${job#"stress ("}
               part=${part%")"}
@@ -247,7 +340,7 @@ jobs:
               fi
             done > "$dir/rows"
           if [ ! -s "$dir/rows" ]; then
-            echo 'the jobs stress did not pass, and the run has no job named "stress (<part>)" that did not pass'
+            echo 'a stress or completion job did not pass, and the run has no job named "stress (<part>)" that did not pass'
             exit 1
           fi
           # issues has a line for each open issue: its number, its title, and

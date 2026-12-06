@@ -171,7 +171,7 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | `NULL` を許さず、既定値も、生成の式も、`AUTO_INCREMENT` も持たない列の追加 | 止まる。足す文が、ないためである |
 
 * どの操作がすぐ終わり、どの操作がジョブになるかは、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。
-* 変える文がない属性とは、主キー、`TENANT BY`、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Stream の `retention`、Consumer の `filter` と購読する Stream、Schedule の発行先 Stream である。
+* 変える文がない属性とは、主キー、`TENANT KEY`、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Stream の `retention`、Consumer の `filter` と購読する Stream、Schedule の発行先 Stream である。
 * 名前が同じで定義が違う制約を、消して作り直す文は、書かない。作るジョブが終わるまで、制約がない状態になるためである。ジョブが失敗すると、ないまま残る。
   * 新しい名前を付けると、`diff` は、新しいものを作る文を先に、古いものを消す文を最後に書く。
 * 同じ `diff` で作るテーブルの索引は、`CREATE TABLE`（または `CREATE APPEND ONLY TABLE`）の中に直接書く。

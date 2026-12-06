@@ -61,10 +61,10 @@ func TestModelCheckReportsADefectThatEveryStateMachineRepeats(t *testing.T) {
 	}
 }
 
-// runDefect runs the faults of size with the defect switch defect on, with a
-// new seed or the seed of the flag -seed. It fails the test unless a run
-// reports a violation of the invariant, and unless each run with a violation
-// is kept.
+// runDefect runs the faults of size with the defect switch defect on, with the
+// first fixed seed by default, a new seed with -seed=new, or the seed of
+// -seed. It fails the test unless a run reports a violation of the invariant,
+// and unless each run with a violation is kept.
 func runDefect(t *testing.T, defect, invariant string, size harness.Size) {
 	t.Helper()
 	runDefectOf(t, defect, ofInvariant(invariant), size, "")
@@ -96,13 +96,9 @@ func runDefectOf(t *testing.T, defect string, kind violationKind, size harness.S
 	if raceDetector {
 		t.Skip("the runs with a defect switch run in the test-only build without the race detector")
 	}
-	seed := harness.NewSeed()
-	if *seedFlag != "" {
-		s, err := harness.ParseSeed(*seedFlag)
-		if err != nil {
-			t.Fatal(err)
-		}
-		seed = s
+	seed, err := resolveDefectSeed(*seedFlag, harness.NewSeed)
+	if err != nil {
+		t.Fatal(err)
 	}
 	t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^%s$' -seed=%s", seed, t.Name(), seed)
 	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: seed, Root: t.TempDir(), Size: size, Defects: []string{defect}, Variant: variant})

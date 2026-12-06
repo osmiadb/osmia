@@ -167,7 +167,7 @@ func TestDDLOfANameThatIsUsedOrMissingBindsToNothingWithIf(t *testing.T) {
 
 // FOR TENANT of TRUNCATE TABLE and the tenant ID of PURGE TENANT take a
 // STRING or an INT64 that reads no column, or a NULL, which fails when the
-// statement runs. FOR TENANT on a table without TENANT BY fails with
+// statement runs. FOR TENANT on a table without TENANT KEY fails with
 // INVALID_REQUEST, and on a missing table with OBJECT_NOT_FOUND.
 func TestTheTenantIDOfTruncateAndPurgeIsAStringOrAnInt64(t *testing.T) {
 	tenanted := items(t)
@@ -228,10 +228,10 @@ func TestTheTenantIDOfTruncateAndPurgeIsAStringOrAnInt64(t *testing.T) {
 
 // Single-shard boundaries in bind reject:
 // - tenant transactions and queries accessing shared tables,
-// - no-tenant transactions accessing TENANT BY tables, system.table_tenants,
+// - no-tenant transactions accessing TENANT KEY tables, system.table_tenants,
 //   or PURGE TENANT,
-// - EXPLAIN of DML on TENANT BY tables in no-tenant queries.
-// No-tenant Query reads of TENANT BY tables and system.table_tenants bind.
+// - EXPLAIN of DML on TENANT KEY tables in no-tenant queries.
+// No-tenant Query reads of TENANT KEY tables and system.table_tenants bind.
 func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 	shared := items(t)
 	tenanted := catalog.NewTable(8)
@@ -323,6 +323,25 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 	} {
 		if got := bindReq(sql, Request{Query: true}); got != reasons.InvalidRequest {
 			t.Errorf("no-tenant Query bind %q: reason %v, want INVALID_REQUEST", sql, got)
+		}
+	}
+}
+
+// A column name that begins with _ fails with INVALID_VALUE, in quotes too.
+// A table and a field of a Struct may still have a name that begins with _.
+func TestOnlyTheNamesOfColumnsReserveTheUnderscorePrefix(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for sql, want := range map[string]reasons.Error{
+		"CREATE TABLE u (_seq INT64, PRIMARY KEY (_seq))":                 reasons.InvalidValue,
+		`CREATE TABLE u (id INT64, "_x" STRING, PRIMARY KEY (id))`:        reasons.InvalidValue,
+		"CREATE TABLE u (id INT64, _ STRING, PRIMARY KEY (id))":           reasons.InvalidValue,
+		"CREATE TABLE _u (id INT64, x_ STRING, PRIMARY KEY (id))":         {},
+		"CREATE TABLE u (id INT64, s Struct(_f INT64), PRIMARY KEY (id))": {},
+	} {
+		_, err := bindIn(t, sql, c, c)
+		if got := reasonOf(err); got != want {
+			t.Errorf("bind %q: %v, want the reason %v", sql, err, want)
 		}
 	}
 }

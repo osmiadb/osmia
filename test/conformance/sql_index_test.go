@@ -151,7 +151,7 @@ func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 			}, true)
 			cl.checkBoth(t, "SELECT v FROM comp WHERE k2 = 20 AND k3 = 'a'", nil, cols("v", "INT64"), []*osmiav1.Row{values(int64Value(100))}, true)
 			// Tenanted table also rejects inline INDEX on single-column PK.
-			cl.execDDLFails(t, invalid, sqlStep("CREATE TABLE ten_bad (t STRING, id INT64, PRIMARY KEY (id), INDEX (id)) TENANT BY t"))
+			cl.execDDLFails(t, invalid, sqlStep("CREATE TABLE ten_bad (t STRING, id INT64, TENANT KEY (t), PRIMARY KEY (id), INDEX (id))"))
 		},
 	})
 }

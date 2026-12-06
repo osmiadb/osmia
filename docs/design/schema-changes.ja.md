@@ -94,9 +94,9 @@ ALTER TABLE <テーブル> <操作> [IN BACKGROUND];
 | | `NULL` を許さないように変える、`CHECK` 制約の追加 | 既存の行を検証する。違反があれば取り消して、エラー（`NOT_NULL_VIOLATION` または `CHECK_VIOLATION`）を返す |
 | | `uuidv7()` か `uuidv4()` を既定値にした列の追加、生成列の追加 | 既存の行に値を埋める |
 | | リンクの列の追加、`T` の主キーの型の列を `REF(T)` に変える（`Nullable` のその型を `Nullable(REF(T))` に変える） | 既存のすべての行を確かめ、逆向きのキーを作る（[リンク](tables.ja.md#リンク)）。型を変える場合は、行を書き直さない。`REF` は、キーと同じ値を持つためである。ない行を指す行があれば取り消して、エラー（`REFERENCE_VIOLATION`）を返す |
-| | `AUTO_INCREMENT` の列の追加 | 既存の行に、主キーの順に番号を振る。`TENANT BY` を宣言したテーブルでは、テナントごとに振る。ジョブの間に挿入した行の番号が、間に入ることがある |
+| | `AUTO_INCREMENT` の列の追加 | 既存の行に、主キーの順に番号を振る。`TENANT KEY` を宣言したテーブルでは、テナントごとに振る。ジョブの間に挿入した行の番号が、間に入ることがある |
 | | 索引とユニーク制約の作り直し | 作り直しの間も、テーブルへの読み書きは止まらない。成功したときに、古いものと入れ替える（[キーの符号化の版](architecture.ja.md#キーの符号化の版)） |
-| できない | 主キーの変更、`TENANT BY` の変更、`TIME INDEX` の変更 | 変える操作は、持たない（[主キーと `TENANT BY`](#主キーと-tenant-by)） |
+| できない | 主キーの変更、`TENANT KEY` の変更、`TIME INDEX` の変更 | 変える操作は、持たない（[主キーと `TENANT KEY`](#主キーと-tenant-key)） |
 | | `Nullable` でないフィールドの追加、フィールドの型の変更 | 直接には、変えられない。生成列を使って、新しい列に変換する（[列の値を変換する](#列の値を変換する)） |
 | | 上記以外の型の変更 | 直接には、変えられない。生成列を使って、新しい列に変換する（[列の値を変換する](#列の値を変換する)） |
 | | `NULL` を許さず、既定値も、生成の式も、`AUTO_INCREMENT` も持たない列の追加 | テーブルが空でも、足せない。`DEFAULT` を付けて足す。既定値を残さない場合は、後で `DROP DEFAULT` を実行する |
@@ -117,9 +117,9 @@ ALTER TABLE <テーブル> <操作> [IN BACKGROUND];
 
 ### 参照されている列
 
-列は、主キー、`TENANT BY`、`TIME INDEX`、索引、ユニーク制約、`CHECK` 制約、生成列の式、および行・列の `TTL` の式から参照される。参照されている列への操作は、次のとおりとする。
+列は、主キー、`TENANT KEY`、`TIME INDEX`、索引、ユニーク制約、`CHECK` 制約、生成列の式、および行・列の `TTL` の式から参照される。参照されている列への操作は、次のとおりとする。
 
-| 操作 | 主キーの列、`TENANT BY` の列、`TIME INDEX` の列 | ユニーク制約、`CHECK` 制約、生成列、または他の列・テーブルの `TTL` の式が参照する列 |
+| 操作 | 主キーの列、`TENANT KEY` の列、`TIME INDEX` の列 | ユニーク制約、`CHECK` 制約、生成列、または他の列・テーブルの `TTL` の式が参照する列 |
 | --- | --- | --- |
 | `DROP COLUMN` | できない | エラー（`DEPENDENTS_EXIST`）とする。参照しているものを、先に削除する |
 | `RENAME COLUMN` | できる | できる。参照しているものは、名前を変えた列を参照し続ける |
@@ -155,11 +155,11 @@ ALTER TABLE accounts RENAME COLUMN balance_sen TO balance;
 * 入れ替えの前後で、アプリがどちらの意味で読み書きするかは、アプリが決める。
 * 他のテーブルの値を使う変換と、大量の削除は、[バックグラウンドの `UPDATE` と `DELETE`](jobs.ja.md#バックグラウンドの-update-と-delete)で行う。
 
-### 主キーと `TENANT BY`
+### 主キーと `TENANT KEY`
 
-主キー、`TENANT BY`、および Append-Only テーブルの `TIME INDEX` は、テーブルを作った後には変えられない。変える操作は、持たない。
+主キー、`TENANT KEY`、および Append-Only テーブルの `TIME INDEX` は、テーブルを作った後には変えられない。変える操作は、持たない。
 
-* 主キーは行を識別し、`TENANT BY` は行が属するテナントとシャードを決め、`TIME INDEX` は列指向パーティションの軸を決める。どれも、テーブルを設計するときに決める。
+* 主キーは行を識別し、`TENANT KEY` は行が属するテナントとシャードを決め、`TIME INDEX` は列指向パーティションの軸を決める。どれも、テーブルを設計するときに決める。
 * 変える操作を持たないのは、仕組みの複雑さに見合わないためである。変えるには、処理の間の書き込みを含めて、すべての行を作り直す必要がある。
 * 変える必要が出た場合は、新しいテーブルを DDL トランザクションで作り、別のトランザクション（上限を超える場合はジョブ）で行を移してから、DDL トランザクションで名前を入れ替える。
 
@@ -169,8 +169,9 @@ CREATE TABLE notes_new (
   id           UUID DEFAULT uuidv7(),
   workspace_id STRING,
   body         STRING,
+  TENANT KEY (workspace_id),
   PRIMARY KEY (id)
-) TENANT BY workspace_id;
+);
 
 -- 2. 別のデータトランザクションで行を移す
 INSERT INTO notes_new (id, workspace_id, body) SELECT id, workspace_id, body FROM notes;

@@ -84,7 +84,7 @@ func TestAResendWithARecordedKeyGetsTheFirstResponse(t *testing.T) {
 		sends:          batchOnly("a resend of an interactive transaction gets only the first commit, and the server does not compare its statements"),
 		run: func(t *testing.T, c combination) {
 			cl := startCounter(t, startIn(t, c.configuration), c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE tenant_counter (tenant_id STRING, id INT64, n INT64, PRIMARY KEY (id)) TENANT BY tenant_id"))
+			cl.execDDL(t, sqlStep("CREATE TABLE tenant_counter (tenant_id STRING, id INT64, n INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"))
 			cl.batchIn(t, "acme", sqlStep("INSERT INTO tenant_counter (id, n) VALUES (1, 0)"))
 			cl.batchIn(t, "beta", sqlStep("INSERT INTO tenant_counter (id, n) VALUES (1, 0)"))
 			got, first := cl.executeTxResponse(t, keyedAdd("order-1", 0))

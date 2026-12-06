@@ -49,7 +49,7 @@
 // A CROSS TENANT read-only Query (tenant == "") runs over MultiView, which
 // opens linearizable snapshots in parallel across only the shards needed by
 // the bound query (Meta for the catalog, Shard 0 for shared tables, and the
-// Data Shards for TENANT BY tables or system.table_tenants), fans out range
+// Data Shards for TENANT KEY tables or system.table_tenants), fans out range
 // scans in bounded chunks with a key-ordered k-way merge, and routes point
 // reads and REF path hops in O(1) to the owning shard.
 //

@@ -301,7 +301,7 @@ func badTable(columns string) string {
 // its arguments: NOW(), uuidv7(), and uuidv4(). Neither has a parameter, a
 // subquery, an aggregate function, or a call of last_insert_value(). A
 // generated column is not in the primary key and is not the column of
-// TENANT BY, and has no DEFAULT and no AUTO_INCREMENT. A DEFAULT of NULL
+// TENANT KEY, and has no DEFAULT and no AUTO_INCREMENT. A DEFAULT of NULL
 // alone of a column without NULL fails. An expression of another type than
 // its column fails with TYPE_MISMATCH at its offset. A failed batch leaves
 // no table.
@@ -348,7 +348,7 @@ func TestCreateTableChecksTheExpressionsOfItsColumns(t *testing.T) {
 				{sql: badTable("a INT64 AS (1) STORED DEFAULT 1"), want: syntaxError("DEFAULT 1")},
 				{sql: badTable("a INT64 AS (1) STORED AUTO_INCREMENT"), want: syntaxError("AUTO_INCREMENT")},
 				{sql: "CREATE TABLE bad (id INT64, a INT64, k INT64 AS (a) STORED, PRIMARY KEY (id, k))", want: invalid},
-				{sql: "CREATE TABLE bad (id INT64, a STRING, tn STRING AS (a) STORED, PRIMARY KEY (id)) TENANT BY tn", want: invalid},
+				{sql: "CREATE TABLE bad (id INT64, a STRING, tn STRING AS (a) STORED, TENANT KEY (tn), PRIMARY KEY (id))", want: invalid},
 				{sql: badTable("a INT64 AS (nope) STORED"), want: failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "bad.nope"}}},
 				{sql: badTable("a INT64 DEFAULT 'x'"), want: mismatch(badTable("a INT64 DEFAULT 'x'"), "'x'")},
 				{sql: badTable("b STRING, a INT64 AS (b) STORED"), want: mismatch(badTable("b STRING, a INT64 AS (b) STORED"), "b) STORED")},

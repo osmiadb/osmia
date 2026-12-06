@@ -10,7 +10,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
    `EMIT`、`CANCEL`、`ACK` / `NAK` / `TERM`、および Append-Only テーブルへの追記（`AppendBatch`）は、SQL 文としてだけでなく、`ExecuteTx` の Protobuf 構造化フィールドとしても渡せる。
    * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** SQL では `EMIT ... FROM`、`INSERT ... SELECT`、`RETURNING`、対話型トランザクション、CLI で自然に書け、構造化フィールドでは実行時まで数が決まらない `headers`、バイナリペイロード、大量行のバッチ追記を SQL 文字列の組み立てやエスケープなしに型安全かつ高スループットに扱えるためである。
    * 構造化 `EmitMutation` は、`EMIT` 文の `FROM` 句と `RETURNING` 句以外の句に対応する（`visible_at` は `VISIBLE AT` に、`visible_after` は `VISIBLE AFTER` に対応する）。
-   * 構造化 `AppendBatch` は、Append-Only テーブルへの複数行の一括追記に対応する（通常テーブルを指定した場合はエラー `INVALID_REQUEST`）。省略された列には `DEFAULT`（およびテナント付きトランザクションの `TENANT BY` 列にはトランザクションのテナント ID、生成列は自動計算）を適用し、権限・型・`NOT NULL`・`CHECK` 制約・テナント一致・大きさの上限は SQL の `INSERT` と同じ規則で検証する。
+   * 構造化 `AppendBatch` は、Append-Only テーブルへの複数行の一括追記に対応する（通常テーブルを指定した場合はエラー `INVALID_REQUEST`）。省略された列には `DEFAULT`（およびテナント付きトランザクションの `TENANT KEY` 列にはトランザクションのテナント ID、生成列は自動計算）を適用し、権限・型・`NOT NULL`・`CHECK` 制約・テナント一致・大きさの上限は SQL の `INSERT` と同じ規則で検証する。
      * `columns` に重複した列名や生成列を指定した場合、または各 `Row` の値の数が `columns` の数と一致しない場合はエラー（`INVALID_REQUEST`）とする。
      * `rows` が空の場合も、テーブルの存在・権限・`columns` の妥当性を検証したうえで `count = 0` を返す。
    * 複数を併用した場合は、`statements`（記述順）→ `appends`（記述順）→ `emits`（記述順）→ `settlements`（記述順）の順に処理する。
@@ -46,7 +46,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 * `page_size` に `1` 以上を指定できるのは、次の条件をすべて満たす `SELECT`（および、その `SELECT` に付けた [`EXPLAIN`](sql.ja.md#explain)）に限る。満たさない文は、行があるかどうかによらず、エラー（`INVALID_REQUEST`）とする。
   * 最上位に `ORDER BY` があり、最上位に `LIMIT`、`GROUP BY`、`HAVING`、集計関数、`DISTINCT`、`UNION` / `UNION ALL`、`unnest` がない。
   * `FROM` が読む対象が、1 つの通常テーブル、1 つの Append-Only テーブル、`FROM <stream>`、`dead_letters()`、`scheduled_events()` のどれかである（`WITH` のクエリを `FROM` で読む文、システムビュー、`FROM` のない `SELECT` には使えない。`WHERE` や選択リストのサブクエリおよび `WITH` は書ける）。
-  * 対象が 1 つのテナントまたはテナントなしに定まっていること。共有テーブル、リクエストで `tenant` を指定した `TENANT BY` テーブル、および Stream・`dead_letters()`・`scheduled_events()` のうちリクエストで `tenant` を指定したか、テナントなしのトランザクション（Shard 0）か、`WHERE` の一番外側の `AND` で `tenant = <式>` または `tenant IS NULL` により固定した読み取りが、これに当たる（複数テナントを横断する読み取りには使えない）。
+  * 対象が 1 つのテナントまたはテナントなしに定まっていること。共有テーブル、リクエストで `tenant` を指定した `TENANT KEY` テーブル、および Stream・`dead_letters()`・`scheduled_events()` のうちリクエストで `tenant` を指定したか、テナントなしのトランザクション（Shard 0）か、`WHERE` の一番外側の `AND` で `tenant = <式>` または `tenant IS NULL` により固定した読み取りが、これに当たる（複数テナントを横断する読み取りには使えない）。
   * `EXPLAIN <SELECT>` に `page_size` と `page_token` を付けた場合は、対象の `<SELECT>` についてページングの検査を行い、`EXPLAIN` 自身の行はページングせずにすべて返し、`next_page_token` と `prev_page_token` は空にする。
 * **一意な順序の自動補完：** サーバーは、`ORDER BY` のキーの末尾に、対象の一意なキーを補い、全順序を確定させる。補うキーの向きは、`ORDER BY` の最後の項と同じ向きである。すでに `ORDER BY` にある列は、補わない。選択リストに `ORDER BY` の列や一意なキーを含める必要はない。
   * 一意なキーは、通常テーブルでは主キーである。他の対象の一意なキーは、[宣言と制約の規則](tables.ja.md#宣言と制約の規則)（Append-Only テーブル）、[Stream を読む](streams.ja.md#stream-を読む)（`FROM <stream>` と `scheduled_events()`）、[DLQ](consumers.ja.md#dlq)（`dead_letters()`）にある。

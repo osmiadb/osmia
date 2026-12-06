@@ -55,7 +55,7 @@
 
 ### `system.table_tenants`
 
-`TENANT BY` を宣言したテーブルとテナントの組ごとに 1 行を返す。
+`TENANT KEY` を宣言したテーブルとテナントの組ごとに 1 行を返す。
 
 
 ### `system.columns`

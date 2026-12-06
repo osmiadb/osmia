@@ -33,7 +33,7 @@ func (b *binder) autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, f
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the AUTO_INCREMENT column %s of the table %s allows NULL; an AUTO_INCREMENT column does not allow NULL", col.Name, full))
 		case col.ID == t.TenantColumn:
 			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT BY of the table %s is an AUTO_INCREMENT column; the column of TENANT BY holds the tenant ID of the row, and is not an AUTO_INCREMENT column", col.Name, full))
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s is an AUTO_INCREMENT column; the column of TENANT KEY holds the tenant ID of the row, and is not an AUTO_INCREMENT column", col.Name, full))
 		}
 		t.Columns[i].AutoIncrement = true
 	}

@@ -26,7 +26,7 @@ func TestRowIDCounterAndMapKeyRoundTrips(t *testing.T) {
 		t.Fatalf("DecodeRowIdCounterKey(shared) = %d, %v, %v", tableID, kt, err)
 	}
 
-	// TENANT BY table row_id_counter.
+	// TENANT KEY table row_id_counter.
 	tenantCtr := key(keyspace.RowIdCounterKey(7, keyspace.ForTenant("t1")))
 	wantTenantCtr := bucketedTenantID(t, []byte{0x18, 0x07}, "t1")
 	if !bytes.Equal(tenantCtr, wantTenantCtr) {
@@ -46,7 +46,7 @@ func TestRowIDCounterAndMapKeyRoundTrips(t *testing.T) {
 		t.Fatalf("RowIdCounterGroupSpan mismatch")
 	}
 
-	// Shared and TENANT BY row_id_map, verifying ordering across uint64 boundaries.
+	// Shared and TENANT KEY row_id_map, verifying ordering across uint64 boundaries.
 	rowIDs := []uint64{0, 1, 247, 248, 4095, 4096, 1 << 20, math.MaxUint64 - 1, math.MaxUint64}
 	for _, tc := range []struct {
 		name      string

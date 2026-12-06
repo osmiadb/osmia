@@ -474,8 +474,8 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 	})
 }
 
-// Single-column bitmap indexes work on both TENANT BY tables (when request
-// tenant is supplied) and shared tables, while omitting tenant on a TENANT BY
+// Single-column bitmap indexes work on both TENANT KEY tables (when request
+// tenant is supplied) and shared tables, while omitting tenant on a TENANT KEY
 // table produces an unnarrowed PRIMARY KEY scan in EXPLAIN and returns rows
 // across all tenants. In interactive transactions, bitmap index conflicts stay
 // isolated per tenant.
@@ -491,8 +491,8 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE tp (ten STRING, id INT64, PRIMARY KEY (id)) TENANT BY ten"),
-				sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord)) TENANT BY ten"),
+				sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
 				sqlStep("CREATE TABLE sp (id INT64, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE sc (id INT64, parent REF(sp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
 			)
@@ -551,7 +551,7 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 	})
 }
 
-// Interactive bitmap index reads on a TENANT BY table stay isolated across
+// Interactive bitmap index reads on a TENANT KEY table stay isolated across
 // tenants: a concurrent write in another tenant commits cleanly, while a
 // concurrent write into a scanned bitmap index of the same tenant fails with
 // TX_CONFLICT matching EXPLAIN metadata.
@@ -563,9 +563,9 @@ func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
-			sqlStep("CREATE TABLE tp (ten STRING, id INT64, PRIMARY KEY (id)) TENANT BY ten"),
-			sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord)) TENANT BY ten"),
-			sqlStep("CREATE TABLE tlog (ten STRING, id INT64, PRIMARY KEY (id)) TENANT BY ten"),
+			sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
+			sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
+			sqlStep("CREATE TABLE tlog (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
 		)
 		cl.batchIn(t, t1,
 			sqlStep("INSERT INTO tp (id) VALUES (1), (2)"),

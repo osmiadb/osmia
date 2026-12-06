@@ -21,7 +21,7 @@ import (
 // the kind kind:
 //
 //	tenant_id kind (1), id INT64 (2), note Nullable(STRING) (3),
-//	PRIMARY KEY (id) TENANT BY tenant_id
+//	TENANT KEY (tenant_id), PRIMARY KEY (id)
 //
 // When inKey is true, the primary key is (tenant_id, id).
 func tenanted(t testing.TB, id catalog.ObjectID, kind types.Kind, inKey bool) Table {

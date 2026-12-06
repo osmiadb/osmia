@@ -30,7 +30,7 @@ func viewColumns(v systemviews.View) []*osmiav1.Column {
 // indexes, and plans has a primary key with a name and a unique
 // constraint.
 const (
-	createViewDocs  = "CREATE TABLE docs (tenant_id STRING, id INT64, total Nullable(DECIMAL(12, 2)), tags Array(STRING), PRIMARY KEY (id), INDEX (total), INDEX (tags)) TENANT BY tenant_id"
+	createViewDocs  = "CREATE TABLE docs (tenant_id STRING, id INT64, total Nullable(DECIMAL(12, 2)), tags Array(STRING), TENANT KEY (tenant_id), PRIMARY KEY (id), INDEX (total), INDEX (tags))"
 	createViewPlans = "CREATE TABLE plans (id INT64, name STRING, CONSTRAINT plans_key PRIMARY KEY (id), UNIQUE (name, id))"
 )
 

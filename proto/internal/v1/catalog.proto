@@ -41,8 +41,8 @@ message TableDescriptor {
   uint32 max_column_id = 4;
   uint32 max_index_id = 5;
   uint32 max_constraint_id = 6;
-  // The ID of the column of TENANT BY, or 0 when the table has no TENANT
-  // BY. The key of a row of a table with TENANT BY has the tenant ID that
+  // The ID of the column of TENANT KEY, or 0 when the table has no TENANT
+  // KEY. The key of a row of a table with TENANT KEY has the tenant ID that
   // the value of this column gives, after the table ID.
   //
   // Skip: an old binary that skips this field applies each entry as a new

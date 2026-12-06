@@ -361,7 +361,7 @@ SDK の契約テストは、[公式 SDK の契約](design/sdk.ja.md)を確かめ
 | | [25：実行中のクエリと文の統計](#milestone-25実行中のクエリと文の統計) | 20、22、23 | 24、26〜28 | [システムビュー](design/system-views.ja.md) |
 | 6：ジョブとマイグレーション | [26：ジョブと、バックグラウンドの DDL](#milestone-26ジョブとバックグラウンドの-ddl) | 15、20、23 | 21、22、24、25 | [ジョブ](design/jobs.ja.md) |
 | | [27：DML のジョブと通常テーブルの TTL](#milestone-27dml-のジョブと通常テーブルの-ttl) | 21、22、26 | 24、25、30 | [ジョブ](design/jobs.ja.md)、[テーブル](design/tables.ja.md) |
-| | [28：マイグレーション](#milestone-28マイグレーション) | 27 | 24、25、30 | [マイグレーション](design/migrations.ja.md) |
+| | [28：マイグレーション](#milestone-28マイグレーション) | 27 | 24、25、30 | [マイグレーション](design/migrations.ja.md)、[CLI](design/cli.ja.md) |
 | 7：アップグレードと SDK | [29：バージョンとアップグレード](#milestone-29バージョンとアップグレード) | 22、24、25、28 | 30 | [運用](design/operations.ja.md) |
 | | [30：公式 SDK](#milestone-30公式-sdk) | 23、25、26 | 24、27〜29 | [公式 SDK の契約](design/sdk.ja.md) |
 | 8：高可用性 | [31：Raft による複製](#milestone-31raft-による複製) | 29、30 | — | [高可用性構成](design/high-availability.ja.md) |
@@ -1229,6 +1229,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 * マイグレーションのすべて（[マイグレーション](design/migrations.ja.md)）。
 * メモリだけで動かす、バイナリの中のエンジン（[全体の形](design/migrations.ja.md#全体の形)）。
+* `osmia export` と `osmia import`（[`osmia export` と `osmia import`](design/cli.ja.md#osmia-export-と-osmia-import)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
 
 **後に回すもの**
 
@@ -1238,6 +1239,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 * 定義の組を、機械的に作る。`diff` が書いたファイルを適用すると、定義が宣言と同じになる。
 * `osmia schema inspect` の出力を宣言にすると、`diff` は、差がないと報告する。
+* すべての種類のオブジェクト、循環する `Nullable` リンク、Append-Only テーブル、一時停止した Consumer と Schedule、および記録の表を持つ DB を `osmia export` で書き出して空の `--in-memory` サーバーへ `osmia import` し、定義と行（`--tenant` 指定時の絞り込みを含む）が一致すること、その後に新しいマイグレーションだけを `osmia migrate up` で適用できること、および空でない DB や途中で切れたストリームを拒否することを確かめる。
 * 途中で何か起きたときの表（[`osmia migrate up`](design/migrations.ja.md#osmia-migrate-up)）のすべての行を、障害を注入して確かめる。
 * `--format json` の出力と、終了コードを確かめる。
 

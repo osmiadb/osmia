@@ -182,8 +182,10 @@ type batchRun struct {
 	// so stateAt (whose row map keys are JSON key texts) also sees removals.
 	ranges      []logentry.TableDeleteRange
 	rangeCovers []func(ref rowRef, row []Value) bool
-	// created holds the statements that create a table.
-	created map[string]*syntax.CreateTable
+	// created holds the statements that create a table, and createdStreams
+	// those that create a Stream.
+	created        map[string]*syntax.CreateTable
+	createdStreams map[string]*syntax.CreateStream
 	// wrong holds what the entry lacks for the statements to run.
 	wrong []string
 	// ids gives the values of NOW() and uuidv7() of the batch.
@@ -270,7 +272,7 @@ func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
 func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 	return &batchRun{
 		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, writes: map[rowRef]batchWrite{}, keyDeletes: map[string]bool{},
-		created: map[string]*syntax.CreateTable{}, ids: anyVolatile{},
+		created: map[string]*syntax.CreateTable{}, createdStreams: map[string]*syntax.CreateStream{}, ids: anyVolatile{},
 		numbers: map[string][]Value{}, counters: map[string]bool{}, entries: map[string]bool{},
 		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
 		expectedRowIDs: map[string]uint64{},
@@ -608,6 +610,24 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		// A DROP TABLE before it in the batch deleted the name. The entry
 		// puts the name, which the check of the created tables compares.
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
+		return nil, nil
+	case *syntax.CreateStream:
+		name := s.Name.Name.Name
+		if _, ok := b.m.streams[name]; ok {
+			if s.IfNotExists {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("a Stream has the name %s", name)
+		}
+		if _, ok := b.ch.streamNames[name]; !ok {
+			b.wrong = append(b.wrong, fmt.Sprintf("does not create the Stream %s of its statement", name))
+			return nil, nil
+		}
+		b.createdStreams[name] = s
+		return nil, nil
+	case *syntax.Emit, *syntax.TruncateStream:
+		// The checks of the Streams compare the events of the entry with
+		// these statements (streamcheck.go).
 		return nil, nil
 	case *syntax.DropTable:
 		name := s.Name.Name.Name

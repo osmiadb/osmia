@@ -414,11 +414,15 @@ func stateViolation(format string, args ...any) Violation {
 // decodedState is the content of the Table / State layer, with the tables of
 // the namespace public decoded.
 type decodedState struct {
-	// tables holds each table of the namespace public by its name.
-	tables map[string]decodedTable
+	// tables holds each table of the namespace public by its name, and
+	// streams the value of the descriptor of each Stream of the namespace
+	// public, which does not hold the object ID of the Stream, by its name.
+	tables  map[string]decodedTable
+	streams map[string]string
 	// other holds each key that is not a descriptor, a name, or a row of
-	// such a table, and not the id_counter, an entry, or a counter of an
-	// AUTO_INCREMENT column, with its value.
+	// such a table, a descriptor or a name of such a Stream, a key of the
+	// events of the Streams, and not the id_counter, an entry, or a counter
+	// of an AUTO_INCREMENT column, with its value.
 	other map[string]string
 }
 
@@ -433,10 +437,12 @@ type decodedTable struct {
 // decodeState decodes the content of the Table / State layer m. It returns
 // the violations of TX-5 that it finds on the way.
 func decodeState(m Model) (decodedState, []Violation) {
-	s := decodedState{tables: map[string]decodedTable{}, other: map[string]string{}}
+	s := decodedState{tables: map[string]decodedTable{}, streams: map[string]string{}, other: map[string]string{}}
 	var vs []Violation
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	names := map[catalog.ObjectID]string{}
+	streams := map[catalog.ObjectID]string{}
+	streamNames := map[catalog.ObjectID]string{}
 	rowKeys := map[catalog.ObjectID][]string{}
 	for _, key := range slices.Sorted(maps.Keys(m.Tables)) {
 		k, value := []byte(key), m.Tables[key]
@@ -456,6 +462,10 @@ func decodeState(m Model) (decodedState, []Violation) {
 				tables[id] = t
 				continue
 			}
+			if _, ok := d.(*catalog.Stream); ok {
+				streams[id] = value
+				continue
+			}
 		case bytes.HasPrefix(k, keys.Name.Tag()):
 			ns, name, err := catalog.DecodeNameKey(k)
 			if err != nil {
@@ -471,6 +481,15 @@ func decodeState(m Model) (decodedState, []Violation) {
 				names[target.ID] = name
 				continue
 			}
+			if ns == catalog.PublicID && target.Kind == catalog.KindStream {
+				streamNames[target.ID] = name
+				continue
+			}
+		case isStreamKey(k):
+			// The keys of the events hold the times and the positions that
+			// the server gives the events when it commits them. The checks of
+			// the Streams follow the events through the entries.
+			continue
 		case bytes.HasPrefix(k, keys.IdCounter.Tag()), isEntryKey(k),
 			bytes.HasPrefix(k, keys.RowIdMap.Tag()), bytes.HasPrefix(k, keys.RowIdCounter.Tag()),
 			bytes.HasPrefix(k, keys.AutoIncrement.Tag()):
@@ -488,6 +507,14 @@ func decodeState(m Model) (decodedState, []Violation) {
 			continue
 		}
 		s.other[key] = value
+	}
+	for _, id := range slices.Sorted(maps.Keys(streamNames)) {
+		d, ok := streams[id]
+		if !ok {
+			vs = append(vs, stateViolation("the name %s names the Stream %d, which has no descriptor", streamNames[id], id))
+			continue
+		}
+		s.streams[streamNames[id]] = d
 	}
 	for _, id := range slices.Sorted(maps.Keys(names)) {
 		if tables[id] == nil {

@@ -42,7 +42,13 @@
 //     gives no number twice. A request that failed with the error of an
 //     expression or of a rule of the tables gives that error on a state that
 //     it can read (TX-4). The values of NOW() and uuidv7(), which it cannot
-//     compute, keep the order that their rules promise (TX-7 for NOW()).
+//     compute, keep the order that their rules promise (TX-7 for NOW()). It
+//     follows the events of the Streams through the committed entries: the
+//     entry of a batch appends the events of its EMIT statements and its
+//     EmitMutations with the rows of the batch (TX-2), the event IDs are
+//     unique and the sequence numbers grow in the commit order (EV-1), a
+//     Stream holds no more bytes than its limits (EV-9), and the events and
+//     the reads of the Streams keep the rules of the tenants (TN-1, TN-2).
 //   - CheckSerial and CheckSerialState check TX-3 on a serial run: the
 //     batches of a run on a server, sent again one at a time, in the commit
 //     order, to a new server, with the values of NOW() and uuidv7(), and the
@@ -54,7 +60,7 @@
 //     a dropped table, or of a range that a committed entry deleted.
 //   - CheckModel checks TX-2 at the unit of an entry, without a State
 //     Machine: it compares the two layers with a model of the committed
-//     entries.
+//     entries. A run on a server checks the layers of each shard.
 //   - CheckReplay checks that a replay of the committed entries builds the
 //     state of the run, from the empty state and from a checkpoint.
 //   - CheckLeaderTime checks TX-7 on the committed entries.
@@ -185,6 +191,15 @@ const streamPages uint64 = 1 << 38
 // streamBitmapMemProbe decides whether a run on a server schedules a bitmap
 // working-memory limit probe alongside concurrent worker traffic.
 const streamBitmapMemProbe uint64 = 1 << 39
+
+// streamEvents is the stream of the requests of worker 0 of a run on a
+// server on the Streams: worker w reads streamEvents + w, so that these
+// requests leave the other streams of the worker as they are.
+const streamEvents uint64 = 1 << 40
+
+// streamAged decides whether a run on a server waits for the max_age of a
+// Stream between two of its events.
+const streamAged uint64 = 1 << 41
 
 // Rand returns the stream of random numbers with the number stream.
 func (s Seed) Rand(stream uint64) *rand.Rand {

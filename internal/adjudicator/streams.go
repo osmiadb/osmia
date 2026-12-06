@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The bounds of the cache of the state of the Streams of one Adjudicator.
@@ -30,6 +31,28 @@ const (
 	// events of a Stream or of a tenant. A decision that needs more reads
 	// twice as many.
 	streamWindow = 64
+)
+
+// The scenes of the test-only build that the decisions of the Streams count:
+// an EMIT that a limit rejects, and an entry that deletes the oldest events
+// to make room for an event, or the events that are too old.
+const (
+	sceneStreamFullRejected  = "stream_full_rejected"
+	sceneTenantQuotaRejected = "stream_tenant_quota_rejected"
+	sceneDropOldest          = "stream_drop_oldest"
+	sceneMaxAgeExpired       = "stream_max_age_expired"
+)
+
+// The defects of the test-only build in the decisions of the Streams. With
+// defectSeqNotMonotonic, an event after the first of a stream on a shard
+// gets the sequence number of the event before it. With
+// defectIgnoresMaxSize, an EMIT checks neither max_size nor
+// max_size_per_tenant. With defectPurgeKeepsEvents, PURGE TENANT keeps the
+// events of the tenant.
+const (
+	defectSeqNotMonotonic  = "stream_seq_not_monotonic"
+	defectIgnoresMaxSize   = "stream_ignores_max_size"
+	defectPurgeKeepsEvents = "purge_keeps_stream_events"
 )
 
 var (
@@ -464,6 +487,9 @@ type streamRun struct {
 
 	streams []*runStream
 	byID    map[logentry.StreamID]*runStream
+	// dropped and expired say that the run deletes the oldest events of a
+	// stream to make room for an event, and the events that are too old.
+	dropped, expired bool
 	// diff holds the value that the entry writes at each key, and
 	// truncated the ranges that it deletes first.
 	diff      map[string]diffValue
@@ -895,6 +921,7 @@ func (r *streamRun) expire(s *runStream, maxAge int64, limit int) bool {
 		if !r.removeOldest(s, t) {
 			return false
 		}
+		r.expired = true
 	}
 	return true
 }
@@ -917,17 +944,20 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		return nil
 	}
 	size, lim := e.Event.Size(), e.Limits
-	if lim.HasMaxSizePerTenant && tenant.HasTenant() && !fits(t.stats.SizeBytes, size, lim.MaxSizePerTenant) {
+	ignore := testport.Enabled && testport.Defect(defectIgnoresMaxSize)
+	if !ignore && lim.HasMaxSizePerTenant && tenant.HasTenant() && !fits(t.stats.SizeBytes, size, lim.MaxSizePerTenant) {
 		for lim.DropOldest && t.has && !fits(t.stats.SizeBytes, size, lim.MaxSizePerTenant) {
 			if !r.removeOldest(s, t) {
 				return nil
 			}
+			r.dropped = true
 		}
 		if !fits(t.stats.SizeBytes, size, lim.MaxSizePerTenant) {
+			testport.Scene(sceneTenantQuotaRejected)
 			return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the stream, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", t.stats.SizeBytes, size, lim.MaxSizePerTenant))
 		}
 	}
-	if lim.HasMaxSize && !fits(s.shard.SizeBytes, size, lim.MaxSize) {
+	if !ignore && lim.HasMaxSize && !fits(s.shard.SizeBytes, size, lim.MaxSize) {
 		for lim.DropOldest && s.shard.EventCount > 0 && !fits(s.shard.SizeBytes, size, lim.MaxSize) {
 			u, _, found, ok := r.oldestTenant(s)
 			if !ok {
@@ -939,12 +969,17 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 			if !r.removeOldest(s, u) {
 				return nil
 			}
+			r.dropped = true
 		}
 		if !fits(s.shard.SizeBytes, size, lim.MaxSize) {
+			testport.Scene(sceneStreamFullRejected)
 			return dberr.New(reasons.StreamFull, fmt.Sprintf("the stream has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", s.shard.SizeBytes, size, lim.MaxSize))
 		}
 	}
 	seq := s.shard.NextSeq
+	if seq > 1 && testport.Enabled && testport.Defect(defectSeqNotMonotonic) {
+		seq--
+	}
 	if seq == math.MaxUint64 {
 		return dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the stream has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64)))
 	}
@@ -1063,7 +1098,9 @@ func (c *streamCache) prepare(req commitrequest.Request, loads *streamLoads, now
 		case commitrequest.StreamTruncate:
 			r.truncate(op.Stream, tenantOf(op.HasTenant, op.Tenant))
 		case commitrequest.StreamPurgeTenant:
-			r.truncate(op.Stream, keyspace.ForTenant(op.Tenant))
+			if !testport.Enabled || !testport.Defect(defectPurgeKeepsEvents) {
+				r.truncate(op.Stream, keyspace.ForTenant(op.Tenant))
+			}
 		case commitrequest.StreamExpire:
 			r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents)
 		}
@@ -1162,6 +1199,12 @@ func positionRanges(positions []uint64) []logentry.StreamPosRange {
 // item that a mutation of mutations writes, and then holds the state that
 // the run r wrote.
 func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r *streamRun) {
+	if r.dropped {
+		testport.Scene(sceneDropOldest)
+	}
+	if r.expired {
+		testport.Scene(sceneMaxAgeExpired)
+	}
 	if len(r.streams) == 0 && !slices.ContainsFunc(mutations, touchesStreams) {
 		return
 	}

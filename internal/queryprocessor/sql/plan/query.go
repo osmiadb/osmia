@@ -88,7 +88,10 @@ const (
 // WHERE filter, completed ORDER BY keys, select-list items, and key-order
 // classification.
 type PagePlan struct {
-	Scan       *Scan
+	// Scan is the scan of a table, and nil for a read of a Stream.
+	Scan *Scan
+	// Stream is the scan of a Stream, and nil for a read of a table.
+	Stream     *StreamPage
 	Where      *bind.Expr
 	Order      []bind.SortKey
 	Items      []*bind.Expr
@@ -106,9 +109,6 @@ func paginatedSelect(s *bind.Select) *Select {
 		where = f.Cond
 		scanNode = f.Input
 	}
-	scan := scanNode.(*Scan)
-	ko := keyOrderMatch(s.Order, rows, true)
-	_, one := scan.keyOrder()
 	stored := make([]int, len(s.Items))
 	for j, x := range s.Items {
 		stored[j] = -1
@@ -119,19 +119,25 @@ func paginatedSelect(s *bind.Select) *Select {
 			}
 		}
 	}
+	page := &PagePlan{
+		Where:      where,
+		Order:      s.Order,
+		Items:      s.Items,
+		StoredItem: stored,
+	}
+	if ss, ok := scanNode.(*StreamScan); ok {
+		page.Stream = streamPage(ss, where, s.Order)
+		page.KeyOrder = page.Stream.keyOrder(s.Order)
+	} else {
+		page.Scan = scanNode.(*Scan)
+		page.KeyOrder = keyOrderMatch(s.Order, rows, true)
+		_, page.OneCol = page.Scan.keyOrder()
+	}
 	return &Select{
 		Subplans: nested(s.Nested),
 		Columns:  s.Columns,
 		Root:     &Project{Input: rows, Items: s.Items},
-		Page: &PagePlan{
-			Scan:       scan,
-			Where:      where,
-			Order:      s.Order,
-			Items:      s.Items,
-			StoredItem: stored,
-			KeyOrder:   ko,
-			OneCol:     one,
-		},
+		Page:     page,
 	}
 }
 

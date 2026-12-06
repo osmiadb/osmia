@@ -195,11 +195,8 @@ func streamRelation(s Stream, cols []Column, alias *syntax.Ident) *relation {
 }
 
 // streamSource binds the item name of FROM, which names a Stream, and adds
-// its relation to the scope sc. A paginated SELECT does not read a Stream.
+// its relation to the scope sc.
 func (b *binder) streamSource(name *syntax.TableName, sc *scope) (Source, error) {
-	if b.paginated {
-		return nil, notBuilt("this server does not paginate a SELECT that reads a stream")
-	}
 	s, err := b.useStream(name.Name)
 	if err != nil {
 		return nil, err

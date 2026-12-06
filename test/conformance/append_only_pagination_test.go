@@ -3,6 +3,7 @@ package conformance
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -40,87 +41,10 @@ func insertEvents(rows ...evRow) *osmiav1.SqlStep {
 	return sqlStep("INSERT INTO ev (at, n, tag, v) VALUES " + strings.Join(vals, ", "))
 }
 
-// walkQuery pages req with Query from the start to the end, and then back
-// from the prev_page_token of the last page to the start. It returns the
-// values of the column col of the rows of the walk forward, and of the walk
-// back, in the order of the statement. It checks the tokens of each page:
-// no prev_page_token on the first page, and a next_page_token on each page
-// of the walk back.
-func walkQuery(t *testing.T, cl *client, req *osmiav1.QueryRequest, col int) (forward, backward []int64) {
-	t.Helper()
-	var last []int64
-	var prev string
-	for page := 0; ; page++ {
-		r := &osmiav1.QueryRequest{Sql: req.GetSql(), Params: req.GetParams(), Tenant: req.GetTenant(), PageSize: req.GetPageSize(), PageToken: req.GetPageToken()}
-		out, res := queryPage(t, cl, r)
-		if out.code != 0 {
-			t.Fatalf("%s: page %d = %+v", req.GetSql(), page, out)
-		}
-		if page == 0 && res.GetPrevPageToken() != "" {
-			t.Errorf("%s: the first page has a prev_page_token", req.GetSql())
-		}
-		if page > 0 && res.GetPrevPageToken() == "" {
-			t.Errorf("%s: the page %d has no prev_page_token", req.GetSql(), page)
-		}
-		last = rowInt64s(res.GetRows(), col)
-		forward = append(forward, last...)
-		prev = res.GetPrevPageToken()
-		if res.GetNextPageToken() == "" {
-			break
-		}
-		req = &osmiav1.QueryRequest{Sql: req.GetSql(), Params: req.GetParams(), Tenant: req.GetTenant(), PageSize: req.GetPageSize(), PageToken: res.GetNextPageToken()}
-		if page > 100 {
-			t.Fatalf("%s: the walk does not end", req.GetSql())
-		}
-	}
-	pages := [][]int64{last}
-	for tok := prev; tok != ""; {
-		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: req.GetSql(), Params: req.GetParams(), Tenant: req.GetTenant(), PageSize: req.GetPageSize(), PageToken: tok})
-		if out.code != 0 {
-			t.Fatalf("%s: a page back = %+v", req.GetSql(), out)
-		}
-		if res.GetNextPageToken() == "" {
-			t.Errorf("%s: a page back has no next_page_token", req.GetSql())
-		}
-		pages = append(pages, rowInt64s(res.GetRows(), col))
-		tok = res.GetPrevPageToken()
-		if len(pages) > 100 {
-			t.Fatalf("%s: the walk back does not end", req.GetSql())
-		}
-	}
-	for i := len(pages) - 1; i >= 0; i-- {
-		backward = append(backward, pages[i]...)
-	}
-	return forward, backward
-}
-
-// walkSteps pages sql with the statements of transactions, as the send mode
-// of cl sends them, from the start to the end, and returns the values of the
-// column col of the rows. It checks that the count of each page is the
-// number of its rows.
-func walkSteps(t *testing.T, cl *client, sql string, size uint32, col int) []int64 {
-	t.Helper()
-	var out []int64
-	tok := ""
-	for page := 0; ; page++ {
-		r := cl.batch(t, pageStep(sql, size, tok))[0]
-		if r.GetCount() != uint64(len(r.GetRows().GetRows())) {
-			t.Errorf("%s: the page %d has the count %d and %d rows", sql, page, r.GetCount(), len(r.GetRows().GetRows()))
-		}
-		out = append(out, rowInt64s(r.GetRows().GetRows(), col)...)
-		if tok = r.GetNextPageToken(); tok == "" {
-			return out
-		}
-		if page > 100 {
-			t.Fatalf("%s: the walk does not end", sql)
-		}
-	}
-}
-
-// eventsOrder returns the n of the rows rows, appended in their order, in
-// the order of the keys that key gives, and then of their appends, the
-// order of their sequence numbers. desc reverses the order.
-func eventsOrder(rows []evRow, key func(evRow) string, desc bool) []int64 {
+// eventsOrder returns the n of the rows rows, as text, appended in their
+// order, in the order of the keys that key gives, and then of their
+// appends, the order of their sequence numbers. desc reverses the order.
+func eventsOrder(rows []evRow, key func(evRow) string, desc bool) []string {
 	idx := make([]int, len(rows))
 	for i := range idx {
 		idx[i] = i
@@ -129,9 +53,18 @@ func eventsOrder(rows []evRow, key func(evRow) string, desc bool) []int64 {
 	if desc {
 		slices.Reverse(idx)
 	}
-	out := make([]int64, len(idx))
+	out := make([]string, len(idx))
 	for i, j := range idx {
-		out[i] = rows[j].n
+		out[i] = strconv.FormatInt(rows[j].n, 10)
+	}
+	return out
+}
+
+// textOf returns the INT64 values vs as text.
+func textOf(vs ...int64) []string {
+	out := make([]string, len(vs))
+	for i, v := range vs {
+		out[i] = strconv.FormatInt(v, 10)
 	}
 	return out
 }
@@ -176,24 +109,19 @@ func TestAPaginatedSelectOfAnAppendOnlyTableOrdersTheRowsOfOneTimeByTheirAppends
 			}
 			for _, tc := range []struct {
 				sql  string
-				want []int64
+				want []string
 			}{
-				{"SELECT n FROM ev ORDER BY at", eventsOrder(all, bySec, false)},
-				{"SELECT n FROM ev ORDER BY at DESC", eventsOrder(all, bySec, true)},
-				{"SELECT n, at FROM ev WHERE n % 2 = 1 ORDER BY at", eventsOrder(odd, bySec, false)},
-				{"SELECT n FROM ev ORDER BY tag", eventsOrder(all, func(e evRow) string { return e.tag }, false)},
-				{"SELECT n FROM ev ORDER BY tag DESC", eventsOrder(all, func(e evRow) string { return e.tag }, true)},
-				{"SELECT n FROM ev WHERE at > TIMESTAMP '1970-01-01T00:00:10Z' ORDER BY at DESC", eventsOrder(slices.DeleteFunc(slices.Clone(all), func(e evRow) bool { return e.sec <= 10 }), bySec, true)},
+				{"SELECT CAST(n AS STRING) FROM ev ORDER BY at", eventsOrder(all, bySec, false)},
+				{"SELECT CAST(n AS STRING) FROM ev ORDER BY at DESC", eventsOrder(all, bySec, true)},
+				{"SELECT CAST(n AS STRING), at FROM ev WHERE n % 2 = 1 ORDER BY at", eventsOrder(odd, bySec, false)},
+				{"SELECT CAST(n AS STRING) FROM ev ORDER BY tag", eventsOrder(all, func(e evRow) string { return e.tag }, false)},
+				{"SELECT CAST(n AS STRING) FROM ev ORDER BY tag DESC", eventsOrder(all, func(e evRow) string { return e.tag }, true)},
+				{"SELECT CAST(n AS STRING) FROM ev WHERE at > TIMESTAMP '1970-01-01T00:00:10Z' ORDER BY at DESC", eventsOrder(slices.DeleteFunc(slices.Clone(all), func(e evRow) bool { return e.sec <= 10 }), bySec, true)},
 			} {
 				for _, size := range []uint32{1, 2, 4} {
-					fwd, bwd := walkQuery(t, cl, &osmiav1.QueryRequest{Sql: tc.sql, PageSize: size}, 0)
-					if !slices.Equal(fwd, tc.want) || !slices.Equal(bwd, tc.want) {
-						t.Errorf("%s with pages of %d: forward %v, backward %v, want %v", tc.sql, size, fwd, bwd, tc.want)
-					}
+					walkQuery(t, cl, "", tc.sql, size).check(t, fmt.Sprintf("%s with pages of %d", tc.sql, size), tc.want)
 				}
-				if got := walkSteps(t, cl, tc.sql, 3, 0); !slices.Equal(got, tc.want) {
-					t.Errorf("%s in transactions: %v, want %v", tc.sql, got, tc.want)
-				}
+				walkTx(t, cl, "", tc.sql, 3).check(t, tc.sql+" in transactions", tc.want)
 			}
 		},
 	})
@@ -215,22 +143,22 @@ func TestAPaginatedQueryOfAnAppendOnlyTableSeesTheAppendsAfterItsBoundary(t *tes
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createEvents))
 			cl.batch(t, insertEvents(pagedFirst...))
-			const sql = "SELECT n FROM ev ORDER BY at"
+			const sql = "SELECT CAST(n AS STRING) FROM ev ORDER BY at"
 			out, p1 := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 4})
-			if out.code != 0 || !slices.Equal(rowInt64s(p1.GetRows(), 0), []int64{2, 4, 6, 3}) {
-				t.Fatalf("the first page = %v, %v, want [2 4 6 3]", out, rowInt64s(p1.GetRows(), 0))
+			if out.code != 0 || !slices.Equal(rowStrings(p1.GetRows(), 0), textOf(2, 4, 6, 3)) {
+				t.Fatalf("the first page = %v, %v, want [2 4 6 3]", out, rowStrings(p1.GetRows(), 0))
 			}
 			cl.batch(t, insertEvents(evRow{sec: 5, n: 20, tag: "a"}, evRow{sec: 20, n: 21, tag: "a"}, evRow{sec: 25, n: 22, tag: "a"}))
-			var rest []int64
+			var rest []string
 			for tok := p1.GetNextPageToken(); tok != ""; {
 				out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 4, PageToken: tok})
 				if out.code != 0 {
 					t.Fatalf("a later page = %+v", out)
 				}
-				rest = append(rest, rowInt64s(res.GetRows(), 0)...)
+				rest = append(rest, rowStrings(res.GetRows(), 0)...)
 				tok = res.GetNextPageToken()
 			}
-			if want := []int64{7, 21, 22, 1, 5}; !slices.Equal(rest, want) {
+			if want := textOf(7, 21, 22, 1, 5); !slices.Equal(rest, want) {
 				t.Errorf("the pages after the appends = %v, want %v", rest, want)
 			}
 		},
@@ -249,15 +177,15 @@ func TestThePagesOfATransactionReadItsSnapshotAndItsOwnAppends(t *testing.T) {
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createEvents))
 		cl.batch(t, insertEvents(pagedFirst...))
-		const sql = "SELECT n FROM ev ORDER BY at"
+		const sql = "SELECT CAST(n AS STRING) FROM ev ORDER BY at"
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		p1 := tx.run(t, pageStep(sql, 3, ""))
 		cl.batch(t, insertEvents(evRow{sec: 25, n: 30, tag: "a"}))
-		got := rowInt64s(p1.GetRows().GetRows(), 0)
+		got := rowStrings(p1.GetRows().GetRows(), 0)
 		for tok := p1.GetNextPageToken(); tok != ""; {
 			r := tx.run(t, pageStep(sql, 3, tok))
-			got = append(got, rowInt64s(r.GetRows().GetRows(), 0)...)
+			got = append(got, rowStrings(r.GetRows().GetRows(), 0)...)
 			tok = r.GetNextPageToken()
 		}
 		if want := eventsOrder(pagedFirst, bySec, false); !slices.Equal(got, want) {
@@ -266,28 +194,10 @@ func TestThePagesOfATransactionReadItsSnapshotAndItsOwnAppends(t *testing.T) {
 		tx.run(t, insertEvents(evRow{sec: 20, n: 40, tag: "a"}, evRow{sec: 10, n: 41, tag: "a"}, evRow{sec: 20, n: 42, tag: "a"}))
 		want := eventsOrder(append(slices.Clone(pagedFirst), evRow{sec: 20, n: 40}, evRow{sec: 10, n: 41}, evRow{sec: 20, n: 42}), bySec, false)
 		for _, size := range []uint32{1, 2, 3} {
-			var fwd []int64
-			var last []int64
-			prev := ""
-			for tok, page := "", 0; page == 0 || tok != ""; page++ {
+			walk(t, sql, func(tok string) ([]*osmiav1.Row, string, string) {
 				r := tx.run(t, pageStep(sql, size, tok))
-				last = rowInt64s(r.GetRows().GetRows(), 0)
-				fwd = append(fwd, last...)
-				tok, prev = r.GetNextPageToken(), r.GetPrevPageToken()
-			}
-			pages := [][]int64{last}
-			for tok := prev; tok != ""; {
-				r := tx.run(t, pageStep(sql, size, tok))
-				pages = append(pages, rowInt64s(r.GetRows().GetRows(), 0))
-				tok = r.GetPrevPageToken()
-			}
-			var bwd []int64
-			for i := len(pages) - 1; i >= 0; i-- {
-				bwd = append(bwd, pages[i]...)
-			}
-			if !slices.Equal(fwd, want) || !slices.Equal(bwd, want) {
-				t.Errorf("pages of %d with the appends of the transaction: forward %v, backward %v, want %v", size, fwd, bwd, want)
-			}
+				return r.GetRows().GetRows(), r.GetNextPageToken(), r.GetPrevPageToken()
+			}).check(t, fmt.Sprintf("pages of %d with the appends of the transaction", size), want)
 		}
 		wantError(t, "the commit after the append in the range of the pages", tx.commit(t), connect.CodeAborted, "TX_CONFLICT", readMetadata("public.ev", "TIME INDEX", "", "", "ev"))
 	}))
@@ -315,12 +225,12 @@ func TestAPageOfAnAppendOnlyTableConflictsOnlyWithAppendsInItsRange(t *testing.T
 			sec       int64
 			want      map[string]string
 		}{
-			{"an append after the page", "SELECT n FROM ev ORDER BY at", 90, nil},
-			{"an append at the row after the page", "SELECT n FROM ev ORDER BY at", 30, read},
-			{"an append in the page", "SELECT n FROM ev ORDER BY at", 15, read},
-			{"an append before the page in reverse", "SELECT n FROM ev ORDER BY at DESC", 15, nil},
-			{"an append in the page in reverse", "SELECT n FROM ev ORDER BY at DESC", 95, read},
-			{"an append outside the page of another order", "SELECT n FROM ev ORDER BY tag", 95, read},
+			{"an append after the page", "SELECT CAST(n AS STRING) FROM ev ORDER BY at", 90, nil},
+			{"an append at the row after the page", "SELECT CAST(n AS STRING) FROM ev ORDER BY at", 30, read},
+			{"an append in the page", "SELECT CAST(n AS STRING) FROM ev ORDER BY at", 15, read},
+			{"an append before the page in reverse", "SELECT CAST(n AS STRING) FROM ev ORDER BY at DESC", 15, nil},
+			{"an append in the page in reverse", "SELECT CAST(n AS STRING) FROM ev ORDER BY at DESC", 95, read},
+			{"an append outside the page of another order", "SELECT CAST(n AS STRING) FROM ev ORDER BY tag", 95, read},
 		} {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
 			p := tx.run(t, pageStep(tc.sql, 2, ""))
@@ -363,19 +273,19 @@ func TestALimitInTheOrderOfTheTimeIndexGivesTheFirstOrTheLastRows(t *testing.T) 
 			desc := eventsOrder(rows, bySec, true)
 			for _, tc := range []struct {
 				sql  string
-				want []int64
+				want []string
 			}{
-				{"SELECT n FROM ev ORDER BY at DESC LIMIT 3", desc[:3]},
-				{"SELECT n FROM ev ORDER BY at LIMIT 3", all[:3]},
-				{"SELECT n FROM ev WHERE n % 2 = 0 ORDER BY at DESC LIMIT 2", eventsOrder(slices.DeleteFunc(slices.Clone(rows), func(e evRow) bool { return e.n%2 != 0 }), bySec, true)[:2]},
-				{"SELECT n FROM ev WHERE tag = 'a' ORDER BY at DESC LIMIT 25", desc},
+				{"SELECT CAST(n AS STRING) FROM ev ORDER BY at DESC LIMIT 3", desc[:3]},
+				{"SELECT CAST(n AS STRING) FROM ev ORDER BY at LIMIT 3", all[:3]},
+				{"SELECT CAST(n AS STRING) FROM ev WHERE n % 2 = 0 ORDER BY at DESC LIMIT 2", eventsOrder(slices.DeleteFunc(slices.Clone(rows), func(e evRow) bool { return e.n%2 != 0 }), bySec, true)[:2]},
+				{"SELECT CAST(n AS STRING) FROM ev WHERE tag = 'a' ORDER BY at DESC LIMIT 25", desc},
 			} {
 				r := cl.batch(t, sqlStep(tc.sql))[0]
-				if got := rowInt64s(r.GetRows().GetRows(), 0); !slices.Equal(got, tc.want) {
+				if got := rowStrings(r.GetRows().GetRows(), 0); !slices.Equal(got, tc.want) {
 					t.Errorf("%s = %v, want %v", tc.sql, got, tc.want)
 				}
 				out, res := cl.query(t, &osmiav1.QueryRequest{Sql: tc.sql})
-				if got := rowInt64s(res.GetRows(), 0); out.code != 0 || !slices.Equal(got, tc.want) {
+				if got := rowStrings(res.GetRows(), 0); out.code != 0 || !slices.Equal(got, tc.want) {
 					t.Errorf("Query of %s = %v, %v, want %v", tc.sql, out, got, tc.want)
 				}
 			}
@@ -408,35 +318,28 @@ func TestAPageOfAnAppendOnlyTableStopsAt64MiBOfTheColumnsItReads(t *testing.T) {
 				}
 				cl.batch(t, steps...)
 			}
-			var want []int64
+			var want []string
 			for n := int64(1); n <= rows; n++ {
-				want = append(want, n)
+				want = append(want, strconv.FormatInt(n, 10))
 			}
-			out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT n FROM big ORDER BY at", PageSize: 100})
-			if got := rowInt64s(res.GetRows(), 0); out.code != 0 || !slices.Equal(got, want) || res.GetNextPageToken() != "" {
+			out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT CAST(n AS STRING) FROM big ORDER BY at", PageSize: 100})
+			if got := rowStrings(res.GetRows(), 0); out.code != 0 || !slices.Equal(got, want) || res.GetNextPageToken() != "" {
 				t.Errorf("the page that reads no pad = %v, %d rows, next %q, want the %d rows and no next_page_token", out, len(got), res.GetNextPageToken(), rows)
 			}
-			const reads = "SELECT n FROM big WHERE pad <> '' ORDER BY at"
+			const reads = "SELECT CAST(n AS STRING) FROM big WHERE pad <> '' ORDER BY at"
 			out, res = queryPage(t, cl, &osmiav1.QueryRequest{Sql: reads, PageSize: 100})
-			first := rowInt64s(res.GetRows(), 0)
+			first := rowStrings(res.GetRows(), 0)
 			if out.code != 0 || len(first) == 0 || len(first) >= rows || res.GetNextPageToken() == "" {
 				t.Fatalf("the first page that reads the pad = %v, %d rows, next %q, want fewer than %d rows and a next_page_token", out, len(first), res.GetNextPageToken(), rows)
 			}
-			fwd, bwd := walkQuery(t, cl, &osmiav1.QueryRequest{Sql: reads, PageSize: 100}, 0)
-			if !slices.Equal(fwd, want) || !slices.Equal(bwd, want) {
-				t.Errorf("the walk across the limit of a page: forward %d rows, backward %d rows, want %d", len(fwd), len(bwd), rows)
-			}
-			if got := walkSteps(t, cl, reads, 100, 0); !slices.Equal(got, want) {
-				t.Errorf("the walk across the limit of a page in transactions: %d rows, want %d", len(got), rows)
-			}
-			const last = "SELECT n FROM big WHERE pad <> '' AND n = 70 ORDER BY at"
+			walkQuery(t, cl, "", reads, 100).check(t, "the walk across the limit of a page", want)
+			walkTx(t, cl, "", reads, 100).check(t, "the walk across the limit of a page in transactions", want)
+			const last = "SELECT CAST(n AS STRING) FROM big WHERE pad <> '' AND n = 70 ORDER BY at"
 			out, res = queryPage(t, cl, &osmiav1.QueryRequest{Sql: last, PageSize: 10})
 			if out.code != 0 || len(res.GetRows()) != 0 || res.GetNextPageToken() == "" {
 				t.Fatalf("the first page of the last row = %v, %d rows, next %q, want no row and a next_page_token", out, len(res.GetRows()), res.GetNextPageToken())
 			}
-			if fwd, _ := walkQuery(t, cl, &osmiav1.QueryRequest{Sql: last, PageSize: 10}, 0); !slices.Equal(fwd, []int64{70}) {
-				t.Errorf("the walk to the last row = %v, want [70]", fwd)
-			}
+			walkQuery(t, cl, "", last, 10).check(t, "the walk to the last row", []string{"70"})
 		},
 	})
 }
@@ -464,10 +367,10 @@ func TestAPaginatedSelectOfAnAppendOnlyTableRefusesWhatItCannotPage(t *testing.T
 			if got := rowInt64s(res.GetRows(), 0); out.code != 0 || !slices.Equal(got, []int64{1}) || res.GetNextPageToken() == "" {
 				t.Errorf("a paginated Query of one tenant = %v, %v, want [1] and a next_page_token", out, got)
 			}
-			_, p1 := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT n FROM ev ORDER BY at", PageSize: 2})
+			_, p1 := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT CAST(n AS STRING) FROM ev ORDER BY at", PageSize: 2})
 			for name, req := range map[string]*osmiav1.QueryRequest{
-				"a token that is not valid":         {Sql: "SELECT n FROM ev ORDER BY at", PageSize: 2, PageToken: "not a token"},
-				"a token of another statement":      {Sql: "SELECT n FROM ev ORDER BY at DESC", PageSize: 2, PageToken: p1.GetNextPageToken()},
+				"a token that is not valid":         {Sql: "SELECT CAST(n AS STRING) FROM ev ORDER BY at", PageSize: 2, PageToken: "not a token"},
+				"a token of another statement":      {Sql: "SELECT CAST(n AS STRING) FROM ev ORDER BY at DESC", PageSize: 2, PageToken: p1.GetNextPageToken()},
 				"a token of the order of the table": {Sql: "SELECT order_id FROM order_facts ORDER BY occurred_at", Tenant: "t1", PageSize: 2, PageToken: p1.GetNextPageToken()},
 			} {
 				if out, _ := queryPage(t, cl, req); out.reason != "INVALID_VALUE" {

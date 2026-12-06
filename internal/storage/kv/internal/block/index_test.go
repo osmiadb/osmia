@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
-	"github.com/osmiadb/osmia/internal/storage/kv/internal/fuzzcheck"
+	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
 )
 
 // child is a separator and a handle of an index block.

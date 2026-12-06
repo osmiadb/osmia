@@ -12,8 +12,8 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
-	"github.com/osmiadb/osmia/internal/storage/kv/internal/fuzzcheck"
 )
 
 // unhex returns the bytes of the hexadecimal parts, which may have spaces.

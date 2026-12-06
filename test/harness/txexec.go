@@ -363,14 +363,19 @@ func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, r
 func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	if tn == "" || !t.HasTenant() {
 		id := uint64(t.ID)
-		return []keyspace.Span{keyspace.TableRowGroupSpan(id), keyspace.IndexEntryGroupSpan(id), keyspace.UniqueEntryGroupSpan(id)}, nil
+		return []keyspace.Span{
+			keyspace.TableRowGroupSpan(id),
+			keyspace.IndexEntryGroupSpan(id),
+			keyspace.UniqueEntryGroupSpan(id),
+			keyspace.RowIdMapGroupSpan(id),
+		}, nil
 	}
 	return tenantSpans(t, tn)
 }
 
 // tenantSpans returns the ranges of the keys of the rows of the tenant tn of
 // t, which has a tenant column, and of their entries: of the indexes, of the
-// unique constraints, and of the keys of the links.
+// unique constraints, of the keys of the links, and of the row ID map.
 func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	scope := keyspace.ForTenant(tn).Scope()
 	rows, err := keyspace.TableRowSpan(uint64(t.ID), scope)
@@ -399,6 +404,11 @@ func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 		}
 		spans = append(spans, s)
 	}
+	rowIDMap, err := keyspace.RowIdMapSpan(uint64(t.ID), scope)
+	if err != nil {
+		return nil, err
+	}
+	spans = append(spans, rowIDMap)
 	return spans, nil
 }
 
@@ -434,6 +444,11 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 			}
 			spans = append(spans, counters)
 		}
+		rowIDCounter, err := keyspace.RowIdCounterSpan(uint64(id), scope)
+		if err != nil {
+			return nil, err
+		}
+		spans = append(spans, rowIDCounter)
 	}
 	return spans, nil
 }

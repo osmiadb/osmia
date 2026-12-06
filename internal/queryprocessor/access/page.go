@@ -286,12 +286,12 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 				if err := acct.Pass(int(entrySize)); err != nil {
 					return err
 				}
-				values, err := t.DecodeRow(key, value)
+				values, rowID, err := t.DecodeRowWithID(key, value)
 				if err != nil {
 					return err
 				}
 				res.LastScannedRow = values
-				mode, err = fn(Row{Values: values, key: bytes.Clone(key)}, int(entrySize))
+				mode, err = fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, int(entrySize))
 				if err != nil {
 					return err
 				}
@@ -336,12 +336,12 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 			if err := acct.Pass(int(entrySize)); err != nil {
 				return err
 			}
-			values, err := t.DecodeRow(rowKey, rowVal)
+			values, rowID, err := t.DecodeRowWithID(rowKey, rowVal)
 			if err != nil {
 				return err
 			}
 			res.LastScannedRow = values
-			mode, err = fn(Row{Values: values, key: rowKey}, len(rowKey)+len(rowVal))
+			mode, err = fn(Row{Values: values, key: rowKey, rowID: rowID}, len(rowKey)+len(rowVal))
 			if err != nil {
 				return err
 			}

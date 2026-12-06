@@ -1,10 +1,12 @@
 package txn
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -21,9 +23,27 @@ type buffer struct {
 	// order holds the keys of writes in order, so that a scan finds the
 	// writes of its range without a walk of every write.
 	order keyOrder
+	// bitmaps holds buffered forward bitmap chunk bit edits per 0x00 chunk key.
+	// Keys in bitmaps are disjoint from keys in writes.
+	bitmaps     map[string]*bitmapEdit
+	bitmapOrder keyOrder
 	// deletes are the deletes of ranges of the transaction, in their
 	// order.
 	deletes []deletion
+}
+
+// bitmapEdit holds uncommitted bit sets and clears (offsets 0..4095) for one
+// 4,096-bit forward bitmap chunk key. set and clear are strictly ascending and
+// disjoint.
+type bitmapEdit struct {
+	set   []uint16
+	clear []uint16
+}
+
+// pendingOverlay is one buffered key in writes or bitmaps, in sorted key order.
+type pendingOverlay struct {
+	key      string
+	isBitmap bool
 }
 
 // write is the last write of a transaction at one key.
@@ -56,7 +76,8 @@ func (b *buffer) del(key []byte, rows Rows) error {
 
 // set makes w the last write at key, when the account counts it.
 func (b *buffer) set(key []byte, w write) error {
-	old, ok := b.writes[string(key)]
+	k := string(key)
+	old, ok := b.writes[k]
 	var err error
 	if ok {
 		err = b.acct.Replace(key, old.value, w.value)
@@ -66,11 +87,126 @@ func (b *buffer) set(key []byte, w write) error {
 	if err != nil {
 		return err
 	}
-	if !ok {
-		b.order.add(string(key))
+	if _, hadBM := b.bitmaps[k]; hadBM {
+		delete(b.bitmaps, k)
+		b.bitmapOrder.remove(k, append([]byte(k), 0))
+		b.acct.UnwriteOfSize(key, bitmap.ChunkBitmapEncodedBytes)
 	}
-	b.writes[string(key)] = w
+	if !ok {
+		b.order.add(k)
+	}
+	b.writes[k] = w
 	return nil
+}
+
+// editBitmap buffers setting (set == true) or clearing (set == false) bit
+// offset in the 4,096-bit forward bitmap chunk at chunkKey.
+func (b *buffer) editBitmap(chunkKey []byte, offset uint16, set bool) error {
+	if len(chunkKey) == 0 {
+		return fmt.Errorf("edit a bitmap chunk: empty key")
+	}
+	if offset >= bitmap.ChunkBits {
+		return fmt.Errorf("edit a bitmap chunk: offset %d is out of range 0..%d", offset, bitmap.ChunkBits-1)
+	}
+	if err := b.acct.Err(); err != nil {
+		return err
+	}
+	k := string(chunkKey)
+	if _, conflict := b.writes[k]; conflict {
+		return fmt.Errorf("edit a bitmap chunk: key %x already has a direct write in the transaction", chunkKey)
+	}
+	e, ok := b.bitmaps[k]
+	if !ok {
+		if err := b.acct.WriteOfSize(chunkKey, bitmap.ChunkBitmapEncodedBytes); err != nil {
+			return err
+		}
+		e = &bitmapEdit{}
+		if b.bitmaps == nil {
+			b.bitmaps = map[string]*bitmapEdit{}
+		}
+		b.bitmaps[k] = e
+		b.bitmapOrder.add(k)
+	}
+	if set {
+		e.clear = removeUint16(e.clear, offset)
+		e.set = insertUint16(e.set, offset)
+	} else {
+		e.set = removeUint16(e.set, offset)
+		e.clear = insertUint16(e.clear, offset)
+	}
+	return nil
+}
+
+func insertUint16(s []uint16, v uint16) []uint16 {
+	i, found := slices.BinarySearch(s, v)
+	if found {
+		return s
+	}
+	return slices.Insert(s, i, v)
+}
+
+func removeUint16(s []uint16, v uint16) []uint16 {
+	i, found := slices.BinarySearch(s, v)
+	if !found {
+		return s
+	}
+	return slices.Delete(s, i, i+1)
+}
+
+// bitmap returns the buffered bitmap edit at key, and false when none exists.
+func (b *buffer) bitmap(key []byte) (*bitmapEdit, bool) {
+	e, ok := b.bitmaps[string(key)]
+	return e, ok
+}
+
+// bitmapKeys returns the buffered bitmap chunk keys from lower up to upper, in order.
+func (b *buffer) bitmapKeys(lower, upper []byte) []string {
+	return b.bitmapOrder.span(string(lower), upper)
+}
+
+// overlayKeys returns the sorted union of keys in b.writes and b.bitmaps in
+// [lower, upper). Since writes and bitmaps are disjoint, each key appears once.
+func (b *buffer) overlayKeys(lower, upper []byte) []pendingOverlay {
+	ws := b.keys(lower, upper)
+	bs := b.bitmapKeys(lower, upper)
+	if len(ws) == 0 && len(bs) == 0 {
+		return nil
+	}
+	out := make([]pendingOverlay, 0, len(ws)+len(bs))
+	for len(ws) > 0 && len(bs) > 0 {
+		if ws[0] < bs[0] {
+			out = append(out, pendingOverlay{key: ws[0]})
+			ws = ws[1:]
+		} else {
+			out = append(out, pendingOverlay{key: bs[0], isBitmap: true})
+			bs = bs[1:]
+		}
+	}
+	for _, k := range ws {
+		out = append(out, pendingOverlay{key: k})
+	}
+	for _, k := range bs {
+		out = append(out, pendingOverlay{key: k, isBitmap: true})
+	}
+	return out
+}
+
+// bitmapEdits returns all buffered bitmap edits sorted by chunk key.
+func (b *buffer) bitmapEdits() []commitrequest.BitmapEdit {
+	keys := b.bitmapKeys(nil, nil)
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]commitrequest.BitmapEdit, len(keys))
+	for i, k := range keys {
+		e := b.bitmaps[k]
+		out[i] = commitrequest.BitmapEdit{
+			Key:   []byte(k),
+			Set:   slices.Clone(e.set),
+			Clear: slices.Clone(e.clear),
+		}
+	}
+	return out
 }
 
 // get returns the last write at key, and false when the transaction did not
@@ -81,7 +217,9 @@ func (b *buffer) get(key []byte) (write, bool) {
 }
 
 // empty reports whether the transaction wrote nothing.
-func (b *buffer) empty() bool { return len(b.writes) == 0 && len(b.deletes) == 0 }
+func (b *buffer) empty() bool {
+	return len(b.writes) == 0 && len(b.deletes) == 0 && len(b.bitmaps) == 0
+}
 
 // keys returns the keys from lower up to upper that the transaction wrote,
 // in order. A nil upper is after every key. The caller owns the slice: later

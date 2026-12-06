@@ -21,7 +21,7 @@ func TestTheSpansOfATableBeginWithTheTagOfTheirKindAndTheTableID(t *testing.T) {
 	if got, found := keys.KindOf(row); !found || got != keys.TableRow {
 		t.Errorf("the key of a row %x is a key of the kind %q, want %q", row, got.Name(), keys.TableRow.Name())
 	}
-	for i, kind := range []keys.Kind{keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement} {
+	for i, kind := range []keys.Kind{keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.RowIdMap, keys.AutoIncrement, keys.RowIdCounter} {
 		s := TableSpans(9)[i]
 		if got, id, ok := keyspace.GroupID(s.Start); !ok || got != kind || id != 9 {
 			t.Errorf("the span %d of the table 9 starts at %x, of the kind %q and the ID %d, want %q and 9", i, s.Start, got.Name(), id, kind.Name())
@@ -36,7 +36,7 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 		// One key of each kind of the spans of a table, in their order. The
 		// bytes after the start of the keys of an index, a constraint, or a
 		// column stand for the values of an entry.
-		var tableKeys [4][][]byte
+		var tableKeys [6][][]byte
 		for _, pk := range [][]types.Value{
 			{types.StringValue(""), types.BoolValue(false), types.Int64Value(math.MinInt64)},
 			{types.StringValue("\x00"), types.BoolValue(true), types.Int64Value(0)},
@@ -57,18 +57,28 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 			if err != nil {
 				t.Fatalf("UniqueEntryPrefix: %v", err)
 			}
+			rowIDMap, err := keyspace.RowIdMapKey(uint64(b), keyspace.NoTenant(), sub)
+			if err != nil {
+				t.Fatalf("RowIdMapKey: %v", err)
+			}
 			counter, err := keyspace.AutoIncrementKey(uint64(b), sub, keyspace.NoTenant())
 			if err != nil {
 				t.Fatalf("AutoIncrementKey: %v", err)
 			}
 			tableKeys[1] = append(tableKeys[1], append(index, 'v', 0, 1))
 			tableKeys[2] = append(tableKeys[2], append(unique, 'v', 0, 1))
-			tableKeys[3] = append(tableKeys[3], counter)
+			tableKeys[3] = append(tableKeys[3], rowIDMap)
+			tableKeys[4] = append(tableKeys[4], counter)
 		}
+		rowIDCounter, err := keyspace.RowIdCounterKey(uint64(b), keyspace.NoTenant())
+		if err != nil {
+			t.Fatalf("RowIdCounterKey: %v", err)
+		}
+		tableKeys[5] = append(tableKeys[5], rowIDCounter)
 		for _, a := range tables {
 			spans := TableSpans(a)
-			if len(spans) != 4 {
-				t.Fatalf("TableSpans(%d) has %d spans, want 4", a, len(spans))
+			if len(spans) != 6 {
+				t.Fatalf("TableSpans(%d) has %d spans, want 6", a, len(spans))
 			}
 			if got := RowSpan(a); !bytes.Equal(got.Start, spans[0].Start) || !bytes.Equal(got.End, spans[0].End) {
 				t.Errorf("RowSpan(%d) = [%x, %x), and the span of the rows of TableSpans is [%x, %x)", a, got.Start, got.End, spans[0].Start, spans[0].End)
@@ -104,8 +114,8 @@ func TestPurgeTenantBuildsTheSpansOfItsTenantInEachTableWithATenantColumn(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spans) != 3 {
-		t.Fatalf("PURGE TENANT built %d spans, want 3: the idempotency keys, and the rows of the two tables with a tenant column", len(spans))
+	if len(spans) != 7 {
+		t.Fatalf("PURGE TENANT built %d spans, want 7: the idempotency keys, plus table_row, row_id_map, and row_id_counter for each of the two tenanted tables", len(spans))
 	}
 	idempotency, err := keyspace.IdempotencyKeySpan(keyspace.ForTenant("7").Scope())
 	if err != nil {
@@ -169,12 +179,24 @@ func TestTheDeletesOfATenantHoldTheEntriesOfItsRows(t *testing.T) {
 		}
 	}
 	counters := map[string][]byte{}
+	rowIDCounters := map[string][]byte{}
+	rowIDMaps := map[string][]byte{}
 	for _, tn := range []string{"t1", "t2"} {
 		key, err := keyspace.AutoIncrementKey(9, 1, keyspace.ForTenant(tn))
 		if err != nil {
 			t.Fatal(err)
 		}
 		counters[tn] = key
+		rc, err := keyspace.RowIdCounterKey(9, keyspace.ForTenant(tn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowIDCounters[tn] = rc
+		rm, err := keyspace.RowIdMapKey(9, keyspace.ForTenant(tn), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowIDMaps[tn] = rm
 	}
 	if err := TruncateTenant(m, tbl, tenantID(t, "t1")); err != nil {
 		t.Fatal(err)
@@ -210,6 +232,18 @@ func TestTheDeletesOfATenantHoldTheEntriesOfItsRows(t *testing.T) {
 		}
 		if got, want := holds(counters["t1"]), name == "PURGE TENANT"; got != want {
 			t.Errorf("the ranges of %s hold the counter of the tenant: %v, want %v", name, got, want)
+		}
+		if holds(rowIDCounters["t2"]) {
+			t.Errorf("the ranges of %s hold the row_id_counter of another tenant", name)
+		}
+		if got, want := holds(rowIDCounters["t1"]), name == "PURGE TENANT"; got != want {
+			t.Errorf("the ranges of %s hold the row_id_counter of the tenant: %v, want %v", name, got, want)
+		}
+		if holds(rowIDMaps["t2"]) {
+			t.Errorf("the ranges of %s hold the row_id_map of another tenant", name)
+		}
+		if !holds(rowIDMaps["t1"]) {
+			t.Errorf("the ranges of %s do not hold the row_id_map of the tenant", name)
 		}
 	}
 }

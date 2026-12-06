@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -45,6 +46,11 @@ func (b *buffer) delRanges(d deletion) {
 			delete(b.writes, k)
 		}
 		b.order.remove(string(r.Lower), r.Upper)
+		for _, k := range b.bitmapKeys(r.Lower, r.Upper) {
+			b.acct.UnwriteOfSize([]byte(k), bitmap.ChunkBitmapEncodedBytes)
+			delete(b.bitmaps, k)
+		}
+		b.bitmapOrder.remove(string(r.Lower), r.Upper)
 	}
 	b.deletes = append(b.deletes, d)
 }
@@ -179,9 +185,12 @@ func (t *Tx) DeleteRanges(r Ranges) error {
 	return nil
 }
 
-// Wrote reports whether tx wrote key: a Put or a Delete of key that no later
-// DeleteRange removed.
+// Wrote reports whether tx wrote key: a Put, a Delete, or a bitmap edit of key
+// that no later DeleteRange removed.
 func (t *Tx) Wrote(key []byte) bool {
-	_, ok := t.writes.get(key)
+	if _, ok := t.writes.get(key); ok {
+		return true
+	}
+	_, ok := t.writes.bitmap(key)
 	return ok
 }

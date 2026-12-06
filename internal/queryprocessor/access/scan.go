@@ -450,11 +450,11 @@ func Scan(tx Txn, acct *account.Statement, t Table, r Range, src txn.Source, fn 
 		return scanEntries(tx, acct, t, r, src, fn)
 	}
 	return scanKeys(tx, acct, t, r, src, func(key, value []byte) (bool, error) {
-		values, err := t.DecodeRow(key, value)
+		values, rowID, err := t.DecodeRowWithID(key, value)
 		if err != nil {
 			return false, err
 		}
-		return fn(Row{Values: values, key: bytes.Clone(key)}, len(key)+len(value))
+		return fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, len(key)+len(value))
 	})
 }
 
@@ -497,11 +497,11 @@ func ScanReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src t
 		return scanEntriesReverse(tx, acct, t, r, src, fn)
 	}
 	return scanKeysReverse(tx, acct, t, r, src, func(key, value []byte) (bool, error) {
-		values, err := t.DecodeRow(key, value)
+		values, rowID, err := t.DecodeRowWithID(key, value)
 		if err != nil {
 			return false, err
 		}
-		return fn(Row{Values: values, key: bytes.Clone(key)}, len(key)+len(value))
+		return fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, len(key)+len(value))
 	})
 }
 

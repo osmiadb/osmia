@@ -120,6 +120,11 @@ func tenantExtra(look catalog.Scan, acct *account.Statement, t *catalog.Table, k
 		}
 		spans = append(spans, counters)
 	}
+	rowIDCounter, err := keyspace.RowIdCounterSpan(uint64(t.ID), kt.Scope())
+	if err != nil {
+		return 0, err
+	}
+	spans = append(spans, rowIDCounter)
 	var bytes uint64
 	for _, span := range spans {
 		err := look(span.Start, span.End, func(key, value []byte) error {

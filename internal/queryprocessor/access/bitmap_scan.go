@@ -1,0 +1,912 @@
+package access
+
+import (
+	"bytes"
+	"cmp"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// BitmapOrderCol specifies one scalar/REF single-column bitmap index used to
+// order candidate row IDs via its reverse (0x01) row_id -> value entries.
+type BitmapOrderCol struct {
+	IndexID    uint32
+	Desc       bool
+	NullsFirst bool
+	Source     txn.Source
+}
+
+// BitmapScanOptions configures ScanBitmap.
+type BitmapScanOptions struct {
+	// Where is the 3-valued bitmap predicate producing candidate row IDs.
+	Where *BitmapExpr
+	// OrderBy optionally orders candidate row IDs using 0x01 reverse entries
+	// before fetching table_rows.
+	OrderBy []BitmapOrderCol
+	// RowSource attributes row_id_map and table_row point reads for OCC.
+	RowSource txn.Source
+}
+
+// compareEncodedBitmapValues orders two ascending encoded_val slices (0x01 for
+// NULL, or 0x00 || order_preserving_bytes for non-NULL) according to desc and
+// nullsFirst.
+func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
+	aNull := len(a) == 1 && a[0] == 0x01
+	bNull := len(b) == 1 && b[0] == 0x01
+	if aNull || bNull {
+		if aNull && bNull {
+			return 0
+		}
+		if aNull {
+			if nullsFirst {
+				return -1
+			}
+			return 1
+		}
+		if nullsFirst {
+			return 1
+		}
+		return -1
+	}
+	c := bytes.Compare(a, b)
+	if desc {
+		return -c
+	}
+	return c
+}
+
+// ScanBitmap evaluates opts.Where via EvalBitmap, optionally sorts the
+// candidate row IDs using 0x01 reverse entries on opts.OrderBy before fetching
+// table_rows, and maps row_id -> pk -> table_row via row_id_map.
+func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
+	if opts.Where == nil {
+		return fmt.Errorf("bitmap scan on table %d: Where expression is nil", t.Def.ID)
+	}
+	if t.EveryTenant() {
+		return fmt.Errorf("bitmap scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
+	}
+	kt, err := keyTenant(t.Def, t.Tenant)
+	if err != nil {
+		return err
+	}
+	tableID := uint64(t.Def.ID)
+	rowPrefix, err := keyspace.TableRowPrefix(tableID, kt)
+	if err != nil {
+		return err
+	}
+
+	evalRes, err := EvalBitmap(tx, acct, t, opts.Where)
+	if err != nil {
+		return err
+	}
+	defer evalRes.Release()
+	if evalRes.Rows.IsEmpty() {
+		return nil
+	}
+
+	fetchAndEmit := func(rowID uint64) (bool, error) {
+		mapKey, err := keyspace.RowIdMapKey(tableID, kt, rowID)
+		if err != nil {
+			return false, err
+		}
+		pkBytes, found, err := tx.Get(opts.RowSource, mapKey)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, fmt.Errorf("bitmap scan on table %d: row ID %d missing from row_id_map", t.Def.ID, rowID)
+		}
+		rowKey := make([]byte, len(rowPrefix)+len(pkBytes))
+		copy(rowKey, rowPrefix)
+		copy(rowKey[len(rowPrefix):], pkBytes)
+
+		rowVal, found, err := tx.Get(opts.RowSource, rowKey)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, fmt.Errorf("bitmap scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, rowID, rowKey)
+		}
+		size := len(rowKey) + len(rowVal)
+		if err := acct.Pass(size); err != nil {
+			return false, err
+		}
+		values, rid, err := t.DecodeRowWithID(rowKey, rowVal)
+		if err != nil {
+			return false, err
+		}
+		return fn(Row{Values: values, key: rowKey, rowID: rid}, size)
+	}
+
+	if len(opts.OrderBy) == 0 {
+		var loopErr error
+		evalRes.Rows.ForEach(func(rowID uint64) bool {
+			more, err := fetchAndEmit(rowID)
+			if err != nil {
+				loopErr = err
+				return false
+			}
+			return more
+		})
+		return loopErr
+	}
+
+	// Validate ORDER BY index specs.
+	for _, oc := range opts.OrderBy {
+		spec, err := bitmapIndexByID(t.Def, oc.IndexID)
+		if err != nil {
+			return err
+		}
+		if spec.isArray {
+			return fmt.Errorf("bitmap ORDER BY on table %d: index %s is an Array column", t.Def.ID, spec.what)
+		}
+	}
+
+	// Read 0x01 reverse entries for every candidate row ID and sort before
+	// fetching table_rows.
+	sortScope := acct.Scope()
+	defer sortScope.Release()
+
+	type sortCandidate struct {
+		rowID uint64
+		keys  [][]byte
+	}
+	candidates := make([]sortCandidate, 0, evalRes.Rows.Cardinality())
+	var gatherErr error
+	evalRes.Rows.ForEach(func(rowID uint64) bool {
+		keys := make([][]byte, len(opts.OrderBy))
+		rowMem := 8
+		for i, oc := range opts.OrderBy {
+			revKey, err := keyspace.BitmapReverseKey(tableID, uint64(oc.IndexID), kt, rowID)
+			if err != nil {
+				gatherErr = err
+				return false
+			}
+			val, found, err := tx.Get(oc.Source, revKey)
+			if err != nil {
+				gatherErr = err
+				return false
+			}
+			if !found {
+				gatherErr = fmt.Errorf("bitmap ORDER BY on table %d: row ID %d missing 0x01 entry in index %d", t.Def.ID, rowID, oc.IndexID)
+				return false
+			}
+			if err := acct.Pass(len(revKey) + len(val)); err != nil {
+				gatherErr = err
+				return false
+			}
+			keys[i] = bytes.Clone(val)
+			rowMem += len(val)
+		}
+		if err := sortScope.Hold(rowMem); err != nil {
+			gatherErr = err
+			return false
+		}
+		candidates = append(candidates, sortCandidate{rowID: rowID, keys: keys})
+		return true
+	})
+	if gatherErr != nil {
+		return gatherErr
+	}
+	// Release the candidate bitmap before sorting and fetching base rows.
+	evalRes.Release()
+
+	slices.SortFunc(candidates, func(a, b sortCandidate) int {
+		for i, oc := range opts.OrderBy {
+			if c := compareEncodedBitmapValues(a.keys[i], b.keys[i], oc.Desc, oc.NullsFirst); c != 0 {
+				return c
+			}
+		}
+		return cmp.Compare(a.rowID, b.rowID)
+	})
+
+	for _, c := range candidates {
+		more, err := fetchAndEmit(c.rowID)
+		if err != nil {
+			return err
+		}
+		if !more {
+			return nil
+		}
+	}
+	return nil
+}
+
+// BitmapPageBoundary describes the resume position for key-order
+// ScanBitmapPage on ORDER BY <col>, <pk...>.
+type BitmapPageBoundary struct {
+	// OrderValue is the boundary value of <col> (may be NULL).
+	OrderValue types.Value
+	// PKValues holds the boundary primary key values in primary key order.
+	// Ignored when SkipOrderValue is true.
+	PKValues []types.Value
+	// Inclusive includes the exact (OrderValue, PKValues) row when true.
+	Inclusive bool
+	// SkipOrderValue skips the entire OrderValue group (used to resume past a
+	// value group whose rows were all excluded by WHERE before a scan cutoff).
+	SkipOrderValue bool
+}
+
+// BitmapPageOptions configures ScanBitmapPage.
+type BitmapPageOptions struct {
+	// OrderIndexID is the single-column scalar/REF bitmap index ID for <col>.
+	OrderIndexID uint32
+	// Desc is true for ORDER BY <col> DESC.
+	Desc bool
+	// NullsFirst is true for ORDER BY <col> ... NULLS FIRST.
+	NullsFirst bool
+	// PKDesc is true when the completed <pk...> tie-break is descending.
+	PKDesc bool
+	// Reverse walks in the opposite of the query's ORDER BY direction
+	// (servicing prev_page_token).
+	Reverse bool
+	// Boundary narrows the walk to entries past (or at, when Inclusive) the
+	// boundary. Nil starts from the beginning (or end, when Reverse).
+	Boundary *BitmapPageBoundary
+	// Where optionally filters rows by a 3-valued bitmap predicate.
+	Where *BitmapExpr
+	// OrderSource attributes 0x00 range reads on OrderIndexID for OCC.
+	OrderSource txn.Source
+	// RowSource attributes row_id_map and table_row reads for OCC.
+	RowSource txn.Source
+	// ScanLimit overrides PageScanMaxBytes when positive (for unit tests).
+	ScanLimit int64
+}
+
+// BitmapPageResult reports the outcome of ScanBitmapPage.
+type BitmapPageResult struct {
+	// HasMore is true when 1-entry lookahead found another matching entry or
+	// the scan-byte cutoff stopped before exhausting the index.
+	HasMore bool
+	// CutOff is true when ScanLimit stopped the scan.
+	CutOff bool
+	// LastScannedRow holds the decoded row values of the last matching row
+	// processed before a cutoff (nil if cutoff happened after non-matching
+	// index chunks alone).
+	LastScannedRow []types.Value
+	// LastScannedOrderValue holds the <col> value of the last processed value
+	// group before a cutoff (valid when HasLastOrderValue is true).
+	LastScannedOrderValue types.Value
+	HasLastOrderValue     bool
+	// ScannedBytes is the total bytes counted toward ScanLimit (WHERE bitmap
+	// bytes + walked <col> 0x00 and row_id_map bytes + fetched table_row bytes).
+	ScannedBytes int64
+}
+
+type bitmapPagePhase struct {
+	span    keyspace.Span
+	reverse bool
+	isNull  bool
+}
+
+// ScanBitmapPage performs key-ordered pagination over a single-column scalar or
+// REF bitmap index (<col>, <pk...>). It walks <col>'s 0x00 chunks in ORDER BY
+// direction starting from opts.Boundary, intersects each value's row IDs with
+// opts.Where (when non-nil), breaks <col> ties by PK via row_id_map, stops
+// cleanly when accumulated scanned bytes would exceed PageScanMaxBytes (64 MiB,
+// processing at least one entry first), supports 1-entry PageLookahead without
+// fetching table_row, and records page-scoped OCC read spans.
+func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPageOptions, fn func(row Row, size int) (PageAction, error)) (BitmapPageResult, error) {
+	if t.EveryTenant() {
+		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
+	}
+	spec, err := bitmapIndexByID(t.Def, opts.OrderIndexID)
+	if err != nil {
+		return BitmapPageResult{}, err
+	}
+	if spec.isArray {
+		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: index %s is an Array column", t.Def.ID, spec.what)
+	}
+	valKind, ok := keyKinds[spec.colType.ValueType().Kind()]
+	if !ok {
+		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: unsupported column type %s", t.Def.ID, spec.colType)
+	}
+	kt, err := keyTenant(t.Def, t.Tenant)
+	if err != nil {
+		return BitmapPageResult{}, err
+	}
+	tableID := uint64(t.Def.ID)
+	rowPrefix, err := keyspace.TableRowPrefix(tableID, kt)
+	if err != nil {
+		return BitmapPageResult{}, err
+	}
+
+	scanLimit := opts.ScanLimit
+	if scanLimit <= 0 {
+		scanLimit = PageScanMaxBytes
+	}
+
+	effDesc := opts.Desc
+	effNullsFirst := opts.NullsFirst
+	effPKDesc := opts.PKDesc
+	if opts.Reverse {
+		effDesc = !effDesc
+		effNullsFirst = !effNullsFirst
+		effPKDesc = !effPKDesc
+	}
+
+	// Build phase spans and boundary filter.
+	phases, boundaryEncVal, boundaryPK, err := buildBitmapPagePhases(t, tableID, spec, kt, effDesc, effNullsFirst, opts.Boundary)
+	if err != nil {
+		return BitmapPageResult{}, err
+	}
+
+	var res BitmapPageResult
+	var whereBM *bitmap.RoaringBitmap
+	if opts.Where != nil {
+		whereRes, err := EvalBitmap(tx, acct, t, opts.Where)
+		if err != nil {
+			return BitmapPageResult{}, err
+		}
+		defer whereRes.Release()
+		res.ScannedBytes += whereRes.ScannedBytes
+		if whereRes.Rows.IsEmpty() {
+			return res, nil
+		}
+		whereBM = whereRes.Rows
+	}
+
+	pkPassesBoundary := func(pkBytes []byte) bool {
+		if opts.Boundary == nil || opts.Boundary.SkipOrderValue {
+			return true
+		}
+		c := bytes.Compare(pkBytes, boundaryPK)
+		if effPKDesc {
+			c = -c
+		}
+		if opts.Boundary.Inclusive {
+			return c >= 0
+		}
+		return c > 0
+	}
+
+	isBoundaryVal := func(encVal []byte) bool {
+		return boundaryEncVal != nil && bytes.Equal(encVal, boundaryEncVal)
+	}
+
+	// Helper to decode a 0x00 chunk key into (encodedVal, orderVal, chunkID).
+	fwdPrefix, err := keyspace.IndexEntryPrefix(tableID, spec.id, kt)
+	if err != nil {
+		return BitmapPageResult{}, err
+	}
+	fwdPrefixLen := len(fwdPrefix) + 1 // +1 for bitmapForwardMark (0x00)
+
+	parseChunkKey := func(key []byte) (encVal []byte, orderVal types.Value, chunkID uint64, err error) {
+		_, _, _, bv, cid, err := keyspace.DecodeBitmapForwardKey(key, t.Def.HasTenant(), valKind)
+		if err != nil {
+			return nil, types.Value{}, 0, err
+		}
+		if bv.IsNull() {
+			return bitmapNullEncoded, types.Null(), cid, nil
+		}
+		v, err := keyValueOf(spec.colType, bv.Value())
+		if err != nil {
+			return nil, types.Value{}, 0, err
+		}
+		// Compute exact encoded value slice directly from key without re-encoding.
+		rest := key[fwdPrefixLen:]
+		_, afterVal, err := keyspace.DecodeBitmapValue(rest, valKind)
+		if err != nil {
+			return nil, types.Value{}, 0, err
+		}
+		enc := rest[:len(rest)-len(afterVal)]
+		return bytes.Clone(enc), v, cid, nil
+	}
+
+	type groupChunk struct {
+		chunkID uint64
+		data    []byte
+	}
+	type valueGroup struct {
+		encVal     []byte
+		orderVal   types.Value
+		chunks     []groupChunk
+		groupBytes int64
+		scope      *account.Statement
+	}
+	type tieEntry struct {
+		rowID    uint64
+		mapKey   []byte
+		pkBytes  []byte
+		mapBytes int64
+	}
+
+	mode := PageContinue
+	processedUnits := 0
+
+	for _, phase := range phases {
+		var (
+			stopped        bool
+			curGroup       *valueGroup
+			occUpper       []byte // forward stop bound (exclusive)
+			occLower       []byte // reverse stop bound (inclusive)
+			lastTouchedKey []byte
+		)
+
+		markGroupOCC := func(encVal []byte) error {
+			gSpan, err := keyspace.BitmapForwardValueEncodedSpan(tableID, spec.id, kt, encVal)
+			if err != nil {
+				return err
+			}
+			if !phase.reverse {
+				if occUpper == nil || bytes.Compare(gSpan.End, occUpper) > 0 {
+					occUpper = gSpan.End
+				}
+			} else {
+				if occLower == nil || bytes.Compare(gSpan.Start, occLower) < 0 {
+					occLower = gSpan.Start
+				}
+			}
+			return nil
+		}
+
+		// lookaheadChunk checks whether a single 0x00 chunk contains at least
+		// one matching entry (respecting whereBM and boundary PK filter)
+		// without fetching table_row.
+		lookaheadChunk := func(key, val []byte, encVal []byte, chunkID uint64) (bool, error) {
+			ch, err := bitmap.DecodeChunk(val)
+			if err != nil {
+				return false, err
+			}
+			needPKCheck := isBoundaryVal(encVal)
+			var foundMatch bool
+			var checkErr error
+			ch.ForEach(func(off uint16) bool {
+				rid := keyspace.BitmapRowID(chunkID, off)
+				if whereBM != nil && !whereBM.Contains(rid) {
+					return true
+				}
+				if needPKCheck {
+					mapKey, err := keyspace.RowIdMapKey(tableID, kt, rid)
+					if err != nil {
+						checkErr = err
+						return false
+					}
+					pkBytes, ok, err := tx.Lookup(mapKey)
+					if err != nil {
+						checkErr = err
+						return false
+					}
+					if !ok {
+						checkErr = fmt.Errorf("bitmap page scan on table %d: row ID %d missing from row_id_map", t.Def.ID, rid)
+						return false
+					}
+					if err := tx.RecordReadKey(opts.RowSource, mapKey); err != nil {
+						checkErr = err
+						return false
+					}
+					if !pkPassesBoundary(pkBytes) {
+						return true
+					}
+				}
+				foundMatch = true
+				return false
+			})
+			if checkErr != nil {
+				return false, checkErr
+			}
+			if foundMatch {
+				res.HasMore = true
+				lastTouchedKey = bytes.Clone(key)
+				stopped = true
+				return true, nil
+			}
+			return false, nil
+		}
+
+		processGroup := func(g *valueGroup) error {
+			defer g.scope.Release()
+			if processedUnits > 0 && res.ScannedBytes+g.groupBytes > scanLimit {
+				res.HasMore = true
+				res.CutOff = true
+				stopped = true
+				return errPageStop
+			}
+
+			groupScope := acct.Scope()
+			defer groupScope.Release()
+
+			var matchingIDs []uint64
+			for _, gc := range g.chunks {
+				ch, err := bitmap.DecodeChunk(gc.data)
+				if err != nil {
+					return err
+				}
+				ch.ForEach(func(off uint16) bool {
+					rid := keyspace.BitmapRowID(gc.chunkID, off)
+					if whereBM == nil || whereBM.Contains(rid) {
+						matchingIDs = append(matchingIDs, rid)
+					}
+					return true
+				})
+			}
+
+			if len(matchingIDs) == 0 {
+				if err := markGroupOCC(g.encVal); err != nil {
+					return err
+				}
+				res.ScannedBytes += g.groupBytes
+				processedUnits++
+				res.LastScannedOrderValue = g.orderVal
+				res.HasLastOrderValue = true
+				return acct.Pass(int(g.groupBytes))
+			}
+
+			needPKFilter := isBoundaryVal(g.encVal)
+			ties := make([]tieEntry, 0, len(matchingIDs))
+			var skippedMapBytes int64
+			for _, rid := range matchingIDs {
+				mapKey, err := keyspace.RowIdMapKey(tableID, kt, rid)
+				if err != nil {
+					return err
+				}
+				pkBytes, found, err := tx.Lookup(mapKey)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return fmt.Errorf("bitmap page scan on table %d: row ID %d missing from row_id_map", t.Def.ID, rid)
+				}
+				mapBytes := int64(len(mapKey) + len(pkBytes))
+				if needPKFilter && !pkPassesBoundary(pkBytes) {
+					if err := tx.RecordReadKey(opts.RowSource, mapKey); err != nil {
+						return err
+					}
+					skippedMapBytes += mapBytes
+					continue
+				}
+				if err := groupScope.Hold(8 + len(mapKey) + len(pkBytes)); err != nil {
+					return err
+				}
+				ties = append(ties, tieEntry{
+					rowID:    rid,
+					mapKey:   mapKey,
+					pkBytes:  bytes.Clone(pkBytes),
+					mapBytes: mapBytes,
+				})
+			}
+
+			if len(ties) == 0 {
+				if err := markGroupOCC(g.encVal); err != nil {
+					return err
+				}
+				total := g.groupBytes + skippedMapBytes
+				res.ScannedBytes += total
+				processedUnits++
+				res.LastScannedOrderValue = g.orderVal
+				res.HasLastOrderValue = true
+				return acct.Pass(int(total))
+			}
+
+			slices.SortFunc(ties, func(a, b tieEntry) int {
+				c := bytes.Compare(a.pkBytes, b.pkBytes)
+				if effPKDesc {
+					return -c
+				}
+				return c
+			})
+
+			for ti, tie := range ties {
+				if mode == PageLookahead {
+					if err := markGroupOCC(g.encVal); err != nil {
+						return err
+					}
+					if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
+						return err
+					}
+					res.HasMore = true
+					stopped = true
+					return errPageStop
+				}
+
+				rowKey := make([]byte, len(rowPrefix)+len(tie.pkBytes))
+				copy(rowKey, rowPrefix)
+				copy(rowKey[len(rowPrefix):], tie.pkBytes)
+
+				rowVal, found, err := tx.Lookup(rowKey)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return fmt.Errorf("bitmap page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
+				}
+
+				entryBytes := tie.mapBytes + int64(len(rowKey)+len(rowVal))
+				if ti == 0 {
+					entryBytes += g.groupBytes + skippedMapBytes
+				}
+				if processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
+					if ti > 0 {
+						if err := markGroupOCC(g.encVal); err != nil {
+							return err
+						}
+					}
+					res.HasMore = true
+					res.CutOff = true
+					stopped = true
+					return errPageStop
+				}
+
+				if err := markGroupOCC(g.encVal); err != nil {
+					return err
+				}
+				if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
+					return err
+				}
+				if err := tx.RecordReadKey(opts.RowSource, rowKey); err != nil {
+					return err
+				}
+				processedUnits++
+				res.ScannedBytes += entryBytes
+				if err := acct.Pass(int(entryBytes)); err != nil {
+					return err
+				}
+				values, rid, err := t.DecodeRowWithID(rowKey, rowVal)
+				if err != nil {
+					return err
+				}
+				res.LastScannedRow = values
+				res.LastScannedOrderValue = g.orderVal
+				res.HasLastOrderValue = true
+
+				mode, err = fn(Row{Values: values, key: rowKey, rowID: rid}, len(rowKey)+len(rowVal))
+				if err != nil {
+					return err
+				}
+				if mode == PageStop {
+					stopped = true
+					return errPageStop
+				}
+			}
+			return nil
+		}
+
+		visit := func(key, val []byte) error {
+			encVal, orderVal, chunkID, err := parseChunkKey(key)
+			if err != nil {
+				return err
+			}
+			if mode == PageLookahead {
+				matched, err := lookaheadChunk(key, val, encVal, chunkID)
+				if err != nil {
+					return err
+				}
+				if matched {
+					return errPageStop
+				}
+				return nil
+			}
+			if curGroup != nil && !bytes.Equal(curGroup.encVal, encVal) {
+				g := curGroup
+				curGroup = nil
+				if err := processGroup(g); err != nil {
+					return err
+				}
+				if mode == PageLookahead {
+					matched, err := lookaheadChunk(key, val, encVal, chunkID)
+					if err != nil {
+						return err
+					}
+					if matched {
+						return errPageStop
+					}
+					return nil
+				}
+			}
+			if curGroup == nil {
+				curGroup = &valueGroup{encVal: encVal, orderVal: orderVal, scope: acct.Scope()}
+			}
+			if err := curGroup.scope.Hold(len(val)); err != nil {
+				return err
+			}
+			curGroup.chunks = append(curGroup.chunks, groupChunk{
+				chunkID: chunkID,
+				data:    bytes.Clone(val),
+			})
+			curGroup.groupBytes += int64(len(key) + len(val))
+			return nil
+		}
+
+		var scanErr error
+		if phase.reverse {
+			scanErr = tx.LookupRangeReverse(phase.span.Start, phase.span.End, visit)
+		} else {
+			scanErr = tx.LookupRange(phase.span.Start, phase.span.End, visit)
+		}
+		if scanErr != nil && !errors.Is(scanErr, errPageStop) {
+			if curGroup != nil {
+				curGroup.scope.Release()
+				curGroup = nil
+			}
+			return BitmapPageResult{}, scanErr
+		}
+		if !stopped && curGroup != nil {
+			g := curGroup
+			curGroup = nil
+			if err := processGroup(g); err != nil && !errors.Is(err, errPageStop) {
+				return BitmapPageResult{}, err
+			}
+		} else if curGroup != nil {
+			curGroup.scope.Release()
+			curGroup = nil
+		}
+
+		if !stopped {
+			if err := tx.RecordReadRange(opts.OrderSource, phase.span.Start, phase.span.End); err != nil {
+				return BitmapPageResult{}, err
+			}
+			continue
+		}
+
+		// Record the exact page-scoped OCC span touched in this phase.
+		if !phase.reverse {
+			end := occUpper
+			if lastTouchedKey != nil {
+				after := keyAfter(lastTouchedKey)
+				if end == nil || bytes.Compare(after, end) > 0 {
+					end = after
+				}
+			}
+			if end != nil {
+				if phase.span.End != nil && bytes.Compare(end, phase.span.End) > 0 {
+					end = phase.span.End
+				}
+				if bytes.Compare(phase.span.Start, end) < 0 {
+					if err := tx.RecordReadRange(opts.OrderSource, phase.span.Start, end); err != nil {
+						return BitmapPageResult{}, err
+					}
+				}
+			}
+		} else {
+			start := occLower
+			if lastTouchedKey != nil {
+				if start == nil || bytes.Compare(lastTouchedKey, start) < 0 {
+					start = lastTouchedKey
+				}
+			}
+			if start != nil {
+				if bytes.Compare(start, phase.span.Start) < 0 {
+					start = phase.span.Start
+				}
+				if bytes.Compare(start, phase.span.End) < 0 {
+					if err := tx.RecordReadRange(opts.OrderSource, start, phase.span.End); err != nil {
+						return BitmapPageResult{}, err
+					}
+				}
+			}
+		}
+		break
+	}
+
+	return res, nil
+}
+
+func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt keyspace.Tenant, effDesc, effNullsFirst bool, b *BitmapPageBoundary) (phases []bitmapPagePhase, boundaryEncVal, boundaryPK []byte, err error) {
+	nonNullSpan, err := keyspace.BitmapForwardRangeSpan(tableID, spec.id, kt, nil, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	nullSpan, err := keyspace.BitmapForwardValueSpan(tableID, spec.id, kt, keyspace.BitmapNull())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	includeNull := true
+	includeNonNull := true
+
+	if b != nil {
+		if !b.SkipOrderValue {
+			if len(b.PKValues) != len(t.Def.PrimaryKey.Columns) {
+				return nil, nil, nil, invalidPageBoundary()
+			}
+			for i, id := range t.Def.PrimaryKey.Columns {
+				pos, found := t.Def.ColumnIndex(id)
+				if !found || b.PKValues[i].IsNull() || !keyHolds(t.Def.Columns[pos].Type, b.PKValues[i]) {
+					return nil, nil, nil, invalidPageBoundary()
+				}
+			}
+			rk, err := rowKey(t.Def, kt, b.PKValues)
+			if err != nil {
+				return nil, nil, nil, invalidPageBoundary()
+			}
+			_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(rk, t.Def.HasTenant())
+			if err != nil {
+				return nil, nil, nil, invalidPageBoundary()
+			}
+			boundaryPK = pkBytes
+		}
+
+		if b.OrderValue.IsNull() {
+			if !effNullsFirst {
+				includeNonNull = false
+			}
+			if b.SkipOrderValue {
+				includeNull = false
+			} else {
+				boundaryEncVal = bitmapNullEncoded
+			}
+		} else {
+			if effNullsFirst {
+				includeNull = false
+			}
+			if keyHolds(spec.colType, b.OrderValue) {
+				kv, err := keyValue(spec.colType, b.OrderValue)
+				if err != nil {
+					return nil, nil, nil, invalidPageBoundary()
+				}
+				encVal, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+				if err != nil {
+					return nil, nil, nil, invalidPageBoundary()
+				}
+				bSpan, err := keyspace.BitmapForwardValueEncodedSpan(tableID, spec.id, kt, encVal)
+				if err != nil {
+					return nil, nil, nil, invalidPageBoundary()
+				}
+				if !effDesc {
+					if b.SkipOrderValue {
+						nonNullSpan.Start = bSpan.End
+					} else {
+						nonNullSpan.Start = bSpan.Start
+						boundaryEncVal = encVal
+					}
+				} else {
+					if b.SkipOrderValue {
+						nonNullSpan.End = bSpan.Start
+					} else {
+						nonNullSpan.End = bSpan.End
+						boundaryEncVal = encVal
+					}
+				}
+			} else {
+				// Out-of-range DECIMAL boundary: clip to closest representable bound.
+				kb, ok, past := keyBound(spec.colType, Bound{Value: b.OrderValue, Inclusive: b.Inclusive}, effDesc)
+				if past {
+					includeNonNull = false
+				} else if ok {
+					kv, err := keyValue(spec.colType, kb.Value)
+					if err != nil {
+						return nil, nil, nil, invalidPageBoundary()
+					}
+					bSpan, err := keyspace.BitmapForwardValueSpan(tableID, spec.id, kt, keyspace.BitmapOf(kv))
+					if err != nil {
+						return nil, nil, nil, invalidPageBoundary()
+					}
+					if !effDesc {
+						nonNullSpan.Start = bSpan.Start
+					} else {
+						nonNullSpan.End = bSpan.End
+					}
+				}
+			}
+		}
+	}
+
+	addPhase := func(p bitmapPagePhase) {
+		if bytes.Compare(p.span.Start, p.span.End) < 0 {
+			phases = append(phases, p)
+		}
+	}
+	if effNullsFirst {
+		if includeNull {
+			addPhase(bitmapPagePhase{span: nullSpan, reverse: false, isNull: true})
+		}
+		if includeNonNull {
+			addPhase(bitmapPagePhase{span: nonNullSpan, reverse: effDesc, isNull: false})
+		}
+	} else {
+		if includeNonNull {
+			addPhase(bitmapPagePhase{span: nonNullSpan, reverse: effDesc, isNull: false})
+		}
+		if includeNull {
+			addPhase(bitmapPagePhase{span: nullSpan, reverse: false, isNull: true})
+		}
+	}
+	return phases, boundaryEncVal, boundaryPK, nil
+}

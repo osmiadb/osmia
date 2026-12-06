@@ -119,7 +119,7 @@ func spanRead(step int, name int32, lower, upper []byte) Read {
 func readObject(key []byte) (keys.Kind, uint64) {
 	kind, id, ok := keyspace.GroupID(key)
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.Descriptor, keys.Name:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.RowIdMap, keys.Descriptor, keys.Name:
 		if ok {
 			return kind, id
 		}
@@ -128,10 +128,10 @@ func readObject(key []byte) (keys.Kind, uint64) {
 }
 
 // tableData reports whether the keys of the kind kind are the data of the
-// rows of a table: its rows, and the entries of its unique constraints and
-// of its indexes.
+// rows of a table: its rows, its row ID map, and the entries of its unique
+// constraints and of its indexes.
 func tableData(kind keys.Kind) bool {
-	return kind == keys.TableRow || kind == keys.IndexEntry || kind == keys.UniqueEntry
+	return kind == keys.TableRow || kind == keys.IndexEntry || kind == keys.UniqueEntry || kind == keys.RowIdMap
 }
 
 // readSet is the record of the reads of a transaction, in the order of the

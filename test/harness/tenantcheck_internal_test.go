@@ -224,7 +224,7 @@ func TestCheckTransactionsReportsATruncateOfAnotherTenant(t *testing.T) {
 	// tenant ID does.
 	edited[truncate] = editEntry(t, edited[truncate], func(mutations []logentry.Mutation) []logentry.Mutation {
 		for i, eff := range mutations {
-			if _, ok := eff.(logentry.TableDeleteRange); ok {
+			if r, ok := eff.(logentry.TableDeleteRange); ok && tn0.Contains(r.Lower) {
 				mutations[i] = logentry.TableDeleteRange{Lower: tn0.Start, Upper: tn0.End}
 			}
 		}

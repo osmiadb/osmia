@@ -283,11 +283,11 @@ func scanEntries(tx Txn, acct *account.Statement, t Table, r Range, src txn.Sour
 		if !found {
 			return false, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
 		}
-		values, err := t.DecodeRow(rowKey, value)
+		values, rowID, err := t.DecodeRowWithID(rowKey, value)
 		if err != nil {
 			return false, err
 		}
-		return fn(Row{Values: values, key: rowKey}, len(rowKey)+len(value))
+		return fn(Row{Values: values, key: rowKey, rowID: rowID}, len(rowKey)+len(value))
 	})
 }
 
@@ -326,10 +326,10 @@ func scanEntriesReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range
 		if !found {
 			return false, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
 		}
-		values, err := t.DecodeRow(rowKey, value)
+		values, rowID, err := t.DecodeRowWithID(rowKey, value)
 		if err != nil {
 			return false, err
 		}
-		return fn(Row{Values: values, key: rowKey}, len(rowKey)+len(value))
+		return fn(Row{Values: values, key: rowKey, rowID: rowID}, len(rowKey)+len(value))
 	})
 }

@@ -137,6 +137,7 @@ func startOn(ctx context.Context, log journal.Log, views *statemachine.Views, c 
 		Floor:      log.CommittedLSN(),
 		ObjectIDs:  highest,
 		Metrics:    adjMetrics,
+		ReadChunk:  ReadChunk(state),
 	})
 	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics})
 }

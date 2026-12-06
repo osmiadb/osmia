@@ -152,6 +152,61 @@ func streamBounds(conds []*bind.Expr, place Place, pos int) (lower, upper []Boun
 	return lower, upper
 }
 
+// StreamPage is the read of the events of a Stream by a paginated SELECT.
+// The SELECT reads one tenant, or the events with no tenant.
+//
+// A read in the order of seq reads the index by sequence number. The terms
+// of WHERE that compare emitted_at narrow that read too: within one tenant,
+// the commit gives a later event a later sequence number and an emitted_at
+// that is not earlier, so the events whose emitted_at is in a range are the
+// events whose seq is in a range. The read finds that range of seq in the
+// index by time.
+type StreamPage struct {
+	Scan *StreamScan
+	// TimeLower and TimeUpper bound emitted_at, when Scan reads by sequence
+	// number. When Scan reads by time, its own bounds bound emitted_at.
+	TimeLower, TimeUpper []Bound
+	// SeqKey is the position of the item seq in the ORDER BY.
+	SeqKey int
+}
+
+// streamPage returns the read of the paginated SELECT whose scan is s, whose
+// WHERE is where, and whose ORDER BY, with seq at its end or before, is
+// order.
+func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPage {
+	p := &StreamPage{Scan: s}
+	if !s.ByTime {
+		p.TimeLower, p.TimeUpper = streamBounds(terms(where), Place{}, access.EmittedAtColumn)
+	}
+	for k, key := range order {
+		if key.Value.Slot == access.SeqColumn {
+			p.SeqKey = k
+			break
+		}
+	}
+	return p
+}
+
+// keyOrder returns how the order of the index by sequence number relates to
+// order. The read has one tenant, so an item tenant has one value and orders
+// nothing. The order is the order of the index only when seq is the one
+// other item.
+func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
+	var keys []bind.SortKey
+	for _, k := range order {
+		if k.Value.Slot != access.TenantColumn {
+			keys = append(keys, k)
+		}
+	}
+	switch {
+	case len(keys) != 1 || keys[0].Value.Slot != access.SeqColumn:
+		return NoKeyOrder
+	case keys[0].Desc:
+		return ReverseKeyOrder
+	}
+	return ForwardKeyOrder
+}
+
 // ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
 // A scan is the source of its reads.
 func (s *StreamScan) ReadName() txn.ReadName {

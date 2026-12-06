@@ -28,7 +28,8 @@
 // The events of the Streams are no rows: stream.go checks the parts of an
 // event, which the transaction keeps until its commit, reads the events of
 // a Stream through the keys of its indexes, and writes the definitions of
-// the Streams.
+// the Streams. streampage.go reads a page of the events of one tenant in the
+// order of seq.
 //
 // Single-column bitmap indexes and internal monotonic row IDs are maintained
 // through BitmapTxn (ApplyBitmap), evaluated with 3-valued (True, False)

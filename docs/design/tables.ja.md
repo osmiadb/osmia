@@ -6,7 +6,7 @@ Table と Stream の関係および名前空間の規則は、[オブジェク�
 
 ```sql
 CREATE TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | <制約の定義> | <索引の定義> | TENANT KEY (<列>) }, ...
+  { <列の定義> | TENANT KEY (<列>) | <制約の定義> | <索引の定義> }, ...
 ) [TTL <timestamp式>];
 ```
 
@@ -24,10 +24,10 @@ CREATE TABLE invoices (
   amount     DECIMAL(12, 2),
   status     STRING DEFAULT 'OPEN',
   deleted_at Nullable(TIMESTAMP),
+  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   UNIQUE (number),
-  CHECK (amount >= 0),
-  TENANT KEY (tenant_id)
+  CHECK (amount >= 0)
 );
 ```
 
@@ -87,8 +87,8 @@ CREATE TABLE customers (
   id        UUID DEFAULT uuidv7(),
   name      STRING,
   status    STRING,
-  PRIMARY KEY (id),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (id)
 );
 
 CREATE TABLE invoices (
@@ -96,8 +96,8 @@ CREATE TABLE invoices (
   id         UUID DEFAULT uuidv7(),
   customer   REF(customers),
   created_at TIMESTAMP DEFAULT NOW(),
-  PRIMARY KEY (id),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (id)
 );
 
 CREATE TABLE invoice_lines (
@@ -106,8 +106,8 @@ CREATE TABLE invoice_lines (
   line_no   INT64,
   sku       STRING,
   amount    DECIMAL(12, 2),
-  PRIMARY KEY (invoice, line_no),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (invoice, line_no)
 );
 
 CREATE TABLE employees (
@@ -115,8 +115,8 @@ CREATE TABLE employees (
   id        UUID DEFAULT uuidv7(),
   name      STRING,
   manager   Nullable(REF(employees)),
-  PRIMARY KEY (id),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (id)
 );
 ```
 
@@ -168,11 +168,11 @@ CREATE TABLE invoices (
   created_at TIMESTAMP DEFAULT NOW(),
   tags       Array(STRING),
   ...
+  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   INDEX (status),
   INDEX (created_at),
-  INDEX (tags),
-  TENANT KEY (tenant_id)
+  INDEX (tags)
 );
 ```
 
@@ -247,8 +247,8 @@ CREATE TABLE sessions (
   id         UUID DEFAULT uuidv7(),
   expires_at TIMESTAMP,
   ...
-  PRIMARY KEY (id),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (id)
 )
 TTL expires_at;
 ```
@@ -298,7 +298,7 @@ Append-Only テーブルは、売上明細、課金イベント、監査ログ�
 
 ```sql
 CREATE APPEND ONLY TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | TIME INDEX (<列>) | <CHECK 制約> | INDEX (<列>) | TENANT KEY (<列>) }, ...
+  { <列の定義> | TENANT KEY (<列>) | TIME INDEX (<列>) | <CHECK 制約> | INDEX (<列>) }, ...
 )
 [TTL <timestamp式>];
 ```
@@ -312,10 +312,10 @@ CREATE APPEND ONLY TABLE order_facts (
   category    STRING,
   amount      DECIMAL(12, 2),
   latency_ms  INT64,
+  TENANT KEY (tenant_id),
   TIME INDEX (occurred_at),
   INDEX (order_id),
-  CHECK (amount >= 0),
-  TENANT KEY (tenant_id)
+  CHECK (amount >= 0)
 )
 TTL occurred_at + INTERVAL '180 days';
 ```
@@ -355,8 +355,8 @@ CREATE TABLE products (
   id        UUID DEFAULT uuidv7(),
   name      STRING,
   category  STRING,
-  PRIMARY KEY (id),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (id)
 );
 
 CREATE APPEND ONLY TABLE sale_facts (
@@ -364,8 +364,8 @@ CREATE APPEND ONLY TABLE sale_facts (
   occurred_at TIMESTAMP DEFAULT NOW(),
   product_id  UUID,
   amount      DECIMAL(12, 2),
-  TIME INDEX (occurred_at),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  TIME INDEX (occurred_at)
 );
 
 WITH by_product AS (

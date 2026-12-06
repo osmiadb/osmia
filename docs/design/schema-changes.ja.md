@@ -169,8 +169,8 @@ CREATE TABLE notes_new (
   id           UUID DEFAULT uuidv7(),
   workspace_id STRING,
   body         STRING,
-  PRIMARY KEY (id),
-  TENANT KEY (workspace_id)
+  TENANT KEY (workspace_id),
+  PRIMARY KEY (id)
 );
 
 -- 2. 別のデータトランザクションで行を移す

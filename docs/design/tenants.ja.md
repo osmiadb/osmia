@@ -11,8 +11,8 @@ CREATE TABLE invoices (
   tenant_id STRING,
   id        INT64 AUTO_INCREMENT,
   amount    DECIMAL(12, 2),
-  PRIMARY KEY (id),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (id)
 );
 ```
 

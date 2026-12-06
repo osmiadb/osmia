@@ -106,7 +106,7 @@ func TestAnUpsertChangesTheRowOfATenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE profiles (id STRING, name STRING, PRIMARY KEY (id), TENANT KEY (id))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE profiles (id STRING, name STRING, TENANT KEY (id), PRIMARY KEY (id))"))
 			const upsert = "INSERT INTO profiles (name) VALUES (?) ON CONFLICT (id) DO UPDATE SET name = excluded.name"
 			cl.batchIn(t, "t1", sqlStep(upsert, stringValue("a")))
 			cl.batchIn(t, "t1", sqlStep(upsert, stringValue("b")))

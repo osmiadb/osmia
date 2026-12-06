@@ -213,7 +213,7 @@ func TestCreateTableChecksItsLinks(t *testing.T) {
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE customers (id INT64, name STRING, PRIMARY KEY (id))",
 				"CREATE TABLE pairs (a INT64, b INT64, PRIMARY KEY (a, b))",
-				"CREATE TABLE accounts (tenant_id STRING, id INT64, PRIMARY KEY (id), TENANT KEY (tenant_id))",
+				"CREATE TABLE accounts (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))",
 			)...)
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
@@ -225,7 +225,7 @@ func TestCreateTableChecksItsLinks(t *testing.T) {
 				{"CREATE TABLE x (id INT64, c REF(billing.customers), PRIMARY KEY (id))", schemaFailure(connect.CodeNotFound, "OBJECT_NOT_FOUND", "billing")},
 				{"CREATE TABLE x (id INT64, c REF(pairs), PRIMARY KEY (id))", invalid},
 				{"CREATE TABLE x (id INT64, c REF(accounts), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (tenant_id STRING, id INT64, c REF(customers), PRIMARY KEY (id), TENANT KEY (tenant_id))", invalid},
+				{"CREATE TABLE x (tenant_id STRING, id INT64, c REF(customers), TENANT KEY (tenant_id), PRIMARY KEY (id))", invalid},
 				{"CREATE TABLE x (id INT64, parent REF(x), PRIMARY KEY (id))", invalid},
 				{"CREATE TABLE x (id REF(x), PRIMARY KEY (id))", invalid},
 				{"CREATE TABLE x (a INT64, b INT64, parent Nullable(REF(x)), PRIMARY KEY (a, b))", invalid},
@@ -285,8 +285,8 @@ func TestTheLinksOfATenantStayInIt(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, linkSteps(
-				"CREATE TABLE customers (tenant_id STRING, id INT64, PRIMARY KEY (id), TENANT KEY (tenant_id))",
-				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer REF(customers), PRIMARY KEY (id), TENANT KEY (tenant_id))",
+				"CREATE TABLE customers (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))",
+				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer REF(customers), TENANT KEY (tenant_id), PRIMARY KEY (id))",
 			)...)
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t2', 2)"), sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t2', 1)"))
@@ -373,8 +373,8 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 			cl.execDDL(t, sqlStep("DROP TABLE outside"), sqlStep("DROP SCHEMA sales CASCADE"))
 
 			cl.execDDL(t, linkSteps(
-				"CREATE TABLE customers (tenant_id STRING, id INT64, PRIMARY KEY (id), TENANT KEY (tenant_id))",
-				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer REF(customers), PRIMARY KEY (id), TENANT KEY (tenant_id))",
+				"CREATE TABLE customers (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))",
+				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer REF(customers), TENANT KEY (tenant_id), PRIMARY KEY (id))",
 			)...)
 			cl.batchIn(t, "t1",
 				sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"),
@@ -469,11 +469,11 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 				customers, invoices := prefix+"customers", prefix+"invoices"
 				tenantKey := ""
 				if tc.tenant != "" {
-					tenantKey = ", TENANT KEY (tenant_id)"
+					tenantKey = "TENANT KEY (tenant_id), "
 				}
 				cl.execDDL(t,
-					sqlStep("CREATE TABLE "+customers+" ("+tc.create+"id INT64, PRIMARY KEY (id)"+tenantKey+")"),
-					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer REF("+customers+"), PRIMARY KEY (id)"+tenantKey+")"),
+					sqlStep("CREATE TABLE "+customers+" ("+tc.create+"id INT64, "+tenantKey+"PRIMARY KEY (id))"),
+					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer REF("+customers+"), "+tenantKey+"PRIMARY KEY (id))"),
 				)
 				in := func(sqls ...string) *osmiav1.ExecuteTxRequest {
 					req := sqlBatch(sqls...)

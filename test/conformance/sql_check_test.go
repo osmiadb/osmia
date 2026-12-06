@@ -112,7 +112,7 @@ func TestACheckConstraintReadsTheTenantColumn(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE notes (tenant_id STRING, id INT64, owner STRING, PRIMARY KEY (id), CHECK (owner <> tenant_id), TENANT KEY (tenant_id))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE notes (tenant_id STRING, id INT64, owner STRING, TENANT KEY (tenant_id), PRIMARY KEY (id), CHECK (owner <> tenant_id))"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO notes (id, owner) VALUES (1, 't2')"))
 			cl.failsIn(t, "t1", wantCheckViolation("public.notes", "_tenant_id_owner_check"), sqlStep("INSERT INTO notes (id, owner) VALUES (2, 't1')"))
 		},

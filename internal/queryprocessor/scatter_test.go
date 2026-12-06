@@ -486,7 +486,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 	e.ddl(
 		step("CREATE TABLE plans (id INT64, name STRING, tier INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE plan_notes (id INT64, plan_id REF(plans), note STRING, PRIMARY KEY (id))"),
-		step("CREATE TABLE users (tn STRING, id INT64, name STRING, plan_id INT64, mgr Nullable(REF(users)), score INT64, PRIMARY KEY (id), INDEX (score), TENANT KEY (tn))"),
+		step("CREATE TABLE users (tn STRING, id INT64, name STRING, plan_id INT64, mgr Nullable(REF(users)), score INT64, TENANT KEY (tn), PRIMARY KEY (id), INDEX (score))"),
 	)
 
 	e.execShared(
@@ -653,7 +653,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 
 func populateMultiItems(e *multiEnv, rowsPerShard int) map[string][]string {
 	e.t.Helper()
-	e.ddl(step("CREATE TABLE items (tn STRING, id INT64, body STRING, PRIMARY KEY (id), TENANT KEY (tn))"))
+	e.ddl(step("CREATE TABLE items (tn STRING, id INT64, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
@@ -713,7 +713,7 @@ func TestMultiViewLimitAndCancelStopsSiblingScans(t *testing.T) {
 	}
 
 	// Byte-bounded chunk check (> 256 KiB per shard in < 1024 keys).
-	e.ddl(step("CREATE TABLE wide (tn STRING, id INT64, payload STRING, PRIMARY KEY (id), TENANT KEY (tn))"))
+	e.ddl(step("CREATE TABLE wide (tn STRING, id INT64, payload STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
 	pad := strings.Repeat("w", 32<<10)
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
@@ -787,7 +787,7 @@ func (c *cancelAfterRows) Row([]types.Value) error {
 
 func TestMultiViewStatementMemoryParity(t *testing.T) {
 	e := newMultiEnv(t)
-	e.ddl(step("CREATE TABLE big (tn STRING, id INT64, payload STRING, PRIMARY KEY (id), TENANT KEY (tn))"))
+	e.ddl(step("CREATE TABLE big (tn STRING, id INT64, payload STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
 
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	sids := shardmap.DefaultDataShardIDs()
@@ -851,7 +851,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	// Also verify GROUP BY, DISTINCT, IN (<query>), and ARRAY(<query>) exceed
 	// statement_memory identically across both MultiView and single store when
 	// holding > 64 MiB of distinct/grouped/array values across the 8 shards.
-	e.ddl(step("CREATE TABLE vals (tn STRING, id INT64, v STRING, PRIMARY KEY (id), TENANT KEY (tn))"))
+	e.ddl(step("CREATE TABLE vals (tn STRING, id INT64, v STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
 	valChunk := strings.Repeat("v", 9<<20)
 	for i := range 8 {
 		e.execTenant(byShard[sids[i]][0], step("INSERT INTO vals (id, v) VALUES (?, ?)", i64(int64(i+1)), types.StringValue(fmt.Sprintf("%d_%s", i, valChunk))))
@@ -876,7 +876,7 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
 		step("CREATE TABLE shared_m (id INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE tenant_m (tn STRING, id INT64, PRIMARY KEY (id), TENANT KEY (tn))"),
+		step("CREATE TABLE tenant_m (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
 	)
 	e.execShared(step("INSERT INTO shared_m (id) VALUES (1)"))
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
@@ -1081,7 +1081,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
 		step("CREATE TABLE shared_tbl (id INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE tenant_tbl (tid STRING, id INT64, PRIMARY KEY (id), TENANT KEY (tid))"),
+		step("CREATE TABLE tenant_tbl (tid STRING, id INT64, TENANT KEY (tid), PRIMARY KEY (id))"),
 	)
 
 	// Look up the catalog table IDs from Meta.

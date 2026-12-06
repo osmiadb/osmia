@@ -17,7 +17,7 @@ import (
 const (
 	createNumberedOrders = "CREATE TABLE orders (id INT64 AUTO_INCREMENT, item STRING, PRIMARY KEY (id))"
 	createNumberedLines  = "CREATE TABLE lines (id INT64 AUTO_INCREMENT, order_id INT64, item STRING, PRIMARY KEY (id))"
-	createNumberedNotes  = "CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, PRIMARY KEY (tenant_id, id), TENANT KEY (tenant_id))"
+	createNumberedNotes  = "CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, id))"
 )
 
 // idColumn is the column of the results that return id alone.

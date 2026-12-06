@@ -491,8 +491,8 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE tp (ten STRING, id INT64, PRIMARY KEY (id), TENANT KEY (ten))"),
-				sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), TENANT KEY (ten))"),
+				sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
 				sqlStep("CREATE TABLE sp (id INT64, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE sc (id INT64, parent REF(sp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
 			)
@@ -563,9 +563,9 @@ func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
-			sqlStep("CREATE TABLE tp (ten STRING, id INT64, PRIMARY KEY (id), TENANT KEY (ten))"),
-			sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), TENANT KEY (ten))"),
-			sqlStep("CREATE TABLE tlog (ten STRING, id INT64, PRIMARY KEY (id), TENANT KEY (ten))"),
+			sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
+			sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
+			sqlStep("CREATE TABLE tlog (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
 		)
 		cl.batchIn(t, t1,
 			sqlStep("INSERT INTO tp (id) VALUES (1), (2)"),

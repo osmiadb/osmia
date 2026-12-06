@@ -108,7 +108,7 @@ func TestAUniqueConstraintHoldsInEachTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE accounts (tenant_id STRING, id INT64, email STRING, PRIMARY KEY (id), UNIQUE (email), TENANT KEY (tenant_id))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE accounts (tenant_id STRING, id INT64, email STRING, TENANT KEY (tenant_id), PRIMARY KEY (id), UNIQUE (email))"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t1', 1, 'a')"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t2', 2, 'a')"))
 			cl.failsIn(t, "t1", wantUniqueViolation("public.accounts", "_email_key"), sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t1', 3, 'a')"))

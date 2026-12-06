@@ -198,10 +198,10 @@ type purgeCostRun struct {
 // the idempotency keys of a tenant, between the rows and the catalog in the
 // order of the keys, cuts no data file.
 func (m *purgeCostRun) fill() error {
-	if err := m.run("CREATE TABLE t (g STRING, k INT64, v STRING, PRIMARY KEY (k), TENANT KEY (g))"); err != nil {
+	if err := m.run("CREATE TABLE t (g STRING, k INT64, v STRING, TENANT KEY (g), PRIMARY KEY (k))"); err != nil {
 		return err
 	}
-	if err := m.run("CREATE TABLE u (g STRING, k INT64, PRIMARY KEY (k), TENANT KEY (g))"); err != nil {
+	if err := m.run("CREATE TABLE u (g STRING, k INT64, TENANT KEY (g), PRIMARY KEY (k))"); err != nil {
 		return err
 	}
 	if err := m.runIn(purgeKept(0), "SELECT k FROM u WHERE k = 0"); err != nil {

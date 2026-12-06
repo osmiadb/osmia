@@ -23,8 +23,8 @@ const defaultPrimaryKeyName = "_pkey"
 const reservedPrefix = "_"
 
 // bindCreateTable binds CREATE TABLE [IF NOT EXISTS] <table> (<column>
-// <type>, ..., [CONSTRAINT <name>] PRIMARY KEY (<column>, ...) [, TENANT KEY
-// (<column>)]). It reads the names of the namespace and of the table through
+// <type>, ..., [TENANT KEY (<column>),] [CONSTRAINT <name>] PRIMARY KEY
+// (<column>, ...)). It reads the names of the namespace and of the table through
 // Reads, so the transaction reads that the name is not used. With IF NOT
 // EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.

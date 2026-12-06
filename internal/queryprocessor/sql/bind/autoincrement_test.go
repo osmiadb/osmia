@@ -22,11 +22,11 @@ func TestAnAutoIncrementColumnIsAnIntegerWithoutNull(t *testing.T) {
 	}{
 		{"CREATE TABLE u (id INT64 AUTO_INCREMENT, PRIMARY KEY (id))", reasons.Error{}, []string{"id"}},
 		{"CREATE TABLE u (id INT64, n UINT64 AUTO_INCREMENT, m INT64 AUTO_INCREMENT, PRIMARY KEY (id))", reasons.Error{}, []string{"n", "m"}},
-		{"CREATE TABLE u (tn STRING, id INT64 AUTO_INCREMENT, PRIMARY KEY (tn, id), TENANT KEY (tn))", reasons.Error{}, []string{"id"}},
+		{"CREATE TABLE u (tn STRING, id INT64 AUTO_INCREMENT, TENANT KEY (tn), PRIMARY KEY (tn, id))", reasons.Error{}, []string{"id"}},
 		{"CREATE TABLE u (id INT64, n STRING AUTO_INCREMENT, PRIMARY KEY (id))", reasons.InvalidRequest, nil},
 		{"CREATE TABLE u (id INT64, n DECIMAL(10, 0) AUTO_INCREMENT, PRIMARY KEY (id))", reasons.InvalidRequest, nil},
 		{"CREATE TABLE u (id INT64, n Nullable(INT64) AUTO_INCREMENT, PRIMARY KEY (id))", reasons.InvalidRequest, nil},
-		{"CREATE TABLE u (tn INT64 AUTO_INCREMENT, id INT64, PRIMARY KEY (tn, id), TENANT KEY (tn))", reasons.InvalidRequest, nil},
+		{"CREATE TABLE u (tn INT64 AUTO_INCREMENT, id INT64, TENANT KEY (tn), PRIMARY KEY (tn, id))", reasons.InvalidRequest, nil},
 	} {
 		s, err := bindIn(t, c.sql, cat, cat)
 		if got := reasonOf(err); got != c.want {

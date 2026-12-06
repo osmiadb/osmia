@@ -67,7 +67,7 @@ func TestTruncateTableRemovesEveryRowOfTheTable(t *testing.T) {
 // The tables of the tests of tenants in this file: invoices has the STRING
 // tenant column tenant_id, members the INT64 tenant column org, and plans
 // has no TENANT KEY.
-const createMembers = "CREATE TABLE members (org INT64, id INT64, PRIMARY KEY (org, id), TENANT KEY (org))"
+const createMembers = "CREATE TABLE members (org INT64, id INT64, TENANT KEY (org), PRIMARY KEY (org, id))"
 
 var (
 	membersColumns = []*osmiav1.Column{{Name: "org", Type: "INT64"}, {Name: "id", Type: "INT64"}}
@@ -232,7 +232,7 @@ func TestPurgeTenantReachesATableCreatedAfterItsSnapshot(t *testing.T) {
 			before := batchTxCounts(t, s)
 			for _, table := range []string{"invoices", "late"} {
 				got, _ := heldBatch(t, cl, control, inTenant("a", sqlStep("PURGE TENANT 'a'")), func() {
-					cl.execDDL(t, sqlStep("CREATE TABLE "+table+" (tenant_id STRING, id INT64, amount INT64, PRIMARY KEY (id), TENANT KEY (tenant_id))"))
+					cl.execDDL(t, sqlStep("CREATE TABLE "+table+" (tenant_id STRING, id INT64, amount INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"))
 					cl.batchIn(t, "a", sqlStep("INSERT INTO "+table+" (id, amount) VALUES (1, 10)"))
 					cl.batchIn(t, "b", sqlStep("INSERT INTO "+table+" (id, amount) VALUES (1, 10)"))
 				})

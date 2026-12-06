@@ -63,8 +63,8 @@ CREATE TABLE projects (
   tenant_id STRING,
   id        UUID DEFAULT uuidv7(),
   name      STRING,
-  PRIMARY KEY (id),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (id)
 );
 
 CREATE TABLE tasks (
@@ -76,11 +76,11 @@ CREATE TABLE tasks (
   status     STRING DEFAULT 'OPEN',
   created_at TIMESTAMP DEFAULT NOW(),
   ...
+  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   UNIQUE (number),
   INDEX (status),                    -- single-column index (no name, no ASC/DESC)
-  INDEX (created_at),
-  TENANT KEY (tenant_id)
+  INDEX (created_at)
 );
 
 CREATE TABLE subtasks (
@@ -89,8 +89,8 @@ CREATE TABLE subtasks (
   seq       INT64,
   title     STRING,
   done      BOOL DEFAULT FALSE,
-  PRIMARY KEY (task, seq),
-  TENANT KEY (tenant_id)
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (task, seq)
 );
 
 -- Historical facts: append-only columnar table with automatic TTL cleanup
@@ -99,9 +99,9 @@ CREATE APPEND ONLY TABLE activity_logs (
   occurred_at TIMESTAMP DEFAULT NOW(),
   task_id     UUID,
   action      STRING,
+  TENANT KEY (tenant_id),
   TIME INDEX (occurred_at),
-  INDEX (task_id),
-  TENANT KEY (tenant_id)
+  INDEX (task_id)
 )
 TTL occurred_at + INTERVAL '180 days';
 

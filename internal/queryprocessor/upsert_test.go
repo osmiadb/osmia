@@ -42,8 +42,8 @@ func TestAnUpsertCanNameTheTenantColumn(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
 	batch(t, l,
-		step("CREATE TABLE settings (id STRING, plan STRING, PRIMARY KEY (id), TENANT KEY (id))"),
-		step("CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, PRIMARY KEY (tenant_id, name), TENANT KEY (tenant_id))"),
+		step("CREATE TABLE settings (id STRING, plan STRING, TENANT KEY (id), PRIMARY KEY (id))"),
+		step("CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, name))"),
 	)
 	tn, err := tenant.Parse("t1", "the tenant of the test")
 	if err != nil {
@@ -142,8 +142,8 @@ func TestAnUpsertFollowsTheLinksOfBothRows(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
 	batch(t, l,
-		step("CREATE TABLE shelves (tenant_id STRING, id INT64, name STRING, PRIMARY KEY (id), TENANT KEY (tenant_id))"),
-		step("CREATE TABLE stock (tenant_id STRING, id INT64, shelf REF(shelves), label Nullable(STRING), PRIMARY KEY (id), TENANT KEY (tenant_id))"),
+		step("CREATE TABLE shelves (tenant_id STRING, id INT64, name STRING, TENANT KEY (tenant_id), PRIMARY KEY (id))"),
+		step("CREATE TABLE stock (tenant_id STRING, id INT64, shelf REF(shelves), label Nullable(STRING), TENANT KEY (tenant_id), PRIMARY KEY (id))"),
 	)
 	for _, name := range []string{"a", "b"} {
 		tn, err := tenant.Parse(name, "the tenant of the test")

@@ -14,7 +14,7 @@ import (
 
 // The table of the example of upsert: a counter for each name in each
 // tenant.
-const createCounters = "CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, PRIMARY KEY (name), TENANT KEY (tenant_id))"
+const createCounters = "CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, TENANT KEY (tenant_id), PRIMARY KEY (name))"
 
 // upsertCounter adds excluded.value to the counter of its name, or inserts
 // the counter, and returns its value.

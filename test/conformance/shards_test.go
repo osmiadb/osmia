@@ -52,7 +52,7 @@ func TestImmediateDDLToInsertVisibilityAcrossShards(t *testing.T) {
 
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE sh_plans (id INT64, name STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE sh_items (tn STRING, id INT64, val INT64, PRIMARY KEY (id), TENANT KEY (tn))"),
+				sqlStep("CREATE TABLE sh_items (tn STRING, id INT64, val INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
 			)
 
 			// Immediately insert into shard_0 (shared table) and two distinct
@@ -99,7 +99,7 @@ func TestMinCatalogVersionCatchUpAcrossShards(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 
 			got, _, hdrs := cl.execTxWithHeaders(t, sqlBatch(
-				"CREATE TABLE sh_mv_items (tn STRING, id INT64, v STRING, PRIMARY KEY (id), TENANT KEY (tn))",
+				"CREATE TABLE sh_mv_items (tn STRING, id INT64, v STRING, TENANT KEY (tn), PRIMARY KEY (id))",
 			))
 			if got.code != 0 {
 				t.Fatalf("DDL = %v", got)
@@ -145,7 +145,7 @@ func TestDistinctTenantShardsCommitConcurrentlyWhileSiblingShardIsHeld(t *testin
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE sh_conc (tn STRING, id INT64, val INT64, PRIMARY KEY (id), TENANT KEY (tn))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE sh_conc (tn STRING, id INT64, val INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
 
 			// Warm up both tenant shards before enabling batch_hold so only
 			// tenant[0]'s write stalls at the hold point.
@@ -206,7 +206,7 @@ func TestMultiShardCrossTenantQueries(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE ct_tiers (id INT64, name STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE ct_usage (tn STRING, id INT64, tier_id INT64, units INT64, PRIMARY KEY (id), TENANT KEY (tn))"),
+				sqlStep("CREATE TABLE ct_usage (tn STRING, id INT64, tier_id INT64, units INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
 			)
 
 			if got := cl.executeTx(t, sqlBatch(
@@ -282,7 +282,7 @@ func TestMultiShardCheckpointAndDiskRecovery(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE rec_global (id INT64, body STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE rec_items (tn STRING, id INT64, body STRING, PRIMARY KEY (id), TENANT KEY (tn))"),
+				sqlStep("CREATE TABLE rec_items (tn STRING, id INT64, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
 			)
 			before := walSegments(t, s.dataDir)
 			payload := strings.Repeat("r", 900)
@@ -341,7 +341,7 @@ func TestShardAndCommitLogMetricsAreExported(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE met_items (tn STRING, id INT64, PRIMARY KEY (id), TENANT KEY (tn))"),
+				sqlStep("CREATE TABLE met_items (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
 			)
 			for _, tn := range tenants {
 				if got := cl.executeTx(t, inTenant(tn, sqlStep("INSERT INTO met_items (id) VALUES (1)"))); got.code != 0 {

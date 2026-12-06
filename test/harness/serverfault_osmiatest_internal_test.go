@@ -177,16 +177,80 @@ func TestCrashPointsOfAServer(t *testing.T) {
 	}
 }
 
+// commitWithoutFsyncServerCrashRun is the server crash point configuration for
+// verifying that the harness reports TX-1 under commit_without_fsync. It keeps
+// the default segment and checkpoint thresholds so post-setup commits stay in
+// one WAL segment until shutdown, instead of rotating unsynced segments whose
+// synced successor headers fail CommitLog.Open before the TX-1 checks run.
+var commitWithoutFsyncServerCrashRun = serverCrashRun{
+	seed:            4,
+	parallel:        4,
+	smallThresholds: false,
+	defects:         []string{"commit_without_fsync"},
+}
+
 // TestCrashPointsOfAServerReportACommitWithoutFsync records the crash
 // scenario on a server with a defect of the WAL that commits each group
 // without the sync of its frame. A crash that loses what is not durable then
 // loses the entry of a batch that succeeded, and the harness reports TX-1.
 func TestCrashPointsOfAServerReportACommitWithoutFsync(t *testing.T) {
-	res, _, err := runServerCrashPoints(t.Context(), t.TempDir(), 4, 4, []string{"commit_without_fsync"})
+	res, _, err := runServerCrashPointsWith(t.Context(), t.TempDir(), commitWithoutFsyncServerCrashRun)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.ContainsFunc(res.Violations, func(v Violation) bool { return v.Invariant == "TX-1" }) {
 		t.Errorf("the crash points with the defect found %d violations, and none of TX-1", len(res.Violations))
+	}
+}
+
+// TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTX1 verifies that
+// the commit_without_fsync crash scenario keeps post-setup commits in one WAL
+// segment for the entire load, so LoseUnsynced crashes during the load never
+// fail CommitLog.Open with a segment-header mismatch and always reach the TX-1
+// check.
+func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTX1(t *testing.T) {
+	run := commitWithoutFsyncServerCrashRun
+	sc, stopped, err := recordServerScenarioWith(t.Context(), t.TempDir(), run.seed, run.smallThresholds, run.defects)
+	if err != nil || len(stopped) > 0 {
+		t.Fatalf("record the scenario: %v, %v", stopped, err)
+	}
+	hist := sc.rec.history()
+	plan := crashTxLoad(run.seed)
+	setupWorker := len(plan.workers)
+	setupEnd := -1
+	for i, ev := range hist {
+		if ev.Worker == setupWorker {
+			setupEnd = sc.rec.marks[i]
+		}
+	}
+	if setupEnd < 0 {
+		t.Fatal("the scenario recorded no setup event")
+	}
+	loadEnd := sc.rec.marks[len(sc.rec.marks)-1]
+	ops := sc.disk.Ops()
+	for i := setupEnd; i < loadEnd; i++ {
+		op := ops[i]
+		if (op.Kind == vfs.OpCreate || op.Kind == vfs.OpRename) && (strings.Contains(op.Path, walSuffix) || strings.Contains(op.NewPath, walSuffix)) {
+			t.Errorf("WAL segment rotated during load at op %d (%s), which leaves unsynced frames behind a synced successor header", i, op)
+		}
+	}
+	lose := crashFate{name: "lose what is not durable", crash: func() vfs.Crash { return vfs.LoseUnsynced }}
+	for b := setupEnd; b <= loadEnd; b++ {
+		vs, _, err := checkServerCrash(t.Context(), sc, b, lose)
+		if err != nil {
+			t.Fatalf("check crash at boundary %d: %v", b, err)
+		}
+		for _, v := range vs {
+			if v.Check == CheckNameStop {
+				t.Fatalf("LoseUnsynced crash at boundary %d stopped before TX-1 checks: %s", b, v)
+			}
+		}
+	}
+	vs, _, err := checkServerCrash(t.Context(), sc, loadEnd, lose)
+	if err != nil {
+		t.Fatalf("check crash at load end boundary %d: %v", loadEnd, err)
+	}
+	if !slices.ContainsFunc(vs, func(v Violation) bool { return v.Invariant == "TX-1" }) {
+		t.Errorf("LoseUnsynced crash at load end boundary %d reported %v, want TX-1", loadEnd, vs)
 	}
 }

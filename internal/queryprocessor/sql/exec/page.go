@@ -287,10 +287,17 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, src txn.Sourc
 			if err := out.Row(proj); err != nil {
 				return access.PageStop, err
 			}
-			if count == 0 {
-				firstOrderVals = orderVals
+			tokenVals := orderVals
+			if cursor := row.CursorValues(); cursor != nil {
+				tokenVals, err = evalOrderValues(pp.Order, cursor, env)
+				if err != nil {
+					return access.PageStop, err
+				}
 			}
-			lastOrderVals = orderVals
+			if count == 0 {
+				firstOrderVals = tokenVals
+			}
+			lastOrderVals = tokenVals
 			count++
 			if count == uint64(page.Size) {
 				return access.PageLookahead, nil
@@ -356,10 +363,17 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, src txn.Sourc
 		}
 		revRows = append(revRows, proj)
 		revSizes = append(revSizes, sz)
-		if len(revRows) == 1 {
-			firstOrderVals = orderVals
+		tokenVals := orderVals
+		if cursor := row.CursorValues(); cursor != nil {
+			tokenVals, err = evalOrderValues(pp.Order, cursor, env)
+			if err != nil {
+				return access.PageStop, err
+			}
 		}
-		lastOrderVals = orderVals
+		if len(revRows) == 1 {
+			firstOrderVals = tokenVals
+		}
+		lastOrderVals = tokenVals
 		if uint64(len(revRows)) == uint64(page.Size) {
 			return access.PageLookahead, nil
 		}
@@ -510,10 +524,17 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedP
 			if err := out.Row(proj); err != nil {
 				return access.PageStop, err
 			}
-			if count == 0 {
-				firstOrderVals = orderVals
+			tokenVals := orderVals
+			if cursor := row.CursorValues(); cursor != nil {
+				tokenVals, err = evalOrderValues(pp.Order, cursor, env)
+				if err != nil {
+					return access.PageStop, err
+				}
 			}
-			lastOrderVals = orderVals
+			if count == 0 {
+				firstOrderVals = tokenVals
+			}
+			lastOrderVals = tokenVals
 			count++
 			if count == uint64(page.Size) {
 				return access.PageLookahead, nil
@@ -574,10 +595,17 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedP
 		}
 		revRows = append(revRows, proj)
 		revSizes = append(revSizes, sz)
-		if len(revRows) == 1 {
-			firstOrderVals = orderVals
+		tokenVals := orderVals
+		if cursor := row.CursorValues(); cursor != nil {
+			tokenVals, err = evalOrderValues(pp.Order, cursor, env)
+			if err != nil {
+				return access.PageStop, err
+			}
 		}
-		lastOrderVals = orderVals
+		if len(revRows) == 1 {
+			firstOrderVals = tokenVals
+		}
+		lastOrderVals = tokenVals
 		if uint64(len(revRows)) == uint64(page.Size) {
 			return access.PageLookahead, nil
 		}

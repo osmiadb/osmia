@@ -343,7 +343,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 				stopped = true
 				return errPageStop
 			}
-			rowKey, err := entries.rowKey(key)
+			rowKey, entryVals, err := entries.decodeEntry(key)
 			if err != nil {
 				return err
 			}
@@ -374,8 +374,16 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 			if err != nil {
 				return err
 			}
-			res.LastScannedRow = values
-			mode, err = fn(Row{Values: values, key: rowKey, rowID: rowID}, len(rowKey)+len(rowVal))
+			cursor, err := entries.cursorValues(values, entryVals)
+			if err != nil {
+				return err
+			}
+			if cursor != nil {
+				res.LastScannedRow = cursor
+			} else {
+				res.LastScannedRow = values
+			}
+			mode, err = fn(Row{Values: values, cursor: cursor, key: rowKey, rowID: rowID}, len(rowKey)+len(rowVal))
 			if err != nil {
 				return err
 			}

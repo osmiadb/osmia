@@ -665,11 +665,20 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				if err != nil {
 					return err
 				}
-				res.LastScannedRow = values
+				var cursor []types.Value
+				if !types.Equal(values[spec.colPos], g.orderVal) {
+					cursor = slices.Clone(values)
+					cursor[spec.colPos] = g.orderVal
+				}
+				if cursor != nil {
+					res.LastScannedRow = cursor
+				} else {
+					res.LastScannedRow = values
+				}
 				res.LastScannedOrderValue = g.orderVal
 				res.HasLastOrderValue = true
 
-				mode, err = fn(Row{Values: values, key: rowKey, rowID: rid}, len(rowKey)+len(rowVal))
+				mode, err = fn(Row{Values: values, cursor: cursor, key: rowKey, rowID: rid}, len(rowKey)+len(rowVal))
 				if err != nil {
 					return err
 				}

@@ -2,6 +2,7 @@ package access
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -170,11 +171,48 @@ func (e *entryKeys) between(vs []types.Value, lower, upper []Bound) (keyspace.Sp
 
 // rowKey returns the key of the row of the entry with the key key.
 func (e *entryKeys) rowKey(key []byte) ([]byte, error) {
-	_, _, kt, _, pk, err := keyspace.DecodeUniqueEntryKey(key, e.t.Def.HasTenant(), e.decode, e.pk)
+	rowKey, _, err := e.decodeEntry(key)
+	return rowKey, err
+}
+
+// decodeEntry decodes key into its base table_row key and the encoded values
+// of the indexed columns.
+func (e *entryKeys) decodeEntry(key []byte) ([]byte, []keyspace.EntryValue, error) {
+	_, _, kt, entryVals, pk, err := keyspace.DecodeUniqueEntryKey(key, e.t.Def.HasTenant(), e.decode, e.pk)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return keyspace.TableRowKey(uint64(e.t.Def.ID), kt, pk)
+	rowKey, err := keyspace.TableRowKey(uint64(e.t.Def.ID), kt, pk)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rowKey, entryVals, nil
+}
+
+// cursorValues returns a copy of values with the entry's column values
+// substituted when any indexed column disagrees with values, or nil when all
+// indexed columns match.
+func (e *entryKeys) cursorValues(values []types.Value, entryVals []keyspace.EntryValue) ([]types.Value, error) {
+	var cursor []types.Value
+	for i, c := range e.columns {
+		var ev types.Value
+		if entryVals[i].IsNull() {
+			ev = types.Null()
+		} else {
+			var err error
+			ev, err = keyValueOf(c.typ, entryVals[i].Value())
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !types.Equal(values[c.pos], ev) {
+			if cursor == nil {
+				cursor = slices.Clone(values)
+			}
+			cursor[c.pos] = ev
+		}
+	}
+	return cursor, nil
 }
 
 // scanEntries reads the rows of t in the ranges of r, a range of the

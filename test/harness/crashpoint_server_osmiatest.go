@@ -221,11 +221,27 @@ type stateMemoEntry struct {
 	vs   []Violation
 }
 
+// serverCrashRun configures a crash point run on a server.
+type serverCrashRun struct {
+	seed            Seed
+	parallel        int
+	smallThresholds bool
+	defects         []string
+}
+
 // recordServerScenario runs the crash scenario on a server of the seed s in
-// the directory dir. Each server process turns on the defects. It returns
-// the scenario, or the violations of the stop of a server that did not run
-// the scenario to its end.
-func recordServerScenario(ctx context.Context, dir string, s Seed, defects []string) (_ *serverScenario, _ []Violation, err error) {
+// the directory dir with the small thresholds. Each server process turns on
+// the defects. It returns the scenario, or the violations of the stop of a
+// server that did not run the scenario to its end.
+func recordServerScenario(ctx context.Context, dir string, s Seed, defects []string) (*serverScenario, []Violation, error) {
+	return recordServerScenarioWith(ctx, dir, s, true, defects)
+}
+
+// recordServerScenarioWith runs the crash scenario on a server of the seed s
+// in the directory dir. smallThresholds sets whether the server uses the small
+// thresholds of the test-only build. Each server process turns on the defects
+// after setup.
+func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThresholds bool, defects []string) (_ *serverScenario, _ []Violation, err error) {
 	sockets, err := socketDir()
 	if err != nil {
 		return nil, nil, err
@@ -237,7 +253,7 @@ func recordServerScenario(ctx context.Context, dir string, s Seed, defects []str
 	}
 	recording := filepath.Join(dir, "recording.json")
 	spec := serverSpec{
-		Args: serverArgs(crashDataDir), KeepWAL: keep, SmallThresholds: true,
+		Args: serverArgs(crashDataDir), KeepWAL: keep, SmallThresholds: smallThresholds,
 		Record: recording, Marks: filepath.Join(sockets, "marks.sock"),
 	}
 	var ctl *controlSocket
@@ -435,27 +451,38 @@ func writeMem(m *vfs.Mem, name string, data []byte) error {
 	return errors.Join(werr, f.Close())
 }
 
-// runServerCrashPoints records the crash scenario on a server of the seed s,
-// and checks a crash at each boundary of its recording, parallel at a time.
-// Each server process turns on the defects. It returns the record of the
-// run, and the number of crash points. A run that finds a violation is kept
-// in its directory under root.
+// runServerCrashPoints records the crash scenario on a server of the seed s
+// with the small thresholds, and checks a crash at each boundary of its
+// recording, parallel at a time. Each server process turns on the defects. It
+// returns the record of the run, and the number of crash points. A run that
+// finds a violation is kept in its directory under root.
 func runServerCrashPoints(ctx context.Context, root string, s Seed, parallel int, defects []string) (*Result, int, error) {
+	return runServerCrashPointsWith(ctx, root, serverCrashRun{
+		seed:            s,
+		parallel:        parallel,
+		smallThresholds: true,
+		defects:         defects,
+	})
+}
+
+// runServerCrashPointsWith records and checks a server crash point run with
+// the settings in run.
+func runServerCrashPointsWith(ctx context.Context, root string, run serverCrashRun) (*Result, int, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, 0, fmt.Errorf("make the directory of the runs: %w", err)
 	}
-	dir, err := os.MkdirTemp(root, fmt.Sprintf("%s-seed-%s-", crashServerLogLayer, s))
+	dir, err := os.MkdirTemp(root, fmt.Sprintf("%s-seed-%s-", crashServerLogLayer, run.seed))
 	if err != nil {
 		return nil, 0, fmt.Errorf("make the directory of the run: %w", err)
 	}
-	res := &Result{Seed: s, LogLayer: crashServerLogLayer, Scenes: Scenes{}}
-	points, err := checkServerCrashes(ctx, dir, s, parallel, defects, res)
+	res := &Result{Seed: run.seed, LogLayer: crashServerLogLayer, Scenes: Scenes{}}
+	points, err := checkServerCrashes(ctx, dir, run, res)
 	if err != nil {
 		res.Kept = dir
 		if kerr := res.Keep(dir); kerr != nil {
 			err = errors.Join(err, kerr)
 		}
-		return nil, 0, fmt.Errorf("the crash points on a server of the seed %s, kept in %s: %w", s, dir, err)
+		return nil, 0, fmt.Errorf("the crash points on a server of the seed %s, kept in %s: %w", run.seed, dir, err)
 	}
 	if len(res.Violations) == 0 {
 		if err := os.RemoveAll(dir); err != nil {
@@ -465,16 +492,16 @@ func runServerCrashPoints(ctx context.Context, root string, s Seed, parallel int
 	}
 	res.Kept = dir
 	if err := res.Keep(dir); err != nil {
-		return nil, 0, fmt.Errorf("keep the crash points on a server of the seed %s in %s: %w", s, dir, err)
+		return nil, 0, fmt.Errorf("keep the crash points on a server of the seed %s in %s: %w", run.seed, dir, err)
 	}
 	return res, points, nil
 }
 
-// checkServerCrashes records the crash scenario of the seed s in the
-// directory dir, checks each crash point, and adds the record to res. It
-// returns the number of crash points.
-func checkServerCrashes(ctx context.Context, dir string, s Seed, parallel int, defects []string, res *Result) (int, error) {
-	sc, stopped, err := recordServerScenario(ctx, dir, s, defects)
+// checkServerCrashes records the crash scenario of run in the directory dir,
+// checks each crash point, and adds the record to res. It returns the number
+// of crash points.
+func checkServerCrashes(ctx context.Context, dir string, run serverCrashRun, res *Result) (int, error) {
+	sc, stopped, err := recordServerScenarioWith(ctx, dir, run.seed, run.smallThresholds, run.defects)
 	if err != nil {
 		return 0, fmt.Errorf("record the crash scenario: %w", err)
 	}
@@ -490,8 +517,8 @@ func checkServerCrashes(ctx context.Context, dir string, s Seed, parallel int, d
 		scenes Scenes
 	}
 	outs := make([]outcome, points)
-	err = testworkers.EachOn(parallel, points, func(b int) error {
-		fate := fateAt(s, b)
+	err = testworkers.EachOn(run.parallel, points, func(b int) error {
+		fate := fateAt(run.seed, b)
 		vs, scenes, err := checkServerCrash(ctx, sc, b, fate)
 		where := fmt.Sprintf("crash at boundary %d of %d, after %s, with the fate %q", b, len(ops), opBefore(ops, b), fate.name)
 		if err != nil {

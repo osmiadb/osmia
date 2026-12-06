@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -63,9 +62,10 @@ func (o *orderFS) lines() []string {
 // goroutine flushes full memtables by itself, writes a delete of a range,
 // which the owner flushes at once, and then calls Flush and Close. Merges do
 // not run, so each switch of the manifest is a flush. Each switch has a call
-// of BeforeFlush after the switch before it. So the rule "make the data of
-// the other stores durable before each flush" holds with an owner goroutine
-// that flushes when a Write froze a memtable, and not only for Flush.
+// of BeforeFlush after the switch before it, and a call of AfterFlush after
+// it. So the rule "make the data of the other stores durable before each
+// flush, and drop it only after" holds with an owner goroutine that flushes
+// when a Write froze a memtable, and not only for Flush.
 func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := &orderFS{FS: vfs.NewMem()}
@@ -75,7 +75,7 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		s, err := kv.OpenWith(fsys, "kv", kv.Options{
 			Clock: clock.Real{}, Group: keyspace.Group,
 			BeforeFlush: func() error { fsys.add("before"); return nil },
-			AfterFlush:  func(rec []byte) error { fsys.add("after " + string(rec)); return nil },
+			AfterFlush:  func(uint64) { fsys.add("after") },
 		}, &f, false)
 		if err != nil {
 			t.Fatalf("Open: %v", err)
@@ -117,19 +117,19 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		switches := 0
 		before, after := false, true
 		for n, line := range lines {
-			switch {
-			case line == "before":
+			switch line {
+			case "before":
 				if !after {
 					t.Fatalf("the call of BeforeFlush at line %d of %v has no call of AfterFlush after the switch before it", n+1, lines)
 				}
 				before = true
-			case line == "switch":
+			case "switch":
 				if !before {
 					t.Fatalf("switch %d of the manifest, at line %d of %v, has no call of BeforeFlush after the switch before it", switches+1, n+1, lines)
 				}
 				before, after = false, false
 				switches++
-			case strings.HasPrefix(line, "after "):
+			case "after":
 				if after || before {
 					t.Fatalf("the call of AfterFlush at line %d of %v does not follow a switch of the manifest", n+1, lines)
 				}
@@ -139,65 +139,10 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		if !after {
 			t.Fatalf("the last switch of the manifest has no call of AfterFlush: %v", lines)
 		}
-		if !slices.Contains(lines, "after delete") {
-			t.Fatalf("no call of AfterFlush got the applied record of the delete of a range, which a flush made durable: %v", lines)
-		}
 		// The memtables that the owner flushed by itself, the delete of a
 		// range, Flush, and Close.
 		if switches < 4 {
 			t.Fatalf("the test switched the manifest %d times, want 4 or more: %v", switches, lines)
-		}
-	})
-}
-
-// TestAFailedAfterFlushBreaksTheStoreAfterTheSwitch makes AfterFlush fail
-// with a failed write. The Store calls OnBroken with that error, and every
-// later call returns it, but the flush that ran before it is durable: Flush
-// returns nil, and the next open finds its batches.
-func TestAFailedAfterFlushBreaksTheStoreAfterTheSwitch(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		fsys := vfs.NewMem()
-		failed := diskerr.WriteFailed(errors.New("the removal of a file of the other store failed"))
-		broken := make(chan error, 1)
-		var got []byte
-		s, err := kv.Open(fsys, "kv", kv.Options{
-			Clock: clock.Real{}, Group: keyspace.Group,
-			OnBroken:   func(err error) { broken <- err },
-			AfterFlush: func(rec []byte) error { got = rec; return failed },
-		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		var b kv.Batch
-		b.Set([]byte("key"), []byte("value"))
-		b.SetApplied([]byte("record"))
-		write(t, s, &b)
-		if err := s.Flush(); err != nil {
-			t.Fatalf("Flush = %v, want nil: its batches are durable", err)
-		}
-		if err := <-broken; !errors.Is(err, failed) {
-			t.Fatalf("OnBroken got %v, want the error of AfterFlush", err)
-		}
-		if string(got) != "record" {
-			t.Fatalf("AfterFlush got the record %q, want the record of the durable state", got)
-		}
-		if err := s.Write(&b); !errors.Is(err, failed) {
-			t.Fatalf("Write after the break = %v, want the error of AfterFlush", err)
-		}
-		if err := s.Close(); !errors.Is(err, failed) {
-			t.Fatalf("Close = %v, want the error of AfterFlush", err)
-		}
-		again, err := kv.Open(fsys, "kv", kv.Options{Clock: clock.Real{}, Group: keyspace.Group})
-		if err != nil {
-			t.Fatalf("Open again: %v", err)
-		}
-		defer func() {
-			if err := again.Close(); err != nil {
-				t.Errorf("Close: %v", err)
-			}
-		}()
-		if rec, err := again.DurableApplied(); err != nil || string(rec) != "record" {
-			t.Fatalf("DurableApplied after the open = %q, %v, want the record of the flush", rec, err)
 		}
 	})
 }

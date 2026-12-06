@@ -188,6 +188,9 @@ type txLoad struct {
 	setup []txOp
 	// workers holds the entry point and the requests of each worker.
 	workers []txWorker
+	// aged are the requests that wait for the max_age of a Stream, which a
+	// run without a fault sends (withAged), or none.
+	aged []txOp
 }
 
 // txWorker is one worker of the load. It sends its requests one after the
@@ -346,10 +349,11 @@ func newTxLoad(seed Seed) txLoad {
 	sharedSteps = append(sharedSteps, p.types.insertSteps(typeShape)...)
 	sharedSteps = append(sharedSteps, exprInsertSteps(seed.Rand(streamExprShape))...)
 	sharedSteps = append(sharedSteps, p.ruleSharedSetup()...)
+	sharedSteps, sharedEmits := p.setupEvents("", sharedSteps)
 
 	l.setup = []txOp{
 		p.ddlOp(ddlSteps),
-		{method: MethodExecuteTx, steps: p.marked(sharedSteps), minLatestCatalog: true},
+		{method: MethodExecuteTx, steps: p.marked(sharedSteps), emits: sharedEmits, minLatestCatalog: true},
 	}
 	for _, tn := range p.tenants {
 		var tenantSteps []Step
@@ -357,7 +361,8 @@ func newTxLoad(seed Seed) txLoad {
 			tenantSteps = append(tenantSteps, p.hotRows(name, tn))
 		}
 		tenantSteps = append(tenantSteps, p.ruleTenantSetup(tn)...)
-		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), minLatestCatalog: true})
+		tenantSteps, tenantEmits := p.setupEvents(tn, tenantSteps)
+		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), emits: tenantEmits, minLatestCatalog: true})
 	}
 	for w := range workers {
 		rng := seed.Rand(streamWorker + uint64(w))
@@ -418,10 +423,7 @@ func newTxLoad(seed Seed) txLoad {
 		}
 		l.workers = append(l.workers, tw)
 	}
-	if seed.Rand(streamAged).IntN(agedOneIn) == 0 {
-		mid := len(l.workers[0].ops) / 2
-		l.workers[0].ops = slices.Insert(l.workers[0].ops, mid, p.agedEvents()...)
-	}
+	p.addStreamOps(seed.Rand(streamStreamShape), &l)
 	if len(l.workers) >= 2 && seed.Rand(streamBitmapMemProbe).IntN(bitmapMemProbeOneIn) == 0 {
 		// Place the bitmap working-memory probe mid-stream on worker 0 so it
 		// overlaps concurrent worker requests cleanly without stalling TestShortRun.

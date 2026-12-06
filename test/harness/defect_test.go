@@ -331,61 +331,63 @@ func TestRunFaultsReportsCommitLogDropsSecondShard(t *testing.T) {
 	}, harness.Size{Kills: 20}, "")
 }
 
-// The defects of the Streams run clock jumps. Of each two runs, one jumps
-// the clock of a run in the process, whose entries the load writes without a
-// server, and one jumps the clock of a server, whose load emits events,
-// truncates the Streams, purges tenants, and reads the Streams.
+// The defects of the Streams run the clock jumps of a server, whose load
+// emits events, truncates the Streams, purges tenants, and reads the
+// Streams. The runs in the process write no events through a server, so the
+// tests leave them out. Each load of a server has the requests that meet
+// these defects: each batch of its setup emits two events to one Stream with
+// the rows of the batch, a burst passes a limit of its Stream, and a batch
+// purges a tenant that has events. So each run on a server meets the defect,
+// and the size runs three of them.
+
+// serverClockJumps is the variant of the clock jumps of a server.
+const serverClockJumps = "as a server reads it"
 
 // TestRunFaultsReportsAStreamSeqThatDoesNotGrow runs clock jumps with a
 // defect of the Adjudicator: each event after the first of a Stream on a
-// shard gets the sequence number of the event before it. The load of a run
-// on a server emits many events to each Stream, so the history check finds
-// two events of a Stream and a tenant whose sequence numbers do not grow in
-// the commit order, and reports EV-1, in almost every run on a server.
+// shard gets the sequence number of the event before it. The second event of
+// each batch of the setup then has the sequence number of the first, and the
+// history check reports EV-1.
 func TestRunFaultsReportsAStreamSeqThatDoesNotGrow(t *testing.T) {
-	runDefect(t, "stream_seq_not_monotonic", "EV-1", harness.Size{ClockJumps: 10})
+	runDefectOf(t, "stream_seq_not_monotonic", ofInvariant("EV-1"), harness.Size{ClockJumps: 3}, serverClockJumps)
 }
 
 // TestRunFaultsReportsAStreamOverItsLimits runs clock jumps with a defect of
 // the Adjudicator: an EMIT checks neither max_size nor max_size_per_tenant.
-// A burst of the load emits more bytes than the limit of 1 MiB of its
+// The burst of the load emits more bytes than a limit of 1 MiB of its
 // Stream, so the Stream then holds more bytes than its limit, and the
-// history check reports EV-9. Most runs on a server send a burst.
+// history check reports EV-9.
 func TestRunFaultsReportsAStreamOverItsLimits(t *testing.T) {
-	runDefect(t, "stream_ignores_max_size", "EV-9", harness.Size{ClockJumps: 10})
+	runDefectOf(t, "stream_ignores_max_size", ofInvariant("EV-9"), harness.Size{ClockJumps: 3}, serverClockJumps)
 }
 
 // TestRunFaultsReportsAStreamThatIgnoresItsTenant runs clock jumps with a
 // defect of the statements: an event of a transaction with a tenant ID gets
 // the tenant of its TENANT clause, or no tenant without one, and a read of a
 // Stream with a tenant ID reads the events of every tenant of its shard. The
-// events of the load in a transaction with a tenant ID mostly leave out
-// TENANT, so the entry of such a transaction appends an event of no tenant,
-// and the history check reports TN-1 in almost every run on a server.
+// events of the setup of each tenant leave out TENANT, so the entry of the
+// setup appends events of no tenant, and the history check reports TN-1.
 func TestRunFaultsReportsAStreamThatIgnoresItsTenant(t *testing.T) {
-	runDefect(t, "stream_ignores_tenant", "TN-1", harness.Size{ClockJumps: 10})
+	runDefectOf(t, "stream_ignores_tenant", ofInvariant("TN-1"), harness.Size{ClockJumps: 3}, serverClockJumps)
 }
 
 // TestRunFaultsReportsAPurgeThatKeepsTheEventsOfItsTenant runs clock jumps
 // with a defect of the Adjudicator: PURGE TENANT keeps the events of the
-// tenant. A read after the purge, at the latest the read of every Stream of
-// each tenant in the last life, then returns an event of the tenant that an
-// entry before the purge appended, and the history check reports TN-2. A run
-// on a server meets the defect when the load purges a tenant that has events
-// in a Stream that keeps them until the end, which about one run in two
-// does.
+// tenant. The tenant that the load purges has the events of its setup, and
+// the read of every Stream in the last life then returns them, so the
+// history check reports TN-2.
 func TestRunFaultsReportsAPurgeThatKeepsTheEventsOfItsTenant(t *testing.T) {
-	runDefect(t, "purge_keeps_stream_events", "TN-2", harness.Size{ClockJumps: 30})
+	runDefectOf(t, "purge_keeps_stream_events", ofInvariant("TN-2"), harness.Size{ClockJumps: 3}, serverClockJumps)
 }
 
 // TestRunFaultsReportsEventsWithoutTableChangesOnAServer runs the kills of a
 // server with the defect of TestRunFaultsReportsEventsWithoutTableChanges.
-// The load of a server commits transactions that write rows and emit events
-// in one entry, and the State Machine of the server drops the rows of such
-// an entry. The last life of a run reads the state that the server kept at
-// its stop, and the model check of each shard reports TX-2. Most kills land
-// in the setup or early in the load, before the first such entry: about one
-// run in six meets the defect, so the size runs 36 kills of a server.
+// Each batch of the setup of a load writes rows and emits events in one
+// entry, and the State Machine of the server drops the rows of such an
+// entry. The last life of a run reads the state that the server kept at its
+// stop, and the model check of each shard reports TX-2. A kill in the setup
+// can land before these entries, so the size runs each of the six variants
+// of a kill of a server twice.
 func TestRunFaultsReportsEventsWithoutTableChangesOnAServer(t *testing.T) {
-	runDefectOf(t, "events_without_table_changes", ofInvariant("TX-2"), harness.Size{Kills: 36}, "of a server")
+	runDefectOf(t, "events_without_table_changes", ofInvariant("TX-2"), harness.Size{Kills: 12}, "of a server")
 }

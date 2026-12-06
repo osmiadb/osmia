@@ -197,9 +197,10 @@ const streamBitmapMemProbe uint64 = 1 << 39
 // requests leave the other streams of the worker as they are.
 const streamEvents uint64 = 1 << 40
 
-// streamAged decides whether a run on a server waits for the max_age of a
-// Stream between two of its events.
-const streamAged uint64 = 1 << 41
+// streamStreamShape decides the requests on the Streams that each load of a
+// run on a server has: its burst, its purge of a tenant, and whether it
+// waits for the max_age of a Stream.
+const streamStreamShape uint64 = 1 << 41
 
 // Rand returns the stream of random numbers with the number stream.
 func (s Seed) Rand(stream uint64) *rand.Rand {

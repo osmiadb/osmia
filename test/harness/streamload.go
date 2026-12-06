@@ -9,33 +9,41 @@ import (
 )
 
 // The load of the Streams of a run on a server. The setup creates the
-// Streams of loadStreams in its batch of DDL, with the tables. Their limits
-// are small, so that the load reaches them: a burst of large events passes
-// the max_size or the max_size_per_tenant of its Stream, which then rejects
-// the EMIT, or drops the oldest events of the shard or of the tenant. One
-// Stream keeps its events for max_age only.
+// Streams of loadStreams in its batch of DDL, with the tables, and each batch
+// of the setup that writes rows emits two events to a Stream that keeps
+// them: one with EMIT, and one with a structured EmitMutation. Each tenant
+// then has events, and each shard of the load has two events of one Stream.
+// The limits of the Streams are small, so that the load reaches them: a
+// burst of large events passes the max_size or the max_size_per_tenant of
+// its Stream, which then rejects the EMIT, or drops the oldest events of the
+// shard or of the tenant. One Stream keeps its events for max_age only.
 //
-// Between their other requests, the workers send requests on the Streams,
-// from streams of random numbers of their own (streamEvents):
+// Each load has one burst that passes a limit of its Stream, and a purge of a
+// tenant in the second half of a worker (addStreamOps). A burst writes more
+// than a MiB, so a load has only that one. Between their other requests, the
+// workers send more requests on the Streams, from streams of random numbers
+// of their own (streamEvents):
 //
 //   - a batch that writes rows, as writes does, and emits events in the same
 //     transaction: with EMIT, and with structured EmitMutations. It goes as a
 //     batch or as a Transaction, as the other batches do, unless it has a
 //     structured EmitMutation, which only a batch has,
 //   - a batch that only emits events,
-//   - a burst: a batch that emits large events to one Stream with a limit,
-//     more bytes than the limit,
 //   - a batch that truncates the events of a Stream, of its tenant, or of no
 //     tenant without a tenant ID, sometimes with an EMIT before or after the
 //     truncate, in the same transaction,
 //   - a Query that reads the events of a Stream: of its tenant, or of every
 //     tenant without a tenant ID.
 //
+// The last life reads every event of each Stream, and the events of each
+// tenant of the Stream that keeps them.
+//
 // The PURGE TENANT of the load (removal) deletes the events of the tenant in
-// each Stream too. In about one load in agedOneIn, a worker emits an event to
-// the Stream with max_age, waits for longer than the max_age, and emits
-// another, so that the Stream deletes the first event, at the latest when it
-// takes the second.
+// each Stream too. In about one load in agedOneIn, a run without a fault
+// emits an event to the Stream with max_age, waits for longer than the
+// max_age, and emits another, so that the Stream deletes the first event, at
+// the latest when it takes the second. The runs of the faults do not wait:
+// their clock jumps make the events old.
 //
 // An event of a batch with a tenant ID has the tenant of the batch: its EMIT
 // leaves out TENANT, or names the tenant of the batch. An event of a batch
@@ -115,19 +123,17 @@ func createStreamSteps() []Step {
 
 // streamOpOneIn says how often a worker sends a request on the Streams:
 // before each of its requests, in about one in streamOpOneIn.
-const streamOpOneIn = 4
+const streamOpOneIn = 20
 
 // The sizes of the payloads of the events. A small event has up to
 // smallPayload bytes after its tag. A burst has burstEvents events of
-// burstPayload to burstPayload+burstSpread bytes each, more than burstLimit
-// in all, so that it passes each limit of burstLimit of its Stream. A burst
-// goes to a Stream with such a limit.
+// burstPayload to burstPayload+burstSpread bytes each, more than 1 MiB in
+// all, so that it passes each limit of 1 MiB of its Stream.
 const (
 	smallPayload = 200
 	burstEvents  = 3
 	burstPayload = 360 << 10
 	burstSpread  = 40 << 10
-	burstLimit   = 1 << 20
 )
 
 // eventTypes are the TYPEs of the events of the load.
@@ -169,16 +175,12 @@ func (p *planner) streamOp(rng *rand.Rand) txOp {
 		return op
 	}
 	switch k := rng.IntN(100); {
-	case k < 40:
+	case k < 45:
 		events := p.events(rng, tn, 1+rng.IntN(2), false)
 		steps, emits := p.emitSteps(tn, events)
 		return batch(p.markedIn(tn, append(p.writes(rng, tn), steps...)), emits)
-	case k < 55:
+	case k < 62:
 		events := p.events(rng, tn, 1+rng.IntN(3), false)
-		steps, emits := p.emitSteps(tn, events)
-		return batch(p.markedIn(tn, steps), emits)
-	case k < 65:
-		events := p.events(rng, tn, burstEvents, true)
 		steps, emits := p.emitSteps(tn, events)
 		return batch(p.markedIn(tn, steps), emits)
 	case k < 75:
@@ -188,23 +190,13 @@ func (p *planner) streamOp(rng *rand.Rand) txOp {
 }
 
 // events returns n events of the next batch, with the tenant ID tn or with
-// none. With burst, they are large events to one Stream with a limit of 1
-// MiB. Otherwise they are small events to any Stream.
+// none, to any Stream. With burst, they are large events, more than 1 MiB in
+// all.
 func (p *planner) events(rng *rand.Rand, tn string, n int, burst bool) []loadEvent {
 	m := p.markers + 1
-	var stream string
-	if burst {
-		limited := slices.DeleteFunc(slices.Clone(loadStreams), func(s streamSpec) bool {
-			return s.maxSize > burstLimit && s.maxSizePerTenant != burstLimit
-		})
-		stream = limited[rng.IntN(len(limited))].name
-	}
 	out := make([]loadEvent, n)
 	for k := range out {
-		e := loadEvent{stream: stream, typ: eventTypes[rng.IntN(len(eventTypes))]}
-		if !burst {
-			e.stream = loadStreams[rng.IntN(len(loadStreams))].name
-		}
+		e := loadEvent{stream: loadStreams[rng.IntN(len(loadStreams))].name, typ: eventTypes[rng.IntN(len(eventTypes))]}
 		if rng.IntN(3) == 0 {
 			e.orderingKey = fmt.Sprintf("order:%d", rng.IntN(5))
 		}
@@ -307,6 +299,77 @@ func (p *planner) truncateStream(rng *rand.Rand, tn string) []Step {
 // agedOneIn says how often a load waits for the max_age of a Stream.
 const agedOneIn = 4
 
+// setupEvents returns steps, the statements of a batch of the setup with
+// the tenant ID tn, or with none, with an EMIT of an event to the Stream that
+// keeps its events, and the structured EmitMutation of another.
+func (p *planner) setupEvents(tn string, steps []Step) ([]Step, []Emit) {
+	events := make([]loadEvent, 2)
+	for k := range events {
+		events[k] = loadEvent{stream: keepStream, typ: eventTypes[k], payload: []byte(eventTag(p.markers+1, k)), structured: k == 1}
+	}
+	emit, emits := p.emitSteps(tn, events)
+	return append(steps, emit...), emits
+}
+
+// keepStream is the Stream of the load that keeps its events: no limit of it
+// is within the reach of the load, and it has no max_age.
+const keepStream = "ev_keep"
+
+// addStreamOps adds to l the requests on the Streams that each load has, with
+// the random numbers of rng: a burst that passes a limit of its Stream, as a
+// batch, and a purge of a tenant in the second half of the requests of a
+// worker. It also makes the requests that wait for the max_age of a Stream
+// in about one load in agedOneIn.
+func (p *planner) addStreamOps(rng *rand.Rand, l *txLoad) {
+	// The burst goes to a Stream that rejects it, or drops its oldest
+	// events, with a tenant whose limit it passes.
+	tn := p.tenants[rng.IntN(len(p.tenants))]
+	var stream string
+	switch rng.IntN(3) {
+	case 0:
+		stream = "ev_reject"
+		if rng.IntN(2) == 0 {
+			tn = ""
+		}
+	case 1:
+		stream = "ev_quota"
+	default:
+		stream = "ev_drop"
+		if rng.IntN(2) == 0 {
+			tn = ""
+		}
+	}
+	events := p.events(rng, tn, burstEvents, true)
+	for k := range events {
+		events[k].stream = stream
+	}
+	steps, emits := p.emitSteps(tn, events)
+	burst := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+	w := &l.workers[rng.IntN(len(l.workers))]
+	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), burst)
+
+	tn = p.tenants[rng.IntN(len(p.tenants))]
+	purge := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tn)}}})}
+	w = &l.workers[rng.IntN(len(l.workers))]
+	w.ops = slices.Insert(w.ops, len(w.ops)/2+rng.IntN(len(w.ops)/2+1), purge)
+
+	if rng.IntN(agedOneIn) == 0 {
+		l.aged = p.agedEvents()
+	}
+}
+
+// withAged returns l with its requests that wait for the max_age of a
+// Stream in the middle of the requests of its first worker.
+func (l txLoad) withAged() txLoad {
+	if len(l.aged) == 0 {
+		return l
+	}
+	l.workers = slices.Clone(l.workers)
+	w := &l.workers[0]
+	w.ops = slices.Insert(slices.Clone(w.ops), len(w.ops)/2, l.aged...)
+	return l
+}
+
 // agedEvents returns two batches without a tenant ID that emit an event to
 // the Stream of the load with max_age, the second after a wait for longer
 // than the max_age.
@@ -340,16 +403,15 @@ func (p *planner) streamRead(rng *rand.Rand, tn string) txOp {
 }
 
 // streamFinalReads returns the Queries that read every event of each Stream
-// of the load after the load: without a tenant ID, and with each tenant ID
-// of tenants.
+// of the load after the load, without a tenant ID, and the events of the
+// Stream that keeps them with each tenant ID of tenants.
 func streamFinalReads(tenants []string) []txOp {
 	var ops []txOp
 	for _, s := range loadStreams {
-		read := Step{SQL: "SELECT * FROM " + s.name}
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{read}})
-		for _, tn := range tenants {
-			ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{read}})
-		}
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + s.name}}})
+	}
+	for _, tn := range tenants {
+		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + keepStream}}})
 	}
 	return ops
 }

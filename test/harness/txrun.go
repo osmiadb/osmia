@@ -109,7 +109,7 @@ func RunServer(ctx context.Context, cfg ServerConfig) (*Result, error) {
 // and checks the record.
 func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) error {
 	lives := []serverLife{{load: true, small: true}, {small: true, sqlCLIPagination: true}}
-	_, err := runServerRun(ctx, serverRun{seed: seed, lives: lives, serial: true}, dir, res)
+	_, err := runServerRun(ctx, serverRun{seed: seed, lives: lives, serial: true, waits: true}, dir, res)
 	return err
 }
 

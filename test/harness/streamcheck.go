@@ -39,10 +39,10 @@ import (
 //     tenant, that an entry before it appended, or that an EMIT before it in
 //     the batch emitted. An entry deletes no event of the Stream layer that
 //     the index still holds. A read returns only the events of committed
-//     entries, and no event that an entry of a batch that succeeded before
-//     the read started deleted. A read in a life without load returns each
-//     event that the Streams hold at the end of that life, and only events
-//     that they held at its start.
+//     entries, and no event that the entry of a batch deleted at or before
+//     the commit of a batch that succeeded before the read started. A read
+//     in a life without load returns each event that the Streams hold at
+//     the end of that life, and only events that they held at its start.
 //   - EV-1: no two committed events have the same event ID, and a read and
 //     the answer of a commit give an event the ID, the sequence number, the
 //     times, and the content that its entry gives it. The sequence numbers
@@ -55,9 +55,11 @@ import (
 //   - TN-1: the events that the entry of a batch with a tenant ID appends
 //     have that tenant, and those of a batch without one have no tenant. A
 //     read with a tenant ID returns only events of that tenant.
-//   - TN-2: a read that started after a PURGE TENANT succeeded, or in a
-//     later life of the server, returns no event of its tenant that an entry
-//     before the purge appended.
+//   - TN-2: a read follows a PURGE TENANT when the purge committed at or
+//     before the commit of a batch that succeeded before the read started,
+//     which the purge itself can be, or in an earlier life of the server.
+//     Such a read returns no event of the tenant that an entry before the
+//     purge appended.
 //
 // The messages name the events by their tags (eventTag), and hold no
 // payload.
@@ -808,8 +810,13 @@ func (c *txChecker) checkStreamReads() error {
 	sc := c.streams
 	purges := c.purges()
 	quiet := c.quietLives()
+	done := c.done()
 	for i, op := range c.ops {
 		res := results(op)
+		// lower is the LSN of the latest commit of a batch that succeeded
+		// before the read started: the read sees the state at lower or
+		// after it.
+		lower, _, _ := c.window(i, done)
 		for j, s := range c.statements[i] {
 			name, ok := streamRead(s)
 			if !ok || j >= len(res) || op.Outcome != OK {
@@ -843,14 +850,14 @@ func (c *txChecker) checkStreamReads() error {
 					c.add("TN-1", "statement %d of operation %d with the tenant %s reads the event %s %s", j, op.ID, tn, ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant))
 				}
 				for _, p := range purges {
-					follows := c.ops[p.op].Request.Life < op.Request.Life || c.succeededBefore(p.op, op.Invoked)
+					follows := c.ops[p.op].Request.Life < op.Request.Life || p.lsn <= lower
 					if follows && ce.event.HasTenant && ce.event.Tenant == p.tenant && ce.lsn < p.lsn {
 						c.add("TN-2", "statement %d of operation %d reads the event %s of the tenant %s, which the committed entry at LSN %d appended before the PURGE TENANT of operation %d, committed at LSN %d", j, op.ID, ce.tag(), p.tenant, ce.lsn, c.ops[p.op].ID, p.lsn)
 						break
 					}
 				}
-				if ce.removedBy >= 0 && ce.removedAt > 0 && c.succeededBefore(ce.removedBy, op.Invoked) {
-					c.add("TX-2", "statement %d of operation %d reads the event %s, which the committed entry at LSN %d of operation %d deleted before the read started", j, op.ID, ce.tag(), ce.removedAt, c.ops[ce.removedBy].ID)
+				if ce.removedBy >= 0 && ce.removedAt > 0 && ce.removedAt <= lower {
+					c.add("TX-2", "statement %d of operation %d reads the event %s, which the committed entry at LSN %d of operation %d deleted, and a batch that succeeded before the read started committed at LSN %d", j, op.ID, ce.tag(), ce.removedAt, c.ops[ce.removedBy].ID, lower)
 				}
 			}
 			if lo, hi, ok := quiet(op.Request.Life); ok && len(res[j].Rows) == len(read) && len(op.Request.Steps[j].Params) == 0 {
@@ -859,21 +866,6 @@ func (c *txChecker) checkStreamReads() error {
 		}
 	}
 	return nil
-}
-
-// succeededBefore reports whether the batch of operation i, or a send of its
-// idempotency key, succeeded before the event at the index at of the history,
-// with its one commit.
-func (c *txChecker) succeededBefore(i, at int) bool {
-	if len(c.committed[i]) != 1 {
-		return false
-	}
-	for _, j := range c.sends(i) {
-		if c.ops[j].Outcome == OK && c.ops[j].Ended >= 0 && c.ops[j].Ended < at {
-			return true
-		}
-	}
-	return false
 }
 
 // checkReadOrder checks the read statement j of operation i of the Stream

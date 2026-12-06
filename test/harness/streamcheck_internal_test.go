@@ -262,6 +262,23 @@ func TestStreamChecksReportAPurgeThatKeepsEvents(t *testing.T) {
 	wantStreamViolation(t, vs, "TN-2", "reads the event e1.0 of the tenant tenant-a")
 }
 
+// TN-2 and TX-2: a read follows a PURGE TENANT when the purge committed at
+// or before the commit of a batch that succeeded before the read started,
+// also when the answer of the purge is lost. Such a read returns no event of
+// the tenant that the purge deleted.
+func TestStreamChecksReportAReadAfterAPurgeWhoseAnswerIsLost(t *testing.T) {
+	h := goodStreamHistory(t)
+	h.ops[opStreamPurgeA].Outcome, h.ops[opStreamPurgeA].Response = Unknown, nil
+	h.ops[opStreamPurgeA].Invoked, h.ops[opStreamPurgeA].Ended = 9, 13
+	// The emit of tenant B commits at LSN 5, after the purge at LSN 4, and
+	// succeeds before the read starts.
+	h.ops[opStreamEmitB].Invoked, h.ops[opStreamEmitB].Ended = 10, 11
+	h.ops[opStreamReadAfterPurge].Response = &Response{Results: []StepResult{readResult(eventA1, event0)}}
+	vs := h.check()
+	wantStreamViolation(t, vs, "TN-2", "reads the event e1.0 of the tenant tenant-a, which the committed entry at LSN 1 appended before the PURGE TENANT of operation 5, committed at LSN 4")
+	wantStreamViolation(t, vs, "TX-2", "reads the event e1.0, which the committed entry at LSN 4 of operation 5 deleted, and a batch that succeeded before the read started committed at LSN 5")
+}
+
 // TX-2: a read returns no event that a batch that succeeded before it
 // deleted, and a read after the load returns each event that the Stream
 // holds.
@@ -271,7 +288,7 @@ func TestStreamChecksReportAReadOfADeletedEvent(t *testing.T) {
 	// deleted it before the read started.
 	h.ops[opStreamReadAfterPurge].Response = &Response{Results: []StepResult{readResult(event0, eventA2)}}
 	vs := h.check()
-	wantStreamViolation(t, vs, "TX-2", "reads the event e2.0, which the committed entry at LSN 4 of operation 5 deleted before the read started")
+	wantStreamViolation(t, vs, "TX-2", "reads the event e2.0, which the committed entry at LSN 4 of operation 5 deleted, and a batch that succeeded before the read started committed at LSN 4")
 
 	// The read after the purge is the read of a life without load, after a
 	// restart: it misses an event that the Stream holds.

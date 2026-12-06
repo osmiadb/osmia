@@ -68,6 +68,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		return req, failure, nil
 	}
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(nil, nil))
+	req.BitmapEdits = t.writes.bitmapEdits()
 	if t.gaveIDs {
 		req.Marks = []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}}
 	}

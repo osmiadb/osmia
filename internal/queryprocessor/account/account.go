@@ -224,6 +224,10 @@ func (t *Transaction) Replace(key, old, value []byte) error {
 // writes. value is nil for a delete.
 func (t *Transaction) Unwrite(key, value []byte) { t.writes -= WriteSize(key, value) }
 
+// UnwriteOfSize removes a write at key of size bytes from the count of the
+// writes.
+func (t *Transaction) UnwriteOfSize(key []byte, size int) { t.writes -= int64(len(key) + size) }
+
 // changeWrites removes the size removed from the count of the writes, and
 // adds the size added, unless the count grows over WritesMax, or grows when
 // t failed before.

@@ -24,6 +24,14 @@
 // transaction keeps the table with each write of a row. When the catalog
 // changed before the commit, it builds the row again through the table,
 // with the new definition.
+//
+// Single-column bitmap indexes and internal monotonic row IDs are maintained
+// through BitmapTxn (ApplyBitmap), evaluated with 3-valued (True, False)
+// RoaringBitmap algebra (EvalBitmap), ordered via 0x01 reverse entries
+// (ScanBitmap), and key-order paginated over 0x00 chunks with row_id_map PK
+// tie-breaking and a 64 MiB per-page scanned-byte cutoff (ScanBitmapPage).
+// Tables without bitmap indexes write no row_id_counter, row_id_map, or
+// table_row row ID tag.
 package access
 
 import (
@@ -163,11 +171,17 @@ const defectNullInNotNull = "null_in_not_null_column"
 
 // Row is a row of a table: its values, one for each column of the table in
 // the order of its columns, and its key. A Row from Encode also has the
-// value that the table stores.
+// value that the table stores. rowID is the internal monotonic row ID for
+// tables with single-column bitmap indexes (0 when absent).
 type Row struct {
 	Values     []types.Value
 	key, value []byte
+	rowID      uint64
 }
+
+// RowID returns the internal row ID of r, or 0 when r belongs to a table
+// without single-column bitmap indexes.
+func (r Row) RowID() uint64 { return r.rowID }
 
 // columnError returns err, the failure of the check of the value of the
 // column c of a row of t, with the column and the table in front of its

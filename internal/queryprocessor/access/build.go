@@ -29,7 +29,7 @@ func (t *rows) BuildPut(c catalog.Reader, key, value []byte) ([]byte, []byte, er
 	if err != nil {
 		return nil, nil, err
 	}
-	values, err := old.DecodeRow(key, value)
+	values, rowID, err := old.DecodeRowWithID(key, value)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -37,7 +37,11 @@ func (t *rows) BuildPut(c catalog.Reader, key, value []byte) ([]byte, []byte, er
 	if err != nil {
 		return nil, nil, err
 	}
-	return row.key, row.value, nil
+	val := row.value
+	if rowID != 0 {
+		val = prependRowID(val, rowID)
+	}
+	return row.key, val, nil
 }
 
 // BuildDelete returns the key of the row with the key key in t, built again

@@ -39,11 +39,11 @@ func Conflict(tx Txn, acct *account.Statement, t Table, k Key, row Row) (old Row
 	if err := acct.Pass(len(key) + len(value)); err != nil {
 		return Row{}, false, err
 	}
-	values, err := t.DecodeRow(key, value)
+	values, rowID, err := t.DecodeRowWithID(key, value)
 	if err != nil {
 		return Row{}, false, err
 	}
-	return Row{Values: values, key: bytes.Clone(key)}, true, nil
+	return Row{Values: values, key: bytes.Clone(key), rowID: rowID}, true, nil
 }
 
 // uniqueRowKey returns the key of the row of t whose entry of the unique

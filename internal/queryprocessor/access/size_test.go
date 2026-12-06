@@ -40,6 +40,10 @@ func wantSizes(t *testing.T, m *memTxn, tbl Table) (Size, map[string]Size) {
 			_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix(key, tbl.Def.HasTenant())
 		case keyspace.AutoIncrementGroupSpan(id).Contains(key):
 			_, _, kt, err = keyspace.DecodeAutoIncrementKey(key, tbl.Def.HasTenant())
+		case keyspace.RowIdMapGroupSpan(id).Contains(key):
+			_, kt, _, err = keyspace.DecodeRowIdMapKey(key, tbl.Def.HasTenant())
+		case keyspace.RowIdCounterGroupSpan(id).Contains(key):
+			_, kt, err = keyspace.DecodeRowIdCounterKey(key, tbl.Def.HasTenant())
 		default:
 			continue
 		}
@@ -99,6 +103,16 @@ func TestTheSizeOfATableCountsEachKeyOfTheTable(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.keys[string(key)] = []byte{1, 2, 3}
+			rcKey, err := keyspace.RowIdCounterKey(uint64(tbl.Def.ID), kt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.keys[string(rcKey)] = []byte{0x08, 0x2a}
+			rmKey, err := keyspace.RowIdMapKey(uint64(tbl.Def.ID), kt, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.keys[string(rmKey)] = []byte{0x01, 0x02, 0x03, 0x04}
 		}
 		look := catalog.Scan(m.scan)
 		total, tenants := wantSizes(t, m, tbl)

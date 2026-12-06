@@ -5,11 +5,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -41,6 +46,10 @@ type counterUse struct {
 	// taken is the highest number that the transaction took from the
 	// counter, and saved the highest one of those that Unsaved returned.
 	taken, saved uint64
+	// internal is true for internal row_id_counter uses whose numbers never
+	// leave the DB and therefore do not require SaveNumbers on interactive
+	// transactions.
+	internal bool
 }
 
 // inserted is the last row that a transaction added to a table, with the
@@ -89,6 +98,46 @@ func (t *Tx) RaiseCounter(m commitrequest.Mark, limit, n uint64) error {
 	return t.lead.RaiseCounter(t.acct.Request().Context(), m, limit, n)
 }
 
+var rowIDCounterPrefix = func() []byte {
+	field := (&internalv1.RowIdCounter{}).ProtoReflect().Descriptor().Fields().ByName("highest_row_id")
+	return protowire.AppendTag(nil, field.Number(), protowire.VarintType)
+}()
+
+// RowIDCounterMark returns the commitrequest.Mark that writes a RowIdCounter
+// value at key (of kind keys.RowIdCounter) with commitrequest.Counter.
+func RowIDCounterMark(key []byte) commitrequest.Mark {
+	return commitrequest.Mark{Key: key, Prefix: rowIDCounterPrefix, Value: commitrequest.Counter}
+}
+
+// TakeRowID allocates the next monotonic uint64 row ID (1..math.MaxUint64) for
+// tableID and ten, failing with VALUE_OUT_OF_RANGE once the counter has reached
+// math.MaxUint64. Row IDs are internal and never leave the DB, so TakeRowID
+// does not enqueue the counter for SaveNumbers on interactive transactions.
+func (t *Tx) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
+	key, err := keyspace.RowIdCounterKey(uint64(tableID), ten)
+	if err != nil {
+		return 0, err
+	}
+	m := RowIDCounterMark(key)
+	u, err := t.counter(m)
+	if err != nil {
+		return 0, err
+	}
+	u.internal = true
+	n, err := t.lead.TakeNumber(t.acct.Request().Context(), m, math.MaxUint64, t.snapshot.LSN())
+	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
+		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the row ID counter of the table; run the transaction again from its begin"), err)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the row ID counter of the table reached its maximum value %d and has no row ID for the row", uint64(math.MaxUint64)))
+	}
+	u.taken = max(u.taken, n)
+	return n, nil
+}
+
 // counter returns the use of the counter of the mark m by t. The first use
 // counts the mark as a write in the account.
 func (t *Tx) counter(m commitrequest.Mark) (*counterUse, error) {
@@ -127,6 +176,9 @@ func counterSize(m commitrequest.Mark) int {
 func (t *Tx) Unsaved() []commitrequest.Save {
 	var saves []commitrequest.Save
 	for _, u := range t.counterOrder {
+		if u.internal {
+			continue
+		}
 		if u.taken > u.saved {
 			saves = append(saves, commitrequest.Save{Mark: u.mark, Number: u.taken})
 			u.saved = u.taken

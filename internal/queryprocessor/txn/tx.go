@@ -24,6 +24,14 @@
 // of their own. When the account refuses a write or a read, the transaction
 // fails, and each later read returns the failure.
 //
+// Forward single-column bitmap chunk edits (SetBitmapBit and ClearBitmapBit)
+// are buffered per 0x00 chunk key, cleared by covering DeleteRange calls,
+// charged deterministically against WritesMax, merged canonically onto
+// snapshot chunks during Get and forward/reverse Scan (eliding chunks that
+// become empty), and emitted as sorted commitrequest.BitmapEdit entries on
+// Request. Internal monotonic row IDs (TakeRowID) use Counter marks without
+// enqueueing SaveNumbers on interactive transactions.
+//
 // A transaction with an idempotency key writes the record of the key at its
 // commit, in the entry of the commit. The Adjudicator fills the commit time
 // and the expiry time of the record with a mark, so the record has the
@@ -44,6 +52,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -287,9 +296,31 @@ type writesOver struct {
 	state State
 }
 
-// Get returns the last write of t at key, or the value in the state when t
-// did not delete a range that holds key.
+// Get returns the last write of t at key, merging buffered bitmap edits onto
+// the snapshot chunk when present, or the value in the state when t did not
+// delete a range that holds key. Chunks that become empty after applying
+// buffered bitmap edits are elided (found == false).
 func (o writesOver) Get(key []byte) ([]byte, bool, error) {
+	if e, ok := o.t.writes.bitmap(key); ok {
+		var base []byte
+		if !o.t.writes.dropped(key) {
+			v, found, err := o.state.Get(key)
+			if err != nil {
+				return nil, false, err
+			}
+			if found {
+				base = v
+			}
+		}
+		merged, err := bitmap.ApplyChunk(base, e.set, e.clear)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(merged) == 0 {
+			return nil, false, nil
+		}
+		return merged, true, nil
+	}
 	if w, ok := o.t.writes.get(key); ok {
 		return w.value, !w.deleted, nil
 	}
@@ -436,27 +467,47 @@ type reverseScanner interface {
 	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error
 }
 
+// emitPending delivers one buffered write or merged bitmap chunk to fn.
+func (o writesOver) emitPending(p pendingOverlay, base []byte, hasBase bool, fn func(key, value []byte) error) error {
+	key := []byte(p.key)
+	if !p.isBitmap {
+		if w, _ := o.t.writes.get(key); !w.deleted {
+			return fn(key, w.value)
+		}
+		return nil
+	}
+	e, _ := o.t.writes.bitmap(key)
+	if !hasBase || o.t.writes.dropped(key) {
+		base = nil
+	}
+	merged, err := bitmap.ApplyChunk(base, e.set, e.clear)
+	if err != nil {
+		return err
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	return fn(key, merged)
+}
+
 // ScanReverse calls fn with each key from lower up to upper and its value, in
-// the reverse order of the keys: the last write of t at the key, or the value
-// in state when t did not delete a range that holds the key.
+// the reverse order of the keys: the last write or merged bitmap chunk of t at
+// the key, or the value in state when t did not delete a range that holds the
+// key.
 func (o writesOver) ScanReverse(state reverseScanner, lower, upper []byte, fn func(key, value []byte) error) error {
 	t := o.t
-	// pending holds the keys of the range that t wrote, in ascending order;
-	// we consume it from the end for reverse key order.
-	pending := t.writes.keys(lower, upper)
-	// written passes to fn each key of pending after limit that t put, in
-	// descending order, and every remaining key when limit is nil.
+	// pending holds the keys of the range that t wrote or bitmap-edited, in
+	// ascending order; we consume it from the end for reverse key order.
+	pending := t.writes.overlayKeys(lower, upper)
 	written := func(limit []byte) error {
 		for len(pending) > 0 {
-			k := pending[len(pending)-1]
-			if limit != nil && k <= string(limit) {
+			p := pending[len(pending)-1]
+			if limit != nil && p.key <= string(limit) {
 				break
 			}
 			pending = pending[:len(pending)-1]
-			if w, _ := t.writes.get([]byte(k)); !w.deleted {
-				if err := fn([]byte(k), w.value); err != nil {
-					return err
-				}
+			if err := o.emitPending(p, nil, false, fn); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -465,17 +516,15 @@ func (o writesOver) ScanReverse(state reverseScanner, lower, upper []byte, fn fu
 		if err := written(key); err != nil {
 			return err
 		}
-		if len(pending) == 0 || pending[len(pending)-1] != string(key) {
+		if len(pending) == 0 || pending[len(pending)-1].key != string(key) {
 			if t.writes.dropped(key) {
 				return nil
 			}
 			return fn(key, value)
 		}
+		p := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if w, _ := t.writes.get(key); !w.deleted {
-			return fn(key, w.value)
-		}
-		return nil
+		return o.emitPending(p, value, true, fn)
 	})
 	if err != nil {
 		return err
@@ -484,23 +533,17 @@ func (o writesOver) ScanReverse(state reverseScanner, lower, upper []byte, fn fu
 }
 
 // Scan calls fn with each key from lower up to upper and its value, in the
-// order of the keys: the last write of t at the key, or the value in the
-// state when t did not delete a range that holds the key.
+// order of the keys: the last write or merged bitmap chunk of t at the key, or
+// the value in the state when t did not delete a range that holds the key.
 func (o writesOver) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
 	t := o.t
-	// pending holds the keys of the range that t wrote, which the scan has
-	// not passed yet.
-	pending := t.writes.keys(lower, upper)
-	// written passes to fn each key of pending before limit that t put, and
-	// every key of pending when limit is nil.
+	pending := t.writes.overlayKeys(lower, upper)
 	written := func(limit []byte) error {
-		for len(pending) > 0 && (limit == nil || pending[0] < string(limit)) {
-			k := pending[0]
+		for len(pending) > 0 && (limit == nil || pending[0].key < string(limit)) {
+			p := pending[0]
 			pending = pending[1:]
-			if w, _ := t.writes.get([]byte(k)); !w.deleted {
-				if err := fn([]byte(k), w.value); err != nil {
-					return err
-				}
+			if err := o.emitPending(p, nil, false, fn); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -509,22 +552,34 @@ func (o writesOver) Scan(lower, upper []byte, fn func(key, value []byte) error) 
 		if err := written(key); err != nil {
 			return err
 		}
-		if len(pending) == 0 || pending[0] != string(key) {
+		if len(pending) == 0 || pending[0].key != string(key) {
 			if t.writes.dropped(key) {
 				return nil
 			}
 			return fn(key, value)
 		}
+		p := pending[0]
 		pending = pending[1:]
-		if w, _ := t.writes.get(key); !w.deleted {
-			return fn(key, w.value)
-		}
-		return nil
+		return o.emitPending(p, value, true, fn)
 	})
 	if err != nil {
 		return err
 	}
 	return written(nil)
+}
+
+// SetBitmapBit buffers setting bit offset (0..4095) in the 4,096-bit forward
+// bitmap chunk at chunkKey. It fails with TX_TOO_LARGE when the writes of t
+// would grow over WritesMax.
+func (t *Tx) SetBitmapBit(chunkKey []byte, offset uint16) error {
+	return t.writes.editBitmap(chunkKey, offset, true)
+}
+
+// ClearBitmapBit buffers clearing bit offset (0..4095) in the 4,096-bit forward
+// bitmap chunk at chunkKey. It fails with TX_TOO_LARGE when the writes of t
+// would grow over WritesMax.
+func (t *Tx) ClearBitmapBit(chunkKey []byte, offset uint16) error {
+	return t.writes.editBitmap(chunkKey, offset, false)
 }
 
 // Put writes value at key. When the writes of t would grow over their
@@ -742,6 +797,9 @@ func (t *Tx) Recount() error {
 	var writes, reads int64
 	for k, w := range t.writes.writes {
 		writes += account.WriteSize([]byte(k), w.value)
+	}
+	for k := range t.writes.bitmaps {
+		writes += int64(len(k) + bitmap.ChunkBitmapEncodedBytes)
 	}
 	if t.record != nil {
 		writes += int64(len(t.record.Key) + markSize(*t.record))

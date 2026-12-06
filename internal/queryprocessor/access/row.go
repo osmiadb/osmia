@@ -169,8 +169,9 @@ func tenantSpans(t *catalog.Table, id tenant.ID) ([]keyspace.Span, error) {
 }
 
 // tenantKeySpans returns the spans of the rows of t with the tenant part
-// kt, and of their index entries, unique entries, and entries of the keys
-// of the REF columns, in that order.
+// kt, and of their index entries, unique entries, entries of the keys of the
+// REF columns, and row_id_map entries, in that order. It preserves
+// row_id_counter and auto_increment counters.
 func tenantKeySpans(t *catalog.Table, kt keyspace.Tenant) ([]keyspace.Span, error) {
 	rows, err := keyspace.TableRowSpan(uint64(t.ID), kt.Scope())
 	if err != nil {
@@ -198,6 +199,11 @@ func tenantKeySpans(t *catalog.Table, kt keyspace.Tenant) ([]keyspace.Span, erro
 		}
 		spans = append(spans, s)
 	}
+	rowIDMap, err := keyspace.RowIdMapSpan(uint64(t.ID), kt.Scope())
+	if err != nil {
+		return nil, err
+	}
+	spans = append(spans, rowIDMap)
 	return spans, nil
 }
 
@@ -834,44 +840,81 @@ func decodeInt128(b []byte) (hi int64, lo uint64, err error) {
 	return int64(binary.BigEndian.Uint64(full[:8])), binary.BigEndian.Uint64(full[8:]), nil
 }
 
+// prependRowID encodes [0x00, uvarint(rowID)] before the user-column bytes of
+// a table_row value.
+func prependRowID(value []byte, rowID uint64) []byte {
+	prefixLen := 1 + uvarintLen(rowID)
+	out := make([]byte, prefixLen+len(value))
+	out[0] = 0x00
+	binary.PutUvarint(out[1:], rowID)
+	copy(out[prefixLen:], value)
+	return out
+}
+
+// decodeRowIDPrefix checks whether value begins with the internal row ID tag
+// [0x00, uvarint(rowID)] (with rowID >= 1 in shortest varint form) and returns
+// the decoded row ID and remaining user-column bytes.
+func decodeRowIDPrefix(tableID catalog.ObjectID, value []byte) (rowID uint64, rest []byte, err error) {
+	if len(value) == 0 || value[0] != 0x00 {
+		return 0, value, nil
+	}
+	id, n := uvarint(value[1:])
+	if n == 0 || id == 0 {
+		return 0, nil, fmt.Errorf("decode the value of a row of the table %d: the row ID prefix after tag 0 is not a positive varint in its shortest form", tableID)
+	}
+	return id, value[1+n:], nil
+}
+
 // DecodeRow returns the values of the row of t with the key and the value,
 // one for each column of t, in the order of its columns. It reads the rows
 // of every tenant, whatever the tenant of the transaction is. It skips the
-// field of a column that t does not have. It fails when the value has no
-// field of a column of t whose value the key does not hold.
+// internal row ID prefix when present and skips the field of a column that t
+// does not have. It fails when the value has no field of a column of t whose
+// value the key does not hold.
 func (tbl Table) DecodeRow(key, value []byte) ([]types.Value, error) {
+	values, _, err := tbl.DecodeRowWithID(key, value)
+	return values, err
+}
+
+// DecodeRowWithID decodes a table_row key and value, returning both the user
+// column values and the internal row ID (0 when the value has no row ID tag).
+func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, uint64, error) {
 	t, d := tbl.Def, tbl.rowDecoder()
 	row, err := d.decodeKey(t, key)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	rowID, rest, err := decodeRowIDPrefix(t.ID, value)
+	if err != nil {
+		return nil, 0, err
 	}
 	seen := make([]bool, len(t.Columns))
 	var last uint64
 	// next is the first column of d.byID whose ID is not before the ID of
 	// the field: the IDs of the fields only grow.
 	next := 0
-	for rest := value; len(rest) > 0; {
+	for len(rest) > 0 {
 		at := len(value) - len(rest)
 		id, n := uvarint(rest)
 		switch {
 		case n == 0:
-			return nil, fmt.Errorf("decode the value of a row of the table %d: the column ID of the field at the position %d is not a varint in its shortest form", t.ID, at)
+			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the column ID of the field at the position %d is not a varint in its shortest form", t.ID, at)
 		case id == 0 || id > uint64(t.MaxColumnID):
-			return nil, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, id, t.MaxColumnID)
+			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, id, t.MaxColumnID)
 		case id <= last:
-			return nil, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d after the column ID %d", t.ID, at, id, last)
+			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d after the column ID %d", t.ID, at, id, last)
 		}
 		last = id
 		rest = rest[n:]
 		header, n := uvarint(rest)
 		if n == 0 {
-			return nil, fmt.Errorf("decode the value of a row of the table %d: the header of the field of the column ID %d is not a varint in its shortest form", t.ID, id)
+			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the header of the field of the column ID %d is not a varint in its shortest form", t.ID, id)
 		}
 		rest = rest[n:]
 		var payload []byte
 		if header > 0 {
 			if header-1 > uint64(len(rest)) {
-				return nil, fmt.Errorf("decode the value of a row of the table %d: the field of the column ID %d has %d bytes, and the value has %d bytes after its header", t.ID, id, header-1, len(rest))
+				return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the field of the column ID %d has %d bytes, and the value has %d bytes after its header", t.ID, id, header-1, len(rest))
 			}
 			payload, rest = rest[:header-1], rest[header-1:]
 		}
@@ -884,21 +927,21 @@ func (tbl Table) DecodeRow(key, value []byte) ([]types.Value, error) {
 		pos := d.byID[next].pos
 		c := t.Columns[pos]
 		if d.inKey[pos] {
-			return nil, fmt.Errorf("decode the value of a row of the table %d: the value has a field of the column %q, whose value the key holds", t.ID, c.Name)
+			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the value has a field of the column %q, whose value the key holds", t.ID, c.Name)
 		}
 		v, err := decodeField(c, header == 0, payload)
 		if err != nil {
-			return nil, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", t.ID, c.Name, err)
+			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", t.ID, c.Name, err)
 		}
 		row[pos] = v
 		seen[pos] = true
 	}
 	for pos, c := range t.Columns {
 		if !seen[pos] && !d.inKey[pos] {
-			return nil, fmt.Errorf("decode the value of a row of the table %d: the value has no field of the column %q", t.ID, c.Name)
+			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the value has no field of the column %q", t.ID, c.Name)
 		}
 	}
-	return row, nil
+	return row, rowID, nil
 }
 
 // decodeField returns the value of the column c in a field: NULL when null

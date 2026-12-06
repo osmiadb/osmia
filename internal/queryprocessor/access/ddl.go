@@ -169,14 +169,25 @@ func PurgeTenant(id tenant.ID) txn.Ranges { return purge{id: id} }
 // purge is the delete of PURGE TENANT of one tenant.
 type purge struct{ id tenant.ID }
 
-// Build returns the spans of the tenant in the catalog whose tables are
-// tables.
-func (p purge) Build(tables []*catalog.Table) ([]keyspace.Span, error) {
-	s, ok := p.id.Get()
+// TruncateTenantSpans returns the key spans deleted by TRUNCATE TABLE ... FOR
+// TENANT for tenant id in table t: table_row, index_entry, unique_entry,
+// ref_key, and row_id_map. It preserves auto_increment and row_id_counter so
+// post-TRUNCATE inserts never reuse prior numbers or row IDs.
+func TruncateTenantSpans(t *catalog.Table, id tenant.ID) ([]keyspace.Span, error) {
+	return tenantSpans(t, id)
+}
+
+// PurgeTenantSpans returns the key spans deleted by PURGE TENANT for tenant id
+// across tables: idempotency keys plus, for every tenanted table, table_row,
+// index_entry, unique_entry, ref_key, row_id_map, auto_increment, and
+// row_id_counter.
+func PurgeTenantSpans(tables []*catalog.Table, id tenant.ID) ([]keyspace.Span, error) {
+	s, ok := id.Get()
 	if !ok {
 		return nil, errors.New("PURGE TENANT has no tenant ID")
 	}
-	idempotency, err := keyspace.IdempotencyKeySpan(keyspace.ForTenant(s).Scope())
+	scope := keyspace.ForTenant(s).Scope()
+	idempotency, err := keyspace.IdempotencyKeySpan(scope)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +197,7 @@ func (p purge) Build(tables []*catalog.Table) ([]keyspace.Span, error) {
 		if !t.HasTenant() {
 			continue
 		}
-		ts, err := tenantSpans(t, p.id)
+		ts, err := tenantSpans(t, id)
 		if err != nil {
 			return nil, err
 		}
@@ -195,17 +206,28 @@ func (p purge) Build(tables []*catalog.Table) ([]keyspace.Span, error) {
 			if !c.AutoIncrement {
 				continue
 			}
-			counters, err := keyspace.AutoIncrementSpan(uint64(t.ID), uint64(c.ID), keyspace.ForTenant(s).Scope())
+			counters, err := keyspace.AutoIncrementSpan(uint64(t.ID), uint64(c.ID), scope)
 			if err != nil {
 				return nil, err
 			}
 			spans = append(spans, counters)
 		}
+		rowIDCounter, err := keyspace.RowIdCounterSpan(uint64(t.ID), scope)
+		if err != nil {
+			return nil, err
+		}
+		spans = append(spans, rowIDCounter)
 		if keepLater {
 			break
 		}
 	}
 	return spans, nil
+}
+
+// Build returns the spans of the tenant in the catalog whose tables are
+// tables.
+func (p purge) Build(tables []*catalog.Table) ([]keyspace.Span, error) {
+	return PurgeTenantSpans(tables, p.id)
 }
 
 // defectPurgeKeepsLaterTables is the defect of the test-only build that
@@ -225,19 +247,24 @@ func deleteSpans(tx Txn, spans []keyspace.Span) {
 func RowSpan(id catalog.ObjectID) keyspace.Span { return keyspace.TableRowGroupSpan(uint64(id)) }
 
 // TableSpans returns the spans that hold every key of the table id: the
-// rows, the index entries, the unique entries, and the counters of the
-// AUTO_INCREMENT columns, in that order. They hold no key of another table,
-// and the keys of every tenant.
+// rows, the index entries, the unique entries, the row ID map, the counters of
+// the AUTO_INCREMENT columns, and the row ID counter, in that order. They hold
+// no key of another table, and the keys of every tenant.
 func TableSpans(id catalog.ObjectID) []keyspace.Span {
-	return append(rowSpans(id), keyspace.AutoIncrementGroupSpan(uint64(id)))
+	return append(rowSpans(id),
+		keyspace.AutoIncrementGroupSpan(uint64(id)),
+		keyspace.RowIdCounterGroupSpan(uint64(id)),
+	)
 }
 
-// rowSpans returns the spans of the rows, the index entries, and the unique
-// entries of the table id, of every tenant, in that order.
+// rowSpans returns the spans of the rows, the index entries, the unique
+// entries, and the row ID map of the table id, of every tenant, in that order.
+// It excludes auto_increment and row_id_counter so TRUNCATE preserves counters.
 func rowSpans(id catalog.ObjectID) []keyspace.Span {
 	return []keyspace.Span{
 		keyspace.TableRowGroupSpan(uint64(id)),
 		keyspace.IndexEntryGroupSpan(uint64(id)),
 		keyspace.UniqueEntryGroupSpan(uint64(id)),
+		keyspace.RowIdMapGroupSpan(uint64(id)),
 	}
 }

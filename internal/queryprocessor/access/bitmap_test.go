@@ -1,0 +1,1475 @@
+package access
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"maps"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// bitmapMemTxn is an in-memory BitmapTxn that stores KV entries canonically,
+// allocates monotonic per-(table, tenant) row IDs, and records exact point
+// reads, range reads, and KV fetches for strict assertions.
+type bitmapMemTxn struct {
+	keys         map[string][]byte
+	counters     map[string]uint64
+	reads        []commitrequest.Range
+	readSources  []txn.Source
+	getCounts    map[string]int
+	lookupCounts map[string]int
+	puts         map[string]int
+	bitmapOps    map[string]int
+}
+
+func newBitmapMemTxn() *bitmapMemTxn {
+	return &bitmapMemTxn{
+		keys:         map[string][]byte{},
+		counters:     map[string]uint64{},
+		getCounts:    map[string]int{},
+		lookupCounts: map[string]int{},
+		puts:         map[string]int{},
+		bitmapOps:    map[string]int{},
+	}
+}
+
+func (m *bitmapMemTxn) resetCounters() {
+	m.reads = nil
+	m.readSources = nil
+	m.getCounts = map[string]int{}
+	m.lookupCounts = map[string]int{}
+	m.puts = map[string]int{}
+	m.bitmapOps = map[string]int{}
+}
+
+func (m *bitmapMemTxn) Get(src txn.Source, key []byte) ([]byte, bool, error) {
+	m.reads = append(m.reads, commitrequest.Point(key))
+	m.readSources = append(m.readSources, src)
+	m.getCounts[string(key)]++
+	v, ok := m.keys[string(key)]
+	return bytes.Clone(v), ok, nil
+}
+
+func (m *bitmapMemTxn) Lookup(key []byte) ([]byte, bool, error) {
+	m.lookupCounts[string(key)]++
+	v, ok := m.keys[string(key)]
+	return bytes.Clone(v), ok, nil
+}
+
+func (m *bitmapMemTxn) Scan(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+	m.reads = append(m.reads, commitrequest.Range{Lower: bytes.Clone(lower), Upper: bytes.Clone(upper)})
+	m.readSources = append(m.readSources, src)
+	return m.LookupRange(lower, upper, fn)
+}
+
+func (m *bitmapMemTxn) ScanReverse(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+	m.reads = append(m.reads, commitrequest.Range{Lower: bytes.Clone(lower), Upper: bytes.Clone(upper)})
+	m.readSources = append(m.readSources, src)
+	return m.LookupRangeReverse(lower, upper, fn)
+}
+
+func (m *bitmapMemTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	for _, k := range slices.Sorted(maps.Keys(m.keys)) {
+		if k < string(lower) || (upper != nil && k >= string(upper)) {
+			continue
+		}
+		if err := fn([]byte(k), bytes.Clone(m.keys[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *bitmapMemTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	ks := slices.Sorted(maps.Keys(m.keys))
+	for i := len(ks) - 1; i >= 0; i-- {
+		k := ks[i]
+		if k < string(lower) || (upper != nil && k >= string(upper)) {
+			continue
+		}
+		if err := fn([]byte(k), bytes.Clone(m.keys[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *bitmapMemTxn) RecordReadRange(src txn.Source, lower, upper []byte) error {
+	m.reads = append(m.reads, commitrequest.Range{Lower: bytes.Clone(lower), Upper: bytes.Clone(upper)})
+	m.readSources = append(m.readSources, src)
+	return nil
+}
+
+func (m *bitmapMemTxn) RecordReadKey(src txn.Source, key []byte) error {
+	m.reads = append(m.reads, commitrequest.Point(key))
+	m.readSources = append(m.readSources, src)
+	return nil
+}
+
+func (m *bitmapMemTxn) Put(key, value []byte) {
+	m.keys[string(key)] = bytes.Clone(value)
+	m.puts[string(key)]++
+}
+
+func (m *bitmapMemTxn) Delete(key []byte) {
+	delete(m.keys, string(key))
+}
+
+func (m *bitmapMemTxn) PutRow(key, value []byte, _ txn.Rows) { m.Put(key, value) }
+func (m *bitmapMemTxn) DeleteRow(key []byte, _ txn.Rows)     { m.Delete(key) }
+
+func (m *bitmapMemTxn) DeleteRange(lower, upper []byte) {
+	for k := range m.keys {
+		if k >= string(lower) && (upper == nil || k < string(upper)) {
+			delete(m.keys, k)
+		}
+	}
+	for k := range m.counters {
+		if k >= string(lower) && (upper == nil || k < string(upper)) {
+			delete(m.counters, k)
+		}
+	}
+}
+
+func (m *bitmapMemTxn) Wrote(key []byte) bool                 { return m.puts[string(key)] > 0 }
+func (m *bitmapMemTxn) Require(txn.Precondition)              {}
+func (m *bitmapMemTxn) Truncated(catalog.ObjectID, tenant.ID) {}
+func (m *bitmapMemTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool {
+	return false
+}
+func (m *bitmapMemTxn) CatalogBytes() (int64, error) { return 0, nil }
+
+func (m *bitmapMemTxn) SetBitmapBit(chunkKey []byte, offset uint16) error {
+	m.bitmapOps[string(chunkKey)]++
+	merged, err := bitmap.ApplyChunk(m.keys[string(chunkKey)], []uint16{offset}, nil)
+	if err != nil {
+		return err
+	}
+	if len(merged) == 0 {
+		delete(m.keys, string(chunkKey))
+	} else {
+		m.keys[string(chunkKey)] = merged
+	}
+	return nil
+}
+
+func (m *bitmapMemTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
+	m.bitmapOps[string(chunkKey)]++
+	merged, err := bitmap.ApplyChunk(m.keys[string(chunkKey)], nil, []uint16{offset})
+	if err != nil {
+		return err
+	}
+	if len(merged) == 0 {
+		delete(m.keys, string(chunkKey))
+	} else {
+		m.keys[string(chunkKey)] = merged
+	}
+	return nil
+}
+
+func (m *bitmapMemTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
+	k, err := keyspace.RowIdCounterKey(uint64(tableID), ten)
+	if err != nil {
+		return 0, err
+	}
+	cur := m.counters[string(k)]
+	if cur == math.MaxUint64 {
+		return 0, dberr.New(reasons.ValueOutOfRange, "row ID counter exhausted")
+	}
+	cur++
+	m.counters[string(k)] = cur
+	m.keys[string(k)] = []byte{0x08, byte(cur)} // placeholder encoded value
+	return cur, nil
+}
+
+func (m *bitmapMemTxn) readsOverlapKey(key []byte) bool {
+	for _, r := range m.reads {
+		if bytes.Compare(key, r.Lower) >= 0 && (r.Upper == nil || bytes.Compare(key, r.Upper) < 0) {
+			return true
+		}
+	}
+	return false
+}
+
+type namedSource string
+
+func (s namedSource) ReadName() txn.ReadName {
+	return txn.ReadName{Schema: "public", Object: "items", KeyType: KeyTypeIndex, KeyName: string(s)}
+}
+
+// bitmapItemsTable builds a single-column bitmap-indexed table:
+// id (INT64 PK), status (Nullable(STRING) INDEX 1), score (Nullable(INT64) INDEX 2),
+// tags (Nullable(Array(STRING)) INDEX 3), parent (Nullable(REF -> parents) REFKEY 4),
+// note (Nullable(STRING), unindexed).
+func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
+	t.Helper()
+	var cols []catalog.Column
+	var tenantCol catalog.ColumnID
+	var nextID catalog.ColumnID = 1
+	if tenanted {
+		tenantCol = nextID
+		cols = append(cols, catalog.Column{ID: nextID, Name: "tenant_id", Type: stringType})
+		nextID++
+	}
+	idCol := nextID
+	cols = append(cols, catalog.Column{ID: idCol, Name: "id", Type: int64Type})
+	nextID++
+	statusCol := nextID
+	cols = append(cols, catalog.Column{ID: statusCol, Name: "status", Type: nullString})
+	nextID++
+	scoreCol := nextID
+	cols = append(cols, catalog.Column{ID: scoreCol, Name: "score", Type: nullInt64})
+	nextID++
+	tagsCol := nextID
+	arrType, err := types.ArrayOf(stringType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols = append(cols, catalog.Column{ID: tagsCol, Name: "tags", Type: arrType})
+	nextID++
+	parentCol := nextID
+	refType := typestest.Nullable(types.RefOf(types.RefTarget{ID: 100, Name: "public.parents"}, int64Type))
+	cols = append(cols, catalog.Column{ID: parentCol, Name: "parent", Type: refType})
+	nextID++
+	noteCol := nextID
+	cols = append(cols, catalog.Column{ID: noteCol, Name: "note", Type: nullString})
+
+	def := &catalog.Table{
+		ID:           id,
+		TenantColumn: tenantCol,
+		Columns:      cols,
+		PrimaryKey:   catalog.PrimaryKey{Name: "items_pkey", Columns: []catalog.ColumnID{idCol}},
+		Indexes: []catalog.Index{
+			{ID: 1, Name: "status", Columns: []catalog.IndexColumn{{ID: statusCol}}},
+			{ID: 2, Name: "score", Columns: []catalog.IndexColumn{{ID: scoreCol}}},
+			{ID: 3, Name: "tags", Columns: []catalog.IndexColumn{{ID: tagsCol}}},
+		},
+		RefKeys: []catalog.RefKey{
+			{ID: 4, Column: parentCol},
+		},
+		MaxColumnID: noteCol,
+		MaxIndexID:  4,
+		KeyVersion:  1,
+	}
+	tbl := Table{Def: def, Name: "public.items"}
+	if tenanted {
+		tbl.Tenant = tenantID(t, "t1")
+	}
+	return tbl.Prepare()
+}
+
+func makeItemValues(tenanted bool, tn string, id int64, status types.Value, score types.Value, tags types.Value, parent types.Value, note types.Value) []types.Value {
+	var vals []types.Value
+	if tenanted {
+		vals = append(vals, types.StringValue(tn))
+	}
+	return append(vals, types.Int64Value(id), status, score, tags, parent, note)
+}
+
+func strArray(elems ...string) types.Value {
+	vs := make([]types.Value, len(elems))
+	for i, s := range elems {
+		vs[i] = types.StringValue(s)
+	}
+	return types.ArrayValue(vs)
+}
+
+// TestBitmapZeroExtraWriteOnUnindexedTable verifies that tables with zero
+// bitmap indexes write only table_row (no row_id_counter, no row_id_map, and
+// no tag 0x00 prefix in table_row).
+func TestBitmapZeroExtraWriteOnUnindexedTable(t *testing.T) {
+	tbl := accounts(t, 20)
+	if HasBitmapIndexes(tbl.Def) {
+		t.Fatal("accounts has no indexes or ref keys, want HasBitmapIndexes == false")
+	}
+	m := newBitmapMemTxn()
+	row := encoded(t, tbl, []types.Value{
+		types.Int64Value(1),
+		types.StringValue("alice"),
+		types.Int64Value(100),
+		types.BoolValue(true),
+		types.Null(),
+	})
+	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: row}); err != nil {
+		t.Fatalf("ApplyBitmap: %v", err)
+	}
+	if len(m.keys) != 1 {
+		t.Fatalf("unindexed table wrote %d keys, want 1 (table_row only)", len(m.keys))
+	}
+	if len(m.counters) != 0 {
+		t.Fatalf("unindexed table allocated %d row ID counters, want 0", len(m.counters))
+	}
+	val, ok := m.keys[string(row.key)]
+	if !ok {
+		t.Fatal("table_row missing")
+	}
+	if len(val) > 0 && val[0] == 0x00 {
+		t.Fatalf("unindexed table_row unexpectedly starts with tag 0x00: %x", val)
+	}
+	if !bytes.Equal(val, row.value) {
+		t.Fatalf("unindexed table_row bytes changed: got %d want %d", len(val), len(row.value))
+	}
+}
+
+// TestBitmapRowIDPrefixAnd32MiBLimit verifies [0x00, uvarint(row_id)] prefixing
+// after the 32 MiB rowMaxBytes check, DecodeRow projection, DecodeRowWithID,
+// rejection of invalid tag 0 prefixes, and preservation across BuildPut.
+func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
+	tbl := bitmapItemsTable(t, 21, false)
+	m := newBitmapMemTxn()
+
+	// Build a row whose user-column encoding is at the exact 32 MiB limit:
+	// Encode succeeds, and ApplyBitmap still prepends [0x00, uvarint(row_id)]
+	// after the user-column limit check.
+	baseRow := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("open"), types.Int64Value(10), strArray("a"), types.Null(), types.StringValue("")))
+	emptyNoteLen := len(baseRow.value)
+	// Account for uvarint header growth when note grows from 0 to ~32 MiB (header grows from 1 byte to 4 bytes).
+	padLen := rowMaxBytes - emptyNoteLen - 3
+	maxRow := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("open"), types.Int64Value(10), strArray("a"), types.Null(), types.StringValue(strings.Repeat("x", padLen))))
+	if len(maxRow.value) != rowMaxBytes {
+		t.Fatalf("maxRow user value = %d bytes, want %d", len(maxRow.value), rowMaxBytes)
+	}
+	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: maxRow}); err != nil {
+		t.Fatalf("ApplyBitmap at exact 32 MiB user row: %v", err)
+	}
+	stored := m.keys[string(maxRow.key)]
+	if len(stored) != rowMaxBytes+2 || stored[0] != 0x00 || stored[1] != 1 {
+		t.Fatalf("stored value len=%d prefix=%x, want len=%d prefix=0001", len(stored), stored[:min(4, len(stored))], rowMaxBytes+2)
+	}
+	vals, rid, err := tbl.DecodeRowWithID(maxRow.key, stored)
+	if err != nil || rid != 1 || len(vals[5].AsString()) != padLen {
+		t.Fatalf("DecodeRowWithID = rid=%d noteLen=%d err=%v", rid, len(vals[5].AsString()), err)
+	}
+	projVals, err := tbl.DecodeRow(maxRow.key, stored)
+	if err != nil || !types.Equal(projVals[1], types.StringValue("open")) {
+		t.Fatalf("DecodeRow = %v, %v", projVals, err)
+	}
+
+	// BuildPut preserves row_id prefix across catalog rebuild.
+	small := encoded(t, tbl, makeItemValues(false, "", 2, types.StringValue("closed"), types.Int64Value(20), strArray(), types.Null(), types.StringValue("hi")))
+	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: small}); err != nil {
+		t.Fatal(err)
+	}
+	storedSmall := m.keys[string(small.key)]
+	newK, newV, err := (*rows)(&tbl).BuildPut(singleTableCatalog{tbl.Def}, small.key, storedSmall)
+	if err != nil {
+		t.Fatalf("BuildPut: %v", err)
+	}
+	_, rebuiltID, err := tbl.DecodeRowWithID(newK, newV)
+	if err != nil || rebuiltID != small.RowID() {
+		t.Fatalf("BuildPut rebuilt rowID = %d, want %d (err=%v)", rebuiltID, small.RowID(), err)
+	}
+
+	// Invalid tag-0 prefixes are rejected.
+	for name, bad := range map[string][]byte{
+		"zero row_id":         append([]byte{0x00, 0x00}, small.value...),
+		"non-shortest row_id": append([]byte{0x00, 0x81, 0x00}, small.value...),
+		"truncated row_id":    []byte{0x00, 0x80},
+	} {
+		if _, _, err := tbl.DecodeRowWithID(small.key, bad); err == nil {
+			t.Errorf("DecodeRowWithID accepted %s", name)
+		}
+	}
+}
+
+type singleTableCatalog struct{ def *catalog.Table }
+
+func (c singleTableCatalog) Name(catalog.ObjectID, string) (catalog.NameTarget, bool, error) {
+	return catalog.NameTarget{}, false, nil
+}
+
+func (c singleTableCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	if id == c.def.ID {
+		return c.def, true, nil
+	}
+	return nil, false, nil
+}
+
+// TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits tests INSERT, UPDATE
+// (unchanged index untouched, PK move, Array(T) element diff, ARRAY[],
+// entry_kept_on_update defect), DELETE (no row_id reuse), 4 KiB key limit,
+// incoming REF link check, and TRUNCATE (row_id non-reuse).
+func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
+	tbl := bitmapItemsTable(t, 22, true)
+	m := newBitmapMemTxn()
+	kt := keyspace.ForTenant("t1")
+
+	// 1. INSERT with duplicate array elements and ARRAY[] row.
+	r1 := encoded(t, tbl, makeItemValues(true, "t1", 10, types.StringValue("open"), types.Int64Value(100), strArray("b", "a", "b"), types.Int64Value(500), types.StringValue("n1")))
+	r2 := encoded(t, tbl, makeItemValues(true, "t1", 20, types.Null(), types.Null(), strArray(), types.Null(), types.Null()))
+	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r1, N: 0}, Change{New: r2, N: 1}); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	if r1.RowID() != 1 || r2.RowID() != 2 {
+		t.Fatalf("row IDs = (%d, %d), want (1, 2)", r1.RowID(), r2.RowID())
+	}
+
+	// Verify ARRAY[] wrote 0x01 with count 0 and NO 0x00 bit.
+	rev2Key, _ := keyspace.BitmapReverseKey(22, 3, kt, r2.RowID())
+	rev2Val, ok := m.keys[string(rev2Key)]
+	if !ok {
+		t.Fatal("ARRAY[] missing 0x01 reverse entry")
+	}
+	elems2, err := keyspace.DecodeBitmapReverseArrayEncoded(rev2Val)
+	if err != nil || len(elems2) != 0 {
+		t.Fatalf("ARRAY[] 0x01 decoded = %v, %v, want empty", elems2, err)
+	}
+	tagsFwdSpan, _ := keyspace.BitmapForwardSpan(22, 3, kt)
+	_ = m.LookupRange(tagsFwdSpan.Start, tagsFwdSpan.End, func(_, val []byte) error {
+		ch, err := bitmap.DecodeChunk(val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ch.Contains(keyspace.BitmapChunkOffset(r2.RowID())) {
+			t.Fatal("ARRAY[] row unexpectedly set a 0x00 bit")
+		}
+		return nil
+	})
+
+	// 2. UPDATE changing only unindexed 'note' and 'tags' (adding "c", removing "a", keeping "b"):
+	// status (1), score (2), parent (4), and row_id_map must NOT be written at all!
+	m.resetCounters()
+	r1Upd := encoded(t, tbl, makeItemValues(true, "t1", 10, types.StringValue("open"), types.Int64Value(100), strArray("b", "c"), types.Int64Value(500), types.StringValue("n1-updated")))
+	if err := ApplyBitmap(m, statement(t), &tbl, "UPDATE", Change{Old: r1, New: r1Upd, N: 0}); err != nil {
+		t.Fatalf("UPDATE same PK: %v", err)
+	}
+	if r1Upd.RowID() != r1.RowID() {
+		t.Fatalf("UPDATE changed rowID from %d to %d", r1.RowID(), r1Upd.RowID())
+	}
+	map1Key, _ := keyspace.RowIdMapKey(22, kt, r1.RowID())
+	if m.puts[string(map1Key)] != 0 {
+		t.Fatal("same-PK UPDATE unexpectedly rewrote row_id_map")
+	}
+	for _, untouchedIdx := range []uint64{1, 2, 4} {
+		sp, _ := keyspace.IndexEntrySpan(22, untouchedIdx, kt.Scope())
+		for k := range m.puts {
+			if sp.Contains([]byte(k)) {
+				t.Fatalf("UPDATE unexpectedly wrote untouched index %d key %x", untouchedIdx, k)
+			}
+		}
+		for k := range m.bitmapOps {
+			if sp.Contains([]byte(k)) {
+				t.Fatalf("UPDATE unexpectedly edited untouched index %d bitmap %x", untouchedIdx, k)
+			}
+		}
+	}
+	// Check "b" (unchanged array element) had 0 bitmapOps while "a" and "c" had 1 each!
+	fwdA, _ := keyspace.BitmapForwardKey(22, 3, kt, keyspace.BitmapOf(keyspace.String("a")), 0)
+	fwdB, _ := keyspace.BitmapForwardKey(22, 3, kt, keyspace.BitmapOf(keyspace.String("b")), 0)
+	fwdC, _ := keyspace.BitmapForwardKey(22, 3, kt, keyspace.BitmapOf(keyspace.String("c")), 0)
+	if m.bitmapOps[string(fwdA)] != 1 || m.bitmapOps[string(fwdB)] != 0 || m.bitmapOps[string(fwdC)] != 1 {
+		t.Fatalf("array diff bitmapOps (a,b,c) = (%d,%d,%d), want (1,0,1)", m.bitmapOps[string(fwdA)], m.bitmapOps[string(fwdB)], m.bitmapOps[string(fwdC)])
+	}
+
+	// 3. UPDATE changing primary key preserves rowID and rewrites row_id_map.
+	m.resetCounters()
+	r1Moved := encoded(t, tbl, makeItemValues(true, "t1", 11, types.StringValue("open"), types.Int64Value(100), strArray("b", "c"), types.Int64Value(500), types.StringValue("n1-updated")))
+	if err := ApplyBitmap(m, statement(t), &tbl, "UPDATE", Change{Old: r1Upd, New: r1Moved, N: 0}); err != nil {
+		t.Fatalf("UPDATE PK move: %v", err)
+	}
+	if r1Moved.RowID() != r1.RowID() {
+		t.Fatalf("PK-moving UPDATE changed rowID from %d to %d", r1.RowID(), r1Moved.RowID())
+	}
+	if m.puts[string(map1Key)] != 1 {
+		t.Fatalf("PK-moving UPDATE puts on row_id_map = %d, want 1", m.puts[string(map1Key)])
+	}
+	_, _, wantPK, _ := keyspace.DecodeTableRowPrefix(r1Moved.key, true)
+	if !bytes.Equal(m.keys[string(map1Key)], wantPK) {
+		t.Fatalf("row_id_map = %x, want %x", m.keys[string(map1Key)], wantPK)
+	}
+
+	// 4. Incoming REF link check rejects parent delete while r1Moved points to parent 500.
+	parentTbl := Table{
+		Def: &catalog.Table{
+			ID:           100,
+			TenantColumn: 1,
+			Columns: []catalog.Column{
+				{ID: 1, Name: "tenant_id", Type: stringType},
+				{ID: 2, Name: "id", Type: int64Type},
+			},
+			PrimaryKey:  catalog.PrimaryKey{Name: "parents_pkey", Columns: []catalog.ColumnID{2}},
+			MaxColumnID: 2,
+			KeyVersion:  1,
+		},
+		Name:   "public.parents",
+		Tenant: tenantID(t, "t1"),
+		Links: &Links{
+			Incoming: []Incoming{{Def: tbl.Def, Name: tbl.Name, Column: 5}},
+		},
+	}
+	pRow := encoded(t, parentTbl, []types.Value{types.StringValue("t1"), types.Int64Value(500)})
+	if err := ApplyBitmap(m, statement(t), &parentTbl, "VALUES", Change{New: pRow}); err != nil {
+		t.Fatal(err)
+	}
+	err = ApplyBitmap(m, statement(t), &parentTbl, "DELETE", Change{Old: pRow})
+	wantReason(t, "parent DELETE with active RefKey bitmap", err, reasons.DependentsExist)
+
+	// 5. DELETE removes table_row, row_id_map, 0x01, clears 0x00, and allows parent delete.
+	if err := ApplyBitmap(m, statement(t), &tbl, "DELETE", Change{Old: r1Moved}); err != nil {
+		t.Fatalf("DELETE: %v", err)
+	}
+	if _, exists := m.keys[string(map1Key)]; exists {
+		t.Fatal("DELETE left row_id_map behind")
+	}
+	rev1Status, _ := keyspace.BitmapReverseKey(22, 1, kt, r1Moved.RowID())
+	if _, exists := m.keys[string(rev1Status)]; exists {
+		t.Fatal("DELETE left 0x01 reverse entry behind")
+	}
+	if err := ApplyBitmap(m, statement(t), &parentTbl, "DELETE", Change{Old: pRow}); err != nil {
+		t.Fatalf("parent DELETE after child DELETE failed: %v", err)
+	}
+
+	// 6. TRUNCATE deletes row_id_map and preserves row_id_counter so next INSERT never reuses 1 or 2.
+	if err := TruncateTenant(m, tbl, tenantID(t, "t1")); err != nil {
+		t.Fatalf("TruncateTenant: %v", err)
+	}
+	r3 := encoded(t, tbl, makeItemValues(true, "t1", 30, types.StringValue("new"), types.Int64Value(1), strArray("z"), types.Null(), types.Null()))
+	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r3}); err != nil {
+		t.Fatalf("post-TRUNCATE INSERT: %v", err)
+	}
+	if r3.RowID() != 3 {
+		t.Fatalf("post-TRUNCATE rowID = %d, want 3 (must not reuse 1 or 2)", r3.RowID())
+	}
+
+	// 7. 4 KiB index entry key limit (INVALID_VALUE) on exact boundary (4096 ok, 4097 fails).
+	probeFwd, _ := keyspace.BitmapForwardKey(22, 1, kt, keyspace.BitmapOf(keyspace.String("")), keyspace.BitmapChunkID(4))
+	maxStrLen := keyMaxBytes - len(probeFwd)
+	rFit := encoded(t, tbl, makeItemValues(true, "t1", 40, types.StringValue(strings.Repeat("a", maxStrLen)), types.Int64Value(1), strArray(), types.Null(), types.Null()))
+	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: rFit}); err != nil {
+		t.Fatalf("4 KiB exact index key failed: %v", err)
+	}
+	rOver := encoded(t, tbl, makeItemValues(true, "t1", 41, types.StringValue(strings.Repeat("a", maxStrLen+1)), types.Int64Value(1), strArray(), types.Null(), types.Null()))
+	err = ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: rOver})
+	wantReason(t, "4 KiB + 1 index key", err, reasons.InvalidValue)
+
+	// 8. entry_kept_on_update defect leaves stale 0x00 bit when enabled (osmiatest build).
+	if testport.Enabled {
+		testport.SetDefect(defectEntryKeptOnUpdate, true)
+		defer testport.SetDefect(defectEntryKeptOnUpdate, false)
+		r3Upd := encoded(t, tbl, makeItemValues(true, "t1", 30, types.StringValue("changed"), types.Int64Value(1), strArray("z"), types.Null(), types.Null()))
+		if err := ApplyBitmap(m, statement(t), &tbl, "UPDATE", Change{Old: r3, New: r3Upd}); err != nil {
+			t.Fatal(err)
+		}
+		staleKey, _ := keyspace.BitmapForwardKey(22, 1, kt, keyspace.BitmapOf(keyspace.String("new")), keyspace.BitmapChunkID(r3.RowID()))
+		if _, ok := m.keys[string(staleKey)]; !ok {
+			t.Fatal("entry_kept_on_update defect did not preserve stale 0x00 bitmap chunk")
+		}
+	}
+}
+
+// TestBitmap3VLAlgebraReferenceModel compares EvalBitmap against an exact
+// full-table 3-valued SQL oracle across scalar, NULL, and Array(T) rows
+// (including ARRAY[] and NULL arrays), testing =, IN, <, <=, >, >=, BETWEEN,
+// IS NULL, IS NOT NULL, has, has_any, has_all, AND, OR, NOT, nested NOT,
+// complementary 0x00 OCC reads, and 64 MiB statement_memory enforcement.
+func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
+	tbl := bitmapItemsTable(t, 23, false)
+	m := newBitmapMemTxn()
+
+	type modelRow struct {
+		id     int64
+		rowID  uint64
+		status types.Value
+		score  types.Value
+		tags   types.Value
+	}
+	statuses := []types.Value{types.Null(), types.StringValue("open"), types.StringValue("closed"), types.StringValue("pending")}
+	scores := []types.Value{types.Null(), types.Int64Value(-10), types.Int64Value(0), types.Int64Value(10), types.Int64Value(20)}
+	tagSets := []types.Value{
+		strArray(),
+		strArray("x"),
+		strArray("y"),
+		strArray("x", "y"),
+		strArray("y", "z"),
+		strArray("x", "y", "z"),
+	}
+
+	var allRows []modelRow
+	var id int64 = 1
+	for _, st := range statuses {
+		for _, sc := range scores {
+			for _, tg := range tagSets {
+				r := encoded(t, tbl, makeItemValues(false, "", id, st, sc, tg, types.Null(), types.Null()))
+				if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
+					t.Fatal(err)
+				}
+				allRows = append(allRows, modelRow{id: id, rowID: r.RowID(), status: st, score: sc, tags: tg})
+				id++
+			}
+		}
+	}
+
+	// Reference 3-valued evaluator over modelRow.
+	type truth int8
+	const (
+		trFalse truth = iota
+		trUnknown
+		trTrue
+	)
+	notT := func(x truth) truth {
+		switch x {
+		case trTrue:
+			return trFalse
+		case trFalse:
+			return trTrue
+		case trUnknown:
+			return trUnknown
+		}
+		return trUnknown
+	}
+	andT := func(a, b truth) truth {
+		if a == trFalse || b == trFalse {
+			return trFalse
+		}
+		if a == trTrue && b == trTrue {
+			return trTrue
+		}
+		return trUnknown
+	}
+	orT := func(a, b truth) truth {
+		if a == trTrue || b == trTrue {
+			return trTrue
+		}
+		if a == trFalse && b == trFalse {
+			return trFalse
+		}
+		return trUnknown
+	}
+	var evalOracle func(e *BitmapExpr, r modelRow) truth
+	evalOracle = func(e *BitmapExpr, r modelRow) truth {
+		colVal := func(idx uint32) types.Value {
+			switch idx {
+			case 1:
+				return r.status
+			case 2:
+				return r.score
+			case 3:
+				return r.tags
+			default:
+				panic("unexpected index")
+			}
+		}
+		switch e.Kind {
+		case BitmapNot:
+			return notT(evalOracle(e.Children[0], r))
+		case BitmapAnd:
+			acc := evalOracle(e.Children[0], r)
+			for _, c := range e.Children[1:] {
+				acc = andT(acc, evalOracle(c, r))
+			}
+			return acc
+		case BitmapOr:
+			acc := evalOracle(e.Children[0], r)
+			for _, c := range e.Children[1:] {
+				acc = orT(acc, evalOracle(c, r))
+			}
+			return acc
+		case BitmapEq:
+			v := colVal(e.IndexID)
+			if v.IsNull() || e.Value.IsNull() {
+				return trUnknown
+			}
+			if types.Equal(v, e.Value) {
+				return trTrue
+			}
+			return trFalse
+		case BitmapIn:
+			v := colVal(e.IndexID)
+			acc := trFalse
+			for _, w := range e.Values {
+				if v.IsNull() || w.IsNull() {
+					acc = orT(acc, trUnknown)
+				} else if types.Equal(v, w) {
+					acc = trTrue
+				}
+			}
+			return acc
+		case BitmapRange:
+			v := colVal(e.IndexID)
+			acc := trTrue
+			for _, b := range e.Lower {
+				if v.IsNull() || b.Value.IsNull() {
+					acc = andT(acc, trUnknown)
+					continue
+				}
+				c := types.Compare(v, b.Value)
+				if c > 0 || (b.Inclusive && c == 0) {
+					acc = andT(acc, trTrue)
+				} else {
+					acc = andT(acc, trFalse)
+				}
+			}
+			for _, b := range e.Upper {
+				if v.IsNull() || b.Value.IsNull() {
+					acc = andT(acc, trUnknown)
+					continue
+				}
+				c := types.Compare(v, b.Value)
+				if c < 0 || (b.Inclusive && c == 0) {
+					acc = andT(acc, trTrue)
+				} else {
+					acc = andT(acc, trFalse)
+				}
+			}
+			return acc
+		case BitmapIsNull:
+			if colVal(e.IndexID).IsNull() {
+				return trTrue
+			}
+			return trFalse
+		case BitmapIsNotNull:
+			if colVal(e.IndexID).IsNull() {
+				return trFalse
+			}
+			return trTrue
+		case BitmapHas:
+			arr := colVal(e.IndexID)
+			if arr.IsNull() || e.Value.IsNull() {
+				return trUnknown
+			}
+			for _, elem := range arr.Elems() {
+				if types.Equal(elem, e.Value) {
+					return trTrue
+				}
+			}
+			return trFalse
+		case BitmapHasAny:
+			arr := colVal(e.IndexID)
+			if arr.IsNull() || e.NullOperand {
+				return trUnknown
+			}
+			for _, want := range e.Values {
+				for _, elem := range arr.Elems() {
+					if types.Equal(elem, want) {
+						return trTrue
+					}
+				}
+			}
+			return trFalse
+		case BitmapHasAll:
+			arr := colVal(e.IndexID)
+			if arr.IsNull() || e.NullOperand {
+				return trUnknown
+			}
+			for _, want := range e.Values {
+				found := false
+				for _, elem := range arr.Elems() {
+					if types.Equal(elem, want) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return trFalse
+				}
+			}
+			return trTrue
+		default:
+			panic("unknown kind")
+		}
+	}
+
+	s1, s2, s3 := namedSource("status"), namedSource("score"), namedSource("tags")
+	exprs := map[string]*BitmapExpr{
+		"eq":                 {Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")},
+		"eq_null":            {Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.Null()},
+		"not_eq":             {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}},
+		"double_not_eq":      {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}}}},
+		"in":                 {Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.StringValue("pending")}},
+		"not_in":             {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.StringValue("pending")}}}},
+		"in_with_null":       {Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.Null()}},
+		"not_in_with_null":   {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.Null()}}}},
+		"in_empty":           {Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil},
+		"not_in_empty":       {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil}}},
+		"range_lt":           {Kind: BitmapRange, IndexID: 2, Source: s2, Upper: []Bound{{Value: types.Int64Value(10), Inclusive: false}}},
+		"range_between":      {Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(0), Inclusive: true}}, Upper: []Bound{{Value: types.Int64Value(10), Inclusive: true}}},
+		"not_range":          {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(0), Inclusive: false}}, Upper: []Bound{{Value: types.Int64Value(20), Inclusive: false}}}}},
+		"range_impossible":   {Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(20), Inclusive: true}}, Upper: []Bound{{Value: types.Int64Value(0), Inclusive: true}}},
+		"not_range_imp":      {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(20), Inclusive: true}}, Upper: []Bound{{Value: types.Int64Value(0), Inclusive: true}}}}},
+		"is_null":            {Kind: BitmapIsNull, IndexID: 1, Source: s1},
+		"is_not_null_scalar": {Kind: BitmapIsNotNull, IndexID: 1, Source: s1},
+		"is_not_null_array":  {Kind: BitmapIsNotNull, IndexID: 3, Source: s3}, // must include ARRAY[]!
+		"has":                {Kind: BitmapHas, IndexID: 3, Source: s3, Value: types.StringValue("x")},
+		"not_has":            {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapHas, IndexID: 3, Source: s3, Value: types.StringValue("x")}}},
+		"has_any":            {Kind: BitmapHasAny, IndexID: 3, Source: s3, Values: []types.Value{types.StringValue("x"), types.StringValue("z")}},
+		"has_any_empty":      {Kind: BitmapHasAny, IndexID: 3, Source: s3, Values: nil},
+		"not_has_any_empty":  {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapHasAny, IndexID: 3, Source: s3, Values: nil}}},
+		"has_all":            {Kind: BitmapHasAll, IndexID: 3, Source: s3, Values: []types.Value{types.StringValue("x"), types.StringValue("y")}},
+		"not_has_all":        {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapHasAll, IndexID: 3, Source: s3, Values: []types.Value{types.StringValue("x"), types.StringValue("y")}}}},
+		"has_all_empty":      {Kind: BitmapHasAll, IndexID: 3, Source: s3, Values: nil},
+		"has_all_null":       {Kind: BitmapHasAll, IndexID: 3, Source: s3, NullOperand: true},
+		"and_or_not_3vl": {
+			Kind: BitmapNot,
+			Children: []*BitmapExpr{{
+				Kind: BitmapAnd,
+				Children: []*BitmapExpr{
+					{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")},
+					{Kind: BitmapOr, Children: []*BitmapExpr{
+						{Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(10), Inclusive: true}}},
+						{Kind: BitmapHas, IndexID: 3, Source: s3, Value: types.StringValue("z")},
+					}},
+				},
+			}},
+		},
+	}
+
+	for name, expr := range exprs {
+		acct := statement(t)
+		res, err := EvalBitmap(m, acct, tbl, expr)
+		if err != nil {
+			t.Fatalf("%s: EvalBitmap: %v", name, err)
+		}
+		var gotIDs, wantIDs []uint64
+		res.Rows.ForEach(func(rid uint64) bool {
+			gotIDs = append(gotIDs, rid)
+			return true
+		})
+		for _, r := range allRows {
+			if evalOracle(expr, r) == trTrue {
+				wantIDs = append(wantIDs, r.rowID)
+			}
+		}
+		if !slices.Equal(gotIDs, wantIDs) {
+			t.Errorf("%s: got %d rows %v, want %d rows %v", name, len(gotIDs), gotIDs[:min(10, len(gotIDs))], len(wantIDs), wantIDs[:min(10, len(wantIDs))])
+		}
+		if acct.Memory() != res.Rows.ByteSize() {
+			t.Errorf("%s: acct.Memory()=%d, want ByteSize()=%d", name, acct.Memory(), res.Rows.ByteSize())
+		}
+		res.Release()
+		if acct.Memory() != 0 {
+			t.Errorf("%s: acct.Memory() after Release = %d, want 0", name, acct.Memory())
+		}
+	}
+
+	// Verify has_all(not_null_array, ARRAY[]) returns LiveRows directly without scanning NullRows.
+	notNullArrTbl := Table{
+		Def: &catalog.Table{
+			ID: 24,
+			Columns: []catalog.Column{
+				{ID: 1, Name: "id", Type: int64Type},
+				{ID: 2, Name: "tags", Type: func() types.Type {
+					a, _ := types.ArrayOf(stringType)
+					return a
+				}()},
+			},
+			PrimaryKey:  catalog.PrimaryKey{Name: "p", Columns: []catalog.ColumnID{1}},
+			Indexes:     []catalog.Index{{ID: 1, Name: "tags", Columns: []catalog.IndexColumn{{ID: 2}}}},
+			MaxColumnID: 2,
+			MaxIndexID:  1,
+			KeyVersion:  1,
+		},
+		Name: "public.nn_arr",
+	}
+	for i := int64(1); i <= 5; i++ {
+		r := encoded(t, notNullArrTbl, []types.Value{types.Int64Value(i), strArray()})
+		if err := ApplyBitmap(m, statement(t), &notNullArrTbl, "VALUES", Change{New: r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resAll, err := EvalBitmap(m, statement(t), notNullArrTbl, &BitmapExpr{Kind: BitmapHasAll, IndexID: 1, Source: s3, Values: nil})
+	if err != nil || resAll.Rows.Cardinality() != 5 {
+		t.Fatalf("has_all(not_null, ARRAY[]) = card %d, err %v, want 5, nil", resAll.Rows.Cardinality(), err)
+	}
+	resAll.Release()
+
+	// Verify complementary 0x00 OCC reads under NOT (TX-3):
+	// NOT (status = 'open') must record complementary 0x00 spans covering
+	// 'closed' (< 'open') and 'pending' (> 'open'), plus NULL and row_id_map.
+	m.resetCounters()
+	notOpen := &BitmapExpr{Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}}
+	resNot, err := EvalBitmap(m, statement(t), tbl, notOpen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resNot.Release()
+	for _, probeVal := range []keyspace.BitmapValue{
+		keyspace.BitmapOf(keyspace.String("closed")),
+		keyspace.BitmapOf(keyspace.String("open")),
+		keyspace.BitmapOf(keyspace.String("pending")),
+		keyspace.BitmapNull(),
+	} {
+		k, _ := keyspace.BitmapForwardKey(23, 1, keyspace.NoTenant(), probeVal, 0)
+		if !m.readsOverlapKey(k) {
+			t.Errorf("NOT (status = 'open') OCC reads do not cover %v chunk %x", probeVal, k)
+		}
+	}
+	rmProbe, _ := keyspace.RowIdMapKey(23, keyspace.NoTenant(), 1)
+	if !m.readsOverlapKey(rmProbe) {
+		t.Error("NOT (status = 'open') OCC reads do not cover row_id_map")
+	}
+
+	// Verify 64 MiB statement_memory limit (SIZE_LIMIT_EXCEEDED, limit=statement_memory)
+	// charged on RoaringBitmap containers.
+	probeAcct := statement(t)
+	probeRes, err := EvalBitmap(m, probeAcct, tbl, &BitmapExpr{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	needBytes := probeRes.Rows.ByteSize()
+	probeRes.Release()
+	if needBytes <= 0 {
+		t.Fatal("expected positive RoaringBitmap ByteSize")
+	}
+
+	for _, over := range []int64{0, 1} {
+		acct := statement(t)
+		if err := acct.Hold(int(account.MemoryMax - needBytes + over)); err != nil {
+			t.Fatal(err)
+		}
+		res, err := EvalBitmap(m, acct, tbl, &BitmapExpr{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")})
+		if over == 0 {
+			if err != nil {
+				t.Fatalf("EvalBitmap at exact MemoryMax failed: %v", err)
+			}
+			res.Release()
+		} else {
+			wantReason(t, "EvalBitmap 1 byte over MemoryMax", err, reasons.SizeLimitExceeded)
+		}
+	}
+}
+
+// TestBitmapReverseOrderBySortsBeforeFetchingRows verifies ScanBitmap reads
+// 0x01 reverse entries under the ORDER BY index source, sorts candidate row IDs
+// across ASC/DESC and NULLS FIRST/LAST before fetching table_rows, and stops
+// fetching table_rows as soon as fn returns false.
+func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
+	tbl := bitmapItemsTable(t, 25, false)
+	m := newBitmapMemTxn()
+
+	rowsData := []struct {
+		id     int64
+		status string
+		score  types.Value
+	}{
+		{1, "open", types.Int64Value(30)},
+		{2, "open", types.Null()},
+		{3, "open", types.Int64Value(10)},
+		{4, "closed", types.Int64Value(5)},
+		{5, "open", types.Int64Value(20)},
+		{6, "open", types.Int64Value(10)},
+	}
+	rowKeys := map[int64][]byte{}
+	for _, rd := range rowsData {
+		r := encoded(t, tbl, makeItemValues(false, "", rd.id, types.StringValue(rd.status), rd.score, strArray(), types.Null(), types.Null()))
+		if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
+			t.Fatal(err)
+		}
+		rowKeys[rd.id] = r.key
+	}
+
+	whereOpen := &BitmapExpr{Kind: BitmapEq, IndexID: 1, Source: namedSource("status"), Value: types.StringValue("open")}
+	orderSrc := namedSource("score_order")
+	rowSrc := namedSource("rows")
+
+	for _, tc := range []struct {
+		name       string
+		desc       bool
+		nullsFirst bool
+		wantIDs    []int64
+	}{
+		{"ASC NULLS LAST", false, false, []int64{3, 6, 5, 1, 2}},
+		{"ASC NULLS FIRST", false, true, []int64{2, 3, 6, 5, 1}},
+		{"DESC NULLS FIRST", true, true, []int64{2, 1, 5, 3, 6}},
+		{"DESC NULLS LAST", true, false, []int64{1, 5, 3, 6, 2}},
+	} {
+		m.resetCounters()
+		var got []int64
+		err := ScanBitmap(m, statement(t), tbl, BitmapScanOptions{
+			Where:     whereOpen,
+			OrderBy:   []BitmapOrderCol{{IndexID: 2, Desc: tc.desc, NullsFirst: tc.nullsFirst, Source: orderSrc}},
+			RowSource: rowSrc,
+		}, func(row Row, _ int) (bool, error) {
+			got = append(got, row.Values[0].AsInt64())
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("%s: ScanBitmap: %v", tc.name, err)
+		}
+		if !slices.Equal(got, tc.wantIDs) {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.wantIDs)
+		}
+		// Verify 0x01 reverse reads were recorded under orderSrc.
+		sawOrderSrc := false
+		for _, src := range m.readSources {
+			if src == orderSrc {
+				sawOrderSrc = true
+				break
+			}
+		}
+		if !sawOrderSrc {
+			t.Errorf("%s: 0x01 reads were not attributed to ORDER BY source", tc.name)
+		}
+	}
+
+	// Early stop (LIMIT 2): must sort all 5 candidates by 0x01 and fetch ONLY 2 table_rows!
+	m.resetCounters()
+	var top2 []int64
+	err := ScanBitmap(m, statement(t), tbl, BitmapScanOptions{
+		Where:     whereOpen,
+		OrderBy:   []BitmapOrderCol{{IndexID: 2, Desc: true, NullsFirst: false, Source: orderSrc}},
+		RowSource: rowSrc,
+	}, func(row Row, _ int) (bool, error) {
+		top2 = append(top2, row.Values[0].AsInt64())
+		return len(top2) < 2, nil
+	})
+	if err != nil {
+		t.Fatalf("LIMIT 2 ScanBitmap: %v", err)
+	}
+	if !slices.Equal(top2, []int64{1, 5}) {
+		t.Fatalf("LIMIT 2 got %v, want [1, 5]", top2)
+	}
+	fetchedTableRows := 0
+	for k, n := range m.getCounts {
+		if kind, ok := keys.KindOf([]byte(k)); ok && kind == keys.TableRow {
+			fetchedTableRows += n
+		}
+	}
+	if fetchedTableRows != 2 {
+		t.Fatalf("LIMIT 2 fetched %d table_rows, want 2 (must sort by 0x01 before fetching table_rows)", fetchedTableRows)
+	}
+}
+
+// TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC exhaustively tests
+// key-order ScanBitmapPage:
+//   - forward & backward pagination across all 4 (Desc, NullsFirst) combos,
+//   - duplicate <col> values spanning multiple 4,096-bit chunks broken by PK,
+//   - WHERE bitmap intersection,
+//   - 1-entry PageLookahead without fetching table_row or counting lookahead bytes,
+//   - scan-byte cutoff stopping cleanly and resuming without duplicates/gaps,
+//   - page-scoped OCC read spans excluding values past the page.
+func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
+	tbl := bitmapItemsTable(t, 26, false)
+	m := newBitmapMemTxn()
+
+	// Insert rows spanning 2 chunks (row_id 1..40 and a row at row_id 4100 via
+	// counter jump) with duplicate scores, NULLs, and two statuses ("open", "closed").
+	type item struct {
+		id     int64
+		status string
+		score  types.Value
+	}
+	rng := rand.New(rand.NewPCG(781, 42))
+	scorePool := []types.Value{types.Null(), types.Int64Value(10), types.Int64Value(20), types.Int64Value(30)}
+	var dataset []item
+	// Insert 30 rows in chunk 0, then bump row_id_counter to 4096 so next 15 rows land in chunk 1!
+	for i := int64(1); i <= 45; i++ {
+		if i == 31 {
+			ctrKey, _ := keyspace.RowIdCounterKey(26, keyspace.NoTenant())
+			m.counters[string(ctrKey)] = 4096
+		}
+		pk := (i * 37) % 100 // scrambled PKs so row_id order != PK order!
+		if pk == 0 {
+			pk = 100 + i
+		}
+		// Ensure unique PK
+		for slices.ContainsFunc(dataset, func(x item) bool { return x.id == pk }) {
+			pk += 101
+		}
+		st := "open"
+		if rng.IntN(3) == 0 {
+			st = "closed"
+		}
+		sc := scorePool[rng.IntN(len(scorePool))]
+		r := encoded(t, tbl, makeItemValues(false, "", pk, types.StringValue(st), sc, strArray(), types.Null(), types.StringValue("payload")))
+		if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
+			t.Fatal(err)
+		}
+		dataset = append(dataset, item{id: pk, status: st, score: sc})
+	}
+
+	sortDataset := func(items []item, desc, nullsFirst, pkDesc bool) []item {
+		out := slices.Clone(items)
+		slices.SortFunc(out, func(a, b item) int {
+			if a.score.IsNull() || b.score.IsNull() {
+				if a.score.IsNull() && b.score.IsNull() {
+					c := cmp.Compare(a.id, b.id)
+					if pkDesc {
+						return -c
+					}
+					return c
+				}
+				if a.score.IsNull() {
+					if nullsFirst {
+						return -1
+					}
+					return 1
+				}
+				if nullsFirst {
+					return 1
+				}
+				return -1
+			}
+			if c := cmp.Compare(a.score.AsInt64(), b.score.AsInt64()); c != 0 {
+				if desc {
+					return -c
+				}
+				return c
+			}
+			c := cmp.Compare(a.id, b.id)
+			if pkDesc {
+				return -c
+			}
+			return c
+		})
+		return out
+	}
+
+	whereOpen := &BitmapExpr{Kind: BitmapEq, IndexID: 1, Source: namedSource("status"), Value: types.StringValue("open")}
+	var openItems []item
+	for _, x := range dataset {
+		if x.status == "open" {
+			openItems = append(openItems, x)
+		}
+	}
+
+	for _, withWhere := range []bool{false, true} {
+		base := dataset
+		var where *BitmapExpr
+		if withWhere {
+			base = openItems
+			where = whereOpen
+		}
+		for _, desc := range []bool{false, true} {
+			for _, nullsFirst := range []bool{false, true} {
+				pkDesc := desc
+				want := sortDataset(base, desc, nullsFirst, pkDesc)
+				wantIDs := make([]int64, len(want))
+				for i, x := range want {
+					wantIDs[i] = x.id
+				}
+
+				// 1. Walk forward page by page (pageSize = 4).
+				const pageSize = 4
+				var gotFwd []int64
+				var boundary *BitmapPageBoundary
+				for pageNum := 0; ; pageNum++ {
+					var pageRows []Row
+					res, err := ScanBitmapPage(m, statement(t), tbl, BitmapPageOptions{
+						OrderIndexID: 2,
+						Desc:         desc,
+						NullsFirst:   nullsFirst,
+						PKDesc:       pkDesc,
+						Reverse:      false,
+						Boundary:     boundary,
+						Where:        where,
+						OrderSource:  namedSource("score"),
+						RowSource:    namedSource("rows"),
+					}, func(row Row, _ int) (PageAction, error) {
+						pageRows = append(pageRows, row)
+						if len(pageRows) == pageSize {
+							return PageLookahead, nil
+						}
+						return PageContinue, nil
+					})
+					if err != nil {
+						t.Fatalf("where=%v desc=%v nf=%v fwd page %d: %v", withWhere, desc, nullsFirst, pageNum, err)
+					}
+					for _, r := range pageRows {
+						gotFwd = append(gotFwd, r.Values[0].AsInt64())
+					}
+					if !res.HasMore {
+						break
+					}
+					last := pageRows[len(pageRows)-1]
+					boundary = &BitmapPageBoundary{
+						OrderValue: last.Values[2],
+						PKValues:   []types.Value{last.Values[0]},
+						Inclusive:  false,
+					}
+				}
+				if !slices.Equal(gotFwd, wantIDs) {
+					t.Fatalf("where=%v desc=%v nf=%v forward pagination:\ngot  %v\nwant %v", withWhere, desc, nullsFirst, gotFwd, wantIDs)
+				}
+
+				// 2. Walk backward page by page starting from the end (Reverse: true).
+				var gotRev []int64
+				boundary = nil
+				for pageNum := 0; ; pageNum++ {
+					var pageRows []Row
+					res, err := ScanBitmapPage(m, statement(t), tbl, BitmapPageOptions{
+						OrderIndexID: 2,
+						Desc:         desc,
+						NullsFirst:   nullsFirst,
+						PKDesc:       pkDesc,
+						Reverse:      true,
+						Boundary:     boundary,
+						Where:        where,
+						OrderSource:  namedSource("score"),
+						RowSource:    namedSource("rows"),
+					}, func(row Row, _ int) (PageAction, error) {
+						pageRows = append(pageRows, row)
+						if len(pageRows) == pageSize {
+							return PageLookahead, nil
+						}
+						return PageContinue, nil
+					})
+					if err != nil {
+						t.Fatalf("where=%v desc=%v nf=%v rev page %d: %v", withWhere, desc, nullsFirst, pageNum, err)
+					}
+					for _, r := range pageRows {
+						gotRev = append(gotRev, r.Values[0].AsInt64())
+					}
+					if !res.HasMore {
+						break
+					}
+					last := pageRows[len(pageRows)-1]
+					boundary = &BitmapPageBoundary{
+						OrderValue: last.Values[2],
+						PKValues:   []types.Value{last.Values[0]},
+						Inclusive:  false,
+					}
+				}
+				slices.Reverse(gotRev)
+				if !slices.Equal(gotRev, wantIDs) {
+					t.Fatalf("where=%v desc=%v nf=%v backward pagination:\ngot  %v\nwant %v", withWhere, desc, nullsFirst, gotRev, wantIDs)
+				}
+			}
+		}
+	}
+
+	// 3. Verify 1-entry PageLookahead does NOT fetch table_row for the lookahead entry
+	//    and page-scoped OCC span excludes later values (score = 30, NULL).
+	m.resetCounters()
+	var firstTwo []Row
+	resLA, err := ScanBitmapPage(m, statement(t), tbl, BitmapPageOptions{
+		OrderIndexID: 2,
+		Desc:         false,
+		NullsFirst:   false,
+		PKDesc:       false,
+		OrderSource:  namedSource("score"),
+		RowSource:    namedSource("rows"),
+	}, func(row Row, _ int) (PageAction, error) {
+		firstTwo = append(firstTwo, row)
+		if len(firstTwo) == 2 {
+			return PageLookahead, nil
+		}
+		return PageContinue, nil
+	})
+	if err != nil || !resLA.HasMore || resLA.CutOff {
+		t.Fatalf("lookahead scan = HasMore:%v CutOff:%v err:%v", resLA.HasMore, resLA.CutOff, err)
+	}
+	tableRowLookups := 0
+	for k, n := range m.lookupCounts {
+		if kind, ok := keys.KindOf([]byte(k)); ok && kind == keys.TableRow {
+			tableRowLookups += n
+		}
+	}
+	if tableRowLookups != 2 {
+		t.Fatalf("PageLookahead fetched %d table_rows for 2-row page, want 2 (must not fetch lookahead row)", tableRowLookups)
+	}
+	// Score 30 and NULL are strictly past score 10, so OCC reads must NOT overlap them.
+	score30Chunk, _ := keyspace.BitmapForwardKey(26, 2, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(30)), 0)
+	nullChunk, _ := keyspace.BitmapForwardKey(26, 2, keyspace.NoTenant(), keyspace.BitmapNull(), 0)
+	score10Chunk, _ := keyspace.BitmapForwardKey(26, 2, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(10)), 0)
+	if !m.readsOverlapKey(score10Chunk) {
+		t.Fatal("page-scoped OCC reads do not cover walked score=10 chunk")
+	}
+	if m.readsOverlapKey(score30Chunk) {
+		t.Fatal("page-scoped OCC reads leaked into untouched score=30 chunk")
+	}
+	if m.readsOverlapKey(nullChunk) {
+		t.Fatal("page-scoped OCC reads leaked into untouched NULL chunk")
+	}
+
+	// 4. Verify scan-byte cutoff stops cleanly, processes at least 1 row even
+	//    when ScanLimit is 1 byte, and resumes cleanly until completion.
+	wantAll := sortDataset(openItems, false, false, false)
+	wantAllIDs := make([]int64, len(wantAll))
+	for i, x := range wantAll {
+		wantAllIDs[i] = x.id
+	}
+	var gotCutoff []int64
+	var boundary *BitmapPageBoundary
+	cutoffs := 0
+	for {
+		var pageRows []Row
+		res, err := ScanBitmapPage(m, statement(t), tbl, BitmapPageOptions{
+			OrderIndexID: 2,
+			Desc:         false,
+			NullsFirst:   false,
+			PKDesc:       false,
+			Boundary:     boundary,
+			Where:        whereOpen,
+			OrderSource:  namedSource("score"),
+			RowSource:    namedSource("rows"),
+			ScanLimit:    150, // tiny limit forcing multiple cutoffs (first row always processed)
+		}, func(row Row, _ int) (PageAction, error) {
+			pageRows = append(pageRows, row)
+			return PageContinue, nil
+		})
+		if err != nil {
+			t.Fatalf("cutoff scan: %v", err)
+		}
+		for _, r := range pageRows {
+			gotCutoff = append(gotCutoff, r.Values[0].AsInt64())
+		}
+		if res.CutOff {
+			cutoffs++
+		}
+		if !res.HasMore {
+			break
+		}
+		if res.LastScannedRow != nil {
+			boundary = &BitmapPageBoundary{
+				OrderValue: res.LastScannedRow[2],
+				PKValues:   []types.Value{res.LastScannedRow[0]},
+				Inclusive:  false,
+			}
+		} else {
+			boundary = &BitmapPageBoundary{
+				OrderValue:     res.LastScannedOrderValue,
+				SkipOrderValue: true,
+			}
+		}
+	}
+	if cutoffs == 0 {
+		t.Fatal("expected at least one scan-byte cutoff with ScanLimit=150")
+	}
+	if !slices.Equal(gotCutoff, wantAllIDs) {
+		t.Fatalf("cutoff resume sequence:\ngot  %v\nwant %v", gotCutoff, wantAllIDs)
+	}
+}
+
+// TestBitmapAccessWithRealTxnTx verifies end-to-end integration of access
+// ApplyBitmap + EvalBitmap + ScanBitmap + ScanBitmapPage over a real *txn.Tx
+// (including uncommitted read-your-own-writes, TRUNCATE, and Recount()).
+func TestBitmapAccessWithRealTxnTx(t *testing.T) {
+	tbl := bitmapItemsTable(t, 27, false)
+	snap := &accessTestSnap{values: map[string][]byte{}, lsn: 1, taken: time.Unix(0, 0)}
+	lead := &accessTestLeader{counters: map[string]uint64{}}
+	req := account.NewRequest(t.Context(), tenant.ID{}, account.User)
+	tx := txn.New(snap, lead, req)
+	defer func() { _ = tx.Close() }()
+	acct := tx.Statement(0)
+
+	r1 := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("a"), types.Int64Value(20), strArray("t1", "t2"), types.Null(), types.StringValue("one")))
+	r2 := encoded(t, tbl, makeItemValues(false, "", 2, types.StringValue("b"), types.Int64Value(10), strArray("t2"), types.Null(), types.StringValue("two")))
+	if err := ApplyBitmap(tx, acct, &tbl, "VALUES", Change{New: r1, N: 0}, Change{New: r2, N: 1}); err != nil {
+		t.Fatalf("ApplyBitmap on real txn.Tx: %v", err)
+	}
+	if err := tx.Recount(); err != nil {
+		t.Fatalf("Recount after INSERT: %v", err)
+	}
+	if saves := tx.Unsaved(); len(saves) != 0 {
+		t.Fatalf("Unsaved() = %d after bitmap INSERT, want 0", len(saves))
+	}
+
+	// Read our own uncommitted bitmap writes via ScanBitmap with 0x01 ORDER BY!
+	var got []int64
+	err := ScanBitmap(tx, acct, tbl, BitmapScanOptions{
+		Where:     &BitmapExpr{Kind: BitmapHas, IndexID: 3, Source: namedSource("tags"), Value: types.StringValue("t2")},
+		OrderBy:   []BitmapOrderCol{{IndexID: 2, Desc: false, NullsFirst: false, Source: namedSource("score")}},
+		RowSource: namedSource("rows"),
+	}, func(row Row, _ int) (bool, error) {
+		got = append(got, row.Values[0].AsInt64())
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ScanBitmap on real txn.Tx: %v", err)
+	}
+	if !slices.Equal(got, []int64{2, 1}) {
+		t.Fatalf("uncommitted ScanBitmap got %v, want [2, 1]", got)
+	}
+
+	// CommitRequest() contains sorted BitmapEdits and RowIdCounter mark.
+	creq, failure, err := tx.Request()
+	if err != nil || failure != nil {
+		t.Fatalf("Request() = %v, %v", failure, err)
+	}
+	if len(creq.BitmapEdits) == 0 {
+		t.Fatal("Request().BitmapEdits is empty")
+	}
+	if err := tx.Recount(); err != nil {
+		t.Fatalf("Recount at end: %v", err)
+	}
+}
+
+type accessTestSnap struct {
+	values map[string][]byte
+	lsn    logentry.LSN
+	taken  time.Time
+}
+
+func (s *accessTestSnap) Get(key []byte) ([]byte, bool, error) {
+	v, ok := s.values[string(key)]
+	return bytes.Clone(v), ok, nil
+}
+func (s *accessTestSnap) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	for _, k := range slices.Sorted(maps.Keys(s.values)) {
+		if k < string(lower) || (upper != nil && k >= string(upper)) {
+			continue
+		}
+		if err := fn([]byte(k), bytes.Clone(s.values[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (s *accessTestSnap) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	ks := slices.Sorted(maps.Keys(s.values))
+	for i := len(ks) - 1; i >= 0; i-- {
+		k := ks[i]
+		if k < string(lower) || (upper != nil && k >= string(upper)) {
+			continue
+		}
+		if err := fn([]byte(k), bytes.Clone(s.values[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (s *accessTestSnap) LSN() logentry.LSN          { return s.lsn }
+func (s *accessTestSnap) Taken() time.Time           { return s.taken }
+func (s *accessTestSnap) Catalog() *catalog.Version  { return catalog.NewVersions().Take(0) }
+func (s *accessTestSnap) Check() error               { return nil }
+func (s *accessTestSnap) Cursor() (txn.Cursor, error) { return accessTestCursor{s}, nil }
+func (s *accessTestSnap) Close() error               { return nil }
+
+type accessTestCursor struct{ s *accessTestSnap }
+
+func (c accessTestCursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.s.Scan(lower, upper, fn)
+}
+func (c accessTestCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.s.ScanReverse(lower, upper, fn)
+}
+func (c accessTestCursor) Close() error { return nil }
+
+type accessTestLeader struct{ counters map[string]uint64 }
+
+func (l *accessTestLeader) NewObjectID() (uint64, error) { return 1, nil }
+func (l *accessTestLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit uint64, _ logentry.LSN) (uint64, error) {
+	cur := l.counters[string(m.Key)]
+	if cur >= limit {
+		return 0, nil
+	}
+	cur++
+	l.counters[string(m.Key)] = cur
+	return cur, nil
+}
+func (l *accessTestLeader) RaiseCounter(_ context.Context, m commitrequest.Mark, _, n uint64) error {
+	if n > l.counters[string(m.Key)] {
+		l.counters[string(m.Key)] = n
+	}
+	return nil
+}

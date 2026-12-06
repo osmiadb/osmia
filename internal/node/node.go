@@ -466,11 +466,13 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			CatalogVersion: sh.catalogVersion(),
 			ObjectIDs:      highest,
 			Metrics:        adjM,
+			ReadChunk:      queryprocessor.ReadChunk(state),
 		})
 	}
 
 	metaViews := n.meta.machine.Views()
-	metaHighest, err := queryprocessor.HighestObjectID(stateViews{metaViews})
+	metaState := stateViews{metaViews}
+	metaHighest, err := queryprocessor.HighestObjectID(metaState)
 	if err != nil {
 		return nil, err
 	}
@@ -489,6 +491,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		CatalogVersion: n.meta.catalogVersion(),
 		ObjectIDs:      metaHighest,
 		Metrics:        metaAdjM,
+		ReadChunk:      queryprocessor.ReadChunk(metaState),
 	})
 	n.meta.adj = rawMetaAdj
 	n.metaAdj = &metaAdjudicator{

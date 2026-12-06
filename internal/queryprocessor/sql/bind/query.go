@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -74,8 +75,9 @@ func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 }
 
 // bindPaginatedSelect validates pagination eligibility on the top-level SELECT,
-// binds it, and auto-completes missing primary-key columns at the end of ORDER
-// BY using the direction of the last explicit ORDER BY item.
+// binds it, and auto-completes the missing columns of the unique key of its
+// target at the end of ORDER BY using the direction of the last explicit ORDER
+// BY item.
 func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	switch {
 	case len(q.OrderBy) == 0:
@@ -109,23 +111,35 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	if len(out.From) != 1 {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires FROM a single table")
 	}
-	tbl, ok := out.From[0].Source.(*Table)
-	if !ok {
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table in FROM")
-	}
-	if tbl.EveryTenant() {
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read across tenants; specify a tenant ID on the request")
+	// The unique key of the target: the primary key of a table, and seq of
+	// the events of a Stream.
+	var unique []int
+	switch src := out.From[0].Source.(type) {
+	case *Table:
+		if src.EveryTenant() {
+			return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read across tenants; specify a tenant ID on the request")
+		}
+		for _, colID := range src.Def.PrimaryKey.Columns {
+			pos, _ := src.Def.ColumnIndex(colID)
+			unique = append(unique, pos)
+		}
+	case *Stream:
+		if src.Every && !pinsTenant(out.Where) {
+			return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read the events of every tenant; specify a tenant ID on the request, or write tenant = <value> or tenant IS NULL in WHERE")
+		}
+		unique = []int{access.SeqColumn}
+	default:
+		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table or a stream in FROM")
 	}
 	if out.Order, err = b.orderBy(q.OrderBy, sel); err != nil {
 		return nil, err
 	}
-	// Auto-complete missing primary-key columns in primary-key definition order
-	// using the direction of the last explicit ORDER BY item (ASC NULLS LAST
-	// when ASC, DESC NULLS FIRST when DESC).
+	// Auto-complete missing unique-key columns in key definition order using
+	// the direction of the last explicit ORDER BY item (ASC NULLS LAST when
+	// ASC, DESC NULLS FIRST when DESC).
 	lastDesc := out.Order[len(out.Order)-1].Desc
 	baseRel := sel.sc.relations[0]
-	for _, colID := range tbl.Def.PrimaryKey.Columns {
-		pos, _ := tbl.Def.ColumnIndex(colID)
+	for _, pos := range unique {
 		if slices.ContainsFunc(out.Order, func(k SortKey) bool { return k.Value.Slot == pos }) {
 			continue
 		}
@@ -136,6 +150,33 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		})
 	}
 	return &Select{Query: *out, Paginated: true}, nil
+}
+
+// pinsTenant reports whether the condition where of a paginated SELECT,
+// which reads the events of a Stream alone, makes a read of every tenant a
+// read of one tenant: a term of its outermost AND is tenant IS NULL, or
+// tenant = <value> with a value that reads no event and has one value for
+// the statement. The planner narrows the read by the same terms.
+func pinsTenant(where *Expr) bool {
+	terms := []*Expr{where}
+	if where == nil {
+		terms = nil
+	} else if where.Form == FormAnd {
+		terms = where.Args
+	}
+	fixed := func(x *Expr) bool { return x.Deps.Items == 0 && !x.Volatile }
+	for _, x := range terms {
+		switch {
+		case x.Form == FormIsNull && x.Args[0].Slot == access.TenantColumn:
+			return true
+		case x.Form == FormCompare && x.Op == syntax.OpEq:
+			l, r := x.Args[0], x.Args[1]
+			if l.Slot == access.TenantColumn && fixed(r) || r.Slot == access.TenantColumn && fixed(l) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // bindQuery binds the query q: [WITH ...] SELECT ... [UNION ...] [ORDER BY

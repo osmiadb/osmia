@@ -214,6 +214,15 @@ func planNeeds(p plan.Plan) shardNeeds {
 	return needs
 }
 
+// pinnedStreamPage reports whether the plan p is a paginated SELECT of the
+// events of a Stream whose WHERE gives the read one tenant. The value of the
+// tenant is known only when the scan runs, so the Query opens every shard
+// that a read of every tenant opens, and the scan reads one.
+func pinnedStreamPage(p plan.Plan) bool {
+	sel, ok := p.(*plan.Select)
+	return ok && sel.Page != nil && sel.Page.Stream != nil && sel.Page.Stream.Scan.Pinned
+}
+
 // shardSnap holds the open linearizable snapshot of a single shard inside
 // MultiView. Each shardSnap has its own mutex so scans across different shards
 // run concurrently without blocking one another.
@@ -411,7 +420,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 			}
 		} else {
 			needs := planNeeds(pl)
-			if page.Size > 0 && needs.dataShards {
+			if page.Size > 0 && needs.dataShards && !pinnedStreamPage(pl) {
 				qcancel()
 				releaseMeta()
 				return exec.PageTokens{}, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read across tenants; specify a tenant ID on the request")

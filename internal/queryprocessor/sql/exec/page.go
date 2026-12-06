@@ -106,6 +106,9 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 	if err := out.Columns(p.Columns); err != nil {
 		return 0, PageTokens{}, err
 	}
+	if pp.Stream != nil {
+		return r.streamSelectPage(pp, hasTok, tok, page, env, out)
+	}
 	if pp.KeyOrder != plan.NoKeyOrder {
 		if bp := pp.Scan.Bitmap; bp != nil {
 			if bp.OrderByPK {
@@ -133,7 +136,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 						boundary, canKeyOrder = buildPageBoundary(pp, rng, tok)
 					}
 					if canKeyOrder {
-						return r.runKeyOrderPage(pp, rng, bp.PKSource, whereExpr, boundary, hasTok, tok, page, env, out)
+						return r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, bp.PKSource, whereExpr, boundary, page), hasTok, tok, page, env, out)
 					}
 				}
 			} else if len(bp.OrderBy) == 1 {
@@ -165,11 +168,92 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 				boundary, canKeyOrder = buildPageBoundary(pp, rng, tok)
 			}
 			if canKeyOrder {
-				return r.runKeyOrderPage(pp, rng, pp.Scan, nil, boundary, hasTok, tok, page, env, out)
+				return r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, pp.Scan, nil, boundary, page), hasTok, tok, page, env, out)
 			}
 		}
 	}
-	return r.runHeapPage(pp, hasTok, tok, page, env, out)
+	return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
+		return r.scanWhere(pp.Scan, pp.Where, env, fn)
+	}, hasTok, tok, page, env, out)
+}
+
+// pageScan reads the rows of a page in the order of its keys, or in the
+// reverse order when reverse is true, and acts on the PageAction of fn.
+type pageScan func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error)
+
+// tablePageScan returns the pageScan of the range rng of the table of pp,
+// through the source src, from boundary.
+func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src txn.Source, where *access.BitmapExpr, boundary *access.PageBoundary, page PageRequest) pageScan {
+	return func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+		opts := access.PageScanOptions{
+			Reverse:   reverse,
+			Boundary:  boundary,
+			Where:     where,
+			ScanLimit: page.ScanLimit,
+		}
+		return access.ScanPage(r.tx, r.acct, pp.Scan.Table.Table, rng, src, opts, fn)
+	}
+}
+
+// streamSelectPage runs the paginated SELECT pp of the events of a Stream.
+// A read in the order of seq reads a page of the index by sequence number. A
+// read in another order reads every event of the range, as runHeapPage does,
+// and so does a read whose tenant does not evaluate, which reads every
+// tenant: WHERE then evaluates the term of the tenant on each event.
+func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+	if hasTok && tok.skipValue {
+		return 0, PageTokens{}, invalidPageToken()
+	}
+	sp := pp.Stream
+	rng, ok, err := streamRange(sp.Scan, nil, env)
+	if err != nil {
+		return 0, PageTokens{}, err
+	}
+	if !ok {
+		return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+	}
+	if pp.KeyOrder == plan.NoKeyOrder || rng.Every {
+		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
+			err := access.ScanStream(r.tx, sp.Scan, r.acct, sp.Scan.Stream.Stream, rng, func(values []types.Value) error {
+				ok, err := holds(pp.Where, values, env)
+				if err != nil || !ok {
+					return err
+				}
+				more, err := fn(access.Row{Values: values}, access.ValuesSize(values))
+				if err == nil && !more {
+					err = errEnough
+				}
+				return err
+			})
+			if errors.Is(err, errEnough) {
+				return nil
+			}
+			return err
+		}, hasTok, tok, page, env, out)
+	}
+	seqRng, timeRng := rng, access.StreamRange{Tenant: rng.Tenant, ByTime: true}
+	if rng.ByTime {
+		seqRng, timeRng = access.StreamRange{Tenant: rng.Tenant}, rng
+	} else if len(sp.TimeLower)+len(sp.TimeUpper) > 0 {
+		byTime := *sp.Scan
+		byTime.ByTime, byTime.Lower, byTime.Upper = true, sp.TimeLower, sp.TimeUpper
+		if timeRng, ok, err = streamRange(&byTime, nil, env); err != nil {
+			return 0, PageTokens{}, err
+		} else if !ok {
+			return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+		}
+	}
+	opts := access.StreamPageOptions{ScanLimit: page.ScanLimit}
+	if hasTok {
+		opts.HasBoundary, opts.Boundary, opts.Inclusive = true, tok.values[sp.SeqKey].AsUint64(), tok.inclusive
+	}
+	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+		opts.Reverse = reverse
+		return access.ScanStreamPage(r.tx, sp.Scan, r.acct, sp.Scan.Stream.Stream, seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+			return fn(access.Row{Values: values}, size)
+		})
+	}
+	return r.runKeyOrderPage(pp, scan, hasTok, tok, page, env, out)
 }
 
 func emptyPageTokens(hasTok bool, tok decodedPageToken, fp [sha256.Size]byte) PageTokens {
@@ -252,15 +336,9 @@ func scanKeyColumnPositions(def *catalog.Table, k access.Key) []int {
 	return out
 }
 
-func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, src txn.Source, where *access.BitmapExpr, boundary *access.PageBoundary, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	isPrev := hasTok && tok.isPrev
 	kvReverse := (pp.KeyOrder == plan.ReverseKeyOrder) != isPrev
-	opts := access.PageScanOptions{
-		Reverse:   kvReverse,
-		Boundary:  boundary,
-		Where:     where,
-		ScanLimit: page.ScanLimit,
-	}
 
 	if !isPrev {
 		var (
@@ -268,7 +346,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, src txn.Sourc
 			firstOrderVals []types.Value
 			lastOrderVals  []types.Value
 		)
-		scanRes, err := access.ScanPage(r.tx, r.acct, pp.Scan.Table.Table, rng, src, opts, func(row access.Row, _ int) (access.PageAction, error) {
+		scanRes, err := scan(kvReverse, func(row access.Row, _ int) (access.PageAction, error) {
 			ok, err := holds(pp.Where, row.Values, env)
 			if err != nil {
 				return access.PageStop, err
@@ -341,7 +419,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, src txn.Sourc
 		firstOrderVals []types.Value // nearest to boundary -> last row in ORDER BY order
 		lastOrderVals  []types.Value // furthest from boundary -> first row in ORDER BY order
 	)
-	scanRes, err := access.ScanPage(r.tx, r.acct, pp.Scan.Table.Table, rng, src, opts, func(row access.Row, _ int) (access.PageAction, error) {
+	scanRes, err := scan(kvReverse, func(row access.Row, _ int) (access.PageAction, error) {
 		ok, err := holds(pp.Where, row.Values, env)
 		if err != nil {
 			return access.PageStop, err
@@ -744,7 +822,7 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey access.Key, env *
 // runHeapPage executes non-key-ordered pagination using a bounded heap of at
 // most page_size + 1 rows, freeing evicted rows via ReleaseBytes so
 // statement_memory remains O(page_size).
-func (r *run) runHeapPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, size int) (bool, error)) error, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	isPrev := hasTok && tok.isPrev
 	maxHeap := uint64(page.Size) + 1
 	initCap := int(min(maxHeap, 1024))
@@ -761,7 +839,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, 
 		return c < 0
 	}
 
-	err := r.scanWhere(pp.Scan, pp.Where, env, func(row access.Row, size int) (bool, error) {
+	err := scan(func(row access.Row, size int) (bool, error) {
 		keys, err := evalOrderValues(pp.Order, row.Values, env)
 		if err != nil {
 			return false, err

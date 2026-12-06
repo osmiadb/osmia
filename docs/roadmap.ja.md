@@ -37,12 +37,14 @@ Milestone の順番は、次の考えで決める。
 * 公式 SDK（[Milestone 30](#milestone-30公式-sdk)）は、サーバーの主要 RPC、認証、`tag`、ジョブ待機がそろった時点（[Milestone 23](#milestone-23認証と権限)、[Milestone 25](#milestone-25実行中のクエリと文の統計)、[Milestone 26](#milestone-26ジョブとバックグラウンドの-ddl) の完了後）で着手でき、DML ジョブ・マイグレーション・アップグレードと並行して進められる。それまでのサーバー検証は Protobuf の定義から生成したクライアントで行い、公式 SDK の自動のやり直しがサーバーのエラーを隠さないようにする。
 * Multi-Raft による複製とシャード移動・分割（[Milestone 31](#milestone-31raft-による複製)、[Milestone 32](#milestone-32メンバー変更と復旧)）は、単一ノードの機能とアップグレード・公式 SDK がそろった後に作る。シャードごとの Journal の差し替えとノード間通信の追加だけで済むようにするため、それまでは、再生の照合（[検証ハーネス](#検証ハーネス)）で、各シャードの State Machine が決定論的であることを確かめ続ける。
 * ノードの指標の履歴と WebUI（[Milestone 33](#milestone-33指標の履歴と-webui)）は、クラスタとシャードを含むすべてのシステムビューと公式 SDK がそろった後（[Milestone 32](#milestone-32メンバー変更と復旧) の完了後）で作る。`osmia ui` が読む全領域のビューがそろった状態で 1 回で仕上げるためである。
+* `osmia sql` の対話シェル（[Milestone 34](#milestone-34osmia-sql-の対話シェル)）は、認証と権限（[Milestone 23](#milestone-23認証と権限)）の完了後に着手できる独立した枝として作る。すべてのオブジェクト、`Control` RPC、`--token`・TLS、およびシステムビューの閲覧範囲がそろった時点で、権限不足時のフォールバックを含めて 1 回で仕上げ、後続の Milestone（[Milestone 21](#milestone-21ディスクの空き)・[Milestone 22](#milestone-22バックアップと復元)、[Milestone 24](#milestone-24外部の-jwt)〜[Milestone 33](#milestone-33指標の履歴と-webui)）と並行して進められる。構文ハイライトと補完の静的な候補はバイナリ内の SQL パーサと定義ファイルから引くため、後続で増える文やシステムビューにも自動で追従する。
 * 設計文書の英語版は、最後の Milestone で作る（[文書の言語](README.ja.md#文書の言語)）。それまでは、日本語版だけを直す。
 
-次の 4 つは、4 の例外である。
+次の 5 つは、4 の例外である。
 
 * 実行中のクエリの一覧、`KILL QUERY`、文の統計は、[Milestone 25](#milestone-25実行中のクエリと文の統計) で作る。トランザクションの運用の面であるが、システムビュー、復元後の保持、権限による閲覧範囲を前提にするためである。
 * ノードの指標の履歴と `osmia ui` は、[Milestone 33](#milestone-33指標の履歴と-webui) で作る。各機能のシステムビューと高可用性構成の集約を前提にするためである。
+* `osmia sql` の対話シェルの強化（複数行編集、構文ハイライト、補完、履歴、`SIGINT` による中断、見やすい表表示）は、[Milestone 34](#milestone-34osmia-sql-の対話シェル) で作る。全オブジェクトと権限によるシステムビューの閲覧範囲がそろってから 1 回で仕上げるためである。
 * [Milestone 23](#milestone-23認証と権限) より前に作った文と RPC の権限と監査は、Milestone 23 で作る。
 * [Milestone 21](#milestone-21ディスクの空き) より前に作ったオブジェクトと Store の `DISK_FULL` 時の振る舞いと 24 時間以内の物理消去の規模検査は、Milestone 21 で 3 つの Store まとめて作る。同様に、[Milestone 22](#milestone-22バックアップと復元) より前に作った状態の復元照合は、Milestone 22 で 3 つの Store まとめて作る。
 
@@ -66,7 +68,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 * Milestone ごとに、完了の条件をすべて実行するコマンドを、1 つ用意する。きれいな作業ツリーから、実行できる。
 * 前提とする Milestone（およびすでに完了して `main` に入っているすべての Milestone）の完了の条件は、後の Milestone でも、通り続けなければならない。
 * 完了の条件を通すために、設計書の規則を変えない。テストを緩めることも、しない。
-* 人の判断が要るのは、仕様を変えるときである。メンテナーの承認が要る（[AGENTS.md](../AGENTS.md)）。判断の結果は、リポジトリに残す。[Milestone 0](#milestone-0準備)、[Milestone 4](#milestone-4ストレージエンジン)、[Milestone 35](#milestone-35設計文書の英語版) は、設計書を変える。
+* 人の判断が要るのは、仕様を変えるときである。メンテナーの承認が要る（[AGENTS.md](../AGENTS.md)）。判断の結果は、リポジトリに残す。[Milestone 0](#milestone-0準備)、[Milestone 4](#milestone-4ストレージエンジン)、[Milestone 36](#milestone-36設計文書の英語版) は、設計書を変える。
 
 次の条件は、すべての Milestone に共通である。それぞれの Milestone には、これに加える条件だけを書く。
 
@@ -85,7 +87,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 * まだ作っていない機能を使うリクエストは、gRPC の `UNIMPLEMENTED` で断る。`reason` は付けない。黙って無視しない。別の動きも、しない。
 * まだ作っていない機能の設定を渡した場合は、起動しない。既定値と同じ値を渡した場合も、渡したとする（例：`--auth=false`）。
 * ディスク上のストレージをまだ作っていない版は、`--in-memory` なしでは起動しない。終了コードは `3` である（[終了コード](design/errors-and-logs.ja.md#終了コード)）。
-* `UNIMPLEMENTED` は、途中の版だけが返す。断ることは、完了の条件にしない。[Milestone 34](#milestone-34全体の検証) で、これを返す場所が残っていないことを確かめる。
+* `UNIMPLEMENTED` は、途中の版だけが返す。断ることは、完了の条件にしない。[Milestone 35](#milestone-35全体の検証) で、これを返す場所が残っていないことを確かめる。
 * 認証を作る Milestone（[Milestone 23](#milestone-23認証と権限)）まで、`localhost` 以外では待ち受けない（[既定値を有用かつ安全にする](principles.ja.md#既定値を有用かつ安全にする)）。
 * 最初のリリースは、[Milestone 29](#milestone-29バージョンとアップグレード) の後に出す。ディスク上のデータの自動の移行を、最初のリリースから守るためである（[互換性](design/operations.ja.md#互換性)）。
 
@@ -127,7 +129,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 
 | 手段 | 確かめること | 作り始める Milestone |
 | --- | --- | --- |
-| [文書の検査](#文書の検査) | 設計書のリンクと SQL の例、生成したコード。日本語版と英語版の対応は、Milestone 35 から | 0 |
+| [文書の検査](#文書の検査) | 設計書のリンクと SQL の例、生成したコード。日本語版と英語版の対応は、Milestone 36 から | 0 |
 | [適合テスト](#適合テスト) | 仕様の約束 | 0（実行器）、1（テスト） |
 | [規模の検査](#規模の検査) | 大きさや数によらないと定めた振る舞い | 1 |
 | [境界のテスト](#境界のテスト) | Journal を差し替えられること | 2 |
@@ -163,7 +165,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 * リンクの先のファイルと見出しが、ある。
 * 生成したコードが、定義ファイルから生成し直した結果と一致する（[定義ファイルを正本にする一覧](#定義ファイルを正本にする一覧)）。
 * 設計書の SQL の例が、パーサを通る。パーサが全体を解析する種類の文を、確かめる。`...` で省略した例は、除く。
-* 日本語版と英語版で、見出し、箇条書き、表の行、コードブロックの数と並びが、同じである。英語版を作る [Milestone 35](#milestone-35設計文書の英語版) から確かめる。
+* 日本語版と英語版で、見出し、箇条書き、表の行、コードブロックの数と並びが、同じである。英語版を作る [Milestone 36](#milestone-36設計文書の英語版) から確かめる。
 
 ### 適合テスト
 
@@ -354,21 +356,22 @@ SDK の契約テストは、[公式 SDK の契約](design/sdk.ja.md)を確かめ
 | | [18：Consumer の配信と決着](#milestone-18consumer-の配信と決着) | 17 | 13〜15 | [Consumer](design/consumers.ja.md) |
 | | [19：DLQ の操作と `SEEK`](#milestone-19dlq-の操作と-seek) | 18 | 13〜15、20、21、22 | [Consumer](design/consumers.ja.md) |
 | | [20：Schedule と、Consumer の一時停止](#milestone-20schedule-とconsumer-の一時停止) | 18 | 13〜15、19 | [Schedule](design/schedules.ja.md)、[Consumer](design/consumers.ja.md)、[SQL](design/sql.ja.md) |
-| 4：永続性の運用 | [21：ディスクの空き](#milestone-21ディスクの空き) | 14、18、20 | 15、19、23、24、26 | [運用](design/operations.ja.md) |
-| | [22：バックアップと復元](#milestone-22バックアップと復元) | 21 | 15、19、23、24、26 | [運用](design/operations.ja.md) |
+| 4：永続性の運用 | [21：ディスクの空き](#milestone-21ディスクの空き) | 14、18、20 | 15、19、23、24、26、34 | [運用](design/operations.ja.md) |
+| | [22：バックアップと復元](#milestone-22バックアップと復元) | 21 | 15、19、23、24、26、34 | [運用](design/operations.ja.md) |
 | 5：認証、権限、観測 | [23：認証と権限](#milestone-23認証と権限) | 15、19、20 | 21、22 | [認証と権限](design/security.ja.md) |
-| | [24：外部の JWT](#milestone-24外部の-jwt) | 23 | 21、22、25〜28、30 | [認証と権限](design/security.ja.md) |
-| | [25：実行中のクエリと文の統計](#milestone-25実行中のクエリと文の統計) | 20、22、23 | 24、26〜28 | [システムビュー](design/system-views.ja.md) |
-| 6：ジョブとマイグレーション | [26：ジョブと、バックグラウンドの DDL](#milestone-26ジョブとバックグラウンドの-ddl) | 15、20、23 | 21、22、24、25 | [ジョブ](design/jobs.ja.md) |
-| | [27：DML のジョブと通常テーブルの TTL](#milestone-27dml-のジョブと通常テーブルの-ttl) | 21、22、26 | 24、25、30 | [ジョブ](design/jobs.ja.md)、[テーブル](design/tables.ja.md) |
-| | [28：マイグレーション](#milestone-28マイグレーション) | 27 | 24、25、30 | [マイグレーション](design/migrations.ja.md)、[CLI](design/cli.ja.md) |
-| 7：アップグレードと SDK | [29：バージョンとアップグレード](#milestone-29バージョンとアップグレード) | 22、24、25、28 | 30 | [運用](design/operations.ja.md) |
-| | [30：公式 SDK](#milestone-30公式-sdk) | 23、25、26 | 24、27〜29 | [公式 SDK の契約](design/sdk.ja.md) |
-| 8：高可用性 | [31：Raft による複製](#milestone-31raft-による複製) | 29、30 | — | [高可用性構成](design/high-availability.ja.md) |
-| | [32：メンバー変更と復旧](#milestone-32メンバー変更と復旧) | 31 | — | [高可用性構成](design/high-availability.ja.md) |
-| 9：観測 UI | [33：指標の履歴と WebUI](#milestone-33指標の履歴と-webui) | 32 | — | [システムビュー](design/system-views.ja.md)、[CLI](design/cli.ja.md) |
-| 10：全体の検証 | [34：全体の検証](#milestone-34全体の検証) | 33 | — | すべて |
-| 11：英語版 | [35：設計文書の英語版](#milestone-35設計文書の英語版) | 34 | — | [AGENTS.md](../AGENTS.md) |
+| | [24：外部の JWT](#milestone-24外部の-jwt) | 23 | 21、22、25〜28、30、34 | [認証と権限](design/security.ja.md) |
+| | [25：実行中のクエリと文の統計](#milestone-25実行中のクエリと文の統計) | 20、22、23 | 24、26〜28、34 | [システムビュー](design/system-views.ja.md) |
+| 6：ジョブとマイグレーション | [26：ジョブと、バックグラウンドの DDL](#milestone-26ジョブとバックグラウンドの-ddl) | 15、20、23 | 21、22、24、25、34 | [ジョブ](design/jobs.ja.md) |
+| | [27：DML のジョブと通常テーブルの TTL](#milestone-27dml-のジョブと通常テーブルの-ttl) | 21、22、26 | 24、25、30、34 | [ジョブ](design/jobs.ja.md)、[テーブル](design/tables.ja.md) |
+| | [28：マイグレーション](#milestone-28マイグレーション) | 27 | 24、25、30、34 | [マイグレーション](design/migrations.ja.md)、[CLI](design/cli.ja.md) |
+| 7：アップグレードと SDK | [29：バージョンとアップグレード](#milestone-29バージョンとアップグレード) | 22、24、25、28 | 30、34 | [運用](design/operations.ja.md) |
+| | [30：公式 SDK](#milestone-30公式-sdk) | 23、25、26 | 24、27〜29、34 | [公式 SDK の契約](design/sdk.ja.md) |
+| 8：高可用性 | [31：Raft による複製](#milestone-31raft-による複製) | 29、30 | 34 | [高可用性構成](design/high-availability.ja.md) |
+| | [32：メンバー変更と復旧](#milestone-32メンバー変更と復旧) | 31 | 34 | [高可用性構成](design/high-availability.ja.md) |
+| 9：クライアントと観測 UI | [33：指標の履歴と WebUI](#milestone-33指標の履歴と-webui) | 32 | 34 | [システムビュー](design/system-views.ja.md)、[CLI](design/cli.ja.md) |
+| | [34：`osmia sql` の対話シェル](#milestone-34osmia-sql-の対話シェル) | 23 | 21、22、24〜33 | [CLI](design/cli.ja.md) |
+| 10：全体の検証 | [35：全体の検証](#milestone-35全体の検証) | 33、34 | — | すべて |
+| 11：英語版 | [36：設計文書の英語版](#milestone-36設計文書の英語版) | 35 | — | [AGENTS.md](../AGENTS.md) |
 
 ### 依存関係と並行実行
 
@@ -386,21 +389,25 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
   └─ レーン C：M21 (ディスクの空き) ─► M22 (バックアップと復元)
 
 ■ M15 + M19 + M20 が終わったら開始（レーン C の完了を待たずに並行できる）
-  └─ レーン D：M23 (認証と権限) ─┬─► M24 (外部 JWT)       ※M29 まで後続とずっと並行可
-                                  ├─► M26 (DDL ジョブ)     ※M21・M22 を待たずに開始可
-                                  └─► M25 (クエリ統計)     ※M22 も終わったら開始可
+  └─ レーン D：M23 (認証と権限) ─┬─► M24 (外部 JWT)              ※M29 まで後続とずっと並行可
+                                  ├─► M34 (osmia sql 対話シェル)  ※M35 まで後続とずっと並行可
+                                  ├─► M26 (DDL ジョブ)            ※M21・M22 を待たずに開始可
+                                  └─► M25 (クエリ統計)            ※M22 も終わったら開始可
 
 ■ M21 + M22 + M26 が終わったら開始
   └─ M27 (DML ジョブ / 通常テーブル TTL) ─► M28 (マイグレーション)
 
-■ M23 + M25 + M26 が終わったら開始（M24・M27〜M29 と並行可）
+■ M23 + M25 + M26 が終わったら開始（M24・M27〜M29・M34 と並行可）
   └─ M30 (公式 SDK)
 
-■ M22 + M24 + M25 + M28 が終わったら開始（M30 と並行可）
+■ M22 + M24 + M25 + M28 が終わったら開始（M30・M34 と並行可）
   └─ M29 (バージョンとアップグレード)
 
-■ M29 + M30 が終わったら開始（ここから直列）
-  └─ M31 (Raft による複製) ─► M32 (メンバー変更と復旧) ─► M33 (指標の履歴と WebUI) ─► M34 (全体の検証) ─► M35 (英語版)
+■ M29 + M30 が終わったら開始（M34 とは並行可、ここから本線は直列）
+  └─ M31 (Raft による複製) ─► M32 (メンバー変更と復旧) ─► M33 (指標の履歴と WebUI)
+
+■ M33 + M34 が終わったら開始
+  └─ M35 (全体の検証) ─► M36 (英語版)
 ```
 
 複数の Milestone を並行して進める場合は、次の規則を守る。
@@ -410,7 +417,7 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
 * **特に並行しやすい独立領域：**
   * **Columnar Store と Stream Store の下位実装：** [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ)（`internal/storage/columnar` の `.cpart`・ALP・ZoneMap）と [Milestone 16](#milestone-16stream-と-emit)〜[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)（`internal/storage/stream` の `.seg`・Roaring Bitmap、`cron` パーサ）はパッケージが完全に独立している。
   * **永続性の運用と認証・権限：** [Milestone 21](#milestone-21ディスクの空き)・[Milestone 22](#milestone-22バックアップと復元)（`VFS` の空き容量監視、S3/`file://` の `BackupStore`、`osmia restore`）と、[Milestone 23](#milestone-23認証と権限)・[Milestone 24](#milestone-24外部の-jwt)（トークン・ロール・権限・JWKS 検証器）は責務の層が異なり、並行しやすい。
-  * **枝葉の独立 Milestone：** [Milestone 19](#milestone-19dlq-の操作と-seek) と [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 24](#milestone-24外部の-jwt)（外部 JWT）と [Milestone 25](#milestone-25実行中のクエリと文の統計)〜[Milestone 28](#milestone-28マイグレーション)、および [Milestone 29](#milestone-29バージョンとアップグレード) と [Milestone 30](#milestone-30公式-sdk)（`sdk/go` と `spec/sdk-contract/` はサーバー本体と別ディレクトリ）は変更先がほとんど重ならない。
+  * **枝葉の独立 Milestone：** [Milestone 19](#milestone-19dlq-の操作と-seek) と [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 24](#milestone-24外部の-jwt)（外部 JWT）と [Milestone 25](#milestone-25実行中のクエリと文の統計)〜[Milestone 28](#milestone-28マイグレーション)、[Milestone 29](#milestone-29バージョンとアップグレード) と [Milestone 30](#milestone-30公式-sdk)（`sdk/go` と `spec/sdk-contract/` はサーバー本体と別ディレクトリ）、および [Milestone 34](#milestone-34osmia-sql-の対話シェル)（変更先が `internal/cli/` に閉じる）は変更先がほとんど重ならない。
 
 ## 準備
 
@@ -616,6 +623,7 @@ KV Store のストレージエンジンを、自作のものに替える。設�
 
 * `--token`、`--tls-ca`、`--insecure`（[Milestone 23](#milestone-23認証と権限)）。
 * `osmia sql` からの、運用制御の文（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)）。
+* `osmia sql` の対話モードの複数行編集・構文ハイライト・補完・履歴・`SIGINT` による中断・見やすい表表示（[Milestone 34](#milestone-34osmia-sql-の対話シェル)）。
 
 **完了の条件**
 
@@ -1044,7 +1052,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ)、[Milestone 18](#milestone-18consumer-の配信と決着)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止) の完了（KV Store・Columnar Store・Stream Store の 3 系統のストレージ、`ACK`/`NAK`/`TERM`、Schedule がそろっていること）。
-* **並行できる Milestone：** [Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 19](#milestone-19dlq-の操作と-seek)、[Milestone 23](#milestone-23認証と権限)、[Milestone 24](#milestone-24外部の-jwt)、[Milestone 26](#milestone-26ジョブとバックグラウンドの-ddl)。
+* **並行できる Milestone：** [Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 19](#milestone-19dlq-の操作と-seek)、[Milestone 23](#milestone-23認証と権限)、[Milestone 24](#milestone-24外部の-jwt)、[Milestone 26](#milestone-26ジョブとバックグラウンドの-ddl)、[Milestone 34](#milestone-34osmia-sql-の対話シェル)（前提完了後）。
 
 **作るもの**
 
@@ -1068,7 +1076,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 21](#milestone-21ディスクの空き) の完了（3 つの Store のディスク空き制御と物理消去上限）。
-* **並行できる Milestone：** [Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 19](#milestone-19dlq-の操作と-seek)、[Milestone 23](#milestone-23認証と権限)、[Milestone 24](#milestone-24外部の-jwt)、[Milestone 26](#milestone-26ジョブとバックグラウンドの-ddl)。特に `BackupStore`（S3 / `file://`）と `osmia restore` は認証・権限層と独立しているため並行しやすい。
+* **並行できる Milestone：** [Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 19](#milestone-19dlq-の操作と-seek)、[Milestone 23](#milestone-23認証と権限)、[Milestone 24](#milestone-24外部の-jwt)、[Milestone 26](#milestone-26ジョブとバックグラウンドの-ddl)、[Milestone 34](#milestone-34osmia-sql-の対話シェル)（前提完了後）。特に `BackupStore`（S3 / `file://`）と `osmia restore` は認証・権限層と独立しているため並行しやすい。
 
 **作るもの**
 
@@ -1134,7 +1142,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 23](#milestone-23認証と権限) の完了（認証基盤、ロール・権限、TN-3、および [Milestone 16](#milestone-16stream-と-emit) の DDL 設定項目の書き方）。
-* **並行できる Milestone：** [Milestone 21](#milestone-21ディスクの空き)、[Milestone 22](#milestone-22バックアップと復元)、[Milestone 25](#milestone-25実行中のクエリと文の統計)〜[Milestone 28](#milestone-28マイグレーション)、[Milestone 30](#milestone-30公式-sdk)。外部 JWT / JWKS 検証は独立した枝であり、後続のほぼすべての Milestone と並行して進められる。
+* **並行できる Milestone：** [Milestone 21](#milestone-21ディスクの空き)、[Milestone 22](#milestone-22バックアップと復元)、[Milestone 25](#milestone-25実行中のクエリと文の統計)〜[Milestone 28](#milestone-28マイグレーション)、[Milestone 30](#milestone-30公式-sdk)、[Milestone 34](#milestone-34osmia-sql-の対話シェル)。外部 JWT / JWKS 検証は独立した枝であり、後続のほぼすべての Milestone と並行して進められる。
 
 **作るもの**
 
@@ -1153,7 +1161,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)（`Control` RPC）、[Milestone 22](#milestone-22バックアップと復元)（復元後の統計保持の確認）、[Milestone 23](#milestone-23認証と権限)（システムビューと `Control` の権限・閲覧範囲）の完了。
-* **並行できる Milestone：** [Milestone 24](#milestone-24外部の-jwt)、[Milestone 26](#milestone-26ジョブとバックグラウンドの-ddl)〜[Milestone 28](#milestone-28マイグレーション)。
+* **並行できる Milestone：** [Milestone 24](#milestone-24外部の-jwt)、[Milestone 26](#milestone-26ジョブとバックグラウンドの-ddl)〜[Milestone 28](#milestone-28マイグレーション)、[Milestone 34](#milestone-34osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1178,7 +1186,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 15](#milestone-15オンラインのスキーマ変更)（オンライン `ALTER TABLE`）、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)（`Control` RPC）、[Milestone 23](#milestone-23認証と権限)（権限と実行中 `REVOKE`、システムビューの閲覧範囲）の完了。永続性の運用（[Milestone 21](#milestone-21ディスクの空き)、[Milestone 22](#milestone-22バックアップと復元)）や [Milestone 24](#milestone-24外部の-jwt)・[Milestone 25](#milestone-25実行中のクエリと文の統計) の完了を待たずに開始できる。
-* **並行できる Milestone：** [Milestone 21](#milestone-21ディスクの空き)、[Milestone 22](#milestone-22バックアップと復元)、[Milestone 24](#milestone-24外部の-jwt)、[Milestone 25](#milestone-25実行中のクエリと文の統計)。
+* **並行できる Milestone：** [Milestone 21](#milestone-21ディスクの空き)、[Milestone 22](#milestone-22バックアップと復元)、[Milestone 24](#milestone-24外部の-jwt)、[Milestone 25](#milestone-25実行中のクエリと文の統計)、[Milestone 34](#milestone-34osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1201,7 +1209,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 21](#milestone-21ディスクの空き)（`DISK_FULL` 中の行 TTL 継続・列 TTL 待機）、[Milestone 22](#milestone-22バックアップと復元)（復元した DB での未完了ジョブの一時停止）、[Milestone 26](#milestone-26ジョブとバックグラウンドの-ddl)（ジョブ基盤）の完了。
-* **並行できる Milestone：** [Milestone 24](#milestone-24外部の-jwt)、[Milestone 25](#milestone-25実行中のクエリと文の統計)、[Milestone 30](#milestone-30公式-sdk)（前提完了後）。
+* **並行できる Milestone：** [Milestone 24](#milestone-24外部の-jwt)、[Milestone 25](#milestone-25実行中のクエリと文の統計)、[Milestone 30](#milestone-30公式-sdk)（前提完了後）、[Milestone 34](#milestone-34osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1223,7 +1231,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 27](#milestone-27dml-のジョブと通常テーブルの-ttl) の完了（推移的に、スキーマ宣言の対象となる通常テーブル・Append-Only テーブル・Stream・Consumer・Schedule・ロール・権限・オンラインとバックグラウンドの DDL・TTL がすべてそろっていること）。
-* **並行できる Milestone：** [Milestone 24](#milestone-24外部の-jwt)、[Milestone 25](#milestone-25実行中のクエリと文の統計)、[Milestone 30](#milestone-30公式-sdk)。
+* **並行できる Milestone：** [Milestone 24](#milestone-24外部の-jwt)、[Milestone 25](#milestone-25実行中のクエリと文の統計)、[Milestone 30](#milestone-30公式-sdk)、[Milestone 34](#milestone-34osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1252,7 +1260,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 22](#milestone-22バックアップと復元)、[Milestone 24](#milestone-24外部の-jwt)、[Milestone 25](#milestone-25実行中のクエリと文の統計)、[Milestone 28](#milestone-28マイグレーション) の完了（単一ノードのすべてのディスク上フォーマット、カタログ、チェックポイント、マイグレーション CLI がそろっていること）。
-* **並行できる Milestone：** [Milestone 30](#milestone-30公式-sdk)。
+* **並行できる Milestone：** [Milestone 30](#milestone-30公式-sdk)、[Milestone 34](#milestone-34osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1274,7 +1282,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 23](#milestone-23認証と権限)、[Milestone 25](#milestone-25実行中のクエリと文の統計)、[Milestone 26](#milestone-26ジョブとバックグラウンドの-ddl) の完了（推移的に [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ) の `AppendBatch`、[Milestone 18](#milestone-18consumer-の配信と決着)〜[Milestone 20](#milestone-20schedule-とconsumer-の一時停止) の `Consume`/`Settle`/`Control`、認証、`tag`、ジョブ待機がそろっていること）。
-* **並行できる Milestone：** [Milestone 24](#milestone-24外部の-jwt)、[Milestone 27](#milestone-27dml-のジョブと通常テーブルの-ttl)、[Milestone 28](#milestone-28マイグレーション)、[Milestone 29](#milestone-29バージョンとアップグレード)。`sdk/go` と `spec/sdk-contract/` はサーバー本体とディレクトリが分離しているため並行しやすい。全 CLI を含む横断の `reason` 一致は [Milestone 29](#milestone-29バージョンとアップグレード) 完了後に合流して最終確認する。
+* **並行できる Milestone：** [Milestone 24](#milestone-24外部の-jwt)、[Milestone 27](#milestone-27dml-のジョブと通常テーブルの-ttl)、[Milestone 28](#milestone-28マイグレーション)、[Milestone 29](#milestone-29バージョンとアップグレード)、[Milestone 34](#milestone-34osmia-sql-の対話シェル)。`sdk/go` と `spec/sdk-contract/` はサーバー本体とディレクトリが分離しているため並行しやすい。全 CLI を含む横断の `reason` 一致は [Milestone 29](#milestone-29バージョンとアップグレード) 完了後に合流して最終確認する。
 
 **作るもの**
 
@@ -1297,7 +1305,7 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 29](#milestone-29バージョンとアップグレード)、[Milestone 30](#milestone-30公式-sdk) の完了（単一ノードのすべての機能、アップグレード、公式 SDK がそろっていること）。
-* **並行できる Milestone：** なし（これ以後は直列に進める）。
+* **並行できる Milestone：** [Milestone 34](#milestone-34osmia-sql-の対話シェル)（本線はこれ以後直列に進める）。
 
 **作るもの**
 
@@ -1326,7 +1334,7 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 31](#milestone-31raft-による複製) の完了。
-* **並行できる Milestone：** なし。
+* **並行できる Milestone：** [Milestone 34](#milestone-34osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1345,16 +1353,16 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 * 新しいノードを足してシャードを自動退避してから、破損で止まったノードを外す。コミットしたデータを失わない。
 * 場面：シャード移動・分割の途中でのリーダー停止。古い `epoch` 宛て内部転送の拒否と入口ノードによる自動再転送。追いつく前のノードの停止。過半数を割る削除とノード上限超過の拒否。過半数を失った後のバックアップからの復旧。
 
-## 段階 9：観測 UI
+## 段階 9：クライアントと観測 UI
 
-外部の時系列データベースや可視化基盤を立てない環境でも、ノードごとの資源と稼働量の推移をさかのぼり、ブラウザから読み取り専用で状態を閲覧できるようにする。
+外部の時系列データベースや可視化基盤を立てない環境でも状態を閲覧できる読み取り専用の WebUI と、日常の開発・調査で快適に SQL を扱える対話シェルを仕上げる。
 
 ### Milestone 33：指標の履歴と WebUI
 
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 32](#milestone-32メンバー変更と復旧) の完了（クラスタとシャードを含むすべてのシステムビュー、権限、ディスク空き制御、公式 SDK がそろっていること）。
-* **並行できる Milestone：** なし。
+* **並行できる Milestone：** [Milestone 34](#milestone-34osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1370,15 +1378,34 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 * `osmia ui` を `--listen 127.0.0.1:0 --format json` で起動し、認証・権限のないトークンと `--tenant` 指定を断ること、`GET` / `HEAD` 以外のメソッドと不一致の `Host` ヘッダおよび `Sec-Fetch-Site: cross-site` を断ること、応答に `--token` の値とテーブル・Stream・DLQ のデータの値が現れないこと、サーバー再起動からの回復、および `SIGTERM` で終了コード `0` で終了することを確かめる。
 * 検証ハーネスに、負荷の実行中の `system.node_metrics` の読み取りを加える。
 
+### Milestone 34：`osmia sql` の対話シェル
+
+**前提と並行実行**
+
+* **開始の前提：** [Milestone 23](#milestone-23認証と権限) の完了（すべてのオブジェクト、`Control` RPC、`--token`・TLS、およびシステムビューの閲覧範囲がそろっていること）。
+* **並行できる Milestone：** [Milestone 21](#milestone-21ディスクの空き)、[Milestone 22](#milestone-22バックアップと復元)、[Milestone 24](#milestone-24外部の-jwt)〜[Milestone 33](#milestone-33指標の履歴と-webui)。変更先が `internal/cli/` に閉じる独立した枝であり、本線のクリティカルパスを延ばさずに進められる。
+
+**作るもの**
+
+* `osmia sql` の対話モードの編集・構文ハイライト・入力補完・履歴・`SIGINT` による中断・プロンプト・`NO_COLOR`・`--no-history`・見やすい `--format table` 表示（[`osmia sql`](design/cli.ja.md#osmia-sql)）。
+
+**完了の条件**
+
+* 対話モードで複数行の編集、構文ハイライト、および静的な候補（SQL の予約語、組み込み関数、`system` 名前空間のビュー）と接続先のオブジェクト名・列名（テーブル、Stream、Consumer、Schedule）の補完が動くことを確かめる。
+* システムビューを読む権限がないトークンまたは一時的なサーバー障害の下でも、補完の取得がエラーにならず静的な候補で続行すること、および補完の読み取りが対話中のトランザクションに干渉しないことを確かめる。
+* 入力中の `SIGINT` で入力行が取り消されてセッションが続くこと、トランザクション外の実行中の `SIGINT` でクエリが中断されてセッションが続くこと、対話型トランザクション内の実行中の `SIGINT` で実行が中断されてトランザクションがロールバックされ、ロールバックした旨が標準エラー出力へ書かれることを確かめる。
+* 履歴ファイルが既定の場所へ権限 `0600` で保存・再読み込みされること、書き込みできない環境では起動を止めずにセッション内だけで履歴を保持すること、および `--no-history` で履歴ファイルの読み書きを一切行わないこと（非対話モードでの `--no-history` は終了コード `3` のエラー）を確かめる。
+* プロンプトにトランザクション状態と指定中のテナント ID が表示されること、`NO_COLOR` 設定時に ANSI カラーが出ないこと、および非対話モード（`-c`、`-f`、パイプ入力）ではプロンプト・ANSI カラー・構文ハイライト・補完用クエリ・履歴ファイルの読み書きが一切起きないことを確かめる。
+
 ## 段階 10：全体の検証
 
-### Milestone 34：全体の検証
+### Milestone 35：全体の検証
 
 すべての機能を、同時に動かして確かめる。新しい機能は、作らない。
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 33](#milestone-33指標の履歴と-webui) の完了（すべての機能の完了）。
+* **開始の前提：** [Milestone 33](#milestone-33指標の履歴と-webui) と [Milestone 34](#milestone-34osmia-sql-の対話シェル) の完了（すべての機能の完了）。
 * **並行できる Milestone：** なし。
 
 **完了の条件**
@@ -1396,13 +1423,13 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 
 ## 段階 11：英語版
 
-### Milestone 35：設計文書の英語版
+### Milestone 36：設計文書の英語版
 
 設計文書の英語版を作る。仕様の正本が、日本語版から英語版に替わる（[文書の言語](README.ja.md#文書の言語)）。
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 34](#milestone-34全体の検証) の完了。
+* **開始の前提：** [Milestone 35](#milestone-35全体の検証) の完了。
 * **並行できる Milestone：** なし。
 
 **作るもの**
@@ -1412,7 +1439,7 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 **完了の条件**
 
 * 文書の検査が、日本語版と英語版の対応について通る。
-* [Milestone 34](#milestone-34全体の検証) の完了の条件が、通り続ける。
+* [Milestone 35](#milestone-35全体の検証) の完了の条件が、通り続ける。
 * メンテナーが、英語版を承認している。訳の中身は、自動では確かめられないためである。
 
 ## 将来の検討事項

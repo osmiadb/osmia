@@ -63,15 +63,19 @@ type Expression struct {
 const NewEntryKeyVersion = KeyVersion1
 
 // AddIndex adds a single-column secondary index on column col to t. The index
-// gets the ID after t.MaxIndexID, and the key version of a new index. AddIndex
-// fails when t has given the highest IndexID. EncodeDescriptor checks the
-// column.
+// gets the ID after t.MaxIndexID, and the key version of a new index, or 0
+// when t is an Append-Only table. AddIndex fails when t has given the
+// highest IndexID. EncodeDescriptor checks the column.
 func (t *Table) AddIndex(col ColumnID) (IndexID, error) {
 	if t.MaxIndexID == math.MaxUint32 {
 		return 0, fmt.Errorf("add the index on column %d to the table %d: the table has given every index ID up to %d", col, t.ID, t.MaxIndexID)
 	}
+	keyVersion := NewEntryKeyVersion
+	if t.AppendOnly {
+		keyVersion = 0
+	}
 	t.MaxIndexID++
-	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Column: col, KeyVersion: NewEntryKeyVersion})
+	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Column: col, KeyVersion: keyVersion})
 	return t.MaxIndexID, nil
 }
 
@@ -211,15 +215,29 @@ func inKeyOf(t *Table, id ColumnID) bool {
 // from 1 to t.MaxIndexID and unique, the key version is known, each column
 // exists in t at most once among Indexes, has an indexable type, is not the
 // sole column of a single-column primary key, and is not a REF column that
-// owns an automatic RefKey.
+// owns an automatic RefKey. An index of an Append-Only table has the key
+// version 0, and its column is a scalar of a type with an order other than
+// BOOL, and is not the TIME INDEX column.
 func (t *Table) validateIndexes() error {
+	keyVersion, takes := KeyVersion1, func(c Column) bool {
+		if c.Type.Kind() == types.Array {
+			return c.Type.Elem().Kind().Ordered()
+		}
+		return c.Type.Keyable()
+	}
+	if t.AppendOnly {
+		keyVersion, takes = 0, func(c Column) bool {
+			k := c.Type.Kind()
+			return k != types.Bool && k != types.Array && c.Type.Keyable() && c.ID != t.TimeIndexColumn
+		}
+	}
 	for i, ix := range t.Indexes {
 		what := fmt.Sprintf("the index %d of the table %d", ix.ID, t.ID)
 		switch {
 		case ix.ID == 0 || ix.ID > t.MaxIndexID:
 			return fmt.Errorf("%s has the ID %d, which is not from 1 to the highest index ID %d", what, ix.ID, t.MaxIndexID)
-		case ix.KeyVersion != KeyVersion1:
-			return fmt.Errorf("%s has the key version %d, which this build does not know", what, ix.KeyVersion)
+		case ix.KeyVersion != keyVersion:
+			return fmt.Errorf("%s has the key version %d, and the indexes of the table have the key version %d", what, ix.KeyVersion, keyVersion)
 		}
 		for _, other := range t.Indexes[:i] {
 			if other.ID == ix.ID {
@@ -229,13 +247,7 @@ func (t *Table) validateIndexes() error {
 				return fmt.Errorf("the table %d has two indexes on the column %d", t.ID, ix.Column)
 			}
 		}
-		err := t.checkKeyColumns(what, []ColumnID{ix.Column}, func(c Column) bool {
-			if c.Type.Kind() == types.Array {
-				return c.Type.Elem().Kind().Ordered()
-			}
-			return c.Type.Keyable()
-		})
-		if err != nil {
+		if err := t.checkKeyColumns(what, []ColumnID{ix.Column}, takes); err != nil {
 			return err
 		}
 		if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == ix.Column {

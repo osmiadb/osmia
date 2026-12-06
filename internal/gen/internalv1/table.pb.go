@@ -118,6 +118,55 @@ func (x *RowIdCounter) GetHighestRowId() uint64 {
 	return 0
 }
 
+// ColumnarSeqCounter is the value of a columnar_seq key: the counter of the
+// internal sequence numbers of the rows of one Append-Only table, or of one
+// tenant in a table with a tenant column.
+type ColumnarSeqCounter struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The highest sequence number that the counter gave. A new row gets a
+	// higher number.
+	HighestSeq    uint64 `protobuf:"varint,1,opt,name=highest_seq,json=highestSeq,proto3" json:"highest_seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ColumnarSeqCounter) Reset() {
+	*x = ColumnarSeqCounter{}
+	mi := &file_internal_v1_table_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ColumnarSeqCounter) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ColumnarSeqCounter) ProtoMessage() {}
+
+func (x *ColumnarSeqCounter) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_table_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ColumnarSeqCounter.ProtoReflect.Descriptor instead.
+func (*ColumnarSeqCounter) Descriptor() ([]byte, []int) {
+	return file_internal_v1_table_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ColumnarSeqCounter) GetHighestSeq() uint64 {
+	if x != nil {
+		return x.HighestSeq
+	}
+	return 0
+}
+
 var File_internal_v1_table_proto protoreflect.FileDescriptor
 
 const file_internal_v1_table_proto_rawDesc = "" +
@@ -126,7 +175,10 @@ const file_internal_v1_table_proto_rawDesc = "" +
 	"\x14AutoIncrementCounter\x12%\n" +
 	"\x0ehighest_number\x18\x01 \x01(\x04R\rhighestNumber\"4\n" +
 	"\fRowIdCounter\x12$\n" +
-	"\x0ehighest_row_id\x18\x01 \x01(\x04R\fhighestRowIdB\x9c\x01\n" +
+	"\x0ehighest_row_id\x18\x01 \x01(\x04R\fhighestRowId\"5\n" +
+	"\x12ColumnarSeqCounter\x12\x1f\n" +
+	"\vhighest_seq\x18\x01 \x01(\x04R\n" +
+	"highestSeqB\x9c\x01\n" +
 	"\x0fcom.internal.v1B\n" +
 	"TableProtoP\x01Z0github.com/osmiadb/osmia/internal/gen/internalv1\xa2\x02\x03IXX\xaa\x02\vInternal.V1\xca\x02\vInternal\\V1\xe2\x02\x17Internal\\V1\\GPBMetadata\xea\x02\fInternal::V1b\x06proto3"
 
@@ -142,10 +194,11 @@ func file_internal_v1_table_proto_rawDescGZIP() []byte {
 	return file_internal_v1_table_proto_rawDescData
 }
 
-var file_internal_v1_table_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_internal_v1_table_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_internal_v1_table_proto_goTypes = []any{
 	(*AutoIncrementCounter)(nil), // 0: internal.v1.AutoIncrementCounter
 	(*RowIdCounter)(nil),         // 1: internal.v1.RowIdCounter
+	(*ColumnarSeqCounter)(nil),   // 2: internal.v1.ColumnarSeqCounter
 }
 var file_internal_v1_table_proto_depIdxs = []int32{
 	0, // [0:0] is the sub-list for method output_type
@@ -166,7 +219,7 @@ func file_internal_v1_table_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_table_proto_rawDesc), len(file_internal_v1_table_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

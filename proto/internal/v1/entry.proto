@@ -3,6 +3,7 @@ syntax = "proto3";
 package internal.v1;
 
 import "google/protobuf/timestamp.proto";
+import "internal/v1/catalog.proto";
 
 // Entry is the encoding of one committed entry. The leader encodes it, the
 // Log Layer keeps the bytes, and the State Machine decodes them. The LSN of
@@ -48,6 +49,12 @@ message Effect {
     // no kind that it knows, and refuses the entry, so it never builds
     // another state.
     TableDeleteRange table_delete_range = 4;
+    // Skip: as table_delete_range.
+    ColumnarAppend columnar_append = 5;
+    // Skip: as table_delete_range.
+    ColumnarDelete columnar_delete = 6;
+    // Skip: as table_delete_range.
+    ExpireColumnarParts expire_columnar_parts = 7;
   }
 }
 
@@ -82,4 +89,73 @@ message StreamAppend {
   uint64 position = 2;
   // The events, in order. Each event is opaque bytes to the State Machine.
   repeated bytes events = 3;
+}
+
+// ColumnarAppend adds rows to the Columnar Store: rows of one Append-Only
+// table, of one tenant or of a table with no tenant column, whose time index
+// values are in one UTC day. It holds what the State Machine needs to store
+// the rows, so that the State Machine reads no descriptor.
+message ColumnarAppend {
+  uint64 table_id = 1;
+  // The UTC day of the time index values of the rows, as the number of days
+  // since 1970-01-01.
+  int32 partition_day = 2;
+  // Whether the table has a tenant column, and the tenant ID of the rows
+  // when it has one. A tenant ID is not empty.
+  bool has_tenant = 3;
+  string tenant = 4;
+  // The ID of the column of TIME INDEX. It is one of the columns.
+  uint32 time_index_column_id = 5;
+  // The columns of the table, in the order of their IDs.
+  repeated ColumnarColumn columns = 6;
+  // The internal sequence number of the first row. The rows have the
+  // numbers from it up, one each, in their order. It is 1 or more.
+  uint64 first_seq = 7;
+  // The time index value of each row, in microseconds since the Unix epoch.
+  repeated sfixed64 timestamps = 8;
+  // The encoded value of each row, in the order of timestamps.
+  repeated bytes rows = 9;
+}
+
+// ColumnarColumn is a column of an Append-Only table, as the Columnar Store
+// stores it.
+message ColumnarColumn {
+  // The ID of the column in its table. It is 1 or more.
+  uint32 column_id = 1;
+  // The kind of the type of the column, without its arguments.
+  TypeKind kind = 2;
+  // Whether the type allows NULL.
+  bool nullable = 3;
+  // The scale of a DECIMAL(p, s) column, and 0 for the other kinds.
+  uint32 scale = 4;
+  // Whether the table has INDEX on the column.
+  bool indexed = 5;
+}
+
+// ColumnarDelete deletes rows of an Append-Only table from the Columnar
+// Store: the rows of the whole table, or of one tenant. The snapshots at the
+// entry and after it do not read them.
+message ColumnarDelete {
+  uint64 table_id = 1;
+  // Whether the deletion is of one tenant, and its tenant ID when it is. A
+  // tenant ID is not empty.
+  bool has_tenant = 2;
+  string tenant = 3;
+}
+
+// ExpireColumnarParts removes the rows of UTC days of an Append-Only table
+// whose TTL has passed from the Columnar Store.
+message ExpireColumnarParts {
+  uint64 table_id = 1;
+  // The days, in increasing order.
+  repeated ExpiredPartition partitions = 2;
+}
+
+// ExpiredPartition is one UTC day of ExpireColumnarParts.
+message ExpiredPartition {
+  // The day, as the number of days since 1970-01-01.
+  int32 partition_day = 1;
+  // The highest time index value of the day that the leader saw, in
+  // microseconds since the Unix epoch. It is in the day.
+  sfixed64 max_timestamp = 2;
 }

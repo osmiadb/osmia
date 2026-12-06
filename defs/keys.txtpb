@@ -210,10 +210,12 @@ kinds {
   name: "columnar_part"
   tag: "15"
   parts: "table ID"
-  parts: "unspecified parts"
+  parts: "partition day"
+  parts: "part hash"
   value: "The description of the `.cpart` file"
-  description: "One live `.cpart` file of the Columnar Store, which holds rows of an Append-Only table"
+  description: "One live `.cpart` file of the Columnar Store, which holds rows of an Append-Only table for one UTC day"
   encodings: "uint"
+  encodings: "opaque"
   encodings: "opaque"
   class: KEY_CLASS_DATA
 }
@@ -222,12 +224,12 @@ kinds {
   tag: "16"
   parts: "table ID"
   parts: "tenant ID (empty for a deletion of the whole table)"
-  parts: "unspecified parts"
+  parts: "LSN"
   value: "What the deletion removes"
-  description: "One logical deletion of rows of an Append-Only table in the Columnar Store. Snapshots after the commit of the deletion do not read the rows"
+  description: "One logical deletion of rows of an Append-Only table in the Columnar Store, at the LSN of the entry that committed it. Snapshots after the commit of the deletion do not read the rows"
   encodings: "uint"
   encodings: "tenant"
-  encodings: "opaque"
+  encodings: "uint"
   class: KEY_CLASS_DATA
 }
 kinds {
@@ -259,6 +261,17 @@ kinds {
   encodings: "uint"
   encodings: "table_tenant"
   encodings: "uint"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "columnar_seq"
+  tag: "1a"
+  parts: "table ID"
+  parts: "tenant ID"
+  value: "The highest internal sequence number given"
+  description: "The counter of the internal sequence numbers of the rows of one Append-Only table. A table with a tenant column has one counter for each tenant"
+  encodings: "uint"
+  encodings: "table_tenant"
   class: KEY_CLASS_DATA
 }
 retired: "reclaim"

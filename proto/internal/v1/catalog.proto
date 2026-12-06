@@ -70,6 +70,22 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   repeated IncomingLink incoming_links = 12;
+  // Whether the table is an Append-Only table. Its rows are in the Columnar
+  // Store. It has no primary key, no unique constraint, no REF column, and
+  // no AUTO_INCREMENT column, and nothing points to it.
+  //
+  // Skip: as tenant_column_id.
+  bool append_only = 13;
+  // The ID of the column of TIME INDEX of an Append-Only table, or 0 for
+  // another table.
+  //
+  // Skip: as tenant_column_id.
+  uint32 time_index_column_id = 14;
+  // The length of the TTL of an Append-Only table in microseconds, or 0
+  // when the table has no TTL.
+  //
+  // Skip: as tenant_column_id.
+  int64 ttl_interval_micros = 15;
 }
 
 // RefKeyDescriptor is the key of a REF column: the entries of the values of

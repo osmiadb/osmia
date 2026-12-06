@@ -2,6 +2,7 @@ package queryprocessor
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"reflect"
@@ -1077,7 +1078,21 @@ func TestQueryScatterRetriesWhenTargetShardAdvancesCatalog(t *testing.T) {
 	}
 }
 
-func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
+// routing is a shared table and a table with a tenant column, two tenants
+// that land on distinct Data Shards, and the catalog version that created
+// the tables, for the tests of the routing of the keys of MultiView.
+type routing struct {
+	e                  *multiEnv
+	catalog            logentry.LSN
+	sharedID, tenantID uint64
+	tA, tB             string
+	shA, shB           *instrumentedShard
+}
+
+// newRouting creates the tables shared_tbl and tenant_tbl, and picks the
+// tenants.
+func newRouting(t *testing.T) *routing {
+	t.Helper()
 	e := newMultiEnv(t)
 	e.ddl(
 		step("CREATE TABLE shared_tbl (id INT64, PRIMARY KEY (id))"),
@@ -1104,36 +1119,19 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("Name(tenant_tbl) = %v, %v", found, err)
 	}
-	sharedID := uint64(sharedTarget.ID)
-	tenantID := uint64(tenantTarget.ID)
 	e.catalogs.Release(metaCatVer)
 	if err := metaView.Close(); err != nil {
 		t.Fatal(err)
 	}
-
-	commitKV := func(sh *instrumentedShard, key, val []byte) {
-		t.Helper()
-		ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
-			Snapshot:  sh.log.CommittedLSN(),
-			Catalog:   metaCatLSN,
-			Writes:    []commitrequest.Range{commitrequest.Point(key)},
-			Mutations: []logentry.Mutation{logentry.TablePut{Key: key, Value: val}},
-		})
-		if err != nil || ans.Kind != commitrequest.Committed {
-			t.Fatalf("commitKV on %s = %+v, %v", sh.id, ans, err)
-		}
-		sh.adj.Release(ans.LSN)
-		<-sh.machine.Views().Wait(ans.LSN)
-	}
+	r := &routing{e: e, catalog: metaCatLSN, sharedID: uint64(sharedTarget.ID), tenantID: uint64(tenantTarget.ID)}
 
 	// Pick two tenants that land on distinct Data Shards.
-	tA := "tenant-a"
-	shA, err := e.router.ShardForTenant(tA)
+	r.tA = "tenant-a"
+	shA, err := e.router.ShardForTenant(r.tA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var tB string
-	var shB Shard
+	r.shA = shA.(*instrumentedShard)
 	for i := range 100 {
 		cand := fmt.Sprintf("tenant-b-%d", i)
 		sh, err := e.router.ShardForTenant(cand)
@@ -1141,55 +1139,38 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 			t.Fatal(err)
 		}
 		if sh.ID() != shA.ID() {
-			tB, shB = cand, sh
+			r.tB, r.shB = cand, sh.(*instrumentedShard)
 			break
 		}
 	}
-	if tB == "" {
+	if r.tB == "" {
 		t.Fatal("failed to find two tenants on distinct data shards")
 	}
+	return r
+}
 
-	// Seed shared_tbl RowIdCounter and RowIdMap on Shard 0.
-	sharedCtrKey, err := keyspace.RowIdCounterKey(sharedID, keyspace.NoTenant())
-	if err != nil {
-		t.Fatal(err)
+// put commits a write of val at key on the shard sh, and waits until its
+// State Machine applies it.
+func (r *routing) put(t *testing.T, sh *instrumentedShard, key, val []byte) {
+	t.Helper()
+	ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
+		Snapshot:  sh.log.CommittedLSN(),
+		Catalog:   r.catalog,
+		Writes:    []commitrequest.Range{commitrequest.Point(key)},
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: key, Value: val}},
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("put on %s = %+v, %v", sh.id, ans, err)
 	}
-	sharedMapKey, err := keyspace.RowIdMapKey(sharedID, keyspace.NoTenant(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitKV(e.router.global, sharedCtrKey, []byte{0x08, 0x01})
-	commitKV(e.router.global, sharedMapKey, []byte("pk-shared-1"))
+	sh.adj.Release(ans.LSN)
+	<-sh.machine.Views().Wait(ans.LSN)
+}
 
-	// Seed tenant_tbl RowIdCounter and RowIdMap on each tenant's owning Data Shard.
-	tACtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tA))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tAMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tAMap2, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitKV(shA.(*instrumentedShard), tACtrKey, []byte{0x08, 0x02})
-	commitKV(shA.(*instrumentedShard), tAMap1, []byte("pk-a-1"))
-	commitKV(shA.(*instrumentedShard), tAMap2, []byte("pk-a-2"))
-
-	tBCtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tB))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tBMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tB), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitKV(shB.(*instrumentedShard), tBCtrKey, []byte{0x08, 0x01})
-	commitKV(shB.(*instrumentedShard), tBMap1, []byte("pk-b-1"))
-
-	// Open a MultiView covering Meta, Shard 0, and all Data Shards.
+// multiView opens a MultiView covering Meta, Shard 0, and all Data Shards,
+// which the test closes at its end.
+func (r *routing) multiView(t *testing.T) *MultiView {
+	t.Helper()
+	e := r.e
 	metaSnap, err := openShardSnapshot(t.Context(), e.router.Meta())
 	if err != nil {
 		t.Fatal(err)
@@ -1224,11 +1205,59 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	}
 	req := newRequest(t.Context(), tenant.ID{})
 	mv.acct = req.Transaction(mv.checkExpired)
-	defer func() {
+	t.Cleanup(func() {
 		if err := mv.close(); err != nil {
 			t.Errorf("mv.close: %v", err)
 		}
-	}()
+	})
+	return mv
+}
+
+func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
+	r := newRouting(t)
+	e, sharedID, tenantID, tA, tB, shA, shB := r.e, r.sharedID, r.tenantID, r.tA, r.tB, r.shA, r.shB
+
+	// Seed shared_tbl RowIdCounter and RowIdMap on Shard 0.
+	sharedCtrKey, err := keyspace.RowIdCounterKey(sharedID, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedMapKey, err := keyspace.RowIdMapKey(sharedID, keyspace.NoTenant(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.put(t, e.router.global, sharedCtrKey, []byte{0x08, 0x01})
+	r.put(t, e.router.global, sharedMapKey, []byte("pk-shared-1"))
+
+	// Seed tenant_tbl RowIdCounter and RowIdMap on each tenant's owning Data Shard.
+	tACtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tAMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tAMap2, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.put(t, shA, tACtrKey, []byte{0x08, 0x02})
+	r.put(t, shA, tAMap1, []byte("pk-a-1"))
+	r.put(t, shA, tAMap2, []byte("pk-a-2"))
+
+	tBCtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tBMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tB), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.put(t, shB, tBCtrKey, []byte{0x08, 0x01})
+	r.put(t, shB, tBMap1, []byte("pk-b-1"))
+
+	mv := r.multiView(t)
 
 	// 1. Shared table Get routes strictly to Shard 0.
 	e.resetCounters()
@@ -1330,5 +1359,128 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	slices.Sort(vals)
 	if !slices.Equal(vals, []string{"pk-a-1", "pk-a-2", "pk-b-1"}) {
 		t.Fatalf("RowIdMapGroupSpan values = %v, want [pk-a-1 pk-a-2 pk-b-1]", vals)
+	}
+}
+
+// The keys of the Columnar Store route as the keys of the rows of their
+// tables: the keys of a shared table to Shard 0, and the keys of a tenant
+// of a table with a tenant column to the Data Shard of the tenant, also in
+// a scan of the range of the tenant. A scan of the range of the table
+// gathers the keys of every Data Shard. A columnar_part key and the key of
+// a tombstone of the whole table of a table with a tenant column have no
+// tenant, so each Data Shard has its own, and a Get of one has no shard.
+func TestMultiViewRoutesColumnarKeys(t *testing.T) {
+	r := newRouting(t)
+	key := func(k []byte, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	span := func(s keyspace.Span, err error) keyspace.Span {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	a, b := keyspace.ForTenant(r.tA), keyspace.ForTenant(r.tB)
+	const day = 20_000
+	sharedSeq := key(keyspace.ColumnarSeqKey(r.sharedID, keyspace.NoTenant()))
+	sharedTomb := key(keyspace.ColumnarTombstoneKey(r.sharedID, keyspace.NoTenant(), 5))
+	sharedPart := keyspace.ColumnarPartKey(r.sharedID, day, sha256.Sum256([]byte("shared")))
+	seqA, seqB := key(keyspace.ColumnarSeqKey(r.tenantID, a)), key(keyspace.ColumnarSeqKey(r.tenantID, b))
+	tombA := key(keyspace.ColumnarTombstoneKey(r.tenantID, a, 7))
+	tombAll := key(keyspace.ColumnarTombstoneKey(r.tenantID, keyspace.NoTenant(), 9))
+	partA := keyspace.ColumnarPartKey(r.tenantID, day, sha256.Sum256([]byte("a")))
+	partB := keyspace.ColumnarPartKey(r.tenantID, day, sha256.Sum256([]byte("b")))
+	global := r.e.router.global
+	for _, k := range [][]byte{sharedSeq, sharedTomb, sharedPart} {
+		r.put(t, global, k, []byte("shared"))
+	}
+	for _, k := range [][]byte{seqA, tombA, tombAll, partA} {
+		r.put(t, r.shA, k, []byte("a"))
+	}
+	for _, k := range [][]byte{seqB, tombAll, partB} {
+		r.put(t, r.shB, k, []byte("b"))
+	}
+	mv := r.multiView(t)
+
+	// wantCalls fails the test unless only the shard on got the calls that
+	// calls counts, want of them.
+	wantCalls := func(what string, on *instrumentedShard, want int64, calls func(*instrumentedShard) int64) {
+		t.Helper()
+		for _, sh := range append([]*instrumentedShard{global}, r.e.router.dataShards...) {
+			n := int64(0)
+			if sh == on {
+				n = want
+			}
+			if got := calls(sh); got != n {
+				t.Fatalf("%s: the shard %s got %d calls, want %d", what, sh.id, got, n)
+			}
+		}
+	}
+	gets := func(sh *instrumentedShard) int64 { return sh.getsCalled.Load() }
+	scans := func(sh *instrumentedShard) int64 { return sh.scansCalled.Load() }
+
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		on   *instrumentedShard
+		want string
+	}{
+		{"the counter of a shared table", sharedSeq, global, "shared"},
+		{"a tombstone of a shared table", sharedTomb, global, "shared"},
+		{"a part of a shared table", sharedPart, global, "shared"},
+		{"the counter of a tenant", seqA, r.shA, "a"},
+		{"a tombstone of a tenant", tombA, r.shA, "a"},
+		{"the counter of another tenant", seqB, r.shB, "b"},
+	} {
+		r.e.resetCounters()
+		val, found, err := mv.Get(nil, tc.key)
+		if err != nil || !found || string(val) != tc.want {
+			t.Fatalf("Get of %s = %q, %v, %v, want %q", tc.name, val, found, err, tc.want)
+		}
+		wantCalls("Get of "+tc.name, tc.on, 1, gets)
+	}
+	for name, k := range map[string][]byte{"a part": partA, "a tombstone of the whole table": tombAll} {
+		if _, _, err := mv.Get(nil, k); err == nil || !strings.Contains(err.Error(), "has no tenant ID") {
+			t.Fatalf("Get of %s of a table with a tenant column: the error is %v, want one that it has no tenant", name, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		span keyspace.Span
+		on   *instrumentedShard
+		want int
+	}{
+		{"the counters of a shared table", keyspace.ColumnarSeqGroupSpan(r.sharedID), global, 1},
+		{"the parts of a shared table", keyspace.ColumnarPartGroupSpan(r.sharedID), global, 1},
+		{"the counter of a tenant", span(keyspace.ColumnarSeqSpan(r.tenantID, a.Scope())), r.shA, 1},
+		{"the tombstones of a tenant", span(keyspace.ColumnarTombstoneSpan(r.tenantID, a.Scope())), r.shA, 1},
+		{"the tombstones of the whole table", span(keyspace.ColumnarTombstoneSpan(r.tenantID, keyspace.NoTenant().Scope())), nil, 2},
+		{"the counters of the table", keyspace.ColumnarSeqGroupSpan(r.tenantID), nil, 2},
+		{"the tombstones of the table", keyspace.ColumnarTombstoneGroupSpan(r.tenantID), nil, 3},
+		{"the parts of the table", keyspace.ColumnarPartGroupSpan(r.tenantID), nil, 2},
+		{"the parts of a day of the table", keyspace.ColumnarPartDaySpan(r.tenantID, day), nil, 2},
+	} {
+		r.e.resetCounters()
+		var vals []string
+		if err := mv.Scan(nil, tc.span.Start, tc.span.End, func(_, v []byte) error {
+			vals = append(vals, string(v))
+			return nil
+		}); err != nil {
+			t.Fatalf("Scan of %s: %v", tc.name, err)
+		}
+		if len(vals) != tc.want {
+			t.Fatalf("Scan of %s gave %v, want %d keys", tc.name, vals, tc.want)
+		}
+		if tc.on != nil {
+			wantCalls("Scan of "+tc.name, tc.on, 1, scans)
+		} else if r.shA.scansCalled.Load() == 0 || r.shB.scansCalled.Load() == 0 || global.scansCalled.Load() != 0 {
+			t.Fatalf("Scan of %s: the shards of the tenants got %d and %d scans, and Shard 0 %d, want both tenants and not Shard 0", tc.name, r.shA.scansCalled.Load(), r.shB.scansCalled.Load(), global.scansCalled.Load())
+		}
 	}
 }

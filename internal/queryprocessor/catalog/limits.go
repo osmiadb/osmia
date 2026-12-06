@@ -20,6 +20,10 @@ const (
 	// MaxBytes is the limit of the size of the catalog: the sum of the
 	// sizes of the encoded definitions of every object of every tenant.
 	MaxBytes = 64 << 20
+	// AppendOnlyTTLMinMicros is the shortest TTL of an Append-Only table,
+	// one day in microseconds: the TTL removes the rows of a whole UTC day
+	// at once.
+	AppendOnlyTTLMinMicros = 24 * 60 * 60 * 1_000_000
 )
 
 // CheckDefinition checks the limits of one definition on d, the definition

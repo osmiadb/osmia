@@ -60,8 +60,11 @@ func TestTheKeysHaveTheBytesOfTheirParts(t *testing.T) {
 		{"an idempotency key of a tenant", key(keyspace.IdempotencyKeyPrefix(keyspace.ForTenant("t1"))), bucketedTenantID(t, []byte{0x05}, "t1")},
 		{"the state of a Consumer with no tenant", key(keyspace.ConsumerStatePrefix(9, keyspace.NoTenant())), []byte{0x0b, 0x09, 0xff, 0xfe}},
 		{"the state of a Consumer of a tenant", key(keyspace.ConsumerStatePrefix(9, keyspace.ForTenant("t1"))), bucketedTenantID(t, []byte{0x0b, 0x09}, "t1")},
-		{"a columnar tombstone with no tenant", key(keyspace.ColumnarTombstonePrefix(7, keyspace.NoTenant())), []byte{0x16, 0x07, 0xff, 0xfe}},
-		{"a columnar tombstone of a tenant", key(keyspace.ColumnarTombstonePrefix(7, keyspace.ForTenant("t1"))), bucketedTenantID(t, []byte{0x16, 0x07}, "t1")},
+		{"a columnar tombstone with no tenant", key(keyspace.ColumnarTombstoneKey(7, keyspace.NoTenant(), 300)), []byte{0x16, 0x07, 0xff, 0xfe, 0xf9, 0x01, 0x2c}},
+		{"a columnar tombstone of a tenant", key(keyspace.ColumnarTombstoneKey(7, keyspace.ForTenant("t1"), 5)), append(bucketedTenantID(t, []byte{0x16, 0x07}, "t1"), 0x05)},
+		{"a columnar sequence counter with no tenant column", key(keyspace.ColumnarSeqKey(7, keyspace.NoTenant())), []byte{0x1a, 0x07}},
+		{"a columnar sequence counter of a tenant", key(keyspace.ColumnarSeqKey(7, keyspace.ForTenant("t1"))), bucketedTenantID(t, []byte{0x1a, 0x07}, "t1")},
+		{"a columnar part", keyspace.ColumnarPartKey(7, -1, [32]byte{0: 0xaa, 31: 0xbb}), append([]byte{0x15, 0x07, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xaa}, append(make([]byte, 30), 0xbb)...)},
 		{"the end of a Stream", keyspace.StreamEndKey(9), []byte{0x14, 0x09}},
 		{"the shard map", keyspace.ShardMapKey(), []byte{0x17}},
 		{"a kind whose parts the list does not describe", keyspace.RolePrefix(), []byte{0x0d}},
@@ -97,6 +100,16 @@ func TestDecodeReturnsThePartsOfAKey(t *testing.T) {
 		if err != nil || got != want || string(rest) != "k" {
 			t.Errorf("DecodeIdempotencyKeyPrefix = %v, %q, %v, want %v", got, rest, err, want)
 		}
+		table, got, lsn, err := keyspace.DecodeColumnarTombstoneKey(key(keyspace.ColumnarTombstoneKey(7, want, 300)))
+		if err != nil || table != 7 || got != want || lsn != 300 {
+			t.Errorf("DecodeColumnarTombstoneKey = %d, %v, %d, %v, want 7, %v, 300", table, got, lsn, err, want)
+		}
+	}
+	for _, want := range []keyspace.Tenant{keyspace.NoTenant(), keyspace.ForTenant("t1")} {
+		table, got, err := keyspace.DecodeColumnarSeqKey(key(keyspace.ColumnarSeqKey(7, want)), want.HasTenant())
+		if err != nil || table != 7 || got != want {
+			t.Errorf("DecodeColumnarSeqKey = %d, %v, %v, want 7, %v", table, got, err, want)
+		}
 	}
 }
 
@@ -121,6 +134,10 @@ func TestDecodeRefusesAKeyOfAnotherShape(t *testing.T) {
 		{"an idempotency key truncated before bucket ID", third(keyspace.DecodeIdempotencyKeyPrefix([]byte{0x05, 0x00})), "decode a idempotency_key key"},
 		{"an idempotency key with out-of-range bucket ID", third(keyspace.DecodeIdempotencyKeyPrefix([]byte{0x05, 0x04, 0x00, 't', 0x00})), "decode a idempotency_key key"},
 		{"an idempotency key with wrong bucket ID", third(keyspace.DecodeIdempotencyKeyPrefix(append(binary.BigEndian.AppendUint16([]byte{0x05}, (keyspace.BucketOf("t1")+1)%keyspace.BucketCount), 't', '1', 0x00))), "decode a idempotency_key key"},
+		{"a columnar tombstone key with no LSN", fourth(keyspace.DecodeColumnarTombstoneKey([]byte{0x16, 0x07, 0xff, 0xfe})), "decode a columnar_tombstone key"},
+		{"a columnar tombstone key with bytes after its LSN", fourth(keyspace.DecodeColumnarTombstoneKey([]byte{0x16, 0x07, 0xff, 0xfe, 0x05, 0x00})), "the key has 1 bytes after the LSN"},
+		{"a columnar sequence key of a tenant read with no tenant column", third(keyspace.DecodeColumnarSeqKey(must[[]byte](t)(keyspace.ColumnarSeqKey(7, keyspace.ForTenant("t1"))), false)), "bytes after the tenant ID"},
+		{"a columnar sequence key with no tenant read with a tenant column", third(keyspace.DecodeColumnarSeqKey([]byte{0x1a, 0x07}, true)), "decode a columnar_seq key"},
 	}
 	for _, tt := range tests {
 		if tt.err == nil || !strings.Contains(tt.err.Error(), tt.want) {
@@ -172,7 +189,8 @@ func TestTheRangeOfATenantHoldsOnlyItsKeys(t *testing.T) {
 		{"auto_increment", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.AutoIncrementKey(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.AutoIncrementSpan(7, 2, s) }},
 		{"idempotency_key", keyspace.IdempotencyKeyPrefix, keyspace.IdempotencyKeySpan},
 		{"consumer_state", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(7, s) }},
-		{"columnar_tombstone", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarTombstonePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarTombstoneSpan(7, s) }},
+		{"columnar_tombstone", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarTombstoneKey(7, tn, 5) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarTombstoneSpan(7, s) }},
+		{"columnar_seq", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarSeqKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarSeqSpan(7, s) }},
 	}
 	// Each ID begins the next one, or is next to it in the order of the bytes.
 	ids := []string{"a", "a\x01", "aa", "ab", "b", "\xff", "\xff\xff"}
@@ -307,7 +325,7 @@ func TestPrefixFreenessAcrossNoTenantEmptyTenantAndNUL(t *testing.T) {
 	kinds := []encTenantKind{
 		{"idempotency_key", keyspace.IdempotencyKeyPrefix, keyspace.IdempotencyKeySpan},
 		{"consumer_state", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(9, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(9, s) }},
-		{"columnar_tombstone", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarTombstonePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarTombstoneSpan(7, s) }},
+		{"columnar_tombstone", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarTombstoneKey(7, tn, 5) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarTombstoneSpan(7, s) }},
 	}
 	for _, k := range kinds {
 		prefixes := make([][]byte, len(tenants))
@@ -360,7 +378,8 @@ func TestBucketSpansCoverHalfOpenBucketRanges(t *testing.T) {
 		{"auto_increment", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.AutoIncrementKey(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.AutoIncrementSpan(7, 2, s) }},
 		{"idempotency_key", true, keyspace.IdempotencyKeyPrefix, keyspace.IdempotencyKeySpan},
 		{"consumer_state", true, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(7, s) }},
-		{"columnar_tombstone", true, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarTombstonePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarTombstoneSpan(7, s) }},
+		{"columnar_tombstone", true, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarTombstoneKey(7, tn, 5) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarTombstoneSpan(7, s) }},
+		{"columnar_seq", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarSeqKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarSeqSpan(7, s) }},
 	}
 
 	windows := [][2]uint16{{0, 1}, {0, 128}, {128, 256}, {511, 513}, {1023, 1024}, {0, 1024}}

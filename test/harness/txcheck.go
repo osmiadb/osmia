@@ -87,7 +87,7 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 		ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, genRows: map[logentry.LSN][]genRow{}, numbers: map[logentry.LSN]map[string][]Value{},
 		given: map[string]map[string]logentry.LSN{}, rowIDCounters: map[string]uint64{}, usedRowIDs: map[string]map[uint64]logentry.LSN{},
-		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{},
+		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 		matchedLSN: map[int]logentry.LSN{},
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
 		multiShard: shardOf != nil, shardOf: shardOf,
@@ -143,6 +143,10 @@ type txChecker struct {
 	entryPages    []entryPageCheck
 	tokenBounds   map[string]pageBoundary
 	matchedLSN    map[int]logentry.LSN
+	// sendsOf holds the sends that can have made each commit of a key that
+	// committed more than once, when the history does not tell which send
+	// made which commit (assignMultiCommitOps).
+	sendsOf map[logentry.LSN][]int
 	// lsns are the LSNs of the commits, in order, and leaderTime holds the
 	// leader time of each.
 	lsns       []logentry.LSN
@@ -441,7 +445,10 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 
 // assignMultiCommitOps matches each committed LSN of a key group that committed
 // multiple times across PURGE TENANT calls or TTL expiries to the send in the
-// group whose execution window bounds that commit.
+// group whose execution window bounds that commit. When two matches give a
+// commit other sends, the history does not tell which send made it, and
+// sendsOf keeps the sends that can have made each commit of the group, so
+// that the serial run finds the match from the results.
 func (c *txChecker) assignMultiCommitOps() {
 	for _, kg := range c.groups {
 		at := c.committed[kg.ops[0]]
@@ -494,11 +501,16 @@ func (c *txChecker) assignMultiCommitOps() {
 			}
 		}
 		if len(at) <= 8 {
-			if agreed, ok := c.solveMultiCommitOps(at, candidates, reqOK); ok {
+			if agreed, ok := matchSends(c.ops, candidates, reqOK, nil); ok {
 				for k, opIdx := range agreed {
 					if opIdx >= 0 {
 						c.commitOp[at[k]] = opIdx
 						c.multiAssigned[at[k]] = true
+					}
+				}
+				if slices.Contains(agreed, -1) {
+					for k, lsn := range at {
+						c.sendsOf[lsn] = candidates[k]
 					}
 				}
 				continue
@@ -518,11 +530,19 @@ func (c *txChecker) hasReplayBefore(kg keyGroup, invoked int) bool {
 	return false
 }
 
-func (c *txChecker) solveMultiCommitOps(at []logentry.LSN, candidates [][]int, reqOK map[int]bool) ([]int, bool) {
+// matchSends matches each commit k of a key, in the commit order, to one of
+// the sends candidates[k] of the key that can have made it. A match uses
+// each send at most once, and each send in reqOK once. When a send that
+// succeeded ended before another send started, a match gives the first send
+// the earlier commit. fits, when it is not nil, says whether send i can have
+// made commit k. matchSends returns, for each commit, the send that every
+// match it finds gives the commit, or -1 when two matches give it other
+// sends, and whether it finds a match. It looks for at most 64 matches.
+func matchSends(ops []Op, candidates [][]int, reqOK map[int]bool, fits func(k, i int) bool) ([]int, bool) {
 	const maxSolutions = 64
 	used := map[int]bool{}
-	cur := make([]int, len(at))
-	agreed := make([]int, len(at))
+	cur := make([]int, len(candidates))
+	agreed := make([]int, len(candidates))
 	for k := range agreed {
 		agreed[k] = -1
 	}
@@ -532,7 +552,7 @@ func (c *txChecker) solveMultiCommitOps(at []logentry.LSN, candidates [][]int, r
 		if solutions >= maxSolutions {
 			return
 		}
-		if k == len(at) {
+		if k == len(candidates) {
 			if okUsed != len(reqOK) {
 				return
 			}
@@ -547,12 +567,12 @@ func (c *txChecker) solveMultiCommitOps(at []logentry.LSN, candidates [][]int, r
 			return
 		}
 		for _, i := range candidates[k] {
-			if used[i] {
+			if used[i] || fits != nil && !fits(k, i) {
 				continue
 			}
 			ordered := true
 			for prev := range k {
-				if c.ops[i].Outcome == OK && c.ops[i].Ended >= 0 && c.ops[i].Ended < c.ops[cur[prev]].Invoked {
+				if ops[i].Outcome == OK && ops[i].Ended >= 0 && ops[i].Ended < ops[cur[prev]].Invoked {
 					ordered = false
 					break
 				}

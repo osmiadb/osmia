@@ -1,8 +1,10 @@
 package conformance
 
 import (
+	"slices"
 	"testing"
 
+	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 )
 
@@ -245,4 +247,348 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 			}
 		},
 	})
+}
+
+// Priority 1 (PRIMARY KEY / UNIQUE full equality bypassing bitmap indexes,
+// including tie-break order), Priority 2 (multi-index AND / OR / NOT across
+// INDEX, REF, and Array(T), OR with unindexed branch left residual, 0x01
+// ORDER BY, and 0x00 key-order pagination), and Priority 3 (PK / UNIQUE prefix
+// and ORDER BY-only INDEX) agree between EXPLAIN and returned rows.
+func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: []configuration{configInMemory, configSingleNode},
+		sends:          eachSendMode,
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE parents (id INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE items ("+
+					"k1 INT64, k2 INT64, u1 INT64, u2 INT64, "+
+					"s Nullable(STRING), n INT64, ord Nullable(INT64), "+
+					"tags Array(STRING), parent Nullable(REF(parents)), unindexed INT64, "+
+					"PRIMARY KEY (k1, k2), "+
+					"CONSTRAINT z_u UNIQUE (u1, u2), "+
+					"CONSTRAINT a_u UNIQUE (u1, u2), "+
+					"INDEX (s), INDEX (n), INDEX (ord), INDEX (tags))"),
+				sqlStep("CREATE TABLE items_plain ("+
+					"k1 INT64, k2 INT64, u1 INT64, u2 INT64, "+
+					"s Nullable(STRING), n INT64, ord Nullable(INT64), "+
+					"tags Array(STRING), parent Nullable(INT64), unindexed INT64, "+
+					"PRIMARY KEY (k1, k2))"),
+			)
+			const vals = " (k1, k2, u1, u2, s, n, ord, tags, parent, unindexed) VALUES " +
+				"(1, 1, 10, 100, 'a', 1, 30, ARRAY['x', 'y'], 1, 5), " +
+				"(1, 2, 10, 200, 'a', 2, 10, ARRAY['x'], 1, 6), " +
+				"(1, 3, 20, 100, 'b', 1, 20, ARRAY['y'], 2, 5), " +
+				"(2, 1, 20, 200, NULL, 2, NULL, ARRAY[], NULL, 7), " +
+				"(2, 2, 30, 100, 'a', 1, 10, ARRAY['x', 'z'], 2, 5), " +
+				"(2, 3, 30, 200, 'c', 3, 40, ARRAY['z'], 1, 8)"
+			cl.batch(t,
+				sqlStep("INSERT INTO parents (id) VALUES (1), (2)"),
+				sqlStep("INSERT INTO items"+vals),
+				sqlStep("INSERT INTO items_plain"+vals),
+			)
+			rows := func(rs ...*osmiav1.Row) []*osmiav1.Row { return rs }
+
+			// 1. EXPLAIN priority rules and byte-order sorting across multiple indexes.
+			for _, tc := range []struct {
+				sql  string
+				want []*osmiav1.Row
+			}{
+				// Priority 1: full PK equality beats UNIQUE and bypasses bitmap indexes.
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE k1 = 1 AND k2 = 1 AND u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1",
+					want: rows(readOf("items", "k1", "k2")),
+				},
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE k1 IN (1, 2) AND k2 = 1 AND s = 'a'",
+					want: rows(readOf("items", "k1", "k2")),
+				},
+				// Priority 1: full UNIQUE equality bypasses bitmap indexes; a_u beats z_u by byte order.
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1",
+					want: rows(keyRead("items", "UNIQUE", "a_u", "u1", "u2")),
+				},
+				// Priority 2: multi-index AND across INDEX (n, s, tags) and REF (parent) in byte order.
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'a' AND parent = 1 AND has(tags, 'x') AND n >= 1",
+					want: rows(keyRead("items", "INDEX", "n", "n"), keyRead("items", "REF", "parent", "parent"), keyRead("items", "INDEX", "s", "s"), keyRead("items", "INDEX", "tags", "tags")),
+				},
+				// Priority 2: multi-index OR across INDEX, REF, and Array(T).
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'c' OR parent = 2 OR has(tags, 'y')",
+					want: rows(keyRead("items", "REF", "parent", "parent"), keyRead("items", "INDEX", "s", "s"), keyRead("items", "INDEX", "tags", "tags")),
+				},
+				// Priority 2: multi-index NOT over compound indexed predicate.
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE NOT (s = 'a' AND n = 1)",
+					want: rows(keyRead("items", "INDEX", "n", "n"), keyRead("items", "INDEX", "s", "s")),
+				},
+				// Priority 2: OR with unindexed branch left residual; sibling indexed AND still uses bitmap.
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE n = 1 AND (s = 'a' OR unindexed = 5)",
+					want: rows(keyRead("items", "INDEX", "n", "n")),
+				},
+				// Priority 2 + 0x01 ORDER BY on separate indexed column (range_columns = []).
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'a' AND parent = 1 ORDER BY ord DESC",
+					want: rows(keyRead("items", "INDEX", "ord"), keyRead("items", "REF", "parent", "parent"), keyRead("items", "INDEX", "s", "s")),
+				},
+				// Priority 3a: PK prefix (when no bitmap index narrows WHERE).
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE k1 = 1 AND unindexed = 5",
+					want: rows(readOf("items", "k1")),
+				},
+				// Priority 3a: UNIQUE prefix (a_u beats z_u by byte order).
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE u1 = 10 AND unindexed = 5",
+					want: rows(keyRead("items", "UNIQUE", "a_u", "u1")),
+				},
+				// Priority 3a: PK prefix beats equal-length UNIQUE prefix.
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE k1 = 1 AND u1 = 10",
+					want: rows(readOf("items", "k1")),
+				},
+				// Priority 3b: ORDER BY-only INDEX (top-level OR with unindexed branch falls back to Priority 3).
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'a' OR unindexed = 5 ORDER BY ord ASC",
+					want: rows(keyRead("items", "INDEX", "ord")),
+				},
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items ORDER BY ord DESC NULLS FIRST",
+					want: rows(keyRead("items", "INDEX", "ord")),
+				},
+				// Priority 3c: full PRIMARY KEY scan fallback.
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'a' OR unindexed = 5",
+					want: rows(readOf("items")),
+				},
+			} {
+				cl.checkBoth(t, tc.sql, nil, explainColumns, tc.want, true)
+			}
+
+			// 2. Result equivalence against plain table across Priority 1/2/3 queries
+			// including 0x01 ORDER BY (ASC/DESC/NULLS FIRST/NULLS LAST).
+			for _, q := range []struct {
+				suffix  string
+				ordered bool
+			}{
+				{"WHERE k1 = 1 AND k2 = 1 AND u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1", false},
+				{"WHERE u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1", false},
+				{"WHERE s = 'a' AND parent = 1 AND has(tags, 'x') AND n >= 1", false},
+				{"WHERE s = 'c' OR parent = 2 OR has(tags, 'y')", false},
+				{"WHERE NOT (s = 'a' AND n = 1)", false},
+				{"WHERE NOT (has(tags, 'x')) AND parent = 1", false},
+				{"WHERE n = 1 AND (s = 'a' OR unindexed = 5)", false},
+				{"WHERE s = 'a' OR unindexed = 5", false},
+				{"WHERE s = 'a' AND has(tags, 'x') ORDER BY ord ASC NULLS LAST, k1 ASC, k2 ASC", true},
+				{"WHERE s = 'a' OR parent = 2 ORDER BY ord DESC NULLS FIRST, k1 DESC, k2 DESC", true},
+				{"WHERE NOT (n = 3) ORDER BY ord ASC NULLS FIRST, k1 ASC, k2 ASC", true},
+				{"ORDER BY ord DESC NULLS LAST, k1 DESC, k2 DESC", true},
+			} {
+				gotCode, wantRes := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT k1, k2 FROM items_plain " + q.suffix})
+				if gotCode.code != 0 {
+					t.Fatalf("plain query %q failed: %v", q.suffix, gotCode)
+				}
+				cl.checkBoth(t, "SELECT k1, k2 FROM items "+q.suffix, nil, cols("k1", "INT64", "k2", "INT64"), wantRes.GetRows(), q.ordered)
+			}
+
+			// 3. Key-order bitmap pagination (0x00) forward and backward over multi-index
+			// WHERE + ORDER BY on a separate indexed column.
+			for _, pq := range []struct {
+				sql string
+				ref string
+			}{
+				{
+					sql: "SELECT k1 * 10 + k2 AS id FROM items WHERE s = 'a' AND has(tags, 'x') ORDER BY ord ASC",
+					ref: "SELECT k1 * 10 + k2 AS id FROM items_plain WHERE s = 'a' AND has(tags, 'x') ORDER BY ord ASC NULLS LAST, k1 ASC, k2 ASC",
+				},
+				{
+					sql: "SELECT k1 * 10 + k2 AS id FROM items WHERE s = 'a' OR parent = 2 ORDER BY ord DESC NULLS FIRST",
+					ref: "SELECT k1 * 10 + k2 AS id FROM items_plain WHERE s = 'a' OR parent = 2 ORDER BY ord DESC NULLS FIRST, k1 DESC, k2 DESC",
+				},
+				{
+					sql: "SELECT k1 * 10 + k2 AS id FROM items WHERE NOT (n = 3) ORDER BY ord ASC NULLS FIRST",
+					ref: "SELECT k1 * 10 + k2 AS id FROM items_plain WHERE NOT (n = 3) ORDER BY ord ASC NULLS FIRST, k1 ASC, k2 ASC",
+				},
+				{
+					sql: "SELECT k1 * 10 + k2 AS id FROM items ORDER BY ord ASC",
+					ref: "SELECT k1 * 10 + k2 AS id FROM items_plain ORDER BY ord ASC NULLS LAST, k1 ASC, k2 ASC",
+				},
+			} {
+				rc, wantRes := cl.query(t, &osmiav1.QueryRequest{Sql: pq.ref})
+				if rc.code != 0 {
+					t.Fatalf("ref query %q failed: %v", pq.ref, rc)
+				}
+				wantIDs := rowInt64s(wantRes.GetRows(), 0)
+				var fwdIDs []int64
+				var tok, lastPrev string
+				var lastPage []int64
+				for page := 0; ; page++ {
+					out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: pq.sql, PageSize: 2, PageToken: tok})
+					if out.code != 0 {
+						t.Fatalf("paginated %q page %d failed: %v", pq.sql, page, out)
+					}
+					ids := rowInt64s(res.GetRows(), 0)
+					fwdIDs = append(fwdIDs, ids...)
+					lastPrev = res.GetPrevPageToken()
+					lastPage = ids
+					if res.GetNextPageToken() == "" {
+						break
+					}
+					tok = res.GetNextPageToken()
+				}
+				if !slices.Equal(fwdIDs, wantIDs) {
+					t.Errorf("forward pagination of %q = %v, want %v", pq.sql, fwdIDs, wantIDs)
+				}
+				revPages := [][]int64{lastPage}
+				for tok = lastPrev; tok != ""; {
+					out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: pq.sql, PageSize: 2, PageToken: tok})
+					if out.code != 0 {
+						t.Fatalf("backward pagination of %q failed: %v", pq.sql, out)
+					}
+					revPages = append(revPages, rowInt64s(res.GetRows(), 0))
+					tok = res.GetPrevPageToken()
+				}
+				var bwdIDs []int64
+				for i := len(revPages) - 1; i >= 0; i-- {
+					bwdIDs = append(bwdIDs, revPages[i]...)
+				}
+				if !slices.Equal(bwdIDs, wantIDs) {
+					t.Errorf("backward pagination of %q = %v, want %v", pq.sql, bwdIDs, wantIDs)
+				}
+				// Also verify batch/interactive SqlStep pagination on page 1.
+				stepRes := cl.batch(t, pageStep(pq.sql, 2, ""))[0]
+				wantP1 := wantIDs
+				if len(wantP1) > 2 {
+					wantP1 = wantP1[:2]
+				}
+				if gotP1 := rowInt64s(stepRes.GetRows().GetRows(), 0); !slices.Equal(gotP1, wantP1) {
+					t.Errorf("step pagination of %q = %v, want %v", pq.sql, gotP1, wantP1)
+				}
+			}
+		},
+	})
+}
+
+// Single-column bitmap indexes work on both TENANT BY tables (when request
+// tenant is supplied) and shared tables, while omitting tenant on a TENANT BY
+// table produces an unnarrowed PRIMARY KEY scan in EXPLAIN and returns rows
+// across all tenants. In interactive transactions, bitmap index conflicts stay
+// isolated per tenant.
+func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
+	parallel(t)
+	tenants := conformanceDistinctTenants(t, 2)
+	t1, t2 := tenants[0], tenants[1]
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: []configuration{configInMemory, configSingleNode},
+		sends:          eachSendMode,
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE tp (ten STRING, id INT64, PRIMARY KEY (id)) TENANT BY ten"),
+				sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord)) TENANT BY ten"),
+				sqlStep("CREATE TABLE sp (id INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE sc (id INT64, parent REF(sp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
+			)
+			cl.batchIn(t, t1,
+				sqlStep("INSERT INTO tp (id) VALUES (1), (2)"),
+				sqlStep("INSERT INTO tc (id, parent, s, tags, ord) VALUES (1, 1, 'a', ARRAY['x'], 20), (2, 1, 'a', ARRAY['x', 'y'], 10), (3, 2, 'b', ARRAY['z'], 30)"),
+			)
+			cl.batchIn(t, t2,
+				sqlStep("INSERT INTO tp (id) VALUES (1)"),
+				sqlStep("INSERT INTO tc (id, parent, s, tags, ord) VALUES (10, 1, 'a', ARRAY['x'], 5), (11, 1, 'b', ARRAY['y'], 15)"),
+			)
+			cl.batch(t,
+				sqlStep("INSERT INTO sp (id) VALUES (1)"),
+				sqlStep("INSERT INTO sc (id, parent, s, tags, ord) VALUES (1, 1, 'a', ARRAY['x'], 20), (2, 1, 'a', ARRAY['x', 'y'], 10)"),
+			)
+
+			const tenSQL = "SELECT id FROM tc WHERE s = 'a' AND parent = 1 AND has(tags, 'x') ORDER BY ord ASC"
+			// With request tenant set: EXPLAIN uses bitmap indexes (ord, parent, s, tags) in byte order.
+			cl.checkIn(t, t1, "EXPLAIN "+tenSQL, explainColumns, []*osmiav1.Row{
+				keyRead("tc", "INDEX", "ord"),
+				keyRead("tc", "REF", "parent", "parent"),
+				keyRead("tc", "INDEX", "s", "s"),
+				keyRead("tc", "INDEX", "tags", "tags"),
+			}, true)
+			cl.checkIn(t, t1, tenSQL, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(2)), values(int64Value(1))}, true)
+			cl.checkIn(t, t2, tenSQL, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(10))}, true)
+
+			// Without request tenant (CROSS TENANT Query): EXPLAIN shows an unnarrowed PRIMARY KEY scan.
+			cl.checkQueryIn(t, "", "EXPLAIN "+tenSQL, explainColumns, []*osmiav1.Row{readOf("tc")}, true)
+			cl.checkQueryIn(t, "", tenSQL, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(10)), values(int64Value(2)), values(int64Value(1))}, true)
+
+			// Shared table without tenant uses bitmap indexes normally.
+			const shSQL = "SELECT id FROM sc WHERE s = 'a' AND parent = 1 AND has(tags, 'x') ORDER BY ord ASC"
+			cl.checkBoth(t, "EXPLAIN "+shSQL, nil, explainColumns, []*osmiav1.Row{
+				keyRead("sc", "INDEX", "ord"),
+				keyRead("sc", "REF", "parent", "parent"),
+				keyRead("sc", "INDEX", "s", "s"),
+				keyRead("sc", "INDEX", "tags", "tags"),
+			}, true)
+			cl.checkBoth(t, shSQL, nil, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(2)), values(int64Value(1))}, true)
+
+			// Paginated bitmap read in tenant t1 walks forward and backward.
+			out1, p1 := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: t1, Sql: tenSQL, PageSize: 1})
+			if out1.code != 0 || !slices.Equal(rowInt64s(p1.GetRows(), 0), []int64{2}) || p1.GetNextPageToken() == "" {
+				t.Fatalf("tenant t1 page 1 = out:%v rows:%v next:%q", out1, p1.GetRows(), p1.GetNextPageToken())
+			}
+			out2, p2 := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: t1, Sql: tenSQL, PageSize: 1, PageToken: p1.GetNextPageToken()})
+			if out2.code != 0 || !slices.Equal(rowInt64s(p2.GetRows(), 0), []int64{1}) || p2.GetNextPageToken() != "" || p2.GetPrevPageToken() == "" {
+				t.Fatalf("tenant t1 page 2 = out:%v rows:%v next:%q prev:%q", out2, p2.GetRows(), p2.GetNextPageToken(), p2.GetPrevPageToken())
+			}
+			outPrev, pPrev := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: t1, Sql: tenSQL, PageSize: 1, PageToken: p2.GetPrevPageToken()})
+			if outPrev.code != 0 || !slices.Equal(rowInt64s(pPrev.GetRows(), 0), []int64{2}) {
+				t.Fatalf("tenant t1 prev page = out:%v rows:%v", outPrev, pPrev.GetRows())
+			}
+		},
+	})
+}
+
+// Interactive bitmap index reads on a TENANT BY table stay isolated across
+// tenants: a concurrent write in another tenant commits cleanly, while a
+// concurrent write into a scanned bitmap index of the same tenant fails with
+// TX_CONFLICT matching EXPLAIN metadata.
+func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
+	parallel(t)
+	tenants := conformanceDistinctTenants(t, 2)
+	t1, t2 := tenants[0], tenants[1]
+	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t,
+			sqlStep("CREATE TABLE tp (ten STRING, id INT64, PRIMARY KEY (id)) TENANT BY ten"),
+			sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord)) TENANT BY ten"),
+			sqlStep("CREATE TABLE tlog (ten STRING, id INT64, PRIMARY KEY (id)) TENANT BY ten"),
+		)
+		cl.batchIn(t, t1,
+			sqlStep("INSERT INTO tp (id) VALUES (1), (2)"),
+			sqlStep("INSERT INTO tc (id, parent, s, tags, ord) VALUES (1, 1, 'a', ARRAY['x'], 20), (2, 1, 'a', ARRAY['x', 'y'], 10)"),
+		)
+		cl.batchIn(t, t2,
+			sqlStep("INSERT INTO tp (id) VALUES (1)"),
+			sqlStep("INSERT INTO tc (id, parent, s, tags, ord) VALUES (10, 1, 'a', ARRAY['x'], 5)"),
+		)
+
+		txOK := cl.begin(t, &osmiav1.BeginTx{Tenant: t1})
+		txOK.run(t, sqlStep("SELECT id FROM tc WHERE s = 'a' AND parent = 1 AND has(tags, 'x') ORDER BY ord ASC"))
+		txOK.run(t, sqlStep("INSERT INTO tlog (id) VALUES (1)"))
+		cl.batchIn(t, t2, sqlStep("INSERT INTO tc (id, parent, s, tags, ord) VALUES (20, 1, 'a', ARRAY['x'], 1)"))
+		if got := txOK.commit(t); got.code != 0 {
+			t.Fatalf("t1 commit after t2 write failed: %v", got)
+		}
+
+		txConf := cl.begin(t, &osmiav1.BeginTx{Tenant: t1})
+		txConf.run(t, sqlStep("SELECT id FROM tc WHERE s = 'a' AND has(tags, 'x')"))
+		txConf.run(t, sqlStep("INSERT INTO tlog (id) VALUES (2)"))
+		cl.batchIn(t, t1, sqlStep("INSERT INTO tc (id, parent, s, tags, ord) VALUES (21, 2, 'a', ARRAY['z'], 99)"))
+		wantError(t, "same-tenant bitmap conflict", txConf.commit(t), connect.CodeAborted, "TX_CONFLICT",
+			readMetadata("public.tc", "INDEX", "s", "s", "tc"))
+	}))
 }

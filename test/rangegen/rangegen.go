@@ -1,19 +1,12 @@
-// Package rangegen makes tables, rows, and statements for the check that
-// the ranges that EXPLAIN shows agree with the conflicts of a transaction.
+// Package rangegen makes multi-index tables, rows, and statements for checking
+// that the rows returned by EXPLAIN agree with actual OCC read-write conflicts.
 //
-// It knows the rule of the specification for the conditions that narrow the
-// range of a read, and shares no code with the server. A statement keeps
-// each term of its conditions with its meaning. From the range columns that
-// EXPLAIN shows for each read, Conflicts says whether a write of a row
-// conflicts with a transaction that ran the statement: the row before the
-// write or the row after it meets every condition on those columns that has
-// a form that narrows a range, for some read of its table. A read by the
-// primary key reads the rows of its range, and a read by an index reads the
-// entries of its range and the rows of those entries, so both conflict
-// with a write that changes a row of the range, or brings one into it. The
-// writes change the column of the indexes, so a write of a row in the range
-// of an index writes an entry in it, also when the read did not reach the
-// row.
+// It knows the specification rules for narrowing conditions across primary
+// keys, UNIQUE constraints, and single-column bitmap indexes (including AND,
+// OR, NOT, and ORDER BY on a separate indexed column), and shares no code with
+// the server. From the EXPLAIN rows for each table read, Conflicts reports
+// whether a write conflicts, whether the outcome is certain, and which
+// (key_type, key_name) entries from EXPLAIN can report the TX_CONFLICT.
 package rangegen
 
 import (
@@ -24,10 +17,10 @@ import (
 	"strings"
 )
 
-// Kind is the kind of a column of a primary key, or of the column x.
+// Kind is the kind of a column of a primary key or of an indexed column.
 type Kind int
 
-// The kinds of the columns of the keys.
+// The kinds of the columns of the keys and indexes.
 const (
 	Int64 Kind = iota
 	String
@@ -38,8 +31,8 @@ const (
 // typeNames holds the name of the type of each kind.
 var typeNames = [...]string{Int64: "INT64", String: "STRING", Decimal: "DECIMAL(3, 1)"}
 
-// Value is a value of a column of a key, or NULL. A DECIMAL holds its value
-// in hundredths, so that a constant can have more digits after the point
+// Value is a value of a column of a key or index, or NULL. A DECIMAL holds its
+// value in hundredths, so that a constant can have more digits after the point
 // than the column.
 type Value struct {
 	Kind Kind
@@ -91,9 +84,18 @@ func compare(a, b Value) int {
 	return 0
 }
 
-// The values of the columns of the keys of the rows of each kind, and the
-// constants of the conditions besides them. A constant of a DECIMAL can have
-// a second digit after the point, which no row has: it is between two
+// valuesEqual reports whether a and b represent the same column value (treating
+// two NULLs as equal for change detection).
+func valuesEqual(a, b Value) bool {
+	if a.Null || b.Null {
+		return a.Null == b.Null
+	}
+	return compare(a, b) == 0
+}
+
+// The values of the columns of the keys and indexes of the rows of each kind,
+// and the constants of the conditions besides them. A constant of a DECIMAL
+// can have a second digit after the point, which no row has: it is between two
 // values of the column that are next to each other.
 var (
 	domains = [...][]Value{
@@ -132,50 +134,83 @@ func decs(ns ...int64) []Value {
 	return vs
 }
 
-// Table is a generated table: the columns of its primary key, k0, k1, and so
-// on, the column x of the kind X, which allows NULL, and the column v
-// INT64, with the unique constraints Uniques and the indexes Indexes. A row
-// of the table holds the values of its columns in this order: the column i
-// of a row is the column i of the key, and the column len(Key) is x.
+// ExtraCols is the number of nullable indexed columns (x, y, z) on each table.
+const ExtraCols = 3
+
+// Table is a generated table: primary key columns k0, k1, ..., three nullable
+// indexed columns x, y, z, and an unindexed column v INT64, with unique
+// constraints Uniques and inline single-column indexes Indexes. A row holds
+// columns in order: [k0.., x, y, z, v] (or without v for write payloads).
 type Table struct {
 	Name    string
 	Key     []Kind
-	X       Kind
+	Extra   [ExtraCols]Kind
 	Uniques []Index
 	Indexes []Index
 }
 
-// Index is a unique constraint or an index of a generated table: its name,
-// and the positions of its columns in a row, each in descending order when
-// its element of Desc is true. A unique constraint has no column in
-// descending order.
+// Index is a unique constraint or a single-column inline index of a table.
 type Index struct {
 	Name    string
 	Columns []int
-	Desc    []bool
 }
 
-// Column returns the name of the column i of a row of t.
+// Column returns the name of column i of a row of t.
 func (t Table) Column(i int) string {
-	if i == len(t.Key) {
+	switch i - len(t.Key) {
+	case 0:
 		return "x"
+	case 1:
+		return "y"
+	case 2:
+		return "z"
+	case 3:
+		return "v"
+	default:
+		return "k" + strconv.Itoa(i)
 	}
-	return "k" + strconv.Itoa(i)
 }
 
-// kind returns the kind of the column i of a row of t.
+// ColIndex returns the column index of name in t, or -1 if absent.
+func (t Table) ColIndex(name string) int {
+	for i := range len(t.Key) + ExtraCols + 1 {
+		if t.Column(i) == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// kind returns the kind of column i of a row of t.
 func (t Table) kind(i int) Kind {
-	if i == len(t.Key) {
-		return t.X
+	if i >= len(t.Key) && i < len(t.Key)+ExtraCols {
+		return t.Extra[i-len(t.Key)]
+	}
+	if i == len(t.Key)+ExtraCols {
+		return Int64
 	}
 	return t.Key[i]
 }
 
+// IndexedColumns returns the set of column indexes of t that have a single-
+// column inline INDEX.
+func (t Table) IndexedColumns() map[int]bool {
+	out := make(map[int]bool, len(t.Indexes))
+	for _, ix := range t.Indexes {
+		if len(ix.Columns) == 1 {
+			out[ix.Columns[0]] = true
+		}
+	}
+	return out
+}
+
 // KeyColumns returns the names of the columns of the key of t that EXPLAIN
-// names with keyType and name: the primary key, or an index of t. ok is
-// false when t has no such key.
+// names with keyType and name. ok is false when t has no such key.
 func (t Table) KeyColumns(keyType, name string) (cols []string, ok bool) {
 	if keyType == "PRIMARY KEY" {
+		if name != "" {
+			return nil, false
+		}
 		for i := range t.Key {
 			cols = append(cols, t.Column(i))
 		}
@@ -198,7 +233,7 @@ func (t Table) KeyColumns(keyType, name string) (cols []string, ok bool) {
 	return nil, false
 }
 
-// Create returns the CREATE TABLE of t with its inline indexes.
+// Create returns the CREATE TABLE statement of t with its inline indexes.
 func (t Table) Create() []string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE " + t.Name + " (")
@@ -207,7 +242,10 @@ func (t Table) Create() []string {
 		names[i] = t.Column(i)
 		b.WriteString(names[i] + " " + typeNames[k] + ", ")
 	}
-	b.WriteString("x Nullable(" + typeNames[t.X] + "), v INT64, PRIMARY KEY (" + strings.Join(names, ", ") + ")")
+	for j := range ExtraCols {
+		b.WriteString(t.Column(len(t.Key)+j) + " Nullable(" + typeNames[t.Extra[j]] + "), ")
+	}
+	b.WriteString("v INT64, PRIMARY KEY (" + strings.Join(names, ", ") + ")")
 	for _, u := range t.Uniques {
 		cols := make([]string, len(u.Columns))
 		for i, c := range u.Columns {
@@ -222,8 +260,7 @@ func (t Table) Create() []string {
 	return []string{b.String()}
 }
 
-// Insert returns the INSERT of the row of t with the values row of the key
-// and of x.
+// Insert returns the INSERT of the row of t with values [k0.., x, y, z].
 func (t Table) Insert(row []Value) string {
 	cols := make([]string, len(row))
 	vs := make([]string, len(row))
@@ -234,28 +271,31 @@ func (t Table) Insert(row []Value) string {
 	return "INSERT INTO " + t.Name + " (" + strings.Join(cols, ", ") + ", v) VALUES (" + strings.Join(vs, ", ") + ", 0)"
 }
 
-// Update returns the UPDATE of the row of t with the key key, which writes x
-// into the column x.
-func (t Table) Update(key []Value, x Value) string {
+// Update returns the UPDATE of the row of t with primary key key, setting
+// v = v + 1 and x, y, z to vals[0..2].
+func (t Table) Update(key, vals []Value) string {
 	conds := make([]string, len(key))
 	for i, v := range key {
 		conds[i] = t.Column(i) + " = " + v.SQL()
 	}
-	return "UPDATE " + t.Name + " SET v = v + 1, x = " + x.SQL() + " WHERE " + strings.Join(conds, " AND ")
-}
-
-// SelectRows returns the SELECT of the rows of t: the columns of the key,
-// x, and then v.
-func (t Table) SelectRows() string {
-	names := make([]string, len(t.Key))
-	for i := range t.Key {
-		names[i] = t.Column(i)
+	sets := make([]string, 0, ExtraCols+1)
+	sets = append(sets, "v = v + 1")
+	for j := range ExtraCols {
+		sets = append(sets, t.Column(len(t.Key)+j)+" = "+vals[j].SQL())
 	}
-	return "SELECT " + strings.Join(names, ", ") + ", x, v FROM " + t.Name
+	return "UPDATE " + t.Name + " SET " + strings.Join(sets, ", ") + " WHERE " + strings.Join(conds, " AND ")
 }
 
-// Keys returns every key that a row of t can have: the product of the
-// values of its columns.
+// SelectRows returns the SELECT of the rows of t: [k0.., x, y, z, v].
+func (t Table) SelectRows() string {
+	names := make([]string, 0, len(t.Key)+ExtraCols+1)
+	for i := range len(t.Key) + ExtraCols + 1 {
+		names = append(names, t.Column(i))
+	}
+	return "SELECT " + strings.Join(names, ", ") + " FROM " + t.Name
+}
+
+// Keys returns every primary key that a row of t can have.
 func (t Table) Keys() [][]Value {
 	keys := [][]Value{nil}
 	for _, k := range t.Key {
@@ -278,29 +318,39 @@ type Gen struct {
 // New returns a Gen that takes its choices from r.
 func New(r *rand.Rand) *Gen { return &Gen{r: r} }
 
-// Tables returns a table for each kind, named g0, g1, and so on, each with a
-// primary key of one to three columns, and a single-column index on x. The
-// first column of the key of each table has its kind, so that the ranges of
-// every kind start a key. Half of the tables have the unique constraint u0 on
-// x and then the columns of the key, which no two rows break, as the primary
-// key holds them apart.
+// Tables returns one multi-index table for each kind (g0, g1, g2). Each table
+// has a 1-to-3-column primary key, three single-column inline indexes on
+// nullable columns x, y, and z (plus an optional inline index on k1 for
+// composite primary keys), and an optional UNIQUE constraint u0 on (x, k0...).
 func (g *Gen) Tables() []Table {
 	ts := make([]Table, len(typeNames))
 	for i := range ts {
-		ts[i] = Table{Name: "g" + strconv.Itoa(i), Key: []Kind{Kind(i)}, X: Kind(g.r.IntN(len(typeNames)))}
+		extra := [ExtraCols]Kind{
+			Kind(g.r.IntN(len(typeNames))),
+			Kind(g.r.IntN(len(typeNames))),
+			Kind(g.r.IntN(len(typeNames))),
+		}
+		ts[i] = Table{Name: "g" + strconv.Itoa(i), Key: []Kind{Kind(i)}, Extra: extra}
 		for range g.r.IntN(3) {
 			ts[i].Key = append(ts[i].Key, Kind(g.r.IntN(len(typeNames))))
 		}
-		ts[i].Indexes = append(ts[i].Indexes, Index{
-			Name:    "x",
-			Columns: []int{len(ts[i].Key)},
-			Desc:    []bool{false},
-		})
+		for j := range ExtraCols {
+			col := len(ts[i].Key) + j
+			ts[i].Indexes = append(ts[i].Indexes, Index{
+				Name:    ts[i].Column(col),
+				Columns: []int{col},
+			})
+		}
+		if len(ts[i].Key) >= 2 && g.r.IntN(2) == 0 {
+			ts[i].Indexes = append(ts[i].Indexes, Index{
+				Name:    "k1",
+				Columns: []int{1},
+			})
+		}
 		if g.r.IntN(2) == 0 {
-			u := Index{Name: "u0", Columns: []int{len(ts[i].Key)}, Desc: []bool{false}}
+			u := Index{Name: "u0", Columns: []int{len(ts[i].Key)}}
 			for c := range ts[i].Key {
 				u.Columns = append(u.Columns, c)
-				u.Desc = append(u.Desc, false)
 			}
 			ts[i].Uniques = append(ts[i].Uniques, u)
 		}
@@ -308,70 +358,70 @@ func (g *Gen) Tables() []Table {
 	return ts
 }
 
-// Rows returns some of the keys of t, each with a value of x.
+// Rows returns some of the keys of t, each with values for x, y, and z.
 func (g *Gen) Rows(t Table) [][]Value {
 	var rows [][]Value
 	for _, key := range t.Keys() {
 		if g.r.IntN(3) == 0 {
-			rows = append(rows, append(key[:len(key):len(key)], g.X(t, nil)))
+			row := append(key[:len(key):len(key)], g.Extra(t, nil, -1)...)
+			rows = append(rows, row)
 		}
 	}
 	return rows
 }
 
-// X returns a value of x for a row of t: a value of the domain of its kind,
-// or NULL for one of four values. The value is not the value of x of the row
-// old, when old is not nil.
-func (g *Gen) X(t Table, old []Value) Value {
-	for {
-		v := Value{Kind: t.X, Null: true}
-		if g.r.IntN(4) != 0 {
-			v = g.pick(domains[t.X])
+// Extra returns values [x, y, z] for a row of t. When old is non-nil:
+//   - changeIdx in 0..2 changes only that extra column (keeping the others equal to old)
+//   - changeIdx < 0 changes all three extra columns to values distinct from old.
+func (g *Gen) Extra(t Table, old []Value, changeIdx int) []Value {
+	vals := make([]Value, ExtraCols)
+	for j := range ExtraCols {
+		kind := t.Extra[j]
+		if old != nil && changeIdx >= 0 && changeIdx != j {
+			vals[j] = old[len(t.Key)+j]
+			continue
 		}
-		if old == nil {
-			return v
-		}
-		if o := old[len(t.Key)]; v.Null != o.Null || !v.Null && compare(v, o) != 0 {
-			return v
+		for {
+			v := Value{Kind: kind, Null: true}
+			if g.r.IntN(4) != 0 {
+				v = g.pick(domains[kind])
+			}
+			if old == nil || !valuesEqual(v, old[len(t.Key)+j]) {
+				vals[j] = v
+				break
+			}
 		}
 	}
+	return vals
 }
 
-// Statement is a generated statement on the tables, with the meaning of
-// the terms of its conditions.
+// ExplainedRead is one EXPLAIN row for a table read.
+type ExplainedRead struct {
+	KeyType      string
+	KeyName      string
+	RangeColumns []string
+}
+
+// ConflictKey identifies the keyType and keyName reported by TX_CONFLICT.
+type ConflictKey struct {
+	KeyType string
+	KeyName string
+}
+
+// Statement is a generated statement on the tables, with the structured meaning
+// of its outer and subquery WHERE predicates.
 type Statement struct {
-	SQL    string
-	Params []Value
-	// Tables are the tables that the statement reads, in the order of the
-	// text: the table of FROM, and the table of the subquery of the last
-	// term of WHERE when it has one.
-	Tables []Table
-	terms  []term
+	SQL      string
+	Params   []Value
+	Tables   []Table
+	HasLimit bool
+	IsSelect bool
+	outer    *exprNode
+	sub      *exprNode
 }
 
-// term is a term of the outermost AND of WHERE, or of the WHERE of the
-// subquery.
-type term struct {
-	// sub is true for a term of the WHERE of the subquery, which reads the
-	// second table. A term of the outer WHERE reads the first table alone:
-	// the statement evaluates the subquery, after the terms before it, only
-	// for a row of the first table for which they are all TRUE.
-	sub bool
-	// narrow is true when the term has a form that narrows a range: it
-	// compares the column col of a row of the table of the item item, a
-	// column of the key or x, with constants, parameters, or columns of the
-	// first table.
-	narrow    bool
-	item, col int
-	// value returns the value of the term for the row row of the item, and
-	// the row first of the first table. A row holds the values of the
-	// columns of the key, of x, and then of v. The key and x alone are
-	// enough for a term that narrows a range.
-	value func(row, first []Value) truth
-}
-
-// truth is a value of the logic of SQL: FALSE, UNKNOWN, or TRUE, in their
-// order, so that AND is the least of two values, and OR the greatest.
+// truth is a value of 3-valued SQL logic: FALSE < UNKNOWN < TRUE, so AND is
+// min and OR is max.
 type truth int
 
 const (
@@ -380,11 +430,8 @@ const (
 	isTrue
 )
 
-// not returns NOT t.
 func not(t truth) truth { return isTrue - t }
 
-// compared returns the truth of the comparison of a with b, which holds
-// when holds is true for their order. It is UNKNOWN when one is NULL.
 func compared(a, b Value, holds func(int) bool) truth {
 	switch {
 	case a.Null || b.Null:
@@ -395,52 +442,457 @@ func compared(a, b Value, holds func(int) bool) truth {
 	return isFalse
 }
 
-// Conflicts reports whether a write that changes the row old of the table
-// named table into the row next conflicts with a transaction that ran s,
-// when EXPLAIN shows the range columns cols for each read of s, in their
-// order, and the tables held the rows rows, by their names, when s ran. old
-// is nil for a write that inserts next. A row holds the values of the key
-// and of x. The write conflicts when old or next is in the range of a read
-// of the table: it meets each term that narrows the read on a column of
-// cols. The second table is read for each row of the first table in the
-// range of the first read for which each term of the outer WHERE is TRUE.
-//
-// The rule of the evaluation of AND says that a term after a FALSE term
-// gives no error, and not whether the statement reads the table of its
-// subquery, so certain is false when a row of the write is in the range of
-// the second table for rows that the terms before the subquery remove
-// alone: the write may conflict, or not.
-func (s *Statement) Conflicts(table string, old, next []Value, cols [][]string, rows map[string][][]Value) (conflict, certain bool) {
-	written := [][]Value{next}
-	if old != nil {
-		written = append(written, old)
+type exprKind int
+
+const (
+	exprAnd exprKind = iota
+	exprOr
+	exprNot
+	exprLeaf
+)
+
+type leafKind int
+
+const (
+	leafEq leafKind = iota
+	leafIn
+	leafRange
+	leafBetween
+	leafIsNull
+	leafOther
+)
+
+type rangeBound struct {
+	op        operand
+	lower     bool
+	inclusive bool
+}
+
+type exprNode struct {
+	kind     exprKind
+	children []*exprNode
+
+	// Leaf fields:
+	leaf       leafKind
+	col        int
+	narrow     bool
+	evalFn     func(row, first []Value) truth
+	posSpanFn  func(row, first []Value) bool
+	compAllFn  func(first []Value) bool
+	bounds     []rangeBound // populated for leafRange and leafBetween
+}
+
+func (e *exprNode) eval(row, first []Value) truth {
+	if e == nil {
+		return isTrue
 	}
-	in := func(item int, first []Value) bool {
-		return slices.ContainsFunc(written, func(row []Value) bool { return s.narrowed(item, cols[item], row, first) })
+	switch e.kind {
+	case exprAnd:
+		res := isTrue
+		for _, ch := range e.children {
+			res = min(res, ch.eval(row, first))
+		}
+		return res
+	case exprOr:
+		res := isFalse
+		for _, ch := range e.children {
+			res = max(res, ch.eval(row, first))
+		}
+		return res
+	case exprNot:
+		return not(e.children[0].eval(row, first))
+	case exprLeaf:
+		return e.evalFn(row, first)
 	}
-	inAnyLeaf := func(item int, first []Value) bool {
-		if !slices.Equal(cols[item], []string{"x"}) {
+	return isFalse
+}
+
+// topLevelLeaves flattens outermost AND children into a slice of nodes.
+func topLevelLeaves(e *exprNode) []*exprNode {
+	if e == nil {
+		return nil
+	}
+	if e.kind == exprAnd {
+		var out []*exprNode
+		for _, ch := range e.children {
+			out = append(out, topLevelLeaves(ch)...)
+		}
+		return out
+	}
+	return []*exprNode{e}
+}
+
+// narrowedPKOrUnique reports whether row satisfies every outermost narrowing
+// leaf on cols.
+func narrowedPKOrUnique(where *exprNode, t Table, cols []string, row, first []Value) bool {
+	for _, n := range topLevelLeaves(where) {
+		if n.kind != exprLeaf || !n.narrow || !slices.Contains(cols, t.Column(n.col)) {
+			continue
+		}
+		if n.eval(row, first) != isTrue {
 			return false
 		}
-		return slices.ContainsFunc(written, func(row []Value) bool {
-			for _, tm := range s.terms {
-				if tm.narrow && tm.item == item && s.Tables[item].Column(tm.col) == "x" && tm.value(row, first) == isTrue {
-					return true
+	}
+	return true
+}
+
+// bmPlanNode mirrors the planner's extraction of a 3-valued bitmap predicate
+// tree from exprNode, keeping only leaves on columns present in indexedCols.
+type bmPlanNode struct {
+	kind     exprKind
+	children []*bmPlanNode
+	leaf     *exprNode
+	// mergedCol >= 0 when this node represents merged sibling range bounds on
+	// mergedCol inside a non-negated AND.
+	mergedCol    int
+	mergedBounds []rangeBound
+}
+
+func extractBM(e *exprNode, indexed map[int]bool, exact bool) *bmPlanNode {
+	if e == nil {
+		return nil
+	}
+	switch e.kind {
+	case exprAnd:
+		var chs []*bmPlanNode
+		for _, c := range e.children {
+			b := extractBM(c, indexed, exact)
+			if b == nil {
+				if exact {
+					return nil
+				}
+				continue
+			}
+			chs = append(chs, b)
+		}
+		if len(chs) == 0 {
+			return nil
+		}
+		if !exact {
+			chs = mergeSiblingRanges(chs)
+		}
+		if len(chs) == 1 {
+			return chs[0]
+		}
+		return &bmPlanNode{kind: exprAnd, children: chs, mergedCol: -1}
+
+	case exprOr:
+		chs := make([]*bmPlanNode, 0, len(e.children))
+		for _, c := range e.children {
+			b := extractBM(c, indexed, exact)
+			if b == nil {
+				return nil
+			}
+			chs = append(chs, b)
+		}
+		if len(chs) == 1 {
+			return chs[0]
+		}
+		return &bmPlanNode{kind: exprOr, children: chs, mergedCol: -1}
+
+	case exprNot:
+		b := extractBM(e.children[0], indexed, true)
+		if b == nil {
+			return nil
+		}
+		return &bmPlanNode{kind: exprNot, children: []*bmPlanNode{b}, mergedCol: -1}
+
+	case exprLeaf:
+		if !e.narrow || !indexed[e.col] {
+			return nil
+		}
+		if e.leaf == leafBetween && exact {
+			lo := &exprNode{
+				kind:      exprLeaf,
+				leaf:      leafRange,
+				col:       e.col,
+				narrow:    true,
+				bounds:    e.bounds[:1],
+				evalFn:    func(row, first []Value) truth { return evalBound(row[e.col], e.bounds[0], first) },
+				posSpanFn: func(row, first []Value) bool { return evalBound(row[e.col], e.bounds[0], first) == isTrue },
+				compAllFn: func(first []Value) bool { return !e.bounds[0].op.value(first).Null },
+			}
+			hi := &exprNode{
+				kind:      exprLeaf,
+				leaf:      leafRange,
+				col:       e.col,
+				narrow:    true,
+				bounds:    e.bounds[1:2],
+				evalFn:    func(row, first []Value) truth { return evalBound(row[e.col], e.bounds[1], first) },
+				posSpanFn: func(row, first []Value) bool { return evalBound(row[e.col], e.bounds[1], first) == isTrue },
+				compAllFn: func(first []Value) bool { return !e.bounds[1].op.value(first).Null },
+			}
+			return &bmPlanNode{
+				kind: exprAnd,
+				children: []*bmPlanNode{
+					{kind: exprLeaf, leaf: lo, mergedCol: -1},
+					{kind: exprLeaf, leaf: hi, mergedCol: -1},
+				},
+				mergedCol: -1,
+			}
+		}
+		return &bmPlanNode{kind: exprLeaf, leaf: e, mergedCol: -1}
+	}
+	return nil
+}
+
+func mergeSiblingRanges(chs []*bmPlanNode) []*bmPlanNode {
+	var out []*bmPlanNode
+	byCol := map[int]*bmPlanNode{}
+	for _, ch := range chs {
+		if ch.kind != exprLeaf || ch.leaf == nil || (ch.leaf.leaf != leafRange && ch.leaf.leaf != leafBetween) {
+			out = append(out, ch)
+			continue
+		}
+		col := ch.leaf.col
+		if prev, ok := byCol[col]; ok {
+			prev.mergedBounds = append(prev.mergedBounds, ch.leaf.bounds...)
+			continue
+		}
+		m := &bmPlanNode{
+			kind:         exprLeaf,
+			mergedCol:    col,
+			mergedBounds: slices.Clone(ch.leaf.bounds),
+		}
+		byCol[col] = m
+		out = append(out, m)
+	}
+	return out
+}
+
+func evalBound(v Value, b rangeBound, first []Value) truth {
+	bv := b.op.value(first)
+	if v.Null || bv.Null {
+		return isUnknown
+	}
+	c := compare(v, bv)
+	var ok bool
+	switch {
+	case b.lower && b.inclusive:
+		ok = c >= 0
+	case b.lower:
+		ok = c > 0
+	case b.inclusive:
+		ok = c <= 0
+	default:
+		ok = c < 0
+	}
+	if ok {
+		return isTrue
+	}
+	return isFalse
+}
+
+func (n *bmPlanNode) eval(row, first []Value) truth {
+	if n == nil {
+		return isTrue
+	}
+	switch n.kind {
+	case exprAnd:
+		res := isTrue
+		for _, ch := range n.children {
+			res = min(res, ch.eval(row, first))
+		}
+		return res
+	case exprOr:
+		res := isFalse
+		for _, ch := range n.children {
+			res = max(res, ch.eval(row, first))
+		}
+		return res
+	case exprNot:
+		return not(n.children[0].eval(row, first))
+	case exprLeaf:
+		if n.mergedCol >= 0 {
+			res := isTrue
+			for _, b := range n.mergedBounds {
+				res = min(res, evalBound(row[n.mergedCol], b, first))
+			}
+			return res
+		}
+		return n.leaf.eval(row, first)
+	}
+	return isFalse
+}
+
+// collectBitmapTouches records every indexed column whose scanned 0x00 (or
+// row_id_map under NOT) span is touched by the write (old -> next).
+func collectBitmapTouches(n *bmPlanNode, t Table, old, next, first []Value, inNot bool, touched map[string]bool) {
+	if n == nil {
+		return
+	}
+	switch n.kind {
+	case exprAnd, exprOr:
+		for _, ch := range n.children {
+			collectBitmapTouches(ch, t, old, next, first, inNot, touched)
+		}
+	case exprNot:
+		collectBitmapTouches(n.children[0], t, old, next, first, !inNot, touched)
+	case exprLeaf:
+		var col int
+		if n.mergedCol >= 0 {
+			col = n.mergedCol
+		} else {
+			col = n.leaf.col
+		}
+		colName := t.Column(col)
+		// On same-PK UPDATE, 0x00 is written only when col's value changed.
+		// On INSERT (old == nil), 0x00 and row_id_map are always written.
+		writesCol := old == nil || !valuesEqual(old[col], next[col])
+		if !writesCol {
+			return
+		}
+		if n.mergedCol >= 0 {
+			// Merged sibling ranges exist only when !inNot.
+			if mergedRangeMatches(n.mergedBounds, next[col], first) || (old != nil && mergedRangeMatches(n.mergedBounds, old[col], first)) {
+				touched[colName] = true
+			}
+			return
+		}
+		if inNot {
+			if n.leaf.compAllFn(first) {
+				touched[colName] = true
+			}
+			return
+		}
+		if n.leaf.posSpanFn(next, first) || (old != nil && n.leaf.posSpanFn(old, first)) {
+			touched[colName] = true
+		}
+	}
+}
+
+func mergedRangeMatches(bs []rangeBound, v Value, first []Value) bool {
+	if v.Null {
+		return false
+	}
+	for _, b := range bs {
+		if b.op.value(first).Null {
+			return false
+		}
+		if evalBound(v, b, first) != isTrue {
+			return false
+		}
+	}
+	return true
+}
+
+// Conflicts reports whether a write changing row old into next on table
+// conflicts with a transaction that ran s, given the EXPLAIN rows per table
+// read (explained[item]) and the pre-write table rows. old is nil for INSERT.
+// When conflict is true, wantKeys holds the (KeyType, KeyName) entries from
+// EXPLAIN that can attribute the TX_CONFLICT.
+func (s *Statement) Conflicts(table string, old, next []Value, explained [][]ExplainedRead, rows map[string][][]Value) (conflict, certain bool, wantKeys []ConflictKey) {
+	addKey := func(keys *[]ConflictKey, k ConflictKey) {
+		if !slices.Contains(*keys, k) {
+			*keys = append(*keys, k)
+		}
+	}
+	// itemOutcome computes (hit, uncertain, keys) for reading item with first.
+	itemOutcome := func(item int, first []Value) (hit, uncertain bool, keys []ConflictKey) {
+		reads := explained[item]
+		t := s.Tables[item]
+		where := s.outer
+		if item == 1 {
+			where = s.sub
+		}
+		if len(reads) == 1 && reads[0].KeyType != "INDEX" {
+			// PRIMARY KEY or UNIQUE scan.
+			r := reads[0]
+			inOld := old != nil && narrowedPKOrUnique(where, t, r.RangeColumns, old, first)
+			inNext := narrowedPKOrUnique(where, t, r.RangeColumns, next, first)
+			if inOld || inNext {
+				return true, false, []ConflictKey{{KeyType: r.KeyType, KeyName: r.KeyName}}
+			}
+			return false, false, nil
+		}
+		if len(reads) == 1 && reads[0].KeyType == "INDEX" && len(reads[0].RangeColumns) == 0 {
+			// Priority 3b: ORDER BY-only bitmap scan over 0x00 of reads[0].KeyName.
+			if s.HasLimit && item == 0 {
+				return false, true, nil
+			}
+			return true, false, []ConflictKey{{KeyType: "INDEX", KeyName: reads[0].KeyName}}
+		}
+		// Priority 2: single-column bitmap combination (plus optional ORDER BY
+		// index(es) with empty RangeColumns).
+		bmCols := map[int]bool{}
+		for _, r := range reads {
+			if r.KeyType == "INDEX" && len(r.RangeColumns) == 1 {
+				if idx := t.ColIndex(r.KeyName); idx >= 0 {
+					bmCols[idx] = true
 				}
 			}
-			return false
-		})
+		}
+		bm := extractBM(where, bmCols, false)
+		touched := map[string]bool{}
+		collectBitmapTouches(bm, t, old, next, first, false, touched)
+		for _, r := range reads {
+			if touched[r.KeyName] {
+				addKey(&keys, ConflictKey{KeyType: r.KeyType, KeyName: r.KeyName})
+			}
+		}
+		if len(keys) > 0 {
+			hit = true
+		}
+		// On UPDATE of an existing row that matched the bitmap WHERE,
+		// ScanBitmap fetches its table_row (attributed to reads[0]) and 0x01
+		// reverse entries for any ORDER BY-only index whose column changed.
+		if old != nil && bm != nil && bm.eval(old, first) == isTrue {
+			if s.HasLimit && item == 0 && !hit {
+				// LIMIT may stop before fetching old's table_row if no 0x00
+				// span was touched.
+				uncertain = true
+			} else {
+				hit = true
+				addKey(&keys, ConflictKey{KeyType: reads[0].KeyType, KeyName: reads[0].KeyName})
+				for _, r := range reads {
+					if len(r.RangeColumns) == 0 {
+						col := t.ColIndex(r.KeyName)
+						if col >= 0 && !valuesEqual(old[col], next[col]) {
+							addKey(&keys, ConflictKey{KeyType: r.KeyType, KeyName: r.KeyName})
+						}
+					}
+				}
+			}
+		}
+		return hit, uncertain, keys
 	}
+
+	// outerReaches reports whether the outer scan (item 0) can reach row first.
+	outerReaches := func(first []Value) bool {
+		reads := explained[0]
+		t := s.Tables[0]
+		if len(reads) == 1 && reads[0].KeyType != "INDEX" {
+			return narrowedPKOrUnique(s.outer, t, reads[0].RangeColumns, first, nil)
+		}
+		if len(reads) == 1 && reads[0].KeyType == "INDEX" && len(reads[0].RangeColumns) == 0 {
+			return true
+		}
+		bmCols := map[int]bool{}
+		for _, r := range reads {
+			if r.KeyType == "INDEX" && len(r.RangeColumns) == 1 {
+				if idx := t.ColIndex(r.KeyName); idx >= 0 {
+					bmCols[idx] = true
+				}
+			}
+		}
+		bm := extractBM(s.outer, bmCols, false)
+		return bm == nil || bm.eval(first, nil) == isTrue
+	}
+
 	maybe := false
 	for i, t := range s.Tables {
 		if t.Name != table {
 			continue
 		}
 		if i == 0 {
-			if in(0, nil) {
-				return true, true
+			hit, unc, keys := itemOutcome(0, nil)
+			if hit {
+				for _, k := range keys {
+					addKey(&wantKeys, k)
+				}
+				conflict = true
 			}
-			if inAnyLeaf(0, nil) {
+			if unc {
 				maybe = true
 			}
 			continue
@@ -449,128 +901,132 @@ func (s *Statement) Conflicts(table string, old, next []Value, cols [][]string, 
 			continue
 		}
 		for _, first := range rows[s.Tables[0].Name] {
-			if !s.narrowed(0, cols[0], first, nil) {
+			if !outerReaches(first) {
 				continue
 			}
-			if !in(1, first) {
-				if inAnyLeaf(1, first) {
-					maybe = true
+			hit, unc, keys := itemOutcome(1, first)
+			if unc {
+				maybe = true
+				continue
+			}
+			if !hit {
+				continue
+			}
+			if s.outer.eval(first, nil) == isTrue {
+				for _, k := range keys {
+					addKey(&wantKeys, k)
 				}
-				continue
+				conflict = true
+			} else {
+				maybe = true
 			}
-			if s.kept(first) {
-				return true, true
-			}
-			maybe = true
 		}
 	}
-	return false, !maybe
-}
-
-// kept reports whether each term of the outer WHERE is TRUE for the row
-// first of the first table, so that the statement runs the subquery for it.
-func (s *Statement) kept(first []Value) bool {
-	return !slices.ContainsFunc(s.terms, func(t term) bool { return !t.sub && t.value(first, nil) != isTrue })
-}
-
-// narrowed reports whether the row row of the table of the item item meets
-// each term that narrows its read on a column of cols, for the row first of
-// the first table.
-func (s *Statement) narrowed(item int, cols []string, row, first []Value) bool {
-	for _, t := range s.terms {
-		if !t.narrow || t.item != item || !slices.Contains(cols, s.Tables[item].Column(t.col)) {
-			continue
-		}
-		if t.value(row, first) != isTrue {
-			return false
-		}
+	if conflict {
+		return true, true, wantKeys
 	}
-	return true
+	return false, !maybe, nil
 }
 
-// Statement returns a statement on the tables ts: a SELECT, an UPDATE, or
-// a DELETE of one table, or a SELECT of one table whose last term of WHERE
-// has a subquery that reads a second table, at times at the values of the
-// row of the first.
+// Statement returns a generated statement on the tables ts: SELECT, UPDATE, or
+// DELETE of one table (including multi-condition AND/OR/NOT and ORDER BY on a
+// separate indexed column), or SELECT of one table with a correlated subquery
+// reading a second table.
 func (g *Gen) Statement(ts []Table) *Statement {
 	s := &Statement{}
-	if g.r.IntN(2) == 0 {
+	if g.r.IntN(3) < 2 {
 		t := ts[g.r.IntN(len(ts))]
 		s.Tables = []Table{t}
-		where := g.where(s, func() int { return 0 }, false)
-		switch g.r.IntN(4) {
+		var whereSQL string
+		if g.r.IntN(7) > 0 {
+			whereSQL, s.outer = g.where(s, 0, false)
+		}
+		switch g.r.IntN(5) {
 		case 0:
-			s.SQL = "UPDATE " + t.Name + " SET v = v + 1" + where
+			s.SQL = "UPDATE " + t.Name + " SET v = v + 1" + whereSQL
 		case 1:
-			s.SQL = "DELETE FROM " + t.Name + where
+			s.SQL = "DELETE FROM " + t.Name + whereSQL
 		default:
-			// ORDER BY the first column of the key, ascending, gives the
-			// rows of a read by the primary key in the order of the scan, so
-			// that LIMIT can stop it.
-			s.SQL = "SELECT * FROM " + t.Name + where
-			switch g.r.IntN(4) {
+			s.IsSelect = true
+			s.SQL = "SELECT * FROM " + t.Name + whereSQL
+			switch g.r.IntN(5) {
 			case 0:
 				s.SQL += " ORDER BY " + t.Column(0)
-			case 1:
-				s.SQL += " ORDER BY " + t.Column(g.r.IntN(len(t.Key)+1)) + []string{"", " DESC"}[g.r.IntN(2)]
+			case 1, 2:
+				// ORDER BY on a separate indexed column (prefer z or y) with ASC/DESC and NULLS FIRST/LAST.
+				ordCol := len(t.Key) + 2 // z
+				if g.r.IntN(3) == 0 {
+					ordCol = len(t.Key) + g.r.IntN(ExtraCols)
+				}
+				dir := []string{"", " ASC", " DESC"}[g.r.IntN(3)]
+				nulls := []string{"", " NULLS FIRST", " NULLS LAST"}[g.r.IntN(3)]
+				s.SQL += " ORDER BY " + t.Column(ordCol) + dir + nulls
 			}
-			if g.r.IntN(2) == 0 {
+			if whereSQL != "" && g.r.IntN(3) == 0 {
 				s.SQL += " LIMIT " + strconv.Itoa(1+g.r.IntN(2))
+				s.HasLimit = true
 			}
 		}
 		return s
 	}
 	a, b := ts[g.r.IntN(len(ts))], ts[g.r.IntN(len(ts))]
 	s.Tables = []Table{a, b}
-	where := g.where(s, func() int { return 0 }, true)
-	if where == "" {
-		where = " WHERE "
+	s.IsSelect = true
+	whereSQL, outer := g.where(s, 0, true)
+	s.outer = outer
+	subSQL, sub := g.where(s, 1, true)
+	s.sub = sub
+	if whereSQL == "" {
+		whereSQL = " WHERE "
 	} else {
-		where += " AND "
+		whereSQL += " AND "
 	}
-	// count(*) is never NULL, so the last term is TRUE: it reads the second
-	// table, and removes no row.
-	s.SQL = "SELECT * FROM " + a.Name + " AS a" + where + "(SELECT count(*) FROM " + b.Name + " AS b" + g.sub(s) + ") >= 0"
+	s.SQL = "SELECT * FROM " + a.Name + " AS a" + whereSQL + "(SELECT count(*) FROM " + b.Name + " AS b" + subSQL + ") >= 0"
 	return s
 }
 
-// sub returns the WHERE of the subquery of s, or nothing: terms on the
-// second table, whose values can read the row of the first.
-func (g *Gen) sub(s *Statement) string {
-	var conds []string
-	for range g.r.IntN(3) {
-		conds = append(conds, g.term(s, 1, true, true))
+func (g *Gen) where(s *Statement, item int, aliased bool) (string, *exprNode) {
+	n := 1 + g.r.IntN(3)
+	if g.r.IntN(6) == 0 {
+		sql, node := g.boolExpr(s, item, aliased, 2)
+		return " WHERE " + sql, node
 	}
-	if len(conds) == 0 {
-		return ""
+	sqls := make([]string, n)
+	nodes := make([]*exprNode, n)
+	for i := range n {
+		sqls[i], nodes[i] = g.boolExpr(s, item, aliased, 1)
 	}
-	return " WHERE " + strings.Join(conds, " AND ")
+	if n == 1 {
+		return " WHERE " + sqls[0], nodes[0]
+	}
+	return " WHERE " + strings.Join(sqls, " AND "), &exprNode{kind: exprAnd, children: nodes}
 }
 
-// where returns the WHERE of s, or nothing: terms on the item that item
-// gives. The columns have the names of the aliases a and b when aliased is
-// true.
-func (g *Gen) where(s *Statement, item func() int, aliased bool) string {
-	var conds []string
-	for range g.r.IntN(4) {
-		conds = append(conds, g.term(s, item(), false, aliased))
+func (g *Gen) boolExpr(s *Statement, item int, aliased bool, depth int) (string, *exprNode) {
+	if depth > 0 {
+		switch n := g.r.IntN(16); {
+		case n < 3:
+			subSQL, subNode := g.boolExpr(s, item, aliased, depth-1)
+			return "NOT (" + subSQL + ")", &exprNode{kind: exprNot, children: []*exprNode{subNode}}
+		case n < 6:
+			lSQL, lNode := g.boolExpr(s, item, aliased, depth-1)
+			rSQL, rNode := g.boolExpr(s, item, aliased, depth-1)
+			return "(" + lSQL + " OR " + rSQL + ")", &exprNode{kind: exprOr, children: []*exprNode{lNode, rNode}}
+		case n < 8:
+			lSQL, lNode := g.boolExpr(s, item, aliased, depth-1)
+			rSQL, rNode := g.boolExpr(s, item, aliased, depth-1)
+			return "(" + lSQL + " AND " + rSQL + ")", &exprNode{kind: exprAnd, children: []*exprNode{lNode, rNode}}
+		}
 	}
-	if len(conds) == 0 {
-		return ""
-	}
-	return " WHERE " + strings.Join(conds, " AND ")
+	return g.leafExpr(s, item, aliased)
 }
 
-// operand is a value of a condition: its text, and its value for the key
-// first of the row of the first table.
 type operand struct {
 	sql   string
 	value func(first []Value) Value
 }
 
-// term adds a term on the table of the item item of s to s, and returns its
-// text. sub is true for a term of the WHERE of the subquery.
-func (g *Gen) term(s *Statement, item int, sub, aliased bool) string {
+func (g *Gen) leafExpr(s *Statement, item int, aliased bool) (string, *exprNode) {
 	t := s.Tables[item]
 	name := func(col string) string {
 		if aliased {
@@ -578,9 +1034,9 @@ func (g *Gen) term(s *Statement, item int, sub, aliased bool) string {
 		}
 		return col
 	}
-	if g.r.IntN(6) == 0 {
-		// A condition on the column v narrows nothing.
-		v := len(t.Key) + 1
+	if g.r.IntN(8) == 0 {
+		// Condition on unindexed column v narrows nothing.
+		v := len(t.Key) + ExtraCols
 		n := Value{Kind: Int64, Int: int64(g.r.IntN(2))}
 		ops := []struct {
 			sql   string
@@ -591,40 +1047,47 @@ func (g *Gen) term(s *Statement, item int, sub, aliased bool) string {
 			{" IS NOT NULL", func([]Value) truth { return isTrue }},
 		}
 		op := ops[g.r.IntN(len(ops))]
-		s.terms = append(s.terms, term{sub: sub, item: item, value: func(row, _ []Value) truth { return op.value(row) }})
-		return name("v") + op.sql
+		return name("v") + op.sql, &exprNode{
+			kind:   exprLeaf,
+			leaf:   leafOther,
+			col:    v,
+			narrow: false,
+			evalFn: func(row, _ []Value) truth { return op.value(row) },
+		}
 	}
-	// The first column of the key starts every range of the primary key, and
-	// x starts most indexes, so most terms are on one of them.
-	col := 0
-	switch g.r.IntN(5) {
-	case 0, 1:
-		col = len(t.Key)
-	case 2:
-		col = g.r.IntN(len(t.Key) + 1)
+	// Favor indexed columns x and y (leaving z mostly for ORDER BY on a
+	// separate indexed column) plus k0 and occasional other key/extra columns.
+	var col int
+	switch g.r.IntN(10) {
+	case 0, 1, 2:
+		col = len(t.Key) // x
+	case 3, 4, 5:
+		col = len(t.Key) + 1 // y
+	case 6:
+		col = len(t.Key) + 2 // z
+	case 7, 8:
+		col = 0 // k0
+	default:
+		col = g.r.IntN(len(t.Key) + ExtraCols)
 	}
 	kind := t.kind(col)
 	c := name(t.Column(col))
 	x := func() operand { return g.operand(s, item, kind) }
-	tm := term{sub: sub, item: item, col: col, narrow: true}
-	// cmp returns the truth of the comparison of the column with o, which
-	// holds when holds is true for their order.
+
 	cmp := func(o operand, holds func(int) bool) func(row, first []Value) truth {
 		return func(row, first []Value) truth { return compared(row[col], o.value(first), holds) }
 	}
 	eq := func(c int) bool { return c == 0 }
-	in := func(list []operand) func(row, first []Value) truth {
+	inEval := func(list []operand) func(row, first []Value) truth {
 		return func(row, first []Value) truth {
-			t := isFalse
+			res := isFalse
 			for _, o := range list {
-				t = max(t, cmp(o, eq)(row, first))
+				res = max(res, cmp(o, eq)(row, first))
 			}
-			return t
+			return res
 		}
 	}
-	// between returns the truth of BETWEEN lo AND hi, which is UNKNOWN
-	// when an operand is NULL, also when one comparison is FALSE.
-	between := func(lo, hi operand) func(row, first []Value) truth {
+	betweenEval := func(lo, hi operand) func(row, first []Value) truth {
 		return func(row, first []Value) truth {
 			if row[col].Null || lo.value(first).Null || hi.value(first).Null {
 				return isUnknown
@@ -632,113 +1095,141 @@ func (g *Gen) term(s *Statement, item int, sub, aliased bool) string {
 			return min(cmp(lo, func(c int) bool { return c >= 0 })(row, first), cmp(hi, func(c int) bool { return c <= 0 })(row, first))
 		}
 	}
+
+	node := &exprNode{kind: exprLeaf, col: col, narrow: true}
 	var sql string
-	compare := func(op string, holds func(int) bool) {
+	switch g.r.IntN(15) {
+	case 0, 1, 2, 3:
 		v := x()
 		if g.r.IntN(2) == 0 {
-			sql = c + " " + op + " " + v.sql
+			sql = c + " = " + v.sql
 		} else {
-			sql = v.sql + " " + flipped[op] + " " + c
+			sql = v.sql + " = " + c
 		}
-		tm.value = cmp(v, holds)
-	}
-	switch g.r.IntN(14) {
-	case 0, 1, 2:
-		compare("=", eq)
-	case 3, 4, 5:
-		list := make([]operand, 1+g.r.IntN(4))
+		node.leaf = leafEq
+		node.evalFn = cmp(v, eq)
+		node.posSpanFn = func(row, first []Value) bool { return cmp(v, eq)(row, first) == isTrue }
+		node.compAllFn = func(first []Value) bool { return !v.value(first).Null }
+
+	case 4, 5, 6:
+		list := make([]operand, 1+g.r.IntN(3))
 		texts := make([]string, len(list))
 		for i := range list {
 			list[i] = x()
 			texts[i] = list[i].sql
 		}
 		sql = c + " IN (" + strings.Join(texts, ", ") + ")"
-		tm.value = in(list)
-	case 6, 7, 8:
-		ops := []string{"<", "<=", ">", ">="}
-		op := ops[g.r.IntN(len(ops))]
-		compare(op, map[string]func(int) bool{
-			"<":  func(c int) bool { return c < 0 },
-			"<=": func(c int) bool { return c <= 0 },
-			">":  func(c int) bool { return c > 0 },
-			">=": func(c int) bool { return c >= 0 },
-		}[op])
-	case 9:
+		node.leaf = leafIn
+		node.evalFn = inEval(list)
+		node.posSpanFn = func(row, first []Value) bool {
+			if row[col].Null {
+				return false
+			}
+			for _, o := range list {
+				ov := o.value(first)
+				if !ov.Null && compare(row[col], ov) == 0 {
+					return true
+				}
+			}
+			return false
+		}
+		node.compAllFn = func(first []Value) bool {
+			for _, o := range list {
+				if o.value(first).Null {
+					return false
+				}
+			}
+			return true
+		}
+
+	case 7, 8, 9:
+		ops := []struct {
+			sym       string
+			lower     bool
+			inclusive bool
+			holds     func(int) bool
+		}{
+			{"<", false, false, func(c int) bool { return c < 0 }},
+			{"<=", false, true, func(c int) bool { return c <= 0 }},
+			{">", true, false, func(c int) bool { return c > 0 }},
+			{">=", true, true, func(c int) bool { return c >= 0 }},
+		}
+		chosen := ops[g.r.IntN(len(ops))]
+		v := x()
+		if g.r.IntN(2) == 0 {
+			sql = c + " " + chosen.sym + " " + v.sql
+		} else {
+			sql = v.sql + " " + flipped[chosen.sym] + " " + c
+		}
+		b := rangeBound{op: v, lower: chosen.lower, inclusive: chosen.inclusive}
+		node.leaf = leafRange
+		node.bounds = []rangeBound{b}
+		node.evalFn = cmp(v, chosen.holds)
+		node.posSpanFn = func(row, first []Value) bool { return cmp(v, chosen.holds)(row, first) == isTrue }
+		node.compAllFn = func(first []Value) bool { return !v.value(first).Null }
+
+	case 10:
 		lo, hi := x(), x()
 		sql = c + " BETWEEN " + lo.sql + " AND " + hi.sql
-		tm.value = between(lo, hi)
-	case 10:
-		// No column of a key is NULL, and x can be.
+		node.leaf = leafBetween
+		node.bounds = []rangeBound{
+			{op: lo, lower: true, inclusive: true},
+			{op: hi, lower: false, inclusive: true},
+		}
+		node.evalFn = betweenEval(lo, hi)
+		node.posSpanFn = func(row, first []Value) bool { return betweenEval(lo, hi)(row, first) == isTrue }
+		node.compAllFn = func(first []Value) bool { return !lo.value(first).Null || !hi.value(first).Null }
+
+	case 11:
 		sql = c + " IS NULL"
-		tm.value = func(row, _ []Value) truth {
+		node.leaf = leafIsNull
+		node.evalFn = func(row, _ []Value) truth {
 			if row[col].Null {
 				return isTrue
 			}
 			return isFalse
 		}
+		node.posSpanFn = func(row, _ []Value) bool { return row[col].Null }
+		node.compAllFn = func([]Value) bool { return true }
+
 	default:
-		// A form that narrows nothing. The operands are made in the order
-		// of the text, which numbers the parameters.
-		tm.narrow = false
-		switch g.r.IntN(6) {
+		node.narrow = false
+		node.leaf = leafOther
+		switch g.r.IntN(4) {
 		case 0:
 			v := x()
 			sql = c + " != " + v.sql
-			tm.value = cmp(v, func(c int) bool { return c != 0 })
+			node.evalFn = cmp(v, func(c int) bool { return c != 0 })
 		case 1:
 			v, w := x(), x()
 			sql = c + " NOT IN (" + v.sql + ", " + w.sql + ")"
-			f := in([]operand{v, w})
-			tm.value = func(row, first []Value) truth { return not(f(row, first)) }
+			f := inEval([]operand{v, w})
+			node.evalFn = func(row, first []Value) truth { return not(f(row, first)) }
 		case 2:
 			sql = c + " IS NOT NULL"
-			tm.value = func(row, _ []Value) truth {
+			node.evalFn = func(row, _ []Value) truth {
 				if row[col].Null {
 					return isFalse
 				}
 				return isTrue
 			}
-		case 3:
-			v := x()
-			vc := len(t.Key) + 1
-			sql = "NOT (" + c + " = " + v.sql + " AND " + name("v") + " >= 0)"
-			f := cmp(v, eq)
-			tm.value = func(row, first []Value) truth {
-				vCond := compared(row[vc], Value{Kind: Int64, Int: 0}, func(c int) bool { return c >= 0 })
-				return not(min(f(row, first), vCond))
-			}
-		case 4:
-			v := x()
-			vc := len(t.Key) + 1
-			sql = "(" + c + " = " + v.sql + " OR " + name("v") + " = 0)"
-			f := cmp(v, eq)
-			tm.value = func(row, first []Value) truth {
-				vCond := compared(row[vc], Value{Kind: Int64, Int: 0}, func(c int) bool { return c == 0 })
-				return max(f(row, first), vCond)
-			}
 		default:
 			v, w := x(), x()
 			sql = c + " NOT BETWEEN " + v.sql + " AND " + w.sql
-			f := between(v, w)
-			tm.value = func(row, first []Value) truth { return not(f(row, first)) }
+			f := betweenEval(v, w)
+			node.evalFn = func(row, first []Value) truth { return not(f(row, first)) }
 		}
 	}
-	s.terms = append(s.terms, tm)
-	return sql
+	return sql, node
 }
 
-// flipped holds the operator that compares b with a, for each operator that
-// compares a with b.
 var flipped = map[string]string{"=": "=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
 
-// operand returns a value of the kind kind for a condition on the table of
-// the item item of s: a literal, NULL, a parameter, which it adds to s, or
-// a column of the key or x of the first table when item is the second.
 func (g *Gen) operand(s *Statement, item int, kind Kind) operand {
 	if item == 1 {
 		first := s.Tables[0]
 		var cols []int
-		for i := range len(first.Key) + 1 {
+		for i := range len(first.Key) + ExtraCols {
 			if first.kind(i) == kind {
 				cols = append(cols, i)
 			}
@@ -752,8 +1243,6 @@ func (g *Gen) operand(s *Statement, item int, kind Kind) operand {
 	case n == 0:
 		return fixed("NULL", Value{Kind: kind, Null: true})
 	case n < 8:
-		// A parameter of a DECIMAL has the digits of the column, so that it
-		// takes the type of the column.
 		v := g.pick(domains[kind])
 		s.Params = append(s.Params, v)
 		return fixed("?", v)
@@ -765,10 +1254,8 @@ func (g *Gen) operand(s *Statement, item int, kind Kind) operand {
 	return fixed(v.SQL(), v)
 }
 
-// fixed returns the operand with the text sql and the value v.
 func fixed(sql string, v Value) operand {
 	return operand{sql: sql, value: func([]Value) Value { return v }}
 }
 
-// pick returns one of vs.
 func (g *Gen) pick(vs []Value) Value { return vs[g.r.IntN(len(vs))] }

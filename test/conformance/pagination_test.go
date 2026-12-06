@@ -726,3 +726,142 @@ func TestPaginationPageScopedOCCConflicts(t *testing.T) {
 			readMetadata("public.occ", "PRIMARY KEY", "", "", "occ"))
 	}))
 }
+
+// Key-order paginated multi-index bitmap reads enforce the 64 MiB per-page
+// scan cutoff, returning a short (or 0-row) page with next_page_token /
+// prev_page_token and resuming seamlessly in both forward and backward
+// directions across Query and ExecuteTx.
+func TestPaginationBitmapMultiIndexScanCutoff(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:    []entryPoint{entryGRPC},
+		configurations: []configuration{configInMemory, configSingleNode},
+		sends:          batchOnly("exercises 64 MiB per-page scan cutoff on large-payload multi-index bitmap pagination"),
+		large:          true,
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(
+				"CREATE TABLE bmcut (id INT64, a INT64, b INT64, ord INT64, keep BOOL, pad STRING, PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (ord))",
+			))
+			chunk18 := strings.Repeat("z", 18<<20)
+			for i := int64(1); i <= 5; i++ {
+				keep := i == 1 || i == 5
+				cl.batch(t, sqlStep(
+					"INSERT INTO bmcut (id, a, b, ord, keep, pad) VALUES (?, 1, 2, ?, ?, ?)",
+					int64Value(i), int64Value(i*10), boolValue(keep), stringValue(chunk18),
+				))
+			}
+			// Add a small distractor row outside WHERE a = 1 AND b = 2.
+			cl.batch(t, sqlStep("INSERT INTO bmcut (id, a, b, ord, keep, pad) VALUES (6, 9, 9, 5, TRUE, 'small')"))
+
+			const sql = "SELECT id FROM bmcut WHERE a = 1 AND b = 2 AND keep = TRUE ORDER BY ord ASC"
+			cl.checkBoth(t, "EXPLAIN "+sql, nil, explainColumns, []*osmiav1.Row{
+				keyRead("bmcut", "INDEX", "a", "a"),
+				keyRead("bmcut", "INDEX", "b", "b"),
+				keyRead("bmcut", "INDEX", "ord"),
+			}, true)
+
+			// 1. Short-page cutoff (rows 1..4 = 72 MiB > 64 MiB): page 1 returns
+			// [1] with non-empty next_page_token; resuming forward collects [1, 5];
+			// walking backward from the final prev_page_token collects [1, 5].
+			out1, p1 := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 10})
+			if out1.code != 0 {
+				t.Fatalf("short-page cutoff page 1 failed: %+v", out1)
+			}
+			if got := rowInt64s(p1.GetRows(), 0); !slices.Equal(got, []int64{1}) || p1.GetNextPageToken() == "" || p1.GetPrevPageToken() != "" {
+				t.Fatalf("short-page cutoff page 1: rows=%v next=%q prev=%q, want [1] with next!='' and prev==''",
+					got, p1.GetNextPageToken(), p1.GetPrevPageToken())
+			}
+			fwd := slices.Clone(rowInt64s(p1.GetRows(), 0))
+			var lastPrev string
+			var lastPage []int64
+			for tok, step := p1.GetNextPageToken(), 1; tok != ""; step++ {
+				outN, pN := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 10, PageToken: tok})
+				if outN.code != 0 {
+					t.Fatalf("forward continuation %d failed: %+v", step, outN)
+				}
+				ids := rowInt64s(pN.GetRows(), 0)
+				fwd = append(fwd, ids...)
+				lastPrev = pN.GetPrevPageToken()
+				lastPage = ids
+				tok = pN.GetNextPageToken()
+				if step > 10 {
+					t.Fatalf("forward continuation loop did not terminate")
+				}
+			}
+			if !slices.Equal(fwd, []int64{1, 5}) {
+				t.Errorf("forward walk across bitmap scan cutoff = %v, want [1 5]", fwd)
+			}
+			if lastPrev == "" {
+				t.Fatalf("final page returned empty prev_page_token")
+			}
+
+			// Walk backward across the same 64 MiB gap.
+			revPages := [][]int64{lastPage}
+			for tok, step := lastPrev, 0; tok != ""; step++ {
+				outB, pB := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 10, PageToken: tok})
+				if outB.code != 0 {
+					t.Fatalf("backward continuation %d failed: %+v", step, outB)
+				}
+				revPages = append(revPages, rowInt64s(pB.GetRows(), 0))
+				tok = pB.GetPrevPageToken()
+				if step > 10 {
+					t.Fatalf("backward continuation loop did not terminate")
+				}
+			}
+			var bwd []int64
+			for i := len(revPages) - 1; i >= 0; i-- {
+				bwd = append(bwd, revPages[i]...)
+			}
+			if !slices.Equal(bwd, []int64{1, 5}) {
+				t.Errorf("backward walk across bitmap scan cutoff = %v, want [1 5]", bwd)
+			}
+
+			// Also verify ExecuteTx short-page cutoff and resume.
+			txP1 := cl.batch(t, pageStep(sql, 10, ""))[0]
+			if got := rowInt64s(txP1.GetRows().GetRows(), 0); !slices.Equal(got, []int64{1}) || txP1.GetNextPageToken() == "" {
+				t.Fatalf("ExecuteTx short-page cutoff page 1: rows=%v next=%q, want [1] with non-empty next", got, txP1.GetNextPageToken())
+			}
+			var txAll []int64
+			txAll = append(txAll, rowInt64s(txP1.GetRows().GetRows(), 0)...)
+			for tok, step := txP1.GetNextPageToken(), 1; tok != ""; step++ {
+				txPN := cl.batch(t, pageStep(sql, 10, tok))[0]
+				txAll = append(txAll, rowInt64s(txPN.GetRows().GetRows(), 0)...)
+				tok = txPN.GetNextPageToken()
+				if step > 10 {
+					t.Fatalf("ExecuteTx continuation loop did not terminate")
+				}
+			}
+			if !slices.Equal(txAll, []int64{1, 5}) {
+				t.Errorf("ExecuteTx walk across bitmap scan cutoff = %v, want [1 5]", txAll)
+			}
+
+			// 2. 0-matching-row cutoff: set id=1 keep=FALSE so rows 1..4 all fail
+			// residual WHERE and push past 64 MiB with 0 emitted rows.
+			cl.batch(t, sqlStep("UPDATE bmcut SET keep = FALSE WHERE id = 1"))
+			outZ1, pZ1 := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 10})
+			if outZ1.code != 0 {
+				t.Fatalf("0-row bitmap cutoff page 1 failed: %+v", outZ1)
+			}
+			if len(pZ1.GetRows()) != 0 || pZ1.GetNextPageToken() == "" {
+				t.Fatalf("0-row bitmap cutoff page 1: rows=%d next=%q, want 0 rows and non-empty next_page_token", len(pZ1.GetRows()), pZ1.GetNextPageToken())
+			}
+			var zAll []int64
+			for tok, step := pZ1.GetNextPageToken(), 1; tok != ""; step++ {
+				outZN, pZN := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 10, PageToken: tok})
+				if outZN.code != 0 {
+					t.Fatalf("0-row bitmap cutoff continuation %d failed: %+v", step, outZN)
+				}
+				zAll = append(zAll, rowInt64s(pZN.GetRows(), 0)...)
+				tok = pZN.GetNextPageToken()
+				if step > 10 {
+					t.Fatalf("0-row bitmap cutoff continuation did not terminate")
+				}
+			}
+			if !slices.Equal(zAll, []int64{5}) {
+				t.Errorf("after 0-row bitmap cutoff continuation = %v, want [5]", zAll)
+			}
+		},
+	})
+}

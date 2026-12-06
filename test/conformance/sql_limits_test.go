@@ -1,13 +1,14 @@
 package conformance
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"fmt"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -228,4 +229,97 @@ func idsSize(ids ...int64) int {
 		n += access.ValuesSize([]types.Value{types.Int64Value(id)})
 	}
 	return n
+}
+
+// Multi-index bitmap combination charges its RoaringBitmap working memory
+// against the 64 MiB statement_memory limit. Holding near-64 MiB working
+// memory in an outer ORDER BY sort within the same statement succeeds when
+// the bitmap subquery matches no rows (0 bytes of bitmap containers), fails
+// with SIZE_LIMIT_EXCEEDED (limit=statement_memory) when the multi-index
+// bitmap combination allocates non-empty RoaringBitmaps, and succeeds once
+// enough working memory headroom is freed. Marker values in indexed columns
+// and parameters stay out of the error and logs (EL-1).
+func TestBitmapCombinationOverWorkingMemoryLimitFails(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: []configuration{configInMemory, configSingleNode},
+		sends:          eachSendMode,
+		large:          true,
+		run: func(t *testing.T, c combination) {
+			tbl := blobsTable(t)
+			first := blobBody(t, tbl, 1, "a", rowMaxBytes, false)
+			k1, v1, err := access.Table{Def: tbl}.EncodeRow([]types.Value{types.Int64Value(1), types.StringValue(first)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Leave 128 B below 64 MiB: enough for the outer sort and two tiny
+			// (INT64, BOOL) result rows in ExecuteTx, but smaller than the
+			// RoaringBitmaps built for 100 matching rows across two indexes.
+			tight := blobBody(t, tbl, 2, "b", statementMemoryMaxBytes-len(k1)-len(v1)-128, true)
+			roomy := blobBody(t, tbl, 2, "b", statementMemoryMaxBytes-len(k1)-len(v1)-8192, true)
+
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep(createBlobs),
+				sqlStep("CREATE TABLE bm (id INT64, a STRING, b STRING, PRIMARY KEY (id), INDEX (a), INDEX (b))"),
+			)
+			cl.batch(t,
+				sqlStep("INSERT INTO blobs (id, body) VALUES (1, ?)", stringValue(first)),
+				sqlStep("INSERT INTO blobs (id, body) VALUES (2, ?)", stringValue(tight)),
+			)
+			var vals strings.Builder
+			vals.WriteString("INSERT INTO bm (id, a, b) VALUES ")
+			// Interleave matching and non-matching rows so the RoaringBitmaps
+			// cannot collapse into a single run container (300 non-contiguous
+			// row IDs take >600 B per bitmap, >1200 B combined during AND).
+			for i := 1; i <= 600; i++ {
+				if i > 1 {
+					vals.WriteString(", ")
+				}
+				if i%2 == 0 {
+					fmt.Fprintf(&vals, "(%d, '%s', '%s')", i, markerSQLLiteral, markerParameter)
+				} else {
+					fmt.Fprintf(&vals, "(%d, 'other-a', 'other-b')", i)
+				}
+			}
+			cl.batch(t, sqlStep(vals.String()))
+
+			const (
+				emptySQL = "SELECT b.id, EXISTS (SELECT 1 FROM bm AS x WHERE x.a = ? AND x.b = ?) AS ok FROM blobs AS b ORDER BY b.body"
+				hitSQL   = "SELECT b.id, EXISTS (SELECT 1 FROM bm AS x WHERE x.a = ? AND x.b = ?) AS ok FROM blobs AS b ORDER BY b.body"
+			)
+			hitParams := []*osmiav1.Value{stringValue(markerSQLLiteral), stringValue(markerParameter)}
+			emptyParams := []*osmiav1.Value{stringValue("no-match-a"), stringValue("no-match-b")}
+
+			// Verify EXPLAIN plans the subquery as a multi-index bitmap combination on (a, b).
+			cl.checkBoth(t, "EXPLAIN "+hitSQL, hitParams, explainColumns, []*osmiav1.Row{
+				keyReadAs("x", "bm", "INDEX", "a", "a"),
+				keyReadAs("x", "bm", "INDEX", "b", "b"),
+				readAs("b", "blobs"),
+			}, true)
+
+			// 1. With 0 matching rows (empty bitmaps), tight headroom succeeds.
+			resCols := cols("id", "INT64", "ok", "BOOL")
+			cl.checkBoth(t, emptySQL, emptyParams, resCols, []*osmiav1.Row{
+				values(int64Value(1), boolValue(false)),
+				values(int64Value(2), boolValue(false)),
+			}, true)
+
+			// 2. With 100 matching rows across INDEX (a) AND INDEX (b), RoaringBitmap
+			// combination crosses 64 MiB and fails with SIZE_LIMIT_EXCEEDED(statement_memory).
+			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "statement_memory"}}
+			cl.fails(t, want, sqlStep(hitSQL, hitParams...))
+			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: hitSQL, Params: hitParams})
+			checkFailure(t, "Query of multi-index bitmap over statement_memory", got, want)
+
+			// 3. Freeing 8 KiB headroom lets the exact same multi-index bitmap query succeed.
+			cl.batch(t, sqlStep("UPDATE blobs SET body = ? WHERE id = 2", stringValue(roomy)))
+			cl.checkBoth(t, hitSQL, hitParams, resCols, []*osmiav1.Row{
+				values(int64Value(1), boolValue(true)),
+				values(int64Value(2), boolValue(true)),
+			}, true)
+		},
+	})
 }

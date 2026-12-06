@@ -76,8 +76,11 @@ func TestCreateTableInlineIndexesSurviveDMLAndRestart(t *testing.T) {
 			cl.checkBoth(t, "SELECT * FROM docs", nil, indexedDocsColumns, want, false)
 			for _, retired := range []string{
 				"CREATE INDEX by_s ON docs (s)",
+				"CREATE UNIQUE INDEX by_s ON docs (s)",
+				"CREATE INDEX IF NOT EXISTS by_s ON docs (s)",
 				"ALTER INDEX by_s RENAME TO by_s2",
 				"DROP INDEX by_s",
+				"DROP INDEX IF EXISTS by_s",
 			} {
 				if got := cl.executeTx(t, sqlBatch(retired)); got.code != connect.CodeInvalidArgument || got.reason != "SQL_SYNTAX" {
 					t.Errorf("retired %q = %v, want SQL_SYNTAX", retired, got)
@@ -108,7 +111,7 @@ func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE TABLE parent (id INT64, PRIMARY KEY (id))"))
 
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
-			const prefix = "CREATE TABLE every (id INT64, j JSON, st Struct(a INT64), m Map(STRING, INT64), sa Array(Struct(a INT64)), a1 Array(INT64), n Nullable(DECIMAL(12, 2)), p REF(parent), PRIMARY KEY (id), "
+			const prefix = "CREATE TABLE every (id INT64, j JSON, nj Nullable(JSON), st Struct(a INT64), m Map(STRING, INT64), sa Array(Struct(a INT64)), am Array(Map(STRING, INT64)), a1 Array(INT64), n Nullable(DECIMAL(12, 2)), p REF(parent), PRIMARY KEY (id), "
 			for _, suffix := range []string{
 				"CONSTRAINT c INDEX (n))",
 				"INDEX (n, id))",
@@ -124,9 +127,11 @@ func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 				want   failure
 			}{
 				{"INDEX (j))", invalid},
+				{"INDEX (nj))", invalid},
 				{"INDEX (st))", invalid},
 				{"INDEX (m))", invalid},
 				{"INDEX (sa))", invalid},
+				{"INDEX (am))", invalid},
 				{"INDEX (n), INDEX (n))", invalid},
 				{"INDEX (id))", invalid},
 				{"INDEX (p))", invalid},
@@ -137,8 +142,16 @@ func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM every"})
 			checkFailure(t, "Query of a table that failed DDL", got, missingTable("every"))
 			cl.execDDL(t, sqlStep(prefix+"INDEX (a1), INDEX (n))"))
-			// 2nd column of a composite PRIMARY KEY accepts inline INDEX (<column>).
-			cl.execDDL(t, sqlStep("CREATE TABLE comp (k1 INT64, k2 INT64, v INT64, PRIMARY KEY (k1, k2), INDEX (k2))"))
+			// 2nd and 3rd columns of a composite PRIMARY KEY accept inline INDEX (<column>).
+			cl.execDDL(t, sqlStep("CREATE TABLE comp (k1 INT64, k2 INT64, k3 STRING, v INT64, PRIMARY KEY (k1, k2, k3), INDEX (k2), INDEX (k3))"))
+			cl.batch(t, sqlStep("INSERT INTO comp (k1, k2, k3, v) VALUES (1, 20, 'a', 100), (2, 20, 'b', 200)"))
+			cl.checkBoth(t, "EXPLAIN SELECT v FROM comp WHERE k2 = 20 AND k3 = 'a'", nil, explainColumns, []*osmiav1.Row{
+				keyRead("comp", "INDEX", "k2", "k2"),
+				keyRead("comp", "INDEX", "k3", "k3"),
+			}, true)
+			cl.checkBoth(t, "SELECT v FROM comp WHERE k2 = 20 AND k3 = 'a'", nil, cols("v", "INT64"), []*osmiav1.Row{values(int64Value(100))}, true)
+			// Tenanted table also rejects inline INDEX on single-column PK.
+			cl.execDDLFails(t, invalid, sqlStep("CREATE TABLE ten_bad (t STRING, id INT64, PRIMARY KEY (id), INDEX (id)) TENANT BY t"))
 		},
 	})
 }
@@ -187,6 +200,44 @@ func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 	}
 	at := entryString(t, tbl, keyMaxBytes)
 	over := entryString(t, tbl, keyMaxBytes+1)
+	// Also compute the exact 4 KiB boundary for an Array(STRING) multi-valued
+	// index element key on table #3 (ID = PublicID + 3).
+	arrTbl := catalog.NewTable(catalog.PublicID + 3)
+	if _, err := arrTbl.AddColumn("id", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	arrStr, err := types.ArrayOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arrTbl.AddColumn("tags", arrStr); err != nil {
+		t.Fatal(err)
+	}
+	if err := arrTbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arrTbl.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	arrEntryString := func(size int) string {
+		for n := size; n > 0; n-- {
+			v := strings.Repeat("m", n)
+			be, err := access.Table{Def: arrTbl}.BitmapRowEntries([]types.Value{types.Int64Value(1), types.ArrayValue([]types.Value{types.StringValue(v)})}, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(be.ForwardKeys[0]) == size {
+				return v
+			}
+			if len(be.ForwardKeys[0]) < size {
+				break
+			}
+		}
+		t.Fatalf("no array element gives entry of table %d exactly %d bytes", arrTbl.ID, size)
+		return ""
+	}
+	arrAt := arrEntryString(keyMaxBytes)
+	arrOver := arrEntryString(keyMaxBytes + 1)
 	runScenario(t, scenario{
 		entryPoints:    entryPoints,
 		configurations: []configuration{configInMemory, configSingleNode},
@@ -197,6 +248,7 @@ func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE strs (id INT64, s STRING, PRIMARY KEY (id), INDEX (s))"),
 				sqlStep("CREATE TABLE late (id INT64, s STRING, PRIMARY KEY (id), INDEX (s))"),
+				sqlStep("CREATE TABLE arrs (id INT64, tags Array(STRING), PRIMARY KEY (id), INDEX (tags))"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO strs (id, s) VALUES (1, ?)", stringValue(at)))
 			cl.batch(t, sqlStep("INSERT INTO strs (id, s) VALUES (2, 'b')"), sqlStep("UPDATE strs SET s = ? WHERE id = 2", stringValue(at[1:]+"c")))
@@ -210,6 +262,11 @@ func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 			if r := cl.batch(t, sqlStep("SELECT id FROM late"))[0]; r.GetCount() != 0 {
 				t.Errorf("SELECT of late after failed INSERT has the count %d, want 0", r.GetCount())
 			}
+			// Array(STRING) multi-valued index key boundary: 4096 B accepted, 4097 B rejected.
+			cl.batch(t, sqlStep("INSERT INTO arrs (id, tags) VALUES (1, ARRAY[?])", stringValue(arrAt)))
+			cl.fails(t, invalid, sqlStep("INSERT INTO arrs (id, tags) VALUES (2, ARRAY[?])", stringValue(arrOver)))
+			cl.fails(t, invalid, sqlStep("UPDATE arrs SET tags = ARRAY[?] WHERE id = 1", stringValue(arrOver)))
+			cl.checkBoth(t, "SELECT id FROM arrs WHERE has(tags, ?)", []*osmiav1.Value{stringValue(arrAt)}, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(1))}, true)
 		},
 	})
 }
@@ -394,8 +451,10 @@ func TestTheWritesOfIndexesCountInTheLimitOfATransaction(t *testing.T) {
 	})
 }
 
-// A table has at most 64 indexes, unique constraints, and REF keys together:
-// 64 inline INDEX clauses succeed, and 65 fail with INVALID_VALUE.
+// A table has at most 64 indexes, unique constraints, and non-leading REF
+// automatic indexes together: 64 succeed and 65 fail with INVALID_VALUE across
+// pure INDEX clauses and mixed INDEX + UNIQUE + REF declarations. A leading
+// REF column in the PRIMARY KEY does not count toward the 64 limit.
 func TestATableHasAtMost64Indexes(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -405,23 +464,54 @@ func TestATableHasAtMost64Indexes(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			createMany := func(n int) string {
+			cl.execDDL(t, sqlStep("CREATE TABLE parent (id INT64, PRIMARY KEY (id))"))
+			invalidVal := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
+
+			createMixed := func(name string, nIdx, nUniq, nRef int, leadingRef bool) string {
 				var b strings.Builder
-				b.WriteString("CREATE TABLE many (id INT64")
-				for i := range n {
-					fmt.Fprintf(&b, ", c%d Nullable(INT64)", i)
+				fmt.Fprintf(&b, "CREATE TABLE %s (id INT64", name)
+				if leadingRef {
+					b.WriteString(", lead_p REF(parent)")
 				}
-				b.WriteString(", PRIMARY KEY (id)")
-				for i := range n {
-					fmt.Fprintf(&b, ", INDEX (c%d)", i)
+				for i := range nIdx {
+					fmt.Fprintf(&b, ", i%d Nullable(INT64)", i)
+				}
+				for i := range nUniq {
+					fmt.Fprintf(&b, ", u%d Nullable(INT64)", i)
+				}
+				for i := range nRef {
+					fmt.Fprintf(&b, ", r%d Nullable(REF(parent))", i)
+				}
+				if leadingRef {
+					b.WriteString(", PRIMARY KEY (lead_p, id)")
+				} else {
+					b.WriteString(", PRIMARY KEY (id)")
+				}
+				for i := range nIdx {
+					fmt.Fprintf(&b, ", INDEX (i%d)", i)
+				}
+				for i := range nUniq {
+					fmt.Fprintf(&b, ", UNIQUE (u%d)", i)
 				}
 				b.WriteString(")")
 				return b.String()
 			}
-			cl.execDDLFails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, sqlStep(createMany(65)))
-			cl.execDDL(t, sqlStep(createMany(64)))
-			cl.batch(t, sqlStep("INSERT INTO many (id, c0) VALUES (1, 2)"))
-			cl.checkBoth(t, "SELECT id, c0 FROM many", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "c0", Type: "Nullable(INT64)"}}, []*osmiav1.Row{values(int64Value(1), int64Value(2))}, false)
+
+			// Pure INDEX limit: 65 rejected, 64 accepted.
+			cl.execDDLFails(t, invalidVal, sqlStep(createMixed("many_idx", 65, 0, 0, false)))
+			cl.execDDL(t, sqlStep(createMixed("many_idx", 64, 0, 0, false)))
+			cl.batch(t, sqlStep("INSERT INTO many_idx (id, i0) VALUES (1, 2)"))
+			cl.checkBoth(t, "SELECT id, i0 FROM many_idx", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "i0", Type: "Nullable(INT64)"}}, []*osmiav1.Row{values(int64Value(1), int64Value(2))}, false)
+
+			// Combined INDEX + UNIQUE + non-leading REF limit: 65 fails regardless
+			// of which kind pushes over 64; 64 succeeds (even with an extra
+			// leading REF in the primary key).
+			cl.execDDLFails(t, invalidVal, sqlStep(createMixed("mixed_over_idx", 23, 21, 21, false)))
+			cl.execDDLFails(t, invalidVal, sqlStep(createMixed("mixed_over_uniq", 22, 22, 21, false)))
+			cl.execDDLFails(t, invalidVal, sqlStep(createMixed("mixed_over_ref", 22, 21, 22, false)))
+			cl.execDDL(t, sqlStep(createMixed("mixed_ok", 22, 21, 21, true)))
+			cl.batch(t, sqlStep("INSERT INTO parent (id) VALUES (1)"), sqlStep("INSERT INTO mixed_ok (lead_p, id, i0, u0, r0) VALUES (1, 10, 7, 8, 1)"))
+			cl.checkBoth(t, "SELECT id, i0 FROM mixed_ok WHERE i0 = 7 AND r0 = 1", nil, cols("id", "INT64", "i0", "Nullable(INT64)"), []*osmiav1.Row{values(int64Value(10), int64Value(7))}, true)
 		},
 	})
 }

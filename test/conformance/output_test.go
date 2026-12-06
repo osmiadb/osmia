@@ -373,6 +373,14 @@ func TestRunnerOutputCheckReportsViolations(t *testing.T) {
 		{"integer data value in a debug line", processViolations(defined, []outputLine{
 			line(`{"time":"2026-11-30T01:23:45Z","level":"debug","message":"value","value":` + strconv.FormatInt(markerInteger, 10) + `}`),
 		}, nil), "EL-1"},
+		{"inline INDEX validation error leaking a literal", errorViolations(
+			"the table public.docs already declares INDEX (s) for default "+markerSQLLiteral, nil), "EL-1"},
+		{"bitmap index key limit error leaking a parameter value", errorViolations(
+			"index entry key "+markerParameter+" exceeds the 4096-byte limit", map[string]string{"limit": "index_key"}), "EL-1"},
+		{"bitmap statement_memory error leaking a data value in metadata", errorViolations(
+			"working memory exceeded 67108864 bytes", map[string]string{"limit": "statement_memory", "detail": markerParameter}), "EL-1"},
+		{"page_token marker leaked in error message", errorViolations(
+			"invalid page_token "+markerPageToken, nil), "EL-1"},
 
 		{"error over the limit", errorViolations(strings.Repeat("x", errorMaxBytes+1), nil), "EL-2"},
 		{"error over the limit with metadata", errorViolations(strings.Repeat("x", errorMaxBytes-2),

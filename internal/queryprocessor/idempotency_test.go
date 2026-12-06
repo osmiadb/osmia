@@ -652,3 +652,63 @@ func TestAKeyedInteractiveTransactionCountsItsRecord(t *testing.T) {
 	}
 	wantRecords(t, metrics, 1, recordSize(key, []byte("r")))
 }
+
+// A removal is not a transaction or a query, so the views that it reads
+// are not live snapshots: the metric of the oldest snapshot stays 0 while
+// the removal reads.
+func TestARemovalHoldsNoLiveSnapshot(t *testing.T) {
+	e := newEnv(t, true)
+	c := &setClock{now: t0}
+	l := e.start(t, c)
+	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
+	c.set(t0.Add(time.Hour))
+	reads := &snapshotsAtReads{Storage: l.storage, l: l}
+	l.storage = reads
+	if err := l.removeExpired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readRecord(t, e, "k"); ok {
+		t.Fatal("the removal kept the expired record")
+	}
+	if reads.scans == 0 || reads.gets == 0 {
+		t.Fatalf("the removal scanned %d times and read %d keys, want both", reads.scans, reads.gets)
+	}
+	if reads.live != 0 {
+		t.Errorf("the removal read with %d live snapshots, want none", reads.live)
+	}
+}
+
+// snapshotsAtReads is the State Machine as the Query Processor l asks it,
+// which counts the reads of its views, and the live snapshots of l at each
+// read.
+type snapshotsAtReads struct {
+	Storage
+	l                 *Processor
+	scans, gets, live int
+}
+
+func (s *snapshotsAtReads) View() (View, error) {
+	v, err := s.Storage.View()
+	if err != nil {
+		return nil, err
+	}
+	return snapshotsAtReadsView{View: v, s: s}, nil
+}
+
+// snapshotsAtReadsView is a view of a snapshotsAtReads.
+type snapshotsAtReadsView struct {
+	View
+	s *snapshotsAtReads
+}
+
+func (v snapshotsAtReadsView) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	v.s.scans++
+	v.s.live += v.s.l.Snapshots().Len()
+	return v.View.Scan(lower, upper, fn)
+}
+
+func (v snapshotsAtReadsView) Get(key []byte) ([]byte, bool, error) {
+	v.s.gets++
+	v.s.live += v.s.l.Snapshots().Len()
+	return v.View.Get(key)
+}

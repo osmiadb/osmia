@@ -43,9 +43,9 @@ type Work interface {
 // JSON values of this size does.
 const smallStep = 1 << 10
 
-// step counts in env.Work a step whose time grows with n, the size of its
-// values, unless n is under smallStep.
-func (env *Env) step(n int) error {
+// Step counts in env.Work a step of an evaluation whose time grows with n,
+// the size of its values, unless n is under smallStep.
+func (env *Env) Step(n int) error {
 	if n < smallStep {
 		return nil
 	}

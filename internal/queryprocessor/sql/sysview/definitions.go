@@ -149,7 +149,7 @@ func (c *Context) columnarRows(t *catalog.Table, fn func(txn.ColumnarRow) error)
 	if c.ColumnarLookup != nil {
 		return c.ColumnarLookup(t, fn)
 	}
-	return c.Columnar.ScanColumnar(t, txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, fn)
+	return c.Columnar.ScanColumnar(t, txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, txn.EachColumnarRow(fn))
 }
 
 // columnValue returns the name of the column id of t as a STRING value.

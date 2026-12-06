@@ -89,6 +89,9 @@ type Expr struct {
 	// order of the evaluation reaches it, and never once for the whole
 	// statement.
 	Volatile bool
+	// Queries is true when the evaluation of the expression runs a
+	// subquery or follows a path: it reads rows through Env.Queries.
+	Queries bool
 	// Form is the form of the expression. Op is the operator of a
 	// comparison, and Args are the operands of a comparison and the terms of
 	// AND.
@@ -110,7 +113,50 @@ type Expr struct {
 	// there, or nil.
 	from *origin
 	eval evalFunc
+	// call is the call of a scalar function that the expression is, and
+	// negates the condition whose negation it is, or nil.
+	call    *callApply
+	negates *negation
 }
+
+// callApply is the call of a scalar function: its arguments, and the
+// function that gives its value from the values of the arguments.
+type callApply struct {
+	args  []*Expr
+	apply func(vs []types.Value, env *Env) (types.Value, error)
+}
+
+// negation is a condition of the form form with the operands args.
+type negation struct {
+	form Form
+	args []*Expr
+}
+
+// Call returns the arguments of x, a call of a scalar function, and the
+// function that gives the value of x from the values of its arguments, as
+// Eval gives it from a row. ok is false for another expression.
+func (x *Expr) Call() (args []*Expr, apply func(vs []types.Value, env *Env) (types.Value, error), ok bool) {
+	if x.call == nil {
+		return nil, nil, false
+	}
+	return x.call.args, x.call.apply, true
+}
+
+// Negates returns the form and the operands of the condition whose negation
+// x is: FormIsNull for IS NOT NULL, FormIn for NOT IN with a list of
+// values, and FormBetween for NOT BETWEEN. ok is false for another
+// expression.
+func (x *Expr) Negates() (form Form, args []*Expr, ok bool) {
+	if x.negates == nil {
+		return FormOther, nil, false
+	}
+	return x.negates.form, x.negates.args, true
+}
+
+// Comparison returns the comparison of the operator op, a comparison, in
+// the three-valued logic: a FormCompare expression with op gives its value
+// from the values of its operands with it.
+func Comparison(op syntax.BinaryOp) func(a, b types.Value) types.Truth { return comparisons[op] }
 
 // Type returns the static type of x, or the zero Type for NULL written alone.
 func (x *Expr) Type() types.Type { return x.typ }
@@ -156,7 +202,7 @@ func (x *Expr) Eval(row []types.Value, env *Env) (types.Value, error) { return x
 // in its rows gives it to the parts above it this way, so that they do not
 // evaluate x again.
 func (x *Expr) Stored(slot int) *Expr {
-	return &Expr{typ: x.typ, Slot: slot, Deps: x.Deps, name: x.name, eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil }}
+	return &Expr{typ: x.typ, Slot: slot, Deps: x.Deps, Queries: x.Queries, name: x.name, eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil }}
 }
 
 // newExpr returns the expression of the type typ that eval evaluates from
@@ -168,6 +214,7 @@ func newExpr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
 	for _, y := range xs {
 		x.Deps = x.Deps.and(y.Deps)
 		x.Volatile = x.Volatile || y.Volatile
+		x.Queries = x.Queries || y.Queries
 	}
 	return x
 }
@@ -395,7 +442,7 @@ func (b *binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 		if err != nil {
 			return types.Value{}, err
 		}
-		if err := env.step(a.Len() + b.Len()); err != nil {
+		if err := env.Step(a.Len() + b.Len()); err != nil {
 			return types.Value{}, err
 		}
 		return truthValue(test(a, b)), nil
@@ -588,7 +635,9 @@ func (b *binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 		}
 		return types.BoolValue(v.IsNull() != e.Not), nil
 	}, x)
-	if !e.Not {
+	if e.Not {
+		n.negates = &negation{form: FormIsNull, args: []*Expr{x}}
+	} else {
 		n.Form, n.Args = FormIsNull, []*Expr{x}
 	}
 	return n, nil

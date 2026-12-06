@@ -41,7 +41,7 @@ func jsonRule(op syntax.BinaryOp) (postfixRule, error) {
 			if v.IsNull() {
 				return types.Null(), nil
 			}
-			if err := env.step(v.Len()); err != nil {
+			if err := env.Step(v.Len()); err != nil {
 				return types.Value{}, err
 			}
 			found, ok := jsonvalue.Find(v.AsJSON(), path)
@@ -133,7 +133,7 @@ func reading(read func(found string, ok bool) types.Value) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		parse := pathOf(c, 1)
 		return c.expr(func(vs argValues, env *Env) (types.Value, error) {
-			if err := env.step(vs[0].Len() + vs[1].Len()); err != nil {
+			if err := env.Step(vs[0].Len() + vs[1].Len()); err != nil {
 				return types.Value{}, err
 			}
 			p, err := parse(vs[1])
@@ -190,7 +190,7 @@ func (scalars) JsonSet(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		parse, at, valueType := pathOf(c, 1), c.at, c.args[2].typ
 		return c.expr(func(vs argValues, env *Env) (types.Value, error) {
-			if err := env.step(vs[0].Len() + vs[1].Len() + vs[2].Len()); err != nil {
+			if err := env.Step(vs[0].Len() + vs[1].Len() + vs[2].Len()); err != nil {
 				return types.Value{}, err
 			}
 			p, err := parse(vs[1])
@@ -219,7 +219,7 @@ func (scalars) JsonRemove(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		parse, at := pathOf(c, 1), c.at
 		return c.expr(func(vs argValues, env *Env) (types.Value, error) {
-			if err := env.step(vs[0].Len() + vs[1].Len()); err != nil {
+			if err := env.Step(vs[0].Len() + vs[1].Len()); err != nil {
 				return types.Value{}, err
 			}
 			p, err := parse(vs[1])
@@ -253,13 +253,13 @@ func (bd *builder) value(v types.Value, t types.Type) error {
 	if err := checkComputed(access.BytesSize(len(bd.buf)), "the function "+bd.name, bd.at); err != nil {
 		return err
 	}
-	return bd.env.step(len(bd.buf) - n)
+	return bd.env.Step(len(bd.buf) - n)
 }
 
 // done returns the JSON of the text, in its text form. It fails when the
 // text nests objects and arrays deeper than the limit of JSON.
 func (bd *builder) done() (types.Value, error) {
-	if err := bd.env.step(len(bd.buf)); err != nil {
+	if err := bd.env.Step(len(bd.buf)); err != nil {
 		return types.Value{}, err
 	}
 	text, perr := jsonvalue.Parse(string(bd.buf))

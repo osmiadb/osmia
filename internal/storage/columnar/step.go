@@ -121,9 +121,10 @@ func (st *Step) Run() error {
 	}()
 	sn := &Snapshot{s: s, v: st.v}
 	all := &ScanOptions{}
+	keep := func(r *Row) bool { return !st.tombs.deletes(st.key.day, r) }
 	var h header
 	for i, p := range st.inputs {
-		src := &partSource{sn: sn, p: p, o: all}
+		src := newPartSource(sn, p, all, nil, nil, keep, nil)
 		srcs = append(srcs, src)
 		f, err := s.openFile(&src.p)
 		if err != nil {
@@ -131,6 +132,9 @@ func (st *Step) Run() error {
 		}
 		src.f = f
 		if src.m, err = s.metaOf(&src.p, f); err != nil {
+			return err
+		}
+		if err := src.opened(); err != nil {
 			return err
 		}
 		ph := src.m.h
@@ -148,8 +152,7 @@ func (st *Step) Run() error {
 		st.read += p.Size
 	}
 	sp := &splitter{st: st, h: h}
-	keep := func(r *Row) bool { return !st.tombs.deletes(st.key.day, r) }
-	err := mergeRows(srcs, false, keep, sp.add)
+	err := mergeRows(srcs, false, nil, sp.add)
 	if err == nil {
 		err = sp.end()
 	}

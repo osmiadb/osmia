@@ -618,10 +618,10 @@ func zoneOf(kind uint8, values [][]byte) (zone, maxShort bool, lo, hi []byte) {
 	return true, maxShort, bytes.Clone(lo), bytes.Clone(hi)
 }
 
-// decodeRowGroup decodes the chunks of the row group g of a file with the
-// header h. read gives the bytes of a chunk. want says which columns to
-// decode; the column of TIME INDEX is always decoded, for the times of the
-// rows.
+// decodeRowGroup decodes the keys of the rows of the row group g of a file
+// with the header h: the tenant IDs, the sequence numbers, the LSNs, and the
+// times, from the column of TIME INDEX, which it always decodes. It decodes
+// the columns want too. read gives the bytes of a chunk.
 func decodeRowGroup(h *header, g *rowGroup, want func(j int) bool, read func(chunkRef) ([]byte, error)) (*rowGroupData, error) {
 	d := &rowGroupData{n: g.rows, cols: make([][][]byte, len(h.cols))}
 	if h.hasTenant {
@@ -643,8 +643,21 @@ func decodeRowGroup(h *header, g *rowGroup, want func(j int) bool, read func(chu
 	if d.lsns, err = readIntChunk(g.lsns, g.rows, read); err != nil {
 		return nil, err
 	}
+	if err := decodeColumns(h, g, d, func(j int) bool { return want(j) || h.cols[j].ID == h.timeIndex }, read); err != nil {
+		return nil, err
+	}
+	if d.times == nil {
+		return nil, fmt.Errorf("the row group has no column of TIME INDEX")
+	}
+	return d, nil
+}
+
+// decodeColumns decodes the columns want of the row group g of a file with
+// the header h into d, which decodeRowGroup gave, and skips a column that d
+// holds already. read gives the bytes of a chunk.
+func decodeColumns(h *header, g *rowGroup, d *rowGroupData, want func(j int) bool, read func(chunkRef) ([]byte, error)) error {
 	for j, col := range h.cols {
-		if !want(j) && col.ID != h.timeIndex {
+		if !want(j) || d.cols[j] != nil {
 			continue
 		}
 		c := &g.cols[j]
@@ -655,10 +668,10 @@ func decodeRowGroup(h *header, g *rowGroup, want func(j int) bool, read func(chu
 		if c.nonNull < g.rows {
 			raw, err := read(c.validity)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if present, err = readBits(raw, g.rows); err != nil {
-				return nil, err
+				return err
 			}
 			count := 0
 			for _, p := range present {
@@ -667,17 +680,17 @@ func decodeRowGroup(h *header, g *rowGroup, want func(j int) bool, read func(chu
 				}
 			}
 			if count != c.nonNull {
-				return nil, fmt.Errorf("the validity bitmap of a column has %d values, and the directory gives %d", count, c.nonNull)
+				return fmt.Errorf("the validity bitmap of a column has %d values, and the directory gives %d", count, c.nonNull)
 			}
 		}
 		var values [][]byte
 		if c.nonNull > 0 {
 			raw, err := read(c.values)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if values, err = readValues(col.Kind, raw, c.nonNull); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		out := make([][]byte, g.rows)
@@ -691,7 +704,7 @@ func decodeRowGroup(h *header, g *rowGroup, want func(j int) bool, read func(chu
 		d.cols[j] = out
 		if col.ID == h.timeIndex {
 			if c.nonNull != g.rows {
-				return nil, fmt.Errorf("the column of TIME INDEX has a NULL")
+				return fmt.Errorf("the column of TIME INDEX has a NULL")
 			}
 			d.times = make([]int64, g.rows)
 			for i, p := range out {
@@ -699,7 +712,7 @@ func decodeRowGroup(h *header, g *rowGroup, want func(j int) bool, read func(chu
 			}
 		}
 	}
-	return d, nil
+	return nil
 }
 
 // readIntChunk reads the n integers of the chunk ref.

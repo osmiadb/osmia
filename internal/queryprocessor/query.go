@@ -400,36 +400,38 @@ func (c *queryCursor) Close() error {
 	return err
 }
 
-// ScanColumnar calls fn with each row of the Append-Only table def in the
-// range of o, as the transaction reads them, in chunks, as Scan does: it
-// reads the rows of a chunk under the lock of the view, and calls fn after
+// ScanColumnar calls fn with the rows of the Append-Only table def in the
+// range of o, as the transaction reads them, in the batches of the
+// snapshot: it reads a batch under the lock of the view, and calls fn after
 // it has left the view. The scan of the Columnar Store waits between two
-// chunks, and goes on only while the view is open: a scan that finds the
+// batches, and goes on only while the view is open: a scan that finds the
 // view closed stops, and reads no other row.
-func (q *queryRead) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarRow) error) error {
+func (q *queryRead) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarBatch) error) error {
 	read := func(f func(txn.ColumnarSnapshot) error) error {
 		return q.read(func(v View) error { return f(v) })
 	}
 	return scanColumnarChunks(read, def, o, fn)
 }
 
-// scanColumnarChunks calls fn with each row of the Append-Only table def in
-// the range of o that the snapshot of read gives, in chunks of at most
-// queryChunkKeys rows and about queryChunkBytes bytes. read calls its
-// function with the snapshot while the snapshot is open, under the lock
-// that keeps it open, or fails with the error of a closed snapshot. The
-// scan of the snapshot runs as a pull iterator, so it reads rows only
-// inside read, and holds no lock while fn runs.
-func scanColumnarChunks(read func(func(txn.ColumnarSnapshot) error) error, def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarRow) error) error {
+// scanColumnarChunks calls fn with the batches of the rows of the
+// Append-Only table def in the range of o that the snapshot of read gives.
+// read calls its function with the snapshot while the snapshot is open,
+// under the lock that keeps it open, or fails with the error of a closed
+// snapshot. The scan of the snapshot runs as a pull iterator, so it reads
+// one batch inside each read, and holds no lock while fn runs: a receiver
+// that stops after a batch leaves the rest of the snapshot unread. Select
+// of o runs inside read.
+func scanColumnarChunks(read func(func(txn.ColumnarSnapshot) error) error, def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarBatch) error) error {
 	one, oneTenant := o.Tenant.Get()
 	if !def.HasTenant() {
 		one, oneTenant = "", false
 	}
+	r := txn.ColumnarRead{Table: uint64(def.ID), Tenant: one, OneTenant: oneTenant, TimeMin: o.TimeMin, TimeMax: o.TimeMax, Reverse: o.Reverse, After: o.After, AfterTime: o.AfterTime, AfterSeq: o.AfterSeq, Columns: o.Columns, Equal: o.Equal, Filter: o.Filter, Select: o.Select}
 	var snap txn.ColumnarSnapshot
 	var scanErr error
-	next, stop := iter.Pull(func(yield func(txn.ColumnarRow) bool) {
-		scanErr = snap.ScanColumnar(uint64(def.ID), one, oneTenant, o.TimeMin, o.TimeMax, o.Equal, func(t string, time int64, _ uint64, value []byte) error {
-			if !yield(txn.ColumnarRow{Tenant: t, Time: time, Value: value}) {
+	next, stop := iter.Pull(func(yield func(txn.ColumnarBatch) bool) {
+		scanErr = snap.ScanColumnar(r, func(b txn.ColumnarBatch) error {
+			if !yield(b) {
 				return errChunkFull
 			}
 			return nil
@@ -437,32 +439,25 @@ func scanColumnarChunks(read func(func(txn.ColumnarSnapshot) error) error, def *
 	})
 	defer stop()
 	for {
-		var chunk []txn.ColumnarRow
+		var b txn.ColumnarBatch
 		done := false
 		err := read(func(s txn.ColumnarSnapshot) error {
 			snap = s
-			bytes := 0
-			for len(chunk) < queryChunkKeys && bytes < queryChunkBytes {
-				r, ok := next()
-				if !ok {
-					done = true
-					return scanErr
-				}
-				chunk = append(chunk, r)
-				bytes += len(r.Value) + len(r.Tenant)
+			var ok bool
+			if b, ok = next(); !ok {
+				done = true
+				return scanErr
 			}
 			return nil
 		})
 		if err != nil {
 			return err
 		}
-		for _, r := range chunk {
-			if err := fn(r); err != nil {
-				return err
-			}
-		}
 		if done {
 			return nil
+		}
+		if err := fn(b); err != nil {
+			return err
 		}
 	}
 }

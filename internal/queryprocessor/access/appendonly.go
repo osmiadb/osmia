@@ -38,7 +38,7 @@ import (
 // method.
 type ColumnarTxn interface {
 	Append(def *catalog.Table, rows []txn.Appended) error
-	ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarRow) error) error
+	ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarBatch) error) error
 	TruncateColumnar(def *catalog.Table, ten tenant.ID) error
 	PurgeColumnar(ten tenant.ID) error
 }
@@ -184,6 +184,25 @@ func (a *Appender) Append(tx Txn, r AppendRow) error {
 type TimeScan struct {
 	Lo, Hi int64
 	Equal  map[uint32][][]byte
+	// Reverse reads the rows in the reverse order of txn.ColumnarRead.
+	Reverse bool
+	// After gives only the rows after the place of the time AfterTime and
+	// the sequence number AfterSeq in the order of the scan, as
+	// txn.ColumnarRead says.
+	After     bool
+	AfterTime int64
+	AfterSeq  uint64
+	// Columns holds the positions of the columns that the rows hold, or is
+	// nil for every column. A row holds NULL in another column.
+	Columns []int
+	// Select, when it is not nil, narrows the selection of a ColBatch whose
+	// vectors hold the columns at the positions Filter, before the scan
+	// decodes the other columns of its rows. It gets each ColBatch with
+	// every row selected. It runs inside the scan of the snapshot, so it
+	// must not read through the transaction. The rows of the scan hold the
+	// columns of Filter too.
+	Filter []int
+	Select func(b *ColBatch) error
 }
 
 // FullTimeScan is the TimeScan of every row.
@@ -208,107 +227,29 @@ func EqualPayloads(c catalog.Column, values []types.Value) [][]byte {
 var errTimeScanStop = errors.New("the caller of the scan of an Append-Only table stopped it")
 
 // ScanTime reads the rows of the Append-Only table t in the range s through
-// tx, and calls fn with each row and the bytes of its canonical value. fn
-// returns false to stop the scan. In a table with a tenant column, the
-// statement reads the rows of the tenant of t, or of every tenant for the
-// zero ID. Before it reads, ScanTime adds to the reads of tx the range of
-// the conflicts of the rows of the range, with the source src.
+// tx, as ScanTimeBatches does, and calls fn with each row that a batch
+// selects and its bytes. The values of a row hold one value for each column
+// of t, and the row holds its sequence number. fn returns false to stop the
+// scan. Before it reads, ScanTime adds to the reads of tx the range of the
+// conflicts of the rows of the range, with the source src.
 func ScanTime(tx ReverseTxn, t Table, s TimeScan, src txn.Source, fn func(row Row, size int) (bool, error)) error {
 	if s.Lo > s.Hi {
 		return nil
 	}
-	def := t.Def
-	lower, upper, err := txn.ColumnarRange(def, t.Tenant, s.Lo, s.Hi)
-	if err != nil {
+	if err := RecordTimeRead(tx, t, s.Lo, s.Hi, src); err != nil {
 		return err
 	}
-	if err := tx.RecordReadRange(src, lower, upper); err != nil {
-		return err
-	}
-	d := newAppendDecoder(def)
-	o := txn.ColumnarScan{TimeMin: s.Lo, TimeMax: s.Hi, Equal: s.Equal}
-	if def.HasTenant() {
-		o.Tenant = t.Tenant
-	}
-	err = tx.ScanColumnar(def, o, func(r txn.ColumnarRow) error {
-		values, err := d.decode(r.Value)
-		if err != nil {
-			return err
+	width := len(t.Def.Columns)
+	return ScanTimeBatches(tx, t, s, func(b *ColBatch) (bool, error) {
+		for _, i := range b.Sel {
+			row := Row{Values: b.Row(int(i), width), seq: b.Seqs[i]}
+			more, err := fn(row, b.Bytes[i])
+			if err != nil || !more {
+				return false, err
+			}
 		}
-		more, err := fn(Row{Values: values}, len(r.Value))
-		if err == nil && !more {
-			return errTimeScanStop
-		}
-		return err
+		return true, nil
 	})
-	if errors.Is(err, errTimeScanStop) {
-		return nil
-	}
-	return err
-}
-
-// appendDecoder decodes the canonical values of the rows of an Append-Only
-// table.
-type appendDecoder struct {
-	def  *catalog.Table
-	byID []columnAt
-}
-
-// newAppendDecoder returns the decoder of the rows of the Append-Only table
-// def.
-func newAppendDecoder(def *catalog.Table) *appendDecoder {
-	return &appendDecoder{def: def, byID: newRowDecoder(def).byID}
-}
-
-// decode returns the values of the row whose canonical value is value, one
-// for each column of the table, in the order of its columns. It skips the
-// field of a column that the table does not have, and fails when a column
-// that does not allow NULL has no field.
-func (d *appendDecoder) decode(value []byte) ([]types.Value, error) {
-	t := d.def
-	row := make([]types.Value, len(t.Columns))
-	seen := make([]bool, len(t.Columns))
-	next := 0
-	var last uint64
-	for rest := value; len(rest) > 0; {
-		id, n := uvarint(rest)
-		switch {
-		case n == 0:
-			return nil, fmt.Errorf("decode a row of the Append-Only table %d: a column ID is not a varint in its shortest form", t.ID)
-		case id <= last:
-			return nil, fmt.Errorf("decode a row of the Append-Only table %d: the column ID %d follows the column ID %d", t.ID, id, last)
-		}
-		last = id
-		rest = rest[n:]
-		header, n := uvarint(rest)
-		if n == 0 || header == 0 || header-1 > uint64(len(rest)-n) {
-			return nil, fmt.Errorf("decode a row of the Append-Only table %d: the field of the column ID %d has no valid header", t.ID, id)
-		}
-		payload := rest[n : n+int(header-1)]
-		rest = rest[n+int(header-1):]
-		for next < len(d.byID) && uint64(d.byID[next].id) < id {
-			next++
-		}
-		if next == len(d.byID) || uint64(d.byID[next].id) != id {
-			continue
-		}
-		pos := d.byID[next].pos
-		v, err := decodeField(t.Columns[pos], false, payload)
-		if err != nil {
-			return nil, fmt.Errorf("decode a row of the Append-Only table %d: the column %q: %w", t.ID, t.Columns[pos].Name, err)
-		}
-		row[pos], seen[pos] = v, true
-	}
-	for pos, c := range t.Columns {
-		if seen[pos] {
-			continue
-		}
-		if !c.Type.Nullable() {
-			return nil, fmt.Errorf("decode a row of the Append-Only table %d: the row has no value of the column %q, which does not allow NULL", t.ID, c.Name)
-		}
-		row[pos] = types.Null()
-	}
-	return row, nil
 }
 
 // TimeIndexName returns the name of the read of the Append-Only table def
@@ -357,7 +298,7 @@ func AppendOnlySize(scan func(fn func(txn.ColumnarRow) error) error, acct *accou
 // first error of fn, and returns it.
 func AppendOnlyTenantSizes(tx ColumnarTxn, acct *account.Statement, t *catalog.Table, id tenant.ID, fn func(id string, s Size) error) error {
 	sizes := map[string]*Size{}
-	err := tx.ScanColumnar(t, txn.ColumnarScan{Tenant: id, TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, func(r txn.ColumnarRow) error {
+	err := tx.ScanColumnar(t, txn.ColumnarScan{Tenant: id, TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, txn.EachColumnarRow(func(r txn.ColumnarRow) error {
 		s, ok := sizes[r.Tenant]
 		if !ok {
 			if err := acct.Hold(len(r.Tenant) + 16); err != nil {
@@ -369,7 +310,7 @@ func AppendOnlyTenantSizes(tx ColumnarTxn, acct *account.Statement, t *catalog.T
 		s.Rows++
 		s.Bytes += uint64(len(r.Value))
 		return acct.Pass(len(r.Value))
-	})
+	}))
 	if err != nil {
 		return err
 	}

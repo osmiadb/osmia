@@ -445,3 +445,49 @@ func TestTheStepOfAClauseThatThisServerDoesNotRunFails(t *testing.T) {
 		}
 	}
 }
+
+// A statement counts the columns of each table that it reads: the columns
+// that its expressions read, in each clause, also from a subquery, every
+// column for '*', and none for count(*) alone.
+func TestAStatementCountsTheColumnsThatItReads(t *testing.T) {
+	tbl := catalog.NewTable(7)
+	for _, name := range []string{"a", "b", "c", "d"} {
+		if _, err := tbl.AddColumn(name, types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	cat := oneTable{t: tbl, reads: new(int)}
+	for _, c := range []struct {
+		sql         string
+		outer, temp []int
+	}{
+		{"SELECT b FROM t", []int{1}, nil},
+		{"SELECT * FROM t", []int{0, 1, 2, 3}, nil},
+		{"SELECT a FROM t WHERE b = 1 ORDER BY c", []int{0, 1, 2}, nil},
+		{"SELECT count(*) AS n FROM t", []int{}, nil},
+		{"SELECT max(c) AS m FROM t GROUP BY b HAVING min(d) > 0", []int{1, 2, 3}, nil},
+		{"SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.b = t.c)", []int{0, 2}, []int{1}},
+	} {
+		p, perr := syntax.Parse(c.sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		st, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{})
+		if err != nil {
+			t.Fatalf("bind %q: %v", c.sql, err)
+		}
+		sel := st.(*Select)
+		if got := sel.From[0].Source.(*Table).Reads.Positions(); !slices.Equal(got, c.outer) {
+			t.Errorf("%s: the statement reads the columns %v of t, want %v", c.sql, got, c.outer)
+		}
+		if c.temp != nil {
+			inner := sel.Subqueries[0].Query.From[0].Source.(*Table)
+			if got := inner.Reads.Positions(); !slices.Equal(got, c.temp) {
+				t.Errorf("%s: the subquery reads the columns %v of u, want %v", c.sql, got, c.temp)
+			}
+		}
+	}
+}

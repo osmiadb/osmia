@@ -35,7 +35,13 @@
 // The rows of the Append-Only tables are in the Columnar Store. A
 // transaction reads the rows of its snapshot with its own appends and
 // deletions over them, and its commit request carries those as Columnar
-// mutations (columnar.go).
+// mutations (columnar.go). A scan gives the rows in the order of their time
+// index values and sequence numbers. The rows that the transaction appended
+// have no sequence number before the commit: a scan places them after every
+// row of the snapshot with the same time index value, in the order of
+// their appends, and numbers them after the highest sequence number of
+// their table and tenant at the snapshot. Those numbers are the place of a
+// row in the scans of the transaction alone, and never reach the commit.
 //
 // A transaction keeps its operations on the Streams, such as the events of
 // EMIT, until its commit, and the request of the commit builds them with its

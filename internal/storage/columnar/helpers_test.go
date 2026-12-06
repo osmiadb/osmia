@@ -34,6 +34,20 @@ func (k *memKV) Scan(lower, upper []byte, fn func(key, value []byte) error) erro
 	return nil
 }
 
+func (k *memKV) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	keys := slices.Sorted(maps.Keys(k.m))
+	for i := len(keys) - 1; i >= 0; i-- {
+		key := keys[i]
+		if key < string(lower) || (upper != nil && key >= string(upper)) {
+			continue
+		}
+		if err := fn([]byte(key), k.m[key]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (k *memKV) Set(key, value []byte) { k.m[string(key)] = bytes.Clone(value) }
 func (k *memKV) Delete(key []byte)     { delete(k.m, string(key)) }
 

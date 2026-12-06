@@ -40,7 +40,7 @@ type pageTestTxn struct {
 }
 
 func (tx *pageTestTxn) Append(*catalog.Table, []txn.Appended) error { return nil }
-func (tx *pageTestTxn) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarRow) error) error {
+func (tx *pageTestTxn) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarBatch) error) error {
 	return nil
 }
 func (tx *pageTestTxn) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }

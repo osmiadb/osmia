@@ -612,21 +612,23 @@ func (r JobsRow[V]) Values() []V {
 //
 //exhaustruct:enforce
 type QueriesRow[V any] struct {
-	Id              V // id UUID
-	Kind            V // kind STRING
-	Tenant          V // tenant Nullable(STRING)
-	Tag             V // tag Nullable(STRING)
-	RoleNames       V // role_names Array(STRING)
-	TokenName       V // token_name Nullable(STRING)
-	TokenIssuerName V // token_issuer_name Nullable(STRING)
-	Subject         V // subject Nullable(STRING)
-	StartedAt       V // started_at TIMESTAMP
-	Sql             V // sql STRING
+	Id                 V // id UUID
+	Kind               V // kind STRING
+	Tenant             V // tenant Nullable(STRING)
+	Tag                V // tag Nullable(STRING)
+	RoleNames          V // role_names Array(STRING)
+	TokenName          V // token_name Nullable(STRING)
+	TokenIssuerName    V // token_issuer_name Nullable(STRING)
+	Subject            V // subject Nullable(STRING)
+	StartedAt          V // started_at TIMESTAMP
+	State              V // state STRING
+	Statement          V // statement Nullable(STRING)
+	StatementTruncated V // statement_truncated BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r QueriesRow[V]) Values() []V {
-	return []V{r.Id, r.Kind, r.Tenant, r.Tag, r.RoleNames, r.TokenName, r.TokenIssuerName, r.Subject, r.StartedAt, r.Sql}
+	return []V{r.Id, r.Kind, r.Tenant, r.Tag, r.RoleNames, r.TokenName, r.TokenIssuerName, r.Subject, r.StartedAt, r.State, r.Statement, r.StatementTruncated}
 }
 
 // StatementStatsRow is a row of system.statement_stats, with one field for each column. The linter
@@ -943,7 +945,9 @@ var viewTable = [...]viewEntry{
 		{name: "token_issuer_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the issuer of the JWT (the `name` of `system.token_issuers`). `NULL` when it is not a JWT"},
 		{name: "subject", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `sub` of the JWT. `NULL` when it is not a JWT"},
 		{name: "started_at", typeName: "TIMESTAMP", typ: sqltypes.Timestamp, description: "The time at which it started"},
-		{name: "sql", typeName: "STRING", typ: sqltypes.String, description: "The SQL statement that runs (the first statement for a batch)"},
+		{name: "state", typeName: "STRING", typ: sqltypes.String, description: "`'RUNNING'` (running on the server) or `'IDLE'` (waiting for the next request from the client in an interactive transaction)"},
+		{name: "statement", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The normalized SQL statement that runs now. When no SQL statement runs now, the last normalized SQL statement that ran in the transaction. `NULL` when no SQL statement has run"},
+		{name: "statement_truncated", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `statement` was truncated. `FALSE` when `statement` is `NULL`"},
 	}},
 	{name: "statement_stats", access: AccessOperator, columns: []Column{
 		{name: "period_start", typeName: "TIMESTAMP", typ: sqltypes.Timestamp, description: "The start of the period"},

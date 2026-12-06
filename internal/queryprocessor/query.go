@@ -66,11 +66,6 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.ID, sql string, par
 			defer p.end(kindQuery)
 			return p.querySingleTenantPage(ctx, req, parsed, params, tn, page, out)
 		}
-		if page.Size > 0 {
-			if sp, ok := p.router.Global().(ShardProcessor); ok && sp.Processor() != p {
-				return sp.Processor().queryLocalPage(ctx, req, parsed, params, page, shardmap.GlobalID, out)
-			}
-		}
 		if err := p.begin(kindQuery); err != nil {
 			return exec.PageTokens{}, err
 		}

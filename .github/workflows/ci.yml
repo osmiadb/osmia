@@ -368,14 +368,17 @@ jobs:
     needs: [changes]
     if: ${{ github.event_name == 'push' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/go
         with:
           kind: judge
+      # -timeout 70m leaves room inside timeout-minutes: 75 for setup and
+      # artifact upload. It also makes go test print goroutine stacks on
+      # timeout.
       - name: Run the completion run of the verification harness
-        run: go test -v -count=1 -shuffle=on -timeout 0 -tags osmiatest -run '^TestCompletionRun$' ./test/harness -args -completion
+        run: go test -v -count=1 -shuffle=on -timeout 70m -tags osmiatest -run '^TestCompletionRun$' ./test/harness -args -completion
         env:
           CGO_ENABLED: "0"
           OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness

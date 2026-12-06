@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 // ErrDataCorrupted is in the chain of an error of the State Machine that
@@ -39,15 +40,25 @@ var ErrDataCorrupted = diskerr.ErrDataCorrupted
 // The durable state of the Table / State layer names everything that a
 // start needs: the applied record names the LSN and the leader time of the
 // last entry in it, and the catalog version of the state, and the keys of the
-// kind stream_end hold the end of each stream at that entry. The Stream layer holds the events up to those ends,
-// and can hold more after a crash. No other file names a point of the state.
+// kind stream_end hold the end and the deleted positions of each stream at
+// that entry. The Stream layer holds the events up to those ends, and can
+// hold more after a crash. No other file names a point of the state.
+//
+// The value of a key of the kind stream_end is the end as 8 bytes, big
+// endian, and then, when the stream has deleted positions, the canonical
+// encoding of the set of them (stream.Positions). A StreamDelete that drops
+// the stream deletes the key. The set is runs of deleted positions, so its
+// size grows with the runs, and not with the positions: the positions of the
+// retired segments, and the positions below the first segment with an event
+// that is not deleted, are each one run.
 
 // root is the point at which the durable state of the two layers starts.
 type root struct {
 	// record names the last entry in the state.
 	record
-	// ends holds the end of each stream that has an event.
-	ends map[uint64]uint64
+	// streams holds the end and the deleted positions of each stream that
+	// has a position.
+	streams map[uint64]stream.StreamRoot
 }
 
 // record is what an applied record names: the last entry in a state of the
@@ -72,13 +83,13 @@ func readRoot(tables kv.Store) (root, error) {
 	if r.record, err = decodeRecord(data); err != nil {
 		return root{}, err
 	}
-	r.ends = map[uint64]uint64{}
+	r.streams = map[uint64]stream.StreamRoot{}
 	err = tables.Scan(keys.StreamEnd.Tag(), keys.StreamEnd.End(), func(key, value []byte) error {
-		id, end, err := decodeStreamEnd(key, value)
+		id, sr, err := decodeStreamEnd(key, value)
 		if err != nil {
 			return err
 		}
-		r.ends[id] = end
+		r.streams[id] = sr
 		return nil
 	})
 	if err != nil {
@@ -123,21 +134,45 @@ func streamEndKey(id logentry.StreamID) []byte {
 }
 
 // streamEndValue returns the value of the key of the end of a stream: the
-// end as 8 bytes, big endian.
-func streamEndValue(end uint64) []byte { return binary.BigEndian.AppendUint64(nil, end) }
+// end as 8 bytes, big endian, and then the encoding of the deleted
+// positions, which is empty when none is deleted.
+func streamEndValue(r stream.StreamRoot) []byte {
+	return r.Deleted.AppendEncoding(binary.BigEndian.AppendUint64(nil, r.End))
+}
 
-// decodeStreamEnd returns the stream and the end that a key of the end of a
-// stream and its value hold. It fails, with ErrDataCorrupted in the chain,
-// when they are not valid.
-func decodeStreamEnd(key, value []byte) (uint64, uint64, error) {
+// decodeStreamEnd returns the stream, and its end and deleted positions,
+// that a key of the end of a stream and its value hold. It fails, with
+// ErrDataCorrupted in the chain, when they are not valid: the value is
+// shorter than 8 bytes, its positions are not a canonical encoding, or a
+// deleted position is at the end or after it.
+func decodeStreamEnd(key, value []byte) (uint64, stream.StreamRoot, error) {
 	id, err := keyspace.DecodeStreamEndKey(key)
 	if err != nil {
-		return 0, 0, diskerr.Corrupted(fmt.Errorf("the key %x of the end of a stream is not valid: %w", key, err))
+		return 0, stream.StreamRoot{}, diskerr.Corrupted(fmt.Errorf("the key %x of the end of a stream is not valid: %w", key, err))
 	}
-	if len(value) != 8 {
-		return 0, 0, diskerr.Corrupted(fmt.Errorf("the end of stream %d has %d bytes, and an end has 8", id, len(value)))
+	r, err := decodeStreamEndValue(value)
+	if err != nil {
+		return 0, stream.StreamRoot{}, diskerr.Corrupted(fmt.Errorf("the end of stream %d: %w", id, err))
 	}
-	return id, binary.BigEndian.Uint64(value), nil
+	return id, r, nil
+}
+
+// decodeStreamEndValue returns the end and the deleted positions that the
+// value of a key of the end of a stream holds.
+func decodeStreamEndValue(value []byte) (stream.StreamRoot, error) {
+	if len(value) < 8 {
+		return stream.StreamRoot{}, fmt.Errorf("the value has %d bytes, and an end has 8", len(value))
+	}
+	r := stream.StreamRoot{End: binary.BigEndian.Uint64(value)}
+	deleted, err := stream.DecodePositions(value[8:])
+	if err != nil {
+		return stream.StreamRoot{}, err
+	}
+	if deleted.Max() > r.End {
+		return stream.StreamRoot{}, fmt.Errorf("a deleted position is at the end %d or after it", r.End)
+	}
+	r.Deleted = deleted
+	return r, nil
 }
 
 // The keys of the kind stream_end belong to the State Machine. A mutation

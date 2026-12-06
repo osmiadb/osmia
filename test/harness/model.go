@@ -19,9 +19,16 @@ import (
 type Model struct {
 	// Tables maps each key of the Table / State layer to its value.
 	Tables map[string]string `json:"tables"`
-	// Streams holds the events of each stream that has at least one event,
-	// in the order of their positions.
-	Streams map[logentry.StreamID][]string `json:"streams"`
+	// Streams holds the events of each stream that has at least one
+	// position, that no StreamDelete deleted, in the order of their
+	// positions. A stream whose events are all deleted has an empty list.
+	Streams map[logentry.StreamID][]StreamEvent `json:"streams"`
+}
+
+// StreamEvent is an event of a stream of the Stream layer at its position.
+type StreamEvent struct {
+	Pos  uint64 `json:"pos"`
+	Data string `json:"data"`
 }
 
 // StreamEndKey returns the key of the kind stream_end of the stream id: its
@@ -31,13 +38,20 @@ func StreamEndKey(id logentry.StreamID) string {
 }
 
 // StreamEndValue returns the value of a key of the kind stream_end for the
-// end n of a stream: n as 8 bytes, big endian.
+// end n of a stream with no deleted position: n as 8 bytes, big endian.
 func StreamEndValue(n int) string { return string(bin.BigEndian.AppendUint64(nil, uint64(n))) }
 
+// streamEndValue returns the value of a key of the kind stream_end for the
+// end n of a stream with the deleted positions: n as 8 bytes, big endian,
+// and then the encoding of the positions.
+func streamEndValue(n uint64, deleted stream.Positions) string {
+	return string(deleted.AppendEncoding(bin.BigEndian.AppendUint64(nil, n)))
+}
+
 // ReadLayers reads every key and value of tables and every event of
-// streams.
+// streams that is not deleted.
 func ReadLayers(tables kv.Store, streams *stream.Store) (Model, error) {
-	m := Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]string{}}
+	m := Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]StreamEvent{}}
 	if err := tables.Scan(nil, nil, func(key, value []byte) error {
 		m.Tables[string(key)] = string(value)
 		return nil
@@ -45,9 +59,9 @@ func ReadLayers(tables kv.Store, streams *stream.Store) (Model, error) {
 		return Model{}, fmt.Errorf("read the table / state layer: %w", err)
 	}
 	for _, id := range streams.Streams() {
-		var events []string
-		if err := streams.Scan(id, func(event []byte) error {
-			events = append(events, string(event))
+		events := []StreamEvent{}
+		if err := streams.Scan(id, func(pos uint64, event []byte) error {
+			events = append(events, StreamEvent{Pos: pos, Data: string(event)})
 			return nil
 		}); err != nil {
 			return Model{}, fmt.Errorf("read stream %d of the stream layer: %w", id, err)
@@ -57,17 +71,28 @@ func ReadLayers(tables kv.Store, streams *stream.Store) (Model, error) {
 	return m, nil
 }
 
+// modelStream is a stream as ModelOf builds it: the events at all of its
+// positions, and the positions that are deleted.
+type modelStream struct {
+	events  []string
+	deleted stream.Positions
+}
+
 // ModelOf applies the committed entries up to lsn to an empty Model, in the
 // commit order, without a State Machine. A TablePut sets the value of its
 // key, a TableDelete removes its key, a TableDeleteRange removes each key
-// from its Lower up to its Upper, and a StreamAppend adds its events to the
-// end of its stream. An entry that appends events to a stream also sets the
-// key of the kind stream_end of the stream to its end, after its other
-// mutations. ModelOf fails when the commits do not reach lsn,
-// when a commit is not an entry, and when a StreamAppend does not start at
-// the end of its stream.
+// from its Lower up to its Upper, a StreamAppend adds its events to the end
+// of its stream, and a StreamDelete deletes positions of its stream, or
+// drops the stream. An entry that appends to or deletes from a stream also
+// sets the key of the kind stream_end of the stream to its end and its
+// deleted positions, after its other mutations, or deletes the key of a
+// stream that it drops. ModelOf fails when the commits do not reach lsn,
+// when a commit is not an entry, when a StreamAppend does not start at the
+// end of its stream, and when a StreamDelete deletes a position at the end
+// of its stream or after it.
 func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
-	m := Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]string{}}
+	tables := map[string]string{}
+	streams := map[logentry.StreamID]*modelStream{}
 	var last logentry.LSN
 	for _, c := range commits {
 		if c.LSN > lsn {
@@ -77,40 +102,72 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 		if err != nil {
 			return Model{}, err
 		}
-		ends := map[logentry.StreamID]bool{}
+		changed := map[logentry.StreamID]bool{}
 		for i, eff := range e.Mutations {
 			switch eff := eff.(type) {
 			case logentry.TablePut:
-				m.Tables[string(eff.Key)] = string(eff.Value)
+				tables[string(eff.Key)] = string(eff.Value)
 			case logentry.TableDelete:
-				delete(m.Tables, string(eff.Key))
+				delete(tables, string(eff.Key))
 			case logentry.TableDeleteRange:
-				for k := range m.Tables {
+				for k := range tables {
 					if k >= string(eff.Lower) && k < string(eff.Upper) {
-						delete(m.Tables, k)
+						delete(tables, k)
 					}
 				}
 			case logentry.StreamAppend:
-				if n := uint64(len(m.Streams[eff.Stream])); eff.Position != n {
+				s := streams[eff.Stream]
+				if s == nil {
+					s = &modelStream{}
+				}
+				if n := uint64(len(s.events)); eff.Position != n {
 					return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d appends to stream %d at position %d, and the stream has %d events", i, len(e.Mutations), c.LSN, eff.Stream, eff.Position, n)
 				}
+				if len(eff.Events) == 0 {
+					continue
+				}
 				for _, ev := range eff.Events {
-					m.Streams[eff.Stream] = append(m.Streams[eff.Stream], string(ev))
+					s.events = append(s.events, string(ev))
 				}
-				if len(eff.Events) > 0 {
-					ends[eff.Stream] = true
+				streams[eff.Stream] = s
+				changed[eff.Stream] = true
+			case logentry.StreamDelete:
+				s := streams[eff.Stream]
+				for _, r := range eff.Ranges {
+					if s == nil || r.End > uint64(len(s.events)) {
+						return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d deletes the positions of stream %d up to %d, after the end of the stream", i, len(e.Mutations), c.LSN, eff.Stream, r.End)
+					}
+					s.deleted.Add(r.Start, r.End)
 				}
+				if eff.Drop {
+					delete(streams, eff.Stream)
+				}
+				changed[eff.Stream] = true
 			default:
 				return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d has the type %T, which the model cannot apply", i, len(e.Mutations), c.LSN, eff)
 			}
 		}
-		for id := range ends {
-			m.Tables[StreamEndKey(id)] = StreamEndValue(len(m.Streams[id]))
+		for id := range changed {
+			if s, ok := streams[id]; ok {
+				tables[StreamEndKey(id)] = streamEndValue(uint64(len(s.events)), s.deleted)
+			} else {
+				delete(tables, StreamEndKey(id))
+			}
 		}
 		last = c.LSN
 	}
 	if last != lsn {
 		return Model{}, fmt.Errorf("the committed entries reach LSN %d, and the state is at LSN %d", last, lsn)
+	}
+	m := Model{Tables: tables, Streams: map[logentry.StreamID][]StreamEvent{}}
+	for id, s := range streams {
+		events := []StreamEvent{}
+		for pos, ev := range s.events {
+			if !s.deleted.Contains(uint64(pos)) {
+				events = append(events, StreamEvent{Pos: uint64(pos), Data: ev})
+			}
+		}
+		m.Streams[id] = events
 	}
 	return m, nil
 }
@@ -166,14 +223,19 @@ func CheckModel(commits []Commit, state State, layers Model) []Violation {
 	for _, id := range ids {
 		w, g := want.Streams[id], layers.Streams[id]
 		if len(g) != len(w) {
-			add("stream %d of the stream layer has %d events, and the committed entries up to LSN %d append %d events to it", id, len(g), state.LSN, len(w))
+			add("stream %d of the stream layer has %d events, and the committed entries up to LSN %d leave %d events in it", id, len(g), state.LSN, len(w))
 			continue
 		}
 		for i := range w {
-			if g[i] != w[i] {
-				add("the event at position %d of stream %d of the stream layer is not the event that the committed entries up to LSN %d append there", i, id, state.LSN)
-				break
+			switch {
+			case g[i].Pos != w[i].Pos:
+				add("stream %d of the stream layer has an event at position %d, and the committed entries up to LSN %d leave an event at position %d in its place", id, g[i].Pos, state.LSN, w[i].Pos)
+			case g[i].Data != w[i].Data:
+				add("the event at position %d of stream %d of the stream layer is not the event that the committed entries up to LSN %d append there", w[i].Pos, id, state.LSN)
+			default:
+				continue
 			}
+			break
 		}
 	}
 	return vs
@@ -215,8 +277,8 @@ func unhexTables(hexed map[string]string) (map[string]string, error) {
 
 // jsonModel is a Model as JSON holds it: its tables in hexadecimal.
 type jsonModel struct {
-	Tables  map[string]string              `json:"tables"`
-	Streams map[logentry.StreamID][]string `json:"streams"`
+	Tables  map[string]string                   `json:"tables"`
+	Streams map[logentry.StreamID][]StreamEvent `json:"streams"`
 }
 
 // MarshalJSON writes m with the keys and the values of its tables in

@@ -2,11 +2,21 @@ package harness_test
 
 import (
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/test/harness"
 )
+
+// events returns the events at the positions from first.
+func events(first uint64, evs ...string) []harness.StreamEvent {
+	out := []harness.StreamEvent{}
+	for i, ev := range evs {
+		out = append(out, harness.StreamEvent{Pos: first + uint64(i), Data: ev})
+	}
+	return out
+}
 
 // goodModel returns the content of the layers of goodRecord, written by
 // hand: the keys, the end of each stream, and the events.
@@ -17,7 +27,7 @@ func goodModel() harness.Model {
 			harness.StreamEndKey(1): harness.StreamEndValue(3),
 			harness.StreamEndKey(2): harness.StreamEndValue(1),
 		},
-		Streams: map[logentry.StreamID][]string{1: {"a.e0", "a.e1", "c.e0"}, 2: {"e.e0"}},
+		Streams: map[logentry.StreamID][]harness.StreamEvent{1: events(0, "a.e0", "a.e1", "c.e0"), 2: events(0, "e.e0")},
 	}
 }
 
@@ -66,7 +76,7 @@ func TestModelOfAppliesARangeDelete(t *testing.T) {
 
 func TestCheckModelReportsAKeyThatARangeDeleteLeaves(t *testing.T) {
 	r := rangeRecord(t)
-	m := harness.Model{Tables: map[string]string{"k1": "a", "k2": "a", "k3": "b", "k5": "a"}, Streams: map[logentry.StreamID][]string{}}
+	m := harness.Model{Tables: map[string]string{"k1": "a", "k2": "a", "k3": "b", "k5": "a"}, Streams: map[logentry.StreamID][]harness.StreamEvent{}}
 	wantViolations(t, harness.CheckModel(r.commits, r.state(t), m), `a value at key "k2"`, "TX-2")
 }
 
@@ -87,8 +97,9 @@ func TestCheckModelReportsLayersThatDoNotHoldTheCommittedEntries(t *testing.T) {
 		{"a lost key", func(m *harness.Model) { delete(m.Tables, "k1") }, `no value at key "k1"`},
 		{"a deleted key that is still there", func(m *harness.Model) { m.Tables["k2"] = "b" }, `a value at key "k2"`},
 		{"a lost event", func(m *harness.Model) { m.Streams[1] = m.Streams[1][:2] }, "stream 1 of the stream layer has 2 events"},
-		{"another event", func(m *harness.Model) { m.Streams[2] = []string{"x"} }, "the event at position 0 of stream 2"},
-		{"a stream of no committed entry", func(m *harness.Model) { m.Streams[3] = []string{"x"} }, "stream 3 of the stream layer has 1 events"},
+		{"another event", func(m *harness.Model) { m.Streams[2] = events(0, "x") }, "the event at position 0 of stream 2"},
+		{"an event at another position", func(m *harness.Model) { m.Streams[2] = events(1, "e.e0") }, "stream 2 of the stream layer has an event at position 1"},
+		{"a stream of no committed entry", func(m *harness.Model) { m.Streams[3] = events(0, "x") }, "stream 3 of the stream layer has 1 events"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := goodRecord(t)
@@ -113,6 +124,13 @@ func TestCheckModelReportsCommitsThatBuildNoModel(t *testing.T) {
 			cs[1].Data = []byte{0xff, 0xff, 0xff}
 			return cs
 		}, "build no model"},
+		{"a deletion after the end of its stream", func(t *testing.T) []harness.Commit {
+			return []harness.Commit{
+				{LSN: 1, Data: encode(t, entryA)},
+				{LSN: 2, Data: encode(t, logentry.Entry{LeaderTime: at(1), Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 1, End: 3}}}}})},
+				{LSN: 3, Data: encode(t, entryE)},
+			}
+		}, "deletes the positions of stream 1 up to 3, after the end of the stream"},
 		{"an append that does not start at the end of its stream", func(t *testing.T) []harness.Commit {
 			return []harness.Commit{
 				{LSN: 1, Data: encode(t, entryA)},
@@ -126,4 +144,52 @@ func TestCheckModelReportsCommitsThatBuildNoModel(t *testing.T) {
 			wantViolations(t, harness.CheckModel(tc.commits(t), r.state(t), goodModel()), tc.contains, "TX-2")
 		})
 	}
+}
+
+// deleteRecord returns a record whose entries append to two streams, delete
+// events of one of them, and drop the other.
+func deleteRecord(t *testing.T) *record {
+	t.Helper()
+	r := newRecord(t)
+	r.commit(t, logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{emit(1, 0, "a", "b", "c", "d"), emit(2, 0, "x")}})
+	r.commit(t, logentry.Entry{LeaderTime: at(1), Mutations: []logentry.Mutation{
+		logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}, {Start: 2, End: 3}}},
+		logentry.StreamDelete{Stream: 2, Drop: true},
+		emit(1, 4, "e"),
+	}})
+	return r
+}
+
+// TestModelOfDeletesEventsAndDropsStreams builds the model of entries that
+// delete events and drop a stream. It has the events that are not deleted,
+// at their positions, the end and the deleted positions of the stream, and
+// nothing of the dropped stream, as the layers of a State Machine have.
+func TestModelOfDeletesEventsAndDropsStreams(t *testing.T) {
+	r := deleteRecord(t)
+	got, err := harness.ModelOf(r.commits, 2)
+	if err != nil {
+		t.Fatalf("ModelOf: %v", err)
+	}
+	want := []harness.StreamEvent{{Pos: 1, Data: "b"}, {Pos: 3, Data: "d"}, {Pos: 4, Data: "e"}}
+	if !slices.Equal(got.Streams[1], want) || len(got.Streams) != 1 {
+		t.Errorf("ModelOf has the streams %v, want only stream 1 with %v", got.Streams, want)
+	}
+	if _, ok := got.Tables[harness.StreamEndKey(2)]; ok {
+		t.Error("ModelOf has the end of the dropped stream 2")
+	}
+	if vs := harness.CheckModel(r.commits, r.state(t), got); len(vs) > 0 {
+		t.Errorf("the model of the commits is not the model of the layers: %v", vs)
+	}
+	tables, streams := r.m.Layers()
+	layers, err := harness.ReadLayers(tables, streams)
+	if err != nil {
+		t.Fatalf("ReadLayers: %v", err)
+	}
+	if vs := harness.CheckModel(r.commits, r.state(t), layers); len(vs) > 0 {
+		t.Errorf("CheckModel found violations in the layers of the committed entries: %v", vs)
+	}
+	m := layers
+	m.Streams = maps.Clone(layers.Streams)
+	m.Streams[1] = append([]harness.StreamEvent{{Pos: 0, Data: "a"}}, layers.Streams[1]...)
+	wantViolations(t, harness.CheckModel(r.commits, r.state(t), m), "stream 1 of the stream layer has 4 events", "TX-2")
 }

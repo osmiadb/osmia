@@ -314,8 +314,13 @@ func checkStreamOps(req commitrequest.Request, readPoint commitrequest.ReadChunk
 			stream, tenant = op.Stream, tenantOf(op.HasTenant, op.Tenant)
 		case commitrequest.StreamPurgeTenant:
 			stream, tenant = op.Stream, keyspace.ForTenant(op.Tenant)
+		case commitrequest.StreamExpire:
+			stream, tenant = op.Stream, keyspace.NoTenant()
+			if op.MaxAgeMicros <= 0 {
+				return fmt.Errorf("stream operation %d of %d expires the events of stream %d with a max_age that is not more than 0", i, len(req.StreamOps), stream)
+			}
 		default:
-			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, and StreamPurgeTenant", i, len(req.StreamOps), op)
+			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, and StreamExpire", i, len(req.StreamOps), op)
 		}
 		if stream == 0 {
 			return fmt.Errorf("stream operation %d of %d names the stream 0, which is no stream", i, len(req.StreamOps))
@@ -366,6 +371,9 @@ func initialWants(req commitrequest.Request) *streamLoads {
 			if key, err := keyspace.StreamTenantStatsKey(uint64(op.Stream), keyspace.ForTenant(op.Tenant)); err == nil {
 				l.wantPoint(key)
 			}
+		case commitrequest.StreamExpire:
+			l.wantPoint(keyspace.StreamShardStatsKey(uint64(op.Stream)))
+			l.wantWindow(keyspace.StreamShardAgeSpan(uint64(op.Stream)), streamWindow)
 		}
 	}
 	return l
@@ -866,9 +874,9 @@ func (r *streamRun) putAge(s *runStream, t *runTenant) {
 }
 
 // expire deletes the events of s that have been visible for maxAge or
-// longer, from the oldest. It returns false when the run does not have what
-// it needs.
-func (r *streamRun) expire(s *runStream, maxAge int64) bool {
+// longer, from the oldest, at most limit of them, or all of them when limit
+// is negative. It returns false when the run does not have what it needs.
+func (r *streamRun) expire(s *runStream, maxAge int64, limit int) bool {
 	if !r.shardStats(s) {
 		return false
 	}
@@ -876,7 +884,7 @@ func (r *streamRun) expire(s *runStream, maxAge int64) bool {
 		return true
 	}
 	cutoff := r.now - maxAge
-	for {
+	for removed := 0; removed != limit; removed++ {
 		t, visibleAt, found, ok := r.oldestTenant(s)
 		if !ok {
 			return false
@@ -884,12 +892,11 @@ func (r *streamRun) expire(s *runStream, maxAge int64) bool {
 		if !found || visibleAt > cutoff {
 			return true
 		}
-		for t.has && t.stats.OldestVisibleAt <= cutoff {
-			if !r.removeOldest(s, t) {
-				return false
-			}
+		if !r.removeOldest(s, t) {
+			return false
 		}
 	}
+	return true
 }
 
 // fits reports whether size more bytes fit with used bytes in limit.
@@ -1043,7 +1050,7 @@ func (c *streamCache) prepare(req commitrequest.Request, loads *streamLoads, now
 			continue
 		}
 		s.expiryDone = true
-		if e.Limits.HasMaxAge && !r.expire(s, e.Limits.MaxAgeMicros) {
+		if e.Limits.HasMaxAge && !r.expire(s, e.Limits.MaxAgeMicros, -1) {
 			return r.result()
 		}
 	}
@@ -1057,6 +1064,8 @@ func (c *streamCache) prepare(req commitrequest.Request, loads *streamLoads, now
 			r.truncate(op.Stream, tenantOf(op.HasTenant, op.Tenant))
 		case commitrequest.StreamPurgeTenant:
 			r.truncate(op.Stream, keyspace.ForTenant(op.Tenant))
+		case commitrequest.StreamExpire:
+			r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents)
 		}
 		if r.missing || r.err != nil {
 			return r.result()
@@ -1114,6 +1123,22 @@ func (r *streamRun) mutations() []logentry.Mutation {
 		}
 	}
 	return out
+}
+
+// expiryOnly reports whether req does nothing but StreamExpire: its entry is
+// empty when no event is expired, and then it makes no entry.
+func expiryOnly(req commitrequest.Request) bool {
+	if len(req.StreamOps) == 0 || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.BitmapEdits) > 0 ||
+		len(req.ColumnarDeletes) > 0 || len(req.ExpireColumnarParts) > 0 || len(req.ColumnarAppends) > 0 ||
+		req.Finalize != nil || req.ChangesCatalog {
+		return false
+	}
+	for _, op := range req.StreamOps {
+		if _, ok := op.(commitrequest.StreamExpire); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // positionRanges returns the positions as ranges in increasing order that do

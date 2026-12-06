@@ -22,6 +22,35 @@
 // checkpoints every shard whose AppliedLSN() advanced past its saved LSN and
 // reports each shard's checkpointed LSN to its ShardLog so CommitLog reclaims
 // old segments and resets pending WAL bytes to 0.
+//
+// # Streams over time
+//
+// Each Data Shard leader deletes the events of each Stream with a max_age
+// that have been visible for max_age or longer, with StreamExpire requests
+// to its Adjudicator, each of which deletes at most
+// commitrequest.MaxExpiredEvents events, until a request finds no expired
+// event and writes no entry. So a pass over the shards writes nothing when no
+// event expired.
+//
+// The same pass retires the positions of the Stream layer that TRUNCATE
+// STREAM and PURGE TENANT left: those delete only the keys of the events,
+// because the positions of one tenant are scattered. Every event becomes
+// visible at its commit, so the oldest event of the tenants of a Stream, the
+// first key of its index of the oldest events, is the event with the lowest
+// position that the keys hold. Every position below it is dead, and the pass
+// deletes the ones that are not deleted yet with a StreamDelete, at most
+// maxRetiredRanges ranges in one entry. Then the deleted positions below the
+// oldest event are one run, and the segments wholly below it retire.
+//
+// The pass runs on a timer every transitionInterval, at once when
+// AdvanceTransitions asks for it, and when a snapshot of a Data Shard is
+// taken after the time at which the next event of the shard expires. The
+// last wakes the pass and does not wait for it: a snapshot can be taken while
+// a run alone holds the Adjudicator, which the pass needs.
+//
+// The drop of a Stream on Meta reaches each Data Shard through the
+// CatalogSyncer, which adds the deletion of the keys of the events and of
+// the counts of the Stream, and its drop from the Stream layer.
 package node
 
 import (
@@ -118,6 +147,13 @@ type shardUnit struct {
 	node     *Node
 	adj      *adjudicator.Adjudicator
 	proc     *queryprocessor.Processor
+	// nextExpiry is the time, in microseconds since the Unix epoch, at
+	// which the next event of a Stream with a max_age on the shard expires,
+	// as the last pass of the transitions saw it, or noExpiry.
+	nextExpiry atomic.Int64
+	// leadEnds holds the end of each stream of the Stream layer when the
+	// node began to lead.
+	leadEnds map[uint64]uint64
 }
 
 func (sh *shardUnit) catalogVersion() logentry.LSN {
@@ -153,6 +189,14 @@ type Node struct {
 	stopRemoval context.CancelFunc
 	removed     chan struct{}
 	o           Options
+
+	// streamDefs keeps the Streams of the catalog for the passes of the
+	// transitions, which transitionMu makes run one at a time.
+	streamDefs      streamCatalog
+	transitionMu    sync.Mutex
+	transitionWake  chan struct{}
+	stopTransitions context.CancelFunc
+	transitioned    chan struct{}
 
 	dueSet chan struct{}
 	timed  chan struct{}
@@ -326,9 +370,12 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		o:          o,
 		dueSet:     make(chan struct{}, 1),
 		timed:      make(chan struct{}),
+
+		transitionWake: make(chan struct{}, 1),
 	}
 	for _, sh := range shards {
 		sh.node = n
+		sh.nextExpiry.Store(noExpiry)
 	}
 	n.router = newNodeRouter(n)
 	n.syncer = newCatalogSyncer(n, n.meta.catalogVersion())
@@ -442,6 +489,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		}
 	}
 	sharedClock := adjudicator.NewLeaderClock(n.o.Clock, maxLeaderTime)
+	n.recordLeadEnds()
 
 	// Start Data Shard Adjudicators first so CatalogSyncer can replicate
 	// Meta's catalog (including initial bootstrap) to Data Shards.
@@ -467,6 +515,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			ObjectIDs:      highest,
 			Metrics:        adjM,
 			ReadChunk:      queryprocessor.ReadChunk(state),
+			ReadRange:      readRange(views),
 		})
 	}
 
@@ -492,6 +541,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		ObjectIDs:      metaHighest,
 		Metrics:        metaAdjM,
 		ReadChunk:      queryprocessor.ReadChunk(metaState),
+		ReadRange:      readRange(metaViews),
 	})
 	n.meta.adj = rawMetaAdj
 	n.metaAdj = &metaAdjudicator{
@@ -538,7 +588,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			qpM = sm
 		}
 		proc, err := queryprocessor.Start(ctx, queryprocessor.Config{
-			Storage:       stateViews{sh.machine.Views()},
+			Storage:       expiringViews{stateViews: stateViews{sh.machine.Views()}, n: n, sh: sh},
 			Journal:       sh.log,
 			Adjudicator:   adjudicatorOf{sh.adj},
 			Clock:         n.o.Clock,
@@ -559,9 +609,11 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	if n.o.Metrics != nil {
 		n.o.Metrics.ObserveSnapshots(n.oldestSnapshotAge)
 		n.o.Metrics.ObserveCatalog(metaProc.CatalogVersions, metaProc.CatalogBytes)
+		n.o.Metrics.ObserveStreams(n.streamMetrics)
 	}
 	n.leader = metaProc
 	n.removeExpiredRecords(metaProc)
+	n.startTransitions()
 	return metaProc, nil
 }
 
@@ -673,7 +725,8 @@ func (a adjudicatorOf) Alone(ctx context.Context) (queryprocessor.Alone, error) 
 	return r, nil
 }
 
-// Close stops expired record removal, drains all shard processors, optionally
+// Close stops expired record removal and the transitions of the Streams,
+// drains all shard processors, optionally
 // syncs pending catalog changes and checkpoints all dirty shards, stops shard
 // Run loops, and closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
@@ -681,6 +734,8 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	if n.leader != nil {
 		n.stopRemoval()
 		<-n.removed
+		n.stopTransitions()
+		<-n.transitioned
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr)
 		}
@@ -760,7 +815,9 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	if sh.id == shardmap.MetaID {
 		e, err := logentry.DecodeEntry(lsn, data)
 		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
-			n.syncer.RecordDelta(lsn, e.Mutations)
+			if err := n.syncer.RecordDelta(lsn, e.Mutations); err != nil {
+				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, err)
+			}
 		}
 	}
 	pendingBefore := n.pending()

@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
@@ -18,11 +19,12 @@ import (
 // event has 14 bytes.
 var small = stream.Options{SegmentSize: 40}
 
-// open opens a Store in the directory "streams" on fsys. It closes the Store
-// at the end of the test, unless the test closed it.
-func open(t *testing.T, fsys vfs.FS, opts stream.Options) *stream.Store {
+// open opens a Store in the directory "streams" on fsys, with the roots of
+// the streams. It closes the Store at the end of the test, unless the test
+// closed it.
+func open(t *testing.T, fsys vfs.FS, opts stream.Options, roots map[uint64]stream.StreamRoot) *stream.Store {
 	t.Helper()
-	s, err := stream.Open(fsys, "streams", opts)
+	s, err := stream.Open(fsys, "streams", roots, opts)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -34,12 +36,36 @@ func open(t *testing.T, fsys vfs.FS, opts stream.Options) *stream.Store {
 	return s
 }
 
-// closeStore closes s, and fails the test on an error.
-func closeStore(t *testing.T, s *stream.Store) {
+// closeStore closes s, and fails the test on an error. It returns the roots
+// of the streams of s before the close, which open takes again.
+func closeStore(t *testing.T, s *stream.Store) map[uint64]stream.StreamRoot {
 	t.Helper()
+	roots := rootsOf(s)
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	return roots
+}
+
+// rootsOf returns the root of each stream of s.
+func rootsOf(s *stream.Store) map[uint64]stream.StreamRoot {
+	roots := map[uint64]stream.StreamRoot{}
+	for _, id := range s.Streams() {
+		if root, ok := s.Root(id); ok {
+			roots[id] = root
+		}
+	}
+	return roots
+}
+
+// ends returns the roots of streams with the ends of ends and no deleted
+// position.
+func ends(ends map[uint64]uint64) map[uint64]stream.StreamRoot {
+	roots := map[uint64]stream.StreamRoot{}
+	for id, end := range ends {
+		roots[id] = stream.StreamRoot{End: end}
+	}
+	return roots
 }
 
 func events(evs ...string) [][]byte {
@@ -58,28 +84,41 @@ func mustAppend(t *testing.T, s *stream.Store, id, position uint64, evs ...strin
 	}
 }
 
-// read returns the events of the stream id.
-func read(t *testing.T, s *stream.Store, id uint64) []string {
+// read returns the events of the stream id that are not deleted, and their
+// positions.
+func read(t *testing.T, s *stream.Store, id uint64) ([]string, []uint64) {
 	t.Helper()
 	var got []string
-	if err := s.Scan(id, func(ev []byte) error {
+	var positions []uint64
+	if err := s.Scan(id, func(pos uint64, ev []byte) error {
 		got = append(got, string(ev))
+		positions = append(positions, pos)
 		return nil
 	}); err != nil {
 		t.Fatalf("Scan(%d): %v", id, err)
 	}
-	return got
+	return got, positions
 }
 
 // checkStream fails the test when the stream id does not have the events
-// want.
+// want at the positions from 0, with none deleted. ReadPosition reads each
+// of them too.
 func checkStream(t *testing.T, s *stream.Store, id uint64, want ...string) {
 	t.Helper()
-	if got := read(t, s, id); !slices.Equal(got, want) {
+	got, _ := read(t, s, id)
+	if !slices.Equal(got, want) {
 		t.Errorf("stream %d has the events %q, want %q", id, got, want)
 	}
 	if got := s.Len(id); got != uint64(len(want)) {
 		t.Errorf("Len(%d) = %d, want %d", id, got, len(want))
+	}
+	for pos, ev := range want {
+		if got, err := s.ReadPosition(id, uint64(pos)); err != nil || string(got) != ev {
+			t.Errorf("ReadPosition(%d, %d) = %q, %v, want %q", id, pos, got, err, ev)
+		}
+	}
+	if _, err := s.ReadPosition(id, uint64(len(want))); !errors.Is(err, stream.ErrNotFound) {
+		t.Errorf("ReadPosition(%d, %d) at the end returned %v, want %v", id, len(want), err, stream.ErrNotFound)
 	}
 }
 
@@ -99,7 +138,7 @@ func segmentName(first uint64) string { return fmt.Sprintf("%020d.seg", first) }
 
 func TestAppendKeepsTheEventsOfEachStreamInOrder(t *testing.T) {
 	fsys := vfs.NewMem()
-	s := open(t, fsys, small)
+	s := open(t, fsys, small, nil)
 	mustAppend(t, s, 1, 0, "e0")
 	mustAppend(t, s, 2, 0, "f0", "f1", "f2")
 	mustAppend(t, s, 1, 1, "e1", "e2", "e3")
@@ -122,12 +161,11 @@ func TestAppendKeepsTheEventsOfEachStreamInOrder(t *testing.T) {
 	if got, want := segments(t, fsys, 1), []string{segmentName(0), segmentName(2), segmentName(4), segmentName(5)}; !slices.Equal(got, want) {
 		t.Errorf("stream 1 has the segments %q, want %q", got, want)
 	}
-	closeStore(t, s)
-	check(t, open(t, fsys, small))
+	check(t, open(t, fsys, small, closeStore(t, s)))
 }
 
 func TestAppendRefusesAnotherPosition(t *testing.T) {
-	s := open(t, vfs.NewMem(), small)
+	s := open(t, vfs.NewMem(), small, nil)
 	if err := s.Append(1, 1, events("e1")); err == nil {
 		t.Error("Append at position 1 of an empty stream succeeded, want an error")
 	}
@@ -143,11 +181,11 @@ func TestAppendRefusesAnotherPosition(t *testing.T) {
 }
 
 func TestScanStopsAtTheErrorOfItsFunction(t *testing.T) {
-	s := open(t, vfs.NewMem(), small)
+	s := open(t, vfs.NewMem(), small, nil)
 	mustAppend(t, s, 1, 0, "e0", "e1", "e2")
 	stop := errors.New("stop")
 	calls := 0
-	err := s.Scan(1, func([]byte) error {
+	err := s.Scan(1, func(uint64, []byte) error {
 		calls++
 		return stop
 	})
@@ -183,6 +221,18 @@ func TestOpenRefusesFilesThatTheStoreDidNotWrite(t *testing.T) {
 		{"a missing first segment", func(t *testing.T, fsys *vfs.Mem) {
 			remove(t, fsys, seg(0))
 		}},
+		{"a missing last segment", func(t *testing.T, fsys *vfs.Mem) {
+			remove(t, fsys, seg(4))
+		}},
+		{"a segment that overlaps the one before it", func(t *testing.T, fsys *vfs.Mem) {
+			remove(t, fsys, seg(2))
+			create(t, fsys, seg(1))
+		}},
+		{"a stream that the roots do not name", func(t *testing.T, fsys *vfs.Mem) {
+			if err := fsys.Mkdir(streamDir(7)); err != nil {
+				t.Fatalf("Mkdir: %v", err)
+			}
+		}},
 		{"a file that is not a segment", func(t *testing.T, fsys *vfs.Mem) {
 			create(t, fsys, filepath.Join(streamDir(1), "notes.txt"))
 		}},
@@ -193,11 +243,11 @@ func TestOpenRefusesFilesThatTheStoreDidNotWrite(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			fsys := vfs.NewMem()
-			s := open(t, fsys, small)
+			s := open(t, fsys, small, nil)
 			mustAppend(t, s, 1, 0, "e0", "e1", "e2", "e3", "e4")
-			closeStore(t, s)
+			roots := closeStore(t, s)
 			c.change(t, fsys)
-			s, err := stream.Open(fsys, "streams", small)
+			s, err := stream.Open(fsys, "streams", roots, small)
 			if err == nil {
 				closeStore(t, s)
 				t.Fatal("Open succeeded, want an error")
@@ -214,11 +264,11 @@ func TestOpenRefusesFilesThatTheStoreDidNotWrite(t *testing.T) {
 // event.
 func TestScanReportsCorruptedData(t *testing.T) {
 	fsys := vfs.NewMem()
-	s := open(t, fsys, small)
+	s := open(t, fsys, small, nil)
 	mustAppend(t, s, 1, 0, "e0", "e1")
 	writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte("X"), 12)
 	var got []string
-	err := s.Scan(1, func(ev []byte) error {
+	err := s.Scan(1, func(_ uint64, ev []byte) error {
 		got = append(got, string(ev))
 		return nil
 	})
@@ -227,6 +277,12 @@ func TestScanReportsCorruptedData(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Errorf("Scan gave the events %q before the changed one, want none", got)
+	}
+	if _, err := s.ReadPosition(1, 0); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, diskerr.ErrWriteFailed) {
+		t.Errorf("ReadPosition returned %v, want an error with the mark of corrupted data", err)
+	}
+	if got, err := s.ReadPosition(1, 1); err != nil || string(got) != "e1" {
+		t.Errorf("ReadPosition of the event after the changed one = %q, %v, want e1", got, err)
 	}
 }
 
@@ -277,17 +333,21 @@ func create(t *testing.T, fsys vfs.FS, name string) {
 }
 
 func TestStoreFailsAfterClose(t *testing.T) {
-	s, err := stream.Open(vfs.NewMem(), "streams", small)
+	s, err := stream.Open(vfs.NewMem(), "streams", nil, small)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	mustAppend(t, s, 1, 0, "e0")
 	closeStore(t, s)
+	_, readErr := s.ReadPosition(1, 0)
 	calls := map[string]error{
-		"Append": s.Append(1, 1, events("e1")),
-		"Scan":   s.Scan(1, func([]byte) error { return nil }),
-		"Sync":   s.Sync(),
-		"Close":  s.Close(),
+		"Append":       s.Append(1, 1, events("e1")),
+		"Scan":         s.Scan(1, func(uint64, []byte) error { return nil }),
+		"ReadPosition": readErr,
+		"Delete":       s.Delete(1, 2, false, []logentry.StreamPosRange{{Start: 0, End: 1}}),
+		"Reclaim":      s.Reclaim(2, 3),
+		"Sync":         s.Sync(),
+		"Close":        s.Close(),
 	}
 	for name, err := range calls {
 		if !errors.Is(err, stream.ErrClosed) {
@@ -313,7 +373,7 @@ func TestCutGoesBackToTheEnds(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			fsys := vfs.NewMem()
-			s := open(t, fsys, small)
+			s := open(t, fsys, small, nil)
 			mustAppend(t, s, 1, 0, all...)
 			mustAppend(t, s, 2, 0, "f0", "f1")
 			mustAppend(t, s, 3, 0, "g0")
@@ -321,10 +381,11 @@ func TestCutGoesBackToTheEnds(t *testing.T) {
 			// A part of a record after the last whole event of stream 2.
 			writeAt(t, fsys, filepath.Join(streamDir(2), segmentName(0)), []byte{0, 0, 0}, 28)
 
-			if err := stream.Cut(fsys, "streams", map[uint64]uint64{1: c.end, 2: 1, 4: 0}); err != nil {
+			roots := ends(map[uint64]uint64{1: c.end, 2: 1, 4: 0})
+			if err := stream.Cut(fsys, "streams", roots); err != nil {
 				t.Fatalf("Cut: %v", err)
 			}
-			again := open(t, fsys, small)
+			again := open(t, fsys, small, roots)
 			checkStream(t, again, 1, all[:c.end]...)
 			checkStream(t, again, 2, "f0")
 			checkStream(t, again, 3)
@@ -349,13 +410,13 @@ func TestCutGoesBackToTheEnds(t *testing.T) {
 func TestCutOfNoEndsRemovesEveryStream(t *testing.T) {
 	t.Run("a store", func(t *testing.T) {
 		fsys := vfs.NewMem()
-		s := open(t, fsys, small)
+		s := open(t, fsys, small, nil)
 		mustAppend(t, s, 1, 0, "e0", "e1", "e2")
 		closeStore(t, s)
 		if err := stream.Cut(fsys, "streams", nil); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
-		if got := open(t, fsys, small).Streams(); len(got) != 0 {
+		if got := open(t, fsys, small, nil).Streams(); len(got) != 0 {
 			t.Errorf("after Cut, the store has the streams %v, want none", got)
 		}
 	})
@@ -395,11 +456,11 @@ func TestCutRefusesStreamsThatLostData(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			fsys := vfs.NewMem()
-			s := open(t, fsys, small)
+			s := open(t, fsys, small, nil)
 			mustAppend(t, s, 1, 0, "e0", "e1", "e2")
 			closeStore(t, s)
 			c.change(t, fsys)
-			if err := stream.Cut(fsys, "streams", map[uint64]uint64{1: 3}); !errors.Is(err, stream.ErrMissingData) || !errors.Is(err, diskerr.ErrDataCorrupted) {
+			if err := stream.Cut(fsys, "streams", ends(map[uint64]uint64{1: 3})); !errors.Is(err, stream.ErrMissingData) || !errors.Is(err, diskerr.ErrDataCorrupted) {
 				t.Fatalf("Cut returned %v, want an error with %v and %v", err, stream.ErrMissingData, diskerr.ErrDataCorrupted)
 			}
 		})
@@ -410,11 +471,11 @@ func TestCutRefusesStreamsThatLostData(t *testing.T) {
 // the end. Cut reports corrupted data.
 func TestCutRefusesAChangedEventBeforeTheEnd(t *testing.T) {
 	fsys := vfs.NewMem()
-	s := open(t, fsys, small)
+	s := open(t, fsys, small, nil)
 	mustAppend(t, s, 1, 0, "e0", "e1")
 	closeStore(t, s)
 	writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte{'x'}, 12)
-	if err := stream.Cut(fsys, "streams", map[uint64]uint64{1: 2}); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, stream.ErrMissingData) {
+	if err := stream.Cut(fsys, "streams", ends(map[uint64]uint64{1: 2})); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, stream.ErrMissingData) {
 		t.Fatalf("Cut returned %v, want an error with %v and without %v", err, diskerr.ErrDataCorrupted, stream.ErrMissingData)
 	}
 }

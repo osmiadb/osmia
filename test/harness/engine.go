@@ -58,8 +58,8 @@ type TableState struct {
 	// Tables maps each key of the layer to its value.
 	Tables map[string]string `json:"tables"`
 	// Streams holds the events of each stream of the Stream layer that a
-	// start opened, or nil for a view.
-	Streams map[logentry.StreamID][]string `json:"streams,omitempty"`
+	// start opened, that are not deleted, or nil for a view.
+	Streams map[logentry.StreamID][]StreamEvent `json:"streams,omitempty"`
 }
 
 // readOpened returns the LSN of the applied record of tables, its keys and
@@ -108,12 +108,12 @@ func CheckOpened(commits []Commit, opened TableState) []Violation {
 	}
 	for _, id := range slices.Sorted(maps.Keys(m.Streams)) {
 		if got, want := len(opened.Streams[id]), len(m.Streams[id]); got != want || !slices.Equal(opened.Streams[id], m.Streams[id]) {
-			vs = append(vs, Violation{Check: CheckNameEngine, Invariant: "TX-2", Message: fmt.Sprintf("stream %d that the start opened has %d events, and the committed entries up to LSN %d, the LSN of the table / state layer, append %d", id, got, opened.LSN, want)})
+			vs = append(vs, Violation{Check: CheckNameEngine, Invariant: "TX-2", Message: fmt.Sprintf("stream %d that the start opened has %d events, and the committed entries up to LSN %d, the LSN of the table / state layer, leave %d", id, got, opened.LSN, want)})
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(opened.Streams)) {
 		if _, ok := m.Streams[id]; !ok {
-			vs = append(vs, Violation{Check: CheckNameEngine, Invariant: "TX-2", Message: fmt.Sprintf("stream %d that the start opened has %d events, and the committed entries up to LSN %d, the LSN of the table / state layer, append none", id, len(opened.Streams[id]), opened.LSN)})
+			vs = append(vs, Violation{Check: CheckNameEngine, Invariant: "TX-2", Message: fmt.Sprintf("stream %d that the start opened has %d events, and the committed entries up to LSN %d, the LSN of the table / state layer, leave none", id, len(opened.Streams[id]), opened.LSN)})
 		}
 	}
 	return vs
@@ -188,9 +188,9 @@ func engineFailure(err error) (_ Violation, ok bool) {
 // jsonTableState is a TableState as JSON holds it: its tables in
 // hexadecimal, as in a Model.
 type jsonTableState struct {
-	LSN     logentry.LSN                   `json:"lsn"`
-	Tables  map[string]string              `json:"tables"`
-	Streams map[logentry.StreamID][]string `json:"streams,omitempty"`
+	LSN     logentry.LSN                        `json:"lsn"`
+	Tables  map[string]string                   `json:"tables"`
+	Streams map[logentry.StreamID][]StreamEvent `json:"streams,omitempty"`
 }
 
 // MarshalJSON writes s with the keys and the values of its tables in

@@ -36,7 +36,11 @@
 // came before the call. The owner of the Store makes durable there the data
 // of other stores that the batches name, so that no crash leaves a durable
 // batch that names data that the crash lost. When BeforeFlush fails, the
-// Store breaks with its error, and the flush switches no manifest.
+// Store breaks with its error, and the flush switches no manifest. After the
+// switch, each flush calls AfterFlush of the options with the applied record
+// of the durable state, so that the owner can drop the data of other stores
+// that only the state before the flush named. When AfterFlush fails, the
+// Store breaks with its error, and the flush stays durable.
 //
 // A flush writes whole memtables, in the order of the batches. So after a
 // crash, the Store holds exactly the batches of the last flush that ended:

@@ -36,6 +36,13 @@ type Options struct {
 	// says, with no lock of the Store held. It must not call the Store. It
 	// can be nil.
 	BeforeFlush func() error
+	// AfterFlush is called after each flush made its batches durable, with
+	// the applied record of the durable state, or nil when it has none, and
+	// with no lock of the Store held. The owner drops there the data outside
+	// the Store that only the state before the flush named. When it fails,
+	// the Store breaks with its error. It must not call the Store. It can be
+	// nil.
+	AfterFlush func(applied []byte) error
 	// MemoryBudget is the memory that the owner of the Store gives it, in
 	// bytes. The cache of blocks takes a part of it. 0 means no budget, and
 	// the cache takes the size of the build for no memory limit. The Store
@@ -180,6 +187,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		Wake:        func() { signal(s.wake) },
 		OnStall:     s.stall,
 		BeforeFlush: o.BeforeFlush,
+		AfterFlush:  o.AfterFlush,
 		Pool:        pool.ep,
 	})
 	if err != nil {

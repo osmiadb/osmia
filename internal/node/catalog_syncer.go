@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -28,6 +29,9 @@ type catalogDelta struct {
 // CatalogSyncer replicates committed Meta catalog mutations (NameKey,
 // DescriptorKey, IdCounter, auth keys, and dropped-table TableDeleteRange
 // spans) to Data Shards through each Data Shard's Adjudicator and Journal.
+// The deletion of the definition of a Stream also deletes, on each Data
+// Shard, the keys of its events and of its counts, and drops it from the
+// Stream layer.
 type CatalogSyncer struct {
 	node *Node
 
@@ -43,13 +47,15 @@ func newCatalogSyncer(n *Node, baseVersion logentry.LSN) *CatalogSyncer {
 	}
 }
 
-// RecordDelta records a committed Meta catalog-changing entry at version.
-// Mutations unrelated to catalog sync (such as Meta idempotency keys or
-// ShardMap) are excluded while catalog keys and dropped-table TableDeleteRange
-// spans are preserved.
-func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) {
+// RecordDelta records a committed Meta catalog-changing entry at version,
+// before Meta applies it. Mutations unrelated to catalog sync (such as Meta
+// idempotency keys or ShardMap) are excluded while catalog keys and
+// dropped-table TableDeleteRange spans are preserved. The deletion of the
+// definition of a Stream, which the state of Meta before the entry holds,
+// gets the mutations that delete the Stream from a Data Shard.
+func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) error {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
-		return
+		return nil
 	}
 	var kept []logentry.Mutation
 	for _, m := range mutations {
@@ -64,6 +70,11 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 		case logentry.TableDelete:
 			if logentry.ChangesCatalog(m) {
 				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
+				drop, err := s.droppedStream(m.Key)
+				if err != nil {
+					return err
+				}
+				kept = append(kept, drop...)
 			}
 		case logentry.TableDeleteRange:
 			kept = append(kept, logentry.TableDeleteRange{
@@ -77,6 +88,34 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 	if len(s.deltas) == 0 || s.deltas[len(s.deltas)-1].version < version {
 		s.deltas = append(s.deltas, catalogDelta{version: version, mutations: kept})
 	}
+	return nil
+}
+
+// droppedStream returns the mutations that delete a Stream from a Data Shard
+// when key is the descriptor key of a Stream in the state of Meta, or none.
+func (s *CatalogSyncer) droppedStream(key []byte) ([]logentry.Mutation, error) {
+	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
+		return nil, nil
+	}
+	id, err := catalog.DecodeDescriptorKey(key)
+	if err != nil {
+		return nil, err
+	}
+	v, err := s.node.meta.machine.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	d, found, err := catalog.Get(v.Get).Descriptor(id)
+	if cerr := v.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil || !found {
+		return nil, err
+	}
+	if _, ok := d.(*catalog.Stream); !ok {
+		return nil, nil
+	}
+	return streamDropMutations(id), nil
 }
 
 func (s *CatalogSyncer) deltasFor(cur, target logentry.LSN) ([]catalogDelta, bool) {
@@ -259,6 +298,8 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 			writes = append(writes, commitrequest.Point(m.Key))
 		case logentry.TableDeleteRange:
 			writes = append(writes, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+		case logentry.StreamDelete:
+			writes = append(writes, commitrequest.Point(keyspace.StreamEndKey(uint64(m.Stream))))
 		}
 	}
 	curCatalog := sh.catalogVersion()
@@ -373,13 +414,16 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 				id, err := catalog.DecodeDescriptorKey(kb)
 				if err == nil {
 					if d, derr := catalog.DecodeDescriptor(id, sv); derr == nil {
-						if _, ok := d.(*catalog.Table); ok {
+						switch d.(type) {
+						case *catalog.Table:
 							for _, span := range access.TableSpans(id) {
 								mutations = append(mutations, logentry.TableDeleteRange{
 									Lower: span.Start,
 									Upper: span.End,
 								})
 							}
+						case *catalog.Stream:
+							mutations = append(mutations, streamDropMutations(id)...)
 						}
 					}
 				}

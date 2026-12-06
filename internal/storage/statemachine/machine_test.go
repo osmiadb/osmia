@@ -202,23 +202,52 @@ func TestDigestCoversAllState(t *testing.T) {
 }
 
 // TestDigestDoesNotDependOnTheSegments builds one state on segments of
-// different sizes. The digest is the same, because the files are not part
-// of the state.
+// different sizes: the history, whose last entries delete events and drop a
+// stream. The digest is the same, because the files are not part of the
+// state, also after a checkpoint, which removes the retired segments of the
+// small sizes and none of the largest.
 func TestDigestDoesNotDependOnTheSegments(t *testing.T) {
-	entries := []entry{
-		{at: t0, mutations: []logentry.Mutation{put("a", "1"), emit(1, 0, "first", "second", "third")}},
-		{at: t0, mutations: []logentry.Mutation{emit(1, 3, "fourth"), emit(2, 0, "fifth")}},
-	}
 	var digests []statemachine.Digest
-	for _, size := range []int64{1, 40, stream.DefaultSegmentSize} {
+	for _, size := range []int64{1, smallSegments, 1 << 10, stream.DefaultSegmentSize} {
 		m := openMachine(t, vfs.NewMem(), size)
-		applyAll(t, m, entries...)
+		applyAll(t, m, history...)
+		digests = append(digests, digest(t, m))
+		if err := m.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
 		digests = append(digests, digest(t, m))
 	}
 	for i := 1; i < len(digests); i++ {
 		if digests[i] != digests[0] {
 			t.Errorf("the digests on segments of different sizes are %v, want all equal", digests)
 		}
+	}
+}
+
+// TestDigestCoversTheDeletedEvents builds states that differ only in which
+// events are deleted. Each has another digest.
+func TestDigestCoversTheDeletedEvents(t *testing.T) {
+	base := entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "a", "b", "c"), emit(2, 0, "d")}}
+	seen := map[statemachine.Digest]string{}
+	for _, c := range []struct {
+		name string
+		last []logentry.Mutation
+	}{
+		{"no deletion", nil},
+		{"the first deleted", []logentry.Mutation{deleteEvents(1, 0, 1)}},
+		{"the second deleted", []logentry.Mutation{deleteEvents(1, 1, 2)}},
+		{"two deleted", []logentry.Mutation{deleteEvents(1, 0, 2)}},
+		{"all deleted", []logentry.Mutation{deleteEvents(1, 0, 3)}},
+		{"the stream dropped", []logentry.Mutation{dropStream(1)}},
+		{"the other deleted", []logentry.Mutation{deleteEvents(2, 0, 1)}},
+		{"the other dropped", []logentry.Mutation{dropStream(2)}},
+		{"both streams change", []logentry.Mutation{deleteEvents(1, 2, 3), deleteEvents(2, 0, 1)}},
+	} {
+		got := digest(t, build(t, base, entry{at: t0, mutations: c.last}))
+		if other, ok := seen[got]; ok {
+			t.Errorf("the state with %s has the digest of the state with %s", c.name, other)
+		}
+		seen[got] = c.name
 	}
 }
 
@@ -246,6 +275,10 @@ func TestApplyRefusesAnEntryThatCannotFollowTheState(t *testing.T) {
 		{"a delete of the end of a stream", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{del(endKey(1))}})},
 		{"a range deletion of the ends of the streams", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{delRange("", "a")}})},
 		{"a range deletion that ends in an end of a stream", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{delRange("\x13", endKey(0)+"\x00")}})},
+		{"a deletion of a position at the end of the stream", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{deleteEvents(1, 0, 2)}})},
+		{"a deletion of a position of a stream with no event", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{deleteEvents(5, 0, 1)}})},
+		{"an append to a stream that the entry dropped", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{dropStream(1), emit(1, 1, "y")}})},
+		{"a deletion of a position of a stream that the entry dropped", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{dropStream(1), deleteEvents(1, 0, 1)}})},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

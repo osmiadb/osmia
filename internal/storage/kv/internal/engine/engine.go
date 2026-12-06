@@ -59,6 +59,13 @@ type Options struct {
 	// froze. When it fails, the engine breaks with its error, and the step
 	// switches no manifest. It must not call the engine. It can be nil.
 	BeforeFlush func() error
+	// AfterFlush is called by each flush step after the step made its
+	// memtable durable, with no lock of the engine held, and with the
+	// applied record of the durable state, or nil when it has none. The
+	// owner can then drop the data outside the engine that only the state
+	// before the flush named. When it fails, the engine breaks with its
+	// error. It must not call the engine. It can be nil.
+	AfterFlush func(applied []byte) error
 	// Pool, when non-nil, shares block cache, open-file LRU, and pinned
 	// memtable memory limits across multiple engines. When nil, Open allocates
 	// an internal single-engine Pool from Fixed.
@@ -94,6 +101,7 @@ type Engine struct {
 	onStall     func() func()
 	onBroken    func(err error)
 	beforeFlush func() error
+	afterFlush  func(applied []byte) error
 	// opened is true after Open returned the engine. Before it, a break is
 	// the error of Open.
 	opened atomic.Bool
@@ -189,6 +197,7 @@ func Open(o Options) (*Engine, error) {
 		onStall:     o.OnStall,
 		onBroken:    o.OnBroken,
 		beforeFlush: o.BeforeFlush,
+		afterFlush:  o.AfterFlush,
 		broken:      make(chan struct{}),
 		changed:     make(chan struct{}),
 	}
@@ -566,6 +575,9 @@ func (e *Engine) step(checkRoom bool) (Result, error) {
 		if err = e.callBeforeFlush(cur); err == nil {
 			err = e.flush(f, applied, times, cur)
 		}
+		if err == nil {
+			err = e.callAfterFlush()
+		}
 	case StepPushDown, StepMergeLevel0:
 		err = e.merge(cur, st)
 	case StepRewrite:
@@ -598,6 +610,25 @@ func (e *Engine) callBeforeFlush(cur *manifest.State) error {
 	}
 	if err := e.beforeFlush(); err != nil {
 		return e.fs.Fail(fmt.Errorf("make durable the data outside the storage engine before the flush to the generation %d: %w", cur.Generation()+1, err))
+	}
+	return nil
+}
+
+// callAfterFlush calls the function AfterFlush of the owner after a flush
+// made its memtable durable. A failure breaks the engine.
+func (e *Engine) callAfterFlush() error {
+	if e.afterFlush == nil {
+		return nil
+	}
+	e.mu.Lock()
+	rec, ok := e.state.Applied()
+	gen := e.state.Generation()
+	e.mu.Unlock()
+	if !ok {
+		rec = nil
+	}
+	if err := e.afterFlush(slices.Clone(rec)); err != nil {
+		return e.fs.Fail(fmt.Errorf("drop the data outside the storage engine after the flush to the generation %d: %w", gen, err))
 	}
 	return nil
 }

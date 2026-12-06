@@ -3,6 +3,7 @@ package statemachine_test
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"testing"
@@ -26,7 +27,9 @@ import (
 // that only the LSN order builds the state of the end. A range deletion
 // removes keys that earlier entries wrote, and the same entry and a later one
 // write keys in the range again. No range holds the keys of the ends of the
-// streams, which the State Machine writes.
+// streams, which the State Machine writes. The last entries delete events,
+// out of the order of their segments, drop a stream, and drop a stream that
+// does not exist.
 var history = []entry{
 	{at: t0, mutations: []logentry.Mutation{put("a", "1"), put("b", "1"), emit(1, 0, "e0", "e1")}},
 	{at: t0.Add(time.Second), mutations: []logentry.Mutation{put("a", "2"), del("b"), emit(1, 2, "e2"), emit(2, 0, "f0")}},
@@ -36,28 +39,66 @@ var history = []entry{
 	{at: t0.Add(3 * time.Second), mutations: []logentry.Mutation{put("b", ""), emit(2, 3, "f3"), emit(3, 1, "g1")}},
 	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("c", "7"), delRange("a", "c"), put("a\x00", "7"), delRange("x", "y"), emit(1, 7, "e7")}},
 	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("b", "8"), delRange("", "\x14"), delRange("\x15", "a\x00"), put("a", "8")}},
+	{at: t0.Add(5 * time.Second), mutations: []logentry.Mutation{deleteEvents(1, 2, 4, 6, 7), emit(1, 8, "e8"), put("d", "9")}},
+	{at: t0.Add(5 * time.Second), mutations: []logentry.Mutation{dropStream(3), emit(2, 4, "f4"), deleteEvents(2, 0, 2)}},
+	{at: t0.Add(6 * time.Second), mutations: []logentry.Mutation{deleteEvents(1, 0, 2, 4, 6), dropStream(9), deleteEvents(2, 2, 3)}},
+}
+
+// deleteEvents returns a StreamDelete of the stream of the ranges, each a
+// start and an end.
+func deleteEvents(stream logentry.StreamID, bounds ...uint64) logentry.Mutation {
+	d := logentry.StreamDelete{Stream: stream}
+	for i := 0; i < len(bounds); i += 2 {
+		d.Ranges = append(d.Ranges, logentry.StreamPosRange{Start: bounds[i], End: bounds[i+1]})
+	}
+	return d
+}
+
+// dropStream returns a StreamDelete that drops the stream.
+func dropStream(stream logentry.StreamID) logentry.Mutation {
+	return logentry.StreamDelete{Stream: stream, Drop: true}
 }
 
 // model is the state that a list of entries builds, applied in LSN order.
 // tables holds the keys of the Table / State layer, also the end of each
-// stream, which the State Machine writes.
+// stream, which the State Machine writes. streams holds the events of each
+// stream at their positions, and deleted the positions that are deleted.
 type model struct {
 	tables  map[string]string
 	streams map[uint64][]string
+	deleted map[uint64]map[uint64]bool
 }
 
 func newModel() *model {
-	return &model{tables: map[string]string{}, streams: map[uint64][]string{}}
+	return &model{tables: map[string]string{}, streams: map[uint64][]string{}, deleted: map[uint64]map[uint64]bool{}}
 }
 
 // endKey returns the key of the end of the stream id.
 func endKey(id uint64) string { return string(keyspace.StreamEndKey(id)) }
 
-// endValue returns the value of the key of the end n of a stream.
+// endValue returns the value of the key of the end n of a stream with no
+// deleted position.
 func endValue(n int) string { return string(binary.BigEndian.AppendUint64(nil, uint64(n))) }
 
+// endOf returns the value of the key of the end of the stream id of md: the
+// end, and the runs of the deleted positions.
+func (md *model) endOf(t *testing.T, id uint64) string {
+	t.Helper()
+	var ranges [][2]uint64
+	for _, p := range slices.Sorted(maps.Keys(md.deleted[id])) {
+		ranges = append(ranges, [2]uint64{p, p + 1})
+	}
+	deleted, err := stream.NewPositions(ranges...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(deleted.AppendEncoding(binary.BigEndian.AppendUint64(nil, uint64(len(md.streams[id])))))
+}
+
 // apply applies the mutations of e to the model.
-func (md *model) apply(e entry) {
+func (md *model) apply(t *testing.T, e entry) {
+	t.Helper()
+	changed := map[uint64]bool{}
 	for _, eff := range e.mutations {
 		switch eff := eff.(type) {
 		case logentry.TablePut:
@@ -74,8 +115,30 @@ func (md *model) apply(e entry) {
 				md.streams[id] = append(md.streams[id], string(ev))
 			}
 			if len(eff.Events) > 0 {
-				md.tables[endKey(id)] = endValue(len(md.streams[id]))
+				changed[id] = true
 			}
+		case logentry.StreamDelete:
+			id := uint64(eff.Stream)
+			for _, r := range eff.Ranges {
+				for p := r.Start; p < r.End; p++ {
+					if md.deleted[id] == nil {
+						md.deleted[id] = map[uint64]bool{}
+					}
+					md.deleted[id][p] = true
+				}
+			}
+			changed[id] = true
+			if eff.Drop {
+				delete(md.streams, id)
+				delete(md.deleted, id)
+			}
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(changed)) {
+		if _, ok := md.streams[id]; ok {
+			md.tables[endKey(id)] = md.endOf(t, id)
+		} else {
+			delete(md.tables, endKey(id))
 		}
 	}
 }
@@ -107,16 +170,21 @@ func (md *model) check(t *testing.T, m *statemachine.Machine, lsn logentry.LSN) 
 		t.Errorf("after LSN %d, the stream layer has the streams %v, want %v", lsn, got, want)
 	}
 	for _, id := range slices.Sorted(maps.Keys(md.streams)) {
-		want := md.streams[id]
+		var want []string
+		for p, ev := range md.streams[id] {
+			if !md.deleted[id][uint64(p)] {
+				want = append(want, fmt.Sprint(p), ev)
+			}
+		}
 		var got []string
-		if err := streams.Scan(id, func(ev []byte) error {
-			got = append(got, string(ev))
+		if err := streams.Scan(id, func(pos uint64, ev []byte) error {
+			got = append(got, fmt.Sprint(pos), string(ev))
 			return nil
 		}); err != nil {
 			t.Fatalf("Scan of stream %d: %v", id, err)
 		}
 		if !slices.Equal(got, want) {
-			t.Errorf("after LSN %d, stream %d has the events %q, want %q", lsn, id, got, want)
+			t.Errorf("after LSN %d, stream %d has the positions and events %q, want %q", lsn, id, got, want)
 		}
 	}
 }
@@ -148,7 +216,7 @@ func TestApplyWritesEachEntryToBothLayersInLSNOrder(t *testing.T) {
 	for i, e := range history {
 		lsn := logentry.LSN(i + 1)
 		applyAll(t, m, e)
-		md.apply(e)
+		md.apply(t, e)
 		md.check(t, m, lsn)
 	}
 }
@@ -173,7 +241,7 @@ func TestOpenStartsAgainAtTheCheckpointOfAClosedMachine(t *testing.T) {
 	if got := digest(t, second); got != want {
 		t.Errorf("the state digest after Open is %s, want %s", got, want)
 	}
-	modelAt(3).check(t, second, 3)
+	modelAt(t, 3).check(t, second, 3)
 	applyAll(t, second, history[3:]...)
 	if got, want := digest(t, second), digest(t, build(t, history...)); got != want {
 		t.Errorf("the state digest after the next entries is %s, want %s", got, want)

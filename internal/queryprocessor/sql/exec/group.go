@@ -39,9 +39,10 @@ type groups struct {
 // passes a row. The working memory of the statement counts what the groups
 // hold, which are values that the Group computes and no rows of tables:
 // the values of the keys of each group, each value that an aggregate with
-// DISTINCT takes, and the value that an aggregate such as max keeps, until
-// it keeps another one, or the Group ends. It counts them with the size of
-// a row of a result, access.ValuesSize. Then it passes the row of each
+// DISTINCT takes, and the values that an aggregate such as max or
+// percentile keeps, until it keeps others, or the Group ends. It counts the
+// keys and the values of DISTINCT with the size of a row of a result,
+// access.ValuesSize, and the kept values with State.KeptBytes. Then it passes the row of each
 // group, in the order of the first rows of the groups, with the size of a
 // row of a result.
 func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) error {
@@ -131,19 +132,24 @@ func newGroup(keys []types.Value, aggs []*bind.Aggregate) *group {
 	return g
 }
 
-// keep counts the value that the state of the aggregate i of g keeps, in
-// place of the value that it kept before.
+// keep counts the values that the state of the aggregate i of g keeps, in
+// place of the values that it kept before: it holds or releases the
+// difference of their sizes only.
 func (g *group) keep(r *run, i int) error {
-	size := access.ValuesSize([]types.Value{g.states[i].Kept()})
-	if size == g.keptSize[i] {
-		return nil
-	}
+	size := g.states[i].KeptBytes()
 	if g.kept[i] == nil {
 		g.kept[i] = r.acct.Scope()
 	}
-	g.kept[i].Release()
+	switch d := size - g.keptSize[i]; {
+	case d > 0:
+		if err := g.kept[i].Hold(d); err != nil {
+			return err
+		}
+	case d < 0:
+		g.kept[i].ReleaseBytes(-d)
+	}
 	g.keptSize[i] = size
-	return g.kept[i].Hold(size)
+	return nil
 }
 
 // release gives back the working memory that counts the values that the

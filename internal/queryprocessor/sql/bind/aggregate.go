@@ -3,13 +3,16 @@ package bind
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/numeric"
 )
 
 // aggregateKernel is the kernel of a signature of an aggregate function. It
@@ -52,19 +55,20 @@ type Aggregate struct {
 	// empty is the value of the call over a group in which it took no
 	// value.
 	empty types.Value
-	// keeps is true when the state of the call keeps a value of its
-	// argument, as min and max do.
+	// keeps is true when the state of the call keeps values of its
+	// argument, as min, max, and percentile do.
 	keeps bool
 }
 
-// Keeps reports whether the state of a keeps a value of its argument, as
-// min and max do: State.Kept returns it.
+// Keeps reports whether the state of a keeps values of its argument, as
+// min, max, and percentile do: State.KeptBytes returns their size.
 func (a *Aggregate) Keeps() bool { return a.keeps }
 
-// valueKeeper is an accumulator that keeps a value of its argument.
+// valueKeeper is an accumulator that keeps values of its argument, which the
+// working memory of the statement counts.
 type valueKeeper interface {
-	// kept returns the value, or NULL before add took one.
-	kept() types.Value
+	// keptBytes returns the size of the values that it keeps.
+	keptBytes() int
 }
 
 // State is the state of an aggregate over the rows of one group.
@@ -85,13 +89,15 @@ func (s *State) Add(v types.Value, env *Env) error {
 	return s.acc.add(v, env)
 }
 
-// Kept returns the value of the argument that the state keeps, when its
-// call Keeps, and NULL otherwise.
-func (s *State) Kept() types.Value {
+// KeptBytes returns the size of the values of the argument that the state
+// keeps, when its call Keeps, and 0 otherwise: the size of a row of a
+// result, access.ValuesSize, of the value that min or max keeps, and 8
+// bytes for each value that percentile keeps.
+func (s *State) KeptBytes() int {
 	if k, ok := s.acc.(valueKeeper); ok {
-		return k.kept()
+		return k.keptBytes()
 	}
-	return types.Null()
+	return 0
 }
 
 // Result returns the value of the call over the values that Add took, or
@@ -190,25 +196,73 @@ func (aggregates) AvgUint64(functions.Signature) aggregateKernel  { return exact
 func (aggregates) AvgDecimal(functions.Signature) aggregateKernel { return exactKernel(mean) }
 func (aggregates) AvgFloat64(functions.Signature) aggregateKernel { return floatKernel(true) }
 
-// The kernels of percentile, which this server does not run.
 func (aggregates) PercentileInt64Float64Literal(functions.Signature) aggregateKernel {
-	return unbuiltAggregate
-}
-func (aggregates) PercentileUint64Float64Literal(functions.Signature) aggregateKernel {
-	return unbuiltAggregate
-}
-func (aggregates) PercentileDecimalFloat64Literal(functions.Signature) aggregateKernel {
-	return unbuiltAggregate
-}
-func (aggregates) PercentileFloat64Float64Literal(functions.Signature) aggregateKernel {
-	return unbuiltAggregate
+	return percentileKernel(func(v types.Value) float64 { return numeric.Int64ToFloat64(v.AsInt64()) })
 }
 
-// unbuiltAggregate is the kernel of an aggregate function that this server
-// does not run: the call fails with UNIMPLEMENTED.
-func unbuiltAggregate(c *call) (func() accumulator, error) {
-	return nil, notBuilt("this server does not run the function " + c.name)
+func (aggregates) PercentileUint64Float64Literal(functions.Signature) aggregateKernel {
+	return percentileKernel(func(v types.Value) float64 { return numeric.Uint64ToFloat64(v.AsUint64()) })
 }
+
+func (aggregates) PercentileDecimalFloat64Literal(functions.Signature) aggregateKernel {
+	return percentileKernel(func(v types.Value) float64 { return numeric.DecimalToFloat64(v.AsDecimal()) })
+}
+
+func (aggregates) PercentileFloat64Float64Literal(functions.Signature) aggregateKernel {
+	return percentileKernel(types.Value.AsFloat64)
+}
+
+// percentileKernel returns the kernel of percentile(x, p), whose state keeps
+// each value of x as the FLOAT64 that toFloat gives. The literal p, from 0
+// to 1, is a constant, so a p out of that range fails at the check of the
+// call, with VALUE_OUT_OF_RANGE.
+func percentileKernel(toFloat func(types.Value) float64) aggregateKernel {
+	return func(c *call) (func() accumulator, error) {
+		v, _ := c.args[1].eval(nil, nil)
+		p := v.AsFloat64()
+		if !(0 <= p && p <= 1) {
+			//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
+			return nil, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the quantile of the function %s at the offset %d is out of the range 0.0 to 1.0", c.name, c.written[1].Pos()))
+		}
+		return func() accumulator { return &percentile{p: p, toFloat: toFloat} }, nil
+	}
+}
+
+// percentile is the state of percentile: every value that it took. Its
+// result is percentile_cont of the SQL standard: the values in their order
+// v[0] to v[n-1], at the position rn = p*(n-1) between v[lo] and v[hi], the
+// integers next to rn. It is (1-f)*v[lo] + f*v[hi], where f = rn - lo, and
+// v[lo] when the two values are equal. Each term is a part of a finite
+// value, so neither overflows, also where v[hi] - v[lo] would, as from the
+// least FLOAT64 to the largest.
+type percentile struct {
+	values  []float64
+	p       float64
+	toFloat func(types.Value) float64
+}
+
+func (s *percentile) add(v types.Value, _ *Env) error {
+	s.values = append(s.values, s.toFloat(v))
+	return nil
+}
+
+// The values of FLOAT64 have a total order: no NaN, and no -0.0. So the
+// order of the values, and the result, do not depend on the order of the
+// rows.
+func (s *percentile) result() (types.Value, error) {
+	slices.Sort(s.values)
+	rn := s.p * float64(len(s.values)-1)
+	lo, hi := math.Floor(rn), math.Ceil(rn)
+	a, b := s.values[int(lo)], s.values[int(hi)]
+	if a == b {
+		return types.Float64Value(a), nil
+	}
+	f := rn - lo
+	return types.Float64Value((1-f)*a + f*b), nil
+}
+
+// keptBytes counts 8 bytes for each value that the state keeps.
+func (s *percentile) keptBytes() int { return 8 * len(s.values) }
 
 func (aggregates) Min(functions.Signature) aggregateKernel { return extremeKernel(-1) }
 func (aggregates) Max(functions.Signature) aggregateKernel { return extremeKernel(1) }
@@ -339,4 +393,4 @@ func (s *extreme) add(v types.Value, env *Env) error {
 
 func (s *extreme) result() (types.Value, error) { return s.v, nil }
 
-func (s *extreme) kept() types.Value { return s.v }
+func (s *extreme) keptBytes() int { return access.ValuesSize([]types.Value{s.v}) }

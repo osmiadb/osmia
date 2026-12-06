@@ -6,12 +6,14 @@
 // A commit request holds what a transaction read, what it wrote, and its
 // outcome. The ranges are opaque bytes: the Adjudicator compares them, and
 // reads no key. The values that the commit order fixes are marks, which the
-// Adjudicator fills, and the sequence numbers of the rows of the appends to
-// Append-Only tables, which the Adjudicator gives.
+// Adjudicator fills, the sequence numbers of the rows of the appends to
+// Append-Only tables, and the sequence numbers and the times of the events
+// of the Streams, which the Adjudicator gives.
 package commitrequest
 
 import (
 	"context"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
@@ -47,6 +49,23 @@ type Request struct {
 	ColumnarDeletes     []logentry.ColumnarDelete
 	ExpireColumnarParts []logentry.ExpireColumnarParts
 	ColumnarAppends     []ColumnarAppend
+	// StreamOps are the operations on the Streams of the shard, in the
+	// order in which the transaction ran them: each a StreamEmit, a
+	// StreamTruncate, or a StreamPurgeTenant. The Adjudicator applies them
+	// when it decides the commit, so it gives the events their sequence
+	// numbers and times in the order of the LSNs, and checks the limits of
+	// the Streams on the state of the commit. The entry has their writes
+	// after the Columnar mutations.
+	StreamOps []StreamOp
+	// Finalize, when it is not nil, runs when the Adjudicator has decided
+	// that the request commits, and has given the events of StreamOps their
+	// sequence numbers and times, before it appends the entry. It returns
+	// the mutations that the entry has after every other mutation, such as
+	// the record of an idempotency key, which holds the results of the
+	// events. When it fails, the request does not run, and Commit returns
+	// its error. It runs while the Adjudicator decides no other request, so
+	// it does a bounded amount of work, and reads no state.
+	Finalize func(Finalized) ([]logentry.Mutation, error)
 	// Catalog is the catalog version that the mutations were built with:
 	// the LSN of the state whose catalog built them. A request whose
 	// catalog is older than the last catalog that the Adjudicator committed
@@ -69,7 +88,91 @@ type Request struct {
 // only when what the transaction read is still current.
 func (r Request) NoWrite() bool {
 	return len(r.Mutations) == 0 && len(r.Marks) == 0 && len(r.BitmapEdits) == 0 &&
-		len(r.ColumnarDeletes) == 0 && len(r.ExpireColumnarParts) == 0 && len(r.ColumnarAppends) == 0
+		len(r.ColumnarDeletes) == 0 && len(r.ExpireColumnarParts) == 0 && len(r.ColumnarAppends) == 0 &&
+		len(r.StreamOps) == 0
+}
+
+// StreamOp is an operation on a Stream of a commit request: a StreamEmit, a
+// StreamTruncate, or a StreamPurgeTenant.
+type StreamOp interface {
+	isStreamOp()
+}
+
+// StreamEmit adds one event to a Stream. The Adjudicator gives the event its
+// sequence number, after the last one of the Stream on the shard, and its
+// times, the leader time of the entry. Before it adds the event, it deletes
+// the events of the Stream that Limits says are too old, and it makes room
+// for the event within the size limits, or rejects the request. An EMIT
+// reads nothing, so two EMITs to one Stream at the same time both commit,
+// one after the other.
+type StreamEmit struct {
+	Stream logentry.StreamID
+	// Limits are the limits of the Stream, from the catalog that built the
+	// request. Each StreamEmit of one Stream in a request has the same.
+	Limits StreamLimits
+	// Event is the event. The Adjudicator sets its Seq, EmittedAt, and
+	// VisibleAt.
+	Event logentry.StreamEvent
+}
+
+// StreamLimits are the limits of the events that a Stream keeps on a shard.
+// A limit that the Stream does not have has its Has field false.
+type StreamLimits struct {
+	// MaxAgeMicros is how long the Stream keeps an event after it became
+	// visible, in microseconds. It is more than 0.
+	HasMaxAge    bool
+	MaxAgeMicros int64
+	// MaxSize is the most bytes of events that the Stream keeps on the
+	// shard, and MaxSizePerTenant the most that it keeps for one tenant.
+	// The bytes of an event are logentry.StreamEvent.Size.
+	HasMaxSize          bool
+	MaxSize             uint64
+	HasMaxSizePerTenant bool
+	MaxSizePerTenant    uint64
+	// DropOldest says what an EMIT does when a size limit has no room for
+	// its event: delete the oldest events until it fits, when it is true,
+	// and reject the request otherwise.
+	DropOldest bool
+}
+
+// StreamTruncate deletes the events of one tenant of a Stream, or the events
+// of the Stream with no tenant when HasTenant is false. It keeps the
+// sequence numbers of the Stream: the next event gets a higher number than
+// the events that it deleted.
+type StreamTruncate struct {
+	Stream    logentry.StreamID
+	HasTenant bool
+	Tenant    string
+}
+
+// StreamPurgeTenant deletes the events of the tenant Tenant of a Stream, and
+// every key of the Stream that holds the tenant. It keeps the sequence
+// numbers of the Stream, as StreamTruncate does.
+type StreamPurgeTenant struct {
+	Stream logentry.StreamID
+	Tenant string
+}
+
+func (StreamEmit) isStreamOp()        {}
+func (StreamTruncate) isStreamOp()    {}
+func (StreamPurgeTenant) isStreamOp() {}
+
+// Finalized is what Finalize gets: the commit time of the entry, and what
+// the Adjudicator gave each StreamEmit of the request, in the order of the
+// StreamOps.
+type Finalized struct {
+	CommitTime time.Time
+	Emits      []AssignedEmit
+}
+
+// AssignedEmit is what the Adjudicator gave the event of a StreamEmit.
+type AssignedEmit struct {
+	EventID [16]byte
+	Seq     uint64
+	// EmittedAt and VisibleAt are the commit time of the entry, truncated to
+	// the microsecond.
+	EmittedAt time.Time
+	VisibleAt time.Time
 }
 
 // ColumnarAppend is an append of rows to an Append-Only table whose sequence
@@ -91,6 +194,18 @@ type BitmapEdit struct {
 	Key   []byte
 	Set   []uint16
 	Clear []uint16
+}
+
+// ReadRange reads the first keys of the range from lower up to upper, at
+// most limit of them, in a state at the LSN from or after it: the keys and
+// their values in the order of the keys, and the LSN of the state that it
+// read. The Adjudicator reads with it the oldest events of the Streams that
+// it does not hold.
+type ReadRange func(ctx context.Context, lower, upper []byte, limit int, from logentry.LSN) (kvs []KeyValue, at logentry.LSN, err error)
+
+// KeyValue is a key and its value.
+type KeyValue struct {
+	Key, Value []byte
 }
 
 // ReadChunk reads the value at key in a state at the LSN from or after it:
@@ -244,4 +359,7 @@ type Answer struct {
 	Catalog logentry.LSN
 	// Err is the error of Unknown.
 	Err error
+	// Emits is, for Committed, what the Adjudicator gave the event of each
+	// StreamEmit of the request, in the order of the StreamOps.
+	Emits []AssignedEmit
 }

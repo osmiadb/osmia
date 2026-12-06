@@ -16,9 +16,10 @@ import (
 // EncodeEntry encodes the leader time and the mutations of e. It does not
 // encode e.LSN, because the Journal gives the LSN when it receives the
 // bytes. It fails when a mutation is nil or a pointer, when a TableDeleteRange
-// does not have Lower before Upper, when a Columnar mutation breaks the rules
-// of CheckColumnarAppend, CheckColumnarDelete, or CheckExpireColumnarParts,
-// or when the leader time is outside the years 1 to 9999. Every build
+// does not have Lower before Upper, when a StreamDelete breaks the rules of
+// CheckStreamDelete, when a Columnar mutation breaks the rules of
+// CheckColumnarAppend, CheckColumnarDelete, or CheckExpireColumnarParts, or
+// when the leader time is outside the years 1 to 9999. Every build
 // refuses to apply such an entry, so the leader must not pass it to the
 // Journal.
 func EncodeEntry(e Entry) ([]byte, error) {
@@ -61,10 +62,15 @@ func EncodeEntry(e Entry) ([]byte, error) {
 				return nil, fmt.Errorf("encode the entry: %w", err)
 			}
 			kind = &internalv1.Effect{Kind: &internalv1.Effect_ExpireColumnarParts{ExpireColumnarParts: expireMessage(eff)}}
+		case StreamDelete:
+			if err := CheckStreamDelete(i, len(e.Mutations), eff); err != nil {
+				return nil, fmt.Errorf("encode the entry: %w", err)
+			}
+			kind = &internalv1.Effect{Kind: &internalv1.Effect_StreamDelete{StreamDelete: streamDeleteMessage(eff)}}
 		case nil:
 			return nil, fmt.Errorf("encode the entry: mutation %d of %d is nil", i, len(e.Mutations))
 		default:
-			return nil, fmt.Errorf("encode the entry: mutation %d of %d has the type %T, and the mutations are the types TablePut, TableDelete, TableDeleteRange, StreamAppend, ColumnarAppend, ColumnarDelete, and ExpireColumnarParts", i, len(e.Mutations), eff)
+			return nil, fmt.Errorf("encode the entry: mutation %d of %d has the type %T, and the mutations are the types TablePut, TableDelete, TableDeleteRange, StreamAppend, StreamDelete, ColumnarAppend, ColumnarDelete, and ExpireColumnarParts", i, len(e.Mutations), eff)
 		}
 		msg.Effects[i] = kind
 	}
@@ -142,6 +148,12 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 		case *internalv1.Effect_StreamAppend:
 			a := kind.StreamAppend
 			e.Mutations[i] = StreamAppend{Stream: StreamID(a.GetStreamId()), Position: a.GetPosition(), Events: a.GetEvents()}
+		case *internalv1.Effect_StreamDelete:
+			d := streamDelete(kind.StreamDelete)
+			if err := CheckStreamDelete(i, len(msg.Effects), d); err != nil {
+				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
+			}
+			e.Mutations[i] = d
 		case *internalv1.Effect_ColumnarAppend:
 			a, err := columnarAppend(i, len(msg.Effects), kind.ColumnarAppend)
 			if err != nil {

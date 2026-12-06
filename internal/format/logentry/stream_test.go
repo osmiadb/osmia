@@ -1,0 +1,157 @@
+package logentry_test
+
+import (
+	"bytes"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+)
+
+func TestAStreamDeleteKeepsItsFieldsThroughTheEncoding(t *testing.T) {
+	for _, d := range []logentry.StreamDelete{
+		{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}},
+		{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 3, End: 5}, {Start: 6, End: 9}, {Start: 1 << 40, End: ^uint64(0)}}},
+		{Stream: 8, Drop: true},
+		{Stream: 8, Drop: true, Ranges: []logentry.StreamPosRange{{Start: 2, End: 4}}},
+	} {
+		e := logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{d}}
+		got, err := logentry.DecodeEntry(3, mustEncode(t, e))
+		if err != nil {
+			t.Fatalf("DecodeEntry of %+v: %v", d, err)
+		}
+		if !reflect.DeepEqual(got.Mutations, e.Mutations) {
+			t.Errorf("the mutations are %+v, want %+v", got.Mutations, e.Mutations)
+		}
+		if logentry.ChangesCatalog(d) {
+			t.Errorf("ChangesCatalog(%+v) = true, want false", d)
+		}
+	}
+}
+
+// Each StreamDelete that breaks a rule is refused by the encoding and by the
+// decoding, so that no build applies it.
+func TestTheEncodingRefusesAStreamDeleteThatNoBuildCanApply(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		d    logentry.StreamDelete
+		want string
+	}{
+		{"no range and no drop", logentry.StreamDelete{Stream: 1}, "deletes nothing"},
+		{"an empty range", logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 4, End: 4}}}, "not before its end"},
+		{"a reversed range", logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 5, End: 4}}}, "not before its end"},
+		{"ranges out of order", logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 5, End: 6}, {Start: 1, End: 2}}}, "not after the end"},
+		{"ranges that overlap", logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 1, End: 4}, {Start: 3, End: 6}}}, "not after the end"},
+		{"ranges that touch", logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 1, End: 4}, {Start: 4, End: 6}}}, "not after the end"},
+	} {
+		e := logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{c.d}}
+		if _, err := logentry.EncodeEntry(e); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: EncodeEntry error = %v, want one that says %q", c.name, err, c.want)
+		}
+		msg := &internalv1.StreamDelete{StreamId: uint64(c.d.Stream), Drop: c.d.Drop}
+		for _, r := range c.d.Ranges {
+			msg.Ranges = append(msg.Ranges, &internalv1.StreamPositionRange{Start: r.Start, End: r.End})
+		}
+		data := marshal(t, &internalv1.Entry{LeaderTime: timestamppb.New(t0), Effects: []*internalv1.Effect{{Kind: &internalv1.Effect_StreamDelete{StreamDelete: msg}}}})
+		if _, err := logentry.DecodeEntry(5, data); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: DecodeEntry error = %v, want one that says %q", c.name, err, c.want)
+		}
+	}
+}
+
+// The bytes of an event do not depend on the order of its headers, and an
+// event decodes to itself with its headers in the order of their names.
+func FuzzStreamEvent(f *testing.F) {
+	f.Add([]byte("payload"), "invoice.paid", "b", "2", "a", "1", true, "tenant", int64(-5), uint64(9))
+	f.Add([]byte{}, "", "", "", "\xff", "", false, "", int64(0), uint64(0))
+	f.Add([]byte{0}, "t", "same", "x", "same", "y", true, "", int64(1)<<62, ^uint64(0))
+	f.Fuzz(func(t *testing.T, payload []byte, typ, n1, v1, n2, v2 string, hasTenant bool, tenant string, at int64, seq uint64) {
+		e := logentry.StreamEvent{
+			EventID: [16]byte{0x01, 0x93, 15: byte(seq)}, Seq: seq, EmittedAt: at, VisibleAt: at + 1,
+			Type: typ, HasTenant: hasTenant, Tenant: tenant, HasOrderingKey: len(typ)%2 == 0, OrderingKey: n1,
+			HasName: hasTenant && len(payload)%2 == 1, Name: v2,
+			Headers: []logentry.StreamHeader{{Name: n1, Value: v1}, {Name: n2, Value: v2}},
+			Payload: payload,
+		}
+		if !e.HasTenant {
+			e.Tenant = ""
+		}
+		if !e.HasOrderingKey {
+			e.OrderingKey = ""
+		}
+		if !e.HasName {
+			e.Name = ""
+		}
+		data, err := logentry.EncodeStreamEvent(e)
+		valid := true
+		for _, s := range []string{typ, n1, v1, n2, v2, e.Tenant} {
+			valid = valid && utf8.ValidString(s)
+		}
+		if !valid {
+			// Every string of the DB is valid UTF-8, and the encoding
+			// refuses one that is not.
+			if err == nil {
+				t.Fatalf("EncodeStreamEvent took a string that is not UTF-8")
+			}
+			return
+		}
+		if n1 == n2 {
+			if err == nil {
+				t.Fatalf("EncodeStreamEvent took two headers with the same name")
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("EncodeStreamEvent: %v", err)
+		}
+		swapped := e
+		swapped.Headers = []logentry.StreamHeader{e.Headers[1], e.Headers[0]}
+		if again, err := logentry.EncodeStreamEvent(swapped); err != nil || !bytes.Equal(again, data) {
+			t.Fatalf("the bytes of the event depend on the order of its headers: %x, %v, want %x", again, err, data)
+		}
+		got, err := logentry.DecodeStreamEvent(data)
+		if err != nil {
+			t.Fatalf("DecodeStreamEvent: %v", err)
+		}
+		want := e
+		want.Headers = slices.Clone(e.Headers)
+		slices.SortFunc(want.Headers, func(a, b logentry.StreamHeader) int { return strings.Compare(a.Name, b.Name) })
+		if len(want.Payload) == 0 {
+			want.Payload = nil
+			got.Payload = nil
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("DecodeStreamEvent = %+v, want %+v", got, want)
+		}
+		if size := uint64(len(payload) + len(n1) + len(v1) + len(n2) + len(v2)); e.Size() != size {
+			t.Fatalf("Size = %d, want %d", e.Size(), size)
+		}
+	})
+}
+
+func TestDecodeStreamEventRefusesBytesThatAreNotAnEvent(t *testing.T) {
+	id := make([]byte, 16)
+	for _, c := range []struct {
+		name string
+		msg  *internalv1.StreamEventRecord
+		want string
+	}{
+		{"no event ID", &internalv1.StreamEventRecord{Seq: 1}, "event ID has 0 bytes"},
+		{"a short event ID", &internalv1.StreamEventRecord{EventId: id[:15]}, "event ID has 15 bytes"},
+		{"headers out of order", &internalv1.StreamEventRecord{EventId: id, Headers: []*internalv1.StreamEventHeader{{Name: "b"}, {Name: "a"}}}, "header 1 is not after"},
+		{"two headers with one name", &internalv1.StreamEventRecord{EventId: id, Headers: []*internalv1.StreamEventHeader{{Name: "a"}, {Name: "a"}}}, "header 1 is not after"},
+	} {
+		if _, err := logentry.DecodeStreamEvent(marshal(t, c.msg)); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: DecodeStreamEvent error = %v, want one that says %q", c.name, err, c.want)
+		}
+	}
+	if _, err := logentry.DecodeStreamEvent([]byte{0xff, 0xff}); err == nil {
+		t.Error("DecodeStreamEvent decoded bytes that are not Protobuf")
+	}
+}

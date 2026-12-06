@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -31,6 +32,17 @@ type chunkStore struct {
 	reads    []chunkRead
 	readHook func(key string, from logentry.LSN)
 	readErr  error
+	// streams holds the events of each stream that the entries appended,
+	// and the positions that they deleted, as the Stream layer does.
+	streams map[logentry.StreamID]*testStream
+	// rangeLimits holds the limit of each read of a range.
+	rangeLimits []int
+}
+
+// testStream is a stream of the Stream layer in memory.
+type testStream struct {
+	events  [][]byte
+	deleted map[uint64]bool
 }
 
 type chunkRead struct {
@@ -39,7 +51,7 @@ type chunkRead struct {
 }
 
 func newChunkStore(j *journal) *chunkStore {
-	return &chunkStore{j: j, chunks: map[string][]byte{}}
+	return &chunkStore{j: j, chunks: map[string][]byte{}, streams: map[logentry.StreamID]*testStream{}}
 }
 
 // applyLocked advances cs up to the latest entry in cs.j.
@@ -63,6 +75,27 @@ func (cs *chunkStore) applyLocked() {
 				for k := range cs.chunks {
 					if bytes.Compare([]byte(k), m.Lower) >= 0 && (m.Upper == nil || bytes.Compare([]byte(k), m.Upper) < 0) {
 						delete(cs.chunks, k)
+					}
+				}
+			case logentry.StreamAppend:
+				st := cs.streams[m.Stream]
+				if st == nil {
+					st = &testStream{deleted: map[uint64]bool{}}
+					cs.streams[m.Stream] = st
+				}
+				if m.Position != uint64(len(st.events)) {
+					panic(fmt.Sprintf("the entry at LSN %d appends to stream %d at position %d, and the stream has %d events", cs.applied, m.Stream, m.Position, len(st.events)))
+				}
+				st.events = append(st.events, m.Events...)
+				cs.chunks[string(keyspace.StreamEndKey(uint64(m.Stream)))] = binary.BigEndian.AppendUint64(nil, uint64(len(st.events)))
+			case logentry.StreamDelete:
+				st := cs.streams[m.Stream]
+				for _, r := range m.Ranges {
+					for p := r.Start; p < r.End; p++ {
+						if st == nil || p >= uint64(len(st.events)) || st.deleted[p] {
+							panic(fmt.Sprintf("the entry at LSN %d deletes the position %d of stream %d, which has no such event", cs.applied, p, m.Stream))
+						}
+						st.deleted[p] = true
 					}
 				}
 			}

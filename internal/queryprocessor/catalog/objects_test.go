@@ -79,7 +79,7 @@ func TestTheNamesOfOneNamespaceAreOneRange(t *testing.T) {
 }
 
 func TestANameTargetDecodesToWhatWasEncoded(t *testing.T) {
-	for _, target := range []NameTarget{{KindNamespace, PublicID}, {KindTable, 2}, {KindTable, math.MaxUint64}} {
+	for _, target := range []NameTarget{{KindNamespace, PublicID}, {KindTable, 2}, {KindTable, math.MaxUint64}, {KindStream, 3}} {
 		value, err := EncodeNameTarget(target)
 		if err != nil {
 			t.Fatalf("EncodeNameTarget(%v): %v", target, err)

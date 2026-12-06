@@ -1484,3 +1484,126 @@ func TestMultiViewRoutesColumnarKeys(t *testing.T) {
 		}
 	}
 }
+
+// The keys of the events of a Stream route by their tenants: the keys of a
+// tenant to the Data Shard of the tenant, and the keys of the events with no
+// tenant to Shard 0, also in a scan of the range of one of them. A scan of
+// the range of the Stream gathers the keys of Shard 0 and of every Data
+// Shard. Each of these shards has its own stream_meta keys, so a scan of
+// them gathers the keys of each shard, and a Get of one has no shard.
+func TestMultiViewRoutesStreamKeys(t *testing.T) {
+	r := newRouting(t)
+	key := func(k []byte, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	span := func(s keyspace.Span, err error) keyspace.Span {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	const stream = 40
+	a, b, none := keyspace.ForTenant(r.tA), keyspace.ForTenant(r.tB), keyspace.NoTenant()
+	global := r.e.router.global
+	seqA, timeA, statsA := key(keyspace.StreamBySeqKey(stream, a, 1)), key(keyspace.StreamByTimeKey(stream, a, 5, 1)), key(keyspace.StreamTenantStatsKey(stream, a))
+	seqB := key(keyspace.StreamBySeqKey(stream, b, 2))
+	seqNone, statsNone := key(keyspace.StreamBySeqKey(stream, none, 1)), key(keyspace.StreamTenantStatsKey(stream, none))
+	meta := keyspace.StreamShardStatsKey(stream)
+	for _, k := range [][]byte{seqA, timeA, statsA, meta} {
+		r.put(t, r.shA, k, []byte("a"))
+	}
+	for _, k := range [][]byte{seqB, meta} {
+		r.put(t, r.shB, k, []byte("b"))
+	}
+	for _, k := range [][]byte{seqNone, statsNone, meta} {
+		r.put(t, global, k, []byte("none"))
+	}
+	mv := r.multiView(t)
+
+	wantCalls := func(what string, on *instrumentedShard, want int64, calls func(*instrumentedShard) int64) {
+		t.Helper()
+		for _, sh := range append([]*instrumentedShard{global}, r.e.router.dataShards...) {
+			n := int64(0)
+			if sh == on {
+				n = want
+			}
+			if got := calls(sh); got != n {
+				t.Fatalf("%s: the shard %s got %d calls, want %d", what, sh.id, got, n)
+			}
+		}
+	}
+	gets := func(sh *instrumentedShard) int64 { return sh.getsCalled.Load() }
+	scans := func(sh *instrumentedShard) int64 { return sh.scansCalled.Load() }
+
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		on   *instrumentedShard
+		want string
+	}{
+		{"an event of a tenant by its sequence number", seqA, r.shA, "a"},
+		{"an event of a tenant by its time", timeA, r.shA, "a"},
+		{"the counts of a tenant", statsA, r.shA, "a"},
+		{"an event of another tenant", seqB, r.shB, "b"},
+		{"an event with no tenant", seqNone, global, "none"},
+		{"the counts of the events with no tenant", statsNone, global, "none"},
+	} {
+		r.e.resetCounters()
+		val, found, err := mv.Get(nil, tc.key)
+		if err != nil || !found || string(val) != tc.want {
+			t.Fatalf("Get of %s = %q, %v, %v, want %q", tc.name, val, found, err, tc.want)
+		}
+		wantCalls("Get of "+tc.name, tc.on, 1, gets)
+	}
+	if _, _, err := mv.Get(nil, meta); err == nil || !strings.Contains(err.Error(), "belongs to each shard") {
+		t.Fatalf("Get of the counts of a shard: the error is %v, want one that it belongs to each shard", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		span keyspace.Span
+		on   *instrumentedShard
+		want []string
+	}{
+		{"the events of a tenant", span(keyspace.StreamEventSpan(stream, a.Scope())), r.shA, []string{"a", "a", "a"}},
+		{"the index by sequence number of a tenant", span(keyspace.StreamBySeqSpan(stream, a)), r.shA, []string{"a"}},
+		{"the events with no tenant", span(keyspace.StreamEventSpan(stream, none.Scope())), global, []string{"none", "none"}},
+		{"the events of the Stream", keyspace.StreamEventGroupSpan(stream), nil, []string{"a", "a", "a", "b", "none", "none"}},
+		{"the state of the shards", keyspace.StreamMetaGroupSpan(stream), nil, []string{"a", "b", "none"}},
+	} {
+		r.e.resetCounters()
+		var vals []string
+		if err := mv.Scan(nil, tc.span.Start, tc.span.End, func(_, v []byte) error {
+			vals = append(vals, string(v))
+			return nil
+		}); err != nil {
+			t.Fatalf("Scan of %s: %v", tc.name, err)
+		}
+		slices.Sort(vals)
+		if !slices.Equal(vals, tc.want) {
+			t.Fatalf("Scan of %s gave %v, want %v", tc.name, vals, tc.want)
+		}
+		if tc.on != nil {
+			wantCalls("Scan of "+tc.name, tc.on, 1, scans)
+		} else if global.scansCalled.Load() == 0 || r.shA.scansCalled.Load() == 0 || r.shB.scansCalled.Load() == 0 {
+			t.Fatalf("Scan of %s: Shard 0 and the shards of the tenants got %d, %d, and %d scans, want each", tc.name, global.scansCalled.Load(), r.shA.scansCalled.Load(), r.shB.scansCalled.Load())
+		}
+	}
+	tenantSpan := span(keyspace.StreamEventSpan(stream, a.Scope()))
+	var reversed []string
+	if err := mv.ScanReverse(nil, tenantSpan.Start, tenantSpan.End, func(k, _ []byte) error {
+		reversed = append(reversed, string(k))
+		return nil
+	}); err != nil || len(reversed) != 3 {
+		t.Fatalf("ScanReverse of the events of a tenant gave %d keys, %v, want 3", len(reversed), err)
+	}
+	all := keyspace.StreamEventGroupSpan(stream)
+	if err := mv.ScanReverse(nil, all.Start, all.End, func(_, _ []byte) error { return nil }); err == nil {
+		t.Fatal("ScanReverse of the events of the Stream across the shards gave no error")
+	}
+}

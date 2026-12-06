@@ -1,0 +1,188 @@
+package logentry
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+)
+
+// StreamDelete deletes events of a stream of the Stream layer by their
+// positions, or the whole stream when Drop is true. Ranges are the
+// positions, in increasing order: the ranges do not overlap and do not
+// touch, and each starts before it ends. A StreamDelete that does not drop
+// the stream has at least one range.
+type StreamDelete struct {
+	Stream StreamID
+	Drop   bool
+	Ranges []StreamPosRange
+}
+
+// StreamPosRange is the positions from Start up to End. Start is in the
+// range, and End is not.
+type StreamPosRange struct {
+	Start, End uint64
+}
+
+func (StreamDelete) isMutation() {}
+
+// CheckStreamDelete returns an error when d, the mutation i of n, is not a
+// StreamDelete that every build can apply: it deletes nothing, or its ranges
+// are empty, reversed, or not in increasing order apart from each other.
+func CheckStreamDelete(i, n int, d StreamDelete) error {
+	what := fmt.Sprintf("mutation %d of %d deletes %d ranges of the events of stream %d", i, n, len(d.Ranges), d.Stream)
+	if !d.Drop && len(d.Ranges) == 0 {
+		return fmt.Errorf("%s, and it does not drop the stream, so it deletes nothing", what)
+	}
+	for j, r := range d.Ranges {
+		switch {
+		case r.Start >= r.End:
+			return fmt.Errorf("%s, and range %d starts at %d, which is not before its end %d", what, j, r.Start, r.End)
+		case j > 0 && r.Start <= d.Ranges[j-1].End:
+			return fmt.Errorf("%s, and range %d starts at %d, which is not after the end %d of the range before it", what, j, r.Start, d.Ranges[j-1].End)
+		}
+	}
+	return nil
+}
+
+// streamDeleteMessage returns the message of d.
+func streamDeleteMessage(d StreamDelete) *internalv1.StreamDelete {
+	msg := &internalv1.StreamDelete{StreamId: uint64(d.Stream), Drop: d.Drop, Ranges: make([]*internalv1.StreamPositionRange, len(d.Ranges))}
+	for j, r := range d.Ranges {
+		msg.Ranges[j] = &internalv1.StreamPositionRange{Start: r.Start, End: r.End}
+	}
+	return msg
+}
+
+// streamDelete returns the StreamDelete of msg.
+func streamDelete(msg *internalv1.StreamDelete) StreamDelete {
+	d := StreamDelete{Stream: StreamID(msg.GetStreamId()), Drop: msg.GetDrop()}
+	if rs := msg.GetRanges(); len(rs) > 0 {
+		d.Ranges = make([]StreamPosRange, len(rs))
+		for j, r := range rs {
+			d.Ranges[j] = StreamPosRange{Start: r.GetStart(), End: r.GetEnd()}
+		}
+	}
+	return d
+}
+
+// StreamEvent is one event as a segment of the Stream layer keeps it: the
+// bytes of one event of a StreamAppend are EncodeStreamEvent of it.
+type StreamEvent struct {
+	// EventID is the UUIDv7 of the event.
+	EventID [16]byte
+	// Seq is the sequence number of the event in its Stream on its shard.
+	Seq uint64
+	// EmittedAt and VisibleAt are the commit time of the event and the time
+	// from which it is visible, in microseconds since the Unix epoch.
+	EmittedAt int64
+	VisibleAt int64
+	Type      string
+	// HasTenant says whether the event has a tenant, and Tenant is its
+	// tenant ID when it has one. HasOrderingKey and HasName say the same of
+	// the ordering key and of the name.
+	HasTenant      bool
+	Tenant         string
+	HasOrderingKey bool
+	OrderingKey    string
+	HasName        bool
+	Name           string
+	// Headers are the headers of the event. EncodeStreamEvent puts them in
+	// increasing order of the bytes of their names, and DecodeStreamEvent
+	// gives them in that order.
+	Headers []StreamHeader
+	Payload []byte
+}
+
+// StreamHeader is one header of an event.
+type StreamHeader struct {
+	Name, Value string
+}
+
+// Size returns the size of e that the limits of a Stream count: the bytes of
+// its payload, and of the name and the value of each of its headers.
+func (e StreamEvent) Size() uint64 {
+	n := uint64(len(e.Payload))
+	for _, h := range e.Headers {
+		n += uint64(len(h.Name)) + uint64(len(h.Value))
+	}
+	return n
+}
+
+// EncodeStreamEvent returns the bytes of e in a segment. The bytes of one
+// event are the same on every build: the headers are in increasing order
+// of the bytes of their names, and the encoding is deterministic. It fails
+// when two headers have the same name.
+func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
+	headers := slices.Clone(e.Headers)
+	slices.SortStableFunc(headers, func(a, b StreamHeader) int { return strings.Compare(a.Name, b.Name) })
+	msg := &internalv1.StreamEventRecord{
+		EventId:         e.EventID[:],
+		Seq:             e.Seq,
+		EmittedAtMicros: e.EmittedAt,
+		VisibleAtMicros: e.VisibleAt,
+		Type:            e.Type,
+		Headers:         make([]*internalv1.StreamEventHeader, len(headers)),
+		Payload:         e.Payload,
+	}
+	if e.HasTenant {
+		msg.Tenant = &e.Tenant
+	}
+	if e.HasOrderingKey {
+		msg.OrderingKey = &e.OrderingKey
+	}
+	if e.HasName {
+		msg.Name = &e.Name
+	}
+	for j, h := range headers {
+		if j > 0 && h.Name == headers[j-1].Name {
+			return nil, fmt.Errorf("encode the event %d: two headers have the same name of %d bytes", e.Seq, len(h.Name))
+		}
+		msg.Headers[j] = &internalv1.StreamEventHeader{Name: h.Name, Value: h.Value}
+	}
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(msg)
+	if err != nil {
+		return nil, fmt.Errorf("encode the event %d: %w", e.Seq, err)
+	}
+	return data, nil
+}
+
+// DecodeStreamEvent decodes the bytes of an event that EncodeStreamEvent
+// made. It fails when data is not such bytes: the event ID does not have 16
+// bytes, or the headers are not in increasing order of their names.
+func DecodeStreamEvent(data []byte) (StreamEvent, error) {
+	var msg internalv1.StreamEventRecord
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, &msg); err != nil {
+		return StreamEvent{}, fmt.Errorf("decode an event of %d bytes: %w", len(data), err)
+	}
+	if len(msg.GetEventId()) != 16 {
+		return StreamEvent{}, fmt.Errorf("decode the event %d: its event ID has %d bytes, want 16", msg.GetSeq(), len(msg.GetEventId()))
+	}
+	e := StreamEvent{
+		Seq:            msg.GetSeq(),
+		EmittedAt:      msg.GetEmittedAtMicros(),
+		VisibleAt:      msg.GetVisibleAtMicros(),
+		Type:           msg.GetType(),
+		HasTenant:      msg.Tenant != nil,
+		Tenant:         msg.GetTenant(),
+		HasOrderingKey: msg.OrderingKey != nil,
+		OrderingKey:    msg.GetOrderingKey(),
+		HasName:        msg.Name != nil,
+		Name:           msg.GetName(),
+		Payload:        msg.GetPayload(),
+	}
+	copy(e.EventID[:], msg.GetEventId())
+	if hs := msg.GetHeaders(); len(hs) > 0 {
+		e.Headers = make([]StreamHeader, len(hs))
+		for j, h := range hs {
+			if j > 0 && hs[j-1].GetName() >= h.GetName() {
+				return StreamEvent{}, fmt.Errorf("decode the event %d: its header %d is not after the header before it in the order of their names", e.Seq, j)
+			}
+			e.Headers[j] = StreamHeader{Name: h.GetName(), Value: h.GetValue()}
+		}
+	}
+	return e, nil
+}

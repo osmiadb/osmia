@@ -84,11 +84,13 @@ type Event struct {
 	// request ran. Only the end has them.
 	Finish string `json:"finish,omitempty"`
 	Cut    bool   `json:"cut,omitempty"`
-	// Code and Reason are the code and the reason of the error that ended a
-	// request, such as "already_exists" and "UNIQUE_VIOLATION". Reason is
-	// "" when the error has no reason.
-	Code   string `json:"code,omitempty"`
-	Reason string `json:"reason,omitempty"`
+	// Code, Reason, and ErrorLimit are the code, the reason, and the
+	// metadata "limit" field of the error that ended a request, such as
+	// "already_exists" and "UNIQUE_VIOLATION". Reason is "" when the error
+	// has no reason.
+	Code       string `json:"code,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	ErrorLimit string `json:"error_limit,omitempty"`
 	// Error is the error that ended the operation, or why its outcome is
 	// unknown.
 	Error string `json:"error,omitempty"`
@@ -207,8 +209,8 @@ type Op struct {
 	// Response is the answer of the server to a request whose outcome is
 	// OK, and for a Transaction, the results that the client got. Code and
 	// Reason are the code and the reason of the error that ended a request.
-	Response     *Response
-	Code, Reason string
+	Response                 *Response
+	Code, Reason, ErrorLimit string
 	// Finish and Cut are the Finish and the Cut of the end.
 	Finish string
 	Cut    bool
@@ -289,7 +291,7 @@ func Ops(h []Event) ([]Op, error) {
 			ended[ev.Op] = true
 			op := &ops[ev.Op]
 			op.Outcome, op.LSN, op.Error = o, ev.LSN, ev.Error
-			op.Response, op.Code, op.Reason, op.Ended = ev.Response, ev.Code, ev.Reason, i
+			op.Response, op.Code, op.Reason, op.ErrorLimit, op.Ended = ev.Response, ev.Code, ev.Reason, ev.ErrorLimit, i
 			op.Finish, op.Cut = ev.Finish, ev.Cut
 		default:
 			return nil, fmt.Errorf("event %d has the type %q; the types are invoke, step, ok, fail, and unknown", i, ev.Type)

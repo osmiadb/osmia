@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -360,6 +361,22 @@ func (b *batchRun) applyRules(t *catalog.Table, changes []rowChange) (failures, 
 				return 0, err
 			}
 			fails |= f
+		} else if ch.old != nil {
+			oldKey, err := rowKey(t, ch.old)
+			if err != nil {
+				return 0, err
+			}
+			newKey, err := rowKey(t, ch.new)
+			if err != nil {
+				return 0, err
+			}
+			if oldKey != newKey && !b.exists(t, oldKey) {
+				f, err := b.dependents(t, ch.old)
+				if err != nil {
+					return 0, err
+				}
+				fails |= f
+			}
 		}
 	}
 	if r.entries {
@@ -500,30 +517,66 @@ func (b *batchRun) dropped(t *catalog.Table) bool {
 func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 	hasBitmap := access.HasBitmapIndexes(t)
 	tbl := access.Table{Def: t}
-	for _, ch := range changes {
-		var oldTyped, newTyped []types.Value
-		var oldRawKey, newRawKey []byte
+	// Pre-resolve old row IDs before updating b.rowIDs so multi-row PK swaps
+	// read each row's pre-statement row ID.
+	type preparedEntry struct {
+		oldTyped, newTyped   []types.Value
+		oldRawKey, newRawKey []byte
+		oldRowID             uint64
+		sameTen              bool
+	}
+	preps := make([]preparedEntry, len(changes))
+	for i, ch := range changes {
+		var pe preparedEntry
 		var err error
 		if ch.old != nil {
-			oldTyped, err = typedRow(t, ch.old)
+			pe.oldTyped, err = typedRow(t, ch.old)
 			if err != nil {
 				return err
 			}
-			oldRawKey, _, err = tbl.EncodeRow(oldTyped)
+			pe.oldRawKey, _, err = tbl.EncodeRow(pe.oldTyped)
 			if err != nil {
 				return err
+			}
+			if hasBitmap {
+				if id, ok := b.rowIDs[string(pe.oldRawKey)]; ok {
+					pe.oldRowID = id
+				} else if sr, ok := b.m.rows[t.ID][string(pe.oldRawKey)]; ok {
+					pe.oldRowID = sr.rowID
+				}
 			}
 		}
 		if ch.new != nil {
-			newTyped, err = typedRow(t, ch.new)
+			pe.newTyped, err = typedRow(t, ch.new)
 			if err != nil {
 				return err
 			}
-			newRawKey, _, err = tbl.EncodeRow(newTyped)
+			pe.newRawKey, _, err = tbl.EncodeRow(pe.newTyped)
 			if err != nil {
 				return err
 			}
 		}
+		pe.sameTen = ch.old != nil && ch.new != nil
+		if pe.sameTen && t.HasTenant() {
+			if pos, ok := t.ColumnIndex(t.TenantColumn); ok {
+				pe.sameTen = types.Equal(pe.oldTyped[pos], pe.newTyped[pos])
+			}
+		}
+		preps[i] = pe
+	}
+	if hasBitmap {
+		for i, ch := range changes {
+			pe := preps[i]
+			if ch.old != nil && (ch.new == nil || !bytes.Equal(pe.oldRawKey, pe.newRawKey)) {
+				delete(b.rowIDs, string(pe.oldRawKey))
+				delete(b.expectedRowIDs, string(pe.oldRawKey))
+			}
+		}
+	}
+	for i, ch := range changes {
+		pe := preps[i]
+		oldTyped, newTyped := pe.oldTyped, pe.newTyped
+		oldRawKey, newRawKey := pe.oldRawKey, pe.newRawKey
 		oldU, err := uniqueKeySet(t, oldTyped)
 		if err != nil {
 			return err
@@ -545,29 +598,24 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 		if !hasBitmap {
 			continue
 		}
-		var oldRowID, newRowID uint64
+		oldRowID := pe.oldRowID
+		sameTen := pe.sameTen
+		var newRowID uint64
 		var isTransient bool
-		if ch.old != nil {
-			if id, ok := b.rowIDs[string(oldRawKey)]; ok {
-				oldRowID = id
-			} else if sr, ok := b.m.rows[t.ID][string(oldRawKey)]; ok {
-				oldRowID = sr.rowID
-			}
-		}
-		sameTen := ch.old != nil && ch.new != nil
-		if sameTen && t.HasTenant() {
-			if pos, ok := t.ColumnIndex(t.TenantColumn); ok {
-				sameTen = types.Equal(oldTyped[pos], newTyped[pos])
-			}
-		}
 		if ch.new != nil {
 			if sameTen {
 				newRowID = oldRowID
-			} else if sr, ok := b.ch.stored[string(newRawKey)]; ok {
-				newRowID = sr.rowID
+				if newRowID != 0 {
+					b.expectedRowIDs[string(newRawKey)] = newRowID
+				}
 			} else {
-				newRowID = b.takeTransientRowID(t, newRawKey)
-				isTransient = newRowID != 0
+				_, kt, _, kerr := keyspace.DecodeTableRowPrefix(newRawKey, t.HasTenant())
+				if kerr == nil {
+					if ctrKey, cerr := keyspace.RowIdCounterKey(uint64(t.ID), kt); cerr == nil {
+						b.rowIDCounters[string(ctrKey)] = true
+					}
+				}
+				newRowID, isTransient = b.takeNewRowID(t, newRawKey)
 			}
 			if newRowID != 0 {
 				b.rowIDs[string(newRawKey)] = newRowID
@@ -593,26 +641,36 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 		}
 		// row_id_map
 		if ch.old != nil && oldRowID != 0 && (ch.new == nil || !sameTen) {
-			b.entries[string(oldBE.RowIDMapKey)] = false
+			k := string(oldBE.RowIDMapKey)
+			b.entries[k] = false
+			delete(b.rowIDMapValues, k)
 		}
 		if ch.new != nil && newRowID != 0 && (ch.old == nil || !sameTen || !bytes.Equal(oldRawKey, newRawKey)) {
-			b.entries[string(newBE.RowIDMapKey)] = true
+			k := string(newBE.RowIDMapKey)
+			b.entries[k] = true
+			b.rowIDMapValues[k] = newBE.PKBytes
 		}
 		// 0x01 reverse entries
 		if ch.old != nil && oldRowID != 0 && (ch.new == nil || !sameTen) {
 			for _, rv := range oldBE.Reverse {
-				b.entries[string(rv.Key)] = false
+				k := string(rv.Key)
+				b.entries[k] = false
+				delete(b.revValues, k)
 			}
 		}
 		if ch.new != nil && newRowID != 0 && (ch.old == nil || !sameTen) {
 			for _, rv := range newBE.Reverse {
-				b.entries[string(rv.Key)] = true
+				k := string(rv.Key)
+				b.entries[k] = true
+				b.revValues[k] = rv.Value
 			}
 		}
 		if sameTen && oldRowID != 0 && newRowID != 0 {
 			for j := range oldBE.Reverse {
 				if !bytes.Equal(oldBE.Reverse[j].Value, newBE.Reverse[j].Value) {
-					b.entries[string(newBE.Reverse[j].Key)] = true
+					k := string(newBE.Reverse[j].Key)
+					b.entries[k] = true
+					b.revValues[k] = newBE.Reverse[j].Value
 				}
 			}
 		}
@@ -654,19 +712,25 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 	return nil
 }
 
-// takeTransientRowID returns the next row ID allocated and deleted within the
-// same batch for table t and the tenant of rawRowKey (discovered from deleted
-// row_id_map keys in b.ch.entries whose row IDs did not exist before the batch).
-func (b *batchRun) takeTransientRowID(t *catalog.Table, rawRowKey []byte) uint64 {
-	if !b.transientInit[t.ID] {
-		b.transientInit[t.ID] = true
+// takeNewRowID returns the next newly allocated row ID in ascending order for
+// table t and the tenant of rawRowKey (discovered from newly created rows in
+// b.ch.stored and deleted transient row_id_map entries in b.ch.entries). It
+// also reports whether that row ID was deleted before commit (transient).
+func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, bool) {
+	if !b.newRowIDsInit[t.ID] {
+		b.newRowIDsInit[t.ID] = true
 		type tenantRowID struct {
 			tenant string
 			rowID  uint64
 		}
-		existing := map[tenantRowID]bool{}
+		preExisting := map[tenantRowID]bool{}
 		for rawKey, sr := range b.m.rows[t.ID] {
 			if sr.rowID == 0 {
+				continue
+			}
+			if slices.ContainsFunc(b.ch.ranges, func(dr logentry.TableDeleteRange) bool {
+				return (keyspace.Span{Start: dr.Lower, End: dr.Upper}).Contains([]byte(rawKey))
+			}) {
 				continue
 			}
 			_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.HasTenant())
@@ -674,40 +738,66 @@ func (b *batchRun) takeTransientRowID(t *catalog.Table, rawRowKey []byte) uint64
 				continue
 			}
 			tnID, _ := kt.ID()
-			existing[tenantRowID{tenant: tnID, rowID: sr.rowID}] = true
+			preExisting[tenantRowID{tenant: tnID, rowID: sr.rowID}] = true
+		}
+		seen := map[tenantRowID]bool{}
+		for rawKey, sr := range b.ch.stored {
+			if sr.rowID == 0 || b.ch.rowTables[rawKey] != t {
+				continue
+			}
+			_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.HasTenant())
+			if err != nil {
+				continue
+			}
+			tnID, _ := kt.ID()
+			tr := tenantRowID{tenant: tnID, rowID: sr.rowID}
+			if preExisting[tr] || seen[tr] {
+				continue
+			}
+			seen[tr] = true
+			tk := transientKey{table: t.ID, tenant: tnID}
+			b.newRowIDs[tk] = append(b.newRowIDs[tk], sr.rowID)
 		}
 		for k, written := range b.ch.entries {
 			if written || !bytes.HasPrefix([]byte(k), keys.RowIdMap.Tag()) {
 				continue
 			}
 			tid, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(k), t.HasTenant())
-			if err != nil || catalog.ObjectID(tid) != t.ID {
+			if err != nil || catalog.ObjectID(tid) != t.ID || rid == 0 {
 				continue
 			}
 			tnID, _ := kt.ID()
-			if existing[tenantRowID{tenant: tnID, rowID: rid}] {
+			tr := tenantRowID{tenant: tnID, rowID: rid}
+			if preExisting[tr] || seen[tr] {
 				continue
 			}
+			seen[tr] = true
 			tk := transientKey{table: t.ID, tenant: tnID}
-			b.transientRowIDs[tk] = append(b.transientRowIDs[tk], rid)
+			b.newRowIDs[tk] = append(b.newRowIDs[tk], rid)
 		}
-		for tk := range b.transientRowIDs {
-			slices.Sort(b.transientRowIDs[tk])
+		for tk := range b.newRowIDs {
+			slices.Sort(b.newRowIDs[tk])
 		}
 	}
 	_, kt, _, err := keyspace.DecodeTableRowPrefix(rawRowKey, t.HasTenant())
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	tnID, _ := kt.ID()
 	tk := transientKey{table: t.ID, tenant: tnID}
-	ids := b.transientRowIDs[tk]
+	ids := b.newRowIDs[tk]
 	if len(ids) == 0 {
-		return 0
+		return 0, false
 	}
 	rid := ids[0]
-	b.transientRowIDs[tk] = ids[1:]
-	return rid
+	b.newRowIDs[tk] = ids[1:]
+	mapKey, merr := keyspace.RowIdMapKey(uint64(t.ID), kt, rid)
+	var isTransient bool
+	if merr == nil {
+		written, ok := b.ch.entries[string(mapKey)]
+		isTransient = ok && !written
+	}
+	return rid, isTransient
 }
 
 // uniqueKeySet returns the unique entry keys of the row typed of t, or none
@@ -757,6 +847,17 @@ func typedValue(v Value, t types.Type) (types.Value, error) {
 		return types.Uint64Value(*v.Uint64), nil
 	case types.String:
 		return types.StringValue(*v.String), nil
+	case types.Array:
+		elems := make([]types.Value, len(*v.Array))
+		elemType := t.Elem().ValueType()
+		for i, e := range *v.Array {
+			tv, err := typedValue(e, elemType)
+			if err != nil {
+				return types.Value{}, err
+			}
+			elems[i] = tv
+		}
+		return types.ArrayValue(elems), nil
 	}
 	return types.Value{}, notRunForm("a value of the kind %s in a table with entries", v.kind())
 }

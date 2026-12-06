@@ -52,16 +52,18 @@ import (
 
 // The tables of the load of the rules of the tables.
 const (
-	npTable = "np"
-	ncTable = "nc"
-	apTable = "ap"
-	acTable = "ac"
-	emTable = "em"
+	npTable  = "np"
+	ncTable  = "nc"
+	apTable  = "ap"
+	acTable  = "ac"
+	emTable  = "em"
+	bmTable  = "bm"
+	tbmTable = "tn_bm"
 )
 
 // The statements that create the tables of the load of the rules of the
 // tables, in the order of the setup: a table comes before the tables whose
-// links name it, and an index after its table.
+// links name it.
 var createRuleTables = []string{
 	"CREATE TABLE " + npTable + " (id INT64, u Nullable(INT64), c INT64, w STRING, PRIMARY KEY (id), UNIQUE (u), INDEX (c))",
 	"CREATE TABLE " + ncTable + " (id INT64, p REF(" + npTable + "), w STRING, PRIMARY KEY (id))",
@@ -69,13 +71,26 @@ var createRuleTables = []string{
 		"PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + "), INDEX (d)) TENANT BY g",
 	"CREATE TABLE " + acTable + " (g STRING, p REF(" + apTable + "), k INT64, w STRING, PRIMARY KEY (p, k)) TENANT BY g",
 	"CREATE TABLE " + emTable + " (g STRING, id INT64, m Nullable(REF(" + emTable + ")), w STRING, PRIMARY KEY (id)) TENANT BY g",
+	"CREATE TABLE " + bmTable + " (id INT64, cat INT64, flag Nullable(BOOL), tags Array(STRING), p Nullable(REF(" + npTable + ")), w STRING, " +
+		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags))",
+	"CREATE TABLE " + tbmTable + " (g STRING, id INT64, cat INT64, flag Nullable(BOOL), tags Array(INT64), p Nullable(REF(" + apTable + ")), w STRING, " +
+		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags)) TENANT BY g",
 }
 
 // ruleTables are the names of the tables of the load of the rules of the
 // tables, and ruleTenantTables those of them with the tenant column g.
 var (
-	ruleTables       = []string{npTable, ncTable, apTable, acTable, emTable}
-	ruleTenantTables = []string{apTable, acTable, emTable}
+	ruleTables       = []string{npTable, ncTable, apTable, acTable, emTable, bmTable, tbmTable}
+	ruleTenantTables = []string{apTable, acTable, emTable, tbmTable}
+)
+
+// bmSetupRows is the number of hot rows populated in bmTable and per tenant in
+// tbmTable during setup. bmTable also holds one permanent sentinel row at id = -1
+// that writes never delete so bitmap working-memory probes always hit non-empty
+// index bitmaps.
+const (
+	bmSetupRows   = 6
+	bmSentinelKey = -1
 )
 
 // apMaxAmount is the largest n of a row of apTable that its CHECK on d
@@ -127,16 +142,40 @@ func ruleCreateSteps() []Step {
 // of the load of the rules.
 func (p *planner) ruleSharedSetup() []Step {
 	l := p.rules
-	var np, nc tuples
+	var np, nc, bm tuples
 	for i := range l.hot {
 		np.add(Int64Value(int64(i)), Int64Value(int64(i)), Int64Value(int64(i%2)), p.writer())
 		if i%2 == 0 {
 			nc.add(Int64Value(int64(i)), Int64Value(int64(i)), p.writer())
 		}
 	}
+	bm.add(Int64Value(bmSentinelKey), Int64Value(0), BoolValue(true), ArrayValue(StringValue("a"), StringValue("b")), NullValue(), p.writer())
+	initStrTags := []Value{
+		ArrayValue(StringValue("a"), StringValue("b")),
+		ArrayValue(StringValue("b"), StringValue("c")),
+		ArrayValue(),
+		ArrayValue(StringValue("a"), StringValue("a"), StringValue("c")),
+		ArrayValue(StringValue("b")),
+		ArrayValue(StringValue("a"), StringValue("c")),
+	}
+	for i := range bmSetupRows {
+		flag := NullValue()
+		switch i % 3 {
+		case 0:
+			flag = BoolValue(true)
+		case 1:
+			flag = BoolValue(false)
+		}
+		ref := NullValue()
+		if i%2 == 0 {
+			ref = Int64Value(int64(i % l.hot))
+		}
+		bm.add(Int64Value(int64(i)), Int64Value(int64(i%3)), flag, initStrTags[i], ref, p.writer())
+	}
 	return []Step{
 		np.step("INSERT INTO " + npTable + " (id, u, c, w)"),
 		nc.step("INSERT INTO " + ncTable + " (id, p, w)"),
+		bm.step("INSERT INTO " + bmTable + " (id, cat, flag, tags, p, w)"),
 	}
 }
 
@@ -144,7 +183,7 @@ func (p *planner) ruleSharedSetup() []Step {
 // rule tables for tn.
 func (p *planner) ruleTenantSetup(_ string) []Step {
 	l := p.rules
-	var ap, ac, em tuples
+	var ap, ac, em, tbm tuples
 	for i := range l.hot {
 		ap.add(Int64Value(int64(startAmount-10*(i%2))), p.writer())
 		if i%2 == 1 {
@@ -158,10 +197,33 @@ func (p *planner) ruleTenantSetup(_ string) []Step {
 		}
 		em.add(Int64Value(int64(i)), m, p.writer())
 	}
+	initIntTags := []Value{
+		ArrayValue(Int64Value(1), Int64Value(2)),
+		ArrayValue(Int64Value(2), Int64Value(3)),
+		ArrayValue(),
+		ArrayValue(Int64Value(1), Int64Value(1), Int64Value(3)),
+		ArrayValue(Int64Value(2)),
+		ArrayValue(Int64Value(1), Int64Value(3)),
+	}
+	for i := range bmSetupRows {
+		flag := NullValue()
+		switch i % 3 {
+		case 0:
+			flag = BoolValue(true)
+		case 1:
+			flag = BoolValue(false)
+		}
+		ref := NullValue()
+		if i%2 == 0 {
+			ref = Int64Value(int64(1 + (i % l.hot)))
+		}
+		tbm.add(Int64Value(int64(i)), Int64Value(int64(i%3)), flag, initIntTags[i], ref, p.writer())
+	}
 	return []Step{
 		ap.step("INSERT INTO " + apTable + " (n, w)"),
 		ac.step("INSERT INTO " + acTable + " (p, k, w)"),
 		em.step("INSERT INTO " + emTable + " (id, m, w)"),
+		tbm.step("INSERT INTO " + tbmTable + " (id, cat, flag, tags, p, w)"),
 	}
 }
 
@@ -245,6 +307,42 @@ func (p *planner) uniqueValue(rng *rand.Rand) Value {
 // emKey returns a key of emTable among the rows of the setup.
 func emKey(rng *rand.Rand) Value { return Int64Value(int64(rng.IntN(emRows))) }
 
+// bmKey returns a hot non-sentinel key of bmTable or tbmTable (0..bmSetupRows-1).
+func bmKey(rng *rand.Rand) Value { return Int64Value(int64(rng.IntN(bmSetupRows))) }
+
+// bmFlag returns a Nullable(BOOL) value for bmTable or tbmTable.
+func bmFlag(rng *rand.Rand) Value {
+	switch rng.IntN(3) {
+	case 0:
+		return BoolValue(true)
+	case 1:
+		return BoolValue(false)
+	default:
+		return NullValue()
+	}
+}
+
+// bmStrTags returns an Array(STRING) tag list (including empty arrays and duplicates).
+func bmStrTags(rng *rand.Rand) Value {
+	pool := []string{"a", "b", "c", "d"}
+	n := rng.IntN(4)
+	elems := make([]Value, n)
+	for i := range n {
+		elems[i] = StringValue(pool[rng.IntN(len(pool))])
+	}
+	return ArrayValue(elems...)
+}
+
+// bmIntTags returns an Array(INT64) tag list (including empty arrays and duplicates).
+func bmIntTags(rng *rand.Rand) Value {
+	n := rng.IntN(4)
+	elems := make([]Value, n)
+	for i := range n {
+		elems[i] = Int64Value(int64(1 + rng.IntN(4)))
+	}
+	return ArrayValue(elems...)
+}
+
 // ruleWrite returns statements that write the tables of the rules in a batch
 // with the tenant ID tn, or with none when tn is "", and the number of the
 // rows at the keys of the batch alone that they insert. The rows of the
@@ -272,9 +370,9 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		}
 		return ts.step("INSERT INTO " + name + " (" + columns + ")")
 	}
-	choice := rng.IntN(46)
+	choice := rng.IntN(72)
 	if tn != "" {
-		choice = 46 + rng.IntN(54)
+		choice = 72 + rng.IntN(82)
 	}
 	switch k := choice; {
 	case k < 14:
@@ -301,32 +399,61 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		return []Step{del}, 0
 	case k < 46:
 		return []Step{insert(npTable, "id, u, c, w", 1, func(int) []Value { return []Value{p.npHot(rng), NullValue(), Int64Value(0), w} })}, 0
-	case k < 57:
+	case k < 55:
+		// INSERT into shared multi-index bitmap table bm.
+		n := 1 + rng.IntN(2)
+		return []Step{insert(bmTable, "id, cat, flag, tags, p, w", n, func(j int) []Value {
+			id := p.newKey(row + j)
+			if j == 0 && rng.IntN(3) == 0 {
+				id = bmKey(rng)
+			}
+			ref := NullValue()
+			if rng.IntN(3) == 0 {
+				ref = p.npHot(rng)
+			}
+			return []Value{id, Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmStrTags(rng), ref, w}
+		})}, n
+	case k < 63:
+		// UPDATE multiple single-column bitmap indexes on bm.
+		return []Step{{
+			SQL:    "UPDATE " + bmTable + " SET cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
+			Params: []Value{Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmStrTags(rng), w, bmKey(rng)},
+		}}, 0
+	case k < 66:
+		// PK-moving UPDATE on bm preserving internal row_id.
+		return []Step{{
+			SQL:    "UPDATE " + bmTable + " SET id = ?, cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
+			Params: []Value{p.newKey(row), Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmStrTags(rng), w, bmKey(rng)},
+		}}, 1
+	case k < 72:
+		// DELETE hot non-sentinel row from bm.
+		return []Step{{SQL: "DELETE FROM " + bmTable + " WHERE id = ?", Params: []Value{bmKey(rng)}}}, 0
+	case k < 83:
 		s := insert(apTable, "n, w", 1+rng.IntN(2), func(int) []Value { return []Value{Int64Value(startAmount), w} })
 		if rng.IntN(2) == 0 {
 			s.SQL += " RETURNING id, n, d"
 		}
 		return []Step{s}, 0
-	case k < 68:
+	case k < 94:
 		s := Step{SQL: "UPDATE " + apTable + " SET n = n + ?, w = ? WHERE id = ?", Params: []Value{Int64Value(int64(rng.IntN(121) - 60)), w, p.apHot(rng)}}
 		if rng.IntN(3) == 0 {
 			s.SQL += " RETURNING id, n, d"
 		}
 		return []Step{s}, 0
-	case k < 77:
+	case k < 103:
 		n := 1 + rng.IntN(2)
 		return []Step{insert(acTable, "p, k, w", n, func(j int) []Value { return []Value{p.apHot(rng), p.newKey(row + j), w} })}, n
-	case k < 82:
+	case k < 108:
 		id := p.apHot(rng)
 		del := Step{SQL: "DELETE FROM " + apTable + " WHERE id = ?", Params: []Value{id}}
 		if rng.IntN(2) == 0 {
 			return []Step{{SQL: "DELETE FROM " + acTable + " WHERE p = ?", Params: []Value{id}}, del}, 0
 		}
 		return []Step{del}, 0
-	case k < 88:
+	case k < 114:
 		id := emKey(rng)
 		return []Step{{SQL: "DELETE FROM " + emTable + " WHERE id = ? OR m = ?", Params: []Value{id, id}}}, 0
-	case k < 94:
+	case k < 120:
 		id, n := emKey(rng), 0
 		if rng.IntN(2) == 0 {
 			id, n = p.newKey(row), 1
@@ -336,18 +463,59 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 			m = emKey(rng)
 		}
 		return []Step{insert(emTable, "id, m, w", 1, func(int) []Value { return []Value{id, m, w} })}, n
+	case k < 126:
+		m := NullValue()
+		if rng.IntN(4) > 0 {
+			m = emKey(rng)
+		}
+		return []Step{{SQL: "UPDATE " + emTable + " SET m = ?, w = ? WHERE id = ?", Params: []Value{m, w, emKey(rng)}}}, 0
+	case k < 135:
+		// INSERT into tenanted multi-index bitmap table tn_bm.
+		n := 1 + rng.IntN(2)
+		return []Step{insert(tbmTable, "id, cat, flag, tags, p, w", n, func(j int) []Value {
+			id := p.newKey(row + j)
+			if j == 0 && rng.IntN(3) == 0 {
+				id = bmKey(rng)
+			}
+			ref := NullValue()
+			if rng.IntN(3) == 0 {
+				ref = p.apHot(rng)
+			}
+			return []Value{id, Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), ref, w}
+		})}, n
+	case k < 143:
+		// UPDATE multiple single-column bitmap indexes on tn_bm.
+		return []Step{{
+			SQL:    "UPDATE " + tbmTable + " SET cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
+			Params: []Value{Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), w, bmKey(rng)},
+		}}, 0
+	case k < 146:
+		// PK-moving UPDATE on tn_bm preserving internal row_id.
+		return []Step{{
+			SQL:    "UPDATE " + tbmTable + " SET id = ?, cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
+			Params: []Value{p.newKey(row), Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), w, bmKey(rng)},
+		}}, 1
+	case k < 152:
+		// DELETE hot row from tn_bm.
+		return []Step{{SQL: "DELETE FROM " + tbmTable + " WHERE id = ?", Params: []Value{bmKey(rng)}}}, 0
+	default:
+		// TRUNCATE tn_bm (FOR TENANT or scoped) + re-insert verifying row_id non-reuse.
+		trunc := Step{SQL: "TRUNCATE TABLE " + tbmTable}
+		if rng.IntN(2) == 0 {
+			trunc = Step{SQL: "TRUNCATE TABLE " + tbmTable + " FOR TENANT ?", Params: []Value{StringValue(tn)}}
+		}
+		ins := insert(tbmTable, "id, cat, flag, tags, p, w", 2, func(j int) []Value {
+			return []Value{Int64Value(int64(j)), Int64Value(int64(j % 3)), bmFlag(rng), bmIntTags(rng), NullValue(), w}
+		})
+		return []Step{trunc, ins}, 0
 	}
-	m := NullValue()
-	if rng.IntN(4) > 0 {
-		m = emKey(rng)
-	}
-	return []Step{{SQL: "UPDATE " + emTable + " SET m = ?, w = ? WHERE id = ?", Params: []Value{m, w, emKey(rng)}}}, 0
 }
 
 // ruleRead returns a read of the tables of the rules: a read that follows
 // links with paths, reads the children of each row with ARRAY(<query>) or
-// counts them, narrows its rows with IN (<query>), or narrows them with an
-// index or a unique constraint.
+// counts them, narrows its rows with IN (<query>), narrows them with an
+// index or a unique constraint, or combines multiple single-column bitmap
+// indexes with AND, OR, NOT, and Array(T) predicates.
 func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 	g := &queryGen{p: p, r: rng, tn: tn, queryOnly: queryOnly}
 	where := func(cond string, v Value) {
@@ -356,12 +524,12 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 			g.v(v)
 		}
 	}
-	choice := rng.IntN(10)
+	choice := rng.IntN(16)
 	switch {
 	case tn != "":
-		choice = 4 + rng.IntN(6)
+		choice = 7 + rng.IntN(9)
 	case !queryOnly:
-		choice = rng.IntN(4)
+		choice = rng.IntN(7)
 	}
 	switch choice {
 	case 0:
@@ -391,25 +559,76 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 			g.v(Int64Value(lo + 1 + int64(rng.IntN(2))))
 		}
 	case 4:
+		// Shared multi-index AND/OR with Array(STRING) has().
+		g.w("SELECT x.id, x.cat, x.flag, x.tags FROM ", bmTable, " AS x WHERE (x.cat = ")
+		g.v(Int64Value(int64(rng.IntN(3))))
+		g.w(" OR x.cat = ")
+		g.v(Int64Value(int64(rng.IntN(3))))
+		g.w(") AND (x.flag = true OR has(x.tags, ")
+		g.v(StringValue([]string{"a", "b", "c"}[rng.IntN(3)]))
+		g.w("))")
+	case 5:
+		// Shared multi-index NOT + has_any().
+		g.w("SELECT x.id, x.cat, x.flag, x.tags FROM ", bmTable, " AS x WHERE NOT (x.flag = false) AND has_any(x.tags, ARRAY[")
+		g.v(StringValue([]string{"a", "b"}[rng.IntN(2)]))
+		g.w(", ")
+		g.v(StringValue([]string{"c", "d"}[rng.IntN(2)]))
+		g.w("])")
+	case 6:
+		// Shared REF + has_all() OR combination.
+		g.w("SELECT x.id, x.cat, x.p, x.p.c, x.tags FROM ", bmTable, " AS x WHERE x.p = ")
+		g.v(p.npHot(rng))
+		g.w(" OR has_all(x.tags, ARRAY[")
+		g.v(StringValue("a"))
+		g.w(", ")
+		g.v(StringValue([]string{"b", "c"}[rng.IntN(2)]))
+		g.w("])")
+	case 7:
 		lo := int64(2 * (startAmount - 60 + rng.IntN(121)))
 		g.w("SELECT x.id, x.n, x.d FROM ", apTable, " AS x WHERE x.d >= ")
 		g.v(Int64Value(lo))
 		g.w(" AND x.d < ")
 		g.v(Int64Value(lo + int64(2+rng.IntN(60))))
-	case 5:
+	case 8:
 		g.w("SELECT x.id, x.n, x.d, ARRAY(SELECT c.k FROM ", acTable, " AS c WHERE c.p = x.id ORDER BY k) AS ks, ",
 			"(SELECT count(*) FROM ", acTable, " AS c WHERE c.p = x.id) AS cn FROM ", apTable, " AS x")
 		where("x.id = ", p.apHot(rng))
-	case 6:
+	case 9:
 		g.w("SELECT c.p, c.k, c.p.n, c.p.d FROM ", acTable, " AS c")
 		where("c.p = ", p.apHot(rng))
-	case 7:
+	case 10:
 		g.w(pathsAndChildren)
 		where("e.id = ", emKey(rng))
-	case 8:
+	case 11:
 		g.w("SELECT c.k, c.w FROM ", acTable, " AS c WHERE c.p IN (SELECT x.id FROM ", apTable, " AS x WHERE x.d >= ")
 		g.v(Int64Value(int64(2 * startAmount)))
 		g.w(")")
+	case 12:
+		// Tenanted multi-index range + IS NULL / has() OR combination.
+		lo := int64(rng.IntN(3))
+		g.w("SELECT x.g, x.id, x.cat, x.flag, x.tags FROM ", tbmTable, " AS x WHERE x.cat >= ")
+		g.v(Int64Value(lo))
+		g.w(" AND x.cat < ")
+		g.v(Int64Value(lo + 2))
+		g.w(" AND (x.flag IS NULL OR has(x.tags, ")
+		g.v(Int64Value(int64(1 + rng.IntN(3))))
+		g.w("))")
+	case 13:
+		// Tenanted multi-index NOT + has_any().
+		g.w("SELECT x.g, x.id, x.cat, x.flag, x.tags FROM ", tbmTable, " AS x WHERE NOT (x.flag = false) AND has_any(x.tags, ARRAY[")
+		g.v(Int64Value(int64(1 + rng.IntN(2))))
+		g.w(", ")
+		g.v(Int64Value(int64(3 + rng.IntN(2))))
+		g.w("])")
+	case 14:
+		// Tenanted REF + has_all() OR combination.
+		g.w("SELECT x.g, x.id, x.cat, x.p, x.p.d, x.tags FROM ", tbmTable, " AS x WHERE x.p = ")
+		g.v(p.apHot(rng))
+		g.w(" OR has_all(x.tags, ARRAY[")
+		g.v(Int64Value(1))
+		g.w(", ")
+		g.v(Int64Value(int64(2 + rng.IntN(2))))
+		g.w("])")
 	default:
 		g.w("SELECT x.id, x.g, x.n FROM ", apTable, " AS x WHERE x.id = ")
 		g.v(p.apHot(rng))

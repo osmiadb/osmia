@@ -48,6 +48,10 @@ type Request struct {
 	// PageProbe says that the request intentionally sends an invalid or
 	// mismatched page_token expecting INVALID_VALUE.
 	PageProbe bool `json:"page_probe,omitempty"`
+	// BitmapMemProbe says that the request intentionally exercises bitmap
+	// combination over the 64 MiB statement_memory limit expecting
+	// SIZE_LIMIT_EXCEEDED with limit=statement_memory.
+	BitmapMemProbe bool `json:"bitmap_mem_probe,omitempty"`
 	// Steps are the statements of a batch, the one statement of a Query, or
 	// the statements that a Transaction sent. A Transaction decides each
 	// statement after the results of the statements before it, so the start

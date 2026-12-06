@@ -320,3 +320,130 @@ func TestCountTxScenesCountsPaginatedQueryOverlapsWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestCountTxScenesCountsBitmapScenes(t *testing.T) {
+	pageQuery := func(w, life, chain, invoked, ended int, tn, sql string) Op {
+		return Op{
+			Worker: w,
+			Request: &Request{
+				Method:    MethodQuery,
+				Life:      life,
+				Tenant:    tn,
+				PageChain: chain,
+				Steps:     []Step{{SQL: sql, PageSize: 2, PageDir: PageForward}},
+			},
+			Outcome: OK,
+			Invoked: invoked,
+			Ended:   ended,
+		}
+	}
+	writeOp := func(w, life, invoked, ended int, method, tn, sql string) Op {
+		return Op{
+			Worker: w,
+			Request: &Request{
+				Method: method,
+				Life:   life,
+				Tenant: tn,
+				Steps:  []Step{{SQL: sql}},
+			},
+			Outcome: OK,
+			Invoked: invoked,
+			Ended:   ended,
+		}
+	}
+	memProbe := func(w, life, invoked, ended int, outcome Outcome, reason, limit string) Op {
+		return Op{
+			Worker: w,
+			Request: &Request{
+				Method:         MethodQuery,
+				Life:           life,
+				BitmapMemProbe: true,
+				Steps:          []Step{{SQL: "SELECT w FROM bm WHERE cat = 0"}},
+			},
+			Outcome:    outcome,
+			Reason:     reason,
+			ErrorLimit: limit,
+			Invoked:    invoked,
+			Ended:      ended,
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		ops  []Op
+		want Scenes
+	}{
+		{
+			name: "concurrent bitmap INSERT, UPDATE, and DELETE on bm",
+			ops: []Op{
+				writeOp(0, 0, 0, 5, MethodExecuteTx, "", "INSERT INTO bm (id, cat, flag, tags, p, w) VALUES (9, 1, true, ARRAY['a'], NULL, 'w')"),
+				writeOp(1, 0, 1, 2, MethodExecuteTx, "", "UPDATE bm SET cat = 2 WHERE id = 1"),
+				writeOp(2, 0, 3, 4, MethodExecuteTx, "", "DELETE FROM bm WHERE id = 2"),
+			},
+			want: Scenes{SceneBitmapIndexConcurrentWrites: 1},
+		},
+		{
+			name: "concurrent bitmap INSERT, UPDATE, and DELETE on tenanted tn_bm",
+			ops: []Op{
+				writeOp(0, 0, 0, 5, MethodExecuteTx, "a", "DELETE FROM tn_bm WHERE id = 1"),
+				writeOp(1, 0, 1, 2, MethodTransaction, "a", "INSERT INTO tn_bm (id, cat, flag, tags, p, w) VALUES (9, 1, true, ARRAY[1], NULL, 'w')"),
+				writeOp(2, 0, 3, 4, MethodExecuteTx, "a", "UPDATE tn_bm SET cat = 3 WHERE id = 2"),
+			},
+			want: Scenes{SceneBitmapIndexConcurrentWrites: 1},
+		},
+		{
+			name: "multi-page multi-filter bitmap query overlaps concurrent INSERT and DELETE",
+			ops: []Op{
+				pageQuery(0, 0, 1, 0, 1, "", "SELECT id, cat FROM bm WHERE (cat = 0 OR cat = 1) AND flag = true ORDER BY id ASC"),
+				writeOp(1, 0, 2, 3, MethodExecuteTx, "", "INSERT INTO bm (id, cat, flag, tags, p, w) VALUES (9, 1, true, ARRAY['a'], NULL, 'w')"),
+				writeOp(2, 0, 3, 4, MethodExecuteTx, "", "DELETE FROM bm WHERE id = 0"),
+				pageQuery(0, 0, 1, 5, 6, "", "SELECT id, cat FROM bm WHERE (cat = 0 OR cat = 1) AND flag = true ORDER BY id ASC"),
+			},
+			want: Scenes{SceneBitmapPaginatedMultiFilterOverlapsWrites: 1},
+		},
+		{
+			name: "bitmap working-memory probe fails with statement_memory while another worker succeeds",
+			ops: []Op{
+				memProbe(0, 0, 0, 3, Fail, "SIZE_LIMIT_EXCEEDED", "statement_memory"),
+				writeOp(1, 0, 1, 2, MethodExecuteTx, "", "UPDATE t0 SET n = 1 WHERE k = 1"),
+			},
+			want: Scenes{SceneBitmapWorkingMemoryLimitExceeded: 1},
+		},
+		{
+			name: "negative cases do not count any bitmap scene",
+			ops: []Op{
+				// Unindexed table t0 does not count for concurrent bitmap writes.
+				writeOp(0, 0, 0, 3, MethodExecuteTx, "", "INSERT INTO t0 (k, w, b, n) VALUES (9, 'w', true, 1)"),
+				writeOp(1, 0, 1, 2, MethodExecuteTx, "", "UPDATE t0 SET n = 2 WHERE k = 1"),
+				writeOp(2, 0, 1, 2, MethodExecuteTx, "", "DELETE FROM t0 WHERE k = 2"),
+				// Missing DELETE on bm does not count.
+				writeOp(0, 0, 4, 7, MethodExecuteTx, "", "INSERT INTO bm (id, cat, flag, tags, p, w) VALUES (9, 1, true, ARRAY['a'], NULL, 'w')"),
+				writeOp(1, 0, 5, 6, MethodExecuteTx, "", "UPDATE bm SET cat = 3 WHERE id = 2"),
+				// Different tenants on tn_bm do not count.
+				writeOp(0, 0, 8, 11, MethodExecuteTx, "a", "INSERT INTO tn_bm (id, cat, flag, tags, p, w) VALUES (9, 1, true, ARRAY[1], NULL, 'w')"),
+				writeOp(1, 0, 9, 10, MethodExecuteTx, "b", "UPDATE tn_bm SET cat = 2 WHERE id = 1"),
+				writeOp(2, 0, 9, 10, MethodExecuteTx, "b", "DELETE FROM tn_bm WHERE id = 1"),
+				// Single-predicate paginated query on bm does not count as multi-filter.
+				pageQuery(0, 0, 2, 12, 13, "", "SELECT id FROM bm WHERE cat = 0 ORDER BY id ASC"),
+				writeOp(1, 0, 14, 15, MethodExecuteTx, "", "INSERT INTO bm (id, cat, flag, tags, p, w) VALUES (9, 1, true, ARRAY['a'], NULL, 'w')"),
+				writeOp(2, 0, 14, 15, MethodExecuteTx, "", "DELETE FROM bm WHERE id = 0"),
+				pageQuery(0, 0, 2, 16, 17, "", "SELECT id FROM bm WHERE cat = 0 ORDER BY id ASC"),
+				// Memory probe with wrong limit or without concurrent OK op on another worker does not count.
+				memProbe(0, 0, 18, 19, Fail, "SIZE_LIMIT_EXCEEDED", "other_limit"),
+				memProbe(0, 0, 20, 21, Fail, "SIZE_LIMIT_EXCEEDED", "statement_memory"),
+			},
+			want: Scenes{},
+		},
+	} {
+		got := countTxScenes(tc.ops, 30)
+		for _, name := range []string{
+			SceneBitmapIndexConcurrentWrites,
+			SceneBitmapPaginatedMultiFilterOverlapsWrites,
+			SceneBitmapWorkingMemoryLimitExceeded,
+		} {
+			if got[name] != tc.want[name] {
+				t.Errorf("%s: %s = %d, want %d", tc.name, name, got[name], tc.want[name])
+			}
+		}
+	}
+}

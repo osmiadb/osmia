@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"slices"
@@ -8,7 +9,10 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -126,21 +130,68 @@ func (c *txChecker) checkEntryWrites(b *batchRun, ch *entryChanges, add func(inv
 			add("TX-2", "deletes the entry %x, which its statements write", key)
 		case got != want:
 			add("TX-2", "writes the entry %x, which its statements delete", key)
+		case want:
+			if wantPK, ok := b.rowIDMapValues[key]; ok {
+				if !bytes.Equal(ch.entryValues[key], wantPK) {
+					add("TX-2", "writes row_id_map entry %x with %x, want %x", key, ch.entryValues[key], wantPK)
+				}
+			}
+			if wantRev, ok := b.revValues[key]; ok {
+				if !bytes.Equal(ch.entryValues[key], wantRev) {
+					add("TX-2", "writes reverse bitmap entry %x with %x, want %x", key, ch.entryValues[key], wantRev)
+				}
+			}
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(b.bitmapDeltas)) {
 		want := b.bitmapDeltas[key]
+		var baseBytes []byte
+		wiped := false
+		for _, r := range b.ranges {
+			if (keyspace.Span{Start: r.Lower, End: r.Upper}).Contains([]byte(key)) {
+				wiped = true
+				break
+			}
+		}
+		if !wiped {
+			baseBytes = c.model.fwdChunks[key]
+		}
+		wantBytes, werr := bitmap.ApplyChunk(baseBytes, want.set, want.clear)
+		if werr != nil {
+			add("TX-2", "cannot compute expected forward bitmap chunk %x: %v", key, werr)
+			continue
+		}
 		got, written := ch.entries[key]
 		if !written {
-			if len(want.set) > 0 {
-				add("TX-2", "does not write the entry %x of its statements", key)
-			} else if !want.transient {
-				add("TX-2", "does not update the entry %x of its statements", key)
+			if len(want.set) > 0 || !bytes.Equal(baseBytes, wantBytes) || !want.transient {
+				if len(want.set) > 0 {
+					add("TX-2", "does not write the entry %x of its statements", key)
+				} else {
+					add("TX-2", "does not update the entry %x of its statements", key)
+				}
 			}
 			continue
 		}
-		if len(want.set) > 0 && !got {
-			add("TX-2", "deletes the entry %x, which its statements write", key)
+		if got {
+			gotBytes := ch.entryValues[key]
+			if len(gotBytes) == 0 {
+				add("TX-2", "writes empty forward bitmap entry %x", key)
+				continue
+			}
+			dec, derr := bitmap.DecodeChunk(gotBytes)
+			if derr != nil {
+				add("TX-2", "writes non-canonical forward bitmap entry %x: %v", key, derr)
+				continue
+			}
+			if !bytes.Equal(gotBytes, dec.Encode()) {
+				add("TX-2", "writes non-canonical forward bitmap entry %x", key)
+				continue
+			}
+			if !bytes.Equal(gotBytes, wantBytes) {
+				add("TX-2", "writes forward bitmap entry %x with %x, want %x", key, gotBytes, wantBytes)
+			}
+		} else if wantBytes != nil {
+			add("TX-2", "deletes forward bitmap entry %x, which still has bits (%x)", key, wantBytes)
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(ch.entries)) {
@@ -164,6 +215,242 @@ func (c *txChecker) checkEntryWrites(b *batchRun, ch *entryChanges, add func(inv
 	for _, key := range slices.Sorted(maps.Keys(ch.counters)) {
 		if !b.counters[key] {
 			add("TX-2", "writes the counter %x of an AUTO_INCREMENT column, which no statement of the batch takes numbers from", key)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(b.rowIDCounters)) {
+		if _, ok := ch.rowIDCounters[key]; !ok {
+			add("TX-2", "does not write the row_id_counter %x for the new rows of its statements", key)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(ch.rowIDCounters)) {
+		if !b.rowIDCounters[key] {
+			add("TX-2", "writes the row_id_counter %x, which no statement of the batch allocates row IDs from", key)
+		}
+	}
+}
+
+// checkRowIDs checks internal row_id_counter monotonicity, row_id bounds,
+// unindexed-table zero row_id tags, and strict non-reuse of row_id across
+// INSERT, UPDATE (preserving row_id even when PK moves), DELETE, and TRUNCATE
+// TABLE on every committed entry. Only a TableDeleteRange covering a
+// row_id_counter key (DROP TABLE or PURGE TENANT) resets that counter's state.
+func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
+	if c.rowIDCounters == nil {
+		c.rowIDCounters = map[string]uint64{}
+	}
+	if c.usedRowIDs == nil {
+		c.usedRowIDs = map[string]map[uint64]logentry.LSN{}
+	}
+	// Ranges execute before puts in an entry. Only ranges covering a
+	// row_id_counter key (DROP TABLE, PURGE TENANT) reset that counter and its
+	// non-reuse history; TRUNCATE TABLE preserves row_id_counter.
+	for _, r := range ch.ranges {
+		span := keyspace.Span{Start: r.Lower, End: r.Upper}
+		for key := range c.rowIDCounters {
+			if span.Contains([]byte(key)) {
+				delete(c.rowIDCounters, key)
+			}
+		}
+		for key := range c.usedRowIDs {
+			if span.Contains([]byte(key)) {
+				delete(c.usedRowIDs, key)
+			}
+		}
+	}
+	tableByID := func(id catalog.ObjectID) *catalog.Table {
+		if t, ok := ch.tables[id]; ok {
+			return t
+		}
+		return c.model.tables[id]
+	}
+	for _, ctrKey := range slices.Sorted(maps.Keys(ch.rowIDCounters)) {
+		rawVal := ch.rowIDCounters[ctrKey]
+		id, err := decodeRowIDCounterTableID([]byte(ctrKey))
+		if err != nil {
+			c.add("TX-2", "the committed entry at LSN %d writes undecodable row_id_counter key %x: %v", lsn, ctrKey, err)
+			continue
+		}
+		t := tableByID(id)
+		if t == nil {
+			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x of table %d, which has no descriptor", lsn, ctrKey, id)
+			continue
+		}
+		if !access.HasBitmapIndexes(t) {
+			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x for unindexed table %d", lsn, ctrKey, id)
+			continue
+		}
+		if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(ctrKey), t.HasTenant()); err != nil {
+			c.add("TX-2", "the committed entry at LSN %d writes malformed row_id_counter key %x for table %d: %v", lsn, ctrKey, id, err)
+			continue
+		}
+		highest, err := access.DecodeRowIDCounter(rawVal)
+		if err != nil {
+			c.add("TX-2", "the committed entry at LSN %d writes undecodable row_id_counter %x: %v", lsn, ctrKey, err)
+			continue
+		}
+		if prev, ok := c.rowIDCounters[ctrKey]; ok && highest < prev {
+			c.add("TX-2", "the committed entry at LSN %d lowers row_id_counter %x from %d to %d", lsn, ctrKey, prev, highest)
+			continue
+		}
+		c.rowIDCounters[ctrKey] = highest
+	}
+
+	rowCtrKey := func(t *catalog.Table, rawKey []byte) (string, bool) {
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(rawKey, t.HasTenant())
+		if err != nil {
+			return "", false
+		}
+		ck, err := keyspace.RowIdCounterKey(uint64(t.ID), kt)
+		if err != nil {
+			return "", false
+		}
+		return string(ck), true
+	}
+
+	// Collect pre-entry live row IDs (excluding rows wiped by ch.ranges) so
+	// same-PK UPDATEs, PK-moving UPDATEs, and PK-moving UPDATE + re-INSERT of
+	// the vacated PK in the same batch are distinguished cleanly from row_id
+	// reuse or mutation.
+	type preservedKey struct {
+		ctrKey string
+		rowID  uint64
+	}
+	wiped := func(rawKey []byte) bool {
+		return slices.ContainsFunc(ch.ranges, func(dr logentry.TableDeleteRange) bool {
+			return (keyspace.Span{Start: dr.Lower, End: dr.Upper}).Contains(rawKey)
+		})
+	}
+	preLive := map[preservedKey]bool{}
+	for tid, rows := range c.model.rows {
+		t := tableByID(tid)
+		if t == nil || !access.HasBitmapIndexes(t) {
+			continue
+		}
+		for rawKey, sr := range rows {
+			if sr.rowID == 0 || wiped([]byte(rawKey)) {
+				continue
+			}
+			if ck, ok := rowCtrKey(t, []byte(rawKey)); ok {
+				preLive[preservedKey{ctrKey: ck, rowID: sr.rowID}] = true
+			}
+		}
+	}
+	// Collect row IDs written to ch.stored at each (ctrKey, rowID) so we know
+	// when an overwritten PK's old row_id moved to another PK in the same batch.
+	storedRowIDs := map[preservedKey]int{}
+	for rawKey, r := range ch.stored {
+		t := ch.rowTables[rawKey]
+		if !access.HasBitmapIndexes(t) || r.rowID == 0 {
+			continue
+		}
+		if ck, ok := rowCtrKey(t, []byte(rawKey)); ok {
+			storedRowIDs[preservedKey{ctrKey: ck, rowID: r.rowID}]++
+		}
+	}
+
+	preservedUsed := map[preservedKey]bool{}
+	newInEntry := map[string]map[uint64]bool{}
+	for _, rawKey := range slices.Sorted(maps.Keys(ch.stored)) {
+		r := ch.stored[rawKey]
+		t := ch.rowTables[rawKey]
+		if !access.HasBitmapIndexes(t) {
+			if r.rowID != 0 {
+				c.add("TX-5", "the committed entry at LSN %d writes row %x of unindexed table %d with non-zero row_id %d", lsn, rawKey, t.ID, r.rowID)
+			}
+			continue
+		}
+		if r.rowID == 0 {
+			c.add("TX-5", "the committed entry at LSN %d writes row %x of bitmap-indexed table %d without an internal row_id", lsn, rawKey, t.ID)
+			continue
+		}
+		_, kt, _, kerr := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.HasTenant())
+		if kerr != nil {
+			continue
+		}
+		ckBytes, cerr := keyspace.RowIdCounterKey(uint64(t.ID), kt)
+		if cerr != nil {
+			continue
+		}
+		ck := string(ckBytes)
+		wipedByRange := wiped([]byte(rawKey))
+		if !wipedByRange {
+			if old, existed := c.model.rows[t.ID][rawKey]; existed && old.rowID != 0 && old.rowID != r.rowID {
+				oldMapKey, merr := keyspace.RowIdMapKey(uint64(t.ID), kt, old.rowID)
+				oldMapWritten, oldMapPresent := ch.entries[string(oldMapKey)]
+				oldDeleted := merr == nil && oldMapPresent && !oldMapWritten
+				oldMoved := storedRowIDs[preservedKey{ctrKey: ck, rowID: old.rowID}] > 0
+				if !oldDeleted && !oldMoved {
+					c.add("TX-2", "the committed entry at LSN %d changes row_id of row %x of table %d from %d to %d", lsn, rawKey, t.ID, old.rowID, r.rowID)
+				}
+			}
+		}
+		pk := preservedKey{ctrKey: ck, rowID: r.rowID}
+		preserved := false
+		if !wipedByRange && preLive[pk] {
+			if preservedUsed[pk] {
+				c.add("TX-2", "the committed entry at LSN %d assigns duplicate live row_id %d of table %d", lsn, r.rowID, t.ID)
+			}
+			preservedUsed[pk] = true
+			preserved = true
+		}
+		if !preserved {
+			if c.usedRowIDs[ck] == nil {
+				c.usedRowIDs[ck] = map[uint64]logentry.LSN{}
+			}
+			if prevLSN, reused := c.usedRowIDs[ck][r.rowID]; reused {
+				c.add("TX-2", "the committed entry at LSN %d reuses row_id %d of table %d (counter %x), previously committed at LSN %d", lsn, r.rowID, t.ID, ck, prevLSN)
+			} else {
+				if newInEntry[ck] == nil {
+					newInEntry[ck] = map[uint64]bool{}
+				}
+				if newInEntry[ck][r.rowID] {
+					c.add("TX-2", "the committed entry at LSN %d assigns duplicate row_id %d of table %d", lsn, r.rowID, t.ID)
+				}
+				newInEntry[ck][r.rowID] = true
+				c.usedRowIDs[ck][r.rowID] = lsn
+			}
+		}
+		if highest, hasCtr := c.rowIDCounters[ck]; !hasCtr || highest < r.rowID {
+			c.add("TX-2", "the committed entry at LSN %d writes row_id %d of table %d exceeding row_id_counter %x (%d)", lsn, r.rowID, t.ID, ck, highest)
+		}
+	}
+
+	// Track transient row IDs allocated and deleted within the same entry (seen
+	// as deleted row_id_map keys whose row_id was not live before this entry).
+	for _, key := range slices.Sorted(maps.Keys(ch.entries)) {
+		if ch.entries[key] || !bytes.HasPrefix([]byte(key), keys.RowIdMap.Tag()) {
+			continue
+		}
+		tid, _, _, err := keyspace.DecodeRowIdMapPrefix([]byte(key), false)
+		if err != nil {
+			continue
+		}
+		t := tableByID(catalog.ObjectID(tid))
+		if t == nil || !access.HasBitmapIndexes(t) {
+			continue
+		}
+		_, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(key), t.HasTenant())
+		if err != nil || rid == 0 {
+			continue
+		}
+		ckBytes, err := keyspace.RowIdCounterKey(uint64(t.ID), kt)
+		if err != nil {
+			continue
+		}
+		ck := string(ckBytes)
+		if preLive[preservedKey{ctrKey: ck, rowID: rid}] || newInEntry[ck][rid] {
+			continue
+		}
+		if c.usedRowIDs[ck] == nil {
+			c.usedRowIDs[ck] = map[uint64]logentry.LSN{}
+		}
+		if prevLSN, reused := c.usedRowIDs[ck][rid]; reused {
+			c.add("TX-2", "the committed entry at LSN %d reuses transient row_id %d of table %d (counter %x), previously committed at LSN %d", lsn, rid, t.ID, ck, prevLSN)
+		} else {
+			c.usedRowIDs[ck][rid] = lsn
+		}
+		if highest, hasCtr := c.rowIDCounters[ck]; !hasCtr || highest < rid {
+			c.add("TX-2", "the committed entry at LSN %d uses transient row_id %d of table %d exceeding row_id_counter %x (%d)", lsn, rid, t.ID, ck, highest)
 		}
 	}
 }

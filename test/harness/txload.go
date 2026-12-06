@@ -121,15 +121,16 @@ const (
 	createTenantMarkerTable = "CREATE TABLE " + tenantMarkerTable + " (g STRING, id INT64, PRIMARY KEY (id)) TENANT BY g"
 )
 
-// dataColumns are the columns of each table of the data of the load: the
-// key, the marker of the batch that wrote the row last, a value that can be
-// NULL, and an amount that the batches move between the rows.
-const dataColumns = "(k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k))"
-
-// tenantDataColumns are the columns of each table of the data with a tenant
-// column: the tenant column g, and the columns of dataColumns. The key k is
-// unique in the rows of one tenant.
-const tenantDataColumns = "(g STRING, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k)) TENANT BY g"
+// dataColumns are the columns of each unindexed table of the data of the load:
+// the key, the marker of the batch that wrote the row last, a value that can
+// be NULL, and an amount that the batches move between the rows.
+// indexedDataColumns adds single-column bitmap indexes on b and n.
+const (
+	dataColumns              = "(k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k))"
+	indexedDataColumns       = "(k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n))"
+	tenantDataColumns        = "(g STRING, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k)) TENANT BY g"
+	tenantIndexedDataColumns = "(g STRING, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n)) TENANT BY g"
+)
 
 // tenantTablePrefix begins the names of the tables of the data with a tenant
 // column, and no other name of a table of the load.
@@ -232,6 +233,9 @@ type txOp struct {
 	// pageProbe says that the request is an intentional invalid/mismatched
 	// page_token test that expects INVALID_VALUE.
 	pageProbe bool
+	// bitmapMemProbe says that the request intentionally exercises bitmap
+	// combination over the 64 MiB statement_memory limit.
+	bitmapMemProbe bool
 	// pageChain identifies a multi-request Query pagination walk, or 0.
 	pageChain int
 	// pageWalk, when non-nil, executes a multi-page forward/backward walk.
@@ -326,7 +330,7 @@ func newTxLoad(seed Seed) txLoad {
 	l := txLoad{tables: p.tables, dropped: p.dropped, tenantTables: p.tenantTables, tenants: p.tenants, types: p.types}
 	ddlSteps := []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}
 	for _, name := range slices.Concat(p.tables[:created], p.tenantTables[:setupTenantTables], p.dropped) {
-		ddlSteps = append(ddlSteps, Step{SQL: createData(name, false)})
+		ddlSteps = append(ddlSteps, Step{SQL: createDataForLoad(name, false)})
 	}
 	ddlSteps = append(ddlSteps, p.types.createSteps()...)
 	ddlSteps = append(ddlSteps, exprCreateSteps()...)
@@ -407,15 +411,78 @@ func newTxLoad(seed Seed) txLoad {
 		}
 		l.workers = append(l.workers, tw)
 	}
+	if len(l.workers) >= 2 && seed.Rand(streamBitmapMemProbe).IntN(bitmapMemProbeOneIn) == 0 {
+		// Place the bitmap working-memory probe mid-stream on worker 0 so it
+		// overlaps concurrent worker requests cleanly without stalling TestShortRun.
+		mid := len(l.workers[0].ops) / 2
+		l.workers[0].ops = slices.Insert(l.workers[0].ops, mid, bitmapMemProbeOp())
+	}
 	p.addKeys(seed, &l)
 	return l
 }
 
-// createData returns the statement that creates the table name of the data.
+// bitmapMemProbeOneIn says how often a seed schedules a bitmap working-memory
+// limit probe alongside concurrent worker requests.
+const bitmapMemProbeOneIn = 4
+
+// bitmapMemProbeOp builds a fast in-statement working-memory pressure query
+// whose two UNION rows consume just under 64 MiB (MemoryMax - 14 bytes) so
+// that the UNION ALL branch combining single-column bitmap indexes on bmTable
+// crosses the 64 MiB statement_memory limit inside access.EvalBitmap while
+// sending ~33 KiB over the wire and returning no rows.
+func bitmapMemProbeOp() txOp {
+	const sql = "WITH " +
+		"b0 AS (SELECT ? AS s), " +
+		"b1 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b0), " +
+		"b2 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b1), " +
+		"b3 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b2), " +
+		"b4 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b3), " +
+		"b5 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b4), " +
+		"u AS (" +
+		"SELECT '1' || s || ? AS x FROM b5 " +
+		"UNION " +
+		"SELECT '2' || s || ? AS x FROM b5 " +
+		"UNION ALL " +
+		"SELECT w AS x FROM " + bmTable + " WHERE (cat = 0 OR cat = 1) AND (flag = true OR has(tags, 'a'))" +
+		") SELECT count(*) FROM u"
+	seedStr := StringValue(strings.Repeat("a", 1023))
+	padStr := StringValue(strings.Repeat("b", 32756))
+	return txOp{
+		method:         MethodQuery,
+		steps:          []Step{{SQL: sql, Params: []Value{seedStr, padStr, padStr}}},
+		bitmapMemProbe: true,
+	}
+}
+
+// createData returns the statement that creates the unindexed table name of the data.
 func createData(name string, ifNotExists bool) string {
 	columns := dataColumns
 	if isTenantTable(name) {
 		columns = tenantDataColumns
+	}
+	if ifNotExists {
+		return "CREATE TABLE IF NOT EXISTS " + name + " " + columns
+	}
+	return "CREATE TABLE " + name + " " + columns
+}
+
+// isIndexedDataTable reports whether the load table name carries single-column
+// bitmap indexes on b and n. t0 and tn0 remain unindexed so every run verifies
+// zero row_id overhead on unindexed tables alongside multi-indexed data tables.
+func isIndexedDataTable(name string) bool {
+	return name != "t0" && name != tenantTablePrefix+"0"
+}
+
+// createDataForLoad returns the CREATE TABLE statement for a data table in
+// newTxLoad, declaring single-column bitmap indexes on b and n for all tables
+// except t0 and tn0.
+func createDataForLoad(name string, ifNotExists bool) string {
+	if !isIndexedDataTable(name) {
+		return createData(name, ifNotExists)
+	}
+	columns := indexedDataColumns
+	if isTenantTable(name) {
+		columns = tenantIndexedDataColumns
 	}
 	if ifNotExists {
 		return "CREATE TABLE IF NOT EXISTS " + name + " " + columns
@@ -468,7 +535,7 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 		// and tenant access to a shared table.
 		if rng.IntN(2) == 0 {
 			s, _ := p.insert(rng, p.tables[0], 0, "")
-			return txOp{method: MethodExecuteTx, steps: []Step{{SQL: createData(p.dropped[0], true)}, s}, probe: true}
+			return txOp{method: MethodExecuteTx, steps: []Step{{SQL: createDataForLoad(p.dropped[0], true)}, s}, probe: true}
 		}
 		return txOp{method: MethodExecuteTx, tenant: p.tenants[rng.IntN(len(p.tenants))], steps: []Step{selectAll(p.tables[0])}, probe: true}
 	case k < 96:
@@ -478,7 +545,7 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 		if rng.IntN(3) == 0 {
 			name = p.tenantTables[setupTenantTables-1+rng.IntN(len(p.tenantTables)-setupTenantTables+1)]
 		}
-		return p.ddlOp([]Step{{SQL: createData(name, rng.IntN(2) == 0)}})
+		return p.ddlOp([]Step{{SQL: createDataForLoad(name, rng.IntN(2) == 0)}})
 	}
 	return p.ddlOp(p.dropOrCreate(rng))
 }
@@ -555,9 +622,9 @@ func (p *planner) dropOrCreate(rng *rand.Rand) []Step {
 	case k < 35:
 		return []Step{dropData(name, rng.IntN(2) == 0)}
 	case k < 75:
-		return []Step{{SQL: createData(name, rng.IntN(2) == 0)}}
+		return []Step{{SQL: createDataForLoad(name, rng.IntN(2) == 0)}}
 	}
-	return []Step{dropData(name, true), {SQL: createData(name, false)}}
+	return []Step{dropData(name, true), {SQL: createDataForLoad(name, false)}}
 }
 
 // tablesFor returns the data tables in the scope of tn: tenantTables when tn
@@ -675,6 +742,9 @@ func (p *planner) writes(rng *rand.Rand, tn string) []Step {
 		}
 	case k < 88:
 		amount := Int64Value(int64(rng.IntN(11) - 5))
+		if rng.IntN(3) == 0 {
+			return []Step{{SQL: "UPDATE " + name + " SET b = ?, n = n + ?, w = ? WHERE k = ?", Params: []Value{bmFlag(rng), amount, p.writer(), p.hotKey(rng)}}}
+		}
 		return []Step{{SQL: "UPDATE " + name + " SET n = n + ?, w = ? WHERE k = ?", Params: []Value{amount, p.writer(), p.hotKey(rng)}}}
 	case k < 92:
 		return []Step{{SQL: "UPDATE " + name + " SET n = ?, w = ? WHERE k = ?", Params: []Value{NullValue(), p.writer(), p.hotKey(rng)}}}
@@ -1048,19 +1118,28 @@ func outcomeOf(err error) (o Outcome, code, reason string, _ error) {
 	return Unknown, code, "", nil
 }
 
-// reasonOf returns the reason of the error ce, or "" when it has none.
-func reasonOf(ce *connect.Error) (string, error) {
-	reason := ""
+// reasonAndLimitOf returns the reason and metadata "limit" field of the error
+// ce, or "" when absent.
+func reasonAndLimitOf(ce *connect.Error) (reason, limit string, err error) {
 	for _, d := range ce.Details() {
-		m, err := connectproto.UnmarshalErrorDetail(d)
-		if err != nil {
-			return "", fmt.Errorf("decode a detail of the error %w: %w", ce, err)
+		m, derr := connectproto.UnmarshalErrorDetail(d)
+		if derr != nil {
+			return "", "", fmt.Errorf("decode a detail of the error %w: %w", ce, derr)
 		}
 		if info, ok := m.(*errdetails.ErrorInfo); ok {
 			reason = info.GetReason()
+			if md := info.GetMetadata(); md != nil {
+				limit = md["limit"]
+			}
 		}
 	}
-	return reason, nil
+	return reason, limit, nil
+}
+
+// reasonOf returns the reason of the error ce, or "" when it has none.
+func reasonOf(ce *connect.Error) (string, error) {
+	r, _, err := reasonAndLimitOf(ce)
+	return r, err
 }
 
 // sendAll sends the requests ops to the server at addr through the entry
@@ -1144,6 +1223,7 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		MinCatalogVersion: p.minCatalogVersion,
 		PageChain:         p.pageChain,
 		PageProbe:         p.pageProbe,
+		BitmapMemProbe:    p.bitmapMemProbe,
 	}
 	if p.method != MethodTransaction {
 		req.Steps = p.steps
@@ -1336,7 +1416,7 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 	tenantPaged := req.Tenant != "" && hasPagedStep(req.Steps)
 	if p.cut == nil {
 		res, sendErr := c.send(opCtx, req)
-		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, tenantPaged)
+		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
 	}
 	//testcheck:allow the client cuts its connection at a time in the middle of the request, as a client that goes away does
 	at, stopAt := context.WithTimeout(context.Background(), p.cut.delay)
@@ -1345,18 +1425,25 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 	stop := context.AfterFunc(at, func() { cutErr <- c.cut() })
 	res, sendErr := c.send(opCtx, req)
 	if stop() {
-		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, tenantPaged)
+		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
 	}
 	if err := <-cutErr; err != nil {
 		return Event{}, err
 	}
-	return requestEnd(res, sendErr, true, p.probe, p.pageProbe, tenantPaged)
+	return requestEnd(res, sendErr, true, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
 }
 
 // requestEnd returns the end of the operation of a batch or a Query that
 // ended with the response res or the error sendErr. cut says that the client
 // cut its connection while the request ran.
-func requestEnd(res *Response, sendErr error, cut, probe, pageProbe, tenantPaged bool) (Event, error) {
+func requestEnd(res *Response, sendErr error, cut, probe, pageProbe, bitmapMemProbe, tenantPaged bool) (Event, error) {
+	if bitmapMemProbe {
+		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
+			if r, lim, rerr := reasonAndLimitOf(ce); rerr == nil && r == reasons.SizeLimitExceeded.Reason() && lim == "statement_memory" {
+				return Event{Type: string(Fail), Code: ce.Code().String(), Reason: r, ErrorLimit: lim, Cut: cut, Error: sendErr.Error()}, nil
+			}
+		}
+	}
 	o, code, reason, err := outcomeOf(sendErr)
 	if probe {
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok {

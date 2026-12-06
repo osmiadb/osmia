@@ -170,7 +170,7 @@ func (g *queryGen) where(x string) {
 // with none when tn is "".
 func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
 	g := &queryGen{p: p, r: rng, tn: tn, queryOnly: queryOnly}
-	switch rng.IntN(17) {
+	switch rng.IntN(19) {
 	case 0:
 		// The value of a row of a second table, and the rows of the first
 		// that have one.
@@ -307,6 +307,18 @@ func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
 	case 15:
 		g.w("SELECT x.k, (SELECT max(y.n) FROM ", g.any(), " AS y WHERE y.k = x.k) AS m FROM ", g.any(), " AS x")
 		g.where("x")
+	case 16:
+		// Multi-index AND / OR / NOT over indexed columns b and n.
+		g.w("SELECT x.k, x.b, x.n FROM ", g.any(), " AS x WHERE (x.b = true OR x.n >= ")
+		g.v(Int64Value(startAmount - int64(rng.IntN(10))))
+		g.w(") AND NOT (x.b IS NULL)")
+	case 17:
+		g.w("SELECT x.k, x.b, x.n FROM ", g.any(), " AS x WHERE NOT (x.b = false) AND (x.n >= ")
+		lo := startAmount - int64(5+rng.IntN(10))
+		g.v(Int64Value(lo))
+		g.w(" AND x.n < ")
+		g.v(Int64Value(lo + int64(10+rng.IntN(20))))
+		g.w(")")
 	default:
 		if rng.IntN(2) == 0 {
 			g.w("SELECT DISTINCT x.b FROM ", g.any(), " AS x")

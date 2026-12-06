@@ -139,8 +139,41 @@ func (p *planner) pageOp(rng *rand.Rand) txOp {
 // SELECT.
 func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 	if tn == "" {
-		// Shared tables: t0..t{created-1} (no secondary index) and np (indexed on c).
-		if rng.IntN(3) == 0 {
+		// Shared tables: bm (multi-index including Array(STRING) + REF), np (indexed on c),
+		// and t0..t{created-1} (t0 unindexed, t1+ multi-indexed on b and n).
+		switch rng.IntN(5) {
+		case 0, 1:
+			switch rng.IntN(4) {
+			case 0:
+				return pageQuerySpec{
+					table:  bmTable,
+					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= ? AND (flag = true OR has(tags, ?)) ORDER BY cat ASC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= ? AND (flag = true OR has(tags, ?)) ORDER BY cat DESC",
+					params: []Value{Int64Value(0), StringValue([]string{"a", "b"}[rng.IntN(2)])},
+				}
+			case 1:
+				return pageQuerySpec{
+					table:  bmTable,
+					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[?, ?]) ORDER BY id DESC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[?, ?]) ORDER BY id ASC",
+					params: []Value{StringValue("a"), StringValue("b")},
+				}
+			case 2:
+				return pageQuerySpec{
+					table:  bmTable,
+					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE (cat = ? OR cat = ?) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE (cat = ? OR cat = ?) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
+					params: []Value{Int64Value(0), Int64Value(1)},
+				}
+			default:
+				return pageQuerySpec{
+					table:  bmTable,
+					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= ? AND has_any(tags, ARRAY[?, ?]) ORDER BY cat ASC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= ? AND has_any(tags, ARRAY[?, ?]) ORDER BY cat DESC",
+					params: []Value{Int64Value(0), StringValue("a"), StringValue("c")},
+				}
+			}
+		case 2:
 			switch rng.IntN(4) {
 			case 0:
 				return pageQuerySpec{
@@ -169,10 +202,10 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 			}
 		}
 		tbl := p.tables[0]
-		if p.created > 1 && rng.IntN(3) == 0 {
-			tbl = p.tables[rng.IntN(p.created)]
+		if p.created > 1 && rng.IntN(2) == 0 {
+			tbl = p.tables[1+rng.IntN(p.created-1)]
 		}
-		switch rng.IntN(5) {
+		switch rng.IntN(6) {
 		case 0:
 			return pageQuerySpec{
 				table:     tbl,
@@ -201,6 +234,13 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 				altSQL:    "SELECT k, n, b, w FROM " + tbl + " ORDER BY n DESC",
 				pkOmitSQL: "SELECT n, w FROM " + tbl + " ORDER BY n ASC",
 			}
+		case 4:
+			return pageQuerySpec{
+				table:  tbl,
+				sql:    "SELECT k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= ?) AND NOT (b = false) ORDER BY n ASC",
+				altSQL: "SELECT k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= ?) AND NOT (b = false) ORDER BY n DESC",
+				params: []Value{Int64Value(startAmount - 5)},
+			}
 		default:
 			return pageQuerySpec{
 				table:     tbl,
@@ -211,10 +251,45 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		}
 	}
 
-	// Tenant tables: tn0..tn{setupTenantTables-1} (no secondary index), ap
-	// (indexed on d DESC), and em (7 setup rows).
-	switch rng.IntN(5) {
-	case 0:
+	// Tenant tables: tn_bm (multi-index including Array(INT64) + REF), tn0..tn{setupTenantTables-1}
+	// (tn0 unindexed, tn1+ indexed on b and n), ap (indexed on d), and em (7 setup rows).
+	switch rng.IntN(7) {
+	case 0, 1:
+		switch rng.IntN(4) {
+		case 0:
+			return pageQuerySpec{
+				table:      tbmTable,
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= ? AND (flag = true OR has(tags, ?)) ORDER BY cat ASC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= ? AND (flag = true OR has(tags, ?)) ORDER BY cat DESC",
+				params:     []Value{Int64Value(0), Int64Value(int64(1 + rng.IntN(2)))},
+				tenantOnly: true,
+			}
+		case 1:
+			return pageQuerySpec{
+				table:      tbmTable,
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[?, ?]) ORDER BY id DESC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[?, ?]) ORDER BY id ASC",
+				params:     []Value{Int64Value(1), Int64Value(2)},
+				tenantOnly: true,
+			}
+		case 2:
+			return pageQuerySpec{
+				table:      tbmTable,
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE (cat = ? OR cat = ?) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE (cat = ? OR cat = ?) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
+				params:     []Value{Int64Value(0), Int64Value(1)},
+				tenantOnly: true,
+			}
+		default:
+			return pageQuerySpec{
+				table:      tbmTable,
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= ? AND has_all(tags, ARRAY[?]) ORDER BY cat ASC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= ? AND has_all(tags, ARRAY[?]) ORDER BY cat DESC",
+				params:     []Value{Int64Value(0), Int64Value(1)},
+				tenantOnly: true,
+			}
+		}
+	case 2:
 		switch rng.IntN(3) {
 		case 0:
 			return pageQuerySpec{
@@ -238,7 +313,7 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 				tenantOnly: true,
 			}
 		}
-	case 1:
+	case 3:
 		return pageQuerySpec{
 			table:      emTable,
 			sql:        "SELECT g, id, m, w FROM " + emTable + " ORDER BY id ASC",
@@ -247,10 +322,10 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		}
 	default:
 		tbl := p.tenantTables[0]
-		if setupTenantTables > 1 && rng.IntN(3) == 0 {
-			tbl = p.tenantTables[rng.IntN(setupTenantTables)]
+		if setupTenantTables > 1 && rng.IntN(2) == 0 {
+			tbl = p.tenantTables[1+rng.IntN(setupTenantTables-1)]
 		}
-		switch rng.IntN(4) {
+		switch rng.IntN(5) {
 		case 0:
 			return pageQuerySpec{
 				table:      tbl,
@@ -275,6 +350,14 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 				pkOmitSQL:  "SELECT n, w FROM " + tbl + " ORDER BY n DESC",
 				tenantOnly: true,
 			}
+		case 3:
+			return pageQuerySpec{
+				table:      tbl,
+				sql:        "SELECT g, k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= ?) AND NOT (b = false) ORDER BY n ASC",
+				altSQL:     "SELECT g, k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= ?) AND NOT (b = false) ORDER BY n DESC",
+				params:     []Value{Int64Value(startAmount - 5)},
+				tenantOnly: true,
+			}
 		default:
 			return pageQuerySpec{
 				table:      tbl,
@@ -290,7 +373,7 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 // table in the same tenant scope) executed after a paginated read inside an
 // ExecuteTx or Transaction.
 func (p *planner) pageTrailingWrite(rng *rand.Rand, tn, table string) []Step {
-	if table == npTable || table == apTable || table == emTable {
+	if table == npTable || table == apTable || table == emTable || table == bmTable || table == tbmTable {
 		// Keep trailing writes on the primary data tables of the scope so they
 		// never fail with CHECK/UNIQUE/REF errors unnecessarily, while still
 		// exercising OCC commit conflict checks on the paginated read range.

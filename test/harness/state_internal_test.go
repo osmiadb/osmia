@@ -1,15 +1,18 @@
 package harness
 
 import (
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -230,6 +233,29 @@ func putRow(t *testing.T, m Model, def *catalog.Table, values ...types.Value) {
 		for _, rv := range be.Reverse {
 			m.Tables[string(rv.Key)] = string(rv.Value)
 		}
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, def.HasTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctrKey, err := keyspace.RowIdCounterKey(uint64(def.ID), kt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		highest := rowID
+		if prevRaw, ok := m.Tables[string(ctrKey)]; ok {
+			prev, err := access.DecodeRowIDCounter([]byte(prevRaw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if prev > highest {
+				highest = prev
+			}
+		}
+		ctrVal, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: highest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(ctrKey)] = string(ctrVal)
 	}
 }
 
@@ -360,4 +386,211 @@ func TestCheckStateReportsALinkToNoRow(t *testing.T) {
 	}
 	delete(m.Tables, string(key))
 	stateReports(t, CheckState(m), "the column customer of the row", "of the table 3 names the row", "which does not exist")
+}
+
+// bitmapArrayState returns a clean Model containing an unindexed table "plain"
+// and a multi-index bitmap table "items" (with scalar INDEX (cat) and
+// Array(STRING) INDEX (tags)) holding two rows with row IDs 1 and 2.
+func bitmapArrayState(t *testing.T) (Model, *catalog.Table, *catalog.Table) {
+	t.Helper()
+	m := Model{Tables: map[string]string{}}
+	putTable := func(name string, def *catalog.Table) {
+		val, err := catalog.EncodeDescriptor(def)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := catalog.EncodeNameTarget(def.Object())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(catalog.DescriptorKey(def.ID))] = string(val)
+		m.Tables[string(catalog.NameKey(catalog.PublicID, name))] = string(target)
+	}
+	plain := catalog.NewTable(10)
+	pid, err := plain.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plain.AddColumn("v", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := plain.SetPrimaryKey("_pkey", []catalog.ColumnID{pid}); err != nil {
+		t.Fatal(err)
+	}
+	putTable("plain", plain)
+	putRow(t, m, plain, types.Int64Value(1), types.Int64Value(10))
+
+	items := catalog.NewTable(11)
+	iid, err := items.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	catCol, err := items.AddColumn("cat", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrType, err := types.ArrayOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagsCol, err := items.AddColumn("tags", arrType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := items.SetPrimaryKey("_pkey", []catalog.ColumnID{iid}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := items.AddIndex(catCol); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := items.AddIndex(tagsCol); err != nil {
+		t.Fatal(err)
+	}
+	putTable("items", items)
+	putRow(t, m, items, types.Int64Value(1), types.Int64Value(7), types.ArrayValue([]types.Value{types.StringValue("a"), types.StringValue("b")}))
+	putRow(t, m, items, types.Int64Value(2), types.Int64Value(7), types.ArrayValue([]types.Value{types.StringValue("b"), types.StringValue("c")}))
+	if vs := CheckState(m); len(vs) > 0 {
+		t.Fatalf("CheckState on clean bitmapArrayState reported %v, want none", vs)
+	}
+	return m, plain, items
+}
+
+func TestCheckStateBitmapIndexFalsification(t *testing.T) {
+	base, plain, items := bitmapArrayState(t)
+	row1 := []types.Value{types.Int64Value(1), types.Int64Value(7), types.ArrayValue([]types.Value{types.StringValue("a"), types.StringValue("b")})}
+	be1, err := access.Table{Def: items}.BitmapRowEntries(row1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrKey, err := keyspace.RowIdCounterKey(uint64(items.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone := func() Model {
+		return Model{Tables: maps.Clone(base.Tables)}
+	}
+
+	t.Run("missing 0x00 bit", func(t *testing.T) {
+		m := clone()
+		fk := string(be1.ForwardKeys[0])
+		// Keep only offset 2, dropping offset 1.
+		next, err := bitmap.ApplyChunk([]byte(m.Tables[fk]), nil, []uint16{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[fk] = string(next)
+		stateReports(t, CheckState(m), "forward bitmap entry", "has offsets")
+	})
+
+	t.Run("extra 0x00 bit", func(t *testing.T) {
+		m := clone()
+		fk := string(be1.ForwardKeys[0])
+		next, err := bitmap.ApplyChunk([]byte(m.Tables[fk]), []uint16{99}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[fk] = string(next)
+		stateReports(t, CheckState(m), "forward bitmap entry", "has offsets")
+	})
+
+	t.Run("non-canonical 4096-bit chunk", func(t *testing.T) {
+		m := clone()
+		fk := string(be1.ForwardKeys[0])
+		// Encode 2 bits as a 513-byte TagBitmap instead of canonical TagArray.
+		nonCanon := make([]byte, bitmap.ChunkBitmapEncodedBytes)
+		nonCanon[0] = bitmap.TagBitmap
+		nonCanon[1] = (1 << 1) | (1 << 2)
+		m.Tables[fk] = string(nonCanon)
+		stateReports(t, CheckState(m), "forward bitmap entry", "does not decode")
+	})
+
+	t.Run("stale 0x01 reverse value on scalar and array indexes", func(t *testing.T) {
+		for _, rv := range be1.Reverse {
+			m := clone()
+			m.Tables[string(rv.Key)] = string(append(slices.Clone(rv.Value), 0x00))
+			stateReports(t, CheckState(m), "reverse bitmap entry", "holds")
+		}
+	})
+
+	t.Run("mismatched row_id_map payload", func(t *testing.T) {
+		m := clone()
+		m.Tables[string(be1.RowIDMapKey)] = "wrong-pk"
+		stateReports(t, CheckState(m), "row_id_map entry", "holds")
+	})
+
+	t.Run("extra dangling row_id_map entry", func(t *testing.T) {
+		m := clone()
+		extra, err := keyspace.RowIdMapKey(uint64(items.ID), keyspace.NoTenant(), 99)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(extra)] = string(be1.PKBytes)
+		stateReports(t, CheckState(m), "has the row_id_map entry", "which no row of the table gives")
+	})
+
+	t.Run("lowered row_id_counter below max live row_id", func(t *testing.T) {
+		m := clone()
+		low, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(ctrKey)] = string(low)
+		stateReports(t, CheckState(m), "row_id_counter entry", "below max live row_id 2")
+	})
+
+	t.Run("missing row_id_counter", func(t *testing.T) {
+		m := clone()
+		delete(m.Tables, string(ctrKey))
+		stateReports(t, CheckState(m), "no row_id_counter entry")
+	})
+
+	t.Run("unindexed table row carrying non-zero row_id tag", func(t *testing.T) {
+		m := clone()
+		k, v, err := access.Table{Def: plain}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(10)}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(k)] = string(v)
+		stateReports(t, CheckState(m), "unindexed table 10 has non-zero internal row ID 1")
+	})
+
+	t.Run("unindexed table with stray row_id_counter or row_id_map", func(t *testing.T) {
+		m := clone()
+		ck, err := keyspace.RowIdCounterKey(uint64(plain.ID), keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		val, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(ck)] = string(val)
+		stateReports(t, CheckState(m), "unindexed table 10 has row_id_counter")
+
+		m2 := clone()
+		mk, err := keyspace.RowIdMapKey(uint64(plain.ID), keyspace.NoTenant(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m2.Tables[string(mk)] = "pk"
+		stateReports(t, CheckState(m2), "unindexed table 10 has row_id_map")
+	})
+
+	t.Run("leftover row_id_counter and row_id_map with no descriptor", func(t *testing.T) {
+		m := clone()
+		ghostCtr, err := keyspace.RowIdCounterKey(999, keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(ghostCtr)] = m.Tables[string(ctrKey)]
+		stateReports(t, CheckState(m), "row_id_counter key", "of the table 999, which has no descriptor")
+
+		m2 := clone()
+		ghostMap, err := keyspace.RowIdMapKey(999, keyspace.NoTenant(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m2.Tables[string(ghostMap)] = "pk"
+		stateReports(t, CheckState(m2), "row_id_map key", "of the table 999, which has no descriptor")
+	})
 }

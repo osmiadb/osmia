@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -8,12 +9,19 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The operations of scriptRequests, by their numbers in the history.
@@ -1084,4 +1092,447 @@ func TestMergeShardLayersPendingDropVsOrphanRows(t *testing.T) {
 	}
 	orphanVs := CheckState(mergedOrphan)
 	stateReports(t, orphanVs, "which has no descriptor:")
+}
+
+func TestCheckTransactionsBitmapFalsification(t *testing.T) {
+	const (
+		mInsert1  = 2
+		mUpdate   = 3
+		mPKMove   = 4
+		mDelete   = 5
+		mInsert2  = 6
+		mTruncate = 7
+		mInsert3  = 8
+		mTnInsert = 9
+		mPurge    = 10
+		mDrop     = 11
+	)
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: createRuleTables[0]}, // np
+			{SQL: createRuleTables[2]}, // ap
+			{SQL: createRuleTables[5]}, // bm
+			{SQL: createRuleTables[6]}, // tn_bm
+		}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "INSERT INTO " + bmTable + " (id, cat, flag, tags, p, w) VALUES (?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?)", Params: []Value{
+				Int64Value(1), Int64Value(10), BoolValue(true), ArrayValue(StringValue("a"), StringValue("b")), NullValue(), StringValue("v1"),
+				Int64Value(2), Int64Value(20), BoolValue(false), ArrayValue(StringValue("b")), NullValue(), StringValue("v2"),
+			}},
+			markerStep(mInsert1),
+		}},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "UPDATE " + bmTable + " SET cat = ?, tags = ? WHERE id = ?", Params: []Value{Int64Value(30), ArrayValue(StringValue("c")), Int64Value(1)}},
+			markerStep(mUpdate),
+		}},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "UPDATE " + bmTable + " SET id = ?, cat = ? WHERE id = ?", Params: []Value{Int64Value(11), Int64Value(40), Int64Value(1)}},
+			markerStep(mPKMove),
+		}},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "DELETE FROM " + bmTable + " WHERE id = ?", Params: []Value{Int64Value(2)}},
+			markerStep(mDelete),
+		}},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "INSERT INTO " + bmTable + " (id, cat, flag, tags, p, w) VALUES (?, ?, ?, ?, ?, ?)", Params: []Value{
+				Int64Value(3), Int64Value(50), NullValue(), ArrayValue(StringValue("a")), NullValue(), StringValue("v3"),
+			}},
+			markerStep(mInsert2),
+		}},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "TRUNCATE TABLE " + bmTable},
+			markerStep(mTruncate),
+		}},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "INSERT INTO " + bmTable + " (id, cat, flag, tags, p, w) VALUES (?, ?, ?, ?, ?, ?)", Params: []Value{
+				Int64Value(4), Int64Value(60), BoolValue(true), ArrayValue(StringValue("d")), NullValue(), StringValue("v4"),
+			}},
+			markerStep(mInsert3),
+		}},
+		{method: MethodExecuteTx, tenant: "a", steps: []Step{
+			{SQL: "INSERT INTO " + tbmTable + " (id, cat, flag, tags, p, w) VALUES (?, ?, ?, ?, ?, ?)", Params: []Value{
+				Int64Value(1), Int64Value(10), BoolValue(true), ArrayValue(Int64Value(1), Int64Value(2)), NullValue(), StringValue("t1"),
+			}},
+			markerStepIn("a", mTnInsert),
+		}},
+		{method: MethodExecuteTx, tenant: "a", steps: []Step{
+			{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}},
+			markerStepIn("a", mPurge),
+		}},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "DROP TABLE " + bmTable},
+		}, key: ddlMarkerKey(mDrop)},
+	}
+	want := make([]Outcome, len(reqs))
+	for i := range want {
+		want[i] = OK
+	}
+	ops, commits, _ := runScript(t, reqs, want)
+	if vs, err := CheckTransactions(ops, commits); err != nil {
+		t.Fatal(err)
+	} else if len(vs) > 0 {
+		t.Fatalf("CheckTransactions reported %v on honest bitmap script, want none", vs)
+	}
+
+	// Recover descriptors for bm and tn_bm before bm is dropped.
+	model := newTxModel()
+	var bmDef, tbmDef *catalog.Table
+	for _, c := range commits {
+		e, err := logentry.DecodeEntry(c.LSN, c.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := model.decode(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := model.apply(c.LSN, ch); err != nil {
+			t.Fatal(err)
+		}
+		if id, ok := model.names[bmTable]; ok && bmDef == nil {
+			bmDef = model.tables[id]
+		}
+		if id, ok := model.names[tbmTable]; ok && tbmDef == nil {
+			tbmDef = model.tables[id]
+		}
+	}
+	if bmDef == nil || tbmDef == nil {
+		t.Fatal("failed to locate bm and tn_bm descriptors")
+	}
+
+	idxIns1 := commitOf(t, commits, mInsert1)
+	idxUpd := commitOf(t, commits, mUpdate)
+	idxPKMove := commitOf(t, commits, mPKMove)
+	idxIns2 := commitOf(t, commits, mInsert2)
+	idxTrunc := commitOf(t, commits, mTruncate)
+	idxIns3 := commitOf(t, commits, mInsert3)
+	idxPurge := commitOf(t, commits, mPurge)
+	idxDrop := len(commits) - 1
+
+	bmRowSpan := access.RowSpan(bmDef.ID)
+	bmCtrKey, err := keyspace.RowIdCounterKey(uint64(bmDef.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bmMapSpan, err := keyspace.RowIdMapSpan(uint64(bmDef.ID), keyspace.NoTenant().Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbmCtrKey, err := keyspace.RowIdCounterKey(uint64(tbmDef.ID), keyspace.ForTenant("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbmMapSpan, err := keyspace.RowIdMapSpan(uint64(tbmDef.ID), keyspace.ForTenant("a").Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	isFwdIdx := func(k []byte) bool {
+		if !bytes.HasPrefix(k, keys.IndexEntry.Tag()) {
+			return false
+		}
+		tid, _, _, rest, err := keyspace.DecodeIndexEntryPrefix(k, false)
+		return err == nil && catalog.ObjectID(tid) == bmDef.ID && len(rest) > 0 && rest[0] == 0x00
+	}
+	isRevIdx := func(k []byte) bool {
+		if !bytes.HasPrefix(k, keys.IndexEntry.Tag()) {
+			return false
+		}
+		tid, _, _, rest, err := keyspace.DecodeIndexEntryPrefix(k, false)
+		return err == nil && catalog.ObjectID(tid) == bmDef.ID && len(rest) > 0 && rest[0] == 0x01
+	}
+
+	encodeCounter := func(v uint64) []byte {
+		b, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Read row_id of row 1 and row 2 from op 1.
+	rowIDOf := func(c Commit, pk int64) uint64 {
+		rk, err := access.Table{Def: bmDef}.RowKey([]types.Value{types.Int64Value(pk)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range effectsOf(t, c) {
+			if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, rk) {
+				_, rid, err := access.Table{Def: bmDef}.DecodeRowWithID(p.Key, p.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rid
+			}
+		}
+		t.Fatalf("row pk=%d not found in commit LSN=%d", pk, c.LSN)
+		return 0
+	}
+	rid1 := rowIDOf(commits[idxIns1], 1)
+	rid2 := rowIDOf(commits[idxIns1], 2)
+
+	rewriteRowID := func(c Commit, oldRowKey []byte, newRID uint64) Commit {
+		return editEntry(t, c, func(muts []logentry.Mutation) []logentry.Mutation {
+			out := slices.Clone(muts)
+			for i, m := range out {
+				p, ok := m.(logentry.TablePut)
+				if !ok || !bytes.Equal(p.Key, oldRowKey) {
+					continue
+				}
+				vals, _, err := access.Table{Def: bmDef}.DecodeRowWithID(p.Key, p.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, newVal, err := access.Table{Def: bmDef}.EncodeRowWithID(vals, newRID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out[i] = logentry.TablePut{Key: p.Key, Value: newVal}
+			}
+			return out
+		})
+	}
+
+	t.Run("missing 0x00 bit", func(t *testing.T) {
+		ed := slices.Clone(commits)
+		ed[idxIns1] = editEntry(t, ed[idxIns1], func(muts []logentry.Mutation) []logentry.Mutation {
+			out := slices.Clone(muts)
+			for i, m := range out {
+				if p, ok := m.(logentry.TablePut); ok && isFwdIdx(p.Key) {
+					ch, err := bitmap.DecodeChunk(p.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ch.Clear(uint16(rid1 % bitmap.ChunkBits))
+					ch.Clear(uint16(rid2 % bitmap.ChunkBits))
+					out[i] = logentry.TablePut{Key: p.Key, Value: ch.Encode()}
+					break
+				}
+			}
+			return out
+		})
+		checkReports(t, ops, ed, "TX-2", "writes forward bitmap entry")
+	})
+
+	t.Run("extra 0x00 bit", func(t *testing.T) {
+		ed := slices.Clone(commits)
+		ed[idxIns1] = editEntry(t, ed[idxIns1], func(muts []logentry.Mutation) []logentry.Mutation {
+			out := slices.Clone(muts)
+			for i, m := range out {
+				if p, ok := m.(logentry.TablePut); ok && isFwdIdx(p.Key) {
+					ch, err := bitmap.DecodeChunk(p.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ch.Set(999)
+					out[i] = logentry.TablePut{Key: p.Key, Value: ch.Encode()}
+					break
+				}
+			}
+			return out
+		})
+		checkReports(t, ops, ed, "TX-2", "writes forward bitmap entry")
+	})
+
+	t.Run("non-canonical 4096-bit 0x00 chunk", func(t *testing.T) {
+		ed := slices.Clone(commits)
+		ed[idxIns1] = editEntry(t, ed[idxIns1], func(muts []logentry.Mutation) []logentry.Mutation {
+			out := slices.Clone(muts)
+			for i, m := range out {
+				if p, ok := m.(logentry.TablePut); ok && isFwdIdx(p.Key) {
+					bad := append(slices.Clone(p.Value), 0x00)
+					out[i] = logentry.TablePut{Key: p.Key, Value: bad}
+					break
+				}
+			}
+			return out
+		})
+		checkReports(t, ops, ed, "TX-2", "writes non-canonical forward bitmap entry")
+	})
+
+	t.Run("stale 0x01 reverse value", func(t *testing.T) {
+		ed := slices.Clone(commits)
+		ed[idxUpd] = editEntry(t, ed[idxUpd], func(muts []logentry.Mutation) []logentry.Mutation {
+			out := slices.Clone(muts)
+			for i, m := range out {
+				if p, ok := m.(logentry.TablePut); ok && isRevIdx(p.Key) {
+					out[i] = logentry.TablePut{Key: p.Key, Value: []byte("stale-rev")}
+					break
+				}
+			}
+			return out
+		})
+		checkReports(t, ops, ed, "TX-2", "writes reverse bitmap entry")
+	})
+
+	t.Run("mismatched row_id_map payload", func(t *testing.T) {
+		ed := slices.Clone(commits)
+		ed[idxIns1] = editEntry(t, ed[idxIns1], func(muts []logentry.Mutation) []logentry.Mutation {
+			out := slices.Clone(muts)
+			for i, m := range out {
+				if p, ok := m.(logentry.TablePut); ok && bmMapSpan.Contains(p.Key) {
+					out[i] = logentry.TablePut{Key: p.Key, Value: []byte("wrong-pk")}
+					break
+				}
+			}
+			return out
+		})
+		checkReports(t, ops, ed, "TX-2", "writes row_id_map entry")
+	})
+
+	t.Run("lowered row_id_counter across commits", func(t *testing.T) {
+		ed := slices.Clone(commits)
+		ed[idxIns2] = editEntry(t, ed[idxIns2], func(muts []logentry.Mutation) []logentry.Mutation {
+			out := slices.Clone(muts)
+			for i, m := range out {
+				if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, bmCtrKey) {
+					out[i] = logentry.TablePut{Key: p.Key, Value: encodeCounter(1)}
+					break
+				}
+			}
+			return out
+		})
+		checkReports(t, ops, ed, "TX-2", "lowers row_id_counter")
+	})
+
+	t.Run("row_id exceeds row_id_counter", func(t *testing.T) {
+		ed := slices.Clone(commits)
+		ed[idxIns1] = editEntry(t, ed[idxIns1], func(muts []logentry.Mutation) []logentry.Mutation {
+			out := slices.Clone(muts)
+			for i, m := range out {
+				if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, bmCtrKey) {
+					out[i] = logentry.TablePut{Key: p.Key, Value: encodeCounter(rid1)}
+					break
+				}
+			}
+			return out
+		})
+		checkReports(t, ops, ed, "TX-2", "exceeding row_id_counter")
+	})
+
+	t.Run("reused row_id after DELETE", func(t *testing.T) {
+		rk3, err := access.Table{Def: bmDef}.RowKey([]types.Value{types.Int64Value(3)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ed := slices.Clone(commits)
+		ed[idxIns2] = rewriteRowID(ed[idxIns2], rk3, rid2)
+		checkReports(t, ops, ed, "TX-2", "reuses row_id")
+	})
+
+	t.Run("reused row_id after TRUNCATE", func(t *testing.T) {
+		rk4, err := access.Table{Def: bmDef}.RowKey([]types.Value{types.Int64Value(4)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ed := slices.Clone(commits)
+		ed[idxIns3] = rewriteRowID(ed[idxIns3], rk4, rid1)
+		checkReports(t, ops, ed, "TX-2", "reuses row_id")
+	})
+
+	t.Run("TRUNCATE deletes row_id_counter", func(t *testing.T) {
+		sp := keySpan(bmCtrKey)
+		ed := slices.Clone(commits)
+		ed[idxTrunc] = editEntry(t, ed[idxTrunc], func(muts []logentry.Mutation) []logentry.Mutation {
+			return append(slices.Clone(muts), logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})
+		})
+		checkReports(t, ops, ed, "TX-2", "deletes the range")
+	})
+
+	t.Run("PK-moving UPDATE changes row_id", func(t *testing.T) {
+		rk11, err := access.Table{Def: bmDef}.RowKey([]types.Value{types.Int64Value(11)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ed := slices.Clone(commits)
+		ed[idxPKMove] = rewriteRowID(ed[idxPKMove], rk11, rid2+99)
+		checkReports(t, ops, ed, "TX-2", "row_id")
+	})
+
+	t.Run("DROP TABLE omits row_id_counter range delete", func(t *testing.T) {
+		ctrSpan := keyspace.RowIdCounterGroupSpan(uint64(bmDef.ID))
+		ed := slices.Clone(commits)
+		ed[idxDrop] = editEntry(t, ed[idxDrop], func(muts []logentry.Mutation) []logentry.Mutation {
+			return slices.DeleteFunc(slices.Clone(muts), func(m logentry.Mutation) bool {
+				r, ok := m.(logentry.TableDeleteRange)
+				return ok && bytes.Equal(r.Lower, ctrSpan.Start) && bytes.Equal(r.Upper, ctrSpan.End)
+			})
+		})
+		checkReports(t, ops, ed, "TX-2", "does not delete the range")
+	})
+
+	t.Run("DROP TABLE omits row_id_map range delete", func(t *testing.T) {
+		mapSpan := keyspace.RowIdMapGroupSpan(uint64(bmDef.ID))
+		ed := slices.Clone(commits)
+		ed[idxDrop] = editEntry(t, ed[idxDrop], func(muts []logentry.Mutation) []logentry.Mutation {
+			return slices.DeleteFunc(slices.Clone(muts), func(m logentry.Mutation) bool {
+				r, ok := m.(logentry.TableDeleteRange)
+				return ok && bytes.Equal(r.Lower, mapSpan.Start) && bytes.Equal(r.Upper, mapSpan.End)
+			})
+		})
+		checkReports(t, ops, ed, "TX-2", "does not delete the range")
+	})
+
+	t.Run("PURGE TENANT omits row_id_counter range delete", func(t *testing.T) {
+		ed := slices.Clone(commits)
+		ed[idxPurge] = editEntry(t, ed[idxPurge], func(muts []logentry.Mutation) []logentry.Mutation {
+			return slices.DeleteFunc(slices.Clone(muts), func(m logentry.Mutation) bool {
+				r, ok := m.(logentry.TableDeleteRange)
+				return ok && bytes.Equal(r.Lower, tbmCtrKey)
+			})
+		})
+		checkReports(t, ops, ed, "TX-2", "does not delete the range")
+	})
+
+	t.Run("PURGE TENANT omits row_id_map range delete", func(t *testing.T) {
+		ed := slices.Clone(commits)
+		ed[idxPurge] = editEntry(t, ed[idxPurge], func(muts []logentry.Mutation) []logentry.Mutation {
+			return slices.DeleteFunc(slices.Clone(muts), func(m logentry.Mutation) bool {
+				r, ok := m.(logentry.TableDeleteRange)
+				return ok && bytes.Equal(r.Lower, tbmMapSpan.Start) && bytes.Equal(r.Upper, tbmMapSpan.End)
+			})
+		})
+		checkReports(t, ops, ed, "TX-2", "does not delete the range")
+	})
+
+	_ = bmRowSpan
+}
+
+func TestBitmapMemProbeTripsStatementMemoryInEvalBitmap(t *testing.T) {
+	probe := bitmapMemProbeOp()
+	// Strip the trailing UNION ALL bitmap branch to prove the two padding
+	// branches alone stay strictly under the 64 MiB statement memory budget.
+	cut := strings.Index(probe.steps[0].SQL, " UNION ALL SELECT w AS x FROM ")
+	end := strings.LastIndex(probe.steps[0].SQL, ") SELECT count(*) FROM u")
+	if cut < 0 || end < cut {
+		t.Fatalf("unexpected bitmapMemProbeOp SQL: %s", probe.steps[0].SQL)
+	}
+	control := txOp{
+		method: MethodQuery,
+		steps:  []Step{{SQL: probe.steps[0].SQL[:cut] + probe.steps[0].SQL[end:], Params: probe.steps[0].Params}},
+	}
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createRuleTables[0]}, // np
+			{SQL: createRuleTables[5]}, // bm
+		}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "INSERT INTO " + bmTable + " (id, cat, flag, tags, p, w) VALUES (?, ?, ?, ?, ?, ?)", Params: []Value{
+				Int64Value(-1), Int64Value(0), BoolValue(true), ArrayValue(StringValue("a"), StringValue("b")), NullValue(), StringValue("sentinel"),
+			}},
+		}},
+		control,
+		probe,
+	}
+	ops, _, _ := runScript(t, reqs, []Outcome{OK, OK, OK, Fail})
+	rows := ops[2].Response.Results[0].Rows
+	if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0].Int64 == nil || *rows[0][0].Int64 != 2 {
+		t.Fatalf("control query without bitmap branch returned %v, want [[2]]", rows)
+	}
+	if ops[3].Reason != reasons.SizeLimitExceeded.Reason() || ops[3].ErrorLimit != "statement_memory" {
+		t.Fatalf("bitmap probe failed with reason=%q limit=%q err=%q, want SIZE_LIMIT_EXCEEDED with limit=statement_memory", ops[3].Reason, ops[3].ErrorLimit, ops[3].Error)
+	}
 }

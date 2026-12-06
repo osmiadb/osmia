@@ -48,10 +48,24 @@ func CheckState(m Model) []Violation {
 	return append(vs, ruleViolations(m)...)
 }
 
+// decodeRowIDCounterTableID extracts the table ID from a row_id_counter key,
+// accepting either a shared or tenanted key layout.
+func decodeRowIDCounterTableID(key []byte) (catalog.ObjectID, error) {
+	if id, _, err := keyspace.DecodeRowIdCounterKey(key, false); err == nil {
+		return catalog.ObjectID(id), nil
+	}
+	id, _, err := keyspace.DecodeRowIdCounterKey(key, true)
+	if err != nil {
+		return 0, err
+	}
+	return catalog.ObjectID(id), nil
+}
+
 // ruleViolations returns the violations of TX-5 of the rules of the tables
 // of the state m: the unique constraints, the CHECK constraints, the links,
-// and the entries. A row or a definition that does not decode is a
-// violation that decodeState reports.
+// and the entries (including single-column bitmap indexes, row_id_map, and
+// row_id_counter). A row or a definition that does not decode is a violation
+// that decodeState reports.
 func ruleViolations(m Model) []Violation {
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	for key, value := range m.Tables {
@@ -76,11 +90,43 @@ func ruleViolations(m Model) []Violation {
 		return sorted[lo:hi]
 	}
 	var vs []Violation
+	// Report orphan index_entry, unique_entry, row_id_map, and row_id_counter
+	// keys whose table has no descriptor.
+	for _, key := range sorted {
+		kb := []byte(key)
+		switch {
+		case bytes.HasPrefix(kb, keys.RowIdCounter.Tag()):
+			id, err := decodeRowIDCounterTableID(kb)
+			if err != nil {
+				vs = append(vs, stateViolation("the row_id_counter key %x does not decode: %v", kb, err))
+			} else if tables[id] == nil {
+				vs = append(vs, stateViolation("the state has row_id_counter key %x of the table %d, which has no descriptor", kb, id))
+			}
+		case bytes.HasPrefix(kb, keys.RowIdMap.Tag()):
+			id, _, _, err := keyspace.DecodeRowIdMapPrefix(kb, false)
+			if err != nil {
+				vs = append(vs, stateViolation("the row_id_map key %x does not decode: %v", kb, err))
+			} else if tables[catalog.ObjectID(id)] == nil {
+				vs = append(vs, stateViolation("the state has row_id_map key %x of the table %d, which has no descriptor", kb, id))
+			}
+		case bytes.HasPrefix(kb, keys.IndexEntry.Tag()):
+			id, _, _, _, err := keyspace.DecodeIndexEntryPrefix(kb, false)
+			if err != nil {
+				vs = append(vs, stateViolation("the index_entry key %x does not decode: %v", kb, err))
+			} else if tables[catalog.ObjectID(id)] == nil {
+				vs = append(vs, stateViolation("the state has index_entry key %x of the table %d, which has no descriptor", kb, id))
+			}
+		case bytes.HasPrefix(kb, keys.UniqueEntry.Tag()):
+			id, _, _, _, err := keyspace.DecodeUniqueEntryPrefix(kb, false)
+			if err != nil {
+				vs = append(vs, stateViolation("the unique_entry key %x does not decode: %v", kb, err))
+			} else if tables[catalog.ObjectID(id)] == nil {
+				vs = append(vs, stateViolation("the state has unique_entry key %x of the table %d, which has no descriptor", kb, id))
+			}
+		}
+	}
 	for _, id := range slices.Sorted(maps.Keys(tables)) {
 		t := tables[id]
-		if len(t.Checks)+len(t.Uniques)+len(t.Indexes)+len(t.RefKeys) == 0 && !slices.ContainsFunc(t.Columns, catalog.Column.IsLink) {
-			continue
-		}
 		rules, err := newTxModel().rulesOf(t)
 		if err != nil {
 			vs = append(vs, stateViolation("the rules of the table %d do not parse: %v", id, err))
@@ -92,6 +138,7 @@ func ruleViolations(m Model) []Violation {
 			m:          m,
 			entries:    map[string]string{},
 			rowIDMaps:  map[string][]byte{},
+			maxRowIDs:  map[string]uint64{},
 			fwdChunks:  map[string][]uint16{},
 			revEntries: map[string][]byte{},
 			uniques:    make([]map[string]string, len(rules.uniques)),
@@ -113,8 +160,44 @@ func ruleViolations(m Model) []Violation {
 				vs = append(vs, stateViolation("the table %d has no entry %x of the row %x", id, key, state.entries[key]))
 			}
 		}
+		// Verify row_id_counter entries.
+		hasBitmap := access.HasBitmapIndexes(t)
+		counters := map[string]uint64{}
+		for _, key := range within(keyspace.RowIdCounterGroupSpan(uint64(id))) {
+			if !hasBitmap {
+				vs = append(vs, stateViolation("the unindexed table %d has row_id_counter entry %x", id, key))
+				continue
+			}
+			if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(key), t.HasTenant()); err != nil {
+				vs = append(vs, stateViolation("the table %d row_id_counter key %x does not decode: %v", id, key, err))
+				continue
+			}
+			highest, err := access.DecodeRowIDCounter([]byte(m.Tables[key]))
+			if err != nil {
+				vs = append(vs, stateViolation("the table %d row_id_counter entry %x does not decode: %v", id, key, err))
+				continue
+			}
+			counters[key] = highest
+		}
+		for _, ctrKey := range slices.Sorted(maps.Keys(state.maxRowIDs)) {
+			maxID := state.maxRowIDs[ctrKey]
+			highest, ok := counters[ctrKey]
+			if !ok {
+				vs = append(vs, stateViolation("the table %d has live rows up to row_id %d and no row_id_counter entry %x", id, maxID, ctrKey))
+			} else if highest < maxID {
+				vs = append(vs, stateViolation("the table %d row_id_counter entry %x has highest_row_id %d, below max live row_id %d", id, ctrKey, highest, maxID))
+			}
+		}
 		// Verify row_id_map entries.
 		for _, key := range within(keyspace.RowIdMapGroupSpan(uint64(id))) {
+			if !hasBitmap {
+				vs = append(vs, stateViolation("the unindexed table %d has row_id_map entry %x", id, key))
+				continue
+			}
+			if _, _, _, err := keyspace.DecodeRowIdMapKey([]byte(key), t.HasTenant()); err != nil {
+				vs = append(vs, stateViolation("the table %d row_id_map key %x does not decode: %v", id, key, err))
+				continue
+			}
 			if wantPK, ok := state.rowIDMaps[key]; !ok {
 				vs = append(vs, stateViolation("the table %d has the row_id_map entry %x, which no row of the table gives", id, key))
 			} else if !bytes.Equal([]byte(m.Tables[key]), wantPK) {
@@ -128,6 +211,10 @@ func ruleViolations(m Model) []Violation {
 		}
 		// Verify bitmap forward (0x00) and reverse (0x01) index entries.
 		for _, key := range within(keyspace.IndexEntryGroupSpan(uint64(id))) {
+			if !hasBitmap {
+				vs = append(vs, stateViolation("the unindexed table %d has index_entry %x", id, key))
+				continue
+			}
 			_, isFwd := state.fwdChunks[key]
 			_, isRev := state.revEntries[key]
 			if !isFwd && !isRev {
@@ -140,9 +227,17 @@ func ruleViolations(m Model) []Violation {
 				vs = append(vs, stateViolation("the table %d has no entry %x of the row", id, key))
 				continue
 			}
+			if len(val) == 0 {
+				vs = append(vs, stateViolation("the table %d forward bitmap entry %x is empty", id, key))
+				continue
+			}
 			ch, err := bitmap.DecodeChunk([]byte(val))
 			if err != nil {
 				vs = append(vs, stateViolation("the table %d forward bitmap entry %x does not decode: %v", id, key, err))
+				continue
+			}
+			if canon := ch.Encode(); !bytes.Equal([]byte(val), canon) {
+				vs = append(vs, stateViolation("the table %d forward bitmap entry %x is not canonically encoded", id, key))
 				continue
 			}
 			wantOffs := state.fwdChunks[key]
@@ -180,6 +275,7 @@ type tableState struct {
 	m          Model
 	entries    map[string]string
 	rowIDMaps  map[string][]byte
+	maxRowIDs  map[string]uint64
 	fwdChunks  map[string][]uint16
 	revEntries map[string][]byte
 	uniques    []map[string]string
@@ -243,16 +339,37 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 	if access.HasBitmapIndexes(t) {
 		if rowID == 0 {
 			vs = append(vs, stateViolation("the row %x of the table %d has no internal row ID", key, t.ID))
-		} else if be, err := (access.Table{Def: t}).BitmapRowEntries(typed, rowID); err == nil {
-			s.rowIDMaps[string(be.RowIDMapKey)] = be.PKBytes
-			off := keyspace.BitmapChunkOffset(rowID)
-			for _, fk := range be.ForwardKeys {
-				s.fwdChunks[string(fk)] = append(s.fwdChunks[string(fk)], off)
-			}
-			for _, rv := range be.Reverse {
-				s.revEntries[string(rv.Key)] = rv.Value
+		} else {
+			be, err := (access.Table{Def: t}).BitmapRowEntries(typed, rowID)
+			if err != nil {
+				vs = append(vs, stateViolation("the bitmap entries of row %x of the table %d do not encode: %v", key, t.ID, err))
+			} else {
+				mapKey := string(be.RowIDMapKey)
+				if prevPK, dup := s.rowIDMaps[mapKey]; dup {
+					vs = append(vs, stateViolation("the table %d has two live rows sharing row_id_map key %x (primary keys %x and %x)", t.ID, mapKey, prevPK, be.PKBytes))
+				}
+				s.rowIDMaps[mapKey] = be.PKBytes
+				kt := keyspace.NoTenant()
+				if t.HasTenant() {
+					kt = keyspace.ForTenant(tn)
+				}
+				if ctrKey, cerr := keyspace.RowIdCounterKey(uint64(t.ID), kt); cerr == nil {
+					ck := string(ctrKey)
+					if rowID > s.maxRowIDs[ck] {
+						s.maxRowIDs[ck] = rowID
+					}
+				}
+				off := keyspace.BitmapChunkOffset(rowID)
+				for _, fk := range be.ForwardKeys {
+					s.fwdChunks[string(fk)] = append(s.fwdChunks[string(fk)], off)
+				}
+				for _, rv := range be.Reverse {
+					s.revEntries[string(rv.Key)] = rv.Value
+				}
 			}
 		}
+	} else if rowID != 0 {
+		vs = append(vs, stateViolation("the row %x of the unindexed table %d has non-zero internal row ID %d", key, t.ID, rowID))
 	}
 	return vs
 }

@@ -106,6 +106,9 @@ type ColumnarRead = struct {
 	OneTenant        bool
 	TimeMin, TimeMax int64
 	Reverse          bool
+	After            bool
+	AfterTime        int64
+	AfterSeq         uint64
 	Columns          []uint32
 	Equal            map[uint32][][]byte
 	Filter           []uint32
@@ -129,7 +132,7 @@ type ColumnarBatch = struct {
 // payloads of the values of a column that a row group must be able to hold
 // to be read. fn can keep the rows.
 func (v *View) ScanColumnar(r ColumnarRead, fn func(ColumnarBatch) error) error {
-	o := columnar.ScanOptions{HasTenant: r.OneTenant, Tenant: r.Tenant, Times: true, TimeMin: r.TimeMin, TimeMax: r.TimeMax, Reverse: r.Reverse, Columns: r.Columns, Filter: r.Filter}
+	o := columnar.ScanOptions{HasTenant: r.OneTenant, Tenant: r.Tenant, Times: true, TimeMin: r.TimeMin, TimeMax: r.TimeMax, Reverse: r.Reverse, After: r.After, AfterTime: r.AfterTime, AfterSeq: r.AfterSeq, Columns: r.Columns, Filter: r.Filter}
 	for _, col := range slices.Sorted(maps.Keys(r.Equal)) {
 		o.Equal = append(o.Equal, columnar.EqualFilter{Column: col, Payloads: r.Equal[col]})
 	}

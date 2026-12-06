@@ -92,19 +92,27 @@
 //
 // # Scans
 //
-// A scan lists the parts of the days of its range of times, and takes the
-// days one after another, in increasing order or in reverse. In a day, it
-// merges the rows of the parts and of the MemPart in the order of a part,
-// or in the reverse order. A part opens when the merge reaches the first
+// A scan takes the days of its range of times one after another, in
+// increasing order or in reverse, and reads the keys of the parts of a day
+// when it reaches the day. It reads the tombstones that can delete its
+// rows: of its tenant and of the expiries for a scan of one tenant. In a
+// day, it merges the rows of the parts and of the MemPart in the order of a
+// part, or in the reverse order. A part opens when the merge reaches the first
 // row that the part can hold, by its ranges of tenant IDs and of times, and
 // a row group is decoded when the merge reaches the first row that it can
 // hold. ScanBatches gives the rows in batches, and ends a batch before each
 // such read and at the end of each day, so a reader that stops after a
 // batch leaves the later row groups, parts, and days unread.
 //
+// A scan after a place, a time and a sequence number, starts each part
+// whose rows of its tenant are in that order at the first row group that
+// can hold a row after the place: it searches the row groups by halves, by
+// their bounds, and by their keys when the bounds do not decide.
+//
 // A scan with a Select decodes the columns that Select reads first, and
 // gives Select the rows of each row group that the scan reads. It decodes
 // the other columns of a row group only when Select keeps one of its rows.
+// A failure of Select is the failure of the caller, and breaks nothing.
 //
 // # Steps
 //

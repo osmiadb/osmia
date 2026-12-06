@@ -74,8 +74,9 @@ func canonical(def *catalog.Table, values []types.Value) []byte {
 }
 
 // colTxn is a transaction of the tests that holds the rows of one
-// Append-Only table, with no tenant column. Its scans give the rows in
-// batches of batch rows, and count the rows that they gave in gave. It
+// Append-Only table, with no tenant column. Its scans start after the place
+// of After, as the Columnar Store does, and give the rows in batches of
+// batch rows, and count the rows that they gave in gave. It
 // keeps the ranges of the reads that a statement records, and the columns
 // of each scan.
 type colTxn struct {
@@ -107,7 +108,12 @@ func (c *colTxn) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn func(tx
 	c.columns = append(c.columns, o.Columns)
 	var rows []colRow
 	for _, r := range c.rows {
-		if def.ID == c.def.ID && r.time >= o.TimeMin && r.time <= o.TimeMax {
+		after := true
+		if o.After {
+			k := cmp.Or(cmp.Compare(r.time, o.AfterTime), cmp.Compare(r.seq, o.AfterSeq))
+			after = (k > 0 && !o.Reverse) || (k < 0 && o.Reverse)
+		}
+		if def.ID == c.def.ID && r.time >= o.TimeMin && r.time <= o.TimeMax && after {
 			rows = append(rows, r)
 		}
 	}
@@ -549,6 +555,40 @@ func TestAPageRecordsTheReadOfItsTimes(t *testing.T) {
 		}
 		if !slices.EqualFunc(tx.reads, tc.want, func(a, b [2][]byte) bool { return bytes.Equal(a[0], b[0]) && bytes.Equal(a[1], b[1]) }) {
 			t.Errorf("%s, %d pages: the reads are %x, want %x", tc.sql, tc.pages, tx.reads, tc.want)
+		}
+	}
+}
+
+// The pages of rows that share one time start after the sequence number of
+// their boundary: the scan of each page gives its own rows and a few more,
+// whatever the depth of the page, forward and in reverse, and the rows
+// before the boundary are not read again for the limit of a page.
+func TestThePagesOfRowsOfOneTimeReadTheirOwnRows(t *testing.T) {
+	tbl := colTable(t)
+	pad := types.StringValue(strings.Repeat("p", 100))
+	var rows [][]types.Value
+	for i := range 2000 {
+		rows = append(rows, []types.Value{micros(0), types.Int64Value(int64(i)), types.Null(), pad})
+	}
+	for _, tc := range []struct {
+		sql     string
+		size    uint32
+		limit   int64
+		maxGave int
+	}{
+		{"SELECT n FROM t ORDER BY at", 7, 0, 20},
+		{"SELECT n FROM t ORDER BY at DESC", 7, 0, 20},
+		{"SELECT n FROM t WHERE pad <> '' ORDER BY at", 100, 1000, 20},
+	} {
+		tx := newColTxn(tbl, 10, rows...)
+		got, gave, pages := pageAll(t, tx, tc.sql, tc.size, tc.limit, 0)
+		if len(got) != len(rows) {
+			t.Fatalf("%s: %d rows, want %d", tc.sql, len(got), len(rows))
+		}
+		for i, g := range gave {
+			if g > tc.maxGave {
+				t.Fatalf("%s: the scan of the page %d of %d gave %d rows, want %d at most", tc.sql, i, pages, g, tc.maxGave)
+			}
 		}
 	}
 }

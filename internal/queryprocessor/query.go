@@ -426,7 +426,7 @@ func scanColumnarChunks(read func(func(txn.ColumnarSnapshot) error) error, def *
 	if !def.HasTenant() {
 		one, oneTenant = "", false
 	}
-	r := txn.ColumnarRead{Table: uint64(def.ID), Tenant: one, OneTenant: oneTenant, TimeMin: o.TimeMin, TimeMax: o.TimeMax, Reverse: o.Reverse, Columns: o.Columns, Equal: o.Equal, Filter: o.Filter, Select: o.Select}
+	r := txn.ColumnarRead{Table: uint64(def.ID), Tenant: one, OneTenant: oneTenant, TimeMin: o.TimeMin, TimeMax: o.TimeMax, Reverse: o.Reverse, After: o.After, AfterTime: o.AfterTime, AfterSeq: o.AfterSeq, Columns: o.Columns, Equal: o.Equal, Filter: o.Filter, Select: o.Select}
 	var snap txn.ColumnarSnapshot
 	var scanErr error
 	next, stop := iter.Pull(func(yield func(txn.ColumnarBatch) bool) {

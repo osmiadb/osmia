@@ -461,6 +461,18 @@ func TestOwnAppendsMergeWithTheSnapshotByTime(t *testing.T) {
 	if want := []row{{"b", 5}, {"a", 4}, {"d", 7}, {"c", 6}}; !slices.Equal(rowsOf(got), want) {
 		t.Errorf("the rows of t1 that Select keeps = %v, want %v", rowsOf(got), want)
 	}
+	for _, reverse := range []bool{false, true} {
+		o = every(t1)
+		o.Reverse, o.After, o.AfterTime, o.AfterSeq = reverse, true, 10, 2
+		got, _ = scannedRows(t, tx, def, o)
+		want := []row{{"a", 4}, {"d", 7}, {"s20", 3}, {"c", 6}}
+		if reverse {
+			want = []row{{"s5", 1}, {"b", 5}}
+		}
+		if !slices.Equal(rowsOf(got), want) {
+			t.Errorf("the rows of t1 after the time 10 and the sequence number 2, reverse=%v = %v, want %v", reverse, rowsOf(got), want)
+		}
+	}
 	o = every(t1)
 	o.Select = func(ColumnarBatch) ([]int, error) { return []int{1, 0}, nil }
 	if err := tx.ScanColumnar(def, o, func(ColumnarBatch) error { return nil }); err == nil {

@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"path"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
 // countingFS counts the opens of the parts and the reads of each file at
@@ -132,6 +135,13 @@ func TestScanBatchesGivesTheRowsOfTheModelInEachOrder(t *testing.T) {
 	defer sn.Close()
 	all := md.sorted(1)
 	mid := micros(20002, 10)
+	var ofA []Row
+	for _, r := range all {
+		if r.Tenant == "a" {
+			ofA = append(ofA, r)
+		}
+	}
+	place := ofA[len(ofA)/2]
 	keepEven := func(rows []Row) ([]int, error) {
 		var out []int
 		for i, r := range rows {
@@ -151,6 +161,8 @@ func TestScanBatchesGivesTheRowsOfTheModelInEachOrder(t *testing.T) {
 		{"two columns", ScanOptions{Columns: []uint32{1, 3}}},
 		{"a selection", ScanOptions{Columns: []uint32{1, 3}, Filter: []uint32{2}, Select: keepEven}},
 		{"a selection of one tenant in a range", ScanOptions{HasTenant: true, Tenant: "a", Times: true, TimeMin: micros(20001, 0), TimeMax: mid, Filter: []uint32{2}, Select: keepEven}},
+		{"one tenant after a place", ScanOptions{HasTenant: true, Tenant: "a", After: true, AfterTime: place.Time, AfterSeq: place.Seq}},
+		{"every tenant after a place", ScanOptions{After: true, AfterTime: place.Time, AfterSeq: place.Seq, Filter: []uint32{2}, Select: keepEven}},
 	} {
 		for _, reverse := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s reverse=%v", tc.name, reverse), func(t *testing.T) {
@@ -159,7 +171,7 @@ func TestScanBatchesGivesTheRowsOfTheModelInEachOrder(t *testing.T) {
 				var want []Row
 				for _, r := range all {
 					lo, hi := o.timeRange()
-					if r.Time < lo || r.Time > hi || (o.HasTenant && r.Tenant != o.Tenant) {
+					if r.Time < lo || r.Time > hi || (o.HasTenant && r.Tenant != o.Tenant) || !o.isAfter(&r) {
 						continue
 					}
 					if o.Select != nil {
@@ -401,5 +413,211 @@ func TestAScanRefusesASelectionOutOfOrder(t *testing.T) {
 		if err := sn.ScanBatches(1, o, func([]Row) error { return nil }); err == nil {
 			t.Errorf("a Select that gives %v does not fail the scan", idx)
 		}
+	}
+}
+
+// A failure of Select is the failure of the caller: the scan returns it as
+// it is, and the Store stays whole, so a later scan reads the part.
+func TestAFailureOfSelectIsTheFailureOfTheCaller(t *testing.T) {
+	e := newSmallEnv(t)
+	defer e.close()
+	var broken error
+	e.s.onBroken = func(err error) { broken = err }
+	e.mustApply(appendOf(1, "", 1, testRow{time: micros(20000, 1)}, testRow{time: micros(20000, 2)}))
+	e.checkpoint()
+	sn := e.snapshot()
+	defer sn.Close()
+	errEval := errors.New("the evaluation of the condition failed")
+	o := ScanOptions{Filter: []uint32{2}, Select: func([]Row) ([]int, error) { return nil, errEval }}
+	if err := sn.ScanBatches(1, o, func([]Row) error { return nil }); !errors.Is(err, errEval) || errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Errorf("the scan whose Select failed = %v, want the failure of Select alone", err)
+	}
+	if e.s.broken != nil || broken != nil {
+		t.Fatalf("the failure of Select broke the Store: %v, %v", e.s.broken, broken)
+	}
+	if got := len(scanAll(t, sn, 1, ScanOptions{})); got != 2 {
+		t.Errorf("a later scan reads %d rows, want 2", got)
+	}
+}
+
+// countKV counts the keys that the scans of a KV Store in memory visit.
+type countKV struct {
+	*memKV
+	visited int
+}
+
+func (k *countKV) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	return k.memKV.Scan(lower, upper, func(key, value []byte) error {
+		k.visited++
+		return fn(key, value)
+	})
+}
+
+func (k *countKV) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return k.memKV.ScanReverse(lower, upper, func(key, value []byte) error {
+		k.visited++
+		return fn(key, value)
+	})
+}
+
+// A scan reads the keys of the parts of a day when it reaches the day: a
+// page of one row from the middle of the days, forward or in reverse,
+// visits the same few keys of the KV Store whatever the number of the
+// days. A scan of one tenant reads the tombstones of that tenant and of the
+// expiries alone.
+func TestAScanReadsTheKeysOfTheDaysThatItReaches(t *testing.T) {
+	visits := map[bool][]int{}
+	for _, days := range []int32{4, 64} {
+		e := newSmallEnv(t)
+		seq := uint64(1)
+		for d := range days {
+			e.mustApply(appendOf(1, "t", seq, testRow{time: micros(20000+d, 1)}, testRow{time: micros(20000+d, 2)}))
+			seq += 2
+			if d == 0 {
+				for i := range 20 {
+					e.mustApply(appendOf(1, fmt.Sprint("other", i), 1, testRow{time: micros(20000, 3)}))
+				}
+			}
+			e.checkpoint()
+		}
+		for i := range 20 {
+			e.mustApply(logentry.ColumnarDelete{TableID: 1, HasTenant: true, Tenant: fmt.Sprint("other", i)})
+		}
+		if n := len(e.kv.clone().m); n < int(days)+20 {
+			t.Fatalf("the KV Store holds %d keys, want the parts of %d days and 20 tombstones of the other tenants", n, days)
+		}
+		kv := &countKV{memKV: e.kv.clone()}
+		sn, err := e.s.Snapshot(kv, e.lsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, reverse := range []bool{false, true} {
+			kv.visited = 0
+			o := ScanOptions{HasTenant: true, Tenant: "t", Times: true, TimeMin: micros(20002, 2), TimeMax: math.MaxInt64, Reverse: reverse}
+			if reverse {
+				o.TimeMin, o.TimeMax = math.MinInt64, micros(20001, 1)
+			}
+			batches := scanBatches(t, sn, 1, o, 1)
+			if len(batches) == 0 {
+				t.Fatalf("%d days, reverse=%v: the scan gave no row", days, reverse)
+			}
+			visits[reverse] = append(visits[reverse], kv.visited)
+		}
+		sn.Close()
+		e.close()
+	}
+	for reverse, v := range visits {
+		if v[0] != v[1] || v[1] > 3 {
+			t.Errorf("reverse=%v: a page of one row visits %v keys with 4 and 64 days, want the same few", reverse, v)
+		}
+	}
+}
+
+// A scan after a place starts at the first row group that can hold a row
+// after it, which a search by halves of the keys of the row groups finds:
+// among many rows of one time, a page of one row reads a few chunks, not
+// the chunks of the row groups before the place. The rows are those after
+// the place, in either order, also in a part of several tenants.
+func TestAScanAfterAPlaceStartsThere(t *testing.T) {
+	e, fsys := newCountingEnv(t)
+	defer e.close()
+	at := micros(20000, 5)
+	var rows []testRow
+	for i := range 200 {
+		rows = append(rows, testRow{time: at, n: int64(i)})
+	}
+	e.mustApply(appendOf(1, "a", 1, rows...), appendOf(1, "b", 1, rows...))
+	e.mustApply(appendOf(1, "a", 201, testRow{time: micros(20000, 9), n: 200}))
+	e.checkpoint()
+	sn := e.snapshot()
+	defer sn.Close()
+	for _, tc := range []struct {
+		reverse bool
+		seq     uint64
+		want    []int64
+	}{
+		{false, 150, []int64{150, 151}},
+		{true, 150, []int64{148, 147}},
+		{false, 200, []int64{200}},
+		{true, 1, nil},
+	} {
+		fsys.reset()
+		o := ScanOptions{HasTenant: true, Tenant: "a", Reverse: tc.reverse, After: true, AfterTime: at, AfterSeq: tc.seq}
+		var got []int64
+		for _, b := range scanBatches(t, sn, 1, o, len(tc.want)) {
+			for _, r := range b {
+				n, _ := fieldInt(r.Value, 2)
+				got = append(got, n)
+			}
+		}
+		if len(got) > len(tc.want) {
+			got = got[:len(tc.want)]
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("after the sequence number %d, reverse=%v: the rows %v, want %v", tc.seq, tc.reverse, got, tc.want)
+		}
+		reads := 0
+		for _, m := range fsys.reads {
+			for _, n := range m {
+				reads += n
+			}
+		}
+		if reads > 60 {
+			t.Errorf("after the sequence number %d, reverse=%v: the scan read the files %d times, want a few row groups", tc.seq, tc.reverse, reads)
+		}
+	}
+}
+
+// A scan after a place gives the rows of the model after the place, in
+// either order, for one tenant and for every tenant, over random appends,
+// deletions, expiries, flushes, merges, and restarts: the search of the
+// row groups never skips a row after the place.
+func TestAScanAfterAPlaceGivesTheRowsOfTheModel(t *testing.T) {
+	for seed := range uint64(12) {
+		e := newSmallEnv(t)
+		r := rand.New(rand.NewPCG(seed, 31))
+		md := newModel()
+		for _, o := range randomOps(rand.New(rand.NewPCG(seed, 7)), 120) {
+			switch o.name {
+			case "checkpoint":
+				e.checkpoint()
+			case "step":
+				e.step()
+			case "reopen":
+				e.checkpoint()
+				e.reopenSmall()
+			default:
+				e.mustApply(o.muts...)
+				md.apply(t, e.lsn, o.muts...)
+			}
+			sn := e.snapshot()
+			for _, table := range []uint64{1, 2} {
+				all := md.sorted(table)
+				if len(all) == 0 {
+					continue
+				}
+				for range 4 {
+					p := all[r.IntN(len(all))]
+					opts := ScanOptions{Reverse: r.IntN(2) == 0, After: true, AfterTime: p.Time, AfterSeq: p.Seq + uint64(r.IntN(2))}
+					if p.Tenant != "" && r.IntN(2) == 0 {
+						opts.HasTenant, opts.Tenant = true, p.Tenant
+					}
+					var want []Row
+					for _, row := range all {
+						if (!opts.HasTenant || row.Tenant == opts.Tenant) && opts.isAfter(&row) {
+							want = append(want, row)
+						}
+					}
+					if opts.Reverse {
+						slices.Reverse(want)
+					}
+					if diff := sameRows(scanAll(t, sn, table, opts), want); diff != "" {
+						t.Fatalf("seed %d, table %d, after (%d, %d) of %q, reverse=%v: %s", seed, table, opts.AfterTime, opts.AfterSeq, opts.Tenant, opts.Reverse, diff)
+					}
+				}
+			}
+			sn.Close()
+		}
+		e.close()
 	}
 }

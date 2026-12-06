@@ -257,7 +257,7 @@ func ScanTimeBatches(tx ColumnarTxn, t Table, s TimeScan, fn func(b *ColBatch) (
 		cols = slices.Concat(cols, s.Filter)
 	}
 	d := newColDecoder(def, cols)
-	o := txn.ColumnarScan{TimeMin: s.Lo, TimeMax: s.Hi, Equal: s.Equal, Reverse: s.Reverse, Columns: d.ids(cols == nil)}
+	o := txn.ColumnarScan{TimeMin: s.Lo, TimeMax: s.Hi, Equal: s.Equal, Reverse: s.Reverse, After: s.After, AfterTime: s.AfterTime, AfterSeq: s.AfterSeq, Columns: d.ids(cols == nil)}
 	if def.HasTenant() {
 		o.Tenant = t.Tenant
 	}

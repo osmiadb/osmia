@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"container/heap"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -76,6 +77,18 @@ type ScanOptions struct {
 	// Reverse reads the days, and the rows of each day, in decreasing
 	// order.
 	Reverse bool
+	// After, when it is true, gives only the rows after the place of the
+	// time AfterTime and the sequence number AfterSeq in the order of the
+	// scan: of a greater time, or of the same time and a greater sequence
+	// number, and of a smaller one in reverse. A part whose rows of the
+	// tenant of the scan are in that order, the rows of one tenant or of a
+	// table with no tenant column, starts at its first row group that can
+	// hold such a row, which a binary search over the keys of its row
+	// groups finds, so the rows before the place cost no decode of their
+	// values.
+	After     bool
+	AfterTime int64
+	AfterSeq  uint64
 	// Select, when it is not nil, chooses the rows before the scan decodes
 	// their other columns. It gets the rows of each row group that the
 	// scan reads, and of the MemPart of each day, that the other options
@@ -139,60 +152,164 @@ func (sn *Snapshot) ScanBatches(table uint64, o ScanOptions, fn func([]Row) erro
 	if lo > hi {
 		return nil
 	}
-	tombs, err := sn.tombstones(table)
+	tombs, err := sn.tombstonesOf(table, &o)
 	if err != nil {
 		return err
 	}
-	dayLo, dayHi := DayOf(lo), DayOf(hi)
-	parts, err := sn.partsOfDays(table, dayLo, dayHi)
-	if err != nil {
-		return err
-	}
-	listed := map[fileHash]bool{}
-	days := map[int32][]PartInfo{}
-	for _, p := range parts {
-		listed[p.Hash] = true
-		if p.TimeMax < lo || p.TimeMin > hi {
-			continue
-		}
-		if o.HasTenant && (!p.HasTenant || o.Tenant < p.TenantMin || o.Tenant > p.TenantMax) {
-			continue
-		}
-		days[p.Day] = append(days[p.Day], p)
-	}
-	mem := map[int32][]Row{}
-	for k, mv := range sn.v.mem {
-		if k.table != table || k.day < dayLo || k.day > dayHi || (mv.flushed && listed[mv.into]) {
-			continue
-		}
-		mem[k.day] = mv.part.rows
-	}
-	order := make([]int32, 0, len(days)+len(mem))
-	for d := range days {
-		order = append(order, d)
-	}
-	for d := range mem {
-		if _, ok := days[d]; !ok {
-			order = append(order, d)
-		}
-	}
-	slices.Sort(order)
-	if o.Reverse {
-		slices.Reverse(order)
-	}
+	days := sn.newDayCursor(table, DayOf(lo), DayOf(hi), o.Reverse)
 	sc := &scanner{sn: sn, table: table, o: &o, lo: lo, hi: hi, tombs: tombs, fn: fn}
 	sc.want, sc.filter = wantColumns(o.Columns, o.Filter), wantColumns(o.Filter, nil)
-	for i, d := range order {
-		if i > 0 {
-			if err := sc.flush(); err != nil {
-				return err
-			}
+	for {
+		if err := sc.flush(); err != nil {
+			return err
 		}
-		if err := sc.scanDay(d, days[d], mem[d]); err != nil {
+		day, listed, ok, err := days.next()
+		if err != nil || !ok {
+			return err
+		}
+		var parts []PartInfo
+		hashes := map[fileHash]bool{}
+		for _, p := range listed {
+			hashes[p.Hash] = true
+			if p.TimeMax < lo || p.TimeMin > hi {
+				continue
+			}
+			if o.HasTenant && (!p.HasTenant || o.Tenant < p.TenantMin || o.Tenant > p.TenantMax) {
+				continue
+			}
+			parts = append(parts, p)
+		}
+		var mem []Row
+		if mv, ok := sn.v.mem[dayKey{table: table, day: day}]; ok && (!mv.flushed || !hashes[mv.into]) {
+			mem = mv.part.rows
+		}
+		if err := sc.scanDay(day, parts, mem); err != nil {
 			return err
 		}
 	}
-	return sc.flush()
+}
+
+// dayCursor gives the days of a table in a range, in the order of a scan,
+// that have parts in the view of a snapshot or rows of a MemPart in its
+// version. It reads the keys of the parts of one day at a time, when the
+// scan reaches the day.
+type dayCursor struct {
+	sn      *Snapshot
+	table   uint64
+	reverse bool
+	// at is the first day in the order of the scan that the cursor can
+	// still give, and lo and hi the days of the range.
+	at, lo, hi int64
+	// mem holds the days of the MemParts of the table in the range, in the
+	// order of the scan, from at on.
+	mem []int32
+	// read holds the day and the parts that the last read of the keys found
+	// and the cursor did not give yet, when found is true. end is true when
+	// the keys hold no part from at on.
+	read  dayParts
+	found bool
+	end   bool
+}
+
+// dayParts is the parts of one day.
+type dayParts struct {
+	day   int32
+	parts []PartInfo
+}
+
+// newDayCursor returns the cursor of the days from lo up to hi of the table
+// in sn, in reverse when reverse is true.
+func (sn *Snapshot) newDayCursor(table uint64, lo, hi int32, reverse bool) *dayCursor {
+	c := &dayCursor{sn: sn, table: table, reverse: reverse, at: int64(lo), lo: int64(lo), hi: int64(hi)}
+	if reverse {
+		c.at = int64(hi)
+	}
+	for k := range sn.v.mem {
+		if k.table == table && k.day >= lo && k.day <= hi {
+			c.mem = append(c.mem, k.day)
+		}
+	}
+	slices.Sort(c.mem)
+	if reverse {
+		slices.Reverse(c.mem)
+	}
+	return c
+}
+
+// before reports whether the day a comes before the day b in the order of
+// the scan.
+func (c *dayCursor) before(a, b int64) bool {
+	if c.reverse {
+		return a > b
+	}
+	return a < b
+}
+
+// errDayEnd stops a read of the keys of the parts at the first key of
+// another day.
+var errDayEnd = errors.New("the keys of the parts reached another day")
+
+// readDay reads the keys of the parts of the first day from at on, in the
+// order of the scan, that has parts.
+func (c *dayCursor) readDay() error {
+	c.read, c.found = dayParts{}, false
+	fn := func(key, value []byte) error {
+		p, err := DecodePart(key, value)
+		if err != nil {
+			return diskerr.Corrupted(err)
+		}
+		if c.found && p.Day != c.read.day {
+			return errDayEnd
+		}
+		c.read.day, c.found = p.Day, true
+		c.read.parts = append(c.read.parts, p)
+		return nil
+	}
+	var err error
+	if c.reverse {
+		err = c.sn.kv.ScanReverse(keyspace.ColumnarPartDaySpan(c.table, int32(c.lo)).Start, keyspace.ColumnarPartDaySpan(c.table, int32(c.at)).End, fn)
+	} else {
+		err = c.sn.kv.Scan(keyspace.ColumnarPartDaySpan(c.table, int32(c.at)).Start, keyspace.ColumnarPartDaySpan(c.table, int32(c.hi)).End, fn)
+	}
+	if errors.Is(err, errDayEnd) {
+		err = nil
+	}
+	c.end = err == nil && !c.found
+	return err
+}
+
+// next returns the next day in the order of the scan, with the parts that
+// the view names for it. ok is false after the last day.
+func (c *dayCursor) next() (day int32, parts []PartInfo, ok bool, err error) {
+	if c.at < c.lo || c.at > c.hi {
+		return 0, nil, false, nil
+	}
+	if !c.found && !c.end {
+		if err := c.readDay(); err != nil {
+			return 0, nil, false, err
+		}
+	}
+	for len(c.mem) > 0 && c.before(int64(c.mem[0]), c.at) {
+		c.mem = c.mem[1:]
+	}
+	switch {
+	case c.found && (len(c.mem) == 0 || !c.before(int64(c.mem[0]), int64(c.read.day))):
+		day, parts = c.read.day, c.read.parts
+		c.found = false
+	case len(c.mem) > 0:
+		day = c.mem[0]
+	default:
+		return 0, nil, false, nil
+	}
+	if len(c.mem) > 0 && c.mem[0] == day {
+		c.mem = c.mem[1:]
+	}
+	if c.reverse {
+		c.at = int64(day) - 1
+	} else {
+		c.at = int64(day) + 1
+	}
+	return day, parts, true, nil
 }
 
 // wantColumns returns the set of the columns ids and more, or nil for each
@@ -249,10 +366,23 @@ func (sc *scanner) flush() error {
 // the range of the times and of the tenant of the options, which no
 // tombstone deletes.
 func (sc *scanner) keeps(day int32, r *Row) bool {
-	if r.Time < sc.lo || r.Time > sc.hi || (sc.o.HasTenant && r.Tenant != sc.o.Tenant) {
+	if r.Time < sc.lo || r.Time > sc.hi || (sc.o.HasTenant && r.Tenant != sc.o.Tenant) || !sc.o.isAfter(r) {
 		return false
 	}
 	return !sc.tombs.deletes(day, r)
+}
+
+// isAfter reports whether the row r is after the place of After in the
+// order of the scan, or whether o has no After.
+func (o *ScanOptions) isAfter(r *Row) bool {
+	if !o.After {
+		return true
+	}
+	c := cmp.Or(cmp.Compare(r.Time, o.AfterTime), cmp.Compare(r.Seq, o.AfterSeq))
+	if o.Reverse {
+		return c < 0
+	}
+	return c > 0
 }
 
 // choose returns the indexes of the rows of rows, whose values hold the
@@ -470,8 +600,78 @@ func (s *partSource) opened() error {
 	if s.m.h.table != s.p.Table || s.m.h.day != s.p.Day || s.m.h.hasTenant != s.p.HasTenant {
 		return s.sn.s.corrupted(&s.p, fmt.Errorf("the header names another table or day than the key of the part"))
 	}
+	if s.o.After && (s.o.HasTenant || !s.m.h.hasTenant) {
+		if err := s.seekAfter(); err != nil {
+			return err
+		}
+	}
 	s.seek()
 	return nil
+}
+
+// seekAfter moves at to the first row group, in the order of the scan,
+// whose last row is after the place of After: of the tenant of the scan and
+// of a later time and sequence number, or of a later tenant, and in reverse
+// the first one whose first row is before it. The rows of the part are in
+// the order of their tenants, times, and sequence numbers, so the row
+// groups before that one hold no row that the scan gives. It searches the
+// row groups by halves, and reads the keys of a row group only when its
+// bounds do not decide it.
+func (s *partSource) seekAfter() error {
+	lo, hi := s.at, len(s.m.rgs)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		past, err := s.reachesAfter(&s.m.rgs[s.group(mid)])
+		if err != nil {
+			return err
+		}
+		if past {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	s.at = lo
+	return nil
+}
+
+// reachesAfter reports whether the row group g has a row after the place of
+// After in the order of the scan, taking the rows of other tenants of the
+// order of the part into account: the last row of g is after the place, or
+// in reverse the first row of g is before it.
+func (s *partSource) reachesAfter(g *rowGroup) (bool, error) {
+	o, h := s.o, s.m.h
+	place := Row{Tenant: o.Tenant, Time: o.AfterTime, Seq: o.AfterSeq}
+	edge, mixed := g.tenantMax, false
+	if o.Reverse {
+		edge = g.tenantMin
+	}
+	if h.hasTenant {
+		mixed = !bytes.Equal(g.tenantMin, g.tenantMax)
+		if c := bytes.Compare(edge, []byte(o.Tenant)); c != 0 {
+			return (c > 0) != o.Reverse, nil
+		}
+	}
+	if !mixed {
+		bound := g.timeMax
+		if o.Reverse {
+			bound = g.timeMin
+		}
+		if bound != o.AfterTime {
+			return (bound > o.AfterTime) != o.Reverse, nil
+		}
+	}
+	d, err := decodeRowGroup(h, g, func(int) bool { return false }, func(ref chunkRef) ([]byte, error) { return s.sn.s.readChunk(&s.p, s.f, ref) })
+	if err != nil {
+		return false, s.sn.s.corrupted(&s.p, err)
+	}
+	i := d.n - 1
+	if o.Reverse {
+		i = 0
+	}
+	k := keyOf(h, d, i)
+	c := compareRows(&k, &place)
+	return (c > 0) != o.Reverse && c != 0, nil
 }
 
 // seek moves at to the next row group that the options do not rule out,
@@ -509,7 +709,7 @@ func (s *partSource) fill() error {
 	defer s.seek()
 	rows, err := s.decode(g)
 	if err != nil {
-		return st.corrupted(&s.p, err)
+		return err
 	}
 	if s.o.Reverse {
 		slices.Reverse(rows)
@@ -521,9 +721,12 @@ func (s *partSource) fill() error {
 // decode returns the rows of the row group g that the source gives, in the
 // order of the part. With a Select, it decodes the columns that Select
 // reads first, and the other columns only for a row group in which Select
-// keeps a row.
+// keeps a row. A failure to read or decode the bytes of the part breaks the
+// Store, as the part is corrupted. A failure of Select is the failure of
+// the caller, and decode returns it as it is.
 func (s *partSource) decode(g *rowGroup) ([]Row, error) {
 	h := s.m.h
+	st := s.sn.s
 	read := func(ref chunkRef) ([]byte, error) { return s.sn.s.readChunk(&s.p, s.f, ref) }
 	wants := func(set map[uint32]bool) func(int) bool {
 		return func(j int) bool { return set == nil || set[h.cols[j].ID] }
@@ -535,7 +738,7 @@ func (s *partSource) decode(g *rowGroup) ([]Row, error) {
 	}
 	d, err := decodeRowGroup(h, g, first, read)
 	if err != nil {
-		return nil, err
+		return nil, st.corrupted(&s.p, err)
 	}
 	var cands []int
 	for i := range d.n {
@@ -552,7 +755,7 @@ func (s *partSource) decode(g *rowGroup) ([]Row, error) {
 		return nil, err
 	}
 	if err := decodeColumns(h, g, d, wants(s.want), read); err != nil {
-		return nil, err
+		return nil, st.corrupted(&s.p, err)
 	}
 	idx := make([]int, len(kept))
 	for j, i := range kept {
@@ -691,6 +894,35 @@ func (h *rowHeap) Pop() any {
 	return it
 }
 
+// tombstonesOf returns the tombstones of the table in the view of the
+// snapshot that can delete a row that the scan o reads: of the tenant of o
+// and of no tenant, the expiries, for a scan of one tenant, and every
+// tombstone otherwise.
+func (sn *Snapshot) tombstonesOf(table uint64, o *ScanOptions) (*tombSet, error) {
+	if !o.HasTenant {
+		return sn.tombstones(table)
+	}
+	var out []Tombstone
+	for _, kt := range []keyspace.Tenant{keyspace.ForTenant(o.Tenant), keyspace.NoTenant()} {
+		span, err := keyspace.ColumnarTombstoneSpan(table, kt.Scope())
+		if err != nil {
+			return nil, err
+		}
+		err = sn.kv.Scan(span.Start, span.End, func(key, value []byte) error {
+			t, err := DecodeTombstone(key, value)
+			if err != nil {
+				return diskerr.Corrupted(err)
+			}
+			out = append(out, t)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return newTombSet(out), nil
+}
+
 // tombstones returns the tombstones of the table in the view of the
 // snapshot.
 func (sn *Snapshot) tombstones(table uint64) (*tombSet, error) {
@@ -705,21 +937,6 @@ func (sn *Snapshot) tombstones(table uint64) (*tombSet, error) {
 		return nil
 	})
 	return newTombSet(out), err
-}
-
-// partsOfDays returns the parts of the table in the days from lo up to hi in
-// the view of the snapshot.
-func (sn *Snapshot) partsOfDays(table uint64, lo, hi int32) ([]PartInfo, error) {
-	var out []PartInfo
-	err := sn.kv.Scan(keyspace.ColumnarPartDaySpan(table, lo).Start, keyspace.ColumnarPartDaySpan(table, hi).End, func(key, value []byte) error {
-		p, err := DecodePart(key, value)
-		if err != nil {
-			return diskerr.Corrupted(err)
-		}
-		out = append(out, p)
-		return nil
-	})
-	return out, err
 }
 
 // parts returns the parts of the table in the view of the snapshot.

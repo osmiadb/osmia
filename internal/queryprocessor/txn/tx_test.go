@@ -91,8 +91,8 @@ func (s *memSnapshot) ScanReverse(lower, upper []byte, fn func(key, value []byte
 
 // ScanColumnar calls fn with the rows of the table in the range of r, as
 // the Columnar Store gives them: sorted by the time and the sequence
-// number, which is the index of the row from 1, in the order of r, in one
-// batch.
+// number, which is the index of the row from 1, in the order of r, after
+// the place of After, in one batch.
 func (s *memSnapshot) ScanColumnar(r ColumnarRead, fn func(ColumnarBatch) error) error {
 	type row struct {
 		ColumnarRow
@@ -108,6 +108,12 @@ func (s *memSnapshot) ScanColumnar(r ColumnarRead, fn func(ColumnarBatch) error)
 	slices.SortStableFunc(rows, func(a, b row) int { return cmp.Compare(a.Time, b.Time) })
 	if r.Reverse {
 		slices.Reverse(rows)
+	}
+	if r.After {
+		rows = slices.DeleteFunc(rows, func(x row) bool {
+			c := cmp.Or(cmp.Compare(x.Time, r.AfterTime), cmp.Compare(x.seq, r.AfterSeq))
+			return (c <= 0 && !r.Reverse) || (c >= 0 && r.Reverse)
+		})
 	}
 	var b ColumnarBatch
 	for _, x := range rows {

@@ -186,6 +186,12 @@ type TimeScan struct {
 	Equal  map[uint32][][]byte
 	// Reverse reads the rows in the reverse order of txn.ColumnarRead.
 	Reverse bool
+	// After gives only the rows after the place of the time AfterTime and
+	// the sequence number AfterSeq in the order of the scan, as
+	// txn.ColumnarRead says.
+	After     bool
+	AfterTime int64
+	AfterSeq  uint64
 	// Columns holds the positions of the columns that the rows hold, or is
 	// nil for every column. A row holds NULL in another column.
 	Columns []int

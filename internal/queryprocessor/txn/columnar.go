@@ -45,7 +45,9 @@ import (
 // OneTenant is true, and of every tenant otherwise, whose time index values
 // are from TimeMin up to TimeMax, both in the range. It gives them in the
 // order of the time index values and of the sequence numbers, in each UTC
-// day, for one tenant, and in the reverse order when Reverse is true.
+// day, for one tenant, and in the reverse order when Reverse is true. After
+// gives only the rows after the place of the time AfterTime and the
+// sequence number AfterSeq in that order, and lets the scan start there.
 // Columns are the IDs of the columns whose fields the values hold, or nil
 // for every column. Equal holds, by column ID, the canonical payloads of
 // the values of a column: the scan can skip a row group that holds none of
@@ -61,6 +63,9 @@ type ColumnarRead = struct {
 	OneTenant        bool
 	TimeMin, TimeMax int64
 	Reverse          bool
+	After            bool
+	AfterTime        int64
+	AfterSeq         uint64
 	Columns          []uint32
 	Equal            map[uint32][][]byte
 	Filter           []uint32
@@ -99,11 +104,15 @@ type ColumnarScan struct {
 	// their IDs: a hint that lets the scan skip row groups, as
 	// ColumnarRead says.
 	Equal map[uint32][][]byte
-	// Reverse, Columns, Filter, and Select are those of ColumnarRead.
-	Reverse bool
-	Columns []uint32
-	Filter  []uint32
-	Select  func(ColumnarBatch) ([]int, error)
+	// Reverse, After, AfterTime, AfterSeq, Columns, Filter, and Select are
+	// those of ColumnarRead.
+	Reverse   bool
+	After     bool
+	AfterTime int64
+	AfterSeq  uint64
+	Columns   []uint32
+	Filter    []uint32
+	Select    func(ColumnarBatch) ([]int, error)
 }
 
 // ColumnarRow is a row of an Append-Only table that a transaction reads.
@@ -432,7 +441,7 @@ func (t *Tx) ScanColumnar(def *catalog.Table, o ColumnarScan, fn func(ColumnarBa
 	}
 	m := &ownMerge{own: own, reverse: o.Reverse, ordered: oneTenant || !def.HasTenant(), fn: fn}
 	if !skip {
-		r := ColumnarRead{Table: uint64(def.ID), Tenant: one, OneTenant: oneTenant, TimeMin: o.TimeMin, TimeMax: o.TimeMax, Reverse: o.Reverse, Columns: o.Columns, Equal: o.Equal, Filter: o.Filter, Select: o.Select}
+		r := ColumnarRead{Table: uint64(def.ID), Tenant: one, OneTenant: oneTenant, TimeMin: o.TimeMin, TimeMax: o.TimeMax, Reverse: o.Reverse, After: o.After, AfterTime: o.AfterTime, AfterSeq: o.AfterSeq, Columns: o.Columns, Equal: o.Equal, Filter: o.Filter, Select: o.Select}
 		err := t.snapshot.ScanColumnar(r, func(b ColumnarBatch) error {
 			if each {
 				b = dropHidden(b, func(rt string) bool { return w.hidden(def.ID, tenantOf(rt)) })
@@ -475,8 +484,9 @@ func (t *Tx) ownRows(def *catalog.Table, o ColumnarScan, oneTenant bool) ([]ownR
 		}
 		rt, _ := g.key.tenant.Get()
 		for i, time := range g.times {
-			if time >= o.TimeMin && time <= o.TimeMax {
-				rows = append(rows, ownRow{tenant: rt, time: time, seq: base + g.locals[i], value: g.values[i]})
+			r := ownRow{tenant: rt, time: time, seq: base + g.locals[i], value: g.values[i]}
+			if time >= o.TimeMin && time <= o.TimeMax && o.isAfter(r) {
+				rows = append(rows, r)
 			}
 		}
 	}
@@ -513,6 +523,19 @@ func (t *Tx) ownRows(def *catalog.Table, o ColumnarScan, oneTenant bool) ([]ownR
 		}
 	}
 	return kept, nil
+}
+
+// isAfter reports whether the row r is after the place of After of o in the
+// order of the scan, or whether o has no After.
+func (o *ColumnarScan) isAfter(r ownRow) bool {
+	if !o.After {
+		return true
+	}
+	c := cmp.Or(cmp.Compare(r.time, o.AfterTime), cmp.Compare(r.seq, o.AfterSeq))
+	if o.Reverse {
+		return c < 0
+	}
+	return c > 0
 }
 
 // highestSeq returns the highest sequence number of the rows of the table

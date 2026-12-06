@@ -1,7 +1,7 @@
 package exec
 
 import (
-	"cmp"
+	"math"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -13,9 +13,10 @@ import (
 // A paginated SELECT of an Append-Only table whose ORDER BY is the column
 // of TIME INDEX reads the rows in the order of their time index values and
 // sequence numbers, the order of its completed ORDER BY, from the boundary
-// of its page_token on. The scan of the Columnar Store stops at the row
-// after the page, so a page reads the row groups of its own rows and of one
-// more row, whatever the number of the days and the depth of the page.
+// of its page_token on: the scan starts after the time and the sequence
+// number of the boundary, also among many rows of one time. It stops at the
+// row after the page, so a page reads the row groups of its own rows and of
+// one more row, whatever the number of the days and the depth of the page.
 //
 // The scan counts the bytes of each row after the boundary that the page
 // evaluates, which are the bytes of the columns that the statement reads,
@@ -33,13 +34,24 @@ type timePos struct {
 	seq  uint64
 }
 
-// compare compares p with q, in the order of the time index values and the
-// sequence numbers.
-func (p timePos) compare(q timePos) int {
-	if c := cmp.Compare(p.time, q.time); c != 0 {
-		return c
+// before returns the place after which a scan gives the rows from the
+// boundary p on, in the order of the scan, in reverse when reverse is true:
+// p itself, or the place just before it when inclusive is true. ok is false
+// when no place is before p, and the scan starts at the start of its range.
+func (p timePos) before(inclusive, reverse bool) (timePos, bool) {
+	switch {
+	case !inclusive:
+		return p, true
+	case reverse && p.seq < math.MaxUint64:
+		return timePos{time: p.time, seq: p.seq + 1}, true
+	case reverse && p.time < math.MaxInt64:
+		return timePos{time: p.time + 1}, true
+	case !reverse && p.seq > 0:
+		return timePos{time: p.time, seq: p.seq - 1}, true
+	case !reverse && p.time > math.MinInt64:
+		return timePos{time: p.time - 1, seq: math.MaxUint64}, true
 	}
-	return cmp.Compare(p.seq, q.seq)
+	return timePos{}, false
 }
 
 // runTimeKeyOrderPage runs the page of the paginated SELECT pp of an
@@ -59,29 +71,19 @@ func (r *run) runTimeKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedPag
 	isPrev := hasTok && tok.isPrev
 	reverse := (pp.KeyOrder == plan.ReverseKeyOrder) != isPrev
 	ts.Reverse = reverse
-	var bound timePos
 	if hasTok {
 		if tok.skipValue || len(tok.values) != 2 {
 			return 0, PageTokens{}, invalidPageToken()
 		}
-		bound = timePos{time: tok.values[0].AsTimestamp().Micros(), seq: tok.values[1].AsUint64()}
+		bound := timePos{time: tok.values[0].AsTimestamp().Micros(), seq: tok.values[1].AsUint64()}
 		if reverse {
 			ts.Hi = min(ts.Hi, bound.time)
 		} else {
 			ts.Lo = max(ts.Lo, bound.time)
 		}
-	}
-	// after reports whether the place p is past the boundary, in the order
-	// of the scan.
-	after := func(p timePos) bool {
-		if !hasTok {
-			return true
+		if p, ok := bound.before(tok.inclusive, reverse); ok {
+			ts.After, ts.AfterTime, ts.AfterSeq = true, p.time, p.seq
 		}
-		c := p.compare(bound)
-		if reverse {
-			c = -c
-		}
-		return c > 0 || (c == 0 && tok.inclusive)
 	}
 	limit := access.PageScanMaxBytes
 	if page.ScanLimit > 0 {
@@ -102,9 +104,6 @@ func (r *run) runTimeKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedPag
 	err = access.ScanTimeBatches(r.tx, s.Table.Table, ts, func(b *access.ColBatch) (bool, error) {
 		for _, i := range b.Sel {
 			p := timePos{time: b.Times[i], seq: b.Seqs[i]}
-			if !after(p) {
-				continue
-			}
 			if count == int64(page.Size) {
 				hasMore, reached, reachedAny = true, p, true
 				return false, nil

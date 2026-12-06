@@ -94,3 +94,43 @@ func TestTheCheckOfAChangedFileComparesOnlyTheRowsThatDoNotChangeByThemselves(t 
 		t.Errorf("the check of %q with other rows reported %v, want one violation of SE-6", sql, vs)
 	}
 }
+
+// The check of SE-6 compares a Query with the Query of the life before that
+// has its tenant ID and its SQL: the reads of a Stream of each tenant have
+// one SQL, and other rows. A read of a Stream with max_age gets other events
+// in each life, because the Stream deletes its old events, and the check
+// does not report it.
+func TestTheCheckOfAChangedFileComparesTheQueriesOfOneTenant(t *testing.T) {
+	c := engineChange{name: "1.data"}
+	sql := "SELECT * FROM ev_keep"
+	var h []Event
+	for life := 1; life <= 2; life++ {
+		for _, tn := range []string{"", tenantA} {
+			op := len(h) / 2
+			req := &Request{Method: MethodQuery, Life: life, Tenant: tn, Steps: []Step{{SQL: sql}}}
+			res := &Response{Results: []StepResult{{Rows: [][]Value{{StringValue("rows of " + tn)}}}}}
+			h = append(h,
+				Event{Index: len(h), Op: op, Type: typeInvoke, Request: req},
+				Event{Index: len(h) + 1, Op: op, Type: string(OK), Response: res},
+			)
+		}
+	}
+	vs, err := checkChangedEngine(c, Stop{}, h, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) != 0 {
+		t.Errorf("the check of the reads of each tenant reported %v, want no violation", vs)
+	}
+	spec, _ := streamSpecOf("ev_drop")
+	if spec.maxAge == 0 {
+		t.Fatal("the Stream ev_drop of the load has no max_age")
+	}
+	vs, err = checkChangedEngine(c, Stop{}, queryHistory("SELECT * FROM ev_drop", StringValue("a"), StringValue("b")), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) != 0 {
+		t.Errorf("the check of a read of a Stream with max_age reported %v, want no violation", vs)
+	}
+}

@@ -80,7 +80,14 @@ func checkpoint(t testing.TB, l journal.Log, m *statemachine.Machine) {
 	if err := m.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
-	if err := l.Checkpointed(m.AppliedLSN()); err != nil {
+	lsn, err := m.CheckpointLSN()
+	if err != nil {
+		t.Fatalf("CheckpointLSN: %v", err)
+	}
+	if lsn != m.AppliedLSN() {
+		t.Fatalf("after a checkpoint at LSN %d, CheckpointLSN is %d", m.AppliedLSN(), lsn)
+	}
+	if err := l.Checkpointed(lsn); err != nil {
 		t.Fatalf("Checkpointed: %v", err)
 	}
 }

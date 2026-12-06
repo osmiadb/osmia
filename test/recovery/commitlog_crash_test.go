@@ -546,9 +546,9 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	opts := commitlog.Options{SegmentSize: 256}
 	shardIDs := []string{"meta", "shard_0", "shard_1"}
 	allEntries := map[string][][]byte{
-		"meta":       entries(t, 10),
-		"shard_0":    entries(t, 12),
-		"shard_1":    entries(t, 8),
+		"meta":    entries(t, 10),
+		"shard_0": entries(t, 12),
+		"shard_1": entries(t, 8),
 	}
 	digests := make(map[string][]statemachine.Digest, len(shardIDs))
 	for _, id := range shardIDs {
@@ -646,9 +646,12 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 				if err != nil {
 					t.Fatalf("boundary %d shard %q: statemachine.Open: %v", b, id, err)
 				}
-				at := m.AppliedLSN()
-				if at < cpFloor[id] || at > committed {
-					t.Fatalf("boundary %d shard %q: AppliedLSN=%d, want [%d, %d]", b, id, at, cpFloor[id], committed)
+				start, at := m.AppliedLSN(), m.StateLSN()
+				if start < cpFloor[id] || start > at || at > committed {
+					t.Fatalf("boundary %d shard %q: AppliedLSN=%d with the table / state layer at %d, want [%d, %d]", b, id, start, at, cpFloor[id], committed)
+				}
+				if err := tryRunTo(t.Context(), s, m, at); err != nil {
+					t.Fatalf("boundary %d shard %q: tryRunTo(%d): %v", b, id, at, err)
 				}
 				got, err := m.Digest()
 				if err != nil {

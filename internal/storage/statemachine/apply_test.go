@@ -35,7 +35,7 @@ var history = []entry{
 	{at: t0.Add(3 * time.Second), mutations: []logentry.Mutation{del("c"), del("never"), put("", "empty key"), emit(3, 0, "")}},
 	{at: t0.Add(3 * time.Second), mutations: []logentry.Mutation{put("b", ""), emit(2, 3, "f3"), emit(3, 1, "g1")}},
 	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("c", "7"), delRange("a", "c"), put("a\x00", "7"), delRange("x", "y"), emit(1, 7, "e7")}},
-	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("b", "8"), delRange("", "\x14"), delRange("\x15", "a\x00"), put("a", "8")}},
+	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("b", "8"), delRange("", "\x14"), delRange("\x17", "a\x00"), put("a", "8")}},
 }
 
 // model is the state that a list of entries builds, applied in LSN order.

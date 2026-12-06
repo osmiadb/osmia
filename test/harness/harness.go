@@ -285,8 +285,8 @@ func openMachine(disk vfs.FS, dir string, onBroken func(err error)) (*machine, e
 	return &machine{Machine: m, tables: tables, streams: streams}, nil
 }
 
-// layers returns the content of the two layers of m.
-func (m *machine) layers() (Model, error) { return ReadLayers(m.tables, m.streams) }
+// layers returns the content of the layers of m.
+func (m *machine) layers() (Model, error) { return ReadMachine(m.Machine) }
 
 // The checks that report violations.
 const (

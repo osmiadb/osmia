@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -138,7 +139,8 @@ func checkKeptCrash(ctx context.Context, path string, digests []statemachine.Dig
 		return err
 	}
 	ops := c.Recording.Ops()
-	if err := checkRecovery(ctx, disk, c.MustHave, c.Checkpoint, digests); err != nil {
+	var splits atomic.Int64
+	if err := checkRecovery(ctx, disk, c.MustHave, c.Checkpoint, digests, &splits); err != nil {
 		return fmt.Errorf("crash at boundary %d of %d, after %v, with the fate %q: %w", c.Boundary, len(ops), opBefore(ops, c.Boundary), c.Crash, err)
 	}
 	return nil

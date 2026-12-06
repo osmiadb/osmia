@@ -23,6 +23,11 @@ type Begin struct {
 	Tenant tenant.ID
 	// Key is the idempotency key of the transaction, or nil for none.
 	Key *InteractiveKey
+	// Fit, when it is not nil, checks the answer to the commit with the
+	// events that the transaction emitted, when the commit has given them
+	// their values and before it appends its entry. When Fit fails, the
+	// transaction commits nothing, and Transaction returns the error of Fit.
+	Fit func(emits []EmitResult) error
 }
 
 // InteractiveKey is the idempotency key of an interactive transaction, and
@@ -66,8 +71,9 @@ const (
 // Machine applied its entry, so a later transaction reads its writes.
 //
 // The transaction aborts, and commits nothing, when a statement fails, when
-// run fails, when ctx ends, and when it holds its snapshot past
-// snapshotHoldMax. Its commit does not run it again: a conflict fails it
+// run fails, when ctx ends, when it holds its snapshot past
+// snapshotHoldMax, and when the answer to its commit with its events does
+// not pass the Fit of b. Its commit does not run it again: a conflict fails it
 // with TX_CONFLICT. When a precondition of the transaction does not hold
 // after the entries that it conflicted with, the commit fails with the error
 // of the precondition instead, as the run of a batch after a conflict does.
@@ -123,7 +129,7 @@ func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard s
 		p.end(kindInteractive)
 		return err
 	}
-	it := &Interactive{p: p, ctx: ctx, tx: p.newTx(s, newRequest(ctx, b.Tenant)), key: key}
+	it := &Interactive{p: p, ctx: ctx, tx: p.newTx(s, newRequest(ctx, b.Tenant)), key: key, fit: b.Fit}
 	if key != nil {
 		if done, err := it.recorded(); done || err != nil {
 			return err
@@ -164,8 +170,10 @@ type Interactive struct {
 	steps int
 	// key is the idempotency key of the transaction, or nil.
 	key *keyOfInteractive
-	// emitted holds the events that the commit gave the transaction.
+	// emitted holds the events that the commit gave the transaction, and
+	// fit checks the answer to the commit with them, or is nil.
 	emitted []EmitResult
+	fit     func(emits []EmitResult) error
 }
 
 // Emitted returns the events that the transaction emitted, in their order,
@@ -233,6 +241,9 @@ func (it *Interactive) commit(ctx context.Context) error {
 		it.emitted = make([]EmitResult, len(f.Emits))
 		for i, a := range f.Emits {
 			it.emitted[i] = EmitResult{EventID: a.EventID, Seq: a.Seq, EmittedAt: a.EmittedAt, VisibleAt: a.VisibleAt}
+		}
+		if it.fit != nil {
+			return it.fit(it.emitted)
 		}
 		return nil
 	})

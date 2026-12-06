@@ -276,3 +276,51 @@ func TestAnInteractiveEmitReturnsWhatItKnowsBeforeTheCommit(t *testing.T) {
 		t.Fatalf("the EMIT returned %v, and the commit gave %v, want one event with its ID and the seq 1", got.Rows, emitted)
 	}
 }
+
+// The commit of an interactive transaction checks the answer to the commit
+// with its events through the Fit of its begin, before it appends its entry.
+// When the answer does not fit, the transaction commits nothing: the Stream
+// has none of its events, and its idempotency key has no record, so a
+// transaction with the key runs again. An answer that fits commits. The test
+// gives Fit a limit of one event.
+func TestAnInteractiveTransactionWhoseAnswerDoesNotFitCommitsNothing(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	if _, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("CREATE STREAM s")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	tooLarge := dberr.New(reasons.SizeLimitExceeded, "the answer to the commit is larger than the limit of the test", dberr.Field(reasons.MetadataLimit, "response"))
+	fit := func(emits []EmitResult) error {
+		if len(emits) > 1 {
+			return tooLarge
+		}
+		return nil
+	}
+	emit := func(events int) (*Interactive, *replayed, error) {
+		key, r := interactiveKey("k", "first")
+		var it *Interactive
+		err := l.Transaction(t.Context(), Begin{Key: key, Fit: fit}, func(i *Interactive) (End, error) {
+			it = i
+			for range events {
+				if _, err := i.Execute(step("EMIT INTO s TYPE 'e' PAYLOAD X'00'")); err != nil {
+					return Rollback, err
+				}
+			}
+			return Commit, nil
+		})
+		return it, r, err
+	}
+	if _, _, err := emit(2); !errors.Is(err, tooLarge) {
+		t.Fatalf("the commit of two events = %v, want the error of Fit", err)
+	}
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 0 {
+		t.Fatalf("the stream has %d events after the commit that did not fit, want 0", n)
+	}
+	it, r, err := emit(1)
+	if err != nil || r.got {
+		t.Fatalf("the commit of one event with the key = %v, replayed %v, want a commit that runs", err, r.got)
+	}
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 || len(it.Emitted()) != 1 || it.Emitted()[0].Seq != 1 {
+		t.Errorf("the stream has %d events, and the commit gave %v, want the one event with the seq 1", n, it.Emitted())
+	}
+}

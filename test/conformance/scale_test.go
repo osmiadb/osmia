@@ -9,7 +9,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -134,18 +133,20 @@ func TestScaleIdleServerDoesNotRepeatLogLines(t *testing.T) {
 }
 
 // Key-ordered pagination seeks directly to the page_token boundary instead of
-// scanning preceding rows: scaling table size and page offset by 10x (so that
-// the preceding prefix exceeds the 64 MiB scan cutoff) returns a full page
-// without cutting off and does not scale single-page latency linearly.
+// scanning preceding rows: scaling table size and page position by 10x (so
+// that the preceding prefix exceeds the 64 MiB scan cutoff and statement
+// working-memory limit) returns full forward and backward pages at the deep
+// boundary without cutting off or overflowing statement_memory.
 func TestScaleKeyOrderPaginationDoesNotScanPrefix(t *testing.T) {
 	parallel(t)
-	measure := func(t *testing.T, totalRows, targetPos int) (time.Duration, []int64) {
+	run := func(t *testing.T, totalRows, targetPos int, startProbeSize uint32, expectStartCutoff bool, wantForward, wantBackward []int64) {
 		t.Helper()
 		s := startIn(t, configInMemory)
 		cl := newClient(t, s, entryGRPC)
 		cl.execDDL(t, sqlStep("CREATE TABLE pscale (id INT64, pad STRING, PRIMARY KEY (id))"))
 		// 512 KiB per row: 20 rows = 10 MiB (1x), 200 rows = 100 MiB (10x).
-		pad := strings.Repeat("k", 512<<10)
+		const padBytes = 512 << 10
+		pad := strings.Repeat("k", padBytes)
 		for i := 1; i <= totalRows; i += 10 {
 			var steps []*osmiav1.SqlStep
 			for j := i; j < i+10 && j <= totalRows; j++ {
@@ -154,10 +155,28 @@ func TestScaleKeyOrderPaginationDoesNotScanPrefix(t *testing.T) {
 			cl.batch(t, steps...)
 		}
 
-		// Walk forward until we obtain a page_token whose next page starts at targetPos+1.
-		sql := "SELECT id FROM pscale ORDER BY id"
+		sql := "SELECT id, pad FROM pscale ORDER BY id"
+
+		// Confirm the 64 MiB scan cutoff is active from the start on the 10x
+		// dataset while the 1x dataset fits in one page.
+		outStart, resStart := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: startProbeSize})
+		if outStart.code != 0 {
+			t.Fatalf("start probe (totalRows=%d, pageSize=%d) failed: %+v", totalRows, startProbeSize, outStart)
+		}
 		var tok string
 		seen := 0
+		if expectStartCutoff {
+			if len(resStart.GetRows()) == 0 || len(resStart.GetRows()) >= targetPos || resStart.GetNextPageToken() == "" {
+				t.Fatalf("start probe (totalRows=%d, pageSize=%d) returned %d rows (next=%q), want 1..%d rows with non-empty next_page_token",
+					totalRows, startProbeSize, len(resStart.GetRows()), resStart.GetNextPageToken(), targetPos-1)
+			}
+			seen = len(resStart.GetRows())
+			tok = resStart.GetNextPageToken()
+		} else if len(resStart.GetRows()) != totalRows || resStart.GetNextPageToken() != "" {
+			t.Fatalf("start probe (totalRows=%d, pageSize=%d) returned %d rows (next=%q), want %d rows with empty next_page_token",
+				totalRows, startProbeSize, len(resStart.GetRows()), resStart.GetNextPageToken(), totalRows)
+		}
+
 		for seen < targetPos {
 			step := uint32(targetPos - seen)
 			out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: step, PageToken: tok})
@@ -167,45 +186,55 @@ func TestScaleKeyOrderPaginationDoesNotScanPrefix(t *testing.T) {
 			if res.GetNextPageToken() == "" {
 				t.Fatalf("exhausted rows at %d before reaching %d", seen, targetPos)
 			}
+			if len(res.GetRows()) == 0 {
+				t.Fatalf("advance to %d made no progress at %d (hit scan cutoff before boundary)", targetPos, seen)
+			}
 			seen += len(res.GetRows())
 			tok = res.GetNextPageToken()
 		}
 
-		// Measure 20 repeated fetches of a 5-row page at the deep boundary.
-		const repeats = 20
-		var gotIDs []int64
-		start := clock.Real{}.Now()
-		for range repeats {
-			out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 5, PageToken: tok})
-			if out.code != 0 {
-				t.Fatalf("deep page fetch at %d failed: %+v", targetPos, out)
-			}
-			gotIDs = rowInt64s(res.GetRows(), 0)
-			if len(gotIDs) != 5 {
-				t.Fatalf("deep page at %d returned %d rows (%v), want 5 (prefix was scanned or cut off)", targetPos, len(gotIDs), gotIDs)
+		outFwd, resFwd := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 5, PageToken: tok})
+		if outFwd.code != 0 {
+			t.Fatalf("deep forward page at %d failed: %+v", targetPos, outFwd)
+		}
+		if got := rowInt64s(resFwd.GetRows(), 0); !slices.Equal(got, wantForward) {
+			t.Fatalf("deep forward page at %d = %v, want %v", targetPos, got, wantForward)
+		}
+		for i, p := range rowStrings(resFwd.GetRows(), 1) {
+			if len(p) != padBytes {
+				t.Fatalf("deep forward page row %d pad len = %d, want %d", i, len(p), padBytes)
 			}
 		}
-		elapsed := clock.Real{}.Now().Sub(start) / repeats
+		if resFwd.GetPrevPageToken() == "" {
+			t.Fatalf("deep forward page at %d returned empty prev_page_token", targetPos)
+		}
+
+		outBwd, resBwd := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 5, PageToken: resFwd.GetPrevPageToken()})
+		if outBwd.code != 0 {
+			t.Fatalf("deep backward page at %d failed: %+v", targetPos, outBwd)
+		}
+		if got := rowInt64s(resBwd.GetRows(), 0); !slices.Equal(got, wantBackward) {
+			t.Fatalf("deep backward page at %d = %v, want %v", targetPos, got, wantBackward)
+		}
+		for i, p := range rowStrings(resBwd.GetRows(), 1) {
+			if len(p) != padBytes {
+				t.Fatalf("deep backward page row %d pad len = %d, want %d", i, len(p), padBytes)
+			}
+		}
+		if resBwd.GetPrevPageToken() == "" || resBwd.GetNextPageToken() == "" {
+			t.Fatalf("deep backward page at %d tokens = (prev=%q, next=%q), want both non-empty",
+				targetPos, resBwd.GetPrevPageToken(), resBwd.GetNextPageToken())
+		}
+
 		if code := s.stop(t); code != 0 {
 			t.Fatalf("osmia exited with %d after SIGTERM, want 0", code)
 		}
-		return elapsed, gotIDs
 	}
 
-	dSmall, idsSmall := measure(t, 20, 15)
-	if !slices.Equal(idsSmall, []int64{16, 17, 18, 19, 20}) {
-		t.Fatalf("1x deep page = %v, want [16 17 18 19 20]", idsSmall)
-	}
-	dLarge, idsLarge := measure(t, 200, 150)
-	if !slices.Equal(idsLarge, []int64{151, 152, 153, 154, 155}) {
-		t.Fatalf("10x deep page = %v, want [151 152 153 154 155]", idsLarge)
-	}
-	t.Logf("key-order deep page avg latency: 1x (20 rows, pos 15) = %v, 10x (200 rows, pos 150) = %v", dSmall, dLarge)
-	// Allow generous jitter floor (5ms) while guarding against 10x linear growth.
-	limit := max(dSmall*5, 5*time.Millisecond)
-	if dLarge > limit {
-		t.Errorf("10x deep page latency %v exceeded 5x of 1x (%v, limit %v)", dLarge, dSmall, limit)
-	}
+	// 1x: 20 rows x 512 KiB = 10 MiB, deep pos 15 (7.5 MiB prefix).
+	run(t, 20, 15, 20, false, []int64{16, 17, 18, 19, 20}, []int64{11, 12, 13, 14, 15})
+	// 10x: 200 rows x 512 KiB = 100 MiB, deep pos 150 (75 MiB prefix > 64 MiB).
+	run(t, 200, 150, 155, true, []int64{151, 152, 153, 154, 155}, []int64{146, 147, 148, 149, 150})
 }
 
 // Non-key-ordered pagination uses a bounded heap of page_size + 1 rows and

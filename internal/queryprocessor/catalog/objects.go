@@ -36,6 +36,7 @@ type ObjectKind uint8
 const (
 	KindNamespace ObjectKind = iota + 1
 	KindTable
+	KindStream
 )
 
 // String returns the name of the kind, such as "table".
@@ -45,6 +46,8 @@ func (k ObjectKind) String() string {
 		return "namespace"
 	case KindTable:
 		return "table"
+	case KindStream:
+		return "stream"
 	}
 	return fmt.Sprintf("ObjectKind(%d)", uint8(k))
 }
@@ -97,6 +100,8 @@ func EncodeNameTarget(t NameTarget) ([]byte, error) {
 		kind = internalv1.ObjectKind_OBJECT_KIND_NAMESPACE
 	case KindTable:
 		kind = internalv1.ObjectKind_OBJECT_KIND_TABLE
+	case KindStream:
+		kind = internalv1.ObjectKind_OBJECT_KIND_STREAM
 	}
 	return marshal(&internalv1.NameTarget{Kind: kind, Id: uint64(t.ID)})
 }
@@ -113,6 +118,8 @@ func DecodeNameTarget(value []byte) (NameTarget, error) {
 		t.Kind = KindNamespace
 	case internalv1.ObjectKind_OBJECT_KIND_TABLE:
 		t.Kind = KindTable
+	case internalv1.ObjectKind_OBJECT_KIND_STREAM:
+		t.Kind = KindStream
 	case internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED:
 	}
 	if err := t.validate(); err != nil {
@@ -123,7 +130,7 @@ func DecodeNameTarget(value []byte) (NameTarget, error) {
 
 func (t NameTarget) validate() error {
 	switch {
-	case t.Kind != KindNamespace && t.Kind != KindTable:
+	case t.Kind != KindNamespace && t.Kind != KindTable && t.Kind != KindStream:
 		return fmt.Errorf("the object has a kind that this build does not know")
 	case t.ID == 0:
 		return fmt.Errorf("the %s has the object ID 0", t.Kind)

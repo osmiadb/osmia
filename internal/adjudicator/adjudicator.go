@@ -12,8 +12,9 @@
 // order.
 //
 // The ranges are opaque bytes. The Adjudicator compares them, and reads no
-// key. It knows no SQL and no catalog, and no code of the Query Processor
-// runs while it decides a request.
+// key of them. It knows no SQL and no catalog, and no code of the Query
+// Processor runs while it decides a request, except the Finalize of the
+// request, which builds the mutations that hold the results of its events.
 //
 // Its state lives for one term. A new leader starts a new Adjudicator. Its
 // history starts empty, with its floor at the last entry before the term.
@@ -33,6 +34,45 @@
 // deterministic LRU cache (65,536 counters) of the counters of the internal
 // sequence numbers of the rows of the Append-Only tables, and gives the rows
 // of each append their numbers when it decides the commit.
+//
+// # Streams
+//
+// The Adjudicator also decides the operations on the Streams of a request:
+// it gives each event its sequence number, the next one of its Stream on the
+// shard, and its times, the leader time of the entry, and it keeps the
+// limits of the Stream. An EMIT reads nothing, so the EMITs to one Stream at
+// the same time do not conflict: the token of serial puts them in the order
+// of the LSNs. Before the operations, it deletes the events of each Stream
+// that gets an event that have been visible for max_age or longer. Then it
+// runs the operations in their order. An EMIT that a size limit has no room
+// for deletes the oldest events of its tenant, and then of the shard, with
+// on_full DROP_OLDEST, and is rejected before the entry with REJECT. The
+// sequence numbers survive TRUNCATE STREAM and PURGE TENANT, which delete
+// the range of the keys of the tenant in the entry.
+//
+// The state of a Stream on a shard is in the KV Store: the indexes of the
+// events of each tenant by sequence number and by time and the counts of the
+// tenant under the keys of the tenant, and the counts of the shard and one
+// key for each tenant with events under the keys of the Stream. That key is
+// at the visible_at and the sequence number of the oldest event of the
+// tenant, and holds the tenant, so the keys of the Stream are in the order
+// of the oldest events of the tenants. Max_age and DROP_OLDEST take the
+// first of them, delete the oldest events of its tenant through the index
+// by time of the tenant, and move the key to the next event of the tenant.
+// The key is one for each tenant, and not one for each event, so that
+// TRUNCATE and PURGE TENANT stay bounded: the counts of the tenant name its
+// key, and the entry deletes that key and the range of the tenant, and leaves
+// no key that holds the tenant. A key for each event would hold the tenant
+// too, because a deletion through it must reach the keys of the tenant, and
+// the deletion of the range of a tenant could only find those keys by
+// reading every event of the tenant.
+//
+// The Adjudicator holds this state in a bounded deterministic LRU cache (16
+// MiB) with an LSN floor, as it holds the bitmap chunks: the counts, the end
+// of each Stream in the Stream layer, and the first keys of the ranges of
+// the oldest events. It reads what it does not hold before it takes the
+// token. When a decision needs more of the oldest events than it read, it
+// lets go of the token, reads twice as many, and decides again.
 package adjudicator
 
 import (
@@ -51,6 +91,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Journal is the Journal as the Adjudicator uses it. A journal.Log is one.
@@ -99,11 +140,16 @@ type Config struct {
 	ObjectIDs uint64
 	// Metrics records the metrics. It is nil when no metric is recorded.
 	Metrics Metrics
-	// ReadChunk reads uncached 4,096-bit forward bitmap chunks and counters
-	// of the sequence numbers of the Append-Only tables from a state at or
-	// after a requested LSN. Required when commit requests carry BitmapEdits
-	// or ColumnarAppends; may be nil otherwise.
+	// ReadChunk reads uncached 4,096-bit forward bitmap chunks, counters
+	// of the sequence numbers of the Append-Only tables, and keys of the
+	// state of the Streams from a state at or after a requested LSN.
+	// Required when commit requests carry BitmapEdits, ColumnarAppends, or
+	// StreamOps; may be nil otherwise.
 	ReadChunk commitrequest.ReadChunk
+	// ReadRange reads the oldest events of the Streams that the Adjudicator
+	// does not hold. Required when commit requests carry StreamOps; may be
+	// nil otherwise.
+	ReadRange commitrequest.ReadRange
 }
 
 // Adjudicator decides the commit requests of one term. Its methods are safe
@@ -142,8 +188,11 @@ type Adjudicator struct {
 	bitmaps bitmapCache
 	// seqs holds the bounded LRU cache of the counters of the sequence
 	// numbers of the rows of the Append-Only tables.
-	seqs      seqCache
+	seqs seqCache
+	// streams holds the bounded LRU cache of the state of the Streams.
+	streams   streamCache
 	readChunk commitrequest.ReadChunk
+	readRange commitrequest.ReadRange
 	// waits holds the commits that wait for the Journal.
 	waits *waits
 	// beforeStop, when it is not nil, runs in StopWaiting before it ends the
@@ -170,7 +219,9 @@ func Start(c Config) *Adjudicator {
 		counters:  counters{held: map[string]*counter{}, max: maxHeldCounters, flush: flushCounters, floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
 		bitmaps:   newBitmapCache(c.Floor, maxBitmapCacheBytes),
 		seqs:      newSeqCache(c.Floor, maxSeqCounters),
+		streams:   newStreamCache(c.Floor, testport.Threshold(maxStreamCacheBytes, smallStreamCacheBytes)),
 		readChunk: c.ReadChunk,
+		readRange: c.ReadRange,
 		waits:     newWaits(),
 	}
 	if c.CatalogVersion > 0 {
@@ -246,20 +297,23 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	if err := checkColumnarAppends(req.ColumnarAppends, a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
+	if err := checkStreamOps(req, a.readChunk, a.readRange); err != nil {
+		return commitrequest.Answer{}, err
+	}
+	pre := preloaded{streams: initialWants(req)}
 	for {
-		preloaded, err := a.preload(ctx, req)
-		if err != nil {
+		if err := a.preload(ctx, req, &pre); err != nil {
 			return commitrequest.Answer{}, err
 		}
 		if err := a.lock(ctx); err != nil {
 			return commitrequest.Answer{}, err
 		}
-		ans, missing, err := a.decide(ctx, req, preloaded)
+		ans, retry, err := a.decide(ctx, req, &pre)
 		a.unlock()
 		if err != nil {
 			return commitrequest.Answer{}, err
 		}
-		if len(missing) > 0 {
+		if retry {
 			continue
 		}
 		return a.await(ctx, ans), nil
@@ -310,18 +364,22 @@ func (r *Alone) Commit(ctx context.Context, req commitrequest.Request) (commitre
 		r.End()
 		return commitrequest.Answer{}, err
 	}
+	if err := checkStreamOps(req, r.a.readChunk, r.a.readRange); err != nil {
+		r.End()
+		return commitrequest.Answer{}, err
+	}
+	pre := preloaded{streams: initialWants(req)}
 	for {
-		preloaded, err := r.a.preload(ctx, req)
+		if err := r.a.preload(ctx, req, &pre); err != nil {
+			r.End()
+			return commitrequest.Answer{}, err
+		}
+		ans, retry, err := r.a.decide(ctx, req, &pre)
 		if err != nil {
 			r.End()
 			return commitrequest.Answer{}, err
 		}
-		ans, missing, err := r.a.decide(ctx, req, preloaded)
-		if err != nil {
-			r.End()
-			return commitrequest.Answer{}, err
-		}
-		if len(missing) > 0 {
+		if retry {
 			continue
 		}
 		r.End()
@@ -348,55 +406,66 @@ func checkMarks(marks []commitrequest.Mark) error {
 }
 
 // preloaded holds what a request needs that the caches did not hold, read
-// before the caller takes the token of serial.
+// before the caller takes the token of serial. Its streams lives across the
+// tries of the request, and gathers what each try asked for.
 type preloaded struct {
-	chunks map[string]loadedChunk
-	seqs   map[string]loadedSeq
+	chunks  map[string]loadedChunk
+	seqs    map[string]loadedSeq
+	streams *streamLoads
 }
 
-// preload reads the bitmap chunks and the counters of the sequence numbers of
-// req that the caches do not hold.
-func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request) (preloaded, error) {
+// preload reads the bitmap chunks, the counters of the sequence numbers, and
+// the state of the Streams of req that the caches do not hold.
+func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pre *preloaded) error {
 	chunks, err := a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, a.readChunk)
 	if err != nil {
-		return preloaded{}, err
+		return err
 	}
 	seqs, err := a.seqs.preload(ctx, req.ColumnarAppends, req.Mutations, a.readChunk)
 	if err != nil {
-		return preloaded{}, err
+		return err
 	}
-	return preloaded{chunks: chunks, seqs: seqs}, nil
+	pre.chunks, pre.seqs = chunks, seqs
+	return a.streams.preload(ctx, pre.streams, a.readChunk, a.readRange)
 }
 
 // decide decides the request req, and appends its entry when it commits. The
-// caller holds the token of serial.
+// caller holds the token of serial. retry is true when a cache dropped what
+// req needs after preload, or when the decision needs more of the state of
+// the Streams: the caller lets go of the token, preloads again, and decides
+// again.
 //
 // A request aborts when the history cannot tell what an entry after its
 // snapshot wrote, or when such an entry wrote into a range that it read. The
 // check comes before the check of the catalog, because a request that
 // aborts reads again. A request with no write gets the check only.
-func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre preloaded) (commitrequest.Answer, [][]byte, error) {
+func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre *preloaded) (ans commitrequest.Answer, retry bool, err error) {
 	if reason, read, ok := a.history.check(req.Snapshot, req.Reads); ok {
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: a.appended, Read: read}, nil, nil
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: a.appended, Read: read}, false, nil
 	}
 	if req.NoWrite() {
-		return commitrequest.Answer{Kind: commitrequest.Committed}, nil, nil
+		return commitrequest.Answer{Kind: commitrequest.Committed}, false, nil
 	}
 	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
-		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, nil, nil
+		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
 	updates, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
 	if err != nil || len(missing) > 0 {
-		return commitrequest.Answer{}, missing, err
+		return commitrequest.Answer{}, len(missing) > 0, err
 	}
 	seqs, missing, err := a.seqs.prepare(req.ColumnarAppends, req.Mutations, pre.seqs)
 	if err != nil || len(missing) > 0 {
-		return commitrequest.Answer{}, missing, err
+		return commitrequest.Answer{}, len(missing) > 0, err
 	}
 	now := a.clock.Now()
+	run, err := a.streams.prepare(req, pre.streams, now)
+	if err != nil || run == nil {
+		return commitrequest.Answer{}, run == nil && err == nil, err
+	}
 	mutations, filled := a.fill(req.Mutations, req.Marks, now)
-	if columnar := columnarMutations(req, seqs); len(updates) > 0 || len(columnar) > 0 {
-		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(columnar))
+	columnar, streams := columnarMutations(req, seqs), run.mutations()
+	if len(updates) > 0 || len(columnar) > 0 || len(streams) > 0 {
+		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(columnar)+len(streams))
 		out = append(out, mutations...)
 		for _, u := range updates {
 			if len(u.data) == 0 {
@@ -405,23 +474,32 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 				out = append(out, logentry.TablePut{Key: u.key, Value: u.data})
 			}
 		}
-		mutations = append(out, columnar...)
+		out = append(out, columnar...)
+		mutations = append(out, streams...)
+	}
+	if req.Finalize != nil {
+		more, err := req.Finalize(commitrequest.Finalized{CommitTime: now, Emits: run.emits})
+		if err != nil {
+			return commitrequest.Answer{}, false, err
+		}
+		mutations = append(mutations, more...)
 	}
 	lsn, err := a.append(ctx, now, req.CatalogVersion, mutations)
 	if err != nil {
-		return commitrequest.Answer{}, nil, err
+		return commitrequest.Answer{}, false, err
 	}
 	a.counters.appended(lsn, filled, req.Mutations)
 	a.bitmaps.commit(lsn, req.Mutations, updates)
 	a.seqs.commit(lsn, req.Mutations, seqs.updates)
+	a.streams.commit(lsn, req.Mutations, run)
 	writes := req.Writes
-	if len(updates) > 0 {
-		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates))
+	if len(updates) > 0 || len(run.writes) > 0 {
+		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates)+len(run.writes))
 		allWrites = append(allWrites, req.Writes...)
 		for _, u := range updates {
 			allWrites = append(allWrites, commitrequest.Point(u.key))
 		}
-		writes = allWrites
+		writes = append(allWrites, run.writes...)
 	}
 	a.history.add(lsn, writes)
 	if req.ChangesCatalog {
@@ -433,7 +511,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn}, nil, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Emits: run.emits}, false, nil
 }
 
 // fill returns the mutations of an entry: mutations, and then the write of

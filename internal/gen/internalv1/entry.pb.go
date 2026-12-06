@@ -129,6 +129,7 @@ type Effect struct {
 	//	*Effect_ColumnarAppend
 	//	*Effect_ColumnarDelete
 	//	*Effect_ExpireColumnarParts
+	//	*Effect_StreamDelete
 	Kind          isEffect_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -234,6 +235,15 @@ func (x *Effect) GetExpireColumnarParts() *ExpireColumnarParts {
 	return nil
 }
 
+func (x *Effect) GetStreamDelete() *StreamDelete {
+	if x != nil {
+		if x, ok := x.Kind.(*Effect_StreamDelete); ok {
+			return x.StreamDelete
+		}
+	}
+	return nil
+}
+
 type isEffect_Kind interface {
 	isEffect_Kind()
 }
@@ -272,6 +282,11 @@ type Effect_ExpireColumnarParts struct {
 	ExpireColumnarParts *ExpireColumnarParts `protobuf:"bytes,7,opt,name=expire_columnar_parts,json=expireColumnarParts,proto3,oneof"`
 }
 
+type Effect_StreamDelete struct {
+	// Skip: as table_delete_range.
+	StreamDelete *StreamDelete `protobuf:"bytes,8,opt,name=stream_delete,json=streamDelete,proto3,oneof"`
+}
+
 func (*Effect_TablePut) isEffect_Kind() {}
 
 func (*Effect_TableDelete) isEffect_Kind() {}
@@ -285,6 +300,8 @@ func (*Effect_ColumnarAppend) isEffect_Kind() {}
 func (*Effect_ColumnarDelete) isEffect_Kind() {}
 
 func (*Effect_ExpireColumnarParts) isEffect_Kind() {}
+
+func (*Effect_StreamDelete) isEffect_Kind() {}
 
 // TablePut writes a value at a key of the Table / State layer. It replaces
 // the value that the key has.
@@ -507,6 +524,126 @@ func (x *StreamAppend) GetEvents() [][]byte {
 	return nil
 }
 
+// StreamDelete deletes events of a stream of the Stream layer, by their
+// positions, or deletes the whole stream.
+type StreamDelete struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The stream that loses the events.
+	StreamId uint64 `protobuf:"varint,1,opt,name=stream_id,json=streamId,proto3" json:"stream_id,omitempty"`
+	// Whether the stream itself goes away, with every event that it has.
+	Drop bool `protobuf:"varint,2,opt,name=drop,proto3" json:"drop,omitempty"`
+	// The positions of the events that the stream loses, in increasing
+	// order. The ranges do not overlap and do not touch.
+	Ranges        []*StreamPositionRange `protobuf:"bytes,3,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamDelete) Reset() {
+	*x = StreamDelete{}
+	mi := &file_internal_v1_entry_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamDelete) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamDelete) ProtoMessage() {}
+
+func (x *StreamDelete) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_entry_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamDelete.ProtoReflect.Descriptor instead.
+func (*StreamDelete) Descriptor() ([]byte, []int) {
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *StreamDelete) GetStreamId() uint64 {
+	if x != nil {
+		return x.StreamId
+	}
+	return 0
+}
+
+func (x *StreamDelete) GetDrop() bool {
+	if x != nil {
+		return x.Drop
+	}
+	return false
+}
+
+func (x *StreamDelete) GetRanges() []*StreamPositionRange {
+	if x != nil {
+		return x.Ranges
+	}
+	return nil
+}
+
+// StreamPositionRange is the positions from start up to end. start is in the
+// range, and end is not. start is before end.
+type StreamPositionRange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Start         uint64                 `protobuf:"varint,1,opt,name=start,proto3" json:"start,omitempty"`
+	End           uint64                 `protobuf:"varint,2,opt,name=end,proto3" json:"end,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamPositionRange) Reset() {
+	*x = StreamPositionRange{}
+	mi := &file_internal_v1_entry_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamPositionRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamPositionRange) ProtoMessage() {}
+
+func (x *StreamPositionRange) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_entry_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamPositionRange.ProtoReflect.Descriptor instead.
+func (*StreamPositionRange) Descriptor() ([]byte, []int) {
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *StreamPositionRange) GetStart() uint64 {
+	if x != nil {
+		return x.Start
+	}
+	return 0
+}
+
+func (x *StreamPositionRange) GetEnd() uint64 {
+	if x != nil {
+		return x.End
+	}
+	return 0
+}
+
 // ColumnarAppend adds rows to the Columnar Store: rows of one Append-Only
 // table, of one tenant or of a table with no tenant column, whose time index
 // values are in one UTC day. It holds what the State Machine needs to store
@@ -538,7 +675,7 @@ type ColumnarAppend struct {
 
 func (x *ColumnarAppend) Reset() {
 	*x = ColumnarAppend{}
-	mi := &file_internal_v1_entry_proto_msgTypes[6]
+	mi := &file_internal_v1_entry_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -550,7 +687,7 @@ func (x *ColumnarAppend) String() string {
 func (*ColumnarAppend) ProtoMessage() {}
 
 func (x *ColumnarAppend) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_entry_proto_msgTypes[6]
+	mi := &file_internal_v1_entry_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -563,7 +700,7 @@ func (x *ColumnarAppend) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ColumnarAppend.ProtoReflect.Descriptor instead.
 func (*ColumnarAppend) Descriptor() ([]byte, []int) {
-	return file_internal_v1_entry_proto_rawDescGZIP(), []int{6}
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ColumnarAppend) GetTableId() uint64 {
@@ -649,7 +786,7 @@ type ColumnarColumn struct {
 
 func (x *ColumnarColumn) Reset() {
 	*x = ColumnarColumn{}
-	mi := &file_internal_v1_entry_proto_msgTypes[7]
+	mi := &file_internal_v1_entry_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -661,7 +798,7 @@ func (x *ColumnarColumn) String() string {
 func (*ColumnarColumn) ProtoMessage() {}
 
 func (x *ColumnarColumn) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_entry_proto_msgTypes[7]
+	mi := &file_internal_v1_entry_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -674,7 +811,7 @@ func (x *ColumnarColumn) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ColumnarColumn.ProtoReflect.Descriptor instead.
 func (*ColumnarColumn) Descriptor() ([]byte, []int) {
-	return file_internal_v1_entry_proto_rawDescGZIP(), []int{7}
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ColumnarColumn) GetColumnId() uint32 {
@@ -728,7 +865,7 @@ type ColumnarDelete struct {
 
 func (x *ColumnarDelete) Reset() {
 	*x = ColumnarDelete{}
-	mi := &file_internal_v1_entry_proto_msgTypes[8]
+	mi := &file_internal_v1_entry_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -740,7 +877,7 @@ func (x *ColumnarDelete) String() string {
 func (*ColumnarDelete) ProtoMessage() {}
 
 func (x *ColumnarDelete) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_entry_proto_msgTypes[8]
+	mi := &file_internal_v1_entry_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -753,7 +890,7 @@ func (x *ColumnarDelete) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ColumnarDelete.ProtoReflect.Descriptor instead.
 func (*ColumnarDelete) Descriptor() ([]byte, []int) {
-	return file_internal_v1_entry_proto_rawDescGZIP(), []int{8}
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ColumnarDelete) GetTableId() uint64 {
@@ -790,7 +927,7 @@ type ExpireColumnarParts struct {
 
 func (x *ExpireColumnarParts) Reset() {
 	*x = ExpireColumnarParts{}
-	mi := &file_internal_v1_entry_proto_msgTypes[9]
+	mi := &file_internal_v1_entry_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -802,7 +939,7 @@ func (x *ExpireColumnarParts) String() string {
 func (*ExpireColumnarParts) ProtoMessage() {}
 
 func (x *ExpireColumnarParts) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_entry_proto_msgTypes[9]
+	mi := &file_internal_v1_entry_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -815,7 +952,7 @@ func (x *ExpireColumnarParts) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpireColumnarParts.ProtoReflect.Descriptor instead.
 func (*ExpireColumnarParts) Descriptor() ([]byte, []int) {
-	return file_internal_v1_entry_proto_rawDescGZIP(), []int{9}
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ExpireColumnarParts) GetTableId() uint64 {
@@ -846,7 +983,7 @@ type ExpiredPartition struct {
 
 func (x *ExpiredPartition) Reset() {
 	*x = ExpiredPartition{}
-	mi := &file_internal_v1_entry_proto_msgTypes[10]
+	mi := &file_internal_v1_entry_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -858,7 +995,7 @@ func (x *ExpiredPartition) String() string {
 func (*ExpiredPartition) ProtoMessage() {}
 
 func (x *ExpiredPartition) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_entry_proto_msgTypes[10]
+	mi := &file_internal_v1_entry_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -871,7 +1008,7 @@ func (x *ExpiredPartition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpiredPartition.ProtoReflect.Descriptor instead.
 func (*ExpiredPartition) Descriptor() ([]byte, []int) {
-	return file_internal_v1_entry_proto_rawDescGZIP(), []int{10}
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ExpiredPartition) GetPartitionDay() int32 {
@@ -898,7 +1035,7 @@ const file_internal_v1_entry_proto_rawDesc = "" +
 	"leaderTime\x12-\n" +
 	"\aeffects\x18\x02 \x03(\v2\x13.internal.v1.EffectR\aeffects\x12'\n" +
 	"\x0fcatalog_version\x18\x03 \x01(\x04R\x0ecatalogVersion\x12&\n" +
-	"\x0fshard_map_epoch\x18\x04 \x01(\x04R\rshardMapEpoch\"\xfe\x03\n" +
+	"\x0fshard_map_epoch\x18\x04 \x01(\x04R\rshardMapEpoch\"\xc0\x04\n" +
 	"\x06Effect\x124\n" +
 	"\ttable_put\x18\x01 \x01(\v2\x15.internal.v1.TablePutH\x00R\btablePut\x12=\n" +
 	"\ftable_delete\x18\x02 \x01(\v2\x18.internal.v1.TableDeleteH\x00R\vtableDelete\x12@\n" +
@@ -906,7 +1043,8 @@ const file_internal_v1_entry_proto_rawDesc = "" +
 	"\x12table_delete_range\x18\x04 \x01(\v2\x1d.internal.v1.TableDeleteRangeH\x00R\x10tableDeleteRange\x12F\n" +
 	"\x0fcolumnar_append\x18\x05 \x01(\v2\x1b.internal.v1.ColumnarAppendH\x00R\x0ecolumnarAppend\x12F\n" +
 	"\x0fcolumnar_delete\x18\x06 \x01(\v2\x1b.internal.v1.ColumnarDeleteH\x00R\x0ecolumnarDelete\x12V\n" +
-	"\x15expire_columnar_parts\x18\a \x01(\v2 .internal.v1.ExpireColumnarPartsH\x00R\x13expireColumnarPartsB\x06\n" +
+	"\x15expire_columnar_parts\x18\a \x01(\v2 .internal.v1.ExpireColumnarPartsH\x00R\x13expireColumnarParts\x12@\n" +
+	"\rstream_delete\x18\b \x01(\v2\x19.internal.v1.StreamDeleteH\x00R\fstreamDeleteB\x06\n" +
 	"\x04kind\"2\n" +
 	"\bTablePut\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
@@ -919,7 +1057,14 @@ const file_internal_v1_entry_proto_rawDesc = "" +
 	"\fStreamAppend\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\x04R\bstreamId\x12\x1a\n" +
 	"\bposition\x18\x02 \x01(\x04R\bposition\x12\x16\n" +
-	"\x06events\x18\x03 \x03(\fR\x06events\"\xc0\x02\n" +
+	"\x06events\x18\x03 \x03(\fR\x06events\"y\n" +
+	"\fStreamDelete\x12\x1b\n" +
+	"\tstream_id\x18\x01 \x01(\x04R\bstreamId\x12\x12\n" +
+	"\x04drop\x18\x02 \x01(\bR\x04drop\x128\n" +
+	"\x06ranges\x18\x03 \x03(\v2 .internal.v1.StreamPositionRangeR\x06ranges\"=\n" +
+	"\x13StreamPositionRange\x12\x14\n" +
+	"\x05start\x18\x01 \x01(\x04R\x05start\x12\x10\n" +
+	"\x03end\x18\x02 \x01(\x04R\x03end\"\xc0\x02\n" +
 	"\x0eColumnarAppend\x12\x19\n" +
 	"\btable_id\x18\x01 \x01(\x04R\atableId\x12#\n" +
 	"\rpartition_day\x18\x02 \x01(\x05R\fpartitionDay\x12\x1d\n" +
@@ -967,7 +1112,7 @@ func file_internal_v1_entry_proto_rawDescGZIP() []byte {
 	return file_internal_v1_entry_proto_rawDescData
 }
 
-var file_internal_v1_entry_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_internal_v1_entry_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_internal_v1_entry_proto_goTypes = []any{
 	(*Entry)(nil),                 // 0: internal.v1.Entry
 	(*Effect)(nil),                // 1: internal.v1.Effect
@@ -975,32 +1120,36 @@ var file_internal_v1_entry_proto_goTypes = []any{
 	(*TableDelete)(nil),           // 3: internal.v1.TableDelete
 	(*TableDeleteRange)(nil),      // 4: internal.v1.TableDeleteRange
 	(*StreamAppend)(nil),          // 5: internal.v1.StreamAppend
-	(*ColumnarAppend)(nil),        // 6: internal.v1.ColumnarAppend
-	(*ColumnarColumn)(nil),        // 7: internal.v1.ColumnarColumn
-	(*ColumnarDelete)(nil),        // 8: internal.v1.ColumnarDelete
-	(*ExpireColumnarParts)(nil),   // 9: internal.v1.ExpireColumnarParts
-	(*ExpiredPartition)(nil),      // 10: internal.v1.ExpiredPartition
-	(*timestamppb.Timestamp)(nil), // 11: google.protobuf.Timestamp
-	(TypeKind)(0),                 // 12: internal.v1.TypeKind
+	(*StreamDelete)(nil),          // 6: internal.v1.StreamDelete
+	(*StreamPositionRange)(nil),   // 7: internal.v1.StreamPositionRange
+	(*ColumnarAppend)(nil),        // 8: internal.v1.ColumnarAppend
+	(*ColumnarColumn)(nil),        // 9: internal.v1.ColumnarColumn
+	(*ColumnarDelete)(nil),        // 10: internal.v1.ColumnarDelete
+	(*ExpireColumnarParts)(nil),   // 11: internal.v1.ExpireColumnarParts
+	(*ExpiredPartition)(nil),      // 12: internal.v1.ExpiredPartition
+	(*timestamppb.Timestamp)(nil), // 13: google.protobuf.Timestamp
+	(TypeKind)(0),                 // 14: internal.v1.TypeKind
 }
 var file_internal_v1_entry_proto_depIdxs = []int32{
-	11, // 0: internal.v1.Entry.leader_time:type_name -> google.protobuf.Timestamp
+	13, // 0: internal.v1.Entry.leader_time:type_name -> google.protobuf.Timestamp
 	1,  // 1: internal.v1.Entry.effects:type_name -> internal.v1.Effect
 	2,  // 2: internal.v1.Effect.table_put:type_name -> internal.v1.TablePut
 	3,  // 3: internal.v1.Effect.table_delete:type_name -> internal.v1.TableDelete
 	5,  // 4: internal.v1.Effect.stream_append:type_name -> internal.v1.StreamAppend
 	4,  // 5: internal.v1.Effect.table_delete_range:type_name -> internal.v1.TableDeleteRange
-	6,  // 6: internal.v1.Effect.columnar_append:type_name -> internal.v1.ColumnarAppend
-	8,  // 7: internal.v1.Effect.columnar_delete:type_name -> internal.v1.ColumnarDelete
-	9,  // 8: internal.v1.Effect.expire_columnar_parts:type_name -> internal.v1.ExpireColumnarParts
-	7,  // 9: internal.v1.ColumnarAppend.columns:type_name -> internal.v1.ColumnarColumn
-	12, // 10: internal.v1.ColumnarColumn.kind:type_name -> internal.v1.TypeKind
-	10, // 11: internal.v1.ExpireColumnarParts.partitions:type_name -> internal.v1.ExpiredPartition
-	12, // [12:12] is the sub-list for method output_type
-	12, // [12:12] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	8,  // 6: internal.v1.Effect.columnar_append:type_name -> internal.v1.ColumnarAppend
+	10, // 7: internal.v1.Effect.columnar_delete:type_name -> internal.v1.ColumnarDelete
+	11, // 8: internal.v1.Effect.expire_columnar_parts:type_name -> internal.v1.ExpireColumnarParts
+	6,  // 9: internal.v1.Effect.stream_delete:type_name -> internal.v1.StreamDelete
+	7,  // 10: internal.v1.StreamDelete.ranges:type_name -> internal.v1.StreamPositionRange
+	9,  // 11: internal.v1.ColumnarAppend.columns:type_name -> internal.v1.ColumnarColumn
+	14, // 12: internal.v1.ColumnarColumn.kind:type_name -> internal.v1.TypeKind
+	12, // 13: internal.v1.ExpireColumnarParts.partitions:type_name -> internal.v1.ExpiredPartition
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_entry_proto_init() }
@@ -1017,6 +1166,7 @@ func file_internal_v1_entry_proto_init() {
 		(*Effect_ColumnarAppend)(nil),
 		(*Effect_ColumnarDelete)(nil),
 		(*Effect_ExpireColumnarParts)(nil),
+		(*Effect_StreamDelete)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1024,7 +1174,7 @@ func file_internal_v1_entry_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_entry_proto_rawDesc), len(file_internal_v1_entry_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

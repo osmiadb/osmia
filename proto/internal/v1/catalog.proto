@@ -19,6 +19,10 @@ message Descriptor {
   oneof kind {
     NamespaceDescriptor namespace = 1;
     TableDescriptor table = 2;
+    // Skip: an old binary does not skip this kind. It finds a descriptor
+    // with no kind that it knows, and refuses the value, so it never reads
+    // a Stream as another object.
+    StreamDescriptor stream = 3;
   }
 }
 
@@ -86,6 +90,47 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   int64 ttl_interval_micros = 15;
+}
+
+// StreamDescriptor is the definition of a Stream. A limit that the Stream
+// does not have has its has_ field false and its value 0.
+message StreamDescriptor {
+  StreamRetention retention = 1;
+  // The longest time that the Stream keeps an event after it became
+  // visible, in microseconds. It is at least 1 second.
+  bool has_max_age = 2;
+  int64 max_age_micros = 3;
+  // The most bytes of events that the Stream keeps on one shard. It is at
+  // least 1 MiB.
+  bool has_max_size = 4;
+  uint64 max_size_bytes = 5;
+  // The most bytes of events that the Stream keeps for one tenant. It is at
+  // least 1 MiB.
+  bool has_max_size_per_tenant = 6;
+  uint64 max_size_per_tenant_bytes = 7;
+  // What an EMIT does when a size limit has no room for its event.
+  StreamOnFull on_full = 8;
+}
+
+// StreamRetention is how a Stream keeps its events. A build that finds a
+// value that it does not know refuses the descriptor.
+enum StreamRetention {
+  STREAM_RETENTION_UNSPECIFIED = 0;
+  // The Stream keeps its events within its limits of time and size.
+  STREAM_RETENTION_LIMITS = 1;
+  // The Stream drops an event when it is consumed.
+  STREAM_RETENTION_WORKQUEUE = 2;
+}
+
+// StreamOnFull is what an EMIT does when a size limit of its Stream has no
+// room for its event. A build that finds a value that it does not know
+// refuses the descriptor.
+enum StreamOnFull {
+  STREAM_ON_FULL_UNSPECIFIED = 0;
+  // The transaction of the EMIT aborts.
+  STREAM_ON_FULL_REJECT = 1;
+  // The oldest events of the shard, or of the tenant, are deleted.
+  STREAM_ON_FULL_DROP_OLDEST = 2;
 }
 
 // RefKeyDescriptor is the key of a REF column: the entries of the values of
@@ -281,6 +326,7 @@ enum ObjectKind {
   OBJECT_KIND_UNSPECIFIED = 0;
   OBJECT_KIND_NAMESPACE = 1;
   OBJECT_KIND_TABLE = 2;
+  OBJECT_KIND_STREAM = 3;
 }
 
 // IdCounter is the value of the id_counter key.

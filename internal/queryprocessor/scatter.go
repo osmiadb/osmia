@@ -686,8 +686,15 @@ func isTableDataKind(k keys.Kind) bool {
 	return false
 }
 
+// isStreamKind reports whether the keys of k hold the events of a Stream.
+// The keys of the events of a tenant are on the Data Shard of the tenant,
+// and the keys of the events with no tenant are on Shard 0. Each of these
+// shards has its own stream_meta keys, for the events that it holds.
+func isStreamKind(k keys.Kind) bool { return k == keys.StreamEvent || k == keys.StreamMeta }
+
 // singleTenantRange checks whether [lower, upper) falls strictly within one
-// tenant's span of a TENANT KEY table, returning that tenant ID in O(1).
+// tenant's span of a TENANT KEY table or of a Stream, returning that tenant
+// ID in O(1).
 func singleTenantRange(k keys.Kind, lower, upper []byte) (string, bool) {
 	if upper == nil {
 		return "", false
@@ -746,6 +753,12 @@ func singleTenantRange(k keys.Kind, lower, upper []byte) (string, bool) {
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.ColumnarSeqSpan(tableID, kt.Scope())
 		}
+	case keys.StreamEvent:
+		var streamID uint64
+		streamID, kt, _, err = keyspace.DecodeStreamEventPrefix(lower)
+		if err == nil && kt.HasTenant() {
+			span, err = keyspace.StreamEventSpan(streamID, kt.Scope())
+		}
 	default:
 		return "", false
 	}
@@ -759,10 +772,91 @@ func singleTenantRange(k keys.Kind, lower, upper []byte) (string, bool) {
 	return "", false
 }
 
+// noTenantStreamRange reports whether [lower, upper) falls within the span
+// of the events with no tenant of one Stream.
+func noTenantStreamRange(lower, upper []byte) bool {
+	if upper == nil {
+		return false
+	}
+	streamID, kt, _, err := keyspace.DecodeStreamEventPrefix(lower)
+	if err != nil || kt.HasTenant() {
+		return false
+	}
+	span, err := keyspace.StreamEventSpan(streamID, kt.Scope())
+	return err == nil && bytes.Compare(upper, span.End) <= 0
+}
+
+// streamShards returns the shards that hold the keys of the kind k of a
+// Stream in [lower, upper): the Data Shard of one tenant when the range is
+// in the span of that tenant, Shard 0 when it is in the span of the events
+// with no tenant, and Shard 0 and every Data Shard otherwise. Each shard is
+// once in the result.
+func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
+	if k == keys.StreamEvent {
+		if tid, single := singleTenantRange(k, lower, upper); single {
+			sn, err := mv.tenantShard(tid)
+			if err != nil {
+				return nil, err
+			}
+			return []*shardSnap{sn}, nil
+		}
+	}
+	if mv.global == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for the events with no tenant", mv.router.Global().ID())
+	}
+	if k == keys.StreamEvent && noTenantStreamRange(lower, upper) {
+		return []*shardSnap{mv.global}, nil
+	}
+	shards := []*shardSnap{mv.global}
+	for _, sn := range mv.dataShards {
+		if sn != mv.global {
+			shards = append(shards, sn)
+		}
+	}
+	return shards, nil
+}
+
+// tenantShard returns the snapshot of the Data Shard of the tenant tid.
+func (mv *MultiView) tenantShard(tid string) (*shardSnap, error) {
+	sh, err := mv.router.ShardForTenant(tid)
+	if err != nil {
+		return nil, err
+	}
+	sn, ok := mv.byID[sh.ID()]
+	if !ok {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for tenant %q", sh.ID(), tid)
+	}
+	return sn, nil
+}
+
+// streamShardForKey returns the shard of key, a key of the kind k of a
+// Stream: the Data Shard of the tenant of a stream_event key, or Shard 0 for
+// one with no tenant. A stream_meta key belongs to each shard, so a read of
+// one key has no shard.
+func (mv *MultiView) streamShardForKey(k keys.Kind, key []byte) (*shardSnap, error) {
+	if k == keys.StreamMeta {
+		return nil, fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", k.Name())
+	}
+	_, kt, _, err := keyspace.DecodeStreamEventPrefix(key)
+	if err != nil {
+		return nil, err
+	}
+	if id, ok := kt.ID(); ok {
+		return mv.tenantShard(id)
+	}
+	if mv.global == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for the events with no tenant", mv.router.Global().ID())
+	}
+	return mv.global, nil
+}
+
 func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 	kind, ok := keys.KindOf(key)
 	if !ok || isMetaKind(kind) {
 		return mv.meta, nil
+	}
+	if isStreamKind(kind) {
+		return mv.streamShardForKey(kind, key)
 	}
 	if !isTableDataKind(kind) {
 		if mv.global != nil {
@@ -881,6 +975,13 @@ func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) er
 	if !ok || isMetaKind(kind) {
 		return mv.scanSingleWith(mv.meta, lower, upper, fn, getScanner)
 	}
+	if isStreamKind(kind) {
+		shards, err := mv.streamShards(kind, lower, upper)
+		if err != nil {
+			return err
+		}
+		return mv.scanMerged(shards, lower, upper, fn, getScanner)
+	}
 	if !isTableDataKind(kind) {
 		if mv.global != nil {
 			return mv.scanSingleWith(mv.global, lower, upper, fn, getScanner)
@@ -934,6 +1035,16 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 	kind, ok := keys.KindOf(lower)
 	if !ok || isMetaKind(kind) {
 		return mv.scanSingleReverseWith(mv.meta, lower, upper, fn, getScanner)
+	}
+	if isStreamKind(kind) {
+		shards, err := mv.streamShards(kind, lower, upper)
+		if err != nil {
+			return err
+		}
+		if len(shards) != 1 {
+			return fmt.Errorf("reverse scan across %d shards is unsupported", len(shards))
+		}
+		return mv.scanSingleReverseWith(shards[0], lower, upper, fn, getScanner)
 	}
 	if !isTableDataKind(kind) {
 		if mv.global != nil {

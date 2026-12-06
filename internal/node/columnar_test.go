@@ -349,3 +349,57 @@ func TestMetricsReportTheColumnarStore(t *testing.T) {
 		}
 	}
 }
+
+// TestTheExpiryLoopDoesNotStopTheProcessWhenTheAdjudicatorsStopped makes the
+// order of a stop of the server: the Adjudicators stop waiting while the
+// loop of the TTL expiry still runs. A hook holds the apply of the global
+// shard, so the shard has a committed entry that it has not applied, and the
+// next round of the loop fails with LEADER_UNAVAILABLE. The loop does not
+// stop the process for it.
+func TestTheExpiryLoopDoesNotStopTheProcessWhenTheAdjudicatorsStopped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, codes := testHalter()
+		n, err := Open(Options{FS: vfs.NewMem(), Dir: "data", Clock: clock.Real{}, Stop: h.Stop})
+		if err != nil {
+			t.Fatalf("open the node: %v", err)
+		}
+		if _, err := n.Lead(t.Context()); err != nil {
+			t.Fatalf("lead: %v", err)
+		}
+		synctest.Wait()
+
+		entries, _ := sizedEntries(t, 2)
+		first := n.global.log.CommittedLSN() + 1
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		hook := func(lsn logentry.LSN) {
+			if lsn == first {
+				close(paused)
+				<-resume
+			}
+		}
+		n.afterApply.Store(&hook)
+		for _, data := range entries {
+			lsn, err := n.global.log.Append(t.Context(), data)
+			if err != nil {
+				t.Fatalf("append an entry: %v", err)
+			}
+			if err := n.global.log.WaitCommitted(t.Context(), lsn); err != nil {
+				t.Fatalf("wait for the commit of LSN %d: %v", lsn, err)
+			}
+		}
+		<-paused
+		n.leader.StopWaiting()
+
+		sleep(t, expiryInterval)
+		synctest.Wait()
+		if len(*codes) != 0 {
+			t.Errorf("after the Adjudicators stopped, the loop of the TTL expiry stopped the process with the codes %v", *codes)
+		}
+
+		close(resume)
+		if err := n.Close(t.Context(), false); err != nil {
+			t.Errorf("close the node: %v", err)
+		}
+	})
+}

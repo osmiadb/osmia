@@ -193,7 +193,8 @@ type TimeScan struct {
 	// vectors hold the columns at the positions Filter, before the scan
 	// decodes the other columns of its rows. It gets each ColBatch with
 	// every row selected. It runs inside the scan of the snapshot, so it
-	// must not read through the transaction.
+	// must not read through the transaction. The rows of the scan hold the
+	// columns of Filter too.
 	Filter []int
 	Select func(b *ColBatch) error
 }

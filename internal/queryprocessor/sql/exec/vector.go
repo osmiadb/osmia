@@ -14,9 +14,9 @@ import (
 // column, on the ColBatches of the scan, before the Columnar Store decodes
 // the other columns of their rows: the longest prefix of the terms whose
 // forms the evaluation by column has. Those are the comparisons, BETWEEN,
-// IN with a list, and IS NULL, with their negations, and AND, OR, and NOT
-// of them, whose operands are columns of the table and values that are
-// fixed for the scan. None of them fails on a row, so the evaluation of a
+// IN with a list, and IS NULL, with their negations, conditions that are
+// fixed for the scan, and AND, OR, and NOT of them, whose operands are
+// columns of the table and values that are fixed for the scan. None of them fails on a row, so the evaluation of a
 // whole batch, past the last row that a LIMIT takes, changes nothing that
 // a statement can see. A fixed value is computed when the scan starts; one
 // that fails there, or runs a subquery, ends the prefix, and the scan
@@ -127,7 +127,32 @@ func (c *vecCompiler) pred(x *bind.Expr) (vecPred, bool) {
 		}
 		return &vecCompare{l: os[0], r: os[1], op: x.Op, test: bind.Comparison(x.Op)}, true
 	}
+	if x.Form == bind.FormOther && x.Deps.Items == 0 {
+		o, ok := c.operand(x)
+		if !ok || (!o.value.IsNull() && o.value.Kind() != types.Bool) {
+			return nil, false
+		}
+		return vecTruth(truthOf(o.value)), true
+	}
 	return c.formPred(x.Form, x.Args, false)
+}
+
+// truthOf returns the truth of the BOOL v, or UNKNOWN for NULL.
+func truthOf(v types.Value) types.Truth {
+	if v.IsNull() {
+		return types.Unknown
+	}
+	return truth(v.AsBool())
+}
+
+// vecTruth is a condition that is fixed for the scan.
+type vecTruth types.Truth
+
+func (p vecTruth) eval(_ *access.ColBatch, sel []uint16, _ *bind.Env, out []types.Truth) error {
+	for k := range sel {
+		out[k] = types.Truth(p)
+	}
+	return nil
 }
 
 // formPred returns the condition of the form form with the operands args,

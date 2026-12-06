@@ -72,6 +72,10 @@ func sameName(a, b *syntax.ObjectName) bool {
 // of its primary key. It fails with INVALID_REQUEST when the primary key has
 // more than one column.
 func linkKey(def *catalog.Table, name string) (types.Type, error) {
+	if def.AppendOnly {
+		//msgcheck:allow the name of a table is allowed in an error
+		return types.Type{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s is an Append-Only table, which has no primary key, and a REF points to a table with a primary key", name))
+	}
 	if n := len(def.PrimaryKey.Columns); n != 1 {
 		//msgcheck:allow the message holds the name of a table and a count, which the rule allows
 		return types.Type{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has a primary key of %d columns, and a REF points to a table with a primary key of one column", name, n))

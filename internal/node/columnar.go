@@ -3,11 +3,13 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -42,7 +44,10 @@ import (
 // plus the TTL is before the leader time, and waits until the shard applied
 // it. A round runs each expiryInterval, and at once when AdvanceTransitions
 // asks for it. expiryMu makes the rounds run one at a time, so a round reads
-// the state after the entries of the round before it.
+// the state after the entries of the round before it. A round that fails
+// with an error of the DB, as when the Adjudicators stopped waiting while the
+// server stops, leaves the days to the next round. Any other failure of a
+// round stops the process.
 
 // expiryInterval is the time between two rounds of the TTL expiry.
 const expiryInterval = time.Minute
@@ -208,7 +213,7 @@ func (n *Node) expireColumnarParts() {
 			if ctx.Err() != nil {
 				return
 			}
-			if err != nil {
+			if _, ok := errors.AsType[*dberr.Error](err); err != nil && !ok {
 				_ = n.o.Stop(context.WithoutCancel(ctx), err)
 				return
 			}

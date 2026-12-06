@@ -19,12 +19,18 @@ import (
 // expression. It checks every expression, so the statement fails before it
 // writes a row when one does not bind.
 func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
-	if s.InBackground {
-		return nil, notBuilt("this server does not run IN BACKGROUND")
-	}
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
+	}
+	if t.Def.AppendOnly && s.OnConflict != nil {
+		return nil, appendOnlyRefuses(t, "INSERT ... ON CONFLICT")
+	}
+	if t.Def.AppendOnly && s.InBackground {
+		return nil, appendOnlyRefuses(t, "INSERT ... IN BACKGROUND")
+	}
+	if s.InBackground {
+		return nil, notBuilt("this server does not run IN BACKGROUND")
 	}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
@@ -129,16 +135,27 @@ func insertColumns(names []*syntax.Ident, t Table) ([]int, error) {
 	return targets, nil
 }
 
+// appendOnlyRefuses returns the INVALID_REQUEST error of the statements
+// what on the Append-Only table t, which keeps each row that it appends
+// until TTL, TRUNCATE TABLE, or PURGE TENANT removes it.
+func appendOnlyRefuses(t Table, what string) error {
+	//msgcheck:allow the message holds the name of a table and the names of statements, which the rule allows
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s cannot change the Append-Only table %s; its rows leave only by TTL, TRUNCATE TABLE, and PURGE TENANT", what, t.Name))
+}
+
 // bindUpdate binds UPDATE <table> SET <column> = <expression>, ... [WHERE
 // <condition>]. The expressions of SET read the values of the row before the
 // statement.
 func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
-	if s.InBackground {
-		return nil, notBuilt("this server does not run IN BACKGROUND")
-	}
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
+	}
+	if t.Def.AppendOnly {
+		return nil, appendOnlyRefuses(t, "UPDATE")
+	}
+	if s.InBackground {
+		return nil, notBuilt("this server does not run IN BACKGROUND")
 	}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
@@ -201,12 +218,15 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	if s.DeadLetters != nil {
 		return nil, notBuilt("this server does not run DELETE FROM dead_letters(...)")
 	}
-	if s.InBackground {
-		return nil, notBuilt("this server does not run IN BACKGROUND")
-	}
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
+	}
+	if t.Def.AppendOnly {
+		return nil, appendOnlyRefuses(t, "DELETE")
+	}
+	if s.InBackground {
+		return nil, notBuilt("this server does not run IN BACKGROUND")
 	}
 	out := &Delete{Table: t}
 	if s.Where != nil {

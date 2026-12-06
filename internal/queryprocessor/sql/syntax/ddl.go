@@ -1,8 +1,12 @@
 package syntax
 
-// createTable parses CREATE TABLE.
+// createTable parses CREATE TABLE and CREATE APPEND ONLY TABLE.
 func (p *parser) createTable() *CreateTable {
 	c := &CreateTable{At: p.advance().pos}
+	if p.acceptKeyword("APPEND") {
+		p.expectKeyword("ONLY")
+		c.AppendOnly = true
+	}
 	p.advance()
 	if isWord(p.peek(), "IF") && p.isKeywordAt(1, "NOT") {
 		p.advance()
@@ -25,6 +29,8 @@ func (p *parser) createTable() *CreateTable {
 			c.Indexes = append(c.Indexes, p.indexDef())
 		case isWord(t, "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
 			c.TenantKeys = append(c.TenantKeys, p.tenantKey())
+		case isWord(t, "TIME") && isWord(p.peekAt(1), "INDEX") && p.peekAt(2).kind == tLParen:
+			c.TimeIndexes = append(c.TimeIndexes, p.timeIndex())
 		default:
 			c.Columns = append(c.Columns, p.columnDef())
 		}
@@ -34,6 +40,11 @@ func (p *parser) createTable() *CreateTable {
 		p.advance()
 	}
 	p.expect(tRParen)
+	if t := p.peek(); isWord(t, "TTL") {
+		c.TTLAt = t.pos
+		p.acceptKeyword("TTL")
+		c.TTL = p.expr()
+	}
 	return c
 }
 
@@ -68,7 +79,7 @@ func (p *parser) constraint(at int, name *Ident) *Constraint {
 }
 
 // columnDef parses <column> <type> [DEFAULT <expression> | AUTO_INCREMENT |
-// AS (<expression>) STORED].
+// AS (<expression>) STORED] [TTL <expression> SET <expression>].
 func (p *parser) columnDef() *ColumnDef {
 	c := &ColumnDef{Name: p.ident("the name of a column or a constraint")}
 	c.Type = p.typ()
@@ -84,6 +95,13 @@ func (p *parser) columnDef() *ColumnDef {
 		p.leave()
 		p.expect(tRParen)
 		p.expectKeyword("STORED")
+	}
+	if t := p.peek(); isWord(t, "TTL") {
+		c.TTLAt = t.pos
+		p.acceptKeyword("TTL")
+		c.TTL = p.expr()
+		p.expectKeyword("SET")
+		c.TTLSet = p.expr()
 	}
 	return c
 }
@@ -101,6 +119,16 @@ func (p *parser) indexDef() *IndexDef {
 func (p *parser) tenantKey() *Ident {
 	p.acceptKeyword("TENANT")
 	p.acceptKeyword("KEY")
+	p.expect(tLParen)
+	col := p.ident("the name of a column")
+	p.expect(tRParen)
+	return col
+}
+
+// timeIndex parses TIME INDEX (<column>) and returns the column.
+func (p *parser) timeIndex() *Ident {
+	p.acceptKeyword("TIME")
+	p.acceptKeyword("INDEX")
 	p.expect(tLParen)
 	col := p.ident("the name of a column")
 	p.expect(tRParen)

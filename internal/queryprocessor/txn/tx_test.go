@@ -33,6 +33,8 @@ type memSnapshot struct {
 	expired error
 	catalog *catalog.Version
 	gets    int
+	// rows holds the rows of the Append-Only tables, by table ID.
+	rows map[uint64][]ColumnarRow
 }
 
 // newSnapshot returns a snapshot at lsn with the keys of kv, each with its
@@ -80,6 +82,19 @@ func (s *memSnapshot) ScanReverse(lower, upper []byte, fn func(key, value []byte
 	for i := len(keys) - 1; i >= 0; i-- {
 		k := keys[i]
 		if err := fn([]byte(k), s.values[k]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ScanColumnar calls fn with each row of rows of the table in the range.
+func (s *memSnapshot) ScanColumnar(table uint64, tenant string, oneTenant bool, timeMin, timeMax int64, _ map[uint32][][]byte, fn func(string, int64, uint64, []byte) error) error {
+	for i, r := range s.rows[table] {
+		if (oneTenant && r.Tenant != tenant) || r.Time < timeMin || r.Time > timeMax {
+			continue
+		}
+		if err := fn(r.Tenant, r.Time, uint64(i+1), r.Value); err != nil {
 			return err
 		}
 	}

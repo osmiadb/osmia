@@ -82,6 +82,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -201,6 +202,18 @@ type Node struct {
 	dueSet chan struct{}
 	timed  chan struct{}
 
+	// runCtx ends when Close starts to stop the shards. colPool is the
+	// Pool of the Columnar Stores of the shards, colWake wakes the loop of
+	// the background steps of the Columnar Stores, and colDone is closed
+	// when that loop returns. stopExpiry stops the loop of the TTL expiry,
+	// and expiryDone is closed when it returns.
+	runCtx     context.Context
+	colPool    *columnar.Pool
+	colWake    chan struct{}
+	colDone    chan struct{}
+	stopExpiry context.CancelFunc
+	expiryDone chan struct{}
+
 	checkpointMu sync.Mutex
 	dueMu        sync.Mutex
 	due          time.Time
@@ -216,13 +229,17 @@ func Open(o Options) (*Node, error) {
 		o.CheckpointAmount = testport.Threshold(checkpointAmount, smallCheckpointAmount)
 	}
 	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget})
+	colPool := columnar.NewPool(columnar.PoolOptions{MemoryBudget: o.MemoryBudget, Clock: o.Clock})
+	colWake := make(chan struct{}, 1)
+	stop := func(err error) { _ = o.Stop(context.Background(), err) }
 	opts := statemachine.Options{
 		Tables: kv.Options{
-			OnBroken:     func(err error) { _ = o.Stop(context.Background(), err) },
+			OnBroken:     stop,
 			Clock:        o.Clock,
 			MemoryBudget: o.MemoryBudget,
 			Pool:         pool,
 		},
+		Columnar: columnar.Options{Pool: colPool, OnBroken: stop, OnChange: func() { signal(colWake) }},
 	}
 
 	ids := AllShardIDs()
@@ -336,10 +353,11 @@ func Open(o Options) (*Node, error) {
 		return nil, cleanup(firstErr)
 	}
 
-	return startNode(cl, pool, shards, !o.InMemory, o), nil
+	n := startNode(cl, pool, shards, !o.InMemory, o, colPool, colWake)
+	return n, nil
 }
 
-func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, durable bool, o Options) *Node {
+func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, durable bool, o Options, colPool *columnar.Pool, colWake chan struct{}) *Node {
 	ctx, stopRun := context.WithCancel(context.Background())
 	byID := make(map[string]*shardUnit, len(shards))
 	for _, sh := range shards {
@@ -370,6 +388,10 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		o:          o,
 		dueSet:     make(chan struct{}, 1),
 		timed:      make(chan struct{}),
+		runCtx:     ctx,
+		colPool:    colPool,
+		colWake:    colWake,
+		colDone:    make(chan struct{}),
 
 		transitionWake: make(chan struct{}, 1),
 	}
@@ -384,6 +406,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		o.Metrics.ObserveStorage(n.aggregateStorageStats)
 		o.Metrics.ObserveCheckpoint(n.pending)
 		o.Metrics.ObserveShards(n.shardMetrics)
+		o.Metrics.ObserveColumnar(n.columnarMetrics)
 	}
 	for _, sh := range n.shards {
 		go func(shard *shardUnit) {
@@ -395,6 +418,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		}(sh)
 	}
 	go n.keepTime(ctx)
+	go n.runColumnarSteps(ctx)
 	return n
 }
 
@@ -590,7 +614,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		proc, err := queryprocessor.Start(ctx, queryprocessor.Config{
 			Storage:       expiringViews{stateViews: stateViews{sh.machine.Views()}, n: n, sh: sh},
 			Journal:       sh.log,
-			Adjudicator:   adjudicatorOf{sh.adj},
+			Adjudicator:   shardAdjudicator{Adjudicator: sh.adj, n: n, sh: sh},
 			Clock:         n.o.Clock,
 			Metrics:       qpM,
 			Server:        n.server(),
@@ -613,6 +637,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	}
 	n.leader = metaProc
 	n.removeExpiredRecords(metaProc)
+	n.expireColumnarParts()
 	n.startTransitions()
 	return metaProc, nil
 }
@@ -715,18 +740,8 @@ func (s stateViews) View() (queryprocessor.View, error) {
 	return v, nil
 }
 
-type adjudicatorOf struct{ *adjudicator.Adjudicator }
-
-func (a adjudicatorOf) Alone(ctx context.Context) (queryprocessor.Alone, error) {
-	r, err := a.Adjudicator.Alone(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return r, nil
-}
-
-// Close stops expired record removal and the transitions of the Streams,
-// drains all shard processors, optionally
+// Close stops expired record removal, the TTL expiry of the Columnar Store,
+// and the transitions of the Streams, drains all shard processors, optionally
 // syncs pending catalog changes and checkpoints all dirty shards, stops shard
 // Run loops, and closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
@@ -734,6 +749,8 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	if n.leader != nil {
 		n.stopRemoval()
 		<-n.removed
+		n.stopExpiry()
+		<-n.expiryDone
 		n.stopTransitions()
 		<-n.transitioned
 		if derr := n.leader.Drain(ctx); derr != nil {
@@ -765,6 +782,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	<-n.timed
+	<-n.colDone
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr
@@ -887,7 +905,12 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 				errs[idx] = fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", shard.id, target, err)
 				return
 			}
-			flushed[idx] = target
+			cp, err := shard.machine.CheckpointLSN()
+			if err != nil {
+				errs[idx] = fmt.Errorf("read the checkpoint on shard %q at LSN %d: %w", shard.id, target, err)
+				return
+			}
+			flushed[idx] = cp
 		}(i, sh, lsn)
 	}
 	wg.Wait()
@@ -902,7 +925,7 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 		if sh != alreadyLocked {
 			sh.applyMu.Lock()
 		}
-		if flushed[i] > 0 {
+		if flushed[i] > sh.saved {
 			if err := sh.log.Checkpointed(flushed[i]); err != nil {
 				if sh != alreadyLocked {
 					sh.applyMu.Unlock()

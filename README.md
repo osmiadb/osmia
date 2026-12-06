@@ -182,7 +182,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### One binary, zero configuration
 
-* **Everything in `osmia`.** The server, interactive SQL shell, migration engine, backup restore, DLQ tools, and cluster admin commands live in one binary.
+* **Everything in `osmia`.** The server, interactive SQL shell, migration engine, data export and import, backup restore, DLQ tools, and cluster admin commands live in one binary.
 * **Safe defaults out of the box.** Start with no config file. OsmiaDB sizes its memory limit to 75% of the container limit on Linux, reloads TLS certificates automatically, and serves gRPC, HTTP/JSON, `/metrics`, `/healthz`, and `/readyz` on one port.
 * **Built-in backups and safe upgrades.** Stream continuous backups to S3-compatible storage and restore with `osmia restore`. Upgrades start in compatibility mode so you can roll back safely until you run `osmia finalize`.
 * **Built-in observability.** Inspect tables, streams, consumer lag, schedules, running queries, and cluster state through `system.*` views and Prometheus metrics.
@@ -212,6 +212,27 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 * **Built-in noisy-neighbor protection.** Because event delivery, concurrency limits, and storage caps are managed per tenant inside the database, a traffic spike from one heavy tenant does not starve or block everyone else. You do not have to build per-tenant queues, custom fair schedulers, or throttling glue in your app.
 * **Zero cost for idle tenants.** Adding a tenant creates no tables, queues, or workers, so millions of idle tenants cost nothing.
 * **One-statement tenant cleanup.** When a user or organization leaves, `PURGE TENANT 'tenant_42'` deletes all of their rows, history, and events together.
+
+## A natural fit for AI coding agents
+
+AI coding agents work best when the whole backend fits in context, isolated test environments spin up in moments, and the database itself blocks silent mistakes. OsmiaDB brings all three together out of the box.
+
+```sh
+# Keep your main dev DB running, and clone it into a fresh in-memory server
+osmia --in-memory --listen 127.0.0.1:17600 &
+osmia export | osmia import --addr 127.0.0.1:17600
+
+# Or pull just one buggy tenant from staging to reproduce and fix locally
+osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42 \
+  | osmia import --addr 127.0.0.1:17600
+```
+
+* **Clone your whole backend as easily as a frontend worktree.** Spinning up a git worktree on another port is easy for frontends, whereas duplicating Docker containers for a database, Redis, job queues, and cron on separate ports is usually a chore. With OsmiaDB, tables, rows, Streams, Consumers, Schedules, and applied migrations copy straight into a single-binary in-memory server without stopping your main dev DB, and vanish cleanly when you stop the process.
+* **Pull just one buggy tenant from staging and reproduce locally.** Pass `--tenant` to copy the schema, shared tables, and only that tenant's rows into memory without downloading everyone else's data, so you or an agent can debug the exact state right away.
+* **Even if an agent forgets `WHERE tenant_id = ?`, tenants never leak.** The scariest AI-generated bugs pass unit tests and leak or corrupt data in production. `TENANT KEY` enforces isolation at the transaction boundary, while `Serializable` transactions and atomic `EMIT` / `ACK` eliminate missing locks and dual-write bugs.
+* **One `schema.sql` and an official Agent Skill fit your whole backend in context.** Tables, history tables, Streams, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs.
+* **Zero composite-index puzzles or sudden query-plan regressions.** Agents declare single-column `INDEX (<column>)` definitions without guessing column order, and query plans never flip when production table statistics change.
+* **Millisecond feedback loops and a non-interactive CLI that never hangs.** `osmia migrate validate` checks migrations in memory without a server, and `AdvanceClock` tests 30-day reminders and TTLs in milliseconds without `sleep`. Every operation runs through the `osmia` CLI, which defaults to JSON output in non-TTY shells. `migrate diff` never hangs on prompts or guesses a `DROP`, and errors and logs never expose row values or secrets.
 
 ## Start with one server, scale by adding nodes
 

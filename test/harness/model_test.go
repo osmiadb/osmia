@@ -1,11 +1,13 @@
 package harness_test
 
 import (
+	bin "encoding/binary"
 	"maps"
 	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/test/harness"
 )
 
@@ -192,4 +194,91 @@ func TestModelOfDeletesEventsAndDropsStreams(t *testing.T) {
 	m.Streams = maps.Clone(layers.Streams)
 	m.Streams[1] = append([]harness.StreamEvent{{Pos: 0, Data: "a"}}, layers.Streams[1]...)
 	wantViolations(t, harness.CheckModel(r.commits, r.state(t), m), "stream 1 of the stream layer has 4 events", "TX-2")
+}
+
+// columnarRow returns an append of one row to the Append-Only table 7 of the
+// tenant, with the sequence number seq, at the second sec of a day.
+func columnarRow(tenant string, seq uint64, sec int64) logentry.ColumnarAppend {
+	us := int64(20000)*logentry.MicrosPerDay + sec*1_000_000
+	payload := bin.AppendVarint(nil, us)
+	row := append(bin.AppendUvarint(bin.AppendUvarint(nil, 1), uint64(len(payload))+1), payload...)
+	return logentry.ColumnarAppend{
+		TableID: 7, PartitionDay: 20000, HasTenant: true, Tenant: tenant, TimeIndexColumnID: 1, FirstSeq: seq,
+		Columns:    []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: uint8(internalv1.TypeKind_TYPE_KIND_TIMESTAMP)}},
+		Timestamps: []int64{us},
+		Rows:       [][]byte{row},
+	}
+}
+
+// TestCheckModelComparesTheRowsOfTheColumnarStore commits appends, a
+// deletion of a tenant, and an expiry, with checkpoints and the steps of
+// the Columnar Store between them, so that the keys of the parts change
+// outside the entries. The model of the entries agrees with the layers,
+// and a layer that misses a row breaks TX-2.
+func TestCheckModelComparesTheRowsOfTheColumnarStore(t *testing.T) {
+	r := newRecord(t)
+	entries := []logentry.Entry{
+		{LeaderTime: at(0), Mutations: []logentry.Mutation{put("k1", "a"), columnarRow("a", 1, 1)}},
+		{LeaderTime: at(1), Mutations: []logentry.Mutation{columnarRow("b", 1, 2), columnarRow("a", 2, 3)}},
+		{LeaderTime: at(2), Mutations: []logentry.Mutation{columnarRow("b", 2, 4)}},
+		{LeaderTime: at(3), Mutations: []logentry.Mutation{logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "a"}, columnarRow("a", 3, 5)}},
+		{LeaderTime: at(4), Mutations: []logentry.Mutation{logentry.ExpireColumnarParts{TableID: 7, Partitions: []logentry.ExpiredPartition{{PartitionDay: 20000, MaxTimestamp: int64(20000)*logentry.MicrosPerDay + 2_000_000}}}}},
+	}
+	for _, e := range entries {
+		r.commit(t, e)
+		if err := r.m.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		for {
+			st, err := r.m.PlanColumnarStep()
+			if err != nil || st == nil {
+				break
+			}
+			err = st.Run()
+			if err == nil {
+				err = r.m.CommitColumnarStep(st)
+			}
+			st.Release()
+			if err != nil {
+				t.Fatalf("a step of the columnar store: %v", err)
+			}
+		}
+	}
+	layers, err := harness.ReadMachine(r.m)
+	if err != nil {
+		t.Fatalf("ReadMachine: %v", err)
+	}
+	if got := len(layers.Columnar[7]); got != 2 {
+		t.Fatalf("the columnar store holds %d rows, want 2", got)
+	}
+	if vs := harness.CheckModel(r.commits, r.state(t), layers); len(vs) > 0 {
+		t.Errorf("the model of the commits is not the model of the layers: %v", vs)
+	}
+	layers.Columnar[7] = layers.Columnar[7][1:]
+	wantViolations(t, harness.CheckModel(r.commits, r.state(t), layers), "table 7 of the columnar store", "TX-2")
+}
+
+// TestCheckOpenedLeavesOutTheKeysOfTheColumnarStore applies an append at
+// LSN 1, which flushes its rows into a part, and checks SE-1 on all the keys
+// of the Table / State layer: the keys of the part are no violation, and a
+// key that no entry writes is.
+func TestCheckOpenedLeavesOutTheKeysOfTheColumnarStore(t *testing.T) {
+	r := newRecord(t)
+	r.commit(t, logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{put("k1", "a"), columnarRow("a", 1, 1)}})
+	tables, _ := r.m.Layers()
+	opened := harness.TableState{LSN: 1, Tables: map[string]string{}}
+	if err := tables.Scan(nil, nil, func(key, value []byte) error {
+		opened.Tables[string(key)] = string(value)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(opened.Tables) < 2 {
+		t.Fatalf("the layer has %d keys, want the keys of a part too", len(opened.Tables))
+	}
+	if vs := harness.CheckOpened(r.commits, opened); len(vs) > 0 {
+		t.Errorf("CheckOpened reports violations in the layer of a correct Machine: %v", vs)
+	}
+	opened.Tables["k9"] = "x"
+	wantViolations(t, harness.CheckOpened(r.commits, opened), `"k9"`, "SE-1")
 }

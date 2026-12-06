@@ -1,11 +1,13 @@
 package kv
 
 import (
+	"context"
 	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 )
@@ -77,6 +79,42 @@ func (p *Pool) Stats() PoolStats {
 		CacheBytes:        p.ep.CacheBytes(),
 		OpenFiles:         p.ep.OpenFiles(),
 		PinnedMemoryBytes: p.ep.PinnedMemoryBytes(),
+	}
+}
+
+// Background waits until the shared pacer of background_speed lets a
+// background step of another store on the node start, and returns the
+// function that ends the step with the bytes that it read and wrote. The
+// pacer lets one step of all the stores on the Pool run at a time, and
+// waits after each step for its bytes divided by the speed, on the clock c.
+// An urgent step does not wait and does not take the turn, as an urgent
+// step of a store on the Pool does not, and its done does nothing.
+// Background returns the error of ctx when ctx ends while it waits.
+func (p *Pool) Background(ctx context.Context, c clock.Clock, urgent bool) (done func(bytes uint64), err error) {
+	if urgent || p.pacer.speed <= 0 {
+		return func(uint64) {}, nil
+	}
+	for {
+		claimed, wait, free := p.pacer.tryAcquire(c.Now())
+		if claimed {
+			return func(n uint64) { p.pacer.release(c.Now(), n) }, nil
+		}
+		if free != nil {
+			select {
+			case <-free:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		t := clock.NewTimer(c, wait)
+		select {
+		case <-t.C():
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		}
+		t.Stop()
 	}
 }
 

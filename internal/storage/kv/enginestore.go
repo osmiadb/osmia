@@ -36,13 +36,13 @@ type Options struct {
 	// says, with no lock of the Store held. It must not call the Store. It
 	// can be nil.
 	BeforeFlush func() error
-	// AfterFlush is called after each flush made its batches durable, with
-	// the applied record of the durable state, or nil when it has none, and
-	// with no lock of the Store held. The owner drops there the data outside
-	// the Store that only the state before the flush named. When it fails,
-	// the Store breaks with its error. It must not call the Store. It can be
-	// nil.
-	AfterFlush func(applied []byte) error
+	// AfterFlush is called by each flush after the durable state holds its
+	// batches, with the number of the last batch that the durable state
+	// holds, as Batches numbers them. The goroutine of the flush calls it
+	// with no lock of the Store held, so it may call Batches and
+	// DurableApplied. It must not call another method of the Store. A Flush
+	// can return before the call. It can be nil.
+	AfterFlush func(durable uint64)
 	// MemoryBudget is the memory that the owner of the Store gives it, in
 	// bytes. The cache of blocks takes a part of it. 0 means no budget, and
 	// the cache takes the size of the build for no memory limit. The Store
@@ -590,6 +590,13 @@ func (s *EngineStore) Applied() ([]byte, error) {
 	rec, err := s.e.Applied()
 	return rec, s.storeErr(err)
 }
+
+// Batches returns the number of the last batch that a Write finished, and
+// the number of the last batch that the durable state holds. The batches
+// of an open have the numbers 1, 2, 3, and so on, in the order of their
+// Writes, so both are 0 before the first batch. An owner that is the only
+// writer reads the number of its own batch right after its Write.
+func (s *EngineStore) Batches() (written, durable uint64) { return s.e.Batches() }
 
 // DurableApplied returns the applied record of the durable state: the record
 // of the last batch that a flush made durable, or nil when there is none.

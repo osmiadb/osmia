@@ -14,6 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
@@ -69,6 +71,21 @@ var stateItems = []stateItem{
 		change: func(t *testing.T, m *Machine, _ vfs.FS) { appendEvents(t, m, 3, m.streams.Load().Len(3), "e") },
 	},
 	{
+		name:  "a row of the Columnar Store",
+		field: "cols",
+		read:  readColumnar,
+		change: func(t *testing.T, m *Machine, _ vfs.FS) {
+			a, err := columnar.CheckAppend(0, 1, columnarAppend(2))
+			if err != nil {
+				t.Fatalf("CheckAppend: %v", err)
+			}
+			txn := m.cols.Load().Begin(uint64(m.applied), m.leaderTime, false)
+			txn.Append(a)
+			txn.PublishBefore()
+			txn.PublishAfter(0)
+		},
+	},
+	{
 		name:  "an event of a stream",
 		field: "streams",
 		read:  readStreams,
@@ -89,6 +106,9 @@ var notState = map[string]string{
 	"closed": "a closed Machine has no state to read",
 	"catalog": "the catalog version only names the catalog, which the keys of the Table / State layer hold: " +
 		"a start from a record of an older build, which has no catalog version, names the same catalog 0",
+	"colPool":    "the pool only bounds the memory of the Columnar Stores of a node and caches their chunks",
+	"kvLSN":      "the LSN of the Table / State layer at the open only names the entries that the Machine applies to the Columnar Store alone",
+	"colFlushed": "the columnar flushed LSN only names where a start replays the MemParts, which the rows of the Columnar Store hold",
 }
 
 // TestEachFieldOfAMachineIsAnItemOfTheStateOrNot fails when a field of
@@ -152,6 +172,7 @@ func fullState(t *testing.T) (*Machine, vfs.FS) {
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
 			logentry.StreamAppend{Stream: 3, Position: 0, Events: [][]byte{[]byte("e0"), []byte("e1")}},
+			columnarAppend(1),
 		},
 	})
 	if err != nil {
@@ -223,6 +244,34 @@ func readStreams(t *testing.T, m *Machine) any {
 			t.Fatalf("Scan the stream %d: %v", id, err)
 		}
 		out[id] = events
+	}
+	return out
+}
+
+// columnarAppend returns an append of one row with the sequence number seq
+// to the Append-Only table 7.
+func columnarAppend(seq uint64) logentry.ColumnarAppend {
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC).UnixMicro() + int64(seq)
+	row := binary.AppendUvarint(nil, 1)
+	payload := binary.AppendVarint(nil, at)
+	row = binary.AppendUvarint(row, uint64(len(payload))+1)
+	return logentry.ColumnarAppend{
+		TableID: 7, PartitionDay: logentry.PartitionDayOf(at), TimeIndexColumnID: 1, FirstSeq: seq,
+		Columns:    []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: uint8(internalv1.TypeKind_TYPE_KIND_TIMESTAMP)}},
+		Timestamps: []int64{at},
+		Rows:       [][]byte{append(row, payload...)},
+	}
+}
+
+// readColumnar returns each row of the Columnar Store of m.
+func readColumnar(t *testing.T, m *Machine) any {
+	t.Helper()
+	var out []columnar.Row
+	if err := m.ScanColumnar(func(_ uint64, r columnar.Row) error {
+		out = append(out, r)
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanColumnar: %v", err)
 	}
 	return out
 }

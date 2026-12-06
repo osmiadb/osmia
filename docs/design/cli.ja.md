@@ -14,6 +14,7 @@
   * `osmia migrate up`：[`osmia migrate up`](migrations.ja.md#osmia-migrate-up)
   * `osmia migrate status`：[`osmia migrate status`](migrations.ja.md#osmia-migrate-status)
   * `osmia schema inspect`：[`osmia schema inspect`](migrations.ja.md#osmia-schema-inspect)
+  * `osmia export`、`osmia import`：[`osmia export` と `osmia import`](#osmia-export-と-osmia-import)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia jobs`、`osmia jobs wait`：[ジョブ](jobs.ja.md)
   * `osmia dlq redrive`：[再投入](consumers.ja.md#再投入)
   * `osmia dlq delete`：[削除](consumers.ja.md#削除)
@@ -29,7 +30,7 @@
   * `osmia restore`：[バックアップと復元](operations.ja.md#バックアップと復元)
   * `osmia create-admin-token`：[最初の管理者](security.ja.md#最初の管理者)
 
-* 論理ダンプ・インポート専用のコマンド（SQL ダンプ等）は持たない。バックアップと復元は物理的なチェックポイントと WAL を使う `osmia restore` に一本化し、アドホックなデータ抽出には `osmia sql --format json` を使う。`osmia schema inspect` が出力するのは、定義だけである。行とイベントは、出力しない。
+* バックアップと任意時点への完全な復元（Stream のイベント、Consumer の配信状態、DLQ、トークンを含む）は、物理的なチェックポイントと WAL を使う `osmia restore` に一本化する。稼働中のサーバーから定義・マイグレーションの記録・テーブルの行を空の DB へ写すには [`osmia export` と `osmia import`](#osmia-export-と-osmia-import) を使い、アドホックなクエリ結果の抽出には [`osmia sql --format json`](#osmia-sql) を使う。`osmia schema inspect` が出力するのは定義だけであり、行とイベントは出力しない。
 
 ### ファイルだけを使うコマンド
 
@@ -110,6 +111,53 @@ osmia ui --listen 127.0.0.1:0 --format json
   * **クエリ：** 実行中のクエリとトランザクション（[`system.queries`](system-views.ja.md#systemqueries-と-kill-query)）、および期間内の文の統計（[`system.statement_stats`](system-views.ja.md#systemstatement_stats)）。
   * **イベント・定期実行：** Schedule の状態・前回と次回の予定時刻・スキップ数・送り先 Stream と一致する Consumer（[`system.schedules`](system-views.ja.md#systemschedules)）、Consumer の接続ワーカー数・未処理数・最古の待ち時間・順序キー待ち・DLQ 件数と大きさ（[`system.consumers`](system-views.ja.md#systemconsumers)）、Stream の使用率・時刻指定の予約イベント・どの Consumer にも一致しないイベント（[`system.streams`](system-views.ja.md#systemstreams)）。
   * **データ・テナント・ジョブ：** テーブルごとの行数・大きさ・`TTL` 設定（[`system.tables`](system-views.ja.md#systemtables)）、テナントごとのテーブル容量と Consumer の待ち・DLQ（[`system.table_tenants`](system-views.ja.md#systemtable_tenants)、[`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants)）、バックグラウンドのジョブの進捗（[`system.jobs`](system-views.ja.md#systemjobs)）。
+
+## `osmia export` と `osmia import`
+
+```sh
+# 稼働中の開発 DB から、新しく起動した --in-memory サーバーへ丸ごと写す
+osmia export | osmia import --addr 127.0.0.1:17600
+
+# 特定のテナントに絞って写す（定義・記録の表・共有テーブルは含まれる）
+osmia export --tenant tenant_42 | osmia import --addr 127.0.0.1:17600
+
+# ファイルに書き出し、ファイルから読み込む
+osmia export > seed.jsonl
+osmia import --addr 127.0.0.1:17600 -f seed.jsonl
+```
+
+稼働中のサーバーから公開している gRPC API だけを使って定義・マイグレーションの記録・テーブルの行を読み出し、空の DB へそのままアプリを動かせる状態で写す。開発中の DB から作業用の [`--in-memory`](operations.ja.md#開発とテスト) インスタンスへ状態を写す用途、特定のテナントの不具合を手元で再現する用途、および結合テストの初期データをファイルとして保存・投入する用途を担う。災害復旧のためのバックアップ手段ではない（[ローカル操作コマンド](#ローカル操作コマンド)）。
+
+### 写すものと写さないもの
+
+* **写すもの：**
+  * [`osmia schema inspect`](migrations.ja.md#osmia-schema-inspect) が出力するすべての定義（名前空間、ロール、通常テーブル、Append-Only テーブル、Stream、Consumer、Schedule、権限）と、Consumer および Schedule の一時停止の状態（[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)）
+  * マイグレーションの記録の表（[記録](migrations.ja.md#記録)）と、その行（投入先には `job_id` を `NULL` として書く）
+  * `TENANT KEY` を宣言していない共有テーブルのすべての行
+  * `TENANT KEY` を宣言したテーブルの行。`--tenant` を指定した場合はそのテナントの行だけを、省略した場合はすべてのテナントの行を写す
+* **写さないもの：**
+  * トークン、トークンの発行元
+  * 組み込みのロール、`system` の名前空間
+  * Consumer の `start_at`
+  * Stream のイベント（まだ見えていない時刻指定イベントと DLQ のイベントを含む）、Consumer の配信状態、Schedule の最後に数えた予定の時刻、冪等キー、ジョブの記録、文の統計、ノードの指標の履歴
+  * 削除された行によって最大の行の値より先へ進んでいた分の[自動採番](tables.ja.md#自動採番)のカウンタ（投入先のカウンタは、投入した行の最大値まで進む）
+
+### `osmia export`
+
+* 出力は、`--format` の値にかかわらず、1 行 1 JSON オブジェクト（JSON Lines）のストリームとして標準出力へ書き出す。エラーや進捗表示は標準エラー出力へ書く。
+* ストリームの先頭に開始の行を書き、すべての出力が終わったときにだけ末尾へ完了の行を書く。途中で失敗した場合は完了の行を書かずに即座に終了コード `1` で終了する。
+* 実行を始める前に、未完了（`RUNNING` または `PAUSED`）の DDL のジョブがないこと、および記録の表がある場合はすべての行の状態が `APPLIED`（[記録](migrations.ja.md#記録)）であることを確かめる。満たさない場合は、何も適用されていない途中の定義や移行途中の行を写さないため、エラー（終了コード `1`）とする。
+* **スナップショットの一貫性：** 定義はシステムビューから読む。共有テーブル（記録の表を含む）の行は、テナント ID を指定しない 1 つの対話型トランザクションのスナップショット上で[ページング](api.ja.md#ページング)を用いて読み取り、コミットせずに閉じる。`TENANT KEY` を宣言したテーブルの行は、テナントごとにそのテナント ID を指定した 1 つの対話型トランザクションのスナップショット上でページングを用いて読み取り、コミットせずに閉じる。共有テーブル内および各テナント内の読み取りがそれぞれ単一のスナップショットに固定され、[リンク](tables.ja.md#リンク)はテナントや共有テーブルをまたがない（[リンクとテナント](tenants.ja.md#リンクとテナント)）ため、並行の書き込みがあってもリンクの整合性は保たれる。
+* **値の表現と順序：** 列の型と値を精度の欠損なく保持する（`BYTES` は Base64 で符号化する）。[生成列](tables.ja.md#生成列)の値は出力しない（投入先で再計算される）。通常テーブルの行は、非 `Nullable` のリンクの依存順に従って親のテーブルから先に出力する。`Nullable` のリンクによる循環（自己参照を含む）がある場合は、そのリンク列を `NULL` として行を先に出力し、参照先の行を出力した後に同じスナップショットからリンク列の更新行を出力する。これにより、`osmia import` はストリームを先頭から 1 回読むだけでメモリに行を溜めずに投入できる。
+* **必要な権限：** システムビュー（ロールと権限のビューを含む）を読む権限、共有テーブル（記録の表を含む）と対象の `TENANT KEY` テーブルの `SELECT` 権限、および `TENANT KEY` テーブルが 1 つ以上ある場合は対話型トランザクションにテナント ID を指定するための `ANY TENANT` 権限（`--tenant` を省略した場合は [`system.table_tenants`](system-views.ja.md#systemtable_tenants) から全テナントを読む権限も）を要する。
+
+### `osmia import`
+
+* `-f <ファイル>`、または端末でない標準入力から、`osmia export` が出力したストリームを読み込んで適用する。`-f` を指定せず標準入力が端末である場合、`-f` 以外の独自フラグや位置引数を渡した場合、または `--tenant`（環境変数 `OSMIA_TENANT` を含む）を指定した場合は、終了コード `3` のエラーとする。
+* **空の DB の検査：** 適用を始める前に、接続先の DB が空であることを確かめる。空であるとは、組み込みの名前空間（`public` と `system`）以外の名前空間がなく、テーブル、Stream、Consumer、Schedule、および `GRANT` が 1 つもなく、組み込みのロール以外のロールがない状態を指す（[最初の管理者](security.ja.md#最初の管理者)のトークンなど、既存のトークンとトークンの発行元はあってよい）。空でない場合は、既存の DB を誤って書き換える事故を防ぐため、何も書き込まずに終了コード `1` で終了する。
+* **入力の検証と上限：** 先頭の開始の行がない場合、形式が不正な場合、1 行が `64 MiB` を超える場合、または末尾の完了の行を読む前に入力が終わった場合は、終了コード `1` のエラーとする。パイプ（`osmia export | osmia import`）で前段の `osmia export` が途中で失敗した場合も、完了の行がないため必ず非ゼロで終了する。
+* **適用の順序と途中失敗：** 定義を DDL の一括トランザクションで作成し（テーブル間の相互の `Nullable` リンクは同じ DDL トランザクション内の `ALTER TABLE ... ADD COLUMN` で作成する。[変更できるもの](schema-changes.ja.md#変更できるもの)）、一時停止していた Consumer と Schedule を `Control` で一時停止にしたうえで、記録の表・共有テーブル・各テナントの行を[大きさと時間の上限](limits.ja.md#大きさと時間の上限)に収まる塊に分けて一括トランザクション（パラメータ付き `INSERT` / `UPDATE` と構造化 `AppendBatch`）で書き込む。複数のトランザクションに分けて実行するため、途中で失敗した場合は即座に終了コード `1` で終了し、それまでに確定した定義や行は残る。やり直す場合は、空の DB に対して最初から実行し直す。
+* **必要な権限：** ロールまたは `GRANT` を含む場合は `admin` ロールを要する。それ以外の場合は、含まれる定義を作成する権限、一時停止の運用制御を行う権限、対象のテーブルへの `INSERT`（循環する `Nullable` リンクがある場合は `UPDATE` も）の権限、およびテナントの行を含む場合は `ANY TENANT` 権限を要する。
 
 ## `osmia version`
 

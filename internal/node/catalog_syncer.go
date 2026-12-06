@@ -306,13 +306,22 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 	if curCatalog >= version {
 		return nil
 	}
+	drops, more, err := columnarDrops(sh, mutations)
+	if err != nil {
+		return err
+	}
+	for _, m := range more {
+		r := m.(logentry.TableDeleteRange)
+		writes = append(writes, commitrequest.Range{Lower: r.Lower, Upper: r.Upper})
+	}
 	req := commitrequest.Request{
-		Snapshot:       sh.log.CommittedLSN(),
-		Writes:         writes,
-		Mutations:      mutations,
-		Catalog:        curCatalog,
-		ChangesCatalog: true,
-		CatalogVersion: version,
+		Snapshot:        sh.log.CommittedLSN(),
+		Writes:          writes,
+		Mutations:       append(slices.Clip(mutations), more...),
+		ColumnarDeletes: drops,
+		Catalog:         curCatalog,
+		ChangesCatalog:  true,
+		CatalogVersion:  version,
 	}
 	for {
 		ans, err := sh.adj.Commit(ctx, req)

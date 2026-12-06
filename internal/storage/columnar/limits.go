@@ -28,7 +28,7 @@ func loadLimits() limits {
 	return limits{
 		rowGroupRows:  int(testport.Threshold(rowGroupRowsMax, 128)),
 		rowGroupBytes: testport.Threshold(4<<20, 4<<10),
-		flushBytes:    testport.Threshold(4<<20, 4<<10),
+		flushBytes:    testport.Threshold(flushMax, smallFlushMax),
 		mergeParts:    int(testport.Threshold(4, 2)),
 		priorityParts: int(testport.Threshold(32, 4)),
 		stallParts:    int(testport.Threshold(64, 8)),
@@ -42,12 +42,25 @@ func loadLimits() limits {
 // bound, which only keeps the chunks of a row group within chunkRawMax.
 const RowValueMax = 16 << 20
 
+// flushMax is the bytes of the rows in the MemParts of a shard at which the
+// shard flushes them, and smallFlushMax its value of the small thresholds.
+const (
+	flushMax      = 4 << 20
+	smallFlushMax = 4 << 10
+)
+
+// nodeShardsMax is the most shards of a node.
+const nodeShardsMax = 64
+
 // The node-wide limits of a Pool.
 const (
 	// memoryMax is the memory of the MemParts of all the shards at which
-	// the appends wait.
-	memoryMax      = 64 << 20
-	smallMemoryMax = 64 << 10
+	// the appends wait. It holds the most shards of a node, each with its
+	// MemParts just under a flush. With less, every shard could stay under
+	// its flush while the node holds the limit, and the appends would wait
+	// for a checkpoint.
+	memoryMax      = nodeShardsMax * flushMax
+	smallMemoryMax = nodeShardsMax * smallFlushMax
 	// cacheMax is the most memory of the cache of the chunks, and the
 	// cache takes an eighth of the memory budget when that is smaller.
 	cacheMax      = 64 << 20

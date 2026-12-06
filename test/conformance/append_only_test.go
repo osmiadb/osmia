@@ -643,3 +643,51 @@ func TestTheSystemViewsShowAnAppendOnlyTable(t *testing.T) {
 		},
 	})
 }
+
+// One batch with a statement, a structured AppendBatch, and a structured
+// Emit commits the rows and the event together: the response has the count
+// of the append and the event of the emit. A batch whose AppendBatch fails
+// commits neither its rows nor its event. PURGE TENANT removes the rows of
+// the tenant in the Append-Only table and its events in the Stream in one
+// statement.
+func TestABatchAppendsAndEmitsInOneTransaction(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: []configuration{configInMemory, configSingleNode},
+		sends:          batchOnly("a structured AppendBatch and a structured Emit are fields of ExecuteTx"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createOrderFacts), sqlStep("CREATE STREAM ev"))
+			columns := []string{"occurred_at", "order_id", "amount"}
+			event := []*osmiav1.EmitMutation{{Stream: "ev", Type: "fact", Payload: []byte{1}}}
+			res := cl.emitTx(t, &osmiav1.ExecuteTxRequest{
+				Tenant:     "t1",
+				Statements: []*osmiav1.SqlStep{sqlStep("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (?, 1, 1)", epochAt(daySeconds))},
+				Appends:    []*osmiav1.AppendBatch{appendBatch("order_facts", columns, values(epochAt(daySeconds), int64Value(2), int64Value(2)))},
+				Emits:      event,
+			})
+			if len(res.GetAppends()) != 1 || res.GetAppends()[0].GetCount() != 1 || len(res.GetEmits()) != 1 || res.GetEmits()[0].GetSeq() != 1 {
+				t.Fatalf("the batch gives the appends %v and the emits %v, want the count 1 and the event at seq 1", res.GetAppends(), res.GetEmits())
+			}
+			idColumns := []*osmiav1.Column{{Name: "order_id", Type: "INT64"}}
+			nColumns := []*osmiav1.Column{{Name: "n", Type: "INT64"}}
+			cl.checkIn(t, "t1", "SELECT order_id FROM order_facts", idColumns, []*osmiav1.Row{values(int64Value(1)), values(int64Value(2))}, false)
+			cl.checkIn(t, "t1", "SELECT count(*) AS n FROM ev", nColumns, []*osmiav1.Row{values(int64Value(1))}, false)
+
+			got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+				Tenant:  "t1",
+				Appends: []*osmiav1.AppendBatch{appendBatch("order_facts", columns, values(epochAt(daySeconds), int64Value(3), int64Value(-1)))},
+				Emits:   event,
+			})
+			checkFailure(t, "a batch whose AppendBatch breaks CHECK", got, appendFailure(wantCheckViolation("public.order_facts", "_amount_check"), 0, 0))
+			cl.checkIn(t, "t1", "SELECT order_id FROM order_facts", idColumns, []*osmiav1.Row{values(int64Value(1)), values(int64Value(2))}, false)
+			cl.checkIn(t, "t1", "SELECT count(*) AS n FROM ev", nColumns, []*osmiav1.Row{values(int64Value(1))}, false)
+
+			cl.batchIn(t, "t1", sqlStep("PURGE TENANT 't1'"))
+			cl.checkIn(t, "t1", "SELECT order_id FROM order_facts", idColumns, nil, false)
+			cl.checkIn(t, "t1", "SELECT count(*) AS n FROM ev", nColumns, []*osmiav1.Row{values(int64Value(0))}, false)
+		},
+	})
+}

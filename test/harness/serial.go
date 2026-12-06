@@ -27,7 +27,10 @@ import (
 // it. It sends each committed batch in the commit
 // order. Between them, it sends each batch that succeeded and only read, on
 // each state of the run that the batch can have read. A batch that only
-// reads has no entry, so the commit order does not place it.
+// reads has no entry, so the commit order does not place it. A key commits
+// more than once when PURGE TENANT or the end of its TTL removes its record
+// between two sends. When the history does not tell which send made which
+// commit, the checks look for the match from the results.
 //
 // The server decides some values when it runs a statement: the object ID of
 // a new table, the id_counter, the LSN of an entry, and the leader time. The
@@ -50,6 +53,11 @@ type SerialStep struct {
 	// reads runs: the serial run sends it after the batches that the run
 	// committed up to that LSN, and before the others.
 	State logentry.LSN `json:"state,omitzero"`
+	// Sends are the operations of the sends of a key that committed more
+	// than once that can have made the commit, when the history does not
+	// tell which send made it. Op is one of the sends, which all have the
+	// same statements.
+	Sends []int `json:"sends,omitempty"`
 	// Response is the answer of the server to a request that succeeded.
 	Response *Response `json:"response,omitempty"`
 	// Code, Reason, and Error are the code, the reason, and the text of the
@@ -72,6 +80,9 @@ func serialViolation(format string, args ...any) Violation {
 //   - Each committed batch succeeds in the serial run. A committed batch that
 //     succeeded in the run gives the same result for each statement in the
 //     serial run.
+//   - For a key whose commits have Sends, some match of its sends to its
+//     commits (matchSends) gives each send that succeeded a commit whose
+//     serial run gives the same results.
 //   - A batch that succeeded and only read gives the same results in the
 //     serial run on at least one of the states of the run that it can have
 //     read.
@@ -84,22 +95,36 @@ func serialViolation(format string, args ...any) Violation {
 func CheckSerial(ops []Op, steps []SerialStep) []Violation {
 	var vs []Violation
 	reads := map[int][]SerialStep{}
+	// keyed holds the steps of the commits with Sends of each key, by its
+	// tenant and its key, in the commit order.
+	keyed := map[[2]string][]SerialStep{}
+	var keyOrder [][2]string
 	for _, s := range steps {
 		op := ops[s.Op]
 		if s.Commit == 0 {
 			reads[s.Op] = append(reads[s.Op], s)
 			continue
 		}
+		if len(s.Sends) > 0 {
+			id := [2]string{op.Request.Tenant, op.Request.Key}
+			if _, ok := keyed[id]; !ok {
+				keyOrder = append(keyOrder, id)
+			}
+			keyed[id] = append(keyed[id], s)
+		}
 		if s.Response == nil {
 			vs = append(vs, serialViolation("the transaction of operation %d, committed at LSN %d, fails in the serial run with %s", op.ID, s.Commit, describeSerialError(s)))
 			continue
 		}
-		if op.Outcome != OK {
+		if op.Outcome != OK || len(s.Sends) > 0 {
 			continue
 		}
 		if d := diffResponses(op.Response, s.Response, op.Request.Steps); d != "" {
 			vs = append(vs, serialViolation("the transaction of operation %d, committed at LSN %d, %s", op.ID, s.Commit, d))
 		}
+	}
+	for _, id := range keyOrder {
+		vs = append(vs, checkSerialSends(ops, keyed[id])...)
 	}
 	for _, id := range slices.Sorted(maps.Keys(reads)) {
 		op, rs := ops[id], reads[id]
@@ -118,6 +143,47 @@ func CheckSerial(ops []Op, steps []SerialStep) []Violation {
 		}
 	}
 	return vs
+}
+
+// checkSerialSends checks the steps of the commits of one key, in the commit
+// order, whose sends the history does not match to them. It looks for a match
+// of the sends to the commits (matchSends) in which each send that succeeded
+// gives the same results as the serial run of its commit.
+func checkSerialSends(ops []Op, steps []SerialStep) []Violation {
+	candidates := make([][]int, len(steps))
+	succeeded := map[int]bool{}
+	for k, s := range steps {
+		candidates[k] = s.Sends
+		for _, i := range s.Sends {
+			if ops[i].Outcome == OK {
+				succeeded[i] = true
+			}
+		}
+	}
+	diff := func(k, i int) string {
+		if steps[k].Response == nil {
+			return "fails in the serial run"
+		}
+		return diffResponses(ops[i].Response, steps[k].Response, ops[i].Request.Steps)
+	}
+	if _, ok := matchSends(ops, candidates, succeeded, func(k, i int) bool { return !succeeded[i] || diff(k, i) == "" }); ok {
+		return nil
+	}
+	var lsns []logentry.LSN
+	var diffs []string
+	for k, s := range steps {
+		lsns = append(lsns, s.Commit)
+		for _, i := range s.Sends {
+			if !succeeded[i] {
+				continue
+			}
+			if d := diff(k, i); d != "" {
+				diffs = append(diffs, fmt.Sprintf("operation %d on the commit at LSN %d %s", ops[i].ID, s.Commit, d))
+			}
+		}
+	}
+	req := ops[steps[0].Op].Request
+	return []Violation{serialViolation("the sends of the key %q of the tenant %q, committed at the LSNs %v, give the results of the serial run in no match of the sends to the commits: %s", req.Key, req.Tenant, lsns, strings.Join(diffs, "; "))}
 }
 
 // describeSerialError returns the error of the step s in a form for a
@@ -309,7 +375,11 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 	var steps []SerialStep
 	for p, lsn := range commits {
 		steps = append(steps, reads[p]...)
-		steps = append(steps, SerialStep{Op: c.ops[c.commitOp[lsn]].ID, Commit: lsn})
+		s := SerialStep{Op: c.ops[c.commitOp[lsn]].ID, Commit: lsn}
+		for _, i := range c.sendsOf[lsn] {
+			s.Sends = append(s.Sends, c.ops[i].ID)
+		}
+		steps = append(steps, s)
 	}
 	return append(steps, reads[len(commits)]...), nil
 }

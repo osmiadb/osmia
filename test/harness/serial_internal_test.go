@@ -116,6 +116,90 @@ func TestCheckSerialReportsACommittedInteractiveTransactionWithAnotherResult(t *
 	serialReports(t, ops, commits, state, "the transaction of operation 11, committed at LSN", "gives the count 2 for statement 1, and 1 in the serial run")
 }
 
+// The operations of purgedKeyRequests, by their numbers in the history.
+const (
+	opPurgedKeySetup = iota
+	opPurgedKeyRow
+	opPurgedKeyFirst
+	opPurgedKeyPurge
+	opPurgedKeySecond
+)
+
+// purgedKeyRequests send a key of the tenant a, PURGE TENANT of a, and the
+// key again. The purge removes the row of the key and the record of the
+// key, so the second send runs again and updates no row.
+func purgedKeyRequests() []txOp {
+	key := txOp{method: MethodExecuteTx, tenant: "a", key: "key-p", steps: []Step{
+		{SQL: "UPDATE tn0 SET n = n + ?, w = ? WHERE k = ? RETURNING k, n", Params: []Value{Int64Value(1), StringValue("p"), Int64Value(1)}},
+		markerStepIn("a", 3),
+	}}
+	return []txOp{
+		opPurgedKeySetup: scriptRequests()[opSetup],
+		opPurgedKeyRow: {method: MethodExecuteTx, tenant: "a", steps: []Step{
+			{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES (?, ?, ?, ?)", Params: []Value{Int64Value(1), StringValue("r"), NullValue(), Int64Value(startAmount)}},
+			markerStepIn("a", 2),
+		}},
+		opPurgedKeyFirst:  key,
+		opPurgedKeyPurge:  {method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}, markerStepIn("a", 4)}},
+		opPurgedKeySecond: key,
+	}
+}
+
+// purgedKeyScript runs purgedKeyRequests on a server, one after the other,
+// and returns the history, the commits, and the content of the Table /
+// State layer that the server kept at its stop. In the history that it
+// returns, the two sends of the key and the purge overlap: the first send,
+// the purge, and the second send start, and then end in the same order. So
+// the history does not tell which send made which commit of the key.
+func purgedKeyScript(t *testing.T) ([]Op, []Commit, Model) {
+	t.Helper()
+	ops, commits, state := runScript(t, purgedKeyRequests(), []Outcome{OK, OK, OK, OK, OK})
+	overlap := []int{opPurgedKeyFirst, opPurgedKeyPurge, opPurgedKeySecond}
+	var at []int
+	for _, i := range overlap {
+		at = append(at, ops[i].Invoked, ops[i].Ended)
+	}
+	slices.Sort(at)
+	for k, i := range overlap {
+		ops[i].Invoked, ops[i].Ended = at[k], at[k+len(overlap)]
+	}
+	return ops, commits, state
+}
+
+// The second send of the key gives other results than the first, and the
+// history does not tell which send made which commit. The checks find the
+// match from the results, whichever send got which results.
+func TestCheckSerialMatchesTheSendsOfAKeyToItsCommits(t *testing.T) {
+	ops, commits, state := purgedKeyScript(t)
+	first, second := ops[opPurgedKeyFirst].Response, ops[opPurgedKeySecond].Response
+	if d := diffResponses(first, second, nil); d == "" {
+		t.Fatal("the two sends of the key got the same results, want other results")
+	}
+	vs, err := CheckTransactions(ops, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) > 0 {
+		t.Errorf("CheckTransactions reported %v on the script, want none", vs)
+	}
+	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
+		t.Errorf("the checks of the serial run reported %v on the script, want none", vs)
+	}
+	swapped := slices.Clone(ops)
+	swapped[opPurgedKeyFirst].Response, swapped[opPurgedKeySecond].Response = second, first
+	if vs := runSerialCheck(t, swapped, commits, state); len(vs) > 0 {
+		t.Errorf("the checks of the serial run reported %v when the sends of the key have the other results, want none", vs)
+	}
+}
+
+// Each send of the key that succeeded gets the results of its own commit:
+// two sends with the results of one commit are a violation of TX-3.
+func TestCheckSerialReportsSendsOfAKeyWithTheResultsOfOneCommit(t *testing.T) {
+	ops, commits, state := purgedKeyScript(t)
+	ops[opPurgedKeySecond].Response = ops[opPurgedKeyFirst].Response
+	serialReports(t, ops, commits, state, "the sends of the key \"key-p\" of the tenant \"a\"", "in no match of the sends to the commits", "operation 4 on the commit at LSN", "gives the count 1 for statement 0, and 0 in the serial run")
+}
+
 func TestCheckSerialStateReportsARowThatTheSerialRunDoesNotWrite(t *testing.T) {
 	ops, commits, state := serialScript(t)
 	state.Tables = maps.Clone(state.Tables)

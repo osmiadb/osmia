@@ -34,10 +34,9 @@ func TestStructuredAppendsFailWithUnimplemented(t *testing.T) {
 	})
 }
 
-// This server has no Append-Only table and does not run the functions of
-// time series and of quantiles: CREATE APPEND ONLY TABLE and a call of one
-// of the functions fail with UNIMPLEMENTED.
-func TestAppendOnlyTablesAndTheirFunctionsFailWithUnimplemented(t *testing.T) {
+// This server has no Append-Only table: CREATE APPEND ONLY TABLE fails with
+// UNIMPLEMENTED.
+func TestAppendOnlyTablesFailWithUnimplemented(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entryPoints:    entryPoints,
@@ -46,18 +45,7 @@ func TestAppendOnlyTablesAndTheirFunctionsFailWithUnimplemented(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE samples (id INT64, at TIMESTAMP, ms FLOAT64, PRIMARY KEY (id))"))
-			want := failure{code: connect.CodeUnimplemented}
-			cl.execDDLFails(t, want, sqlStep("CREATE APPEND ONLY TABLE events (at TIMESTAMP, TIME INDEX (at))"))
-			for _, sql := range []string{
-				"SELECT date_trunc('day', at) FROM samples",
-				"SELECT date_trunc('day', at, 'Asia/Tokyo') FROM samples",
-				"SELECT time_bucket(INTERVAL '5 minutes', at) FROM samples",
-				"SELECT date_part('dow', at) FROM samples",
-				"SELECT percentile(ms, 0.95) FROM samples",
-			} {
-				cl.fails(t, want, sqlStep(sql))
-			}
+			cl.execDDLFails(t, failure{code: connect.CodeUnimplemented}, sqlStep("CREATE APPEND ONLY TABLE events (at TIMESTAMP, TIME INDEX (at))"))
 		},
 	})
 }

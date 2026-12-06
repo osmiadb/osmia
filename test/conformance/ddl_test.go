@@ -252,7 +252,8 @@ func TestTheDefinitionOfATableIsChecked(t *testing.T) {
 // first. A name in quotes follows the same rule, and may be a reserved word.
 // A name that breaks the rule fails with INVALID_VALUE, and the server does
 // not read an uppercase letter as its lowercase letter. A constraint name
-// that begins with _ is kept for the names that the DB gives.
+// that begins with _ is kept for the names that the DB gives, and a column
+// name that begins with _ for the columns that the DB uses.
 func TestTheNamesOfObjectsFollowTheRule(t *testing.T) {
 	parallel(t)
 	long := strings.Repeat("n", 63)
@@ -265,11 +266,11 @@ func TestTheNamesOfObjectsFollowTheRule(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE "+long+" ("+long+" INT64, CONSTRAINT "+long+" PRIMARY KEY ("+long+"))"),
-				sqlStep(`CREATE TABLE _t9 (_c INT64, "order" STRING, x_1 BOOL, PRIMARY KEY (_c))`),
+				sqlStep(`CREATE TABLE _t9 (c_ INT64, "order" STRING, x_1 BOOL, PRIMARY KEY (c_))`),
 			)
 			cl.batch(t,
 				sqlStep("INSERT INTO "+long+" ("+long+") VALUES (1)"),
-				sqlStep(`INSERT INTO "_t9" ("_c", "order", x_1) VALUES (1, 'a', TRUE)`),
+				sqlStep(`INSERT INTO "_t9" ("c_", "order", x_1) VALUES (1, 'a', TRUE)`),
 			)
 			cl.checkBoth(t, "SELECT "+long+" FROM "+long, nil, []*osmiav1.Column{{Name: long, Type: "INT64"}}, []*osmiav1.Row{values(int64Value(1))}, false)
 			cl.checkBoth(t, `SELECT "order" FROM _t9`, nil, []*osmiav1.Column{{Name: "order", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("a"))}, false)
@@ -291,6 +292,8 @@ func TestTheNamesOfObjectsFollowTheRule(t *testing.T) {
 				`CREATE TABLE "Order" (a INT64, PRIMARY KEY (a))`,
 				"CREATE TABLE bad (a INT64, CONSTRAINT _bad PRIMARY KEY (a))",
 				"CREATE TABLE bad (a INT64, CONSTRAINT _pkey PRIMARY KEY (a))",
+				"CREATE TABLE bad (_a INT64, PRIMARY KEY (_a))",
+				`CREATE TABLE bad (a INT64, "_seq" INT64, PRIMARY KEY (a))`,
 			} {
 				cl.execDDLFails(t, invalid, sqlStep(sql))
 			}

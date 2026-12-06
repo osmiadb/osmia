@@ -18,8 +18,9 @@ import (
 // not name with CONSTRAINT.
 const defaultPrimaryKeyName = "_pkey"
 
-// reservedPrefix begins the names of the constraints that the DB gives. A
-// name that the statement gives does not begin with it.
+// reservedPrefix begins the names of the constraints that the DB gives and
+// of the columns that the DB keeps for its own use. A name of a column or of
+// a constraint that the statement gives does not begin with it.
 const reservedPrefix = "_"
 
 // bindCreateTable binds CREATE TABLE [IF NOT EXISTS] <table> (<column>
@@ -93,7 +94,7 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 	}
 	t := catalog.NewTable(0)
 	for _, c := range s.Columns {
-		if err := types.CheckName("column", c.Name.Name); err != nil {
+		if err := checkColumnName(c.Name.Name); err != nil {
 			return nil, err
 		}
 		typ, err := bindType(c.Type, b.linkTarget(s, full))
@@ -200,6 +201,21 @@ func checkEntrySets(t *catalog.Table, full string) error {
 	if n := len(t.Indexes) + len(t.Uniques) + len(t.RefKeys); n > maxEntrySets {
 		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d indexes and unique constraints, more than the limit of %d of a table", full, n, maxEntrySets))
+	}
+	return nil
+}
+
+// checkColumnName returns INVALID_VALUE when name, the name that a statement
+// gives to a new column, breaks the rule of the names of objects or begins
+// with reservedPrefix, which the DB keeps for the columns of its own use.
+// Each statement that names a new column checks the name here.
+func checkColumnName(name string) error {
+	if err := types.CheckName("column", name); err != nil {
+		return err
+	}
+	if strings.HasPrefix(name, reservedPrefix) {
+		//msgcheck:allow the name of a column is allowed in an error
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the column %s begins with %q, which the DB keeps for the columns of its own use", name, reservedPrefix))
 	}
 	return nil
 }

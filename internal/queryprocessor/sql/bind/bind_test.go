@@ -326,3 +326,22 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 		}
 	}
 }
+
+// A column name that begins with _ fails with INVALID_VALUE, in quotes too.
+// A table and a field of a Struct may still have a name that begins with _.
+func TestOnlyTheNamesOfColumnsReserveTheUnderscorePrefix(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for sql, want := range map[string]reasons.Error{
+		"CREATE TABLE u (_seq INT64, PRIMARY KEY (_seq))":                 reasons.InvalidValue,
+		`CREATE TABLE u (id INT64, "_x" STRING, PRIMARY KEY (id))`:        reasons.InvalidValue,
+		"CREATE TABLE u (id INT64, _ STRING, PRIMARY KEY (id))":           reasons.InvalidValue,
+		"CREATE TABLE _u (id INT64, x_ STRING, PRIMARY KEY (id))":         {},
+		"CREATE TABLE u (id INT64, s Struct(_f INT64), PRIMARY KEY (id))": {},
+	} {
+		_, err := bindIn(t, sql, c, c)
+		if got := reasonOf(err); got != want {
+			t.Errorf("bind %q: %v, want the reason %v", sql, err, want)
+		}
+	}
+}

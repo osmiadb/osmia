@@ -220,15 +220,20 @@ func (n *Node) startTransitions() {
 	}()
 }
 
-// AdvanceTransitions runs a pass of the transitions of the Streams over
-// time at once, after the clock moved to now: it deletes the events whose
-// max_age passed, and retires the positions that TRUNCATE STREAM and PURGE
-// TENANT left. It returns after the entries of the pass committed.
+// AdvanceTransitions runs the changes of the state over time at once, after
+// the clock moved to now: a pass of the transitions of the Streams, which
+// deletes the events whose max_age passed and retires the positions that
+// TRUNCATE STREAM and PURGE TENANT left, and then a round of the TTL expiry
+// of the Append-Only tables. It returns after the entries of both were
+// applied.
 func (n *Node) AdvanceTransitions(ctx context.Context, now time.Time) error {
 	if n.leader == nil {
 		return nil
 	}
 	err := n.transitions(ctx)
+	if err == nil {
+		err = n.expireRound(ctx)
+	}
 	if _, ok := errors.AsType[*dberr.Error](err); err != nil && !ok && ctx.Err() == nil {
 		return n.o.Stop(context.WithoutCancel(ctx), err)
 	}

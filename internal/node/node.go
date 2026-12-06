@@ -206,13 +206,15 @@ type Node struct {
 	// Pool of the Columnar Stores of the shards, colWake wakes the loop of
 	// the background steps of the Columnar Stores, and colDone is closed
 	// when that loop returns. stopExpiry stops the loop of the TTL expiry,
-	// and expiryDone is closed when it returns.
+	// expiryDone is closed when it returns, and expiryMu makes the rounds of
+	// the TTL expiry run one at a time.
 	runCtx     context.Context
 	colPool    *columnar.Pool
 	colWake    chan struct{}
 	colDone    chan struct{}
 	stopExpiry context.CancelFunc
 	expiryDone chan struct{}
+	expiryMu   sync.Mutex
 
 	checkpointMu sync.Mutex
 	dueMu        sync.Mutex

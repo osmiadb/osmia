@@ -149,6 +149,39 @@ type Table struct {
 	// Checks are the CHECK constraints of the table when the statement
 	// writes its rows, and nil otherwise.
 	Checks []Check
+	// Reads holds the columns of the table that the statement reads, once
+	// the binder has bound the whole statement. It is nil for a table whose
+	// columns the binder does not count, which a statement reads whole.
+	Reads *ColumnSet
+}
+
+// ColumnSet is a set of the positions of the columns of a table.
+type ColumnSet struct{ in []bool }
+
+// newColumnSet returns the empty set of the columns of a table of n
+// columns.
+func newColumnSet(n int) *ColumnSet { return &ColumnSet{in: make([]bool, n)} }
+
+// add adds the position pos to s, when s is not nil.
+func (s *ColumnSet) add(pos int) {
+	if s != nil {
+		s.in[pos] = true
+	}
+}
+
+// Positions returns the positions of s, in increasing order, or nil for a
+// nil s: every column.
+func (s *ColumnSet) Positions() []int {
+	if s == nil {
+		return nil
+	}
+	out := []int{}
+	for pos, in := range s.in {
+		if in {
+			out = append(out, pos)
+		}
+	}
+	return out
 }
 
 // Column is a column of the rows of a result.
@@ -346,9 +379,6 @@ func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
 	if err := b.checkTableAccess(t, full); err != nil {
 		return Table{}, err
 	}
-	if b.paginated && t.AppendOnly {
-		return Table{}, notBuilt("this server does not paginate the rows of an Append-Only table")
-	}
 	if b.paginated && t.HasTenant() && b.tenant == (tenant.ID{}) {
 		//msgcheck:allow full is the qualified name of the table
 		return Table{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a paginated SELECT cannot read the TENANT KEY table %s across tenants; specify a tenant ID on the request", full))
@@ -362,6 +392,7 @@ func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
 		Schema: schema,
 		Object: name.Name.Name,
 		As:     name.Name.Name,
+		Reads:  newColumnSet(len(t.Columns)),
 	}, nil
 }
 

@@ -19,6 +19,8 @@ import (
 type foldStep struct {
 	y     *Expr
 	apply func(v, w types.Value, env *Env) (types.Value, error)
+	// queries is true for a step that reads a row through Env.Queries.
+	queries bool
 }
 
 // compileFold checks the Fold e: a chain of postfix operators, or of
@@ -42,7 +44,7 @@ func folded(typ types.Type, first *Expr, steps []foldStep) *Expr {
 			operands = append(operands, s.y)
 		}
 	}
-	return newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
+	x := newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		v, err := first.eval(row, env)
 		if err != nil {
 			return types.Value{}, err
@@ -60,4 +62,8 @@ func folded(typ types.Type, first *Expr, steps []foldStep) *Expr {
 		}
 		return v, nil
 	}, operands...)
+	for _, s := range steps {
+		x.Queries = x.Queries || s.queries
+	}
+	return x
 }

@@ -7,10 +7,13 @@ import (
 	"slices"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -70,10 +73,10 @@ func requestIn(t *testing.T, s string) *account.Request {
 func scanned(t *testing.T, tx *Tx, def *catalog.Table, o ColumnarScan) []string {
 	t.Helper()
 	var out []string
-	err := tx.ScanColumnar(def, o, func(r ColumnarRow) error {
+	err := tx.ScanColumnar(def, o, EachColumnarRow(func(r ColumnarRow) error {
 		out = append(out, r.Tenant+"/"+string(r.Value))
 		return nil
-	})
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +115,7 @@ func TestAppendsAreReadByLaterStatementsAndGroupedByDay(t *testing.T) {
 	if got, want := scanned(t, tx, def, ColumnarScan{Tenant: t1, TimeMin: 6, TimeMax: day}), []string{"t1/a", "t1/c"}; !slices.Equal(got, want) {
 		t.Errorf("the rows of t1 from 6 up to a day = %q, want %q", got, want)
 	}
-	if got, want := scanned(t, tx, def, every(tenant.ID{})), []string{"t1/old", "t2/other", "t1/a", "t1/c", "t1/b", "t2/d"}; !slices.Equal(got, want) {
+	if got, want := scanned(t, tx, def, every(tenant.ID{})), []string{"t1/old", "t2/other", "t1/a", "t1/c", "t2/d", "t1/b"}; !slices.Equal(got, want) {
 		t.Errorf("the rows of every tenant = %q, want %q", got, want)
 	}
 	if tx.WroteNothing() {
@@ -373,4 +376,106 @@ func TestAnAppendOverTheWriteLimitFails(t *testing.T) {
 	err := tx.Append(def, []Appended{{Time: 2, Value: big}})
 	wantReason(t, "an append over the limit of the writes", err, reasons.TxTooLarge)
 	wantReason(t, "a read after the failure", tx.Failed(), reasons.TxTooLarge)
+}
+
+// scannedRows returns the rows that tx reads of def in the range of o, and
+// the number of the batches that they came in.
+func scannedRows(t *testing.T, tx *Tx, def *catalog.Table, o ColumnarScan) ([]ColumnarRow, int) {
+	t.Helper()
+	var out []ColumnarRow
+	batches := 0
+	err := tx.ScanColumnar(def, o, func(b ColumnarBatch) error {
+		batches++
+		return EachColumnarRow(func(r ColumnarRow) error {
+			out = append(out, r)
+			return nil
+		})(b)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out, batches
+}
+
+// The rows that a transaction appended merge with the rows of the snapshot
+// in the order of the time index values: after the rows of the snapshot
+// with the same time, in the order of their appends, and before them in a
+// scan in reverse. Their sequence numbers follow the highest of the table
+// and the tenant at the snapshot, in the order of the appends to the table
+// and the tenant, so that a page token can point between them. Select of
+// the scan chooses among them as among the rows of the snapshot.
+func TestOwnAppendsMergeWithTheSnapshotByTime(t *testing.T) {
+	def := appendOnly(t, 7, true)
+	t1, t2 := tenantOfName(t, "t1"), tenantOfName(t, "t2")
+	seqKey, err := keyspace.ColumnarSeqKey(7, keyspace.ForTenant("t1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	highest, err := proto.Marshal(&internalv1.ColumnarSeqCounter{HighestSeq: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSnapshot(3, string(seqKey), string(highest))
+	s.rows = map[uint64][]ColumnarRow{7: {{Tenant: "t1", Time: 5, Value: []byte("s5")}, {Tenant: "t1", Time: 10, Value: []byte("s10")}, {Tenant: "t1", Time: 20, Value: []byte("s20")}}}
+	tx := New(s, &counter{}, requestIn(t, "t1"))
+	for _, r := range []Appended{{Tenant: t1, Time: 10, Value: []byte("a")}, {Tenant: t1, Time: 1, Value: []byte("b")}, {Tenant: t2, Time: 10, Value: []byte("other")}, {Tenant: t1, Time: 20, Value: []byte("c")}, {Tenant: t1, Time: 10, Value: []byte("d")}} {
+		if err := tx.Append(def, []Appended{r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type row struct {
+		value string
+		seq   uint64
+	}
+	rowsOf := func(rs []ColumnarRow) []row {
+		var out []row
+		for _, r := range rs {
+			out = append(out, row{string(r.Value), r.Seq})
+		}
+		return out
+	}
+	forward := []row{{"b", 5}, {"s5", 1}, {"s10", 2}, {"a", 4}, {"d", 7}, {"s20", 3}, {"c", 6}}
+	got, batches := scannedRows(t, tx, def, every(t1))
+	if !slices.Equal(rowsOf(got), forward) || batches != 2 {
+		t.Errorf("the rows of t1 = %v in %d batches, want %v in 2: the batch of the snapshot, and the rows after it", rowsOf(got), batches, forward)
+	}
+	o := every(t1)
+	o.Reverse = true
+	got, _ = scannedRows(t, tx, def, o)
+	reverse := slices.Clone(forward)
+	slices.Reverse(reverse)
+	if !slices.Equal(rowsOf(got), reverse) {
+		t.Errorf("the rows of t1 in reverse = %v, want %v", rowsOf(got), reverse)
+	}
+	o = every(t1)
+	o.Select = func(b ColumnarBatch) ([]int, error) {
+		var keep []int
+		for i, v := range b.Values {
+			if len(v) == 1 {
+				keep = append(keep, i)
+			}
+		}
+		return keep, nil
+	}
+	got, _ = scannedRows(t, tx, def, o)
+	if want := []row{{"b", 5}, {"a", 4}, {"d", 7}, {"c", 6}}; !slices.Equal(rowsOf(got), want) {
+		t.Errorf("the rows of t1 that Select keeps = %v, want %v", rowsOf(got), want)
+	}
+	for _, reverse := range []bool{false, true} {
+		o = every(t1)
+		o.Reverse, o.After, o.AfterTime, o.AfterSeq = reverse, true, 10, 2
+		got, _ = scannedRows(t, tx, def, o)
+		want := []row{{"a", 4}, {"d", 7}, {"s20", 3}, {"c", 6}}
+		if reverse {
+			want = []row{{"s5", 1}, {"b", 5}}
+		}
+		if !slices.Equal(rowsOf(got), want) {
+			t.Errorf("the rows of t1 after the time 10 and the sequence number 2, reverse=%v = %v, want %v", reverse, rowsOf(got), want)
+		}
+	}
+	o = every(t1)
+	o.Select = func(ColumnarBatch) ([]int, error) { return []int{1, 0}, nil }
+	if err := tx.ScanColumnar(def, o, func(ColumnarBatch) error { return nil }); err == nil {
+		t.Error("a Select that gives the indexes out of order does not fail the scan")
+	}
 }

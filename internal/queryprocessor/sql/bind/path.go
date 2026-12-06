@@ -158,7 +158,7 @@ func (b *binder) follow(t types.Type, from *origin, s syntax.Step, depth int, sc
 	// A link of the row names a row of the tenant of the row, which is the
 	// tenant of the value of the REF.
 	tagged := next != nil && p.Target.EveryTenant()
-	return foldStep{apply: func(v, _ types.Value, env *Env) (types.Value, error) {
+	return foldStep{queries: true, apply: func(v, _ types.Value, env *Env) (types.Value, error) {
 		if v.IsNull() {
 			return types.NullOf(typ), nil
 		}

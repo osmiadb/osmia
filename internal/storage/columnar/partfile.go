@@ -320,13 +320,19 @@ func (s *Store) openFile(p *PartInfo) (vfs.File, error) {
 // rowsOf returns the rows of the row group data d, with the payloads of the
 // columns want of the header h in their values.
 func rowsOf(h *header, d *rowGroupData, want func(j int) bool) []Row {
-	rows := make([]Row, d.n)
-	for i := range rows {
-		r := &rows[i]
-		if h.hasTenant {
-			r.Tenant = string(d.tenants[i])
-		}
-		r.Seq, r.LSN, r.Time = d.seqs[i], d.lsns[i], d.times[i]
+	idx := make([]int, d.n)
+	for i := range idx {
+		idx[i] = i
+	}
+	return rowsAt(h, d, idx, want)
+}
+
+// rowsAt returns the rows at the indexes idx of the row group data d, as
+// rowsOf does.
+func rowsAt(h *header, d *rowGroupData, idx []int, want func(j int) bool) []Row {
+	rows := make([]Row, len(idx))
+	for k, i := range idx {
+		r := keyOf(h, d, i)
 		var v []byte
 		for j, c := range h.cols {
 			if !want(j) {
@@ -337,8 +343,19 @@ func rowsOf(h *header, d *rowGroupData, want func(j int) bool) []Row {
 			}
 		}
 		r.Value = v
+		rows[k] = r
 	}
 	return rows
+}
+
+// keyOf returns the row at the index i of the row group data d of a file
+// with the header h, with its keys and no value.
+func keyOf(h *header, d *rowGroupData, i int) Row {
+	r := Row{Seq: d.seqs[i], LSN: d.lsns[i], Time: d.times[i]}
+	if h.hasTenant {
+		r.Tenant = string(d.tenants[i])
+	}
+	return r
 }
 
 // DecodePartFile decodes all the rows of the part file b, and checks that

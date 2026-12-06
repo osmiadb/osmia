@@ -64,7 +64,7 @@ func TestAnAppendedRowDecodesToTheValuesThatWereEncoded(t *testing.T) {
 		kinds = append(kinds, typestest.Type(r, 2))
 	}
 	tbl := factsTable(t, tenantID(t, "t1"), kinds...)
-	d := newAppendDecoder(tbl.Def)
+	d := newColDecoder(tbl.Def, nil)
 	for range 500 {
 		row := make([]types.Value, len(tbl.Def.Columns))
 		row[0] = types.StringValue("t1")
@@ -80,10 +80,11 @@ func TestAnAppendedRowDecodesToTheValuesThatWereEncoded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EncodeAppend: %v", err)
 		}
-		got, err := d.decode(a.row.Value)
+		cb, err := d.decode(txn.ColumnarBatch{Tenants: []string{"t1"}, Times: []int64{a.row.Time}, Seqs: []uint64{1}, Values: [][]byte{a.row.Value}})
 		if err != nil {
 			t.Fatalf("decode: %v", err)
 		}
+		got := cb.Row(0, len(row))
 		for i := range row {
 			if same := types.Equal(got[i], row[i]) || got[i].IsNull() && row[i].IsNull(); !same {
 				t.Fatalf("the column %d decodes to %v, want %v", i, got[i], row[i])
@@ -242,5 +243,62 @@ func TestFilterIndexNamesAreInByteOrder(t *testing.T) {
 	tbl := factsTable(t, tenant.ID{}, types.Of(types.Int64), types.Of(types.String), types.Of(types.Int64))
 	if got, want := FilterIndexNames(tbl.Def, []int{4, 2, 3, 2}), []string{"ca", "cb", "cc"}; !slices.Equal(got, want) {
 		t.Errorf("FilterIndexNames = %v, want %v", got, want)
+	}
+}
+
+// ScanTimeBatches decodes the columns of its scan alone: a row holds NULL in
+// the others, and its bytes count the fields of the columns that it holds,
+// without their IDs. Select gets the columns of Filter, and the rows that it
+// keeps are the rows of the batches, in their order, with the sequence
+// numbers of the snapshot. The scan reads in reverse when it asks for it.
+func TestScanTimeBatchesDecodesTheColumnsOfTheScan(t *testing.T) {
+	tbl := factsTable(t, tenantID(t, "t1"), types.Of(types.Int64), types.Of(types.String))
+	snap := &accessTestSnap{values: map[string][]byte{}, rows: map[uint64][]txn.ColumnarRow{}}
+	for i := range int64(10) {
+		ts, _ := timeval.TimestampFromMicros(i)
+		a := mustEncode(t, tbl, []types.Value{types.StringValue("t1"), types.TimestampValue(ts), types.Int64Value(i), types.StringValue(strings.Repeat("s", int(i)))})
+		snap.rows[40] = append(snap.rows[40], txn.ColumnarRow{Tenant: "t1", Time: i, Value: a.row.Value})
+	}
+	tx := txn.New(snap, &accessTestLeader{counters: map[string]uint64{}}, account.NewRequest(t.Context(), tenantID(t, "t1"), account.User))
+	var filtered [][]bool
+	s := TimeScan{Lo: math.MinInt64, Hi: math.MaxInt64, Reverse: true, Columns: []int{3}, Filter: []int{2}, Select: func(b *ColBatch) error {
+		var decoded []bool
+		for _, v := range b.Cols {
+			decoded = append(decoded, v != nil)
+		}
+		filtered = append(filtered, decoded)
+		kept := b.Sel[:0]
+		for _, i := range b.Sel {
+			if b.Cols[2].Ints[i]%3 == 0 {
+				kept = append(kept, i)
+			}
+		}
+		b.Sel = kept
+		return nil
+	}}
+	var ns []int64
+	var seqs []uint64
+	err := ScanTimeBatches(tx, tbl, s, func(b *ColBatch) (bool, error) {
+		for _, i := range b.Sel {
+			row := b.Row(int(i), len(tbl.Def.Columns))
+			if !row[0].IsNull() || !row[1].IsNull() || row[2].IsNull() {
+				t.Fatalf("the row %v holds other columns than those of the scan and of Select", row)
+			}
+			n := row[2].AsInt64()
+			if want := 1 + varintLen(n) + 1 + int(n); b.Bytes[i] != want {
+				t.Errorf("the row %d has %d bytes, want %d: the headers and the payloads of its two columns", n, b.Bytes[i], want)
+			}
+			ns, seqs = append(ns, n), append(seqs, b.Seqs[i])
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ns, []int64{9, 6, 3, 0}) || !slices.Equal(seqs, []uint64{10, 7, 4, 1}) {
+		t.Errorf("the scan gave the rows %v with the sequence numbers %v, want [9 6 3 0] and [10 7 4 1]", ns, seqs)
+	}
+	if len(filtered) == 0 || !slices.Equal(filtered[0], []bool{false, false, true, false}) {
+		t.Errorf("Select got the columns %v, want the column of Filter alone", filtered)
 	}
 }

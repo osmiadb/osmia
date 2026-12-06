@@ -340,7 +340,7 @@ func (c *call) expr(f valueFunc) (*Expr, error) {
 			typ, _ = types.NullableOf(typ.NonNull())
 		}
 	}
-	return newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
+	x := newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		var vs argValues
 		null := false
 		for i, x := range args {
@@ -354,7 +354,18 @@ func (c *call) expr(f valueFunc) (*Expr, error) {
 			return types.Null(), nil
 		}
 		return f(vs, env)
-	}, args...), nil
+	}, args...)
+	x.call = &callApply{args: args, apply: func(in []types.Value, env *Env) (types.Value, error) {
+		var vs argValues
+		for i, v := range in {
+			if v.IsNull() && !lenient[i] {
+				return types.Null(), nil
+			}
+			vs[i] = v
+		}
+		return f(vs, env)
+	}}
+	return x, nil
 }
 
 // formed returns the expression of the call c, as expr does, with the form

@@ -20,6 +20,7 @@ import (
 // KVReader reads the keys of the KV Store, as kv.Reader does.
 type KVReader interface {
 	Scan(lower, upper []byte, fn func(key, value []byte) error) error
+	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error
 }
 
 // KVWriter takes the writes of the keys of the KV Store that the Columnar

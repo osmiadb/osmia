@@ -191,11 +191,16 @@ type Row struct {
 	cursor     []types.Value
 	key, value []byte
 	rowID      uint64
+	seq        uint64
 }
 
 // RowID returns the internal row ID of r, or 0 when r belongs to a table
 // without single-column bitmap indexes.
 func (r Row) RowID() uint64 { return r.rowID }
+
+// Seq returns the sequence number of r, a row of an Append-Only table, or 0
+// for a row of another table.
+func (r Row) Seq() uint64 { return r.seq }
 
 // CursorValues returns a copy of r.Values with scanned index key columns
 // substituted when an index entry disagrees with the table row, or nil when

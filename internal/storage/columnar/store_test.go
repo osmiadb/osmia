@@ -601,17 +601,24 @@ func TestAScanSkipsRowGroupsByTheirZoneMapsAndFilters(t *testing.T) {
 		{Column: 6, Payloads: [][]byte{u}},
 		{Column: 2, Payloads: [][]byte{appendVarint(9)}},
 	} {
-		src := &partSource{sn: sn, p: e.s.head.parts[dayKey{2, 20000}][0], o: &ScanOptions{Equal: []EqualFilter{eq}}}
+		src := newPartSource(sn, e.s.head.parts[dayKey{2, 20000}][0], &ScanOptions{Equal: []EqualFilter{eq}}, nil, nil, nil, nil)
 		read := 0
 		for {
+			_, ready, ok := src.head()
+			if !ok {
+				break
+			}
+			if ready {
+				src.rows = nil
+				continue
+			}
+			opened := src.m != nil
 			if err := src.fill(); err != nil {
 				t.Fatal(err)
 			}
-			if src.done {
-				break
+			if opened {
+				read++
 			}
-			read++
-			src.rows = nil
 		}
 		src.close()
 		if read != 1 {

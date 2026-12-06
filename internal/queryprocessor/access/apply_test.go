@@ -27,7 +27,7 @@ func (w *writeCounter) Wrote([]byte) bool              { return false }
 func (w *writeCounter) CatalogBytes() (int64, error)   { return 0, nil }
 
 func (w *writeCounter) Append(*catalog.Table, []txn.Appended) error { return nil }
-func (w *writeCounter) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarRow) error) error {
+func (w *writeCounter) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarBatch) error) error {
 	return nil
 }
 func (w *writeCounter) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }

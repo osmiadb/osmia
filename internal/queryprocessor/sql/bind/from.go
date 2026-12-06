@@ -29,7 +29,7 @@ func (*Table) source() {}
 // tableRelation returns the relation of the table t. alias is the name that
 // AS gives, or nil.
 func tableRelation(t Table, alias *syntax.Ident) *relation {
-	r := &relation{name: t.Object, columns: make([]Column, len(t.Def.Columns)), link: t.Name}
+	r := &relation{name: t.Object, columns: make([]Column, len(t.Def.Columns)), link: t.Name, reads: t.Reads}
 	for i, c := range t.Def.Columns {
 		r.columns[i] = Column{Name: c.Name, Type: c.Type}
 	}

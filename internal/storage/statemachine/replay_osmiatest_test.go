@@ -15,9 +15,9 @@ import (
 // TestAStartReplaysTheMemPartsBeforeItGivesAView applies appends whose rows
 // stay in the MemParts, flushes the Table / State layer alone, and crashes.
 // The Machine on the disk of the crash starts at the columnar flushed LSN,
-// before the LSN of its Table / State layer. It gives no View, and a wait
-// for an LSN up to that of the layer does not end, until it applied the
-// entries up to it to the Columnar Store. Then it has the digest of the
+// before the LSN of its Table / State layer. It gives no View, and does not
+// publish the LSN of the layer, until it applied the entries up to it to the
+// Columnar Store. Then it has the digest of the
 // replay of the entries.
 func TestAStartReplaysTheMemPartsBeforeItGivesAView(t *testing.T) {
 	var entries [][]byte
@@ -61,20 +61,19 @@ func TestAStartReplaysTheMemPartsBeforeItGivesAView(t *testing.T) {
 		if _, err := m.Views().View(); err == nil {
 			t.Fatalf("at LSN %d, before the replay ended, Views gives a View", m.AppliedLSN())
 		}
-		select {
-		case <-wait:
-			t.Fatalf("at LSN %d, the wait for LSN 5 ended", m.AppliedLSN())
-		default:
+		// Wait closes its channel when Views publishes LSN 5, so it is open
+		// while Applied is before it.
+		if got, err := m.Views().Applied(); err != nil || got >= 5 {
+			t.Fatalf("at LSN %d, Views published LSN %d, %v, before the replay ended", m.AppliedLSN(), got, err)
 		}
 		if err := m.Apply(logentry.LSN(i+1), entries[i]); err != nil {
 			t.Fatalf("replay the entry at LSN %d: %v", i+1, err)
 		}
 	}
-	select {
-	case <-wait:
-	default:
-		t.Fatalf("after the replay, the wait for LSN 5 did not end")
+	if got, err := m.Views().Applied(); err != nil || got != 5 {
+		t.Fatalf("after the replay, Views published LSN %d, %v, want 5", got, err)
 	}
+	<-wait
 	v := view(t, m)
 	if got := rowsAt(t, v, 7); len(got) != 5 {
 		t.Errorf("after the replay, a View reads %q, want 5 rows", got)

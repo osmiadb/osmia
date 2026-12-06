@@ -646,7 +646,6 @@ func TestASnapshotAroundTheWriteOfAnEntryReadsOneState(t *testing.T) {
 		md.apply(t, e.lsn, muts...)
 		after := md.sorted(1)
 		txn := e.s.Begin(e.lsn, e.at, false)
-		var apps []*Append
 		for i, m := range muts {
 			switch m := m.(type) {
 			case logentry.ColumnarAppend:
@@ -654,7 +653,6 @@ func TestASnapshotAroundTheWriteOfAnEntryReadsOneState(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				apps = append(apps, a)
 				txn.Append(a)
 			case logentry.ColumnarDelete:
 				txn.Delete(m)

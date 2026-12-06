@@ -575,12 +575,10 @@ func TestTheTTLOfAnAppendOnlyTableRemovesTheDaysThatPassedIt(t *testing.T) {
 			nColumns := []*osmiav1.Column{{Name: "n", Type: "INT64"}}
 			s = s.restart(t)
 			cl = newClient(t, s, c.entryPoint)
+			// The removal comes after the start at a time that differs from
+			// run to run, so the reads that wait for it are not recorded.
 			for range 1000 {
-				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT n FROM metrics"})
-				if got.code != 0 {
-					t.Fatalf("Query = %v, want its rows", got)
-				}
-				if len(res.GetRows()) == 1 {
+				if len(cl.queryRows(t, "SELECT n FROM metrics")) == 1 {
 					break
 				}
 				pause(t, 10*time.Millisecond)

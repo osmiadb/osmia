@@ -542,12 +542,9 @@ func (s *snapshot) Close() error {
 // returns a view of the state with its entry in the registry. alone is true
 // for the snapshot of a run alone. The caller closes the snapshot.
 func (r *reader) snapshot(ctx context.Context, lsn logentry.LSN, alone bool) (*snapshot, error) {
-	if err := r.waitApplied(ctx, lsn); err != nil {
-		return nil, err
-	}
-	view, err := r.storage.View()
+	view, err := r.view(ctx, lsn)
 	if err != nil {
-		return nil, stateStopped()
+		return nil, err
 	}
 	if !alone {
 		view = r.staleView(view)
@@ -559,6 +556,21 @@ func (r *reader) snapshot(ctx context.Context, lsn logentry.LSN, alone bool) (*s
 		catalog:   r.catalogs.Take(view.CatalogVersion()),
 		catalogs:  r.catalogs,
 	}, nil
+}
+
+// view waits until the State Machine applied the entries up to lsn, and
+// returns a view of the state. The view is not a snapshot of a transaction
+// or a query: it has no entry in the registry of the live snapshots, and no
+// limit. The caller closes it.
+func (r *reader) view(ctx context.Context, lsn logentry.LSN) (View, error) {
+	if err := r.waitApplied(ctx, lsn); err != nil {
+		return nil, err
+	}
+	view, err := r.storage.View()
+	if err != nil {
+		return nil, stateStopped()
+	}
+	return view, nil
 }
 
 // waitApplied waits until the State Machine applied the entries up to lsn.

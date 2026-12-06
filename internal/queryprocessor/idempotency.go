@@ -413,9 +413,10 @@ func (p *Processor) removeExpired(ctx context.Context) error {
 // snapshot of the last committed state. It adds each record to the count n
 // and to its size bytes, and returns the keys of the records that are not
 // valid at the leader time now, and the key to read from next, or nil after
-// the last record.
+// the last record. The read is not a transaction, so its view is not a live
+// snapshot.
 func (p *Processor) readRecords(ctx context.Context, lower, upper []byte, now time.Time, n, bytes *int64) (expired [][]byte, next []byte, err error) {
-	s, err := p.snapshot(ctx, p.journal.CommittedLSN(), false)
+	s, err := p.view(ctx, p.journal.CommittedLSN())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -472,11 +473,11 @@ func (p *Processor) removeRecords(ctx context.Context, keys [][]byte, now time.T
 			held = append(held, key)
 		}
 	}
-	s, err := p.snapshot(ctx, p.journal.CommittedLSN(), false)
+	s, err := p.view(ctx, p.journal.CommittedLSN())
 	if err != nil {
 		return err
 	}
-	req := commitrequest.Request{Snapshot: s.LSN(), Catalog: s.Catalog().Version()}
+	req := commitrequest.Request{Snapshot: s.LSN(), Catalog: s.CatalogVersion()}
 	var bytes int64
 	for _, key := range held {
 		value, found, err := s.Get(key)
@@ -520,9 +521,9 @@ func (p *Processor) removeRecords(ctx context.Context, keys [][]byte, now time.T
 	}
 }
 
-// abortRead closes the snapshot s, after a read of s that failed with err,
-// and returns err.
-func abortRead(s *snapshot, err error) error {
+// abortRead closes the view s, after a read of s that failed with err, and
+// returns err.
+func abortRead(s View, err error) error {
 	if cerr := s.Close(); cerr != nil {
 		return errors.Join(err, cerr)
 	}

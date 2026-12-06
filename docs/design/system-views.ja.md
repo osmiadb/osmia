@@ -218,6 +218,64 @@ GROUP BY fingerprint, statement, reason;
 * リーダーのプロセスが突然止まった場合は、保存していない最大 1 分ぶんが失われる。
 * `DISK_FULL` で書き込みを断っている間は、保存しない（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。その間に終わった区切りは残らない。進行中の区切りは、ビューで見える。
 
+## ノードの指標の履歴
+
+### `system.node_metrics`
+
+クラスタの各ノードの資源と稼働量の推移を、固定幅の時間の区切りごとに返す。外部の時系列データベースを置かない環境で、運用者と [`osmia ui`](cli.ja.md#osmia-ui) が過去の推移を調べるためのビューである。
+
+このビューは、`admin` と `monitor` ロールだけが閲覧できる（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
+
+* 高可用性構成では、入口ノードがクラスタ内の全ノードへ並列に問い合わせて集約して返す。応答しないノードの行は含めず、応答したノードの行だけを返す（どのノードが応答していないかは [`system.cluster`](#systemcluster) の `healthy` で分かる）。
+* 列は次のとおりである（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+  * `node_id`（`STRING`）：ノードの ID（[`system.cluster`](#systemcluster) の `node_id` と同じ値）。
+  * `resolution`（`STRING`）：区切りの幅。`'1m'`（1 分）または `'10m'`（10 分）。
+  * `period_start`（`TIMESTAMP`）：区切りの開始時刻。
+  * `cpu_seconds`（`Nullable(FLOAT64)`）：区切りの中でプロセスが使った CPU 時間（秒）。Linux で返し、他の OS では `NULL`（[監視指標](operations.ja.md#監視指標)）。
+  * `resident_memory_bytes`（`Nullable(UINT64)`）：区切りの中のプロセスの常駐メモリの最大値（バイト）。Linux で返し、他の OS では `NULL`。
+  * `memory_limit_bytes`（`Nullable(UINT64)`）：Go のランタイムのメモリの上限（バイト）。上限がない場合は `NULL`（[メモリの上限](operations.ja.md#メモリの上限)）。
+  * `disk_free_bytes`（`Nullable(UINT64)`）：区切りの中のデータディレクトリの空き容量の最小値（バイト）。`--in-memory` では `NULL`。
+  * `disk_write_stop_bytes`（`UINT64`）：書き込みを断る空き容量の閾値（バイト）。
+  * `rpc_ok_count`（`UINT64`）：区切りの中で `OK` で終わった RPC の数。
+  * `rpc_error_count`（`UINT64`）：区切りの中で `OK` 以外で終わった RPC の数。
+  * `tx_commit_count`（`UINT64`）：このノードがリーダーを務めるシャードで、区切りの中でコミットしたトランザクションの数。
+  * `tx_conflict_count`（`UINT64`）：このノードがリーダーを務めるシャードで、区切りの中で検出した競合の数（一括トランザクションの自動やり直しを含む）。
+  * `commitlog_fsync_max_us`（`UINT64`）：区切りの中のノード共有 CommitLog の 1 回の `fsync` の最大時間（マイクロ秒。`fsync` がなかった区切りと `--in-memory` では `0`）。
+  * `storage_write_stall_us`（`UINT64`）：区切りの中で KV Store と Columnar Store の書き込みがフラッシュや併合を待った時間の合計（マイクロ秒）。
+  * `backup_pending_wal_bytes`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の未送信 WAL の合計の最大値（バイト）。
+  * `backup_lag`（`Nullable(INTERVAL)`）：このノードがリーダーを務めるシャードの、区切りの中のバックアップ送信遅延の最大値。バックアップを設定していない場合は `NULL`。
+  * `consumer_lag_count`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の Consumer の未処理イベント数の合計の最大値。
+  * `dead_letter_count`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の DLQ イベント数の合計の最大値。
+
+```sql
+-- 直近 24 時間のクラスタ全体のコミット数・競合数と、ノード間の最小ディスク空き容量
+SELECT period_start,
+       sum(tx_commit_count),
+       sum(tx_conflict_count),
+       min(disk_free_bytes)
+FROM system.node_metrics
+WHERE resolution = '1m' AND period_start >= NOW() - INTERVAL '24 hours'
+GROUP BY period_start
+ORDER BY period_start ASC;
+```
+
+### 区切りと数え方
+
+* 区切りは UTC の時刻に合わせる。`'1m'` は直近 24 時間（最大 1,440 区切り）、`'10m'` は直近 14 日（最大 2,016 区切り）を保持する。進行中の区切りも返す。最も新しい区切りの開始時刻より保持期間を超えて古い区切りは消す。区切りの数の上限が固定であるため、メモリとファイルの大きさは入力やデータの量とともに増えない。
+* 増え続ける量（`cpu_seconds`、`rpc_ok_count`、`rpc_error_count`、`tx_commit_count`、`tx_conflict_count`、`storage_write_stall_us`）は、区切りごとの増分を記録する。区切りの途中で再起動した場合は、保存済みの同じ区切りの値に足し合わせる。
+* 時点の量（`resident_memory_bytes`、`memory_limit_bytes`、`disk_free_bytes`、`disk_write_stop_bytes`、`backup_pending_wal_bytes`、`backup_lag`、`consumer_lag_count`、`dead_letter_count`）は、`'1m'` の区切りが終わる時点で測る。進行中の `'1m'` の区切りでは、読み取った時点の今の値を返す。`'10m'` の区切りは、そこに含まれる `'1m'` の区切りの値（進行中の `'1m'` を含む）を集約する（`disk_free_bytes` は最小値、それ以外は最大値）。
+* シャードに関わる量（`tx_commit_count`、`tx_conflict_count`、`backup_pending_wal_bytes`、`backup_lag`、`consumer_lag_count`、`dead_letter_count`）は、その時点でこのノードがリーダーを務めるシャードの分だけを数える。高可用性構成で全ノードの行を足し合わせたときに、レプリカ間で重複しないようにするためである（[監視指標](operations.ja.md#監視指標)）。
+* `system.node_metrics` だけを読む内部の転送は、`rpc_ok_count` と `rpc_error_count` に数えない。
+
+### 指標の履歴の保存
+
+* 各ノードは、自分の履歴をデータディレクトリの中のノード固有のファイルに保つ。Journal、チェックポイント、状態の要約、バックアップ（`--backup-url`）には含めない。`osmia restore` で復元した DB は、空の履歴から始まる。
+* 1 分の区切りが終わるごと、および 1 回目の `SIGTERM` または `SIGINT` で終了するとき（WAL を書き切った後）に、一時ファイルへ書いて `fsync` し、名前を変えてディレクトリを `fsync` して保存する（[起動と設定](operations.ja.md#起動と設定)、[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。起動のときに残っていた一時ファイルは消す。
+* `--in-memory` で起動した場合は、ファイルを書かず、メモリにだけ保つ（[開発とテスト](operations.ja.md#開発とテスト)）。
+* プロセスが突然止まった場合（2 回目の `SIGTERM` / `SIGINT` を含む）は、まだ保存していない最大 1 分ぶんが失われる。
+* `DISK_FULL` で書き込みを断っている間は、ファイルを更新しない（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。メモリ上では更新を続け、空き容量が戻った後の次の保存でまとめて書き出す。
+* ファイルの形式は、後から項目を足しても古いバイナリが読み飛ばせる前方互換な形式とし、チェックサムを付ける。書き込み・`fsync` の失敗と時間切れ、および保存済みファイルのチェックサム不一致・読み取り I/O エラーは、確定済みのデータと同じくプロセスを止める（[プロセスを止める場合](errors-and-logs.ja.md#プロセスを止める場合)）。
+
 ## 認証・権限
 
 以下のビューは、`admin` と `monitor` ロールだけが閲覧できる（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。

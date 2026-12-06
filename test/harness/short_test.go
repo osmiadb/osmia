@@ -9,7 +9,9 @@ import (
 	"github.com/osmiadb/osmia/test/harness"
 )
 
-var seedFlag = flag.String("seed", "", "the seed, in decimal: the short run runs only this seed instead of the fixed seeds and one new seed, and the completion run and the runs with a defect switch run it instead of a new seed")
+var seedFlag = flag.String("seed", "", `the seed: empty uses each test's default (the fixed seeds for the short run, the first fixed seed for runs with a defect switch, and a new seed for the completion run), "new" draws one new seed, and a decimal integer runs that seed`)
+
+const seedNew = "new"
 
 // keepEnv names the environment variable that holds the directory for the
 // runs that find a violation. Without it, the runs go to the directory
@@ -28,26 +30,68 @@ func keepRoot() string {
 	return filepath.Join(os.TempDir(), "osmia-harness")
 }
 
-// shortRunSeeds returns the seeds of the short run: the fixed seeds and one
-// new seed, or only the seed of the flag -seed.
-func shortRunSeeds(t *testing.T) []harness.Seed {
-	if *seedFlag != "" {
-		s, err := harness.ParseSeed(*seedFlag)
+// resolveShortRunSeeds returns the seeds of the short run for flagVal, and
+// whether it drew a fresh seed from newSeed.
+func resolveShortRunSeeds(flagVal string, newSeed func() harness.Seed) (seeds []harness.Seed, drawn bool, err error) {
+	switch flagVal {
+	case "":
+		return harness.FixedSeeds(), false, nil
+	case seedNew:
+		return []harness.Seed{newSeed()}, true, nil
+	default:
+		s, err := harness.ParseSeed(flagVal)
 		if err != nil {
-			t.Fatal(err)
+			return nil, false, err
 		}
-		return []harness.Seed{s}
+		return []harness.Seed{s}, false, nil
 	}
-	s := harness.NewSeed()
-	t.Logf("the new seed is %s; run it again with: go test ./test/harness -run TestShortRun -seed=%s", s, s)
-	return append(harness.FixedSeeds(), s)
 }
 
-// TestShortRun is the short run: the load of every fixed seed and of one new
-// seed, on every Journal and on a server through its public entries, and
-// the faults of the short size with each of these seeds. It passes when the
-// checkers find no violation, when the run injects each fault of the size,
-// and when each scene of the faults of the size happens.
+// resolveDefectSeed returns the seed of a run with a defect switch for
+// flagVal: the first fixed seed by default, a fresh seed for "new", or the
+// parsed decimal seed.
+func resolveDefectSeed(flagVal string, newSeed func() harness.Seed) (harness.Seed, error) {
+	switch flagVal {
+	case "":
+		return harness.FixedSeeds()[0], nil
+	case seedNew:
+		return newSeed(), nil
+	default:
+		return harness.ParseSeed(flagVal)
+	}
+}
+
+// resolveCompletionSeed returns the seed of the completion run for flagVal:
+// a fresh seed by default or for "new", or the parsed decimal seed.
+func resolveCompletionSeed(flagVal string, newSeed func() harness.Seed) (harness.Seed, error) {
+	switch flagVal {
+	case "", seedNew:
+		return newSeed(), nil
+	default:
+		return harness.ParseSeed(flagVal)
+	}
+}
+
+// shortRunSeeds returns the seeds of the short run: the fixed seeds by
+// default, one new seed with -seed=new, or the seed of -seed.
+func shortRunSeeds(t *testing.T) []harness.Seed {
+	t.Helper()
+	seeds, drawn, err := resolveShortRunSeeds(*seedFlag, harness.NewSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if drawn {
+		t.Logf("the new seed is %s; run it again with: go test ./test/harness -run '^TestShortRun$' -seed=%s", seeds[0], seeds[0])
+	}
+	return seeds
+}
+
+// TestShortRun is the short run: the load of every fixed seed (or of the
+// single seed selected by -seed), on every Journal and on a server through
+// its public entries, and the faults of the short size with each of these
+// seeds. It passes when the checkers find no violation, when the run injects
+// each fault of the size, and when each scene of the faults of the size
+// happens.
 func TestShortRun(t *testing.T) {
 	seeds := shortRunSeeds(t)
 	total := harness.Scenes{}

@@ -18,8 +18,8 @@ import (
 )
 
 // chunkSnapshot is a snapshot of the rows of an Append-Only table in a test.
-// It counts the rows that its scans gave, and fails a scan that runs while
-// its reader holds no lock.
+// It gives its rows in batches of chunkRows rows, counts the rows that its
+// scans gave, and fails a scan that runs while its reader holds no lock.
 type chunkSnapshot struct {
 	rows   int
 	gave   int
@@ -27,13 +27,20 @@ type chunkSnapshot struct {
 	t      *testing.T
 }
 
-func (s *chunkSnapshot) ScanColumnar(_ uint64, _ string, _ bool, _, _ int64, _ map[uint32][][]byte, fn func(string, int64, uint64, []byte) error) error {
-	for i := range s.rows {
+// chunkRows is the number of the rows of a batch of a chunkSnapshot.
+const chunkRows = 100
+
+func (s *chunkSnapshot) ScanColumnar(_ txn.ColumnarRead, fn func(txn.ColumnarBatch) error) error {
+	for at := 0; at < s.rows; at += chunkRows {
 		if !*s.locked {
-			s.t.Errorf("the scan gave the row %d while the reader held no lock", i)
+			s.t.Errorf("the scan gave the row %d while the reader held no lock", at)
 		}
-		s.gave++
-		if err := fn("", int64(i), uint64(i+1), []byte{byte(i)}); err != nil {
+		var b txn.ColumnarBatch
+		for i := at; i < min(at+chunkRows, s.rows); i++ {
+			b.Tenants, b.Times, b.Seqs, b.Values = append(b.Tenants, ""), append(b.Times, int64(i)), append(b.Seqs, uint64(i+1)), append(b.Values, []byte{byte(i)})
+		}
+		s.gave += len(b.Times)
+		if err := fn(b); err != nil {
 			return err
 		}
 	}
@@ -55,13 +62,14 @@ func chunkTable(t *testing.T) *catalog.Table {
 
 var errViewClosed = errors.New("the view of the test closed")
 
-// A query reads the rows of an Append-Only table in chunks: it reads the
-// rows of a chunk under the lock of its view, and passes them on after it
-// left the view, so that a row that the query passes on can read the view
-// again. A scan of more rows than a chunk gives each row once, in order.
+// A query reads the rows of an Append-Only table in the batches of the
+// snapshot: it reads one batch under the lock of its view, and passes its
+// rows on after it left the view, so that a row that the query passes on
+// can read the view again. A scan of more rows than a batch gives each row
+// once, in order.
 func TestAQueryReadsTheRowsOfAnAppendOnlyTableInChunks(t *testing.T) {
 	locked := false
-	snap := &chunkSnapshot{rows: 2*queryChunkKeys + 5, locked: &locked, t: t}
+	snap := &chunkSnapshot{rows: 2*chunkRows + 5, locked: &locked, t: t}
 	reads := 0
 	read := func(f func(txn.ColumnarSnapshot) error) error {
 		reads++
@@ -70,13 +78,13 @@ func TestAQueryReadsTheRowsOfAnAppendOnlyTableInChunks(t *testing.T) {
 		return f(snap)
 	}
 	var got []int64
-	err := scanColumnarChunks(read, chunkTable(t), txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, func(r txn.ColumnarRow) error {
+	err := scanColumnarChunks(read, chunkTable(t), txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, txn.EachColumnarRow(func(r txn.ColumnarRow) error {
 		if locked {
 			t.Fatal("the query passed a row on under the lock of its view")
 		}
 		got = append(got, r.Time)
 		return nil
-	})
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,17 +96,17 @@ func TestAQueryReadsTheRowsOfAnAppendOnlyTableInChunks(t *testing.T) {
 			t.Fatalf("the row %d has the time %d, want %d", i, v, i)
 		}
 	}
-	if reads != 3 {
-		t.Errorf("the query read %d chunks, want 3", reads)
+	if reads != 4 {
+		t.Errorf("the query read %d times, want 4: the 3 batches, and the end", reads)
 	}
 }
 
-// A query whose view closed between two chunks stops with the error of the
-// closed view, and its scan gives no row after the chunk before the close.
+// A query whose view closed between two batches stops with the error of the
+// closed view, and its scan gives no row after the batch before the close.
 // An error of the receiver of the rows stops the scan too.
 func TestAQueryStopsTheScanOfAnAppendOnlyTableWhenItsViewCloses(t *testing.T) {
 	locked := false
-	snap := &chunkSnapshot{rows: 3 * queryChunkKeys, locked: &locked, t: t}
+	snap := &chunkSnapshot{rows: 3 * chunkRows, locked: &locked, t: t}
 	open := true
 	read := func(f func(txn.ColumnarSnapshot) error) error {
 		if !open {
@@ -109,23 +117,23 @@ func TestAQueryStopsTheScanOfAnAppendOnlyTableWhenItsViewCloses(t *testing.T) {
 		return f(snap)
 	}
 	n := 0
-	err := scanColumnarChunks(read, chunkTable(t), txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, func(txn.ColumnarRow) error {
+	err := scanColumnarChunks(read, chunkTable(t), txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, txn.EachColumnarRow(func(txn.ColumnarRow) error {
 		n++
 		open = false
 		return nil
-	})
+	}))
 	if !errors.Is(err, errViewClosed) {
 		t.Errorf("the scan after the close = %v, want the error of the closed view", err)
 	}
-	if n != queryChunkKeys || snap.gave != queryChunkKeys {
-		t.Errorf("the query passed %d rows on, and its scan gave %d, want the %d of the first chunk", n, snap.gave, queryChunkKeys)
+	if n != chunkRows || snap.gave != chunkRows {
+		t.Errorf("the query passed %d rows on, and its scan gave %d, want the %d of the first batch", n, snap.gave, chunkRows)
 	}
 
 	snap.gave, open = 0, true
 	errStop := errors.New("the receiver stops")
-	err = scanColumnarChunks(read, chunkTable(t), txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, func(txn.ColumnarRow) error { return errStop })
-	if !errors.Is(err, errStop) || snap.gave != queryChunkKeys {
-		t.Errorf("the scan whose receiver failed = %v after %d rows, want the error of the receiver after the first chunk", err, snap.gave)
+	err = scanColumnarChunks(read, chunkTable(t), txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, txn.EachColumnarRow(func(txn.ColumnarRow) error { return errStop }))
+	if !errors.Is(err, errStop) || snap.gave != chunkRows {
+		t.Errorf("the scan whose receiver failed = %v after %d rows, want the error of the receiver after the first batch", err, snap.gave)
 	}
 }
 

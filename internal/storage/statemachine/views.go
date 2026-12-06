@@ -95,23 +95,57 @@ func (v *View) Cursor() (kv.Cursor, error) { return v.tables.Cursor() }
 // of v. It stays usable until Close.
 func (v *View) Columnar() *columnar.Snapshot { return v.cols }
 
-// ScanColumnar calls fn with each row of the Append-Only table that the
-// Columnar Store holds at the state of v, as columnar.Snapshot.Scan reads
-// it: the rows of the tenant tenant alone when oneTenant is true, and of
-// every tenant otherwise, whose time index values are from timeMin up to
-// timeMax, both in the range. equal holds, by column ID, the canonical
+// ColumnarRead is a scan of the rows of an Append-Only table, and
+// ColumnarBatch some of its rows, as ScanColumnar takes and gives them.
+// Both are structs of built-in types, so that a reader of the state
+// declares the same types, and the method, without an import of the State
+// Machine. columnar.ScanOptions says what the fields do.
+type ColumnarRead = struct {
+	Table            uint64
+	Tenant           string
+	OneTenant        bool
+	TimeMin, TimeMax int64
+	Reverse          bool
+	Columns          []uint32
+	Equal            map[uint32][][]byte
+	Filter           []uint32
+	Select           func(ColumnarBatch) ([]int, error)
+}
+
+// ColumnarBatch holds rows of an Append-Only table by their index: the
+// tenant ID, the time index value, the sequence number, and the canonical
+// value of each row.
+type ColumnarBatch = struct {
+	Tenants []string
+	Times   []int64
+	Seqs    []uint64
+	Values  [][]byte
+}
+
+// ScanColumnar calls fn with the rows of the Append-Only table that the
+// Columnar Store holds at the state of v, in the batches of
+// columnar.Snapshot.ScanBatches: the rows of the scan r, as
+// columnar.ScanOptions reads them. Equal holds, by column ID, the canonical
 // payloads of the values of a column that a row group must be able to hold
-// to be read: a hint, as ScanOptions.Equal says. fn gets the tenant ID,
-// the time index value, the sequence number, and the canonical value of
-// each row, which it can keep. The arguments have only built-in types, so
-// that a reader of the state declares the same method without an import
-// of the Columnar Store.
-func (v *View) ScanColumnar(table uint64, tenant string, oneTenant bool, timeMin, timeMax int64, equal map[uint32][][]byte, fn func(tenant string, time int64, seq uint64, value []byte) error) error {
-	o := columnar.ScanOptions{HasTenant: oneTenant, Tenant: tenant, Times: true, TimeMin: timeMin, TimeMax: timeMax}
-	for _, col := range slices.Sorted(maps.Keys(equal)) {
-		o.Equal = append(o.Equal, columnar.EqualFilter{Column: col, Payloads: equal[col]})
+// to be read. fn can keep the rows.
+func (v *View) ScanColumnar(r ColumnarRead, fn func(ColumnarBatch) error) error {
+	o := columnar.ScanOptions{HasTenant: r.OneTenant, Tenant: r.Tenant, Times: true, TimeMin: r.TimeMin, TimeMax: r.TimeMax, Reverse: r.Reverse, Columns: r.Columns, Filter: r.Filter}
+	for _, col := range slices.Sorted(maps.Keys(r.Equal)) {
+		o.Equal = append(o.Equal, columnar.EqualFilter{Column: col, Payloads: r.Equal[col]})
 	}
-	return v.cols.Scan(table, o, func(r columnar.Row) error { return fn(r.Tenant, r.Time, r.Seq, r.Value) })
+	if r.Select != nil {
+		o.Select = func(rows []columnar.Row) ([]int, error) { return r.Select(batchOf(rows)) }
+	}
+	return v.cols.ScanBatches(r.Table, o, func(rows []columnar.Row) error { return fn(batchOf(rows)) })
+}
+
+// batchOf returns the ColumnarBatch of rows.
+func batchOf(rows []columnar.Row) ColumnarBatch {
+	b := ColumnarBatch{Tenants: make([]string, len(rows)), Times: make([]int64, len(rows)), Seqs: make([]uint64, len(rows)), Values: make([][]byte, len(rows))}
+	for i, r := range rows {
+		b.Tenants[i], b.Times[i], b.Seqs[i], b.Values[i] = r.Tenant, r.Time, r.Seq, r.Value
+	}
+	return b
 }
 
 // StreamEvent returns the bytes of the event at the position pos of the

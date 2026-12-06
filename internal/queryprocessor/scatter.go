@@ -630,7 +630,7 @@ func (b *metaBindView) PurgeColumnar(tenant.ID) error {
 
 // ScanColumnar fails: the bind and the plan of a query read definitions,
 // and no row of an Append-Only table.
-func (b *metaBindView) ScanColumnar(def *catalog.Table, _ txn.ColumnarScan, _ func(txn.ColumnarRow) error) error {
+func (b *metaBindView) ScanColumnar(def *catalog.Table, _ txn.ColumnarScan, _ func(txn.ColumnarBatch) error) error {
 	return fmt.Errorf("the bind of a query read the rows of the Append-Only table %d, and it reads no row", def.ID)
 }
 
@@ -1621,7 +1621,7 @@ func (mv *MultiView) SystemColumnar(t *catalog.Table, fn func(txn.ColumnarRow) e
 				}
 				return sn.read(func(v View) error { return f(v) })
 			}
-			if err := scanColumnarChunks(read, t, fullColumnarScan, fn); err != nil {
+			if err := scanColumnarChunks(read, t, fullColumnarScan, txn.EachColumnarRow(fn)); err != nil {
 				return err
 			}
 			continue
@@ -1658,7 +1658,7 @@ func scanColumnarTempShard(ctx context.Context, acct *account.Transaction, sh Sh
 		}
 		return sn.read(func(v View) error { return f(v) })
 	}
-	return scanColumnarChunks(read, t, fullColumnarScan, fn)
+	return scanColumnarChunks(read, t, fullColumnarScan, txn.EachColumnarRow(fn))
 }
 
 // systemColumnar returns the sysview.ColumnarLookupFunc of a transaction or
@@ -1679,7 +1679,7 @@ func (p *Processor) systemColumnar(ctx context.Context, tn tenant.ID, local acce
 		}
 		for _, sh := range targets {
 			if sh.ID() == localID {
-				if err := local.ScanColumnar(t, fullColumnarScan, fn); err != nil {
+				if err := local.ScanColumnar(t, fullColumnarScan, txn.EachColumnarRow(fn)); err != nil {
 					return err
 				}
 				continue
@@ -1766,12 +1766,12 @@ func (mv *MultiView) PurgeColumnar(tenant.ID) error {
 }
 
 // ScanColumnar calls fn with each row of the Append-Only table def in the
-// range of o, in chunks, as queryRead.ScanColumnar does. The rows of a table
+// range of o, in batches, as queryRead.ScanColumnar does. The rows of a table
 // with no tenant column are on Shard 0. The rows of a table with a tenant
 // column are on the Data Shard of their tenant: the scan of one tenant reads
 // its shard, and the scan of every tenant reads each Data Shard of the
 // query, one after another.
-func (mv *MultiView) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarRow) error) error {
+func (mv *MultiView) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarBatch) error) error {
 	shards := mv.dataShards
 	if !def.HasTenant() {
 		if mv.global == nil {

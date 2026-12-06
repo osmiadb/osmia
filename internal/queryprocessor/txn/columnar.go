@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"slices"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -33,22 +36,55 @@ import (
 // whole table, and a read of the rows records the range of the time index
 // values that it reads.
 
+// ColumnarRead is a scan of the rows of an Append-Only table at the state of
+// a snapshot, and ColumnarBatch some of its rows. Both are structs of
+// built-in types, which the State Machine declares as the same types, so
+// that it declares ScanColumnar without an import of this package.
+//
+// A scan reads the rows of the table Table: of the tenant Tenant alone when
+// OneTenant is true, and of every tenant otherwise, whose time index values
+// are from TimeMin up to TimeMax, both in the range. It gives them in the
+// order of the time index values and of the sequence numbers, in each UTC
+// day, for one tenant, and in the reverse order when Reverse is true.
+// Columns are the IDs of the columns whose fields the values hold, or nil
+// for every column. Equal holds, by column ID, the canonical payloads of
+// the values of a column: the scan can skip a row group that holds none of
+// them in the column, and still gives the other rows of the row groups
+// that it reads. Select, when it is not nil, gets the rows of the scan,
+// with the fields of the columns of Filter in their values, before the
+// scan decodes their other columns, and returns the indexes of the rows to
+// keep, in increasing order. It runs inside the scan, so it must not read
+// the snapshot.
+type ColumnarRead = struct {
+	Table            uint64
+	Tenant           string
+	OneTenant        bool
+	TimeMin, TimeMax int64
+	Reverse          bool
+	Columns          []uint32
+	Equal            map[uint32][][]byte
+	Filter           []uint32
+	Select           func(ColumnarBatch) ([]int, error)
+}
+
+// ColumnarBatch holds rows of an Append-Only table, by their index: the
+// tenant ID, or empty in a table with no tenant column, the time index
+// value in microseconds since the Unix epoch, the sequence number, and the
+// canonical value, which holds at least the fields of the columns that the
+// scan asked for. The receiver can keep the rows.
+type ColumnarBatch = struct {
+	Tenants []string
+	Times   []int64
+	Seqs    []uint64
+	Values  [][]byte
+}
+
 // ColumnarSnapshot reads the rows of the Append-Only tables at the state of
-// a snapshot. The arguments of ScanColumnar have only built-in types, so
-// that the storage declares the same method without an import of this
-// package.
+// a snapshot.
 type ColumnarSnapshot interface {
-	// ScanColumnar calls fn with each row of the Append-Only table: of the
-	// tenant tenant alone when oneTenant is true, and of every tenant
-	// otherwise, whose time index values are from timeMin up to timeMax,
-	// both in the range. equal holds, by column ID, the canonical payloads
-	// of the values of a column: the scan can skip a row group that holds
-	// none of them in the column, and still gives the other rows of the row
-	// groups that it reads. fn gets the tenant ID, the time index value in
-	// microseconds since the Unix epoch, the sequence number, and the
-	// canonical value of each row, which it can keep. ScanColumnar stops at
-	// the first error of fn, and returns it.
-	ScanColumnar(table uint64, tenant string, oneTenant bool, timeMin, timeMax int64, equal map[uint32][][]byte, fn func(tenant string, time int64, seq uint64, value []byte) error) error
+	// ScanColumnar calls fn with the rows of the scan r in batches. It
+	// stops at the first error of fn, and returns it.
+	ScanColumnar(r ColumnarRead, fn func(ColumnarBatch) error) error
 }
 
 // ColumnarScan narrows the rows of a scan of an Append-Only table.
@@ -61,8 +97,13 @@ type ColumnarScan struct {
 	TimeMin, TimeMax int64
 	// Equal holds the canonical payloads of the values of some columns, by
 	// their IDs: a hint that lets the scan skip row groups, as
-	// ColumnarSnapshot says.
+	// ColumnarRead says.
 	Equal map[uint32][][]byte
+	// Reverse, Columns, Filter, and Select are those of ColumnarRead.
+	Reverse bool
+	Columns []uint32
+	Filter  []uint32
+	Select  func(ColumnarBatch) ([]int, error)
 }
 
 // ColumnarRow is a row of an Append-Only table that a transaction reads.
@@ -73,10 +114,29 @@ type ColumnarRow struct {
 	// Time is the time index value of the row, in microseconds since the
 	// Unix epoch.
 	Time int64
+	// Seq is the sequence number of the row.
+	Seq uint64
 	// Value is the canonical value of the row: a field for each column
 	// whose value is not NULL, in increasing order of the column IDs.
 	Value []byte
 }
+
+// EachColumnarRow returns the function of the batches of a scan that calls
+// fn with each row of a batch, in its order.
+func EachColumnarRow(fn func(ColumnarRow) error) func(ColumnarBatch) error {
+	return func(b ColumnarBatch) error {
+		for i := range b.Times {
+			if err := fn(ColumnarRow{Tenant: b.Tenants[i], Time: b.Times[i], Seq: b.Seqs[i], Value: b.Values[i]}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// columnarBatchRows is the most rows of a batch that ScanColumnar of a Tx
+// builds of the rows of the snapshot and of its own appends.
+const columnarBatchRows = 2048
 
 // Appended is a row that a statement appends to an Append-Only table.
 type Appended struct {
@@ -109,6 +169,17 @@ type appendGroup struct {
 	times  []int64
 	values [][]byte
 	points [][]byte
+	// locals are the numbers of the rows among the appends of the
+	// transaction to their table and tenant, from 1, in the order of the
+	// appends.
+	locals []uint64
+}
+
+// seqScope is a table and a tenant, whose rows have one counter of the
+// sequence numbers.
+type seqScope struct {
+	table  catalog.ObjectID
+	tenant tenant.ID
 }
 
 // columnarWrites is what a transaction writes to the Append-Only tables:
@@ -118,6 +189,9 @@ type appendGroup struct {
 type columnarWrites struct {
 	groups map[appendKey]*appendGroup
 	order  []*appendGroup
+	// appended is the number of the rows that the transaction appended to
+	// each table and tenant, with those that a deletion forgot.
+	appended map[seqScope]uint64
 	// deletes are the deletions of TRUNCATE TABLE, and purges the tenants
 	// of PURGE TENANT, whose deletions depend on the catalog of the commit.
 	deletes []logentry.ColumnarDelete
@@ -166,9 +240,15 @@ func (t *Tx) Append(def *catalog.Table, rows []Appended) error {
 			w.groups[k] = g
 			w.order = append(w.order, g)
 		}
+		if w.appended == nil {
+			w.appended = map[seqScope]uint64{}
+		}
+		sc := seqScope{table: def.ID, tenant: r.Tenant}
+		w.appended[sc]++
 		g.times = append(g.times, r.Time)
 		g.values = append(g.values, r.Value)
 		g.points = append(g.points, point)
+		g.locals = append(g.locals, w.appended[sc])
 	}
 	return nil
 }
@@ -312,14 +392,22 @@ func (w *columnarWrites) hidden(id catalog.ObjectID, ten tenant.ID) bool {
 	return w.purged[ten]
 }
 
-// ScanColumnar calls fn with each row of the Append-Only table def that t
-// reads in the range of o: the rows of the snapshot that no deletion of t
-// removed, and then the rows that t appended, by tenant and UTC day in the
-// order of the first row of each, and in the order of their appends in each.
+// ScanColumnar calls fn with the rows of the Append-Only table def that t
+// reads in the range of o, in batches: the rows of the snapshot that no
+// deletion of t removed, and the rows that t appended. It gives them in the
+// order of ColumnarRead, and the rows that t appended have no sequence
+// number before the commit: they come after every row of the snapshot with
+// the same time index value, in the order of their appends, and their
+// sequence numbers follow the highest sequence number of their table and
+// tenant at the snapshot, in that order. A scan of every tenant of a table
+// with a tenant column, which only a Query reads, gives the rows of the
+// snapshot in the order of each day, and those of t after them. Select of
+// o gets the rows that t appended with every field in their values.
+//
 // It records no read: the caller records the range of the conflicts of the
 // rows. It fails at once when t failed before. It stops at the first error
 // of fn, and returns it.
-func (t *Tx) ScanColumnar(def *catalog.Table, o ColumnarScan, fn func(ColumnarRow) error) error {
+func (t *Tx) ScanColumnar(def *catalog.Table, o ColumnarScan, fn func(ColumnarBatch) error) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
@@ -338,32 +426,210 @@ func (t *Tx) ScanColumnar(def *catalog.Table, o ColumnarScan, fn func(ColumnarRo
 	case def.HasTenant():
 		each = len(w.truncated[def.ID].tenants) > 0 || len(w.purged) > 0
 	}
+	own, err := t.ownRows(def, o, oneTenant)
+	if err != nil {
+		return err
+	}
+	m := &ownMerge{own: own, reverse: o.Reverse, ordered: oneTenant || !def.HasTenant(), fn: fn}
 	if !skip {
-		err := t.snapshot.ScanColumnar(uint64(def.ID), one, oneTenant, o.TimeMin, o.TimeMax, o.Equal, func(rt string, time int64, _ uint64, value []byte) error {
-			if each && w.hidden(def.ID, tenantOf(rt)) {
-				return nil
+		r := ColumnarRead{Table: uint64(def.ID), Tenant: one, OneTenant: oneTenant, TimeMin: o.TimeMin, TimeMax: o.TimeMax, Reverse: o.Reverse, Columns: o.Columns, Equal: o.Equal, Filter: o.Filter, Select: o.Select}
+		err := t.snapshot.ScanColumnar(r, func(b ColumnarBatch) error {
+			if each {
+				b = dropHidden(b, func(rt string) bool { return w.hidden(def.ID, tenantOf(rt)) })
 			}
-			return fn(ColumnarRow{Tenant: rt, Time: time, Value: value})
+			return m.batch(b)
 		})
 		if err != nil {
 			return err
 		}
 	}
+	return m.end()
+}
+
+// ownRow is a row that a transaction appended, as it reads it.
+type ownRow struct {
+	tenant string
+	time   int64
+	seq    uint64
+	value  []byte
+}
+
+// ownRows returns the rows that t appended to the Append-Only table def in
+// the range of o, of the tenant of o when oneTenant is true, that Select of
+// o keeps, in the order of the scan.
+func (t *Tx) ownRows(def *catalog.Table, o ColumnarScan, oneTenant bool) ([]ownRow, error) {
+	w := &t.columnar
+	var rows []ownRow
+	highest := map[tenant.ID]uint64{}
 	for _, g := range w.order {
 		if g.key.table != def.ID || (oneTenant && g.key.tenant != o.Tenant) {
 			continue
 		}
+		base, ok := highest[g.key.tenant]
+		if !ok {
+			var err error
+			if base, err = t.highestSeq(def, g.key.tenant); err != nil {
+				return nil, err
+			}
+			highest[g.key.tenant] = base
+		}
 		rt, _ := g.key.tenant.Get()
 		for i, time := range g.times {
-			if time < o.TimeMin || time > o.TimeMax {
-				continue
-			}
-			if err := fn(ColumnarRow{Tenant: rt, Time: time, Value: g.values[i]}); err != nil {
-				return err
+			if time >= o.TimeMin && time <= o.TimeMax {
+				rows = append(rows, ownRow{tenant: rt, time: time, seq: base + g.locals[i], value: g.values[i]})
 			}
 		}
 	}
+	slices.SortFunc(rows, func(a, b ownRow) int {
+		if c := cmp.Compare(a.time, b.time); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.seq, b.seq)
+	})
+	if o.Reverse {
+		slices.Reverse(rows)
+	}
+	if o.Select == nil {
+		return rows, nil
+	}
+	var kept []ownRow
+	for at := 0; at < len(rows); at += columnarBatchRows {
+		part := rows[at:min(at+columnarBatchRows, len(rows))]
+		var b ColumnarBatch
+		for _, r := range part {
+			b = appendBatchRow(b, r)
+		}
+		idx, err := o.Select(b)
+		if err != nil {
+			return nil, err
+		}
+		last := -1
+		for _, i := range idx {
+			if i <= last || i >= len(part) {
+				return nil, fmt.Errorf("the selection of a scan of the table %d gives the index %d after %d, in %d rows", def.ID, i, last, len(part))
+			}
+			last = i
+			kept = append(kept, part[i])
+		}
+	}
+	return kept, nil
+}
+
+// highestSeq returns the highest sequence number of the rows of the table
+// def and the tenant ten at the snapshot of t, or 0 when it has none.
+func (t *Tx) highestSeq(def *catalog.Table, ten tenant.ID) (uint64, error) {
+	kt, err := columnarTenant(def, ten)
+	if err != nil {
+		return 0, err
+	}
+	key, err := keyspace.ColumnarSeqKey(uint64(def.ID), kt)
+	if err != nil {
+		return 0, err
+	}
+	value, found, err := t.snapshot.Get(key)
+	if err != nil || !found {
+		return 0, err
+	}
+	var c internalv1.ColumnarSeqCounter
+	if err := proto.Unmarshal(value, &c); err != nil {
+		return 0, fmt.Errorf("decode the counter of the sequence numbers of the table %d: %w", def.ID, err)
+	}
+	return c.GetHighestSeq(), nil
+}
+
+// appendBatchRow returns b with the row r after its rows.
+func appendBatchRow(b ColumnarBatch, r ownRow) ColumnarBatch {
+	b.Tenants = append(b.Tenants, r.tenant)
+	b.Times = append(b.Times, r.time)
+	b.Seqs = append(b.Seqs, r.seq)
+	b.Values = append(b.Values, r.value)
+	return b
+}
+
+// dropHidden returns the rows of b whose tenants hidden does not hide.
+func dropHidden(b ColumnarBatch, hidden func(tenant string) bool) ColumnarBatch {
+	var out ColumnarBatch
+	for i, rt := range b.Tenants {
+		if !hidden(rt) {
+			out.Tenants = append(out.Tenants, rt)
+			out.Times = append(out.Times, b.Times[i])
+			out.Seqs = append(out.Seqs, b.Seqs[i])
+			out.Values = append(out.Values, b.Values[i])
+		}
+	}
+	return out
+}
+
+// ownMerge merges the batches of the rows of a snapshot with the rows that
+// the transaction appended, as ScanColumnar says, and passes the batches of
+// the merge to fn. It passes a batch on at the end of each batch of the
+// snapshot, so that a receiver that stops leaves the rest of the snapshot
+// unread.
+type ownMerge struct {
+	own     []ownRow
+	reverse bool
+	// ordered is false for a scan of every tenant, whose own rows come
+	// after the rows of the snapshot.
+	ordered bool
+	fn      func(ColumnarBatch) error
+	out     ColumnarBatch
+}
+
+// before reports whether the own row r comes before the row of the
+// snapshot at the time time: after every row of the snapshot with the same
+// time, in the order of the scan.
+func (m *ownMerge) before(r ownRow, time int64) bool {
+	if m.reverse {
+		return r.time >= time
+	}
+	return r.time < time
+}
+
+// add adds the row r to the batch, and passes the batch on when it is
+// full.
+func (m *ownMerge) add(r ownRow) error {
+	m.out = appendBatchRow(m.out, r)
+	if len(m.out.Times) == columnarBatchRows {
+		return m.flush()
+	}
 	return nil
+}
+
+// flush passes the batch on, when it has rows.
+func (m *ownMerge) flush() error {
+	if len(m.out.Times) == 0 {
+		return nil
+	}
+	b := m.out
+	m.out = ColumnarBatch{}
+	return m.fn(b)
+}
+
+// batch merges the rows of the batch b of the snapshot.
+func (m *ownMerge) batch(b ColumnarBatch) error {
+	for i, time := range b.Times {
+		for m.ordered && len(m.own) > 0 && m.before(m.own[0], time) {
+			if err := m.add(m.own[0]); err != nil {
+				return err
+			}
+			m.own = m.own[1:]
+		}
+		if err := m.add(ownRow{tenant: b.Tenants[i], time: time, seq: b.Seqs[i], value: b.Values[i]}); err != nil {
+			return err
+		}
+	}
+	return m.flush()
+}
+
+// end passes the own rows that are left.
+func (m *ownMerge) end() error {
+	for _, r := range m.own {
+		if err := m.add(r); err != nil {
+			return err
+		}
+	}
+	m.own = nil
+	return m.flush()
 }
 
 // tenantOf returns the tenant ID s of a row of a table with a tenant column,

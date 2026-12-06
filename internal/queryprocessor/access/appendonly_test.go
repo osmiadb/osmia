@@ -64,7 +64,7 @@ func TestAnAppendedRowDecodesToTheValuesThatWereEncoded(t *testing.T) {
 		kinds = append(kinds, typestest.Type(r, 2))
 	}
 	tbl := factsTable(t, tenantID(t, "t1"), kinds...)
-	d := newAppendDecoder(tbl.Def)
+	d := newColDecoder(tbl.Def, nil)
 	for range 500 {
 		row := make([]types.Value, len(tbl.Def.Columns))
 		row[0] = types.StringValue("t1")
@@ -80,10 +80,11 @@ func TestAnAppendedRowDecodesToTheValuesThatWereEncoded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EncodeAppend: %v", err)
 		}
-		got, err := d.decode(a.row.Value)
+		cb, err := d.decode(txn.ColumnarBatch{Tenants: []string{"t1"}, Times: []int64{a.row.Time}, Seqs: []uint64{1}, Values: [][]byte{a.row.Value}})
 		if err != nil {
 			t.Fatalf("decode: %v", err)
 		}
+		got := cb.Row(0, len(row))
 		for i := range row {
 			if same := types.Equal(got[i], row[i]) || got[i].IsNull() && row[i].IsNull(); !same {
 				t.Fatalf("the column %d decodes to %v, want %v", i, got[i], row[i])

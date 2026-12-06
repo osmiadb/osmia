@@ -2,6 +2,7 @@ package txn
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -88,17 +89,45 @@ func (s *memSnapshot) ScanReverse(lower, upper []byte, fn func(key, value []byte
 	return nil
 }
 
-// ScanColumnar calls fn with each row of rows of the table in the range.
-func (s *memSnapshot) ScanColumnar(table uint64, tenant string, oneTenant bool, timeMin, timeMax int64, _ map[uint32][][]byte, fn func(string, int64, uint64, []byte) error) error {
-	for i, r := range s.rows[table] {
-		if (oneTenant && r.Tenant != tenant) || r.Time < timeMin || r.Time > timeMax {
+// ScanColumnar calls fn with the rows of the table in the range of r, as
+// the Columnar Store gives them: sorted by the time and the sequence
+// number, which is the index of the row from 1, in the order of r, in one
+// batch.
+func (s *memSnapshot) ScanColumnar(r ColumnarRead, fn func(ColumnarBatch) error) error {
+	type row struct {
+		ColumnarRow
+		seq uint64
+	}
+	var rows []row
+	for i, x := range s.rows[r.Table] {
+		if (r.OneTenant && x.Tenant != r.Tenant) || x.Time < r.TimeMin || x.Time > r.TimeMax {
 			continue
 		}
-		if err := fn(r.Tenant, r.Time, uint64(i+1), r.Value); err != nil {
+		rows = append(rows, row{x, uint64(i + 1)})
+	}
+	slices.SortStableFunc(rows, func(a, b row) int { return cmp.Compare(a.Time, b.Time) })
+	if r.Reverse {
+		slices.Reverse(rows)
+	}
+	var b ColumnarBatch
+	for _, x := range rows {
+		b.Tenants, b.Times, b.Seqs, b.Values = append(b.Tenants, x.Tenant), append(b.Times, x.Time), append(b.Seqs, x.seq), append(b.Values, x.Value)
+	}
+	if r.Select != nil {
+		idx, err := r.Select(b)
+		if err != nil {
 			return err
 		}
+		var kept ColumnarBatch
+		for _, i := range idx {
+			kept.Tenants, kept.Times, kept.Seqs, kept.Values = append(kept.Tenants, b.Tenants[i]), append(kept.Times, b.Times[i]), append(kept.Seqs, b.Seqs[i]), append(kept.Values, b.Values[i])
+		}
+		b = kept
 	}
-	return nil
+	if len(b.Times) == 0 {
+		return nil
+	}
+	return fn(b)
 }
 
 func (s *memSnapshot) LSN() logentry.LSN { return s.lsn }

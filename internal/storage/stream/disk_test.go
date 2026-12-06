@@ -28,7 +28,7 @@ func TestSyncMakesTheWritesDurable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Crash: %v", err)
 		}
-		if err := stream.Cut(disk, "streams", durable); err != nil {
+		if err := stream.Cut(disk, "streams", durable, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
 		return open(t, disk, small, durable)
@@ -97,7 +97,7 @@ func TestAFailedWriteBreaksTheStore(t *testing.T) {
 			if err := c.do(s); !errors.Is(err, errDisk) || !errors.Is(err, diskerr.ErrWriteFailed) || errors.Is(err, diskerr.ErrDataCorrupted) {
 				t.Fatalf("the call returned %v, want %v with the mark of a failed write", err, errDisk)
 			}
-			_, readErr := s.ReadPosition(1, 0)
+			_, readErr := s.ReadPosition(1, now, 0)
 			calls := map[string]error{
 				"Append":       s.Append(3, 0, events("g0")),
 				"Scan":         s.Scan(1, func(uint64, []byte) error { return nil }),
@@ -135,7 +135,7 @@ func TestAFailedReadIsCorruptedData(t *testing.T) {
 		}
 	}
 	corrupted("Scan", s.Scan(1, func(uint64, []byte) error { return nil }))
-	_, err := s.ReadPosition(1, 1)
+	_, err := s.ReadPosition(1, now, 1)
 	corrupted("ReadPosition", err)
 	failing.Store(false)
 	roots := closeStore(t, s)
@@ -153,6 +153,8 @@ type checkpoint struct {
 	boundary int
 	lsn      logentry.LSN
 	roots    map[uint64]stream.StreamRoot
+	// events holds the events of each stream at their positions then.
+	events map[uint64][]string
 }
 
 // TestEveryCrashOpensAtTheDurableRoot appends, deletes, drops, syncs, and
@@ -160,7 +162,8 @@ type checkpoint struct {
 // with the unsynced operations lost, kept, and kept with each write torn.
 // Cut and Open then go back to the last durable root, and the store holds
 // exactly the events that the root names, also after Reclaim removed the
-// segments that retired before the crash.
+// segments that retired before the crash, and after an append to the ID of a
+// dropped stream moved the dropped stream aside.
 func TestEveryCrashOpensAtTheDurableRoot(t *testing.T) {
 	rec := vfs.NewRecording(vfs.NewMem())
 	s := open(t, rec, small, nil)
@@ -178,7 +181,11 @@ func TestEveryCrashOpensAtTheDurableRoot(t *testing.T) {
 		if err := s.Sync(); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
-		checkpoints = append(checkpoints, checkpoint{boundary: len(rec.Ops()), lsn: lsn, roots: rootsOf(s)})
+		events := map[uint64][]string{}
+		for id, evs := range appended {
+			events[id] = slices.Clone(evs)
+		}
+		checkpoints = append(checkpoints, checkpoint{boundary: len(rec.Ops()), lsn: lsn, roots: rootsOf(s), events: events})
 	}
 	reclaimNow := func() {
 		t.Helper()
@@ -198,6 +205,11 @@ func TestEveryCrashOpensAtTheDurableRoot(t *testing.T) {
 	if err := s.Delete(2, next(), true, nil); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
+	// An append to the ID of the dropped stream, which the store still
+	// keeps.
+	delete(appended, 2)
+	next()
+	add(2, "h0")
 	add(1, "e5", "e6")
 	add(3, "g0", "g1", "g2")
 	reclaimNow()
@@ -229,7 +241,7 @@ func TestEveryCrashOpensAtTheDurableRoot(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Crash(%d, %s): %v", b, name, err)
 			}
-			if err := stream.Cut(disk, "streams", cp.roots); err != nil {
+			if err := stream.Cut(disk, "streams", cp.roots, cp.lsn); err != nil {
 				t.Fatalf("a crash at boundary %d of %d (%s): Cut: %v", b, ops, name, err)
 			}
 			after, err := stream.Open(disk, "streams", cp.roots, small)
@@ -241,7 +253,7 @@ func TestEveryCrashOpensAtTheDurableRoot(t *testing.T) {
 				var wantPositions []uint64
 				for pos := range root.End {
 					if !root.Deleted.Contains(pos) {
-						want = append(want, appended[id][pos])
+						want = append(want, cp.events[id][pos])
 						wantPositions = append(wantPositions, pos)
 					}
 				}

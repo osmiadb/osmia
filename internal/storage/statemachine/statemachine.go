@@ -148,7 +148,7 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if err != nil {
 		return nil, errors.Join(err, tables.Close())
 	}
-	if err := stream.Cut(fsys, filepath.Join(dir, streamsDir), r.streams); err != nil {
+	if err := stream.Cut(fsys, filepath.Join(dir, streamsDir), r.streams, r.lsn); err != nil {
 		return nil, errors.Join(err, tables.Close())
 	}
 	streams, err := stream.Open(fsys, filepath.Join(dir, streamsDir), r.streams, stream.Options{SegmentSize: o.StreamSegmentSize})
@@ -211,9 +211,9 @@ func (m *Machine) CatalogVersion() logentry.LSN { return m.catalog }
 // Apply fails, and leaves the state as it is, when lsn does not follow, when
 // data is not an entry that this build can apply, when the leader time goes
 // back, when a TableDeleteRange does not have Lower before Upper, when a
-// StreamAppend does not start at the end of its stream or appends to a
-// dropped stream, or when a StreamDelete deletes a position at the end of
-// its stream or after it, or of a dropped stream. Each
+// StreamAppend does not start at the end of its stream, or when a
+// StreamDelete deletes a position at the end of its stream or after it. A
+// dropped stream ends at 0, as a stream that never got an event. Each
 // of these is a defect in the leader or in the Journal, or data that the
 // disk did not keep.
 //
@@ -369,19 +369,18 @@ func (m *Machine) check(e logentry.Entry) error {
 	if e.LeaderTime.Before(m.leaderTime) {
 		return fmt.Errorf("the leader time %s is before the leader time %s of the entry at LSN %d", e.LeaderTime.Format(time.RFC3339Nano), m.leaderTime.Format(time.RFC3339Nano), m.applied)
 	}
-	// streams holds the end of each stream that an earlier mutation of e
-	// appends to or deletes from, and whether it dropped the stream.
-	type streamState struct {
-		end     uint64
-		dropped bool
-	}
-	streams := map[logentry.StreamID]streamState{}
-	stateOf := func(id logentry.StreamID) streamState {
-		if s, ok := streams[id]; ok {
-			return s
+	// ends holds the end of each stream that an earlier mutation of e
+	// appends to, deletes from, or drops. A dropped stream ends at 0, as a
+	// stream that never got an event: the answer depends only on the state,
+	// and not on whether the Stream layer removed the files of the stream
+	// yet. A leader never appends to the ID of a dropped stream again, as the
+	// IDs of the catalog are never given twice.
+	ends := map[logentry.StreamID]uint64{}
+	endOf := func(id logentry.StreamID) uint64 {
+		if end, ok := ends[id]; ok {
+			return end
 		}
-		st := m.streams.Load()
-		return streamState{end: st.Len(uint64(id)), dropped: st.Dropped(uint64(id))}
+		return m.streams.Load().Len(uint64(id))
 	}
 	for i, eff := range e.Mutations {
 		switch eff := eff.(type) {
@@ -401,25 +400,23 @@ func (m *Machine) check(e logentry.Entry) error {
 				return err
 			}
 		case logentry.StreamAppend:
-			s := stateOf(eff.Stream)
-			if s.dropped {
-				return fmt.Errorf("mutation %d of %d appends to stream %d, which was dropped", i, len(e.Mutations), eff.Stream)
+			end := endOf(eff.Stream)
+			if eff.Position != end {
+				return fmt.Errorf("mutation %d of %d appends to stream %d at position %d, and the stream ends at position %d", i, len(e.Mutations), eff.Stream, eff.Position, end)
 			}
-			if eff.Position != s.end {
-				return fmt.Errorf("mutation %d of %d appends to stream %d at position %d, and the stream ends at position %d", i, len(e.Mutations), eff.Stream, eff.Position, s.end)
-			}
-			if uint64(len(eff.Events)) > math.MaxUint64-s.end {
+			if uint64(len(eff.Events)) > math.MaxUint64-end {
 				return fmt.Errorf("mutation %d of %d appends %d events to stream %d at position %d, past the highest position", i, len(e.Mutations), len(eff.Events), eff.Stream, eff.Position)
 			}
-			s.end += uint64(len(eff.Events))
-			streams[eff.Stream] = s
+			ends[eff.Stream] = end + uint64(len(eff.Events))
 		case logentry.StreamDelete:
-			s := stateOf(eff.Stream)
-			if n := len(eff.Ranges); n > 0 && (s.dropped || eff.Ranges[n-1].End > s.end) {
-				return fmt.Errorf("mutation %d of %d deletes positions of stream %d up to %d, and the stream ends at position %d or was dropped", i, len(e.Mutations), eff.Stream, eff.Ranges[n-1].End, s.end)
+			end := endOf(eff.Stream)
+			if n := len(eff.Ranges); n > 0 && eff.Ranges[n-1].End > end {
+				return fmt.Errorf("mutation %d of %d deletes positions of stream %d up to %d, and the stream ends at position %d", i, len(e.Mutations), eff.Stream, eff.Ranges[n-1].End, end)
 			}
-			s.dropped = s.dropped || eff.Drop
-			streams[eff.Stream] = s
+			if eff.Drop {
+				end = 0
+			}
+			ends[eff.Stream] = end
 		default:
 			return fmt.Errorf("mutation %d of %d has the type %T, which is not a mutation", i, len(e.Mutations), eff)
 		}

@@ -12,14 +12,18 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
 // ReadPosition returns the bytes of the event at the position pos of the
-// stream id. It reads the event also when it is deleted, as long as its
-// segment is on the disk: the owner reads through a snapshot that decides
-// which positions it sees, and keeps the segments of those positions with
-// the LSN of the snapshot in Reclaim. It holds the lock of the Store only to
-// find the record, and not during the read.
+// stream id, as a snapshot of the owner at the LSN lsn reads it: of the
+// dropped stream with that ID that the Store keeps when the snapshot is
+// before its drop, and of the stream with that ID otherwise. It reads the
+// event also when it is deleted, as long as its segment is on the disk: the
+// owner reads through a snapshot that decides which positions it sees, and
+// keeps the segments of those positions with the LSN of the snapshot in
+// Reclaim. It holds the lock of the Store only to find the record, and not
+// during the read.
 //
 // ReadPosition fails with ErrNotFound when the Store does not hold the
 // position: it is at the end of the stream or after it, it is deleted and
@@ -27,8 +31,8 @@ import (
 // mark of corrupted data when the record cannot be read, does not hold a
 // whole event, or has a checksum that does not match, and when a position
 // that is not deleted is in no segment.
-func (s *Store) ReadPosition(id, pos uint64) ([]byte, error) {
-	r, err := s.locate(id, pos)
+func (s *Store) ReadPosition(id uint64, lsn logentry.LSN, pos uint64) ([]byte, error) {
+	r, err := s.locate(id, lsn, pos)
 	if err != nil {
 		return nil, fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, err)
 	}
@@ -49,14 +53,22 @@ type located struct {
 	index uint64
 }
 
-// locate finds the record of the position pos of the stream id.
-func (s *Store) locate(id, pos uint64) (located, error) {
+// locate finds the record of the position pos of the stream id, as a
+// snapshot at lsn reads it.
+func (s *Store) locate(id uint64, lsn logentry.LSN, pos uint64) (located, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
 		return located{}, err
 	}
 	st, ok := s.streams[id]
+	for _, d := range s.dropped {
+		// The first drop after lsn is of the stream that the snapshot reads.
+		if d.id == id && d.dropLSN > lsn {
+			st, ok = d, true
+			break
+		}
+	}
 	if !ok || pos >= st.end {
 		return located{}, ErrNotFound
 	}

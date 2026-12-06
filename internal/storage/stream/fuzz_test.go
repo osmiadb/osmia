@@ -60,7 +60,7 @@ func FuzzStreamSegment(f *testing.F) {
 			root.Deleted = d
 		}
 		roots := map[uint64]stream.StreamRoot{1: root}
-		if err := stream.Cut(fsys, "streams", roots); err != nil {
+		if err := stream.Cut(fsys, "streams", roots, 0); err != nil {
 			if !errors.Is(err, diskerr.ErrDataCorrupted) {
 				t.Fatalf("Cut returned %v, want nil or corrupted data", err)
 			}
@@ -93,7 +93,7 @@ func FuzzStreamSegment(f *testing.F) {
 			if !ok {
 				t.Fatalf("Scan gave no event at position %d, which is not deleted", pos)
 			}
-			got, err := s.ReadPosition(1, pos)
+			got, err := s.ReadPosition(1, now, pos)
 			if err != nil || string(got) != ev {
 				t.Fatalf("ReadPosition(1, %d) = %q, %v, and Scan gave %q", pos, got, err, ev)
 			}

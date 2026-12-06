@@ -573,3 +573,45 @@ func TestTheEndOfAStreamStaysShortAfterTheGapsAreDeleted(t *testing.T) {
 		t.Fatalf("Checkpoint: %v", err)
 	}
 }
+
+// TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream applies an
+// append to the ID of a dropped stream, which a leader with a defect could
+// send: while the Stream layer still holds the dropped stream, after a
+// checkpoint let it remove the stream, and after a restart. Apply gives the
+// same answer, and builds the same state, each time: it depends only on the
+// state and the entry, and not on when the Stream layer removed its files.
+func TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var errs []error
+		var digests []statemachine.Digest
+		for _, when := range []string{"held", "removed", "restarted"} {
+			fsys := vfs.NewMem()
+			m := openMachine(t, fsys, smallSegments)
+			applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "x")}}, entry{at: t0, mutations: []logentry.Mutation{dropStream(1)}})
+			switch when {
+			case "removed":
+				checkpointAndWait(t, m)
+			case "restarted":
+				if err := m.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				m = openMachine(t, fsys, smallSegments)
+			}
+			err := m.Apply(m.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, "y")}}))
+			errs = append(errs, err)
+			if err == nil {
+				digests = append(digests, digest(t, m))
+			}
+		}
+		for i := 1; i < len(errs); i++ {
+			if (errs[i] == nil) != (errs[0] == nil) {
+				t.Fatalf("Apply of the append to the dropped stream returned %v while the Stream layer held the stream, after it removed it, and after a restart", errs)
+			}
+		}
+		for i := 1; i < len(digests); i++ {
+			if digests[i] != digests[0] {
+				t.Errorf("the states after the append differ: %v", digests)
+			}
+		}
+	})
+}

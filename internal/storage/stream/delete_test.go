@@ -65,7 +65,7 @@ func TestReadPositionReadsFromTheNearestEntryOfTheIndex(t *testing.T) {
 		t.Helper()
 		for pos, ev := range want {
 			read.Store(0)
-			got, err := s.ReadPosition(1, uint64(pos))
+			got, err := s.ReadPosition(1, now, uint64(pos))
 			if err != nil || string(got) != ev {
 				t.Fatalf("ReadPosition(1, %d) = %d bytes, %v, want %d bytes", pos, len(got), err, len(ev))
 			}
@@ -119,14 +119,14 @@ func TestReclaimRemovesRetiredSegmentsInAnyOrder(t *testing.T) {
 	if got := files(); !slices.Equal(got, all) {
 		t.Fatalf("after Reclaim before the retirement is durable or while a view reads LSN 11, the files are %q, want %q", got, all)
 	}
-	if got, err := s.ReadPosition(1, 3); err != nil || string(got) != "e3" {
+	if got, err := s.ReadPosition(1, now, 3); err != nil || string(got) != "e3" {
 		t.Errorf("ReadPosition of a deleted event of a segment on the disk = %q, %v, want e3", got, err)
 	}
 	reclaim(t, s, 11, 12)
 	if got, want := files(), []string{segmentName(0), segmentName(4), segmentName(6)}; !slices.Equal(got, want) {
 		t.Fatalf("after Reclaim, the files are %q, want %q", got, want)
 	}
-	if _, err := s.ReadPosition(1, 3); !errors.Is(err, stream.ErrNotFound) {
+	if _, err := s.ReadPosition(1, now, 3); !errors.Is(err, stream.ErrNotFound) {
 		t.Errorf("ReadPosition of a position of a removed segment returned %v, want %v", err, stream.ErrNotFound)
 	}
 	// Segment 0 retires after the ones after it.
@@ -154,9 +154,10 @@ func TestReclaimRemovesRetiredSegmentsInAnyOrder(t *testing.T) {
 	}
 }
 
-// TestReclaimRemovesADroppedStream drops a stream. Its events stay readable
-// until Reclaim removes its directory, after the drop is durable and no
-// view reads an earlier LSN.
+// TestReclaimRemovesADroppedStream drops a stream. The stream has no
+// position at once, as a stream that never got an event, and a snapshot
+// before the drop still reads its events until Reclaim removes its
+// directory, after the drop is durable and no view reads an earlier LSN.
 func TestReclaimRemovesADroppedStream(t *testing.T) {
 	fsys := vfs.NewMem()
 	s := open(t, fsys, small, nil)
@@ -165,25 +166,28 @@ func TestReclaimRemovesADroppedStream(t *testing.T) {
 	if err := s.Delete(1, 5, true, nil); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if got := s.Streams(); !slices.Equal(got, []uint64{2}) || s.Len(1) != 0 || !s.Dropped(1) {
-		t.Errorf("after the drop, Streams = %v, Len(1) = %d, Dropped(1) = %v, want [2], 0, true", got, s.Len(1), s.Dropped(1))
+	if got := s.Streams(); !slices.Equal(got, []uint64{2}) || s.Len(1) != 0 {
+		t.Errorf("after the drop, Streams = %v and Len(1) = %d, want [2] and 0", got, s.Len(1))
 	}
 	if _, ok := s.Root(1); ok {
 		t.Error("Root of a dropped stream reports a root")
 	}
 	if err := s.Append(1, 3, events("x")); err == nil {
-		t.Error("Append to a dropped stream succeeded, want an error")
+		t.Error("Append to a dropped stream at its old end succeeded, want an error: it ends at 0")
 	}
 	reclaim(t, s, 4, noView)
 	reclaim(t, s, 9, 5)
-	if got, err := s.ReadPosition(1, 2); err != nil || string(got) != "e2" {
-		t.Errorf("ReadPosition of a dropped stream before Reclaim = %q, %v, want e2", got, err)
+	if got, err := s.ReadPosition(1, 4, 2); err != nil || string(got) != "e2" {
+		t.Errorf("ReadPosition before the drop, before Reclaim = %q, %v, want e2", got, err)
+	}
+	if _, err := s.ReadPosition(1, 5, 2); !errors.Is(err, stream.ErrNotFound) {
+		t.Errorf("ReadPosition at the drop returned %v, want %v", err, stream.ErrNotFound)
 	}
 	reclaim(t, s, 5, 6)
 	if _, err := fsys.Stat(streamDir(1)); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("after Reclaim, the directory of the dropped stream has Stat error %v, want %v", err, fs.ErrNotExist)
 	}
-	if _, err := s.ReadPosition(1, 2); !errors.Is(err, stream.ErrNotFound) {
+	if _, err := s.ReadPosition(1, 4, 2); !errors.Is(err, stream.ErrNotFound) {
 		t.Errorf("ReadPosition of a removed stream returned %v, want %v", err, stream.ErrNotFound)
 	}
 	// A drop of a stream that the Store does not have does nothing.
@@ -191,6 +195,45 @@ func TestReclaimRemovesADroppedStream(t *testing.T) {
 		t.Errorf("Delete of a stream that does not exist: %v", err)
 	}
 	checkStream(t, open(t, fsys, small, closeStore(t, s)), 2, "f0")
+}
+
+// TestAnAppendToTheIDOfADroppedStreamStartsAStream appends to the ID of a
+// dropped stream, as an owner with a defect could, while the Store still
+// keeps the dropped stream, and after Reclaim removed it. Both times the
+// append starts a new stream at position 0, and a snapshot before the drop
+// reads the dropped stream until Reclaim removes it.
+func TestAnAppendToTheIDOfADroppedStreamStartsAStream(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removed %t", removed), func(t *testing.T) {
+			fsys := vfs.NewMem()
+			s := open(t, fsys, small, nil)
+			mustAppend(t, s, 1, 0, "e0", "e1", "e2")
+			if err := s.Delete(1, 5, true, nil); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+			if removed {
+				reclaim(t, s, 5, noView)
+			}
+			mustAppend(t, s, 1, 0, "n0", "n1")
+			checkStream(t, s, 1, "n0", "n1")
+			got, err := s.ReadPosition(1, 4, 2)
+			switch {
+			case removed && !errors.Is(err, stream.ErrNotFound):
+				t.Errorf("ReadPosition before the drop, after Reclaim = %q, %v, want %v", got, err, stream.ErrNotFound)
+			case !removed && (err != nil || string(got) != "e2"):
+				t.Errorf("ReadPosition before the drop = %q, %v, want e2", got, err)
+			}
+			reclaim(t, s, 6, noView)
+			names, err := fsys.List("streams")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(names, []string{fmt.Sprintf("%020d", 1)}) {
+				t.Errorf("after Reclaim, the store has %q, want only the new stream", names)
+			}
+			checkStream(t, open(t, fsys, small, closeStore(t, s)), 1, "n0", "n1")
+		})
+	}
 }
 
 // TestDeleteRefusesRangesThatItCannotDelete deletes ranges that are not
@@ -252,7 +295,7 @@ func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
 			t.Fatal(err)
 		}
 		root := map[uint64]stream.StreamRoot{1: {End: 7, Deleted: del45}}
-		if err := stream.Cut(fsys, "streams", root); err != nil {
+		if err := stream.Cut(fsys, "streams", root, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
 		if got, want := segments(t, fsys, 1), []string{segmentName(6)}; !slices.Equal(got, want) {
@@ -268,7 +311,7 @@ func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
 	t.Run("a missing segment of a live position", func(t *testing.T) {
 		fsys, roots := build(t)
 		remove(t, fsys, filepath.Join(streamDir(1), segmentName(4)))
-		if err := stream.Cut(fsys, "streams", roots); !errors.Is(err, stream.ErrMissingData) || !errors.Is(err, diskerr.ErrDataCorrupted) {
+		if err := stream.Cut(fsys, "streams", roots, 0); !errors.Is(err, stream.ErrMissingData) || !errors.Is(err, diskerr.ErrDataCorrupted) {
 			t.Errorf("Cut returned %v, want an error with %v and %v", err, stream.ErrMissingData, diskerr.ErrDataCorrupted)
 		}
 	})
@@ -279,7 +322,7 @@ func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
 			t.Fatal(err)
 		}
 		root := map[uint64]stream.StreamRoot{1: {End: 3, Deleted: all}}
-		if err := stream.Cut(fsys, "streams", root); err != nil {
+		if err := stream.Cut(fsys, "streams", root, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
 		s := open(t, fsys, small, root)

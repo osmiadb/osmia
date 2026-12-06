@@ -48,6 +48,16 @@
 // file again, and no snapshot of the owner reads the state before that LSN.
 // Segments retire in any order, and Reclaim removes them in any order.
 //
+// A drop frees the ID of the stream at once: the stream then has no
+// position, as a stream that never got an event, whether or not Reclaim
+// removed its files yet, so the answers of the Store do not depend on when
+// Reclaim ran. The owner never appends to the ID of a dropped stream again,
+// but when it does, the Store moves the directory of the dropped stream that
+// it still keeps to <stream>.<drop LSN>, so that the new stream and the
+// dropped one share no file, and a read at an LSN before the drop still
+// reads the dropped one. Cut removes such a directory when the root is at
+// the drop or after it, and moves it back otherwise.
+//
 // # Durability and the root
 //
 // A write to a segment is durable only after Sync. The Store keeps no record
@@ -153,8 +163,13 @@ type Store struct {
 	segmentSize int64
 
 	// mu guards the fields below.
-	mu      sync.Mutex
+	mu sync.Mutex
+	// streams holds the streams that have a position and that Delete did
+	// not drop.
 	streams map[uint64]*stream
+	// dropped holds the streams that Delete dropped and that Reclaim did
+	// not remove yet, in the order of their drops.
+	dropped []*stream
 	// rootDirty says that a stream directory was made or removed since the
 	// last Sync.
 	rootDirty bool
@@ -184,8 +199,8 @@ type stream struct {
 	// of positions between two segments has no segment, because Reclaim
 	// removed its segments, and all of its positions are deleted.
 	segments []*segment
-	// dropped says that Delete dropped the stream at the LSN dropLSN.
-	dropped bool
+	// dropLSN is the LSN at which Delete dropped the stream, when the
+	// stream is in Store.dropped.
 	dropLSN logentry.LSN
 	// dirExists says that the directory of the stream exists.
 	dirExists bool
@@ -366,7 +381,7 @@ func (s *Store) Streams() []uint64 {
 	defer s.mu.Unlock()
 	var ids []uint64
 	for id, st := range s.streams {
-		if st.end > 0 && !st.dropped {
+		if st.end > 0 {
 			ids = append(ids, id)
 		}
 	}
@@ -380,18 +395,10 @@ func (s *Store) Streams() []uint64 {
 func (s *Store) Len(id uint64) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if st, ok := s.streams[id]; ok && !st.dropped {
+	if st, ok := s.streams[id]; ok {
 		return st.end
 	}
 	return 0
-}
-
-// Dropped reports whether Delete dropped the stream id.
-func (s *Store) Dropped(id uint64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	st, ok := s.streams[id]
-	return ok && st.dropped
 }
 
 // Root returns the end and a copy of the deleted positions of the stream id,
@@ -401,7 +408,7 @@ func (s *Store) Root(id uint64) (root StreamRoot, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, found := s.streams[id]
-	if !found || st.dropped || st.end == 0 {
+	if !found || st.end == 0 {
 		return StreamRoot{}, false
 	}
 	return StreamRoot{End: st.end, Deleted: st.deleted.Clone()}, true
@@ -423,8 +430,8 @@ func (s *Store) fail(err error) error {
 
 // Append adds events to the end of the stream id. position is the end of
 // the stream before the first of events: Append writes the events at that
-// fixed position, and fails when the stream has another end, or when Delete
-// dropped the stream.
+// fixed position, and fails when the stream has another end. A stream that
+// Delete dropped ends at 0.
 func (s *Store) Append(id, position uint64, events [][]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -433,11 +440,14 @@ func (s *Store) Append(id, position uint64, events [][]byte) error {
 	}
 	st, ok := s.streams[id]
 	if !ok {
+		if position != 0 {
+			return fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position 0", len(events), id, position)
+		}
 		st = &stream{id: id, dir: filepath.Join(s.dir, formatNumber(id))}
+		if err := s.moveDropped(st.dir); err != nil {
+			return s.fail(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, position, diskerr.WriteFailed(err)))
+		}
 		s.streams[id] = st
-	}
-	if st.dropped {
-		return fmt.Errorf("append %d events to stream %d at position %d: the stream was dropped", len(events), id, position)
 	}
 	if position != st.end {
 		return fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position %d", len(events), id, position, st.end)
@@ -473,6 +483,27 @@ func (s *Store) Append(id, position uint64, events [][]byte) error {
 		seg.dirty = true
 		st.end += uint64(n)
 		events = events[n:]
+	}
+	return nil
+}
+
+// moveDropped moves the directory of the dropped stream that has the
+// directory dir, when the Store keeps one, to the name of a dropped stream,
+// and syncs the directory of the store, so that a new stream can have dir.
+func (s *Store) moveDropped(dir string) error {
+	for _, d := range s.dropped {
+		if d.dir != dir || !d.dirExists {
+			continue
+		}
+		moved := dir + "." + formatNumber(uint64(d.dropLSN))
+		if err := s.fs.Rename(dir, moved); err != nil {
+			return err
+		}
+		d.dir = moved
+		for _, seg := range d.segments {
+			seg.path = filepath.Join(moved, filepath.Base(seg.path))
+		}
+		return syncDir(s.fs, s.dir)
 	}
 	return nil
 }
@@ -528,11 +559,11 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 // Delete deletes the positions of ranges of the stream id at the LSN lsn of
 // the entry of the owner that deletes them, and then drops the stream when
 // drop is true. The ranges are in increasing order, each before the end of
-// the stream. A position that is deleted already stays deleted. A drop of a
-// stream that the Store does not have, or that Delete dropped already, does
+// the stream. A position that is deleted already stays deleted. After a
+// drop, the stream has no position. A drop of a stream with no position does
 // nothing. Delete changes no file: Reclaim removes the files later. It fails,
 // and changes nothing, when a range is not valid, or when it deletes
-// positions of a stream that the Store does not have or that Delete dropped.
+// positions of a stream with no position.
 func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry.StreamPosRange) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -540,7 +571,7 @@ func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry
 		return err
 	}
 	st, ok := s.streams[id]
-	if !ok || st.dropped {
+	if !ok {
 		if drop && len(ranges) == 0 {
 			return nil
 		}
@@ -564,7 +595,9 @@ func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry
 		}
 	}
 	if drop {
-		st.dropped, st.dropLSN = true, lsn
+		st.dropLSN = lsn
+		delete(s.streams, id)
+		s.dropped = append(s.dropped, st)
 		s.mayReclaim(lsn)
 	}
 	return nil
@@ -608,20 +641,22 @@ func (s *Store) Reclaim(durableLSN, minOpenViewLSN logentry.LSN) error {
 	}
 	s.nextReclaim = noReclaim
 	removed := false
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		st := s.streams[id]
-		if st.dropped {
-			if !ready(st.dropLSN) {
-				s.mayReclaim(st.dropLSN)
-				continue
-			}
-			if err := s.removeStream(st); err != nil {
-				return s.fail(fmt.Errorf("remove the dropped stream %d: %w", id, diskerr.WriteFailed(err)))
-			}
-			delete(s.streams, id)
-			removed = true
+	dropped := s.dropped[:0]
+	for _, st := range s.dropped {
+		if !ready(st.dropLSN) {
+			s.mayReclaim(st.dropLSN)
+			dropped = append(dropped, st)
 			continue
 		}
+		if err := s.removeStream(st); err != nil {
+			return s.fail(fmt.Errorf("remove the dropped stream %d: %w", st.id, diskerr.WriteFailed(err)))
+		}
+		removed = true
+	}
+	clear(s.dropped[len(dropped):])
+	s.dropped = dropped
+	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
+		st := s.streams[id]
 		kept := st.segments[:0]
 		for i, seg := range st.segments {
 			if i == len(st.segments)-1 || seg.live > 0 || !ready(seg.retired) {
@@ -695,7 +730,7 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) error {
 		return err
 	}
 	st, ok := s.streams[id]
-	if !ok || st.dropped {
+	if !ok {
 		return nil
 	}
 	for _, seg := range st.segments {
@@ -736,9 +771,8 @@ func (s *Store) Sync() error {
 // directory of the store, so that each name is durable only after what it
 // names.
 func (s *Store) sync() error {
-	ids := slices.Sorted(maps.Keys(s.streams))
-	for _, id := range ids {
-		st := s.streams[id]
+	all := s.all()
+	for _, st := range all {
 		for i, seg := range st.segments {
 			if seg.dirty {
 				if err := seg.file.Sync(); err != nil {
@@ -754,8 +788,7 @@ func (s *Store) sync() error {
 			}
 		}
 	}
-	for _, id := range ids {
-		st := s.streams[id]
+	for _, st := range all {
 		if st.dirDirty {
 			if err := syncDir(s.fs, st.dir); err != nil {
 				return err
@@ -770,6 +803,16 @@ func (s *Store) sync() error {
 		s.rootDirty = false
 	}
 	return nil
+}
+
+// all returns the streams of the Store, and then the dropped streams that it
+// keeps, in a fixed order.
+func (s *Store) all() []*stream {
+	out := make([]*stream, 0, len(s.streams)+len(s.dropped))
+	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
+		out = append(out, s.streams[id])
+	}
+	return append(out, s.dropped...)
 }
 
 // Close syncs the Store, and closes its files. After Close, every method
@@ -788,7 +831,7 @@ func (s *Store) Close() error {
 		}
 	}
 	s.closed = true
-	for _, st := range s.streams {
+	for _, st := range s.all() {
 		for _, seg := range st.segments {
 			if seg.file != nil {
 				if cerr := seg.file.Close(); cerr != nil {

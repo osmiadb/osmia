@@ -15,6 +15,10 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
+// now is an LSN after every LSN of the tests: a read at it reads the
+// streams that the Store has now.
+const now = logentry.LSN(1 << 62)
+
 // small makes a segment hold two events of two bytes: a record of such an
 // event has 14 bytes.
 var small = stream.Options{SegmentSize: 40}
@@ -113,11 +117,11 @@ func checkStream(t *testing.T, s *stream.Store, id uint64, want ...string) {
 		t.Errorf("Len(%d) = %d, want %d", id, got, len(want))
 	}
 	for pos, ev := range want {
-		if got, err := s.ReadPosition(id, uint64(pos)); err != nil || string(got) != ev {
+		if got, err := s.ReadPosition(id, now, uint64(pos)); err != nil || string(got) != ev {
 			t.Errorf("ReadPosition(%d, %d) = %q, %v, want %q", id, pos, got, err, ev)
 		}
 	}
-	if _, err := s.ReadPosition(id, uint64(len(want))); !errors.Is(err, stream.ErrNotFound) {
+	if _, err := s.ReadPosition(id, now, uint64(len(want))); !errors.Is(err, stream.ErrNotFound) {
 		t.Errorf("ReadPosition(%d, %d) at the end returned %v, want %v", id, len(want), err, stream.ErrNotFound)
 	}
 }
@@ -278,10 +282,10 @@ func TestScanReportsCorruptedData(t *testing.T) {
 	if len(got) != 0 {
 		t.Errorf("Scan gave the events %q before the changed one, want none", got)
 	}
-	if _, err := s.ReadPosition(1, 0); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, diskerr.ErrWriteFailed) {
+	if _, err := s.ReadPosition(1, now, 0); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, diskerr.ErrWriteFailed) {
 		t.Errorf("ReadPosition returned %v, want an error with the mark of corrupted data", err)
 	}
-	if got, err := s.ReadPosition(1, 1); err != nil || string(got) != "e1" {
+	if got, err := s.ReadPosition(1, now, 1); err != nil || string(got) != "e1" {
 		t.Errorf("ReadPosition of the event after the changed one = %q, %v, want e1", got, err)
 	}
 }
@@ -339,7 +343,7 @@ func TestStoreFailsAfterClose(t *testing.T) {
 	}
 	mustAppend(t, s, 1, 0, "e0")
 	closeStore(t, s)
-	_, readErr := s.ReadPosition(1, 0)
+	_, readErr := s.ReadPosition(1, now, 0)
 	calls := map[string]error{
 		"Append":       s.Append(1, 1, events("e1")),
 		"Scan":         s.Scan(1, func(uint64, []byte) error { return nil }),
@@ -382,7 +386,7 @@ func TestCutGoesBackToTheEnds(t *testing.T) {
 			writeAt(t, fsys, filepath.Join(streamDir(2), segmentName(0)), []byte{0, 0, 0}, 28)
 
 			roots := ends(map[uint64]uint64{1: c.end, 2: 1, 4: 0})
-			if err := stream.Cut(fsys, "streams", roots); err != nil {
+			if err := stream.Cut(fsys, "streams", roots, 0); err != nil {
 				t.Fatalf("Cut: %v", err)
 			}
 			again := open(t, fsys, small, roots)
@@ -413,7 +417,7 @@ func TestCutOfNoEndsRemovesEveryStream(t *testing.T) {
 		s := open(t, fsys, small, nil)
 		mustAppend(t, s, 1, 0, "e0", "e1", "e2")
 		closeStore(t, s)
-		if err := stream.Cut(fsys, "streams", nil); err != nil {
+		if err := stream.Cut(fsys, "streams", nil, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
 		if got := open(t, fsys, small, nil).Streams(); len(got) != 0 {
@@ -421,7 +425,7 @@ func TestCutOfNoEndsRemovesEveryStream(t *testing.T) {
 		}
 	})
 	t.Run("no directory", func(t *testing.T) {
-		if err := stream.Cut(vfs.NewMem(), "streams", nil); err != nil {
+		if err := stream.Cut(vfs.NewMem(), "streams", nil, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
 	})
@@ -460,7 +464,7 @@ func TestCutRefusesStreamsThatLostData(t *testing.T) {
 			mustAppend(t, s, 1, 0, "e0", "e1", "e2")
 			closeStore(t, s)
 			c.change(t, fsys)
-			if err := stream.Cut(fsys, "streams", ends(map[uint64]uint64{1: 3})); !errors.Is(err, stream.ErrMissingData) || !errors.Is(err, diskerr.ErrDataCorrupted) {
+			if err := stream.Cut(fsys, "streams", ends(map[uint64]uint64{1: 3}), 0); !errors.Is(err, stream.ErrMissingData) || !errors.Is(err, diskerr.ErrDataCorrupted) {
 				t.Fatalf("Cut returned %v, want an error with %v and %v", err, stream.ErrMissingData, diskerr.ErrDataCorrupted)
 			}
 		})
@@ -475,7 +479,7 @@ func TestCutRefusesAChangedEventBeforeTheEnd(t *testing.T) {
 	mustAppend(t, s, 1, 0, "e0", "e1")
 	closeStore(t, s)
 	writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte{'x'}, 12)
-	if err := stream.Cut(fsys, "streams", ends(map[uint64]uint64{1: 2})); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, stream.ErrMissingData) {
+	if err := stream.Cut(fsys, "streams", ends(map[uint64]uint64{1: 2}), 0); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, stream.ErrMissingData) {
 		t.Fatalf("Cut returned %v, want an error with %v and without %v", err, diskerr.ErrDataCorrupted, stream.ErrMissingData)
 	}
 }

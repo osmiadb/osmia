@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 // streamNode opens a node in memory on clk, with the metrics in reg when it
@@ -436,9 +437,14 @@ func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
 				// The goroutines of the Table / State layers remove the
 				// files after their flushes.
 				synctest.Wait()
-				for _, sh := range n.dataShards {
-					if _, streams := sh.machine.Layers(); streams.Dropped(uint64(id)) || streams.Len(uint64(id)) != 0 {
-						t.Errorf("after the checkpoint, the stream layer of shard %q still has the dropped stream", sh.id)
+				// A read before the drop finds no event once the Stream
+				// layer removed the dropped stream.
+				for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
+					sh := shardOf(n, tenant)
+					if _, streams := sh.machine.Layers(); streams.Len(uint64(id)) != 0 {
+						t.Errorf("after the drop, the stream layer of shard %q has positions of the dropped stream", sh.id)
+					} else if _, err := streams.ReadPosition(uint64(id), 0, 0); !errors.Is(err, stream.ErrNotFound) {
+						t.Errorf("after the checkpoint, the stream layer of shard %q still has the dropped stream: a read before the drop returned %v", sh.id, err)
 					}
 				}
 			})

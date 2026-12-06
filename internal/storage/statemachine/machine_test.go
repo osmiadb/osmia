@@ -277,7 +277,7 @@ func TestApplyRefusesAnEntryThatCannotFollowTheState(t *testing.T) {
 		{"a range deletion that ends in an end of a stream", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{delRange("\x13", endKey(0)+"\x00")}})},
 		{"a deletion of a position at the end of the stream", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{deleteEvents(1, 0, 2)}})},
 		{"a deletion of a position of a stream with no event", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{deleteEvents(5, 0, 1)}})},
-		{"an append to a stream that the entry dropped", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{dropStream(1), emit(1, 1, "y")}})},
+		{"an append at the old end of a stream that the entry dropped", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{dropStream(1), emit(1, 1, "y")}})},
 		{"a deletion of a position of a stream that the entry dropped", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{dropStream(1), deleteEvents(1, 0, 1)}})},
 	}
 	for _, c := range cases {

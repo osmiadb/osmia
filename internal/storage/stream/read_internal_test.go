@@ -52,7 +52,7 @@ func TestReadPositionHoldsNoLockDuringTheRead(t *testing.T) {
 		t.Fatalf("Append: %v", err)
 	}
 	reads = 0
-	if got, err := s.ReadPosition(1, 1); err != nil || string(got) != "e1" {
+	if got, err := s.ReadPosition(1, 1<<62, 1); err != nil || string(got) != "e1" {
 		t.Errorf("ReadPosition = %q, %v, want e1", got, err)
 	}
 	if reads == 0 {

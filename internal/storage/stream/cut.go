@@ -7,10 +7,12 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
 // ErrMissingData is in the chain of the error of Cut and Open when a
@@ -20,8 +22,13 @@ import (
 var ErrMissingData = errors.New("a stream does not hold the events that a sync made durable")
 
 // Cut cuts the store in the directory dir on fsys back to roots, before
-// Open. roots holds the end and the deleted positions of each stream. Cut
-// removes every stream that has no root, or the end 0, and, in each other
+// Open. roots holds the end and the deleted positions of each stream at the
+// LSN lsn of the durable root of the owner. First, Cut takes each directory
+// that Append moved a dropped stream to: it removes the directory when lsn
+// is at the drop or after it, and otherwise moves the first of them back to
+// the name of the stream, in place of a stream with that ID that came after
+// the drop. Then Cut removes every stream that has no root, or the end 0,
+// and, in each other
 // stream, the segments that start at its end or after it, and the bytes
 // after the last whole record that it keeps of each segment. It also removes
 // each segment whose positions are all deleted, except the last one: such a
@@ -39,14 +46,14 @@ var ErrMissingData = errors.New("a stream does not hold the events that a sync m
 // failed write, removal, or sync has diskerr.ErrWriteFailed, as in the other
 // methods. Cut leaves the names that are not streams and segments to Open,
 // which refuses them.
-func Cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot) error {
-	if err := cut(fsys, dir, roots); err != nil {
-		return fmt.Errorf("cut the stream store in %s back to the roots of %d streams: %w", dir, len(roots), err)
+func Cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN) error {
+	if err := cut(fsys, dir, roots, lsn); err != nil {
+		return fmt.Errorf("cut the stream store in %s back to the roots of %d streams at LSN %d: %w", dir, len(roots), lsn, err)
 	}
 	return nil
 }
 
-func cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot) error {
+func cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN) error {
 	// keep holds the root of each stream that has a position.
 	keep := map[uint64]StreamRoot{}
 	for id, root := range roots {
@@ -66,7 +73,15 @@ func cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot) error {
 			return diskerr.Corrupted(err)
 		}
 	}
-	rootDirty := false
+	rootDirty, err := restoreDropped(fsys, dir, names, lsn)
+	if err != nil {
+		return err
+	}
+	if rootDirty {
+		if names, err = fsys.List(dir); err != nil {
+			return diskerr.Corrupted(err)
+		}
+	}
 	for _, name := range names {
 		id, ok := parseNumber(name)
 		if !ok {
@@ -95,6 +110,53 @@ func cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot) error {
 		return diskerr.WriteFailed(syncDir(fsys, dir))
 	}
 	return nil
+}
+
+// restoreDropped takes each directory of a dropped stream in the directory
+// dir, which holds the names: it removes the directory when lsn is at the
+// drop or after it, and otherwise moves the first of the directories of the
+// stream back to the name of the stream. It reports whether it changed a
+// name.
+func restoreDropped(fsys vfs.FS, dir string, names []string, lsn logentry.LSN) (bool, error) {
+	changed := false
+	restored := map[uint64]bool{}
+	// List sorts the names, so the drops of each stream are in the order of
+	// their LSNs.
+	for _, name := range names {
+		id, drop, ok := parseDroppedName(name)
+		if !ok {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		changed = true
+		if drop <= lsn || restored[id] {
+			if err := vfs.RemoveAll(fsys, path); err != nil {
+				return false, diskerr.WriteFailed(err)
+			}
+			continue
+		}
+		restored[id] = true
+		target := filepath.Join(dir, formatNumber(id))
+		if err := vfs.RemoveAll(fsys, target); err != nil {
+			return false, diskerr.WriteFailed(err)
+		}
+		if err := fsys.Rename(path, target); err != nil {
+			return false, diskerr.WriteFailed(err)
+		}
+	}
+	return changed, nil
+}
+
+// parseDroppedName returns the stream and the LSN of the drop that the name
+// of the directory of a dropped stream names.
+func parseDroppedName(name string) (id uint64, drop logentry.LSN, ok bool) {
+	idPart, dropPart, found := strings.Cut(name, ".")
+	if !found {
+		return 0, 0, false
+	}
+	id, ok1 := parseNumber(idPart)
+	d, ok2 := parseNumber(dropPart)
+	return id, logentry.LSN(d), ok1 && ok2
 }
 
 // cutStream cuts the stream id in the directory path back to root, whose

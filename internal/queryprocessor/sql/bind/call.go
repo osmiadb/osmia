@@ -97,12 +97,6 @@ type scalars struct{}
 
 var scalarKernels = functions.ScalarKernels[scalarKernel](scalars{})
 
-// unbuiltScalar is the kernel of a scalar function that this server does not
-// run: the call fails with UNIMPLEMENTED.
-func unbuiltScalar(c *call) (*Expr, error) {
-	return nil, notBuilt("this server does not run the function " + c.name)
-}
-
 // callForm returns the form of the function f with the * and the DISTINCT
 // of the call e, which takes the number of its arguments. A function has one
 // form with * and one without. It fails with SQL_SYNTAX at the call.

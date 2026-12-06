@@ -95,7 +95,7 @@ func DateTrunc(u Unit, t Timestamp, z Zone) (Timestamp, error) {
 		start = z.instantOf(days*secondsPerDay+secOfDay-secOfDay%60, sec)
 	case UnitHour:
 		start = z.instantOf(days*secondsPerDay+secOfDay-secOfDay%3600, sec)
-	default:
+	case UnitYear, UnitQuarter, UnitMonth, UnitWeek, UnitDay, UnitDayOfWeek:
 		start = z.dayStart(firstDay(u, days))
 	}
 	r, ok := TimestampFromMicros(start * microsPerSecond)

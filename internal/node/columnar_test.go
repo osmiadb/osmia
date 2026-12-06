@@ -185,9 +185,9 @@ func partitionsOf(t *testing.T, n *Node) []columnar.Partition {
 // TestAdvanceTransitionsExpiresTheDaysPastTheirTTL appends rows to two
 // days, makes a checkpoint, and moves the virtual clock past the TTL of the
 // first day. AdvanceTransitions commits one entry that removes the first day
-// alone, and returns after its apply. The part of the day stays on the disk
-// while a View that the test took before holds it, and leaves the disk
-// after the View closes.
+// alone, and returns after its apply. After a checkpoint makes the removal
+// durable, the part of the day stays on the disk while a View that the test
+// took before holds it, and leaves the disk once the View closed.
 func TestAdvanceTransitionsExpiresTheDaysPastTheirTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -245,6 +245,11 @@ func TestAdvanceTransitionsExpiresTheDaysPastTheirTTL(t *testing.T) {
 		if err := n.checkpoint(); err != nil {
 			t.Fatal(err)
 		}
+		// The owner goroutine of the KV Store tells the Columnar Store that
+		// the state without the part is durable after the flush that the
+		// checkpoint waits for, so the part is free to leave only after it
+		// did: the test waits until each goroutine of the node is blocked.
+		synctest.Wait()
 		if got := parts(); !slices.Equal(got, before) {
 			t.Errorf("while a View holds the expired part, the parts are %v, want %v", got, before)
 		}
@@ -254,6 +259,7 @@ func TestAdvanceTransitionsExpiresTheDaysPastTheirTTL(t *testing.T) {
 		if err := held.Close(); err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait()
 		if got := parts(); len(got) != len(before)-1 {
 			t.Errorf("after the View closed, the parts are %v, want one fewer than %v", got, before)
 		}

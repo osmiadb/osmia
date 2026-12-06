@@ -168,7 +168,7 @@ func TestAStatementThatFailsClosesItsCursors(t *testing.T) {
 	}
 	tx := begin(t, l)
 	steps := []Step{step(sql)}
-	_, err = run(tx, batchRun{parsed: parseSteps(t, steps), steps: steps}, nil)
+	_, err = run(tx, &batchRun{parsed: parseSteps(t, steps), steps: steps}, nil)
 	wantReason(t, "the statement that divides by zero", err, reasons.DivisionByZero)
 	if opened, closed, _ := count.counts(); opened != 2 || closed != 2 {
 		t.Errorf("the statement that failed opened %d cursors and closed %d, want 2 and 2", opened, closed)
@@ -200,7 +200,7 @@ func TestAStatementFailsWithTheErrorOfACursor(t *testing.T) {
 		}
 		tx := begin(t, l)
 		steps := []Step{step(lines)}
-		if _, err := run(tx, batchRun{parsed: parseSteps(t, steps), steps: steps}, nil); !errors.Is(err, c.err) {
+		if _, err := run(tx, &batchRun{parsed: parseSteps(t, steps), steps: steps}, nil); !errors.Is(err, c.err) {
 			t.Errorf("the statement whose cursor %s = %v, want %v", c.what, err, c.err)
 		}
 	}

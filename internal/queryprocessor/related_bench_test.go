@@ -113,7 +113,7 @@ func BenchmarkRelatedRowsAfterWrites(b *testing.B) {
 			batch(b, l, step("CREATE TABLE w (id INT64, s STRING, PRIMARY KEY (id))"))
 			tx := begin(b, l)
 			run := func(sql string) []exec.Result {
-				res, err := run(tx, batchRun{parsed: parseSteps(b, []Step{step(sql)}), steps: []Step{step(sql)}}, nil)
+				res, err := run(tx, &batchRun{parsed: parseSteps(b, []Step{step(sql)}), steps: []Step{step(sql)}}, nil)
 				if err != nil {
 					b.Fatalf("run %s: %v", sql, err)
 				}

@@ -243,16 +243,16 @@ func literal(t *testing.T, x types.Value) string {
 	return ""
 }
 
-// The server reads the views of system.server and of the definitions, and
-// no other view of the list.
+// The server reads the views of system.server, of the definitions, and of
+// the Streams, and no other view of the list.
 func TestTheServerBuildsTheViewsOfTheServerAndOfTheDefinitions(t *testing.T) {
-	built := []systemviews.View{systemviews.Server, systemviews.Schemas, systemviews.Tables, systemviews.TableTenants, systemviews.Columns, systemviews.Indexes, systemviews.Constraints}
+	built := []systemviews.View{systemviews.Server, systemviews.Schemas, systemviews.Tables, systemviews.TableTenants, systemviews.Columns, systemviews.Indexes, systemviews.Constraints, systemviews.Streams, systemviews.StreamTenants}
 	for _, v := range systemviews.All() {
 		if got, want := Built(v), slices.Contains(built, v); got != want {
 			t.Errorf("Built(%s) = %v, want %v", v, got, want)
 		}
 	}
-	err := Read(systemviews.Streams, newState().context(t, ""), func([]types.Value) error { return nil })
+	err := Read(systemviews.Consumers, newState().context(t, ""), func([]types.Value) error { return nil })
 	if err == nil {
 		t.Error("a read of a view that the server does not build succeeded")
 	}

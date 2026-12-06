@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -115,6 +116,12 @@ func (m *pageTestTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value
 func (m *pageTestTxn) RecordReadRange(_ txn.Source, _, _ []byte) error { return nil }
 func (m *pageTestTxn) RecordReadKey(_ txn.Source, _ []byte) error      { return nil }
 func (m *pageTestTxn) CatalogBytes() (int64, error)                    { return 0, nil }
+func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string)                          {}
+func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)                         { return nil, nil }
+func (m *pageTestTxn) Emit(catalog.ObjectID, string, logentry.StreamEvent, int) (int, error) { return 0, nil }
+func (m *pageTestTxn) Emits() int                                                         { return 0 }
+func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, bool, string)              {}
+func (m *pageTestTxn) PurgeStreams(string)                                                {}
 func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)          { return 100, nil }
 func (m *pageTestTxn) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
 	m.nextNum++

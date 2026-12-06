@@ -8,7 +8,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -117,38 +116,6 @@ func build(r Ranges, tables []*catalog.Table) ([]logentry.TableDeleteRange, erro
 	return ranges, nil
 }
 
-// tables returns the definition of each table of the catalog c, in the
-// order of their IDs. It finds the IDs in the descriptor keys of view, the
-// state of c. Its reads are not reads of a transaction.
-func tables(view State, c catalog.Reader) ([]*catalog.Table, error) {
-	var ids []catalog.ObjectID
-	err := view.Scan(keys.Descriptor.Tag(), keys.Descriptor.End(), func(key, _ []byte) error {
-		id, err := catalog.DecodeDescriptorKey(key)
-		if err != nil {
-			return err
-		}
-		ids = append(ids, id)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	var out []*catalog.Table
-	for _, id := range ids {
-		d, found, err := c.Descriptor(id)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			return nil, fmt.Errorf("the object %d has a descriptor key, and the catalog has no definition of it", id)
-		}
-		if t, ok := d.(*catalog.Table); ok {
-			out = append(out, t)
-		}
-	}
-	return out, nil
-}
-
 // DeleteRange removes every key from lower up to upper: the keys at the
 // snapshot, and the keys that tx wrote before the call. A key that tx writes
 // after the call stays. tx keeps lower and upper.
@@ -170,7 +137,7 @@ func (t *Tx) DeleteRanges(r Ranges) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
-	tabs, err := tables(writesOver{t: t, state: t.snapshot}, t.Catalog())
+	tabs, _, err := objects(writesOver{t: t, state: t.snapshot}, t.Catalog())
 	if err != nil {
 		return err
 	}

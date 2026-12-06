@@ -52,7 +52,7 @@ const defectNoConflictCheck = "commit_without_conflict_check"
 // else, the key of the record is the only read of the request, and t checks
 // no precondition, as a transaction that only reads commits nothing to check.
 func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
-	if t.writes.empty() && len(t.counterOrder) == 0 && t.record != nil {
+	if t.writes.empty() && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.record != nil {
 		req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: []commitrequest.Range{commitrequest.Point(t.record.Key)}, Catalog: t.snapshot.Catalog().Version()}
 		t.addRecord(&req)
 		t.checked, t.onlyRecord = nil, true
@@ -73,6 +73,9 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		req.Marks = []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}}
 	}
 	req.Marks = append(req.Marks, t.counterMarks()...)
+	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog()); err != nil {
+		return commitrequest.Request{}, nil, err
+	}
 	t.addRecord(&req)
 	req.ChangesCatalog = slices.ContainsFunc(req.Mutations, logentry.ChangesCatalog) ||
 		slices.ContainsFunc(req.Marks, func(m commitrequest.Mark) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: m.Key}) })
@@ -122,7 +125,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version) 
 		return commitrequest.Request{}, err
 	}
 	if t.writes.dependsOnCatalog() {
-		tabs, err := tables(view, c)
+		tabs, _, err := objects(view, c)
 		if err != nil {
 			return commitrequest.Request{}, err
 		}
@@ -134,18 +137,29 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version) 
 	if t.record != nil {
 		req.Writes = append(req.Writes, commitrequest.Point(t.record.Key))
 	}
+	ops, err := t.buildStreamOps(view, c)
+	if err != nil {
+		return commitrequest.Request{}, err
+	}
+	req.StreamOps = ops
 	req.Catalog = v.Version()
 	return req, nil
 }
 
 // addRecord adds to req the mark of the record of the idempotency key of t,
-// and the key of the record to the writes of req, when t has a record.
+// and the key of the record to the writes of req, when t has a record. When
+// the operations of req on the Streams have events, req has the Finalize of
+// t in place of the mark: it completes the results of t, and writes the
+// record with them.
 func (t *Tx) addRecord(req *commitrequest.Request) {
-	if t.record == nil {
-		return
+	if hasEmit(req.StreamOps) {
+		req.Finalize = t.finalize()
+	} else if t.record != nil {
+		req.Marks = append(req.Marks, *t.record)
 	}
-	req.Marks = append(req.Marks, *t.record)
-	req.Writes = append(req.Writes, commitrequest.Point(t.record.Key))
+	if t.record != nil {
+		req.Writes = append(req.Writes, commitrequest.Point(t.record.Key))
+	}
 }
 
 // conflictReads returns the ranges that decide the conflicts of t, in the

@@ -399,10 +399,15 @@ func (s *EngineStore) noRoom() {
 // acquirePace waits until the shared Pool pacer grants a background-step slot,
 // or returns immediately with urgent=true if the next step becomes urgent.
 // proceed is false when there is no step left, the store broke, or Close ran.
+// A wake plans the next step again, and the step keeps its place in the
+// queue of the pacer while it is still not urgent.
 func (s *EngineStore) acquirePace() (proceed, urgent bool) {
+	var w *waiter
+	defer func() { w.leave() }()
 	for {
 		p, err := s.e.Plan()
 		if err != nil {
+			w.leave()
 			s.waitEnd()
 			return false, false
 		}
@@ -412,21 +417,21 @@ func (s *EngineStore) acquirePace() (proceed, urgent bool) {
 		if p.Urgent {
 			return true, true
 		}
-		t := s.pool.pacer.tryAcquire(s.clock)
-		if t.claimed {
+		if w == nil {
+			w = s.pool.pacer.join(s.clock)
+		}
+		claimed, timer := w.poll()
+		if claimed {
 			return true, false
 		}
 		select {
-		case <-t.wait:
-		case <-t.timer:
-			s.pool.pacer.elapsed(s.clock)
+		case <-w.signal:
+		case <-timer:
+			w.elapsed()
 		case <-s.wake:
-			s.pool.pacer.leave(t)
 		case <-s.broken:
-			s.pool.pacer.leave(t)
 			return false, false
 		case <-s.quit:
-			s.pool.pacer.leave(t)
 			return false, false
 		}
 	}

@@ -37,10 +37,13 @@ import (
 // shards, one at a time: it plans a step under the lock of the shard, runs
 // it with no lock held, at the pace of background_speed of the KV Pool
 // unless it is urgent, and commits it under the lock of the shard. A change
-// of the parts of a shard wakes it. A change of the parts also ends the wait
-// of a step for its pace, and the goroutine plans again, so that an urgent
-// step, such as the merge of a day at the stall, never waits behind the pace
-// of a step that is not urgent.
+// of the parts of a shard wakes it. In each round, it runs the urgent steps
+// of all the shards first, and then one step of each shard. A change of the
+// parts while a step waits for its pace plans the steps of all the shards
+// again: when one is urgent, the step that waits leaves its place in the
+// queue of the Pool, and the next round starts, so that an urgent step, such
+// as the merge of a day at the stall, never waits behind the pace of a step
+// that is not urgent. Otherwise the step keeps its place.
 //
 // The leader expires the days of the Append-Only tables with a TTL in
 // rounds: for each Data Shard, a round reads the days of each such table,
@@ -161,38 +164,80 @@ func (n *Node) runColumnarSteps(ctx context.Context) {
 	}
 }
 
-// columnarRound runs one step of each shard that has one, and reports
-// whether one ran.
+// columnarRound runs the urgent step of each shard that has one, and then
+// one step of each shard that has one, and reports whether one ran. When a
+// shard has an urgent step while a step waits for its pace, it ends the
+// round with no more steps, and reports true, so that the next round runs
+// the urgent step first.
 func (n *Node) columnarRound(ctx context.Context) (bool, error) {
 	worked := false
-	for _, sh := range n.shards {
-		sh.applyMu.Lock()
-		st, err := sh.machine.PlanColumnarStep()
-		sh.applyMu.Unlock()
-		if err != nil || st == nil {
+	for _, urgentOnly := range []bool{true, false} {
+		for _, sh := range n.shards {
+			st, err := planColumnarStep(sh)
 			if err != nil {
-				return worked, fmt.Errorf("plan a step of the columnar store of shard %q: %w", sh.id, err)
+				return worked, err
 			}
-			continue
+			if st == nil {
+				continue
+			}
+			if urgentOnly && !st.Urgent {
+				st.Release()
+				continue
+			}
+			ok, err := n.runStep(ctx, sh, st)
+			st.Release()
+			if errors.Is(err, kv.ErrWoken) {
+				return true, nil
+			}
+			if err != nil {
+				return worked, err
+			}
+			worked = worked || ok
 		}
-		ok, err := n.runStep(ctx, sh, st)
-		st.Release()
-		if err != nil {
-			return worked, err
-		}
-		worked = worked || ok
 	}
 	return worked, nil
 }
 
+// planColumnarStep plans the next step of the Columnar Store of sh under
+// the lock of the shard. It returns nil when there is none.
+func planColumnarStep(sh *shardUnit) (*columnar.Step, error) {
+	sh.applyMu.Lock()
+	st, err := sh.machine.PlanColumnarStep()
+	sh.applyMu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("plan a step of the columnar store of shard %q: %w", sh.id, err)
+	}
+	return st, nil
+}
+
+// urgentColumnarStep reports whether a shard has an urgent step, or a plan
+// that fails, which the next round reports.
+func (n *Node) urgentColumnarStep() bool {
+	for _, sh := range n.shards {
+		st, err := planColumnarStep(sh)
+		if err != nil {
+			return true
+		}
+		if st == nil {
+			continue
+		}
+		urgent := st.Urgent
+		st.Release()
+		if urgent {
+			return true
+		}
+	}
+	return false
+}
+
 // runStep runs the step st of sh at the pace of the KV Pool, and commits
-// it. It reports false when ctx ended first. When a change of the parts ends
-// the wait for the pace, it runs nothing, and reports true, so that the
-// round plans again.
+// it. It reports false when ctx ended first. When a shard has an urgent step
+// after a change of the parts while st waits for its pace, it runs nothing,
+// and returns kv.ErrWoken.
 func (n *Node) runStep(ctx context.Context, sh *shardUnit, st *columnar.Step) (bool, error) {
-	done, err := n.pool.Background(ctx, n.o.Clock, st.Urgent, n.colWake)
+	done, err := n.pool.Background(ctx, n.o.Clock, st.Urgent, n.colWake, n.urgentColumnarStep)
 	if errors.Is(err, kv.ErrWoken) {
-		return true, nil
+		return false, err
 	}
 	if err != nil {
 		return false, nil

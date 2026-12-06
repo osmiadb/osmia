@@ -127,8 +127,13 @@ func mustEncode(b []byte, err error) []byte {
 // table of createAppendOnlyTable on Shard 0, and waits for its apply.
 func appendEvents(t *testing.T, n *Node, times ...time.Time) {
 	t.Helper()
-	sh := n.global
-	ans, err := sh.adj.Commit(t.Context(), appendRequest(t, n, times...))
+	appendEventsTo(t, n.global, times...)
+}
+
+// appendEventsTo is appendEvents on the shard sh.
+func appendEventsTo(t *testing.T, sh *shardUnit, times ...time.Time) {
+	t.Helper()
+	ans, err := sh.adj.Commit(t.Context(), appendRequest(t, sh, times...))
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit the append = %+v, %v", ans, err)
 	}
@@ -139,10 +144,9 @@ func appendEvents(t *testing.T, n *Node, times ...time.Time) {
 }
 
 // appendRequest returns the request of an append of one row for each time
-// of times to the table of createAppendOnlyTable on Shard 0.
-func appendRequest(t *testing.T, n *Node, times ...time.Time) commitrequest.Request {
+// of times to the table of createAppendOnlyTable on the shard sh.
+func appendRequest(t *testing.T, sh *shardUnit, times ...time.Time) commitrequest.Request {
 	t.Helper()
-	sh := n.global
 	seqKey, err := keyspace.ColumnarSeqKey(columnarTableID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)

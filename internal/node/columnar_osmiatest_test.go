@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -165,7 +166,7 @@ func TestTheMemoryLimitMakesNewAppendsWaitAndFlushesNothing(t *testing.T) {
 		sa := shardAdjudicator{Adjudicator: n.global.adj, n: n, sh: n.global}
 		before := n.global.log.CommittedLSN()
 		done := make(chan error, 1)
-		req := appendRequest(t, n, day.Add(2*time.Second))
+		req := appendRequest(t, n.global, day.Add(2*time.Second))
 		go func() {
 			ans, err := sa.Commit(t.Context(), req)
 			if err == nil {
@@ -199,7 +200,7 @@ func TestAPriorityMergeRunsWhileAStepWaitsForItsPace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, _ := columnarNode(t, clock.Real{}, nil)
 		createAppendOnlyTable(t, n, 0)
-		done, err := n.pool.Background(t.Context(), clock.Real{}, false, nil)
+		done, err := n.pool.Background(t.Context(), clock.Real{}, false, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -220,4 +221,57 @@ func TestAPriorityMergeRunsWhileAStepWaitsForItsPace(t *testing.T) {
 			t.Errorf("a minute after %d flushes of one day, the merges wrote %d bytes, and the day has %d unmerged parts: the priority merge waits behind the pace of a merge that is not urgent", parts, st.StepBytes[1], st.MaxUnmerged)
 		}
 	})
+}
+
+// TestAPriorityMergeRunsBeforeTheStepsOfTheOtherShards makes the background
+// steps of the Pool owe a pace of about a century. The Data Shard after
+// Global has a merge of one day that is not urgent, and Global a merge of
+// another day that is not urgent. A new part of Global then makes the merge
+// of Global a priority merge, which runs at once, before the step of the
+// other shard, whichever of the two steps waits for its pace at that moment.
+// The case with one more part of the other shard before the new part of
+// Global makes the other step the one that waits.
+func TestAPriorityMergeRunsBeforeTheStepsOfTheOtherShards(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	for _, more := range []bool{false, true} {
+		t.Run(fmt.Sprintf("one more part of the other shard %v", more), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n, _ := columnarNode(t, clock.Real{}, nil)
+				createAppendOnlyTable(t, n, 0)
+				done, err := n.pool.Background(t.Context(), clock.Real{}, false, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				done(1 << 62)
+				const rows = 200
+				part := func(sh *shardUnit, day time.Time, i int) {
+					times := make([]time.Time, rows)
+					for j := range times {
+						times[j] = day.Add(time.Duration(i*rows+j) * time.Second)
+					}
+					appendEventsTo(t, sh, times...)
+					synctest.Wait()
+				}
+				other := n.dataShards[1]
+				first := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+				second := first.AddDate(0, 0, 1)
+				part(other, first, 0)
+				part(other, first, 1)
+				for i := range 3 {
+					part(n.global, second, i)
+				}
+				if more {
+					part(other, first, 2)
+				}
+				part(n.global, second, 3)
+				<-clock.NewTimer(clock.Real{}, time.Minute).C()
+				synctest.Wait()
+				st := n.global.machine.Columnar().Stats()
+				if st.StepBytes[1] == 0 || st.MaxUnmerged >= 3 {
+					t.Errorf("a minute after the fourth part of a day of Global, its merges wrote %d bytes, and the day has %d unmerged parts: the priority merge waits behind the pace of a step of another shard", st.StepBytes[1], st.MaxUnmerged)
+				}
+			})
+		})
+	}
 }

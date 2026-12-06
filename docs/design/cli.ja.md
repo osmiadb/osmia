@@ -10,6 +10,7 @@
 
 * 各コマンドの仕様は、次の節にある。
   * `osmia sql`：[`osmia sql`](#osmia-sql)
+  * `osmia ui`：[`osmia ui`](#osmia-ui)
   * `osmia migrate up`：[`osmia migrate up`](migrations.ja.md#osmia-migrate-up)
   * `osmia migrate status`：[`osmia migrate status`](migrations.ja.md#osmia-migrate-status)
   * `osmia schema inspect`：[`osmia schema inspect`](migrations.ja.md#osmia-schema-inspect)
@@ -83,6 +84,32 @@ osmia sql -f schema.sql
 * `--format json` の値は、`json_object` が値を JSON にする対応（[JSON](expressions.ja.md#json)）で書く。`STRING` 以外のキーを持つ `Map` は、キーの JSON の値を文字列にしたものをキーとするオブジェクトにする（`INT64` の `1` は `"1"`、`BYTES` は Base64）。
 * 数値は、型の文字列の形のとおり、すべての桁を書く。そのため、出力は正確である。ただし、JSON の数値を 64 ビットの浮動小数点数にする読み手は、大きな `DECIMAL`、`INT64`、`UINT64` の桁を失うことがある。そのような値を文字列として読むには、クエリの中で `STRING` に `CAST` する。
 * `--format table` の値の書き方は約束しない。
+
+## `osmia ui`
+
+```sh
+# 読み取り専用の WebUI を起動する（既定の待ち受けは http://127.0.0.1:7680）
+osmia ui --addr 10.0.0.11:7600
+
+# 空いているポートで起動し、待ち受け先を JSON で出力する
+osmia ui --listen 127.0.0.1:0 --format json
+```
+
+稼働中のサーバーまたはクラスタの状態と推移をブラウザで閲覧するための、読み取り専用の WebUI をローカル HTTP サーバーとして起動する（実装する Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）。
+
+* **DB サーバーとの分離：** DB サーバー本体には WebUI を同居させない。サーバーの攻撃表面を増やさず、プライベートネットワークやプライベート CA（`--tls-ca`）を使う本番環境でも、ブラウザに証明書や認証トークンを渡さずに閲覧できるようにするためである。チーム共用の常設画面が必要な場合は、`monitor` ロールのトークンだけを渡した `osmia ui` プロセスを認証プロキシの後ろに置く。
+* **通信と権限：** 公開している gRPC API（`GetServerInfo` と読み取り専用の `Query`）だけを使い、`system` 名前空間のビューだけを読む。書き込みや運用制御の RPC（`ExecuteTx`、`Transaction`、`Settle`、`Consume`、`Control`）は送らない。起動時にサーバーへ接続し、`monitor` または `admin` ロールでシステムビューを読めることを確かめる。接続できない場合、認証に失敗した場合、権限が足りない場合は、終了コード `1` で終了する。
+* **オプション：** リモート操作コマンド共通オプションと、`--listen <アドレス>`（既定値：`127.0.0.1:7680`）を受け付ける。
+  * `--listen` のホストは IP アドレスで書く。`localhost` のような名前は、終了コード `3` のエラーとする。ポートに `0` を指定した場合は、OS が空いているポートを選ぶ。
+  * インスタンス全体を閲覧するコマンドであるため、`--tenant`（`OSMIA_TENANT`）を指定した場合は終了コード `3` のエラーとする。フラグでない引数も終了コード `3` のエラーとする。
+* **起動出力と終了：** 待ち受けを始めたら、`--format json` では `address`（`<host>:<port>`）と `url`（`http://<host>:<port>`）を持つ 1 つの JSON オブジェクトを 1 行で標準出力へ書く。`--format table` の表示文面は約束しない。起動後にサーバーが一時的に応答しなくなった場合（再起動やリーダー交代など）はプロセスを止めず、画面上にエラーを表示して回復後に再開する。`SIGTERM` または `SIGINT` を受けたら、待ち受けと接続を閉じて終了コード `0` で終了する。
+* **HTTP の安全性と秘密の保護：** ブラウザからは `GET` と `HEAD` だけを受け付け、それ以外のメソッドはステータスコード `405` で断る。`Host` ヘッダが待ち受けアドレスと一致しないリクエストおよびクロスサイトの取得（`Sec-Fetch-Site: cross-site`）はステータスコード `403` で断る。`--token` の値は `osmia ui` プロセス内だけで保持し、ブラウザへ送らない。テーブルの行、Stream のイベント、DLQ の中身などのデータの値は取得・表示しない。
+* **表示する内容：** 次の 5 つの領域を、操作ボタンを持たない読み取り専用の画面として表示する。画面の見た目、HTML / CSS / JavaScript、およびブラウザ向けの HTTP パスの形は約束しない（[互換性](operations.ja.md#互換性)）。
+  * **ホーム：** 要注意の状態（応答しないノード、リーダー不在シャード、ディスク空きの不足と見込み、バックアップ遅延、JWKS 取得失敗、接続ワーカーが `0` で未処理イベントがある Consumer、DLQ のイベント）の要約、および選択した期間（直近 1 時間・24 時間・14 日）の資源・稼働量の推移（[`system.node_metrics`](system-views.ja.md#systemnode_metrics)）と上位の文の統計。
+  * **クラスタ・サーバー：** バージョンとアップグレード（`finalized`）の状態、バックアップの遅延、外部 JWT 発行元の鍵取得状態（[`system.server`](system-views.ja.md#systemserver)、[`system.token_issuers`](system-views.ja.md#systemtoken_issuers)）、ノードごとの死活・資源・ディスク空き（[`system.cluster`](system-views.ja.md#systemcluster)）、シャードごとのリーダー・レプリカ・分割・ピン留めの状態（[`system.shards`](system-views.ja.md#systemshards)）。
+  * **クエリ：** 実行中のクエリとトランザクション（[`system.queries`](system-views.ja.md#systemqueries-と-kill-query)）、および期間内の文の統計（[`system.statement_stats`](system-views.ja.md#systemstatement_stats)）。
+  * **イベント・定期実行：** Schedule の状態・前回と次回の予定時刻・スキップ数・送り先 Stream と一致する Consumer（[`system.schedules`](system-views.ja.md#systemschedules)）、Consumer の接続ワーカー数・未処理数・最古の待ち時間・順序キー待ち・DLQ 件数と大きさ（[`system.consumers`](system-views.ja.md#systemconsumers)）、Stream の使用率・時刻指定の予約イベント・どの Consumer にも一致しないイベント（[`system.streams`](system-views.ja.md#systemstreams)）。
+  * **データ・テナント・ジョブ：** テーブルごとの行数・大きさ・`TTL` 設定（[`system.tables`](system-views.ja.md#systemtables)）、テナントごとのテーブル容量と Consumer の待ち・DLQ（[`system.table_tenants`](system-views.ja.md#systemtable_tenants)、[`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants)）、バックグラウンドのジョブの進捗（[`system.jobs`](system-views.ja.md#systemjobs)）。
 
 ## `osmia version`
 

@@ -43,6 +43,11 @@ type Request struct {
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
 	// header, or "" when the request omits it.
 	MinCatalogVersion string `json:"min_catalog_version,omitempty"`
+	// PageChain identifies a multi-request Query pagination walk, or 0 for none.
+	PageChain int `json:"page_chain,omitzero"`
+	// PageProbe says that the request intentionally sends an invalid or
+	// mismatched page_token expecting INVALID_VALUE.
+	PageProbe bool `json:"page_probe,omitempty"`
 	// Steps are the statements of a batch, the one statement of a Query, or
 	// the statements that a Transaction sent. A Transaction decides each
 	// statement after the results of the statements before it, so the start
@@ -51,10 +56,19 @@ type Request struct {
 	Steps []Step `json:"steps,omitempty"`
 }
 
-// Step is one statement of a request, with its parameters.
+// Page directions for paginated steps.
+const (
+	PageForward  = "forward"
+	PageBackward = "backward"
+)
+
+// Step is one statement of a request, with its parameters and optional pagination.
 type Step struct {
-	SQL    string  `json:"sql"`
-	Params []Value `json:"params,omitempty"`
+	SQL       string  `json:"sql"`
+	Params    []Value `json:"params,omitempty"`
+	PageSize  uint32  `json:"page_size,omitzero"`
+	PageToken string  `json:"page_token,omitempty"`
+	PageDir   string  `json:"page_dir,omitempty"`
 }
 
 // Response is the answer of a server to a request that succeeded, or the
@@ -87,9 +101,11 @@ func (r *Request) ttl() time.Duration {
 
 // StepResult is the result of one statement.
 type StepResult struct {
-	Count   uint64    `json:"count"`
-	Columns []Column  `json:"columns,omitempty"`
-	Rows    [][]Value `json:"rows,omitempty"`
+	Count         uint64    `json:"count"`
+	Columns       []Column  `json:"columns,omitempty"`
+	Rows          [][]Value `json:"rows,omitempty"`
+	NextPageToken string    `json:"next_page_token,omitempty"`
+	PrevPageToken string    `json:"prev_page_token,omitempty"`
 }
 
 // Column is a column of a result.

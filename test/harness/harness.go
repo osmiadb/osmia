@@ -61,6 +61,8 @@
 //   - CheckStop checks EL-3 on a recorded stop. A stop after the storage
 //     engine of the test-only build found a violation of one of its
 //     invariants (SE-3, SE-4, SE-5, SE-7, SE-11) is a violation of it.
+//   - CheckPageTokenLeaks checks EL-1 on errors and server log lines so no
+//     page_token marker or opaque token value appears in either.
 //   - CheckOpened checks SE-1 on the Table / State layer that a start opens
 //     after a crash, and CheckViews checks SE-2 on the views that a life
 //     held while it applied later entries.
@@ -174,6 +176,11 @@ const (
 	streamRuleShape uint64 = 1 << 37
 	streamRules     uint64 = 1<<37 + 1
 )
+
+// streamPages is the stream of the paginated requests of worker 0 of a run
+// on a server: worker w reads streamPages + w, so that these requests leave
+// the other streams of the worker as they are.
+const streamPages uint64 = 1 << 38
 
 // Rand returns the stream of random numbers with the number stream.
 func (s Seed) Rand(stream uint64) *rand.Rand {

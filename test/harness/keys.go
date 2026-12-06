@@ -87,7 +87,7 @@ func (p *planner) addKeys(seed Seed, l *txLoad) {
 		var ops []txOp
 		for _, op := range l.workers[w].ops {
 			m, marked := opMarker(op)
-			if !marked || op.decide != nil || op.key != "" || rng.IntN(keyedOneIn) != 0 {
+			if !marked || op.decide != nil || op.pageWalk != nil || op.key != "" || rng.IntN(keyedOneIn) != 0 {
 				ops = append(ops, op)
 				continue
 			}

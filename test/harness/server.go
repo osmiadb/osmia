@@ -338,7 +338,7 @@ type serverProcess struct {
 //
 // When ctl is not nil, the process connects to it, and startServer sends
 // the resume request before it waits for the line.
-func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *controlSocket) (*serverProcess, error) {
+func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *controlSocket, init ...controlRequest) (*serverProcess, error) {
 	specPath := filepath.Join(dir, name)
 	b, err := json.Marshal(spec, jsontext.WithIndent("  "))
 	if err != nil {
@@ -372,7 +372,7 @@ func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *co
 		return nil, fmt.Errorf("start the server process: %w", err)
 	}
 	if ctl != nil {
-		if err := p.resume(ctl); err != nil {
+		if err := p.resume(ctl, init...); err != nil {
 			return nil, errors.Join(err, p.signal(syscall.SIGKILL), p.waitOnly())
 		}
 	}
@@ -381,14 +381,19 @@ func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *co
 	return p, nil
 }
 
-// resume takes the control connection of p from ctl, and sends the resume
-// request on it.
-func (p *serverProcess) resume(ctl *controlSocket) error {
+// resume takes the control connection of p from ctl, applies any init requests,
+// and sends the resume request on it.
+func (p *serverProcess) resume(ctl *controlSocket, init ...controlRequest) error {
 	conn, err := ctl.accept(p.life)
 	if err != nil {
 		return fmt.Errorf("take the control connection of the server process: %w", err)
 	}
 	p.control = newControl(conn)
+	for _, req := range init {
+		if _, err := p.control.do(req); err != nil {
+			return fmt.Errorf("configure the server process before resume: %w", err)
+		}
+	}
 	if _, err := p.control.do(controlRequest{Op: "resume"}); err != nil {
 		return fmt.Errorf("resume the server process: %w", err)
 	}

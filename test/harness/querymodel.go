@@ -66,10 +66,11 @@ type readSpec struct {
 }
 
 // sortColumn is a column of ORDER BY: the name of a column of the result,
-// and whether it sorts in the descending order.
+// whether it sorts in the descending order, and whether NULL comes first.
 type sortColumn struct {
-	name string
-	desc bool
+	name       string
+	desc       bool
+	nullsFirst bool
 }
 
 // readOf returns the query q of the load. It returns an error that wraps
@@ -87,10 +88,17 @@ func readOf(q *syntax.Query) (readSpec, error) {
 	}
 	for _, o := range q.OrderBy {
 		ref, ok := o.Expr.(*syntax.ColumnRef)
-		if !ok || len(ref.Parts) != 1 || o.Nulls != 0 {
+		if !ok || len(ref.Parts) != 1 {
 			return readSpec{}, notRunForm("an item of ORDER BY that is not the name of a column of the result")
 		}
-		spec.order = append(spec.order, sortColumn{name: ref.Parts[0].Name, desc: o.Desc})
+		nullsFirst := o.Desc
+		switch o.Nulls {
+		case syntax.NullsFirst:
+			nullsFirst = true
+		case syntax.NullsLast:
+			nullsFirst = false
+		}
+		spec.order = append(spec.order, sortColumn{name: ref.Parts[0].Name, desc: o.Desc, nullsFirst: nullsFirst})
 	}
 	s := q.Selects[0]
 	if len(q.Selects) == 1 && len(q.With) == 0 && q.Limit == nil && s.From != nil && s.From.Unnest == nil &&
@@ -860,13 +868,14 @@ func (qr *queryRun) cut(q *syntax.Query, rel relation) (relation, error) {
 // ORDER BY of q, and the order of two rows by ORDER BY.
 func sorted(q *syntax.Query, rel relation) ([][]Value, func(a, b []Value) int, error) {
 	type key struct {
-		pos  int
-		desc bool
+		pos        int
+		desc       bool
+		nullsFirst bool
 	}
 	keys := make([]key, len(q.OrderBy))
 	for k, o := range q.OrderBy {
 		ref, ok := o.Expr.(*syntax.ColumnRef)
-		if !ok || len(ref.Parts) != 1 || o.Nulls != 0 {
+		if !ok || len(ref.Parts) != 1 {
 			return nil, nil, notRunForm("an item of ORDER BY that is not the name of a column of the result")
 		}
 		pos := -1
@@ -882,12 +891,19 @@ func sorted(q *syntax.Query, rel relation) ([][]Value, func(a, b []Value) int, e
 		if pos < 0 {
 			return nil, nil, notRunForm("ORDER BY of %s, which is no column of the result", ref.Parts[0].Name)
 		}
-		keys[k] = key{pos: pos, desc: o.Desc}
+		nullsFirst := o.Desc
+		switch o.Nulls {
+		case syntax.NullsFirst:
+			nullsFirst = true
+		case syntax.NullsLast:
+			nullsFirst = false
+		}
+		keys[k] = key{pos: pos, desc: o.Desc, nullsFirst: nullsFirst}
 	}
 	var cerr error
 	order := func(a, b []Value) int {
 		for _, k := range keys {
-			c, err := sortOrder(a[k.pos], b[k.pos], k.desc)
+			c, err := sortOrderWithNulls(a[k.pos], b[k.pos], k.desc, k.nullsFirst)
 			if err != nil {
 				cerr = err
 			}
@@ -905,24 +921,26 @@ func sorted(q *syntax.Query, rel relation) ([][]Value, func(a, b []Value) int, e
 	return rows, order, nil
 }
 
-// sortOrder returns the order of the values a and b of one column of
-// ORDER BY: by their values, the other way round with desc, and NULL after
-// every value in an ascending order, and before every value in a
-// descending one.
-func sortOrder(a, b Value, desc bool) (int, error) {
-	c := 0
+// sortOrderWithNulls returns the order of the values a and b of one column of
+// ORDER BY with explicit NULL placement.
+func sortOrderWithNulls(a, b Value, desc, nullsFirst bool) (int, error) {
 	switch {
 	case a.isNull() && b.isNull():
 		return 0, nil
 	case a.isNull():
-		c = 1
-	case b.isNull():
-		c = -1
-	default:
-		var err error
-		if c, err = compareValues(a, b); err != nil {
-			return 0, err
+		if nullsFirst {
+			return -1, nil
 		}
+		return 1, nil
+	case b.isNull():
+		if nullsFirst {
+			return 1, nil
+		}
+		return -1, nil
+	}
+	c, err := compareValues(a, b)
+	if err != nil {
+		return 0, err
 	}
 	if desc {
 		c = -c

@@ -753,6 +753,24 @@ func (b *batchRun) read(q *syntax.Query, params []Value) (*relation, error) {
 	return &res, nil
 }
 
+// readPaged returns the full sorted pagedRelation for a paginated read q with
+// params on the current state of the batch.
+func (b *batchRun) readPaged(q *syntax.Query, params []Value) (pagedRelation, error) {
+	spec, err := readOf(q)
+	if err != nil {
+		return pagedRelation{}, err
+	}
+	ps, err := evalPaged(b.queries(params), q, spec)
+	if err != nil {
+		return pagedRelation{}, err
+	}
+	if !ps.ok {
+		return pagedRelation{}, &failError{fails: ps.fails, what: "the paginated read"}
+	}
+	b.fails |= ps.fails
+	return ps, nil
+}
+
 // resultValue returns v, a value of an expression that a read returns, as
 // the checks compare it: a FLOAT64 of -0 is 0. The rules keep -0 out of the
 // values that a column holds, and do not say whether an expression gives -0

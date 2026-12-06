@@ -147,6 +147,23 @@ func diffResponses(want, got *Response, steps []Step) string {
 		if !slices.Equal(w.Columns, g.Columns) {
 			return fmt.Sprintf("gives the columns %v for statement %d, and %v in the serial run", w.Columns, j, g.Columns)
 		}
+		if j < len(steps) && steps[j].PageSize > 0 {
+			if len(w.Rows) != len(g.Rows) {
+				return fmt.Sprintf("gives %d rows for paginated statement %d, and %d in the serial run", len(w.Rows), j, len(g.Rows))
+			}
+			for r := range w.Rows {
+				if a, b := rowText(w.Rows[r]), rowText(g.Rows[r]); a != b {
+					return fmt.Sprintf("gives row %d %s for paginated statement %d, and %s in the serial run", r, a, j, b)
+				}
+			}
+			if (w.NextPageToken != "") != (g.NextPageToken != "") {
+				return fmt.Sprintf("gives next_page_token=%t for paginated statement %d, and %t in the serial run", w.NextPageToken != "", j, g.NextPageToken != "")
+			}
+			if (w.PrevPageToken != "") != (g.PrevPageToken != "") {
+				return fmt.Sprintf("gives prev_page_token=%t for paginated statement %d, and %t in the serial run", w.PrevPageToken != "", j, g.PrevPageToken != "")
+			}
+			continue
+		}
 		if j < len(steps) && anyRows(steps[j].SQL) {
 			if len(w.Rows) != len(g.Rows) {
 				return fmt.Sprintf("gives %d rows for statement %d, with LIMIT and without ORDER BY, and %d in the serial run", len(w.Rows), j, len(g.Rows))

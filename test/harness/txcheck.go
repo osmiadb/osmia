@@ -87,7 +87,8 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 		ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, genRows: map[logentry.LSN][]genRow{}, numbers: map[logentry.LSN]map[string][]Value{},
 		given: map[string]map[string]logentry.LSN{}, skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{},
-		scenes: Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0},
+		matchedLSN: map[int]logentry.LSN{},
+		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
 		multiShard: shardOf != nil, shardOf: shardOf,
 	}
 	if err := c.readRequests(); err != nil {
@@ -99,10 +100,15 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 		}
 	}
 	c.assignMultiCommitOps()
+	c.buildTokenBounds()
 	c.checkEntryReads()
 	c.checkOutcomes()
 	c.checkKeys(c.done())
 	if err := c.checkReads(); err != nil {
+		return nil, err
+	}
+	c.checkPageChains()
+	if err := c.checkSingleSnapshotPagination(); err != nil {
 		return nil, err
 	}
 	c.checkOrders()
@@ -133,6 +139,9 @@ type txChecker struct {
 	multiAssigned map[logentry.LSN]bool
 	skipSerial    map[logentry.LSN]bool
 	entryReads    []entryReadCheck
+	entryPages    []entryPageCheck
+	tokenBounds   map[string]pageBoundary
+	matchedLSN    map[int]logentry.LSN
 	// lsns are the LSNs of the commits, in order, and leaderTime holds the
 	// leader time of each.
 	lsns       []logentry.LSN
@@ -356,6 +365,17 @@ type entryReadCheck struct {
 	step int
 	what string
 	res  *relation
+}
+
+// entryPageCheck holds a paginated read produced by re-executing step of op at
+// lsn against the model before lsn, checked against the client response after
+// token boundaries and multi-commit assignments are resolved.
+type entryPageCheck struct {
+	lsn      logentry.LSN
+	op       int
+	step     int
+	stepSpec Step
+	ps       pagedRelation
 }
 
 // committedWithoutReset reports whether at holds two commits that are not
@@ -614,26 +634,58 @@ func results(op Op) []StepResult {
 // checkEntryReads compares each recorded model read result from checkEntry
 // against the client response of the operation matched to that commit.
 func (c *txChecker) checkEntryReads() {
-	for _, rc := range c.entryReads {
-		opIdx := rc.op
+	resolveOp := func(lsn logentry.LSN, op int) (int, []StepResult, bool) {
+		opIdx := op
 		var got []StepResult
 		switch {
-		case c.group[rc.op] < 0:
-			got = results(c.ops[rc.op])
-		case len(c.committed[rc.op]) == 1:
-			got = c.entryResults(rc.op)
+		case c.group[op] < 0:
+			got = results(c.ops[op])
+		case len(c.committed[op]) == 1:
+			got = c.entryResults(op)
 		default:
-			if !c.multiAssigned[rc.lsn] {
-				continue
+			if !c.multiAssigned[lsn] {
+				return 0, nil, false
 			}
-			opIdx = c.commitOp[rc.lsn]
+			opIdx = c.commitOp[lsn]
 			got = results(c.ops[opIdx])
 		}
-		if rc.step >= len(got) {
+		return opIdx, got, true
+	}
+	for _, rc := range c.entryReads {
+		opIdx, got, ok := resolveOp(rc.lsn, rc.op)
+		if !ok || rc.step >= len(got) {
 			continue
 		}
 		if seen := resultSet(got[rc.step].Rows); !rc.res.gives(seen) {
 			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, which returned other rows than the state before the entry has: %s", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, describeRowDiff("the "+rc.what, seen, "the state", rowSet(rc.res.rows)))
+		}
+	}
+	stepBoundsByLSN := map[logentry.LSN]map[string]pageBoundary{}
+	for _, pc := range c.entryPages {
+		opIdx, got, ok := resolveOp(pc.lsn, pc.op)
+		if !ok || pc.step >= len(got) {
+			continue
+		}
+		sb := stepBoundsByLSN[pc.lsn]
+		if sb == nil {
+			sb = map[string]pageBoundary{}
+			stepBoundsByLSN[pc.lsn] = sb
+		}
+		var b *pageBoundary
+		if pc.stepSpec.PageToken != "" {
+			if tb, found := sb[pc.stepSpec.PageToken]; found {
+				b = &tb
+			} else if tb, found := c.tokenBounds[pc.stepSpec.PageToken]; found {
+				b = &tb
+			}
+		}
+		mismatch, err := matchPageResult(pc.ps, pc.stepSpec, got[pc.step], c.ops[opIdx].Request.Method, b, sb)
+		if err != nil {
+			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has paginated read %d that cannot be verified: %v", pc.lsn, c.ops[opIdx].ID, pc.step, err)
+			continue
+		}
+		if mismatch != "" {
+			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has paginated read %d, which disagrees with the state before the entry: %s", pc.lsn, c.ops[opIdx].ID, pc.step, mismatch)
 		}
 	}
 }
@@ -655,6 +707,22 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	b.ids = &recorded{rows: c.genRows[lsn], calls: map[types.Kind]int{}}
 	b.numbers = maps.Clone(c.numbers[lsn])
 	for j, s := range c.statements[i] {
+		if op.Request.Steps[j].PageSize > 0 {
+			if q, ok := s.(*syntax.Query); ok {
+				ps, err := b.readPaged(q, op.Request.Steps[j].Params)
+				if errors.Is(err, errNotRun) {
+					return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+				}
+				if err != nil {
+					add("TX-3", "has its paginated statement %d, which fails on the state before the entry: %v", j, err)
+					return nil
+				}
+				c.entryPages = append(c.entryPages, entryPageCheck{
+					lsn: lsn, op: i, step: j, stepSpec: op.Request.Steps[j], ps: ps,
+				})
+				continue
+			}
+		}
 		res, err := b.run(s, op.Request.Steps[j].Params)
 		if errors.Is(err, errNotRun) {
 			return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
@@ -1091,6 +1159,10 @@ type observation struct {
 	params []Value
 	exists bool
 	rows   []string
+	// step, method, and result are populated for paginated reads (step.PageSize > 0).
+	step   Step
+	method string
+	result StepResult
 }
 
 // observations returns what the reads of operation i saw. A replayed
@@ -1111,7 +1183,7 @@ func (c *txChecker) observations(i int) ([]observation, error) {
 		if err != nil {
 			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
-		o := observation{spec: spec, tenant: op.Request.Tenant, params: op.Request.Steps[j].Params}
+		o := observation{spec: spec, tenant: op.Request.Tenant, params: op.Request.Steps[j].Params, step: op.Request.Steps[j], method: op.Request.Method}
 		res := results(op)
 		switch {
 		case op.Outcome == OK && len(res) != len(c.statements[i]):
@@ -1120,7 +1192,7 @@ func (c *txChecker) observations(i int) ([]observation, error) {
 			// A read without FROM reads no state. The values of NOW() and
 			// uuidv7() that it returns are checked by checkIDs.
 		case j < len(res):
-			o.exists, o.rows = true, resultSet(res[j].Rows)
+			o.exists, o.rows, o.result = true, resultSet(res[j].Rows), res[j]
 			out = append(out, o)
 		case op.Request.Method == MethodQuery && op.Outcome == Fail && op.Reason == reasons.ObjectNotFound.Reason():
 			out = append(out, o)
@@ -1141,7 +1213,7 @@ func (c *txChecker) checkReads() error {
 			continue
 		}
 		lower, upper, last := c.window(i, done)
-		found, err := c.matchIn(obs, lower, upper)
+		matched, found, err := c.matchIn(obs, lower, upper)
 		if err != nil {
 			return fmt.Errorf("operation %d: %w", op.ID, err)
 		}
@@ -1152,6 +1224,7 @@ func (c *txChecker) checkReads() error {
 			}
 		}
 		if found {
+			c.matchedLSN[i] = matched
 			continue
 		}
 		invariant := "TX-4"
@@ -1189,6 +1262,20 @@ func (c *txChecker) checkOrders() {
 			if err != nil || len(spec.order) == 0 {
 				continue
 			}
+			if op.Request.Steps[j].PageSize > 0 {
+				// Paginated queries may omit ORDER BY columns from SELECT;
+				// their full order is verified against the reference model.
+				allPresent := true
+				for _, o := range spec.order {
+					if slices.IndexFunc(res[j].Columns, func(col Column) bool { return col.Name == o.name }) < 0 {
+						allPresent = false
+						break
+					}
+				}
+				if !allPresent {
+					continue
+				}
+			}
 			if problem := orderProblem(res[j], spec.order); problem != "" {
 				c.add("TX-3", "statement %d of operation %d returned its rows out of the order of its ORDER BY: %s", j, op.ID, problem)
 			}
@@ -1219,7 +1306,7 @@ func orderProblem(res StepResult, order []sortColumn) string {
 		c := 0
 		for k, p := range pos {
 			var err error
-			if c, err = sortOrder(a[p], b[p], order[k].desc); err != nil {
+			if c, err = sortOrderWithNulls(a[p], b[p], order[k].desc, order[k].nullsFirst); err != nil {
 				return fmt.Sprintf("the rows %d and %d have values of ORDER BY without an order: %v", r-1, r, err)
 			}
 			if c != 0 {
@@ -1283,14 +1370,14 @@ func (c *txChecker) upper(i int) logentry.LSN {
 }
 
 // matchIn reports whether the observations are the state at one LSN from
-// lower to upper.
-func (c *txChecker) matchIn(obs []observation, lower, upper logentry.LSN) (bool, error) {
+// lower to upper, returning that LSN when found.
+func (c *txChecker) matchIn(obs []observation, lower, upper logentry.LSN) (logentry.LSN, bool, error) {
 	for _, lsn := range c.model.changes(obs, lower, upper) {
-		if ok, err := c.model.matches(obs, lsn); ok || err != nil {
-			return ok, err
+		if ok, err := c.model.matches(obs, lsn, c.tokenBounds); ok || err != nil {
+			return lsn, ok, err
 		}
 	}
-	return false, nil
+	return 0, false, nil
 }
 
 // matchBefore returns the last LSN before lower whose state the observations
@@ -1301,7 +1388,7 @@ func (c *txChecker) matchBefore(obs []observation, lower logentry.LSN) (logentry
 	}
 	lsns := c.model.changes(obs, 0, lower-1)
 	for k := len(lsns) - 1; k >= 0; k-- {
-		if ok, err := c.model.matches(obs, lsns[k]); ok || err != nil {
+		if ok, err := c.model.matches(obs, lsns[k], c.tokenBounds); ok || err != nil {
 			return lsns[k], ok, err
 		}
 	}
@@ -1800,8 +1887,43 @@ func appendName(names []string, m *txModel, id catalog.ObjectID) []string {
 // matches reports whether each observation is the state of its tables at
 // lsn: whether the read can succeed on that state, and return the rows of
 // the observation.
-func (m *txModel) matches(obs []observation, lsn logentry.LSN) (bool, error) {
+func (m *txModel) matches(obs []observation, lsn logentry.LSN, tokenBounds map[string]pageBoundary) (bool, error) {
+	stepBounds := map[string]pageBoundary{}
 	for _, o := range obs {
+		if o.step.PageSize > 0 {
+			qr := newQueryRun(m.source(lsn, o.tenant), evaluator{params: o.params, ids: anyVolatile{}, everyTenant: o.tenant == ""})
+			ps, err := evalPaged(qr, o.spec.q, o.spec)
+			if errors.Is(err, errNoTable) {
+				if o.exists {
+					return false, nil
+				}
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+			if !o.exists || !ps.ok {
+				return false, nil
+			}
+			var b *pageBoundary
+			if o.step.PageToken != "" {
+				if tb, ok := stepBounds[o.step.PageToken]; ok {
+					b = &tb
+				} else if tb, ok := tokenBounds[o.step.PageToken]; ok {
+					b = &tb
+				} else {
+					return false, nil
+				}
+			}
+			mismatch, err := matchPageResult(ps, o.step, o.result, o.method, b, stepBounds)
+			if err != nil {
+				return false, err
+			}
+			if mismatch != "" {
+				return false, nil
+			}
+			continue
+		}
 		if o.spec.whole != "" && o.exists {
 			// The rows of a read of a whole table without a tenant ID are
 			// all the rows of the table.

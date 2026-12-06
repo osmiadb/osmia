@@ -135,6 +135,18 @@ const (
 	// SceneCrossTenantMultiShardQuery is a Query with empty tenant reading a
 	// tenant-partitioned table across Data Shards.
 	SceneCrossTenantMultiShardQuery = "cross_tenant_multi_shard_query"
+	// ScenePaginatedQueryOverlapsWrites is a multi-page paginated read whose
+	// target table and tenant overlap an INSERT or DELETE of another worker.
+	ScenePaginatedQueryOverlapsWrites = "paginated_query_overlaps_writes"
+	// SceneInteractiveSameSnapshotPagination is a multi-page forward/backward
+	// paginated read inside an interactive Transaction reading one consistent
+	// snapshot while another worker commits target-row mutations between pages.
+	SceneInteractiveSameSnapshotPagination = "interactive_same_snapshot_pagination"
+	// SceneSQLCLIPaginationPastSnapshotLimit is a non-interactive
+	// osmia sql --page-size continuous extraction completing with exit code 0
+	// across server clock advances exceeding the 5-minute SNAPSHOT_EXPIRED
+	// limit between pages.
+	SceneSQLCLIPaginationPastSnapshotLimit = "sql_cli_pagination_past_snapshot_limit"
 )
 
 // The scenes of the storage engine of the Table / State layer. The harness
@@ -194,6 +206,7 @@ var TxSceneNames = []string{
 	SceneTenantsOverlap, SceneDDLDMLMixRejected, SceneTenantSharedRejected, ScenePurgeAndWrites, SceneKillAfterPurge,
 	SceneInteractiveConflict, SceneCutAfterCommit, SceneResendUnknown, SceneSameKeyAtOnce,
 	SceneResendAfterTTL, SceneBeginWaitsForKey, SceneSameKeyOtherTenant, SceneCrossTenantMultiShardQuery,
+	ScenePaginatedQueryOverlapsWrites, SceneInteractiveSameSnapshotPagination, SceneSQLCLIPaginationPastSnapshotLimit,
 }
 
 // SceneNames are the names of the scenes that CountScenes counts.
@@ -297,6 +310,7 @@ func countTxScenes(ops []Op, events int) Scenes {
 	s := Scenes{
 		SceneTxConflict: 0, SceneBatchUnknown: 0, SceneDDLAndDML: 0, SceneCreatesOfOneName: 0, SceneTenantsOverlap: 0, SceneDDLDMLMixRejected: 0, SceneTenantSharedRejected: 0, ScenePurgeAndWrites: 0,
 		SceneInteractiveConflict: 0, SceneCutInRequest: 0, SceneCutAfterCommit: 0, SceneCrossTenantMultiShardQuery: 0,
+		ScenePaginatedQueryOverlapsWrites: 0,
 	}
 	type batch struct {
 		op        Op
@@ -306,7 +320,22 @@ func countTxScenes(ops []Op, events int) Scenes {
 		// purged are the tenants of the PURGE TENANT statements.
 		purged []string
 	}
+	type insDelWrite struct {
+		worker, life, invoked, end int
+		tenant                     string
+		tables                     []string
+	}
+	type pageChainSpan struct {
+		worker, life, start, end int
+		tenant, table            string
+		pages                    int
+	}
+	type chainIDKey struct {
+		life, worker, chain int
+	}
 	var batches []batch
+	var insDelWrites []insDelWrite
+	pageChains := map[chainIDKey]*pageChainSpan{}
 	for _, op := range ops {
 		if op.Request == nil {
 			continue
@@ -325,6 +354,32 @@ func countTxScenes(ops []Op, events int) Scenes {
 		}
 		if crossTenantMultiShardQuery(op) {
 			s[SceneCrossTenantMultiShardQuery]++
+		}
+		end := op.Ended
+		if end < 0 {
+			end = events
+		}
+		if op.Request.Method == MethodQuery && op.Request.PageChain > 0 && len(op.Request.Steps) == 1 && op.Request.Steps[0].PageSize > 0 {
+			if tbl := queryTargetTable(op.Request.Steps[0].SQL); tbl != "" {
+				ck := chainIDKey{life: op.Request.Life, worker: op.Worker, chain: op.Request.PageChain}
+				sp := pageChains[ck]
+				if sp == nil {
+					sp = &pageChainSpan{worker: op.Worker, life: op.Request.Life, start: op.Invoked, end: end, tenant: op.Request.Tenant, table: tbl}
+					pageChains[ck] = sp
+				} else {
+					sp.start = min(sp.start, op.Invoked)
+					sp.end = max(sp.end, end)
+				}
+				sp.pages++
+			}
+		}
+		if op.Request.Method == MethodExecuteTx || op.Request.Method == MethodTransaction {
+			if tbls := insertOrDeleteTables(op.Request.Steps); len(tbls) > 0 {
+				insDelWrites = append(insDelWrites, insDelWrite{
+					worker: op.Worker, life: op.Request.Life, invoked: op.Invoked, end: end,
+					tenant: op.Request.Tenant, tables: tbls,
+				})
+			}
 		}
 		if op.Request.Method != MethodExecuteTx {
 			continue
@@ -390,7 +445,67 @@ func countTxScenes(ops []Op, events int) Scenes {
 			s[ScenePurgeAndWrites]++
 		}
 	}
+	for _, sp := range pageChains {
+		if sp.pages < 2 {
+			continue
+		}
+		for _, w := range insDelWrites {
+			if w.worker == sp.worker || w.life != sp.life || w.tenant != sp.tenant || sp.start > w.end || w.invoked > sp.end {
+				continue
+			}
+			if slices.Contains(w.tables, sp.table) {
+				s[ScenePaginatedQueryOverlapsWrites]++
+				break
+			}
+		}
+	}
 	return s
+}
+
+// queryTargetTable returns the single FROM table name of a paginated SELECT,
+// or "" if sql does not parse as one.
+func queryTargetTable(sql string) string {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return ""
+	}
+	q, ok := p.Statement.(*syntax.Query)
+	if !ok || len(q.Selects) != 1 || q.Selects[0].From == nil {
+		return ""
+	}
+	name, _, ferr := fromName(q.Selects[0].From.First)
+	if ferr != nil {
+		return ""
+	}
+	return name
+}
+
+// insertOrDeleteTables returns the distinct non-marker target table names of
+// INSERT or DELETE statements in steps.
+func insertOrDeleteTables(steps []Step) []string {
+	var out []string
+	for _, step := range steps {
+		p, err := syntax.Parse(step.SQL)
+		if err != nil {
+			continue
+		}
+		var name string
+		switch st := p.Statement.(type) {
+		case *syntax.Insert:
+			name = st.Table.Name.Name
+		case *syntax.Delete:
+			if st.Table != nil {
+				name = st.Table.Name.Name
+			}
+		}
+		if name == "" || name == markerTable || name == tenantMarkerTable {
+			continue
+		}
+		if !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // purgedTenant returns the tenant ID of the statement PURGE TENANT step of

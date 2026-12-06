@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -179,8 +180,8 @@ type txLoad struct {
 	// the others. dropped are the names of the tables that batches of the
 	// load drop and create again. The setup creates them. tenantTables are
 	// the names of the tables of the data with a tenant column, which no
-	// batch drops.
-	tables, dropped, tenantTables []string
+	// batch drops. tenants are the tenant IDs of the load.
+	tables, dropped, tenantTables, tenants []string
 	// setup are the batches that create the tables and populate initial rows
 	// before the workers start.
 	setup []txOp
@@ -228,10 +229,29 @@ type txOp struct {
 	// probe says that the request is an intentional boundary test that
 	// expects INVALID_REQUEST.
 	probe bool
+	// pageProbe says that the request is an intentional invalid/mismatched
+	// page_token test that expects INVALID_VALUE.
+	pageProbe bool
+	// pageChain identifies a multi-request Query pagination walk, or 0.
+	pageChain int
+	// pageWalk, when non-nil, executes a multi-page forward/backward walk.
+	pageWalk *pageWalk
 	// minLatestCatalog asks the worker to attach the latest catalog version
 	// seen from a prior DDL response via x-osmia-min-catalog-version.
 	minLatestCatalog  bool
 	minCatalogVersion string
+}
+
+// pageWalk describes a multi-page forward and optional backward paginated read
+// executed across Query, ExecuteTx, or interactive Transaction.
+type pageWalk struct {
+	chainID         int
+	backward        bool
+	maxPages        int
+	yield           bool
+	trailing        []Step
+	invalidProbeSQL string
+	useMarkerToken  bool
 }
 
 // planner makes the requests of the load. It gives each batch that writes
@@ -262,6 +282,8 @@ type planner struct {
 	exKeyRow    int64
 	// rules is the shape of the load of the rules of the tables.
 	rules *ruleLoad
+	// pageChains assigns unique IDs to multi-request Query pagination walks.
+	pageChains int
 }
 
 // newTxLoad returns the load that seed decides.
@@ -301,7 +323,7 @@ func newTxLoad(seed Seed) txLoad {
 	typeShape := seed.Rand(streamTypeShape)
 	p.types = newTypeLoad(typeShape, p.hot)
 	p.rules = newRuleLoad(seed.Rand(streamRuleShape), p.contended)
-	l := txLoad{tables: p.tables, dropped: p.dropped, tenantTables: p.tenantTables, types: p.types}
+	l := txLoad{tables: p.tables, dropped: p.dropped, tenantTables: p.tenantTables, tenants: p.tenants, types: p.types}
 	ddlSteps := []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}
 	for _, name := range slices.Concat(p.tables[:created], p.tenantTables[:setupTenantTables], p.dropped) {
 		ddlSteps = append(ddlSteps, Step{SQL: createData(name, false)})
@@ -337,6 +359,7 @@ func newTxLoad(seed Seed) txLoad {
 		exprs := seed.Rand(streamExprs + uint64(w))
 		queries := seed.Rand(streamQueries + uint64(w))
 		rules := seed.Rand(streamRules + uint64(w))
+		pages := seed.Rand(streamPages + uint64(w))
 		tw := txWorker{entry: EntryGRPC}
 		if rng.IntN(2) == 1 {
 			tw.entry = EntryHTTPJSON
@@ -369,6 +392,9 @@ func newTxLoad(seed Seed) txLoad {
 					op.limit = time.Duration(1 + rules.Int64N(int64(2*time.Millisecond)))
 				}
 				tw.ops = append(tw.ops, op)
+			}
+			if pages.IntN(pageOpOneIn) == 0 {
+				tw.ops = append(tw.ops, p.pageOp(pages))
 			}
 			op := p.next(rng, created)
 			if rng.IntN(100) < 3 {
@@ -868,7 +894,12 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 			if err != nil {
 				return nil, err
 			}
-			in.Statements = append(in.Statements, &osmiav1.SqlStep{Sql: s.SQL, Params: params})
+			in.Statements = append(in.Statements, &osmiav1.SqlStep{
+				Sql:       s.SQL,
+				Params:    params,
+				PageSize:  s.PageSize,
+				PageToken: s.PageToken,
+			})
 		}
 		callCtx, info := connect.NewClientContext(ctx)
 		if req.MinCatalogVersion != "" {
@@ -887,6 +918,8 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 			if err != nil {
 				return nil, err
 			}
+			sr.NextPageToken = r.GetNextPageToken()
+			sr.PrevPageToken = r.GetPrevPageToken()
 			res.Results = append(res.Results, sr)
 		}
 		return res, nil
@@ -902,12 +935,19 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if req.MinCatalogVersion != "" {
 			info.RequestHeader().Set("x-osmia-min-catalog-version", req.MinCatalogVersion)
 		}
-		stream, err := c.db.Query(callCtx, &osmiav1.QueryRequest{Sql: req.Steps[0].SQL, Params: params, Tenant: req.Tenant})
+		stream, err := c.db.Query(callCtx, &osmiav1.QueryRequest{
+			Sql:       req.Steps[0].SQL,
+			Params:    params,
+			Tenant:    req.Tenant,
+			PageSize:  req.Steps[0].PageSize,
+			PageToken: req.Steps[0].PageToken,
+		})
 		if err != nil {
 			return nil, err
 		}
 		var cols []*osmiav1.Column
 		var rows []*osmiav1.Row
+		var nextTok, prevTok string
 		for first := true; ; first = false {
 			part, err := stream.Receive()
 			if errors.Is(err, io.EOF) {
@@ -920,6 +960,8 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 				cols = part.GetColumns()
 			}
 			rows = append(rows, part.GetRows()...)
+			nextTok = part.GetNextPageToken()
+			prevTok = part.GetPrevPageToken()
 		}
 		if err := stream.Close(); err != nil {
 			return nil, err
@@ -928,6 +970,8 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if err != nil {
 			return nil, err
 		}
+		sr.NextPageToken = nextTok
+		sr.PrevPageToken = prevTok
 		return &Response{Results: []StepResult{sr}}, nil
 	}
 	return nil, fmt.Errorf("the harness has no request with the method %q", req.Method)
@@ -1054,7 +1098,13 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 		if p.minLatestCatalog && lastCatalogVersion != "" {
 			p.minCatalogVersion = lastCatalogVersion
 		}
-		o, ver, err := c.sendOp(ctx, life, w, p, rec)
+		if p.pageWalk != nil && p.method != MethodTransaction {
+			if err := c.sendPageWalk(ctx, life, w, p, rec); err != nil {
+				return err
+			}
+			continue
+		}
+		o, ver, _, err := c.sendOp(ctx, life, w, p, rec)
 		if err != nil {
 			return err
 		}
@@ -1068,7 +1118,7 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 				again.minCatalogVersion = lastCatalogVersion
 			}
 			var rver string
-			if o, rver, err = c.sendOp(ctx, life, w, again, rec); err != nil {
+			if o, rver, _, err = c.sendOp(ctx, life, w, again, rec); err != nil {
 				return err
 			}
 			if rver != "" {
@@ -1080,10 +1130,10 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 }
 
 // sendOp sends the request p as worker w of the life life, records it in
-// rec, as sendAll does, and returns its outcome and any catalog version header.
-// After a cut of its connections, the client connects again for its next
-// request.
-func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *recorder) (Outcome, string, error) {
+// rec, as sendAll does, and returns its outcome, catalog version header, and
+// response (if any). After a cut of its connections, the client connects again
+// for its next request.
+func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *recorder) (Outcome, string, *Response, error) {
 	req := &Request{
 		Method:            p.method,
 		EntryPoint:        c.entry,
@@ -1092,13 +1142,15 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		Key:               p.key,
 		TTLSeconds:        p.ttlSeconds,
 		MinCatalogVersion: p.minCatalogVersion,
+		PageChain:         p.pageChain,
+		PageProbe:         p.pageProbe,
 	}
 	if p.method != MethodTransaction {
 		req.Steps = p.steps
 	}
 	op, err := rec.request(w, req)
 	if err != nil {
-		return "", "", fmt.Errorf("worker %d: record the start of a request: %w", w, err)
+		return "", "", nil, fmt.Errorf("worker %d: record the start of a request: %w", w, err)
 	}
 	var end Event
 	if p.method == MethodTransaction {
@@ -1107,19 +1159,168 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		end, err = c.sendRequest(ctx, req, p)
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+		return "", "", nil, fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 	}
 	rec.answer(op, w, end)
 	if end.Cut {
 		if err := c.reconnect(); err != nil {
-			return "", "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+			return "", "", nil, fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 		}
 	}
 	var ver string
 	if end.Response != nil {
 		ver = end.Response.CatalogVersion
 	}
-	return Outcome(end.Type), ver, nil
+	return Outcome(end.Type), ver, end.Response, nil
+}
+
+// sendPageWalk executes a multi-page Query walk or a multi-step paginated
+// ExecuteTx, recording each request in rec.
+func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, rec *recorder) error {
+	pw := p.pageWalk
+	base := p.steps[0]
+	maxPages := pw.maxPages
+	if maxPages <= 0 {
+		maxPages = 8
+	}
+	if p.method == MethodQuery {
+		step := base
+		step.PageDir = PageForward
+		var lastPrev, sampleTok string
+		for page := 0; page < maxPages; page++ {
+			if page > 0 && pw.yield {
+				runtime.Gosched()
+			}
+			cur := txOp{
+				method:    MethodQuery,
+				tenant:    p.tenant,
+				steps:     []Step{step},
+				pageChain: pw.chainID,
+			}
+			o, _, res, err := c.sendOp(ctx, life, w, cur, rec)
+			if err != nil {
+				return err
+			}
+			if o != OK || res == nil || len(res.Results) != 1 {
+				return nil
+			}
+			sr := res.Results[0]
+			if sr.NextPageToken != "" && sampleTok == "" {
+				sampleTok = sr.NextPageToken
+			}
+			lastPrev = sr.PrevPageToken
+			if sr.NextPageToken == "" {
+				break
+			}
+			step.PageToken = sr.NextPageToken
+			step.PageDir = PageForward
+		}
+		if pw.backward && lastPrev != "" {
+			step := base
+			step.PageToken = lastPrev
+			step.PageDir = PageBackward
+			for page := 0; page < maxPages; page++ {
+				if pw.yield {
+					runtime.Gosched()
+				}
+				cur := txOp{
+					method:    MethodQuery,
+					tenant:    p.tenant,
+					steps:     []Step{step},
+					pageChain: pw.chainID,
+				}
+				o, _, res, err := c.sendOp(ctx, life, w, cur, rec)
+				if err != nil {
+					return err
+				}
+				if o != OK || res == nil || len(res.Results) != 1 {
+					return nil
+				}
+				sr := res.Results[0]
+				if sr.PrevPageToken == "" {
+					break
+				}
+				step.PageToken = sr.PrevPageToken
+			}
+		}
+		if pw.useMarkerToken {
+			probeStep := base
+			probeStep.PageToken = pageTokenMarker
+			probeStep.PageDir = PageForward
+			if _, _, _, err := c.sendOp(ctx, life, w, txOp{
+				method:    MethodQuery,
+				tenant:    p.tenant,
+				steps:     []Step{probeStep},
+				pageProbe: true,
+			}, rec); err != nil {
+				return err
+			}
+		} else if pw.invalidProbeSQL != "" && sampleTok != "" {
+			probeStep := Step{
+				SQL:       pw.invalidProbeSQL,
+				Params:    base.Params,
+				PageSize:  base.PageSize,
+				PageToken: sampleTok,
+				PageDir:   PageForward,
+			}
+			if _, _, _, err := c.sendOp(ctx, life, w, txOp{
+				method:    MethodQuery,
+				tenant:    p.tenant,
+				steps:     []Step{probeStep},
+				pageProbe: true,
+			}, rec); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// Multi-step paginated ExecuteTx: fetch a seed page (and optional second
+	// page for prev_page_token) via Query, then send multiple paginated SqlSteps
+	// in one ExecuteTx on a single snapshot.
+	seed1 := base
+	seed1.PageDir = PageForward
+	o, _, res1, err := c.sendOp(ctx, life, w, txOp{method: MethodQuery, tenant: p.tenant, steps: []Step{seed1}}, rec)
+	if err != nil {
+		return err
+	}
+	steps := []Step{seed1}
+	if o == OK && res1 != nil && len(res1.Results) == 1 && res1.Results[0].NextPageToken != "" {
+		tok1 := res1.Results[0].NextPageToken
+		step2 := base
+		step2.PageToken = tok1
+		step2.PageDir = PageForward
+		steps = append(steps, step2)
+		if pw.backward {
+			o2, _, res2, err := c.sendOp(ctx, life, w, txOp{method: MethodQuery, tenant: p.tenant, steps: []Step{step2}}, rec)
+			if err != nil {
+				return err
+			}
+			if o2 == OK && res2 != nil && len(res2.Results) == 1 && res2.Results[0].PrevPageToken != "" {
+				step3 := base
+				step3.PageToken = res2.Results[0].PrevPageToken
+				step3.PageDir = PageBackward
+				steps = append(steps, step3)
+			}
+		}
+	}
+	steps = append(steps, pw.trailing...)
+	_, _, _, err = c.sendOp(ctx, life, w, txOp{
+		method: MethodExecuteTx,
+		tenant: p.tenant,
+		steps:  steps,
+		cut:    p.cut,
+	}, rec)
+	return err
+}
+
+// hasPagedStep reports whether any step in steps has pagination enabled.
+func hasPagedStep(steps []Step) bool {
+	for _, s := range steps {
+		if s.PageSize > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // sendRequest sends the batch or the Query req of p, and returns the end of
@@ -1132,9 +1333,10 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 		opCtx, cancel = context.WithTimeout(ctx, p.limit)
 	}
 	defer cancel()
+	tenantPaged := req.Tenant != "" && hasPagedStep(req.Steps)
 	if p.cut == nil {
 		res, sendErr := c.send(opCtx, req)
-		return requestEnd(res, sendErr, false, p.probe)
+		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, tenantPaged)
 	}
 	//testcheck:allow the client cuts its connection at a time in the middle of the request, as a client that goes away does
 	at, stopAt := context.WithTimeout(context.Background(), p.cut.delay)
@@ -1143,18 +1345,18 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 	stop := context.AfterFunc(at, func() { cutErr <- c.cut() })
 	res, sendErr := c.send(opCtx, req)
 	if stop() {
-		return requestEnd(res, sendErr, false, p.probe)
+		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, tenantPaged)
 	}
 	if err := <-cutErr; err != nil {
 		return Event{}, err
 	}
-	return requestEnd(res, sendErr, true, p.probe)
+	return requestEnd(res, sendErr, true, p.probe, p.pageProbe, tenantPaged)
 }
 
 // requestEnd returns the end of the operation of a batch or a Query that
 // ended with the response res or the error sendErr. cut says that the client
 // cut its connection while the request ran.
-func requestEnd(res *Response, sendErr error, cut, probe bool) (Event, error) {
+func requestEnd(res *Response, sendErr error, cut, probe, pageProbe, tenantPaged bool) (Event, error) {
 	o, code, reason, err := outcomeOf(sendErr)
 	if probe {
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok {
@@ -1165,6 +1367,19 @@ func requestEnd(res *Response, sendErr error, cut, probe bool) (Event, error) {
 		if o == OK {
 			return Event{}, fmt.Errorf("a boundary probe succeeded instead of failing with INVALID_REQUEST")
 		}
+	}
+	if tenantPaged {
+		// A tenant-scoped paginated request rejected with INVALID_REQUEST is
+		// recorded as Fail so the checker can report TN-1 rather than aborting
+		// the worker when a defect drops the tenant ID from the statement.
+		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
+			if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
+				return Event{Type: string(Fail), Code: ce.Code().String(), Reason: r, Cut: cut, Error: sendErr.Error()}, nil
+			}
+		}
+	}
+	if pageProbe && o == OK {
+		return Event{}, fmt.Errorf("a page token probe succeeded instead of failing with INVALID_VALUE")
 	}
 	if err != nil {
 		return Event{}, err

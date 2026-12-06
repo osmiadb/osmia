@@ -367,7 +367,9 @@ const appendPaginatedQueries = 15
 // and a walk back from its last page with prev_page_token, each give the rows
 // of the query in the order of at, on both sets: the walks over the pages of
 // one form give the same rows in the same order, because _seq orders the rows
-// of one value of at. No page has more rows than its page size.
+// of one value of at. No page has more rows than its page size. Many rows
+// share a value of at, and the test fails unless a walk puts the border of
+// two pages between two rows of one value of at.
 func TestThePagesOfAnAppendOnlyTableGiveTheRowsOfOneQuery(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -383,6 +385,7 @@ func TestThePagesOfAnAppendOnlyTableGiveTheRowsOfOneQuery(t *testing.T) {
 				create = append(create, twinSteps(tw)...)
 			}
 			cl.execDDL(t, create...)
+			inside := 0
 			for range 2 {
 				for range appendWrites {
 					appendTwins(t, cl, g.Write())
@@ -400,14 +403,22 @@ func TestThePagesOfAnAppendOnlyTableGiveTheRowsOfOneQuery(t *testing.T) {
 						what := func() string {
 							return fmt.Sprintf("the pages of %d rows of %s with the tenant %q", pageSize, sql, q.Tenant)
 						}
-						fwd, bwd, ok := walkPages(t, cl, sql, q.Tenant, pageSize, len(ref.GetRows()))
+						fwd, bwd, borders, ok := walkPages(t, cl, sql, q.Tenant, pageSize, len(ref.GetRows()))
 						if !ok {
 							continue
+						}
+						for _, j := range borders {
+							if j > 0 && j < len(fwd) && fwd[j-1].GetValues()[0].GetTimestampValue().AsTime().Equal(fwd[j].GetValues()[0].GetTimestampValue().AsTime()) {
+								inside++
+							}
 						}
 						checkTimeOrder(t, what, desc, 0, fwd, ref.GetRows())
 						checkTwinRows(t, func() string { return "the walk back over " + what() }, true, bwd, fwd)
 					}
 				}
+			}
+			if inside == 0 {
+				t.Errorf("no walk put the border of two pages between two rows of one value of at")
 			}
 		},
 	})
@@ -415,9 +426,10 @@ func TestThePagesOfAnAppendOnlyTableGiveTheRowsOfOneQuery(t *testing.T) {
 
 // walkPages walks over the pages of sql of pageSize rows with
 // next_page_token, and back from its last page with prev_page_token. It
-// returns the rows of the pages of each walk in the order of the query, and
-// false after it failed the test. n is the number of the rows of the query.
-func walkPages(t *testing.T, cl *client, sql, tenant string, pageSize uint32, n int) (fwd, bwd []*osmiav1.Row, ok bool) {
+// returns the rows of the pages of each walk in the order of the query, the
+// place in fwd of the first row of each page of the walk forward, and false
+// after it failed the test. n is the number of the rows of the query.
+func walkPages(t *testing.T, cl *client, sql, tenant string, pageSize uint32, n int) (fwd, bwd []*osmiav1.Row, borders []int, ok bool) {
 	t.Helper()
 	page := func(tok string) (*osmiav1.QueryResponse, bool) {
 		t.Helper()
@@ -436,12 +448,13 @@ func walkPages(t *testing.T, cl *client, sql, tenant string, pageSize uint32, n 
 	for tok, pages := "", 0; ; pages++ {
 		if pages > n+1 {
 			t.Errorf("the pages of %d rows of %s with the tenant %q go on past %d pages", pageSize, sql, tenant, pages)
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
 		res, ok := page(tok)
 		if !ok {
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
+		borders = append(borders, len(fwd))
 		fwd = append(fwd, res.GetRows()...)
 		last = res
 		if tok = res.GetNextPageToken(); tok == "" {
@@ -452,11 +465,11 @@ func walkPages(t *testing.T, cl *client, sql, tenant string, pageSize uint32, n 
 	for tok := last.GetPrevPageToken(); tok != ""; {
 		if len(pages) > n+1 {
 			t.Errorf("the pages back of %d rows of %s with the tenant %q go on past %d pages", pageSize, sql, tenant, len(pages))
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
 		res, ok := page(tok)
 		if !ok {
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
 		pages = append(pages, res.GetRows())
 		tok = res.GetPrevPageToken()
@@ -464,5 +477,5 @@ func walkPages(t *testing.T, cl *client, sql, tenant string, pageSize uint32, n 
 	for i := len(pages) - 1; i >= 0; i-- {
 		bwd = append(bwd, pages[i]...)
 	}
-	return fwd, bwd, true
+	return fwd, bwd, borders, true
 }

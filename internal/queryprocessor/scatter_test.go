@@ -1166,6 +1166,20 @@ func (r *routing) put(t *testing.T, sh *instrumentedShard, key, val []byte) {
 	<-sh.machine.Views().Wait(ans.LSN)
 }
 
+// putOwn writes value at key into the KV Store of the shard sh directly. The
+// State Machine writes the keys of the parts and of the tombstones of the
+// Columnar Store itself, and refuses an entry that writes one, so a test of
+// the routing of reads puts them there.
+func putOwn(t *testing.T, sh *instrumentedShard, key, value []byte) {
+	t.Helper()
+	tables, _ := sh.machine.Layers()
+	var b kv.Batch
+	b.Set(key, value)
+	if err := tables.Write(&b); err != nil {
+		t.Fatalf("write %x on %s: %v", key, sh.id, err)
+	}
+}
+
 // multiView opens a MultiView covering Meta, Shard 0, and all Data Shards,
 // which the test closes at its end.
 func (r *routing) multiView(t *testing.T) *MultiView {
@@ -1396,14 +1410,17 @@ func TestMultiViewRoutesColumnarKeys(t *testing.T) {
 	partA := keyspace.ColumnarPartKey(r.tenantID, day, sha256.Sum256([]byte("a")))
 	partB := keyspace.ColumnarPartKey(r.tenantID, day, sha256.Sum256([]byte("b")))
 	global := r.e.router.global
-	for _, k := range [][]byte{sharedSeq, sharedTomb, sharedPart} {
-		r.put(t, global, k, []byte("shared"))
+	r.put(t, global, sharedSeq, []byte("shared"))
+	r.put(t, r.shA, seqA, []byte("a"))
+	r.put(t, r.shB, seqB, []byte("b"))
+	for _, k := range [][]byte{sharedTomb, sharedPart} {
+		putOwn(t, global, k, []byte("shared"))
 	}
-	for _, k := range [][]byte{seqA, tombA, tombAll, partA} {
-		r.put(t, r.shA, k, []byte("a"))
+	for _, k := range [][]byte{tombA, tombAll, partA} {
+		putOwn(t, r.shA, k, []byte("a"))
 	}
-	for _, k := range [][]byte{seqB, tombAll, partB} {
-		r.put(t, r.shB, k, []byte("b"))
+	for _, k := range [][]byte{tombAll, partB} {
+		putOwn(t, r.shB, k, []byte("b"))
 	}
 	mv := r.multiView(t)
 

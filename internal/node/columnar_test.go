@@ -1,0 +1,343 @@
+package node
+
+import (
+	"context"
+	"encoding/binary"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
+)
+
+// columnarTableID is the object ID of the Append-Only table of the tests,
+// far above the IDs that the catalog of a new node gives.
+const columnarTableID = 1 << 20
+
+// columnarNode opens a node on a disk in memory with the clock c and the
+// registry reg, leads it, and stops its loop of the TTL expiry, so that a
+// test runs the expiry itself.
+func columnarNode(t *testing.T, c clock.Clock, reg *metrics.Registry) (*Node, vfs.FS) {
+	t.Helper()
+	h, _, codes := testHalter()
+	fsys := vfs.NewMem()
+	n, err := Open(Options{FS: fsys, Dir: "data", Clock: c, Metrics: reg, Stop: h.Stop})
+	if err != nil {
+		t.Fatalf("open the node: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Errorf("close the node: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("the node stopped the process with the codes %v", *codes)
+		}
+	})
+	if _, err := n.Lead(t.Context()); err != nil {
+		t.Fatalf("lead: %v", err)
+	}
+	n.stopExpiry()
+	<-n.expiryDone
+	return n, fsys
+}
+
+// createAppendOnlyTable commits the name and the descriptor of the
+// Append-Only table "events" with no tenant column, a TIME INDEX, and a TTL
+// of ttl, on Meta, and syncs the catalog to the Data Shards.
+func createAppendOnlyTable(t *testing.T, n *Node, ttl time.Duration) {
+	t.Helper()
+	tbl := catalog.NewTable(columnarTableID)
+	tbl.AppendOnly = true
+	if _, err := tbl.AddColumn("at", types.Of(types.Timestamp)); err != nil {
+		t.Fatal(err)
+	}
+	tbl.TimeIndexColumn = 1
+	interval, ok := timeval.IntervalFromMicros(ttl.Microseconds())
+	if !ok {
+		t.Fatal("the TTL is outside the range of INTERVAL")
+	}
+	tbl.TTLInterval = interval
+	commitCatalog(t, n, []logentry.Mutation{
+		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "events"), Value: mustEncode(catalog.EncodeNameTarget(tbl.Object()))},
+		logentry.TablePut{Key: catalog.DescriptorKey(columnarTableID), Value: mustEncode(catalog.EncodeDescriptor(tbl))},
+	})
+}
+
+// dropAppendOnlyTable commits the removal of the name and the descriptor of
+// the table of createAppendOnlyTable, as DROP TABLE does, and syncs it.
+func dropAppendOnlyTable(t *testing.T, n *Node) {
+	t.Helper()
+	commitCatalog(t, n, []logentry.Mutation{
+		logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "events")},
+		logentry.TableDelete{Key: catalog.DescriptorKey(columnarTableID)},
+	})
+}
+
+// commitCatalog commits the catalog mutations on Meta, and syncs every Data
+// Shard to the new catalog version.
+func commitCatalog(t *testing.T, n *Node, muts []logentry.Mutation) {
+	t.Helper()
+	var writes []commitrequest.Range
+	for _, m := range muts {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDelete:
+			writes = append(writes, commitrequest.Point(m.Key))
+		}
+	}
+	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
+		Snapshot: n.meta.log.CommittedLSN(), Writes: writes, Mutations: muts,
+		Catalog: n.meta.catalogVersion(), ChangesCatalog: true,
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit the catalog = %+v, %v", ans, err)
+	}
+	n.metaAdj.Release(ans.LSN)
+	if err := waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.syncer.SyncAllTo(t.Context(), n.meta.catalogVersion()); err != nil {
+		t.Fatalf("SyncAllTo: %v", err)
+	}
+}
+
+// mustEncode returns b, and panics on err.
+func mustEncode(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// appendEvents commits an append of one row for each time of times to the
+// table of createAppendOnlyTable on Shard 0, and waits for its apply.
+func appendEvents(t *testing.T, n *Node, times ...time.Time) {
+	t.Helper()
+	sh := n.global
+	ans, err := sh.adj.Commit(t.Context(), appendRequest(t, n, times...))
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit the append = %+v, %v", ans, err)
+	}
+	sh.adj.Release(ans.LSN)
+	if err := waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// appendRequest returns the request of an append of one row for each time
+// of times to the table of createAppendOnlyTable on Shard 0.
+func appendRequest(t *testing.T, n *Node, times ...time.Time) commitrequest.Request {
+	t.Helper()
+	sh := n.global
+	seqKey, err := keyspace.ColumnarSeqKey(columnarTableID, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := logentry.ColumnarAppend{
+		TableID: columnarTableID, TimeIndexColumnID: 1,
+		Columns: []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: uint8(internalv1.TypeKind_TYPE_KIND_TIMESTAMP)}},
+	}
+	for _, at := range times {
+		us := at.UnixMicro()
+		a.PartitionDay = logentry.PartitionDayOf(us)
+		a.Timestamps = append(a.Timestamps, us)
+		payload := binary.AppendVarint(nil, us)
+		row := binary.AppendUvarint(binary.AppendUvarint(nil, 1), uint64(len(payload))+1)
+		a.Rows = append(a.Rows, append(row, payload...))
+	}
+	return commitrequest.Request{
+		Snapshot:        sh.log.CommittedLSN(),
+		ColumnarAppends: []commitrequest.ColumnarAppend{{SeqKey: seqKey, ColumnarAppend: a}},
+		Catalog:         sh.catalogVersion(),
+	}
+}
+
+// partitionsOf returns the days of the table of createAppendOnlyTable that
+// Shard 0 reads.
+func partitionsOf(t *testing.T, n *Node) []columnar.Partition {
+	t.Helper()
+	v, err := n.global.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	ps, err := v.Columnar().Partitions(columnarTableID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ps
+}
+
+// TestTheLeaderExpiresTheDaysPastTheirTTL appends rows to two days, makes
+// a checkpoint, and moves the virtual clock past the TTL of the first day.
+// The expiry commits an entry that removes the first day alone, the part of
+// the day stays on the disk while a View that the test took before holds
+// it, and leaves the disk after the View closes.
+func TestTheLeaderExpiresTheDaysPastTheirTTL(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	vc := clock.NewVirtual(fixedClock{start})
+	n, fsys := columnarNode(t, vc, nil)
+	createAppendOnlyTable(t, n, 24*time.Hour)
+	appendEvents(t, n, start.Add(time.Hour), start.Add(2*time.Hour))
+	appendEvents(t, n, start.Add(25*time.Hour))
+	if err := n.checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(partitionsOf(t, n)); got != 2 {
+		t.Fatalf("the table has %d days, want 2", got)
+	}
+	dir := "data/shards/" + n.global.id + "/columnar"
+	parts := func() []string {
+		names, err := fsys.List(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.DeleteFunc(names, func(s string) bool { return !strings.HasSuffix(s, ".cpart") })
+	}
+	before := parts()
+	held, err := n.global.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := n.expireShard(t.Context(), n.global); err != nil {
+		t.Fatalf("expire at the start: %v", err)
+	}
+	if got := len(partitionsOf(t, n)); got != 2 {
+		t.Fatalf("before the TTL, the expiry leaves %d days, want 2", got)
+	}
+	if _, err := vc.Advance(30 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.expireShard(t.Context(), n.global); err != nil {
+		t.Fatalf("expire: %v", err)
+	}
+	if err := waitShardApplied(t.Context(), n.global); err != nil {
+		t.Fatal(err)
+	}
+	ps := partitionsOf(t, n)
+	if len(ps) != 1 || ps[0].Day != logentry.PartitionDayOf(start.Add(25*time.Hour).UnixMicro()) {
+		t.Fatalf("after the TTL of the first day, the table has the days %+v, want the second day alone", ps)
+	}
+	if got := n.global.machine.Columnar().Stats().ExpiredParts; got == 0 {
+		t.Errorf("the stats count no expired part")
+	}
+	if err := n.checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if got := parts(); !slices.Equal(got, before) {
+		t.Errorf("while a View holds the expired part, the parts are %v, want %v", got, before)
+	}
+	if got, err := held.Columnar().Partitions(columnarTableID); err != nil || len(got) != 2 {
+		t.Errorf("the View before the expiry reads %d days, %v, want 2", len(got), err)
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := parts(); len(got) != len(before)-1 {
+		t.Errorf("after the View closed, the parts are %v, want one fewer than %v", got, before)
+	}
+}
+
+// fixedClock is a clock that stays at one time, the base of a Virtual clock.
+type fixedClock struct{ at time.Time }
+
+func (c fixedClock) Now() time.Time { return c.at }
+
+// TestDropTableRemovesTheRowsOfAnAppendOnlyTable appends rows to the
+// Append-Only table, flushes them, and drops the table on Meta. The sync of
+// the catalog to the Data Shard removes its parts and its counter of the
+// sequence numbers.
+func TestDropTableRemovesTheRowsOfAnAppendOnlyTable(t *testing.T) {
+	n, _ := columnarNode(t, clock.Real{}, nil)
+	createAppendOnlyTable(t, n, 0)
+	appendEvents(t, n, time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC))
+	if err := n.checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if st := n.global.machine.Columnar().Stats(); st.Parts != 1 {
+		t.Fatalf("the table has %d parts, want 1", st.Parts)
+	}
+	dropAppendOnlyTable(t, n)
+	if st := n.global.machine.Columnar().Stats(); st.Parts != 0 || len(st.Tables) != 0 {
+		t.Errorf("after DROP TABLE, the columnar store has %d parts and %d tables, want none", st.Parts, len(st.Tables))
+	}
+	v, err := n.global.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	span := keyspace.ColumnarSeqGroupSpan(columnarTableID)
+	found := false
+	if err := v.Scan(span.Start, span.End, func(_, _ []byte) error { found = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if found {
+		t.Errorf("after DROP TABLE, the counter of the sequence numbers stays")
+	}
+}
+
+// TestMetricsReportTheColumnarStore appends rows, makes a checkpoint, and
+// reads /metrics: the parts, the bytes of the flush, and the rows and the
+// size of the table under its names.
+func TestMetricsReportTheColumnarStore(t *testing.T) {
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := columnarNode(t, clock.Real{}, reg)
+	createAppendOnlyTable(t, n, 0)
+	day := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+	appendEvents(t, n, day, day.Add(time.Second), day.Add(2*time.Second))
+	lines := scrapeMetricLines(t, reg)
+	if got := lines["osmia_columnar_write_buffer_bytes"]; got == "osmia_columnar_write_buffer_bytes 0" || got == "" {
+		t.Errorf("before the checkpoint, %q, want the memory of the rows", got)
+	}
+	if err := n.checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	lines = scrapeMetricLines(t, reg)
+	for name, want := range map[string]string{
+		"osmia_columnar_parts":                                       "1",
+		"osmia_columnar_max_parts_per_partition":                     "1",
+		"osmia_columnar_write_buffer_bytes":                          "0",
+		"osmia_columnar_deleted_data_parts":                          "0",
+		"osmia_columnar_expired_parts_total":                         "0",
+		`osmia_table_rows{schema_name="public",table_name="events"}`: "3",
+	} {
+		if got := lines[name]; got != name+" "+want {
+			t.Errorf("%q, want %q", got, name+" "+want)
+		}
+	}
+	size := n.global.machine.Columnar().Stats().Tables[columnarTableID].Bytes
+	for _, name := range []string{
+		`osmia_columnar_size_bytes{schema_name="public",table_name="events"}`,
+		`osmia_table_size_bytes{schema_name="public",table_name="events"}`,
+	} {
+		if got, want := lines[name], name+" "+strconv.FormatInt(size, 10); got != want || size == 0 {
+			t.Errorf("%q, want %q", got, want)
+		}
+	}
+	flush := lines[`osmia_columnar_step_bytes_total{kind="flush"}`]
+	if v, err := strconv.ParseFloat(strings.TrimPrefix(flush, `osmia_columnar_step_bytes_total{kind="flush"} `), 64); err != nil || v <= 0 {
+		t.Errorf("%q, want the bytes of the flush", flush)
+	}
+	for _, name := range []string{"osmia_columnar_write_stall_seconds_total", "osmia_columnar_deleted_data_oldest_age_seconds", `osmia_columnar_step_bytes_total{kind="merge"}`, `osmia_columnar_step_bytes_total{kind="rewrite"}`} {
+		if _, ok := lines[name]; !ok {
+			t.Errorf("/metrics has no %s", name)
+		}
+	}
+}

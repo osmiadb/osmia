@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -101,8 +102,8 @@ func openMachine(t *testing.T, fsys vfs.FS, size int64) *statemachine.Machine {
 	}
 	t.Cleanup(func() {
 		// A test that closes the Machine itself makes this Close fail
-		// with ErrClosed of both layers.
-		if err := m.Close(); err != nil && (!errors.Is(err, kv.ErrClosed) || !errors.Is(err, stream.ErrClosed)) {
+		// with ErrClosed of the layers.
+		if err := m.Close(); err != nil && (!errors.Is(err, kv.ErrClosed) || !errors.Is(err, stream.ErrClosed) || !errors.Is(err, columnar.ErrClosed)) {
 			t.Errorf("Close: %v", err)
 		}
 	})
@@ -246,6 +247,12 @@ func TestApplyRefusesAnEntryThatCannotFollowTheState(t *testing.T) {
 		{"a delete of the end of a stream", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{del(endKey(1))}})},
 		{"a range deletion of the ends of the streams", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{delRange("", "a")}})},
 		{"a range deletion that ends in an end of a stream", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{delRange("\x13", endKey(0)+"\x00")}})},
+		{"a put of a key of a part", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{put("\x15x", "x")}})},
+		{"a delete of a key of a tombstone", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{del("\x16x")}})},
+		{"a range deletion of the keys of the parts", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{delRange("\x15", "\x16")}})},
+		{"a deletion of a table after an append to it", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 0), logentry.ColumnarDelete{TableID: 7}}})},
+		{"an append of a row with another time index value", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{badTimeAppend()}})},
+		{"an append with another kind of a column", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 0), otherKindAppend()}})},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

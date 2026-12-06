@@ -59,6 +59,11 @@ type Options struct {
 	// froze. When it fails, the engine breaks with its error, and the step
 	// switches no manifest. It must not call the engine. It can be nil.
 	BeforeFlush func() error
+	// AfterFlush is called by each flush after its manifest is durable,
+	// with the number of the last batch that the durable state holds, and
+	// with no lock of the engine held but the lock of the steps. It must not
+	// call the engine. It can be nil.
+	AfterFlush func(durable uint64)
 	// Pool, when non-nil, shares block cache, open-file LRU, and pinned
 	// memtable memory limits across multiple engines. When nil, Open allocates
 	// an internal single-engine Pool from Fixed.
@@ -94,6 +99,7 @@ type Engine struct {
 	onStall     func() func()
 	onBroken    func(err error)
 	beforeFlush func() error
+	afterFlush  func(durable uint64)
 	// opened is true after Open returned the engine. Before it, a break is
 	// the error of Open.
 	opened atomic.Bool
@@ -189,6 +195,7 @@ func Open(o Options) (*Engine, error) {
 		onStall:     o.OnStall,
 		onBroken:    o.OnBroken,
 		beforeFlush: o.BeforeFlush,
+		afterFlush:  o.AfterFlush,
 		broken:      make(chan struct{}),
 		changed:     make(chan struct{}),
 	}
@@ -496,6 +503,15 @@ func (e *Engine) Applied() ([]byte, error) {
 		return nil, err
 	}
 	return slices.Clone(e.applied), nil
+}
+
+// Batches returns the number of the last batch that Write finished, and the
+// number of the last batch that the durable state holds. The numbers start
+// at 1 at the first batch of this open, so both are 0 before it.
+func (e *Engine) Batches() (written, durable uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.seq, e.durable
 }
 
 // DurableApplied returns the applied record of the durable state: the record

@@ -29,7 +29,10 @@
 // (32 MiB) of 4,096-bit forward bitmap index chunks so concurrent transactions
 // setting or clearing bits in the same chunk merge cleanly without write-write
 // conflicts, while recording Point(Key) in the history so concurrent forward
-// range readers conflict with TX_CONFLICT.
+// range readers conflict with TX_CONFLICT. In the same way, it holds a bounded
+// deterministic LRU cache (65,536 counters) of the counters of the internal
+// sequence numbers of the rows of the Append-Only tables, and gives the rows
+// of each append their numbers when it decides the commit.
 package adjudicator
 
 import (
@@ -96,9 +99,10 @@ type Config struct {
 	ObjectIDs uint64
 	// Metrics records the metrics. It is nil when no metric is recorded.
 	Metrics Metrics
-	// ReadChunk reads uncached 4,096-bit forward bitmap chunks from a state
-	// at or after a requested LSN. Required when commit requests carry
-	// BitmapEdits; may be nil otherwise.
+	// ReadChunk reads uncached 4,096-bit forward bitmap chunks and counters
+	// of the sequence numbers of the Append-Only tables from a state at or
+	// after a requested LSN. Required when commit requests carry BitmapEdits
+	// or ColumnarAppends; may be nil otherwise.
 	ReadChunk commitrequest.ReadChunk
 }
 
@@ -135,7 +139,10 @@ type Adjudicator struct {
 	counters counters
 	// bitmaps holds the bounded LRU cache of canonical 4,096-bit forward
 	// bitmap chunks.
-	bitmaps   bitmapCache
+	bitmaps bitmapCache
+	// seqs holds the bounded LRU cache of the counters of the sequence
+	// numbers of the rows of the Append-Only tables.
+	seqs      seqCache
 	readChunk commitrequest.ReadChunk
 	// waits holds the commits that wait for the Journal.
 	waits *waits
@@ -162,6 +169,7 @@ func Start(c Config) *Adjudicator {
 		ids:       objectIDs{highest: c.ObjectIDs},
 		counters:  counters{held: map[string]*counter{}, max: maxHeldCounters, flush: flushCounters, floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
 		bitmaps:   newBitmapCache(c.Floor, maxBitmapCacheBytes),
+		seqs:      newSeqCache(c.Floor, maxSeqCounters),
 		readChunk: c.ReadChunk,
 		waits:     newWaits(),
 	}
@@ -235,8 +243,11 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	if err := checkBitmapEdits(req.BitmapEdits, a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
+	if err := checkColumnarAppends(req.ColumnarAppends, a.readChunk); err != nil {
+		return commitrequest.Answer{}, err
+	}
 	for {
-		preloaded, err := a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, a.readChunk)
+		preloaded, err := a.preload(ctx, req)
 		if err != nil {
 			return commitrequest.Answer{}, err
 		}
@@ -295,8 +306,12 @@ func (r *Alone) Commit(ctx context.Context, req commitrequest.Request) (commitre
 		r.End()
 		return commitrequest.Answer{}, err
 	}
+	if err := checkColumnarAppends(req.ColumnarAppends, r.a.readChunk); err != nil {
+		r.End()
+		return commitrequest.Answer{}, err
+	}
 	for {
-		preloaded, err := r.a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, r.a.readChunk)
+		preloaded, err := r.a.preload(ctx, req)
 		if err != nil {
 			r.End()
 			return commitrequest.Answer{}, err
@@ -332,6 +347,27 @@ func checkMarks(marks []commitrequest.Mark) error {
 	return nil
 }
 
+// preloaded holds what a request needs that the caches did not hold, read
+// before the caller takes the token of serial.
+type preloaded struct {
+	chunks map[string]loadedChunk
+	seqs   map[string]loadedSeq
+}
+
+// preload reads the bitmap chunks and the counters of the sequence numbers of
+// req that the caches do not hold.
+func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request) (preloaded, error) {
+	chunks, err := a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, a.readChunk)
+	if err != nil {
+		return preloaded{}, err
+	}
+	seqs, err := a.seqs.preload(ctx, req.ColumnarAppends, req.Mutations, a.readChunk)
+	if err != nil {
+		return preloaded{}, err
+	}
+	return preloaded{chunks: chunks, seqs: seqs}, nil
+}
+
 // decide decides the request req, and appends its entry when it commits. The
 // caller holds the token of serial.
 //
@@ -339,7 +375,7 @@ func checkMarks(marks []commitrequest.Mark) error {
 // snapshot wrote, or when such an entry wrote into a range that it read. The
 // check comes before the check of the catalog, because a request that
 // aborts reads again. A request with no write gets the check only.
-func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, preloaded map[string]loadedChunk) (commitrequest.Answer, [][]byte, error) {
+func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre preloaded) (commitrequest.Answer, [][]byte, error) {
 	if reason, read, ok := a.history.check(req.Snapshot, req.Reads); ok {
 		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: a.appended, Read: read}, nil, nil
 	}
@@ -349,14 +385,18 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, nil, nil
 	}
-	updates, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, preloaded)
+	updates, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
+	if err != nil || len(missing) > 0 {
+		return commitrequest.Answer{}, missing, err
+	}
+	seqs, missing, err := a.seqs.prepare(req.ColumnarAppends, req.Mutations, pre.seqs)
 	if err != nil || len(missing) > 0 {
 		return commitrequest.Answer{}, missing, err
 	}
 	now := a.clock.Now()
 	mutations, filled := a.fill(req.Mutations, req.Marks, now)
-	if len(updates) > 0 {
-		out := make([]logentry.Mutation, 0, len(mutations)+len(updates))
+	if columnar := columnarMutations(req, seqs); len(updates) > 0 || len(columnar) > 0 {
+		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(columnar))
 		out = append(out, mutations...)
 		for _, u := range updates {
 			if len(u.data) == 0 {
@@ -365,7 +405,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 				out = append(out, logentry.TablePut{Key: u.key, Value: u.data})
 			}
 		}
-		mutations = out
+		mutations = append(out, columnar...)
 	}
 	lsn, err := a.append(ctx, now, req.CatalogVersion, mutations)
 	if err != nil {
@@ -373,6 +413,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	a.counters.appended(lsn, filled, req.Mutations)
 	a.bitmaps.commit(lsn, req.Mutations, updates)
+	a.seqs.commit(lsn, req.Mutations, seqs.updates)
 	writes := req.Writes
 	if len(updates) > 0 {
 		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates))

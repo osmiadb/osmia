@@ -23,3 +23,12 @@ message RowIdCounter {
   // row ID from the counter is higher.
   uint64 highest_row_id = 1;
 }
+
+// ColumnarSeqCounter is the value of a columnar_seq key: the counter of the
+// internal sequence numbers of the rows of one Append-Only table, or of one
+// tenant in a table with a tenant column.
+message ColumnarSeqCounter {
+  // The highest sequence number that the counter gave. A new row gets a
+  // higher number.
+  uint64 highest_seq = 1;
+}

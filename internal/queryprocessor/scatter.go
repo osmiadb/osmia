@@ -679,7 +679,8 @@ func isMetaKind(k keys.Kind) bool {
 
 func isTableDataKind(k keys.Kind) bool {
 	switch k {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.RowIdCounter, keys.RowIdMap:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.RowIdCounter, keys.RowIdMap,
+		keys.ColumnarPart, keys.ColumnarTombstone, keys.ColumnarSeq:
 		return true
 	}
 	return false
@@ -733,6 +734,18 @@ func singleTenantRange(k keys.Kind, lower, upper []byte) (string, bool) {
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.RowIdMapSpan(tableID, kt.Scope())
 		}
+	case keys.ColumnarTombstone:
+		var tableID uint64
+		tableID, kt, _, err = keyspace.DecodeColumnarTombstoneTenant(lower)
+		if err == nil && kt.HasTenant() {
+			span, err = keyspace.ColumnarTombstoneSpan(tableID, kt.Scope())
+		}
+	case keys.ColumnarSeq:
+		var tableID uint64
+		tableID, kt, err = keyspace.DecodeColumnarSeqKey(lower, true)
+		if err == nil && kt.HasTenant() {
+			span, err = keyspace.ColumnarSeqSpan(tableID, kt.Scope())
+		}
 	default:
 		return "", false
 	}
@@ -785,10 +798,16 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 		_, kt, err = keyspace.DecodeRowIdCounterKey(key, true)
 	case keys.RowIdMap:
 		_, kt, _, err = keyspace.DecodeRowIdMapKey(key, true)
+	case keys.ColumnarTombstone:
+		_, kt, _, err = keyspace.DecodeColumnarTombstoneKey(key)
+	case keys.ColumnarSeq:
+		_, kt, err = keyspace.DecodeColumnarSeqKey(key, true)
 	}
 	if err != nil {
 		return nil, err
 	}
+	// A columnar_part key, and the key of a tombstone of the whole table,
+	// have no tenant: each Data Shard has its own.
 	id, ok := kt.ID()
 	if !ok {
 		return nil, fmt.Errorf("table %d key has no tenant ID", tableID)

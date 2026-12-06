@@ -54,8 +54,19 @@ type AppliedRecord struct {
 	// writes the catalog, and 0 then names the catalog at its start: the
 	// catalog versions name the catalogs of the states that one start reads.
 	CatalogVersion uint64 `protobuf:"varint,3,opt,name=catalog_version,json=catalogVersion,proto3" json:"catalog_version,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The LSN up to which the files of the Columnar Store hold the rows of the
+	// entries. The rows of the entries after it are in memory only, so a
+	// start applies those entries to the Columnar Store again. It equals lsn
+	// when the Columnar Store holds no row in memory. A record without this
+	// field gives 0.
+	//
+	// Skip: an old binary that skips this field refuses each entry with a
+	// Columnar effect, because it does not know the kind of the effect, so it
+	// never builds another state. Without such entries, the Columnar Store
+	// holds no row, and the field gives nothing that lsn does not give.
+	ColumnarFlushedLsn uint64 `protobuf:"varint,4,opt,name=columnar_flushed_lsn,json=columnarFlushedLsn,proto3" json:"columnar_flushed_lsn,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *AppliedRecord) Reset() {
@@ -109,16 +120,24 @@ func (x *AppliedRecord) GetCatalogVersion() uint64 {
 	return 0
 }
 
+func (x *AppliedRecord) GetColumnarFlushedLsn() uint64 {
+	if x != nil {
+		return x.ColumnarFlushedLsn
+	}
+	return 0
+}
+
 var File_internal_v1_state_proto protoreflect.FileDescriptor
 
 const file_internal_v1_state_proto_rawDesc = "" +
 	"\n" +
-	"\x17internal/v1/state.proto\x12\vinternal.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x87\x01\n" +
+	"\x17internal/v1/state.proto\x12\vinternal.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xb9\x01\n" +
 	"\rAppliedRecord\x12\x10\n" +
 	"\x03lsn\x18\x01 \x01(\x04R\x03lsn\x12;\n" +
 	"\vleader_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"leaderTime\x12'\n" +
-	"\x0fcatalog_version\x18\x03 \x01(\x04R\x0ecatalogVersionB\x9c\x01\n" +
+	"\x0fcatalog_version\x18\x03 \x01(\x04R\x0ecatalogVersion\x120\n" +
+	"\x14columnar_flushed_lsn\x18\x04 \x01(\x04R\x12columnarFlushedLsnB\x9c\x01\n" +
 	"\x0fcom.internal.v1B\n" +
 	"StateProtoP\x01Z0github.com/osmiadb/osmia/internal/gen/internalv1\xa2\x02\x03IXX\xaa\x02\vInternal.V1\xca\x02\vInternal\\V1\xe2\x02\x17Internal\\V1\\GPBMetadata\xea\x02\fInternal::V1b\x06proto3"
 

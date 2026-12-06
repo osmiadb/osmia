@@ -338,8 +338,24 @@ type TableDescriptor struct {
 	//
 	// Skip: as tenant_column_id.
 	IncomingLinks []*IncomingLink `protobuf:"bytes,12,rep,name=incoming_links,json=incomingLinks,proto3" json:"incoming_links,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Whether the table is an Append-Only table. Its rows are in the Columnar
+	// Store. It has no primary key, no unique constraint, no REF column, and
+	// no AUTO_INCREMENT column, and nothing points to it.
+	//
+	// Skip: as tenant_column_id.
+	AppendOnly bool `protobuf:"varint,13,opt,name=append_only,json=appendOnly,proto3" json:"append_only,omitempty"`
+	// The ID of the column of TIME INDEX of an Append-Only table, or 0 for
+	// another table.
+	//
+	// Skip: as tenant_column_id.
+	TimeIndexColumnId uint32 `protobuf:"varint,14,opt,name=time_index_column_id,json=timeIndexColumnId,proto3" json:"time_index_column_id,omitempty"`
+	// The length of the TTL of an Append-Only table in microseconds, or 0
+	// when the table has no TTL.
+	//
+	// Skip: as tenant_column_id.
+	TtlIntervalMicros int64 `protobuf:"varint,15,opt,name=ttl_interval_micros,json=ttlIntervalMicros,proto3" json:"ttl_interval_micros,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *TableDescriptor) Reset() {
@@ -454,6 +470,27 @@ func (x *TableDescriptor) GetIncomingLinks() []*IncomingLink {
 		return x.IncomingLinks
 	}
 	return nil
+}
+
+func (x *TableDescriptor) GetAppendOnly() bool {
+	if x != nil {
+		return x.AppendOnly
+	}
+	return false
+}
+
+func (x *TableDescriptor) GetTimeIndexColumnId() uint32 {
+	if x != nil {
+		return x.TimeIndexColumnId
+	}
+	return 0
+}
+
+func (x *TableDescriptor) GetTtlIntervalMicros() int64 {
+	if x != nil {
+		return x.TtlIntervalMicros
+	}
+	return 0
 }
 
 // RefKeyDescriptor is the key of a REF column: the entries of the values of
@@ -1332,7 +1369,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\tnamespace\x18\x01 \x01(\v2 .internal.v1.NamespaceDescriptorH\x00R\tnamespace\x124\n" +
 	"\x05table\x18\x02 \x01(\v2\x1c.internal.v1.TableDescriptorH\x00R\x05tableB\x06\n" +
 	"\x04kind\"\x15\n" +
-	"\x13NamespaceDescriptor\"\xee\x04\n" +
+	"\x13NamespaceDescriptor\"\xf0\x05\n" +
 	"\x0fTableDescriptor\x127\n" +
 	"\acolumns\x18\x01 \x03(\v2\x1d.internal.v1.ColumnDescriptorR\acolumns\x12B\n" +
 	"\vprimary_key\x18\x02 \x01(\v2!.internal.v1.PrimaryKeyDescriptorR\n" +
@@ -1349,7 +1386,11 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x06checks\x18\n" +
 	" \x03(\v2\x1c.internal.v1.CheckDescriptorR\x06checks\x128\n" +
 	"\bref_keys\x18\v \x03(\v2\x1d.internal.v1.RefKeyDescriptorR\arefKeys\x12@\n" +
-	"\x0eincoming_links\x18\f \x03(\v2\x19.internal.v1.IncomingLinkR\rincomingLinks\"k\n" +
+	"\x0eincoming_links\x18\f \x03(\v2\x19.internal.v1.IncomingLinkR\rincomingLinks\x12\x1f\n" +
+	"\vappend_only\x18\r \x01(\bR\n" +
+	"appendOnly\x12/\n" +
+	"\x14time_index_column_id\x18\x0e \x01(\rR\x11timeIndexColumnId\x12.\n" +
+	"\x13ttl_interval_micros\x18\x0f \x01(\x03R\x11ttlIntervalMicros\"k\n" +
 	"\x10RefKeyDescriptor\x12\x19\n" +
 	"\bindex_id\x18\x01 \x01(\rR\aindexId\x12\x1b\n" +
 	"\tcolumn_id\x18\x02 \x01(\rR\bcolumnId\x12\x1f\n" +

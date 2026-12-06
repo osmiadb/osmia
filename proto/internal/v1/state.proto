@@ -35,4 +35,15 @@ message AppliedRecord {
   // writes the catalog, and 0 then names the catalog at its start: the
   // catalog versions name the catalogs of the states that one start reads.
   uint64 catalog_version = 3;
+  // The LSN up to which the files of the Columnar Store hold the rows of the
+  // entries. The rows of the entries after it are in memory only, so a
+  // start applies those entries to the Columnar Store again. It equals lsn
+  // when the Columnar Store holds no row in memory. A record without this
+  // field gives 0.
+  //
+  // Skip: an old binary that skips this field refuses each entry with a
+  // Columnar effect, because it does not know the kind of the effect, so it
+  // never builds another state. Without such entries, the Columnar Store
+  // holds no row, and the field gives nothing that lsn does not give.
+  uint64 columnar_flushed_lsn = 4;
 }

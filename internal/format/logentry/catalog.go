@@ -29,7 +29,7 @@ func ChangesCatalog(m Mutation) bool {
 				return true
 			}
 		}
-	case StreamAppend:
+	case StreamAppend, ColumnarAppend, ColumnarDelete, ExpireColumnarParts:
 	}
 	return false
 }

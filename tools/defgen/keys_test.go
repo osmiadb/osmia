@@ -21,7 +21,7 @@ func TestGeneratesTheTagAndTheEndOfEachKind(t *testing.T) {
 		`= Kind{f: fields{name: "table_row", tag: "\x01", end: "\x02", catalog: false}}`,
 		`= Kind{f: fields{name: "index_entry", tag: "\x02\xff", end: "\x03", catalog: false}}`,
 		`= Kind{f: fields{name: "descriptor", tag: "\b", end: "\t", catalog: true}}`,
-		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, StreamState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarTombstone, ShardMap, RowIdCounter, RowIdMap}",
+		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, StreamState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarTombstone, ShardMap, RowIdCounter, RowIdMap, ColumnarSeq}",
 	} {
 		if !strings.Contains(src, line) {
 			t.Errorf("the generated Go code does not contain %q:\n%s", line, src)
@@ -183,6 +183,17 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 		"func IdCounterKey() []byte {",
 		// A kind that always has a tenant ID has no flag for it.
 		"func DecodeIdempotencyKeyPrefix(key []byte) (tenant Tenant, rest []byte, err error) {",
+		// The Columnar kinds: the parts of a part file are opaque after the
+		// table ID, a tombstone always has a tenant part and ends with an LSN,
+		// and a sequence counter has a tenant ID only in a table with a tenant
+		// column.
+		"func ColumnarPartPrefix(tableID uint64) []byte {",
+		"func DecodeColumnarPartPrefix(key []byte) (tableID uint64, rest []byte, err error) {",
+		"func ColumnarTombstoneKey(tableID uint64, tenant Tenant, lsn uint64) ([]byte, error) {",
+		"func DecodeColumnarTombstoneKey(key []byte) (tableID uint64, tenant Tenant, lsn uint64, err error) {",
+		"func ColumnarSeqKey(tableID uint64, tenant Tenant) ([]byte, error) {",
+		"func DecodeColumnarSeqKey(key []byte, hasTenant bool) (tableID uint64, tenant Tenant, err error) {",
+		"func ColumnarSeqGroupSpan(tableID uint64) Span {",
 		"func Group(key []byte) int {",
 		"\tcase keys.IdempotencyKey:\n\t\t_, rest, err = decodeTenant(key[tag:])",
 	} {

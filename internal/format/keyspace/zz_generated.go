@@ -684,36 +684,45 @@ func ColumnarPartGroupSpan(tableID uint64) Span {
 	return prefixSpan(key)
 }
 
-// ColumnarTombstonePrefix returns the bytes at the start of each key of the kind columnar_tombstone
-// with the table ID, the tenant ID.
+// ColumnarTombstoneKey returns the key of the kind columnar_tombstone
+// with the table ID, the tenant ID, the LSN.
 // It fails when the tenant ID has the byte that ends a tenant ID in a key.
-func ColumnarTombstonePrefix(tableID uint64, tenant Tenant) ([]byte, error) {
+func ColumnarTombstoneKey(tableID uint64, tenant Tenant, lsn uint64) ([]byte, error) {
 	key := keys.ColumnarTombstone.Tag()
 	key = keyenc.AppendUint(key, tableID)
 	key, err := appendTenant(key, tenant)
 	if err != nil {
 		return nil, fmt.Errorf("encode a key of the kind columnar_tombstone: %w", err)
 	}
+	key = keyenc.AppendUint(key, lsn)
 	return key, nil
 }
 
-// DecodeColumnarTombstonePrefix reads the parts of a key of the kind
-// columnar_tombstone. rest is the
-// bytes of the key after them.
-func DecodeColumnarTombstonePrefix(key []byte) (tableID uint64, tenant Tenant, rest []byte, err error) {
+// DecodeColumnarTombstoneKey reads the parts of a key of the kind
+// columnar_tombstone. It fails when the
+// key has bytes after them.
+func DecodeColumnarTombstoneKey(key []byte) (tableID uint64, tenant Tenant, lsn uint64, err error) {
+	var rest []byte
 	rest, err = cutTag(key, keys.ColumnarTombstone)
 	if err != nil {
-		return 0, Tenant{}, nil, err
+		return 0, Tenant{}, 0, err
 	}
 	tableID, rest, err = keyenc.DecodeUint(rest)
 	if err != nil {
-		return 0, Tenant{}, nil, fmt.Errorf("decode a columnar_tombstone key: %w", err)
+		return 0, Tenant{}, 0, fmt.Errorf("decode a columnar_tombstone key: %w", err)
 	}
 	tenant, rest, err = decodeTenant(rest)
 	if err != nil {
-		return 0, Tenant{}, nil, fmt.Errorf("decode a columnar_tombstone key: %w", err)
+		return 0, Tenant{}, 0, fmt.Errorf("decode a columnar_tombstone key: %w", err)
 	}
-	return tableID, tenant, rest, nil
+	lsn, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, Tenant{}, 0, fmt.Errorf("decode a columnar_tombstone key: %w", err)
+	}
+	if len(rest) != 0 {
+		return 0, Tenant{}, 0, fmt.Errorf("decode a columnar_tombstone key: the key has %d bytes after the LSN", len(rest))
+	}
+	return tableID, tenant, lsn, nil
 }
 
 // ColumnarTombstoneSpan returns the range of the keys of the kind columnar_tombstone in the
@@ -911,6 +920,81 @@ func RowIdMapGroupSpan(tableID uint64) Span {
 	return prefixSpan(key)
 }
 
+// ColumnarSeqKey returns the key of the kind columnar_seq
+// with the table ID, the tenant ID.
+// The key has a tenant ID only when tenant has one: NoTenant is for a table
+// without a tenant column.
+// It fails when the tenant ID has the byte that ends a tenant ID in a key.
+func ColumnarSeqKey(tableID uint64, tenant Tenant) ([]byte, error) {
+	key := keys.ColumnarSeq.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	key, err := appendTableTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind columnar_seq: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeColumnarSeqKey reads the parts of a key of the kind
+// columnar_seq. It fails when the
+// key has bytes after them. hasTenant says whether the table of the key
+// has a tenant column, and so whether the key has a tenant ID.
+func DecodeColumnarSeqKey(key []byte, hasTenant bool) (tableID uint64, tenant Tenant, err error) {
+	var rest []byte
+	rest, err = cutTag(key, keys.ColumnarSeq)
+	if err != nil {
+		return 0, Tenant{}, err
+	}
+	tableID, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, Tenant{}, fmt.Errorf("decode a columnar_seq key: %w", err)
+	}
+	if hasTenant {
+		tenant, rest, err = decodeBucketedTenant(rest)
+		if err != nil {
+			return 0, Tenant{}, fmt.Errorf("decode a columnar_seq key: %w", err)
+		}
+	}
+	if len(rest) != 0 {
+		return 0, Tenant{}, fmt.Errorf("decode a columnar_seq key: the key has %d bytes after the tenant ID", len(rest))
+	}
+	return tableID, tenant, nil
+}
+
+// ColumnarSeqSpan returns the range of the keys of the kind columnar_seq in the
+// scope: the keys of one tenant, the keys with no tenant ID, a half-open
+// bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func ColumnarSeqSpan(tableID uint64, scope Scope) (Span, error) {
+	key := keys.ColumnarSeq.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	switch scope.kind {
+	case scopeAll:
+		return prefixSpan(key), nil
+	case scopeBuckets:
+		span, err := bucketSpan(key, scope.start, scope.end)
+		if err != nil {
+			return Span{}, fmt.Errorf("encode a key of the kind columnar_seq: %w", err)
+		}
+		return span, nil
+	}
+	tenant := scope.tenant
+	key, err := appendTableTenant(key, tenant)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind columnar_seq: %w", err)
+	}
+	return prefixSpan(key), nil
+}
+
+// ColumnarSeqGroupSpan returns the range of the keys of the kind columnar_seq with the
+// table ID.
+func ColumnarSeqGroupSpan(tableID uint64) Span {
+	key := keys.ColumnarSeq.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	return prefixSpan(key)
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -935,7 +1019,7 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
 	case keys.IdempotencyKey:
 		_, rest, err = decodeTenant(key[tag:])
@@ -958,7 +1042,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

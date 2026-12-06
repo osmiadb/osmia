@@ -48,6 +48,9 @@ type Registry struct {
 	// osmia_shard_split_in_progress, osmia_catalog_version, and
 	// osmia_catalog_sync_lag_versions.
 	shards atomic.Pointer[func() Shards]
+	// streams gives the values of the metrics osmia_stream_*. It is nil
+	// until the server sets it, and the metrics have no series then.
+	streams atomic.Pointer[func() ([]Stream, error)]
 	// columnar returns the numbers of the metrics of the Columnar Store. It
 	// is nil until the server opened the storage.
 	columnar atomic.Pointer[func() (Columnar, error)]
@@ -155,6 +158,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerShards(); err != nil {
+		return nil, err
+	}
+	if err := r.registerStreams(); err != nil {
 		return nil, err
 	}
 	if err := r.registerColumnar(); err != nil {

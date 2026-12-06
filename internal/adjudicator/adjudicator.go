@@ -464,6 +464,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	mutations, filled := a.fill(req.Mutations, req.Marks, now)
 	columnar, streams := columnarMutations(req, seqs), run.mutations()
+	if len(streams) == 0 && expiryOnly(req) {
+		return commitrequest.Answer{Kind: commitrequest.Committed}, false, nil
+	}
 	if len(updates) > 0 || len(columnar) > 0 || len(streams) > 0 {
 		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(columnar)+len(streams))
 		out = append(out, mutations...)

@@ -1,0 +1,564 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
+)
+
+// streamNode opens a node in memory on clk, with the metrics in reg when it
+// is not nil, and leads. It closes the node at the end of the test.
+func streamNode(t *testing.T, clk clock.Clock, reg *metrics.Registry) *Node {
+	t.Helper()
+	h, _, codes := testHalter()
+	n, err := Open(Options{InMemory: true, Clock: clk, Metrics: reg, Stop: h.Stop})
+	if err != nil {
+		t.Fatalf("open the node: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Errorf("close the node: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("the node stopped the process with the codes %v", *codes)
+		}
+	})
+	if _, err := n.Lead(t.Context()); err != nil {
+		t.Fatalf("lead: %v", err)
+	}
+	return n
+}
+
+// changeCatalog commits mutations that change the catalog on Meta, and syncs
+// them to every Data Shard.
+func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks []commitrequest.Mark) {
+	t.Helper()
+	v, err := n.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lsn, catalogVersion := v.LSN(), v.CatalogVersion()
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{Snapshot: lsn, Mutations: mutations, Marks: marks, Catalog: catalogVersion, ChangesCatalog: true})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit the change of the catalog = %+v, %v", ans, err)
+	}
+	n.metaAdj.Release(ans.LSN)
+	if err := waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.syncer.SyncAllTo(t.Context(), ans.LSN); err != nil {
+		t.Fatalf("sync the catalog: %v", err)
+	}
+}
+
+// createStream creates the Stream def with the name name in the namespace
+// public, and returns its ID.
+func createStream(t *testing.T, n *Node, name string, def catalog.Stream) catalog.ObjectID {
+	t.Helper()
+	id, err := n.metaAdj.NewObjectID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	def.ID = catalog.ObjectID(id)
+	target, err := catalog.EncodeNameTarget(def.Object())
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := catalog.EncodeDescriptor(&def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeCatalog(t, n, []logentry.Mutation{
+		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, name), Value: target},
+		logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: desc},
+	}, []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}})
+	return def.ID
+}
+
+// limitsOf returns the limits of a Stream that an EMIT to it carries.
+func limitsOf(def catalog.Stream) commitrequest.StreamLimits {
+	return commitrequest.StreamLimits{
+		HasMaxAge: def.HasMaxAge, MaxAgeMicros: def.MaxAgeMicros,
+		HasMaxSize: def.HasMaxSize, MaxSize: def.MaxSizeBytes,
+		HasMaxSizePerTenant: def.HasMaxSizePerTenant, MaxSizePerTenant: def.MaxSizePerTenantBytes,
+		DropOldest: def.OnFull == catalog.OnFullDropOldest,
+	}
+}
+
+// shardOf returns the Data Shard of the events of tenant, or of the events
+// with no tenant for "".
+func shardOf(n *Node, tenant string) *shardUnit {
+	if tenant == "" {
+		return n.global
+	}
+	return n.byID[shardmap.Default().ShardForTenant(tenant)]
+}
+
+// emitEvents commits count events of the tenant to the stream id, in one
+// request, and waits until the shard applied it.
+func emitEvents(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, tenant string, count int) {
+	t.Helper()
+	sh := shardOf(n, tenant)
+	var ops []commitrequest.StreamOp
+	for i := range count {
+		var eid [16]byte
+		eid[0], eid[14], eid[15] = 0x01, byte(i>>8), byte(i)
+		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{
+			EventID: eid, Type: "test.event", HasTenant: tenant != "", Tenant: tenant, Payload: []byte(fmt.Sprintf("event %d", i)),
+		}})
+	}
+	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})
+}
+
+// commitOn commits req on sh, and waits until sh applied it.
+func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) {
+	t.Helper()
+	ans, err := sh.adj.Commit(t.Context(), req)
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
+	}
+	sh.adj.Release(ans.LSN)
+	if err := waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// streamOn is what the state of sh holds of the stream id.
+type streamOn struct {
+	stats  keyspace.StreamShardStats
+	end    uint64
+	runs   int
+	endLen int
+	live   []uint64
+}
+
+// readStream reads what the last state of sh holds of the stream id: its
+// counts, its end, and the positions whose events the state holds.
+func readStream(t *testing.T, sh *shardUnit, id catalog.ObjectID) streamOn {
+	t.Helper()
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := v.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var s streamOn
+	if s.stats, err = shardStats(v, uint64(id)); err != nil {
+		t.Fatal(err)
+	}
+	root, found, err := v.StreamRoot(logentry.StreamID(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found {
+		s.end, s.runs = root.End, root.Deleted.Runs()
+		raw, _, err := v.Get(keyspace.StreamEndKey(uint64(id)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.endLen = len(raw)
+	}
+	for pos := range s.end {
+		_, err := v.StreamEvent(logentry.StreamID(id), pos)
+		switch {
+		case err == nil:
+			s.live = append(s.live, pos)
+		case !errors.Is(err, statemachine.ErrNoEvent):
+			t.Fatalf("StreamEvent(%d, %d): %v", id, pos, err)
+		}
+	}
+	return s
+}
+
+// committed returns the LSN of the last entry of each Data Shard.
+func committed(n *Node) []logentry.LSN {
+	var out []logentry.LSN
+	for _, sh := range n.dataShards {
+		out = append(out, sh.log.CommittedLSN())
+	}
+	return out
+}
+
+// A pass of the transitions deletes the events whose max_age passed, in
+// entries of at most commitrequest.MaxExpiredEvents events, and writes no
+// entry when no event expired.
+func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, nil)
+		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 10_000_000}
+		// A stream with no event comes first in the catalog.
+		createStream(t, n, "empty", def)
+		id := createStream(t, n, "s", def)
+		emitEvents(t, n, id, def, "", 2*commitrequest.MaxExpiredEvents+500)
+		emitEvents(t, n, id, def, "tenant-a", 3)
+		if _, err := clk.Advance(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		emitEvents(t, n, id, def, "", 1)
+		before := committed(n)
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatalf("AdvanceTransitions: %v", err)
+		}
+		if got := committed(n); fmt.Sprint(got) != fmt.Sprint(before) {
+			t.Fatalf("a pass with no expired event wrote entries: the shards are at %v, and were at %v", got, before)
+		}
+		if _, err := clk.Advance(6 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatalf("AdvanceTransitions: %v", err)
+		}
+		global := readStream(t, n.global, id)
+		if global.stats.EventCount != 1 || len(global.live) != 1 || global.live[0] != 2*commitrequest.MaxExpiredEvents+500 {
+			t.Errorf("shard_0 has %d events at %v, want the last one", global.stats.EventCount, global.live)
+		}
+		if global.runs != 1 {
+			t.Errorf("shard_0 has %d runs of deleted positions, want 1", global.runs)
+		}
+		if got, want := n.global.log.CommittedLSN()-before[0], logentry.LSN(3); got != want {
+			t.Errorf("the expiry of shard_0 wrote %d entries, want %d of at most %d events", got, want, commitrequest.MaxExpiredEvents)
+		}
+		tenant := readStream(t, shardOf(n, "tenant-a"), id)
+		if tenant.stats.EventCount != 0 || len(tenant.live) != 0 {
+			t.Errorf("the shard of tenant-a has %d events at %v, want none", tenant.stats.EventCount, tenant.live)
+		}
+		before = committed(n)
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatalf("AdvanceTransitions: %v", err)
+		}
+		if got := committed(n); fmt.Sprint(got) != fmt.Sprint(before) {
+			t.Errorf("a second pass wrote entries: the shards are at %v, and were at %v", got, before)
+		}
+	})
+}
+
+// The timer of the transitions deletes the expired events on the clock of
+// the operating system, without a call of AdvanceTransitions.
+func TestTheTimerDeletesTheExpiredEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.Real{}, nil)
+		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
+		id := createStream(t, n, "s", def)
+		emitEvents(t, n, id, def, "", 3)
+		sleep(t, 2*transitionInterval+time.Duration(def.MaxAgeMicros)*time.Microsecond)
+		synctest.Wait()
+		if got := readStream(t, n.global, id); got.stats.EventCount != 0 || len(got.live) != 0 {
+			t.Errorf("after max_age, shard_0 has %d events at %v, want none", got.stats.EventCount, got.live)
+		}
+	})
+}
+
+// A snapshot of a Data Shard after the time at which its next event expires
+// wakes the pass at once, without the timer.
+func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, nil)
+		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
+		id := createStream(t, n, "s", def)
+		emitEvents(t, n, id, def, "", 3)
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := clk.Advance(2 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := readStream(t, n.global, id); got.stats.EventCount != 3 {
+			t.Fatalf("before a snapshot, shard_0 has %d events, want 3: the pass ran before the test woke it", got.stats.EventCount)
+		}
+		v, err := expiringViews{stateViews: stateViews{n.global.machine.Views()}, n: n, sh: n.global}.View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := readStream(t, n.global, id); got.stats.EventCount != 0 {
+			t.Errorf("after the snapshot, shard_0 has %d events, want none", got.stats.EventCount)
+		}
+	})
+}
+
+// A pass retires the positions that TRUNCATE STREAM left below the oldest
+// event of the stream, and writes nothing when no such position is left.
+// After many truncations, the end of the stream holds one run of deleted
+// positions.
+func TestThePassRetiresThePositionsThatTruncateLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, nil)
+		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+		// A stream with no event comes first in the catalog.
+		createStream(t, n, "empty", def)
+		id := createStream(t, n, "s", def)
+		a, b := sameShardTenants(t)
+		sh := shardOf(n, a)
+		truncate := func(tenant string) {
+			t.Helper()
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+				commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: tenant},
+			}})
+		}
+		pass := func() {
+			t.Helper()
+			if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+				t.Fatalf("AdvanceTransitions: %v", err)
+			}
+		}
+		emitEvents(t, n, id, def, a, 1)
+		for range 50 {
+			emitEvents(t, n, id, def, b, 5)
+			truncate(b)
+			pass()
+		}
+		// The event of a is the oldest, so the positions of b after it stay.
+		got := readStream(t, sh, id)
+		if got.runs != 0 || len(got.live) != 1+50*5 {
+			t.Fatalf("with an older live event, the stream has %d runs of deleted positions and %d positions with events, want 0 and %d", got.runs, len(got.live), 1+50*5)
+		}
+		truncate(a)
+		pass()
+		got = readStream(t, sh, id)
+		if got.runs != 1 || len(got.live) != 0 || got.endLen > 8+6 {
+			t.Errorf("after the retirement, the stream has %d runs of deleted positions, the events at %v, and an end of %d bytes, want 1 run, none, and at most %d bytes", got.runs, got.live, got.endLen, 8+6)
+		}
+		for range 50 {
+			emitEvents(t, n, id, def, b, 3)
+			truncate(b)
+			pass()
+		}
+		got = readStream(t, sh, id)
+		if got.runs != 1 || got.endLen > 8+6 {
+			t.Errorf("after a long run of truncations and retirements, the stream has %d runs of deleted positions and an end of %d bytes, want 1 run in at most %d bytes", got.runs, got.endLen, 8+6)
+		}
+		before := committed(n)
+		pass()
+		if got := committed(n); fmt.Sprint(got) != fmt.Sprint(before) {
+			t.Errorf("a pass with no position to retire wrote entries: the shards are at %v, and were at %v", got, before)
+		}
+	})
+}
+
+// sameShardTenants returns two tenants whose events are on one Data Shard.
+func sameShardTenants(t *testing.T) (string, string) {
+	t.Helper()
+	sm := shardmap.Default()
+	seen := map[string]string{}
+	for i := range 200 {
+		tenant := fmt.Sprintf("tenant-%03d", i)
+		sid := sm.ShardForTenant(tenant)
+		if other, ok := seen[sid]; ok {
+			return other, tenant
+		}
+		seen[sid] = tenant
+	}
+	t.Fatal("no two tenants are on one shard")
+	return "", ""
+}
+
+// The drop of a Stream deletes the keys of its events and of its counts,
+// and its positions, on every Data Shard, through the delta of the catalog
+// and through the diff of the catalogs.
+func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
+	for _, path := range []string{"delta", "diff"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := streamNode(t, clock.Real{}, nil)
+				def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+				id := createStream(t, n, "s", def)
+				other := createStream(t, n, "kept", def)
+				for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
+					emitEvents(t, n, id, def, tenant, 3)
+					emitEvents(t, n, other, def, tenant, 2)
+				}
+				drop := []logentry.Mutation{
+					logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "s")},
+					logentry.TableDelete{Key: catalog.DescriptorKey(id)},
+				}
+				if path == "diff" {
+					// The deltas are gone, so the sync reads the diff of
+					// the catalogs.
+					n.syncer.mu.Lock()
+					n.syncer.deltas, n.syncer.baseVersion = nil, 1<<40
+					n.syncer.mu.Unlock()
+				}
+				changeCatalog(t, n, drop, nil)
+				for _, sh := range n.dataShards {
+					v, err := sh.machine.Views().View()
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, span := range []keyspace.Span{keyspace.StreamEventGroupSpan(uint64(id)), keyspace.StreamMetaGroupSpan(uint64(id))} {
+						if err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
+							return fmt.Errorf("the key %x of the dropped stream is left", key)
+						}); err != nil {
+							t.Errorf("shard %q: %v", sh.id, err)
+						}
+					}
+					if _, found, err := v.StreamRoot(logentry.StreamID(id)); err != nil || found {
+						t.Errorf("shard %q has the end of the dropped stream (%v, %v)", sh.id, found, err)
+					}
+					if err := v.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, tenant := range []string{"", "tenant-a"} {
+					if got := readStream(t, shardOf(n, tenant), other); len(got.live) != 2 {
+						t.Errorf("the stream that was not dropped has the events at %v on the shard of %q, want 2", got.live, tenant)
+					}
+				}
+				if err := n.checkpoint(); err != nil {
+					t.Fatalf("checkpoint: %v", err)
+				}
+				// The goroutines of the Table / State layers remove the
+				// files after their flushes.
+				synctest.Wait()
+				// A read before the drop finds no event once the Stream
+				// layer removed the dropped stream.
+				for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
+					sh := shardOf(n, tenant)
+					if _, streams := sh.machine.Layers(); streams.Len(uint64(id)) != 0 {
+						t.Errorf("after the drop, the stream layer of shard %q has positions of the dropped stream", sh.id)
+					} else if _, err := streams.ReadPosition(uint64(id), 0, 0); !errors.Is(err, stream.ErrNotFound) {
+						t.Errorf("after the checkpoint, the stream layer of shard %q still has the dropped stream: a read before the drop returned %v", sh.id, err)
+					}
+				}
+			})
+		})
+	}
+}
+
+// The reader of ranges of the Adjudicator reads the first keys of a range,
+// at most its limit, from a state at the LSN that it asks for or after it.
+func TestReadRangeReadsTheFirstKeysOfARange(t *testing.T) {
+	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var mutations []logentry.Mutation
+	for _, k := range []string{"a", "b", "c", "d"} {
+		mutations = append(mutations, logentry.TablePut{Key: []byte(k), Value: []byte("v" + k)})
+	}
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(1, 0), Mutations: mutations})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Apply(1, data); err != nil {
+		t.Fatal(err)
+	}
+	read := readRange(m.Views())
+	for _, c := range []struct {
+		lower, upper string
+		limit        int
+		want         string
+	}{
+		{"a", "z", 2, "[a=va b=vb]"},
+		{"b", "d", 10, "[b=vb c=vc]"},
+		{"a", "z", 0, "[]"},
+		{"x", "z", 3, "[]"},
+	} {
+		kvs, at, err := read(t.Context(), []byte(c.lower), []byte(c.upper), c.limit, 1)
+		var got []string
+		for _, kv := range kvs {
+			got = append(got, string(kv.Key)+"="+string(kv.Value))
+		}
+		if err != nil || at != 1 || fmt.Sprint(got) != c.want {
+			t.Errorf("readRange(%q, %q, %d) = %v at %d, %v, want %s at 1", c.lower, c.upper, c.limit, got, at, err, c.want)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := read(ctx, []byte("a"), []byte("z"), 1, 2); !errors.Is(err, context.Canceled) {
+		t.Errorf("readRange of an LSN that the state never reaches, with a canceled context = %v, want %v", err, context.Canceled)
+	}
+}
+
+// /metrics has a series of each metric of the Streams for each Stream,
+// summed over the Data Shards, except the series that the rules omit: the
+// max_size of a Stream with none, and the age of the oldest unmatched event
+// when there is none.
+func TestTheMetricsOfTheStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, reg)
+		limits := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxSize: true, MaxSizeBytes: 4 << 20}
+		queue := catalog.Stream{Retention: catalog.RetentionWorkQueue, OnFull: catalog.OnFullReject}
+		limitsID := createStream(t, n, "limited", limits)
+		queueID := createStream(t, n, "queue", queue)
+		for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
+			emitEvents(t, n, limitsID, limits, tenant, 2)
+		}
+		emitEvents(t, n, queueID, queue, "tenant-a", 3)
+		if _, err := clk.Advance(90 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		lines := scrapeMetricLines(t, reg)
+		series := func(name, stream string) string {
+			return fmt.Sprintf(`%s{schema_name="public",stream_name=%q}`, name, stream)
+		}
+		// Each payload, "event N", has 7 bytes.
+		for _, c := range []struct {
+			name, stream, value string
+		}{
+			{"osmia_stream_events", "limited", "6"},
+			{"osmia_stream_events", "queue", "3"},
+			{"osmia_stream_size_bytes", "limited", "42"},
+			{"osmia_stream_max_size_bytes", "limited", "4.194304e+06"},
+			{"osmia_stream_unmatched_events", "limited", "0"},
+			{"osmia_stream_unmatched_events", "queue", "3"},
+			{"osmia_stream_emitted_events_total", "limited", "6"},
+			{"osmia_stream_emitted_events_total", "queue", "3"},
+		} {
+			key := series(c.name, c.stream)
+			if got, want := lines[key], key+" "+c.value; got != want {
+				t.Errorf("/metrics has %q, want %q", got, want)
+			}
+		}
+		key := series("osmia_stream_oldest_unmatched_age_seconds", "queue")
+		var age float64
+		if _, err := fmt.Sscanf(lines[key], key+" %g", &age); err != nil || age < 90 || age > 95 {
+			t.Errorf("/metrics has %q, want an age of 90 seconds or a little more", lines[key])
+		}
+		for _, absent := range []string{
+			series("osmia_stream_max_size_bytes", "queue"),
+			series("osmia_stream_oldest_unmatched_age_seconds", "limited"),
+		} {
+			if got, ok := lines[absent]; ok {
+				t.Errorf("/metrics has %q, want no series", got)
+			}
+		}
+	})
+}

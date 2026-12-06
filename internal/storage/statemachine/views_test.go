@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -45,17 +46,32 @@ func isClosed(ch <-chan struct{}) bool {
 }
 
 // modelAt returns the model of the first n entries of the history.
-func modelAt(n int) *model {
+func modelAt(t *testing.T, n int) *model {
+	t.Helper()
 	md := newModel()
 	for _, e := range history[:n] {
-		md.apply(e)
+		md.apply(t, e)
 	}
 	return md
 }
 
-// checkView fails the test when v does not read the tables of md at lsn.
+// checkView fails the test when v does not read the tables and the events of
+// md at lsn.
 func checkView(t *testing.T, v *statemachine.View, md *model, lsn logentry.LSN) {
 	t.Helper()
+	for _, id := range []uint64{1, 2, 3, 9} {
+		for pos := range uint64(12) {
+			got, err := v.StreamEvent(logentry.StreamID(id), pos)
+			events := md.streams[id]
+			if pos < uint64(len(events)) && !md.deleted[id][pos] {
+				if err != nil || string(got) != events[pos] {
+					t.Errorf("StreamEvent(%d, %d) of the View at LSN %d = %q, %v, want %q", id, pos, v.LSN(), got, err, events[pos])
+				}
+			} else if !errors.Is(err, statemachine.ErrNoEvent) {
+				t.Errorf("StreamEvent(%d, %d) of the View at LSN %d = %q, %v, want %v", id, pos, v.LSN(), got, err, statemachine.ErrNoEvent)
+			}
+		}
+	}
 	if v.LSN() != lsn {
 		t.Errorf("the View is at LSN %d, want LSN %d", v.LSN(), lsn)
 	}
@@ -108,18 +124,19 @@ func checkView(t *testing.T, v *statemachine.View, md *model, lsn logentry.LSN) 
 func TestAViewReadsTheStateAtItsLSNWhileTheMachineAppliesLaterEntries(t *testing.T) {
 	for k := range len(history) + 1 {
 		t.Run(fmt.Sprintf("a view at LSN %d", k), func(t *testing.T) {
-			m := build(t, history[:k]...)
+			m := openMachine(t, vfs.NewMem(), smallSegments)
+			applyAll(t, m, history[:k]...)
 			v := view(t, m)
 			defer closeView(t, v)
 			applyAll(t, m, history[k:]...)
 			if err := m.Checkpoint(); err != nil {
 				t.Fatalf("Checkpoint: %v", err)
 			}
-			checkView(t, v, modelAt(k), logentry.LSN(k))
+			checkView(t, v, modelAt(t, k), logentry.LSN(k))
 
 			last := view(t, m)
 			defer closeView(t, last)
-			checkView(t, last, modelAt(len(history)), logentry.LSN(len(history)))
+			checkView(t, last, modelAt(t, len(history)), logentry.LSN(len(history)))
 		})
 	}
 }
@@ -150,7 +167,7 @@ func TestWaitClosesWhenTheMachineAppliesTheEntry(t *testing.T) {
 	}
 	v := view(t, m)
 	defer closeView(t, v)
-	checkView(t, v, modelAt(2), 2)
+	checkView(t, v, modelAt(t, 2), 2)
 }
 
 // TestViewsFailAfterTheMachineCloses closes a Machine while a View is open
@@ -219,7 +236,7 @@ func TestViewsStartAtTheLSNOfTheRoot(t *testing.T) {
 	}
 	v := view(t, m)
 	defer closeView(t, v)
-	checkView(t, v, modelAt(4), 4)
+	checkView(t, v, modelAt(t, 4), 4)
 }
 
 // TestViewsGiveWholeEntriesWhileTheMachineApplies applies entries on one
@@ -395,4 +412,206 @@ func TestViewScanReverseCoversRangesAndCursor(t *testing.T) {
 	if !errors.Is(err, stop) || calls != 1 {
 		t.Errorf("ScanReverse early stop = %v after %d calls, want %v after 1 call", err, calls, stop)
 	}
+}
+
+// segmentFiles returns the names of the files of each stream of the Stream
+// layer of a Machine in the directory "state" on fsys.
+func segmentFiles(t *testing.T, fsys vfs.FS) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	dirs, err := fsys.List("state/streams")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	for _, d := range dirs {
+		names, err := fsys.List("state/streams/" + d)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		out[d] = names
+	}
+	return out
+}
+
+// beforeDeletions is the number of the first entries of the history, which
+// delete no event.
+const beforeDeletions = 8
+
+// startDeletions applies the first entries of the history, which delete no
+// event, to a Machine with small segments, makes a checkpoint, and returns
+// the disk, the Machine, and the files of the Stream layer then.
+func startDeletions(t *testing.T) (*vfs.Mem, *statemachine.Machine, map[string][]string) {
+	t.Helper()
+	fsys := vfs.NewMem()
+	m := openMachine(t, fsys, smallSegments)
+	applyAll(t, m, history[:beforeDeletions]...)
+	checkpointAndWait(t, m)
+	return fsys, m, segmentFiles(t, fsys)
+}
+
+// checkpointAndWait makes a checkpoint, and waits until the goroutine of the
+// Table / State layer, which lets the Stream layer remove its files after
+// the flush, waits.
+func checkpointAndWait(t *testing.T, m *statemachine.Machine) {
+	t.Helper()
+	if err := m.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	synctest.Wait()
+}
+
+// checkKept fails the test when a file of all is no longer on fsys.
+func checkKept(t *testing.T, fsys vfs.FS, all map[string][]string, when string) {
+	t.Helper()
+	got := segmentFiles(t, fsys)
+	for _, d := range slices.Sorted(maps.Keys(all)) {
+		for _, name := range all[d] {
+			if !slices.Contains(got[d], name) {
+				t.Fatalf("%s, the file %s of the stream %s is removed: the files are %v", when, name, d, got)
+			}
+		}
+	}
+}
+
+// checkRemoved fails the test when the Stream layer on fsys still has the
+// dropped stream 3, or a segment that the history retired: the segments 0,
+// 2, and 4 of stream 1, and 0 of stream 2.
+func checkRemoved(t *testing.T, fsys vfs.FS) {
+	t.Helper()
+	got := segmentFiles(t, fsys)
+	if _, ok := got[fmt.Sprintf("%020d", 3)]; ok {
+		t.Errorf("the dropped stream 3 still has the files %v", got)
+	}
+	for _, r := range []struct{ stream, first uint64 }{{1, 0}, {1, 2}, {1, 4}, {2, 0}} {
+		if name := fmt.Sprintf("%020d.seg", r.first); slices.Contains(got[fmt.Sprintf("%020d", r.stream)], name) {
+			t.Errorf("stream %d still has its retired segment %s: %v", r.stream, name, got)
+		}
+	}
+}
+
+// TestTheStreamLayerKeepsWhatTheDurableStateNeeds applies the entries of the
+// history that delete events and drop a stream. The Stream layer keeps the
+// files of the deleted events while the durable state is before their
+// deletion, also when a View closes, and removes them after the checkpoint.
+func TestTheStreamLayerKeepsWhatTheDurableStateNeeds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys, m, all := startDeletions(t)
+		applyAll(t, m, history[beforeDeletions:]...)
+		closeView(t, view(t, m))
+		checkKept(t, fsys, all, "before the checkpoint")
+		checkpointAndWait(t, m)
+		checkRemoved(t, fsys)
+	})
+}
+
+// TestTheStreamLayerKeepsWhatAViewReads takes a View before the entries of
+// the history that delete events and drop a stream. The Stream layer keeps
+// the files of the deleted events while the View reads the state before
+// their deletion, also after the checkpoint, and removes them when the View
+// closes.
+func TestTheStreamLayerKeepsWhatAViewReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys, m, all := startDeletions(t)
+		v := view(t, m)
+		applyAll(t, m, history[beforeDeletions:]...)
+		checkpointAndWait(t, m)
+		checkKept(t, fsys, all, "while a View reads the state before the deletions")
+		checkView(t, v, modelAt(t, beforeDeletions), beforeDeletions)
+		closeView(t, v)
+		checkRemoved(t, fsys)
+		last := view(t, m)
+		checkView(t, last, modelAt(t, len(history)), logentry.LSN(len(history)))
+		closeView(t, last)
+		if err := m.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		again := openMachine(t, fsys, smallSegments)
+		if got, want := digest(t, again), digest(t, build(t, history...)); got != want {
+			t.Errorf("after the Machine opened again, the digest is %s, want %s", got, want)
+		}
+	})
+}
+
+// TestTheEndOfAStreamStaysShortAfterTheGapsAreDeleted deletes every second
+// event of a stream, one entry each, as expiry and DROP_OLDEST of several
+// tenants leave them, and then the events between them, as the retirement
+// of truncated events does. The value of the end of the stream has one run
+// of deleted positions then.
+func TestTheEndOfAStreamStaysShortAfterTheGapsAreDeleted(t *testing.T) {
+	m := openMachine(t, vfs.NewMem(), smallSegments)
+	const n = 400
+	var events []string
+	for i := range n {
+		events = append(events, strconv.Itoa(i))
+	}
+	applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, events...)}})
+	endSize := func() int {
+		t.Helper()
+		v := view(t, m)
+		defer closeView(t, v)
+		value, _, err := v.Get([]byte(endKey(1)))
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		return len(value)
+	}
+	for i := uint64(0); i < n; i += 2 {
+		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{deleteEvents(1, i, i+1)}})
+	}
+	if size := endSize(); size < n {
+		t.Fatalf("with %d runs of deleted positions, the end has %d bytes, want one or more for each run", n/2, size)
+	}
+	var bounds []uint64
+	for i := uint64(1); i < n-1; i += 2 {
+		bounds = append(bounds, i, i+1)
+	}
+	applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{deleteEvents(1, bounds...)}})
+	if size := endSize(); size > 8+6 {
+		t.Errorf("after the gaps were deleted, the end has %d bytes, want at most %d", size, 8+6)
+	}
+	if err := m.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+}
+
+// TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream applies an
+// append to the ID of a dropped stream, which a leader with a defect could
+// send: while the Stream layer still holds the dropped stream, after a
+// checkpoint let it remove the stream, and after a restart. Apply gives the
+// same answer, and builds the same state, each time: it depends only on the
+// state and the entry, and not on when the Stream layer removed its files.
+func TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var errs []error
+		var digests []statemachine.Digest
+		for _, when := range []string{"held", "removed", "restarted"} {
+			fsys := vfs.NewMem()
+			m := openMachine(t, fsys, smallSegments)
+			applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "x")}}, entry{at: t0, mutations: []logentry.Mutation{dropStream(1)}})
+			switch when {
+			case "removed":
+				checkpointAndWait(t, m)
+			case "restarted":
+				if err := m.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				m = openMachine(t, fsys, smallSegments)
+			}
+			err := m.Apply(m.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, "y")}}))
+			errs = append(errs, err)
+			if err == nil {
+				digests = append(digests, digest(t, m))
+			}
+		}
+		for i := 1; i < len(errs); i++ {
+			if (errs[i] == nil) != (errs[0] == nil) {
+				t.Fatalf("Apply of the append to the dropped stream returned %v while the Stream layer held the stream, after it removed it, and after a restart", errs)
+			}
+		}
+		for i := 1; i < len(digests); i++ {
+			if digests[i] != digests[0] {
+				t.Errorf("the states after the append differ: %v", digests)
+			}
+		}
+	})
 }

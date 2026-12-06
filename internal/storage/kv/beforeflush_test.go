@@ -62,9 +62,10 @@ func (o *orderFS) lines() []string {
 // goroutine flushes full memtables by itself, writes a delete of a range,
 // which the owner flushes at once, and then calls Flush and Close. Merges do
 // not run, so each switch of the manifest is a flush. Each switch has a call
-// of BeforeFlush after the switch before it. So the rule "make the data of
-// the other stores durable before each flush" holds with an owner goroutine
-// that flushes when a Write froze a memtable, and not only for Flush.
+// of BeforeFlush after the switch before it, and a call of AfterFlush after
+// it. So the rule "make the data of the other stores durable before each
+// flush, and drop it only after" holds with an owner goroutine that flushes
+// when a Write froze a memtable, and not only for Flush.
 func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := &orderFS{FS: vfs.NewMem()}
@@ -74,6 +75,7 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		s, err := kv.OpenWith(fsys, "kv", kv.Options{
 			Clock: clock.Real{}, Group: keyspace.Group,
 			BeforeFlush: func() error { fsys.add("before"); return nil },
+			AfterFlush:  func(uint64) { fsys.add("after") },
 		}, &f, false)
 		if err != nil {
 			t.Fatalf("Open: %v", err)
@@ -113,18 +115,29 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		}
 		lines := fsys.lines()
 		switches := 0
-		before := false
+		before, after := false, true
 		for n, line := range lines {
 			switch line {
 			case "before":
+				if !after {
+					t.Fatalf("the call of BeforeFlush at line %d of %v has no call of AfterFlush after the switch before it", n+1, lines)
+				}
 				before = true
 			case "switch":
 				if !before {
 					t.Fatalf("switch %d of the manifest, at line %d of %v, has no call of BeforeFlush after the switch before it", switches+1, n+1, lines)
 				}
-				before = false
+				before, after = false, false
 				switches++
+			case "after":
+				if after || before {
+					t.Fatalf("the call of AfterFlush at line %d of %v does not follow a switch of the manifest", n+1, lines)
+				}
+				after = true
 			}
+		}
+		if !after {
+			t.Fatalf("the last switch of the manifest has no call of AfterFlush: %v", lines)
 		}
 		// The memtables that the owner flushed by itself, the delete of a
 		// range, Flush, and Close.

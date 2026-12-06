@@ -258,6 +258,10 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) (streamModel
 		case commitrequest.StreamPurgeTenant:
 			s := out.stream(op.Stream)
 			s.events = slices.DeleteFunc(s.events, func(ev modelEvent) bool { return ev.tenant == op.Tenant })
+		case commitrequest.StreamExpire:
+			s := out.stream(op.Stream)
+			for n := 0; n < commitrequest.MaxExpiredEvents && s.removeOldest(func(ev modelEvent) bool { return ev.at <= now-op.MaxAgeMicros }); n++ {
+			}
 		}
 	}
 	return out, reasons.Error{}, true
@@ -402,8 +406,10 @@ func TestStreamOperationsKeepTheModelOfTheStreams(t *testing.T) {
 					switch r := rng.IntN(20); {
 					case r < 17:
 						ops = append(ops, e.emit(stream, tenant, 10+rng.IntN(60), lim))
-					case r < 19:
+					case r < 18:
 						ops = append(ops, commitrequest.StreamTruncate{Stream: stream, HasTenant: tenant != "", Tenant: tenant})
+					case r < 19:
+						ops = append(ops, commitrequest.StreamExpire{Stream: stream, MaxAgeMicros: 3_000_000})
 					case tenant != "":
 						ops = append(ops, commitrequest.StreamPurgeTenant{Stream: stream, Tenant: tenant})
 					}
@@ -576,6 +582,50 @@ func TestMaxAgeDeletesTheOldEventsBeforeTheLimits(t *testing.T) {
 		{tenant: "c", seq: 3, at: t0.Add(10 * time.Second).UnixMicro(), pos: 2, size: 30},
 	}}}
 	e.check(t, m)
+}
+
+// A StreamExpire deletes the events that are past its max_age, oldest first,
+// at most MaxExpiredEvents of them in one entry. A StreamExpire that finds
+// no event past its max_age writes no entry.
+func TestStreamExpireDeletesABoundedNumberOfEvents(t *testing.T) {
+	e := newStreamEnv(0)
+	none := commitrequest.StreamLimits{}
+	m := streamModel{}
+	const n = 2*commitrequest.MaxExpiredEvents + 500
+	for i := range n {
+		ops := []commitrequest.StreamOp{e.emit(1, []string{"a", "b", ""}[i%3], 10, none)}
+		next, _, _ := m.apply(ops, e.clk.Now().UnixMicro())
+		e.mustCommit(t, ops...)
+		m = next
+		e.clk.add(time.Microsecond)
+	}
+	expire := commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: 1_000_000}
+	before := e.j.count()
+	if ans := e.mustCommit(t, expire); ans.LSN != 0 || e.j.count() != before {
+		t.Fatalf("a StreamExpire with no event past its max_age = %+v and %d entries, want no entry", ans, e.j.count()-before)
+	}
+	if ans := e.mustCommit(t, commitrequest.StreamExpire{Stream: 9, MaxAgeMicros: 1}); ans.LSN != 0 || e.j.count() != before {
+		t.Fatalf("a StreamExpire of a stream with no event = %+v, want no entry", ans)
+	}
+	e.clk.add(2 * time.Second)
+	for _, left := range []int{n - commitrequest.MaxExpiredEvents, n - 2*commitrequest.MaxExpiredEvents, 0} {
+		next, _, _ := m.apply([]commitrequest.StreamOp{expire}, e.clk.Now().UnixMicro())
+		if ans := e.mustCommit(t, expire); ans.LSN == 0 {
+			t.Fatal("a StreamExpire with events past its max_age wrote no entry")
+		}
+		m = next
+		e.check(t, m)
+		if got := len(m[1].events); got != left {
+			t.Fatalf("after the StreamExpire, the model has %d events, want %d", got, left)
+		}
+	}
+	before = e.j.count()
+	if ans := e.mustCommit(t, expire); ans.LSN != 0 || e.j.count() != before {
+		t.Fatalf("a StreamExpire after every event expired = %+v and %d entries, want no entry", ans, e.j.count()-before)
+	}
+	if _, err := e.commitOps(t, commitrequest.StreamExpire{Stream: 1}); err == nil || !strings.Contains(err.Error(), "not more than 0") {
+		t.Errorf("a StreamExpire with no max_age = %v, want an error", err)
+	}
 }
 
 // DROP_OLDEST deletes the oldest events of the tenant for its limit, and then

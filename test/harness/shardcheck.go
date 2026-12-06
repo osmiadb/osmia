@@ -50,7 +50,7 @@ func isCatalogKey(key []byte) bool {
 func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 	out := Model{
 		Tables:  map[string]string{},
-		Streams: map[logentry.StreamID][]string{},
+		Streams: map[logentry.StreamID][]StreamEvent{},
 	}
 	var vs []Violation
 	meta, hasMeta := byShard[shardmap.MetaID]

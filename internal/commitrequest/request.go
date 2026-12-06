@@ -51,7 +51,8 @@ type Request struct {
 	ColumnarAppends     []ColumnarAppend
 	// StreamOps are the operations on the Streams of the shard, in the
 	// order in which the transaction ran them: each a StreamEmit, a
-	// StreamTruncate, or a StreamPurgeTenant. The Adjudicator applies them
+	// StreamTruncate, a StreamPurgeTenant, or a StreamExpire. The
+	// Adjudicator applies them
 	// when it decides the commit, so it gives the events their sequence
 	// numbers and times in the order of the LSNs, and checks the limits of
 	// the Streams on the state of the commit. The entry has their writes
@@ -93,7 +94,7 @@ func (r Request) NoWrite() bool {
 }
 
 // StreamOp is an operation on a Stream of a commit request: a StreamEmit, a
-// StreamTruncate, or a StreamPurgeTenant.
+// StreamTruncate, a StreamPurgeTenant, or a StreamExpire.
 type StreamOp interface {
 	isStreamOp()
 }
@@ -153,9 +154,24 @@ type StreamPurgeTenant struct {
 	Tenant string
 }
 
+// StreamExpire deletes the events of a Stream on the shard that have been
+// visible for MaxAgeMicros or longer at the leader time of the entry, from
+// the oldest, as a StreamEmit to a Stream with that max_age does, and at most
+// MaxExpiredEvents of them. MaxAgeMicros is more than 0. A request whose
+// StreamOps are only StreamExpire, and that has nothing else to write, makes
+// no entry when no event is expired: its answer is Committed with the LSN 0.
+type StreamExpire struct {
+	Stream       logentry.StreamID
+	MaxAgeMicros int64
+}
+
+// MaxExpiredEvents is the most events that one StreamExpire deletes.
+const MaxExpiredEvents = 1000
+
 func (StreamEmit) isStreamOp()        {}
 func (StreamTruncate) isStreamOp()    {}
 func (StreamPurgeTenant) isStreamOp() {}
+func (StreamExpire) isStreamOp()      {}
 
 // Finalized is what Finalize gets: the commit time of the entry, and what
 // the Adjudicator gave each StreamEmit of the request, in the order of the

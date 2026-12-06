@@ -23,15 +23,11 @@ func TestCompletionRun(t *testing.T) {
 	if !*completionFlag {
 		t.Skip("the completion run runs only with the flag -completion")
 	}
-	seed := harness.NewSeed()
-	if *seedFlag != "" {
-		s, err := harness.ParseSeed(*seedFlag)
-		if err != nil {
-			t.Fatal(err)
-		}
-		seed = s
+	seed, err := resolveCompletionSeed(*seedFlag, harness.NewSeed)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run TestCompletionRun -completion -seed=%s", seed, seed)
+	t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^TestCompletionRun$' -completion -seed=%s", seed, seed)
 	size := harness.CompletionSize
 	rep := runFaults(t, seed, size)
 	t.Logf("faults that the completion run injected: %v", rep.Injected)

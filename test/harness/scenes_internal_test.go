@@ -241,3 +241,82 @@ func TestCountTxScenesCountsTheScenesOfInteractiveTransactionsAndCuts(t *testing
 		}
 	}
 }
+
+func TestCountTxScenesCountsPaginatedQueryOverlapsWrites(t *testing.T) {
+	pageQuery := func(w, life, chain, invoked, ended int, tn, sql string) Op {
+		return Op{
+			Worker: w,
+			Request: &Request{
+				Method:    MethodQuery,
+				Life:      life,
+				Tenant:    tn,
+				PageChain: chain,
+				Steps:     []Step{{SQL: sql, PageSize: 2, PageDir: PageForward}},
+			},
+			Outcome: OK,
+			Invoked: invoked,
+			Ended:   ended,
+		}
+	}
+	writeOp := func(w, life, invoked, ended int, method, tn, sql string) Op {
+		return Op{
+			Worker: w,
+			Request: &Request{
+				Method: method,
+				Life:   life,
+				Tenant: tn,
+				Steps:  []Step{{SQL: sql}},
+			},
+			Outcome: OK,
+			Invoked: invoked,
+			Ended:   ended,
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		ops  []Op
+		want uint64
+	}{
+		{
+			name: "multi-page shared Query overlaps INSERT of another worker on same table",
+			ops: []Op{
+				pageQuery(0, 0, 1, 0, 1, "", "SELECT k, n FROM t0 ORDER BY k ASC"),
+				writeOp(1, 0, 2, 3, MethodExecuteTx, "", "INSERT INTO t0 (k, w, b, n) VALUES (9, 'w', NULL, 100)"),
+				pageQuery(0, 0, 1, 4, 5, "", "SELECT k, n FROM t0 ORDER BY k ASC"),
+			},
+			want: 1,
+		},
+		{
+			name: "multi-page tenant Query overlaps interactive DELETE on same table and tenant",
+			ops: []Op{
+				pageQuery(0, 0, 2, 0, 1, "a", "SELECT g, k, n FROM tn0 ORDER BY k ASC"),
+				writeOp(1, 0, 2, 3, MethodTransaction, "a", "DELETE FROM tn0 WHERE k = 1"),
+				pageQuery(0, 0, 2, 4, 5, "a", "SELECT g, k, n FROM tn0 ORDER BY k ASC"),
+			},
+			want: 1,
+		},
+		{
+			name: "no scene: single page, same worker, different tenant, different table, UPDATE-only, or non-overlapping",
+			ops: []Op{
+				// Single-page chain only.
+				pageQuery(0, 0, 1, 0, 5, "", "SELECT k, n FROM t0 ORDER BY k ASC"),
+				writeOp(1, 0, 1, 2, MethodExecuteTx, "", "INSERT INTO t0 (k, w, b, n) VALUES (9, 'w', NULL, 100)"),
+				// Multi-page chain on tn0 tenant "a", but writes are same worker, tenant "b", different table, UPDATE-only, or after chain end.
+				pageQuery(2, 0, 2, 10, 11, "a", "SELECT g, k, n FROM tn0 ORDER BY k ASC"),
+				writeOp(2, 0, 12, 13, MethodExecuteTx, "a", "DELETE FROM tn0 WHERE k = 1"),
+				writeOp(3, 0, 12, 13, MethodExecuteTx, "b", "DELETE FROM tn0 WHERE k = 1"),
+				writeOp(3, 0, 12, 13, MethodExecuteTx, "a", "DELETE FROM tn1 WHERE k = 1"),
+				writeOp(3, 0, 12, 13, MethodExecuteTx, "a", "UPDATE tn0 SET n = 1 WHERE k = 1"),
+				pageQuery(2, 0, 2, 14, 15, "a", "SELECT g, k, n FROM tn0 ORDER BY k ASC"),
+				writeOp(3, 0, 16, 17, MethodExecuteTx, "a", "DELETE FROM tn0 WHERE k = 1"),
+			},
+			want: 0,
+		},
+	} {
+		got := countTxScenes(tc.ops, 20)
+		if got[ScenePaginatedQueryOverlapsWrites] != tc.want {
+			t.Errorf("%s: ScenePaginatedQueryOverlapsWrites = %d, want %d", tc.name, got[ScenePaginatedQueryOverlapsWrites], tc.want)
+		}
+	}
+}

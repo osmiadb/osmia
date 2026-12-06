@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
 // The interactive transactions of the load. The client sends BeginTx with
@@ -329,6 +331,25 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		return run, outOfOrder("BeginTx", "begun", res)
 	}
 	steps, rollback, decided := slices.Clone(p.steps), p.rollback, p.decide == nil
+	pw := p.pageWalk
+	var (
+		pwBase     Step
+		pwPhase    int // 0=forward, 1=backward, 2=done
+		pwFwdPages int
+		pwBwdPages int
+		pwMaxPages int
+		pwLastPrev string
+	)
+	if pw != nil && len(steps) > 0 {
+		pwBase = steps[0]
+		if steps[0].PageDir == "" {
+			steps[0].PageDir = PageForward
+		}
+		pwMaxPages = pw.maxPages
+		if pwMaxPages <= 0 {
+			pwMaxPages = 8
+		}
+	}
 	for i := 0; ; i++ {
 		if i == len(steps) && !decided {
 			more, rb := p.decide(run.results)
@@ -336,6 +357,9 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		}
 		if i == len(steps) {
 			break
+		}
+		if pw != nil && i > 0 && pwPhase < 2 && pw.yield {
+			runtime.Gosched()
 		}
 		if sent != nil {
 			if err := sent(steps[i]); err != nil {
@@ -347,7 +371,12 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		if err != nil {
 			return run, err
 		}
-		if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: steps[i].SQL, Params: params}}}); err != nil {
+		if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{
+			Sql:       steps[i].SQL,
+			Params:    params,
+			PageSize:  steps[i].PageSize,
+			PageToken: steps[i].PageToken,
+		}}}); err != nil {
 			run.err = err
 			return run, nil
 		}
@@ -367,9 +396,44 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		if err != nil {
 			return run, err
 		}
+		sr.NextPageToken = st.GetNextPageToken()
+		sr.PrevPageToken = st.GetPrevPageToken()
 		run.results = append(run.results, sr)
 		if at {
 			return c.cutRun(run)
+		}
+		if pw != nil && pwPhase < 2 {
+			switch pwPhase {
+			case 0:
+				pwFwdPages++
+				pwLastPrev = sr.PrevPageToken
+				if sr.NextPageToken != "" && pwFwdPages < pwMaxPages {
+					next := pwBase
+					next.PageToken = sr.NextPageToken
+					next.PageDir = PageForward
+					steps = append(steps, next)
+				} else if pw.backward && pwLastPrev != "" {
+					pwPhase = 1
+					next := pwBase
+					next.PageToken = pwLastPrev
+					next.PageDir = PageBackward
+					steps = append(steps, next)
+				} else {
+					pwPhase = 2
+					steps = append(steps, pw.trailing...)
+				}
+			case 1:
+				pwBwdPages++
+				if sr.PrevPageToken != "" && pwBwdPages < pwMaxPages {
+					next := pwBase
+					next.PageToken = sr.PrevPageToken
+					next.PageDir = PageBackward
+					steps = append(steps, next)
+				} else {
+					pwPhase = 2
+					steps = append(steps, pw.trailing...)
+				}
+			}
 		}
 	}
 	if rollback {
@@ -475,7 +539,8 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, r
 	if err != nil {
 		return Event{}, err
 	}
-	o, code, reason, err := transactionOutcome(run)
+	tenantPaged := p.tenant != "" && (p.pageWalk != nil || hasPagedStep(p.steps))
+	o, code, reason, err := transactionOutcome(run, tenantPaged)
 	if err != nil {
 		return Event{}, err
 	}
@@ -492,9 +557,16 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, r
 // error, unless the server replayed the first answer of its key. It returns
 // an error that wraps errUnexpected for an error that the load does not
 // cause.
-func transactionOutcome(run txRun) (o Outcome, code, reason string, _ error) {
+func transactionOutcome(run txRun, tenantPaged bool) (o Outcome, code, reason string, _ error) {
 	o, code, reason, err := outcomeOf(run.err)
 	if err != nil {
+		if tenantPaged {
+			if ce, ok := errors.AsType[*connect.Error](run.err); ok && ce.IsRemote() {
+				if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
+					return Fail, ce.Code().String(), r, nil
+				}
+			}
+		}
 		return "", "", "", err
 	}
 	if run.finish != FinishCommit && !run.replayed {

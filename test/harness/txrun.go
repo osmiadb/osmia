@@ -107,7 +107,7 @@ func RunServer(ctx context.Context, cfg ServerConfig) (*Result, error) {
 // runServerLives runs the lives of a run on a server in the directory dir,
 // and checks the record.
 func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) error {
-	lives := []serverLife{{load: true, small: true}, {small: true}}
+	lives := []serverLife{{load: true, small: true}, {small: true, sqlCLIPagination: true}}
 	_, err := runServerRun(ctx, serverRun{seed: seed, lives: lives, serial: true}, dir, res)
 	return err
 }
@@ -277,10 +277,13 @@ func runServerLife(ctx context.Context, dir string, i int, dataDir string, load 
 	return stop, nil
 }
 
-// endServer sends sig to the server process p of life i, waits for its
-// exit, keeps its output in dir, and returns how it ended.
+// endServer sends sig (when non-zero) to the server process p of life i, waits
+// for its exit, keeps its output in dir, and returns how it ended.
 func endServer(p *serverProcess, dir string, i int, sig syscall.Signal) (Stop, error) {
-	signalErr := p.signal(sig)
+	var signalErr error
+	if sig != 0 {
+		signalErr = p.signal(sig)
+	}
 	code, killed, err := p.wait()
 	if err = errors.Join(signalErr, err); err != nil {
 		return Stop{}, err

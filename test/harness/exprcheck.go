@@ -37,7 +37,7 @@ func (c *txChecker) checkErrors() error {
 	done := c.done()
 	for i, op := range c.ops {
 		want := failureOf(op.Reason) & (errorFailures | ruleFailures)
-		if op.Outcome != Fail || want == 0 || replayed(op) {
+		if op.Outcome != Fail || want == 0 || replayed(op) || isInvalidPageProbe(op) {
 			continue
 		}
 		var stmts []int

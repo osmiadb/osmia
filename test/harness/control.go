@@ -87,8 +87,9 @@ type controlRequest struct {
 	Name string `json:"name,omitempty"`
 	On   bool   `json:"on,omitempty"`
 	// Set is the time to which the clock request sets the clock, in RFC
-	// 3339.
-	Set string `json:"set,omitempty"`
+	// 3339, and Advance is the positive duration by which it advances it.
+	Set     string `json:"set,omitempty"`
+	Advance string `json:"advance,omitempty"`
 }
 
 // controlResponse is the response to a controlRequest.

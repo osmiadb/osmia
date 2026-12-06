@@ -108,6 +108,12 @@ type serverLife struct {
 	// cut is the kind of the cuts of the connections of the clients of a
 	// life with load: cutNone, cutInRequest, or cutAfterCommit.
 	cut int
+	// sqlCLIPagination runs non-interactive osmia sql --page-size extraction
+	// after finalReads in a read-only life. When sqlCLIClockAdvance is also
+	// true (test-only build), it advances the server OS clock past the 5-minute
+	// SNAPSHOT_EXPIRED limit between pages.
+	sqlCLIPagination   bool
+	sqlCLIClockAdvance bool
 }
 
 // serverKill is the point at which SIGKILL ends a server process. Exactly
@@ -223,8 +229,12 @@ type serverLives struct {
 	// does not run alone.
 	long bool
 	// scenes holds the scenes of the test-only build that the server
-	// processes of the lives counted.
+	// processes of the lives counted, plus CLI pagination scenes.
 	scenes Scenes
+	// cliViolations holds violations reported by osmia sql pagination runs.
+	cliViolations []Violation
+	// logLines holds every log line written by every server life for EL-1 checks.
+	logLines []LogLine
 }
 
 // driver returns the worker of the requests of the setup, of the batches
@@ -280,6 +290,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		if err != nil {
 			return 0, fmt.Errorf("life %d: %w", i, err)
 		}
+		l.logLines = append(l.logLines, stop.Lines...)
 		jumps += made
 		res.Scenes.Add(clockScenes(life.clock[:min(made, len(life.clock))], res.History))
 		want := life.want
@@ -354,7 +365,14 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		}
 	}
 	res.Scenes.Add(l.scenes)
-	return jumps, checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, killed)
+	res.Violations = append(res.Violations, l.cliViolations...)
+	if err := checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, killed); err != nil {
+		return jumps, err
+	}
+	if ops, oerr := Ops(res.History); oerr == nil {
+		res.Violations = append(res.Violations, CheckPageTokenLeaks(ops, l.logLines)...)
+	}
+	return jumps, nil
 }
 
 // life runs life i. It returns how the server ended, the trace of its
@@ -371,14 +389,19 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 		spec.KillFrameSync, spec.KillCheckpoint = k.FrameSync, k.Checkpoint
 	}
 	long := life.load && l.long
+	cliAdvance := life.sqlCLIPagination && life.sqlCLIClockAdvance && testport.Enabled
 	var ctl *controlSocket
-	if len(life.clock) > 0 || long {
+	var initReqs []controlRequest
+	if len(life.clock) > 0 || long || cliAdvance {
 		if ctl, err = listenControl(); err != nil {
 			return Stop{}, nil, 0, err
 		}
 		defer func() { err = errors.Join(err, ctl.close()) }()
 	}
-	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl)
+	if cliAdvance {
+		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), On: true})
+	}
+	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl, initReqs...)
 	if err != nil {
 		return Stop{}, nil, 0, err
 	}
@@ -399,6 +422,23 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 		}
 	case life.want == "":
 		loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.plan.finalReads(), l.rec)
+		if loadErr == nil && life.sqlCLIPagination {
+			if target, ok := pickSQLCLIPageTarget(l.run.seed, l.plan, l.rec.history(), i); ok {
+				var c *control
+				if cliAdvance {
+					c = p.control
+				}
+				pastLimit, cliVs, cliErr := runSQLCLIPagination(ctx, p.addr, c, target)
+				if cliErr != nil {
+					loadErr = cliErr
+				} else {
+					l.cliViolations = append(l.cliViolations, cliVs...)
+					if pastLimit {
+						l.scenes[SceneSQLCLIPaginationPastSnapshotLimit]++
+					}
+				}
+			}
+		}
 	default:
 		// The server served, and the fault of the life has not stopped it.
 		// A start reads no data file of the storage engine when the key that
@@ -412,7 +452,18 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 			loadErr = err
 		}
 	}
-	stop, err := endServer(p, l.dir, i, syscall.SIGTERM)
+	endSig := syscall.SIGTERM
+	if cliAdvance && p.control != nil {
+		// Send SIGTERM once before releasing the parked removal loop so the
+		// loop exits without writing to disk under the jumped clock, and skip
+		// a second SIGTERM in endServer.
+		if err := p.signal(syscall.SIGTERM); err != nil {
+			loadErr = errors.Join(loadErr, err)
+		}
+		_, _ = p.control.do(controlRequest{Op: "fault", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), On: false})
+		endSig = 0
+	}
+	stop, err := endServer(p, l.dir, i, endSig)
 	if err = errors.Join(loadErr, err); err != nil {
 		return Stop{}, nil, 0, err
 	}
@@ -575,7 +626,7 @@ func (l *serverLives) fill(ctx context.Context, p *serverProcess, injected strin
 		if i == fillerLimit {
 			return fmt.Errorf("the fault of the life did not land after %d batches after the workers of the load", fillerLimit)
 		}
-		if _, _, err := c.sendOp(ctx, 0, l.driver(), fillerOp(l.fillers), l.rec); err != nil {
+		if _, _, _, err := c.sendOp(ctx, 0, l.driver(), fillerOp(l.fillers), l.rec); err != nil {
 			return err
 		}
 		l.fillers++
@@ -834,7 +885,11 @@ func planServerCut(kind int) []serverLife {
 
 // planServerClock returns the lives of a run of jumps of the clock of a
 // server: a life with the load, in which the clock jumps, and a life that
-// reads every table.
+// reads every table and runs osmia sql --page-size across clock advances
+// exceeding the 5-minute SNAPSHOT_EXPIRED limit between pages.
 func planServerClock(s Seed) []serverLife {
-	return []serverLife{{load: true, small: true, clock: serverClockPlan(s, newTxLoad(s))}, {small: true}}
+	return []serverLife{
+		{load: true, small: true, clock: serverClockPlan(s, newTxLoad(s))},
+		{small: true, holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true},
+	}
 }

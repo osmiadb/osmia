@@ -756,6 +756,161 @@ func ShardMapKey() []byte {
 	return key
 }
 
+// RowIdCounterKey returns the key of the kind row_id_counter
+// with the table ID, the tenant ID.
+// The key has a tenant ID only when tenant has one: NoTenant is for a table
+// without a tenant column.
+// It fails when the tenant ID has the byte that ends a tenant ID in a key.
+func RowIdCounterKey(tableID uint64, tenant Tenant) ([]byte, error) {
+	key := keys.RowIdCounter.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	key, err := appendTableTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind row_id_counter: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeRowIdCounterKey reads the parts of a key of the kind
+// row_id_counter. It fails when the
+// key has bytes after them. hasTenant says whether the table of the key
+// has a tenant column, and so whether the key has a tenant ID.
+func DecodeRowIdCounterKey(key []byte, hasTenant bool) (tableID uint64, tenant Tenant, err error) {
+	var rest []byte
+	rest, err = cutTag(key, keys.RowIdCounter)
+	if err != nil {
+		return 0, Tenant{}, err
+	}
+	tableID, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, Tenant{}, fmt.Errorf("decode a row_id_counter key: %w", err)
+	}
+	if hasTenant {
+		tenant, rest, err = decodeBucketedTenant(rest)
+		if err != nil {
+			return 0, Tenant{}, fmt.Errorf("decode a row_id_counter key: %w", err)
+		}
+	}
+	if len(rest) != 0 {
+		return 0, Tenant{}, fmt.Errorf("decode a row_id_counter key: the key has %d bytes after the tenant ID", len(rest))
+	}
+	return tableID, tenant, nil
+}
+
+// RowIdCounterSpan returns the range of the keys of the kind row_id_counter in the
+// scope: the keys of one tenant, the keys with no tenant ID, a half-open
+// bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func RowIdCounterSpan(tableID uint64, scope Scope) (Span, error) {
+	key := keys.RowIdCounter.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	switch scope.kind {
+	case scopeAll:
+		return prefixSpan(key), nil
+	case scopeBuckets:
+		span, err := bucketSpan(key, scope.start, scope.end)
+		if err != nil {
+			return Span{}, fmt.Errorf("encode a key of the kind row_id_counter: %w", err)
+		}
+		return span, nil
+	}
+	tenant := scope.tenant
+	key, err := appendTableTenant(key, tenant)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind row_id_counter: %w", err)
+	}
+	return prefixSpan(key), nil
+}
+
+// RowIdCounterGroupSpan returns the range of the keys of the kind row_id_counter with the
+// table ID.
+func RowIdCounterGroupSpan(tableID uint64) Span {
+	key := keys.RowIdCounter.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	return prefixSpan(key)
+}
+
+// RowIdMapKey returns the key of the kind row_id_map
+// with the table ID, the tenant ID, the row ID.
+// The key has a tenant ID only when tenant has one: NoTenant is for a table
+// without a tenant column.
+// It fails when the tenant ID has the byte that ends a tenant ID in a key.
+func RowIdMapKey(tableID uint64, tenant Tenant, rowID uint64) ([]byte, error) {
+	key := keys.RowIdMap.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	key, err := appendTableTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind row_id_map: %w", err)
+	}
+	key = keyenc.AppendUint(key, rowID)
+	return key, nil
+}
+
+// DecodeRowIdMapKey reads the parts of a key of the kind
+// row_id_map. It fails when the
+// key has bytes after them. hasTenant says whether the table of the key
+// has a tenant column, and so whether the key has a tenant ID.
+func DecodeRowIdMapKey(key []byte, hasTenant bool) (tableID uint64, tenant Tenant, rowID uint64, err error) {
+	var rest []byte
+	rest, err = cutTag(key, keys.RowIdMap)
+	if err != nil {
+		return 0, Tenant{}, 0, err
+	}
+	tableID, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, Tenant{}, 0, fmt.Errorf("decode a row_id_map key: %w", err)
+	}
+	if hasTenant {
+		tenant, rest, err = decodeBucketedTenant(rest)
+		if err != nil {
+			return 0, Tenant{}, 0, fmt.Errorf("decode a row_id_map key: %w", err)
+		}
+	}
+	rowID, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, Tenant{}, 0, fmt.Errorf("decode a row_id_map key: %w", err)
+	}
+	if len(rest) != 0 {
+		return 0, Tenant{}, 0, fmt.Errorf("decode a row_id_map key: the key has %d bytes after the row ID", len(rest))
+	}
+	return tableID, tenant, rowID, nil
+}
+
+// RowIdMapSpan returns the range of the keys of the kind row_id_map in the
+// scope: the keys of one tenant, the keys with no tenant ID, a half-open
+// bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func RowIdMapSpan(tableID uint64, scope Scope) (Span, error) {
+	key := keys.RowIdMap.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	switch scope.kind {
+	case scopeAll:
+		return prefixSpan(key), nil
+	case scopeBuckets:
+		span, err := bucketSpan(key, scope.start, scope.end)
+		if err != nil {
+			return Span{}, fmt.Errorf("encode a key of the kind row_id_map: %w", err)
+		}
+		return span, nil
+	}
+	tenant := scope.tenant
+	key, err := appendTableTenant(key, tenant)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind row_id_map: %w", err)
+	}
+	return prefixSpan(key), nil
+}
+
+// RowIdMapGroupSpan returns the range of the keys of the kind row_id_map with the
+// table ID.
+func RowIdMapGroupSpan(tableID uint64) Span {
+	key := keys.RowIdMap.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	return prefixSpan(key)
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -780,7 +935,7 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
 	case keys.IdempotencyKey:
 		_, rest, err = decodeTenant(key[tag:])
@@ -803,7 +958,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

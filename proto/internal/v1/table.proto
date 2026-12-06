@@ -15,3 +15,11 @@ message AutoIncrementCounter {
   // the counter. A new number of the counter is higher.
   uint64 highest_number = 1;
 }
+
+// RowIdCounter is the value of a row_id_counter key: the monotonic internal row
+// ID counter of one table, or of one tenant in a table with a tenant column.
+message RowIdCounter {
+  // A row ID at least as high as each row ID that the counter gave. A new
+  // row ID from the counter is higher.
+  uint64 highest_row_id = 1;
+}

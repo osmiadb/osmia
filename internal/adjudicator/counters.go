@@ -3,12 +3,18 @@ package adjudicator
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"sync"
+
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
 
 // The counters of the AUTO_INCREMENT columns give their numbers outside the
@@ -178,6 +184,39 @@ func (r *Alone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit uint
 // r, as TakeNumber is.
 func (r *Alone) RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
 	return r.a.counters.raise(m, limit, n, read, r.held(ctx))
+}
+
+// rowIDCounterPrefix is the Protobuf field tag for RowIdCounter.highest_row_id,
+// written before the unsigned varint value when filling a row_id_counter mark.
+var rowIDCounterPrefix = func() []byte {
+	field := (&internalv1.RowIdCounter{}).ProtoReflect().Descriptor().Fields().ByName("highest_row_id")
+	return protowire.AppendTag(nil, field.Number(), protowire.VarintType)
+}()
+
+// RowIDCounterMark returns the commitrequest.Mark that writes a RowIdCounter
+// value at key (of kind keys.RowIdCounter) with commitrequest.Counter.
+func RowIDCounterMark(key []byte) commitrequest.Mark {
+	return commitrequest.Mark{Key: key, Prefix: rowIDCounterPrefix, Value: commitrequest.Counter}
+}
+
+// TakeRowID allocates the next monotonic row ID (1..math.MaxUint64) from the
+// row_id_counter at key for a transaction whose snapshot is at snapshot.
+// It returns 0 without wrapping once the counter has reached math.MaxUint64,
+// and fails with commitrequest.CounterDeleted when an entry after snapshot
+// deleted the counter.
+func (a *Adjudicator) TakeRowID(ctx context.Context, key []byte, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+	if kind, ok := keys.KindOf(key); !ok || kind != keys.RowIdCounter {
+		return 0, fmt.Errorf("take a row ID: the key is not of kind %s", keys.RowIdCounter.Name())
+	}
+	return a.counters.take(RowIDCounterMark(key), math.MaxUint64, snapshot, read, a.locked(ctx))
+}
+
+// TakeRowID is Adjudicator.TakeRowID for a statement of the run alone r.
+func (r *Alone) TakeRowID(ctx context.Context, key []byte, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+	if kind, ok := keys.KindOf(key); !ok || kind != keys.RowIdCounter {
+		return 0, fmt.Errorf("take a row ID: the key is not of kind %s", keys.RowIdCounter.Name())
+	}
+	return r.a.counters.take(RowIDCounterMark(key), math.MaxUint64, snapshot, read, r.held(ctx))
 }
 
 // flusher appends the entry of the marks marks, which write counters that

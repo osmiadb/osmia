@@ -9,7 +9,11 @@
 // Adjudicator fills.
 package commitrequest
 
-import "github.com/osmiadb/osmia/internal/format/logentry"
+import (
+	"context"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+)
 
 // Request is a commit request: what a transaction read, what it wrote, and
 // its outcome.
@@ -28,6 +32,11 @@ type Request struct {
 	// Marks are the writes of the values that the commit order fixes. The
 	// entry has them after Mutations.
 	Marks []Mark
+	// BitmapEdits are bit set and clear deltas against 4,096-bit forward bitmap
+	// index chunks. The Adjudicator merges them onto the current chunk state
+	// when deciding the commit, emits canonical TablePut or TableDelete
+	// mutations, and records Point(Key) in the conflict history.
+	BitmapEdits []BitmapEdit
 	// Catalog is the catalog version that the mutations were built with:
 	// the LSN of the state whose catalog built them. A request whose
 	// catalog is older than the last catalog that the Adjudicator committed
@@ -43,11 +52,27 @@ type Request struct {
 	CatalogVersion logentry.LSN
 }
 
-// NoWrite reports whether the outcome of r is no write: r has no mutation
-// and no mark. Such a request gets the conflict check only, and makes no
-// entry. The outcome of a transaction that failed is no write, so that the
-// failure is returned only when what the transaction read is still current.
-func (r Request) NoWrite() bool { return len(r.Mutations) == 0 && len(r.Marks) == 0 }
+// NoWrite reports whether the outcome of r is no write: r has no mutation,
+// no mark, and no bitmap edit. Such a request gets the conflict check only,
+// and makes no entry. The outcome of a transaction that failed is no write, so
+// that the failure is returned only when what the transaction read is still
+// current.
+func (r Request) NoWrite() bool {
+	return len(r.Mutations) == 0 && len(r.Marks) == 0 && len(r.BitmapEdits) == 0
+}
+
+// BitmapEdit applies bit sets and clears (offsets 0..4095) to one 4,096-bit
+// forward bitmap index chunk at Key.
+type BitmapEdit struct {
+	Key   []byte
+	Set   []uint16
+	Clear []uint16
+}
+
+// ReadChunk reads the canonical encoded 4,096-bit bitmap chunk at key in a
+// state at the LSN from or after it: the encoded chunk bytes (nil when the key
+// does not exist), and the LSN of the state that it read.
+type ReadChunk func(ctx context.Context, key []byte, from logentry.LSN) (value []byte, at logentry.LSN, err error)
 
 // Range is the keys from Lower up to Upper, as opaque bytes. Lower is in the
 // range, and Upper is not. A nil Upper is after every key.

@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -1073,5 +1074,261 @@ func TestQueryScatterRetriesWhenTargetShardAdvancesCatalog(t *testing.T) {
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.ObjectNotFound {
 		t.Fatalf("Query after concurrent DROP TABLE = (rows=%v, err=%v), want OBJECT_NOT_FOUND", got.Rows, err)
+	}
+}
+
+func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(
+		step("CREATE TABLE shared_tbl (id INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE tenant_tbl (tid STRING, id INT64, PRIMARY KEY (id)) TENANT BY tid"),
+	)
+
+	// Look up the catalog table IDs from Meta.
+	metaView, err := e.router.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaCatLSN := metaView.CatalogVersion()
+	metaCatVer := e.catalogs.Take(metaCatLSN)
+	cat := metaCatVer.Reader(metaView.Get)
+	nsTarget, found, err := cat.Name(catalog.NoNamespace, catalog.PublicName)
+	if err != nil || !found {
+		t.Fatalf("Name(%s) = %v, %v", catalog.PublicName, found, err)
+	}
+	sharedTarget, found, err := cat.Name(nsTarget.ID, "shared_tbl")
+	if err != nil || !found {
+		t.Fatalf("Name(shared_tbl) = %v, %v", found, err)
+	}
+	tenantTarget, found, err := cat.Name(nsTarget.ID, "tenant_tbl")
+	if err != nil || !found {
+		t.Fatalf("Name(tenant_tbl) = %v, %v", found, err)
+	}
+	sharedID := uint64(sharedTarget.ID)
+	tenantID := uint64(tenantTarget.ID)
+	e.catalogs.Release(metaCatVer)
+	if err := metaView.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	commitKV := func(sh *instrumentedShard, key, val []byte) {
+		t.Helper()
+		ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
+			Snapshot:  sh.log.CommittedLSN(),
+			Catalog:   metaCatLSN,
+			Writes:    []commitrequest.Range{commitrequest.Point(key)},
+			Mutations: []logentry.Mutation{logentry.TablePut{Key: key, Value: val}},
+		})
+		if err != nil || ans.Kind != commitrequest.Committed {
+			t.Fatalf("commitKV on %s = %+v, %v", sh.id, ans, err)
+		}
+		sh.adj.Release(ans.LSN)
+		<-sh.machine.Views().Wait(ans.LSN)
+	}
+
+	// Pick two tenants that land on distinct Data Shards.
+	tA := "tenant-a"
+	shA, err := e.router.ShardForTenant(tA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tB string
+	var shB Shard
+	for i := range 100 {
+		cand := fmt.Sprintf("tenant-b-%d", i)
+		sh, err := e.router.ShardForTenant(cand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sh.ID() != shA.ID() {
+			tB, shB = cand, sh
+			break
+		}
+	}
+	if tB == "" {
+		t.Fatal("failed to find two tenants on distinct data shards")
+	}
+
+	// Seed shared_tbl RowIdCounter and RowIdMap on Shard 0.
+	sharedCtrKey, err := keyspace.RowIdCounterKey(sharedID, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedMapKey, err := keyspace.RowIdMapKey(sharedID, keyspace.NoTenant(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitKV(e.router.global, sharedCtrKey, []byte{0x08, 0x01})
+	commitKV(e.router.global, sharedMapKey, []byte("pk-shared-1"))
+
+	// Seed tenant_tbl RowIdCounter and RowIdMap on each tenant's owning Data Shard.
+	tACtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tAMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tAMap2, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitKV(shA.(*instrumentedShard), tACtrKey, []byte{0x08, 0x02})
+	commitKV(shA.(*instrumentedShard), tAMap1, []byte("pk-a-1"))
+	commitKV(shA.(*instrumentedShard), tAMap2, []byte("pk-a-2"))
+
+	tBCtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tBMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tB), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitKV(shB.(*instrumentedShard), tBCtrKey, []byte{0x08, 0x01})
+	commitKV(shB.(*instrumentedShard), tBMap1, []byte("pk-b-1"))
+
+	// Open a MultiView covering Meta, Shard 0, and all Data Shards.
+	metaSnap, err := openShardSnapshot(t.Context(), e.router.Meta())
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalSnap, err := openShardSnapshot(t.Context(), e.router.Global())
+	if err != nil {
+		metaSnap.closeView(errQueryEnded)
+		t.Fatal(err)
+	}
+	qctx, qcancel := context.WithCancel(t.Context())
+	mv := &MultiView{
+		router:      e.router,
+		ctx:         qctx,
+		cancel:      qcancel,
+		meta:        metaSnap,
+		global:      globalSnap,
+		byID:        map[string]*shardSnap{metaSnap.shard.ID(): metaSnap, globalSnap.shard.ID(): globalSnap},
+		all:         []*shardSnap{metaSnap, globalSnap},
+		catalog:     e.catalogs.Take(metaSnap.view.CatalogVersion()),
+		catalogs:    e.catalogs,
+		tableTenant: map[catalog.ObjectID]bool{},
+	}
+	for _, ds := range e.router.DataShards() {
+		sn, err := openShardSnapshot(t.Context(), ds)
+		if err != nil {
+			_ = mv.close()
+			t.Fatal(err)
+		}
+		mv.dataShards = append(mv.dataShards, sn)
+		mv.byID[ds.ID()] = sn
+		mv.all = append(mv.all, sn)
+	}
+	req := newRequest(t.Context(), tenant.ID{})
+	mv.acct = req.Transaction(mv.checkExpired)
+	defer func() {
+		if err := mv.close(); err != nil {
+			t.Errorf("mv.close: %v", err)
+		}
+	}()
+
+	// 1. Shared table Get routes strictly to Shard 0.
+	e.resetCounters()
+	for _, tc := range []struct {
+		key  []byte
+		want string
+	}{
+		{sharedCtrKey, "\x08\x01"},
+		{sharedMapKey, "pk-shared-1"},
+	} {
+		val, found, err := mv.Get(nil, tc.key)
+		if err != nil || !found || string(val) != tc.want {
+			t.Fatalf("shared Get(%x) = %q (%v), %v, want %q", tc.key, val, found, err, tc.want)
+		}
+	}
+	if e.router.global.getsCalled.Load() != 2 {
+		t.Fatalf("global getsCalled = %d, want 2", e.router.global.getsCalled.Load())
+	}
+	for _, ds := range e.router.dataShards {
+		if ds.getsCalled.Load() != 0 {
+			t.Fatalf("data shard %s unexpectedly got %d Get calls for shared table", ds.id, ds.getsCalled.Load())
+		}
+	}
+
+	// 2. TENANT BY Get routes in O(1) strictly to the single owning Data Shard.
+	e.resetCounters()
+	val, found, err := mv.Get(nil, tACtrKey)
+	if err != nil || !found || string(val) != "\x08\x02" {
+		t.Fatalf("tA RowIdCounter Get = %x (%v), %v", val, found, err)
+	}
+	val, found, err = mv.Get(nil, tAMap2)
+	if err != nil || !found || string(val) != "pk-a-2" {
+		t.Fatalf("tA RowIdMap Get = %q (%v), %v", val, found, err)
+	}
+	for _, ds := range e.router.dataShards {
+		want := int64(0)
+		if ds.id == shA.ID() {
+			want = 2
+		}
+		if ds.getsCalled.Load() != want {
+			t.Fatalf("data shard %s getsCalled = %d, want %d", ds.id, ds.getsCalled.Load(), want)
+		}
+	}
+
+	// 3. Tenant-scoped RowIdCounterSpan, RowIdMapSpan, and RowIdMap sub-range route in O(1) to shA only.
+	tACtrSpan, err := keyspace.RowIdCounterSpan(tenantID, keyspace.ForTenant(tA).Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tAMapSpan, err := keyspace.RowIdMapSpan(tenantID, keyspace.ForTenant(tA).Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tAMap3, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sc := range []struct {
+		name      string
+		lo, hi    []byte
+		wantCount int
+	}{
+		{"RowIdCounterSpan(tA)", tACtrSpan.Start, tACtrSpan.End, 1},
+		{"RowIdMapSpan(tA)", tAMapSpan.Start, tAMapSpan.End, 2},
+		{"RowIdMap subrange [1, 3)", tAMap1, tAMap3, 2},
+	} {
+		e.resetCounters()
+		count := 0
+		if err := mv.Scan(nil, sc.lo, sc.hi, func(_, _ []byte) error {
+			count++
+			return nil
+		}); err != nil {
+			t.Fatalf("%s Scan: %v", sc.name, err)
+		}
+		if count != sc.wantCount {
+			t.Fatalf("%s Scan count = %d, want %d", sc.name, count, sc.wantCount)
+		}
+		for _, ds := range e.router.dataShards {
+			wantScans := int64(0)
+			if ds.id == shA.ID() {
+				wantScans = 1
+			}
+			if ds.scansCalled.Load() != wantScans {
+				t.Fatalf("%s: shard %s scansCalled = %d, want %d", sc.name, ds.id, ds.scansCalled.Load(), wantScans)
+			}
+		}
+	}
+
+	// 4. Cross-tenant RowIdMapGroupSpan scatters across Data Shards and collects both tenants.
+	groupSpan := keyspace.RowIdMapGroupSpan(tenantID)
+	var vals []string
+	if err := mv.Scan(nil, groupSpan.Start, groupSpan.End, func(_, v []byte) error {
+		vals = append(vals, string(v))
+		return nil
+	}); err != nil {
+		t.Fatalf("RowIdMapGroupSpan Scan: %v", err)
+	}
+	slices.Sort(vals)
+	if !slices.Equal(vals, []string{"pk-a-1", "pk-a-2", "pk-b-1"}) {
+		t.Fatalf("RowIdMapGroupSpan values = %v, want [pk-a-1 pk-a-2 pk-b-1]", vals)
 	}
 }

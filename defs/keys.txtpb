@@ -20,14 +20,12 @@ kinds {
   parts: "table ID"
   parts: "index ID"
   parts: "tenant ID"
-  parts: "indexed values"
-  parts: "primary key"
-  value: "Empty"
-  description: "One entry of an index: the values of the indexed columns of one row, and the primary key of the row"
+  parts: "entry part"
+  value: "A 4,096-bit bitmap chunk for a forward entry, or the encoded indexed value(s) for a reverse row-value entry"
+  description: "One entry of a single-column bitmap index: either a forward value-to-row-ID bitmap chunk (0x00) or a reverse row-ID-to-value entry (0x01)"
   encodings: "uint"
   encodings: "uint"
   encodings: "table_tenant"
-  encodings: "opaque"
   encodings: "opaque"
   class: KEY_CLASS_DATA
 }
@@ -237,6 +235,30 @@ kinds {
   tag: "17"
   value: "The shard placement map: epoch, virtual bucket ranges, and tenant pins"
   description: "The shard placement map of the cluster. Meta has one key of this kind"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "row_id_counter"
+  tag: "18"
+  parts: "table ID"
+  parts: "tenant ID"
+  value: "The highest row ID given"
+  description: "The monotonic internal row ID counter of one table. A table with `TENANT BY` has one counter for each tenant"
+  encodings: "uint"
+  encodings: "table_tenant"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "row_id_map"
+  tag: "19"
+  parts: "table ID"
+  parts: "tenant ID"
+  parts: "row ID"
+  value: "The encoded primary key of the row"
+  description: "The mapping from one internal row ID of a table to the primary key of the row"
+  encodings: "uint"
+  encodings: "table_tenant"
+  encodings: "uint"
   class: KEY_CLASS_DATA
 }
 retired: "reclaim"

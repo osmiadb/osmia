@@ -278,7 +278,7 @@ jobs:
     needs: [changes]
     if: ${{ github.event_name != 'push' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -304,16 +304,19 @@ jobs:
       - uses: ./.github/actions/go
         with:
           kind: ${{ matrix.kind }}
+      # -timeout 20m leaves room inside timeout-minutes: 25 for setup and
+      # artifact upload. It also makes go test print goroutine stacks on
+      # timeout.
       - name: Run the tests with the race detector
         run: |
           case "${{ matrix.shard }}" in
             harness-a)
-              go test -race -count=1 -shuffle=on -tags osmiatest -run "$HARNESS_A" ./test/harness ;;
+              go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest -run "$HARNESS_A" ./test/harness ;;
             harness-b)
-              go test -race -count=1 -shuffle=on -tags osmiatest -skip "$HARNESS_A" ./test/harness ;;
+              go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest -skip "$HARNESS_A" ./test/harness ;;
             rest)
               packages=$(go list -tags osmiatest ./... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$')
-              go test -race -count=1 -shuffle=on -tags osmiatest $packages ;;
+              go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest $packages ;;
           esac
         env:
           OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness

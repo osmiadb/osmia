@@ -3,7 +3,6 @@ package access
 import (
 	"bytes"
 	"fmt"
-	"slices"
 	"strconv"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -15,23 +14,21 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// The rows of a table decide the entries of its indexes, of its unique
-// constraints, and of the keys of its REF columns. For each row, an index or a unique constraint has an entry
-// whose key holds the values of its columns in the row and the primary key
-// of the row. An index with an Array column has an entry for each distinct
-// element of the Array of the row instead, and one entry with NULL in the
-// place of the Array when the Array is empty, so that the entries of the
-// columns before the Array still hold every row. The value of an entry is
+// The rows of a table decide the entries of its unique constraints. For each
+// row, a unique constraint has an entry whose key holds the values of its
+// columns in the row and the primary key of the row. The value of an entry is
 // empty.
 //
-// The definition of the table lists the sets of entries: entrySets builds
-// one entrySet for each index, each unique constraint, and each key of a
-// REF column of the definition, whatever made them. The writes of rows keep every set in step with the
-// rows. For the change of a row, Apply removes each entry of the old row
-// that the new row does not have, and writes each entry of the new row that
-// the old row does not have. An entry that both rows have is not written,
-// so a change that keeps the values of the columns of an index does not
-// conflict with the reads of that index.
+// The definition of the table lists the unique constraints: uniqueEntrySets
+// builds one entrySet for each unique constraint of the definition. The writes
+// of rows keep every set in step with the rows. For the change of a row, Apply
+// removes each entry of the old row that the new row does not have, and writes
+// each entry of the new row that the old row does not have. An entry that both
+// rows have is not written, so a change that keeps the values of the columns
+// of a unique constraint does not conflict with the reads of that constraint.
+//
+// Single-column secondary indexes and REF column keys use bitmap entries
+// maintained in bitmap_write.go.
 //
 // The entries are writes of the transaction like any other key. The
 // transaction builds the rows again at its commit when the catalog changed
@@ -45,11 +42,9 @@ import (
 // have.
 const defectEntryKeptOnUpdate = "entry_kept_on_update"
 
-// entrySet is the entries of one index, one unique constraint, or the key
-// of one REF column of a table.
+// entrySet is the entries of one unique constraint of a table.
 type entrySet struct {
-	// what names the index or the constraint in the errors, such as "the
-	// index by_tag".
+	// what names the constraint in the errors, such as "the constraint _email_key".
 	what string
 	// key returns the key of the entry with the values values of the
 	// columns, of a row of the tenant part kt whose primary key has the
@@ -66,9 +61,8 @@ type entrySet struct {
 // entryColumn is a column of the entries of an entrySet.
 type entryColumn struct {
 	// pos is the position of the column in the columns of the table.
-	pos  int
-	typ  types.Type
-	desc bool
+	pos int
+	typ types.Type
 }
 
 // writtenEntry is an entry that a statement wrote: its key, the values of
@@ -77,57 +71,6 @@ type writtenEntry struct {
 	key    []byte
 	values []keyspace.EntryValue
 	kt     keyspace.Tenant
-}
-
-// entrySets returns the sets of entries of the table def: one for each of
-// its indexes, then one for each of its unique constraints, and then one
-// for each key of a REF column.
-func entrySets(def *catalog.Table) ([]entrySet, error) {
-	n := len(def.Indexes) + len(def.Uniques) + len(def.RefKeys)
-	if n == 0 {
-		return nil, nil
-	}
-	sets := make([]entrySet, 0, n)
-	for _, ix := range def.Indexes {
-		s, err := indexEntries(def, ix)
-		if err != nil {
-			return nil, err
-		}
-		sets = append(sets, s)
-	}
-	for _, u := range def.Uniques {
-		s, err := uniqueEntries(def, u)
-		if err != nil {
-			return nil, err
-		}
-		sets = append(sets, s)
-	}
-	for _, k := range def.RefKeys {
-		s, err := refKeyEntries(def, k)
-		if err != nil {
-			return nil, err
-		}
-		sets = append(sets, s)
-	}
-	return sets, nil
-}
-
-// indexEntries returns the entries of the index ix of the table def.
-func indexEntries(def *catalog.Table, ix catalog.Index) (entrySet, error) {
-	s := entrySet{
-		what: "the index " + ix.Name,
-		key: func(kt keyspace.Tenant, values []keyspace.EntryValue, pk []keyspace.Value) ([]byte, error) {
-			return keyspace.IndexEntryKey(uint64(def.ID), uint64(ix.ID), kt, values, pk)
-		},
-	}
-	for _, c := range ix.Columns {
-		col, err := entryColumnOf(def, c.ID, c.Descending)
-		if err != nil {
-			return entrySet{}, fmt.Errorf("%s of the table %d: %w", s.what, def.ID, err)
-		}
-		s.columns = append(s.columns, col)
-	}
-	return s, nil
 }
 
 // uniqueEntries returns the entries of the unique constraint u of the table
@@ -141,7 +84,7 @@ func uniqueEntries(def *catalog.Table, u catalog.Unique) (entrySet, error) {
 		verify: uniqueCheck(def, u),
 	}
 	for _, id := range u.Columns {
-		col, err := entryColumnOf(def, id, false)
+		col, err := entryColumnOf(def, id)
 		if err != nil {
 			return entrySet{}, fmt.Errorf("%s of the table %d: %w", s.what, def.ID, err)
 		}
@@ -150,29 +93,13 @@ func uniqueEntries(def *catalog.Table, u catalog.Unique) (entrySet, error) {
 	return s, nil
 }
 
-// refKeyEntries returns the entries of the key k of a REF column of the
-// table def. They are entries of the kind of the entries of an index.
-func refKeyEntries(def *catalog.Table, k catalog.RefKey) (entrySet, error) {
-	col, err := entryColumnOf(def, k.Column, false)
-	if err != nil {
-		return entrySet{}, fmt.Errorf("the key %d of a REF column of the table %d: %w", k.ID, def.ID, err)
-	}
-	return entrySet{
-		what: "the key of the REF column " + def.Columns[col.pos].Name,
-		key: func(kt keyspace.Tenant, values []keyspace.EntryValue, pk []keyspace.Value) ([]byte, error) {
-			return keyspace.IndexEntryKey(uint64(def.ID), uint64(k.ID), kt, values, pk)
-		},
-		columns: []entryColumn{col},
-	}, nil
-}
-
 // entryColumnOf returns the column id of def as a column of entries.
-func entryColumnOf(def *catalog.Table, id catalog.ColumnID, desc bool) (entryColumn, error) {
+func entryColumnOf(def *catalog.Table, id catalog.ColumnID) (entryColumn, error) {
 	pos, found := def.ColumnIndex(id)
 	if !found {
 		return entryColumn{}, fmt.Errorf("the column ID %d is no column of the table", id)
 	}
-	return entryColumn{pos: pos, typ: def.Columns[pos].Type, desc: desc}, nil
+	return entryColumn{pos: pos, typ: def.Columns[pos].Type}, nil
 }
 
 // entryRow is a row as its entries hold it: the tenant part of their keys,
@@ -206,67 +133,36 @@ func entryRowOf(t Table, values []types.Value) (entryRow, error) {
 	return entryRow{kt: kt, pk: pk, values: values}, nil
 }
 
-// entries returns the entries of s for the row r, in the order of their
-// keys, each once. It passes each entry through acct, and counts its key in
-// held, which holds the entries until the caller releases it. With a nil
-// acct, it passes and counts nothing.
+// entries returns the entry of s for the row r. It passes the entry through
+// acct, and counts its key in held, which holds the entries until the caller
+// releases it. With a nil acct, it passes and counts nothing.
 func (s entrySet) entries(r entryRow, acct, held *account.Statement) ([]writtenEntry, error) {
 	values := make([]keyspace.EntryValue, len(s.columns))
-	array := -1
 	for i, c := range s.columns {
 		v := r.values[c.pos]
-		switch {
-		case c.typ.Kind() == types.Array:
-			array = i
-		case v.IsNull():
-			values[i] = keyspace.EntryNull(c.desc)
-		default:
-			kv, err := keyValue(c.typ, v)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", s.what, err)
-			}
-			values[i] = keyspace.EntryOf(kv, c.desc)
+		if v.IsNull() {
+			values[i] = keyspace.EntryNull(false)
+			continue
 		}
-	}
-	var out []writtenEntry
-	add := func(values []keyspace.EntryValue) error {
-		key, err := s.key(r.kt, values, r.pk)
-		if err != nil {
-			return err
-		}
-		if acct != nil {
-			if err := acct.Pass(len(key)); err != nil {
-				return err
-			}
-			if err := held.Hold(len(key)); err != nil {
-				return err
-			}
-		}
-		out = append(out, writtenEntry{key: key, values: values, kt: r.kt})
-		return nil
-	}
-	if array < 0 {
-		return out, add(values)
-	}
-	c := s.columns[array]
-	elems := r.values[c.pos].Elems()
-	if len(elems) == 0 {
-		values[array] = keyspace.EntryNull(c.desc)
-		return out, add(values)
-	}
-	for _, e := range elems {
-		kv, err := keyValue(c.typ.Elem(), e)
+		kv, err := keyValue(c.typ, v)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", s.what, err)
 		}
-		next := slices.Clone(values)
-		next[array] = keyspace.EntryOf(kv, c.desc)
-		if err := add(next); err != nil {
+		values[i] = keyspace.EntryOf(kv, false)
+	}
+	key, err := s.key(r.kt, values, r.pk)
+	if err != nil {
+		return nil, err
+	}
+	if acct != nil {
+		if err := acct.Pass(len(key)); err != nil {
+			return nil, err
+		}
+		if err := held.Hold(len(key)); err != nil {
 			return nil, err
 		}
 	}
-	slices.SortFunc(out, func(a, b writtenEntry) int { return bytes.Compare(a.key, b.key) })
-	return slices.CompactFunc(out, func(a, b writtenEntry) bool { return bytes.Equal(a.key, b.key) }), nil
+	return []writtenEntry{{key: key, values: values, kt: r.kt}}, nil
 }
 
 // entryChange is what the change of one row does to the entries of one
@@ -425,14 +321,16 @@ func verifyEntries(tx Txn, acct *account.Statement, t Table, sets []entrySet, wr
 	return nil
 }
 
-// EntryKeys returns the keys of the entries of the indexes and of the
-// unique constraints of t for the row with the values values, one for each
-// column of t, in the order of the sets of the definition, and of the keys
-// in each set.
-func (t Table) EntryKeys(values []types.Value) ([][]byte, error) {
-	sets, err := entrySets(t.Def)
+// UniqueKeys returns the keys of the entries of the unique constraints of t
+// for the row with the values values, one for each column of t, in the order
+// of the unique constraints of the definition.
+func (t Table) UniqueKeys(values []types.Value) ([][]byte, error) {
+	sets, err := uniqueEntrySets(t.Def)
 	if err != nil {
 		return nil, err
+	}
+	if len(sets) == 0 {
+		return nil, nil
 	}
 	r, err := entryRowOf(t, values)
 	if err != nil {

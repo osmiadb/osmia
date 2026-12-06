@@ -15,8 +15,7 @@ import (
 // of TX_CONFLICT. w has an index on k, and u a unique constraint on email.
 // orders links to customers, and employees to itself. A test drops gone.
 var conflictTables = []string{
-	"CREATE TABLE w (id INT64, n INT64, k INT64, s STRING, PRIMARY KEY (id))",
-	"CREATE INDEX w_k ON w (k)",
+	"CREATE TABLE w (id INT64, n INT64, k INT64, s STRING, PRIMARY KEY (id), INDEX (k))",
 	"CREATE TABLE u (id INT64, email STRING, PRIMARY KEY (id), CONSTRAINT u_email UNIQUE (email))",
 	"CREATE TABLE customers (id INT64, name STRING, PRIMARY KEY (id))",
 	"CREATE TABLE orders (id INT64, customer REF(customers), PRIMARY KEY (id))",
@@ -63,7 +62,7 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 		cl := newClient(t, s, c.entryPoint)
 		var ddlSteps, dmlSteps []*osmiav1.SqlStep
 		for i, sql := range conflictTables {
-			if i < 8 {
+			if i < 7 {
 				ddlSteps = append(ddlSteps, sqlStep(sql))
 			} else {
 				dmlSteps = append(dmlSteps, sqlStep(sql))
@@ -82,7 +81,7 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 			{"a read by the primary key", []string{"SELECT n FROM w WHERE id = 1"}, []string{"UPDATE w SET n = 1 WHERE id = 1"}, readMetadata("public.w", "PRIMARY KEY", "", "id", "w")},
 			{"a read under an alias", []string{"SELECT x.n FROM w AS x WHERE x.id = 2"}, []string{"UPDATE w SET n = 1 WHERE id = 2"}, readMetadata("public.w", "PRIMARY KEY", "", "id", "x")},
 			{"a read of every row", []string{"SELECT id FROM w WHERE s = 'none'"}, []string{"INSERT INTO w (id, n, k, s) VALUES (3, 0, 3, 'c')"}, readMetadata("public.w", "PRIMARY KEY", "", "", "w")},
-			{"a read by an index", []string{"SELECT id FROM w WHERE k = 7"}, []string{"INSERT INTO w (id, n, k, s) VALUES (4, 0, 7, 'd')"}, readMetadata("public.w", "INDEX", "w_k", "k", "w")},
+			{"a read by an index", []string{"SELECT id FROM w WHERE k = 7"}, []string{"INSERT INTO w (id, n, k, s) VALUES (4, 0, 7, 'd')"}, readMetadata("public.w", "INDEX", "k", "k", "w")},
 			{"a read of a path", []string{"SELECT e.manager.name FROM employees AS e WHERE e.id = 2"}, []string{"UPDATE employees SET name = 'chief' WHERE id = 1"}, readMetadata("public.employees", "PRIMARY KEY", "", "id", "e.manager")},
 			{"the primary key of a row that an INSERT finds absent", []string{"INSERT INTO w (id, n, k, s) VALUES (5, 0, 5, 'e')"}, []string{"INSERT INTO w (id, n, k, s) VALUES (5, 1, 6, 'f')"}, readMetadata("public.w", "PRIMARY KEY", "", "id", "")},
 			{"the values of a unique constraint that an INSERT finds absent", []string{"INSERT INTO u (id, email) VALUES (1, 'a@example.com')"}, []string{"INSERT INTO u (id, email) VALUES (2, 'a@example.com')"}, readMetadata("public.u", "UNIQUE", "u_email", "email", "")},
@@ -135,7 +134,7 @@ func TestABatchWhoseReadByAnIndexConflictsCommitsWhenItRunsAgain(t *testing.T) {
 		sends:          batchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
 		run: func(t *testing.T, c combination) {
 			r := startRetryServer(t, c)
-			r.cl.execDDL(t, sqlStep("CREATE TABLE x (id INT64, k INT64, n INT64, PRIMARY KEY (id))"), sqlStep("CREATE INDEX x_k ON x (k)"))
+			r.cl.execDDL(t, sqlStep("CREATE TABLE x (id INT64, k INT64, n INT64, PRIMARY KEY (id), INDEX (k))"))
 			r.cl.batch(t, sqlStep("INSERT INTO x (id, k, n) VALUES (1, 7, 0)"))
 			got, res := heldBatch(t, r.cl, r.control, sqlBatch("UPDATE x SET n = n + 1 WHERE k = 7"), func() {
 				r.cl.batch(t, sqlStep("UPDATE x SET n = n + 10 WHERE id = 1"))

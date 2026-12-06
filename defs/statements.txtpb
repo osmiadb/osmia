@@ -179,21 +179,6 @@ statements {
   result {}
 }
 statements {
-  name: "CREATE INDEX"
-  class: "ddl"
-  result {}
-}
-statements {
-  name: "ALTER INDEX"
-  class: "ddl"
-  result {}
-}
-statements {
-  name: "DROP INDEX"
-  class: "ddl"
-  result {}
-}
-statements {
   name: "CREATE STREAM"
   class: "ddl"
   result {}
@@ -320,3 +305,6 @@ statements {
   class: "tx_control"
   result {}
 }
+retired: "CREATE INDEX"
+retired: "ALTER INDEX"
+retired: "DROP INDEX"

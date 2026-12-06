@@ -749,18 +749,19 @@ func (x *Expression) GetSql() string {
 	return ""
 }
 
-// IndexDescriptor is a secondary index of a table.
+// IndexDescriptor is a single-column secondary bitmap index of a table.
 type IndexDescriptor struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The ID of the index in its table. It is 1 or more.
 	IndexId uint32 `protobuf:"varint,1,opt,name=index_id,json=indexId,proto3" json:"index_id,omitempty"`
-	Name    string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// The columns of the key of the index, in the order of the key. At most
-	// one of them is an Array: the index then has an entry for each element.
-	Columns []*IndexColumn `protobuf:"bytes,3,rep,name=columns,proto3" json:"columns,omitempty"`
 	// The version of the encoding of the keys of the entries. A build that
 	// does not know the version refuses the descriptor.
-	KeyVersion    uint32 `protobuf:"varint,4,opt,name=key_version,json=keyVersion,proto3" json:"key_version,omitempty"`
+	KeyVersion uint32 `protobuf:"varint,4,opt,name=key_version,json=keyVersion,proto3" json:"key_version,omitempty"`
+	// The ID of the indexed column in its table.
+	//
+	// Skip: an old binary that skips this field applies each entry as a new
+	// binary does, because the State Machine never reads a descriptor.
+	ColumnId      uint32 `protobuf:"varint,5,opt,name=column_id,json=columnId,proto3" json:"column_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -802,20 +803,6 @@ func (x *IndexDescriptor) GetIndexId() uint32 {
 	return 0
 }
 
-func (x *IndexDescriptor) GetName() string {
-	if x != nil {
-		return x.Name
-	}
-	return ""
-}
-
-func (x *IndexDescriptor) GetColumns() []*IndexColumn {
-	if x != nil {
-		return x.Columns
-	}
-	return nil
-}
-
 func (x *IndexDescriptor) GetKeyVersion() uint32 {
 	if x != nil {
 		return x.KeyVersion
@@ -823,58 +810,11 @@ func (x *IndexDescriptor) GetKeyVersion() uint32 {
 	return 0
 }
 
-// IndexColumn is a column of the key of an index.
-type IndexColumn struct {
-	state    protoimpl.MessageState `protogen:"open.v1"`
-	ColumnId uint32                 `protobuf:"varint,1,opt,name=column_id,json=columnId,proto3" json:"column_id,omitempty"`
-	// Whether the key holds the values of the column in descending order.
-	Descending    bool `protobuf:"varint,2,opt,name=descending,proto3" json:"descending,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *IndexColumn) Reset() {
-	*x = IndexColumn{}
-	mi := &file_internal_v1_catalog_proto_msgTypes[8]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *IndexColumn) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*IndexColumn) ProtoMessage() {}
-
-func (x *IndexColumn) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_catalog_proto_msgTypes[8]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use IndexColumn.ProtoReflect.Descriptor instead.
-func (*IndexColumn) Descriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{8}
-}
-
-func (x *IndexColumn) GetColumnId() uint32 {
+func (x *IndexDescriptor) GetColumnId() uint32 {
 	if x != nil {
 		return x.ColumnId
 	}
 	return 0
-}
-
-func (x *IndexColumn) GetDescending() bool {
-	if x != nil {
-		return x.Descending
-	}
-	return false
 }
 
 // UniqueDescriptor is a unique constraint of a table.
@@ -895,7 +835,7 @@ type UniqueDescriptor struct {
 
 func (x *UniqueDescriptor) Reset() {
 	*x = UniqueDescriptor{}
-	mi := &file_internal_v1_catalog_proto_msgTypes[9]
+	mi := &file_internal_v1_catalog_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -907,7 +847,7 @@ func (x *UniqueDescriptor) String() string {
 func (*UniqueDescriptor) ProtoMessage() {}
 
 func (x *UniqueDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_catalog_proto_msgTypes[9]
+	mi := &file_internal_v1_catalog_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -920,7 +860,7 @@ func (x *UniqueDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UniqueDescriptor.ProtoReflect.Descriptor instead.
 func (*UniqueDescriptor) Descriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{9}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *UniqueDescriptor) GetConstraintId() uint32 {
@@ -965,7 +905,7 @@ type CheckDescriptor struct {
 
 func (x *CheckDescriptor) Reset() {
 	*x = CheckDescriptor{}
-	mi := &file_internal_v1_catalog_proto_msgTypes[10]
+	mi := &file_internal_v1_catalog_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -977,7 +917,7 @@ func (x *CheckDescriptor) String() string {
 func (*CheckDescriptor) ProtoMessage() {}
 
 func (x *CheckDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_catalog_proto_msgTypes[10]
+	mi := &file_internal_v1_catalog_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -990,7 +930,7 @@ func (x *CheckDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckDescriptor.ProtoReflect.Descriptor instead.
 func (*CheckDescriptor) Descriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{10}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CheckDescriptor) GetConstraintId() uint32 {
@@ -1058,7 +998,7 @@ type ColumnType struct {
 
 func (x *ColumnType) Reset() {
 	*x = ColumnType{}
-	mi := &file_internal_v1_catalog_proto_msgTypes[11]
+	mi := &file_internal_v1_catalog_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1070,7 +1010,7 @@ func (x *ColumnType) String() string {
 func (*ColumnType) ProtoMessage() {}
 
 func (x *ColumnType) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_catalog_proto_msgTypes[11]
+	mi := &file_internal_v1_catalog_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1083,7 +1023,7 @@ func (x *ColumnType) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ColumnType.ProtoReflect.Descriptor instead.
 func (*ColumnType) Descriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{11}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ColumnType) GetKind() TypeKind {
@@ -1169,7 +1109,7 @@ type StructField struct {
 
 func (x *StructField) Reset() {
 	*x = StructField{}
-	mi := &file_internal_v1_catalog_proto_msgTypes[12]
+	mi := &file_internal_v1_catalog_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1181,7 +1121,7 @@ func (x *StructField) String() string {
 func (*StructField) ProtoMessage() {}
 
 func (x *StructField) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_catalog_proto_msgTypes[12]
+	mi := &file_internal_v1_catalog_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1194,7 +1134,7 @@ func (x *StructField) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StructField.ProtoReflect.Descriptor instead.
 func (*StructField) Descriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{12}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *StructField) GetId() uint32 {
@@ -1233,7 +1173,7 @@ type PrimaryKeyDescriptor struct {
 
 func (x *PrimaryKeyDescriptor) Reset() {
 	*x = PrimaryKeyDescriptor{}
-	mi := &file_internal_v1_catalog_proto_msgTypes[13]
+	mi := &file_internal_v1_catalog_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1245,7 +1185,7 @@ func (x *PrimaryKeyDescriptor) String() string {
 func (*PrimaryKeyDescriptor) ProtoMessage() {}
 
 func (x *PrimaryKeyDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_catalog_proto_msgTypes[13]
+	mi := &file_internal_v1_catalog_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1258,7 +1198,7 @@ func (x *PrimaryKeyDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrimaryKeyDescriptor.ProtoReflect.Descriptor instead.
 func (*PrimaryKeyDescriptor) Descriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{13}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *PrimaryKeyDescriptor) GetConstraintId() uint32 {
@@ -1294,7 +1234,7 @@ type NameTarget struct {
 
 func (x *NameTarget) Reset() {
 	*x = NameTarget{}
-	mi := &file_internal_v1_catalog_proto_msgTypes[14]
+	mi := &file_internal_v1_catalog_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1306,7 +1246,7 @@ func (x *NameTarget) String() string {
 func (*NameTarget) ProtoMessage() {}
 
 func (x *NameTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_catalog_proto_msgTypes[14]
+	mi := &file_internal_v1_catalog_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1319,7 +1259,7 @@ func (x *NameTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NameTarget.ProtoReflect.Descriptor instead.
 func (*NameTarget) Descriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{14}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *NameTarget) GetKind() ObjectKind {
@@ -1347,7 +1287,7 @@ type IdCounter struct {
 
 func (x *IdCounter) Reset() {
 	*x = IdCounter{}
-	mi := &file_internal_v1_catalog_proto_msgTypes[15]
+	mi := &file_internal_v1_catalog_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1359,7 +1299,7 @@ func (x *IdCounter) String() string {
 func (*IdCounter) ProtoMessage() {}
 
 func (x *IdCounter) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_catalog_proto_msgTypes[15]
+	mi := &file_internal_v1_catalog_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1372,7 +1312,7 @@ func (x *IdCounter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IdCounter.ProtoReflect.Descriptor instead.
 func (*IdCounter) Descriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{15}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *IdCounter) GetHighestId() uint64 {
@@ -1431,18 +1371,12 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x0eauto_increment\x18\a \x01(\bR\rautoIncrement\"\x1e\n" +
 	"\n" +
 	"Expression\x12\x10\n" +
-	"\x03sql\x18\x01 \x01(\tR\x03sql\"\x95\x01\n" +
+	"\x03sql\x18\x01 \x01(\tR\x03sql\"\x85\x01\n" +
 	"\x0fIndexDescriptor\x12\x19\n" +
-	"\bindex_id\x18\x01 \x01(\rR\aindexId\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\x122\n" +
-	"\acolumns\x18\x03 \x03(\v2\x18.internal.v1.IndexColumnR\acolumns\x12\x1f\n" +
+	"\bindex_id\x18\x01 \x01(\rR\aindexId\x12\x1f\n" +
 	"\vkey_version\x18\x04 \x01(\rR\n" +
-	"keyVersion\"J\n" +
-	"\vIndexColumn\x12\x1b\n" +
-	"\tcolumn_id\x18\x01 \x01(\rR\bcolumnId\x12\x1e\n" +
-	"\n" +
-	"descending\x18\x02 \x01(\bR\n" +
-	"descending\"\x8b\x01\n" +
+	"keyVersion\x12\x1b\n" +
+	"\tcolumn_id\x18\x05 \x01(\rR\bcolumnIdJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04R\x04nameR\acolumns\"\x8b\x01\n" +
 	"\x10UniqueDescriptor\x12#\n" +
 	"\rconstraint_id\x18\x01 \x01(\rR\fconstraintId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
@@ -1523,7 +1457,7 @@ func file_internal_v1_catalog_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_v1_catalog_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_internal_v1_catalog_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_internal_v1_catalog_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_internal_v1_catalog_proto_goTypes = []any{
 	(TypeKind)(0),                // 0: internal.v1.TypeKind
 	(ObjectKind)(0),              // 1: internal.v1.ObjectKind
@@ -1535,41 +1469,39 @@ var file_internal_v1_catalog_proto_goTypes = []any{
 	(*ColumnDescriptor)(nil),     // 7: internal.v1.ColumnDescriptor
 	(*Expression)(nil),           // 8: internal.v1.Expression
 	(*IndexDescriptor)(nil),      // 9: internal.v1.IndexDescriptor
-	(*IndexColumn)(nil),          // 10: internal.v1.IndexColumn
-	(*UniqueDescriptor)(nil),     // 11: internal.v1.UniqueDescriptor
-	(*CheckDescriptor)(nil),      // 12: internal.v1.CheckDescriptor
-	(*ColumnType)(nil),           // 13: internal.v1.ColumnType
-	(*StructField)(nil),          // 14: internal.v1.StructField
-	(*PrimaryKeyDescriptor)(nil), // 15: internal.v1.PrimaryKeyDescriptor
-	(*NameTarget)(nil),           // 16: internal.v1.NameTarget
-	(*IdCounter)(nil),            // 17: internal.v1.IdCounter
+	(*UniqueDescriptor)(nil),     // 10: internal.v1.UniqueDescriptor
+	(*CheckDescriptor)(nil),      // 11: internal.v1.CheckDescriptor
+	(*ColumnType)(nil),           // 12: internal.v1.ColumnType
+	(*StructField)(nil),          // 13: internal.v1.StructField
+	(*PrimaryKeyDescriptor)(nil), // 14: internal.v1.PrimaryKeyDescriptor
+	(*NameTarget)(nil),           // 15: internal.v1.NameTarget
+	(*IdCounter)(nil),            // 16: internal.v1.IdCounter
 }
 var file_internal_v1_catalog_proto_depIdxs = []int32{
 	3,  // 0: internal.v1.Descriptor.namespace:type_name -> internal.v1.NamespaceDescriptor
 	4,  // 1: internal.v1.Descriptor.table:type_name -> internal.v1.TableDescriptor
 	7,  // 2: internal.v1.TableDescriptor.columns:type_name -> internal.v1.ColumnDescriptor
-	15, // 3: internal.v1.TableDescriptor.primary_key:type_name -> internal.v1.PrimaryKeyDescriptor
+	14, // 3: internal.v1.TableDescriptor.primary_key:type_name -> internal.v1.PrimaryKeyDescriptor
 	9,  // 4: internal.v1.TableDescriptor.indexes:type_name -> internal.v1.IndexDescriptor
-	11, // 5: internal.v1.TableDescriptor.uniques:type_name -> internal.v1.UniqueDescriptor
-	12, // 6: internal.v1.TableDescriptor.checks:type_name -> internal.v1.CheckDescriptor
+	10, // 5: internal.v1.TableDescriptor.uniques:type_name -> internal.v1.UniqueDescriptor
+	11, // 6: internal.v1.TableDescriptor.checks:type_name -> internal.v1.CheckDescriptor
 	5,  // 7: internal.v1.TableDescriptor.ref_keys:type_name -> internal.v1.RefKeyDescriptor
 	6,  // 8: internal.v1.TableDescriptor.incoming_links:type_name -> internal.v1.IncomingLink
-	13, // 9: internal.v1.ColumnDescriptor.type:type_name -> internal.v1.ColumnType
+	12, // 9: internal.v1.ColumnDescriptor.type:type_name -> internal.v1.ColumnType
 	8,  // 10: internal.v1.ColumnDescriptor.default_value:type_name -> internal.v1.Expression
 	8,  // 11: internal.v1.ColumnDescriptor.generated:type_name -> internal.v1.Expression
-	10, // 12: internal.v1.IndexDescriptor.columns:type_name -> internal.v1.IndexColumn
-	8,  // 13: internal.v1.CheckDescriptor.condition:type_name -> internal.v1.Expression
-	0,  // 14: internal.v1.ColumnType.kind:type_name -> internal.v1.TypeKind
-	13, // 15: internal.v1.ColumnType.element:type_name -> internal.v1.ColumnType
-	13, // 16: internal.v1.ColumnType.key:type_name -> internal.v1.ColumnType
-	14, // 17: internal.v1.ColumnType.fields:type_name -> internal.v1.StructField
-	13, // 18: internal.v1.StructField.type:type_name -> internal.v1.ColumnType
-	1,  // 19: internal.v1.NameTarget.kind:type_name -> internal.v1.ObjectKind
-	20, // [20:20] is the sub-list for method output_type
-	20, // [20:20] is the sub-list for method input_type
-	20, // [20:20] is the sub-list for extension type_name
-	20, // [20:20] is the sub-list for extension extendee
-	0,  // [0:20] is the sub-list for field type_name
+	8,  // 12: internal.v1.CheckDescriptor.condition:type_name -> internal.v1.Expression
+	0,  // 13: internal.v1.ColumnType.kind:type_name -> internal.v1.TypeKind
+	12, // 14: internal.v1.ColumnType.element:type_name -> internal.v1.ColumnType
+	12, // 15: internal.v1.ColumnType.key:type_name -> internal.v1.ColumnType
+	13, // 16: internal.v1.ColumnType.fields:type_name -> internal.v1.StructField
+	12, // 17: internal.v1.StructField.type:type_name -> internal.v1.ColumnType
+	1,  // 18: internal.v1.NameTarget.kind:type_name -> internal.v1.ObjectKind
+	19, // [19:19] is the sub-list for method output_type
+	19, // [19:19] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_catalog_proto_init() }
@@ -1587,7 +1519,7 @@ func file_internal_v1_catalog_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_catalog_proto_rawDesc), len(file_internal_v1_catalog_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   16,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

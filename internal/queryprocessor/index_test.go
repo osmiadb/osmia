@@ -1,12 +1,14 @@
 package queryprocessor
 
 import (
+	"bytes"
 	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -15,13 +17,11 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
-// The indexed table of the tests: a tenant column, a column that allows
-// NULL, and an Array column, with an index of each, created in the batch
-// that creates the table, after its first rows.
+// The indexed table of the tests: a tenant column, a column that allows NULL,
+// and an Array column, with inline single-column bitmap indexes declared in
+// CREATE TABLE.
 var createDocsDDL = []Step{
-	step("CREATE TABLE docs (id INT64, s Nullable(STRING), tags Array(STRING), tn STRING, PRIMARY KEY (id)) TENANT BY tn"),
-	step("CREATE INDEX by_s ON docs (s DESC, id)"),
-	step("CREATE INDEX by_tags ON docs (tags, s)"),
+	step("CREATE TABLE docs (id INT64, s Nullable(STRING), tags Array(STRING), tn STRING, PRIMARY KEY (id), INDEX (s), INDEX (tags)) TENANT BY tn"),
 }
 
 func seedDocs(t *testing.T, l *Processor) {
@@ -42,60 +42,133 @@ func seedDocs(t *testing.T, l *Processor) {
 	}
 }
 
-// docEntries returns the keys of the index entries of the table docs in
-// state, and the keys of the entries that its rows give.
-func docEntries(t *testing.T, state kv.Reader) (got, want []string) {
-	t.Helper()
-	return tableEntries(t, state, "docs")
-}
-
-// tableEntries returns the keys of the index entries of the table name in
-// state, and the keys of the entries that its rows give.
-func tableEntries(t *testing.T, state kv.Reader, name string) (got, want []string) {
+// checkTableBitmapState verifies that all RowIdMap and IndexEntry keys/values
+// of table name in state match the exact single-column bitmap and unique
+// entries derived from its live rows.
+func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name string) {
 	t.Helper()
 	def := definitionIn(t, state, name)
-	span := keyspace.IndexEntryGroupSpan(uint64(def.ID))
-	got = keysIn(t, state, span.Start, span.End)
 	tbl := access.Table{Def: def, Name: "public." + name}
+
+	wantMap := map[string][]byte{}
+	wantFwd := map[string][]uint16{}
+	wantRev := map[string][]byte{}
+	wantUnique := map[string]bool{}
+
 	rows := keyspace.TableRowGroupSpan(uint64(def.ID))
+	rowCount := 0
 	err := state.Scan(rows.Start, rows.End, func(key, value []byte) error {
-		values, err := tbl.DecodeRow(key, value)
+		rowCount++
+		values, rowID, err := tbl.DecodeRowWithID(key, value)
 		if err != nil {
 			return err
 		}
-		keys, err := tbl.EntryKeys(values)
+		ukeys, err := tbl.UniqueKeys(values)
 		if err != nil {
 			return err
 		}
-		for _, k := range keys {
-			want = append(want, string(k))
+		for _, k := range ukeys {
+			wantUnique[string(k)] = true
+		}
+		if access.HasBitmapIndexes(def) {
+			if rowID == 0 {
+				t.Errorf("%s: row %x of %s has row_id 0", when, key, name)
+				return nil
+			}
+			be, err := tbl.BitmapRowEntries(values, rowID)
+			if err != nil {
+				return err
+			}
+			wantMap[string(be.RowIDMapKey)] = be.PKBytes
+			off := keyspace.BitmapChunkOffset(rowID)
+			for _, fk := range be.ForwardKeys {
+				wantFwd[string(fk)] = append(wantFwd[string(fk)], off)
+			}
+			for _, rv := range be.Reverse {
+				wantRev[string(rv.Key)] = rv.Value
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	slices.Sort(want)
-	return got, want
+	if rowCount == 0 {
+		t.Fatalf("%s: %s has no live rows", when, name)
+	}
+
+	// Verify RowIdMap entries match live rows exactly.
+	gotMap := map[string][]byte{}
+	mapSpan := keyspace.RowIdMapGroupSpan(uint64(def.ID))
+	if err := state.Scan(mapSpan.Start, mapSpan.End, func(key, value []byte) error {
+		gotMap[string(key)] = bytes.Clone(value)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotMap) != len(wantMap) {
+		t.Errorf("%s: %s RowIdMap has %d entries, want %d", when, name, len(gotMap), len(wantMap))
+	}
+	for k, wantVal := range wantMap {
+		if gotVal, ok := gotMap[k]; !ok || !bytes.Equal(gotVal, wantVal) {
+			t.Errorf("%s: %s RowIdMap[%x] = %x (ok=%t), want %x", when, name, k, gotVal, ok, wantVal)
+		}
+	}
+
+	// Verify IndexEntry keys/values (forward 0x00 chunks, reverse 0x01 entries, unique entries).
+	gotEntries := map[string][]byte{}
+	idxSpan := keyspace.IndexEntryGroupSpan(uint64(def.ID))
+	if err := state.Scan(idxSpan.Start, idxSpan.End, func(key, value []byte) error {
+		gotEntries[string(key)] = bytes.Clone(value)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantTotal := len(wantFwd) + len(wantRev) + len(wantUnique)
+	if len(gotEntries) != wantTotal {
+		t.Errorf("%s: %s IndexEntry has %d keys, want %d (fwd=%d rev=%d unique=%d)", when, name, len(gotEntries), wantTotal, len(wantFwd), len(wantRev), len(wantUnique))
+	}
+	for k, offs := range wantFwd {
+		slices.Sort(offs)
+		val, ok := gotEntries[k]
+		if !ok {
+			t.Errorf("%s: %s missing forward bitmap key %x", when, name, k)
+			continue
+		}
+		ch, err := bitmap.DecodeChunk(val)
+		if err != nil {
+			t.Errorf("%s: %s decode forward bitmap key %x: %v", when, name, k, err)
+			continue
+		}
+		var gotOffs []uint16
+		ch.ForEach(func(o uint16) bool {
+			gotOffs = append(gotOffs, o)
+			return true
+		})
+		if !slices.Equal(gotOffs, offs) {
+			t.Errorf("%s: %s forward bitmap %x offsets = %v, want %v", when, name, k, gotOffs, offs)
+		}
+	}
+	for k, wantVal := range wantRev {
+		if gotVal, ok := gotEntries[k]; !ok || !bytes.Equal(gotVal, wantVal) {
+			t.Errorf("%s: %s reverse entry %x = %x (ok=%t), want %x", when, name, k, gotVal, ok, wantVal)
+		}
+	}
+	for k := range wantUnique {
+		if gotVal, ok := gotEntries[k]; !ok || len(gotVal) != 0 {
+			t.Errorf("%s: %s unique entry %x = %x (ok=%t), want empty value", when, name, k, gotVal, ok)
+		}
+	}
 }
 
-// checkDocEntries fails the test when the index entries of docs in state
-// are not the entries of its rows.
 func checkDocEntries(t *testing.T, when string, state kv.Reader) {
 	t.Helper()
-	got, want := docEntries(t, state)
-	if len(want) == 0 {
-		t.Fatalf("%s: the rows of docs give no entry", when)
-	}
-	if !slices.Equal(got, want) {
-		t.Errorf("%s: the index entries of docs are\n%x\nwant the entries of its rows\n%x", when, got, want)
-	}
+	checkTableBitmapState(t, when, state, "docs")
 }
 
-// CREATE INDEX on a table of its batch writes the entries of the rows that
-// the batch wrote before it, and each later INSERT, UPDATE, and DELETE
-// keeps the entries of each index in step with the rows, also in later
-// batches. The definition holds the indexes.
+// Inline single-column INDEX (<column>) definitions keep forward (0x00),
+// reverse (0x01), and row_id_map entries in step with the table rows across
+// INSERT, UPDATE (including PK updates), DELETE, and INSERT ... SELECT.
 func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
@@ -104,11 +177,9 @@ func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 	checkDocEntries(t, "after seeding docs", lastState(t, e))
 	def := definitionIn(t, lastState(t, e), "docs")
 	if want := []catalog.Index{
-		{ID: 1, Name: "by_s", Columns: []catalog.IndexColumn{{ID: 2, Descending: true}, {ID: 1}}, KeyVersion: catalog.KeyVersion1},
-		{ID: 2, Name: "by_tags", Columns: []catalog.IndexColumn{{ID: 3}, {ID: 2}}, KeyVersion: catalog.KeyVersion1},
-	}; !slices.EqualFunc(def.Indexes, want, func(a, b catalog.Index) bool {
-		return a.ID == b.ID && a.Name == b.Name && slices.Equal(a.Columns, b.Columns) && a.KeyVersion == b.KeyVersion
-	}) || def.MaxIndexID != 2 {
+		{ID: 1, Column: 2, KeyVersion: catalog.KeyVersion1},
+		{ID: 2, Column: 3, KeyVersion: catalog.KeyVersion1},
+	}; !slices.Equal(def.Indexes, want) || def.MaxIndexID != 2 {
 		t.Errorf("the definition has the indexes %+v and the highest index ID %d, want %+v and 2", def.Indexes, def.MaxIndexID, want)
 	}
 	for _, c := range []struct {
@@ -131,9 +202,9 @@ func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 	}
 }
 
-// TRUNCATE TABLE ... FOR TENANT and PURGE TENANT remove the index entries of
-// the rows of their tenant, and TRUNCATE TABLE and DROP TABLE remove every
-// index entry of the table.
+// TRUNCATE TABLE ... FOR TENANT and PURGE TENANT remove the index and
+// row_id_map entries of their tenant, and TRUNCATE TABLE and DROP TABLE remove
+// every index and row_id_map entry of the table.
 func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
@@ -141,6 +212,7 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	seedDocs(t, l)
 	id := definitionIn(t, lastState(t, e), "docs").ID
 	span := keyspace.IndexEntryGroupSpan(uint64(id))
+	mapSpan := keyspace.RowIdMapGroupSpan(uint64(id))
 	tenantOf := func(key string) string {
 		_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(key), true)
 		if err != nil {
@@ -171,6 +243,9 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	if left := keysIn(t, lastState(t, e), span.Start, span.End); len(left) != 0 {
 		t.Errorf("after PURGE TENANT of the last tenant, the index entries are %x, want none", left)
 	}
+	if left := keysIn(t, lastState(t, e), mapSpan.Start, mapSpan.End); len(left) != 0 {
+		t.Errorf("after PURGE TENANT of the last tenant, row_id_map entries are %x, want none", left)
+	}
 	seedDocs(t, l)
 	if left := keysIn(t, lastState(t, e), span.Start, span.End); len(left) == 0 {
 		t.Fatal("before TRUNCATE TABLE, the table has no index entry")
@@ -192,9 +267,12 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	if left := keysIn(t, lastState(t, e), span.Start, span.End); len(left) != 0 {
 		t.Errorf("after DROP TABLE, the index entries are %x, want none", left)
 	}
+	if left := keysIn(t, lastState(t, e), mapSpan.Start, mapSpan.End); len(left) != 0 {
+		t.Errorf("after DROP TABLE, row_id_map entries are %x, want none", left)
+	}
 }
 
-// The definitions with indexes and the index entries are a part of the
+// The definitions with indexes and the bitmap index entries are a part of the
 // state: a restart from the checkpoint and a replay of the entries from the
 // empty state build the same state, with the same digest, and with the
 // entries of the rows.

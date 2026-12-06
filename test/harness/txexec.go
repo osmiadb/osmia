@@ -189,9 +189,6 @@ type batchRun struct {
 	// fails holds the reasons of the errors that the statements that ran
 	// can end with, and that the batch did not end with.
 	fails failures
-	// indexes holds the statements that create an index on each table that
-	// the batch creates.
-	indexes map[string][]*syntax.CreateIndex
 	// numbers holds the numbers of each counter of an AUTO_INCREMENT column
 	// that the batch has not taken yet, in the order in which it takes them,
 	// by the key of the counter, and counters the counters that it used.
@@ -199,20 +196,75 @@ type batchRun struct {
 	numbers  map[string][]Value
 	counters map[string]bool
 	fresh    int64
-	// entries holds the last write of the batch to each key of an entry of
-	// an index, of a unique constraint, or of a key of a link: true for a
-	// write, and false for a delete.
+	// entries holds the last write of the batch to each key of a unique entry,
+	// 0x01 reverse bitmap entry, or row_id_map entry: true for a write, and
+	// false for a delete.
 	entries map[string]bool
+	// bitmapDeltas holds the buffered 0x00 forward bitmap chunk bit edits of
+	// the batch, mirroring txn/buffer.go.
+	bitmapDeltas map[string]*bitmapDeltaEdit
+	// rowIDs tracks the internal row ID of each raw table_row key modified
+	// within the batch so multi-statement batches reuse the same row ID.
+	rowIDs map[string]uint64
+	// transientRowIDs maps (tableID, tenantKey) to row IDs allocated and then
+	// deleted within the same batch (seen as deleted row_id_map keys not in m.rows).
+	transientRowIDs map[transientKey][]uint64
+	transientInit   map[catalog.ObjectID]bool
 	// selfDeletes is the number of the statements of the batch that deleted
 	// a row and a row whose link names it.
 	selfDeletes int
 }
 
+type transientKey struct {
+	table  catalog.ObjectID
+	tenant string
+}
+
+type bitmapDeltaEdit struct {
+	set       []uint16
+	clear     []uint16
+	transient bool
+}
+
+func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
+	e := b.bitmapDeltas[key]
+	if e == nil {
+		e = &bitmapDeltaEdit{}
+		b.bitmapDeltas[key] = e
+	}
+	if transient {
+		e.transient = true
+	}
+	insertU16 := func(s []uint16, v uint16) []uint16 {
+		i, found := slices.BinarySearch(s, v)
+		if found {
+			return s
+		}
+		return slices.Insert(s, i, v)
+	}
+	removeU16 := func(s []uint16, v uint16) []uint16 {
+		i, found := slices.BinarySearch(s, v)
+		if !found {
+			return s
+		}
+		return slices.Delete(s, i, i+1)
+	}
+	if set {
+		e.clear = removeU16(e.clear, off)
+		e.set = insertU16(e.set, off)
+	} else {
+		e.set = removeU16(e.set, off)
+		e.clear = insertU16(e.clear, off)
+	}
+}
+
 func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 	return &batchRun{
 		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, writes: map[rowRef]batchWrite{}, keyDeletes: map[string]bool{},
-		created: map[string]*syntax.CreateTable{}, ids: anyVolatile{}, indexes: map[string][]*syntax.CreateIndex{},
+		created: map[string]*syntax.CreateTable{}, ids: anyVolatile{},
 		numbers: map[string][]Value{}, counters: map[string]bool{}, entries: map[string]bool{},
+		bitmapDeltas: map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},
+		transientRowIDs: map[transientKey][]uint64{}, transientInit: map[catalog.ObjectID]bool{},
 	}
 }
 
@@ -349,6 +401,11 @@ func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, r
 		for key := range b.entries {
 			if span.Contains([]byte(key)) {
 				delete(b.entries, key)
+			}
+		}
+		for key := range b.bitmapDeltas {
+			if span.Contains([]byte(key)) {
+				delete(b.bitmapDeltas, key)
 			}
 		}
 	}
@@ -505,13 +562,6 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		// A DROP TABLE before it in the batch deleted the name. The entry
 		// puts the name, which the check of the created tables compares.
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
-		return nil, nil
-	case *syntax.CreateIndex:
-		name := s.Table.Name.Name
-		if _, ok := b.created[name]; !ok {
-			return nil, fmt.Errorf("%w: CREATE INDEX on a table that the batch does not create", errNotRun)
-		}
-		b.indexes[name] = append(b.indexes[name], s)
 		return nil, nil
 	case *syntax.DropTable:
 		name := s.Name.Name.Name

@@ -242,12 +242,12 @@ func TestCheckTransactionsReportsAGeneratedColumnOfAnotherValue(t *testing.T) {
 			if !ok || !access.RowSpan(ap.ID).Contains(p.Key) {
 				continue
 			}
-			row, err := access.Table{Def: ap}.DecodeRow(p.Key, p.Value)
+			row, rowID, err := access.Table{Def: ap}.DecodeRowWithID(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
 			row[d] = types.Int64Value(row[d].AsInt64() + 1)
-			_, value, err := access.Table{Def: ap}.EncodeRow(row)
+			_, value, err := access.Table{Def: ap}.EncodeRowWithID(row, rowID)
 			if err != nil {
 				t.Fatal(err)
 			}

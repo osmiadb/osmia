@@ -561,7 +561,7 @@ func ddlDMLMixRejected(op Op) bool {
 			continue
 		}
 		switch p.Statement.(type) {
-		case *syntax.CreateTable, *syntax.DropTable, *syntax.CreateIndex, *syntax.CreateSchema, *syntax.DropSchema:
+		case *syntax.CreateTable, *syntax.DropTable, *syntax.CreateSchema, *syntax.DropSchema:
 			ddl = true
 		default:
 			other = true

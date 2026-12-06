@@ -198,8 +198,7 @@ func (t Table) KeyColumns(keyType, name string) (cols []string, ok bool) {
 	return nil, false
 }
 
-// Create returns the CREATE TABLE of t, and then the CREATE INDEX of each of
-// its indexes. They run in the transaction that creates the table.
+// Create returns the CREATE TABLE of t with its inline indexes.
 func (t Table) Create() []string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE " + t.Name + " (")
@@ -216,19 +215,11 @@ func (t Table) Create() []string {
 		}
 		b.WriteString(", CONSTRAINT " + u.Name + " UNIQUE (" + strings.Join(cols, ", ") + ")")
 	}
-	b.WriteString(")")
-	out := []string{b.String()}
 	for _, ix := range t.Indexes {
-		cols := make([]string, len(ix.Columns))
-		for i, c := range ix.Columns {
-			cols[i] = t.Column(c)
-			if ix.Desc[i] {
-				cols[i] += " DESC"
-			}
-		}
-		out = append(out, "CREATE INDEX "+ix.Name+" ON "+t.Name+" ("+strings.Join(cols, ", ")+")")
+		b.WriteString(", INDEX (" + t.Column(ix.Columns[0]) + ")")
 	}
-	return out
+	b.WriteString(")")
+	return []string{b.String()}
 }
 
 // Insert returns the INSERT of the row of t with the values row of the key
@@ -288,37 +279,23 @@ type Gen struct {
 func New(r *rand.Rand) *Gen { return &Gen{r: r} }
 
 // Tables returns a table for each kind, named g0, g1, and so on, each with a
-// primary key of one to three columns, and one or two indexes. The first
-// column of the key of each table has its kind, so that the ranges of every
-// kind start a key. An index has x first, ascending or descending, alone or
-// with the first column of the key, or x after the first column of the key,
-// so that a read chooses between the primary key and the indexes. Half of
-// the tables have the unique constraint u0 on x and then the columns of the
-// key, which no two rows break, as the primary key holds them apart.
+// primary key of one to three columns, and a single-column index on x. The
+// first column of the key of each table has its kind, so that the ranges of
+// every kind start a key. Half of the tables have the unique constraint u0 on
+// x and then the columns of the key, which no two rows break, as the primary
+// key holds them apart.
 func (g *Gen) Tables() []Table {
 	ts := make([]Table, len(typeNames))
-	shapes := []Index{
-		{Columns: []int{-1}, Desc: []bool{false}},
-		{Columns: []int{-1}, Desc: []bool{true}},
-		{Columns: []int{-1, 0}, Desc: []bool{false, false}},
-		{Columns: []int{0, -1}, Desc: []bool{true, false}},
-	}
 	for i := range ts {
 		ts[i] = Table{Name: "g" + strconv.Itoa(i), Key: []Kind{Kind(i)}, X: Kind(g.r.IntN(len(typeNames)))}
 		for range g.r.IntN(3) {
 			ts[i].Key = append(ts[i].Key, Kind(g.r.IntN(len(typeNames))))
 		}
-		for n := range 1 + g.r.IntN(2) {
-			shape := shapes[g.r.IntN(len(shapes))]
-			ix := Index{Name: "i" + strconv.Itoa(n), Desc: shape.Desc}
-			for _, c := range shape.Columns {
-				if c < 0 {
-					c = len(ts[i].Key)
-				}
-				ix.Columns = append(ix.Columns, c)
-			}
-			ts[i].Indexes = append(ts[i].Indexes, ix)
-		}
+		ts[i].Indexes = append(ts[i].Indexes, Index{
+			Name:    "x",
+			Columns: []int{len(ts[i].Key)},
+			Desc:    []bool{false},
+		})
 		if g.r.IntN(2) == 0 {
 			u := Index{Name: "u0", Columns: []int{len(ts[i].Key)}, Desc: []bool{false}}
 			for c := range ts[i].Key {
@@ -441,19 +418,44 @@ func (s *Statement) Conflicts(table string, old, next []Value, cols [][]string, 
 	in := func(item int, first []Value) bool {
 		return slices.ContainsFunc(written, func(row []Value) bool { return s.narrowed(item, cols[item], row, first) })
 	}
+	inAnyLeaf := func(item int, first []Value) bool {
+		if !slices.Equal(cols[item], []string{"x"}) {
+			return false
+		}
+		return slices.ContainsFunc(written, func(row []Value) bool {
+			for _, tm := range s.terms {
+				if tm.narrow && tm.item == item && s.Tables[item].Column(tm.col) == "x" && tm.value(row, first) == isTrue {
+					return true
+				}
+			}
+			return false
+		})
+	}
 	maybe := false
 	for i, t := range s.Tables {
 		if t.Name != table {
 			continue
 		}
-		if i == 0 && in(0, nil) {
-			return true, true
+		if i == 0 {
+			if in(0, nil) {
+				return true, true
+			}
+			if inAnyLeaf(0, nil) {
+				maybe = true
+			}
+			continue
 		}
 		if i != 1 {
 			continue
 		}
 		for _, first := range rows[s.Tables[0].Name] {
-			if !s.narrowed(0, cols[0], first, nil) || !in(1, first) {
+			if !s.narrowed(0, cols[0], first, nil) {
+				continue
+			}
+			if !in(1, first) {
+				if inAnyLeaf(1, first) {
+					maybe = true
+				}
 				continue
 			}
 			if s.kept(first) {
@@ -698,13 +700,22 @@ func (g *Gen) term(s *Statement, item int, sub, aliased bool) string {
 			}
 		case 3:
 			v := x()
-			sql = "NOT " + c + " = " + v.sql
+			vc := len(t.Key) + 1
+			sql = "NOT (" + c + " = " + v.sql + " AND " + name("v") + " >= 0)"
 			f := cmp(v, eq)
-			tm.value = func(row, first []Value) truth { return not(f(row, first)) }
+			tm.value = func(row, first []Value) truth {
+				vCond := compared(row[vc], Value{Kind: Int64, Int: 0}, func(c int) bool { return c >= 0 })
+				return not(min(f(row, first), vCond))
+			}
 		case 4:
-			v, w := x(), x()
-			sql = "(" + c + " = " + v.sql + " OR " + c + " = " + w.sql + ")"
-			tm.value = in([]operand{v, w})
+			v := x()
+			vc := len(t.Key) + 1
+			sql = "(" + c + " = " + v.sql + " OR " + name("v") + " = 0)"
+			f := cmp(v, eq)
+			tm.value = func(row, first []Value) truth {
+				vCond := compared(row[vc], Value{Kind: Int64, Int: 0}, func(c int) bool { return c == 0 })
+				return max(f(row, first), vCond)
+			}
 		default:
 			v, w := x(), x()
 			sql = c + " NOT BETWEEN " + v.sql + " AND " + w.sql

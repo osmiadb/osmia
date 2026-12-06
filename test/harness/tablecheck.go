@@ -44,8 +44,8 @@ func refTarget(st *syntax.Type) (target string, nullable, ok bool) {
 }
 
 // sameRules returns an error when the table t does not have the rules of the
-// statement s, which creates it, and the indexes of the statements indexes.
-func sameRules(s *syntax.CreateTable, indexes []*syntax.CreateIndex, t *catalog.Table) error {
+// statement s, which creates it.
+func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 	for i, col := range s.Columns {
 		got := t.Columns[i]
 		if got.AutoIncrement != col.AutoIncrement {
@@ -95,39 +95,20 @@ func sameRules(s *syntax.CreateTable, indexes []*syntax.CreateIndex, t *catalog.
 		return fmt.Errorf("the CHECK constraints are %q in the descriptor, and %q in the statement", gotChecks, checks)
 	}
 	var want, got []string
-	for _, ix := range indexes {
-		want = append(want, indexText(ix.Name.Name, len(ix.Columns), func(k int) (string, bool) { return ix.Columns[k].Name.Name, ix.Columns[k].Desc }))
+	for _, ix := range s.Indexes {
+		want = append(want, ix.Column.Name)
 	}
 	for _, ix := range t.Indexes {
-		got = append(got, indexText(ix.Name, len(ix.Columns), func(k int) (string, bool) {
-			name := fmt.Sprintf("column %d", ix.Columns[k].ID)
-			if i, ok := t.ColumnIndex(ix.Columns[k].ID); ok {
-				name = t.Columns[i].Name
-			}
-			return name, ix.Columns[k].Descending
-		}))
+		name := fmt.Sprintf("column %d", ix.Column)
+		if i, ok := t.ColumnIndex(ix.Column); ok {
+			name = t.Columns[i].Name
+		}
+		got = append(got, name)
 	}
 	if !slices.Equal(got, want) {
-		return fmt.Errorf("the indexes are %q in the descriptor, and %q in the statements", got, want)
+		return fmt.Errorf("the indexes are %q in the descriptor, and %q in the statement", got, want)
 	}
 	return nil
-}
-
-// indexText returns an index with the name and n columns, which column
-// gives, as a text to compare.
-func indexText(name string, n int, column func(k int) (string, bool)) string {
-	text := name + " ("
-	for k := range n {
-		c, desc := column(k)
-		if k > 0 {
-			text += ", "
-		}
-		text += c
-		if desc {
-			text += " DESC"
-		}
-	}
-	return text + ")"
 }
 
 // checkEntryWrites checks the writes of the entry with the changes ch to
@@ -147,8 +128,26 @@ func (c *txChecker) checkEntryWrites(b *batchRun, ch *entryChanges, add func(inv
 			add("TX-2", "writes the entry %x, which its statements delete", key)
 		}
 	}
+	for _, key := range slices.Sorted(maps.Keys(b.bitmapDeltas)) {
+		want := b.bitmapDeltas[key]
+		got, written := ch.entries[key]
+		if !written {
+			if len(want.set) > 0 {
+				add("TX-2", "does not write the entry %x of its statements", key)
+			} else if !want.transient {
+				add("TX-2", "does not update the entry %x of its statements", key)
+			}
+			continue
+		}
+		if len(want.set) > 0 && !got {
+			add("TX-2", "deletes the entry %x, which its statements write", key)
+		}
+	}
 	for _, key := range slices.Sorted(maps.Keys(ch.entries)) {
 		if _, ok := b.entries[key]; ok {
+			continue
+		}
+		if _, ok := b.bitmapDeltas[key]; ok {
 			continue
 		}
 		if ch.entries[key] {

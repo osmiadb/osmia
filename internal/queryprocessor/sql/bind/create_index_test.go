@@ -2,7 +2,9 @@ package bind
 
 import (
 	"errors"
+	"fmt"
 	"maps"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -14,75 +16,149 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
-// noObjects is a catalog with no object: the catalog at the snapshot of a
-// transaction that created every table that it reads.
-type noObjects struct{}
-
-func (noObjects) Name(catalog.ObjectID, string) (catalog.NameTarget, bool, error) {
-	return catalog.NameTarget{}, false, nil
-}
-
-func (noObjects) Descriptor(catalog.ObjectID) (catalog.Descriptor, bool, error) {
-	return nil, false, nil
-}
-
-// bindCreateIndexIn binds the CREATE INDEX sql on the table items, which
-// Reads gives, with the catalog snapshot at the snapshot of the
-// transaction. It returns the statement and the number of the reads of
-// Uses.
-func bindCreateIndexIn(t *testing.T, sql string, tbl *catalog.Table, snapshot catalog.Reader) (Statement, int, error) {
-	t.Helper()
-	p, perr := syntax.Parse(sql)
-	if perr != nil {
-		t.Fatalf("parse %q: %v", sql, perr)
+// TestCreateTableInlineIndexes checks inline INDEX (<column>) binding and
+// rejection rules inside CREATE TABLE.
+func TestCreateTableInlineIndexes(t *testing.T) {
+	parent := items(t)
+	cat := Catalog{
+		Uses:     oneTable{t: parent, reads: new(int)},
+		Reads:    oneTable{t: parent, reads: new(int)},
+		Snapshot: oneTable{t: parent, reads: new(int)},
 	}
-	var nUses, nReads int
-	s, err := Bind(p, Catalog{Uses: oneTable{t: tbl, reads: &nUses}, Reads: oneTable{t: tbl, reads: &nReads}, Snapshot: snapshot}, Request{})
-	return s, nUses, err
-}
-
-// CREATE INDEX reads the table through Reads. On a table that the snapshot
-// of the transaction does not have, it binds to the definition with the new
-// index, and the definition that it read stays as it was. On a table of the
-// snapshot, a job would build the index, so it fails with UNIMPLEMENTED,
-// with or without IN BACKGROUND. On a table of the transaction, IN
-// BACKGROUND fails with INVALID_REQUEST.
-func TestCreateIndexBuildsAtOnceOnATableOfItsTransaction(t *testing.T) {
-	tbl := items(t)
-	s, nUses, err := bindCreateIndexIn(t, "CREATE INDEX by_name ON t (name DESC, id)", tbl, noObjects{})
-	if err != nil {
-		t.Fatalf("bind CREATE INDEX: %v", err)
-	}
-	ci, ok := s.(*CreateIndex)
-	if !ok {
-		t.Fatalf("bind CREATE INDEX = %#v, want *CreateIndex", s)
-	}
-	ix, found := ci.Table.Def.IndexByName("by_name")
-	if !found || ci.Index != ix.ID || ix.ID != 1 || len(ix.Columns) != 2 || ix.Columns[0] != (catalog.IndexColumn{ID: 2, Descending: true}) || ix.Columns[1] != (catalog.IndexColumn{ID: 1}) {
-		t.Errorf("the definition of CREATE INDEX has the index %+v of the ID %d, want by_name (name DESC, id) with the ID 1", ix, ci.Index)
-	}
-	if ci.Table.Name != "public.t" || ci.Table.Schema != "public" || ci.Table.Object != "t" {
-		t.Errorf("CREATE INDEX binds the table %+v, want public.t", ci.Table)
-	}
-	if len(tbl.Indexes) != 0 || tbl.MaxIndexID != 0 {
-		t.Errorf("the definition that CREATE INDEX read has the indexes %+v after the bind, want none", tbl.Indexes)
-	}
-	if nUses != 0 {
-		t.Errorf("CREATE INDEX read the catalog Uses %d times, want only Reads", nUses)
-	}
-	for _, c := range []struct {
-		sql      string
-		snapshot catalog.Reader
-		want     reasons.Error
-	}{
-		{"CREATE INDEX by_name ON t (name)", oneTable{t: tbl, reads: new(int)}, reasons.Unimplemented},
-		{"CREATE INDEX by_name ON t (name) IN BACKGROUND", oneTable{t: tbl, reads: new(int)}, reasons.Unimplemented},
-		{"CREATE INDEX by_name ON t (name) IN BACKGROUND", noObjects{}, reasons.InvalidRequest},
-	} {
-		_, _, err := bindCreateIndexIn(t, c.sql, tbl, c.snapshot)
-		if got := reasonOf(err); got != c.want {
-			t.Errorf("bind %q = %v, want the reason %v", c.sql, err, c.want)
+	bindSQL := func(sql string) (Statement, error) {
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
 		}
+		return Bind(p, cat, Request{})
+	}
+
+	// Valid: scalar, Nullable, Array(STRING), generated column, and 2nd+ column of composite PK.
+	st, err := bindSQL(`CREATE TABLE orders (
+		a INT64,
+		b STRING,
+		status Nullable(STRING),
+		tags Array(STRING),
+		g STRING AS (lower(b)) STORED,
+		PRIMARY KEY (a, b),
+		INDEX (a),
+		INDEX (b),
+		INDEX (status),
+		INDEX (tags),
+		INDEX (g)
+	)`)
+	if err != nil {
+		t.Fatalf("bind valid CREATE TABLE with inline indexes: %v", err)
+	}
+	ct := st.(*CreateTable)
+	if len(ct.Def.Indexes) != 5 {
+		t.Fatalf("len(Indexes) = %d, want 5", len(ct.Def.Indexes))
+	}
+	for i, wantCol := range []catalog.ColumnID{1, 2, 3, 4, 5} {
+		ix := ct.Def.Indexes[i]
+		if ix.ID != catalog.IndexID(i+1) || ix.Column != wantCol || ix.KeyVersion != catalog.NewEntryKeyVersion {
+			t.Errorf("Indexes[%d] = %+v, want ID=%d Column=%d", i, ix, i+1, wantCol)
+		}
+	}
+
+	// Valid: REF column leading a composite PK has no automatic RefKey, so INDEX is allowed.
+	if _, err := bindSQL(`CREATE TABLE lines (
+		item REF(t),
+		line_no INT64,
+		PRIMARY KEY (item, line_no),
+		INDEX (item),
+		INDEX (line_no)
+	)`); err != nil {
+		t.Fatalf("bind composite PK starting with REF and INDEX: %v", err)
+	}
+
+	// Missing column gives OBJECT_NOT_FOUND with objectType=column.
+	_, err = bindSQL(`CREATE TABLE bad_missing (id INT64, PRIMARY KEY (id), INDEX (nope))`)
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || e.Reason() != reasons.ObjectNotFound {
+		t.Fatalf("missing column = %v, want OBJECT_NOT_FOUND", err)
+	}
+	detail, err := connectproto.UnmarshalErrorDetail(e.Wire("").Details()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := detail.(*errdetails.ErrorInfo).GetMetadata(), map[string]string{"objectType": "column", "objectName": "bad_missing.nope"}; !maps.Equal(got, want) {
+		t.Errorf("missing column metadata = %v, want %v", got, want)
+	}
+
+	// Invalid inline INDEX declarations give INVALID_REQUEST.
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"JSON column", `CREATE TABLE bad (id INT64, j JSON, PRIMARY KEY (id), INDEX (j))`},
+		{"Struct column", `CREATE TABLE bad (id INT64, s Struct(a INT64), PRIMARY KEY (id), INDEX (s))`},
+		{"Map column", `CREATE TABLE bad (id INT64, m Map(STRING, INT64), PRIMARY KEY (id), INDEX (m))`},
+		{"Array(Struct) column", `CREATE TABLE bad (id INT64, as1 Array(Struct(a INT64)), PRIMARY KEY (id), INDEX (as1))`},
+		{"Array(Map) column", `CREATE TABLE bad (id INT64, am Array(Map(STRING, INT64)), PRIMARY KEY (id), INDEX (am))`},
+		{"duplicate INDEX on same column", `CREATE TABLE bad (id INT64, s STRING, PRIMARY KEY (id), INDEX (s), INDEX (s))`},
+		{"sole column of single-column PRIMARY KEY", `CREATE TABLE bad (id INT64, PRIMARY KEY (id), INDEX (id))`},
+		{"REF column owning automatic RefKey", `CREATE TABLE bad (id INT64, item REF(t), PRIMARY KEY (id), INDEX (item))`},
+	} {
+		if _, err := bindSQL(tc.sql); reasonOf(err) != reasons.InvalidRequest {
+			t.Errorf("%s: err = %v, want INVALID_REQUEST", tc.name, err)
+		}
+	}
+
+	// Exact 64-index+unique+refkey limit: 64 passes, 65 fails with INVALID_VALUE.
+	buildLimitSQL := func(nIndexes, nUniques, nRefs int) string {
+		var parts []string
+		parts = append(parts, "id INT64")
+		for i := range nIndexes {
+			parts = append(parts, fmt.Sprintf("i%d INT64", i))
+		}
+		for i := range nUniques {
+			parts = append(parts, fmt.Sprintf("u%d INT64", i))
+		}
+		for i := range nRefs {
+			parts = append(parts, fmt.Sprintf("r%d REF(t)", i))
+		}
+		parts = append(parts, "PRIMARY KEY (id)")
+		for i := range nIndexes {
+			parts = append(parts, fmt.Sprintf("INDEX (i%d)", i))
+		}
+		for i := range nUniques {
+			parts = append(parts, fmt.Sprintf("UNIQUE (u%d)", i))
+		}
+		return "CREATE TABLE lim (" + strings.Join(parts, ", ") + ")"
+	}
+	if _, err := bindSQL(buildLimitSQL(60, 2, 2)); err != nil {
+		t.Fatalf("64 entry sets (60 INDEX + 2 UNIQUE + 2 REF) failed: %v", err)
+	}
+	if _, err := bindSQL(buildLimitSQL(61, 2, 2)); reasonOf(err) != reasons.InvalidValue {
+		t.Errorf("65 entry sets (61 INDEX + 2 UNIQUE + 2 REF) = %v, want INVALID_VALUE", err)
+	}
+}
+
+// TestFormOrAndFormNot verifies that bind exposes FormOr and FormNot on OR and
+// NOT expressions so the planner can inspect the boolean WHERE tree.
+func TestFormOrAndFormNot(t *testing.T) {
+	tbl := items(t)
+	cat := Catalog{
+		Uses:     oneTable{t: tbl, reads: new(int)},
+		Reads:    oneTable{t: tbl, reads: new(int)},
+		Snapshot: oneTable{t: tbl, reads: new(int)},
+	}
+	p, perr := syntax.Parse("SELECT id FROM t WHERE NOT (id = 1 OR name = 'a')")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	st, err := Bind(p, cat, Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := st.(*Select).Where
+	if w.Form != FormNot || len(w.Args) != 1 {
+		t.Fatalf("WHERE Form = %v (args %d), want FormNot(1)", w.Form, len(w.Args))
+	}
+	orExpr := w.Args[0]
+	if orExpr.Form != FormOr || len(orExpr.Args) != 2 {
+		t.Fatalf("NOT child Form = %v (args %d), want FormOr(2)", orExpr.Form, len(orExpr.Args))
 	}
 }
 

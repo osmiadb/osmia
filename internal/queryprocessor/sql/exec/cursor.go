@@ -22,9 +22,9 @@ import (
 // read of the scan or the path opens, and the slices in which the reads of
 // a scan build their ranges.
 type cursor struct {
-	// tx is the Txn whose Scan reads through the cursor c, or nil before
+	// tx is the ReverseTxn whose Scan reads through the cursor c, or nil before
 	// the first read.
-	tx access.Txn
+	tx access.ReverseTxn
 	c  txn.ReadCursor
 	// ranges holds the slices of the ranges of a read of a scan. A read
 	// reuses the slices of the read before it.
@@ -86,7 +86,7 @@ func (c *cursor) release() {
 // reader returns the Txn through which the read that claimed c reads: the
 // cursor, which the first read opens, or the Txn of the statement when c is
 // nil.
-func (r *run) reader(c *cursor) (access.Txn, error) {
+func (r *run) reader(c *cursor) (access.ReverseTxn, error) {
 	if c == nil {
 		return r.tx, nil
 	}

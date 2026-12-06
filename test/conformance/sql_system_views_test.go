@@ -30,7 +30,7 @@ func viewColumns(v systemviews.View) []*osmiav1.Column {
 // indexes, and plans has a primary key with a name and a unique
 // constraint.
 const (
-	createViewDocs  = "CREATE TABLE docs (tenant_id STRING, id INT64, total Nullable(DECIMAL(12, 2)), tags Array(STRING), PRIMARY KEY (id)) TENANT BY tenant_id"
+	createViewDocs  = "CREATE TABLE docs (tenant_id STRING, id INT64, total Nullable(DECIMAL(12, 2)), tags Array(STRING), PRIMARY KEY (id), INDEX (total), INDEX (tags)) TENANT BY tenant_id"
 	createViewPlans = "CREATE TABLE plans (id INT64, name STRING, CONSTRAINT plans_key PRIMARY KEY (id), UNIQUE (name, id))"
 )
 
@@ -52,8 +52,6 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep(createViewDocs),
-				sqlStep("CREATE INDEX by_total ON docs (total DESC, id)"),
-				sqlStep("CREATE INDEX by_tags ON docs (tags)"),
 				sqlStep(createViewPlans),
 			)
 			cl.batchIn(t, "a", sqlStep("INSERT INTO docs (id, total, tags) VALUES (1, 2.50, ARRAY['x'])"))
@@ -72,9 +70,9 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 				values(str("public"), str("plans"), str("name"), u64(2), str("STRING"), null(), null(), boolValue(false)),
 			}, false)
 			cl.checkBoth(t, "SELECT * FROM system.indexes", nil, viewColumns(systemviews.Indexes), []*osmiav1.Row{
-				values(str("public"), str("docs"), str("by_total"), arrayValue(str("total DESC"), str("id")), boolValue(false), u64(1)),
-				values(str("public"), str("docs"), str("by_tags"), arrayValue(str("tags")), boolValue(true), u64(1)),
-			}, false)
+				values(str("public"), str("docs"), str("tags"), boolValue(true), u64(1)),
+				values(str("public"), str("docs"), str("total"), boolValue(false), u64(1)),
+			}, true)
 			cl.checkBoth(t, "SELECT * FROM system.constraints", nil, viewColumns(systemviews.Constraints), []*osmiav1.Row{
 				values(str("public"), str("docs"), str("_pkey"), str("PRIMARY_KEY"), str("id"), u64(1)),
 				values(str("public"), str("plans"), str("plans_key"), str("PRIMARY_KEY"), str("id"), u64(1)),
@@ -187,7 +185,6 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 			for _, sql := range []string{
 				"CREATE TABLE system.t (id INT64, PRIMARY KEY (id))",
 				"CREATE TABLE IF NOT EXISTS system.tables (id INT64, PRIMARY KEY (id))",
-				"CREATE INDEX by_name ON system.tables (table_name)",
 				"DROP TABLE system.tables",
 				"DROP TABLE IF EXISTS system.tables",
 				"DROP TABLE IF EXISTS system.nope",

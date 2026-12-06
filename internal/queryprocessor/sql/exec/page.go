@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -106,32 +107,66 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 		return 0, PageTokens{}, err
 	}
 	if pp.KeyOrder != plan.NoKeyOrder {
-		var scope *account.Statement
-		defer func() {
-			if scope != nil {
-				scope.Release()
+		if bp := pp.Scan.Bitmap; bp != nil {
+			if bp.OrderByPK {
+				if !hasTok || !tok.skipValue {
+					var scope *account.Statement
+					defer func() {
+						if scope != nil {
+							scope.Release()
+						}
+					}()
+					getAcct := func() *account.Statement {
+						if scope == nil {
+							scope = r.acct.Scope()
+						}
+						return scope
+					}
+					whereExpr, err := r.evalBitmapExpr(bp.Where, nil, env, getAcct)
+					if err != nil {
+						return 0, PageTokens{}, err
+					}
+					rng := access.Range{Key: access.Key{Kind: access.PrimaryKey}}
+					var boundary *access.PageBoundary
+					canKeyOrder := true
+					if hasTok {
+						boundary, canKeyOrder = buildPageBoundary(pp, rng, tok)
+					}
+					if canKeyOrder {
+						return r.runKeyOrderPage(pp, rng, bp.PKSource, whereExpr, boundary, hasTok, tok, page, env, out)
+					}
+				}
+			} else if len(bp.OrderBy) == 1 {
+				return r.runBitmapKeyOrderPage(pp, hasTok, tok, page, env, out)
 			}
-		}()
-		var rbuf rangeBuffer
-		rng, ok, err := values(pp.Scan.Range, nil, env, func() *account.Statement {
-			if scope == nil {
-				scope = r.acct.Scope()
+		} else if !hasTok || !tok.skipValue {
+			var scope *account.Statement
+			defer func() {
+				if scope != nil {
+					scope.Release()
+				}
+			}()
+			var rbuf rangeBuffer
+			rng, ok, err := values(pp.Scan.Range, nil, env, func() *account.Statement {
+				if scope == nil {
+					scope = r.acct.Scope()
+				}
+				return scope
+			}, &rbuf)
+			if err != nil {
+				return 0, PageTokens{}, err
 			}
-			return scope
-		}, &rbuf)
-		if err != nil {
-			return 0, PageTokens{}, err
-		}
-		if !ok {
-			return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
-		}
-		var boundary *access.PageBoundary
-		canKeyOrder := true
-		if hasTok {
-			boundary, canKeyOrder = buildPageBoundary(pp, rng, tok)
-		}
-		if canKeyOrder {
-			return r.runKeyOrderPage(pp, rng, boundary, hasTok, tok, page, env, out)
+			if !ok {
+				return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+			}
+			var boundary *access.PageBoundary
+			canKeyOrder := true
+			if hasTok {
+				boundary, canKeyOrder = buildPageBoundary(pp, rng, tok)
+			}
+			if canKeyOrder {
+				return r.runKeyOrderPage(pp, rng, pp.Scan, nil, boundary, hasTok, tok, page, env, out)
+			}
 		}
 	}
 	return r.runHeapPage(pp, hasTok, tok, page, env, out)
@@ -140,6 +175,12 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 func emptyPageTokens(hasTok bool, tok decodedPageToken, fp [sha256.Size]byte) PageTokens {
 	if !hasTok {
 		return PageTokens{}
+	}
+	if tok.skipValue {
+		if tok.isPrev {
+			return PageTokens{Next: encodeSkipPageToken(false, fp, tok.values[0])}
+		}
+		return PageTokens{Prev: encodeSkipPageToken(true, fp, tok.values[0])}
 	}
 	if tok.isPrev {
 		return PageTokens{Next: encodePageToken(false, true, fp, tok.values)}
@@ -201,23 +242,7 @@ func scanKeyColumnPositions(def *catalog.Table, k access.Key) []int {
 				break
 			}
 		}
-	case access.IndexKey:
-		for _, ix := range def.Indexes {
-			if uint32(ix.ID) == k.ID {
-				ids = make([]catalog.ColumnID, len(ix.Columns))
-				for i, c := range ix.Columns {
-					ids[i] = c.ID
-				}
-				break
-			}
-		}
-	case access.RefKey:
-		for _, rk := range def.RefKeys {
-			if uint32(rk.ID) == k.ID {
-				ids = []catalog.ColumnID{rk.Column}
-				break
-			}
-		}
+	case access.IndexKey, access.RefKey:
 	}
 	out := make([]int, len(ids))
 	for i, id := range ids {
@@ -227,12 +252,13 @@ func scanKeyColumnPositions(def *catalog.Table, k access.Key) []int {
 	return out
 }
 
-func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, boundary *access.PageBoundary, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, src txn.Source, where *access.BitmapExpr, boundary *access.PageBoundary, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	isPrev := hasTok && tok.isPrev
 	kvReverse := (pp.KeyOrder == plan.ReverseKeyOrder) != isPrev
 	opts := access.PageScanOptions{
 		Reverse:   kvReverse,
 		Boundary:  boundary,
+		Where:     where,
 		ScanLimit: page.ScanLimit,
 	}
 
@@ -242,7 +268,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, boundary *acc
 			firstOrderVals []types.Value
 			lastOrderVals  []types.Value
 		)
-		scanRes, err := access.ScanPage(r.tx, r.acct, pp.Scan.Table.Table, rng, pp.Scan, opts, func(row access.Row, _ int) (access.PageAction, error) {
+		scanRes, err := access.ScanPage(r.tx, r.acct, pp.Scan.Table.Table, rng, src, opts, func(row access.Row, _ int) (access.PageAction, error) {
 			ok, err := holds(pp.Where, row.Values, env)
 			if err != nil {
 				return access.PageStop, err
@@ -290,7 +316,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, boundary *acc
 			if count > 0 {
 				tokens.Prev = encodePageToken(true, false, page.Fingerprint, firstOrderVals)
 			} else {
-				tokens.Prev = encodePageToken(true, true, page.Fingerprint, tok.values)
+				tokens.Prev = emptyPageTokens(hasTok, tok, page.Fingerprint).Prev
 			}
 		}
 		return count, tokens, nil
@@ -308,7 +334,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, boundary *acc
 		firstOrderVals []types.Value // nearest to boundary -> last row in ORDER BY order
 		lastOrderVals  []types.Value // furthest from boundary -> first row in ORDER BY order
 	)
-	scanRes, err := access.ScanPage(r.tx, r.acct, pp.Scan.Table.Table, rng, pp.Scan, opts, func(row access.Row, _ int) (access.PageAction, error) {
+	scanRes, err := access.ScanPage(r.tx, r.acct, pp.Scan.Table.Table, rng, src, opts, func(row access.Row, _ int) (access.PageAction, error) {
 		ok, err := holds(pp.Where, row.Values, env)
 		if err != nil {
 			return access.PageStop, err
@@ -363,9 +389,328 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, rng access.Range, boundary *acc
 	if len(revRows) > 0 {
 		tokens.Next = encodePageToken(false, false, page.Fingerprint, firstOrderVals)
 	} else {
-		tokens.Next = encodePageToken(false, true, page.Fingerprint, tok.values)
+		tokens.Next = emptyPageTokens(hasTok, tok, page.Fingerprint).Next
 	}
 	return uint64(len(revRows)), tokens, nil
+}
+
+// runBitmapKeyOrderPage executes key-order pagination over a single-column
+// scalar/REF bitmap index via access.ScanBitmapPage, extracting direct WHERE
+// bounds on the ORDER BY column so OCC spans stay page-scoped.
+func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+	bp := pp.Scan.Bitmap
+	oc := bp.OrderBy[0]
+
+	var scope *account.Statement
+	defer func() {
+		if scope != nil {
+			scope.Release()
+		}
+	}()
+	getAcct := func() *account.Statement {
+		if scope == nil {
+			scope = r.acct.Scope()
+		}
+		return scope
+	}
+
+	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, empty, err := r.splitOrderWhere(bp.Where, oc.Key, env, getAcct)
+	if err != nil {
+		return 0, PageTokens{}, err
+	}
+	if empty {
+		return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+	}
+
+	var boundary *access.BitmapPageBoundary
+	if hasTok {
+		if tok.skipValue {
+			boundary = &access.BitmapPageBoundary{
+				OrderValue:     tok.values[0],
+				SkipOrderValue: true,
+			}
+		} else {
+			def := pp.Scan.Table.Def
+			valByPos := make([]types.Value, len(def.Columns))
+			for i, k := range pp.Order {
+				if k.Value.Slot >= 0 {
+					valByPos[k.Value.Slot] = tok.values[i]
+				}
+			}
+			pkVals := make([]types.Value, len(def.PrimaryKey.Columns))
+			for i, id := range def.PrimaryKey.Columns {
+				pos, _ := def.ColumnIndex(id)
+				pkVals[i] = valByPos[pos]
+			}
+			boundary = &access.BitmapPageBoundary{
+				OrderValue: tok.values[0],
+				PKValues:   pkVals,
+				Inclusive:  tok.inclusive,
+			}
+		}
+	}
+
+	isPrev := hasTok && tok.isPrev
+	desc, nullsFirst, pkDesc := oc.Desc, oc.NullsFirst, bp.OrderPKDesc
+	if isPrev {
+		desc, nullsFirst, pkDesc = !desc, !nullsFirst, !pkDesc
+	}
+	opts := access.BitmapPageOptions{
+		OrderIndexID:     oc.Key.ID,
+		Desc:             desc,
+		NullsFirst:       nullsFirst,
+		PKDesc:           pkDesc,
+		Boundary:         boundary,
+		OrderLower:       orderLower,
+		OrderUpper:       orderUpper,
+		OrderNullOnly:    orderNullOnly,
+		OrderExcludeNull: orderExcludeNull,
+		Where:            remWhere,
+		ScanLimit:        page.ScanLimit,
+		OrderSource:      oc.Source,
+		RowSource:        oc.Source,
+	}
+
+	cutoffToken := func(prev bool, scanRes access.BitmapPageResult) (string, error) {
+		if scanRes.LastScannedRow != nil {
+			cutVals, err := evalOrderValues(pp.Order, scanRes.LastScannedRow, env)
+			if err != nil {
+				return "", err
+			}
+			return encodePageToken(prev, false, page.Fingerprint, cutVals), nil
+		}
+		if scanRes.HasLastOrderValue {
+			return encodeSkipPageToken(prev, page.Fingerprint, scanRes.LastScannedOrderValue), nil
+		}
+		return "", nil
+	}
+
+	if !isPrev {
+		var (
+			count          uint64
+			firstOrderVals []types.Value
+			lastOrderVals  []types.Value
+		)
+		scanRes, err := access.ScanBitmapPage(r.tx, r.acct, pp.Scan.Table.Table, opts, func(row access.Row, _ int) (access.PageAction, error) {
+			ok, err := holds(pp.Where, row.Values, env)
+			if err != nil {
+				return access.PageStop, err
+			}
+			if !ok {
+				return access.PageContinue, nil
+			}
+			orderVals, err := evalOrderValues(pp.Order, row.Values, env)
+			if err != nil {
+				return access.PageStop, err
+			}
+			proj, err := projectPageRow(pp, row.Values, orderVals, env)
+			if err != nil {
+				return access.PageStop, err
+			}
+			if err := out.Row(proj); err != nil {
+				return access.PageStop, err
+			}
+			if count == 0 {
+				firstOrderVals = orderVals
+			}
+			lastOrderVals = orderVals
+			count++
+			if count == uint64(page.Size) {
+				return access.PageLookahead, nil
+			}
+			return access.PageContinue, nil
+		})
+		if err != nil {
+			return 0, PageTokens{}, err
+		}
+		var tokens PageTokens
+		if scanRes.HasMore {
+			if scanRes.CutOff {
+				tokens.Next, err = cutoffToken(false, scanRes)
+				if err != nil {
+					return 0, PageTokens{}, err
+				}
+			} else {
+				tokens.Next = encodePageToken(false, false, page.Fingerprint, lastOrderVals)
+			}
+		}
+		if hasTok {
+			if count > 0 {
+				tokens.Prev = encodePageToken(true, false, page.Fingerprint, firstOrderVals)
+			} else {
+				tokens.Prev = emptyPageTokens(hasTok, tok, page.Fingerprint).Prev
+			}
+		}
+		return count, tokens, nil
+	}
+
+	revScope := r.acct.Scope()
+	defer revScope.Release()
+	var (
+		revRows        [][]types.Value
+		revSizes       []int
+		firstOrderVals []types.Value
+		lastOrderVals  []types.Value
+	)
+	scanRes, err := access.ScanBitmapPage(r.tx, r.acct, pp.Scan.Table.Table, opts, func(row access.Row, _ int) (access.PageAction, error) {
+		ok, err := holds(pp.Where, row.Values, env)
+		if err != nil {
+			return access.PageStop, err
+		}
+		if !ok {
+			return access.PageContinue, nil
+		}
+		orderVals, err := evalOrderValues(pp.Order, row.Values, env)
+		if err != nil {
+			return access.PageStop, err
+		}
+		proj, err := projectPageRow(pp, row.Values, orderVals, env)
+		if err != nil {
+			return access.PageStop, err
+		}
+		sz := access.ValuesSize(proj)
+		if err := revScope.Hold(sz); err != nil {
+			return access.PageStop, err
+		}
+		revRows = append(revRows, proj)
+		revSizes = append(revSizes, sz)
+		if len(revRows) == 1 {
+			firstOrderVals = orderVals
+		}
+		lastOrderVals = orderVals
+		if uint64(len(revRows)) == uint64(page.Size) {
+			return access.PageLookahead, nil
+		}
+		return access.PageContinue, nil
+	})
+	if err != nil {
+		return 0, PageTokens{}, err
+	}
+	for i := len(revRows) - 1; i >= 0; i-- {
+		revScope.ReleaseBytes(revSizes[i])
+		if err := out.Row(revRows[i]); err != nil {
+			return 0, PageTokens{}, err
+		}
+	}
+	var tokens PageTokens
+	if scanRes.HasMore {
+		if scanRes.CutOff {
+			tokens.Prev, err = cutoffToken(true, scanRes)
+			if err != nil {
+				return 0, PageTokens{}, err
+			}
+		} else {
+			tokens.Prev = encodePageToken(true, false, page.Fingerprint, lastOrderVals)
+		}
+	}
+	if len(revRows) > 0 {
+		tokens.Next = encodePageToken(false, false, page.Fingerprint, firstOrderVals)
+	} else {
+		tokens.Next = emptyPageTokens(hasTok, tok, page.Fingerprint).Next
+	}
+	return uint64(len(revRows)), tokens, nil
+}
+
+// splitOrderWhere separates top-level AND conjuncts on orderKey (equality,
+// range, IS NULL) into direct ScanBitmapPage span bounds so OCC spans stay
+// page-scoped, leaving all remaining conjuncts in remWhere.
+func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey access.Key, env *bind.Env, acct func() *account.Statement) (lower, upper []access.Bound, nullOnly, excludeNull bool, remWhere *access.BitmapExpr, empty bool, err error) {
+	if where == nil {
+		return nil, nil, false, false, nil, false, nil
+	}
+	var conjuncts []*plan.BitmapExpr
+	if where.Kind == plan.BitmapAnd {
+		conjuncts = where.Children
+	} else {
+		conjuncts = []*plan.BitmapExpr{where}
+	}
+	var rem []*plan.BitmapExpr
+	for _, ch := range conjuncts {
+		if ch.Key != orderKey {
+			rem = append(rem, ch)
+			continue
+		}
+		switch ch.Kind {
+		case plan.BitmapEq:
+			v, evalErr := ch.Value.Eval(nil, env)
+			if evalErr != nil {
+				if perr := r.acct.Pass(0); perr != nil {
+					return nil, nil, false, false, nil, false, perr
+				}
+				continue
+			}
+			if v.IsNull() {
+				return nil, nil, false, false, nil, true, nil
+			}
+			lower = append(lower, access.Bound{Value: v, Inclusive: true})
+			upper = append(upper, access.Bound{Value: v, Inclusive: true})
+			excludeNull = true
+		case plan.BitmapRange:
+			var chLo, chHi []access.Bound
+			failed := false
+			for _, b := range ch.Lower {
+				v, evalErr := b.Value.Eval(nil, env)
+				if evalErr != nil {
+					if perr := r.acct.Pass(0); perr != nil {
+						return nil, nil, false, false, nil, false, perr
+					}
+					failed = true
+					break
+				}
+				if v.IsNull() {
+					return nil, nil, false, false, nil, true, nil
+				}
+				chLo = append(chLo, access.Bound{Value: v, Inclusive: b.Inclusive})
+			}
+			if !failed {
+				for _, b := range ch.Upper {
+					v, evalErr := b.Value.Eval(nil, env)
+					if evalErr != nil {
+						if perr := r.acct.Pass(0); perr != nil {
+							return nil, nil, false, false, nil, false, perr
+						}
+						failed = true
+						break
+					}
+					if v.IsNull() {
+						return nil, nil, false, false, nil, true, nil
+					}
+					chHi = append(chHi, access.Bound{Value: v, Inclusive: b.Inclusive})
+				}
+			}
+			if failed {
+				continue
+			}
+			lower = append(lower, chLo...)
+			upper = append(upper, chHi...)
+			excludeNull = true
+		case plan.BitmapIsNull:
+			nullOnly = true
+		case plan.BitmapAnd, plan.BitmapOr, plan.BitmapNot, plan.BitmapIn,
+			plan.BitmapInQuery, plan.BitmapHas, plan.BitmapHasAny, plan.BitmapHasAll:
+			rem = append(rem, ch)
+		}
+	}
+	if nullOnly && excludeNull {
+		return nil, nil, false, false, nil, true, nil
+	}
+	if len(rem) == 1 {
+		remWhere, err = r.evalBitmapExpr(rem[0], nil, env, acct)
+		if err != nil {
+			return nil, nil, false, false, nil, false, err
+		}
+	} else if len(rem) > 1 {
+		children := make([]*access.BitmapExpr, len(rem))
+		for i, ch := range rem {
+			ev, evalErr := r.evalBitmapExpr(ch, nil, env, acct)
+			if evalErr != nil {
+				return nil, nil, false, false, nil, false, evalErr
+			}
+			children[i] = ev
+		}
+		remWhere = &access.BitmapExpr{Kind: access.BitmapAnd, Children: children}
+	}
+	return lower, upper, nullOnly, excludeNull, remWhere, false, nil
 }
 
 // runHeapPage executes non-key-ordered pagination using a bounded heap of at
@@ -394,14 +739,21 @@ func (r *run) runHeapPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, 
 			return false, err
 		}
 		if hasTok {
-			c := compareTuple(keys, tok.values, pp.Order)
-			if !isPrev {
-				if (tok.inclusive && c < 0) || (!tok.inclusive && c <= 0) {
+			if tok.skipValue {
+				c := compareSorted(keys[0], tok.values[0], pp.Order[0].Desc, pp.Order[0].NullsFirst)
+				if (!isPrev && c <= 0) || (isPrev && c >= 0) {
 					return true, nil
 				}
 			} else {
-				if (tok.inclusive && c > 0) || (!tok.inclusive && c >= 0) {
-					return true, nil
+				c := compareTuple(keys, tok.values, pp.Order)
+				if !isPrev {
+					if (tok.inclusive && c < 0) || (!tok.inclusive && c <= 0) {
+						return true, nil
+					}
+				} else {
+					if (tok.inclusive && c > 0) || (!tok.inclusive && c >= 0) {
+						return true, nil
+					}
 				}
 			}
 		}
@@ -473,7 +825,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, 
 			if len(h) > 0 {
 				tokens.Prev = encodePageToken(true, false, page.Fingerprint, firstKeys)
 			} else {
-				tokens.Prev = encodePageToken(true, true, page.Fingerprint, tok.values)
+				tokens.Prev = emptyPageTokens(hasTok, tok, page.Fingerprint).Prev
 			}
 		}
 		return uint64(len(h)), tokens, nil
@@ -512,7 +864,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, 
 	if len(h) > 0 {
 		tokens.Next = encodePageToken(false, false, page.Fingerprint, lastKeys)
 	} else {
-		tokens.Next = encodePageToken(false, true, page.Fingerprint, tok.values)
+		tokens.Next = emptyPageTokens(hasTok, tok, page.Fingerprint).Next
 	}
 	return uint64(len(h)), tokens, nil
 }

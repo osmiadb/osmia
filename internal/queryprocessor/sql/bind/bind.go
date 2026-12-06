@@ -129,7 +129,7 @@ type Request struct {
 
 // Statement is a statement after bind: *Select, *Explain, *Insert,
 // *Update, *Delete, *TruncateTable, *PurgeTenant, *CreateSchema,
-// *DropSchema, *CreateTable, *DropTable, *CreateIndex, or *Nothing.
+// *DropSchema, *CreateTable, *DropTable, or *Nothing.
 type Statement interface {
 	bound()
 }
@@ -260,19 +260,9 @@ type DropTable struct {
 	ID         catalog.ObjectID
 }
 
-// CreateIndex is a CREATE INDEX on a table that the transaction created.
-type CreateIndex struct {
-	// Table is the table with its definition after the statement: the
-	// definition that the statement read, with the new index.
-	Table Table
-	// Index is the ID of the new index.
-	Index catalog.IndexID
-}
-
 // Nothing is a statement that changes nothing and returns nothing: CREATE
-// TABLE IF NOT EXISTS of a name that a table has, CREATE INDEX IF NOT EXISTS
-// of a name that an index of the table has, CREATE SCHEMA IF NOT EXISTS of a
-// name that a namespace has, and DROP TABLE IF EXISTS and DROP SCHEMA IF
+// TABLE IF NOT EXISTS of a name that a table has, CREATE SCHEMA IF NOT EXISTS
+// of a name that a namespace has, and DROP TABLE IF EXISTS and DROP SCHEMA IF
 // EXISTS of an object that does not exist.
 type Nothing struct{}
 
@@ -284,7 +274,6 @@ func (*TruncateTable) bound() {}
 func (*PurgeTenant) bound()   {}
 func (*CreateTable) bound()   {}
 func (*DropTable) bound()     {}
-func (*CreateIndex) bound()   {}
 func (*Nothing) bound()       {}
 
 // binder binds one statement.

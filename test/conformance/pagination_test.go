@@ -221,8 +221,7 @@ func TestPaginationForwardBackwardAndAutoCompletion(t *testing.T) {
 			}
 			cl.execDDL(t,
 				sqlStep("DROP TABLE items2"),
-				sqlStep("CREATE TABLE items2 (g INT64, id INT64, score Nullable(INT64), label STRING, PRIMARY KEY (g, id))"),
-				sqlStep("CREATE INDEX items2_by_score ON items2 (score)"),
+				sqlStep("CREATE TABLE items2 (g INT64, id INT64, score Nullable(INT64), label STRING, PRIMARY KEY (g, id), INDEX (score))"),
 			)
 			cl.batch(t, sqlStep(insertItems2))
 			var rest []string
@@ -655,8 +654,7 @@ func TestPaginationPageScopedOCCConflicts(t *testing.T) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
-			sqlStep("CREATE TABLE occ (id INT64, k INT64, v INT64, PRIMARY KEY (id))"),
-			sqlStep("CREATE INDEX occ_k ON occ (k)"),
+			sqlStep("CREATE TABLE occ (id INT64, k INT64, v INT64, PRIMARY KEY (id), INDEX (k))"),
 			sqlStep("CREATE TABLE occlog (id INT64, PRIMARY KEY (id))"),
 		)
 		var vals []string
@@ -702,7 +700,7 @@ func TestPaginationPageScopedOCCConflicts(t *testing.T) {
 		txIdxConflict.run(t, sqlStep("INSERT INTO occlog (id) VALUES (4)"))
 		cl.batch(t, sqlStep("UPDATE occ SET k = 15 WHERE id = 1"))
 		wantError(t, "paginated INDEX conflict", txIdxConflict.commit(t), connect.CodeAborted, "TX_CONFLICT",
-			readMetadata("public.occ", "INDEX", "occ_k", "k", "occ"))
+			readMetadata("public.occ", "INDEX", "k", "k", "occ"))
 
 		// 4. Multi-page interactive transaction shares one snapshot and unions per-page read ranges.
 		txMulti := cl.begin(t, &osmiav1.BeginTx{})

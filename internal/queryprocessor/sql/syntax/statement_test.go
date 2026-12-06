@@ -65,11 +65,7 @@ func TestStatements(t *testing.T) {
 			"(create-table t (column a UUID (default (call uuidv7))) (column n INT64 auto-increment) (column c STRING (stored (->> body 'c'))) (column d (NULLABLE TIMESTAMP)) (primary-key pk (a)) (unique (n)) (check positive (> n 0)) (tenant-by c))",
 		},
 		{"CREATE TABLE if (if INT64, PRIMARY KEY (if))", "(create-table if (column if INT64) (primary-key (if)))"},
-
-		// CREATE INDEX.
-		{"CREATE INDEX i ON t (a)", "(create-index i t (a))"},
-		{"create index if not exists by_status on s.invoices (status, id desc, n ASC) in background", "(create-index if-not-exists by_status s.invoices (status (desc id) n) in-background)"},
-		{"CREATE INDEX if ON t (a)", "(create-index if t (a))"},
+		{"CREATE TABLE t (id INT64, status STRING, index INT64, PRIMARY KEY (id), INDEX (status), index (index))", "(create-table t (column id INT64) (column status STRING) (column index INT64) (primary-key (id)) (index status) (index index))"},
 
 		// DROP TABLE.
 		{"DROP TABLE t", "(drop-table t)"},
@@ -83,8 +79,7 @@ func TestStatements(t *testing.T) {
 
 		// EXPLAIN.
 		{"EXPLAIN SELECT * FROM t WHERE a = ?", "(explain (query (select [*] (from t) (where (= a ?0)))))"},
-		{"EXPLAIN DROP INDEX i ON t", "(explain (unparsed DROP INDEX))"},
-		{"EXPLAIN CREATE INDEX i ON t (a)", "(explain (create-index i t (a)))"},
+		{"EXPLAIN ALTER TABLE t DROP COLUMN a", "(explain (unparsed ALTER TABLE))"},
 
 		// Comments and white space.
 		{"-- a comment\nSELECT /* one /* inside */ more */ 1 -- the end", "(query (select [1]))"},
@@ -205,14 +200,14 @@ func TestStatementErrors(t *testing.T) {
 		{"CREATE TABLE t (PRIMARY (a))", 24, "expected KEY, found '('"},
 		{"CREATE TABLE t (a INT32)", 18, "expected a type, found a name that is not a type"},
 		{"CREATE TABLE t (a INT64) TENANT a", 32, "expected BY, found a name"},
-		{"CREATE INDEX ON t (a)", 13, "expected the name of an index, found a reserved word"},
-		{"CREATE INDEX i t (a)", 15, "expected ON, found a name"},
-		{"CREATE INDEX i ON t", 19, "expected '(', found the end of the statement"},
-		{"CREATE INDEX i ON t ()", 21, "expected the name of a column, found ')'"},
-		{"CREATE INDEX i ON t (a + 1)", 23, "expected ')', found '+'"},
-		{"CREATE INDEX i ON t (a DESC DESC)", 28, "expected ')', found a reserved word"},
-		{"CREATE INDEX i ON t (a) WHERE a > 1", 24, "expected the end of the statement, found a reserved word"},
-		{"CREATE INDEX IF EXISTS i ON t (a)", 16, "expected ON, found a name"},
+		{"CREATE TABLE t (a INT64, PRIMARY KEY (a), CONSTRAINT c INDEX (a))", 55, "expected PRIMARY KEY, UNIQUE, or CHECK, found a name"},
+		{"CREATE TABLE t (a INT64, b INT64, PRIMARY KEY (a), INDEX (a, b))", 59, "expected ')', found ','"},
+		{"CREATE TABLE t (a INT64, b INT64, PRIMARY KEY (a), INDEX (b DESC))", 60, "expected ')', found a reserved word"},
+		{"CREATE TABLE t (a INT64, b INT64, PRIMARY KEY (a), INDEX (b ASC))", 60, "expected ')', found a reserved word"},
+		{"CREATE TABLE t (a INT64, PRIMARY KEY (a), INDEX ())", 49, "expected the name of a column, found ')'"},
+		{"CREATE INDEX i ON t (a)", 7, "expected the kind of the statement, found a name"},
+		{"ALTER INDEX i ON t REBUILD", 6, "expected the kind of the statement, found a name"},
+		{"DROP INDEX i ON t", 5, "expected the kind of the statement, found a name"},
 		{"DROP TABLE", 10, "expected the name of a table, found the end of the statement"},
 		{"DROP TABLE t RESTRICT", 13, "expected the end of the statement, found a name"},
 		{"CREATE SCHEMA", 13, "expected the name of a namespace, found the end of the statement"},
@@ -268,9 +263,6 @@ func TestStatementKinds(t *testing.T) {
 		{"CREATE APPEND ONLY TABLE t (at TIMESTAMP, TIME INDEX (at)) TTL INTERVAL '30 days'", statements.CreateAppendOnlyTable},
 		{"ALTER TABLE t DROP COLUMN a", statements.AlterTable},
 		{"DROP TABLE t", statements.DropTable},
-		{"CREATE INDEX i ON t (a)", statements.CreateIndex},
-		{"ALTER INDEX i ON t REBUILD", statements.AlterIndex},
-		{"DROP INDEX i ON t", statements.DropIndex},
 		{"CREATE STREAM s", statements.CreateStream},
 		{"ALTER STREAM s SET (max_age = NULL)", statements.AlterStream},
 		{"DROP STREAM IF EXISTS s", statements.DropStream},
@@ -335,7 +327,7 @@ func TestNodePositions(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT 1", "INSERT INTO t (a) VALUES (1)", "UPDATE t SET a = 1", "DELETE FROM t",
 		"CREATE TABLE t (a INT64)", "DROP TABLE t", "EXPLAIN SELECT 1", "TRUNCATE TABLE t",
-		"PURGE TENANT 'a'", "CREATE INDEX i ON t (a)",
+		"PURGE TENANT 'a'",
 	} {
 		parsed, err := Parse(sql)
 		if err != nil {

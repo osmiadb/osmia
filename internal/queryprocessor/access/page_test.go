@@ -87,13 +87,13 @@ func pageTestTable(t *testing.T) Table {
 	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := def.AddIndex("by_k", []catalog.IndexColumn{{ID: 2}}); err != nil {
+	if _, err := def.AddUnique("_k_key", []catalog.ColumnID{2}); err != nil {
 		t.Fatal(err)
 	}
 	return Table{Def: def, Name: "public.t"}.Prepare()
 }
 
-func TestScanReversePrimaryAndIndex(t *testing.T) {
+func TestScanReversePrimaryAndUnique(t *testing.T) {
 	tx := newPageMemTxn()
 	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
 	tbl := pageTestTable(t)
@@ -101,7 +101,7 @@ func TestScanReversePrimaryAndIndex(t *testing.T) {
 	for _, r := range [][]types.Value{
 		{types.Int64Value(1), types.Int64Value(20), types.StringValue("a")},
 		{types.Int64Value(2), types.Int64Value(10), types.StringValue("b")},
-		{types.Int64Value(3), types.Int64Value(20), types.StringValue("c")},
+		{types.Int64Value(3), types.Int64Value(25), types.StringValue("c")},
 		{types.Int64Value(4), types.Int64Value(30), types.StringValue("d")},
 	} {
 		row, err := Encode(tbl, r)
@@ -124,16 +124,16 @@ func TestScanReversePrimaryAndIndex(t *testing.T) {
 		t.Fatalf("ScanReverse PK = %v, want [4 3 2 1]", pkIDs)
 	}
 
-	var idxIDs []int64
-	idxKey := Key{Kind: IndexKey, ID: uint32(tbl.Def.Indexes[0].ID)}
-	if err := ScanReverse(tx, acct, tbl, Range{Key: idxKey}, nil, func(row Row, _ int) (bool, error) {
-		idxIDs = append(idxIDs, row.Values[0].AsInt64())
+	var uniqIDs []int64
+	uniqKey := Key{Kind: UniqueKey, ID: uint32(tbl.Def.Uniques[0].ID)}
+	if err := ScanReverse(tx, acct, tbl, Range{Key: uniqKey}, nil, func(row Row, _ int) (bool, error) {
+		uniqIDs = append(uniqIDs, row.Values[0].AsInt64())
 		return true, nil
 	}); err != nil {
-		t.Fatalf("ScanReverse Index: %v", err)
+		t.Fatalf("ScanReverse Unique: %v", err)
 	}
-	if !slices.Equal(idxIDs, []int64{4, 3, 1, 2}) {
-		t.Fatalf("ScanReverse Index = %v, want [4 3 1 2]", idxIDs)
+	if !slices.Equal(uniqIDs, []int64{4, 3, 1, 2}) {
+		t.Fatalf("ScanReverse Unique = %v, want [4 3 1 2]", uniqIDs)
 	}
 }
 
@@ -171,36 +171,36 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 		t.Fatalf("LastScannedRow id = %d, want 1", res.LastScannedRow[0].AsInt64())
 	}
 
-	// 2. Lookahead on secondary index does NOT fetch the lookahead base row and
+	// 2. Lookahead on unique constraint does NOT fetch the lookahead base row and
 	// is excluded from ScanLimit, while extending the OCC range to the lookahead key.
 	tx.recordedRanges = nil
 	tx.recordedKeys = nil
 	tx.lookupCount = 0
-	idxKey := Key{Kind: IndexKey, ID: uint32(tbl.Def.Indexes[0].ID)}
+	uniqKey := Key{Kind: UniqueKey, ID: uint32(tbl.Def.Uniques[0].ID)}
 	got = nil
-	res, err = ScanPage(tx, acct, tbl, Range{Key: idxKey}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
+	res, err = ScanPage(tx, acct, tbl, Range{Key: uniqKey}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
 		got = append(got, row.Values[0].AsInt64())
 		return PageLookahead, nil
 	})
 	if err != nil {
-		t.Fatalf("ScanPage secondary lookahead: %v", err)
+		t.Fatalf("ScanPage unique lookahead: %v", err)
 	}
 	if !slices.Equal(got, []int64{1}) || !res.HasMore || res.CutOff {
-		t.Fatalf("secondary lookahead got=%v res=%+v, want [1] HasMore=true CutOff=false", got, res)
+		t.Fatalf("unique lookahead got=%v res=%+v, want [1] HasMore=true CutOff=false", got, res)
 	}
 	if tx.lookupCount != 1 || len(tx.recordedKeys) != 1 {
-		t.Fatalf("secondary lookahead fetched %d base rows and recorded %d point reads, want 1 and 1", tx.lookupCount, len(tx.recordedKeys))
+		t.Fatalf("unique lookahead fetched %d base rows and recorded %d point reads, want 1 and 1", tx.lookupCount, len(tx.recordedKeys))
 	}
 	if len(tx.recordedRanges) != 1 {
 		t.Fatalf("recordedRanges = %d, want 1", len(tx.recordedRanges))
 	}
 	// Verify key 2 (lookahead) is inside recorded range and key 3 is outside.
-	e, err := tbl.entryKeysOf(idxKey)
+	e, err := tbl.entryKeysOf(uniqKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	entryKeyFor := func(id int64) []byte {
-		k, err := boundarySpan(tbl, idxKey, &PageBoundary{
+		k, err := boundarySpan(tbl, uniqKey, &PageBoundary{
 			ColValues: []types.Value{types.Int64Value(id), types.Int64Value(id * 10), types.Null()},
 			HasCol:    []bool{true, true, false},
 		})

@@ -99,7 +99,7 @@ type PagePlan struct {
 
 // paginatedSelect builds the plan of a paginated SELECT statement.
 func paginatedSelect(s *bind.Select) *Select {
-	rows := from(&s.Query)
+	rows := fromOpts(&s.Query, true)
 	var where *bind.Expr
 	scanNode := rows
 	if f, ok := rows.(*Filter); ok {
@@ -108,7 +108,7 @@ func paginatedSelect(s *bind.Select) *Select {
 	}
 	scan := scanNode.(*Scan)
 	ko := keyOrderMatch(s.Order, rows, true)
-	_, one, _ := scan.keyOrder()
+	_, one := scan.keyOrder()
 	stored := make([]int, len(s.Items))
 	for j, x := range s.Items {
 		stored[j] = -1
@@ -143,7 +143,6 @@ func inKeyOrder(order []bind.SortKey, rows Node) bool {
 
 // keyOrderMatch classifies whether the scan under rows produces rows in
 // ForwardKeyOrder, ReverseKeyOrder, or NoKeyOrder relative to order.
-// Multi-valued Array indexes remain NoKeyOrder for paginated reads.
 func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 	if f, ok := rows.(*Filter); ok {
 		rows = f.Input
@@ -157,10 +156,16 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 	if !ok {
 		return NoKeyOrder
 	}
-	cols, one, hasArray := s.keyOrder()
-	if paginated && hasArray {
+	if s.Bitmap != nil {
+		if s.Bitmap.KeyOrdered {
+			if s.Bitmap.OrderByPK && len(order) > 0 && order[0].Desc {
+				return ReverseKeyOrder
+			}
+			return ForwardKeyOrder
+		}
 		return NoKeyOrder
 	}
+	cols, one := s.keyOrder()
 	matches := func(reverse bool) bool {
 		next := 0
 		for _, k := range order {
@@ -175,7 +180,7 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 				return false
 			}
 			c := cols[next]
-			wantDesc := c.desc != reverse
+			wantDesc := reverse
 			if pos != c.pos || k.Desc != wantDesc || (k.NullsFirst != wantDesc && s.Table.Def.Columns[pos].Type.Nullable()) {
 				return false
 			}

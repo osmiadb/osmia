@@ -318,8 +318,6 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.createTable(p)
 	case *plan.DropTable:
 		return Result{}, access.DropTable(tx, p.Namespace, p.Name, p.Full, p.ID)
-	case *plan.CreateIndex:
-		return Result{}, access.CreateIndex(tx, acct, p.Table.Table, p.Index)
 	case *plan.Nothing:
 		return Result{}, nil
 	}

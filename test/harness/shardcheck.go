@@ -312,6 +312,54 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d unique entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
+		case bytes.HasPrefix(key, keys.RowIdMap.Tag()):
+			id, _, _, derr := keyspace.DecodeRowIdMapPrefix(key, false)
+			if derr != nil {
+				return
+			}
+			tbl, ok := tables[catalog.ObjectID(id)]
+			if !ok {
+				return
+			}
+			if !tbl.HasTenant() {
+				if shardID != shardmap.GlobalID {
+					vs = append(vs, shardViolation("SH-1", "shared table %d row_id_map key placed on shard %q (%s), want %q", id, shardID, where, shardmap.GlobalID))
+				}
+				return
+			}
+			_, tn, _, derr := keyspace.DecodeRowIdMapPrefix(key, true)
+			if derr != nil {
+				return
+			}
+			tenantID, _ := tn.ID()
+			want := sm.ShardForTenant(tenantID)
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "table %d row_id_map entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.RowIdCounter.Tag()):
+			id, _, derr := keyspace.DecodeRowIdCounterKey(key, false)
+			if derr != nil {
+				return
+			}
+			tbl, ok := tables[catalog.ObjectID(id)]
+			if !ok {
+				return
+			}
+			if !tbl.HasTenant() {
+				if shardID != shardmap.GlobalID {
+					vs = append(vs, shardViolation("SH-1", "shared table %d row_id_counter key placed on shard %q (%s), want %q", id, shardID, where, shardmap.GlobalID))
+				}
+				return
+			}
+			_, tn, derr := keyspace.DecodeRowIdCounterKey(key, true)
+			if derr != nil {
+				return
+			}
+			tenantID, _ := tn.ID()
+			want := sm.ShardForTenant(tenantID)
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "table %d row_id_counter for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
+			}
 		case bytes.HasPrefix(key, keys.AutoIncrement.Tag()):
 			id, _, _, derr := keyspace.DecodeAutoIncrementKey(key, false)
 			if derr != nil {

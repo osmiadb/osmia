@@ -113,10 +113,9 @@ views {
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "table_name" type: "STRING" description: "The name of the table" }
-  columns { name: "index_name" type: "STRING" description: "The name of the index" }
-  columns { name: "columns" type: "Array" element: "STRING" description: "The columns of the index, in order (a descending column has `DESC`)" }
+  columns { name: "column_name" type: "STRING" description: "The name of the indexed column" }
   columns { name: "multi_valued" type: "BOOL" description: "Whether it is a multi-valued index of an `Array(T)`" }
-  columns { name: "key_encoding_version" type: "UINT64" description: "The version of the encoding of the keys of the entries of the index" }
+  columns { name: "key_encoding_version" type: "UINT64" nullable: true description: "The version of the encoding of the keys of the entries of the index. `NULL` for an Append-Only table" }
 }
 views {
   name: "constraints"
@@ -309,8 +308,10 @@ statements {
   columns { name: "schema_name" type: "STRING" description: "The namespace of the object" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "key_type" type: "STRING" nullable: true description: "The kind of the key that it reads with: `'PRIMARY KEY'`, `'UNIQUE'` (a unique constraint), `'INDEX'` (an index), `'REF'` (the key of a `REF` column), or `'TIME INDEX'` (the `TIME INDEX` of an Append-Only table). `NULL` for a Stream" }
-  columns { name: "key_name" type: "STRING" nullable: true description: "The name of the unique constraint, the index, or the `REF` column whose key it reads with. `NULL` when it reads with the primary key or the `TIME INDEX`, and for a Stream" }
+  columns { name: "key_name" type: "STRING" nullable: true description: "The name of the unique constraint, the indexed column, or the `REF` column whose key it reads with. `NULL` when it reads with the primary key or the `TIME INDEX`, and for a Stream" }
   columns { name: "range_columns" type: "Array" element: "STRING" description: "The columns that narrow the range that it reads, in order. An empty array means that no condition narrows the range" }
   columns { name: "filter_indexes" type: "Array" element: "STRING" description: "The indexes of an Append-Only table that it uses to skip row groups by equality, in byte order of their names. They do not narrow the range of a conflict. An empty array for a standard table and a Stream" }
   columns { name: "path" type: "STRING" nullable: true description: "Which read of the statement the row shows. For a table or a Stream that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `REF`" }
 }
+retired: "indexes.index_name"
+retired: "indexes.columns"

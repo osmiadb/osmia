@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -12,10 +13,10 @@ import (
 // keyed returns the table with the object ID 7:
 //
 //	a INT64, b STRING, c INT64, d Nullable(INT64), e Array(STRING),
-//	f INT64, PRIMARY KEY (a, b)
+//	f INT64, g INT64, PRIMARY KEY (a, b)
 //
-// with the unique constraints uq_c (c) and uq_a (a), and the indexes
-// ix_cd (c DESC, d), ix_fc (f, c), d_by (d), d_aa (d), and ix_e (e, c).
+// with the unique constraints uq_c (c) and uq_a (a), and single-column
+// indexes on d, e, and f (leaving g unindexed).
 func keyed(t *testing.T) *catalog.Table {
 	t.Helper()
 	tbl := catalog.NewTable(7)
@@ -26,6 +27,7 @@ func keyed(t *testing.T) *catalog.Table {
 		{Name: "d", Type: nullable(t, types.Of(types.Int64))},
 		{Name: "e", Type: arrayOf(t, types.Of(types.String))},
 		{Name: "f", Type: types.Of(types.Int64)},
+		{Name: "g", Type: types.Of(types.Int64)},
 	} {
 		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
 			t.Fatal(err)
@@ -42,18 +44,10 @@ func keyed(t *testing.T) *catalog.Table {
 			t.Fatal(err)
 		}
 	}
-	asc := func(id catalog.ColumnID) catalog.IndexColumn { return catalog.IndexColumn{ID: id} }
-	for _, ix := range []struct {
-		name string
-		cols []catalog.IndexColumn
-	}{
-		{"ix_cd", []catalog.IndexColumn{{ID: 3, Descending: true}, asc(4)}},
-		{"ix_fc", []catalog.IndexColumn{asc(6), asc(3)}},
-		{"d_by", []catalog.IndexColumn{asc(4)}},
-		{"d_aa", []catalog.IndexColumn{asc(4)}},
-		{"ix_e", []catalog.IndexColumn{asc(5), asc(3)}},
-	} {
-		if _, err := tbl.AddIndex(ix.name, ix.cols); err != nil {
+	// Add single-column indexes on f, d, e (deliberately out of byte order so
+	// EXPLAIN byte-order sorting is exercised).
+	for _, colID := range []catalog.ColumnID{6, 4, 5} {
+		if _, err := tbl.AddIndex(colID); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -78,152 +72,233 @@ func arrayOf(t *testing.T, typ types.Type) types.Type {
 	return a
 }
 
-// A scan reads by the key whose ranges take the most columns, then by the
-// key with the most columns with a condition of equality, then by the
-// primary key, a unique constraint, and an index, in this order, and then
-// by the key whose name is first in the order of its bytes. A key whose
-// ranges take no column narrows nothing, so the scan then reads the whole
-// table by the primary key. The Array column of a multi-valued index takes
-// has, has_any on either side, and has_all, and no other condition.
-// Neither the values of the parameters nor the order of the terms change
-// the key.
-func TestAScanReadsByTheKeyWhoseRangesTakeTheMostColumns(t *testing.T) {
+func formatReads(rs []Read) string {
+	parts := make([]string, len(rs))
+	for i, r := range rs {
+		parts[i] = r.String()
+	}
+	return strings.Join(parts, "; ")
+}
+
+// Key selection follows Priority 1 (PK / UNIQUE full equality), Priority 2
+// (single-column bitmap combination across AND / OR / NOT, with unindexed OR
+// branches staying residual and EXPLAIN rows sorted by key_name byte order),
+// and Priority 3 (longest PK / UNIQUE prefix, else ORDER BY bitmap index, else
+// full PK scan).
+func TestKeySelectionPriorities(t *testing.T) {
 	tbl := keyed(t)
 	for _, c := range []struct {
-		where string
-		want  string
+		sql    string
+		params []types.Value
+		want   string
 	}{
-		{"TRUE", "TABLE public.t PRIMARY KEY ()"},
-		{"b = 'x'", "TABLE public.t PRIMARY KEY ()"},
-		{"a = 1", "TABLE public.t PRIMARY KEY (a)"},
-		{"a = 1 AND b > 'x'", "TABLE public.t PRIMARY KEY (a, b)"},
-		{"c = 1", "TABLE public.t UNIQUE uq_c (c)"},
-		{"c > 1", "TABLE public.t UNIQUE uq_c (c)"},
-		{"c = 1 AND d = 2", "TABLE public.t INDEX ix_cd (c, d)"},
-		{"d = 2 AND c = ?", "TABLE public.t INDEX ix_cd (c, d)"},
-		{"c = 1 AND d IS NULL", "TABLE public.t INDEX ix_cd (c, d)"},
-		{"c = 1 AND d > 2 AND f = 1", "TABLE public.t INDEX ix_fc (f, c)"},
-		{"a = 1 AND b > 'x' AND c = 1 AND d > 2", "TABLE public.t PRIMARY KEY (a, b)"},
-		{"a = 1 AND b = 'x' AND f = 1 AND c = 1", "TABLE public.t PRIMARY KEY (a, b)"},
-		{"d = 2", "TABLE public.t INDEX d_aa (d)"},
-		{"d IS NULL", "TABLE public.t INDEX d_aa (d)"},
-		{"d BETWEEN 1 AND 3", "TABLE public.t INDEX d_aa (d)"},
-		{"has(e, 'x')", "TABLE public.t INDEX ix_e (e)"},
-		{"has_any(e, ARRAY['x', 'y'])", "TABLE public.t INDEX ix_e (e)"},
-		{"has_any(ARRAY['x', 'y'], e)", "TABLE public.t INDEX ix_e (e)"},
-		{"has_all(e, ?)", "TABLE public.t INDEX ix_e (e)"},
-		{"has(e, 'x') AND c = 1", "TABLE public.t INDEX ix_e (e, c)"},
-		{"has(e, 'x') AND c > 1", "TABLE public.t INDEX ix_e (e, c)"},
-		{"has_all(ARRAY['x'], e)", "TABLE public.t PRIMARY KEY ()"},
-		{"e = ARRAY['x']", "TABLE public.t PRIMARY KEY ()"},
-		{"has(e, b)", "TABLE public.t PRIMARY KEY ()"},
-		{"NOT has(e, 'x')", "TABLE public.t PRIMARY KEY ()"},
-		{"has(e, 'x') OR c = 1", "TABLE public.t PRIMARY KEY ()"},
+		// Priority 3c: full PK scan when nothing narrows and ORDER BY has no index.
+		{"SELECT * FROM t WHERE TRUE", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t WHERE b = 'x'", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t WHERE g = 1", nil, "TABLE public.t PRIMARY KEY ()"},
+
+		// Priority 1: PK and UNIQUE full equality bypasses bitmap indexes.
+		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND d = 2 AND f = 1", nil, "TABLE public.t PRIMARY KEY (a, b)"},
+		{"SELECT * FROM t WHERE c = 1 AND d = 2 AND f = 1", nil, "TABLE public.t UNIQUE uq_c (c)"},
+		{"SELECT * FROM t WHERE a = 1 AND d = 2", nil, "TABLE public.t UNIQUE uq_a (a)"},
+		// Priority 1 tie-break: PRIMARY KEY beats UNIQUE; UNIQUE tie-breaks by name byte order (uq_a < uq_c).
+		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND c = 1", nil, "TABLE public.t PRIMARY KEY (a, b)"},
+		{"SELECT * FROM t WHERE a = 1 AND c = 1", nil, "TABLE public.t UNIQUE uq_a (a)"},
+
+		// Priority 2: single-column bitmap combination.
+		{"SELECT * FROM t WHERE d = 2", nil, "TABLE public.t INDEX d (d)"},
+		{"SELECT * FROM t WHERE d IS NULL", nil, "TABLE public.t INDEX d (d)"},
+		{"SELECT * FROM t WHERE d BETWEEN 1 AND 3", nil, "TABLE public.t INDEX d (d)"},
+		// Multi-index AND: EXPLAIN sorted by key_name byte order (d < e < f), regardless of SQL or catalog order.
+		{"SELECT * FROM t WHERE f = 1 AND d = 2", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
+		{"SELECT * FROM t WHERE f = 1 AND has(e, 'x') AND d = ?", []types.Value{types.Int64Value(2)}, "TABLE public.t INDEX d (d); TABLE public.t INDEX e (e); TABLE public.t INDEX f (f)"},
+		// Priority 2 beats Priority 3a (non-full-equality UNIQUE range).
+		{"SELECT * FROM t WHERE c > 1 AND d = 2", nil, "TABLE public.t INDEX d (d)"},
+		// Multi-valued Array predicates.
+		{"SELECT * FROM t WHERE has(e, 'x')", nil, "TABLE public.t INDEX e (e)"},
+		{"SELECT * FROM t WHERE has_any(e, ARRAY['x', 'y'])", nil, "TABLE public.t INDEX e (e)"},
+		{"SELECT * FROM t WHERE has_any(ARRAY['x', 'y'], e)", nil, "TABLE public.t INDEX e (e)"},
+		{"SELECT * FROM t WHERE has_all(e, ?)", []types.Value{types.ArrayValue([]types.Value{types.StringValue("x")})}, "TABLE public.t INDEX e (e)"},
+		{"SELECT * FROM t WHERE has_all(ARRAY['x'], e)", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t WHERE e = ARRAY['x']", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t WHERE has(e, b)", nil, "TABLE public.t PRIMARY KEY ()"},
+		// NOT over indexed predicates narrows via 3-valued bitmap negation.
+		{"SELECT * FROM t WHERE NOT has(e, 'x')", nil, "TABLE public.t INDEX e (e)"},
+		{"SELECT * FROM t WHERE NOT (f = 1 AND d = 2)", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
+		// NOT containing an unindexed AND branch stays residual so negation never drops rows.
+		{"SELECT * FROM t WHERE NOT (f = 1 AND g = 2)", nil, "TABLE public.t PRIMARY KEY ()"},
+		// OR where all branches are indexed combines bitmaps.
+		{"SELECT * FROM t WHERE f = 1 OR d = 2", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
+		{"SELECT * FROM t WHERE has(e, 'x') OR d = 2", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX e (e)"},
+		// OR where one branch is unindexed leaves the entire OR residual.
+		{"SELECT * FROM t WHERE d = 2 OR g = 1", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t WHERE (d = 2 OR g = 1) AND f = 3", nil, "TABLE public.t INDEX f (f)"},
+		// Priority 2 with ORDER BY on another indexed column emits range_columns = [] for ORDER BY-only index.
+		{"SELECT * FROM t WHERE f = 1 ORDER BY d", nil, "TABLE public.t INDEX d (); TABLE public.t INDEX f (f)"},
+		{"SELECT * FROM t WHERE d = 2 ORDER BY f", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f ()"},
+		// Priority 2 with ORDER BY on same indexed column emits it once with range_columns = [col].
+		{"SELECT * FROM t WHERE d > 2 ORDER BY d", nil, "TABLE public.t INDEX d (d)"},
+
+		// Priority 3a: PK / UNIQUE prefix when no bitmap index narrows WHERE.
+		{"SELECT * FROM t WHERE a > 1", nil, "TABLE public.t PRIMARY KEY (a)"},
+		{"SELECT * FROM t WHERE c > 1", nil, "TABLE public.t UNIQUE uq_c (c)"},
+		{"SELECT * FROM t WHERE a = 1 AND b > 'x'", nil, "TABLE public.t UNIQUE uq_a (a)"}, // Priority 1 full equality on uq_a!
+
+		// Priority 3b: ORDER BY-only bitmap index when WHERE has no narrowing predicate.
+		{"SELECT * FROM t ORDER BY d", nil, "TABLE public.t INDEX d ()"},
+		{"SELECT * FROM t WHERE g = 1 ORDER BY f DESC", nil, "TABLE public.t INDEX f ()"},
+		// Priority 3c falls back to full PK scan when ORDER BY column is unindexed.
+		{"SELECT * FROM t ORDER BY g", nil, "TABLE public.t PRIMARY KEY ()"},
 	} {
-		var params []types.Value
-		switch c.where {
-		case "d = 2 AND c = ?":
-			params = []types.Value{types.Int64Value(1)}
-		case "has_all(e, ?)":
-			params = []types.Value{types.ArrayValue([]types.Value{types.StringValue("x")})}
-		}
-		p := planOf(t, tbl, "SELECT * FROM t WHERE "+c.where, params)
-		if got := Reads(p); len(got) != 1 || got[0].String() != c.want {
-			t.Errorf("the reads of WHERE %s = %v, want %s", c.where, got, c.want)
+		p := planOf(t, tbl, c.sql, c.params)
+		if got := formatReads(Reads(p)); got != c.want {
+			t.Errorf("Reads(%q) = %q, want %q", c.sql, got, c.want)
 		}
 	}
 }
 
-// The ranges of the Array column of a multi-valued index hold the first
-// condition on its elements in the text: its form and its value. They hold
-// no other condition on the column.
-func TestTheRangesOfAnArrayTakeTheFirstConditionOnItsElements(t *testing.T) {
-	tbl := keyed(t)
-	for _, c := range []struct {
-		where string
-		form  bind.Form
-		value types.Value
-	}{
-		{"has(e, 'x')", bind.FormHas, types.StringValue("x")},
-		{"has(e, 'x') AND has(e, 'y')", bind.FormHas, types.StringValue("x")},
-		{"has_all(e, ARRAY['y']) AND has(e, 'x')", bind.FormHasAll, types.ArrayValue([]types.Value{types.StringValue("y")})},
-		{"length(e) = 1 AND has_any(ARRAY['z'], e)", bind.FormHasAny, types.ArrayValue([]types.Value{types.StringValue("z")})},
-	} {
-		p := planOf(t, tbl, "SELECT * FROM t WHERE "+c.where, nil)
-		cols := Scans(p)[0].Range.Columns
-		if len(cols) != 1 || cols[0].Elements == nil || len(cols[0].Equal)+len(cols[0].Lower)+len(cols[0].Upper) != 0 {
-			t.Fatalf("the ranges of WHERE %s = %+v, want the condition on the elements of e alone", c.where, cols)
-		}
-		e := cols[0].Elements
-		v, err := e.Value.Eval(nil, &bind.Env{Work: unlimited{}})
-		if err != nil || e.Form != c.form || !types.Equal(v, c.value) {
-			t.Errorf("the condition on the elements of WHERE %s has the form %d and the value %v, %v; want %d and %v", c.where, e.Form, v, err, c.form, c.value)
-		}
-	}
-}
-
-// A query leaves out its sort when the scan of its first table gives the
-// rows in the order of ORDER BY: a scan by the primary key in the order of
-// its columns, and a scan by another key in the order of the columns of the
-// key, and then of the primary key. A column that a condition of the ranges
-// fixes to one value orders no row, so ORDER BY can leave it out, or name
-// it anywhere. An item in the other direction of the key, or with NULL on
-// the other side of a column that allows NULL, needs the sort. A
-// multi-valued index orders its rows by no column from its Array column on.
-// A correlated subquery leaves out its sort as a query does.
-func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
-	tbl := keyed(t)
-	desc := catalog.NewTable(7)
+// Priority 3a picks the longest PK/UNIQUE prefix when Priority 1 does not match.
+func TestPriority3PrefixWithoutSingleColumnUnique(t *testing.T) {
+	tbl := catalog.NewTable(8)
 	for _, c := range []catalog.Column{
 		{Name: "a", Type: types.Of(types.Int64)},
-		{Name: "g", Type: nullable(t, types.Of(types.Int64))},
-		{Name: "h", Type: types.Of(types.Int64)},
+		{Name: "b", Type: types.Of(types.String)},
+		{Name: "c", Type: types.Of(types.Int64)},
+		{Name: "d", Type: types.Of(types.Int64)},
 	} {
-		if _, err := desc.AddColumn(c.Name, c.Type); err != nil {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := desc.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := desc.AddIndex("ix_gh", []catalog.IndexColumn{{ID: 2, Descending: true}, {ID: 3}}); err != nil {
+	if _, err := tbl.AddUnique("uq_cd", []catalog.ColumnID{3, 4}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(4); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
-		tbl    *catalog.Table
+		sql  string
+		want string
+	}{
+		{"SELECT * FROM t WHERE a = 1", "TABLE public.t PRIMARY KEY (a)"},
+		{"SELECT * FROM t WHERE a = 1 AND b > 'x'", "TABLE public.t PRIMARY KEY (a, b)"},
+		{"SELECT * FROM t WHERE c = 1", "TABLE public.t UNIQUE uq_cd (c)"},
+		{"SELECT * FROM t WHERE a = 1 AND c > 2", "TABLE public.t PRIMARY KEY (a)"},
+		// Priority 2 beats Priority 3a when indexed column d narrows WHERE.
+		{"SELECT * FROM t WHERE a = 1 AND d = 2", "TABLE public.t INDEX d (d)"},
+		// Priority 1 (full equality on uq_cd) beats Priority 2.
+		{"SELECT * FROM t WHERE c = 1 AND d = 2", "TABLE public.t UNIQUE uq_cd (c, d)"},
+	} {
+		p := planOf(t, tbl, c.sql, nil)
+		if got := formatReads(Reads(p)); got != c.want {
+			t.Errorf("Reads(%q) = %q, want %q", c.sql, got, c.want)
+		}
+	}
+}
+
+// A tenanted table read without a tenant ID scans PRIMARY KEY unnarrowed even
+// when WHERE has indexed predicates or PK equality.
+func TestEveryTenantTableScansPrimaryKeyUnnarrowed(t *testing.T) {
+	tbl := catalog.NewTable(9)
+	for _, c := range []catalog.Column{
+		{Name: "tenant_id", Type: types.Of(types.Int64)},
+		{Name: "id", Type: types.Of(types.Int64)},
+		{Name: "d", Type: types.Of(types.Int64)},
+	} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tbl.TenantColumn = 1
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(3); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"SELECT * FROM t WHERE id = 1",
+		"SELECT * FROM t WHERE d = 2 ORDER BY d",
+	} {
+		parsed, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
+		}
+		c := oneTable{t: tbl}
+		bound, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Query: true})
+		if err != nil {
+			t.Fatalf("bind %q: %v", sql, err)
+		}
+		p := Build(bound)
+		if got := formatReads(Reads(p)); got != "TABLE public.t PRIMARY KEY ()" {
+			t.Errorf("EveryTenant Reads(%q) = %q, want PRIMARY KEY ()", sql, got)
+		}
+		if s := Scans(p)[0]; s.Bitmap != nil {
+			t.Errorf("EveryTenant Scan(%q).Bitmap != nil", sql)
+		}
+	}
+}
+
+// Sibling range bounds on the same indexed column merge outside NOT to keep
+// scan and OCC spans tight, and remain separate inside NOT so NULL bounds keep
+// 3-valued FALSE AND UNKNOWN = FALSE semantics.
+func TestBitmapRangeMergingRespectsNot(t *testing.T) {
+	tbl := keyed(t)
+
+	pOutside := planOf(t, tbl, "SELECT * FROM t WHERE d >= 1 AND d <= 5", nil)
+	bmOutside := Scans(pOutside)[0].Bitmap
+	if bmOutside == nil || bmOutside.Where.Kind != BitmapRange || len(bmOutside.Where.Lower) != 1 || len(bmOutside.Where.Upper) != 1 {
+		t.Fatalf("outside NOT: got %+v, want single merged BitmapRange", bmOutside)
+	}
+
+	pInside := planOf(t, tbl, "SELECT * FROM t WHERE NOT (d BETWEEN 1 AND 5)", nil)
+	bmInside := Scans(pInside)[0].Bitmap
+	if bmInside == nil || bmInside.Where.Kind != BitmapNot || bmInside.Where.Children[0].Kind != BitmapAnd {
+		t.Fatalf("inside NOT BETWEEN: got %+v, want BitmapNot(BitmapAnd(lower, upper))", bmInside)
+	}
+}
+
+// A query leaves out its Sort node when the scan gives rows in ORDER BY order:
+// PK / UNIQUE key order, Priority 2 0x01 bitmap order covering all ORDER BY
+// columns, or Priority 3 ORDER BY bitmap index scan.
+func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
+	tbl := keyed(t)
+	for _, c := range []struct {
 		where  string
 		order  string
 		sorted bool
 	}{
-		{tbl, "TRUE", "a, b", false},
-		{tbl, "TRUE", "b", true},
-		{tbl, "a = 1", "a, b", false},
-		{tbl, "a = 1", "b", false},
-		{tbl, "a = 1", "b, a", false},
-		{tbl, "a IN (1)", "b", false},
-		{tbl, "a = 1", "b DESC", true},
-		{tbl, "a IN (1, 2)", "b", true},
-		{tbl, "a > 1", "b", true},
-		{tbl, "c = 1", "a, b", false},
-		{tbl, "c = 1", "b", true},
-		{tbl, "c > 1", "a, b", true},
-		{tbl, "c > 1", "c, a, b", false},
-		{tbl, "d IS NULL", "a, b", false},
-		{tbl, "f = 1 AND c > 2", "c, a", false},
-		{tbl, "f = 1 AND c > 2", "c DESC", true},
-		{tbl, "f = 1 AND c > 2", "a", true},
-		{tbl, "c = 1 AND d > 2", "d, a, b", false},
-		{tbl, "c = 1 AND d > 2", "d NULLS FIRST", true},
-		{tbl, "c = 1 AND d > 2", "d DESC", true},
-		{tbl, "has(e, 'x') AND c = 1", "c", false},
-		{tbl, "has(e, 'x') AND c = 1", "a, b", true},
-		{desc, "g > 1", "g DESC, h, a", false},
-		{desc, "g > 1", "g DESC NULLS LAST", true},
-		{desc, "g > 1", "g", true},
-		{desc, "g > 1", "g DESC, a", true},
+		{"TRUE", "a, b", false},
+		{"TRUE", "b", true},
+		{"a = 1", "a, b", false},
+		{"a = 1", "b", false},
+		{"a = 1", "b, a", false},
+		{"a IN (1)", "b", false},
+		{"a = 1", "b DESC", true},
+		{"a IN (1, 2)", "b", true},
+		{"a > 1", "b", true},
+		{"c = 1", "a, b", false},
+		{"c = 1", "b", true},
+		{"c > 1", "a, b", true},
+		{"c > 1", "c, a, b", false},
+		// Priority 2 with 0x01 pre-sort covering all ORDER BY columns skips Sort.
+		{"d > 2", "d", false},
+		{"d > 2", "d DESC NULLS FIRST", false},
+		{"f = 1", "d DESC, f ASC", false},
+		// Priority 2 with unindexed trailing ORDER BY column needs Sort.
+		{"f = 1", "d, g", true},
+		{"f = 1", "a, b", true},
+		// Priority 3 ORDER BY-only bitmap scan skips Sort for <col> or <col>, <pk...>.
+		{"TRUE", "d", false},
+		{"TRUE", "d DESC NULLS LAST", false},
+		{"TRUE", "d DESC, a ASC, b ASC", false},
+		{"TRUE", "d, g", true},
 	} {
 		sql := "SELECT * FROM t WHERE " + c.where + " ORDER BY " + c.order
-		if got := sorts(planOf(t, c.tbl, sql, nil)); got != c.sorted {
+		if got := sorts(planOf(t, tbl, sql, nil)); got != c.sorted {
 			t.Errorf("the plan of %s sorts: %t, want %t", sql, got, c.sorted)
 		}
 	}
@@ -237,8 +312,7 @@ func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 	}
 }
 
-// sorts reports whether a node of the plan p or of its subqueries is a
-// Sort.
+// sorts reports whether a node of the plan p or of its subqueries is a Sort.
 func sorts(p Plan) bool {
 	found := false
 	var walk func(n Node)
@@ -259,21 +333,23 @@ func sorts(p Plan) bool {
 
 func TestPaginatedKeyOrderDetection(t *testing.T) {
 	tbl := keyed(t)
-	idxOnly := catalog.NewTable(8)
+	singlePK := catalog.NewTable(8)
 	for _, c := range []catalog.Column{
-		{Name: "a", Type: types.Of(types.Int64)},
-		{Name: "b", Type: types.Of(types.String)},
-		{Name: "c", Type: types.Of(types.Int64)},
+		{Name: "id", Type: types.Of(types.Int64)},
 		{Name: "d", Type: nullable(t, types.Of(types.Int64))},
+		{Name: "f", Type: types.Of(types.Int64)},
 	} {
-		if _, err := idxOnly.AddColumn(c.Name, c.Type); err != nil {
+		if _, err := singlePK.AddColumn(c.Name, c.Type); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := idxOnly.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+	if err := singlePK.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := idxOnly.AddIndex("ix_cd", []catalog.IndexColumn{{ID: 3, Descending: true}, {ID: 4}}); err != nil {
+	if _, err := singlePK.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := singlePK.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
 
@@ -308,18 +384,24 @@ func TestPaginatedKeyOrderDetection(t *testing.T) {
 		// Unique key uq_c(c) with PK (a, b) auto-completed.
 		{tbl, "SELECT a FROM t WHERE c > 1 ORDER BY c", ForwardKeyOrder},
 		{tbl, "SELECT a FROM t WHERE c > 1 ORDER BY c DESC", ReverseKeyOrder},
-		// Unique key uq_a(a) where PK (a, b) shares column a (non-duplicate completion).
+		// Primary key prefix a > 1 with PK (a, b).
 		{tbl, "SELECT a FROM t WHERE a > 1 ORDER BY a", ForwardKeyOrder},
 		{tbl, "SELECT a FROM t WHERE a > 1 ORDER BY a DESC", ReverseKeyOrder},
-		// Index ix_cd(c DESC, d ASC) with PK (a, b) ASC.
-		{idxOnly, "SELECT a FROM t WHERE c > 1 ORDER BY c DESC, d ASC", ForwardKeyOrder},
-		{idxOnly, "SELECT a FROM t WHERE c > 1 ORDER BY c ASC, d DESC", ReverseKeyOrder},
-		{idxOnly, "SELECT a FROM t WHERE c > 1 ORDER BY c DESC, d DESC", NoKeyOrder},
-		{tbl, "SELECT a FROM t WHERE c = 1 AND d > 2 ORDER BY d", ForwardKeyOrder},
-		{tbl, "SELECT a FROM t WHERE c = 1 AND d > 2 ORDER BY d DESC", ReverseKeyOrder},
-		{tbl, "SELECT a FROM t WHERE c = 1 AND d > 2 ORDER BY d NULLS FIRST", NoKeyOrder},
-		// Multi-valued Array index ix_e(e, c) always remains NoKeyOrder.
-		{tbl, "SELECT a FROM t WHERE has(e, 'x') AND c = 1 ORDER BY c", NoKeyOrder},
+		// Bitmap index key-order pagination: ORDER BY <indexed col>, <pk...>.
+		{tbl, "SELECT a FROM t WHERE d > 2 ORDER BY d", ForwardKeyOrder},
+		{tbl, "SELECT a FROM t WHERE d > 2 ORDER BY d DESC", ForwardKeyOrder},
+		{tbl, "SELECT a FROM t WHERE d > 2 ORDER BY d NULLS FIRST", ForwardKeyOrder},
+		{tbl, "SELECT a FROM t WHERE f = 1 ORDER BY d DESC", ForwardKeyOrder},
+		{tbl, "SELECT a FROM t ORDER BY d DESC", ForwardKeyOrder},
+		// Mixed PK directions after indexed col cannot use key-order pagination.
+		{tbl, "SELECT a FROM t WHERE d > 2 ORDER BY d ASC, a ASC, b DESC", NoKeyOrder},
+		// Bitmap WHERE + single-column PK ORDER BY uses key-order ScanPage.
+		{singlePK, "SELECT id FROM t WHERE d > 2 ORDER BY id", ForwardKeyOrder},
+		{singlePK, "SELECT id FROM t WHERE d > 2 ORDER BY id DESC", ReverseKeyOrder},
+		// Unindexed ORDER BY column with bitmap WHERE uses heap pagination.
+		{tbl, "SELECT a FROM t WHERE d > 2 ORDER BY g", NoKeyOrder},
+		// Array index ORDER BY uses heap pagination.
+		{tbl, "SELECT a FROM t WHERE has(e, 'x') ORDER BY g", NoKeyOrder},
 	} {
 		pp := pagePlanOf(c.tbl, c.sql)
 		if pp.KeyOrder != c.want {

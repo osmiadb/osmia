@@ -303,15 +303,15 @@ func TestSameDefinitionComparesTheTenantColumn(t *testing.T) {
 		}
 		return t
 	}
-	if err := sameDefinition(withTenant, nil, table(true)); err != nil {
+	if err := sameDefinition(withTenant, table(true)); err != nil {
 		t.Errorf("sameDefinition of a table with the tenant column of its statement: %v", err)
 	}
-	if err := sameDefinition(without, nil, table(false)); err != nil {
+	if err := sameDefinition(without, table(false)); err != nil {
 		t.Errorf("sameDefinition of a table without a tenant column: %v", err)
 	}
 	noTenant := table(true)
 	noTenant.TenantColumn = 0
-	if err := sameDefinition(withTenant, nil, noTenant); err == nil || !strings.Contains(err.Error(), `the tenant column is "" in the descriptor, and "g" in the statement`) {
+	if err := sameDefinition(withTenant, noTenant); err == nil || !strings.Contains(err.Error(), `the tenant column is "" in the descriptor, and "g" in the statement`) {
 		t.Errorf("sameDefinition of a table without the tenant column of its statement returned %v", err)
 	}
 }

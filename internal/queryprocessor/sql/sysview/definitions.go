@@ -1,7 +1,9 @@
 package sysview
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
@@ -172,30 +174,31 @@ func expression(x *catalog.Expression) types.Value {
 	return types.StringValue(x.SQL)
 }
 
-// readIndexes reads system.indexes: each secondary index of each table,
-// with its columns in the order of the index, each with DESC after its
-// name when the index has it in descending order.
+// readIndexes reads system.indexes: each declared single-column secondary
+// index of each table (excluding automatic REF indexes), ordered by
+// (schema_name, table_name, column_name).
 func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value]) error) error {
 	return eachTable(c, func(schema, name string, t *catalog.Table) error {
+		type entry struct {
+			col string
+			ix  catalog.Index
+		}
+		entries := make([]entry, 0, len(t.Indexes))
 		for _, ix := range t.Indexes {
-			cols := make([]types.Value, len(ix.Columns))
-			for i, ic := range ix.Columns {
-				col, err := columnName(t, ic.ID)
-				if err != nil {
-					return err
-				}
-				if ic.Descending {
-					col += " DESC"
-				}
-				cols[i] = types.StringValue(col)
+			col, err := columnName(t, ix.Column)
+			if err != nil {
+				return err
 			}
+			entries = append(entries, entry{col: col, ix: ix})
+		}
+		slices.SortFunc(entries, func(a, b entry) int { return cmp.Compare(a.col, b.col) })
+		for _, e := range entries {
 			err := yield(systemviews.IndexesRow[types.Value]{
 				SchemaName:         types.StringValue(schema),
 				TableName:          types.StringValue(name),
-				IndexName:          types.StringValue(ix.Name),
-				Columns:            types.ArrayValue(cols),
-				MultiValued:        types.BoolValue(ix.MultiValued(t)),
-				KeyEncodingVersion: types.Uint64Value(uint64(ix.KeyVersion)),
+				ColumnName:         types.StringValue(e.col),
+				MultiValued:        types.BoolValue(e.ix.MultiValued(t)),
+				KeyEncodingVersion: types.Uint64Value(uint64(e.ix.KeyVersion)),
 			})
 			if err != nil {
 				return err

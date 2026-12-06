@@ -778,7 +778,7 @@ func TestCheckTransactionsMultiCommitUnknownPurgeUnknownReplay(t *testing.T) {
 		ttlSeconds: longTTLSeconds,
 	}
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[3]}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "INSERT INTO " + apTable + " (n, w) VALUES (?, ?), (?, ?)", Params: []Value{Int64Value(100), StringValue("s1"), Int64Value(100), StringValue("s2")}}, markerStepIn("a", 2)}},
 		apKeyOp,
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}, markerStepIn("a", 4)}, key: "key-p4"},
@@ -850,7 +850,7 @@ func TestCheckTransactionsMultiCommitIgnoresUnknownEndForOrdering(t *testing.T) 
 		ttlSeconds: longTTLSeconds,
 	}
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[3]}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "INSERT INTO " + apTable + " (n, w) VALUES (?, ?), (?, ?)", Params: []Value{Int64Value(100), StringValue("s1"), Int64Value(100), StringValue("s2")}}, markerStepIn("a", 2)}},
 		apKeyOp,
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{markerStepIn("a", 4)}, key: "key-side"},

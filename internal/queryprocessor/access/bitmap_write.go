@@ -2,7 +2,6 @@ package access
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -58,21 +57,14 @@ func bitmapIndexSpecs(def *catalog.Table) ([]bitmapIndexSpec, error) {
 	}
 	specs := make([]bitmapIndexSpec, 0, n)
 	for _, ix := range def.Indexes {
-		if len(ix.Columns) != 1 {
-			return nil, fmt.Errorf("bitmap index %q of the table %d has %d columns, want 1", ix.Name, def.ID, len(ix.Columns))
-		}
-		pos, found := def.ColumnIndex(ix.Columns[0].ID)
+		pos, found := def.ColumnIndex(ix.Column)
 		if !found {
-			return nil, fmt.Errorf("bitmap index %q of the table %d references missing column ID %d", ix.Name, def.ID, ix.Columns[0].ID)
+			return nil, fmt.Errorf("bitmap index %d of the table %d references missing column ID %d", ix.ID, def.ID, ix.Column)
 		}
 		col := def.Columns[pos]
-		name := ix.Name
-		if name == "" {
-			name = col.Name
-		}
 		specs = append(specs, bitmapIndexSpec{
 			id:      uint64(ix.ID),
-			what:    "the index " + name,
+			what:    "the index " + col.Name,
 			colPos:  pos,
 			colType: col.Type,
 			isArray: col.Type.Kind() == types.Array,
@@ -224,6 +216,72 @@ func checkBitmapKeySize(t Table, what string, key []byte, which string) error {
 	return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s of the table %s has an entry of %d bytes for %s, more than the limit of %d bytes of a key", what, t.Name, len(key), which, keyMaxBytes))
 }
 
+// BitmapReverseKV is one 0x01 reverse bitmap entry (row_id -> encoded value).
+type BitmapReverseKV struct {
+	Key   []byte
+	Value []byte
+}
+
+// BitmapRowEntries holds the single-column bitmap index contributions of one
+// row with its assigned rowID: its row_id_map key and primary-key payload, its
+// forward (0x00) chunk keys, and its reverse (0x01) key-value pairs.
+type BitmapRowEntries struct {
+	RowIDMapKey []byte
+	PKBytes     []byte
+	ForwardKeys [][]byte
+	Reverse     []BitmapReverseKV
+}
+
+// BitmapRowEntries returns the single-column bitmap index contributions of the
+// row with values and assigned rowID. When the table has no bitmap indexes, it
+// returns a zero BitmapRowEntries.
+func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEntries, error) {
+	if !HasBitmapIndexes(t.Def) {
+		return BitmapRowEntries{}, nil
+	}
+	specs, err := bitmapIndexSpecs(t.Def)
+	if err != nil {
+		return BitmapRowEntries{}, err
+	}
+	rowKey, _, err := t.EncodeRow(values)
+	if err != nil {
+		return BitmapRowEntries{}, err
+	}
+	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(rowKey, t.Def.HasTenant())
+	if err != nil {
+		return BitmapRowEntries{}, err
+	}
+	tableID := uint64(t.Def.ID)
+	mapKey, err := keyspace.RowIdMapKey(tableID, kt, rowID)
+	if err != nil {
+		return BitmapRowEntries{}, err
+	}
+	out := BitmapRowEntries{
+		RowIDMapKey: mapKey,
+		PKBytes:     pkBytes,
+	}
+	chunkID := keyspace.BitmapChunkID(rowID)
+	for _, spec := range specs {
+		enc, err := spec.encode(values)
+		if err != nil {
+			return BitmapRowEntries{}, err
+		}
+		for _, fwdVal := range enc.fwdVals {
+			fk, err := keyspace.BitmapForwardKeyEncoded(tableID, spec.id, kt, fwdVal, chunkID)
+			if err != nil {
+				return BitmapRowEntries{}, err
+			}
+			out.ForwardKeys = append(out.ForwardKeys, fk)
+		}
+		rk, err := keyspace.BitmapReverseKey(tableID, spec.id, kt, rowID)
+		if err != nil {
+			return BitmapRowEntries{}, err
+		}
+		out.Reverse = append(out.Reverse, BitmapReverseKV{Key: rk, Value: enc.revVal})
+	}
+	return out, nil
+}
+
 func rowKeyTenantAndPK(def *catalog.Table, row *Row) (keyspace.Tenant, []byte, error) {
 	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(row.key, def.HasTenant())
 	if err != nil {
@@ -237,95 +295,20 @@ func rowKeyTenantAndPK(def *catalog.Table, row *Row) (keyspace.Tenant, []byte, e
 // table_row (plus unique_entry when present) with zero row ID overhead when
 // HasBitmapIndexes(t.Def) is false.
 func ApplyBitmap(tx BitmapTxn, acct *account.Statement, t *Table, of string, changes ...Change) error {
-	var c Checks
-	if err := c.ApplyBitmap(tx, acct, t, of, changes...); err != nil {
-		return err
-	}
-	return c.FinishBitmap(tx, acct)
+	return Apply(tx, acct, t, of, changes...)
 }
 
 // ApplyBitmap writes changes to t as ApplyBitmap does, deferring REF link
 // checks until FinishBitmap.
 func (c *Checks) ApplyBitmap(tx BitmapTxn, acct *account.Statement, t *Table, of string, changes ...Change) error {
-	uniqueSets, err := uniqueEntrySets(t.Def)
-	if err != nil {
-		return err
-	}
-	if !HasBitmapIndexes(t.Def) {
-		if err := apply(tx, acct, t, of, uniqueSets, changes); err != nil {
-			return err
-		}
-	} else {
-		specs, err := bitmapIndexSpecs(t.Def)
-		if err != nil {
-			return err
-		}
-		if err := applyBitmap(tx, acct, t, of, specs, uniqueSets, changes); err != nil {
-			return err
-		}
-	}
-	if t.Links == nil {
-		return nil
-	}
-	for _, ch := range changes {
-		if err := c.add(acct, *t, ch); err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.Apply(tx, acct, t, of, changes...)
 }
 
 // FinishBitmap runs deferred REF link checks using single-column bitmap 0x00
 // scans for incoming RefKeys and table_row prefix scans when the primary key
 // leads with the REF column.
 func (c *Checks) FinishBitmap(tx BitmapTxn, acct *account.Statement) error {
-	for _, ch := range c.targets {
-		_, found, err := tx.Get(ch.target, ch.key)
-		if err != nil {
-			return err
-		}
-		if err := acct.Pass(len(ch.key)); err != nil {
-			return err
-		}
-		if !found {
-			return referenceViolation(ch)
-		}
-	}
-	for _, r := range c.removed {
-		_, found, err := tx.Get(keyOf(r.t, Key{Kind: PrimaryKey}), r.key)
-		if err != nil {
-			return err
-		}
-		if err := acct.Pass(len(r.key)); err != nil {
-			return err
-		}
-		if found {
-			continue
-		}
-		for i := range r.t.Links.Incoming {
-			if err := checkNoBitmapLink(tx, acct, r, &r.t.Links.Incoming[i]); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func checkNoBitmapLink(tx BitmapTxn, acct *account.Statement, r removedKey, in *Incoming) error {
-	span, err := bitmapLinkSpan(*in, r.id, r.value)
-	if err != nil {
-		return err
-	}
-	err = tx.Scan(in, span.Start, span.End, func(key, _ []byte) error {
-		if err := acct.Pass(len(key)); err != nil {
-			return err
-		}
-		return errLinked
-	})
-	if errors.Is(err, errLinked) {
-		return linkedRow(r.t.Name, *in)
-	}
-	return err
+	return c.Finish(tx, acct)
 }
 
 func bitmapLinkSpan(in Incoming, id tenant.ID, v types.Value) (keyspace.Span, error) {

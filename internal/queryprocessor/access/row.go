@@ -533,6 +533,16 @@ func (tbl Table) EncodeRow(row []types.Value) (key, value []byte, err error) {
 	return encodeRow(t, id, row)
 }
 
+// EncodeRowWithID encodes a row as EncodeRow does and prepends the internal
+// [0x00, uvarint(rowID)] prefix when rowID > 0.
+func (tbl Table) EncodeRowWithID(row []types.Value, rowID uint64) (key, value []byte, err error) {
+	key, value, err = tbl.EncodeRow(row)
+	if err != nil || rowID == 0 {
+		return key, value, err
+	}
+	return key, prependRowID(value, rowID), nil
+}
+
 // encodeRow returns the key and the value of the row row of t, whose tenant
 // ID is id, from rowTenant.
 func encodeRow(t *catalog.Table, id tenant.ID, row []types.Value) (key, value []byte, err error) {

@@ -21,6 +21,8 @@ func (p *parser) createTable() *CreateTable {
 			c.Constraints = append(c.Constraints, p.constraint(t.pos, name))
 		case isKeyword(t, "PRIMARY") || isKeyword(t, "UNIQUE") || isKeyword(t, "CHECK"):
 			c.Constraints = append(c.Constraints, p.constraint(t.pos, nil))
+		case isWord(t, "INDEX") && p.peekAt(1).kind == tLParen:
+			c.Indexes = append(c.Indexes, p.indexDef())
 		default:
 			c.Columns = append(c.Columns, p.columnDef())
 		}
@@ -88,6 +90,15 @@ func (p *parser) columnDef() *ColumnDef {
 	return c
 }
 
+// indexDef parses INDEX (<column>).
+func (p *parser) indexDef() *IndexDef {
+	at := p.advance().pos
+	p.expect(tLParen)
+	col := p.ident("the name of a column")
+	p.expect(tRParen)
+	return &IndexDef{At: at, Column: col}
+}
+
 // dropTable parses DROP TABLE [IF EXISTS] <table> [CASCADE].
 func (p *parser) dropTable() *DropTable {
 	d := &DropTable{At: p.advance().pos}
@@ -100,37 +111,4 @@ func (p *parser) dropTable() *DropTable {
 	d.Name = p.objectName("the name of a table")
 	d.Cascade = p.acceptKeyword("CASCADE")
 	return d
-}
-
-// createIndex parses CREATE INDEX [IF NOT EXISTS] <index> ON <table>
-// (<column> [ASC | DESC], ...) [IN BACKGROUND].
-func (p *parser) createIndex() *CreateIndex {
-	c := &CreateIndex{At: p.advance().pos}
-	p.advance()
-	if isWord(p.peek(), "IF") && p.isKeywordAt(1, "NOT") {
-		p.advance()
-		p.advance()
-		p.expectKeyword("EXISTS")
-		c.IfNotExists = true
-	}
-	c.Name = p.ident("the name of an index")
-	p.expectKeyword("ON")
-	c.Table = p.objectName("the name of a table")
-	p.expect(tLParen)
-	for {
-		col := &IndexColumn{Name: p.ident("the name of a column")}
-		if p.acceptKeyword("DESC") {
-			col.Desc = true
-		} else {
-			p.acceptKeyword("ASC")
-		}
-		c.Columns = append(c.Columns, col)
-		if p.peek().kind != tComma {
-			break
-		}
-		p.advance()
-	}
-	p.expect(tRParen)
-	c.InBackground = p.inBackground()
-	return c
 }

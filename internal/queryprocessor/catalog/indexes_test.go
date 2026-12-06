@@ -17,7 +17,7 @@ import (
 //	tags Array(STRING) (3), score Nullable(INT64) (4),
 //	slug STRING (5) AS (lower(title)) STORED,
 //	PRIMARY KEY (id) (1), UNIQUE (slug) (2), CHECK (score >= 0) (3),
-//	INDEX by_tag (tags, score DESC) (1), INDEX by_score (score) (2)
+//	INDEX (tags) (1), INDEX (score) (2)
 func articles(t testing.TB, id ObjectID) *Table {
 	t.Helper()
 	tags, err := types.ArrayOf(stringType)
@@ -32,11 +32,8 @@ func articles(t testing.TB, id ObjectID) *Table {
 	tbl.Columns[4].Name, tbl.Columns[4].Generated = "slug", &Expression{SQL: "lower(title)"}
 	mustAdd(t, func() error { _, err := tbl.AddUnique("_slug_key", []ColumnID{5}); return err })
 	mustAdd(t, func() error { _, err := tbl.AddCheck("score_not_negative", Expression{SQL: "score >= 0"}); return err })
-	mustAdd(t, func() error {
-		_, err := tbl.AddIndex("by_tag", []IndexColumn{{ID: 3}, {ID: 4, Descending: true}})
-		return err
-	})
-	mustAdd(t, func() error { _, err := tbl.AddIndex("by_score", []IndexColumn{{ID: 4}}); return err })
+	mustAdd(t, func() error { _, err := tbl.AddIndex(3); return err })
+	mustAdd(t, func() error { _, err := tbl.AddIndex(4); return err })
 	return tbl
 }
 
@@ -75,16 +72,11 @@ var invalidParts = []struct {
 	{"an index with the ID 0", func(t *Table) { t.Indexes[0].ID = 0 }},
 	{"an index above the highest index ID", func(t *Table) { t.MaxIndexID = 1 }},
 	{"two indexes with one ID", func(t *Table) { t.Indexes[1].ID = t.Indexes[0].ID }},
-	{"two indexes with one name", func(t *Table) { t.Indexes[1].Name = t.Indexes[0].Name }},
-	{"an index with no name", func(t *Table) { t.Indexes[1].Name = "" }},
-	{"an index with no column", func(t *Table) { t.Indexes[1].Columns = nil }},
+	{"two indexes on one column", func(t *Table) { t.Indexes[1].Column = t.Indexes[0].Column }},
+	{"an index with no column", func(t *Table) { t.Indexes[1].Column = 0 }},
 	{"an index with a key version that this build does not know", func(t *Table) { t.Indexes[1].KeyVersion = 2 }},
-	{"an index with a column that the table does not have", func(t *Table) { t.Indexes[1].Columns = []IndexColumn{{ID: 9}} }},
-	{"an index with a column twice", func(t *Table) { t.Indexes[1].Columns = []IndexColumn{{ID: 4}, {ID: 4, Descending: true}} }},
-	{"an index with two Array columns", func(t *Table) {
-		t.Columns[1].Type, t.Columns[1].Default = t.Columns[2].Type, nil
-		t.Indexes[1].Columns = []IndexColumn{{ID: 2}, {ID: 3}}
-	}},
+	{"an index with a column that the table does not have", func(t *Table) { t.Indexes[1].Column = 9 }},
+	{"an index on the sole column of a single-column primary key", func(t *Table) { t.Indexes[1].Column = 1 }},
 	{"an index of a JSON column", func(t *Table) {
 		t.Columns[3].Type = types.Of(types.JSON)
 		t.Checks = nil
@@ -126,12 +118,15 @@ func TestTheCatalogRefusesIndexesAndConstraintsThatBreakTheRules(t *testing.T) {
 		}
 	}
 	// A column that allows NULL is a column of an index and of a unique
-	// constraint, and an index can hold its columns in descending order.
+	// constraint, and columns of a composite primary key can be indexed.
 	tbl := articles(t, 9)
 	tbl.Uniques[0].Columns = []ColumnID{4, 2}
-	tbl.Indexes[1].Columns = []IndexColumn{{ID: 4, Descending: true}, {ID: 1, Descending: true}}
+	tbl.PrimaryKey.Columns = []ColumnID{1, 2}
+	if _, err := tbl.AddIndex(2); err != nil {
+		t.Fatalf("AddIndex on 2nd PK column: %v", err)
+	}
 	if _, err := EncodeDescriptor(tbl); err != nil {
-		t.Errorf("EncodeDescriptor of nullable and descending columns: %v", err)
+		t.Errorf("EncodeDescriptor of nullable and composite-PK indexed columns: %v", err)
 	}
 }
 
@@ -142,7 +137,7 @@ func TestTheCatalogRefusesIndexesAndConstraintsThatBreakTheRules(t *testing.T) {
 func TestATableGivesIDsToItsIndexesAndConstraints(t *testing.T) {
 	tbl := accounts(t, 5)
 	tbl.MaxIndexID = 4
-	if id, err := tbl.AddIndex("a", []IndexColumn{{ID: 2}}); err != nil || id != 5 || tbl.MaxIndexID != 5 {
+	if id, err := tbl.AddIndex(2); err != nil || id != 5 || tbl.MaxIndexID != 5 {
 		t.Errorf("AddIndex = %d, %v, and the highest index ID is %d, want 5", id, err, tbl.MaxIndexID)
 	}
 	if id, err := tbl.AddUnique("b", []ColumnID{2}); err != nil || id != 2 {
@@ -151,11 +146,11 @@ func TestATableGivesIDsToItsIndexesAndConstraints(t *testing.T) {
 	if id, err := tbl.AddCheck("c", Expression{SQL: "balance >= 0"}); err != nil || id != 3 || tbl.MaxConstraintID != 3 {
 		t.Errorf("AddCheck = %d, %v, and the highest constraint ID is %d, want 3", id, err, tbl.MaxConstraintID)
 	}
-	if ix, found := tbl.IndexByName("a"); !found || ix.ID != 5 || ix.KeyVersion != NewEntryKeyVersion {
-		t.Errorf("IndexByName(a) = %+v, %v", ix, found)
+	if ix, found := tbl.IndexOf(2); !found || ix.ID != 5 || ix.Column != 2 || ix.KeyVersion != NewEntryKeyVersion {
+		t.Errorf("IndexOf(2) = %+v, %v", ix, found)
 	}
-	if _, found := tbl.IndexByName("b"); found {
-		t.Error("IndexByName finds the name of a constraint")
+	if _, found := tbl.IndexOf(3); found {
+		t.Error("IndexOf finds a column with no index")
 	}
 	for _, name := range []string{"accounts_pk", "b", "c"} {
 		if !tbl.HasConstraint(name) {
@@ -163,12 +158,12 @@ func TestATableGivesIDsToItsIndexesAndConstraints(t *testing.T) {
 		}
 	}
 	if tbl.HasConstraint("a") {
-		t.Error("HasConstraint finds the name of an index")
+		t.Error("HasConstraint finds an unknown name")
 	}
 
 	full := accounts(t, 5)
 	full.MaxIndexID, full.MaxConstraintID = math.MaxUint32, math.MaxUint32
-	if _, err := full.AddIndex("a", []IndexColumn{{ID: 2}}); err == nil || len(full.Indexes) != 0 {
+	if _, err := full.AddIndex(2); err == nil || len(full.Indexes) != 0 {
 		t.Errorf("AddIndex after the highest index ID = %v, and the table has %d indexes", err, len(full.Indexes))
 	}
 	if _, err := full.AddUnique("b", []ColumnID{2}); err == nil || len(full.Uniques) != 0 {
@@ -220,7 +215,7 @@ func TestACloneOfATableChangesAlone(t *testing.T) {
 	tbl.Columns = append(make([]Column, 0, 8), tbl.Columns...)
 	before := articles(t, 9)
 	c := tbl.Clone()
-	mustAdd(t, func() error { _, err := c.AddIndex("more", []IndexColumn{{ID: 2}}); return err })
+	mustAdd(t, func() error { _, err := c.AddIndex(2); return err })
 	mustAdd(t, func() error { _, err := c.AddUnique("more_key", []ColumnID{2}); return err })
 	mustAdd(t, func() error { _, err := c.AddCheck("more_check", Expression{SQL: "TRUE"}); return err })
 	mustAdd(t, func() error { _, err := c.AddColumn("more", typestest.Nullable(stringType)); return err })

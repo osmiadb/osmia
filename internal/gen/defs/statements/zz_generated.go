@@ -110,7 +110,7 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 
 // All returns every kind, in the order of the list.
 func All() []Kind {
-	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, Emit, Cancel, Ack, Nak, Term, RedriveConsumer, DeleteFromDeadLetters, SeekConsumer, TruncateStream, PurgeTenant, CreateSchema, DropSchema, CreateTable, CreateAppendOnlyTable, AlterTable, DropTable, CreateIndex, AlterIndex, DropIndex, CreateStream, AlterStream, DropStream, CreateConsumer, AlterConsumer, DropConsumer, CreateRole, DropRole, Grant, Revoke, CreateToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, KillQuery, AlterCluster, Begin, Commit, Rollback}
+	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, Emit, Cancel, Ack, Nak, Term, RedriveConsumer, DeleteFromDeadLetters, SeekConsumer, TruncateStream, PurgeTenant, CreateSchema, DropSchema, CreateTable, CreateAppendOnlyTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateConsumer, AlterConsumer, DropConsumer, CreateRole, DropRole, Grant, Revoke, CreateToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, KillQuery, AlterCluster, Begin, Commit, Rollback}
 }
 
 // The kinds of the list, in the order of the list.
@@ -137,34 +137,31 @@ var (
 	CreateAppendOnlyTable = Kind{20} // CREATE APPEND ONLY TABLE
 	AlterTable            = Kind{21} // ALTER TABLE
 	DropTable             = Kind{22} // DROP TABLE
-	CreateIndex           = Kind{23} // CREATE INDEX
-	AlterIndex            = Kind{24} // ALTER INDEX
-	DropIndex             = Kind{25} // DROP INDEX
-	CreateStream          = Kind{26} // CREATE STREAM
-	AlterStream           = Kind{27} // ALTER STREAM
-	DropStream            = Kind{28} // DROP STREAM
-	CreateConsumer        = Kind{29} // CREATE CONSUMER
-	AlterConsumer         = Kind{30} // ALTER CONSUMER
-	DropConsumer          = Kind{31} // DROP CONSUMER
-	CreateRole            = Kind{32} // CREATE ROLE
-	DropRole              = Kind{33} // DROP ROLE
-	Grant                 = Kind{34} // GRANT
-	Revoke                = Kind{35} // REVOKE
-	CreateToken           = Kind{36} // CREATE TOKEN
-	DropToken             = Kind{37} // DROP TOKEN
-	CreateTokenIssuer     = Kind{38} // CREATE TOKEN ISSUER
-	AlterTokenIssuer      = Kind{39} // ALTER TOKEN ISSUER
-	DropTokenIssuer       = Kind{40} // DROP TOKEN ISSUER
-	PauseJob              = Kind{41} // PAUSE JOB
-	ResumeJob             = Kind{42} // RESUME JOB
-	KillJob               = Kind{43} // KILL JOB
-	PauseConsumer         = Kind{44} // PAUSE CONSUMER
-	ResumeConsumer        = Kind{45} // RESUME CONSUMER
-	KillQuery             = Kind{46} // KILL QUERY
-	AlterCluster          = Kind{47} // ALTER CLUSTER
-	Begin                 = Kind{48} // BEGIN
-	Commit                = Kind{49} // COMMIT
-	Rollback              = Kind{50} // ROLLBACK
+	CreateStream          = Kind{23} // CREATE STREAM
+	AlterStream           = Kind{24} // ALTER STREAM
+	DropStream            = Kind{25} // DROP STREAM
+	CreateConsumer        = Kind{26} // CREATE CONSUMER
+	AlterConsumer         = Kind{27} // ALTER CONSUMER
+	DropConsumer          = Kind{28} // DROP CONSUMER
+	CreateRole            = Kind{29} // CREATE ROLE
+	DropRole              = Kind{30} // DROP ROLE
+	Grant                 = Kind{31} // GRANT
+	Revoke                = Kind{32} // REVOKE
+	CreateToken           = Kind{33} // CREATE TOKEN
+	DropToken             = Kind{34} // DROP TOKEN
+	CreateTokenIssuer     = Kind{35} // CREATE TOKEN ISSUER
+	AlterTokenIssuer      = Kind{36} // ALTER TOKEN ISSUER
+	DropTokenIssuer       = Kind{37} // DROP TOKEN ISSUER
+	PauseJob              = Kind{38} // PAUSE JOB
+	ResumeJob             = Kind{39} // RESUME JOB
+	KillJob               = Kind{40} // KILL JOB
+	PauseConsumer         = Kind{41} // PAUSE CONSUMER
+	ResumeConsumer        = Kind{42} // RESUME CONSUMER
+	KillQuery             = Kind{43} // KILL QUERY
+	AlterCluster          = Kind{44} // ALTER CLUSTER
+	Begin                 = Kind{45} // BEGIN
+	Commit                = Kind{46} // COMMIT
+	Rollback              = Kind{47} // ROLLBACK
 )
 
 // Handlers is the code that handles the statements. It has one method for
@@ -214,12 +211,6 @@ type Handlers[H any] interface {
 	AlterTable(k Kind) H
 	// DropTable returns what handles DROP TABLE.
 	DropTable(k Kind) H
-	// CreateIndex returns what handles CREATE INDEX.
-	CreateIndex(k Kind) H
-	// AlterIndex returns what handles ALTER INDEX.
-	AlterIndex(k Kind) H
-	// DropIndex returns what handles DROP INDEX.
-	DropIndex(k Kind) H
 	// CreateStream returns what handles CREATE STREAM.
 	CreateStream(k Kind) H
 	// AlterStream returns what handles ALTER STREAM.
@@ -297,34 +288,31 @@ func NewTable[H any](impl Handlers[H]) Table[H] {
 	t.h[20] = impl.CreateAppendOnlyTable(CreateAppendOnlyTable)
 	t.h[21] = impl.AlterTable(AlterTable)
 	t.h[22] = impl.DropTable(DropTable)
-	t.h[23] = impl.CreateIndex(CreateIndex)
-	t.h[24] = impl.AlterIndex(AlterIndex)
-	t.h[25] = impl.DropIndex(DropIndex)
-	t.h[26] = impl.CreateStream(CreateStream)
-	t.h[27] = impl.AlterStream(AlterStream)
-	t.h[28] = impl.DropStream(DropStream)
-	t.h[29] = impl.CreateConsumer(CreateConsumer)
-	t.h[30] = impl.AlterConsumer(AlterConsumer)
-	t.h[31] = impl.DropConsumer(DropConsumer)
-	t.h[32] = impl.CreateRole(CreateRole)
-	t.h[33] = impl.DropRole(DropRole)
-	t.h[34] = impl.Grant(Grant)
-	t.h[35] = impl.Revoke(Revoke)
-	t.h[36] = impl.CreateToken(CreateToken)
-	t.h[37] = impl.DropToken(DropToken)
-	t.h[38] = impl.CreateTokenIssuer(CreateTokenIssuer)
-	t.h[39] = impl.AlterTokenIssuer(AlterTokenIssuer)
-	t.h[40] = impl.DropTokenIssuer(DropTokenIssuer)
-	t.h[41] = impl.PauseJob(PauseJob)
-	t.h[42] = impl.ResumeJob(ResumeJob)
-	t.h[43] = impl.KillJob(KillJob)
-	t.h[44] = impl.PauseConsumer(PauseConsumer)
-	t.h[45] = impl.ResumeConsumer(ResumeConsumer)
-	t.h[46] = impl.KillQuery(KillQuery)
-	t.h[47] = impl.AlterCluster(AlterCluster)
-	t.h[48] = impl.Begin(Begin)
-	t.h[49] = impl.Commit(Commit)
-	t.h[50] = impl.Rollback(Rollback)
+	t.h[23] = impl.CreateStream(CreateStream)
+	t.h[24] = impl.AlterStream(AlterStream)
+	t.h[25] = impl.DropStream(DropStream)
+	t.h[26] = impl.CreateConsumer(CreateConsumer)
+	t.h[27] = impl.AlterConsumer(AlterConsumer)
+	t.h[28] = impl.DropConsumer(DropConsumer)
+	t.h[29] = impl.CreateRole(CreateRole)
+	t.h[30] = impl.DropRole(DropRole)
+	t.h[31] = impl.Grant(Grant)
+	t.h[32] = impl.Revoke(Revoke)
+	t.h[33] = impl.CreateToken(CreateToken)
+	t.h[34] = impl.DropToken(DropToken)
+	t.h[35] = impl.CreateTokenIssuer(CreateTokenIssuer)
+	t.h[36] = impl.AlterTokenIssuer(AlterTokenIssuer)
+	t.h[37] = impl.DropTokenIssuer(DropTokenIssuer)
+	t.h[38] = impl.PauseJob(PauseJob)
+	t.h[39] = impl.ResumeJob(ResumeJob)
+	t.h[40] = impl.KillJob(KillJob)
+	t.h[41] = impl.PauseConsumer(PauseConsumer)
+	t.h[42] = impl.ResumeConsumer(ResumeConsumer)
+	t.h[43] = impl.KillQuery(KillQuery)
+	t.h[44] = impl.AlterCluster(AlterCluster)
+	t.h[45] = impl.Begin(Begin)
+	t.h[46] = impl.Commit(Commit)
+	t.h[47] = impl.Rollback(Rollback)
 	return t
 }
 
@@ -373,9 +361,6 @@ var kindTable = [...]kindEntry{
 	{name: "CREATE APPEND ONLY TABLE", class: Class{4}, hasCount: false},
 	{name: "ALTER TABLE", class: Class{4}, hasCount: false},
 	{name: "DROP TABLE", class: Class{4}, hasCount: false},
-	{name: "CREATE INDEX", class: Class{4}, hasCount: false},
-	{name: "ALTER INDEX", class: Class{4}, hasCount: false},
-	{name: "DROP INDEX", class: Class{4}, hasCount: false},
 	{name: "CREATE STREAM", class: Class{4}, hasCount: false},
 	{name: "ALTER STREAM", class: Class{4}, hasCount: false},
 	{name: "DROP STREAM", class: Class{4}, hasCount: false},

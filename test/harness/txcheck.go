@@ -415,10 +415,6 @@ func canBeNoOpDDL(stmts []syntax.Statement) bool {
 			if !s.IfExists {
 				return false
 			}
-		case *syntax.CreateIndex:
-			if !s.IfNotExists {
-				return false
-			}
 		default:
 			return false
 		}
@@ -431,7 +427,8 @@ func canBeNoOpDDL(stmts []syntax.Statement) bool {
 func (ch *entryChanges) noDataOrCatalogEffects() bool {
 	return len(ch.names) == 0 && len(ch.tables) == 0 && !ch.counter && !ch.system &&
 		len(ch.puts) == 0 && len(ch.orphans) == 0 && len(ch.deletes) == 0 &&
-		len(ch.ranges) == 0 && len(ch.entries) == 0 && len(ch.counters) == 0 && len(ch.other) == 0
+		len(ch.ranges) == 0 && len(ch.entries) == 0 &&
+		len(ch.counters) == 0 && len(ch.rowIDCounters) == 0 && len(ch.other) == 0
 }
 
 // assignMultiCommitOps matches each committed LSN of a key group that committed
@@ -751,7 +748,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			add("TX-2", "changes the name of the table %s, which no statement of the batch creates", name)
 			continue
 		}
-		if err := sameDefinition(s, b.indexes[name], ch.tables[id]); err != nil {
+		if err := sameDefinition(s, ch.tables[id]); err != nil {
 			add("TX-2", "creates the table %s with another definition than its statement: %v", name, err)
 		}
 	}
@@ -1083,8 +1080,8 @@ func tenantValue(c catalog.Column, tn string) (Value, error) {
 
 // sameDefinition returns an error when the table t does not have the
 // columns, the primary key, the tenant column, and the rules of the
-// statement s, and the indexes of the statements indexes.
-func sameDefinition(s *syntax.CreateTable, indexes []*syntax.CreateIndex, t *catalog.Table) error {
+// statement s.
+func sameDefinition(s *syntax.CreateTable, t *catalog.Table) error {
 	if t == nil {
 		return errors.New("the entry has no descriptor of the table")
 	}
@@ -1107,7 +1104,7 @@ func sameDefinition(s *syntax.CreateTable, indexes []*syntax.CreateIndex, t *cat
 			return fmt.Errorf("column %d is %s %s in the descriptor, and %s %s in the statement", i, got.Name, got.Type, col.Name.Name, typ)
 		}
 	}
-	if err := sameRules(s, indexes, t); err != nil {
+	if err := sameRules(s, t); err != nil {
 		return err
 	}
 	var pk []string
@@ -1441,6 +1438,7 @@ type txModel struct {
 type storedRow struct {
 	key    string
 	values []Value
+	rowID  uint64
 }
 
 // tableVersion is the state of a name from LSN up to the next version: the
@@ -1529,13 +1527,15 @@ type entryChanges struct {
 	// system says that the entry writes the catalog of the instance: the
 	// namespaces.
 	system bool
-	// entries holds the writes of the entry to the keys of the entries of
-	// the indexes, of the unique constraints, and of the keys of the links:
-	// true for a write, and false for a delete.
+	// entries holds the writes of the entry to the keys of unique entries,
+	// 0x00/0x01 bitmap index entries, and row_id_map entries: true for a write,
+	// and false for a delete.
 	entries map[string]bool
 	// counters holds the values of the counters of the AUTO_INCREMENT
 	// columns that the entry writes, by their keys.
 	counters map[string][]byte
+	// rowIDCounters holds the row_id_counter keys written by the entry.
+	rowIDCounters map[string]bool
 }
 
 // decode returns the changes of the entry e on the state of m.
@@ -1543,7 +1543,7 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 	ch := &entryChanges{
 		names: map[string]catalog.ObjectID{}, tables: map[catalog.ObjectID]*catalog.Table{}, puts: map[string][]byte{}, rowTables: map[string]*catalog.Table{},
 		stored: map[string]storedRow{}, broken: map[string]error{}, deletedRows: map[string]rowRef{}, records: map[string][]byte{},
-		entries: map[string]bool{}, counters: map[string][]byte{},
+		entries: map[string]bool{}, counters: map[string][]byte{}, rowIDCounters: map[string]bool{},
 	}
 	var rowPuts []logentry.TablePut
 	for _, eff := range e.Mutations {
@@ -1585,10 +1585,12 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				rowPuts = append(rowPuts, eff)
 			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
 				ch.records[string(eff.Key)] = eff.Value
-			case isEntryKey(eff.Key):
+			case isEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.entries[string(eff.Key)] = true
 			case bytes.HasPrefix(eff.Key, keys.AutoIncrement.Tag()):
 				ch.counters[string(eff.Key)] = eff.Value
+			case bytes.HasPrefix(eff.Key, keys.RowIdCounter.Tag()):
+				ch.rowIDCounters[string(eff.Key)] = true
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
@@ -1597,7 +1599,7 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
 				ch.recordDeletes = append(ch.recordDeletes, eff.Key)
 				continue
-			case isEntryKey(eff.Key):
+			case isEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.entries[string(eff.Key)] = false
 				continue
 			}

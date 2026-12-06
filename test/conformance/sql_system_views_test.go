@@ -199,7 +199,9 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 			// as the free space of the disk, differ between the runs.
 			for _, v := range systemviews.All() {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
-				if v == systemviews.TableTenants {
+				// A view of the rows of each tenant needs a tenant ID or
+				// Query.
+				if v.Access() == systemviews.AccessTenant {
 					got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 					if got.code == connect.CodeUnimplemented {
 						continue

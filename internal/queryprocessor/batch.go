@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -12,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -79,20 +84,93 @@ type TxMeta struct {
 }
 
 func (p *Processor) ExecuteTx(ctx context.Context, tn tenant.ID, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
-	var check func([]exec.Result, []uint64) error
-	if fit != nil {
-		check = func(results []exec.Result, _ []uint64) error { return fit(results) }
-	}
-	results, _, err := p.ExecuteTxMeta(ctx, tn, steps, nil, check, key)
+	results, _, err := p.ExecuteTxMeta(ctx, tn, steps, fit, key)
 	return results, err
 }
 
-// ExecuteTxMeta runs steps and then appends as one batch transaction, as
-// ExecuteTx runs steps, returning TxMeta alongside the step results. fit
-// gets the results of the steps and the number of the rows of each append,
-// in the order of appends. A batch with appends has no DDL, and can have no
-// step.
-func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Step, appends []Append, fit func([]exec.Result, []uint64) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
+// ExecuteTxMeta runs steps as one batch transaction, returning TxMeta alongside
+// the step results.
+func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
+	b := Batch{Tenant: tn, Steps: steps, Key: key}
+	if fit != nil {
+		b.Fit = func(r BatchResult) error { return fit(r.Steps) }
+	}
+	res, meta, err := p.ExecuteBatch(ctx, b)
+	return res.Steps, meta, err
+}
+
+// Batch is a batch transaction: its statements, its structured
+// AppendBatches, and its structured Emits, which run in that order, each in
+// the order of the batch.
+type Batch struct {
+	// Tenant is the tenant ID of the batch, or the zero ID for none.
+	Tenant  tenant.ID
+	Steps   []Step
+	Appends []Append
+	Emits   []Emit
+	// Fit, when it is not nil, checks the results after the last Emit and
+	// before the commit. When the batch emits events, the commit completes
+	// the results with the values that it gives the events, and calls Fit
+	// again with them. When Fit fails, the batch commits nothing.
+	Fit func(BatchResult) error
+	// Key is the idempotency key of the batch, or nil.
+	Key *Idempotency
+}
+
+// Emit is a structured Emit: one event, whose parts the request gives as
+// values, with no SQL.
+type Emit struct {
+	// Stream is the name of the Stream: its namespace, a dot, and its name,
+	// or its name alone for a Stream of the namespace public.
+	Stream string
+	Type   string
+	// Tenant is the tenant ID of the event, or empty for none. OrderingKey
+	// is the ordering key, or empty for none.
+	Tenant      string
+	OrderingKey string
+	Headers     []logentry.StreamHeader
+	Payload     []byte
+}
+
+// EmitResult is an event that a structured Emit emitted, with the values
+// that the commit gave it.
+type EmitResult struct {
+	EventID   uuid.UUID
+	Seq       uint64
+	EmittedAt time.Time
+	VisibleAt time.Time
+}
+
+// BatchResult is the result of a batch: the result of each statement, the
+// number of the rows of each structured AppendBatch, and the event of each
+// structured Emit, in their orders.
+type BatchResult struct {
+	Steps   []exec.Result
+	Appends []uint64
+	Emits   []EmitResult
+}
+
+// AtEmit returns err, the error of the structured Emit at index i of its
+// batch, with the number of the Emit in the metadata, as AtStep does for a
+// statement.
+func AtEmit(i int, err error) error {
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || e.Reason() == reasons.Internal {
+		return err
+	}
+	//msgcheck:allow the value is the decimal digits of the position of the Emit in its batch
+	return errors.Join(e.With(dberr.Field(reasons.MetadataEmitIndex, strconv.Itoa(i))), err)
+}
+
+// ExecuteBatch runs the batch b as one transaction, as ExecuteTx runs its
+// statements, and returns its result. The structured AppendBatches and then
+// the structured Emits of b run after its statements, each in their order,
+// in the same transaction. A batch can have AppendBatches and no statement.
+// A batch that sends DDL or a statement of authentication cannot also have a
+// structured AppendBatch or Emit: the first of them fails with
+// INVALID_REQUEST.
+func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) (BatchResult, TxMeta, error) {
+	tn, steps, fit, key := b.Tenant, b.Steps, b.Fit, b.Key
 	parsed := make([]*syntax.Parsed, len(steps))
 	pages := make([]exec.PageRequest, len(steps))
 	var hasDDL, hasData bool
@@ -105,12 +183,15 @@ func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Ste
 			pages[i], err = buildPageRequest(s.SQL, ps, s.Params, tn, s.PageSize, s.PageToken)
 		}
 		if err != nil {
-			return nil, TxMeta{}, AtStep(i, err)
+			return BatchResult{}, TxMeta{}, AtStep(i, err)
 		}
 		parsed[i] = ps
 	}
-	if hasDDL && len(appends) > 0 {
-		return nil, TxMeta{}, AtAppend(0, -1, dberr.New(reasons.InvalidRequest, "cannot mix a structured AppendBatch with DDL or authentication statements in one ExecuteTx; run DDL and authentication statements in a separate ExecuteTx"))
+	if hasDDL && len(b.Appends) > 0 {
+		return BatchResult{}, TxMeta{}, AtAppend(0, -1, dberr.New(reasons.InvalidRequest, "cannot mix a structured AppendBatch with DDL or authentication statements in one ExecuteTx; run DDL and authentication statements in a separate ExecuteTx"))
+	}
+	if hasDDL && len(b.Emits) > 0 {
+		return BatchResult{}, TxMeta{}, AtEmit(0, dberr.New(reasons.InvalidRequest, "cannot mix a structured emit with DDL or authentication statements in one ExecuteTx; run DDL and authentication statements in a separate ExecuteTx"))
 	}
 	var target Shard
 	targetShard := shardmap.GlobalID
@@ -122,50 +203,51 @@ func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Ste
 	} else if id, ok := tn.Get(); ok {
 		sh, err := p.router.ShardForTenant(id)
 		if err != nil {
-			return nil, TxMeta{}, err
+			return BatchResult{}, TxMeta{}, err
 		}
 		target = sh
 		targetShard = sh.ID()
 	} else if p.multiShard {
 		target = p.router.Global()
 	}
+	br := &batchRun{parsed: parsed, pages: pages, steps: steps, appends: b.Appends, emits: b.Emits, fit: fit}
 	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
-		return sp.Processor().executeTxLocal(ctx, tn, steps, appends, parsed, pages, hasDDL, targetShard, fit, key)
+		return sp.Processor().executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 	}
-	return p.executeTxLocal(ctx, tn, steps, appends, parsed, pages, hasDDL, targetShard, fit, key)
+	return p.executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 }
 
-func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, steps []Step, appends []Append, parsed []*syntax.Parsed, pages []exec.PageRequest, hasDDL bool, targetShard string, fit func([]exec.Result, []uint64) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
+func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, b *batchRun, hasDDL bool, targetShard string, key *Idempotency) (BatchResult, TxMeta, error) {
 	if err := p.begin(kindBatch); err != nil {
-		return nil, TxMeta{}, err
+		return BatchResult{}, TxMeta{}, err
 	}
 	defer p.end(kindBatch)
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
-		return nil, TxMeta{}, err
+		return BatchResult{}, TxMeta{}, err
 	}
-	b := &batchRun{req: newRequest(ctx, tn), parsed: parsed, pages: pages, steps: steps, appends: appends, fit: fit}
+	b.req = newRequest(ctx, tn)
 	if key != nil {
 		k, err := recordKey(tn, key.Key)
 		if err != nil {
-			return nil, TxMeta{}, err
+			return BatchResult{}, TxMeta{}, err
 		}
 		release, err := p.inProgress.acquire(ctx, k, nil)
 		if err != nil {
-			return nil, TxMeta{}, err
+			return BatchResult{}, TxMeta{}, err
 		}
 		defer release()
 		b.key = &keyOfBatch{Idempotency: *key, record: k}
 	}
 	results, err := p.runBatch(ctx, b)
 	if err != nil {
-		return nil, TxMeta{}, err
+		return BatchResult{}, TxMeta{}, err
 	}
 	var meta TxMeta
 	if hasDDL {
 		meta = TxMeta{DDL: true, CatalogVersion: b.catalogVersion}
 	}
 	if b.key != nil && b.key.replayed {
-		return nil, meta, nil
+		return BatchResult{}, meta, nil
 	}
 	p.metrics.TxCommitted(kindBatch)
 	if b.key != nil {
@@ -174,7 +256,7 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, steps []St
 			p.records.change(-1, -b.key.replaced)
 		}
 	}
-	return results, meta, nil
+	return BatchResult{Steps: results, Appends: b.appended, Emits: b.emitted}, meta, nil
 }
 
 // batchRun is a batch that ExecuteTx runs: the account of its request, its
@@ -186,7 +268,13 @@ type batchRun struct {
 	pages   []exec.PageRequest
 	steps   []Step
 	appends []Append
-	fit     func([]exec.Result, []uint64) error
+	emits   []Emit
+	fit     func(BatchResult) error
+	// appended holds the numbers of the rows of the structured
+	// AppendBatches of the last run, and emitted the events of its
+	// structured Emits.
+	appended []uint64
+	emitted  []EmitResult
 	// conflicted holds the preconditions of the run that conflicted, which
 	// the next run checks before it runs the batch again.
 	conflicted []txn.Required
@@ -238,7 +326,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	}
 	b.runs++
 	start := p.wall.Now()
-	results, err := run(tx, *b, p.lead)
+	results, err := run(tx, b, p.lead)
 	b.took = p.wall.Now().Sub(start)
 	if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
 		// The run took a number of a counter that an entry after its
@@ -311,7 +399,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 	if err := p.again(s, *b); err != nil {
 		return nil, abort(tx, err)
 	}
-	results, err := run(tx, *b, p.lead)
+	results, err := run(tx, b, p.lead)
 	if err != nil {
 		return nil, abort(tx, err)
 	}
@@ -327,43 +415,60 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 	return results, nil
 }
 
-// run runs the steps of the batch b in tx, with the leader lead, and then
-// its appends, and returns the result of each step. Then it checks the
-// results and the numbers of the rows of the appends with the fit of b.
-// When a step fails, run returns its error with the index of the step, and
-// when an append fails, with the index of the append.
-func run(tx *txn.Tx, b batchRun, lead exec.Leader) ([]exec.Result, error) {
+// run runs the steps of the batch b in tx, with the leader lead, and
+// returns the result of each step. Then it runs the structured
+// AppendBatches of b and its structured Emits, and checks the results with
+// the fit of b. When a step fails, run returns its error with the index of
+// the step, when an AppendBatch fails, with the index of the AppendBatch,
+// and when an Emit fails, with the index of the Emit. When the batch emits
+// events, the commit of tx completes the results, as complete does.
+func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 	results := make([]exec.Result, len(b.steps))
 	for i, s := range b.steps {
 		var page exec.PageRequest
 		if i < len(b.pages) {
 			page = b.pages[i]
 		}
-		res, err := execute(tx, i, b.parsed[i], s, page, lead)
+		res, err := execute(tx, i, b.parsed[i], s, page, lead, false)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
 		results[i] = res
 	}
-	appended := make([]uint64, len(b.appends))
+	b.appended = make([]uint64, len(b.appends))
 	for i, a := range b.appends {
 		n, err := appendRows(tx, a, lead)
 		if err != nil {
 			return nil, AtAppend(i, -1, err)
 		}
-		appended[i] = n
+		b.appended[i] = n
 	}
+	first := tx.Emits()
+	b.emitted = make([]EmitResult, len(b.emits))
+	tx.Statement(-1)
+	for i, e := range b.emits {
+		id, err := emitOne(tx, e, lead)
+		if err != nil {
+			return nil, AtEmit(i, err)
+		}
+		b.emitted[i] = EmitResult{EventID: id}
+	}
+	if err := tx.Failed(); err != nil {
+		return nil, err
+	}
+	out := BatchResult{Steps: results, Appends: b.appended, Emits: b.emitted}
 	if b.fit != nil {
-		if err := b.fit(results, appended); err != nil {
+		if err := b.fit(out); err != nil {
 			return nil, err
 		}
 	}
+	tx.Finish(func(f commitrequest.Finalized) error { return complete(out, first, f, b.fit) })
 	if b.key != nil {
 		response, err := b.key.Response()
 		if err != nil {
 			return nil, err
 		}
-		if err := tx.Record(recordMark(b.key.record, recordOfBatch, b.key.Hash, b.key.TTL, response)); err != nil {
+		if err := tx.Record(recordMark(b.key.record, recordOfBatch, b.key.Hash, b.key.TTL, response), b.key.Response); err != nil {
 			return nil, err
 		}
 		b.key.size = recordSize(b.key.record, response)
@@ -371,16 +476,86 @@ func run(tx *txn.Tx, b batchRun, lead exec.Leader) ([]exec.Result, error) {
 	return results, nil
 }
 
+// complete completes the result out of a batch with what the commit gave
+// the events of its transaction, in f: the rows of each statement that
+// returned values that the commit gives, and the events of its structured
+// Emits, which are the events of the transaction from the index first.
+// Then it checks the results with fit, when fit is not nil.
+func complete(out BatchResult, first int, f commitrequest.Finalized, fit func(BatchResult) error) error {
+	for _, r := range out.Steps {
+		if r.Complete != nil {
+			if err := r.Complete(f.Emits); err != nil {
+				return err
+			}
+		}
+	}
+	if first+len(out.Emits) > len(f.Emits) {
+		return fmt.Errorf("the commit gave %d events, and the batch emitted the events %d to %d", len(f.Emits), first, first+len(out.Emits))
+	}
+	for i := range out.Emits {
+		a := f.Emits[first+i]
+		out.Emits[i] = EmitResult{EventID: a.EventID, Seq: a.Seq, EmittedAt: a.EmittedAt, VisibleAt: a.VisibleAt}
+	}
+	if fit != nil {
+		return fit(out)
+	}
+	return nil
+}
+
+// emitOne gives tx the event of the structured Emit e, with an ID of
+// version 7 from the leader lead, and returns the ID. It checks the event as
+// an EMIT checks the event of a row: the Stream exists, the tenant follows
+// the rules of the transaction, and the parts follow their rules. A name of
+// a Stream that breaks the rules of names names no Stream.
+func emitOne(tx *txn.Tx, e Emit, lead exec.Leader) (uuid.UUID, error) {
+	schema, name, ok := strings.Cut(e.Stream, ".")
+	if !ok {
+		schema, name = catalog.PublicName, e.Stream
+	}
+	s, err := bind.StreamNamed(tx.Catalog(), schema, name, tx.Tenant())
+	if err != nil {
+		return uuid.UUID{}, err
+	}
+	tx.UseStream(s.Def.ID, s.Schema, s.Object)
+	var named tenant.ID
+	if e.Tenant != "" {
+		if named, err = tenant.Parse(e.Tenant, "the field tenant of the emit"); err != nil {
+			return uuid.UUID{}, err
+		}
+	}
+	ev := access.Event{Type: e.Type, HasOrderingKey: e.OrderingKey != "", OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload}
+	if ev.HasTenant, ev.Tenant, err = access.EventTenant(s.Stream, e.Tenant != "", named); err != nil {
+		return uuid.UUID{}, err
+	}
+	id := lead.NewV7()
+	event, err := access.NewEvent(s.Stream, ev, id)
+	if err != nil {
+		return uuid.UUID{}, err
+	}
+	if _, err := tx.Emit(s.Def.ID, s.Name, event, access.EventWriteSize(event)); err != nil {
+		return uuid.UUID{}, err
+	}
+	access.WroteStream(tx, s.Stream)
+	return id, nil
+}
+
 // execute runs the statement parsed of the step s in tx, as the statement
 // at index i of tx, with the account of the statement and the leader lead.
 // Then it checks that tx has not failed, and checks the
 // assertion of s. It returns the result of the statement. When it fails, tx
 // can hold a part of the writes of the statement, and must not commit.
-func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader) (exec.Result, error) {
+// interactive is true for a statement of an interactive transaction, whose
+// result goes to the client before the commit: its RETURNING cannot read
+// the values that the commit gives the events of an EMIT, and fails with
+// INVALID_REQUEST.
+func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, interactive bool) (exec.Result, error) {
 	acct := tx.Statement(i)
 	p, err := preparePage(tx, parsed, s.Params, false, page.Size > 0)
 	if err != nil {
 		return exec.Result{}, err
+	}
+	if e, ok := p.(*plan.Emit); ok && interactive && slices.Contains(e.Deferred, true) {
+		return exec.Result{}, dberr.New(reasons.InvalidRequest, "RETURNING of EMIT in an interactive transaction cannot read seq, emitted_at, or visible_at, whose values the commit gives; read them in the response of CommitTx")
 	}
 	res, err := exec.ExecutePage(tx, acct, p, s.Params, lead, page)
 	if err == nil {

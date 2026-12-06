@@ -36,14 +36,16 @@
 // Append-Only table until it read the table, in the working memory of the
 // statement: the rows of the tenants are in no order of their tenants.
 //
-// The readers are in files by area: server.go reads system.server, and
+// The readers are in files by area: server.go reads system.server,
 // definitions.go the views of the namespaces, the tables, and their
-// columns, indexes, and constraints.
+// columns, indexes, and constraints, and streams.go the views of the
+// Streams.
 package sysview
 
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -55,7 +57,9 @@ import (
 )
 
 // LookupFunc scans the data keys of t in [lower, upper) across all shards
-// that hold rows of t without recording conflict reads.
+// that hold rows of t without recording conflict reads. With a nil t, it
+// scans the keys on Shard 0 and on every Data Shard, which hold the events
+// of the Streams, one shard after another.
 type LookupFunc func(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error
 
 // ColumnarLookupFunc calls fn with each row of the Append-Only table t, of
@@ -87,6 +91,8 @@ type Context struct {
 	Acct *account.Statement
 	// Server is the state of the server.
 	Server Server
+	// Now is the transaction time of the statement.
+	Now time.Time
 }
 
 // names returns a Scan of the keys of c, which passes each key through the
@@ -208,11 +214,11 @@ func (handlers) Settings(systemviews.View) systemviews.Reader[*Context, systemvi
 }
 
 func (handlers) Streams(systemviews.View) systemviews.Reader[*Context, systemviews.StreamsRow[types.Value]] {
-	return nil
+	return readStreams
 }
 
 func (handlers) StreamTenants(systemviews.View) systemviews.Reader[*Context, systemviews.StreamTenantsRow[types.Value]] {
-	return nil
+	return readStreamTenants
 }
 
 func (handlers) Consumers(systemviews.View) systemviews.Reader[*Context, systemviews.ConsumersRow[types.Value]] {

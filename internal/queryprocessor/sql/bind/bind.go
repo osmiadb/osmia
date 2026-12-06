@@ -48,6 +48,8 @@
 //   - path.go: the paths, which follow links with '.'. ref.go: the values
 //     of a REF, and the tenant of a value that names a row.
 //   - returning.go: RETURNING, and the query of INSERT ... SELECT.
+//   - stream.go: the Streams in FROM, the DDL of the Streams, TRUNCATE
+//     STREAM, and EMIT, whose parts are the items of a query.
 //   - explain.go: EXPLAIN.
 //
 // The functions of SQL are the functions of the list of the functions. A
@@ -129,7 +131,8 @@ type Request struct {
 
 // Statement is a statement after bind: *Select, *Explain, *Insert,
 // *Update, *Delete, *TruncateTable, *PurgeTenant, *CreateSchema,
-// *DropSchema, *CreateTable, *DropTable, or *Nothing.
+// *DropSchema, *CreateTable, *DropTable, *CreateStream, *AlterStream,
+// *DropStream, *TruncateStream, *Emit, or *Nothing.
 type Statement interface {
 	bound()
 }
@@ -261,8 +264,9 @@ type DropTable struct {
 }
 
 // Nothing is a statement that changes nothing and returns nothing: CREATE
-// TABLE IF NOT EXISTS of a name that a table has, CREATE SCHEMA IF NOT EXISTS
-// of a name that a namespace has, and DROP TABLE IF EXISTS and DROP SCHEMA IF
+// TABLE IF NOT EXISTS and CREATE STREAM IF NOT EXISTS of a name that an
+// object has, CREATE SCHEMA IF NOT EXISTS of a name that a namespace has,
+// and DROP TABLE IF EXISTS, DROP STREAM IF EXISTS, and DROP SCHEMA IF
 // EXISTS of an object that does not exist.
 type Nothing struct{}
 

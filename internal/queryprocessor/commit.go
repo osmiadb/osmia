@@ -41,11 +41,14 @@ type conflictError struct {
 }
 
 // conflictFields returns the fields of the metadata of TX_CONFLICT that name
-// the read r: the table and the key of the read, the columns that narrow its
-// range, and its path, and stepIndex when batch is true. A batch sends its
-// statements in one request, so the index of the statement of the read
-// tells the client which statement it is. An interactive transaction sends
-// one statement at a time, and its errors have no stepIndex.
+// the read r: the table or the Stream of the read, the key of the read of a
+// table, the columns that narrow its range, and its path, and stepIndex when
+// batch is true. A batch sends its statements in one request, so the index
+// of the statement of the read tells the client which statement it is. An
+// interactive transaction sends one statement at a time, and its errors
+// have no stepIndex. The read of a definition has the object alone. The
+// read of a Stream has no key, and has rangeColumns also when nothing
+// narrows its range, as the empty string.
 func conflictFields(r txn.Conflicted, batch bool) []dberr.FieldValue {
 	var fields []dberr.FieldValue
 	if batch && r.InStep {
@@ -56,10 +59,24 @@ func conflictFields(r txn.Conflicted, batch bool) []dberr.FieldValue {
 		return fields
 	}
 	n := r.Name
-	fields = append(fields, dberr.Field(reasons.MetadataObjectType, "table"),
-		//msgcheck:allow the name of a table is allowed in an error
+	objectType := "table"
+	if n.Stream {
+		objectType = "stream"
+	}
+	//msgcheck:allow the type of an object is one of two constants
+	fields = append(fields, dberr.Field(reasons.MetadataObjectType, objectType),
+		//msgcheck:allow the name of a table or of a stream is allowed in an error
 		dberr.Field(reasons.MetadataObjectName, n.Schema+"."+n.Object))
-	if n.KeyType == "" {
+	if n.Definition || !n.Stream && n.KeyType == "" {
+		return fields
+	}
+	if n.Stream {
+		//msgcheck:allow the names of columns are allowed in an error
+		fields = append(fields, dberr.Field(reasons.MetadataRangeColumns, strings.Join(n.RangeColumns, ",")))
+		if n.Path != "" {
+			//msgcheck:allow a path is an alias or a name of a stream, which an error can hold
+			fields = append(fields, dberr.Field(reasons.MetadataPath, n.Path))
+		}
 		return fields
 	}
 	//msgcheck:allow the kind of a key is a constant of the list of the kinds that EXPLAIN shows
@@ -79,12 +96,20 @@ func conflictFields(r txn.Conflicted, batch bool) []dberr.FieldValue {
 
 // conflictRead returns the words that name the read r in the message of
 // TX_CONFLICT, such as "the read of the table public.t by its primary key",
-// or "" when r has no name.
+// or "the read of the events of the stream public.s", or "" when r has no
+// name.
 func conflictRead(r txn.Conflicted) string {
 	if !r.Named {
 		return ""
 	}
 	n := r.Name
+	if n.Stream {
+		stream := "the stream " + n.Schema + "." + n.Object
+		if n.Definition {
+			return "the definition of " + stream
+		}
+		return "the read of the events of " + stream
+	}
 	table := "the table " + n.Schema + "." + n.Object
 	switch n.KeyType {
 	case "":

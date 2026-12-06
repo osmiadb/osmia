@@ -1,6 +1,7 @@
 package access
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -27,11 +28,11 @@ func CreateNamespace(tx Txn, name string, n *catalog.Namespace) error {
 // name in the namespace, so a transaction that adds or removes an object in
 // it conflicts with this one. When the namespace has an object, it fails
 // with DEPENDENTS_EXIST, unless cascade is true: then it drops the objects
-// as DropTable drops a table, after it reads the definition of each. It
-// also fails with DEPENDENTS_EXIST when a link of a table of another
-// namespace points to one of the tables, with CASCADE too: CASCADE does not
-// change the columns of another table. It holds the names of the objects in
-// acct while it drops them.
+// as DropTable drops a table and DropStream drops a Stream, after it reads
+// the definition of each. It also fails with DEPENDENTS_EXIST when a link
+// of a table of another namespace points to one of the tables, with CASCADE
+// too: CASCADE does not change the columns of another table. It holds the
+// names of the objects in acct while it drops them.
 func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name string, cascade bool) error {
 	type object struct {
 		name   string
@@ -62,8 +63,16 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 	}
 	tables := make([]droppedTable, 0, len(objects))
 	for _, o := range objects {
-		if o.target.Kind != catalog.KindTable {
-			return fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only tables", id, o.name, o.target.Kind)
+		switch o.target.Kind {
+		case catalog.KindStream:
+			if _, found, err := catalog.Get(unnamed(tx)).Descriptor(o.target.ID); err != nil || !found {
+				return errors.Join(err, fmt.Errorf("drop the namespace %d: the stream %d has a name and no descriptor", id, o.target.ID))
+			}
+			DropStream(tx, id, o.name, o.target.ID)
+			continue
+		case catalog.KindTable:
+		case catalog.KindNamespace:
+			return fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only tables and streams", id, o.name, o.target.Kind)
 		}
 		d, found, err := catalog.Get(unnamed(tx)).Descriptor(o.target.ID)
 		if err != nil {

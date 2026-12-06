@@ -22,6 +22,8 @@
 //   - from.go: the items of FROM, their joins, and WHERE. The file of each
 //     kind of source of an item registers the function that gives its node.
 //   - scan.go: the scan of a table, and the choice of its range.
+//   - stream.go: the scan of a Stream, and the choice of its index and
+//     range.
 //   - group.go: GROUP BY and HAVING. distinct.go: DISTINCT.
 //   - union.go: UNION.
 //   - node.go: the nodes that no area owns.
@@ -39,7 +41,8 @@ import (
 
 // Plan is the plan of a statement: *Select, *Explain, *Insert, *Update,
 // *Delete, *TruncateTable, *PurgeTenant, *CreateSchema, *DropSchema,
-// *CreateTable, *DropTable, or *Nothing.
+// *CreateTable, *DropTable, *CreateStream, *AlterStream, *DropStream,
+// *TruncateStream, *Emit, or *Nothing.
 type Plan interface {
 	planned()
 }
@@ -202,19 +205,30 @@ func Build(s bind.Statement) Plan {
 		return &CreateTable{*s}
 	case *bind.DropTable:
 		return &DropTable{*s}
+	case *bind.CreateStream:
+		return &CreateStream{*s}
+	case *bind.AlterStream:
+		return &AlterStream{*s}
+	case *bind.DropStream:
+		return &DropStream{*s}
+	case *bind.TruncateStream:
+		return &TruncateStream{*s}
+	case *bind.Emit:
+		return &Emit{Subplans: nested(s.Nested), Emit: *s, Source: query(s.Query)}
 	case *bind.Nothing:
 		return &Nothing{}
 	}
 	panic("plan: a bound statement of an unknown kind")
 }
 
-// Read is a read of a table by a statement, as EXPLAIN shows it: the kind
-// of its object, and its name, which a conflict on the read gives too. The
-// Path of a read is the name by which the statement reads the table: its
-// alias, or its name, or the path of a read of a path, such as
-// e.manager.manager. It is empty for the read of a check of a link.
+// Read is a read of a table or of a Stream by a statement, as EXPLAIN shows
+// it: the kind of its object, and its name, which a conflict on the read
+// gives too. The Path of a read is the name by which the statement reads the
+// table or the Stream: its alias, or its name, or the path of a read of a
+// path, such as e.manager.manager. It is empty for the read of a check of a
+// link.
 type Read struct {
-	// ObjectType is TABLE.
+	// ObjectType is TABLE or STREAM.
 	ObjectType string
 	txn.ReadName
 	// FilterIndexes are the indexed columns of an Append-Only table whose
@@ -257,6 +271,9 @@ func Reads(p Plan) []Read {
 			all = append(all, placed{read: r, at: s.At, path: -1})
 		}
 	}
+	for _, s := range StreamScans(p) {
+		all = append(all, placed{read: Read{ObjectType: "STREAM", ReadName: s.ReadName()}, at: s.At, path: -1})
+	}
 	for _, path := range Paths(p) {
 		all = append(all, placed{read: pathRead(path), at: path.At, path: path.First, hop: path.Hops})
 	}
@@ -295,6 +312,22 @@ func (p *pathSource) ReadName() txn.ReadName {
 // nodes of its subqueries. A node that several nodes read gives its scans
 // once.
 func Scans(p Plan) []*Scan {
+	w := walkPlan(p)
+	slices.SortStableFunc(w.scans, func(a, b *Scan) int { return cmp.Compare(a.At, b.At) })
+	return w.scans
+}
+
+// StreamScans returns the scans of Streams of the plan p, in the order in
+// which their Streams appear in the text of the statement, as Scans does.
+func StreamScans(p Plan) []*StreamScan {
+	w := walkPlan(p)
+	slices.SortStableFunc(w.streams, func(a, b *StreamScan) int { return cmp.Compare(a.At, b.At) })
+	return w.streams
+}
+
+// walkPlan collects the scans of the nodes of the plan p, and of the nodes
+// of its subqueries.
+func walkPlan(p Plan) *walk {
 	var w walk
 	switch p := p.(type) {
 	case *Select:
@@ -303,6 +336,8 @@ func Scans(p Plan) []*Scan {
 		if p.Source != nil {
 			w.node(p.Source)
 		}
+	case *Emit:
+		w.node(p.Source)
 	case *Update:
 		w.scans = append(w.scans, &p.Scan)
 	case *Delete:
@@ -311,14 +346,14 @@ func Scans(p Plan) []*Scan {
 	for _, n := range Subqueries(p) {
 		w.node(n)
 	}
-	slices.SortStableFunc(w.scans, func(a, b *Scan) int { return cmp.Compare(a.At, b.At) })
-	return w.scans
+	return &w
 }
 
 // walk collects the scans of the nodes of a plan.
 type walk struct {
-	seen  map[Node]bool
-	scans []*Scan
+	seen    map[Node]bool
+	scans   []*Scan
+	streams []*StreamScan
 }
 
 // node collects the scans of the node n and of the nodes under it, unless
@@ -331,8 +366,11 @@ func (w *walk) node(n Node) {
 		w.seen = map[Node]bool{}
 	}
 	w.seen[n] = true
-	if s, ok := n.(*Scan); ok {
-		w.scans = append(w.scans, s)
+	switch n := n.(type) {
+	case *Scan:
+		w.scans = append(w.scans, n)
+	case *StreamScan:
+		w.streams = append(w.streams, n)
 	}
 	for _, in := range n.Inputs() {
 		w.node(in)

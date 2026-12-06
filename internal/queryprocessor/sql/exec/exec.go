@@ -22,15 +22,16 @@
 // The plan of a query is a tree of nodes, and one function runs the nodes
 // of each type. The file of a node registers its function. The functions
 // are in node.go (the function of a node, and the nodes that no area owns),
-// scan.go, join.go, and sort.go. append.go appends the rows of an INSERT and
+// scan.go, stream.go, join.go, and sort.go. stream.go also runs the
+// statements on the Streams, and append.go appends the rows of an INSERT and
 // of a structured AppendBatch to an Append-Only table.
 //
 // A statement counts the rows that it holds in the account of the
 // statement: the rows that it sorts, the changes of an UPDATE, the rows that
 // a DELETE removes, the rows that an INSERT ... SELECT writes, the keys of
 // the rows that an INSERT ... ON CONFLICT DO UPDATE writes, the rows that
-// RETURNING reads, and the values of the rows of the result that Execute
-// returns. A run of a subquery counts the rows that it holds until it ends,
+// RETURNING reads, the rows of the RETURNING of an EMIT, and the values of
+// the rows of the result that Execute returns. A run of a subquery counts the rows that it holds until it ends,
 // and the result that a statement keeps of a subquery counts its rows until
 // the statement ends.
 // A statement passes each turn of a loop that runs once for each row or key
@@ -47,6 +48,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -64,7 +66,7 @@ import (
 // Txn is the transaction in which a statement runs. The statement reads and
 // writes the keys of the tables through package access.
 type Txn interface {
-	access.ReverseTxn
+	access.StreamReader
 	// NewObjectID returns an object ID that the instance never gave, for a
 	// new object. It is not a read of the transaction, so transactions that
 	// create objects at the same time do not conflict on it. The commit of
@@ -93,6 +95,22 @@ type Txn interface {
 	// transaction. The commit builds them again in the catalog of the
 	// commit when the catalog changed after the snapshot.
 	DeleteRanges(r txn.Ranges) error
+	// UseStream records that a statement used the definition of the Stream
+	// id, as UseTable does for a table.
+	UseStream(id catalog.ObjectID, schema, object string)
+	// Emit adds the event e to the Stream id, whose name with its namespace
+	// is name, at the commit, and counts size in the writes of the
+	// transaction. It returns the index of the event among the events of
+	// the transaction. Emits returns the number of those events.
+	Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, size int) (int, error)
+	Emits() int
+	// TruncateStream deletes the events of the tenant tenant of the Stream
+	// id at the commit, or its events with no tenant when hasTenant is
+	// false.
+	TruncateStream(id catalog.ObjectID, name string, hasTenant bool, tenant string)
+	// PurgeStreams deletes the events of the tenant tenant in each Stream of
+	// the catalog of the commit.
+	PurgeStreams(tenant string)
 	// Tenant returns the tenant ID of the transaction, or the zero ID when
 	// it has none.
 	Tenant() tenant.ID
@@ -130,6 +148,11 @@ type Result struct {
 	// SELECT, or empty when pagination is disabled or no page follows/precedes.
 	NextPageToken string
 	PrevPageToken string
+	// Complete, when it is not nil, completes Rows with the values that the
+	// commit gives the events of the statement, such as their seq. The
+	// commit calls it with what the Adjudicator gave each event of the
+	// transaction, in the order of the events, before the result returns.
+	Complete func(emits []commitrequest.AssignedEmit) error
 }
 
 // Rows receives the rows of a query as the executor makes them.
@@ -262,10 +285,14 @@ func newRun(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, 
 }
 
 // useTables records that the statement of the plan p uses the definition of
-// each table that it scans, and of each table that a path of it reads.
+// each table and of each Stream that it scans, and of each table that a
+// path of it reads.
 func useTables(tx Txn, p plan.Plan) {
 	for _, s := range plan.Scans(p) {
 		tx.UseTable(s.Table.Def.ID, s.Table.Schema, s.Table.Object)
+	}
+	for _, s := range plan.StreamScans(p) {
+		tx.UseStream(s.Stream.Def.ID, s.Stream.Schema, s.Stream.Object)
 	}
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)
@@ -319,6 +346,17 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.createTable(p)
 	case *plan.DropTable:
 		return Result{}, access.DropTable(tx, p.Namespace, p.Name, p.Full, p.ID)
+	case *plan.CreateStream:
+		return r.createStream(p)
+	case *plan.AlterStream:
+		return Result{}, access.AlterStream(tx, p.Full, p.Def)
+	case *plan.DropStream:
+		access.DropStream(tx, p.Namespace, p.Name, p.ID)
+		return Result{}, nil
+	case *plan.TruncateStream:
+		return r.truncateStream(p, env)
+	case *plan.Emit:
+		return r.emit(p, env)
 	case *plan.Nothing:
 		return Result{}, nil
 	}

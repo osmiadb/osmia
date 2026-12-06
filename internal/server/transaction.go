@@ -27,9 +27,14 @@ import (
 // statement has no index of the statement. Each response message has the
 // limit of the size of a response.
 //
-// A BeginTx with an idempotency key that has a valid record ends the stream
-// with committed and replayed in place of begun. The answer has the emits of
-// the first commit, or of the batch that recorded the key.
+// The answer to CommitTx has the events that the statements of the
+// transaction emitted, with the values that the commit gave them. The
+// commit checks the size of the answer before it appends its entry: a
+// transaction whose answer does not fit fails with SIZE_LIMIT_EXCEEDED, and
+// commits nothing. A BeginTx
+// with an idempotency key that has a valid record ends the stream with
+// committed and replayed in place of begun. The answer has the emits of the
+// first commit, or of the batch that recorded the key.
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	var replayed *osmiav1.CommitTxResult
 	b, err := begin(stream, &replayed)
@@ -45,7 +50,9 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return err
 	}
 	var end queryprocessor.End
+	var itx *queryprocessor.Interactive
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
+		itx = tx
 		begun := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
 		if err := stream.Send(begun); err != nil {
 			return queryprocessor.Rollback, err
@@ -62,7 +69,22 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if end == queryprocessor.Rollback {
 		return nil
 	}
-	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{}}})
+	return stream.Send(committedResponse(itx.Emitted()))
+}
+
+// committedResponse returns the answer to CommitTx of a transaction that
+// emitted the events emits.
+func committedResponse(emits []queryprocessor.EmitResult) *osmiav1.TransactionResponse {
+	committed := &osmiav1.CommitTxResult{Emits: emitResults(emits)}
+	return &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: committed}}
+}
+
+// fitCommit returns SIZE_LIMIT_EXCEEDED when the answer to CommitTx of a
+// transaction that emitted the events emits is larger than a response
+// takes. The commit checks it before it appends its entry, so a transaction
+// whose answer does not fit commits nothing.
+func fitCommit(emits []queryprocessor.EmitResult) error {
+	return fitResponse(committedResponse(emits))
 }
 
 // begin reads the first message of the stream, which must be BeginTx, and
@@ -92,7 +114,7 @@ func begin(stream osmiav1connect.DatabaseServiceTransactionServerStream, replaye
 	if err != nil {
 		return queryprocessor.Begin{}, err
 	}
-	return queryprocessor.Begin{Tenant: tn, Key: key}, nil
+	return queryprocessor.Begin{Tenant: tn, Key: key, Fit: fitCommit}, nil
 }
 
 // refuseUnbuiltBeginFields returns UNIMPLEMENTED when b sets a field whose

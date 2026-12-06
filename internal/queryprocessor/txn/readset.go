@@ -63,8 +63,14 @@ type Source interface {
 // the key that narrow its range, and the path. The read of the definition of
 // a table has the name of the table alone.
 type ReadName struct {
-	// Schema is the name of the namespace of the table, and Object the name
-	// of the table.
+	// Stream is true for a read of a Stream, and false for a read of a
+	// table.
+	Stream bool
+	// Definition is true for the read of the definition of the object,
+	// which reads no key of its data.
+	Definition bool
+	// Schema is the name of the namespace of the table or of the Stream,
+	// and Object the name of the table or of the Stream.
 	Schema, Object string
 	// KeyType is the kind of the key that the read uses, as EXPLAIN shows
 	// it: PRIMARY KEY, UNIQUE, INDEX, or REF. It is empty for the read of
@@ -75,7 +81,8 @@ type ReadName struct {
 	KeyName string
 	// RangeColumns are the columns of the key, from the first up to the last
 	// column that narrows the range of the read. It is empty when nothing
-	// narrows the range.
+	// narrows the range. A read of a Stream has no key, and its columns are
+	// the columns of the events that narrow its range.
 	RangeColumns []string
 	// Path is the alias or the name by which the statement reads the table,
 	// or the path of a read of a path. It is empty for a read that the

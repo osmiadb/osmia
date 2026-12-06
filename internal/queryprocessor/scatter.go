@@ -173,6 +173,19 @@ func planNeeds(p plan.Plan) shardNeeds {
 			needs.global = true
 		}
 	}
+	for _, s := range plan.StreamScans(p) {
+		switch {
+		case !s.Stream.Every:
+			// A read of one tenant reads the Data Shard of the tenant.
+			needs.dataShards = true
+		case s.Pinned && s.TenantNull:
+			needs.global = true
+		default:
+			// The value of a tenant is known only when the scan runs, and a
+			// value that does not evaluate makes it read every tenant.
+			needs.global, needs.dataShards = true, true
+		}
+	}
 	seen := map[plan.Node]bool{}
 	var walk func(n plan.Node)
 	walk = func(n plan.Node) {
@@ -180,8 +193,13 @@ func planNeeds(p plan.Plan) shardNeeds {
 			return
 		}
 		seen[n] = true
-		if sv, ok := n.(*plan.SystemView); ok && sv.View == systemviews.TableTenants {
-			needs.dataShards = true
+		if sv, ok := n.(*plan.SystemView); ok {
+			switch sv.View {
+			case systemviews.TableTenants:
+				needs.dataShards = true
+			case systemviews.StreamTenants:
+				needs.global, needs.dataShards = true, true
+			}
 		}
 		for _, in := range n.Inputs() {
 			walk(in)
@@ -586,6 +604,17 @@ func (b *metaBindView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.V
 	return nil, nil, false
 }
 func (b *metaBindView) UseTable(catalog.ObjectID, string, string) {}
+func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
+func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
+	return nil, errors.New("the bind of a query reads no event")
+}
+func (b *metaBindView) Emit(catalog.ObjectID, string, logentry.StreamEvent, int) (int, error) {
+	b.mv.wroteOnce()
+	return 0, b.mv.wrote()
+}
+func (b *metaBindView) Emits() int                                             { return 0 }
+func (b *metaBindView) TruncateStream(catalog.ObjectID, string, bool, string) { b.mv.wroteOnce() }
+func (b *metaBindView) PurgeStreams(string)                                    { b.mv.wroteOnce() }
 func (b *metaBindView) Append(*catalog.Table, []txn.Appended) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
@@ -1491,14 +1520,34 @@ func (mc *multiCursor) Close() error {
 // for shared tables, "shard_1".."shard_8" for TENANT KEY tables) without
 // recording conflict reads.
 func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
-	if !t.HasTenant() {
-		if mv.global != nil {
-			return mv.scanSingle(mv.global, lower, upper, fn)
+	switch {
+	case t == nil:
+		if err := mv.lookupGlobal(lower, upper, fn); err != nil {
+			return err
 		}
-		return scanTempShard(mv.ctx, mv.acct, mv.router.Global(), lower, upper, fn)
+		return mv.lookupDataShards(lower, upper, fn, mv.router.Global().ID())
+	case !t.HasTenant():
+		return mv.lookupGlobal(lower, upper, fn)
 	}
+	return mv.lookupDataShards(lower, upper, fn, "")
+}
+
+// lookupGlobal scans [lower, upper) on Shard 0, as SystemLookup does.
+func (mv *MultiView) lookupGlobal(lower, upper []byte, fn func(key, value []byte) error) error {
+	if mv.global != nil {
+		return mv.scanSingle(mv.global, lower, upper, fn)
+	}
+	return scanTempShard(mv.ctx, mv.acct, mv.router.Global(), lower, upper, fn)
+}
+
+// lookupDataShards scans [lower, upper) on each Data Shard but the shard
+// skip, one after another, as SystemLookup does.
+func (mv *MultiView) lookupDataShards(lower, upper []byte, fn func(key, value []byte) error, skip string) error {
 	if len(mv.dataShards) == len(mv.router.DataShards()) {
 		for _, sn := range mv.dataShards {
+			if sn.shard.ID() == skip {
+				continue
+			}
 			if err := mv.scanSingle(sn, lower, upper, fn); err != nil {
 				return err
 			}
@@ -1506,6 +1555,9 @@ func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func
 		return nil
 	}
 	for _, sh := range mv.router.DataShards() {
+		if sh.ID() == skip {
+			continue
+		}
 		if sn, ok := mv.byID[sh.ID()]; ok {
 			if err := mv.scanSingle(sn, lower, upper, fn); err != nil {
 				return err
@@ -1652,12 +1704,20 @@ func (p *Processor) systemLookup(ctx context.Context, tn tenant.ID, localLook ca
 	}
 	return func(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
 		var targets []Shard
-		if !t.HasTenant() {
+		switch {
+		case t == nil:
+			targets = append([]Shard{p.router.Global()}, p.router.DataShards()...)
+		case !t.HasTenant():
 			targets = []Shard{p.router.Global()}
-		} else {
+		default:
 			targets = p.router.DataShards()
 		}
+		seen := map[string]bool{}
 		for _, sh := range targets {
+			if seen[sh.ID()] {
+				continue
+			}
+			seen[sh.ID()] = true
 			if sh.ID() == localID {
 				if err := localLook(lower, upper, fn); err != nil {
 					return err
@@ -1736,6 +1796,39 @@ func (mv *MultiView) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn fun
 func (mv *MultiView) Tenant() tenant.ID                     { return mv.acct.Request().Tenant() }
 func (mv *MultiView) Time() time.Time                       { return mv.meta.taken }
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string) {}
+func (mv *MultiView) UseStream(catalog.ObjectID, string, string) {}
+func (mv *MultiView) Emit(catalog.ObjectID, string, logentry.StreamEvent, int) (int, error) {
+	mv.wroteOnce()
+	return 0, mv.wrote()
+}
+func (mv *MultiView) Emits() int                                             { return 0 }
+func (mv *MultiView) TruncateStream(catalog.ObjectID, string, bool, string) { mv.wroteOnce() }
+func (mv *MultiView) PurgeStreams(string)                                    { mv.wroteOnce() }
+
+// StreamEvent returns the bytes of the event at the position pos of the
+// Stream of key, a key of an index of the Stream, from the snapshot of the
+// shard of key: the Data Shard of its tenant, or Shard 0 for an event with
+// no tenant.
+func (mv *MultiView) StreamEvent(key []byte, pos uint64) ([]byte, error) {
+	if err := mv.acct.Check(); err != nil {
+		return nil, err
+	}
+	id, _, _, err := keyspace.DecodeStreamEventPrefix(key)
+	if err != nil {
+		return nil, err
+	}
+	sn, err := mv.streamShardForKey(keys.StreamEvent, key)
+	if err != nil {
+		return nil, err
+	}
+	var data []byte
+	err = sn.read(func(v View) error {
+		var err error
+		data, err = v.StreamEvent(logentry.StreamID(id), pos)
+		return err
+	})
+	return data, err
+}
 
 func (mv *MultiView) wroteOnce() {
 	mv.writeMu.Lock()

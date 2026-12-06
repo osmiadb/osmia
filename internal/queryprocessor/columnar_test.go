@@ -148,7 +148,7 @@ func TestAnAppendRequiresThatItsTableStillExistsAtTheCommit(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			_, err = execute(tx, 0, parsed, step(sql, at, at), exec.PageRequest{}, l.lead)
+			_, err = execute(tx, 0, parsed, step(sql, at, at), exec.PageRequest{}, l.lead, false)
 			return err
 		},
 		"an AppendBatch of two rows": func(tx *txn.Tx) error {

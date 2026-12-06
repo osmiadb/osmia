@@ -963,7 +963,7 @@ func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
 	e := newMultiEnv(t)
 	_, meta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
 		step("CREATE TABLE t1 (id INT64, PRIMARY KEY (id))"),
-	}, nil, nil, nil)
+	}, nil, nil)
 	if err != nil {
 		t.Fatalf("ExecuteTxMeta DDL: %v", err)
 	}
@@ -975,7 +975,7 @@ func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
 	// IF NOT EXISTS no-op DDL still returns DDL=true and current CatalogVersion.
 	_, noopMeta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
 		step("CREATE TABLE IF NOT EXISTS t1 (id INT64, PRIMARY KEY (id))"),
-	}, nil, nil, nil)
+	}, nil, nil)
 	if err != nil {
 		t.Fatalf("ExecuteTxMeta no-op DDL: %v", err)
 	}
@@ -986,7 +986,7 @@ func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
 	// Non-DDL ExecuteTx returns DDL=false.
 	_, dmlMeta, err := e.router.global.proc.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
 		step("SELECT * FROM system.schemas"),
-	}, nil, nil, nil)
+	}, nil, nil)
 	if err != nil || dmlMeta.DDL {
 		t.Fatalf("non-DDL ExecuteTxMeta = (%+v, %v), want DDL=false", dmlMeta, err)
 	}
@@ -1031,13 +1031,13 @@ func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
 	}
 	_, firstMeta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
 		step("CREATE TABLE t2 (id INT64, PRIMARY KEY (id))"),
-	}, nil, nil, key)
+	}, nil, key)
 	if err != nil || !firstMeta.DDL || firstMeta.CatalogVersion <= meta.CatalogVersion {
 		t.Fatalf("first idempotent DDL = (%+v, %v), want newer CatalogVersion > %d", firstMeta, err, meta.CatalogVersion)
 	}
 	_, advanceMeta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
 		step("CREATE TABLE t3 (id INT64, PRIMARY KEY (id))"),
-	}, nil, nil, nil)
+	}, nil, nil)
 	if err != nil || advanceMeta.CatalogVersion <= firstMeta.CatalogVersion {
 		t.Fatalf("advance DDL = (%+v, %v)", advanceMeta, err)
 	}
@@ -1045,7 +1045,7 @@ func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
 	key.Replay = func([]byte) error { replayed = true; return nil }
 	_, replayMeta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
 		step("CREATE TABLE t2 (id INT64, PRIMARY KEY (id))"),
-	}, nil, nil, key)
+	}, nil, key)
 	if err != nil || !replayed || !replayMeta.DDL || replayMeta.CatalogVersion != advanceMeta.CatalogVersion {
 		t.Fatalf("replayed DDL meta = (%+v, replayed=%v, %v), want DDL=true CatalogVersion=%d", replayMeta, replayed, err, advanceMeta.CatalogVersion)
 	}

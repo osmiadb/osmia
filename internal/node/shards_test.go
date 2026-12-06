@@ -218,7 +218,7 @@ func TestDDLCommitsWithSingleCommitLogFsync(t *testing.T) {
 	before := scrapeMetricLines(t, reg)["osmia_commitlog_fsync_duration_seconds_count"]
 	_, meta1, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE t1 (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	if err != nil {
 		t.Fatalf("CREATE TABLE t1: %v", err)
 	}
@@ -262,7 +262,7 @@ func TestSchemaLeaseWaitsForAllDataShardsBeforeNextDDL(t *testing.T) {
 
 		_, meta1, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
 			{SQL: "CREATE TABLE t1 (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
-		}, nil, nil, nil)
+		}, nil, nil)
 		if err != nil {
 			t.Fatalf("CREATE TABLE t1: %v", err)
 		}
@@ -285,7 +285,7 @@ func TestSchemaLeaseWaitsForAllDataShardsBeforeNextDDL(t *testing.T) {
 		calls := testworkers.Start(1, func(int) error {
 			_, _, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
 				{SQL: "CREATE TABLE t2 (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
-			}, nil, nil, nil)
+			}, nil, nil)
 			return err
 		})
 		synctest.Wait()
@@ -597,7 +597,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	// show lag = 1 and local catalog version stays behind meta.
 	_, ddlMeta, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE m (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
-	}, nil, nil, nil)
+	}, nil, nil)
 	if err != nil {
 		t.Fatalf("CREATE TABLE m: %v", err)
 	}

@@ -164,7 +164,7 @@ func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := key.Response()
+	first, err := key.Response(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -36,6 +36,16 @@
 // transaction or a query that starts after the commit returned reads the
 // writes.
 //
+// A batch runs its structured Emits after its statements, in the same
+// transaction. The commit gives the events of a transaction their seq and
+// their times, so the results that show them are complete only at the
+// commit: the request of the commit completes the rows of RETURNING of each
+// EMIT, the events of the structured Emits, and the events of an
+// interactive transaction, when the Adjudicator decided it, and then writes
+// the record of the idempotency key with the completed response. An
+// interactive transaction returns the result of a statement before its
+// commit, so its RETURNING cannot read those values.
+//
 // A batch with an idempotency key holds its key on the leader while it is in
 // progress, so a second request with the key waits for it. Each run reads the
 // record of the key before its statements. A valid record ends the batch
@@ -132,6 +142,9 @@ type View interface {
 	// ColumnarSnapshot reads the rows of the Append-Only tables at the
 	// state.
 	txn.ColumnarSnapshot
+	// StreamEvent returns the bytes of the event at the position pos of the
+	// Stream id in the state.
+	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)
 	// LSN returns the LSN of the state.
 	LSN() logentry.LSN
 	// CatalogVersion returns the catalog version of the state: the LSN of

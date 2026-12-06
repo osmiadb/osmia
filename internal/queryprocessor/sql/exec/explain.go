@@ -13,12 +13,12 @@ var explainColumns = bind.ListColumns(systemviews.ExplainColumns())
 
 // explain returns the rows of the plan p of EXPLAIN in tx: a row for each
 // read of the statement of p, in the order of the reads. The statement
-// does not run, so EXPLAIN reads no row, and its transaction records no
-// read of a key or a range. It uses the definition of each table that the
-// statement uses, as the statement would: EXPLAIN shows them, so a
-// transaction that wrote conflicts when another drops one of them before
-// its commit. It holds the rows of its result in the account acct, as a
-// SELECT does.
+// does not run, so EXPLAIN reads no row and no event, and its transaction
+// records no read of a key or a range. It uses the definition of each
+// table and each Stream that the statement uses, as the statement would:
+// EXPLAIN shows them, so a transaction that wrote conflicts when another
+// drops one of them before its commit. It holds the rows of its result in
+// the account acct, as a SELECT does.
 func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 	useTables(tx, p.Of)
 	switch of := p.Of.(type) {
@@ -26,6 +26,10 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
 	case *plan.TruncateTable:
 		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
+	case *plan.Emit:
+		tx.UseStream(of.Stream.Def.ID, of.Stream.Schema, of.Stream.Object)
+	case *plan.TruncateStream:
+		tx.UseStream(of.Stream.Def.ID, of.Stream.Schema, of.Stream.Object)
 	}
 	res := collected{acct: acct, rows: [][]types.Value{}}
 	for _, r := range plan.Reads(p.Of) {

@@ -3,6 +3,7 @@ package access
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"context"
 	"maps"
 	"math"
@@ -1454,6 +1455,9 @@ func (s *accessTestSnap) Taken() time.Time           { return s.taken }
 func (s *accessTestSnap) Catalog() *catalog.Version  { return catalog.NewVersions().Take(0) }
 func (s *accessTestSnap) Check() error               { return nil }
 func (s *accessTestSnap) Cursor() (txn.Cursor, error) { return accessTestCursor{s}, nil }
+func (s *accessTestSnap) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
+	return nil, errors.New("the snapshot of the test holds no event")
+}
 
 func (s *accessTestSnap) ScanColumnar(table uint64, tenant string, oneTenant bool, lo, hi int64, _ map[uint32][][]byte, fn func(string, int64, uint64, []byte) error) error {
 	for i, r := range s.rows[table] {

@@ -178,8 +178,10 @@ type batchRun struct {
 	// the names and the descriptors of the tables that they drop.
 	keyDeletes map[string]bool
 	// ranges are the ranges of the keys that the statements delete, in
-	// order.
-	ranges []logentry.TableDeleteRange
+	// order. rangeCovers holds the row-level predicates matching those ranges
+	// so stateAt (whose row map keys are JSON key texts) also sees removals.
+	ranges      []logentry.TableDeleteRange
+	rangeCovers []func(ref rowRef, row []Value) bool
 	// created holds the statements that create a table.
 	created map[string]*syntax.CreateTable
 	// wrong holds what the entry lacks for the statements to run.
@@ -199,17 +201,24 @@ type batchRun struct {
 	// entries holds the last write of the batch to each key of a unique entry,
 	// 0x01 reverse bitmap entry, or row_id_map entry: true for a write, and
 	// false for a delete.
-	entries map[string]bool
+	entries        map[string]bool
+	rowIDMapValues map[string][]byte
+	revValues      map[string][]byte
+	rowIDCounters  map[string]bool
+	// expectedRowIDs tracks raw table_row keys whose UPDATE must preserve a
+	// specific internal row ID (including PK-moving UPDATEs).
+	expectedRowIDs map[string]uint64
 	// bitmapDeltas holds the buffered 0x00 forward bitmap chunk bit edits of
 	// the batch, mirroring txn/buffer.go.
 	bitmapDeltas map[string]*bitmapDeltaEdit
 	// rowIDs tracks the internal row ID of each raw table_row key modified
 	// within the batch so multi-statement batches reuse the same row ID.
 	rowIDs map[string]uint64
-	// transientRowIDs maps (tableID, tenantKey) to row IDs allocated and then
-	// deleted within the same batch (seen as deleted row_id_map keys not in m.rows).
-	transientRowIDs map[transientKey][]uint64
-	transientInit   map[catalog.ObjectID]bool
+	// newRowIDs maps (tableID, tenantKey) to all newly allocated row IDs in
+	// b.ch in ascending allocation order (combining surviving new rows in
+	// b.ch.stored and deleted transient row_id_map entries).
+	newRowIDs     map[transientKey][]uint64
+	newRowIDsInit map[catalog.ObjectID]bool
 	// selfDeletes is the number of the statements of the batch that deleted
 	// a row and a row whose link names it.
 	selfDeletes int
@@ -263,8 +272,10 @@ func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, writes: map[rowRef]batchWrite{}, keyDeletes: map[string]bool{},
 		created: map[string]*syntax.CreateTable{}, ids: anyVolatile{},
 		numbers: map[string][]Value{}, counters: map[string]bool{}, entries: map[string]bool{},
-		bitmapDeltas: map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},
-		transientRowIDs: map[transientKey][]uint64{}, transientInit: map[catalog.ObjectID]bool{},
+		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
+		expectedRowIDs: map[string]uint64{},
+		bitmapDeltas:   map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},
+		newRowIDs:     map[transientKey][]uint64{}, newRowIDsInit: map[catalog.ObjectID]bool{},
 	}
 }
 
@@ -372,6 +383,12 @@ func (b *batchRun) removed(table catalog.ObjectID, key, ref string) bool {
 	if _, ok := b.writes[rowRef{table: table, key: ref}]; ok {
 		return false
 	}
+	if sr, ok := b.m.rows[table][key]; ok {
+		rr := rowRef{table: table, key: ref}
+		if slices.ContainsFunc(b.rangeCovers, func(c func(rowRef, []Value) bool) bool { return c(rr, sr.values) }) {
+			return true
+		}
+	}
 	return slices.ContainsFunc(b.ranges, func(r logentry.TableDeleteRange) bool {
 		return keyspace.Span{Start: r.Lower, End: r.Upper}.Contains([]byte(key))
 	})
@@ -391,6 +408,7 @@ func (b *batchRun) exists(t *catalog.Table, ref string) bool {
 // statements before it to the rows for which covers holds: the rows in the
 // ranges.
 func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, row []Value) bool) {
+	b.rangeCovers = append(b.rangeCovers, covers)
 	for ref, w := range b.writes {
 		if covers(ref, w.row) {
 			delete(b.writes, ref)
@@ -401,6 +419,34 @@ func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, r
 		for key := range b.entries {
 			if span.Contains([]byte(key)) {
 				delete(b.entries, key)
+				delete(b.rowIDMapValues, key)
+				delete(b.revValues, key)
+			}
+		}
+		for key := range b.rowIDCounters {
+			if span.Contains([]byte(key)) {
+				delete(b.rowIDCounters, key)
+			}
+		}
+		for key := range b.expectedRowIDs {
+			if span.Contains([]byte(key)) {
+				delete(b.expectedRowIDs, key)
+			}
+		}
+		for key := range b.rowIDs {
+			if span.Contains([]byte(key)) {
+				delete(b.rowIDs, key)
+			}
+		}
+		for tid := range b.newRowIDsInit {
+			if span.Contains(keyspace.RowIdMapGroupSpan(uint64(tid)).Start) ||
+				keyspace.RowIdMapGroupSpan(uint64(tid)).Contains(span.Start) {
+				delete(b.newRowIDsInit, tid)
+				for tk := range b.newRowIDs {
+					if tk.table == tid {
+						delete(b.newRowIDs, tk)
+					}
+				}
 			}
 		}
 		for key := range b.bitmapDeltas {
@@ -717,14 +763,26 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			return nil, &failError{fails: fails, what: "the UPDATE of the table " + name}
 		}
 		b.fails |= fails
-		changes := make([]rowChange, len(next))
+		newKeys := make([]string, len(next))
 		for k, row := range next {
 			key, err := rowKey(t, row)
 			if err != nil {
 				return nil, err
 			}
+			newKeys[k] = key
+		}
+		// Phase 1: remove moved old keys so rows can swap or shift primary keys.
+		for k, key := range newKeys {
 			if key != rows[k].key {
-				return nil, fmt.Errorf("%w: an UPDATE of the primary key", errNotRun)
+				b.writes[rowRef{table: t.ID, key: rows[k].key}] = batchWrite{row: rows[k].row, deleted: true}
+			}
+		}
+		// Phase 2: write updated rows, rejecting primary key collisions.
+		changes := make([]rowChange, len(next))
+		for k, row := range next {
+			key := newKeys[k]
+			if key != rows[k].key && b.exists(t, key) {
+				return nil, &failError{fails: failUnique | b.fails, what: "the UPDATE of the table " + name}
 			}
 			b.writes[rowRef{table: t.ID, key: key}] = batchWrite{row: row}
 			changes[k] = rowChange{old: rows[k].row, new: row}

@@ -1,9 +1,15 @@
 package harness
 
 import (
+	"maps"
+	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 func TestCheckCatalogSyncAllowsUnknownDropCommittedAfterCreate(t *testing.T) {
@@ -78,4 +84,131 @@ func TestCheckCatalogSyncAllowsUnknownDropCommittedAfterCreate(t *testing.T) {
 			t.Fatalf("got violations %v, want 1 SH-3 violation", vs)
 		}
 	})
+}
+
+func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createRuleTables[0]}, // np
+			{SQL: createRuleTables[2]}, // ap
+			{SQL: createRuleTables[5]}, // bm
+			{SQL: createRuleTables[6]}, // tn_bm
+		}, key: ddlMarkerKey(1)},
+	}
+	_, _, merged := runScript(t, reqs, []Outcome{OK})
+	smBytes := merged.Tables[string(keyspace.ShardMapKey())]
+	if smBytes == "" {
+		t.Fatal("merged state missing ShardMap key")
+	}
+	sm, err := shardmap.Unmarshal([]byte(smBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedTbl := tableOf(t, merged, bmTable)
+	tenantTbl := tableOf(t, merged, tbmTable)
+	sharedDesc := merged.Tables[string(catalog.DescriptorKey(sharedTbl.ID))]
+	tenantDesc := merged.Tables[string(catalog.DescriptorKey(tenantTbl.ID))]
+
+	const tn = "tenant-a"
+	rightTenantShard := sm.ShardForTenant(tn)
+	wrongTenantShard := shardmap.GlobalID
+	if wrongTenantShard == rightTenantShard {
+		wrongTenantShard = "shard_1"
+	}
+	wrongSharedShard := "shard_1"
+
+	sharedFwd, err := keyspace.BitmapForwardKey(uint64(sharedTbl.ID), uint64(sharedTbl.Indexes[0].ID), keyspace.NoTenant(), keyspace.BitmapOf(keyspace.Int64(1)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedMap, err := keyspace.RowIdMapKey(uint64(sharedTbl.ID), keyspace.NoTenant(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedCtr, err := keyspace.RowIdCounterKey(uint64(sharedTbl.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kt := keyspace.ForTenant(tn)
+	tenantFwd, err := keyspace.BitmapForwardKey(uint64(tenantTbl.ID), uint64(tenantTbl.Indexes[0].ID), kt, keyspace.BitmapOf(keyspace.Int64(1)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantMap, err := keyspace.RowIdMapKey(uint64(tenantTbl.ID), kt, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantCtr, err := keyspace.RowIdCounterKey(uint64(tenantTbl.ID), kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var ch bitmap.Chunk
+	ch.Set(1)
+	chunkVal := string(ch.Encode())
+
+	baseLayers := func() map[string]Model {
+		meta := map[string]string{
+			string(keyspace.ShardMapKey()):              smBytes,
+			string(catalog.DescriptorKey(sharedTbl.ID)): sharedDesc,
+			string(catalog.DescriptorKey(tenantTbl.ID)): tenantDesc,
+		}
+		m := map[string]Model{
+			shardmap.MetaID:   {Tables: meta},
+			shardmap.GlobalID: {Tables: map[string]string{}},
+			"shard_1":         {Tables: map[string]string{}},
+		}
+		if _, ok := m[rightTenantShard]; !ok {
+			m[rightTenantShard] = Model{Tables: map[string]string{}}
+		}
+		if _, ok := m[wrongTenantShard]; !ok {
+			m[wrongTenantShard] = Model{Tables: map[string]string{}}
+		}
+		return m
+	}
+
+	// Honest placement of all shared and tenanted bitmap keys passes with 0 violations.
+	honest := baseLayers()
+	honest[shardmap.GlobalID].Tables[string(sharedFwd)] = chunkVal
+	honest[shardmap.GlobalID].Tables[string(sharedMap)] = "pk"
+	honest[shardmap.GlobalID].Tables[string(sharedCtr)] = "00000001"
+	honest[rightTenantShard].Tables[string(tenantFwd)] = chunkVal
+	honest[rightTenantShard].Tables[string(tenantMap)] = "pk"
+	honest[rightTenantShard].Tables[string(tenantCtr)] = "00000001"
+	if vs := CheckShardPlacement(honest, nil); len(vs) > 0 {
+		t.Fatalf("CheckShardPlacement reported %v on honest placement, want none", vs)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		wrongShard string
+		key        []byte
+		wantWord   string
+	}{
+		{"misplaced shared index_entry", wrongSharedShard, sharedFwd, "index"},
+		{"misplaced shared row_id_map", wrongSharedShard, sharedMap, "row_id_map"},
+		{"misplaced shared row_id_counter", wrongSharedShard, sharedCtr, "row_id_counter"},
+		{"misplaced tenanted index_entry", wrongTenantShard, tenantFwd, "index"},
+		{"misplaced tenanted row_id_map", wrongTenantShard, tenantMap, "row_id_map"},
+		{"misplaced tenanted row_id_counter", wrongTenantShard, tenantCtr, "row_id_counter"},
+		{"tenanted row_id_counter on meta", shardmap.MetaID, tenantCtr, "row_id_counter"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layers := baseLayers()
+			layers[tc.wrongShard] = Model{Tables: maps.Clone(layers[tc.wrongShard].Tables)}
+			layers[tc.wrongShard].Tables[string(tc.key)] = chunkVal
+			vs := CheckShardPlacement(layers, nil)
+			found := false
+			for _, v := range vs {
+				if v.Invariant == "SH-1" && strings.Contains(v.Message, tc.wantWord) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("CheckShardPlacement reported %v, want SH-1 mentioning %q", vs, tc.wantWord)
+			}
+		})
+	}
 }

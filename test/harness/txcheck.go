@@ -86,7 +86,8 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 	c := &txChecker{
 		ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, genRows: map[logentry.LSN][]genRow{}, numbers: map[logentry.LSN]map[string][]Value{},
-		given: map[string]map[string]logentry.LSN{}, skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{},
+		given: map[string]map[string]logentry.LSN{}, rowIDCounters: map[string]uint64{}, usedRowIDs: map[string]map[uint64]logentry.LSN{},
+		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{},
 		matchedLSN: map[int]logentry.LSN{},
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
 		multiShard: shardOf != nil, shardOf: shardOf,
@@ -159,6 +160,12 @@ type txChecker struct {
 	// gave, by the key of the counter and the text of the number.
 	numbers map[logentry.LSN]map[string][]Value
 	given   map[string]map[string]logentry.LSN
+	// rowIDCounters tracks the latest committed highest_row_id per
+	// row_id_counter key, and usedRowIDs tracks every committed newly allocated
+	// row_id per row_id_counter key until a TableDeleteRange removes that
+	// counter (DROP TABLE or PURGE TENANT).
+	rowIDCounters map[string]uint64
+	usedRowIDs    map[string]map[uint64]logentry.LSN
 	// scenes holds the scenes of the keys and of the rules of the tables.
 	scenes     Scenes
 	violations []Violation
@@ -283,6 +290,7 @@ func (c *txChecker) apply(cm Commit) error {
 		}
 	}
 	c.checkNumbers(cm.LSN, numbers, ch)
+	c.checkRowIDs(cm.LSN, ch)
 	switch {
 	case len(markers) > 1:
 		c.add("TX-2", "the committed entry at LSN %d has the markers %v of %d batches, and the entry of a transaction has one", cm.LSN, markers, len(markers))
@@ -757,12 +765,16 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		if slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
 			continue
 		}
-		// The create of a table with a link writes the definition of the
-		// target, which lists the links that name it.
-		if !slices.ContainsFunc(slices.Collect(maps.Values(ch.names)), func(child catalog.ObjectID) bool {
+		// The create or drop of a table with a link writes the definition of
+		// the target, which lists the links that name it.
+		createdChild := slices.ContainsFunc(slices.Collect(maps.Values(ch.names)), func(child catalog.ObjectID) bool {
 			ct := ch.tables[child]
 			return ct != nil && slices.ContainsFunc(ct.Columns, func(c catalog.Column) bool { return c.IsLink() && catalog.ObjectID(c.Type.Target().ID) == t.ID })
-		}) {
+		})
+		droppedChild := slices.ContainsFunc(slices.Collect(maps.Values(c.model.tables)), func(ct *catalog.Table) bool {
+			return b.dropped(ct) && slices.ContainsFunc(ct.Columns, func(c catalog.Column) bool { return c.IsLink() && catalog.ObjectID(c.Type.Target().ID) == t.ID })
+		})
+		if !createdChild && !droppedChild {
 			add("TX-2", "writes the descriptor of the object %d, which has no name of the entry", id)
 		}
 	}
@@ -833,6 +845,12 @@ func (c *txChecker) checkRowWrites(b *batchRun, ch *entryChanges, add func(invar
 	for _, ref := range sortedRefs(puts) {
 		if w, ok := b.writes[ref]; !ok || w.deleted {
 			add("TX-2", "writes %s, which no statement of the batch writes", describeRow(ref))
+		}
+	}
+	for _, rawKey := range slices.Sorted(maps.Keys(b.expectedRowIDs)) {
+		wantID := b.expectedRowIDs[rawKey]
+		if put, ok := ch.stored[rawKey]; ok && put.rowID != wantID {
+			add("TX-2", "changes row_id of %s on UPDATE from %d to %d", describeRow(rowRef{table: ch.rowTables[rawKey].ID, key: put.key}), wantID, put.rowID)
 		}
 	}
 	for _, ref := range sortedRefs(deleted) {
@@ -1431,6 +1449,8 @@ type txModel struct {
 	// rules holds the rules of each definition of a table that a check ran
 	// (rulesOf).
 	rules map[*catalog.Table]*tableRules
+	// fwdChunks holds the committed 0x00 forward bitmap chunk bytes by raw key.
+	fwdChunks map[string][]byte
 }
 
 // storedRow is a row that the Table / State layer holds: the text of its
@@ -1467,6 +1487,7 @@ func newTxModel() *txModel {
 	return &txModel{
 		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{}, rows: map[catalog.ObjectID]map[string]storedRow{},
 		keys: map[catalog.ObjectID]map[string]string{}, versions: map[string][]*tableVersion{}, rules: map[*catalog.Table]*tableRules{},
+		fwdChunks: map[string][]byte{},
 	}
 }
 
@@ -1529,13 +1550,14 @@ type entryChanges struct {
 	system bool
 	// entries holds the writes of the entry to the keys of unique entries,
 	// 0x00/0x01 bitmap index entries, and row_id_map entries: true for a write,
-	// and false for a delete.
-	entries map[string]bool
+	// and false for a delete. entryValues holds the raw value of each write.
+	entries     map[string]bool
+	entryValues map[string][]byte
 	// counters holds the values of the counters of the AUTO_INCREMENT
 	// columns that the entry writes, by their keys.
 	counters map[string][]byte
-	// rowIDCounters holds the row_id_counter keys written by the entry.
-	rowIDCounters map[string]bool
+	// rowIDCounters holds the values of the row_id_counter keys written by the entry.
+	rowIDCounters map[string][]byte
 }
 
 // decode returns the changes of the entry e on the state of m.
@@ -1543,7 +1565,7 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 	ch := &entryChanges{
 		names: map[string]catalog.ObjectID{}, tables: map[catalog.ObjectID]*catalog.Table{}, puts: map[string][]byte{}, rowTables: map[string]*catalog.Table{},
 		stored: map[string]storedRow{}, broken: map[string]error{}, deletedRows: map[string]rowRef{}, records: map[string][]byte{},
-		entries: map[string]bool{}, counters: map[string][]byte{}, rowIDCounters: map[string]bool{},
+		entries: map[string]bool{}, entryValues: map[string][]byte{}, counters: map[string][]byte{}, rowIDCounters: map[string][]byte{},
 	}
 	var rowPuts []logentry.TablePut
 	for _, eff := range e.Mutations {
@@ -1587,10 +1609,11 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.records[string(eff.Key)] = eff.Value
 			case isEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.entries[string(eff.Key)] = true
+				ch.entryValues[string(eff.Key)] = eff.Value
 			case bytes.HasPrefix(eff.Key, keys.AutoIncrement.Tag()):
 				ch.counters[string(eff.Key)] = eff.Value
 			case bytes.HasPrefix(eff.Key, keys.RowIdCounter.Tag()):
-				ch.rowIDCounters[string(eff.Key)] = true
+				ch.rowIDCounters[string(eff.Key)] = eff.Value
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
@@ -1601,6 +1624,7 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				continue
 			case isEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.entries[string(eff.Key)] = false
+				delete(ch.entryValues, string(eff.Key))
 				continue
 			}
 			ch.deletes = append(ch.deletes, eff.Key)
@@ -1755,6 +1779,11 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 				}
 			}
 		}
+		for key := range m.fwdChunks {
+			if span.Contains([]byte(key)) {
+				delete(m.fwdChunks, key)
+			}
+		}
 	}
 	for _, key := range ch.deletes {
 		switch {
@@ -1799,6 +1828,16 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 			m.putRow(t.ID, key, r)
 		}
 		tableChanged(t.ID)
+	}
+	for key, written := range ch.entries {
+		if !bytes.HasPrefix([]byte(key), keys.IndexEntry.Tag()) {
+			continue
+		}
+		if written {
+			m.fwdChunks[key] = bytes.Clone(ch.entryValues[key])
+		} else {
+			delete(m.fwdChunks, key)
+		}
 	}
 	for name := range changed {
 		id, ok := m.names[name]

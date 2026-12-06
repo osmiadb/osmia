@@ -390,6 +390,54 @@ func TestCheckRemovedKeysReportsARowThatAPurgeLeaves(t *testing.T) {
 	}
 }
 
+func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}, {SQL: createRuleTables[6]}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, tenant: tenantA, steps: []Step{
+			{SQL: "INSERT INTO " + tbmTable + " (id, cat, flag, tags, p, w) VALUES (?, ?, ?, ?, ?, ?)", Params: []Value{Int64Value(1), Int64Value(10), BoolValue(true), ArrayValue(Int64Value(1), Int64Value(2)), NullValue(), StringValue("a")}},
+			markerStepIn(tenantA, 2),
+		}},
+		{method: MethodExecuteTx, tenant: tenantA, steps: []Step{
+			{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tenantA)}},
+			markerStepIn(tenantA, 3),
+		}},
+	}
+	_, commits, layers := runScript(t, reqs, []Outcome{OK, OK, OK})
+	state := State{LSN: commits[len(commits)-1].LSN}
+	ins := commits[commitOf(t, commits, 2)]
+	purgeLSN := commits[commitOf(t, commits, 3)].LSN
+	tid := uint64(tableIDOf(t, commits, tbmTable))
+	kt := keyspace.ForTenant(tenantA)
+	mapSpan, err := keyspace.RowIdMapSpan(tid, kt.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrKey, err := keyspace.RowIdCounterKey(tid, kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapKey, mapVal := putIn(t, ins, mapSpan)
+	_, ctrVal := putIn(t, ins, keySpan(ctrKey))
+	at := fmt.Sprintf("of the committed entry at LSN %d deleted, and no later entry puts", purgeLSN)
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		val  string
+	}{
+		{"leftover row_id_map", []byte(mapKey), mapVal},
+		{"leftover row_id_counter", ctrKey, ctrVal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := Model{Tables: maps.Clone(layers.Tables), Streams: layers.Streams}
+			m.Tables[string(tc.key)] = tc.val
+			vs := CheckRemovedKeys(commits, state, m)
+			if len(vs) != 1 || vs[0].Invariant != "TX-2" || !strings.Contains(vs[0].Message, fmt.Sprintf("has the key %x", tc.key)) || !strings.Contains(vs[0].Message, at) {
+				t.Errorf("CheckRemovedKeys reported %v, want one violation of TX-2 for %x saying %q", vs, tc.key, at)
+			}
+		})
+	}
+}
+
 func TestCountKillsAfterPurgeCountsALifeWhoseLastBatchPurged(t *testing.T) {
 	ops, commits, _, _ := tenantScript(t)
 	c, err := checkTransactions(ops, commits)

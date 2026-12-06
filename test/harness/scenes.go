@@ -147,6 +147,20 @@ const (
 	// across server clock advances exceeding the 5-minute SNAPSHOT_EXPIRED
 	// limit between pages.
 	SceneSQLCLIPaginationPastSnapshotLimit = "sql_cli_pagination_past_snapshot_limit"
+	// SceneBitmapIndexConcurrentWrites is concurrent INSERT, UPDATE, and DELETE
+	// operations by multiple workers on the same multi-index bitmap table and
+	// tenant updating multiple single-column bitmap indexes while preserving
+	// row_id non-reuse.
+	SceneBitmapIndexConcurrentWrites = "bitmap_index_concurrent_writes"
+	// SceneBitmapPaginatedMultiFilterOverlapsWrites is a multi-page paginated
+	// read combining multiple single-column bitmap conditions and ORDER BY that
+	// overlaps concurrent target-row INSERT and DELETE operations on the same
+	// table and tenant.
+	SceneBitmapPaginatedMultiFilterOverlapsWrites = "bitmap_paginated_multi_filter_overlaps_writes"
+	// SceneBitmapWorkingMemoryLimitExceeded is a bitmap combination query
+	// failing with SIZE_LIMIT_EXCEEDED (limit=statement_memory) while
+	// concurrent requests on other workers continue cleanly.
+	SceneBitmapWorkingMemoryLimitExceeded = "bitmap_working_memory_limit_exceeded"
 )
 
 // The scenes of the storage engine of the Table / State layer. The harness
@@ -207,6 +221,7 @@ var TxSceneNames = []string{
 	SceneInteractiveConflict, SceneCutAfterCommit, SceneResendUnknown, SceneSameKeyAtOnce,
 	SceneResendAfterTTL, SceneBeginWaitsForKey, SceneSameKeyOtherTenant, SceneCrossTenantMultiShardQuery,
 	ScenePaginatedQueryOverlapsWrites, SceneInteractiveSameSnapshotPagination, SceneSQLCLIPaginationPastSnapshotLimit,
+	SceneBitmapIndexConcurrentWrites, SceneBitmapPaginatedMultiFilterOverlapsWrites, SceneBitmapWorkingMemoryLimitExceeded,
 }
 
 // SceneNames are the names of the scenes that CountScenes counts.
@@ -311,6 +326,7 @@ func countTxScenes(ops []Op, events int) Scenes {
 		SceneTxConflict: 0, SceneBatchUnknown: 0, SceneDDLAndDML: 0, SceneCreatesOfOneName: 0, SceneTenantsOverlap: 0, SceneDDLDMLMixRejected: 0, SceneTenantSharedRejected: 0, ScenePurgeAndWrites: 0,
 		SceneInteractiveConflict: 0, SceneCutInRequest: 0, SceneCutAfterCommit: 0, SceneCrossTenantMultiShardQuery: 0,
 		ScenePaginatedQueryOverlapsWrites: 0,
+		SceneBitmapIndexConcurrentWrites: 0, SceneBitmapPaginatedMultiFilterOverlapsWrites: 0, SceneBitmapWorkingMemoryLimitExceeded: 0,
 	}
 	type batch struct {
 		op        Op
@@ -320,21 +336,22 @@ func countTxScenes(ops []Op, events int) Scenes {
 		// purged are the tenants of the PURGE TENANT statements.
 		purged []string
 	}
-	type insDelWrite struct {
+	type tableWrite struct {
 		worker, life, invoked, end int
-		tenant                     string
-		tables                     []string
+		tenant, table              string
+		ins, upd, del              bool
 	}
 	type pageChainSpan struct {
 		worker, life, start, end int
 		tenant, table            string
 		pages                    int
+		multiBitmapFilter        bool
 	}
 	type chainIDKey struct {
 		life, worker, chain int
 	}
 	var batches []batch
-	var insDelWrites []insDelWrite
+	var tableWrites []tableWrite
 	pageChains := map[chainIDKey]*pageChainSpan{}
 	for _, op := range ops {
 		if op.Request == nil {
@@ -363,22 +380,36 @@ func countTxScenes(ops []Op, events int) Scenes {
 			if tbl := queryTargetTable(op.Request.Steps[0].SQL); tbl != "" {
 				ck := chainIDKey{life: op.Request.Life, worker: op.Worker, chain: op.Request.PageChain}
 				sp := pageChains[ck]
+				mbf := hasMultiBitmapFilter(op.Request.Steps[0].SQL, tbl)
 				if sp == nil {
-					sp = &pageChainSpan{worker: op.Worker, life: op.Request.Life, start: op.Invoked, end: end, tenant: op.Request.Tenant, table: tbl}
+					sp = &pageChainSpan{worker: op.Worker, life: op.Request.Life, start: op.Invoked, end: end, tenant: op.Request.Tenant, table: tbl, multiBitmapFilter: mbf}
 					pageChains[ck] = sp
 				} else {
 					sp.start = min(sp.start, op.Invoked)
 					sp.end = max(sp.end, end)
+					sp.multiBitmapFilter = sp.multiBitmapFilter || mbf
 				}
 				sp.pages++
 			}
 		}
 		if op.Request.Method == MethodExecuteTx || op.Request.Method == MethodTransaction {
-			if tbls := insertOrDeleteTables(op.Request.Steps); len(tbls) > 0 {
-				insDelWrites = append(insDelWrites, insDelWrite{
+			for tbl, kinds := range writeKindsByTable(op.Request.Steps) {
+				tableWrites = append(tableWrites, tableWrite{
 					worker: op.Worker, life: op.Request.Life, invoked: op.Invoked, end: end,
-					tenant: op.Request.Tenant, tables: tbls,
+					tenant: op.Request.Tenant, table: tbl,
+					ins: kinds.ins, upd: kinds.upd, del: kinds.del,
 				})
+			}
+		}
+		if op.Request.BitmapMemProbe && op.Outcome == Fail && op.Reason == reasons.SizeLimitExceeded.Reason() && op.ErrorLimit == "statement_memory" {
+			for _, other := range ops {
+				if other.Request == nil || other.Worker == op.Worker || other.Request.Life != op.Request.Life || other.Outcome != OK {
+					continue
+				}
+				if other.Ended >= op.Invoked {
+					s[SceneBitmapWorkingMemoryLimitExceeded]++
+					break
+				}
 			}
 		}
 		if op.Request.Method != MethodExecuteTx {
@@ -445,21 +476,181 @@ func countTxScenes(ops []Op, events int) Scenes {
 			s[ScenePurgeAndWrites]++
 		}
 	}
+	for i, a := range tableWrites {
+		if !isMultiBitmapTable(a.table) {
+			continue
+		}
+		hasIns, hasUpd, hasDel := a.ins, a.upd, a.del
+		otherOverlap := false
+		for j, b := range tableWrites {
+			if i == j || a.worker == b.worker || a.life != b.life || a.table != b.table || a.tenant != b.tenant || a.invoked > b.end || b.invoked > a.end {
+				continue
+			}
+			otherOverlap = true
+			hasIns = hasIns || b.ins
+			hasUpd = hasUpd || b.upd
+			hasDel = hasDel || b.del
+		}
+		if otherOverlap && hasIns && hasUpd && hasDel {
+			s[SceneBitmapIndexConcurrentWrites]++
+		}
+	}
 	for _, sp := range pageChains {
 		if sp.pages < 2 {
 			continue
 		}
-		for _, w := range insDelWrites {
-			if w.worker == sp.worker || w.life != sp.life || w.tenant != sp.tenant || sp.start > w.end || w.invoked > sp.end {
+		var hasIns, hasDel bool
+		for _, w := range tableWrites {
+			if w.worker == sp.worker || w.life != sp.life || w.tenant != sp.tenant || w.table != sp.table || sp.start > w.end || w.invoked > sp.end {
 				continue
 			}
-			if slices.Contains(w.tables, sp.table) {
-				s[ScenePaginatedQueryOverlapsWrites]++
-				break
-			}
+			hasIns = hasIns || w.ins
+			hasDel = hasDel || w.del
+		}
+		if hasIns || hasDel {
+			s[ScenePaginatedQueryOverlapsWrites]++
+		}
+		if sp.multiBitmapFilter && hasIns && hasDel {
+			s[SceneBitmapPaginatedMultiFilterOverlapsWrites]++
 		}
 	}
 	return s
+}
+
+type writeKindFlags struct {
+	ins, upd, del bool
+}
+
+// writeKindsByTable returns the non-marker target tables written by INSERT,
+// indexed-column UPDATE, or DELETE statements in steps.
+func writeKindsByTable(steps []Step) map[string]writeKindFlags {
+	var out map[string]writeKindFlags
+	for _, step := range steps {
+		p, err := syntax.Parse(step.SQL)
+		if err != nil {
+			continue
+		}
+		var name string
+		var ins, upd, del bool
+		switch st := p.Statement.(type) {
+		case *syntax.Insert:
+			name, ins = st.Table.Name.Name, true
+		case *syntax.Update:
+			name = st.Table.Name.Name
+			idxCols := multiBitmapIndexedColumns(name)
+			for _, a := range st.Set {
+				if slices.Contains(idxCols, a.Column.Name) {
+					upd = true
+					break
+				}
+			}
+		case *syntax.Delete:
+			if st.Table != nil {
+				name, del = st.Table.Name.Name, true
+			}
+		}
+		if name == "" || name == markerTable || name == tenantMarkerTable || (!ins && !upd && !del) {
+			continue
+		}
+		if out == nil {
+			out = map[string]writeKindFlags{}
+		}
+		f := out[name]
+		f.ins = f.ins || ins
+		f.upd = f.upd || upd
+		f.del = f.del || del
+		out[name] = f
+	}
+	return out
+}
+
+// multiBitmapIndexedColumns returns the single-column bitmap-indexed columns of
+// table when table has two or more single-column bitmap indexes in the harness
+// workload, or nil otherwise.
+func multiBitmapIndexedColumns(table string) []string {
+	switch table {
+	case bmTable, tbmTable:
+		return []string{"cat", "flag", "tags", "p"}
+	}
+	if table == "" || table == "t0" || table == tenantTablePrefix+"0" || table == markerTable || table == tenantMarkerTable {
+		return nil
+	}
+	if strings.HasPrefix(table, "t") || strings.HasPrefix(table, "d") {
+		if !slices.Contains([]string{npTable, ncTable, apTable, acTable, emTable}, table) {
+			return []string{"b", "n"}
+		}
+	}
+	return nil
+}
+
+// isMultiBitmapTable reports whether table has two or more single-column bitmap
+// indexes in the harness workload.
+func isMultiBitmapTable(table string) bool {
+	return len(multiBitmapIndexedColumns(table)) >= 2
+}
+
+// hasMultiBitmapFilter reports whether sql is a single-table SELECT with
+// ORDER BY whose WHERE clause references two or more distinct single-column
+// bitmap-indexed columns of table.
+func hasMultiBitmapFilter(sql, table string) bool {
+	idxCols := multiBitmapIndexedColumns(table)
+	if len(idxCols) < 2 {
+		return false
+	}
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return false
+	}
+	q, ok := p.Statement.(*syntax.Query)
+	if !ok || len(q.Selects) != 1 || len(q.OrderBy) == 0 || q.Selects[0].Where == nil {
+		return false
+	}
+	seen := map[string]bool{}
+	var walk func(e syntax.Expr)
+	walk = func(e syntax.Expr) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *syntax.ColumnRef:
+			if len(x.Parts) > 0 {
+				col := x.Parts[len(x.Parts)-1].Name
+				if slices.Contains(idxCols, col) {
+					seen[col] = true
+				}
+			}
+		case *syntax.Chain:
+			for _, t := range x.Terms {
+				walk(t)
+			}
+		case *syntax.Binary:
+			walk(x.L)
+			walk(x.R)
+		case *syntax.Unary:
+			walk(x.X)
+		case *syntax.IsNull:
+			walk(x.X)
+		case *syntax.Between:
+			walk(x.X)
+			walk(x.Low)
+			walk(x.High)
+		case *syntax.In:
+			walk(x.X)
+			for _, v := range x.List {
+				walk(v)
+			}
+		case *syntax.Call:
+			for _, arg := range x.Args {
+				walk(arg)
+			}
+		case *syntax.ArrayLit:
+			for _, el := range x.Elems {
+				walk(el)
+			}
+		}
+	}
+	walk(q.Selects[0].Where)
+	return len(seen) >= 2
 }
 
 // queryTargetTable returns the single FROM table name of a paginated SELECT,
@@ -478,34 +669,6 @@ func queryTargetTable(sql string) string {
 		return ""
 	}
 	return name
-}
-
-// insertOrDeleteTables returns the distinct non-marker target table names of
-// INSERT or DELETE statements in steps.
-func insertOrDeleteTables(steps []Step) []string {
-	var out []string
-	for _, step := range steps {
-		p, err := syntax.Parse(step.SQL)
-		if err != nil {
-			continue
-		}
-		var name string
-		switch st := p.Statement.(type) {
-		case *syntax.Insert:
-			name = st.Table.Name.Name
-		case *syntax.Delete:
-			if st.Table != nil {
-				name = st.Table.Name.Name
-			}
-		}
-		if name == "" || name == markerTable || name == tenantMarkerTable {
-			continue
-		}
-		if !slices.Contains(out, name) {
-			out = append(out, name)
-		}
-	}
-	return out
 }
 
 // purgedTenant returns the tenant ID of the statement PURGE TENANT step of

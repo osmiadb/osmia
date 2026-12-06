@@ -182,6 +182,10 @@ const (
 // the other streams of the worker as they are.
 const streamPages uint64 = 1 << 38
 
+// streamBitmapMemProbe decides whether a run on a server schedules a bitmap
+// working-memory limit probe alongside concurrent worker traffic.
+const streamBitmapMemProbe uint64 = 1 << 39
+
 // Rand returns the stream of random numbers with the number stream.
 func (s Seed) Rand(stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(uint64(s), stream))

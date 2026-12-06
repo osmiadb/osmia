@@ -1,6 +1,14 @@
-# OsmiaDB
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo.svg">
+    <img alt="OsmiaDB" src="docs/assets/logo.svg" height="64">
+  </picture>
+</p>
 
-[English](README.md) | 日本語
+<p align="center">
+  <a href="README.md">English</a> | 日本語
+</p>
 
 *読み方は「オズミア・ディービー」（/ˈɑːzmiə ˌdiːˈbiː/）です。*
 
@@ -11,7 +19,11 @@
 > [!WARNING]
 > OsmiaDB は現在も活発に開発中であり、まだ安定版をリリースしていません。最初の安定版までは、設計、SQL、API が変わる可能性があります。[開発状況](#開発状況)と[ロードマップ](docs/roadmap.ja.md)を参照してください。
 
-![一般的なバックエンドの構成と OsmiaDB を使った構成の比較](docs/assets/stack-ja.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-ja-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/stack-ja.svg">
+  <img alt="一般的なバックエンドの構成と OsmiaDB を使った構成の比較" src="docs/assets/stack-ja.svg">
+</picture>
 
 ## もう保守しなくてよい配管
 
@@ -248,7 +260,11 @@ OsmiaDB は、ユーザー・ワークスペース・ショップ・AI エージ
 
 OsmiaDB は、**整合性と安全性**を最優先し、その次に単純さ、その次に性能を置きます。クラッシュ、ディスク障害、時計のズレ、ネットワーク障害といったデータベースで最も不安な場面を本番とまったく同じエンジン上で徹底検証できるよう、内部を上から下への一方向レイヤーで設計しています。
 
-![OsmiaDB のレイヤー構成と保存・読み出しの流れ](docs/assets/layers-ja.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/layers-ja-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/layers-ja.svg">
+  <img alt="OsmiaDB のレイヤー構成と保存・読み出しの流れ" src="docs/assets/layers-ja.svg">
+</picture>
 
 この構造が、本番運用で次の安心につながります。
 

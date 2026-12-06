@@ -1,6 +1,14 @@
-# OsmiaDB
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo.svg">
+    <img alt="OsmiaDB" src="docs/assets/logo.svg" height="64">
+  </picture>
+</p>
 
-English | [日本語](README.ja.md)
+<p align="center">
+  English | <a href="README.ja.md">日本語</a>
+</p>
 
 *Pronounced /ˈɑːzmiə ˌdiːˈbiː/.*
 
@@ -11,7 +19,11 @@ Save data, publish events, and schedule future work in one atomic transaction. D
 > [!WARNING]
 > OsmiaDB is under active development and has no stable release yet. Until the first stable release, the design, SQL, and APIs can change. See [Status](#status) and the [roadmap](docs/roadmap.ja.md).
 
-![Typical backend stack vs With OsmiaDB](docs/assets/stack-en.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-en-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/stack-en.svg">
+  <img alt="Typical backend stack vs With OsmiaDB" src="docs/assets/stack-en.svg">
+</picture>
 
 ## What disappears from your stack
 
@@ -248,7 +260,11 @@ OsmiaDB fits any application where state, history, and background work belong to
 
 OsmiaDB puts **correctness and safety first**, then simplicity, then performance. Its architecture is structured in clean one-way layers so the scariest failure modes in a database — crashes, disk errors, clock jumps, and network faults — can be tested thoroughly on the exact engine you run in production.
 
-![OsmiaDB Layered Architecture and Data Flow](docs/assets/layers-en.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/layers-en-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/layers-en.svg">
+  <img alt="OsmiaDB Layered Architecture and Data Flow" src="docs/assets/layers-en.svg">
+</picture>
 
 Here is what this structure means for you in production:
 

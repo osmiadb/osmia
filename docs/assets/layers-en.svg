@@ -1,99 +1,103 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 620" width="880" height="620" role="img" aria-label="OsmiaDB Layered Architecture &amp; Data Flow">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-label="Architecture &amp; Data Flow">
   <defs>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#f59e0b"/>
+    <filter id="soft-shadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="rgba(15, 23, 42, 0.04)"/>
+    </filter>
+    <marker id="arr-write" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="#2440ab" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#38bdf8"/>
+    <marker id="arr-read" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="#0f827c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
   <style>
-    text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Hiragino Sans', 'Noto Sans JP', sans-serif; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    text { font-family: 'Ubuntu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Hiragino Sans', 'Noto Sans JP', sans-serif; }
+    .mono { font-family: 'Ubuntu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   </style>
 
-  <!-- Canvas -->
-  <rect x="0.75" y="0.75" width="878.5" height="618.5" rx="12" fill="#11161f" stroke="#2b3545" stroke-width="1.5"/>
+  <!-- Outer Canvas -->
+  <rect x="0.75" y="0.75" width="918.5" height="558.5" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
 
   <!-- Header & Legend -->
-  <text x="24" y="35" fill="#9aa4b2" font-size="13.5" font-weight="700">OsmiaDB Layered Architecture &amp; Data Flow</text>
-  <line x1="590" y1="31" x2="614" y2="31" stroke="#f59e0b" stroke-width="2.5"/>
-  <text x="622" y="35" fill="#9aa4b2" font-size="11.5" font-weight="500">Write path</text>
-  <line x1="734" y1="31" x2="758" y2="31" stroke="#38bdf8" stroke-width="2.5"/>
-  <text x="766" y="35" fill="#9aa4b2" font-size="11.5" font-weight="500">Snapshot read path</text>
+  <text x="36" y="40" fill="#0f172a" font-size="14" font-weight="700">Architecture &amp; Data Flow</text>
+  <circle cx="654" cy="36" r="4" fill="#2440ab"/>
+  <text x="666" y="40" fill="#1d3591" font-size="11.5" font-weight="600">Write path</text>
+  <circle cx="754" cy="36" r="4" fill="#0f827c"/>
+  <text x="766" y="40" fill="#0c6b66" font-size="11.5" font-weight="600">Snapshot read</text>
 
-  <!-- Client pill -->
-  <rect x="290" y="52" width="300" height="36" rx="18" fill="#1d2636" stroke="#39465c" stroke-width="1.4"/>
-  <text x="440" y="75" text-anchor="middle" fill="#f0f6fc" font-size="13" font-weight="700">Client (gRPC / HTTP+JSON)</text>
+  <!-- Client -->
+  <rect x="336" y="56" width="248" height="36" rx="18" fill="#ffffff" stroke="#d6dfec" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="460" y="79" text-anchor="middle" fill="#0f172a" font-size="12.5" font-weight="700">Client <tspan fill="#64748b" font-weight="500" class="mono">· gRPC / HTTP+JSON</tspan></text>
 
   <!-- Client -> API / Router -->
-  <line x1="370" y1="88" x2="370" y2="112" stroke="#f59e0b" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <text x="358" y="105" text-anchor="end" fill="#fbbf24" font-size="11" font-weight="600">Write</text>
-  <line x1="510" y1="88" x2="510" y2="112" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
-  <text x="522" y="105" text-anchor="start" fill="#7dd3fc" font-size="11" font-weight="600">Read</text>
+  <line x1="398" y1="92" x2="398" y2="118" stroke="#2440ab" stroke-width="2" marker-end="url(#arr-write)"/>
+  <text x="386" y="109" text-anchor="end" fill="#1d3591" font-size="11" font-weight="700">Write</text>
+  <line x1="522" y1="92" x2="522" y2="118" stroke="#0f827c" stroke-width="2" marker-end="url(#arr-read)"/>
+  <text x="534" y="109" text-anchor="start" fill="#0c6b66" font-size="11" font-weight="700">Read</text>
 
   <!-- API / Router -->
-  <rect x="24" y="116" width="832" height="54" rx="9" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="44" y="139" fill="#f0f6fc" font-size="13.5" font-weight="700">API / Router</text>
-  <text x="44" y="158" fill="#9aa4b2" font-size="11.5">Authentication, request validation &amp; transparent shard routing</text>
+  <rect x="36" y="122" width="848" height="48" rx="10" fill="#ffffff" stroke="#d6dfec" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="60" y="151" fill="#0f172a" font-size="13.5" font-weight="700">API / Router</text>
+  <text x="236" y="151" fill="#64748b" font-size="12">Auth · Transparent shard routing</text>
 
-  <!-- API / Router -> Query Processor -->
-  <line x1="370" y1="170" x2="370" y2="192" stroke="#f59e0b" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <line x1="510" y1="170" x2="510" y2="192" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <!-- API -> Query Processor -->
+  <line x1="398" y1="170" x2="398" y2="192" stroke="#2440ab" stroke-width="2" marker-end="url(#arr-write)"/>
+  <line x1="522" y1="170" x2="522" y2="192" stroke="#0f827c" stroke-width="2" marker-end="url(#arr-read)"/>
 
   <!-- Query Processor -->
-  <rect x="24" y="196" width="832" height="54" rx="9" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="44" y="219" fill="#f0f6fc" font-size="13.5" font-weight="700">Query Processor</text>
-  <text x="44" y="238" fill="#9aa4b2" font-size="11.5">Stateless SQL parsing, planning &amp; execution against a consistent Snapshot</text>
+  <rect x="36" y="196" width="848" height="48" rx="10" fill="#ffffff" stroke="#d6dfec" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="60" y="225" fill="#0f172a" font-size="13.5" font-weight="700">Query Processor</text>
+  <text x="236" y="225" fill="#64748b" font-size="12">Stateless SQL parsing, planning &amp; Snapshot reads</text>
 
   <!-- Query Processor -> Adjudicator -->
-  <line x1="312" y1="250" x2="312" y2="278" stroke="#f59e0b" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <text x="324" y="268" fill="#fbbf24" font-size="11" font-weight="600">commit request (read ranges + candidate writes)</text>
+  <line x1="316" y1="244" x2="316" y2="274" stroke="#2440ab" stroke-width="2" marker-end="url(#arr-write)"/>
+  <text x="330" y="263" fill="#1d3591" font-size="11" font-weight="600" class="mono">commit request</text>
 
   <!-- Adjudicator -->
-  <rect x="24" y="282" width="584" height="56" rx="9" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="44" y="305" fill="#f0f6fc" font-size="13.5" font-weight="700">Adjudicator</text>
-  <text x="44" y="325" fill="#9aa4b2" font-size="11.5">Conflict check, commit order, timestamps &amp; IDs (leader memory only)</text>
+  <rect x="36" y="278" width="564" height="50" rx="10" fill="#eef3ff" stroke="#b9cbff" stroke-width="1.2"/>
+  <text x="60" y="308" fill="#1d3591" font-size="13.5" font-weight="700">Adjudicator</text>
+  <text x="200" y="308" fill="#334155" font-size="11.8">Conflict check · Commit order · Timestamps &amp; IDs</text>
 
   <!-- Adjudicator -> Journal -->
-  <line x1="312" y1="338" x2="312" y2="366" stroke="#f59e0b" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <text x="324" y="356" fill="#fbbf24" font-size="11" font-weight="600">committed entries (exact values)</text>
+  <line x1="316" y1="328" x2="316" y2="356" stroke="#2440ab" stroke-width="2" marker-end="url(#arr-write)"/>
+  <text x="330" y="346" fill="#1d3591" font-size="11" font-weight="600">committed entries</text>
 
   <!-- Journal -->
-  <rect x="24" y="370" width="584" height="56" rx="9" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="44" y="393" fill="#f0f6fc" font-size="13.5" font-weight="700">Journal</text>
-  <text x="44" y="413" fill="#9aa4b2" font-size="11.5">Persists &amp; replicates entries in LSN order (WAL / Raft)</text>
+  <rect x="36" y="360" width="564" height="50" rx="10" fill="#eef3ff" stroke="#b9cbff" stroke-width="1.2"/>
+  <text x="60" y="390" fill="#1d3591" font-size="13.5" font-weight="700">Journal</text>
+  <text x="200" y="390" fill="#334155" font-size="11.8">Durable WAL / Raft replication in LSN order</text>
 
   <!-- Journal -> Storage -->
-  <line x1="312" y1="426" x2="312" y2="454" stroke="#f59e0b" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <text x="324" y="444" fill="#fbbf24" font-size="11" font-weight="600">apply in LSN order</text>
+  <line x1="316" y1="410" x2="316" y2="438" stroke="#2440ab" stroke-width="2" marker-end="url(#arr-write)"/>
+  <text x="330" y="428" fill="#1d3591" font-size="11" font-weight="600">apply in LSN order</text>
 
   <!-- Snapshot Read Bypass -->
-  <line x1="678" y1="256" x2="678" y2="452" stroke="#38bdf8" stroke-width="2.2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
-  <rect x="694" y="318" width="154" height="72" rx="8" fill="#0e263b" stroke="#38bdf8" stroke-width="1"/>
-  <text x="771" y="340" text-anchor="middle" fill="#7dd3fc" font-size="12" font-weight="700">Snapshot reads</text>
-  <text x="771" y="359" text-anchor="middle" fill="#9aa4b2" font-size="10.5">bypass Adjudicator</text>
-  <text x="771" y="375" text-anchor="middle" fill="#9aa4b2" font-size="10.5">&amp; Journal</text>
+  <line x1="654" y1="250" x2="654" y2="436" stroke="#0f827c" stroke-width="2.2" marker-start="url(#arr-read)" marker-end="url(#arr-read)"/>
+  <rect x="678" y="308" width="194" height="72" rx="10" fill="#ebf9f7" stroke="#96ddd6" stroke-width="1.2"/>
+  <text x="775" y="332" text-anchor="middle" fill="#0c6b66" font-size="12.2" font-weight="700">Snapshot Read</text>
+  <text x="775" y="351" text-anchor="middle" fill="#334155" font-size="10.8">Bypasses Adjudicator</text>
+  <text x="775" y="367" text-anchor="middle" fill="#334155" font-size="10.8">&amp; Journal</text>
 
   <!-- Storage -->
-  <rect x="24" y="458" width="832" height="90" rx="9" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="44" y="480" fill="#f0f6fc" font-size="13.5" font-weight="700">Storage</text>
-  <text x="122" y="480" fill="#9aa4b2" font-size="11.5">Deterministic State Machine (no SQL re-execution) + consistent Snapshots</text>
+  <rect x="36" y="442" width="848" height="62" rx="11" fill="#ffffff" stroke="#b9cbff" stroke-width="1.3" filter="url(#soft-shadow)"/>
+  <text x="58" y="469" fill="#0f172a" font-size="13.5" font-weight="700">Storage</text>
+  <text x="58" y="489" fill="#64748b" font-size="10.8">Deterministic State Machine</text>
 
-  <rect x="44" y="492" width="252" height="44" rx="7" fill="#161d29" stroke="#39465c" stroke-width="1.1"/>
-  <text x="170" y="511" text-anchor="middle" fill="#f0f6fc" font-size="12" font-weight="700">KV Store</text>
-  <text x="170" y="527" text-anchor="middle" fill="#9aa4b2" font-size="10.5">Tables · Indexes · Catalog</text>
+  <rect x="348" y="452" width="166" height="42" rx="8" fill="#f6f9fe" stroke="#dce6f5" stroke-width="1"/>
+  <text x="431" y="470" text-anchor="middle" fill="#0f172a" font-size="11.8" font-weight="700">KV Store</text>
+  <text x="431" y="485" text-anchor="middle" fill="#64748b" font-size="10">Tables · Indexes</text>
 
-  <rect x="314" y="492" width="252" height="44" rx="7" fill="#161d29" stroke="#39465c" stroke-width="1.1"/>
-  <text x="440" y="511" text-anchor="middle" fill="#f0f6fc" font-size="12" font-weight="700">Columnar Store</text>
-  <text x="440" y="527" text-anchor="middle" fill="#9aa4b2" font-size="10.5">Append-Only · .cpart</text>
+  <rect x="526" y="452" width="168" height="42" rx="8" fill="#f6f9fe" stroke="#dce6f5" stroke-width="1"/>
+  <text x="610" y="470" text-anchor="middle" fill="#0f172a" font-size="11.8" font-weight="700">Columnar Store</text>
+  <text x="610" y="485" text-anchor="middle" fill="#64748b" font-size="10">Append-Only</text>
 
-  <rect x="584" y="492" width="252" height="44" rx="7" fill="#161d29" stroke="#39465c" stroke-width="1.1"/>
-  <text x="710" y="511" text-anchor="middle" fill="#f0f6fc" font-size="12" font-weight="700">Stream Store</text>
-  <text x="710" y="527" text-anchor="middle" fill="#9aa4b2" font-size="10.5">Events · Delivery state</text>
+  <rect x="706" y="452" width="164" height="42" rx="8" fill="#f6f9fe" stroke="#dce6f5" stroke-width="1"/>
+  <text x="788" y="470" text-anchor="middle" fill="#0f172a" font-size="11.8" font-weight="700">Stream Store</text>
+  <text x="788" y="485" text-anchor="middle" fill="#64748b" font-size="10">Events · Delivery</text>
 
   <!-- Environment -->
-  <rect x="24" y="562" width="832" height="44" rx="9" fill="#131924" stroke="#3f4b5f" stroke-width="1.3" stroke-dasharray="5 4"/>
-  <text x="44" y="588" fill="#f0f6fc" font-size="12.5" font-weight="700">Environment</text>
-  <text x="148" y="588" fill="#9aa4b2" font-size="11">Disk · Clock · Network · Object Storage · Randomness — isolated at the bottom (one-way top-down dependencies)</text>
+  <rect x="36" y="514" width="848" height="30" rx="8" fill="#f5f7fa" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3.5 3.5"/>
+  <text x="56" y="533" fill="#334155" font-size="11.2" font-weight="700">Environment</text>
+  <text x="150" y="533" fill="#64748b" font-size="10.8">Disk · Clock · Network · Object Storage · Randomness</text>
+  <text x="866" y="533" text-anchor="end" fill="#8292a8" font-size="10.5" font-weight="600">One-way ↓</text>
 </svg>

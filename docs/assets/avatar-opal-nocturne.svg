@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none" role="img" aria-label="OsmiaDB avatar (Opal Nocturne)">
+  <defs>
+    <linearGradient id="av1-bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1022"/>
+      <stop offset="55%" stop-color="#111833"/>
+      <stop offset="100%" stop-color="#0e1e36"/>
+    </linearGradient>
+    <radialGradient id="av1-aqua" cx="82%" cy="16%" r="58%">
+      <stop offset="0%" stop-color="#70dad2" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#70dad2" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="av1-rose" cx="18%" cy="86%" r="56%">
+      <stop offset="0%" stop-color="#e8789e" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#e8789e" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="av1-grain" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.65" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <clipPath id="av1-wing-clip">
+      <path d="M9 43 C12 22, 30 10, 54 11 C51 27, 36 37, 9 43 Z"/>
+      <path d="M16 48 C29 45, 41 39.5, 50 32.5 C48 46.5, 35 55, 16 48 Z"/>
+    </clipPath>
+    <linearGradient id="av1-wing-base" x1="8" y1="30" x2="55" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#607dff"/>
+      <stop offset="55%" stop-color="#68b8f8"/>
+      <stop offset="100%" stop-color="#91f0e4"/>
+    </linearGradient>
+    <radialGradient id="av1-wing-rose" cx="34" cy="54" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f58ab0" stop-opacity="0.82"/>
+      <stop offset="60%" stop-color="#f58ab0" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#f58ab0" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="av1-wing-sheen" cx="48" cy="12" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e2fdf9" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#e2fdf9" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#av1-bg)"/>
+  <rect width="512" height="512" fill="url(#av1-aqua)"/>
+  <rect width="512" height="512" fill="url(#av1-rose)"/>
+  <rect width="512" height="512" filter="url(#av1-grain)" opacity="0.048" style="mix-blend-mode:overlay"/>
+  <g transform="translate(47 40) scale(6.55)" clip-path="url(#av1-wing-clip)">
+    <rect x="8" y="10" width="47" height="45" fill="url(#av1-wing-base)"/>
+    <rect x="8" y="10" width="47" height="45" fill="url(#av1-wing-rose)"/>
+    <rect x="8" y="10" width="47" height="45" fill="url(#av1-wing-sheen)"/>
+  </g>
+</svg>

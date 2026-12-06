@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 412" width="920" height="412" role="img" aria-label="一般的なバックエンド構成 vs OsmiaDB の構成">
+  <defs>
+    <clipPath id="wing-c">
+      <path d="M9 43 C12 22, 30 10, 54 11 C51 27, 36 37, 9 43 Z"/>
+      <path d="M16 48 C29 45, 41 39.5, 50 32.5 C48 46.5, 35 55, 16 48 Z"/>
+    </clipPath>
+    <linearGradient id="wing-b" x1="8" y1="30" x2="55" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#607dff"/>
+      <stop offset="55%" stop-color="#68b8f8"/>
+      <stop offset="100%" stop-color="#91f0e4"/>
+    </linearGradient>
+    <radialGradient id="wing-r" cx="34" cy="54" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f58ab0" stop-opacity="0.78"/>
+      <stop offset="60%" stop-color="#f58ab0" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#f58ab0" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="rgba(0, 0, 0, 0.28)"/>
+    </filter>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-brand" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="#6c8cff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Ubuntu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Hiragino Sans', 'Noto Sans JP', sans-serif; }
+    .mono { font-family: 'Ubuntu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+
+  <!-- Outer Canvas -->
+  <rect x="0.75" y="0.75" width="918.5" height="410.5" rx="16" fill="#0d1117" stroke="#232e42" stroke-width="1.2"/>
+
+  <!-- Typical backend stack -->
+  <rect x="24" y="24" width="408" height="364" rx="12" fill="#121824" stroke="#1f293b" stroke-width="1"/>
+  <text x="44" y="50" fill="#94a3b8" font-size="12.5" font-weight="700">一般的なバックエンド構成</text>
+  <text x="412" y="50" text-anchor="end" fill="#7587a1" font-size="11">複数の基盤と連携コード</text>
+
+  <rect x="136" y="68" width="184" height="50" rx="10" fill="#161e2e" stroke="#263248" stroke-width="1"/>
+  <text x="228" y="98" text-anchor="middle" fill="#cbd5e1" font-size="13" font-weight="600">アプリ &amp; ワーカー</text>
+
+  <path d="M 174 118 L 174 139 Q 174 145 168 145 L 106 145 Q 100 145 100 151 L 100 164" fill="none" stroke="#64748b" stroke-width="1.25" marker-end="url(#arr-muted)"/>
+  <path d="M 356 168 L 356 151 Q 356 145 350 145 L 288 145 Q 282 145 282 139 L 282 122" fill="none" stroke="#64748b" stroke-width="1.25" marker-end="url(#arr-muted)"/>
+
+  <rect x="42" y="168" width="116" height="54" rx="9" fill="#161e2e" stroke="#263248" stroke-width="1"/>
+  <text x="100" y="191" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">OLTP DB</text>
+  <text x="100" y="208" text-anchor="middle" fill="#94a3b8" font-size="10.2">+ Outbox</text>
+
+  <line x1="158" y1="195" x2="176" y2="195" stroke="#64748b" stroke-width="1.2" marker-end="url(#arr-muted)"/>
+
+  <rect x="180" y="168" width="96" height="54" rx="9" fill="#161e2e" stroke="#263248" stroke-width="1"/>
+  <text x="228" y="199" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600">CDC / リレー</text>
+
+  <line x1="276" y1="195" x2="294" y2="195" stroke="#64748b" stroke-width="1.2" marker-end="url(#arr-muted)"/>
+
+  <rect x="298" y="168" width="116" height="54" rx="9" fill="#161e2e" stroke="#263248" stroke-width="1"/>
+  <text x="356" y="199" text-anchor="middle" fill="#cbd5e1" font-size="11.8" font-weight="600">キュー + DLQ</text>
+
+  <line x1="100" y1="222" x2="100" y2="294" stroke="#64748b" stroke-width="1.2" stroke-dasharray="3.5 3.5" marker-end="url(#arr-muted)"/>
+  <text x="112" y="263" fill="#94a3b8" font-size="10.2" font-style="italic">同期</text>
+
+  <line x1="356" y1="298" x2="356" y2="226" stroke="#64748b" stroke-width="1.2" stroke-dasharray="3.5 3.5" marker-end="url(#arr-muted)"/>
+
+  <rect x="42" y="298" width="166" height="58" rx="9" fill="#161e2e" stroke="#263248" stroke-width="1"/>
+  <text x="125" y="323" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">分析用 DB</text>
+  <text x="125" y="341" text-anchor="middle" fill="#94a3b8" font-size="10.2">履歴・集計</text>
+
+  <rect x="248" y="298" width="166" height="58" rx="9" fill="#161e2e" stroke="#263248" stroke-width="1"/>
+  <text x="331" y="323" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">スケジューラ</text>
+  <text x="331" y="341" text-anchor="middle" fill="#94a3b8" font-size="10.2">cron・タイマー</text>
+
+  <!-- Transition arrow -->
+  <circle cx="460" cy="206" r="16" fill="#161e2e" stroke="#2e3d57" stroke-width="1"/>
+  <line x1="453" y1="206" x2="466" y2="206" stroke="#6c8cff" stroke-width="1.8" marker-end="url(#arr-brand)"/>
+
+  <!-- With OsmiaDB -->
+  <text x="492" y="50" fill="#a8bfff" font-size="12.5" font-weight="700">OsmiaDB の構成</text>
+  <text x="892" y="50" text-anchor="end" fill="#94a3b8" font-size="11">単一バイナリで完結</text>
+
+  <rect x="572" y="68" width="240" height="54" rx="11" fill="#161e2e" stroke="#2a3852" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="692" y="92" text-anchor="middle" fill="#f1f5f9" font-size="13.5" font-weight="700">アプリ &amp; ワーカー</text>
+  <text x="692" y="110" text-anchor="middle" fill="#94a3b8" font-size="10.8">公式 SDK (osmiadb)</text>
+
+  <line x1="692" y1="128" x2="692" y2="180" stroke="#6c8cff" stroke-width="2" marker-start="url(#arr-brand)" marker-end="url(#arr-brand)"/>
+  <text x="708" y="150" fill="#a8bfff" font-size="11.5" font-weight="700">1 つの原子的トランザクション</text>
+  <text x="708" y="167" fill="#94a3b8" font-size="10.2" class="mono">gRPC / HTTP+JSON</text>
+
+  <!-- OsmiaDB single binary card -->
+  <rect x="488" y="186" width="408" height="198" rx="14" fill="#15203d" stroke="#334d94" stroke-width="1.3" filter="url(#soft-shadow)"/>
+
+  <g transform="translate(508 201) scale(0.48)" clip-path="url(#wing-c)">
+    <rect x="8" y="10" width="47" height="45" fill="url(#wing-b)"/>
+    <rect x="8" y="10" width="47" height="45" fill="url(#wing-r)"/>
+  </g>
+  <text x="542" y="222" fill="#a8bfff" font-size="15" font-weight="700" class="mono">osmia</text>
+  <rect x="782" y="204" width="94" height="22" rx="11" fill="#1f305c"/>
+  <text x="829" y="219" text-anchor="middle" fill="#a8bfff" font-size="10.5" font-weight="600">単一バイナリ</text>
+
+  <rect x="506" y="242" width="180" height="58" rx="9" fill="#0f172b" stroke="#283c73" stroke-width="1"/>
+  <text x="596" y="267" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="700">テーブル &amp; 索引</text>
+  <text x="596" y="285" text-anchor="middle" fill="#94a3b8" font-size="10" class="mono">TENANT BY · REF · TTL</text>
+
+  <rect x="698" y="242" width="180" height="58" rx="9" fill="#0f172b" stroke="#283c73" stroke-width="1"/>
+  <text x="788" y="267" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="700">Stream &amp; DLQ</text>
+  <text x="788" y="285" text-anchor="middle" fill="#94a3b8" font-size="10" class="mono">EMIT · ACK · リトライ</text>
+
+  <rect x="506" y="310" width="180" height="58" rx="9" fill="#0f172b" stroke="#283c73" stroke-width="1"/>
+  <text x="596" y="335" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="700">タイマー &amp; Schedule</text>
+  <text x="596" y="353" text-anchor="middle" fill="#94a3b8" font-size="10" class="mono">VISIBLE AFTER · cron</text>
+
+  <rect x="698" y="310" width="180" height="58" rx="9" fill="#0f172b" stroke="#283c73" stroke-width="1"/>
+  <text x="788" y="335" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="700">列指向の履歴</text>
+  <text x="788" y="353" text-anchor="middle" fill="#94a3b8" font-size="10">Append-Only · 集計</text>
+</svg>

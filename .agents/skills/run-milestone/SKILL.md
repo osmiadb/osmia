@@ -14,7 +14,8 @@ Drive the open issues of a milestone from foundation to green CI and completion 
 
 ## 1. Load the queue and pick the dispatch backend
 
-* Read the open issues of the GitHub milestone (`gh issue list --milestone "Milestone <n>: <name>" --state open --json number,title,labels,body`) and build the wave DAG from each issue's `Depends on` and `Touched paths`.
+* **One milestone at a time in roadmap order:** Even when a coupled group of milestones was planned upfront with open GitHub milestones and task issues, execute one milestone's DAG wave by wave in roadmap prerequisite order. Gate and complete the prerequisite milestone on `main` before starting the next milestone, unless [/docs/roadmap.ja.md](/docs/roadmap.ja.md) explicitly allows them to run in parallel.
+* Read the open issues of the GitHub milestone (`gh issue list --milestone "Milestone <n>: <name>" --state open --json number,title,labels,body`), review any newly opened `deferred` or `accepted` issues for this milestone ([/CONTRIBUTING.md](/CONTRIBUTING.md#at-the-start-of-a-milestone)), and build the wave DAG from each issue's `Depends on` and `Touched paths`.
 * Fix any open `regression` issue before dispatching feature work ([/CONTRIBUTING.md](/CONTRIBUTING.md#problem-issues)).
 * **Choose the worker backend once:**
   * **Orca `orchestration` available** (the `orchestration` skill is present or `ORCA_CLI_COMMAND` is set): load and follow the `orchestration` skill first (`skills get orchestration`, plus `references/coordinator-loop.md` and `references/parallel-start.md` as needed). Give each parallel writer `--worktree new-child --name <short-name>`, pass briefs via `--spec-file`, never create git worktrees by hand, never poll, and end your turn after starting a wave so Orca wakes you reactively.
@@ -43,7 +44,9 @@ Include in each self-contained brief:
 ## 4. Handle escalations without permitting workarounds
 
 * When a worker stops because `Design` conflicts with the codebase or because two failed fixes refuted a premise in `Design`, **never instruct the worker to add a special case or workaround**.
-* Inspect the touched code yourself, redesign the affected `Design` (and update any downstream `task` issues that share the assumption) from first principles, and dispatch a fresh worker or send the revised design.
+* Inspect the touched code yourself, redesign the affected `Design` (and update any downstream `task` issues, including in planned later milestones, that share the assumption) from first principles, and dispatch a fresh worker or send the revised design.
+* **Replace superseded pre-release internals cleanly:** OsmiaDB is pre-release until Milestone 29 ([/docs/roadmap.ja.md](/docs/roadmap.ja.md#途中の版の規則)). Aside from `buf breaking` `WIRE` rules on `proto/internal`, internal KV encodings, Go structs or interfaces, and storage helpers carry no backwards-compatibility obligation. When redesigning `Design` or answering structural questions, replace superseded internals cleanly instead of layering compatibility shims onto earlier milestones' shapes.
+* **Check architecture and adjacent coupled milestones:** Check [/docs/design/architecture.ja.md](/docs/design/architecture.ja.md) (including `参考` reference sections) and adjacent coupled milestones in [/docs/roadmap.ja.md](/docs/roadmap.ja.md) during escalation redesigns. Keep distinct domain concepts separate so implementation decisions do not bake in shortcuts that the next milestone immediately invalidates, while still keeping dead or untested future code out of `main`.
 * Answer reversible implementation questions yourself using [/docs/principles.ja.md](/docs/principles.ja.md). Escalate to the maintainer only for genuine `spec` blockers ([/AGENTS.md](/AGENTS.md#rules-for-the-specification)) or permissions outside your grant (such as merging when the maintainer gates merges).
 
 ## 5. Audit every worker PR adversarially before merge
@@ -51,7 +54,8 @@ Include in each self-contained brief:
 Never trust a worker's summary alone. Before approving or merging any worker PR:
 
 * Read `git diff` against `main` and check CI status at the exact PR head SHA.
-* **Prove or drop findings:** Block or send back a PR only for (a) a defect proven by a failing command or test at its head, (b) a broken specification promise, (c) a missing falsifiability check or harness scene required by the issue, or (d) a clear violation of `Design`, `Touched paths`, or [/AGENTS.md](/AGENTS.md). Ignore subjective style nitpicks and pre-existing issues on `main` outside the diff. "No findings" is a valid verdict.
+* **Prove or drop findings:** Block or send back a PR only for (a) a defect proven by a failing command or test at its head, (b) a broken specification promise, (c) a missing falsifiability check or harness scene required by the issue, or (d) a clear violation of `Design`, `Touched paths`, [/AGENTS.md](/AGENTS.md), or the architectural hygiene checks below. Ignore subjective style nitpicks and pre-existing issues on `main` outside the diff. "No findings" is a valid verdict.
+* **Audit architectural hygiene:** Cross-check the diff against [/docs/design/architecture.ja.md](/docs/design/architecture.ja.md) (including `参考` reference sections) and adjacent coupled milestones in [/docs/roadmap.ja.md](/docs/roadmap.ja.md). Flag PRs that bolt workarounds or compatibility shims onto superseded pre-release internals, collapse distinct domain concepts merely because their values coincide in the current milestone, or add dead, untested code for future milestones.
 * **Check `main` drift right before merge:** Fetch `main` and check whether `main` changed overlapping files, callers, dependencies, or CI checks since the PR's base. Rebase and re-run verification only when the merge result would otherwise land untested code.
 
 ## 6. Gate milestone completion

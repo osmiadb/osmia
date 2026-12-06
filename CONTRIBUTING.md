@@ -17,7 +17,7 @@ In this file, "milestone" means a milestone of the [roadmap](docs/roadmap.ja.md)
 ### Creating
 
 * Create one GitHub milestone for each milestone.
-* Create it when the milestone starts. Do not create the GitHub milestone of a later milestone.
+* Create it when the milestone starts. When a contiguous group of coupled milestones has settled roadmap scope and specifications, you may create their GitHub milestones together if one design avoids rework across them. Do not create a GitHub milestone for a later milestone whose roadmap scope or specification is not settled.
 * Name it `Milestone <n>: <name>`. `<name>` is the English translation of the name in the roadmap.
 * In the description, put only a link to the section of the milestone in the roadmap.
 * Do not set a due date.
@@ -34,12 +34,12 @@ There are seven kinds of issues. Each kind has one label.
 
 | Kind | Use | GitHub milestone | Label |
 | --- | --- | --- | --- |
-| Task | Planned work in the current milestone | The current milestone | `task` |
+| Task | Planned work in a milestone | Its milestone | `task` |
 | Spec | A contradiction or a gap in the specification | The current milestone | `spec` |
 | Bug | Code that does not agree with the specification | The current milestone | `bug` |
 | Regression | A completion condition of an earlier milestone stops passing | The milestone of that condition | `regression` |
 | Proposal | A proposed change to the specification, the code, the rules, or the tooling | None | `proposal` |
-| Deferred | Work that belongs to a later milestone | None | `deferred` |
+| Deferred | Work that belongs to a later milestone that is not yet planned | None | `deferred` |
 | Discussion | A question or feedback on the design | None | `discussion` |
 
 Spec, bug, and regression issues are problem issues. A problem issue is a problem that you find during work.
@@ -64,7 +64,7 @@ Spec, bug, and proposal issues need a maintainer's decision before anyone change
 * Give each new spec, bug, or proposal issue the `needs-decision` label.
 * If a maintainer has already agreed on the issue before it is created, give it the `accepted` label instead of `needs-decision`, and write the agreed direction in the issue.
 * When a maintainer accepts an issue, remove the `needs-decision` label and add the `accepted` label. If an agreed direction exists, write it in the issue.
-* When a maintainer accepts an issue for a later milestone, make it a deferred issue instead. Remove `needs-decision` and do not add `accepted`.
+* When a maintainer accepts an issue for a later milestone that is not yet planned, make it a deferred issue instead. Remove `needs-decision` and do not add `accepted`.
 * When a maintainer rejects an issue, close it.
 * Do not start work on a spec, bug, or proposal issue unless it has the `accepted` label. If it has neither `needs-decision` nor `accepted`, treat it as waiting for a decision.
 * An `accepted` issue means a maintainer agrees that someone may work on it and open a pull request. The pull request still needs review before it is merged.
@@ -77,7 +77,7 @@ Spec, bug, and proposal issues need a maintainer's decision before anyone change
 * In the issue, link to the specification, state the implementation design and the verification plan when they are not trivial, and write the closing condition.
 * State the closing condition by the promises, the boundary and concurrency cases, and the tests that check them, not only that the feature runs.
 * When the task closes, keep any enduring explanation of how the code works in the package documentation, not in the specification.
-* Give it the GitHub milestone of the current milestone.
+* Create task issues only for a milestone that has a GitHub milestone. Give each task issue the GitHub milestone of its milestone.
 
 ### Problem issues
 
@@ -91,7 +91,7 @@ Create one problem issue for each problem that you find during work. The [table 
 
 ### Proposal issues
 
-Use a proposal issue for a concrete change that is neither a problem in the current specification or code nor planned work in the current milestone. Examples are a new feature, a design change, a change to the repository rules, or a change to CI or tooling.
+Use a proposal issue for a concrete change that is neither a problem in the current specification or code nor planned work in a milestone. Examples are a new feature, a design change, a change to the repository rules, or a change to CI or tooling.
 
 * Follow the rules in [Decision labels](#decision-labels).
 * Do not give a proposal issue a GitHub milestone.
@@ -99,7 +99,7 @@ Use a proposal issue for a concrete change that is neither a problem in the curr
 
 ### Deferred issues
 
-* When you find work that belongs to a later milestone, create a deferred issue. Give it the `deferred` label. Do not give it a GitHub milestone.
+* When you find work that belongs to a later milestone that is not yet planned, create a deferred issue. Give it the `deferred` label. Do not give it a GitHub milestone.
 * In the issue, write the precondition of the work. The precondition is a link to the section of the specification that must be built first.
 * Do not write a milestone number in the issue. The number can change, and the precondition does not.
 * If you cannot name the precondition, create a spec issue for a gap in the specification instead.
@@ -112,10 +112,10 @@ Use a proposal issue for a concrete change that is neither a problem in the curr
 
 ### At the start of a milestone
 
-* Review every open deferred issue.
-* If the precondition of a deferred issue is in the scope of the current milestone, take the issue into the milestone. Remove the `deferred` label. Give it the label of its new kind and the GitHub milestone. If the new kind is `spec` or `bug`, also add the `accepted` label.
+* When you start a milestone, or when you plan a contiguous group of coupled milestones together, review every open deferred issue.
+* If the precondition of a deferred issue is in the scope of one of those milestones, take the issue into that milestone. Remove the `deferred` label. Give it the label of its new kind and that GitHub milestone. If the new kind is `spec` or `bug`, also add the `accepted` label.
 * Leave the other deferred issues as they are.
-* Review every open `accepted` proposal, spec, and bug issue without a GitHub milestone. Either take it into the current milestone, convert it to a deferred issue if it belongs to a later milestone, or close it if its closing condition already holds.
+* Review every open `accepted` proposal, spec, and bug issue without a GitHub milestone. Take it into one of those milestones, convert it to a deferred issue if it belongs to a later milestone that is not yet planned, or close it if its closing condition already holds.
 * Before you close the GitHub milestone of [Milestone 35](docs/roadmap.ja.md#milestone-35全体の検証), close or take in every deferred issue. No deferred issue is open after that.
 
 ### What is not an issue

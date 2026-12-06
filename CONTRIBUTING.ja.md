@@ -17,7 +17,7 @@
 ### 作り方
 
 * Milestone 1 つにつき、GitHub Milestone を 1 つ作る。
-* GitHub Milestone は、その Milestone を始めるときに作る。後の Milestone の GitHub Milestone は、作らない。
+* GitHub Milestone は、その Milestone を始めるときに作る。密接につながる連続した Milestone 群のロードマップの範囲と仕様がすでに固まっており、1 つの設計で Milestone をまたぐ手戻りを防げるときは、それらの GitHub Milestone をまとめて作ってもよい。ロードマップの範囲や仕様が固まっていない後の Milestone の GitHub Milestone は、作らない。
 * 名前は `Milestone <n>: <name>` とする。`<name>` は、ロードマップの名前の英訳である。
 * 説明には、ロードマップのその Milestone の節へのリンクだけを置く。
 * 期日は付けない。
@@ -34,12 +34,12 @@ issue には、7 つの種類がある。種類ごとに、ラベルが 1 つあ
 
 | 種類 | 使い道 | GitHub Milestone | ラベル |
 | --- | --- | --- | --- |
-| タスクの issue | 今の Milestone で計画した作業 | 今の Milestone | `task` |
+| タスクの issue | Milestone で計画した作業 | その Milestone | `task` |
 | 仕様の issue | 仕様の矛盾、または抜け | 今の Milestone | `spec` |
 | バグの issue | 仕様と食い違うコード | 今の Milestone | `bug` |
 | 後退の issue | 前の Milestone の完了の条件が通らなくなった | その条件の Milestone | `regression` |
 | 提案の issue | 仕様、コード、規則、ツールの変更の提案 | なし | `proposal` |
-| 後に回す issue | 後の Milestone の範囲の作業 | なし | `deferred` |
+| 後に回す issue | まだ計画していない後の Milestone の範囲の作業 | なし | `deferred` |
 | 議論の issue | 設計についての質問やフィードバック | なし | `discussion` |
 
 仕様の issue、バグの issue、後退の issue を、問題の issue と呼ぶ。問題の issue は、作業中に見つけた問題である。
@@ -64,7 +64,7 @@ issue には、7 つの種類がある。種類ごとに、ラベルが 1 つあ
 * 新しい仕様の issue、バグの issue、提案の issue には、`needs-decision` のラベルを付ける。
 * 作成の前にメンテナーと合意しているときは、`needs-decision` の代わりに `accepted` のラベルを付け、合意した方針を issue に書く。
 * メンテナーが issue を認めたら、`needs-decision` のラベルを外し、`accepted` のラベルを付ける。合意した方針があるときは、issue に書く。
-* メンテナーが後の Milestone の範囲として認めたときは、代わりに後に回す issue にする。`needs-decision` を外し、`accepted` は付けない。
+* メンテナーがまだ計画していない後の Milestone の範囲として認めたときは、代わりに後に回す issue にする。`needs-decision` を外し、`accepted` は付けない。
 * メンテナーが issue を却下したときは、閉じる。
 * 仕様の issue、バグの issue、提案の issue は、`accepted` のラベルが付いていなければ作業を始めない。`needs-decision` も `accepted` も付いていないときは、判断待ちとして扱う。
 * `accepted` の付いた issue は、作業をして pull request を出してよいことをメンテナーが認めた状態を表す。pull request は、マージの前にレビューを受ける。
@@ -77,7 +77,7 @@ issue には、7 つの種類がある。種類ごとに、ラベルが 1 つあ
 * issue には、仕様へのリンクを貼り、自明でない場合は実装の方針と検証の方針を書き、閉じる条件を書く。
 * 閉じる条件は、機能が動くことだけでなく、守る約束、境目と並行の場面、それらを確かめるテストで書く。
 * タスクを閉じるとき、コードがどう動くかの恒久的な説明は、仕様ではなくパッケージの説明に残す。
-* 今の Milestone の GitHub Milestone を付ける。
+* タスクの issue は、GitHub Milestone がある Milestone についてだけ作る。それぞれのタスクの issue に、その Milestone の GitHub Milestone を付ける。
 
 ### 問題の issue
 
@@ -91,7 +91,7 @@ issue には、7 つの種類がある。種類ごとに、ラベルが 1 つあ
 
 ### 提案の issue
 
-提案の issue は、今の仕様やコードの問題でも今の Milestone で計画した作業でもない、具体的な変更に使う。たとえば、機能の追加、設計の変更、リポジトリの規則の変更、CI やツールの変更である。
+提案の issue は、今の仕様やコードの問題でも Milestone で計画した作業でもない、具体的な変更に使う。たとえば、機能の追加、設計の変更、リポジトリの規則の変更、CI やツールの変更である。
 
 * [判断のラベル](#判断のラベル)の規則に従う。
 * 提案の issue には、GitHub Milestone を付けない。
@@ -99,7 +99,7 @@ issue には、7 つの種類がある。種類ごとに、ラベルが 1 つあ
 
 ### 後に回す issue
 
-* 後の Milestone の範囲の作業を見つけたら、後に回す issue を作る。`deferred` のラベルを付ける。GitHub Milestone は付けない。
+* まだ計画していない後の Milestone の範囲の作業を見つけたら、後に回す issue を作る。`deferred` のラベルを付ける。GitHub Milestone は付けない。
 * issue には、その作業の前提を書く。前提とは、先に作らなければならない仕様の節へのリンクである。
 * issue には、Milestone の番号を書かない。番号は変わりうるが、前提は変わらない。
 * 前提を挙げられないときは、代わりに、仕様の抜けとして仕様の issue を作る。
@@ -112,10 +112,10 @@ issue には、7 つの種類がある。種類ごとに、ラベルが 1 つあ
 
 ### Milestone を始めるとき
 
-* 開いている後に回す issue を、すべて見直す。
-* 後に回す issue の前提が今の Milestone の範囲に入っていたら、その issue を今の Milestone に取り込む。`deferred` のラベルを外す。新しい種類のラベルと、GitHub Milestone を付ける。新しい種類が `spec` か `bug` のときは、`accepted` のラベルも付ける。
+* Milestone を始めるとき、または密接につながる連続した Milestone 群をまとめて計画するときは、開いている後に回す issue をすべて見直す。
+* 後に回す issue の前提がいずれかの対象の Milestone の範囲に入っていたら、その issue をその Milestone に取り込む。`deferred` のラベルを外す。新しい種類のラベルと、その GitHub Milestone を付ける。新しい種類が `spec` か `bug` のときは、`accepted` のラベルも付ける。
 * それ以外の後に回す issue は、そのまま残す。
-* GitHub Milestone のない、開いている `accepted` の提案・仕様・不具合の issue を、すべて見直す。今の Milestone に取り込むか、後の Milestone の作業なら後に回す issue に変えるか、閉じる条件をすでに満たしているなら閉じる。
+* GitHub Milestone のない、開いている `accepted` の提案・仕様・バグの issue を、すべて見直す。対象の Milestone のいずれかに取り込むか、まだ計画していない後の Milestone の作業なら後に回す issue に変えるか、閉じる条件をすでに満たしているなら閉じる。
 * [Milestone 35](docs/roadmap.ja.md#milestone-35全体の検証) の GitHub Milestone を閉じる前に、後に回す issue をすべて閉じるか、取り込む。その後は、開いた後に回す issue は 1 つもない。
 
 ### issue にしないもの

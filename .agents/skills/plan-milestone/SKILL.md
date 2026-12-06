@@ -16,7 +16,7 @@ Design the milestone as one coherent whole and produce its task issues. Do not w
 
 * Read the milestone section in [/docs/roadmap.ja.md](/docs/roadmap.ja.md) and the implicit cross-cutting scope in [/docs/roadmap.ja.md](/docs/roadmap.ja.md#milestone-の範囲).
 * Read every specification section that the milestone links to.
-* Review every open `deferred` issue ([/CONTRIBUTING.md](/CONTRIBUTING.md#at-the-start-of-a-milestone)).
+* Review every open `deferred` issue and every open `accepted` proposal, spec, or bug issue without a GitHub milestone ([/CONTRIBUTING.md](/CONTRIBUTING.md#at-the-start-of-a-milestone)).
 * Read the packages in `internal/` and `test/` that the milestone touches. Understand the existing primitives before introducing any new type or state.
 
 ## 2. Design from first principles in one pass

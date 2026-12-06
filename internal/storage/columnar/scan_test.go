@@ -282,8 +282,10 @@ func partMetaOf(t *testing.T, e *env, p PartInfo) *partMeta {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
 	m, err := readMeta(f, p.Size)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

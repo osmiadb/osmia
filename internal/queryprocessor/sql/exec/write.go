@@ -340,8 +340,10 @@ func (r *run) truncateTable(p *plan.TruncateTable, env *bind.Env) (Result, error
 
 // purgeTenant runs the plan p of a PURGE TENANT. It removes the rows of the
 // tenant in each table with a tenant column that exists at the commit, as
-// ranges of keys, so it reads no row, and uses no table. The rows that the
-// transaction writes after it stay. The statement has no count.
+// ranges of keys, and the events of the tenant in each Stream that exists
+// at the commit, so it reads no row and no event, and uses no table. The
+// rows that the transaction writes after it stay. The statement has no
+// count.
 func (r *run) purgeTenant(p *plan.PurgeTenant, env *bind.Env) (Result, error) {
 	id, err := r.namedTenant(p.Tenant, "PURGE TENANT", env)
 	if err != nil {
@@ -350,6 +352,8 @@ func (r *run) purgeTenant(p *plan.PurgeTenant, env *bind.Env) (Result, error) {
 	if err := r.tx.DeleteRanges(access.PurgeTenant(id)); err != nil {
 		return Result{}, err
 	}
+	s, _ := id.Get()
+	r.tx.PurgeStreams(s)
 	return Result{}, nil
 }
 

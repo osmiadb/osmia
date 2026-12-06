@@ -18,8 +18,8 @@ type FromItem struct {
 	Columns []Column
 }
 
-// Source is what gives the rows of an item of FROM: *Table, *SystemView,
-// *Unnest, or *WithRef.
+// Source is what gives the rows of an item of FROM: *Table, *Stream,
+// *SystemView, *Unnest, or *WithRef.
 type Source interface {
 	source()
 }
@@ -94,6 +94,9 @@ func (b *binder) fromItem(ref syntax.TableRef, sc *scope) (Source, error) {
 	}
 	if s := name.Name.Schema; s != nil && s.Name == catalog.SystemName {
 		return b.systemView(name, sc)
+	}
+	if target, _, found, err := lookupObject(name.Name, b.catalog.Uses); err == nil && found && target.Kind == catalog.KindStream {
+		return b.streamSource(name, sc)
 	}
 	t, err := b.useTable(name.Name)
 	if err != nil {

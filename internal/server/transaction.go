@@ -27,9 +27,11 @@ import (
 // statement has no index of the statement. Each response message has the
 // limit of the size of a response.
 //
-// A BeginTx with an idempotency key that has a valid record ends the stream
-// with committed and replayed in place of begun. The answer has the emits of
-// the first commit, or of the batch that recorded the key.
+// The answer to CommitTx has the events that the statements of the
+// transaction emitted, with the values that the commit gave them. A BeginTx
+// with an idempotency key that has a valid record ends the stream with
+// committed and replayed in place of begun. The answer has the emits of the
+// first commit, or of the batch that recorded the key.
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	var replayed *osmiav1.CommitTxResult
 	b, err := begin(stream, &replayed)
@@ -45,7 +47,9 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return err
 	}
 	var end queryprocessor.End
+	var itx *queryprocessor.Interactive
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
+		itx = tx
 		begun := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
 		if err := stream.Send(begun); err != nil {
 			return queryprocessor.Rollback, err
@@ -62,7 +66,11 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if end == queryprocessor.Rollback {
 		return nil
 	}
-	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{}}})
+	committed := &osmiav1.CommitTxResult{Emits: emitResults(itx.Emitted())}
+	if err := fitResponse(committed); err != nil {
+		return err
+	}
+	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: committed}})
 }
 
 // begin reads the first message of the stream, which must be BeginTx, and

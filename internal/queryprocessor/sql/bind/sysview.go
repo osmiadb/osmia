@@ -32,9 +32,10 @@ func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	if !sysview.Built(v) {
 		return nil, notBuilt("this server does not build the view " + v.String())
 	}
-	if v == systemviews.TableTenants {
+	if v.Access() == systemviews.AccessTenant {
 		if _, ok := b.tenant.Get(); !ok && !b.query {
-			return nil, dberr.New(reasons.InvalidRequest, "a transaction without a tenant ID cannot read system.table_tenants; specify a tenant ID on the request or read it with Query")
+			//msgcheck:allow the name of a view is a constant of the list of the views
+			return nil, dberr.New(reasons.InvalidRequest, "a transaction without a tenant ID cannot read "+v.String()+"; specify a tenant ID on the request or read it with Query")
 		}
 	}
 	r := &relation{name: object, columns: ListColumns(v.Columns())}

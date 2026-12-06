@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -481,6 +483,41 @@ func (q *queryRead) Time() time.Time { return q.snapshot.entry.Taken }
 
 // UseTable records nothing, because a query does not commit.
 func (q *queryRead) UseTable(catalog.ObjectID, string, string) {}
+
+// UseStream records nothing, because a query does not commit.
+func (q *queryRead) UseStream(catalog.ObjectID, string, string) {}
+
+// StreamEvent returns the bytes of the event at the position pos of the
+// Stream of key, a key of an index of the Stream, at the snapshot of the
+// query.
+func (q *queryRead) StreamEvent(key []byte, pos uint64) ([]byte, error) {
+	id, _, _, err := keyspace.DecodeStreamEventPrefix(key)
+	if err != nil {
+		return nil, err
+	}
+	var data []byte
+	err = q.read(func(v View) error {
+		var err error
+		data, err = v.StreamEvent(logentry.StreamID(id), pos)
+		return err
+	})
+	return data, err
+}
+
+// Emit emits no event, because a query writes nothing.
+func (q *queryRead) Emit(catalog.ObjectID, string, logentry.StreamEvent, int) (int, error) {
+	q.wroteOnce()
+	return 0, q.wrote()
+}
+
+// Emits returns 0, because a query emits no event.
+func (q *queryRead) Emits() int { return 0 }
+
+// TruncateStream deletes no event, because a query writes nothing.
+func (q *queryRead) TruncateStream(catalog.ObjectID, string, bool, string) { q.wroteOnce() }
+
+// PurgeStreams deletes no event, because a query writes nothing.
+func (q *queryRead) PurgeStreams(string) { q.wroteOnce() }
 
 // wroteOnce keeps the error of a write of the executor in the query.
 func (q *queryRead) wroteOnce() {

@@ -25,6 +25,11 @@
 // changed before the commit, it builds the row again through the table,
 // with the new definition.
 //
+// The events of the Streams are no rows: stream.go checks the parts of an
+// event, which the transaction keeps until its commit, reads the events of
+// a Stream through the keys of its indexes, and writes the definitions of
+// the Streams.
+//
 // Single-column bitmap indexes and internal monotonic row IDs are maintained
 // through BitmapTxn (ApplyBitmap), evaluated with 3-valued (True, False)
 // RoaringBitmap algebra (EvalBitmap), ordered via 0x01 reverse entries

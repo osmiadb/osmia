@@ -34,10 +34,12 @@ type InteractiveKey struct {
 	Key string
 	// TTL is the time from the commit for which the record is valid.
 	TTL time.Duration
-	// Response returns the bytes of the response of the commit. The commit
-	// calls it before it sends its request, and records the bytes as the
-	// first response.
-	Response func() ([]byte, error)
+	// Response returns the bytes of the response of the commit, with the
+	// events emits that the transaction emitted. The commit calls it before
+	// it sends its request, and records the bytes as the first response.
+	// When the transaction emits events, the commit calls it again with
+	// the values that it gives the events, and records those bytes.
+	Response func(emits []EmitResult) ([]byte, error)
 	// Replay receives the first response of a valid record of the key.
 	// fromBatch is true when a batch wrote the record: the response is then
 	// the response of the batch. Transaction then runs nothing.
@@ -162,6 +164,17 @@ type Interactive struct {
 	steps int
 	// key is the idempotency key of the transaction, or nil.
 	key *keyOfInteractive
+	// emitted holds the events that the commit gave the transaction.
+	emitted []EmitResult
+}
+
+// Emitted returns the events that the transaction emitted, in their order,
+// with the values that its commit gave them. It returns nil before the
+// commit, and for a transaction that emitted no event.
+func (it *Interactive) Emitted() []EmitResult {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.emitted
 }
 
 // errEnded is the reason of the end of a transaction that committed or
@@ -194,7 +207,7 @@ func (it *Interactive) Execute(s Step) (exec.Result, error) {
 		page, err = buildPageRequest(s.SQL, parsed, s.Params, it.tx.Tenant(), s.PageSize, s.PageToken)
 	}
 	if err == nil {
-		res, err = execute(it.tx, i, parsed, s, page, it.p.lead)
+		res, err = execute(it.tx, i, parsed, s, page, it.p.lead, true)
 	}
 	if saves := it.tx.Unsaved(); err == nil && len(saves) > 0 {
 		err = it.p.adj.SaveNumbers(it.ctx, saves)
@@ -216,6 +229,13 @@ func (it *Interactive) commit(ctx context.Context) error {
 	}
 	tx := it.tx
 	wroteBeforeRecord := !tx.WroteNothing()
+	tx.Finish(func(f commitrequest.Finalized) error {
+		it.emitted = make([]EmitResult, len(f.Emits))
+		for i, a := range f.Emits {
+			it.emitted[i] = EmitResult{EventID: a.EventID, Seq: a.Seq, EmittedAt: a.EmittedAt, VisibleAt: a.VisibleAt}
+		}
+		return nil
+	})
 	err := it.writeRecord()
 	if err == nil && wroteBeforeRecord && it.p.multiShard && it.p.shardID != "" && it.p.shardID != shardmap.MetaID {
 		err = it.p.catchUpCatalog(ctx, it.p.shardID)

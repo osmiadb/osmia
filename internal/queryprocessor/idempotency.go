@@ -602,17 +602,20 @@ func (it *Interactive) recorded() (bool, error) {
 }
 
 // writeRecord makes the commit of it write the record of its key, with the
-// response of Response, when it has a key. The caller holds mu.
+// response of Response, when it has a key. When the transaction emits
+// events, the record holds the response with the values that the commit
+// gives them. The caller holds mu.
 func (it *Interactive) writeRecord() error {
 	k := it.key
 	if k == nil {
 		return nil
 	}
-	response, err := k.Response()
+	response, err := k.Response(nil)
 	if err != nil {
 		return err
 	}
-	if err := it.tx.Record(recordMark(k.record, recordOfInteractive, [sha256.Size]byte{}, k.TTL, response)); err != nil {
+	completed := func() ([]byte, error) { return k.Response(it.emitted) }
+	if err := it.tx.Record(recordMark(k.record, recordOfInteractive, [sha256.Size]byte{}, k.TTL, response), completed); err != nil {
 		return err
 	}
 	k.size = recordSize(k.record, response)

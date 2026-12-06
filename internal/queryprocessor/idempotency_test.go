@@ -519,7 +519,7 @@ func interactiveKey(key, response string) (*InteractiveKey, *replayed) {
 	return &InteractiveKey{
 		Key:      key,
 		TTL:      time.Hour,
-		Response: func() ([]byte, error) { return []byte(response), nil },
+		Response: func([]EmitResult) ([]byte, error) { return []byte(response), nil },
 		Replay: func(fromBatch bool, response []byte) error {
 			r.got, r.fromBatch, r.response = true, fromBatch, string(response)
 			return nil

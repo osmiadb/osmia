@@ -32,6 +32,10 @@
 // Request. Internal monotonic row IDs (TakeRowID) use Counter marks without
 // enqueueing SaveNumbers on interactive transactions.
 //
+// A transaction keeps its operations on the Streams, such as the events of
+// EMIT, until its commit, and the request of the commit builds them with its
+// catalog: streams.go has the rules.
+//
 // A transaction with an idempotency key writes the record of the key at its
 // commit, in the entry of the commit. The Adjudicator fills the commit time
 // and the expiry time of the record with a mark, so the record has the
@@ -83,6 +87,9 @@ type Snapshot interface {
 	// Cursor returns a Cursor of the state. The caller closes it before the
 	// snapshot.
 	Cursor() (Cursor, error)
+	// StreamEvent returns the bytes of the event at the position pos of the
+	// Stream id in the state.
+	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)
 	// Close ends the snapshot.
 	Close() error
 }
@@ -144,8 +151,18 @@ type Tx struct {
 	// catalog. Its statements then read the catalog from its writes.
 	wroteCatalog bool
 	// record is the mark of the record of the idempotency key of tx, or
-	// nil when tx has no key.
-	record *commitrequest.Mark
+	// nil when tx has no key. response gives the response of the record
+	// when the commit completes the results of tx, or is nil.
+	record   *commitrequest.Mark
+	response func() ([]byte, error)
+	// streamOps are the operations of tx on the Streams, in their order.
+	// emits is the number of the events among them, and emitBytes their
+	// size in the writes of tx. finish completes the results of tx at the
+	// commit, or is nil.
+	streamOps []streamOp
+	emits     int
+	emitBytes int64
+	finish    func(commitrequest.Finalized) error
 	// step is the index of the statement that runs, in its batch, or -1
 	// before the first statement.
 	step int
@@ -193,9 +210,9 @@ func (t *Tx) Writes() []logentry.Mutation {
 }
 
 // WroteNothing reports whether t wrote nothing, writes no record of an
-// idempotency key, and writes no counter.
+// idempotency key, writes no counter, and has no operation on a Stream.
 func (t *Tx) WroteNothing() bool {
-	return t.writes.empty() && t.record == nil && len(t.counterOrder) == 0
+	return t.writes.empty() && t.record == nil && len(t.counterOrder) == 0 && len(t.streamOps) == 0
 }
 
 // Record makes the commit of t write the record of an idempotency key: the
@@ -204,7 +221,12 @@ func (t *Tx) WroteNothing() bool {
 // value that m fills. When the writes of t would grow over their limit, t
 // fails with TX_TOO_LARGE, and Record returns the failure. A transaction has
 // one record, so a second Record fails.
-func (t *Tx) Record(m commitrequest.Mark) error {
+//
+// When t emits events, the commit completes the results of t, and the
+// response of the record is the response that response gives then, in place
+// of the Suffix of m. response can be nil when the Suffix of m is the
+// response in each case.
+func (t *Tx) Record(m commitrequest.Mark, response func() ([]byte, error)) error {
 	switch {
 	case m.Value != commitrequest.LeaderTime:
 		return fmt.Errorf("the record of an idempotency key has a mark of the value %d, and its commit time needs the mark of the leader time", m.Value)
@@ -214,7 +236,7 @@ func (t *Tx) Record(m commitrequest.Mark) error {
 	if err := t.acct.WriteOfSize(m.Key, markSize(m)); err != nil {
 		return err
 	}
-	t.record = &m
+	t.record, t.response = &m, response
 	return nil
 }
 
@@ -757,6 +779,12 @@ func (t *Tx) Require(p Precondition) {
 // the table, or changed its definition, and t wrote. The conflict names the
 // table.
 func (t *Tx) UseTable(id catalog.ObjectID, schema, object string) {
+	t.use(id, ReadName{Schema: schema, Object: object})
+}
+
+// use records that a statement of t used the definition of the object id,
+// which has the name name.
+func (t *Tx) use(id catalog.ObjectID, name ReadName) {
 	if _, ok := t.used[id]; ok {
 		return
 	}
@@ -764,7 +792,8 @@ func (t *Tx) UseTable(id catalog.ObjectID, schema, object string) {
 		t.used = map[catalog.ObjectID]struct{}{}
 	}
 	t.used[id] = struct{}{}
-	t.reads.names = append(t.reads.names, ReadName{Schema: schema, Object: object})
+	name.Definition = true
+	t.reads.names = append(t.reads.names, name)
 	t.definitions = append(t.definitions, pointRead(t.step, int32(len(t.reads.names)), catalog.DescriptorKey(id)))
 }
 
@@ -804,6 +833,7 @@ func (t *Tx) Recount() error {
 	if t.record != nil {
 		writes += int64(len(t.record.Key) + markSize(*t.record))
 	}
+	writes += t.emitBytes
 	for _, u := range t.counterOrder {
 		writes += int64(len(u.mark.Key) + counterSize(u.mark))
 	}

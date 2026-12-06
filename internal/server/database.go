@@ -8,12 +8,13 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/version"
 )
@@ -36,10 +37,10 @@ func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoReq
 	return &osmiav1.GetServerInfoResponse{Version: version.String(), FeatureLevel: version.FeatureLevel()}, nil
 }
 
-// ExecuteTx runs the statements of the request as one batch transaction,
-// with the tenant ID of the request. A request with an idempotency key gets
-// the first response of the key, with replayed, when the key has a valid
-// record of the same request.
+// ExecuteTx runs the statements and then the structured emits of the request
+// as one batch transaction, with the tenant ID of the request. A request
+// with an idempotency key gets the first response of the key, with
+// replayed, when the key has a valid record of the same request.
 func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	if err := refuseUnbuiltTxFields(req); err != nil {
 		return nil, err
@@ -53,7 +54,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	if len(req.GetStatements()) == 0 {
+	if len(req.GetStatements()) == 0 && len(req.GetEmits()) == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "the batch has no statement, no emit, and no settlement; a batch has at least one")
 	}
 	steps := make([]queryprocessor.Step, len(req.GetStatements()))
@@ -64,6 +65,14 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		}
 		steps[i] = step
 	}
+	emits := make([]queryprocessor.Emit, len(req.GetEmits()))
+	for i, e := range req.GetEmits() {
+		emit, err := toEmit(e)
+		if err != nil {
+			return nil, queryprocessor.AtEmit(i, err)
+		}
+		emits[i] = emit
+	}
 	l, err := s.running()
 	if err != nil {
 		return nil, err
@@ -72,14 +81,14 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	fit := func(results []exec.Result) error {
-		res = &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(results))}
-		for i, r := range results {
-			res.Results[i] = stepResult(r)
+	fit := func(r queryprocessor.BatchResult) error {
+		res = &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(r.Steps)), Emits: emitResults(r.Emits)}
+		for i, step := range r.Steps {
+			res.Results[i] = stepResult(step)
 		}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteTxMeta(ctx, tn, steps, fit, key)
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Emits: emits, Fit: fit, Key: key})
 	if err != nil {
 		return nil, s.failed(ctx, err)
 	}
@@ -107,6 +116,48 @@ func toStep(st *osmiav1.SqlStep, where string) (queryprocessor.Step, error) {
 		PageSize:  st.GetPageSize(),
 		PageToken: st.GetPageToken(),
 	}, nil
+}
+
+// toEmit returns e, a structured Emit, as the leader runs it. The headers
+// are in no order: the leader puts them in the order of their names. A
+// visibility fails with UNIMPLEMENTED, and a name without a visibility with
+// INVALID_REQUEST. on_conflict has an effect only with a name.
+func toEmit(e *osmiav1.EmitMutation) (queryprocessor.Emit, error) {
+	if e.GetVisibility() != nil {
+		return queryprocessor.Emit{}, unbuilt("visibility", "EmitMutation")
+	}
+	if e.GetName() != "" {
+		return queryprocessor.Emit{}, dberr.New(reasons.InvalidRequest, "the field name of EmitMutation has a value, and the field visibility has none; a name needs a visibility")
+	}
+	out := queryprocessor.Emit{
+		Stream:      e.GetStream(),
+		Type:        e.GetType(),
+		Tenant:      e.GetTenant(),
+		OrderingKey: e.GetOrderingKey(),
+		Payload:     e.GetPayload(),
+	}
+	for name, value := range e.GetHeaders() {
+		out.Headers = append(out.Headers, logentry.StreamHeader{Name: name, Value: value})
+	}
+	return out, nil
+}
+
+// emitResults returns the events rs of the structured emits of a batch, or
+// of the statements of an interactive transaction, as a response has them.
+func emitResults(rs []queryprocessor.EmitResult) []*osmiav1.EmitResult {
+	if len(rs) == 0 {
+		return nil
+	}
+	out := make([]*osmiav1.EmitResult, len(rs))
+	for i, r := range rs {
+		out[i] = &osmiav1.EmitResult{
+			EventId:   r.EventID.String(),
+			Seq:       r.Seq,
+			EmittedAt: timestamppb.New(r.EmittedAt),
+			VisibleAt: timestamppb.New(r.VisibleAt),
+		}
+	}
+	return out
 }
 
 // assertion returns a, the assert of a statement, as the leader checks it.
@@ -152,8 +203,6 @@ func refuseUnbuiltTxFields(req *osmiav1.ExecuteTxRequest) error {
 	switch {
 	case len(req.GetAppends()) > 0:
 		field = "appends"
-	case len(req.GetEmits()) > 0:
-		field = "emits"
 	case len(req.GetSettlements()) > 0:
 		field = "settlements"
 	case req.GetTag() != "":

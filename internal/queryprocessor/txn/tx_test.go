@@ -94,6 +94,9 @@ func (s *memSnapshot) Close() error      { return nil }
 // Cursor returns a Cursor whose reads are the scans of s, and which counts
 // its reads and its closes.
 func (s *memSnapshot) Cursor() (Cursor, error) { return &memCursor{s: s}, nil }
+func (s *memSnapshot) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
+	return nil, errors.New("the snapshot of the test holds no event")
+}
 
 // memCursor is the Cursor of a memSnapshot.
 type memCursor struct {
@@ -420,7 +423,7 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 			}
 			for i, want := range []Conflicted{
 				{Step: 0, InStep: true},
-				{Step: 1, InStep: true, Name: ReadName{Schema: "public", Object: "t"}, Named: true},
+				{Step: 1, InStep: true, Name: ReadName{Definition: true, Schema: "public", Object: "t"}, Named: true},
 				{Step: 1, InStep: true},
 				{},
 			} {
@@ -486,7 +489,7 @@ func TestTheRequestOfATransactionWithARecordWritesTheRecord(t *testing.T) {
 		if writes {
 			tx.Put(row, []byte("v"))
 		}
-		if err := tx.Record(mark); err != nil {
+		if err := tx.Record(mark, nil); err != nil {
 			t.Fatal(err)
 		}
 		if tx.WroteNothing() {
@@ -516,13 +519,13 @@ func TestTheRequestOfATransactionWithARecordWritesTheRecord(t *testing.T) {
 func TestATransactionHasOneRecordOfTheLeaderTime(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	key := []byte("\x05\x00k")
-	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.HighestObjectID}); err == nil {
+	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.HighestObjectID}, nil); err == nil {
 		t.Error("Record took a mark of the highest object ID")
 	}
-	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime}); err != nil {
+	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime}); err == nil {
+	if err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime}, nil); err == nil {
 		t.Error("Record took a second record")
 	}
 }
@@ -533,7 +536,7 @@ func TestARecordOverTheWriteLimitFails(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	key := []byte("\x05\x00k")
 	over := account.WritesMax - len(key) - 2*commitrequest.LeaderTimeBytes + 1
-	err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime, Plus: []uint64{1}, Suffix: make([]byte, over)})
+	err := tx.Record(commitrequest.Mark{Key: key, Value: commitrequest.LeaderTime, Plus: []uint64{1}, Suffix: make([]byte, over)}, nil)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxTooLarge {
 		t.Fatalf("Record over the limit = %v, want TX_TOO_LARGE", err)
 	}
@@ -766,7 +769,7 @@ func TestTheRecordNamesEachReadByItsSource(t *testing.T) {
 	if _, _, err := keyed.Get(first, []byte("k")); err != nil {
 		t.Fatal(err)
 	}
-	if err := keyed.Record(commitrequest.Mark{Key: []byte("r"), Value: commitrequest.LeaderTime}); err != nil {
+	if err := keyed.Record(commitrequest.Mark{Key: []byte("r"), Value: commitrequest.LeaderTime}, nil); err != nil {
 		t.Fatal(err)
 	}
 	req, _, err := keyed.Request()

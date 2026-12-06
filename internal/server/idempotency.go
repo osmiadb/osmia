@@ -239,9 +239,9 @@ func appendField(b []byte, number protoreflect.FieldNumber, fd protoreflect.Fiel
 // and replay the first response to replayed. It returns nil when b has no
 // key, and fails as idempotencyKey does.
 //
-// The response of the commit holds the emits of the transaction, and the
-// transaction emits nothing, so the record holds an empty CommitTxResult. A
-// record that a batch wrote gives the emits of its response.
+// The response of the commit holds the emits of the transaction, which the
+// commit completes. A record that a batch wrote gives the emits of its
+// response.
 func interactiveIdempotency(b *osmiav1.BeginTx, replayed **osmiav1.CommitTxResult) (*queryprocessor.InteractiveKey, error) {
 	key, ttl, ok, err := idempotencyKey(b.GetIdempotencyKey(), b.GetIdempotencyTtl(), "BeginTx")
 	if err != nil || !ok {
@@ -250,8 +250,8 @@ func interactiveIdempotency(b *osmiav1.BeginTx, replayed **osmiav1.CommitTxResul
 	return &queryprocessor.InteractiveKey{
 		Key: key,
 		TTL: ttl,
-		Response: func() ([]byte, error) {
-			return proto.Marshal(&osmiav1.CommitTxResult{})
+		Response: func(emits []queryprocessor.EmitResult) ([]byte, error) {
+			return proto.Marshal(&osmiav1.CommitTxResult{Emits: emitResults(emits)})
 		},
 		Replay: func(fromBatch bool, response []byte) error {
 			r := &osmiav1.CommitTxResult{}

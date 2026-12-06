@@ -30,8 +30,9 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 				return got
 			}
-			// ExecuteTx runs DDL, table DML, and queries; Query runs queries.
-			for _, sql := range []string{createAccounts, "INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)", "SELECT * FROM accounts"} {
+			// ExecuteTx runs DDL, table DML, operations on streams, and
+			// queries; Query runs queries.
+			for _, sql := range []string{createAccounts, "CREATE STREAM orders", "INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)", "SELECT * FROM accounts", "EMIT INTO orders TYPE 'created' PAYLOAD X''"} {
 				if got := tx(sql); got.code != 0 {
 					t.Errorf("ExecuteTx of %q = %v, want a response", sql, got)
 				}
@@ -39,12 +40,10 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			if got := query("SELECT * FROM accounts"); got.code != 0 {
 				t.Errorf("Query of SELECT = %v, want a response", got)
 			}
-			// ExecuteTx can send these statements, and the server does not run
-			// them. They do not fail as a statement that the RPC cannot send.
-			for _, sql := range []string{"EMIT INTO orders TYPE 'created' PAYLOAD X''", "GRANT SELECT ON accounts TO clerk"} {
-				if got := tx(sql); got.code == 0 || got.reason == "INVALID_REQUEST" {
-					t.Errorf("ExecuteTx of %q = %v, want a failure other than INVALID_REQUEST", sql, got)
-				}
+			// ExecuteTx can send this statement, and the server does not run
+			// it. It does not fail as a statement that the RPC cannot send.
+			if got := tx("GRANT SELECT ON accounts TO clerk"); got.code == 0 || got.reason == "INVALID_REQUEST" {
+				t.Errorf("ExecuteTx of GRANT = %v, want a failure other than INVALID_REQUEST", got)
 			}
 			// Statements that the RPC cannot send fail with INVALID_REQUEST.
 			for _, got := range []outcome{
@@ -72,7 +71,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep(createAccounts))
+		cl.execDDL(t, sqlStep(createAccounts), sqlStep("CREATE STREAM orders"))
 		interactiveTx := func(steps ...*osmiav1.SqlStep) outcome {
 			res, err := cl.sendInteractive(t.Context(), &osmiav1.ExecuteTxRequest{Statements: steps})
 			return record(t, "Transaction", res, err)
@@ -83,8 +82,8 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 		if got := interactiveTx(sqlStep("SELECT * FROM accounts")); got.code != 0 {
 			t.Errorf("Transaction of SELECT = %v, want a response", got)
 		}
-		if got := interactiveTx(sqlStep("EMIT INTO orders TYPE 'created' PAYLOAD X''")); got.code == 0 || got.reason == "INVALID_REQUEST" {
-			t.Errorf("Transaction of stream_dml = %v, want a failure other than INVALID_REQUEST", got)
+		if got := interactiveTx(sqlStep("TRUNCATE STREAM orders")); got.code != 0 {
+			t.Errorf("Transaction of stream_dml = %v, want a response", got)
 		}
 		for _, sql := range []string{
 			"CREATE TABLE others (id INT64, PRIMARY KEY (id))",

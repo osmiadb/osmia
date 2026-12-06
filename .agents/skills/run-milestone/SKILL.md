@@ -14,7 +14,8 @@ Drive the open issues of a milestone from foundation to green CI and completion 
 
 ## 1. Load the queue and pick the dispatch backend
 
-* Read the open issues of the GitHub milestone (`gh issue list --milestone "Milestone <n>: <name>" --state open --json number,title,labels,body`) and build the wave DAG from each issue's `Depends on` and `Touched paths`.
+* **One milestone at a time in roadmap order:** Even when a coupled group of milestones was planned upfront with open GitHub milestones and task issues, execute one milestone's DAG wave by wave in roadmap prerequisite order. Gate and complete the prerequisite milestone on `main` before starting the next milestone, unless [/docs/roadmap.ja.md](/docs/roadmap.ja.md) explicitly allows them to run in parallel.
+* Read the open issues of the GitHub milestone (`gh issue list --milestone "Milestone <n>: <name>" --state open --json number,title,labels,body`), review any newly opened `deferred` or `accepted` issues for this milestone ([/CONTRIBUTING.md](/CONTRIBUTING.md#at-the-start-of-a-milestone)), and build the wave DAG from each issue's `Depends on` and `Touched paths`.
 * Fix any open `regression` issue before dispatching feature work ([/CONTRIBUTING.md](/CONTRIBUTING.md#problem-issues)).
 * **Choose the worker backend once:**
   * **Orca `orchestration` available** (the `orchestration` skill is present or `ORCA_CLI_COMMAND` is set): load and follow the `orchestration` skill first (`skills get orchestration`, plus `references/coordinator-loop.md` and `references/parallel-start.md` as needed). Give each parallel writer `--worktree new-child --name <short-name>`, pass briefs via `--spec-file`, never create git worktrees by hand, never poll, and end your turn after starting a wave so Orca wakes you reactively.
@@ -43,7 +44,7 @@ Include in each self-contained brief:
 ## 4. Handle escalations without permitting workarounds
 
 * When a worker stops because `Design` conflicts with the codebase or because two failed fixes refuted a premise in `Design`, **never instruct the worker to add a special case or workaround**.
-* Inspect the touched code yourself, redesign the affected `Design` (and update any downstream `task` issues that share the assumption) from first principles, and dispatch a fresh worker or send the revised design.
+* Inspect the touched code yourself, redesign the affected `Design` (and update any downstream `task` issues, including in planned later milestones, that share the assumption) from first principles, and dispatch a fresh worker or send the revised design.
 * Answer reversible implementation questions yourself using [/docs/principles.ja.md](/docs/principles.ja.md). Escalate to the maintainer only for genuine `spec` blockers ([/AGENTS.md](/AGENTS.md#rules-for-the-specification)) or permissions outside your grant (such as merging when the maintainer gates merges).
 
 ## 5. Audit every worker PR adversarially before merge

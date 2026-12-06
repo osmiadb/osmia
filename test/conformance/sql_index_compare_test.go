@@ -14,40 +14,46 @@ import (
 // in each round, the rows that it inserts into each table, the writes, and
 // the queries.
 const (
-	indexRounds  = 3
-	indexInserts = 4
-	indexWrites  = 15
-	indexQueries = 70
+	indexRounds           = 3
+	indexInserts          = 4
+	indexWrites           = 15
+	indexQueries          = 70
+	indexPaginatedQueries = 20
 )
 
 // indexKeyKinds are the kinds of the keys that the reads of the queries of
 // TestIndexesGiveTheRowsOfTablesWithoutThem must choose, by the key_type of
-// EXPLAIN, a multi-valued index for an index whose range begins at an
-// Array column, and the primary key of a link for a primary key whose range
-// begins at a link, which makes it the reverse key of the link.
-var indexKeyKinds = []string{"PRIMARY KEY", "UNIQUE", "INDEX", "multi-valued INDEX", "REF", "PRIMARY KEY of a link"}
+// EXPLAIN: PRIMARY KEY, UNIQUE, scalar INDEX, multi-valued INDEX on an Array
+// column, automatic REF index, PRIMARY KEY of a link, multi-index bitmap
+// combination (2+ single-column indexes on one table read), and ORDER BY-only
+// INDEX (empty range_columns).
+var indexKeyKinds = []string{
+	"PRIMARY KEY",
+	"UNIQUE",
+	"INDEX",
+	"multi-valued INDEX",
+	"REF",
+	"PRIMARY KEY of a link",
+	"multi-index bitmap",
+	"ORDER BY INDEX",
+}
 
-// An index, a unique constraint, and the reverse key of a link do not
-// change the rows of a read. A generator makes two sets of tables with the
-// same columns. The tables of one set have secondary indexes of one and of
-// two columns, in ascending and descending order, multi-valued indexes on
-// Array columns, unique constraints, and links, with their reverse keys, one
-// of which is a primary key that begins with its link. The
-// tables of the other set have only their primary keys, and an INT64
-// column in the place of each link. The same rows go into both sets, and
-// the same writes change them: an UPDATE of one row that changes its keys
-// and its links, a DELETE of one row, and an UPDATE and a DELETE whose
-// conditions choose their rows, which return the same rows on both sets.
-// Then generated queries give the same rows on both sets. Their conditions
-// have each form that narrows a read: '=', IN with values and with a
-// query, IS NULL, the comparisons, BETWEEN, has, has_any, and has_all, on
-// the columns of the keys, and on the links, and forms that narrow nothing.
-// A query follows a link with a path on the set with indexes, and with a
-// subquery that reads the target by its primary key on the other set. It
-// reads the rows that name its row with EXISTS, ARRAY(<query>), and a
-// count. ORDER BY with LIMIT orders by a column and the primary key, so the
-// rows compare in their order. The test fails when the reads of the queries
-// on the set with indexes do not choose each kind of key.
+// Single-column bitmap indexes, unique constraints, and the reverse keys of
+// links do not change the rows of a read. A generator makes two sets of tables
+// with the same columns. The tables of one set have multiple inline single-
+// column INDEX (<column>) declarations on scalar and Array columns, unique
+// constraints, and links with automatic REF indexes (plus one composite
+// primary key beginning with its link). The tables of the other set have only
+// their primary keys, and an INT64 column in the place of each link. The same
+// rows go into both sets, and the same writes change them: an UPDATE of one
+// row that changes its keys and its links, a DELETE of one row, and an UPDATE
+// and a DELETE whose conditions choose their rows, which return the same rows
+// on both sets. Then generated unpaginated and forward/backward paginated
+// queries combining AND, OR, NOT, equality, IN, IN (<query>), range bounds,
+// BETWEEN, IS NULL / IS NOT NULL, has, has_any, has_all (including ARRAY[]),
+// and ORDER BY (ASC, DESC, NULLS FIRST, NULLS LAST) give the same rows on both
+// sets. The test fails when the reads on the set with indexes do not choose
+// each kind of key and multi-index combination.
 func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -82,6 +88,11 @@ func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 				for range indexQueries {
 					tw := g.Query()
 					checkTwinQuery(t, cl, tw)
+					countKeys(t, cl, tw.Indexed, keys)
+				}
+				for pIdx := range indexPaginatedQueries {
+					tw := g.PaginatedQuery()
+					checkTwinPaginatedQuery(t, cl, tw, uint32(1+(pIdx%3)))
 					countKeys(t, cl, tw.Indexed, keys)
 				}
 			}
@@ -135,8 +146,76 @@ func checkTwinRows(t *testing.T, what func() string, ordered bool, got, want []*
 	}
 }
 
+// checkTwinPaginatedQuery checks that forward and backward paginated walks of
+// tw.Indexed match its unpaginated reference, and match tw.Plain when both
+// share the same completed ORDER BY.
+func checkTwinPaginatedQuery(t *testing.T, cl *client, tw querygen.PaginatedTwin, pageSize uint32) {
+	t.Helper()
+	gotRef, refRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefIndexed})
+	if gotRef.code != 0 {
+		t.Errorf("unpaginated reference %s = %v, want its rows", tw.RefIndexed, gotRef)
+		return
+	}
+	wantRows := refRes.GetRows()
+	if tw.SameOrder {
+		gotPlain, plainRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefPlain})
+		if gotPlain.code != 0 {
+			t.Errorf("unpaginated plain reference %s = %v, want its rows", tw.RefPlain, gotPlain)
+			return
+		}
+		checkTwinRows(t, func() string { return fmt.Sprintf("paginated ref %s vs %s", tw.RefIndexed, tw.RefPlain) }, true, wantRows, plainRes.GetRows())
+	}
+
+	var fwd []*osmiav1.Row
+	var tok, lastPrev string
+	var lastPage []*osmiav1.Row
+	for pages := 0; ; pages++ {
+		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: tw.Indexed, PageSize: pageSize, PageToken: tok})
+		if out.code != 0 {
+			t.Errorf("forward page %d of %s = %v, want rows", pages, tw.Indexed, out)
+			return
+		}
+		fwd = append(fwd, res.GetRows()...)
+		lastPrev = res.GetPrevPageToken()
+		lastPage = res.GetRows()
+		if res.GetNextPageToken() == "" {
+			break
+		}
+		tok = res.GetNextPageToken()
+		if pages > len(wantRows)+5 {
+			t.Errorf("forward pagination loop exceeded bound on %s", tw.Indexed)
+			return
+		}
+	}
+	checkTwinRows(t, func() string { return fmt.Sprintf("forward pagination of %s (page_size=%d)", tw.Indexed, pageSize) }, true, fwd, wantRows)
+
+	if lastPrev == "" {
+		return
+	}
+	revPages := [][]*osmiav1.Row{lastPage}
+	for bPages, tok := 0, lastPrev; tok != ""; bPages++ {
+		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: tw.Indexed, PageSize: pageSize, PageToken: tok})
+		if out.code != 0 {
+			t.Errorf("backward page %d of %s = %v, want rows", bPages, tw.Indexed, out)
+			return
+		}
+		revPages = append(revPages, res.GetRows())
+		tok = res.GetPrevPageToken()
+		if bPages > len(wantRows)+5 {
+			t.Errorf("backward pagination loop exceeded bound on %s", tw.Indexed)
+			return
+		}
+	}
+	var bwd []*osmiav1.Row
+	for i := len(revPages) - 1; i >= 0; i-- {
+		bwd = append(bwd, revPages[i]...)
+	}
+	checkTwinRows(t, func() string { return fmt.Sprintf("backward pagination of %s (page_size=%d)", tw.Indexed, pageSize) }, true, bwd, wantRows)
+}
+
 // countKeys adds to keys the kind of the key of each read of the query sql
-// that EXPLAIN shows, besides the reads by the primary key without a range.
+// that EXPLAIN shows, including ORDER BY-only INDEX reads and multi-index
+// bitmap combinations on one table read.
 func countKeys(t *testing.T, cl *client, sql string, keys map[string]int) {
 	t.Helper()
 	got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN " + sql})
@@ -144,11 +223,19 @@ func countKeys(t *testing.T, cl *client, sql string, keys map[string]int) {
 		t.Errorf("EXPLAIN %s = %v, want its rows", sql, got)
 		return
 	}
+	byPath := map[string]int{}
 	for _, row := range res.GetRows() {
 		vs := row.GetValues()
 		kind := vs[3].GetStringValue()
 		cols := vs[5].GetArrayValue().GetValues()
+		path := vs[7].GetStringValue()
+		if kind == "INDEX" || kind == "REF" {
+			byPath[path]++
+		}
 		switch {
+		case len(cols) == 0 && kind == "INDEX":
+			keys["ORDER BY INDEX"]++
+			continue
 		case len(cols) == 0:
 			continue
 		case kind == "INDEX" && slices.Contains([]string{"tags", "names"}, cols[0].GetStringValue()):
@@ -157,5 +244,10 @@ func countKeys(t *testing.T, cl *client, sql string, keys map[string]int) {
 			kind = "PRIMARY KEY of a link"
 		}
 		keys[kind]++
+	}
+	for _, n := range byPath {
+		if n >= 2 {
+			keys["multi-index bitmap"]++
+		}
 	}
 }

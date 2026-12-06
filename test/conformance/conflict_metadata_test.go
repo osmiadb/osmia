@@ -22,10 +22,12 @@ var conflictTables = []string{
 	"CREATE TABLE employees (id INT64, name STRING, manager Nullable(REF(employees)), PRIMARY KEY (id))",
 	"CREATE TABLE gone (id INT64, n INT64, PRIMARY KEY (id))",
 	"CREATE TABLE log (id INT64, PRIMARY KEY (id))",
+	"CREATE TABLE bm (id INT64, a INT64, b INT64, ord INT64, tags Array(STRING), parent REF(customers), PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (ord), INDEX (tags))",
 	"INSERT INTO w (id, n, k, s) VALUES (1, 0, 1, 'a'), (2, 0, 2, 'b')",
-	"INSERT INTO customers (id, name) VALUES (1, 'c')",
+	"INSERT INTO customers (id, name) VALUES (1, 'c'), (2, 'c2')",
 	"INSERT INTO employees (id, name, manager) VALUES (1, 'boss', NULL), (2, 'staff', 1)",
 	"INSERT INTO gone (id, n) VALUES (1, 0)",
+	"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (1, 1, 2, 10, ARRAY['x'], 1), (2, 3, 4, 20, ARRAY['y'], 2)",
 }
 
 // readMetadata returns the metadata of TX_CONFLICT that names a read of the
@@ -62,7 +64,7 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 		cl := newClient(t, s, c.entryPoint)
 		var ddlSteps, dmlSteps []*osmiav1.SqlStep
 		for i, sql := range conflictTables {
-			if i < 7 {
+			if i < 8 {
 				ddlSteps = append(ddlSteps, sqlStep(sql))
 			} else {
 				dmlSteps = append(dmlSteps, sqlStep(sql))
@@ -88,6 +90,11 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 			{"the check of a link", []string{"INSERT INTO orders (id, customer) VALUES (1, 1)"}, []string{"UPDATE customers SET name = 'd' WHERE id = 1"}, readMetadata("public.customers", "PRIMARY KEY", "", "id", "")},
 			{"the reads of two statements", []string{"SELECT n FROM w AS first WHERE id = 1", "SELECT n FROM w AS second WHERE id = 2"}, []string{"UPDATE w SET n = 2 WHERE id = 2", "UPDATE w SET n = 2 WHERE id = 1"}, readMetadata("public.w", "PRIMARY KEY", "", "id", "first")},
 			{"the definition of a table that a DDL statement dropped", []string{"SELECT n FROM gone WHERE id = 1"}, []string{"DROP TABLE gone"}, map[string]string{"objectType": "table", "objectName": "public.gone"}},
+			{"a multi-index bitmap read hitting its first index", []string{"SELECT id FROM bm WHERE a = 1 AND b = 2 ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (10, 1, 99, 99, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "a", "a", "bm")},
+			{"a multi-index bitmap read hitting its second index", []string{"SELECT id FROM bm WHERE a = 1 AND b = 2 ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (11, 99, 2, 99, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "b", "b", "bm")},
+			{"a multi-index REF and Array read hitting REF", []string{"SELECT id FROM bm WHERE parent = 1 AND has(tags, 'x')"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (12, 99, 99, 99, ARRAY['z'], 1)"}, readMetadata("public.bm", "REF", "parent", "parent", "bm")},
+			{"a multi-index REF and Array read hitting Array INDEX", []string{"SELECT id FROM bm WHERE parent = 1 AND has(tags, 'x')"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (13, 99, 99, 99, ARRAY['x'], 2)"}, readMetadata("public.bm", "INDEX", "tags", "tags", "bm")},
+			{"an ORDER BY-only bitmap index read", []string{"SELECT id FROM bm ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (14, 99, 99, 5, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "ord", "", "bm")},
 		} {
 			a := cl.begin(t, &osmiav1.BeginTx{})
 			for _, sql := range tc.reads {

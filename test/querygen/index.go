@@ -9,19 +9,20 @@ import (
 
 // IndexGen makes two sets of tables with the same columns and the same
 // rows, and statements that read and write both sets. The tables of the
-// set with indexes have secondary indexes, multi-valued indexes on Array
-// columns, unique constraints, and links, whose reverse keys the reads can
+// set with indexes have multiple inline single-column INDEX (<column>)
+// declarations across scalar and Array columns, unique constraints, and
+// links, whose automatic REF indexes and reverse keys the reads can
 // choose. The tables of the other set have none of them: an INT64 column
 // takes the place of each link. A statement has a form for each set, and
 // the two forms must give the same rows.
 //
-// The conditions have each form that narrows a read: '=', IN with values
-// and with a query, IS NULL, the comparisons, BETWEEN, has, has_any, and
-// has_all, on the columns of each key, and on the links. Other conditions
-// narrow nothing: NOT, OR, and conditions on paths. A read follows a link
-// with a path in the set with indexes, and with a subquery that reads the
-// target by its primary key in the other set. ORDER BY with LIMIT orders by
-// a column and the primary key, so the rows have one order.
+// The conditions combine AND, OR, and NOT over equality, IN with values
+// and with a query, range bounds, BETWEEN, IS NULL / IS NOT NULL, has,
+// has_any, and has_all (including empty ARRAY[]), and paths. A read
+// follows a link with a path in the set with indexes, and with a subquery
+// that reads the target by its primary key in the other set. ORDER BY
+// covers ASC, DESC, NULLS FIRST, and NULLS LAST across unpaginated and
+// paginated reads.
 type IndexGen struct {
 	r      *rand.Rand
 	tables []*itable
@@ -179,20 +180,24 @@ func NewIndexGen(r *rand.Rand) *IndexGen {
 		{name: "t2", links: []ilink{{name: "q", target: 1, null: true}, {name: "r", target: 0}}},
 		{name: "t3", links: []ilink{{name: KeyLink, target: 1}}, keyLink: KeyLink},
 	}}
-	for i, tb := range g.tables {
+	for _, tb := range g.tables {
 		tb.next = 1
-		keys := []string{"a", "b", "s", "u", "tags", "names"}
+		scalars := []string{"a", "b", "s", "u"}
 		if tb.keyLink != "" {
-			keys = append(keys, "id")
+			scalars = append(scalars, "id")
 		}
-		r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
-		tb.indexes = keys[:3+r.IntN(len(keys)-2)]
-		if i == 0 {
-			// t0 has a multi-valued index at least.
-			tb.indexes = append(tb.indexes, pick(&Gen{r: r}, []string{"tags", "names"}))
-			slices.Sort(tb.indexes)
-			tb.indexes = slices.Compact(tb.indexes)
+		r.Shuffle(len(scalars), func(i, j int) { scalars[i], scalars[j] = scalars[j], scalars[i] })
+		nScalar := 2 + r.IntN(len(scalars)-1)
+		tb.indexes = append([]string(nil), scalars[:nScalar]...)
+		if tb.keyLink != "" && r.IntN(2) == 0 {
+			tb.indexes = append(tb.indexes, "id")
 		}
+		arrays := []string{"tags", "names"}
+		r.Shuffle(len(arrays), func(i, j int) { arrays[i], arrays[j] = arrays[j], arrays[i] })
+		tb.indexes = append(tb.indexes, arrays[:1+r.IntN(len(arrays))]...)
+		slices.Sort(tb.indexes)
+		tb.indexes = slices.Compact(tb.indexes)
+
 		uniques := []string{"u", "a, s", "s, a", "u, b"}
 		r.Shuffle(len(uniques), func(i, j int) { uniques[i], uniques[j] = uniques[j], uniques[i] })
 		tb.uniques = uniques[:1+r.IntN(2)]
@@ -595,11 +600,16 @@ func (g *IndexGen) constant(op operand) string {
 	return strconv.FormatInt(op.col.lo+g.r.Int64N(op.col.hi-op.col.lo+1), 10)
 }
 
-// constants returns 1 to 3 constants to compare with op.
+// constants returns 1 to 3 constants to compare with op, occasionally
+// including NULL to exercise 3-valued IN and NOT IN semantics.
 func (g *IndexGen) constants(op operand) []string {
 	vs := make([]string, 1+g.r.IntN(3))
 	for i := range vs {
-		vs[i] = g.constant(op)
+		if g.r.IntN(10) == 0 {
+			vs[i] = "NULL"
+		} else {
+			vs[i] = g.constant(op)
+		}
 	}
 	return vs
 }
@@ -619,28 +629,41 @@ func (g *IndexGen) arrayConstant(op operand) string {
 }
 
 // where returns the condition of WHERE of a read of src: 1 to 3 terms that
-// AND joins. depth is the depth of the subqueries that a term can still
-// have.
+// AND joins, or a compound OR / NOT expression. depth is the depth of the
+// subqueries that a term can still have.
 func (g *IndexGen) where(src source, depth int) pair {
+	if g.r.IntN(6) == 0 {
+		return g.boolExpr(src, depth, 2)
+	}
 	terms := make([]pair, 1+g.r.IntN(3))
 	for i := range terms {
-		terms[i] = g.term(src, depth)
+		terms[i] = g.boolExpr(src, depth, 2)
 	}
 	return joined(" AND ", terms)
 }
 
-// term returns a term of a condition of src.
-func (g *IndexGen) term(src source, depth int) pair {
-	switch n := g.r.IntN(20); {
-	case n == 0:
-		return cat(both("NOT ("), g.term(src, depth), both(")"))
-	case n == 1:
-		return cat(both("("), g.term(src, depth), both(" OR "), g.term(src, depth), both(")"))
-	case n < 4 && depth > 0:
-		if t, ok := g.queryTerm(src, depth-1); ok {
-			return t
+// boolExpr returns a boolean expression over src combining AND, OR, and NOT
+// up to boolDepth levels deep.
+func (g *IndexGen) boolExpr(src source, subDepth, boolDepth int) pair {
+	if boolDepth > 0 {
+		switch n := g.r.IntN(20); {
+		case n < 3:
+			return cat(both("NOT ("), g.boolExpr(src, subDepth, boolDepth-1), both(")"))
+		case n < 6:
+			return cat(both("("), g.boolExpr(src, subDepth, boolDepth-1), both(" OR "), g.boolExpr(src, subDepth, boolDepth-1), both(")"))
+		case n < 8:
+			return cat(both("("), g.boolExpr(src, subDepth, boolDepth-1), both(" AND "), g.boolExpr(src, subDepth, boolDepth-1), both(")"))
+		case n < 11 && subDepth > 0:
+			if t, ok := g.queryTerm(src, subDepth-1); ok {
+				return t
+			}
 		}
 	}
+	return g.leafTerm(src)
+}
+
+// leafTerm returns a single predicate on an operand of src.
+func (g *IndexGen) leafTerm(src source) pair {
 	op := g.operand(src)
 	if op.col.kind == intsKind || op.col.kind == stringsKind {
 		x := op.text
@@ -654,8 +677,8 @@ func (g *IndexGen) term(src source, depth int) pair {
 		}
 		return cat(both("has_all("), x, both(", "+g.arrayConstant(op)+")"))
 	}
-	n := g.r.IntN(12)
-	if op.link != nil && (n >= 8 || n >= 6 && !op.col.null) {
+	n := g.r.IntN(14)
+	if op.link != nil && (n >= 9 || n >= 6 && !op.col.null) {
 		// The comparisons and BETWEEN take the key of a link.
 		op = keyStep(op)
 	}
@@ -667,13 +690,13 @@ func (g *IndexGen) term(src source, depth int) pair {
 		return cat(both(g.constant(op)+" = "), x)
 	case n < 6:
 		return cat(x, both(" IN ("+strings.Join(g.constants(op), ", ")+")"))
-	case n < 7 && op.col.null:
+	case n < 8:
 		return cat(x, both(" IS NULL"))
-	case n < 8 && op.col.null:
+	case n < 9:
 		return cat(x, both(" IS NOT NULL"))
-	case n < 10:
-		return cat(x, both(" "+g.gen().one("<", "<=", ">", ">=")+" "+g.constant(op)))
 	case n < 11:
+		return cat(x, both(" "+g.gen().one("<", "<=", ">", ">=")+" "+g.constant(op)))
+	case n < 12:
 		return cat(both(g.constant(op)+" "+g.gen().one("<", "<=", ">", ">=")+" "), x)
 	}
 	lo, hi := g.constant(op), g.constant(op)
@@ -704,7 +727,7 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 	case 1:
 		var cols []operand
 		for _, op := range own {
-			if op.col.kind == intKind && op.link == nil {
+			if (op.col.kind == intKind || op.col.kind == stringKind) && op.link == nil {
 				cols = append(cols, op)
 			}
 		}
@@ -712,7 +735,10 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 		z := g.alias()
 		other := g.r.IntN(len(g.tables))
 		sub := source{q: both(z), table: other}
-		col := g.gen().one("a", "b", "u")
+		col := "s"
+		if op.col.kind == intKind {
+			col = g.gen().one("a", "b", "u")
+		}
 		return cat(op.text, both(" IN (SELECT "+z+"."+col+" FROM "), g.tableName(other), both(" AS "+z+" WHERE "), g.where(sub, depth), both(")")), true
 	}
 	child, ok := g.child(src)
@@ -769,7 +795,8 @@ func (g *IndexGen) item(src source) pair {
 }
 
 // Query returns a query of one table, with conditions, subqueries, and
-// paths, and at times ORDER BY and LIMIT.
+// paths, and at times ORDER BY (covering ASC, DESC, NULLS FIRST, NULLS LAST)
+// with or without LIMIT.
 func (g *IndexGen) Query() Twin {
 	g.names = 0
 	i := g.r.IntN(len(g.tables))
@@ -779,24 +806,41 @@ func (g *IndexGen) Query() Twin {
 		items = append(items, g.item(src))
 	}
 	q := cat(both("SELECT "), joined(", ", items), both(" FROM "), g.tableName(i), both(" AS t"))
-	if g.r.IntN(8) > 0 {
+	if g.r.IntN(6) > 0 {
 		q = cat(q, both(" WHERE "), g.where(src, 1))
 	}
 	ordered := false
-	if g.r.IntN(2) == 0 {
-		var key pair
-		for {
-			op := g.operand(src)
-			if op.link != nil {
-				op = keyStep(op)
-			}
-			if op.col.kind == intKind || op.col.kind == stringKind {
-				key = op.text
-				break
-			}
+	if g.r.IntN(5) < 3 {
+		numKeys := 1
+		if g.r.IntN(3) == 0 {
+			numKeys = 2
 		}
-		dir := g.gen().one("", " DESC")
-		q = cat(q, both(" ORDER BY "), key, both(dir+", t.id"+g.gen().one("", " DESC")+" LIMIT "+strconv.Itoa(1+g.r.IntN(5))))
+		var orderParts []pair
+		for range numKeys {
+			var key pair
+			if g.r.IntN(4) < 3 {
+				key = both("t." + g.gen().one("a", "b", "s", "u", "id"))
+			} else {
+				for {
+					op := g.operand(src)
+					if op.link != nil {
+						op = keyStep(op)
+					}
+					if op.col.kind == intKind || op.col.kind == stringKind {
+						key = op.text
+						break
+					}
+				}
+			}
+			dir := g.gen().one("", " ASC", " DESC")
+			nulls := g.gen().one("", " NULLS FIRST", " NULLS LAST")
+			orderParts = append(orderParts, cat(key, both(dir+nulls)))
+		}
+		orderParts = append(orderParts, both("t.id"+g.gen().one("", " ASC", " DESC")))
+		q = cat(q, both(" ORDER BY "), joined(", ", orderParts))
+		if g.r.IntN(2) == 0 {
+			q = cat(q, both(" LIMIT "+strconv.Itoa(1+g.r.IntN(5))))
+		}
 		ordered = true
 	}
 	return Twin{Indexed: q[0], Plain: q[1], Ordered: ordered}
@@ -826,7 +870,7 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 		items = append(items, g.item(src))
 	}
 	base := cat(both("SELECT "), joined(", ", items), both(" FROM "), g.tableName(i), both(" AS t"))
-	if g.r.IntN(8) > 0 {
+	if g.r.IntN(6) > 0 {
 		base = cat(base, both(" WHERE "), g.where(src, 1))
 	}
 
@@ -846,7 +890,10 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 		candidates = append(candidates, orderCol{pair{"t." + l.name + ".id", "t." + l.name}, l.name})
 	}
 
-	numKeys := 1 + g.r.IntN(2)
+	numKeys := 1
+	if g.r.IntN(3) == 0 {
+		numKeys = 2
+	}
 	var orderParts []pair
 	seen := map[string]bool{}
 	lastDesc := false

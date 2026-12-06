@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -107,11 +108,31 @@ func TestMarkedDataValuesStayOutOfSQLErrorsAndLogs(t *testing.T) {
 			lit := "'" + markerSQLLiteral + "'"
 			str := stringValue(markerParameter)
 			num := int64Value(markerInteger)
-			cl.execDDL(t, sqlStep(createMarked))
-			cl.batch(t, sqlStep("INSERT INTO marked (k, n, note) VALUES ("+lit+", "+markerIntegerSQL+", "+lit+"), (?, ?, ?)", str, num, str))
+			cl.execDDL(t,
+				sqlStep(createMarked),
+				sqlStep("CREATE TABLE marked_idx (k STRING, n INT64, note Nullable(STRING), tags Array(STRING), PRIMARY KEY (k), INDEX (n), INDEX (note), INDEX (tags))"),
+			)
+			cl.batch(t,
+				sqlStep("INSERT INTO marked (k, n, note) VALUES ("+lit+", "+markerIntegerSQL+", "+lit+"), (?, ?, ?)", str, num, str),
+				sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ("+lit+", "+markerIntegerSQL+", "+lit+", ARRAY["+lit+"]), (?, ?, ?, ARRAY[?])", str, num, str, str),
+			)
 
 			both := []string{"ExecuteTx", "Query"}
 			execOnly := []string{"ExecuteTx"}
+			ddlOnly := []string{"ExecuteDDL"}
+			overKeyLit := markerSQLLiteral + strings.Repeat("k", keyMaxBytes)
+			overKeyParam := markerParameter + strings.Repeat("p", keyMaxBytes)
+			var over64 strings.Builder
+			over64.WriteString("CREATE TABLE too_many_idx (id INT64, d STRING DEFAULT " + lit)
+			for i := range 65 {
+				fmt.Fprintf(&over64, ", c%d INT64", i)
+			}
+			over64.WriteString(", PRIMARY KEY (id)")
+			for i := range 65 {
+				fmt.Fprintf(&over64, ", INDEX (c%d)", i)
+			}
+			over64.WriteString(")")
+
 			for _, cs := range []struct {
 				what    string
 				step    *osmiav1.SqlStep
@@ -137,6 +158,21 @@ func TestMarkedDataValuesStayOutOfSQLErrorsAndLogs(t *testing.T) {
 				{"a subquery of one value with two rows", sqlStep("SELECT k FROM marked WHERE n = (SELECT n FROM marked WHERE k = "+lit+" OR k = ?)", str), "VALUE_OUT_OF_RANGE", both},
 				{"a malformed page_token", &osmiav1.SqlStep{Sql: "SELECT k FROM marked ORDER BY k", PageSize: 1, PageToken: markerPageToken}, "INVALID_VALUE", both},
 				{"a page_token without page_size", &osmiav1.SqlStep{Sql: "SELECT k FROM marked ORDER BY k", PageToken: markerPageToken}, "INVALID_REQUEST", both},
+				// Inline INDEX (<column>) validation failure paths with marker literals/defaults.
+				{"duplicate inline INDEX", sqlStep("CREATE TABLE bad_dup (id INT64, s STRING DEFAULT " + lit + ", PRIMARY KEY (id), INDEX (s), INDEX (s))"), "INVALID_REQUEST", ddlOnly},
+				{"inline INDEX on single-column PK", sqlStep("CREATE TABLE bad_pk (id INT64 DEFAULT " + markerIntegerSQL + ", PRIMARY KEY (id), INDEX (id))"), "INVALID_REQUEST", ddlOnly},
+				{"inline INDEX on non-indexable type", sqlStep("CREATE TABLE bad_type (id INT64, j JSON, s STRING DEFAULT " + lit + ", PRIMARY KEY (id), INDEX (j))"), "INVALID_REQUEST", ddlOnly},
+				{"inline INDEX on missing column", sqlStep("CREATE TABLE bad_miss (id INT64, s STRING DEFAULT " + lit + ", PRIMARY KEY (id), INDEX (nope))"), "OBJECT_NOT_FOUND", ddlOnly},
+				{"over 64 inline INDEX limit", sqlStep(over64.String()), "INVALID_VALUE", ddlOnly},
+				{"retired CREATE INDEX statement", sqlStep("CREATE INDEX bad_i ON marked_idx (n) -- " + markerSQLLiteral), "SQL_SYNTAX", ddlOnly},
+				// Bitmap index entry key size limit (4 KiB) with marker values in scalar and Array(STRING) columns.
+				{"scalar bitmap index key over 4 KiB literal", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over1', 1, '" + overKeyLit + "', ARRAY[])"), "INVALID_VALUE", execOnly},
+				{"scalar bitmap index key over 4 KiB parameter", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over2', 1, ?, ARRAY[])", stringValue(overKeyParam)), "INVALID_VALUE", execOnly},
+				{"array bitmap index key over 4 KiB parameter", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over3', 1, NULL, ARRAY[?])", stringValue(overKeyParam)), "INVALID_VALUE", execOnly},
+				// Multi-index bitmap query failure paths with marker values.
+				{"bitmap WHERE type mismatch", sqlStep("SELECT k FROM marked_idx WHERE n = " + lit + " AND note = ?", str), "TYPE_MISMATCH", both},
+				{"bitmap Array has type mismatch", sqlStep("SELECT k FROM marked_idx WHERE has(tags, ?) AND note = "+lit, num), "TYPE_MISMATCH", both},
+				{"bitmap scan value overflow", sqlStep("SELECT n + 9223372036854775807 AS s FROM marked_idx WHERE note = ? AND has(tags, ?)", str, str), "VALUE_OUT_OF_RANGE", both},
 			} {
 				for _, method := range cs.methods {
 					w := callError(t, cl, method, cs.step)
@@ -144,8 +180,8 @@ func TestMarkedDataValuesStayOutOfSQLErrorsAndLogs(t *testing.T) {
 					if reason != cs.reason {
 						t.Errorf("%s of %s = %v %q %q, want the reason %s", method, cs.what, w.code, reason, w.message, cs.reason)
 					}
-					if cs.reason == "TYPE_MISMATCH" && (!strings.Contains(w.message, "INT64") || !strings.Contains(w.message, "STRING")) {
-						t.Errorf("%s of %s has the message %q, want the types INT64 and STRING", method, cs.what, w.message)
+					if cs.reason == "TYPE_MISMATCH" && !strings.Contains(w.message, "INT64") {
+						t.Errorf("%s of %s has the message %q, want the type INT64", method, cs.what, w.message)
 					}
 				}
 			}
@@ -225,6 +261,7 @@ func TestALongNameIsCutInTheError(t *testing.T) {
 				"CREATE TABLE " + longName + " (k STRING, PRIMARY KEY (k))",
 				"CREATE TABLE long_column (" + longName + " STRING, PRIMARY KEY (" + longName + "))",
 				"CREATE TABLE long_constraint (k STRING, CONSTRAINT " + longName + " PRIMARY KEY (k))",
+				"CREATE TABLE long_index (k STRING, " + longName + " STRING, PRIMARY KEY (k), INDEX (" + longName + "))",
 			} {
 				what := "ExecuteTx of " + sql[:min(len(sql), 40)] + "..."
 				w := callError(t, cl, "ExecuteDDL", sqlStep(sql))

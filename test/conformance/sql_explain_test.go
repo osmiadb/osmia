@@ -315,28 +315,21 @@ func wantFirstCount(n uint64) func(t *testing.T, got outcome, res *osmiav1.Execu
 // generatedStatements is the number of the statements that
 // TestExplainAgreesWithTheConflictsOfGeneratedStatements generates in each
 // combination.
-const generatedStatements = 60
+const generatedStatements = 80
 
 // The ranges that EXPLAIN shows agree with the conflicts. The tables, their
-// rows, and the statements come from a generator: tables with unique
-// constraints and indexes on a column that allows NULL, SELECT, UPDATE, and DELETE of a table, and
-// SELECT of a table whose WHERE ends with a subquery of a second table that
-// reads the row of the first, with terms that narrow a range and terms that
-// do not, on the columns of the primary keys, on the column
-// of the indexes, and on another column. For each statement, a transaction
-// runs it and writes a row of its own, a batch then inserts a row into a
-// table that the statement reads, or changes the indexed column of a row,
-// and the transaction commits. The commit conflicts exactly when the row
-// before or after the write meets each term that narrows a read of the
-// table on the range columns that EXPLAIN shows for the read, for some
-// read, whether the read is by the primary key, by a unique constraint, or
-// by an index: so a write
-// into the range conflicts, and a write elsewhere does not. The generator
-// knows the forms of the terms that narrow a range, and reads the range
-// columns from EXPLAIN alone. The second table is read for the rows of the
-// first for which the terms of WHERE before the subquery are TRUE, and the
-// test checks no write whose conflict depends on whether the statement reads
-// it for another row, which no rule decides.
+// rows, and the statements come from a generator: multi-index tables with
+// unique constraints and inline INDEX (<column>) declarations on nullable
+// columns x, y, and z (plus optional composite PK column k1), SELECT, UPDATE,
+// and DELETE of one table (including multi-condition AND, OR, NOT, and ORDER BY
+// on a separate indexed column), and SELECT with a correlated subquery reading
+// a second table. For each statement, EXPLAIN rows are checked for ordering and
+// key validity; an interactive transaction runs the statement and writes a log
+// row, a concurrent batch inserts or updates a row of a read table, and the
+// commit conflicts with TX_CONFLICT metadata (keyType, keyName) matching the
+// EXPLAIN rows exactly when the write touches a scanned range, and commits
+// cleanly outside every scanned range. Read-only Query and read-only
+// transactions never conflict.
 func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
@@ -360,25 +353,57 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 			cl.batch(t, dmlSetup...)
 		}
 		log := int64(0)
+		var (
+			multiIndexReads  int
+			orderOnlyReads   int
+			orReads          int
+			notReads         int
+			checkedConflicts int
+			checkedClean     int
+			checkedReadOnly  int
+		)
 		for range generatedStatements {
 			st := g.Statement(tables)
 			params := make([]*osmiav1.Value, len(st.Params))
 			for i, v := range st.Params {
 				params[i] = rangeParam(v)
 			}
-			cols := explainedRanges(t, cl, st, params)
-			for _, w := range candidateWrites(g, r, st, cols, tableRows(t, cl, st.Tables)) {
+			explained := explainedRanges(t, cl, st, params)
+			for _, reads := range explained {
+				if len(reads) >= 2 {
+					multiIndexReads++
+				}
+				for _, rd := range reads {
+					if rd.KeyType == "INDEX" && len(rd.RangeColumns) == 0 {
+						orderOnlyReads++
+					}
+				}
+			}
+			if strings.Contains(st.SQL, " OR ") {
+				orReads++
+			}
+			if strings.Contains(st.SQL, "NOT (") {
+				notReads++
+			}
+			for _, w := range candidateWrites(g, r, st, explained, tableRows(t, cl, st.Tables)) {
 				rows := tableRows(t, cl, st.Tables)
 				old := rowOf(rows[w.table.Name], w.key)
-				next := append(slices.Clone(w.key), w.x)
-				want, certain := st.Conflicts(w.table.Name, old, next, cols, rows)
+				next := append(slices.Clone(w.key), w.extra...)
+				want, certain, wantKeys := st.Conflicts(w.table.Name, old, next, explained, rows)
 				log++
 				a := cl.begin(t, &osmiav1.BeginTx{})
 				a.run(t, sqlStep(st.SQL, params...))
 				a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(log)))
+				var roTx *txStream
+				if st.IsSelect && want && certain {
+					// Start a concurrent read-only transaction (no writes) on the
+					// same statement to verify read-only reads never conflict.
+					roTx = cl.begin(t, &osmiav1.BeginTx{})
+					roTx.run(t, sqlStep(st.SQL, params...))
+				}
 				write := w.table.Insert(next)
 				if old != nil {
-					write = w.table.Update(w.key, w.x)
+					write = w.table.Update(w.key, w.extra)
 				}
 				cl.batch(t, sqlStep(write))
 				got := a.commit(t)
@@ -387,9 +412,32 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 					t.Fatalf("the commit after %q and %q = %v, want committed or TX_CONFLICT", st.SQL, write, got)
 				}
 				if certain && conflict != want {
-					t.Errorf("the commit of %q with the parameters %v, after %q, conflicts: %v; want %v, by the range columns %q and the rows %v", st.SQL, st.Params, write, conflict, want, cols, rows)
+					t.Errorf("the commit of %q with the parameters %v, after %q, conflicts: %v; want %v, by EXPLAIN %+v and rows %v", st.SQL, st.Params, write, conflict, want, explained, rows)
+				}
+				if certain && conflict && want {
+					checkedConflicts++
+					gotKey := rangegen.ConflictKey{KeyType: got.metadata["keyType"], KeyName: got.metadata["keyName"]}
+					if !slices.Contains(wantKeys, gotKey) {
+						t.Errorf("TX_CONFLICT of %q after %q reported %+v (metadata=%v), want one of %+v (EXPLAIN=%+v)", st.SQL, write, gotKey, got.metadata, wantKeys, explained)
+					}
+				}
+				if certain && !conflict && !want {
+					checkedClean++
+				}
+				if roTx != nil {
+					if roGot := roTx.commit(t); roGot.code != 0 {
+						t.Errorf("read-only transaction running %q after conflicting write %q failed: %v, want committed", st.SQL, write, roGot)
+					}
+					if qGot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: st.SQL, Params: params}); qGot.code != 0 {
+						t.Errorf("read-only Query %q after write %q failed: %v, want OK", st.SQL, write, qGot)
+					}
+					checkedReadOnly++
 				}
 			}
+		}
+		if multiIndexReads == 0 || orderOnlyReads == 0 || orReads == 0 || notReads == 0 || checkedConflicts == 0 || checkedClean == 0 || checkedReadOnly == 0 {
+			t.Errorf("insufficient rangegen coverage: multiIndex=%d orderOnly=%d or=%d not=%d conflicts=%d clean=%d readOnly=%d",
+				multiIndexReads, orderOnlyReads, orReads, notReads, checkedConflicts, checkedClean, checkedReadOnly)
 		}
 	}))
 }
@@ -399,7 +447,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 func rowOf(rows [][]rangegen.Value, key []rangegen.Value) []rangegen.Value {
 	for _, row := range rows {
 		if slices.Equal(row[:len(key)], key) {
-			return row[:len(key)+1]
+			return row[:len(key)+rangegen.ExtraCols]
 		}
 	}
 	return nil
@@ -418,37 +466,79 @@ func rangeParam(v rangegen.Value) *osmiav1.Value {
 	return int64Value(v.Int)
 }
 
-// explainedRanges returns the range columns that EXPLAIN shows for each read
-// of the statement st with the parameters params, through Query. It fails
-// the test unless EXPLAIN shows a read of each table of st, in its order,
-// by the primary key, a unique constraint, or an index of the table, whose
-// range columns are the first columns of that key.
-func explainedRanges(t *testing.T, cl *client, st *rangegen.Statement, params []*osmiav1.Value) [][]string {
+// explainedRanges returns the EXPLAIN rows grouped per table read of st (in text
+// order). Within a single table read, multiple rows must be INDEX reads sorted
+// strictly in byte order by key_name, and every row's key and range_columns
+// must match a valid key prefix of its table.
+func explainedRanges(t *testing.T, cl *client, st *rangegen.Statement, params []*osmiav1.Value) [][]rangegen.ExplainedRead {
 	t.Helper()
 	got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN " + st.SQL, Params: params})
-	if got.code != 0 || len(res.GetRows()) != len(st.Tables) {
-		t.Fatalf("EXPLAIN %s = %v with %d rows, want a row for each of its %d tables", st.SQL, got, len(res.GetRows()), len(st.Tables))
+	if got.code != 0 {
+		t.Fatalf("EXPLAIN %s = %v, want its rows", st.SQL, got)
 	}
-	cols := make([][]string, len(st.Tables))
-	for i, row := range res.GetRows() {
+	allRows := res.GetRows()
+	if len(allRows) < len(st.Tables) {
+		t.Fatalf("EXPLAIN %s returned %d rows, want at least %d (one per table read)", st.SQL, len(allRows), len(st.Tables))
+	}
+	// Group consecutive rows belonging to the same table read (same path).
+	type group struct {
+		table string
+		path  string
+		reads []rangegen.ExplainedRead
+	}
+	var groups []group
+	for _, row := range allRows {
 		v := row.GetValues()
-		key, ok := st.Tables[i].KeyColumns(v[3].GetStringValue(), v[4].GetStringValue())
-		if v[2].GetStringValue() != st.Tables[i].Name || !ok {
-			t.Fatalf("the row %d of EXPLAIN %s is %v, want a read of %s by one of its keys", i, st.SQL, row, st.Tables[i].Name)
+		tbl := v[2].GetStringValue()
+		keyType := v[3].GetStringValue()
+		keyName := ""
+		if !isNull(v[4]) {
+			keyName = v[4].GetStringValue()
 		}
-		cols[i] = []string{}
+		rcols := []string{}
 		for _, c := range v[5].GetArrayValue().GetValues() {
-			cols[i] = append(cols[i], c.GetStringValue())
+			rcols = append(rcols, c.GetStringValue())
 		}
-		if len(cols[i]) > len(key) || !slices.Equal(cols[i], key[:len(cols[i])]) {
-			t.Fatalf("the row %d of EXPLAIN %s has the range columns %q, want the first columns of its key %q", i, st.SQL, cols[i], key)
+		path := v[7].GetStringValue()
+		rd := rangegen.ExplainedRead{KeyType: keyType, KeyName: keyName, RangeColumns: rcols}
+		if len(groups) > 0 && groups[len(groups)-1].table == tbl && groups[len(groups)-1].path == path {
+			groups[len(groups)-1].reads = append(groups[len(groups)-1].reads, rd)
+		} else {
+			groups = append(groups, group{table: tbl, path: path, reads: []rangegen.ExplainedRead{rd}})
 		}
 	}
-	return cols
+	if len(groups) != len(st.Tables) {
+		t.Fatalf("EXPLAIN %s produced %d table-read groups (%+v), want %d", st.SQL, len(groups), groups, len(st.Tables))
+	}
+	out := make([][]rangegen.ExplainedRead, len(st.Tables))
+	for i, g := range groups {
+		if g.table != st.Tables[i].Name {
+			t.Fatalf("EXPLAIN %s group %d has table %q, want %q", st.SQL, i, g.table, st.Tables[i].Name)
+		}
+		for j, rd := range g.reads {
+			keyCols, ok := st.Tables[i].KeyColumns(rd.KeyType, rd.KeyName)
+			if !ok {
+				t.Fatalf("EXPLAIN %s group %d row %d has unknown key (%q, %q) for table %s", st.SQL, i, j, rd.KeyType, rd.KeyName, st.Tables[i].Name)
+			}
+			if len(rd.RangeColumns) > len(keyCols) || !slices.Equal(rd.RangeColumns, keyCols[:len(rd.RangeColumns)]) {
+				t.Fatalf("EXPLAIN %s group %d row %d has range_columns %q, want prefix of %q", st.SQL, i, j, rd.RangeColumns, keyCols)
+			}
+			if len(g.reads) > 1 {
+				if rd.KeyType != "INDEX" && rd.KeyType != "REF" {
+					t.Fatalf("EXPLAIN %s group %d has multi-row non-bitmap key %+v", st.SQL, i, rd)
+				}
+				if j > 0 && g.reads[j-1].KeyName >= rd.KeyName {
+					t.Fatalf("EXPLAIN %s group %d rows not sorted strictly in key_name byte order: %q >= %q", st.SQL, i, g.reads[j-1].KeyName, rd.KeyName)
+				}
+			}
+		}
+		out[i] = g.reads
+	}
+	return out
 }
 
 // tableRows returns the rows of each table of tables, by its name, as Query
-// reads them: the values of the columns of the key, of x, and then of v.
+// reads them: [k0.., x, y, z, v].
 func tableRows(t *testing.T, cl *client, tables []rangegen.Table) map[string][][]rangegen.Value {
 	t.Helper()
 	rows := map[string][][]rangegen.Value{}
@@ -461,10 +551,11 @@ func tableRows(t *testing.T, cl *client, tables []rangegen.Table) map[string][][
 		if got.code != 0 {
 			t.Fatalf("Query of the rows of %s = %v, want the rows", tb.Name, got)
 		}
+		colKinds := append(slices.Clone(tb.Key), tb.Extra[:]...)
 		for _, r := range res.GetRows() {
 			vs := r.GetValues()
-			row := make([]rangegen.Value, len(tb.Key)+2)
-			for i, k := range append(slices.Clone(tb.Key), tb.X) {
+			row := make([]rangegen.Value, len(colKinds)+1)
+			for i, k := range colKinds {
 				row[i] = rangegen.Value{Kind: k, Int: vs[i].GetInt64Value(), Str: vs[i].GetStringValue()}
 				switch {
 				case isNull(vs[i]):
@@ -473,7 +564,7 @@ func tableRows(t *testing.T, cl *client, tables []rangegen.Table) map[string][][
 					row[i].Int = hundredths(t, vs[i].GetDecimalValue())
 				}
 			}
-			row[len(tb.Key)+1] = rangegen.Value{Kind: rangegen.Int64, Int: vs[len(tb.Key)+1].GetInt64Value()}
+			row[len(colKinds)] = rangegen.Value{Kind: rangegen.Int64, Int: vs[len(colKinds)].GetInt64Value()}
 			rows[tb.Name] = append(rows[tb.Name], row)
 		}
 	}
@@ -496,24 +587,18 @@ func hundredths(t *testing.T, s string) int64 {
 	return n
 }
 
-// candidateWrite is a write of the row of a table with a key: an insert of
-// the row with the value x of the column x, or a change of its column x to
-// x when the table has the row.
+// candidateWrite is a write of the row of a table with primary key key and new
+// values extra ([x, y, z]): an INSERT when the row is absent, or an UPDATE.
 type candidateWrite struct {
 	table rangegen.Table
 	key   []rangegen.Value
-	x     rangegen.Value
+	extra []rangegen.Value
 }
 
-// candidateWrites returns writes into the tables that st reads, with keys
-// that a table can hold, when the tables hold the rows rows and EXPLAIN
-// shows the range columns cols. A write takes a value of x from g other than
-// the value of the row. For each table, it takes the writes that conflict
-// with st, and then the writes that do not, leaving out the writes whose
-// conflict is not certain: of each, the first and the last in the order of
-// the keys, which are at the ends of a range or after the rows where LIMIT
-// stops a scan, and one more.
-func candidateWrites(g *rangegen.Gen, r *rand.Rand, st *rangegen.Statement, cols [][]string, rows map[string][][]rangegen.Value) []candidateWrite {
+// candidateWrites returns writes into the tables that st reads: both writes
+// that definitely conflict (including single-column updates targeting one
+// index at a time) and writes that definitely do not conflict.
+func candidateWrites(g *rangegen.Gen, r *rand.Rand, st *rangegen.Statement, explained [][]rangegen.ExplainedRead, rows map[string][][]rangegen.Value) []candidateWrite {
 	var out []candidateWrite
 	seen := map[string]bool{}
 	for _, tb := range st.Tables {
@@ -524,8 +609,12 @@ func candidateWrites(g *rangegen.Gen, r *rand.Rand, st *rangegen.Statement, cols
 		var in, notIn []candidateWrite
 		for _, key := range tb.Keys() {
 			old := rowOf(rows[tb.Name], key)
-			w := candidateWrite{table: tb, key: key, x: g.X(tb, old)}
-			switch conflict, certain := st.Conflicts(tb.Name, old, append(slices.Clone(key), w.x), cols, rows); {
+			changeIdx := -1
+			if old != nil && r.IntN(2) == 0 {
+				changeIdx = r.IntN(rangegen.ExtraCols)
+			}
+			w := candidateWrite{table: tb, key: key, extra: g.Extra(tb, old, changeIdx)}
+			switch conflict, certain, _ := st.Conflicts(tb.Name, old, append(slices.Clone(key), w.extra...), explained, rows); {
 			case certain && conflict:
 				in = append(in, w)
 			case certain:

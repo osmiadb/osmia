@@ -2,8 +2,10 @@ package querygen_test
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -123,6 +125,66 @@ func assertRowsEqual(t *testing.T, label string, got, want [][]types.Value) {
 	}
 }
 
+func assertRowMultisetsEqual(t *testing.T, label string, got, want [][]types.Value) {
+	t.Helper()
+	encode := func(rows [][]types.Value) []string {
+		out := make([]string, len(rows))
+		for i, r := range rows {
+			parts := make([]string, len(r))
+			for j, v := range r {
+				parts[j] = fmt.Sprintf("%#v", v)
+			}
+			out[i] = strings.Join(parts, "\x00")
+		}
+		slices.Sort(out)
+		return out
+	}
+	g, w := encode(got), encode(want)
+	if !slices.Equal(g, w) {
+		t.Fatalf("%s: multiset mismatch:\ngot:\n%s\nwant:\n%s", label, strings.Join(g, "\n"), strings.Join(w, "\n"))
+	}
+}
+
+func recordQueryFeatures(sql string, features map[string]int) {
+	for _, tok := range []string{
+		" AND ", " OR ", "NOT (", " IN (SELECT ", " IS NULL", " IS NOT NULL",
+		"has(", "has_any(", "has_all(", "ARRAY[]",
+		" ASC", " DESC", " NULLS FIRST", " NULLS LAST", " BETWEEN ",
+	} {
+		if strings.Contains(sql, tok) {
+			features[tok]++
+		}
+	}
+}
+
+func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string, features map[string]int) {
+	t.Helper()
+	rows := runUnpaginated(t, p, "EXPLAIN "+sql)
+	byPath := map[string]int{}
+	for _, r := range rows {
+		keyType := r[3].AsString()
+		path := r[7].AsString()
+		rangeCols := r[5].Elems()
+		switch keyType {
+		case "INDEX":
+			if len(rangeCols) == 0 {
+				features["explain_order_only_index"]++
+			} else {
+				features["explain_index"]++
+			}
+			byPath[path]++
+		case "REF":
+			features["explain_ref"]++
+			byPath[path]++
+		}
+	}
+	for _, n := range byPath {
+		if n >= 2 {
+			features["explain_multi_index"]++
+		}
+	}
+}
+
 func TestPaginatedIndexEquivalence(t *testing.T) {
 	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
@@ -164,6 +226,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 	}
 
 	pageSizes := []uint32{1, 2, 3, 5, 100}
+	features := map[string]int{}
 	for seed := range uint64(5) {
 		if seed > 0 {
 			execBatch(
@@ -194,8 +257,22 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 				tw := g.Write()
 				execBatch(tw.Indexed, tw.Plain)
 			}
+			for range 30 {
+				tw := g.Query()
+				recordQueryFeatures(tw.Indexed, features)
+				recordExplainFeatures(t, p, tw.Indexed, features)
+				gotIdx := runUnpaginated(t, p, tw.Indexed)
+				gotPlain := runUnpaginated(t, p, tw.Plain)
+				if tw.Ordered {
+					assertRowsEqual(t, tw.Indexed+" vs "+tw.Plain, gotIdx, gotPlain)
+				} else {
+					assertRowMultisetsEqual(t, tw.Indexed+" vs "+tw.Plain, gotIdx, gotPlain)
+				}
+			}
 			for qIdx := range 40 {
 				tw := g.PaginatedQuery()
+				recordQueryFeatures(tw.Indexed, features)
+				recordExplainFeatures(t, p, tw.Indexed, features)
 				refIdx := runUnpaginated(t, p, tw.RefIndexed)
 				refPlain := runUnpaginated(t, p, tw.RefPlain)
 				if tw.SameOrder {
@@ -235,6 +312,16 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+	for _, req := range []string{
+		" AND ", " OR ", "NOT (", " IN (SELECT ", " IS NULL", " IS NOT NULL",
+		"has(", "has_any(", "has_all(", "ARRAY[]",
+		" ASC", " DESC", " NULLS FIRST", " NULLS LAST", " BETWEEN ",
+		"explain_index", "explain_ref", "explain_multi_index", "explain_order_only_index",
+	} {
+		if features[req] == 0 {
+			t.Errorf("generated queries did not exercise required feature %q (counts=%v)", req, features)
 		}
 	}
 }

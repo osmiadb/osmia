@@ -1,0 +1,366 @@
+package adjudicator
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"sync"
+	"unsafe"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+)
+
+// maxBitmapCacheBytes is the per-shard memory budget for the deterministic
+// Adjudicator bitmap chunk LRU cache (32 MiB).
+const maxBitmapCacheBytes = 32 << 20
+
+var sizeOfBitmapCacheEntry = int64(unsafe.Sizeof(bitmapCacheEntry{}))
+
+// bitmapCache is a deterministic, LSN-tagged LRU cache of canonical 4,096-bit
+// forward bitmap chunks bounded at maxBytes per shard. It uses no wall clock,
+// no randomness, and no map iteration so behavior is completely deterministic.
+//
+// Invariant: for every key K in entries, entry.data holds the exact committed
+// canonical bytes of K (nil when empty) as of entry.lsn, and no subsequent
+// committed entry has modified or deleted K. For any key K not in entries,
+// any state at LSN >= floor holds K's exact committed value.
+type bitmapCache struct {
+	mu       sync.Mutex
+	entries  map[string]*bitmapCacheEntry
+	head     *bitmapCacheEntry // most recently used
+	tail     *bitmapCacheEntry // least recently used
+	bytes    int64
+	maxBytes int64
+	floor    logentry.LSN
+}
+
+type bitmapCacheEntry struct {
+	key        string
+	data       []byte
+	lsn        logentry.LSN
+	size       int64
+	prev, next *bitmapCacheEntry
+}
+
+type loadedChunk struct {
+	data []byte
+	at   logentry.LSN
+}
+
+type bitmapUpdate struct {
+	key  []byte
+	data []byte // canonical encoded chunk, or nil for TableDelete
+}
+
+func newBitmapCache(floor logentry.LSN, maxBytes int64) bitmapCache {
+	return bitmapCache{
+		entries:  map[string]*bitmapCacheEntry{},
+		maxBytes: maxBytes,
+		floor:    floor,
+	}
+}
+
+func bitmapEntrySize(key string, data []byte) int64 {
+	return sizeOfBitmapCacheEntry + int64(len(key)) + int64(len(data))
+}
+
+func (c *bitmapCache) pushFront(e *bitmapCacheEntry) {
+	e.prev = nil
+	e.next = c.head
+	if c.head != nil {
+		c.head.prev = e
+	} else {
+		c.tail = e
+	}
+	c.head = e
+}
+
+func (c *bitmapCache) unlink(e *bitmapCacheEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		c.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		c.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (c *bitmapCache) moveToFront(e *bitmapCacheEntry) {
+	if c.head == e {
+		return
+	}
+	c.unlink(e)
+	c.pushFront(e)
+}
+
+func (c *bitmapCache) evictLocked() {
+	for c.bytes > c.maxBytes && c.tail != nil {
+		victim := c.tail
+		c.unlink(victim)
+		delete(c.entries, victim.key)
+		c.bytes -= victim.size
+		c.floor = max(c.floor, victim.lsn)
+	}
+}
+
+func (c *bitmapCache) putLocked(key string, data []byte, lsn logentry.LSN) {
+	sz := bitmapEntrySize(key, data)
+	if existing, ok := c.entries[key]; ok {
+		if sz > c.maxBytes {
+			c.unlink(existing)
+			delete(c.entries, key)
+			c.bytes -= existing.size
+			c.floor = max(c.floor, max(existing.lsn, lsn))
+			return
+		}
+		c.bytes += sz - existing.size
+		existing.data = data
+		existing.lsn = lsn
+		existing.size = sz
+		c.moveToFront(existing)
+		c.evictLocked()
+		return
+	}
+	if sz > c.maxBytes {
+		c.floor = max(c.floor, lsn)
+		return
+	}
+	e := &bitmapCacheEntry{key: key, data: data, lsn: lsn, size: sz}
+	c.entries[key] = e
+	c.pushFront(e)
+	c.bytes += sz
+	c.evictLocked()
+}
+
+// checkBitmapEdits validates req.BitmapEdits before taking serial.
+func checkBitmapEdits(edits []commitrequest.BitmapEdit, read commitrequest.ReadChunk) error {
+	if len(edits) == 0 {
+		return nil
+	}
+	if read == nil {
+		return fmt.Errorf("commit request has %d bitmap edits, but the Adjudicator has no ReadChunk reader", len(edits))
+	}
+	for i, e := range edits {
+		if len(e.Key) == 0 {
+			return fmt.Errorf("bitmap edit %d has an empty key", i)
+		}
+		if err := bitmap.ValidateOffsets(e.Set); err != nil {
+			return fmt.Errorf("bitmap edit %d set offsets: %w", i, err)
+		}
+		if err := bitmap.ValidateOffsets(e.Clear); err != nil {
+			return fmt.Errorf("bitmap edit %d clear offsets: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// deletedInBatch returns the set of ranges/keys deleted by mutations in the
+// same commit request. Any bitmap chunk covered by it starts empty before the
+// request's BitmapEdits apply.
+func deletedInBatch(mutations []logentry.Mutation) *rangeSet {
+	var ranges []commitrequest.Range
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TableDeleteRange:
+			ranges = append(ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+		case logentry.TableDelete:
+			ranges = append(ranges, commitrequest.Point(m.Key))
+		}
+	}
+	if len(ranges) == 0 {
+		return nil
+	}
+	return newRangeSet(ranges)
+}
+
+// preload loads any uncached BitmapEdit.Key from read at >= floor before the
+// caller acquires serial. Keys covered by a TableDeleteRange or TableDelete in
+// mutations are skipped because their base state for this batch is empty.
+func (c *bitmapCache) preload(ctx context.Context, edits []commitrequest.BitmapEdit, mutations []logentry.Mutation, read commitrequest.ReadChunk) (map[string]loadedChunk, error) {
+	if len(edits) == 0 {
+		return nil, nil
+	}
+	deleted := deletedInBatch(mutations)
+	var preloaded map[string]loadedChunk
+	seen := make(map[string]struct{}, len(edits))
+
+	for _, e := range edits {
+		k := string(e.Key)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		if deleted != nil && deleted.holds(commitrequest.Point(e.Key)) {
+			continue
+		}
+		for {
+			c.mu.Lock()
+			if entry, ok := c.entries[k]; ok {
+				if preloaded == nil {
+					preloaded = make(map[string]loadedChunk)
+				}
+				preloaded[k] = loadedChunk{data: entry.data, at: entry.lsn}
+				c.mu.Unlock()
+				break
+			}
+			floor := c.floor
+			c.mu.Unlock()
+
+			raw, at, err := read(ctx, e.Key, floor)
+			if err != nil {
+				return nil, err
+			}
+			// Ensure we never trust a view older than the current floor.
+			c.mu.Lock()
+			if entry, ok := c.entries[k]; ok {
+				if preloaded == nil {
+					preloaded = make(map[string]loadedChunk)
+				}
+				preloaded[k] = loadedChunk{data: entry.data, at: entry.lsn}
+				c.mu.Unlock()
+				break
+			}
+			if at < c.floor {
+				c.mu.Unlock()
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			cloned := bytes.Clone(raw)
+			c.putLocked(k, cloned, at)
+			c.mu.Unlock()
+			if preloaded == nil {
+				preloaded = make(map[string]loadedChunk)
+			}
+			preloaded[k] = loadedChunk{data: cloned, at: at}
+			break
+		}
+	}
+	return preloaded, nil
+}
+
+// prepare computes the canonical post-edit chunk bytes for every distinct key
+// in edits without mutating the cache. If any needed key was evicted or
+// invalidated after preload, missing is non-empty and the caller must release
+// serial and reload.
+func (c *bitmapCache) prepare(edits []commitrequest.BitmapEdit, mutations []logentry.Mutation, preloaded map[string]loadedChunk) (updates []bitmapUpdate, missing [][]byte, err error) {
+	if len(edits) == 0 {
+		return nil, nil, nil
+	}
+	deleted := deletedInBatch(mutations)
+
+	type groupedEdit struct {
+		key   []byte
+		kstr  string
+		edits []commitrequest.BitmapEdit
+	}
+	order := make([]groupedEdit, 0, len(edits))
+	byKey := make(map[string]int, len(edits))
+	for _, e := range edits {
+		k := string(e.Key)
+		if idx, ok := byKey[k]; ok {
+			order[idx].edits = append(order[idx].edits, e)
+		} else {
+			byKey[k] = len(order)
+			order = append(order, groupedEdit{
+				key:   e.Key,
+				kstr:  k,
+				edits: []commitrequest.BitmapEdit{e},
+			})
+		}
+	}
+
+	bases := make([][]byte, len(order))
+	c.mu.Lock()
+	for i, g := range order {
+		if deleted != nil && deleted.holds(commitrequest.Point(g.key)) {
+			bases[i] = nil
+			continue
+		}
+		if entry, ok := c.entries[g.kstr]; ok {
+			bases[i] = entry.data
+			continue
+		}
+		if lc, ok := preloaded[g.kstr]; ok && lc.at >= c.floor {
+			bases[i] = lc.data
+			continue
+		}
+		missing = append(missing, g.key)
+	}
+	c.mu.Unlock()
+	if len(missing) > 0 {
+		return nil, missing, nil
+	}
+
+	updates = make([]bitmapUpdate, len(order))
+	for i, g := range order {
+		ch, err := bitmap.DecodeChunk(bases[i])
+		if err != nil {
+			return nil, nil, fmt.Errorf("decode cached bitmap chunk: %w", err)
+		}
+		for _, e := range g.edits {
+			if err := ch.Apply(e.Set, e.Clear); err != nil {
+				return nil, nil, err
+			}
+		}
+		updates[i] = bitmapUpdate{key: g.key, data: ch.Encode()}
+	}
+	return updates, nil, nil
+}
+
+// commit applies cache invalidations for mutations and records updates at lsn
+// after the Journal has accepted the entry.
+func (c *bitmapCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, updates []bitmapUpdate) {
+	if len(mutations) == 0 && len(updates) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var ranges []commitrequest.Range
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TableDeleteRange:
+			ranges = append(ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+		case logentry.TableDelete:
+			if e, ok := c.entries[string(m.Key)]; ok {
+				c.unlink(e)
+				delete(c.entries, e.key)
+				c.bytes -= e.size
+			}
+			c.floor = max(c.floor, lsn)
+		case logentry.TablePut:
+			if e, ok := c.entries[string(m.Key)]; ok {
+				c.unlink(e)
+				delete(c.entries, e.key)
+				c.bytes -= e.size
+				c.floor = max(c.floor, lsn)
+			}
+		}
+	}
+	if len(ranges) > 0 {
+		deleted := newRangeSet(ranges)
+		// Walk the LRU doubly-linked list in deterministic order (never range over map).
+		for cur := c.head; cur != nil; {
+			next := cur.next
+			if deleted.holds(commitrequest.Point([]byte(cur.key))) {
+				c.unlink(cur)
+				delete(c.entries, cur.key)
+				c.bytes -= cur.size
+			}
+			cur = next
+		}
+		c.floor = max(c.floor, lsn)
+	}
+	for _, u := range updates {
+		c.putLocked(string(u.key), u.data, lsn)
+	}
+}

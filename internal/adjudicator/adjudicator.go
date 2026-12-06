@@ -25,6 +25,11 @@
 // tree deduplicates identical ranges by storing the highest live LSN, prunes
 // subtrees by maxLSN and interval bounds in O(1), and validates request reads
 // in index order with zero heap allocations.
+// The Adjudicator also maintains a bounded per-shard deterministic LRU cache
+// (32 MiB) of 4,096-bit forward bitmap index chunks so concurrent transactions
+// setting or clearing bits in the same chunk merge cleanly without write-write
+// conflicts, while recording Point(Key) in the history so concurrent forward
+// range readers conflict with TX_CONFLICT.
 package adjudicator
 
 import (
@@ -90,6 +95,10 @@ type Config struct {
 	ObjectIDs uint64
 	// Metrics records the metrics. It is nil when no metric is recorded.
 	Metrics Metrics
+	// ReadChunk reads uncached 4,096-bit forward bitmap chunks from a state
+	// at or after a requested LSN. Required when commit requests carry
+	// BitmapEdits; may be nil otherwise.
+	ReadChunk commitrequest.ReadChunk
 }
 
 // Adjudicator decides the commit requests of one term. Its methods are safe
@@ -119,8 +128,13 @@ type Adjudicator struct {
 	history history
 	// ids gives the object IDs.
 	ids objectIDs
-	// counters holds the counters of the AUTO_INCREMENT columns.
+	// counters holds the counters of the AUTO_INCREMENT columns and internal
+	// row_id_counter keys.
 	counters counters
+	// bitmaps holds the bounded LRU cache of canonical 4,096-bit forward
+	// bitmap chunks.
+	bitmaps   bitmapCache
+	readChunk commitrequest.ReadChunk
 	// waits holds the commits that wait for the Journal.
 	waits *waits
 	// beforeStop, when it is not nil, runs in StopWaiting before it ends the
@@ -150,6 +164,8 @@ func Start(c Config) *Adjudicator {
 		history:    history{floor: c.Floor, max: maxHistoryBytes},
 		ids:        objectIDs{highest: c.ObjectIDs},
 		counters:   counters{held: map[string]*counter{}, max: maxHeldCounters, flush: flushCounters, floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
+		bitmaps:    newBitmapCache(c.Floor, maxBitmapCacheBytes),
+		readChunk:  c.ReadChunk,
 		waits:      newWaits(),
 	}
 	if a.metrics == nil {
@@ -210,15 +226,27 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	if err := checkMarks(req.Marks); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	if err := a.lock(ctx); err != nil {
+	if err := checkBitmapEdits(req.BitmapEdits, a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	ans, err := a.decide(ctx, req)
-	a.unlock()
-	if err != nil {
-		return commitrequest.Answer{}, err
+	for {
+		preloaded, err := a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, a.readChunk)
+		if err != nil {
+			return commitrequest.Answer{}, err
+		}
+		if err := a.lock(ctx); err != nil {
+			return commitrequest.Answer{}, err
+		}
+		ans, missing, err := a.decide(ctx, req, preloaded)
+		a.unlock()
+		if err != nil {
+			return commitrequest.Answer{}, err
+		}
+		if len(missing) > 0 {
+			continue
+		}
+		return a.await(ctx, ans), nil
 	}
-	return a.await(ctx, ans), nil
 }
 
 // Alone is a run alone: while it lasts, the Adjudicator decides no other
@@ -257,12 +285,27 @@ func (r *Alone) Commit(ctx context.Context, req commitrequest.Request) (commitre
 		r.End()
 		return commitrequest.Answer{}, err
 	}
-	ans, err := r.a.decide(ctx, req)
-	r.End()
-	if err != nil {
+	if err := checkBitmapEdits(req.BitmapEdits, r.a.readChunk); err != nil {
+		r.End()
 		return commitrequest.Answer{}, err
 	}
-	return r.a.await(ctx, ans), nil
+	for {
+		preloaded, err := r.a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, r.a.readChunk)
+		if err != nil {
+			r.End()
+			return commitrequest.Answer{}, err
+		}
+		ans, missing, err := r.a.decide(ctx, req, preloaded)
+		if err != nil {
+			r.End()
+			return commitrequest.Answer{}, err
+		}
+		if len(missing) > 0 {
+			continue
+		}
+		r.End()
+		return r.a.await(ctx, ans), nil
+	}
 }
 
 // End ends the run alone. A call after the end does nothing.
@@ -290,24 +333,50 @@ func checkMarks(marks []commitrequest.Mark) error {
 // snapshot wrote, or when such an entry wrote into a range that it read. The
 // check comes before the check of the catalog, because a request that
 // aborts reads again. A request with no write gets the check only.
-func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, preloaded map[string]loadedChunk) (commitrequest.Answer, [][]byte, error) {
 	if reason, read, ok := a.history.check(req.Snapshot, req.Reads); ok {
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: a.appended, Read: read}, nil
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: a.appended, Read: read}, nil, nil
 	}
 	if req.NoWrite() {
-		return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+		return commitrequest.Answer{Kind: commitrequest.Committed}, nil, nil
 	}
 	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
-		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.catalogLSN}, nil
+		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.catalogLSN}, nil, nil
+	}
+	updates, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, preloaded)
+	if err != nil || len(missing) > 0 {
+		return commitrequest.Answer{}, missing, err
 	}
 	now := a.clock.Now()
 	mutations, filled := a.fill(req.Mutations, req.Marks, now)
+	if len(updates) > 0 {
+		out := make([]logentry.Mutation, 0, len(mutations)+len(updates))
+		out = append(out, mutations...)
+		for _, u := range updates {
+			if len(u.data) == 0 {
+				out = append(out, logentry.TableDelete{Key: u.key})
+			} else {
+				out = append(out, logentry.TablePut{Key: u.key, Value: u.data})
+			}
+		}
+		mutations = out
+	}
 	lsn, err := a.append(ctx, now, req.CatalogVersion, mutations)
 	if err != nil {
-		return commitrequest.Answer{}, err
+		return commitrequest.Answer{}, nil, err
 	}
 	a.counters.appended(lsn, filled, req.Mutations)
-	a.history.add(lsn, req.Writes)
+	a.bitmaps.commit(lsn, req.Mutations, updates)
+	writes := req.Writes
+	if len(updates) > 0 {
+		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates))
+		allWrites = append(allWrites, req.Writes...)
+		for _, u := range updates {
+			allWrites = append(allWrites, commitrequest.Point(u.key))
+		}
+		writes = allWrites
+	}
+	a.history.add(lsn, writes)
 	if req.ChangesCatalog {
 		a.catalogLSN = lsn
 		if req.CatalogVersion > 0 {
@@ -317,7 +386,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request) (co
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn}, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn}, nil, nil
 }
 
 // fill returns the mutations of an entry: mutations, and then the write of

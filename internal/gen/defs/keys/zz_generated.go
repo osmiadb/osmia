@@ -71,7 +71,9 @@ var (
 	ColumnarPart      = Kind{f: fields{name: "columnar_part", tag: "\x15", end: "\x16", catalog: false}}
 	ColumnarTombstone = Kind{f: fields{name: "columnar_tombstone", tag: "\x16", end: "\x17", catalog: false}}
 	ShardMap          = Kind{f: fields{name: "shard_map", tag: "\x17", end: "\x18", catalog: false}}
+	RowIdCounter      = Kind{f: fields{name: "row_id_counter", tag: "\x18", end: "\x19", catalog: false}}
+	RowIdMap          = Kind{f: fields{name: "row_id_map", tag: "\x19", end: "\x1a", catalog: false}}
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, StreamState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarTombstone, ShardMap}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, StreamState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarTombstone, ShardMap, RowIdCounter, RowIdMap}

@@ -1,0 +1,660 @@
+package adjudicator
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"sync"
+	"testing"
+	"testing/synctest"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+)
+
+// chunkStore simulates the KV Store state applied from journal entries for
+// ReadChunk calls in Adjudicator bitmap tests.
+type chunkStore struct {
+	mu       sync.Mutex
+	j        *journal
+	applied  logentry.LSN
+	chunks   map[string][]byte
+	reads    []chunkRead
+	readHook func(key string, from logentry.LSN)
+	readErr  error
+}
+
+type chunkRead struct {
+	key  string
+	from logentry.LSN
+}
+
+func newChunkStore(j *journal) *chunkStore {
+	return &chunkStore{j: j, chunks: map[string][]byte{}}
+}
+
+// applyLocked advances cs up to the latest entry in cs.j.
+func (cs *chunkStore) applyLocked() {
+	cs.j.mu.Lock()
+	defer cs.j.mu.Unlock()
+	for cs.applied < cs.j.last {
+		cs.applied++
+		data := cs.j.entries[cs.applied]
+		entry, err := logentry.DecodeEntry(cs.applied, data)
+		if err != nil {
+			panic(err)
+		}
+		for _, m := range entry.Mutations {
+			switch m := m.(type) {
+			case logentry.TablePut:
+				cs.chunks[string(m.Key)] = bytes.Clone(m.Value)
+			case logentry.TableDelete:
+				delete(cs.chunks, string(m.Key))
+			case logentry.TableDeleteRange:
+				for k := range cs.chunks {
+					if bytes.Compare([]byte(k), m.Lower) >= 0 && (m.Upper == nil || bytes.Compare([]byte(k), m.Upper) < 0) {
+						delete(cs.chunks, k)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (cs *chunkStore) read(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+	cs.mu.Lock()
+	hook := cs.readHook
+	cs.mu.Unlock()
+	if hook != nil {
+		hook(string(key), from)
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.reads = append(cs.reads, chunkRead{key: string(key), from: from})
+	if cs.readErr != nil {
+		return nil, 0, cs.readErr
+	}
+	cs.applyLocked()
+	return bytes.Clone(cs.chunks[string(key)]), max(cs.applied, from), nil
+}
+
+func (cs *chunkStore) currentChunk(t *testing.T, key []byte) bitmap.Chunk {
+	t.Helper()
+	cs.mu.Lock()
+	cs.applyLocked()
+	raw := bytes.Clone(cs.chunks[string(key)])
+	cs.mu.Unlock()
+	ch, err := bitmap.DecodeChunk(raw)
+	if err != nil {
+		t.Fatalf("DecodeChunk(%x): %v", key, err)
+	}
+	return ch
+}
+
+func (cs *chunkStore) readCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return len(cs.reads)
+}
+
+func fwdKey(t *testing.T, tableID, indexID uint64, tenant keyspace.Tenant, val int64, chunkID uint64) []byte {
+	t.Helper()
+	k, err := keyspace.BitmapForwardKey(tableID, indexID, tenant, keyspace.BitmapOf(keyspace.Int64(val)), chunkID)
+	if err != nil {
+		t.Fatalf("BitmapForwardKey: %v", err)
+	}
+	return k
+}
+
+// Concurrent transactions setting and clearing disjoint bits in the same
+// 4,096-bit chunk commit without false write-write conflicts and without
+// losing any updates, including when multiple callers preload the uncached
+// chunk concurrently before acquiring serial.
+func TestConcurrentBitmapEditsMergeWithoutLostUpdatesOrFalseConflicts(t *testing.T) {
+	j := newJournal(0)
+	cs := newChunkStore(j)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
+
+	k := fwdKey(t, 1, 1, keyspace.ForTenant("t1"), 42, 0)
+
+	// Seed pre-existing bits 0..7 in the store (uncached in Adjudicator).
+	var seed bitmap.Chunk
+	for i := range uint16(8) {
+		seed.Set(i)
+	}
+	cs.chunks[string(k)] = seed.Encode()
+
+	const workers = 16
+	const bitsPerWorker = 32
+	// Even workers set bits; worker 0 also clears seeded bits 0..3.
+	// All workers use Snapshot=0 (concurrent on the same initial snapshot)
+	// and do NOT add k to Reads.
+	calls := testworkers.Start(workers, func(id int) error {
+		for step := range bitsPerWorker {
+			bit := uint16(16 + id*bitsPerWorker + step)
+			var clearBits []uint16
+			if id == 0 && step < 4 {
+				clearBits = []uint16{uint16(step)}
+			}
+			ans, err := a.Commit(t.Context(), Request{
+				Snapshot: 0,
+				BitmapEdits: []commitrequest.BitmapEdit{{
+					Key:   k,
+					Set:   []uint16{bit},
+					Clear: clearBits,
+				}},
+			})
+			if err != nil {
+				return fmt.Errorf("worker %d step %d error: %w", id, step, err)
+			}
+			if ans.Kind != Committed {
+				return fmt.Errorf("worker %d step %d got %+v, want Committed", id, step, ans)
+			}
+		}
+		return nil
+	})
+	if err := calls.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	got := cs.currentChunk(t, k)
+	wantCard := 4 + workers*bitsPerWorker
+	if got.Cardinality() != wantCard {
+		t.Fatalf("final chunk cardinality = %d, want %d", got.Cardinality(), wantCard)
+	}
+	for i := range uint16(4) {
+		if got.Contains(i) {
+			t.Errorf("cleared bit %d still present", i)
+		}
+	}
+	for i := uint16(4); i < 8; i++ {
+		if !got.Contains(i) {
+			t.Errorf("preserved seed bit %d missing", i)
+		}
+	}
+	for id := range workers {
+		for step := range bitsPerWorker {
+			bit := uint16(16 + id*bitsPerWorker + step)
+			if !got.Contains(bit) {
+				t.Errorf("concurrently set bit %d missing (lost update)", bit)
+			}
+		}
+	}
+}
+
+// Force the exact interleaving where two goroutines both preload an uncached
+// chunk at LSN 0 before either enters serial, verifying neither overwrites
+// the other's committed update.
+func TestConcurrentPreloadRaceDoesNotLoseUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := newJournal(0)
+		cs := newChunkStore(j)
+		bothPreloading := make(chan struct{}, 2)
+		releasePreload := make(chan struct{})
+		cs.readHook = func(_ string, _ logentry.LSN) {
+			bothPreloading <- struct{}{}
+			<-releasePreload
+		}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
+		k := fwdKey(t, 1, 1, keyspace.NoTenant(), 7, 0)
+
+		results := make(chan Answer, 2)
+		for _, bit := range []uint16{10, 20} {
+			go func(b uint16) {
+				ans, err := a.Commit(t.Context(), Request{
+					Snapshot:    0,
+					BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{b}}},
+				})
+				if err != nil {
+					t.Errorf("Commit(%d): %v", b, err)
+				}
+				results <- ans
+			}(bit)
+		}
+		<-bothPreloading
+		<-bothPreloading
+		close(releasePreload)
+
+		for range 2 {
+			if ans := <-results; ans.Kind != Committed {
+				t.Fatalf("got %+v, want Committed", ans)
+			}
+		}
+		got := cs.currentChunk(t, k)
+		if !got.Contains(10) || !got.Contains(20) || got.Cardinality() != 2 {
+			t.Fatalf("merged chunk card=%d contains10=%v contains20=%v", got.Cardinality(), got.Contains(10), got.Contains(20))
+		}
+	})
+}
+
+// Clearing the last bit in a chunk emits TableDelete (and leaves no key in KV),
+// and setting a bit again emits a canonical TablePut.
+func TestBitmapEditEmitsTableDeleteWhenEmptyAndRecordsConflictPoint(t *testing.T) {
+	j := newJournal(0)
+	cs := newChunkStore(j)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
+
+	k := fwdKey(t, 5, 2, keyspace.ForTenant("t1"), 100, 0)
+	fwdSpan, err := keyspace.BitmapForwardValueSpan(5, 2, keyspace.ForTenant("t1"), keyspace.BitmapOf(keyspace.Int64(100)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Set bit 3 at LSN 1.
+	ans1 := commit(t, a, Request{
+		Snapshot:    0,
+		BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{3}}},
+	})
+	if ans1.Kind != Committed || ans1.LSN != 1 {
+		t.Fatalf("ans1 = %+v", ans1)
+	}
+	entry1 := j.entry(t, ans1.LSN)
+	if len(entry1.Mutations) != 1 {
+		t.Fatalf("entry1 mutations = %d, want 1", len(entry1.Mutations))
+	}
+	if _, ok := entry1.Mutations[0].(logentry.TablePut); !ok {
+		t.Fatalf("entry1 mutation = %T, want TablePut", entry1.Mutations[0])
+	}
+
+	// A concurrent reader that scanned the 0x00 forward value span at Snapshot 0
+	// detects Point(k) in history and aborts with Conflict.
+	readerAns := commit(t, a, Request{
+		Snapshot: 0,
+		Reads:    []Range{{Lower: fwdSpan.Start, Upper: fwdSpan.End}},
+	})
+	if readerAns.Kind != Aborted || readerAns.Reason != Conflict || readerAns.Read != 0 {
+		t.Fatalf("concurrent 0x00 range reader got %+v, want Aborted/Conflict on read 0", readerAns)
+	}
+
+	// Clear bit 3 at LSN 2 -> emits TableDelete.
+	ans2 := commit(t, a, Request{
+		Snapshot:    1,
+		BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Clear: []uint16{3}}},
+	})
+	if ans2.Kind != Committed || ans2.LSN != 2 {
+		t.Fatalf("ans2 = %+v", ans2)
+	}
+	entry2 := j.entry(t, ans2.LSN)
+	if len(entry2.Mutations) != 1 {
+		t.Fatalf("entry2 mutations = %d, want 1", len(entry2.Mutations))
+	}
+	del, ok := entry2.Mutations[0].(logentry.TableDelete)
+	if !ok || !bytes.Equal(del.Key, k) {
+		t.Fatalf("entry2 mutation = %#v, want TableDelete(%x)", entry2.Mutations[0], k)
+	}
+	if got := cs.currentChunk(t, k); !got.IsEmpty() {
+		t.Fatalf("chunk after clearing last bit has cardinality %d, want 0", got.Cardinality())
+	}
+
+	// Re-inserting bit 9 hits the cached empty entry (no extra ReadChunk) and emits TablePut.
+	readsBefore := cs.readCount()
+	ans3 := commit(t, a, Request{
+		Snapshot:    2,
+		BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{9}}},
+	})
+	if ans3.Kind != Committed {
+		t.Fatalf("ans3 = %+v", ans3)
+	}
+	if cs.readCount() != readsBefore {
+		t.Fatalf("expected cache hit on empty chunk, got %d new reads", cs.readCount()-readsBefore)
+	}
+	if got := cs.currentChunk(t, k); !got.Contains(9) || got.Cardinality() != 1 {
+		t.Fatalf("chunk after re-insert = card %d", got.Cardinality())
+	}
+}
+
+// TableDeleteRange (TRUNCATE TABLE, DROP TABLE, PURGE TENANT) invalidates
+// covered cached chunks both across batches and within the same batch, while
+// leaving uncovered chunks cached.
+func TestBitmapCacheInvalidationOnTableDeleteRange(t *testing.T) {
+	j := newJournal(0)
+	cs := newChunkStore(j)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
+
+	t1 := keyspace.ForTenant("t1")
+	t2 := keyspace.ForTenant("t2")
+	kT1 := fwdKey(t, 10, 1, t1, 5, 0)
+	kT2 := fwdKey(t, 10, 1, t2, 5, 0)
+
+	// Populate both tenants' chunks in cache.
+	commit(t, a, Request{
+		Snapshot: 0,
+		BitmapEdits: []commitrequest.BitmapEdit{
+			{Key: kT1, Set: []uint16{1, 2}},
+			{Key: kT2, Set: []uint16{3, 4}},
+		},
+	})
+
+	// 1) Separate batch PURGE TENANT / TRUNCATE FOR TENANT t1.
+	t1Span, err := keyspace.IndexEntrySpan(10, 1, t1.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	delAns := commit(t, a, Request{
+		Snapshot:  1,
+		Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: t1Span.Start, Upper: t1Span.End}},
+		Writes:    []Range{{Lower: t1Span.Start, Upper: t1Span.End}},
+	})
+	if delAns.Kind != Committed {
+		t.Fatalf("delete batch = %+v", delAns)
+	}
+
+	// kT1 must have been invalidated (reloaded from ReadChunk at >= delAns.LSN)
+	// and must no longer contain old bits 1, 2.
+	readsBefore := cs.readCount()
+	commit(t, a, Request{
+		Snapshot:    delAns.LSN,
+		BitmapEdits: []commitrequest.BitmapEdit{{Key: kT1, Set: []uint16{99}}},
+	})
+	if cs.readCount() != readsBefore+1 {
+		t.Fatalf("expected 1 ReadChunk after TableDeleteRange invalidation, got %d", cs.readCount()-readsBefore)
+	}
+	cs.mu.Lock()
+	lastRead := cs.reads[len(cs.reads)-1]
+	cs.mu.Unlock()
+	if lastRead.from < delAns.LSN {
+		t.Fatalf("ReadChunk asked from LSN %d, want >= %d", lastRead.from, delAns.LSN)
+	}
+	gotT1 := cs.currentChunk(t, kT1)
+	if !gotT1.Contains(99) || gotT1.Contains(1) || gotT1.Contains(2) || gotT1.Cardinality() != 1 {
+		t.Fatalf("kT1 after separate delete+insert = card %d (c1=%v c2=%v c99=%v)", gotT1.Cardinality(), gotT1.Contains(1), gotT1.Contains(2), gotT1.Contains(99))
+	}
+
+	// kT2 was NOT in t1Span and stays cached with its old bits 3, 4 intact.
+	readsBefore = cs.readCount()
+	commit(t, a, Request{
+		Snapshot:    delAns.LSN,
+		BitmapEdits: []commitrequest.BitmapEdit{{Key: kT2, Set: []uint16{5}}},
+	})
+	if cs.readCount() != readsBefore {
+		t.Fatalf("uncovered kT2 was unexpectedly evicted (%d reads)", cs.readCount()-readsBefore)
+	}
+	gotT2 := cs.currentChunk(t, kT2)
+	if !gotT2.Contains(3) || !gotT2.Contains(4) || !gotT2.Contains(5) || gotT2.Cardinality() != 3 {
+		t.Fatalf("kT2 = card %d, want 3", gotT2.Cardinality())
+	}
+
+	// 2) Same-batch TRUNCATE TABLE (TableDeleteRange covering whole table) + INSERT (BitmapEdit).
+	groupSpan := keyspace.IndexEntryGroupSpan(10)
+	sameBatchAns := commit(t, a, Request{
+		Snapshot:  j.last,
+		Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: groupSpan.Start, Upper: groupSpan.End}},
+		Writes:    []Range{{Lower: groupSpan.Start, Upper: groupSpan.End}},
+		BitmapEdits: []commitrequest.BitmapEdit{
+			{Key: kT1, Set: []uint16{500}},
+		},
+	})
+	if sameBatchAns.Kind != Committed {
+		t.Fatalf("same-batch delete+edit = %+v", sameBatchAns)
+	}
+	// kT1 must contain ONLY bit 500 (not 99), and kT2 must be gone.
+	gotT1 = cs.currentChunk(t, kT1)
+	if !gotT1.Contains(500) || gotT1.Contains(99) || gotT1.Cardinality() != 1 {
+		t.Fatalf("kT1 after same-batch truncate+insert = card %d (c99=%v c500=%v)", gotT1.Cardinality(), gotT1.Contains(99), gotT1.Contains(500))
+	}
+	gotT2 = cs.currentChunk(t, kT2)
+	if !gotT2.IsEmpty() {
+		t.Fatalf("kT2 after group TableDeleteRange has card %d, want 0", gotT2.Cardinality())
+	}
+}
+
+// Failed Journal.Append leaves the bitmap cache and conflict history untouched.
+func TestFailedAppendDoesNotCorruptBitmapCache(t *testing.T) {
+	j := newJournal(0)
+	cs := newChunkStore(j)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
+	k := fwdKey(t, 1, 1, keyspace.NoTenant(), 1, 0)
+
+	commit(t, a, Request{
+		Snapshot:    0,
+		BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{1}}},
+	})
+	j.appendErr = errors.New("disk full")
+	if _, err := a.Commit(t.Context(), Request{
+		Snapshot:    1,
+		BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{2}}},
+	}); err == nil {
+		t.Fatal("expected error when journal append fails")
+	}
+	j.appendErr = nil
+	commit(t, a, Request{
+		Snapshot:    1,
+		BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{3}}},
+	})
+	got := cs.currentChunk(t, k)
+	if !got.Contains(1) || got.Contains(2) || !got.Contains(3) || got.Cardinality() != 2 {
+		t.Fatalf("chunk after failed append = card %d (c1=%v c2=%v c3=%v)", got.Cardinality(), got.Contains(1), got.Contains(2), got.Contains(3))
+	}
+}
+
+// Verify default 32 MiB cache bound and deterministic LRU eviction + floor
+// advancement + reload when entries exceed the cache budget.
+func TestBitmapCacheLRUBoundAndEvictionReload(t *testing.T) {
+	j := newJournal(0)
+	cs := newChunkStore(j)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
+	if a.bitmaps.maxBytes != 32<<20 {
+		t.Fatalf("default bitmap cache budget = %d, want %d (32 MiB)", a.bitmaps.maxBytes, 32<<20)
+	}
+
+	// Lower budget on this test Adjudicator to fit exactly 2 dense (513 B) chunks.
+	k0 := fwdKey(t, 1, 1, keyspace.NoTenant(), 0, 0)
+	k1 := fwdKey(t, 1, 1, keyspace.NoTenant(), 1, 0)
+	k2 := fwdKey(t, 1, 1, keyspace.NoTenant(), 2, 0)
+	singleEntryBytes := bitmapEntrySize(string(k0), make([]byte, bitmap.ChunkBitmapEncodedBytes))
+	a.bitmaps.maxBytes = singleEntryBytes*2 + 16
+
+	// Build 300 isolated bits so each chunk encodes as 513-byte TagBitmap.
+	denseBits := make([]uint16, 300)
+	for i := range denseBits {
+		denseBits[i] = uint16(i * 13)
+	}
+
+	ans0 := commit(t, a, Request{Snapshot: 0, BitmapEdits: []commitrequest.BitmapEdit{{Key: k0, Set: denseBits}}})
+	commit(t, a, Request{Snapshot: 1, BitmapEdits: []commitrequest.BitmapEdit{{Key: k1, Set: denseBits}}})
+	// Touch k0 so k1 becomes the LRU victim.
+	commit(t, a, Request{Snapshot: 2, BitmapEdits: []commitrequest.BitmapEdit{{Key: k0, Set: []uint16{4095}}}})
+	// Insert k2 -> must evict k1 (LRU), keeping k0 and k2 within budget.
+	commit(t, a, Request{Snapshot: 3, BitmapEdits: []commitrequest.BitmapEdit{{Key: k2, Set: denseBits}}})
+
+	a.bitmaps.mu.Lock()
+	bytesUsed := a.bitmaps.bytes
+	_, hasK0 := a.bitmaps.entries[string(k0)]
+	_, hasK1 := a.bitmaps.entries[string(k1)]
+	_, hasK2 := a.bitmaps.entries[string(k2)]
+	floor := a.bitmaps.floor
+	a.bitmaps.mu.Unlock()
+
+	if bytesUsed > a.bitmaps.maxBytes {
+		t.Fatalf("cache bytes %d exceeded maxBytes %d", bytesUsed, a.bitmaps.maxBytes)
+	}
+	if !hasK0 || hasK1 || !hasK2 {
+		t.Fatalf("LRU contents: hasK0=%v hasK1=%v hasK2=%v, want true/false/true", hasK0, hasK1, hasK2)
+	}
+	if floor < ans0.LSN {
+		t.Fatalf("cache floor = %d, want >= evicted LSN", floor)
+	}
+
+	// Editing evicted k1 must reload from ReadChunk at >= floor and preserve its 300 bits.
+	readsBefore := cs.readCount()
+	commit(t, a, Request{Snapshot: 4, BitmapEdits: []commitrequest.BitmapEdit{{Key: k1, Set: []uint16{4094}}}})
+	if cs.readCount() != readsBefore+1 {
+		t.Fatalf("expected 1 ReadChunk for evicted k1, got %d", cs.readCount()-readsBefore)
+	}
+	gotK1 := cs.currentChunk(t, k1)
+	if !gotK1.Contains(4094) || gotK1.Cardinality() != 301 {
+		t.Fatalf("reloaded k1 card = %d, want 301", gotK1.Cardinality())
+	}
+}
+
+// Alone.Commit and request validation work cleanly for BitmapEdits.
+func TestAloneBitmapEditsAndValidation(t *testing.T) {
+	j := newJournal(0)
+	cs := newChunkStore(j)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
+	k := fwdKey(t, 2, 1, keyspace.NoTenant(), 9, 0)
+
+	// Validation rejections leave journal untouched.
+	if _, err := a.Commit(t.Context(), Request{BitmapEdits: []commitrequest.BitmapEdit{{Key: nil, Set: []uint16{1}}}}); err == nil {
+		t.Fatal("accepted empty bitmap edit key")
+	}
+	if _, err := a.Commit(t.Context(), Request{BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{bitmap.ChunkBits}}}}); err == nil {
+		t.Fatal("accepted out-of-range Set offset")
+	}
+	if _, err := a.Commit(t.Context(), Request{BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Clear: []uint16{bitmap.ChunkBits}}}}); err == nil {
+		t.Fatal("accepted out-of-range Clear offset")
+	}
+	noReader := Start(Config{Journal: j, Clock: fixedClock{}})
+	if _, err := noReader.Commit(t.Context(), Request{BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{1}}}}); err == nil {
+		t.Fatal("accepted BitmapEdits when ReadChunk is nil")
+	}
+	if j.count() != 0 {
+		t.Fatalf("journal took %d entries for invalid requests, want 0", j.count())
+	}
+
+	// Alone.Commit with multiple edits to the same key merges them into one mutation.
+	alone, err := a.Alone(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ans, err := alone.Commit(t.Context(), Request{
+		Snapshot: alone.LSN(),
+		BitmapEdits: []commitrequest.BitmapEdit{
+			{Key: k, Set: []uint16{1, 2}},
+			{Key: k, Set: []uint16{3}, Clear: []uint16{2}},
+		},
+	})
+	if err != nil || ans.Kind != Committed {
+		t.Fatalf("Alone.Commit = %+v, %v", ans, err)
+	}
+	entry := j.entry(t, ans.LSN)
+	if len(entry.Mutations) != 1 {
+		t.Fatalf("expected 1 deduplicated mutation for same-key edits, got %d", len(entry.Mutations))
+	}
+	got := cs.currentChunk(t, k)
+	var bits []uint16
+	got.ForEach(func(off uint16) bool {
+		bits = append(bits, off)
+		return true
+	})
+	if !slices.Equal(bits, []uint16{1, 3}) {
+		t.Fatalf("Alone.Commit chunk bits = %v, want [1 3]", bits)
+	}
+}
+
+// RowIdCounter allocation via TakeRowID and Alone.TakeRowID is monotonic from
+// 1..math.MaxUint64, persists valid RowIdCounter protobuf, resets after
+// TableDeleteRange, and returns 0 without wrapping at math.MaxUint64.
+func TestRowIDCounterMonotonicAndMaxUint64Boundary(t *testing.T) {
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	s := &state{values: map[string]uint64{}}
+
+	ctrKey, err := keyspace.RowIdCounterKey(42, keyspace.ForTenant("t1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reject wrong key kind.
+	badKey, _ := keyspace.AutoIncrementKey(42, 1, keyspace.ForTenant("t1"))
+	if _, err := a.TakeRowID(t.Context(), badKey, fresh, s.read(string(badKey))); err == nil {
+		t.Fatal("TakeRowID accepted non-row_id_counter key")
+	}
+
+	// Monotonic 1, 2, 3 and protobuf persistence via RowIDCounterMark.
+	for want := uint64(1); want <= 3; want++ {
+		got, err := a.TakeRowID(t.Context(), ctrKey, fresh, s.read(string(ctrKey)))
+		if err != nil || got != want {
+			t.Fatalf("TakeRowID = %d, %v, want %d", got, err, want)
+		}
+	}
+	ans := commit(t, a, Request{
+		Snapshot: 0,
+		Marks:    []Mark{RowIDCounterMark(ctrKey)},
+	})
+	if ans.Kind != Committed {
+		t.Fatalf("commit RowIDCounterMark = %+v", ans)
+	}
+	entry := j.entry(t, ans.LSN)
+	put, ok := entry.Mutations[0].(logentry.TablePut)
+	if !ok || !bytes.Equal(put.Key, ctrKey) {
+		t.Fatalf("mutation = %#v, want TablePut(%x)", entry.Mutations[0], ctrKey)
+	}
+	var pb internalv1.RowIdCounter
+	if err := proto.Unmarshal(put.Value, &pb); err != nil {
+		t.Fatalf("proto.Unmarshal RowIdCounter: %v", err)
+	}
+	if pb.GetHighestRowId() != 3 {
+		t.Fatalf("persisted highest_row_id = %d, want 3", pb.GetHighestRowId())
+	}
+
+	// TableDeleteRange resets counter and fails stale snapshot with CounterDeleted.
+	span, err := keyspace.RowIdCounterSpan(42, keyspace.ForTenant("t1").Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	delAns := commit(t, a, Request{
+		Snapshot:  ans.LSN,
+		Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}},
+		Writes:    []Range{{Lower: span.Start, Upper: span.End}},
+	})
+	var deletedErr commitrequest.CounterDeleted
+	if _, err := a.TakeRowID(t.Context(), ctrKey, ans.LSN, s.read(string(ctrKey))); !errors.As(err, &deletedErr) || deletedErr.Deleted != delAns.LSN {
+		t.Fatalf("stale TakeRowID after delete = %v, want CounterDeleted(%d)", err, delAns.LSN)
+	}
+	if got, err := a.TakeRowID(t.Context(), ctrKey, delAns.LSN, s.read(string(ctrKey))); err != nil || got != 1 {
+		t.Fatalf("fresh TakeRowID after delete = %d, %v, want 1", got, err)
+	}
+
+	// math.MaxUint64 boundary: MaxUint64-1 -> returns MaxUint64 -> then 0 without wrapping.
+	maxKey, err := keyspace.RowIdCounterKey(99, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.values[string(maxKey)] = math.MaxUint64 - 1
+	got, err := a.TakeRowID(t.Context(), maxKey, fresh, s.read(string(maxKey)))
+	if err != nil || got != math.MaxUint64 {
+		t.Fatalf("TakeRowID at MaxUint64-1 = %d, %v, want MaxUint64", got, err)
+	}
+	// Next call returns 0 and never wraps to 1.
+	for range 3 {
+		got, err = a.TakeRowID(t.Context(), maxKey, fresh, s.read(string(maxKey)))
+		if err != nil || got != 0 {
+			t.Fatalf("TakeRowID after MaxUint64 = %d, %v, want 0 (no wrap)", got, err)
+		}
+	}
+	// Persist MaxUint64 via mark and verify protobuf round-trip.
+	maxAns := commit(t, a, Request{
+		Snapshot: delAns.LSN,
+		Marks:    []Mark{RowIDCounterMark(maxKey)},
+	})
+	var pbMax internalv1.RowIdCounter
+	if err := proto.Unmarshal(j.entry(t, maxAns.LSN).Mutations[0].(logentry.TablePut).Value, &pbMax); err != nil {
+		t.Fatalf("proto.Unmarshal MaxUint64 RowIdCounter: %v", err)
+	}
+	if pbMax.GetHighestRowId() != math.MaxUint64 {
+		t.Fatalf("persisted highest_row_id = %d, want MaxUint64", pbMax.GetHighestRowId())
+	}
+
+	// Alone.TakeRowID works cleanly.
+	aloneKey, err := keyspace.RowIdCounterKey(100, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alone, err := a.Alone(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alone.End()
+	if got, err := alone.TakeRowID(t.Context(), aloneKey, alone.LSN(), s.read(string(aloneKey))); err != nil || got != 1 {
+		t.Fatalf("Alone.TakeRowID = %d, %v, want 1", got, err)
+	}
+}

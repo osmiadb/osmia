@@ -160,7 +160,7 @@ func TestEncodeChecksTheTenantIDOfTheRow(t *testing.T) {
 type memTxn struct{ keys map[string][]byte }
 
 func (m *memTxn) Append(*catalog.Table, []txn.Appended) error { return nil }
-func (m *memTxn) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarRow) error) error {
+func (m *memTxn) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarBatch) error) error {
 	return nil
 }
 func (m *memTxn) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }

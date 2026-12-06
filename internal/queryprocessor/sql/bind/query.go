@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // Query is a query after bind: the query of the statement SELECT, or a
@@ -111,13 +112,18 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	if len(out.From) != 1 {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires FROM a single table")
 	}
-	// The unique key of the target: the primary key of a table, and seq of
+	// The unique key of the target: the primary key of a standard table,
+	// the sequence number of the rows of an Append-Only table, and seq of
 	// the events of a Stream.
 	var unique []int
+	seqSlot := -1
 	switch src := out.From[0].Source.(type) {
 	case *Table:
 		if src.EveryTenant() {
 			return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read across tenants; specify a tenant ID on the request")
+		}
+		if src.Def.AppendOnly {
+			seqSlot = len(src.Def.Columns)
 		}
 		for _, colID := range src.Def.PrimaryKey.Columns {
 			pos, _ := src.Def.ColumnIndex(colID)
@@ -136,8 +142,18 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	}
 	// Auto-complete missing unique-key columns in key definition order using
 	// the direction of the last explicit ORDER BY item (ASC NULLS LAST when
-	// ASC, DESC NULLS FIRST when DESC).
+	// ASC, DESC NULLS FIRST when DESC). The unique key of an Append-Only
+	// table is the sequence number of its rows, which no SQL column holds:
+	// the scan gives it in the slot seqSlot after the columns.
 	lastDesc := out.Order[len(out.Order)-1].Desc
+	if seqSlot >= 0 {
+		out.Order = append(out.Order, SortKey{
+			Value:      column(seqSlot, 0, "", types.Of(types.Uint64), 0),
+			Desc:       lastDesc,
+			NullsFirst: lastDesc,
+		})
+		return &Select{Query: *out, Paginated: true}, nil
+	}
 	baseRel := sel.sc.relations[0]
 	for _, pos := range unique {
 		if slices.ContainsFunc(out.Order, func(k SortKey) bool { return k.Value.Slot == pos }) {

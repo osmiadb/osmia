@@ -31,7 +31,7 @@
 | --- | --- |
 | Outbox テーブル、CDC / Debezium、別立てブローカー、DLQ 管理基盤 | 同一トランザクション内の `EMIT`・`ACK`、リトライ、順序キー、SQL で扱える DLQ |
 | 別立ての cron、遅延ジョブキュー、期限切れ削除バッチ | `SCHEDULE`（手動 `TRIGGER` 付き）、`VISIBLE AFTER`、行・列の `TTL` |
-| 全クエリへの `WHERE tenant_id = ?`、ノイジーネイバー対策、手動シャーディング | `TENANT BY` 隔離、テナント単位の公平配信・上限、自動シャーディング |
+| 全クエリへの `WHERE tenant_id = ?`、ノイジーネイバー対策、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信・上限、自動シャーディング |
 | アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 自動 `TTL` 付きの `APPEND ONLY` 列指向テーブル |
 | 遅い `OFFSET` クエリと自前のカーソルページネーション | すべてのクエリで使える前後ネイティブのカーソルページネーション |
 | 複合索引の組み合わせ爆発、実行計画の劣化、索引ヒント調整 | `CREATE TABLE` 内に単一列 `INDEX (<列>)` を書くだけで、読み取り時に自動結合 |
@@ -49,7 +49,7 @@ OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 5 つの第一級オ
 | **Consumer**（`CREATE CONSUMER`） | 配信の受け口 | Stream を購読し、リトライ、`ORDERING KEY` による直列化、テナント間公平配信、内蔵 DLQ を管理 |
 | **Schedule**（`CREATE SCHEDULE`） | 定期実行の引き金 | cron 式に従って Stream へイベントを発行し、`PAUSE` / `RESUME` と手動発火 `TRIGGER SCHEDULE` に対応 |
 
-`SCHEMA` は機能領域（`app` など）ごとにオブジェクトを整理する単位であり、**テナント**はユーザーアカウント・ゲームのプレイヤー・ワークスペース・ショップ・プロジェクト・AI エージェント・組織など、隔離したい任意の単位に割り当てられます。`TENANT BY` はそのテナントのテーブル・履歴テーブル・Stream 全体を一貫して隔離し、動いていないテナントが何百万あってもコストはかかりません。
+`SCHEMA` は機能領域（`app` など）ごとにオブジェクトを整理する単位であり、**テナント**はユーザーアカウント・ゲームのプレイヤー・ワークスペース・ショップ・プロジェクト・AI エージェント・組織など、隔離したい任意の単位に割り当てられます。`TENANT KEY` はそのテナントのテーブル・履歴テーブル・Stream 全体を一貫して隔離し、動いていないテナントが何百万あってもコストはかかりません。
 
 ## すべてを SQL で宣言する
 
@@ -63,8 +63,9 @@ CREATE TABLE projects (
   tenant_id STRING,
   id        UUID DEFAULT uuidv7(),
   name      STRING,
+  TENANT KEY (tenant_id),
   PRIMARY KEY (id)
-) TENANT BY tenant_id;
+);
 
 CREATE TABLE tasks (
   tenant_id  STRING,
@@ -75,11 +76,12 @@ CREATE TABLE tasks (
   status     STRING DEFAULT 'OPEN',
   created_at TIMESTAMP DEFAULT NOW(),
   ...
+  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   UNIQUE (number),
   INDEX (status),                    -- 単一列の索引（名前も ASC/DESC も不要）
   INDEX (created_at)
-) TENANT BY tenant_id;
+);
 
 CREATE TABLE subtasks (
   tenant_id STRING,
@@ -87,8 +89,9 @@ CREATE TABLE subtasks (
   seq       INT64,
   title     STRING,
   done      BOOL DEFAULT FALSE,
+  TENANT KEY (tenant_id),
   PRIMARY KEY (task, seq)
-) TENANT BY tenant_id;
+);
 
 -- 過去の事実：自動 TTL 付きの Append-Only 列指向テーブル
 CREATE APPEND ONLY TABLE activity_logs (
@@ -96,9 +99,10 @@ CREATE APPEND ONLY TABLE activity_logs (
   occurred_at TIMESTAMP DEFAULT NOW(),
   task_id     UUID,
   action      STRING,
+  TENANT KEY (tenant_id),
   TIME INDEX (occurred_at),
   INDEX (task_id)
-) TENANT BY tenant_id
+)
 TTL occurred_at + INTERVAL '180 days';
 
 -- 非同期の動作・通知：永続イベント Stream とワーカー用 Consumer
@@ -203,7 +207,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### 初日から組み込まれたマルチテナント
 
-* **書き忘れようのない隔離。** `TENANT BY` を一度宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントしか読み書きできません。全テナント横断の読み取りには専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
+* **書き忘れようのない隔離。** `TENANT KEY` を一度宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントしか読み書きできません。全テナント横断の読み取りには専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
 * **テナントごとの採番と制約。** `AUTO_INCREMENT` はテナントごとに 1 から始まり、`UNIQUE` 制約もテナントの中で効きます。
 * **ノイジーネイバー対策を標準で内蔵。** イベント配信、同時実行数、ストレージ容量の上限をデータベース側でテナントごとに管理するため、特定のテナントに負荷が集中してもほかのテナントの処理が止まりません。アプリ側でテナント別キューや公平スケジューラ、負荷制御の仕組みを作り込む必要はありません。
 * **休止テナントのコストはゼロ。** テナントを増やしてもテーブルやキューやワーカーは増えないため、動いていないテナントが何百万あってもコストはかかりません。

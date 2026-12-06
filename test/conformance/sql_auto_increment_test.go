@@ -17,7 +17,7 @@ import (
 const (
 	createNumberedOrders = "CREATE TABLE orders (id INT64 AUTO_INCREMENT, item STRING, PRIMARY KEY (id))"
 	createNumberedLines  = "CREATE TABLE lines (id INT64 AUTO_INCREMENT, order_id INT64, item STRING, PRIMARY KEY (id))"
-	createNumberedNotes  = "CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, PRIMARY KEY (tenant_id, id)) TENANT BY tenant_id"
+	createNumberedNotes  = "CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, id))"
 )
 
 // idColumn is the column of the results that return id alone.
@@ -27,7 +27,7 @@ var idColumn = []*osmiav1.Column{{Name: "id", Type: "INT64"}}
 // from 1, in the order of the rows, and RETURNING returns the numbers. A
 // value that an INSERT writes itself raises the counter when it is at the
 // counter or above it, and a lower value leaves the counter. A table with
-// TENANT BY numbers the rows of each tenant from 1. last_insert_value()
+// TENANT KEY numbers the rows of each tenant from 1. last_insert_value()
 // returns a column of the last row that the transaction added to a table,
 // and fails with INVALID_REQUEST in a transaction that added none. After the
 // largest value of the type, an INSERT that needs a number fails with

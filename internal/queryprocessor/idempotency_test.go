@@ -122,7 +122,7 @@ const (
 func TestARecordedKeyReplaysTheFirstResponseOfTheSameRequest(t *testing.T) {
 	metrics := newRecordedMetrics()
 	l := startWith(t, metrics)
-	batch(t, l, step(createIDs), step("CREATE TABLE u (tn STRING, id INT64, PRIMARY KEY (id)) TENANT BY tn"))
+	batch(t, l, step(createIDs), step("CREATE TABLE u (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
 	first := &keyedRun{key: "order-1", hash: 1, response: "first"}
 	first.ran(t, l, step(insert1))
 

@@ -329,8 +329,8 @@ func dumpTo(b *strings.Builder, n any) {
 		for _, ix := range n.Indexes {
 			items = append(items, "(index "+dump(ix.Column)+")")
 		}
-		if n.TenantBy != nil {
-			items = append(items, "(tenant-by "+dump(n.TenantBy)+")")
+		for _, k := range n.TenantKeys {
+			items = append(items, "(tenant-key "+dump(k)+")")
 		}
 		list("create-table", items...)
 	case *DropTable:

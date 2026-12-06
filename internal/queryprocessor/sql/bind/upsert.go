@@ -86,7 +86,7 @@ func (b *binder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error) 
 
 // conflictKeys returns the keys of the table t that ON CONFLICT with the
 // columns names names. names names the columns of the primary key or of a
-// unique constraint, in any order. In a table with TENANT BY, each key
+// unique constraint, in any order. In a table with TENANT KEY, each key
 // holds in each tenant, so the tenant column does not count, whether names
 // or the key has it. Without names, conflictKeys returns the primary key
 // and each unique constraint. It fails with INVALID_REQUEST when no key has

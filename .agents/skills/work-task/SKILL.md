@@ -30,7 +30,7 @@ Check each axis that applies to this slice:
 
 * **Single source of truth:** Add or update `defs/*.txtpb` and `proto/` entries first, and regenerate derived code with `go run ./tools/defgen`. Never maintain a second list by hand.
 * **Transactions and OCC:** Support batch transactions (including server retry and serial fallback), interactive transactions, and `Query`. Keep read and write ranges consistent with `EXPLAIN` and conflict rules. Leave no partial state on abort.
-* **Tenants and lifecycle:** Enforce `TENANT BY` and shared-object rules. Handle concurrent `DROP`, `TRUNCATE`, and `PURGE TENANT` so concurrent statements conflict cleanly and leave no orphaned entries.
+* **Tenants and lifecycle:** Enforce `TENANT KEY` and shared-object rules. Handle concurrent `DROP`, `TRUNCATE`, and `PURGE TENANT` so concurrent statements conflict cleanly and leave no orphaned entries.
 * **Bounds and resources:** Bound every growing in-memory or on-disk quantity ([/AGENTS.md](/AGENTS.md#rules-for-limits)). Enforce specification limits at the exact boundary with the right `reason`, preserved `metadata` (wrap errors without dropping metadata), and metrics.
 * **Determinism and recovery:** Put any new persistent state into checkpoints, state summaries, and replay checks. Keep the State Machine deterministic.
 * **Errors and logs:** Follow [/AGENTS.md](/AGENTS.md#rules-for-errors-and-logs). Pass no secrets or data values into error or log builders, and test every new `reason` and `event`.

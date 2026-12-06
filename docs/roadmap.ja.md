@@ -580,7 +580,7 @@ KV Store のストレージエンジンを、自作のものに替える。設�
 
 **作るもの**
 
-* `TENANT BY` と、テナント ID（[宣言](design/tenants.ja.md#宣言)、[テナント ID](design/tenants.ja.md#テナント-id)、[テナントなしのデータ](design/tenants.ja.md#テナントなしのデータ)）。
+* `TENANT KEY` と、テナント ID（[宣言](design/tenants.ja.md#宣言)、[テナント ID](design/tenants.ja.md#テナント-id)、[テナントなしのデータ](design/tenants.ja.md#テナントなしのデータ)）。
 * リクエストの `tenant` と、読み書きできる範囲（[読み書きできる範囲](design/tenants.ja.md#読み書きできる範囲)、[テナント ID を指定したトランザクションの文](design/tenants.ja.md#テナント-id-を指定したトランザクションの文)）。
 * テナントごとの主キーと、テナントが異なるトランザクションどうしの競合（[競合の条件](design/transactions.ja.md#競合の条件)）。
 * `TRUNCATE TABLE` と、`PURGE TENANT`（[`TRUNCATE` と `PURGE`](design/tenants.ja.md#truncate-と-purge)）。`PURGE TENANT` は、この時点である対象を消す。対象が増える Milestone で、広げる。
@@ -595,7 +595,7 @@ KV Store のストレージエンジンを、自作のものに替える。設�
 
 * TN-1 と TN-2 の照合を、行について始める。
 * `PURGE TENANT` が残す範囲の削除が、読み取りに足す費用を測る。`PURGE TENANT` を繰り返して、コンパクションが消す前の範囲の削除の数を 10 倍にする。残ったテナントの行の、主キーによる読み取りと走査の時間の増え方を、完了の実行の結果に出す。この費用の上限は、設計書にないので、合否には使わない。
-* テナント ID が異なるトランザクションどうしが、`TENANT BY` を宣言したテーブルで競合しない。競合の監視指標で確かめる。
+* テナント ID が異なるトランザクションどうしが、`TENANT KEY` を宣言したテーブルで競合しない。競合の監視指標で確かめる。
 * 場面：複数のテナントの、並行のトランザクション。`PURGE TENANT` と、同じテナントへの書き込みの並行。`PURGE TENANT` の直後の、プロセスの強制終了。
 
 ### Milestone 6：対話型トランザクションと冪等キー
@@ -861,7 +861,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 **作るもの**
 
-* 変更できるものと、できないもの（[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[主キーと `TENANT BY`](design/schema-changes.ja.md#主キーと-tenant-by)）。通常テーブルと Append-Only テーブルの両方の、すぐ終わる操作を対象とする（Append-Only テーブルの `SET TTL` / `DROP TTL` を含む）。
+* 変更できるものと、できないもの（[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[主キーと `TENANT KEY`](design/schema-changes.ja.md#主キーと-tenant-key)）。通常テーブルと Append-Only テーブルの両方の、すぐ終わる操作を対象とする（Append-Only テーブルの `SET TTL` / `DROP TTL` を含む）。
 * 参照されている列の規則（[参照されている列](design/schema-changes.ja.md#参照されている列)）。
 * 実行中のトランザクションへの影響（[実行中のトランザクションへの影響](design/schema-changes.ja.md#実行中のトランザクションへの影響)）。
 

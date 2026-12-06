@@ -14,7 +14,7 @@ import (
 
 // The table of the example of upsert: a counter for each name in each
 // tenant.
-const createCounters = "CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, PRIMARY KEY (name)) TENANT BY tenant_id"
+const createCounters = "CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, TENANT KEY (tenant_id), PRIMARY KEY (name))"
 
 // upsertCounter adds excluded.value to the counter of its name, or inserts
 // the counter, and returns its value.
@@ -33,7 +33,7 @@ func counterRow(name string, value int64) *osmiav1.Row {
 // INSERT ... ON CONFLICT (<columns>) DO UPDATE inserts a row that conflicts
 // with no row, and changes the row that it conflicts with otherwise: SET
 // reads the row of the table by the name of the table, and the row that the
-// statement would insert as excluded. In a table with TENANT BY, ON
+// statement would insert as excluded. In a table with TENANT KEY, ON
 // CONFLICT names the columns of the primary key without the tenant column,
 // and a row conflicts only with a row of its tenant. WHERE leaves a row that
 // it does not hold for. DO NOTHING leaves every row that conflicts, and

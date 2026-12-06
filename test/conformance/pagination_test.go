@@ -354,7 +354,7 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE shared (id INT64, v INT64, tags Array(INT64), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE scoped (ten STRING, id INT64, v INT64, PRIMARY KEY (ten, id)) TENANT BY ten"),
+				sqlStep("CREATE TABLE scoped (ten STRING, id INT64, v INT64, TENANT KEY (ten), PRIMARY KEY (ten, id))"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO shared (id, v, tags) VALUES (1, 10, ARRAY[1]), (2, 20, ARRAY[2]), (3, 30, ARRAY[3])"))
 			cl.batchIn(t, t1, sqlStep("INSERT INTO scoped (ten, id, v) VALUES (?, 1, 100), (?, 2, 200), (?, 3, 300)", stringValue(t1), stringValue(t1), stringValue(t1)))
@@ -460,7 +460,7 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 				{"with CTE FROM", "", pageStep("WITH c AS (SELECT id FROM shared) SELECT id FROM c ORDER BY id", 1, ""), false},
 				{"with system view FROM", "", pageStep("SELECT table_name FROM system.tables ORDER BY table_name", 1, ""), false},
 				{"without FROM", "", pageStep("SELECT 1 AS a ORDER BY a", 1, ""), false},
-				{"CROSS TENANT (TENANT BY with empty tenant)", "", pageStep("SELECT id FROM scoped ORDER BY id", 1, ""), false},
+				{"CROSS TENANT (TENANT KEY with empty tenant)", "", pageStep("SELECT id FROM scoped ORDER BY id", 1, ""), false},
 				{"non-SELECT DML", "", pageStep("INSERT INTO shared (id, v, tags) VALUES (99, 99, ARRAY[99]) RETURNING id", 1, ""), true},
 				{"EXPLAIN non-SELECT", "", pageStep("EXPLAIN DELETE FROM shared WHERE id = 99", 1, ""), true},
 			}

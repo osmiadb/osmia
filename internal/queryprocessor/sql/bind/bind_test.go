@@ -167,7 +167,7 @@ func TestDDLOfANameThatIsUsedOrMissingBindsToNothingWithIf(t *testing.T) {
 
 // FOR TENANT of TRUNCATE TABLE and the tenant ID of PURGE TENANT take a
 // STRING or an INT64 that reads no column, or a NULL, which fails when the
-// statement runs. FOR TENANT on a table without TENANT BY fails with
+// statement runs. FOR TENANT on a table without TENANT KEY fails with
 // INVALID_REQUEST, and on a missing table with OBJECT_NOT_FOUND.
 func TestTheTenantIDOfTruncateAndPurgeIsAStringOrAnInt64(t *testing.T) {
 	tenanted := items(t)
@@ -228,10 +228,10 @@ func TestTheTenantIDOfTruncateAndPurgeIsAStringOrAnInt64(t *testing.T) {
 
 // Single-shard boundaries in bind reject:
 // - tenant transactions and queries accessing shared tables,
-// - no-tenant transactions accessing TENANT BY tables, system.table_tenants,
+// - no-tenant transactions accessing TENANT KEY tables, system.table_tenants,
 //   or PURGE TENANT,
-// - EXPLAIN of DML on TENANT BY tables in no-tenant queries.
-// No-tenant Query reads of TENANT BY tables and system.table_tenants bind.
+// - EXPLAIN of DML on TENANT KEY tables in no-tenant queries.
+// No-tenant Query reads of TENANT KEY tables and system.table_tenants bind.
 func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 	shared := items(t)
 	tenanted := catalog.NewTable(8)

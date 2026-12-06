@@ -89,8 +89,8 @@ type Table struct {
 	MaxColumnID     ColumnID
 	MaxIndexID      IndexID
 	MaxConstraintID ConstraintID
-	// TenantColumn is the ID of the tenant column: the column of TENANT BY.
-	// It is 0 when the table has no TENANT BY. The tenant column decides the
+	// TenantColumn is the ID of the tenant column: the column of TENANT KEY.
+	// It is 0 when the table has no TENANT KEY. The tenant column decides the
 	// tenant of each row, and the table never changes it.
 	TenantColumn ColumnID
 	// Indexes are the secondary indexes, Uniques the unique constraints, and

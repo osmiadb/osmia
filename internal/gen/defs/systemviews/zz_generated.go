@@ -56,7 +56,7 @@ func (a Access) Description() string {
 	case AccessAuthenticated:
 		return "An authenticated credential can read it with no other privilege"
 	case AccessTenant:
-		return "Read by the rules of a table that declares `TENANT BY tenant`. A transaction or `Query` with a tenant ID sees only the rows of its tenant. A `Query` without a tenant ID sees every row, and needs the privilege to read across tenants. `monitor` reads every row without that privilege"
+		return "Read by the rules of a table that declares `TENANT KEY (tenant)`. A transaction or `Query` with a tenant ID sees only the rows of its tenant. A `Query` without a tenant ID sees every row, and needs the privilege to read across tenants. `monitor` reads every row without that privilege"
 	case AccessOwner:
 		return "A credential sees and operates on only the rows that the same credential registered or runs. `admin` sees and operates on every row, and `monitor` only reads every row"
 	case AccessOperator:
@@ -801,7 +801,7 @@ var viewTable = [...]viewEntry{
 	{name: "tables", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
-		{name: "tenant_column", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the column that `TENANT BY` declares. `NULL` for a table that does not declare `TENANT BY`"},
+		{name: "tenant_column", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the column that `TENANT KEY` declares. `NULL` for a table that does not declare `TENANT KEY`"},
 		{name: "row_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the rows (an estimate)"},
 		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total size of the table and its indexes, in bytes"},
 		{name: "table_kind", typeName: "STRING", typ: sqltypes.String, description: "`'STANDARD'` (a standard table) or `'APPEND_ONLY'` (an Append-Only table)"},

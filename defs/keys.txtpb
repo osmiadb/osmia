@@ -53,7 +53,7 @@ kinds {
   parts: "column ID"
   parts: "tenant ID"
   value: "The counter of the column"
-  description: "The counter of one `AUTO_INCREMENT` column. A table with `TENANT BY` has one counter for each tenant"
+  description: "The counter of one `AUTO_INCREMENT` column. A table with `TENANT KEY` has one counter for each tenant"
   encodings: "uint"
   encodings: "uint"
   encodings: "table_tenant"
@@ -243,7 +243,7 @@ kinds {
   parts: "table ID"
   parts: "tenant ID"
   value: "The highest row ID given"
-  description: "The monotonic internal row ID counter of one table. A table with `TENANT BY` has one counter for each tenant"
+  description: "The monotonic internal row ID counter of one table. A table with `TENANT KEY` has one counter for each tenant"
   encodings: "uint"
   encodings: "table_tenant"
   class: KEY_CLASS_DATA

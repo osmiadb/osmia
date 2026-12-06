@@ -229,7 +229,7 @@ func generatedKey(t *catalog.Table, col catalog.Column, full string) error {
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the primary key of the table %s has the generated column %s; a column of a primary key is not a generated column", full, col.Name))
 	case col.ID == t.TenantColumn:
 		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT BY of the table %s is a generated column; the column of TENANT BY is not a generated column", col.Name, full))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s is a generated column; the column of TENANT KEY is not a generated column", col.Name, full))
 	}
 	return nil
 }

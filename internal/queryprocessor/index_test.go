@@ -21,7 +21,7 @@ import (
 // and an Array column, with inline single-column bitmap indexes declared in
 // CREATE TABLE.
 var createDocsDDL = []Step{
-	step("CREATE TABLE docs (id INT64, s Nullable(STRING), tags Array(STRING), tn STRING, PRIMARY KEY (id), INDEX (s), INDEX (tags)) TENANT BY tn"),
+	step("CREATE TABLE docs (id INT64, s Nullable(STRING), tags Array(STRING), tn STRING, TENANT KEY (tn), PRIMARY KEY (id), INDEX (s), INDEX (tags))"),
 }
 
 func seedDocs(t *testing.T, l *Processor) {

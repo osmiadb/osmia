@@ -534,6 +534,10 @@ var typeKinds = map[types.Kind]internalv1.TypeKind{
 	types.Ref:       internalv1.TypeKind_TYPE_KIND_REF,
 }
 
+// ColumnKind returns the kind of the type t as the internal encoding of the
+// catalog numbers it: the kind of a column that the Columnar Store stores.
+func ColumnKind(t types.Type) uint8 { return uint8(typeKinds[t.Kind()]) }
+
 // kindsOfMessages holds the kind of each kind of a message.
 var kindsOfMessages = func() map[internalv1.TypeKind]types.Kind {
 	m := make(map[internalv1.TypeKind]types.Kind, len(typeKinds))

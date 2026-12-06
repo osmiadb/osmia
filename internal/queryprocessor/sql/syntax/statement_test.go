@@ -68,6 +68,10 @@ func TestStatements(t *testing.T) {
 		{"CREATE TABLE t (a STRING, b STRING, TENANT KEY (a), PRIMARY KEY (a), TENANT KEY (b))", "(create-table t (column a STRING) (column b STRING) (primary-key (a)) (tenant-key a) (tenant-key b))"},
 		{"CREATE TABLE if (if INT64, PRIMARY KEY (if))", "(create-table if (column if INT64) (primary-key (if)))"},
 		{"CREATE TABLE t (id INT64, status STRING, index INT64, PRIMARY KEY (id), INDEX (status), index (index))", "(create-table t (column id INT64) (column status STRING) (column index INT64) (primary-key (id)) (index status) (index index))"},
+		// CREATE APPEND ONLY TABLE, TIME INDEX, and TTL.
+		{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, n INT64, TIME INDEX (at), INDEX (n), CHECK (n > 0))", "(create-append-only-table f (column at TIMESTAMP) (column n INT64) (check (> n 0)) (index n) (time-index at))"},
+		{"create append only table if not exists s.f (time TIMESTAMP, ttl INT64, time index (time)) ttl time + INTERVAL '1 day'", "(create-append-only-table if-not-exists s.f (column time TIMESTAMP) (column ttl INT64) (time-index time) (ttl (+ time (INTERVAL '1 day'))))"},
+		{"CREATE TABLE t (id INT64, at TIMESTAMP, memo STRING TTL at + INTERVAL '30 days' SET '', PRIMARY KEY (id)) TTL at", "(create-table t (column id INT64) (column at TIMESTAMP) (column memo STRING (ttl (+ at (INTERVAL '30 days')) '')) (primary-key (id)) (ttl at))"},
 
 		// DROP TABLE.
 		{"DROP TABLE t", "(drop-table t)"},
@@ -264,6 +268,7 @@ func TestStatementKinds(t *testing.T) {
 		{"CREATE SCHEMA billing", statements.CreateSchema},
 		{"DROP SCHEMA billing CASCADE", statements.DropSchema},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a))", statements.CreateTable},
+		{"CREATE APPEND ONLY TABLE t (a TIMESTAMP, TIME INDEX (a))", statements.CreateAppendOnlyTable},
 		{"CREATE APPEND ONLY TABLE t (at TIMESTAMP, TIME INDEX (at)) TTL INTERVAL '30 days'", statements.CreateAppendOnlyTable},
 		{"ALTER TABLE t DROP COLUMN a", statements.AlterTable},
 		{"DROP TABLE t", statements.DropTable},

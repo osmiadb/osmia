@@ -326,7 +326,7 @@ func scanKeyColumnPositions(def *catalog.Table, k access.Key) []int {
 				break
 			}
 		}
-	case access.IndexKey, access.RefKey:
+	case access.IndexKey, access.RefKey, access.TimeIndexKey:
 	}
 	out := make([]int, len(ids))
 	for i, id := range ids {

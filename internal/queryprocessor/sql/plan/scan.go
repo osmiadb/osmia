@@ -52,6 +52,32 @@ type Scan struct {
 	At     int
 	Range  Range
 	Bitmap *BitmapPlan
+	// Time is the read of an Append-Only table by its TIME INDEX, and nil
+	// for a standard table.
+	Time *TimePlan
+}
+
+// TimePlan is the read of the rows of an Append-Only table: the rows whose
+// time index values meet the conditions of Time, and the conditions of
+// equality on its indexed columns, with which the read skips the row groups
+// that hold none of their values. Each expression is fixed for the scan.
+// The scan reads the range of its conditions, and the statement evaluates
+// its conditions on each row.
+type TimePlan struct {
+	// Pos is the position of the column of TIME INDEX in the table, and Time
+	// its conditions, or nil when no condition narrows it.
+	Pos  int
+	Time *Column
+	// Filters are the conditions of equality on the indexed columns, in the
+	// byte order of the names of their columns.
+	Filters []TimeFilter
+}
+
+// TimeFilter is a condition of equality, '=' or IN, on the indexed column
+// at the position Pos of an Append-Only table.
+type TimeFilter struct {
+	Pos    int
+	Values []*bind.Expr
 }
 
 // Inputs returns no node.
@@ -281,7 +307,7 @@ func bitmapColumns(def *catalog.Table) map[int]bitmapCol {
 // order of no column.
 func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 	t := &s.Table
-	if t.EveryTenant() || s.Bitmap != nil {
+	if t.EveryTenant() || s.Bitmap != nil || s.Time != nil {
 		return nil, nil
 	}
 	keys := pkAndUniqueKeyDefs(t.Def)
@@ -313,6 +339,13 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 
 // reads returns all EXPLAIN Read rows for s.
 func (s *Scan) reads() []Read {
+	if s.Time != nil {
+		cols := make([]int, len(s.Time.Filters))
+		for i, f := range s.Time.Filters {
+			cols[i] = f.Pos
+		}
+		return []Read{{ObjectType: "TABLE", ReadName: s.ReadName(), FilterIndexes: access.FilterIndexNames(s.Table.Def, cols)}}
+	}
 	if s.Bitmap == nil {
 		return []Read{{ObjectType: "TABLE", ReadName: s.ReadName()}}
 	}
@@ -330,6 +363,14 @@ func (s *Scan) reads() []Read {
 // shows it. A scan is the source of its reads.
 func (s *Scan) ReadName() txn.ReadName {
 	n := txn.ReadName{Schema: s.Table.Schema, Object: s.Table.Object, Path: s.Table.As}
+	if s.Time != nil {
+		narrows := 0
+		if s.Time.Time != nil {
+			narrows = 1
+		}
+		n.KeyType, n.KeyName, n.RangeColumns = access.KeyName(s.Table.Def, access.Key{Kind: access.TimeIndexKey}, narrows)
+		return n
+	}
 	n.KeyType, n.KeyName, n.RangeColumns = access.KeyName(s.Table.Def, s.Range.Key, len(s.Range.Columns))
 	return n
 }
@@ -354,6 +395,10 @@ var lowerOps = map[syntax.BinaryOp]bool{syntax.OpGt: false, syntax.OpGe: true}
 // pagination flag, and FROM place at.
 func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey, paginated bool, at Place) Scan {
 	scan := Scan{Table: t, At: tableAt}
+	if t.Def.AppendOnly {
+		scan.Time = buildTimePlan(&t, where, at)
+		return scan
+	}
 	if t.EveryTenant() {
 		return scan
 	}
@@ -433,6 +478,45 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 
 	// Priority 3c: full PRIMARY KEY scan.
 	return scan
+}
+
+// buildTimePlan returns the read of the rows of the Append-Only table t at
+// the place at, by the conditions of the outermost AND of where: the
+// comparisons, BETWEEN, '=', and IN of the column of TIME INDEX with
+// expressions that are fixed for the scan narrow the range of the time
+// index values that it reads, and '=' and IN on an indexed column let it
+// skip row groups. The read of the rows of every tenant narrows them too,
+// whatever the tenant of the statement is: a Query reads them, which
+// records no read.
+func buildTimePlan(t *bind.Table, where *bind.Expr, at Place) *TimePlan {
+	def := t.Def
+	pos, _ := def.ColumnIndex(def.TimeIndexColumn)
+	tp := &TimePlan{Pos: pos}
+	c := conditionsOf(terms(where), t, at)
+	if col := c.byColumn[pos]; col != nil && (len(col.Lower)+len(col.Upper) > 0 || slices.ContainsFunc(col.Equal, func(xs []*bind.Expr) bool { return xs != nil })) {
+		narrowed := Column{Lower: col.Lower, Upper: col.Upper}
+		for _, xs := range col.Equal {
+			if xs != nil {
+				narrowed.Equal = append(narrowed.Equal, xs)
+			}
+		}
+		tp.Time = &narrowed
+	}
+	for _, ix := range def.Indexes {
+		p, ok := def.ColumnIndex(ix.Column)
+		if !ok || p == pos {
+			continue
+		}
+		col := c.byColumn[p]
+		if col == nil {
+			continue
+		}
+		if i := slices.IndexFunc(col.Equal, func(xs []*bind.Expr) bool { return xs != nil }); i >= 0 {
+			tp.Filters = append(tp.Filters, TimeFilter{Pos: p, Values: col.Equal[i]})
+		}
+	}
+	slices.SortFunc(tp.Filters, func(a, b TimeFilter) int { return cmp.Compare(def.Columns[a.Pos].Name, def.Columns[b.Pos].Name) })
+	return tp
 }
 
 // buildBitmapPlan assembles the Priority 2 BitmapPlan for a narrowed bitmap

@@ -346,6 +346,9 @@ func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
 	if err := b.checkTableAccess(t, full); err != nil {
 		return Table{}, err
 	}
+	if b.paginated && t.AppendOnly {
+		return Table{}, notBuilt("this server does not paginate the rows of an Append-Only table")
+	}
 	if b.paginated && t.HasTenant() && b.tenant == (tenant.ID{}) {
 		//msgcheck:allow full is the qualified name of the table
 		return Table{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a paginated SELECT cannot read the TENANT KEY table %s across tenants; specify a tenant ID on the request", full))

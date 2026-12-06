@@ -38,6 +38,10 @@
 // tie-breaking and a 64 MiB per-page scanned-byte cutoff (ScanBitmapPage).
 // Tables without bitmap indexes write no row_id_counter, row_id_map, or
 // table_row row ID tag.
+//
+// The rows of an Append-Only table have no key: the transaction keeps them
+// for the Columnar Store, and a scan reads them by the range of their time
+// index values (appendonly.go).
 package access
 
 import (
@@ -105,6 +109,9 @@ type Txn interface {
 	// it: the sum of the sizes of the encoded definitions of its objects. It
 	// adds nothing to the reads of the transaction.
 	CatalogBytes() (int64, error)
+	// ColumnarTxn appends, reads, and deletes the rows of the Append-Only
+	// tables.
+	ColumnarTxn
 }
 
 // ReverseTxn extends Txn with reverse range scanning and explicit OCC read

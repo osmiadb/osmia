@@ -80,10 +80,15 @@ func DropTable(tx Txn, ns catalog.ObjectID, name, full string, id catalog.Object
 // index entries and the unique entries of the rows: in a table with a tenant
 // column and a transaction with a tenant ID, the rows of that tenant, and
 // otherwise every row of t, of every tenant. The counters of the
-// AUTO_INCREMENT columns stay.
+// AUTO_INCREMENT columns stay. The rows of an Append-Only table leave the
+// Columnar Store through the transaction, and the counters of their
+// sequence numbers stay.
 func TruncateTable(tx Txn, t Table) error {
 	if _, ok := t.Tenant.Get(); ok && t.Def.HasTenant() {
 		return TruncateTenant(tx, t, t.Tenant)
+	}
+	if t.Def.AppendOnly {
+		return tx.TruncateColumnar(t.Def, tenant.ID{})
 	}
 	if err := checkTruncate(tx, t.Def, t.Name, tenant.ID{}); err != nil {
 		return err
@@ -101,6 +106,9 @@ func TruncateTable(tx Txn, t Table) error {
 // rows of that table that the link can hold before, and wrote no row of it
 // since.
 func TruncateTenant(tx Txn, t Table, id tenant.ID) error {
+	if t.Def.AppendOnly {
+		return tx.TruncateColumnar(t.Def, id)
+	}
 	if err := checkTruncate(tx, t.Def, t.Name, id); err != nil {
 		return err
 	}
@@ -134,7 +142,9 @@ func TruncateTenantSpans(t *catalog.Table, id tenant.ID) ([]keyspace.Span, error
 // PurgeTenantSpans returns the key spans deleted by PURGE TENANT for tenant id
 // across tables: idempotency keys plus, for every tenanted table, table_row,
 // index_entry, unique_entry, ref_key, row_id_map, auto_increment, and
-// row_id_counter.
+// row_id_counter. An Append-Only table has its rows in the Columnar Store,
+// whose deletion the transaction keeps apart, so it has only the counter of
+// the sequence numbers of the tenant, columnar_seq.
 func PurgeTenantSpans(tables []*catalog.Table, id tenant.ID) ([]keyspace.Span, error) {
 	s, ok := id.Get()
 	if !ok {
@@ -149,6 +159,14 @@ func PurgeTenantSpans(tables []*catalog.Table, id tenant.ID) ([]keyspace.Span, e
 	keepLater := testport.Enabled && testport.Defect(defectPurgeKeepsLaterTables)
 	for _, t := range tables {
 		if !t.HasTenant() {
+			continue
+		}
+		if t.AppendOnly {
+			seq, err := keyspace.ColumnarSeqSpan(uint64(t.ID), scope)
+			if err != nil {
+				return nil, err
+			}
+			spans = append(spans, seq)
 			continue
 		}
 		ts, err := tenantSpans(t, id)

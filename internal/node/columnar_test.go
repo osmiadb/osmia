@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -181,75 +182,82 @@ func partitionsOf(t *testing.T, n *Node) []columnar.Partition {
 	return ps
 }
 
-// TestTheLeaderExpiresTheDaysPastTheirTTL appends rows to two days, makes
-// a checkpoint, and moves the virtual clock past the TTL of the first day.
-// The expiry commits an entry that removes the first day alone, the part of
-// the day stays on the disk while a View that the test took before holds
-// it, and leaves the disk after the View closes.
-func TestTheLeaderExpiresTheDaysPastTheirTTL(t *testing.T) {
-	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	vc := clock.NewVirtual(fixedClock{start})
-	n, fsys := columnarNode(t, vc, nil)
-	createAppendOnlyTable(t, n, 24*time.Hour)
-	appendEvents(t, n, start.Add(time.Hour), start.Add(2*time.Hour))
-	appendEvents(t, n, start.Add(25*time.Hour))
-	if err := n.checkpoint(); err != nil {
-		t.Fatal(err)
-	}
-	if got := len(partitionsOf(t, n)); got != 2 {
-		t.Fatalf("the table has %d days, want 2", got)
-	}
-	dir := "data/shards/" + n.global.id + "/columnar"
-	parts := func() []string {
-		names, err := fsys.List(dir)
+// TestAdvanceTransitionsExpiresTheDaysPastTheirTTL appends rows to two
+// days, makes a checkpoint, and moves the virtual clock past the TTL of the
+// first day. AdvanceTransitions commits one entry that removes the first day
+// alone, and returns after its apply. The part of the day stays on the disk
+// while a View that the test took before holds it, and leaves the disk
+// after the View closes.
+func TestAdvanceTransitionsExpiresTheDaysPastTheirTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		vc := clock.NewVirtual(fixedClock{start})
+		n, fsys := columnarNode(t, vc, nil)
+		createAppendOnlyTable(t, n, 24*time.Hour)
+		appendEvents(t, n, start.Add(time.Hour), start.Add(2*time.Hour))
+		appendEvents(t, n, start.Add(25*time.Hour))
+		if err := n.checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(partitionsOf(t, n)); got != 2 {
+			t.Fatalf("the table has %d days, want 2", got)
+		}
+		dir := "data/shards/" + n.global.id + "/columnar"
+		parts := func() []string {
+			names, err := fsys.List(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return slices.DeleteFunc(names, func(s string) bool { return !strings.HasSuffix(s, ".cpart") })
+		}
+		before := parts()
+		held, err := n.global.machine.Views().View()
 		if err != nil {
 			t.Fatal(err)
 		}
-		return slices.DeleteFunc(names, func(s string) bool { return !strings.HasSuffix(s, ".cpart") })
-	}
-	before := parts()
-	held, err := n.global.machine.Views().View()
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	if err := n.expireShard(t.Context(), n.global); err != nil {
-		t.Fatalf("expire at the start: %v", err)
-	}
-	if got := len(partitionsOf(t, n)); got != 2 {
-		t.Fatalf("before the TTL, the expiry leaves %d days, want 2", got)
-	}
-	if _, err := vc.Advance(30 * time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	if err := n.expireShard(t.Context(), n.global); err != nil {
-		t.Fatalf("expire: %v", err)
-	}
-	if err := waitShardApplied(t.Context(), n.global); err != nil {
-		t.Fatal(err)
-	}
-	ps := partitionsOf(t, n)
-	if len(ps) != 1 || ps[0].Day != logentry.PartitionDayOf(start.Add(25*time.Hour).UnixMicro()) {
-		t.Fatalf("after the TTL of the first day, the table has the days %+v, want the second day alone", ps)
-	}
-	if got := n.global.machine.Columnar().Stats().ExpiredParts; got == 0 {
-		t.Errorf("the stats count no expired part")
-	}
-	if err := n.checkpoint(); err != nil {
-		t.Fatal(err)
-	}
-	if got := parts(); !slices.Equal(got, before) {
-		t.Errorf("while a View holds the expired part, the parts are %v, want %v", got, before)
-	}
-	if got, err := held.Columnar().Partitions(columnarTableID); err != nil || len(got) != 2 {
-		t.Errorf("the View before the expiry reads %d days, %v, want 2", len(got), err)
-	}
-	if err := held.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if got := parts(); len(got) != len(before)-1 {
-		t.Errorf("after the View closed, the parts are %v, want one fewer than %v", got, before)
-	}
+		lsn := n.global.log.CommittedLSN()
+		if err := n.AdvanceTransitions(t.Context(), vc.Now()); err != nil {
+			t.Fatalf("AdvanceTransitions at the start: %v", err)
+		}
+		if got := len(partitionsOf(t, n)); got != 2 {
+			t.Fatalf("before the TTL, the expiry leaves %d days, want 2", got)
+		}
+		if got := n.global.log.CommittedLSN(); got != lsn {
+			t.Fatalf("before the TTL, the expiry committed the entries %d to %d, want none", lsn+1, got)
+		}
+		if _, err := vc.Advance(30 * time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.AdvanceTransitions(t.Context(), vc.Now()); err != nil {
+			t.Fatalf("AdvanceTransitions: %v", err)
+		}
+		ps := partitionsOf(t, n)
+		if len(ps) != 1 || ps[0].Day != logentry.PartitionDayOf(start.Add(25*time.Hour).UnixMicro()) {
+			t.Fatalf("after the TTL of the first day, the table has the days %+v, want the second day alone", ps)
+		}
+		if got := n.global.log.CommittedLSN(); got != lsn+1 {
+			t.Errorf("the expiry committed the entries %d to %d, want one entry", lsn+1, got)
+		}
+		if got := n.global.machine.Columnar().Stats().ExpiredParts; got == 0 {
+			t.Errorf("the stats count no expired part")
+		}
+		if err := n.checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if got := parts(); !slices.Equal(got, before) {
+			t.Errorf("while a View holds the expired part, the parts are %v, want %v", got, before)
+		}
+		if got, err := held.Columnar().Partitions(columnarTableID); err != nil || len(got) != 2 {
+			t.Errorf("the View before the expiry reads %d days, %v, want 2", len(got), err)
+		}
+		if err := held.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := parts(); len(got) != len(before)-1 {
+			t.Errorf("after the View closed, the parts are %v, want one fewer than %v", got, before)
+		}
+	})
 }
 
 // fixedClock is a clock that stays at one time, the base of a Virtual clock.

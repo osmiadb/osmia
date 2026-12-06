@@ -31,9 +31,9 @@ CREATE TABLE t ( ... );
 balance INT64 AS (balance * 100) STORED,
 ` + "```\n\n" + "```sql\n" + `-- A statement that the parser knows only by its first keywords is not
 -- checked.
-TRUNCATE STREAM invoices FOR NO TENANT;
-EMIT INTO s TYPE 'a' PAYLOAD ?;
-EMIT INTO s TYPE 'a' PAYLOAD ? ? @;
+SEEK CONSUMER w TO 1;
+CANCEL ?;
+CANCEL ? ? @;
 ` + "```\n\n" + "```go\nSELECT FROM;\n```\n",
 	})
 	code, stdout, stderr := runDoccheck("-sql", root)
@@ -109,6 +109,11 @@ func TestParsedInFull(t *testing.T) {
 		statements.CreateTable:           true,
 		statements.DropTable:             true,
 		statements.Explain:               true,
+		statements.Emit:                  true,
+		statements.TruncateStream:        true,
+		statements.CreateStream:          true,
+		statements.AlterStream:           true,
+		statements.DropStream:            true,
 	}
 	for _, k := range statements.All() {
 		if got := parsedInFull(k); got != full[k] {

@@ -52,32 +52,38 @@ func (p *parser) clauses() *Query {
 	}
 	if p.acceptKeyword("ORDER") {
 		p.expectKeyword("BY")
-		for {
-			item := &OrderItem{Expr: p.expr()}
-			if !p.acceptKeyword("ASC") {
-				item.Desc = p.acceptKeyword("DESC")
-			}
-			if p.acceptKeyword("NULLS") {
-				switch {
-				case p.acceptKeyword("FIRST"):
-					item.Nulls = NullsFirst
-				case p.acceptKeyword("LAST"):
-					item.Nulls = NullsLast
-				default:
-					p.unexpected("FIRST or LAST")
-				}
-			}
-			q.OrderBy = append(q.OrderBy, item)
-			if p.peek().kind != tComma {
-				break
-			}
-			p.advance()
-		}
+		q.OrderBy = p.orderItems()
 	}
 	if p.acceptKeyword("LIMIT") {
 		q.Limit = p.expr()
 	}
 	return q
+}
+
+// orderItems parses the items of ORDER BY, after BY.
+func (p *parser) orderItems() []*OrderItem {
+	var items []*OrderItem
+	for {
+		item := &OrderItem{Expr: p.expr()}
+		if !p.acceptKeyword("ASC") {
+			item.Desc = p.acceptKeyword("DESC")
+		}
+		if p.acceptKeyword("NULLS") {
+			switch {
+			case p.acceptKeyword("FIRST"):
+				item.Nulls = NullsFirst
+			case p.acceptKeyword("LAST"):
+				item.Nulls = NullsLast
+			default:
+				p.unexpected("FIRST or LAST")
+			}
+		}
+		items = append(items, item)
+		if p.peek().kind != tComma {
+			return items
+		}
+		p.advance()
+	}
 }
 
 // selectCore parses SELECT ... [FROM ...] [WHERE ...] [GROUP BY ...]

@@ -136,10 +136,15 @@ func checkValues(t Table, values []types.Value) error {
 
 // Appender appends the rows of one INSERT or one structured AppendBatch to
 // an Append-Only table. It counts the UTC days of the rows of the
-// statement, whose limit is appendDaysMax.
+// statement, whose limit is appendDaysMax. After its first row, it adds to
+// the transaction the condition that the table still exists at the commit,
+// as Wrote does for the rows of a standard table: a transaction that
+// appended to a table that another transaction dropped fails with
+// OBJECT_NOT_FOUND.
 type Appender struct {
-	t    Table
-	days map[int32]bool
+	t     Table
+	days  map[int32]bool
+	wrote bool
 }
 
 // NewAppender returns the Appender of a statement that appends rows to the
@@ -160,7 +165,14 @@ func (a *Appender) Append(tx Txn, r AppendRow) error {
 		}
 		a.days[day] = true
 	}
-	return tx.Append(a.t.Def, []txn.Appended{r.row})
+	if err := tx.Append(a.t.Def, []txn.Appended{r.row}); err != nil {
+		return err
+	}
+	if !a.wrote {
+		Wrote(tx, a.t)
+		a.wrote = true
+	}
+	return nil
 }
 
 // TimeScan is what a scan of an Append-Only table reads: the rows whose

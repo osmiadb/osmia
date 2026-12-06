@@ -5,9 +5,16 @@ import (
 	"math"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // chunkSnapshot is a snapshot of the rows of an Append-Only table in a test.
@@ -119,5 +126,96 @@ func TestAQueryStopsTheScanOfAnAppendOnlyTableWhenItsViewCloses(t *testing.T) {
 	err = scanColumnarChunks(read, chunkTable(t), txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, func(txn.ColumnarRow) error { return errStop })
 	if !errors.Is(err, errStop) || snap.gave != queryChunkKeys {
 		t.Errorf("the scan whose receiver failed = %v after %d rows, want the error of the receiver after the first chunk", err, snap.gave)
+	}
+}
+
+// An INSERT and a structured AppendBatch that append rows to an Append-Only
+// table add once the condition that the table still exists at the commit,
+// as a write of the rows of a standard table does: on the state after a DROP
+// TABLE of the table, the condition fails with OBJECT_NOT_FOUND, and an
+// interactive transaction then gets that error and no TX_CONFLICT. An
+// AppendBatch with no row writes nothing, and adds no condition.
+func TestAnAppendRequiresThatItsTableStillExistsAtTheCommit(t *testing.T) {
+	e := newEnv(t, true)
+	l := startLeader(t, e)
+	batch(t, l, step("CREATE APPEND ONLY TABLE f (at TIMESTAMP, n INT64, TIME INDEX (at))"))
+	ts, _ := timeval.TimestampFromMicros(5)
+	at := types.TimestampValue(ts)
+	appends := map[string]func(tx *txn.Tx) error{
+		"an INSERT of two rows": func(tx *txn.Tx) error {
+			const sql = "INSERT INTO f (at, n) VALUES (?, 1), (?, 2)"
+			parsed, err := parse(sql, 2, statements.RpcExecuteTx, tenant.ID{})
+			if err != nil {
+				return err
+			}
+			_, err = execute(tx, 0, parsed, step(sql, at, at), exec.PageRequest{}, l.lead)
+			return err
+		},
+		"an AppendBatch of two rows": func(tx *txn.Tx) error {
+			_, err := appendRows(tx, Append{Table: "f", Columns: []string{"at", "n"}, Rows: [][]types.Value{{at, types.Int64Value(1)}, {at, types.Int64Value(2)}}}, l.lead)
+			return err
+		},
+		"an AppendBatch with no row": func(tx *txn.Tx) error {
+			_, err := appendRows(tx, Append{Table: "f", Columns: []string{"at", "n"}}, l.lead)
+			return err
+		},
+	}
+	txs := map[string]*txn.Tx{}
+	for name, run := range appends {
+		s, err := l.snapshot(t.Context(), l.journal.CommittedLSN(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTx(s, newRequest(t.Context(), tenant.ID{}))
+		t.Cleanup(func() {
+			if err := tx.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := run(tx); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		txs[name] = tx
+	}
+	batch(t, l, step("DROP TABLE f"))
+	dropped := lastState(t, e)
+	for name, tx := range txs {
+		conds := tx.Preconditions()
+		if name == "an AppendBatch with no row" {
+			if len(conds) != 0 || !tx.WroteNothing() {
+				t.Errorf("%s adds the conditions %v, and wrote nothing: %v; want no condition and no write", name, conds, tx.WroteNothing())
+			}
+			continue
+		}
+		if len(conds) != 1 {
+			t.Errorf("%s adds %d conditions of the commit, want 1", name, len(conds))
+			continue
+		}
+		err := conds[0].Check(dropped)
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.ObjectNotFound {
+			t.Errorf("the condition of %s on the state after DROP TABLE = %v, want OBJECT_NOT_FOUND", name, err)
+		}
+	}
+}
+
+// The message of TX_CONFLICT names a read by the TIME INDEX of an
+// Append-Only table as such, with no name of a key, as it names the reads by
+// the other keys.
+func TestTheConflictOfAReadByTheTimeIndexNamesTheTimeIndex(t *testing.T) {
+	read := func(keyType, keyName string) txn.Conflicted {
+		return txn.Conflicted{Named: true, Name: txn.ReadName{Schema: "public", Object: "f", KeyType: keyType, KeyName: keyName, RangeColumns: []string{"at"}, Path: "f"}}
+	}
+	for _, c := range []struct {
+		read txn.Conflicted
+		want string
+	}{
+		{read(access.KeyTypeTimeIndex, ""), "the read of the table public.f by its TIME INDEX"},
+		{read(access.KeyTypePrimaryKey, ""), "the read of the table public.f by its primary key"},
+		{read(access.KeyTypeIndex, "at"), "the read of the table public.f by the index at"},
+		{read(access.KeyTypeRef, "at"), "the read of the table public.f by the key of the REF column at"},
+	} {
+		if got := conflictRead(c.read); got != c.want {
+			t.Errorf("the read by %s is named %q, want %q", c.read.Name.KeyType, got, c.want)
+		}
 	}
 }

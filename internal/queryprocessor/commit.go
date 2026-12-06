@@ -95,6 +95,8 @@ func conflictRead(r txn.Conflicted) string {
 		return "the read of " + table + " by the unique constraint " + n.KeyName
 	case access.KeyTypeIndex:
 		return "the read of " + table + " by the index " + n.KeyName
+	case access.KeyTypeTimeIndex:
+		return "the read of " + table + " by its TIME INDEX"
 	}
 	return "the read of " + table + " by the key of the REF column " + n.KeyName
 }

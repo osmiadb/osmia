@@ -557,35 +557,58 @@ func TestAnAppendCommitsAtomicallyWithTheUpdateOfAStandardTable(t *testing.T) {
 }
 
 // The leader removes the UTC days of an Append-Only table with a TTL whose
-// rows all passed the TTL, on the time of the leader: when it starts to
-// lead, and each minute after that. The rows of a later day stay.
+// rows all passed the TTL, on the time of the leader, which AdvanceClock
+// moves: a day stays until the clock passes its TTL, and its rows are gone
+// for each read after that. The rows of a later day stay.
 func TestTheTTLOfAnAppendOnlyTableRemovesTheDaysThatPassedIt(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entryPoints:         entryPoints,
-		configurations:      []configuration{configSingleNode},
-		configurationReason: "the leader removes the days when it starts, and the test starts the server again on its data",
-		sends:               batchOnly("the test waits for the leader to remove the days"),
+		configurations:      []configuration{configInMemory},
+		configurationReason: "AdvanceClock moves the virtual clock of a server with --in-memory, and runs the changes that the time makes",
+		sends:               batchOnly("the test moves the clock between batches"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE metrics (at TIMESTAMP, n INT64, TIME INDEX (at)) TTL at + INTERVAL '2 days'"))
-			now := osClock.Now().Unix()
-			cl.batch(t, sqlStep("INSERT INTO metrics (at, n) VALUES (?, 1), (?, 2), (?, 3)", epochAt(now-10*daySeconds), epochAt(now-9*daySeconds), epochAt(now)))
-			nColumns := []*osmiav1.Column{{Name: "n", Type: "INT64"}}
-			s = s.restart(t)
-			cl = newClient(t, s, c.entryPoint)
-			// The removal comes after the start at a time that differs from
-			// run to run, so the reads that wait for it are not recorded.
-			for range 1000 {
-				if len(cl.queryRows(t, "SELECT n FROM metrics")) == 1 {
-					break
-				}
-				pause(t, 10*time.Millisecond)
+			now := advance(t, cl, time.Second).Unix()
+			var steps []*osmiav1.SqlStep
+			for n := range int64(8) {
+				steps = append(steps, sqlStep("INSERT INTO metrics (at, n) VALUES (?, ?)", epochAt(now), int64Value(n+1)))
 			}
-			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, []*osmiav1.Row{values(int64Value(3))}, false)
+			steps = append(steps, sqlStep("INSERT INTO metrics (at, n) VALUES (?, 9)", epochAt(now+5*daySeconds)))
+			cl.batch(t, steps...)
+			nColumns := []*osmiav1.Column{{Name: "n", Type: "INT64"}}
+			ns := func(from, to int64) []*osmiav1.Row {
+				var out []*osmiav1.Row
+				for n := from; n <= to; n++ {
+					out = append(out, values(int64Value(n)))
+				}
+				return out
+			}
+			advance(t, cl, time.Hour)
+			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, ns(1, 9), false)
+			advance(t, cl, 3*24*time.Hour)
+			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, ns(9, 9), false)
+			cl.checkBoth(t, "SELECT count(*) AS n FROM metrics WHERE at < ?", []*osmiav1.Value{epochAt(now + daySeconds)}, nColumns, ns(0, 0), false)
 		},
 	})
+}
+
+// A write into an Append-Only table that another transaction dropped
+// before the commit fails with OBJECT_NOT_FOUND, as a write into a standard
+// table does: the drop is a change of the schema, and no conflict.
+func TestAnAppendIntoADroppedTableFailsWithObjectNotFound(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep(createOrderFacts))
+		w := cl.begin(t, &osmiav1.BeginTx{Tenant: "t1"})
+		w.run(t, sqlStep("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (?, 1, 1)", epochAt(daySeconds)))
+		cl.execDDL(t, sqlStep("DROP TABLE order_facts"))
+		checkFailure(t, "CommitTx of an append into a dropped table", w.commit(t), missingTable("order_facts"))
+	}))
 }
 
 // system.tables shows the kind, the TIME INDEX, the TTL, and the rows of an

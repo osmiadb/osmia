@@ -83,6 +83,10 @@ func fromOpts(q *bind.Query, paginated bool) Node {
 		offset += len(item.Columns)
 	}
 	if len(items) == 1 {
+		if s, ok := items[0].Input.(*Scan); ok && s.Time != nil && !paginated {
+			s.Time.Where = where
+			return s
+		}
 		return filtered(items[0].Input, q)
 	}
 	place(where, items)

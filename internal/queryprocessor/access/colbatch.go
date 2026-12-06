@@ -47,6 +47,8 @@ type ColBatch struct {
 
 // Vector holds the values of one column of a ColBatch, by row.
 type Vector struct {
+	// Kind is the kind of the type of the column.
+	Kind types.Kind
 	// Null says whether the value of each row is NULL.
 	Null []bool
 	// Ints holds the integer of each value that is not NULL of a column of
@@ -84,6 +86,9 @@ func (b *ColBatch) Row(i, width int) []types.Value {
 // intKinds holds the kinds whose values a Vector holds in Ints.
 var intKinds = map[types.Kind]bool{types.Int64: true, types.Timestamp: true, types.Date: true, types.Interval: true}
 
+// IntKind reports whether a Vector holds the values of the kind k in Ints.
+func IntKind(k types.Kind) bool { return intKinds[k] }
+
 // colDecoder decodes the canonical values of the rows of an Append-Only
 // table into the vectors of some of its columns.
 type colDecoder struct {
@@ -113,7 +118,7 @@ func (d *colDecoder) ids(all bool) []uint32 {
 	if all {
 		return nil
 	}
-	var out []uint32
+	out := []uint32{}
 	for pos, w := range d.want {
 		if w {
 			out = append(out, uint32(d.def.Columns[pos].ID))
@@ -137,8 +142,9 @@ func (d *colDecoder) decode(b txn.ColumnarBatch) (*ColBatch, error) {
 		if !w {
 			continue
 		}
-		v := &Vector{Null: make([]bool, n), Values: make([]types.Value, n)}
-		if intKinds[t.Columns[pos].Type.Kind()] {
+		kind := t.Columns[pos].Type.Kind()
+		v := &Vector{Kind: kind, Null: make([]bool, n), Values: make([]types.Value, n)}
+		if intKinds[kind] {
 			v.Ints = make([]int64, n)
 		}
 		for i := range n {
@@ -198,15 +204,16 @@ func (d *colDecoder) row(cb *ColBatch, i int, value []byte) error {
 		vec := cb.Cols[pos]
 		vec.Null[i], vec.Values[i] = false, v
 		if vec.Ints != nil {
-			vec.Ints[i] = intOf(v)
+			vec.Ints[i] = IntOf(v)
 		}
 		cb.Bytes[i] += h + len(payload)
 	}
 	return nil
 }
 
-// intOf returns the integer that a Vector holds in Ints for v.
-func intOf(v types.Value) int64 {
+// IntOf returns the integer that a Vector holds in Ints for v, a value of
+// a kind of IntKind that is not NULL.
+func IntOf(v types.Value) int64 {
 	//exhaustive:ignore
 	switch v.Kind() {
 	case types.Timestamp:

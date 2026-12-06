@@ -42,7 +42,7 @@ func stringCall(c *call, f func(vs argValues) (types.Value, error)) (*Expr, erro
 		for _, v := range vs {
 			n += v.Len()
 		}
-		if err := env.step(n); err != nil {
+		if err := env.Step(n); err != nil {
 			return types.Value{}, err
 		}
 		return f(vs)

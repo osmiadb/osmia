@@ -33,6 +33,9 @@ type relation struct {
 	// does.
 	columns []Column
 	keys    []uint64
+	// reads holds the columns of the table of the relation that the
+	// statement reads, or is nil for another relation.
+	reads *ColumnSet
 	// item is the index of the relation in the items of FROM of its level,
 	// and offset the slot of its first column. put sets them.
 	item, offset int
@@ -69,6 +72,7 @@ type columnRef struct {
 func (c columnRef) expr(level int) *Expr {
 	col, key := c.rel.columns[c.pos], c.rel.keyOf(c.pos)
 	read := func(pos int) *Expr {
+		c.rel.reads.add(pos)
 		if level > 0 {
 			return outerColumn(level, c.rel.offset+pos, col.Name, col.Type, key)
 		}

@@ -190,7 +190,7 @@ func (b *binder) compileCase(e *syntax.Case, sc *scope) (*Expr, error) {
 			if err != nil {
 				return types.Value{}, err
 			}
-			if err := env.step(v.Len() + c.Len()); err != nil {
+			if err := env.Step(v.Len() + c.Len()); err != nil {
 				return types.Value{}, err
 			}
 			if operand != nil && types.Eq(v, c) == types.True || operand == nil && !c.IsNull() && c.AsBool() {
@@ -264,7 +264,7 @@ func compileNullif(b *binder, e *syntax.Call, sc *scope) (*Expr, error) {
 		if err != nil {
 			return types.Value{}, err
 		}
-		if err := env.step(v.Len() + w.Len()); err != nil {
+		if err := env.Step(v.Len() + w.Len()); err != nil {
 			return types.Value{}, err
 		}
 		if types.Eq(v, w) == types.True {
@@ -310,13 +310,15 @@ func (b *binder) compileBetween(e *syntax.Between, sc *scope) (*Expr, error) {
 		if null {
 			return types.Null(), nil
 		}
-		if err := env.step(vs[0].Len() + vs[1].Len() + vs[2].Len()); err != nil {
+		if err := env.Step(vs[0].Len() + vs[1].Len() + vs[2].Len()); err != nil {
 			return types.Value{}, err
 		}
 		in := types.Compare(vs[1], vs[0]) <= 0 && types.Compare(vs[0], vs[2]) <= 0
 		return types.BoolValue(in != e.Not), nil
 	}, v, low, high)
-	if !e.Not {
+	if e.Not {
+		x.negates = &negation{form: FormBetween, args: xs}
+	} else {
 		x.Form, x.Args = FormBetween, xs
 	}
 	return x, nil
@@ -361,7 +363,7 @@ func (b *binder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
 			if err != nil {
 				return types.Value{}, err
 			}
-			if err := env.step(a.Len() + w.Len()); err != nil {
+			if err := env.Step(a.Len() + w.Len()); err != nil {
 				return types.Value{}, err
 			}
 			switch types.Eq(a, w) {
@@ -379,7 +381,9 @@ func (b *binder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
 		}
 		return truthValue(t), nil
 	}, xs...)
-	if !e.Not {
+	if e.Not {
+		x.negates = &negation{form: FormIn, args: xs}
+	} else {
 		x.Form, x.Args = FormIn, xs
 	}
 	return x, nil
@@ -425,7 +429,7 @@ func (b *binder) compileLike(e *syntax.Like, sc *scope) (*Expr, error) {
 		if null {
 			return types.Null(), nil
 		}
-		if err := env.step(vs[0].Len() + vs[1].Len() + vs[2].Len()); err != nil {
+		if err := env.Step(vs[0].Len() + vs[1].Len() + vs[2].Len()); err != nil {
 			return types.Value{}, err
 		}
 		rule := likeRule{at: e.At}
@@ -510,7 +514,7 @@ func (b *binder) compileConcat(e *syntax.Chain, sc *scope) (*Expr, error) {
 		if null {
 			return types.Null(), nil
 		}
-		if err := env.step(size); err != nil {
+		if err := env.Step(size); err != nil {
 			return types.Value{}, err
 		}
 		var s strings.Builder

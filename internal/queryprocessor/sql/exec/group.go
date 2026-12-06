@@ -2,6 +2,7 @@ package exec
 
 import (
 	"hash/maphash"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -48,6 +49,15 @@ type groups struct {
 func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) error {
 	all := groups{seed: maphash.MakeSeed(), index: map[uint64][]*group{}}
 	defer all.release()
+	if s, ok := n.Input.(*plan.Scan); ok && s.Time != nil {
+		done, err := r.groupColumns(n, s, &all, env, left)
+		if err != nil {
+			return err
+		}
+		if done {
+			return r.passGroups(n, &all, out)
+		}
+	}
 	err := r.rows(n.Input, env, left, func(row []types.Value, _ int) (bool, error) {
 		keys := make([]types.Value, len(n.Keys))
 		for i, k := range n.Keys {
@@ -72,22 +82,8 @@ func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) 
 					continue
 				}
 			}
-			if a.Distinct {
-				added, err := g.seen[i].add(r, []types.Value{v})
-				if err != nil {
-					return false, err
-				}
-				if !added {
-					continue
-				}
-			}
-			if err := g.states[i].Add(v, env); err != nil {
+			if err := g.take(r, i, a, v, env); err != nil {
 				return false, err
-			}
-			if a.Keeps() {
-				if err := g.keep(r, i); err != nil {
-					return false, err
-				}
 			}
 		}
 		return true, nil
@@ -95,6 +91,118 @@ func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) 
 	if err != nil {
 		return err
 	}
+	return r.passGroups(n, &all, out)
+}
+
+// take adds the value v, which is not NULL unless a is count(*), to the
+// state of the aggregate a at i of g: once for each value with DISTINCT.
+func (g *group) take(r *run, i int, a *bind.Aggregate, v types.Value, env *bind.Env) error {
+	if a.Distinct {
+		added, err := g.seen[i].add(r, []types.Value{v})
+		if err != nil || !added {
+			return err
+		}
+	}
+	if err := g.states[i].Add(v, env); err != nil {
+		return err
+	}
+	if a.Keeps() {
+		return g.keep(r, i)
+	}
+	return nil
+}
+
+// groupColumns groups the rows of s, the scan of an Append-Only table that
+// is the input of n, by column, as vector.go says, into all. It reports
+// false, before it reads a row, when the scan evaluates a term of its WHERE
+// on each row, or when it evaluates a key or an argument of an aggregate of
+// n by row: the general way then groups the rows.
+func (r *run) groupColumns(n *plan.Group, s *plan.Scan, all *groups, env *bind.Env, left []types.Value) (bool, error) {
+	width := len(s.Table.Def.Columns)
+	c := &vecCompiler{width: width, env: env, cols: map[int]bool{}}
+	keys := make([]vecValue, len(n.Keys))
+	for i, k := range n.Keys {
+		var ok bool
+		if keys[i], ok = c.value(k); !ok {
+			return false, nil
+		}
+	}
+	args := make([]vecValue, len(n.Aggregates))
+	for i, a := range n.Aggregates {
+		if a.Arg == nil {
+			continue
+		}
+		var ok bool
+		if args[i], ok = c.value(a.Arg); !ok {
+			return false, nil
+		}
+	}
+	scope := r.acct.Scope()
+	defer scope.Release()
+	ts, ok, err := r.timeScan(s, env, left, func() *account.Statement { return scope })
+	if err != nil || !ok {
+		return true, err
+	}
+	pred, cols, rest := pushdown(s.Time.Where, width, env)
+	if len(rest) > 0 {
+		return false, nil
+	}
+	if pred != nil {
+		ts.Filter = cols
+		ts.Select = func(b *access.ColBatch) error { return selectRows(pred, b, env) }
+	}
+	if err := access.RecordTimeRead(r.tx, s.Table.Table, ts.Lo, ts.Hi, s); err != nil {
+		return true, err
+	}
+	scratch := make([]types.Value, len(keys))
+	err = access.ScanTimeBatches(r.tx, s.Table.Table, ts, func(b *access.ColBatch) (bool, error) {
+		keyVals := make([][]types.Value, len(keys))
+		for i, k := range keys {
+			if keyVals[i], err = k.values(b, b.Sel, env); err != nil {
+				return false, err
+			}
+		}
+		argVals := make([][]types.Value, len(args))
+		for i, a := range args {
+			if a == nil {
+				continue
+			}
+			if argVals[i], err = a.values(b, b.Sel, env); err != nil {
+				return false, err
+			}
+		}
+		for k, i := range b.Sel {
+			if err := r.acct.Pass(b.Bytes[i]); err != nil {
+				return false, err
+			}
+			for j := range keys {
+				scratch[j] = keyVals[j][k]
+			}
+			g, err := all.findCopy(r, scratch, n.Aggregates)
+			if err != nil {
+				return false, err
+			}
+			for j, a := range n.Aggregates {
+				var v types.Value
+				if argVals[j] != nil {
+					if v = argVals[j][k]; v.IsNull() {
+						continue
+					}
+				}
+				if err := g.take(r, j, a, v, env); err != nil {
+					return false, err
+				}
+			}
+		}
+		return true, nil
+	})
+	return true, err
+}
+
+// passGroups passes the row of each group of all to out, in the order of
+// the first rows of the groups: the one group of a Group with no keys when
+// no row came.
+func (r *run) passGroups(n *plan.Group, all *groups, out emit) error {
 	if len(n.Keys) == 0 && len(all.list) == 0 {
 		all.list = append(all.list, newGroup(nil, n.Aggregates))
 	}
@@ -169,6 +277,18 @@ func (s *groups) release() {
 // statement. Each comparison with the keys of a group of the same hash
 // passes its turn through the account.
 func (s *groups) find(r *run, keys []types.Value, aggs []*bind.Aggregate) (*group, error) {
+	return s.findOrBegin(r, keys, aggs, false)
+}
+
+// findCopy returns the group of the values keys, as find does, and begins
+// a group with a copy of keys, so that the caller can reuse keys.
+func (s *groups) findCopy(r *run, keys []types.Value, aggs []*bind.Aggregate) (*group, error) {
+	return s.findOrBegin(r, keys, aggs, true)
+}
+
+// findOrBegin returns the group of the values keys, as find says, and
+// begins the group with a copy of keys when copyKeys is true.
+func (s *groups) findOrBegin(r *run, keys []types.Value, aggs []*bind.Aggregate, copyKeys bool) (*group, error) {
 	var h maphash.Hash
 	h.SetSeed(s.seed)
 	for _, v := range keys {
@@ -185,6 +305,9 @@ func (s *groups) find(r *run, keys []types.Value, aggs []*bind.Aggregate) (*grou
 	}
 	if err := r.acct.Hold(access.ValuesSize(keys)); err != nil {
 		return nil, err
+	}
+	if copyKeys {
+		keys = slices.Clone(keys)
 	}
 	g := newGroup(keys, aggs)
 	s.index[hash] = append(s.index[hash], g)

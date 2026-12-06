@@ -182,7 +182,7 @@ func (scalars) Has(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		return c.formed(FormHas, func(vs argValues, env *Env) (types.Value, error) {
 			a, y := vs[0], vs[1]
-			if err := env.step(a.Len() + y.Len()); err != nil {
+			if err := env.Step(a.Len() + y.Len()); err != nil {
 				return types.Value{}, err
 			}
 			return types.BoolValue(slices.ContainsFunc(a.Elems(), func(v types.Value) bool { return types.Equal(v, y) })), nil
@@ -208,7 +208,7 @@ func hasSomeOf(all bool) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		return c.formed(form, func(vs argValues, env *Env) (types.Value, error) {
 			a, ys := vs[0], vs[1]
-			if err := env.step(a.Len() + ys.Len()); err != nil {
+			if err := env.Step(a.Len() + ys.Len()); err != nil {
 				return types.Value{}, err
 			}
 			has, err := hasSome(a.Elems(), ys.Elems(), all, env)

@@ -380,7 +380,7 @@ type extreme struct {
 
 func (s *extreme) add(v types.Value, env *Env) error {
 	if !s.v.IsNull() {
-		if err := env.step(v.Len() + s.v.Len()); err != nil {
+		if err := env.Step(v.Len() + s.v.Len()); err != nil {
 			return err
 		}
 		if types.Compare(v, s.v) != s.want {

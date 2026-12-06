@@ -135,6 +135,29 @@ func paginatedSelect(s *bind.Select) *Select {
 	}
 }
 
+// timeKeyOrder classifies the order of the rows of s, a scan of an
+// Append-Only table, relative to order. The rows of one tenant are in the
+// order of their time index values, and of their sequence numbers for the
+// same value: an order of the column of TIME INDEX alone, or of that column
+// and then the hidden sequence number in the same direction. A scan of
+// every tenant gives the rows of each tenant apart, so in no such order.
+func (s *Scan) timeKeyOrder(order []bind.SortKey) KeyOrder {
+	def := s.Table.Def
+	if s.Table.EveryTenant() || len(order) == 0 || order[0].Value.Slot != s.Time.Pos {
+		return NoKeyOrder
+	}
+	switch rest := order[1:]; {
+	case len(rest) == 0:
+	case len(rest) == 1 && rest[0].Value.Slot == len(def.Columns) && s.Time.Seq && rest[0].Desc == order[0].Desc:
+	default:
+		return NoKeyOrder
+	}
+	if order[0].Desc != s.Time.Reverse {
+		return ReverseKeyOrder
+	}
+	return ForwardKeyOrder
+}
+
 // inKeyOrder reports whether the rows of the node rows are in the forward order
 // of order.
 func inKeyOrder(order []bind.SortKey, rows Node) bool {
@@ -155,6 +178,9 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 	s, ok := rows.(*Scan)
 	if !ok {
 		return NoKeyOrder
+	}
+	if s.Time != nil {
+		return s.timeKeyOrder(order)
 	}
 	if s.Bitmap != nil {
 		if s.Bitmap.KeyOrdered {

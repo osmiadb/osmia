@@ -71,6 +71,18 @@ type TimePlan struct {
 	// Filters are the conditions of equality on the indexed columns, in the
 	// byte order of the names of their columns.
 	Filters []TimeFilter
+	// Where holds the terms of the outermost AND of the WHERE of a query
+	// that is not paginated and reads the table alone in its FROM. The scan
+	// evaluates them on each row, in their order, as a Filter does, and
+	// gives the rows for which they are TRUE.
+	Where []*bind.Expr
+	// Reverse reads the rows in the reverse order of their time index
+	// values, for an ORDER BY of the column of TIME INDEX alone, DESC.
+	Reverse bool
+	// Seq is true for the scan of a paginated SELECT: each row holds the
+	// sequence number of the row, a UINT64, in the slot after the columns,
+	// which the hidden key of its ORDER BY reads.
+	Seq bool
 }
 
 // TimeFilter is a condition of equality, '=' or IN, on the indexed column
@@ -83,8 +95,14 @@ type TimeFilter struct {
 // Inputs returns no node.
 func (*Scan) Inputs() []Node { return nil }
 
-// Width returns the number of the columns of the table.
-func (s *Scan) Width() int { return len(s.Table.Def.Columns) }
+// Width returns the number of the columns of the table, and 1 more for the
+// sequence number of a scan with Time.Seq.
+func (s *Scan) Width() int {
+	if s.Time != nil && s.Time.Seq {
+		return len(s.Table.Def.Columns) + 1
+	}
+	return len(s.Table.Def.Columns)
+}
 
 func init() {
 	registerSource(func(t *bind.Table, item bind.FromItem, at Place, ctx fromContext) Node {
@@ -397,6 +415,10 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 	scan := Scan{Table: t, At: tableAt}
 	if t.Def.AppendOnly {
 		scan.Time = buildTimePlan(&t, where, at)
+		scan.Time.Seq = paginated
+		if !paginated && !t.EveryTenant() && len(order) == 1 && order[0].Value.Slot == at.Offset+scan.Time.Pos && order[0].Desc {
+			scan.Time.Reverse = true
+		}
 		return scan
 	}
 	if t.EveryTenant() {

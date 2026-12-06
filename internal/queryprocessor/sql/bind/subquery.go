@@ -85,6 +85,7 @@ func (q *Subquery) expr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
 	x := newExpr(typ, eval, xs...)
 	x.Deps = x.Deps.and(q.Deps)
 	x.Volatile = x.Volatile || q.Volatile
+	x.Queries = true
 	return x
 }
 
@@ -369,7 +370,7 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 func inRows(q *Subquery, a types.Value, row []types.Value, env *Env) (types.Truth, error) {
 	t := types.False
 	err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
-		if err := env.step(a.Len() + r[0].Len()); err != nil {
+		if err := env.Step(a.Len() + r[0].Len()); err != nil {
 			return false, err
 		}
 		switch types.Eq(a, r[0]) {
@@ -470,7 +471,7 @@ func (s *valueSet) in(a types.Value, env *Env) (types.Truth, error) {
 	case a.IsNull():
 		return types.Unknown, nil
 	}
-	if err := env.step(a.Len()); err != nil {
+	if err := env.Step(a.Len()); err != nil {
 		return types.Unknown, err
 	}
 	maybe := s.values

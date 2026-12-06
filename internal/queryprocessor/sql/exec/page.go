@@ -106,6 +106,9 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 	if err := out.Columns(p.Columns); err != nil {
 		return 0, PageTokens{}, err
 	}
+	if pp.KeyOrder != plan.NoKeyOrder && pp.Scan.Time != nil {
+		return r.runTimeKeyOrderPage(pp, hasTok, tok, page, env, out)
+	}
 	if pp.KeyOrder != plan.NoKeyOrder {
 		if bp := pp.Scan.Bitmap; bp != nil {
 			if bp.OrderByPK {

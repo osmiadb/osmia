@@ -90,6 +90,22 @@
 // name, which a step of the same rows can write again. A failed removal
 // breaks the Store, and OnBroken stops the process.
 //
+// # Scans
+//
+// A scan lists the parts of the days of its range of times, and takes the
+// days one after another, in increasing order or in reverse. In a day, it
+// merges the rows of the parts and of the MemPart in the order of a part,
+// or in the reverse order. A part opens when the merge reaches the first
+// row that the part can hold, by its ranges of tenant IDs and of times, and
+// a row group is decoded when the merge reaches the first row that it can
+// hold. ScanBatches gives the rows in batches, and ends a batch before each
+// such read and at the end of each day, so a reader that stops after a
+// batch leaves the later row groups, parts, and days unread.
+//
+// A scan with a Select decodes the columns that Select reads first, and
+// gives Select the rows of each row group that the scan reads. It decodes
+// the other columns of a row group only when Select keeps one of its rows.
+//
 // # Steps
 //
 // A Step replaces parts: a merge of the unmerged parts of a day, with the

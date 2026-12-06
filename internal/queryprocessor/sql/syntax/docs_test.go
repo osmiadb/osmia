@@ -61,7 +61,7 @@ func TestDocumentExamples(t *testing.T) {
 		}
 	}
 	t.Logf("parsed examples by kind: %v", parsed)
-	for _, k := range []statements.Kind{statements.Select, statements.Insert, statements.Update, statements.Delete, statements.TruncateTable, statements.PurgeTenant, statements.CreateSchema, statements.CreateTable, statements.DropTable} {
+	for _, k := range []statements.Kind{statements.Select, statements.Insert, statements.Update, statements.Delete, statements.TruncateTable, statements.PurgeTenant, statements.CreateSchema, statements.CreateTable, statements.DropTable, statements.Emit, statements.TruncateStream, statements.CreateStream} {
 		if parsed[k] == 0 {
 			t.Errorf("no example of %s parsed", k)
 		}
@@ -76,14 +76,14 @@ func parsesInFull(stmt string) bool {
 		return false
 	}
 	switch f[0] {
-	case "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "EXPLAIN":
+	case "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "EXPLAIN", "EMIT":
 		return true
-	case "CREATE":
-		return len(f) > 1 && (f[1] == "TABLE" || f[1] == "SCHEMA")
-	case "DROP":
-		return len(f) > 1 && (f[1] == "TABLE" || f[1] == "SCHEMA")
+	case "CREATE", "DROP":
+		return len(f) > 1 && (f[1] == "TABLE" || f[1] == "SCHEMA" || f[1] == "STREAM")
+	case "ALTER":
+		return len(f) > 1 && f[1] == "STREAM"
 	case "TRUNCATE":
-		return len(f) > 1 && f[1] == "TABLE"
+		return len(f) > 1 && (f[1] == "TABLE" || f[1] == "STREAM")
 	case "PURGE":
 		return len(f) > 1 && f[1] == "TENANT"
 	}

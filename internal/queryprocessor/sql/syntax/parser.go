@@ -3,7 +3,8 @@
 // The parser is a hand-written lexer, recursive descent for the statements,
 // and a Pratt parser for the expressions. It covers the whole grammar of
 // SELECT, INSERT, UPDATE, DELETE, TRUNCATE TABLE, PURGE TENANT, CREATE TABLE,
-// DROP TABLE, and EXPLAIN. It recognizes every other statement by its first
+// DROP TABLE, CREATE SCHEMA, DROP SCHEMA, EMIT, TRUNCATE STREAM, CREATE
+// STREAM, ALTER STREAM, DROP STREAM, and EXPLAIN. It recognizes every other statement by its first
 // keywords, and returns it as an Unparsed statement of its kind, so that the
 // caller can refuse it by its kind and its class.
 //
@@ -417,6 +418,16 @@ func (p *parser) statement() Statement {
 		return p.createSchema()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "SCHEMA"):
 		return p.dropSchema()
+	case isWord(t, "EMIT"):
+		return p.emit()
+	case isWord(t, "TRUNCATE") && isWord(p.peekAt(1), "STREAM"):
+		return p.truncateStream()
+	case isWord(t, "CREATE") && isWord(p.peekAt(1), "STREAM"):
+		return p.createStream()
+	case isWord(t, "ALTER") && isWord(p.peekAt(1), "STREAM"):
+		return p.alterStream()
+	case isWord(t, "DROP") && isWord(p.peekAt(1), "STREAM"):
+		return p.dropStream()
 	}
 	if k, ok := p.otherKind(); ok {
 		// The rest of the statement is not parsed, only split into tokens

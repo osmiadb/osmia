@@ -97,12 +97,6 @@ type scalars struct{}
 
 var scalarKernels = functions.ScalarKernels[scalarKernel](scalars{})
 
-// unbuiltScalar is the kernel of a scalar function that this server does not
-// run: the call fails with UNIMPLEMENTED.
-func unbuiltScalar(c *call) (*Expr, error) {
-	return nil, notBuilt("this server does not run the function " + c.name)
-}
-
 // callForm returns the form of the function f with the * and the DISTINCT
 // of the call e, which takes the number of its arguments. A function has one
 // form with * and one without. It fails with SQL_SYNTAX at the call.
@@ -446,11 +440,7 @@ func argTypeOf(a sqltypes.Arg) argType {
 		// The INT64 constant of an integer literal with an optional sign -.
 		return argType{
 			readWritten: func(e syntax.Expr) (*Expr, error) {
-				l, _ := e.(*syntax.Literal)
-				negative := false
-				if u, ok := e.(*syntax.Unary); ok {
-					l, negative = negativeNumber(u)
-				}
+				l, negative := numberOf(e)
 				if l == nil || l.Kind != syntax.LiteralInt {
 					return nil, nil
 				}
@@ -458,6 +448,32 @@ func argTypeOf(a sqltypes.Arg) argType {
 			},
 			check: func(x *Expr, _ types.Type) bool { return x != nil },
 			text:  "an integer literal",
+		}
+	case sqltypes.ArgRuleFloat64Literal:
+		// The FLOAT64 constant of a numeric literal with an optional sign -.
+		return argType{
+			readWritten: func(e syntax.Expr) (*Expr, error) {
+				l, negative := numberOf(e)
+				if l == nil {
+					return nil, nil
+				}
+				return literal(l, negative, expect{t: types.Of(types.Float64)})
+			},
+			check: func(x *Expr, _ types.Type) bool { return x != nil },
+			text:  "a numeric literal",
+		}
+	case sqltypes.ArgRuleStringLiteral:
+		// The STRING constant of a string literal.
+		return argType{
+			readWritten: func(e syntax.Expr) (*Expr, error) {
+				l, _ := e.(*syntax.Literal)
+				if l == nil || l.Kind != syntax.LiteralString {
+					return nil, nil
+				}
+				return literal(l, false, expect{t: types.Of(types.String)})
+			},
+			check: func(x *Expr, _ types.Type) bool { return x != nil },
+			text:  "a string literal",
 		}
 	case sqltypes.ArgRuleElement:
 		// A number keeps its digits, as in a comparison with the elements.
@@ -497,13 +513,30 @@ func argTypeOf(a sqltypes.Arg) argType {
 			text:    "a value of a type that JSON holds: no Map with keys other than STRING, and no Struct with fields without names",
 			lenient: true,
 		}
-	case sqltypes.ArgRuleColumn, sqltypes.ArgRuleConsumer, sqltypes.ArgRuleStream,
-		sqltypes.ArgRuleStringLiteral, sqltypes.ArgRuleFloat64Literal:
+	case sqltypes.ArgRuleColumn, sqltypes.ArgRuleConsumer, sqltypes.ArgRuleStream:
 		// Only the functions that this server does not run take these
 		// parameters, so the call fails in its kernel.
 		return argType{readWritten: func(syntax.Expr) (*Expr, error) { return nil, nil }}
 	}
 	panic(fmt.Sprintf("bind: the parameter has the rule %d, which is no rule of the list", rule))
+}
+
+// numberOf returns the numeric literal that e is, with whether a sign -
+// comes before it, or nil when e is no numeric literal.
+func numberOf(e syntax.Expr) (l *syntax.Literal, negative bool) {
+	if u, ok := e.(*syntax.Unary); ok {
+		return negativeNumber(u)
+	}
+	l, _ = e.(*syntax.Literal)
+	if l == nil {
+		return nil, false
+	}
+	switch l.Kind {
+	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
+		return l, false
+	case syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull:
+	}
+	return nil, false
 }
 
 // resultType returns the type of the result r of a function or an operator

@@ -11,11 +11,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -23,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -873,4 +877,358 @@ func TestNodeMetricsAggConcurrentUpdatesMatchFinalState(t *testing.T) {
 	if got, want := lines["osmia_idempotency_record_bytes"], "osmia_idempotency_record_bytes 7040"; got != want {
 		t.Errorf("osmia_idempotency_record_bytes = %q, want %q", got, want)
 	}
+}
+
+// walSyncGateFS wraps a vfs.FS and pauses the next Sync on a CommitLog segment
+// file once armed, signaling hit and blocking until release closes.
+type walSyncGateFS struct {
+	vfs.FS
+	mu      sync.Mutex
+	armed   bool
+	hit     chan struct{}
+	release chan struct{}
+}
+
+func (f *walSyncGateFS) arm() (hit <-chan struct{}, release func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	h := make(chan struct{})
+	r := make(chan struct{})
+	f.armed = true
+	f.hit = h
+	f.release = r
+	var once sync.Once
+	return h, func() { once.Do(func() { close(r) }) }
+}
+
+func (f *walSyncGateFS) Create(name string) (vfs.File, error) {
+	file, err := f.FS.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	return f.wrap(name, file), nil
+}
+
+func (f *walSyncGateFS) OpenReadWrite(name string) (vfs.File, error) {
+	file, err := f.FS.OpenReadWrite(name)
+	if err != nil {
+		return nil, err
+	}
+	return f.wrap(name, file), nil
+}
+
+func (f *walSyncGateFS) wrap(name string, file vfs.File) vfs.File {
+	if strings.HasSuffix(name, ".wal") || strings.HasSuffix(name, ".wal.tmp") {
+		return &walSyncGateFile{File: file, gate: f}
+	}
+	return file
+}
+
+type walSyncGateFile struct {
+	vfs.File
+	gate *walSyncGateFS
+}
+
+func (f *walSyncGateFile) Sync() error {
+	f.gate.mu.Lock()
+	var hit, release chan struct{}
+	if f.gate.armed {
+		f.gate.armed = false
+		hit = f.gate.hit
+		release = f.gate.release
+	}
+	f.gate.mu.Unlock()
+	if hit != nil {
+		close(hit)
+		<-release
+	}
+	return f.File.Sync()
+}
+
+// assertCatalogSyncOrder scans CommitLog frames and checks that before Meta
+// commits catalog version V_{k+1}, every Data Shard already committed >= V_k.
+func assertCatalogSyncOrder(t *testing.T, cl *commitlog.CommitLog) []logentry.LSN {
+	t.Helper()
+	var metaVersions []logentry.LSN
+	var metaVer logentry.LSN
+	dataVer := make(map[string]logentry.LSN)
+	var dataShardIDs []string
+	for _, id := range AllShardIDs() {
+		if id != shardmap.MetaID {
+			dataShardIDs = append(dataShardIDs, id)
+		}
+	}
+	if err := cl.ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
+		for _, fe := range frames {
+			e, err := logentry.DecodeEntry(fe.LSN, fe.Data)
+			if err != nil {
+				return err
+			}
+			if fe.ShardID == shardmap.MetaID {
+				if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
+					if metaVer > 0 {
+						for _, sid := range dataShardIDs {
+							if got := dataVer[sid]; got < metaVer {
+								t.Errorf("meta committed catalog version %d while data shard %q had committed only %d", fe.LSN, sid, got)
+							}
+						}
+					}
+					metaVer = fe.LSN
+					metaVersions = append(metaVersions, fe.LSN)
+				}
+				continue
+			}
+			if e.CatalogVersion > 0 {
+				if prev := dataVer[fe.ShardID]; e.CatalogVersion <= prev {
+					t.Errorf("data shard %q committed non-increasing catalog version %d after %d", fe.ShardID, e.CatalogVersion, prev)
+				}
+				if e.CatalogVersion > metaVer {
+					t.Errorf("data shard %q committed catalog version %d ahead of meta catalog version %d", fe.ShardID, e.CatalogVersion, metaVer)
+				}
+				dataVer[fe.ShardID] = e.CatalogVersion
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanFrames: %v", err)
+	}
+	return metaVersions
+}
+
+// When a DDL caller cancels after Journal.Append before CommittedLSN advances,
+// ddlGate is released while the catalog entry is still in flight in the WAL.
+// The next catalog change (whether via Alone or Commit) must still wait for
+// that appended entry to commit, apply to Meta, and sync to every Data Shard
+// before committing its own catalog change.
+func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
+	for _, mode := range []string{"alone", "commit", "stop_waiting"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				gateFS := &walSyncGateFS{FS: vfs.NewMem()}
+				h, _, codes := testHalter()
+				n, err := Open(Options{FS: gateFS, Dir: "/data", Clock: clock.Real{}, Stop: h.Stop})
+				if err != nil {
+					t.Fatalf("open node: %v", err)
+				}
+				t.Cleanup(func() {
+					if err := n.Close(context.Background(), true); err != nil {
+						t.Errorf("close node: %v", err)
+					}
+					if len(*codes) != 0 {
+						t.Errorf("unexpected exit codes: %v", *codes)
+					}
+				})
+				lead, err := n.Lead(t.Context())
+				if err != nil {
+					t.Fatalf("lead: %v", err)
+				}
+
+				if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+					{SQL: "CREATE TABLE d0 (id INT64, PRIMARY KEY (id))"},
+				}, nil, nil); err != nil {
+					t.Fatalf("CREATE TABLE d0: %v", err)
+				}
+				v1 := n.meta.catalogVersion()
+				if err := n.syncer.SyncAllTo(t.Context(), v1); err != nil {
+					t.Fatalf("SyncAllTo(%d): %v", v1, err)
+				}
+
+				// Pause the WAL sync of DDL #1 so it appends to Meta's Journal
+				// without advancing CommittedLSN.
+				hit, release := gateFS.arm()
+				defer release()
+
+				ctx1, cancel1 := context.WithCancel(t.Context())
+				defer cancel1()
+				w1 := testworkers.Start(1, func(int) error {
+					_, err := lead.ExecuteTx(ctx1, tenant.ID{}, []queryprocessor.Step{
+						{SQL: "CREATE TABLE d1 (id INT64, PRIMARY KEY (id))"},
+					}, nil, nil)
+					return err
+				})
+				<-hit
+
+				if got := n.meta.log.CommittedLSN(); got != v1 {
+					t.Fatalf("CommittedLSN = %d while WAL sync is paused, want %d", got, v1)
+				}
+
+				// Cancel DDL #1 during await: it returns context.Canceled and
+				// releases ddlGate while its appended catalog entry is still
+				// uncommitted in the CommitLog.
+				cancel1()
+				if err := w1.Wait(); !errors.Is(err, context.Canceled) {
+					t.Fatalf("DDL #1 error = %v, want context.Canceled", err)
+				}
+				if got := n.meta.log.CommittedLSN(); got != v1 {
+					t.Fatalf("CommittedLSN = %d after DDL #1 canceled, want %d", got, v1)
+				}
+
+				// Immediately issue DDL #2 via Alone or Commit while DDL #1 is
+				// still uncommitted.
+				var aloneEntered atomic.Bool
+				var ddl2LSN atomic.Uint64
+				w2 := testworkers.Start(1, func(int) error {
+					catKey := append(bytes.Clone(keys.Name.Tag()), []byte("\x00public\x00probe_ddl2")...)
+					muts := []logentry.Mutation{logentry.TablePut{Key: catKey, Value: []byte("v")}}
+					writes := []commitrequest.Range{commitrequest.Point(catKey)}
+					if mode == "alone" || mode == "stop_waiting" {
+						alone, err := n.metaAdj.Alone(t.Context())
+						if err != nil {
+							return err
+						}
+						defer alone.End()
+						aloneEntered.Store(true)
+						<-n.meta.machine.Views().Wait(alone.LSN())
+						ans, err := alone.Commit(t.Context(), commitrequest.Request{
+							Snapshot:       alone.LSN(),
+							Writes:         writes,
+							Mutations:      muts,
+							Catalog:        n.meta.catalogVersion(),
+							ChangesCatalog: true,
+						})
+						if err != nil {
+							return err
+						}
+						if ans.Kind != commitrequest.Committed {
+							return fmt.Errorf("alone commit kind = %d: %w", ans.Kind, ans.Err)
+						}
+						ddl2LSN.Store(uint64(ans.LSN))
+						n.metaAdj.Release(ans.LSN)
+						<-n.meta.machine.Views().Wait(ans.LSN)
+						return nil
+					}
+					ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
+						Snapshot:       v1 + 1,
+						Writes:         writes,
+						Mutations:      muts,
+						Catalog:        v1 + 1,
+						ChangesCatalog: true,
+					})
+					if err != nil {
+						return err
+					}
+					if ans.Kind != commitrequest.Committed {
+						return fmt.Errorf("commit kind = %d: %w", ans.Kind, ans.Err)
+					}
+					ddl2LSN.Store(uint64(ans.LSN))
+					n.metaAdj.Release(ans.LSN)
+					<-n.meta.machine.Views().Wait(ans.LSN)
+					return nil
+				})
+
+				synctest.Wait()
+				if (mode == "alone" || mode == "stop_waiting") && aloneEntered.Load() {
+					release()
+					_ = w2.Wait()
+					t.Fatal("metaAdjudicator.Alone acquired before uncommitted DDL #1 committed, applied, and synced")
+				}
+
+				if mode == "stop_waiting" {
+					n.metaAdj.StopWaiting()
+					err := w2.Wait()
+					if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.LeaderUnavailable {
+						release()
+						t.Fatalf("DDL #2 after StopWaiting = %v, want LEADER_UNAVAILABLE", err)
+					}
+					release()
+					return
+				}
+
+				release()
+				if err := w2.Wait(); err != nil {
+					t.Fatalf("DDL #2 (%s): %v", mode, err)
+				}
+
+				v3 := logentry.LSN(ddl2LSN.Load())
+				if v3 <= v1+1 {
+					t.Fatalf("DDL #2 committed at LSN %d, want > %d (after DDL #1 at %d)", v3, v1+1, v1+1)
+				}
+				metaVersions := assertCatalogSyncOrder(t, n.commitLog)
+				if !slices.Contains(metaVersions, v1+1) || !slices.Contains(metaVersions, v3) {
+					t.Fatalf("meta catalog versions = %v, want both %d and %d", metaVersions, v1+1, v3)
+				}
+			})
+		})
+	}
+}
+
+// When a Data Shard catalog sync caller cancels after Journal.Append before
+// CommittedLSN advances, a subsequent sync caller for the same shard must wait
+// cleanly for the in-flight sync entry to commit and apply rather than spinning
+// or committing a duplicate catalog version.
+func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gateFS := &walSyncGateFS{FS: vfs.NewMem()}
+		h, _, codes := testHalter()
+		n, err := Open(Options{FS: gateFS, Dir: "/data", Clock: clock.Real{}, Stop: h.Stop})
+		if err != nil {
+			t.Fatalf("open node: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := n.Close(context.Background(), true); err != nil {
+				t.Errorf("close node: %v", err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected exit codes: %v", *codes)
+			}
+		})
+		lead, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatalf("lead: %v", err)
+		}
+
+		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+			{SQL: "CREATE TABLE d0 (id INT64, PRIMARY KEY (id))"},
+		}, nil, nil); err != nil {
+			t.Fatalf("CREATE TABLE d0: %v", err)
+		}
+		v1 := n.meta.catalogVersion()
+
+		hit, release := gateFS.arm()
+		defer release()
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		w1 := testworkers.Start(1, func(int) error {
+			return n.syncer.SyncShardsTo(ctx1, v1, "shard_0")
+		})
+		<-hit
+
+		cancel1()
+		if err := w1.Wait(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("first SyncShardsTo error = %v, want context.Canceled", err)
+		}
+
+		w2 := testworkers.Start(1, func(int) error {
+			return n.syncer.SyncShardsTo(t.Context(), v1, "shard_0")
+		})
+		synctest.Wait()
+
+		release()
+		if err := w2.Wait(); err != nil {
+			t.Fatalf("second SyncShardsTo: %v", err)
+		}
+
+		var count int
+		if err := n.commitLog.ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
+			for _, f := range frames {
+				if f.ShardID != "shard_0" {
+					continue
+				}
+				e, derr := logentry.DecodeEntry(f.LSN, f.Data)
+				if derr != nil {
+					return derr
+				}
+				if e.CatalogVersion == v1 {
+					count++
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("ScanFrames: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("shard_0 committed CatalogVersion %d %d times, want 1", v1, count)
+		}
+	})
 }

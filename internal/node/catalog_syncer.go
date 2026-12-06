@@ -219,7 +219,7 @@ func (s *CatalogSyncer) syncShard(ctx context.Context, sh *shardUnit, target log
 	}
 	defer func() { <-sh.syncGate }()
 
-	if err := waitShardApplied(ctx, sh); err != nil {
+	if err := waitShardCatalogApplied(ctx, sh); err != nil {
 		return err
 	}
 	cur := sh.catalogVersion()
@@ -283,7 +283,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 			req.Snapshot = ans.LSN
 			continue
 		case commitrequest.BuildAgain:
-			if err := waitShardApplied(ctx, sh); err != nil {
+			if err := waitShardAppliedLSN(ctx, sh, max(sh.log.CommittedLSN(), ans.Catalog)); err != nil {
 				return err
 			}
 			cur := sh.catalogVersion()
@@ -297,14 +297,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		case commitrequest.Committed:
 		}
 		defer sh.adj.Release(ans.LSN)
-		select {
-		case <-sh.machine.Views().Wait(ans.LSN):
-			return nil
-		case <-sh.adj.Stopped():
-			return dberr.New(reasons.LeaderUnavailable, "the server is stopping, so catalog sync did not wait for apply")
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return waitShardAppliedLSN(ctx, sh, ans.LSN)
 	}
 }
 
@@ -318,7 +311,7 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 	}
 	defer func() { _ = metaView.Close() }()
 
-	if err := waitShardApplied(ctx, sh); err != nil {
+	if err := waitShardCatalogApplied(ctx, sh); err != nil {
 		return err
 	}
 	shView, err := sh.machine.Views().View()
@@ -398,10 +391,31 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 }
 
 func waitShardApplied(ctx context.Context, sh *shardUnit) error {
-	committed := sh.log.CommittedLSN()
+	return waitShardAppliedLSN(ctx, sh, sh.log.CommittedLSN())
+}
+
+func waitShardCatalogApplied(ctx context.Context, sh *shardUnit) error {
+	target := sh.log.CommittedLSN()
+	if sh.adj != nil {
+		target = max(target, sh.adj.CatalogLSN())
+	}
+	return waitShardAppliedLSN(ctx, sh, target)
+}
+
+func waitShardAppliedLSN(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
+	var stopped <-chan struct{}
+	if sh.adj != nil {
+		stopped = sh.adj.Stopped()
+	}
 	select {
-	case <-sh.machine.Views().Wait(committed):
+	case <-sh.machine.Views().Wait(target):
+		applied, err := sh.machine.Views().Applied()
+		if err != nil || applied < target {
+			return dberr.New(reasons.LeaderUnavailable, "the shard state machine stopped before applying the target entry")
+		}
 		return nil
+	case <-stopped:
+		return dberr.New(reasons.LeaderUnavailable, "the server is stopping, so catalog sync did not wait for apply")
 	case <-sh.node.stopCh:
 		return sh.node.failureErr()
 	case <-ctx.Done():
@@ -411,7 +425,10 @@ func waitShardApplied(ctx context.Context, sh *shardUnit) error {
 
 // metaAdjudicator enforces the schema lease around catalog-changing commits on
 // Meta: before Meta commits catalog version V_{k+1}, every Data Shard must have
-// applied at least V_k.
+// applied at least V_k. Waiting on max(CommittedLSN, adj.CatalogLSN) ensures
+// an appended catalog entry whose caller disconnected during await (Unknown)
+// still commits, applies to Meta, and syncs to every Data Shard before the
+// next catalog change runs.
 type metaAdjudicator struct {
 	adj     *adjudicator.Adjudicator
 	syncer  *CatalogSyncer
@@ -469,7 +486,7 @@ func (m *metaAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, erro
 }
 
 func (m *metaAdjudicator) syncPrevVersion(ctx context.Context) error {
-	if err := waitShardApplied(ctx, m.meta); err != nil {
+	if err := waitShardCatalogApplied(ctx, m.meta); err != nil {
 		return err
 	}
 	v := m.meta.catalogVersion()

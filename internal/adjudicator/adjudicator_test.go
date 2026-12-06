@@ -417,3 +417,61 @@ func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 		t.Fatalf("higher post-restart CatalogVersion got %+v, want Committed at LSN 6", got)
 	}
 }
+
+// CatalogLSN returns 0 before any catalog update, Floor when started with an
+// existing CatalogVersion, stays unchanged on non-catalog commits, and updates
+// as soon as a catalog-changing entry is appended—even if the caller cancels
+// during await and receives Unknown.
+func TestCatalogLSNTracksAppendedCatalogEntryBeforeCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := newJournal(0)
+		a := Start(Config{Journal: j, Clock: fixedClock{}})
+		if got := a.CatalogLSN(); got != 0 {
+			t.Fatalf("initial CatalogLSN = %d, want 0", got)
+		}
+
+		// Non-catalog write does not advance CatalogLSN.
+		if got := commit(t, a, write(0, "row")); got.Kind != Committed || got.LSN != 1 {
+			t.Fatalf("non-catalog commit = %+v, want Committed at 1", got)
+		}
+		if got := a.CatalogLSN(); got != 0 {
+			t.Fatalf("CatalogLSN after non-catalog write = %d, want 0", got)
+		}
+
+		// Hold commit durability so the catalog write appends without committing.
+		j.block = true
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		type result struct {
+			ans Answer
+			err error
+		}
+		results := make(chan result, 1)
+		go func() {
+			req := write(1, "cat")
+			req.ChangesCatalog = true
+			ans, err := a.Commit(ctx, req)
+			results <- result{ans: ans, err: err}
+		}()
+		synctest.Wait()
+
+		if got := a.CatalogLSN(); got != 2 {
+			t.Fatalf("CatalogLSN while entry 2 is uncommitted = %d, want 2", got)
+		}
+		cancel()
+		gotRes := <-results
+		if gotRes.err != nil || gotRes.ans.Kind != Unknown || !errors.Is(gotRes.ans.Err, context.Canceled) {
+			t.Fatalf("canceled catalog commit = (%+v, %v), want Unknown(context.Canceled)", gotRes.ans, gotRes.err)
+		}
+		if got := a.CatalogLSN(); got != 2 {
+			t.Fatalf("CatalogLSN after canceled await = %d, want 2", got)
+		}
+
+		// Restarting with CatalogVersion > 0 initializes CatalogLSN to Floor.
+		restarted := Start(Config{Journal: newJournal(7), Clock: fixedClock{}, Floor: 7, CatalogVersion: 7})
+		if got := restarted.CatalogLSN(); got != 7 {
+			t.Fatalf("restarted CatalogLSN = %d, want 7", got)
+		}
+	})
+}

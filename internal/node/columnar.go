@@ -36,10 +36,13 @@ import (
 // unless it is urgent, and commits it under the lock of the shard. A change
 // of the parts of a shard wakes it.
 //
-// The leader expires the days of the Append-Only tables with a TTL: each
-// expiryInterval, for each Data Shard, it reads the days of each such
-// table, and commits an ExpireColumnarParts for the days whose highest time
-// index value plus the TTL is before the leader time.
+// The leader expires the days of the Append-Only tables with a TTL in
+// rounds: for each Data Shard, a round reads the days of each such table,
+// commits an ExpireColumnarParts for the days whose highest time index value
+// plus the TTL is before the leader time, and waits until the shard applied
+// it. A round runs each expiryInterval, and at once when AdvanceTransitions
+// asks for it. expiryMu makes the rounds run one at a time, so a round reads
+// the state after the entries of the round before it.
 
 // expiryInterval is the time between two rounds of the TTL expiry.
 const expiryInterval = time.Minute
@@ -201,21 +204,35 @@ func (n *Node) expireColumnarParts() {
 	go func() {
 		defer close(n.expiryDone)
 		for {
-			for _, sh := range n.dataShards {
-				err := n.expireShard(ctx, sh)
-				if ctx.Err() != nil {
-					return
-				}
-				if err != nil {
-					_ = n.o.Stop(context.WithoutCancel(ctx), err)
-					return
-				}
+			err := n.expireRound(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				_ = n.o.Stop(context.WithoutCancel(ctx), err)
+				return
 			}
 			if !n.waitExpiry(ctx) {
 				return
 			}
 		}
 	}()
+}
+
+// expireRound runs one round of the TTL expiry over the Data Shards, as the
+// doc of this file says.
+func (n *Node) expireRound(ctx context.Context) error {
+	n.expiryMu.Lock()
+	defer n.expiryMu.Unlock()
+	for _, sh := range n.dataShards {
+		if err := n.expireShard(ctx, sh); err != nil {
+			return fmt.Errorf("expire the days past their TTL on shard %q: %w", sh.id, err)
+		}
+		if err := waitShardApplied(ctx, sh); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // waitExpiry waits expiryInterval of the clock of the node. It reports false

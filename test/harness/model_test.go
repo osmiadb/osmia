@@ -191,3 +191,28 @@ func TestCheckModelComparesTheRowsOfTheColumnarStore(t *testing.T) {
 	layers.Columnar[7] = layers.Columnar[7][1:]
 	wantViolations(t, harness.CheckModel(r.commits, r.state(t), layers), "table 7 of the columnar store", "TX-2")
 }
+
+// TestCheckOpenedLeavesOutTheKeysOfTheColumnarStore applies an append at
+// LSN 1, which flushes its rows into a part, and checks SE-1 on all the keys
+// of the Table / State layer: the keys of the part are no violation, and a
+// key that no entry writes is.
+func TestCheckOpenedLeavesOutTheKeysOfTheColumnarStore(t *testing.T) {
+	r := newRecord(t)
+	r.commit(t, logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{put("k1", "a"), columnarRow("a", 1, 1)}})
+	tables, _ := r.m.Layers()
+	opened := harness.TableState{LSN: 1, Tables: map[string]string{}}
+	if err := tables.Scan(nil, nil, func(key, value []byte) error {
+		opened.Tables[string(key)] = string(value)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(opened.Tables) < 2 {
+		t.Fatalf("the layer has %d keys, want the keys of a part too", len(opened.Tables))
+	}
+	if vs := harness.CheckOpened(r.commits, opened); len(vs) > 0 {
+		t.Errorf("CheckOpened reports violations in the layer of a correct Machine: %v", vs)
+	}
+	opened.Tables["k9"] = "x"
+	wantViolations(t, harness.CheckOpened(r.commits, opened), `"k9"`, "SE-1")
+}

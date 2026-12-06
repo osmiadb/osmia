@@ -298,10 +298,14 @@ func (s *Store) Commit(st *Step, b KVWriter) (bool, error) {
 	}
 	for _, p := range st.inputs {
 		if !live[p.Hash] {
+			// The outputs leave the disk at once, unless another path still
+			// needs a file of the same name: an input of the same rows,
+			// which an entry removed after the plan, stays pending with the
+			// version and the batch of that entry.
 			s.unreserve(st.outputs)
 			s.mu.Lock()
 			for _, o := range st.outputs {
-				s.pending = append(s.pending, pendingFile{name: o.Name()})
+				s.addPendingLocked(o.Name(), 0, 0)
 			}
 			s.mu.Unlock()
 			st.outputs = nil
@@ -357,7 +361,7 @@ func (s *Store) AfterCommit(st *Step, batch uint64) {
 			continue
 		}
 		delete(s.live, p.Name())
-		s.pending = append(s.pending, pendingFile{name: p.Name(), version: v.id, batch: batch})
+		s.addPendingLocked(p.Name(), v.id, batch)
 	}
 	s.mu.Unlock()
 	s.unreserve(st.outputs)

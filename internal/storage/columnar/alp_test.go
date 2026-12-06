@@ -2,6 +2,7 @@ package columnar
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"math/rand/v2"
 	"testing"
@@ -28,6 +29,12 @@ func floatCases() map[string][]uint64 {
 	for i := range random {
 		random[i] = r.Uint64()
 	}
+	// 45035.99627370496 is exactly 2^52 at the scale e=11, f=0, so with
+	// both signs the integers span 2^53.
+	var bound []uint64
+	for range 8 {
+		bound = append(bound, 0x40e5fd7fe1796495, 0xc0e5fd7fe1796495)
+	}
 	mixed := bitsOf(decimals[:50]...)
 	mixed = append(mixed, math.Float64bits(math.NaN()), 0x7ff8_0000_dead_beef, 0xfff0_0000_0000_0001, math.Float64bits(math.Inf(1)), math.Float64bits(math.Inf(-1)), math.Float64bits(math.Copysign(0, -1)), 1, 0x8000_0000_0000_0001, math.Float64bits(math.SmallestNonzeroFloat64))
 	return map[string][]uint64{
@@ -42,6 +49,7 @@ func floatCases() map[string][]uint64 {
 		"random bits":  random,
 		"mixed":        mixed,
 		"same value":   bitsOf(42.42, 42.42, 42.42, 42.42),
+		"at the bound": bound,
 	}
 }
 
@@ -68,6 +76,85 @@ func TestALPGivesBackEachBitPattern(t *testing.T) {
 				t.Errorf("a second encoding of the same values gives other bytes")
 			}
 		})
+	}
+}
+
+// TestALPKeepsEachIntegerWithinItsWidth searches each scale for the values
+// whose integers are at the bound of the encoding, ±2^52, and the values
+// next to them. An integer that the encoder gives is within the bound, and
+// the values of both signs come back from their encoding, whose packed
+// integers have at most alpWidthMax bits.
+func TestALPKeepsEachIntegerWithinItsWidth(t *testing.T) {
+	for e := range uint8(alpMaxExp + 1) {
+		for f := range e + 1 {
+			for _, d := range []int64{alpLimit, alpLimit - 1, -alpLimit, -alpLimit + 1} {
+				x := alpDecode(d, e, f)
+				for dx := int64(-4); dx <= 4; dx++ {
+					v := uint64(int64(x) + dx)
+					if got, ok := alpEncode(v, e, f); ok && (got >= alpLimit || got <= -alpLimit) {
+						t.Fatalf("at e=%d f=%d, the value %#x has the integer %d, outside the bound", e, f, v, got)
+					}
+					vs := []uint64{v, v ^ 1<<63, v, v ^ 1<<63, v, v ^ 1<<63, v, v ^ 1<<63}
+					enc := appendFloats(nil, vs)
+					if enc[0] == alpScaled && enc[11] > alpWidthMax {
+						t.Fatalf("the values %#x of both signs have integers of %d bits", v, enc[11])
+					}
+					got, err := readValues(kindFloat64, enc, len(vs))
+					if err != nil {
+						t.Fatalf("the values %#x of both signs do not come back: %v", v, err)
+					}
+					for i := range vs {
+						if binary.BigEndian.Uint64(got[i]) != vs[i] {
+							t.Fatalf("value %d comes back as %x, want %#x", i, got[i], vs[i])
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestALPGivesBackRandomLists encodes random lists of values of many shapes,
+// with repeats, and checks that each comes back, and that the strict
+// decoder of a column chunk takes the encoding.
+func TestALPGivesBackRandomLists(t *testing.T) {
+	r := rand.New(rand.NewPCG(9, 9))
+	gen := func() uint64 {
+		switch r.IntN(8) {
+		case 0:
+			return r.Uint64()
+		case 1:
+			return []uint64{0x7ff8000000000001, 0xfff0000000000001, 0x7ff0000000000000, 0xfff0000000000000, 0x8000000000000000, 0, 1, 0x800fffffffffffff}[r.IntN(8)]
+		case 2:
+			return math.Float64bits(float64(r.Int64N(1<<53)-(1<<52)) / math.Pow10(r.IntN(19)))
+		case 3:
+			return math.Float64bits(float64(r.Int64N(100000)) / 100)
+		case 4:
+			return math.Float64bits((r.Float64() - 0.5) * math.Pow10(r.IntN(40)-20))
+		case 5:
+			return math.Float64bits(float64(r.Int64N(1 << 53)))
+		default:
+			return math.Float64bits(float64(r.Int64N(2000000)-1000000) / math.Pow10(r.IntN(6)))
+		}
+	}
+	for i := range 3000 {
+		vs := make([]uint64, 1+r.IntN(300))
+		for j := range vs {
+			if j > 0 && r.IntN(3) == 0 {
+				vs[j] = vs[r.IntN(j)]
+				continue
+			}
+			vs[j] = gen()
+		}
+		got, err := readValues(kindFloat64, appendFloats(nil, vs), len(vs))
+		if err != nil {
+			t.Fatalf("list %d: the decoder refuses the encoding: %v", i, err)
+		}
+		for j := range vs {
+			if binary.BigEndian.Uint64(got[j]) != vs[j] {
+				t.Fatalf("list %d: value %d %#x comes back as %x", i, j, vs[j], got[j])
+			}
+		}
 	}
 }
 

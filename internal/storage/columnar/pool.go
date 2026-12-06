@@ -21,21 +21,22 @@ type PoolOptions struct {
 }
 
 // Pool holds what the Columnar Stores of the shards of a node share: the
-// memory of their MemParts, which makes the appends wait at its limit, and
-// a bounded cache of the chunks apart from the cache of blocks of the KV
+// memory of their MemParts, which makes the new appends wait at its limit,
+// and a bounded cache of the chunks apart from the cache of blocks of the KV
 // Store, so that a scan of the parts does not push the hot blocks of the
-// tables out of memory. Its methods are safe for concurrent use.
+// tables out of memory. The limit is no point of a flush: a shard flushes
+// only at the points of its own entries. Its methods are safe for
+// concurrent use.
 type Pool struct {
 	clock    clock.Clock
 	memLimit int64
 	cache    *cache
+	codecs   *codecs
 
 	mu   sync.Mutex
 	used int64
 	// room is closed and made again each time used goes down.
 	room chan struct{}
-	// pressure is called when an append starts to wait for room.
-	pressure func()
 	// stalled is the time in nanoseconds for which the appends waited.
 	stalled atomic.Int64
 }
@@ -50,17 +51,9 @@ func NewPool(o PoolOptions) *Pool {
 		clock:    o.Clock,
 		memLimit: testport.Threshold(memoryMax, smallMemoryMax),
 		cache:    newCache(size),
+		codecs:   newCodecs(),
 		room:     make(chan struct{}),
 	}
-}
-
-// OnPressure sets the function that the Pool calls, with no lock held, when
-// an append starts to wait for the memory of the MemParts. The owner makes
-// room then: a checkpoint flushes the MemParts of every shard.
-func (p *Pool) OnPressure(f func()) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.pressure = f
 }
 
 // add changes the memory of the MemParts by delta.
@@ -78,9 +71,10 @@ func (p *Pool) add(delta int64) {
 }
 
 // WaitRoom waits while the MemParts of the node hold their memory limit or
-// more, until a flush makes room or ctx ends. The flushes of each shard come
-// at points of its entries alone, so the wait changes no flush. The time of
-// the wait counts in Stats. It returns the error of ctx when ctx ended.
+// more, until a flush of a shard, at an entry or at a checkpoint, makes room,
+// or ctx ends. It asks for no flush. The owner calls it before it admits a new
+// append, and never before the apply of a committed entry. The time of the
+// wait counts in Stats. It returns the error of ctx when ctx ended.
 func (p *Pool) WaitRoom(ctx context.Context) error {
 	start := time.Time{}
 	defer func() {
@@ -94,13 +88,10 @@ func (p *Pool) WaitRoom(ctx context.Context) error {
 			p.mu.Unlock()
 			return nil
 		}
-		room, pressure := p.room, p.pressure
+		room := p.room
 		p.mu.Unlock()
 		if start.IsZero() {
 			start = p.clock.Now()
-			if pressure != nil {
-				pressure()
-			}
 		}
 		select {
 		case <-room:

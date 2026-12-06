@@ -132,8 +132,10 @@ func CheckViews(commits []Commit, views []TableState) []Violation {
 
 // checkTables returns the violations of invariant when the keys and the
 // values of got, which what names, are not those that the committed entries
-// up to the LSN of got write. The messages name the keys, and not the
-// values.
+// up to the LSN of got write. It leaves out the keys of the kinds
+// columnar_part and columnar_tombstone, which the State Machine writes for
+// the files of the Columnar Store and the model does not build. The
+// messages name the keys, and not the values.
 func checkTables(invariant, what string, commits []Commit, got TableState) []Violation {
 	var vs []Violation
 	add := func(format string, args ...any) {
@@ -150,7 +152,7 @@ func checkTables(invariant, what string, commits []Commit, got TableState) []Vio
 	}
 	keys := slices.Sorted(maps.Keys(want))
 	for k := range got.Tables {
-		if _, ok := want[k]; !ok {
+		if _, ok := want[k]; !ok && !columnarKey([]byte(k)) {
 			keys = append(keys, k)
 		}
 	}

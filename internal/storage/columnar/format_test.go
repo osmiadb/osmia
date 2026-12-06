@@ -3,8 +3,11 @@ package columnar
 import (
 	"bytes"
 	"encoding/binary"
+	"hash/crc32"
 	"math"
+	"runtime"
 	"testing"
+	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -217,5 +220,105 @@ func TestCanonicalRowChecksTheRowAgainstItsColumns(t *testing.T) {
 	null.Columns[1].Nullable = false
 	if _, err := CheckAppend(0, 1, null); err == nil {
 		t.Errorf("CheckAppend takes a row with no value in a column that does not allow NULL")
+	}
+}
+
+// craftedParts returns part files whose footer, directory, and header pass
+// their CRC-32C, and whose directory names more row groups, or more columns
+// in a row group, than its bytes can hold.
+func craftedParts() map[string][]byte {
+	part := func(h *header, dir []byte, rows uint64) []byte {
+		b := appendHeader(nil, h)
+		dirOff := uint64(len(b))
+		b = append(b, dir...)
+		return appendFooter(b, footer{dirOff: dirOff, dirLen: uint32(len(dir)), dirCRC: crc32.Checksum(dir, crcTable), rows: rows})
+	}
+	one := &header{table: 1, day: 20000, timeIndex: 1, cols: []Column{{ID: 1, Kind: kindTimestamp}}}
+	wide := &header{table: 1, day: 20000, timeIndex: 1, hasTenant: true}
+	for i := range columnsMax {
+		wide.cols = append(wide.cols, Column{ID: uint32(i + 1), Kind: kindTimestamp, Indexed: i > 0})
+	}
+	return map[string][]byte{
+		"many row groups": part(one, binary.LittleEndian.AppendUint32(nil, 1<<16), 1<<16),
+		"many columns":    part(wide, append(binary.LittleEndian.AppendUint32(nil, 1), make([]byte, 64)...), 1),
+	}
+}
+
+// TestTheMetadataOfAPartTakesMemoryWithinItsBytes reads the metadata of
+// crafted parts whose directory names more than its bytes hold, and checks
+// that the reader refuses them, and allocates within a bound of the bytes of
+// the input.
+func TestTheMetadataOfAPartTakesMemoryWithinItsBytes(t *testing.T) {
+	for name, b := range craftedParts() {
+		t.Run(name, func(t *testing.T) {
+			if _, err := readMeta(&memFile{b: b}, int64(len(b))); err == nil {
+				t.Fatalf("readMeta takes the crafted part")
+			}
+			fuzzcheck.Alloc(t, len(b), func() { _, _ = readMeta(&memFile{b: b}, int64(len(b))) })
+		})
+	}
+}
+
+// TestTheCacheCountsTheMemoryOfTheMetadataOfAPart reads the metadata of a
+// part of 200 STRING columns, and checks that the cache counts for it at
+// least the memory that the read allocated and keeps: all of it but the
+// buffer of the header and of the footer, which the read drops. The
+// constants of the count cover the sizes of their types.
+func TestTheCacheCountsTheMemoryOfTheMetadataOfAPart(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		size, want uintptr
+	}{
+		{"a column of a header", unsafe.Sizeof(Column{}), headerColumnBytes},
+		{"a row group", unsafe.Sizeof(rowGroup{}), rowGroupMetaBytes},
+		{"a column of a row group", unsafe.Sizeof(colMeta{}), colMetaBytes},
+		{"the fixed fields", unsafe.Sizeof(partMeta{}) + unsafe.Sizeof(header{}), metaFixedBytes},
+	} {
+		if c.size > c.want {
+			t.Errorf("%s takes %d bytes, more than the %d that the cache counts", c.name, c.size, c.want)
+		}
+	}
+	e := newEnv(t, vfs.NewMem())
+	defer e.close()
+	cols := []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: kindTimestamp}}
+	for c := range 200 {
+		cols = append(cols, logentry.ColumnarColumnSpec{ColumnID: uint32(c + 2), Kind: kindString})
+	}
+	a := logentry.ColumnarAppend{TableID: 3, PartitionDay: 20000, TimeIndexColumnID: 1, Columns: cols, FirstSeq: 1}
+	value := bytes.Repeat([]byte("v"), 70)
+	for i := range 3000 {
+		at := micros(20000, int64(i))
+		row := appendField(nil, 1, timePayload(at))
+		for c := range 200 {
+			row = appendField(row, uint32(c+2), value)
+		}
+		a.Timestamps = append(a.Timestamps, at)
+		a.Rows = append(a.Rows, row)
+	}
+	e.mustApply(a)
+	e.checkpoint()
+	p := e.s.head.parts[dayKey{3, 20000}][0]
+	b, err := vfs.ReadFile(e.fs, "cols/"+p.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &memFile{b: b}
+	allocated, counted := uint64(math.MaxUint64), int64(0)
+	for range 3 {
+		e.pool.cache.dropFile(p.Name())
+		cached := e.pool.cache.bytes()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := e.s.metaOf(&p, f)
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allocated = min(allocated, after.TotalAlloc-before.TotalAlloc)
+		counted = e.pool.cache.bytes() - cached
+	}
+	dropped := uint64(headerSize(len(cols)) + footerSize)
+	if uint64(counted)+dropped < allocated {
+		t.Errorf("the cache counts %d bytes for the metadata, and the read allocated %d bytes, of which it dropped at most %d", counted, allocated, dropped)
 	}
 }

@@ -115,11 +115,11 @@
 // The decoders check the number of the rows of a row group, the raw bytes
 // of a chunk, and the lengths in a directory against the format and the
 // file before they allocate. The Pool bounds the memory of the MemParts of
-// the node: WaitRoom makes the appends wait at its limit, and asks the owner
-// of the node for a checkpoint, which flushes them. The flushes stay at the
-// points of the entries. Stalled tells the owner of the node to make the
-// appends of a shard wait while a day has the unmerged parts of a stall,
-// until a merge. The cache of the Pool keeps the decompressed chunks and the
-// metadata of the parts within its own bound, apart from the cache of the
-// blocks of the KV Store.
+// the node: WaitRoom makes the new appends wait at its limit, and asks for
+// no flush, so the flushes stay at the points of the entries. Stalled tells
+// the owner of the node to make the new appends of a shard wait while a day
+// has the unmerged parts of a stall, until a merge. Neither wait is for the
+// apply of a committed entry, which always runs. The cache of the Pool keeps
+// the decompressed chunks and the metadata of the parts within its own bound,
+// apart from the cache of the blocks of the KV Store.
 package columnar

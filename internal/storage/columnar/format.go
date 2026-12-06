@@ -202,9 +202,8 @@ type colMeta struct {
 	maxShort bool
 	min, max []byte
 	// filter is the encoding of the Binary Fuse Filter of an indexed
-	// column, and decoded its decoding.
-	filter  []byte
-	decoded binaryfuse.Filter
+	// column, which readDirectory checks and a read decodes when it uses it.
+	filter []byte
 }
 
 // appendRef appends the encoding of r to b.
@@ -264,6 +263,27 @@ func appendDirectory(b []byte, h *header, rgs []rowGroup) []byte {
 		}
 	}
 	return b
+}
+
+// minRowGroupBytes returns the fewest bytes of the metadata of a row group
+// in the directory of a file with the header h: its rows, its ranges of
+// times and LSNs, its tenant IDs, the refs of its tenant, sequence, and LSN
+// chunks, and for each column the number of its values, one ref (a row
+// group has a value or a NULL), the flags of its zone map, and the length
+// of the filter of an indexed column. readDirectory checks the number of
+// the row groups against it before it allocates them.
+func minRowGroupBytes(h *header) uint64 {
+	n := uint64(4 + 16 + 16 + 16 + 16)
+	if h.hasTenant {
+		n += 1 + 1 + 16
+	}
+	for _, c := range h.cols {
+		n += 4 + 16 + 1
+		if c.Indexed {
+			n++
+		}
+	}
+	return n
 }
 
 // dirReader reads the fields of a directory.
@@ -346,8 +366,11 @@ func readDirectory(b []byte, h *header, start, end, rows uint64) ([]rowGroup, er
 			at += uint64(ref.size)
 		}
 	}
+	if r.err == nil && uint64(n)*minRowGroupBytes(h) > uint64(len(r.b)) {
+		return nil, fmt.Errorf("the directory has %d bytes after the number of its %d row groups, fewer than the %d bytes that each takes at least", len(r.b), n, minRowGroupBytes(h))
+	}
 	var total uint64
-	rgs := make([]rowGroup, 0, min(n, 1<<16))
+	rgs := make([]rowGroup, 0, n)
 	for range n {
 		if r.err != nil {
 			return nil, r.err
@@ -409,11 +432,9 @@ func readDirectory(b []byte, h *header, start, end, rows uint64) ([]rowGroup, er
 			if h.cols[j].Indexed {
 				c.filter = r.bytes(chunkRawMax)
 				if r.err == nil {
-					f, err := binaryfuse.Decode(c.filter)
-					if err != nil {
+					if _, err := binaryfuse.Decode(c.filter); err != nil {
 						r.fail("the filter of a column is not valid: %v", err)
 					}
-					c.decoded = f
 				}
 			}
 		}
@@ -481,21 +502,21 @@ func readFooter(b []byte, size int64) (footer, error) {
 
 // appendChunk appends the chunk of raw to b: its zstd frame and the CRC-32C
 // of the frame. It returns the ref of the chunk, at the offset off of b[0].
-func appendChunk(b []byte, off uint64, raw []byte) ([]byte, chunkRef) {
+func appendChunk(c *codecs, b []byte, off uint64, raw []byte) ([]byte, chunkRef) {
 	start := len(b)
-	b = compress(b, raw)
+	b = c.compress(b, raw)
 	b = binary.LittleEndian.AppendUint32(b, crc32.Checksum(b[start:], crcTable))
 	return b, chunkRef{off: off + uint64(start), size: uint32(len(b) - start), raw: uint32(len(raw))}
 }
 
 // openChunk checks the CRC-32C of the chunk b, the bytes of ref, and returns
 // its raw bytes.
-func openChunk(b []byte, ref chunkRef) ([]byte, error) {
+func openChunk(c *codecs, b []byte, ref chunkRef) ([]byte, error) {
 	frame := b[:len(b)-4]
 	if got, want := binary.LittleEndian.Uint32(b[len(b)-4:]), crc32.Checksum(frame, crcTable); got != want {
 		return nil, fmt.Errorf("the chunk at the offset %d has the CRC-32C %#x, and its bytes have %#x", ref.off, got, want)
 	}
-	return decompress(frame, int(ref.raw))
+	return c.decompress(frame, int(ref.raw))
 }
 
 // rowGroupData is the decoded content of a row group: the tenant ID, the
@@ -515,7 +536,7 @@ type rowGroupData struct {
 // encodeRowGroup appends the chunks of the rows rows, sorted, to b, at the
 // offset off of b[0], and returns their metadata. cols are the columns of
 // the file.
-func encodeRowGroup(b []byte, off uint64, h *header, rows []Row) ([]byte, rowGroup, error) {
+func encodeRowGroup(cs *codecs, b []byte, off uint64, h *header, rows []Row) ([]byte, rowGroup, error) {
 	g := rowGroup{rows: len(rows), timeMin: math.MaxInt64, timeMax: math.MinInt64, lsnMin: math.MaxUint64}
 	seqs := make([]uint64, len(rows))
 	lsns := make([]uint64, len(rows))
@@ -538,10 +559,10 @@ func encodeRowGroup(b []byte, off uint64, h *header, rows []Row) ([]byte, rowGro
 	var ref chunkRef
 	if h.hasTenant {
 		g.tenantMin, g.tenantMax = tenants[0], tenants[len(tenants)-1]
-		b, g.tenants = appendChunk(b, off, appendStrings(nil, tenants, true))
+		b, g.tenants = appendChunk(cs, b, off, appendStrings(nil, tenants, true))
 	}
-	b, g.seqs = appendChunk(b, off, appendInts(nil, seqs))
-	b, g.lsns = appendChunk(b, off, appendInts(nil, lsns))
+	b, g.seqs = appendChunk(cs, b, off, appendInts(nil, seqs))
+	b, g.lsns = appendChunk(cs, b, off, appendInts(nil, lsns))
 	g.cols = make([]colMeta, len(h.cols))
 	for j, col := range h.cols {
 		c := &g.cols[j]
@@ -555,11 +576,11 @@ func encodeRowGroup(b []byte, off uint64, h *header, rows []Row) ([]byte, rowGro
 		}
 		c.nonNull = len(values)
 		if c.nonNull > 0 {
-			b, ref = appendChunk(b, off, appendValues(nil, col.Kind, values))
+			b, ref = appendChunk(cs, b, off, appendValues(nil, col.Kind, values))
 			c.values = ref
 		}
 		if c.nonNull < len(rows) {
-			b, ref = appendChunk(b, off, appendBits(nil, present))
+			b, ref = appendChunk(cs, b, off, appendBits(nil, present))
 			c.validity = ref
 		}
 		c.zone, c.maxShort, c.min, c.max = zoneOf(col.Kind, values)

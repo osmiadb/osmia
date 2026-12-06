@@ -2,6 +2,7 @@ package columnar
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"hash"
 	"hash/crc32"
@@ -87,7 +88,7 @@ func (w *partWriter) endRowGroup() error {
 	if len(w.rows) == 0 {
 		return nil
 	}
-	b, g, err := encodeRowGroup(nil, w.off, &w.h, w.rows)
+	b, g, err := encodeRowGroup(w.s.pool.codecs, nil, w.off, &w.h, w.rows)
 	if err != nil {
 		return err
 	}
@@ -152,7 +153,7 @@ func (s *Store) install(w *partWriter, sync bool) error {
 		return err
 	}
 	s.reserved[name]++
-	if s.live[name] || s.isPending(name) {
+	if _, pending := s.pending[name]; s.live[name] || pending {
 		_ = w.f.Close()
 		if err := s.fs.Remove(w.tmp); err != nil {
 			return s.failLocked(diskerr.WriteFailed(fmt.Errorf("remove a part in %s that another file holds: %w", s.dir, err)))
@@ -177,16 +178,6 @@ func (s *Store) install(w *partWriter, sync bool) error {
 	return nil
 }
 
-// isPending reports whether name is a pending file. The caller holds mu.
-func (s *Store) isPending(name string) bool {
-	for _, p := range s.pending {
-		if p.name == name {
-			return true
-		}
-	}
-	return false
-}
-
 // unreserve ends the reservations of the names of parts that install made.
 func (s *Store) unreserve(parts []PartInfo) {
 	s.mu.Lock()
@@ -204,6 +195,31 @@ func (s *Store) unreserve(parts []PartInfo) {
 type partMeta struct {
 	h   *header
 	rgs []rowGroup
+	// bytes is the memory that the metadata holds: the bytes of the
+	// directory, which its tenant IDs, zone maps, and filters point into,
+	// and its decoded fields.
+	bytes int64
+}
+
+// The memory of the decoded fields of the metadata of a part, for the
+// count of the cache: of the header and the other fixed fields, of each
+// column of the header, of each row group, and of each column of a row
+// group. Each is at least the size of its type in memory.
+const (
+	metaFixedBytes    = 256
+	headerColumnBytes = 8
+	rowGroupMetaBytes = 160
+	colMetaBytes      = 128
+)
+
+// metaBytes returns the memory of the metadata of a part with the header h,
+// the row groups rgs, and a directory of dirLen bytes.
+func metaBytes(h *header, rgs []rowGroup, dirLen int) int64 {
+	n := int64(metaFixedBytes+dirLen) + int64(cap(h.cols))*headerColumnBytes + int64(cap(rgs))*rowGroupMetaBytes
+	for i := range rgs {
+		n += int64(cap(rgs[i].cols)) * colMetaBytes
+	}
+	return n
 }
 
 // metaOf returns the header and the directory of the part p, from the cache
@@ -217,7 +233,7 @@ func (s *Store) metaOf(p *PartInfo, f vfs.File) (*partMeta, error) {
 	if err != nil {
 		return nil, s.corrupted(p, err)
 	}
-	s.pool.cache.put(key, m, p.Size/16+1024)
+	s.pool.cache.put(key, m, m.bytes)
 	return m, nil
 }
 
@@ -241,9 +257,18 @@ func readMeta(f vfs.File, size int64) (*partMeta, error) {
 	if got := crc32.Checksum(dir, crcTable); got != ft.dirCRC {
 		return nil, fmt.Errorf("the directory has the CRC-32C %#x, and the footer gives %#x", got, ft.dirCRC)
 	}
-	head := make([]byte, min(int64(ft.dirOff), int64(headerSize(columnsMax))))
+	head := make([]byte, headerFixed)
+	if uint64(len(head)) > ft.dirOff {
+		return nil, fmt.Errorf("the directory starts at the offset %d, before the end of a header", ft.dirOff)
+	}
 	if _, err := f.ReadAt(head, 0); err != nil {
 		return nil, fmt.Errorf("read the header: %w", err)
+	}
+	if n := binary.LittleEndian.Uint32(head[24:]); n > 0 && n <= columnsMax && uint64(headerSize(int(n))) <= ft.dirOff {
+		head = make([]byte, headerSize(int(n)))
+		if _, err := f.ReadAt(head, 0); err != nil {
+			return nil, fmt.Errorf("read the header: %w", err)
+		}
 	}
 	h, hsize, err := readHeader(head)
 	if err != nil {
@@ -253,7 +278,7 @@ func readMeta(f vfs.File, size int64) (*partMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &partMeta{h: h, rgs: rgs}, nil
+	return &partMeta{h: h, rgs: rgs, bytes: metaBytes(h, rgs, len(dir))}, nil
 }
 
 // readChunk returns the raw bytes of the chunk ref of the part p, from the
@@ -267,7 +292,7 @@ func (s *Store) readChunk(p *PartInfo, f vfs.File, ref chunkRef) ([]byte, error)
 	if _, err := f.ReadAt(b, int64(ref.off)); err != nil {
 		return nil, s.corrupted(p, fmt.Errorf("read the chunk at the offset %d: %w", ref.off, err))
 	}
-	raw, err := openChunk(b, ref)
+	raw, err := openChunk(s.pool.codecs, b, ref)
 	if err != nil {
 		return nil, s.corrupted(p, err)
 	}
@@ -325,11 +350,12 @@ func DecodePartFile(b []byte) (rows int, err error) {
 	if err != nil {
 		return 0, err
 	}
+	c := newCodecs()
 	read := func(ref chunkRef) ([]byte, error) {
 		if ref.off+uint64(ref.size) > uint64(len(b)) {
 			return nil, fmt.Errorf("a chunk is outside the file")
 		}
-		return openChunk(b[ref.off:ref.off+uint64(ref.size)], ref)
+		return openChunk(c, b[ref.off:ref.off+uint64(ref.size)], ref)
 	}
 	all := func(int) bool { return true }
 	out := appendHeader(nil, m.h)
@@ -346,7 +372,7 @@ func DecodePartFile(b []byte) (rows int, err error) {
 			}
 		}
 		var g rowGroup
-		out, g, err = encodeRowGroup(out, 0, m.h, rs)
+		out, g, err = encodeRowGroup(c, out, 0, m.h, rs)
 		if err != nil {
 			return 0, err
 		}

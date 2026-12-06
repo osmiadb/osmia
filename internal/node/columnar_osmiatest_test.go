@@ -1,0 +1,188 @@
+//go:build osmiatest
+
+package node
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// rowEntry returns an entry that appends one row of a STRING of size bytes
+// at the second sec of a day to the Append-Only table 7, with the sequence
+// number seq.
+func rowEntry(t *testing.T, seq uint64, sec int64, size int) []byte {
+	t.Helper()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(sec) * time.Second).UnixMicro()
+	field := func(b []byte, id uint64, payload []byte) []byte {
+		b = binary.AppendUvarint(binary.AppendUvarint(b, id), uint64(len(payload))+1)
+		return append(b, payload...)
+	}
+	a := logentry.ColumnarAppend{
+		TableID: 7, PartitionDay: logentry.PartitionDayOf(at), TimeIndexColumnID: 1, FirstSeq: seq,
+		Columns: []logentry.ColumnarColumnSpec{
+			{ColumnID: 1, Kind: uint8(internalv1.TypeKind_TYPE_KIND_TIMESTAMP)},
+			{ColumnID: 2, Kind: uint8(internalv1.TypeKind_TYPE_KIND_STRING)},
+		},
+		Timestamps: []int64{at},
+		Rows:       [][]byte{field(field(nil, 1, binary.AppendVarint(nil, at)), 2, []byte(strings.Repeat("x", size)))},
+	}
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(sec, 0), Mutations: []logentry.Mutation{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// closeStopped closes the parts of a node whose run loops the test stopped,
+// as Close does after it stopped them.
+func closeStopped(t *testing.T, n *Node) {
+	t.Helper()
+	for _, sh := range n.shards {
+		if err := sh.log.Close(); err != nil {
+			t.Errorf("close shard %q journal: %v", sh.id, err)
+		}
+	}
+	if err := n.commitLog.Close(); err != nil {
+		t.Errorf("close the CommitLog: %v", err)
+	}
+	for _, sh := range n.shards {
+		if err := sh.machine.Close(); err != nil {
+			t.Errorf("close shard %q state machine: %v", sh.id, err)
+		}
+	}
+	if err := n.pool.Close(); err != nil {
+		t.Errorf("close the KV pool: %v", err)
+	}
+}
+
+// TestARestartAppliesTheEntriesOfADayWithTheUnmergedPartsOfAStall commits
+// entries whose rows flush the unmerged parts of a stall into one day, and
+// one more whose rows stay in the MemParts, applies them as Close does,
+// makes the Table / State layer durable, and crashes. The node on the disk
+// of the crash applies the last entry to the Columnar Store alone, which
+// plans no merge, so the stall must not hold the apply of a committed entry.
+// Then the merges end the stall.
+func TestARestartAppliesTheEntriesOfADayWithTheUnmergedPartsOfAStall(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	synctest.Test(t, func(t *testing.T) {
+		h, _, codes := testHalter()
+		rec := vfs.NewRecording(vfs.NewMem())
+		n, err := Open(Options{FS: rec, Dir: "data", Clock: clock.Real{}, Stop: h.Stop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The Journal passes no entry, and no step runs, as after the
+		// start of Close.
+		n.stopRun()
+		for range n.shards {
+			if err := <-n.ran; !errors.Is(err, context.Canceled) {
+				t.Fatalf("the journal stopped with %v", err)
+			}
+		}
+		<-n.timed
+		<-n.colDone
+		const parts = 12
+		for i := range parts + 1 {
+			size := 5000
+			if i == parts {
+				size = 10
+			}
+			lsn, err := n.global.log.Append(t.Context(), rowEntry(t, uint64(i+1), int64(i), size))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := n.global.log.WaitCommitted(t.Context(), lsn); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := n.applyCommitted(); err != nil {
+			t.Fatalf("apply the committed entries: %v", err)
+		}
+		if stalled, _ := n.global.machine.Columnar().Stalled(); !stalled {
+			t.Fatalf("the day has %d unmerged parts, and the appends do not stall", n.global.machine.Columnar().Stats().MaxUnmerged)
+		}
+		tables, _ := n.global.machine.Layers()
+		if err := tables.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeStopped(t, n)
+
+		n, err = Open(Options{FS: disk, Dir: "data", Clock: clock.Real{}, Stop: h.Stop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-clock.NewTimer(clock.Real{}, time.Hour).C()
+		m := n.global.machine
+		if applied, err := m.Views().Applied(); err != nil || applied != parts+1 {
+			t.Errorf("an hour after the start, the shard applied up to LSN %d, %v, want %d (the columnar store from LSN %d, the table / state layer at LSN %d)", applied, err, parts+1, m.AppliedLSN(), m.StateLSN())
+		}
+		if stalled, _ := m.Columnar().Stalled(); stalled {
+			t.Errorf("an hour after the start, the appends still stall, with %d unmerged parts", m.Columnar().Stats().MaxUnmerged)
+		}
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Errorf("close the node: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("the node stopped the process with the codes %v", *codes)
+		}
+	})
+}
+
+// TestTheMemoryLimitMakesNewAppendsWaitAndFlushesNothing applies appends
+// while the MemParts of the node hold the memory limit of the columnar
+// Pool. The committed entries apply, and no flush comes from the limit: the
+// limit is no point of a flush. A new append that the Query Processor
+// commits waits before its commit until the memory is below the limit.
+func TestTheMemoryLimitMakesNewAppendsWaitAndFlushesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, _ := columnarNode(t, clock.Real{}, nil)
+		createAppendOnlyTable(t, n, 0)
+		day := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+		n.colPool.SetMemoryLimit(1)
+		appendEvents(t, n, day)
+		appendEvents(t, n, day.Add(time.Second))
+		synctest.Wait()
+		if st := n.global.machine.Columnar().Stats(); st.Parts != 0 {
+			t.Fatalf("the appends at the memory limit flushed %d parts", st.Parts)
+		}
+
+		sa := shardAdjudicator{Adjudicator: n.global.adj, n: n, sh: n.global}
+		before := n.global.log.CommittedLSN()
+		done := make(chan error, 1)
+		req := appendRequest(t, n, day.Add(2*time.Second))
+		go func() {
+			ans, err := sa.Commit(t.Context(), req)
+			if err == nil {
+				sa.Release(ans.LSN)
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		if got := n.global.log.CommittedLSN(); got != before {
+			t.Fatalf("a new append committed at LSN %d while the memory is at the limit", got)
+		}
+		n.colPool.SetMemoryLimit(1 << 40)
+		if err := <-done; err != nil {
+			t.Fatalf("the commit after the memory went below the limit: %v", err)
+		}
+		if got := n.global.log.CommittedLSN(); got == before {
+			t.Errorf("the new append did not commit after the memory went below the limit")
+		}
+	})
+}

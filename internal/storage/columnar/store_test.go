@@ -527,33 +527,36 @@ func TestAppendsStallAtTheUnmergedPartsOfADay(t *testing.T) {
 	}
 }
 
-// TestThePoolMakesAppendsWaitAtItsMemory fills the memory of the MemParts,
-// and checks that WaitRoom waits, asks for room once, and ends when a flush
-// frees memory.
+// TestThePoolMakesAppendsWaitAtItsMemory fills the memory of the MemParts
+// of a Store to the limit of its Pool, and checks that WaitRoom waits, with
+// no flush, until an entry of the Store reaches the bytes of its own flush,
+// which frees the memory.
 func TestThePoolMakesAppendsWaitAtItsMemory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := NewPool(PoolOptions{Clock: clock.Real{}})
-		p.memLimit = 100
-		asked := 0
-		p.OnPressure(func() { asked++ })
-		p.add(100)
+		e := newSmallEnv(t)
+		defer e.close()
+		e.mustApply(appendOf(2, "", 1, testRow{time: micros(20000, 1)}))
+		e.pool.memLimit = e.pool.Stats().MemoryBytes
 		done := make(chan error)
-		go func() { done <- p.WaitRoom(t.Context()) }()
+		go func() { done <- e.pool.WaitRoom(t.Context()) }()
 		synctest.Wait()
 		select {
 		case err := <-done:
 			t.Fatalf("WaitRoom returned %v at the limit", err)
 		default:
 		}
-		if asked != 1 {
-			t.Errorf("the Pool asked for room %d times, want 1", asked)
+		if n := e.s.Stats().Parts; n != 0 {
+			t.Fatalf("the wait at the limit flushed %d parts", n)
 		}
 		<-clock.NewTimer(clock.Real{}, time.Second).C()
-		p.add(-1)
+		e.mustApply(appendOf(2, "", 2, testRow{time: micros(20000, 2), s: string(make([]byte, 3000))}))
 		if err := <-done; err != nil {
 			t.Fatalf("WaitRoom: %v", err)
 		}
-		if got := p.Stats().WriteStall; got != time.Second {
+		if n := e.s.Stats().Parts; n != 1 {
+			t.Errorf("the entry at the bytes of a flush wrote %d parts, want 1", n)
+		}
+		if got := e.pool.Stats().WriteStall; got != time.Second {
 			t.Errorf("the stall is %v, want 1s", got)
 		}
 	})
@@ -683,5 +686,100 @@ func TestASnapshotAroundTheWriteOfAnEntryReadsOneState(t *testing.T) {
 	}
 	if e.s.Stats().Parts != 0 || len(md.rows[1]) != 0 {
 		t.Fatalf("the entries leave rows, so the last check showed nothing")
+	}
+}
+
+// TestAStepThatFailsToCommitKeepsAFileThatAnEntryRemoved plans a rewrite of
+// a part that holds no row of the tombstone of its plan, so its output has
+// the rows, the bytes, and the name of its input. An entry then drops the
+// input, with a snapshot of the state before it open, so the commit of the
+// step finds its input gone and drops its output. The file stays on the
+// disk while the durable state names it and the snapshot reads it, and a
+// start on the durable state finds it. It leaves when neither holds it.
+func TestAStepThatFailsToCommitKeepsAFileThatAnEntryRemoved(t *testing.T) {
+	e := newSmallEnv(t)
+	day := int32(20000)
+	e.mustApply(
+		appendOf(1, "a", 1, testRow{time: micros(day, 1), s: "x"}, testRow{time: micros(day, 2), s: "y"}),
+		appendOf(1, "c", 1, testRow{time: micros(day, 3), s: "x"}, testRow{time: micros(day, 4), s: "y"}),
+	)
+	e.checkpoint()
+	name := e.liveNames()[0]
+	e.mustApply(logentry.ColumnarDelete{TableID: 1, HasTenant: true, Tenant: "b"})
+	e.checkpoint()
+	st, err := e.s.Plan(e.lsn)
+	if err != nil || st == nil {
+		t.Fatalf("Plan = %v, %v, want a rewrite", st, err)
+	}
+	if err := st.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.outputs) != 1 || st.outputs[0].Name() != name {
+		t.Fatalf("the rewrite writes %v, want one part with the name %s of its input", st.outputs, name)
+	}
+	old := e.snapshot()
+	e.mustApply(logentry.ColumnarDelete{TableID: 1})
+	if ok, err := e.s.Commit(st, e.kv); err != nil || ok {
+		t.Fatalf("Commit = %t, %v, want a commit that drops its outputs", ok, err)
+	}
+	st.Release()
+	onDisk := func() bool { return slices.Contains(e.files(), name) }
+	if !onDisk() {
+		t.Fatalf("the file left the disk while the durable state names it and a snapshot reads it")
+	}
+	if got := scanAll(t, old, 1, ScanOptions{}); len(got) != 4 {
+		t.Errorf("the snapshot before the deletion reads %d rows, want 4", len(got))
+	}
+	old.Close()
+	if !onDisk() {
+		t.Fatalf("the file left the disk while the durable state names it")
+	}
+	e.reopenSmall()
+	if !onDisk() {
+		t.Fatalf("a start on the durable state removed the part that it names")
+	}
+	e.mustApply(logentry.ColumnarDelete{TableID: 1})
+	e.flushKV()
+	if onDisk() {
+		t.Errorf("the file stays on the disk after no state and no snapshot holds it")
+	}
+	e.close()
+}
+
+// TestTwoExpiriesOfATableInOneEntryHideTheRowsOfBoth applies one entry with
+// two expiries of one table, of two days and of one day twice, each with a
+// part that keeps a later row. The tombstone of the entry hides the rows
+// that each expiry deletes, until a rewrite drops them.
+func TestTwoExpiriesOfATableInOneEntryHideTheRowsOfBoth(t *testing.T) {
+	e := newSmallEnv(t)
+	defer e.close()
+	md := newModel()
+	apply := func(muts ...logentry.Mutation) {
+		e.mustApply(muts...)
+		md.apply(t, e.lsn, muts...)
+	}
+	a, b := int32(20000), int32(20001)
+	apply(appendOf(1, "a", 1, testRow{time: micros(a, 10)}, testRow{time: micros(a, 20)}, testRow{time: micros(a, 50000)}))
+	apply(appendOf(1, "a", 4, testRow{time: micros(b, 10)}, testRow{time: micros(b, 50000)}))
+	e.checkpoint()
+	expire := func(day int32, sec int64) logentry.ExpireColumnarParts {
+		return logentry.ExpireColumnarParts{TableID: 1, Partitions: []logentry.ExpiredPartition{{PartitionDay: day, MaxTimestamp: micros(day, sec)}}}
+	}
+	apply(expire(a, 15), expire(b, 100), expire(a, 30))
+	check := func(when string) {
+		sn := e.snapshot()
+		defer sn.Close()
+		if diff := sameRows(scanAll(t, sn, 1, ScanOptions{}), md.sorted(1)); diff != "" {
+			t.Errorf("%s, the table has %s", when, diff)
+		}
+	}
+	check("after the expiries")
+	e.checkpoint()
+	e.reopenSmall()
+	check("after a start")
+	e.steps()
+	check("after the rewrites")
+	if len(md.rows[1]) != 2 || len(e.s.head.tombs[1]) != 0 {
+		t.Errorf("after the rewrites, the table has %d rows and %d tombstones, want 2 and 0", len(md.rows[1]), len(e.s.head.tombs[1]))
 	}
 }

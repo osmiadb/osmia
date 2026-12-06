@@ -127,6 +127,21 @@ func mustEncode(b []byte, err error) []byte {
 func appendEvents(t *testing.T, n *Node, times ...time.Time) {
 	t.Helper()
 	sh := n.global
+	ans, err := sh.adj.Commit(t.Context(), appendRequest(t, n, times...))
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit the append = %+v, %v", ans, err)
+	}
+	sh.adj.Release(ans.LSN)
+	if err := waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// appendRequest returns the request of an append of one row for each time
+// of times to the table of createAppendOnlyTable on Shard 0.
+func appendRequest(t *testing.T, n *Node, times ...time.Time) commitrequest.Request {
+	t.Helper()
+	sh := n.global
 	seqKey, err := keyspace.ColumnarSeqKey(columnarTableID, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
@@ -143,17 +158,10 @@ func appendEvents(t *testing.T, n *Node, times ...time.Time) {
 		row := binary.AppendUvarint(binary.AppendUvarint(nil, 1), uint64(len(payload))+1)
 		a.Rows = append(a.Rows, append(row, payload...))
 	}
-	ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
+	return commitrequest.Request{
 		Snapshot:        sh.log.CommittedLSN(),
 		ColumnarAppends: []commitrequest.ColumnarAppend{{SeqKey: seqKey, ColumnarAppend: a}},
 		Catalog:         sh.catalogVersion(),
-	})
-	if err != nil || ans.Kind != commitrequest.Committed {
-		t.Fatalf("commit the append = %+v, %v", ans, err)
-	}
-	sh.adj.Release(ans.LSN)
-	if err := waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
-		t.Fatal(err)
 	}
 }
 

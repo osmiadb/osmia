@@ -41,9 +41,12 @@ const (
 	alpMaxExp = 18
 	// alpSamples is the most values that the choice of the scale reads.
 	alpSamples = 32
-	// alpLimit bounds the scaled values that the encoding turns into
-	// integers, so that each integer and each difference of two is exact.
+	// alpLimit bounds the integers of the encoding: each is above -alpLimit
+	// and below alpLimit, so that each integer is exact in a float64, and
+	// each difference of two fits in alpWidthMax bits.
 	alpLimit = 1 << 52
+	// alpWidthMax is the most bits of a packed integer.
+	alpWidthMax = 53
 )
 
 // pow10 holds 10^i, and ipow10 holds the float64 nearest to 10^-i. Both are
@@ -59,11 +62,11 @@ var (
 // same on every machine.
 func alpEncode(v uint64, e, f uint8) (int64, bool) {
 	x := math.Float64frombits(v)
-	s := float64(float64(x*pow10[e]) * ipow10[f])
-	if !(s > -alpLimit && s < alpLimit) {
+	r := math.Round(float64(float64(x*pow10[e]) * ipow10[f]))
+	if !(r > -alpLimit && r < alpLimit) {
 		return 0, false
 	}
-	d := int64(math.Round(s))
+	d := int64(r)
 	return d, alpDecode(d, e, f) == v
 }
 
@@ -189,8 +192,8 @@ func readFloats(b []byte, n int, out []uint64) ([]uint64, error) {
 	if e > alpMaxExp || f > e {
 		return nil, fmt.Errorf("the scaled FLOAT64 values have the exponents %d and %d, outside the scale", e, f)
 	}
-	if width > 53 {
-		return nil, fmt.Errorf("the scaled FLOAT64 values have integers of %d bits, more than 53", width)
+	if width > alpWidthMax {
+		return nil, fmt.Errorf("the scaled FLOAT64 values have integers of %d bits, more than %d", width, alpWidthMax)
 	}
 	pl := packedLen(n, width)
 	if len(b) < pl {

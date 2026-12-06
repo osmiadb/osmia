@@ -349,7 +349,6 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		colWake:    colWake,
 		colDone:    make(chan struct{}),
 	}
-	colPool.OnPressure(n.requestCheckpoint)
 	for _, sh := range shards {
 		sh.node = n
 	}
@@ -565,7 +564,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		proc, err := queryprocessor.Start(ctx, queryprocessor.Config{
 			Storage:       stateViews{sh.machine.Views()},
 			Journal:       sh.log,
-			Adjudicator:   adjudicatorOf{sh.adj},
+			Adjudicator:   shardAdjudicator{Adjudicator: sh.adj, n: n, sh: sh},
 			Clock:         n.o.Clock,
 			Metrics:       qpM,
 			Server:        n.server(),
@@ -689,16 +688,6 @@ func (s stateViews) View() (queryprocessor.View, error) {
 	return v, nil
 }
 
-type adjudicatorOf struct{ *adjudicator.Adjudicator }
-
-func (a adjudicatorOf) Alone(ctx context.Context) (queryprocessor.Alone, error) {
-	r, err := a.Adjudicator.Alone(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return r, nil
-}
-
 // Close stops expired record removal, drains all shard processors, optionally
 // syncs pending catalog changes and checkpoints all dirty shards, stops shard
 // Run loops, and closes ShardLogs, CommitLog, State Machines, and kv.Pool.
@@ -792,7 +781,6 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 			n.syncer.RecordDelta(lsn, e.Mutations)
 		}
 	}
-	n.waitColumnar(sh)
 	pendingBefore := n.pending()
 	sh.applyMu.Lock()
 	err := sh.machine.Apply(lsn, data)

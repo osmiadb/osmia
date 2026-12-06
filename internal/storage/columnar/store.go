@@ -71,9 +71,9 @@ type Store struct {
 	// each file that a step or a flush is making, with its count.
 	live     map[string]bool
 	reserved map[string]int
-	// pending holds the files that head no longer has, until they can
-	// leave the disk.
-	pending []pendingFile
+	// pending holds each file that head no longer has, by its name, until
+	// it can leave the disk.
+	pending map[string]pendingFile
 	// durable is the number of the last batch of the KV Store that its
 	// durable state holds.
 	durable uint64
@@ -83,8 +83,8 @@ type Store struct {
 	unsynced []vfs.File
 	dirDirty bool
 	// dirMade says that the directory of the Store exists.
-	dirMade bool
-	tmpSeq  uint64
+	dirMade  bool
+	tmpSeq   uint64
 	broken   error
 	reported bool
 	closed   bool
@@ -113,9 +113,20 @@ type head struct {
 // the durable state of the KV Store holds the batch that removed it, and
 // no pinned version is before the version that removed it.
 type pendingFile struct {
-	name    string
 	version uint64
 	batch   uint64
+}
+
+// addPendingLocked makes the file name pending until the durable state holds
+// the batch batch and no pinned version is before version. A name that is
+// pending already keeps the later of each, so that no path that makes a name
+// pending removes a file that another path still needs: a step can write a
+// file of the same rows, and so of the same name, as a part that an entry
+// removed. The caller holds mu.
+func (s *Store) addPendingLocked(name string, version, batch uint64) {
+	p := s.pending[name]
+	p.version, p.batch = max(p.version, version), max(p.batch, batch)
+	s.pending[name] = p
 }
 
 // The kinds of the steps, as the metric of the bytes that they write names
@@ -144,7 +155,7 @@ func Open(fsys vfs.FS, dir string, tables KVReader, o Options) (*Store, error) {
 	s := &Store{
 		fs: fsys, dir: dir, pool: o.Pool, lim: loadLimits(), onBroken: o.OnBroken, onChange: o.OnChange,
 		head: head{parts: map[dayKey][]PartInfo{}, tombs: map[uint64][]Tombstone{}, mem: map[dayKey]*memPart{}},
-		pins: map[uint64]int{}, live: map[string]bool{}, reserved: map[string]int{},
+		pins: map[uint64]int{}, live: map[string]bool{}, reserved: map[string]int{}, pending: map[string]pendingFile{},
 		stall: make(chan struct{}),
 	}
 	if s.pool == nil {
@@ -383,23 +394,21 @@ func (s *Store) unlinkLocked() error {
 			minPin = v
 		}
 	}
-	kept := s.pending[:0]
-	for _, p := range s.pending {
+	for _, name := range slices.Sorted(maps.Keys(s.pending)) {
+		p := s.pending[name]
 		switch {
-		case s.live[p.name]:
+		case s.live[name]:
 			// The file is live again: a part of the same rows took its name.
-		case s.reserved[p.name] > 0 || p.batch > s.durable || (minPin != 0 && minPin < p.version):
-			kept = append(kept, p)
+			delete(s.pending, name)
+		case s.reserved[name] > 0 || p.batch > s.durable || (minPin != 0 && minPin < p.version):
 		default:
-			if err := s.fs.Remove(filepath.Join(s.dir, p.name)); err != nil {
-				kept = append(kept, p)
-				s.pending = kept
-				return s.failLocked(diskerr.WriteFailed(fmt.Errorf("remove the part %s: %w", p.name, err)))
+			if err := s.fs.Remove(filepath.Join(s.dir, name)); err != nil {
+				return s.failLocked(diskerr.WriteFailed(fmt.Errorf("remove the part %s: %w", name, err)))
 			}
-			s.pool.cache.dropFile(p.name)
+			delete(s.pending, name)
+			s.pool.cache.dropFile(name)
 		}
 	}
-	s.pending = kept
 	return nil
 }
 

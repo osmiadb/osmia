@@ -6,25 +6,29 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
-// The node runs the Columnar Stores of its shards with three loops.
+// The node runs the Columnar Stores of its shards as below.
 //
-// The appends wait before each entry, with no lock of the shard held: while
-// the MemParts of the node hold the memory limit of the columnar Pool, which
-// asks for a checkpoint that flushes them, and while a day of the shard has
-// the number of unmerged parts at which the appends stall, until a merge
-// lowers it. The flushes of a shard come at points of its entries alone, so
-// the waits change no part.
+// A commit of a Data Shard that appends rows waits before the Adjudicator
+// decides it, with no lock of the shard held: while the MemParts of the node
+// hold the memory limit of the columnar Pool, and while a day of the shard
+// has the number of unmerged parts at which the appends stall, until a merge
+// lowers it. Only new appends wait. The apply of a committed entry never
+// waits, also in the replay of a start and in the apply at Close, so a start
+// and a stop always end. The flushes of a shard come at points of its
+// entries alone, so the waits change no part.
 //
 // One goroutine runs the background steps of the Columnar Stores of all the
 // shards, one at a time: it plans a step under the lock of the shard, runs
@@ -48,21 +52,24 @@ func signal(c chan struct{}) {
 	}
 }
 
-// waitColumnar waits before the next entry of sh while the appends wait,
-// as the doc of this file says. It does not wait once Close started, so
-// that Close applies the committed entries and its checkpoint flushes.
-func (n *Node) waitColumnar(sh *shardUnit) {
-	ctx := n.runCtx
+// admitAppends waits before a commit of sh that appends rows, as the doc
+// of this file says. It returns the error of ctx when ctx ends first, and
+// then the commit does not run.
+func (n *Node) admitAppends(ctx context.Context, sh *shardUnit) error {
 	if err := n.colPool.WaitRoom(ctx); err != nil {
-		// Close started: the entry goes on without the wait.
-		return
+		return err
 	}
 	cols := sh.machine.Columnar()
 	var start time.Time
+	defer func() {
+		if !start.IsZero() {
+			n.colPool.Stall(n.o.Clock.Now().Sub(start))
+		}
+	}()
 	for {
 		stalled, changed := cols.Stalled()
 		if !stalled {
-			break
+			return nil
 		}
 		if start.IsZero() {
 			start = n.o.Clock.Now()
@@ -71,22 +78,51 @@ func (n *Node) waitColumnar(sh *shardUnit) {
 		select {
 		case <-changed:
 		case <-ctx.Done():
+			return ctx.Err()
 		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	if !start.IsZero() {
-		n.colPool.Stall(n.o.Clock.Now().Sub(start))
 	}
 }
 
-// requestCheckpoint makes the next checkpoint due now.
-func (n *Node) requestCheckpoint() {
-	n.dueMu.Lock()
-	n.due = n.o.Clock.Now()
-	n.dueMu.Unlock()
-	signal(n.dueSet)
+// shardAdjudicator is the Adjudicator of a Data Shard as its Query
+// Processor uses it: a commit that appends rows waits in admitAppends
+// first.
+type shardAdjudicator struct {
+	*adjudicator.Adjudicator
+	n  *Node
+	sh *shardUnit
+}
+
+func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if len(req.ColumnarAppends) > 0 {
+		if err := a.n.admitAppends(ctx, a.sh); err != nil {
+			return commitrequest.Answer{}, err
+		}
+	}
+	return a.Adjudicator.Commit(ctx, req)
+}
+
+func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
+	r, err := a.Adjudicator.Alone(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return shardAlone{Alone: r, a: a}, nil
+}
+
+// shardAlone is a run alone of a Data Shard: its commit that appends rows
+// waits in admitAppends first.
+type shardAlone struct {
+	*adjudicator.Alone
+	a shardAdjudicator
+}
+
+func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if len(req.ColumnarAppends) > 0 {
+		if err := r.a.n.admitAppends(ctx, r.a.sh); err != nil {
+			return commitrequest.Answer{}, err
+		}
+	}
+	return r.Alone.Commit(ctx, req)
 }
 
 // runColumnarSteps runs the background steps of the Columnar Stores until

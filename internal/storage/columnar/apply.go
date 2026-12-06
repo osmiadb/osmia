@@ -1,6 +1,7 @@
 package columnar
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -239,12 +240,38 @@ func (t *Txn) Expire(x logentry.ExpireColumnarParts) {
 		}
 	}
 	if len(tb.Days) > 0 {
+		// An earlier expiry of the table in the same entry has the key of
+		// the same table, no tenant, and LSN: the tombstone takes the days
+		// of both.
+		i := slices.IndexFunc(h.tombs[x.TableID], func(o Tombstone) bool { return !o.HasTenant && o.LSN == t.lsn })
+		if i >= 0 {
+			tb.Days = mergeDays(h.tombs[x.TableID][i].Days, tb.Days)
+			h.tombs[x.TableID][i] = tb
+		} else {
+			h.tombs[x.TableID] = append(h.tombs[x.TableID], tb)
+		}
 		key, value := t.tombKV(tb)
 		t.writes = append(t.writes, kvWrite{key: key, value: value})
-		h.tombs[x.TableID] = append(h.tombs[x.TableID], tb)
 		t.partsChanged = true
 	}
 	t.gcTombs(x.TableID)
+}
+
+// mergeDays returns the days of a and b, each sorted by its days, in one
+// list sorted by its days. A day of both keeps the later highest time index
+// value, so the expiry deletes the rows that either deletes.
+func mergeDays(a, b []ExpiredDay) []ExpiredDay {
+	out := slices.Concat(a, b)
+	slices.SortStableFunc(out, func(x, y ExpiredDay) int { return cmp.Compare(x.Day, y.Day) })
+	merged := out[:0]
+	for _, d := range out {
+		if n := len(merged); n > 0 && merged[n-1].Day == d.Day {
+			merged[n-1].MaxTime = max(merged[n-1].MaxTime, d.MaxTime)
+			continue
+		}
+		merged = append(merged, d)
+	}
+	return merged
 }
 
 // dropMem drops the rows of the MemParts that m deletes from head, and keeps
@@ -453,7 +480,7 @@ func (t *Txn) PublishAfter(batch uint64) {
 	v := s.publishLocked(mem, nil)
 	for _, p := range t.dropped {
 		delete(s.live, p.Name())
-		s.pending = append(s.pending, pendingFile{name: p.Name(), version: v.id, batch: batch})
+		s.addPendingLocked(p.Name(), v.id, batch)
 	}
 	s.mu.Unlock()
 	s.unreserve(t.added)

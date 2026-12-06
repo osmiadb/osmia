@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/storage/internal/binaryfuse"
 )
 
 // Snapshot reads the rows of the Columnar Store at one LSN: the parts that
@@ -347,12 +348,19 @@ func colMayHold(c Column, m *colMeta, payloads [][]byte) bool {
 				continue
 			}
 		}
-		if c.Indexed && !m.decoded.MayContain(p) {
+		if c.Indexed && !filterMayContain(m.filter, p) {
 			continue
 		}
 		return true
 	}
 	return false
+}
+
+// filterMayContain reports whether the Binary Fuse Filter encoded in b,
+// which readDirectory checked, can hold the payload p.
+func filterMayContain(b, p []byte) bool {
+	f, err := binaryfuse.Decode(b)
+	return err != nil || f.MayContain(p)
 }
 
 // aboveMax reports whether the key k is above the highest key of the zone

@@ -7,6 +7,7 @@ package recovery_test
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -24,12 +26,20 @@ import (
 var t0 = time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 
 // entries returns n entries. They put and delete keys, delete a range of
-// keys, append to three streams, and move the leader time, so that their
-// state depends on their order. An entry that deletes the range writes a key
-// in it again after the delete.
+// keys, append to three streams, append rows to an Append-Only table, delete
+// the rows of its tenants, expire a day of it, and move the leader time, so
+// that their state depends on their order. An entry that deletes the range
+// writes a key in it again after the delete.
+//
+// The rows of the tenants a and b alternate, except in the entries from 7 to
+// 12, which append rows of b alone. So a checkpoint at 6 flushes a part of
+// both tenants, and a checkpoint at 12 a part of b alone. The entry at 9
+// deletes the rows of a, which leaves a tombstone for the part of both, and
+// the entry at 15 deletes the rows of b, which drops the parts of b alone.
 func entries(t testing.TB, n int) [][]byte {
 	t.Helper()
 	lengths := map[logentry.StreamID]uint64{}
+	seqs := map[string]uint64{}
 	var out [][]byte
 	for i := 1; i <= n; i++ {
 		key := []byte(fmt.Sprintf("k%d", i%7))
@@ -48,6 +58,21 @@ func entries(t testing.TB, n int) [][]byte {
 			mutations = append(mutations, logentry.StreamAppend{Stream: s, Position: lengths[s], Events: events})
 			lengths[s] += uint64(len(events))
 		}
+		switch i {
+		case 9:
+			mutations = append(mutations, logentry.ColumnarDelete{TableID: rowsTable, HasTenant: true, Tenant: "a"})
+		case 15:
+			mutations = append(mutations, logentry.ColumnarDelete{TableID: rowsTable, HasTenant: true, Tenant: "b"})
+		case 17:
+			at := t0.Add(13 * time.Second).UnixMicro()
+			mutations = append(mutations, logentry.ExpireColumnarParts{TableID: rowsTable, Partitions: []logentry.ExpiredPartition{{PartitionDay: logentry.PartitionDayOf(at), MaxTimestamp: at}}})
+		}
+		tenant := "a"
+		if i%2 == 0 || (i >= 7 && i <= 12) {
+			tenant = "b"
+		}
+		mutations = append(mutations, rowsOf(i, tenant, seqs[tenant]+1))
+		seqs[tenant] += 2
 		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: t0.Add(time.Duration(i/2) * time.Millisecond), Mutations: mutations})
 		if err != nil {
 			t.Fatalf("EncodeEntry: %v", err)
@@ -55,6 +80,38 @@ func entries(t testing.TB, n int) [][]byte {
 		out = append(out, data)
 	}
 	return out
+}
+
+// rowsTable is the ID of the Append-Only table of the entries.
+const rowsTable = 7
+
+// rowsOf returns the append of two rows of the entry i to rowsTable, of the
+// tenant, from the sequence number first: a time index value, and a STRING
+// that names the entry.
+func rowsOf(i int, tenant string, first uint64) logentry.ColumnarAppend {
+	a := logentry.ColumnarAppend{
+		TableID: rowsTable, HasTenant: true, Tenant: tenant, TimeIndexColumnID: 1, FirstSeq: first,
+		Columns: []logentry.ColumnarColumnSpec{
+			{ColumnID: 1, Kind: uint8(internalv1.TypeKind_TYPE_KIND_TIMESTAMP)},
+			{ColumnID: 2, Kind: uint8(internalv1.TypeKind_TYPE_KIND_STRING), Nullable: true},
+		},
+	}
+	for j := range 2 {
+		at := t0.Add(time.Duration(i)*time.Second + time.Duration(j)*time.Millisecond).UnixMicro()
+		a.PartitionDay = logentry.PartitionDayOf(at)
+		a.Timestamps = append(a.Timestamps, at)
+		row := field(nil, 1, binary.AppendVarint(nil, at))
+		a.Rows = append(a.Rows, field(row, 2, fmt.Appendf(nil, "row %d.%d", i, j)))
+	}
+	return a
+}
+
+// field appends the field of the column id with payload to the value of a
+// row b.
+func field(b []byte, id uint64, payload []byte) []byte {
+	b = binary.AppendUvarint(b, id)
+	b = binary.AppendUvarint(b, uint64(len(payload))+1)
+	return append(b, payload...)
 }
 
 // appendCommitted appends the entries to l, and waits until each one is

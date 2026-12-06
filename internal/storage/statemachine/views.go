@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
@@ -32,6 +33,8 @@ type View struct {
 	// record names the entry whose state v reads. v reads it from the
 	// applied record of the same state of the layer as its keys.
 	record record
+	// cols reads the Columnar Store at the same state.
+	cols *columnar.Snapshot
 }
 
 // LSN returns the LSN of the entry whose state v reads, or 0 for the empty
@@ -65,8 +68,16 @@ func (v *View) ScanReverse(lower, upper []byte, fn func(key, value []byte) error
 // v.
 func (v *View) Cursor() (kv.Cursor, error) { return v.tables.Cursor() }
 
+// Columnar returns the snapshot of the Columnar Store at the state of v: the
+// parts that the keys of v name, and the rows of the MemParts up to the LSN
+// of v. It stays usable until Close.
+func (v *View) Columnar() *columnar.Snapshot { return v.cols }
+
 // Close releases v.
-func (v *View) Close() error { return v.tables.Close() }
+func (v *View) Close() error {
+	v.cols.Close()
+	return v.tables.Close()
+}
 
 // Views gives the state of a Machine to the goroutines that read it while
 // the Journal applies entries to the Machine. Its methods are safe for
@@ -76,6 +87,7 @@ func (v *View) Close() error { return v.tables.Close() }
 // and View then reads the state at that LSN or at a later one.
 type Views struct {
 	tables kv.Store
+	cols   *columnar.Store
 
 	mu sync.Mutex
 	// published is the last LSN that the Machine published, leaderTime is
@@ -87,6 +99,10 @@ type Views struct {
 	// stopped holds the error of a Machine that stopped after a failed write,
 	// or that closed. Then View fails.
 	stopped error
+	// replaying is true while the Machine applies the entries up to the LSN
+	// of its Table / State layer to the Columnar Store alone. Then View
+	// fails: the Columnar Store is behind the other layers.
+	replaying bool
 	// waiters holds the channels of Wait, in the order of their LSNs, each
 	// LSN once.
 	waiters []waiter
@@ -105,10 +121,12 @@ var closedChan = func() chan struct{} {
 	return c
 }()
 
-// newViews returns the Views of a Machine on tables that starts at the LSN
-// lsn, whose entry has the leader time at and catalog version catalog.
-func newViews(tables kv.Store, lsn logentry.LSN, at time.Time, catalog logentry.LSN) *Views {
-	return &Views{tables: tables, published: lsn, leaderTime: at, catalog: catalog}
+// newViews returns the Views of a Machine on tables and cols that starts at
+// the LSN lsn, with the leader time at and the catalog version catalog of
+// the state of tables. replaying says that the Machine applies the entries
+// after lsn up to the LSN of tables to the Columnar Store alone.
+func newViews(tables kv.Store, cols *columnar.Store, lsn logentry.LSN, at time.Time, catalog logentry.LSN, replaying bool) *Views {
+	return &Views{tables: tables, cols: cols, published: lsn, leaderTime: at, catalog: catalog, replaying: replaying}
 }
 
 // View returns a View of the state at the last LSN that the Machine
@@ -117,33 +135,68 @@ func newViews(tables kv.Store, lsn logentry.LSN, at time.Time, catalog logentry.
 // View fails after the Machine stopped after a failed write, and after the
 // Machine closed, with ErrClosed in the chain.
 func (v *Views) View() (*View, error) {
-	tables, err := v.view()
+	view, err := v.view()
 	if err != nil {
 		return nil, fmt.Errorf("take a view of the state: %w", err)
 	}
-	data, err := tables.Applied()
-	if err == nil {
-		var r record
-		if r, err = decodeRecord(data); err == nil {
-			return &View{tables: tables, record: r}, nil
-		}
-	}
-	if cerr := tables.Close(); cerr != nil {
-		err = errors.Join(err, cerr)
-	}
-	return nil, fmt.Errorf("take a view of the state: %w", err)
+	return view, nil
 }
 
-// view returns a view of the Table / State layer. Its applied record names
-// the LSN of its state: the batch of each entry carries the record, and the
-// Machine publishes the LSN after it wrote the batch.
-func (v *Views) view() (kv.View, error) {
+// view returns a view of the Table / State layer, and the snapshot of the
+// Columnar Store that goes with it. Its applied record names the LSN of its
+// state: the batch of each entry carries the record, and the Machine
+// publishes the LSN after it wrote the batch. The Machine publishes the
+// versions of the Columnar Store under the same lock, so the version of the
+// snapshot holds what the view needs.
+func (v *Views) view() (*View, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.stopped != nil {
 		return nil, v.stopped
 	}
-	return v.tables.View()
+	if v.replaying {
+		return nil, fmt.Errorf("the state machine applies the entries after LSN %d to the columnar store alone", v.published)
+	}
+	tables, err := v.tables.View()
+	if err != nil {
+		return nil, err
+	}
+	data, err := tables.Applied()
+	if err == nil {
+		var r record
+		if r, err = decodeRecord(data); err == nil {
+			var cols *columnar.Snapshot
+			if cols, err = v.cols.Snapshot(tables, uint64(r.lsn)); err == nil {
+				return &View{tables: tables, record: r, cols: cols}, nil
+			}
+		}
+	}
+	if cerr := tables.Close(); cerr != nil {
+		err = errors.Join(err, cerr)
+	}
+	return nil, err
+}
+
+// locked runs fn under the lock of the Views, which orders the
+// publications of the versions of the Columnar Store with the views of the
+// Table / State layer.
+func (v *Views) locked(fn func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	fn()
+}
+
+// replayed publishes lsn, an entry that the Machine applied to the Columnar
+// Store alone, with the leader time and the catalog version of the state of
+// the Table / State layer. last says that the replay ends with it, so that a
+// goroutine that the publication wakes can take a View.
+func (v *Views) replayed(lsn logentry.LSN, last bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if last {
+		v.replaying = false
+	}
+	v.publishLocked(lsn, v.leaderTime, v.catalog)
 }
 
 // Wait returns a channel that closes when the Machine published lsn or a
@@ -190,13 +243,11 @@ func (v *Views) CatalogVersion() logentry.LSN {
 	return v.catalog
 }
 
-// publish publishes lsn, the LSN of the state that the Table / State layer
-// holds, with at, the leader time of the entry at lsn, and catalog, the
-// catalog version after the entry at lsn. It closes the channels of Wait up
-// to lsn.
-func (v *Views) publish(lsn logentry.LSN, at time.Time, catalog logentry.LSN) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+// publishLocked publishes lsn, the LSN of the state that the Table / State
+// layer holds, with at, the leader time of the entry at lsn, and catalog,
+// the catalog version after the entry at lsn. It closes the channels of Wait
+// up to lsn. The caller holds the lock of v.
+func (v *Views) publishLocked(lsn logentry.LSN, at time.Time, catalog logentry.LSN) {
 	v.published, v.leaderTime, v.catalog = lsn, at, catalog
 	n := 0
 	for n < len(v.waiters) && v.waiters[n].lsn <= lsn {

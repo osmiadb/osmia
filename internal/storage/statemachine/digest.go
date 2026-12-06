@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash"
+
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
 // Digest is the state digest: a SHA-256 hash of all state of a Machine. Two
@@ -17,22 +19,34 @@ type Digest [sha256.Size]byte
 // String returns the digest in lowercase hexadecimal.
 func (d Digest) String() string { return hex.EncodeToString(d[:]) }
 
-// Digest returns the state digest of m. It reads the two layers, and hashes
-// the applied LSN, the leader time, each key and value of the Table / State
-// layer in the order of the keys, and each event of each stream of the Stream
-// layer in the order of the streams. Every byte string has its length before
-// it, and each item of a list has a mark before it, so that two different
-// states never hash the same bytes. Digest fails when a layer cannot be read,
-// and after a failed write.
+// Digest returns the state digest of m. It reads the layers, and hashes the
+// applied LSN, the leader time, each key and value of the Table / State
+// layer in the order of the keys, each event of each stream of the Stream
+// layer in the order of the streams, and each row of each table of the
+// Columnar Store in the order of the tables and of a part: its tenant ID,
+// time index value, sequence number, LSN, and value. It leaves out the keys
+// of the kinds columnar_part and columnar_tombstone, which name the parts
+// that hold the rows: the steps of the Columnar Store change them without
+// a change of the rows. Every byte string has its length before it, and each
+// item of a list has a mark before it, so that two different states never
+// hash the same bytes. Digest fails when a layer cannot be read, after a
+// failed write, and while the Machine applies the entries up to the LSN of
+// the Table / State layer at the open to the Columnar Store.
 func (m *Machine) Digest() (Digest, error) {
 	if m.failed != nil {
 		return Digest{}, fmt.Errorf("compute the state digest: the state machine stopped, because a write of the entry at LSN %d failed: %w", m.applied+1, m.failed)
+	}
+	if m.replaying() {
+		return Digest{}, fmt.Errorf("compute the state digest: the state machine applies the entries up to LSN %d to the columnar store", m.kvLSN)
 	}
 	w := digestWriter{h: sha256.New()}
 	w.uint(uint64(m.applied))
 	w.uint(uint64(m.leaderTime.Unix()))
 	w.uint(uint64(m.leaderTime.Nanosecond()))
 	err := m.tables.Scan(nil, nil, func(key, value []byte) error {
+		if ownKey(key) {
+			return nil
+		}
 		w.uint(itemMark)
 		w.bytes(key)
 		w.bytes(value)
@@ -55,9 +69,44 @@ func (m *Machine) Digest() (Digest, error) {
 		}
 	}
 	w.uint(endMark)
+	err = m.ScanColumnar(func(table uint64, r columnar.Row) error {
+		w.uint(itemMark)
+		w.uint(table)
+		w.bytes([]byte(r.Tenant))
+		w.uint(uint64(r.Time))
+		w.uint(r.Seq)
+		w.uint(r.LSN)
+		w.bytes(r.Value)
+		return nil
+	})
+	if err != nil {
+		return Digest{}, fmt.Errorf("compute the state digest: %w", err)
+	}
+	w.uint(endMark)
 	var d Digest
 	w.h.Sum(d[:0])
 	return d, nil
+}
+
+// ScanColumnar calls fn with each row of each table of the Columnar Store
+// in the state of m, in the order of the tables and of a part. It reads the
+// state that m applied, so it runs on the goroutine that calls Apply.
+func (m *Machine) ScanColumnar(fn func(table uint64, r columnar.Row) error) error {
+	sn, err := m.cols.Load().Snapshot(m.tables, uint64(m.applied))
+	if err != nil {
+		return err
+	}
+	defer sn.Close()
+	tables, err := sn.Tables()
+	if err != nil {
+		return err
+	}
+	for _, table := range tables {
+		if err := sn.Scan(table, columnar.ScanOptions{}, func(r columnar.Row) error { return fn(table, r) }); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // The marks in a list of the digest: itemMark comes before each item, and

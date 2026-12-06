@@ -1,27 +1,47 @@
 package harness
 
 import (
+	"bytes"
+	"cmp"
 	bin "encoding/binary"
 	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
-// Model is the content of the Table / State layer and of the Stream layer,
-// in a form that needs no State Machine.
+// Model is the content of the Table / State layer, of the Stream layer, and
+// of the Columnar Store, in a form that needs no State Machine.
 type Model struct {
-	// Tables maps each key of the Table / State layer to its value.
+	// Tables maps each key of the Table / State layer to its value, without
+	// the keys of the kinds columnar_part and columnar_tombstone. Those keys
+	// name the files of the Columnar Store, which its steps change outside
+	// the entries, so the model holds the rows of the Columnar Store in
+	// their place.
 	Tables map[string]string `json:"tables"`
 	// Streams holds the events of each stream that has at least one event,
 	// in the order of their positions.
 	Streams map[logentry.StreamID][]string `json:"streams"`
+	// Columnar holds the rows of each table of the Columnar Store that has
+	// at least one row, in the order of a scan: by day, and in each day by
+	// the tenant ID, the time index value, and the sequence number.
+	Columnar map[uint64][]columnar.Row `json:"columnar,omitempty"`
+}
+
+// columnarKey reports whether key is of a kind that names the files of the
+// Columnar Store, which the model leaves out.
+func columnarKey(key []byte) bool {
+	return bytes.HasPrefix(key, keys.ColumnarPart.Tag()) || bytes.HasPrefix(key, keys.ColumnarTombstone.Tag())
 }
 
 // StreamEndKey returns the key of the kind stream_end of the stream id: its
@@ -34,12 +54,14 @@ func StreamEndKey(id logentry.StreamID) string {
 // end n of a stream: n as 8 bytes, big endian.
 func StreamEndValue(n int) string { return string(bin.BigEndian.AppendUint64(nil, uint64(n))) }
 
-// ReadLayers reads every key and value of tables and every event of
-// streams.
+// ReadLayers reads every key and value of tables, without the keys that
+// name the files of the Columnar Store, and every event of streams.
 func ReadLayers(tables kv.Store, streams *stream.Store) (Model, error) {
 	m := Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]string{}}
 	if err := tables.Scan(nil, nil, func(key, value []byte) error {
-		m.Tables[string(key)] = string(value)
+		if !columnarKey(key) {
+			m.Tables[string(key)] = string(value)
+		}
 		return nil
 	}); err != nil {
 		return Model{}, fmt.Errorf("read the table / state layer: %w", err)
@@ -57,17 +79,40 @@ func ReadLayers(tables kv.Store, streams *stream.Store) (Model, error) {
 	return m, nil
 }
 
+// ReadMachine reads the layers of m, as ReadLayers does, and the rows of
+// its Columnar Store. It runs on the goroutine that applies the entries to
+// m.
+func ReadMachine(m *statemachine.Machine) (Model, error) {
+	tables, streams := m.Layers()
+	model, err := ReadLayers(tables, streams)
+	if err != nil {
+		return Model{}, err
+	}
+	model.Columnar = map[uint64][]columnar.Row{}
+	if err := m.ScanColumnar(func(table uint64, r columnar.Row) error {
+		model.Columnar[table] = append(model.Columnar[table], r)
+		return nil
+	}); err != nil {
+		return Model{}, fmt.Errorf("read the columnar store: %w", err)
+	}
+	return model, nil
+}
+
 // ModelOf applies the committed entries up to lsn to an empty Model, in the
 // commit order, without a State Machine. A TablePut sets the value of its
 // key, a TableDelete removes its key, a TableDeleteRange removes each key
 // from its Lower up to its Upper, and a StreamAppend adds its events to the
-// end of its stream. An entry that appends events to a stream also sets the
+// end of its stream. A ColumnarAppend adds its rows, with the LSN of its
+// entry, a ColumnarDelete removes the rows of its table, or of its tenant,
+// from the entries before its own, and an ExpireColumnarParts removes the
+// rows of each of its days up to the highest time index value of the day,
+// from the entries before its own. An entry that appends events to a stream also sets the
 // key of the kind stream_end of the stream to its end, after its other
 // mutations. ModelOf fails when the commits do not reach lsn,
 // when a commit is not an entry, and when a StreamAppend does not start at
 // the end of its stream.
 func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
-	m := Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]string{}}
+	m := Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]string{}, Columnar: map[uint64][]columnar.Row{}}
 	var last logentry.LSN
 	for _, c := range commits {
 		if c.LSN > lsn {
@@ -100,6 +145,25 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 				if len(eff.Events) > 0 {
 					ends[eff.Stream] = true
 				}
+			case logentry.ColumnarAppend:
+				a, err := columnar.CheckAppend(i, len(e.Mutations), eff)
+				if err != nil {
+					return Model{}, fmt.Errorf("the entry at LSN %d: %w", c.LSN, err)
+				}
+				for _, r := range a.Rows {
+					r.LSN = uint64(c.LSN)
+					m.Columnar[eff.TableID] = append(m.Columnar[eff.TableID], r)
+				}
+			case logentry.ColumnarDelete:
+				m.Columnar[eff.TableID] = slices.DeleteFunc(m.Columnar[eff.TableID], func(r columnar.Row) bool {
+					return r.LSN < uint64(c.LSN) && (!eff.HasTenant || r.Tenant == eff.Tenant)
+				})
+			case logentry.ExpireColumnarParts:
+				for _, p := range eff.Partitions {
+					m.Columnar[eff.TableID] = slices.DeleteFunc(m.Columnar[eff.TableID], func(r columnar.Row) bool {
+						return r.LSN < uint64(c.LSN) && columnar.DayOf(r.Time) == p.PartitionDay && r.Time <= p.MaxTimestamp
+					})
+				}
 			default:
 				return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d has the type %T, which the model cannot apply", i, len(e.Mutations), c.LSN, eff)
 			}
@@ -112,7 +176,29 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 	if last != lsn {
 		return Model{}, fmt.Errorf("the committed entries reach LSN %d, and the state is at LSN %d", last, lsn)
 	}
+	for table, rows := range m.Columnar {
+		if len(rows) == 0 {
+			delete(m.Columnar, table)
+			continue
+		}
+		slices.SortFunc(rows, scanOrder)
+	}
 	return m, nil
+}
+
+// scanOrder compares the rows a and b in the order of a scan of their
+// table.
+func scanOrder(a, b columnar.Row) int {
+	if c := cmp.Compare(columnar.DayOf(a.Time), columnar.DayOf(b.Time)); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.Tenant, b.Tenant); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Time, b.Time); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Seq, b.Seq)
 }
 
 // CheckModel checks TX-2 at the unit of an entry, without a State Machine.
@@ -156,6 +242,7 @@ func CheckModel(commits []Commit, state State, layers Model) []Violation {
 			add("the table / state layer has a value of %d bytes at key %q, which is not the value of %d bytes that the committed entries up to LSN %d put there", len(g), k, len(w), state.LSN)
 		}
 	}
+	vs = append(vs, checkColumnar(want, layers, state.LSN)...)
 	ids := slices.Sorted(maps.Keys(want.Streams))
 	for id := range layers.Streams {
 		if _, ok := want.Streams[id]; !ok {
@@ -172,6 +259,38 @@ func CheckModel(commits []Commit, state State, layers Model) []Violation {
 		for i := range w {
 			if g[i] != w[i] {
 				add("the event at position %d of stream %d of the stream layer is not the event that the committed entries up to LSN %d append there", i, id, state.LSN)
+				break
+			}
+		}
+	}
+	return vs
+}
+
+// checkColumnar returns a violation of TX-2 for each table of the Columnar
+// Store whose rows in layers are not the rows of want, the model of the
+// committed entries up to lsn. A Model of the layers that has no Columnar
+// holds no rows of the Columnar Store, and checkColumnar skips it.
+func checkColumnar(want, layers Model, lsn logentry.LSN) []Violation {
+	if layers.Columnar == nil {
+		return nil
+	}
+	var vs []Violation
+	ids := slices.Sorted(maps.Keys(want.Columnar))
+	for id := range layers.Columnar {
+		if _, ok := want.Columnar[id]; !ok {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		w, g := want.Columnar[id], layers.Columnar[id]
+		if len(g) != len(w) {
+			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-2", Message: fmt.Sprintf("table %d of the columnar store has %d rows, and the committed entries up to LSN %d leave %d", id, len(g), lsn, len(w))})
+			continue
+		}
+		for i := range w {
+			if g[i].Tenant != w[i].Tenant || g[i].Time != w[i].Time || g[i].Seq != w[i].Seq || g[i].LSN != w[i].LSN || !bytes.Equal(g[i].Value, w[i].Value) {
+				vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-2", Message: fmt.Sprintf("row %d of table %d of the columnar store is not the row that the committed entries up to LSN %d put there", i, id, lsn)})
 				break
 			}
 		}
@@ -215,14 +334,15 @@ func unhexTables(hexed map[string]string) (map[string]string, error) {
 
 // jsonModel is a Model as JSON holds it: its tables in hexadecimal.
 type jsonModel struct {
-	Tables  map[string]string              `json:"tables"`
-	Streams map[logentry.StreamID][]string `json:"streams"`
+	Tables   map[string]string              `json:"tables"`
+	Streams  map[logentry.StreamID][]string `json:"streams"`
+	Columnar map[uint64][]columnar.Row      `json:"columnar,omitempty"`
 }
 
 // MarshalJSON writes m with the keys and the values of its tables in
 // hexadecimal.
 func (m Model) MarshalJSON() ([]byte, error) {
-	return json.Marshal(jsonModel{Tables: hexTables(m.Tables), Streams: m.Streams})
+	return json.Marshal(jsonModel{Tables: hexTables(m.Tables), Streams: m.Streams, Columnar: m.Columnar})
 }
 
 // UnmarshalJSON reads a Model that MarshalJSON wrote.
@@ -235,6 +355,6 @@ func (m *Model) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
-	m.Tables, m.Streams = tables, j.Streams
+	m.Tables, m.Streams, m.Columnar = tables, j.Streams, j.Columnar
 	return nil
 }

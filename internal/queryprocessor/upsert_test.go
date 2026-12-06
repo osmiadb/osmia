@@ -34,7 +34,7 @@ func TestTheRowThatAnUpsertWouldInsertMeetsTheRulesOfTheTable(t *testing.T) {
 	wantRows(t, "the rows after the failures", query(t, l, "SELECT * FROM items"), [][]types.Value{{i64(1), str("a"), i64(1)}})
 }
 
-// In a table with TENANT BY, ON CONFLICT names the columns of a key without
+// In a table with TENANT KEY, ON CONFLICT names the columns of a key without
 // the tenant column, and also with it: each key holds in each tenant, so
 // the tenant column changes nothing. A table whose primary key is its
 // tenant column, one row for each tenant, names that column.
@@ -42,8 +42,8 @@ func TestAnUpsertCanNameTheTenantColumn(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
 	batch(t, l,
-		step("CREATE TABLE settings (id STRING, plan STRING, PRIMARY KEY (id)) TENANT BY id"),
-		step("CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, PRIMARY KEY (tenant_id, name)) TENANT BY tenant_id"),
+		step("CREATE TABLE settings (id STRING, plan STRING, PRIMARY KEY (id), TENANT KEY (id))"),
+		step("CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, PRIMARY KEY (tenant_id, name), TENANT KEY (tenant_id))"),
 	)
 	tn, err := tenant.Parse("t1", "the tenant of the test")
 	if err != nil {
@@ -142,8 +142,8 @@ func TestAnUpsertFollowsTheLinksOfBothRows(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
 	batch(t, l,
-		step("CREATE TABLE shelves (tenant_id STRING, id INT64, name STRING, PRIMARY KEY (id)) TENANT BY tenant_id"),
-		step("CREATE TABLE stock (tenant_id STRING, id INT64, shelf REF(shelves), label Nullable(STRING), PRIMARY KEY (id)) TENANT BY tenant_id"),
+		step("CREATE TABLE shelves (tenant_id STRING, id INT64, name STRING, PRIMARY KEY (id), TENANT KEY (tenant_id))"),
+		step("CREATE TABLE stock (tenant_id STRING, id INT64, shelf REF(shelves), label Nullable(STRING), PRIMARY KEY (id), TENANT KEY (tenant_id))"),
 	)
 	for _, name := range []string{"a", "b"} {
 		tn, err := tenant.Parse(name, "the tenant of the test")

@@ -72,7 +72,7 @@ Before creating GitHub issues or writing production code, present a concise blue
 
 - **Primitives and data shape:** Which packages, types, state machines or tables, key prefixes, and OCC read/write ranges this slice uses, and what parallel paths or special cases it must not introduce.
 - **Algorithm and bounds:** Data structures, complexity, and how growing memory or disk state stays bounded.
-- **Cross-cutting rules:** How batch retries, interactive transactions, aborts, `TENANT BY` vs shared objects, concurrent `DROP` / `TRUNCATE` / `PURGE TENANT`, checkpoints, `defs/`, and error `metadata` behave in this slice, including choices settled under the design principles.
+- **Cross-cutting rules:** How batch retries, interactive transactions, aborts, `TENANT KEY` vs shared objects, concurrent `DROP` / `TRUNCATE` / `PURGE TENANT`, checkpoints, `defs/`, and error `metadata` behave in this slice, including choices settled under the design principles.
 
 ### Verification
 

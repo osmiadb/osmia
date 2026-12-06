@@ -22,7 +22,7 @@ import (
 // true:
 //
 //	id INT64 (1), s Nullable(STRING) (2), n INT64 (3), tags Array(STRING) (4),
-//	[tn STRING (5),] PRIMARY KEY (id) [TENANT BY tn],
+//	[tn STRING (5),] PRIMARY KEY (id)[, TENANT KEY (tn)],
 //	UNIQUE (n, s) (2), UNIQUE (s) (3)
 func docs(t testing.TB, id catalog.ObjectID, tenanted bool) Table {
 	t.Helper()

@@ -97,7 +97,7 @@ func TestAUniqueConstraintKeepsItsColumnsUnique(t *testing.T) {
 	})
 }
 
-// In a table with TENANT BY, a unique constraint holds in each tenant: two
+// In a table with TENANT KEY, a unique constraint holds in each tenant: two
 // tenants can have the same values, and one tenant cannot have them twice.
 func TestAUniqueConstraintHoldsInEachTenant(t *testing.T) {
 	parallel(t)
@@ -108,7 +108,7 @@ func TestAUniqueConstraintHoldsInEachTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE accounts (tenant_id STRING, id INT64, email STRING, PRIMARY KEY (id), UNIQUE (email)) TENANT BY tenant_id"))
+			cl.execDDL(t, sqlStep("CREATE TABLE accounts (tenant_id STRING, id INT64, email STRING, PRIMARY KEY (id), UNIQUE (email), TENANT KEY (tenant_id))"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t1', 1, 'a')"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t2', 2, 'a')"))
 			cl.failsIn(t, "t1", wantUniqueViolation("public.accounts", "_email_key"), sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t1', 3, 'a')"))

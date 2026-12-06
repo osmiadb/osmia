@@ -15,7 +15,7 @@ import (
 // SET of UPDATE, and SET of DO UPDATE, raise the counter of an
 // AUTO_INCREMENT column to the value that they write when it is at the
 // counter or above it, as INSERT does: the next number is above the written
-// value. A lower value leaves the counter. A table with TENANT BY raises
+// value. A lower value leaves the counter. A table with TENANT KEY raises
 // the counter of the tenant of the row, and the counter of another tenant
 // stays. An explicit NULL in an AUTO_INCREMENT column takes no number and
 // fails with NOT_NULL_VIOLATION.
@@ -106,7 +106,7 @@ func TestAnUpsertChangesTheRowOfATenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE profiles (id STRING, name STRING, PRIMARY KEY (id)) TENANT BY id"))
+			cl.execDDL(t, sqlStep("CREATE TABLE profiles (id STRING, name STRING, PRIMARY KEY (id), TENANT KEY (id))"))
 			const upsert = "INSERT INTO profiles (name) VALUES (?) ON CONFLICT (id) DO UPDATE SET name = excluded.name"
 			cl.batchIn(t, "t1", sqlStep(upsert, stringValue("a")))
 			cl.batchIn(t, "t1", sqlStep(upsert, stringValue("b")))

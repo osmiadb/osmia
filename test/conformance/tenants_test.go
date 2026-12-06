@@ -10,7 +10,7 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 )
 
-// The tests in this file declare tables with TENANT BY, and run statements
+// The tests in this file declare tables with TENANT KEY, and run statements
 // in transactions and queries with a tenant ID and without one.
 
 // inTenant returns the request of a batch of the statements steps with the
@@ -59,7 +59,7 @@ func (c *client) checkIn(t *testing.T, tenant, sql string, columns []*osmiav1.Co
 
 // checkQueryIn runs the query sql with Query and the tenant ID tenant, and
 // fails the test when it does not return columns and want. Use this for
-// CROSS TENANT reads with no tenant ID on TENANT BY tables or system.table_tenants.
+// CROSS TENANT reads with no tenant ID on TENANT KEY tables or system.table_tenants.
 func (c *client) checkQueryIn(t *testing.T, tenant, sql string, columns []*osmiav1.Column, want []*osmiav1.Row, ordered bool) {
 	t.Helper()
 	c.checkQueryParamsIn(t, tenant, sql, nil, columns, want, ordered)
@@ -79,7 +79,7 @@ func (c *client) checkQueryParamsIn(t *testing.T, tenant, sql string, params []*
 
 // The table invoices has the tenant column tenant_id, and plans has none.
 const (
-	createInvoices = "CREATE TABLE invoices (tenant_id STRING, id INT64, amount INT64, PRIMARY KEY (id)) TENANT BY tenant_id"
+	createInvoices = "CREATE TABLE invoices (tenant_id STRING, id INT64, amount INT64, PRIMARY KEY (id), TENANT KEY (tenant_id))"
 	createPlans    = "CREATE TABLE plans (id INT64, name STRING, PRIMARY KEY (id))"
 )
 
@@ -96,13 +96,13 @@ func invoice(tenant string, id, amount int64) *osmiav1.Row {
 }
 
 // A transaction with a tenant ID reads and writes only the rows of its
-// tenant in a table with TENANT BY: SELECT, UPDATE, DELETE, and TRUNCATE
+// tenant in a table with TENANT KEY: SELECT, UPDATE, DELETE, and TRUNCATE
 // TABLE see no row of another tenant, and the primary key is unique in each
 // tenant. INSERT fills
 // the tenant column that it does not name with the tenant ID. A transaction
 // and a query without a tenant ID read and write the rows of every tenant,
 // and ORDER BY orders them over the tenants. Every transaction reads and
-// writes each row of a table without TENANT BY. An INT64 tenant column has
+// writes each row of a table without TENANT KEY. An INT64 tenant column has
 // the tenant ID of its decimal, so a tenant ID with a leading 0 is no
 // tenant of its rows.
 func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T) {
@@ -147,7 +147,7 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 			}
 			cl.checkQueryIn(t, "", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 0), invoice("a", 3, 31), invoice("b", 1, 10), invoice("b", 4, 40)}, false)
 
-			// A table without TENANT BY is shared and written/read without a tenant ID.
+			// A table without TENANT KEY is shared and written/read without a tenant ID.
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic')"))
 			if res := cl.batch(t, sqlStep("UPDATE plans SET name = 'pro'")); res[0].GetCount() != 1 {
 				t.Errorf("the UPDATE of the shared table has the count %d, want 1", res[0].GetCount())
@@ -156,7 +156,7 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 			cl.checkIn(t, "", "SELECT * FROM plans", plans, []*osmiav1.Row{values(int64Value(1), stringValue("pro"))}, false)
 
 			// An INT64 tenant column, which is also in the primary key.
-			cl.execDDL(t, sqlStep("CREATE TABLE members (org INT64, id INT64, PRIMARY KEY (org, id)) TENANT BY org"))
+			cl.execDDL(t, sqlStep("CREATE TABLE members (org INT64, id INT64, PRIMARY KEY (org, id), TENANT KEY (org))"))
 			cl.batchIn(t, "7", sqlStep("INSERT INTO members (id) VALUES (1)"))
 			cl.batchIn(t, "-7", sqlStep("INSERT INTO members (id) VALUES (1)"))
 			members := []*osmiav1.Column{{Name: "org", Type: "INT64"}, {Name: "id", Type: "INT64"}}
@@ -182,7 +182,7 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 // A statement of a transaction with a tenant ID cannot write a row of
 // another tenant, nor change the tenant of a row, nor change a definition.
 // A STRING tenant column takes only tenant IDs that follow the rule. TENANT
-// BY names one column of the table, of the type STRING, UUID, or INT64, which does
+// KEY names one column of the table, of the type STRING, UUID, or INT64, which does
 // not allow NULL. Each failure leaves no write.
 func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 	parallel(t)
@@ -197,11 +197,12 @@ func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 			mismatch := failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}
 
 			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "t.org"}},
-				sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id)) TENANT BY org"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org BOOL, id INT64, PRIMARY KEY (id)) TENANT BY org"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org Nullable(STRING), id INT64, PRIMARY KEY (id)) TENANT BY org"))
+				sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id), TENANT KEY (org))"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org BOOL, id INT64, PRIMARY KEY (id), TENANT KEY (org))"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org Nullable(STRING), id INT64, PRIMARY KEY (id), TENANT KEY (org))"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org STRING, team STRING, id INT64, PRIMARY KEY (id), TENANT KEY (org), TENANT KEY (team))"))
 
-			cl.execDDL(t, sqlStep(createInvoices), sqlStep("CREATE TABLE members (org INT64, id INT64, PRIMARY KEY (id)) TENANT BY org"))
+			cl.execDDL(t, sqlStep(createInvoices), sqlStep("CREATE TABLE members (org INT64, id INT64, PRIMARY KEY (id), TENANT KEY (org))"))
 			cl.batchIn(t, "a", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"))
 			longest := strings.Repeat("x", 128)
 			cl.batchIn(t, longest, sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 20)"))
@@ -259,16 +260,16 @@ func TestTheTenantOfARequestFollowsTheRuleOfTenantIDs(t *testing.T) {
 }
 
 // Two transactions with different tenant IDs do not conflict on a table with
-// TENANT BY: each reads and writes the keys of its tenant alone, also when it
+// TENANT KEY: each reads and writes the keys of its tenant alone, also when it
 // scans the whole table, or removes it with TRUNCATE TABLE. A transaction with no tenant ID that scans the
 // table reads the keys of every tenant, so it conflicts with a write of any
 // tenant. Transactions of one tenant conflict as other transactions do, and
-// so do transactions of different tenants on a table without TENANT BY.
+// so do transactions of different tenants on a table without TENANT KEY.
 // TRUNCATE TABLE ... FOR TENANT and PURGE TENANT write the keys of their
 // tenant alone: a scan of that tenant conflicts with them, also when it read
 // no row, and a scan of another tenant does not. The metrics count each
 // conflict.
-func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantBy(t *testing.T) {
+func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantKey(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entryPoints:    entryPoints,
@@ -278,7 +279,7 @@ func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantBy(t *test
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE t (tenant_id STRING, id INT64, n INT64, PRIMARY KEY (id)) TENANT BY tenant_id"),
+				sqlStep("CREATE TABLE t (tenant_id STRING, id INT64, n INT64, PRIMARY KEY (id), TENANT KEY (tenant_id))"),
 				sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"),
 			)
 			cl.batchIn(t, "a", sqlStep("INSERT INTO t (id, n) VALUES (1, 0)"))
@@ -389,7 +390,7 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 			)
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE accounts (org UUID, id INT64, PRIMARY KEY (org, id)) TENANT BY org"))
+			cl.execDDL(t, sqlStep("CREATE TABLE accounts (org UUID, id INT64, PRIMARY KEY (org, id), TENANT KEY (org))"))
 			cl.batchIn(t, a, sqlStep("INSERT INTO accounts (id) VALUES (1), (2)"))
 			cl.batchIn(t, b, sqlStep("INSERT INTO accounts (org, id) VALUES (?, 1)", uuidValue(b)))
 			accounts := []*osmiav1.Column{{Name: "org", Type: "UUID"}, {Name: "id", Type: "INT64"}}
@@ -417,10 +418,10 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 // ExecuteTx rejects mixing DDL or authentication statements with queries or
 // DML in either order, and rejects DDL or authentication with a tenant ID.
 // A transaction or Query with a tenant ID rejects shared tables, and a
-// non-DDL transaction without a tenant ID rejects TENANT BY tables, PURGE
+// non-DDL transaction without a tenant ID rejects TENANT KEY tables, PURGE
 // TENANT, and system.table_tenants. Query without a tenant ID reads shared
-// tables, TENANT BY tables (CROSS TENANT), and system.table_tenants, while
-// EXPLAIN of DML on a TENANT BY table without a tenant ID fails with
+// tables, TENANT KEY tables (CROSS TENANT), and system.table_tenants, while
+// EXPLAIN of DML on a TENANT KEY table without a tenant ID fails with
 // INVALID_REQUEST.
 func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 	parallel(t)
@@ -499,7 +500,7 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 			cl.checkIn(t, "a", "SELECT * FROM invoices", invoicesColumns, nil, false)
 			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (4, 40)"))
 
-			// 5. No-tenant ExecuteTx and Transaction reject TENANT BY, FOR TENANT, PURGE TENANT, and system.table_tenants.
+			// 5. No-tenant ExecuteTx and Transaction reject TENANT KEY, FOR TENANT, PURGE TENANT, and system.table_tenants.
 			for _, sql := range []string{
 				"SELECT * FROM invoices",
 				"INSERT INTO invoices (tenant_id, id, amount) VALUES ('a', 1, 10)",
@@ -515,13 +516,13 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				cl.failsIn(t, "", invalid, sqlStep(sql))
 			}
 
-			// 6. No-tenant Query reads shared, TENANT BY (CROSS TENANT), system.table_tenants,
-			//    and EXPLAIN SELECT on TENANT BY, but rejects EXPLAIN of DML on TENANT BY.
+			// 6. No-tenant Query reads shared, TENANT KEY (CROSS TENANT), system.table_tenants,
+			//    and EXPLAIN SELECT on TENANT KEY, but rejects EXPLAIN of DML on TENANT KEY.
 			cl.checkIn(t, "", "SELECT * FROM plans", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "STRING"}},
 				[]*osmiav1.Row{values(int64Value(1), stringValue("basic"))}, false)
 			cl.checkQueryIn(t, "", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("b", 4, 40)}, false)
 			if qgot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN SELECT * FROM invoices"}); qgot.code != 0 {
-				t.Errorf("Query of EXPLAIN SELECT on TENANT BY without tenant = %v, want success", qgot)
+				t.Errorf("Query of EXPLAIN SELECT on TENANT KEY without tenant = %v, want success", qgot)
 			}
 			for _, sql := range []string{
 				"EXPLAIN INSERT INTO invoices (tenant_id, id, amount) VALUES ('a', 1, 10)",

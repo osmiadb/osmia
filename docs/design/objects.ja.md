@@ -42,7 +42,7 @@ Table（通常テーブル・Append-Only テーブル）と Stream は、デー�
 | **読み出し** | `SELECT`（`WHERE` 句 / 索引） | `SELECT`（時間範囲・列指向 `GROUP BY` 集計） | 配信は Consumer。調査や、テーブルとの読み合わせには `SELECT ... FROM <stream>` |
 | **スキーマ方針** | 厳格な型付き列・制約 | 厳格な型付き列・`CHECK` 制約（列指向圧縮） | ペイロードは不透明なバイト列（スキーマ検証はアプリ責務） |
 | **寿命・回収** | 業務が続く限り（行と列の `TTL` でバックグラウンド自動削除・消去も可能） | 中長期（`TTL` で時間パーティション単位の自動削除） | 処理完了または短い期間で回収 |
-| **テナント隔離** | `TENANT BY <列>` で宣言する | `TENANT BY <列>` で宣言する | 各イベントが属性としてテナント ID を持つ |
+| **テナント隔離** | `TENANT KEY (<列>)` で宣言する | `TENANT KEY (<列>)` で宣言する | 各イベントが属性としてテナント ID を持つ |
 | **仕様** | [テーブル](tables.ja.md) | [Append-Only テーブル](tables.ja.md#append-only-テーブル)、[列指向ストレージ](columnar-storage.ja.md) | [Stream](streams.ja.md)、[Consumer](consumers.ja.md) |
 
 同一テナントの通常テーブル・Append-Only テーブル・Stream はすべて同じ Data Shard に配置され、1 つのトランザクションで原子的に更新・追記・`EMIT` できる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。イベントは、業務の意図として、状態を更新するトランザクションの中で明示的に `EMIT` する。Table への書き込みを自動でイベントに変換する仕組み（CDC やトリガー）は持たない。DB が自分でイベントを出すのは、Schedule の自動発火だけである（[Schedule](schedules.ja.md)）。

@@ -6,8 +6,8 @@ Table と Stream の関係および名前空間の規則は、[オブジェク�
 
 ```sql
 CREATE TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | <制約の定義> | <索引の定義> }, ...
-) [TENANT BY <列>] [TTL <timestamp式>];
+  { <列の定義> | <制約の定義> | <索引の定義> | TENANT KEY (<列>) }, ...
+) [TTL <timestamp式>];
 ```
 
 | 要素 | 構文 |
@@ -26,22 +26,23 @@ CREATE TABLE invoices (
   deleted_at Nullable(TIMESTAMP),
   PRIMARY KEY (id),
   UNIQUE (number),
-  CHECK (amount >= 0)
-) TENANT BY tenant_id;
+  CHECK (amount >= 0),
+  TENANT KEY (tenant_id)
+);
 ```
 
 * 列は名前と型を持つ。列は既定で `NULL` を許さない（[NULL](types.ja.md#null)）。
 * `DEFAULT <式>` で、挿入時に省略された場合の既定値を宣言できる。既定値には、定数式と `uuidv7()`、`uuidv4()`、`NOW()` を使える。同じ行の他の列は参照できない。
-* `TENANT BY <列>` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
+* `TENANT KEY (<列>)` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
 
 ## 主キー
 
 * すべてのテーブルは、`PRIMARY KEY` を 1 つ持たなければならない。主キーのないテーブルは作れない。
 * 主キーは、単一の列でも複数の列（複合主キー）でもよい。
 * 主キーに使える型は、[型の一覧と能力](types.ja.md#型の一覧と能力)に従う。`Nullable` の列は使えない。
-* `TENANT BY` を宣言したテーブルでは、主キーはテナントごとに一意となる（[宣言](tenants.ja.md#宣言)）。
-* 主キーの構成は、テーブルを作成した後に変更できない（[主キーと `TENANT BY`](schema-changes.ja.md#主キーと-tenant-by)）。
-* 主キーの列の値自体は `UPDATE` で変更できる。ただし `TENANT BY` の列は変更できない（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
+* `TENANT KEY` を宣言したテーブルでは、主キーはテナントごとに一意となる（[宣言](tenants.ja.md#宣言)）。
+* 主キーの構成は、テーブルを作成した後に変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。
+* 主キーの列の値自体は `UPDATE` で変更できる。ただし `TENANT KEY` の列は変更できない（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 * 主キーの大きさの上限は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 
 ## 制約
@@ -68,7 +69,7 @@ CREATE TABLE invoices (
 * `CREATE UNIQUE INDEX` は持たない。一意性の強制は、`CREATE TABLE` または `ALTER TABLE` の `UNIQUE` 制約に一本化する（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * ユニーク制約に使える型は、[型の一覧と能力](types.ja.md#型の一覧と能力)に従う。
 * `Nullable` の列を含む場合、複数の `NULL` は互いに異なるとみなし、重複として扱わない（[NULL](types.ja.md#null)）。
-* `TENANT BY` を宣言したテーブルでは、ユニーク制約はテナントごとに一意となる。
+* `TENANT KEY` を宣言したテーブルでは、ユニーク制約はテナントごとに一意となる。
 * 違反した場合はエラー（`UNIQUE_VIOLATION`）とする。
 
 ### `CHECK` 制約
@@ -86,16 +87,18 @@ CREATE TABLE customers (
   id        UUID DEFAULT uuidv7(),
   name      STRING,
   status    STRING,
-  PRIMARY KEY (id)
-) TENANT BY tenant_id;
+  PRIMARY KEY (id),
+  TENANT KEY (tenant_id)
+);
 
 CREATE TABLE invoices (
   tenant_id  STRING,
   id         UUID DEFAULT uuidv7(),
   customer   REF(customers),
   created_at TIMESTAMP DEFAULT NOW(),
-  PRIMARY KEY (id)
-) TENANT BY tenant_id;
+  PRIMARY KEY (id),
+  TENANT KEY (tenant_id)
+);
 
 CREATE TABLE invoice_lines (
   tenant_id STRING,
@@ -103,16 +106,18 @@ CREATE TABLE invoice_lines (
   line_no   INT64,
   sku       STRING,
   amount    DECIMAL(12, 2),
-  PRIMARY KEY (invoice, line_no)
-) TENANT BY tenant_id;
+  PRIMARY KEY (invoice, line_no),
+  TENANT KEY (tenant_id)
+);
 
 CREATE TABLE employees (
   tenant_id STRING,
   id        UUID DEFAULT uuidv7(),
   name      STRING,
   manager   Nullable(REF(employees)),
-  PRIMARY KEY (id)
-) TENANT BY tenant_id;
+  PRIMARY KEY (id),
+  TENANT KEY (tenant_id)
+);
 ```
 
 * 型が `REF(<テーブル>)` か `Nullable(REF(<テーブル>))` の列を、リンクと呼ぶ。リンクの値は、対象のテーブルの 1 行を指す。指される行を親、指す行を子と呼ぶ。型の規則は、[`REF`](types.ja.md#ref) にある。
@@ -166,8 +171,9 @@ CREATE TABLE invoices (
   PRIMARY KEY (id),
   INDEX (status),
   INDEX (created_at),
-  INDEX (tags)
-) TENANT BY tenant_id;
+  INDEX (tags),
+  TENANT KEY (tenant_id)
+);
 ```
 
 * 索引は**単一列のみ**とし、名前や `ASC` / `DESC` の並び順指定は持たない。複数列の複合セカンダリ索引は持たない。
@@ -213,14 +219,14 @@ CREATE TABLE users (
 * `AS (<式>) STORED` で、同じ行の他の列から計算した値を持つ列を宣言できる。値は書き込みのときに計算して保存する。
 * 生成列には、値を直接書き込めない。生成列は、後から普通の列に変えられる（[列の値を変換する](schema-changes.ja.md#列の値を変換する)）。
 * 式に使えるのは、同じ行の他の通常列と、決定論的な関数だけとする。別の生成列の参照（連鎖）、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリは使えない。
-* 生成列は主キー、`TENANT BY`、`AUTO_INCREMENT`、`DEFAULT` には使えない。
+* 生成列は主キー、`TENANT KEY`、`AUTO_INCREMENT`、`DEFAULT` には使えない。
 * 生成列には索引とユニーク制約を張れる。JSON、`Struct`、`Map` の中の値や配列に索引を張る手段、および特定の条件を満たす行だけを一意にする手段として使う。
 
 ## 自動採番
 
 * `AUTO_INCREMENT` を宣言した列は、挿入時に省略すると 1 から 1 ずつ増える値で採番する。
 * 宣言できる型は `INT64` と `UINT64` とする。`Nullable` の列には宣言できない。
-* `TENANT BY` を宣言したテーブルでは、テナントごとに 1 から採番する。宣言していないテーブルでは、テーブル全体で採番する。
+* `TENANT KEY` を宣言したテーブルでは、テナントごとに 1 から採番する。宣言していないテーブルでは、テーブル全体で採番する。
 * 値を明示して `INSERT` できる。明示された値が現在のカウンタ以上であれば、カウンタをその値へ進める（次の自動採番と衝突しないようにする）。
 * `UPDATE` と、[upsert](sql.ja.md#upsert) の `DO UPDATE` も、書いた値が現在のカウンタ以上であれば、`INSERT` と同じくカウンタをその値へ進める。
 * 明示した `NULL` は値であり、採番の要求ではない。列は `NULL` を許さないので、エラー（`NOT_NULL_VIOLATION`）とする。
@@ -241,8 +247,9 @@ CREATE TABLE sessions (
   id         UUID DEFAULT uuidv7(),
   expires_at TIMESTAMP,
   ...
-  PRIMARY KEY (id)
-) TENANT BY tenant_id
+  PRIMARY KEY (id),
+  TENANT KEY (tenant_id)
+)
 TTL expires_at;
 ```
 
@@ -265,7 +272,7 @@ tags    Array(STRING)    TTL created_at + INTERVAL '30 days' SET ARRAY[]
   * `Nullable` でない列に `SET NULL` は書けない（`TYPE_MISMATCH`）。
   * 暗黙のゼロ値や `DEFAULT` を流用せず、必ず `SET <式>` で明示する。`DATE` や `UUID` などの型で意図しない値に置き換わるのを防ぎ、`INSERT` 時に省略を許さない列にも列の TTL を宣言できるようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 * **列の TTL を宣言できない列：**
-  * 主キーの列、`TENANT BY` の列、`AUTO_INCREMENT` の列、生成列（`AS (...) STORED`）、および `Nullable` でないリンクの列（`REF(<テーブル>)`）には宣言できない（`INVALID_REQUEST`）。`Nullable(REF(<テーブル>))` の列には `SET NULL` だけを書ける。
+  * 主キーの列、`TENANT KEY` の列、`AUTO_INCREMENT` の列、生成列（`AS (...) STORED`）、および `Nullable` でないリンクの列（`REF(<テーブル>)`）には宣言できない（`INVALID_REQUEST`）。`Nullable(REF(<テーブル>))` の列には `SET NULL` だけを書ける。
   * `UNIQUE` 制約に含まれる列には `SET NULL` だけを書ける。`NULL` 以外の定数では 2 行目の期限切れで必ず重複するため、宣言の時点でエラー（`INVALID_REQUEST`）とする。
   * その列だけを参照する `CHECK` 制約があり、置換値で必ず `FALSE` になる場合は、宣言の時点でエラー（`INVALID_REQUEST`）とする。
 
@@ -291,9 +298,8 @@ Append-Only テーブルは、売上明細、課金イベント、監査ログ�
 
 ```sql
 CREATE APPEND ONLY TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | TIME INDEX (<列>) | <CHECK 制約> | INDEX (<列>) }, ...
+  { <列の定義> | TIME INDEX (<列>) | <CHECK 制約> | INDEX (<列>) | TENANT KEY (<列>) }, ...
 )
-[TENANT BY <列>]
 [TTL <timestamp式>];
 ```
 
@@ -308,9 +314,9 @@ CREATE APPEND ONLY TABLE order_facts (
   latency_ms  INT64,
   TIME INDEX (occurred_at),
   INDEX (order_id),
-  CHECK (amount >= 0)
+  CHECK (amount >= 0),
+  TENANT KEY (tenant_id)
 )
-TENANT BY tenant_id
 TTL occurred_at + INTERVAL '180 days';
 ```
 
@@ -326,12 +332,12 @@ TTL occurred_at + INTERVAL '180 days';
   * 索引に指定できる型は、`BOOL` を除く比較可能なスカラー型とする。`Array(T)`、`JSON`、`Struct`、`Map`、および `TIME INDEX` の列には張れない（指定した場合は `INVALID_REQUEST`）。
   * この索引は `=` と `IN` の絞り込み（不要な Row Group のスキップ）にだけ使い、範囲比較（`<`、`<=`、`>`、`>=`）や `ORDER BY` には使われない。読み取りの結果および競合の条件（`(tenant_id, time_index の範囲)`）は変えない。
   * 1 テーブルあたりの索引数の上限は通常テーブルと同じく 64 とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
-* `TENANT BY <列>`、`DEFAULT <式>`、`CHECK (<条件>)`、`AS (<式>) STORED` は通常テーブルと同じ規則で宣言できる。
+* `TENANT KEY (<列>)`、`DEFAULT <式>`、`CHECK (<条件>)`、`AS (<式>) STORED` は通常テーブルと同じ規則で宣言できる。
 * **`TTL <timestamp式>`** は省略できる（省略時は自動削除しない）。
   * 指定できる形は `<time_index列> + <正の INTERVAL 定数>` とし、期間の下限は [設定値の範囲](limits.ja.md#設定値の範囲) に従う（最小 `1 day`）。
   * Append-Only テーブルは追記専用で行を更新しないため、列の TTL（`TTL ... SET ...`）は持たない（指定した場合は `INVALID_REQUEST`）。
   * 期限を過ぎた時間パーティション（UTC 暦日単位）は、バックグラウンドでファイル単位に自動削除する（[列指向ストレージ](columnar-storage.ja.md#ttl-削除と範囲の削除)）。パーティション単位の削除であるため、期限到達から最大 24 時間は行が残って読み取りからも見える。厳密に直近 N 日だけを読み取る場合は `WHERE` 条件で絞り込む。
-* `APPEND ONLY` の有無、`TENANT BY`、および `TIME INDEX` は作成後に変更できない（[主キーと `TENANT BY`](schema-changes.ja.md#主キーと-tenant-by)）。`TTL` は `ALTER TABLE ... SET TTL` / `DROP TTL` でオンライン変更できる。
+* `APPEND ONLY` の有無、`TENANT KEY`、および `TIME INDEX` は作成後に変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。`TTL` は `ALTER TABLE ... SET TTL` / `DROP TTL` でオンライン変更できる。
 * Append-Only テーブルの 1 行の大きさの上限は **1 MiB** とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。添付ファイルのような大きな値は通常テーブルに保存し、その参照 ID を入れる。
 
 ### 操作の規則
@@ -349,16 +355,18 @@ CREATE TABLE products (
   id        UUID DEFAULT uuidv7(),
   name      STRING,
   category  STRING,
-  PRIMARY KEY (id)
-) TENANT BY tenant_id;
+  PRIMARY KEY (id),
+  TENANT KEY (tenant_id)
+);
 
 CREATE APPEND ONLY TABLE sale_facts (
   tenant_id   STRING,
   occurred_at TIMESTAMP DEFAULT NOW(),
   product_id  UUID,
   amount      DECIMAL(12, 2),
-  TIME INDEX (occurred_at)
-) TENANT BY tenant_id;
+  TIME INDEX (occurred_at),
+  TENANT KEY (tenant_id)
+);
 
 WITH by_product AS (
   SELECT f.product_id, sum(f.amount) AS amount

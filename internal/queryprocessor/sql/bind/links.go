@@ -18,8 +18,8 @@ import (
 // not exist gives OBJECT_NOT_FOUND, and every other broken rule
 // INVALID_REQUEST.
 //
-// The rules of a link keep it in its shard: a table with TENANT BY links
-// only to a table with TENANT BY, and a table without it only to a table
+// The rules of a link keep it in its shard: a table with TENANT KEY links
+// only to a table with TENANT KEY, and a table without it only to a table
 // without it. A link that does not allow NULL and points to its own table
 // is a cycle, and so is a cycle of such links among tables: the first row
 // of such a table cannot be written. A new table can point to the tables
@@ -168,8 +168,8 @@ func selfCycle(name, full string) error {
 // name with its namespace is full, and gives t the keys and the links that
 // they need. It is a step of CREATE TABLE.
 //
-// A generated column has no REF type. A link of a table with TENANT BY
-// points to a table with TENANT BY, and a link of a table without it to a
+// A generated column has no REF type. A link of a table with TENANT KEY
+// points to a table with TENANT KEY, and a link of a table without it to a
 // table without it. A link to t itself allows NULL. Each link whose values
 // the primary key of t does not begin with gets its key. A link to t itself
 // is a link that points to t. No table has more than maxLinksTo links that
@@ -225,7 +225,7 @@ func (b *binder) linksTo(id uint64) int {
 }
 
 // checkLinkTenant fails with INVALID_REQUEST when the link c of the table t,
-// whose name with its namespace is full, points to a table with TENANT BY
+// whose name with its namespace is full, points to a table with TENANT KEY
 // and t has none, or the other way: a link stays in the shard of its row.
 func (b *binder) checkLinkTenant(t *catalog.Table, c catalog.Column, full string) error {
 	target := c.Type.Target()
@@ -245,7 +245,7 @@ func (b *binder) checkLinkTenant(t *catalog.Table, c catalog.Column, full string
 		has, hasNot = target.Name, full
 	}
 	//msgcheck:allow the message holds the names of tables and a column, which the rule allows
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s points to the table %s; the table %s has TENANT BY and the table %s has none, and a REF points only to a table with TENANT BY from a table with TENANT BY, and to a table without it from a table without it", c.Name, full, target.Name, has, hasNot))
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s points to the table %s; the table %s has TENANT KEY and the table %s has none, and a REF points only to a table with TENANT KEY from a table with TENANT KEY, and to a table without it from a table without it", c.Name, full, target.Name, has, hasNot))
 }
 
 // writtenTable returns the table name, whose rows the statement writes, as

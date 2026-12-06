@@ -262,7 +262,7 @@ func TestTheServerBuildsTheViewsOfTheServerAndOfTheDefinitions(t *testing.T) {
 // the namespace zeta with no table, and returns the tables:
 //
 //	public.accounts (tn STRING, id INT64, note Nullable(STRING) DEFAULT 'x',
-//	  n INT64 AUTO_INCREMENT, PRIMARY KEY (id) TENANT BY tn), with two rows
+//	  n INT64 AUTO_INCREMENT, PRIMARY KEY (id), TENANT KEY (tn)), with two rows
 //	  of the tenant a and one of b
 //	public.empty (id INT64, PRIMARY KEY (id))
 //	billing.invoices (id INT64, total Nullable(DECIMAL(12, 2)), tags

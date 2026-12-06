@@ -309,8 +309,8 @@ type TableDescriptor struct {
 	MaxColumnId     uint32 `protobuf:"varint,4,opt,name=max_column_id,json=maxColumnId,proto3" json:"max_column_id,omitempty"`
 	MaxIndexId      uint32 `protobuf:"varint,5,opt,name=max_index_id,json=maxIndexId,proto3" json:"max_index_id,omitempty"`
 	MaxConstraintId uint32 `protobuf:"varint,6,opt,name=max_constraint_id,json=maxConstraintId,proto3" json:"max_constraint_id,omitempty"`
-	// The ID of the column of TENANT BY, or 0 when the table has no TENANT
-	// BY. The key of a row of a table with TENANT BY has the tenant ID that
+	// The ID of the column of TENANT KEY, or 0 when the table has no TENANT
+	// KEY. The key of a row of a table with TENANT KEY has the tenant ID that
 	// the value of this column gives, after the table ID.
 	//
 	// Skip: an old binary that skips this field applies each entry as a new

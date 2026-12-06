@@ -477,7 +477,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 	l := startLeader(t, e)
 	batch(t, l,
 		step("CREATE TABLE shared (id INT64, name STRING, PRIMARY KEY (id))"),
-		step("CREATE TABLE tenanted (tn STRING, id INT64, name STRING, PRIMARY KEY (id)) TENANT BY tn"),
+		step("CREATE TABLE tenanted (tn STRING, id INT64, name STRING, PRIMARY KEY (id), TENANT KEY (tn))"),
 	)
 	ta, err := tenant.Parse("a", "the tenant of the test")
 	if err != nil {
@@ -563,7 +563,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 	err = l.Query(t.Context(), ta, "SELECT * FROM shared", nil, &queryRows{})
 	wantInvalid("tenant Query shared", err, "")
 
-	// 6. No-tenant ExecuteTx / Transaction reject TENANT BY tables, PURGE TENANT, system.table_tenants.
+	// 6. No-tenant ExecuteTx / Transaction reject TENANT KEY tables, PURGE TENANT, system.table_tenants.
 	for _, sql := range []string{
 		"SELECT * FROM tenanted",
 		"INSERT INTO tenanted (tn, id, name) VALUES ('a', 2, 'x')",
@@ -579,7 +579,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		wantInvalid("no-tenant ExecuteTx "+sql, err, "0")
 	}
 
-	// 7. No-tenant Query allows CROSS TENANT SELECT / EXPLAIN SELECT, rejects EXPLAIN DML on TENANT BY.
+	// 7. No-tenant Query allows CROSS TENANT SELECT / EXPLAIN SELECT, rejects EXPLAIN DML on TENANT KEY.
 	if got := query(t, l, "SELECT * FROM tenanted"); len(got.Rows) != 1 {
 		t.Errorf("CROSS TENANT Query returned %d rows, want 1", len(got.Rows))
 	}

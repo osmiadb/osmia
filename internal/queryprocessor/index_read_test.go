@@ -252,7 +252,7 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l,
-		step("CREATE TABLE docs (id INT64, s STRING, tn STRING, PRIMARY KEY (id), INDEX (s)) TENANT BY tn"),
+		step("CREATE TABLE docs (id INT64, s STRING, tn STRING, PRIMARY KEY (id), INDEX (s), TENANT KEY (tn))"),
 	)
 	x, err := tenant.Parse("x", "the tenant of the test")
 	if err != nil {

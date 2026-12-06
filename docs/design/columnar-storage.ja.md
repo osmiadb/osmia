@@ -31,7 +31,7 @@
 
 * **時間パーティション：** `TIME INDEX` の値を UTC の暦日（1 日単位）で自動分割する。利用者にパーティション管理をさせない。
 * **パートファイル（`.cpart`）：** 1 つの `.cpart` は「1 シャード × 1 テーブル × 1 時間パーティション」に属する不変ファイルであり、中身全体の SHA-256 ハッシュをファイル名にする。
-* **物理ソート順：** `.cpart` の内部の行は、`(tenant_id, time_index, _seq)` の昇順で整列させる（`TENANT BY` のないテーブルは `(time_index, _seq)` の昇順。`_seq` の採番は [書き込み・スナップショット・併合](#書き込みスナップショット併合) にある）。
+* **物理ソート順：** `.cpart` の内部の行は、`(tenant_id, time_index, _seq)` の昇順で整列させる（`TENANT KEY` のないテーブルは `(time_index, _seq)` の昇順。`_seq` の採番は [書き込み・スナップショット・併合](#書き込みスナップショット併合) にある）。
 * **ファイル構成：**
   1. **ヘッダ：** フォーマット版、テーブル ID、パーティション日、スキーマ列 ID 一覧、総行数、Row Group 目次オフセット。
   2. **Row Group（8,192 行単位）：** 列ごとに連続した圧縮チャンク（`ColumnChunk`）を格納する。各列チャンクは独立した CRC32C チェックサムを持つ。
@@ -62,7 +62,7 @@
 
 位置づけ：規範
 
-* **内部連番（`_seq`）と Active MemPart：** シャードのリーダー（Adjudicator、段階 2）は、追記を確定するときに `(table_id, tenant_id)` ごと（`TENANT BY` のないテーブルは `table_id` ごと）に 1 から 1 ずつ増える内部連番 `_seq`（`UINT64`）を割り当て、各行の `_seq` と更新後のカウンタ値（KV Store の `columnar_seq` キー）を確定エントリに入れる（[責務と、その境界](architecture.ja.md#責務とその境界)）。カウンタはチェックポイント・再起動・シャード分割・`PIN TENANT` / `UNPIN TENANT` をまたいで保たれる。State Machine が `append_rows` エントリを受け取ると、メモリ上の `(table_id, partition_day)` 別バッファ（Active MemPart）へ `_seq` 付きで追記する。`_seq` は SQL の列としては公開せず、[ページング](api.ja.md#ページング)で同一 `time_index` の行の全順序を定める一意なキーとして使う（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
+* **内部連番（`_seq`）と Active MemPart：** シャードのリーダー（Adjudicator、段階 2）は、追記を確定するときに `(table_id, tenant_id)` ごと（`TENANT KEY` のないテーブルは `table_id` ごと）に 1 から 1 ずつ増える内部連番 `_seq`（`UINT64`）を割り当て、各行の `_seq` と更新後のカウンタ値（KV Store の `columnar_seq` キー）を確定エントリに入れる（[責務と、その境界](architecture.ja.md#責務とその境界)）。カウンタはチェックポイント・再起動・シャード分割・`PIN TENANT` / `UNPIN TENANT` をまたいで保たれる。State Machine が `append_rows` エントリを受け取ると、メモリ上の `(table_id, partition_day)` 別バッファ（Active MemPart）へ `_seq` 付きで追記する。`_seq` は SQL の列としては公開せず、[ページング](api.ja.md#ページング)で同一 `time_index` の行の全順序を定める一意なキーとして使う（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
 * **フラッシュ：** シャード内で MemPart に適用したデータ量がシャード単位の決定論的な閾値に達するか、シャードのチェックポイントが起きると、MemPart を凍結し `(tenant_id, time_index, _seq)` 順に並べて `.cpart` へ書き出して `fsync` する。
   * フラッシュ境界はシャードの適用履歴だけで決まる決定論的条件に限る（CL-3）。ノード全体で共有する Columnar MemPart 合計メモリ上限（64 MiB）はフラッシュ境界には使わず、上限到達時の書き込み待機（バックプレッシャ）にのみ使う（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **スナップショット（CL-2）：** ある `LSN` のスナップショットは、その時点で有効な `.cpart` の集合と、MemPart の適用済み位置を保持する。`.cpart` は不変なので、スナップショット保持中にバックグラウンド併合や書き直しが走っても読み取り結果は変わらない。

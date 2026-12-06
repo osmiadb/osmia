@@ -486,7 +486,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 	e.ddl(
 		step("CREATE TABLE plans (id INT64, name STRING, tier INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE plan_notes (id INT64, plan_id REF(plans), note STRING, PRIMARY KEY (id))"),
-		step("CREATE TABLE users (tn STRING, id INT64, name STRING, plan_id INT64, mgr Nullable(REF(users)), score INT64, PRIMARY KEY (id), INDEX (score)) TENANT BY tn"),
+		step("CREATE TABLE users (tn STRING, id INT64, name STRING, plan_id INT64, mgr Nullable(REF(users)), score INT64, PRIMARY KEY (id), INDEX (score), TENANT KEY (tn))"),
 	)
 
 	e.execShared(
@@ -531,19 +531,19 @@ func TestMultiViewEquivalence(t *testing.T) {
 		}
 	}
 
-	// 2. TENANT BY-only query opens Data Shards only (zero shard_0 views opened).
+	// 2. TENANT KEY-only query opens Data Shards only (zero shard_0 views opened).
 	e.resetCounters()
 	assertSameQuery(t, e, "SELECT tn, id, name, score FROM users")
 	if got := e.router.global.viewsOpened.Load(); got != 0 {
-		t.Errorf("TENANT BY-only query opened %d views on shard_0, want 0", got)
+		t.Errorf("TENANT KEY-only query opened %d views on shard_0, want 0", got)
 	}
 	for _, sh := range e.router.dataShards {
 		if got := sh.viewsOpened.Load(); got != 1 {
-			t.Errorf("TENANT BY-only query opened %d views on %s, want 1", got, sh.id)
+			t.Errorf("TENANT KEY-only query opened %d views on %s, want 1", got, sh.id)
 		}
 	}
 
-	// 3. Joins (shared + TENANT BY in both orders + self-join), GROUP BY, HAVING,
+	// 3. Joins (shared + TENANT KEY in both orders + self-join), GROUP BY, HAVING,
 	// DISTINCT, ORDER BY + LIMIT, WITH, UNION ALL, IN (<query>), ARRAY(<query>).
 	queries := []string{
 		"SELECT u.tn, u.id, (SELECT p.name FROM plans AS p WHERE p.id = u.plan_id) AS plan_name, (SELECT p.tier FROM plans AS p WHERE p.id = u.plan_id) AS tier FROM users AS u ORDER BY u.tn, u.id",
@@ -653,7 +653,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 
 func populateMultiItems(e *multiEnv, rowsPerShard int) map[string][]string {
 	e.t.Helper()
-	e.ddl(step("CREATE TABLE items (tn STRING, id INT64, body STRING, PRIMARY KEY (id)) TENANT BY tn"))
+	e.ddl(step("CREATE TABLE items (tn STRING, id INT64, body STRING, PRIMARY KEY (id), TENANT KEY (tn))"))
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
@@ -713,7 +713,7 @@ func TestMultiViewLimitAndCancelStopsSiblingScans(t *testing.T) {
 	}
 
 	// Byte-bounded chunk check (> 256 KiB per shard in < 1024 keys).
-	e.ddl(step("CREATE TABLE wide (tn STRING, id INT64, payload STRING, PRIMARY KEY (id)) TENANT BY tn"))
+	e.ddl(step("CREATE TABLE wide (tn STRING, id INT64, payload STRING, PRIMARY KEY (id), TENANT KEY (tn))"))
 	pad := strings.Repeat("w", 32<<10)
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
@@ -787,7 +787,7 @@ func (c *cancelAfterRows) Row([]types.Value) error {
 
 func TestMultiViewStatementMemoryParity(t *testing.T) {
 	e := newMultiEnv(t)
-	e.ddl(step("CREATE TABLE big (tn STRING, id INT64, payload STRING, PRIMARY KEY (id)) TENANT BY tn"))
+	e.ddl(step("CREATE TABLE big (tn STRING, id INT64, payload STRING, PRIMARY KEY (id), TENANT KEY (tn))"))
 
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	sids := shardmap.DefaultDataShardIDs()
@@ -851,7 +851,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	// Also verify GROUP BY, DISTINCT, IN (<query>), and ARRAY(<query>) exceed
 	// statement_memory identically across both MultiView and single store when
 	// holding > 64 MiB of distinct/grouped/array values across the 8 shards.
-	e.ddl(step("CREATE TABLE vals (tn STRING, id INT64, v STRING, PRIMARY KEY (id)) TENANT BY tn"))
+	e.ddl(step("CREATE TABLE vals (tn STRING, id INT64, v STRING, PRIMARY KEY (id), TENANT KEY (tn))"))
 	valChunk := strings.Repeat("v", 9<<20)
 	for i := range 8 {
 		e.execTenant(byShard[sids[i]][0], step("INSERT INTO vals (id, v) VALUES (?, ?)", i64(int64(i+1)), types.StringValue(fmt.Sprintf("%d_%s", i, valChunk))))
@@ -876,7 +876,7 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
 		step("CREATE TABLE shared_m (id INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE tenant_m (tn STRING, id INT64, PRIMARY KEY (id)) TENANT BY tn"),
+		step("CREATE TABLE tenant_m (tn STRING, id INT64, PRIMARY KEY (id), TENANT KEY (tn))"),
 	)
 	e.execShared(step("INSERT INTO shared_m (id) VALUES (1)"))
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
@@ -894,11 +894,11 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 		t.Errorf("osmia_queries_active{kind=QUERY} mid-query = %d, want 1", obs.seenActive)
 	}
 	if obs.seenGlobal != 0 {
-		t.Errorf("shard_0 inFlight during TENANT BY query = %d, want 0", obs.seenGlobal)
+		t.Errorf("shard_0 inFlight during TENANT KEY query = %d, want 0", obs.seenGlobal)
 	}
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		if obs.seenData[sid] != 1 {
-			t.Errorf("%s inFlight during TENANT BY query = %d, want 1", sid, obs.seenData[sid])
+			t.Errorf("%s inFlight during TENANT KEY query = %d, want 1", sid, obs.seenData[sid])
 		}
 	}
 	// After query ends, every shard and top-level counter returns to 0.
@@ -911,7 +911,7 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 		}
 	}
 
-	// SERVER_BUSY on shard_4 rejects TENANT BY query and releases sibling slots,
+	// SERVER_BUSY on shard_4 rejects TENANT KEY query and releases sibling slots,
 	// while a shared-only query (not touching shard_4) still succeeds.
 	e.router.byID["shard_4"].inFlightMax.Store(1)
 	releaseBusy, err := e.router.byID["shard_4"].BeginInFlight()
@@ -1081,7 +1081,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
 		step("CREATE TABLE shared_tbl (id INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE tenant_tbl (tid STRING, id INT64, PRIMARY KEY (id)) TENANT BY tid"),
+		step("CREATE TABLE tenant_tbl (tid STRING, id INT64, PRIMARY KEY (id), TENANT KEY (tid))"),
 	)
 
 	// Look up the catalog table IDs from Meta.
@@ -1253,7 +1253,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 		}
 	}
 
-	// 2. TENANT BY Get routes in O(1) strictly to the single owning Data Shard.
+	// 2. TENANT KEY Get routes in O(1) strictly to the single owning Data Shard.
 	e.resetCounters()
 	val, found, err := mv.Get(nil, tACtrKey)
 	if err != nil || !found || string(val) != "\x08\x02" {

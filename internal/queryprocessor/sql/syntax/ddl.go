@@ -23,6 +23,8 @@ func (p *parser) createTable() *CreateTable {
 			c.Constraints = append(c.Constraints, p.constraint(t.pos, nil))
 		case isWord(t, "INDEX") && p.peekAt(1).kind == tLParen:
 			c.Indexes = append(c.Indexes, p.indexDef())
+		case isWord(t, "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
+			c.TenantKeys = append(c.TenantKeys, p.tenantKey())
 		default:
 			c.Columns = append(c.Columns, p.columnDef())
 		}
@@ -32,10 +34,6 @@ func (p *parser) createTable() *CreateTable {
 		p.advance()
 	}
 	p.expect(tRParen)
-	if p.acceptKeyword("TENANT") {
-		p.expectKeyword("BY")
-		c.TenantBy = p.ident("the name of a column")
-	}
 	return c
 }
 
@@ -97,6 +95,16 @@ func (p *parser) indexDef() *IndexDef {
 	col := p.ident("the name of a column")
 	p.expect(tRParen)
 	return &IndexDef{At: at, Column: col}
+}
+
+// tenantKey parses TENANT KEY (<column>) and returns the column.
+func (p *parser) tenantKey() *Ident {
+	p.acceptKeyword("TENANT")
+	p.acceptKeyword("KEY")
+	p.expect(tLParen)
+	col := p.ident("the name of a column")
+	p.expect(tRParen)
+	return col
 }
 
 // dropTable parses DROP TABLE [IF EXISTS] <table> [CASCADE].

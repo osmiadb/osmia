@@ -40,7 +40,7 @@ OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consum
 * クエリ：`SELECT` は、テーブル、`FROM <stream>`、`dead_letters()`、`scheduled_events()`、`system.*` ビューを読む。仕様の正本は、[SQL のスコープ](#sql-のスコープ)、[`EXPLAIN`](#explain)、[Stream を読む](streams.ja.md#stream-を読む)、[システムビュー](system-views.ja.md)である。
 * テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む。`TRUNCATE TABLE` は、`FOR TENANT` を含む。仕様の正本は、[`upsert`](#upsert)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
 * Stream / Consumer 操作（DML）：`TRUNCATE STREAM` は、`FOR TENANT` を含む。`TRIGGER SCHEDULE` を含む。仕様の正本は、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
-* DDL：`CREATE / ALTER / DROP TABLE` と `CREATE APPEND ONLY TABLE` は、`TENANT BY`、`TIME INDEX`、`INDEX`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Raft 専用の `ExecuteTx` トランザクションとして実行し、対話型 `Transaction` やデータ DML とは混ぜられない（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
+* DDL：`CREATE / ALTER / DROP TABLE` と `CREATE APPEND ONLY TABLE` は、`TENANT KEY`、`TIME INDEX`、`INDEX`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Raft 専用の `ExecuteTx` トランザクションとして実行し、対話型 `Transaction` やデータ DML とは混ぜられない（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
 * 認証・権限：仕様の正本は、[認証と権限](security.ja.md)である。
 * 運用制御：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
 * トランザクション制御：`BEGIN` は、`FOR TENANT` を含む。`osmia sql` が解釈する。サーバーに送る文には書けない。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[API](api.ja.md)である。
@@ -133,7 +133,7 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
   3. **主キー・`UNIQUE` 制約の前方一致または全件走査：** 2 で使える単一列ビットマップ索引が 1 つもない場合、一番外側の `AND` の等しい条件と範囲の条件で先頭列から最も長く一致する主キーまたは `UNIQUE` 制約（同じ長さなら主キー、次いで名前がバイト順で前の `UNIQUE` 制約）を走査する。いずれも一致しなければ主キーで全件を走査する（ただし `ORDER BY` の列に単一列ビットマップ索引がある場合はその索引の順で読む）。
 * 選んだキーまたは `ORDER BY` 用の単一列索引の順に沿って走査し、条件に合う行が、主キーを補った `ORDER BY` の順か、その逆順に 1 回ずつ現れる読み取りを、キーの順に読める読み取りと呼ぶ。[ページング](api.ja.md#ページング)は、この読み取りを途中で打ち切り、続きから読める。
 * 選ぶキーと索引は、文の字面とスキーマと、リクエストがテナント ID を指定しているかどうかだけで決まる。パラメータの値、行の数、データには、よらない。そのため、`EXPLAIN` は、同じスキーマの下で、テナント ID の指定の有無が同じどの実行とも、同じキーと範囲を示す。読む範囲は競合の判定に使うので、利用者が実行の前に知れるようにするためである（[競合の条件](transactions.ja.md#競合の条件)）。
-  * テナント ID を指定していないリクエストの文は、`FROM` で `TENANT BY` を宣言したテーブルを読むとき、範囲を狭めずに主キーで読む。どのキーも、テナントごとにまとまっているためである。パスの読み取りは、これに当たらない。パスは、パスが始まる行のテナントの中で、1 つのキーを読む（[リンクとテナント](tenants.ja.md#リンクとテナント)）。利用者は、テナント ID を送るかどうかを知っており、`EXPLAIN` がこの読み方を示す。
+  * テナント ID を指定していないリクエストの文は、`FROM` で `TENANT KEY` を宣言したテーブルを読むとき、範囲を狭めずに主キーで読む。どのキーも、テナントごとにまとまっているためである。パスの読み取りは、これに当たらない。パスは、パスが始まる行のテナントの中で、1 つのキーを読む（[リンクとテナント](tenants.ja.md#リンクとテナント)）。利用者は、テナント ID を送るかどうかを知っており、`EXPLAIN` がこの読み方を示す。
 * 索引やユニーク制約を作ったり消したりすると、すでにある文が使うキーや索引が変わることがある。文が返す行の集合は、変わらない（[索引](tables.ja.md#索引)）。行の順序は、変わることがある（[行の順序](#行の順序)）。
 
 ## `EXPLAIN`
@@ -213,7 +213,7 @@ RETURNING value;
 ```
 
 * 構文は `ON CONFLICT (<列>) DO NOTHING` および `ON CONFLICT (<列>) DO UPDATE SET ... [WHERE ...]` とする。挿入しようとした値は `excluded.<列>` で参照する。
-* `ON CONFLICT (<列>)` には、主キーまたはユニーク制約で宣言した列を書く。宣言にないテナントキーの列は加えない。たとえば `TENANT BY id` と `PRIMARY KEY (id)` を宣言したテーブルでは、`ON CONFLICT (id)` と書く。
+* `ON CONFLICT (<列>)` には、主キーまたはユニーク制約で宣言した列を書く。宣言にないテナントキーの列は加えない。たとえば `TENANT KEY (id)` と `PRIMARY KEY (id)` を宣言したテーブルでは、`ON CONFLICT (id)` と書く。
 * 衝突を判定する列は、`DO NOTHING` のときだけ省略できる。省略すると、どのユニーク制約で衝突しても無視する。
 * `DO UPDATE SET` の式で、既存の行の列とも `excluded` の列とも読める列名には、テーブル名か `excluded` を付ける。付けない場合は、エラー（`INVALID_REQUEST`）とする。どちらの行を読むかを取り違えないようにするためである。
 * 挿入しようとした行は、衝突して `DO UPDATE` を実行する場合も、テーブルの行として正しくなければならない。`NULL` を許さない列をすべて与え、`CHECK` 制約を満たす。そうでなければ、文はエラーとなる。行が存在するかどうかで、文が失敗するかどうかが変わらないようにするためである。この行に[自動採番](tables.ja.md#自動採番)で与えた番号は、欠番になる。

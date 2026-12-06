@@ -118,7 +118,7 @@ const (
 	tenantMarkerTable       = "tn_marker"
 	ddlMarkerPrefix         = "ddl-m-"
 	createMarkerTable       = "CREATE TABLE " + markerTable + " (id INT64, PRIMARY KEY (id))"
-	createTenantMarkerTable = "CREATE TABLE " + tenantMarkerTable + " (g STRING, id INT64, PRIMARY KEY (id)) TENANT BY g"
+	createTenantMarkerTable = "CREATE TABLE " + tenantMarkerTable + " (g STRING, id INT64, PRIMARY KEY (id), TENANT KEY (g))"
 )
 
 // dataColumns are the columns of each unindexed table of the data of the load:
@@ -128,8 +128,8 @@ const (
 const (
 	dataColumns              = "(k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k))"
 	indexedDataColumns       = "(k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n))"
-	tenantDataColumns        = "(g STRING, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k)) TENANT BY g"
-	tenantIndexedDataColumns = "(g STRING, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n)) TENANT BY g"
+	tenantDataColumns        = "(g STRING, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), TENANT KEY (g))"
+	tenantIndexedDataColumns = "(g STRING, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n), TENANT KEY (g))"
 )
 
 // tenantTablePrefix begins the names of the tables of the data with a tenant

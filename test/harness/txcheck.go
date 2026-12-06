@@ -1144,9 +1144,9 @@ func sameDefinition(s *syntax.CreateTable, t *catalog.Table) error {
 	if !slices.Equal(got, pk) {
 		return fmt.Errorf("the primary key is %v in the descriptor, and %v in the statement", got, pk)
 	}
-	var tenantBy, gotTenant string
-	if s.TenantBy != nil {
-		tenantBy = s.TenantBy.Name
+	var tenantKey, gotTenant string
+	if len(s.TenantKeys) == 1 {
+		tenantKey = s.TenantKeys[0].Name
 	}
 	if t.HasTenant() {
 		i, ok := t.ColumnIndex(t.TenantColumn)
@@ -1155,8 +1155,8 @@ func sameDefinition(s *syntax.CreateTable, t *catalog.Table) error {
 		}
 		gotTenant = t.Columns[i].Name
 	}
-	if gotTenant != tenantBy {
-		return fmt.Errorf("the tenant column is %q in the descriptor, and %q in the statement", gotTenant, tenantBy)
+	if gotTenant != tenantKey {
+		return fmt.Errorf("the tenant column is %q in the descriptor, and %q in the statement", gotTenant, tenantKey)
 	}
 	return nil
 }

@@ -686,7 +686,7 @@ func isTableDataKind(k keys.Kind) bool {
 }
 
 // singleTenantRange checks whether [lower, upper) falls strictly within one
-// tenant's span of a TENANT BY table, returning that tenant ID in O(1).
+// tenant's span of a TENANT KEY table, returning that tenant ID in O(1).
 func singleTenantRange(k keys.Kind, lower, upper []byte) (string, bool) {
 	if upper == nil {
 		return "", false
@@ -1338,7 +1338,7 @@ func (mc *multiCursor) Close() error {
 }
 
 // SystemLookup scans the data keys of t across the owning shards ("shard_0"
-// for shared tables, "shard_1".."shard_8" for TENANT BY tables) without
+// for shared tables, "shard_1".."shard_8" for TENANT KEY tables) without
 // recording conflict reads.
 func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
 	if !t.HasTenant() {

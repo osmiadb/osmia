@@ -52,7 +52,7 @@ func TestImmediateDDLToInsertVisibilityAcrossShards(t *testing.T) {
 
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE sh_plans (id INT64, name STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE sh_items (tn STRING, id INT64, val INT64, PRIMARY KEY (id)) TENANT BY tn"),
+				sqlStep("CREATE TABLE sh_items (tn STRING, id INT64, val INT64, PRIMARY KEY (id), TENANT KEY (tn))"),
 			)
 
 			// Immediately insert into shard_0 (shared table) and two distinct
@@ -99,7 +99,7 @@ func TestMinCatalogVersionCatchUpAcrossShards(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 
 			got, _, hdrs := cl.execTxWithHeaders(t, sqlBatch(
-				"CREATE TABLE sh_mv_items (tn STRING, id INT64, v STRING, PRIMARY KEY (id)) TENANT BY tn",
+				"CREATE TABLE sh_mv_items (tn STRING, id INT64, v STRING, PRIMARY KEY (id), TENANT KEY (tn))",
 			))
 			if got.code != 0 {
 				t.Fatalf("DDL = %v", got)
@@ -145,7 +145,7 @@ func TestDistinctTenantShardsCommitConcurrentlyWhileSiblingShardIsHeld(t *testin
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE sh_conc (tn STRING, id INT64, val INT64, PRIMARY KEY (id)) TENANT BY tn"))
+			cl.execDDL(t, sqlStep("CREATE TABLE sh_conc (tn STRING, id INT64, val INT64, PRIMARY KEY (id), TENANT KEY (tn))"))
 
 			// Warm up both tenant shards before enabling batch_hold so only
 			// tenant[0]'s write stalls at the hold point.
@@ -192,7 +192,7 @@ func TestDistinctTenantShardsCommitConcurrentlyWhileSiblingShardIsHeld(t *testin
 }
 
 // TestMultiShardCrossTenantQueries exercises CROSS TENANT queries reading a
-// shared table (shard_0) and TENANT BY tables populated across multiple Data
+// shared table (shard_0) and TENANT KEY tables populated across multiple Data
 // Shards, including joins, aggregates, ORDER BY / LIMIT, and system.table_tenants.
 func TestMultiShardCrossTenantQueries(t *testing.T) {
 	parallel(t)
@@ -206,7 +206,7 @@ func TestMultiShardCrossTenantQueries(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE ct_tiers (id INT64, name STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE ct_usage (tn STRING, id INT64, tier_id INT64, units INT64, PRIMARY KEY (id)) TENANT BY tn"),
+				sqlStep("CREATE TABLE ct_usage (tn STRING, id INT64, tier_id INT64, units INT64, PRIMARY KEY (id), TENANT KEY (tn))"),
 			)
 
 			if got := cl.executeTx(t, sqlBatch(
@@ -233,7 +233,7 @@ func TestMultiShardCrossTenantQueries(t *testing.T) {
 					{Values: []*osmiav1.Value{int64Value(2), int64Value(200)}},
 				}, true)
 
-			// 2. Cross-shard subquery correlating TENANT BY table across shards with shared table (shard_0).
+			// 2. Cross-shard subquery correlating TENANT KEY table across shards with shared table (shard_0).
 			c.checkQuery(t, cl, "SELECT t.name, (SELECT SUM(u.units) FROM ct_usage AS u WHERE u.tier_id = t.id) AS total FROM ct_tiers AS t ORDER BY t.name",
 				[]*osmiav1.Column{{Name: "name", Type: "STRING"}, {Name: "total", Type: "Nullable(INT64)"}},
 				[]*osmiav1.Row{
@@ -282,7 +282,7 @@ func TestMultiShardCheckpointAndDiskRecovery(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE rec_global (id INT64, body STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE rec_items (tn STRING, id INT64, body STRING, PRIMARY KEY (id)) TENANT BY tn"),
+				sqlStep("CREATE TABLE rec_items (tn STRING, id INT64, body STRING, PRIMARY KEY (id), TENANT KEY (tn))"),
 			)
 			before := walSegments(t, s.dataDir)
 			payload := strings.Repeat("r", 900)
@@ -341,7 +341,7 @@ func TestShardAndCommitLogMetricsAreExported(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE met_items (tn STRING, id INT64, PRIMARY KEY (id)) TENANT BY tn"),
+				sqlStep("CREATE TABLE met_items (tn STRING, id INT64, PRIMARY KEY (id), TENANT KEY (tn))"),
 			)
 			for _, tn := range tenants {
 				if got := cl.executeTx(t, inTenant(tn, sqlStep("INSERT INTO met_items (id) VALUES (1)"))); got.code != 0 {

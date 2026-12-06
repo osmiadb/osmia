@@ -665,8 +665,9 @@ type CreateTable struct {
 	Columns     []*ColumnDef
 	Constraints []*Constraint
 	Indexes     []*IndexDef
-	// TenantBy is nil when the statement has no TENANT BY.
-	TenantBy *Ident
+	// TenantKeys are the columns of the TENANT KEY declarations, in their
+	// order. A valid statement has at most one.
+	TenantKeys []*Ident
 }
 
 // IndexDef defines a single-column inline index inside CREATE TABLE:

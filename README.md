@@ -31,7 +31,7 @@ Save data, publish events, and schedule future work in one atomic transaction. D
 | --- | --- |
 | Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, plus retries, ordering keys, and SQL-queryable DLQ |
 | Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, and row/column `TTL` |
-| `WHERE tenant_id = ?`, noisy-neighbor guards, and manual sharding | `TENANT BY` isolation, built-in per-tenant fairness and quotas, and automatic sharding |
+| `WHERE tenant_id = ?`, noisy-neighbor guards, and manual sharding | `TENANT KEY` isolation, built-in per-tenant fairness and quotas, and automatic sharding |
 | Separate analytics DB for in-app dashboards and audit logs | Built-in `APPEND ONLY` columnar tables with automatic `TTL` |
 | Slow `OFFSET` queries and hand-rolled cursor pagination | Native forward and backward cursor pagination on every query |
 | Composite-index explosion, query-plan surprises, and index hints | Single-column `INDEX (<column>)` declared in `CREATE TABLE`, combined automatically at read time |
@@ -49,7 +49,7 @@ OsmiaDB organizes everything into five first-class objects inside SQL namespaces
 | **Consumer** (`CREATE CONSUMER`) | Delivery worker group | Subscribes to a Stream with retries, `ORDERING KEY` serialization, per-tenant fairness, and a built-in DLQ |
 | **Schedule** (`CREATE SCHEDULE`) | Recurring trigger | Fires cron-based events into a Stream on schedule, with `PAUSE` / `RESUME` and manual `TRIGGER SCHEDULE` |
 
-A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization. `TENANT BY` isolates every table, history table, and stream in that tenant, and millions of idle tenants cost nothing.
+A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization. `TENANT KEY` isolates every table, history table, and stream in that tenant, and millions of idle tenants cost nothing.
 
 ## Everything declared in SQL
 
@@ -63,8 +63,9 @@ CREATE TABLE projects (
   tenant_id STRING,
   id        UUID DEFAULT uuidv7(),
   name      STRING,
-  PRIMARY KEY (id)
-) TENANT BY tenant_id;
+  PRIMARY KEY (id),
+  TENANT KEY (tenant_id)
+);
 
 CREATE TABLE tasks (
   tenant_id  STRING,
@@ -78,8 +79,9 @@ CREATE TABLE tasks (
   PRIMARY KEY (id),
   UNIQUE (number),
   INDEX (status),                    -- single-column index (no name, no ASC/DESC)
-  INDEX (created_at)
-) TENANT BY tenant_id;
+  INDEX (created_at),
+  TENANT KEY (tenant_id)
+);
 
 CREATE TABLE subtasks (
   tenant_id STRING,
@@ -87,8 +89,9 @@ CREATE TABLE subtasks (
   seq       INT64,
   title     STRING,
   done      BOOL DEFAULT FALSE,
-  PRIMARY KEY (task, seq)
-) TENANT BY tenant_id;
+  PRIMARY KEY (task, seq),
+  TENANT KEY (tenant_id)
+);
 
 -- Historical facts: append-only columnar table with automatic TTL cleanup
 CREATE APPEND ONLY TABLE activity_logs (
@@ -97,8 +100,9 @@ CREATE APPEND ONLY TABLE activity_logs (
   task_id     UUID,
   action      STRING,
   TIME INDEX (occurred_at),
-  INDEX (task_id)
-) TENANT BY tenant_id
+  INDEX (task_id),
+  TENANT KEY (tenant_id)
+)
 TTL occurred_at + INTERVAL '180 days';
 
 -- Async actions: durable event streams and a consumer for background workers
@@ -203,7 +207,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### Multi-tenancy built in from day one
 
-* **Isolation you cannot forget.** Declare `TENANT BY` once. A tenant transaction can read and write only that tenant's rows, history, and events. Cross-tenant reads require a dedicated privilege, and cross-tenant write transactions are disallowed.
+* **Isolation you cannot forget.** Declare `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events. Cross-tenant reads require a dedicated privilege, and cross-tenant write transactions are disallowed.
 * **Per-tenant numbering and constraints.** `AUTO_INCREMENT` starts from 1 for each tenant, and `UNIQUE` constraints apply within each tenant.
 * **Built-in noisy-neighbor protection.** Because event delivery, concurrency limits, and storage caps are managed per tenant inside the database, a traffic spike from one heavy tenant does not starve or block everyone else. You do not have to build per-tenant queues, custom fair schedulers, or throttling glue in your app.
 * **Zero cost for idle tenants.** Adding a tenant creates no tables, queues, or workers, so millions of idle tenants cost nothing.

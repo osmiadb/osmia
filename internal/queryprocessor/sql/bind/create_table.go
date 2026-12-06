@@ -23,8 +23,8 @@ const defaultPrimaryKeyName = "_pkey"
 const reservedPrefix = "_"
 
 // bindCreateTable binds CREATE TABLE [IF NOT EXISTS] <table> (<column>
-// <type>, ..., [CONSTRAINT <name>] PRIMARY KEY (<column>, ...)) [TENANT BY
-// <column>]. It reads the names of the namespace and of the table through
+// <type>, ..., [CONSTRAINT <name>] PRIMARY KEY (<column>, ...) [, TENANT KEY
+// (<column>)]). It reads the names of the namespace and of the table through
 // Reads, so the transaction reads that the name is not used. With IF NOT
 // EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
@@ -84,7 +84,7 @@ func (b *binder) bindDropTable(s *syntax.DropTable) (Statement, error) {
 // rule of the names of objects. Two columns with one name give
 // OBJECT_ALREADY_EXISTS, as the name of an object that exists does.
 //
-// It binds the columns, the primary key, and TENANT BY, and then passes the
+// It binds the columns, the primary key, and TENANT KEY, and then passes the
 // definition to each step of tableSteps, in order.
 func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.Table, error) {
 	short := s.Name.Name.Name
@@ -160,10 +160,15 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 	if err := t.SetPrimaryKey(pkName, ids); err != nil {
 		return nil, err
 	}
-	if s.TenantBy != nil {
-		if err := setTenantColumn(t, s.TenantBy.Name, short, full); err != nil {
+	switch len(s.TenantKeys) {
+	case 0:
+	case 1:
+		if err := setTenantColumn(t, s.TenantKeys[0].Name, short, full); err != nil {
 			return nil, err
 		}
+	default:
+		//msgcheck:allow the name of a table is allowed in an error
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has two tenant keys; a table has one", full))
 	}
 	for _, step := range b.tableSteps() {
 		if err := step(t, s, full); err != nil {
@@ -180,7 +185,7 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 type tableStep func(t *catalog.Table, s *syntax.CreateTable, full string) error
 
 // tableSteps returns the steps of the bind of CREATE TABLE after its
-// columns, its primary key, and TENANT BY, in their order. Each step is in
+// columns, its primary key, and TENANT KEY, in their order. Each step is in
 // the file of its area.
 func (b *binder) tableSteps() []tableStep {
 	return []tableStep{b.links, b.columnExpressions, b.autoIncrementColumns, b.uniqueConstraints, b.indexes, b.checkConstraints}
@@ -240,7 +245,7 @@ func constraintName(t *catalog.Table, name *syntax.Ident, given, short, full str
 }
 
 // setTenantColumn makes the column name the tenant column of t: the column
-// of TENANT BY. The column is STRING, UUID, or INT64, and does not allow NULL. The
+// of TENANT KEY. The column is STRING, UUID, or INT64, and does not allow NULL. The
 // column can also be a column of the primary key. short and full are the
 // name of the table without and with its namespace.
 func setTenantColumn(t *catalog.Table, name, short, full string) error {
@@ -252,10 +257,10 @@ func setTenantColumn(t *catalog.Table, name, short, full string) error {
 	switch {
 	case !tenant.ColumnKind(col.Type.Kind()):
 		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT BY of the table %s has the type %s; the column of TENANT BY has the type STRING, UUID, or INT64", col.Name, full, col.Type))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s has the type %s; the column of TENANT KEY has the type STRING, UUID, or INT64", col.Name, full, col.Type))
 	case col.Type.Nullable():
 		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT BY of the table %s allows NULL; the column of TENANT BY does not allow NULL", col.Name, full))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s allows NULL; the column of TENANT KEY does not allow NULL", col.Name, full))
 	}
 	t.TenantColumn = col.ID
 	return nil

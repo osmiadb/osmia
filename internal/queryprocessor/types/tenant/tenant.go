@@ -1,5 +1,5 @@
 // Package tenant holds the tenant ID: the value that puts a row of a table
-// with TENANT BY, and a transaction, in one tenant.
+// with TENANT KEY, and a transaction, in one tenant.
 //
 // A tenant ID comes from two places. A request gives the tenant ID of its
 // transaction as a string. The server parses it once, with Parse, and passes

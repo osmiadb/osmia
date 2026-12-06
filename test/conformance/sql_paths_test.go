@@ -534,9 +534,9 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, linkSteps(
-				"CREATE TABLE customers (tenant_id STRING, id INT64, name STRING, PRIMARY KEY (id)) TENANT BY tenant_id",
-				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer REF(customers), PRIMARY KEY (id)) TENANT BY tenant_id",
-				"CREATE TABLE lines (tenant_id STRING, invoice REF(invoices), n INT64, PRIMARY KEY (invoice, n)) TENANT BY tenant_id",
+				"CREATE TABLE customers (tenant_id STRING, id INT64, name STRING, PRIMARY KEY (id), TENANT KEY (tenant_id))",
+				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer REF(customers), PRIMARY KEY (id), TENANT KEY (tenant_id))",
+				"CREATE TABLE lines (tenant_id STRING, invoice REF(invoices), n INT64, PRIMARY KEY (invoice, n), TENANT KEY (tenant_id))",
 			)...)
 			cl.batchIn(t, "t1", linkSteps(
 				"INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 1, 'a1')",

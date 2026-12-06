@@ -219,7 +219,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 `system` 名前空間の各ビュー（[システムビュー](system-views.ja.md)）の閲覧権限と見える行の範囲は [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb)（`access_rules` と各ビューの `access`）にある。
 
-* テナント別のビューを読む、`TENANT BY tenant` を宣言したテーブルの規則は、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)にある。
+* テナント別のビューを読む、`TENANT KEY (tenant)` を宣言したテーブルの規則は、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)にある。
 * 同じ認証情報かどうかは、[認証情報の見分け方](#認証情報の見分け方)で見分ける。
 * テナントに縛られた JWT が読めるのは、テナント別のビューと、`system.jobs` と `system.queries` の自分の行だけである。それ以外のビューを読もうとした場合は、エラー（`PERMISSION_DENIED`）とする。テナントに渡したトークンで、他のテナントの存在や規模が分からないようにするためである。全体集計のビューには、全テナントを合わせた量が現れる。
 

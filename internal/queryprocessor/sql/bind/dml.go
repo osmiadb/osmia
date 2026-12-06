@@ -185,7 +185,7 @@ func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]in
 		}
 		if t.Def.Columns[pos].ID == t.Def.TenantColumn {
 			//msgcheck:allow the names of a column and a table are allowed in an error
-			return nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s, which is the column of TENANT BY of the table %s; the tenant of a row does not change", a.Column.Name, t.Name))
+			return nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s, which is the column of TENANT KEY of the table %s; the tenant of a row does not change", a.Column.Name, t.Name))
 		}
 		targets[i] = pos
 		var err error
@@ -222,7 +222,7 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 
 // bindTruncateTable binds TRUNCATE TABLE <table> [FOR TENANT <expression>].
 // The statement only uses the definition of the table, as DELETE does. FOR
-// TENANT fails with INVALID_REQUEST on a table without TENANT BY.
+// TENANT fails with INVALID_REQUEST on a table without TENANT KEY.
 func (b *binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
 	t, err := b.useTable(s.Table)
 	if err != nil {
@@ -234,7 +234,7 @@ func (b *binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
 	}
 	if !t.Def.HasTenant() {
 		//msgcheck:allow the name of a table is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has no TENANT BY, so TRUNCATE TABLE cannot name a tenant with FOR TENANT", t.Name))
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has no TENANT KEY, so TRUNCATE TABLE cannot name a tenant with FOR TENANT", t.Name))
 	}
 	if out.Tenant, err = b.tenantID(s.Tenant, "FOR TENANT"); err != nil {
 		return nil, err

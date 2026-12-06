@@ -18,7 +18,7 @@ import (
 const statementsPath = "defs/statements.txtpb"
 
 // The rule of the access tenant: a view of that access is read by the rules
-// of a table that declares TENANT BY tenant, so it has the column tenant.
+// of a table that declares TENANT KEY (tenant), so it has the column tenant.
 const (
 	tenantAccess = "tenant"
 	tenantColumn = "tenant"
@@ -253,7 +253,7 @@ func (l *systemViewList) readView(m protoreflect.Message, s systemViewSchema, ty
 		}
 	}
 	if v.access.name == tenantAccess && !slices.ContainsFunc(cols, func(c *columnDef) bool { return c.name == tenantColumn }) {
-		return nil, fmt.Errorf("system.%s has the access %s, but no column %s; a view of that access is read by the rules of a table that declares TENANT BY %s", v.name, tenantAccess, tenantColumn, tenantColumn)
+		return nil, fmt.Errorf("system.%s has the access %s, but no column %s; a view of that access is read by the rules of a table that declares TENANT KEY (%s)", v.name, tenantAccess, tenantColumn, tenantColumn)
 	}
 	return v, nil
 }

@@ -9,7 +9,7 @@ accesses {
 accesses {
   name: "tenant"
   title: "Per tenant"
-  description: "Read by the rules of a table that declares `TENANT BY tenant`. A transaction or `Query` with a tenant ID sees only the rows of its tenant. A `Query` without a tenant ID sees every row, and needs the privilege to read across tenants. `monitor` reads every row without that privilege"
+  description: "Read by the rules of a table that declares `TENANT KEY (tenant)`. A transaction or `Query` with a tenant ID sees only the rows of its tenant. A `Query` without a tenant ID sees every row, and needs the privilege to read across tenants. `monitor` reads every row without that privilege"
 }
 accesses {
   name: "owner"
@@ -80,7 +80,7 @@ views {
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "table_name" type: "STRING" description: "The name of the table" }
-  columns { name: "tenant_column" type: "STRING" nullable: true description: "The name of the column that `TENANT BY` declares. `NULL` for a table that does not declare `TENANT BY`" }
+  columns { name: "tenant_column" type: "STRING" nullable: true description: "The name of the column that `TENANT KEY` declares. `NULL` for a table that does not declare `TENANT KEY`" }
   columns { name: "row_count" type: "UINT64" description: "The number of the rows (an estimate)" }
   columns { name: "size_bytes" type: "UINT64" description: "The total size of the table and its indexes, in bytes" }
   columns { name: "table_kind" type: "STRING" description: "`'STANDARD'` (a standard table) or `'APPEND_ONLY'` (an Append-Only table)" }

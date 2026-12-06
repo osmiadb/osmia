@@ -194,21 +194,7 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, s)
 		}
 		if n.OrderBy != nil {
-			order := []string{}
-			for _, o := range n.OrderBy {
-				s := dump(o.Expr)
-				if o.Desc {
-					s += " desc"
-				}
-				switch o.Nulls {
-				case NullsFirst:
-					s += " nulls-first"
-				case NullsLast:
-					s += " nulls-last"
-				}
-				order = append(order, s)
-			}
-			items = append(items, "(order-by "+strings.Join(order, ", ")+")")
+			items = append(items, "(order-by "+orderItems(n.OrderBy)+")")
 		}
 		if n.Limit != nil {
 			items = append(items, "(limit "+dump(n.Limit)+")")
@@ -367,6 +353,81 @@ func dumpTo(b *strings.Builder, n any) {
 		list("truncate-table", items...)
 	case *PurgeTenant:
 		list("purge-tenant", n.Tenant)
+	case *CreateStream:
+		items := []any{}
+		if n.IfNotExists {
+			items = append(items, "if-not-exists")
+		}
+		items = append(items, n.Name)
+		if n.Settings != nil {
+			items = append(items, settings(n.Settings))
+		}
+		list("create-stream", items...)
+	case *AlterStream:
+		list("alter-stream", n.Name, settings(n.Settings))
+	case *DropStream:
+		items := []any{}
+		if n.IfExists {
+			items = append(items, "if-exists")
+		}
+		items = append(items, n.Name)
+		if n.Cascade {
+			items = append(items, "cascade")
+		}
+		list("drop-stream", items...)
+	case *TruncateStream:
+		items := []any{n.Stream}
+		switch {
+		case n.Tenant != nil:
+			items = append(items, "(for-tenant "+dump(n.Tenant)+")")
+		case n.NoTenant:
+			items = append(items, "for-no-tenant")
+		}
+		list("truncate-stream", items...)
+	case *Emit:
+		items := []any{n.Stream, "(type " + dump(n.Type) + ")"}
+		if n.Tenant != nil {
+			items = append(items, "(tenant "+dump(n.Tenant)+")")
+		}
+		if n.OrderingKey != nil {
+			items = append(items, "(ordering-key "+dump(n.OrderingKey)+")")
+		}
+		if n.Headers != nil {
+			hs := make([]string, len(n.Headers))
+			for i, h := range n.Headers {
+				hs[i] = dump(h.Name) + " = " + dump(h.Value)
+			}
+			items = append(items, "(headers "+strings.Join(hs, ", ")+")")
+		}
+		items = append(items, "(payload "+dump(n.Payload)+")")
+		if v := n.Visibility; v != nil {
+			s := "(visible-" + map[bool]string{false: "at", true: "after"}[v.After] + " " + dump(v.Time)
+			if v.Named != nil {
+				s += " (named " + dump(v.Named) + ")"
+			}
+			switch v.OnConflict {
+			case ConflictIgnore:
+				s += " on-conflict-ignore"
+			case ConflictReject:
+				s += " on-conflict-reject"
+			}
+			items = append(items, s+")")
+		}
+		if n.From != nil {
+			from := []any{n.From.First}
+			if n.From.Unnest != nil {
+				from = append(from, n.From.Unnest)
+			}
+			items = append(items, "(from "+dumpList(from)+")")
+		}
+		if n.Where != nil {
+			items = append(items, "(where "+dump(n.Where)+")")
+		}
+		if n.OrderBy != nil {
+			items = append(items, "(order-by "+orderItems(n.OrderBy)+")")
+		}
+		items = appendTail(items, n.Returning, false)
+		list("emit", items...)
 	case *Explain:
 		list("explain", n.Statement)
 	case *Unparsed:
@@ -456,4 +517,30 @@ func appendTail(items []any, returning []*SelectItem, background bool) []any {
 		items = append(items, "in-background")
 	}
 	return items
+}
+
+func orderItems(list []*OrderItem) string {
+	order := make([]string, len(list))
+	for i, o := range list {
+		s := dump(o.Expr)
+		if o.Desc {
+			s += " desc"
+		}
+		switch o.Nulls {
+		case NullsFirst:
+			s += " nulls-first"
+		case NullsLast:
+			s += " nulls-last"
+		}
+		order[i] = s
+	}
+	return strings.Join(order, ", ")
+}
+
+func settings(list []*Setting) string {
+	s := make([]string, len(list))
+	for i, st := range list {
+		s[i] = dump(st.Name) + " = " + dump(st.Value)
+	}
+	return "(settings " + strings.Join(s, ", ") + ")"
 }

@@ -1,0 +1,239 @@
+package syntax
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestStreamStatements(t *testing.T) {
+	tests := []struct {
+		sql, want string
+	}{
+		// CREATE STREAM.
+		{"CREATE STREAM events", "(create-stream events)"},
+		{
+			"create stream if not exists app.domain_events (retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = 5, m = -1);",
+			"(create-stream if-not-exists app.domain_events (settings retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = 5, m = (neg 1)))",
+		},
+		{"CREATE STREAM if", "(create-stream if)"},
+		{"CREATE STREAM s (a = ?, b = f(1))", "(create-stream s (settings a = ?0, b = (call f 1)))"},
+
+		// ALTER STREAM.
+		{"ALTER STREAM s SET (max_age = NULL)", "(alter-stream s (settings max_age = NULL))"},
+		{"alter stream app.s set (on_full = 'DROP_OLDEST', max_size = '1.5 GiB')", "(alter-stream app.s (settings on_full = 'DROP_OLDEST', max_size = '1.5 GiB'))"},
+
+		// DROP STREAM.
+		{"DROP STREAM s", "(drop-stream s)"},
+		{"drop stream if exists app.s cascade;", "(drop-stream if-exists app.s cascade)"},
+		{"DROP STREAM if", "(drop-stream if)"},
+
+		// TRUNCATE STREAM.
+		{"TRUNCATE STREAM domain_events", "(truncate-stream domain_events)"},
+		{"truncate stream app.e for tenant ?", "(truncate-stream app.e (for-tenant ?0))"},
+		{"TRUNCATE STREAM e FOR TENANT 'tenant_42'", "(truncate-stream e (for-tenant 'tenant_42'))"},
+		{"TRUNCATE STREAM e FOR NO TENANT;", "(truncate-stream e for-no-tenant)"},
+
+		// EMIT.
+		{"EMIT INTO s TYPE 'a' PAYLOAD ?", "(emit s (type 'a') (payload ?0))"},
+		{
+			"emit into app.s type ? tenant ? ordering key 'order:7' headers ('traceparent' = ?, 'source' = 'billing') payload CAST(? AS BYTES) returning event_id, seq AS n",
+			"(emit app.s (type ?0) (tenant ?1) (ordering-key 'order:7') (headers 'traceparent' = ?2, 'source' = 'billing') (payload (cast ?3 BYTES)) (returning [event_id, seq as n]))",
+		},
+		{
+			"EMIT INTO t TYPE 'x' PAYLOAD p VISIBLE AT NOW() + INTERVAL '1 hour'",
+			"(emit t (type 'x') (payload p) (visible-at (+ (call NOW) (INTERVAL '1 hour'))))",
+		},
+		{
+			"EMIT INTO t TYPE 'x' PAYLOAD ? VISIBLE AFTER INTERVAL '30 minutes' NAMED 'order:123:expire' ON CONFLICT IGNORE RETURNING receipt",
+			"(emit t (type 'x') (payload ?0) (visible-after (INTERVAL '30 minutes') (named 'order:123:expire') on-conflict-ignore) (returning [receipt]))",
+		},
+		{
+			"EMIT INTO t TYPE 'x' PAYLOAD ? VISIBLE AT ? NAMED ? ON CONFLICT REJECT",
+			"(emit t (type 'x') (payload ?0) (visible-at ?1 (named ?2) on-conflict-reject))",
+		},
+		{"EMIT INTO t TYPE 'x' PAYLOAD ? VISIBLE AFTER ? NAMED ?", "(emit t (type 'x') (payload ?0) (visible-after ?1 (named ?2)))"},
+		{
+			"EMIT INTO e TYPE 'invoice.overdue' PAYLOAD CAST(json_object('id', id) AS BYTES) FROM invoices WHERE due < NOW() AND status = 'UNPAID' ORDER BY due DESC, id RETURNING *",
+			"(emit e (type 'invoice.overdue') (payload (cast (call json_object 'id' id) BYTES)) (from invoices) (where (and (< due (call NOW)) (= status 'UNPAID'))) (order-by due desc, id) (returning [*]))",
+		},
+		{
+			"EMIT INTO e TYPE 'x' PAYLOAD p VISIBLE AFTER d FROM t AS r, unnest(r.items) AS i ORDER BY i",
+			"(emit e (type 'x') (payload p) (visible-after d) (from (t as r) (func unnest r.items as i)) (order-by i))",
+		},
+		{"EXPLAIN EMIT INTO s TYPE 'a' PAYLOAD ?", "(explain (emit s (type 'a') (payload ?0)))"},
+
+		// The words of the Stream statements are not reserved: each is a
+		// name where the grammar does not expect it.
+		{
+			"EMIT INTO stream TYPE type TENANT tenant ORDERING KEY key HEADERS ('a' = headers) PAYLOAD payload VISIBLE AT visible NAMED named ON CONFLICT IGNORE FROM ordering WHERE at = after RETURNING conflict, ignore, reject, no, set",
+			"(emit stream (type type) (tenant tenant) (ordering-key key) (headers 'a' = headers) (payload payload) (visible-at visible (named named) on-conflict-ignore) (from ordering) (where (= at after)) (returning [conflict, ignore, reject, no, set]))",
+		},
+		{"CREATE STREAM stream (set = 1, no = NULL)", "(create-stream stream (settings set = 1, no = NULL))"},
+		{"ALTER STREAM set SET (stream = 1)", "(alter-stream set (settings stream = 1))"},
+		{"TRUNCATE STREAM stream FOR TENANT tenant", "(truncate-stream stream (for-tenant tenant))"},
+		{"TRUNCATE TABLE stream", "(truncate-table stream)"},
+		{"DROP STREAM emit", "(drop-stream emit)"},
+		{
+			"SELECT stream, type, tenant, ordering, key, headers, payload, visible, at, after, named, conflict, ignore, reject, set, no FROM emit",
+			"(query (select [stream, type, tenant, ordering, key, headers, payload, visible, at, after, named, conflict, ignore, reject, set, no] (from emit)))",
+		},
+		{"CREATE TABLE stream (emit INT64, PRIMARY KEY (emit))", "(create-table stream (column emit INT64) (primary-key (emit)))"},
+		{"INSERT INTO emit (type, payload) VALUES (1, 2)", "(insert emit (columns type payload) (values 1 2))"},
+	}
+	for _, tt := range tests {
+		parsed, err := Parse(tt.sql)
+		if err != nil {
+			t.Errorf("Parse(%q): %v", tt.sql, err)
+			continue
+		}
+		if got := dump(parsed.Statement); got != tt.want {
+			t.Errorf("%s:\n got %s\nwant %s", tt.sql, got, tt.want)
+		}
+	}
+}
+
+func TestStreamStatementErrors(t *testing.T) {
+	tests := []struct {
+		sql string
+		// at is the text at the offset of the error: its first occurrence
+		// in sql, or "" for the end of the statement.
+		at, message string
+	}{
+		{"CREATE STREAM", "", "expected the name of a stream, found the end of the statement"},
+		{"CREATE STREAM s ()", ")", "expected the name of a setting, found ')'"},
+		{"CREATE STREAM s (a 1)", "1", "expected '=', found an integer literal"},
+		{"CREATE STREAM s (a = 1,)", ")", "expected the name of a setting, found ')'"},
+		{"CREATE STREAM s (a = )", ")", "expected an expression, found ')'"},
+		{"CREATE STREAM s ('max_age' = NULL)", "'max_age'", "expected the name of a setting, found a string literal"},
+		{"CREATE STREAM s SET (a = 1)", "SET", "expected the end of the statement, found a name"},
+		{"CREATE STREAM IF EXISTS s", "EXISTS", "expected the end of the statement, found a name"},
+		{"ALTER STREAM s (a = 1)", "(", "expected SET, found '('"},
+		{"ALTER STREAM s SET a = 1", "a", "expected '(', found a name"},
+		{"ALTER STREAM s SET ()", ")", "expected the name of a setting, found ')'"},
+		{"ALTER STREAM s", "", "expected SET, found the end of the statement"},
+		{"DROP STREAM", "", "expected the name of a stream, found the end of the statement"},
+		{"DROP STREAM s RESTRICT", "RESTRICT", "expected the end of the statement, found a name"},
+		{"TRUNCATE STREAM", "", "expected the name of a stream, found the end of the statement"},
+		{"TRUNCATE STREAM s FOR", "", "expected TENANT or NO TENANT, found the end of the statement"},
+		{"TRUNCATE STREAM s FOR ALL", "ALL", "expected TENANT or NO TENANT, found a reserved word"},
+		{"TRUNCATE STREAM s FOR NO", "", "expected TENANT, found the end of the statement"},
+		{"TRUNCATE STREAM s FOR NO TENANT 'secret'", "'secret'", "expected the end of the statement, found a string literal"},
+		{"TRUNCATE STREAM s FOR TENANT", "", "expected an expression, found the end of the statement"},
+		{"EMIT", "", "expected INTO, found the end of the statement"},
+		{"EMIT orders TYPE 'a' PAYLOAD p", "orders", "expected INTO, found a name"},
+		{"EMIT INTO TYPE 'a' PAYLOAD p", "'a'", "expected TYPE, found a string literal"},
+		{"EMIT INTO s PAYLOAD p", "PAYLOAD", "expected TYPE, found a name"},
+		{"EMIT INTO s TYPE 'a'", "", "expected PAYLOAD, found the end of the statement"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD", "", "expected an expression, found the end of the statement"},
+		{"EMIT INTO s TYPE 'a' ORDERING k PAYLOAD p", "k", "expected KEY, found a name"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p TENANT t", "TENANT", "expected the end of the statement, found a name"},
+		{"EMIT INTO s TYPE 'a' HEADERS (traceparent = 'x') PAYLOAD p", "traceparent", "expected the name of a header as a string literal, found a name"},
+		{`EMIT INTO s TYPE 'a' HEADERS ("traceparent" = 'x') PAYLOAD p`, `"traceparent"`, "expected the name of a header as a string literal, found a quoted name"},
+		{"EMIT INTO s TYPE 'a' HEADERS (? = 'x') PAYLOAD p", "?", "expected the name of a header as a string literal, found a parameter"},
+		{"EMIT INTO s TYPE 'a' HEADERS () PAYLOAD p", ")", "expected the name of a header as a string literal, found ')'"},
+		{"EMIT INTO s TYPE 'a' HEADERS ('secret' 'x') PAYLOAD p", "'x'", "expected '=', found a string literal"},
+		{"EMIT INTO s TYPE 'a' HEADERS 'a' = 'x' PAYLOAD p", "'a' =", "expected '(', found a string literal"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE", "", "expected AT or AFTER, found the end of the statement"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE IN 5", "IN 5", "expected AT or AFTER, found a reserved word"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p NAMED 'n'", "NAMED", "expected the end of the statement, found a name"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE AT t ON CONFLICT IGNORE", "ON", "expected the end of the statement, found a reserved word"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE AT t NAMED n ON IGNORE", "IGNORE", "expected CONFLICT, found a name"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE AT t NAMED n ON CONFLICT DO NOTHING", "DO", "expected IGNORE or REJECT, found a reserved word"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE AT t VISIBLE AFTER d", "VISIBLE AFTER", "expected the end of the statement, found a name"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p WHERE x", "WHERE", "expected the end of the statement, found a reserved word"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p ORDER BY x", "ORDER", "expected the end of the statement, found a reserved word"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p FROM t ORDER BY x WHERE y", "WHERE", "expected the end of the statement, found a reserved word"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p FROM t, u", ",", "expected the end of the statement, found ','"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p FROM t, unnest((SELECT 1))", "unnest", "unnest after a comma in FROM takes no subquery"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p RETURNING", "", "expected an expression, found the end of the statement"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p IN BACKGROUND", "IN B", "expected the end of the statement, found a reserved word"},
+	}
+	for _, tt := range tests {
+		off := len(tt.sql)
+		if tt.at != "" {
+			off = strings.Index(tt.sql, tt.at)
+		}
+		checkError(t, tt.sql, "SQL_SYNTAX", off, tt.message)
+	}
+}
+
+// TestStreamPositions checks the offsets of the nodes of the Stream
+// statements, which an error of a later stage reports in sqlOffset.
+func TestStreamPositions(t *testing.T) {
+	const emit = "EMIT INTO app.s TYPE ? TENANT 't' ORDERING KEY k HEADERS ('h1' = ?, 'h2' = 'v') PAYLOAD p VISIBLE AFTER d NAMED n FROM r WHERE w ORDER BY o RETURNING x"
+	parsed, err := Parse(emit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := parsed.Statement.(*Emit)
+	const create = "CREATE STREAM s (max_age = '7 days', max_size = NULL)"
+	parsed, err = Parse(create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := parsed.Statement.(*CreateStream)
+	const truncate = "TRUNCATE STREAM s FOR TENANT ?"
+	parsed, err = Parse(truncate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := parsed.Statement.(*TruncateStream)
+	const alter = "ALTER STREAM s SET (on_full = 'REJECT')"
+	parsed, err = Parse(alter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := parsed.Statement.(*AlterStream)
+	const drop = "DROP STREAM IF EXISTS s"
+	parsed, err = Parse(drop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := parsed.Statement.(*DropStream)
+	for _, tt := range []struct {
+		sql  string
+		node Node
+		want string
+	}{
+		{emit, e, "EMIT"},
+		{emit, e.Stream, "app.s"},
+		{emit, e.Type, "?"},
+		{emit, e.Tenant, "'t'"},
+		{emit, e.OrderingKey, "k "},
+		{emit, e.Headers[0].Name, "'h1'"},
+		{emit, e.Headers[0].Value, "?, 'h2'"},
+		{emit, e.Headers[1].Name, "'h2'"},
+		{emit, e.Headers[1].Value, "'v'"},
+		{emit, e.Payload, "p VISIBLE"},
+		{emit, e.Visibility.Time, "d NAMED"},
+		{emit, e.Visibility.Named, "n FROM"},
+		{emit, e.From.First, "r WHERE"},
+		{emit, e.Where, "w ORDER"},
+		{emit, e.OrderBy[0].Expr, "o RETURNING"},
+		{emit, e.Returning[0].Expr, "x"},
+		{create, c, "CREATE"},
+		{create, c.Name, "s ("},
+		{create, c.Settings[0].Name, "max_age"},
+		{create, c.Settings[0].Value, "'7 days'"},
+		{create, c.Settings[1].Name, "max_size"},
+		{create, c.Settings[1].Value, "NULL"},
+		{alter, a, "ALTER"},
+		{alter, a.Settings[0].Value, "'REJECT'"},
+		{truncate, tr, "TRUNCATE"},
+		{truncate, tr.Stream, "s FOR"},
+		{truncate, tr.Tenant, "?"},
+		{drop, d, "DROP"},
+		{drop, d.Name, "s"},
+	} {
+		got := tt.node.Pos()
+		if got < 0 || got+len(tt.want) > len(tt.sql) || tt.sql[got:got+len(tt.want)] != tt.want {
+			t.Errorf("%T at %d in %q, want the offset of %q", tt.node, got, tt.sql, tt.want)
+		}
+	}
+	if got, want := e.Visibility.At, strings.Index(emit, "VISIBLE"); got != want {
+		t.Errorf("Visibility at %d, want %d, the offset of VISIBLE", got, want)
+	}
+	if got, want := d.Name.Pos(), len(drop)-1; got != want {
+		t.Errorf("the name of DROP STREAM at %d, want %d", got, want)
+	}
+}

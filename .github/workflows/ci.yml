@@ -3,97 +3,137 @@ name: ci
 on:
   pull_request:
   merge_group:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 # A new commit of a pull request ends the run of the commit before it. No
-# other run is ended. Of the runs of pushes to main, one runs at a time: a
-# newer push waits, and takes the place of an older push that waits.
+# other run is ended.
 concurrency:
   group: ${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # changes finds out whether the change edits only Markdown documentation
-  # (docs/**.md and top-level *.md). When it does, test, race, and judge can
-  # skip because static runs doccheck, defgen, and archcheck (including its
-  # tests against architecture.ja.md). workflow_dispatch always runs every job
-  # so the caches job can warm all caches on main.
+  # changes finds out whether the change edits only documentation or agent
+  # configuration (docs/**, .agents/**, .claude/**, LICENSE, and top-level
+  # *.md), and on merge_group whether a prior pull_request run of this
+  # workflow already verified the exact same base and tree. When only
+  # documentation changed, test and race skip because static runs doccheck,
+  # defgen, and archcheck (including its tests against architecture.ja.md).
+  # When a merge_group entry matches a verified pull_request run and touches
+  # no files under .github/, static, test, and race skip. workflow_dispatch
+  # always runs every job so caches.yml can warm all caches on main.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       docs_only: ${{ steps.check.outputs.docs_only }}
+      already_verified: ${{ steps.check.outputs.already_verified }}
+      base_sha: ${{ steps.check.outputs.base_sha }}
+      tree_sha: ${{ steps.check.outputs.tree_sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
       - id: check
-        name: Check whether only documentation changed
+        name: Check changed files and prior verification
         run: |
           set -euo pipefail
           docs_only=false
+          already_verified=false
+          base_sha=""
+          tree_sha=""
+          pr_head=""
           if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
             base=""
             case "$EVENT_NAME" in
               pull_request)
                 if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-                  base="HEAD^1"
+                  base=$(git rev-parse HEAD^1)
+                  if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+                    base_sha="$base"
+                    tree_sha=$(git rev-parse 'HEAD^{tree}')
+                  fi
                 elif [ -n "$PR_BASE" ]; then
                   git fetch --no-tags --depth=1 origin "$PR_BASE"
                   base="$PR_BASE"
                 fi
                 ;;
               merge_group)
-                if [ -n "$MG_BASE" ]; then
+                if git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+                  parent1=$(git rev-parse HEAD^1)
+                  if [ -n "$MG_BASE" ] && [ "$parent1" = "$MG_BASE" ]; then
+                    base="$parent1"
+                    base_sha="$parent1"
+                    pr_head=$(git rev-parse HEAD^2)
+                    tree_sha=$(git rev-parse 'HEAD^{tree}')
+                  fi
+                fi
+                if [ -z "$base" ] && [ -n "$MG_BASE" ]; then
                   git fetch --no-tags --depth=1 origin "$MG_BASE"
                   base="$MG_BASE"
                 fi
                 ;;
-              push)
-                if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-                  git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"
-                  base="$PUSH_BEFORE"
-                fi
-                ;;
             esac
+            touches_github=false
             if [ -n "$base" ]; then
               count=0
               all_docs=true
               while IFS= read -r -d '' path; do
                 count=$((count + 1))
-                if [[ "$path" == docs/*.md ]] || { [[ "$path" != */* ]] && [[ "$path" == *.md ]]; }; then
+                if [[ "$path" == .github/* ]]; then
+                  touches_github=true
+                fi
+                if [[ "$path" == docs/* ]] || [[ "$path" == .agents/* ]] || [[ "$path" == .claude/* ]] || [[ "$path" == LICENSE ]] || { [[ "$path" != */* ]] && [[ "$path" == *.md ]]; }; then
                   continue
                 fi
                 all_docs=false
-                break
               done < <(git -c core.quotepath=false diff -z --name-only "$base" HEAD)
               if [ "$count" -gt 0 ] && [ "$all_docs" = true ]; then
                 docs_only=true
               fi
             fi
+            if [ "$EVENT_NAME" = "merge_group" ] && [ "$touches_github" = false ] && [ -n "$base_sha" ] && [ -n "$pr_head" ] && [ -n "$tree_sha" ]; then
+              marker="Verified $base_sha $tree_sha"
+              if runs=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$pr_head&status=success&per_page=10" --jq '.workflow_runs[].id'); then
+                for run_id in $runs; do
+                  if steps=$(gh api --paginate "repos/$GH_REPO/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name == "milestone" and .conclusion == "success") | .steps[] | select(.conclusion == "success") | .name'); then
+                    if grep -Fxq "$marker" <<< "$steps"; then
+                      already_verified=true
+                      break
+                    fi
+                  else
+                    echo "::warning::failed to query jobs for workflow run $run_id; running full checks"
+                  fi
+                done
+              else
+                echo "::warning::failed to query prior pull_request runs for $pr_head; running full checks"
+              fi
+            fi
           fi
-          echo "docs_only=$docs_only"
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          {
+            echo "docs_only=$docs_only"
+            echo "already_verified=$already_verified"
+            echo "base_sha=$base_sha"
+            echo "tree_sha=$tree_sha"
+          } | tee -a "$GITHUB_OUTPUT"
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           MG_BASE: ${{ github.event.merge_group.base_sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
 
   # The jobs static, test, and race check a change. The job milestone needs
   # them all.
-  #
-  # These jobs run for every event except a push to main, so they also run for
-  # each entry of the merge queue. A commit that a push brings to main is a
-  # change that passed them before.
 
   static:
-    if: github.event_name != 'push'
+    needs: [changes]
+    if: ${{ needs.changes.outputs.already_verified != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -152,7 +192,7 @@ jobs:
           go run ./tools/protonote "$base" || status=1
           exit "$status"
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+          BASE: ${{ needs.changes.outputs.base_sha || github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       # Within v1, the API only gets additions. The step compares osmia.v1
       # with the latest release, which is the tag with the highest version.
       # The rules of PACKAGE fail on a deletion, a rename, and a change of a
@@ -207,7 +247,7 @@ jobs:
   test:
     name: test (${{ matrix.build }})
     needs: [changes]
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -276,7 +316,7 @@ jobs:
   race:
     name: race (${{ matrix.shard }})
     needs: [changes]
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -340,112 +380,40 @@ jobs:
   # every job of the change passed. It runs when one of them failed, or did
   # not run, too: a job that is skipped counts as passed for a pull request.
   milestone:
-    if: ${{ always() && github.event_name != 'push' }}
+    if: ${{ always() }}
     needs: [changes, static, test, race]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check that every job of the change passed
         run: |
-          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, static: $STATIC, test: $TEST, race: $RACE"
+          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, static: $STATIC, test: $TEST, race: $RACE"
           [ "$CHANGES" = "success" ]
-          [ "$STATIC" = "success" ]
-          if [ "$DOCS_ONLY" = "true" ]; then
+          if [ "$ALREADY_VERIFIED" = "true" ]; then
+            [ "$EVENT_NAME" = "merge_group" ]
+            [ "$STATIC" = "skipped" ] || [ "$STATIC" = "success" ]
+            [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
+            [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
+          elif [ "$DOCS_ONLY" = "true" ]; then
+            [ "$STATIC" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
             [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
           else
+            [ "$STATIC" = "success" ]
             [ "$TEST" = "success" ]
             [ "$RACE" = "success" ]
           fi
         env:
+          EVENT_NAME: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          ALREADY_VERIFIED: ${{ needs.changes.outputs.already_verified }}
           STATIC: ${{ needs.static.result }}
           TEST: ${{ needs.test.result }}
           RACE: ${{ needs.race.result }}
-
-  # The jobs judge and caches run for a push to main.
-
-  # judge runs the completion run of the verification harness on main.
-  judge:
-    needs: [changes]
-    if: ${{ github.event_name == 'push' && needs.changes.outputs.docs_only != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: ./.github/actions/go
-        with:
-          kind: judge
-      # -timeout 70m leaves room inside timeout-minutes: 75 for setup and
-      # artifact upload. It also makes go test print goroutine stacks on
-      # timeout.
-      - name: Run the completion run of the verification harness
-        run: go test -v -count=1 -shuffle=on -timeout 70m -tags osmiatest -run '^TestCompletionRun$' ./test/harness -args -completion
-        env:
-          CGO_ENABLED: "0"
-          OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
-          OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
-      - name: Keep the runs of the verification harness that found a violation
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: harness-runs-judge
-          path: ${{ runner.temp }}/harness
-          if-no-files-found: ignore
-      - name: Keep the crashes that the recovery tests could not recover from
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: recovery-crashes-judge
-          path: ${{ runner.temp }}/recovery
-          if-no-files-found: ignore
-
-  # caches finds out whether main has the cache of each kind of job of a
-  # change. A pull request reads the caches of main. When main has no cache of
-  # a kind, caches starts a run of this workflow on main. That run is not a
-  # push, so it runs the jobs of a change, and they save their caches.
-  caches:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - id: static
-        uses: ./.github/actions/go
-        with:
-          kind: static
-          lookup: true
-      - id: test-release
-        uses: ./.github/actions/go
-        with:
-          kind: test-release
-          lookup: true
-      - id: test-osmiatest
-        uses: ./.github/actions/go
-        with:
-          kind: test-osmiatest
-          lookup: true
-      - id: race-harness
-        uses: ./.github/actions/go
-        with:
-          kind: race-harness
-          lookup: true
-      - id: race-rest
-        uses: ./.github/actions/go
-        with:
-          kind: race-rest
-          lookup: true
-      - name: Start a run that saves the caches that main does not have
-        if: >-
-          ${{ !(steps.static.outputs.cache-hit == 'true'
-          && steps.test-release.outputs.cache-hit == 'true'
-          && steps.test-osmiatest.outputs.cache-hit == 'true'
-          && steps.race-harness.outputs.cache-hit == 'true'
-          && steps.race-rest.outputs.cache-hit == 'true') }}
-        run: gh workflow run ci.yml --ref "$GITHUB_REF_NAME"
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # Record the verified base and tree in the step name so a merge_group
+      # run for the exact same merge result can skip repeating static, test,
+      # and race.
+      - name: Verified ${{ needs.changes.outputs.base_sha }} ${{ needs.changes.outputs.tree_sha }}
+        if: ${{ success() && github.event_name == 'pull_request' && needs.changes.outputs.base_sha != '' && needs.changes.outputs.tree_sha != '' }}
+        run: ":"

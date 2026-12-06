@@ -1,0 +1,77 @@
+name: caches
+
+# caches finds out whether main has the cache of each kind of job of ci.yml.
+# A pull request reads the caches of main. When main has no cache of a kind,
+# caches starts a workflow_dispatch run of ci.yml on main so its jobs save
+# their caches.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "go.work"
+      - "go.work.sum"
+      - "api/go/go.mod"
+      - "api/go/go.sum"
+      - "sdk/go/go.mod"
+      - "sdk/go/go.sum"
+      - ".github/actions/go/**"
+      - ".github/workflows/caches.yml"
+  schedule:
+    # Twice a week, at a minute when few workflows start, so caches on main
+    # do not expire after seven days without use.
+    - cron: "17 4 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: caches-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  caches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: static
+        uses: ./.github/actions/go
+        with:
+          kind: static
+          lookup: true
+      - id: test-release
+        uses: ./.github/actions/go
+        with:
+          kind: test-release
+          lookup: true
+      - id: test-osmiatest
+        uses: ./.github/actions/go
+        with:
+          kind: test-osmiatest
+          lookup: true
+      - id: race-harness
+        uses: ./.github/actions/go
+        with:
+          kind: race-harness
+          lookup: true
+      - id: race-rest
+        uses: ./.github/actions/go
+        with:
+          kind: race-rest
+          lookup: true
+      - name: Start a run that saves the caches that main does not have
+        if: >-
+          ${{ !(steps.static.outputs.cache-hit == 'true'
+          && steps.test-release.outputs.cache-hit == 'true'
+          && steps.test-osmiatest.outputs.cache-hit == 'true'
+          && steps.race-harness.outputs.cache-hit == 'true'
+          && steps.race-rest.outputs.cache-hit == 'true') }}
+        run: gh workflow run ci.yml --ref "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}

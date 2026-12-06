@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate README SVG diagrams under docs/assets/.
+"""Generate README SVG diagrams (light and dark variants) under docs/assets/.
 
 Run from the repository root:
     python3 docs/assets/generate.py
@@ -9,152 +9,241 @@ import html
 
 OUT = Path(__file__).resolve().parent
 
-FONT_SANS = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Hiragino Sans', 'Noto Sans JP', sans-serif"
-FONT_MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+FONT_SANS = "'Ubuntu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Hiragino Sans', 'Noto Sans JP', sans-serif"
+FONT_MONO = "'Ubuntu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 
-# Single dark-card palette tuned to look crisp on both GitHub Light (#ffffff)
-# and GitHub Dark (#0d1117) backgrounds.
-PALETTE = {
-    "bg": "#11161f",
-    "bg_border": "#2b3545",
-    "panel_bg": "#161d29",
-    "panel_border": "#303b4e",
-    "card_bg": "#1d2636",
-    "card_border": "#39465c",
-    "card_sub_bg": "#161d29",
-    "osmia_panel_bg": "#171d28",
-    "osmia_panel_border": "#c2670a",
-    "osmia_bin_bg": "#1d2432",
-    "osmia_bin_border": "#e0820b",
-    "osmia_card_bg": "#232c3d",
-    "osmia_card_border": "#425068",
-    "text": "#f0f6fc",
-    "muted": "#9aa4b2",
-    "amber": "#f59e0b",
-    "amber_text": "#fbbf24",
-    "blue": "#38bdf8",
-    "blue_soft": "#0e263b",
-    "blue_text": "#7dd3fc",
-    "line": "#7b8696",
-    "env_bg": "#131924",
-    "env_border": "#3f4b5f",
+# Unified flat surface palette shared between stack and layers diagrams.
+THEMES = {
+    "light": {
+        "canvas": "#ffffff",
+        "canvas_border": "#e2e8f0",
+        "panel_muted": "#f5f7fa",
+        "panel_muted_border": "#e2e8f0",
+        "card": "#ffffff",
+        "card_border": "#d6dfec",
+        "card_muted": "#ffffff",
+        "card_muted_border": "#dce3ee",
+        "shadow": "rgba(15, 23, 42, 0.04)",
+        "ink": "#0f172a",
+        "ink_soft": "#334155",
+        "muted": "#64748b",
+        "muted_light": "#8292a8",
+        "line": "#94a3b8",
+        "badge_bg": "#ffffff",
+        "badge_border": "#cbd5e1",
+        "brand": "#2440ab",
+        "brand_soft": "#eef3ff",
+        "brand_border": "#b9cbff",
+        "brand_text": "#1d3591",
+        "brand_tile_bg": "#ffffff",
+        "brand_tile_border": "#d4e0ff",
+        "brand_pill_bg": "#dce6ff",
+        "read": "#0f827c",
+        "read_soft": "#ebf9f7",
+        "read_border": "#96ddd6",
+        "read_text": "#0c6b66",
+        "storage_bg": "#ffffff",
+        "storage_border": "#b9cbff",
+        "sub_bg": "#f6f9fe",
+        "sub_border": "#dce6f5",
+        "env_bg": "#f5f7fa",
+        "env_border": "#cbd5e1",
+    },
+    "dark": {
+        "canvas": "#0d1117",
+        "canvas_border": "#232e42",
+        "panel_muted": "#121824",
+        "panel_muted_border": "#1f293b",
+        "card": "#161e2e",
+        "card_border": "#2a3852",
+        "card_muted": "#161e2e",
+        "card_muted_border": "#263248",
+        "shadow": "rgba(0, 0, 0, 0.28)",
+        "ink": "#f1f5f9",
+        "ink_soft": "#cbd5e1",
+        "muted": "#94a3b8",
+        "muted_light": "#7587a1",
+        "line": "#64748b",
+        "badge_bg": "#161e2e",
+        "badge_border": "#2e3d57",
+        "brand": "#6c8cff",
+        "brand_soft": "#15203d",
+        "brand_border": "#334d94",
+        "brand_text": "#a8bfff",
+        "brand_tile_bg": "#0f172b",
+        "brand_tile_border": "#283c73",
+        "brand_pill_bg": "#1f305c",
+        "read": "#4cd4c7",
+        "read_soft": "#102830",
+        "read_border": "#236168",
+        "read_text": "#8beae0",
+        "storage_bg": "#161f33",
+        "storage_border": "#354e8a",
+        "sub_bg": "#111827",
+        "sub_border": "#26344d",
+        "env_bg": "#121824",
+        "env_border": "#273347",
+    },
+}
+
+WING_DEFS = {
+    "light": '''    <clipPath id="wing-c">
+      <path d="M9 43 C12 22, 30 10, 54 11 C51 27, 36 37, 9 43 Z"/>
+      <path d="M16 48 C29 45, 41 39.5, 50 32.5 C48 46.5, 35 55, 16 48 Z"/>
+    </clipPath>
+    <linearGradient id="wing-b" x1="8" y1="30" x2="55" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3d58dc"/>
+      <stop offset="55%" stop-color="#4394e6"/>
+      <stop offset="100%" stop-color="#65d1c7"/>
+    </linearGradient>
+    <radialGradient id="wing-r" cx="34" cy="54" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e06e92" stop-opacity="0.82"/>
+      <stop offset="60%" stop-color="#e06e92" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#e06e92" stop-opacity="0"/>
+    </radialGradient>''',
+    "dark": '''    <clipPath id="wing-c">
+      <path d="M9 43 C12 22, 30 10, 54 11 C51 27, 36 37, 9 43 Z"/>
+      <path d="M16 48 C29 45, 41 39.5, 50 32.5 C48 46.5, 35 55, 16 48 Z"/>
+    </clipPath>
+    <linearGradient id="wing-b" x1="8" y1="30" x2="55" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#607dff"/>
+      <stop offset="55%" stop-color="#68b8f8"/>
+      <stop offset="100%" stop-color="#91f0e4"/>
+    </linearGradient>
+    <radialGradient id="wing-r" cx="34" cy="54" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f58ab0" stop-opacity="0.78"/>
+      <stop offset="60%" stop-color="#f58ab0" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#f58ab0" stop-opacity="0"/>
+    </radialGradient>''',
 }
 
 STACK_TEXT = {
     "en": {
-        "before_title": "Typical backend stack",
+        "before_tag": "Typical backend stack",
+        "before_sub": "5+ services & glue",
+        "after_tag": "With OsmiaDB",
+        "after_sub": "Single binary",
         "app": "App & Workers",
-        "oltp": "OLTP DB + Outbox",
-        "cdc": "Relay / CDC",
+        "sdk": "osmiadb SDK",
+        "oltp": "OLTP DB",
+        "oltp_s": "+ Outbox",
+        "cdc": "CDC / Relay",
         "mq": "Queue + DLQ",
-        "cron": "Cron / Scheduler",
+        "cron": "Scheduler",
+        "cron_s": "cron & timers",
         "an": "Analytics DB",
-        "an_sub": "dashboards & logs",
+        "an_s": "logs & dashboards",
         "sync": "sync",
-        "after_title": "With OsmiaDB",
-        "app_sdk": "Official SDK (osmiadb)",
-        "wire_top": "gRPC / HTTP+JSON",
-        "wire_bot": "1 atomic transaction",
-        "bin_title": "osmia — single binary",
-        "c1_t": "Tables & Indexes",
-        "c1_s": "TENANT BY · REF · TTL",
-        "c2_t": "Streams, Timers & Schedules",
-        "c2_s": "EMIT · ACK · DLQ · cron",
-        "c3_t": "Append-Only Columnar",
-        "c3_s": "History & in-app dashboards",
-        "c4_t": "CLI, Migrations & S3 Backups",
-        "c4_s": "osmia migrate · restore",
+        "tx": "1 atomic transaction",
+        "proto": "gRPC / HTTP+JSON",
+        "bin_badge": "single binary",
+        "f1_t": "Tables & Indexes",
+        "f1_s": "TENANT BY · REF · TTL",
+        "f2_t": "Streams & DLQ",
+        "f2_s": "EMIT · ACK · retries",
+        "f3_t": "Timers & Schedules",
+        "f3_s": "VISIBLE AFTER · cron",
+        "f4_t": "Columnar History",
+        "f4_s": "Append-Only · dashboards",
     },
     "ja": {
-        "before_title": "一般的なバックエンドの構成",
+        "before_tag": "一般的なバックエンド構成",
+        "before_sub": "複数の基盤と連携コード",
+        "after_tag": "OsmiaDB の構成",
+        "after_sub": "単一バイナリで完結",
         "app": "アプリ & ワーカー",
-        "oltp": "OLTP DB + Outbox",
-        "cdc": "リレー / CDC",
+        "sdk": "公式 SDK (osmiadb)",
+        "oltp": "OLTP DB",
+        "oltp_s": "+ Outbox",
+        "cdc": "CDC / リレー",
         "mq": "キュー + DLQ",
-        "cron": "Cron / スケジューラ",
+        "cron": "スケジューラ",
+        "cron_s": "cron・タイマー",
         "an": "分析用 DB",
-        "an_sub": "ダッシュボード・履歴",
+        "an_s": "履歴・集計",
         "sync": "同期",
-        "after_title": "OsmiaDB を使った構成",
-        "app_sdk": "公式 SDK (osmiadb)",
-        "wire_top": "gRPC / HTTP+JSON",
-        "wire_bot": "1 つの原子的トランザクション",
-        "bin_title": "osmia — 単一バイナリ",
-        "c1_t": "テーブル & 索引",
-        "c1_s": "TENANT BY · REF · TTL",
-        "c2_t": "Stream・タイマー・Schedule",
-        "c2_s": "EMIT · ACK · DLQ · cron",
-        "c3_t": "Append-Only 列指向",
-        "c3_s": "履歴・アプリ内ダッシュボード",
-        "c4_t": "CLI・マイグレーション・S3 バックアップ",
-        "c4_s": "osmia migrate · restore",
+        "tx": "1 つの原子的トランザクション",
+        "proto": "gRPC / HTTP+JSON",
+        "bin_badge": "単一バイナリ",
+        "f1_t": "テーブル & 索引",
+        "f1_s": "TENANT BY · REF · TTL",
+        "f2_t": "Stream & DLQ",
+        "f2_s": "EMIT · ACK · リトライ",
+        "f3_t": "タイマー & Schedule",
+        "f3_s": "VISIBLE AFTER · cron",
+        "f4_t": "列指向の履歴",
+        "f4_s": "Append-Only · 集計",
     },
 }
 
 LAYERS_TEXT = {
     "en": {
-        "title": "OsmiaDB Layered Architecture & Data Flow",
+        "title": "Architecture & Data Flow",
         "leg_w": "Write path",
-        "leg_r": "Snapshot read path",
-        "client": "Client (gRPC / HTTP+JSON)",
+        "leg_r": "Snapshot read",
+        "client": "Client",
+        "client_s": "gRPC / HTTP+JSON",
         "lbl_w": "Write",
         "lbl_r": "Read",
         "l1_t": "API / Router",
-        "l1_s": "Authentication, request validation & transparent shard routing",
+        "l1_s": "Auth · Transparent shard routing",
         "l2_t": "Query Processor",
-        "l2_s": "Stateless SQL parsing, planning & execution against a consistent Snapshot",
-        "e_cr": "commit request (read ranges + candidate writes)",
+        "l2_s": "Stateless SQL parsing, planning & Snapshot reads",
+        "e_cr": "commit request",
         "l3_t": "Adjudicator",
-        "l3_s": "Conflict check, commit order, timestamps & IDs (leader memory only)",
-        "e_ce": "committed entries (exact values)",
+        "l3_s": "Conflict check · Commit order · Timestamps & IDs",
+        "e_ce": "committed entries",
         "l4_t": "Journal",
-        "l4_s": "Persists & replicates entries in LSN order (WAL / Raft)",
+        "l4_s": "Durable WAL / Raft replication in LSN order",
         "e_ap": "apply in LSN order",
-        "snap_1": "Snapshot reads",
-        "snap_2": "bypass Adjudicator",
-        "snap_3": "& Journal",
+        "snap_t": "Snapshot Read",
+        "snap_s1": "Bypasses Adjudicator",
+        "snap_s2": "& Journal",
         "l5_t": "Storage",
-        "l5_s": "Deterministic State Machine (no SQL re-execution) + consistent Snapshots",
+        "l5_s": "Deterministic State Machine",
         "s1_t": "KV Store",
-        "s1_s": "Tables · Indexes · Catalog",
+        "s1_s": "Tables · Indexes",
         "s2_t": "Columnar Store",
-        "s2_s": "Append-Only · .cpart",
+        "s2_s": "Append-Only",
         "s3_t": "Stream Store",
-        "s3_s": "Events · Delivery state",
+        "s3_s": "Events · Delivery",
         "env_t": "Environment",
-        "env_s": "Disk · Clock · Network · Object Storage · Randomness — isolated at the bottom (one-way top-down dependencies)",
+        "env_s": "Disk · Clock · Network · Object Storage · Randomness",
+        "env_note": "One-way ↓",
     },
     "ja": {
-        "title": "OsmiaDB のレイヤー構成と保存・読み出しの流れ",
-        "leg_w": "保存（書き込み）",
-        "leg_r": "読み出し（Snapshot）",
-        "client": "Client (gRPC / HTTP+JSON)",
+        "title": "レイヤー構成とデータの流れ",
+        "leg_w": "書き込み",
+        "leg_r": "Snapshot 読み出し",
+        "client": "Client",
+        "client_s": "gRPC / HTTP+JSON",
         "lbl_w": "書き込み",
         "lbl_r": "読み出し",
         "l1_t": "API / Router",
-        "l1_s": "リクエスト受付・認証・担当シャードへの透過転送",
+        "l1_s": "認証・担当シャードへの透過転送",
         "l2_t": "Query Processor",
-        "l2_s": "SQL を解析・計画・実行し、Snapshot を読んで書き込み候補を作る（状態を持たない）",
-        "e_cr": "commit request（読んだ範囲 + 書き込み候補）",
+        "l2_s": "SQL の解析・実行（ステートレス）",
+        "e_cr": "commit request",
         "l3_t": "Adjudicator",
-        "l3_s": "競合を判定し、コミット順・時刻・ID を確定する（リーダーのメモリのみ）",
-        "e_ce": "確定エントリ（絶対値）",
+        "l3_s": "競合判定・コミット順・時刻と ID を確定",
+        "e_ce": "確定エントリ",
         "l4_t": "Journal",
-        "l4_s": "確定した変更を LSN 順に永続化・複製する（WAL / Raft）",
+        "l4_s": "LSN 順に永続化・複製（WAL / Raft）",
         "e_ap": "LSN 順に適用",
-        "snap_1": "Snapshot 読み出し",
-        "snap_2": "Adjudicator・Journal",
-        "snap_3": "は通らない",
+        "snap_t": "Snapshot 読み出し",
+        "snap_s1": "Adjudicator・Journal",
+        "snap_s2": "を通らない",
         "l5_t": "Storage",
-        "l5_s": "SQL を再実行せず決定論的に状態を反映する State Machine と Snapshot 読み口",
+        "l5_s": "決定論的 State Machine",
         "s1_t": "KV Store",
-        "s1_s": "Table・索引・カタログ",
+        "s1_s": "テーブル・索引",
         "s2_t": "Columnar Store",
-        "s2_s": "Append-Only・.cpart",
+        "s2_s": "Append-Only",
         "s3_t": "Stream Store",
-        "s3_s": "イベント・配信状態",
+        "s3_s": "イベント・配信",
         "env_t": "Environment",
-        "env_s": "ディスク・時計・ネットワーク・オブジェクトストレージ・乱数を最下層に隔離（依存は上から下への一方向のみ）",
+        "env_s": "ディスク・時計・ネットワーク・オブジェクトストレージ・乱数",
+        "env_note": "一方向依存 ↓",
     },
 }
 
@@ -163,17 +252,21 @@ def e(s: str) -> str:
     return html.escape(s, quote=True)
 
 
-def gen_stack_svg(lang: str) -> str:
-    c = PALETTE
+def gen_stack_svg(lang: str, theme: str) -> str:
+    c = THEMES[theme]
     t = STACK_TEXT[lang]
-    w, h = 880, 460
-    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{e(t['before_title'])} vs {e(t['after_title'])}">
+    w, h = 920, 412
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{e(t['before_tag'])} vs {e(t['after_tag'])}">
   <defs>
-    <marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="{c['line']}"/>
+{WING_DEFS[theme]}
+    <filter id="soft-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="{c['shadow']}"/>
+    </filter>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="{c['line']}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="{c['amber']}"/>
+    <marker id="arr-brand" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="{c['brand']}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
   <style>
@@ -181,92 +274,107 @@ def gen_stack_svg(lang: str) -> str:
     .mono {{ font-family: {FONT_MONO}; }}
   </style>
 
-  <!-- Canvas -->
-  <rect x="0.75" y="0.75" width="{w - 1.5}" height="{h - 1.5}" rx="12" fill="{c['bg']}" stroke="{c['bg_border']}" stroke-width="1.5"/>
+  <!-- Outer Canvas -->
+  <rect x="0.75" y="0.75" width="{w - 1.5}" height="{h - 1.5}" rx="16" fill="{c['canvas']}" stroke="{c['canvas_border']}" stroke-width="1.2"/>
 
-  <!-- BEFORE PANEL -->
-  <rect x="16" y="16" width="848" height="192" rx="10" fill="{c['panel_bg']}" stroke="{c['panel_border']}" stroke-width="1.2" stroke-dasharray="5 4"/>
-  <text x="34" y="42" fill="{c['muted']}" font-size="13" font-weight="700">{e(t['before_title'])}</text>
+  <!-- Typical backend stack -->
+  <rect x="24" y="24" width="408" height="364" rx="12" fill="{c['panel_muted']}" stroke="{c['panel_muted_border']}" stroke-width="1"/>
+  <text x="44" y="50" fill="{c['muted']}" font-size="12.5" font-weight="700">{e(t['before_tag'])}</text>
+  <text x="412" y="50" text-anchor="end" fill="{c['muted_light']}" font-size="11">{e(t['before_sub'])}</text>
 
-  <!-- Before nodes -->
-  <rect x="34" y="88" width="142" height="58" rx="8" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="105" y="122" text-anchor="middle" fill="{c['text']}" font-size="13" font-weight="600">{e(t['app'])}</text>
+  <rect x="136" y="68" width="184" height="50" rx="10" fill="{c['card_muted']}" stroke="{c['card_muted_border']}" stroke-width="1"/>
+  <text x="228" y="98" text-anchor="middle" fill="{c['ink_soft']}" font-size="13" font-weight="600">{e(t['app'])}</text>
 
-  <rect x="234" y="64" width="156" height="48" rx="8" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="312" y="93" text-anchor="middle" fill="{c['text']}" font-size="12.5" font-weight="600">{e(t['oltp'])}</text>
+  <path d="M 174 118 L 174 139 Q 174 145 168 145 L 106 145 Q 100 145 100 151 L 100 164" fill="none" stroke="{c['line']}" stroke-width="1.25" marker-end="url(#arr-muted)"/>
+  <path d="M 356 168 L 356 151 Q 356 145 350 145 L 288 145 Q 282 145 282 139 L 282 122" fill="none" stroke="{c['line']}" stroke-width="1.25" marker-end="url(#arr-muted)"/>
 
-  <rect x="444" y="64" width="132" height="48" rx="8" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="510" y="93" text-anchor="middle" fill="{c['text']}" font-size="12.5" font-weight="600">{e(t['cdc'])}</text>
+  <rect x="42" y="168" width="116" height="54" rx="9" fill="{c['card_muted']}" stroke="{c['card_muted_border']}" stroke-width="1"/>
+  <text x="100" y="191" text-anchor="middle" fill="{c['ink_soft']}" font-size="12" font-weight="600">{e(t['oltp'])}</text>
+  <text x="100" y="208" text-anchor="middle" fill="{c['muted']}" font-size="10.2">{e(t['oltp_s'])}</text>
 
-  <rect x="630" y="64" width="148" height="48" rx="8" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="704" y="93" text-anchor="middle" fill="{c['text']}" font-size="12.5" font-weight="600">{e(t['mq'])}</text>
+  <line x1="158" y1="195" x2="176" y2="195" stroke="{c['line']}" stroke-width="1.2" marker-end="url(#arr-muted)"/>
 
-  <rect x="234" y="142" width="156" height="48" rx="8" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="312" y="171" text-anchor="middle" fill="{c['text']}" font-size="12.5" font-weight="600">{e(t['cron'])}</text>
+  <rect x="180" y="168" width="96" height="54" rx="9" fill="{c['card_muted']}" stroke="{c['card_muted_border']}" stroke-width="1"/>
+  <text x="228" y="199" text-anchor="middle" fill="{c['ink_soft']}" font-size="11.5" font-weight="600">{e(t['cdc'])}</text>
 
-  <rect x="444" y="142" width="186" height="48" rx="8" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="537" y="163" text-anchor="middle" fill="{c['text']}" font-size="12.5" font-weight="600">{e(t['an'])}</text>
-  <text x="537" y="180" text-anchor="middle" fill="{c['muted']}" font-size="10.5">{e(t['an_sub'])}</text>
+  <line x1="276" y1="195" x2="294" y2="195" stroke="{c['line']}" stroke-width="1.2" marker-end="url(#arr-muted)"/>
 
-  <!-- Before arrows -->
-  <path d="M 176 105 L 204 105 L 204 88 L 230 88" fill="none" stroke="{c['line']}" stroke-width="1.5" marker-end="url(#arr-gray)"/>
-  <line x1="390" y1="88" x2="440" y2="88" stroke="{c['line']}" stroke-width="1.5" marker-end="url(#arr-gray)"/>
-  <line x1="576" y1="88" x2="626" y2="88" stroke="{c['line']}" stroke-width="1.5" marker-end="url(#arr-gray)"/>
-  <path d="M 778 88 L 814 88 L 814 198 L 105 198 L 105 150" fill="none" stroke="{c['line']}" stroke-width="1.4" marker-end="url(#arr-gray)"/>
-  <path d="M 234 166 L 204 166 L 204 130 L 180 130" fill="none" stroke="{c['line']}" stroke-width="1.5" marker-end="url(#arr-gray)"/>
-  <path d="M 390 100 L 414 100 L 414 166 L 440 166" fill="none" stroke="{c['line']}" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
-  <rect x="396" y="124" width="36" height="16" rx="4" fill="{c['panel_bg']}"/>
-  <text x="414" y="136" text-anchor="middle" fill="{c['muted']}" font-size="10.5" font-style="italic">{e(t['sync'])}</text>
+  <rect x="298" y="168" width="116" height="54" rx="9" fill="{c['card_muted']}" stroke="{c['card_muted_border']}" stroke-width="1"/>
+  <text x="356" y="199" text-anchor="middle" fill="{c['ink_soft']}" font-size="11.8" font-weight="600">{e(t['mq'])}</text>
+
+  <line x1="100" y1="222" x2="100" y2="294" stroke="{c['line']}" stroke-width="1.2" stroke-dasharray="3.5 3.5" marker-end="url(#arr-muted)"/>
+  <text x="112" y="263" fill="{c['muted']}" font-size="10.2" font-style="italic">{e(t['sync'])}</text>
+
+  <line x1="356" y1="298" x2="356" y2="226" stroke="{c['line']}" stroke-width="1.2" stroke-dasharray="3.5 3.5" marker-end="url(#arr-muted)"/>
+
+  <rect x="42" y="298" width="166" height="58" rx="9" fill="{c['card_muted']}" stroke="{c['card_muted_border']}" stroke-width="1"/>
+  <text x="125" y="323" text-anchor="middle" fill="{c['ink_soft']}" font-size="12" font-weight="600">{e(t['an'])}</text>
+  <text x="125" y="341" text-anchor="middle" fill="{c['muted']}" font-size="10.2">{e(t['an_s'])}</text>
+
+  <rect x="248" y="298" width="166" height="58" rx="9" fill="{c['card_muted']}" stroke="{c['card_muted_border']}" stroke-width="1"/>
+  <text x="331" y="323" text-anchor="middle" fill="{c['ink_soft']}" font-size="12" font-weight="600">{e(t['cron'])}</text>
+  <text x="331" y="341" text-anchor="middle" fill="{c['muted']}" font-size="10.2">{e(t['cron_s'])}</text>
 
   <!-- Transition arrow -->
-  <line x1="440" y1="212" x2="440" y2="234" stroke="{c['amber']}" stroke-width="2.2" marker-end="url(#arr-amber)"/>
+  <circle cx="460" cy="206" r="16" fill="{c['badge_bg']}" stroke="{c['badge_border']}" stroke-width="1"/>
+  <line x1="453" y1="206" x2="466" y2="206" stroke="{c['brand']}" stroke-width="1.8" marker-end="url(#arr-brand)"/>
 
-  <!-- AFTER PANEL -->
-  <rect x="16" y="242" width="848" height="202" rx="10" fill="{c['osmia_panel_bg']}" stroke="{c['osmia_panel_border']}" stroke-width="1.6"/>
-  <text x="34" y="268" fill="{c['amber_text']}" font-size="13.5" font-weight="700">{e(t['after_title'])}</text>
+  <!-- With OsmiaDB -->
+  <text x="492" y="50" fill="{c['brand_text']}" font-size="12.5" font-weight="700">{e(t['after_tag'])}</text>
+  <text x="892" y="50" text-anchor="end" fill="{c['muted']}" font-size="11">{e(t['after_sub'])}</text>
 
-  <rect x="34" y="318" width="168" height="68" rx="8" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.4"/>
-  <text x="118" y="346" text-anchor="middle" fill="{c['text']}" font-size="13.5" font-weight="700">{e(t['app'])}</text>
-  <text x="118" y="368" text-anchor="middle" fill="{c['muted']}" font-size="11">{e(t['app_sdk'])}</text>
+  <rect x="572" y="68" width="240" height="54" rx="11" fill="{c['card']}" stroke="{c['card_border']}" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="692" y="92" text-anchor="middle" fill="{c['ink']}" font-size="13.5" font-weight="700">{e(t['app'])}</text>
+  <text x="692" y="110" text-anchor="middle" fill="{c['muted']}" font-size="10.8">{e(t['sdk'])}</text>
 
-  <line x1="208" y1="352" x2="354" y2="352" stroke="{c['amber']}" stroke-width="2" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)"/>
-  <text x="281" y="338" text-anchor="middle" fill="{c['text']}" font-size="11.5" font-weight="600" class="mono">{e(t['wire_top'])}</text>
-  <text x="281" y="372" text-anchor="middle" fill="{c['amber_text']}" font-size="10.5" font-weight="600">{e(t['wire_bot'])}</text>
+  <line x1="692" y1="128" x2="692" y2="180" stroke="{c['brand']}" stroke-width="2" marker-start="url(#arr-brand)" marker-end="url(#arr-brand)"/>
+  <text x="708" y="150" fill="{c['brand_text']}" font-size="11.5" font-weight="700">{e(t['tx'])}</text>
+  <text x="708" y="167" fill="{c['muted']}" font-size="10.2" class="mono">{e(t['proto'])}</text>
 
-  <!-- Single binary container -->
-  <rect x="362" y="284" width="486" height="146" rx="10" fill="{c['osmia_bin_bg']}" stroke="{c['osmia_bin_border']}" stroke-width="1.6"/>
-  <text x="380" y="306" fill="{c['amber_text']}" font-size="12.5" font-weight="700" class="mono">{e(t['bin_title'])}</text>
+  <!-- OsmiaDB single binary card -->
+  <rect x="488" y="186" width="408" height="198" rx="14" fill="{c['brand_soft']}" stroke="{c['brand_border']}" stroke-width="1.3" filter="url(#soft-shadow)"/>
 
-  <rect x="376" y="316" width="224" height="48" rx="7" fill="{c['osmia_card_bg']}" stroke="{c['osmia_card_border']}" stroke-width="1.2"/>
-  <text x="488" y="337" text-anchor="middle" fill="{c['text']}" font-size="12" font-weight="600">{e(t['c1_t'])}</text>
-  <text x="488" y="354" text-anchor="middle" fill="{c['muted']}" font-size="10.5" class="mono">{e(t['c1_s'])}</text>
+  <g transform="translate(508 201) scale(0.48)" clip-path="url(#wing-c)">
+    <rect x="8" y="10" width="47" height="45" fill="url(#wing-b)"/>
+    <rect x="8" y="10" width="47" height="45" fill="url(#wing-r)"/>
+  </g>
+  <text x="542" y="222" fill="{c['brand_text']}" font-size="15" font-weight="700" class="mono">osmia</text>
+  <rect x="782" y="204" width="94" height="22" rx="11" fill="{c['brand_pill_bg']}"/>
+  <text x="829" y="219" text-anchor="middle" fill="{c['brand_text']}" font-size="10.5" font-weight="600">{e(t['bin_badge'])}</text>
 
-  <rect x="610" y="316" width="224" height="48" rx="7" fill="{c['osmia_card_bg']}" stroke="{c['osmia_card_border']}" stroke-width="1.2"/>
-  <text x="722" y="337" text-anchor="middle" fill="{c['text']}" font-size="12" font-weight="600">{e(t['c2_t'])}</text>
-  <text x="722" y="354" text-anchor="middle" fill="{c['muted']}" font-size="10.5" class="mono">{e(t['c2_s'])}</text>
+  <rect x="506" y="242" width="180" height="58" rx="9" fill="{c['brand_tile_bg']}" stroke="{c['brand_tile_border']}" stroke-width="1"/>
+  <text x="596" y="267" text-anchor="middle" fill="{c['ink']}" font-size="12.5" font-weight="700">{e(t['f1_t'])}</text>
+  <text x="596" y="285" text-anchor="middle" fill="{c['muted']}" font-size="10" class="mono">{e(t['f1_s'])}</text>
 
-  <rect x="376" y="372" width="224" height="48" rx="7" fill="{c['osmia_card_bg']}" stroke="{c['osmia_card_border']}" stroke-width="1.2"/>
-  <text x="488" y="393" text-anchor="middle" fill="{c['text']}" font-size="12" font-weight="600">{e(t['c3_t'])}</text>
-  <text x="488" y="410" text-anchor="middle" fill="{c['muted']}" font-size="10.5">{e(t['c3_s'])}</text>
+  <rect x="698" y="242" width="180" height="58" rx="9" fill="{c['brand_tile_bg']}" stroke="{c['brand_tile_border']}" stroke-width="1"/>
+  <text x="788" y="267" text-anchor="middle" fill="{c['ink']}" font-size="12.5" font-weight="700">{e(t['f2_t'])}</text>
+  <text x="788" y="285" text-anchor="middle" fill="{c['muted']}" font-size="10" class="mono">{e(t['f2_s'])}</text>
 
-  <rect x="610" y="372" width="224" height="48" rx="7" fill="{c['osmia_card_bg']}" stroke="{c['osmia_card_border']}" stroke-width="1.2"/>
-  <text x="722" y="393" text-anchor="middle" fill="{c['text']}" font-size="11.2" font-weight="600">{e(t['c4_t'])}</text>
-  <text x="722" y="410" text-anchor="middle" fill="{c['muted']}" font-size="10.5" class="mono">{e(t['c4_s'])}</text>
+  <rect x="506" y="310" width="180" height="58" rx="9" fill="{c['brand_tile_bg']}" stroke="{c['brand_tile_border']}" stroke-width="1"/>
+  <text x="596" y="335" text-anchor="middle" fill="{c['ink']}" font-size="12.5" font-weight="700">{e(t['f3_t'])}</text>
+  <text x="596" y="353" text-anchor="middle" fill="{c['muted']}" font-size="10" class="mono">{e(t['f3_s'])}</text>
+
+  <rect x="698" y="310" width="180" height="58" rx="9" fill="{c['brand_tile_bg']}" stroke="{c['brand_tile_border']}" stroke-width="1"/>
+  <text x="788" y="335" text-anchor="middle" fill="{c['ink']}" font-size="12.5" font-weight="700">{e(t['f4_t'])}</text>
+  <text x="788" y="353" text-anchor="middle" fill="{c['muted']}" font-size="10">{e(t['f4_s'])}</text>
 </svg>
 '''
 
 
-def gen_layers_svg(lang: str) -> str:
-    c = PALETTE
+def gen_layers_svg(lang: str, theme: str) -> str:
+    c = THEMES[theme]
     t = LAYERS_TEXT[lang]
-    w, h = 880, 620
+    w, h = 920, 560
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{e(t['title'])}">
   <defs>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="{c['amber']}"/>
+    <filter id="soft-shadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="{c['shadow']}"/>
+    </filter>
+    <marker id="arr-write" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="{c['brand']}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="{c['blue']}"/>
+    <marker id="arr-read" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="{c['read']}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
   <style>
@@ -274,98 +382,104 @@ def gen_layers_svg(lang: str) -> str:
     .mono {{ font-family: {FONT_MONO}; }}
   </style>
 
-  <!-- Canvas -->
-  <rect x="0.75" y="0.75" width="{w - 1.5}" height="{h - 1.5}" rx="12" fill="{c['bg']}" stroke="{c['bg_border']}" stroke-width="1.5"/>
+  <!-- Outer Canvas -->
+  <rect x="0.75" y="0.75" width="{w - 1.5}" height="{h - 1.5}" rx="16" fill="{c['canvas']}" stroke="{c['canvas_border']}" stroke-width="1.2"/>
 
   <!-- Header & Legend -->
-  <text x="24" y="35" fill="{c['muted']}" font-size="13.5" font-weight="700">{e(t['title'])}</text>
-  <line x1="590" y1="31" x2="614" y2="31" stroke="{c['amber']}" stroke-width="2.5"/>
-  <text x="622" y="35" fill="{c['muted']}" font-size="11.5" font-weight="500">{e(t['leg_w'])}</text>
-  <line x1="734" y1="31" x2="758" y2="31" stroke="{c['blue']}" stroke-width="2.5"/>
-  <text x="766" y="35" fill="{c['muted']}" font-size="11.5" font-weight="500">{e(t['leg_r'])}</text>
+  <text x="36" y="40" fill="{c['ink']}" font-size="14" font-weight="700">{e(t['title'])}</text>
+  <circle cx="654" cy="36" r="4" fill="{c['brand']}"/>
+  <text x="666" y="40" fill="{c['brand_text']}" font-size="11.5" font-weight="600">{e(t['leg_w'])}</text>
+  <circle cx="754" cy="36" r="4" fill="{c['read']}"/>
+  <text x="766" y="40" fill="{c['read_text']}" font-size="11.5" font-weight="600">{e(t['leg_r'])}</text>
 
-  <!-- Client pill -->
-  <rect x="290" y="52" width="300" height="36" rx="18" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.4"/>
-  <text x="440" y="75" text-anchor="middle" fill="{c['text']}" font-size="13" font-weight="700">{e(t['client'])}</text>
+  <!-- Client -->
+  <rect x="336" y="56" width="248" height="36" rx="18" fill="{c['card']}" stroke="{c['card_border']}" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="460" y="79" text-anchor="middle" fill="{c['ink']}" font-size="12.5" font-weight="700">{e(t['client'])} <tspan fill="{c['muted']}" font-weight="500" class="mono">· {e(t['client_s'])}</tspan></text>
 
   <!-- Client -> API / Router -->
-  <line x1="370" y1="88" x2="370" y2="112" stroke="{c['amber']}" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <text x="358" y="105" text-anchor="end" fill="{c['amber_text']}" font-size="11" font-weight="600">{e(t['lbl_w'])}</text>
-  <line x1="510" y1="88" x2="510" y2="112" stroke="{c['blue']}" stroke-width="2" marker-end="url(#arr-blue)"/>
-  <text x="522" y="105" text-anchor="start" fill="{c['blue_text']}" font-size="11" font-weight="600">{e(t['lbl_r'])}</text>
+  <line x1="398" y1="92" x2="398" y2="118" stroke="{c['brand']}" stroke-width="2" marker-end="url(#arr-write)"/>
+  <text x="386" y="109" text-anchor="end" fill="{c['brand_text']}" font-size="11" font-weight="700">{e(t['lbl_w'])}</text>
+  <line x1="522" y1="92" x2="522" y2="118" stroke="{c['read']}" stroke-width="2" marker-end="url(#arr-read)"/>
+  <text x="534" y="109" text-anchor="start" fill="{c['read_text']}" font-size="11" font-weight="700">{e(t['lbl_r'])}</text>
 
   <!-- API / Router -->
-  <rect x="24" y="116" width="832" height="54" rx="9" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="44" y="139" fill="{c['text']}" font-size="13.5" font-weight="700">{e(t['l1_t'])}</text>
-  <text x="44" y="158" fill="{c['muted']}" font-size="11.5">{e(t['l1_s'])}</text>
+  <rect x="36" y="122" width="848" height="48" rx="10" fill="{c['card']}" stroke="{c['card_border']}" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="60" y="151" fill="{c['ink']}" font-size="13.5" font-weight="700">{e(t['l1_t'])}</text>
+  <text x="236" y="151" fill="{c['muted']}" font-size="12">{e(t['l1_s'])}</text>
 
-  <!-- API / Router -> Query Processor -->
-  <line x1="370" y1="170" x2="370" y2="192" stroke="{c['amber']}" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <line x1="510" y1="170" x2="510" y2="192" stroke="{c['blue']}" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <!-- API -> Query Processor -->
+  <line x1="398" y1="170" x2="398" y2="192" stroke="{c['brand']}" stroke-width="2" marker-end="url(#arr-write)"/>
+  <line x1="522" y1="170" x2="522" y2="192" stroke="{c['read']}" stroke-width="2" marker-end="url(#arr-read)"/>
 
   <!-- Query Processor -->
-  <rect x="24" y="196" width="832" height="54" rx="9" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="44" y="219" fill="{c['text']}" font-size="13.5" font-weight="700">{e(t['l2_t'])}</text>
-  <text x="44" y="238" fill="{c['muted']}" font-size="11.5">{e(t['l2_s'])}</text>
+  <rect x="36" y="196" width="848" height="48" rx="10" fill="{c['card']}" stroke="{c['card_border']}" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="60" y="225" fill="{c['ink']}" font-size="13.5" font-weight="700">{e(t['l2_t'])}</text>
+  <text x="236" y="225" fill="{c['muted']}" font-size="12">{e(t['l2_s'])}</text>
 
   <!-- Query Processor -> Adjudicator -->
-  <line x1="312" y1="250" x2="312" y2="278" stroke="{c['amber']}" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <text x="324" y="268" fill="{c['amber_text']}" font-size="11" font-weight="600">{e(t['e_cr'])}</text>
+  <line x1="316" y1="244" x2="316" y2="274" stroke="{c['brand']}" stroke-width="2" marker-end="url(#arr-write)"/>
+  <text x="330" y="263" fill="{c['brand_text']}" font-size="11" font-weight="600" class="mono">{e(t['e_cr'])}</text>
 
   <!-- Adjudicator -->
-  <rect x="24" y="282" width="584" height="56" rx="9" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="44" y="305" fill="{c['text']}" font-size="13.5" font-weight="700">{e(t['l3_t'])}</text>
-  <text x="44" y="325" fill="{c['muted']}" font-size="11.5">{e(t['l3_s'])}</text>
+  <rect x="36" y="278" width="564" height="50" rx="10" fill="{c['brand_soft']}" stroke="{c['brand_border']}" stroke-width="1.2"/>
+  <text x="60" y="308" fill="{c['brand_text']}" font-size="13.5" font-weight="700">{e(t['l3_t'])}</text>
+  <text x="200" y="308" fill="{c['ink_soft']}" font-size="11.8">{e(t['l3_s'])}</text>
 
   <!-- Adjudicator -> Journal -->
-  <line x1="312" y1="338" x2="312" y2="366" stroke="{c['amber']}" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <text x="324" y="356" fill="{c['amber_text']}" font-size="11" font-weight="600">{e(t['e_ce'])}</text>
+  <line x1="316" y1="328" x2="316" y2="356" stroke="{c['brand']}" stroke-width="2" marker-end="url(#arr-write)"/>
+  <text x="330" y="346" fill="{c['brand_text']}" font-size="11" font-weight="600">{e(t['e_ce'])}</text>
 
   <!-- Journal -->
-  <rect x="24" y="370" width="584" height="56" rx="9" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="44" y="393" fill="{c['text']}" font-size="13.5" font-weight="700">{e(t['l4_t'])}</text>
-  <text x="44" y="413" fill="{c['muted']}" font-size="11.5">{e(t['l4_s'])}</text>
+  <rect x="36" y="360" width="564" height="50" rx="10" fill="{c['brand_soft']}" stroke="{c['brand_border']}" stroke-width="1.2"/>
+  <text x="60" y="390" fill="{c['brand_text']}" font-size="13.5" font-weight="700">{e(t['l4_t'])}</text>
+  <text x="200" y="390" fill="{c['ink_soft']}" font-size="11.8">{e(t['l4_s'])}</text>
 
   <!-- Journal -> Storage -->
-  <line x1="312" y1="426" x2="312" y2="454" stroke="{c['amber']}" stroke-width="2" marker-end="url(#arr-amber)"/>
-  <text x="324" y="444" fill="{c['amber_text']}" font-size="11" font-weight="600">{e(t['e_ap'])}</text>
+  <line x1="316" y1="410" x2="316" y2="438" stroke="{c['brand']}" stroke-width="2" marker-end="url(#arr-write)"/>
+  <text x="330" y="428" fill="{c['brand_text']}" font-size="11" font-weight="600">{e(t['e_ap'])}</text>
 
   <!-- Snapshot Read Bypass -->
-  <line x1="678" y1="256" x2="678" y2="452" stroke="{c['blue']}" stroke-width="2.2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
-  <rect x="694" y="318" width="154" height="72" rx="8" fill="{c['blue_soft']}" stroke="{c['blue']}" stroke-width="1"/>
-  <text x="771" y="340" text-anchor="middle" fill="{c['blue_text']}" font-size="12" font-weight="700">{e(t['snap_1'])}</text>
-  <text x="771" y="359" text-anchor="middle" fill="{c['muted']}" font-size="10.5">{e(t['snap_2'])}</text>
-  <text x="771" y="375" text-anchor="middle" fill="{c['muted']}" font-size="10.5">{e(t['snap_3'])}</text>
+  <line x1="654" y1="250" x2="654" y2="436" stroke="{c['read']}" stroke-width="2.2" marker-start="url(#arr-read)" marker-end="url(#arr-read)"/>
+  <rect x="678" y="308" width="194" height="72" rx="10" fill="{c['read_soft']}" stroke="{c['read_border']}" stroke-width="1.2"/>
+  <text x="775" y="332" text-anchor="middle" fill="{c['read_text']}" font-size="12.2" font-weight="700">{e(t['snap_t'])}</text>
+  <text x="775" y="351" text-anchor="middle" fill="{c['ink_soft']}" font-size="10.8">{e(t['snap_s1'])}</text>
+  <text x="775" y="367" text-anchor="middle" fill="{c['ink_soft']}" font-size="10.8">{e(t['snap_s2'])}</text>
 
   <!-- Storage -->
-  <rect x="24" y="458" width="832" height="90" rx="9" fill="{c['card_bg']}" stroke="{c['card_border']}" stroke-width="1.3"/>
-  <text x="44" y="480" fill="{c['text']}" font-size="13.5" font-weight="700">{e(t['l5_t'])}</text>
-  <text x="122" y="480" fill="{c['muted']}" font-size="11.5">{e(t['l5_s'])}</text>
+  <rect x="36" y="442" width="848" height="62" rx="11" fill="{c['storage_bg']}" stroke="{c['storage_border']}" stroke-width="1.3" filter="url(#soft-shadow)"/>
+  <text x="58" y="469" fill="{c['ink']}" font-size="13.5" font-weight="700">{e(t['l5_t'])}</text>
+  <text x="58" y="489" fill="{c['muted']}" font-size="10.8">{e(t['l5_s'])}</text>
 
-  <rect x="44" y="492" width="252" height="44" rx="7" fill="{c['card_sub_bg']}" stroke="{c['card_border']}" stroke-width="1.1"/>
-  <text x="170" y="511" text-anchor="middle" fill="{c['text']}" font-size="12" font-weight="700">{e(t['s1_t'])}</text>
-  <text x="170" y="527" text-anchor="middle" fill="{c['muted']}" font-size="10.5">{e(t['s1_s'])}</text>
+  <rect x="348" y="452" width="166" height="42" rx="8" fill="{c['sub_bg']}" stroke="{c['sub_border']}" stroke-width="1"/>
+  <text x="431" y="470" text-anchor="middle" fill="{c['ink']}" font-size="11.8" font-weight="700">{e(t['s1_t'])}</text>
+  <text x="431" y="485" text-anchor="middle" fill="{c['muted']}" font-size="10">{e(t['s1_s'])}</text>
 
-  <rect x="314" y="492" width="252" height="44" rx="7" fill="{c['card_sub_bg']}" stroke="{c['card_border']}" stroke-width="1.1"/>
-  <text x="440" y="511" text-anchor="middle" fill="{c['text']}" font-size="12" font-weight="700">{e(t['s2_t'])}</text>
-  <text x="440" y="527" text-anchor="middle" fill="{c['muted']}" font-size="10.5">{e(t['s2_s'])}</text>
+  <rect x="526" y="452" width="168" height="42" rx="8" fill="{c['sub_bg']}" stroke="{c['sub_border']}" stroke-width="1"/>
+  <text x="610" y="470" text-anchor="middle" fill="{c['ink']}" font-size="11.8" font-weight="700">{e(t['s2_t'])}</text>
+  <text x="610" y="485" text-anchor="middle" fill="{c['muted']}" font-size="10">{e(t['s2_s'])}</text>
 
-  <rect x="584" y="492" width="252" height="44" rx="7" fill="{c['card_sub_bg']}" stroke="{c['card_border']}" stroke-width="1.1"/>
-  <text x="710" y="511" text-anchor="middle" fill="{c['text']}" font-size="12" font-weight="700">{e(t['s3_t'])}</text>
-  <text x="710" y="527" text-anchor="middle" fill="{c['muted']}" font-size="10.5">{e(t['s3_s'])}</text>
+  <rect x="706" y="452" width="164" height="42" rx="8" fill="{c['sub_bg']}" stroke="{c['sub_border']}" stroke-width="1"/>
+  <text x="788" y="470" text-anchor="middle" fill="{c['ink']}" font-size="11.8" font-weight="700">{e(t['s3_t'])}</text>
+  <text x="788" y="485" text-anchor="middle" fill="{c['muted']}" font-size="10">{e(t['s3_s'])}</text>
 
   <!-- Environment -->
-  <rect x="24" y="562" width="832" height="44" rx="9" fill="{c['env_bg']}" stroke="{c['env_border']}" stroke-width="1.3" stroke-dasharray="5 4"/>
-  <text x="44" y="588" fill="{c['text']}" font-size="12.5" font-weight="700">{e(t['env_t'])}</text>
-  <text x="148" y="588" fill="{c['muted']}" font-size="11">{e(t['env_s'])}</text>
+  <rect x="36" y="514" width="848" height="30" rx="8" fill="{c['env_bg']}" stroke="{c['env_border']}" stroke-width="1" stroke-dasharray="3.5 3.5"/>
+  <text x="56" y="533" fill="{c['ink_soft']}" font-size="11.2" font-weight="700">{e(t['env_t'])}</text>
+  <text x="150" y="533" fill="{c['muted']}" font-size="10.8">{e(t['env_s'])}</text>
+  <text x="866" y="533" text-anchor="end" fill="{c['muted_light']}" font-size="10.5" font-weight="600">{e(t['env_note'])}</text>
 </svg>
 '''
 
 
 def main() -> None:
     for lang in ("en", "ja"):
-        (OUT / f"stack-{lang}.svg").write_text(gen_stack_svg(lang), encoding="utf-8")
-        (OUT / f"layers-{lang}.svg").write_text(gen_layers_svg(lang), encoding="utf-8")
+        for theme, suffix in (("light", ""), ("dark", "-dark")):
+            (OUT / f"stack-{lang}{suffix}.svg").write_text(
+                gen_stack_svg(lang, theme), encoding="utf-8"
+            )
+            (OUT / f"layers-{lang}{suffix}.svg").write_text(
+                gen_layers_svg(lang, theme), encoding="utf-8"
+            )
 
 
 if __name__ == "__main__":

@@ -1,86 +1,115 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 460" width="880" height="460" role="img" aria-label="Typical backend stack vs With OsmiaDB">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 412" width="920" height="412" role="img" aria-label="Typical backend stack vs With OsmiaDB">
   <defs>
-    <marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7b8696"/>
+    <clipPath id="wing-c">
+      <path d="M9 43 C12 22, 30 10, 54 11 C51 27, 36 37, 9 43 Z"/>
+      <path d="M16 48 C29 45, 41 39.5, 50 32.5 C48 46.5, 35 55, 16 48 Z"/>
+    </clipPath>
+    <linearGradient id="wing-b" x1="8" y1="30" x2="55" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3d58dc"/>
+      <stop offset="55%" stop-color="#4394e6"/>
+      <stop offset="100%" stop-color="#65d1c7"/>
+    </linearGradient>
+    <radialGradient id="wing-r" cx="34" cy="54" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e06e92" stop-opacity="0.82"/>
+      <stop offset="60%" stop-color="#e06e92" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#e06e92" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="rgba(15, 23, 42, 0.04)"/>
+    </filter>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#f59e0b"/>
+    <marker id="arr-brand" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="#2440ab" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
   <style>
-    text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Hiragino Sans', 'Noto Sans JP', sans-serif; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    text { font-family: 'Ubuntu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Hiragino Sans', 'Noto Sans JP', sans-serif; }
+    .mono { font-family: 'Ubuntu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   </style>
 
-  <!-- Canvas -->
-  <rect x="0.75" y="0.75" width="878.5" height="458.5" rx="12" fill="#11161f" stroke="#2b3545" stroke-width="1.5"/>
+  <!-- Outer Canvas -->
+  <rect x="0.75" y="0.75" width="918.5" height="410.5" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
 
-  <!-- BEFORE PANEL -->
-  <rect x="16" y="16" width="848" height="192" rx="10" fill="#161d29" stroke="#303b4e" stroke-width="1.2" stroke-dasharray="5 4"/>
-  <text x="34" y="42" fill="#9aa4b2" font-size="13" font-weight="700">Typical backend stack</text>
+  <!-- Typical backend stack -->
+  <rect x="24" y="24" width="408" height="364" rx="12" fill="#f5f7fa" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="44" y="50" fill="#64748b" font-size="12.5" font-weight="700">Typical backend stack</text>
+  <text x="412" y="50" text-anchor="end" fill="#8292a8" font-size="11">5+ services &amp; glue</text>
 
-  <!-- Before nodes -->
-  <rect x="34" y="88" width="142" height="58" rx="8" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="105" y="122" text-anchor="middle" fill="#f0f6fc" font-size="13" font-weight="600">App &amp; Workers</text>
+  <rect x="136" y="68" width="184" height="50" rx="10" fill="#ffffff" stroke="#dce3ee" stroke-width="1"/>
+  <text x="228" y="98" text-anchor="middle" fill="#334155" font-size="13" font-weight="600">App &amp; Workers</text>
 
-  <rect x="234" y="64" width="156" height="48" rx="8" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="312" y="93" text-anchor="middle" fill="#f0f6fc" font-size="12.5" font-weight="600">OLTP DB + Outbox</text>
+  <path d="M 174 118 L 174 139 Q 174 145 168 145 L 106 145 Q 100 145 100 151 L 100 164" fill="none" stroke="#94a3b8" stroke-width="1.25" marker-end="url(#arr-muted)"/>
+  <path d="M 356 168 L 356 151 Q 356 145 350 145 L 288 145 Q 282 145 282 139 L 282 122" fill="none" stroke="#94a3b8" stroke-width="1.25" marker-end="url(#arr-muted)"/>
 
-  <rect x="444" y="64" width="132" height="48" rx="8" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="510" y="93" text-anchor="middle" fill="#f0f6fc" font-size="12.5" font-weight="600">Relay / CDC</text>
+  <rect x="42" y="168" width="116" height="54" rx="9" fill="#ffffff" stroke="#dce3ee" stroke-width="1"/>
+  <text x="100" y="191" text-anchor="middle" fill="#334155" font-size="12" font-weight="600">OLTP DB</text>
+  <text x="100" y="208" text-anchor="middle" fill="#64748b" font-size="10.2">+ Outbox</text>
 
-  <rect x="630" y="64" width="148" height="48" rx="8" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="704" y="93" text-anchor="middle" fill="#f0f6fc" font-size="12.5" font-weight="600">Queue + DLQ</text>
+  <line x1="158" y1="195" x2="176" y2="195" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arr-muted)"/>
 
-  <rect x="234" y="142" width="156" height="48" rx="8" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="312" y="171" text-anchor="middle" fill="#f0f6fc" font-size="12.5" font-weight="600">Cron / Scheduler</text>
+  <rect x="180" y="168" width="96" height="54" rx="9" fill="#ffffff" stroke="#dce3ee" stroke-width="1"/>
+  <text x="228" y="199" text-anchor="middle" fill="#334155" font-size="11.5" font-weight="600">CDC / Relay</text>
 
-  <rect x="444" y="142" width="186" height="48" rx="8" fill="#1d2636" stroke="#39465c" stroke-width="1.3"/>
-  <text x="537" y="163" text-anchor="middle" fill="#f0f6fc" font-size="12.5" font-weight="600">Analytics DB</text>
-  <text x="537" y="180" text-anchor="middle" fill="#9aa4b2" font-size="10.5">dashboards &amp; logs</text>
+  <line x1="276" y1="195" x2="294" y2="195" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arr-muted)"/>
 
-  <!-- Before arrows -->
-  <path d="M 176 105 L 204 105 L 204 88 L 230 88" fill="none" stroke="#7b8696" stroke-width="1.5" marker-end="url(#arr-gray)"/>
-  <line x1="390" y1="88" x2="440" y2="88" stroke="#7b8696" stroke-width="1.5" marker-end="url(#arr-gray)"/>
-  <line x1="576" y1="88" x2="626" y2="88" stroke="#7b8696" stroke-width="1.5" marker-end="url(#arr-gray)"/>
-  <path d="M 778 88 L 814 88 L 814 198 L 105 198 L 105 150" fill="none" stroke="#7b8696" stroke-width="1.4" marker-end="url(#arr-gray)"/>
-  <path d="M 234 166 L 204 166 L 204 130 L 180 130" fill="none" stroke="#7b8696" stroke-width="1.5" marker-end="url(#arr-gray)"/>
-  <path d="M 390 100 L 414 100 L 414 166 L 440 166" fill="none" stroke="#7b8696" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
-  <rect x="396" y="124" width="36" height="16" rx="4" fill="#161d29"/>
-  <text x="414" y="136" text-anchor="middle" fill="#9aa4b2" font-size="10.5" font-style="italic">sync</text>
+  <rect x="298" y="168" width="116" height="54" rx="9" fill="#ffffff" stroke="#dce3ee" stroke-width="1"/>
+  <text x="356" y="199" text-anchor="middle" fill="#334155" font-size="11.8" font-weight="600">Queue + DLQ</text>
+
+  <line x1="100" y1="222" x2="100" y2="294" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="3.5 3.5" marker-end="url(#arr-muted)"/>
+  <text x="112" y="263" fill="#64748b" font-size="10.2" font-style="italic">sync</text>
+
+  <line x1="356" y1="298" x2="356" y2="226" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="3.5 3.5" marker-end="url(#arr-muted)"/>
+
+  <rect x="42" y="298" width="166" height="58" rx="9" fill="#ffffff" stroke="#dce3ee" stroke-width="1"/>
+  <text x="125" y="323" text-anchor="middle" fill="#334155" font-size="12" font-weight="600">Analytics DB</text>
+  <text x="125" y="341" text-anchor="middle" fill="#64748b" font-size="10.2">logs &amp; dashboards</text>
+
+  <rect x="248" y="298" width="166" height="58" rx="9" fill="#ffffff" stroke="#dce3ee" stroke-width="1"/>
+  <text x="331" y="323" text-anchor="middle" fill="#334155" font-size="12" font-weight="600">Scheduler</text>
+  <text x="331" y="341" text-anchor="middle" fill="#64748b" font-size="10.2">cron &amp; timers</text>
 
   <!-- Transition arrow -->
-  <line x1="440" y1="212" x2="440" y2="234" stroke="#f59e0b" stroke-width="2.2" marker-end="url(#arr-amber)"/>
+  <circle cx="460" cy="206" r="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <line x1="453" y1="206" x2="466" y2="206" stroke="#2440ab" stroke-width="1.8" marker-end="url(#arr-brand)"/>
 
-  <!-- AFTER PANEL -->
-  <rect x="16" y="242" width="848" height="202" rx="10" fill="#171d28" stroke="#c2670a" stroke-width="1.6"/>
-  <text x="34" y="268" fill="#fbbf24" font-size="13.5" font-weight="700">With OsmiaDB</text>
+  <!-- With OsmiaDB -->
+  <text x="492" y="50" fill="#1d3591" font-size="12.5" font-weight="700">With OsmiaDB</text>
+  <text x="892" y="50" text-anchor="end" fill="#64748b" font-size="11">Single binary</text>
 
-  <rect x="34" y="318" width="168" height="68" rx="8" fill="#1d2636" stroke="#39465c" stroke-width="1.4"/>
-  <text x="118" y="346" text-anchor="middle" fill="#f0f6fc" font-size="13.5" font-weight="700">App &amp; Workers</text>
-  <text x="118" y="368" text-anchor="middle" fill="#9aa4b2" font-size="11">Official SDK (osmiadb)</text>
+  <rect x="572" y="68" width="240" height="54" rx="11" fill="#ffffff" stroke="#d6dfec" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="692" y="92" text-anchor="middle" fill="#0f172a" font-size="13.5" font-weight="700">App &amp; Workers</text>
+  <text x="692" y="110" text-anchor="middle" fill="#64748b" font-size="10.8">osmiadb SDK</text>
 
-  <line x1="208" y1="352" x2="354" y2="352" stroke="#f59e0b" stroke-width="2" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)"/>
-  <text x="281" y="338" text-anchor="middle" fill="#f0f6fc" font-size="11.5" font-weight="600" class="mono">gRPC / HTTP+JSON</text>
-  <text x="281" y="372" text-anchor="middle" fill="#fbbf24" font-size="10.5" font-weight="600">1 atomic transaction</text>
+  <line x1="692" y1="128" x2="692" y2="180" stroke="#2440ab" stroke-width="2" marker-start="url(#arr-brand)" marker-end="url(#arr-brand)"/>
+  <text x="708" y="150" fill="#1d3591" font-size="11.5" font-weight="700">1 atomic transaction</text>
+  <text x="708" y="167" fill="#64748b" font-size="10.2" class="mono">gRPC / HTTP+JSON</text>
 
-  <!-- Single binary container -->
-  <rect x="362" y="284" width="486" height="146" rx="10" fill="#1d2432" stroke="#e0820b" stroke-width="1.6"/>
-  <text x="380" y="306" fill="#fbbf24" font-size="12.5" font-weight="700" class="mono">osmia — single binary</text>
+  <!-- OsmiaDB single binary card -->
+  <rect x="488" y="186" width="408" height="198" rx="14" fill="#eef3ff" stroke="#b9cbff" stroke-width="1.3" filter="url(#soft-shadow)"/>
 
-  <rect x="376" y="316" width="224" height="48" rx="7" fill="#232c3d" stroke="#425068" stroke-width="1.2"/>
-  <text x="488" y="337" text-anchor="middle" fill="#f0f6fc" font-size="12" font-weight="600">Tables &amp; Indexes</text>
-  <text x="488" y="354" text-anchor="middle" fill="#9aa4b2" font-size="10.5" class="mono">TENANT BY · REF · TTL</text>
+  <g transform="translate(508 201) scale(0.48)" clip-path="url(#wing-c)">
+    <rect x="8" y="10" width="47" height="45" fill="url(#wing-b)"/>
+    <rect x="8" y="10" width="47" height="45" fill="url(#wing-r)"/>
+  </g>
+  <text x="542" y="222" fill="#1d3591" font-size="15" font-weight="700" class="mono">osmia</text>
+  <rect x="782" y="204" width="94" height="22" rx="11" fill="#dce6ff"/>
+  <text x="829" y="219" text-anchor="middle" fill="#1d3591" font-size="10.5" font-weight="600">single binary</text>
 
-  <rect x="610" y="316" width="224" height="48" rx="7" fill="#232c3d" stroke="#425068" stroke-width="1.2"/>
-  <text x="722" y="337" text-anchor="middle" fill="#f0f6fc" font-size="12" font-weight="600">Streams, Timers &amp; Schedules</text>
-  <text x="722" y="354" text-anchor="middle" fill="#9aa4b2" font-size="10.5" class="mono">EMIT · ACK · DLQ · cron</text>
+  <rect x="506" y="242" width="180" height="58" rx="9" fill="#ffffff" stroke="#d4e0ff" stroke-width="1"/>
+  <text x="596" y="267" text-anchor="middle" fill="#0f172a" font-size="12.5" font-weight="700">Tables &amp; Indexes</text>
+  <text x="596" y="285" text-anchor="middle" fill="#64748b" font-size="10" class="mono">TENANT BY · REF · TTL</text>
 
-  <rect x="376" y="372" width="224" height="48" rx="7" fill="#232c3d" stroke="#425068" stroke-width="1.2"/>
-  <text x="488" y="393" text-anchor="middle" fill="#f0f6fc" font-size="12" font-weight="600">Append-Only Columnar</text>
-  <text x="488" y="410" text-anchor="middle" fill="#9aa4b2" font-size="10.5">History &amp; in-app dashboards</text>
+  <rect x="698" y="242" width="180" height="58" rx="9" fill="#ffffff" stroke="#d4e0ff" stroke-width="1"/>
+  <text x="788" y="267" text-anchor="middle" fill="#0f172a" font-size="12.5" font-weight="700">Streams &amp; DLQ</text>
+  <text x="788" y="285" text-anchor="middle" fill="#64748b" font-size="10" class="mono">EMIT · ACK · retries</text>
 
-  <rect x="610" y="372" width="224" height="48" rx="7" fill="#232c3d" stroke="#425068" stroke-width="1.2"/>
-  <text x="722" y="393" text-anchor="middle" fill="#f0f6fc" font-size="11.2" font-weight="600">CLI, Migrations &amp; S3 Backups</text>
-  <text x="722" y="410" text-anchor="middle" fill="#9aa4b2" font-size="10.5" class="mono">osmia migrate · restore</text>
+  <rect x="506" y="310" width="180" height="58" rx="9" fill="#ffffff" stroke="#d4e0ff" stroke-width="1"/>
+  <text x="596" y="335" text-anchor="middle" fill="#0f172a" font-size="12.5" font-weight="700">Timers &amp; Schedules</text>
+  <text x="596" y="353" text-anchor="middle" fill="#64748b" font-size="10" class="mono">VISIBLE AFTER · cron</text>
+
+  <rect x="698" y="310" width="180" height="58" rx="9" fill="#ffffff" stroke="#d4e0ff" stroke-width="1"/>
+  <text x="788" y="335" text-anchor="middle" fill="#0f172a" font-size="12.5" font-weight="700">Columnar History</text>
+  <text x="788" y="353" text-anchor="middle" fill="#64748b" font-size="10">Append-Only · dashboards</text>
 </svg>

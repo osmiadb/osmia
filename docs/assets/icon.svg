@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="512" height="512" fill="none" role="img" aria-label="OsmiaDB icon (Opal)">
+  <defs>
+    <clipPath id="io-wing-clip">
+      <path d="M9 43 C12 22, 30 10, 54 11 C51 27, 36 37, 9 43 Z"/>
+      <path d="M16 48 C29 45, 41 39.5, 50 32.5 C48 46.5, 35 55, 16 48 Z"/>
+    </clipPath>
+    <linearGradient id="io-wing-base" x1="8" y1="30" x2="55" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3d58dc"/>
+      <stop offset="55%" stop-color="#4394e6"/>
+      <stop offset="100%" stop-color="#65d1c7"/>
+    </linearGradient>
+    <radialGradient id="io-wing-rose" cx="34" cy="54" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e06e92" stop-opacity="0.82"/>
+      <stop offset="60%" stop-color="#e06e92" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#e06e92" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="io-wing-sheen" cx="48" cy="12" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e2fdf9" stop-opacity="0.36"/>
+      <stop offset="100%" stop-color="#e2fdf9" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#io-wing-clip)">
+    <rect x="8" y="10" width="47" height="45" fill="url(#io-wing-base)"/>
+    <rect x="8" y="10" width="47" height="45" fill="url(#io-wing-rose)"/>
+    <rect x="8" y="10" width="47" height="45" fill="url(#io-wing-sheen)"/>
+  </g>
+</svg>

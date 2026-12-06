@@ -42,9 +42,9 @@ type groups struct {
 // DISTINCT takes, and the values that an aggregate such as max or
 // percentile keeps, until it keeps others, or the Group ends. It counts the
 // keys and the values of DISTINCT with the size of a row of a result,
-// access.ValuesSize, and the kept values with State.KeptBytes. Then it passes the row of each
-// group, in the order of the first rows of the groups, with the size of a
-// row of a result.
+// access.ValuesSize, and the kept values with State.KeptBytes. Then it
+// passes the row of each group, in the order of the first rows of the
+// groups, with the size of a row of a result.
 func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) error {
 	all := groups{seed: maphash.MakeSeed(), index: map[uint64][]*group{}}
 	defer all.release()

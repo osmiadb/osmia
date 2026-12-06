@@ -135,6 +135,7 @@ Schedule ごとに 1 行を返す（[Schedule](schedules.ja.md)）。
 
 * `tag` は、[`tag`](api.ja.md#tag)にある。
 * `token_issuer_name` の発行元は、[`system.token_issuers`](#systemtoken_issuers)にある。
+* `statement` と `statement_truncated` の形と上限は、[文の形](#文の形)にある。一括トランザクションをサーバーが自動でやり直した場合は、今の試行の文になる（[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)）。
 
 ```sql
 KILL QUERY <式>;

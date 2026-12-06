@@ -244,7 +244,9 @@ views {
   columns { name: "token_issuer_name" type: "STRING" nullable: true description: "The name of the issuer of the JWT (the `name` of `system.token_issuers`). `NULL` when it is not a JWT" }
   columns { name: "subject" type: "STRING" nullable: true description: "The `sub` of the JWT. `NULL` when it is not a JWT" }
   columns { name: "started_at" type: "TIMESTAMP" description: "The time at which it started" }
-  columns { name: "sql" type: "STRING" description: "The SQL statement that runs (the first statement for a batch)" }
+  columns { name: "state" type: "STRING" description: "`'RUNNING'` (running on the server) or `'IDLE'` (waiting for the next request from the client in an interactive transaction)" }
+  columns { name: "statement" type: "STRING" nullable: true description: "The normalized SQL statement that runs now. When no SQL statement runs now, the last normalized SQL statement that ran in the transaction. `NULL` when no SQL statement has run" }
+  columns { name: "statement_truncated" type: "BOOL" description: "Whether `statement` was truncated. `FALSE` when `statement` is `NULL`" }
 }
 views {
   name: "statement_stats"
@@ -315,3 +317,4 @@ statements {
 }
 retired: "indexes.index_name"
 retired: "indexes.columns"
+retired: "queries.sql"

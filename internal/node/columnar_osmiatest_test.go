@@ -186,3 +186,38 @@ func TestTheMemoryLimitMakesNewAppendsWaitAndFlushesNothing(t *testing.T) {
 		}
 	})
 }
+
+// TestAPriorityMergeRunsWhileAStepWaitsForItsPace makes the background
+// steps of the Pool owe a pace of about a century, and appends rows of one
+// day, which the small thresholds flush into a part at each commit. The merge
+// of the first parts is not urgent, and waits for that pace. Each new part
+// ends the wait, and the steps plan again, so the merge of the parts of a
+// priority merge, which is urgent, runs at once.
+func TestAPriorityMergeRunsWhileAStepWaitsForItsPace(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	synctest.Test(t, func(t *testing.T) {
+		n, _ := columnarNode(t, clock.Real{}, nil)
+		createAppendOnlyTable(t, n, 0)
+		done, err := n.pool.Background(t.Context(), clock.Real{}, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done(1 << 62)
+		day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		const parts, rows = 5, 200
+		for i := range parts {
+			times := make([]time.Time, rows)
+			for j := range times {
+				times[j] = day.Add(time.Duration(i*rows+j) * time.Second)
+			}
+			appendEvents(t, n, times...)
+		}
+		<-clock.NewTimer(clock.Real{}, time.Minute).C()
+		synctest.Wait()
+		st := n.global.machine.Columnar().Stats()
+		if st.StepBytes[1] == 0 || st.MaxUnmerged >= parts-1 {
+			t.Errorf("a minute after %d flushes of one day, the merges wrote %d bytes, and the day has %d unmerged parts: the priority merge waits behind the pace of a merge that is not urgent", parts, st.StepBytes[1], st.MaxUnmerged)
+		}
+	})
+}

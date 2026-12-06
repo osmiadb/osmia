@@ -2,6 +2,7 @@ package kv
 
 import (
 	"context"
+	"errors"
 	"math/bits"
 	"sync"
 	"sync/atomic"
@@ -82,39 +83,40 @@ func (p *Pool) Stats() PoolStats {
 	}
 }
 
+// ErrWoken is the error of Background when its channel wake signals before
+// the step gets its turn. The caller plans its step again.
+var ErrWoken = errors.New("the wait of a background step for its turn ended, because the caller woke")
+
 // Background waits until the shared pacer of background_speed lets a
 // background step of another store on the node start, and returns the
 // function that ends the step with the bytes that it read and wrote. The
 // pacer lets one step of all the stores on the Pool run at a time, and
-// waits after each step for its bytes divided by the speed, on the clock c.
-// An urgent step does not wait and does not take the turn, as an urgent
-// step of a store on the Pool does not, and its done does nothing.
-// Background returns the error of ctx when ctx ends while it waits.
-func (p *Pool) Background(ctx context.Context, c clock.Clock, urgent bool) (done func(bytes uint64), err error) {
+// waits after each step for its bytes divided by the speed, on a timer of
+// the clock c. An urgent step does not wait and does not take the turn, as
+// an urgent step of a store on the Pool does not, and its done does nothing.
+// Background returns the error of ctx when ctx ends while it waits, and
+// ErrWoken when wake signals while it waits, so that the caller can plan an
+// urgent step in place of the step that waits. wake can be nil.
+func (p *Pool) Background(ctx context.Context, c clock.Clock, urgent bool, wake <-chan struct{}) (done func(bytes uint64), err error) {
 	if urgent || p.pacer.speed <= 0 {
 		return func(uint64) {}, nil
 	}
 	for {
-		claimed, wait, free := p.pacer.tryAcquire(c.Now())
-		if claimed {
-			return func(n uint64) { p.pacer.release(c.Now(), n) }, nil
+		t := p.pacer.tryAcquire(c)
+		if t.claimed {
+			return func(n uint64) { p.pacer.release(c, n) }, nil
 		}
-		if free != nil {
-			select {
-			case <-free:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			continue
-		}
-		t := clock.NewTimer(c, wait)
 		select {
-		case <-t.C():
+		case <-t.wait:
+		case <-t.timer:
+			p.pacer.elapsed(c)
+		case <-wake:
+			p.pacer.leave(t)
+			return nil, ErrWoken
 		case <-ctx.Done():
-			t.Stop()
+			p.pacer.leave(t)
 			return nil, ctx.Err()
 		}
-		t.Stop()
 	}
 }
 
@@ -128,66 +130,140 @@ func (p *Pool) Close() error {
 	return p.ep.Close()
 }
 
-// pacer throttles combined non-urgent background steps across all stores on a
-// Pool to speed bytes per second while keeping urgent steps unthrottled.
+// pacer throttles combined non-urgent background steps across all stores on
+// a Pool to speed bytes per second while keeping urgent steps unthrottled.
+// It lets one step run at a time. After each step, and after each urgent
+// step that it charges, the next step waits for the bytes divided by the
+// speed: the pace.
+//
+// A pace is a duration, and a timer of the clock of the caller measures it,
+// which on the clock of the operating system measures the time that passed
+// and not the time that the clock shows. So a clock that goes back does not
+// lengthen a pace, and a clock that stops does not hold it. The timer of the
+// pace starts when the pace begins: a step that comes after the pace passed
+// does not wait. A pace that a step adds while another runs starts when the
+// one that runs ends. One waiter, the watcher, receives from the timer, and
+// starts the pace after it; the others wait for the end of the pace, and
+// wake when the watcher leaves, so that one of them watches.
 type pacer struct {
 	speed int64
 
 	mu   sync.Mutex
-	next time.Time
 	busy bool
 	free chan struct{}
+	// timer measures the pace that runs, or is nil when none runs, and owed
+	// is the pace after it. paced is closed when the pace ends, or when its
+	// watcher leaves. watched says that a waiter receives from timer.
+	timer   clock.Timer
+	owed    time.Duration
+	paced   chan struct{}
+	watched bool
 }
 
 func newPacer(speed int64) *pacer {
 	return &pacer{speed: speed}
 }
 
-// tryAcquire attempts to claim the single background-step slot at now. If the
-// slot is busy, it returns a channel closed when the holder calls release. If
-// the pacer still has a wait until next, it returns the remaining duration.
-func (p *pacer) tryAcquire(now time.Time) (claimed bool, wait time.Duration, free <-chan struct{}) {
+// turn is what tryAcquire gives a step: the turn, or a channel to wait on
+// before it tries again. timer is the channel of the timer of the pace, for
+// the watcher, which calls elapsed when it receives.
+type turn struct {
+	claimed bool
+	wait    <-chan struct{}
+	timer   <-chan time.Time
+}
+
+// tryAcquire claims the turn of a background step, when no step holds it
+// and no pace runs. Otherwise it returns the end of the step that holds the
+// turn, or of the pace, to wait on. Each pace has one watcher, which gets
+// the channel of its timer. A timer that fired with no watcher ends its pace
+// here. c is the clock of the caller.
+func (p *pacer) tryAcquire(c clock.Clock) turn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.busy {
 		if p.free == nil {
 			p.free = make(chan struct{})
 		}
-		return false, 0, p.free
+		return turn{wait: p.free}
 	}
-	if !p.next.IsZero() {
-		if left := p.next.Sub(now); left > 0 {
-			return false, left, nil
+	if p.timer != nil && !p.watched {
+		select {
+		case <-p.timer.C():
+			p.elapsedLocked(c)
+		default:
 		}
 	}
+	if p.timer != nil {
+		if !p.watched {
+			p.watched = true
+			return turn{timer: p.timer.C()}
+		}
+		return turn{wait: p.paced}
+	}
 	p.busy = true
-	return true, 0, nil
+	return turn{claimed: true}
 }
 
-// charge adds pacing debt for n bytes read and written at now.
-func (p *pacer) charge(now time.Time, n uint64) {
-	if p.speed <= 0 || n == 0 {
+// elapsed ends the part of the pace that the timer measured, after its
+// watcher received from the timer, and starts the pace that steps added
+// meanwhile.
+func (p *pacer) elapsed(c clock.Clock) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.watched = false
+	p.elapsedLocked(c)
+}
+
+// elapsedLocked ends the part of the pace that the timer measured. The
+// caller holds mu.
+func (p *pacer) elapsedLocked(c clock.Clock) {
+	p.timer = nil
+	if p.owed > 0 {
+		p.timer = clock.NewTimer(c, p.owed)
+		p.owed = 0
 		return
 	}
+	close(p.paced)
+	p.paced = nil
+}
+
+// leave ends the wait of the turn t, which its waiter does not take. When
+// the waiter watched the timer of the pace, the others wake, so that one of
+// them watches it.
+func (p *pacer) leave(t turn) {
+	if t.timer == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.watched = false
+	if p.paced != nil {
+		close(p.paced)
+		p.paced = make(chan struct{})
+	}
+}
+
+// charge adds the pace of n bytes that a step read and wrote, on the clock
+// c, without the turn.
+func (p *pacer) charge(c clock.Clock, n uint64) {
 	d := paceOf(n, p.speed)
 	if d <= 0 {
 		return
 	}
 	p.mu.Lock()
-	p.addLocked(now, d)
+	p.addLocked(c, d)
 	p.mu.Unlock()
 }
 
-// release charges n bytes (when positive), releases the background-step slot,
-// and wakes any waiting stores.
-func (p *pacer) release(now time.Time, n uint64) {
-	d := time.Duration(0)
-	if p.speed > 0 && n > 0 {
-		d = paceOf(n, p.speed)
-	}
+// release adds the pace of n bytes that the step that holds the turn read
+// and wrote, on the clock c, gives up the turn, and wakes the steps that wait
+// for it.
+func (p *pacer) release(c clock.Clock, n uint64) {
+	d := paceOf(n, p.speed)
 	p.mu.Lock()
 	if d > 0 {
-		p.addLocked(now, d)
+		p.addLocked(c, d)
 	}
 	p.busy = false
 	if p.free != nil {
@@ -197,13 +273,24 @@ func (p *pacer) release(now time.Time, n uint64) {
 	p.mu.Unlock()
 }
 
-func (p *pacer) addLocked(now time.Time, d time.Duration) {
-	base := now
-	if p.next.After(base) {
-		base = p.next
+// addLocked adds the pace d: it starts now when no pace runs, and after the
+// pace that runs otherwise. The caller holds mu.
+func (p *pacer) addLocked(c clock.Clock, d time.Duration) {
+	if p.timer == nil {
+		p.timer = clock.NewTimer(c, d)
+		p.paced = make(chan struct{})
+		return
 	}
-	p.next = base.Add(d)
+	if d > maxPace-p.owed {
+		p.owed = maxPace
+		return
+	}
+	p.owed += d
 }
+
+// maxPace is the longest pace, which a step of more bytes than the speed
+// can pace in the range of a Duration waits for.
+const maxPace = time.Duration(1<<63 - 1)
 
 // paceOf returns the time to wait after a step that read and wrote n bytes
 // at the speed in bytes for each second: n ÷ speed seconds, rounded down to

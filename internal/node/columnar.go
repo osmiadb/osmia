@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
+	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -36,7 +37,10 @@ import (
 // shards, one at a time: it plans a step under the lock of the shard, runs
 // it with no lock held, at the pace of background_speed of the KV Pool
 // unless it is urgent, and commits it under the lock of the shard. A change
-// of the parts of a shard wakes it.
+// of the parts of a shard wakes it. A change of the parts also ends the wait
+// of a step for its pace, and the goroutine plans again, so that an urgent
+// step, such as the merge of a day at the stall, never waits behind the pace
+// of a step that is not urgent.
 //
 // The leader expires the days of the Append-Only tables with a TTL in
 // rounds: for each Data Shard, a round reads the days of each such table,
@@ -182,9 +186,14 @@ func (n *Node) columnarRound(ctx context.Context) (bool, error) {
 }
 
 // runStep runs the step st of sh at the pace of the KV Pool, and commits
-// it. It reports false when ctx ended first.
+// it. It reports false when ctx ended first. When a change of the parts ends
+// the wait for the pace, it runs nothing, and reports true, so that the
+// round plans again.
 func (n *Node) runStep(ctx context.Context, sh *shardUnit, st *columnar.Step) (bool, error) {
-	done, err := n.pool.Background(ctx, n.o.Clock, st.Urgent)
+	done, err := n.pool.Background(ctx, n.o.Clock, st.Urgent, n.colWake)
+	if errors.Is(err, kv.ErrWoken) {
+		return true, nil
+	}
 	if err != nil {
 		return false, nil
 	}

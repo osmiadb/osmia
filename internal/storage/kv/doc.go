@@ -126,8 +126,9 @@
 // can free space with no wake of the owner.
 //
 // After a step, the owner waits for the bytes that the step read and wrote
-// divided by BackgroundSpeed, on the clock of the store, before the next
-// step. It does not wait when the next step is urgent: a frozen memtable
+// divided by BackgroundSpeed before the next step. A timer of the clock of
+// the store measures the wait as a duration, so a clock that goes back or
+// stops neither lengthens the wait nor holds it. It does not wait when the next step is urgent: a frozen memtable
 // waits for its flush, or the row 2 or the row 3 of the order of the steps
 // holds. A Write wakes the owner only when it freezes a memtable or asks for
 // a freeze, and each Freeze and Flush wakes it. A wake ends the wait when

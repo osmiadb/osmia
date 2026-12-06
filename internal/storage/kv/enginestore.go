@@ -295,9 +295,9 @@ func (s *EngineStore) next() {
 		nonUrgentBytes = r.Read + r.Written
 	}
 	if paced {
-		s.pool.pacer.release(s.clock.Now(), nonUrgentBytes)
+		s.pool.pacer.release(s.clock, nonUrgentBytes)
 	} else if nonUrgentBytes > 0 && s.pool.pacer.speed > 0 {
-		s.pool.pacer.charge(s.clock.Now(), nonUrgentBytes)
+		s.pool.pacer.charge(s.clock, nonUrgentBytes)
 	}
 	switch {
 	case err != nil:
@@ -322,32 +322,31 @@ func stepWasUrgent(r engine.Result) bool {
 }
 
 // pace waits after an urgent step r for the bytes that r read and wrote
-// divided by the background speed, on the clock of the Store, before a
-// non-urgent step runs. It ends early if another urgent step arrives or
+// divided by the background speed, before a non-urgent step runs. A timer of
+// the clock of the Store measures the wait, so a clock that goes back or
+// stops does not lengthen it. It ends early if another urgent step arrives or
 // there is no next step.
 func (s *EngineStore) pace(r engine.Result) {
-	end := s.clock.Now().Add(paceOf(r.Read+r.Written, s.fixed.BackgroundSpeed))
+	d := paceOf(r.Read+r.Written, s.fixed.BackgroundSpeed)
+	if d <= 0 {
+		return
+	}
+	t := clock.NewTimer(s.clock, d)
+	defer t.Stop()
 	for {
 		p, err := s.e.Plan()
 		if err != nil || p.Urgent || p.Kind == engine.StepNone {
 			return
 		}
-		left := end.Sub(s.clock.Now())
-		if left <= 0 {
-			return
-		}
-		t := clock.NewTimer(s.clock, left)
 		select {
 		case <-t.C():
+			return
 		case <-s.wake:
 		case <-s.broken:
-			t.Stop()
 			return
 		case <-s.quit:
-			t.Stop()
 			return
 		}
-		t.Stop()
 	}
 }
 
@@ -413,33 +412,23 @@ func (s *EngineStore) acquirePace() (proceed, urgent bool) {
 		if p.Urgent {
 			return true, true
 		}
-		claimed, wait, free := s.pool.pacer.tryAcquire(s.clock.Now())
-		if claimed {
+		t := s.pool.pacer.tryAcquire(s.clock)
+		if t.claimed {
 			return true, false
 		}
-		if free != nil {
-			select {
-			case <-free:
-			case <-s.wake:
-			case <-s.broken:
-				return false, false
-			case <-s.quit:
-				return false, false
-			}
-			continue
-		}
-		t := clock.NewTimer(s.clock, wait)
 		select {
-		case <-t.C():
+		case <-t.wait:
+		case <-t.timer:
+			s.pool.pacer.elapsed(s.clock)
 		case <-s.wake:
+			s.pool.pacer.leave(t)
 		case <-s.broken:
-			t.Stop()
+			s.pool.pacer.leave(t)
 			return false, false
 		case <-s.quit:
-			t.Stop()
+			s.pool.pacer.leave(t)
 			return false, false
 		}
-		t.Stop()
 	}
 }
 

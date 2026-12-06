@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -118,11 +119,12 @@ type Adjudicator struct {
 	// serial uses it.
 	appended logentry.LSN
 	// catalog is the catalog version of the last entry of the term that
-	// changed the catalog, or 0 when none did. catalogLSN is the LSN of that
-	// entry on this Adjudicator's journal. Only the holder of the token of
-	// serial uses them.
+	// changed the catalog, or 0 when none did. Only the holder of the token of
+	// serial uses it. catalogLSN is the LSN of that entry on this Adjudicator's
+	// journal; only the holder of the token of serial writes it, and callers
+	// may observe it concurrently through CatalogLSN.
 	catalog    logentry.LSN
-	catalogLSN logentry.LSN
+	catalogLSN atomic.Uint64
 	// history is the history of the entries of the term. Only the holder
 	// of the token of serial uses it.
 	history history
@@ -148,25 +150,23 @@ func Start(c Config) *Adjudicator {
 	if lc == nil {
 		lc = NewLeaderClock(c.Clock, c.LeaderTime)
 	}
-	var catalogLSN logentry.LSN
-	if c.CatalogVersion > 0 {
-		catalogLSN = c.Floor
-	}
 	a := &Adjudicator{
-		journal:    c.Journal,
-		closed:     c.Closed,
-		clock:      lc,
-		metrics:    c.Metrics,
-		serial:     make(chan struct{}, 1),
-		appended:   c.Floor,
-		catalog:    c.CatalogVersion,
-		catalogLSN: catalogLSN,
-		history:    history{floor: c.Floor, max: maxHistoryBytes},
-		ids:        objectIDs{highest: c.ObjectIDs},
-		counters:   counters{held: map[string]*counter{}, max: maxHeldCounters, flush: flushCounters, floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
-		bitmaps:    newBitmapCache(c.Floor, maxBitmapCacheBytes),
-		readChunk:  c.ReadChunk,
-		waits:      newWaits(),
+		journal:   c.Journal,
+		closed:    c.Closed,
+		clock:     lc,
+		metrics:   c.Metrics,
+		serial:    make(chan struct{}, 1),
+		appended:  c.Floor,
+		catalog:   c.CatalogVersion,
+		history:   history{floor: c.Floor, max: maxHistoryBytes},
+		ids:       objectIDs{highest: c.ObjectIDs},
+		counters:  counters{held: map[string]*counter{}, max: maxHeldCounters, flush: flushCounters, floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
+		bitmaps:   newBitmapCache(c.Floor, maxBitmapCacheBytes),
+		readChunk: c.ReadChunk,
+		waits:     newWaits(),
+	}
+	if c.CatalogVersion > 0 {
+		a.catalogLSN.Store(uint64(c.Floor))
 	}
 	if a.metrics == nil {
 		a.metrics = noMetrics{}
@@ -197,6 +197,12 @@ func (a *Adjudicator) LeaderTime() time.Time { return a.clock.Now() }
 // every UUID that NewV7 returned before, and every UUID that a committed
 // transaction of an earlier term wrote.
 func (a *Adjudicator) NewV7() uuid.UUID { return a.clock.NewV7() }
+
+// CatalogLSN returns the LSN of the last entry that changed the catalog on
+// this Adjudicator's journal, or 0 when none did. It reflects the entry as
+// soon as the Adjudicator appends it to the Journal, before the Journal
+// commits it.
+func (a *Adjudicator) CatalogLSN() logentry.LSN { return logentry.LSN(a.catalogLSN.Load()) }
 
 // lock takes the token of serial. It fails when ctx ends first.
 func (a *Adjudicator) lock(ctx context.Context) error {
@@ -341,7 +347,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{Kind: commitrequest.Committed}, nil, nil
 	}
 	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
-		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.catalogLSN}, nil, nil
+		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, nil, nil
 	}
 	updates, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, preloaded)
 	if err != nil || len(missing) > 0 {
@@ -378,7 +384,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	a.history.add(lsn, writes)
 	if req.ChangesCatalog {
-		a.catalogLSN = lsn
+		a.catalogLSN.Store(uint64(lsn))
 		if req.CatalogVersion > 0 {
 			a.catalog = req.CatalogVersion
 		} else {

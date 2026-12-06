@@ -167,7 +167,7 @@ func TestCheckpointStopsAfterAFailedWrite(t *testing.T) {
 			if again.AppliedLSN() != 2 {
 				t.Fatalf("Open after the failed Checkpoint started at LSN %d, want LSN 2", again.AppliedLSN())
 			}
-			modelAt(2).check(t, again, 2)
+			modelAt(t, 2).check(t, again, 2)
 			applyAll(t, again, history[again.AppliedLSN():]...)
 			if got, want := digest(t, again), digest(t, build(t, history...)); got != want {
 				t.Errorf("after the entries after the checkpoint, the state digest is %s, want %s", got, want)
@@ -178,8 +178,10 @@ func TestCheckpointStopsAfterAFailedWrite(t *testing.T) {
 
 // TestOpenStartsBothLayersAtTheLSNOfTheRootAfterEachCrash records a Machine
 // that applies the history, makes a checkpoint after the second entry, and
-// closes. The range deletions of the last two entries make the Table / State
-// layer flush by itself, with no call of Checkpoint. The test crashes the
+// closes. The range deletions of the seventh and the eighth entries make the
+// Table / State layer flush by itself, with no call of Checkpoint, and the
+// flush of the close lets the Stream layer remove the segments and the stream
+// that the last entries retired and dropped. The test crashes the
 // disk at each boundary of the recording, keeps or loses what is not durable,
 // and opens a Machine on the disk that the crash left. The Machine starts at
 // the LSN of the applied record of the Table / State layer, both layers hold

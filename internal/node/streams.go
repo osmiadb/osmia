@@ -1,0 +1,428 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
+)
+
+// transitionInterval is the time between two passes of the timer.
+const transitionInterval = time.Second
+
+// maxRetiredRanges is the most ranges of positions that one entry of the
+// retirement deletes.
+const maxRetiredRanges = 1000
+
+// noExpiry is the nextExpiry of a shard with no event that can expire.
+const noExpiry = math.MaxInt64
+
+// readRange returns the reader of ranges of the state of views for the
+// Adjudicator: it waits until views applied from, takes a View, and reads
+// the first keys of the range, at most limit, with the LSN of the View.
+func readRange(views *statemachine.Views) commitrequest.ReadRange {
+	return func(ctx context.Context, lower, upper []byte, limit int, from logentry.LSN) ([]commitrequest.KeyValue, logentry.LSN, error) {
+		select {
+		case <-views.Wait(from):
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+		v, err := views.View()
+		if err != nil {
+			return nil, 0, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server reads no state")
+		}
+		var out []commitrequest.KeyValue
+		if limit > 0 {
+			err = v.Scan(lower, upper, func(key, value []byte) error {
+				out = append(out, commitrequest.KeyValue{Key: bytes.Clone(key), Value: bytes.Clone(value)})
+				if len(out) == limit {
+					return errEnough
+				}
+				return nil
+			})
+			if errors.Is(err, errEnough) {
+				err = nil
+			}
+		}
+		at := v.LSN()
+		if cerr := v.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return nil, at, err
+		}
+		return out, at, nil
+	}
+}
+
+// errEnough stops a scan that read as many keys as it needs.
+var errEnough = errors.New("the scan read enough keys")
+
+// streamDef is a Stream of a catalog, with the name of its namespace and its
+// name.
+type streamDef struct {
+	schema, name string
+	def          *catalog.Stream
+}
+
+// streamCatalog keeps the Streams of the last catalog version that it read,
+// so that a pass over the shards decodes the catalog once for each version.
+type streamCatalog struct {
+	mu      sync.Mutex
+	version logentry.LSN
+	read    bool
+	defs    []streamDef
+}
+
+// of returns the Streams of the catalog of the state v.
+func (c *streamCatalog) of(v *statemachine.View) ([]streamDef, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.read && c.version == v.CatalogVersion() {
+		return c.defs, nil
+	}
+	defs, err := listStreams(v)
+	if err != nil {
+		return nil, err
+	}
+	c.version, c.read, c.defs = v.CatalogVersion(), true, defs
+	return defs, nil
+}
+
+// listStreams returns the Streams of the catalog of v, by namespace and then
+// by name.
+func listStreams(v *statemachine.View) ([]streamDef, error) {
+	names := catalog.Scan(v.Scan)
+	get := catalog.Get(v.Get)
+	var defs []streamDef
+	err := names.Names(catalog.NoNamespace, func(schema string, ns catalog.NameTarget) error {
+		if ns.Kind != catalog.KindNamespace {
+			return nil
+		}
+		return names.Names(ns.ID, func(name string, target catalog.NameTarget) error {
+			if target.Kind != catalog.KindStream {
+				return nil
+			}
+			d, found, err := get.Descriptor(target.ID)
+			if err != nil {
+				return err
+			}
+			s, ok := d.(*catalog.Stream)
+			if !found || !ok {
+				return fmt.Errorf("the name of the stream %d names no definition of a stream", target.ID)
+			}
+			defs = append(defs, streamDef{schema: schema, name: name, def: s})
+			return nil
+		})
+	})
+	return defs, err
+}
+
+// oldestEvent returns the visible_at, in microseconds since the Unix epoch,
+// and the position of the oldest event of the stream id in the state v.
+// found is false when the stream has no event.
+func oldestEvent(v *statemachine.View, id uint64) (visibleAt int64, pos uint64, found bool, err error) {
+	span := keyspace.StreamShardAgeSpan(id)
+	var key, value []byte
+	err = v.Scan(span.Start, span.End, func(k, val []byte) error {
+		key, value = bytes.Clone(k), bytes.Clone(val)
+		return errEnough
+	})
+	if err != nil && !errors.Is(err, errEnough) {
+		return 0, 0, false, err
+	}
+	if key == nil {
+		return 0, 0, false, nil
+	}
+	_, visibleAt, seq, err := keyspace.DecodeStreamShardAgeKey(key)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	tenant, err := keyspace.DecodeStreamShardAgeValue(value)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	bySeq, err := keyspace.StreamBySeqKey(id, tenant, seq)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	raw, ok, err := v.Get(bySeq)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if !ok {
+		return 0, 0, false, fmt.Errorf("stream %d has an oldest event at the sequence number %d with no key by sequence number", id, seq)
+	}
+	ref, err := keyspace.DecodeStreamBySeqValue(raw)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return visibleAt, ref.Pos, true, nil
+}
+
+// deadRanges returns the ranges of the positions of a stream below below
+// that root does not name as deleted, at most limit of them.
+func deadRanges(root stream.StreamRoot, below uint64, limit int) []logentry.StreamPosRange {
+	var out []logentry.StreamPosRange
+	next := uint64(0)
+	for _, r := range root.Deleted.Ranges() {
+		if r[0] >= below || len(out) == limit {
+			break
+		}
+		if r[0] > next {
+			out = append(out, logentry.StreamPosRange{Start: next, End: r[0]})
+		}
+		next = r[1]
+	}
+	if next < below && len(out) < limit {
+		out = append(out, logentry.StreamPosRange{Start: next, End: below})
+	}
+	return out
+}
+
+// startTransitions starts the goroutine of the passes of the timer.
+func (n *Node) startTransitions() {
+	ctx, stop := context.WithCancel(context.Background())
+	n.stopTransitions, n.transitioned = stop, make(chan struct{})
+	go func() {
+		defer close(n.transitioned)
+		for {
+			t := clock.NewTimer(n.o.Clock, transitionInterval)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C():
+			case <-n.transitionWake:
+				t.Stop()
+			}
+			if err := n.transitions(ctx); err != nil && ctx.Err() == nil {
+				if _, ok := errors.AsType[*dberr.Error](err); !ok {
+					_ = n.o.Stop(context.WithoutCancel(ctx), err)
+					return
+				}
+			}
+		}
+	}()
+}
+
+// AdvanceTransitions runs a pass of the transitions of the Streams over
+// time at once, after the clock moved to now: it deletes the events whose
+// max_age passed, and retires the positions that TRUNCATE STREAM and PURGE
+// TENANT left. It returns after the entries of the pass committed.
+func (n *Node) AdvanceTransitions(ctx context.Context, now time.Time) error {
+	if n.leader == nil {
+		return nil
+	}
+	err := n.transitions(ctx)
+	if _, ok := errors.AsType[*dberr.Error](err); err != nil && !ok && ctx.Err() == nil {
+		return n.o.Stop(context.WithoutCancel(ctx), err)
+	}
+	return err
+}
+
+// wakeTransitions makes the goroutine of the passes run a pass, when the
+// time at which the next event of sh expires has come. It does not wait.
+func (n *Node) wakeTransitions(sh *shardUnit) {
+	if sh.nextExpiry.Load() > n.o.Clock.Now().UnixMicro() {
+		return
+	}
+	select {
+	case n.transitionWake <- struct{}{}:
+	default:
+	}
+}
+
+// transitions runs one pass over the Data Shards, one pass at a time.
+func (n *Node) transitions(ctx context.Context) error {
+	n.transitionMu.Lock()
+	defer n.transitionMu.Unlock()
+	for _, sh := range n.dataShards {
+		if err := n.shardTransitions(ctx, sh); err != nil {
+			return fmt.Errorf("delete the expired events and retire the dead positions of the streams of shard %q: %w", sh.id, err)
+		}
+	}
+	return nil
+}
+
+// shardTransitions runs the pass on the shard sh, and then sets the time at
+// which the next event of sh expires.
+func (n *Node) shardTransitions(ctx context.Context, sh *shardUnit) error {
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server deletes no expired event")
+	}
+	defs, err := n.streamDefs.of(v)
+	if err == nil {
+		err = n.expireAndRetire(ctx, sh, v, defs)
+	}
+	err = errors.Join(err, v.Close())
+	if err != nil {
+		return err
+	}
+	// The next pass, a request after AdvanceTransitions, and the time of
+	// the next expiry read the state after the entries of the pass.
+	if err := waitShardApplied(ctx, sh); err != nil {
+		return err
+	}
+	return n.setNextExpiry(sh, defs)
+}
+
+// expireAndRetire deletes the expired events and retires the dead positions
+// of each stream of defs on sh, as the state v shows them.
+func (n *Node) expireAndRetire(ctx context.Context, sh *shardUnit, v *statemachine.View, defs []streamDef) error {
+	now := sh.adj.LeaderTime().UnixMicro()
+	for _, d := range defs {
+		id := uint64(d.def.ID)
+		visibleAt, pos, found, err := oldestEvent(v, id)
+		if err != nil {
+			return err
+		}
+		if found && d.def.HasMaxAge && visibleAt <= now-d.def.MaxAgeMicros {
+			if err := n.expire(ctx, sh, v.CatalogVersion(), d.def); err != nil {
+				return err
+			}
+		}
+		root, ok, err := v.StreamRoot(logentry.StreamID(id))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if !found {
+			pos = root.End
+		}
+		if ranges := deadRanges(root, pos, maxRetiredRanges); len(ranges) > 0 {
+			if err := n.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// expire commits StreamExpire requests for the stream s on sh until one
+// finds no expired event.
+func (n *Node) expire(ctx context.Context, sh *shardUnit, catalogVersion logentry.LSN, s *catalog.Stream) error {
+	for {
+		ans, err := sh.adj.Commit(ctx, commitrequest.Request{
+			Snapshot:  sh.log.CommittedLSN(),
+			StreamOps: []commitrequest.StreamOp{commitrequest.StreamExpire{Stream: logentry.StreamID(s.ID), MaxAgeMicros: s.MaxAgeMicros}},
+			Catalog:   catalogVersion,
+		})
+		if err != nil {
+			return err
+		}
+		switch ans.Kind {
+		case commitrequest.Committed:
+			if ans.LSN == 0 {
+				return nil
+			}
+			sh.adj.Release(ans.LSN)
+		case commitrequest.BuildAgain:
+			// The catalog changed: the next pass reads it again.
+			return nil
+		case commitrequest.Unknown:
+			return ans.Err
+		case commitrequest.Aborted:
+			return nil
+		}
+	}
+}
+
+// retire commits the StreamDelete d of the dead positions of a stream on sh,
+// built from the state v.
+func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, d logentry.StreamDelete) error {
+	ans, err := sh.adj.Commit(ctx, commitrequest.Request{
+		Snapshot:  v.LSN(),
+		Writes:    []commitrequest.Range{commitrequest.Point(keyspace.StreamEndKey(uint64(d.Stream)))},
+		Mutations: []logentry.Mutation{d},
+		Catalog:   v.CatalogVersion(),
+	})
+	if err != nil {
+		return err
+	}
+	switch ans.Kind {
+	case commitrequest.Committed:
+		sh.adj.Release(ans.LSN)
+	case commitrequest.Unknown:
+		return ans.Err
+	case commitrequest.Aborted, commitrequest.BuildAgain:
+	}
+	return nil
+}
+
+// setNextExpiry sets the time at which the next event of the streams of defs
+// on sh expires, from the state after the pass.
+func (n *Node) setNextExpiry(sh *shardUnit, defs []streamDef) error {
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server deletes no expired event")
+	}
+	next := int64(noExpiry)
+	for _, d := range defs {
+		if !d.def.HasMaxAge {
+			continue
+		}
+		visibleAt, _, found, err := oldestEvent(v, uint64(d.def.ID))
+		if err != nil {
+			return errors.Join(err, v.Close())
+		}
+		if found && visibleAt <= math.MaxInt64-d.def.MaxAgeMicros {
+			next = min(next, visibleAt+d.def.MaxAgeMicros)
+		}
+	}
+	sh.nextExpiry.Store(next)
+	return v.Close()
+}
+
+// expiringViews is the state of a Data Shard that its Query Processor
+// reads. A snapshot that it takes after the time at which the next event of
+// the shard expires wakes the pass of the transitions.
+type expiringViews struct {
+	stateViews
+	n  *Node
+	sh *shardUnit
+}
+
+func (e expiringViews) View() (queryprocessor.View, error) {
+	e.n.wakeTransitions(e.sh)
+	return e.stateViews.View()
+}
+
+// shardStats returns the counts of the events of the stream id on the shard
+// of the state v.
+func shardStats(v *statemachine.View, id uint64) (keyspace.StreamShardStats, error) {
+	raw, found, err := v.Get(keyspace.StreamShardStatsKey(id))
+	if err != nil || !found {
+		return keyspace.StreamShardStats{}, err
+	}
+	return keyspace.DecodeStreamShardStats(raw)
+}
+
+// streamDropMutations returns the mutations that delete the stream id from a
+// Data Shard: the keys of its events and of its counts, and its positions in
+// the Stream layer.
+func streamDropMutations(id catalog.ObjectID) []logentry.Mutation {
+	events, meta := keyspace.StreamEventGroupSpan(uint64(id)), keyspace.StreamMetaGroupSpan(uint64(id))
+	return []logentry.Mutation{
+		logentry.TableDeleteRange{Lower: events.Start, Upper: events.End},
+		logentry.TableDeleteRange{Lower: meta.Start, Upper: meta.End},
+		logentry.StreamDelete{Stream: logentry.StreamID(id), Drop: true},
+	}
+}

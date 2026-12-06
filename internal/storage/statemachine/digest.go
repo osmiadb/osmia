@@ -12,8 +12,10 @@ import (
 
 // Digest is the state digest: a SHA-256 hash of all state of a Machine. Two
 // Machines with the same state have the same digest, whatever entries built
-// the state and however the layers split it into files. A change to any part
-// of the state changes the digest.
+// the state and however the layers split it into files: also with other
+// sizes of the segments of the Stream layer, and whether or not the Stream
+// layer removed its retired segments yet. A change to any part of the state
+// changes the digest.
 type Digest [sha256.Size]byte
 
 // String returns the digest in lowercase hexadecimal.
@@ -21,8 +23,10 @@ func (d Digest) String() string { return hex.EncodeToString(d[:]) }
 
 // Digest returns the state digest of m. It reads the layers, and hashes the
 // applied LSN, the leader time, each key and value of the Table / State
-// layer in the order of the keys, each event of each stream of the Stream
-// layer in the order of the streams, and each row of each table of the
+// layer in the order of the keys, which holds the end and the deleted
+// positions of each stream; then, for each stream in the order of the
+// streams, the position and the bytes of each event that is not deleted, in
+// the order of the positions; and then each row of each table of the
 // Columnar Store in the order of the tables and of a part: its tenant ID,
 // time index value, sequence number, LSN, and value. It leaves out the keys
 // of the kinds columnar_part and columnar_tombstone, which name the parts
@@ -60,13 +64,15 @@ func (m *Machine) Digest() (Digest, error) {
 	for _, id := range streams.Streams() {
 		w.uint(itemMark)
 		w.uint(id)
-		w.uint(streams.Len(id))
-		if err := streams.Scan(id, func(event []byte) error {
+		if err := streams.Scan(id, func(pos uint64, event []byte) error {
+			w.uint(itemMark)
+			w.uint(pos)
 			w.bytes(event)
 			return nil
 		}); err != nil {
 			return Digest{}, fmt.Errorf("compute the state digest: %w", err)
 		}
+		w.uint(endMark)
 	}
 	w.uint(endMark)
 	err = m.ScanColumnar(func(table uint64, r columnar.Row) error {

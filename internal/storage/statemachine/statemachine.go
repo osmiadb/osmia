@@ -11,8 +11,9 @@
 // stream.Store, and the Columnar Store is a columnar.Store.
 //
 // The Table / State layer is the root of the durable state. Its applied
-// record names the last entry in its durable state, holds the end of each
-// stream at that entry, and names the LSN up to which the parts of the
+// record names the last entry in its durable state, holds the end and the
+// deleted positions of each stream at that entry, and names the LSN up to
+// which the parts of the
 // Columnar Store hold the rows of the entries: the columnar flushed LSN.
 // The MemParts of the Columnar Store keep the rows of the entries after it in
 // memory. Before each flush of the layer, the Machine syncs the Stream layer
@@ -21,7 +22,7 @@
 // the parts that only the durable state before named can leave the disk.
 //
 // Open opens the Table / State layer at its durable state, cuts each stream
-// back to its end, and removes the files of the Columnar Store that the
+// back to its root, and removes the files of the Columnar Store that the
 // state does not name. So the Table / State layer and the Stream layer start
 // at the LSN K of the applied record, and the Columnar Store at the columnar
 // flushed LSN C, which is K or before it. The Machine starts at C: the
@@ -41,9 +42,18 @@
 // hold the same rows, and drop the rows that a deletion removed, so the
 // state digest hashes the rows of the Columnar Store and not its parts.
 //
+// A StreamDelete deletes positions of a stream, or drops it, at the LSN of
+// its entry. The Stream layer keeps the bytes of the deleted events until
+// they are no longer needed: after each flush of the Table / State layer,
+// and after each close of a View, the Machine asks the Stream layer to
+// remove the segments that retired, and the streams that were dropped, at
+// the LSN of the durable state or before it, and before the LSN of every
+// View that is open.
+//
 // The goroutines that run transactions and queries read the state through
 // the Views of a Machine, while the Journal applies entries. A View reads
-// the layers at the LSN of one entry.
+// the layers at the LSN of one entry, also the events of the Stream layer
+// that the state at that LSN holds.
 //
 // The catalog version of a state is the Meta LSN of the catalog synced to the
 // state, or 0 before any catalog update. On Meta entries (CatalogVersion == 0),
@@ -59,6 +69,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
 	"sync/atomic"
@@ -126,7 +137,10 @@ type Options struct {
 	// that waits for the layer when the layer breaks. A server passes a
 	// function that stops the process. OnBroken must not call the Machine.
 	// The layer does not call it for a failure while the layer opens: Open
-	// returns that error. OnBroken can be nil.
+	// returns that error. The Machine calls it, once, when the Stream layer
+	// breaks while it removes the files that a flush of the layer let go,
+	// which also happens outside a method of the Machine. OnBroken can be
+	// nil.
 	Tables kv.Options
 	// StreamSegmentSize is the size in bytes at which a segment of the
 	// Stream layer ends. 0 means the size of the build.
@@ -168,7 +182,7 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if err := makeDir(fsys, dir); err != nil {
 		return nil, err
 	}
-	m := &Machine{colPool: o.Columnar.Pool}
+	m := &Machine{colPool: o.Columnar.Pool, views: &Views{onBroken: o.Tables.OnBroken}}
 	if m.colPool == nil {
 		m.colPool = columnar.NewPool(columnar.PoolOptions{Clock: o.Tables.Clock})
 	}
@@ -181,10 +195,10 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if err != nil {
 		return nil, errors.Join(err, tables.Close())
 	}
-	if err := stream.Cut(fsys, filepath.Join(dir, streamsDir), r.ends); err != nil {
+	if err := stream.Cut(fsys, filepath.Join(dir, streamsDir), r.streams, r.lsn); err != nil {
 		return nil, errors.Join(err, tables.Close())
 	}
-	streams, err := stream.Open(fsys, filepath.Join(dir, streamsDir), stream.Options{SegmentSize: o.StreamSegmentSize})
+	streams, err := stream.Open(fsys, filepath.Join(dir, streamsDir), r.streams, stream.Options{SegmentSize: o.StreamSegmentSize})
 	if err != nil {
 		return nil, errors.Join(err, tables.Close())
 	}
@@ -197,7 +211,7 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	m.kvLSN, m.colFlushed = r.lsn, r.colFlushed
 	m.streams.Store(streams)
 	m.cols.Store(cols)
-	m.views = newViews(tables, cols, r.colFlushed, r.leaderTime, r.catalog, r.colFlushed < r.lsn)
+	m.views.start(tables, streams, cols, r.colFlushed, r.leaderTime, r.catalog, r.lsn, r.colFlushed < r.lsn)
 	return m, nil
 }
 
@@ -220,11 +234,13 @@ func (m *Machine) beforeFlush() error {
 
 // afterFlush tells the Columnar Store that the durable state of the Table /
 // State layer holds the batches up to durable, so that the parts that only
-// the state before named can leave the disk.
+// the state before named can leave the disk, and lets the Stream layer
+// remove the segments and the streams that only that state named.
 func (m *Machine) afterFlush(durable uint64) {
 	if cols := m.cols.Load(); cols != nil {
 		cols.AfterFlush(durable)
 	}
+	m.views.flushed()
 }
 
 // Layers returns the Table / State layer and the Stream layer of m, so that
@@ -269,10 +285,12 @@ func (m *Machine) replaying() bool { return m.applied < m.kvLSN }
 
 // Apply applies the committed entry at lsn, which EncodeEntry encoded in
 // data. lsn must follow the LSN of the last entry that the Machine applied.
-// Apply writes the events to the Stream layer, applies the Columnar
-// mutations to the Columnar Store, and then writes the table changes of the
-// entry to the Table / State layer as one batch, with the end of each
-// stream that the entry appends to, the keys of the parts and the deletions
+// Apply writes the events and the deletions of positions to the Stream
+// layer, applies the Columnar mutations to the Columnar Store, and then
+// writes the table changes of the entry to the Table / State layer as one
+// batch, with the end and the deleted positions of each stream that the
+// entry appends to or deletes from, the deletion of the end of each stream
+// that it drops, the keys of the parts and the deletions
 // of the Columnar Store that the entry changes, and an applied record that
 // names lsn, the leader time of the entry, the catalog version after the
 // entry, and the columnar flushed LSN after it. The catalog version is
@@ -286,12 +304,14 @@ func (m *Machine) replaying() bool { return m.applied < m.kvLSN }
 // Apply fails, and leaves the state as it is, when lsn does not follow, when
 // data is not an entry that this build can apply, when the leader time goes
 // back, when a TableDeleteRange does not have Lower before Upper, when a
-// StreamAppend does not start at the end of its stream, when a mutation
+// StreamAppend does not start at the end of its stream, when a StreamDelete
+// deletes a position at the end of its stream or after it, when a mutation
 // writes a key that only the State Machine writes, when an append has a row
 // that does not fit its columns or a table that does not fit the rows of the
 // table before it, or when a Columnar deletion of a table follows an append
-// to it in the entry. Each of these is a defect in the leader or in the
-// Journal, or data that the disk did not keep.
+// to it in the entry. A dropped stream ends at 0, as a stream that never got
+// an event. Each of these is a defect in the leader or in the Journal, or
+// data that the disk did not keep.
 //
 // Apply also fails when a write to a layer fails. Then a layer can hold a
 // part of the entry, so the Machine refuses every later entry. A Machine
@@ -393,16 +413,17 @@ const (
 func wrong(b []byte) []byte { return append(append([]byte{}, b...), 0) }
 
 // write writes the mutations of e to the layers, with the record r. It
-// writes the events first, then the Columnar mutations to the MemParts,
-// with the flush of the MemParts when they reach its bytes, and then the
-// batch of the table changes, which carries the end of each stream that e
-// appends to, the keys of the Columnar Store that changed, and the record.
+// writes the events and the deletions of positions first, then the
+// Columnar mutations to the MemParts, with the flush of the MemParts when
+// they reach its bytes, and then the batch of the table changes, which
+// carries the end and the deleted positions of each stream that e changes,
+// the keys of the Columnar Store that changed, and the record.
 // apps holds the checked append of each ColumnarAppend of e.
 func (m *Machine) write(e logentry.Entry, r record, apps []*columnar.Append) error {
 	dropTables := testport.Enabled && testport.Defect(defectEventsWithoutTableChanges) && hasEvent(e)
 	streams := m.streams.Load()
-	// ends holds the end of each stream that e appends to.
-	ends := map[logentry.StreamID]uint64{}
+	// changed holds each stream that e appends to or deletes from.
+	changed := map[logentry.StreamID]bool{}
 	var b kv.Batch
 	for _, eff := range e.Mutations {
 		switch eff := eff.(type) {
@@ -437,12 +458,21 @@ func (m *Machine) write(e logentry.Entry, r record, apps []*columnar.Append) err
 				if err := streams.Append(uint64(eff.Stream), eff.Position, events); err != nil {
 					return err
 				}
-				ends[eff.Stream] = eff.Position + uint64(len(eff.Events))
+				changed[eff.Stream] = true
 			}
+		case logentry.StreamDelete:
+			if err := streams.Delete(uint64(eff.Stream), r.lsn, eff.Drop, eff.Ranges); err != nil {
+				return err
+			}
+			changed[eff.Stream] = true
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(ends)) {
-		b.Set(streamEndKey(id), streamEndValue(ends[id]))
+	for _, id := range slices.Sorted(maps.Keys(changed)) {
+		if root, ok := streams.Root(uint64(id)); ok {
+			b.Set(streamEndKey(id), streamEndValue(root))
+		} else {
+			b.Delete(streamEndKey(id))
+		}
 	}
 	txn := m.cols.Load().Begin(uint64(r.lsn), e.LeaderTime, false)
 	applyColumnar(txn, e, apps)
@@ -519,9 +549,19 @@ func (m *Machine) check(e logentry.Entry) ([]*columnar.Append, error) {
 	if e.LeaderTime.Before(m.leaderTime) {
 		return nil, fmt.Errorf("the leader time %s is before the leader time %s of the entry at LSN %d", e.LeaderTime.Format(time.RFC3339Nano), m.leaderTime.Format(time.RFC3339Nano), m.applied)
 	}
-	// lengths holds the number of events of each stream that an earlier
-	// mutation of e appends to.
-	lengths := map[logentry.StreamID]uint64{}
+	// ends holds the end of each stream that an earlier mutation of e
+	// appends to, deletes from, or drops. A dropped stream ends at 0, as a
+	// stream that never got an event: the answer depends only on the state,
+	// and not on whether the Stream layer removed the files of the stream
+	// yet. A leader never appends to the ID of a dropped stream again, as the
+	// IDs of the catalog are never given twice.
+	ends := map[logentry.StreamID]uint64{}
+	endOf := func(id logentry.StreamID) uint64 {
+		if end, ok := ends[id]; ok {
+			return end
+		}
+		return m.streams.Load().Len(uint64(id))
+	}
 	for i, eff := range e.Mutations {
 		switch eff := eff.(type) {
 		case logentry.TablePut:
@@ -540,14 +580,23 @@ func (m *Machine) check(e logentry.Entry) ([]*columnar.Append, error) {
 				return nil, err
 			}
 		case logentry.StreamAppend:
-			n, ok := lengths[eff.Stream]
-			if !ok {
-				n = m.streams.Load().Len(uint64(eff.Stream))
+			end := endOf(eff.Stream)
+			if eff.Position != end {
+				return nil, fmt.Errorf("mutation %d of %d appends to stream %d at position %d, and the stream ends at position %d", i, len(e.Mutations), eff.Stream, eff.Position, end)
 			}
-			if eff.Position != n {
-				return nil, fmt.Errorf("mutation %d of %d appends to stream %d at position %d, and the stream has %d events", i, len(e.Mutations), eff.Stream, eff.Position, n)
+			if uint64(len(eff.Events)) > math.MaxUint64-end {
+				return nil, fmt.Errorf("mutation %d of %d appends %d events to stream %d at position %d, past the highest position", i, len(e.Mutations), len(eff.Events), eff.Stream, eff.Position)
 			}
-			lengths[eff.Stream] = n + uint64(len(eff.Events))
+			ends[eff.Stream] = end + uint64(len(eff.Events))
+		case logentry.StreamDelete:
+			end := endOf(eff.Stream)
+			if n := len(eff.Ranges); n > 0 && eff.Ranges[n-1].End > end {
+				return nil, fmt.Errorf("mutation %d of %d deletes positions of stream %d up to %d, and the stream ends at position %d", i, len(e.Mutations), eff.Stream, eff.Ranges[n-1].End, end)
+			}
+			if eff.Drop {
+				end = 0
+			}
+			ends[eff.Stream] = end
 		case logentry.ColumnarAppend, logentry.ColumnarDelete, logentry.ExpireColumnarParts:
 		default:
 			return nil, fmt.Errorf("mutation %d of %d has the type %T, which is not a mutation", i, len(e.Mutations), eff)

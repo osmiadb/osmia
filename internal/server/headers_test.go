@@ -88,7 +88,7 @@ func TestMinCatalogVersionReturnsLeaderUnavailableWhileStartingOrStopping(t *tes
 	d := Deps{Config: config.Config{InMemory: true}, Logger: logging.New(io.Discard, slog.LevelInfo), Halt: h}
 	st := newState(d)
 	db := newDatabaseService(d)
-	hs := newHTTPServer(d, reg, st, db)
+	hs := newHTTPServer(d, reg, st, db, newTestService(d))
 	ts := httptest.NewServer(hs.Handler)
 	t.Cleanup(ts.Close)
 

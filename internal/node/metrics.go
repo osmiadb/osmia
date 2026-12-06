@@ -1,12 +1,16 @@
 package node
 
 import (
+	"errors"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 // nodeMetricsAgg aggregates per-shard Adjudicator, QueryProcessor, Storage,
@@ -176,5 +180,90 @@ func (n *Node) shardMetrics() metrics.Shards {
 		LocalCatalogVersion: uint64(localVer),
 		ShardEpochs:         epochs,
 		CatalogSyncLags:     lags,
+	}
+}
+
+// streamMetrics returns the numbers of the metrics of the Streams, summed
+// over the Data Shards.
+func (n *Node) streamMetrics() ([]metrics.Stream, error) {
+	meta, err := n.meta.machine.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	defs, err := listStreams(meta)
+	if cerr := meta.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]metrics.Stream, len(defs))
+	oldest := make([]int64, len(defs))
+	for i, d := range defs {
+		out[i] = metrics.Stream{SchemaName: d.schema, StreamName: d.name, HasMaxSize: d.def.HasMaxSize, MaxSizeBytes: d.def.MaxSizeBytes}
+		oldest[i] = math.MaxInt64
+	}
+	for _, sh := range n.dataShards {
+		v, err := sh.machine.Views().View()
+		if err != nil {
+			return nil, err
+		}
+		_, streams := sh.machine.Layers()
+		for i, d := range defs {
+			id := uint64(d.def.ID)
+			stats, err := shardStats(v, id)
+			if err != nil {
+				return nil, errors.Join(err, v.Close())
+			}
+			out[i].Events += stats.EventCount
+			out[i].SizeBytes += stats.SizeBytes
+			visibleAt, _, found, err := oldestEvent(v, id)
+			if err != nil {
+				return nil, errors.Join(err, v.Close())
+			}
+			if found {
+				oldest[i] = min(oldest[i], visibleAt)
+			}
+			out[i].EmittedEvents += n.emittedSinceLead(sh, streams, id)
+		}
+		if err := v.Close(); err != nil {
+			return nil, err
+		}
+	}
+	now := n.o.Clock.Now()
+	for i, d := range defs {
+		// No Consumer exists, so each event of a 'WORKQUEUE' Stream
+		// matches none, and a 'LIMITS' Stream has no such event.
+		if d.def.Retention != catalog.RetentionWorkQueue || out[i].Events == 0 {
+			continue
+		}
+		out[i].UnmatchedEvents = out[i].Events
+		out[i].HasOldestUnmatched = oldest[i] != math.MaxInt64
+		out[i].OldestUnmatchedAge = max(0, now.Sub(time.UnixMicro(oldest[i])))
+	}
+	return out, nil
+}
+
+// emittedSinceLead returns the number of the events that the stream id of
+// the Stream layer streams of sh got since the node began to lead: the end
+// of the stream now less its end then.
+func (n *Node) emittedSinceLead(sh *shardUnit, streams *stream.Store, id uint64) uint64 {
+	end := streams.Len(id)
+	base := sh.leadEnds[id]
+	if end < base {
+		return 0
+	}
+	return end - base
+}
+
+// recordLeadEnds records the end of each stream of each Data Shard when the
+// node begins to lead, from which the counters of the emitted events count.
+func (n *Node) recordLeadEnds() {
+	for _, sh := range n.dataShards {
+		_, streams := sh.machine.Layers()
+		sh.leadEnds = map[uint64]uint64{}
+		for _, id := range streams.Streams() {
+			sh.leadEnds[id] = streams.Len(id)
+		}
 	}
 }

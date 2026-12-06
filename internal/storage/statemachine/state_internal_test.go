@@ -3,6 +3,7 @@ package statemachine
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"maps"
 	"reflect"
@@ -228,15 +229,16 @@ func readTables(t *testing.T, m *Machine) any {
 	return out
 }
 
-// readStreams returns the events of each stream of the Stream layer.
+// readStreams returns the events of each stream of the Stream layer that
+// are not deleted, each after its position.
 func readStreams(t *testing.T, m *Machine) any {
 	t.Helper()
 	out := map[uint64][]string{}
 	streams := m.streams.Load()
 	for _, id := range streams.Streams() {
 		events := []string{}
-		if err := streams.Scan(id, func(event []byte) error {
-			events = append(events, string(bytes.Clone(event)))
+		if err := streams.Scan(id, func(pos uint64, event []byte) error {
+			events = append(events, fmt.Sprint(pos), string(bytes.Clone(event)))
 			return nil
 		}); err != nil {
 			t.Fatalf("Scan the stream %d: %v", id, err)

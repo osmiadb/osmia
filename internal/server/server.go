@@ -77,7 +77,8 @@ func Run(ctx context.Context, d Deps) error {
 		return &StartupError{fmt.Errorf("listen on %s: %w", d.Config.Listen, err)}
 	}
 	db := newDatabaseService(d)
-	hs := newHTTPServer(d, reg, st, db)
+	ts := newTestService(d)
+	hs := newHTTPServer(d, reg, st, db, ts)
 	served := make(chan error, 1)
 	go func() { served <- hs.Serve(ln) }()
 	stallStartup()
@@ -93,6 +94,8 @@ func Run(ctx context.Context, d Deps) error {
 	}
 	lead, err := n.Lead(ctx)
 	if err == nil {
+		var t transitioner = n
+		ts.transitions.Store(&t)
 		db.leader.Store(lead)
 		err = serve(ctx, d, st, hs, ln, served, n.Failed(), lead.StopWaiting)
 	} else {
@@ -150,12 +153,12 @@ func stallStartup() {
 }
 
 // newHTTPServer returns the server of gRPC, Connect, /metrics, /healthz,
-// and /readyz. db serves DatabaseService.
-func newHTTPServer(d Deps, reg *metrics.Registry, st *state, db *databaseService) *http.Server {
+// and /readyz. db serves DatabaseService, and ts TestService.
+func newHTTPServer(d Deps, reg *metrics.Registry, st *state, db *databaseService, ts *testService) *http.Server {
 	// The first interceptor is the outermost one.
 	rpc := connect.NewServer(traceInterceptor(d), metricsInterceptor(d, reg), errorsInterceptor(d), phaseInterceptor(st), sizeInterceptor())
 	osmiav1connect.RegisterDatabaseServiceHandler(rpc, db)
-	osmiav1connect.RegisterTestServiceHandler(rpc, newTestService(d))
+	osmiav1connect.RegisterTestServiceHandler(rpc, ts)
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, rpc, connecthttp.WithReadMaxBytes(readMaxBytes))
 	mux.Handle("GET /metrics", reg.Handler())

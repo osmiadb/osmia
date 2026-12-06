@@ -5,37 +5,58 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 // ErrClosed is in the chain of the error of Views after the Machine closed.
 var ErrClosed = errors.New("the state machine is closed")
 
-// View is the Table / State layer at the LSN of one entry: the keys and their
-// values right after the Machine applied that entry. The entries that the
-// Machine applies later do not change what a View reads. This holds for a
-// TableDeleteRange too: the View reads the keys of the range as they were
-// before it.
+// ErrNoEvent is in the chain of the error of View.StreamEvent for a position
+// that the state of the View does not hold: a position at the end of its
+// stream or after it, a deleted position, or a position of a stream that the
+// state does not have.
+var ErrNoEvent = errors.New("the state holds no event at the position")
+
+// View is the state at the LSN of one entry: the keys and their values of
+// the Table / State layer, the events of the Stream layer, and the rows of
+// the Columnar Store, right after the Machine applied that entry. The
+// entries that the Machine applies later do not change what a View reads.
+// This holds for a TableDeleteRange too: the View reads the keys of the
+// range as they were before it, and for a StreamDelete: the View reads the
+// events that it deleted.
 //
-// Get and Scan are those of kv.Reader. They are safe for concurrent use, also
-// while the Machine applies entries. Close must not run at the same time as
-// another method of the View. A View that stays open keeps on the disk the
-// data that later entries replaced or deleted, so the caller closes it when
-// it no longer reads. After the Machine closes, every method of a View
-// returns an error with kv.ErrClosed in its chain.
+// Get, Scan, and StreamEvent are safe for concurrent use, also while the
+// Machine applies entries. Close must not run at the same time as another
+// method of the View. A View that stays open keeps on the disk the data that
+// later entries replaced or deleted, so the caller closes it when it no
+// longer reads. After the Machine closes, every method of a View returns an
+// error with kv.ErrClosed or stream.ErrClosed in its chain.
 type View struct {
-	tables kv.View
+	tables  kv.View
+	streams *stream.Store
+	views   *Views
 	// record names the entry whose state v reads. v reads it from the
 	// applied record of the same state of the layer as its keys.
 	record record
 	// cols reads the Columnar Store at the same state.
 	cols *columnar.Snapshot
+	// pin is the LSN that v holds in Views, at or before record.lsn, so
+	// that the Stream layer keeps the events that v reads.
+	pin logentry.LSN
+
+	// mu guards roots, the end and the deleted positions of each stream
+	// that StreamEvent read.
+	mu    sync.Mutex
+	roots map[logentry.StreamID]*stream.StreamRoot
 }
 
 // LSN returns the LSN of the entry whose state v reads, or 0 for the empty
@@ -93,10 +114,66 @@ func (v *View) ScanColumnar(table uint64, tenant string, oneTenant bool, timeMin
 	return v.cols.Scan(table, o, func(r columnar.Row) error { return fn(r.Tenant, r.Time, r.Seq, r.Value) })
 }
 
-// Close releases v.
+// StreamEvent returns the bytes of the event at the position pos of the
+// stream id in the state of v. It fails with ErrNoEvent when the state has
+// no event there, and with the error of the Stream layer when it cannot read
+// the event.
+func (v *View) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
+	r, found, err := v.StreamRoot(id)
+	if err != nil {
+		return nil, fmt.Errorf("read the event at position %d of stream %d at LSN %d: %w", pos, id, v.record.lsn, err)
+	}
+	if !found || pos >= r.End || r.Deleted.Contains(pos) {
+		return nil, fmt.Errorf("read the event at position %d of stream %d at LSN %d: %w", pos, id, v.record.lsn, ErrNoEvent)
+	}
+	event, err := v.streams.ReadPosition(uint64(id), v.record.lsn, pos)
+	if err != nil {
+		return nil, fmt.Errorf("read the event at position %d of stream %d at LSN %d: %w", pos, id, v.record.lsn, err)
+	}
+	return event, nil
+}
+
+// StreamRoot returns the end and the deleted positions of the stream id in
+// the state of v. found is false when the state has no position of it. The
+// caller must not change the positions.
+func (v *View) StreamRoot(id logentry.StreamID) (r stream.StreamRoot, found bool, err error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if r, ok := v.roots[id]; ok {
+		if r == nil {
+			return stream.StreamRoot{}, false, nil
+		}
+		return *r, true, nil
+	}
+	value, found, err := v.tables.Get(streamEndKey(id))
+	if err != nil {
+		return stream.StreamRoot{}, false, err
+	}
+	var root *stream.StreamRoot
+	if found {
+		decoded, err := decodeStreamEndValue(value)
+		if err != nil {
+			return stream.StreamRoot{}, false, diskerr.Corrupted(fmt.Errorf("the end of stream %d: %w", id, err))
+		}
+		root = &decoded
+	}
+	if v.roots == nil {
+		v.roots = map[logentry.StreamID]*stream.StreamRoot{}
+	}
+	v.roots[id] = root
+	if root == nil {
+		return stream.StreamRoot{}, false, nil
+	}
+	return *root, true, nil
+}
+
+// Close releases v. Then the Stream layer can remove the events that only
+// v read.
 func (v *View) Close() error {
 	v.cols.Close()
-	return v.tables.Close()
+	err := v.tables.Close()
+	v.views.unpin(v.pin)
+	return errors.Join(err, v.views.reclaim())
 }
 
 // Views gives the state of a Machine to the goroutines that read it while
@@ -106,10 +183,20 @@ func (v *View) Close() error {
 // The Machine publishes the LSN of each entry after it applied the entry,
 // and View then reads the state at that LSN or at a later one.
 type Views struct {
-	tables kv.Store
-	cols   *columnar.Store
-
 	mu sync.Mutex
+	// tables, streams, and cols are the layers, nil until the Machine
+	// opened.
+	tables  *kv.EngineStore
+	streams *stream.Store
+	cols    *columnar.Store
+	// durable is the LSN of the durable state of the Table / State layer.
+	durable logentry.LSN
+	// pins holds the number of the open Views that hold each LSN.
+	pins map[logentry.LSN]int
+	// onBroken is OnBroken of the options of the Table / State layer, and
+	// broken makes the Views call it once.
+	onBroken func(error)
+	broken   sync.Once
 	// published is the last LSN that the Machine published, leaderTime is
 	// the leader time of the entry at that LSN, and catalog is the catalog
 	// version at that LSN.
@@ -141,12 +228,74 @@ var closedChan = func() chan struct{} {
 	return c
 }()
 
-// newViews returns the Views of a Machine on tables and cols that starts at
-// the LSN lsn, with the leader time at and the catalog version catalog of
-// the state of tables. replaying says that the Machine applies the entries
-// after lsn up to the LSN of tables to the Columnar Store alone.
-func newViews(tables kv.Store, cols *columnar.Store, lsn logentry.LSN, at time.Time, catalog logentry.LSN, replaying bool) *Views {
-	return &Views{tables: tables, cols: cols, published: lsn, leaderTime: at, catalog: catalog, replaying: replaying}
+// start gives v the layers of a Machine that starts at the LSN lsn, with
+// the leader time at and the catalog version catalog of the state of
+// tables, whose durable state is at durable. replaying says that the
+// Machine applies the entries after lsn up to the LSN of tables to the
+// Columnar Store alone.
+func (v *Views) start(tables *kv.EngineStore, streams *stream.Store, cols *columnar.Store, lsn logentry.LSN, at time.Time, catalog, durable logentry.LSN, replaying bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.tables, v.streams, v.cols = tables, streams, cols
+	v.published, v.leaderTime, v.catalog, v.replaying = lsn, at, catalog, replaying
+	v.durable, v.pins = durable, map[logentry.LSN]int{}
+}
+
+// flushed lets the Stream layer remove what the durable state of the Table /
+// State layer no longer needs, after a flush of the layer. A failure breaks
+// the Stream layer, and the Views call OnBroken of the layer with it.
+func (v *Views) flushed() {
+	v.mu.Lock()
+	tables, stopped := v.tables, v.stopped
+	v.mu.Unlock()
+	if tables == nil || stopped != nil {
+		return
+	}
+	data, err := tables.DurableApplied()
+	if err != nil {
+		// The layer broke, and called OnBroken itself, or it closes.
+		return
+	}
+	r, err := decodeRecord(data)
+	if err == nil {
+		v.mu.Lock()
+		v.durable = max(v.durable, r.lsn)
+		v.mu.Unlock()
+		err = v.reclaim()
+	}
+	if err != nil && v.onBroken != nil {
+		v.broken.Do(func() { v.onBroken(err) })
+	}
+}
+
+// reclaim lets the Stream layer remove the segments and the streams that it
+// retired or dropped at the durable LSN or before it, and before the LSN of
+// every open View. It does nothing before the Machine opened, and after it
+// stopped or closed.
+func (v *Views) reclaim() error {
+	v.mu.Lock()
+	streams, durable, stopped := v.streams, v.durable, v.stopped
+	minOpen := logentry.LSN(math.MaxUint64)
+	if len(v.pins) > 0 {
+		minOpen = slices.Sorted(maps.Keys(v.pins))[0]
+	}
+	v.mu.Unlock()
+	if streams == nil || stopped != nil {
+		return nil
+	}
+	if err := streams.Reclaim(durable, minOpen); err != nil {
+		return fmt.Errorf("remove the files of the stream layer that the state no longer names: %w", err)
+	}
+	return nil
+}
+
+// unpin ends the hold of a View at lsn.
+func (v *Views) unpin(lsn logentry.LSN) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.pins[lsn]--; v.pins[lsn] <= 0 {
+		delete(v.pins, lsn)
+	}
 }
 
 // View returns a View of the state at the last LSN that the Machine
@@ -165,9 +314,11 @@ func (v *Views) View() (*View, error) {
 // view returns a view of the Table / State layer, and the snapshot of the
 // Columnar Store that goes with it. Its applied record names the LSN of its
 // state: the batch of each entry carries the record, and the Machine
-// publishes the LSN after it wrote the batch. The Machine publishes the
-// versions of the Columnar Store under the same lock, so the version of the
-// snapshot holds what the view needs.
+// publishes the LSN after it wrote the batch. So the published LSN is at
+// that LSN or before it, and the view holds it, so that the Stream layer
+// keeps what the view reads. The Machine publishes the versions of the
+// Columnar Store under the same lock, so the version of the snapshot holds
+// what the view needs.
 func (v *Views) view() (*View, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -187,7 +338,8 @@ func (v *Views) view() (*View, error) {
 		if r, err = decodeRecord(data); err == nil {
 			var cols *columnar.Snapshot
 			if cols, err = v.cols.Snapshot(tables, uint64(r.lsn)); err == nil {
-				return &View{tables: tables, record: r, cols: cols}, nil
+				v.pins[v.published]++
+				return &View{tables: tables, streams: v.streams, views: v, record: r, cols: cols, pin: v.published}, nil
 			}
 		}
 	}

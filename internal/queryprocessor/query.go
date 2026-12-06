@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"iter"
 	"slices"
 	"sync"
 	"time"
@@ -402,6 +403,91 @@ func (c *queryCursor) Close() error {
 	c.c = nil
 	q.cursors = slices.DeleteFunc(q.cursors, func(o *queryCursor) bool { return o == c })
 	return err
+}
+
+// ScanColumnar calls fn with each row of the Append-Only table def in the
+// range of o, as the transaction reads them, in chunks, as Scan does: it
+// reads the rows of a chunk under the lock of the view, and calls fn after
+// it has left the view. The scan of the Columnar Store waits between two
+// chunks, and goes on only while the view is open: a scan that finds the
+// view closed stops, and reads no other row.
+func (q *queryRead) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarRow) error) error {
+	read := func(f func(txn.ColumnarSnapshot) error) error {
+		return q.read(func(v View) error { return f(v) })
+	}
+	return scanColumnarChunks(read, def, o, fn)
+}
+
+// scanColumnarChunks calls fn with each row of the Append-Only table def in
+// the range of o that the snapshot of read gives, in chunks of at most
+// queryChunkKeys rows and about queryChunkBytes bytes. read calls its
+// function with the snapshot while the snapshot is open, under the lock
+// that keeps it open, or fails with the error of a closed snapshot. The
+// scan of the snapshot runs as a pull iterator, so it reads rows only
+// inside read, and holds no lock while fn runs.
+func scanColumnarChunks(read func(func(txn.ColumnarSnapshot) error) error, def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarRow) error) error {
+	one, oneTenant := o.Tenant.Get()
+	if !def.HasTenant() {
+		one, oneTenant = "", false
+	}
+	var snap txn.ColumnarSnapshot
+	var scanErr error
+	next, stop := iter.Pull(func(yield func(txn.ColumnarRow) bool) {
+		scanErr = snap.ScanColumnar(uint64(def.ID), one, oneTenant, o.TimeMin, o.TimeMax, o.Equal, func(t string, time int64, _ uint64, value []byte) error {
+			if !yield(txn.ColumnarRow{Tenant: t, Time: time, Value: value}) {
+				return errChunkFull
+			}
+			return nil
+		})
+	})
+	defer stop()
+	for {
+		var chunk []txn.ColumnarRow
+		done := false
+		err := read(func(s txn.ColumnarSnapshot) error {
+			snap = s
+			bytes := 0
+			for len(chunk) < queryChunkKeys && bytes < queryChunkBytes {
+				r, ok := next()
+				if !ok {
+					done = true
+					return scanErr
+				}
+				chunk = append(chunk, r)
+				bytes += len(r.Value) + len(r.Tenant)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		for _, r := range chunk {
+			if err := fn(r); err != nil {
+				return err
+			}
+		}
+		if done {
+			return nil
+		}
+	}
+}
+
+// Append does not write, as Put does not.
+func (q *queryRead) Append(*catalog.Table, []txn.Appended) error {
+	q.wroteOnce()
+	return q.wrote()
+}
+
+// TruncateColumnar does not write, as Put does not.
+func (q *queryRead) TruncateColumnar(*catalog.Table, tenant.ID) error {
+	q.wroteOnce()
+	return q.wrote()
+}
+
+// PurgeColumnar does not write, as Put does not.
+func (q *queryRead) PurgeColumnar(tenant.ID) error {
+	q.wroteOnce()
+	return q.wrote()
 }
 
 // Put does not write, because a query only reads. Check refuses the

@@ -3,12 +3,14 @@ package sysview
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -18,8 +20,12 @@ import (
 // of the table. The namespace system holds the views, which are no tables,
 // so the views of the tables list none of them.
 
-// standardTable is the table_kind of system.tables of a standard table.
-const standardTable = "STANDARD"
+// The table_kind of system.tables of a standard table and of an
+// Append-Only table.
+const (
+	standardTable   = "STANDARD"
+	appendOnlyTable = "APPEND_ONLY"
+)
 
 // The constraint types of system.constraints.
 const (
@@ -87,8 +93,8 @@ func readSchemas(c *Context, yield func(row systemviews.SchemasRow[types.Value])
 }
 
 // readTables reads system.tables: each table, with its size in every
-// tenant, which access.TableSize measures from its keys. Every table of the
-// catalog is a standard table.
+// tenant, which access.TableSize measures from its keys, and
+// access.AppendOnlySize from the rows of an Append-Only table.
 func readTables(c *Context, yield func(row systemviews.TablesRow[types.Value]) error) error {
 	return eachTable(c, func(schema, name string, t *catalog.Table) error {
 		look := c.Look
@@ -97,7 +103,21 @@ func readTables(c *Context, yield func(row systemviews.TablesRow[types.Value]) e
 				return c.SystemLookup(t, lower, upper, fn)
 			}
 		}
-		size, err := access.TableSize(look, c.Acct, t)
+		var size access.Size
+		var err error
+		kind, timeIndex, ttl := standardTable, types.Null(), types.Null()
+		if t.AppendOnly {
+			kind = appendOnlyTable
+			if timeIndex, err = columnValue(t, t.TimeIndexColumn); err != nil {
+				return err
+			}
+			if t.TTLInterval.Micros() != 0 {
+				ttl = types.IntervalValue(t.TTLInterval)
+			}
+			size, err = access.AppendOnlySize(func(fn func(txn.ColumnarRow) error) error { return c.columnarRows(t, fn) }, c.Acct)
+		} else {
+			size, err = access.TableSize(look, c.Acct, t)
+		}
 		if err != nil {
 			return err
 		}
@@ -115,23 +135,49 @@ func readTables(c *Context, yield func(row systemviews.TablesRow[types.Value]) e
 			TenantColumn:    tenantColumn,
 			RowCount:        types.Uint64Value(size.Rows),
 			SizeBytes:       types.Uint64Value(size.Bytes),
-			TableKind:       types.StringValue(standardTable),
-			TimeIndexColumn: types.Null(),
-			TtlInterval:     types.Null(),
+			TableKind:       types.StringValue(kind),
+			TimeIndexColumn: timeIndex,
+			TtlInterval:     ttl,
 		})
 	})
 }
 
+// columnarRows calls fn with each row of the Append-Only table t, of every
+// tenant: across the shards through ColumnarLookup when c has it, and
+// through Columnar otherwise.
+func (c *Context) columnarRows(t *catalog.Table, fn func(txn.ColumnarRow) error) error {
+	if c.ColumnarLookup != nil {
+		return c.ColumnarLookup(t, fn)
+	}
+	return c.Columnar.ScanColumnar(t, txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, fn)
+}
+
+// columnValue returns the name of the column id of t as a STRING value.
+func columnValue(t *catalog.Table, id catalog.ColumnID) (types.Value, error) {
+	name, err := columnName(t, id)
+	if err != nil {
+		return types.Value{}, err
+	}
+	return types.StringValue(name), nil
+}
+
 // readTableTenants reads system.table_tenants: each tenant with rows in
 // each table with a tenant column, with its size, which
-// access.TenantSizes measures from its keys. In a transaction with a tenant
+// access.TenantSizes measures from its keys, and access.AppendOnlyTenantSizes
+// from the rows of an Append-Only table. In a transaction with a tenant
 // ID, it reads the rows of that tenant alone.
 func readTableTenants(c *Context, yield func(row systemviews.TableTenantsRow[types.Value]) error) error {
 	return eachTable(c, func(schema, name string, t *catalog.Table) error {
 		if !t.HasTenant() {
 			return nil
 		}
-		return access.TenantSizes(c.Look, c.Acct, t, c.Tenant, func(id string, size access.Size) error {
+		sizes := func(fn func(id string, size access.Size) error) error {
+			if t.AppendOnly {
+				return access.AppendOnlyTenantSizes(c.Columnar, c.Acct, t, c.Tenant, fn)
+			}
+			return access.TenantSizes(c.Look, c.Acct, t, c.Tenant, fn)
+		}
+		return sizes(func(id string, size access.Size) error {
 			return yield(systemviews.TableTenantsRow[types.Value]{
 				SchemaName: types.StringValue(schema),
 				TableName:  types.StringValue(name),
@@ -193,12 +239,16 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 		}
 		slices.SortFunc(entries, func(a, b entry) int { return cmp.Compare(a.col, b.col) })
 		for _, e := range entries {
+			version := types.Uint64Value(uint64(e.ix.KeyVersion))
+			if t.AppendOnly {
+				version = types.Null()
+			}
 			err := yield(systemviews.IndexesRow[types.Value]{
 				SchemaName:         types.StringValue(schema),
 				TableName:          types.StringValue(name),
 				ColumnName:         types.StringValue(e.col),
 				MultiValued:        types.BoolValue(e.ix.MultiValued(t)),
-				KeyEncodingVersion: types.Uint64Value(uint64(e.ix.KeyVersion)),
+				KeyEncodingVersion: version,
 			})
 			if err != nil {
 				return err
@@ -209,7 +259,8 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 }
 
 // readConstraints reads system.constraints: the primary key, the unique
-// constraints, and the CHECK constraints of each table, in that order. The
+// constraints, and the CHECK constraints of each table, in that order. An
+// Append-Only table has no primary key and no unique constraint. The
 // definition of a key is the names of its columns in its order, with ", "
 // between them, and the definition of a CHECK constraint is the SQL text
 // of its condition.
@@ -225,12 +276,14 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 				KeyEncodingVersion: version,
 			})
 		}
-		pk, err := columnList(t, t.PrimaryKey.Columns)
-		if err != nil {
-			return err
-		}
-		if err := row(t.PrimaryKey.Name, primaryKeyType, pk, types.Uint64Value(uint64(t.KeyVersion))); err != nil {
-			return err
+		if !t.AppendOnly {
+			pk, err := columnList(t, t.PrimaryKey.Columns)
+			if err != nil {
+				return err
+			}
+			if err := row(t.PrimaryKey.Name, primaryKeyType, pk, types.Uint64Value(uint64(t.KeyVersion))); err != nil {
+				return err
+			}
 		}
 		for _, u := range t.Uniques {
 			cols, err := columnList(t, u.Columns)

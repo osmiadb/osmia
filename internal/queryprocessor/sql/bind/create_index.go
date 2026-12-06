@@ -10,6 +10,23 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
+// appendOnlyIndex fails with INVALID_REQUEST when the Append-Only table t,
+// whose name with its namespace is full, cannot have an index on the column
+// col: the index skips the row groups that hold no value of the conditions
+// of equality on a scalar, so it takes no BOOL and no Array, and the TIME
+// INDEX already orders the rows by its column.
+func appendOnlyIndex(t *catalog.Table, col catalog.Column, full string) error {
+	switch k := col.Type.Kind(); {
+	case k == types.Bool || k == types.Array:
+		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the index on the column %s of the Append-Only table %s has the type %s; an index of an Append-Only table takes a scalar with an order other than BOOL", col.Name, full, col.Type))
+	case col.ID == t.TimeIndexColumn:
+		//msgcheck:allow the names of a column and a table are allowed in an error
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the Append-Only table %s is the column of TIME INDEX, which needs no INDEX", col.Name, full))
+	}
+	return nil
+}
+
 // indexes binds the inline INDEX (<column>) declarations of CREATE TABLE s
 // into t, whose columns, primary key, REF keys, and unique constraints are
 // already bound. full is the name of the table with its namespace.
@@ -31,6 +48,11 @@ func (*binder) indexes(t *catalog.Table, s *syntax.CreateTable, full string) err
 		if !indexable {
 			//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the index on the column %s of the table %s has the type %s; an index does not take JSON, Struct, or Map, or an Array of them", col.Name, full, col.Type))
+		}
+		if t.AppendOnly {
+			if err := appendOnlyIndex(t, col, full); err != nil {
+				return err
+			}
 		}
 		if _, dup := t.IndexOf(col.ID); dup {
 			//msgcheck:allow the names of a column and a table are allowed in an error

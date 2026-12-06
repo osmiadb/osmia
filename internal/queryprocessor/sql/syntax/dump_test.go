@@ -298,6 +298,9 @@ func dumpTo(b *strings.Builder, n any) {
 			case c.Generated != nil:
 				s += " (stored " + dump(c.Generated) + ")"
 			}
+			if c.TTL != nil {
+				s += " (ttl " + dump(c.TTL) + " " + dump(c.TTLSet) + ")"
+			}
 			items = append(items, s+")")
 		}
 		for _, c := range n.Constraints {
@@ -317,6 +320,16 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		for _, k := range n.TenantKeys {
 			items = append(items, "(tenant-key "+dump(k)+")")
+		}
+		for _, k := range n.TimeIndexes {
+			items = append(items, "(time-index "+dump(k)+")")
+		}
+		if n.TTL != nil {
+			items = append(items, "(ttl "+dump(n.TTL)+")")
+		}
+		if n.AppendOnly {
+			list("create-append-only-table", items...)
+			break
 		}
 		list("create-table", items...)
 	case *DropTable:

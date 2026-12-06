@@ -231,6 +231,9 @@ type Read struct {
 	// ObjectType is TABLE or STREAM.
 	ObjectType string
 	txn.ReadName
+	// FilterIndexes are the indexed columns of an Append-Only table whose
+	// conditions of equality let the read skip row groups, in byte order.
+	FilterIndexes []string
 	// Check is true for the read of a check of a link, which reads the key
 	// of the row that a link names, or the range of the rows that point to
 	// a row that the statement removes.

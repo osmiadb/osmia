@@ -41,7 +41,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			}
 			// ExecuteTx can send these statements, and the server does not run
 			// them. They do not fail as a statement that the RPC cannot send.
-			for _, sql := range []string{"EMIT INTO orders TYPE 'created'", "GRANT SELECT ON accounts TO clerk"} {
+			for _, sql := range []string{"EMIT INTO orders TYPE 'created' PAYLOAD X''", "GRANT SELECT ON accounts TO clerk"} {
 				if got := tx(sql); got.code == 0 || got.reason == "INVALID_REQUEST" {
 					t.Errorf("ExecuteTx of %q = %v, want a failure other than INVALID_REQUEST", sql, got)
 				}
@@ -51,7 +51,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 				tx("PAUSE JOB j"),
 				query("INSERT INTO accounts (id, owner, active) VALUES (2, 'b', NULL)"),
 				query("CREATE TABLE others (id INT64, PRIMARY KEY (id))"),
-				query("EMIT INTO orders TYPE 'created'"),
+				query("EMIT INTO orders TYPE 'created' PAYLOAD X''"),
 				query("GRANT SELECT ON accounts TO clerk"),
 				query("PAUSE JOB j"),
 			} {
@@ -83,7 +83,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 		if got := interactiveTx(sqlStep("SELECT * FROM accounts")); got.code != 0 {
 			t.Errorf("Transaction of SELECT = %v, want a response", got)
 		}
-		if got := interactiveTx(sqlStep("EMIT INTO orders TYPE 'created'")); got.code == 0 || got.reason == "INVALID_REQUEST" {
+		if got := interactiveTx(sqlStep("EMIT INTO orders TYPE 'created' PAYLOAD X''")); got.code == 0 || got.reason == "INVALID_REQUEST" {
 			t.Errorf("Transaction of stream_dml = %v, want a failure other than INVALID_REQUEST", got)
 		}
 		for _, sql := range []string{

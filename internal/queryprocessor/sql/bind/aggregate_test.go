@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/big"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -267,5 +268,127 @@ func TestTheAggregateFunctionsOfOtherTypes(t *testing.T) {
 	}
 	if err := s.Add(long, &Env{Work: w}); !errors.Is(err, errStopped) {
 		t.Errorf("min of long values in a stopped statement = %v, want the error of the account", err)
+	}
+}
+
+// percentile of generated values is percentile_cont of the SQL standard:
+// at the position rn = p*(n-1) of the values in their order, between the
+// values a and b next to it, the value a + (rn-lo)*(b-a), which math/big
+// computes exactly. The result is a FLOAT64 between a and b, and is within
+// a few units in the last place of the exact value. It does not depend on
+// the order of the values, and the state counts 8 bytes for each value.
+func TestPercentileAgreesWithMathBig(t *testing.T) {
+	r := rand.New(rand.NewPCG(11, 803))
+	aggs := aggregatesOf(t, "FLOAT64", "SELECT percentile(c, 0) AS a, percentile(c, 0.25) AS b, percentile(c, 0.5) AS c, percentile(c, 0.95) AS d, percentile(c, 1) AS e, percentile(c, 0.123456789) AS f FROM t")
+	ps := []float64{0, 0.25, 0.5, 0.95, 1, 0.123456789}
+	for range 2000 {
+		vs := make([]types.Value, 1+r.IntN(20))
+		for i := range vs {
+			switch r.IntN(4) {
+			case 0:
+				vs[i] = types.Float64Value(float64(r.IntN(5)))
+			case 1:
+				vs[i] = types.Float64Value(math.MaxFloat64 * (2*r.Float64() - 1))
+			default:
+				vs[i] = types.Float64Value(r.NormFloat64() * 1e6)
+			}
+		}
+		sorted := make([]float64, len(vs))
+		for i, v := range vs {
+			sorted[i] = v.AsFloat64()
+		}
+		slices.Sort(sorted)
+		for i, a := range aggs {
+			got, err := over(t, a, vs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rn := ps[i] * float64(len(vs)-1)
+			lo, hi := sorted[int(math.Floor(rn))], sorted[int(math.Ceil(rn))]
+			f := new(big.Rat).SetFloat64(rn - math.Floor(rn))
+			exact := new(big.Rat).Sub(new(big.Rat).SetFloat64(hi), new(big.Rat).SetFloat64(lo))
+			exact.Add(new(big.Rat).SetFloat64(lo), exact.Mul(exact, f))
+			g := got.AsFloat64()
+			diff := new(big.Rat).Abs(new(big.Rat).Sub(new(big.Rat).SetFloat64(g), exact))
+			ulp := new(big.Rat).SetFloat64(4 * (math.Nextafter(max(math.Abs(lo), math.Abs(hi)), math.Inf(1)) - max(math.Abs(lo), math.Abs(hi))))
+			if g < lo || g > hi || diff.Cmp(ulp) > 0 {
+				t.Fatalf("percentile(c, %v) of %v = %v, want %s, between %v and %v", ps[i], sorted, g, exact.FloatString(10), lo, hi)
+			}
+			shuffled := slices.Clone(vs)
+			r.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
+			if again, _ := over(t, a, shuffled); !types.Equal(again, got) {
+				t.Fatalf("percentile(c, %v) of %v = %v, and of the same values in another order %v", ps[i], sorted, g, again.AsFloat64())
+			}
+		}
+		s := aggs[0].Start()
+		for _, v := range vs {
+			if err := s.Add(v, &Env{Work: unlimited{}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if s.KeptBytes() != 8*len(vs) || !aggs[0].Keeps() {
+			t.Fatalf("percentile keeps %d bytes for %d values, want %d", s.KeptBytes(), len(vs), 8*len(vs))
+		}
+	}
+}
+
+// percentile at the ends of FLOAT64 does not overflow: the result between
+// the least and the largest FLOAT64 is finite, and stays at the largest
+// FLOAT64 between two values next to it. percentile takes INT64, UINT64,
+// and DECIMAL as their nearest FLOAT64.
+func TestPercentileAtTheEndsOfTheRanges(t *testing.T) {
+	f := types.Float64Value
+	maxF, below := math.MaxFloat64, math.Nextafter(math.MaxFloat64, 0)
+	for _, c := range []struct {
+		typ, p string
+		vs     []types.Value
+		want   float64
+	}{
+		{"FLOAT64", "0.5", []types.Value{f(maxF), f(-maxF)}, 0},
+		{"FLOAT64", "1", []types.Value{f(maxF), f(-maxF)}, maxF},
+		{"FLOAT64", "0.5", []types.Value{f(maxF), f(below)}, below + (maxF-below)/2},
+		{"FLOAT64", "0.999999", []types.Value{f(below), f(maxF)}, maxF},
+		{"FLOAT64", "0.000001", []types.Value{f(-below), f(-maxF)}, -maxF},
+		{"FLOAT64", "0.5", []types.Value{f(maxF), f(maxF)}, maxF},
+		{"INT64", "0.5", []types.Value{types.Int64Value(math.MinInt64), types.Int64Value(math.MaxInt64)}, 0},
+		{"INT64", "-0.0", []types.Value{types.Int64Value(3), types.Int64Value(-7)}, -7},
+		{"UINT64", "1", []types.Value{types.Uint64Value(math.MaxUint64), types.Uint64Value(0)}, 18446744073709551615},
+		{"DECIMAL(38, 0)", "1", []types.Value{types.DecimalValue(decimalOf38(t, strings.Repeat("9", 38))), types.DecimalValue(decimalOf38(t, "1"))}, 1e38},
+	} {
+		aggs := aggregatesOf(t, c.typ, "SELECT percentile(c, "+c.p+") AS v FROM t")
+		got, err := over(t, aggs[0], c.vs)
+		if err != nil || got.AsFloat64() != c.want {
+			t.Errorf("percentile(c, %s) of %s = %v, %v, want %v", c.p, c.typ, got.AsFloat64(), err, c.want)
+		}
+	}
+}
+
+// decimalOf38 returns the DECIMAL(38, 0) of the digits s.
+func decimalOf38(t *testing.T, s string) decimal.Decimal {
+	t.Helper()
+	d, err := decimal.Parse(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// The quantile of percentile is a numeric literal, with an optional sign,
+// from 0 to 1: a literal out of that range fails with VALUE_OUT_OF_RANGE,
+// and another expression with TYPE_MISMATCH.
+func TestTheQuantileOfPercentileIsALiteral(t *testing.T) {
+	var n int
+	cat := oneTable{t: tableOf(t, [][2]string{{"id", "INT64"}, {"c", "FLOAT64"}, {"s", "STRING"}}), reads: &n}
+	for p, want := range map[string]reasons.Error{
+		"0": {}, "1": {}, "0.5": {}, "5e-1": {}, "-0": {}, "1.000": {},
+		"1.5": reasons.ValueOutOfRange, "-0.1": reasons.ValueOutOfRange, "2": reasons.ValueOutOfRange, "-1": reasons.ValueOutOfRange,
+		"1.0000000000000001e0": {}, "1e400": reasons.ValueOutOfRange,
+		"c": reasons.TypeMismatch, "?": reasons.TypeMismatch, "'0.5'": reasons.TypeMismatch, "NULL": reasons.TypeMismatch,
+		"0.5 + 0": reasons.TypeMismatch, "CAST(0.5 AS FLOAT64)": reasons.TypeMismatch,
+	} {
+		_, err := bindIn(t, "SELECT percentile(c, "+p+") AS v FROM t", cat, cat, types.Of(types.Float64))
+		if got := reasonOf(err); got != want {
+			t.Errorf("percentile(c, %s) fails with %v, want %v", p, got, want)
+		}
 	}
 }

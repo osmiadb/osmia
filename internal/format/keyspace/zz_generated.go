@@ -995,6 +995,103 @@ func ColumnarSeqGroupSpan(tableID uint64) Span {
 	return prefixSpan(key)
 }
 
+// StreamEventPrefix returns the bytes at the start of each key of the kind stream_event
+// with the stream ID, the tenant ID.
+// It fails when the tenant ID has the byte that ends a tenant ID in a key.
+func StreamEventPrefix(streamID uint64, tenant Tenant) ([]byte, error) {
+	key := keys.StreamEvent.Tag()
+	key = keyenc.AppendUint(key, streamID)
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind stream_event: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeStreamEventPrefix reads the parts of a key of the kind
+// stream_event. rest is the
+// bytes of the key after them.
+func DecodeStreamEventPrefix(key []byte) (streamID uint64, tenant Tenant, rest []byte, err error) {
+	rest, err = cutTag(key, keys.StreamEvent)
+	if err != nil {
+		return 0, Tenant{}, nil, err
+	}
+	streamID, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, Tenant{}, nil, fmt.Errorf("decode a stream_event key: %w", err)
+	}
+	tenant, rest, err = decodeTenant(rest)
+	if err != nil {
+		return 0, Tenant{}, nil, fmt.Errorf("decode a stream_event key: %w", err)
+	}
+	return streamID, tenant, rest, nil
+}
+
+// StreamEventSpan returns the range of the keys of the kind stream_event in the
+// scope: the keys of one tenant, the keys with no tenant ID, a half-open
+// bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func StreamEventSpan(streamID uint64, scope Scope) (Span, error) {
+	key := keys.StreamEvent.Tag()
+	key = keyenc.AppendUint(key, streamID)
+	switch scope.kind {
+	case scopeAll:
+		return prefixSpan(key), nil
+	case scopeBuckets:
+		span, err := bucketSpan(key, scope.start, scope.end)
+		if err != nil {
+			return Span{}, fmt.Errorf("encode a key of the kind stream_event: %w", err)
+		}
+		return span, nil
+	}
+	tenant := scope.tenant
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind stream_event: %w", err)
+	}
+	return prefixSpan(key), nil
+}
+
+// StreamEventGroupSpan returns the range of the keys of the kind stream_event with the
+// stream ID.
+func StreamEventGroupSpan(streamID uint64) Span {
+	key := keys.StreamEvent.Tag()
+	key = keyenc.AppendUint(key, streamID)
+	return prefixSpan(key)
+}
+
+// StreamMetaPrefix returns the bytes at the start of each key of the kind stream_meta
+// with the stream ID.
+func StreamMetaPrefix(streamID uint64) []byte {
+	key := keys.StreamMeta.Tag()
+	key = keyenc.AppendUint(key, streamID)
+	return key
+}
+
+// DecodeStreamMetaPrefix reads the parts of a key of the kind
+// stream_meta. rest is the
+// bytes of the key after them.
+func DecodeStreamMetaPrefix(key []byte) (streamID uint64, rest []byte, err error) {
+	rest, err = cutTag(key, keys.StreamMeta)
+	if err != nil {
+		return 0, nil, err
+	}
+	streamID, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, nil, fmt.Errorf("decode a stream_meta key: %w", err)
+	}
+	return streamID, rest, nil
+}
+
+// StreamMetaGroupSpan returns the range of the keys of the kind stream_meta with the
+// stream ID.
+func StreamMetaGroupSpan(streamID uint64) Span {
+	key := keys.StreamMeta.Tag()
+	key = keyenc.AppendUint(key, streamID)
+	return prefixSpan(key)
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -1019,7 +1116,7 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq, keys.StreamEvent, keys.StreamMeta:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
 	case keys.IdempotencyKey:
 		_, rest, err = decodeTenant(key[tag:])
@@ -1042,7 +1139,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq, keys.StreamEvent, keys.StreamMeta:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

@@ -55,6 +55,8 @@ message Effect {
     ColumnarDelete columnar_delete = 6;
     // Skip: as table_delete_range.
     ExpireColumnarParts expire_columnar_parts = 7;
+    // Skip: as table_delete_range.
+    StreamDelete stream_delete = 8;
   }
 }
 
@@ -89,6 +91,25 @@ message StreamAppend {
   uint64 position = 2;
   // The events, in order. Each event is opaque bytes to the State Machine.
   repeated bytes events = 3;
+}
+
+// StreamDelete deletes events of a stream of the Stream layer, by their
+// positions, or deletes the whole stream.
+message StreamDelete {
+  // The stream that loses the events.
+  uint64 stream_id = 1;
+  // Whether the stream itself goes away, with every event that it has.
+  bool drop = 2;
+  // The positions of the events that the stream loses, in increasing
+  // order. The ranges do not overlap and do not touch.
+  repeated StreamPositionRange ranges = 3;
+}
+
+// StreamPositionRange is the positions from start up to end. start is in the
+// range, and end is not. start is before end.
+message StreamPositionRange {
+  uint64 start = 1;
+  uint64 end = 2;
 }
 
 // ColumnarAppend adds rows to the Columnar Store: rows of one Append-Only

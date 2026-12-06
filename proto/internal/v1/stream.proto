@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package internal.v1;
+
+// StreamEventRecord is one event as a segment of the Stream layer keeps it:
+// the bytes of one event of a StreamAppend. The leader encodes it with the
+// deterministic encoding, so the same event has the same bytes on every
+// node.
+message StreamEventRecord {
+  // The UUIDv7 of the event, 16 bytes.
+  bytes event_id = 1;
+  // The sequence number of the event in its Stream on its shard. It is 1
+  // or more.
+  uint64 seq = 2;
+  // The commit time of the transaction of the event, and the time from
+  // which the event is visible, in microseconds since the Unix epoch.
+  sfixed64 emitted_at_micros = 3;
+  sfixed64 visible_at_micros = 4;
+  // The TYPE of the event.
+  string type = 5;
+  // The tenant ID of the event. An event with no tenant does not have it.
+  optional string tenant = 6;
+  // The ORDERING KEY of the event, when it has one.
+  optional string ordering_key = 7;
+  // The NAMED name of the event, when it has one.
+  optional string name = 8;
+  // The headers of the event, in increasing order of the bytes of their
+  // names. No two headers have the same name.
+  repeated StreamEventHeader headers = 9;
+  bytes payload = 10;
+}
+
+// StreamEventHeader is one header of an event.
+message StreamEventHeader {
+  string name = 1;
+  string value = 2;
+}

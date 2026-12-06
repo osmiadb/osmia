@@ -263,3 +263,46 @@ func reasonOf(err error) reasons.Error {
 	}
 	return reasons.Error{}
 }
+
+// percentile counts 8 bytes for each value that it keeps, as it takes it,
+// and the Group gives them back when it ends. With all but 24 bytes of the
+// working memory held, percentile of three values runs, and of four values
+// fails with SIZE_LIMIT_EXCEEDED at the fourth. A NULL is no value.
+func TestAGroupCountsTheValuesThatPercentileKeeps(t *testing.T) {
+	const others = account.MemoryMax - 3*8
+	for _, c := range []struct {
+		vs     []*int64
+		passed int
+		fails  bool
+	}{
+		{[]*int64{ptr(3), ptr(1), ptr(2)}, 3, false},
+		{[]*int64{ptr(3), nil, ptr(1), nil, ptr(2)}, 5, false},
+		{[]*int64{ptr(3), ptr(1), ptr(2), ptr(4)}, 4, true},
+		{[]*int64{ptr(3), ptr(1), ptr(2), nil, ptr(4), ptr(5)}, 5, true},
+	} {
+		var rows [][]types.Value
+		for i, v := range c.vs {
+			rows = append(rows, row(int64(i+1), "", v))
+		}
+		n := groupOf(t, "SELECT percentile(v, 0.5) AS p FROM t", rows...)
+		r := newRunOf(t)
+		if err := r.acct.Hold(others); err != nil {
+			t.Fatal(err)
+		}
+		var got []float64
+		err := r.rows(n, &bind.Env{Work: r.acct, Queries: r}, nil, func(row []types.Value, _ int) (bool, error) {
+			got = append(got, row[0].AsFloat64())
+			return true, nil
+		})
+		passed := n.Input.(*probe).passed
+		switch {
+		case c.fails && (reasonOf(err) != reasons.SizeLimitExceeded || passed != c.passed):
+			t.Errorf("percentile of %d rows = %v after %d rows, want SIZE_LIMIT_EXCEEDED at the row %d", len(c.vs), err, passed, c.passed)
+		case !c.fails && (err != nil || !slices.Equal(got, []float64{2})):
+			t.Errorf("percentile of %d rows = %v with %v, want the median 2", len(c.vs), err, got)
+		}
+		if r.acct.Memory() != others {
+			t.Errorf("after percentile of %d rows, the statement holds %d bytes, want %d", len(c.vs), r.acct.Memory(), int64(others))
+		}
+	}
+}

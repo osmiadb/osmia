@@ -99,8 +99,8 @@ func TestDecodeDescriptorRefusesAValueThatIsNoDefinitionThatABuildCanUse(t *test
 	values := map[string][]byte{
 		"bytes of no message": {0xff},
 		"no kind":             {},
-		// The field 3 of Descriptor is no kind of this build.
-		"a kind that this build does not know": {0x1a, 0x00},
+		// The field 4 of Descriptor is no kind of this build.
+		"a kind that this build does not know": {0x22, 0x00},
 	}
 	for _, c := range invalidTables {
 		tbl := accounts(t, 5)

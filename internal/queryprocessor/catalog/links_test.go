@@ -76,7 +76,13 @@ func TestTheCatalogRefusesLinksThatBreakTheRules(t *testing.T) {
 		}},
 		{"two keys of one column", func(t *Table) { t.RefKeys[1].Column = 2 }},
 		{"a key with the ID of an index", func(t *Table) {
-			t.Indexes = []Index{{ID: 1, Name: "by_id", Columns: []IndexColumn{{ID: 1}}, KeyVersion: KeyVersion1}}
+			t.Columns = append(t.Columns, Column{ID: 4, Name: "c4", Type: int64Type})
+			t.MaxColumnID = 4
+			t.Indexes = []Index{{ID: 1, Column: 4, KeyVersion: KeyVersion1}}
+		}},
+		{"an index on a REF column that already owns a RefKey", func(t *Table) {
+			t.MaxIndexID = 3
+			t.Indexes = []Index{{ID: 3, Column: 2, KeyVersion: KeyVersion1}}
 		}},
 		{"a key above the highest index ID", func(t *Table) { t.MaxIndexID = 1 }},
 		{"a key with a key version that this build does not know", func(t *Table) { t.RefKeys[0].KeyVersion = 7 }},

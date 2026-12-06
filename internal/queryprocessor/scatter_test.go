@@ -486,8 +486,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 	e.ddl(
 		step("CREATE TABLE plans (id INT64, name STRING, tier INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE plan_notes (id INT64, plan_id REF(plans), note STRING, PRIMARY KEY (id))"),
-		step("CREATE TABLE users (tn STRING, id INT64, name STRING, plan_id INT64, mgr Nullable(REF(users)), score INT64, PRIMARY KEY (id)) TENANT BY tn"),
-		step("CREATE INDEX users_by_score ON users (score, id)"),
+		step("CREATE TABLE users (tn STRING, id INT64, name STRING, plan_id INT64, mgr Nullable(REF(users)), score INT64, PRIMARY KEY (id), INDEX (score)) TENANT BY tn"),
 	)
 
 	e.execShared(
@@ -562,7 +561,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 		"SELECT id, name FROM plans UNION ALL SELECT id, name FROM users ORDER BY id, name",
 		"SELECT schema_name, built_in FROM system.schemas ORDER BY schema_name",
 		"SELECT schema_name, table_name, column_name FROM system.columns ORDER BY schema_name, table_name, ordinal_position",
-		"SELECT schema_name, table_name, index_name FROM system.indexes ORDER BY schema_name, table_name, index_name",
+		"SELECT schema_name, table_name, column_name FROM system.indexes ORDER BY schema_name, table_name, column_name",
 		"SELECT schema_name, table_name, constraint_name FROM system.constraints ORDER BY schema_name, table_name, constraint_name",
 		"SELECT schema_name, table_name, tenant_column, row_count, size_bytes FROM system.tables ORDER BY schema_name, table_name",
 		"SELECT schema_name, table_name, tenant, row_count, size_bytes FROM system.table_tenants ORDER BY schema_name, table_name, tenant",

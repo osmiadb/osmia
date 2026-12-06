@@ -3,7 +3,7 @@
 // The parser is a hand-written lexer, recursive descent for the statements,
 // and a Pratt parser for the expressions. It covers the whole grammar of
 // SELECT, INSERT, UPDATE, DELETE, TRUNCATE TABLE, PURGE TENANT, CREATE TABLE,
-// DROP TABLE, CREATE INDEX, and EXPLAIN. It recognizes every other statement by its first
+// DROP TABLE, and EXPLAIN. It recognizes every other statement by its first
 // keywords, and returns it as an Unparsed statement of its kind, so that the
 // caller can refuse it by its kind and its class.
 //
@@ -413,8 +413,6 @@ func (p *parser) statement() Statement {
 		return p.createTable()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "TABLE"):
 		return p.dropTable()
-	case isWord(t, "CREATE") && isWord(p.peekAt(1), "INDEX"):
-		return p.createIndex()
 	case isWord(t, "CREATE") && isWord(p.peekAt(1), "SCHEMA"):
 		return p.createSchema()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "SCHEMA"):

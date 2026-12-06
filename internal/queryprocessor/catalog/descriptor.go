@@ -375,11 +375,11 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 	}
 	msg.PrimaryKey.ColumnIds = columnIDs(t.PrimaryKey.Columns)
 	for _, ix := range t.Indexes {
-		m := &internalv1.IndexDescriptor{IndexId: uint32(ix.ID), Name: ix.Name, KeyVersion: uint32(ix.KeyVersion)}
-		for _, c := range ix.Columns {
-			m.Columns = append(m.Columns, &internalv1.IndexColumn{ColumnId: uint32(c.ID), Descending: c.Descending})
-		}
-		msg.Indexes = append(msg.Indexes, m)
+		msg.Indexes = append(msg.Indexes, &internalv1.IndexDescriptor{
+			IndexId:    uint32(ix.ID),
+			ColumnId:   uint32(ix.Column),
+			KeyVersion: uint32(ix.KeyVersion),
+		})
 	}
 	for _, u := range t.Uniques {
 		msg.Uniques = append(msg.Uniques, &internalv1.UniqueDescriptor{ConstraintId: uint32(u.ID), Name: u.Name, ColumnIds: columnIDs(u.Columns), KeyVersion: uint32(u.KeyVersion)})
@@ -641,11 +641,11 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 	pk := msg.GetPrimaryKey()
 	t.PrimaryKey = PrimaryKey{ID: ConstraintID(pk.GetConstraintId()), Name: pk.GetName(), Columns: columnIDsOf(pk.GetColumnIds())}
 	for _, m := range msg.GetIndexes() {
-		ix := Index{ID: IndexID(m.GetIndexId()), Name: m.GetName(), KeyVersion: KeyVersion(m.GetKeyVersion())}
-		for _, c := range m.GetColumns() {
-			ix.Columns = append(ix.Columns, IndexColumn{ID: ColumnID(c.GetColumnId()), Descending: c.GetDescending()})
-		}
-		t.Indexes = append(t.Indexes, ix)
+		t.Indexes = append(t.Indexes, Index{
+			ID:         IndexID(m.GetIndexId()),
+			Column:     ColumnID(m.GetColumnId()),
+			KeyVersion: KeyVersion(m.GetKeyVersion()),
+		})
 	}
 	for _, m := range msg.GetUniques() {
 		t.Uniques = append(t.Uniques, Unique{ID: ConstraintID(m.GetConstraintId()), Name: m.GetName(), Columns: columnIDsOf(m.GetColumnIds()), KeyVersion: KeyVersion(m.GetKeyVersion())})

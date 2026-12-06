@@ -130,7 +130,11 @@ const createGeneratedOrders = `CREATE TABLE orders (
 	city STRING AS (upper(addr.city)) STORED,
 	color Nullable(STRING) AS (attrs['color']) STORED,
 	per INT64 AS (total / items) STORED,
-	PRIMARY KEY (id))`
+	PRIMARY KEY (id),
+	INDEX (customer),
+	INDEX (tags),
+	INDEX (city),
+	INDEX (color))`
 
 // generatedOrderColumns are the columns of SELECT id, customer, tags, city, color,
 // per FROM orders.
@@ -175,12 +179,7 @@ func TestGeneratedColumnsHoldTheValuesOfTheirExpressions(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t,
-				sqlStep(createGeneratedOrders),
-				sqlStep("CREATE INDEX orders_by_customer ON orders (customer)"),
-				sqlStep("CREATE INDEX orders_by_tag ON orders (tags)"),
-				sqlStep("CREATE INDEX orders_by_city ON orders (city, color DESC)"),
-			)
+			cl.execDDL(t, sqlStep(createGeneratedOrders))
 			r := cl.batch(t,
 				sqlStep(`INSERT INTO orders (id, body, addr, attrs, total, items) VALUES (1, '{"customer_id": "c1", "tags": ["a", "b"]}', STRUCT('Tokyo', NULL), MAP['color' => 'red'], 10, 2)`),
 				sqlStep(`INSERT INTO orders (items, total, attrs, addr, body, id) VALUES (3, 9, MAP[], STRUCT('Osaka', '530'), '{"customer_id": "c2"}', 2) RETURNING id, customer, tags, city, color, per`),

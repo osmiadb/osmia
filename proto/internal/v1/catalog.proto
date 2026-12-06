@@ -135,24 +135,20 @@ message Expression {
   string sql = 1;
 }
 
-// IndexDescriptor is a secondary index of a table.
+// IndexDescriptor is a single-column secondary bitmap index of a table.
 message IndexDescriptor {
   // The ID of the index in its table. It is 1 or more.
   uint32 index_id = 1;
-  string name = 2;
-  // The columns of the key of the index, in the order of the key. At most
-  // one of them is an Array: the index then has an entry for each element.
-  repeated IndexColumn columns = 3;
+  reserved 2, 3;
+  reserved "name", "columns";
   // The version of the encoding of the keys of the entries. A build that
   // does not know the version refuses the descriptor.
   uint32 key_version = 4;
-}
-
-// IndexColumn is a column of the key of an index.
-message IndexColumn {
-  uint32 column_id = 1;
-  // Whether the key holds the values of the column in descending order.
-  bool descending = 2;
+  // The ID of the indexed column in its table.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  uint32 column_id = 5;
 }
 
 // UniqueDescriptor is a unique constraint of a table.

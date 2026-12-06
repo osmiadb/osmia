@@ -2,11 +2,8 @@ package access
 
 import (
 	"errors"
-	"fmt"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -62,49 +59,6 @@ func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 	}
 	tx.Put(key, descriptor)
 	return nil
-}
-
-// CreateIndex writes the definition t.Def, which has the new index id, and
-// the entries of the index for each row of the table. The transaction
-// created the table, so the rows are the rows that it wrote: CreateIndex
-// reads them through tx, as a scan of every row of every tenant. It passes
-// each row and each entry through acct, and fails with INVALID_VALUE when
-// the key of an entry is larger than keyMaxBytes.
-func CreateIndex(tx Txn, acct *account.Statement, t Table, id catalog.IndexID) error {
-	i := slices.IndexFunc(t.Def.Indexes, func(ix catalog.Index) bool { return ix.ID == id })
-	if i < 0 {
-		return fmt.Errorf("create the index %d of the table %d: the definition has no such index", id, t.Def.ID)
-	}
-	set, err := indexEntries(t.Def, t.Def.Indexes[i])
-	if err != nil {
-		return err
-	}
-	if err := putDefinition(tx, t.Def, t.Name); err != nil {
-		return err
-	}
-	all := Table{Def: t.Def, Name: t.Name}
-	return Scan(tx, acct, all, Range{}, nil, func(row Row, _ int) (bool, error) {
-		r, err := entryRowOf(all, row.Values)
-		if err != nil {
-			return false, err
-		}
-		held := acct.Scope()
-		defer held.Release()
-		entries, err := set.entries(r, acct, held)
-		if err != nil {
-			return false, err
-		}
-		for _, e := range entries {
-			if err := set.checkSize(t, e, "a row of the table"); err != nil {
-				return false, err
-			}
-			tx.Put(e.key, nil)
-			if err := acct.Pass(len(e.key)); err != nil {
-				return false, err
-			}
-		}
-		return true, nil
-	})
 }
 
 // DropTable removes the name name of the table id in the namespace ns, its

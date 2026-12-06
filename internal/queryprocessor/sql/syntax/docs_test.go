@@ -79,7 +79,7 @@ func parsesInFull(stmt string) bool {
 	case "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "EXPLAIN":
 		return true
 	case "CREATE":
-		return len(f) > 1 && (f[1] == "TABLE" || f[1] == "INDEX" || f[1] == "SCHEMA")
+		return len(f) > 1 && (f[1] == "TABLE" || f[1] == "SCHEMA")
 	case "DROP":
 		return len(f) > 1 && (f[1] == "TABLE" || f[1] == "SCHEMA")
 	case "TRUNCATE":

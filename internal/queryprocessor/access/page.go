@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -38,6 +39,8 @@ type PageScanOptions struct {
 	// boundary key. Nil starts from the beginning (or end, when Reverse) of
 	// the range.
 	Boundary *PageBoundary
+	// Where optionally filters PrimaryKey scans by a 3-valued bitmap predicate.
+	Where *BitmapExpr
 	// ScanLimit overrides PageScanMaxBytes when positive (used by unit tests).
 	ScanLimit int64
 }
@@ -175,12 +178,7 @@ func boundarySpan(t Table, k Key, b *PageBoundary) (keyspace.Span, error) {
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
-	var key []byte
-	if k.Kind == UniqueKey {
-		key, err = keyspace.UniqueEntryKey(uint64(t.Def.ID), uint64(k.ID), e.kt, entryVals, pkKeyVals)
-	} else {
-		key, err = keyspace.IndexEntryKey(uint64(t.Def.ID), uint64(k.ID), e.kt, entryVals, pkKeyVals)
-	}
+	key, err := keyspace.UniqueEntryKey(uint64(t.Def.ID), uint64(k.ID), e.kt, entryVals, pkKeyVals)
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
@@ -233,7 +231,20 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 		mode           = PageContinue
 		scannedEntries int
 		spanCount      int
+		whereBM        *bitmap.RoaringBitmap
 	)
+	if opts.Where != nil {
+		whereRes, err := EvalBitmap(tx, acct, t, opts.Where)
+		if err != nil {
+			return PageScanResult{}, err
+		}
+		defer whereRes.Release()
+		res.ScannedBytes += whereRes.ScannedBytes
+		if whereRes.Rows.IsEmpty() {
+			return res, nil
+		}
+		whereBM = whereRes.Rows
+	}
 
 	err := r.rangesOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {
 		if !opts.Reverse && clipLower != nil {
@@ -267,6 +278,15 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 		)
 		visit := func(key, value []byte) error {
 			if mode == PageLookahead {
+				if entries == nil && whereBM != nil {
+					rowID, _, err := decodeRowIDPrefix(t.Def.ID, value)
+					if err != nil {
+						return err
+					}
+					if !whereBM.Contains(rowID) {
+						return nil
+					}
+				}
 				res.HasMore = true
 				lastTouchedKey = bytes.Clone(key)
 				stopped = true
@@ -285,6 +305,20 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 				lastTouchedKey = bytes.Clone(key)
 				if err := acct.Pass(int(entrySize)); err != nil {
 					return err
+				}
+				if whereBM != nil {
+					rowID, _, err := decodeRowIDPrefix(t.Def.ID, value)
+					if err != nil {
+						return err
+					}
+					if !whereBM.Contains(rowID) {
+						keyRow, err := t.rowDecoder().decodeKey(t.Def, key)
+						if err != nil {
+							return err
+						}
+						res.LastScannedRow = keyRow
+						return nil
+					}
 				}
 				values, rowID, err := t.DecodeRowWithID(key, value)
 				if err != nil {
@@ -309,7 +343,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 				stopped = true
 				return errPageStop
 			}
-			rowKey, err := entries.rowKey(key)
+			rowKey, entryVals, err := entries.decodeEntry(key)
 			if err != nil {
 				return err
 			}
@@ -340,8 +374,16 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 			if err != nil {
 				return err
 			}
-			res.LastScannedRow = values
-			mode, err = fn(Row{Values: values, key: rowKey, rowID: rowID}, len(rowKey)+len(rowVal))
+			cursor, err := entries.cursorValues(values, entryVals)
+			if err != nil {
+				return err
+			}
+			if cursor != nil {
+				res.LastScannedRow = cursor
+			} else {
+				res.LastScannedRow = values
+			}
+			mode, err = fn(Row{Values: values, cursor: cursor, key: rowKey, rowID: rowID}, len(rowKey)+len(rowVal))
 			if err != nil {
 				return err
 			}

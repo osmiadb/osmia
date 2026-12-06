@@ -183,7 +183,7 @@ type tableStep func(t *catalog.Table, s *syntax.CreateTable, full string) error
 // columns, its primary key, and TENANT BY, in their order. Each step is in
 // the file of its area.
 func (b *binder) tableSteps() []tableStep {
-	return []tableStep{b.links, b.columnExpressions, b.autoIncrementColumns, b.uniqueConstraints, b.checkConstraints}
+	return []tableStep{b.links, b.columnExpressions, b.autoIncrementColumns, b.uniqueConstraints, b.indexes, b.checkConstraints}
 }
 
 // maxEntrySets is the limit of the indexes, the unique constraints, and the

@@ -1,6 +1,8 @@
 package exec
 
 import (
+	"fmt"
+
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -14,10 +16,9 @@ func init() { register((*run).scanRows) }
 // the items of FROM before the scan, in the environment env. It evaluates
 // the values of the columns of the key in its order. ok is false when no
 // row can be in the ranges: a condition of equality has no value but NULL,
-// a condition on the elements of an Array has no element, or a bound is
-// NULL. The values after it are not evaluated. A NULL of '=' and of IN
-// equals no value, so the ranges leave it out, and IS NULL takes the NULL
-// of its column.
+// or a bound is NULL. The values after it are not evaluated. A NULL of '='
+// and of IN equals no value, so the ranges leave it out, and IS NULL takes
+// the NULL of its column.
 //
 // A value of the ranges only skips rows for which a condition of the
 // statement does not hold: the statement evaluates its conditions on each
@@ -31,15 +32,14 @@ func init() { register((*run).scanRows) }
 // not. The planner takes no Volatile expression for a value of a range, so
 // its evaluation here leaves no trace.
 //
-// The values of the list of an IN, and the elements of has_any, grow with
-// the statement, and the scan holds them until it ends, so values counts
-// them in the account that acct gives, which the scan releases at its end.
-// So does the set of the values of the query of an IN (<query>): the
-// statement keeps the set for the IN, and the scan holds the ranges of its
-// values too. A condition of one value holds one value, as '=' does, and
-// counts nothing. The query of an IN runs when the scan starts, and a run
-// that fails narrows nothing: the evaluation of the IN in its term then
-// runs it again.
+// The values of the list of an IN grow with the statement, and the scan holds
+// them until it ends, so values counts them in the account that acct gives,
+// which the scan releases at its end. So does the set of the values of the
+// query of an IN (<query>): the statement keeps the set for the IN, and the
+// scan holds the ranges of its values too. A condition of one value holds one
+// value, as '=' does, and counts nothing. The query of an IN runs when the
+// scan starts, and a run that fails narrows nothing: the evaluation of the IN
+// in its term then runs it again.
 func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, buf *rangeBuffer) (r access.Range, ok bool, err error) {
 	r.Key = pr.Key
 	buf.columns = buf.columns[:0]
@@ -71,17 +71,6 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 				}
 			}
 			buf.equal = append(buf.equal, vs)
-		}
-		if c.Elements != nil {
-			vs, ok, err := elementValues(c.Elements, left, env, acct)
-			switch {
-			case err != nil:
-				return access.Range{}, false, err
-			case ok && len(vs) == 0:
-				return access.Range{}, false, nil
-			case ok:
-				buf.equal = append(buf.equal, vs)
-			}
 		}
 		if n := len(buf.equal); n > first {
 			col.Equal = buf.equal[first:n:n]
@@ -152,45 +141,130 @@ func equalValues(xs []*bind.Expr, left []types.Value, env *bind.Env, acct func()
 	return vs, true, nil
 }
 
-// elementValues returns the elements that the condition e on the elements
-// of an Array column takes, for the row left, in the environment env: the
-// value of has, the elements of has_any, and the first element of has_all,
-// which each row of has_all has. A NULL value gives no element, because
-// the call is then NULL. ok is false when the condition narrows nothing:
-// the evaluation fails, or has_all has no element, for which every row
-// holds. It counts the elements of has_any in the account that acct gives.
-func elementValues(e *plan.Elements, left []types.Value, env *bind.Env, acct func() *account.Statement) (vs []types.Value, ok bool, err error) {
-	v, err := e.Value.Eval(left, env)
-	switch {
-	case err != nil:
-		return nil, false, nil
-	case v.IsNull():
-		return nil, true, nil
-	}
-	//exhaustive:ignore
-	switch e.Form {
-	case bind.FormHas:
-		return []types.Value{v}, true, nil
-	case bind.FormHasAll:
-		if v.Len() == 0 {
-			return nil, false, nil
+// evalBitmapExpr evaluates all fixed bound expressions in a planned BitmapExpr
+// tree into an access.BitmapExpr ready for access.EvalBitmap. If evaluating a
+// fixed expression fails at runtime (and the statement account has not failed),
+// that leaf falls back to access.BitmapAllRows so per-row WHERE evaluation
+// preserves short-circuit error semantics.
+func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.Env, acct func() *account.Statement) (*access.BitmapExpr, error) {
+	fallback := func(leaf *plan.BitmapExpr) (*access.BitmapExpr, error) {
+		if err := r.acct.Pass(0); err != nil {
+			return nil, err
 		}
-		return v.Elems()[:1], true, nil
+		return &access.BitmapExpr{Kind: access.BitmapAllRows, Source: leaf.Source}, nil
 	}
-	vs = v.Elems()
-	if len(vs) > 1 {
-		if err := acct().Hold(access.ValuesSize(vs)); err != nil {
-			return nil, false, err
+	switch e.Kind {
+	case plan.BitmapAnd, plan.BitmapOr, plan.BitmapNot:
+		kind := access.BitmapNot
+		if e.Kind == plan.BitmapAnd {
+			kind = access.BitmapAnd
 		}
+		if e.Kind == plan.BitmapOr {
+			kind = access.BitmapOr
+		}
+		ch := make([]*access.BitmapExpr, len(e.Children))
+		for i, c := range e.Children {
+			ev, err := r.evalBitmapExpr(c, left, env, acct)
+			if err != nil {
+				return nil, err
+			}
+			ch[i] = ev
+		}
+		return &access.BitmapExpr{Kind: kind, Children: ch}, nil
+
+	case plan.BitmapEq:
+		v, err := e.Value.Eval(left, env)
+		if err != nil {
+			return fallback(e)
+		}
+		return &access.BitmapExpr{Kind: access.BitmapEq, IndexID: e.Key.ID, Source: e.Source, Value: v}, nil
+
+	case plan.BitmapIn:
+		vs := make([]types.Value, len(e.Values))
+		for i, x := range e.Values {
+			v, err := x.Eval(left, env)
+			if err != nil {
+				return fallback(e)
+			}
+			vs[i] = v
+		}
+		if len(vs) > 1 {
+			if err := acct().Hold(access.ValuesSize(vs)); err != nil {
+				return nil, err
+			}
+		}
+		return &access.BitmapExpr{Kind: access.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs}, nil
+
+	case plan.BitmapInQuery:
+		vs, hasNull, err := e.Value.ValuesWithNull(env)
+		if err != nil {
+			return fallback(e)
+		}
+		if hasNull {
+			vs = append(vs, types.Null())
+		}
+		if len(vs) > 1 {
+			if err := acct().Hold(access.ValuesSize(vs)); err != nil {
+				return nil, err
+			}
+		}
+		return &access.BitmapExpr{Kind: access.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs}, nil
+
+	case plan.BitmapRange:
+		lo := make([]access.Bound, 0, len(e.Lower))
+		for _, b := range e.Lower {
+			v, err := b.Value.Eval(left, env)
+			if err != nil {
+				return fallback(e)
+			}
+			lo = append(lo, access.Bound{Value: v, Inclusive: b.Inclusive})
+		}
+		hi := make([]access.Bound, 0, len(e.Upper))
+		for _, b := range e.Upper {
+			v, err := b.Value.Eval(left, env)
+			if err != nil {
+				return fallback(e)
+			}
+			hi = append(hi, access.Bound{Value: v, Inclusive: b.Inclusive})
+		}
+		return &access.BitmapExpr{Kind: access.BitmapRange, IndexID: e.Key.ID, Source: e.Source, Lower: lo, Upper: hi}, nil
+
+	case plan.BitmapIsNull:
+		return &access.BitmapExpr{Kind: access.BitmapIsNull, IndexID: e.Key.ID, Source: e.Source}, nil
+
+	case plan.BitmapHas:
+		v, err := e.Value.Eval(left, env)
+		if err != nil {
+			return fallback(e)
+		}
+		return &access.BitmapExpr{Kind: access.BitmapHas, IndexID: e.Key.ID, Source: e.Source, Value: v}, nil
+
+	case plan.BitmapHasAny, plan.BitmapHasAll:
+		kind := access.BitmapHasAny
+		if e.Kind == plan.BitmapHasAll {
+			kind = access.BitmapHasAll
+		}
+		v, err := e.Value.Eval(left, env)
+		if err != nil {
+			return fallback(e)
+		}
+		if v.IsNull() {
+			return &access.BitmapExpr{Kind: kind, IndexID: e.Key.ID, Source: e.Source, NullOperand: true}, nil
+		}
+		vs := v.Elems()
+		if len(vs) > 1 {
+			if err := acct().Hold(access.ValuesSize(vs)); err != nil {
+				return nil, err
+			}
+		}
+		return &access.BitmapExpr{Kind: kind, IndexID: e.Key.ID, Source: e.Source, Values: vs}, nil
 	}
-	return vs, true, nil
+	return nil, fmt.Errorf("unknown planned bitmap expression kind %d", e.Kind)
 }
 
-// scan reads the rows of the ranges of s through Scan, and calls fn with
-// each row and its size. It evaluates the ranges for the row left of the
-// items of FROM before s, in the environment env, each time it runs. fn
-// returns false to stop the scan. The scan passes each row through the
-// account of the statement. It does not read a range that holds no row.
+// scan reads the rows of s and calls fn with each row and its size. It
+// evaluates the scan bounds for the row left of the items of FROM before s, in
+// the environment env, each time it runs. fn returns false to stop the scan.
 func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row access.Row, size int) (bool, error)) error {
 	c := r.claim(s)
 	defer c.release()
@@ -200,16 +274,20 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 			scope.Release()
 		}
 	}()
-	buf := &rangeBuffer{}
-	if c != nil {
-		buf = &c.ranges
-	}
-	rng, ok, err := values(s.Range, left, env, func() *account.Statement {
+	getAcct := func() *account.Statement {
 		if scope == nil {
 			scope = r.acct.Scope()
 		}
 		return scope
-	}, buf)
+	}
+	if s.Bitmap != nil {
+		return r.scanBitmap(s, c, env, left, getAcct, fn)
+	}
+	buf := &rangeBuffer{}
+	if c != nil {
+		buf = &c.ranges
+	}
+	rng, ok, err := values(s.Range, left, env, getAcct, buf)
 	if err != nil || !ok {
 		return err
 	}
@@ -223,6 +301,64 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 			return false, err
 		}
 		return true, r.acct.Pass(size)
+	})
+}
+
+func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, fn func(row access.Row, size int) (bool, error)) error {
+	tx, err := r.reader(c)
+	if err != nil {
+		return err
+	}
+	bp := s.Bitmap
+	if bp.Where == nil {
+		// Priority 3 ORDER BY-only bitmap scan walks 0x00 in order without a
+		// per-page byte cutoff.
+		oc := bp.OrderBy[0]
+		opts := access.BitmapPageOptions{
+			OrderIndexID: oc.Key.ID,
+			Desc:         oc.Desc,
+			NullsFirst:   oc.NullsFirst,
+			PKDesc:       bp.OrderPKDesc,
+			ScanLimit:    access.PageScanNoLimit,
+			OrderSource:  oc.Source,
+			RowSource:    oc.Source,
+		}
+		_, err = access.ScanBitmapPage(tx, r.acct, s.Table.Table, opts, func(row access.Row, size int) (access.PageAction, error) {
+			more, err := fn(row, size)
+			if err != nil || !more {
+				return access.PageStop, err
+			}
+			if err := r.acct.Pass(0); err != nil {
+				return access.PageStop, err
+			}
+			return access.PageContinue, nil
+		})
+		return err
+	}
+	whereExpr, err := r.evalBitmapExpr(bp.Where, left, env, getAcct)
+	if err != nil {
+		return err
+	}
+	orderCols := make([]access.BitmapOrderCol, len(bp.OrderBy))
+	for i, oc := range bp.OrderBy {
+		orderCols[i] = access.BitmapOrderCol{
+			IndexID:    oc.Key.ID,
+			Desc:       oc.Desc,
+			NullsFirst: oc.NullsFirst,
+			Source:     oc.Source,
+		}
+	}
+	opts := access.BitmapScanOptions{
+		Where:     whereExpr,
+		OrderBy:   orderCols,
+		RowSource: bp.Reads[0],
+	}
+	return access.ScanBitmap(tx, r.acct, s.Table.Table, opts, func(row access.Row, size int) (bool, error) {
+		more, err := fn(row, size)
+		if err != nil || !more {
+			return false, err
+		}
+		return true, r.acct.Pass(0)
 	})
 }
 

@@ -6,7 +6,7 @@ import (
 )
 
 func init() {
-	registerSource(func(src *bind.SystemView, item bind.FromItem, _ Place, _ []*bind.Expr) Node {
+	registerSource(func(src *bind.SystemView, item bind.FromItem, _ Place, _ fromContext) Node {
 		return &SystemView{View: src.View, width: len(item.Columns)}
 	})
 }

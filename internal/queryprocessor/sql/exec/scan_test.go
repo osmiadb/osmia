@@ -105,21 +105,16 @@ func TestTheValuesOfAnInCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 	}
 }
 
-// indexedRangeOf returns the range of the scan of the table t (a INT64,
-// s Nullable(STRING), e Array(STRING), PRIMARY KEY (a)), with the indexes
-// by_s (s) and by_e (e), by the SELECT with the condition where.
-func indexedRangeOf(t *testing.T, where string) plan.Range {
+// uniqueRangeOf returns the range of the scan of t (a INT64, s Nullable(STRING),
+// PRIMARY KEY (a), UNIQUE (s)) for the SELECT with condition where.
+func uniqueRangeOf(t *testing.T, where string) plan.Range {
 	t.Helper()
 	tbl := catalog.NewTable(7)
 	nullString, err := types.NullableOf(types.Of(types.String))
 	if err != nil {
 		t.Fatal(err)
 	}
-	arr, err := types.ArrayOf(types.Of(types.String))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []catalog.Column{{Name: "a", Type: types.Of(types.Int64)}, {Name: "s", Type: nullString}, {Name: "e", Type: arr}} {
+	for _, c := range []catalog.Column{{Name: "a", Type: types.Of(types.Int64)}, {Name: "s", Type: nullString}} {
 		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
 			t.Fatal(err)
 		}
@@ -127,10 +122,8 @@ func indexedRangeOf(t *testing.T, where string) plan.Range {
 	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
 		t.Fatal(err)
 	}
-	for name, id := range map[string]catalog.ColumnID{"by_s": 2, "by_e": 3} {
-		if _, err := tbl.AddIndex(name, []catalog.IndexColumn{{ID: id}}); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := tbl.AddUnique("uq_s", []catalog.ColumnID{2}); err != nil {
+		t.Fatal(err)
 	}
 	p, perr := syntax.Parse("SELECT * FROM t WHERE " + where)
 	if perr != nil {
@@ -144,13 +137,58 @@ func indexedRangeOf(t *testing.T, where string) plan.Range {
 	return plan.Scans(plan.Build(s))[0].Range
 }
 
-// The values of a range leave out the NULL of '=' and of IN, which equals
-// no value, and IS NULL takes the NULL of its column. has takes its value,
-// has_any its elements, and has_all its first element, which each of its
-// rows has. A NULL argument of a call, and has_any of no element, hold no
-// row, and has_all of no element narrows nothing.
+// bitmapPlanOf returns the BitmapPlan of the scan of t (a INT64, n INT64,
+// s Nullable(STRING), e Array(STRING), PRIMARY KEY (a), INDEX (n), INDEX (s),
+// INDEX (e)) for the SELECT with condition where.
+func bitmapPlanOf(t *testing.T, where string) *plan.BitmapPlan {
+	t.Helper()
+	tbl := catalog.NewTable(7)
+	nullString, err := types.NullableOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	arr, err := types.ArrayOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []catalog.Column{
+		{Name: "a", Type: types.Of(types.Int64)},
+		{Name: "n", Type: types.Of(types.Int64)},
+		{Name: "s", Type: nullString},
+		{Name: "e", Type: arr},
+	} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []catalog.ColumnID{2, 3, 4} {
+		if _, err := tbl.AddIndex(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, perr := syntax.Parse("SELECT * FROM t WHERE " + where)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	c := oneTable{t: tbl}
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp := plan.Scans(plan.Build(s))[0].Bitmap
+	if bp == nil {
+		t.Fatalf("expected BitmapPlan for WHERE %s", where)
+	}
+	return bp
+}
+
+// The values of a UNIQUE range leave out the NULL of '=' and of IN, which
+// equals no value, and IS NULL takes the NULL of its column.
 func TestTheValuesOfARangeFollowTheirConditions(t *testing.T) {
-	x, y, null := types.StringValue("x"), types.StringValue("y"), types.Null()
+	x, null := types.StringValue("x"), types.Null()
 	for _, c := range []struct {
 		where string
 		ok    bool
@@ -160,14 +198,8 @@ func TestTheValuesOfARangeFollowTheirConditions(t *testing.T) {
 		{"s = NULL", false, nil},
 		{"s IN ('x', NULL)", true, [][]types.Value{{x}}},
 		{"s IN (NULL, NULL)", false, nil},
-		{"has(e, 'x')", true, [][]types.Value{{x}}},
-		{"has(e, NULL)", false, nil},
-		{"has_any(e, ARRAY['x', 'y'])", true, [][]types.Value{{x, y}}},
-		{"has_any(e, CAST(ARRAY[] AS Array(STRING)))", false, nil},
-		{"has_all(e, ARRAY['y', 'x'])", true, [][]types.Value{{y}}},
-		{"has_all(e, CAST(ARRAY[] AS Array(STRING)))", true, nil},
 	} {
-		r, ok, err := values(indexedRangeOf(t, c.where), nil, &bind.Env{}, func() *account.Statement {
+		r, ok, err := values(uniqueRangeOf(t, c.where), nil, &bind.Env{}, func() *account.Statement {
 			return account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
 		}, &rangeBuffer{})
 		var got [][]types.Value
@@ -180,13 +212,48 @@ func TestTheValuesOfARangeFollowTheirConditions(t *testing.T) {
 	}
 }
 
+// evalBitmapExpr preserves NULL elements in IN lists (for 3-valued NOT), sets
+// NullOperand for NULL has_any/has_all arguments, and falls back to
+// access.BitmapAllRows when evaluating a fixed expression fails at runtime.
+func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
+	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	r := &run{acct: acct}
+	env := &bind.Env{Work: acct}
+
+	inExpr, err := r.evalBitmapExpr(bitmapPlanOf(t, "s IN ('x', NULL)").Where, nil, env, func() *account.Statement { return acct })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inExpr.Kind != access.BitmapIn || len(inExpr.Values) != 2 || !inExpr.Values[1].IsNull() {
+		t.Fatalf("IN ('x', NULL) = %+v, want BitmapIn preserving NULL element", inExpr)
+	}
+
+	nullAny, err := r.evalBitmapExpr(bitmapPlanOf(t, "has_any(e, NULL)").Where, nil, env, func() *account.Statement { return acct })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nullAny.Kind != access.BitmapHasAny || !nullAny.NullOperand {
+		t.Fatalf("has_any(e, NULL) = %+v, want BitmapHasAny with NullOperand=true", nullAny)
+	}
+
+	// Runtime error (1 / 0) in a leaf falls back to BitmapAllRows so per-row
+	// WHERE preserves short-circuit error semantics.
+	divZero, err := r.evalBitmapExpr(bitmapPlanOf(t, "n = 1 / 0").Where, nil, env, func() *account.Statement { return acct })
+	if err != nil {
+		t.Fatalf("evalBitmapExpr(n = 1 / 0) failed instead of falling back: %v", err)
+	}
+	if divZero.Kind != access.BitmapAllRows {
+		t.Fatalf("evalBitmapExpr(n = 1 / 0).Kind = %v, want BitmapAllRows", divZero.Kind)
+	}
+}
+
 // The elements of has_any count in the working memory of the statement, as
 // the values of IN do: the scan of the elements that fill the working
 // memory runs, and one more byte fails with SIZE_LIMIT_EXCEEDED.
 func TestTheElementsOfHasAnyCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 	list := []types.Value{types.StringValue("x"), types.StringValue("y")}
 	size := access.ValuesSize(list)
-	r := indexedRangeOf(t, "has_any(e, ARRAY['x', 'y'])")
+	bp := bitmapPlanOf(t, "has_any(e, ARRAY['x', 'y'])")
 	for _, c := range []struct {
 		held int
 		ok   bool
@@ -199,11 +266,12 @@ func TestTheElementsOfHasAnyCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 			t.Fatal(err)
 		}
 		scope := acct.Scope()
-		_, ok, err := values(r, nil, &bind.Env{Work: acct}, func() *account.Statement { return scope }, &rangeBuffer{})
+		r := &run{acct: acct}
+		_, err := r.evalBitmapExpr(bp.Where, nil, &bind.Env{Work: acct}, func() *account.Statement { return scope })
 		var e *dberr.Error
 		switch {
-		case c.ok && (err != nil || !ok || scope.Memory() != int64(size)):
-			t.Errorf("the elements of has_any with %d bytes held = %v, %v, and the scan holds %d bytes; want the range, and %d bytes", c.held, ok, err, scope.Memory(), size)
+		case c.ok && (err != nil || scope.Memory() != int64(size)):
+			t.Errorf("the elements of has_any with %d bytes held = %v, and the scan holds %d bytes; want nil, and %d bytes", c.held, err, scope.Memory(), size)
 		case !c.ok && (!errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded):
 			t.Errorf("the elements of has_any with %d bytes held = %v, want SIZE_LIMIT_EXCEEDED", c.held, err)
 		}

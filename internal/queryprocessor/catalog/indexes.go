@@ -10,35 +10,22 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// Index is a secondary index of a table. It has an entry for each row of
-// the table: the values of its columns in the row, and the primary key of
-// the row, in the order of the key of the index. An index whose columns
-// have an Array is multi-valued: it has an entry for each element of the
-// Array of a row instead.
+// Index is a single-column secondary bitmap index of a table. An index on an
+// Array(T) column is multi-valued: it indexes each distinct element of the
+// array.
 type Index struct {
-	ID   IndexID
-	Name string
-	// Columns are the columns of the key, in the order of the key.
-	Columns []IndexColumn
+	ID IndexID
+	// Column is the ID of the indexed column.
+	Column ColumnID
 	// KeyVersion is the version of the encoding of the keys of the entries.
 	KeyVersion KeyVersion
 }
 
-// IndexColumn is a column of the key of an index.
-type IndexColumn struct {
-	ID ColumnID
-	// Descending is true when the key holds the values of the column in
-	// descending order.
-	Descending bool
-}
-
-// MultiValued reports whether ix has an entry for each element of an Array
-// of a row: whether one of its columns in t is an Array.
+// MultiValued reports whether ix is a multi-valued index on an Array(T) column
+// of t.
 func (ix Index) MultiValued(t *Table) bool {
-	return slices.ContainsFunc(ix.Columns, func(c IndexColumn) bool {
-		pos, found := t.ColumnIndex(c.ID)
-		return found && t.Columns[pos].Type.Kind() == types.Array
-	})
+	pos, found := t.ColumnIndex(ix.Column)
+	return found && t.Columns[pos].Type.Kind() == types.Array
 }
 
 // Unique is a unique constraint of a table. Like an index, it has an entry
@@ -75,16 +62,16 @@ type Expression struct {
 // entries that a new index or a new unique constraint gets.
 const NewEntryKeyVersion = KeyVersion1
 
-// AddIndex adds an index with the name name and the columns columns to t.
-// The index gets the ID after t.MaxIndexID, and the key version of a new
-// index. AddIndex fails when t has given the highest IndexID.
-// EncodeDescriptor checks the name and the columns.
-func (t *Table) AddIndex(name string, columns []IndexColumn) (IndexID, error) {
+// AddIndex adds a single-column secondary index on column col to t. The index
+// gets the ID after t.MaxIndexID, and the key version of a new index. AddIndex
+// fails when t has given the highest IndexID. EncodeDescriptor checks the
+// column.
+func (t *Table) AddIndex(col ColumnID) (IndexID, error) {
 	if t.MaxIndexID == math.MaxUint32 {
-		return 0, fmt.Errorf("add the index %q to the table %d: the table has given every index ID up to %d", name, t.ID, t.MaxIndexID)
+		return 0, fmt.Errorf("add the index on column %d to the table %d: the table has given every index ID up to %d", col, t.ID, t.MaxIndexID)
 	}
 	t.MaxIndexID++
-	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Name: name, Columns: slices.Clone(columns), KeyVersion: NewEntryKeyVersion})
+	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Column: col, KeyVersion: NewEntryKeyVersion})
 	return t.MaxIndexID, nil
 }
 
@@ -123,11 +110,11 @@ func (t *Table) nextConstraintID(name string) (ConstraintID, error) {
 	return t.MaxConstraintID, nil
 }
 
-// IndexByName returns the index of t with the name name. found is false
-// when t has no such index.
-func (t *Table) IndexByName(name string) (ix Index, found bool) {
+// IndexOf returns the secondary index of t on column id. found is false when
+// t has no such index.
+func (t *Table) IndexOf(id ColumnID) (ix Index, found bool) {
 	for _, ix := range t.Indexes {
-		if ix.Name == name {
+		if ix.Column == id {
 			return ix, true
 		}
 	}
@@ -136,8 +123,7 @@ func (t *Table) IndexByName(name string) (ix Index, found bool) {
 
 // HasConstraint reports whether t has a constraint with the name name: its
 // primary key, a unique constraint, or a CHECK constraint. The constraints
-// of a table share one set of names, and the indexes and the columns each
-// have their own.
+// of a table share one set of names, and the columns have their own.
 func (t *Table) HasConstraint(name string) bool {
 	return t.PrimaryKey.Name == name ||
 		slices.ContainsFunc(t.Uniques, func(u Unique) bool { return u.Name == name }) ||
@@ -221,40 +207,30 @@ func inKeyOf(t *Table, id ColumnID) bool {
 	return slices.Contains(t.PrimaryKey.Columns, id) || id == t.TenantColumn
 }
 
-// validateIndexes checks the indexes of t: each ID is from 1 to
-// t.MaxIndexID and unique, each name is set and unique among the indexes,
-// the key version is known, and the key has at least one column, each a
-// column of t at most once, of a type that an index takes, with at most
-// one Array.
+// validateIndexes checks the single-column secondary indexes of t: each ID is
+// from 1 to t.MaxIndexID and unique, the key version is known, each column
+// exists in t at most once among Indexes, has an indexable type, is not the
+// sole column of a single-column primary key, and is not a REF column that
+// owns an automatic RefKey.
 func (t *Table) validateIndexes() error {
 	for i, ix := range t.Indexes {
-		what := fmt.Sprintf("the index %q of the table %d", ix.Name, t.ID)
+		what := fmt.Sprintf("the index %d of the table %d", ix.ID, t.ID)
 		switch {
 		case ix.ID == 0 || ix.ID > t.MaxIndexID:
 			return fmt.Errorf("%s has the ID %d, which is not from 1 to the highest index ID %d", what, ix.ID, t.MaxIndexID)
-		case ix.Name == "":
-			return fmt.Errorf("the index %d of the table %d has no name", ix.ID, t.ID)
 		case ix.KeyVersion != KeyVersion1:
 			return fmt.Errorf("%s has the key version %d, which this build does not know", what, ix.KeyVersion)
-		case len(ix.Columns) == 0:
-			return fmt.Errorf("%s has no column", what)
 		}
 		for _, other := range t.Indexes[:i] {
 			if other.ID == ix.ID {
 				return fmt.Errorf("the table %d has two indexes with the ID %d", t.ID, ix.ID)
 			}
-			if other.Name == ix.Name {
-				return fmt.Errorf("the table %d has two indexes with the name %q", t.ID, ix.Name)
+			if other.Column == ix.Column {
+				return fmt.Errorf("the table %d has two indexes on the column %d", t.ID, ix.Column)
 			}
 		}
-		ids := make([]ColumnID, len(ix.Columns))
-		for j, c := range ix.Columns {
-			ids[j] = c.ID
-		}
-		arrays := 0
-		err := t.checkKeyColumns(what, ids, func(c Column) bool {
+		err := t.checkKeyColumns(what, []ColumnID{ix.Column}, func(c Column) bool {
 			if c.Type.Kind() == types.Array {
-				arrays++
 				return c.Type.Elem().Kind().Ordered()
 			}
 			return c.Type.Keyable()
@@ -262,8 +238,11 @@ func (t *Table) validateIndexes() error {
 		if err != nil {
 			return err
 		}
-		if arrays > 1 {
-			return fmt.Errorf("%s has %d Array columns, and an index has at most one", what, arrays)
+		if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == ix.Column {
+			return fmt.Errorf("%s indexes the sole column %d of the single-column primary key", what, ix.Column)
+		}
+		if _, hasRefKey := t.RefKeyOf(ix.Column); hasRefKey {
+			return fmt.Errorf("%s indexes the REF column %d that already owns an automatic key", what, ix.Column)
 		}
 	}
 	return nil

@@ -25,10 +25,8 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 				step(createTenantMarkerTable),
 				step(createData("t0", false)),
 				step(createData("tn0", false)),
-				step(createRuleTables[0]), // np
-				step(createRuleTables[1]), // np_by_c
-				step(createRuleTables[3]), // ap
-				step(createRuleTables[4]), // ap_by_d
+				step(createRuleTables[0]), // np (with inline INDEX (c))
+				step(createRuleTables[2]), // ap (with inline INDEX (d))
 			},
 			key: ddlMarkerKey(1),
 		},

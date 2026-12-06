@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -27,9 +29,12 @@ func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
 // state is a state in memory: the keys of the catalog and of the tables.
 // It is the access.Txn through which a test writes rows.
-type state struct{ keys map[string][]byte }
+type state struct {
+	keys   map[string][]byte
+	rowIDs map[string]uint64
+}
 
-func newState() *state { return &state{keys: map[string][]byte{}} }
+func newState() *state { return &state{keys: map[string][]byte{}, rowIDs: map[string]uint64{}} }
 
 func (s *state) Get(_ txn.Source, key []byte) ([]byte, bool, error) { return s.get(key) }
 
@@ -71,6 +76,73 @@ func (s *state) Lookup(key []byte) ([]byte, bool, error)       { return s.get(ke
 func (s *state) Require(txn.Precondition)                      {}
 func (s *state) Truncated(catalog.ObjectID, tenant.ID)         {}
 func (s *state) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
+
+func (s *state) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+	var in []string
+	for k := range s.keys {
+		if k >= string(lower) && (upper == nil || k < string(upper)) {
+			in = append(in, k)
+		}
+	}
+	slices.Sort(in)
+	for i := len(in) - 1; i >= 0; i-- {
+		if err := fn([]byte(in[i]), s.keys[in[i]]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *state) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return s.scan(lower, upper, fn)
+}
+
+func (s *state) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return s.ScanReverse(nil, lower, upper, fn)
+}
+
+func (s *state) RecordReadRange(txn.Source, []byte, []byte) error { return nil }
+func (s *state) RecordReadKey(txn.Source, []byte) error           { return nil }
+
+func (s *state) SetBitmapBit(chunkKey []byte, offset uint16) error {
+	var ch bitmap.Chunk
+	if raw, ok := s.keys[string(chunkKey)]; ok {
+		var err error
+		if ch, err = bitmap.DecodeChunk(raw); err != nil {
+			return err
+		}
+	}
+	ch.Set(offset)
+	s.keys[string(chunkKey)] = ch.Encode()
+	return nil
+}
+
+func (s *state) ClearBitmapBit(chunkKey []byte, offset uint16) error {
+	raw, ok := s.keys[string(chunkKey)]
+	if !ok {
+		return nil
+	}
+	ch, err := bitmap.DecodeChunk(raw)
+	if err != nil {
+		return err
+	}
+	ch.Clear(offset)
+	if ch.IsEmpty() {
+		delete(s.keys, string(chunkKey))
+	} else {
+		s.keys[string(chunkKey)] = ch.Encode()
+	}
+	return nil
+}
+
+func (s *state) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
+	k, err := keyspace.RowIdCounterKey(uint64(tableID), ten)
+	if err != nil {
+		return 0, err
+	}
+	s.rowIDs[string(k)]++
+	return s.rowIDs[string(k)], nil
+}
 
 // object writes the descriptor of d, and its name name in the namespace ns.
 func (s *state) object(t *testing.T, ns catalog.ObjectID, name string, d catalog.Descriptor) {
@@ -253,10 +325,10 @@ func testCatalog(t *testing.T) (*state, []*catalog.Table) {
 	if err := invoices.SetPrimaryKey("invoices_pk", []catalog.ColumnID{1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := invoices.AddIndex("by_total", []catalog.IndexColumn{{ID: 2, Descending: true}, {ID: 1}}); err != nil {
+	if _, err := invoices.AddIndex(2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := invoices.AddIndex("by_tags", []catalog.IndexColumn{{ID: 3}}); err != nil {
+	if _, err := invoices.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := invoices.AddUnique("_total_key", []catalog.ColumnID{2, 1}); err != nil {
@@ -313,8 +385,8 @@ func TestTheViewsOfTheDefinitionsListTheCatalog(t *testing.T) {
 			"'public' | 'empty' | 'id' | 1 | 'INT64' | NULL | NULL | FALSE",
 		}},
 		{systemviews.Indexes, []string{
-			"'billing' | 'invoices' | 'by_total' | ['total DESC', 'id'] | FALSE | 1",
-			"'billing' | 'invoices' | 'by_tags' | ['tags'] | TRUE | 1",
+			"'billing' | 'invoices' | 'tags' | TRUE | 1",
+			"'billing' | 'invoices' | 'total' | FALSE | 1",
 		}},
 		{systemviews.Constraints, []string{
 			"'billing' | 'invoices' | 'invoices_pk' | 'PRIMARY_KEY' | 'id' | 1",

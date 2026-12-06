@@ -260,9 +260,9 @@ func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
 		Columns:      cols,
 		PrimaryKey:   catalog.PrimaryKey{Name: "items_pkey", Columns: []catalog.ColumnID{idCol}},
 		Indexes: []catalog.Index{
-			{ID: 1, Name: "status", Columns: []catalog.IndexColumn{{ID: statusCol}}},
-			{ID: 2, Name: "score", Columns: []catalog.IndexColumn{{ID: scoreCol}}},
-			{ID: 3, Name: "tags", Columns: []catalog.IndexColumn{{ID: tagsCol}}},
+			{ID: 1, Column: statusCol, KeyVersion: catalog.KeyVersion1},
+			{ID: 2, Column: scoreCol, KeyVersion: catalog.KeyVersion1},
+			{ID: 3, Column: tagsCol, KeyVersion: catalog.KeyVersion1},
 		},
 		RefKeys: []catalog.RefKey{
 			{ID: 4, Column: parentCol},
@@ -670,6 +670,8 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 			}
 		}
 		switch e.Kind {
+		case BitmapAllRows:
+			return trTrue
 		case BitmapNot:
 			return notT(evalOracle(e.Children[0], r))
 		case BitmapAnd:
@@ -873,7 +875,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				}()},
 			},
 			PrimaryKey:  catalog.PrimaryKey{Name: "p", Columns: []catalog.ColumnID{1}},
-			Indexes:     []catalog.Index{{ID: 1, Name: "tags", Columns: []catalog.IndexColumn{{ID: 2}}}},
+			Indexes:     []catalog.Index{{ID: 1, Column: 2, KeyVersion: catalog.KeyVersion1}},
 			MaxColumnID: 2,
 			MaxIndexID:  1,
 			KeyVersion:  1,

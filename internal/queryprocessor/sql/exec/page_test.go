@@ -13,6 +13,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -29,10 +31,11 @@ import (
 )
 
 type pageTestTxn struct {
-	keys   map[string][]byte
-	cat    catalog.Reader
-	tenant tenant.ID
-	now    time.Time
+	keys    map[string][]byte
+	cat     catalog.Reader
+	tenant  tenant.ID
+	now     time.Time
+	nextNum uint64
 }
 
 func newPageTestTxn(cat catalog.Reader) *pageTestTxn {
@@ -114,7 +117,41 @@ func (m *pageTestTxn) RecordReadKey(_ txn.Source, _ []byte) error      { return 
 func (m *pageTestTxn) CatalogBytes() (int64, error)                    { return 0, nil }
 func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)          { return 100, nil }
 func (m *pageTestTxn) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
-	return 1, nil
+	m.nextNum++
+	return m.nextNum, nil
+}
+func (m *pageTestTxn) TakeRowID(catalog.ObjectID, keyspace.Tenant) (uint64, error) {
+	m.nextNum++
+	return m.nextNum, nil
+}
+func (m *pageTestTxn) SetBitmapBit(chunkKey []byte, offset uint16) error {
+	var ch bitmap.Chunk
+	if raw, ok := m.keys[string(chunkKey)]; ok {
+		var err error
+		if ch, err = bitmap.DecodeChunk(raw); err != nil {
+			return err
+		}
+	}
+	ch.Set(offset)
+	m.keys[string(chunkKey)] = ch.Encode()
+	return nil
+}
+func (m *pageTestTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
+	raw, ok := m.keys[string(chunkKey)]
+	if !ok {
+		return nil
+	}
+	ch, err := bitmap.DecodeChunk(raw)
+	if err != nil {
+		return err
+	}
+	ch.Clear(offset)
+	if ch.IsEmpty() {
+		delete(m.keys, string(chunkKey))
+	} else {
+		m.keys[string(chunkKey)] = ch.Encode()
+	}
+	return nil
 }
 func (m *pageTestTxn) RaiseCounter(commitrequest.Mark, uint64, uint64) error { return nil }
 func (m *pageTestTxn) Inserted(*catalog.Table, []types.Value)                {}
@@ -661,4 +698,205 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded || !strings.Contains(e.Error(), "working memory") {
 		t.Fatalf("StreamPage prev 70 MiB err = %v, want SIZE_LIMIT_EXCEEDED(statement_memory)", err)
 	}
+}
+
+// TestKeyOrderPaginationAdvancesPastStaleIndexEntries verifies that key-order
+// pagination over both bitmap indexes and unique constraints advances its
+// cursor using the scanned index key position rather than the base row's
+// column value, so a stale index entry pointing to a row whose column moved
+// behind the cursor cannot cause an infinite pagination loop.
+func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
+	makeIndexedTable := func(t *testing.T) *catalog.Table {
+		t.Helper()
+		tbl := catalog.NewTable(11)
+		for _, c := range []catalog.Column{
+			{Name: "id", Type: types.Of(types.Int64)},
+			{Name: "c", Type: types.Of(types.Int64)},
+			{Name: "u", Type: types.Of(types.Int64)},
+		} {
+			if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tbl.AddIndex(2); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tbl.AddUnique("t_u_key", []catalog.ColumnID{3}); err != nil {
+			t.Fatal(err)
+		}
+		return tbl
+	}
+
+	// Build a table where row id=1 initially had c=oldC, u=oldU and was updated
+	// to c=newC, u=newU while keeping the old bitmap chunk and unique entry.
+	setupStale := func(t *testing.T, oldC, newC, oldU, newU int64) (*catalog.Table, *pageTestTxn) {
+		t.Helper()
+		tbl := makeIndexedTable(t)
+		atbl := access.Table{Def: tbl, Name: "public.t"}.Prepare()
+		tx := newPageTestTxn(oneTable{t: tbl})
+		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		insert := func(id, c, u int64) access.Row {
+			row, err := access.Encode(atbl, []types.Value{types.Int64Value(id), types.Int64Value(c), types.Int64Value(u)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := access.Apply(tx, acct, &atbl, "VALUES", access.Change{New: &row}); err != nil {
+				t.Fatal(err)
+			}
+			return row
+		}
+		insert(0, 0, 0)
+		oldRow := insert(1, oldC, oldU)
+		insert(2, 30, 30)
+
+		// Snapshot keys written for row 1 before updating it.
+		snapshot := make(map[string][]byte, len(tx.keys))
+		for k, v := range tx.keys {
+			snapshot[k] = bytes.Clone(v)
+		}
+
+		// Re-fetch oldRow with its assigned rowID for update.
+		var cur access.Row
+		var src txn.Source
+		if err := access.Scan(tx, acct, atbl, access.Range{}, src, func(r access.Row, _ int) (bool, error) {
+			if r.Values[0].AsInt64() == 1 {
+				cur = r
+				return false, nil
+			}
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = oldRow
+		newRow, err := access.Encode(atbl, []types.Value{types.Int64Value(1), types.Int64Value(newC), types.Int64Value(newU)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := access.Apply(tx, acct, &atbl, "UPDATE", access.Change{Old: &cur, New: &newRow}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Restore any index/unique keys removed by the update to simulate a stale entry.
+		for k, v := range snapshot {
+			if _, exists := tx.keys[k]; !exists {
+				tx.keys[k] = v
+			}
+		}
+		return tbl, tx
+	}
+
+	t.Run("bitmap_forward", func(t *testing.T) {
+		tbl, tx := setupStale(t, 20, 5, 20, 5)
+		p, fp := compilePaginated(t, tbl, "SELECT id, c FROM t ORDER BY c ASC", nil)
+		seen := map[string]bool{}
+		tok := ""
+		pages := 0
+		for {
+			pages++
+			if pages > 10 {
+				t.Fatalf("bitmap forward pagination did not terminate after %d pages (last token %q)", pages, tok)
+			}
+			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp})
+			if err != nil {
+				t.Fatalf("page %d: %v", pages, err)
+			}
+			if res.NextPageToken == "" {
+				break
+			}
+			if seen[res.NextPageToken] {
+				t.Fatalf("page %d repeated next_page_token %q", pages, res.NextPageToken)
+			}
+			seen[res.NextPageToken] = true
+			tok = res.NextPageToken
+		}
+	})
+
+	t.Run("bitmap_reverse", func(t *testing.T) {
+		tbl, tx := setupStale(t, 5, 20, 5, 20)
+		p, fp := compilePaginated(t, tbl, "SELECT id, c FROM t ORDER BY c ASC", nil)
+		// Start just past c=30, id=2 and paginate backwards with prev_page_token.
+		tok := encodePageToken(true, false, fp, []types.Value{types.Int64Value(31), types.Int64Value(0)})
+		seen := map[string]bool{tok: true}
+		pages := 0
+		for {
+			pages++
+			if pages > 10 {
+				t.Fatalf("bitmap reverse pagination did not terminate after %d pages (last token %q)", pages, tok)
+			}
+			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp})
+			if err != nil {
+				t.Fatalf("page %d: %v", pages, err)
+			}
+			if res.PrevPageToken == "" {
+				break
+			}
+			if seen[res.PrevPageToken] {
+				t.Fatalf("page %d repeated prev_page_token %q", pages, res.PrevPageToken)
+			}
+			seen[res.PrevPageToken] = true
+			tok = res.PrevPageToken
+		}
+	})
+
+	t.Run("unique_forward", func(t *testing.T) {
+		tbl, tx := setupStale(t, 20, 5, 20, 5)
+		p, fp := compilePaginated(t, tbl, "SELECT id, u FROM t WHERE u >= 0 ORDER BY u ASC", nil)
+		if p.(*plan.Select).Page.KeyOrder != plan.ForwardKeyOrder || p.(*plan.Select).Page.Scan.Range.Key.Kind != access.UniqueKey {
+			t.Fatalf("expected forward UniqueKey key-order page plan, got %+v", p.(*plan.Select).Page)
+		}
+		seen := map[string]bool{}
+		tok := ""
+		pages := 0
+		for {
+			pages++
+			if pages > 10 {
+				t.Fatalf("unique forward pagination did not terminate after %d pages (last token %q)", pages, tok)
+			}
+			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp})
+			if err != nil {
+				t.Fatalf("page %d: %v", pages, err)
+			}
+			if res.NextPageToken == "" {
+				break
+			}
+			if seen[res.NextPageToken] {
+				t.Fatalf("page %d repeated next_page_token %q", pages, res.NextPageToken)
+			}
+			seen[res.NextPageToken] = true
+			tok = res.NextPageToken
+		}
+	})
+
+	t.Run("bitmap_cutoff", func(t *testing.T) {
+		tbl, tx := setupStale(t, 20, 5, 20, 5)
+		p, fp := compilePaginated(t, tbl, "SELECT id, c FROM t WHERE id != 1 ORDER BY c ASC", nil)
+		seen := map[string]bool{}
+		tok := ""
+		pages := 0
+		for {
+			pages++
+			if pages > 10 {
+				t.Fatalf("bitmap cutoff pagination did not terminate after %d pages (last token %q)", pages, tok)
+			}
+			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: 1})
+			if err != nil {
+				t.Fatalf("page %d: %v", pages, err)
+			}
+			if res.NextPageToken == "" {
+				break
+			}
+			if seen[res.NextPageToken] {
+				t.Fatalf("page %d repeated next_page_token %q", pages, res.NextPageToken)
+			}
+			seen[res.NextPageToken] = true
+			tok = res.NextPageToken
+		}
+	})
 }

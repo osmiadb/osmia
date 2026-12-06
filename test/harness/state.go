@@ -3,14 +3,15 @@ package harness
 import (
 	"bytes"
 	"fmt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -85,18 +86,24 @@ func ruleViolations(m Model) []Violation {
 			vs = append(vs, stateViolation("the rules of the table %d do not parse: %v", id, err))
 			continue
 		}
-		state := tableState{t: t, tables: tables, m: m, entries: map[string]string{}, uniques: make([]map[string]string, len(rules.uniques))}
+		state := tableState{
+			t:          t,
+			tables:     tables,
+			m:          m,
+			entries:    map[string]string{},
+			rowIDMaps:  map[string][]byte{},
+			fwdChunks:  map[string][]uint16{},
+			revEntries: map[string][]byte{},
+			uniques:    make([]map[string]string, len(rules.uniques)),
+		}
 		for k := range state.uniques {
 			state.uniques[k] = map[string]string{}
 		}
 		for _, key := range within(keyspace.TableRowGroupSpan(uint64(id))) {
 			vs = append(vs, state.row(rules, key)...)
 		}
-		var stored []string
-		for _, span := range []keyspace.Span{keyspace.IndexEntryGroupSpan(uint64(id)), keyspace.UniqueEntryGroupSpan(uint64(id))} {
-			stored = append(stored, within(span)...)
-		}
-		for _, key := range stored {
+		// Verify unique entries.
+		for _, key := range within(keyspace.UniqueEntryGroupSpan(uint64(id))) {
 			if _, ok := state.entries[key]; !ok {
 				vs = append(vs, stateViolation("the table %d has the entry %x, which no row of the table gives", id, key))
 			}
@@ -104,6 +111,59 @@ func ruleViolations(m Model) []Violation {
 		for _, key := range slices.Sorted(maps.Keys(state.entries)) {
 			if _, ok := m.Tables[key]; !ok {
 				vs = append(vs, stateViolation("the table %d has no entry %x of the row %x", id, key, state.entries[key]))
+			}
+		}
+		// Verify row_id_map entries.
+		for _, key := range within(keyspace.RowIdMapGroupSpan(uint64(id))) {
+			if wantPK, ok := state.rowIDMaps[key]; !ok {
+				vs = append(vs, stateViolation("the table %d has the row_id_map entry %x, which no row of the table gives", id, key))
+			} else if !bytes.Equal([]byte(m.Tables[key]), wantPK) {
+				vs = append(vs, stateViolation("the table %d row_id_map entry %x holds %x, want %x", id, key, m.Tables[key], wantPK))
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(state.rowIDMaps)) {
+			if _, ok := m.Tables[key]; !ok {
+				vs = append(vs, stateViolation("the table %d has no row_id_map entry %x of the row", id, key))
+			}
+		}
+		// Verify bitmap forward (0x00) and reverse (0x01) index entries.
+		for _, key := range within(keyspace.IndexEntryGroupSpan(uint64(id))) {
+			_, isFwd := state.fwdChunks[key]
+			_, isRev := state.revEntries[key]
+			if !isFwd && !isRev {
+				vs = append(vs, stateViolation("the table %d has the entry %x, which no row of the table gives", id, key))
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(state.fwdChunks)) {
+			val, ok := m.Tables[key]
+			if !ok {
+				vs = append(vs, stateViolation("the table %d has no entry %x of the row", id, key))
+				continue
+			}
+			ch, err := bitmap.DecodeChunk([]byte(val))
+			if err != nil {
+				vs = append(vs, stateViolation("the table %d forward bitmap entry %x does not decode: %v", id, key, err))
+				continue
+			}
+			wantOffs := state.fwdChunks[key]
+			slices.Sort(wantOffs)
+			var gotOffs []uint16
+			ch.ForEach(func(o uint16) bool {
+				gotOffs = append(gotOffs, o)
+				return true
+			})
+			if !slices.Equal(gotOffs, wantOffs) {
+				vs = append(vs, stateViolation("the table %d forward bitmap entry %x has offsets %v, want %v", id, key, gotOffs, wantOffs))
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(state.revEntries)) {
+			val, ok := m.Tables[key]
+			if !ok {
+				vs = append(vs, stateViolation("the table %d has no entry %x of the row", id, key))
+				continue
+			}
+			if !bytes.Equal([]byte(val), state.revEntries[key]) {
+				vs = append(vs, stateViolation("the table %d reverse bitmap entry %x holds %x, want %x", id, key, val, state.revEntries[key]))
 			}
 		}
 	}
@@ -115,18 +175,21 @@ func ruleViolations(m Model) []Violation {
 // key of the row of each, and the key of the row of each text of the values
 // of each unique constraint of a tenant.
 type tableState struct {
-	t       *catalog.Table
-	tables  map[catalog.ObjectID]*catalog.Table
-	m       Model
-	entries map[string]string
-	uniques []map[string]string
+	t          *catalog.Table
+	tables     map[catalog.ObjectID]*catalog.Table
+	m          Model
+	entries    map[string]string
+	rowIDMaps  map[string][]byte
+	fwdChunks  map[string][]uint16
+	revEntries map[string][]byte
+	uniques    []map[string]string
 }
 
 // row checks the rules of the row of t at key, with the rules r, and notes
 // its entries. It returns the violations of the row.
 func (s *tableState) row(r *tableRules, key string) []Violation {
 	t := s.t
-	typed, err := access.Table{Def: nullable(t)}.DecodeRow([]byte(key), []byte(s.m.Tables[key]))
+	typed, rowID, err := access.Table{Def: nullable(t)}.DecodeRowWithID([]byte(key), []byte(s.m.Tables[key]))
 	if err != nil {
 		return nil
 	}
@@ -172,9 +235,23 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 		}
 	}
 	vs = append(vs, s.links(key, row, typed, ten)...)
-	if ks, err := (access.Table{Def: t}).EntryKeys(typed); err == nil {
+	if ks, err := (access.Table{Def: t}).UniqueKeys(typed); err == nil {
 		for _, k := range ks {
 			s.entries[string(k)] = key
+		}
+	}
+	if access.HasBitmapIndexes(t) {
+		if rowID == 0 {
+			vs = append(vs, stateViolation("the row %x of the table %d has no internal row ID", key, t.ID))
+		} else if be, err := (access.Table{Def: t}).BitmapRowEntries(typed, rowID); err == nil {
+			s.rowIDMaps[string(be.RowIDMapKey)] = be.PKBytes
+			off := keyspace.BitmapChunkOffset(rowID)
+			for _, fk := range be.ForwardKeys {
+				s.fwdChunks[string(fk)] = append(s.fwdChunks[string(fk)], off)
+			}
+			for _, rv := range be.Reverse {
+				s.revEntries[string(rv.Key)] = rv.Value
+			}
 		}
 	}
 	return vs
@@ -277,7 +354,9 @@ func decodeState(m Model) (decodedState, []Violation) {
 				names[target.ID] = name
 				continue
 			}
-		case bytes.HasPrefix(k, keys.IdCounter.Tag()), isEntryKey(k), bytes.HasPrefix(k, keys.AutoIncrement.Tag()):
+		case bytes.HasPrefix(k, keys.IdCounter.Tag()), isEntryKey(k),
+			bytes.HasPrefix(k, keys.RowIdMap.Tag()), bytes.HasPrefix(k, keys.RowIdCounter.Tag()),
+			bytes.HasPrefix(k, keys.AutoIncrement.Tag()):
 			// The entries follow from the rows, which CheckState compares
 			// with them. A counter of an AUTO_INCREMENT column is at least
 			// the highest number that it gave, and can be higher.
@@ -354,7 +433,7 @@ func checkRow(t *catalog.Table, key, value []byte) (storedRow, string) {
 // decodeRow decodes the row of t with the key and the value. The row keeps a
 // NULL in a column that does not allow NULL, which CheckState reports.
 func decodeRow(t *catalog.Table, key, value []byte) (storedRow, error) {
-	typed, err := access.Table{Def: nullable(t)}.DecodeRow(key, value)
+	typed, rowID, err := access.Table{Def: nullable(t)}.DecodeRowWithID(key, value)
 	if err != nil {
 		return storedRow{}, err
 	}
@@ -368,7 +447,7 @@ func decodeRow(t *catalog.Table, key, value []byte) (storedRow, error) {
 	if err != nil {
 		return storedRow{}, err
 	}
-	return storedRow{key: text, values: row}, nil
+	return storedRow{key: text, values: row, rowID: rowID}, nil
 }
 
 // keyText returns the text of the key of the row of t whose key is key, as

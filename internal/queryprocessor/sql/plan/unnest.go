@@ -5,7 +5,7 @@ import (
 )
 
 func init() {
-	registerSource(func(src *bind.Unnest, _ bind.FromItem, _ Place, _ []*bind.Expr) Node {
+	registerSource(func(src *bind.Unnest, _ bind.FromItem, _ Place, _ fromContext) Node {
 		return &Unnest{Array: src.Array}
 	})
 }

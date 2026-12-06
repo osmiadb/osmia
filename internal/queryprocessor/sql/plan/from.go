@@ -47,20 +47,39 @@ func (n *Join) Width() int {
 	return w
 }
 
+// fromContext passes the query's WHERE clause and (for the first FROM item of
+// a non-grouped, non-DISTINCT, non-UNION query) ORDER BY and pagination hints
+// to a source planner.
+type fromContext struct {
+	where     *bind.Expr
+	order     []bind.SortKey
+	paginated bool
+}
+
 // from returns the node of the rows of FROM of q for which its WHERE
 // holds: the rows of the query level. A query with no FROM has one row with
 // no column.
-//
-// The conditions that narrow the range of an item are the terms of WHERE.
 func from(q *bind.Query) Node {
+	return fromOpts(q, false)
+}
+
+func fromOpts(q *bind.Query, paginated bool) Node {
 	if len(q.From) == 0 {
 		return filtered(&OneRow{}, q)
 	}
 	where := terms(q.Where)
+	var scanOrder []bind.SortKey
+	if !q.OrderByResult && !q.Grouped() && !q.Distinct && len(q.Parts) == 0 {
+		scanOrder = q.Order
+	}
 	items := make([]JoinItem, len(q.From))
 	offset := 0
 	for i, item := range q.From {
-		items[i] = JoinItem{Input: source(item, Place{Item: i, Offset: offset}, where)}
+		ctx := fromContext{where: q.Where, paginated: paginated}
+		if i == 0 {
+			ctx.order = scanOrder
+		}
+		items[i] = JoinItem{Input: source(item, Place{Item: i, Offset: offset}, ctx)}
 		offset += len(item.Columns)
 	}
 	if len(items) == 1 {
@@ -125,32 +144,30 @@ type Place struct {
 
 // sources holds the function that returns the node of the items of FROM
 // with a source of each type.
-var sources = map[reflect.Type]func(item bind.FromItem, at Place, conds []*bind.Expr) Node{}
+var sources = map[reflect.Type]func(item bind.FromItem, at Place, ctx fromContext) Node{}
 
 // registerSource makes f the function that returns the node of the rows of
 // the items of FROM whose source has the type S. The file of each kind of
 // source registers its function at init. f takes the source src of the
-// item item, the place at of the item, and the conditions conds that can
-// narrow the range of its rows. An expression of its node that reads the
-// row of the items before the item is evaluated each time the node starts.
+// item item, the place at of the item, and the query context ctx.
 // registerSource panics when the type has a function: such a mistake stops
 // each program and each test of the package at its start.
-func registerSource[S bind.Source](f func(src S, item bind.FromItem, at Place, conds []*bind.Expr) Node) {
+func registerSource[S bind.Source](f func(src S, item bind.FromItem, at Place, ctx fromContext) Node) {
 	t := reflect.TypeFor[S]()
 	if _, dup := sources[t]; dup {
 		panic("plan: two functions give the node of the source " + t.String())
 	}
-	sources[t] = func(item bind.FromItem, at Place, conds []*bind.Expr) Node {
-		return f(item.Source.(S), item, at, conds)
+	sources[t] = func(item bind.FromItem, at Place, ctx fromContext) Node {
+		return f(item.Source.(S), item, at, ctx)
 	}
 }
 
 // source returns the node of the rows of item, the item of a FROM at the
-// place at. conds are the conditions that can narrow the range of its rows.
-func source(item bind.FromItem, at Place, conds []*bind.Expr) Node {
+// place at.
+func source(item bind.FromItem, at Place, ctx fromContext) Node {
 	f, ok := sources[reflect.TypeOf(item.Source)]
 	if !ok {
 		panic(fmt.Sprintf("plan: no function gives the node of the source %T", item.Source))
 	}
-	return f(item, at, conds)
+	return f(item, at, ctx)
 }

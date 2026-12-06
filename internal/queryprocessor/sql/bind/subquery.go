@@ -260,9 +260,16 @@ func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 // set of its values, and Values and x share it. Values fails with the error
 // of the run.
 func (x *Expr) Values(env *Env) ([]types.Value, error) {
+	vs, _, err := x.ValuesWithNull(env)
+	return vs, err
+}
+
+// ValuesWithNull returns the non-NULL values of the Fixed subquery of x (as
+// Values does) and whether the subquery produced a NULL value.
+func (x *Expr) ValuesWithNull(env *Env) ([]types.Value, bool, error) {
 	set, err := keep(x.Query, env, func(hold func(int) error) (*valueSet, error) { return collectValues(x.Query, nil, env, hold) })
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	vs := make([]types.Value, 0, len(set.values))
 	for _, v := range set.values {
@@ -270,7 +277,7 @@ func (x *Expr) Values(env *Env) ([]types.Value, error) {
 			vs = append(vs, v)
 		}
 	}
-	return vs, nil
+	return vs, set.null, nil
 }
 
 // compileArrayQuery checks ARRAY(<query>) in the scope sc: the Array of the

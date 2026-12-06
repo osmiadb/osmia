@@ -2,33 +2,21 @@ package access
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// The keys of docs that a scan can read by, with the positions of their
-// columns in the table, whether each is in descending order, and the
-// position of the Array of a multi-valued index among them, or -1.
+// The unique constraint of docs that a scan can read by, with the positions of
+// its columns in the table.
 var docKeys = []struct {
-	key   Key
-	cols  []int
-	desc  []bool
-	array int
+	key  Key
+	cols []int
 }{
-	{Key{IndexKey, 1}, []int{1}, []bool{false}, -1},
-	{Key{IndexKey, 2}, []int{2, 1}, []bool{true, false}, -1},
-	{Key{IndexKey, 3}, []int{3, 2}, []bool{false, false}, 0},
-	{Key{IndexKey, 4}, []int{3}, []bool{true}, 0},
-	{Key{UniqueKey, 2}, []int{2, 1}, []bool{false, false}, -1},
+	{Key{UniqueKey, 2}, []int{2, 1}},
 }
 
 // compareValues compares two values of a column of docs that are not NULL:
@@ -63,11 +51,10 @@ func meetsColumn(v types.Value, c Column) bool {
 	return true
 }
 
-// randomDocRange returns a range of the key of docs k from r: conditions of
-// equality on the first columns, with values that no row has and with NULL
-// for IS NULL, and then bounds on the next column, or none. The Array of a
-// multi-valued index takes one condition of equality on its elements.
-func randomDocRange(r *rand.Rand, cols []int, array int) Range {
+// randomDocRange returns a range of the unique key of docs from r: conditions
+// of equality on the first columns, with values that no row has and with NULL
+// for IS NULL, and then bounds on the next column, or none.
+func randomDocRange(r *rand.Rand, cols []int) Range {
 	value := func(pos int) types.Value {
 		if pos == 2 {
 			return types.Int64Value(int64(r.IntN(5) - 2))
@@ -78,12 +65,12 @@ func randomDocRange(r *rand.Rand, cols []int, array int) Range {
 		return types.StringValue([]string{"", "a", "b", "c", "x", "y", "z", "w"}[r.IntN(8)])
 	}
 	var out Range
-	for i, pos := range cols {
+	for _, pos := range cols {
 		var c Column
-		switch k := r.IntN(4); {
-		case k == 0:
+		switch r.IntN(4) {
+		case 0:
 			return out
-		case k == 1 && i != array:
+		case 1:
 			for range 1 + r.IntN(2) {
 				v := value(pos)
 				if v.IsNull() {
@@ -99,10 +86,7 @@ func randomDocRange(r *rand.Rand, cols []int, array int) Range {
 			out.Columns = append(out.Columns, c)
 			return out
 		}
-		conditions := 1
-		if i != array {
-			conditions += r.IntN(2)
-		}
+		conditions := 1 + r.IntN(2)
 		for range conditions {
 			list := make([]types.Value, 1+r.IntN(3))
 			for j := range list {
@@ -110,7 +94,7 @@ func randomDocRange(r *rand.Rand, cols []int, array int) Range {
 			}
 			c.Equal = append(c.Equal, list)
 		}
-		if i != array && r.IntN(3) == 0 {
+		if r.IntN(3) == 0 {
 			if v := value(pos); !v.IsNull() {
 				c.Upper = append(c.Upper, Bound{Value: v, Inclusive: true})
 			}
@@ -120,11 +104,9 @@ func randomDocRange(r *rand.Rand, cols []int, array int) Range {
 	return out
 }
 
-// A scan by a unique constraint or an index passes each row of the tenant
-// of the statement whose values meet the conditions of the range once, and
-// no other row: in an ascending and in a descending column, with NULL in a
-// column, for IS NULL, and for a multi-valued index, whose row meets the
-// conditions on its Array when one of its elements does.
+// A scan by a unique constraint passes each row of the tenant of the statement
+// whose values meet the conditions of the range once, and no other row: with
+// NULL in a column and for IS NULL.
 func TestAScanByAnEntryKeyPassesEachRowOfItsRangesOnce(t *testing.T) {
 	for _, tenanted := range []bool{false, true} {
 		r := rand.New(rand.NewPCG(seed, 11))
@@ -151,7 +133,7 @@ func TestAScanByAnEntryKeyPassesEachRowOfItsRangesOnce(t *testing.T) {
 		}
 		for range 400 {
 			k := docKeys[r.IntN(len(docKeys))]
-			rng := randomDocRange(r, k.cols, k.array)
+			rng := randomDocRange(r, k.cols)
 			rng.Key = k.key
 			var want []int64
 			for _, row := range rows {
@@ -160,12 +142,7 @@ func TestAScanByAnEntryKeyPassesEachRowOfItsRangesOnce(t *testing.T) {
 				}
 				meets := true
 				for i, c := range rng.Columns {
-					v := row[k.cols[i]]
-					if i == k.array {
-						meets = meets && slices.ContainsFunc(v.Elems(), func(e types.Value) bool { return meetsColumn(e, c) })
-						continue
-					}
-					meets = meets && meetsColumn(v, c)
+					meets = meets && meetsColumn(row[k.cols[i]], c)
 				}
 				if meets {
 					want = append(want, row[0].AsInt64())
@@ -193,49 +170,6 @@ func describeRange(r Range) string {
 	return out
 }
 
-// A scan by a multi-valued index holds the key of each row that it passed,
-// in the working memory of its statement, while its ranges can hold two
-// entries of one row: a scan whose working memory is full fails with
-// SIZE_LIMIT_EXCEEDED at its first row, and the same scan of one element
-// holds nothing. The statement holds nothing after the scan.
-func TestAScanThatCanMeetARowTwiceHoldsTheKeysOfItsRows(t *testing.T) {
-	tbl := docs(t, 9, false)
-	m := &memTxn{keys: map[string][]byte{}}
-	row := []types.Value{types.Int64Value(1), types.StringValue("a"), types.Int64Value(0), types.ArrayValue([]types.Value{types.StringValue("x"), types.StringValue("y")})}
-	if err := Apply(m, statement(t), &tbl, "the row", Change{New: encoded(t, tbl, row)}); err != nil {
-		t.Fatal(err)
-	}
-	x, y := types.StringValue("x"), types.StringValue("y")
-	for _, c := range []struct {
-		name  string
-		equal []types.Value
-		fails bool
-	}{
-		{"two elements", []types.Value{x, y}, true},
-		{"one element", []types.Value{x}, false},
-	} {
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
-		if err := acct.Hold(account.MemoryMax); err != nil {
-			t.Fatal(err)
-		}
-		n := 0
-		err := Scan(m, acct, tbl, Range{Key: Key{IndexKey, 3}, Columns: []Column{{Equal: [][]types.Value{c.equal}}}}, nil, func(Row, int) (bool, error) {
-			n++
-			return true, nil
-		})
-		e, isDB := errors.AsType[*dberr.Error](err)
-		switch {
-		case c.fails && (!isDB || e.Reason() != reasons.SizeLimitExceeded || n != 0):
-			t.Errorf("the scan of %s with a full working memory = %v after %d rows, want SIZE_LIMIT_EXCEEDED before the first", c.name, err, n)
-		case !c.fails && (err != nil || n != 1):
-			t.Errorf("the scan of %s with a full working memory = %v after %d rows, want 1 row", c.name, err, n)
-		}
-		if got := acct.Memory(); got != account.MemoryMax {
-			t.Errorf("after the scan of %s, the statement holds %d bytes, want %d", c.name, got, account.MemoryMax)
-		}
-	}
-}
-
 // A scan fails when an entry in its ranges has no row, and when it reads
 // by a key that the table does not have, or by a key other than the
 // primary key while it reads the rows of every tenant.
@@ -247,28 +181,28 @@ func TestAScanOfABrokenKeyFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	pass := func(Row, int) (bool, error) { return true, nil }
-	bySA := Range{Key: Key{IndexKey, 1}, Columns: []Column{{Equal: [][]types.Value{{types.StringValue("a")}}}}}
-	if err := Scan(m, statement(t), tbl, bySA, nil, pass); err != nil {
-		t.Fatalf("the scan by the index of a row = %v, want nil", err)
+	byUnique := Range{Key: Key{UniqueKey, 2}, Columns: []Column{{Equal: [][]types.Value{{types.Int64Value(0)}}}}}
+	if err := Scan(m, statement(t), tbl, byUnique, nil, pass); err != nil {
+		t.Fatalf("the scan by the unique constraint of a row = %v, want nil", err)
 	}
 	for name, r := range map[string]Range{
-		"an index that the table does not have":            {Key: Key{IndexKey, 9}},
-		"a unique constraint that the table does not have": {Key: Key{UniqueKey, 1}},
+		"an index key (not supported by Scan)":             {Key: Key{IndexKey, 1}},
+		"a unique constraint that the table does not have": {Key: Key{UniqueKey, 9}},
 	} {
 		if err := Scan(m, statement(t), tbl, r, nil, pass); err == nil {
 			t.Errorf("the scan by %s = nil, want an error", name)
 		}
 	}
 	every := docs(t, 9, true)
-	if err := Scan(m, statement(t), every, Range{Key: Key{IndexKey, 1}}, nil, pass); err == nil {
-		t.Errorf("the scan of every tenant by an index = nil, want an error")
+	if err := Scan(m, statement(t), every, Range{Key: Key{UniqueKey, 2}}, nil, pass); err == nil {
+		t.Errorf("the scan of every tenant by a unique constraint = nil, want an error")
 	}
 	key, err := tbl.RowKey([]types.Value{types.Int64Value(1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.Delete(key)
-	if err := Scan(m, statement(t), tbl, bySA, nil, pass); err == nil {
+	if err := Scan(m, statement(t), tbl, byUnique, nil, pass); err == nil {
 		t.Errorf("the scan of an entry without its row = nil, want an error")
 	}
 }

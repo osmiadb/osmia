@@ -23,6 +23,7 @@ const (
 	pageTokenVersion byte = 1
 	flagIsPrev       byte = 1 << 0
 	flagInclusive    byte = 1 << 1
+	flagSkipValue    byte = 1 << 2
 )
 
 // Value tags for logical boundary and fingerprint parameter encoding.
@@ -65,6 +66,7 @@ type PageTokens struct {
 type decodedPageToken struct {
 	isPrev    bool
 	inclusive bool
+	skipValue bool
 	values    []types.Value
 }
 
@@ -308,6 +310,22 @@ func encodePageToken(isPrev, inclusive bool, fp [sha256.Size]byte, values []type
 	return base64.RawURLEncoding.EncodeToString(buf)
 }
 
+// encodeSkipPageToken encodes a single leading ORDER BY value boundary with
+// flagSkipValue set, used when ScanBitmapPage hits a scanned-byte cutoff after
+// discarding every row of that value group.
+func encodeSkipPageToken(isPrev bool, fp [sha256.Size]byte, orderVal types.Value) string {
+	flags := flagSkipValue
+	if isPrev {
+		flags |= flagIsPrev
+	}
+	buf := make([]byte, 0, 2+sha256.Size+10)
+	buf = append(buf, pageTokenVersion, flags)
+	buf = append(buf, fp[:]...)
+	buf = binary.AppendUvarint(buf, 1)
+	buf = appendTypedValue(buf, orderVal)
+	return base64.RawURLEncoding.EncodeToString(buf)
+}
+
 func invalidPageToken() error {
 	return dberr.New(reasons.InvalidValue, "the page_token is not valid")
 }
@@ -332,7 +350,11 @@ func decodePageToken(tok string, wantFP [sha256.Size]byte, order []bind.SortKey)
 		return decodedPageToken{}, invalidPageToken()
 	}
 	flags := raw[1]
-	if flags&^(flagIsPrev|flagInclusive) != 0 {
+	if flags&^(flagIsPrev|flagInclusive|flagSkipValue) != 0 {
+		return decodedPageToken{}, invalidPageToken()
+	}
+	skipValue := flags&flagSkipValue != 0
+	if skipValue && flags&flagInclusive != 0 {
 		return decodedPageToken{}, invalidPageToken()
 	}
 	if !bytes.Equal(raw[2:2+sha256.Size], wantFP[:]) {
@@ -340,12 +362,20 @@ func decodePageToken(tok string, wantFP [sha256.Size]byte, order []bind.SortKey)
 	}
 	rest := raw[minHeader:]
 	numValues, n := binary.Uvarint(rest)
-	if n <= 0 || numValues != uint64(len(order)) {
+	wantValues := uint64(len(order))
+	if skipValue {
+		if len(order) == 0 {
+			return decodedPageToken{}, invalidPageToken()
+		}
+		wantValues = 1
+	}
+	if n <= 0 || numValues != wantValues {
 		return decodedPageToken{}, invalidPageToken()
 	}
 	rest = rest[n:]
-	vals := make([]types.Value, len(order))
-	for i, k := range order {
+	vals := make([]types.Value, int(wantValues))
+	for i := range vals {
+		k := order[i]
 		v, next, ok := decodeOrderedValue(rest)
 		if !ok {
 			return decodedPageToken{}, invalidPageToken()
@@ -369,6 +399,7 @@ func decodePageToken(tok string, wantFP [sha256.Size]byte, order []bind.SortKey)
 	return decodedPageToken{
 		isPrev:    flags&flagIsPrev != 0,
 		inclusive: flags&flagInclusive != 0,
+		skipValue: skipValue,
 		values:    vals,
 	}, nil
 }

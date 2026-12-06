@@ -5,86 +5,130 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// The tables of the tests of the reads by an index: plain has no index,
-// and idx has the same columns and rows, with an index of a column that
-// allows NULL, an index in descending order, and a multi-valued index.
+// The tables of the tests of the reads by single-column bitmap indexes: plain
+// has no index, and idx has the same columns and rows with inline single-column
+// indexes on s (Nullable), n, and tags (Array), plus unindexed u.
 var createTwinsDDL, createTwinsDML = func() ([]Step, []Step) {
-	const columns = " (id INT64, s Nullable(STRING), n INT64, tags Array(STRING), PRIMARY KEY (id))"
-	const rows = " (id, s, n, tags) VALUES (1, 'a', 1, ARRAY['x']), (2, 'b', 2, ARRAY['x', 'y']), (3, NULL, 3, ARRAY[]), (4, 'a', 2, ARRAY['y', 'y']), (5, 'c', 1, ARRAY['z', 'x', 'y']), (6, NULL, 2, ARRAY['z'])"
+	const cols = "id INT64, s Nullable(STRING), n INT64, tags Array(STRING), u INT64, PRIMARY KEY (id)"
+	const rows = " (id, s, n, tags, u) VALUES (1, 'a', 1, ARRAY['x'], 10), (2, 'b', 2, ARRAY['x', 'y'], 20), (3, NULL, 3, ARRAY[], 30), (4, 'a', 2, ARRAY['y', 'y'], 40), (5, 'c', 1, ARRAY['z', 'x', 'y'], 50), (6, NULL, 2, ARRAY['z'], 60)"
 	return []Step{
-			step("CREATE TABLE plain" + columns),
-			step("CREATE TABLE idx" + columns),
-			step("CREATE INDEX by_s ON idx (s)"),
-			step("CREATE INDEX by_n ON idx (n DESC, s)"),
-			step("CREATE INDEX by_tags ON idx (tags, n)"),
+			step("CREATE TABLE plain (" + cols + ")"),
+			step("CREATE TABLE idx (" + cols + ", INDEX (s), INDEX (n), INDEX (tags))"),
 		}, []Step{
 			step("INSERT INTO plain" + rows),
 			step("INSERT INTO idx" + rows),
 		}
 }()
 
-// A read by an index returns the rows that the same read of a table without
-// the index returns: a condition of equality or of a range on a column that
-// allows NULL, IS NULL, a range on a column in descending order, and has,
-// has_any, and has_all on the Array of a multi-valued index, which returns
-// each row once. EXPLAIN shows that each read of the table with the indexes
-// reads by an index.
+// A read by single-column bitmap indexes returns the exact same rows as the
+// same read of a table without indexes across equality, range, IS NULL, IN,
+// Array has/has_any/has_all, AND/OR/NOT combinations, and unindexed OR
+// residual fallback. EXPLAIN shows one INDEX row per index used, ordered by
+// key_name (column name) byte order.
 func TestAReadByAnIndexReturnsTheRowsOfAReadWithoutIt(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, createTwinsDDL...)
 	batch(t, l, createTwinsDML...)
-	for _, where := range []string{
-		"s = 'a'",
-		"s IS NULL",
-		"s IN ('a', 'c', NULL)",
-		"s = NULL",
-		"s > 'a'",
-		"s >= 'a' AND s < 'c'",
-		"'b' >= s",
-		"n = 2",
-		"n > 1",
-		"n <= 2",
-		"n BETWEEN 2 AND 3",
-		"n = 2 AND s IS NULL",
-		"n = 2 AND s > 'a'",
-		"n IN (1, 3) AND s >= 'b'",
-		"has(tags, 'x')",
-		"has(tags, 'w')",
-		"has_any(tags, ARRAY['x', 'y'])",
-		"has_any(ARRAY['z', 'y'], tags)",
-		"has_any(tags, CAST(ARRAY[] AS Array(STRING)))",
-		"has_all(tags, ARRAY['y', 'x'])",
-		"has_all(tags, CAST(ARRAY[] AS Array(STRING)))",
-		"has(tags, 'y') AND n >= 2",
-		"has_any(tags, ARRAY['x', 'z']) AND n = 1",
+	for _, c := range []struct {
+		where    string
+		wantKeys []string // expected EXPLAIN key_name list when using INDEX; nil means PRIMARY KEY
+	}{
+		{"s = 'a'", []string{"s"}},
+		{"s IS NULL", []string{"s"}},
+		{"s IN ('a', 'c', NULL)", []string{"s"}},
+		{"s = NULL", []string{"s"}},
+		{"s > 'a'", []string{"s"}},
+		{"s >= 'a' AND s < 'c'", []string{"s"}},
+		{"'b' >= s", []string{"s"}},
+		{"n = 2", []string{"n"}},
+		{"n > 1", []string{"n"}},
+		{"n <= 2", []string{"n"}},
+		{"n BETWEEN 2 AND 3", []string{"n"}},
+		{"n = 2 AND s IS NULL", []string{"n", "s"}},
+		{"n = 2 AND s > 'a'", []string{"n", "s"}},
+		{"n IN (1, 3) AND s >= 'b'", []string{"n", "s"}},
+		{"s = 'a' OR n = 3", []string{"n", "s"}},
+		{"NOT (s = 'a')", []string{"s"}},
+		{"NOT (s = 'a' OR n = 1)", []string{"n", "s"}},
+		{"NOT (s IN ('a', NULL))", []string{"s"}},
+		{"NOT (n BETWEEN 2 AND 3)", []string{"n"}},
+		{"has(tags, 'x')", []string{"tags"}},
+		{"has(tags, 'w')", []string{"tags"}},
+		{"has_any(tags, ARRAY['x', 'y'])", []string{"tags"}},
+		{"has_any(ARRAY['z', 'y'], tags)", []string{"tags"}},
+		{"has_any(tags, CAST(ARRAY[] AS Array(STRING)))", []string{"tags"}},
+		{"has_all(tags, ARRAY['y', 'x'])", []string{"tags"}},
+		{"has_all(tags, CAST(ARRAY[] AS Array(STRING)))", []string{"tags"}},
+		{"has(tags, 'y') AND n >= 2", []string{"n", "tags"}},
+		{"has_any(tags, ARRAY['x', 'z']) AND n = 1", []string{"n", "tags"}},
+		{"NOT has(tags, 'x')", []string{"tags"}},
+		// OR with an unindexed branch stays residual (PRIMARY KEY scan) and still matches plain.
+		{"s = 'a' OR u = 30", nil},
+		{"(s = 'a' OR u = 30) AND n >= 2", []string{"n"}},
+		// NOT containing an unindexed AND branch stays residual (PRIMARY KEY scan).
+		{"NOT (n = 2 AND u = 20)", nil},
 	} {
-		want := query(t, l, "SELECT id FROM plain WHERE "+where+" ORDER BY id")
-		got := query(t, l, "SELECT id FROM idx WHERE "+where+" ORDER BY id")
+		want := query(t, l, "SELECT id FROM plain WHERE "+c.where+" ORDER BY id")
+		got := query(t, l, "SELECT id FROM idx WHERE "+c.where+" ORDER BY id")
 		if !reflect.DeepEqual(got.Rows, want.Rows) {
-			t.Errorf("the rows of idx WHERE %s = %v, want the rows of plain %v", where, got.Rows, want.Rows)
+			t.Errorf("the rows of idx WHERE %s = %v, want the rows of plain %v", c.where, got.Rows, want.Rows)
 		}
-		explained := query(t, l, "EXPLAIN SELECT id FROM idx WHERE "+where)
-		if len(explained.Rows) != 1 || !types.Equal(explained.Rows[0][3], str("INDEX")) {
-			t.Errorf("EXPLAIN of the read of idx WHERE %s = %v, want a read by an index", where, explained.Rows)
+		explained := query(t, l, "EXPLAIN SELECT id FROM idx WHERE "+c.where)
+		if c.wantKeys == nil {
+			if len(explained.Rows) != 1 || !types.Equal(explained.Rows[0][3], str("PRIMARY KEY")) {
+				t.Errorf("EXPLAIN of idx WHERE %s = %v, want PRIMARY KEY", c.where, explained.Rows)
+			}
+			continue
+		}
+		var gotKeys []string
+		for _, r := range explained.Rows {
+			if !types.Equal(r[3], str("INDEX")) {
+				t.Errorf("EXPLAIN of idx WHERE %s has key_type %v, want INDEX", c.where, r[3])
+			}
+			gotKeys = append(gotKeys, r[4].AsString())
+		}
+		if !slices.Equal(gotKeys, c.wantKeys) {
+			t.Errorf("EXPLAIN keys of idx WHERE %s = %v, want %v", c.where, gotKeys, c.wantKeys)
 		}
 	}
 }
 
-// A read by an index gives its rows in the order of the index, and then of
-// the primary key, so a query in that order needs no sort: it returns the
-// rows of the same query on the table without the index, in the same
-// order. A column with one value in the ranges orders no row, a column in
-// descending order has NULL first, and a column in ascending order has NULL
-// last. A correlated subquery reads so for each row around it.
+// Runtime expression errors in a fixed bound guarded by a short-circuit AND
+// branch fall back to (LiveRows, LiveRows) so per-row WHERE decides whether
+// the error is reached.
+func TestBitmapShortCircuitErrorPreservation(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, l, createTwinsDDL...)
+	batch(t, l, createTwinsDML...)
+
+	// Guarded by FALSE branch: must return 0 rows without raising division by zero.
+	got := query(t, l, "SELECT id FROM idx WHERE n = 999 AND n = 1 / 0")
+	if len(got.Rows) != 0 {
+		t.Errorf("short-circuit guarded query returned %v, want 0 rows", got.Rows)
+	}
+	// Unguarded (TRUE branch matches rows): per-row WHERE evaluates 1 / 0 and fails.
+	_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("SELECT id FROM idx WHERE n = 1 AND n = 1 / 0")}, nil, nil)
+	var dbe *dberr.Error
+	if !errors.As(err, &dbe) || dbe.Reason() != reasons.DivisionByZero {
+		t.Errorf("unguarded 1 / 0 query = %v, want DIVISION_BY_ZERO", err)
+	}
+}
+
+// A read by bitmap indexes with ORDER BY (Priority 2 0x01 pre-sort or Priority
+// 3 0x00 scan) returns rows in the exact same order as the table without
+// indexes, including NULLS FIRST/LAST and correlated subqueries.
 func TestAReadByAnIndexInTheOrderOfOrderByReturnsTheRowsInThatOrder(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, createTwinsDDL...)
@@ -98,7 +142,9 @@ func TestAReadByAnIndexInTheOrderOfOrderByReturnsTheRowsInThatOrder(t *testing.T
 		"SELECT id FROM %s WHERE s > 'a' ORDER BY s, id",
 		"SELECT id FROM %s WHERE s IS NULL ORDER BY id",
 		"SELECT id FROM %s WHERE s IS NULL ORDER BY s, id DESC",
-		"SELECT t.id, ARRAY(SELECT u.id FROM %[1]s AS u WHERE u.n = t.n ORDER BY u.s, u.id) AS same FROM %[1]s AS t ORDER BY t.id",
+		"SELECT id FROM %s ORDER BY s DESC NULLS LAST, id",
+		"SELECT id FROM %s ORDER BY n ASC, id ASC",
+		"SELECT t.id, ARRAY(SELECT r.id FROM %[1]s AS r WHERE r.n = t.n ORDER BY r.s, r.id) AS same FROM %[1]s AS t ORDER BY t.id",
 	} {
 		want := query(t, l, fmt.Sprintf(q, "plain"))
 		got := query(t, l, fmt.Sprintf(q, "idx"))
@@ -106,11 +152,17 @@ func TestAReadByAnIndexInTheOrderOfOrderByReturnsTheRowsInThatOrder(t *testing.T
 			t.Errorf("the rows of %s = %v, want the rows of plain %v", fmt.Sprintf(q, "idx"), got.Rows, want.Rows)
 		}
 	}
+	// ORDER BY-only index emits range_columns = [] in EXPLAIN.
+	ex := query(t, l, "EXPLAIN SELECT id FROM idx WHERE n = 2 ORDER BY s")
+	if len(ex.Rows) != 2 ||
+		ex.Rows[0][4].AsString() != "n" || ex.Rows[0][5].Len() != 1 ||
+		ex.Rows[1][4].AsString() != "s" || ex.Rows[1][5].Len() != 0 {
+		t.Errorf("EXPLAIN of WHERE n = 2 ORDER BY s = %v, want n([n]) and s([])", ex.Rows)
+	}
 }
 
-// A read by an index records the range of the entries that it reads, as a
-// read of the entries of its table, and the key of each row that it reads
-// through an entry.
+// A read by a single-column bitmap index records the forward 0x00 value span
+// in IndexEntry, the row_id_map point read, and the table_row point read.
 func TestAReadByAnIndexRecordsItsEntriesAndItsRows(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, createTwinsDDL...)
@@ -118,26 +170,23 @@ func TestAReadByAnIndexRecordsItsEntriesAndItsRows(t *testing.T) {
 	tab := tableOf(t, l, "idx")
 	tx := begin(t, l)
 	runIn(t, tx, step("SELECT id FROM idx WHERE s = 'b'"))
-	entries, err := keyspace.IndexEntryValuesSpan(uint64(tab.ID), 1, keyspace.NoTenant(), []keyspace.EntryValue{keyspace.EntryOf(keyspace.String("b"), false)})
+	entries, err := keyspace.BitmapForwardValueSpan(uint64(tab.ID), 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.String("b")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	row := rowKey(t, tab, 2)
 	got := tx.Reads()
-	if len(got) != 2 ||
+	if len(got) != 3 ||
 		got[0].Kind != keys.IndexEntry || got[0].Object != uint64(tab.ID) || !bytes.Equal(got[0].Lower, entries.Start) || !bytes.Equal(got[0].Upper, entries.End) ||
-		got[1].Kind != keys.TableRow || got[1].Object != uint64(tab.ID) || !bytes.Equal(got[1].Lower, row) || !bytes.Equal(got[1].Upper, append(bytes.Clone(row), 0)) {
-		t.Errorf("the reads of the read by the index = %+v, want the entries %x to %x of the table %d, and then the row %x", got, entries.Start, entries.End, tab.ID, row)
+		got[1].Kind != keys.RowIdMap || got[1].Object != uint64(tab.ID) ||
+		got[2].Kind != keys.TableRow || got[2].Object != uint64(tab.ID) || !bytes.Equal(got[2].Lower, row) || !bytes.Equal(got[2].Upper, append(bytes.Clone(row), 0)) {
+		t.Errorf("the reads of the read by the index = %+v, want IndexEntry %x..%x, RowIdMap, and TableRow %x", got, entries.Start, entries.End, row)
 	}
 }
 
-// A transaction A that reads by an index conflicts with a transaction B
-// that committed after the snapshot of A when B wrote into the ranges that A
-// read: an entry in the range of the entries of A, which a row that comes
-// into the range or leaves it writes, or a row that A read through an
-// entry. A write of a row out of the ranges does not conflict, also when it
-// changes the entries of another index of the table, while a read of the
-// whole table by its primary key conflicts with it.
+// A transaction A that reads by a single-column bitmap index conflicts with a
+// transaction B that committed after the snapshot of A when B wrote into the
+// ranges that A read. Writes outside the read ranges do not conflict.
 func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 	const (
 		byS    = "SELECT id FROM d WHERE s = 'a'"
@@ -174,9 +223,7 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			l := newEnv(t, true).start(t, &fixedClock{t0})
 			batch(t, l,
-				step("CREATE TABLE d (id INT64, s Nullable(STRING), v INT64, tags Array(STRING), PRIMARY KEY (id))"),
-				step("CREATE INDEX by_s ON d (s)"),
-				step("CREATE INDEX by_tags ON d (tags)"),
+				step("CREATE TABLE d (id INT64, s Nullable(STRING), v INT64, tags Array(STRING), PRIMARY KEY (id), INDEX (s), INDEX (tags))"),
 				step("CREATE TABLE u (id INT64, PRIMARY KEY (id))"),
 			)
 			batch(t, l, step("INSERT INTO d (id, s, v, tags) VALUES (1, 'a', 0, ARRAY['x']), (2, 'b', 0, ARRAY['y']), (3, NULL, 0, ARRAY[])"))
@@ -200,15 +247,12 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 }
 
 // A transaction with a tenant ID reads a table with a tenant column by an
-// index, and reads the rows of its tenant alone. A transaction without a
-// tenant ID reads the rows of every tenant, by the primary key. Its values
-// of the primary key name the rows of their tenants, and are the keys of
-// the rows.
+// index, and reads the rows of its tenant alone. A query without a tenant ID
+// reads the rows of every tenant, by the primary key unnarrowed.
 func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l,
-		step("CREATE TABLE docs (id INT64, s STRING, tn STRING, PRIMARY KEY (id)) TENANT BY tn"),
-		step("CREATE INDEX by_s ON docs (s)"),
+		step("CREATE TABLE docs (id INT64, s STRING, tn STRING, PRIMARY KEY (id), INDEX (s)) TENANT BY tn"),
 	)
 	x, err := tenant.Parse("x", "the tenant of the test")
 	if err != nil {
@@ -232,8 +276,8 @@ func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 	if want := [][]types.Value{row(i64(1)), row(i64(4))}; !reflect.DeepEqual(res[0].Rows, want) {
 		t.Errorf("the rows of the tenant x with s = 'a' = %v, want %v", res[0].Rows, want)
 	}
-	if got := res[1].Rows; len(got) != 1 || !types.Equal(got[0][3], str("INDEX")) || !types.Equal(got[0][4], str("by_s")) {
-		t.Errorf("EXPLAIN in the tenant x = %v, want a read by the index by_s", got)
+	if got := res[1].Rows; len(got) != 1 || !types.Equal(got[0][3], str("INDEX")) || !types.Equal(got[0][4], str("s")) {
+		t.Errorf("EXPLAIN in the tenant x = %v, want a read by the index s", got)
 	}
 	everyTenant := query(t, l, sql)
 	if want := [][]types.Value{row(i64(1).InTenant("x")), row(i64(2).InTenant("y")), row(i64(4).InTenant("x"))}; !reflect.DeepEqual(everyTenant.Rows, want) {
@@ -245,13 +289,12 @@ func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 	}
 }
 
-// A batch reads by an index that it created, over the rows that it wrote
-// and changed.
+// A batch reads by an index over rows that it wrote and changed within the
+// same transaction.
 func TestABatchReadsByTheIndexThatItCreated(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l,
-		step("CREATE TABLE d (id INT64, s STRING, PRIMARY KEY (id))"),
-		step("CREATE INDEX by_s ON d (s)"),
+		step("CREATE TABLE d (id INT64, s STRING, PRIMARY KEY (id), INDEX (s))"),
 	)
 	res := batch(t, l,
 		step("INSERT INTO d (id, s) VALUES (1, 'a'), (2, 'b')"),
@@ -263,7 +306,7 @@ func TestABatchReadsByTheIndexThatItCreated(t *testing.T) {
 	if want := [][]types.Value{row(i64(2)), row(i64(3))}; !reflect.DeepEqual(res[4].Rows, want) {
 		t.Errorf("the rows with s = 'a' in the batch = %v, want %v", res[4].Rows, want)
 	}
-	if got := res[5].Rows; len(got) != 1 || !types.Equal(got[0][4], str("by_s")) {
-		t.Errorf("EXPLAIN in the batch = %v, want a read by the index by_s", got)
+	if got := res[5].Rows; len(got) != 1 || !types.Equal(got[0][4], str("s")) {
+		t.Errorf("EXPLAIN in the batch = %v, want a read by the index s", got)
 	}
 }

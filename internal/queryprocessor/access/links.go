@@ -102,12 +102,26 @@ type removedKey struct {
 // Apply does, without the checks of the links. It keeps those checks until
 // Finish.
 func (c *Checks) Apply(tx Txn, acct *account.Statement, t *Table, of string, changes ...Change) error {
-	sets, err := entrySets(t.Def)
+	uniqueSets, err := uniqueEntrySets(t.Def)
 	if err != nil {
 		return err
 	}
-	if err := apply(tx, acct, t, of, sets, changes); err != nil {
-		return err
+	if !HasBitmapIndexes(t.Def) {
+		if err := apply(tx, acct, t, of, uniqueSets, changes); err != nil {
+			return err
+		}
+	} else {
+		btx, ok := tx.(BitmapTxn)
+		if !ok {
+			return fmt.Errorf("write to bitmap-indexed table %d: transaction does not implement BitmapTxn", t.Def.ID)
+		}
+		specs, err := bitmapIndexSpecs(t.Def)
+		if err != nil {
+			return err
+		}
+		if err := applyBitmap(btx, acct, t, of, specs, uniqueSets, changes); err != nil {
+			return err
+		}
 	}
 	if t.Links == nil {
 		return nil
@@ -228,7 +242,7 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 // link in points to the key that r took away: when the key of the link
 // holds a row with the value of the key of r, in the tenant of r.
 func checkNoLink(tx Txn, acct *account.Statement, r removedKey, in *Incoming) error {
-	span, err := linkSpan(*in, r.id, r.value)
+	span, err := bitmapLinkSpan(*in, r.id, r.value)
 	if err != nil {
 		return err
 	}
@@ -247,34 +261,6 @@ func checkNoLink(tx Txn, acct *account.Statement, r removedKey, in *Incoming) er
 // errLinked stops the scan of checkNoLink at the first row that points to
 // the key.
 var errLinked = errors.New("a row points to the key")
-
-// linkSpan returns the span of the keys of the rows of the table of the link
-// in, of the tenant id, whose value of the link is v: the keys of the rows
-// when the primary key of the table begins with the link, and else the
-// entries of the key of the link.
-func linkSpan(in Incoming, id tenant.ID, v types.Value) (keyspace.Span, error) {
-	def := in.Def
-	col := def.Columns[in.Column]
-	kt := keyspace.NoTenant()
-	if def.HasTenant() {
-		var err error
-		if kt, err = keyTenant(def, id); err != nil {
-			return keyspace.Span{}, err
-		}
-	}
-	kv, err := keyValue(col.Type, v)
-	if err != nil {
-		return keyspace.Span{}, fmt.Errorf("the value of the link %q of the table %d: %w", col.Name, def.ID, err)
-	}
-	if def.KeyLeads(col.ID) {
-		return keyspace.TableRowValuesSpan(uint64(def.ID), kt, []keyspace.Value{kv})
-	}
-	k, found := def.RefKeyOf(col.ID)
-	if !found {
-		return keyspace.Span{}, fmt.Errorf("the link %q of the table %d has no key", col.Name, def.ID)
-	}
-	return keyspace.IndexEntryValuesSpan(uint64(def.ID), uint64(k.ID), kt, []keyspace.EntryValue{keyspace.EntryOf(kv, false)})
-}
 
 // referenceViolation returns the REFERENCE_VIOLATION error of the check ch:
 // the value of a link names no row of its target.

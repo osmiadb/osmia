@@ -535,10 +535,10 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		wantInvalid("mix "+c.name, err, c.wantStep)
 	}
 
-	// 3. Multi-DDL atomicity: CREATE TABLE + CREATE INDEX in one ExecuteTx succeeds.
+	// 3. Multi-DDL atomicity: multiple CREATE TABLE statements (with inline INDEX) in one ExecuteTx succeed.
 	batch(t, l,
-		step("CREATE TABLE indexed (id INT64, v INT64, PRIMARY KEY (id))"),
-		step("CREATE INDEX by_v ON indexed (v)"),
+		step("CREATE TABLE indexed (id INT64, v INT64, PRIMARY KEY (id), INDEX (v))"),
+		step("CREATE TABLE indexed2 (id INT64, PRIMARY KEY (id))"),
 	)
 	if def := definitionIn(t, lastState(t, e), "indexed"); len(def.Indexes) != 1 {
 		t.Errorf("indexed has %d indexes, want 1", len(def.Indexes))

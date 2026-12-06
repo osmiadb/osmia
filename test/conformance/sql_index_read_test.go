@@ -6,17 +6,18 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 )
 
-// indexedTables creates the tables of the tests of the reads by an index:
-// plain without an index, and docs with the same columns and rows, the
-// unique constraints u_n_id on (n, id) and _id_s_key on (id, s), and these
-// indexes: by_s on a column that allows NULL, by_n on a column in
-// descending order and the column after it, a_n on the same first column,
-// and by_tags, a multi-valued index on an Array and the column after it.
+// indexedTables creates the tables of the tests of reads by single-column
+// bitmap indexes: plain without indexes, and docs with the same columns and
+// rows, unique constraints u_n_id on (n, id) and _id_s_key on (id, s), and
+// inline single-column indexes on s, n, and tags.
 func indexedTables(t *testing.T, cl *client) {
 	t.Helper()
 	const columns = " (id INT64, s Nullable(STRING), n INT64, tags Array(STRING), PRIMARY KEY (id)"
 	const rows = " (id, s, n, tags) VALUES (1, 'a', 1, ARRAY['x']), (2, 'b', 2, ARRAY['x', 'y']), (3, NULL, 3, ARRAY[]), (4, 'a', 2, ARRAY['y', 'y']), (5, 'c', 1, ARRAY['z', 'x', 'y']), (6, NULL, 2, ARRAY['z'])"
-	cl.execDDL(t, sqlStep("CREATE TABLE plain"+columns+")"), sqlStep("CREATE TABLE docs"+columns+", CONSTRAINT u_n_id UNIQUE (n, id), UNIQUE (id, s))"), sqlStep("CREATE INDEX by_s ON docs (s)"), sqlStep("CREATE INDEX by_n ON docs (n DESC, s)"), sqlStep("CREATE INDEX a_n ON docs (n)"), sqlStep("CREATE INDEX by_tags ON docs (tags, n)"))
+	cl.execDDL(t,
+		sqlStep("CREATE TABLE plain"+columns+")"),
+		sqlStep("CREATE TABLE docs"+columns+", CONSTRAINT u_n_id UNIQUE (n, id), UNIQUE (id, s), INDEX (s), INDEX (n), INDEX (tags))"),
+	)
 	cl.batch(t, sqlStep("INSERT INTO plain"+rows), sqlStep("INSERT INTO docs"+rows))
 }
 
@@ -38,17 +39,11 @@ func keyReadAs(path, table, keyType, name string, cols ...string) *osmiav1.Row {
 	return row
 }
 
-// Each read of a table reads by one key, which EXPLAIN shows: the key whose
-// range takes the most columns, then the key with the most columns with a
-// condition of equality, then the primary key before a unique constraint,
-// and a unique constraint before an index, and then the index whose name is
-// first in the order of its bytes. The Array of a
-// multi-valued index takes has, has_any with the Array on either side, and
-// has_all, and no other condition, and IS NULL narrows a column that allows
-// NULL. A key whose range takes no column narrows nothing, so the read then
-// reads the whole table by the primary key. The conditions of a subquery
-// can read the row of the query around it. The key does not depend on the
-// values of the parameters.
+// Each read of a table chooses its keys and single-column bitmap indexes
+// deterministically from schema and statement text: Priority 1 (PRIMARY KEY or
+// UNIQUE full equality), Priority 2 (single-column bitmap combination across
+// AND / OR / NOT, emitted in key_name byte order), and Priority 3 (longest
+// PK / UNIQUE prefix, else ORDER BY bitmap index, else full PRIMARY KEY scan).
 func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -72,36 +67,38 @@ func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 				params []*osmiav1.Value
 				want   []*osmiav1.Row
 			}{
-				{sql: "EXPLAIN SELECT * FROM docs WHERE s = ?", params: []*osmiav1.Value{str("a")}, want: rows(keyRead("docs", "INDEX", "by_s", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE s = ?", params: []*osmiav1.Value{nullValue()}, want: rows(keyRead("docs", "INDEX", "by_s", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE s IS NULL", want: rows(keyRead("docs", "INDEX", "by_s", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE 'b' < s", want: rows(keyRead("docs", "INDEX", "by_s", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE n > 1", want: rows(keyRead("docs", "UNIQUE", "u_n_id", "n"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 1 AND id > 1", want: rows(keyRead("docs", "UNIQUE", "u_n_id", "n", "id"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s = ?", params: []*osmiav1.Value{str("a")}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s = ?", params: []*osmiav1.Value{nullValue()}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s IS NULL", want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE 'b' < s", want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE n > 1", want: rows(keyRead("docs", "INDEX", "n", "n"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 1 AND id > 1", want: rows(keyRead("docs", "INDEX", "n", "n"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE id = 1", want: rows(readOf("docs", "id"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE id = 1 AND s = ?", params: []*osmiav1.Value{str("a")}, want: rows(keyRead("docs", "UNIQUE", "_id_s_key", "id", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 1 AND s IS NULL", want: rows(keyRead("docs", "INDEX", "by_n", "n", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE s = 'a' AND n IN (1, 2)", want: rows(keyRead("docs", "INDEX", "by_n", "n", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE n > 1 AND s = 'a'", want: rows(keyRead("docs", "INDEX", "by_s", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE id > 1 AND n IS NULL", want: rows(keyRead("docs", "UNIQUE", "u_n_id", "n", "id"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 2 AND s >= 'a'", want: rows(keyRead("docs", "INDEX", "by_n", "n", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "by_tags", "tags"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE has_any(?, tags)", params: []*osmiav1.Value{arr("x", "y")}, want: rows(keyRead("docs", "INDEX", "by_tags", "tags"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE has_all(tags, ?) AND n = 2", params: []*osmiav1.Value{arr()}, want: rows(keyRead("docs", "INDEX", "by_tags", "tags", "n"))},
+				// Priority 1 tie-break: PRIMARY KEY beats UNIQUE and bypasses bitmap index s.
+				{sql: "EXPLAIN SELECT * FROM docs WHERE id = 1 AND s = ?", params: []*osmiav1.Value{str("a")}, want: rows(readOf("docs", "id"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 1 AND s IS NULL", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s = 'a' AND n IN (1, 2)", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE n > 1 AND s = 'a'", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE id > 1 AND n IS NULL", want: rows(keyRead("docs", "INDEX", "n", "n"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 2 AND s >= 'a'", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has_any(?, tags)", params: []*osmiav1.Value{arr("x", "y")}, want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has_all(tags, ?) AND n = 2", params: []*osmiav1.Value{arr()}, want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "tags", "tags"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x'] OR has(tags, 'x')", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x']", want: rows(readOf("docs"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE s != 'a' AND NOT has(tags, 'x')", want: rows(readOf("docs"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s != 'a' AND NOT has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s = 'a' ORDER BY n", want: rows(keyRead("docs", "INDEX", "n"), keyRead("docs", "INDEX", "s", "s"))},
 				{
 					sql:  "EXPLAIN SELECT p.id, ARRAY(SELECT d.id FROM docs AS d WHERE d.s = p.s) AS ds FROM plain AS p WHERE p.id = 1",
-					want: rows(keyReadAs("d", "docs", "INDEX", "by_s", "s"), readAs("p", "plain", "id")),
+					want: rows(keyReadAs("d", "docs", "INDEX", "s", "s"), readAs("p", "plain", "id")),
 				},
 				{
 					sql:  "EXPLAIN SELECT p.id FROM plain AS p WHERE EXISTS (SELECT 1 FROM docs AS d WHERE d.s > p.s)",
-					want: rows(readAs("p", "plain"), keyReadAs("d", "docs", "INDEX", "by_s", "s")),
+					want: rows(readAs("p", "plain"), keyReadAs("d", "docs", "INDEX", "s", "s")),
 				},
-				{sql: "EXPLAIN UPDATE docs SET n = n + 1 WHERE s >= 'a'", want: rows(keyRead("docs", "INDEX", "by_s", "s"))},
-				{sql: "EXPLAIN DELETE FROM docs WHERE has(tags, 'y') AND n BETWEEN 1 AND 2", want: rows(keyRead("docs", "INDEX", "by_tags", "tags", "n"))},
-				{sql: "EXPLAIN INSERT INTO plain (id, s, n, tags) SELECT id + 10, s, n, tags FROM docs WHERE s IS NULL", want: rows(keyRead("docs", "INDEX", "by_s", "s"))},
+				{sql: "EXPLAIN UPDATE docs SET n = n + 1 WHERE s >= 'a'", want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN DELETE FROM docs WHERE has(tags, 'y') AND n BETWEEN 1 AND 2", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "tags", "tags"))},
+				{sql: "EXPLAIN INSERT INTO plain (id, s, n, tags) SELECT id + 10, s, n, tags FROM docs WHERE s IS NULL", want: rows(keyRead("docs", "INDEX", "s", "s"))},
 			} {
 				cl.checkBoth(t, q.sql, q.params, explainColumns, q.want, true)
 			}
@@ -109,12 +106,9 @@ func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 	})
 }
 
-// A read by an index returns the rows that the same read of a table without
-// the index returns: with a condition of equality, of a range, and of IS
-// NULL on a column that allows NULL, a range on a column in descending
-// order, and has, has_any, and has_all on the Array of a multi-valued
-// index, which returns each row once, also in a subquery that reads the
-// row of the query around it.
+// A read by single-column bitmap indexes returns the rows that the same read of
+// a table without indexes returns across equality, range, IS NULL, Array
+// has/has_any/has_all, AND/OR/NOT, and correlated subqueries.
 func TestAReadByAnIndexReturnsTheRowsOfAReadWithoutIt(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -138,6 +132,8 @@ func TestAReadByAnIndexReturnsTheRowsOfAReadWithoutIt(t *testing.T) {
 				"n BETWEEN 2 AND 3",
 				"n = 2 AND s IS NULL",
 				"n IN (1, 3) AND s >= 'b'",
+				"s = 'a' OR n = 3",
+				"NOT (s = 'a')",
 				"has(tags, 'x')",
 				"has_any(tags, ARRAY['x', 'y'])",
 				"has_any(ARRAY['z', 'y'], tags)",
@@ -188,9 +184,7 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE d (id INT64, s Nullable(STRING), v INT64, tags Array(STRING), PRIMARY KEY (id), UNIQUE (v, id))"),
-				sqlStep("CREATE INDEX by_s ON d (s)"),
-				sqlStep("CREATE INDEX by_tags ON d (tags)"),
+				sqlStep("CREATE TABLE d (id INT64, s Nullable(STRING), v INT64, tags Array(STRING), PRIMARY KEY (id), UNIQUE (v, id), INDEX (s), INDEX (tags))"),
 				sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO d (id, s, v, tags) VALUES (1, 'a', 0, ARRAY['x']), (2, 'b', 0, ARRAY['y']), (3, NULL, 0, ARRAY[])"))

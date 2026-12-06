@@ -175,6 +175,7 @@ const defectNullInNotNull = "null_in_not_null_column"
 // tables with single-column bitmap indexes (0 when absent).
 type Row struct {
 	Values     []types.Value
+	cursor     []types.Value
 	key, value []byte
 	rowID      uint64
 }
@@ -182,6 +183,11 @@ type Row struct {
 // RowID returns the internal row ID of r, or 0 when r belongs to a table
 // without single-column bitmap indexes.
 func (r Row) RowID() uint64 { return r.rowID }
+
+// CursorValues returns a copy of r.Values with scanned index key columns
+// substituted when an index entry disagrees with the table row, or nil when
+// r.Values matches the scanned key.
+func (r Row) CursorValues() []types.Value { return r.cursor }
 
 // columnError returns err, the failure of the check of the value of the
 // column c of a row of t, with the column and the table in front of its

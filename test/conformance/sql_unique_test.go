@@ -191,9 +191,8 @@ func TestCreateTableNamesAndChecksItsUniqueConstraints(t *testing.T) {
 }
 
 // A table has at most 64 indexes and unique constraints together: CREATE
-// TABLE with 64 unique constraints succeeds and keeps each, and with 65
-// fails with INVALID_VALUE. CREATE INDEX on a table with 64 unique
-// constraints fails with INVALID_VALUE.
+// TABLE with 64 unique constraints succeeds and keeps each, and with 65 (or
+// 64 unique constraints plus an inline INDEX) fails with INVALID_VALUE.
 func TestATableHasAtMost64UniqueConstraints(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -203,13 +202,13 @@ func TestATableHasAtMost64UniqueConstraints(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			create := func(n int) string {
-				return "CREATE TABLE many (id INT64, n INT64, PRIMARY KEY (id)" + strings.Repeat(", UNIQUE (n)", n) + ")"
+			create := func(n int, extra string) string {
+				return "CREATE TABLE many (id INT64, n INT64, PRIMARY KEY (id)" + strings.Repeat(", UNIQUE (n)", n) + extra + ")"
 			}
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-			cl.execDDLFails(t, invalidValue, sqlStep(create(65)))
-			cl.execDDLFails(t, invalidValue, sqlStep(create(64)), sqlStep("CREATE INDEX by_n ON many (n)"))
-			cl.execDDL(t, sqlStep(create(64)))
+			cl.execDDLFails(t, invalidValue, sqlStep(create(65, "")))
+			cl.execDDLFails(t, invalidValue, sqlStep(create(64, ", INDEX (n)")))
+			cl.execDDL(t, sqlStep(create(64, "")))
 			cl.batch(t, sqlStep("INSERT INTO many (id, n) VALUES (1, 1)"))
 			got := cl.executeTx(t, sqlBatch("INSERT INTO many (id, n) VALUES (2, 1)"))
 			if got.code != connect.CodeAlreadyExists || got.reason != "UNIQUE_VIOLATION" || got.metadata["table"] != "public.many" || !strings.HasPrefix(got.metadata["constraint"], "_n_key") {

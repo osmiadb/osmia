@@ -39,7 +39,7 @@ import (
 
 // Plan is the plan of a statement: *Select, *Explain, *Insert, *Update,
 // *Delete, *TruncateTable, *PurgeTenant, *CreateSchema, *DropSchema,
-// *CreateTable, *DropTable, *CreateIndex, or *Nothing.
+// *CreateTable, *DropTable, or *Nothing.
 type Plan interface {
 	planned()
 }
@@ -154,9 +154,6 @@ type CreateTable struct{ bind.CreateTable }
 // DropTable is the plan of a DROP TABLE.
 type DropTable struct{ bind.DropTable }
 
-// CreateIndex is the plan of a CREATE INDEX.
-type CreateIndex struct{ bind.CreateIndex }
-
 // Nothing is the plan of a statement that changes nothing and returns
 // nothing.
 type Nothing struct{}
@@ -171,7 +168,6 @@ func (*CreateSchema) planned()  {}
 func (*DropSchema) planned()    {}
 func (*CreateTable) planned()   {}
 func (*DropTable) planned()     {}
-func (*CreateIndex) planned()   {}
 func (*Nothing) planned()       {}
 
 // Build returns the plan of the bound statement s.
@@ -191,9 +187,9 @@ func Build(s bind.Statement) Plan {
 		}
 		return p
 	case *bind.Update:
-		return &Update{Subplans: nested(s.Nested), Scan: Scan{Table: s.Table, Range: chooseRange(terms(s.Where), &s.Table, Place{})}, Where: s.Where, Targets: s.Targets, Values: s.Values, Generated: s.Generated, AutoIncrement: s.AutoIncrement, Returning: s.Returning}
+		return &Update{Subplans: nested(s.Nested), Scan: buildScan(s.Table, 0, s.Where, nil, false, Place{}), Where: s.Where, Targets: s.Targets, Values: s.Values, Generated: s.Generated, AutoIncrement: s.AutoIncrement, Returning: s.Returning}
 	case *bind.Delete:
-		return &Delete{Subplans: nested(s.Nested), Scan: Scan{Table: s.Table, Range: chooseRange(terms(s.Where), &s.Table, Place{})}, Where: s.Where, Returning: s.Returning}
+		return &Delete{Subplans: nested(s.Nested), Scan: buildScan(s.Table, 0, s.Where, nil, false, Place{}), Where: s.Where, Returning: s.Returning}
 	case *bind.TruncateTable:
 		return &TruncateTable{*s}
 	case *bind.PurgeTenant:
@@ -206,8 +202,6 @@ func Build(s bind.Statement) Plan {
 		return &CreateTable{*s}
 	case *bind.DropTable:
 		return &DropTable{*s}
-	case *bind.CreateIndex:
-		return &CreateIndex{*s}
 	case *bind.Nothing:
 		return &Nothing{}
 	}
@@ -256,7 +250,9 @@ func Reads(p Plan) []Read {
 	}
 	var all []placed
 	for _, s := range Scans(p) {
-		all = append(all, placed{read: s.read(), at: s.At, path: -1})
+		for _, r := range s.reads() {
+			all = append(all, placed{read: r, at: s.At, path: -1})
+		}
 	}
 	for _, path := range Paths(p) {
 		all = append(all, placed{read: pathRead(path), at: path.At, path: path.First, hop: path.Hops})

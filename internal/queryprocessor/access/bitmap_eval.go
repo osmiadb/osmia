@@ -38,6 +38,10 @@ const (
 	BitmapOr
 	// BitmapNot negates Children[0] with 3-valued SQL NOT.
 	BitmapNot
+	// BitmapAllRows returns (LiveRows, LiveRows) as a conservative fallback
+	// when evaluating a fixed bound expression fails at runtime, deferring
+	// short-circuit error semantics to per-row WHERE evaluation.
+	BitmapAllRows
 )
 
 // BitmapExpr is a node in a 3-valued single-column bitmap predicate tree.
@@ -422,6 +426,25 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 
 	case BitmapHasAll:
 		return ev.evalHasAll(e, needTrue, needFalse)
+
+	case BitmapAllRows:
+		live, err := ev.getLiveRows(e.Source)
+		if err != nil {
+			return bitmapEvalPair{}, err
+		}
+		var pair bitmapEvalPair
+		if needTrue {
+			if pair.trueBM, err = live.cloneInto(ev.scope); err != nil {
+				return bitmapEvalPair{}, err
+			}
+		}
+		if needFalse {
+			if pair.falseBM, err = live.cloneInto(ev.scope); err != nil {
+				pair.trueBM.release()
+				return bitmapEvalPair{}, err
+			}
+		}
+		return pair, nil
 
 	default:
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression: unknown kind %d", e.Kind)

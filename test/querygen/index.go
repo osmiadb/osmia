@@ -142,9 +142,9 @@ type ilink struct {
 type itable struct {
 	name  string
 	links []ilink
-	// keys are the unique constraints and the indexes of the table in the
-	// set with indexes, as the text in the parentheses of CREATE TABLE and
-	// of the statements of CREATE INDEX.
+	// keys are the unique constraints and the single-column inline indexes of
+	// the table in the set with indexes, as the text in the parentheses of
+	// CREATE TABLE.
 	uniques, indexes []string
 	// keyLink is the link whose column begins the primary key in the set
 	// with indexes, (keyLink, id), or "". The primary key of the other set
@@ -181,21 +181,15 @@ func NewIndexGen(r *rand.Rand) *IndexGen {
 	}}
 	for i, tb := range g.tables {
 		tb.next = 1
-		keys := []string{"a", "b", "s", "u", "a, b", "b DESC, s", "s, a DESC", "a DESC", "tags", "tags, a", "a, tags", "names", "b, names"}
-		for j, l := range tb.links {
-			if i == 2 && j == 1 || l.name == tb.keyLink {
-				// No index begins with the link r or o, so a read that
-				// its conditions narrow uses its reverse key.
-				keys = append(keys, "a, "+l.name)
-				continue
-			}
-			keys = append(keys, l.name, l.name+", b", "a, "+l.name)
+		keys := []string{"a", "b", "s", "u", "tags", "names"}
+		if tb.keyLink != "" {
+			keys = append(keys, "id")
 		}
 		r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
-		tb.indexes = keys[:3+r.IntN(4)]
+		tb.indexes = keys[:3+r.IntN(len(keys)-2)]
 		if i == 0 {
 			// t0 has a multi-valued index at least.
-			tb.indexes = append(tb.indexes, pick(&Gen{r: r}, []string{"tags", "tags, a", "names", "names, b"}))
+			tb.indexes = append(tb.indexes, pick(&Gen{r: r}, []string{"tags", "names"}))
 			slices.Sort(tb.indexes)
 			tb.indexes = slices.Compact(tb.indexes)
 		}
@@ -245,11 +239,11 @@ func (g *IndexGen) Create() []Twin {
 		for _, u := range tb.uniques {
 			defs = append(defs, pair{"CONSTRAINT " + keyName() + " UNIQUE (" + u + ")", ""})
 		}
+		for _, k := range tb.indexes {
+			defs = append(defs, pair{"INDEX (" + k + ")", ""})
+		}
 		create := cat(both("CREATE TABLE "), name, both(" ("), joinSkipEmpty(defs), both(")"))
 		out = append(out, Twin{Indexed: create[0], Plain: create[1]})
-		for _, k := range tb.indexes {
-			out = append(out, Twin{Indexed: "CREATE INDEX " + keyName() + " ON " + name[0] + " (" + k + ")"})
-		}
 	}
 	return out
 }

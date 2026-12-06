@@ -50,6 +50,10 @@ const (
 	FormCompare
 	// FormAnd is AND of the terms Args.
 	FormAnd
+	// FormOr is OR of the terms Args.
+	FormOr
+	// FormNot is NOT of Args[0].
+	FormNot
 	// FormBetween is Args[0] BETWEEN Args[1] AND Args[2], without NOT.
 	FormBetween
 	// FormIn is Args[0] IN (Args[1], ...), with a list and without NOT.
@@ -336,13 +340,15 @@ func (b *binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
 	if !isNull(x.typ) && x.typ.Kind() != types.Bool {
 		return nil, mismatch(e.At, fmt.Sprintf("the operator NOT takes %s, and its operand has the type %s", types.Bool, x.typ))
 	}
-	return newExpr(scalar(types.Bool, x.typ.Nullable() || isNull(x.typ)), func(row []types.Value, env *Env) (types.Value, error) {
+	res := newExpr(scalar(types.Bool, x.typ.Nullable() || isNull(x.typ)), func(row []types.Value, env *Env) (types.Value, error) {
 		v, err := x.eval(row, env)
 		if err != nil || v.IsNull() {
 			return v, err
 		}
 		return types.BoolValue(!v.AsBool()), nil
-	}, x), nil
+	}, x)
+	res.Form, res.Args = FormNot, []*Expr{x}
+	return res, nil
 }
 
 // binaryNames holds the name in SQL of each binary operator that this
@@ -630,7 +636,9 @@ func (b *binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 		}
 		return types.BoolValue(!stop), nil
 	}, terms...)
-	if !stop {
+	if stop {
+		x.Form, x.Args = FormOr, terms
+	} else {
 		x.Form, x.Args = FormAnd, terms
 	}
 	return x, nil

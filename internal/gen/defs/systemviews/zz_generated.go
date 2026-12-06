@@ -426,15 +426,14 @@ func (r ColumnsRow[V]) Values() []V {
 type IndexesRow[V any] struct {
 	SchemaName         V // schema_name STRING
 	TableName          V // table_name STRING
-	IndexName          V // index_name STRING
-	Columns            V // columns Array(STRING)
+	ColumnName         V // column_name STRING
 	MultiValued        V // multi_valued BOOL
-	KeyEncodingVersion V // key_encoding_version UINT64
+	KeyEncodingVersion V // key_encoding_version Nullable(UINT64)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r IndexesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.IndexName, r.Columns, r.MultiValued, r.KeyEncodingVersion}
+	return []V{r.SchemaName, r.TableName, r.ColumnName, r.MultiValued, r.KeyEncodingVersion}
 }
 
 // ConstraintsRow is a row of system.constraints, with one field for each column. The linter
@@ -829,10 +828,9 @@ var viewTable = [...]viewEntry{
 	{name: "indexes", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
-		{name: "index_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the index"},
-		{name: "columns", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns of the index, in order (a descending column has `DESC`)"},
+		{name: "column_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the indexed column"},
 		{name: "multi_valued", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether it is a multi-valued index of an `Array(T)`"},
-		{name: "key_encoding_version", typeName: "UINT64", typ: sqltypes.Uint64, description: "The version of the encoding of the keys of the entries of the index"},
+		{name: "key_encoding_version", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The version of the encoding of the keys of the entries of the index. `NULL` for an Append-Only table"},
 	}},
 	{name: "constraints", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1001,7 +999,7 @@ var explainColumns = []Column{
 	{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the object"},
 	{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object"},
 	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY KEY'`, `'UNIQUE'` (a unique constraint), `'INDEX'` (an index), `'REF'` (the key of a `REF` column), or `'TIME INDEX'` (the `TIME INDEX` of an Append-Only table). `NULL` for a Stream"},
-	{name: "key_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the unique constraint, the index, or the `REF` column whose key it reads with. `NULL` when it reads with the primary key or the `TIME INDEX`, and for a Stream"},
+	{name: "key_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the unique constraint, the indexed column, or the `REF` column whose key it reads with. `NULL` when it reads with the primary key or the `TIME INDEX`, and for a Stream"},
 	{name: "range_columns", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns that narrow the range that it reads, in order. An empty array means that no condition narrows the range"},
 	{name: "filter_indexes", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The indexes of an Append-Only table that it uses to skip row groups by equality, in byte order of their names. They do not narrow the range of a conflict. An empty array for a standard table and a Stream"},
 	{name: "path", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Which read of the statement the row shows. For a table or a Stream that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `REF`"},

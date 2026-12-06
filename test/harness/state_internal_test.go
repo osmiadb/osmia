@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"maps"
 	"slices"
@@ -187,21 +189,47 @@ func linkedState(t *testing.T) (Model, *catalog.Table) {
 	return m, customers
 }
 
-// putRow puts the row of def with the values into the state m, with the
-// entries of the row.
+// putRow puts the row of def with the values into the state m, with its unique
+// and single-column bitmap entries.
 func putRow(t *testing.T, m Model, def *catalog.Table, values ...types.Value) {
 	t.Helper()
-	key, value, err := access.Table{Def: def}.EncodeRow(values)
+	var rowID uint64
+	if access.HasBitmapIndexes(def) {
+		rowID = uint64(values[0].AsInt64())
+	}
+	key, value, err := access.Table{Def: def}.EncodeRowWithID(values, rowID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.Tables[string(key)] = string(value)
-	entries, err := access.Table{Def: def}.EntryKeys(values)
+	ukeys, err := access.Table{Def: def}.UniqueKeys(values)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range entries {
+	for _, k := range ukeys {
 		m.Tables[string(k)] = ""
+	}
+	if access.HasBitmapIndexes(def) {
+		be, err := access.Table{Def: def}.BitmapRowEntries(values, rowID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(be.RowIDMapKey)] = string(be.PKBytes)
+		off := keyspace.BitmapChunkOffset(rowID)
+		for _, fk := range be.ForwardKeys {
+			var existing []byte
+			if raw, ok := m.Tables[string(fk)]; ok {
+				existing = []byte(raw)
+			}
+			next, err := bitmap.ApplyChunk(existing, []uint16{off}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Tables[string(fk)] = string(next)
+		}
+		for _, rv := range be.Reverse {
+			m.Tables[string(rv.Key)] = string(rv.Value)
+		}
 	}
 }
 
@@ -231,7 +259,7 @@ func ruledState(t *testing.T) (Model, *catalog.Table) {
 	if _, err := def.AddUnique("_u_key", cols[1:2]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := def.AddIndex("by_c", []catalog.IndexColumn{{ID: cols[2]}}); err != nil {
+	if _, err := def.AddIndex(cols[2]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := def.AddCheck("_n_check", catalog.Expression{SQL: "n >= 0"}); err != nil {
@@ -281,21 +309,42 @@ func TestCheckStateReportsARowThatBreaksACheckConstraint(t *testing.T) {
 func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 	m, def := ruledState(t)
 	values := []types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(0), types.Int64Value(5)}
-	entries, err := access.Table{Def: def}.EntryKeys(values)
+	ukeys, err := access.Table{Def: def}.UniqueKeys(values)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range entries {
+	for _, k := range ukeys {
 		delete(m.Tables, string(k))
 		stateReports(t, CheckState(m), "has no entry", "of the row")
 		m.Tables[string(k)] = ""
 	}
-	key, value, err := access.Table{Def: def}.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(2), types.Int64Value(5)})
+	be, err := access.Table{Def: def}.BitmapRowEntries(values, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range be.ForwardKeys {
+		saved := m.Tables[string(k)]
+		delete(m.Tables, string(k))
+		stateReports(t, CheckState(m), "has no entry", "of the row")
+		m.Tables[string(k)] = saved
+	}
+	for _, rv := range be.Reverse {
+		saved := m.Tables[string(rv.Key)]
+		delete(m.Tables, string(rv.Key))
+		stateReports(t, CheckState(m), "has no entry", "of the row")
+		m.Tables[string(rv.Key)] = saved
+	}
+	savedMap := m.Tables[string(be.RowIDMapKey)]
+	delete(m.Tables, string(be.RowIDMapKey))
+	stateReports(t, CheckState(m), "has no row_id_map entry")
+	m.Tables[string(be.RowIDMapKey)] = savedMap
+
+	key, value, err := access.Table{Def: def}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(2), types.Int64Value(5)}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.Tables[string(key)] = string(value)
-	stateReports(t, CheckState(m), "which no row of the table gives")
+	stateReports(t, CheckState(m), "has no entry", "of the row")
 }
 
 // A value of a link that names a row of its target holds TX-5, and a value

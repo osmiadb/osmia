@@ -42,10 +42,8 @@ func KeyName(def *catalog.Table, k Key, n int) (kind, name string, columns []str
 	case IndexKey:
 		for _, ix := range def.Indexes {
 			if uint32(ix.ID) == k.ID {
-				kind, name = KeyTypeIndex, ix.Name
-				for _, c := range ix.Columns {
-					ids = append(ids, c.ID)
-				}
+				kind, ids = KeyTypeIndex, []catalog.ColumnID{ix.Column}
+				name = columnName(def, ix.Column)
 			}
 		}
 	case RefKey:

@@ -2,7 +2,6 @@ package queryprocessor
 
 import (
 	"reflect"
-	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -17,9 +16,7 @@ func TestTheIndexOfAGeneratedColumnHasTheValuesOfItsExpression(t *testing.T) {
 	l := startLeader(t, e)
 	batch(t, l,
 		step("CREATE TABLE people (id INT64, addr Struct(city STRING, zip Nullable(STRING)), attrs Map(STRING, STRING), "+
-			"city STRING AS (addr.city) STORED, color Nullable(STRING) AS (attrs['color']) STORED, PRIMARY KEY (id))"),
-		step("CREATE INDEX by_city ON people (city)"),
-		step("CREATE INDEX by_color ON people (color DESC, city)"),
+			"city STRING AS (addr.city) STORED, color Nullable(STRING) AS (attrs['color']) STORED, PRIMARY KEY (id), INDEX (city), INDEX (color))"),
 	)
 	batch(t, l,
 		step("INSERT INTO people (id, addr, attrs) VALUES (1, STRUCT('Tokyo', NULL), MAP['color' => 'red'])"),
@@ -27,10 +24,7 @@ func TestTheIndexOfAGeneratedColumnHasTheValuesOfItsExpression(t *testing.T) {
 	)
 	check := func(when string, want ...[]types.Value) {
 		t.Helper()
-		got, entries := tableEntries(t, lastState(t, e), "people")
-		if len(entries) == 0 || !slices.Equal(got, entries) {
-			t.Errorf("%s: the index entries of people are\n%x\nwant the entries of its rows\n%x", when, got, entries)
-		}
+		checkTableBitmapState(t, when, lastState(t, e), "people")
 		res := query(t, l, "SELECT id, city, color FROM people ORDER BY id")
 		if !reflect.DeepEqual(res.Rows, want) {
 			t.Errorf("%s: the rows of people have the generated values %v, want %v", when, res.Rows, want)

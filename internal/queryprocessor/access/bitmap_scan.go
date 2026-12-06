@@ -234,6 +234,10 @@ type BitmapPageBoundary struct {
 	SkipOrderValue bool
 }
 
+// PageScanNoLimit disables the per-page scanned-byte cutoff in ScanBitmapPage
+// (used for non-paginated ORDER BY scans over a single-column bitmap index).
+const PageScanNoLimit int64 = -1
+
 // BitmapPageOptions configures ScanBitmapPage.
 type BitmapPageOptions struct {
 	// OrderIndexID is the single-column scalar/REF bitmap index ID for <col>.
@@ -250,13 +254,22 @@ type BitmapPageOptions struct {
 	// Boundary narrows the walk to entries past (or at, when Inclusive) the
 	// boundary. Nil starts from the beginning (or end, when Reverse).
 	Boundary *BitmapPageBoundary
+	// OrderLower and OrderUpper optionally clip the non-NULL 0x00 range of
+	// OrderIndexID (excluding NULL when non-empty) so single-column WHERE
+	// bounds on the ORDER BY column stay page-scoped for OCC.
+	OrderLower, OrderUpper []Bound
+	// OrderNullOnly restricts the 0x00 walk to NULL entries only.
+	OrderNullOnly bool
+	// OrderExcludeNull excludes NULL entries from the 0x00 walk.
+	OrderExcludeNull bool
 	// Where optionally filters rows by a 3-valued bitmap predicate.
 	Where *BitmapExpr
 	// OrderSource attributes 0x00 range reads on OrderIndexID for OCC.
 	OrderSource txn.Source
 	// RowSource attributes row_id_map and table_row reads for OCC.
 	RowSource txn.Source
-	// ScanLimit overrides PageScanMaxBytes when positive (for unit tests).
+	// ScanLimit overrides PageScanMaxBytes when positive; PageScanNoLimit
+	// disables the scanned-byte cutoff.
 	ScanLimit int64
 }
 
@@ -319,7 +332,7 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 	}
 
 	scanLimit := opts.ScanLimit
-	if scanLimit <= 0 {
+	if scanLimit == 0 {
 		scanLimit = PageScanMaxBytes
 	}
 
@@ -333,7 +346,7 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 	}
 
 	// Build phase spans and boundary filter.
-	phases, boundaryEncVal, boundaryPK, err := buildBitmapPagePhases(t, tableID, spec, kt, effDesc, effNullsFirst, opts.Boundary)
+	phases, boundaryEncVal, boundaryPK, err := buildBitmapPagePhases(t, tableID, spec, kt, effDesc, effNullsFirst, opts)
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
@@ -503,7 +516,7 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 
 		processGroup := func(g *valueGroup) error {
 			defer g.scope.Release()
-			if processedUnits > 0 && res.ScannedBytes+g.groupBytes > scanLimit {
+			if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+g.groupBytes > scanLimit {
 				res.HasMore = true
 				res.CutOff = true
 				stopped = true
@@ -622,7 +635,7 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				if ti == 0 {
 					entryBytes += g.groupBytes + skippedMapBytes
 				}
-				if processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
+				if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
 					if ti > 0 {
 						if err := markGroupOCC(g.encVal); err != nil {
 							return err
@@ -652,11 +665,20 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				if err != nil {
 					return err
 				}
-				res.LastScannedRow = values
+				var cursor []types.Value
+				if !types.Equal(values[spec.colPos], g.orderVal) {
+					cursor = slices.Clone(values)
+					cursor[spec.colPos] = g.orderVal
+				}
+				if cursor != nil {
+					res.LastScannedRow = cursor
+				} else {
+					res.LastScannedRow = values
+				}
 				res.LastScannedOrderValue = g.orderVal
 				res.HasLastOrderValue = true
 
-				mode, err = fn(Row{Values: values, key: rowKey, rowID: rid}, len(rowKey)+len(rowVal))
+				mode, err = fn(Row{Values: values, cursor: cursor, key: rowKey, rowID: rid}, len(rowKey)+len(rowVal))
 				if err != nil {
 					return err
 				}
@@ -788,18 +810,65 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 	return res, nil
 }
 
-func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt keyspace.Tenant, effDesc, effNullsFirst bool, b *BitmapPageBoundary) (phases []bitmapPagePhase, boundaryEncVal, boundaryPK []byte, err error) {
-	nonNullSpan, err := keyspace.BitmapForwardRangeSpan(tableID, spec.id, kt, nil, nil)
-	if err != nil {
-		return nil, nil, nil, err
+func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt keyspace.Tenant, effDesc, effNullsFirst bool, opts BitmapPageOptions) (phases []bitmapPagePhase, boundaryEncVal, boundaryPK []byte, err error) {
+	b := opts.Boundary
+	includeNull := !opts.OrderExcludeNull
+	includeNonNull := !opts.OrderNullOnly
+
+	var nonNullSpan keyspace.Span
+	if includeNonNull {
+		if len(opts.OrderLower) > 0 || len(opts.OrderUpper) > 0 {
+			includeNull = false
+			lo, ok := keyBounds(spec.colType, opts.OrderLower, false)
+			if !ok {
+				includeNonNull = false
+			}
+			var hi []Bound
+			if includeNonNull {
+				hi, ok = keyBounds(spec.colType, opts.OrderUpper, true)
+				if !ok {
+					includeNonNull = false
+				}
+			}
+			if includeNonNull {
+				toKeyBounds := func(bs []Bound) ([]keyspace.EntryBound, error) {
+					out := make([]keyspace.EntryBound, len(bs))
+					for i, eb := range bs {
+						kv, err := keyValue(spec.colType, eb.Value)
+						if err != nil {
+							return nil, err
+						}
+						out[i] = keyspace.EntryBound{Value: kv, Inclusive: eb.Inclusive}
+					}
+					return out, nil
+				}
+				klo, err := toKeyBounds(lo)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				khi, err := toKeyBounds(hi)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				nonNullSpan, err = keyspace.BitmapForwardRangeSpan(tableID, spec.id, kt, klo, khi)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				if bytes.Compare(nonNullSpan.Start, nonNullSpan.End) >= 0 {
+					includeNonNull = false
+				}
+			}
+		} else {
+			nonNullSpan, err = keyspace.BitmapForwardRangeSpan(tableID, spec.id, kt, nil, nil)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
 	}
 	nullSpan, err := keyspace.BitmapForwardValueSpan(tableID, spec.id, kt, keyspace.BitmapNull())
 	if err != nil {
 		return nil, nil, nil, err
 	}
-
-	includeNull := true
-	includeNonNull := true
 
 	if b != nil {
 		if !b.SkipOrderValue {
@@ -836,52 +905,66 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 			if effNullsFirst {
 				includeNull = false
 			}
-			if keyHolds(spec.colType, b.OrderValue) {
-				kv, err := keyValue(spec.colType, b.OrderValue)
-				if err != nil {
-					return nil, nil, nil, invalidPageBoundary()
-				}
-				encVal, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
-				if err != nil {
-					return nil, nil, nil, invalidPageBoundary()
-				}
-				bSpan, err := keyspace.BitmapForwardValueEncodedSpan(tableID, spec.id, kt, encVal)
-				if err != nil {
-					return nil, nil, nil, invalidPageBoundary()
-				}
-				if !effDesc {
-					if b.SkipOrderValue {
-						nonNullSpan.Start = bSpan.End
-					} else {
-						nonNullSpan.Start = bSpan.Start
-						boundaryEncVal = encVal
-					}
-				} else {
-					if b.SkipOrderValue {
-						nonNullSpan.End = bSpan.Start
-					} else {
-						nonNullSpan.End = bSpan.End
-						boundaryEncVal = encVal
-					}
-				}
-			} else {
-				// Out-of-range DECIMAL boundary: clip to closest representable bound.
-				kb, ok, past := keyBound(spec.colType, Bound{Value: b.OrderValue, Inclusive: b.Inclusive}, effDesc)
-				if past {
-					includeNonNull = false
-				} else if ok {
-					kv, err := keyValue(spec.colType, kb.Value)
+			if includeNonNull {
+				if keyHolds(spec.colType, b.OrderValue) {
+					kv, err := keyValue(spec.colType, b.OrderValue)
 					if err != nil {
 						return nil, nil, nil, invalidPageBoundary()
 					}
-					bSpan, err := keyspace.BitmapForwardValueSpan(tableID, spec.id, kt, keyspace.BitmapOf(kv))
+					encVal, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+					if err != nil {
+						return nil, nil, nil, invalidPageBoundary()
+					}
+					bSpan, err := keyspace.BitmapForwardValueEncodedSpan(tableID, spec.id, kt, encVal)
 					if err != nil {
 						return nil, nil, nil, invalidPageBoundary()
 					}
 					if !effDesc {
-						nonNullSpan.Start = bSpan.Start
+						if b.SkipOrderValue {
+							if bytes.Compare(bSpan.End, nonNullSpan.Start) > 0 {
+								nonNullSpan.Start = bSpan.End
+							}
+						} else {
+							if bytes.Compare(bSpan.Start, nonNullSpan.Start) > 0 {
+								nonNullSpan.Start = bSpan.Start
+							}
+							boundaryEncVal = encVal
+						}
 					} else {
-						nonNullSpan.End = bSpan.End
+						if b.SkipOrderValue {
+							if bytes.Compare(bSpan.Start, nonNullSpan.End) < 0 {
+								nonNullSpan.End = bSpan.Start
+							}
+						} else {
+							if bytes.Compare(bSpan.End, nonNullSpan.End) < 0 {
+								nonNullSpan.End = bSpan.End
+							}
+							boundaryEncVal = encVal
+						}
+					}
+				} else {
+					// Out-of-range DECIMAL boundary: clip to closest representable bound.
+					kb, ok, past := keyBound(spec.colType, Bound{Value: b.OrderValue, Inclusive: b.Inclusive}, effDesc)
+					if past {
+						includeNonNull = false
+					} else if ok {
+						kv, err := keyValue(spec.colType, kb.Value)
+						if err != nil {
+							return nil, nil, nil, invalidPageBoundary()
+						}
+						bSpan, err := keyspace.BitmapForwardValueSpan(tableID, spec.id, kt, keyspace.BitmapOf(kv))
+						if err != nil {
+							return nil, nil, nil, invalidPageBoundary()
+						}
+						if !effDesc {
+							if bytes.Compare(bSpan.Start, nonNullSpan.Start) > 0 {
+								nonNullSpan.Start = bSpan.Start
+							}
+						} else {
+							if bytes.Compare(bSpan.End, nonNullSpan.End) < 0 {
+								nonNullSpan.End = bSpan.End
+							}
+						}
 					}
 				}
 			}

@@ -191,7 +191,8 @@ func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 			}{
 				{sqlStep("EXPLAIN CREATE TABLE t (id INT64, PRIMARY KEY (id))"), invalid},
 				{sqlStep("EXPLAIN DROP TABLE orders"), invalid},
-				{sqlStep("EXPLAIN CREATE INDEX i ON orders (customer)"), invalid},
+				{sqlStep("EXPLAIN CREATE SCHEMA s"), invalid},
+				{sqlStep("EXPLAIN CREATE INDEX i ON orders (customer)"), failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": "15"}}},
 				{sqlStep("EXPLAIN CREATE ROLE reader"), invalid},
 				{sqlStep("EXPLAIN GRANT SELECT ON orders TO reader"), invalid},
 				{sqlStep("EXPLAIN KILL QUERY '00000000-0000-0000-0000-000000000000'"), invalid},

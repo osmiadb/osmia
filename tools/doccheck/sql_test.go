@@ -108,7 +108,6 @@ func TestParsedInFull(t *testing.T) {
 		statements.DropSchema:            true,
 		statements.CreateTable:           true,
 		statements.DropTable:             true,
-		statements.CreateIndex:           true,
 		statements.Explain:               true,
 	}
 	for _, k := range statements.All() {

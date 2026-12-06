@@ -63,12 +63,10 @@ const (
 // tables, in the order of the setup: a table comes before the tables whose
 // links name it, and an index after its table.
 var createRuleTables = []string{
-	"CREATE TABLE " + npTable + " (id INT64, u Nullable(INT64), c INT64, w STRING, PRIMARY KEY (id), UNIQUE (u))",
-	"CREATE INDEX np_by_c ON " + npTable + " (c)",
+	"CREATE TABLE " + npTable + " (id INT64, u Nullable(INT64), c INT64, w STRING, PRIMARY KEY (id), UNIQUE (u), INDEX (c))",
 	"CREATE TABLE " + ncTable + " (id INT64, p REF(" + npTable + "), w STRING, PRIMARY KEY (id))",
 	"CREATE TABLE " + apTable + " (g STRING, id INT64 AUTO_INCREMENT, n INT64, d INT64 AS (n * 2) STORED, w STRING, " +
-		"PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + ")) TENANT BY g",
-	"CREATE INDEX ap_by_d ON " + apTable + " (d DESC)",
+		"PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + "), INDEX (d)) TENANT BY g",
 	"CREATE TABLE " + acTable + " (g STRING, p REF(" + apTable + "), k INT64, w STRING, PRIMARY KEY (p, k)) TENANT BY g",
 	"CREATE TABLE " + emTable + " (g STRING, id INT64, m Nullable(REF(" + emTable + ")), w STRING, PRIMARY KEY (id)) TENANT BY g",
 }

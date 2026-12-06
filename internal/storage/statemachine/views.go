@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -72,6 +73,25 @@ func (v *View) Cursor() (kv.Cursor, error) { return v.tables.Cursor() }
 // parts that the keys of v name, and the rows of the MemParts up to the LSN
 // of v. It stays usable until Close.
 func (v *View) Columnar() *columnar.Snapshot { return v.cols }
+
+// ScanColumnar calls fn with each row of the Append-Only table that the
+// Columnar Store holds at the state of v, as columnar.Snapshot.Scan reads
+// it: the rows of the tenant tenant alone when oneTenant is true, and of
+// every tenant otherwise, whose time index values are from timeMin up to
+// timeMax, both in the range. equal holds, by column ID, the canonical
+// payloads of the values of a column that a row group must be able to hold
+// to be read: a hint, as ScanOptions.Equal says. fn gets the tenant ID,
+// the time index value, the sequence number, and the canonical value of
+// each row, which it can keep. The arguments have only built-in types, so
+// that a reader of the state declares the same method without an import
+// of the Columnar Store.
+func (v *View) ScanColumnar(table uint64, tenant string, oneTenant bool, timeMin, timeMax int64, equal map[uint32][][]byte, fn func(tenant string, time int64, seq uint64, value []byte) error) error {
+	o := columnar.ScanOptions{HasTenant: oneTenant, Tenant: tenant, Times: true, TimeMin: timeMin, TimeMax: timeMax}
+	for _, col := range slices.Sorted(maps.Keys(equal)) {
+		o.Equal = append(o.Equal, columnar.EqualFilter{Column: col, Payloads: equal[col]})
+	}
+	return v.cols.Scan(table, o, func(r columnar.Row) error { return fn(r.Tenant, r.Time, r.Seq, r.Value) })
+}
 
 // Close releases v.
 func (v *View) Close() error {

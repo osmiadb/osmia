@@ -42,6 +42,13 @@ type bitmapMemTxn struct {
 	bitmapOps    map[string]int
 }
 
+func (m *bitmapMemTxn) Append(*catalog.Table, []txn.Appended) error { return nil }
+func (m *bitmapMemTxn) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarRow) error) error {
+	return nil
+}
+func (m *bitmapMemTxn) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }
+func (m *bitmapMemTxn) PurgeColumnar(tenant.ID) error                    { return nil }
+
 func newBitmapMemTxn() *bitmapMemTxn {
 	return &bitmapMemTxn{
 		keys:         map[string][]byte{},
@@ -1410,6 +1417,8 @@ type accessTestSnap struct {
 	values map[string][]byte
 	lsn    logentry.LSN
 	taken  time.Time
+	// rows holds the rows of the Append-Only tables, by table ID.
+	rows map[uint64][]txn.ColumnarRow
 }
 
 func (s *accessTestSnap) Get(key []byte) ([]byte, bool, error) {
@@ -1445,6 +1454,18 @@ func (s *accessTestSnap) Taken() time.Time           { return s.taken }
 func (s *accessTestSnap) Catalog() *catalog.Version  { return catalog.NewVersions().Take(0) }
 func (s *accessTestSnap) Check() error               { return nil }
 func (s *accessTestSnap) Cursor() (txn.Cursor, error) { return accessTestCursor{s}, nil }
+
+func (s *accessTestSnap) ScanColumnar(table uint64, tenant string, oneTenant bool, lo, hi int64, _ map[uint32][][]byte, fn func(string, int64, uint64, []byte) error) error {
+	for i, r := range s.rows[table] {
+		if (oneTenant && r.Tenant != tenant) || r.Time < lo || r.Time > hi {
+			continue
+		}
+		if err := fn(r.Tenant, r.Time, uint64(i+1), r.Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (s *accessTestSnap) Close() error               { return nil }
 
 type accessTestCursor struct{ s *accessTestSnap }

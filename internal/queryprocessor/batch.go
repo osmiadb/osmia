@@ -3,14 +3,20 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -25,6 +31,14 @@ type Step struct {
 	Assert    Assertion
 	PageSize  uint32
 	PageToken string
+}
+
+// Append is one structured AppendBatch of a batch: the rows to append to an
+// Append-Only table, with the values of the columns Columns, in that order.
+type Append struct {
+	Table   string
+	Columns []string
+	Rows    [][]types.Value
 }
 
 // ExecuteTx runs steps as one batch transaction with the tenant ID tn, or
@@ -65,13 +79,20 @@ type TxMeta struct {
 }
 
 func (p *Processor) ExecuteTx(ctx context.Context, tn tenant.ID, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
-	results, _, err := p.ExecuteTxMeta(ctx, tn, steps, fit, key)
+	var check func([]exec.Result, []uint64) error
+	if fit != nil {
+		check = func(results []exec.Result, _ []uint64) error { return fit(results) }
+	}
+	results, _, err := p.ExecuteTxMeta(ctx, tn, steps, nil, check, key)
 	return results, err
 }
 
-// ExecuteTxMeta runs steps as one batch transaction, returning TxMeta alongside
-// the step results.
-func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
+// ExecuteTxMeta runs steps and then appends as one batch transaction, as
+// ExecuteTx runs steps, returning TxMeta alongside the step results. fit
+// gets the results of the steps and the number of the rows of each append,
+// in the order of appends. A batch with appends has no DDL, and can have no
+// step.
+func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Step, appends []Append, fit func([]exec.Result, []uint64) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
 	parsed := make([]*syntax.Parsed, len(steps))
 	pages := make([]exec.PageRequest, len(steps))
 	var hasDDL, hasData bool
@@ -87,6 +108,9 @@ func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Ste
 			return nil, TxMeta{}, AtStep(i, err)
 		}
 		parsed[i] = ps
+	}
+	if hasDDL && len(appends) > 0 {
+		return nil, TxMeta{}, AtAppend(0, -1, dberr.New(reasons.InvalidRequest, "cannot mix a structured AppendBatch with DDL or authentication statements in one ExecuteTx; run DDL and authentication statements in a separate ExecuteTx"))
 	}
 	var target Shard
 	targetShard := shardmap.GlobalID
@@ -106,12 +130,12 @@ func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Ste
 		target = p.router.Global()
 	}
 	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
-		return sp.Processor().executeTxLocal(ctx, tn, steps, parsed, pages, hasDDL, targetShard, fit, key)
+		return sp.Processor().executeTxLocal(ctx, tn, steps, appends, parsed, pages, hasDDL, targetShard, fit, key)
 	}
-	return p.executeTxLocal(ctx, tn, steps, parsed, pages, hasDDL, targetShard, fit, key)
+	return p.executeTxLocal(ctx, tn, steps, appends, parsed, pages, hasDDL, targetShard, fit, key)
 }
 
-func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, steps []Step, parsed []*syntax.Parsed, pages []exec.PageRequest, hasDDL bool, targetShard string, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
+func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, steps []Step, appends []Append, parsed []*syntax.Parsed, pages []exec.PageRequest, hasDDL bool, targetShard string, fit func([]exec.Result, []uint64) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
 	if err := p.begin(kindBatch); err != nil {
 		return nil, TxMeta{}, err
 	}
@@ -119,7 +143,7 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, steps []St
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return nil, TxMeta{}, err
 	}
-	b := &batchRun{req: newRequest(ctx, tn), parsed: parsed, pages: pages, steps: steps, fit: fit}
+	b := &batchRun{req: newRequest(ctx, tn), parsed: parsed, pages: pages, steps: steps, appends: appends, fit: fit}
 	if key != nil {
 		k, err := recordKey(tn, key.Key)
 		if err != nil {
@@ -157,11 +181,12 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, steps []St
 // steps, the steps parsed, and the check of its results before the commit,
 // or nil.
 type batchRun struct {
-	req    *account.Request
-	parsed []*syntax.Parsed
-	pages  []exec.PageRequest
-	steps  []Step
-	fit    func([]exec.Result) error
+	req     *account.Request
+	parsed  []*syntax.Parsed
+	pages   []exec.PageRequest
+	steps   []Step
+	appends []Append
+	fit     func([]exec.Result, []uint64) error
 	// conflicted holds the preconditions of the run that conflicted, which
 	// the next run checks before it runs the batch again.
 	conflicted []txn.Required
@@ -302,10 +327,11 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 	return results, nil
 }
 
-// run runs the steps of the batch b in tx, with the leader lead, and
-// returns the result of each step. Then it checks the results
-// with the fit of b. When a step fails, run returns its error with the index
-// of the step.
+// run runs the steps of the batch b in tx, with the leader lead, and then
+// its appends, and returns the result of each step. Then it checks the
+// results and the numbers of the rows of the appends with the fit of b.
+// When a step fails, run returns its error with the index of the step, and
+// when an append fails, with the index of the append.
 func run(tx *txn.Tx, b batchRun, lead exec.Leader) ([]exec.Result, error) {
 	results := make([]exec.Result, len(b.steps))
 	for i, s := range b.steps {
@@ -319,8 +345,16 @@ func run(tx *txn.Tx, b batchRun, lead exec.Leader) ([]exec.Result, error) {
 		}
 		results[i] = res
 	}
+	appended := make([]uint64, len(b.appends))
+	for i, a := range b.appends {
+		n, err := appendRows(tx, a, lead)
+		if err != nil {
+			return nil, AtAppend(i, -1, err)
+		}
+		appended[i] = n
+	}
 	if b.fit != nil {
-		if err := b.fit(results); err != nil {
+		if err := b.fit(results, appended); err != nil {
 			return nil, err
 		}
 	}
@@ -359,6 +393,29 @@ func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageReq
 		return exec.Result{}, err
 	}
 	return res, nil
+}
+
+// appendRows appends the rows of the structured AppendBatch a in tx, with
+// the leader lead, and returns their number. Its reads of the definitions
+// belong to no statement. When it fails, tx can hold a part of the rows,
+// and must not commit.
+func appendRows(tx *txn.Tx, a Append, lead exec.Leader) (uint64, error) {
+	acct := tx.Statement(-1)
+	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
+	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
+	ins, err := bind.BindAppend(c, tx.Tenant(), a.Table, a.Columns)
+	if err != nil {
+		return 0, err
+	}
+	p, ok := plan.Build(ins).(*plan.Insert)
+	if !ok {
+		return 0, fmt.Errorf("the plan of a structured AppendBatch is not the plan of an INSERT")
+	}
+	n, err := exec.AppendRows(tx, acct, p, a.Rows, lead)
+	if err == nil {
+		err = tx.Failed()
+	}
+	return n, err
 }
 
 // parse parses the statement sql, and checks that the RPC rpc can send it

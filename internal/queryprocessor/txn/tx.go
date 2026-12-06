@@ -32,6 +32,11 @@
 // Request. Internal monotonic row IDs (TakeRowID) use Counter marks without
 // enqueueing SaveNumbers on interactive transactions.
 //
+// The rows of the Append-Only tables are in the Columnar Store. A
+// transaction reads the rows of its snapshot with its own appends and
+// deletions over them, and its commit request carries those as Columnar
+// mutations (columnar.go).
+//
 // A transaction with an idempotency key writes the record of the key at its
 // commit, in the entry of the commit. The Adjudicator fills the commit time
 // and the expiry time of the record with a mark, so the record has the
@@ -83,6 +88,9 @@ type Snapshot interface {
 	// Cursor returns a Cursor of the state. The caller closes it before the
 	// snapshot.
 	Cursor() (Cursor, error)
+	// ColumnarSnapshot reads the rows of the Append-Only tables at the
+	// state.
+	ColumnarSnapshot
 	// Close ends the snapshot.
 	Close() error
 }
@@ -128,6 +136,8 @@ type Tx struct {
 	// and of which tx wrote no row after that, with the tenants of the rows
 	// that it truncated.
 	truncated map[catalog.ObjectID]truncation
+	// columnar holds the writes of tx to the Append-Only tables.
+	columnar columnarWrites
 	// lead gives the object IDs of the new objects of tx, and the numbers
 	// of the counters.
 	lead Leader
@@ -195,7 +205,7 @@ func (t *Tx) Writes() []logentry.Mutation {
 // WroteNothing reports whether t wrote nothing, writes no record of an
 // idempotency key, and writes no counter.
 func (t *Tx) WroteNothing() bool {
-	return t.writes.empty() && t.record == nil && len(t.counterOrder) == 0
+	return t.writes.empty() && t.columnar.empty() && t.record == nil && len(t.counterOrder) == 0
 }
 
 // Record makes the commit of t write the record of an idempotency key: the
@@ -806,6 +816,11 @@ func (t *Tx) Recount() error {
 	}
 	for _, u := range t.counterOrder {
 		writes += int64(len(u.mark.Key) + counterSize(u.mark))
+	}
+	for _, g := range t.columnar.order {
+		for i, p := range g.points {
+			writes += int64(len(p) + len(g.values[i]))
+		}
 	}
 	for _, r := range t.reads.reads {
 		reads += r.size()

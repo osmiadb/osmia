@@ -55,6 +55,21 @@ func params(vs []*osmiav1.Value, where string) ([]types.Value, error) {
 	return out, nil
 }
 
+// rowValues returns the values vs of a row of a structured AppendBatch as
+// Values. where names the row in the messages, such as "the row 2 of the
+// append 1".
+func rowValues(vs []*osmiav1.Value, where string) ([]types.Value, error) {
+	out := make([]types.Value, len(vs))
+	for i, v := range vs {
+		x, err := fromProto(v, 0)
+		if err != nil {
+			return nil, inPlace(err, fmt.Sprintf("the value %d of %s", i+1, where))
+		}
+		out[i] = x
+	}
+	return out, nil
+}
+
 // fromProto returns the value v of osmia.v1 as a Value. depth is the number
 // of the Arrays, Structs, and Maps that hold v.
 func fromProto(v *osmiav1.Value, depth int) (types.Value, error) {

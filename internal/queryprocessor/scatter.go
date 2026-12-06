@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -584,6 +586,24 @@ func (b *metaBindView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.V
 	return nil, nil, false
 }
 func (b *metaBindView) UseTable(catalog.ObjectID, string, string) {}
+func (b *metaBindView) Append(*catalog.Table, []txn.Appended) error {
+	b.mv.wroteOnce()
+	return b.mv.wrote()
+}
+func (b *metaBindView) TruncateColumnar(*catalog.Table, tenant.ID) error {
+	b.mv.wroteOnce()
+	return b.mv.wrote()
+}
+func (b *metaBindView) PurgeColumnar(tenant.ID) error {
+	b.mv.wroteOnce()
+	return b.mv.wrote()
+}
+
+// ScanColumnar fails: the bind and the plan of a query read definitions,
+// and no row of an Append-Only table.
+func (b *metaBindView) ScanColumnar(def *catalog.Table, _ txn.ColumnarScan, _ func(txn.ColumnarRow) error) error {
+	return fmt.Errorf("the bind of a query read the rows of the Append-Only table %d, and it reads no row", def.ID)
+}
 
 func (mv *MultiView) checkExpired() error {
 	mv.expMu.Lock()
@@ -1534,6 +1554,92 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	return &shardSnap{shard: sh, view: view, taken: sh.LeaderTime()}, nil
 }
 
+// SystemColumnar calls fn with each row of the Append-Only table t across
+// the shards that hold its rows, as SystemLookup reads the keys of a table.
+func (mv *MultiView) SystemColumnar(t *catalog.Table, fn func(txn.ColumnarRow) error) error {
+	targets := []Shard{mv.router.Global()}
+	if t.HasTenant() {
+		targets = mv.router.DataShards()
+	}
+	for _, sh := range targets {
+		if sn, ok := mv.byID[sh.ID()]; ok {
+			read := func(f func(txn.ColumnarSnapshot) error) error {
+				if err := mv.checkExpired(); err != nil {
+					return err
+				}
+				return sn.read(func(v View) error { return f(v) })
+			}
+			if err := scanColumnarChunks(read, t, fullColumnarScan, fn); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := scanColumnarTempShard(mv.ctx, mv.acct, sh, t, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// fullColumnarScan is the scan of every row of an Append-Only table.
+var fullColumnarScan = txn.ColumnarScan{TimeMin: math.MinInt64, TimeMax: math.MaxInt64}
+
+// scanColumnarTempShard calls fn with each row of the Append-Only table t on
+// the shard sh, from a snapshot of the shard that it opens and closes, as
+// scanTempShard reads keys.
+func scanColumnarTempShard(ctx context.Context, acct *account.Transaction, sh Shard, t *catalog.Table, fn func(txn.ColumnarRow) error) error {
+	if acct != nil {
+		if err := acct.Check(); err != nil {
+			return err
+		}
+	}
+	sn, err := openTempShardSnapshot(ctx, sh)
+	if err != nil {
+		return err
+	}
+	defer sn.closeView(errQueryEnded)
+	read := func(f func(txn.ColumnarSnapshot) error) error {
+		if acct != nil {
+			if err := acct.Check(); err != nil {
+				return err
+			}
+		}
+		return sn.read(func(v View) error { return f(v) })
+	}
+	return scanColumnarChunks(read, t, fullColumnarScan, fn)
+}
+
+// systemColumnar returns the sysview.ColumnarLookupFunc of a transaction or
+// a query with the tenant ID tn, as systemLookup returns the lookup of the
+// keys: it reads the rows of the shard of the statement through local, and
+// the rows of the other shards from snapshots that it opens.
+func (p *Processor) systemColumnar(ctx context.Context, tn tenant.ID, local access.ColumnarTxn) sysview.ColumnarLookupFunc {
+	localID := p.router.Global().ID()
+	if id, ok := tn.Get(); ok {
+		if sh, err := p.router.ShardForTenant(id); err == nil {
+			localID = sh.ID()
+		}
+	}
+	return func(t *catalog.Table, fn func(txn.ColumnarRow) error) error {
+		targets := []Shard{p.router.Global()}
+		if t.HasTenant() {
+			targets = p.router.DataShards()
+		}
+		for _, sh := range targets {
+			if sh.ID() == localID {
+				if err := local.ScanColumnar(t, fullColumnarScan, fn); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := scanColumnarTempShard(ctx, nil, sh, t, fn); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 // systemLookup returns a sysview.LookupFunc for single-shard transactions and
 // queries so system.tables aggregates table sizes across all relevant shards
 // without recording conflict reads.
@@ -1586,6 +1692,47 @@ func (mv *MultiView) Truncated(catalog.ObjectID, tenant.ID) { mv.wroteOnce() }
 func (mv *MultiView) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
 }
+func (mv *MultiView) Append(*catalog.Table, []txn.Appended) error {
+	mv.wroteOnce()
+	return mv.wrote()
+}
+func (mv *MultiView) TruncateColumnar(*catalog.Table, tenant.ID) error {
+	mv.wroteOnce()
+	return mv.wrote()
+}
+func (mv *MultiView) PurgeColumnar(tenant.ID) error {
+	mv.wroteOnce()
+	return mv.wrote()
+}
+
+// ScanColumnar calls fn with each row of the Append-Only table def in the
+// range of o, in chunks, as queryRead.ScanColumnar does. The rows of a table
+// with no tenant column are on Shard 0. The rows of a table with a tenant
+// column are on the Data Shard of their tenant: the scan of one tenant reads
+// its shard, and the scan of every tenant reads each Data Shard of the
+// query, one after another.
+func (mv *MultiView) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn func(txn.ColumnarRow) error) error {
+	shards := mv.dataShards
+	if !def.HasTenant() {
+		if mv.global == nil {
+			return fmt.Errorf("the query reads the shared Append-Only table %d, and holds no snapshot of Shard 0", def.ID)
+		}
+		shards = []*shardSnap{mv.global}
+	}
+	for _, sn := range shards {
+		read := func(f func(txn.ColumnarSnapshot) error) error {
+			if err := mv.checkExpired(); err != nil {
+				return err
+			}
+			return sn.read(func(v View) error { return f(v) })
+		}
+		if err := scanColumnarChunks(read, def, o, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (mv *MultiView) Tenant() tenant.ID                     { return mv.acct.Request().Tenant() }
 func (mv *MultiView) Time() time.Time                       { return mv.meta.taken }
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string) {}

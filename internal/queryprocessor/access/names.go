@@ -21,6 +21,7 @@ const (
 	KeyTypeUnique     = "UNIQUE"
 	KeyTypeIndex      = "INDEX"
 	KeyTypeRef        = "REF"
+	KeyTypeTimeIndex  = "TIME INDEX"
 )
 
 // KeyName returns the kind of the key k of the table def, as EXPLAIN shows
@@ -52,6 +53,10 @@ func KeyName(def *catalog.Table, k Key, n int) (kind, name string, columns []str
 				kind, ids = KeyTypeRef, []catalog.ColumnID{r.Column}
 				name = columnName(def, r.Column)
 			}
+		}
+	case TimeIndexKey:
+		if def.AppendOnly {
+			kind, ids = KeyTypeTimeIndex, []catalog.ColumnID{def.TimeIndexColumn}
 		}
 	}
 	if n < 0 || n > len(ids) {

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/version"
 )
@@ -53,8 +54,8 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	if len(req.GetStatements()) == 0 {
-		return nil, dberr.New(reasons.InvalidRequest, "the batch has no statement, no emit, and no settlement; a batch has at least one")
+	if len(req.GetStatements()) == 0 && len(req.GetAppends()) == 0 {
+		return nil, dberr.New(reasons.InvalidRequest, "the batch has no statement, no append, no emit, and no settlement; a batch has at least one")
 	}
 	steps := make([]queryprocessor.Step, len(req.GetStatements()))
 	for i, st := range req.GetStatements() {
@@ -64,6 +65,10 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		}
 		steps[i] = step
 	}
+	appends, err := toAppends(req.GetAppends())
+	if err != nil {
+		return nil, err
+	}
 	l, err := s.running()
 	if err != nil {
 		return nil, err
@@ -72,14 +77,17 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	fit := func(results []exec.Result) error {
+	fit := func(results []exec.Result, appended []uint64) error {
 		res = &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(results))}
 		for i, r := range results {
 			res.Results[i] = stepResult(r)
 		}
+		for _, n := range appended {
+			res.Appends = append(res.Appends, &osmiav1.AppendResult{Count: n})
+		}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteTxMeta(ctx, tn, steps, fit, key)
+	_, meta, err := l.ExecuteTxMeta(ctx, tn, steps, appends, fit, key)
 	if err != nil {
 		return nil, s.failed(ctx, err)
 	}
@@ -87,6 +95,25 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		setCatalogVersionHeader(ctx, uint64(meta.CatalogVersion))
 	}
 	return res, nil
+}
+
+// toAppends returns the structured AppendBatches batches as the leader runs
+// them. A value that is not valid fails with the index of its batch and of
+// its row in the metadata.
+func toAppends(batches []*osmiav1.AppendBatch) ([]queryprocessor.Append, error) {
+	out := make([]queryprocessor.Append, len(batches))
+	for i, b := range batches {
+		a := queryprocessor.Append{Table: b.GetTable(), Columns: b.GetColumns(), Rows: make([][]types.Value, len(b.GetRows()))}
+		for j, row := range b.GetRows() {
+			values, err := rowValues(row.GetValues(), fmt.Sprintf("the row %d of the append %d", j+1, i+1))
+			if err != nil {
+				return nil, queryprocessor.AtAppend(i, j, err)
+			}
+			a.Rows[j] = values
+		}
+		out[i] = a
+	}
+	return out, nil
 }
 
 // toStep returns st as the leader runs it. where names the statement in the
@@ -150,8 +177,6 @@ func fitResponse(res proto.Message) error {
 func refuseUnbuiltTxFields(req *osmiav1.ExecuteTxRequest) error {
 	var field string
 	switch {
-	case len(req.GetAppends()) > 0:
-		field = "appends"
 	case len(req.GetEmits()) > 0:
 		field = "emits"
 	case len(req.GetSettlements()) > 0:

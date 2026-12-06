@@ -22,7 +22,8 @@
 // The plan of a query is a tree of nodes, and one function runs the nodes
 // of each type. The file of a node registers its function. The functions
 // are in node.go (the function of a node, and the nodes that no area owns),
-// scan.go, join.go, and sort.go.
+// scan.go, join.go, and sort.go. append.go appends the rows of an INSERT and
+// of a structured AppendBatch to an Append-Only table.
 //
 // A statement counts the rows that it holds in the account of the
 // statement: the rows that it sorts, the changes of an UPDATE, the rows that

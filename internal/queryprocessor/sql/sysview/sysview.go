@@ -17,7 +17,10 @@
 // is no read of its transaction: it decides no conflict, and EXPLAIN shows
 // no row for it. When SystemLookup is set, system.tables reads the data keys
 // of each table through SystemLookup instead of Look so table sizes aggregate
-// across all shards without recording conflicts.
+// across all shards without recording conflicts. The rows of an Append-Only
+// table are in the Columnar Store, and system.tables and
+// system.table_tenants measure them through ColumnarLookup and Columnar in
+// the same way.
 //
 // Read applies the rule of the view to the rows of its reader. A view of
 // the rule AccessTenant has the column tenant, and a transaction with a
@@ -29,6 +32,9 @@
 // statement, so a read that grows with the catalog or with the data stops
 // when the request is canceled, or the transaction holds its snapshot past
 // its limit. A reader holds no row: it passes each row on as it makes it.
+// The reader of system.table_tenants holds the size of each tenant of an
+// Append-Only table until it read the table, in the working memory of the
+// statement: the rows of the tenants are in no order of their tenants.
 //
 // The readers are in files by area: server.go reads system.server, and
 // definitions.go the views of the namespaces, the tables, and their
@@ -40,8 +46,10 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -49,6 +57,11 @@ import (
 // LookupFunc scans the data keys of t in [lower, upper) across all shards
 // that hold rows of t without recording conflict reads.
 type LookupFunc func(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error
+
+// ColumnarLookupFunc calls fn with each row of the Append-Only table t, of
+// every tenant, across the shards that hold its rows, without recording
+// conflict reads.
+type ColumnarLookupFunc func(t *catalog.Table, fn func(txn.ColumnarRow) error) error
 
 // Context is what a reader of a view reads, in one run of a statement.
 type Context struct {
@@ -61,6 +74,12 @@ type Context struct {
 	// SystemLookup, when non-nil, reads table data keys for system.tables
 	// across all relevant shards without recording conflict reads.
 	SystemLookup LookupFunc
+	// Columnar reads the rows of the Append-Only tables as the statement
+	// reads them, and records no read. ColumnarLookup, when non-nil, reads
+	// the rows of an Append-Only table for system.tables across all the
+	// shards that hold them, as SystemLookup reads the keys of a table.
+	Columnar       access.ColumnarTxn
+	ColumnarLookup ColumnarLookupFunc
 	// Tenant is the tenant ID of the transaction, or the zero ID when it
 	// has none.
 	Tenant tenant.ID

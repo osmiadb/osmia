@@ -36,6 +36,13 @@ type state struct {
 
 func newState() *state { return &state{keys: map[string][]byte{}, rowIDs: map[string]uint64{}} }
 
+func (s *state) Append(*catalog.Table, []txn.Appended) error { return nil }
+func (s *state) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarRow) error) error {
+	return nil
+}
+func (s *state) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }
+func (s *state) PurgeColumnar(tenant.ID) error                    { return nil }
+
 func (s *state) Get(_ txn.Source, key []byte) ([]byte, bool, error) { return s.get(key) }
 
 func (s *state) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {

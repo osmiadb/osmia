@@ -661,13 +661,22 @@ type Delete struct {
 type CreateTable struct {
 	At          int
 	IfNotExists bool
+	// AppendOnly is true for CREATE APPEND ONLY TABLE.
+	AppendOnly  bool
 	Name        *ObjectName
 	Columns     []*ColumnDef
 	Constraints []*Constraint
 	Indexes     []*IndexDef
-	// TenantKeys are the columns of the TENANT KEY declarations, in their
-	// order. A valid statement has at most one.
-	TenantKeys []*Ident
+	// TenantKeys are the columns of the TENANT KEY declarations, and
+	// TimeIndexes the columns of the TIME INDEX declarations, in their
+	// order. A valid statement has at most one TENANT KEY, and an
+	// Append-Only table exactly one TIME INDEX.
+	TenantKeys  []*Ident
+	TimeIndexes []*Ident
+	// TTL is the expression of TTL after the columns, and nil when the
+	// statement has none. TTLAt is the offset of the word TTL.
+	TTL   Expr
+	TTLAt int
 }
 
 // IndexDef defines a single-column inline index inside CREATE TABLE:
@@ -690,6 +699,11 @@ type ColumnDef struct {
 	// Generated in the statement, from the start of their first token to
 	// the end of their last token.
 	DefaultText, GeneratedText string
+	// TTL and TTLSet are the expressions of TTL <expression> SET
+	// <expression> of the column, and nil when the column has none. TTLAt
+	// is the offset of the word TTL.
+	TTL, TTLSet Expr
+	TTLAt       int
 }
 
 // ConstraintKind is the kind of a constraint.
@@ -802,8 +816,14 @@ func (n *Delete) Kind() statements.Kind {
 	return statements.Delete
 }
 
-// Kind returns statements.CreateTable.
-func (*CreateTable) Kind() statements.Kind { return statements.CreateTable }
+// Kind returns statements.CreateTable, or statements.CreateAppendOnlyTable
+// for CREATE APPEND ONLY TABLE.
+func (n *CreateTable) Kind() statements.Kind {
+	if n.AppendOnly {
+		return statements.CreateAppendOnlyTable
+	}
+	return statements.CreateTable
+}
 
 // Kind returns statements.DropTable.
 func (*DropTable) Kind() statements.Kind { return statements.DropTable }

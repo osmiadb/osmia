@@ -32,6 +32,9 @@ import (
 func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := p.Table.Table
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
+	if t.Def.AppendOnly {
+		return r.appendRows(p, env)
+	}
 	if p.OnConflict != nil {
 		return r.upsert(p, env)
 	}
@@ -111,25 +114,8 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 // CHECK_VIOLATION when the row breaks a CHECK constraint of the table.
 func (r *run) insertRow(p *plan.Insert, values []types.Value, env *bind.Env) (access.Row, error) {
 	t := p.Table.Table
-	row := make([]types.Value, len(t.Def.Columns))
-	for j, v := range values {
-		row[p.Targets[j]] = v
-	}
-	if p.Tenant != nil {
-		v, err := p.Tenant.Eval(nil, env)
-		if err != nil {
-			return access.Row{}, err
-		}
-		row[p.Targets[len(p.Targets)-1]] = v
-	}
-	for _, d := range p.Defaults {
-		v, err := d.Value.Eval(nil, env)
-		if err != nil {
-			return access.Row{}, err
-		}
-		row[d.Pos] = v
-	}
-	if err := r.number(t, p.AutoIncrement, row); err != nil {
+	row, err := r.filledRow(p, values, env)
+	if err != nil {
 		return access.Row{}, err
 	}
 	next, err := encodeRow(t, row, p.Generated, env)
@@ -137,6 +123,38 @@ func (r *run) insertRow(p *plan.Insert, values []types.Value, env *bind.Env) (ac
 		return access.Row{}, err
 	}
 	return next, checkRow(p.Table, next.Values, env)
+}
+
+// filledRow returns the values of the row that an INSERT writes for the
+// values of its targets, values, before its generated columns: with the
+// tenant ID of the transaction when the INSERT fills the tenant column, the
+// DEFAULT of each column that the INSERT does not write, evaluated for the
+// row, and the next number of each AUTO_INCREMENT column that it does not
+// write.
+func (r *run) filledRow(p *plan.Insert, values []types.Value, env *bind.Env) ([]types.Value, error) {
+	t := p.Table.Table
+	row := make([]types.Value, len(t.Def.Columns))
+	for j, v := range values {
+		row[p.Targets[j]] = v
+	}
+	if p.Tenant != nil {
+		v, err := p.Tenant.Eval(nil, env)
+		if err != nil {
+			return nil, err
+		}
+		row[p.Targets[len(p.Targets)-1]] = v
+	}
+	for _, d := range p.Defaults {
+		v, err := d.Value.Eval(nil, env)
+		if err != nil {
+			return nil, err
+		}
+		row[d.Pos] = v
+	}
+	if err := r.number(t, p.AutoIncrement, row); err != nil {
+		return nil, err
+	}
+	return row, nil
 }
 
 // number gives each AUTO_INCREMENT column of auto in the row row of the
@@ -340,7 +358,8 @@ func (r *run) truncateTable(p *plan.TruncateTable, env *bind.Env) (Result, error
 
 // purgeTenant runs the plan p of a PURGE TENANT. It removes the rows of the
 // tenant in each table with a tenant column that exists at the commit, as
-// ranges of keys, so it reads no row, and uses no table. The rows that the
+// ranges of keys and as deletions of the rows of the Append-Only tables in
+// the Columnar Store, so it reads no row, and uses no table. The rows that the
 // transaction writes after it stay. The statement has no count.
 func (r *run) purgeTenant(p *plan.PurgeTenant, env *bind.Env) (Result, error) {
 	id, err := r.namedTenant(p.Tenant, "PURGE TENANT", env)
@@ -348,6 +367,9 @@ func (r *run) purgeTenant(p *plan.PurgeTenant, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if err := r.tx.DeleteRanges(access.PurgeTenant(id)); err != nil {
+		return Result{}, err
+	}
+	if err := r.tx.PurgeColumnar(id); err != nil {
 		return Result{}, err
 	}
 	return Result{}, nil

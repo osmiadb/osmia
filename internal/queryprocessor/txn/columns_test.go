@@ -3,6 +3,7 @@ package txn
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -10,7 +11,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // fromRows is a table in a test whose put replaces the row at from.
@@ -129,7 +133,7 @@ func TestACommitAfterTheDropOfAColumnThatItWroteFails(t *testing.T) {
 	tx := New(newSnapshot(3, definition(t, 7, 3)...), &counter{}, request(t))
 	tx.Statement(0)
 	tx.UseTable(7, "public", "t")
-	tx.UseColumns(def, "public", "t", nil, []catalog.ColumnID{1, 2})
+	tx.UseColumns(def, "public", "t", ColumnUse{Written: []catalog.ColumnID{1, 2}})
 	tx.PutRow([]byte("\x7fr"), []byte("v"), fromRows{def: def})
 	tx.Require(wroteTable{id: 7})
 	req, failure, err := tx.Request()
@@ -166,10 +170,10 @@ func TestACommitAfterTheDropOfAColumnThatItReadConflicts(t *testing.T) {
 	tx := New(newSnapshot(3, definition(t, 7, 3)...), &counter{}, request(t))
 	tx.Statement(0)
 	tx.UseTable(7, "public", "t")
-	tx.UseColumns(def, "public", "t", []catalog.ColumnID{1}, nil)
+	tx.UseColumns(def, "public", "t", ColumnUse{Read: []catalog.ColumnID{1}})
 	tx.Statement(1)
 	tx.UseTable(7, "public", "t")
-	tx.UseColumns(def, "public", "t", []catalog.ColumnID{1, 2}, nil)
+	tx.UseColumns(def, "public", "t", ColumnUse{Read: []catalog.ColumnID{1, 2}})
 	tx.Put([]byte("\x7felsewhere"), []byte("v"))
 	req, _, err := tx.Request()
 	if err != nil {
@@ -186,6 +190,218 @@ func TestACommitAfterTheDropOfAColumnThatItReadConflicts(t *testing.T) {
 	want := Conflicted{Step: 1, InStep: true, Name: ReadName{Definition: true, Schema: "public", Object: "t"}, Named: true}
 	if d.Read.Step != want.Step || !d.Read.InStep || d.Read.Name.Schema != "public" || d.Read.Name.Object != "t" || !d.Read.Name.Definition || !d.Read.Named {
 		t.Errorf("the conflict names %+v, want %+v", d.Read, want)
+	}
+}
+
+// partsTable returns the definition of the table 7 with the columns c1
+// INT64, its key, c2 STRING DEFAULT 'x', c3 INT64 AS (c1 * 2) STORED, c4
+// TIMESTAMP('Asia/Tokyo'), c5 Struct(a INT64, b Nullable(STRING)), and c6
+// Nullable(TIMESTAMP('Asia/Tokyo')), as edit changes it.
+func partsTable(t *testing.T, edit func(d *catalog.Table) error) *catalog.Table {
+	t.Helper()
+	tokyo, err := timeval.LoadZone("Asia/Tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullString, err := types.NullableOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shape, err := types.StructOf([]types.Field{{Name: "a", Type: types.Of(types.Int64)}, {Name: "b", Type: nullString}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullTokyo, err := types.NullableOf(types.TimestampIn(tokyo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := catalog.NewTable(7)
+	for i, typ := range []types.Type{types.Of(types.Int64), types.Of(types.String), types.Of(types.Int64), types.TimestampIn(tokyo), shape, nullTokyo} {
+		if _, err := d.AddColumn(fmt.Sprintf("c%d", i+1), typ); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.Columns[1].Default = &catalog.Expression{SQL: "'x'"}
+	d.Columns[2].Generated = &catalog.Expression{SQL: "c1 * 2"}
+	if err := d.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit(d); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// descriptorOf returns the key and the value of the definition d.
+func descriptorOf(t *testing.T, d *catalog.Table) []string {
+	t.Helper()
+	value, err := catalog.EncodeDescriptor(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []string{string(catalog.DescriptorKey(d.ID)), string(value)}
+}
+
+// usesParts returns a transaction on the table of partsTable that used,
+// in its statements 0 to 3, the DEFAULT of c2 and of c6, the expression of
+// c3, the column c4, which it read, and the column c5, which it wrote by its
+// name, and that wrote elsewhere, with its request.
+func usesParts(t *testing.T) (*Tx, commitrequest.Request) {
+	t.Helper()
+	def := partsTable(t, func(*catalog.Table) error { return nil })
+	tx := New(newSnapshot(3, descriptorOf(t, def)...), &counter{}, request(t))
+	for step, use := range []ColumnUse{
+		{Defaults: []catalog.ColumnID{2, 6}},
+		{Generated: []catalog.ColumnID{3}},
+		{Read: []catalog.ColumnID{4}},
+		{Written: []catalog.ColumnID{5}},
+	} {
+		tx.Statement(step)
+		tx.UseTable(7, "public", "t")
+		tx.UseColumns(def, "public", "t", use)
+	}
+	tx.Put([]byte("\x7felsewhere"), []byte("v"))
+	req, _, err := tx.Request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tx, req
+}
+
+// A transaction that wrote conflicts at its commit on the definition of a
+// table, with the first statement whose use the change breaks, when a
+// change after its snapshot changed a part of the definition of a column
+// that a statement used: the DEFAULT of a column that it left out, the
+// expression of a generated column of the rows that it wrote, and the type
+// of each column that it used, with the time zone and the fields of a
+// Struct. A change of a part that no statement used is no conflict, and so
+// is a rename, which changes the text of a generated expression and keeps
+// what it computes, the drop of a column whose DEFAULT alone a statement
+// used, and a change of the type of a column with no DEFAULT that a
+// statement left out, which gets NULL in each type.
+func TestACommitAfterAChangeOfAPartOfAColumnThatItUsedConflicts(t *testing.T) {
+	nullString, err := types.NullableOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		edit func(d *catalog.Table) error
+		// step is the statement of the conflict, or -1 for no conflict.
+		step int
+	}{
+		{"a new DEFAULT of a column that no statement left out", func(d *catalog.Table) error {
+			d.Columns[3].Default = &catalog.Expression{SQL: "'2026-01-15T09:00:00'"}
+			return nil
+		}, -1},
+		{"a rename of the column that a generated expression reads", func(d *catalog.Table) error {
+			d.Columns[0].Name = "k"
+			d.Columns[2].Generated = &catalog.Expression{SQL: "k * 2"}
+			return nil
+		}, -1},
+		{"a drop of the column whose DEFAULT a statement used", func(d *catalog.Table) error {
+			d.Columns = slices.Delete(d.Columns, 1, 2)
+			return nil
+		}, -1},
+		{"a time zone of a column with no DEFAULT that a statement left out", func(d *catalog.Table) error {
+			d.Columns[5].Type = typestest.Nullable(types.Of(types.Timestamp))
+			return nil
+		}, -1},
+		{"a DEFAULT of a column with none that a statement left out", func(d *catalog.Table) error {
+			d.Columns[5].Default = &catalog.Expression{SQL: "'2026-01-15T09:00:00'"}
+			return nil
+		}, 0},
+		{"SET DEFAULT", func(d *catalog.Table) error {
+			d.Columns[1].Default = &catalog.Expression{SQL: "'y'"}
+			return nil
+		}, 0},
+		{"DROP DEFAULT", func(d *catalog.Table) error {
+			d.Columns[1].Default = nil
+			return nil
+		}, 0},
+		{"a type of the column whose DEFAULT a statement used", func(d *catalog.Table) error {
+			d.Columns[1].Type = nullString
+			return nil
+		}, 0},
+		{"DROP EXPRESSION", func(d *catalog.Table) error {
+			d.Columns[2].Generated = nil
+			return nil
+		}, 1},
+		{"a time zone of a column that a statement read", func(d *catalog.Table) error {
+			d.Columns[3].Type = types.Of(types.Timestamp)
+			return nil
+		}, 2},
+		{"a drop of a column that a statement read", func(d *catalog.Table) error {
+			d.Columns = slices.Delete(d.Columns, 3, 4)
+			return nil
+		}, 2},
+		{"RENAME FIELD of a column that a statement wrote", func(d *catalog.Table) (err error) {
+			d.Columns[4].Type, err = d.Columns[4].Type.RenameStructField([]string{"b"}, "bb")
+			return err
+		}, 3},
+		{"DROP FIELD of a column that a statement wrote", func(d *catalog.Table) (err error) {
+			d.Columns[4].Type, err = d.Columns[4].Type.DropStructField([]string{"b"})
+			return err
+		}, 3},
+		{"DROP FIELD and ADD FIELD of the same name and type", func(d *catalog.Table) (err error) {
+			c := &d.Columns[4]
+			if c.Type, err = c.Type.DropStructField([]string{"b"}); err != nil {
+				return err
+			}
+			c.Type, c.MaxFieldID, err = c.Type.AddStructField([]string{"b"}, nullString, c.MaxFieldID)
+			return err
+		}, 3},
+	} {
+		tx, req := usesParts(t)
+		after := newSnapshot(9, descriptorOf(t, partsTable(t, c.edit))...)
+		_, err := tx.BuildAgain(req, after, catalog.NewVersions().Take(6), &changeRecorder{})
+		if c.step < 0 {
+			if err != nil {
+				t.Errorf("BuildAgain after %s: %v", c.name, err)
+			}
+			continue
+		}
+		d, ok := errors.AsType[DefinitionChanged](err)
+		if !ok || d.Read.Step != c.step || !d.Read.InStep || !d.Read.Named || !d.Read.Name.Definition || d.Read.Name.Schema != "public" || d.Read.Name.Object != "t" {
+			t.Errorf("BuildAgain after %s = %v, want DefinitionChanged on the definition of public.t at the statement %d", c.name, err, c.step)
+		}
+	}
+}
+
+// A transaction that wrote nothing but the record of its idempotency key
+// completes on its snapshot, as a transaction that wrote nothing does: a
+// change of a part of a column that it read, and the drop of the column,
+// are no conflict, and the request has the catalog version of the commit.
+func TestACommitOfATransactionThatWroteOnlyItsRecordFollowsNoChange(t *testing.T) {
+	def := partsTable(t, func(*catalog.Table) error { return nil })
+	for _, edit := range []func(d *catalog.Table) error{
+		func(d *catalog.Table) error {
+			d.Columns[3].Type = types.Of(types.Timestamp)
+			return nil
+		},
+		func(d *catalog.Table) error {
+			d.Columns = slices.Delete(d.Columns, 3, 4)
+			return nil
+		},
+	} {
+		tx := New(newSnapshot(3, descriptorOf(t, def)...), &counter{}, request(t))
+		tx.Statement(0)
+		tx.UseTable(7, "public", "t")
+		tx.UseColumns(def, "public", "t", ColumnUse{Read: []catalog.ColumnID{4}})
+		if err := tx.Record(commitrequest.Mark{Key: []byte("\x05\x00k"), Value: commitrequest.LeaderTime}, nil); err != nil {
+			t.Fatal(err)
+		}
+		req, _, err := tx.Request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := tx.BuildAgain(req, newSnapshot(9, descriptorOf(t, partsTable(t, edit))...), catalog.NewVersions().Take(6), &changeRecorder{})
+		if err != nil {
+			t.Fatalf("BuildAgain of a transaction that wrote only its record: %v", err)
+		}
+		if again.Catalog != 6 || len(again.Marks) != 1 || len(again.Mutations) != 0 {
+			t.Errorf("the request built again has the catalog %d, %d marks, and %d mutations; want 6, the mark of the record, and none", again.Catalog, len(again.Marks), len(again.Mutations))
+		}
 	}
 }
 

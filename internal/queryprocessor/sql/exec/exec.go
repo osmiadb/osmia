@@ -93,13 +93,14 @@ type Txn interface {
 	// conflicts at its commit when a transaction that committed after its
 	// snapshot dropped the table, and the conflict names the table.
 	UseTable(id catalog.ObjectID, schema, object string)
-	// UseColumns records that a statement read the columns read and wrote
-	// the columns written of the table def, whose namespace and name are
-	// schema and object. The commit of a transaction that wrote a column
-	// that a transaction that committed after its snapshot dropped fails
-	// with OBJECT_NOT_FOUND, and the commit of a transaction that read such
-	// a column, and wrote, conflicts on the definition of the table.
-	UseColumns(def *catalog.Table, schema, object string, read, written []catalog.ColumnID)
+	// UseColumns records that a statement used the columns of the table
+	// def, whose namespace and name are schema and object, as use says. The
+	// commit of a transaction that wrote a column by its name that a
+	// transaction that committed after its snapshot dropped fails with
+	// OBJECT_NOT_FOUND. The commit of a transaction that wrote, and that
+	// read such a column, or used a part of the definition of a column that
+	// such a transaction changed, conflicts on the definition of the table.
+	UseColumns(def *catalog.Table, schema, object string, use txn.ColumnUse)
 	// DeleteRanges removes the ranges that r builds in the catalog of the
 	// transaction. The commit builds them again in the catalog of the
 	// commit when the catalog changed after the snapshot.
@@ -302,32 +303,65 @@ func newRun(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, 
 // useTables records that the statement of the plan p uses the definition of
 // each table and of each Stream that it scans, and of each table that a
 // path of it reads. It records the columns of each of those tables that the
-// statement reads, and of the table of an INSERT, which RETURNING reads, and
+// statement reads, and of the table of an INSERT, which RETURNING reads,
+// with the columns that the expressions of the generated columns read, and
 // the columns that an INSERT or an UPDATE writes: the columns that the
 // statement names, whose drop makes the statement fail with
-// OBJECT_NOT_FOUND in the order of the commits.
+// OBJECT_NOT_FOUND in the order of the commits. It also records the columns
+// whose DEFAULT an INSERT uses, the columns that it leaves out, and the
+// generated columns whose expressions an INSERT or an UPDATE computes.
 func useTables(tx Txn, p plan.Plan) {
 	for _, s := range plan.Scans(p) {
 		tx.UseTable(s.Table.Def.ID, s.Table.Schema, s.Table.Object)
-		tx.UseColumns(s.Table.Def, s.Table.Schema, s.Table.Object, readColumns(s.Table), nil)
+		tx.UseColumns(s.Table.Def, s.Table.Schema, s.Table.Object, txn.ColumnUse{Read: readColumns(s.Table)})
 	}
 	for _, s := range plan.StreamScans(p) {
 		tx.UseStream(s.Stream.Def.ID, s.Stream.Schema, s.Stream.Object)
 	}
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)
-		tx.UseColumns(path.Target.Def, path.Target.Schema, path.Target.Object, readColumns(path.Target), nil)
+		tx.UseColumns(path.Target.Def, path.Target.Schema, path.Target.Object, txn.ColumnUse{Read: readColumns(path.Target)})
 	}
 	switch p := p.(type) {
 	case *plan.Insert:
+		def := p.Table.Def
 		targets := p.Targets
 		if p.OnConflict != nil && p.OnConflict.Update != nil {
 			targets = append(slices.Clip(targets), p.OnConflict.Update.Targets...)
 		}
-		tx.UseColumns(p.Table.Def, p.Table.Schema, p.Table.Object, readColumns(p.Table), columnIDs(p.Table.Def, targets))
+		tx.UseColumns(def, p.Table.Schema, p.Table.Object, txn.ColumnUse{
+			Read:      readColumns(p.Table),
+			Written:   columnIDs(def, targets),
+			Defaults:  leftOut(def, p.Targets),
+			Generated: generatedIDs(def, p.Generated),
+		})
 	case *plan.Update:
-		tx.UseColumns(p.Scan.Table.Def, p.Scan.Table.Schema, p.Scan.Table.Object, nil, columnIDs(p.Scan.Table.Def, p.Targets))
+		def := p.Scan.Table.Def
+		tx.UseColumns(def, p.Scan.Table.Schema, p.Scan.Table.Object, txn.ColumnUse{Written: columnIDs(def, p.Targets), Generated: generatedIDs(def, p.Generated)})
 	}
+}
+
+// leftOut returns the IDs of the columns of def that an INSERT into the
+// columns at the positions targets leaves out, other than the generated
+// columns: the INSERT gives them their DEFAULT.
+func leftOut(def *catalog.Table, targets []int) []catalog.ColumnID {
+	var ids []catalog.ColumnID
+	for pos, c := range def.Columns {
+		if c.Generated == nil && !slices.Contains(targets, pos) {
+			ids = append(ids, c.ID)
+		}
+	}
+	return ids
+}
+
+// generatedIDs returns the IDs of the columns of def that the expressions
+// generated compute.
+func generatedIDs(def *catalog.Table, generated []bind.ColumnExpr) []catalog.ColumnID {
+	ids := make([]catalog.ColumnID, len(generated))
+	for i, g := range generated {
+		ids[i] = def.Columns[g.Pos].ID
+	}
+	return ids
 }
 
 // readColumns returns the IDs of the columns of t that the statement reads:

@@ -552,7 +552,7 @@ func (s *Store) Append(id, position uint64, events [][]byte) error {
 		return err
 	}
 	for i, ev := range events {
-		if len(ev) > maxEventSize {
+		if int64(len(ev)) > maxEventSize {
 			return fmt.Errorf("append %d events to stream %d at position %d: event %d has %d bytes, more than the %d bytes of a record", len(events), id, position, i, len(ev), int64(maxEventSize))
 		}
 	}

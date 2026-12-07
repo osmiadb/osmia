@@ -61,7 +61,7 @@ type compaction struct {
 }
 
 // remove removes what is ready to go, makes the removals durable, and
-// returns the compactions that are ready, whose segments it marks.
+// returns the compactions that are ready.
 func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

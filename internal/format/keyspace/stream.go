@@ -99,9 +99,10 @@ const (
 
 // StreamOwner is an owner of the positions of a Stream on a shard, in a key
 // of the lowest positions of the live events: the events of a tenant, or a
-// Consumer that holds positions for a tenant. The zero value is no owner.
+// Consumer that holds positions for a tenant. The zero value is the owner of
+// the events of a tenant, StreamOwnerTenant.
 type StreamOwner struct {
-	kind       byte
+	consumer   bool
 	consumerID uint64
 }
 
@@ -113,17 +114,17 @@ const (
 
 // StreamOwnerTenant is the owner of the events of a tenant, or of the events
 // with no tenant.
-var StreamOwnerTenant = StreamOwner{kind: streamOwnerTenantKind}
+var StreamOwnerTenant = StreamOwner{}
 
 // StreamOwnerConsumer returns the owner of the positions that the Consumer
 // consumerID holds for a tenant.
 func StreamOwnerConsumer(consumerID uint64) StreamOwner {
-	return StreamOwner{kind: streamOwnerConsumerKind, consumerID: consumerID}
+	return StreamOwner{consumer: true, consumerID: consumerID}
 }
 
 // Consumer returns the Consumer of o, and false when o is not a Consumer.
 func (o StreamOwner) Consumer() (consumerID uint64, ok bool) {
-	return o.consumerID, o.kind == streamOwnerConsumerKind
+	return o.consumerID, o.consumer
 }
 
 // The sizes of the fixed values of the keys of the kinds stream_event and
@@ -492,18 +493,13 @@ func StreamShardSchedSpan(streamID uint64) Span {
 }
 
 // StreamShardMinPosKey returns the key of the lowest position pos of a live
-// event of the owner of positions of the stream. It panics for the zero
-// StreamOwner, which is no owner.
+// event of the owner of positions of the stream.
 func StreamShardMinPosKey(streamID uint64, pos uint64, owner StreamOwner) []byte {
 	key := binary.BigEndian.AppendUint64(append(StreamMetaPrefix(streamID), streamShardMinPosMark), pos)
-	switch owner.kind {
-	case streamOwnerTenantKind:
-		return append(key, owner.kind)
-	case streamOwnerConsumerKind:
-		return binary.BigEndian.AppendUint64(append(key, owner.kind), owner.consumerID)
-	default:
-		panic("keyspace: the key of the lowest position of the live events of no owner")
+	if owner.consumer {
+		return binary.BigEndian.AppendUint64(append(key, streamOwnerConsumerKind), owner.consumerID)
 	}
+	return append(key, streamOwnerTenantKind)
 }
 
 // DecodeStreamShardMinPosKey reads a key that StreamShardMinPosKey made. It

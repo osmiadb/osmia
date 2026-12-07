@@ -63,7 +63,8 @@ func Cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN)
 func cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN) error {
 	// keep holds the root of each stream that has a position.
 	keep := map[uint64]StreamRoot{}
-	for id, root := range roots {
+	for _, id := range slices.Sorted(maps.Keys(roots)) {
+		root := roots[id]
 		if root.End > 0 {
 			keep[id] = root
 		}

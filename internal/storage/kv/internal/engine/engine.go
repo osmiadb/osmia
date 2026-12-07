@@ -275,6 +275,7 @@ func (e *Engine) signal() {
 func (e *Engine) wait() {
 	ch := e.changed
 	e.mu.Unlock()
+	//detcheck:allow waits for a flush or break signal; state does not depend on select order
 	select {
 	case <-ch:
 	case <-e.broken:

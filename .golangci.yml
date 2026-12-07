@@ -23,13 +23,11 @@ linters:
       rules:
         statemachine:
           files:
-            - "**/internal/storage/statemachine/**"
-            # TestMain ends the test binary with os.Exit. It runs no code of
-            # the state machine.
-            - "!**/internal/storage/statemachine/testmain_test.go"
-            # The State Machine decodes the entries with this package.
-            - "**/internal/format/logentry/**"
-            - "!**/internal/format/logentry/testmain_test.go"
+            - "**/internal/storage/**"
+            - "**/internal/format/**"
+            - "!**/*_test.go"
+            - "!**/internal/storage/kv/kvtest/**"
+            - "!**/internal/storage/internal/fuzzcheck/**"
           deny:
             - pkg: os
               desc: the state machine must be deterministic
@@ -110,8 +108,8 @@ linters:
           msg: read and wait on time through the clock abstraction
         - pattern: ^fmt\.Print.*$
           msg: write output through an explicit writer
-        # The exclusions below keep this rule only in internal/storage/statemachine and
-        # internal/format/logentry.
+        # The exclusions below keep this rule in internal/storage and
+        # internal/format (excluding tests and test helpers).
         - pattern: ^uuid\.New.*$
           msg: the state machine generates no UUID; the leader generates it
         # The process decides the memory limit once, and passes it down in
@@ -139,7 +137,11 @@ linters:
           msg: inspect type layout only; do not use unsafe pointer, slice, or string conversions
   exclusions:
     rules:
-      - path-except: internal/(storage/statemachine|format/logentry)/
+      - path-except: internal/(storage|format)/
+        linters:
+          - forbidigo
+        text: uuid\.New
+      - path: (_test\.go|internal/storage/(kv/kvtest|internal/fuzzcheck)/)
         linters:
           - forbidigo
         text: uuid\.New

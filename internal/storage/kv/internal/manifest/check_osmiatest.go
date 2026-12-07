@@ -3,7 +3,10 @@
 package manifest
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
@@ -53,9 +56,5 @@ func (d *Dir) CheckNames(opened bool) error {
 func (d *Dir) HeldStates() []*State {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	out := make([]*State, 0, len(d.states))
-	for s := range d.states {
-		out = append(out, s)
-	}
-	return out
+	return slices.SortedFunc(maps.Keys(d.states), func(a, b *State) int { return cmp.Compare(a.gen, b.gen) })
 }

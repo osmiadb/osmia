@@ -494,12 +494,11 @@ func (s *Store) Streams() []uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var ids []uint64
-	for id, st := range s.streams {
-		if st.end > 0 {
+	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
+		if s.streams[id].end > 0 {
 			ids = append(ids, id)
 		}
 	}
-	slices.Sort(ids)
 	return ids
 }
 

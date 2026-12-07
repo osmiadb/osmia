@@ -2,7 +2,9 @@ package cache
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -39,15 +41,14 @@ type FilePool struct {
 	head, tail *openFile
 	// open is the total number of open files across all attached stores.
 	open   int
-	stores map[*Files]struct{}
+	stores []*Files
 }
 
 // NewFilePool returns a FilePool that keeps at most limit unused files open
 // across all attached stores.
 func NewFilePool(limit int) *FilePool {
 	return &FilePool{
-		max:    max(limit, 0),
-		stores: map[*Files]struct{}{},
+		max: max(limit, 0),
 	}
 }
 
@@ -62,7 +63,7 @@ func (p *FilePool) Attach(store uint32, fsys *disk.FS, dir string) *Files {
 		files: map[base.FileName]*openFile{},
 	}
 	p.mu.Lock()
-	p.stores[f] = struct{}{}
+	p.stores = append(p.stores, f)
 	p.mu.Unlock()
 	return f
 }
@@ -88,12 +89,12 @@ func (p *FilePool) Close() error {
 		p.open--
 		toClose = append(toClose, of)
 	}
-	for f := range p.stores {
-		for _, of := range f.files {
-			f.forget(of)
+	for _, f := range p.stores {
+		for _, name := range slices.SortedFunc(maps.Keys(f.files), base.FileName.Compare) {
+			f.forget(f.files[name])
 		}
 	}
-	clear(p.stores)
+	p.stores = nil
 	p.mu.Unlock()
 	var first error
 	for _, of := range toClose {
@@ -325,7 +326,8 @@ func (f *Files) Close() error {
 	p := f.pool
 	p.mu.Lock()
 	var toClose []*openFile
-	for _, of := range f.files {
+	for _, name := range slices.SortedFunc(maps.Keys(f.files), base.FileName.Compare) {
+		of := f.files[name]
 		f.forget(of)
 		if of.refs == 0 && of.r != nil {
 			p.unlink(of)
@@ -334,7 +336,9 @@ func (f *Files) Close() error {
 			toClose = append(toClose, of)
 		}
 	}
-	delete(p.stores, f)
+	if i := slices.Index(p.stores, f); i >= 0 {
+		p.stores = slices.Delete(p.stores, i, i+1)
+	}
 	p.mu.Unlock()
 	return closeEvicted(f, toClose)
 }

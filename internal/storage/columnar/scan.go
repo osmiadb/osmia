@@ -6,6 +6,7 @@ import (
 	"container/heap"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 
@@ -239,12 +240,11 @@ func (sn *Snapshot) newDayCursor(table uint64, lo, hi int32, reverse bool) *dayC
 	if reverse {
 		c.at = int64(hi)
 	}
-	for k := range sn.v.mem {
+	for _, k := range slices.SortedFunc(maps.Keys(sn.v.mem), dayKey.compare) {
 		if k.table == table && k.day >= lo && k.day <= hi {
 			c.mem = append(c.mem, k.day)
 		}
 	}
-	slices.Sort(c.mem)
 	if reverse {
 		slices.Reverse(c.mem)
 	}
@@ -1020,7 +1020,8 @@ func (sn *Snapshot) Tables() ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
-	for k, mv := range sn.v.mem {
+	for _, k := range slices.SortedFunc(maps.Keys(sn.v.mem), dayKey.compare) {
+		mv := sn.v.mem[k]
 		for i := range mv.part.rows {
 			if sn.v.visible(k, &mv.part.rows[i], sn.lsn) {
 				seen[k.table] = true
@@ -1028,12 +1029,7 @@ func (sn *Snapshot) Tables() ([]uint64, error) {
 			}
 		}
 	}
-	out := make([]uint64, 0, len(seen))
-	for id := range seen {
-		out = append(out, id)
-	}
-	slices.Sort(out)
-	return out, nil
+	return slices.Sorted(maps.Keys(seen)), nil
 }
 
 // Partition is the rows of one table in one UTC day.
@@ -1069,7 +1065,8 @@ func (sn *Snapshot) Partitions(table uint64) ([]Partition, error) {
 		x.MaxTime = max(x.MaxTime, p.TimeMax)
 		x.Rows += p.Rows
 	}
-	for k, mv := range sn.v.mem {
+	for _, k := range slices.SortedFunc(maps.Keys(sn.v.mem), dayKey.compare) {
+		mv := sn.v.mem[k]
 		if k.table != table || (mv.flushed && listed[mv.into]) {
 			continue
 		}
@@ -1082,10 +1079,9 @@ func (sn *Snapshot) Partitions(table uint64) ([]Partition, error) {
 		}
 	}
 	out := make([]Partition, 0, len(by))
-	for _, p := range by {
-		out = append(out, *p)
+	for _, d := range slices.Sorted(maps.Keys(by)) {
+		out = append(out, *by[d])
 	}
-	slices.SortFunc(out, func(a, b Partition) int { return cmp.Compare(a.Day, b.Day) })
 	return out, nil
 }
 

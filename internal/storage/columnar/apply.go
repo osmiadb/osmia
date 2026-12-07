@@ -79,9 +79,9 @@ func CheckAlter(i, n int, a logentry.ColumnarAlterTable) error {
 // column of TIME INDEX, or a column of another kind than the MemPart of its
 // day or an append before it. Only the owner calls it.
 func (s *Store) CheckAppends(apps []*Append) error {
-	seen := map[dayKey]*memPart{}
-	for k, m := range s.head.mem {
-		seen[k] = m
+	seen := maps.Clone(s.head.mem)
+	if seen == nil {
+		seen = map[dayKey]*memPart{}
 	}
 	for _, a := range apps {
 		m, ok := seen[a.Key]
@@ -436,12 +436,11 @@ func (t *Txn) dropMem(m mark) {
 // daysOf returns the days of the parts of the table in head, in order.
 func (s *Store) daysOf(table uint64) []dayKey {
 	var out []dayKey
-	for k := range s.head.parts {
+	for _, k := range slices.SortedFunc(maps.Keys(s.head.parts), dayKey.compare) {
 		if k.table == table {
 			out = append(out, k)
 		}
 	}
-	slices.SortFunc(out, dayKey.compare)
 	return out
 }
 
@@ -586,12 +585,12 @@ func (t *Txn) Write(b KVWriter) {
 // orders the publications and the views of the KV Store.
 func (t *Txn) PublishBefore() {
 	mem := t.s.headMem()
-	for k, p := range t.pre {
-		mem[k] = memView{part: p.clone(), alters: t.alters[k]}
+	for _, k := range slices.SortedFunc(maps.Keys(t.pre), dayKey.compare) {
+		mem[k] = memView{part: t.pre[k].clone(), alters: t.alters[k]}
 	}
-	for k, h := range t.flushed {
+	for _, k := range slices.SortedFunc(maps.Keys(t.flushed), dayKey.compare) {
 		v := mem[k]
-		v.flushed, v.into = true, h
+		v.flushed, v.into = true, t.flushed[k]
 		mem[k] = v
 	}
 	s := t.s

@@ -405,10 +405,8 @@ func (s *Store) unlinkLocked() error {
 		return nil
 	}
 	minPin := uint64(0)
-	for v := range s.pins {
-		if minPin == 0 || v < minPin {
-			minPin = v
-		}
+	if len(s.pins) > 0 {
+		minPin = slices.Sorted(maps.Keys(s.pins))[0]
 	}
 	for _, name := range slices.Sorted(maps.Keys(s.pending)) {
 		p := s.pending[name]
@@ -465,8 +463,8 @@ func (s *Store) publishLocked(mem map[dayKey]memView, marks []mark) *version {
 // headMem returns the version of the MemParts of head.
 func (s *Store) headMem() map[dayKey]memView {
 	out := make(map[dayKey]memView, len(s.head.mem))
-	for k, m := range s.head.mem {
-		out[k] = memView{part: m.clone()}
+	for _, k := range slices.SortedFunc(maps.Keys(s.head.mem), dayKey.compare) {
+		out[k] = memView{part: s.head.mem[k].clone()}
 	}
 	return out
 }
@@ -550,7 +548,8 @@ func (s *Store) refreshStats(parts bool) {
 	s.mu.Unlock()
 	if parts {
 		st = Stats{partTables: map[uint64]TableStats{}}
-		for k, ps := range s.head.parts {
+		for _, k := range slices.SortedFunc(maps.Keys(s.head.parts), dayKey.compare) {
+			ps := s.head.parts[k]
 			unmerged := 0
 			for _, p := range ps {
 				st.Parts++
@@ -578,7 +577,8 @@ func (s *Store) refreshStats(parts bool) {
 	if st.Tables == nil {
 		st.Tables = map[uint64]TableStats{}
 	}
-	for k, m := range s.head.mem {
+	for _, k := range slices.SortedFunc(maps.Keys(s.head.mem), dayKey.compare) {
+		m := s.head.mem[k]
 		t := st.Tables[k.table]
 		t.Rows += uint64(len(m.rows))
 		st.Tables[k.table] = t

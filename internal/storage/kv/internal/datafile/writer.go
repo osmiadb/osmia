@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"maps"
 	"math"
 	"slices"
 
@@ -418,10 +419,9 @@ func (w *Writer) sortedGroups() []GroupBytes {
 		return nil
 	}
 	groups := make([]GroupBytes, 0, len(w.groups))
-	for prefix, n := range w.groups {
-		groups = append(groups, GroupBytes{Prefix: []byte(prefix), Bytes: n})
+	for _, prefix := range slices.Sorted(maps.Keys(w.groups)) {
+		groups = append(groups, GroupBytes{Prefix: []byte(prefix), Bytes: w.groups[prefix]})
 	}
-	slices.SortFunc(groups, func(a, b GroupBytes) int { return bytes.Compare(a.Prefix, b.Prefix) })
 	return groups
 }
 

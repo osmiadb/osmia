@@ -634,6 +634,10 @@ func (b *metaBindView) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, st
 	b.mv.wroteOnce()
 	return false, b.mv.wrote()
 }
+func (b *metaBindView) Settle(commitrequest.ConsumerSettle) error {
+	b.mv.wroteOnce()
+	return b.mv.wrote()
+}
 func (b *metaBindView) Emits() int                                             { return 0 }
 func (b *metaBindView) TruncateStream(catalog.ObjectID, string, bool, string) { b.mv.wroteOnce() }
 func (b *metaBindView) PurgeStreams(string)                                    { b.mv.wroteOnce() }
@@ -1834,6 +1838,10 @@ func (mv *MultiView) Cancel(keyspace.Receipt) error {
 func (mv *MultiView) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
 	mv.wroteOnce()
 	return false, mv.wrote()
+}
+func (mv *MultiView) Settle(commitrequest.ConsumerSettle) error {
+	mv.wroteOnce()
+	return mv.wrote()
 }
 func (mv *MultiView) Emits() int                                             { return 0 }
 func (mv *MultiView) TruncateStream(catalog.ObjectID, string, bool, string) { mv.wroteOnce() }

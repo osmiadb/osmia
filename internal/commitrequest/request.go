@@ -327,8 +327,12 @@ type ConsumerSettle struct {
 	Reason    string
 }
 
-// MaxNakDelayMicros is the longest delay of a NAK.
-const MaxNakDelayMicros = 24 * 60 * 60 * 1_000_000
+// MaxNakDelayMicros is the longest delay of a NAK, and MaxReasonBytes the
+// longest reason of a NAK or a TERM.
+const (
+	MaxNakDelayMicros = 24 * 60 * 60 * 1_000_000
+	MaxReasonBytes    = 1 << 10
+)
 
 // ConsumerExpire runs the changes over time of the Consumer Consumer of the
 // Stream Stream on the shard: the deliveries whose ack_wait passed wait for

@@ -18,12 +18,13 @@ import (
 
 // A transaction keeps its operations on the Streams until its commit, in the
 // order of its statements: the events of EMIT, the scheduled events that
-// CANCEL deletes, the deletions of TRUNCATE STREAM, and the deletions of
-// PURGE TENANT in each Stream. They are no writes of keys: the Adjudicator
-// applies them when it decides the commit, so that it gives the events their
-// sequence numbers and times in the order of the commits, and checks the
-// limits of the Streams and the receipts of CANCEL on the state of the
-// commit. So no read of the transaction sees them.
+// CANCEL deletes, the settlements of ACK, NAK, and TERM, the deletions of
+// TRUNCATE STREAM, and the deletions of PURGE TENANT in each Stream. They are
+// no writes of keys: the Adjudicator applies them when it decides the
+// commit, so that it gives the events their sequence numbers and times in
+// the order of the commits, and checks the limits of the Streams and the
+// receipts of CANCEL and of the settlements on the state of the commit. So
+// no read of the transaction sees them.
 //
 // The request of the commit builds the operations with its catalog: an
 // event takes the limits of its Stream, and PURGE TENANT deletes the events
@@ -82,6 +83,7 @@ type streamOpKind uint8
 const (
 	opEmit streamOpKind = iota + 1
 	opCancel
+	opSettle
 	opTruncate
 	opPurge
 )
@@ -96,8 +98,10 @@ type streamOp struct {
 	// event is the event of an EMIT, and schedule when it becomes visible.
 	event    logentry.StreamEvent
 	schedule commitrequest.Schedule
-	// cancel is the scheduled event that a CANCEL deletes.
+	// cancel is the scheduled event that a CANCEL deletes, and settle the
+	// settlement of an ACK, a NAK, or a TERM.
 	cancel commitrequest.StreamCancel
+	settle commitrequest.ConsumerSettle
 	// hasTenant and tenant are the tenant of a TRUNCATE STREAM, and tenant
 	// the tenant of a PURGE TENANT.
 	hasTenant bool
@@ -112,10 +116,8 @@ type streamNames struct {
 	// transaction gave a name to the event.
 	named map[string]namedEvent
 	// canceled holds the key by ID of each event that a CANCEL of the
-	// transaction names, and receipts the key by ID and the token of each
-	// receipt of a CANCEL.
+	// transaction names.
 	canceled map[string]struct{}
-	receipts map[string]struct{}
 }
 
 // namedEvent is an event with a name that an EMIT of a transaction emits:
@@ -256,29 +258,24 @@ func (t *Tx) Emits() int { return t.emits }
 // of t: the event of the Stream r.ObjectID with the ID and the tenant of r.
 // The Adjudicator checks then that the event is still scheduled, and that r
 // is its receipt: t reads nothing. A CANCEL counts in the writes of t, as an
-// event does. Cancel fails with INVALID_REQUEST when t canceled r before.
+// event does: the key of the event by its ID and the token of r. Cancel
+// fails with INVALID_REQUEST when t canceled r before.
 func (t *Tx) Cancel(r keyspace.Receipt) error {
 	idKey, err := keyspace.StreamSchedByIDKey(r.ObjectID, r.Tenant, r.EventID)
 	if err != nil {
 		return err
 	}
 	receipt := string(binary.BigEndian.AppendUint64(slices.Clip(idKey), r.Token))
-	if _, ok := t.names.receipts[receipt]; ok {
-		return dberr.New(reasons.InvalidRequest, "the transaction cancels the same receipt twice; a transaction names a receipt once")
-	}
-	size := len(receipt)
-	if err := t.acct.WriteOfSize(nil, size); err != nil {
+	if err := t.useReceipt(receipt, len(receipt)); err != nil {
 		return err
 	}
-	if t.names.receipts == nil {
-		t.names.receipts, t.names.canceled = map[string]struct{}{}, map[string]struct{}{}
+	if t.names.canceled == nil {
+		t.names.canceled = map[string]struct{}{}
 	}
-	t.names.receipts[receipt] = struct{}{}
 	t.names.canceled[string(idKey)] = struct{}{}
 	tenant, has := r.Tenant.ID()
 	op := commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, Tenant: tenant, EventID: r.EventID, Token: r.Token}
 	t.streamOps = append(t.streamOps, streamOp{kind: opCancel, cancel: op})
-	t.streamBytes += int64(size)
 	return nil
 }
 
@@ -429,6 +426,8 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Limits: l, Event: op.event, Schedule: op.schedule})
 		case opCancel:
 			ops = append(ops, op.cancel)
+		case opSettle:
+			ops = append(ops, op.settle)
 		case opTruncate:
 			if _, err := streamDef(c, op.stream, op.name); err != nil {
 				return nil, err

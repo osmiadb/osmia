@@ -186,13 +186,16 @@ type Tx struct {
 	response func() ([]byte, error)
 	// streamOps are the operations of tx on the Streams, in their order.
 	// emits is the number of the events among them, and streamBytes the
-	// size of the events and of the CANCELs in the writes of tx. names is
-	// what they did to the names of the scheduled events. finish completes
-	// the results of tx at the commit, or is nil.
+	// size of the events, the CANCELs, and the settlements in the writes of
+	// tx. names is what they did to the names of the scheduled events, and
+	// receipts holds the key of each receipt that a CANCEL or a settlement
+	// of tx names (consumers.go). finish completes the results of tx at the
+	// commit, or is nil.
 	streamOps   []streamOp
 	emits       int
 	streamBytes int64
 	names       streamNames
+	receipts    map[string]struct{}
 	finish      func(commitrequest.Finalized) error
 	// step is the index of the statement that runs, in its batch, or -1
 	// before the first statement.

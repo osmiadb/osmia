@@ -697,9 +697,6 @@ type SettleAction struct {
 	Reason    string
 }
 
-// maxReasonBytes is the longest reason of a NAK or a TERM.
-const maxReasonBytes = 1 << 10
-
 // Settle applies the actions, each in its own entry, and returns the error of
 // each, or nil when it took effect. It groups the actions by the shard of
 // their receipts, and runs the shards at the same time, each in the order of
@@ -786,8 +783,8 @@ func (n *Node) settleOne(ctx context.Context, sh *shardUnit, a SettleAction) err
 	if !ok {
 		return adjudicatorReceiptInvalid()
 	}
-	if a.HasReason && len(a.Reason) > maxReasonBytes {
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the reason has %d bytes, more than the limit of %d bytes", len(a.Reason), maxReasonBytes))
+	if a.HasReason && len(a.Reason) > commitrequest.MaxReasonBytes {
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the reason has %d bytes, more than the limit of %d bytes", len(a.Reason), commitrequest.MaxReasonBytes))
 	}
 	if a.HasDelay && (a.Delay < 0 || a.Delay > commitrequest.MaxNakDelayMicros*time.Microsecond) {
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the delay of the NAK is outside the range from 0 to %s", time.Duration(commitrequest.MaxNakDelayMicros)*time.Microsecond))

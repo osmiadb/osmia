@@ -93,16 +93,16 @@ func TestKeySelectionPriorities(t *testing.T) {
 		want   string
 	}{
 		// Priority 3c: full PK scan when nothing narrows and ORDER BY has no index.
-		{"SELECT * FROM t WHERE TRUE", nil, "TABLE public.t PRIMARY KEY ()"},
-		{"SELECT * FROM t WHERE b = 'x'", nil, "TABLE public.t PRIMARY KEY ()"},
-		{"SELECT * FROM t WHERE g = 1", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t WHERE TRUE", nil, "TABLE public.t PRIMARY_KEY ()"},
+		{"SELECT * FROM t WHERE b = 'x'", nil, "TABLE public.t PRIMARY_KEY ()"},
+		{"SELECT * FROM t WHERE g = 1", nil, "TABLE public.t PRIMARY_KEY ()"},
 
 		// Priority 1: PK and UNIQUE full equality bypasses bitmap indexes.
-		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND d = 2 AND f = 1", nil, "TABLE public.t PRIMARY KEY (a, b)"},
+		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND d = 2 AND f = 1", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
 		{"SELECT * FROM t WHERE c = 1 AND d = 2 AND f = 1", nil, "TABLE public.t UNIQUE uq_c (c)"},
 		{"SELECT * FROM t WHERE a = 1 AND d = 2", nil, "TABLE public.t UNIQUE uq_a (a)"},
 		// Priority 1 tie-break: PRIMARY KEY beats UNIQUE; UNIQUE tie-breaks by name byte order (uq_a < uq_c).
-		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND c = 1", nil, "TABLE public.t PRIMARY KEY (a, b)"},
+		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND c = 1", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
 		{"SELECT * FROM t WHERE a = 1 AND c = 1", nil, "TABLE public.t UNIQUE uq_a (a)"},
 
 		// Priority 2: single-column bitmap combination.
@@ -119,19 +119,19 @@ func TestKeySelectionPriorities(t *testing.T) {
 		{"SELECT * FROM t WHERE has_any(e, ARRAY['x', 'y'])", nil, "TABLE public.t INDEX e (e)"},
 		{"SELECT * FROM t WHERE has_any(ARRAY['x', 'y'], e)", nil, "TABLE public.t INDEX e (e)"},
 		{"SELECT * FROM t WHERE has_all(e, ?)", []types.Value{types.ArrayValue([]types.Value{types.StringValue("x")})}, "TABLE public.t INDEX e (e)"},
-		{"SELECT * FROM t WHERE has_all(ARRAY['x'], e)", nil, "TABLE public.t PRIMARY KEY ()"},
-		{"SELECT * FROM t WHERE e = ARRAY['x']", nil, "TABLE public.t PRIMARY KEY ()"},
-		{"SELECT * FROM t WHERE has(e, b)", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t WHERE has_all(ARRAY['x'], e)", nil, "TABLE public.t PRIMARY_KEY ()"},
+		{"SELECT * FROM t WHERE e = ARRAY['x']", nil, "TABLE public.t PRIMARY_KEY ()"},
+		{"SELECT * FROM t WHERE has(e, b)", nil, "TABLE public.t PRIMARY_KEY ()"},
 		// NOT over indexed predicates narrows via 3-valued bitmap negation.
 		{"SELECT * FROM t WHERE NOT has(e, 'x')", nil, "TABLE public.t INDEX e (e)"},
 		{"SELECT * FROM t WHERE NOT (f = 1 AND d = 2)", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
 		// NOT containing an unindexed AND branch stays residual so negation never drops rows.
-		{"SELECT * FROM t WHERE NOT (f = 1 AND g = 2)", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t WHERE NOT (f = 1 AND g = 2)", nil, "TABLE public.t PRIMARY_KEY ()"},
 		// OR where all branches are indexed combines bitmaps.
 		{"SELECT * FROM t WHERE f = 1 OR d = 2", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
 		{"SELECT * FROM t WHERE has(e, 'x') OR d = 2", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX e (e)"},
 		// OR where one branch is unindexed leaves the entire OR residual.
-		{"SELECT * FROM t WHERE d = 2 OR g = 1", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t WHERE d = 2 OR g = 1", nil, "TABLE public.t PRIMARY_KEY ()"},
 		{"SELECT * FROM t WHERE (d = 2 OR g = 1) AND f = 3", nil, "TABLE public.t INDEX f (f)"},
 		// Priority 2 with ORDER BY on another indexed column emits range_columns = [] for ORDER BY-only index.
 		{"SELECT * FROM t WHERE f = 1 ORDER BY d", nil, "TABLE public.t INDEX d (); TABLE public.t INDEX f (f)"},
@@ -140,7 +140,7 @@ func TestKeySelectionPriorities(t *testing.T) {
 		{"SELECT * FROM t WHERE d > 2 ORDER BY d", nil, "TABLE public.t INDEX d (d)"},
 
 		// Priority 3a: PK / UNIQUE prefix when no bitmap index narrows WHERE.
-		{"SELECT * FROM t WHERE a > 1", nil, "TABLE public.t PRIMARY KEY (a)"},
+		{"SELECT * FROM t WHERE a > 1", nil, "TABLE public.t PRIMARY_KEY (a)"},
 		{"SELECT * FROM t WHERE c > 1", nil, "TABLE public.t UNIQUE uq_c (c)"},
 		{"SELECT * FROM t WHERE a = 1 AND b > 'x'", nil, "TABLE public.t UNIQUE uq_a (a)"}, // Priority 1 full equality on uq_a!
 
@@ -148,7 +148,7 @@ func TestKeySelectionPriorities(t *testing.T) {
 		{"SELECT * FROM t ORDER BY d", nil, "TABLE public.t INDEX d ()"},
 		{"SELECT * FROM t WHERE g = 1 ORDER BY f DESC", nil, "TABLE public.t INDEX f ()"},
 		// Priority 3c falls back to full PK scan when ORDER BY column is unindexed.
-		{"SELECT * FROM t ORDER BY g", nil, "TABLE public.t PRIMARY KEY ()"},
+		{"SELECT * FROM t ORDER BY g", nil, "TABLE public.t PRIMARY_KEY ()"},
 	} {
 		p := planOf(t, tbl, c.sql, c.params)
 		if got := formatReads(Reads(p)); got != c.want {
@@ -183,10 +183,10 @@ func TestPriority3PrefixWithoutSingleColumnUnique(t *testing.T) {
 		sql  string
 		want string
 	}{
-		{"SELECT * FROM t WHERE a = 1", "TABLE public.t PRIMARY KEY (a)"},
-		{"SELECT * FROM t WHERE a = 1 AND b > 'x'", "TABLE public.t PRIMARY KEY (a, b)"},
+		{"SELECT * FROM t WHERE a = 1", "TABLE public.t PRIMARY_KEY (a)"},
+		{"SELECT * FROM t WHERE a = 1 AND b > 'x'", "TABLE public.t PRIMARY_KEY (a, b)"},
 		{"SELECT * FROM t WHERE c = 1", "TABLE public.t UNIQUE uq_cd (c)"},
-		{"SELECT * FROM t WHERE a = 1 AND c > 2", "TABLE public.t PRIMARY KEY (a)"},
+		{"SELECT * FROM t WHERE a = 1 AND c > 2", "TABLE public.t PRIMARY_KEY (a)"},
 		// Priority 2 beats Priority 3a when indexed column d narrows WHERE.
 		{"SELECT * FROM t WHERE a = 1 AND d = 2", "TABLE public.t INDEX d (d)"},
 		// Priority 1 (full equality on uq_cd) beats Priority 2.
@@ -233,8 +233,8 @@ func TestEveryTenantTableScansPrimaryKeyUnnarrowed(t *testing.T) {
 			t.Fatalf("bind %q: %v", sql, err)
 		}
 		p := Build(bound)
-		if got := formatReads(Reads(p)); got != "TABLE public.t PRIMARY KEY ()" {
-			t.Errorf("EveryTenant Reads(%q) = %q, want PRIMARY KEY ()", sql, got)
+		if got := formatReads(Reads(p)); got != "TABLE public.t PRIMARY_KEY ()" {
+			t.Errorf("EveryTenant Reads(%q) = %q, want PRIMARY_KEY ()", sql, got)
 		}
 		if s := Scans(p)[0]; s.Bitmap != nil {
 			t.Errorf("EveryTenant Scan(%q).Bitmap != nil", sql)

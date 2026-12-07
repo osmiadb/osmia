@@ -28,7 +28,7 @@ const (
 // combination (2+ single-column indexes on one table read), and ORDER BY-only
 // INDEX (empty range_columns).
 var indexKeyKinds = []string{
-	"PRIMARY KEY",
+	"PRIMARY_KEY",
 	"UNIQUE",
 	"INDEX",
 	"multi-valued INDEX",
@@ -240,7 +240,7 @@ func countKeys(t *testing.T, cl *client, sql string, keys map[string]int) {
 			continue
 		case kind == "INDEX" && slices.Contains([]string{"tags", "names"}, cols[0].GetStringValue()):
 			kind = "multi-valued INDEX"
-		case kind == "PRIMARY KEY" && cols[0].GetStringValue() == querygen.KeyLink:
+		case kind == "PRIMARY_KEY" && cols[0].GetStringValue() == querygen.KeyLink:
 			kind = "PRIMARY KEY of a link"
 		}
 		keys[kind]++

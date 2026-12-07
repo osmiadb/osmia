@@ -39,7 +39,7 @@ func readAs(path, table string, cols ...string) *osmiav1.Row {
 	for i, c := range cols {
 		names[i] = stringValue(c)
 	}
-	return values(stringValue("TABLE"), stringValue("public"), stringValue(table), stringValue("PRIMARY KEY"), nullValue(), arrayValue(names...), arrayValue(), stringValue(path))
+	return values(stringValue("TABLE"), stringValue("public"), stringValue(table), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(names...), arrayValue(), stringValue(path))
 }
 
 // EXPLAIN returns a row for each read of a table by its statement, in the

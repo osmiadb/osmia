@@ -160,11 +160,11 @@ func TestAnAppendRequiresThatItsTableStillExistsAtTheCommit(t *testing.T) {
 			return err
 		},
 		"an AppendBatch of two rows": func(tx *txn.Tx) error {
-			_, err := appendRows(tx, Append{Table: "f", Columns: []string{"at", "n"}, Rows: [][]types.Value{{at, types.Int64Value(1)}, {at, types.Int64Value(2)}}}, l.lead)
+			_, err := appendRows(tx, 0, Append{Table: "f", Columns: []string{"at", "n"}, Rows: [][]types.Value{{at, types.Int64Value(1)}, {at, types.Int64Value(2)}}}, l.lead)
 			return err
 		},
 		"an AppendBatch with no row": func(tx *txn.Tx) error {
-			_, err := appendRows(tx, Append{Table: "f", Columns: []string{"at", "n"}}, l.lead)
+			_, err := appendRows(tx, 0, Append{Table: "f", Columns: []string{"at", "n"}}, l.lead)
 			return err
 		},
 	}

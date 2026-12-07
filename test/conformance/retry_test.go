@@ -95,6 +95,13 @@ func (r *retryServer) wantN(t *testing.T, n int64) {
 // and the response of a.
 func (r *retryServer) conflictEachRun(t *testing.T, a, b *osmiav1.ExecuteTxRequest) (outcome, *osmiav1.ExecuteTxResponse) {
 	t.Helper()
+	return r.conflictEachRunWith(t, a, func(int) *osmiav1.ExecuteTxRequest { return b })
+}
+
+// conflictEachRunWith runs batch a as conflictEachRun does, and commits the
+// batch b(i) in the run i of a.
+func (r *retryServer) conflictEachRunWith(t *testing.T, a *osmiav1.ExecuteTxRequest, b func(i int) *osmiav1.ExecuteTxRequest) (outcome, *osmiav1.ExecuteTxResponse) {
+	t.Helper()
 	hold := `"kind":"disk","name":"` + faultBatchHold + `"`
 	r.control(`{"op":"fault",` + hold + `,"on":true}`)
 	var (
@@ -107,7 +114,7 @@ func (r *retryServer) conflictEachRun(t *testing.T, a, b *osmiav1.ExecuteTxReque
 	})
 	for i := range concurrentRuns {
 		r.control(`{"op":"stalled",` + hold + `}`)
-		if got := r.cl.executeTx(t, b); got.code != 0 {
+		if got := r.cl.executeTx(t, b(i)); got.code != 0 {
 			t.Fatalf("batch B in the run %d of A = %v, want its results", i, got)
 		}
 		r.control(`{"op":"pass",` + hold + `}`)

@@ -363,7 +363,7 @@ func interactiveConflict(c conflictError) error {
 	if read := conflictRead(c.read); read != "" {
 		//msgcheck:allow the words name a table, a key, and columns, which an error can hold
 		return dberr.New(reasons.TxConflict, fmt.Sprintf("the transaction committed nothing, because a transaction that committed after its snapshot wrote into a range that it read: %s; run the transaction again from its begin", read),
-			conflictFields(c.read, false)...)
+			conflictFields(c.read, nil)...)
 	}
 	return dberr.New(reasons.TxConflict, "the transaction committed nothing, because a transaction that committed after its snapshot wrote into a range that it read; run the transaction again from its begin")
 }

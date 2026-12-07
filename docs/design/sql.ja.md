@@ -177,8 +177,8 @@ EXPLAIN SELECT e.name,
 | `object_name` | `key_type` | `key_name` | `range_columns` | `path` |
 | --- | --- | --- | --- | --- |
 | `employees` | `REF` | `manager` | `[manager]` | `r` |
-| `employees` | `PRIMARY KEY` | `NULL` | `[id]` | `e` |
-| `employees` | `PRIMARY KEY` | `NULL` | `[id]` | `e.manager` |
+| `employees` | `PRIMARY_KEY` | `NULL` | `[id]` | `e` |
+| `employees` | `PRIMARY_KEY` | `NULL` | `[id]` | `e.manager` |
 
 * 例のテーブルは、[リンク](tables.ja.md#リンク)にある。表は、結果の列の一部である。
 

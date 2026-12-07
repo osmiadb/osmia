@@ -270,6 +270,13 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, b *batchRu
 // batchRun is a batch that ExecuteTx runs: the account of its request, its
 // steps, the steps parsed, and the check of its results before the commit,
 // or nil.
+//
+// The transaction of a run knows each part of the batch by its position in
+// the order of the run: the statements from 0, then the structured
+// AppendBatches, then the structured Emits. So the reads of the parts are
+// in that order, and the first read that conflicted belongs to the first
+// part that met a conflict. part turns a position back into the index of
+// the part in its own field of the request.
 type batchRun struct {
 	req     *account.Request
 	parsed  []*syntax.Parsed
@@ -306,6 +313,28 @@ type batchRun struct {
 	// catalogVersion holds Meta's committed catalog version observed or
 	// produced by the batch run.
 	catalogVersion logentry.LSN
+}
+
+// appendStep returns the position of the structured AppendBatch i of b in
+// the order of the run.
+func (b *batchRun) appendStep(i int) int { return len(b.steps) + i }
+
+// emitStep returns the position of the structured Emit i of b in the order
+// of the run.
+func (b *batchRun) emitStep(i int) int { return len(b.steps) + len(b.appends) + i }
+
+// part returns the field of the metadata that names the part of b at the
+// position step in the order of the run, the index of the part in its field
+// of the request, and the words that name the kind of the part in a
+// message.
+func (b *batchRun) part(step int) (field reasons.MetadataField, index int, kind string) {
+	switch {
+	case step < len(b.steps):
+		return reasons.MetadataStepIndex, step, "the statement"
+	case step < b.emitStep(0):
+		return reasons.MetadataAppendIndex, step - len(b.steps), "the structured AppendBatch"
+	}
+	return reasons.MetadataEmitIndex, step - b.emitStep(0), "the structured Emit"
 }
 
 // runConcurrent runs the batch b on the last committed state, at the same
@@ -445,7 +474,7 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 	}
 	b.appended = make([]uint64, len(b.appends))
 	for i, a := range b.appends {
-		n, err := appendRows(tx, a, lead)
+		n, err := appendRows(tx, b.appendStep(i), a, lead)
 		if err != nil {
 			return nil, AtAppend(i, -1, err)
 		}
@@ -453,8 +482,8 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 	}
 	first := tx.Emits()
 	b.emitted = make([]EmitResult, len(b.emits))
-	tx.Statement(-1)
 	for i, e := range b.emits {
+		tx.Statement(b.emitStep(i))
 		res, err := emitOne(tx, e, lead)
 		if err != nil {
 			return nil, AtEmit(i, err)
@@ -586,12 +615,12 @@ func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageReq
 	return res, nil
 }
 
-// appendRows appends the rows of the structured AppendBatch a in tx, with
-// the leader lead, and returns their number. Its reads of the definitions
-// belong to no statement. When it fails, tx can hold a part of the rows,
-// and must not commit.
-func appendRows(tx *txn.Tx, a Append, lead exec.Leader) (uint64, error) {
-	acct := tx.Statement(-1)
+// appendRows appends the rows of the structured AppendBatch a in tx, as the
+// part at the position step of its batch, with the leader lead, and returns
+// their number. When it fails, tx can hold a part of the rows, and must not
+// commit.
+func appendRows(tx *txn.Tx, step int, a Append, lead exec.Leader) (uint64, error) {
+	acct := tx.Statement(step)
 	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
 	ins, err := bind.BindAppend(c, tx.Tenant(), a.Table, a.Columns)

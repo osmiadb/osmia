@@ -17,13 +17,13 @@ func TestTheReadsOfWithUnionAndUnnestAreInTheOrderOfTheText(t *testing.T) {
 		sql  string
 		want []string
 	}{
-		{"WITH w AS (SELECT a FROM t WHERE a = 1) SELECT * FROM u WHERE u.a IN (SELECT w.a FROM w)", []string{"TABLE public.t PRIMARY KEY (a)", "TABLE public.u PRIMARY KEY ()"}},
-		{"WITH w AS (SELECT id FROM u) SELECT * FROM w AS x WHERE EXISTS (SELECT 1 FROM w AS y WHERE y.id = x.id)", []string{"TABLE public.u PRIMARY KEY ()"}},
-		{"WITH w AS (SELECT id FROM u), v AS (SELECT a FROM t) SELECT * FROM v", []string{"TABLE public.t PRIMARY KEY ()"}},
-		{"WITH w AS (SELECT id FROM u), v AS (SELECT id FROM w) SELECT a FROM t", []string{"TABLE public.t PRIMARY KEY ()"}},
-		{"WITH w AS (SELECT id FROM u), v AS (SELECT id FROM w) SELECT * FROM t WHERE t.c IN (SELECT v.id FROM v)", []string{"TABLE public.u PRIMARY KEY ()", "TABLE public.t PRIMARY KEY ()"}},
-		{"SELECT a FROM t WHERE a = ? UNION SELECT id FROM u UNION ALL SELECT x FROM unnest(ARRAY[1]) AS x", []string{"TABLE public.t PRIMARY KEY (a)", "TABLE public.u PRIMARY KEY ()"}},
-		{"SELECT u.id FROM u, unnest(ARRAY[u.a]) AS x WHERE EXISTS (SELECT 1 FROM t WHERE t.a = x)", []string{"TABLE public.u PRIMARY KEY ()", "TABLE public.t PRIMARY KEY (a)"}},
+		{"WITH w AS (SELECT a FROM t WHERE a = 1) SELECT * FROM u WHERE u.a IN (SELECT w.a FROM w)", []string{"TABLE public.t PRIMARY_KEY (a)", "TABLE public.u PRIMARY_KEY ()"}},
+		{"WITH w AS (SELECT id FROM u) SELECT * FROM w AS x WHERE EXISTS (SELECT 1 FROM w AS y WHERE y.id = x.id)", []string{"TABLE public.u PRIMARY_KEY ()"}},
+		{"WITH w AS (SELECT id FROM u), v AS (SELECT a FROM t) SELECT * FROM v", []string{"TABLE public.t PRIMARY_KEY ()"}},
+		{"WITH w AS (SELECT id FROM u), v AS (SELECT id FROM w) SELECT a FROM t", []string{"TABLE public.t PRIMARY_KEY ()"}},
+		{"WITH w AS (SELECT id FROM u), v AS (SELECT id FROM w) SELECT * FROM t WHERE t.c IN (SELECT v.id FROM v)", []string{"TABLE public.u PRIMARY_KEY ()", "TABLE public.t PRIMARY_KEY ()"}},
+		{"SELECT a FROM t WHERE a = ? UNION SELECT id FROM u UNION ALL SELECT x FROM unnest(ARRAY[1]) AS x", []string{"TABLE public.t PRIMARY_KEY (a)", "TABLE public.u PRIMARY_KEY ()"}},
+		{"SELECT u.id FROM u, unnest(ARRAY[u.a]) AS x WHERE EXISTS (SELECT 1 FROM t WHERE t.a = x)", []string{"TABLE public.u PRIMARY_KEY ()", "TABLE public.t PRIMARY_KEY (a)"}},
 	} {
 		p := Build(selectOf(t, c, q.sql, types.Of(types.Int64)))
 		if got := readsOf(p); !slices.Equal(got, q.want) {

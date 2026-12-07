@@ -683,7 +683,7 @@ func TestPaginationPageScopedOCCConflicts(t *testing.T) {
 		txConflictPK.run(t, sqlStep("INSERT INTO occlog (id) VALUES (2)"))
 		cl.batch(t, sqlStep("UPDATE occ SET v = 11 WHERE id = 2"))
 		wantError(t, "paginated PK conflict", txConflictPK.commit(t), connect.CodeAborted, "TX_CONFLICT",
-			readMetadata("public.occ", "PRIMARY KEY", "", "", "occ"))
+			readMetadata("public.occ", "PRIMARY_KEY", "", "", "occ"))
 
 		// 3. Secondary index paginated read: outside write commits cleanly; inside write conflicts
 		// with INDEX metadata matching EXPLAIN.
@@ -715,7 +715,7 @@ func TestPaginationPageScopedOCCConflicts(t *testing.T) {
 		txMulti.run(t, sqlStep("INSERT INTO occlog (id) VALUES (5)"))
 		// Commit must conflict because page 2's read range was unioned into txMulti.
 		wantError(t, "interactive multi-page unioned conflict", txMulti.commit(t), connect.CodeAborted, "TX_CONFLICT",
-			readMetadata("public.occ", "PRIMARY KEY", "", "", "occ"))
+			readMetadata("public.occ", "PRIMARY_KEY", "", "", "occ"))
 
 		// 5. Concurrent TRUNCATE TABLE conflicts with paginated interactive tx that writes.
 		txTrunc := cl.begin(t, &osmiav1.BeginTx{})
@@ -723,7 +723,7 @@ func TestPaginationPageScopedOCCConflicts(t *testing.T) {
 		txTrunc.run(t, sqlStep("INSERT INTO occlog (id) VALUES (6)"))
 		cl.batch(t, sqlStep("TRUNCATE TABLE occ"))
 		wantError(t, "paginated TRUNCATE conflict", txTrunc.commit(t), connect.CodeAborted, "TX_CONFLICT",
-			readMetadata("public.occ", "PRIMARY KEY", "", "", "occ"))
+			readMetadata("public.occ", "PRIMARY_KEY", "", "", "occ"))
 	}))
 }
 

@@ -762,7 +762,7 @@ type namedSource struct {
 
 func (s *namedSource) ReadName() ReadName {
 	s.calls++
-	return ReadName{Schema: "public", Object: s.table, KeyType: "PRIMARY KEY", RangeColumns: []string{"id"}}
+	return ReadName{Schema: "public", Object: s.table, KeyType: "PRIMARY_KEY", RangeColumns: []string{"id"}}
 }
 
 // The record of the reads names each read by its source, and asks a source
@@ -801,7 +801,7 @@ func TestTheRecordNamesEachReadByItsSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	named := func(table string) ReadName {
-		return ReadName{Schema: "public", Object: table, KeyType: "PRIMARY KEY", RangeColumns: []string{"id"}}
+		return ReadName{Schema: "public", Object: table, KeyType: "PRIMARY_KEY", RangeColumns: []string{"id"}}
 	}
 	for i, want := range []Conflicted{
 		{Step: 0, InStep: true, Name: named("first"), Named: true},

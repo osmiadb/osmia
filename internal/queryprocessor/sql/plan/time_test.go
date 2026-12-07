@@ -71,7 +71,7 @@ func TestTheReadOfAnAppendOnlyTableUsesItsTimeIndex(t *testing.T) {
 		if c.narrows {
 			cols = []string{"at"}
 		}
-		if r.KeyType != "TIME INDEX" || r.KeyName != "" || !slices.Equal(r.RangeColumns, cols) || !slices.Equal(r.FilterIndexes, c.filters) && len(r.FilterIndexes)+len(c.filters) > 0 {
+		if r.KeyType != "TIME_INDEX" || r.KeyName != "" || !slices.Equal(r.RangeColumns, cols) || !slices.Equal(r.FilterIndexes, c.filters) && len(r.FilterIndexes)+len(c.filters) > 0 {
 			t.Errorf("%s: the read is %+v, want TIME INDEX, the range columns %v, and the filters %v", c.where, r, cols, c.filters)
 		}
 	}

@@ -65,11 +65,12 @@ func allowed(c byte) bool {
 func (id ID) Get() (s string, ok bool) { return id.s, id.s != "" }
 
 // Of returns the tenant ID of the value v of a tenant column: a STRING as it
-// is, a UUID in the lowercase standard form, and an INT64 in decimal. It fails with INVALID_VALUE when a STRING
+// is, a UUID in the lowercase standard form, and an INT64 or a UINT64 in
+// decimal without leading zeros. It fails with INVALID_VALUE when a STRING
 // breaks the rule of tenant IDs, with of in the message as Parse does. It
 // fails when v is NULL, or of a kind that a tenant column does not have.
 func Of(v types.Value, of string) (ID, error) {
-	// A tenant column is STRING, UUID, or INT64. The other kinds fail after the switch.
+	// A tenant column is STRING, UUID, INT64, or UINT64. The other kinds fail after the switch.
 	//exhaustive:ignore
 	switch v.Kind() {
 	case types.String:
@@ -78,24 +79,26 @@ func Of(v types.Value, of string) (ID, error) {
 		return ID{s: v.AsUUID().String()}, nil
 	case types.Int64:
 		return ID{s: strconv.FormatInt(v.AsInt64(), 10)}, nil
+	case types.Uint64:
+		return ID{s: strconv.FormatUint(v.AsUint64(), 10)}, nil
 	}
 	if v.IsNull() {
 		return ID{}, fmt.Errorf("%s is NULL, and a tenant column does not allow NULL", of)
 	}
-	return ID{}, fmt.Errorf("%s is of the kind %s, and a tenant column is STRING, UUID, or INT64", of, v.Kind())
+	return ID{}, fmt.Errorf("%s is of the kind %s, and a tenant column is STRING, UUID, INT64, or UINT64", of, v.Kind())
 }
 
 // Value returns the value of a tenant column of the kind kind whose tenant
 // ID is id: Of of the value gives id. ok is false when no value of the kind
-// has the tenant ID id: id is the zero ID, the kind is not STRING, UUID, or
-// INT64, id is not a UUID in the lowercase standard form, such as an
-// uppercase UUID, or id is not the decimal of an INT64, such as "007" or
-// "abc".
+// has the tenant ID id: id is the zero ID, the kind is not STRING, UUID,
+// INT64, or UINT64, id is not a UUID in the lowercase standard form, such as
+// an uppercase UUID, or id is not the decimal of an INT64 or a UINT64, such
+// as "007" or "abc".
 func (id ID) Value(kind types.Kind) (v types.Value, ok bool) {
 	if id.s == "" {
 		return types.Value{}, false
 	}
-	// A tenant column is STRING, UUID, or INT64. No value of the other kinds has a tenant ID.
+	// A tenant column is STRING, UUID, INT64, or UINT64. No value of the other kinds has a tenant ID.
 	//exhaustive:ignore
 	switch kind {
 	case types.String:
@@ -112,11 +115,17 @@ func (id ID) Value(kind types.Kind) (v types.Value, ok bool) {
 			return types.Value{}, false
 		}
 		return types.Int64Value(n), true
+	case types.Uint64:
+		n, err := strconv.ParseUint(id.s, 10, 64)
+		if err != nil || strconv.FormatUint(n, 10) != id.s {
+			return types.Value{}, false
+		}
+		return types.Uint64Value(n), true
 	}
 	return types.Value{}, false
 }
 
 // ColumnKind reports whether a tenant column can have the kind k.
 func ColumnKind(k types.Kind) bool {
-	return k == types.String || k == types.UUID || k == types.Int64
+	return k == types.String || k == types.UUID || k == types.Int64 || k == types.Uint64
 }

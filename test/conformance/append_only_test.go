@@ -378,7 +378,7 @@ func TestExplainShowsTheTimeIndexAndTheFilterIndexes(t *testing.T) {
 				for _, f := range filters {
 					fs = append(fs, stringValue(f))
 				}
-				return values(stringValue("TABLE"), stringValue("public"), stringValue("f"), stringValue("TIME INDEX"), nullValue(), arrayValue(cols...), arrayValue(fs...), stringValue(path))
+				return values(stringValue("TABLE"), stringValue("public"), stringValue("f"), stringValue("TIME_INDEX"), nullValue(), arrayValue(cols...), arrayValue(fs...), stringValue(path))
 			}
 			for _, tc := range []struct {
 				sql  string
@@ -416,8 +416,8 @@ func TestAReadOfAnAppendOnlyTableConflictsWithAnAppendInItsTimeRange(t *testing.
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createOrderFacts), sqlStep("CREATE TABLE log (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"))
-		conflict := readMetadata("public.order_facts", "TIME INDEX", "", "occurred_at", "order_facts")
-		whole := readMetadata("public.order_facts", "TIME INDEX", "", "", "order_facts")
+		conflict := readMetadata("public.order_facts", "TIME_INDEX", "", "occurred_at", "order_facts")
+		whole := readMetadata("public.order_facts", "TIME_INDEX", "", "", "order_facts")
 		insert := func(sec int64) string {
 			return fmt.Sprintf("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (TIMESTAMP '1970-01-01T00:00:00Z' + INTERVAL '%d seconds', 1, 1)", sec)
 		}

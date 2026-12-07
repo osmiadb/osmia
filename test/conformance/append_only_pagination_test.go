@@ -199,7 +199,7 @@ func TestThePagesOfATransactionReadItsSnapshotAndItsOwnAppends(t *testing.T) {
 				return r.GetRows().GetRows(), r.GetNextPageToken(), r.GetPrevPageToken()
 			}).check(t, fmt.Sprintf("pages of %d with the appends of the transaction", size), want)
 		}
-		wantError(t, "the commit after the append in the range of the pages", tx.commit(t), connect.CodeAborted, "TX_CONFLICT", readMetadata("public.ev", "TIME INDEX", "", "", "ev"))
+		wantError(t, "the commit after the append in the range of the pages", tx.commit(t), connect.CodeAborted, "TX_CONFLICT", readMetadata("public.ev", "TIME_INDEX", "", "", "ev"))
 	}))
 }
 
@@ -219,7 +219,7 @@ func TestAPageOfAnAppendOnlyTableConflictsOnlyWithAppendsInItsRange(t *testing.T
 			rows = append(rows, evRow{sec: 10 * i, n: i, tag: "a"})
 		}
 		cl.batch(t, insertEvents(rows...))
-		read := readMetadata("public.ev", "TIME INDEX", "", "", "ev")
+		read := readMetadata("public.ev", "TIME_INDEX", "", "", "ev")
 		for i, tc := range []struct {
 			name, sql string
 			sec       int64

@@ -40,14 +40,14 @@ import (
 // its clock. After the workers of the load end, it waits until no delivery
 // comes for consumerQuiet, and in a life with jumps of the clock of the
 // server, until it got a delivery. In such a life, it then moves that clock
-// forward by consumerJump, past the ack_wait of each
-// delivery in process, and settles each delivery that it kept at once, before
-// the server ends the expired deliveries: these are the probes of a stale
-// receipt. It sends a Query, whose snapshot makes the server end the expired
-// deliveries when the server knows their deadlines, and waits for a
-// redelivery, up to consumerJumpWait, which the next pass of the server over
-// the times of its Consumers ends. In another life, it settles each delivery
-// that it kept at its end.
+// forward by consumerJump, past the ack_wait of each delivery in process,
+// and settles each delivery that it kept at once, before the server ends
+// the expired deliveries: these are the probes of a stale receipt. It sends
+// a Query, whose snapshot makes the server end the expired deliveries when
+// the server knows their deadlines, and waits for a redelivery, up to
+// consumerJumpWait, by which the next pass of the server over the times of
+// its Consumers ends them. In another life, it settles each delivery that it
+// kept at its end.
 //
 // The worker records each delivery, each Settle, and each end of a stream in
 // the record of the Consumers of the run (ConsumeRecord), at its place in
@@ -162,9 +162,10 @@ const (
 	// a second after the server starts.
 	consumerFirstWait = 1200 * time.Millisecond
 	// consumerJump is the move of the clock of the server forward after the
-	// workers of the load, which passes each ack_wait of the Consumers, and
-	// consumerJumpQuiet the time without a delivery after which a worker
-	// ends after it.
+	// workers of the load, which passes each ack_wait of the Consumers,
+	// consumerJumpQuiet the time without a delivery after a redelivery after
+	// which a worker ends after it, and consumerJumpWait the longest time for
+	// which it waits after it.
 	consumerJump          = 3 * time.Second
 	consumerJumpQuiet     = 100 * time.Millisecond
 	consumerJumpWait      = 1200 * time.Millisecond
@@ -189,9 +190,9 @@ type consumeConn struct {
 	ended  bool
 }
 
-// openConsume opens a stream of Consume of the Consumer consumer through db,
-// with window credits, and starts its reader. The stream ends at once when
-// the server does not answer.
+// openConsume opens the stream number n of a worker of the Consumer consumer
+// through db, with consumerWindow credits, and starts its reader. The stream
+// ends at once when the server does not answer.
 func openConsume(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer string, n int) (*consumeConn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	stream, err := db.Consume(ctx)

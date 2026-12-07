@@ -472,18 +472,20 @@ func TestRunFaultsReportsACommitAcrossAChangeOfAPartThatItUsed(t *testing.T) {
 // The defects of the Consumers run the clock jumps of a server, whose load
 // emits events to the Streams of the Consumers while the workers of the
 // Consumers take and settle them (consumerload.go). The runs in the process
-// have no Consumer, so the tests leave them out. A Consumer delivers after
-// the first pass of the server over the times of its Consumers, up to a
-// second after the setup, so a run whose load is shorter delivers nothing,
-// and the sizes run more than one run.
+// have no Consumer, so the tests leave them out. In a life with jumps of the
+// clock, each worker of the Consumers waits for its first delivery, keeps
+// it, and after the workers of the load moves the clock forward past each
+// ack_wait and settles what it kept (consumerworker.go). So almost each run
+// meets each defect, and the sizes run six runs.
 
 // TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops runs clock jumps
 // with a defect of the Adjudicator: a delivery whose ack_wait passed ends as
-// an ACK ends it. The jump of the clock forward passes the ack_wait of the
-// deliveries in process, and the check of the Consumers reports EV-2 for the
-// event that leaves its Consumer with no ACK.
+// an ACK ends it. The move of the clock forward after the workers of the load
+// passes the ack_wait of the deliveries that the workers kept, and the check
+// of the Consumers reports EV-2 for the event that leaves its Consumer with
+// no ACK.
 func TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops(t *testing.T) {
-	runDefectOf(t, "consumer_drops_expired_delivery", ofInvariant("EV-2"), harness.Size{ClockJumps: 12}, serverClockJumps)
+	runDefectOf(t, "consumer_drops_expired_delivery", ofInvariant("EV-2"), harness.Size{ClockJumps: 6}, serverClockJumps)
 }
 
 // TestRunFaultsReportsAnAcknowledgedEventDeliveredAgain runs clock jumps with
@@ -496,13 +498,12 @@ func TestRunFaultsReportsAnAcknowledgedEventDeliveredAgain(t *testing.T) {
 
 // TestRunFaultsReportsASettlementAfterItsAckWait runs clock jumps with a
 // defect of the Adjudicator: a settlement of a delivery whose ack_wait
-// passed still takes effect. A worker of the Consumers settles a kept
-// delivery once its ack_wait passed on the clock of the worker, and the jump
-// of the clock forward passes the ack_wait of the deliveries in process. A
-// settlement that the server decides before the entry that ends the expired
-// delivery commits, and the check of the Consumers reports EV-4.
+// passed still takes effect. After the move of the clock forward, a worker
+// of the Consumers settles the deliveries that it kept at once, before the
+// server ends them, and the check of the Consumers reports EV-4 for each
+// settlement that commits after the deadline of its delivery.
 func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
-	runDefectOf(t, "ack_after_expiry", ofInvariant("EV-4"), harness.Size{ClockJumps: 40}, serverClockJumps)
+	runDefectOf(t, "ack_after_expiry", ofInvariant("EV-4"), harness.Size{ClockJumps: 6}, serverClockJumps)
 }
 
 // TestRunFaultsReportsDeliveriesOutOfOrder runs clock jumps with a defect of

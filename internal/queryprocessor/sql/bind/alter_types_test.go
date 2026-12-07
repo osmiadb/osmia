@@ -255,15 +255,20 @@ func TestSetDataTypeRemovesTheLinkOfARef(t *testing.T) {
 	}
 }
 
-// The column of the primary key that a REF points to keeps the type of its
-// values: a change fails with DEPENDENTS_EXIST that names the REF.
+// The column of the primary key that a REF points to keeps its type: a
+// change fails with DEPENDENTS_EXIST that names the REF, also when the key
+// is a REF that turns into the type of its own key.
 func TestSetDataTypeKeepsTheKeyThatARefPointsTo(t *testing.T) {
 	c := newDDL(t,
 		"CREATE TABLE parents (id DECIMAL(12, 2), at TIMESTAMP, PRIMARY KEY (id))",
-		"CREATE TABLE kids (id INT64, parent REF(parents), PRIMARY KEY (id))")
+		"CREATE TABLE kids (id INT64, parent REF(parents), PRIMARY KEY (id))",
+		"CREATE TABLE heirs (id REF(parents), PRIMARY KEY (id))",
+		"CREATE TABLE wills (id INT64, heir REF(heirs), PRIMARY KEY (id))")
 	meta := map[string]string{"objectType": "column", "objectName": "kids.parent"}
 	_, err := c.alter(t, "ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(18, 2)")
 	failsWith(t, "a wider key", err, reasons.DependentsExist, meta)
+	_, err = c.alter(t, "ALTER TABLE heirs ALTER COLUMN id SET DATA TYPE DECIMAL(12, 2)")
+	failsWith(t, "a key REF that turns into the type of its key", err, reasons.DependentsExist, map[string]string{"objectType": "column", "objectName": "wills.heir"})
 	if _, err := c.alter(t, "ALTER TABLE parents ALTER COLUMN at SET DATA TYPE TIMESTAMP('Asia/Tokyo')"); err != nil {
 		t.Errorf("another column of the table: %v", err)
 	}
@@ -290,13 +295,15 @@ func TestSetDataTypeFailsWhenADependentBreaks(t *testing.T) {
 }
 
 // A change of the time zone of a column fails with DEPENDENTS_EXIST when a
-// generated column or a CHECK constraint reads the zone: a CAST to STRING,
-// JSON, or DATE, a function that turns the value into JSON, date_trunc and
+// generated column or a CHECK constraint reads the zone: a CAST to STRING
+// or DATE, a CAST to JSON of an Array, a Struct, or a Map that holds the
+// value, a function that turns the value into JSON, date_trunc and
 // date_part without a zone, and a text without an offset that takes the
-// type of the column, also through INTERVAL and the branches of CASE. The
-// operations of instants pass: comparisons, INTERVAL, the difference, a
-// text with an offset, the functions with a zone, and a CAST to another
-// zone first.
+// type of the column: in a comparison, BETWEEN, IN, CASE, COALESCE,
+// NULLIF, the first argument of has(), and the value of the column
+// itself. The operations of instants pass: comparisons, INTERVAL, the
+// difference, a text with an offset or that takes another zone, the
+// functions with a zone, and a CAST to another zone first.
 func TestATimeZoneChangeFailsWhenAnExpressionReadsTheZone(t *testing.T) {
 	const columns = "id INT64, at TIMESTAMP('Asia/Tokyo'), other TIMESTAMP('Europe/Paris'), n INT64, PRIMARY KEY (id)"
 	for _, tc := range []struct {
@@ -320,6 +327,18 @@ func TestATimeZoneChangeFailsWhenAnExpressionReadsTheZone(t *testing.T) {
 		{"CASE at WHEN '2026-01-01T00:00:00' THEN 1 ELSE 0 END = 0", true},
 		{"COALESCE(at, '2026-01-01T00:00:00') > other", true},
 		{"NULLIF(at, '2026-01-01T00:00:00') IS NOT NULL", true},
+		{"has(ARRAY['2026-01-01T00:00:00'], at)", true},
+		{"at < '9999-12-31T13:00:00'", true},
+		{"CAST(ARRAY[at] AS Array(TIMESTAMP('UTC'))) IS NOT NULL", false},
+		{"CAST(ARRAY[at] AS JSON) IS NOT NULL", true},
+		{"CAST(STRUCT(n AS a, at AS b) AS JSON) IS NOT NULL", true},
+		{"CAST(MAP['k' => at] AS JSON) IS NOT NULL", true},
+		{"json_object('k', ARRAY[at]) IS NOT NULL", true},
+		{"has(ARRAY[at, '2026-01-01T00:00:00'], other)", false},
+		{"has(ARRAY[at], other)", false},
+		{"CAST(ARRAY[CAST(at AS TIMESTAMP('UTC'))] AS JSON) IS NOT NULL", false},
+		{"CAST(ARRAY[other] AS JSON) IS NOT NULL", false},
+		{"at = CAST('2026-01-01T00:00:00' AS TIMESTAMP)", false},
 		{"at < other", false},
 		{"at = other", false},
 		{"at + INTERVAL '1 day' > other", false},
@@ -354,6 +373,8 @@ func TestATimeZoneChangeFailsWhenAnExpressionReadsTheZone(t *testing.T) {
 		{"g TIMESTAMP('Asia/Tokyo') AS ('2026-01-01T00:00:00') STORED", "g", true},
 		{"g TIMESTAMP('Asia/Tokyo') AS (other) STORED", "g", false},
 		{"g STRING AS (CAST(other AS STRING)) STORED", "other", true},
+		{"g JSON AS (CAST(ARRAY[at] AS JSON)) STORED", "at", true},
+		{"g Array(TIMESTAMP('Asia/Tokyo')) AS (ARRAY[at, '2026-01-01T00:00:00']) STORED", "at", false},
 	} {
 		c := newDDL(t, fmt.Sprintf("CREATE TABLE t (%s, %s)", columns, tc.column))
 		_, err := c.alter(t, fmt.Sprintf("ALTER TABLE t ALTER COLUMN %s SET DATA TYPE TIMESTAMP('America/New_York')", tc.alter))
@@ -647,8 +668,9 @@ func TestTheAddActionsKeepTheLimitsOfATable(t *testing.T) {
 // A REF that the transaction gives to a column of a table that it created
 // follows the rules of the links of CREATE TABLE. Two tables of one
 // transaction can point to each other, when one of the links allows NULL. A
-// cycle of links that do not allow NULL fails with INVALID_REQUEST, and so
-// does a link between a table with TENANT KEY and a table without it.
+// cycle of links that do not allow NULL fails with INVALID_REQUEST, from a
+// new REF and from a REF that stops allowing NULL, and so does a link
+// between a table with TENANT KEY and a table without it.
 func TestARefOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	c := newDDL(t)
 	c.create(t, "CREATE TABLE a (id INT64, b_id Nullable(INT64), b_must INT64, PRIMARY KEY (id))")
@@ -673,6 +695,20 @@ func TestARefOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	if len(c.tables["b"].IncomingLinks) != 0 {
 		t.Errorf("the links to b are %+v after the REF is gone, want none", c.tables["b"].IncomingLinks)
 	}
+	c.create(t, "CREATE TABLE self (id INT64, up Nullable(REF(self)), PRIMARY KEY (id))")
+	c.create(t, "CREATE TABLE leaf (id INT64, up Nullable(REF(gen)), PRIMARY KEY (id))")
+	if a := c.apply(t, "ALTER TABLE leaf ALTER COLUMN up SET DATA TYPE REF(gen)"); a.Def.Columns[1].Type.Nullable() {
+		t.Errorf("the column up of leaf has the type %s, want REF(gen)", a.Def.Columns[1].Type)
+	}
+	c.apply(t, "ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE Nullable(REF(b))")
+	for _, sql := range []string{
+		"ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE REF(b)",
+		"ALTER TABLE self ALTER COLUMN up SET DATA TYPE REF(self)",
+	} {
+		_, err := c.alter(t, sql)
+		failsWith(t, sql+", a REF that stops allowing NULL", err, reasons.InvalidRequest, nil)
+	}
+	c.apply(t, "ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE Nullable(INT64)")
 	for _, sql := range []string{
 		"ALTER TABLE a ALTER COLUMN b_must SET DATA TYPE REF(b)",
 		"ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE REF(b)",

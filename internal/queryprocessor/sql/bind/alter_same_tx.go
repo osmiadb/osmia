@@ -111,17 +111,14 @@ func (b *binder) link(a *AlterTable, col catalog.Column) error {
 	}
 	target := col.Type.Target()
 	id := catalog.ObjectID(target.ID)
-	switch {
-	case id == t.ID && !col.Type.Nullable():
-		return selfCycle(col.Name, a.Full)
-	case id != t.ID:
+	if id != t.ID {
 		if err := b.checkLinkTenant(t, col, a.Full); err != nil {
 			return err
 		}
-		if !col.Type.Nullable() {
-			if err := b.checkLinkCycle(t, col, a.Full); err != nil {
-				return err
-			}
+	}
+	if !col.Type.Nullable() {
+		if err := b.checkNotNullLink(a, col); err != nil {
+			return err
 		}
 	}
 	def, err := b.peer(a, id, target.Name)
@@ -139,6 +136,18 @@ func (b *binder) link(a *AlterTable, col catalog.Column) error {
 		}
 	}
 	return checkEntrySets(t, a.Full)
+}
+
+// checkNotNullLink fails with INVALID_REQUEST when col, a link of the table
+// of a that does not allow NULL, closes a cycle of such links: when it
+// points to its own table, and when its target reaches the table through
+// such links (checkLinkCycle). A link that becomes a REF and a REF that
+// stops allowing NULL check it.
+func (b *binder) checkNotNullLink(a *AlterTable, col catalog.Column) error {
+	if catalog.ObjectID(col.Type.Target().ID) == a.Def.ID {
+		return selfCycle(col.Name, a.Full)
+	}
+	return b.checkLinkCycle(a.Def, col, a.Full)
 }
 
 // checkLinkCycle fails with INVALID_REQUEST when col, a link of the table t

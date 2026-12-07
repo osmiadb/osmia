@@ -229,8 +229,18 @@ func (b *binder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
 // expects want, and returns it. Only a literal takes the type that want
 // expects. Each form of expression has its check in the file of its area.
 // In a scope of a grouped query, an expression that is a key of GROUP BY
-// reads the key from the row of a group.
+// reads the key from the row of a group. The observer of the binder gets
+// the expression that it returns.
 func (b *binder) compileAs(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
+	x, err := b.compilePlace(e, sc, want)
+	if err == nil && b.observe != nil {
+		b.observe(e, x)
+	}
+	return x, err
+}
+
+// compilePlace is compileAs without the observer.
+func (b *binder) compilePlace(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
 	if x := sc.group.key(e); x != nil {
 		return x, nil
 	}

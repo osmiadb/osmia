@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -140,7 +141,8 @@ func count(x *bind.Expr, env *bind.Env) (int64, error) {
 }
 
 // project runs the Project n: for each row of its input, it passes the row
-// of the values of its items.
+// of the values of its items, with at least the size of its values so that
+// synthetic or expanded rows count in working memory if held downstream.
 func (r *run) project(n *plan.Project, env *bind.Env, left []types.Value, out emit) error {
 	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		values := make([]types.Value, len(n.Items))
@@ -151,6 +153,6 @@ func (r *run) project(n *plan.Project, env *bind.Env, left []types.Value, out em
 			}
 			values[j] = v
 		}
-		return out(values, size)
+		return out(values, max(size, access.ValuesSize(values)))
 	})
 }

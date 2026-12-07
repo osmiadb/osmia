@@ -1,0 +1,681 @@
+package exec
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"testing"
+
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+// memTable creates a single-table catalog with columns (id INT64 PRIMARY KEY,
+// extra columns...) and inserts rows into a fresh pageTestTxn.
+func memTable(t *testing.T, cols []catalog.Column, rows [][]types.Value) (*catalog.Table, *pageTestTxn) {
+	t.Helper()
+	tbl := catalog.NewTable(42)
+	idCol, err := tbl.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cols {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{idCol}); err != nil {
+		t.Fatal(err)
+	}
+	tx := newPageTestTxn(oneTable{t: tbl})
+	at := access.Table{Def: tbl}
+	for _, row := range rows {
+		k, v, err := at.EncodeRow(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.Put(k, v)
+	}
+	return tbl, tx
+}
+
+// planSQL parses, binds, and plans sql against tx's catalog.
+func planSQL(t *testing.T, tx *pageTestTxn, sql string, params []types.Value, paginated bool) plan.Plan {
+	t.Helper()
+	parsed, perr := syntax.Parse(sql)
+	if perr != nil {
+		t.Fatalf("parse %q: %v", sql, perr)
+	}
+	typs := make([]types.Type, len(params))
+	for i, v := range params {
+		typ, err := types.TypeOf(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		typs[i] = typ
+	}
+	c := bind.Catalog{Uses: tx.cat, Reads: tx.cat}
+	bound, err := bind.Bind(parsed, c, bind.Request{Params: typs, Query: !paginated, Paginated: paginated})
+	if err != nil {
+		t.Fatalf("bind %q: %v", sql, err)
+	}
+	return plan.Build(bound)
+}
+
+func newMemAcct(t *testing.T, expired func() error) *account.Statement {
+	t.Helper()
+	if expired == nil {
+		expired = func() error { return nil }
+	}
+	return account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(expired).Statement()
+}
+
+func wantStatementMemoryLimit(t *testing.T, label string, err error) {
+	t.Helper()
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || e.Reason() != reasons.SizeLimitExceeded {
+		t.Fatalf("%s: err = %v, want SIZE_LIMIT_EXCEEDED(statement_memory)", label, err)
+	}
+	detail, uerr := connectproto.UnmarshalErrorDetail(e.Wire("t").Details()[0])
+	if uerr != nil {
+		t.Fatal(uerr)
+	}
+	if got := detail.(*errdetails.ErrorInfo).GetMetadata()["limit"]; got != "statement_memory" {
+		t.Fatalf("%s: limit metadata = %q, want statement_memory", label, got)
+	}
+}
+
+type sinkRows struct {
+	count int
+	onRow func(index int, values []types.Value) error
+}
+
+func (s *sinkRows) Columns([]Column) error { return nil }
+
+func (s *sinkRows) Row(values []types.Value) error {
+	idx := s.count
+	s.count++
+	if s.onRow != nil {
+		return s.onRow(idx, values)
+	}
+	return nil
+}
+
+func liveHeapBytes() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// Synthetic rows from OneRow -> Project -> UNION ALL, CTE projections that
+// expand small table rows with computed columns, and IN (<query>) over
+// OneRow/UNION ALL must charge working memory and enforce statement_memory.
+func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
+	chunk := types.StringValue(strings.Repeat("a", 10<<20))
+	rows := make([][]types.Value, 8)
+	for i := range rows {
+		rows[i] = []types.Value{types.Int64Value(int64(i + 1))}
+	}
+	_, tx := memTable(t, nil, rows)
+
+	// 1. OneRow -> Project -> UNION ALL doubling (8 x 10 MiB = 80 MiB > 64 MiB) -> ORDER BY.
+	const oneRowOver = "WITH " +
+		"a AS (SELECT ? AS s), " +
+		"b AS (SELECT s FROM a UNION ALL SELECT s FROM a), " +
+		"c AS (SELECT s FROM b UNION ALL SELECT s FROM b), " +
+		"d AS (SELECT s FROM c UNION ALL SELECT s FROM c) " +
+		"SELECT s FROM d ORDER BY s"
+	acct := newMemAcct(t, nil)
+	err := Stream(tx, acct, planSQL(t, tx, oneRowOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
+	wantStatementMemoryLimit(t, "OneRow UNION ALL Sort 80 MiB", err)
+
+	// 4 x 10 MiB = 40 MiB <= 64 MiB succeeds and charges >= 40 MiB.
+	const oneRowUnder = "WITH " +
+		"a AS (SELECT ? AS s), " +
+		"b AS (SELECT s FROM a UNION ALL SELECT s FROM a), " +
+		"c AS (SELECT s FROM b UNION ALL SELECT s FROM b) " +
+		"SELECT s FROM c ORDER BY s"
+	acct = newMemAcct(t, nil)
+	sink := &sinkRows{}
+	if err := Stream(tx, acct, planSQL(t, tx, oneRowUnder, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, sink); err != nil {
+		t.Fatalf("OneRow UNION ALL Sort 40 MiB failed: %v", err)
+	}
+	if sink.count != 4 || acct.Memory() < 4*(10<<20) {
+		t.Fatalf("OneRow UNION ALL Sort 40 MiB: count=%d memory=%d, want 4 and >= %d", sink.count, acct.Memory(), 4*(10<<20))
+	}
+
+	// 2. CTE projecting a 10 MiB computed string over 8 tiny 1-col table rows -> ORDER BY.
+	const cteOver = "WITH c AS (SELECT id, ? || CAST(id AS STRING) AS big FROM t) SELECT id, big FROM c ORDER BY big"
+	acct = newMemAcct(t, nil)
+	err = Stream(tx, acct, planSQL(t, tx, cteOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
+	wantStatementMemoryLimit(t, "CTE expanded projection Sort 80 MiB", err)
+
+	// 3. IN (<query>) over OneRow/UNION ALL producing 8 distinct 10 MiB values.
+	const inOver = "WITH " +
+		"a AS (SELECT ? AS s), " +
+		"b AS (SELECT s || '1' AS s FROM a UNION ALL SELECT s || '2' AS s FROM a), " +
+		"c AS (SELECT s || '3' AS s FROM b UNION ALL SELECT s || '4' AS s FROM b), " +
+		"d AS (SELECT s || '5' AS s FROM c UNION ALL SELECT s || '6' AS s FROM c) " +
+		"SELECT id FROM t WHERE id = 1 AND 'none' IN (SELECT s FROM d)"
+	acct = newMemAcct(t, nil)
+	err = Stream(tx, acct, planSQL(t, tx, inOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
+	wantStatementMemoryLimit(t, "OneRow UNION ALL IN subquery 80 MiB", err)
+}
+
+// Computed ORDER BY expressions (Slot < 0) in both Sort and runHeapPage must
+// charge working memory for their evaluated keys, and runHeapPage must release
+// computed key bytes symmetrically on eviction.
+func TestComputedOrderByKeysChargeWorkingMemory(t *testing.T) {
+	chunk := types.StringValue(strings.Repeat("k", 10<<20))
+	rows := make([][]types.Value, 8)
+	for i := range rows {
+		rows[i] = []types.Value{types.Int64Value(int64(i + 1))}
+	}
+	_, tx := memTable(t, nil, rows)
+
+	// 1. Sort with computed ORDER BY expression: 8 x 10 MiB > 64 MiB fails.
+	const sortOver = "SELECT id FROM t ORDER BY (? || CAST(id AS STRING))"
+	acct := newMemAcct(t, nil)
+	err := Stream(tx, acct, planSQL(t, tx, sortOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
+	wantStatementMemoryLimit(t, "Sort computed ORDER BY key 80 MiB", err)
+
+	// 4 x 10 MiB <= 64 MiB succeeds and charges >= 40 MiB.
+	const sortUnder = "SELECT id FROM t WHERE id <= 4 ORDER BY (? || CAST(id AS STRING))"
+	acct = newMemAcct(t, nil)
+	sink := &sinkRows{}
+	if err := Stream(tx, acct, planSQL(t, tx, sortUnder, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, sink); err != nil {
+		t.Fatalf("Sort computed ORDER BY key 40 MiB failed: %v", err)
+	}
+	if sink.count != 4 || acct.Memory() < 4*(10<<20) {
+		t.Fatalf("Sort computed ORDER BY key 40 MiB: count=%d memory=%d, want 4 and >= %d", sink.count, acct.Memory(), 4*(10<<20))
+	}
+
+	// 2. runHeapPage with computed ORDER BY expression:
+	// page_size=7 (maxHeap=8 -> 8 x 10 MiB > 64 MiB) fails.
+	const pageSQL = "SELECT id FROM t ORDER BY (? || CAST(id AS STRING)), id"
+	p := planSQL(t, tx, pageSQL, []types.Value{chunk}, true)
+	acct = newMemAcct(t, nil)
+	_, err = StreamPage(tx, acct, p, []types.Value{chunk}, &pageTestLeader{}, PageRequest{Size: 7}, &sinkRows{})
+	wantStatementMemoryLimit(t, "runHeapPage computed ORDER BY key 80 MiB", err)
+	if acct.Memory() != 0 {
+		t.Fatalf("runHeapPage leaked %d bytes on SIZE_LIMIT_EXCEEDED", acct.Memory())
+	}
+
+	// page_size=3 (maxHeap=4 -> 4 x 10 MiB <= 64 MiB) across all 8 rows succeeds
+	// via eviction and releases all held bytes when done.
+	acct = newMemAcct(t, nil)
+	sink = &sinkRows{}
+	tokens, err := StreamPage(tx, acct, p, []types.Value{chunk}, &pageTestLeader{}, PageRequest{Size: 3}, sink)
+	if err != nil {
+		t.Fatalf("runHeapPage computed ORDER BY key page_size=3 failed: %v", err)
+	}
+	if sink.count != 3 || tokens.Next == "" || acct.Memory() != 0 {
+		t.Fatalf("runHeapPage page_size=3: count=%d next=%q memory=%d, want 3, non-empty, 0", sink.count, tokens.Next, acct.Memory())
+	}
+}
+
+// Measure actual live Go HeapAlloc delta against account.Statement.Memory()
+// across every memory-accumulating SQL operator under normal and small-value /
+// wide-NULL / empty-container inputs, asserting bounded ratios so regressions
+// fail deterministically.
+func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
+	const (
+		smallN = 8000
+		wideN  = 200
+		wideC  = 100
+	)
+
+	// Build a small 1-col PK table (id INT64) and a 100-col NULL-heavy table.
+	smallRows := make([][]types.Value, smallN)
+	for i := range smallRows {
+		smallRows[i] = []types.Value{types.Int64Value(int64(smallN - i))}
+	}
+	_, smallTx := memTable(t, nil, smallRows)
+
+	nullInt, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wideCols := make([]catalog.Column, wideC-1)
+	for i := range wideCols {
+		wideCols[i] = catalog.Column{Name: fmt.Sprintf("c%d", i+1), Type: nullInt}
+	}
+	wideRows := make([][]types.Value, wideN)
+	for i := range wideRows {
+		r := make([]types.Value, wideC)
+		r[0] = types.Int64Value(int64(wideN - i))
+		for j := 1; j < wideC; j++ {
+			r[j] = types.Null()
+		}
+		wideRows[i] = r
+	}
+	_, wideTx := memTable(t, wideCols, wideRows)
+
+	// Nested empty Array(INT64) table for Distinct / Union.
+	arrInt, err := types.ArrayOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrRows := make([][]types.Value, smallN)
+	for i := range arrRows {
+		arrRows[i] = []types.Value{types.Int64Value(int64(i + 1)), types.ArrayValue(nil)}
+	}
+	_, arrTx := memTable(t, []catalog.Column{{Name: "a", Type: arrInt}}, arrRows)
+
+	type probeCase struct {
+		name      string
+		tx        *pageTestTxn
+		sql       string
+		paginated bool
+		pageSize  uint32
+		prevPage  bool
+		collected bool
+		// measureAtLast measures peak live heap on the last emitted row (for
+		// streaming dedup operators like Distinct/Union) instead of the first.
+		measureAtLast bool
+		wantRows      int
+		// maxAmp is the upper bound on liveHeap / accounted bytes for this
+		// operator shape, guarding against uncharged allocations or regressions.
+		maxAmp float64
+	}
+
+	cases := []probeCase{
+		{
+			name:     "Sort/small-INT64",
+			tx:       smallTx,
+			sql:      "SELECT id FROM t ORDER BY -id",
+			wantRows: smallN,
+			maxAmp:   60,
+		},
+		{
+			name:     "Sort/wide-100-NULL",
+			tx:       wideTx,
+			sql:      "SELECT id FROM t ORDER BY -id",
+			wantRows: wideN,
+			maxAmp:   50,
+		},
+		{
+			name:     "Group/many-groups-count",
+			tx:       smallTx,
+			sql:      "SELECT id, count(*) AS n FROM t GROUP BY id",
+			wantRows: smallN,
+			maxAmp:   350,
+		},
+		{
+			name:     "Group/single-group-count-distinct",
+			tx:       smallTx,
+			sql:      "SELECT count(DISTINCT id) AS n FROM t",
+			wantRows: 1,
+			maxAmp:   120,
+		},
+		{
+			name:     "Group/single-group-percentile",
+			tx:       smallTx,
+			sql:      "SELECT percentile(id, 0.5) AS p FROM t",
+			wantRows: 1,
+			maxAmp:   6,
+		},
+		{
+			name:          "Distinct/empty-array-pairs",
+			tx:            arrTx,
+			sql:           "SELECT DISTINCT id, a FROM t",
+			measureAtLast: true,
+			wantRows:      smallN,
+			maxAmp:        120,
+		},
+		{
+			name:          "Union/dedup-small-INT64",
+			tx:            smallTx,
+			sql:           "SELECT id FROM t UNION SELECT id FROM t WHERE id = 0",
+			measureAtLast: true,
+			wantRows:      smallN,
+			maxAmp:        120,
+		},
+		{
+			name:     "With/outer-sort",
+			tx:       smallTx,
+			sql:      "WITH w AS (SELECT id FROM t) SELECT id FROM w ORDER BY -id",
+			wantRows: smallN,
+			maxAmp:   60,
+		},
+		{
+			name:      "runHeapPage/non-key-order",
+			tx:        smallTx,
+			sql:       "SELECT id FROM t ORDER BY -id, id",
+			paginated: true,
+			pageSize:  smallN - 1,
+			wantRows:  smallN - 1,
+			maxAmp:    60,
+		},
+		{
+			name:      "prevPageToken/reverse-buffer",
+			tx:        smallTx,
+			sql:       "SELECT id FROM t ORDER BY id",
+			paginated: true,
+			pageSize:  smallN - 1,
+			prevPage:  true,
+			wantRows:  smallN - 1,
+			maxAmp:    120,
+		},
+		{
+			name:      "Collected/small-INT64",
+			tx:        smallTx,
+			sql:       "SELECT id FROM t",
+			collected: true,
+			wantRows:  smallN,
+			maxAmp:    100,
+		},
+		{
+			name:      "Collected/wide-100-NULL",
+			tx:        wideTx,
+			sql:       "SELECT * FROM t",
+			collected: true,
+			wantRows:  wideN,
+			maxAmp:    150,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := planSQL(t, tc.tx, tc.sql, nil, tc.paginated)
+			var prevToken string
+			if tc.prevPage {
+				// First fetch forward page 1 of size smallN-1 so we get a valid
+				// Next token, then request 1 row after it and take its Prev token.
+				acctSetup := newMemAcct(t, nil)
+				tok1, err := StreamPage(tc.tx, acctSetup, p, nil, &pageTestLeader{}, PageRequest{Size: tc.pageSize}, &sinkRows{})
+				if err != nil || tok1.Next == "" {
+					t.Fatalf("setup forward page 1: tok=%+v err=%v", tok1, err)
+				}
+				tok2, err := StreamPage(tc.tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok1.Next}, &sinkRows{})
+				if err != nil || tok2.Prev == "" {
+					t.Fatalf("setup forward page 2: tok=%+v err=%v", tok2, err)
+				}
+				prevToken = tok2.Prev
+			}
+
+			acct := newMemAcct(t, nil)
+			before := liveHeapBytes()
+			var (
+				peakHeap  uint64
+				peakAcct  int64
+				measured  bool
+				rowsCount int
+			)
+
+			switch {
+			case tc.collected:
+				res, err := Execute(tc.tx, acct, p, nil, &pageTestLeader{})
+				if err != nil {
+					t.Fatalf("Execute failed: %v", err)
+				}
+				rowsCount = len(res.Rows)
+				peakAcct = acct.Memory()
+				peakHeap = liveHeapBytes()
+				measured = true
+				runtime.KeepAlive(res)
+
+			case tc.paginated:
+				sink := &sinkRows{
+					onRow: func(idx int, _ []types.Value) error {
+						if !measured && idx == 0 {
+							peakAcct = acct.Memory()
+							peakHeap = liveHeapBytes()
+							measured = true
+						}
+						return nil
+					},
+				}
+				_, err := StreamPage(tc.tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: tc.pageSize, Token: prevToken}, sink)
+				if err != nil {
+					t.Fatalf("StreamPage failed: %v", err)
+				}
+				rowsCount = sink.count
+
+			default:
+				targetIdx := 0
+				if tc.measureAtLast {
+					targetIdx = tc.wantRows - 1
+				}
+				sink := &sinkRows{
+					onRow: func(idx int, _ []types.Value) error {
+						if !measured && idx == targetIdx {
+							peakAcct = acct.Memory()
+							peakHeap = liveHeapBytes()
+							measured = true
+						}
+						return nil
+					},
+				}
+				if err := Stream(tc.tx, acct, p, nil, &pageTestLeader{}, sink); err != nil {
+					t.Fatalf("Stream failed: %v", err)
+				}
+				rowsCount = sink.count
+			}
+
+			if rowsCount != tc.wantRows {
+				t.Fatalf("rows = %d, want %d", rowsCount, tc.wantRows)
+			}
+			if !measured || peakAcct <= 0 {
+				t.Fatalf("measured=%v peakAcct=%d, want measured with peakAcct > 0", measured, peakAcct)
+			}
+			var delta uint64
+			if peakHeap > before {
+				delta = peakHeap - before
+			}
+			amp := float64(delta) / float64(peakAcct)
+			t.Logf("%s: rows=%d accounted=%d B liveHeapDelta=%d B amplification=%.2fx (bound=%.0fx)",
+				tc.name, rowsCount, peakAcct, delta, amp, tc.maxAmp)
+			if amp > tc.maxAmp {
+				t.Errorf("%s: heap amplification %.2fx (%d B live / %d B accounted) exceeds bound %.0fx",
+					tc.name, amp, delta, peakAcct, tc.maxAmp)
+			}
+		})
+	}
+}
+
+// Scoped operators must release every held byte back to the baseline when
+// aborted mid-stream by an expression error, downstream error, LIMIT stop,
+// SIZE_LIMIT_EXCEEDED, or snapshot expiry.
+func TestWorkingMemoryZeroLeakOnMidStreamAbortAndError(t *testing.T) {
+	rows := make([][]types.Value, 20)
+	for i := range rows {
+		rows[i] = []types.Value{types.Int64Value(int64(i + 1))}
+	}
+	_, tx := memTable(t, nil, rows)
+	const baseline = 4096
+
+	checkBaseline := func(t *testing.T, label string, acct *account.Statement) {
+		t.Helper()
+		if acct.Memory() != baseline {
+			t.Errorf("%s: acct.Memory() = %d after abort, want baseline %d (leaked %d bytes)",
+				label, acct.Memory(), baseline, acct.Memory()-baseline)
+		}
+	}
+
+	// 1. runHeapPage aborted by mid-scan division by zero in ORDER BY.
+	t.Run("runHeapPage/div-by-zero", func(t *testing.T) {
+		acct := newMemAcct(t, nil)
+		if err := acct.Hold(baseline); err != nil {
+			t.Fatal(err)
+		}
+		p := planSQL(t, tx, "SELECT id FROM t ORDER BY 100 / (id - 10), id", nil, true)
+		_, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15}, &sinkRows{})
+		if reasonOf(err) != reasons.DivisionByZero {
+			t.Fatalf("err = %v, want DIVISION_BY_ZERO", err)
+		}
+		checkBaseline(t, "runHeapPage div-by-zero", acct)
+	})
+
+	// 2. runHeapPage aborted by downstream emitter error mid-output.
+	t.Run("runHeapPage/emit-error", func(t *testing.T) {
+		acct := newMemAcct(t, nil)
+		if err := acct.Hold(baseline); err != nil {
+			t.Fatal(err)
+		}
+		p := planSQL(t, tx, "SELECT id FROM t ORDER BY -id, id", nil, true)
+		boom := errors.New("downstream closed")
+		sink := &sinkRows{onRow: func(idx int, _ []types.Value) error {
+			if idx == 3 {
+				return boom
+			}
+			return nil
+		}}
+		_, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15}, sink)
+		if !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want %v", err, boom)
+		}
+		checkBaseline(t, "runHeapPage emit-error", acct)
+	})
+
+	// 3. prev_page_token reverse buffer aborted mid-emission and on SIZE_LIMIT_EXCEEDED.
+	t.Run("prevPageToken/emit-error-and-limit", func(t *testing.T) {
+		p := planSQL(t, tx, "SELECT id FROM t ORDER BY id", nil, true)
+		tok1, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 15}, &sinkRows{})
+		if err != nil || tok1.Next == "" {
+			t.Fatalf("setup page 1: tok=%+v err=%v", tok1, err)
+		}
+		tok2, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok1.Next}, &sinkRows{})
+		if err != nil || tok2.Prev == "" {
+			t.Fatalf("setup page 2: tok=%+v err=%v", tok2, err)
+		}
+
+		// Mid-emission error.
+		acct := newMemAcct(t, nil)
+		if err := acct.Hold(baseline); err != nil {
+			t.Fatal(err)
+		}
+		boom := errors.New("stream canceled")
+		sink := &sinkRows{onRow: func(idx int, _ []types.Value) error {
+			if idx == 4 {
+				return boom
+			}
+			return nil
+		}}
+		_, err = StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15, Token: tok2.Prev}, sink)
+		if !errors.Is(err, boom) {
+			t.Fatalf("prevPage emit-error = %v, want %v", err, boom)
+		}
+		checkBaseline(t, "prevPageToken emit-error", acct)
+
+		// SIZE_LIMIT_EXCEEDED while filling reverse buffer.
+		acct = newMemAcct(t, nil)
+		pre := account.MemoryMax - 6
+		if err := acct.Hold(pre); err != nil {
+			t.Fatal(err)
+		}
+		_, err = StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15, Token: tok2.Prev}, &sinkRows{})
+		wantStatementMemoryLimit(t, "prevPageToken over limit", err)
+		if acct.Memory() != int64(pre) {
+			t.Errorf("prevPageToken over limit: acct.Memory() = %d, want %d", acct.Memory(), pre)
+		}
+	})
+
+	// 4. WithScan holding a Sort aborted by outer LIMIT 1 and by downstream error.
+	t.Run("WithScan/limit-and-error", func(t *testing.T) {
+		p := planSQL(t, tx, "WITH w AS (SELECT id FROM t ORDER BY -id) SELECT id FROM w LIMIT 1", nil, false)
+		acct := newMemAcct(t, nil)
+		if err := acct.Hold(baseline); err != nil {
+			t.Fatal(err)
+		}
+		sink := &sinkRows{}
+		if err := Stream(tx, acct, p, nil, &pageTestLeader{}, sink); err != nil {
+			t.Fatalf("WithScan LIMIT 1 failed: %v", err)
+		}
+		if sink.count != 1 {
+			t.Fatalf("WithScan LIMIT 1 count = %d, want 1", sink.count)
+		}
+		checkBaseline(t, "WithScan LIMIT 1", acct)
+
+		// Downstream error mid-stream.
+		pAll := planSQL(t, tx, "WITH w AS (SELECT id FROM t ORDER BY -id) SELECT id FROM w", nil, false)
+		acct = newMemAcct(t, nil)
+		if err := acct.Hold(baseline); err != nil {
+			t.Fatal(err)
+		}
+		boom := errors.New("client aborted")
+		err := Stream(tx, acct, pAll, nil, &pageTestLeader{}, &sinkRows{onRow: func(idx int, _ []types.Value) error {
+			if idx == 2 {
+				return boom
+			}
+			return nil
+		}})
+		if !errors.Is(err, boom) {
+			t.Fatalf("WithScan emit-error = %v, want %v", err, boom)
+		}
+		checkBaseline(t, "WithScan emit-error", acct)
+	})
+
+	// 5. Correlated ARRAY(<query>) and fixed IN (<query>) aborted on SIZE_LIMIT_EXCEEDED.
+	t.Run("Subquery/abort-releases-scope", func(t *testing.T) {
+		p := planSQL(t, tx, "SELECT id FROM t WHERE id = 1 AND 999 IN (SELECT id FROM t)", nil, false)
+		acct := newMemAcct(t, nil)
+		pre := account.MemoryMax - 15
+		if err := acct.Hold(pre); err != nil {
+			t.Fatal(err)
+		}
+		err := Stream(tx, acct, p, nil, &pageTestLeader{}, &sinkRows{})
+		wantStatementMemoryLimit(t, "IN subquery over limit", err)
+		if acct.Memory() != int64(pre) {
+			t.Errorf("IN subquery over limit: acct.Memory() = %d, want %d", acct.Memory(), pre)
+		}
+
+		pArr := planSQL(t, tx, "SELECT ARRAY(SELECT y.id FROM t AS y WHERE y.id <= x.id) FROM t AS x", nil, false)
+		acct = newMemAcct(t, nil)
+		pre = account.MemoryMax - 10
+		if err := acct.Hold(pre); err != nil {
+			t.Fatal(err)
+		}
+		err = Stream(tx, acct, pArr, nil, &pageTestLeader{}, &sinkRows{})
+		wantStatementMemoryLimit(t, "correlated ARRAY subquery over limit", err)
+		if acct.Memory() != int64(pre) {
+			t.Errorf("correlated ARRAY subquery over limit: acct.Memory() = %d, want %d", acct.Memory(), pre)
+		}
+	})
+
+	// 6. Group.keep (percentile + max) aborted by division by zero and snapshot expiry.
+	t.Run("Group.keep/error-and-expiry", func(t *testing.T) {
+		p := planSQL(t, tx, "SELECT percentile(100 / (id - 10), 0.5) AS p FROM t", nil, false)
+		acct := newMemAcct(t, nil)
+		if err := acct.Hold(baseline); err != nil {
+			t.Fatal(err)
+		}
+		err := Stream(tx, acct, p, nil, &pageTestLeader{}, &sinkRows{})
+		if reasonOf(err) != reasons.DivisionByZero {
+			t.Fatalf("percentile div-by-zero = %v, want DIVISION_BY_ZERO", err)
+		}
+		checkBaseline(t, "percentile div-by-zero", acct)
+
+		// Snapshot expiry during percentile over 2,500 rows (crosses Pass check).
+		many := make([][]types.Value, 2500)
+		for i := range many {
+			many[i] = []types.Value{types.Int64Value(int64(i + 1))}
+		}
+		_, manyTx := memTable(t, nil, many)
+		expired := errors.New("snapshot expired")
+		acct = newMemAcct(t, func() error { return expired })
+		if err := acct.Hold(baseline); err != nil {
+			t.Fatal(err)
+		}
+		pExp := planSQL(t, manyTx, "SELECT percentile(id, 0.5) AS p FROM t", nil, false)
+		err = Stream(manyTx, acct, pExp, nil, &pageTestLeader{}, &sinkRows{})
+		if !errors.Is(err, expired) {
+			t.Fatalf("percentile snapshot expired = %v, want %v", err, expired)
+		}
+		checkBaseline(t, "percentile snapshot expired", acct)
+	})
+}

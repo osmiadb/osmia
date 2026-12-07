@@ -892,9 +892,10 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 				}
 			}
 		}
-		cand := held{row: row.Values, keys: keys, size: size}
+		heldSize := size + computedKeysSize(pp.Order, keys)
+		cand := held{row: row.Values, keys: keys, size: heldSize}
 		if uint64(len(h)) < maxHeap {
-			if err := heapScope.Hold(size); err != nil {
+			if err := heapScope.Hold(heldSize); err != nil {
 				return false, err
 			}
 			h = append(h, cand)
@@ -906,7 +907,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 		}
 		evicted := h[0].size
 		heapScope.ReleaseBytes(evicted)
-		if err := heapScope.Hold(size); err != nil {
+		if err := heapScope.Hold(heldSize); err != nil {
 			_ = heapScope.Hold(evicted)
 			return false, err
 		}
@@ -1014,6 +1015,18 @@ func evalOrderValues(order []bind.SortKey, row []types.Value, env *bind.Env) ([]
 		vals[i] = v
 	}
 	return vals, nil
+}
+
+// computedKeysSize returns the encoded size of the evaluated ORDER BY keys
+// that are computed expressions rather than direct column references.
+func computedKeysSize(order []bind.SortKey, keys []types.Value) int {
+	n := 0
+	for i, k := range order {
+		if k.Value.Slot < 0 {
+			n += access.ValuesSize([]types.Value{keys[i]})
+		}
+	}
+	return n
 }
 
 func projectPageRow(pp *plan.PagePlan, row, orderVals []types.Value, env *bind.Env) ([]types.Value, error) {

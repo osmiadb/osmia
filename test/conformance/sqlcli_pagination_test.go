@@ -356,3 +356,37 @@ func TestSQLPaginationContinuousExtractionPastSnapshotHoldLimit(t *testing.T) {
 		t.Errorf("after extraction, osmia_snapshot_oldest_age_seconds = %v, want 0", age)
 	}
 }
+
+// Without --page-token, --page-size runs a SELECT whose shape takes no
+// pagination with any ORDER BY without pagination, outside and inside
+// BEGIN, instead of failing.
+func TestSQLPageSizeRunsAnUnpageableShapeWithoutPagination(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	sqlCLI(t, s, "", "-c", createAccounts+"; INSERT INTO accounts (id, owner) VALUES (1, 'a'), (2, 'b'), (3, 'c');").wantExit(t, 0)
+	for name, sql := range map[string]string{
+		"aggregate":   "SELECT count(*) AS n FROM accounts",
+		"GROUP BY":    "SELECT owner AS n FROM accounts GROUP BY owner ORDER BY owner",
+		"LIMIT":       "SELECT id AS n FROM accounts ORDER BY id LIMIT 3",
+		"DISTINCT":    "SELECT DISTINCT owner AS n FROM accounts ORDER BY n",
+		"UNION":       "SELECT id AS n FROM accounts UNION ALL SELECT id FROM accounts ORDER BY n",
+		"no FROM":     "SELECT 1 AS n",
+		"system view": "SELECT table_name AS n FROM system.tables ORDER BY n",
+	} {
+		for _, script := range []string{sql, "BEGIN; " + sql + "; COMMIT"} {
+			t.Run(name+"/"+script, func(t *testing.T) {
+				r := sqlCLI(t, s, "", "--page-size", "1", "--format", "json", "-c", script)
+				r.wantExit(t, 0)
+				n := 0
+				for _, rec := range r.jsonRecords(t) {
+					if _, ok := rec["n"]; ok {
+						n++
+					}
+				}
+				if n == 0 {
+					t.Errorf("no row of the query was written\nstdout:\n%s", r.stdout)
+				}
+			})
+		}
+	}
+}

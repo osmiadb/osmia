@@ -141,7 +141,8 @@ func TestAPathReadsTheRowThatALinkNames(t *testing.T) {
 // OBJECT_NOT_FOUND, and when it begins at a REF that an expression
 // computes, with UNIMPLEMENTED. A CHECK constraint and a generated column
 // read no other row, so a path in them fails with INVALID_REQUEST; the step
-// to the key reads no row, and works there. A path that reads a row that
+// to the key reads no row, and works there, also through a link of the
+// table to itself. A path that reads a row that
 // its statement removed fails with REFERENCE_VIOLATION, with the link of
 // the path.
 func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
@@ -162,6 +163,8 @@ func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 				{"SELECT (SELECT i.customer FROM invoices AS i WHERE i.id = 10).name AS x", failure{code: connect.CodeUnimplemented}},
 				{"CREATE TABLE x (id INT64, c REF(customers), CHECK (c.name <> ''), PRIMARY KEY (id))", invalid},
 				{"CREATE TABLE x (id INT64, c REF(customers), n STRING AS (c.name) STORED, PRIMARY KEY (id))", invalid},
+				{"CREATE TABLE y (id INT64, n STRING, p Nullable(REF(y)), CHECK (p.n <> ''), PRIMARY KEY (id))", invalid},
+				{"CREATE TABLE y (id INT64, n STRING, p Nullable(REF(y)), m Nullable(STRING) AS (p.n) STORED, PRIMARY KEY (id))", invalid},
 				{"DELETE FROM employees WHERE id IN (2, 3) RETURNING id, manager.name AS m", failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"table": "public.employees", "column": "manager"}}},
 			} {
 				if strings.HasPrefix(q.sql, "CREATE ") {
@@ -172,6 +175,9 @@ func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 			}
 			cl.execDDL(t, sqlStep("CREATE TABLE x (id INT64, c REF(customers), CHECK (c.id > 0), PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO x (id, c) VALUES (1, 2)"))
+			cl.execDDL(t, sqlStep("CREATE TABLE y (id INT64, p Nullable(REF(y)), up Nullable(INT64) AS (p.id) STORED, CHECK (p.id <> id), PRIMARY KEY (id))"))
+			cl.batch(t, sqlStep("INSERT INTO y (id, p) VALUES (1, NULL)"), sqlStep("INSERT INTO y (id, p) VALUES (2, 1)"))
+			cl.checkBoth(t, "SELECT id, up FROM y ORDER BY id", nil, cols("id", "INT64", "up", "Nullable(INT64)"), []*osmiav1.Row{values(int64Value(1), nullValue()), values(int64Value(2), int64Value(1))}, false)
 			cl.checkBoth(t, "SELECT e.id, e.manager.name AS m FROM employees AS e WHERE e.id = 3", nil, cols("id", "INT64", "m", "Nullable(STRING)"), []*osmiav1.Row{values(int64Value(3), stringValue("lee"))}, false)
 		},
 	})

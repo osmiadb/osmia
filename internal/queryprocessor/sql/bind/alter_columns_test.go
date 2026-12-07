@@ -407,14 +407,9 @@ func TestRenameTableMovesTheNameAndTheNamesOfTheLinks(t *testing.T) {
 func TestRenameColumnWritesTheNewNameIntoTheExpressions(t *testing.T) {
 	s := newSchema(t,
 		`CREATE TABLE items (id INT64, qty INT64, total INT64 AS (qty * "qty" + 1) STORED, parent Nullable(REF(items)),
-			s Struct(qty INT64), up INT64, PRIMARY KEY (id),
+			s Struct(qty INT64), up INT64 AS (s.qty + parent.id) STORED, PRIMARY KEY (id),
 			CONSTRAINT qty_ok CHECK (items.qty > 0 AND 'qty' <> '' AND public.items.qty < 10))`,
 		"CREATE TABLE lines (id INT64, item REF(items), key INT64 AS (item.id * 10) STORED, PRIMARY KEY (id), CONSTRAINT item_ok CHECK (item.id > 0))")
-	// CREATE TABLE binds a path through a link to its own table before the
-	// table has its ID, so the test gives the expression to the table that
-	// exists.
-	items := s.tabs["items"]
-	items.Columns[5].Generated = &catalog.Expression{SQL: "s.qty + parent.id"}
 	for _, c := range []struct {
 		sql  string
 		want reasons.Error

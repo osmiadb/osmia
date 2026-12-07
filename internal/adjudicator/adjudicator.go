@@ -65,18 +65,23 @@
 // of the request, so they see the events that the request emitted or
 // canceled.
 //
-// Before Commit decides a request, it makes visible the scheduled events of
-// each Stream that the request references whose visible_at is at or before
-// the leader time of the request: the Stream of each operation, and the
-// Stream of each read that begins in the keys of its events. It does it with
-// the StreamPromote of the Node, in entries of their own of at most
-// commitrequest.MaxPromotedEvents events, before the check of the reads. So
-// an EMIT comes after every event whose visible_at is at or before its own
-// in the order of the entries, a CANCEL or a name finds no event that is
-// visible at its commit time, and a request that read the events of the
-// Stream before such an entry conflicts with it. A run alone does not do it:
-// its snapshot is the state when it began, and an entry before its own would
-// make it conflict, so the events become visible after its entry.
+// Before the Adjudicator decides a request, also the request of a run
+// alone, it makes visible the scheduled events of each Stream that the
+// request references whose visible_at is at or before the leader time of
+// the request: the Stream of each operation, and the Stream of each read
+// that begins in the keys of its events. It does it with the StreamPromote
+// of the Node, in entries of their own of at most
+// commitrequest.MaxPromotedEvents events. So an EMIT comes after every event
+// whose visible_at is at or before its own in the order of the entries, and
+// a CANCEL or a name finds no event that is visible at its commit time.
+// Commit checks the reads of the request after these entries, so a request
+// that read the events of the Stream before them conflicts with them, and
+// reads them again. A run alone checks its reads before them, against the
+// entries before the run, and commits: its snapshot did not see the events
+// that they made visible, which is a read of those events visible late. A
+// Stream promises only that an event is not visible before its visible_at,
+// and not that it is visible at it, so the run alone keeps the promises of
+// the Stream, and still never conflicts.
 //
 // The state of a Stream on a shard is in the KV Store, as the package
 // keyspace describes it: the indexes and the counts of the events of each
@@ -343,7 +348,7 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 		if err := a.lock(ctx); err != nil {
 			return commitrequest.Answer{}, err
 		}
-		ans, retry, err := a.decide(ctx, req, &pre, true)
+		ans, retry, err := a.decide(ctx, req, &pre, false)
 		a.unlock()
 		if err != nil {
 			return commitrequest.Answer{}, err
@@ -357,7 +362,10 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 
 // Alone is a run alone: while it lasts, the Adjudicator decides no other
 // request. It covers every range. The snapshot of a run alone is at the last
-// entry that the Adjudicator appended, so its request does not conflict.
+// entry that the Adjudicator appended, so its request does not conflict: the
+// only entries after its snapshot are the promotions of the scheduled
+// events of its Streams, which its commit appends before its own entry, and
+// its reads are checked before them.
 type Alone struct {
 	a *Adjudicator
 	// lsn is the LSN of the last entry when the run began.
@@ -404,13 +412,19 @@ func (r *Alone) Commit(ctx context.Context, req commitrequest.Request) (commitre
 		r.End()
 		return commitrequest.Answer{}, err
 	}
+	// The reads of the run are checked once, against the entries before
+	// the run: each entry after them is a promotion of this commit.
+	if ans, ok := r.a.conflict(req); ok {
+		r.End()
+		return ans, nil
+	}
 	pre := preloaded{streams: initialWants(req, streams)}
 	for {
 		if err := r.a.preload(ctx, req, &pre); err != nil {
 			r.End()
 			return commitrequest.Answer{}, err
 		}
-		ans, retry, err := r.a.decide(ctx, req, &pre, false)
+		ans, retry, err := r.a.decide(ctx, req, &pre, true)
 		if err != nil {
 			r.End()
 			return commitrequest.Answer{}, err
@@ -471,15 +485,17 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 // the Streams: the caller lets go of the token, preloads again, and decides
 // again.
 //
-// When promote is true, decide first makes visible the scheduled events of
-// the Streams that req references whose visible_at is at or before the
-// leader time of req, in entries of their own, as promoteDue does.
+// decide first makes visible the scheduled events of the Streams that req
+// references whose visible_at is at or before the leader time of req, in
+// entries of their own, as promoteDue does. Then it checks the reads of req
+// against the history, unless checked is true: a run alone checks them
+// before, as conflict does.
 //
 // A request aborts when the history cannot tell what an entry after its
 // snapshot wrote, or when such an entry wrote into a range that it read. The
 // check comes before the check of the catalog, because a request that
 // aborts reads again. A request with no write gets the check only.
-func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre *preloaded, promote bool) (ans commitrequest.Answer, retry bool, err error) {
+func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre *preloaded, checked bool) (ans commitrequest.Answer, retry bool, err error) {
 	now := a.clock.Now()
 	var promoted logentry.LSN
 	defer func() {
@@ -487,13 +503,13 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			a.waits.done(promoted)
 		}
 	}()
-	if promote {
-		if promoted, retry, err = a.promoteDue(ctx, pre.streams, now); err != nil || retry {
-			return commitrequest.Answer{}, retry, err
-		}
+	if promoted, retry, err = a.promoteDue(ctx, pre.streams, now); err != nil || retry {
+		return commitrequest.Answer{}, retry, err
 	}
-	if reason, read, ok := a.history.check(req.Snapshot, req.Reads); ok {
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: a.appended, Read: read}, false, nil
+	if !checked {
+		if ans, ok := a.conflict(req); ok {
+			return ans, false, nil
+		}
 	}
 	if req.NoWrite() {
 		return commitrequest.Answer{Kind: commitrequest.Committed}, false, nil
@@ -568,13 +584,24 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Emits: run.emits}, false, nil
 }
 
+// conflict returns the answer Aborted when the history cannot tell what an
+// entry after the snapshot of req wrote, or when such an entry wrote into a
+// range that req read. The caller holds the token of serial.
+func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer, bool) {
+	reason, read, ok := a.history.check(req.Snapshot, req.Reads)
+	if !ok {
+		return commitrequest.Answer{}, false
+	}
+	return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: a.appended, Read: read}, true
+}
+
 // promoteDue makes the scheduled events of each Stream of loads whose
 // visible_at is at or before the leader time now visible, before the
 // request of loads is decided at now. Each entry is the entry of one
 // StreamPromote, which makes at most commitrequest.MaxPromotedEvents events
 // visible, and promoteDue appends them until a StreamPromote finds no such
-// event. So the history has their writes when it checks the reads of the
-// request, and a request that read the events of such a Stream at a
+// event. So the history has their writes when Commit checks the reads of
+// the request, and a request that read the events of such a Stream at a
 // snapshot before them conflicts. The entry of the request comes after them,
 // and the Journal commits the entries in the order of their LSNs, so a
 // caller that waits for the entry of the request waits for them too. last

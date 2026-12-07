@@ -1322,7 +1322,7 @@ func TestTheOperationsOfARequestSeeTheScheduledEventsBeforeThem(t *testing.T) {
 // A promotion before a request writes the keys of the events into the
 // history, so a request that read the visible events of the tenant before
 // it conflicts, also with no write. A request that read another tenant does
-// not. A run alone promotes nothing before its request, which commits.
+// not.
 func TestAPromotionBeforeARequestConflictsWithItsReads(t *testing.T) {
 	e := newStreamEnv(0)
 	none := commitrequest.StreamLimits{}
@@ -1340,24 +1340,7 @@ func TestAPromotionBeforeARequestConflictsWithItsReads(t *testing.T) {
 		t.Fatalf("a request that read the tenant b = %+v, want Committed", other)
 	}
 
-	alone, err := e.a.Alone(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
 	e.clk.add(2 * time.Second)
-	ans, err := alone.Commit(t.Context(), Request{Snapshot: alone.LSN(), Reads: span("a"), Mutations: puts("y")})
-	if err != nil || ans.Kind != Committed {
-		t.Fatalf("a run alone that read the tenant a after its visible_at = %+v, %v, want Committed", ans, err)
-	}
-	e.a.Release(ans.LSN)
-	stats, err := keyspace.StreamTenantStatsKey(3, keyspace.ForTenant("a"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st, err := keyspace.DecodeStreamTenantStats(e.streamKeys()[string(stats)]); err != nil || st.ScheduledCount != 1 {
-		t.Fatalf("after the run alone, the tenant a has the counts %+v, %v, want its scheduled event", st, err)
-	}
-
 	snapshot = e.j.last
 	before := e.j.count()
 	for name, req := range map[string]Request{
@@ -1378,6 +1361,72 @@ func TestAPromotionBeforeARequestConflictsWithItsReads(t *testing.T) {
 	// aborted.
 	if waiting := e.a.StopWaiting(); len(waiting) != 0 {
 		t.Errorf("after every commit, %d commits wait for the Journal", len(waiting))
+	}
+}
+
+// A run alone makes the due events of the Streams of its request visible
+// in entries before its own, as Commit does: an EMIT of the run comes after
+// every event whose visible_at is at or before its commit time in the order
+// of the entries. The run still commits when it read those events at its
+// snapshot, which is a read of them visible late. A CANCEL of the run of an
+// event that became visible fails with RECEIPT_INVALID, after the entry of
+// the promotion.
+func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
+	e := newStreamEnv(0)
+	none := commitrequest.StreamLimits{}
+	first, second := at(e.emit(3, "a", 10, none), micros(time.Second), 1), at(e.emit(3, "a", 10, none), micros(time.Second), 2)
+	e.mustCommit(t, first, second)
+	m := replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{first, second})
+	bySeq, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	alone, err := e.a.Alone(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.clk.add(2 * time.Second)
+	emit := e.emit(3, "a", 10, none)
+	before := e.j.last
+	ans, err := alone.Commit(t.Context(), Request{Snapshot: alone.LSN(), Reads: []Range{{Lower: bySeq.Start, Upper: bySeq.End}}, StreamOps: []commitrequest.StreamOp{emit}})
+	if err != nil || ans.Kind != Committed {
+		t.Fatalf("a run alone that read and EMITs into the stream after the visible_at of its events = %+v, %v, want Committed", ans, err)
+	}
+	e.a.Release(ans.LSN)
+	if ans.LSN != before+2 {
+		t.Fatalf("the entry of the run alone is at LSN %d, want %d after the entry of the promotion", ans.LSN, before+2)
+	}
+	for _, mu := range e.j.entry(t, before+1).Mutations {
+		if _, ok := mu.(logentry.StreamAppend); ok {
+			t.Fatalf("the entry at LSN %d before the entry of the run alone appends an event, want the promotion alone", before+1)
+		}
+	}
+	m = replayModel(t, m, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{emit})
+	e.check(t, m)
+
+	later := at(e.emit(3, "a", 10, none), micros(3*time.Second), 3)
+	e.mustCommit(t, later)
+	m = replayModel(t, m, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{later})
+	alone, err = e.a.Alone(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.clk.add(2 * time.Second)
+	count := e.j.count()
+	if _, err := alone.Commit(t.Context(), Request{Snapshot: alone.LSN(), StreamOps: []commitrequest.StreamOp{cancelOf(later)}}); !hasReason(err, reasons.ReceiptInvalid) {
+		t.Fatalf("a CANCEL of a run alone after the visible_at of its event = %v, want RECEIPT_INVALID", err)
+	}
+	if e.j.count() != count+1 {
+		t.Fatalf("the rejected run alone left %d entries, want the 1 entry of the promotion", e.j.count()-count)
+	}
+	fx := m.apply([]commitrequest.StreamOp{cancelOf(later)}, e.clk.Now().UnixMicro())
+	if fx.ok || fx.promotions != 1 {
+		t.Fatalf("the model takes the CANCEL: %+v", fx)
+	}
+	e.check(t, fx.promoted)
+	if waiting := e.a.StopWaiting(); len(waiting) != 0 {
+		t.Errorf("after the runs alone, %d commits wait for the Journal", len(waiting))
 	}
 }
 

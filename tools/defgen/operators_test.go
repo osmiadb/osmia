@@ -14,7 +14,6 @@ const (
 func TestGeneratesAKernelForEachForm(t *testing.T) {
 	t.Parallel()
 	dir := sourceTree(t)
-	replace(t, dir, operatorsPath, "forms {\n  operator: \"multiply\"\n  operands: \"INTERVAL\"", "forms {\n  operator: \"multiply\"\n  operands: \"INT64\"\n  operands: \"INTERVAL\"\n  result { type: \"INTERVAL\" }\n  description: \"Multiplies\"\n  table: FORM_TABLE_TIMES\n}\nforms {\n  operator: \"multiply\"\n  operands: \"INTERVAL\"")
 	want, err := listOutputsOf(t, dir)
 	if err != nil {
 		t.Fatalf("defgen refused the sources: %v", err)
@@ -23,6 +22,7 @@ func TestGeneratesAKernelForEachForm(t *testing.T) {
 	for _, line := range []string{
 		"\t// AddInt64Int64 returns the kernel of INT64 + INT64.\n\tAddInt64Int64(f Form) K\n",
 		"\t// MultiplyInt64Interval returns the kernel of INT64 * INTERVAL.\n\tMultiplyInt64Interval(f Form) K\n",
+		"\t// NegateInterval returns the kernel of -INTERVAL.\n\tNegateInterval(f Form) K\n",
 		"\t// NotBool returns the kernel of NOT BOOL.\n",
 		"\tks.k[1] = impl.AddInt64Int64(Form{1})\n",
 		"{operator: Subtract, operands: []sqltypes.Type{sqltypes.Date, sqltypes.Date}, result: sqltypes.ResultOf(sqltypes.Int64, false)},",

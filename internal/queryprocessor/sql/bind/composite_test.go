@@ -333,7 +333,7 @@ func TestTheFunctionsOfArraysFindValuesAsTheSame(t *testing.T) {
 		{"length(arr)", ok("INT64", "3")},
 		{"length(ma['nope'])", ok("INT64", "0")},
 		{"length(NULL)", ok("Nullable(INT64)", "NULL")},
-		{"length(m)", failsAt(reasons.TypeMismatch, 7)},
+		{"length(id)", failsAt(reasons.TypeMismatch, 7)},
 		{"length()", failsAt(reasons.SqlSyntax, 0)},
 		{"LENGTH(arr, 1)", failsAt(reasons.SqlSyntax, 0)},
 
@@ -367,5 +367,39 @@ func TestTheFunctionsOfArraysFindValuesAsTheSame(t *testing.T) {
 		{"has_all(id, arr)", failsAt(reasons.TypeMismatch, 8)},
 		{"has_all(arr, 1)", failsAt(reasons.TypeMismatch, 13)},
 		{"has_any(arr)", failsAt(reasons.SqlSyntax, 0)},
+	})
+}
+
+// length counts the keys of a Map, map_contains_key finds a key as m[k]
+// does, and map_keys gives the keys in their order. A number for a DECIMAL
+// key keeps its own digits. A NULL argument gives NULL, and an argument of
+// another type fails with TYPE_MISMATCH.
+func TestTheFunctionsOfMapsReadTheKeys(t *testing.T) {
+	cat, row := composites(t)
+	checkResults(t, cat, row, []struct {
+		expr string
+		want result
+	}{
+		{"length(m)", ok("INT64", "1")},
+		{"length(MAP['b' => 1, 'a' => 2])", ok("INT64", "2")},
+		{"length(s.f)", ok("INT64", "1")},
+		{"length(ns.f)", ok("INT64", "0")},
+		{"map_contains_key(m, 'k')", ok("BOOL", "true")},
+		{"map_contains_key(m, 'K')", ok("BOOL", "false")},
+		{"map_contains_key(md, 1.50)", ok("BOOL", "true")},
+		{"map_contains_key(md, 1.5)", ok("BOOL", "true")},
+		{"map_contains_key(md, 1.25)", ok("BOOL", "false")},
+		{"map_contains_key(m, NULL)", ok("Nullable(BOOL)", "NULL")},
+		{"map_contains_key(NULL, 'k')", ok("Nullable(BOOL)", "NULL")},
+		{"map_contains_key(MAP[3 => 'c', 1 => 'a'], 3)", ok("BOOL", "true")},
+		{"map_contains_key(m, 1)", failsAt(reasons.TypeMismatch, 20)},
+		{"map_contains_key(arr, 1)", failsAt(reasons.TypeMismatch, 17)},
+		{"map_contains_key(m)", failsAt(reasons.SqlSyntax, 0)},
+		{"map_keys(m)", ok("Array(STRING)", `["k"]`)},
+		{"map_keys(MAP['b' => 1, 'c' => 3, 'a' => 2])", ok("Array(STRING)", `["a","b","c"]`)},
+		{"map_keys(ma)", ok("Array(STRING)", `["k"]`)},
+		{"map_keys(ns.f)", ok("Array(STRING)", "[]")},
+		{"length(map_keys(NULL))", ok("Nullable(INT64)", "NULL")},
+		{"map_keys(arr)", failsAt(reasons.TypeMismatch, 9)},
 	})
 }

@@ -639,8 +639,8 @@ func unifyNonNull(a, b types.Type) (types.Type, bool) {
 // the type when it is ARRAY[...], STRUCT(...), or MAP[...], so that CAST
 // gives them a type. Any other expression keeps its type, and CAST
 // converts its value: a CAST between two types that CAST does not convert
-// fails with TYPE_MISMATCH. The result allows NULL when the type does, or
-// the expression does and the type can.
+// fails with TYPE_MISMATCH. The result has the type that cast.Compile
+// gives.
 func (b *binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 	to, err := bindType(e.Type, func(st *syntax.Type) (types.Type, error) {
 		return types.Type{}, mismatch(st.At, "CAST has no conversion to a REF type; a statement writes the key of a row where a REF takes it")
@@ -657,13 +657,9 @@ func (b *binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	conv, err := cast.Compile(x.typ, to)
+	conv, typ, err := cast.Compile(x.typ, to)
 	if err != nil {
 		return nil, at(err, e.At)
-	}
-	typ := to
-	if !typ.Nullable() && (x.typ.Nullable() || isNull(x.typ)) && types.CheckNullable(typ) == nil {
-		typ, _ = types.NullableOf(typ)
 	}
 	return newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		v, err := x.eval(row, env)

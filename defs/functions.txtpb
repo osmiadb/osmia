@@ -134,6 +134,11 @@ functions {
       args { rule: ARG_RULE_INTEGER_LITERAL }
       result { rule: RESULT_RULE_ROUND }
     }
+    signatures {
+      args { type: "FLOAT64" }
+      args { rule: ARG_RULE_INTEGER_LITERAL }
+      result { type: "FLOAT64" }
+    }
     description: "Rounds to `s` digits after the decimal point, half away from 0"
   }
 }
@@ -149,6 +154,11 @@ functions {
       args { type: "DECIMAL" form: "DECIMAL(p, s0)" }
       args { rule: ARG_RULE_INTEGER_LITERAL }
       result { rule: RESULT_RULE_ROUND }
+    }
+    signatures {
+      args { type: "FLOAT64" }
+      args { rule: ARG_RULE_INTEGER_LITERAL }
+      result { type: "FLOAT64" }
     }
     description: "Rounds to `s` digits after the decimal point, half to even (the rounding of bankers)"
   }
@@ -401,12 +411,46 @@ functions {
   group: FUNCTION_GROUP_ARRAY
   dependence: DEPENDENCE_ARGUMENTS
   forms {
-    params { name: "arr" }
+    params { name: "x" }
     signatures {
       args { type: "Array" }
       result { type: "INT64" }
     }
-    description: "Returns the number of the elements of the array"
+    signatures {
+      args { type: "Map" }
+      result { type: "INT64" }
+    }
+    description: "Returns the number of the elements of the array, or of the keys of the `Map`"
+  }
+}
+functions {
+  name: "map_contains_key"
+  kind: FUNCTION_KIND_SCALAR
+  group: FUNCTION_GROUP_MAP
+  dependence: DEPENDENCE_ARGUMENTS
+  forms {
+    params { name: "m" }
+    params { name: "k" }
+    signatures {
+      args { type: "Map" }
+      args { rule: ARG_RULE_KEY }
+      result { type: "BOOL" }
+    }
+    description: "Returns whether `m` has the key `k`"
+  }
+}
+functions {
+  name: "map_keys"
+  kind: FUNCTION_KIND_SCALAR
+  group: FUNCTION_GROUP_MAP
+  dependence: DEPENDENCE_ARGUMENTS
+  forms {
+    params { name: "m" }
+    signatures {
+      args { type: "Map" }
+      result { rule: RESULT_RULE_KEYS }
+    }
+    description: "Returns the keys of `m` in ascending order"
   }
 }
 functions {

@@ -146,7 +146,16 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 				{"round(99.95, 1)", "DECIMAL(38, 1)", decimalValue("100.0")},
 				{"round(1.5, 3)", "DECIMAL(38, 3)", decimalValue("1.500")},
 				{"round(2, 0)", "DECIMAL(38, 0)", decimalValue("2")},
-				{"round(1.5e0, 2)", "DECIMAL(38, 2)", decimalValue("1.50")},
+				// A FLOAT64 rounds the decimal number of its text form,
+				// and keeps its type.
+				{"round(1.5e0, 2)", float64Type, float64Value(1.5)},
+				{"round(2.675e0, 2)", float64Type, float64Value(2.68)},
+				{"round_half_even(2.665e0, 2)", float64Type, float64Value(2.66)},
+				{"round(-2.5e0, 0)", float64Type, float64Value(-3)},
+				{"round_half_even(2.5e0, 0)", float64Type, float64Value(2)},
+				{"round_half_even(-0.4e0, 0)", float64Type, float64Value(0)},
+				{"round(CAST(1 AS FLOAT64) / 3, 4)", float64Type, float64Value(0.3333)},
+				{"round(1.7976931348623157e308, 38)", float64Type, float64Value(math.MaxFloat64)},
 				{"ROUND(CAST(12345 AS DECIMAL(5, 0)), 2)", "DECIMAL(38, 2)", decimalValue("12345.00")},
 				{"round(0.5, 38)", "DECIMAL(38, 38)", decimalValue("0.5" + strings.Repeat("0", 37))},
 				{"round(-0.4, -0)", "DECIMAL(38, 0)", decimalValue("0")},
@@ -170,6 +179,15 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 				{"INTERVAL '7 seconds' / 2", "INTERVAL", intervalValue(3, 500000000)},
 				{"INTERVAL '-3 microseconds' / 2", "INTERVAL", intervalValue(0, -1000)},
 				{"INTERVAL '1 microsecond' / 2", "INTERVAL", intervalValue(0, 0)},
+				{"3 * INTERVAL '1 hour'", "INTERVAL", intervalValue(10800, 0)},
+				{"-2 * INTERVAL '1 day'", "INTERVAL", intervalValue(-172800, 0)},
+				{"2.0 * INTERVAL '1 hour'", "INTERVAL", intervalValue(7200, 0)},
+				{"-INTERVAL '1 day 2 hours'", "INTERVAL", intervalValue(-93600, 0)},
+				{"-INTERVAL '-315576000000 seconds'", "INTERVAL", intervalValue(315576000000, 0)},
+				{"INTERVAL '1 day' / INTERVAL '1 hour'", int64Type, int64Value(24)},
+				{"INTERVAL '-90 minutes' / INTERVAL '1 hour'", int64Type, int64Value(-1)},
+				{"INTERVAL '1 microsecond' / INTERVAL '-1 day'", int64Type, int64Value(0)},
+				{"INTERVAL '315576000000 seconds' / INTERVAL '1 microsecond'", int64Type, int64Value(315576000000000000)},
 				// NULL.
 				{"1 + NULL", "Nullable(INT64)", nullValue()},
 				{"NULL * 2.5", "Nullable(DECIMAL(38, 2))", nullValue()},
@@ -180,6 +198,10 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 				{"DATE '2026-01-15' + NULL", "Nullable(DATE)", nullValue()},
 				{"NULL + INTERVAL '1 day'", "Nullable(INTERVAL)", nullValue()},
 				{"INTERVAL '1 day' * NULL", "Nullable(INTERVAL)", nullValue()},
+				{"NULL * INTERVAL '1 day'", "Nullable(INTERVAL)", nullValue()},
+				{"INTERVAL '1 day' / NULL", "Nullable(INT64)", nullValue()},
+				{"-CAST(NULL AS INTERVAL)", "Nullable(INTERVAL)", nullValue()},
+				{"round(CAST(NULL AS FLOAT64), 1)", "Nullable(FLOAT64)", nullValue()},
 				{"-CAST(NULL AS INT64)", "Nullable(INT64)", nullValue()},
 				{"CAST(NULL AS UINT64) % 0", "Nullable(UINT64)", nullValue()},
 				{"abs(CAST(NULL AS FLOAT64))", "Nullable(FLOAT64)", nullValue()},
@@ -205,6 +227,12 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 				values(int64Value(1), int64Value(-7), int64Value(21), uint64Value(14), decimalValue("11.0700"), decimalValue("5.125"), decimalValue("-10.25"),
 					float64Value(1.25), timestampValue(arithInstant+86400, 0), dateValue(2026, 1, 14), intervalValue(7*86400, 0), int64Value(3)),
 				values(int64Value(2), null, null, null, null, null, null, null, null, null, null, null),
+			}, true)
+			cl.checkBoth(t, "SELECT -iv AS a, i * iv AS b, iv / INTERVAL '1 hour' AS c, round(f / 3, 2) AS d FROM nums ORDER BY id", nil, []*osmiav1.Column{
+				{Name: "a", Type: "Nullable(INTERVAL)"}, {Name: "b", Type: "Nullable(INTERVAL)"}, {Name: "c", Type: "Nullable(INT64)"}, {Name: "d", Type: "Nullable(FLOAT64)"},
+			}, []*osmiav1.Row{
+				values(intervalValue(-86400, 0), intervalValue(7*86400, 0), int64Value(24), float64Value(0.83)),
+				values(null, null, null, null),
 			}, true)
 			idColumn := []*osmiav1.Column{{Name: "id", Type: int64Type}}
 			one1 := []*osmiav1.Row{values(int64Value(1))}
@@ -279,6 +307,8 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				"SELECT INTERVAL '-315576000000 seconds' - INTERVAL '1 microsecond' AS n",
 				"SELECT INTERVAL '200000000000 seconds' * 2 AS n",
 				"SELECT INTERVAL '1 day' * 9223372036854775807 AS n",
+				"SELECT 200000000000 * INTERVAL '2 seconds' AS n",
+				"SELECT -9223372036854775808 * INTERVAL '1 microsecond' AS n",
 				// The literals that the type of the other operand does not
 				// hold, and the scales of round out of its range: the check
 				// of the statement refuses them.
@@ -288,6 +318,8 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				"SELECT round(1.5, 39) AS n",
 				"SELECT round_half_even(1.5, -1) AS n",
 				"SELECT round(1.5, 99999999999999999999) AS n",
+				"SELECT round(1.5e0, 39) AS n",
+				"SELECT round_half_even(1.5e0, -1) AS n",
 				"UPDATE items SET qty = qty - 9223372036854775807 - 2",
 			} {
 				cl.fails(t, outOfRange, write, sqlStep(sql))
@@ -305,6 +337,7 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				sqlStep("SELECT 1.5 / 0.00 AS n"),
 				sqlStep("SELECT 0.0 / 0.0 AS n"),
 				sqlStep("SELECT INTERVAL '1 day' / 0 AS n"),
+				sqlStep("SELECT INTERVAL '1 day' / INTERVAL '0 seconds' AS n"),
 				sqlStep("UPDATE items SET qty = 1 / qty"),
 			} {
 				cl.fails(t, byZero, write, step)
@@ -324,7 +357,8 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				params []*osmiav1.Value
 			}{
 				{"SELECT INTERVAL '1 day' + TIMESTAMP '2026-01-15T00:00:00Z' AS n", "+", nil},
-				{"SELECT 2 * INTERVAL '1 day' AS n", "*", nil},
+				{"SELECT INTERVAL '1 day' * INTERVAL '1 day' AS n", "*", nil},
+				{"SELECT 2 / INTERVAL '1 day' AS n", "/", nil},
 				{"SELECT INTERVAL '1 day' + DATE '2026-01-15' AS n", "+", nil},
 				{"SELECT TIMESTAMP '2026-01-15T00:00:00Z' + TIMESTAMP '2026-01-15T00:00:00Z' AS n", "+", nil},
 				{"SELECT DATE '2026-01-15' * 2 AS n", "*", nil},
@@ -340,17 +374,18 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				{"SELECT 'a' * 2 AS n", "*", nil},
 				{"SELECT TRUE - 1 AS n", "-", nil},
 				{"SELECT -CAST(1 AS UINT64) AS n", "-", nil},
-				{"SELECT -INTERVAL '1 day' AS n", "-", nil},
+				{"SELECT -DATE '2026-01-15' AS n", "-", nil},
 				{"SELECT -name AS n FROM items", "-", nil},
 				{"SELECT abs('a') AS n", "'a'", nil},
 				{"SELECT abs(INTERVAL '1 day') AS n", "INTERVAL", nil},
 				{"SELECT round(qty, 2) AS n FROM items", "qty", nil},
-				{"SELECT round(CAST(1.5 AS FLOAT64), 2) AS n", "CAST", nil},
+				{"SELECT round(INTERVAL '1 day', 2) AS n", "INTERVAL", nil},
+				{"SELECT round(1.5e0, ?) AS n", "?", []*osmiav1.Value{int64Value(1)}},
 				{"SELECT round(1.5, ?) AS n", "?", []*osmiav1.Value{int64Value(1)}},
 				{"SELECT round(1.5, 1.0) AS n", "1.0", nil},
 				{"SELECT round_half_even(1.5, NULL) AS n", "NULL", nil},
 				{"SELECT round(1.5, 1 + 1) AS n", "1 + 1", nil},
-				{"UPDATE items SET qty = qty * INTERVAL '1 day'", "*", nil},
+				{"UPDATE items SET qty = qty / INTERVAL '1 day'", "/", nil},
 			} {
 				want := failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": strconv.Itoa(strings.Index(cs.sql, cs.at))}}
 				cl.fails(t, want, write, sqlStep(cs.sql, cs.params...))

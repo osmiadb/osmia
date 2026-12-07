@@ -120,6 +120,9 @@ enum ArgRule {
   // A FLOAT64 that the statement writes as a literal, so that its value is
   // known before the statement runs.
   ARG_RULE_FLOAT64_LITERAL = 12;
+  // `K`
+  // The type of the keys of the Map of the first argument.
+  ARG_RULE_KEY = 13;
 }
 
 // ResultRule is the type of a result that a rule gives from the arguments.
@@ -159,4 +162,7 @@ enum ResultRule {
   // `TIMESTAMP`
   // TIMESTAMP in the time zone of the type of the first operand.
   RESULT_RULE_TIMESTAMP_OF_FIRST = 9;
+  // `Array(K)`
+  // An Array of the type of the keys of the Map of the first argument.
+  RESULT_RULE_KEYS = 10;
 }

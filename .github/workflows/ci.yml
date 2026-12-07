@@ -147,6 +147,7 @@ jobs:
           go tool buf lint
           go tool buf build
           go build ./api/go/...
+          go build ./sdk/go/...
           go run ./tools/defgen -check
           go run ./tools/doccheck
           go run ./tools/doccheck -sql
@@ -232,7 +233,7 @@ jobs:
       - name: Check that errors and log lines are built from no data value
         run: go run ./tools/msgcheck ./... ./api/go/... ./sdk/go/...
       - name: Check that errors and log lines of the test-only build are built from no data value
-        run: go run ./tools/msgcheck ./...
+        run: go run ./tools/msgcheck ./... ./api/go/... ./sdk/go/...
         env:
           GOFLAGS: -tags=osmiatest
       # The cache of the linter is a part of the cache of this kind of job, so
@@ -389,7 +390,7 @@ jobs:
             harness-d)
               go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=2/3 ;;
             rest)
-              packages=$(go list -tags osmiatest ./... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$')
+              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$')
               go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest $packages ;;
           esac
         env:

@@ -1,0 +1,259 @@
+package harness
+
+import (
+	"bytes"
+	"maps"
+	"slices"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
+)
+
+// alterScriptRequests are the requests of a script of ALTER TABLE on one
+// table: it adds a column with a DEFAULT to rows that are there, drops a
+// field of a Struct and adds a field of the same name, renames a column and
+// renames the table, while a Transaction that wrote the table before the
+// renames commits after them, drops the index of another table, whose row
+// keeps its internal row ID until a write of it, and takes away the two
+// links to that table, so that a delete of the row that they named
+// succeeds. The reads at the end see the rows through the changes.
+func alterScriptRequests() []txOp {
+	ddl := func(m int64, sqls ...string) txOp {
+		op := txOp{method: MethodExecuteTx, key: ddlMarkerKey(m)}
+		for _, sql := range sqls {
+			op.steps = append(op.steps, Step{SQL: sql})
+		}
+		return op
+	}
+	renames := ddl(7, "ALTER TABLE t RENAME COLUMN n TO m", "ALTER TABLE t RENAME TO u")
+	return []txOp{
+		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, n INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))", "CREATE TABLE x (k INT64, n INT64, PRIMARY KEY (k), INDEX (n))",
+			"CREATE TABLE y (k INT64, p Nullable(REF(x)), q Nullable(REF(x)), PRIMARY KEY (k))"),
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, n, s) VALUES (1, 10, ?)", Params: []Value{StructValue(Int64Value(1), StringValue("x"))}}, {SQL: "INSERT INTO x (k, n) VALUES (1, 10)"}, {SQL: "INSERT INTO y (k, p, q) VALUES (1, 1, 1)"}, markerStep(2)}},
+		ddl(3, "ALTER TABLE t ADD COLUMN c INT64 DEFAULT 5"),
+		ddl(4, "ALTER TABLE t ALTER COLUMN s DROP FIELD a", "ALTER TABLE t ALTER COLUMN s ADD FIELD a Nullable(INT64)"),
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, n, s) VALUES (2, 20, ?)", Params: []Value{StructValue(StringValue("y"), Int64Value(7))}}, markerStep(5)}},
+		{method: MethodTransaction, steps: []Step{{SQL: "UPDATE t SET n = n + 1 WHERE k = 1"}}, between: &renames, decide: func([]StepResult) ([]Step, bool) {
+			return []Step{markerStep(6)}, false
+		}},
+		ddl(8, "ALTER TABLE x DROP INDEX (n)"),
+		{method: MethodExecuteTx, steps: []Step{{SQL: "UPDATE x SET n = 11 WHERE k = 1"}, markerStep(9)}},
+		ddl(10, "ALTER TABLE y ALTER COLUMN p SET DATA TYPE Nullable(INT64)", "ALTER TABLE y DROP COLUMN q"),
+		{method: MethodExecuteTx, steps: []Step{{SQL: "DELETE FROM x WHERE k = 1"}, markerStep(11)}},
+		{method: MethodQuery, steps: []Step{selectAll("u")}},
+	}
+}
+
+// alterScriptOutcomes are the outcomes of alterScriptRequests: each request
+// succeeds, and the renames that the Transaction sends between its
+// statements are an operation of their own before its end.
+var alterScriptOutcomes = []Outcome{OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK}
+
+// TestCheckTransactionsFindsNoViolationInTheAlterScript runs the script of
+// ALTER TABLE on a server: the checks follow the rows through each change,
+// so the read at the end sees the value of the added column in the row from
+// before it, and NULL in the field that the script added after the drop of
+// a field of the same name. The Transaction across the renames commits with
+// the names of its snapshot, and the serial run sends the names of the
+// state before its entry.
+func TestCheckTransactionsFindsNoViolationInTheAlterScript(t *testing.T) {
+	ops, commits, layers := runScript(t, alterScriptRequests(), alterScriptOutcomes)
+	c, err := checkTransactions(ops, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.violations) > 0 {
+		t.Fatalf("CheckTransactions reported %v on the script of ALTER TABLE, want none", c.violations)
+	}
+	if vs := CheckState(layers); len(vs) > 0 {
+		t.Fatalf("CheckState reported %v on the state of the script of ALTER TABLE, want none", vs)
+	}
+	last := ops[len(ops)-1]
+	want := `[{"int64":1},{"int64":11},{"struct":[{"string":"x"},{"null":true}]},{"int64":5}]`
+	if rows := last.Response.Results[0].Rows; len(rows) != 2 || rowText(rows[0]) != want && rowText(rows[1]) != want {
+		t.Fatalf("the read of the script returned %v, want a row %s", rows, want)
+	}
+	tx := commitOf(t, commits, 6)
+	steps, ok := c.boundSteps[commits[tx].LSN]
+	if !ok || len(steps) == 0 || steps[0].SQL != "UPDATE u SET m = m + 1 WHERE k = 1" {
+		t.Fatalf("the Transaction across the renames runs as %v in the serial run, want the names of the state before its entry", steps)
+	}
+}
+
+// editTable returns the commit c with the definition of the table that its
+// entry writes changed by edit.
+func editTable(t *testing.T, c Commit, edit func(*catalog.Table)) Commit {
+	t.Helper()
+	return editEntry(t, c, func(ms []logentry.Mutation) []logentry.Mutation {
+		for i, m := range ms {
+			put, ok := m.(logentry.TablePut)
+			if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
+				continue
+			}
+			id, err := catalog.DecodeDescriptorKey(put.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := catalog.DecodeDescriptor(id, put.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			def, ok := d.(*catalog.Table)
+			if !ok {
+				continue
+			}
+			edit(def)
+			if put.Value, err = catalog.EncodeDescriptor(def); err != nil {
+				t.Fatal(err)
+			}
+			ms[i] = put
+		}
+		return ms
+	})
+}
+
+// TestCheckTransactionsReportsAnAlterThatDoesNotFollowItsStatement edits the
+// entries of the script of ALTER TABLE: ADD COLUMN that gives the rows from
+// before the column another value than its DEFAULT, ADD FIELD that gives the
+// new field another ID than the one after the highest ID of the column, a
+// drop of links that leaves a link in the definition of their target, and
+// a change that writes a row again. Each is a violation of TX-2.
+func TestCheckTransactionsReportsAnAlterThatDoesNotFollowItsStatement(t *testing.T) {
+	ops, commits, _ := runScript(t, alterScriptRequests(), alterScriptOutcomes)
+	add, fields, row := commitOf(t, commits, 3), commitOf(t, commits, 4), commitOf(t, commits, 2)
+	t.Run("origin", func(t *testing.T) {
+		edited := slices.Clone(commits)
+		edited[add] = editTable(t, commits[add], func(def *catalog.Table) {
+			c := &def.Columns[len(def.Columns)-1]
+			c.OriginDefault = []byte{2, 12}
+		})
+		checkReports(t, ops, edited, "TX-2", "that its ALTER TABLE statements do not give", "value from before it")
+	})
+	t.Run("field ID", func(t *testing.T) {
+		edited := slices.Clone(commits)
+		edited[fields] = editTable(t, commits[fields], func(def *catalog.Table) {
+			i, ok := def.ColumnIndexByName("s")
+			if !ok {
+				t.Fatal("the table has no column s")
+			}
+			fs := slices.Clone(def.Columns[i].Type.Fields())
+			fs[len(fs)-1].ID++
+			typ, err := types.StructOf(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			def.Columns[i].Type, def.Columns[i].MaxFieldID = typ, fs[len(fs)-1].ID
+		})
+		checkReports(t, ops, edited, "TX-2", "that its ALTER TABLE statements do not give", "a#4")
+	})
+	t.Run("links", func(t *testing.T) {
+		unlink := commitOf(t, commits, 10)
+		edited := slices.Clone(commits)
+		edited[unlink] = editTable(t, commits[unlink], func(def *catalog.Table) {
+			if len(def.IncomingLinks) == 0 {
+				def.IncomingLinks = append(def.IncomingLinks, catalog.IncomingLink{Table: def.ID, Column: 1, TableName: "public.x"})
+			}
+		})
+		checkReports(t, ops, edited, "TX-2", "whose links the statements of the batch take away", "links to the table")
+	})
+	t.Run("row", func(t *testing.T) {
+		var put logentry.TablePut
+		for _, m := range effectsOf(t, commits[row]) {
+			if p, ok := m.(logentry.TablePut); ok && bytes.HasPrefix(p.Key, keys.TableRow.Tag()) && !bytes.HasPrefix(p.Key, mustRowPrefix(t, commits, markerTable)) {
+				put = p
+			}
+		}
+		edited := slices.Clone(commits)
+		edited[add] = editEntry(t, commits[add], func(ms []logentry.Mutation) []logentry.Mutation { return append(ms, put) })
+		checkReports(t, ops, edited, "TX-2", "which no statement of the batch writes")
+	})
+}
+
+// mustRowPrefix returns the prefix of the keys of the rows of the table name
+// after the commits.
+func mustRowPrefix(t *testing.T, commits []Commit, name string) []byte {
+	t.Helper()
+	span := rowSpanOf(t, commits, name)
+	return span.Start
+}
+
+// TestProjectValueMovesFieldsByTheirIDs projects a Struct through the drop
+// of a field and the add of a field of the same name, which takes a new ID:
+// the old value does not appear in the new field.
+func TestProjectValueMovesFieldsByTheirIDs(t *testing.T) {
+	from, err := types.StructOf([]types.Field{{Name: "a", ID: 1, Type: types.Of(types.Int64)}, {Name: "b", ID: 2, Type: types.Of(types.String)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullable, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, err := types.StructOf([]types.Field{{Name: "bb", ID: 2, Type: types.Of(types.String)}, {Name: "a", ID: 3, Type: nullable}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := projectValue(StructValue(Int64Value(1), StringValue("x")), from, to)
+	if want := StructValue(StringValue("x"), NullValue()); rowText([]Value{got}) != rowText([]Value{want}) {
+		t.Fatalf("projectValue = %s, want %s", rowText([]Value{got}), rowText([]Value{want}))
+	}
+}
+
+// TestRenameCandidatesFollowTheRenamesAfterTheStart checks the names that a
+// transaction can have used: each rename after the start of the
+// transaction, through the later renames, from the latest one.
+func TestRenameCandidatesFollowTheRenamesAfterTheStart(t *testing.T) {
+	c := &txChecker{
+		ops:       []Op{{ID: 0, Outcome: OK, Invoked: 0, Ended: 1}, {ID: 1, Invoked: 2, Ended: 9}},
+		committed: map[int][]logentry.LSN{0: {3}},
+		model:     &txModel{renames: []rename{{lsn: 2, from: "x", to: "y"}, {lsn: 5, from: "a", to: "b"}, {lsn: 6, from: "b", to: "a"}, {lsn: 7, from: "c", to: "d"}}},
+	}
+	got := c.renameCandidates(1, 8)
+	want := []map[string]string{{"c": "d"}, {"b": "a", "c": "d"}, {"c": "d"}}
+	if len(got) != 2 || !maps.Equal(got[0], want[0]) || !maps.Equal(got[1], want[1]) {
+		t.Fatalf("renameCandidates = %v, want %v", got, want[:2])
+	}
+	steps := renameSteps([]Step{{SQL: "UPDATE b SET bc = 1 WHERE c = 2"}}, got[1])
+	if steps[0].SQL != "UPDATE a SET bc = 1 WHERE d = 2" {
+		t.Fatalf("renameSteps = %q, want the whole words renamed", steps[0].SQL)
+	}
+}
+
+// TestColumnSetsAlterGivesTheRowsFromBeforeTheValue checks the model of the
+// Columnar Store across ColumnarAlterTable: the rows of the table from before
+// an added column get its value, a later row with no field of it stays NULL,
+// and a drop removes the field of each row.
+func TestColumnSetsAlterGivesTheRowsFromBeforeTheValue(t *testing.T) {
+	field := func(id uint32, payload byte) rowField { return rowField{column: id, payload: []byte{payload}} }
+	value := func(fs ...rowField) []byte {
+		v, err := alterRowValue(nil, nil, fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	cols := columnSets{}
+	cols.appended(logentry.ColumnarAppend{TableID: 9, Columns: []logentry.ColumnarColumnSpec{{ColumnID: 1}, {ColumnID: 2}}})
+	rows, err := cols.alter(logentry.ColumnarAlterTable{TableID: 9, Columns: []logentry.ColumnarAlterColumn{{ColumnID: 1}, {ColumnID: 2}, {ColumnID: 3, HasOriginDefault: true, OriginDefault: []byte{6}}}}, []columnar.Row{{Value: value(field(1, 1), field(2, 2))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := value(field(1, 1), field(2, 2), field(3, 6)); !bytes.Equal(rows[0].Value, want) {
+		t.Fatalf("the row from before the column is %x, want %x", rows[0].Value, want)
+	}
+	rows = append(rows, columnar.Row{Value: value(field(1, 4))})
+	rows, err = cols.alter(logentry.ColumnarAlterTable{TableID: 9, Columns: []logentry.ColumnarAlterColumn{{ColumnID: 1}, {ColumnID: 3, HasOriginDefault: true, OriginDefault: []byte{6}}}, DroppedColumnIDs: []uint32{2}}, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := value(field(1, 1), field(3, 6)); !bytes.Equal(rows[0].Value, want) {
+		t.Fatalf("the first row after the drop is %x, want %x", rows[0].Value, want)
+	}
+	if want := value(field(1, 4)); !bytes.Equal(rows[1].Value, want) {
+		t.Fatalf("the row after the add is %x, want %x", rows[1].Value, want)
+	}
+}

@@ -36,7 +36,8 @@ import (
 //   - CL-4: CheckColumnarFiles checks the files that a State Machine leaves
 //     in the directory of its Columnar Store when it closes: each file is a
 //     part that the state names, and after each step ran, no deletion waits
-//     for a rewrite of a part that holds its rows.
+//     for a rewrite of a part that holds its rows, or the values of a column
+//     that a ColumnarAlterTable dropped.
 //
 // A State Machine of a life with the load runs the steps of its Columnar
 // Store after each entry, until it plans none, on the goroutine of the
@@ -200,7 +201,8 @@ func readParts(m *machine) ([]string, int, error) {
 // CheckColumnarFiles checks CL-4 on f, which a State Machine left: each file
 // in the directory of the Columnar Store is a part that the state names, so
 // no file keeps the rows of a part that a step or a deletion replaced, and
-// with Quiet, no deletion waits for a rewrite. Each part that the state
+// with Quiet, no deletion waits for a rewrite: of the rows that it deletes,
+// or of the values of the columns that it drops. Each part that the state
 // names holds only the rows of the committed entries, which CheckModel
 // checks: so no file holds a row that a deletion or an expiry removed. what
 // names the State Machine.

@@ -126,6 +126,7 @@ func (b *binder) follow(t types.Type, from *origin, s syntax.Step, depth int, sc
 	}
 	key, _ := def.ColumnIndex(def.PrimaryKey.Columns[0])
 	if def.Columns[key].Name == s.Name.Name {
+		b.rule.named(s.Name, nameUse{table: def.ID, column: def.Columns[key].ID})
 		typ := r.KeyType()
 		if t.Nullable() {
 			typ, _ = types.NullableOf(typ)

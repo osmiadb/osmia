@@ -400,7 +400,7 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.DropTable:
 		return Result{}, access.DropTable(tx, p.Namespace, p.Name, p.Full, p.ID)
 	case *plan.AlterTable:
-		return r.alterTable(p)
+		return r.alterTable(p, env)
 	case *plan.CreateStream:
 		return r.createStream(p)
 	case *plan.AlterStream:

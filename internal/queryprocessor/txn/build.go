@@ -39,12 +39,23 @@ import (
 // that the new definition puts on the writes of the transaction, of each
 // kind: a link that points to a table whose rows the transaction removed by
 // their keys, or whose rows it truncated, which the statement checked with
-// the links of the definition at the snapshot. The other is a dropped
-// column that a statement of the transaction read: in the order of the
-// commits, the statement runs after the drop, and fails. A dropped column
-// that a statement wrote fails the commit with OBJECT_NOT_FOUND, as the
+// the links of the definition at the snapshot. The other is a change of a
+// part of the definition of a column that a statement of the transaction
+// used: in the order of the commits, the statement runs after the change,
+// and fails, or gives another result. A statement uses the type of each
+// column that it reads or writes, the DEFAULT of each column that an
+// INSERT leaves out, and the expression of each generated column of the
+// rows that it writes. It also uses each column that it reads or writes by
+// its name, which a drop takes away. A dropped column that a statement
+// wrote by its name fails the commit with OBJECT_NOT_FOUND, as the
 // statement would fail after the drop, and the transaction does not run
-// again.
+// again. A dropped column whose DEFAULT or expression alone a statement
+// used is no conflict: after the drop, the statement writes no value of
+// the column, and neither does the commit.
+//
+// A transaction that wrote nothing but the record of its idempotency key
+// completes on its snapshot, as a transaction that wrote nothing does: its
+// commit builds nothing again, and a change of a definition is no conflict.
 
 // RowChange is the last write of a transaction to the key of a row of one
 // table, which BuildAgain gives a Builder.
@@ -116,45 +127,110 @@ func (e DefinitionChanged) Error() string {
 	return fmt.Sprintf("the definition of the table %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", e.Read.Name.Schema, e.Read.Name.Object)
 }
 
-// tableColumn is a column of a table.
-type tableColumn struct {
-	table  catalog.ObjectID
-	column catalog.ColumnID
+// ColumnUse is the use of the columns of one table by a statement, by
+// their IDs.
+type ColumnUse struct {
+	// Read holds the columns that the statement reads, and Written the
+	// columns that it writes by their names.
+	Read, Written []catalog.ColumnID
+	// Defaults holds the columns whose DEFAULT the statement uses: the
+	// columns that an INSERT leaves out, other than its generated columns.
+	// Generated holds the generated columns whose expressions the statement
+	// uses: each generated column of a table whose rows it inserts or
+	// updates.
+	Defaults, Generated []catalog.ColumnID
 }
 
-// columnRead is a column of a table that a statement read.
-type columnRead struct {
+// part is the part of the definition of a column that a use of the column
+// uses besides its type, as columnUse.changed says.
+type part uint8
+
+const (
+	// byName is the use of a column that a statement reads or writes by its
+	// name. It uses the column itself, which a drop takes away.
+	byName part = iota
+	// byDefault is the use of the DEFAULT of a column.
+	byDefault
+	// byGenerated is the use of the expression of a generated column.
+	byGenerated
+)
+
+// usedPart is a part of a column of a table that a statement used.
+type usedPart struct {
+	table  catalog.ObjectID
+	column catalog.ColumnID
+	part   part
+}
+
+// columnUse is a use of a part of a column of a table by the statement
+// step, with the definition column of the column that the statement used.
+type columnUse struct {
 	step   int
 	table  catalog.ObjectID
-	column catalog.ColumnID
+	column catalog.Column
+	part   part
 }
 
-// UseColumns records that the statement that runs reads the columns read
-// and writes the columns written of the table def, whose namespace has the
-// name schema, and which has the name object. The statement also uses the
-// definition of the table, as UseTable records it, and uses each column that
-// it writes, as it uses each column that it reads.
+// changed reports whether now, the definition of the column of u at the
+// commit, has another part that u uses than the definition that the
+// statement used: another DEFAULT, another expression of a generated
+// column, or another type.
 //
-// When a column that t used was dropped after the snapshot, and t wrote,
-// the commit conflicts on the definition of the table: in the order of the
-// commits, the statement runs after the drop, and fails. When t wrote rows
-// of the table, the condition of the commit that the table still exists,
-// which a WriteCondition is, also requires the columns that t wrote: the
-// commit after a drop of one fails with OBJECT_NOT_FOUND, which names the
-// column, as the statement would, and t does not run again.
-func (t *Tx) UseColumns(def *catalog.Table, schema, object string, read, written []catalog.ColumnID) {
-	for _, c := range slices.Concat(read, written) {
-		k := tableColumn{table: def.ID, column: c}
-		if _, ok := t.usedColumns[k]; ok {
-			continue
+// A column with no DEFAULT gets NULL in each type, so a use of no DEFAULT
+// does not use the type. The text of the expression of a generated column
+// changes with the names of the columns that it reads, and what it computes
+// stays; no change of a definition gives a generated column another
+// expression. So a use of the expression compares whether the column has
+// one.
+func (u columnUse) changed(now catalog.Column) bool {
+	// byName uses the type alone.
+	//exhaustive:ignore
+	switch u.part {
+	case byDefault:
+		if !sameExpression(u.column.Default, now.Default) {
+			return true
 		}
-		if t.usedColumns == nil {
-			t.usedColumns = map[tableColumn]struct{}{}
+		if u.column.Default == nil {
+			return false
 		}
-		t.usedColumns[k] = struct{}{}
-		t.readColumns = append(t.readColumns, columnRead{step: t.step, table: def.ID, column: c})
+	case byGenerated:
+		if (u.column.Generated == nil) != (now.Generated == nil) {
+			return true
+		}
 	}
-	if len(written) == 0 {
+	return !u.column.Type.Identical(now.Type)
+}
+
+// sameExpression reports whether a and b are the same kept expression, or
+// both nil.
+func sameExpression(a, b *catalog.Expression) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.SQL == b.SQL
+}
+
+// UseColumns records that the statement that runs uses the columns of the
+// table def, whose namespace has the name schema, and which has the name
+// object, as use says. The statement also uses the definition of the table,
+// as UseTable records it.
+//
+// When t wrote, its commit conflicts on the definition of the table when a
+// change of the definition after the snapshot took away a column that a
+// statement read or wrote by its name, or changed a part of the definition
+// of a column that a statement used: its type, the DEFAULT that the
+// statement used, or the expression of the generated column that the
+// statement used. In the order of the commits, the statement runs after the
+// change, and fails, or gives another result. When t wrote rows of the
+// table, the condition of the commit that the table still exists, which a
+// WriteCondition is, also requires the columns that t wrote by their names:
+// the commit after a drop of one fails with OBJECT_NOT_FOUND, which names
+// the column, as the statement would, and t does not run again.
+func (t *Tx) UseColumns(def *catalog.Table, schema, object string, use ColumnUse) {
+	t.useParts(def, byName, slices.Concat(use.Read, use.Written))
+	t.useParts(def, byDefault, use.Defaults)
+	t.useParts(def, byGenerated, use.Generated)
+	if len(use.Written) == 0 {
 		return
 	}
 	if t.written == nil {
@@ -165,13 +241,34 @@ func (t *Tx) UseColumns(def *catalog.Table, schema, object string, read, written
 		w = &columnsWritten{object: object}
 		t.written[def.ID] = w
 	}
-	for _, c := range written {
+	for _, c := range use.Written {
 		pos, found := def.ColumnIndex(c)
 		if !found || slices.Contains(w.columns, c) {
 			continue
 		}
 		w.columns = append(w.columns, c)
 		w.names = append(w.names, def.Columns[pos].Name)
+	}
+}
+
+// useParts records the use of the part p of each column of the table def
+// whose ID is in ids by the statement that runs. t keeps each part of a
+// column once, with the first statement that used it.
+func (t *Tx) useParts(def *catalog.Table, p part, ids []catalog.ColumnID) {
+	for _, c := range ids {
+		k := usedPart{table: def.ID, column: c, part: p}
+		if _, ok := t.usedParts[k]; ok {
+			continue
+		}
+		pos, found := def.ColumnIndex(c)
+		if !found {
+			continue
+		}
+		if t.usedParts == nil {
+			t.usedParts = map[usedPart]struct{}{}
+		}
+		t.usedParts[k] = struct{}{}
+		t.columnUses = append(t.columnUses, columnUse{step: t.step, table: def.ID, column: def.Columns[pos], part: p})
 	}
 }
 
@@ -236,11 +333,15 @@ func (t *Tx) definitionRead(id catalog.ObjectID, step int) Conflicted {
 	return Conflicted{Step: step, InStep: step >= 0}
 }
 
-// droppedRead returns the conflict of the first column that a statement of
-// t read and that c does not have, and false when c has each of them.
-func (t *Tx) droppedRead(c catalog.Reader) (Conflicted, bool, error) {
-	for _, r := range t.readColumns {
-		d, found, err := c.Descriptor(r.table)
+// changedUse returns the conflict of the first use of a column by a
+// statement of t that the catalog c breaks, and false when c breaks none: a
+// column that a statement read or wrote by its name and that c does not
+// have, or a column whose definition in c changed a part that a statement
+// used, as columnUse.changed says. A table that c does not have is the drop
+// of the table, which conflicts on its definition.
+func (t *Tx) changedUse(c catalog.Reader) (Conflicted, bool, error) {
+	for _, u := range t.columnUses {
+		d, found, err := c.Descriptor(u.table)
 		if err != nil {
 			return Conflicted{}, false, err
 		}
@@ -248,8 +349,12 @@ func (t *Tx) droppedRead(c catalog.Reader) (Conflicted, bool, error) {
 		if !found || !ok {
 			continue
 		}
-		if _, has := def.ColumnIndex(r.column); !has {
-			return t.definitionRead(r.table, r.step), true, nil
+		pos, has := def.ColumnIndex(u.column.ID)
+		if !has && u.part != byName {
+			continue
+		}
+		if !has || u.changed(def.Columns[pos]) {
+			return t.definitionRead(u.table, u.step), true, nil
 		}
 	}
 	return Conflicted{}, false, nil

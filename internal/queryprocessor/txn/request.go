@@ -100,13 +100,18 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 // of v, or the catalog of the writes of t over s when t wrote a key of the
 // catalog. A table that t created then has its definition.
 //
-// BuildAgain first checks the preconditions of t on s: a table that a
-// statement wrote, or a column that it wrote, which s no longer has, fails
-// the commit with the error of the condition, OBJECT_NOT_FOUND. A column
-// that a statement read, which the catalog no longer has, fails it with
-// DefinitionChanged, as a write of the definition that the statement read,
-// and so does a new rule on the truncation of a table, as checkTruncations
-// says.
+// When the request of t holds the record of its idempotency key alone, t
+// wrote nothing else, and completes on its snapshot: BuildAgain returns req
+// with the catalog version of v, and checks nothing.
+//
+// Else BuildAgain first checks the preconditions of t on s: a table that a
+// statement wrote, or a column that it wrote by its name, which s no longer
+// has, fails the commit with the error of the condition, OBJECT_NOT_FOUND.
+// A column that a statement read by its name, which the catalog no longer
+// has, fails it with DefinitionChanged, as a write of the definition that
+// the statement read, and so does a change of a part of the definition of a
+// column that a statement used, as UseColumns says, and a new rule on the
+// truncation of a table, as checkTruncations says.
 //
 // Then it builds again, with that catalog, the writes of the rows of each
 // table whose definition changed, as buildRows says, the counters that
@@ -126,6 +131,10 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 // When a row or a delete does not build, or the writes grow over their
 // limit, BuildAgain fails, and t must not commit.
 func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, b Builder) (commitrequest.Request, error) {
+	if t.onlyRecord {
+		req.Catalog = v.Version()
+		return req, nil
+	}
 	view := s
 	c := v.Reader(s.Get)
 	if t.wroteCatalog {
@@ -146,7 +155,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 			return commitrequest.Request{}, err
 		}
 	}
-	if read, dropped, err := t.droppedRead(c); err != nil || dropped {
+	if read, changed, err := t.changedUse(c); err != nil || changed {
 		if err == nil {
 			err = DefinitionChanged{Read: read}
 		}

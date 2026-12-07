@@ -391,6 +391,36 @@ func (t Type) Equal(u Type) bool {
 	return true
 }
 
+// Identical reports whether t and u are the same type, as Equal says, with
+// the same time zone in each TIMESTAMP and the same ID in each field of a
+// Struct: a value means the same in both. A REF is identical to a REF of
+// the same table, as in Equal: the name of the table does not count.
+func (t Type) Identical(u Type) bool {
+	if t.kind != u.kind || t.nullable != u.nullable || t.precision != u.precision || t.scale != u.scale || t.zone != u.zone {
+		return false
+	}
+	// The other kinds have no part.
+	//exhaustive:ignore
+	switch t.kind {
+	case Array:
+		return t.elem.Identical(*u.elem)
+	case Map:
+		return t.key.Identical(*u.key) && t.elem.Identical(*u.elem)
+	case Ref:
+		return t.target.ID == u.target.ID
+	case Struct:
+		if len(t.fields) != len(u.fields) {
+			return false
+		}
+		for i, f := range t.fields {
+			if f.Name != u.fields[i].Name || f.ID != u.fields[i].ID || !f.Type.Identical(u.fields[i].Type) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Accepts reports whether a value of the type p can take the place of a
 // value of t without a conversion: every part of p with a type has the kind
 // of the same part of t. A part of p without a type takes the type of t.

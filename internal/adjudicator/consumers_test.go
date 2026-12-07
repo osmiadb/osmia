@@ -970,3 +970,155 @@ func TestTheBackfillOfALimitsConsumerAddsEachEventOnce(t *testing.T) {
 		}
 	}
 }
+
+// commitMany commits the events ops in requests of at most 500 events.
+func (e *consumerEnv) commitMany(t *testing.T, ops []commitrequest.StreamOp) {
+	t.Helper()
+	for len(ops) > 0 {
+		n := min(len(ops), 500)
+		e.mustCommit(t, ops[:n]...)
+		ops = ops[n:]
+	}
+}
+
+// deliverAll makes the deliveries of c for rounds decisions, at most max
+// events each, and returns them.
+func (e *consumerEnv) deliverAll(t *testing.T, c Consumer, rounds, max int) []commitrequest.Delivery {
+	t.Helper()
+	var out []commitrequest.Delivery
+	for range rounds {
+		out = append(out, e.deliver(t, c, max)...)
+	}
+	return out
+}
+
+// A tenant whose events that wait are held by an ordering key, more than a
+// decision may read, does not stop the tenants after it: running out of the
+// keys of a decision leaves the tenant in turn, and the scan goes on from
+// its cursor in the next decision.
+func TestALongRunOfHeldEventsDoesNotStopTheOtherTenants(t *testing.T) {
+	for _, n := range []int{500, maxScan + 500} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			c := testConsumer(10, 1)
+			c.MaxInflightPerTenant = 100
+			e := newConsumerEnv(newTestSet().add(c, "#"))
+			var ops []commitrequest.StreamOp
+			for range n {
+				ops = append(ops, e.event(1, "a", "e", "k"))
+			}
+			e.commitMany(t, ops)
+			if first := e.deliver(t, c, 1); len(first) != 1 || first[0].Tenant != "a" {
+				t.Fatalf("the first delivery is %+v, want one of the tenant a", first)
+			}
+			b := e.event(1, "b", "e", "")
+			e.mustCommit(t, b)
+			got := e.deliverAll(t, c, 20, 5)
+			if len(got) != 1 || got[0].EventID != b.Event.EventID {
+				t.Fatalf("the tenant b got %d deliveries, want its one event", len(got))
+			}
+			e.checkConsumer(t, c)
+		})
+	}
+}
+
+// Many tenants whose events that wait are all held by their ordering keys
+// use up the keys of a decision, and a tenant after them with an event that
+// a delivery can take still gets it.
+func TestManyHeldTenantsDoNotStopATenantAfterThem(t *testing.T) {
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for i := range 100 {
+		for range 50 {
+			ops = append(ops, e.event(1, fmt.Sprintf("t%02d", i), "e", "k"))
+		}
+	}
+	e.commitMany(t, ops)
+	if first := e.deliverAll(t, c, 5, commitrequest.MaxDeliveredEvents); len(first) != 100 {
+		t.Fatalf("the first deliveries are %d, want one for each tenant", len(first))
+	}
+	ops = nil
+	for i := range 100 {
+		ops = append(ops, e.event(1, fmt.Sprintf("t%02d", i), "e", "k"))
+	}
+	// The event of z comes in an entry after theirs, so z joins the ring
+	// after the held tenants.
+	e.commitMany(t, ops)
+	z := e.event(1, "z", "e", "")
+	e.mustCommit(t, z)
+	got := e.deliverAll(t, c, 20, 5)
+	if len(got) != 1 || got[0].EventID != z.Event.EventID {
+		t.Fatalf("the tenant z got %d deliveries, want its one event", len(got))
+	}
+}
+
+// An event of a free ordering key after a run of held events longer than a
+// decision may read is delivered: the scan goes on past the run across
+// decisions. A release of the held key makes the scan start again at the
+// oldest event, and an event that becomes visible after the run is found
+// from the cursor.
+func TestTheScanOfATenantGoesOnPastHeldEvents(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 100
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for range maxScan + 500 {
+		ops = append(ops, e.event(1, "a", "e", "k"))
+	}
+	k2 := e.event(1, "a", "e", "k2")
+	e.commitMany(t, append(ops, k2))
+	first := e.deliver(t, c, 1)
+	if len(first) != 1 || first[0].EventID != ops[0].(commitrequest.StreamEmit).Event.EventID {
+		t.Fatalf("the first delivery is %+v, want the oldest event", first)
+	}
+	got := e.deliverAll(t, c, 5, 5)
+	if len(got) != 1 || got[0].EventID != k2.Event.EventID {
+		t.Fatalf("the deliveries after the held run are %d, want the event of k2", len(got))
+	}
+	if err := e.settle(t, c, first[0], commitrequest.SettleAck, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	next := e.deliver(t, c, 1)
+	if len(next) != 1 || next[0].EventID != ops[1].(commitrequest.StreamEmit).Event.EventID {
+		t.Fatalf("after the release of k the delivery is %+v, want the second event of k", next)
+	}
+	early := at(e.event(1, "a", "early", ""), e.clk.now.Add(time.Second).UnixMicro(), 9)
+	e.mustCommit(t, early)
+	e.clk.add(2 * time.Second)
+	e.mustCommit(t, commitrequest.StreamPromote{Stream: 1})
+	if got := e.deliver(t, c, 1); len(got) != 1 || got[0].EventID != early.Event.EventID {
+		t.Fatalf("after an event became visible, the delivery is %+v, want it", got)
+	}
+	e.checkConsumer(t, c)
+}
+
+// A Consumer delivers 10,000 events of one shard at most, also with no
+// tenant. At the limit, a NAK with no delay comes again at once, and an ACK
+// makes room for one more event.
+func TestAConsumerDeliversTenThousandEventsOfAShardAtMost(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.AckWaitMicros = time.Hour.Microseconds()
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for range MaxShardInflight + 500 {
+		ops = append(ops, e.event(1, "", "e", ""))
+	}
+	e.commitMany(t, ops)
+	all := e.deliverAll(t, c, 30, commitrequest.MaxDeliveredEvents)
+	if len(all) != MaxShardInflight {
+		t.Fatalf("the Consumer delivered %d events, want %d", len(all), MaxShardInflight)
+	}
+	if err := e.settle(t, c, all[0], commitrequest.SettleNak, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if re := e.deliver(t, c, 5); len(re) != 1 || re[0].EventID != all[0].EventID {
+		t.Fatalf("after a NAK at the limit the deliveries are %d, want the event of the NAK", len(re))
+	}
+	if err := e.settle(t, c, all[1], commitrequest.SettleAck, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if next := e.deliver(t, c, 5); len(next) != 1 || next[0].DeliverCount != 1 {
+		t.Fatalf("after an ACK at the limit the deliveries are %+v, want one new event", next)
+	}
+	e.checkConsumer(t, c)
+}

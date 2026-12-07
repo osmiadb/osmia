@@ -262,7 +262,9 @@ func serve(ctx context.Context, d Deps, st *state, hs *http.Server, ln net.Liste
 	}
 	// The streams of Consume end after the other requests, so that a worker
 	// settles what it processed, and then connects again.
-	st.conns.endConsumes()
+	if err := st.conns.endConsumes(); err != nil {
+		return st.bug(stopCtx, err)
+	}
 	err := hs.Shutdown(waitCtx)
 	if errors.Is(err, context.DeadlineExceeded) {
 		// After the limit, a commit that waits for the Journal gets

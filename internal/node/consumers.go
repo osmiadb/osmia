@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -238,6 +239,9 @@ type consumerEngine struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	// asked, when it is not nil, runs in a dispatcher after each request of
+	// deliveries returns. Only tests set it.
+	asked func(sh *shardUnit)
 }
 
 func newConsumerEngine(n *Node) *consumerEngine {
@@ -258,11 +262,13 @@ type subscription struct {
 	id     uint64
 	stream logentry.StreamID
 	// The fields below are under the mutex of the engine. ready holds the
-	// shards that can have events to deliver, and next is the index of the
-	// shard to ask first.
+	// shards that can have events to deliver, signals counts the signals of
+	// each shard that it can, and next is the index of the shard to ask
+	// first.
 	workers []*Worker
 	turn    int
 	ready   map[*shardUnit]bool
+	signals map[*shardUnit]uint64
 	next    int
 	wake    chan struct{}
 }
@@ -367,7 +373,7 @@ func (e *consumerEngine) attach(id uint64, stream logentry.StreamID) *Worker {
 	defer e.mu.Unlock()
 	sub, ok := e.subs[id]
 	if !ok {
-		sub = &subscription{e: e, id: id, stream: stream, ready: map[*shardUnit]bool{}, wake: make(chan struct{}, 1)}
+		sub = &subscription{e: e, id: id, stream: stream, ready: map[*shardUnit]bool{}, signals: map[*shardUnit]uint64{}, wake: make(chan struct{}, 1)}
 		e.subs[id] = sub
 		e.wg.Add(1)
 		go sub.dispatch()
@@ -376,6 +382,7 @@ func (e *consumerEngine) attach(id uint64, stream logentry.StreamID) *Worker {
 	sub.workers = append(sub.workers, w)
 	for _, sh := range e.n.dataShards {
 		sub.ready[sh] = true
+		sub.signals[sh]++
 	}
 	signal(sub.wake)
 	return w
@@ -388,6 +395,7 @@ func (e *consumerEngine) ready(sh *shardUnit, ids []uint64) {
 	for _, id := range ids {
 		if sub, ok := e.subs[id]; ok {
 			sub.ready[sh] = true
+			sub.signals[sh]++
 			signal(sub.wake)
 		}
 	}
@@ -500,9 +508,11 @@ func (sub *subscription) dispatch() {
 		credits := sub.credits()
 		var sh *shardUnit
 		limit := 0
+		var signals uint64
 		if credits > 0 {
 			sh = sub.pickShard()
 			limit = int(min(max(credits/sub.readyShards(), 1), maxDeliverBatch))
+			signals = sub.signals[sh]
 		}
 		e.mu.Unlock()
 		if sh == nil {
@@ -515,6 +525,9 @@ func (sub *subscription) dispatch() {
 			}
 		}
 		more, err := sub.deliver(sh, limit)
+		if e.asked != nil {
+			e.asked(sh)
+		}
 		if err != nil {
 			if e.ctx.Err() != nil {
 				sub.detachAll()
@@ -528,8 +541,12 @@ func (sub *subscription) dispatch() {
 			more = false
 		}
 		if !more {
+			// A signal during the request can come from an entry after the
+			// decision of the request, so the shard stays ready after it.
 			e.mu.Lock()
-			sub.ready[sh] = false
+			if sub.signals[sh] == signals {
+				sub.ready[sh] = false
+			}
 			e.mu.Unlock()
 		}
 	}
@@ -693,8 +710,8 @@ func (n *Node) Settle(ctx context.Context, actions []SettleAction) []error {
 	byShard := map[*shardUnit][]int{}
 	var order []*shardUnit
 	for i, a := range actions {
-		r, err := keyspace.DecodeReceipt(a.Receipt)
-		if err != nil {
+		r, ok := settleReceipt(a.Receipt)
+		if !ok {
 			out[i] = adjudicatorReceiptInvalid()
 			continue
 		}
@@ -722,6 +739,28 @@ func (n *Node) Settle(ctx context.Context, actions []SettleAction) []error {
 	return out
 }
 
+// settleReceipt reads the receipt s of an action of Settle. ok is false when
+// s is no receipt of an event that the DB could have issued: it does not
+// decode, it names the object 0, or its tenant ID breaks the rule of tenant
+// IDs. A receipt of the DB has the right checksum, so a receipt that a
+// client built can pass the decode with such parts, and the action fails
+// alone on them.
+func settleReceipt(s string) (r keyspace.Receipt, ok bool) {
+	r, err := keyspace.DecodeReceipt(s)
+	if err != nil || r.ObjectID == 0 {
+		return keyspace.Receipt{}, false
+	}
+	if id, has := r.Tenant.ID(); has {
+		if _, err := tenant.Parse(id, "the tenant of the receipt"); err != nil {
+			return keyspace.Receipt{}, false
+		}
+	}
+	if _, err := keyspace.EncodeStreamTenantPart(r.Tenant); err != nil {
+		return keyspace.Receipt{}, false
+	}
+	return r, true
+}
+
 // adjudicatorReceiptInvalid is the failure of an action whose receipt names
 // no event that the action can settle.
 func adjudicatorReceiptInvalid() error {
@@ -743,8 +782,8 @@ func (n *Node) receiptShard(r keyspace.Receipt) (*shardUnit, error) {
 
 // settleOne applies the action a on sh.
 func (n *Node) settleOne(ctx context.Context, sh *shardUnit, a SettleAction) error {
-	r, err := keyspace.DecodeReceipt(a.Receipt)
-	if err != nil {
+	r, ok := settleReceipt(a.Receipt)
+	if !ok {
 		return adjudicatorReceiptInvalid()
 	}
 	if a.HasReason && len(a.Reason) > maxReasonBytes {
@@ -753,13 +792,13 @@ func (n *Node) settleOne(ctx context.Context, sh *shardUnit, a SettleAction) err
 	if a.HasDelay && (a.Delay < 0 || a.Delay > commitrequest.MaxNakDelayMicros*time.Microsecond) {
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the delay of the NAK is outside the range from 0 to %s", time.Duration(commitrequest.MaxNakDelayMicros)*time.Microsecond))
 	}
-	tenant, has := r.Tenant.ID()
+	tn, has := r.Tenant.ID()
 	var op commitrequest.StreamOp
 	switch {
 	case r.Kind == keyspace.ReceiptScheduled && a.Kind == SettleCancel:
-		op = commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, Tenant: tenant, EventID: r.EventID, Token: r.Token}
+		op = commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, Tenant: tn, EventID: r.EventID, Token: r.Token}
 	case r.Kind == keyspace.ReceiptScheduled && a.Kind == SettleExtend:
-		op = commitrequest.StreamExtend{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, Tenant: tenant, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
+		op = commitrequest.StreamExtend{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, Tenant: tn, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
 	case r.Kind == keyspace.ReceiptDelivery && a.Kind != SettleCancel:
 		stream, ok, err := n.consumerStream(sh, r.ObjectID)
 		if err != nil {
@@ -769,7 +808,7 @@ func (n *Node) settleOne(ctx context.Context, sh *shardUnit, a SettleAction) err
 			return adjudicatorReceiptInvalid()
 		}
 		s := commitrequest.ConsumerSettle{
-			Stream: stream, Consumer: r.ObjectID, HasTenant: has, Tenant: tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Stream: stream, Consumer: r.ObjectID, HasTenant: has, Tenant: tn, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 			HasReason: a.HasReason, Reason: a.Reason,
 		}
 		switch a.Kind {
@@ -787,7 +826,7 @@ func (n *Node) settleOne(ctx context.Context, sh *shardUnit, a SettleAction) err
 	default:
 		return adjudicatorReceiptInvalid()
 	}
-	_, err = n.consumerCommit(ctx, sh, op)
+	_, err := n.consumerCommit(ctx, sh, op)
 	return err
 }
 

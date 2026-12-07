@@ -154,11 +154,18 @@ type consumerSched struct {
 	loaded bool
 	walk   []byte
 	// overflow is true when the members are not held. cursor is then the
-	// next key of the walk of the deliveries.
+	// next key of the walk of the deliveries, and walkSkip the cursor of the
+	// scan of the tenant walkPart, where the walk stopped in its scan.
 	overflow bool
 	cursor   []byte
-	members  map[string]*schedTenant
-	ring     list.List
+	walkPart string
+	walkSkip []byte
+	// idle is where the walks that found nothing to deliver began, and
+	// idleWrapped whether they passed the end of the keys since then.
+	idle        []byte
+	idleWrapped bool
+	members     map[string]*schedTenant
+	ring        list.List
 	// timers holds each event in delivery or waiting for a redelivery.
 	// pending holds the timers that are not due yet, by their deadline.
 	// expired holds the deliveries whose ack_wait passed, by their
@@ -183,6 +190,13 @@ type schedTenant struct {
 	// ready holds its redeliveries that are due, by visible_at and seq.
 	lag   bool
 	ready []*timer
+	// skip is the cursor of the scan for the oldest event that a delivery
+	// can take, or nil: every event of the tenant that waits for a delivery
+	// and whose key is below skip has an ordering key that an event in
+	// process holds. A scan goes on from it, so a long run of such events
+	// costs one scan, also across decisions. An entry that releases an
+	// ordering key of the tenant, or adds an event below skip, resets it.
+	skip []byte
 }
 
 // timer is the deadline of an event in delivery or waiting for a
@@ -327,9 +341,10 @@ func (cs *consumers) member(s *consumerSched, part string, add bool) *schedTenan
 }
 
 // leave removes the member st of s when it has nothing to deliver: no
-// event that waits for a delivery and no due redelivery.
+// event that waits for a delivery, no due redelivery, and no cursor of its
+// scan.
 func (cs *consumers) leave(s *consumerSched, st *schedTenant) {
-	if st.lag || len(st.ready) > 0 {
+	if st.lag || len(st.ready) > 0 || st.skip != nil {
 		return
 	}
 	if st.elem != nil {
@@ -376,10 +391,23 @@ func (cs *consumers) overflowed(s *consumerSched) {
 	for _, part := range slices.Sorted(maps.Keys(s.members)) {
 		st := s.members[part]
 		st.lag = false
-		if len(st.ready) == 0 {
-			cs.leave(s, st)
-		}
+		cs.setSkip(s, st, nil)
+		cs.leave(s, st)
 	}
+}
+
+// setSkip gives the member st of s the cursor skip of its scan, or none for
+// nil. A Consumer whose members passed the budget keeps a cursor only while
+// it fits in the budget: without one, a scan starts at the oldest event of
+// the tenant, and still goes on from where it stopped within a decision.
+func (cs *consumers) setSkip(s *consumerSched, st *schedTenant, skip []byte) {
+	n := int64(len(skip) - len(st.skip))
+	if s.overflow && skip != nil && cs.bytes+n > cs.maxBytes {
+		skip, n = nil, -int64(len(st.skip))
+	}
+	st.skip = skip
+	s.bytes += n
+	cs.bytes += n
 }
 
 // fit lets go of the members of s when the members of the schedulers do not
@@ -390,14 +418,40 @@ func (cs *consumers) fit(s *consumerSched) {
 	}
 }
 
+// resetSkip lets go of the cursor of the scan of the tenant part of s when an
+// event that waits for a delivery and has the key below, or any event when
+// below is nil, may no longer be held by its ordering key: an entry released
+// an ordering key of the tenant, or added the event.
+func (cs *consumers) resetSkip(s *consumerSched, part string, below []byte) {
+	reset := func(skip []byte) bool {
+		return skip != nil && (below == nil || bytes.Compare(below, skip) < 0)
+	}
+	if st := s.members[part]; st != nil && reset(st.skip) {
+		cs.setSkip(s, st, nil)
+		cs.leave(s, st)
+	}
+	if s.walkPart == part && reset(s.walkSkip) {
+		s.walkPart, s.walkSkip = "", nil
+	}
+}
+
 // setLag records whether the tenant part of s has events that wait for a
 // delivery, after a change of its state. A change puts the tenant back in
 // the ring.
 func (cs *consumers) setLag(s *consumerSched, part string, lag bool) {
 	if s.overflow {
-		if st := cs.member(s, part, false); st != nil {
-			s.enter(st)
+		st := cs.member(s, part, false)
+		if st == nil {
+			return
 		}
+		if !lag {
+			cs.setSkip(s, st, nil)
+			cs.leave(s, st)
+			if s.members[part] != st {
+				return
+			}
+		}
+		s.enter(st)
 		return
 	}
 	st := cs.member(s, part, lag)
@@ -405,9 +459,12 @@ func (cs *consumers) setLag(s *consumerSched, part string, lag bool) {
 		return
 	}
 	st.lag = lag
-	if !lag && len(st.ready) == 0 {
-		cs.leave(s, st)
-		return
+	if !lag {
+		cs.setSkip(s, st, nil)
+		if len(st.ready) == 0 {
+			cs.leave(s, st)
+			return
+		}
 	}
 	s.enter(st)
 	cs.fit(s)
@@ -555,6 +612,13 @@ type runConsumer struct {
 	notify bool
 	// used holds the due redeliveries that the run delivered.
 	used map[[16]byte]bool
+	// skips holds the cursors of the scans that the run moved, released the
+	// tenants whose ordering keys the run released, and inserted the lowest
+	// key of an event that the run made wait for a delivery, for each
+	// tenant.
+	skips    map[string][]byte
+	released map[string]bool
+	inserted map[string][]byte
 	// plan is the change of the ring of a decision of the deliveries, walk
 	// what a step of the walk over the tenants read, and backfill the next
 	// key of the walk of the backfill.
@@ -576,6 +640,10 @@ type runCTenant struct {
 	inflight *runWindow
 	dlq      *runWindow
 	held     *runWindow
+	// scan is the window of the events that wait for a delivery from the
+	// cursor of the scan of the tenant, when the window of the oldest does
+	// not hold it.
+	scan *runWindow
 }
 
 // timerOp is a change of the deadline of an event: its new timer, or its
@@ -593,6 +661,11 @@ type ringPlan struct {
 	back   []*schedTenant
 	parked []*schedTenant
 	cursor []byte
+	// idle is where the walks that found nothing to deliver began, and
+	// idleWrapped whether they passed the end of the keys since then. A
+	// walk that delivered, or went once round, leaves it nil.
+	idle        []byte
+	idleWrapped bool
 }
 
 // walkResult is what a step of the walk over the tenants of a Consumer
@@ -633,6 +706,7 @@ func (r *streamRun) consumerOf(id uint64, stream logentry.StreamID) (c *runConsu
 		id: id, def: def, s: r.stream(stream), workQueue: workQueue, sched: r.c.cons.sched(id),
 		byPart: map[string]*runCTenant{}, dlqAge: newRunWindow(keyspace.ConsumerDLQAgeSpan(id)),
 		touched: map[string]bool{}, truncated: map[string]bool{},
+		skips: map[string][]byte{}, released: map[string]bool{}, inserted: map[string][]byte{},
 	}
 	if found {
 		m, err := keyspace.DecodeConsumerShardMeta(v)
@@ -781,6 +855,9 @@ func (r *streamRun) addPending(c *runConsumer, t *runCTenant, id [16]byte, ev ke
 	value := keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev})
 	r.cput(key, value)
 	t.pending.insert(key, value)
+	if low, ok := c.inserted[string(t.part)]; !ok || bytes.Compare(key, low) < 0 {
+		c.inserted[string(t.part)] = key
+	}
 	if t.stats.LagCount == 0 || ev.VisibleAt < t.stats.OldestPendingAt {
 		t.stats.OldestPendingAt = ev.VisibleAt
 	}
@@ -912,6 +989,7 @@ func (r *streamRun) removeInflight(c *runConsumer, t *runCTenant, id [16]byte, f
 			}
 			r.cdel(lock)
 			t.stats.BlockedKeyCount--
+			c.released[string(t.part)] = true
 		}
 	}
 	r.cdel(key)
@@ -1758,46 +1836,144 @@ func (r *streamRun) delivered(c *runConsumer, t *runCTenant, id [16]byte, f keys
 	return true
 }
 
+// scanResult is what the scan of a tenant for the oldest event that a
+// delivery can take found.
+type scanResult uint8
+
+const (
+	// scanFound found the event.
+	scanFound scanResult = iota + 1
+	// scanNone found that every event that waits has an ordering key that
+	// an event in process holds.
+	scanNone
+	// scanLater ran out of the keys that the decision may read before it
+	// found either: the scan goes on from its cursor in a later decision.
+	scanLater
+)
+
+// skipOf returns the cursor of the scan of the tenant part of c, as the run
+// moved it, or as the scheduler holds it.
+func (c *runConsumer) skipOf(part string) []byte {
+	if skip, ok := c.skips[part]; ok {
+		return skip
+	}
+	if st := c.sched.members[part]; st != nil {
+		return st.skip
+	}
+	if c.sched.walkPart == part {
+		return c.sched.walkSkip
+	}
+	return nil
+}
+
 // unlockedHead returns the oldest event of t, a tenant of c, that waits for a
-// delivery and whose ordering key no event in delivery or waiting for a
-// redelivery holds. found is false when t has none within the keys that the
-// decision may read.
-func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant) (kv commitrequest.KeyValue, found, ok bool) {
-	if !r.load(t.pending) {
-		return kv, false, false
-	}
-	for _, e := range t.pending.peek(len(t.pending.base) + len(t.pending.ins)) {
-		if r.scanned++; r.scanned > maxScan {
-			r.more = true
-			return kv, false, true
-		}
-		p, err := keyspace.DecodeConsumerPending(e.Value)
-		if err != nil {
-			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-			return kv, false, false
-		}
-		if !p.Event.HasOrderingKey {
-			return e, true, true
-		}
-		lock, err := keyspace.ConsumerOrderingKey(c.id, t.tenant, p.Event.OrderingKey)
-		if err != nil {
-			r.err = err
-			return kv, false, false
-		}
-		_, locked, ok := r.lookup(lock)
+// delivery and whose ordering key no event in process holds. It scans from
+// the cursor of the tenant, and moves the cursor past the events that it
+// finds held, so that the scan of a long run of such events goes on in a
+// later decision when the keys that a decision may read run out.
+func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant) (kv commitrequest.KeyValue, res scanResult, ok bool) {
+	part := string(t.part)
+	pos := c.skipOf(part)
+	for {
+		entries, next, ok := r.pendingFrom(t, pos)
 		if !ok {
-			return kv, false, false
+			return kv, 0, false
 		}
-		if !locked {
-			return e, true, true
+		for _, e := range entries {
+			if r.scanned >= maxScan {
+				c.skips[part] = e.Key
+				r.more = true
+				return kv, scanLater, true
+			}
+			r.scanned++
+			p, err := keyspace.DecodeConsumerPending(e.Value)
+			if err != nil {
+				r.err = fmt.Errorf("consumer %d: %w", c.id, err)
+				return kv, 0, false
+			}
+			free := !p.Event.HasOrderingKey
+			if !free {
+				lock, err := keyspace.ConsumerOrderingKey(c.id, t.tenant, p.Event.OrderingKey)
+				if err != nil {
+					r.err = err
+					return kv, 0, false
+				}
+				_, locked, ok := r.lookup(lock)
+				if !ok {
+					return kv, 0, false
+				}
+				free = !locked
+			}
+			if free {
+				c.skips[part] = e.Key
+				return e, scanFound, true
+			}
+			pos = append(bytes.Clone(e.Key), 0)
+		}
+		if next == nil {
+			c.skips[part] = pos
+			return kv, scanNone, true
+		}
+		pos = next
+	}
+}
+
+// pendingFrom returns the events of t that wait for a delivery from the key
+// pos, or from the oldest for nil, as the run changed them, and the key from
+// which the events go on after them, or nil when they end there. It reads
+// them from the window of the oldest events of t when that window holds
+// pos, and from a window from pos otherwise, which the later scans of the
+// run take again while it holds their keys.
+func (r *streamRun) pendingFrom(t *runCTenant, pos []byte) (entries []commitrequest.KeyValue, next []byte, ok bool) {
+	if !r.load(t.pending) {
+		return nil, nil, false
+	}
+	if from, next, holds := windowFrom(t.pending, pos, len(t.pending.base)+len(t.pending.ins)); holds {
+		return from, next, true
+	}
+	if w := t.scan; w == nil || bytes.Compare(pos, w.span.Start) < 0 {
+		t.scan = newRunWindow(keyspace.Span{Start: pos, End: t.pending.span.End})
+		r.loads.wantLoose(t.scan.span, walkWindow)
+	}
+	if !r.load(t.scan) {
+		return nil, nil, false
+	}
+	from, next, holds := windowFrom(t.scan, pos, walkWindow)
+	if !holds {
+		t.scan = nil
+		return r.pendingFrom(t, pos)
+	}
+	for _, e := range from {
+		if d, in := r.diff[string(e.Key)]; !in || !d.del {
+			entries = append(entries, e)
 		}
 	}
-	if !t.pending.complete && !t.pending.truncated {
-		r.loads.wantWindow(t.pending.span, max(streamWindow, 2*len(t.pending.base)))
-		r.missing = true
-		return kv, false, false
+	return entries, next, true
+}
+
+// windowFrom returns the keys of the loaded window w from pos, or from its
+// start for nil, at most n of them, and the key after the keys that it
+// loaded, or nil when they end the range. holds is false when w loaded no
+// key at pos or after it and the range goes on.
+func windowFrom(w *runWindow, pos []byte, n int) (entries []commitrequest.KeyValue, next []byte, holds bool) {
+	all := w.peek(n)
+	done := w.complete || w.truncated
+	var last []byte
+	if len(w.base) > 0 {
+		last = w.base[len(w.base)-1].Key
 	}
-	return kv, false, true
+	if !done && pos != nil && (last == nil || bytes.Compare(pos, last) > 0) {
+		return nil, nil, false
+	}
+	for _, e := range all {
+		if pos == nil || bytes.Compare(e.Key, pos) >= 0 {
+			entries = append(entries, e)
+		}
+	}
+	if done {
+		return entries, nil, true
+	}
+	return entries, append(bytes.Clone(last), 0), true
 }
 
 // pickResult is what a visit of a tenant in a decision of the deliveries did.
@@ -1810,6 +1986,9 @@ const (
 	blocked
 	// idle found nothing that waits.
 	idle
+	// later ran out of the keys that the decision may read before it knew
+	// which event of the tenant to deliver.
+	later
 )
 
 // pick delivers one event of the tenant part of c: the older of its oldest
@@ -1839,12 +2018,18 @@ func (r *streamRun) pick(c *runConsumer, part string, ready []*timer) (res pickR
 		retry = nil
 	}
 	var head commitrequest.KeyValue
-	hasHead := false
+	hasHead, scanLeft := false, false
 	if free && t.stats.LagCount > 0 {
-		var ok bool
-		if head, hasHead, ok = r.unlockedHead(c, t); !ok {
+		h, res, ok := r.unlockedHead(c, t)
+		if !ok {
 			return 0, false
 		}
+		head, hasHead, scanLeft = h, res == scanFound, res == scanLater
+	}
+	if scanLeft {
+		// The oldest event that a delivery can take is after the keys that
+		// the scan read, and can be older than the due redelivery.
+		return later, true
 	}
 	if hasHead && retry != nil {
 		_, _, at, seq, _, err := keyspace.DecodeConsumerPendingKey(head.Key)
@@ -1917,7 +2102,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 	plan := &ringPlan{}
 	visits := 0
 	for i := 0; i < len(q) && len(r.deliveries) < limit; i++ {
-		if visits++; visits > maxVisits {
+		if visits++; visits > maxVisits || r.scanned >= maxScan {
 			r.more = true
 			break
 		}
@@ -1935,6 +2120,9 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 		default:
 			plan.back = append(plan.back, st)
 		}
+		if res == later {
+			r.more = true
+		}
 	}
 	if len(r.deliveries) == limit {
 		r.more = true
@@ -1945,7 +2133,10 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 // deliverWalking makes the deliveries of c, at most limit, when its
 // scheduler does not hold its members: it walks the tenants of c in the
 // order of their keys from its cursor, once round at most, and delivers one
-// event of each.
+// event of each. The walk does not pass a tenant before its scan ends, so a
+// walk that delivers nothing goes on in the next decision, and ends with no
+// more work when the walks since the last delivery, or the last change of
+// the state of c, have gone once round.
 func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 	s := c.sched
 	group := keyspace.ConsumerStateGroupSpan(c.id)
@@ -1953,13 +2144,17 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 	if from == nil {
 		from = group.Start
 	}
-	pos, wrapped := from, false
-	for reads := 0; len(r.deliveries) < limit; reads++ {
+	idle, idleWrapped := s.idle, s.idleWrapped
+	if idle == nil {
+		idle, idleWrapped = from, false
+	}
+	pos, wrapped, busy, round := from, false, false, false
+	for reads := 0; len(r.deliveries) < limit && !busy; reads++ {
 		end := group.End
 		if wrapped {
 			end = from
 		}
-		if reads == walkReads || r.scanned > maxScan {
+		if reads == walkReads || r.scanned >= maxScan {
 			r.more = true
 			break
 		}
@@ -1978,8 +2173,9 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 			return
 		}
 		for _, wt := range tenants {
-			if len(r.deliveries) == limit {
+			if len(r.deliveries) == limit || r.scanned >= maxScan {
 				next = wt.start
+				r.more = r.more || r.scanned >= maxScan
 				break
 			}
 			r.scanned++
@@ -1987,20 +2183,43 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 			if st := s.members[wt.part]; st != nil {
 				ready = st.ready
 			}
-			if _, ok := r.pick(c, wt.part, ready); !ok {
+			res, ok := r.pick(c, wt.part, ready)
+			if !ok {
 				return
+			}
+			if res == later {
+				// The next decision goes on with the scan of this tenant.
+				next, busy = wt.start, true
+				r.more = true
+				break
 			}
 		}
 		if next == nil {
 			if wrapped {
-				pos = from
+				pos, round = from, true
 				break
 			}
-			wrapped, next = true, group.Start
+			wrapped, idleWrapped, next = true, true, group.Start
 		}
 		pos = next
+		if idleWrapped && bytes.Compare(pos, idle) >= 0 {
+			round = true
+			break
+		}
 	}
-	c.plan = &ringPlan{cursor: pos}
+	plan := &ringPlan{cursor: pos}
+	switch {
+	case len(r.deliveries) > 0:
+		// The tenants that delivered can have more events, and the walk
+		// takes one event of a tenant at each visit.
+		r.more = true
+	case round:
+		r.more = false
+	default:
+		r.more = true
+		plan.idle, plan.idleWrapped = idle, idleWrapped
+	}
+	c.plan = plan
 }
 
 // prefetchTenants asks for the counts and the first events that wait for a
@@ -2018,13 +2237,8 @@ func (r *streamRun) prefetchTenants(c *runConsumer, tenants []stepTenant) bool {
 			return false
 		}
 		r.lookup(key)
-		if wt.stats.LagCount > 0 {
-			span, err := keyspace.ConsumerPendingSpan(c.id, wt.tenant)
-			if err != nil {
-				r.err = err
-				return false
-			}
-			r.load(newRunWindow(span))
+		if wt.stats.LagCount > 0 && !r.prefetchPending(c, wt.part, wt.tenant) {
+			return false
 		}
 	}
 	return !r.missing
@@ -2048,16 +2262,27 @@ func (r *streamRun) prefetchMembers(c *runConsumer, q []*schedTenant) bool {
 			return false
 		}
 		r.lookup(key)
-		if st.lag {
-			span, err := keyspace.ConsumerPendingSpan(c.id, tenant)
-			if err != nil {
-				r.err = err
-				return false
-			}
-			r.load(newRunWindow(span))
+		if st.lag && !r.prefetchPending(c, st.part, tenant) {
+			return false
 		}
 	}
 	return !r.missing
+}
+
+// prefetchPending asks for the first events that wait for a delivery of the
+// tenant part of c, from the cursor of its scan.
+func (r *streamRun) prefetchPending(c *runConsumer, part string, tenant keyspace.Tenant) bool {
+	span, err := keyspace.ConsumerPendingSpan(c.id, tenant)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	if skip := c.skipOf(part); skip != nil {
+		span.Start = skip
+		r.loads.wantLoose(span, walkWindow)
+	}
+	r.load(newRunWindow(span))
+	return true
 }
 
 // stepTenant is a tenant that a step of a walk over the state of a Consumer
@@ -2603,6 +2828,7 @@ func (c *streamCache) applyConsumers(r *streamRun) {
 		if p := rc.plan; p != nil {
 			if p.cursor != nil {
 				s.cursor = p.cursor
+				s.idle, s.idleWrapped = p.idle, p.idleWrapped
 			}
 			for _, st := range p.back {
 				if s.members[st.part] != st {
@@ -2620,12 +2846,27 @@ func (c *streamCache) applyConsumers(r *streamRun) {
 				}
 			}
 		}
+		for _, part := range slices.Sorted(maps.Keys(rc.skips)) {
+			switch st := cs.member(s, part, false); {
+			case st != nil:
+				cs.setSkip(s, st, rc.skips[part])
+			case s.overflow:
+				s.walkPart, s.walkSkip = part, rc.skips[part]
+			}
+		}
 		for _, part := range slices.Sorted(maps.Keys(rc.truncated)) {
 			cs.removeTenantTimers(s, part)
 			if st := cs.member(s, part, false); st != nil {
 				st.lag, st.ready = false, nil
+				cs.setSkip(s, st, nil)
 				cs.leave(s, st)
 			}
+		}
+		for _, part := range slices.Sorted(maps.Keys(rc.released)) {
+			cs.resetSkip(s, part, nil)
+		}
+		for _, part := range slices.Sorted(maps.Keys(rc.inserted)) {
+			cs.resetSkip(s, part, rc.inserted[part])
 		}
 		for _, op := range rc.timers {
 			if op.t == nil {
@@ -2645,6 +2886,9 @@ func (c *streamCache) applyConsumers(r *streamRun) {
 			s.backfill = rc.backfill
 		}
 		if rc.notify {
+			// A walk that found nothing before the change of the state
+			// does not count toward the round that ends the walks.
+			s.idle, s.idleWrapped = nil, false
 			ready = append(ready, rc.id)
 		}
 	}

@@ -1,8 +1,12 @@
 package conformance
 
 import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"slices"
 	"strings"
@@ -63,7 +67,14 @@ func (c *client) consume(t *testing.T, name string) *consumeStream {
 // starts its reader.
 func (c *client) openConsume(t *testing.T) *consumeStream {
 	t.Helper()
-	stream, err := c.db.Consume(t.Context())
+	return c.openConsumeIn(t, t.Context())
+}
+
+// openConsumeIn opens a stream of Consume as openConsume does, with the
+// headers of the request of ctx.
+func (c *client) openConsumeIn(t *testing.T, ctx context.Context) *consumeStream {
+	t.Helper()
+	stream, err := c.db.Consume(ctx)
 	if err != nil {
 		t.Fatalf("open a stream of Consume: %v", err)
 	}
@@ -853,6 +864,116 @@ func TestAConsumerHasAtMostTenThousandEventsInProcessOnAShard(t *testing.T) {
 		cl.settleOK(t, ackAction(got[1].GetReceipt()))
 		if m := cs.next(t); m.GetDeliverCount() != 1 || m.GetSeq() <= got[limit-1].GetSeq() {
 			t.Errorf("after an ACK at the limit, the stream got %v, want the event after the limit", m)
+		}
+	}))
+}
+
+// forgedReceipt returns a receipt with a valid checksum that the DB never
+// issues: of the kind kind, naming the object obj, with the tenant ID
+// tenant, or no tenant for "".
+func forgedReceipt(kind byte, obj uint64, tenant string) string {
+	b := []byte{1, kind}
+	b = binary.BigEndian.AppendUint64(b, obj)
+	b = append(b, make([]byte, 16)...)
+	b = binary.BigEndian.AppendUint64(b, 0)
+	b = binary.BigEndian.AppendUint64(b, 1)
+	if tenant != "" {
+		b = append(append(b, 1), tenant...)
+	} else {
+		b = append(b, 0)
+	}
+	b = binary.BigEndian.AppendUint32(b, crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli)))
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// An action of Settle with a receipt that the DB never issues, though its
+// checksum is right, fails alone with RECEIPT_INVALID: a receipt of the
+// object 0, and a receipt whose tenant ID breaks the rule of tenant IDs. The
+// other actions of the request take effect.
+func TestSettleRefusesAForgedReceiptAlone(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: bothStores,
+		sends:          batchOnly("the test sends its transactions as batches"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl, worker := newClient(t, s, c.entryPoint), newClient(t, s, entryGRPC)
+			cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+			cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"), sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
+			cs := worker.consume(t, "w")
+			cs.credit(t, 2)
+			ms := cs.take(t, 2)
+			got := cl.settleReasons(t,
+				ackAction(ms[0].GetReceipt()),
+				cancelAction(forgedReceipt(1, 0, "")),
+				ackAction(forgedReceipt(2, 0, "")),
+				ackAction(forgedReceipt(2, 1, "a\x00b")),
+				extendAction(forgedReceipt(1, 1, "\x00")),
+				ackAction(forgedReceipt(2, 1, strings.Repeat("t", 129))),
+				ackAction(ms[1].GetReceipt()),
+			)
+			if want := []string{"", "RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID", ""}; !slices.Equal(got, want) {
+				t.Errorf("Settle of forged receipts among valid ACKs = %q, want %q", got, want)
+			}
+			if got := cl.settleReasons(t, ackAction(ms[0].GetReceipt())); got[0] != "RECEIPT_INVALID" {
+				t.Errorf("a second ACK of a receipt = %s, want RECEIPT_INVALID: the first took effect", got[0])
+			}
+		},
+	})
+}
+
+// SIGTERM ends a stream of Consume that has not sent SubscribeInit yet with
+// LEADER_UNAVAILABLE as soon as the other requests ended, and the server
+// exits at once with the code 0.
+func TestSIGTERMEndsAStreamOfConsumeBeforeItsSubscribeInit(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	cs := newClient(t, s, entryGRPC).openConsume(t)
+	if err := cs.stream.SendHeaders(); err != nil {
+		t.Fatalf("send the headers of a stream of Consume: %v", err)
+	}
+	pause(t, consumeQuiet)
+	start := osClock.Now()
+	if err := s.p.proc.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM to osmia: %v", err)
+	}
+	failsWith(t, "a stream of Consume with no message after SIGTERM", cs.end(t), connect.CodeUnavailable, "LEADER_UNAVAILABLE")
+	if code := s.p.wait(t); code != 0 {
+		t.Errorf("osmia exited with %d after SIGTERM, want 0", code)
+	}
+	if took := osClock.Now().Sub(start); took > 10*time.Second {
+		t.Errorf("osmia took %s to stop with a stream of Consume before its SubscribeInit, want less than the wait for the requests in progress", took)
+	}
+}
+
+// Consume takes x-osmia-min-catalog-version: a version that the catalog has,
+// such as the version of the CREATE CONSUMER, subscribes, and a version after
+// the catalog, or a value that is not a version, ends the stream with
+// INVALID_VALUE.
+func TestConsumeTakesTheMinimumCatalogVersion(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		_, _, versions := cl.execTxWithHeaders(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs")}})
+		if len(versions) != 1 {
+			t.Fatalf("the DDL returned the catalog versions %q, want one", versions)
+		}
+		withVersion := func(v string) context.Context {
+			ctx, info := connect.NewClientContext(t.Context())
+			info.RequestHeader().Set(minCatalogVersionHeader, v)
+			return ctx
+		}
+		cs := cl.openConsumeIn(t, withVersion(versions[0]))
+		cs.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "w"}}})
+		cs.credit(t, 1)
+		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
+		if m := cs.next(t); m.GetType() != "e" {
+			t.Errorf("the stream with the catalog version of the DDL got %v, want the event", m)
+		}
+		for _, v := range []string{"abc", "18446744073709551615"} {
+			bad := cl.openConsumeIn(t, withVersion(v))
+			bad.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "w"}}})
+			failsWith(t, "a stream of Consume with x-osmia-min-catalog-version "+v, bad.end(t), connect.CodeInvalidArgument, "INVALID_VALUE")
 		}
 	}))
 }

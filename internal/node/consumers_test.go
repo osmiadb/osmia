@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -11,11 +12,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -269,6 +273,109 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		st, err := sh.adj.ConsumerState(t.Context(), uint64(id))
 		if err != nil || !st.Loaded || !st.HasNextDue {
 			t.Fatalf("the state of the deliveries is %+v, %v, want loaded with a next deadline", st, err)
+		}
+	})
+}
+
+// A signal that a shard can deliver, which comes while a request of
+// deliveries to the shard is in flight, keeps the shard ready after the
+// request finds nothing: the signal can come from an entry after the
+// decision of the request. The hook emits the event after the request.
+func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		def := catalog.NewStream(0)
+		def.ID = createStream(t, n, "jobs", *def)
+		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		var hookErr error
+		emitted := false
+		n.consumers.asked = func(sh *shardUnit) {
+			if sh != n.global || emitted {
+				return
+			}
+			emitted = true
+			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Type: "late", Payload: []byte("late")}}
+			ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, Catalog: sh.catalogVersion()})
+			if err == nil && ans.Kind == commitrequest.Committed {
+				sh.adj.Release(ans.LSN)
+			} else {
+				hookErr = fmt.Errorf("emit in the hook = %+v: %w", ans, err)
+			}
+		}
+		w, err := n.Subscribe(t.Context(), "w", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		n.consumers.mu.Lock()
+		queued := len(w.queue)
+		n.consumers.mu.Unlock()
+		if queued != 1 || hookErr != nil {
+			t.Fatalf("when the node is idle, the worker has %d deliveries, %v, want the event of the hook", queued, hookErr)
+		}
+		if d, err := w.Next(t.Context()); err != nil || d.Type != "late" {
+			t.Fatalf("the worker got %+v, %v, want the event of the hook", d, err)
+		}
+	})
+}
+
+// closedJournal is a Journal that is closed: it takes no entry.
+type closedJournal struct{}
+
+func (closedJournal) Append(context.Context, []byte) (logentry.LSN, error) {
+	return 0, journal.ErrClosed
+}
+
+func (closedJournal) WaitCommitted(context.Context, logentry.LSN) error { return journal.ErrClosed }
+
+// Settle gives LEADER_UNAVAILABLE to the actions on a shard that takes no
+// entry, and the actions on the other shards take effect.
+func TestSettleOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, nil)
+		def := catalog.NewStream(0)
+		def.ID = createStream(t, n, "jobs", *def)
+		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		emitEvents(t, n, def.ID, *def, "", 1)
+		emitEvents(t, n, def.ID, *def, "tenant-a", 1)
+		w, err := n.Subscribe(t.Context(), "w", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddCredits(2); err != nil {
+			t.Fatal(err)
+		}
+		byTenant := map[string]Delivered{}
+		for range 2 {
+			d, err := w.Next(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			byTenant[d.Tenant] = d
+		}
+		w.Close()
+		sh := shardOf(n, "tenant-a")
+		live := sh.adj
+		views := sh.machine.Views()
+		sh.adj = adjudicator.Start(adjudicator.Config{
+			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clk, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
+			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadRange: readRange(views), Consumers: n.consumerSource(sh),
+		})
+		t.Cleanup(func() { sh.adj = live })
+		errs := n.Settle(t.Context(), []SettleAction{
+			{Receipt: byTenant["tenant-a"].Receipt, Kind: SettleAck},
+			{Receipt: byTenant[""].Receipt, Kind: SettleAck},
+		})
+		if !hasReasonOf(errs[0], reasons.LeaderUnavailable) || errs[1] != nil {
+			t.Fatalf("Settle with one shard that takes no entry = %v, want LEADER_UNAVAILABLE for its action alone", errs)
+		}
+		if errs := n.Settle(t.Context(), []SettleAction{{Receipt: byTenant[""].Receipt, Kind: SettleAck}}); !hasReasonOf(errs[0], reasons.ReceiptInvalid) {
+			t.Fatalf("a second ACK on the shard that took the first = %v, want RECEIPT_INVALID", errs[0])
 		}
 	})
 }

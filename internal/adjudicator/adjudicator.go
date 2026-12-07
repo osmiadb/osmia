@@ -157,13 +157,20 @@
 // MaxShardInflight hold back only a first delivery: a redelivery already
 // counts among the events in process, so the deliveries go on when every
 // place waits for a redelivery. A tenant with nothing to deliver now leaves
-// the ring until an entry changes its state. The members of the schedulers
-// of a shard are bounded by a budget (16 MiB, and 64 KiB with the small
-// thresholds of the test-only build); a Consumer whose members pass it
-// holds none, and walks its tenants in the order of their keys from a
-// cursor instead. The deadlines are bounded by MaxShardInflight. A new
-// leader loads the scheduler of a Consumer with a walk over its tenants, in
-// bounded steps, before its first delivery.
+// the ring until an entry changes its state. A decision reads a bounded
+// number of keys of the events: the scan of a tenant for its oldest event
+// that a delivery can take goes on from a cursor past the events whose
+// ordering keys are held, so a decision that runs out of keys leaves the
+// tenant in the ring, and the next decision goes on where it stopped. An
+// entry that releases an ordering key of the tenant, or adds an event below
+// the cursor, resets it. The members of the schedulers of a shard are
+// bounded by a budget (16 MiB, and 64 KiB with the small thresholds of the
+// test-only build); a Consumer whose members pass it holds none, and walks
+// its tenants in the order of their keys from a cursor instead, and has no
+// more to deliver when the walks since its last delivery went once round.
+// The deadlines are bounded by MaxShardInflight. A new leader loads the
+// scheduler of a Consumer with a walk over its tenants, in bounded steps,
+// before its first delivery.
 //
 // A ConsumerSettle takes a delivery that is still in process at the leader
 // time of the entry: its receipt has the token and the seek epoch of the

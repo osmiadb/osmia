@@ -26,13 +26,25 @@ import (
 // OBJECT_NOT_FOUND. The end of the stream leaves the deliveries in progress
 // until their ack_wait passes. When the server stops, it ends the stream
 // with LEADER_UNAVAILABLE after the requests that are not Consume streams
-// ended.
+// ended, also a stream that has not sent SubscribeInit yet.
 func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.DatabaseServiceConsumeServerStream) error {
+	stopped := s.conns.consume(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		select {
+		case <-stopped:
+			cancel(errStopsConsume)
+		case <-ctx.Done():
+		}
+	}()
 	msg, err := stream.Receive()
-	if errors.Is(err, io.EOF) {
+	switch {
+	case err != nil && isClosed(stopped):
+		return errStopsConsume
+	case errors.Is(err, io.EOF):
 		return dberr.New(reasons.InvalidRequest, "the client ended the stream before SubscribeInit; a stream of Consume begins with SubscribeInit")
-	}
-	if err != nil {
+	case err != nil:
 		return err
 	}
 	init := msg.GetInit()
@@ -49,22 +61,15 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 	w, err := n.Subscribe(ctx, init.GetConsumer(), logentry.LSN(minVer))
 	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
 		return err
 	}
 	defer w.Close()
-	stopped := s.conns.consume(ctx)
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 	go func() {
-		if err := receiveCredits(stream, w); err != nil {
+		if err := receiveCredits(stream, w, stopped); err != nil {
 			cancel(err)
-		}
-	}()
-	go func() {
-		select {
-		case <-stopped:
-			cancel(errStopsConsume)
-		case <-ctx.Done():
 		}
 	}()
 	for {
@@ -84,16 +89,30 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 // errStopsConsume ends a stream of Consume when the server stops.
 var errStopsConsume = dberr.New(reasons.LeaderUnavailable, "the server is stopping, so it ends the stream of Consume; connect again")
 
+// isClosed reports whether the channel c is closed.
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
 // receiveCredits reads the messages of the stream after SubscribeInit, and
 // adds the credits of each PullCredit to w. It returns the error that ends
-// the stream, or nil when the client ended its messages.
-func receiveCredits(stream osmiav1connect.DatabaseServiceConsumeServerStream, w *node.Worker) error {
+// the stream, or nil when the client ended its messages. A read that the
+// stop of the server ended, after stopped closed, ends the stream with
+// LEADER_UNAVAILABLE.
+func receiveCredits(stream osmiav1connect.DatabaseServiceConsumeServerStream, w *node.Worker, stopped <-chan struct{}) error {
 	for {
 		msg, err := stream.Receive()
-		if errors.Is(err, io.EOF) {
+		switch {
+		case err != nil && isClosed(stopped):
+			return errStopsConsume
+		case errors.Is(err, io.EOF):
 			return nil
-		}
-		if err != nil {
+		case err != nil:
 			return err
 		}
 		switch a := msg.GetAction().(type) {

@@ -2,6 +2,7 @@ package harness
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -405,7 +406,7 @@ func (f *frame) lookup(e *syntax.ColumnRef) (*rowScope, int, []string, error) {
 			return found, pos, fields, nil
 		}
 	}
-	return nil, 0, nil, notRunForm("the column reference %s", refText(e))
+	return nil, 0, nil, fmt.Errorf("%w %s", errNoColumn, refText(e))
 }
 
 // refText returns the text of the column reference e.

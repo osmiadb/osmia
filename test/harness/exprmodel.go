@@ -527,7 +527,7 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 func resolveColumn(t *catalog.Table, name string, e *syntax.ColumnRef) (int, []string, error) {
 	i, fields, ok, err := (&rowScope{t: t, name: name}).match(e)
 	if err == nil && !ok {
-		err = notRunForm("the column reference %s", refText(e))
+		err = fmt.Errorf("%w %s", errNoColumn, refText(e))
 	}
 	return i, fields, err
 }

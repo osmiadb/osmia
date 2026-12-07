@@ -17,8 +17,9 @@ var completionFlag = flag.Bool("completion", false, "run the completion run of t
 // transactions on a server happens, when each scene of the load of the
 // rules of the tables happens, when each scene of the storage engine
 // happens, when each scene of the Streams and of the scheduled events
-// happens, and when each scene of the Append-Only tables and of the
-// Columnar Store happens. At the end, it measures the cost that the range
+// happens, when each scene of the Append-Only tables and of the Columnar
+// Store happens, and when each scene of the online changes of the
+// definitions of tables happens. At the end, it measures the cost that the range
 // deletions of PURGE TENANT add to the reads, and logs it. The cost has no
 // limit, so the test does not judge it.
 func TestCompletionRun(t *testing.T) {
@@ -52,6 +53,9 @@ func TestCompletionRun(t *testing.T) {
 	}
 	if missing := rep.Scenes.Missing(harness.AppendSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the Append-Only tables and of the Columnar Store did not happen", missing)
+	}
+	if missing := rep.Scenes.Missing(harness.AlterSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of the online changes of the definitions of tables did not happen", missing)
 	}
 	cost, err := harness.MeasurePurgeCost(t.Context())
 	if err != nil {

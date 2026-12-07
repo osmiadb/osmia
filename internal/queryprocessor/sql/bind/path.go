@@ -194,22 +194,38 @@ func missingTarget(p *Path) error {
 }
 
 // refTarget returns the definition of the target of the REF type r, and the
-// names of its namespace and of the table.
+// names of its namespace and of the table. In an expression that a table
+// keeps, a link to the table itself names the definition of the rule: the
+// table that CREATE TABLE makes has no ID yet and is in no catalog, and
+// its links to itself name the ID 0, as the definition does.
 func (b *binder) refTarget(r types.Type) (*catalog.Table, string, string, error) {
 	target := r.Target()
-	d, found, err := b.catalog.Uses.Descriptor(catalog.ObjectID(target.ID))
+	def, err := b.refDefinition(catalog.ObjectID(target.ID))
 	if err != nil {
 		return nil, "", "", err
-	}
-	def, ok := d.(*catalog.Table)
-	if !found || !ok {
-		return nil, "", "", fmt.Errorf("the table %d, which a REF names, has no definition", target.ID)
 	}
 	schema, object := catalog.PublicName, target.Name
 	if i := strings.LastIndexByte(target.Name, '.'); i >= 0 {
 		schema, object = target.Name[:i], target.Name[i+1:]
 	}
 	return def, schema, object, nil
+}
+
+// refDefinition returns the definition of the table id, the target of a
+// REF.
+func (b *binder) refDefinition(id catalog.ObjectID) (*catalog.Table, error) {
+	if b.rule != nil && b.rule.table.ID == id {
+		return b.rule.table, nil
+	}
+	d, found, err := b.catalog.Uses.Descriptor(id)
+	if err != nil {
+		return nil, err
+	}
+	def, ok := d.(*catalog.Table)
+	if !found || !ok {
+		return nil, fmt.Errorf("the table %d, which a REF names, has no definition", id)
+	}
+	return def, nil
 }
 
 // pathTable returns the table def, the target of a path, with the tenant ID

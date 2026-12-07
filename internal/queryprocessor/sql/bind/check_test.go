@@ -1,6 +1,8 @@
 package bind
 
 import (
+	"fmt"
+
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -29,5 +31,41 @@ func TestAStoredCheckThatDoesNotBindIsADefect(t *testing.T) {
 		if _, err := bindIn(t, "SELECT * FROM t", c, c); err != nil {
 			t.Errorf("bind of a SELECT with the condition %q: %v", cond, err)
 		}
+	}
+}
+
+// A CHECK constraint and a generated column of a table with a link to its
+// own table read the key that the link holds, which reads no other row, in
+// CREATE TABLE as in ALTER TABLE. A step to another column of the target
+// reads another row, and fails with INVALID_REQUEST in both.
+func TestAnExpressionOfATableReadsTheKeyOfALinkToItsOwnTable(t *testing.T) {
+	const table = "CREATE TABLE nodes (id INT64, name STRING, parent Nullable(REF(nodes)), %s, PRIMARY KEY (id)%s)"
+	for _, c := range []struct {
+		column, constraint string
+		alter              string
+		want               reasons.Error
+	}{
+		{"up INT64 AS (parent.id) STORED", "", "ADD COLUMN up INT64 AS (parent.id) STORED", reasons.Error{}},
+		{"up INT64 AS (parent.id + 1) STORED", "", "ADD COLUMN up INT64 AS (parent.id + 1) STORED", reasons.Error{}},
+		{"x INT64", ", CHECK (parent.id <> id)", "ADD CHECK (parent.id <> id)", reasons.Error{}},
+		{"up STRING AS (parent.name) STORED", "", "ADD COLUMN up STRING AS (parent.name) STORED", reasons.InvalidRequest},
+		{"x INT64", ", CHECK (parent.name <> name)", "ADD CHECK (parent.name <> name)", reasons.InvalidRequest},
+		{"x INT64", ", CHECK (parent.parent.id <> id)", "ADD CHECK (parent.parent.id <> id)", reasons.InvalidRequest},
+	} {
+		create := fmt.Sprintf(table, c.column, c.constraint)
+		_, err := bindIn(t, create, tables{}, tables{})
+		if got := reasonOf(err); got != c.want || (err != nil && c.want == (reasons.Error{})) {
+			t.Errorf("%s: %v, want the reason %v", create, err, c.want)
+		}
+		s := newSchema(t, "CREATE TABLE nodes (id INT64, name STRING, parent Nullable(REF(nodes)), PRIMARY KEY (id))")
+		alter := "ALTER TABLE nodes " + c.alter
+		_, err = s.alterIn(alter, tables{})
+		if got := reasonOf(err); got != c.want || (err != nil && c.want == (reasons.Error{})) {
+			t.Errorf("%s: %v, want the reason %v", alter, err, c.want)
+		}
+	}
+	s := newSchema(t, "CREATE TABLE nodes (id INT64, parent Nullable(REF(nodes)), up INT64 AS (parent.id) STORED, PRIMARY KEY (id), CHECK (parent.id <> id))")
+	if _, err := bindIn(t, "INSERT INTO nodes (id, parent) VALUES (2, 1)", s.tabs, s.tabs); err != nil {
+		t.Errorf("an INSERT into the table that CREATE TABLE made: %v", err)
 	}
 }

@@ -71,8 +71,8 @@ func TestTheSchedulerOverItsBudgetWalksTheTenantsInTurn(t *testing.T) {
 // max_inflight_per_tenant, so a NAK at the limit never comes again: the test
 // of the redeliveries finds it.
 func TestTheDefectCapBlocksRedeliveryHoldsBackARedelivery(t *testing.T) {
-	testport.SetDefect(defectCapBlocksRedelivery, true)
-	t.Cleanup(func() { testport.SetDefect(defectCapBlocksRedelivery, false) })
+	testport.SetDefect("cap_blocks_redelivery", true)
+	t.Cleanup(func() { testport.SetDefect("cap_blocks_redelivery", false) })
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant = 1
 	e := newConsumerEnv(newTestSet().add(c, "#"))
@@ -89,8 +89,8 @@ func TestTheDefectCapBlocksRedeliveryHoldsBackARedelivery(t *testing.T) {
 // The defect ack_after_expiry makes a settlement of a delivery whose
 // ack_wait passed take effect: the test of the stale receipts finds it.
 func TestTheDefectAckAfterExpiryTakesAStaleReceipt(t *testing.T) {
-	testport.SetDefect(defectAckAfterExpiry, true)
-	t.Cleanup(func() { testport.SetDefect(defectAckAfterExpiry, false) })
+	testport.SetDefect("ack_after_expiry", true)
+	t.Cleanup(func() { testport.SetDefect("ack_after_expiry", false) })
 	c := testConsumer(10, 1)
 	e := newConsumerEnv(newTestSet().add(c, "#"))
 	e.mustCommit(t, e.event(1, "a", "e", ""))

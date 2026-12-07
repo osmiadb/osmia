@@ -2,6 +2,8 @@ package queryprocessor
 
 import (
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,6 +123,59 @@ func TestADropOfTheStreamMakesTheReceiptOfACancelInvalid(t *testing.T) {
 	}
 }
 
+// A CANCEL by name reads the key of the name, and the key of the event that
+// has it: a commit after the snapshot that adds, cancels, or makes visible
+// a scheduled event with the name conflicts with the transaction, whether
+// the CANCEL found an event or not. A commit on another name does not
+// conflict. Each transaction also writes a row, so that one whose CANCEL
+// found no event still writes.
+func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
+	e := newEnv(t, true)
+	c := &fixedClock{t0}
+	l := e.start(t, c)
+	batch(t, l, step("CREATE STREAM s"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
+	id := 0
+	named := func(name string) Step {
+		return step("EMIT INTO s TYPE 'e' VISIBLE AFTER INTERVAL '1 minute' NAMED ?", types.StringValue(name))
+	}
+	cancel := func(name string) Step { return step("CANCEL FROM s NAMED ?", types.StringValue(name)) }
+	check := func(name string, read Step, count uint64, between func(), conflict bool) {
+		t.Run(name, func(t *testing.T) {
+			tx := begin(t, l)
+			id++
+			res := runInTenant(t, l, tx, tenant.ID{}, read, step("INSERT INTO w (id) VALUES (?)", types.Int64Value(int64(id))))
+			if res[0].Count != count {
+				t.Fatalf("%s has the count %d, want %d", read.SQL, res[0].Count, count)
+			}
+			between()
+			err := l.commit(t.Context(), tx, l.adj.Commit)
+			if _, ok := errors.AsType[conflictError](err); ok != conflict || !ok && err != nil {
+				t.Errorf("the commit = %v, want a conflict %t", err, conflict)
+			}
+		})
+	}
+	check("an EMIT of the name", cancel("free"), 0, func() { batch(t, l, named("free")) }, true)
+	batch(t, l, named("mine"), named("yours"))
+	check("a CANCEL of another name", cancel("mine"), 1, func() { batch(t, l, cancel("yours")) }, false)
+	receipt := receiptIn(t, l, "EMIT INTO s TYPE 'e' VISIBLE AFTER INTERVAL '1 minute' NAMED 'held' RETURNING receipt")
+	check("a CANCEL of the event with the name", cancel("held"), 1, func() { batch(t, l, step("CANCEL ?", receipt)) }, true)
+	batch(t, l, named("due"))
+	check("the commit makes the event with the name visible", cancel("due"), 1, func() { c.now = c.now.Add(2 * time.Minute) }, true)
+}
+
+// A CANCEL by name takes the names that an EMIT takes: an empty name, a
+// name over the limit, and a name with a control character fail with
+// INVALID_VALUE, as no event can have them.
+func TestACancelByNameChecksTheName(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	batch(t, l, step("CREATE STREAM s"))
+	for _, name := range []string{"", strings.Repeat("n", 256), "a\nb"} {
+		_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("CANCEL FROM s NAMED ?", types.StringValue(name))}, nil, nil)
+		wantReason(t, "a CANCEL by the name "+strconv.Quote(name), err, reasons.InvalidValue)
+	}
+}
+
 // EXPLAIN of an EMIT with a visibility and a name, and of a CANCEL, shows no
 // read: the read of the key of a name is no read of a table or of a Stream.
 // The reads of the FROM of an EMIT show.
@@ -134,6 +189,7 @@ func TestExplainOfAScheduledEmitAndOfACancel(t *testing.T) {
 	}{
 		{"EXPLAIN EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE RETURNING receipt", 0},
 		{"EXPLAIN CANCEL 'not a receipt'", 0},
+		{"EXPLAIN CANCEL FROM s NAMED 'n'", 0},
 		{"EXPLAIN EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AT NOW() NAMED CAST(id AS STRING) FROM w", 1},
 	} {
 		if res := batch(t, l, step(c.sql)); len(res[0].Rows) != c.rows {

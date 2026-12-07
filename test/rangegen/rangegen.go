@@ -155,6 +155,24 @@ type Index struct {
 	Columns []int
 }
 
+// sameEntry reports whether the rows old and next have the same values in
+// the columns of the unique constraint name of t, so that the entry of the
+// row does not change.
+func (t Table) sameEntry(name string, old, next []Value) bool {
+	for _, u := range t.Uniques {
+		if u.Name != name {
+			continue
+		}
+		for _, c := range u.Columns {
+			if !valuesEqual(old[c], next[c]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // Column returns the name of column i of a row of t.
 func (t Table) Column(i int) string {
 	switch i - len(t.Key) {
@@ -207,7 +225,7 @@ func (t Table) IndexedColumns() map[int]bool {
 // KeyColumns returns the names of the columns of the key of t that EXPLAIN
 // names with keyType and name. ok is false when t has no such key.
 func (t Table) KeyColumns(keyType, name string) (cols []string, ok bool) {
-	if keyType == "PRIMARY KEY" {
+	if keyType == "PRIMARY_KEY" {
 		if name != "" {
 			return nil, false
 		}
@@ -800,10 +818,17 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 			r := reads[0]
 			inOld := old != nil && narrowedPKOrUnique(where, t, r.RangeColumns, old, first)
 			inNext := narrowedPKOrUnique(where, t, r.RangeColumns, next, first)
-			if inOld || inNext {
-				return true, false, []ConflictKey{{KeyType: r.KeyType, KeyName: r.KeyName}}
+			if !inOld && !inNext {
+				return false, false, nil
 			}
-			return false, false, nil
+			// The count of the subquery returns no column of a row. An
+			// update that keeps the entry of the row writes into no range
+			// of the read of its unique constraint, and whether the read
+			// conflicts with it is not a promise.
+			if item == 1 && r.KeyType == "UNIQUE" && old != nil && t.sameEntry(r.KeyName, old, next) {
+				return false, true, nil
+			}
+			return true, false, []ConflictKey{{KeyType: r.KeyType, KeyName: r.KeyName}}
 		}
 		if len(reads) == 1 && reads[0].KeyType == "INDEX" && len(reads[0].RangeColumns) == 0 {
 			// Priority 3b: ORDER BY-only bitmap scan over 0x00 of reads[0].KeyName.
@@ -833,13 +858,17 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 		if len(keys) > 0 {
 			hit = true
 		}
-		// On UPDATE of an existing row that matched the bitmap WHERE,
-		// ScanBitmap fetches its table_row (attributed to reads[0]) and 0x01
-		// reverse entries for any ORDER BY-only index whose column changed.
+		// An UPDATE of an existing row that matched the bitmap WHERE changes
+		// a row that the statement of item 0 returns or writes whole, so it
+		// conflicts. The read of the row is attributed to reads[0], and the
+		// read of the 0x01 reverse entry of any ORDER BY-only index whose
+		// column changed to that index. The count of the subquery returns no
+		// column of a row, so whether it conflicts with an update that writes
+		// into none of its ranges is not a promise.
 		if old != nil && bm != nil && bm.eval(old, first) == isTrue {
-			if s.HasLimit && item == 0 && !hit {
-				// LIMIT may stop before fetching old's table_row if no 0x00
-				// span was touched.
+			if !hit && (item == 1 || s.HasLimit) {
+				// LIMIT may stop before it reads the row of old when no
+				// 0x00 span was touched.
 				uncertain = true
 			} else {
 				hit = true

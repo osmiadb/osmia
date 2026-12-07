@@ -171,7 +171,7 @@ func matchedOn(t *testing.T, cl *client, on string) []*osmiav1.Row {
 
 // A batch that reads by a unique constraint or an index conflicts only when
 // a later commit wrote into its ranges: a row that comes into the range of the entries that it
-// read, or leaves it, or a change of a row that it read through an entry. A
+// read, or leaves it, or a change of a value that it read of a row through an entry. A
 // change of a row out of the ranges is no conflict, also when it changes
 // the entries of another index, while a read of the whole table conflicts
 // with it. A read by an index that LIMIT stops reads each of its ranges
@@ -205,7 +205,7 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 				{name: "a change of a row out of the range", a: sqlBatch(byS), b: sqlBatch("UPDATE d SET v = 1 WHERE id = 2"), check: wantSelect(1)},
 				{name: "a read of the whole table, and a change of a row", a: sqlBatch("SELECT id FROM d WHERE v + 0 = 5"), b: sqlBatch("UPDATE d SET v = 2 WHERE id = 2"), conflict: true, check: wantSelect()},
 				{name: "a change of the entries of another index", a: sqlBatch(byS), b: sqlBatch("UPDATE d SET tags = ARRAY['x', 'y'] WHERE id = 2"), check: wantSelect(1)},
-				{name: "a change of a row that the read read", a: sqlBatch(byS), b: sqlBatch("UPDATE d SET v = 3 WHERE id = 1"), conflict: true, check: wantSelect(1)},
+				{name: "a change of a value that the read read of a row", a: sqlBatch("SELECT id FROM d WHERE s = 'a' AND v = 0"), b: sqlBatch("UPDATE d SET v = 3 WHERE id = 1"), conflict: true, check: wantSelect()},
 				{name: "a row that comes into the range", a: sqlBatch(byS), b: sqlBatch("UPDATE d SET s = 'a' WHERE id = 2"), conflict: true, check: wantSelect(1, 2)},
 				{name: "a row that leaves the range", a: sqlBatch(byS), b: sqlBatch("UPDATE d SET s = 'c' WHERE id = 2"), conflict: true, check: wantSelect(1)},
 				// d has the rows 1 ('a'), 2 ('c'), 3 (NULL), and 4 ('b').

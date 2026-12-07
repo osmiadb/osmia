@@ -190,6 +190,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a read with an I/O error in a child process", []string{SceneStopOnReadError}, processRun(corrupt(2))},
 				faultVariant{"a read with an I/O error of a server", []string{SceneStopOnReadError}, serverFaultRun(planServerRead)},
 				faultVariant{"a changed bit of a committed file of the storage engine of a server", []string{SceneEngineByteChanged}, serverFaultRun(planServerEngineFlip)},
+				faultVariant{"a changed bit of a value of a row that each life reads, in a committed file of the storage engine of a server", []string{SceneEngineByteChanged}, serverFaultRun(planServerEngineValueFlip)},
 				faultVariant{"a read with an I/O error of a data file of the storage engine of a server", []string{SceneStopOnReadError}, serverFaultRun(planServerEngineRead)},
 				faultVariant{"a changed bit of a part of the Columnar Store of a server", []string{SceneColumnarByteChanged}, serverFaultRun(planServerColumnarFlip)},
 			)

@@ -100,7 +100,7 @@ EMIT INTO <stream>
   TYPE <式>
   [ORDERING KEY <式>]
   [HEADERS <式>]
-  PAYLOAD <式>
+  [PAYLOAD <式>]
   [{ VISIBLE AT <式> | VISIBLE AFTER <式> } [NAMED <式> [ON CONFLICT {IGNORE | REJECT}]]]
   [FROM ... [WHERE ...] [ORDER BY ...]]
   [RETURNING <列>, ...];
@@ -111,7 +111,7 @@ EMIT INTO <stream>
 | `TYPE` | 必須 | 出来事の種類 |
 | `ORDERING KEY` | 任意 | 順序キー |
 | `HEADERS` | 任意 | ヘッダ（[ヘッダ](#ヘッダ)）。`Map(STRING, STRING)` の式 |
-| `PAYLOAD` | 必須 | イベントの本体。`BYTES` の式。`STRING` や `JSON` を渡す場合は `CAST(... AS BYTES)` で明示的に変換する |
+| `PAYLOAD` | 任意 | イベントの本体。`BYTES` の式。`STRING` や `JSON` を渡す場合は `CAST(... AS BYTES)` で明示的に変換する。省略すると空の `BYTES`（`X''`）とする |
 | `VISIBLE AT` | 任意 | イベントが見えるようになる時刻（`TIMESTAMP` の式） |
 | `VISIBLE AFTER` | 任意 | コミット時刻からイベントが見えるようになるまでの期間（`INTERVAL` の式） |
 | `NAMED` | 任意 | イベントの名前。`VISIBLE AT` または `VISIBLE AFTER` と一緒にだけ書ける |
@@ -120,7 +120,7 @@ EMIT INTO <stream>
 | `RETURNING` | 任意 | 出したイベントの列を返す（下記） |
 
 * 句の値はすべて式であり、パラメータも関数も使える。
-* 必須句（`TYPE`、`PAYLOAD`）および `HEADERS` の値、`VISIBLE AT`、`VISIBLE AFTER`、`NAMED` に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。任意句の `ORDERING KEY` に `NULL` が渡った場合は、指定なしとして扱う。
+* 必須句の `TYPE` および `PAYLOAD`、`HEADERS` の値、`VISIBLE AT`、`VISIBLE AFTER`、`NAMED` に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。任意句の `ORDERING KEY` に `NULL` が渡った場合は、指定なしとして扱う。
 * `EMIT` は、出したイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。
 * `RETURNING` には、[Stream を読む](#stream-を読む)の表にある列と `receipt`（`Nullable(STRING)`）を書ける。出したイベントごとに 1 行を返す。`ON CONFLICT IGNORE` で出さなかったイベントの行は返さない。`receipt` は、`VISIBLE AT` または `VISIBLE AFTER` を指定したときに発行した文字列を返し、どちらも指定しないときは `NULL` を返す。
 * `seq`、`emitted_at`、`visible_at` は、コミットのときに決まる。一括トランザクションでは、`RETURNING` はコミットのときの値を返す。対話型トランザクションでは、この 3 つの列を `RETURNING` に書けない。値はコミットの応答で返す（[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`event_id` と `receipt` は、対話型トランザクションの途中でも `RETURNING` に書ける。
@@ -169,19 +169,25 @@ EMIT INTO payment_timers
 
 ```sql
 CANCEL <receipt>;
+CANCEL FROM <stream> NAMED <式>;
 ```
 
 ```sql
 CANCEL ?;
+CANCEL FROM payment_timers NAMED 'order:123:expire';
 ```
 
-* `CANCEL` は、`receipt` を指定して、まだ見えていないイベントを取り消す。構造化フィールド（`Settlement`）およびトランザクションの外の `Settle` RPC でも同じ操作を行える（[API](api.ja.md#設計方針)）。
-* `<receipt>` は `STRING` の式で書く。`<receipt>` に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
+* `CANCEL` は、まだ見えていないイベントを取り消す。対象は、`receipt` で指定するか、Stream と `NAMED` の名前で指定する。`receipt` による取り消しは、構造化フィールド（`Settlement`）およびトランザクションの外の `Settle` RPC でも行える（[API](api.ja.md#設計方針)）。
+* `<receipt>` と `NAMED` の値は `STRING` の式で書く。`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
 * トランザクションの中の `CANCEL` は、コミットしたときにだけ効く。トランザクションがアボートした場合、イベントは取り消されない。
-* コミットのときに、その `receipt` がまだ見えていないイベントの有効な `receipt` であることを確かめる（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。無効な場合（コミットまでに見えるようになった場合や、Consumer の配信の `receipt` を渡した場合を含む）は、トランザクション全体をアボートする（`RECEIPT_INVALID`）。
+* 取り消すイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。`receipt` を指定した場合は 1 である。名前を指定した場合は 0 または 1 である。
+* 名前を指定した場合の対象は、その Stream の、その名前の、まだ見えていないイベントのうち、トランザクションのテナント ID のイベントである。テナント ID を指定していないトランザクションでは、テナントなしのイベントである。同じトランザクションで先に `EMIT` したイベントを含め、同じトランザクションで先に `CANCEL` したイベントを含めない。
+* 名前を指定した場合に、その名前のまだ見えていないイベントがなければ、エラーとせず、何も取り消さない。件数は 0 になる。予約したイベントが見えるようになることと、その取り消しが前後することは、普通に起こるためである。1 件を取り消したことを求める場合は、[`assert`](sql.ja.md#assert) を使う。
+* 名前を指定した場合は、文を実行した時点で対象を決める。その後コミットまでに、その名前のイベントが変わった場合（見えるようになった場合を含む）は、トランザクションが競合する（[競合の条件](transactions.ja.md#競合の条件)）。
+* `receipt` を指定した場合は、コミットのときに、その `receipt` がまだ見えていないイベントの有効な `receipt` であることを確かめる（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。無効な場合（コミットまでに見えるようになった場合や、Consumer の配信の `receipt` を渡した場合を含む）は、トランザクション全体をアボートする（`RECEIPT_INVALID`）。
 * 1 つのトランザクションに同じ `receipt` を 2 回書いた場合は、エラー（`INVALID_REQUEST`）とする（[`ACK` / `NAK` / `TERM`](consumers.ja.md#ack--nak--term)）。
 * 要る権限とテナントの規則は、[権限](security.ja.md#権限)および[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
-* 発行時に返った `receipt` を業務テーブルに保存していない場合でも、[`scheduled_events()`](#stream-を読む) の `receipt` 列から対象の `receipt` を取得して `CANCEL` できる。`NAMED` で名前を付けた予約イベントを名前から取り消す場合も、対話型トランザクション内で `scheduled_events()` から `receipt` を取得して `CANCEL` する。
+* 発行時に返った `receipt` を業務テーブルに保存していない場合でも、[`scheduled_events()`](#stream-を読む) の `receipt` 列から対象の `receipt` を取得して `CANCEL` できる。`NAMED` で名前を付けたイベントは、名前を指定して取り消せる。
 
 ## Stream を読む
 

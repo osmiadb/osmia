@@ -200,7 +200,7 @@ COMMIT;
 ### 削除
 
 ```sql
-DELETE FROM dead_letters(<consumer>) [WHERE <条件>] [RETURNING <列>, ...];
+DELETE FROM dead_letters(<consumer>) [WHERE <条件>] [LIMIT <n>] [RETURNING <列>, ...];
 ```
 
 ```sql
@@ -211,11 +211,12 @@ DELETE FROM dead_letters(email_worker)
 
 * DLQ のイベントを、その Consumer の DLQ から消す。Stream に残っているイベントと、他の Consumer には、影響しない。
 * `WHERE` と `RETURNING` には、`dead_letters()` の列を書ける。`WHERE` を省略すると、そのトランザクションから見える DLQ のイベントを、すべて消す。
+* `LIMIT` を指定すると、`dead_lettered_at` の古い順に、その件数までを消す（[再投入](#再投入)の `LIMIT` と同じ）。
 * 対象になるイベントの範囲と、要る権限は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
 * コミットしたときに消える。他の DML や `EMIT` と、同じトランザクションで確定できる。
 * 消したイベントは、`REDRIVE` で戻せない。その Consumer には、配信しない。ただし、`'LIMITS'` の Stream にイベントが残っている場合は、`SEEK` で巻き戻すと、再び配信の対象になる。DLQ の上限によって削除されたイベントも、同じである。
 * 消した件数を返す（[文の結果](sql.ja.md#文の結果)）。
-* 消す量は、トランザクションの書き込みの上限に数える。上限を超える場合は、`WHERE event_id IN (SELECT event_id FROM dead_letters(<consumer>) ... LIMIT <n>)` のように、対象を絞った文を繰り返す。
+* 消す量は、トランザクションの書き込みの上限に数える。上限を超える場合は、`LIMIT` 付きで、消した件数が 0 になるまで繰り返す。
 * `DELETE` を書けるのは、`dead_letters()` だけである。`FROM <stream>` と `scheduled_events()` には、書けない。まだ見えていないイベントを取り消すには、[`CANCEL`](streams.ja.md#cancel) を使う。
 * **CLI：** `osmia dlq delete <consumer> [--where <条件>] [--dry-run]` で、対象の件数と内訳を確かめ、分割しながら消せる。
 

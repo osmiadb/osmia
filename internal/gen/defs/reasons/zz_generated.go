@@ -304,7 +304,7 @@ var fieldTable = [...]fieldEntry{
 	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "definition", "catalog", "writes", "read_record", "transactions_in_progress"}},
 	{name: "jobId"},
 	{name: "sqlOffset"},
-	{name: "keyType", values: []string{"PRIMARY KEY", "UNIQUE", "INDEX", "REF", "TIME INDEX"}},
+	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "REF", "TIME_INDEX"}},
 	{name: "keyName"},
 	{name: "rangeColumns"},
 	{name: "path"},

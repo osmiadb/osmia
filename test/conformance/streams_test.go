@@ -505,8 +505,9 @@ func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 // 64 headers have at most 16 KiB. HEADERS takes a Map(STRING, STRING),
 // which a parameter gives as well as a literal, and is not NULL; an empty
 // Map gives no header. An ordering key has 1 to 255 bytes and no control
-// character, and NULL stands for none. PAYLOAD is not NULL, and the payload
-// and the headers have at most 1 MiB. A transaction with a tenant ID emits
+// character, and NULL stands for none. PAYLOAD is not NULL, an EMIT without
+// PAYLOAD gives an empty payload, and the payload and the headers have at
+// most 1 MiB. A transaction with a tenant ID emits
 // the events of its tenant, and one without a tenant ID the events with no
 // tenant.
 func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
@@ -562,6 +563,7 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 				sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"),
 				sqlStep("EMIT INTO ev TYPE 'e' ORDERING KEY NULL HEADERS MAP[] PAYLOAD X'02'"),
 				sqlStep("EMIT INTO ev TYPE 'e' HEADERS ? PAYLOAD X'04'", headers("b", "2", "a", "1")),
+				sqlStep("EMIT INTO ev TYPE 'e' HEADERS MAP['h' => 'v']"),
 			)
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'a.b-c_d.e9' ORDERING KEY 'k:1' HEADERS MAP['trace-id_2' => ''] PAYLOAD X'03'"))
 			cl.checkQueryIn(t, "", "SELECT "+eventColumns+" FROM ev ORDER BY tenant NULLS FIRST, seq", eventColumnsOf, []*osmiav1.Row{
@@ -569,6 +571,7 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 				event(1, "e", "acme", "", headers(), 1),
 				event(2, "e", "acme", "", headers(), 2),
 				event(3, "e", "acme", "", headers("a", "1", "b", "2"), 4),
+				event(4, "e", "acme", "", headers("h", "v")),
 			}, true)
 		},
 	})

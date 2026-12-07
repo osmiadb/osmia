@@ -17,6 +17,8 @@ import (
 // values of its columns and then the primary key of their row, so a scan by
 // one reads the entries in its ranges, and then each row by the primary key of
 // its entry. Its reads are the ranges of the entries, and the key of each row.
+// A scan that reads only columns that the entries hold reads no row: its reads
+// are the ranges of the entries alone (cover.go).
 // Single-column secondary indexes and REF column keys are scanned through
 // ScanBitmap and ScanBitmapPage.
 
@@ -219,17 +221,28 @@ func (e *entryKeys) cursorValues(values []types.Value, entryVals []keyspace.Entr
 }
 
 // scanEntries reads the rows of t in the ranges of r, a range of the
-// entries of a unique constraint, as Scan does. It passes each entry through
-// acct, as a turn of the loop over the entries. The reads of the entries and
-// of the rows have the source src.
-func scanEntries(tx Txn, acct *account.Statement, t Table, r Range, src txn.Source, fn func(row Row, size int) (bool, error)) error {
+// entries of a unique constraint, as Scan does, with the columns cols. It
+// passes each entry through acct, as a turn of the loop over the entries. The
+// reads of the entries and of the rows have the source src.
+func scanEntries(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src txn.Source, fn func(row Row, size int) (bool, error)) error {
 	e, err := t.entryKeysOf(r.Key)
+	if err != nil {
+		return err
+	}
+	cover, err := e.cover(cols)
 	if err != nil {
 		return err
 	}
 	return scanKeys(tx, acct, t, r, src, func(key, _ []byte) (bool, error) {
 		if err := acct.Pass(len(key)); err != nil {
 			return false, err
+		}
+		if cover != nil {
+			row, err := cover.row(e, key)
+			if err != nil {
+				return false, err
+			}
+			return fn(row, len(key))
 		}
 		rowKey, err := e.rowKey(key)
 		if err != nil {

@@ -264,14 +264,14 @@ func (b *binder) bindPurgeTenant(s *syntax.PurgeTenant) (Statement, error) {
 
 // tenantID checks the expression e, which names a tenant ID in the clause
 // clause of a statement. It reads no column, and has the type STRING, UUID,
-// or INT64, as a tenant column does. A NULL fails when the statement runs.
+// INT64, or UINT64, as a tenant column does. A NULL fails when the statement runs.
 func (b *binder) tenantID(e syntax.Expr, clause string) (*Expr, error) {
 	x, err := b.compile(e, &scope{})
 	if err != nil {
 		return nil, err
 	}
 	if !isNull(x.typ) && !tenant.ColumnKind(x.typ.Kind()) {
-		return nil, mismatch(e.Pos(), fmt.Sprintf("%s takes a tenant ID of the type STRING, UUID, or INT64, and the expression has the type %s", clause, x.typ))
+		return nil, mismatch(e.Pos(), fmt.Sprintf("%s takes a tenant ID of the type STRING, UUID, INT64, or UINT64, and the expression has the type %s", clause, x.typ))
 	}
 	return x, nil
 }

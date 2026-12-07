@@ -58,6 +58,11 @@ import (
 // request has no event of the EMIT, so the Adjudicator has nothing to
 // disagree with.
 //
+// A CANCEL by name finds its event as the check of a name does, and then
+// cancels it by its receipt: the transaction reads the token of the receipt
+// of an event at the snapshot from the key of the event by its ID. When no
+// event has the name, the CANCEL cancels nothing.
+//
 // The receipt of a scheduled event is known at the EMIT: it holds the
 // Stream, the ID and the tenant of the event, and the token of its
 // schedule, which the statement gives. The Adjudicator gives the event the
@@ -103,13 +108,20 @@ type streamOp struct {
 // transaction, which count each event and each CANCEL.
 type streamNames struct {
 	// named maps the key of the name of each event that an EMIT of the
-	// transaction gave a name to the key of the event by its ID.
-	named map[string]string
+	// transaction gave a name to the event.
+	named map[string]namedEvent
 	// canceled holds the key by ID of each event that a CANCEL of the
 	// transaction names, and receipts the key by ID and the token of each
 	// receipt of a CANCEL.
 	canceled map[string]struct{}
 	receipts map[string]struct{}
+}
+
+// namedEvent is an event with a name that an EMIT of a transaction emits:
+// the key of the event by its ID, and its receipt.
+type namedEvent struct {
+	idKey   string
+	receipt keyspace.Receipt
 }
 
 // Emitted is what Emit did with an event.
@@ -160,10 +172,10 @@ func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch 
 		}
 	}
 	var receipt string
+	rc := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: uint64(id), EventID: e.EventID, Token: sch.Token, Tenant: tn}
 	if sch.Kind != commitrequest.ScheduleNone {
 		var err error
-		receipt, err = keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: uint64(id), EventID: e.EventID, Token: sch.Token, Tenant: tn})
-		if err != nil {
+		if receipt, err = keyspace.EncodeReceipt(rc); err != nil {
 			return Emitted{}, err
 		}
 	}
@@ -173,9 +185,9 @@ func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch 
 	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, event: e, schedule: sch})
 	if e.HasName && t.mayBeScheduled(sch) {
 		if t.names.named == nil {
-			t.names.named = map[string]string{}
+			t.names.named = map[string]namedEvent{}
 		}
-		t.names.named[string(nameKey)] = string(idKey)
+		t.names.named[string(nameKey)] = namedEvent{idKey: string(idKey), receipt: rc}
 	}
 	t.emits++
 	t.streamBytes += int64(size)
@@ -202,25 +214,37 @@ func (t *Tx) mayBeScheduled(sch commitrequest.Schedule) bool {
 // CANCEL of t names the event. It reads the key on the snapshot when no
 // event of t holds the name.
 func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte) (bool, error) {
-	if idKey, ok := t.names.named[string(key)]; ok {
-		if _, gone := t.names.canceled[idKey]; !gone {
-			return true, nil
+	_, _, taken, err := t.namedEvent(id, tn, key)
+	return taken, err
+}
+
+// namedEvent returns the scheduled event of the tenant tn of the Stream id
+// with the name whose key is key, as nameTaken finds it. own is true when t
+// emitted the event; otherwise the receipt of ev has no token. found is
+// false when no such event is scheduled, as t sees it.
+func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte) (ev namedEvent, own, found bool, err error) {
+	if ev, ok := t.names.named[string(key)]; ok {
+		if _, gone := t.names.canceled[ev.idKey]; !gone {
+			return ev, true, true, nil
 		}
 	}
 	value, found, err := t.Get(nil, key)
 	if err != nil || !found {
-		return false, err
+		return namedEvent{}, false, false, err
 	}
 	eventID, err := keyspace.DecodeStreamEventIDValue(value)
 	if err != nil {
-		return false, err
+		return namedEvent{}, false, false, err
 	}
 	idKey, err := keyspace.StreamSchedByIDKey(uint64(id), tn, eventID)
 	if err != nil {
-		return false, err
+		return namedEvent{}, false, false, err
 	}
-	_, gone := t.names.canceled[string(idKey)]
-	return !gone, nil
+	if _, gone := t.names.canceled[string(idKey)]; gone {
+		return namedEvent{}, false, false, nil
+	}
+	ev = namedEvent{idKey: string(idKey), receipt: keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: uint64(id), EventID: eventID, Tenant: tn}}
+	return ev, false, true, nil
 }
 
 // Emits returns the number of the events that t emitted.
@@ -254,6 +278,41 @@ func (t *Tx) Cancel(r keyspace.Receipt) error {
 	t.streamOps = append(t.streamOps, streamOp{kind: opCancel, cancel: op})
 	t.streamBytes += int64(size)
 	return nil
+}
+
+// CancelNamed deletes at the commit of t the scheduled event of the tenant
+// tn of the Stream id with the name name, as Cancel does with its receipt,
+// and reports whether such an event is scheduled, as t sees it: an event
+// that an EMIT of t gave the name, or else the event with the name at the
+// snapshot. It finds no event that a CANCEL of t names. For an event at the
+// snapshot, it reads the key of the name and the key of the event by its
+// ID, which holds the token of the receipt, so a commit after the snapshot
+// that adds, cancels, extends, or makes visible an event with the name is a
+// conflict of t.
+func (t *Tx) CancelNamed(id catalog.ObjectID, tn keyspace.Tenant, name string) (bool, error) {
+	key, err := keyspace.StreamSchedByNameKey(uint64(id), tn, name)
+	if err != nil {
+		return false, err
+	}
+	ev, own, found, err := t.namedEvent(id, tn, key)
+	if err != nil || !found {
+		return false, err
+	}
+	if !own {
+		value, found, err := t.Get(nil, []byte(ev.idKey))
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, fmt.Errorf("stream %d has a key of a scheduled event by name and no key of the event by its ID", id)
+		}
+		sched, err := keyspace.DecodeStreamScheduled(value)
+		if err != nil {
+			return false, err
+		}
+		ev.receipt.Token = sched.Token
+	}
+	return true, t.Cancel(ev.receipt)
 }
 
 // eventTenant returns the tenant of an event with the tenant ID tenant, or

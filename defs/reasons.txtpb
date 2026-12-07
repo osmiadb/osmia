@@ -231,7 +231,7 @@ metadata_fields {
 metadata_fields {
   name: "appendIndex"
   description: "The number of the structured `AppendBatch` that failed. It is the position in `appends` of `ExecuteTx`, counted from 0"
-  errors_with_field: "Errors in a structured `AppendBatch`"
+  errors_with_field: "Errors in a structured `AppendBatch`. `TX_CONFLICT` of `ExecuteTx`, for the `AppendBatch` of the read that conflicted"
 }
 metadata_fields {
   name: "rowIndex"
@@ -241,7 +241,7 @@ metadata_fields {
 metadata_fields {
   name: "emitIndex"
   description: "The number of the structured `Emit` that failed. It is the position in `emits`, counted from 0"
-  errors_with_field: "Errors in a structured `Emit`"
+  errors_with_field: "Errors in a structured `Emit`. `TX_CONFLICT` of `ExecuteTx`, for the `Emit` of the read that conflicted"
 }
 metadata_fields {
   name: "settlementIndex"
@@ -330,11 +330,11 @@ metadata_fields {
   name: "keyType"
   description: "The kind of the key that the read that conflicted used, as the column `key_type` of `EXPLAIN` shows it"
   reasons: "TX_CONFLICT"
-  values: "PRIMARY KEY"
+  values: "PRIMARY_KEY"
   values: "UNIQUE"
   values: "INDEX"
   values: "REF"
-  values: "TIME INDEX"
+  values: "TIME_INDEX"
 }
 metadata_fields {
   name: "keyName"

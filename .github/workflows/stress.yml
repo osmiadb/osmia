@@ -76,7 +76,7 @@ jobs:
       # server_started.
       EARLY_CONNECTION: TestEndpointsCountLogLinesThatCannotBeWritten
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go
         with:
           kind: ${{ matrix.kind }}
@@ -192,14 +192,14 @@ jobs:
           ' "$RUNNER_TEMP/stress.txt" | sort > "$RUNNER_TEMP/failed-${{ matrix.part }}.tsv"
       - name: Keep the names of the tests that failed
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: failed-${{ matrix.part }}
           path: ${{ runner.temp }}/failed-${{ matrix.part }}.tsv
           retention-days: 7
       - name: Keep the output of the tests
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stress-${{ matrix.part }}
           path: |
@@ -218,7 +218,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go
         with:
           kind: test-osmiatest
@@ -269,14 +269,14 @@ jobs:
           ' "$RUNNER_TEMP/stress.txt" | sort > "$RUNNER_TEMP/failed-completion.tsv"
       - name: Keep the names of the tests that failed
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: failed-completion
           path: ${{ runner.temp }}/failed-completion.tsv
           retention-days: 7
       - name: Keep the output of the tests
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stress-completion
           path: |
@@ -309,7 +309,7 @@ jobs:
       issues: write
     steps:
       - name: Get the names of the tests that failed
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: failed-*
           path: ${{ runner.temp }}/failed

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -167,5 +168,48 @@ func TestTheCheckOfAChangedFileComparesTheReadsBeforeAStopThatSIGTERMBegan(t *te
 				t.Errorf("the check reported %v, want %d violations of SE-6", vs, tc.want)
 			}
 		})
+	}
+}
+
+// The change of a bit of the value of the row of flipTable lands in the
+// bytes of the value, and keeps each byte an ASCII character. The harness
+// fails when the data files hold the value in more than one place, because
+// a read can then return the value that the change missed.
+func TestTheChangeOfABitOfTheValueLandsInTheValue(t *testing.T) {
+	dir := t.TempDir()
+	kv := filepath.Join(dir, "shard_0", engineDir)
+	if err := os.MkdirAll(kv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prefix := bytes.Repeat([]byte{0x5a}, 40)
+	original := append(append(slices.Clone(prefix), flipValue...), prefix...)
+	path := filepath.Join(kv, "2.data")
+	if err := os.WriteFile(filepath.Join(kv, "1.data"), prefix, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for seed := range uint64(32) {
+		c, err := flipEngineValue(dir, Flip{Seed: seed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.change.path != path || c.change.off < int64(len(prefix)) || c.change.off >= int64(len(prefix)+len(flipValue)) {
+			t.Fatalf("the change of the seed %d is at the offset %d of %s, want an offset in the value in %s", seed, c.change.off, c.change.path, path)
+		}
+		if b := original[c.change.off] ^ c.change.bit; b >= 0x80 {
+			t.Fatalf("the change of the seed %d makes the byte %#x, want an ASCII character", seed, b)
+		}
+		if err := c.change.undo(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(kv, "1.data"), []byte(flipValue), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := flipEngineValue(dir, Flip{}); err == nil {
+		t.Error("the change of a bit of a value that two data files hold returned no error")
 	}
 }

@@ -179,7 +179,7 @@ func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 				row.Values[7] = nullValue()
 				return row
 			}
-			target := check("shelves", "PRIMARY KEY", "", "id")
+			target := check("shelves", "PRIMARY_KEY", "", "id")
 			for _, q := range []struct {
 				sql  string
 				want []*osmiav1.Row
@@ -302,7 +302,7 @@ func TestConcurrentInteractiveUpsertsOfOneKeyConflict(t *testing.T) {
 		if got := first.commit(t); got.code != 0 {
 			t.Fatalf("CommitTx of the first transaction = %v, want committed", got)
 		}
-		wantError(t, "CommitTx of the second transaction", second.commit(t), connect.CodeAborted, "TX_CONFLICT", readMetadata("public.hits", "PRIMARY KEY", "", "page", ""))
+		wantError(t, "CommitTx of the second transaction", second.commit(t), connect.CodeAborted, "TX_CONFLICT", readMetadata("public.hits", "PRIMARY_KEY", "", "page", ""))
 		again := cl.begin(t, &osmiav1.BeginTx{})
 		checkResult(t, "the upsert of the second transaction again", again.run(t, sqlStep(hit)), nColumn, int64Rows(2), true)
 		if got := again.commit(t); got.code != 0 {

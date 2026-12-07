@@ -184,7 +184,7 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 			if !ok {
 				t.Fatalf("the commit = %v, want a conflict", err)
 			}
-			if got := metadataOf(t, dberr.New(reasons.TxConflict, "", conflictFields(conflict.read, false)...)); !maps.Equal(got, c.want) {
+			if got := metadataOf(t, dberr.New(reasons.TxConflict, "", conflictFields(conflict.read, nil)...)); !maps.Equal(got, c.want) {
 				t.Errorf("the metadata of the conflict = %v, want %v", got, c.want)
 			}
 		})

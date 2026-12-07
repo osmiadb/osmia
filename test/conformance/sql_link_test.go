@@ -422,11 +422,11 @@ func TestExplainShowsTheKeysAndTheChecksOfLinks(t *testing.T) {
 				{"EXPLAIN SELECT * FROM invoices WHERE customer = 1", rows(keyRead("invoices", "REF", "customer", "customer"))},
 				{"EXPLAIN SELECT * FROM invoice_lines WHERE invoice = 1", rows(readOf("invoice_lines", "invoice"))},
 				{"EXPLAIN SELECT * FROM employees WHERE manager = 1", rows(keyRead("employees", "REF", "manager", "manager"))},
-				{"EXPLAIN INSERT INTO invoices (id, customer, note) VALUES (1, 1, NULL)", rows(check("customers", "PRIMARY KEY", "", "id"))},
+				{"EXPLAIN INSERT INTO invoices (id, customer, note) VALUES (1, 1, NULL)", rows(check("customers", "PRIMARY_KEY", "", "id"))},
 				{"EXPLAIN UPDATE invoices SET note = 'n' WHERE id = 1", rows(readOf("invoices", "id"))},
-				{"EXPLAIN UPDATE invoices SET customer = 2 WHERE id = 1", rows(readOf("invoices", "id"), check("customers", "PRIMARY KEY", "", "id"))},
+				{"EXPLAIN UPDATE invoices SET customer = 2 WHERE id = 1", rows(readOf("invoices", "id"), check("customers", "PRIMARY_KEY", "", "id"))},
 				{"EXPLAIN DELETE FROM customers WHERE id = 1", rows(readOf("customers", "id"), check("invoices", "REF", "customer", "customer"))},
-				{"EXPLAIN DELETE FROM invoices", rows(readOf("invoices"), check("invoice_lines", "PRIMARY KEY", "", "invoice"))},
+				{"EXPLAIN DELETE FROM invoices", rows(readOf("invoices"), check("invoice_lines", "PRIMARY_KEY", "", "invoice"))},
 				{"EXPLAIN UPDATE employees SET id = 3 WHERE id = 1", rows(readOf("employees", "id"), check("employees", "REF", "manager", "manager"))},
 			} {
 				cl.checkBoth(t, q.sql, nil, explainColumns, q.want, true)

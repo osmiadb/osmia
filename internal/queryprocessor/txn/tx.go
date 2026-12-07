@@ -221,9 +221,10 @@ func (t *Tx) Snapshot() Snapshot { return t.snapshot }
 // leader took the snapshot that t reads.
 func (t *Tx) Time() time.Time { return t.snapshot.Taken() }
 
-// Statement makes step the index of the statement that runs, in its batch,
-// and returns the account of the statement. The reads and the preconditions
-// of the statement keep step.
+// Statement makes step the position of the part of the batch that runs, in
+// the order in which the batch runs its parts, such as the index of a
+// statement, and returns the account of the part. The reads and the
+// preconditions of the part keep step.
 func (t *Tx) Statement(step int) *account.Statement {
 	t.step = step
 	return t.acct.Statement()

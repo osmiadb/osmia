@@ -55,6 +55,13 @@ type Scan struct {
 	// Time is the read of an Append-Only table by its TIME INDEX, and nil
 	// for a standard table.
 	Time *TimePlan
+	// Columns holds the positions of the columns of the table that the
+	// statement reads, when no node holds the rows of the scan by their size
+	// as the table stores them, and is nil otherwise: then each row holds
+	// every column. A scan through keys that hold each of these columns gives
+	// rows with their values alone, and NULL in each other column, without
+	// reading the rows (cover.go).
+	Columns []int
 }
 
 // TimePlan is the read of the rows of an Append-Only table: the rows whose

@@ -442,12 +442,18 @@ var errRecorded = errors.New("the range is recorded")
 // an entry. Scan stops at the first error of fn, and returns it. It reads
 // no range that holds no row.
 //
+// cols holds the positions of the columns that fn reads, or is nil for every
+// column. When r reads by a unique constraint whose entries hold each of
+// them, the scan reads no row: a row holds the values of cols that its entry
+// holds and NULL in each other column, its size is the size of the key of the
+// entry, and the reads of the scan are the ranges of r alone (cover.go).
+//
 // The scan passes each range after the first through the account acct, as
 // a turn of the loop over its ranges. Each read of the scan has the source
 // src, the read of the statement that the scan is.
-func Scan(tx Txn, acct *account.Statement, t Table, r Range, src txn.Source, fn func(row Row, size int) (bool, error)) error {
+func Scan(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src txn.Source, fn func(row Row, size int) (bool, error)) error {
 	if r.Key.Kind != PrimaryKey {
-		return scanEntries(tx, acct, t, r, src, fn)
+		return scanEntries(tx, acct, t, r, cols, src, fn)
 	}
 	return scanKeys(tx, acct, t, r, src, func(key, value []byte) (bool, error) {
 		values, rowID, err := t.DecodeRowWithID(key, value)

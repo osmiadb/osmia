@@ -41,11 +41,12 @@ func TestATenantIDAllowsTheBytesOfTheRule(t *testing.T) {
 }
 
 // The tenant ID of a STRING is the string, of a UUID its lowercase standard
-// form, and of an INT64 its decimal. A
+// form, and of an INT64 or a UINT64 its decimal without leading zeros. A
 // value of a tenant column converts to its tenant ID and back. A tenant ID
-// that is not the decimal of an INT64 is no INT64 value.
+// that is not the decimal of an INT64 is no INT64 value, and one that is not
+// the decimal of a UINT64 is no UINT64 value.
 func TestATenantIDConvertsToTheValueOfATenantColumnAndBack(t *testing.T) {
-	for _, v := range []types.Value{types.StringValue("a"), types.StringValue("007"), types.Int64Value(0), types.Int64Value(7), types.Int64Value(-12), types.Int64Value(math.MinInt64), types.Int64Value(math.MaxInt64), types.UUIDValue(uuid.MustParse("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")), types.UUIDValue(uuid.UUID{})} {
+	for _, v := range []types.Value{types.StringValue("a"), types.StringValue("007"), types.Int64Value(0), types.Int64Value(7), types.Int64Value(-12), types.Int64Value(math.MinInt64), types.Int64Value(math.MaxInt64), types.Uint64Value(0), types.Uint64Value(7), types.Uint64Value(math.MaxUint64), types.UUIDValue(uuid.MustParse("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")), types.UUIDValue(uuid.UUID{})} {
 		id, err := Of(v, "the value")
 		if err != nil {
 			t.Fatalf("Of(%#v): %v", v, err)
@@ -68,6 +69,14 @@ func TestATenantIDConvertsToTheValueOfATenantColumnAndBack(t *testing.T) {
 	for _, s := range []string{"007", "abc", "+7", "-0", "9223372036854775808", "1.5"} {
 		if v, ok := (ID{s: s}).Value(types.Int64); ok {
 			t.Errorf("the tenant ID %q is the INT64 value %#v, want none", s, v)
+		}
+	}
+	if id, err := Of(types.Uint64Value(math.MaxUint64), "the value"); err != nil || id != (ID{s: "18446744073709551615"}) {
+		t.Errorf("Of(MaxUint64) = %+v, %v, want the tenant ID 18446744073709551615", id, err)
+	}
+	for _, s := range []string{"007", "abc", "+7", "-7", "-0", "00", "18446744073709551616", "1.5"} {
+		if v, ok := (ID{s: s}).Value(types.Uint64); ok {
+			t.Errorf("the tenant ID %q is the UINT64 value %#v, want none", s, v)
 		}
 	}
 	for _, c := range []struct {

@@ -22,6 +22,7 @@
 //   - from.go: the items of FROM, their joins, and WHERE. The file of each
 //     kind of source of an item registers the function that gives its node.
 //   - scan.go: the scan of a table, and the choice of its range.
+//   - cover.go: the columns that a scan gives.
 //   - stream.go: the scan of a Stream, and the choice of its index and
 //     range.
 //   - group.go: GROUP BY and HAVING. distinct.go: DISTINCT.
@@ -68,6 +69,9 @@ type Subplans struct {
 	// Paths holds the paths of the statement, at their Index. Each reads
 	// the row that a REF names by the primary key of its target.
 	Paths []*bind.Path
+	// keepsRows holds, at the Index of each subquery, whether the statement
+	// keeps values of its rows by the size of the rows (cover.go).
+	keepsRows []bool
 }
 
 // subplans returns the plans of the subqueries, and the paths.
@@ -96,6 +100,7 @@ func nested(n bind.Nested) Subplans {
 	s := Subplans{Paths: n.Paths}
 	for _, q := range n.Subqueries {
 		s.Subqueries = append(s.Subqueries, query(q.Query))
+		s.keepsRows = append(s.keepsRows, q.KeepsRows)
 	}
 	return s
 }
@@ -180,6 +185,13 @@ func (*Nothing) planned()       {}
 
 // Build returns the plan of the bound statement s.
 func Build(s bind.Statement) Plan {
+	p := build(s)
+	cover(p)
+	return p
+}
+
+// build returns the plan of the bound statement s, before cover.
+func build(s bind.Statement) Plan {
 	switch s := s.(type) {
 	case *bind.Select:
 		if s.Paginated {

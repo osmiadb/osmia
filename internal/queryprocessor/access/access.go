@@ -41,6 +41,10 @@
 // Tables without bitmap indexes write no row_id_counter, row_id_map, or
 // table_row row ID tag.
 //
+// A scan through the entries of a unique constraint or through single-column
+// bitmap indexes reads no row when the keys that it reads hold every column
+// that the caller reads (cover.go).
+//
 // The rows of an Append-Only table have no key: the transaction keeps them
 // for the Columnar Store, and a scan reads them by the range of their time
 // index values (appendonly.go).

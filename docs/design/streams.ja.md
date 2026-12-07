@@ -231,7 +231,7 @@ FROM scheduled_events(payment_timers)
 ORDER BY visible_at;
 ```
 * テナント ID を指定したトランザクションでは、そのテナントのイベントだけが見える。指定していない場合は、すべてのイベントが対象になる。要る権限は、[テナント ID を指定していないトランザクションの文](tenants.ja.md#テナント-id-を指定していないトランザクションの文)にある。
-* 並び順は、[行の順序](sql.ja.md#行の順序)に従う。順番に読むときは `ORDER BY seq` を書く。[ページング](api.ja.md#ページング)で補う一意なキーは、`FROM <stream>` では `seq`、`scheduled_events()` では `event_id` である。キーの順に読める `ORDER BY` は、`FROM <stream>` では `seq` だけのもの、`scheduled_events()` では `visible_at` だけのものである。
+* 並び順は、[行の順序](sql.ja.md#行の順序)に従う。順番に読むときは `ORDER BY seq` を書く。[ページング](api.ja.md#ページング)で補う一意なキーは、`FROM <stream>` と `scheduled_events()` のどちらでも `seq` である。キーの順に読める `ORDER BY` は、`FROM <stream>` では `seq` だけのもの、`scheduled_events()` では `visible_at` だけのものである。
 * `seq`、`emitted_at`、`tenant` の範囲を条件に書くと、読む範囲が、その範囲に狭まる。それ以外の条件だけでは、Stream の全体が読む範囲になる。読む範囲は、競合の判定にも使う（[競合の条件](transactions.ja.md#競合の条件)）。
 * `'WORKQUEUE'` の Stream では、まだ消費されていないイベントだけが見える。
 

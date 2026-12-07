@@ -166,13 +166,14 @@ type consumerSched struct {
 	ring        ringTree
 	// timers holds each event in delivery or waiting for a redelivery.
 	// pending holds the timers whose deadline is after the last classified
-	// time, expired holds the deliveries whose ack_wait passed, and
-	// dueRetries counts the retry timers whose deadline passed.
-	timers     map[[16]byte]*timer
-	pending    timerHeap
-	expired    []*timer
-	dueRetries int
-	bytes      int64
+	// time, expired holds the deliveries whose ack_wait passed, and due
+	// holds the retry timers whose deadline passed, ordered by tenant part,
+	// visible_at, seq, and event ID.
+	timers  map[[16]byte]*timer
+	pending timerHeap
+	expired []*timer
+	due     []*timer
+	bytes   int64
 	// backfill is the next key of the walk of the backfill over the
 	// tenants of the Stream, or nil before it began.
 	backfill []byte
@@ -471,12 +472,13 @@ func ringAscendLt(x *ringNode, turn string, limit int, out *[]*schedTenant) {
 // timer is the deadline of an event in delivery or waiting for a
 // redelivery.
 type timer struct {
-	id    [16]byte
-	part  string
-	due   int64
-	seq   uint64
-	retry bool
-	index int
+	id        [16]byte
+	part      string
+	due       int64
+	visibleAt int64
+	seq       uint64
+	retry     bool
+	index     int
 }
 
 // timerHeap orders the timers by their deadlines, then by seq and event ID.
@@ -512,6 +514,30 @@ func timerBefore(a, b *timer) bool {
 		return a.seq < b.seq
 	}
 	return bytes.Compare(a.id[:], b.id[:]) < 0
+}
+
+// dueTimerOrder orders due retry timers by tenant part, then by visible_at,
+// seq, and event ID.
+func dueTimerOrder(a, b *timer) int {
+	if a.part != b.part {
+		if a.part < b.part {
+			return -1
+		}
+		return 1
+	}
+	if a.visibleAt != b.visibleAt {
+		if a.visibleAt < b.visibleAt {
+			return -1
+		}
+		return 1
+	}
+	if a.seq != b.seq {
+		if a.seq < b.seq {
+			return -1
+		}
+		return 1
+	}
+	return bytes.Compare(a.id[:], b.id[:])
 }
 
 var (
@@ -587,12 +613,21 @@ type consumers struct {
 	scheds map[uint64]*consumerSched
 	// bytes is the memory of all the schedulers (their members, ring
 	// nodes, and cursors), and maxBytes its hard bound.
-	bytes    int64
-	maxBytes int64
+	bytes            int64
+	maxBytes         int64
+	maxShardInflight uint64
+	maxVisits        int
 }
 
 func newConsumers(source ConsumerSource, ready func([]uint64), catalog logentry.LSN) consumers {
-	c := consumers{source: source, ready: ready, scheds: map[uint64]*consumerSched{}, maxBytes: testport.Threshold(int64(maxSchedBytes), int64(smallSchedBytes))}
+	c := consumers{
+		source:           source,
+		ready:            ready,
+		scheds:           map[uint64]*consumerSched{},
+		maxBytes:         testport.Threshold(int64(maxSchedBytes), int64(smallSchedBytes)),
+		maxShardInflight: MaxShardInflight,
+		maxVisits:        maxVisits,
+	}
 	if source == nil {
 		c.set = noConsumers{catalog: catalog}
 	}
@@ -870,8 +905,10 @@ func (cs *consumers) removeTimer(s *consumerSched, id [16]byte) {
 	case t.index >= 0:
 		heap.Remove(&s.pending, t.index)
 	case t.retry:
-		s.dueRetries--
-		if st := s.members[t.part]; st != nil {
+		if i, found := slices.BinarySearchFunc(s.due, t, dueTimerOrder); found {
+			s.due = slices.Delete(s.due, i, i+1)
+		}
+		if st := s.members[t.part]; st != nil && st.due > 0 {
 			st.due--
 			cs.leave(s, st)
 		}
@@ -907,7 +944,8 @@ func (cs *consumers) classify(s *consumerSched, now int64) (dueRetry bool) {
 			continue
 		}
 		dueRetry = true
-		s.dueRetries++
+		i, _ := slices.BinarySearchFunc(s.due, t, dueTimerOrder)
+		s.due = slices.Insert(s.due, i, t)
 		if !s.overflow {
 			st := cs.member(s, t.part, true)
 			st.due++
@@ -955,7 +993,7 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id uint64) (ConsumerSta
 	}
 	now := a.clock.Now().UnixMicro()
 	cs.classify(s, now)
-	st := ConsumerState{Loaded: s.loaded, Due: len(s.expired) > 0 || s.dueRetries > 0}
+	st := ConsumerState{Loaded: s.loaded, Due: len(s.expired) > 0 || len(s.due) > 0}
 	st.NextDue, st.HasNextDue = s.nextDue()
 	return st, nil
 }
@@ -978,8 +1016,11 @@ type runConsumer struct {
 	touched   map[string]bool
 	truncated map[string]bool
 	timers    []timerOp
-	// notify is true when the Consumer can deliver more after the run.
-	notify bool
+	// notify is true when the Consumer can deliver more after the run, and
+	// usedDue holds the due retry timers that a delivery decision already
+	// consumed in the current run.
+	notify  bool
+	usedDue map[[16]byte]bool
 	// skips holds the cursors of the scans that a ring-mode decision moved,
 	// released the tenants whose ordering keys the run released, and
 	// inserted the lowest key of an event that the run made wait for a
@@ -1325,7 +1366,7 @@ func (r *streamRun) putInflight(c *runConsumer, t *runCTenant, id [16]byte, f ke
 		t.timers.insert(timerKey, []byte{})
 	}
 	c.timers = append(c.timers, timerOp{id: id, t: &timer{
-		id: id, part: string(t.part), due: f.DueAt, seq: f.Event.Seq, retry: f.RetryWaiting, index: -1,
+		id: id, part: string(t.part), due: f.DueAt, visibleAt: f.Event.VisibleAt, seq: f.Event.Seq, retry: f.RetryWaiting, index: -1,
 	}})
 	if f.RetryWaiting && f.DueAt <= r.now {
 		c.unparkInPlan(string(t.part))
@@ -2166,6 +2207,10 @@ func (c *runConsumer) unparkInPlan(part string) {
 // redeliverRecord delivers again the event id of t, a tenant of c, whose
 // redelivery record f is due.
 func (r *streamRun) redeliverRecord(c *runConsumer, t *runCTenant, id [16]byte, f keyspace.ConsumerInflight) bool {
+	if c.usedDue == nil {
+		c.usedDue = map[[16]byte]bool{}
+	}
+	c.usedDue[id] = true
 	old := f.DueAt
 	f.RetryWaiting, f.DueAt, f.AckWaitMicros = false, r.now+c.def.AckWaitMicros, c.def.AckWaitMicros
 	f.Token, f.DeliverCount = randomUint64(), f.DeliverCount+1
@@ -2173,6 +2218,26 @@ func (r *streamRun) redeliverRecord(c *runConsumer, t *runCTenant, id [16]byte, 
 		return false
 	}
 	return r.delivered(c, t, id, f)
+}
+
+func (c *runConsumer) firstDue(part string) *timer {
+	due := c.sched.due
+	i, _ := slices.BinarySearchFunc(due, part, func(t *timer, p string) int {
+		if t.part < p {
+			return -1
+		}
+		return 1
+	})
+	for ; i < len(due) && due[i].part == part; i++ {
+		if !c.usedDue[due[i].id] {
+			return due[i]
+		}
+	}
+	return nil
+}
+
+func (c *runConsumer) hasUnusedDue() bool {
+	return len(c.usedDue) < len(c.sched.due)
 }
 
 // deliverPending delivers the event of t, a tenant of c, that waits for a
@@ -2260,10 +2325,26 @@ func (c *runConsumer) skipOf(part string) []byte {
 	return nil
 }
 
+func pendingAfterTimer(key []byte, tm *timer) (bool, error) {
+	_, _, visAt, seq, id, err := keyspace.DecodeConsumerPendingKey(key)
+	if err != nil {
+		return false, err
+	}
+	if visAt != tm.visibleAt {
+		return visAt > tm.visibleAt, nil
+	}
+	if seq != tm.seq {
+		return seq > tm.seq, nil
+	}
+	return bytes.Compare(id[:], tm.id[:]) > 0, nil
+}
+
 // unlockedHead returns the oldest event of t, a tenant of c, that waits for a
 // delivery and whose ordering key no event in process holds, scanning from
-// start. nextSkip is the cursor past the held events scanned so far.
-func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte) (kv commitrequest.KeyValue, nextSkip []byte, res scanResult, ok bool) {
+// start and stopping early if before is non-nil and every remaining pending
+// event is newer than before. nextSkip is the cursor past the held events
+// scanned so far.
+func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, before *timer) (kv commitrequest.KeyValue, nextSkip []byte, res scanResult, ok bool) {
 	pos := start
 	for {
 		entries, next, ok := r.pendingFrom(t, pos)
@@ -2271,6 +2352,16 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte) (k
 			return kv, nil, 0, false
 		}
 		for _, e := range entries {
+			if before != nil {
+				after, err := pendingAfterTimer(e.Key, before)
+				if err != nil {
+					r.err = fmt.Errorf("consumer %d: %w", c.id, err)
+					return kv, nil, 0, false
+				}
+				if after {
+					return kv, pos, scanNone, true
+				}
+			}
 			if r.scanned >= maxScan {
 				r.more = true
 				return kv, e.Key, scanPaused, true
@@ -2371,59 +2462,6 @@ func windowFrom(w *runWindow, pos []byte, n int) (entries []commitrequest.KeyVal
 	return entries, append(bytes.Clone(last), 0), true
 }
 
-// dueRedelivery returns the earliest due redelivery of t (by due_at, seq, and
-// event ID in 0x04) at the leader time of the run, if t has one.
-func (r *streamRun) dueRedelivery(c *runConsumer, t *runCTenant) (id [16]byte, f keyspace.ConsumerInflight, found, ok bool) {
-	kv, has, ok := r.first(t.timers)
-	if !ok || !has {
-		return id, f, false, ok
-	}
-	r.scanned++
-	_, _, dueAt, _, eid, err := keyspace.DecodeConsumerTimerKey(kv.Key)
-	if err != nil {
-		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-		return id, f, false, false
-	}
-	if dueAt > r.now {
-		return id, f, false, true
-	}
-	f, exists, ok := r.inflightOf(c, t, eid)
-	if !ok {
-		return id, f, false, false
-	}
-	if !exists || !f.RetryWaiting {
-		return r.dueRedeliveryScan(c, t)
-	}
-	return eid, f, true, true
-}
-
-func (r *streamRun) dueRedeliveryScan(c *runConsumer, t *runCTenant) (id [16]byte, f keyspace.ConsumerInflight, found, ok bool) {
-	n := int(min(t.stats.InflightCount, MaxShardInflight)) + 1
-	r.loads.wantWindow(t.timers.span, n)
-	if !r.load(t.timers) {
-		return id, f, false, false
-	}
-	for _, kv := range t.timers.peek(n) {
-		r.scanned++
-		_, _, dueAt, _, eid, err := keyspace.DecodeConsumerTimerKey(kv.Key)
-		if err != nil {
-			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-			return id, f, false, false
-		}
-		if dueAt > r.now {
-			return id, f, false, true
-		}
-		rec, exists, ok := r.inflightOf(c, t, eid)
-		if !ok {
-			return id, f, false, false
-		}
-		if exists && rec.RetryWaiting {
-			return eid, rec, true, true
-		}
-	}
-	return id, f, false, true
-}
-
 // pickResult is what a visit of a tenant in a decision of the deliveries did.
 type pickResult uint8
 
@@ -2439,10 +2477,11 @@ const (
 	paused
 )
 
-// pick delivers at most one event of tenant of c: a due redelivery first
-// (without scanning held pending events), and otherwise the oldest pending
-// event whose ordering key is free when both in-process caps have room.
-func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, mayHaveDue bool, startSkip []byte) (res pickResult, nextSkip []byte, ok bool) {
+// pick delivers at most one event of tenant of c: the candidate with the
+// smallest (visible_at, seq) among its due redeliveries and, when both
+// in-process caps have room for a first delivery, its oldest pending event
+// whose ordering key is free.
+func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byte) (res pickResult, nextSkip []byte, ok bool) {
 	t, ok := r.ctenant(c, tenant)
 	if !ok {
 		return 0, nil, false
@@ -2450,22 +2489,24 @@ func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, mayHaveDue bool
 	if !t.has {
 		return idle, nil, true
 	}
+	shardCap := r.c.cons.maxShardInflight
 	capBlocks := testport.Enabled && testport.Defect(defectCapBlocksRedelivery)
-	free := c.meta.ShardInflightCount < MaxShardInflight && (!t.tenant.HasTenant() || t.stats.InflightCount < c.def.MaxInflightPerTenant)
-	if t.stats.InflightCount > 0 && (mayHaveDue || len(c.timers) > 0) && (!capBlocks || free) {
-		id, rec, hasRetry, ok := r.dueRedelivery(c, t)
-		if !ok {
-			return 0, nil, false
-		}
-		if hasRetry {
-			if !r.redeliverRecord(c, t, id, rec) {
+	free := c.meta.ShardInflightCount < shardCap && (!t.tenant.HasTenant() || t.stats.InflightCount < c.def.MaxInflightPerTenant)
+	var dueTm *timer
+	var dueRec keyspace.ConsumerInflight
+	if t.stats.InflightCount > 0 && (!capBlocks || free) {
+		if tm := c.firstDue(string(t.part)); tm != nil {
+			rec, exists, ok := r.inflightOf(c, t, tm.id)
+			if !ok {
 				return 0, nil, false
 			}
-			return picked, startSkip, true
+			if exists && rec.RetryWaiting {
+				dueTm, dueRec = tm, rec
+			}
 		}
 	}
 	if free && t.stats.LagCount > 0 {
-		head, skip, sres, ok := r.unlockedHead(c, t, startSkip)
+		head, skip, sres, ok := r.unlockedHead(c, t, startSkip, dueTm)
 		if !ok {
 			return 0, nil, false
 		}
@@ -2481,13 +2522,119 @@ func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, mayHaveDue bool
 			}
 			return picked, skip, true
 		case scanNone:
+			if dueTm != nil {
+				if !r.redeliverRecord(c, t, dueTm.id, dueRec) {
+					return 0, nil, false
+				}
+				return picked, skip, true
+			}
 			return blocked, skip, true
 		}
+	}
+	if dueTm != nil {
+		if !r.redeliverRecord(c, t, dueTm.id, dueRec) {
+			return 0, nil, false
+		}
+		return picked, startSkip, true
 	}
 	if t.stats.LagCount > 0 {
 		return blocked, startSkip, true
 	}
 	return idle, nil, true
+}
+
+// deliverDueFrom redelivers due retry timers of c in cyclic tenant-part order
+// starting from turn while ShardInflightCount is at the shard limit, up to
+// limit total deliveries in the run.
+func (r *streamRun) deliverDueFrom(c *runConsumer, turn string, limit int) (nextCursor []byte, hasCursor bool, ok bool) {
+	capBlocks := testport.Enabled && testport.Defect(defectCapBlocksRedelivery)
+	if !c.hasUnusedDue() || capBlocks {
+		return nil, false, true
+	}
+	due := c.sched.due
+	idx, _ := slices.BinarySearchFunc(due, turn, func(t *timer, p string) int {
+		if t.part < p {
+			return -1
+		}
+		return 1
+	})
+	var parts []string
+	collect := func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			if c.usedDue[due[i].id] {
+				continue
+			}
+			if len(parts) == 0 || parts[len(parts)-1] != due[i].part {
+				parts = append(parts, due[i].part)
+			}
+		}
+	}
+	collect(idx, len(due))
+	collect(0, idx)
+	for _, part := range parts[:min(len(parts), max(limit-len(r.deliveries), 1))] {
+		tenant, err := keyspace.DecodeStreamTenantPart([]byte(part))
+		if err != nil {
+			r.err = err
+			return nil, false, false
+		}
+		if _, in := c.byPart[part]; !in {
+			skey, err := keyspace.ConsumerTenantStatsKey(c.id, tenant)
+			if err != nil {
+				r.err = err
+				return nil, false, false
+			}
+			r.lookup(skey)
+		}
+		if tm := c.firstDue(part); tm != nil {
+			ikey, err := keyspace.ConsumerInflightKey(c.id, tenant, tm.id)
+			if err != nil {
+				r.err = err
+				return nil, false, false
+			}
+			r.lookup(ikey)
+		}
+	}
+	if r.missing {
+		return nil, false, false
+	}
+	for i := 0; i < len(parts) && len(r.deliveries) < limit; i++ {
+		part := parts[i]
+		tm := c.firstDue(part)
+		if tm == nil {
+			continue
+		}
+		tenant, err := keyspace.DecodeStreamTenantPart([]byte(part))
+		if err != nil {
+			r.err = err
+			return nil, false, false
+		}
+		t, ok := r.ctenant(c, tenant)
+		if !ok {
+			return nil, false, false
+		}
+		rec, exists, ok := r.inflightOf(c, t, tm.id)
+		if !ok {
+			return nil, false, false
+		}
+		if exists && rec.RetryWaiting {
+			if !r.redeliverRecord(c, t, tm.id, rec) {
+				return nil, false, false
+			}
+		} else {
+			if c.usedDue == nil {
+				c.usedDue = map[[16]byte]bool{}
+			}
+			c.usedDue[tm.id] = true
+		}
+		nextCursor, hasCursor = tenantAfterCursor(c.id, part), true
+		if c.firstDue(part) != nil {
+			parts = append(parts, part)
+		}
+	}
+	if c.hasUnusedDue() {
+		r.more = true
+	}
+	return nextCursor, hasCursor, true
 }
 
 // deliver makes the deliveries of op.
@@ -2507,11 +2654,15 @@ func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) {
 		r.expireDeliveries(c, maxConsumerChanges)
 		return
 	}
-	if c.meta.ShardInflightCount >= MaxShardInflight && s.dueRetries == 0 && len(c.timers) == 0 {
-		c.plan = &ringPlan{}
+	limit := min(max(op.Max, 1), commitrequest.MaxDeliveredEvents)
+	if c.meta.ShardInflightCount >= r.c.cons.maxShardInflight {
+		cur, has, ok := r.deliverDueFrom(c, ringTurn(c.id, s.cursor), limit)
+		if !ok {
+			return
+		}
+		c.plan = &ringPlan{cursor: cur, hasCursor: has}
 		return
 	}
-	limit := min(max(op.Max, 1), commitrequest.MaxDeliveredEvents)
 	if s.overflow {
 		r.deliverWalking(c, limit)
 		return
@@ -2526,8 +2677,10 @@ func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) {
 // takes another turn after the rest of the ring.
 func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 	s := c.sched
+	shardCap := r.c.cons.maxShardInflight
+	visitCap := r.c.cons.maxVisits
 	turn := ringTurn(c.id, s.cursor)
-	q := s.ring.collectFrom(turn, limit+maxVisits)
+	q := s.ring.collectFrom(turn, limit+visitCap)
 	whole := len(q) == s.ring.count
 	if len(q) == 0 {
 		return
@@ -2540,11 +2693,22 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 	hasCursor := false
 	visits := 0
 	for i := 0; i < len(q) && len(r.deliveries) < limit; i++ {
-		st := q[i]
-		if c.meta.ShardInflightCount >= MaxShardInflight && st.due == 0 && len(c.timers) == 0 {
-			continue
+		if c.meta.ShardInflightCount >= shardCap {
+			dueTurn := turn
+			if hasCursor {
+				dueTurn = ringTurn(c.id, nextCursor)
+			}
+			cur, has, ok := r.deliverDueFrom(c, dueTurn, limit)
+			if !ok {
+				return
+			}
+			if has {
+				nextCursor, hasCursor = cur, true
+			}
+			break
 		}
-		if visits++; visits > maxVisits || r.scanned >= maxScan {
+		st := q[i]
+		if visits++; visits > visitCap || r.scanned >= maxScan {
 			nextCursor, hasCursor = tenantStartCursor(c.id, st.part), true
 			r.more = true
 			break
@@ -2554,7 +2718,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 			r.err = err
 			return
 		}
-		res, nextSkip, ok := r.pick(c, tenant, st.due > 0, c.skipOf(st.part))
+		res, nextSkip, ok := r.pick(c, tenant, c.skipOf(st.part))
 		if !ok {
 			return
 		}
@@ -2566,13 +2730,14 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 		}
 		nextCursor, hasCursor = tenantAfterCursor(c.id, st.part), true
 		switch {
-		case res == blocked && c.meta.ShardInflightCount < MaxShardInflight:
+		case res == blocked && c.meta.ShardInflightCount < shardCap:
 			plan.parked = append(plan.parked, st)
 		case res == picked && whole:
 			q = append(q, st)
 		}
 	}
-	if len(r.deliveries) == limit {
+	capBlocks := testport.Enabled && testport.Defect(defectCapBlocksRedelivery)
+	if len(r.deliveries) == limit && (c.meta.ShardInflightCount < shardCap || (c.hasUnusedDue() && !capBlocks)) {
 		r.more = true
 	}
 	plan.cursor, plan.hasCursor = nextCursor, hasCursor
@@ -2602,12 +2767,13 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 	if len(idle) == 0 {
 		idle, idleWrapped = from, false
 	}
+	shardCap := r.c.cons.maxShardInflight
 	pos, wrapped, busy, round := from, false, false, false
 	if isMid {
-		if !r.prefetchTenantAt(c, midPart, midTenant, pos, s.dueRetries > 0) {
+		if !r.prefetchTenantAt(c, midPart, midTenant, pos) {
 			return
 		}
-		res, nextSkip, ok := r.pick(c, midTenant, s.dueRetries > 0, pos)
+		res, nextSkip, ok := r.pick(c, midTenant, pos)
 		if !ok {
 			return
 		}
@@ -2622,6 +2788,16 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 		}
 	}
 	for reads := 0; len(r.deliveries) < limit && !busy && !round; reads++ {
+		if c.meta.ShardInflightCount >= shardCap {
+			cur, has, ok := r.deliverDueFrom(c, ringTurn(c.id, pos), limit)
+			if !ok {
+				return
+			}
+			if has {
+				pos = cur
+			}
+			break
+		}
 		end := group.End
 		if wrapped {
 			end = roundStart
@@ -2663,14 +2839,28 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 		if !r.prefetchTenants(c, tenants) {
 			return
 		}
+		hitShardCap := false
 		for _, wt := range tenants {
+			if c.meta.ShardInflightCount >= shardCap {
+				cur, has, ok := r.deliverDueFrom(c, wt.part, limit)
+				if !ok {
+					return
+				}
+				if has {
+					next = cur
+				} else {
+					next = wt.start
+				}
+				hitShardCap = true
+				break
+			}
 			if len(r.deliveries) == limit || r.scanned >= maxScan {
 				next = wt.start
 				r.more = true
 				break
 			}
 			r.scanned++
-			res, nextSkip, ok := r.pick(c, wt.tenant, s.dueRetries > 0, nil)
+			res, nextSkip, ok := r.pick(c, wt.tenant, nil)
 			if !ok {
 				return
 			}
@@ -2679,6 +2869,10 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 				r.more = true
 				break
 			}
+		}
+		if hitShardCap {
+			pos = next
+			break
 		}
 		if next == nil {
 			if wrapped {
@@ -2702,6 +2896,9 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 	}
 	plan := &ringPlan{cursor: pos, hasCursor: true}
 	switch {
+	case c.meta.ShardInflightCount >= shardCap:
+		capBlocks := testport.Enabled && testport.Defect(defectCapBlocksRedelivery)
+		r.more = c.hasUnusedDue() && !capBlocks
 	case len(r.deliveries) > 0:
 		r.more = true
 	case round:
@@ -2763,10 +2960,9 @@ func (r *streamRun) walkEntries(w *runWindow) (entries []commitrequest.KeyValue,
 	return entries, more
 }
 
-// prefetchTenants asks for the counts, due timers, and first pending events
-// of each walked tenant of c all at once.
+// prefetchTenants asks for the counts, first due redelivery record, and first
+// pending events of each walked tenant of c all at once.
 func (r *streamRun) prefetchTenants(c *runConsumer, tenants []stepTenant) bool {
-	due := c.sched.dueRetries > 0 || len(c.timers) > 0
 	for _, wt := range tenants {
 		if _, ok := c.byPart[wt.part]; ok {
 			continue
@@ -2777,9 +2973,9 @@ func (r *streamRun) prefetchTenants(c *runConsumer, tenants []stepTenant) bool {
 			return false
 		}
 		r.lookup(key)
-		if due && wt.stats.InflightCount > 0 {
-			if tspan, err := keyspace.ConsumerTimerSpan(c.id, wt.tenant); err == nil {
-				r.load(newRunWindow(tspan))
+		if tm := c.firstDue(wt.part); tm != nil {
+			if ikey, err := keyspace.ConsumerInflightKey(c.id, wt.tenant, tm.id); err == nil {
+				r.lookup(ikey)
 			}
 		}
 		if wt.stats.LagCount > 0 && !r.prefetchPending(c, wt.tenant, nil) {
@@ -2789,7 +2985,7 @@ func (r *streamRun) prefetchTenants(c *runConsumer, tenants []stepTenant) bool {
 	return !r.missing
 }
 
-func (r *streamRun) prefetchTenantAt(c *runConsumer, part string, tenant keyspace.Tenant, skip []byte, mayHaveDue bool) bool {
+func (r *streamRun) prefetchTenantAt(c *runConsumer, part string, tenant keyspace.Tenant, skip []byte) bool {
 	if _, ok := c.byPart[part]; !ok {
 		key, err := keyspace.ConsumerTenantStatsKey(c.id, tenant)
 		if err != nil {
@@ -2798,9 +2994,9 @@ func (r *streamRun) prefetchTenantAt(c *runConsumer, part string, tenant keyspac
 		}
 		r.lookup(key)
 	}
-	if mayHaveDue || len(c.timers) > 0 {
-		if tspan, err := keyspace.ConsumerTimerSpan(c.id, tenant); err == nil {
-			r.load(newRunWindow(tspan))
+	if tm := c.firstDue(part); tm != nil {
+		if ikey, err := keyspace.ConsumerInflightKey(c.id, tenant, tm.id); err == nil {
+			r.lookup(ikey)
 		}
 	}
 	if !r.prefetchPending(c, tenant, skip) {
@@ -2809,8 +3005,8 @@ func (r *streamRun) prefetchTenantAt(c *runConsumer, part string, tenant keyspac
 	return !r.missing
 }
 
-// prefetchMembers asks for the counts, due timers, and first pending events
-// of each member of q all at once.
+// prefetchMembers asks for the counts, first due redelivery record, and first
+// pending events of each member of q all at once.
 func (r *streamRun) prefetchMembers(c *runConsumer, q []*schedTenant) bool {
 	for _, st := range q {
 		if _, ok := c.byPart[st.part]; ok {
@@ -2827,9 +3023,9 @@ func (r *streamRun) prefetchMembers(c *runConsumer, q []*schedTenant) bool {
 			return false
 		}
 		r.lookup(key)
-		if st.due > 0 || len(c.timers) > 0 {
-			if tspan, err := keyspace.ConsumerTimerSpan(c.id, tenant); err == nil {
-				r.load(newRunWindow(tspan))
+		if tm := c.firstDue(st.part); tm != nil {
+			if ikey, err := keyspace.ConsumerInflightKey(c.id, tenant, tm.id); err == nil {
+				r.lookup(ikey)
 			}
 		}
 		if st.lag && !r.prefetchPending(c, tenant, c.skipOf(st.part)) {
@@ -2973,7 +3169,7 @@ func (r *streamRun) walkConsumer(c *runConsumer) {
 						return
 					}
 					obs.timers = append(obs.timers, &timer{
-						id: id, part: wt.part, due: f.DueAt, seq: f.Event.Seq, retry: f.RetryWaiting, index: -1,
+						id: id, part: wt.part, due: f.DueAt, visibleAt: f.Event.VisibleAt, seq: f.Event.Seq, retry: f.RetryWaiting, index: -1,
 					})
 				}
 			}

@@ -439,28 +439,24 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 	e.checkConsumer(t, c)
 }
 
-// Randomized model-based checks over EMIT, deliveries, ACK, NAK (delay 0,
-// explicit delay, and jittered backoff), TERM, and clock advances verify (I1),
-// (I2), (I3), round-robin fairness (diff <= 1), oldest-unlocked-first order,
-// due redelivery priority, and both in-process caps in walking mode (64 KiB
-// small thresholds, including held runs past maxScan) and under the normal
-// 16 MiB bound.
+// Randomized model-based checks over immediate and scheduled EMITs, deliveries,
+// ACK, NAK (delay 0, explicit delay, and jittered backoff), TERM, TRUNCATE,
+// ALTER max_inflight_per_tenant, and clock advances verify (I1), (I2), (I3),
+// round-robin fairness (diff <= 1), (visible_at, seq) order across pending
+// events and due redeliveries, and both in-process caps (including reaching
+// the shard limit) in walking mode and under the normal 16 MiB bound.
 func TestTheWalkingSchedulerModelInvariantsHold(t *testing.T) {
 	t.Run("walking", func(t *testing.T) {
 		testport.SetSmallThresholds(true)
 		t.Cleanup(func() { testport.SetSmallThresholds(false) })
-		for _, tc := range []struct {
-			seed      uint64
-			bgTenants int
-			steps     int
-		}{
-			{1, 520, 130},
-			{2, 520, 130},
-			{3, 520, 130},
-			{4, 760, 90},
+		for _, tc := range []schedModelConfig{
+			{seed: 1, bgTenants: 520, steps: 130, wantOverflow: true},
+			{seed: 2, bgTenants: 520, steps: 130, wantOverflow: true},
+			{seed: 3, bgTenants: 520, steps: 130, shardCap: 14, wantOverflow: true},
+			{seed: 4, bgTenants: 760, steps: 90, shardCap: 16, wantOverflow: true},
 		} {
 			t.Run(fmt.Sprint(tc.seed), func(t *testing.T) {
-				runSchedulerModel(t, schedModelConfig{seed: tc.seed, bgTenants: tc.bgTenants, steps: tc.steps, wantOverflow: true})
+				runSchedulerModel(t, tc)
 			})
 		}
 		t.Run("held-burst", func(t *testing.T) {
@@ -469,7 +465,7 @@ func TestTheWalkingSchedulerModelInvariantsHold(t *testing.T) {
 	})
 	t.Run("normal-bound", func(t *testing.T) {
 		testport.SetSmallThresholds(false)
-		runSchedulerModel(t, schedModelConfig{seed: 1, bgTenants: 520, steps: 180, wantOverflow: false})
+		runSchedulerModel(t, schedModelConfig{seed: 1, bgTenants: 520, steps: 160, shardCap: 18, visitCap: 6, wantOverflow: false})
 	})
 }
 

@@ -2478,9 +2478,7 @@ func (c *streamCache) invalidateLocked(lsn logentry.LSN, ranges []commitrequest.
 				upper = append(bytes.Clone(cur.key), 0)
 			}
 			if bytes.Compare(lower, rg.Upper) < 0 && bytes.Compare(rg.Lower, upper) < 0 {
-				c.unlink(cur)
-				delete(c.items, cur.id)
-				c.bytes -= cur.size
+				c.dropLocked(cur)
 				break
 			}
 		}

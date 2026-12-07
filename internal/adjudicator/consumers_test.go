@@ -336,7 +336,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			t.Fatalf("consumer %d: a tenant with %d pending, %d in process, and %d in the DLQ has counts: %v", c.ID, len(ts.pending), len(ts.inflight), len(ts.dlq), ts.hasStats)
 		}
 		if stats.LagCount != uint64(len(ts.pending)) || stats.InflightCount != uint64(len(ts.inflight)) || stats.BlockedKeyCount != uint64(len(ts.locks)) || stats.DLQCount != uint64(len(ts.dlq)) {
-			t.Fatalf("consumer %d: the counts %+v of a tenant do not count its %d pending, %d in process, %d locks, and %d in the DLQ", c.ID, stats, len(ts.pending), len(ts.inflight), len(ts.locks), len(ts.dlq))
+			t.Fatalf("consumer %d part %x: the counts %+v of a tenant do not count its %d pending, %d in process, %d locks, and %d in the DLQ", c.ID, part, stats, len(ts.pending), len(ts.inflight), len(ts.locks), len(ts.dlq))
 		}
 		oldest := int64(0)
 		for _, p := range ts.pending {
@@ -418,8 +418,8 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 	if st.hasMeta && (st.meta.ShardInflightCount != inflight || st.meta.ShardDLQCount != dlqCount || st.meta.ShardDLQBytes != dlqBytes) {
 		t.Fatalf("consumer %d: the counts of the shard %+v do not count %d in process and %d events of %d bytes in the DLQ", c.ID, st.meta, inflight, dlqCount, dlqBytes)
 	}
-	if inflight > MaxShardInflight {
-		t.Fatalf("consumer %d has %d events in process on the shard, more than %d", c.ID, inflight, MaxShardInflight)
+	if inflight > e.a.streams.cons.maxShardInflight {
+		t.Fatalf("consumer %d has %d events in process on the shard, more than %d", c.ID, inflight, e.a.streams.cons.maxShardInflight)
 	}
 	checkSchedulerBudget(t, &e.a.streams.cons)
 	return st
@@ -1158,6 +1158,128 @@ func TestAConsumerDeliversTenThousandEventsOfAShardAtMost(t *testing.T) {
 	e.checkConsumer(t, c)
 }
 
+// At the 10,000 shard in-process limit, thousands of waiting tenants in the
+// ring ahead of a tenant with a due redelivery do not starve that redelivery
+// or make ConsumerDeliver answer More=false, including when a decision hits
+// the shard limit mid-batch.
+func TestADueRedeliveryAtTheShardInflightLimitIsNotStarvedByWaitingTenants(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.AckWaitMicros = time.Hour.Microseconds()
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for range MaxShardInflight {
+		ops = append(ops, e.event(1, "", "e", ""))
+	}
+	e.commitMany(t, ops)
+	all := e.deliverAll(t, c, 12, commitrequest.MaxDeliveredEvents)
+	if len(all) != MaxShardInflight {
+		t.Fatalf("delivered %d events, want %d", len(all), MaxShardInflight)
+	}
+	ops = nil
+	for i := range 6000 {
+		ops = append(ops, e.event(1, fmt.Sprintf("a-%05d", i), "e", ""))
+	}
+	e.commitMany(t, ops)
+	if s := e.a.streams.cons.scheds[c.ID]; s.overflow || s.ring.count != 6000 {
+		t.Fatalf("scheduler overflow=%v ring=%d, want ring mode with 6000 waiting tenants", s.overflow, s.ring.count)
+	}
+	if err := e.settle(t, c, all[0], commitrequest.SettleNak, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: commitrequest.MaxDeliveredEvents})
+	if err != nil || len(ans.Deliveries) != 1 || ans.Deliveries[0].EventID != all[0].EventID || ans.Deliveries[0].DeliverCount != 2 || ans.More {
+		t.Fatalf("delivery at shard limit = %+v, %v, want redelivery of %x and More=false", ans, err, all[0].EventID)
+	}
+
+	// Free one shard slot and make a tenantless retry due at the same time: a
+	// batch of 2 delivers one waiting tenant (reaching the shard limit
+	// mid-decision) and still redelivers the due tenantless event.
+	if err := e.settle(t, c, all[1], commitrequest.SettleAck, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.settle(t, c, all[2], commitrequest.SettleNak, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	ans, err = e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 2})
+	if err != nil || len(ans.Deliveries) != 2 {
+		t.Fatalf("mid-batch shard limit delivery = %+v, %v, want 2 deliveries", ans, err)
+	}
+	hasFirst, hasRetry := false, false
+	for _, d := range ans.Deliveries {
+		if d.DeliverCount == 1 && d.HasTenant {
+			hasFirst = true
+		}
+		if d.EventID == all[2].EventID && d.DeliverCount == 2 {
+			hasRetry = true
+		}
+	}
+	if !hasFirst || !hasRetry {
+		t.Fatalf("mid-batch shard limit deliveries = %+v, want one waiting tenant and the due redelivery", ans.Deliveries)
+	}
+	e.checkConsumer(t, c)
+}
+
+// Within a tenant, due redeliveries and unlocked pending events compete in
+// (visible_at, seq) order: an older pending event whose ordering key was freed
+// goes before a due redelivery of a newer event, and several due redeliveries
+// of the same tenant go by (visible_at, seq) rather than by due_at.
+func TestARedeliveryFollowsVisibleOrderWithPendingAndOtherDueRedeliveries(t *testing.T) {
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	a, b, cc := e.event(1, "x", "e", "k1"), e.event(1, "x", "e", "k1"), e.event(1, "x", "e", "k2")
+	e.mustCommit(t, a, b, cc)
+	ds := e.deliver(t, c, 5)
+	if len(ds) != 2 || ds[0].EventID != a.Event.EventID || ds[1].EventID != cc.Event.EventID {
+		t.Fatalf("initial deliveries = %+v, want A and C", ds)
+	}
+	if err := e.settle(t, c, ds[1], commitrequest.SettleNak, time.Second, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	e.clk.add(2 * time.Second)
+	next := e.deliver(t, c, 1)
+	if len(next) != 1 || next[0].EventID != b.Event.EventID || next[0].DeliverCount != 1 {
+		t.Fatalf("first delivery after B unlocked and C became due = %+v, want older pending B (%x)", next, b.Event.EventID)
+	}
+	after := e.deliver(t, c, 1)
+	if len(after) != 1 || after[0].EventID != cc.Event.EventID || after[0].DeliverCount != 2 {
+		t.Fatalf("second delivery = %+v, want due redelivery of C (%x)", after, cc.Event.EventID)
+	}
+	if err := e.settle(t, c, next[0], commitrequest.SettleAck, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.settle(t, c, after[0], commitrequest.SettleAck, 0, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two due redeliveries of the same tenant with inverted NAK delays still
+	// redeliver in (visible_at, seq) order rather than due_at order.
+	d1, d2 := e.event(1, "x", "e", "k3"), e.event(1, "x", "e", "k4")
+	e.mustCommit(t, d1, d2)
+	pair := e.deliver(t, c, 5)
+	if len(pair) != 2 || pair[0].EventID != d1.Event.EventID || pair[1].EventID != d2.Event.EventID {
+		t.Fatalf("pair deliveries = %+v, want D1 and D2", pair)
+	}
+	if err := e.settle(t, c, pair[0], commitrequest.SettleNak, 5*time.Second, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.settle(t, c, pair[1], commitrequest.SettleNak, time.Second, true); err != nil {
+		t.Fatal(err)
+	}
+	e.clk.add(6 * time.Second)
+	r1 := e.deliver(t, c, 1)
+	if len(r1) != 1 || r1[0].EventID != d1.Event.EventID {
+		t.Fatalf("first of two due redeliveries = %+v, want older D1 (%x)", r1, d1.Event.EventID)
+	}
+	r2 := e.deliver(t, c, 1)
+	if len(r2) != 1 || r2[0].EventID != d2.Event.EventID {
+		t.Fatalf("second of two due redeliveries = %+v, want newer D2 (%x)", r2, d2.Event.EventID)
+	}
+	e.checkConsumer(t, c)
+}
+
 // ringTree keeps its members in increasing order of their tenant parts and
 // collects them in cyclic order from any turn position across splits,
 // borrows, and merges.
@@ -1218,7 +1340,8 @@ func TestTheRingTreeOrdersAndWrapsTheTenants(t *testing.T) {
 type refEventStatus uint8
 
 const (
-	refPending refEventStatus = iota + 1
+	refScheduled refEventStatus = iota + 1
+	refPending
 	refDelivering
 	refRetry
 	refDone
@@ -1246,24 +1369,33 @@ type schedRefModel struct {
 	events           []*refEvent
 	byID             map[[16]byte]*refEvent
 	waitingSinceLast map[string]map[string]bool
+	shardCap         uint64
+	maxTenantCapSeen uint64
 }
 
-func newSchedRefModel() *schedRefModel {
+func newSchedRefModel(shardCap, initialTenantCap uint64) *schedRefModel {
 	return &schedRefModel{
 		byID:             map[[16]byte]*refEvent{},
 		waitingSinceLast: map[string]map[string]bool{},
+		shardCap:         shardCap,
+		maxTenantCapSeen: initialTenantCap,
 	}
 }
 
-func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, op commitrequest.StreamEmit, em commitrequest.AssignedEmit) {
+func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, now int64, op commitrequest.StreamEmit, em commitrequest.AssignedEmit) {
 	t.Helper()
 	tn := keyspace.NoTenant()
 	if op.Event.HasTenant {
 		tn = keyspace.ForTenant(op.Event.Tenant)
 	}
-	pkey, err := keyspace.ConsumerPendingKey(consumerID, tn, em.EmittedAt.UnixMicro(), em.Seq, op.Event.EventID)
+	visAt := em.VisibleAt.UnixMicro()
+	pkey, err := keyspace.ConsumerPendingKey(consumerID, tn, visAt, em.Seq, op.Event.EventID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	status := refPending
+	if visAt > now {
+		status = refScheduled
 	}
 	ev := &refEvent{
 		id:          op.Event.EventID,
@@ -1271,13 +1403,46 @@ func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, op commitreques
 		hasTenant:   op.Event.HasTenant,
 		orderingKey: op.Event.OrderingKey,
 		hasKey:      op.Event.HasOrderingKey,
-		visibleAt:   em.EmittedAt.UnixMicro(),
+		visibleAt:   visAt,
 		seq:         em.Seq,
-		status:      refPending,
+		status:      status,
 		pendingKey:  pkey,
 	}
 	m.events = append(m.events, ev)
 	m.byID[ev.id] = ev
+}
+
+func (m *schedRefModel) promoteAt(now int64) {
+	for _, ev := range m.events {
+		if ev.status == refScheduled && ev.visibleAt <= now {
+			ev.status = refPending
+		}
+	}
+}
+
+func (m *schedRefModel) truncateTenant(tn string) {
+	hasTn := tn != ""
+	for _, ev := range m.events {
+		if ev.hasTenant == hasTn && ev.tenant == tn {
+			ev.status = refDone
+		}
+	}
+	delete(m.waitingSinceLast, tn)
+	for _, wait := range m.waitingSinceLast {
+		delete(wait, tn)
+	}
+}
+
+func (m *schedRefModel) pruneWaiting(t *testing.T, step int, c Consumer, now int64) {
+	t.Helper()
+	picks, _ := m.snapshot(t, step, c, now)
+	for _, wait := range m.waitingSinceLast {
+		for tn := range wait {
+			if picks[tn] == nil {
+				delete(wait, tn)
+			}
+		}
+	}
 }
 
 func (m *schedRefModel) hasExpiredDelivering(now int64) bool {
@@ -1307,14 +1472,15 @@ func (m *schedRefModel) expireAt(now int64, maxDeliver uint64, stillExpired []*t
 }
 
 // snapshot computes the exact set of tenants that have an event they may
-// deliver at now, the expected next event for each such tenant, and the
-// locked ordering keys per tenant, checking both caps and lock uniqueness.
+// deliver at now, the expected next event for each such tenant in (visible_at,
+// seq) order across due redeliveries and unlocked pending events, and the
+// locked ordering keys per tenant.
 func (m *schedRefModel) snapshot(t *testing.T, step int, c Consumer, now int64) (picks map[string]*refEvent, locks map[string]map[string]bool) {
 	t.Helper()
 	var shardInflight uint64
 	tenantInflight := map[string]uint64{}
 	locks = map[string]map[string]bool{}
-	dueRetry := map[string]*refEvent{}
+	picks = map[string]*refEvent{}
 	for _, ev := range m.events {
 		if ev.status != refDelivering && ev.status != refRetry {
 			continue
@@ -1331,30 +1497,23 @@ func (m *schedRefModel) snapshot(t *testing.T, step int, c Consumer, now int64) 
 			locks[ev.tenant][ev.orderingKey] = true
 		}
 		if ev.status == refRetry && ev.dueAt <= now {
-			cur := dueRetry[ev.tenant]
-			if cur == nil || refRetryBefore(ev, cur) {
-				dueRetry[ev.tenant] = ev
+			cur := picks[ev.tenant]
+			if cur == nil || refVisibleBefore(ev, cur) {
+				picks[ev.tenant] = ev
 			}
 		}
 	}
-	if shardInflight > MaxShardInflight {
-		t.Fatalf("step %d: shard has %d events in process, limit is %d", step, shardInflight, MaxShardInflight)
+	if shardInflight > m.shardCap {
+		t.Fatalf("step %d: shard has %d events in process, limit is %d", step, shardInflight, m.shardCap)
 	}
 	for tn, n := range tenantInflight {
-		if tn != "" && n > c.MaxInflightPerTenant {
-			t.Fatalf("step %d: tenant %q has %d events in process, limit is %d", step, tn, n, c.MaxInflightPerTenant)
+		if tn != "" && n > m.maxTenantCapSeen {
+			t.Fatalf("step %d: tenant %q has %d events in process, max limit seen is %d", step, tn, n, m.maxTenantCapSeen)
 		}
 	}
-	picks = map[string]*refEvent{}
-	for tn, ev := range dueRetry {
-		picks[tn] = ev
-	}
-	if shardInflight < MaxShardInflight {
+	if shardInflight < m.shardCap {
 		for _, ev := range m.events {
 			if ev.status != refPending {
-				continue
-			}
-			if _, hasRetry := picks[ev.tenant]; hasRetry {
 				continue
 			}
 			if ev.hasTenant && tenantInflight[ev.tenant] >= c.MaxInflightPerTenant {
@@ -1364,7 +1523,7 @@ func (m *schedRefModel) snapshot(t *testing.T, step int, c Consumer, now int64) 
 				continue
 			}
 			cur := picks[ev.tenant]
-			if cur == nil || refPendingBefore(ev, cur) {
+			if cur == nil || refVisibleBefore(ev, cur) {
 				picks[ev.tenant] = ev
 			}
 		}
@@ -1372,17 +1531,7 @@ func (m *schedRefModel) snapshot(t *testing.T, step int, c Consumer, now int64) 
 	return picks, locks
 }
 
-func refRetryBefore(a, b *refEvent) bool {
-	if a.dueAt != b.dueAt {
-		return a.dueAt < b.dueAt
-	}
-	if a.seq != b.seq {
-		return a.seq < b.seq
-	}
-	return bytes.Compare(a.id[:], b.id[:]) < 0
-}
-
-func refPendingBefore(a, b *refEvent) bool {
+func refVisibleBefore(a, b *refEvent) bool {
 	if a.visibleAt != b.visibleAt {
 		return a.visibleAt < b.visibleAt
 	}
@@ -1420,6 +1569,20 @@ func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consume
 	if d.DeliverCount != want.deliveries+1 {
 		t.Fatalf("step %d: event %x has deliver_count %d, want %d", step, d.EventID, d.DeliverCount, want.deliveries+1)
 	}
+	if want.status == refPending {
+		var shardInflight, tenantInflight uint64
+		for _, ev := range m.events {
+			if ev.status == refDelivering || ev.status == refRetry {
+				shardInflight++
+				if ev.tenant == u {
+					tenantInflight++
+				}
+			}
+		}
+		if shardInflight >= m.shardCap || (d.HasTenant && tenantInflight >= c.MaxInflightPerTenant) {
+			t.Fatalf("step %d: first delivery of %x violated caps (shard=%d/%d tenant=%d/%d)", step, d.EventID, shardInflight, m.shardCap, tenantInflight, c.MaxInflightPerTenant)
+		}
+	}
 	for _, wait := range m.waitingSinceLast {
 		delete(wait, u)
 	}
@@ -1434,7 +1597,7 @@ func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consume
 	want.deliveries = d.DeliverCount
 	want.dueAt = now + d.AckWaitMicros
 	want.receipt = d
-	m.snapshot(t, step, c, now)
+	m.pruneWaiting(t, step, c, now)
 }
 
 // verifyNoDeliverableNow checks invariant (I1) when a decision answers More=false.
@@ -1498,6 +1661,8 @@ type schedModelConfig struct {
 	bgTenants    int
 	heldBurst    int
 	steps        int
+	shardCap     uint64
+	visitCap     int
 	wantOverflow bool
 }
 
@@ -1511,9 +1676,19 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 	c.RetryDelayMinMicros = 1_000_000
 	c.RetryDelayMaxMicros = 4_000_000
 	e := newConsumerEnv(newTestSet().add(c, "#"))
-	m := newSchedRefModel()
+	shardCap := uint64(MaxShardInflight)
+	if cfg.shardCap > 0 {
+		shardCap = cfg.shardCap
+		e.a.streams.cons.maxShardInflight = shardCap
+	}
+	if cfg.visitCap > 0 {
+		e.a.streams.cons.maxVisits = cfg.visitCap
+	}
+	m := newSchedRefModel(shardCap, c.MaxInflightPerTenant)
 
 	commitEmits := func(emits []commitrequest.StreamEmit) {
+		now := e.clk.now.UnixMicro()
+		m.promoteAt(now)
 		for len(emits) > 0 {
 			n := min(len(emits), 500)
 			ops := make([]commitrequest.StreamOp, n)
@@ -1522,7 +1697,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 			}
 			ans := e.mustCommit(t, ops...)
 			for i := range n {
-				m.addEmit(t, c.ID, emits[i], ans.Emits[i])
+				m.addEmit(t, c.ID, now, emits[i], ans.Emits[i])
 			}
 			emits = emits[n:]
 		}
@@ -1558,6 +1733,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 	stepDeliver := func(step, limit, maxDecisions int) {
 		for range maxDecisions {
 			now := e.clk.now.UnixMicro()
+			m.promoteAt(now)
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
 			hadExpired := wasLoaded && m.hasExpiredDelivering(now)
@@ -1591,6 +1767,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 	oneDeliverSteps := func(step, limit, count int) {
 		for range count {
 			now := e.clk.now.UnixMicro()
+			m.promoteAt(now)
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
 			hadExpired := wasLoaded && m.hasExpiredDelivering(now)
@@ -1621,16 +1798,27 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 	}
 
 	for step := range cfg.steps {
-		switch r := rnd.IntN(12); {
+		switch r := rnd.IntN(15); {
 		case r < 4:
 			n := 1 + rnd.IntN(4)
 			emits := make([]commitrequest.StreamEmit, n)
+			now := e.clk.now.UnixMicro()
 			for i := range emits {
 				tn := hot[rnd.IntN(len(hot))]
 				if cfg.bgTenants > 0 && rnd.IntN(5) == 0 {
 					tn = fmt.Sprintf("bg-%04d", rnd.IntN(cfg.bgTenants))
 				}
-				emits[i] = e.event(1, tn, "e", okeys[rnd.IntN(len(okeys))])
+				op := e.event(1, tn, "e", okeys[rnd.IntN(len(okeys))])
+				if rnd.IntN(4) == 0 {
+					after := int64(250_000 * (1 + rnd.IntN(8)))
+					op.Schedule = commitrequest.Schedule{
+						Kind:         commitrequest.ScheduleAt,
+						AtMicros:     now + after,
+						LatestMicros: latestMicros,
+						Token:        rnd.Uint64(),
+					}
+				}
+				emits[i] = op
 			}
 			commitEmits(emits)
 		case r < 8:
@@ -1648,6 +1836,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 			}
 			ev := live[rnd.IntN(len(live))]
 			now := e.clk.now.UnixMicro()
+			m.promoteAt(now)
 			var action commitrequest.SettleAction
 			var delay time.Duration
 			hasDelay := false
@@ -1708,23 +1897,61 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 				}
 				ev.dueAt = inf.DueAt
 			}
-		default:
-			e.clk.add(time.Duration(1+rnd.IntN(4)) * time.Second)
+		case r == 11 || r == 12:
+			e.clk.add(time.Duration(500*(1+rnd.IntN(7))) * time.Millisecond)
 			if rnd.IntN(2) == 0 {
 				now := e.clk.now.UnixMicro()
+				m.promoteAt(now)
 				e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
 				m.expireAt(now, c.MaxDeliver, nil)
 			}
+		case r == 13:
+			tn := hot[rnd.IntN(len(hot))]
+			now := e.clk.now.UnixMicro()
+			m.promoteAt(now)
+			e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: tn != "", Tenant: tn})
+			m.truncateTenant(tn)
+			ten := tenantOf(tn != "", tn)
+			skey, err := keyspace.ConsumerTenantStatsKey(c.ID, ten)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if it := e.a.streams.items[pointID(skey)]; it != nil {
+				t.Fatalf("step %d: after truncate of %q, streamCache still holds statsKey (lsn=%d)", step, tn, it.lsn)
+			}
+		default:
+			c.MaxInflightPerTenant = 1 + uint64(rnd.IntN(5))
+			m.maxTenantCapSeen = max(m.maxTenantCapSeen, c.MaxInflightPerTenant)
+			e.alter(t, c)
 		}
+		m.pruneWaiting(t, step, c, e.clk.now.UnixMicro())
 		checkSchedulerBudget(t, &e.a.streams.cons)
 		m.verifyScanCursors(t, step, e, c)
 		if step == cfg.steps/2 {
+			for _, ev := range m.events {
+				if ev.status == refDelivering && ev.dueAt <= e.clk.now.UnixMicro() {
+					now := e.clk.now.UnixMicro()
+					m.promoteAt(now)
+					e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+					m.expireAt(now, c.MaxDeliver, nil)
+					break
+				}
+			}
 			stepDeliver(step, commitrequest.MaxDeliveredEvents, 200)
-			e.checkConsumer(t, c)
+			cCheck := c
+			cCheck.MaxInflightPerTenant = m.maxTenantCapSeen
+			e.checkConsumer(t, cCheck)
 		}
 	}
+	e.clk.add(5 * time.Second)
+	now := e.clk.now.UnixMicro()
+	m.promoteAt(now)
+	e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+	m.expireAt(now, c.MaxDeliver, nil)
 	stepDeliver(cfg.steps, commitrequest.MaxDeliveredEvents, 400)
-	st := e.checkConsumer(t, c)
+	cCheck := c
+	cCheck.MaxInflightPerTenant = m.maxTenantCapSeen
+	st := e.checkConsumer(t, cCheck)
 	var gotPending, gotInflight, gotDLQ int
 	for _, ts := range st.tenants {
 		gotPending += len(ts.pending)
@@ -1740,7 +1967,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 			wantInflight++
 		case refDLQ:
 			wantDLQ++
-		case refDone:
+		case refScheduled, refDone:
 		}
 	}
 	if gotPending != wantPending || gotInflight != wantInflight || gotDLQ != wantDLQ {
@@ -1748,14 +1975,20 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 	}
 }
 
-// Random sequences of EMIT, deliveries, ACK, NAK, TERM, and clock advances
-// under the normal scheduler budget obey invariants (I1), (I2), and (I3),
-// round-robin fairness (diff <= 1), oldest-unlocked-first order, due
-// redelivery priority, and both in-process caps.
+// Random sequences of immediate and scheduled EMITs, deliveries, ACK, NAK,
+// TERM, TRUNCATE, ALTER max_inflight_per_tenant, and clock advances under the
+// normal scheduler budget and at the shard in-process limit obey invariants
+// (I1), (I2), and (I3), round-robin fairness (diff <= 1), (visible_at, seq)
+// delivery order across pending events and due redeliveries, and both caps.
 func TestTheSchedulerModelInvariantsHold(t *testing.T) {
-	for _, seed := range []uint64{1, 2, 3} {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) {
-			runSchedulerModel(t, schedModelConfig{seed: seed, bgTenants: 8, steps: 250})
+	for _, tc := range []schedModelConfig{
+		{seed: 1, bgTenants: 8, steps: 260},
+		{seed: 2, bgTenants: 8, steps: 260},
+		{seed: 3, bgTenants: 24, steps: 260, shardCap: 8, visitCap: 4},
+		{seed: 4, bgTenants: 28, steps: 260, shardCap: 10, visitCap: 5},
+	} {
+		t.Run(fmt.Sprint(tc.seed), func(t *testing.T) {
+			runSchedulerModel(t, tc)
 		})
 	}
 }

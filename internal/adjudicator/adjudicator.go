@@ -150,17 +150,19 @@
 // A ConsumerDeliver makes the deliveries of a Consumer. The scheduler of the
 // Consumer visits the tenants of the shard in the cyclic order of their keys
 // from an in-memory cursor, and holds the deadline of each event in delivery
-// or waiting for a redelivery. At each tenant, a due redelivery wins over the
-// scan of the events that wait for a first delivery: max_inflight_per_tenant
-// and MaxShardInflight gate only a first delivery, because a redelivery
-// already holds an in-process place, so the deliveries go on when every place
-// waits for a redelivery. Without a due redelivery, a decision takes the
-// oldest event of the tenant, by visible_at and seq, whose ordering key no
-// event in process holds. A decision reads a bounded number of keys: the scan
-// of a tenant goes on from a cursor past the events whose ordering keys are
-// held, and a decision that reaches the read bound keeps the cursor on that
-// tenant so the next decision resumes there. An entry that releases an
-// ordering key of the tenant, or adds an event below the cursor, resets it.
+// or waiting for a redelivery. At each tenant, the candidates are its due
+// redeliveries and, when max_inflight_per_tenant and MaxShardInflight allow a
+// first delivery, its oldest event that waits and whose ordering key no event
+// in process holds; a decision delivers the candidate with the smallest
+// visible_at and seq. Because max_inflight_per_tenant and MaxShardInflight
+// gate only a first delivery, due redeliveries still go out when either cap
+// blocks first deliveries, and at MaxShardInflight a decision visits directly
+// the tenants that have due redeliveries in cyclic key order from the cursor.
+// A decision reads a bounded number of keys: the scan of a tenant goes on from
+// a cursor past the events whose ordering keys are held, and a decision that
+// reaches the read bound keeps the cursor on that tenant so the next decision
+// resumes there. An entry that releases an ordering key of the tenant, or adds
+// an event below the cursor, resets it.
 // While the active tenants of the schedulers of the shard fit within their
 // memory budget (16 MiB, and 64 KiB with the small thresholds of the
 // test-only build), the scheduler holds them in a key-ordered ring and parks

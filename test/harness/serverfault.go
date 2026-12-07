@@ -102,8 +102,13 @@ type serverLife struct {
 	// engineFlip changes one bit of a committed file of the storage engine
 	// of the Table / State layer before the life starts. Then the life
 	// stops with data_corrupted, when it read the bit, or ends without a
-	// stop, and reads what the life before it read. It needs restore. A
-	// write of the life can merge the file into other files, and remove it.
+	// stop, and reads what the life before it read. When its reads do not
+	// read the bit, the stop that SIGTERM begins can read it, and stop with
+	// data_corrupted: an entry that the server commits by itself, such as
+	// one that makes a scheduled event visible, makes the checkpoint of that
+	// stop write the shard of the file, and a step after that write, such as
+	// a merge, can read the file. It needs restore. A write of the life can
+	// merge the file into other files, and remove it.
 	engineFlip *Flip
 	// columnarFlip changes one bit of a part of the Columnar Store before
 	// the life starts, as engineFlip changes a file of the storage engine.
@@ -454,7 +459,10 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	if err != nil {
 		return Stop{}, nil, 0, err
 	}
-	var loadErr error
+	var (
+		loadErr    error
+		terminated bool
+	)
 	if !life.clockAt.IsZero() && p.addr != "" {
 		// The server served with its clock stopped at clockAt: a jump of
 		// its clock.
@@ -476,6 +484,15 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 		}
 	case life.want == "":
 		loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.reads(i), l.rec)
+		if loadErr == nil && (life.engineFlip != nil || life.columnarFlip != nil) {
+			// A changed bit that no request of the life read can land in the
+			// stop that SIGTERM begins: the checkpoint of that stop writes
+			// each shard that an entry of the life changed, and a step after
+			// that write, such as a merge, can read the changed file. When
+			// the server answered every request of the life, the stop after
+			// SIGTERM is a stop that SIGTERM began.
+			terminated, loadErr = answeredAll(l.rec.history(), i)
+		}
 		if loadErr == nil && life.sqlCLIPagination {
 			if target, ok := pickSQLCLIPageTarget(l.run.seed, l.plan, l.rec.history(), i); ok {
 				var c *control
@@ -521,6 +538,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	if err = errors.Join(loadErr, err); err != nil {
 		return Stop{}, nil, 0, err
 	}
+	stop.Terminated = terminated && stop.Stopped
 	trace, err := readTrace(tracePath)
 	if err != nil {
 		return Stop{}, nil, 0, err
@@ -531,6 +549,21 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	}
 	l.scenes.Add(counted)
 	return stop, trace, jumps, nil
+}
+
+// answeredAll reports whether the server answered every request of life in
+// the history h: no request of the life has an outcome that is not known.
+func answeredAll(h []Event, life int) (bool, error) {
+	ops, err := Ops(h)
+	if err != nil {
+		return false, fmt.Errorf("read the history: %w", err)
+	}
+	for _, op := range ops {
+		if op.Request != nil && op.Request.Life == life && op.Outcome == Unknown {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // flipServerFrame changes one bit of a frame in frames, as flipFrame does.

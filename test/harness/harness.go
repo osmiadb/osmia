@@ -295,6 +295,10 @@ var fixedSeeds = []Seed{
 	1,
 	2,
 	3,
+	// The faults: after a change of a bit of a data file that no read of
+	// the life read, the stop that SIGTERM began read the bit, and stopped
+	// with data_corrupted after the line of server_stopping. The stop check
+	// took that stop as a stop by itself.
 	0x5eed,
 	20261130,
 	0xdeadbeefcafe,

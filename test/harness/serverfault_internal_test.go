@@ -307,3 +307,38 @@ func TestAKillWhileTheScenesAreWrittenLeavesNoPartOfTheFile(t *testing.T) {
 		t.Errorf("after the write, the file %s.tmp exists: %v", path, err)
 	}
 }
+
+// The harness takes a stop after its SIGTERM as a stop that SIGTERM began
+// only when the server answered every request of the life. A request whose
+// outcome is not known can have ended in a stop by itself before SIGTERM.
+// The requests of the other lives do not count.
+func TestTheServerAnsweredEveryRequestOfALifeOnlyWhenNoOutcomeIsUnknown(t *testing.T) {
+	answered := func(h []Event, life int) bool {
+		t.Helper()
+		ok, err := answeredAll(h, life)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	h := queryHistory("SELECT k FROM ex ORDER BY k", StringValue("a"), StringValue("b"))
+	if !answered(h, 2) {
+		t.Error("a life whose requests all succeeded has a request without an answer")
+	}
+	failed := &Request{Method: MethodQuery, Life: 2, Steps: []Step{{SQL: "SELECT * FROM d0"}}}
+	h = append(h,
+		Event{Index: len(h), Op: 2, Type: typeInvoke, Request: failed},
+		Event{Index: len(h) + 1, Op: 2, Type: string(Fail), Code: "not_found", Reason: "OBJECT_NOT_FOUND"},
+	)
+	if !answered(h, 2) {
+		t.Error("a request that failed with an answer of the server has no answer")
+	}
+	cut := &Request{Method: MethodQuery, Life: 2, Steps: []Step{{SQL: "SELECT k FROM ex ORDER BY k"}}}
+	h = append(h, Event{Index: len(h), Op: 3, Type: typeInvoke, Request: cut})
+	if answered(h, 2) {
+		t.Error("a request without an end has an answer")
+	}
+	if !answered(h, 1) {
+		t.Error("a request of another life without an end counts for the life")
+	}
+}

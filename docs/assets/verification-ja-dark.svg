@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 468" width="920" height="468" role="img" aria-label="多層検証パイプラインと照合オラクル">
+  <defs>
+    <filter id="soft-shadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="rgba(0, 0, 0, 0.28)"/>
+    </filter>
+    <marker id="arr-brand" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="#6c8cff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-read" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="#4cd4c7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Ubuntu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Hiragino Sans', 'Noto Sans JP', sans-serif; }
+    .mono { font-family: 'Ubuntu Sans Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+
+  <!-- Outer Canvas -->
+  <rect x="0.75" y="0.75" width="918.5" height="466.5" rx="16" fill="#0d1117" stroke="#232e42" stroke-width="1.2"/>
+
+  <!-- Header & Legend -->
+  <text x="36" y="40" fill="#f1f5f9" font-size="14" font-weight="700">多層検証パイプラインと照合オラクル</text>
+  <circle cx="566" cy="36" r="4" fill="#6c8cff"/>
+  <text x="578" y="40" fill="#a8bfff" font-size="11.5" font-weight="600">構造検査・障害注入</text>
+  <circle cx="734" cy="36" r="4" fill="#4cd4c7"/>
+  <text x="746" y="40" fill="#8beae0" font-size="11.5" font-weight="600">独立オラクル・定期実行</text>
+
+  <!-- Stage 1: Single-Source Codegen & Compile-Time Guards -->
+  <rect x="36" y="58" width="848" height="110" rx="12" fill="#121824" stroke="#1f293b" stroke-width="1"/>
+  <text x="54" y="80" fill="#f1f5f9" font-size="12.2" font-weight="700">1. 単一正本コード生成とビルド時の構造検査</text>
+  <text x="866" y="80" text-anchor="end" fill="#94a3b8" font-size="10.8" class="mono">defs/ · proto/ · tools/*</text>
+
+  <rect x="54" y="92" width="194" height="62" rx="9" fill="#161e2e" stroke="#2a3852" stroke-width="1"/>
+  <text x="151" y="118" text-anchor="middle" fill="#a8bfff" font-size="11.5" font-weight="700" class="mono">defgen</text>
+  <text x="151" y="138" text-anchor="middle" fill="#94a3b8" font-size="10.2">API・SQL・エラーの単一正本</text>
+
+  <rect x="260" y="92" width="194" height="62" rx="9" fill="#161e2e" stroke="#2a3852" stroke-width="1"/>
+  <text x="357" y="118" text-anchor="middle" fill="#a8bfff" font-size="11.5" font-weight="700" class="mono">detcheck · testcheck</text>
+  <text x="357" y="138" text-anchor="middle" fill="#94a3b8" font-size="10.2">State Machine とテストの決定論</text>
+
+  <rect x="466" y="92" width="194" height="62" rx="9" fill="#161e2e" stroke="#2a3852" stroke-width="1"/>
+  <text x="563" y="118" text-anchor="middle" fill="#a8bfff" font-size="11.5" font-weight="700" class="mono">msgcheck · depcheck</text>
+  <text x="563" y="138" text-anchor="middle" fill="#94a3b8" font-size="10.2">データ漏洩遮断・純 Go 制限</text>
+
+  <rect x="672" y="92" width="194" height="62" rx="9" fill="#161e2e" stroke="#2a3852" stroke-width="1"/>
+  <text x="769" y="118" text-anchor="middle" fill="#a8bfff" font-size="11.5" font-weight="700" class="mono">archcheck · doccheck</text>
+  <text x="769" y="138" text-anchor="middle" fill="#94a3b8" font-size="10.2">層境界と文書内 SQL を検査</text>
+
+  <!-- Stage 1 -> Stage 2 arrow -->
+  <line x1="158" y1="168" x2="158" y2="192" stroke="#6c8cff" stroke-width="1.8" marker-end="url(#arr-brand)"/>
+
+  <!-- Stage 2: Multi-Axis Load -->
+  <rect x="36" y="196" width="244" height="176" rx="12" fill="#161e2e" stroke="#2a3852" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="54" y="220" fill="#f1f5f9" font-size="12.2" font-weight="700">2. 多軸マトリクス負荷</text>
+  <text x="54" y="237" fill="#94a3b8" font-size="10.2">全組み合わせで同一結果を検証</text>
+
+  <rect x="52" y="248" width="212" height="32" rx="7" fill="#111827" stroke="#26344d" stroke-width="1"/>
+  <text x="158" y="268" text-anchor="middle" fill="#cbd5e1" font-size="10.6" font-weight="600" class="mono">gRPC  ×  HTTP/JSON</text>
+
+  <rect x="52" y="286" width="212" height="32" rx="7" fill="#111827" stroke="#26344d" stroke-width="1"/>
+  <text x="158" y="306" text-anchor="middle" fill="#cbd5e1" font-size="10.6" font-weight="600">--in-memory  ×  ディスク</text>
+
+  <rect x="52" y="324" width="212" height="32" rx="7" fill="#111827" stroke="#26344d" stroke-width="1"/>
+  <text x="158" y="344" text-anchor="middle" fill="#cbd5e1" font-size="10.2" font-weight="600">一括 × 対話型 · 内部閾値の極小化</text>
+
+  <!-- Stage 2 -> Stage 3 arrow -->
+  <line x1="280" y1="284" x2="304" y2="284" stroke="#6c8cff" stroke-width="2" marker-end="url(#arr-brand)"/>
+
+  <!-- Stage 3: Deterministic Fault Harness -->
+  <rect x="308" y="196" width="276" height="176" rx="12" fill="#15203d" stroke="#334d94" stroke-width="1.3" filter="url(#soft-shadow)"/>
+  <text x="326" y="220" fill="#a8bfff" font-size="12.2" font-weight="700">3. 決定論的ハーネスと障害注入</text>
+  <text x="326" y="237" fill="#cbd5e1" font-size="10.2">種 (seed) で再現する環境障害を注入</text>
+
+  <rect x="324" y="248" width="244" height="32" rx="7" fill="#0f172b" stroke="#283c73" stroke-width="1"/>
+  <text x="446" y="268" text-anchor="middle" fill="#f1f5f9" font-size="10.6" font-weight="600">SIGKILL・全 write / fsync 境界停止</text>
+
+  <rect x="324" y="286" width="244" height="32" rx="7" fill="#0f172b" stroke="#283c73" stroke-width="1"/>
+  <text x="446" y="306" text-anchor="middle" fill="#f1f5f9" font-size="10.6" font-weight="600">ディスク I/O 障害・確定バイト破損</text>
+
+  <rect x="324" y="324" width="244" height="32" rx="7" fill="#0f172b" stroke="#283c73" stroke-width="1"/>
+  <text x="446" y="344" text-anchor="middle" fill="#f1f5f9" font-size="10.6" font-weight="600">OS 時計の進み/戻り・通信途中切断</text>
+
+  <!-- Stage 3 -> Stage 4 arrow -->
+  <line x1="584" y1="284" x2="608" y2="284" stroke="#4cd4c7" stroke-width="2" marker-end="url(#arr-read)"/>
+
+  <!-- Stage 4: Independent Oracles -->
+  <rect x="612" y="196" width="272" height="176" rx="12" fill="#102830" stroke="#236168" stroke-width="1.3" filter="url(#soft-shadow)"/>
+  <text x="630" y="220" fill="#8beae0" font-size="12.2" font-weight="700">4. 独立オラクルによる照合</text>
+  <text x="630" y="237" fill="#cbd5e1" font-size="10.2">復旧後に 3 つすべての照合を通過</text>
+
+  <rect x="628" y="248" width="240" height="32" rx="7" fill="#161e2e" stroke="#236168" stroke-width="1"/>
+  <text x="748" y="268" text-anchor="middle" fill="#f1f5f9" font-size="10.6" font-weight="600">直列実行オラクルとの結果一致</text>
+
+  <rect x="628" y="286" width="240" height="32" rx="7" fill="#161e2e" stroke="#236168" stroke-width="1"/>
+  <text x="748" y="306" text-anchor="middle" fill="#f1f5f9" font-size="10.6" font-weight="600">空再生とチェックポイント再生一致</text>
+
+  <rect x="628" y="324" width="240" height="32" rx="7" fill="#161e2e" stroke="#236168" stroke-width="1"/>
+  <text x="748" y="344" text-anchor="middle" fill="#f1f5f9" font-size="10.6" font-weight="600">索引・テナント隔離・出力不変条件</text>
+
+  <!-- Bottom Meta-Verification & Continuous Search -->
+  <rect x="36" y="388" width="416" height="54" rx="10" fill="#161e2e" stroke="#334d94" stroke-width="1.1" stroke-dasharray="4 3"/>
+  <text x="54" y="410" fill="#a8bfff" font-size="11.3" font-weight="700">5. 故意の欠陥注入によるオラクル検証 (defect_test)</text>
+  <text x="54" y="429" fill="#94a3b8" font-size="10.2">State Machine に欠陥を仕込み、オラクルが見抜くことを検証</text>
+
+  <rect x="468" y="388" width="416" height="54" rx="10" fill="#102830" stroke="#236168" stroke-width="1.1"/>
+  <text x="486" y="410" fill="#8beae0" font-size="11.3" font-weight="700">6. 定期ストレステストと並列ファジング (stress · fuzz)</text>
+  <text x="486" y="429" fill="#cbd5e1" font-size="10.2">1 日 4 回の新 seed 実行と日次ファジングで失敗時に自動起票</text>
+</svg>

@@ -2,4 +2,4 @@ blank_issues_enabled: false
 contact_links:
   - name: Rules for issues and milestones
     url: https://github.com/osmiadb/osmia/blob/main/CONTRIBUTING.md
-    about: Read these rules before you create an issue.
+    about: Rules for development issues and milestones (not required for Discussion questions or feedback).

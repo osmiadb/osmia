@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/numeric"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 )
 
@@ -116,7 +117,7 @@ func (id ID) Value(kind types.Kind) (v types.Value, ok bool) {
 		}
 		return types.Int64Value(n), true
 	case types.Uint64:
-		n, err := strconv.ParseUint(id.s, 10, 64)
+		n, err := numeric.ParseUint64(id.s)
 		if err != nil || strconv.FormatUint(n, 10) != id.s {
 			return types.Value{}, false
 		}

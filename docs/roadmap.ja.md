@@ -358,7 +358,7 @@ SDK の契約テストは、[公式 SDK の契約](design/sdk.ja.md)を確かめ
 | | [20：Schedule と、Consumer の一時停止](#milestone-20schedule-とconsumer-の一時停止) | 18 | 13〜15、19 | [Schedule](design/schedules.ja.md)、[Consumer](design/consumers.ja.md)、[SQL](design/sql.ja.md) |
 | 4：永続性の運用 | [21：ディスクの空き](#milestone-21ディスクの空き) | 14、18、20 | 15、19、23、24、26、34 | [運用](design/operations.ja.md) |
 | | [22：バックアップと復元](#milestone-22バックアップと復元) | 21 | 15、19、23、24、26、34 | [運用](design/operations.ja.md) |
-| 5：認証、権限、観測 | [23：認証と権限](#milestone-23認証と権限) | 15、19、20 | 21、22 | [認証と権限](design/security.ja.md) |
+| 5：認証、権限、観測 | [23：認証と権限](#milestone-23認証と権限) | 15、19、20 | 21、22 | [認証と権限](design/security.ja.md)、[CLI](design/cli.ja.md) |
 | | [24：外部の JWT](#milestone-24外部の-jwt) | 23 | 21、22、25〜28、30、34 | [認証と権限](design/security.ja.md) |
 | | [25：実行中のクエリと文の統計](#milestone-25実行中のクエリと文の統計) | 20、22、23 | 24、26〜28、34 | [システムビュー](design/system-views.ja.md) |
 | 6：ジョブとマイグレーション | [26：ジョブと、バックグラウンドの DDL](#milestone-26ジョブとバックグラウンドの-ddl) | 15、20、23 | 21、22、24、25、34 | [ジョブ](design/jobs.ja.md) |
@@ -1120,6 +1120,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * システムビューの閲覧範囲と、`/metrics` の認証（[システムビューの閲覧範囲](design/security.ja.md#システムビューの閲覧範囲)、[エンドポイントと認証](design/operations.ja.md#エンドポイントと認証)）。
 * 監査（[監査](design/errors-and-logs.ja.md#監査)）。
 * リモート操作コマンドの、`--token`、`--tls-ca`、`--insecure`（[リモート操作コマンド共通](design/cli.ja.md#リモート操作コマンド共通)）。
+* `osmia ready`（[`osmia ready`](design/cli.ja.md#osmia-ready)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
 * これまでに作ったすべての文と RPC（通常テーブル、Append-Only テーブル、オンライン `ALTER TABLE`、Stream、Consumer、Schedule、`Consume`、`Settle`、`Control`）の、権限と監査。
 
 **後に回すもの**
@@ -1136,6 +1137,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 権限の変更と失効が、定めた時点で効く（[権限の変更・失効が効くタイミング](design/security.ja.md#権限の変更失効が効くタイミング)）。Consumer の `CONSUME` 取り消しによる `Consume` ストリーム切断、および期限切れ（仮想時計）を含む。
 * 出力の照合の目印に、トークンの値を加える。トークンの値が、システムビューと、冪等キーのために記録した応答にも現れないことを、適合テストで確かめる。
 * `localhost` 以外で待ち受けるときの、起動の条件を確かめる。
+* `osmia ready` が、起動中（`503`）と停止中のサーバーに対して終了コード `1` を返し、準備完了したサーバー（認証有効の構成と TLS 構成を含む）に対して認証なしで終了コード `0` を返すこと、`--token`（`OSMIA_TOKEN`）を指定してもリクエストにトークンの値を送らないこと、および `--tenant`（`OSMIA_TENANT`）と `--tls-ca`・`--insecure` の同時指定を終了コード `3` で断ることを確かめる。
 
 ### Milestone 24：外部の JWT
 

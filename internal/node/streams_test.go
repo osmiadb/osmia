@@ -23,7 +23,8 @@ import (
 )
 
 // streamNode opens a node in memory on clk, with the metrics in reg when it
-// is not nil, and leads. It closes the node at the end of the test.
+// is not nil, and leads. It returns when every goroutine of the node waits.
+// It closes the node at the end of the test.
 func streamNode(t *testing.T, clk clock.Clock, reg *metrics.Registry) *Node {
 	t.Helper()
 	h, _, codes := testHalter()
@@ -42,6 +43,11 @@ func streamNode(t *testing.T, clk clock.Clock, reg *metrics.Registry) *Node {
 	if _, err := n.Lead(t.Context()); err != nil {
 		t.Fatalf("lead: %v", err)
 	}
+	// Lead starts the removal of the expired idempotency records, whose
+	// first round takes a snapshot of every Data Shard. A snapshot after the
+	// next expiry wakes the pass, so the round ends here, before a test moves
+	// the clock.
+	synctest.Wait()
 	return n
 }
 
@@ -769,6 +775,9 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 			if _, err := n.Lead(t.Context()); err != nil {
 				t.Fatalf("lead: %v", err)
 			}
+			// The first removal of the expired idempotency records ends
+			// before the test moves the clock, as in streamNode.
+			synctest.Wait()
 			return n
 		}
 		n := open()

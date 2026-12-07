@@ -381,16 +381,21 @@ func TestTruncateAndDropEraseTheBytesOfAnAppendOnlyTable(t *testing.T) {
 // The TTL of an Append-Only table removes the bytes of the rows of a day
 // that passed it from the files of the data directory, and the bytes of a
 // later day stay. The days of the rows are before and after the time of the
-// test, and a restart makes the leader run a round of the TTL.
+// test, and inside the TTL of the table when the test appends them and finds
+// their bytes, so no round of the TTL removes them before. Then SET TTL
+// makes the TTL shorter, so that the earlier day passed it, and a restart
+// makes the leader run a round of the TTL.
 func TestTheTTLErasesTheBytesOfTheDaysThatPassedIt(t *testing.T) {
 	parallel(t)
 	e := startErasureServer(t)
-	e.cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE metrics (at TIMESTAMP, body BYTES, note STRING, TIME INDEX (at)) TTL at + INTERVAL '1 day'"))
-	expired := e.appendRows(t, "metrics", "", time.Date(2000, 1, 1, 12, 0, 0, 0, time.UTC), erasureFlushRows)
+	e.cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE metrics (at TIMESTAMP, body BYTES, note STRING, TIME INDEX (at)) TTL at + INTERVAL '36500 days'"))
+	earlier := time.Date(2000, 1, 1, 12, 0, 0, 0, time.UTC)
+	expired := e.appendRows(t, "metrics", "", earlier, erasureFlushRows)
 	later := e.appendRows(t, "metrics", "", osClock.Now().Add(7*24*time.Hour), erasureFlushRows)
-	e.checkStored(t, "the day that passed the TTL", expired)
+	e.checkStored(t, "the earlier day", expired)
 	e.checkStored(t, "the later day", later)
-	expired = append(expired, e.appendRecent(t, "metrics", "", time.Date(2000, 1, 1, 12, 0, 0, 0, time.UTC))...)
+	expired = append(expired, e.appendRecent(t, "metrics", "", earlier)...)
+	e.cl.execDDL(t, sqlStep("ALTER TABLE metrics SET TTL at + INTERVAL '1 day'"))
 	e.stop(t)
 	e.start(t)
 	deadline := osClock.Now().Add(erasurePatience)

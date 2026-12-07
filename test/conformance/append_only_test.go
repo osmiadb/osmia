@@ -614,7 +614,10 @@ func TestAnAppendIntoADroppedTableFailsWithObjectNotFound(t *testing.T) {
 // system.tables shows the kind, the TIME INDEX, the TTL, and the rows of an
 // Append-Only table, system.table_tenants the rows of each tenant,
 // system.indexes its indexes with no version of the encoding of their keys,
-// and system.constraints its CHECK constraints, with no primary key.
+// and system.constraints its CHECK constraints, with no primary key. The
+// rows are within the TTL, so a move of the clock between the appends, which
+// runs the changes that the time makes on a server with --in-memory, leaves
+// them.
 func TestTheSystemViewsShowAnAppendOnlyTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -625,8 +628,12 @@ func TestTheSystemViewsShowAnAppendOnlyTable(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createOrderFacts+" TTL occurred_at + INTERVAL '180 days'"))
-			cl.batchIn(t, "t1", sqlStep("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (?, 1, 1), (?, 2, 2)", epochAt(daySeconds), epochAt(2*daySeconds)))
-			cl.batchIn(t, "t2", sqlStep("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (?, 3, 3)", epochAt(daySeconds)))
+			now := osClock.Now().Unix()
+			cl.batchIn(t, "t1", sqlStep("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (?, 1, 1), (?, 2, 2)", epochAt(now), epochAt(now+daySeconds)))
+			if c.configuration == configInMemory {
+				advance(t, cl, time.Second)
+			}
+			cl.batchIn(t, "t2", sqlStep("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (?, 3, 3)", epochAt(now)))
 			str := stringValue
 			cl.checkBoth(t, "SELECT table_name, tenant_column, row_count, size_bytes > 0 AS sized, table_kind, time_index_column, ttl_interval FROM system.tables", nil,
 				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "tenant_column", Type: "Nullable(STRING)"}, {Name: "row_count", Type: "UINT64"}, {Name: "sized", Type: "BOOL"}, {Name: "table_kind", Type: "STRING"}, {Name: "time_index_column", Type: "Nullable(STRING)"}, {Name: "ttl_interval", Type: "Nullable(INTERVAL)"}},

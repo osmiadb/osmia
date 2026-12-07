@@ -1,6 +1,7 @@
 package harness_test
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -136,4 +137,31 @@ func TestSeedSelection(t *testing.T) {
 			t.Fatalf("invalid -seed called newSeed %d times, want 0", calls)
 		}
 	})
+}
+
+// TestTheShortRunPartsTakeEachFixedSeedOnce checks that the parts k/n of
+// the fixed seeds, for k from 0 to n-1, take each fixed seed once, and that
+// -short-part refuses a part that is not k/n with 0 <= k < n.
+func TestTheShortRunPartsTakeEachFixedSeedOnce(t *testing.T) {
+	fixed := harness.FixedSeeds()
+	for n := 1; n <= len(fixed)+1; n++ {
+		var all []harness.Seed
+		for k := range n {
+			part, err := shortRunPart(fixed, fmt.Sprintf("%d/%d", k, n))
+			if err != nil {
+				t.Fatalf("the part %d/%d: %v", k, n, err)
+			}
+			all = append(all, part...)
+		}
+		slices.Sort(all)
+		want := slices.Sorted(slices.Values(fixed))
+		if !slices.Equal(all, want) {
+			t.Errorf("the parts of %d take the seeds %v, want each fixed seed once: %v", n, all, want)
+		}
+	}
+	for _, part := range []string{"", "2/2", "-1/2", "0/0", "1", "a/b", "0/2x", "01/2"} {
+		if _, err := shortRunPart(fixed, part); err == nil {
+			t.Errorf("the part %q was taken, want an error", part)
+		}
+	}
 }

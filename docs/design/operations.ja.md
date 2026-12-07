@@ -15,7 +15,7 @@
 
 * 引数なしで実行すると、サーバーとして起動する。CLI の操作は、`osmia sql` や `osmia restore` のようにサブコマンドで行う。
 * サーバーと CLI は 1 つのバイナリ `osmia` にまとめる。データディレクトリを直接操作するサブコマンド（`restore`、`status`、`upgrade-check`、`create-admin-token`）はストレージエンジンを必要とし、バイナリを分けると利用者が使い分けを覚える負担が増えるためである。
-* リモートサーバーを操作するサブコマンド（`sql`、`ui`、`migrate up`、`migrate status`、`schema inspect`、`jobs`、`dlq`、`cluster`、`finalize`）は、公開している gRPC API だけを使い、内部専用の口を持たない。
+* リモートサーバーを操作するサブコマンド（`sql`、`ui`、`migrate up`、`migrate status`、`schema inspect`、`export`、`import`、`jobs`、`dlq`、`cluster`、`finalize`、`ready`）は、公開している API（gRPC API と [`/readyz`](#エンドポイントと認証)）だけを使い、内部専用の口を持たない。
 * `migrate diff`、`migrate new`、`migrate rebase`、`migrate validate` は、サーバーにも、データディレクトリにも、触れない。同じバイナリの中のエンジンを、メモリだけで動かす（[マイグレーション](migrations.ja.md#全体の形)）。
 * データディレクトリの既定値はカレントディレクトリの `./osmia-data` とし、OS の一時ディレクトリは使わない。
 * 設定は、コマンドラインのフラグ、環境変数、設定ファイルで渡せる。優先順位はフラグ、環境変数、設定ファイルの順とする。
@@ -101,6 +101,7 @@
 * `/readyz` が `200` を返すのは、`server_started` の行を書いた後である（[`event` の一覧](errors-and-logs.ja.md#event-の一覧)）。
 * `/readyz` は、オーケストレータとロードバランサに「このノードは構成の一員としてリクエストを受け付け、API / Router 層で担当シャードへ転送できる」ことを伝える。特定の Data Shard の一時的な遅延や障害だけでノード全体を `503` にしないことで、健全な他シャードのリクエストがロードバランサから外れる巻き添えを防ぐ（個別のシャード状態は `system.shards` と `/metrics` で監視する）。
 * `DISK_FULL` の間も、`/readyz` は `200` を返す。読み取りと、空きを作る削除は続けられる。ロードバランサから外すと、書き込みのクライアントは、理由の分かる `DISK_FULL` の代わりに、接続の失敗を受けることになるためである。
+* シェルや `curl` を持たない最小コンテナイメージ（distroless など）の内部から準備完了を確かめるヘルスチェック（Docker Compose の `healthcheck` など）には、`/readyz` を呼び出す [`osmia ready`](cli.ja.md#osmia-ready) を使う。公式コンテナイメージには固定の `HEALTHCHECK` を埋め込まない。待ち受けアドレスや TLS の変更、および長い WAL の再生中に、固定の検査が失敗してコンテナが異常と判定されたり再起動されたりするのを防ぐためである。
 * `/metrics` はオブジェクト名や稼働量を含むため、認証有効時は `monitor` または `admin` ロールのトークンを必須とする（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
 * `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標は `system.table_tenants`、`system.stream_tenants`、`system.consumer_tenants` で参照する（[システムビュー](system-views.ja.md)）。
 

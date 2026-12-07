@@ -425,3 +425,19 @@ func TestTheChecksOfTheConsumersTakeAnExpiryOverAnACKOfAnUnknownOutcome(t *testi
 		t.Fatalf("the checks of the Consumers report %v for a delivery whose deadline passed, and an ACK of an unknown outcome", vs)
 	}
 }
+
+// A Settle of a NAK whose outcome is unknown does not explain the end of a
+// delivery whose deadline passed either.
+func TestTheChecksOfTheConsumersTakeAnExpiryOverANAKOfAnUnknownOutcome(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.c.consumes = append(h.c.consumes, ConsumeRecord{Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
+		Actions: []Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: SettleNak}}, Outcome: Unknown,
+	}})
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.now += 2e6
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now-1e6, true))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for a delivery whose deadline passed, and a NAK of an unknown outcome", vs)
+	}
+}

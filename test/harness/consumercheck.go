@@ -179,10 +179,8 @@ type settleAct struct {
 
 // consumerChecker holds what the checks of the Consumers read.
 type consumerChecker struct {
-	// names holds the name of each Consumer, and stream the name of its
-	// Stream.
-	names  map[uint64]string
-	stream map[uint64]string
+	// names holds the name of each Consumer.
+	names map[uint64]string
 	// defs holds the definition of each Consumer, as the last entry that
 	// wrote it gives it. Meta writes the definitions, and the entries of a
 	// Data Shard come after the entry of Meta of the catalog version that
@@ -230,7 +228,7 @@ type lsnSpan struct{ from, to logentry.LSN }
 
 func newConsumerChecker() *consumerChecker {
 	return &consumerChecker{
-		names: map[uint64]string{}, stream: map[uint64]string{}, defs: map[uint64]*catalog.Consumer{}, shards: map[string]*cshard{},
+		names: map[uint64]string{}, defs: map[uint64]*catalog.Consumer{}, shards: map[string]*cshard{},
 		batchActs: map[int][]settleAct{}, settles: map[deliveryKey][]*settleAct{}, acked: map[cevent]logentry.LSN{}, batchAcks: map[cevent]int{},
 		expired: map[deliveryKey]logentry.LSN{}, dlqHeld: map[cevent][]lsnSpan{}, inflightHeld: map[cevent][]lsnSpan{}, settled: map[deliveryKey]bool{},
 		lastExpired: map[cevent]bool{}, resume: map[orderingScope]bool{},
@@ -431,7 +429,6 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	}
 	for id, d := range ch.consumers {
 		cc.defs[uint64(id)] = d
-		cc.stream[uint64(id)] = d.StreamName
 	}
 	if i >= 0 {
 		c.countAlterScene(i)
@@ -449,7 +446,7 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	s := cc.shard(shard)
 	canBefore := map[cgroup]bool{}
 	for g := range s.groups {
-		canBefore[g], _ = c.deliverable(shard, g)
+		canBefore[g] = c.deliverable(shard, g)
 	}
 	before := map[cevent]cstate{}
 	groupOf := map[cevent]cgroup{}
@@ -605,9 +602,8 @@ func compareTenants(a, b keyspace.Tenant) int {
 // takeAct returns the settlement of the delivery of ev with the token token
 // that the entry has, of one of the actions actions: of its batch, or of an
 // action of Settle, and marks it used. ok is false when the entry has none.
-// An ACK of a Settle whose outcome is unknown counts only with unknownAck:
-// a delivery whose deadline passed waits for a redelivery without it.
-func (cc *consumerChecker) takeAct(acts []settleAct, ev cevent, token uint64, unknownAck bool, actions ...string) (action string, fromSettle bool, ok bool) {
+// An action of a Settle whose outcome is unknown counts only with unknown.
+func (cc *consumerChecker) takeAct(acts []settleAct, ev cevent, token uint64, unknown bool, actions ...string) (action string, fromSettle bool, ok bool) {
 	d := deliveryKey{ev: ev, token: token}
 	for k := range acts {
 		if !acts[k].used && acts[k].ev == ev && acts[k].token == token && slices.Contains(actions, acts[k].action) {
@@ -617,7 +613,7 @@ func (cc *consumerChecker) takeAct(acts []settleAct, ev cevent, token uint64, un
 		}
 	}
 	for _, a := range cc.settles[d] {
-		if !a.used && slices.Contains(actions, a.action) && (!a.unknown || a.action != SettleAck || unknownAck) {
+		if !a.used && slices.Contains(actions, a.action) && (!a.unknown || unknown) {
 			a.used = true
 			cc.settled[d] = true
 			return a.action, true, true
@@ -675,16 +671,22 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		case a.val.inflight.Token == f.Token:
 			wanted = []string{SettleExtend}
 		}
+		// The end of a delivery whose deadline passed, by its move to wait
+		// for a redelivery, or at max_deliver to the DLQ, needs no
+		// settlement: a Settle whose outcome is unknown does not explain it.
+		maxed := cc.def(ev.consumer) != nil && f.DeliverCount >= cc.def(ev.consumer).MaxDeliver
+		expiry := f.DueAt <= now && !f.RetryWaiting &&
+			(a.kind == ckInflight && a.val.inflight.RetryWaiting || maxed && (a.kind == ckDLQ || a.kind == ckOther && c.dlqOver(ev.consumer, dlqBytes+uint64(f.Event.Size))))
 		fromSettle, settled := false, false
 		if len(wanted) > 0 {
-			action, fromSettle, settled = cc.takeAct(acts, ev, f.Token, a.kind == ckOther, wanted...)
+			action, fromSettle, settled = cc.takeAct(acts, ev, f.Token, !expiry, wanted...)
 		}
 		if settled {
 			c.checkSettleValid(lsn, i, ev, f, now, fromSettle)
 		}
 		toDLQ := settled && (action == SettleTerm || action == SettleNak) || !settled && f.DueAt <= now
 		switch {
-		case a.kind == ckOther && toDLQ && c.dlqOver(shard, ev.consumer, dlqBytes+uint64(f.Event.Size)):
+		case a.kind == ckOther && toDLQ && c.dlqOver(ev.consumer, dlqBytes+uint64(f.Event.Size)):
 			// The event moved to the DLQ, which deleted it for its
 			// dead_letter_max_size in the same entry.
 			cc.scenes[SceneDLQLimitDeleted]++
@@ -816,8 +818,8 @@ func (c *txChecker) checkFirstDeliveries(lsn logentry.LSN, shard string, g cgrou
 }
 
 // dlqOver reports whether n bytes of events pass the dead_letter_max_size
-// of the Consumer id on the shard.
-func (c *txChecker) dlqOver(shard string, id uint64, n uint64) bool {
+// of the Consumer id.
+func (c *txChecker) dlqOver(id uint64, n uint64) bool {
 	d := c.consumers.def(id)
 	return d != nil && d.HasDeadLetterMaxSize && n > d.DeadLetterMaxSize
 }
@@ -879,32 +881,33 @@ func (c *txChecker) checkDLQSizes(lsn logentry.LSN, shard string, touched map[cg
 }
 
 // deliverable reports whether the tenant g of a Consumer on the shard can
-// take a first delivery: an event waits whose ordering key no event in
-// process holds, and the tenant has fewer events in process than the
-// max_inflight_per_tenant of the Consumer. waiting is whether it has an
-// event that waits for a redelivery.
-func (c *txChecker) deliverable(shard string, g cgroup) (can, waiting bool) {
+// take a first delivery, and waits for no redelivery: an event waits whose
+// ordering key no event in process holds, the tenant has fewer events in
+// process than the max_inflight_per_tenant of the Consumer, and none of
+// them waits for a redelivery, whose time to come again the checks do not
+// follow.
+func (c *txChecker) deliverable(shard string, g cgroup) bool {
 	st := c.consumers.shards[shard].groups[g]
 	if st == nil {
-		return false, false
+		return false
 	}
 	for _, v := range st.inflight {
 		if v.inflight.RetryWaiting {
-			return false, true
+			return false
 		}
 	}
 	if d := c.consumers.def(g.consumer); g.tenant.HasTenant() && (d == nil || uint64(len(st.inflight)) >= d.MaxInflightPerTenant) {
-		return false, false
+		return false
 	}
 	for _, v := range st.pending {
 		if !v.event.HasOrderingKey {
-			return true, false
+			return true
 		}
 		if _, held := st.locks[v.event.OrderingKey]; !held {
-			return true, false
+			return true
 		}
 	}
-	return false, false
+	return false
 }
 
 // checkFairness checks EV-8 on the deliveries delivered of the entry at lsn
@@ -930,7 +933,7 @@ func (c *txChecker) checkFairness(lsn logentry.LSN, shard string, canBefore map[
 		slices.SortFunc(groups, compareCGroups)
 		can := map[cgroup]bool{}
 		for _, g := range groups {
-			can[g], _ = c.deliverable(shard, g)
+			can[g] = c.deliverable(shard, g)
 			can[g] = can[g] && canBefore[g]
 		}
 		for x, a := range groups {

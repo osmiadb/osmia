@@ -235,7 +235,8 @@ type Node struct {
 
 // Open opens the CommitLog, shared KV Pool, and all 10 shard State Machines
 // and Journals, and starts passing committed entries to each shard's State
-// Machine.
+// Machine. It fails with diskerr.ErrDataCorrupted when the state of a shard
+// holds an entry after the last committed entry of the WAL of the shard.
 func Open(o Options) (*Node, error) {
 	if o.CheckpointAmount <= 0 {
 		o.CheckpointAmount = testport.Threshold(checkpointAmount, smallCheckpointAmount)
@@ -343,6 +344,9 @@ func Open(o Options) (*Node, error) {
 
 	var firstErr error
 	for i, id := range ids {
+		if openErrs[i] == nil && machines[i] != nil {
+			openErrs[i] = checkWALEnd(id, machines[i], logs[i])
+		}
 		if openErrs[i] != nil && firstErr == nil {
 			firstErr = openErrs[i]
 			if !o.InMemory {
@@ -367,6 +371,20 @@ func Open(o Options) (*Node, error) {
 
 	n := startNode(cl, pool, shards, !o.InMemory, o, colPool, colWake)
 	return n, nil
+}
+
+// checkWALEnd reports a state of the shard id that holds an entry after the
+// last committed entry of its WAL, as data that the disk did not keep: the
+// State Machine applies only committed entries, so the WAL lost the entries
+// that the state holds, and can never give them again. The replay of the
+// Columnar Store up to the LSN of the state would never end, and the Run of
+// the WAL refuses a Machine past its end.
+func checkWALEnd(id string, m *statemachine.Machine, l *commitlog.ShardLog) error {
+	state, committed := m.StateLSN(), l.CommittedLSN()
+	if state <= committed {
+		return nil
+	}
+	return diskerr.Corrupted(fmt.Errorf("the state of shard %q holds the entries up to LSN %d, and its WAL ends at LSN %d", id, state, committed))
 }
 
 func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, durable bool, o Options, colPool *columnar.Pool, colWake chan struct{}) *Node {

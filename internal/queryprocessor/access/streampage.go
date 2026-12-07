@@ -18,7 +18,7 @@ import (
 // emitted_at that is not earlier: the leader time does not go back. So the
 // events whose emitted_at is in a range are the events whose seq is in a
 // range, and the read finds the ends of that range of seq with one key of
-// the index by time for each bound.
+// the index by emitted_at for each bound.
 //
 // The bytes of a page that the scan bound counts are the bytes of the
 // payload and of the headers of each event, as the index by sequence number
@@ -47,7 +47,7 @@ type StreamPageOptions struct {
 // it stops before an event whose size would take the scanned bytes past the
 // limit, except for the first event, and a lookahead reads one key and no
 // event. It records the read of the keys that it touched, and of the keys of
-// the index by time that bound the range.
+// the index by emitted_at that bound the range.
 func ScanStreamPage(tx StreamReader, src txn.Source, acct *account.Statement, s Stream, seq, time StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	var res PageScanResult
 	scanLimit := opts.ScanLimit
@@ -179,15 +179,15 @@ func ScanStreamPage(tx StreamReader, src txn.Source, acct *account.Statement, s 
 // firstSeqFrom returns the sequence number of the first event of the tenant
 // kt of the Stream id whose emitted_at is at or after t, in microseconds.
 // found is false when no event is. It records the read of the keys of the
-// index by time from t up to that event, or up to the end of the index.
+// index by emitted_at from t up to that event, or up to the end of the index.
 func firstSeqFrom(tx StreamReader, src txn.Source, acct *account.Statement, id uint64, kt keyspace.Tenant, t int64) (seq uint64, found bool, err error) {
-	whole, err := keyspace.StreamByTimeSpan(id, kt)
+	whole, err := keyspace.StreamByEmittedAtSpan(id, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
 		// event.
 		return 0, false, nil
 	}
-	start, err := keyspace.StreamByTimeKey(id, kt, t, 0)
+	start, err := keyspace.StreamByEmittedAtKey(id, kt, t, 0)
 	if err != nil {
 		return 0, false, err
 	}
@@ -196,7 +196,7 @@ func firstSeqFrom(tx StreamReader, src txn.Source, acct *account.Statement, id u
 		if err := acct.Pass(len(key) + len(value)); err != nil {
 			return err
 		}
-		_, _, _, s, err := keyspace.DecodeStreamByTimeKey(key)
+		_, _, _, s, err := keyspace.DecodeStreamByEmittedAtKey(key)
 		if err != nil {
 			return err
 		}

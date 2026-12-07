@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 	"time"
@@ -203,9 +205,11 @@ func (l loadedStream) holds(w streamWant) bool {
 // streamLoads holds what the decisions of one request need, and what
 // preload read of it. It lives across the tries of the request.
 type streamLoads struct {
-	wants  []streamWant
-	byID   map[string]int
-	loaded map[string]loadedStream
+	// streams are the Streams that the request references.
+	streams []logentry.StreamID
+	wants   []streamWant
+	byID    map[string]int
+	loaded  map[string]loadedStream
 }
 
 func newStreamLoads() *streamLoads {
@@ -290,18 +294,58 @@ func touchesStreams(m logentry.Mutation) bool {
 	return false
 }
 
+// opStream returns the Stream of the operation op.
+func opStream(op commitrequest.StreamOp) logentry.StreamID {
+	switch op := op.(type) {
+	case commitrequest.StreamEmit:
+		return op.Stream
+	case commitrequest.StreamTruncate:
+		return op.Stream
+	case commitrequest.StreamPurgeTenant:
+		return op.Stream
+	case commitrequest.StreamExpire:
+		return op.Stream
+	case commitrequest.StreamPromote:
+		return op.Stream
+	case commitrequest.StreamCancel:
+		return op.Stream
+	}
+	return 0
+}
+
+// referencedStreams returns the Streams that req references, in increasing
+// order: the Stream of each operation of its StreamOps, and the Stream of
+// each of its reads that begins in the keys of the events of a Stream.
+func referencedStreams(req commitrequest.Request) []logentry.StreamID {
+	var out []logentry.StreamID
+	for _, op := range req.StreamOps {
+		if id := opStream(op); id != 0 {
+			out = append(out, id)
+		}
+	}
+	for _, r := range req.Reads {
+		if kind, id, ok := keyspace.GroupID(r.Lower); ok && kind == keys.StreamEvent && id != 0 {
+			out = append(out, logentry.StreamID(id))
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // checkStreamOps fails when a request has StreamOps that the Adjudicator
-// cannot decide: it has no reader for the state that it does not hold, an
+// cannot decide, or references the Streams that streams names while the
+// Adjudicator has no reader of the state that it does not hold: an
 // operation names no stream, an event is too large to count, an event or a
 // tenant has a tenant ID that a key cannot hold, two events of one stream
-// have different limits, a limit is not more than 0, or a mutation of the
-// request also writes the state of the Streams.
-func checkStreamOps(req commitrequest.Request, readPoint commitrequest.ReadChunk, readRange commitrequest.ReadRange) error {
+// have different limits, a limit is not more than 0, an event has a name
+// with no Schedule or an empty name, a Schedule has a kind with no meaning,
+// or a mutation of the request also writes the state of the Streams.
+func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, readPoint commitrequest.ReadChunk, readRange commitrequest.ReadRange) error {
+	if len(streams) > 0 && (readPoint == nil || readRange == nil) {
+		return fmt.Errorf("commit request references %d streams, but the Adjudicator has no ReadChunk or ReadRange reader", len(streams))
+	}
 	if len(req.StreamOps) == 0 {
 		return nil
-	}
-	if readPoint == nil || readRange == nil {
-		return fmt.Errorf("commit request has %d stream operations, but the Adjudicator has no ReadChunk or ReadRange reader", len(req.StreamOps))
 	}
 	for i, m := range req.Mutations {
 		if touchesStreams(m) {
@@ -314,36 +358,33 @@ func checkStreamOps(req commitrequest.Request, readPoint commitrequest.ReadChunk
 	}
 	var seen []limitsOf
 	for i, op := range req.StreamOps {
-		var stream logentry.StreamID
-		var tenant keyspace.Tenant
+		stream, tenant := opStream(op), keyspace.NoTenant()
 		switch op := op.(type) {
 		case commitrequest.StreamEmit:
-			stream, tenant = op.Stream, tenantOf(op.Event.HasTenant, op.Event.Tenant)
-			l := op.Limits
-			if (l.HasMaxAge && l.MaxAgeMicros <= 0) || (l.HasMaxSize && l.MaxSize == 0) || (l.HasMaxSizePerTenant && l.MaxSizePerTenant == 0) {
-				return fmt.Errorf("stream operation %d of %d emits to stream %d, which has a limit that is not more than 0", i, len(req.StreamOps), stream)
-			}
-			if size := op.Event.Size(); size > math.MaxUint32 {
-				return fmt.Errorf("stream operation %d of %d emits an event of %d bytes, more than %d", i, len(req.StreamOps), size, uint64(math.MaxUint32))
+			tenant = tenantOf(op.Event.HasTenant, op.Event.Tenant)
+			if err := checkEmit(op); err != nil {
+				return fmt.Errorf("stream operation %d of %d emits to stream %d, %w", i, len(req.StreamOps), stream, err)
 			}
 			j := slices.IndexFunc(seen, func(s limitsOf) bool { return s.stream == stream })
 			switch {
 			case j < 0:
-				seen = append(seen, limitsOf{stream, l})
-			case seen[j].limits != l:
+				seen = append(seen, limitsOf{stream, op.Limits})
+			case seen[j].limits != op.Limits:
 				return fmt.Errorf("stream operation %d of %d emits to stream %d with limits that differ from those of an earlier emit to it", i, len(req.StreamOps), stream)
 			}
 		case commitrequest.StreamTruncate:
-			stream, tenant = op.Stream, tenantOf(op.HasTenant, op.Tenant)
+			tenant = tenantOf(op.HasTenant, op.Tenant)
 		case commitrequest.StreamPurgeTenant:
-			stream, tenant = op.Stream, keyspace.ForTenant(op.Tenant)
+			tenant = keyspace.ForTenant(op.Tenant)
 		case commitrequest.StreamExpire:
-			stream, tenant = op.Stream, keyspace.NoTenant()
 			if op.MaxAgeMicros <= 0 {
 				return fmt.Errorf("stream operation %d of %d expires the events of stream %d with a max_age that is not more than 0", i, len(req.StreamOps), stream)
 			}
+		case commitrequest.StreamPromote:
+		case commitrequest.StreamCancel:
+			tenant = tenantOf(op.HasTenant, op.Tenant)
 		default:
-			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, and StreamExpire", i, len(req.StreamOps), op)
+			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, and StreamCancel", i, len(req.StreamOps), op)
 		}
 		if stream == 0 {
 			return fmt.Errorf("stream operation %d of %d names the stream 0, which is no stream", i, len(req.StreamOps))
@@ -358,45 +399,81 @@ func checkStreamOps(req commitrequest.Request, readPoint commitrequest.ReadChunk
 	return nil
 }
 
-// initialWants returns what the decision of the StreamOps of req needs at
-// first: the counts and the end of each stream, the counts of each tenant,
-// and the oldest events where a limit can delete them.
-func initialWants(req commitrequest.Request) *streamLoads {
-	if len(req.StreamOps) == 0 {
+// checkEmit fails when the StreamEmit e cannot be decided.
+func checkEmit(e commitrequest.StreamEmit) error {
+	l, s := e.Limits, e.Schedule
+	switch {
+	case (l.HasMaxAge && l.MaxAgeMicros <= 0) || (l.HasMaxSize && l.MaxSize == 0) || (l.HasMaxSizePerTenant && l.MaxSizePerTenant == 0):
+		return errors.New("which has a limit that is not more than 0")
+	case e.Event.Size() > math.MaxUint32:
+		return fmt.Errorf("an event of %d bytes, more than %d", e.Event.Size(), uint64(math.MaxUint32))
+	case s.Kind > commitrequest.ScheduleAfter:
+		return fmt.Errorf("an event with a schedule of the kind %d, which has no meaning", s.Kind)
+	case e.Event.HasName && s.Kind == commitrequest.ScheduleNone:
+		return errors.New("an event with a name and no schedule")
+	case e.Event.HasName && e.Event.Name == "":
+		return errors.New("an event with an empty name")
+	case s.IgnoreConflict && !e.Event.HasName:
+		return errors.New("an event that ignores a conflict of names and has no name")
+	}
+	return nil
+}
+
+// initialWants returns what the decision of the request req, which
+// references the Streams streams, needs at first: the next scheduled events
+// of each Stream, the counts and the end of each stream of an operation, the
+// counts of each tenant, the oldest visible events where a limit can delete
+// them, and the scheduled events that a name or a CANCEL names.
+func initialWants(req commitrequest.Request, streams []logentry.StreamID) *streamLoads {
+	if len(streams) == 0 {
 		return nil
 	}
 	l := newStreamLoads()
+	l.streams = streams
+	for _, id := range streams {
+		l.wantWindow(keyspace.StreamShardSchedSpan(uint64(id)), streamWindow)
+	}
+	wantTenant := func(s uint64, tenant keyspace.Tenant) {
+		l.wantPoint(keyspace.StreamShardStatsKey(s))
+		if key, err := keyspace.StreamTenantStatsKey(s, tenant); err == nil {
+			l.wantPoint(key)
+		}
+	}
 	for _, op := range req.StreamOps {
 		switch op := op.(type) {
 		case commitrequest.StreamEmit:
 			s, tenant := uint64(op.Stream), tenantOf(op.Event.HasTenant, op.Event.Tenant)
-			l.wantPoint(keyspace.StreamShardStatsKey(s))
+			wantTenant(s, tenant)
 			l.wantPoint(keyspace.StreamEndKey(s))
-			if key, err := keyspace.StreamTenantStatsKey(s, tenant); err == nil {
-				l.wantPoint(key)
-			}
 			lim := op.Limits
 			if lim.HasMaxAge || (lim.DropOldest && lim.HasMaxSize) {
 				l.wantWindow(keyspace.StreamShardAgeSpan(s), streamWindow)
 			}
 			if lim.DropOldest && lim.HasMaxSizePerTenant && tenant.HasTenant() {
-				if span, err := keyspace.StreamByTimeSpan(s, tenant); err == nil {
+				if span, err := keyspace.StreamByVisibleAtSpan(s, tenant); err == nil {
 					l.wantWindow(span, streamWindow)
 				}
 			}
+			if op.Event.HasName {
+				if key, err := keyspace.StreamSchedByNameKey(s, tenant, op.Event.Name); err == nil {
+					l.wantPoint(key)
+				}
+			}
 		case commitrequest.StreamTruncate:
-			l.wantPoint(keyspace.StreamShardStatsKey(uint64(op.Stream)))
-			if key, err := keyspace.StreamTenantStatsKey(uint64(op.Stream), tenantOf(op.HasTenant, op.Tenant)); err == nil {
-				l.wantPoint(key)
-			}
+			wantTenant(uint64(op.Stream), tenantOf(op.HasTenant, op.Tenant))
 		case commitrequest.StreamPurgeTenant:
-			l.wantPoint(keyspace.StreamShardStatsKey(uint64(op.Stream)))
-			if key, err := keyspace.StreamTenantStatsKey(uint64(op.Stream), keyspace.ForTenant(op.Tenant)); err == nil {
-				l.wantPoint(key)
-			}
+			wantTenant(uint64(op.Stream), keyspace.ForTenant(op.Tenant))
 		case commitrequest.StreamExpire:
 			l.wantPoint(keyspace.StreamShardStatsKey(uint64(op.Stream)))
 			l.wantWindow(keyspace.StreamShardAgeSpan(uint64(op.Stream)), streamWindow)
+		case commitrequest.StreamPromote:
+			l.wantPoint(keyspace.StreamShardStatsKey(uint64(op.Stream)))
+		case commitrequest.StreamCancel:
+			s, tenant := uint64(op.Stream), tenantOf(op.HasTenant, op.Tenant)
+			wantTenant(s, tenant)
+			if key, err := keyspace.StreamSchedByIDKey(s, tenant, op.EventID); err == nil {
+				l.wantPoint(key)
+			}
 		}
 	}
 	return l
@@ -494,12 +571,15 @@ type streamRun struct {
 	// truncated the ranges that it deletes first.
 	diff      map[string]diffValue
 	truncated []keyspace.Span
-	writes    []commitrequest.Range
-	emits     []commitrequest.AssignedEmit
+	// points are the keys that the run writes and that a decision reads as
+	// points: the keys of the scheduled events by event ID and by name.
+	points []string
+	writes []commitrequest.Range
+	emits  []commitrequest.AssignedEmit
 }
 
 // diffValue is the write of a key: its value, or its deletion. A fresh key
-// is the key of an event that the entry adds, which no state has.
+// is a key that the entry adds, which no state has.
 type diffValue struct {
 	value []byte
 	del   bool
@@ -517,9 +597,12 @@ type runStream struct {
 	events      [][]byte
 	deleted     []uint64
 	expiryDone  bool
-	ages        *runWindow
-	tenants     []*runTenant
-	byPart      map[string]*runTenant
+	// ages are the oldest visible events of the tenants, and scheds their
+	// next scheduled events.
+	ages    *runWindow
+	scheds  *runWindow
+	tenants []*runTenant
+	byPart  map[string]*runTenant
 }
 
 type runTenant struct {
@@ -531,10 +614,22 @@ type runTenant struct {
 	has        bool
 	loaded     bool
 	statsDirty bool
-	byTime     *runWindow
+	// minPosDirty is true when the run deleted the event at the lowest
+	// position of the tenant, and finish moves the key of that position.
+	minPosDirty bool
+	// byVisible and bySeq are the visible events by visible_at and by
+	// sequence number, and schedByTime and schedBySeq the scheduled events
+	// by visible_at and by sequence number.
+	byVisible   *runWindow
+	bySeq       *runWindow
+	schedByTime *runWindow
+	schedBySeq  *runWindow
 	// keys are the keys of the range of the tenant that diff holds.
 	keys []string
 }
+
+// live reports whether t has events, visible or scheduled.
+func (t *runTenant) live() bool { return t.stats.VisibleCount+t.stats.ScheduledCount > 0 }
 
 // runWindow is a range as the run changes it: the first keys of the range
 // in the state, and the changes of the run.
@@ -584,6 +679,22 @@ func (r *streamRun) point(key []byte) (value []byte, ok bool) {
 	r.loads.wantPoint(key)
 	r.missing = true
 	return nil, false
+}
+
+// lookup returns the value of key after the changes of the run. found is
+// false when the key has no value, and ok is false when the run does not
+// have it.
+func (r *streamRun) lookup(key []byte) (value []byte, found, ok bool) {
+	if d, in := r.diff[string(key)]; in {
+		return d.value, !d.del, true
+	}
+	for _, span := range r.truncated {
+		if span.Contains(key) {
+			return nil, false, true
+		}
+	}
+	v, ok := r.point(key)
+	return v, v != nil, ok
 }
 
 // load gives w the first keys of its range in the state, as many as the
@@ -643,6 +754,36 @@ func (r *streamRun) first(w *runWindow) (kv commitrequest.KeyValue, found, ok bo
 	return commitrequest.KeyValue{}, false, true
 }
 
+// peek returns the first keys of the range of w after the changes of the
+// run, at most n of them, from what the run has: it reads nothing, and when
+// w is not loaded, keys of the state can come before them.
+func (w *runWindow) peek(n int) []commitrequest.KeyValue {
+	var out []commitrequest.KeyValue
+	bi, ii := w.skip, 0
+	for len(out) < n {
+		var b *commitrequest.KeyValue
+		if w.loaded && !w.truncated {
+			for bi < len(w.base) && w.removed[string(w.base[bi].Key)] {
+				bi++
+			}
+			if bi < len(w.base) {
+				b = &w.base[bi]
+			}
+		}
+		switch {
+		case ii < len(w.ins) && (b == nil || bytes.Compare(w.ins[ii].Key, b.Key) < 0):
+			out = append(out, w.ins[ii])
+			ii++
+		case b != nil:
+			out = append(out, *b)
+			bi++
+		default:
+			return out
+		}
+	}
+	return out
+}
+
 // remove and insert change the range of w. insert takes a key that the range
 // does not have.
 func (w *runWindow) remove(key []byte) {
@@ -668,10 +809,16 @@ func (w *runWindow) truncate() {
 func compareEntry(e commitrequest.KeyValue, key []byte) int { return bytes.Compare(e.Key, key) }
 
 // put and del write the value of key, or delete it, in the entry. t is the
-// tenant whose range holds key, or nil.
+// tenant whose range holds key, or nil. A fresh key is one that no state has.
+// A key that the run deleted before is not fresh: the state can have it, as
+// the name of a scheduled event that the run canceled before it emitted
+// another event with that name.
 func (r *streamRun) put(t *runTenant, key, value []byte, fresh bool) {
 	if t != nil {
 		t.keys = append(t.keys, string(key))
+	}
+	if d, ok := r.diff[string(key)]; ok && !d.fresh {
+		fresh = false
 	}
 	r.diff[string(key)] = diffValue{value: value, fresh: fresh}
 }
@@ -687,12 +834,43 @@ func (r *streamRun) del(t *runTenant, key []byte) {
 	r.diff[string(key)] = diffValue{del: true}
 }
 
+// putPoint and delPoint are put and del of a key that a decision reads as a
+// point. Each is a write of the entry that conflicts with a reader of key.
+func (r *streamRun) putPoint(t *runTenant, key, value []byte, fresh bool) {
+	r.points = append(r.points, string(key))
+	r.put(t, key, value, fresh)
+	r.writes = append(r.writes, commitrequest.Point(key))
+}
+
+func (r *streamRun) delPoint(t *runTenant, key []byte) {
+	r.points = append(r.points, string(key))
+	r.del(t, key)
+	r.writes = append(r.writes, commitrequest.Point(key))
+}
+
+// putEvent and delEvent are put and del of a key of an index of the events,
+// which conflicts with a reader of key.
+func (r *streamRun) putEvent(t *runTenant, key, value []byte) {
+	r.put(t, key, value, true)
+	r.writes = append(r.writes, commitrequest.Point(key))
+}
+
+func (r *streamRun) delEvent(t *runTenant, key []byte) {
+	r.del(t, key)
+	r.writes = append(r.writes, commitrequest.Point(key))
+}
+
 // stream returns the state of the stream id in the run.
 func (r *streamRun) stream(id logentry.StreamID) *runStream {
 	if s, ok := r.byID[id]; ok {
 		return s
 	}
-	s := &runStream{id: id, ages: newRunWindow(keyspace.StreamShardAgeSpan(uint64(id))), byPart: map[string]*runTenant{}}
+	s := &runStream{
+		id:     id,
+		ages:   newRunWindow(keyspace.StreamShardAgeSpan(uint64(id))),
+		scheds: newRunWindow(keyspace.StreamShardSchedSpan(uint64(id))),
+		byPart: map[string]*runTenant{},
+	}
 	r.byID[id] = s
 	r.streams = append(r.streams, s)
 	return s
@@ -741,29 +919,17 @@ func (r *streamRun) streamEnd(s *runStream) bool {
 // tenant returns the state of the tenant of s in the run, with its counts.
 // ok is false when the run does not have them.
 func (r *streamRun) tenant(s *runStream, tenant keyspace.Tenant) (*runTenant, bool) {
-	part, err := keyspace.EncodeStreamShardAgeValue(tenant)
+	part, err := keyspace.EncodeStreamTenantPart(tenant)
 	if err != nil {
 		r.err = err
 		return nil, false
 	}
 	t, found := s.byPart[string(part)]
 	if !found {
-		statsKey, err := keyspace.StreamTenantStatsKey(uint64(s.id), tenant)
-		if err != nil {
+		if t, err = newRunTenant(uint64(s.id), tenant, part); err != nil {
 			r.err = err
 			return nil, false
 		}
-		span, err := keyspace.StreamEventSpan(uint64(s.id), tenant.Scope())
-		if err != nil {
-			r.err = err
-			return nil, false
-		}
-		byTime, err := keyspace.StreamByTimeSpan(uint64(s.id), tenant)
-		if err != nil {
-			r.err = err
-			return nil, false
-		}
-		t = &runTenant{tenant: tenant, part: part, span: span, statsKey: statsKey, byTime: newRunWindow(byTime)}
 		s.byPart[string(part)] = t
 		s.tenants = append(s.tenants, t)
 	}
@@ -786,13 +952,104 @@ func (r *streamRun) tenant(s *runStream, tenant keyspace.Tenant) (*runTenant, bo
 	return t, true
 }
 
-// ageKey returns the key of t among the oldest events of the tenants of s.
-func ageKey(s *runStream, t *runTenant) []byte {
-	return keyspace.StreamShardAgeKey(uint64(s.id), t.stats.OldestVisibleAt, t.stats.OldestSeq)
+func newRunTenant(stream uint64, tenant keyspace.Tenant, part []byte) (*runTenant, error) {
+	statsKey, err := keyspace.StreamTenantStatsKey(stream, tenant)
+	if err != nil {
+		return nil, err
+	}
+	t := &runTenant{tenant: tenant, part: part, statsKey: statsKey}
+	if t.span, err = keyspace.StreamEventSpan(stream, tenant.Scope()); err != nil {
+		return nil, err
+	}
+	for _, w := range []struct {
+		to   **runWindow
+		span func(uint64, keyspace.Tenant) (keyspace.Span, error)
+	}{
+		{&t.byVisible, keyspace.StreamByVisibleAtSpan},
+		{&t.bySeq, keyspace.StreamBySeqSpan},
+		{&t.schedByTime, keyspace.StreamSchedByTimeSpan},
+		{&t.schedBySeq, keyspace.StreamSchedBySeqSpan},
+	} {
+		span, err := w.span(stream, tenant)
+		if err != nil {
+			return nil, err
+		}
+		*w.to = newRunWindow(span)
+	}
+	return t, nil
 }
 
-// oldestTenant returns the tenant of the oldest event of s, with the
-// visible_at of the event. found is false when s has no event.
+// The keys of t, a tenant of s, among the oldest visible events, the next
+// scheduled events, and the lowest positions of the tenants of s.
+func ageKey(s *runStream, t *runTenant) []byte {
+	return keyspace.StreamShardAgeKey(uint64(s.id), t.stats.OldestVisibleAt, t.stats.OldestVisibleSeq)
+}
+
+func schedKey(s *runStream, t *runTenant) []byte {
+	return keyspace.StreamShardSchedKey(uint64(s.id), t.stats.NextScheduledAt, t.stats.NextScheduledSeq)
+}
+
+func minPosKey(s *runStream, t *runTenant) []byte {
+	return keyspace.StreamShardMinPosKey(uint64(s.id), t.stats.MinLivePos, keyspace.StreamOwnerTenant)
+}
+
+// putStats writes the counts of t.
+func (r *streamRun) putStats(t *runTenant) {
+	t.statsDirty = true
+	r.put(t, t.statsKey, keyspace.EncodeStreamTenantStats(t.stats), false)
+}
+
+// putAge writes the key of t among the oldest visible events of s, and
+// dropAge deletes it.
+func (r *streamRun) putAge(s *runStream, t *runTenant) {
+	key := ageKey(s, t)
+	s.ages.insert(key, t.part)
+	r.put(nil, key, t.part, false)
+}
+
+func (r *streamRun) dropAge(s *runStream, t *runTenant) {
+	key := ageKey(s, t)
+	s.ages.remove(key)
+	r.del(nil, key)
+}
+
+// putSched writes the key of t among the next scheduled events of s, and
+// dropSched deletes it.
+func (r *streamRun) putSched(s *runStream, t *runTenant) {
+	key := schedKey(s, t)
+	s.scheds.insert(key, t.part)
+	r.put(nil, key, t.part, false)
+}
+
+func (r *streamRun) dropSched(s *runStream, t *runTenant) {
+	key := schedKey(s, t)
+	s.scheds.remove(key)
+	r.del(nil, key)
+}
+
+// emptied deletes the counts of t, and its key among the lowest positions
+// of s, after the run deleted the last event of t.
+func (r *streamRun) emptied(s *runStream, t *runTenant) {
+	r.del(nil, minPosKey(s, t))
+	t.has, t.minPosDirty, t.stats, t.statsDirty = false, false, keyspace.StreamTenantStats{}, true
+	r.del(t, t.statsKey)
+}
+
+// gone records that the event at the position pos of t, a tenant of s,
+// is no longer live.
+func (r *streamRun) gone(s *runStream, t *runTenant, pos uint64) {
+	if !t.live() {
+		r.emptied(s, t)
+		return
+	}
+	if pos == t.stats.MinLivePos {
+		t.minPosDirty = true
+	}
+	r.putStats(t)
+}
+
+// oldestTenant returns the tenant of the oldest visible event of s, with
+// the visible_at of the event. found is false when s has no visible event.
 func (r *streamRun) oldestTenant(s *runStream) (t *runTenant, visibleAt int64, found, ok bool) {
 	kv, found, ok := r.first(s.ages)
 	if !ok || !found {
@@ -803,47 +1060,54 @@ func (r *streamRun) oldestTenant(s *runStream) (t *runTenant, visibleAt int64, f
 		r.err = fmt.Errorf("stream %d: %w", s.id, err)
 		return nil, 0, false, false
 	}
-	tenant, err := keyspace.DecodeStreamShardAgeValue(kv.Value)
-	if err != nil {
-		r.err = fmt.Errorf("stream %d: %w", s.id, err)
+	if t, ok = r.partTenant(s, kv.Value); !ok {
 		return nil, 0, false, false
 	}
-	t, ok = r.tenant(s, tenant)
-	if !ok {
-		return nil, 0, false, false
-	}
-	if !t.has || t.stats.OldestVisibleAt != visibleAt || t.stats.OldestSeq != seq {
-		r.err = fmt.Errorf("stream %d has an oldest event of a tenant at the sequence number %d that the counts of the tenant do not name", s.id, seq)
+	if t.stats.VisibleCount == 0 || t.stats.OldestVisibleAt != visibleAt || t.stats.OldestVisibleSeq != seq {
+		r.err = fmt.Errorf("stream %d has an oldest visible event of a tenant at the sequence number %d that the counts of the tenant do not name", s.id, seq)
 		return nil, 0, false, false
 	}
 	return t, visibleAt, true, true
 }
 
-// removeOldest deletes the oldest event of t, a tenant of s, and moves the
-// key of t among the oldest events of the tenants to its next event. It
+// partTenant returns the tenant of s whose tenant part is part.
+func (r *streamRun) partTenant(s *runStream, part []byte) (*runTenant, bool) {
+	tenant, err := keyspace.DecodeStreamTenantPart(part)
+	if err != nil {
+		r.err = fmt.Errorf("stream %d: %w", s.id, err)
+		return nil, false
+	}
+	return r.tenant(s, tenant)
+}
+
+// removeOldest deletes the oldest visible event of t, a tenant of s. It
 // returns false when the run does not have what it needs.
 func (r *streamRun) removeOldest(s *runStream, t *runTenant) bool {
-	kv, found, ok := r.first(t.byTime)
+	kv, found, ok := r.first(t.byVisible)
 	if !ok {
 		return false
 	}
 	if !found {
-		r.err = fmt.Errorf("stream %d has a tenant with %d events and no event in its index by time", s.id, t.stats.EventCount)
+		r.err = fmt.Errorf("stream %d has a tenant with %d visible events and no event in its index by visible_at", s.id, t.stats.VisibleCount)
 		return false
 	}
-	_, _, _, seq, err := keyspace.DecodeStreamByTimeKey(kv.Key)
+	_, _, visibleAt, seq, err := keyspace.DecodeStreamByVisibleAtKey(kv.Key)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	ref, err := keyspace.DecodeStreamByTimeValue(kv.Value)
+	ev, err := keyspace.DecodeStreamByVisibleAtValue(kv.Value)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	size := uint64(ref.Size)
-	if t.stats.EventCount == 0 || t.stats.SizeBytes < size || s.shard.EventCount == 0 || s.shard.SizeBytes < size {
-		r.err = fmt.Errorf("stream %d deletes an event of %d bytes, and its counts do not hold it", s.id, size)
+	if visibleAt != t.stats.OldestVisibleAt || seq != t.stats.OldestVisibleSeq {
+		r.err = fmt.Errorf("stream %d has a tenant whose oldest visible event is not the first of its index by visible_at", s.id)
+		return false
+	}
+	size := uint64(ev.Size)
+	if t.stats.VisibleBytes < size || s.shard.VisibleCount == 0 || s.shard.VisibleBytes < size {
+		r.err = fmt.Errorf("stream %d deletes a visible event of %d bytes, and its counts do not hold it", s.id, size)
 		return false
 	}
 	bySeq, err := keyspace.StreamBySeqKey(uint64(s.id), t.tenant, seq)
@@ -851,57 +1115,50 @@ func (r *streamRun) removeOldest(s *runStream, t *runTenant) bool {
 		r.err = err
 		return false
 	}
-	t.byTime.remove(kv.Key)
-	r.del(t, kv.Key)
-	r.del(t, bySeq)
-	r.writes = append(r.writes, commitrequest.Point(bySeq), commitrequest.Point(kv.Key))
-	s.deleted = append(s.deleted, ref.Pos)
-	s.shard.EventCount--
-	s.shard.SizeBytes -= size
-	s.shardDirty = true
-
-	old := ageKey(s, t)
-	s.ages.remove(old)
-	r.del(nil, old)
-	t.stats.EventCount--
-	t.stats.SizeBytes -= size
-	t.statsDirty = true
-	if t.stats.EventCount == 0 {
-		t.has, t.stats = false, keyspace.StreamTenantStats{}
-		r.del(t, t.statsKey)
-		return true
-	}
-	next, found, ok := r.first(t.byTime)
-	if !ok {
-		return false
-	}
-	if !found {
-		r.err = fmt.Errorf("stream %d has a tenant with %d events and no event in its index by time", s.id, t.stats.EventCount)
-		return false
-	}
-	// Every event is visible from its commit, so the index by
-	// time is the order in which the events became visible.
-	_, _, visibleAt, nextSeq, err := keyspace.DecodeStreamByTimeKey(next.Key)
+	byEmitted, err := keyspace.StreamByEmittedAtKey(uint64(s.id), t.tenant, ev.EmittedAt, seq)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	t.stats.OldestVisibleAt, t.stats.OldestSeq = visibleAt, nextSeq
-	r.putAge(s, t)
-	r.put(t, t.statsKey, keyspace.EncodeStreamTenantStats(t.stats), false)
+	t.byVisible.remove(kv.Key)
+	t.bySeq.remove(bySeq)
+	r.delEvent(t, kv.Key)
+	r.delEvent(t, bySeq)
+	r.delEvent(t, byEmitted)
+	s.deleted = append(s.deleted, ev.Pos)
+	s.shard.VisibleCount--
+	s.shard.VisibleBytes -= size
+	s.shardDirty = true
+
+	r.dropAge(s, t)
+	t.stats.VisibleCount--
+	t.stats.VisibleBytes -= size
+	t.stats.OldestVisibleAt, t.stats.OldestVisibleSeq = 0, 0
+	if t.stats.VisibleCount > 0 {
+		next, found, ok := r.first(t.byVisible)
+		if !ok {
+			return false
+		}
+		if !found {
+			r.err = fmt.Errorf("stream %d has a tenant with %d visible events and no event in its index by visible_at", s.id, t.stats.VisibleCount)
+			return false
+		}
+		_, _, at, nextSeq, err := keyspace.DecodeStreamByVisibleAtKey(next.Key)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		t.stats.OldestVisibleAt, t.stats.OldestVisibleSeq = at, nextSeq
+		r.putAge(s, t)
+	}
+	r.gone(s, t, ev.Pos)
 	return true
 }
 
-// putAge writes the key of t among the oldest events of the tenants of s.
-func (r *streamRun) putAge(s *runStream, t *runTenant) {
-	key := ageKey(s, t)
-	s.ages.insert(key, t.part)
-	r.put(nil, key, t.part, false)
-}
-
-// expire deletes the events of s that have been visible for maxAge or
-// longer, from the oldest, at most limit of them, or all of them when limit
-// is negative. It returns false when the run does not have what it needs.
+// expire deletes the visible events of s that have been visible for maxAge
+// or longer, from the oldest, at most limit of them, or all of them when
+// limit is negative. It returns false when the run does not have what it
+// needs.
 func (r *streamRun) expire(s *runStream, maxAge int64, limit int) bool {
 	if !r.shardStats(s) {
 		return false
@@ -926,13 +1183,368 @@ func (r *streamRun) expire(s *runStream, maxAge int64, limit int) bool {
 	return true
 }
 
+// scheduledEvent returns the scheduled event of t, a tenant of s, with the
+// event ID id, after the changes of the run. found is false when t has no
+// such event, and ok is false when the run does not have it.
+func (r *streamRun) scheduledEvent(s *runStream, t *runTenant, id [16]byte) (ev keyspace.StreamScheduled, found, ok bool) {
+	key, err := keyspace.StreamSchedByIDKey(uint64(s.id), t.tenant, id)
+	if err != nil {
+		r.err = err
+		return ev, false, false
+	}
+	v, found, ok := r.lookup(key)
+	if !ok || !found {
+		return ev, false, ok
+	}
+	if ev, err = keyspace.DecodeStreamScheduled(v); err != nil {
+		r.err = fmt.Errorf("stream %d: %w", s.id, err)
+		return ev, false, false
+	}
+	return ev, true, true
+}
+
+// unschedule deletes the keys of the scheduled event ev of t, a tenant of s,
+// with the event ID id, and moves the key of t among the next scheduled
+// events of s when ev was the next one. It returns false when the run does
+// not have what it needs.
+func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev keyspace.StreamScheduled) bool {
+	size := uint64(ev.Size)
+	if t.stats.ScheduledCount == 0 || t.stats.ScheduledBytes < size || s.shard.ScheduledCount == 0 || s.shard.ScheduledBytes < size {
+		r.err = fmt.Errorf("stream %d deletes a scheduled event of %d bytes, and its counts do not hold it", s.id, size)
+		return false
+	}
+	st, tenant := uint64(s.id), t.tenant
+	byID, err := keyspace.StreamSchedByIDKey(st, tenant, id)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	byTime, err := keyspace.StreamSchedByTimeKey(st, tenant, ev.VisibleAt, ev.Seq)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	bySeq, err := keyspace.StreamSchedBySeqKey(st, tenant, ev.Seq)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	byEmitted, err := keyspace.StreamSchedByEmittedAtKey(st, tenant, ev.EmittedAt, ev.Seq)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	if ev.HasName {
+		byName, err := keyspace.StreamSchedByNameKey(st, tenant, ev.Name)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		r.delPoint(t, byName)
+	}
+	r.delPoint(t, byID)
+	r.delEvent(t, byTime)
+	r.delEvent(t, bySeq)
+	r.delEvent(t, byEmitted)
+	t.schedByTime.remove(byTime)
+	t.schedBySeq.remove(bySeq)
+	s.shard.ScheduledCount--
+	s.shard.ScheduledBytes -= size
+	s.shardDirty = true
+
+	next := t.stats.NextScheduledAt == ev.VisibleAt && t.stats.NextScheduledSeq == ev.Seq
+	if next {
+		r.dropSched(s, t)
+		t.stats.NextScheduledAt, t.stats.NextScheduledSeq = 0, 0
+	}
+	t.stats.ScheduledCount--
+	t.stats.ScheduledBytes -= size
+	if !next || t.stats.ScheduledCount == 0 {
+		return true
+	}
+	kv, found, ok := r.first(t.schedByTime)
+	if !ok {
+		return false
+	}
+	if !found {
+		r.err = fmt.Errorf("stream %d has a tenant with %d scheduled events and no event in its index by visible_at", s.id, t.stats.ScheduledCount)
+		return false
+	}
+	_, _, at, nextSeq, err := keyspace.DecodeStreamSchedByTimeKey(kv.Key)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	t.stats.NextScheduledAt, t.stats.NextScheduledSeq = at, nextSeq
+	r.putSched(s, t)
+	return true
+}
+
+// promote makes the scheduled events of s whose visible_at is at or before
+// the leader time visible, from the earliest, at most limit of them. Their
+// bytes stay at their positions.
+func (r *streamRun) promote(s *runStream, limit int) {
+	for n := 0; n < limit; n++ {
+		done, ok := r.promoteNext(s)
+		if !ok {
+			if r.missing {
+				r.prefetchPromotion(s, limit-n)
+			}
+			return
+		}
+		if done {
+			return
+		}
+	}
+}
+
+// promoteNext makes the next scheduled event of s visible when its
+// visible_at is at or before the leader time: the first in the order of
+// visible_at and then of seq, across the tenants. done is true when s has
+// no such event, and ok is false when the run does not have what it needs.
+func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
+	kv, found, ok := r.first(s.scheds)
+	if !ok || !found {
+		return true, ok
+	}
+	_, at, seq, err := keyspace.DecodeStreamShardSchedKey(kv.Key)
+	if err != nil {
+		r.err = fmt.Errorf("stream %d: %w", s.id, err)
+		return false, false
+	}
+	if at > r.now {
+		return true, true
+	}
+	if !r.shardStats(s) {
+		return false, false
+	}
+	t, ok := r.partTenant(s, kv.Value)
+	if !ok {
+		return false, false
+	}
+	if t.stats.ScheduledCount == 0 || t.stats.NextScheduledAt != at || t.stats.NextScheduledSeq != seq {
+		r.err = fmt.Errorf("stream %d has a next scheduled event of a tenant that the counts of the tenant do not name", s.id)
+		return false, false
+	}
+	first, found, ok := r.first(t.schedByTime)
+	if !ok {
+		return false, false
+	}
+	var id [16]byte
+	if found {
+		var firstAt int64
+		var firstSeq uint64
+		if _, _, firstAt, firstSeq, err = keyspace.DecodeStreamSchedByTimeKey(first.Key); err == nil {
+			id, err = keyspace.DecodeStreamEventIDValue(first.Value)
+		}
+		if err != nil {
+			r.err = fmt.Errorf("stream %d: %w", s.id, err)
+			return false, false
+		}
+		found = firstAt == at && firstSeq == seq
+	}
+	if !found {
+		r.err = fmt.Errorf("stream %d has a next scheduled event of a tenant that is not the first of its index by visible_at", s.id)
+		return false, false
+	}
+	ev, found, ok := r.scheduledEvent(s, t, id)
+	if !ok {
+		return false, false
+	}
+	if !found {
+		r.err = fmt.Errorf("stream %d has a next scheduled event of a tenant with no key by event ID", s.id)
+		return false, false
+	}
+	if !r.unschedule(s, t, id, ev) {
+		return false, false
+	}
+	byVisible := keyspace.StreamByVisibleAtValue{
+		StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: id,
+		Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+	}
+	if !r.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
+		return false, false
+	}
+	r.putStats(t)
+	return false, true
+}
+
+// prefetchPromotion asks for what the next n promotions of s need, as far as
+// the run knows it: the counts and the scheduled events by visible_at of the
+// tenants of the next scheduled events, and the keys by event ID of the
+// scheduled events of the tenants that the run has. So the promotion of
+// many events reads them in a few rounds, and not in one round for each
+// event.
+func (r *streamRun) prefetchPromotion(s *runStream, n int) {
+	for _, kv := range s.scheds.peek(n) {
+		_, at, _, err := keyspace.DecodeStreamShardSchedKey(kv.Key)
+		if err != nil || at > r.now {
+			return
+		}
+		tenant, err := keyspace.DecodeStreamTenantPart(kv.Value)
+		if err != nil {
+			return
+		}
+		st := uint64(s.id)
+		if key, err := keyspace.StreamTenantStatsKey(st, tenant); err == nil {
+			r.loads.wantPoint(key)
+		}
+		if span, err := keyspace.StreamSchedByTimeSpan(st, tenant); err == nil {
+			r.loads.wantWindow(span, streamWindow)
+		}
+		t, found := s.byPart[string(kv.Value)]
+		if !found {
+			continue
+		}
+		for _, e := range t.schedByTime.peek(n) {
+			_, _, eat, _, err := keyspace.DecodeStreamSchedByTimeKey(e.Key)
+			if err != nil || eat > r.now {
+				break
+			}
+			id, err := keyspace.DecodeStreamEventIDValue(e.Value)
+			if err != nil {
+				break
+			}
+			if key, err := keyspace.StreamSchedByIDKey(st, tenant, id); err == nil {
+				r.loads.wantPoint(key)
+			}
+		}
+	}
+}
+
+// addVisible writes the keys of a visible event of t, a tenant of s, with
+// the sequence number seq and the visible_at visibleAt, and counts it. It
+// returns false when the run does not have what it needs.
+func (r *streamRun) addVisible(s *runStream, t *runTenant, seq uint64, visibleAt int64, ev keyspace.StreamByVisibleAtValue) bool {
+	st, tenant := uint64(s.id), t.tenant
+	bySeq, err := keyspace.StreamBySeqKey(st, tenant, seq)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	byEmitted, err := keyspace.StreamByEmittedAtKey(st, tenant, ev.EmittedAt, seq)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	byVisible, err := keyspace.StreamByVisibleAtKey(st, tenant, visibleAt, seq)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	seqValue := keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, VisibleAt: visibleAt})
+	visibleValue := keyspace.EncodeStreamByVisibleAtValue(ev)
+	r.putEvent(t, bySeq, seqValue)
+	r.putEvent(t, byEmitted, keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ev.StreamEventRef, VisibleAt: visibleAt}))
+	r.putEvent(t, byVisible, visibleValue)
+	t.bySeq.insert(bySeq, seqValue)
+	t.byVisible.insert(byVisible, visibleValue)
+	size := uint64(ev.Size)
+	s.shard.VisibleCount++
+	s.shard.VisibleBytes += size
+	s.shardDirty = true
+	older := t.stats.VisibleCount == 0 || visibleAt < t.stats.OldestVisibleAt || (visibleAt == t.stats.OldestVisibleAt && seq < t.stats.OldestVisibleSeq)
+	if older {
+		if t.stats.VisibleCount > 0 {
+			r.dropAge(s, t)
+		}
+		t.stats.OldestVisibleAt, t.stats.OldestVisibleSeq = visibleAt, seq
+		r.putAge(s, t)
+	}
+	t.stats.VisibleCount++
+	t.stats.VisibleBytes += size
+	return true
+}
+
+// addScheduled writes the keys of the scheduled event ev of t, a tenant of
+// s, with the event ID id, and counts it.
+func (r *streamRun) addScheduled(s *runStream, t *runTenant, id [16]byte, ev keyspace.StreamScheduled) bool {
+	st, tenant := uint64(s.id), t.tenant
+	byID, err := keyspace.StreamSchedByIDKey(st, tenant, id)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	byTime, err := keyspace.StreamSchedByTimeKey(st, tenant, ev.VisibleAt, ev.Seq)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	bySeq, err := keyspace.StreamSchedBySeqKey(st, tenant, ev.Seq)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	byEmitted, err := keyspace.StreamSchedByEmittedAtKey(st, tenant, ev.EmittedAt, ev.Seq)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	idValue := keyspace.EncodeStreamEventIDValue(id)
+	if ev.HasName {
+		byName, err := keyspace.StreamSchedByNameKey(st, tenant, ev.Name)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		r.putPoint(t, byName, idValue, true)
+	}
+	r.putPoint(t, byID, keyspace.EncodeStreamScheduled(ev), true)
+	r.putEvent(t, byTime, idValue)
+	r.putEvent(t, bySeq, idValue)
+	r.putEvent(t, byEmitted, idValue)
+	t.schedByTime.insert(byTime, idValue)
+	t.schedBySeq.insert(bySeq, idValue)
+	size := uint64(ev.Size)
+	s.shard.ScheduledCount++
+	s.shard.ScheduledBytes += size
+	s.shardDirty = true
+	if t.stats.ScheduledCount == 0 || ev.VisibleAt < t.stats.NextScheduledAt || (ev.VisibleAt == t.stats.NextScheduledAt && ev.Seq < t.stats.NextScheduledSeq) {
+		if t.stats.ScheduledCount > 0 {
+			r.dropSched(s, t)
+		}
+		t.stats.NextScheduledAt, t.stats.NextScheduledSeq = ev.VisibleAt, ev.Seq
+		r.putSched(s, t)
+	}
+	t.stats.ScheduledCount++
+	t.stats.ScheduledBytes += size
+	return true
+}
+
 // fits reports whether size more bytes fit with used bytes in limit.
 func fits(used, size, limit uint64) bool { return size <= limit && used <= limit-size }
 
+// visibleAt returns the visible_at of an event with the schedule sch that
+// commits at the leader time of the run, and whether the event is scheduled:
+// its visible_at is after the commit time. It fails with
+// VALUE_OUT_OF_RANGE when the commit time plus the period of VISIBLE AFTER
+// is after the end of the range of TIMESTAMP.
+func (r *streamRun) visibleAt(sch commitrequest.Schedule) (int64, bool, error) {
+	switch sch.Kind {
+	case commitrequest.ScheduleNone:
+	case commitrequest.ScheduleAt:
+		if sch.AtMicros > r.now {
+			return sch.AtMicros, true, nil
+		}
+	case commitrequest.ScheduleAfter:
+		if sch.AfterMicros > 0 {
+			at, overflow := bits.Add64(uint64(r.now)^1<<63, uint64(sch.AfterMicros), 0)
+			if overflow != 0 || int64(at^1<<63) > sch.LatestMicros {
+				return 0, false, dberr.New(reasons.ValueOutOfRange, "the commit time plus the period of VISIBLE AFTER is after the end of the range of TIMESTAMP, so the event has no visible_at")
+			}
+			return int64(at ^ 1<<63), true, nil
+		}
+	}
+	return r.now, false, nil
+}
+
 // emit adds the event of e, after it makes room for it within the limits of
-// its stream. It fails with TENANT_QUOTA_EXCEEDED or STREAM_FULL when a
-// limit has no room and the stream rejects the event, and with
-// VALUE_OUT_OF_RANGE when the stream has given every sequence number.
+// its stream. It fails with NAMED_EVENT_EXISTS when e has a name that a
+// scheduled event of its tenant has, unless e ignores the conflict, with
+// VALUE_OUT_OF_RANGE when its visible_at is outside the range of TIMESTAMP,
+// with TENANT_QUOTA_EXCEEDED or STREAM_FULL when a limit has no room and the
+// stream rejects the event, and with VALUE_OUT_OF_RANGE when the stream has
+// given every sequence number.
 func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	s := r.stream(e.Stream)
 	if !r.shardStats(s) || !r.streamEnd(s) {
@@ -943,37 +1555,60 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	if !ok {
 		return nil
 	}
-	size, lim := e.Event.Size(), e.Limits
+	ev := e.Event
+	if ev.HasName {
+		key, err := keyspace.StreamSchedByNameKey(uint64(s.id), tenant, ev.Name)
+		if err != nil {
+			return err
+		}
+		_, found, ok := r.lookup(key)
+		switch {
+		case !ok:
+			return nil
+		case found && e.Schedule.IgnoreConflict:
+			r.emits = append(r.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Ignored: true})
+			return nil
+		case found:
+			return dberr.New(reasons.NamedEventExists, "the tenant has a scheduled event with the same name in the stream, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then")
+		}
+	}
+	visibleAt, scheduled, err := r.visibleAt(e.Schedule)
+	if err != nil {
+		return err
+	}
+	size, lim := ev.Size(), e.Limits
 	ignore := testport.Enabled && testport.Defect(defectIgnoresMaxSize)
-	if !ignore && lim.HasMaxSizePerTenant && tenant.HasTenant() && !fits(t.stats.SizeBytes, size, lim.MaxSizePerTenant) {
-		for lim.DropOldest && t.has && !fits(t.stats.SizeBytes, size, lim.MaxSizePerTenant) {
+	tenantBytes := func() uint64 { _, b := t.stats.Events(); return b }
+	if !ignore && lim.HasMaxSizePerTenant && tenant.HasTenant() && !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
+		for lim.DropOldest && t.stats.VisibleCount > 0 && !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
 			if !r.removeOldest(s, t) {
 				return nil
 			}
 			r.dropped = true
 		}
-		if !fits(t.stats.SizeBytes, size, lim.MaxSizePerTenant) {
+		if !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
 			testport.Scene(sceneTenantQuotaRejected)
-			return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the stream, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", t.stats.SizeBytes, size, lim.MaxSizePerTenant))
+			return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the stream, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), size, lim.MaxSizePerTenant))
 		}
 	}
-	if !ignore && lim.HasMaxSize && !fits(s.shard.SizeBytes, size, lim.MaxSize) {
-		for lim.DropOldest && s.shard.EventCount > 0 && !fits(s.shard.SizeBytes, size, lim.MaxSize) {
+	shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
+	if !ignore && lim.HasMaxSize && !fits(shardBytes(), size, lim.MaxSize) {
+		for lim.DropOldest && s.shard.VisibleCount > 0 && !fits(shardBytes(), size, lim.MaxSize) {
 			u, _, found, ok := r.oldestTenant(s)
 			if !ok {
 				return nil
 			}
 			if !found {
-				return fmt.Errorf("stream %d has %d events on the shard, and no oldest event of a tenant", s.id, s.shard.EventCount)
+				return fmt.Errorf("stream %d has %d visible events on the shard, and no oldest visible event of a tenant", s.id, s.shard.VisibleCount)
 			}
 			if !r.removeOldest(s, u) {
 				return nil
 			}
 			r.dropped = true
 		}
-		if !fits(s.shard.SizeBytes, size, lim.MaxSize) {
+		if !fits(shardBytes(), size, lim.MaxSize) {
 			testport.Scene(sceneStreamFullRejected)
-			return dberr.New(reasons.StreamFull, fmt.Sprintf("the stream has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", s.shard.SizeBytes, size, lim.MaxSize))
+			return dberr.New(reasons.StreamFull, fmt.Sprintf("the stream has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", shardBytes(), size, lim.MaxSize))
 		}
 	}
 	seq := s.shard.NextSeq
@@ -986,8 +1621,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	if s.end == math.MaxUint64 {
 		return fmt.Errorf("stream %d has given every position of the stream layer", s.id)
 	}
-	ev := e.Event
-	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, r.now, r.now
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, r.now, visibleAt
 	record, err := logentry.EncodeStreamEvent(ev)
 	if err != nil {
 		return err
@@ -996,34 +1630,75 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	s.end++
 	s.events = append(s.events, record)
 	s.shard.NextSeq = seq + 1
-	s.shard.EventCount++
-	s.shard.SizeBytes += size
 	s.shardDirty = true
+	wasLive := t.live()
 
-	bySeq, err := keyspace.StreamBySeqKey(uint64(s.id), tenant, seq)
-	if err != nil {
-		return err
-	}
-	byTime, err := keyspace.StreamByTimeKey(uint64(s.id), tenant, r.now, seq)
-	if err != nil {
-		return err
-	}
 	ref := keyspace.StreamEventRef{Pos: pos, Size: uint32(size)}
-	timeValue := keyspace.EncodeStreamByTimeValue(ref)
-	r.put(t, bySeq, keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: r.now}), true)
-	r.put(t, byTime, timeValue, true)
-	t.byTime.insert(byTime, timeValue)
-	r.writes = append(r.writes, commitrequest.Point(bySeq), commitrequest.Point(byTime))
-	if !t.has {
-		t.has = true
-		t.stats = keyspace.StreamTenantStats{OldestVisibleAt: r.now, OldestSeq: seq}
-		r.putAge(s, t)
+	if scheduled {
+		after := int64(0)
+		if e.Schedule.Kind == commitrequest.ScheduleAfter {
+			after = e.Schedule.AfterMicros
+		}
+		sched := keyspace.StreamScheduled{
+			StreamEventRef: ref, Seq: seq, EmittedAt: r.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
+			HasName: ev.HasName, Name: ev.Name, Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		}
+		if !r.addScheduled(s, t, ev.EventID, sched) {
+			return nil
+		}
+	} else {
+		visible := keyspace.StreamByVisibleAtValue{
+			StreamEventRef: ref, EmittedAt: r.now, EventID: ev.EventID,
+			Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		}
+		if !r.addVisible(s, t, seq, visibleAt, visible) {
+			return nil
+		}
 	}
-	t.stats.EventCount++
-	t.stats.SizeBytes += size
-	t.statsDirty = true
-	r.put(t, t.statsKey, keyspace.EncodeStreamTenantStats(t.stats), false)
-	r.emits = append(r.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at})
+	if !wasLive {
+		t.has, t.stats.MinLivePos = true, pos
+		r.put(nil, minPosKey(s, t), t.part, false)
+	}
+	r.putStats(t)
+	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at}
+	if scheduled {
+		assigned.VisibleAt = time.UnixMicro(visibleAt).In(r.at.Location())
+	}
+	if e.Schedule.Kind != commitrequest.ScheduleNone {
+		if assigned.Receipt, err = keyspace.EncodeReceipt(keyspace.Receipt{
+			Kind: keyspace.ReceiptScheduled, ObjectID: uint64(s.id), EventID: ev.EventID, Token: e.Schedule.Token, Tenant: tenant,
+		}); err != nil {
+			return err
+		}
+	}
+	r.emits = append(r.emits, assigned)
+	return nil
+}
+
+// cancel deletes the scheduled event that c names. It fails with
+// RECEIPT_INVALID when the tenant of c has no such scheduled event, or the
+// token of c is not the token of its receipt.
+func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
+	s := r.stream(c.Stream)
+	if !r.shardStats(s) {
+		return nil
+	}
+	t, ok := r.tenant(s, tenantOf(c.HasTenant, c.Tenant))
+	if !ok {
+		return nil
+	}
+	ev, found, ok := r.scheduledEvent(s, t, c.EventID)
+	switch {
+	case !ok:
+		return nil
+	case !found || ev.Token != c.Token:
+		return dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of the stream: the event became visible, was canceled or deleted, or the receipt is not a receipt of a scheduled event")
+	}
+	if !r.unschedule(s, t, c.EventID, ev) {
+		return nil
+	}
+	s.deleted = append(s.deleted, ev.Pos)
+	r.gone(s, t, ev.Pos)
 	return nil
 }
 
@@ -1039,43 +1714,127 @@ func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant) {
 		return
 	}
 	if t.has {
-		if s.shard.EventCount < t.stats.EventCount || s.shard.SizeBytes < t.stats.SizeBytes {
-			r.err = fmt.Errorf("stream %d has %d events on the shard, fewer than the %d events of a tenant", s.id, s.shard.EventCount, t.stats.EventCount)
+		st := t.stats
+		if s.shard.VisibleCount < st.VisibleCount || s.shard.VisibleBytes < st.VisibleBytes || s.shard.ScheduledCount < st.ScheduledCount || s.shard.ScheduledBytes < st.ScheduledBytes {
+			r.err = fmt.Errorf("stream %d has fewer events on the shard than a tenant has", s.id)
 			return
 		}
-		s.shard.EventCount -= t.stats.EventCount
-		s.shard.SizeBytes -= t.stats.SizeBytes
+		s.shard.VisibleCount -= st.VisibleCount
+		s.shard.VisibleBytes -= st.VisibleBytes
+		s.shard.ScheduledCount -= st.ScheduledCount
+		s.shard.ScheduledBytes -= st.ScheduledBytes
 		s.shardDirty = true
-		old := ageKey(s, t)
-		s.ages.remove(old)
-		r.del(nil, old)
+		if st.VisibleCount > 0 {
+			r.dropAge(s, t)
+		}
+		if st.ScheduledCount > 0 {
+			r.dropSched(s, t)
+		}
+		r.del(nil, minPosKey(s, t))
 	}
 	for _, k := range t.keys {
 		delete(r.diff, k)
 	}
 	t.keys = nil
-	t.byTime.truncate()
-	t.has, t.stats, t.statsDirty = false, keyspace.StreamTenantStats{}, true
+	for _, w := range []*runWindow{t.byVisible, t.bySeq, t.schedByTime, t.schedBySeq} {
+		w.truncate()
+	}
+	t.has, t.minPosDirty, t.stats, t.statsDirty = false, false, keyspace.StreamTenantStats{}, true
 	r.truncated = append(r.truncated, t.span)
 	r.writes = append(r.writes, commitrequest.Range{Lower: t.span.Start, Upper: t.span.End})
+}
+
+// finish moves the key of each tenant whose event at its lowest position
+// the run deleted to the lowest position of its events that remain: the
+// lower of the first visible event and the first scheduled event by
+// sequence number, because the positions of the events of a tenant grow
+// with their sequence numbers. It returns false when the run does not have
+// what it needs.
+func (r *streamRun) finish() bool {
+	for _, s := range r.streams {
+		for _, t := range s.tenants {
+			if !t.minPosDirty {
+				continue
+			}
+			pos, ok := r.lowestPos(s, t)
+			if !ok {
+				return false
+			}
+			if pos != t.stats.MinLivePos {
+				r.del(nil, minPosKey(s, t))
+				t.stats.MinLivePos = pos
+				r.put(nil, minPosKey(s, t), t.part, false)
+				r.putStats(t)
+			}
+			t.minPosDirty = false
+		}
+	}
+	return true
+}
+
+// lowestPos returns the lowest position of the events of t, a tenant of s
+// with events.
+func (r *streamRun) lowestPos(s *runStream, t *runTenant) (uint64, bool) {
+	pos := uint64(math.MaxUint64)
+	if t.stats.VisibleCount > 0 {
+		kv, found, ok := r.first(t.bySeq)
+		if !ok {
+			return 0, false
+		}
+		if !found {
+			r.err = fmt.Errorf("stream %d has a tenant with %d visible events and no event by sequence number", s.id, t.stats.VisibleCount)
+			return 0, false
+		}
+		v, err := keyspace.DecodeStreamBySeqValue(kv.Value)
+		if err != nil {
+			r.err = fmt.Errorf("stream %d: %w", s.id, err)
+			return 0, false
+		}
+		pos = v.Pos
+	}
+	if t.stats.ScheduledCount > 0 {
+		kv, found, ok := r.first(t.schedBySeq)
+		if !ok {
+			return 0, false
+		}
+		if !found {
+			r.err = fmt.Errorf("stream %d has a tenant with %d scheduled events and no event by sequence number", s.id, t.stats.ScheduledCount)
+			return 0, false
+		}
+		id, err := keyspace.DecodeStreamEventIDValue(kv.Value)
+		if err != nil {
+			r.err = fmt.Errorf("stream %d: %w", s.id, err)
+			return 0, false
+		}
+		ev, found, ok := r.scheduledEvent(s, t, id)
+		if !ok {
+			return 0, false
+		}
+		if !found {
+			r.err = fmt.Errorf("stream %d has a scheduled event by sequence number with no key by event ID", s.id)
+			return 0, false
+		}
+		pos = min(pos, ev.Pos)
+	}
+	return pos, true
 }
 
 // noStreamRun is the run of a request with no StreamOps. It writes nothing.
 var noStreamRun streamRun
 
-// prepare decides the StreamOps of req at the leader time now, without
+// prepare decides the operations ops at the leader time now, without
 // changing the cache: it deletes the events that are too old in each stream
 // that gets an event, and then runs the operations in their order. It
 // returns a nil run and no error when it does not have what it needs; the
 // caller lets go of the token of serial, reads what loads wants, and decides
 // the request again.
-func (c *streamCache) prepare(req commitrequest.Request, loads *streamLoads, now time.Time) (*streamRun, error) {
-	if len(req.StreamOps) == 0 {
+func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time) (*streamRun, error) {
+	if len(ops) == 0 {
 		return &noStreamRun, nil
 	}
 	at := now.Truncate(time.Microsecond)
 	r := &streamRun{c: c, loads: loads, now: at.UnixMicro(), at: at, byID: map[logentry.StreamID]*runStream{}, diff: map[string]diffValue{}}
-	for _, op := range req.StreamOps {
+	for _, op := range ops {
 		e, ok := op.(commitrequest.StreamEmit)
 		if !ok {
 			continue
@@ -1089,12 +1848,11 @@ func (c *streamCache) prepare(req commitrequest.Request, loads *streamLoads, now
 			return r.result()
 		}
 	}
-	for _, op := range req.StreamOps {
+	for _, op := range ops {
+		var err error
 		switch op := op.(type) {
 		case commitrequest.StreamEmit:
-			if err := r.emit(op); err != nil {
-				return nil, err
-			}
+			err = r.emit(op)
 		case commitrequest.StreamTruncate:
 			r.truncate(op.Stream, tenantOf(op.HasTenant, op.Tenant))
 		case commitrequest.StreamPurgeTenant:
@@ -1103,11 +1861,19 @@ func (c *streamCache) prepare(req commitrequest.Request, loads *streamLoads, now
 			}
 		case commitrequest.StreamExpire:
 			r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents)
+		case commitrequest.StreamPromote:
+			r.promote(r.stream(op.Stream), commitrequest.MaxPromotedEvents)
+		case commitrequest.StreamCancel:
+			err = r.cancel(op)
+		}
+		if err != nil {
+			return nil, err
 		}
 		if r.missing || r.err != nil {
 			return r.result()
 		}
 	}
+	r.finish()
 	return r.result()
 }
 
@@ -1162,16 +1928,19 @@ func (r *streamRun) mutations() []logentry.Mutation {
 	return out
 }
 
-// expiryOnly reports whether req does nothing but StreamExpire: its entry is
-// empty when no event is expired, and then it makes no entry.
-func expiryOnly(req commitrequest.Request) bool {
+// transitionOnly reports whether req does nothing but StreamExpire and
+// StreamPromote: its entry is empty when no event changes, and then it makes
+// no entry.
+func transitionOnly(req commitrequest.Request) bool {
 	if len(req.StreamOps) == 0 || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.BitmapEdits) > 0 ||
 		len(req.ColumnarDeletes) > 0 || len(req.ExpireColumnarParts) > 0 || len(req.ColumnarAppends) > 0 ||
 		req.Finalize != nil || req.ChangesCatalog {
 		return false
 	}
 	for _, op := range req.StreamOps {
-		if _, ok := op.(commitrequest.StreamExpire); !ok {
+		switch op.(type) {
+		case commitrequest.StreamExpire, commitrequest.StreamPromote:
+		default:
 			return false
 		}
 	}
@@ -1196,8 +1965,8 @@ func positionRanges(positions []uint64) []logentry.StreamPosRange {
 }
 
 // commit records the entry at lsn, which the Journal took: it drops each
-// item that a mutation of mutations writes, and then holds the state that
-// the run r wrote.
+// item that a mutation of mutations writes and each item in a range that
+// the run r truncated, and then holds the state that r wrote.
 func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r *streamRun) {
 	if r.dropped {
 		testport.Scene(sceneDropOldest)
@@ -1210,7 +1979,18 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.invalidateLocked(lsn, mutations)
+	ranges := writtenRanges(mutations)
+	for _, span := range r.truncated {
+		ranges = append(ranges, commitrequest.Range{Lower: span.Start, Upper: span.End})
+	}
+	c.invalidateLocked(lsn, ranges)
+	for _, k := range r.points {
+		var v []byte
+		if d, ok := r.diff[k]; ok && !d.del {
+			v = d.value
+		}
+		c.putLocked(&streamItem{id: pointID([]byte(k)), key: []byte(k), value: v, lsn: lsn})
+	}
 	for _, s := range r.streams {
 		for _, t := range s.tenants {
 			if t.statsDirty {
@@ -1220,7 +2000,9 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 				}
 				c.putLocked(&streamItem{id: pointID(t.statsKey), key: t.statsKey, value: v, lsn: lsn})
 			}
-			c.replayLocked(t.byTime, lsn)
+			for _, w := range []*runWindow{t.byVisible, t.bySeq, t.schedByTime, t.schedBySeq} {
+				c.replayLocked(w, lsn)
+			}
 		}
 		if s.shardDirty {
 			key := keyspace.StreamShardStatsKey(uint64(s.id))
@@ -1231,6 +2013,7 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 			c.putLocked(&streamItem{id: pointID(key), key: key, value: streamEndValue(s.end), lsn: lsn})
 		}
 		c.replayLocked(s.ages, lsn)
+		c.replayLocked(s.scheds, lsn)
 	}
 }
 
@@ -1271,9 +2054,9 @@ func (c *streamCache) replayLocked(w *runWindow, lsn logentry.LSN) {
 	c.putLocked(&streamItem{id: w.id, key: w.span.Start, end: w.span.End, window: true, known: true, entries: entries, complete: complete, lsn: lsn})
 }
 
-// invalidateLocked drops each item whose key or range a mutation of
-// mutations writes, and raises the floor to lsn.
-func (c *streamCache) invalidateLocked(lsn logentry.LSN, mutations []logentry.Mutation) {
+// writtenRanges returns the ranges of the state of the Streams that the
+// mutations write.
+func writtenRanges(mutations []logentry.Mutation) []commitrequest.Range {
 	var ranges []commitrequest.Range
 	for _, m := range mutations {
 		if !touchesStreams(m) {
@@ -1292,6 +2075,12 @@ func (c *streamCache) invalidateLocked(lsn logentry.LSN, mutations []logentry.Mu
 			ranges = append(ranges, commitrequest.Point(keyspace.StreamEndKey(uint64(m.Stream))))
 		}
 	}
+	return ranges
+}
+
+// invalidateLocked drops each item whose key or range one of ranges holds,
+// and raises the floor to lsn.
+func (c *streamCache) invalidateLocked(lsn logentry.LSN, ranges []commitrequest.Range) {
 	if len(ranges) == 0 {
 		return
 	}

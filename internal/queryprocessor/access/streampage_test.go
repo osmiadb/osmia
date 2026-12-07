@@ -58,12 +58,12 @@ func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*str
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(bySeq)] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: at})
-		byTime, err := keyspace.StreamByTimeKey(pageStreamID, kt, at, seq)
+		tx.keys[string(bySeq)] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: at, VisibleAt: at})
+		byTime, err := keyspace.StreamByEmittedAtKey(pageStreamID, kt, at, seq)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(byTime)] = keyspace.EncodeStreamByTimeValue(ref)
+		tx.keys[string(byTime)] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: at})
 	}
 	return tx, Stream{Def: &catalog.Stream{ID: pageStreamID}, Name: "public.s"}
 }

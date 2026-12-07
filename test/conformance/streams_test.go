@@ -638,27 +638,6 @@ func withField(m map[string]string, name, value string) map[string]string {
 	return out
 }
 
-// The feature of the events that a later version builds fails with
-// UNIMPLEMENTED and no reason: scheduled_events().
-func TestTheEventsThatAreNotVisibleYetAreNotBuilt(t *testing.T) {
-	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
-			sql := "SELECT * FROM scheduled_events(ev)"
-			got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep(sql)}})
-			if got.code != connect.CodeUnimplemented || got.reason != "" {
-				t.Errorf("ExecuteTx of %s = %v, want UNIMPLEMENTED with no reason", sql, got)
-			}
-		},
-	})
-}
-
 // The size limits of a Stream bound the bytes of its events. With on_full
 // 'REJECT', the commit of an EMIT whose event does not fit in max_size fails
 // with STREAM_FULL, and one whose event does not fit in max_size_per_tenant

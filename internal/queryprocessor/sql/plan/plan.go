@@ -267,7 +267,8 @@ func (r Read) String() string {
 // the key of a row that a statement writes, as INSERT does, is not a read
 // here: the reads of an INSERT ... SELECT are those of its query, and the
 // paths that begin at the table of an INSERT, as in its RETURNING, come
-// first.
+// first. A read of the scheduled events of a Stream is not a read here
+// either.
 func Reads(p Plan) []Read {
 	type placed struct {
 		read          Read
@@ -280,6 +281,9 @@ func Reads(p Plan) []Read {
 		}
 	}
 	for _, s := range StreamScans(p) {
+		if s.Scheduled {
+			continue
+		}
 		all = append(all, placed{read: Read{ObjectType: "STREAM", ReadName: s.ReadName()}, at: s.At, path: -1})
 	}
 	for _, path := range Paths(p) {

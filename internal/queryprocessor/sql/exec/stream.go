@@ -39,7 +39,7 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 	if err != nil || !ok {
 		return err
 	}
-	err = access.ScanStream(r.tx, n, r.acct, n.Stream.Stream, rng, func(values []types.Value) error {
+	err = r.scanEvents(n, rng, func(values []types.Value) error {
 		more, err := out(values, access.ValuesSize(values))
 		switch {
 		case err != nil:
@@ -53,6 +53,17 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 		return nil
 	}
 	return err
+}
+
+// scanEvents calls fn with the values of each event of the scan n in the
+// range rng: of each visible event, with n as the source of the reads, or
+// of each scheduled event, with no source, as EXPLAIN shows no row for the
+// read.
+func (r *run) scanEvents(n *plan.StreamScan, rng access.StreamRange, fn func(values []types.Value) error) error {
+	if n.Scheduled {
+		return access.ScanScheduled(r.tx, nil, r.acct, n.Stream.Stream, rng, fn)
+	}
+	return access.ScanStream(r.tx, n, r.acct, n.Stream.Stream, rng, fn)
 }
 
 // streamRange returns the range that the scan n reads for the row left, in

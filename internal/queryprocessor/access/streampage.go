@@ -3,6 +3,7 @@ package access
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -20,22 +21,56 @@ import (
 // range, and the read finds the ends of that range of seq with one key of
 // the index by emitted_at for each bound.
 //
+// A paginated read of the scheduled events of one tenant in the order of
+// visible_at reads the index of the scheduled events by visible_at, whose
+// keys hold visible_at and then seq, from the boundary of its page token.
+//
 // The bytes of a page that the scan bound counts are the bytes of the
 // payload and of the headers of each event, as the index by sequence number
-// holds them: the size of the event that the limits of a Stream count.
+// and the scheduled event by event ID hold them: the size of the event that
+// the limits of a Stream count.
+//
+// A read of the scheduled events finds each event by a key of one of the
+// indexes of the scheduled events, whose value is the event ID, and then
+// reads the key of the event by event ID, which holds the position of the
+// event, its times, and the token of its receipt. Every change of a
+// scheduled event, its EMIT, its CANCEL, and its move to the visible
+// events, writes the keys of the indexes, so the read records the range of
+// the index that it read, and not the keys by event ID. The times of the
+// key by event ID are the times of the event: the bytes of the event keep
+// the times of its commit. The receipt of each event is built again from
+// the key by event ID, so a read gives the receipt that the EMIT returned.
+// A read of the scheduled events of every tenant, which only a Query
+// without a tenant ID makes, finds the tenants with scheduled events by the
+// key of the next scheduled event of each tenant on each shard, and reads
+// the index by visible_at of each of them.
 
-// StreamPageOptions configures ScanStreamPage.
+// ReceiptColumn is the position of the column receipt of a scheduled event,
+// after the columns of StreamColumns.
+const ReceiptColumn = PayloadColumn + 1
+
+// StreamPageOptions configures ScanStreamPage and ScanScheduledPage.
 type StreamPageOptions struct {
-	// Reverse reads the events from the last sequence number to the first.
+	// Reverse reads the events from the last key of the index to the first.
 	Reverse bool
 	// HasBoundary is true when a page token gives the boundary of the page:
-	// the sequence number Boundary. The page starts after the boundary in
-	// the order of the read, or at it when Inclusive is true.
+	// the sequence number Boundary, and for a read of the scheduled events
+	// the visible_at BoundaryAt, in microseconds. The page starts after the
+	// boundary in the order of the read, or at it when Inclusive is true.
 	HasBoundary bool
 	Boundary    uint64
+	BoundaryAt  int64
 	Inclusive   bool
 	// ScanLimit overrides PageScanMaxBytes when positive.
 	ScanLimit int64
+}
+
+// limit returns the scan bound of a page.
+func (o StreamPageOptions) limit() int64 {
+	if o.ScanLimit > 0 {
+		return o.ScanLimit
+	}
+	return PageScanMaxBytes
 }
 
 // ScanStreamPage reads a page of the events of the Stream s in the order of
@@ -49,11 +84,6 @@ type StreamPageOptions struct {
 // event. It records the read of the keys that it touched, and of the keys of
 // the index by emitted_at that bound the range.
 func ScanStreamPage(tx StreamReader, src txn.Source, acct *account.Statement, s Stream, seq, time StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
-	var res PageScanResult
-	scanLimit := opts.ScanLimit
-	if scanLimit <= 0 {
-		scanLimit = PageScanMaxBytes
-	}
 	id := uint64(s.Def.ID)
 	r := StreamRange{Tenant: seq.Tenant, HasLower: seq.HasLower, HasUpper: seq.HasUpper, SeqLower: seq.SeqLower, SeqUpper: seq.SeqUpper}
 	lowerAt := func(v uint64) {
@@ -69,14 +99,14 @@ func ScanStreamPage(tx StreamReader, src txn.Source, acct *account.Statement, s 
 	if time.HasLower {
 		v, found, err := firstSeqFrom(tx, src, acct, id, seq.Tenant, time.TimeLower)
 		if err != nil || !found {
-			return res, err
+			return PageScanResult{}, err
 		}
 		lowerAt(v)
 	}
 	if time.HasUpper {
 		v, found, err := firstSeqFrom(tx, src, acct, id, seq.Tenant, time.TimeUpper)
 		if err != nil {
-			return res, err
+			return PageScanResult{}, err
 		}
 		if found {
 			upperAt(v)
@@ -88,7 +118,7 @@ func ScanStreamPage(tx StreamReader, src txn.Source, acct *account.Statement, s 
 		case !opts.Reverse && opts.Inclusive:
 			lowerAt(b)
 		case !opts.Reverse && b == math.MaxUint64:
-			return res, nil
+			return PageScanResult{}, nil
 		case !opts.Reverse:
 			lowerAt(b + 1)
 		case !opts.Inclusive:
@@ -99,10 +129,70 @@ func ScanStreamPage(tx StreamReader, src txn.Source, acct *account.Statement, s 
 	}
 	lower, upper, ok, err := r.span(id)
 	if err != nil || !ok {
-		return res, err
+		return PageScanResult{}, err
 	}
+	return scanEventPage(tx, src, lower, upper, opts, &visibleReader{tx: tx, acct: acct}, fn)
+}
 
+// ScanScheduledPage reads a page of the scheduled events of the tenant kt
+// of the Stream s in the order of visible_at and then of seq, through the
+// source src, as ScanStreamPage reads the visible events in the order of
+// seq. It calls fn with the values of each event, in the order of
+// StreamColumns and then receipt. It records the read of the keys of the
+// index by visible_at that it touched.
+func ScanScheduledPage(tx StreamReader, src txn.Source, acct *account.Statement, s Stream, kt keyspace.Tenant, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+	id := uint64(s.Def.ID)
+	whole, err := keyspace.StreamSchedByTimeSpan(id, kt)
+	if err != nil {
+		// A tenant ID with the byte that ends a tenant ID in a key has no
+		// event.
+		return PageScanResult{}, nil
+	}
+	lower, upper := whole.Start, whole.End
+	if opts.HasBoundary {
+		b, err := keyspace.StreamSchedByTimeKey(id, kt, opts.BoundaryAt, opts.Boundary)
+		if err != nil {
+			return PageScanResult{}, err
+		}
+		// The keys of the index have one length, so the key right after b
+		// is before the key of the next event.
+		switch {
+		case !opts.Reverse && opts.Inclusive:
+			lower = b
+		case !opts.Reverse:
+			lower = keyAfter(b)
+		case opts.Inclusive:
+			upper = keyAfter(b)
+		default:
+			upper = b
+		}
+	}
+	if bytes.Compare(lower, upper) >= 0 {
+		return PageScanResult{}, nil
+	}
+	return scanEventPage(tx, src, lower, upper, opts, &scheduledReader{tx: tx, acct: acct, id: id, kt: kt}, fn)
+}
+
+// eventReader reads the event of each key of an index of the events of a
+// Stream in two steps: the size of the event, which the scan bound of a page
+// counts, and then the values of the event.
+type eventReader interface {
+	// size returns the size of the event of the key key with the value
+	// value.
+	size(key, value []byte) (int64, error)
+	// values returns the values of the event of the last call of size.
+	values() ([]types.Value, error)
+}
+
+// scanEventPage reads a page of the events whose keys are from lower up to
+// upper, in the order of the keys, or in the reverse order when
+// opts.Reverse is true. er reads the event of each key, and fn takes it, as
+// ScanStreamPage says. It records the read of the keys that it touched
+// through the source src.
+func scanEventPage(tx StreamReader, src txn.Source, lower, upper []byte, opts StreamPageOptions, er eventReader, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	var (
+		res     PageScanResult
+		limit   = opts.limit()
 		mode    = PageContinue
 		scanned int
 		stopped bool
@@ -115,34 +205,22 @@ func ScanStreamPage(tx StreamReader, src txn.Source, acct *account.Statement, s 
 			stopped = true
 			return errPageStop
 		}
-		ref, err := keyspace.DecodeStreamBySeqValue(value)
+		size, err := er.size(key, value)
 		if err != nil {
 			return err
 		}
-		size := int64(ref.Size)
-		if scanned > 0 && res.ScannedBytes+size > scanLimit {
+		if scanned > 0 && res.ScannedBytes+size > limit {
 			res.HasMore, res.CutOff = true, true
 			stopped = true
 			return errPageStop
 		}
-		data, err := tx.StreamEvent(key, ref.Pos)
+		values, err := er.values()
 		if err != nil {
-			return err
-		}
-		if err := acct.Pass(len(key) + len(value) + len(data)); err != nil {
 			return err
 		}
 		scanned++
 		res.ScannedBytes += size
 		touched = bytes.Clone(key)
-		e, err := logentry.DecodeStreamEvent(data)
-		if err != nil {
-			return err
-		}
-		values, err := EventValues(e)
-		if err != nil {
-			return err
-		}
 		res.LastScannedRow = values
 		if mode, err = fn(values, int(size)); err != nil {
 			return err
@@ -153,6 +231,7 @@ func ScanStreamPage(tx StreamReader, src txn.Source, acct *account.Statement, s 
 		}
 		return nil
 	}
+	var err error
 	if opts.Reverse {
 		err = tx.LookupRangeReverse(lower, upper, visit)
 	} else {
@@ -174,6 +253,191 @@ func ScanStreamPage(tx StreamReader, src txn.Source, acct *account.Statement, s 
 		return PageScanResult{}, err
 	}
 	return res, nil
+}
+
+// visibleReader reads the visible events of the keys of the index by
+// sequence number.
+type visibleReader struct {
+	tx         StreamReader
+	acct       *account.Statement
+	key, value []byte
+	ref        keyspace.StreamBySeqValue
+}
+
+func (r *visibleReader) size(key, value []byte) (int64, error) {
+	ref, err := keyspace.DecodeStreamBySeqValue(value)
+	if err != nil {
+		return 0, err
+	}
+	r.key, r.value, r.ref = key, value, ref
+	return int64(ref.Size), nil
+}
+
+func (r *visibleReader) values() ([]types.Value, error) {
+	data, err := r.tx.StreamEvent(r.key, r.ref.Pos)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.acct.Pass(len(r.key) + len(r.value) + len(data)); err != nil {
+		return nil, err
+	}
+	e, err := logentry.DecodeStreamEvent(data)
+	if err != nil {
+		return nil, err
+	}
+	return EventValues(e)
+}
+
+// scheduledReader reads the scheduled events of the tenant kt of the Stream
+// id, of the keys of an index of the scheduled events, whose values are the
+// event IDs.
+type scheduledReader struct {
+	tx   StreamReader
+	acct *account.Statement
+	id   uint64
+	kt   keyspace.Tenant
+	// byID, sched, and event are the key by event ID, its value, and the
+	// event ID of the event of the last call of size.
+	byID  []byte
+	sched keyspace.StreamScheduled
+	event [16]byte
+}
+
+func (r *scheduledReader) size(key, value []byte) (int64, error) {
+	event, err := keyspace.DecodeStreamEventIDValue(value)
+	if err != nil {
+		return 0, err
+	}
+	byID, err := keyspace.StreamSchedByIDKey(r.id, r.kt, event)
+	if err != nil {
+		return 0, err
+	}
+	v, found, err := r.tx.Lookup(byID)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, fmt.Errorf("the key %x of an index of the scheduled events of the stream %d names the event %x, which has no key by event ID", key, r.id, event)
+	}
+	if err := r.acct.Pass(len(key) + len(value) + len(byID) + len(v)); err != nil {
+		return 0, err
+	}
+	if r.sched, err = keyspace.DecodeStreamScheduled(v); err != nil {
+		return 0, err
+	}
+	r.byID, r.event = byID, event
+	return int64(r.sched.Size), nil
+}
+
+func (r *scheduledReader) values() ([]types.Value, error) {
+	data, err := r.tx.StreamEvent(r.byID, r.sched.Pos)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.acct.Pass(len(data)); err != nil {
+		return nil, err
+	}
+	e, err := logentry.DecodeStreamEvent(data)
+	if err != nil {
+		return nil, err
+	}
+	e.Seq, e.EmittedAt, e.VisibleAt = r.sched.Seq, r.sched.EmittedAt, r.sched.VisibleAt
+	values, err := EventValues(e)
+	if err != nil {
+		return nil, err
+	}
+	receipt, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: r.id, EventID: r.event, Token: r.sched.Token, Tenant: r.kt})
+	if err != nil {
+		return nil, err
+	}
+	return append(values, types.StringValue(receipt)), nil
+}
+
+// ScanScheduled calls fn with the values of each scheduled event of the
+// Stream s in the range r, through the source src, in the order of the keys
+// of the index that r reads: by sequence number when r bounds seq, by
+// emitted_at when r reads by time with a bound, and else by visible_at. The
+// values are in the order of StreamColumns, and then receipt. It records
+// the read of the range, and passes each event through acct. The events
+// are those at the snapshot of the transaction: no EMIT and no CANCEL of
+// the transaction is in them. A read of every tenant reads the index by
+// visible_at of each tenant with scheduled events.
+func ScanScheduled(tx StreamReader, src txn.Source, acct *account.Statement, s Stream, r StreamRange, fn func(values []types.Value) error) error {
+	id := uint64(s.Def.ID)
+	if !r.Every {
+		return scanScheduled(tx, src, acct, id, r, fn)
+	}
+	owners := keyspace.StreamShardSchedSpan(id)
+	return tx.Scan(src, owners.Start, owners.End, func(key, value []byte) error {
+		if err := acct.Pass(len(key) + len(value)); err != nil {
+			return err
+		}
+		kt, err := keyspace.DecodeStreamTenantPart(value)
+		if err != nil {
+			return err
+		}
+		return scanScheduled(tx, src, acct, id, StreamRange{Tenant: kt}, fn)
+	})
+}
+
+// scanScheduled calls fn with the values of each scheduled event of the
+// Stream id in the range r of one tenant, as ScanScheduled does.
+func scanScheduled(tx StreamReader, src txn.Source, acct *account.Statement, id uint64, r StreamRange, fn func(values []types.Value) error) error {
+	lower, upper, ok, err := r.scheduledSpan(id)
+	if err != nil || !ok {
+		return err
+	}
+	er := &scheduledReader{tx: tx, acct: acct, id: id, kt: r.Tenant}
+	return tx.Scan(src, lower, upper, func(key, value []byte) error {
+		if _, err := er.size(key, value); err != nil {
+			return err
+		}
+		values, err := er.values()
+		if err != nil {
+			return err
+		}
+		return fn(values)
+	})
+}
+
+// scheduledSpan returns the keys of the index of the scheduled events of
+// the Stream id that the range r of one tenant reads: the index by sequence
+// number between the bounds of seq, the index by emitted_at between the
+// bounds of emitted_at, and the whole index by visible_at when r has no
+// bound. ok is false when r holds no key: its tenant is no tenant ID that a
+// key holds, or its bounds leave nothing.
+func (r StreamRange) scheduledSpan(id uint64) (lower, upper []byte, ok bool, err error) {
+	var (
+		whole keyspace.Span
+		bound func(v uint64, t int64) ([]byte, error)
+	)
+	switch {
+	case !r.HasLower && !r.HasUpper:
+		whole, err = keyspace.StreamSchedByTimeSpan(id, r.Tenant)
+	case r.ByTime:
+		whole, err = keyspace.StreamSchedByEmittedAtSpan(id, r.Tenant)
+		bound = func(_ uint64, t int64) ([]byte, error) { return keyspace.StreamSchedByEmittedAtKey(id, r.Tenant, t, 0) }
+	default:
+		whole, err = keyspace.StreamSchedBySeqSpan(id, r.Tenant)
+		bound = func(v uint64, _ int64) ([]byte, error) { return keyspace.StreamSchedBySeqKey(id, r.Tenant, v) }
+	}
+	if err != nil {
+		// A tenant ID with the byte that ends a tenant ID in a key has no
+		// event.
+		return nil, nil, false, nil
+	}
+	lower, upper = whole.Start, whole.End
+	if r.HasLower {
+		if lower, err = bound(r.SeqLower, r.TimeLower); err != nil {
+			return nil, nil, false, err
+		}
+	}
+	if r.HasUpper {
+		if upper, err = bound(r.SeqUpper, r.TimeUpper); err != nil {
+			return nil, nil, false, err
+		}
+	}
+	return lower, upper, bytes.Compare(lower, upper) < 0, nil
 }
 
 // firstSeqFrom returns the sequence number of the first event of the tenant

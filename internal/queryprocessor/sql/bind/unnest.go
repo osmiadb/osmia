@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // Unnest is the source of the item unnest(arr) of FROM: one row for each
@@ -20,10 +21,20 @@ type Unnest struct {
 
 func (*Unnest) source() {}
 
+// ScheduledEvents is the source of the item scheduled_events(<stream>) of
+// FROM: the scheduled events of the Stream, which are committed and not
+// visible yet. The row of an event has the columns of access.StreamColumns,
+// and then the receipt of the event.
+type ScheduledEvents struct {
+	Stream Stream
+}
+
+func (*ScheduledEvents) source() {}
+
 // tableKernel is the kernel of a signature of a table function: it adds the
-// relation of the rows of the call c, the item f of FROM, to the scope sc,
-// and returns the source of the rows.
-type tableKernel func(c *call, f *syntax.TableFunc, sc *scope) (Source, error)
+// relation of the rows of the call c, the item f of FROM, to the scope sc of
+// the binder b, and returns the source of the rows.
+type tableKernel func(b *binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error)
 
 // tableFunctions holds the kernels of the signatures of the table
 // functions.
@@ -53,7 +64,7 @@ func (b *binder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
 	if err != nil {
 		return nil, err
 	}
-	return tableKernels.Of(c.sig)(c, f, sc)
+	return tableKernels.Of(c.sig)(b, c, f, sc)
 }
 
 // Unnest is the kernel of unnest(arr). Its column has the type of the
@@ -63,7 +74,7 @@ func (b *binder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
 // FROM t, unnest(t.tags) AS tag. An Array that gives no type of its
 // elements fails with TYPE_MISMATCH.
 func (tableFunctions) Unnest(functions.Signature) tableKernel {
-	return func(c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+	return func(_ *binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
 		x, arg := c.args[0], c.written[0]
 		switch {
 		case isNull(x.typ):
@@ -83,11 +94,43 @@ func (tableFunctions) Unnest(functions.Signature) tableKernel {
 	}
 }
 
+// ScheduledEvents is the kernel of scheduled_events(<stream>). The argument
+// is the name of a Stream, with or without its namespace, and not an
+// expression: another argument fails with TYPE_MISMATCH. The statement uses
+// the Stream as FROM <stream> does, and reads the scheduled events of the
+// same tenants. The item has the name that AS gives, or else the name
+// scheduled_events. receipt is not Nullable: each scheduled event has one.
+func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
+	return func(b *binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+		arg := c.written[0]
+		ref, ok := arg.(*syntax.ColumnRef)
+		if !ok || len(ref.Parts) > 2 {
+			return nil, mismatch(arg.Pos(), "the function "+c.name+" takes the name of a stream as its argument 1, not an expression")
+		}
+		name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
+		if len(ref.Parts) == 2 {
+			name.Schema = ref.Parts[0]
+		}
+		s, err := b.useStream(name)
+		if err != nil {
+			return nil, err
+		}
+		r := &relation{name: c.name, columns: append(streamColumns(), Column{Name: receiptColumn, Type: types.Of(types.String)}), at: f.Pos()}
+		if f.Alias != nil {
+			r.name = f.Alias.Name
+		}
+		r.qualifiers = []qualifier{{name: r.name}}
+		if err := sc.add(r, f.Pos()); err != nil {
+			return nil, err
+		}
+		return &ScheduledEvents{Stream: s}, nil
+	}
+}
+
 // notRead is the kernel of a table function that this server does not run:
 // a call of it fails with UNIMPLEMENTED.
-func notRead(c *call, _ *syntax.TableFunc, _ *scope) (Source, error) {
+func notRead(_ *binder, c *call, _ *syntax.TableFunc, _ *scope) (Source, error) {
 	return nil, notBuilt("this server does not run the function " + c.name)
 }
 
-func (tableFunctions) DeadLetters(functions.Signature) tableKernel     { return notRead }
-func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel { return notRead }
+func (tableFunctions) DeadLetters(functions.Signature) tableKernel { return notRead }

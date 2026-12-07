@@ -275,6 +275,7 @@ func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, cata
 		ObjectIDs:  highest,
 		Metrics:    m,
 		ReadChunk:  ReadChunk(state),
+		ReadRange:  readRange(state),
 	})
 	proc, err := Start(t.Context(), Config{
 		Storage:     state,
@@ -1622,5 +1623,56 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 	all := keyspace.StreamEventGroupSpan(stream)
 	if err := mv.ScanReverse(nil, all.Start, all.End, func(_, _ []byte) error { return nil }); err == nil {
 		t.Fatal("ScanReverse of the events of the Stream across the shards gave no error")
+	}
+}
+
+// A Query without a tenant ID reads the scheduled events of Shard 0 and of
+// every Data Shard, as one server that holds them all reads them, and a
+// WHERE that pins the tenant reads the shard of that tenant alone. A
+// paginated Query reads one tenant: without a pin it fails with
+// INVALID_REQUEST.
+func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(step("CREATE STREAM ev"))
+	later := " VISIBLE AFTER INTERVAL '1 hour'"
+	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	var tenants []string
+	for _, sid := range shardmap.DefaultDataShardIDs() {
+		tn := byShard[sid][0]
+		tenants = append(tenants, tn)
+		e.execTenant(tn, step("EMIT INTO ev TYPE 'later' PAYLOAD X''"+later), step("EMIT INTO ev TYPE 'now' PAYLOAD X''"))
+	}
+	e.execShared(step("EMIT INTO ev TYPE 'none' PAYLOAD X''"+later), step("EMIT INTO ev TYPE 'n2' PAYLOAD X''"+later))
+
+	all := assertSameQuery(t, e, "SELECT tenant, type FROM scheduled_events(ev) ORDER BY tenant, type")
+	if len(all.Rows) != len(tenants)+2 {
+		t.Errorf("the scheduled events of every shard are %d rows, want %d", len(all.Rows), len(tenants)+2)
+	}
+	assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY type")
+	for _, tn := range tenants {
+		e.resetCounters()
+		got := assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) WHERE tenant = ?", types.StringValue(tn))
+		if len(got.Rows) != 1 || got.Rows[0][0].AsString() != "later" {
+			t.Errorf("the scheduled events of the tenant %s are %v, want the event later", tn, got.Rows)
+		}
+		own, err := e.router.ShardForTenant(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sh := range e.router.dataShards {
+			if n := sh.scansCalled.Load(); (sh == own) != (n > 0) {
+				t.Errorf("the read of the tenant %s scanned the shard %s %d times", tn, sh.id, n)
+			}
+		}
+	}
+
+	pinned := "SELECT type FROM scheduled_events(ev) WHERE tenant = ? ORDER BY visible_at"
+	out := &queryRows{}
+	if _, err := e.query.QueryPage(t.Context(), tenant.ID{}, pinned, []types.Value{types.StringValue(tenants[3])}, 1, "", out); err != nil || len(out.Rows) != 1 {
+		t.Errorf("the page of the tenant %s = %v, %v, want its event", tenants[3], out.Rows, err)
+	}
+	_, err := e.query.QueryPage(t.Context(), tenant.ID{}, "SELECT type FROM scheduled_events(ev) ORDER BY visible_at", nil, 1, "", &queryRows{})
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
+		t.Errorf("the page of every tenant = %v, want INVALID_REQUEST", err)
 	}
 }

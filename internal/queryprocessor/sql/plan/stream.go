@@ -17,6 +17,12 @@ import (
 // <value>: the read is then a read of one tenant, which seq or emitted_at
 // narrows. The choice never inspects the events or the values of the
 // parameters.
+//
+// scheduled_events(<stream>) reads the scheduled events of a Stream by the
+// same rules, with the indexes of the scheduled events: by sequence number,
+// by emitted_at, and by visible_at when nothing narrows the read. EXPLAIN
+// shows no row for it, so its reads have no source, and a conflict on them
+// names no read.
 
 // The names of the columns of the events that narrow the read of a Stream.
 const (
@@ -26,9 +32,12 @@ const (
 )
 
 // StreamScan gives the events of a Stream, each with the columns of
-// access.StreamColumns.
+// access.StreamColumns, and then receipt for the scheduled events.
 type StreamScan struct {
 	Stream bind.Stream
+	// Scheduled is true for a read of the scheduled events of the Stream,
+	// and false for a read of its visible events.
+	Scheduled bool
 	// At is the offset of the Stream in the text of the statement.
 	At int
 	// ByTime is true for a read of the index by time, which Lower and Upper
@@ -48,11 +57,21 @@ type StreamScan struct {
 func (*StreamScan) Inputs() []Node { return nil }
 
 // Width returns the number of the columns of the events.
-func (*StreamScan) Width() int { return len(access.StreamColumns()) }
+func (s *StreamScan) Width() int {
+	if s.Scheduled {
+		return access.ReceiptColumn + 1
+	}
+	return len(access.StreamColumns())
+}
 
 func init() {
 	registerSource(func(s *bind.Stream, item bind.FromItem, at Place, ctx fromContext) Node {
 		return buildStreamScan(*s, item.At, ctx.where, at)
+	})
+	registerSource(func(s *bind.ScheduledEvents, item bind.FromItem, at Place, ctx fromContext) Node {
+		scan := buildStreamScan(s.Stream, item.At, ctx.where, at)
+		scan.Scheduled = true
+		return scan
 	})
 }
 
@@ -155,42 +174,54 @@ func streamBounds(conds []*bind.Expr, place Place, pos int) (lower, upper []Boun
 // StreamPage is the read of the events of a Stream by a paginated SELECT.
 // The SELECT reads one tenant, or the events with no tenant.
 //
-// A read in the order of seq reads the index by sequence number. The terms
-// of WHERE that compare emitted_at narrow that read too: within one tenant,
-// the commit gives a later event a later sequence number and an emitted_at
-// that is not earlier, so the events whose emitted_at is in a range are the
-// events whose seq is in a range. The read finds that range of seq in the
-// index by time.
+// A read of the visible events in the order of seq reads the index by
+// sequence number. The terms of WHERE that compare emitted_at narrow that
+// read too: within one tenant, the commit gives a later event a later
+// sequence number and an emitted_at that is not earlier, so the events whose
+// emitted_at is in a range are the events whose seq is in a range. The read
+// finds that range of seq in the index by time.
+//
+// A read of the scheduled events in the order of visible_at and then of seq
+// reads the index of the scheduled events by visible_at, whose keys hold
+// those two. The terms of WHERE do not narrow it: visible_at does not grow
+// with seq.
 type StreamPage struct {
 	Scan *StreamScan
-	// TimeLower and TimeUpper bound emitted_at, when Scan reads by sequence
-	// number. When Scan reads by time, its own bounds bound emitted_at.
+	// TimeLower and TimeUpper bound emitted_at, when Scan reads the visible
+	// events by sequence number. When Scan reads by time, its own bounds
+	// bound emitted_at.
 	TimeLower, TimeUpper []Bound
-	// SeqKey is the position of the item seq in the ORDER BY.
-	SeqKey int
+	// SeqKey is the position of the item seq in the ORDER BY, and
+	// VisibleKey the position of the item visible_at in the ORDER BY of a
+	// read of the scheduled events, or -1.
+	SeqKey, VisibleKey int
 }
 
 // streamPage returns the read of the paginated SELECT whose scan is s, whose
 // WHERE is where, and whose ORDER BY, with seq at its end or before, is
 // order.
 func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPage {
-	p := &StreamPage{Scan: s}
-	if !s.ByTime {
+	p := &StreamPage{Scan: s, SeqKey: -1, VisibleKey: -1}
+	if !s.ByTime && !s.Scheduled {
 		p.TimeLower, p.TimeUpper = streamBounds(terms(where), Place{}, access.EmittedAtColumn)
 	}
 	for k, key := range order {
-		if key.Value.Slot == access.SeqColumn {
+		switch slot := key.Value.Slot; {
+		case slot == access.SeqColumn && p.SeqKey < 0:
 			p.SeqKey = k
-			break
+		case slot == access.VisibleAtColumn && s.Scheduled && p.VisibleKey < 0:
+			p.VisibleKey = k
 		}
 	}
 	return p
 }
 
-// keyOrder returns how the order of the index by sequence number relates to
-// order. The read has one tenant, so an item tenant has one value and orders
-// nothing. The order is the order of the index only when seq is the one
-// other item.
+// keyOrder returns how the order of the index that the read takes relates
+// to order: the index by sequence number of the visible events, or the
+// index by visible_at of the scheduled events, whose keys hold visible_at
+// and then seq. The read has one tenant, so an item tenant has one value and
+// orders nothing. The order is the order of the index only when the other
+// items are the items of the key of the index, in one direction.
 func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
 	var keys []bind.SortKey
 	for _, k := range order {
@@ -198,10 +229,19 @@ func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
 			keys = append(keys, k)
 		}
 	}
-	switch {
-	case len(keys) != 1 || keys[0].Value.Slot != access.SeqColumn:
+	index := []int{access.SeqColumn}
+	if p.Scan.Scheduled {
+		index = []int{access.VisibleAtColumn, access.SeqColumn}
+	}
+	if len(keys) != len(index) {
 		return NoKeyOrder
-	case keys[0].Desc:
+	}
+	for i, k := range keys {
+		if k.Value.Slot != index[i] || k.Desc != keys[0].Desc {
+			return NoKeyOrder
+		}
+	}
+	if keys[0].Desc {
 		return ReverseKeyOrder
 	}
 	return ForwardKeyOrder

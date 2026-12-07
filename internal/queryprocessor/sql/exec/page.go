@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -199,10 +200,12 @@ func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src txn.Source,
 }
 
 // streamSelectPage runs the paginated SELECT pp of the events of a Stream.
-// A read in the order of seq reads a page of the index by sequence number. A
-// read in another order reads every event of the range, as runHeapPage does,
-// and so does a read whose tenant does not evaluate, which reads every
-// tenant: WHERE then evaluates the term of the tenant on each event.
+// A read of the visible events in the order of seq reads a page of the index
+// by sequence number, and a read of the scheduled events in the order of
+// visible_at a page of their index by visible_at. A read in another order
+// reads every event of the range, as runHeapPage does, and so does a read
+// whose tenant does not evaluate, which reads every tenant: WHERE then
+// evaluates the term of the tenant on each event.
 func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	if hasTok && tok.skipValue {
 		return 0, PageTokens{}, invalidPageToken()
@@ -217,7 +220,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 	}
 	if pp.KeyOrder == plan.NoKeyOrder || rng.Every {
 		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
-			err := access.ScanStream(r.tx, sp.Scan, r.acct, sp.Scan.Stream.Stream, rng, func(values []types.Value) error {
+			err := r.scanEvents(sp.Scan, rng, func(values []types.Value) error {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return err
@@ -233,6 +236,9 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 			}
 			return err
 		}, hasTok, tok, page, env, out)
+	}
+	if sp.Scan.Scheduled {
+		return r.scheduledKeyOrderPage(pp, rng.Tenant, hasTok, tok, page, env, out)
 	}
 	seqRng, timeRng := rng, access.StreamRange{Tenant: rng.Tenant, ByTime: true}
 	if rng.ByTime {
@@ -253,6 +259,26 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
 		return access.ScanStreamPage(r.tx, sp.Scan, r.acct, sp.Scan.Stream.Stream, seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+			return fn(access.Row{Values: values}, size)
+		})
+	}
+	return r.runKeyOrderPage(pp, scan, hasTok, tok, page, env, out)
+}
+
+// scheduledKeyOrderPage runs the paginated SELECT pp of the scheduled events
+// of the tenant kt of a Stream in the order of visible_at and then of seq:
+// it reads a page of their index by visible_at from the boundary of the
+// token tok. The read has no source, as EXPLAIN shows no row for it.
+func (r *run) scheduledKeyOrderPage(pp *plan.PagePlan, kt keyspace.Tenant, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+	sp := pp.Stream
+	opts := access.StreamPageOptions{ScanLimit: page.ScanLimit}
+	if hasTok {
+		opts.HasBoundary, opts.Inclusive = true, tok.inclusive
+		opts.BoundaryAt, opts.Boundary = tok.values[sp.VisibleKey].AsTimestamp().Micros(), tok.values[sp.SeqKey].AsUint64()
+	}
+	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+		opts.Reverse = reverse
+		return access.ScanScheduledPage(r.tx, nil, r.acct, sp.Scan.Stream.Stream, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}

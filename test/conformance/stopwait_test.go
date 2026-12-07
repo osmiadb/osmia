@@ -62,6 +62,9 @@ func TestStopWaitClosesTheRequestsInProgressAfterTheLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the answer to the head of the request: %v", err)
 	}
+	if err := res.Body.Close(); err != nil {
+		t.Fatalf("close the body of the answer to the head of the request: %v", err)
+	}
 	if res.StatusCode != http.StatusContinue {
 		t.Fatalf("the answer to the head of the request is %d, want 100", res.StatusCode)
 	}
@@ -77,6 +80,9 @@ func TestStopWaitClosesTheRequestsInProgressAfterTheLimit(t *testing.T) {
 		t.Errorf("osmia exited with %d after the limit of the wait, want 0", code)
 	}
 	if res, err := http.ReadResponse(br, nil); err == nil {
+		if cerr := res.Body.Close(); cerr != nil {
+			t.Errorf("close unexpected response body: %v", cerr)
+		}
 		t.Errorf("the request in progress got the response %d, want a closed connection", res.StatusCode)
 	}
 	var events []any

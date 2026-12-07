@@ -361,7 +361,7 @@ Go の型検査では防げない誤りを抑えるため、CI の静的解析�
 | **大容量値の分離** | **自作のストレージエンジンの値ファイル** | 大きな値を、まとまりごとの値ファイルへ分けて書き、併合で書き直さない。[行の上限](limits.ja.md#大きさと時間の上限)いっぱいの行でも、併合と GC を圧迫しない。値ファイルはストレージエンジンの状態の一部なので、チェックポイントと復旧で別の系統として扱わなくてよい。規則は、[大きな値](storage-engine.ja.md#大きな値)にある |
 | **Journal と Raft** | 単一 WAL（グループコミット・同期 `fsync`・CRC32C）は**自作**。高可用性構成は **`go.etcd.io/raft/v3`** | `etcd/raft` はネットワークとストレージを持たない純粋なステートマシン実装であり、[責務と、その境界](#責務とその境界)にそのまま収まる。`ReadIndex`、リーダー移譲、Learner 経由のメンバー変更に対応する。ノード間通信は mTLS 付き gRPC とする。Raft ログの保存とチェックポイントの転送は、[Raft の Journal](#raft-の-journal) にある |
 | **Stream Store** | **自作**（`.seg` セグメント＋疎索引＋Roaring Bitmap による順不同 `ACK` 回収・コンパクション） | OS ページキャッシュの活用と、セグメント単位の回収とブロックコンパクションを仕様どおりに制御する |
-| **gRPC と Connect** | **`buf`** ＋ **`google.golang.org/protobuf`** ＋ **`connectrpc.com/connect`** ＋ 標準 `net/http` | 1 つのポートで gRPC（双方向ストリーム含む）、Connect の HTTP/JSON、`/metrics`、`/healthz`、`/readyz` をすべて受けられる（[エンドポイントと認証](operations.ja.md#エンドポイントと認証)）。`google.rpc.ErrorInfo` も両プロトコルでそのまま返せる。双方向ストリームを gRPC 専用に絞る規則はインターセプタで強制する。gRPC の受信上限（既定 4 MiB）と Connect の `ReadMaxBytes` は、[リクエストと応答の上限](limits.ja.md#大きさと時間の上限)に、エンコードの余白を足した値に設定する |
+| **gRPC と Connect** | **`buf`** ＋ **`google.golang.org/protobuf`** ＋ **`connectrpc.com/connect`** ＋ 標準 `net/http` | 1 つのポートで gRPC（双方向ストリーム含む）、Connect の HTTP/JSON、`/metrics`、`/healthz`、`/readyz` をすべて受けられる（[エンドポイントと認証](operations.ja.md#エンドポイントと認証)）。`http.Protocols` で平文時は HTTP/1.1 と `h2c`、TLS 有効時は HTTP/1.1 と暗号化 HTTP/2（`h2`）を有効にする。`google.rpc.ErrorInfo` も両プロトコルでそのまま返せる。双方向ストリームを gRPC 専用に絞る規則はインターセプタで強制する。gRPC の受信上限（既定 4 MiB）と Connect の `ReadMaxBytes` は、[リクエストと応答の上限](limits.ja.md#大きさと時間の上限)に、エンコードの余白を足した値に設定する |
 
 ### Raft の Journal
 
@@ -403,7 +403,7 @@ Go の型検査では防げない誤りを抑えるため、CI の静的解析�
 * **認証・観測・バックアップ・CLI：**
   * JWT / JWKS：`github.com/lestrrat-go/jwx/v4` のコア（`jwk`、`jws`、`jwt`。`jwt.WithClock` で時計を注入）と、`golang.org/x/sync/singleflight` を使った自前 JWKS キャッシュ。
   * 監視・ログ：`github.com/prometheus/client_golang`（独自 `Registry` で仕様外の指標を出さない）と、標準 `log/slog` の専用ラッパー。
-  * バックアップ：`github.com/aws/aws-sdk-go-v2`（`config` と `service/s3`）およびローカル `file://` を共通の `BackupStore` で抽象化する。
+  * バックアップ：`github.com/aws/aws-sdk-go-v2`（`config` と `service/s3`）およびローカル `file://` を共通の `BackupStore` で抽象化する。バックアップファイル自体が CRC32C を持つため、S3 クライアントは `AWS_REQUEST_CHECKSUM_CALCULATION` と `AWS_RESPONSE_CHECKSUM_VALIDATION` が未設定のとき `WhenRequired` を既定とし（Cloudflare R2 などの S3 互換ストレージで追加のトレーラチェックサムによる非互換を起こさないため）、`If-None-Match: *` 付き `PUT` の競合応答は `412 Precondition Failed` と `409 ConditionalRequestConflict` の両方を受けて印を読み直す。
   * CLI・設定：`github.com/spf13/cobra`、`github.com/pelletier/go-toml/v2`（`DisallowUnknownFields`）＋自前設定ローダー、`github.com/reeflective/readline`、`github.com/mattn/go-runewidth`。
 * **依存の管理：** CI で、すべての依存のライセンスを許可の一覧と照合する。リリースのときに、SBOM を作ってバイナリに添える。
   * ワークフローは、リポジトリの外の action を、コミットのハッシュで指定し、同じ行のコメントにタグを書く。タグは、action の持ち主が別のコードへ動かせるためである。動いたコードは、ワークフローの権限で CI の中で動く。CI は、`tools/pincheck` で、ハッシュのない指定を拒む。

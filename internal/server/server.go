@@ -166,10 +166,7 @@ func newHTTPServer(d Deps, reg *metrics.Registry, st *state, db *databaseService
 	mux.HandleFunc("GET /healthz", st.healthz)
 	mux.HandleFunc("GET /readyz", st.readyz)
 
-	var protocols http.Protocols
-	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
-	return &http.Server{Handler: st.conns.handler(mux), Protocols: &protocols, ConnContext: st.conns.connContext, ConnState: st.conns.connState}
+	return defaultTransportConfig().server(st.conns, mux)
 }
 
 // closeHTTP closes hs, which served on listen, and waits until Serve, which

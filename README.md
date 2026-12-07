@@ -10,6 +10,10 @@
   English | <a href="README.ja.md">日本語</a>
 </p>
 
+<p align="center">
+  <a href="https://scorecard.dev/viewer/?uri=github.com/osmiadb/osmia"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/osmiadb/osmia/badge"></a>
+</p>
+
 *Pronounced /ˈɑːzmiə ˌdiːˈbiː/.*
 
 **Your database, job queue, and scheduler — built for multi-tenant apps.**

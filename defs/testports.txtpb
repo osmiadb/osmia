@@ -97,6 +97,11 @@ names {
   description: "The WAL ignores a failed sync of the segment, and commits the group"
 }
 names {
+  name: "halt_writes_stopping"
+  port: PORT_DEFECT
+  description: "A stop of the process by itself writes the line of `server_stopping` before the line of its case, as a stop that SIGTERM asks for does"
+}
+names {
   name: "commitlog_drops_second_shard"
   port: PORT_DEFECT
   description: "The CommitLog omits the entries of the second shard from a multi-shard group frame when it writes the frame, and still reports them as committed"
@@ -125,6 +130,11 @@ names {
   name: "commit_without_conflict_check"
   port: PORT_DEFECT
   description: "The leader checks no conflict on the rows that a transaction read, and commits it also when a transaction that committed after its snapshot wrote a row that it read"
+}
+names {
+  name: "used_column_part_kept"
+  port: PORT_DEFECT
+  description: "A change of the `DEFAULT`, of the expression of a generated column, or of the type of a column that a statement of a transaction used is no conflict at the commit of the transaction, which builds its writes again with the new definition"
 }
 names {
   name: "statement_records_first_table_only"

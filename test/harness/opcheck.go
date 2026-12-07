@@ -51,18 +51,31 @@ func onlineViolation(invariant, format string, args ...any) Violation {
 //     violation of TX-3, as the run of the transactions one at a time in the
 //     commit order fails at the statement on the column.
 //
+//   - A Transaction of the load that ran across a change of a part of the
+//     definition of a column, and that wrote, fails with TX_CONFLICT when a
+//     statement before the change used that part: the DEFAULT of a column
+//     that an INSERT left out, the expression of a generated column of a
+//     row that it wrote, or the type of a column that it read or wrote. A
+//     commit is a violation of TX-3, as its run after the change in the
+//     commit order fails or gives another result. One whose statements used
+//     no part that the change changed commits, and a failure breaks OP-1.
+//     An insert that used the DEFAULT alone of a column that the change
+//     drops used no such part: after the drop, it writes no value there.
+//
 //   - A request of the worker of the changes, which carries the catalog
 //     version of the changes before it, runs on the definitions that they
 //     give: while each request of the worker before it succeeded, it
 //     succeeds, or fails with the reason of its plan. An error of an old
 //     definition, such as TYPE_MISMATCH or OBJECT_NOT_FOUND, breaks SH-3,
-//     and another error OP-1. No other request fails with TYPE_MISMATCH: no
-//     change gives a column that it writes another type.
+//     and another error OP-1. The TYPE_MISMATCH of another request, of a
+//     Struct whose fields a change changed, is an error of a state that
+//     checkErrors checks.
 //
 // Only a failure without an answer of the server, of an error of the
 // connection or of a server that a fault ended, or with LEADER_UNAVAILABLE,
 // of a server that stops, excuses a request of the worker of the changes or
-// a Transaction across a drop that fails otherwise than its plan gives it.
+// a Transaction across a change that fails otherwise than its plan gives
+// it.
 //
 // frames are the committed CommitLog frames of every shard in their order,
 // and ops the history of the run.
@@ -216,42 +229,29 @@ func checkAlterSync(fe commitlog.FrameEntry, e logentry.Entry, v logentry.LSN) [
 	return vs
 }
 
-// straddleRun is a Transaction of the load that ran across a DROP COLUMN or
-// a DROP INDEX, with the change that its client sent between its
-// statements.
+// straddleRun is a Transaction of the load that ran across a change of a
+// definition, with the change that its client sent between its statements.
 type straddleRun struct {
-	tx, drop Op
+	tx, change Op
 }
 
 // straddleOf returns ops[i] with its change, when ops[i] is a Transaction
-// across a DROP COLUMN or a DROP INDEX whose change committed, whose outcome
-// is known, and whose client cut no connection. ok is false otherwise.
+// across a change whose change committed, whose outcome is known, and whose
+// client cut no connection. The change is the first batch of immediate
+// ALTER TABLE statements that the client of the Transaction sent while the
+// Transaction ran. ok is false otherwise.
 func straddleOf(ops []Op, i int) (st straddleRun, ok bool) {
 	tx := ops[i]
 	if tx.Request == nil || tx.Request.Straddle == "" || tx.Outcome == Unknown || tx.Ended < 0 || tx.Cut {
 		return straddleRun{}, false
 	}
 	for _, op := range ops {
-		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || !dropsPart(op.Request.Steps) {
+		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method == MethodTransaction || !immediateAlters(op.Request.Steps) {
 			continue
 		}
-		return straddleRun{tx: tx, drop: op}, op.Outcome == OK
+		return straddleRun{tx: tx, change: op}, op.Outcome == OK
 	}
 	return straddleRun{}, false
-}
-
-// dropsPart reports whether steps are one ALTER TABLE ... DROP COLUMN or
-// DROP INDEX.
-func dropsPart(steps []Step) bool {
-	if len(steps) != 1 {
-		return false
-	}
-	p, err := syntax.Parse(steps[0].SQL)
-	if err != nil {
-		return false
-	}
-	a, ok := p.Statement.(*syntax.AlterTable)
-	return ok && (a.Action == syntax.AlterDropColumn || a.Action == syntax.AlterDropIndex)
 }
 
 // committed is how a Transaction that committed ends, for expect and got.
@@ -263,7 +263,7 @@ func (st straddleRun) expect() string {
 	switch st.tx.Request.Straddle {
 	case StraddleWriteDropped:
 		return reasons.ObjectNotFound.Reason()
-	case StraddleReadDroppedWrite:
+	case StraddleReadDroppedWrite, StraddleUsedPartWrite:
 		return reasons.TxConflict.Reason()
 	}
 	return committed
@@ -278,9 +278,9 @@ func (st straddleRun) got() string {
 	return st.tx.Reason
 }
 
-// checkStraddles checks the Transactions of ops that ran across a DROP
-// COLUMN or a DROP INDEX: each ends as the change gives it. Only a failure
-// without an answer of the server decides nothing (noAnswer).
+// checkStraddles checks the Transactions of ops that ran across a change
+// of a definition: each ends as the change gives it. Only a failure without
+// an answer of the server decides nothing (noAnswer).
 func checkStraddles(ops []Op) []Violation {
 	var vs []Violation
 	for i := range ops {
@@ -292,10 +292,10 @@ func checkStraddles(ops []Op) []Violation {
 		switch {
 		case got == want:
 		case got == committed:
-			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and its run after the change in the commit order fails with %s", st.tx.ID, st.tx.Request.Straddle, st.drop.ID, want))
+			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.tx.ID, st.tx.Request.Straddle, st.change.ID, want))
 		case noAnswer(got):
 		default:
-			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.tx.ID, st.tx.Request.Straddle, st.drop.ID, got, want, strings.TrimSpace(st.tx.Error)))
+			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.tx.ID, st.tx.Request.Straddle, st.change.ID, got, want, strings.TrimSpace(st.tx.Error)))
 		}
 	}
 	return vs
@@ -326,21 +326,12 @@ var oldDefinition = map[string]bool{
 // it succeeded, breaks SH-3 with an error of an old definition, and OP-1
 // with another error. Only a failure without an answer of the server is no
 // violation (noAnswer). A request that does not succeed by its plan
-// ends the check of the life, as the requests after it need it. No other
-// request fails with TYPE_MISMATCH, but a batch with an AppendBatch row of
-// another type, which checkBadRows checks, and a Transaction across a drop
-// that checkStraddles checks.
+// ends the check of the life, as the requests after it need it.
 func checkPlanned(ops []Op) []Violation {
 	var vs []Violation
 	broken := map[int]bool{}
-	for i, op := range ops {
-		if op.Request == nil {
-			continue
-		}
-		if !op.Request.Planned {
-			if _, judged := straddleOf(ops, i); op.Outcome == Fail && op.Reason == reasons.TypeMismatch.Reason() && op.Request.BadRow == nil && !judged {
-				vs = append(vs, onlineViolation("", "operation %d, which writes no column whose type a change changes, failed with TYPE_MISMATCH: %s", op.ID, strings.TrimSpace(op.Error)))
-			}
+	for _, op := range ops {
+		if op.Request == nil || !op.Request.Planned {
 			continue
 		}
 		life := op.Request.Life

@@ -213,3 +213,26 @@ func TestTheModelReadsAStructFieldInATermOfTheKey(t *testing.T) {
 		t.Fatalf("got the rows %v, want the row of k 5", rel.rows)
 	}
 }
+
+// TestAStringWithoutAnOffsetIsATimeInTheZoneOfItsPlace checks the value of
+// a string without an offset in the place of a TIMESTAMP of a time zone: the
+// time on the clock of the zone, so that a change of the zone of a column
+// changes the instant that a write of the same string gives.
+func TestAStringWithoutAnOffsetIsATimeInTheZoneOfItsPlace(t *testing.T) {
+	for _, tc := range []struct{ zone, want string }{
+		{"Asia/Tokyo", "2026-01-15T00:00:00Z"},
+		{"America/New_York", "2026-01-15T14:00:00Z"},
+	} {
+		z, err := timeval.LoadZone(tc.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o, err := literal(&syntax.Literal{Kind: syntax.LiteralString, Text: "2026-01-15T09:00:00"}, types.TimestampIn(z), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !o.ok || o.v.Timestamp == nil || *o.v.Timestamp != tc.want {
+			t.Errorf("the string in a place of TIMESTAMP('%s') gives %v, want %s", tc.zone, o.v, tc.want)
+		}
+	}
+}

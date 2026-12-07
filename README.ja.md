@@ -10,6 +10,10 @@
   <a href="README.md">English</a> | 日本語
 </p>
 
+<p align="center">
+  <a href="https://scorecard.dev/viewer/?uri=github.com/osmiadb/osmia"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/osmiadb/osmia/badge"></a>
+</p>
+
 *読み方は「オズミア・ディービー」（/ˈɑːzmiə ˌdiːˈbiː/）です。*
 
 **データベース、ジョブキュー、スケジューラをひとつに。マルチテナントなアプリのために。**

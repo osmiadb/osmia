@@ -103,6 +103,9 @@ func holdConnectRequest(t *testing.T, s *osmiaServer, timeout time.Duration) fun
 	if err != nil {
 		t.Fatalf("read the answer to the head of the request: %v", err)
 	}
+	if err := res.Body.Close(); err != nil {
+		t.Fatalf("close the body of the answer to the head of the request: %v", err)
+	}
 	if res.StatusCode != http.StatusContinue {
 		t.Fatalf("the answer to the head of the request is %d, want 100", res.StatusCode)
 	}

@@ -11,11 +11,12 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
@@ -57,9 +58,9 @@ type shardMetrics struct {
 	shardID string
 }
 
-func (m *shardMetrics) TxCommitted(kind string)             { m.agg.reg.TxCommitted(kind) }
-func (m *shardMetrics) TxConflicted(kind string)            { m.agg.reg.TxConflicted(kind) }
-func (m *shardMetrics) TxCommitTook(d time.Duration)        { m.agg.reg.TxCommitTook(d) }
+func (m *shardMetrics) TxCommitted(kind string)      { m.agg.reg.TxCommitted(kind) }
+func (m *shardMetrics) TxConflicted(kind string)     { m.agg.reg.TxConflicted(kind) }
+func (m *shardMetrics) TxCommitTook(d time.Duration) { m.agg.reg.TxCommitTook(d) }
 func (m *shardMetrics) TxHistoryLimitConflicted(kind string) {
 	m.agg.reg.TxHistoryLimitConflicted(kind)
 }
@@ -311,6 +312,24 @@ func (a *nodeMetricsAgg) counted(id catalog.ObjectID) adjudicator.ConsumerCounts
 	return a.consumerCounts[uint64(id)]
 }
 
+// forgetDropped deletes the counters of each Consumer whose ID is at or
+// below highest and that defs, the Consumers of the catalog, do not have:
+// the Consumers that were dropped. So the counters grow with the Consumers
+// that exist, and not with every Consumer that the node counted.
+func (a *nodeMetricsAgg) forgetDropped(defs []namedConsumer, highest uint64) {
+	live := make(map[uint64]bool, len(defs))
+	for _, d := range defs {
+		live[uint64(d.def.ID)] = true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id := range a.consumerCounts {
+		if id <= highest && !live[id] {
+			delete(a.consumerCounts, id)
+		}
+	}
+}
+
 // consumerWorkers returns the number of the Consume streams connected to the
 // Consumer id.
 func (n *Node) consumerWorkers(id catalog.ObjectID) uint64 {
@@ -330,6 +349,13 @@ func (n *Node) consumerWorkers(id catalog.ObjectID) uint64 {
 // summed over the Data Shards, with the number of the events in process of
 // each shard apart.
 func (n *Node) consumerMetrics() ([]metrics.Consumer, error) {
+	// The highest object ID before the catalog: a Consumer at or below it
+	// that the catalog does not have was dropped. One above it can be newer
+	// than the catalog.
+	highest, err := queryprocessor.HighestObjectID(stateViews{n.meta.machine.Views()})
+	if err != nil {
+		return nil, err
+	}
 	meta, err := n.meta.machine.Views().View()
 	if err != nil {
 		return nil, err
@@ -341,6 +367,7 @@ func (n *Node) consumerMetrics() ([]metrics.Consumer, error) {
 	if err != nil {
 		return nil, err
 	}
+	n.metricsAgg.forgetDropped(defs, highest)
 	out := make([]metrics.Consumer, len(defs))
 	oldest := make([]int64, len(defs))
 	for i, d := range defs {

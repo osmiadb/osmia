@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -376,6 +377,60 @@ func TestSettleOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		}
 		if errs := n.Settle(t.Context(), []SettleAction{{Receipt: byTenant[""].Receipt, Kind: SettleAck}}); !hasReasonOf(errs[0], reasons.ReceiptInvalid) {
 			t.Fatalf("a second ACK on the shard that took the first = %v, want RECEIPT_INVALID", errs[0])
+		}
+	})
+}
+
+// The counters of a Consumer go when the Consumer leaves the catalog: the
+// metrics of the Consumers keep an entry for each Consumer that exists, and
+// not for each Consumer that the node counted.
+func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := streamNode(t, clk, reg)
+		def := catalog.NewStream(0)
+		def.ID = createStream(t, n, "jobs", *def)
+		id := createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		emitEvents(t, n, def.ID, *def, "", 1)
+		w, err := n.Subscribe(t.Context(), "w", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Next(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+		if _, err := n.consumerMetrics(); err != nil {
+			t.Fatal(err)
+		}
+		if got := n.metricsAgg.counted(id); got.Delivered != 1 {
+			t.Fatalf("the counters of the Consumer = %+v, want 1 delivery", got)
+		}
+		def.Consumers = nil
+		sdesc, err := catalog.EncodeDescriptor(def)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changeCatalog(t, n, []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "w")},
+			logentry.TableDelete{Key: catalog.DescriptorKey(id)},
+			logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: sdesc},
+		}, nil)
+		if _, err := n.consumerMetrics(); err != nil {
+			t.Fatal(err)
+		}
+		n.metricsAgg.mu.Lock()
+		left := len(n.metricsAgg.consumerCounts)
+		n.metricsAgg.mu.Unlock()
+		if left != 0 {
+			t.Errorf("after the drop, the node keeps the counters of %d Consumers, want none", left)
 		}
 	})
 }

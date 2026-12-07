@@ -125,7 +125,10 @@ func (m *pageTestTxn) RecordReadKey(_ txn.Source, _ []byte) error      { return 
 func (m *pageTestTxn) CatalogBytes() (int64, error)                    { return 0, nil }
 func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string)                          {}
 func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)                         { return nil, nil }
-func (m *pageTestTxn) Emit(catalog.ObjectID, string, logentry.StreamEvent, int) (int, error) { return 0, nil }
+func (m *pageTestTxn) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+	return txn.Emitted{}, nil
+}
+func (m *pageTestTxn) Cancel(keyspace.Receipt) error { return nil }
 func (m *pageTestTxn) Emits() int                                                         { return 0 }
 func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, bool, string)              {}
 func (m *pageTestTxn) PurgeStreams(string)                                                {}

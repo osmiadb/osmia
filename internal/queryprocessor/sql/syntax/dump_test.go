@@ -441,6 +441,8 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		items = appendTail(items, n.Returning, false)
 		list("emit", items...)
+	case *Cancel:
+		list("cancel", n.Receipt)
 	case *Explain:
 		list("explain", n.Statement)
 	case *Unparsed:

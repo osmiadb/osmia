@@ -48,6 +48,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -99,11 +100,17 @@ type Txn interface {
 	// id, as UseTable does for a table.
 	UseStream(id catalog.ObjectID, schema, object string)
 	// Emit adds the event e to the Stream id, whose name with its namespace
-	// is name, at the commit, and counts size in the writes of the
-	// transaction. It returns the index of the event among the events of
-	// the transaction. Emits returns the number of those events.
-	Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, size int) (int, error)
+	// is name, at the commit, to become visible as sch says, and counts
+	// size in the writes of the transaction. It returns what it did with the
+	// event: the index of the event among the events of the transaction,
+	// and its receipt, or Ignored when the name of the event conflicts and
+	// sch ignores the conflict. Emits returns the number of the events of
+	// the transaction.
+	Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
 	Emits() int
+	// Cancel deletes the scheduled event that the receipt r names at the
+	// commit.
+	Cancel(r keyspace.Receipt) error
 	// TruncateStream deletes the events of the tenant tenant of the Stream
 	// id at the commit, or its events with no tenant when hasTenant is
 	// false.
@@ -357,6 +364,8 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.truncateStream(p, env)
 	case *plan.Emit:
 		return r.emit(p, env)
+	case *plan.Cancel:
+		return r.cancel(p, env)
 	case *plan.Nothing:
 		return Result{}, nil
 	}

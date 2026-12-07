@@ -83,14 +83,21 @@ type Emit struct {
 	// Query gives the parts of the events: one row for each event, with
 	// the value of TYPE, then the values of TENANT and of ORDERING KEY when
 	// the statement writes them, then the value of each header in the
-	// order of Headers, and last the value of PAYLOAD. A statement with no
-	// FROM has one row.
+	// order of Headers, then the value of PAYLOAD, then the time of VISIBLE
+	// AT or the period of VISIBLE AFTER, and last the value of NAMED, when
+	// the statement writes them. A statement with no FROM has one row.
 	Query *Query
 	// HasTenant and HasOrderingKey say that the statement writes TENANT and
 	// ORDERING KEY.
 	HasTenant, HasOrderingKey bool
 	// Headers are the names of the headers that the statement writes.
 	Headers []string
+	// Visible says when the events become visible. Named says that the
+	// statement writes NAMED, and IgnoreConflict that it writes ON CONFLICT
+	// IGNORE.
+	Visible        Visible
+	Named          bool
+	IgnoreConflict bool
 	// Returning holds the items of RETURNING, which read the row of an
 	// event, in the columns of access.StreamColumns, and then receipt.
 	Returning
@@ -100,11 +107,34 @@ type Emit struct {
 	Deferred []bool
 }
 
+// Visible is when the events of an EMIT become visible.
+type Visible uint8
+
+// The times at which the events of an EMIT become visible.
+const (
+	// VisibleAtCommit makes them visible at the commit.
+	VisibleAtCommit Visible = iota
+	// VisibleAt makes them visible at the time of VISIBLE AT.
+	VisibleAt
+	// VisibleAfter makes them visible the period of VISIBLE AFTER after
+	// the commit.
+	VisibleAfter
+)
+
+// Cancel is a CANCEL, which deletes the scheduled event that the receipt
+// names.
+type Cancel struct {
+	Nested
+	// Receipt is the expression of the receipt, of the type STRING.
+	Receipt *Expr
+}
+
 func (*CreateStream) bound()   {}
 func (*AlterStream) bound()    {}
 func (*DropStream) bound()     {}
 func (*TruncateStream) bound() {}
 func (*Emit) bound()           {}
+func (*Cancel) bound()         {}
 
 // lookupObject returns the object that name names, and the name of its
 // namespace. found is false when the namespace has no such name. It reads
@@ -354,22 +384,21 @@ func (b *binder) bindTruncateStream(s *syntax.TruncateStream) (Statement, error)
 var committedColumns = []int{access.SeqColumn, access.EmittedAtColumn, access.VisibleAtColumn}
 
 // receiptColumn is the column of RETURNING of an EMIT after the columns of
-// the event: the receipt of an event that is not visible yet, which this
-// server never emits, so it is always NULL.
+// the event: the receipt of an event with VISIBLE AT or VISIBLE AFTER, and
+// NULL for an event without them.
 const receiptColumn = "receipt"
 
-// bindEmit binds EMIT INTO <stream> TYPE ... PAYLOAD ... [FROM ... [WHERE
-// ...] [ORDER BY ...]] [RETURNING ...]. The parts of the event are the items
-// of a query: the query has the FROM, the WHERE, and the ORDER BY of the
-// statement, and gives one row for each event. TYPE, ORDERING KEY, and the
-// values of the headers take STRING, PAYLOAD takes BYTES, and TENANT takes a
+// bindEmit binds EMIT INTO <stream> TYPE ... PAYLOAD ... [{VISIBLE AT ... |
+// VISIBLE AFTER ...} [NAMED ... [ON CONFLICT ...]]] [FROM ... [WHERE ...]
+// [ORDER BY ...]] [RETURNING ...]. The parts of the event are the items of a
+// query: the query has the FROM, the WHERE, and the ORDER BY of the
+// statement, and gives one row for each event. TYPE, ORDERING KEY, NAMED,
+// and the values of the headers take STRING, PAYLOAD takes BYTES, VISIBLE
+// AT takes TIMESTAMP, VISIBLE AFTER takes INTERVAL, and TENANT takes a
 // tenant ID, as FOR TENANT does. The names of the headers are string
-// literals, and two headers of one name fail with INVALID_REQUEST. VISIBLE
-// AT and VISIBLE AFTER fail with UNIMPLEMENTED.
+// literals, and two headers of one name fail with INVALID_REQUEST. ON
+// CONFLICT is REJECT when the statement does not write it.
 func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
-	if s.Visibility != nil {
-		return nil, notBuilt("this server does not run EMIT with VISIBLE AT or VISIBLE AFTER")
-	}
 	st, err := b.useStream(s.Stream)
 	if err != nil {
 		return nil, err
@@ -400,6 +429,19 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	}
 	items = append(items, &syntax.SelectItem{At: s.Payload.Pos(), Expr: s.Payload})
 	targets = append(targets, bytesType)
+	if v := s.Visibility; v != nil {
+		out.Visible, out.Named, out.IgnoreConflict = VisibleAt, v.Named != nil, v.OnConflict == syntax.ConflictIgnore
+		target := types.Of(types.Timestamp)
+		if v.After {
+			out.Visible, target = VisibleAfter, types.Of(types.Interval)
+		}
+		items = append(items, &syntax.SelectItem{At: v.Time.Pos(), Expr: v.Time})
+		targets = append(targets, target)
+		if v.Named != nil {
+			items = append(items, &syntax.SelectItem{At: v.Named.Pos(), Expr: v.Named})
+			targets = append(targets, str)
+		}
+	}
 	q := &syntax.Query{At: s.At, Selects: []*syntax.Select{{At: s.At, Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy}
 	sc := newScope(nil)
 	sc.level.targets = targets
@@ -455,7 +497,38 @@ func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error
 			return err
 		}
 	}
-	return check("PAYLOAD", types.Bytes)
+	if err := check("PAYLOAD", types.Bytes); err != nil {
+		return err
+	}
+	switch out.Visible {
+	case VisibleAtCommit:
+		return nil
+	case VisibleAt:
+		if err := check("VISIBLE AT", types.Timestamp); err != nil {
+			return err
+		}
+	case VisibleAfter:
+		if err := check("VISIBLE AFTER", types.Interval); err != nil {
+			return err
+		}
+	}
+	if out.Named {
+		return check("NAMED", types.String)
+	}
+	return nil
+}
+
+// bindCancel binds CANCEL <receipt>. The receipt takes STRING. The
+// statement names no Stream: the receipt names it when the statement runs.
+func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
+	x, err := b.compile(s.Receipt, &scope{})
+	if err != nil {
+		return nil, err
+	}
+	if !isNull(x.typ) && x.typ.Kind() != types.String {
+		return nil, mismatch(s.Receipt.Pos(), fmt.Sprintf("CANCEL takes a receipt of the type STRING, and the expression has the type %s", x.typ))
+	}
+	return &Cancel{Receipt: x}, nil
 }
 
 // kindNames returns the names of the types of the kinds ks, such as "STRING,

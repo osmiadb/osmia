@@ -69,6 +69,12 @@ type Emit struct {
 	Returning []*SelectItem
 }
 
+// Cancel is CANCEL <receipt>.
+type Cancel struct {
+	At      int
+	Receipt Expr
+}
+
 // Header is '<name>' = <value> in HEADERS. Name is a string literal.
 type Header struct {
 	Name  *Literal
@@ -113,6 +119,9 @@ func (n *TruncateStream) Pos() int { return n.At }
 // Pos returns the offset of EMIT.
 func (n *Emit) Pos() int { return n.At }
 
+// Pos returns the offset of CANCEL.
+func (n *Cancel) Pos() int { return n.At }
+
 // Kind returns statements.CreateStream.
 func (*CreateStream) Kind() statements.Kind { return statements.CreateStream }
 
@@ -127,6 +136,9 @@ func (*TruncateStream) Kind() statements.Kind { return statements.TruncateStream
 
 // Kind returns statements.Emit.
 func (*Emit) Kind() statements.Kind { return statements.Emit }
+
+// Kind returns statements.Cancel.
+func (*Cancel) Kind() statements.Kind { return statements.Cancel }
 
 // createStream parses CREATE STREAM [IF NOT EXISTS] <stream> [(<setting>,
 // ...)].
@@ -208,6 +220,13 @@ func (p *parser) truncateStream() *TruncateStream {
 		tr.Tenant = p.expr()
 	}
 	return tr
+}
+
+// cancel parses CANCEL <expression>.
+func (p *parser) cancel() *Cancel {
+	c := &Cancel{At: p.advance().pos}
+	c.Receipt = p.expr()
+	return c
 }
 
 // emit parses EMIT INTO.

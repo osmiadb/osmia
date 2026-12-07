@@ -3,21 +3,25 @@ package txn
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // A transaction keeps its operations on the Streams until its commit, in the
-// order of its statements: the events of EMIT, the deletions of TRUNCATE
-// STREAM, and the deletions of PURGE TENANT in each Stream. They are no
-// writes of keys: the Adjudicator applies them when it decides the commit,
-// so that it gives the events their sequence numbers and times in the order
-// of the commits, and checks the limits of the Streams on the state of the
+// order of its statements: the events of EMIT, the scheduled events that
+// CANCEL deletes, the deletions of TRUNCATE STREAM, and the deletions of
+// PURGE TENANT in each Stream. They are no writes of keys: the Adjudicator
+// applies them when it decides the commit, so that it gives the events their
+// sequence numbers and times in the order of the commits, and checks the
+// limits of the Streams and the receipts of CANCEL on the state of the
 // commit. So no read of the transaction sees them.
 //
 // The request of the commit builds the operations with its catalog: an
@@ -25,6 +29,28 @@ import (
 // of its tenant in each Stream of the catalog. The commit builds them again
 // with the catalog of the commit when the catalog changed after the
 // snapshot, as it builds the rows.
+//
+// The transaction decides at the EMIT whether an event with a name
+// conflicts: whether its tenant has a scheduled event with that name in the
+// Stream. It reads the key of the name on its snapshot, and counts its own
+// operations before the EMIT: an event that an earlier EMIT gave the name
+// holds it, and a CANCEL of an event releases the name of the event. A
+// TRUNCATE STREAM or a PURGE TENANT of the transaction releases no name, as
+// the reads of the transaction see no effect of them. An EMIT that conflicts
+// fails with NAMED_EVENT_EXISTS, or, when its schedule ignores the conflict,
+// emits nothing: the request has no operation for it. The read of the key
+// makes a commit after the snapshot that adds, cancels, or makes visible an
+// event with the name a conflict of the transaction. Only an EMIT adds a
+// name, and a commit that makes events visible before the entry of the
+// request only releases names, so the Adjudicator finds no conflict on the
+// names of the events of the request. The transaction owns the decision:
+// the Adjudicator checks the names again, and a commit where it finds a
+// conflict fails, with NAMED_EVENT_EXISTS or in Finalize.
+//
+// The receipt of a scheduled event is known at the EMIT: it holds the
+// Stream, the ID and the tenant of the event, and the token of its
+// schedule, which the statement gives. The Adjudicator gives the event the
+// same receipt.
 //
 // When the transaction emits events, the values that the commit gives them
 // complete its results: the request has a Finalize, which runs the function
@@ -38,6 +64,7 @@ type streamOpKind uint8
 
 const (
 	opEmit streamOpKind = iota + 1
+	opCancel
 	opTruncate
 	opPurge
 )
@@ -49,32 +76,168 @@ type streamOp struct {
 	// name with its namespace.
 	stream catalog.ObjectID
 	name   string
-	// event is the event of an EMIT.
-	event logentry.StreamEvent
+	// event is the event of an EMIT, and schedule when it becomes visible.
+	event    logentry.StreamEvent
+	schedule commitrequest.Schedule
+	// cancel is the scheduled event that a CANCEL deletes.
+	cancel commitrequest.StreamCancel
 	// hasTenant and tenant are the tenant of a TRUNCATE STREAM, and tenant
 	// the tenant of a PURGE TENANT.
 	hasTenant bool
 	tenant    string
 }
 
+// streamNames is what the EMITs and the CANCELs of a transaction did to the
+// names of the scheduled events. Each map is bounded by the writes of the
+// transaction, which count each event and each CANCEL.
+type streamNames struct {
+	// named maps the key of the name of each event that an EMIT of the
+	// transaction gave a name to the key of the event by its ID.
+	named map[string]string
+	// canceled holds the key by ID of each event that a CANCEL of the
+	// transaction names, and receipts the key by ID and the token of each
+	// receipt of a CANCEL.
+	canceled map[string]struct{}
+	receipts map[string]struct{}
+}
+
+// Emitted is what Emit did with an event.
+type Emitted struct {
+	// Ignored is true when the name of the event conflicts, and its
+	// schedule ignores the conflict: the transaction does not emit the
+	// event.
+	Ignored bool
+	// Index is the index of the event among the events of the transaction,
+	// from 0, when the transaction emits it.
+	Index int
+	// Receipt is the receipt of the event when its schedule is not the zero
+	// Schedule, and empty otherwise.
+	Receipt string
+}
+
 // Emit adds the event e to the Stream id, whose name with its namespace is
-// name, at the commit of t. The Adjudicator gives the event its sequence
-// number and its times then. size is the size of the event that the writes
-// of t count: when the writes would grow over their limit, t fails with
-// TX_TOO_LARGE, and Emit returns the failure. Emit returns the index of the
-// event among the events of t, from 0.
-func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, size int) (int, error) {
-	if err := t.acct.WriteOfSize(nil, size); err != nil {
-		return 0, err
+// name, at the commit of t, to become visible as sch says. The Adjudicator
+// gives the event its sequence number and its times then. size is the size
+// of the event that the writes of t count: when the writes would grow over
+// their limit, t fails with TX_TOO_LARGE, and Emit returns the failure.
+//
+// When e has a name that a scheduled event of its tenant in the Stream has,
+// as t sees it, Emit fails with NAMED_EVENT_EXISTS, or, when sch ignores the
+// conflict, returns Ignored and adds nothing. The check records the read of
+// the key of the name, with no source.
+func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
+	tn := eventTenant(e.HasTenant, e.Tenant)
+	var nameKey, idKey []byte
+	if e.HasName {
+		var err error
+		if nameKey, err = keyspace.StreamSchedByNameKey(uint64(id), tn, e.Name); err != nil {
+			return Emitted{}, err
+		}
+		if idKey, err = keyspace.StreamSchedByIDKey(uint64(id), tn, e.EventID); err != nil {
+			return Emitted{}, err
+		}
+		taken, err := t.nameTaken(id, tn, nameKey)
+		switch {
+		case err != nil:
+			return Emitted{}, err
+		case taken && sch.IgnoreConflict:
+			return Emitted{Ignored: true}, nil
+		case taken:
+			//msgcheck:allow the message holds the name of a stream, which the rule allows
+			return Emitted{}, dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant of the event has a scheduled event with the same name in the stream %s, so the event is not emitted; ignore the conflict to emit no event then", name))
+		}
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, event: e})
+	var receipt string
+	if sch.Kind != commitrequest.ScheduleNone {
+		var err error
+		receipt, err = keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: uint64(id), EventID: e.EventID, Token: sch.Token, Tenant: tn})
+		if err != nil {
+			return Emitted{}, err
+		}
+	}
+	if err := t.acct.WriteOfSize(nil, size); err != nil {
+		return Emitted{}, err
+	}
+	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, event: e, schedule: sch})
+	if e.HasName {
+		if t.names.named == nil {
+			t.names.named = map[string]string{}
+		}
+		t.names.named[string(nameKey)] = string(idKey)
+	}
 	t.emits++
-	t.emitBytes += int64(size)
-	return t.emits - 1, nil
+	t.streamBytes += int64(size)
+	return Emitted{Index: t.emits - 1, Receipt: receipt}, nil
+}
+
+// nameTaken reports whether a scheduled event of the tenant tn of the Stream
+// id has the name whose key is key, as t sees it: an event of an EMIT of t
+// with the name, or else the event of the snapshot with the name, unless a
+// CANCEL of t names the event. It reads the key on the snapshot when no
+// event of t holds the name.
+func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte) (bool, error) {
+	if idKey, ok := t.names.named[string(key)]; ok {
+		if _, gone := t.names.canceled[idKey]; !gone {
+			return true, nil
+		}
+	}
+	value, found, err := t.Get(nil, key)
+	if err != nil || !found {
+		return false, err
+	}
+	eventID, err := keyspace.DecodeStreamEventIDValue(value)
+	if err != nil {
+		return false, err
+	}
+	idKey, err := keyspace.StreamSchedByIDKey(uint64(id), tn, eventID)
+	if err != nil {
+		return false, err
+	}
+	_, gone := t.names.canceled[string(idKey)]
+	return !gone, nil
 }
 
 // Emits returns the number of the events that t emitted.
 func (t *Tx) Emits() int { return t.emits }
+
+// Cancel deletes the scheduled event that the receipt r names at the commit
+// of t: the event of the Stream r.ObjectID with the ID and the tenant of r.
+// The Adjudicator checks then that the event is still scheduled, and that r
+// is its receipt: t reads nothing. A CANCEL counts in the writes of t, as an
+// event does. Cancel fails with INVALID_REQUEST when t canceled r before.
+func (t *Tx) Cancel(r keyspace.Receipt) error {
+	idKey, err := keyspace.StreamSchedByIDKey(r.ObjectID, r.Tenant, r.EventID)
+	if err != nil {
+		return err
+	}
+	receipt := string(binary.BigEndian.AppendUint64(slices.Clip(idKey), r.Token))
+	if _, ok := t.names.receipts[receipt]; ok {
+		return dberr.New(reasons.InvalidRequest, "the transaction cancels the same receipt twice; a transaction names a receipt once")
+	}
+	size := len(receipt)
+	if err := t.acct.WriteOfSize(nil, size); err != nil {
+		return err
+	}
+	if t.names.receipts == nil {
+		t.names.receipts, t.names.canceled = map[string]struct{}{}, map[string]struct{}{}
+	}
+	t.names.receipts[receipt] = struct{}{}
+	t.names.canceled[string(idKey)] = struct{}{}
+	tenant, has := r.Tenant.ID()
+	op := commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, Tenant: tenant, EventID: r.EventID, Token: r.Token}
+	t.streamOps = append(t.streamOps, streamOp{kind: opCancel, cancel: op})
+	t.streamBytes += int64(size)
+	return nil
+}
+
+// eventTenant returns the tenant of an event with the tenant ID tenant, or
+// with no tenant when has is false.
+func eventTenant(has bool, tenant string) keyspace.Tenant {
+	if has {
+		return keyspace.ForTenant(tenant)
+	}
+	return keyspace.NoTenant()
+}
 
 // TruncateStream deletes the events of the tenant tenant of the Stream id at
 // the commit of t, or its events with no tenant when hasTenant is false.
@@ -140,7 +303,9 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 				l = streamLimits(s)
 				limits[op.stream] = l
 			}
-			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Limits: l, Event: op.event})
+			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Limits: l, Event: op.event, Schedule: op.schedule})
+		case opCancel:
+			ops = append(ops, op.cancel)
 		case opTruncate:
 			if _, err := streamDef(c, op.stream, op.name); err != nil {
 				return nil, err
@@ -206,10 +371,18 @@ func hasEmit(ops []commitrequest.StreamOp) bool {
 
 // finalize returns the Finalize of the request of t, whose operations on the
 // Streams have events: it runs the function of Finish, and then returns the
-// write of the record of the idempotency key of t, when t has one.
+// write of the record of the idempotency key of t, when t has one. It fails
+// when the Adjudicator ignored an event of the request: t emits only events
+// whose names it found free, so the commit would not agree with the results
+// of t.
 func (t *Tx) finalize() func(commitrequest.Finalized) ([]logentry.Mutation, error) {
 	finish, record, response := t.finish, t.record, t.response
 	return func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
+		for i, a := range f.Emits {
+			if a.Ignored {
+				return nil, fmt.Errorf("the commit found a scheduled event with the name of the event %d of the transaction, whose name the transaction found free", i)
+			}
+		}
 		if finish != nil {
 			if err := finish(f); err != nil {
 				return nil, err

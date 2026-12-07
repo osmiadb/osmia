@@ -130,15 +130,25 @@ type Emit struct {
 	OrderingKey string
 	Headers     []logentry.StreamHeader
 	Payload     []byte
+	// Visibility is when the event becomes visible, as the visibility of
+	// an EMIT. Name is the name of the event, or empty for none: an event
+	// with a name has a visibility.
+	Visibility exec.Visibility
+	Name       string
 }
 
-// EmitResult is an event that a structured Emit emitted, with the values
-// that the commit gave it.
+// EmitResult is an event that a structured Emit or an EMIT of a transaction
+// emitted, with the values that the commit gave it, and its receipt when it
+// has a visibility. A structured Emit whose name conflicted, and which
+// ignored the conflict, emitted no event: its result has Ignored, and no
+// other field.
 type EmitResult struct {
 	EventID   uuid.UUID
 	Seq       uint64
 	EmittedAt time.Time
 	VisibleAt time.Time
+	Ignored   bool
+	Receipt   string
 }
 
 // BatchResult is the result of a batch: the result of each statement, the
@@ -447,11 +457,11 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 	b.emitted = make([]EmitResult, len(b.emits))
 	tx.Statement(-1)
 	for i, e := range b.emits {
-		id, err := emitOne(tx, e, lead)
+		res, err := emitOne(tx, e, lead)
 		if err != nil {
 			return nil, AtEmit(i, err)
 		}
-		b.emitted[i] = EmitResult{EventID: id}
+		b.emitted[i] = res
 	}
 	if err := tx.Failed(); err != nil {
 		return nil, err
@@ -479,8 +489,9 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 // complete completes the result out of a batch with what the commit gave
 // the events of its transaction, in f: the rows of each statement that
 // returned values that the commit gives, and the events of its structured
-// Emits, which are the events of the transaction from the index first.
-// Then it checks the results with fit, when fit is not nil.
+// Emits, which are the events of the transaction from the index first, one
+// for each structured Emit that did not ignore its event. Then it checks
+// the results with fit, when fit is not nil.
 func complete(out BatchResult, first int, f commitrequest.Finalized, fit func(BatchResult) error) error {
 	for _, r := range out.Steps {
 		if r.Complete != nil {
@@ -489,12 +500,16 @@ func complete(out BatchResult, first int, f commitrequest.Finalized, fit func(Ba
 			}
 		}
 	}
-	if first+len(out.Emits) > len(f.Emits) {
-		return fmt.Errorf("the commit gave %d events, and the batch emitted the events %d to %d", len(f.Emits), first, first+len(out.Emits))
-	}
+	next := first
 	for i := range out.Emits {
-		a := f.Emits[first+i]
-		out.Emits[i] = EmitResult{EventID: a.EventID, Seq: a.Seq, EmittedAt: a.EmittedAt, VisibleAt: a.VisibleAt}
+		if out.Emits[i].Ignored {
+			continue
+		}
+		if next >= len(f.Emits) {
+			return fmt.Errorf("the commit gave %d events, and the structured Emit %d of the batch has the event %d", len(f.Emits), i, next)
+		}
+		out.Emits[i] = emitResult(f.Emits[next])
+		next++
 	}
 	if fit != nil {
 		return fit(out)
@@ -502,41 +517,52 @@ func complete(out BatchResult, first int, f commitrequest.Finalized, fit func(Ba
 	return nil
 }
 
+// emitResult returns the result of the event to which the commit gave a.
+func emitResult(a commitrequest.AssignedEmit) EmitResult {
+	return EmitResult{EventID: a.EventID, Seq: a.Seq, EmittedAt: a.EmittedAt, VisibleAt: a.VisibleAt, Receipt: a.Receipt}
+}
+
 // emitOne gives tx the event of the structured Emit e, with an ID of
-// version 7 from the leader lead, and returns the ID. It checks the event as
-// an EMIT checks the event of a row: the Stream exists, the tenant follows
+// version 7 from the leader lead, through exec.EmitEvent, as an EMIT gives
+// the event of a row, and returns its ID and its receipt, or Ignored. It
+// checks the event as an EMIT does: the Stream exists, the tenant follows
 // the rules of the transaction, and the parts follow their rules. A name of
 // a Stream that breaks the rules of names names no Stream.
-func emitOne(tx *txn.Tx, e Emit, lead exec.Leader) (uuid.UUID, error) {
+func emitOne(tx *txn.Tx, e Emit, lead exec.Leader) (EmitResult, error) {
 	schema, name, ok := strings.Cut(e.Stream, ".")
 	if !ok {
 		schema, name = catalog.PublicName, e.Stream
 	}
 	s, err := bind.StreamNamed(tx.Catalog(), schema, name, tx.Tenant())
 	if err != nil {
-		return uuid.UUID{}, err
+		return EmitResult{}, err
 	}
 	tx.UseStream(s.Def.ID, s.Schema, s.Object)
 	var named tenant.ID
 	if e.Tenant != "" {
 		if named, err = tenant.Parse(e.Tenant, "the field tenant of the emit"); err != nil {
-			return uuid.UUID{}, err
+			return EmitResult{}, err
 		}
 	}
 	ev := access.Event{Type: e.Type, HasOrderingKey: e.OrderingKey != "", OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload}
 	if ev.HasTenant, ev.Tenant, err = access.EventTenant(s.Stream, e.Tenant != "", named); err != nil {
-		return uuid.UUID{}, err
+		return EmitResult{}, err
 	}
 	id := lead.NewV7()
 	event, err := access.NewEvent(s.Stream, ev, id)
 	if err != nil {
-		return uuid.UUID{}, err
+		return EmitResult{}, err
 	}
-	if _, err := tx.Emit(s.Def.ID, s.Name, event, access.EventWriteSize(event)); err != nil {
-		return uuid.UUID{}, err
+	event.HasName, event.Name = e.Name != "", e.Name
+	done, err := exec.EmitEvent(tx, lead, s.Stream, event, e.Visibility)
+	if err != nil {
+		return EmitResult{}, err
+	}
+	if done.Ignored {
+		return EmitResult{Ignored: true}, nil
 	}
 	access.WroteStream(tx, s.Stream)
-	return id, nil
+	return EmitResult{EventID: id, Receipt: done.Receipt}, nil
 }
 
 // execute runs the statement parsed of the step s in tx, as the statement

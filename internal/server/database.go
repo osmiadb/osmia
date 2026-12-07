@@ -15,8 +15,11 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/version"
 )
 
@@ -146,23 +149,39 @@ func toStep(st *osmiav1.SqlStep, where string) (queryprocessor.Step, error) {
 }
 
 // toEmit returns e, a structured Emit, as the leader runs it. The headers
-// are in no order: the leader puts them in the order of their names. A
-// visibility fails with UNIMPLEMENTED, and a name without a visibility with
-// INVALID_REQUEST. on_conflict has an effect only with a name.
+// are in no order: the leader puts them in the order of their names. A name
+// without a visibility fails with INVALID_REQUEST. on_conflict has an effect
+// only with a name. visible_at takes a TIMESTAMP, cut to whole microseconds
+// toward the past, and visible_after an INTERVAL, as the values of the
+// parameters of a statement do.
 func toEmit(e *osmiav1.EmitMutation) (queryprocessor.Emit, error) {
-	if e.GetVisibility() != nil {
-		return queryprocessor.Emit{}, unbuilt("visibility", "EmitMutation")
-	}
-	if e.GetName() != "" {
-		return queryprocessor.Emit{}, dberr.New(reasons.InvalidRequest, "the field name of EmitMutation has a value, and the field visibility has none; a name needs a visibility")
-	}
 	out := queryprocessor.Emit{
 		Stream:      e.GetStream(),
 		Type:        e.GetType(),
 		Tenant:      e.GetTenant(),
 		OrderingKey: e.GetOrderingKey(),
 		Payload:     e.GetPayload(),
+		Name:        e.GetName(),
 	}
+	switch v := e.GetVisibility().(type) {
+	case *osmiav1.EmitMutation_VisibleAt:
+		at, err := timeval.TimestampFromUnix(v.VisibleAt.GetSeconds(), v.VisibleAt.GetNanos())
+		if err != nil {
+			return queryprocessor.Emit{}, err
+		}
+		out.Visibility = exec.Visibility{Kind: bind.VisibleAt, At: at}
+	case *osmiav1.EmitMutation_VisibleAfter:
+		after, err := interval(v.VisibleAfter)
+		if err != nil {
+			return queryprocessor.Emit{}, err
+		}
+		out.Visibility = exec.Visibility{Kind: bind.VisibleAfter, After: after}
+	case nil:
+		if e.GetName() != "" {
+			return queryprocessor.Emit{}, dberr.New(reasons.InvalidRequest, "the field name of EmitMutation has a value, and the field visibility has none; a name needs a visibility")
+		}
+	}
+	out.Visibility.IgnoreConflict = e.GetOnConflict() == osmiav1.EmitMutation_ON_CONFLICT_IGNORE
 	for name, value := range e.GetHeaders() {
 		out.Headers = append(out.Headers, logentry.StreamHeader{Name: name, Value: value})
 	}
@@ -177,11 +196,16 @@ func emitResults(rs []queryprocessor.EmitResult) []*osmiav1.EmitResult {
 	}
 	out := make([]*osmiav1.EmitResult, len(rs))
 	for i, r := range rs {
+		if r.Ignored {
+			out[i] = &osmiav1.EmitResult{Ignored: true}
+			continue
+		}
 		out[i] = &osmiav1.EmitResult{
 			EventId:   r.EventID.String(),
 			Seq:       r.Seq,
 			EmittedAt: timestamppb.New(r.EmittedAt),
 			VisibleAt: timestamppb.New(r.VisibleAt),
+			Receipt:   r.Receipt,
 		}
 	}
 	return out

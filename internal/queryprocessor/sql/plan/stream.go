@@ -244,8 +244,16 @@ type Emit struct {
 	Source Node
 }
 
+// Cancel is the plan of a CANCEL. It reads the ranges of the scans of the
+// subqueries of its receipt, and no key of the event that it cancels.
+type Cancel struct {
+	Subplans
+	bind.Cancel
+}
+
 func (*CreateStream) planned()   {}
 func (*AlterStream) planned()    {}
 func (*DropStream) planned()     {}
 func (*TruncateStream) planned() {}
 func (*Emit) planned()           {}
+func (*Cancel) planned()         {}

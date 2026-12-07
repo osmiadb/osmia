@@ -12,7 +12,6 @@ import (
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 )
@@ -639,33 +638,22 @@ func withField(m map[string]string, name, value string) map[string]string {
 	return out
 }
 
-// The features of the events that a later version builds fail with
-// UNIMPLEMENTED and no reason: VISIBLE AT, VISIBLE AFTER, the visibility of
-// a structured emit, CANCEL, and scheduled_events().
+// The feature of the events that a later version builds fails with
+// UNIMPLEMENTED and no reason: scheduled_events().
 func TestTheEventsThatAreNotVisibleYetAreNotBuilt(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entryPoints:    entryPoints,
 		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("a structured emit is a field of a batch"),
+		sends:          eachSendMode,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
-			for _, sql := range []string{
-				"EMIT INTO ev TYPE 'e' PAYLOAD X'' VISIBLE AT NOW()",
-				"EMIT INTO ev TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED 'n'",
-				"CANCEL 'r'",
-				"SELECT * FROM scheduled_events(ev)",
-			} {
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep(sql)}})
-				if got.code != connect.CodeUnimplemented || got.reason != "" {
-					t.Errorf("ExecuteTx of %s = %v, want UNIMPLEMENTED with no reason", sql, got)
-				}
-			}
-			got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Emits: []*osmiav1.EmitMutation{{Stream: "ev", Type: "e", Visibility: &osmiav1.EmitMutation_VisibleAfter{VisibleAfter: durationpb.New(time.Minute)}}}})
+			sql := "SELECT * FROM scheduled_events(ev)"
+			got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep(sql)}})
 			if got.code != connect.CodeUnimplemented || got.reason != "" {
-				t.Errorf("a structured emit with a visibility = %v, want UNIMPLEMENTED with no reason", got)
+				t.Errorf("ExecuteTx of %s = %v, want UNIMPLEMENTED with no reason", sql, got)
 			}
 		},
 	})

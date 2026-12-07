@@ -51,6 +51,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 				query("INSERT INTO accounts (id, owner, active) VALUES (2, 'b', NULL)"),
 				query("CREATE TABLE others (id INT64, PRIMARY KEY (id))"),
 				query("EMIT INTO orders TYPE 'created' PAYLOAD X''"),
+				query("CANCEL '" + markerReceipt + "'"),
 				query("GRANT SELECT ON accounts TO clerk"),
 				query("PAUSE JOB j"),
 			} {

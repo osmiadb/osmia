@@ -15,6 +15,10 @@ type Timestamp struct {
 	micros int64
 }
 
+// MaxTimestampMicros is the last instant of TIMESTAMP,
+// 9999-12-31T23:59:59.999999Z, in microseconds since 1970-01-01T00:00:00Z.
+const MaxTimestampMicros = maxMicros
+
 // TimestampFromMicros returns the instant micros microseconds after
 // 1970-01-01T00:00:00Z. ok is false when the instant is outside the range
 // of TIMESTAMP.

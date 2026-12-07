@@ -34,7 +34,7 @@ func (kindBinders) Update(statements.Kind) bindFunc                { return type
 func (kindBinders) Delete(statements.Kind) bindFunc                { return typed((*binder).bindDelete) }
 func (kindBinders) TruncateTable(statements.Kind) bindFunc         { return typed((*binder).bindTruncateTable) }
 func (kindBinders) Emit(statements.Kind) bindFunc                  { return typed((*binder).bindEmit) }
-func (kindBinders) Cancel(statements.Kind) bindFunc                { return unbuilt }
+func (kindBinders) Cancel(statements.Kind) bindFunc                { return typed((*binder).bindCancel) }
 func (kindBinders) Ack(statements.Kind) bindFunc                   { return unbuilt }
 func (kindBinders) Nak(statements.Kind) bindFunc                   { return unbuilt }
 func (kindBinders) Term(statements.Kind) bindFunc                  { return unbuilt }

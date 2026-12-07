@@ -172,13 +172,15 @@ type Tx struct {
 	record   *commitrequest.Mark
 	response func() ([]byte, error)
 	// streamOps are the operations of tx on the Streams, in their order.
-	// emits is the number of the events among them, and emitBytes their
-	// size in the writes of tx. finish completes the results of tx at the
-	// commit, or is nil.
-	streamOps []streamOp
-	emits     int
-	emitBytes int64
-	finish    func(commitrequest.Finalized) error
+	// emits is the number of the events among them, and streamBytes the
+	// size of the events and of the CANCELs in the writes of tx. names is
+	// what they did to the names of the scheduled events. finish completes
+	// the results of tx at the commit, or is nil.
+	streamOps   []streamOp
+	emits       int
+	streamBytes int64
+	names       streamNames
+	finish      func(commitrequest.Finalized) error
 	// step is the index of the statement that runs, in its batch, or -1
 	// before the first statement.
 	step int
@@ -849,7 +851,7 @@ func (t *Tx) Recount() error {
 	if t.record != nil {
 		writes += int64(len(t.record.Key) + markSize(*t.record))
 	}
-	writes += t.emitBytes
+	writes += t.streamBytes
 	for _, u := range t.counterOrder {
 		writes += int64(len(u.mark.Key) + counterSize(u.mark))
 	}

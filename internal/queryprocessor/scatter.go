@@ -617,9 +617,13 @@ func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
 func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
 	return nil, errors.New("the bind of a query reads no event")
 }
-func (b *metaBindView) Emit(catalog.ObjectID, string, logentry.StreamEvent, int) (int, error) {
+func (b *metaBindView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	b.mv.wroteOnce()
-	return 0, b.mv.wrote()
+	return txn.Emitted{}, b.mv.wrote()
+}
+func (b *metaBindView) Cancel(keyspace.Receipt) error {
+	b.mv.wroteOnce()
+	return b.mv.wrote()
 }
 func (b *metaBindView) Emits() int                                             { return 0 }
 func (b *metaBindView) TruncateStream(catalog.ObjectID, string, bool, string) { b.mv.wroteOnce() }
@@ -1806,9 +1810,13 @@ func (mv *MultiView) Tenant() tenant.ID                     { return mv.acct.Req
 func (mv *MultiView) Time() time.Time                       { return mv.meta.taken }
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string) {}
 func (mv *MultiView) UseStream(catalog.ObjectID, string, string) {}
-func (mv *MultiView) Emit(catalog.ObjectID, string, logentry.StreamEvent, int) (int, error) {
+func (mv *MultiView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	mv.wroteOnce()
-	return 0, mv.wrote()
+	return txn.Emitted{}, mv.wrote()
+}
+func (mv *MultiView) Cancel(keyspace.Receipt) error {
+	mv.wroteOnce()
+	return mv.wrote()
 }
 func (mv *MultiView) Emits() int                                             { return 0 }
 func (mv *MultiView) TruncateStream(catalog.ObjectID, string, bool, string) { mv.wroteOnce() }

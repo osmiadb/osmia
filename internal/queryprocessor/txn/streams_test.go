@@ -4,12 +4,14 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // The events of a transaction count in its writes: an event that takes the
@@ -20,16 +22,16 @@ func TestTheEventsOfATransactionCountInItsWrites(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	e := logentry.StreamEvent{Type: "e"}
 	half := account.WritesMax / 2
-	if i, err := tx.Emit(1, "public.s", e, half); err != nil || i != 0 {
-		t.Fatalf("the first event = %d, %v, want the index 0", i, err)
+	if got, err := tx.Emit(1, "public.s", e, commitrequest.Schedule{}, half); err != nil || got != (Emitted{Index: 0}) {
+		t.Fatalf("the first event = %+v, %v, want the index 0", got, err)
 	}
-	if i, err := tx.Emit(1, "public.s", e, half); err != nil || i != 1 {
-		t.Fatalf("the second event = %d, %v, want the index 1", i, err)
+	if got, err := tx.Emit(1, "public.s", e, commitrequest.Schedule{}, half); err != nil || got != (Emitted{Index: 1}) {
+		t.Fatalf("the second event = %+v, %v, want the index 1", got, err)
 	}
 	if err := tx.Recount(); err != nil {
 		t.Errorf("after two events: %v", err)
 	}
-	_, err := tx.Emit(1, "public.s", e, 1)
+	_, err := tx.Emit(1, "public.s", e, commitrequest.Schedule{}, 1)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxTooLarge {
 		t.Fatalf("an event over the limit = %v, want TX_TOO_LARGE", err)
 	}
@@ -66,5 +68,155 @@ func TestAReadOfTheEventsOfAStreamNamesTheStream(t *testing.T) {
 	}
 	if r := spanRead(0, 0, keys.StreamEvent.Tag(), keys.StreamEvent.End()); r.Object != 0 {
 		t.Errorf("the read of every Stream has the object %d, want 0", r.Object)
+	}
+}
+
+// scheduled returns the schedule of an event that becomes visible 1 µs after
+// the commit, with the token token, which ignores a conflict of its name
+// when ignore is true.
+func scheduled(token uint64, ignore bool) commitrequest.Schedule {
+	return commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1, Token: token, IgnoreConflict: ignore}
+}
+
+// An EMIT finds a name taken when the scheduled event of the snapshot with
+// the name, or an earlier event of its transaction with the name, holds it,
+// and a CANCEL of the transaction releases the name of the event that it
+// names. A taken name fails with NAMED_EVENT_EXISTS, or the transaction
+// ignores the event, and keeps no operation of it. The check reads the key
+// of the name, with no source, once for each EMIT that the events of the
+// transaction do not decide. The receipt of an event holds its Stream, its
+// ID, and its token.
+func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
+	const stream = 1
+	key, err := keyspace.StreamSchedByNameKey(stream, keyspace.NoTenant(), "held")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := [16]byte{0xff}
+	tx := New(newSnapshot(7, string(key), string(keyspace.EncodeStreamEventIDValue(held))), &counter{}, request(t))
+	emit := func(name string, id byte, ignore bool) (Emitted, error) {
+		e := logentry.StreamEvent{EventID: [16]byte{id}, Type: "e", HasName: true, Name: name}
+		return tx.Emit(stream, "public.s", e, scheduled(uint64(id), ignore), 10)
+	}
+	exists := func(what string, err error) {
+		t.Helper()
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.NamedEventExists {
+			t.Errorf("%s = %v, want NAMED_EVENT_EXISTS", what, err)
+		}
+	}
+	emitted := func(what string, got Emitted, err error, index int, id byte) {
+		t.Helper()
+		if err != nil || got.Ignored || got.Index != index {
+			t.Fatalf("%s = %+v, %v, want the event %d", what, got, err, index)
+		}
+		r, err := keyspace.DecodeReceipt(got.Receipt)
+		if err != nil || r != (keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: stream, EventID: [16]byte{id}, Token: uint64(id)}) {
+			t.Errorf("%s has the receipt %+v, %v, want the receipt of the event %d", what, r, err, id)
+		}
+	}
+	cancel := func(id [16]byte, token uint64) {
+		t.Helper()
+		if err := tx.Cancel(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: stream, EventID: id, Token: token}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = emit("held", 1, false)
+	exists("the name of the snapshot", err)
+	if got, err := emit("held", 1, true); err != nil || got != (Emitted{Ignored: true}) {
+		t.Errorf("the name of the snapshot with the conflict ignored = %+v, %v, want Ignored", got, err)
+	}
+	cancel(held, 99)
+	got, err := emit("held", 2, false)
+	emitted("the name of a canceled event of the snapshot", got, err, 0, 2)
+	_, err = emit("held", 3, false)
+	exists("the name of an event of the transaction", err)
+	cancel([16]byte{2}, 2)
+	got, err = emit("held", 4, false)
+	emitted("the name of a canceled event of the transaction", got, err, 1, 4)
+	got, err = emit("free", 5, false)
+	emitted("a free name", got, err, 2, 5)
+	if tx.Emits() != 3 {
+		t.Errorf("the transaction has %d events, want 3", tx.Emits())
+	}
+	reads := 0
+	for _, r := range tx.Reads() {
+		if r.Kind != keys.StreamEvent || r.Object != stream || r.name != 0 {
+			t.Errorf("the read of %x has the kind %s, the object %d, and the name %d, want a read of the Stream with no source", r.Lower, r.Kind.Name(), r.Object, r.name)
+		}
+		reads++
+	}
+	// The EMITs of the events 1, 1, 2, 4, and 5 read the key of their
+	// name; the one of the event 3 found the name of the event 2.
+	if reads != 5 {
+		t.Errorf("the transaction read %d keys, want 5", reads)
+	}
+	if err := tx.Recount(); err != nil {
+		t.Error(err)
+	}
+	ops, err := tx.buildStreamOps(tx.snapshot, catalog.Get(tx.snapshot.Get))
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.ObjectNotFound {
+		t.Fatalf("the operations of events of a Stream that the catalog does not have = %v, %v, want OBJECT_NOT_FOUND", ops, err)
+	}
+}
+
+// A CANCEL counts in the writes of its transaction, as an event does. A
+// receipt that the transaction canceled before fails with INVALID_REQUEST,
+// and the transaction keeps no operation of it. Another token of the same
+// event is another receipt. The operations of the CANCELs need no
+// definition of their Stream.
+func TestTheCancelsOfATransaction(t *testing.T) {
+	tx := New(newSnapshot(7), &counter{}, request(t))
+	r := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant("acme")}
+	if err := tx.Cancel(r); err != nil {
+		t.Fatal(err)
+	}
+	err := tx.Cancel(r)
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
+		t.Errorf("the second CANCEL of a receipt = %v, want INVALID_REQUEST", err)
+	}
+	other := r
+	other.Token++
+	if err := tx.Cancel(other); err != nil {
+		t.Fatalf("a CANCEL of another token of the event = %v", err)
+	}
+	if err := tx.Recount(); err != nil {
+		t.Error(err)
+	}
+	ops, err := tx.buildStreamOps(tx.snapshot, catalog.Get(tx.snapshot.Get))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []commitrequest.StreamOp{
+		commitrequest.StreamCancel{Stream: 3, HasTenant: true, Tenant: "acme", EventID: [16]byte{1}, Token: 5},
+		commitrequest.StreamCancel{Stream: 3, HasTenant: true, Tenant: "acme", EventID: [16]byte{1}, Token: 6},
+	}
+	if len(ops) != len(want) || ops[0] != want[0] || ops[1] != want[1] {
+		t.Errorf("the operations are %+v, want %+v", ops, want)
+	}
+	full := New(newSnapshot(7), &counter{}, request(t))
+	if _, err := full.Emit(1, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, account.WritesMax); err != nil {
+		t.Fatal(err)
+	}
+	err = full.Cancel(r)
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxTooLarge || len(full.streamOps) != 1 {
+		t.Errorf("a CANCEL over the limit of the writes = %v with %d operations, want TX_TOO_LARGE and the one event", err, len(full.streamOps))
+	}
+}
+
+// The transaction decides the names of its events, and emits only events
+// whose names it found free. The Finalize of its request fails when the
+// Adjudicator ignored one of them, so the commit never disagrees with the
+// results of the transaction.
+func TestTheCommitFailsWhenTheAdjudicatorIgnoresAnEvent(t *testing.T) {
+	tx := New(newSnapshot(7), &counter{}, request(t))
+	if _, err := tx.Emit(1, "public.s", logentry.StreamEvent{Type: "e", HasName: true, Name: "n"}, scheduled(1, true), 10); err != nil {
+		t.Fatal(err)
+	}
+	finalize := tx.finalize()
+	if _, err := finalize(commitrequest.Finalized{Emits: []commitrequest.AssignedEmit{{EventID: [16]byte{1}, Seq: 1}}}); err != nil {
+		t.Errorf("a Finalize of the emitted event = %v, want nil", err)
+	}
+	if _, err := finalize(commitrequest.Finalized{Emits: []commitrequest.AssignedEmit{{Ignored: true}}}); err == nil {
+		t.Error("a Finalize of an ignored event did not fail")
 	}
 }

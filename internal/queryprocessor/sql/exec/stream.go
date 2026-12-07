@@ -1,10 +1,14 @@
 package exec
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -13,8 +17,10 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -194,15 +200,17 @@ func (r *run) truncateStream(p *plan.TruncateStream, env *bind.Env) (Result, err
 
 // emit runs the plan p of an EMIT. It runs the query of the parts of the
 // events, and gives the transaction one event for each row, in the order
-// of the rows. The events show in no read of the transaction: the commit
-// adds them, and gives them their sequence numbers and times. The count is
-// the number of the events.
+// of the rows, through EmitEvent. The events show in no read of the
+// transaction: the commit adds them, and gives them their sequence numbers
+// and times. The count is the number of the events that the transaction
+// emits: an event whose name conflicts, with ON CONFLICT IGNORE, does not
+// count.
 //
-// RETURNING gives one row for each event. An item that reads seq,
-// emitted_at, or visible_at gets its value from the commit: the result has
-// Complete, which the commit calls. The rows of RETURNING count in the
-// working memory of the statement, and so does the row of each event whose
-// item the commit evaluates.
+// RETURNING gives one row for each event that the transaction emits. An
+// item that reads seq, emitted_at, or visible_at gets its value from the
+// commit: the result has Complete, which the commit calls. The rows of
+// RETURNING count in the working memory of the statement, and so does the
+// row of each event whose item the commit evaluates.
 func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	s := p.Stream
 	r.tx.UseStream(s.Def.ID, s.Schema, s.Object)
@@ -213,17 +221,20 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	}
 	n := 0
 	err := r.rows(p.Source, env, nil, func(row []types.Value, _ int) (bool, error) {
-		e, err := r.event(p, row)
+		e, v, err := r.event(p, row)
 		if err != nil {
 			return false, err
 		}
-		if _, err := r.tx.Emit(s.Def.ID, s.Name, e, access.EventWriteSize(e)); err != nil {
+		done, err := EmitEvent(r.tx, r.lead, s.Stream, e, v)
+		if err != nil {
 			return false, err
 		}
-		n++
-		if p.Items != nil {
-			if err := ret.add(e, env); err != nil {
-				return false, err
+		if !done.Ignored {
+			n++
+			if p.Items != nil {
+				if err := ret.add(e, done.Receipt, env); err != nil {
+					return false, err
+				}
 			}
 		}
 		return true, r.acct.Pass(0)
@@ -245,8 +256,9 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 }
 
 // event returns the event of the EMIT p that the parts row give, with an
-// ID of version 7 from the leader.
-func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, error) {
+// ID of version 7 from the leader, and when it becomes visible. A NULL
+// VISIBLE AT, VISIBLE AFTER, or NAMED fails with INVALID_VALUE.
+func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visibility, error) {
 	var e access.Event
 	at := 0
 	next := func() types.Value {
@@ -256,7 +268,7 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, erro
 	}
 	typ := next()
 	if typ.IsNull() {
-		return logentry.StreamEvent{}, dberr.New(reasons.InvalidValue, "the TYPE of the event is NULL; an event has a TYPE")
+		return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the TYPE of the event is NULL; an event has a TYPE")
 	}
 	e.Type = typ.AsString()
 	var named tenant.ID
@@ -265,14 +277,14 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, erro
 		if v := next(); !v.IsNull() {
 			id, err := tenant.Of(v, "the TENANT of the event")
 			if err != nil {
-				return logentry.StreamEvent{}, err
+				return logentry.StreamEvent{}, Visibility{}, err
 			}
 			named, hasTenant = id, true
 		}
 	}
 	var err error
 	if e.HasTenant, e.Tenant, err = access.EventTenant(p.Stream.Stream, hasTenant, named); err != nil {
-		return logentry.StreamEvent{}, err
+		return logentry.StreamEvent{}, Visibility{}, err
 	}
 	if p.HasOrderingKey {
 		if v := next(); !v.IsNull() {
@@ -283,16 +295,180 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, erro
 		v := next()
 		if v.IsNull() {
 			//msgcheck:allow the name of a header is a name that the statement writes, as the name of a column is
-			return logentry.StreamEvent{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the value of the header %s is NULL; a header has a STRING value", name))
+			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the value of the header %s is NULL; a header has a STRING value", name))
 		}
 		e.Headers = append(e.Headers, logentry.StreamHeader{Name: name, Value: v.AsString()})
 	}
 	payload := next()
 	if payload.IsNull() {
-		return logentry.StreamEvent{}, dberr.New(reasons.InvalidValue, "the PAYLOAD of the event is NULL; an event has a PAYLOAD of BYTES")
+		return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the PAYLOAD of the event is NULL; an event has a PAYLOAD of BYTES")
 	}
 	e.Payload = []byte(payload.AsBytes())
-	return access.NewEvent(p.Stream.Stream, e, r.lead.NewV7())
+	vis := Visibility{Kind: p.Visible, IgnoreConflict: p.IgnoreConflict}
+	switch p.Visible {
+	case bind.VisibleAtCommit:
+	case bind.VisibleAt:
+		v := next()
+		if v.IsNull() {
+			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the time of VISIBLE AT is NULL; write a TIMESTAMP, or no VISIBLE AT for an event that is visible at the commit")
+		}
+		vis.At = v.AsTimestamp()
+	case bind.VisibleAfter:
+		v := next()
+		if v.IsNull() {
+			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is NULL; write an INTERVAL, or no VISIBLE AFTER for an event that is visible at the commit")
+		}
+		vis.After = v.AsInterval()
+	}
+	var name types.Value
+	if p.Named {
+		if name = next(); name.IsNull() {
+			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the NAMED of the event is NULL; write a name, or no NAMED for an event with no name")
+		}
+	}
+	ev, err := access.NewEvent(p.Stream.Stream, e, r.lead.NewV7())
+	if err != nil {
+		return logentry.StreamEvent{}, Visibility{}, err
+	}
+	if p.Named {
+		ev.HasName, ev.Name = true, name.AsString()
+	}
+	return ev, vis, nil
+}
+
+// Visibility is when an event of an EMIT or of a structured Emit becomes
+// visible: at the commit, at the time At, or the period After after the
+// commit time. IgnoreConflict says what an event with a name does when its
+// tenant has a scheduled event with the same name in the Stream: it is not
+// emitted when IgnoreConflict is true, and fails otherwise.
+type Visibility struct {
+	Kind           bind.Visible
+	At             timeval.Timestamp
+	After          timeval.Interval
+	IgnoreConflict bool
+}
+
+// eventNameMaxBytes is the longest name of an event.
+const eventNameMaxBytes = 255
+
+// EmitEvent gives tx the event e of the Stream s, which becomes visible as v
+// says, and returns what tx did with it: an EMIT and a structured Emit give
+// each event through it. The name of e, when it has one, is 1 to
+// eventNameMaxBytes bytes of UTF-8 with no control character, or the event
+// fails with INVALID_VALUE. An event that becomes visible at the time of v,
+// or after its period, gets a schedule with a random token for its receipt,
+// from lead. The commit fails with VALUE_OUT_OF_RANGE when the commit time
+// plus the period is after the last instant of TIMESTAMP.
+func EmitEvent(tx Txn, lead Leader, s access.Stream, e logentry.StreamEvent, v Visibility) (txn.Emitted, error) {
+	sch := commitrequest.Schedule{LatestMicros: timeval.MaxTimestampMicros, IgnoreConflict: v.IgnoreConflict}
+	switch v.Kind {
+	case bind.VisibleAtCommit:
+		if e.HasName {
+			return txn.Emitted{}, errors.New("the event has a name, and becomes visible at the commit")
+		}
+	case bind.VisibleAt:
+		sch.Kind, sch.AtMicros = commitrequest.ScheduleAt, v.At.Micros()
+	case bind.VisibleAfter:
+		sch.Kind, sch.AfterMicros = commitrequest.ScheduleAfter, v.After.Micros()
+	}
+	if sch.Kind != commitrequest.ScheduleNone {
+		u := lead.NewV4()
+		sch.Token = binary.BigEndian.Uint64(u[:8]) ^ binary.BigEndian.Uint64(u[8:])
+	}
+	if e.HasName {
+		if err := checkEventName(e.Name); err != nil {
+			return txn.Emitted{}, err
+		}
+	}
+	return tx.Emit(s.Def.ID, s.Name, e, sch, access.EventWriteSize(e))
+}
+
+// checkEventName checks the name of an event: 1 to eventNameMaxBytes bytes
+// of UTF-8 with no control character.
+func checkEventName(name string) error {
+	switch {
+	case name == "":
+		return dberr.New(reasons.InvalidValue, "the name of the event is empty; a name has at least one byte")
+	case len(name) > eventNameMaxBytes:
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the event has %d bytes, more than the limit of %d bytes", len(name), eventNameMaxBytes))
+	case !utf8.ValidString(name):
+		return dberr.New(reasons.InvalidValue, "the name of the event is not valid UTF-8")
+	case strings.IndexFunc(name, unicode.IsControl) >= 0:
+		return dberr.New(reasons.InvalidValue, "the name of the event has a control character, which a name does not take")
+	}
+	return nil
+}
+
+// cancel runs the plan p of a CANCEL. It gives the transaction the deletion
+// of the scheduled event that the receipt names, at the commit, where the
+// Adjudicator checks that the event is still scheduled. So the statement
+// reads no key of the event, and has no count. A NULL receipt fails with
+// INVALID_VALUE. A string that is not the receipt of a scheduled event of a
+// Stream that exists fails with RECEIPT_INVALID, and the receipt of an
+// event of another tenant than the transaction with TENANT_MISMATCH: a
+// transaction with a tenant ID cancels the events of its tenant, and one
+// without a tenant ID the events with no tenant. The commit requires that
+// the Stream still exists: a dropped Stream makes the receipts of its events
+// invalid.
+func (r *run) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
+	v, err := p.Receipt.Eval(nil, env)
+	if err != nil {
+		return Result{}, err
+	}
+	if v.IsNull() {
+		return Result{}, dberr.New(reasons.InvalidValue, "the receipt of CANCEL is NULL; CANCEL takes the receipt of a scheduled event")
+	}
+	rc, err := keyspace.DecodeReceipt(v.AsString())
+	if err != nil || rc.Kind != keyspace.ReceiptScheduled {
+		return Result{}, dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not the receipt of a scheduled event")
+	}
+	txID, tenanted := r.tx.Tenant().Get()
+	id, has := rc.Tenant.ID()
+	switch {
+	case tenanted && !has:
+		return Result{}, dberr.New(reasons.TenantMismatch, "the receipt of CANCEL names an event with no tenant; a transaction with a tenant ID cancels only the events of its tenant")
+	case tenanted && id != txID:
+		return Result{}, dberr.New(reasons.TenantMismatch, "the receipt of CANCEL names an event of another tenant than the transaction; a transaction with a tenant ID cancels only the events of its tenant")
+	case !tenanted && has:
+		return Result{}, dberr.New(reasons.TenantMismatch, "the receipt of CANCEL names an event of a tenant; a transaction without a tenant ID cancels only the events with no tenant, so specify the tenant ID on the request")
+	}
+	stream := catalog.ObjectID(rc.ObjectID)
+	d, found, err := r.tx.Catalog().Descriptor(stream)
+	if err != nil {
+		return Result{}, err
+	}
+	if _, ok := d.(*catalog.Stream); !found || !ok {
+		return Result{}, receiptOfNoStream()
+	}
+	if err := r.tx.Cancel(rc); err != nil {
+		return Result{}, err
+	}
+	r.tx.Require(receiptStream{id: stream})
+	return Result{}, nil
+}
+
+// receiptOfNoStream returns the RECEIPT_INVALID error of a receipt whose
+// Stream does not exist.
+func receiptOfNoStream() error {
+	return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL names an event of a stream that does not exist; the drop of a stream makes the receipts of its events invalid")
+}
+
+// receiptStream is the condition that the Stream with the object ID id, of
+// the receipt of a CANCEL, still exists at the commit.
+type receiptStream struct {
+	id catalog.ObjectID
+}
+
+// Check returns RECEIPT_INVALID when state has no definition of the Stream.
+func (c receiptStream) Check(state txn.State) error {
+	_, found, err := state.Get(catalog.DescriptorKey(c.id))
+	if err != nil {
+		return err
+	}
+	if !found {
+		return receiptOfNoStream()
+	}
+	return nil
 }
 
 // emitReturning collects the rows of RETURNING of an EMIT.
@@ -329,14 +505,20 @@ func committedColumn(x *bind.Expr) bool {
 	return x.Slot == access.SeqColumn || x.Slot == access.EmittedAtColumn || x.Slot == access.VisibleAtColumn
 }
 
-// add adds the row of RETURNING of the event e. The items that read a value
-// that the commit gives are NULL until the commit completes them.
-func (ret *emitReturning) add(e logentry.StreamEvent, env *bind.Env) error {
+// add adds the row of RETURNING of the event e, whose receipt is receipt,
+// or empty for an event that becomes visible at the commit. The items that
+// read a value that the commit gives are NULL until the commit completes
+// them.
+func (ret *emitReturning) add(e logentry.StreamEvent, receipt string, env *bind.Env) error {
 	values, err := access.EventValues(e)
 	if err != nil {
 		return err
 	}
-	values = append(values, types.Null())
+	if receipt == "" {
+		values = append(values, types.Null())
+	} else {
+		values = append(values, types.StringValue(receipt))
+	}
 	row := make([]types.Value, len(ret.p.Items))
 	for j, x := range ret.p.Items {
 		if ret.p.Deferred[j] {

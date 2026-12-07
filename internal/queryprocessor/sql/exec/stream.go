@@ -22,7 +22,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -193,17 +192,10 @@ func (r *run) createStream(p *plan.CreateStream) (Result, error) {
 // of the tenant of the transaction, or the events with no tenant, at the
 // commit, so it reads no event, and the reads of the transaction see the
 // events. The statement has no count.
-func (r *run) truncateStream(p *plan.TruncateStream, env *bind.Env) (Result, error) {
+func (r *run) truncateStream(p *plan.TruncateStream) (Result, error) {
 	s := p.Stream
 	r.tx.UseStream(s.Def.ID, s.Schema, s.Object)
 	tid, has := s.Tenant.Get()
-	if p.Tenant != nil {
-		id, err := r.namedTenant(p.Tenant, "FOR TENANT", env)
-		if err != nil {
-			return Result{}, err
-		}
-		tid, has = id.Get()
-	}
 	r.tx.TruncateStream(s.Def.ID, s.Name, has, tid)
 	access.WroteStream(r.tx, s.Stream)
 	return Result{}, nil
@@ -282,21 +274,7 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visi
 		return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the TYPE of the event is NULL; an event has a TYPE")
 	}
 	e.Type = typ.AsString()
-	var named tenant.ID
-	hasTenant := false
-	if p.HasTenant {
-		if v := next(); !v.IsNull() {
-			id, err := tenant.Of(v, "the TENANT of the event")
-			if err != nil {
-				return logentry.StreamEvent{}, Visibility{}, err
-			}
-			named, hasTenant = id, true
-		}
-	}
-	var err error
-	if e.HasTenant, e.Tenant, err = access.EventTenant(p.Stream.Stream, hasTenant, named); err != nil {
-		return logentry.StreamEvent{}, Visibility{}, err
-	}
+	e.HasTenant, e.Tenant = access.EventTenant(p.Stream.Stream)
 	if p.HasOrderingKey {
 		if v := next(); !v.IsNull() {
 			e.HasOrderingKey, e.OrderingKey = true, v.AsString()

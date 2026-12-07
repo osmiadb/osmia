@@ -743,9 +743,6 @@ type DropTable struct {
 type TruncateTable struct {
 	At    int
 	Table *ObjectName
-	// Tenant is the expression of FOR TENANT, or nil when the statement has
-	// no FOR TENANT.
-	Tenant Expr
 }
 
 // PurgeTenant is PURGE TENANT.

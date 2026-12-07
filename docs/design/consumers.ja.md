@@ -171,7 +171,6 @@ TERM ? REASON 'invalid order';
 
 ```sql
 REDRIVE CONSUMER <consumer>
-  [FOR { TENANT <式> | NO TENANT }]
   [WHERE <条件>]
   [LIMIT <n>];
 ```
@@ -194,7 +193,7 @@ COMMIT;
 * **対象の選択：** `WHERE` には `dead_letters()` と同じ列を使った条件（サブクエリを含む）を書く。`WHERE` を省略すると全件を対象とする。`LIMIT` を指定すると `dead_lettered_at` の古い順にその件数までを戻す。戻した件数を返し、[`assert`](sql.ja.md#assert) で検証できる。事前の確認には同じ条件で `SELECT count(*) FROM dead_letters(<consumer>) WHERE ...` を使う。
 * **移動と状態のリセット：** コミット時に DLQ から待ち行列へ移動する（コピーではなく移動。アボート時は DLQ に残る）。その Consumer にだけ配信され、`'LIMITS'` Stream の他 Consumer には配信されない。`deliver_count` は 0 に戻し、`redrive_count` は数え続ける。`event_id` と `seq` は変わらず、`receipt` は配信のたびに新しくなる。
 * **並び順と保持：** コミット時点で見えるようになったものとして、そのテナントの待ち行列（順序キーがあればその待ち行列）の末尾に並べる。同じ文で戻したイベントどうしは、テナントごとに `seq` 順に並べる。再投入したイベントにも `max_inflight_per_tenant` を適用する。再投入したイベントは、完了するか DLQ に移るまで保持する（Stream の `max_age` を過ぎたイベントや `'WORKQUEUE'` の Consumer でも再投入できる）。
-* **テナントとトランザクション：** `FOR TENANT` 句と `FOR NO TENANT` 句の意味は、[`SEEK`](#seek) と同じである。対象と、要る権限は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。他の DML や `EMIT` と原子的に確定できる。トランザクションの上限を超える場合は `TX_TOO_LARGE` となり、`LIMIT` 付きで戻した件数が 0 になるまで繰り返す。
+* **テナントとトランザクション：** 対象と、要る権限は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。他の DML や `EMIT` と原子的に確定できる。トランザクションの上限を超える場合は `TX_TOO_LARGE` となり、`LIMIT` 付きで戻した件数が 0 になるまで繰り返す。
 * **配信の速さ：** 再投入に専用のレート制限は設けない。再投入したイベントの配信速度は、通常の配信と同じくワーカーのクレジットと `max_inflight_per_tenant` で制御する。
 * **CLI：** `osmia dlq redrive <consumer> [--where <条件>] [--dry-run]` で、対象件数の内訳を確認し、`LIMIT` 付きで分割しながら安全に再投入できる。
 
@@ -223,7 +222,7 @@ DELETE FROM dead_letters(email_worker)
 ## `SEEK`
 
 ```sql
-SEEK CONSUMER <consumer> [FOR { TENANT <式> | NO TENANT }]
+SEEK CONSUMER <consumer>
   TO { EARLIEST | LATEST | TIMESTAMP <式> | SEQ <式> };
 ```
 
@@ -231,8 +230,7 @@ SEEK CONSUMER <consumer> [FOR { TENANT <式> | NO TENANT }]
 SEEK CONSUMER billing_projector TO EARLIEST;
 SEEK CONSUMER billing_projector TO LATEST;
 SEEK CONSUMER billing_projector TO TIMESTAMP NOW() - INTERVAL '2 hours';
-SEEK CONSUMER billing_projector FOR TENANT 'tenant_42' TO SEQ 12345;
-SEEK CONSUMER billing_projector FOR NO TENANT TO SEQ 12345;
+SEEK CONSUMER billing_projector TO SEQ 12345;
 ```
 
 | 指定 | 意味 |
@@ -240,13 +238,9 @@ SEEK CONSUMER billing_projector FOR NO TENANT TO SEQ 12345;
 | `TO EARLIEST` | 保持されている最初のイベントから受け取り直す |
 | `TO LATEST` | すでに見えているイベントを飛ばし、これから見えるようになるイベントだけを受け取る |
 | `TO TIMESTAMP` | `visible_at` がその時刻以降のイベントから受け取り直す |
-| `TO SEQ` | 指定したテナントのイベント、またはテナントなしのイベントについて、`seq` がその値以上のイベントから受け取り直す |
+| `TO SEQ` | `seq` がその値以上のイベントから受け取り直す |
 
-* `FOR TENANT` 句を指定すると、そのテナントのイベントだけを巻き戻す。他のテナントの配信には影響しない。
-* `FOR NO TENANT` 句を指定すると、テナントなしのイベントだけを巻き戻す。テナントのイベントの配信には、影響しない。
-* 句を省略したときの対象、テナント ID を指定したトランザクションでの規則、要る権限は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
-* `FOR TENANT` の値が `NULL` の場合は、エラー（`INVALID_VALUE`）とする。句を省略した場合と同じには扱わない。値が `NULL` のパラメータによって、対象がすべてのテナントに広がるのを防ぐためである。
-* `TO SEQ` を使う場合は、対象を、1 つのテナントのイベントか、テナントなしのイベントに絞らなければならない。`FOR TENANT` 句、`FOR NO TENANT` 句、テナント指定トランザクションのどれかで絞る。`seq` の大小がコミット順を表すのは、同じテナントのイベントの中と、テナントなしのイベントの中だけだからである。
+* 対象と、要る権限は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。対象でないテナントの配信には影響しない。
 * `SEEK` を実行すると、対象のテナントで配信中だったイベントの `receipt` は、すぐに無効になる（[`receipt`](#receipt)）。対象のテナントで処理中だったイベントは、`max_inflight_per_tenant` の数からすぐに外れる。
 * `SEEK` は、DLQ のイベントには影響しない。巻き戻した範囲に DLQ のイベントがあっても、再配信しない。戻すには [`REDRIVE`](#再投入) を使う。
 * `'WORKQUEUE'` の Stream の Consumer に対する `SEEK` はエラー（`INVALID_REQUEST`）とする。

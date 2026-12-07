@@ -15,13 +15,14 @@ The specification is what a user or an operator can depend on. It exists because
 * The [internal architecture](design/architecture.ja.md) and the [storage engine](design/storage-engine.ja.md) mark each section as normative or reference. A reference section explains how the current code is built. It is not part of the specification, and the code can differ from it.
 * A normative section of the internal architecture can hold a rule of the internal structure. No user depends on such a rule. The implementation must still keep it, and a change to it needs the same approval as a change to the specification.
 * The documents describe the whole design, also the parts that are not built yet. The [roadmap](roadmap.ja.md) says which milestone builds each section. Until that milestone is complete, the section is a plan. A difference between a plan and the code is not a disagreement.
-* Some lists live in definition files rather than in these documents. For these lists, the definition files are the specification ([Lists whose specification is a definition file](roadmap.ja.md#定義ファイルを正本にする一覧)).
+* Some lists live in definition files under [`defs/`](../defs) and [`proto/osmia/v1/`](../proto/osmia/v1) rather than in these documents. For these lists, the definition files are the specification ([Lists whose specification is a definition file](roadmap.ja.md#定義ファイルを正本にする一覧)).
 * The rules for a person or an agent who writes or changes the specification are in [AGENTS.md](../AGENTS.md).
 
 ## Language of the documents
 
 * For now, the design documents are written only in Japanese. A Japanese version is a file with `.ja` before the file extension, such as `guarantees.ja.md`. The Japanese versions are the specification.
 * In the last milestone of the [roadmap](roadmap.ja.md), each document will get an English version next to its Japanese version, with a name such as `guarantees.md`. From then on, the English versions are the specification, and the Japanese versions stay as their translations. Translations follow the rules in [AGENTS.md](../AGENTS.md).
+* The definition files under [`defs/`](../defs) and [`proto/osmia/v1/`](../proto/osmia/v1) are written in English.
 
 ## Read first
 

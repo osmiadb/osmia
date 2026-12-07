@@ -82,13 +82,35 @@ func compositeToJSON(from, to types.Type) (Func, error) {
 	}, nil
 }
 
+// jsonNull is the text form of the null of JSON.
+const jsonNull = "null"
+
 // jsonToComposite is the rule of a CAST of JSON to an Array, a Struct, or a
-// Map with STRING keys.
+// Map with STRING keys. The null of JSON gives the empty Array and the empty
+// Map, as NULL does. A Struct does not take it.
 func jsonToComposite(from, to types.Type) (Func, error) {
 	if err := jsonable(to, from, to); err != nil {
 		return nil, err
 	}
-	return func(v types.Value) (types.Value, error) { return FromJSON(v.AsJSON(), to) }, nil
+	empty := to.Kind() != types.Struct
+	return func(v types.Value) (types.Value, error) {
+		if empty && v.AsJSON() == jsonNull {
+			return types.NullOf(to), nil
+		}
+		return FromJSON(v.AsJSON(), to)
+	}, nil
+}
+
+// jsonToScalar is the rule of a CAST of JSON to BOOL, a numeric type, UUID,
+// TIMESTAMP, DATE, or INTERVAL: the value of JSON of the type, as an element
+// of an Array of the type takes it. The null of JSON gives NULL.
+func jsonToScalar(_, to types.Type) (Func, error) {
+	return func(v types.Value) (types.Value, error) {
+		if v.AsJSON() == jsonNull {
+			return types.Null(), nil
+		}
+		return FromJSON(v.AsJSON(), to)
+	}, nil
 }
 
 // ToJSON returns the text form of the value of JSON of v, a value of the

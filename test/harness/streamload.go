@@ -160,9 +160,6 @@ type loadEvent struct {
 	// structured says that the event goes as a structured EmitMutation, and
 	// not as an EMIT.
 	structured bool
-	// tenantClause says that the EMIT, or the EmitMutation, names the
-	// tenant of its batch.
-	tenantClause bool
 	// vis is when the event becomes visible, and its name (schedload.go).
 	vis visibility
 }
@@ -225,7 +222,6 @@ func (p *planner) events(rng *rand.Rand, tn string, n int, burst bool) []loadEve
 		tag := eventTag(m, k)
 		e.payload = append([]byte(tag), slices.Repeat([]byte{byte('a' + k%26)}, size)...)
 		e.structured = rng.IntN(3) == 0
-		e.tenantClause = tn != "" && rng.IntN(3) == 0
 		out[k] = e
 	}
 	return out
@@ -248,9 +244,6 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 	for _, e := range events {
 		if e.structured {
 			em := Emit{Stream: e.stream, Type: e.typ, OrderingKey: e.orderingKey, Headers: e.headers, Payload: e.payload}
-			if e.tenantClause {
-				em.Tenant = tn
-			}
 			e.vis.structured(&em)
 			emits = append(emits, em)
 			continue
@@ -258,10 +251,6 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 		var sql strings.Builder
 		params := []Value{StringValue(e.typ)}
 		sql.WriteString("EMIT INTO " + e.stream + " TYPE ?")
-		if e.tenantClause {
-			sql.WriteString(" TENANT ?")
-			params = append(params, StringValue(tn))
-		}
 		if e.orderingKey != "" {
 			sql.WriteString(" ORDERING KEY ?")
 			params = append(params, StringValue(e.orderingKey))
@@ -287,22 +276,12 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 }
 
 // truncateStream returns the statements of a batch with the tenant ID tn, or
-// with none, that truncate a Stream: of the tenant, or of no tenant, with
-// FOR TENANT or FOR NO TENANT, or without the clause, and sometimes with an
-// EMIT to the Stream before or after the truncate.
+// with none, that truncate a Stream: the events of the tenant, or of no
+// tenant, and sometimes with an EMIT to the Stream before or after the
+// truncate.
 func (p *planner) truncateStream(rng *rand.Rand, tn string) []Step {
 	s := loadStreams[rng.IntN(len(loadStreams))].name
-	sql := "TRUNCATE STREAM " + s
-	var params []Value
-	switch {
-	case rng.IntN(2) == 0:
-	case tn != "":
-		sql += " FOR TENANT ?"
-		params = []Value{StringValue(tn)}
-	default:
-		sql += " FOR NO TENANT"
-	}
-	steps := []Step{{SQL: sql, Params: params}}
+	steps := []Step{{SQL: "TRUNCATE STREAM " + s}}
 	switch rng.IntN(3) {
 	case 0:
 		events := p.events(rng, tn, 1, false)

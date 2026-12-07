@@ -340,11 +340,7 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		list("drop-schema", items...)
 	case *TruncateTable:
-		items := []any{n.Table}
-		if n.Tenant != nil {
-			items = append(items, "(for-tenant "+dump(n.Tenant)+")")
-		}
-		list("truncate-table", items...)
+		list("truncate-table", n.Table)
 	case *PurgeTenant:
 		list("purge-tenant", n.Tenant)
 	case *CreateStream:
@@ -392,19 +388,9 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		list("drop-consumer", items...)
 	case *TruncateStream:
-		items := []any{n.Stream}
-		switch {
-		case n.Tenant != nil:
-			items = append(items, "(for-tenant "+dump(n.Tenant)+")")
-		case n.NoTenant:
-			items = append(items, "for-no-tenant")
-		}
-		list("truncate-stream", items...)
+		list("truncate-stream", n.Stream)
 	case *Emit:
 		items := []any{n.Stream, "(type " + dump(n.Type) + ")"}
-		if n.Tenant != nil {
-			items = append(items, "(tenant "+dump(n.Tenant)+")")
-		}
 		if n.OrderingKey != nil {
 			items = append(items, "(ordering-key "+dump(n.OrderingKey)+")")
 		}

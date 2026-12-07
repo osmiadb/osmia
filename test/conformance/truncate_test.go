@@ -80,17 +80,13 @@ func member(org, id int64) *osmiav1.Row { return values(int64Value(org), int64Va
 // plan returns a row of the table plans.
 func plan(id int64, name string) *osmiav1.Row { return values(int64Value(id), stringValue(name)) }
 
-// TRUNCATE TABLE ... FOR TENANT removes the rows of that tenant alone, also
-// with a parameter, and keeps the rows of a tenant whose ID begins with it.
-// A STRING and an INT64 name the same tenant of an INT64 tenant column: its
-// decimal. A row that the batch writes after it stays. In a transaction with
-// a tenant ID, FOR TENANT names that tenant, and another tenant ID fails
-// with TENANT_MISMATCH. TRUNCATE TABLE without FOR TENANT in such a
-// transaction removes every row of a table without TENANT KEY. FOR TENANT on
-// a table without TENANT KEY fails with INVALID_REQUEST, and a NULL or a
-// value that breaks the rule of tenant IDs with INVALID_VALUE. A batch that
-// fails removes nothing.
-func TestTruncateTableForTenantRemovesTheRowsOfThatTenant(t *testing.T) {
+// TRUNCATE TABLE in a transaction with a tenant ID removes the rows of that
+// tenant alone, and keeps the rows of a tenant whose ID begins with it. A
+// tenant ID names the tenant of an INT64 tenant column by its decimal. A row
+// that the batch writes after it stays. TRUNCATE TABLE in a transaction
+// without a tenant ID removes every row of a table without TENANT KEY. A
+// batch that fails removes nothing.
+func TestTruncateTableInATenantRemovesTheRowsOfThatTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entryPoints:    entryPoints,
@@ -108,33 +104,28 @@ func TestTruncateTableForTenantRemovesTheRowsOfThatTenant(t *testing.T) {
 			cl.batchIn(t, "9", sqlStep("INSERT INTO members (id) VALUES (1)"))
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic')"))
 
-			res := cl.batchIn(t, "a", sqlStep("TRUNCATE TABLE invoices FOR TENANT 'a'"))
+			res := cl.batchIn(t, "a", sqlStep("TRUNCATE TABLE invoices"))
 			if res[0].GetCount() != 0 || res[0].GetRows() != nil {
-				t.Errorf("the result of TRUNCATE TABLE ... FOR TENANT is %v, want the count 0 and no rows", res[0])
+				t.Errorf("the result of TRUNCATE TABLE in the tenant a is %v, want the count 0 and no rows", res[0])
 			}
 			cl.checkQueryIn(t, "", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("ab", 2, 20), invoice("b", 3, 30), invoice("b", 4, 40)}, false)
 
 			res = cl.batchIn(t, "b",
-				sqlStep("TRUNCATE TABLE invoices FOR TENANT ?", stringValue("b")),
+				sqlStep("TRUNCATE TABLE invoices"),
 				sqlStep("INSERT INTO invoices (id, amount) VALUES (3, 31)"),
 				sqlStep("SELECT * FROM invoices"))
-			checkResult(t, "SELECT after TRUNCATE TABLE ... FOR TENANT and INSERT", res[2], invoicesColumns, []*osmiav1.Row{invoice("b", 3, 31)}, false)
+			checkResult(t, "SELECT after TRUNCATE TABLE and INSERT in the tenant b", res[2], invoicesColumns, []*osmiav1.Row{invoice("b", 3, 31)}, false)
 
-			cl.batchIn(t, "7", sqlStep("TRUNCATE TABLE members FOR TENANT 7"))
-			cl.batchIn(t, "8", sqlStep("TRUNCATE TABLE members FOR TENANT '8'"))
+			cl.batchIn(t, "7", sqlStep("TRUNCATE TABLE members"))
+			cl.batchIn(t, "8", sqlStep("TRUNCATE TABLE members"))
 			cl.checkQueryIn(t, "", "SELECT * FROM members", membersColumns, []*osmiav1.Row{member(9, 1)}, false)
 
-			cl.batchIn(t, "ab", sqlStep("TRUNCATE TABLE invoices FOR TENANT 'ab'"))
+			cl.batchIn(t, "ab", sqlStep("TRUNCATE TABLE invoices"))
 			cl.batch(t, sqlStep("TRUNCATE TABLE plans"))
-			mismatch := failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}
-			cl.failsIn(t, "a", mismatch, sqlStep("TRUNCATE TABLE invoices FOR TENANT 'b'"))
-			cl.failsIn(t, "9", mismatch, sqlStep("TRUNCATE TABLE members FOR TENANT 90"))
-
-			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("TRUNCATE TABLE plans FOR TENANT 'a'"))
-			cl.failsIn(t, "a", invalid, sqlStep("TRUNCATE TABLE invoices FOR TENANT ?", nullValue()))
-			cl.failsIn(t, "a", invalid, sqlStep("TRUNCATE TABLE invoices FOR TENANT 'a b'"))
-			cl.failsIn(t, "b", invalid, sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE invoices FOR TENANT ''"))
+			cl.failsIn(t, "b", failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.invoices", "constraint": "_pkey"}},
+				sqlStep("TRUNCATE TABLE invoices"),
+				sqlStep("INSERT INTO invoices (id, amount) VALUES (5, 50)"),
+				sqlStep("INSERT INTO invoices (id, amount) VALUES (5, 51)"))
 
 			check := func(cl *client) {
 				t.Helper()

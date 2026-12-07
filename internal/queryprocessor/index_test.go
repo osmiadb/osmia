@@ -202,8 +202,8 @@ func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 	}
 }
 
-// TRUNCATE TABLE ... FOR TENANT and PURGE TENANT remove the index and
-// row_id_map entries of their tenant, and TRUNCATE TABLE and DROP TABLE remove
+// TRUNCATE TABLE in a transaction with a tenant ID and PURGE TENANT remove
+// the index and row_id_map entries of their tenant, and DROP TABLE removes
 // every index and row_id_map entry of the table.
 func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	e := newEnv(t, true)
@@ -229,14 +229,14 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.ExecuteTx(t.Context(), t1, []Step{step("TRUNCATE TABLE docs FOR TENANT 't1'")}, nil, nil); err != nil {
+	if _, err := l.ExecuteTx(t.Context(), t1, []Step{step("TRUNCATE TABLE docs")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	left := keysIn(t, lastState(t, e), span.Start, span.End)
 	if len(left) == 0 || slices.ContainsFunc(left, func(k string) bool { return tenantOf(k) == "t1" }) {
-		t.Errorf("after TRUNCATE TABLE ... FOR TENANT 't1', the index entries are %x, want the entries of t2 alone", left)
+		t.Errorf("after TRUNCATE TABLE in the tenant t1, the index entries are %x, want the entries of t2 alone", left)
 	}
-	checkDocEntries(t, "after TRUNCATE TABLE ... FOR TENANT", lastState(t, e))
+	checkDocEntries(t, "after TRUNCATE TABLE in the tenant t1", lastState(t, e))
 	if _, err := l.ExecuteTx(t.Context(), t2, []Step{step("PURGE TENANT 't2'")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}

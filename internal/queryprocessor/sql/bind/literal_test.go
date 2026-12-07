@@ -467,6 +467,13 @@ func TestCastConvertsItsExpressionToItsType(t *testing.T) {
 		{"CAST(STRUCT(1 AS a) AS Struct(b INT64))", outcome{reason: mismatch}},
 		{"CAST(CAST(STRUCT(1 AS a) AS Struct(a INT64)) AS Struct(a UINT64))", outcome{reason: mismatch}},
 		{"CAST(1 AS INT64) = 1", outcome{typ: "BOOL", value: "true"}},
+		{"CAST(JSON '1e2' AS INT64)", outcome{typ: "Nullable(INT64)", value: "100"}},
+		{"CAST(JSON 'null' AS INT64)", outcome{typ: "Nullable(INT64)", value: "NULL"}},
+		{"CAST(JSON '\"1\"' AS INT64)", outcome{typ: "Nullable(INT64)", reason: invalid}},
+		{"CAST(JSON '\"x\"' AS STRING)", outcome{typ: "STRING", value: `"x"`}},
+		{"CAST(JSON 'null' AS Array(INT64))", outcome{typ: "Array(INT64)", value: "[]"}},
+		{"CAST(JSON 'null' AS Map(STRING, INT64))", outcome{typ: "Map(STRING, INT64)", value: "{}"}},
+		{"CAST(JSON 'null' AS Struct(a INT64))", outcome{typ: "Struct(a INT64)", reason: invalid}},
 	} {
 		if got := selected(t, c.expr); got != c.want {
 			t.Errorf("SELECT %s = %+v, want %+v", c.expr, got, c.want)

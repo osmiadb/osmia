@@ -332,25 +332,15 @@ func (r *run) returned(ret bind.Returning, n uint64, rows []access.Row, env *bin
 }
 
 // truncateTable runs the plan p of a TRUNCATE TABLE. It removes the rows of
-// the tenant of FOR TENANT, or else the rows of the table that the
-// transaction writes, of its tenant or of every tenant. It removes them as
-// ranges of keys, so it reads no row, and holds none. The rows that the
-// transaction writes after it stay. The statement has no count.
-func (r *run) truncateTable(p *plan.TruncateTable, env *bind.Env) (Result, error) {
+// the tenant of the transaction, or every row of a table without a tenant
+// column. It removes them as ranges of keys, so it reads no row, and holds
+// none. The rows that the transaction writes after it stay. The statement
+// has no count.
+func (r *run) truncateTable(p *plan.TruncateTable) (Result, error) {
 	t := p.Table.Table
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
-	if p.Tenant == nil {
-		if err := access.TruncateTable(r.tx, t); err != nil {
-			return Result{}, err
-		}
-	} else {
-		id, err := r.namedTenant(p.Tenant, "FOR TENANT", env)
-		if err != nil {
-			return Result{}, err
-		}
-		if err := access.TruncateTenant(r.tx, t, id); err != nil {
-			return Result{}, err
-		}
+	if err := access.TruncateTable(r.tx, t); err != nil {
+		return Result{}, err
 	}
 	access.Wrote(r.tx, t)
 	return Result{}, nil

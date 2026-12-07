@@ -34,15 +34,10 @@ type DropStream struct {
 	Cascade  bool
 }
 
-// TruncateStream is TRUNCATE STREAM. It has at most one of Tenant and
-// NoTenant.
+// TruncateStream is TRUNCATE STREAM.
 type TruncateStream struct {
 	At     int
 	Stream *ObjectName
-	// Tenant is the expression of FOR TENANT, or nil.
-	Tenant Expr
-	// NoTenant says FOR NO TENANT.
-	NoTenant bool
 }
 
 // Emit is EMIT INTO.
@@ -50,9 +45,7 @@ type Emit struct {
 	At     int
 	Stream *ObjectName
 	Type   Expr
-	// Tenant and OrderingKey are nil when the statement does not write
-	// them.
-	Tenant      Expr
+	// OrderingKey is nil when the statement has no ORDERING KEY.
 	OrderingKey Expr
 	// Headers is nil when the statement has no HEADERS.
 	Headers []*Header
@@ -202,23 +195,11 @@ func (p *parser) settings() []*Setting {
 	return list
 }
 
-// truncateStream parses TRUNCATE STREAM <stream> [FOR { TENANT <expression>
-// | NO TENANT }].
+// truncateStream parses TRUNCATE STREAM <stream>.
 func (p *parser) truncateStream() *TruncateStream {
 	tr := &TruncateStream{At: p.advance().pos}
 	p.expectKeyword("STREAM")
 	tr.Stream = p.objectName("the name of a stream")
-	if p.acceptKeyword("FOR") {
-		if p.acceptKeyword("NO") {
-			p.expectKeyword("TENANT")
-			tr.NoTenant = true
-			return tr
-		}
-		if !p.acceptKeyword("TENANT") {
-			p.unexpected("TENANT or NO TENANT")
-		}
-		tr.Tenant = p.expr()
-	}
 	return tr
 }
 
@@ -243,9 +224,6 @@ func (p *parser) emit() *Emit {
 	e.Stream = p.objectName("the name of a stream")
 	p.expectKeyword("TYPE")
 	e.Type = p.expr()
-	if p.acceptKeyword("TENANT") {
-		e.Tenant = p.expr()
-	}
 	if p.acceptKeyword("ORDERING") {
 		p.expectKeyword("KEY")
 		e.OrderingKey = p.expr()

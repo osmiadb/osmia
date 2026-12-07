@@ -2004,7 +2004,6 @@ type EmitMutation struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Stream  string                 `protobuf:"bytes,1,opt,name=stream,proto3" json:"stream,omitempty"`
 	Type    string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
-	Tenant  string                 `protobuf:"bytes,3,opt,name=tenant,proto3" json:"tenant,omitempty"` // For example, "tenant_42".
 	Headers map[string]string      `protobuf:"bytes,4,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	Payload []byte                 `protobuf:"bytes,5,opt,name=payload,proto3" json:"payload,omitempty"` // Opaque bytes. The database does not parse them.
 	// Types that are valid to be assigned to Visibility:
@@ -2059,13 +2058,6 @@ func (x *EmitMutation) GetStream() string {
 func (x *EmitMutation) GetType() string {
 	if x != nil {
 		return x.Type
-	}
-	return ""
-}
-
-func (x *EmitMutation) GetTenant() string {
-	if x != nil {
-		return x.Tenant
 	}
 	return ""
 }
@@ -3323,11 +3315,10 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\n" +
 	"visible_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tvisibleAt\x12\x18\n" +
 	"\aignored\x18\x05 \x01(\bR\aignored\x12\x18\n" +
-	"\areceipt\x18\x06 \x01(\tR\areceipt\"\xad\x04\n" +
+	"\areceipt\x18\x06 \x01(\tR\areceipt\"\x95\x04\n" +
 	"\fEmitMutation\x12\x16\n" +
 	"\x06stream\x18\x01 \x01(\tR\x06stream\x12\x12\n" +
-	"\x04type\x18\x02 \x01(\tR\x04type\x12\x16\n" +
-	"\x06tenant\x18\x03 \x01(\tR\x06tenant\x12=\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\x12=\n" +
 	"\aheaders\x18\x04 \x03(\v2#.osmia.v1.EmitMutation.HeadersEntryR\aheaders\x12\x18\n" +
 	"\apayload\x18\x05 \x01(\fR\apayload\x12;\n" +
 	"\n" +

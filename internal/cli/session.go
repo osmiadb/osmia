@@ -16,6 +16,7 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -44,11 +45,22 @@ type pagerFunc func(hasNext, hasPrev bool) (pagerAction, error)
 
 // session runs the statements of one run of osmia sql. Outside a
 // transaction, it sends a query with Query and every other statement with
-// ExecuteTx, each as its own transaction. BEGIN opens a Transaction stream,
-// and the statements up to COMMIT or ROLLBACK go through it. When pageSize
-// is greater than 0, SELECT and EXPLAIN SELECT statements paginate across
-// separate Query RPCs outside a transaction or repeated SqlStep messages on
-// the open Transaction stream inside BEGIN.
+// ExecuteTx, each as its own transaction.
+//
+// BEGIN opens a transaction on the client, and its first statement decides
+// how the statements up to COMMIT go to the server. When the transaction
+// has no tenant ID and its first statement is one that only ExecuteTx
+// sends (DDL, and authentication and privileges), the client holds it and
+// the next ones, and COMMIT sends them all in one ExecuteTx: the server
+// takes such statements in no other transaction. A statement of another
+// class among them ends the transaction with an error at once. Any other
+// first statement opens a Transaction stream, and the statements up to
+// COMMIT or ROLLBACK go through it.
+//
+// When pageSize is greater than 0, SELECT and EXPLAIN SELECT statements
+// paginate across separate Query RPCs outside a transaction or repeated
+// SqlStep messages on the open Transaction stream inside BEGIN. A statement
+// whose shape takes no pagination with any ORDER BY runs without it.
 type session struct {
 	db           osmiav1connect.DatabaseServiceClient
 	opts         remoteOptions
@@ -57,7 +69,16 @@ type session struct {
 	hasPageToken bool
 	pager        pagerFunc
 	out          resultWriter
-	tx           *osmiav1connect.DatabaseServiceTransactionClientStream
+	tx           *transaction
+}
+
+// transaction is the open transaction of a session. At most one of stream
+// and ddl is set: stream once a statement opened a Transaction stream, and
+// ddl once the client holds statements for one ExecuteTx at COMMIT.
+type transaction struct {
+	tenant string
+	stream *osmiav1connect.DatabaseServiceTransactionClientStream
+	ddl    []*osmiav1.SqlStep
 }
 
 // pageResult holds the metadata of one fetched page.
@@ -82,34 +103,36 @@ func (e *statementError) Unwrap() error { return e.err }
 // inTx says whether a transaction is open.
 func (s *session) inTx() bool { return s.tx != nil }
 
-// isPaginatedStatement reports whether sql is a SELECT or EXPLAIN <SELECT>
-// statement, which are the statements to which --page-size applies.
-func isPaginatedStatement(sql string) bool {
+// pagedQuery returns the query of sql when sql is a SELECT or EXPLAIN
+// <SELECT> statement, which are the statements to which --page-size
+// applies, and nil otherwise.
+func pagedQuery(sql string) *syntax.Query {
 	parsed, err := syntax.Parse(sql)
 	if err != nil {
-		return false
+		return nil
 	}
 	stmt := parsed.Statement
 	if ex, ok := stmt.(*syntax.Explain); ok {
 		stmt = ex.Statement
 	}
-	_, ok := stmt.(*syntax.Query)
-	return ok
+	q, _ := stmt.(*syntax.Query)
+	return q
 }
 
 // pageFor returns the page_size and initial page_token to use for sql, and
-// whether pagination is active for this statement.
+// whether pagination is active for this statement. Without --page-token, a
+// query whose shape takes no pagination with any ORDER BY runs without it.
 func (s *session) pageFor(sql string) (uint32, string, bool) {
 	if s.pageSize == 0 {
 		return 0, "", false
 	}
-	if isPaginatedStatement(sql) {
-		tok := ""
-		if s.hasPageToken {
-			tok = s.pageToken
-			s.pageToken = ""
-			s.hasPageToken = false
+	if q := pagedQuery(sql); q != nil {
+		if !s.hasPageToken {
+			return s.pageSize, "", bind.CheckPageShape(q) == nil
 		}
+		tok := s.pageToken
+		s.pageToken = ""
+		s.hasPageToken = false
 		return s.pageSize, tok, true
 	}
 	if s.hasPageToken {
@@ -134,17 +157,11 @@ func (s *session) run(ctx context.Context, sql string) error {
 	case ok && tc.Kind == statements.Begin:
 		return s.begin(ctx, tc)
 	case ok && tc.Kind == statements.Commit:
-		return s.commit()
+		return s.commit(ctx)
 	case ok:
 		return s.rollback()
 	case s.inTx():
-		if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
-			return s.runPaged(pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
-				return s.fetchStepPage(sql, pageSize, tok, writeEmpty)
-			})
-		}
-		_, err := s.fetchStepPage(sql, 0, "", true)
-		return err
+		return s.runInTx(ctx, sql)
 	}
 	if parsed, err := syntax.Parse(sql); err == nil && parsed.Statement.Kind().Class().Sends(statements.RpcQuery) {
 		if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
@@ -157,6 +174,48 @@ func (s *session) run(ctx context.Context, sql string) error {
 	}
 	pageSize, pageToken, _ := s.pageFor(sql)
 	return s.execute(ctx, sql, pageSize, pageToken)
+}
+
+// onlyExecuteTx reports whether sql is a statement that the server takes
+// only in ExecuteTx, and in no Transaction. parsed is false when sql does
+// not parse, so that its class is not known.
+func onlyExecuteTx(sql string) (only, parsed bool) {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return false, false
+	}
+	c := p.Statement.Kind().Class()
+	return c.Sends(statements.RpcExecuteTx) && !c.Sends(statements.RpcTransaction), true
+}
+
+// runInTx runs one statement in the open transaction.
+func (s *session) runInTx(ctx context.Context, sql string) error {
+	t := s.tx
+	if t.stream == nil && t.tenant == "" {
+		only, parsed := onlyExecuteTx(sql)
+		switch {
+		// A statement that does not parse among held statements is held
+		// too: the server reports its error at COMMIT.
+		case only || (t.ddl != nil && !parsed):
+			t.ddl = append(t.ddl, &osmiav1.SqlStep{Sql: sql})
+			return nil
+		case t.ddl != nil:
+			s.tx = nil
+			return &statementError{err: errors.New("a transaction of DDL and authentication statements cannot have a statement of another class; run it in a separate transaction"), aborted: true}
+		}
+	}
+	if t.stream == nil {
+		if err := s.openStream(ctx); err != nil {
+			return err
+		}
+	}
+	if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
+		return s.runPaged(pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
+			return s.fetchStepPage(sql, pageSize, tok, writeEmpty)
+		})
+	}
+	_, err := s.fetchStepPage(sql, 0, "", true)
+	return err
 }
 
 func (s *session) runPaged(initialToken string, fetch func(token string, writeEmpty bool) (pageResult, error)) error {
@@ -223,30 +282,48 @@ func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 		}
 		tenant = tc.Tenant
 	}
-	stream, err := s.db.Transaction(ctx)
-	if err != nil {
-		return &statementError{err: rpcError("BEGIN", err)}
-	}
-	begin := &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{Tenant: tenant, Tag: s.opts.tag}}}
-	if err := stream.Send(begin); err != nil && !errors.Is(err, io.EOF) {
-		return &statementError{err: rpcError("BEGIN", closeStream(stream, err))}
-	}
-	resp, err := stream.Receive()
-	if err != nil {
-		return &statementError{err: rpcError("BEGIN", closeStream(stream, err))}
-	}
-	if resp.GetBegun() == nil {
-		return &statementError{err: rpcError("BEGIN", closeStream(stream, errors.New("the server answered BEGIN with another response than begun")))}
-	}
-	s.tx = &stream
+	s.tx = &transaction{tenant: tenant}
 	return s.out.done("BEGIN")
 }
 
-func (s *session) commit() error {
+// openStream opens the Transaction stream of the open transaction. A
+// failure ends the transaction.
+func (s *session) openStream(ctx context.Context) error {
+	stream, err := s.db.Transaction(ctx)
+	if err != nil {
+		s.tx = nil
+		return &statementError{err: rpcError("BEGIN", err), aborted: true}
+	}
+	begin := &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{Tenant: s.tx.tenant, Tag: s.opts.tag}}}
+	if err := stream.Send(begin); err != nil && !errors.Is(err, io.EOF) {
+		s.tx = nil
+		return &statementError{err: rpcError("BEGIN", closeStream(stream, err)), aborted: true}
+	}
+	resp, err := stream.Receive()
+	if err == nil && resp.GetBegun() == nil {
+		err = errors.New("the server answered BEGIN with another response than begun")
+	}
+	if err != nil {
+		s.tx = nil
+		return &statementError{err: rpcError("BEGIN", closeStream(stream, err)), aborted: true}
+	}
+	s.tx.stream = &stream
+	return nil
+}
+
+func (s *session) commit(ctx context.Context) error {
 	if !s.inTx() {
 		return &statementError{err: errors.New("COMMIT: no transaction is open")}
 	}
-	stream := s.end()
+	t := s.tx
+	s.tx = nil
+	switch {
+	case t.ddl != nil:
+		return s.commitDDL(ctx, t.ddl)
+	case t.stream == nil:
+		return s.out.done("COMMIT")
+	}
+	stream := *t.stream
 	commit := &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}
 	if err := stream.Send(commit); err != nil && !errors.Is(err, io.EOF) {
 		return &statementError{err: rpcError("COMMIT", closeStream(stream, err)), aborted: true}
@@ -264,6 +341,24 @@ func (s *session) commit() error {
 	return s.out.done("COMMIT")
 }
 
+// commitDDL sends the statements that a transaction held in one ExecuteTx,
+// and writes the result of each.
+func (s *session) commitDDL(ctx context.Context, steps []*osmiav1.SqlStep) error {
+	resp, err := s.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Statements: steps, Tag: s.opts.tag})
+	if err != nil {
+		return &statementError{err: rpcError("COMMIT", err), aborted: true}
+	}
+	if len(resp.GetResults()) != len(steps) {
+		return &statementError{err: fmt.Errorf("COMMIT: the server returned %d results for %d statements", len(resp.GetResults()), len(steps))}
+	}
+	for _, r := range resp.GetResults() {
+		if _, err := s.writeStep(r, true); err != nil {
+			return err
+		}
+	}
+	return s.out.done("COMMIT")
+}
+
 func (s *session) rollback() error {
 	if !s.inTx() {
 		return &statementError{err: errors.New("ROLLBACK: no transaction is open")}
@@ -274,21 +369,20 @@ func (s *session) rollback() error {
 	return s.out.done("ROLLBACK")
 }
 
-// abandon rolls back the open transaction.
+// abandon rolls back the open transaction. A transaction without a
+// Transaction stream has sent nothing to the server.
 func (s *session) abandon() error {
-	stream := s.end()
+	t := s.tx
+	s.tx = nil
+	if t.stream == nil {
+		return nil
+	}
+	stream := *t.stream
 	rollback := &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}}}
 	if err := stream.Send(rollback); err != nil && !errors.Is(err, io.EOF) {
 		return closeStream(stream, err)
 	}
 	return closeStream(stream, nil)
-}
-
-// end forgets the open transaction, and returns its stream.
-func (s *session) end() osmiav1connect.DatabaseServiceTransactionClientStream {
-	stream := *s.tx
-	s.tx = nil
-	return stream
 }
 
 // closeStream ends a Transaction stream. It closes the requests, reads the
@@ -313,7 +407,7 @@ func closeStream(stream osmiav1connect.DatabaseServiceTransactionClientStream, e
 }
 
 func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {
-	stream := *s.tx
+	stream := *s.tx.stream
 	req := &osmiav1.TransactionRequest{
 		Action: &osmiav1.TransactionRequest_Execute{
 			Execute: &osmiav1.SqlStep{

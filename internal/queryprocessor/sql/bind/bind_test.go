@@ -109,7 +109,6 @@ func TestBindReadsTheNamesThatDDLChangesFromReads(t *testing.T) {
 		{sql: "INSERT INTO t (id, name) VALUES (1, 'a')", uses: true},
 		{sql: "UPDATE t SET name = 'b'", uses: true},
 		{sql: "DELETE FROM t", uses: true},
-		{sql: "TRUNCATE TABLE t", uses: true},
 		{sql: "CREATE TABLE u (id INT64, PRIMARY KEY (id))"},
 		{sql: "DROP TABLE t"},
 	} {
@@ -165,13 +164,10 @@ func TestDDLOfANameThatIsUsedOrMissingBindsToNothingWithIf(t *testing.T) {
 	}
 }
 
-// FOR TENANT of TRUNCATE TABLE and the tenant ID of PURGE TENANT take a
-// STRING or an INT64 that reads no column, or a NULL, which fails when the
-// statement runs. FOR TENANT on a table without TENANT KEY fails with
-// INVALID_REQUEST, and on a missing table with OBJECT_NOT_FOUND.
-func TestTheTenantIDOfTruncateAndPurgeIsAStringOrAnInt64(t *testing.T) {
-	tenanted := items(t)
-	tenanted.TenantColumn = 2
+// The tenant ID of PURGE TENANT takes a STRING or an INT64 that reads no
+// column, or a NULL, which fails when the statement runs. PURGE TENANT in a
+// transaction without a tenant ID fails with INVALID_REQUEST.
+func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
 	tn, err := tenant.Parse("tenant_42", "test")
 	if err != nil {
 		t.Fatal(err)
@@ -184,16 +180,6 @@ func TestTheTenantIDOfTruncateAndPurgeIsAStringOrAnInt64(t *testing.T) {
 		params []types.Type
 		want   reasons.Error
 	}{
-		{sql: "TRUNCATE TABLE t FOR TENANT 'tenant_42'", table: tenanted, tn: tn},
-		{sql: "TRUNCATE TABLE t FOR TENANT 42", table: tenanted, tn: tn},
-		{sql: "TRUNCATE TABLE t FOR TENANT ?", table: tenanted, tn: tn, params: []types.Type{{}}},
-		{sql: "TRUNCATE TABLE t FOR TENANT TRUE", table: tenanted, tn: tn, want: reasons.TypeMismatch},
-		{sql: "TRUNCATE TABLE t FOR TENANT ?", table: tenanted, tn: tn, params: []types.Type{types.Of(types.Bool)}, want: reasons.TypeMismatch},
-		{sql: "TRUNCATE TABLE t FOR TENANT name", table: tenanted, tn: tn, want: reasons.ObjectNotFound},
-		{sql: "TRUNCATE TABLE t FOR TENANT 'tenant_42'", table: items(t), want: reasons.InvalidRequest},
-		{sql: "TRUNCATE TABLE t FOR TENANT 'tenant_42'", table: tenanted, want: reasons.InvalidRequest},
-		{sql: "TRUNCATE TABLE u FOR TENANT 'tenant_42'", table: tenanted, tn: tn, want: reasons.ObjectNotFound},
-		{sql: "TRUNCATE TABLE u", table: items(t), want: reasons.ObjectNotFound},
 		{sql: "PURGE TENANT 'tenant_42'", table: items(t), tn: tn},
 		{sql: "PURGE TENANT 7", table: items(t), tn: tn},
 		{sql: "PURGE TENANT ?", table: items(t), tn: tn, params: []types.Type{types.Of(types.String)}},
@@ -213,15 +199,8 @@ func TestTheTenantIDOfTruncateAndPurgeIsAStringOrAnInt64(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		switch s := s.(type) {
-		case *TruncateTable:
-			if s.Tenant == nil {
-				t.Errorf("bind %q has no tenant ID", c.sql)
-			}
-		case *PurgeTenant:
-			if s.Tenant == nil {
-				t.Errorf("bind %q has no tenant ID", c.sql)
-			}
+		if s.(*PurgeTenant).Tenant == nil {
+			t.Errorf("bind %q has no tenant ID", c.sql)
 		}
 	}
 }
@@ -289,7 +268,6 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 		"UPDATE tn SET id = 2 WHERE id = 1",
 		"DELETE FROM tn WHERE id = 1",
 		"TRUNCATE TABLE tn",
-		"TRUNCATE TABLE tn FOR TENANT 'a'",
 		"PURGE TENANT 'a'",
 		"EXPLAIN SELECT * FROM tn",
 		"EXPLAIN SELECT * FROM system.table_tenants",

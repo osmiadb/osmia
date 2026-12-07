@@ -18,7 +18,7 @@ import (
 // The checks run the statements of the load on the state that the
 // committed entries build, as the server runs them, to know the writes of a
 // batch and the rows of a read. They run only the forms that the load sends:
-// CREATE TABLE, DROP TABLE, TRUNCATE TABLE with and without FOR TENANT,
+// CREATE TABLE, DROP TABLE, TRUNCATE TABLE,
 // PURGE TENANT, INSERT ... VALUES and INSERT ... SELECT, UPDATE and DELETE
 // with WHERE, each with RETURNING or without it, and the queries of
 // querymodel.go. The expressions are those of exprmodel.go, and the
@@ -493,7 +493,7 @@ func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, r
 }
 
 // truncateSpans returns the ranges of the keys that TRUNCATE TABLE of t
-// deletes for the tenant tn, which FOR TENANT or the batch names, or for no
+// deletes for the tenant tn of the batch, or for no
 // tenant when tn is "": the rows of the tenant of a table with a tenant
 // column, with their entries, and otherwise every row, index entry, and
 // unique entry of t. It leaves out the counters of the AUTO_INCREMENT
@@ -603,8 +603,8 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	return spans, nil
 }
 
-// statementTenant returns the tenant ID of the expression e of FOR TENANT or
-// PURGE TENANT, with the parameters params, in a batch with the tenant ID
+// statementTenant returns the tenant ID of the expression e of PURGE TENANT,
+// with the parameters params, in a batch with the tenant ID
 // batch, or with none when batch is "". It fails when the value is no tenant
 // ID, or another tenant ID than that of the batch.
 func statementTenant(e syntax.Expr, params []Value, batch string) (string, error) {
@@ -720,14 +720,6 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			return nil, err
 		}
 		tn := b.tenant
-		if s.Tenant != nil {
-			if !t.HasTenant() {
-				return nil, fmt.Errorf("FOR TENANT of the table %s, which has no tenant column", s.Table.Name.Name)
-			}
-			if tn, err = statementTenant(s.Tenant, params, b.tenant); err != nil {
-				return nil, err
-			}
-		}
 		if t.AppendOnly {
 			d := logentry.ColumnarDelete{TableID: uint64(t.ID)}
 			if tn != "" && t.HasTenant() {

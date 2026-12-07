@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"strconv"
+	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
@@ -299,12 +301,37 @@ func (opForms) MultiplyIntervalInt64(operators.Form) opKernel {
 	}
 }
 
+func (opForms) MultiplyInt64Interval(operators.Form) opKernel {
+	return func(v, w types.Value, _ types.Type) (types.Value, fault) {
+		return intervalResult(w.AsInterval().Mul(v.AsInt64()))
+	}
+}
+
 func (opForms) DivideIntervalInt64(operators.Form) opKernel {
 	return func(v, w types.Value, _ types.Type) (types.Value, fault) {
 		if w.AsInt64() == 0 {
 			return types.Value{}, byZero
 		}
 		return types.IntervalValue(v.AsInterval().Div(w.AsInt64())), noFault
+	}
+}
+
+// DivideIntervalInterval is the number of times that the second INTERVAL
+// fits in the first, cut toward 0. Both lie in a range far inside INT64, so
+// the quotient does too.
+func (opForms) DivideIntervalInterval(operators.Form) opKernel {
+	return func(v, w types.Value, _ types.Type) (types.Value, fault) {
+		d := w.AsInterval().Micros()
+		if d == 0 {
+			return types.Value{}, byZero
+		}
+		return types.Int64Value(v.AsInterval().Micros() / d), noFault
+	}
+}
+
+func (opForms) NegateInterval(operators.Form) opKernel {
+	return func(v, _ types.Value, _ types.Type) (types.Value, fault) {
+		return types.IntervalValue(v.AsInterval().Neg()), noFault
 	}
 }
 
@@ -408,7 +435,8 @@ func modUint64(x, y uint64) (uint64, fault) {
 // where the other operand has the type known, before the literal when
 // knownFirst is true. A numeric type expects itself: a DECIMAL expects a
 // number with its own digits, as the result type of DECIMAL comes from the
-// scales of both operands. An INTERVAL before * and / expects an INT64.
+// scales of both operands. An INTERVAL next to * and before / expects an
+// INT64.
 // Other types expect nothing, so that a literal keeps the type of its form.
 func arithExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
 	t := known.NonNull()
@@ -420,7 +448,7 @@ func arithExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
 	case types.Decimal:
 		return expect{t: t, compare: true}
 	case types.Interval:
-		if knownFirst && (op == syntax.OpMul || op == syntax.OpDiv) {
+		if op == syntax.OpMul || knownFirst && op == syntax.OpDiv {
 			return expect{t: types.Of(types.Int64)}
 		}
 	}
@@ -641,17 +669,28 @@ func (scalars) AbsFloat64(functions.Signature) scalarKernel {
 	})
 }
 
-// round and round_half_even round their DECIMAL argument to the scale of the
-// type of their result, which their integer literal gives.
+// round and round_half_even round their argument to the scale that their
+// integer literal gives: a DECIMAL to the scale of the type of its result,
+// and a FLOAT64 as roundFloat does.
 
-func (scalars) Round(functions.Signature) scalarKernel { return rounding(decimal.Decimal.Round) }
+func (scalars) RoundDecimalIntegerLiteral(functions.Signature) scalarKernel {
+	return rounding(decimal.Decimal.Round)
+}
 
-func (scalars) RoundHalfEven(functions.Signature) scalarKernel {
+func (scalars) RoundHalfEvenDecimalIntegerLiteral(functions.Signature) scalarKernel {
 	return rounding(decimal.Decimal.RoundHalfEven)
 }
 
-// rounding returns the kernel of a function that rounds with round to the
-// scale of the type of its result.
+func (scalars) RoundFloat64IntegerLiteral(functions.Signature) scalarKernel {
+	return floatRounding(false)
+}
+
+func (scalars) RoundHalfEvenFloat64IntegerLiteral(functions.Signature) scalarKernel {
+	return floatRounding(true)
+}
+
+// rounding returns the kernel of a function that rounds a DECIMAL with
+// round to the scale of the type of its result.
 func rounding(round func(d decimal.Decimal, s int) decimal.Decimal) scalarKernel {
 	return numericKernel(func(v types.Value, t types.Type) (types.Value, fault) {
 		r := round(v.AsDecimal(), t.Scale())
@@ -660,4 +699,84 @@ func rounding(round func(d decimal.Decimal, s int) decimal.Decimal) scalarKernel
 		}
 		return types.DecimalValue(r), noFault
 	})
+}
+
+// floatRounding returns the kernel of a function that rounds a FLOAT64 to
+// the scale of its integer literal, half to even when halfEven is true, and
+// otherwise half away from 0.
+func floatRounding(halfEven bool) scalarKernel {
+	return func(c *call) (*Expr, error) {
+		s, err := roundScale(c)
+		if err != nil {
+			return nil, err
+		}
+		return numericKernel(func(v types.Value, _ types.Type) (types.Value, fault) {
+			return types.Float64Value(roundFloat(v.AsFloat64(), s, halfEven)), noFault
+		})(c)
+	}
+}
+
+// roundScale returns the scale of the call c of round or round_half_even:
+// the value of its integer literal, a constant. A scale out of the range 0
+// to 38 fails with VALUE_OUT_OF_RANGE.
+func roundScale(c *call) (int, error) {
+	v, _ := c.args[1].eval(nil, nil)
+	if s := v.AsInt64(); s < 0 || s > decimal.MaxDigits {
+		//msgcheck:allow the name is the name of a function of the DB, and the offset and the limit are numbers
+		return 0, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the scale of the function %s at the offset %d is out of the range 0 to %d", c.name, c.written[1].Pos(), decimal.MaxDigits))
+	}
+	return int(v.AsInt64()), nil
+}
+
+// roundFloat returns x rounded to s digits after the point. It rounds the
+// shortest decimal number that gives x back, the text form of FLOAT64, so
+// that 2.675 rounds to 2.68 although the binary value of 2.675 is a little
+// less. The result is the nearest FLOAT64 to the rounded number. A finite x
+// gives a finite result: s is not negative, so a number large enough to
+// carry into a new digit has no digits after the point to round.
+func roundFloat(x float64, s int, halfEven bool) float64 {
+	if x == 0 {
+		return 0
+	}
+	// The digits d1 d2 ... dn of 0.d1d2...dn × 10^point, without a sign.
+	text := strconv.FormatFloat(math.Abs(x), 'e', -1, 64)
+	mantissa, exp, _ := strings.Cut(text, "e")
+	digits := []byte(strings.Replace(mantissa, ".", "", 1))
+	e, _ := strconv.Atoi(exp)
+	point := e + 1
+	keep := point + s
+	if keep >= len(digits) {
+		return x
+	}
+	up := false
+	switch {
+	case keep < 0:
+	case digits[keep] > '5':
+		up = true
+	case digits[keep] == '5':
+		rest := strings.TrimRight(string(digits[keep+1:]), "0") != ""
+		odd := keep > 0 && (digits[keep-1]-'0')%2 == 1
+		up = !halfEven || rest || odd
+	}
+	digits = digits[:max(keep, 0)]
+	if up {
+		i := len(digits) - 1
+		for ; i >= 0 && digits[i] == '9'; i-- {
+			digits[i] = '0'
+		}
+		if i >= 0 {
+			digits[i]++
+		} else {
+			digits = append([]byte{'1'}, digits...)
+			point++
+		}
+	}
+	if len(digits) == 0 {
+		return 0
+	}
+	r, err := strconv.ParseFloat("0."+string(digits)+"e"+strconv.Itoa(point), 64)
+	if err != nil {
+		panic("bind: the rounded digits of a FLOAT64 are no number: " + err.Error())
+	}
+	return math.Copysign(r, x)
 }

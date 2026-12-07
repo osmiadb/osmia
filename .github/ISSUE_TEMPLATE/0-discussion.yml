@@ -1,0 +1,11 @@
+name: Discussion
+description: A question or feedback on OsmiaDB or its design.
+labels: ["discussion"]
+body:
+  - type: textarea
+    id: discussion
+    attributes:
+      label: Question or feedback
+      description: Share your question, use case, or feedback. Link to the parts of the README or the design documents that you write about, if any.
+    validations:
+      required: true

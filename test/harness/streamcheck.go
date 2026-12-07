@@ -379,17 +379,7 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 			out = append(out, w)
 		case *syntax.TruncateStream:
 			t := truncation{step: j, stream: s.Stream.Name.Name}
-			switch {
-			case s.NoTenant:
-			case s.Tenant != nil:
-				tn, err := statementTenant(s.Tenant, params, op.Request.Tenant)
-				if err != nil {
-					// The batch cannot commit: the check of the entry reports
-					// it.
-					continue
-				}
-				t.hasTenant, t.tenant = true, tn
-			case op.Request.Tenant != "":
+			if op.Request.Tenant != "" {
 				t.hasTenant, t.tenant = true, op.Request.Tenant
 			}
 			cuts = append(cuts, t)

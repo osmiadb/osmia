@@ -298,3 +298,15 @@ func TestSQLRefusesATransactionStatementThatDoesNotFit(t *testing.T) {
 		})
 	}
 }
+
+// --format json gives a column without a name, and a column with the name of
+// a column before it, a key that no other column of the row has.
+func TestSQLGivesEachJSONColumnItsOwnKey(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	r := sqlCLI(t, s, "", "--format", "json", "-c", "SELECT 1 AS id, 2 AS id, 3 + 0")
+	r.wantExit(t, 0)
+	if got, want := strings.TrimSpace(r.stdout), `{"id":1,"id_2":2,"_3":3}`; got != want {
+		t.Errorf("the record is %s, want %s", got, want)
+	}
+}

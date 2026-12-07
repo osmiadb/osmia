@@ -204,7 +204,12 @@ func (b *binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call
 			c.args[i], err = t.read(b, arg, sc, t.expects(c.first()))
 		}
 		if err == nil {
-			sigs, err = c.check(sigs, i)
+			var kept []functions.Signature
+			kept, err = c.check(sigs, i)
+			if l, _ := numberOf(arg); err != nil && l != nil {
+				kept, err = b.retype(c, sigs, i, sc, err)
+			}
+			sigs = kept
 		}
 		if err != nil {
 			return nil, err
@@ -230,6 +235,23 @@ func (b *binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call
 	var err error
 	c.typ, err = resultType(r, ts, c)
 	return c, err
+}
+
+// retype reads again the argument i of c, a numeric literal, when no
+// signature of sigs takes the type of its form: with the type of the first
+// signature that takes it, as round(2, 0) reads 2 as a DECIMAL. It returns
+// the signatures that take the argument, or err when none does.
+func (b *binder) retype(c *call, sigs []functions.Signature, i int, sc *scope, err error) ([]functions.Signature, error) {
+	for _, s := range sigs {
+		t := argTypeOf(s.Args()[c.arity.param(i)])
+		x, rerr := t.read(b, c.written[i], sc, t.expects(c.first()))
+		if rerr != nil || x == nil || t.check == nil || !t.check(x, c.first()) {
+			continue
+		}
+		c.args[i] = x
+		return c.check(sigs, i)
+	}
+	return nil, err
 }
 
 // param returns the type of the parameter of the argument i when sigs is
@@ -508,6 +530,20 @@ func argTypeOf(a sqltypes.Arg) argType {
 			},
 			text: "an element of its argument 1",
 		}
+	case sqltypes.ArgRuleKey:
+		// A number keeps its digits, as in m[k].
+		return argType{
+			want: func(first types.Type) expect {
+				if first.Kind() != types.Map {
+					return expect{}
+				}
+				return expect{t: first.Key(), compare: true}
+			},
+			check: func(x *Expr, first types.Type) bool {
+				return first.Kind() != types.Map || alike(first.Key(), x.typ)
+			},
+			text: "a key of its argument 1",
+		}
 	case sqltypes.ArgRuleSameArray:
 		return argType{
 			want: func(first types.Type) expect { return expect{t: first, compare: true} },
@@ -564,13 +600,16 @@ func resultType(r sqltypes.Result, ts []types.Type, c *call) (types.Type, error)
 		// A TIMESTAMP keeps its time zone.
 		typ = ts[0]
 	case sqltypes.ResultRuleRound:
-		// The scale is the integer literal of the argument 2, a constant.
-		v, _ := c.args[1].eval(nil, nil)
-		if s := v.AsInt64(); s < 0 || s > decimal.MaxDigits {
-			//msgcheck:allow the name is the name of a function of the DB, and the offset and the limit are numbers
-			return types.Type{}, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the scale of the function %s at the offset %d is out of the range 0 to %d", c.name, c.written[1].Pos(), decimal.MaxDigits))
+		s, err := roundScale(c)
+		if err != nil {
+			return types.Type{}, err
 		}
-		typ = decimalType(int(v.AsInt64()))
+		typ = decimalType(s)
+	case sqltypes.ResultRuleKeys:
+		// NULL alone gives NULL alone, as for the rule of the argument.
+		if ts[0].Kind() == types.Map {
+			typ, _ = types.ArrayOf(ts[0].Key())
+		}
 	case sqltypes.ResultRuleSum:
 		typ = decimalType(ts[0].Scale())
 	case sqltypes.ResultRuleAvg:

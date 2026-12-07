@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -41,9 +42,11 @@ func (d *recordingDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream
 }
 
 func (d *recordingDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
-	for _, st := range req.GetStatements() {
-		d.record("ExecuteTx:" + st.GetSql())
+	sqls := make([]string, len(req.GetStatements()))
+	for i, st := range req.GetStatements() {
+		sqls[i] = st.GetSql()
 	}
+	d.record("ExecuteTx:" + strings.Join(sqls, " | "))
 	return &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetStatements()))}, nil
 }
 
@@ -131,20 +134,104 @@ func TestSessionRoutesDDLAndAuthThroughExecuteTxAndAbortsInTransaction(t *testin
 		t.Fatalf("standalone calls = %v, want %v", rec.calls, want)
 	}
 
-	for _, bad := range []string{
-		"CREATE TABLE u (id INT64, PRIMARY KEY (id))",
-		"GRANT SELECT ON t TO reader",
-	} {
-		if err := s.run(ctx, "BEGIN"); err != nil {
-			t.Fatalf("BEGIN: %v", err)
+	// After a data statement, and in a transaction with a tenant ID, a DDL or
+	// auth statement goes through the Transaction stream, where the server
+	// rejects it.
+	for _, begin := range []string{"BEGIN", "BEGIN FOR TENANT 'tenant_1'"} {
+		for _, script := range [][]string{
+			{begin, "INSERT INTO t (id) VALUES (1)", "CREATE TABLE u (id INT64, PRIMARY KEY (id))"},
+			{begin, "SELECT * FROM t", "GRANT SELECT ON t TO reader"},
+			{"BEGIN FOR TENANT 'tenant_1'", "CREATE TABLE u (id INT64, PRIMARY KEY (id))"},
+		} {
+			rec.calls = nil
+			last := len(script) - 1
+			for _, sql := range script[:last] {
+				if err := s.run(ctx, sql); err != nil {
+					t.Fatalf("run %q: %v", sql, err)
+				}
+			}
+			err := s.run(ctx, script[last])
+			se, ok := errors.AsType[*statementError](err)
+			if !ok || !se.aborted {
+				t.Fatalf("script %q: the last statement = %v, want an aborted statementError", script, err)
+			}
+			if s.inTx() {
+				t.Fatalf("script %q: session still inTx after the server rejected its last statement", script)
+			}
+			if got := rec.calls[len(rec.calls)-1]; got != "Transaction:"+script[last] {
+				t.Fatalf("script %q: the last call = %q, want the statement on the Transaction stream", script, got)
+			}
 		}
-		err := s.run(ctx, bad)
+	}
+}
+
+// In a transaction without a tenant ID whose first statement is DDL or auth,
+// osmia sql holds the statements and sends them in one ExecuteTx at COMMIT.
+// A statement that does not parse among them is held too, for the server to
+// report. ROLLBACK sends nothing, and a statement of another class among them ends
+// the transaction at once, before COMMIT, and sends nothing.
+func TestSessionSendsADDLTransactionInOneExecuteTx(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	t.Cleanup(func() {
+		if s.inTx() {
+			if err := s.abandon(); err != nil {
+				t.Errorf("roll back the open transaction: %v", err)
+			}
+		}
+	})
+	ctx := t.Context()
+	run := func(sqls ...string) {
+		t.Helper()
+		for _, sql := range sqls {
+			if err := s.run(ctx, sql); err != nil {
+				t.Fatalf("run %q: %v", sql, err)
+			}
+		}
+	}
+
+	run("BEGIN", "CREATE TABLE a (id INT64, PRIMARY KEY (id))", "GRANT SELECT ON a TO reader", "CREATE TABLE b (id INT64, PRIMARY KEY (id))")
+	if len(rec.calls) != 0 {
+		t.Fatalf("before COMMIT, osmia sql sent %v", rec.calls)
+	}
+	run("COMMIT")
+	want := []string{"ExecuteTx:CREATE TABLE a (id INT64, PRIMARY KEY (id)) | GRANT SELECT ON a TO reader | CREATE TABLE b (id INT64, PRIMARY KEY (id))"}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("calls = %v, want %v", rec.calls, want)
+	}
+	if s.inTx() {
+		t.Fatal("session still inTx after COMMIT")
+	}
+
+	rec.calls = nil
+	run("BEGIN", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "CREATE TABLE d (id INT64 PRIMARY", "COMMIT")
+	want = []string{"ExecuteTx:CREATE TABLE c (id INT64, PRIMARY KEY (id)) | CREATE TABLE d (id INT64 PRIMARY"}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("with a statement that does not parse, calls = %v, want %v", rec.calls, want)
+	}
+
+	rec.calls = nil
+	run("BEGIN", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "ROLLBACK", "BEGIN", "COMMIT")
+	if len(rec.calls) != 0 {
+		t.Fatalf("ROLLBACK and an empty COMMIT sent %v", rec.calls)
+	}
+
+	for _, other := range []string{
+		"INSERT INTO a (id) VALUES (1)",
+		"SELECT * FROM a",
+		"PAUSE CONSUMER c",
+	} {
+		rec.calls = nil
+		run("BEGIN", "CREATE TABLE d (id INT64, PRIMARY KEY (id))")
+		err := s.run(ctx, other)
 		se, ok := errors.AsType[*statementError](err)
 		if !ok || !se.aborted {
-			t.Fatalf("run %q inside BEGIN = %v (aborted=%v), want aborted statementError", bad, err, ok && se.aborted)
+			t.Fatalf("run %q after DDL in BEGIN = %v, want an aborted statementError", other, err)
 		}
 		if s.inTx() {
-			t.Fatalf("session still inTx after server rejected %q", bad)
+			t.Fatalf("session still inTx after %q", other)
+		}
+		if len(rec.calls) != 0 {
+			t.Fatalf("the mixed transaction sent %v", rec.calls)
 		}
 	}
 }

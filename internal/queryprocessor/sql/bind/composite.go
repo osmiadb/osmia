@@ -16,7 +16,7 @@ import (
 
 // The parts of the values of an Array, a Struct, and a Map: the subscript
 // [i] of an Array and [k] of a Map, the fields of a Struct, and the
-// functions of the arrays.
+// functions of the arrays and of the Maps.
 //
 // An Array and a Map have no NULL. Where a part has no value, such as a
 // missing key, the part is NULL, or the empty value when it is an Array or
@@ -98,20 +98,29 @@ func (b *binder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.
 	typ := orNone(t.Value())
 	return foldStep{y: k, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
 		if !w.IsNull() {
-			// The entries are in the order of their keys.
-			n := v.Entries()
-			i := sort.Search(n, func(i int) bool {
-				key, _ := v.Entry(i)
-				return types.Compare(key, w) >= 0
-			})
-			if i < n {
-				if key, value := v.Entry(i); types.Compare(key, w) == 0 {
-					return value, nil
-				}
+			if i, ok := findKey(v, w); ok {
+				_, value := v.Entry(i)
+				return value, nil
 			}
 		}
 		return types.NullOf(typ), nil
 	}}, typ, nil
+}
+
+// findKey returns the index of the entry of the Map m whose key is k, and
+// whether m has the key. It searches the entries, which are in the order of
+// their keys.
+func findKey(m, k types.Value) (int, bool) {
+	n := m.Entries()
+	i := sort.Search(n, func(i int) bool {
+		key, _ := m.Entry(i)
+		return types.Compare(key, k) >= 0
+	})
+	if i < n {
+		key, _ := m.Entry(i)
+		return i, types.Compare(key, k) == 0
+	}
+	return i, false
 }
 
 // fieldRule is the rule of the postfix operator .name: the field of a
@@ -158,12 +167,51 @@ func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, typ
 	return nil, types.Type{}, mismatch(name.At, fmt.Sprintf("the type %s has no field %s", t, name.Name))
 }
 
-// Length is the kernel of length(arr): the number of the elements of the
-// Array arr.
-func (scalars) Length(functions.Signature) scalarKernel {
+// LengthArray is the kernel of length(arr): the number of the elements of
+// the Array arr.
+func (scalars) LengthArray(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
 			return types.Int64Value(int64(len(vs[0].Elems()))), nil
+		})
+	}
+}
+
+// LengthMap is the kernel of length(m): the number of the keys of the Map
+// m.
+func (scalars) LengthMap(functions.Signature) scalarKernel {
+	return func(c *call) (*Expr, error) {
+		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			return types.Int64Value(int64(vs[0].Entries())), nil
+		})
+	}
+}
+
+// MapContainsKey is the kernel of map_contains_key(m, k): whether the Map m
+// has the key k.
+func (scalars) MapContainsKey(functions.Signature) scalarKernel {
+	return func(c *call) (*Expr, error) {
+		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			_, ok := findKey(vs[0], vs[1])
+			return types.BoolValue(ok), nil
+		})
+	}
+}
+
+// MapKeys is the kernel of map_keys(m): the keys of the Map m, in their
+// order.
+func (scalars) MapKeys(functions.Signature) scalarKernel {
+	return func(c *call) (*Expr, error) {
+		return c.expr(func(vs argValues, env *Env) (types.Value, error) {
+			m := vs[0]
+			if err := env.Step(m.Entries()); err != nil {
+				return types.Value{}, err
+			}
+			keys := make([]types.Value, m.Entries())
+			for i := range keys {
+				keys[i], _ = m.Entry(i)
+			}
+			return types.ArrayValue(keys), nil
 		})
 	}
 }

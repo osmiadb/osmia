@@ -66,6 +66,9 @@ const (
 	// A FLOAT64 that the statement writes as a literal, so that its value is
 	// known before the statement runs.
 	ArgRule_ARG_RULE_FLOAT64_LITERAL ArgRule = 12
+	// `K`
+	// The type of the keys of the Map of the first argument.
+	ArgRule_ARG_RULE_KEY ArgRule = 13
 )
 
 // Enum value maps for ArgRule.
@@ -84,6 +87,7 @@ var (
 		10: "ARG_RULE_STREAM",
 		11: "ARG_RULE_STRING_LITERAL",
 		12: "ARG_RULE_FLOAT64_LITERAL",
+		13: "ARG_RULE_KEY",
 	}
 	ArgRule_value = map[string]int32{
 		"ARG_RULE_UNSPECIFIED":     0,
@@ -99,6 +103,7 @@ var (
 		"ARG_RULE_STREAM":          10,
 		"ARG_RULE_STRING_LITERAL":  11,
 		"ARG_RULE_FLOAT64_LITERAL": 12,
+		"ARG_RULE_KEY":             13,
 	}
 )
 
@@ -168,21 +173,25 @@ const (
 	// `TIMESTAMP`
 	// TIMESTAMP in the time zone of the type of the first operand.
 	ResultRule_RESULT_RULE_TIMESTAMP_OF_FIRST ResultRule = 9
+	// `Array(K)`
+	// An Array of the type of the keys of the Map of the first argument.
+	ResultRule_RESULT_RULE_KEYS ResultRule = 10
 )
 
 // Enum value maps for ResultRule.
 var (
 	ResultRule_name = map[int32]string{
-		0: "RESULT_RULE_UNSPECIFIED",
-		1: "RESULT_RULE_ARGUMENT",
-		2: "RESULT_RULE_ROUND",
-		3: "RESULT_RULE_SUM",
-		4: "RESULT_RULE_AVG",
-		5: "RESULT_RULE_COLUMN",
-		6: "RESULT_RULE_DECIMAL_ADD",
-		7: "RESULT_RULE_DECIMAL_MULTIPLY",
-		8: "RESULT_RULE_DECIMAL_DIVIDE",
-		9: "RESULT_RULE_TIMESTAMP_OF_FIRST",
+		0:  "RESULT_RULE_UNSPECIFIED",
+		1:  "RESULT_RULE_ARGUMENT",
+		2:  "RESULT_RULE_ROUND",
+		3:  "RESULT_RULE_SUM",
+		4:  "RESULT_RULE_AVG",
+		5:  "RESULT_RULE_COLUMN",
+		6:  "RESULT_RULE_DECIMAL_ADD",
+		7:  "RESULT_RULE_DECIMAL_MULTIPLY",
+		8:  "RESULT_RULE_DECIMAL_DIVIDE",
+		9:  "RESULT_RULE_TIMESTAMP_OF_FIRST",
+		10: "RESULT_RULE_KEYS",
 	}
 	ResultRule_value = map[string]int32{
 		"RESULT_RULE_UNSPECIFIED":        0,
@@ -195,6 +204,7 @@ var (
 		"RESULT_RULE_DECIMAL_MULTIPLY":   7,
 		"RESULT_RULE_DECIMAL_DIVIDE":     8,
 		"RESULT_RULE_TIMESTAMP_OF_FIRST": 9,
+		"RESULT_RULE_KEYS":               10,
 	}
 )
 
@@ -680,7 +690,7 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x04type\x18\x01 \x01(\tH\x00R\x04type\x12/\n" +
 	"\x04rule\x18\x02 \x01(\x0e2\x19.osmia.defs.v1.ResultRuleH\x00R\x04rule\x12\x1a\n" +
 	"\bnullable\x18\x03 \x01(\bR\bnullableB\x04\n" +
-	"\x02of*\xc2\x02\n" +
+	"\x02of*\xd4\x02\n" +
 	"\aArgRule\x12\x18\n" +
 	"\x14ARG_RULE_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fARG_RULE_ANY\x10\x01\x12\x15\n" +
@@ -695,7 +705,8 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x0fARG_RULE_STREAM\x10\n" +
 	"\x12\x1b\n" +
 	"\x17ARG_RULE_STRING_LITERAL\x10\v\x12\x1c\n" +
-	"\x18ARG_RULE_FLOAT64_LITERAL\x10\f*\x9f\x02\n" +
+	"\x18ARG_RULE_FLOAT64_LITERAL\x10\f\x12\x10\n" +
+	"\fARG_RULE_KEY\x10\r*\xb5\x02\n" +
 	"\n" +
 	"ResultRule\x12\x1b\n" +
 	"\x17RESULT_RULE_UNSPECIFIED\x10\x00\x12\x18\n" +
@@ -707,7 +718,9 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x17RESULT_RULE_DECIMAL_ADD\x10\x06\x12 \n" +
 	"\x1cRESULT_RULE_DECIMAL_MULTIPLY\x10\a\x12\x1e\n" +
 	"\x1aRESULT_RULE_DECIMAL_DIVIDE\x10\b\x12\"\n" +
-	"\x1eRESULT_RULE_TIMESTAMP_OF_FIRST\x10\tB\xb4\x01\n" +
+	"\x1eRESULT_RULE_TIMESTAMP_OF_FIRST\x10\t\x12\x14\n" +
+	"\x10RESULT_RULE_KEYS\x10\n" +
+	"B\xb4\x01\n" +
 	"\x11com.osmia.defs.v1B\rSqltypesProtoP\x01Z:github.com/osmiadb/osmia/internal/gen/osmia/defs/v1;defsv1\xa2\x02\x03ODX\xaa\x02\rOsmia.Defs.V1\xca\x02\rOsmia\\Defs\\V1\xe2\x02\x19Osmia\\Defs\\V1\\GPBMetadata\xea\x02\x0fOsmia::Defs::V1b\x06proto3"
 
 var (

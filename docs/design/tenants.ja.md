@@ -89,11 +89,10 @@ CREATE TABLE invoices (
 
 * **`INSERT`:** `TENANT KEY` の列を省略すると、トランザクションのテナント ID が自動で設定される。
 * **`EMIT`:** イベントに、必ずトランザクションのテナント ID が付く。
-* **`FOR TENANT` 句を持つ文：** 句を省略すると、トランザクションのテナント ID が使われる。
 * **`PURGE TENANT <式>`:** リクエストの `tenant` に指定したテナント ID と一致する値を指定する（異なる値を書いた場合は `TENANT_MISMATCH`）。誤って別テナントを消す事故を防ぐため、文でも対象を明示する。
 * **`CANCEL`:** 同じテナント ID の、まだ見えていないイベントだけを取り消せる。
 * **`ACK` / `NAK` / `TERM`:** 同じテナント ID のイベントだけを、決着できる。テナントに縛られた JWT では、決着できない（[トランザクションの外の RPC](#トランザクションの外の-rpc)）。
-* 列、`TENANT` 句、`FOR TENANT` 句に別の値を書いた場合、`FOR NO TENANT` 句を書いた場合、別のテナントのイベントやテナントなしのイベントの `receipt` を含めた場合は、エラー（`TENANT_MISMATCH`）とする。決着と `CANCEL` では、トランザクション全体をアボートする。
+* 列に別の値を書いた場合、別のテナントのイベントやテナントなしのイベントの `receipt` を含めた場合は、エラー（`TENANT_MISMATCH`）とする。決着と `CANCEL` では、トランザクション全体をアボートする。
 * `TENANT_MISMATCH` は、リクエストの中の値が、トランザクションのテナント ID と食い違う場合のエラーである。誰が送っても、通らない。
 
 ### テナント ID を指定していないトランザクションの文
@@ -105,8 +104,8 @@ CREATE TABLE invoices (
 | `FROM <stream>`、`dead_letters()`、`scheduled_events()`（`tenant IS NULL` の条件なし） | `Query` | すべてのイベント（全シャード横断） | 対象にテナント ID を持つイベントが 1 件でもあれば要る。なければ要らない |
 | 上の文に `tenant IS NULL` の条件を書いたもの | `Query` | テナントなしのイベント（Shard 0） | 要らない |
 | 上の文に特定の `tenant` の値の条件を書いたもの | `Query` | そのテナントのイベント | 要る（イベントの有無によらない） |
-| 句のない `FROM <stream>`、`dead_letters()`、`scheduled_events()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、`TRUNCATE STREAM`、`EMIT`、`TRIGGER SCHEDULE` | トランザクション（Shard 0） | テナントなしのイベントだけ（Shard 0） | 要らない |
-| 上の書き込み文に `FOR TENANT` / `TENANT` 句を書いたもの、または `PURGE TENANT` | テナント未指定トランザクション | 実行できない（`INVALID_REQUEST`）。リクエストの `tenant` を指定して送る | — |
+| `FROM <stream>`、`dead_letters()`、`scheduled_events()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、`TRUNCATE STREAM`、`EMIT`、`TRIGGER SCHEDULE` | トランザクション（Shard 0） | テナントなしのイベントだけ（Shard 0） | 要らない |
+| `PURGE TENANT` | テナント未指定トランザクション | 実行できない（`INVALID_REQUEST`）。リクエストの `tenant` を指定して送る | — |
 | `ACK` / `NAK` / `TERM` / `CANCEL` | テナント未指定トランザクション | テナントなしのイベントだけ。テナント ID を持つイベントの `receipt` はエラー（`TENANT_MISMATCH`） | 要らない |
 
 * 「対象に、テナント ID を持つイベントがあるか」は、その `Query` が読む Stream、DLQ、または、まだ見えていないイベントの全体で判定する。判定に使う条件は、`tenant` の条件だけである。`type` や `seq` などの条件は、使わない。条件に一致するかどうかで判定すると、読めないイベントの中身や位置が、エラーの有無から分かるためである。
@@ -170,32 +169,24 @@ COMMIT;
 ## `TRUNCATE` と `PURGE`
 
 ```sql
-TRUNCATE TABLE <テーブル> [FOR TENANT <式>];
-TRUNCATE STREAM <stream> [FOR { TENANT <式> | NO TENANT }];
+TRUNCATE TABLE <テーブル>;
+TRUNCATE STREAM <stream>;
 PURGE TENANT <式>;
 ```
 
 ```sql
--- テーブルや Stream の全データを消す
+-- トランザクションが対象とするテーブルや Stream のデータを消す
 TRUNCATE TABLE invoices;
 TRUNCATE STREAM domain_events;
-
--- 指定したテナントのデータだけを消す
-TRUNCATE TABLE invoices FOR TENANT 'tenant_42';
-TRUNCATE STREAM domain_events FOR TENANT 'tenant_42';
-
--- テナントなしのイベントだけを消す
-TRUNCATE STREAM domain_events FOR NO TENANT;
 
 -- 指定したテナントに関するすべてを消す
 PURGE TENANT 'tenant_42';
 ```
 
 * `TRUNCATE TABLE` と `TRUNCATE STREAM` は、そのトランザクションが対象とする 1 シャード内のデータだけを消す（全テナントを一括で消す操作は持たない）。
-  * テナント ID を指定したトランザクションでは、`TENANT KEY` を宣言したテーブルと Stream について、そのテナントのデータだけを消す（`FOR TENANT` に同じテナント ID を書いても、省略してもよい。別の値は `TENANT_MISMATCH`）。
-  * テナント ID を指定していないトランザクションでは、`TENANT KEY` を宣言していない共有テーブルの行、および Stream のテナントなしのイベントだけを消す（`TENANT KEY` テーブルへの `TRUNCATE TABLE` や、`FOR TENANT` 句は `INVALID_REQUEST` とする）。
-* `TENANT KEY` を宣言していないテーブルに `FOR TENANT` を書いた場合は、エラー（`INVALID_REQUEST`）とする。
-* `TRUNCATE TABLE` は、採番のカウンタを戻さない。`FOR TENANT` の有無によらない。
+  * テナント ID を指定したトランザクションでは、`TENANT KEY` を宣言したテーブルと Stream について、そのテナントのデータだけを消す。
+  * テナント ID を指定していないトランザクションでは、`TENANT KEY` を宣言していない共有テーブルの行、および Stream のテナントなしのイベントだけを消す（`TENANT KEY` テーブルへの `TRUNCATE TABLE` は `INVALID_REQUEST` とする）。
+* `TRUNCATE TABLE` は、採番のカウンタを戻さない。
 * 他のテーブルのリンクが指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、行の削除と同じく、指しているリンクの列を示す（[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、指しているテーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、そのテーブルへ行を書いていてはならない。
   * 例：テストのためにデータを空にする場合は、子のテーブルを先に、親のテーブルを後に `TRUNCATE TABLE` する。
 * `TRUNCATE STREAM` は、まだ見えていないイベントと、その Stream の Consumer の DLQ にあるイベントも消す。
@@ -209,7 +200,6 @@ PURGE TENANT 'tenant_42';
 * 削除したイベントは、Seek や Replay でも、再投入でも現れない。処理中のイベントおよびまだ見えていないイベントの `receipt` は無効になり、決着と `CANCEL` は拒否される（`RECEIPT_INVALID`）。
 * `TRUNCATE` と `PURGE TENANT` は、読んだ範囲を持たず、コミットの時点のデータを消す（[競合の条件](transactions.ja.md#競合の条件)）。消す量は、トランザクションの書き込みの上限に数えない（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * どちらも、他の操作と同じトランザクションで確定できる。
-* テナント ID を指定したトランザクションの中で、別の値を指定した場合はエラー（`TENANT_MISMATCH`）とする。
 * `TRUNCATE TABLE` と `PURGE TENANT` は、消すキーの範囲を、そのコミットのエントリで消す。消し方と、それより前のスナップショットからの読み取りは、[スナップショットと範囲の削除](architecture.ja.md#スナップショットと範囲の削除)にある。
 * `TRUNCATE` と `PURGE TENANT` が消したデータは、すぐには、ディスク、WAL、バックアップから消えない。消えるまでの上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)にある。
 
@@ -226,7 +216,6 @@ PURGE TENANT 'tenant_42';
 | 自動採番はテナントごとに 1 から | [自動採番](tables.ja.md#自動採番) |
 | テナントごとの容量の上限（`max_size_per_tenant`） | [`CREATE STREAM`](streams.ja.md#create-stream) |
 | テナントごとの公平な配信と `max_inflight_per_tenant` | [`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[公平スケジューラ](architecture.ja.md#ルーティング公平スケジューラ領域回収gc) |
-| `EMIT` の `TENANT` 句 | [`EMIT`](streams.ja.md#emit) |
 | テナントごとの `SEEK` | [`SEEK`](consumers.ja.md#seek) |
 | テナントごとの DLQ の再投入 | [再投入](consumers.ja.md#再投入) |
 | テナント ID に使える文字 | [名前の規則](limits.ja.md#名前の規則) |

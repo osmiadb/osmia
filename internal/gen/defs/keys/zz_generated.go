@@ -76,7 +76,8 @@ var (
 	ColumnarSeq       = Kind{f: fields{name: "columnar_seq", tag: "\x1a", end: "\x1b", catalog: false}}
 	StreamEvent       = Kind{f: fields{name: "stream_event", tag: "\x1b", end: "\x1c", catalog: false}}
 	StreamMeta        = Kind{f: fields{name: "stream_meta", tag: "\x1c", end: "\x1d", catalog: false}}
+	ColumnarTable     = Kind{f: fields{name: "columnar_table", tag: "\x1d", end: "\x1e", catalog: false}}
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, StreamState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarTombstone, ShardMap, RowIdCounter, RowIdMap, ColumnarSeq, StreamEvent, StreamMeta}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, StreamState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarTombstone, ShardMap, RowIdCounter, RowIdMap, ColumnarSeq, StreamEvent, StreamMeta, ColumnarTable}

@@ -32,7 +32,9 @@ type catalogDelta struct {
 // Data Shards through each Data Shard's Adjudicator and Journal.
 // The deletion of the definition of a Stream also deletes, on each Data
 // Shard, the keys of its events and of its counts, and drops it from the
-// Stream layer.
+// Stream layer. A change of the definition of an Append-Only table that
+// changes its columns or its indexes also changes them in the Columnar
+// Store, with a ColumnarAlterTable (columnarAlters).
 type CatalogSyncer struct {
 	node *Node
 
@@ -328,6 +330,10 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 	if err != nil {
 		return err
 	}
+	alters, err := columnarAlters(sh, mutations)
+	if err != nil {
+		return err
+	}
 	for _, m := range more {
 		r := m.(logentry.TableDeleteRange)
 		writes = append(writes, commitrequest.Range{Lower: r.Lower, Upper: r.Upper})
@@ -335,7 +341,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 	req := commitrequest.Request{
 		Snapshot:        sh.log.CommittedLSN(),
 		Writes:          writes,
-		Mutations:       append(slices.Clip(mutations), more...),
+		Mutations:       slices.Concat(mutations, more, alters),
 		ColumnarDeletes: drops,
 		Catalog:         curCatalog,
 		ChangesCatalog:  true,

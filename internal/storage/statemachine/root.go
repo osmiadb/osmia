@@ -197,15 +197,16 @@ func decodeStreamEndValue(value []byte) (stream.StreamRoot, error) {
 	return r, nil
 }
 
-// The keys of the kinds stream_end, columnar_part, and columnar_tombstone
-// belong to the State Machine. A mutation that writes or deletes one is a
-// defect of the leader: it would make the Table / State layer name another
-// end of a stream than the Stream layer holds, or other parts or deletions
-// than the Columnar Store holds. A Columnar mutation changes the rows of the
-// Columnar Store, and the State Machine writes these keys for it.
+// The keys of the kinds stream_end, columnar_part, columnar_tombstone, and
+// columnar_table belong to the State Machine. A mutation that writes or
+// deletes one is a defect of the leader: it would make the Table / State
+// layer name another end of a stream than the Stream layer holds, or other
+// parts, deletions, or columns than the Columnar Store holds. A Columnar
+// mutation changes the rows or the columns of the Columnar Store, and the
+// State Machine writes these keys for it.
 
 // ownKinds are the kinds of the keys that only the State Machine writes.
-var ownKinds = []keys.Kind{keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone}
+var ownKinds = []keys.Kind{keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.ColumnarTable}
 
 // checkKey reports why mutation i of n cannot write or delete key.
 func checkKey(i, n int, key []byte) error {

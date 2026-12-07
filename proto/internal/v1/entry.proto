@@ -57,6 +57,8 @@ message Effect {
     ExpireColumnarParts expire_columnar_parts = 7;
     // Skip: as table_delete_range.
     StreamDelete stream_delete = 8;
+    // Skip: as table_delete_range.
+    ColumnarAlterTable columnar_alter_table = 9;
   }
 }
 
@@ -170,6 +172,41 @@ message ExpireColumnarParts {
   uint64 table_id = 1;
   // The days, in increasing order.
   repeated ExpiredPartition partitions = 2;
+}
+
+// ColumnarAlterTable changes the columns of an Append-Only table in the
+// Columnar Store, after a change of the definition of the table: it holds the
+// columns of the table after the change, and the columns that the change
+// dropped, so that the State Machine reads no descriptor. The snapshots at
+// the entry and after it read the rows of the table with the columns after
+// the change. The snapshots before it read them as before.
+message ColumnarAlterTable {
+  uint64 table_id = 1;
+  // The columns of the table after the change, in increasing order of their
+  // IDs.
+  repeated ColumnarAlterColumn columns = 2;
+  // The IDs of the columns that the change dropped, in increasing order. No
+  // column has one of them.
+  repeated uint32 dropped_column_ids = 3;
+}
+
+// ColumnarAlterColumn is a column of an Append-Only table after a change of
+// the definition of the table.
+message ColumnarAlterColumn {
+  // The ID of the column in its table. It is 1 or more.
+  uint32 column_id = 1;
+  // The kind of the type of the column, without its arguments.
+  TypeKind kind = 2;
+  // The scale of a DECIMAL(p, s) column, and 0 for the other kinds.
+  uint32 scale = 3;
+  // Whether the table has INDEX on the column.
+  bool indexed = 4;
+  // Whether the rows that were there when ALTER TABLE ... ADD COLUMN added
+  // the column hold a value of it that is not NULL, and the canonical payload
+  // of that value when they do. A row from before the column holds this
+  // value.
+  bool has_origin_default = 5;
+  bytes origin_default_payload = 6;
 }
 
 // ExpiredPartition is one UTC day of ExpireColumnarParts.

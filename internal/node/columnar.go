@@ -3,8 +3,12 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
@@ -17,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -46,7 +51,10 @@ import (
 // that is not urgent. Otherwise the step keeps its place.
 //
 // The leader expires the days of the Append-Only tables with a TTL in
-// rounds: for each Data Shard, a round reads the days of each such table,
+// rounds. A round reads the TTLs from the catalog of Meta, which a Data
+// Shard can follow by a version: after ALTER TABLE ... SET TTL or DROP TTL
+// commits, no round expires by the TTL before it. Then, for each Data Shard,
+// a round reads the days of each such table,
 // commits an ExpireColumnarParts for the days whose highest time index value
 // plus the TTL is before the leader time, and waits until the shard applied
 // it. A round runs each expiryInterval, and at once when AdvanceTransitions
@@ -283,8 +291,18 @@ func (n *Node) expireColumnarParts() {
 func (n *Node) expireRound(ctx context.Context) error {
 	n.expiryMu.Lock()
 	defer n.expiryMu.Unlock()
+	if err := waitShardCatalogApplied(ctx, n.meta); err != nil {
+		return err
+	}
+	ttls, err := appendOnlyTTLs(n.meta)
+	if err != nil {
+		return fmt.Errorf("read the TTLs of the Append-Only tables: %w", err)
+	}
+	if len(ttls) == 0 {
+		return nil
+	}
 	for _, sh := range n.dataShards {
-		if err := n.expireShard(ctx, sh); err != nil {
+		if err := n.expireShard(ctx, sh, ttls); err != nil {
 			return fmt.Errorf("expire the days past their TTL on shard %q: %w", sh.id, err)
 		}
 		if err := waitShardApplied(ctx, sh); err != nil {
@@ -292,6 +310,33 @@ func (n *Node) expireRound(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// appendOnlyTTLs returns the length of the TTL in microseconds of each
+// Append-Only table with a TTL in the catalog of meta, by the ID of the
+// table.
+func appendOnlyTTLs(meta *shardUnit) (map[uint64]int64, error) {
+	v, err := meta.machine.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = v.Close() }()
+	ttls := map[uint64]int64{}
+	err = v.Scan(keys.Descriptor.Tag(), keys.Descriptor.End(), func(key, value []byte) error {
+		id, err := catalog.DecodeDescriptorKey(key)
+		if err != nil {
+			return err
+		}
+		d, err := catalog.DecodeDescriptor(id, value)
+		if err != nil {
+			return err
+		}
+		if t, ok := d.(*catalog.Table); ok && t.AppendOnly && t.TTLInterval.Micros() != 0 {
+			ttls[uint64(t.ID)] = t.TTLInterval.Micros()
+		}
+		return nil
+	})
+	return ttls, err
 }
 
 // waitExpiry waits expiryInterval of the clock of the node. It reports false
@@ -308,9 +353,10 @@ func (n *Node) waitExpiry(ctx context.Context) bool {
 }
 
 // expireShard commits one ExpireColumnarParts for each Append-Only table of
-// sh with a TTL that has days to expire at the leader time. An entry that
-// the Adjudicator does not commit waits for the next round.
-func (n *Node) expireShard(ctx context.Context, sh *shardUnit) error {
+// ttls, the TTLs of the catalog of Meta, that has days to expire on sh at
+// the leader time. An entry that the Adjudicator does not commit waits for
+// the next round.
+func (n *Node) expireShard(ctx context.Context, sh *shardUnit, ttls map[uint64]int64) error {
 	if sh.adj == nil {
 		return nil
 	}
@@ -321,36 +367,23 @@ func (n *Node) expireShard(ctx context.Context, sh *shardUnit) error {
 	}
 	defer func() { _ = v.Close() }()
 	var expires []logentry.ExpireColumnarParts
-	err = v.Scan(keys.Descriptor.Tag(), keys.Descriptor.End(), func(key, value []byte) error {
-		id, err := catalog.DecodeDescriptorKey(key)
+	for _, table := range slices.Sorted(maps.Keys(ttls)) {
+		days, err := v.Columnar().Partitions(table)
 		if err != nil {
 			return err
 		}
-		d, err := catalog.DecodeDescriptor(id, value)
-		if err != nil {
-			return err
-		}
-		t, ok := d.(*catalog.Table)
-		if !ok || !t.AppendOnly || t.TTLInterval.Micros() == 0 {
-			return nil
-		}
-		days, err := v.Columnar().Partitions(uint64(t.ID))
-		if err != nil {
-			return err
-		}
-		x := logentry.ExpireColumnarParts{TableID: uint64(t.ID)}
+		x := logentry.ExpireColumnarParts{TableID: table}
 		for _, p := range days {
-			if p.MaxTime < now-t.TTLInterval.Micros() {
+			if p.MaxTime < now-ttls[table] {
 				x.Partitions = append(x.Partitions, logentry.ExpiredPartition{PartitionDay: p.Day, MaxTimestamp: p.MaxTime})
 			}
 		}
 		if len(x.Partitions) > 0 {
 			expires = append(expires, x)
 		}
+	}
+	if len(expires) == 0 {
 		return nil
-	})
-	if err != nil || len(expires) == 0 {
-		return err
 	}
 	ans, err := sh.adj.Commit(ctx, commitrequest.Request{
 		Snapshot:            v.LSN(),
@@ -411,6 +444,100 @@ func columnarDrops(sh *shardUnit, mutations []logentry.Mutation) ([]logentry.Col
 		}
 	}
 	return dels, more, nil
+}
+
+// columnarAlters returns a ColumnarAlterTable for each Append-Only table
+// whose definition a TablePut of mutations changes on sh so that the
+// Columnar Store reads or writes its rows in another way: a column that the
+// change adds or drops, or an index that it adds or drops. The Columnar
+// Store reads no descriptor, so the entry of the change carries the columns
+// of the table after it. A new table needs none: its appends carry its
+// columns.
+func columnarAlters(sh *shardUnit, mutations []logentry.Mutation) ([]logentry.Mutation, error) {
+	var v *statemachine.View
+	defer func() {
+		if v != nil {
+			_ = v.Close()
+		}
+	}()
+	var out []logentry.Mutation
+	for _, m := range mutations {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
+			continue
+		}
+		id, err := catalog.DecodeDescriptorKey(put.Key)
+		if err != nil {
+			return nil, err
+		}
+		d, err := catalog.DecodeDescriptor(id, put.Value)
+		if err != nil {
+			return nil, err
+		}
+		def, ok := d.(*catalog.Table)
+		if !ok || !def.AppendOnly {
+			continue
+		}
+		if v == nil {
+			if v, err = sh.machine.Views().View(); err != nil {
+				return nil, err
+			}
+		}
+		value, found, err := v.Get(put.Key)
+		if err != nil || !found {
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		before, err := catalog.DecodeDescriptor(id, value)
+		if err != nil {
+			return nil, err
+		}
+		old, ok := before.(*catalog.Table)
+		if !ok {
+			continue
+		}
+		a, err := columnarAlter(old, def)
+		if err != nil {
+			return nil, err
+		}
+		was, err := columnarAlter(old, old)
+		if err != nil {
+			return nil, err
+		}
+		if len(a.DroppedColumnIDs) == 0 && reflect.DeepEqual(a.Columns, was.Columns) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// columnarAlter returns the ColumnarAlterTable of the change of the
+// Append-Only table old into def: the columns of def, and the columns of old
+// that def does not have.
+func columnarAlter(old, def *catalog.Table) (logentry.ColumnarAlterTable, error) {
+	a := logentry.ColumnarAlterTable{TableID: uint64(def.ID)}
+	for _, c := range txn.ColumnarColumns(def) {
+		col := logentry.ColumnarAlterColumn{ColumnID: c.ColumnID, Kind: c.Kind, Scale: c.Scale, Indexed: c.Indexed}
+		pos, _ := def.ColumnIndex(catalog.ColumnID(c.ColumnID))
+		if b := def.Columns[pos].OriginDefault; len(b) > 0 {
+			header, n := binary.Uvarint(b)
+			if n <= 0 || header == 0 || header-1 != uint64(len(b)-n) {
+				return logentry.ColumnarAlterTable{}, fmt.Errorf("the value of the rows before the column %d of the table %d is not the header and the payload of a field", c.ColumnID, def.ID)
+			}
+			col.HasOriginDefault, col.OriginDefault = true, b[n:]
+		}
+		a.Columns = append(a.Columns, col)
+	}
+	for _, c := range old.Columns {
+		if _, found := def.ColumnIndex(c.ID); !found {
+			a.DroppedColumnIDs = append(a.DroppedColumnIDs, uint32(c.ID))
+		}
+	}
+	slices.Sort(a.DroppedColumnIDs)
+	return a, nil
 }
 
 // columnarMetrics returns the numbers of the metrics of the Columnar Stores

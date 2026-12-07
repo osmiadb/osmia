@@ -130,6 +130,7 @@ type Effect struct {
 	//	*Effect_ColumnarDelete
 	//	*Effect_ExpireColumnarParts
 	//	*Effect_StreamDelete
+	//	*Effect_ColumnarAlterTable
 	Kind          isEffect_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -244,6 +245,15 @@ func (x *Effect) GetStreamDelete() *StreamDelete {
 	return nil
 }
 
+func (x *Effect) GetColumnarAlterTable() *ColumnarAlterTable {
+	if x != nil {
+		if x, ok := x.Kind.(*Effect_ColumnarAlterTable); ok {
+			return x.ColumnarAlterTable
+		}
+	}
+	return nil
+}
+
 type isEffect_Kind interface {
 	isEffect_Kind()
 }
@@ -287,6 +297,11 @@ type Effect_StreamDelete struct {
 	StreamDelete *StreamDelete `protobuf:"bytes,8,opt,name=stream_delete,json=streamDelete,proto3,oneof"`
 }
 
+type Effect_ColumnarAlterTable struct {
+	// Skip: as table_delete_range.
+	ColumnarAlterTable *ColumnarAlterTable `protobuf:"bytes,9,opt,name=columnar_alter_table,json=columnarAlterTable,proto3,oneof"`
+}
+
 func (*Effect_TablePut) isEffect_Kind() {}
 
 func (*Effect_TableDelete) isEffect_Kind() {}
@@ -302,6 +317,8 @@ func (*Effect_ColumnarDelete) isEffect_Kind() {}
 func (*Effect_ExpireColumnarParts) isEffect_Kind() {}
 
 func (*Effect_StreamDelete) isEffect_Kind() {}
+
+func (*Effect_ColumnarAlterTable) isEffect_Kind() {}
 
 // TablePut writes a value at a key of the Table / State layer. It replaces
 // the value that the key has.
@@ -969,6 +986,170 @@ func (x *ExpireColumnarParts) GetPartitions() []*ExpiredPartition {
 	return nil
 }
 
+// ColumnarAlterTable changes the columns of an Append-Only table in the
+// Columnar Store, after a change of the definition of the table: it holds the
+// columns of the table after the change, and the columns that the change
+// dropped, so that the State Machine reads no descriptor. The snapshots at
+// the entry and after it read the rows of the table with the columns after
+// the change. The snapshots before it read them as before.
+type ColumnarAlterTable struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	TableId uint64                 `protobuf:"varint,1,opt,name=table_id,json=tableId,proto3" json:"table_id,omitempty"`
+	// The columns of the table after the change, in increasing order of their
+	// IDs.
+	Columns []*ColumnarAlterColumn `protobuf:"bytes,2,rep,name=columns,proto3" json:"columns,omitempty"`
+	// The IDs of the columns that the change dropped, in increasing order. No
+	// column has one of them.
+	DroppedColumnIds []uint32 `protobuf:"varint,3,rep,packed,name=dropped_column_ids,json=droppedColumnIds,proto3" json:"dropped_column_ids,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ColumnarAlterTable) Reset() {
+	*x = ColumnarAlterTable{}
+	mi := &file_internal_v1_entry_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ColumnarAlterTable) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ColumnarAlterTable) ProtoMessage() {}
+
+func (x *ColumnarAlterTable) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_entry_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ColumnarAlterTable.ProtoReflect.Descriptor instead.
+func (*ColumnarAlterTable) Descriptor() ([]byte, []int) {
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ColumnarAlterTable) GetTableId() uint64 {
+	if x != nil {
+		return x.TableId
+	}
+	return 0
+}
+
+func (x *ColumnarAlterTable) GetColumns() []*ColumnarAlterColumn {
+	if x != nil {
+		return x.Columns
+	}
+	return nil
+}
+
+func (x *ColumnarAlterTable) GetDroppedColumnIds() []uint32 {
+	if x != nil {
+		return x.DroppedColumnIds
+	}
+	return nil
+}
+
+// ColumnarAlterColumn is a column of an Append-Only table after a change of
+// the definition of the table.
+type ColumnarAlterColumn struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The ID of the column in its table. It is 1 or more.
+	ColumnId uint32 `protobuf:"varint,1,opt,name=column_id,json=columnId,proto3" json:"column_id,omitempty"`
+	// The kind of the type of the column, without its arguments.
+	Kind TypeKind `protobuf:"varint,2,opt,name=kind,proto3,enum=internal.v1.TypeKind" json:"kind,omitempty"`
+	// The scale of a DECIMAL(p, s) column, and 0 for the other kinds.
+	Scale uint32 `protobuf:"varint,3,opt,name=scale,proto3" json:"scale,omitempty"`
+	// Whether the table has INDEX on the column.
+	Indexed bool `protobuf:"varint,4,opt,name=indexed,proto3" json:"indexed,omitempty"`
+	// Whether the rows that were there when ALTER TABLE ... ADD COLUMN added
+	// the column hold a value of it that is not NULL, and the canonical payload
+	// of that value when they do. A row from before the column holds this
+	// value.
+	HasOriginDefault     bool   `protobuf:"varint,5,opt,name=has_origin_default,json=hasOriginDefault,proto3" json:"has_origin_default,omitempty"`
+	OriginDefaultPayload []byte `protobuf:"bytes,6,opt,name=origin_default_payload,json=originDefaultPayload,proto3" json:"origin_default_payload,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *ColumnarAlterColumn) Reset() {
+	*x = ColumnarAlterColumn{}
+	mi := &file_internal_v1_entry_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ColumnarAlterColumn) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ColumnarAlterColumn) ProtoMessage() {}
+
+func (x *ColumnarAlterColumn) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_entry_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ColumnarAlterColumn.ProtoReflect.Descriptor instead.
+func (*ColumnarAlterColumn) Descriptor() ([]byte, []int) {
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ColumnarAlterColumn) GetColumnId() uint32 {
+	if x != nil {
+		return x.ColumnId
+	}
+	return 0
+}
+
+func (x *ColumnarAlterColumn) GetKind() TypeKind {
+	if x != nil {
+		return x.Kind
+	}
+	return TypeKind_TYPE_KIND_UNSPECIFIED
+}
+
+func (x *ColumnarAlterColumn) GetScale() uint32 {
+	if x != nil {
+		return x.Scale
+	}
+	return 0
+}
+
+func (x *ColumnarAlterColumn) GetIndexed() bool {
+	if x != nil {
+		return x.Indexed
+	}
+	return false
+}
+
+func (x *ColumnarAlterColumn) GetHasOriginDefault() bool {
+	if x != nil {
+		return x.HasOriginDefault
+	}
+	return false
+}
+
+func (x *ColumnarAlterColumn) GetOriginDefaultPayload() []byte {
+	if x != nil {
+		return x.OriginDefaultPayload
+	}
+	return nil
+}
+
 // ExpiredPartition is one UTC day of ExpireColumnarParts.
 type ExpiredPartition struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -983,7 +1164,7 @@ type ExpiredPartition struct {
 
 func (x *ExpiredPartition) Reset() {
 	*x = ExpiredPartition{}
-	mi := &file_internal_v1_entry_proto_msgTypes[12]
+	mi := &file_internal_v1_entry_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -995,7 +1176,7 @@ func (x *ExpiredPartition) String() string {
 func (*ExpiredPartition) ProtoMessage() {}
 
 func (x *ExpiredPartition) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_entry_proto_msgTypes[12]
+	mi := &file_internal_v1_entry_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1008,7 +1189,7 @@ func (x *ExpiredPartition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpiredPartition.ProtoReflect.Descriptor instead.
 func (*ExpiredPartition) Descriptor() ([]byte, []int) {
-	return file_internal_v1_entry_proto_rawDescGZIP(), []int{12}
+	return file_internal_v1_entry_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ExpiredPartition) GetPartitionDay() int32 {
@@ -1035,7 +1216,7 @@ const file_internal_v1_entry_proto_rawDesc = "" +
 	"leaderTime\x12-\n" +
 	"\aeffects\x18\x02 \x03(\v2\x13.internal.v1.EffectR\aeffects\x12'\n" +
 	"\x0fcatalog_version\x18\x03 \x01(\x04R\x0ecatalogVersion\x12&\n" +
-	"\x0fshard_map_epoch\x18\x04 \x01(\x04R\rshardMapEpoch\"\xc0\x04\n" +
+	"\x0fshard_map_epoch\x18\x04 \x01(\x04R\rshardMapEpoch\"\x95\x05\n" +
 	"\x06Effect\x124\n" +
 	"\ttable_put\x18\x01 \x01(\v2\x15.internal.v1.TablePutH\x00R\btablePut\x12=\n" +
 	"\ftable_delete\x18\x02 \x01(\v2\x18.internal.v1.TableDeleteH\x00R\vtableDelete\x12@\n" +
@@ -1044,7 +1225,8 @@ const file_internal_v1_entry_proto_rawDesc = "" +
 	"\x0fcolumnar_append\x18\x05 \x01(\v2\x1b.internal.v1.ColumnarAppendH\x00R\x0ecolumnarAppend\x12F\n" +
 	"\x0fcolumnar_delete\x18\x06 \x01(\v2\x1b.internal.v1.ColumnarDeleteH\x00R\x0ecolumnarDelete\x12V\n" +
 	"\x15expire_columnar_parts\x18\a \x01(\v2 .internal.v1.ExpireColumnarPartsH\x00R\x13expireColumnarParts\x12@\n" +
-	"\rstream_delete\x18\b \x01(\v2\x19.internal.v1.StreamDeleteH\x00R\fstreamDeleteB\x06\n" +
+	"\rstream_delete\x18\b \x01(\v2\x19.internal.v1.StreamDeleteH\x00R\fstreamDelete\x12S\n" +
+	"\x14columnar_alter_table\x18\t \x01(\v2\x1f.internal.v1.ColumnarAlterTableH\x00R\x12columnarAlterTableB\x06\n" +
 	"\x04kind\"2\n" +
 	"\bTablePut\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
@@ -1093,7 +1275,18 @@ const file_internal_v1_entry_proto_rawDesc = "" +
 	"\btable_id\x18\x01 \x01(\x04R\atableId\x12=\n" +
 	"\n" +
 	"partitions\x18\x02 \x03(\v2\x1d.internal.v1.ExpiredPartitionR\n" +
-	"partitions\"\\\n" +
+	"partitions\"\x99\x01\n" +
+	"\x12ColumnarAlterTable\x12\x19\n" +
+	"\btable_id\x18\x01 \x01(\x04R\atableId\x12:\n" +
+	"\acolumns\x18\x02 \x03(\v2 .internal.v1.ColumnarAlterColumnR\acolumns\x12,\n" +
+	"\x12dropped_column_ids\x18\x03 \x03(\rR\x10droppedColumnIds\"\xf1\x01\n" +
+	"\x13ColumnarAlterColumn\x12\x1b\n" +
+	"\tcolumn_id\x18\x01 \x01(\rR\bcolumnId\x12)\n" +
+	"\x04kind\x18\x02 \x01(\x0e2\x15.internal.v1.TypeKindR\x04kind\x12\x14\n" +
+	"\x05scale\x18\x03 \x01(\rR\x05scale\x12\x18\n" +
+	"\aindexed\x18\x04 \x01(\bR\aindexed\x12,\n" +
+	"\x12has_origin_default\x18\x05 \x01(\bR\x10hasOriginDefault\x124\n" +
+	"\x16origin_default_payload\x18\x06 \x01(\fR\x14originDefaultPayload\"\\\n" +
 	"\x10ExpiredPartition\x12#\n" +
 	"\rpartition_day\x18\x01 \x01(\x05R\fpartitionDay\x12#\n" +
 	"\rmax_timestamp\x18\x02 \x01(\x10R\fmaxTimestampB\x9c\x01\n" +
@@ -1112,7 +1305,7 @@ func file_internal_v1_entry_proto_rawDescGZIP() []byte {
 	return file_internal_v1_entry_proto_rawDescData
 }
 
-var file_internal_v1_entry_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_internal_v1_entry_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_internal_v1_entry_proto_goTypes = []any{
 	(*Entry)(nil),                 // 0: internal.v1.Entry
 	(*Effect)(nil),                // 1: internal.v1.Effect
@@ -1126,12 +1319,14 @@ var file_internal_v1_entry_proto_goTypes = []any{
 	(*ColumnarColumn)(nil),        // 9: internal.v1.ColumnarColumn
 	(*ColumnarDelete)(nil),        // 10: internal.v1.ColumnarDelete
 	(*ExpireColumnarParts)(nil),   // 11: internal.v1.ExpireColumnarParts
-	(*ExpiredPartition)(nil),      // 12: internal.v1.ExpiredPartition
-	(*timestamppb.Timestamp)(nil), // 13: google.protobuf.Timestamp
-	(TypeKind)(0),                 // 14: internal.v1.TypeKind
+	(*ColumnarAlterTable)(nil),    // 12: internal.v1.ColumnarAlterTable
+	(*ColumnarAlterColumn)(nil),   // 13: internal.v1.ColumnarAlterColumn
+	(*ExpiredPartition)(nil),      // 14: internal.v1.ExpiredPartition
+	(*timestamppb.Timestamp)(nil), // 15: google.protobuf.Timestamp
+	(TypeKind)(0),                 // 16: internal.v1.TypeKind
 }
 var file_internal_v1_entry_proto_depIdxs = []int32{
-	13, // 0: internal.v1.Entry.leader_time:type_name -> google.protobuf.Timestamp
+	15, // 0: internal.v1.Entry.leader_time:type_name -> google.protobuf.Timestamp
 	1,  // 1: internal.v1.Entry.effects:type_name -> internal.v1.Effect
 	2,  // 2: internal.v1.Effect.table_put:type_name -> internal.v1.TablePut
 	3,  // 3: internal.v1.Effect.table_delete:type_name -> internal.v1.TableDelete
@@ -1141,15 +1336,18 @@ var file_internal_v1_entry_proto_depIdxs = []int32{
 	10, // 7: internal.v1.Effect.columnar_delete:type_name -> internal.v1.ColumnarDelete
 	11, // 8: internal.v1.Effect.expire_columnar_parts:type_name -> internal.v1.ExpireColumnarParts
 	6,  // 9: internal.v1.Effect.stream_delete:type_name -> internal.v1.StreamDelete
-	7,  // 10: internal.v1.StreamDelete.ranges:type_name -> internal.v1.StreamPositionRange
-	9,  // 11: internal.v1.ColumnarAppend.columns:type_name -> internal.v1.ColumnarColumn
-	14, // 12: internal.v1.ColumnarColumn.kind:type_name -> internal.v1.TypeKind
-	12, // 13: internal.v1.ExpireColumnarParts.partitions:type_name -> internal.v1.ExpiredPartition
-	14, // [14:14] is the sub-list for method output_type
-	14, // [14:14] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	12, // 10: internal.v1.Effect.columnar_alter_table:type_name -> internal.v1.ColumnarAlterTable
+	7,  // 11: internal.v1.StreamDelete.ranges:type_name -> internal.v1.StreamPositionRange
+	9,  // 12: internal.v1.ColumnarAppend.columns:type_name -> internal.v1.ColumnarColumn
+	16, // 13: internal.v1.ColumnarColumn.kind:type_name -> internal.v1.TypeKind
+	14, // 14: internal.v1.ExpireColumnarParts.partitions:type_name -> internal.v1.ExpiredPartition
+	13, // 15: internal.v1.ColumnarAlterTable.columns:type_name -> internal.v1.ColumnarAlterColumn
+	16, // 16: internal.v1.ColumnarAlterColumn.kind:type_name -> internal.v1.TypeKind
+	17, // [17:17] is the sub-list for method output_type
+	17, // [17:17] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_entry_proto_init() }
@@ -1167,6 +1365,7 @@ func file_internal_v1_entry_proto_init() {
 		(*Effect_ColumnarDelete)(nil),
 		(*Effect_ExpireColumnarParts)(nil),
 		(*Effect_StreamDelete)(nil),
+		(*Effect_ColumnarAlterTable)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1174,7 +1373,7 @@ func file_internal_v1_entry_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_entry_proto_rawDesc), len(file_internal_v1_entry_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

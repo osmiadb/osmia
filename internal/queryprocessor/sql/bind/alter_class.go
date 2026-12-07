@@ -42,8 +42,10 @@ func actionClass(a syntax.AlterAction) (alterClass, bool) {
 // a table that existed before the transaction runs in a job, and has IN
 // BACKGROUND; IN BACKGROUND anywhere else fails with INVALID_REQUEST. A
 // table that the transaction created has no rows, so each action on it
-// applies at once. This server runs no job, so an action in a job fails
-// with UNIMPLEMENTED.
+// applies at once. An Append-Only table that existed runs in a job only the
+// actions of appendOnlyJob, and another action that processes its rows
+// fails with INVALID_REQUEST. This server runs no job, so an action in a
+// job fails with UNIMPLEMENTED.
 //
 // It reads whether the table existed from the snapshot of the transaction,
 // which the transaction does not read, only when the class or IN
@@ -67,6 +69,9 @@ func (b *binder) checkAlterClass(s *syntax.AlterTable, a *AlterTable, class alte
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s, which this transaction created, applies at once and takes no IN BACKGROUND; remove IN BACKGROUND", what, a.Full))
 	case !existed:
 		return nil
+	case a.Old.AppendOnly && !appendOnlyJob(s):
+		//msgcheck:allow the message holds the words of an action and the name of a table, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the Append-Only table %s processes its rows in a job, which an Append-Only table runs only for ADD INDEX and ADD CHECK; apply it in the transaction that creates the table", what, a.Full))
 	case !s.InBackground:
 		//msgcheck:allow the message holds the words of an action and the name of a table, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s processes the rows of the table in a job; add IN BACKGROUND", what, a.Full))

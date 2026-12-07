@@ -1092,6 +1092,33 @@ func StreamMetaGroupSpan(streamID uint64) Span {
 	return prefixSpan(key)
 }
 
+// ColumnarTableKey returns the key of the kind columnar_table
+// with the table ID.
+func ColumnarTableKey(tableID uint64) []byte {
+	key := keys.ColumnarTable.Tag()
+	key = keyenc.AppendUint(key, tableID)
+	return key
+}
+
+// DecodeColumnarTableKey reads the parts of a key of the kind
+// columnar_table. It fails when the
+// key has bytes after them.
+func DecodeColumnarTableKey(key []byte) (tableID uint64, err error) {
+	var rest []byte
+	rest, err = cutTag(key, keys.ColumnarTable)
+	if err != nil {
+		return 0, err
+	}
+	tableID, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, fmt.Errorf("decode a columnar_table key: %w", err)
+	}
+	if len(rest) != 0 {
+		return 0, fmt.Errorf("decode a columnar_table key: the key has %d bytes after the table ID", len(rest))
+	}
+	return tableID, nil
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -1116,7 +1143,7 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq, keys.StreamEvent, keys.StreamMeta:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq, keys.StreamEvent, keys.StreamMeta, keys.ColumnarTable:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
 	case keys.IdempotencyKey:
 		_, rest, err = decodeTenant(key[tag:])
@@ -1139,7 +1166,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq, keys.StreamEvent, keys.StreamMeta:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarTombstone, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarSeq, keys.StreamEvent, keys.StreamMeta, keys.ColumnarTable:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

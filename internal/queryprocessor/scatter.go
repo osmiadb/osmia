@@ -744,7 +744,7 @@ func isMetaKind(k keys.Kind) bool {
 func isTableDataKind(k keys.Kind) bool {
 	switch k {
 	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.RowIdCounter, keys.RowIdMap,
-		keys.ColumnarPart, keys.ColumnarTombstone, keys.ColumnarSeq:
+		keys.ColumnarPart, keys.ColumnarTombstone, keys.ColumnarSeq, keys.ColumnarTable:
 		return true
 	}
 	return false
@@ -964,8 +964,8 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A columnar_part key, and the key of a tombstone of the whole table,
-	// have no tenant: each Data Shard has its own.
+	// A columnar_part key, a columnar_table key, and the key of a tombstone
+	// of the whole table, have no tenant: each Data Shard has its own.
 	id, ok := kt.ID()
 	if !ok {
 		return nil, fmt.Errorf("table %d key has no tenant ID", tableID)

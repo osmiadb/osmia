@@ -124,16 +124,19 @@ func DecodePart(key, value []byte) (PartInfo, error) {
 	return p, nil
 }
 
-// Tombstone is a deletion of rows of an Append-Only table that a part can
-// still hold: the rows of one tenant, or the rows of days up to a time index
-// value, from the entries before the LSN of the deletion. It is the key of
-// the kind columnar_tombstone: the table, the tenant of a deletion of a
-// tenant or no tenant for an expiry, and the LSN. Its value holds the
-// leader time of the deletion and the days of an expiry.
+// Tombstone is a deletion of rows of an Append-Only table, or of the values
+// of its dropped columns, that a part can still hold: the rows of one
+// tenant, or the rows of days up to a time index value, from the entries
+// before the LSN of the deletion, or the values of the columns that a DROP
+// COLUMN dropped at the LSN. It is the key of the kind columnar_tombstone:
+// the table, the tenant of a deletion of a tenant or no tenant for an expiry
+// and a drop of columns, and the LSN. Its value holds the leader time of the
+// deletion, the days of an expiry, and the dropped columns.
 type Tombstone struct {
 	Table uint64
 	// HasTenant says that the tombstone deletes the rows of the tenant
-	// Tenant. Otherwise it deletes the rows of Days.
+	// Tenant. Otherwise it deletes the rows of Days, and the values of
+	// Columns.
 	HasTenant bool
 	Tenant    string
 	LSN       uint64
@@ -142,6 +145,10 @@ type Tombstone struct {
 	// Days are the days of an expiry, in increasing order, each with the
 	// highest time index value of its rows that the expiry deletes.
 	Days []ExpiredDay
+	// Columns are the IDs of the columns that the entry dropped, in
+	// increasing order. A part written before the entry can hold their
+	// values, and no snapshot at the LSN or after it reads them.
+	Columns []uint32
 }
 
 // ExpiredDay is a day of an expiry: the rows of the day up to MaxTime.
@@ -166,13 +173,17 @@ func (t *Tombstone) deletes(day int32, r *Row) bool {
 	return false
 }
 
-// heldBy reports whether the part p can hold rows that t deletes.
+// heldBy reports whether the part p can hold rows or values that t
+// deletes. A part written before a drop of columns can hold their values.
 func (t *Tombstone) heldBy(p *PartInfo) bool {
 	if p.Table != t.Table || p.Horizon >= t.LSN {
 		return false
 	}
 	if t.HasTenant {
 		return p.HasTenant && p.TenantMin <= t.Tenant && t.Tenant <= p.TenantMax
+	}
+	if len(t.Columns) > 0 {
+		return true
 	}
 	for _, d := range t.Days {
 		if d.Day == p.Day && p.TimeMin <= d.MaxTime {
@@ -184,7 +195,7 @@ func (t *Tombstone) heldBy(p *PartInfo) bool {
 
 // tombstoneVersion is the version of the encoding of the value of a
 // Tombstone.
-const tombstoneVersion = 1
+const tombstoneVersion = 2
 
 // key returns the key of t.
 func (t *Tombstone) key() ([]byte, error) {
@@ -196,8 +207,9 @@ func (t *Tombstone) key() ([]byte, error) {
 }
 
 // value returns the value of the key of t: the version, the leader time in
-// microseconds, and for an expiry the number of its days and each day with
-// its highest time index value, big endian.
+// microseconds, and with no tenant the number of the days of an expiry and
+// each day with its highest time index value, and then the number of the
+// dropped columns and the ID of each, big endian.
 func (t *Tombstone) value() []byte {
 	b := binary.BigEndian.AppendUint64([]byte{tombstoneVersion}, uint64(t.At.UnixMicro()))
 	if t.HasTenant {
@@ -207,6 +219,10 @@ func (t *Tombstone) value() []byte {
 	for _, d := range t.Days {
 		b = binary.BigEndian.AppendUint32(b, uint32(d.Day))
 		b = binary.BigEndian.AppendUint64(b, uint64(d.MaxTime))
+	}
+	b = binary.BigEndian.AppendUint32(b, uint32(len(t.Columns)))
+	for _, c := range t.Columns {
+		b = binary.BigEndian.AppendUint32(b, c)
 	}
 	return b
 }
@@ -237,7 +253,7 @@ func DecodeTombstone(key, value []byte) (Tombstone, error) {
 	}
 	n := binary.BigEndian.Uint32(rest)
 	rest = rest[4:]
-	if n == 0 || uint64(len(rest)) != 12*uint64(n) {
+	if uint64(len(rest)) < 12*uint64(n)+4 {
 		return Tombstone{}, bad
 	}
 	for i := range n {
@@ -247,28 +263,69 @@ func DecodeTombstone(key, value []byte) (Tombstone, error) {
 		}
 		t.Days = append(t.Days, d)
 	}
+	rest = rest[12*n:]
+	m := binary.BigEndian.Uint32(rest)
+	rest = rest[4:]
+	if (n == 0 && m == 0) || uint64(len(rest)) != 4*uint64(m) {
+		return Tombstone{}, bad
+	}
+	for i := range m {
+		c := binary.BigEndian.Uint32(rest[4*i:])
+		if c == 0 || (i > 0 && c <= t.Columns[i-1]) {
+			return Tombstone{}, bad
+		}
+		t.Columns = append(t.Columns, c)
+	}
 	return t, nil
 }
 
 // tombSet is the tombstones of one table, for the reads of its rows.
 type tombSet struct {
-	// tenants holds the highest LSN of a tombstone of each tenant, and
-	// expiries the tombstones of the expiries.
+	// tenants holds the highest LSN of a tombstone of each tenant, expiries
+	// the tombstones of the expiries, and drops the tombstones of the drops
+	// of columns.
 	tenants  map[string]uint64
 	expiries []Tombstone
+	drops    []Tombstone
 }
 
 // newTombSet returns the tombSet of tombs.
 func newTombSet(tombs []Tombstone) *tombSet {
 	s := &tombSet{tenants: map[string]uint64{}}
 	for _, t := range tombs {
-		if t.HasTenant {
+		switch {
+		case t.HasTenant:
 			s.tenants[t.Tenant] = max(s.tenants[t.Tenant], t.LSN)
-		} else {
+		case len(t.Days) > 0:
 			s.expiries = append(s.expiries, t)
+		}
+		if len(t.Columns) > 0 {
+			s.drops = append(s.drops, t)
 		}
 	}
 	return s
+}
+
+// droppedAfter returns the columns that a drop after the LSN horizon
+// dropped: the columns whose values a part with that horizon can hold, and
+// a read of the tombstones of s does not read. A nil tombSet has no drop.
+func (s *tombSet) droppedAfter(horizon uint64) map[uint32]bool {
+	var out map[uint32]bool
+	if s == nil {
+		return out
+	}
+	for _, t := range s.drops {
+		if t.LSN <= horizon {
+			continue
+		}
+		if out == nil {
+			out = map[uint32]bool{}
+		}
+		for _, c := range t.Columns {
+			out[c] = true
+		}
+	}
+	return out
 }
 
 // deletes reports whether a tombstone of s deletes the row r of the day

@@ -104,7 +104,9 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 // statement wrote, or a column that it wrote, which s no longer has, fails
 // the commit with the error of the condition, OBJECT_NOT_FOUND. A column
 // that a statement read, which the catalog no longer has, fails it with
-// DefinitionChanged, as a write of the definition that the statement read.
+// DefinitionChanged, as a write of the definition that the statement read,
+// and so does a new rule on the truncation of a table, as checkTruncations
+// says.
 //
 // Then it builds again, with that catalog, the writes of the rows of each
 // table whose definition changed, as buildRows says, the counters that
@@ -148,6 +150,9 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 		if err == nil {
 			err = DefinitionChanged{Read: read}
 		}
+		return commitrequest.Request{}, err
+	}
+	if err := t.checkTruncations(c, b); err != nil {
 		return commitrequest.Request{}, err
 	}
 	if t.writes.dependsOnCatalog() {

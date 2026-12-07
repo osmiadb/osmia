@@ -72,7 +72,7 @@ func (m *pageTestTxn) PutRow(key, value []byte, _ txn.Rows)  { m.Put(key, value)
 func (m *pageTestTxn) DeleteRow(key []byte, _ txn.Rows)      { m.Delete(key) }
 func (m *pageTestTxn) Wrote(_ []byte) bool                   { return false }
 func (m *pageTestTxn) Require(_ txn.Precondition)            {}
-func (m *pageTestTxn) Truncated(catalog.ObjectID, tenant.ID) {}
+func (m *pageTestTxn) Truncated(*catalog.Table, tenant.ID) {}
 func (m *pageTestTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
 }

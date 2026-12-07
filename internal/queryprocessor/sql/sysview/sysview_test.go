@@ -81,7 +81,7 @@ func (s *state) Wrote([]byte) bool                             { return false }
 func (s *state) CatalogBytes() (int64, error)                  { return catalog.Scan(s.scan).Bytes() }
 func (s *state) Lookup(key []byte) ([]byte, bool, error)       { return s.get(key) }
 func (s *state) Require(txn.Precondition)                      {}
-func (s *state) Truncated(catalog.ObjectID, tenant.ID)         {}
+func (s *state) Truncated(*catalog.Table, tenant.ID)           {}
 func (s *state) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
 
 func (s *state) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {

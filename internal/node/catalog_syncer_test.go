@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -95,6 +96,99 @@ func TestANewLinkMakesTheCommitOfARemovalOfItsTargetConflict(t *testing.T) {
 	}
 	if got := reasonOf(runSQL(t, lead, "DELETE FROM a WHERE id = 1")); got != reasons.DependentsExist {
 		t.Errorf("the next run of the delete = %v, want DEPENDENTS_EXIST", got)
+	}
+}
+
+// A TRUNCATE TABLE checks the links that point to its table in the
+// definition at its snapshot. A link that a CREATE TABLE adds after that
+// snapshot, with a row that points to a row of the table, makes the commit
+// of the truncation conflict, also after the transaction truncated the
+// tables of the links that it checked, and its next run fails with
+// DEPENDENTS_EXIST. Without the conflict, the commit would leave the row of
+// the link pointing to no row.
+func TestANewLinkMakesTheCommitOfATruncationConflict(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup []string
+		stmts []string
+	}{
+		{"TRUNCATE TABLE", nil, []string{"TRUNCATE TABLE a"}},
+		{"TRUNCATE TABLE after the tables of its links", []string{"CREATE TABLE c (id INT64, a REF(a), PRIMARY KEY (id))"}, []string{"TRUNCATE TABLE c", "TRUNCATE TABLE a"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, lead := openLead(t)
+			if err := runSQL(t, lead, append([]string{"CREATE TABLE a (id INT64, PRIMARY KEY (id))"}, c.setup...)...); err != nil {
+				t.Fatal(err)
+			}
+			if err := runSQL(t, lead, "INSERT INTO a (id) VALUES (1)"); err != nil {
+				t.Fatal(err)
+			}
+			err := lead.Transaction(t.Context(), queryprocessor.Begin{}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+				for _, s := range c.stmts {
+					if _, err := it.Execute(queryprocessor.Step{SQL: s}); err != nil {
+						return queryprocessor.Rollback, err
+					}
+				}
+				if err := linkTo(t, lead); err != nil {
+					return queryprocessor.Rollback, err
+				}
+				return queryprocessor.Commit, nil
+			})
+			if got := reasonOf(err); got != reasons.TxConflict {
+				t.Errorf("the commit of the truncation after the new link = %v, want TX_CONFLICT", err)
+			}
+			if got := reasonOf(runSQL(t, lead, c.stmts...)); got != reasons.DependentsExist {
+				t.Errorf("the next run of the truncation = %v, want DEPENDENTS_EXIST", got)
+			}
+			checkLinked(t, lead)
+		})
+	}
+}
+
+// A batch that truncates a table whose link a CREATE TABLE adds between its
+// statements and its commit conflicts, runs again, and fails with
+// DEPENDENTS_EXIST, as its run after the link does.
+func TestABatchThatTruncatesATableOfANewLinkRunsAgain(t *testing.T) {
+	_, lead := openLead(t)
+	if err := runSQL(t, lead, "CREATE TABLE a (id INT64, PRIMARY KEY (id))"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSQL(t, lead, "INSERT INTO a (id) VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	runs := 0
+	_, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{{SQL: "TRUNCATE TABLE a"}}, func([]exec.Result) error {
+		runs++
+		if runs == 1 {
+			return linkTo(t, lead)
+		}
+		return nil
+	}, nil)
+	if got := reasonOf(err); got != reasons.DependentsExist || runs != 1 {
+		t.Errorf("the batch = %v after %d runs to its commit, want DEPENDENTS_EXIST in the run after the first", err, runs)
+	}
+	checkLinked(t, lead)
+}
+
+// linkTo creates the table b with a link to a, and a row of b that points to
+// the row 1 of a.
+func linkTo(t *testing.T, lead *queryprocessor.Processor) error {
+	t.Helper()
+	if err := runSQL(t, lead, "CREATE TABLE b (id INT64, a REF(a), PRIMARY KEY (id))"); err != nil {
+		return err
+	}
+	return runSQL(t, lead, "INSERT INTO b (id, a) VALUES (1, 1)")
+}
+
+// checkLinked fails the test when the row of b does not point to a row of a.
+func checkLinked(t *testing.T, lead *queryprocessor.Processor) {
+	t.Helper()
+	res, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{{SQL: "SELECT id FROM a"}, {SQL: "SELECT id FROM b"}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res[0].Rows) != 1 || len(res[1].Rows) != 1 {
+		t.Errorf("a has %d rows and b has %d, want the row 1 of a, which the row of b points to", len(res[0].Rows), len(res[1].Rows))
 	}
 }
 

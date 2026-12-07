@@ -161,7 +161,7 @@ func (m *bitmapMemTxn) DeleteRange(lower, upper []byte) {
 
 func (m *bitmapMemTxn) Wrote(key []byte) bool                 { return m.puts[string(key)] > 0 }
 func (m *bitmapMemTxn) Require(txn.Precondition)              {}
-func (m *bitmapMemTxn) Truncated(catalog.ObjectID, tenant.ID) {}
+func (m *bitmapMemTxn) Truncated(*catalog.Table, tenant.ID) {}
 func (m *bitmapMemTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
 }

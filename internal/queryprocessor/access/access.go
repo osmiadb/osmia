@@ -98,11 +98,12 @@ type Txn interface {
 	Wrote(key []byte) bool
 	// Require adds a condition that the state at the commit must meet.
 	Require(p txn.Precondition)
-	// Truncated records that a statement truncated the rows of the table id
-	// of the tenant ten, or of every tenant for the zero ID. HasTruncated
-	// reports whether a statement of the transaction did so for the rows of
-	// ten, and the transaction wrote no row of the table since.
-	Truncated(id catalog.ObjectID, ten tenant.ID)
+	// Truncated records that a statement truncated the rows of the table def
+	// of the tenant ten, or of every tenant for the zero ID, after it
+	// checked the links that point to it in def. HasTruncated reports
+	// whether a statement of the transaction did so for the rows of ten, and
+	// the transaction wrote no row of the table since.
+	Truncated(def *catalog.Table, ten tenant.ID)
 	HasTruncated(id catalog.ObjectID, ten tenant.ID) bool
 	// Lookup returns the value at key, as Get does, and adds nothing to the
 	// reads of the transaction.

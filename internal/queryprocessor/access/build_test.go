@@ -237,7 +237,9 @@ func TestBuilderProjectsAStructByTheIDsOfItsFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	tbl := Table{Def: def, Name: "public.places"}
-	place := func(fields ...types.Value) types.Value { return types.ArrayValue([]types.Value{types.StructValue(fields)}) }
+	place := func(fields ...types.Value) types.Value {
+		return types.ArrayValue([]types.Value{types.StructValue(fields)})
+	}
 	row := encoded(t, tbl, []types.Value{types.Int64Value(1), place(types.StringValue("Kyoto"), types.StringValue("600"))})
 
 	evolved := def.Clone()
@@ -682,7 +684,7 @@ func TestBuildAgainFillsAnAddedColumnByWhetherTheRowWasInserted(t *testing.T) {
 		if !types.Equal(values[4], want) {
 			t.Errorf("the row %d has %v in the added column, want %v", id, values[4], want)
 		}
-		if bytes.Contains(state[string(key)], []byte{5, byte(len("a")+1), 'a'}) || bytes.Contains(state[string(key)], []byte{5, byte(len("b")+1), 'b'}) {
+		if bytes.Contains(state[string(key)], []byte{5, byte(len("a") + 1), 'a'}) || bytes.Contains(state[string(key)], []byte{5, byte(len("b") + 1), 'b'}) {
 			t.Errorf("the row %d keeps the value of the dropped column note", id)
 		}
 	}
@@ -720,6 +722,29 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	w.apply(t, Change{New: encoded(t, tbl, itemRow(r, 9))})
 	if _, _, err := w.commit(t, linked(tbl.Def)); err != nil {
 		t.Errorf("BuildAgain after an INSERT and an UPDATE of the key: %v", err)
+	}
+}
+
+// A truncation checked the links that point to its table in the definition
+// at its snapshot. Truncation fails with txn.ErrNewRule for a definition
+// with a link that that definition does not have, and passes a definition
+// with the same links or fewer.
+func TestTruncationFailsOnALinkThatTheTruncationDidNotCheck(t *testing.T) {
+	def := items(t).Def
+	fewer := linked(def)
+	fewer.IncomingLinks = nil
+	for _, c := range []struct {
+		name     string
+		old, def *catalog.Table
+		want     error
+	}{
+		{"the same links", def, renamed(def), nil},
+		{"a new link", def, linked(def), txn.ErrNewRule},
+		{"a dropped link", linked(def), fewer, nil},
+	} {
+		if err := (Builder{}).Truncation(c.old, c.def); !errors.Is(err, c.want) || (err == nil) != (c.want == nil) {
+			t.Errorf("%s: Truncation = %v, want %v", c.name, err, c.want)
+		}
 	}
 }
 

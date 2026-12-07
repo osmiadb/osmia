@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // fromRows is a table in a test whose put replaces the row at from.
@@ -19,11 +20,13 @@ type fromRows struct {
 }
 
 func (r fromRows) Def() *catalog.Table { return r.def }
-func (r fromRows) From() []byte         { return r.from }
+func (r fromRows) From() []byte        { return r.from }
 
 // changeRecorder is a Builder that keeps the changes of the rows of each table
 // that it builds, and writes nothing.
-type changeRecorder struct{ changes map[catalog.ObjectID][]RowChange }
+type changeRecorder struct {
+	changes map[catalog.ObjectID][]RowChange
+}
 
 func (r *changeRecorder) Rows(_ Rows, def *catalog.Table, changes []RowChange, _ func([]byte) ([]byte, bool, error), _ RowWriter) error {
 	if r.changes == nil {
@@ -38,6 +41,8 @@ func (*changeRecorder) Append(_, _ *catalog.Table, _ string, value []byte) ([]by
 }
 
 func (*changeRecorder) Counter(*catalog.Table, []byte) (bool, error) { return true, nil }
+
+func (*changeRecorder) Truncation(_, _ *catalog.Table) error { return nil }
 
 // withoutColumn returns the definition of the table id with the n INT64
 // columns of definition, without the column of the ID col, as after DROP
@@ -220,5 +225,55 @@ func TestBuildAgainKeepsTheMarksOfTheCountersThatTheCatalogKeeps(t *testing.T) {
 	want := [][]byte{catalog.IDCounterKey(), mark(8).Key}
 	if !slices.EqualFunc(keys, want, bytes.Equal) {
 		t.Errorf("the marks built again are of the keys %x, want %x", keys, want)
+	}
+}
+
+// withLink returns the definition of the table id with the n INT64 columns
+// of definition, and a link of the table 8 that points to it.
+func withLink(t *testing.T, id catalog.ObjectID, n int) []string {
+	t.Helper()
+	d := tableOf(t, id, n).Clone()
+	d.AddIncomingLink(catalog.IncomingLink{Table: 8, Column: 1, TableName: "public.u"})
+	value, err := catalog.EncodeDescriptor(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []string{string(catalog.DescriptorKey(id)), string(value)}
+}
+
+// A truncation checked the links that pointed to its table at the snapshot.
+// A link that the definition of the commit adds is a rule that the commit
+// checks only with reads, so the commit conflicts on the definition of the
+// table, with the statement that truncated it, also after the transaction
+// wrote a row of the table again, and also when it wrote no row of a table.
+// A change of the definition that adds no link is no conflict.
+func TestACommitAfterANewLinkOnATruncatedTableConflicts(t *testing.T) {
+	def := tableOf(t, 7, 2)
+	for _, again := range []bool{false, true} {
+		tx := New(newSnapshot(3, definition(t, 7, 2)...), &counter{}, request(t))
+		tx.Statement(0)
+		tx.UseTable(7, "public", "t")
+		tx.Truncated(def, tenant.ID{})
+		rows := keyspace.TableRowGroupSpan(7)
+		tx.DeleteRange(rows.Start, rows.End)
+		if again {
+			tx.Statement(1)
+			tx.PutRow(append(slices.Clone(rows.Start), 1), []byte("v"), fromRows{def: def})
+			if tx.HasTruncated(7, tenant.ID{}) {
+				t.Fatal("HasTruncated after a write of a row of the table: true")
+			}
+		}
+		req, _, err := tx.Request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.BuildAgain(req, newSnapshot(9, definition(t, 7, 3)...), catalog.NewVersions().Take(6), shapes{}); err != nil {
+			t.Errorf("again %v: BuildAgain after a change of the definition with no new link: %v", again, err)
+		}
+		_, err = tx.BuildAgain(req, newSnapshot(9, withLink(t, 7, 2)...), catalog.NewVersions().Take(6), shapes{})
+		d, ok := errors.AsType[DefinitionChanged](err)
+		if !ok || d.Read.Step != 0 || !d.Read.Named || d.Read.Name.Object != "t" || !d.Read.Name.Definition {
+			t.Errorf("again %v: BuildAgain after a new link on the truncated table = %v, want DefinitionChanged on the definition of t at the statement 0", again, err)
+		}
 	}
 }

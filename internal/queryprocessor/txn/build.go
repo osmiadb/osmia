@@ -36,13 +36,15 @@ import (
 // makes the commit conflict on the definition of the table, as a drop of
 // the table does: the batch runs again on a newer snapshot, and an
 // interactive transaction fails with TX_CONFLICT. One such change is a rule
-// that the new definition puts on the writes of the transaction, such as a
-// link that points to a table whose rows the transaction removed. The other
-// is a dropped column that a statement of the transaction read: in the
-// order of the commits, the statement runs after the drop, and fails. A
-// dropped column that a statement wrote fails the commit with
-// OBJECT_NOT_FOUND, as the statement would fail after the drop, and the
-// transaction does not run again.
+// that the new definition puts on the writes of the transaction, of each
+// kind: a link that points to a table whose rows the transaction removed by
+// their keys, or whose rows it truncated, which the statement checked with
+// the links of the definition at the snapshot. The other is a dropped
+// column that a statement of the transaction read: in the order of the
+// commits, the statement runs after the drop, and fails. A dropped column
+// that a statement wrote fails the commit with OBJECT_NOT_FOUND, as the
+// statement would fail after the drop, and the transaction does not run
+// again.
 
 // RowChange is the last write of a transaction to the key of a row of one
 // table, which BuildAgain gives a Builder.
@@ -90,6 +92,11 @@ type Builder interface {
 	// counter of an AUTO_INCREMENT column, or the counter of the row IDs
 	// of the table.
 	Counter(def *catalog.Table, key []byte) (bool, error)
+	// Truncation fails with ErrNewRule when def has a rule on the
+	// truncation of the rows of the table that old, the definition that
+	// the truncation checked, does not have, and that a commit checks only
+	// with reads.
+	Truncation(old, def *catalog.Table) error
 }
 
 // ErrNewRule is the failure of Builder.Rows for a definition with a rule on
@@ -267,6 +274,45 @@ func (t *Tx) firstUse(id catalog.ObjectID) int {
 		}
 	}
 	return -1
+}
+
+// truncatedDef is a table whose rows a statement truncated: the definition
+// whose links the statement checked, and the statement.
+type truncatedDef struct {
+	def  *catalog.Table
+	step int
+}
+
+// checkTruncations fails with DefinitionChanged when the definition in c of
+// a table whose rows a statement of t truncated has a rule on the
+// truncation that the definition that the statement checked does not have,
+// as b tells. A table that c does not have is the drop of the table, which
+// conflicts on its definition.
+func (t *Tx) checkTruncations(c catalog.Reader, b Builder) error {
+	for _, d := range t.truncatedDefs {
+		desc, found, err := c.Descriptor(d.def.ID)
+		if err != nil {
+			return err
+		}
+		def, ok := desc.(*catalog.Table)
+		if !found || !ok {
+			continue
+		}
+		same, err := sameDefinition(d.def, def)
+		if err != nil {
+			return err
+		}
+		if same {
+			continue
+		}
+		if err := b.Truncation(d.def, def); err != nil {
+			if errors.Is(err, ErrNewRule) {
+				return DefinitionChanged{Read: t.definitionRead(d.def.ID, d.step)}
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // rowGroup is the writes of the rows of one table by a transaction, in the

@@ -149,8 +149,11 @@ type Tx struct {
 	onlyRecord bool
 	// truncated holds the tables whose rows a statement of tx truncated,
 	// and of which tx wrote no row after that, with the tenants of the rows
-	// that it truncated.
-	truncated map[catalog.ObjectID]truncation
+	// that it truncated. truncatedDefs holds each table whose rows a
+	// statement of tx truncated, with the definition whose links the
+	// statement checked, and the first such statement.
+	truncated     map[catalog.ObjectID]truncation
+	truncatedDefs []truncatedDef
 	// columnar holds the writes of tx to the Append-Only tables.
 	columnar columnarWrites
 	// lead gives the object IDs of the new objects of tx, and the numbers
@@ -689,7 +692,7 @@ func (t *Tx) PutRow(key, value []byte, rows Rows) {
 		t.wrote(logentry.TablePut{Key: key})
 	}
 	for id := range t.truncated {
-			if span := keyspace.TableRowGroupSpan(uint64(id)); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
+		if span := keyspace.TableRowGroupSpan(uint64(id)); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
 			delete(t.truncated, id)
 		}
 	}
@@ -704,9 +707,15 @@ type truncation struct {
 }
 
 // Truncated records that a statement of t truncated the rows of the table
-// id of the tenant ten, or of every tenant for the zero ID. A later write of
-// a row of the table ends the record.
-func (t *Tx) Truncated(id catalog.ObjectID, ten tenant.ID) {
+// def of the tenant ten, or of every tenant for the zero ID, after it checked
+// the links that point to the table in def. A later write of a row of the
+// table ends the record of HasTruncated. t keeps def for its commit, as
+// BuildAgain says.
+func (t *Tx) Truncated(def *catalog.Table, ten tenant.ID) {
+	id := def.ID
+	if !slices.ContainsFunc(t.truncatedDefs, func(d truncatedDef) bool { return d.def.ID == id }) {
+		t.truncatedDefs = append(t.truncatedDefs, truncatedDef{def: def, step: t.step})
+	}
 	if t.truncated == nil {
 		t.truncated = map[catalog.ObjectID]truncation{}
 	}

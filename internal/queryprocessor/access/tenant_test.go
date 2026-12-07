@@ -204,7 +204,7 @@ func (m *memTxn) Wrote([]byte) bool                             { return false }
 func (m *memTxn) CatalogBytes() (int64, error)                  { return catalog.Scan(m.scan).Bytes() }
 func (m *memTxn) Lookup(key []byte) ([]byte, bool, error)       { return m.get(key) }
 func (m *memTxn) Require(_ txn.Precondition)                    {}
-func (m *memTxn) Truncated(catalog.ObjectID, tenant.ID)         {}
+func (m *memTxn) Truncated(*catalog.Table, tenant.ID)           {}
 func (m *memTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
 func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 	t.Helper()

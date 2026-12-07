@@ -545,7 +545,7 @@ func (q *queryRead) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Valu
 func (q *queryRead) Require(txn.Precondition) { q.wroteOnce() }
 
 // Truncated records nothing, because a query truncates no table.
-func (q *queryRead) Truncated(catalog.ObjectID, tenant.ID) { q.wroteOnce() }
+func (q *queryRead) Truncated(*catalog.Table, tenant.ID) { q.wroteOnce() }
 
 // HasTruncated reports false, because a query truncates no table.
 func (q *queryRead) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }

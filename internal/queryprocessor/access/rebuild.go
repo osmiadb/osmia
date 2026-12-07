@@ -168,6 +168,16 @@ func (b Builder) defaults(def, old *catalog.Table, values []types.Value) error {
 	return nil
 }
 
+// Truncation fails with txn.ErrNewRule when def has a link that points to
+// the table that old, the definition whose links a TRUNCATE TABLE checked,
+// does not have: the commit checks the link only with a read.
+func (Builder) Truncation(old, def *catalog.Table) error {
+	if addsLink(old, def) {
+		return txn.ErrNewRule
+	}
+	return nil
+}
+
 // addsLink reports whether def has a link that points to the table that old
 // does not have.
 func addsLink(old, def *catalog.Table) bool {

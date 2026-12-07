@@ -42,7 +42,7 @@ func definition(t *testing.T, id catalog.ObjectID, n int) []string {
 type shapeRows struct{ def *catalog.Table }
 
 func (r shapeRows) Def() *catalog.Table { return r.def }
-func (r shapeRows) From() []byte         { return nil }
+func (r shapeRows) From() []byte        { return nil }
 
 // shapes is the Builder of the rows of shapeRows: it builds the key and the
 // value of each row again with the number of the columns of the new
@@ -74,6 +74,15 @@ func (shapes) Append(_, _ *catalog.Table, _ string, value []byte) ([]byte, error
 }
 
 func (b shapes) Counter(def *catalog.Table, _ []byte) (bool, error) { return def.ID != b.drop, nil }
+
+// Truncation fails with ErrNewRule when def has more links that point to
+// the table than old.
+func (shapes) Truncation(old, def *catalog.Table) error {
+	if len(def.IncomingLinks) > len(old.IncomingLinks) {
+		return ErrNewRule
+	}
+	return nil
+}
 
 // tableOf returns the definition of the table with the ID id and n INT64
 // columns, as definition encodes it.

@@ -261,3 +261,16 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 		t.Errorf("LoseUnsynced crash at load end boundary %d reported %v, want TX-1, or a stop with data_corrupted of a state past the end of the WAL", loadEnd, vs)
 	}
 }
+
+// TestColumnarFlipOfAServerAfterALoadThatTruncatesTheAppendOnlyTables
+// changes a bit of a part of the Columnar Store with a seed whose load
+// truncates both Append-Only tables, so that they hold no row after the
+// workers. The life with the load still leaves a part, the run changes one
+// of its bits, and the checks pass.
+func TestColumnarFlipOfAServerAfterALoadThatTruncatesTheAppendOnlyTables(t *testing.T) {
+	const seed = 12707613691737912609
+	res := runServerFaultLives(t, serverRun{seed: seed, lives: planServerColumnarFlip(seed)})
+	if res.Scenes[SceneColumnarByteChanged] != 1 {
+		t.Errorf("the run changed %d bits of parts of the columnar store, want 1", res.Scenes[SceneColumnarByteChanged])
+	}
+}

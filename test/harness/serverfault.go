@@ -109,6 +109,10 @@ type serverLife struct {
 	// the life starts, as engineFlip changes a file of the storage engine.
 	// It needs restore.
 	columnarFlip *Flip
+	// partRows makes a life with load send the batch txLoad.partRows after
+	// the workers, so that its stop leaves rows of an Append-Only table in a
+	// part of the Columnar Store.
+	partRows bool
 	// clockAt, when it is not zero, stops the clock of the operating
 	// system, as the server reads it, at this time before the server opens
 	// its storage. It needs the test-only build.
@@ -636,10 +640,30 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		}
 		l.fillers++
 	}
+	if life.partRows {
+		if err := l.sendPartRows(ctx, p); err != nil {
+			return 0, err
+		}
+	}
 	if !fault {
 		return 0, nil
 	}
 	return 0, l.fill(ctx, p, injected)
+}
+
+// sendPartRows sends the batch txLoad.partRows to the server process p,
+// and returns an error when the batch does not succeed.
+func (l *serverLives) sendPartRows(ctx context.Context, p *serverProcess) error {
+	before := len(l.rec.history())
+	if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{l.plan.partRows}, l.rec); err != nil {
+		return err
+	}
+	for _, ev := range l.rec.history()[before:] {
+		if ev.Type != typeInvoke && ev.Type != typeStep && ev.Type != string(OK) {
+			return fmt.Errorf("the batch of the rows of a part of the columnar store did not succeed: %s", ev.Error)
+		}
+	}
+	return nil
 }
 
 // fill sends the batches after the workers of the load to the server

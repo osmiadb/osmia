@@ -432,7 +432,7 @@ func TestUnnestGivesARowForEachElement(t *testing.T) {
 // does an Array that gives no type of its elements. Another number of
 // arguments, and a name that no function in FROM has, fail with SQL_SYNTAX.
 // unnest reads the tables before it, and not the tables after it.
-// dead_letters() and scheduled_events() fail with UNIMPLEMENTED.
+// dead_letters() fails with UNIMPLEMENTED.
 func TestAnUnnestThatIsNoStatementFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -466,7 +466,6 @@ func TestAnUnnestThatIsNoStatementFails(t *testing.T) {
 				{unknown, at("SQL_SYNTAX", unknown, "explode")},
 				{"SELECT tag FROM unnest(l.tags) AS tag", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "l"}}},
 				{"SELECT 1 FROM dead_letters('c')", failure{code: connect.CodeUnimplemented}},
-				{"SELECT 1 FROM scheduled_events('s')", failure{code: connect.CodeUnimplemented}},
 			} {
 				cl.fails(t, q.want, sqlStep(q.sql))
 			}

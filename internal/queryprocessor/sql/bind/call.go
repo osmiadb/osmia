@@ -525,8 +525,8 @@ func argTypeOf(a sqltypes.Arg) argType {
 			lenient: true,
 		}
 	case sqltypes.ArgRuleColumn, sqltypes.ArgRuleConsumer, sqltypes.ArgRuleStream:
-		// Only the functions that this server does not run take these
-		// parameters, so the call fails in its kernel.
+		// The argument is a name, which the kernel of the function reads
+		// from the text of the call.
 		return argType{readWritten: func(syntax.Expr) (*Expr, error) { return nil, nil }}
 	}
 	panic(fmt.Sprintf("bind: the parameter has the rule %d, which is no rule of the list", rule))

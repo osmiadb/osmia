@@ -19,7 +19,7 @@ type FromItem struct {
 }
 
 // Source is what gives the rows of an item of FROM: *Table, *Stream,
-// *SystemView, *Unnest, or *WithRef.
+// *ScheduledEvents, *SystemView, *Unnest, or *WithRef.
 type Source interface {
 	source()
 }

@@ -88,8 +88,9 @@ func emit(stream logentry.StreamID, position uint64, events ...string) logentry.
 }
 
 // smallSegments makes a segment of the Stream layer end after about two
-// events, so that the tests write many segments.
-const smallSegments = 40
+// events, so that the tests write many segments: a segment has a header of
+// 32 bytes, and a record has 16 bytes and the event.
+const smallSegments = 80
 
 // openMachine opens a Machine in the directory "state" on fsys, with the
 // segment size size of the Stream layer. It closes the Machine at the end of

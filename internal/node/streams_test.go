@@ -23,7 +23,8 @@ import (
 )
 
 // streamNode opens a node in memory on clk, with the metrics in reg when it
-// is not nil, and leads. It closes the node at the end of the test.
+// is not nil, and leads. It returns when every goroutine of the node waits.
+// It closes the node at the end of the test.
 func streamNode(t *testing.T, clk clock.Clock, reg *metrics.Registry) *Node {
 	t.Helper()
 	h, _, codes := testHalter()
@@ -42,6 +43,11 @@ func streamNode(t *testing.T, clk clock.Clock, reg *metrics.Registry) *Node {
 	if _, err := n.Lead(t.Context()); err != nil {
 		t.Fatalf("lead: %v", err)
 	}
+	// Lead starts the removal of the expired idempotency records, whose
+	// first round takes a snapshot of every Data Shard. A snapshot after the
+	// next expiry wakes the pass, so the round ends here, before a test moves
+	// the clock.
+	synctest.Wait()
 	return n
 }
 
@@ -198,7 +204,10 @@ func readStream(t *testing.T, sh *shardUnit, id catalog.ObjectID) streamOn {
 		t.Fatal(err)
 	}
 	if found {
-		s.end, s.runs = root.End, root.Deleted.Runs()
+		s.end = root.End
+		for range root.Deleted.Ranges() {
+			s.runs++
+		}
 		raw, _, err := v.Get(keyspace.StreamEndKey(uint64(id)))
 		if err != nil {
 			t.Fatal(err)
@@ -369,8 +378,8 @@ func TestThePassRetiresThePositionsThatTruncateLeft(t *testing.T) {
 		truncate(a)
 		pass()
 		got = readStream(t, sh, id)
-		if got.runs != 1 || len(got.live) != 0 || got.endLen > 8+6 {
-			t.Errorf("after the retirement, the stream has %d runs of deleted positions, the events at %v, and an end of %d bytes, want 1 run, none, and at most %d bytes", got.runs, got.live, got.endLen, 8+6)
+		if got.runs != 1 || len(got.live) != 0 || got.endLen > 8+8 {
+			t.Errorf("after the retirement, the stream has %d runs of deleted positions, the events at %v, and an end of %d bytes, want 1 run, none, and at most %d bytes", got.runs, got.live, got.endLen, 8+8)
 		}
 		for range 50 {
 			emitEvents(t, n, id, def, b, 3)
@@ -378,8 +387,8 @@ func TestThePassRetiresThePositionsThatTruncateLeft(t *testing.T) {
 			pass()
 		}
 		got = readStream(t, sh, id)
-		if got.runs != 1 || got.endLen > 8+6 {
-			t.Errorf("after a long run of truncations and retirements, the stream has %d runs of deleted positions and an end of %d bytes, want 1 run in at most %d bytes", got.runs, got.endLen, 8+6)
+		if got.runs != 1 || got.endLen > 8+8 {
+			t.Errorf("after a long run of truncations and retirements, the stream has %d runs of deleted positions and an end of %d bytes, want 1 run in at most %d bytes", got.runs, got.endLen, 8+8)
 		}
 		before := committed(n)
 		pass()
@@ -766,6 +775,9 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 			if _, err := n.Lead(t.Context()); err != nil {
 				t.Fatalf("lead: %v", err)
 			}
+			// The first removal of the expired idempotency records ends
+			// before the test moves the clock, as in streamNode.
+			synctest.Wait()
 			return n
 		}
 		n := open()

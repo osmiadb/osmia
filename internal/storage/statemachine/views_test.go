@@ -483,7 +483,7 @@ func checkRemoved(t *testing.T, fsys vfs.FS) {
 		t.Errorf("the dropped stream 3 still has the files %v", got)
 	}
 	for _, r := range []struct{ stream, first uint64 }{{1, 0}, {1, 2}, {1, 4}, {2, 0}} {
-		if name := fmt.Sprintf("%020d.seg", r.first); slices.Contains(got[fmt.Sprintf("%020d", r.stream)], name) {
+		if name := fmt.Sprintf("%020d-%08x.seg", r.first, 0); slices.Contains(got[fmt.Sprintf("%020d", r.stream)], name) {
 			t.Errorf("stream %d still has its retired segment %s: %v", r.stream, name, got)
 		}
 	}
@@ -566,8 +566,8 @@ func TestTheEndOfAStreamStaysShortAfterTheGapsAreDeleted(t *testing.T) {
 		bounds = append(bounds, i, i+1)
 	}
 	applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{deleteEvents(1, bounds...)}})
-	if size := endSize(); size > 8+6 {
-		t.Errorf("after the gaps were deleted, the end has %d bytes, want at most %d", size, 8+6)
+	if size := endSize(); size > 8+8 {
+		t.Errorf("after the gaps were deleted, the end has %d bytes, want at most %d", size, 8+8)
 	}
 	if err := m.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)

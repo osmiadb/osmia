@@ -30,12 +30,13 @@ func (u *usedColumns) UseColumns(def *catalog.Table, schema, object string, use 
 }
 
 // A statement records the columns of its table that it reads: the columns
-// that its expressions name, also through SELECT * and RETURNING, and each
-// column that it writes by its name: the targets of an INSERT, of its DO
-// UPDATE, and of an UPDATE. A DELETE writes no column. An INSERT also
-// records the columns whose DEFAULT it uses, the columns that it leaves out
-// but the generated ones, and an INSERT and an UPDATE record each generated
-// column, whose expression they compute.
+// that its expressions name, also through SELECT * and RETURNING, and the
+// columns that the expressions of the generated columns that it computes
+// read. It records each column that it writes by its name: the targets of
+// an INSERT, of its DO UPDATE, and of an UPDATE. A DELETE writes no column.
+// An INSERT also records the columns whose DEFAULT it uses, the columns
+// that it leaves out but the generated ones, and an INSERT and an UPDATE
+// record each generated column, whose expression they compute.
 func TestAStatementUsesTheColumnsThatItNames(t *testing.T) {
 	tbl := catalog.NewTable(7)
 	for _, c := range []catalog.Column{{Name: "id", Type: types.Of(types.Int64)}, {Name: "k", Type: types.Of(types.String)}, {Name: "v", Type: types.Of(types.Int64)}, {Name: "w", Type: types.Of(types.String)}, {Name: "g", Type: types.Of(types.Int64)}} {
@@ -56,11 +57,11 @@ func TestAStatementUsesTheColumnsThatItNames(t *testing.T) {
 		{"SELECT v FROM t WHERE w = 'x'", txn.ColumnUse{Read: ids{3, 4}}},
 		{"SELECT * FROM t", txn.ColumnUse{Read: ids{1, 2, 3, 4, 5}}},
 		{"SELECT count(*) FROM t", txn.ColumnUse{}},
-		{"UPDATE t SET v = 1 WHERE w = 'x'", txn.ColumnUse{Read: ids{4}, Written: ids{3}, Generated: ids{5}}},
-		{"INSERT INTO t (id, k, v, w) VALUES (1, 'a', 2, 'b') RETURNING w", txn.ColumnUse{Read: ids{4}, Written: ids{1, 2, 3, 4}, Generated: ids{5}}},
-		{"INSERT INTO t (id, k, v, w) VALUES (1, 'a', 2, 'b') ON CONFLICT (id) DO UPDATE SET w = 'c'", txn.ColumnUse{Written: ids{1, 2, 3, 4, 4}, Generated: ids{5}}},
-		{"INSERT INTO t (id, k) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = 3", txn.ColumnUse{Written: ids{1, 2, 3}, Defaults: ids{3, 4}, Generated: ids{5}}},
-		{"INSERT INTO t (id, k) SELECT id, k FROM t", txn.ColumnUse{Read: ids{1, 2}, Written: ids{1, 2}, Defaults: ids{3, 4}, Generated: ids{5}}},
+		{"UPDATE t SET v = 1 WHERE w = 'x'", txn.ColumnUse{Read: ids{3, 4}, Written: ids{3}, Generated: ids{5}}},
+		{"INSERT INTO t (id, k, v, w) VALUES (1, 'a', 2, 'b') RETURNING w", txn.ColumnUse{Read: ids{3, 4}, Written: ids{1, 2, 3, 4}, Generated: ids{5}}},
+		{"INSERT INTO t (id, k, v, w) VALUES (1, 'a', 2, 'b') ON CONFLICT (id) DO UPDATE SET w = 'c'", txn.ColumnUse{Read: ids{3}, Written: ids{1, 2, 3, 4, 4}, Generated: ids{5}}},
+		{"INSERT INTO t (id, k) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = 3", txn.ColumnUse{Read: ids{3}, Written: ids{1, 2, 3}, Defaults: ids{3, 4}, Generated: ids{5}}},
+		{"INSERT INTO t (id, k) SELECT id, k FROM t", txn.ColumnUse{Read: ids{1, 2, 3}, Written: ids{1, 2}, Defaults: ids{3, 4}, Generated: ids{5}}},
 		{"DELETE FROM t WHERE k = 'a'", txn.ColumnUse{Read: ids{2}}},
 	} {
 		u := &usedColumns{}

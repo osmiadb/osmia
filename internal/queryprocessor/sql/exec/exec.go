@@ -303,7 +303,8 @@ func newRun(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, 
 // useTables records that the statement of the plan p uses the definition of
 // each table and of each Stream that it scans, and of each table that a
 // path of it reads. It records the columns of each of those tables that the
-// statement reads, and of the table of an INSERT, which RETURNING reads, and
+// statement reads, and of the table of an INSERT, which RETURNING reads,
+// with the columns that the expressions of the generated columns read, and
 // the columns that an INSERT or an UPDATE writes: the columns that the
 // statement names, whose drop makes the statement fail with
 // OBJECT_NOT_FOUND in the order of the commits. It also records the columns

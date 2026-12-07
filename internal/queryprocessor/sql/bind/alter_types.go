@@ -726,7 +726,7 @@ func (p zoneProbe) reads(e syntax.Expr, generated int) bool {
 	for i, t := range p.tables {
 		seen := map[syntax.Expr]*Expr{}
 		b := &binder{catalog: p.b.catalog, tenant: p.b.tenant, observe: func(e syntax.Expr, x *Expr) { seen[e] = x }}
-		sc := rowScope(t, p.short)
+		sc := rowScope(t, p.short, nil)
 		var err error
 		if generated >= 0 {
 			_, err = b.assigned(e, t.Columns[generated], sc)

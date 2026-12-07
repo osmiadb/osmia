@@ -232,3 +232,90 @@ func TestAChangeOfAPartDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) 
 		}
 	}))
 }
+
+// createStructJSON is a table whose generated column g turns the Struct s
+// into JSON.
+const createStructJSON = "CREATE TABLE gj (id INT64, v STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), g Nullable(JSON) AS (CAST(s AS JSON)) STORED, PRIMARY KEY (id))"
+
+// structJSONSetUp creates the table gj with its row 1.
+func structJSONSetUp(t *testing.T, cl *client) {
+	t.Helper()
+	cl.execDDL(t, sqlStep(createStructJSON))
+	cl.batch(t, sqlStep("INSERT INTO gj (id, v, s) VALUES (1, 'a', STRUCT(1 AS a, 'x' AS b))"))
+}
+
+// structJSONChanges are the field actions on s, each with the value of g
+// that a write of the row 1 after the action computes.
+var structJSONChanges = []struct{ name, change, want string }{
+	{"RENAME FIELD", "ALTER TABLE gj ALTER COLUMN s RENAME FIELD b TO bb", `{"a":1,"bb":"x"}`},
+	{"ADD FIELD", "ALTER TABLE gj ALTER COLUMN s ADD FIELD c Nullable(STRING)", `{"a":1,"b":"x","c":null}`},
+	{"DROP FIELD", "ALTER TABLE gj ALTER COLUMN s DROP FIELD b", `{"a":1}`},
+}
+
+// structJSONWrites are writes of the row 1 that set v alone, and compute g
+// from s again.
+var structJSONWrites = []string{
+	"UPDATE gj SET v = 'c' WHERE id = 1",
+	"INSERT INTO gj (id, v) VALUES (1, 'c') ON CONFLICT (id) DO UPDATE SET v = 'c'",
+}
+
+// structJSONColumns are the columns of the query of the row of gj.
+var structJSONColumns = []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}, {Name: "g", Type: "Nullable(JSON)"}}
+
+// A statement reads the columns that the expression of each generated
+// column that it computes reads: an UPDATE, and the DO UPDATE of an
+// upsert, that set another column compute g from s again. A batch with
+// such a write, across a field action on s, runs again, and stores the
+// JSON of the new fields of s, as in the order of the commits.
+func TestAFieldActionRunsAgainABatchThatComputedAGeneratedColumnFromTheStruct(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: []configuration{configInMemory, configSingleNode},
+		sends:          batchOnly("the hold point is on the path of a batch"),
+		run: func(t *testing.T, c combination) {
+			s, control := startControlledIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			for _, w := range structJSONWrites {
+				for _, tc := range structJSONChanges {
+					structJSONSetUp(t, cl)
+					before := batchTxCounts(t, s)
+					got, _ := heldBatch(t, cl, control, sqlBatch(w), func() { cl.execDDL(t, sqlStep(tc.change)) })
+					if got.code != 0 {
+						t.Errorf("%s across %s = %v, want it to commit", w, tc.name, got)
+					}
+					cl.checkBoth(t, "SELECT id, v, g FROM gj", nil, structJSONColumns,
+						[]*osmiav1.Row{values(int64Value(1), stringValue("c"), jsonValue(tc.want))}, false)
+					if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {
+						t.Errorf("%s across %s: the server counted %v conflicts, want 1", w, tc.name, after.conflicts-before.conflicts)
+					}
+					cl.execDDL(t, sqlStep("DROP TABLE gj"))
+				}
+			}
+		},
+	})
+}
+
+// An interactive transaction that computed a generated column from a
+// Struct, which a field action changed after its begin, fails its commit
+// with TX_CONFLICT, and writes nothing.
+func TestAFieldActionConflictsWithATransactionThatComputedAGeneratedColumnFromTheStruct(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.gj"}}
+		for _, w := range structJSONWrites {
+			for _, tc := range structJSONChanges {
+				structJSONSetUp(t, cl)
+				tx := cl.begin(t, &osmiav1.BeginTx{})
+				tx.run(t, sqlStep(w))
+				cl.execDDL(t, sqlStep(tc.change))
+				checkFailure(t, "the commit of "+w+" across "+tc.name, tx.commit(t), conflict)
+				cl.checkBoth(t, "SELECT id, v, g FROM gj", nil, structJSONColumns,
+					[]*osmiav1.Row{values(int64Value(1), stringValue("a"), jsonValue(`{"a":1,"b":"x"}`))}, false)
+				cl.execDDL(t, sqlStep("DROP TABLE gj"))
+			}
+		}
+	}))
+}

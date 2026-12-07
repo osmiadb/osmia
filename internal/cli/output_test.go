@@ -129,3 +129,39 @@ func TestOutputRefusesAValueThatIsNotOfItsType(t *testing.T) {
 		}
 	}
 }
+
+// --format json gives each column a key that no other column of the row
+// has: a column without a name, or with the name of a column before it,
+// takes its name with "_" and its position, again while that key is taken.
+func TestJSONGivesEachColumnItsOwnKey(t *testing.T) {
+	tests := []struct {
+		names []string
+		want  string
+	}{
+		{[]string{"id", "note"}, `{"id":1,"note":2}`},
+		{[]string{"id", "id", ""}, `{"id":1,"id_2":2,"_3":3}`},
+		{[]string{"", ""}, `{"_1":1,"_2":2}`},
+		{[]string{"a", "a", "a_2"}, `{"a":1,"a_2_2":2,"a_2":3}`},
+		{[]string{"", "_1", "_1_1"}, `{"_1_1_1":1,"_1":2,"_1_1":3}`},
+		{[]string{"x", "", "x", "_2"}, `{"x":1,"_2_2":2,"x_3":3,"_2":4}`},
+	}
+	for _, tt := range tests {
+		cols := make([]*osmiav1.Column, len(tt.names))
+		row := make([]*osmiav1.Value, len(tt.names))
+		for i, n := range tt.names {
+			cols[i] = &osmiav1.Column{Name: n, Type: "INT64"}
+			row[i] = int64Value(int64(i + 1))
+		}
+		var b strings.Builder
+		w := newResultWriter(formatJSON, &b)
+		if err := w.columns(cols); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.row(row); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSuffix(b.String(), "\n"); got != tt.want {
+			t.Errorf("the columns %q give %s, want %s", tt.names, got, tt.want)
+		}
+	}
+}

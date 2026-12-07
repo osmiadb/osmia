@@ -72,3 +72,47 @@ func TestSQLBeginForTenant(t *testing.T) {
 		t.Errorf("the tenant IDs of the rows are %v, want %v", tenants, want)
 	}
 }
+
+// In a BEGIN without a tenant ID, DDL and authentication statements commit
+// together at COMMIT: all of them, or none of them. A statement of another
+// class among them fails at once, before COMMIT.
+func TestSQLCommitsDDLStatementsTogether(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	tables := func(t *testing.T) []any {
+		t.Helper()
+		r := sqlCLI(t, s, "", "--format", "json", "-c", "SELECT table_name FROM system.tables WHERE table_name IN ('ddl_a', 'ddl_b', 'ddl_c') ORDER BY table_name")
+		r.wantExit(t, 0)
+		var names []any
+		for _, rec := range r.jsonRecords(t) {
+			names = append(names, rec["table_name"])
+		}
+		return names
+	}
+
+	r := sqlCLI(t, s, "", "--format", "json", "-c", "BEGIN; CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_b (id INT64, a REF(ddl_a), PRIMARY KEY (id)); COMMIT;")
+	r.wantExit(t, 0)
+	if got := len(r.jsonRecords(t)); got != 2 {
+		t.Errorf("the transaction wrote %d records, want one for each statement\nstdout:\n%s", got, r.stdout)
+	}
+	if got, want := tables(t), []any{"ddl_a", "ddl_b"}; !slices.Equal(got, want) {
+		t.Fatalf("after COMMIT, the tables are %v, want %v", got, want)
+	}
+
+	for name, tc := range map[string]struct {
+		script string
+		exit   int
+	}{
+		"a failure at COMMIT": {"BEGIN; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); COMMIT;", 1},
+		"a mixed statement":   {"BEGIN; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); INSERT INTO ddl_a (id) VALUES (1); COMMIT;", 1},
+		"ROLLBACK":            {"BEGIN; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); ROLLBACK;", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := sqlCLI(t, s, "", "-c", tc.script)
+			r.wantExit(t, tc.exit)
+			if got, want := tables(t), []any{"ddl_a", "ddl_b"}; !slices.Equal(got, want) {
+				t.Errorf("the tables are %v, want %v", got, want)
+			}
+		})
+	}
+}

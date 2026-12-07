@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -269,16 +270,51 @@ func interval(sec int64, nanos int32) (timeval.Interval, bool) {
 // that json_object makes of it. A Map whose keys are not STRING is an object
 // whose keys are the values of JSON of its keys, as strings. A statement that
 // returns no rows writes one object with the member "count". It writes
-// nothing for a statement of the CLI.
+// nothing for a statement of the CLI. The key of each member is the one
+// that jsonKeys gives the column.
 type jsonWriter struct {
 	w    io.Writer
 	cols []column
+	keys []string
 }
 
 func (j *jsonWriter) columns(cols []*osmiav1.Column) error {
 	var err error
-	j.cols, err = resultColumns(cols)
-	return err
+	if j.cols, err = resultColumns(cols); err != nil {
+		return err
+	}
+	j.keys = jsonKeys(j.cols)
+	return nil
+}
+
+// jsonKeys returns the key of each of the columns cols in an object of
+// --format json, so that no two columns have the same key. A column whose
+// name is not empty, and that no column before it has, takes its name. Each
+// other column, in their order, takes its name with "_" and its position
+// from 1, and adds them again while another column has that key. Thus the
+// columns of SELECT id, id, count(*) take the keys id, id_2, and _3.
+func jsonKeys(cols []column) []string {
+	keys := make([]string, len(cols))
+	used := make(map[string]bool, len(cols))
+	for i, c := range cols {
+		if c.name != "" && !used[c.name] {
+			keys[i] = c.name
+			used[c.name] = true
+		}
+	}
+	for i, c := range cols {
+		if keys[i] != "" {
+			continue
+		}
+		suffix := "_" + strconv.Itoa(i+1)
+		k := c.name + suffix
+		for used[k] {
+			k += suffix
+		}
+		keys[i] = k
+		used[k] = true
+	}
+	return keys
 }
 
 func (j *jsonWriter) row(values []*osmiav1.Value) error {
@@ -291,7 +327,7 @@ func (j *jsonWriter) row(values []*osmiav1.Value) error {
 		if i > 0 {
 			b = append(b, ',')
 		}
-		b, err = jsontext.AppendQuote(b, c.name)
+		b, err = jsontext.AppendQuote(b, j.keys[i])
 		if err != nil {
 			return fmt.Errorf("the name of the column %d is not valid UTF-8", i+1)
 		}

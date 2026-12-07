@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
@@ -69,13 +70,32 @@ func TestReadPositionReadsFromTheNearestEntryOfTheIndex(t *testing.T) {
 			if err != nil || string(got) != ev {
 				t.Fatalf("ReadPosition(1, %d) = %d bytes, %v, want %d bytes", pos, len(got), err, len(ev))
 			}
-			if n, limit := read.Load(), int64(4<<10+12+12+len(ev)); n > limit {
+			if n, limit := read.Load(), int64(4<<10+12+16+len(ev)); n > limit {
 				t.Fatalf("ReadPosition(1, %d) read %d bytes, more than %d", pos, n, limit)
 			}
 		}
 	}
 	check(t, s)
 	check(t, open(t, fsys, opts, closeStore(t, s)))
+}
+
+// runs returns the number of the runs of the positions of b.
+func runs(b *bitmap.RoaringBitmap) int {
+	n := 0
+	for range b.Ranges() {
+		n++
+	}
+	return n
+}
+
+// deleted returns the bitmap of the positions of the ranges, each a start
+// and an end.
+func deleted(ranges ...[2]uint64) bitmap.RoaringBitmap {
+	var b bitmap.RoaringBitmap
+	for _, r := range ranges {
+		b.AddRange(r[0], r[1])
+	}
+	return b
 }
 
 // del deletes the ranges of the stream id at lsn.
@@ -141,8 +161,8 @@ func TestReclaimRemovesRetiredSegmentsInAnyOrder(t *testing.T) {
 		t.Errorf("Scan gave %q at %v, want no event", got, positions)
 	}
 	root, ok := s.Root(1)
-	if !ok || root.End != 7 || root.Deleted.Runs() != 1 || root.Deleted.Count() != 7 {
-		t.Errorf("Root = %+v, %v, want the end 7 and one run of 7 deleted positions", root.Deleted.Ranges(), ok)
+	if !ok || root.End != 7 || runs(&root.Deleted) != 1 || root.Deleted.Cardinality() != 7 {
+		t.Errorf("Root = %d, %d runs of %d positions, %v, want the end 7 and one run of 7 deleted positions", root.End, runs(&root.Deleted), root.Deleted.Cardinality(), ok)
 	}
 	// The stream gets new events in a new segment after its last one.
 	mustAppend(t, s, 1, 7, "e7", "e8", "e9")
@@ -255,8 +275,8 @@ func TestDeleteRefusesRangesThatItCannotDelete(t *testing.T) {
 			t.Errorf("%s: Delete succeeded, want an error", name)
 		}
 	}
-	if root, _ := s.Root(1); !root.Deleted.Empty() {
-		t.Errorf("after the refused deletes, the deleted positions are %v, want none", root.Deleted.Ranges())
+	if root, _ := s.Root(1); !root.Deleted.IsEmpty() {
+		t.Errorf("after the refused deletes, %d positions are deleted, want none", root.Deleted.Cardinality())
 	}
 	// A deleted position stays deleted, and a later Delete of it changes
 	// nothing.
@@ -290,11 +310,7 @@ func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
 		}
 		// The delete at LSN 4 left segment 4 with one position. The root
 		// names position 5 deleted too, as after a crash before Reclaim.
-		del45, err := stream.NewPositions([2]uint64{0, 7})
-		if err != nil {
-			t.Fatal(err)
-		}
-		root := map[uint64]stream.StreamRoot{1: {End: 7, Deleted: del45}}
+		root := map[uint64]stream.StreamRoot{1: {End: 7, Deleted: deleted([2]uint64{0, 7})}}
 		if err := stream.Cut(fsys, "streams", root, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
@@ -317,11 +333,7 @@ func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
 	})
 	t.Run("a stream with no segment and only deleted positions", func(t *testing.T) {
 		fsys := vfs.NewMem()
-		all, err := stream.NewPositions([2]uint64{0, 3})
-		if err != nil {
-			t.Fatal(err)
-		}
-		root := map[uint64]stream.StreamRoot{1: {End: 3, Deleted: all}}
+		root := map[uint64]stream.StreamRoot{1: {End: 3, Deleted: deleted([2]uint64{0, 3})}}
 		if err := stream.Cut(fsys, "streams", root, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
@@ -336,7 +348,8 @@ func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
 // TestTheRootStaysShortAfterRetirement deletes many positions apart from
 // each other, as a long run of TRUNCATE and expiry leaves them, and then
 // the positions between them, as retirement deletes them. The deleted
-// positions are then one run, and the encoding of the root is short.
+// positions are then one run, and the encoding of the root is short. A
+// deletion of a billion positions keeps it short.
 func TestTheRootStaysShortAfterRetirement(t *testing.T) {
 	s := open(t, vfs.NewMem(), small, nil)
 	const n = 2000
@@ -348,8 +361,8 @@ func TestTheRootStaysShortAfterRetirement(t *testing.T) {
 		del(t, s, 1, lsn, logentry.StreamPosRange{Start: i, End: i + 1})
 		lsn++
 	}
-	if root, _ := s.Root(1); root.Deleted.Runs() != n/2 {
-		t.Fatalf("after the deletes apart from each other, the root has %d runs, want %d", root.Deleted.Runs(), n/2)
+	if root, _ := s.Root(1); runs(&root.Deleted) != n/2 {
+		t.Fatalf("after the deletes apart from each other, the root has %d runs, want %d", runs(&root.Deleted), n/2)
 	}
 	for start := uint64(1); start < n-1; start += 200 {
 		var ranges []logentry.StreamPosRange
@@ -361,7 +374,15 @@ func TestTheRootStaysShortAfterRetirement(t *testing.T) {
 	}
 	reclaim(t, s, lsn, noView)
 	root, _ := s.Root(1)
-	if enc := root.Deleted.AppendEncoding(nil); root.Deleted.Runs() != 1 || len(enc) > 8 {
-		t.Errorf("after retirement, the root has %d runs in %d bytes, want 1 run in at most 8 bytes", root.Deleted.Runs(), len(enc))
+	if enc := root.Deleted.Encode(); runs(&root.Deleted) != 1 || len(enc) > 8 {
+		t.Errorf("after retirement, the root has %d runs in %d bytes, want 1 run in at most 8 bytes", runs(&root.Deleted), len(enc))
+	}
+	const billion = 1_000_000_000
+	big := open(t, vfs.NewMem(), small, map[uint64]stream.StreamRoot{1: {End: billion + 1, Deleted: deleted([2]uint64{0, billion + 1})}})
+	mustAppend(t, big, 1, billion+1, "a", "b")
+	del(t, big, 1, lsn+1, logentry.StreamPosRange{Start: billion + 2, End: billion + 3})
+	root, _ = big.Root(1)
+	if enc := root.Deleted.Encode(); runs(&root.Deleted) != 2 || len(enc) > 24 {
+		t.Errorf("after a billion deletions, the root has %d runs in %d bytes, want 2 runs in at most 24 bytes", runs(&root.Deleted), len(enc))
 	}
 }

@@ -19,9 +19,9 @@ import (
 // streams that the Store has now.
 const now = logentry.LSN(1 << 62)
 
-// small makes a segment hold two events of two bytes: a record of such an
-// event has 14 bytes.
-var small = stream.Options{SegmentSize: 40}
+// small makes a segment hold two events of two bytes: a segment has a
+// header of 32 bytes, and a record of such an event has 18 bytes.
+var small = stream.Options{SegmentSize: 80}
 
 // open opens a Store in the directory "streams" on fsys, with the roots of
 // the streams. It closes the Store at the end of the test, unless the test
@@ -138,7 +138,24 @@ func segments(t *testing.T, fsys vfs.FS, id uint64) []string {
 
 func streamDir(id uint64) string { return filepath.Join("streams", fmt.Sprintf("%020d", id)) }
 
-func segmentName(first uint64) string { return fmt.Sprintf("%020d.seg", first) }
+// segmentName returns the name of the file of generation 0 of the segment
+// whose first position is first.
+func segmentName(first uint64) string { return genName(first, 0) }
+
+// genName returns the name of the file of the generation gen of the segment
+// whose first position is first.
+func genName(first uint64, gen uint32) string { return fmt.Sprintf("%020d-%08x.seg", first, gen) }
+
+// The offsets in a segment file of two events of two bytes: the record of
+// the first event, its length, and its event, and the record of the second
+// event, which ends the file.
+const (
+	firstRecord  = 32
+	firstLength  = firstRecord + 8
+	firstEvent   = firstRecord + 12
+	secondRecord = firstRecord + 18
+	fileOfTwo    = secondRecord + 18
+)
 
 func TestAppendKeepsTheEventsOfEachStreamInOrder(t *testing.T) {
 	fsys := vfs.NewMem()
@@ -160,7 +177,7 @@ func TestAppendKeepsTheEventsOfEachStreamInOrder(t *testing.T) {
 		checkStream(t, s, 3)
 	}
 	check(t, s)
-	// A segment ends at 40 bytes. The event of 100 bytes has a segment of
+	// A segment ends at 80 bytes. The event of 100 bytes has a segment of
 	// its own.
 	if got, want := segments(t, fsys, 1), []string{segmentName(0), segmentName(2), segmentName(4), segmentName(5)}; !slices.Equal(got, want) {
 		t.Errorf("stream 1 has the segments %q, want %q", got, want)
@@ -208,16 +225,36 @@ func TestOpenRefusesFilesThatTheStoreDidNotWrite(t *testing.T) {
 		change func(t *testing.T, fsys *vfs.Mem)
 	}{
 		{"a segment that ends in a part of an event", func(t *testing.T, fsys *vfs.Mem) {
-			truncate(t, fsys, seg(2), 27)
+			truncate(t, fsys, seg(2), secondRecord+13)
 		}},
 		{"a segment that ends in a part of the length of an event", func(t *testing.T, fsys *vfs.Mem) {
+			truncate(t, fsys, seg(2), secondRecord+9)
+		}},
+		{"a segment that ends in its header", func(t *testing.T, fsys *vfs.Mem) {
 			truncate(t, fsys, seg(2), 20)
 		}},
 		{"a changed byte of an event", func(t *testing.T, fsys *vfs.Mem) {
-			writeAt(t, fsys, seg(2), []byte("X"), 12)
+			writeAt(t, fsys, seg(2), []byte("X"), firstEvent)
 		}},
 		{"a changed byte of a length", func(t *testing.T, fsys *vfs.Mem) {
-			writeAt(t, fsys, seg(2), []byte{0}, 7)
+			writeAt(t, fsys, seg(2), []byte{0}, firstLength+3)
+		}},
+		{"a changed byte of a position", func(t *testing.T, fsys *vfs.Mem) {
+			writeAt(t, fsys, seg(2), []byte{9}, firstRecord+7)
+		}},
+		{"a changed byte of the header", func(t *testing.T, fsys *vfs.Mem) {
+			writeAt(t, fsys, seg(2), []byte{9}, 13)
+		}},
+		{"a segment file of another generation", func(t *testing.T, fsys *vfs.Mem) {
+			if err := fsys.Rename(seg(2), filepath.Join(streamDir(1), genName(2, 1))); err != nil {
+				t.Fatalf("Rename: %v", err)
+			}
+		}},
+		{"two files of a segment", func(t *testing.T, fsys *vfs.Mem) {
+			create(t, fsys, filepath.Join(streamDir(1), genName(2, 1)))
+		}},
+		{"a file that a compaction left", func(t *testing.T, fsys *vfs.Mem) {
+			create(t, fsys, filepath.Join(streamDir(1), genName(2, 1)+".tmp"))
 		}},
 		{"a missing segment in the middle", func(t *testing.T, fsys *vfs.Mem) {
 			remove(t, fsys, seg(2))
@@ -270,7 +307,7 @@ func TestScanReportsCorruptedData(t *testing.T) {
 	fsys := vfs.NewMem()
 	s := open(t, fsys, small, nil)
 	mustAppend(t, s, 1, 0, "e0", "e1")
-	writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte("X"), 12)
+	writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte("X"), firstEvent)
 	var got []string
 	err := s.Scan(1, func(_ uint64, ev []byte) error {
 		got = append(got, string(ev))
@@ -383,7 +420,7 @@ func TestCutGoesBackToTheEnds(t *testing.T) {
 			mustAppend(t, s, 3, 0, "g0")
 			closeStore(t, s)
 			// A part of a record after the last whole event of stream 2.
-			writeAt(t, fsys, filepath.Join(streamDir(2), segmentName(0)), []byte{0, 0, 0}, 28)
+			writeAt(t, fsys, filepath.Join(streamDir(2), segmentName(0)), []byte{0, 0, 0}, fileOfTwo)
 
 			roots := ends(map[uint64]uint64{1: c.end, 2: 1, 4: 0})
 			if err := stream.Cut(fsys, "streams", roots, 0); err != nil {
@@ -440,7 +477,7 @@ func TestCutRefusesStreamsThatLostData(t *testing.T) {
 		name   string
 		change func(t *testing.T, fsys *vfs.Mem)
 	}{
-		{"a shorter segment", func(t *testing.T, fsys *vfs.Mem) { truncate(t, fsys, seg, 13) }},
+		{"a shorter segment", func(t *testing.T, fsys *vfs.Mem) { truncate(t, fsys, seg, firstEvent) }},
 		{"a missing segment", func(t *testing.T, fsys *vfs.Mem) { remove(t, fsys, seg) }},
 		{"a missing first segment", func(t *testing.T, fsys *vfs.Mem) {
 			remove(t, fsys, filepath.Join(streamDir(1), segmentName(0)))
@@ -478,7 +515,7 @@ func TestCutRefusesAChangedEventBeforeTheEnd(t *testing.T) {
 	s := open(t, fsys, small, nil)
 	mustAppend(t, s, 1, 0, "e0", "e1")
 	closeStore(t, s)
-	writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte{'x'}, 12)
+	writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte{'x'}, firstEvent)
 	if err := stream.Cut(fsys, "streams", ends(map[uint64]uint64{1: 2}), 0); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, stream.ErrMissingData) {
 		t.Fatalf("Cut returned %v, want an error with %v and without %v", err, diskerr.ErrDataCorrupted, stream.ErrMissingData)
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -81,18 +82,14 @@ func endKey(id uint64) string { return string(keyspace.StreamEndKey(id)) }
 func endValue(n int) string { return string(binary.BigEndian.AppendUint64(nil, uint64(n))) }
 
 // endOf returns the value of the key of the end of the stream id of md: the
-// end, and the runs of the deleted positions.
+// end, and the encoding of the deleted positions.
 func (md *model) endOf(t *testing.T, id uint64) string {
 	t.Helper()
-	var ranges [][2]uint64
+	var deleted bitmap.RoaringBitmap
 	for _, p := range slices.Sorted(maps.Keys(md.deleted[id])) {
-		ranges = append(ranges, [2]uint64{p, p + 1})
+		deleted.Add(p)
 	}
-	deleted, err := stream.NewPositions(ranges...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(deleted.AppendEncoding(binary.BigEndian.AppendUint64(nil, uint64(len(md.streams[id])))))
+	return string(append(binary.BigEndian.AppendUint64(nil, uint64(len(md.streams[id]))), deleted.Encode()...))
 }
 
 // apply applies the mutations of e to the model.

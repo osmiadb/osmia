@@ -65,6 +65,10 @@ func eventKeys(t *testing.T, stream uint64, tenant keyspace.Tenant, seq uint64, 
 			s, tn, a, q, err := keyspace.DecodeStreamByVisibleAtKey(b)
 			return same(s, tn, err) && a == at && q == seq
 		}},
+		{"unmatched", k(keyspace.StreamUnmatchedKey(stream, tenant, at, seq)), sp(keyspace.StreamUnmatchedSpan(stream, tenant)), func(b []byte) bool {
+			s, tn, a, q, err := keyspace.DecodeStreamUnmatchedKey(b)
+			return same(s, tn, err) && a == at && q == seq
+		}},
 		{"scheduled by id", k(keyspace.StreamSchedByIDKey(stream, tenant, id)), keyspace.Span{}, func(b []byte) bool {
 			s, tn, e, err := keyspace.DecodeStreamSchedByIDKey(b)
 			return same(s, tn, err) && e == id
@@ -160,24 +164,41 @@ func FuzzStreamMetaKeys(f *testing.F) {
 		copy(id[:], rawID)
 		age, sched := keyspace.StreamShardAgeKey(stream, at, n), keyspace.StreamShardSchedKey(stream, at, n)
 		minPos, stats := keyspace.StreamShardMinPosKey(stream, n, keyspace.StreamOwnerTenant), keyspace.StreamShardStatsKey(stream)
+		consumer := uint64(at)
+		heldPos := keyspace.StreamShardMinPosKey(stream, n, keyspace.StreamOwnerConsumer(consumer))
+		unmatched := keyspace.StreamShardUnmatchedKey(stream, at, n)
 		if s, a, q, err := keyspace.DecodeStreamShardAgeKey(age); err != nil || s != stream || a != at || q != n {
 			t.Fatalf("DecodeStreamShardAgeKey = %d, %d, %d, %v", s, a, q, err)
 		}
 		if s, a, q, err := keyspace.DecodeStreamShardSchedKey(sched); err != nil || s != stream || a != at || q != n {
 			t.Fatalf("DecodeStreamShardSchedKey = %d, %d, %d, %v", s, a, q, err)
 		}
-		if s, p, kind, err := keyspace.DecodeStreamShardMinPosKey(minPos); err != nil || s != stream || p != n || kind != keyspace.StreamOwnerTenant {
-			t.Fatalf("DecodeStreamShardMinPosKey = %d, %d, %d, %v", s, p, kind, err)
+		if s, p, owner, err := keyspace.DecodeStreamShardMinPosKey(minPos); err != nil || s != stream || p != n || owner != keyspace.StreamOwnerTenant {
+			t.Fatalf("DecodeStreamShardMinPosKey = %d, %d, %v, %v", s, p, owner, err)
+		}
+		if _, ok := keyspace.StreamOwnerTenant.Consumer(); ok {
+			t.Fatal("the owner of the events of a tenant is a Consumer")
+		}
+		s, p, owner, err := keyspace.DecodeStreamShardMinPosKey(heldPos)
+		if c, ok := owner.Consumer(); err != nil || s != stream || p != n || !ok || c != consumer {
+			t.Fatalf("DecodeStreamShardMinPosKey of a Consumer = %d, %d, %v, %v", s, p, owner, err)
+		}
+		if s, a, q, err := keyspace.DecodeStreamShardUnmatchedKey(unmatched); err != nil || s != stream || a != at || q != n {
+			t.Fatalf("DecodeStreamShardUnmatchedKey = %d, %d, %d, %v", s, a, q, err)
 		}
 		spans := map[string]keyspace.Span{
 			"age": keyspace.StreamShardAgeSpan(stream), "sched": keyspace.StreamShardSchedSpan(stream), "min pos": keyspace.StreamShardMinPosSpan(stream),
+			"held pos": keyspace.StreamShardMinPosSpan(stream), "unmatched": keyspace.StreamShardUnmatchedSpan(stream),
 		}
-		for name, k := range map[string][]byte{"age": age, "sched": sched, "min pos": minPos, "stats": stats} {
+		sameSpan := func(a, b string) bool {
+			return a == b || (a == "min pos" && b == "held pos") || (a == "held pos" && b == "min pos")
+		}
+		for name, k := range map[string][]byte{"age": age, "sched": sched, "min pos": minPos, "held pos": heldPos, "unmatched": unmatched, "stats": stats} {
 			if !keyspace.StreamMetaGroupSpan(stream).Contains(k) {
 				t.Fatalf("the key %s is not in the range of its stream", name)
 			}
 			for other, span := range spans {
-				if span.Contains(k) != (other == name) {
+				if span.Contains(k) != sameSpan(other, name) {
 					t.Fatalf("the key %s is in the range of %s: %v", name, other, span.Contains(k))
 				}
 			}
@@ -185,16 +206,21 @@ func FuzzStreamMetaKeys(f *testing.F) {
 		for _, decode := range []func([]byte) error{
 			func(b []byte) error { _, _, _, err := keyspace.DecodeStreamShardAgeKey(b); return err },
 			func(b []byte) error { _, _, _, err := keyspace.DecodeStreamShardSchedKey(b); return err },
-			func(b []byte) error { _, _, _, err := keyspace.DecodeStreamShardMinPosKey(b); return err },
+			func(b []byte) error { _, _, _, err := keyspace.DecodeStreamShardUnmatchedKey(b); return err },
 		} {
 			n := 0
-			for _, k := range [][]byte{age, sched, minPos, stats} {
+			for _, k := range [][]byte{age, sched, unmatched, stats} {
 				if decode(k) == nil {
 					n++
 				}
 			}
 			if n != 1 {
 				t.Fatalf("a decoder of the keys of a shard reads %d of the 4 kinds of keys, want 1", n)
+			}
+		}
+		for _, k := range [][]byte{age, sched, unmatched, stats} {
+			if _, _, _, err := keyspace.DecodeStreamShardMinPosKey(k); err == nil {
+				t.Fatalf("DecodeStreamShardMinPosKey read the key %x of another kind", k)
 			}
 		}
 		tenant := keyspace.NoTenant()
@@ -241,14 +267,19 @@ func TestTheStreamKeysAreInTheOrderOfTheirParts(t *testing.T) {
 		"oldest visible":          func(a at) []byte { return keyspace.StreamShardAgeKey(9, a.time, a.n) },
 		"next scheduled":          func(a at) []byte { return keyspace.StreamShardSchedKey(9, a.time, a.n) },
 		"by seq":                  func(a at) []byte { return k(keyspace.StreamBySeqKey(9, tenant, uint64(a.time)^1<<63)) },
+		"oldest unmatched":        func(a at) []byte { return keyspace.StreamShardUnmatchedKey(9, a.time, a.n) },
+		"unmatched":               func(a at) []byte { return k(keyspace.StreamUnmatchedKey(9, tenant, a.time, a.n)) },
 		"min pos": func(a at) []byte {
 			return keyspace.StreamShardMinPosKey(9, uint64(a.time)^1<<63, keyspace.StreamOwnerTenant)
+		},
+		"held pos": func(a at) []byte {
+			return keyspace.StreamShardMinPosKey(9, uint64(a.time)^1<<63, keyspace.StreamOwnerConsumer(a.n))
 		},
 	} {
 		got := slices.Clone(want)
 		slices.Reverse(got)
 		slices.SortStableFunc(got, func(a, b at) int { return bytes.Compare(key(a), key(b)) })
-		if name == "by seq" || name == "min pos" {
+		if name == "by seq" || name == "min pos" || name == "held pos" {
 			// These keys have one number: the times as unsigned numbers in
 			// the order of the times.
 			for i := 1; i < len(got); i++ {
@@ -313,11 +344,12 @@ func TestTheStreamValuesKeepTheirFields(t *testing.T) {
 	ts := keyspace.StreamTenantStats{
 		VisibleCount: 3, VisibleBytes: 1 << 40, OldestVisibleAt: math.MinInt64, OldestVisibleSeq: 7,
 		ScheduledCount: math.MaxUint64, ScheduledBytes: 5, NextScheduledAt: math.MaxInt64, NextScheduledSeq: math.MaxUint64 - 2, MinLivePos: math.MaxUint64 - 1,
+		UnmatchedCount: math.MaxUint64 - 4,
 	}
 	if got, err := keyspace.DecodeStreamTenantStats(keyspace.EncodeStreamTenantStats(ts)); err != nil || got != ts {
 		t.Errorf("counts of a tenant: %+v, %v, want %+v", got, err, ts)
 	}
-	ss := keyspace.StreamShardStats{NextSeq: math.MaxUint64, VisibleCount: 1, VisibleBytes: 2, ScheduledCount: 3, ScheduledBytes: 4}
+	ss := keyspace.StreamShardStats{NextSeq: math.MaxUint64, VisibleCount: 1, VisibleBytes: 2, ScheduledCount: 3, ScheduledBytes: 4, UnmatchedCount: 5}
 	if got, err := keyspace.DecodeStreamShardStats(keyspace.EncodeStreamShardStats(ss)); err != nil || got != ss {
 		t.Errorf("counts of a shard: %+v, %v, want %+v", got, err, ss)
 	}
@@ -383,6 +415,7 @@ func TestTheStreamKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 		"scheduled by name":       func() ([]byte, error) { return keyspace.StreamSchedByNameKey(1, bad, "n") },
 		"scheduled by seq":        func() ([]byte, error) { return keyspace.StreamSchedBySeqKey(1, bad, 1) },
 		"scheduled by emitted_at": func() ([]byte, error) { return keyspace.StreamSchedByEmittedAtKey(1, bad, 0, 1) },
+		"unmatched":               func() ([]byte, error) { return keyspace.StreamUnmatchedKey(1, bad, 0, 1) },
 		"tenant part":             func() ([]byte, error) { return keyspace.EncodeStreamTenantPart(bad) },
 	} {
 		if _, err := build(); err == nil {
@@ -392,8 +425,17 @@ func TestTheStreamKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 	if _, _, _, err := keyspace.DecodeStreamShardAgeKey(keyspace.StreamShardStatsKey(1)); err == nil {
 		t.Error("DecodeStreamShardAgeKey read the key of the counts of a shard")
 	}
-	unknown := keyspace.StreamShardMinPosKey(1, 5, keyspace.StreamOwnerKind(0x7f))
-	if _, _, _, err := keyspace.DecodeStreamShardMinPosKey(unknown); err == nil {
-		t.Error("DecodeStreamShardMinPosKey read an owner of a kind with no meaning")
+	tenantKey := keyspace.StreamShardMinPosKey(1, 5, keyspace.StreamOwnerTenant)
+	consumerKey := keyspace.StreamShardMinPosKey(1, 5, keyspace.StreamOwnerConsumer(7))
+	unknown := append(bytes.Clone(tenantKey[:len(tenantKey)-1]), 0x7f)
+	for name, key := range map[string][]byte{
+		"an owner of a kind with no meaning": unknown,
+		"a tenant with a consumer ID":        append(bytes.Clone(tenantKey), consumerKey[len(tenantKey):]...),
+		"a Consumer with no consumer ID":     consumerKey[:len(tenantKey)],
+		"a Consumer with a short ID":         consumerKey[:len(consumerKey)-1],
+	} {
+		if _, _, _, err := keyspace.DecodeStreamShardMinPosKey(key); err == nil {
+			t.Errorf("DecodeStreamShardMinPosKey read %s", name)
+		}
 	}
 }

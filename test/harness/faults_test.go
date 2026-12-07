@@ -166,3 +166,20 @@ func TestRunFaultsRefusesANegativeSize(t *testing.T) {
 	}
 	emptyDir(t, root)
 }
+
+// TestEnoughEndsTheRunsOfTheFaults runs the kills of a run of the faults
+// one at a time, with an Enough that says so for the second run. The run of
+// the faults then starts no third run.
+func TestEnoughEndsTheRunsOfTheFaults(t *testing.T) {
+	calls := 0
+	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: 1, Root: t.TempDir(), Size: harness.Size{Kills: 4, Parallel: 1}, Enough: func(*harness.Result) bool {
+		calls++
+		return calls == 2
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Runs != 2 || calls != 2 {
+		t.Errorf("the run of the faults ran %d runs, and asked Enough %d times, want 2 and 2", rep.Runs, calls)
+	}
+}

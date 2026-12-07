@@ -271,6 +271,15 @@ func (c *txChecker) serialRequest(s SerialStep) Request {
 // values of the run, before the serial run leaves out statements.
 func (c *txChecker) serialValues(s SerialStep) Request {
 	req := *c.ops[s.Op].Request
+	if steps, ok := c.boundSteps[s.Commit]; s.Commit != 0 && ok {
+		// The transaction ran across a rename: it sends the names of the
+		// state before its entry.
+		req.Steps = steps
+	}
+	if origins := c.nowOrigins[s.Commit]; s.Commit != 0 && len(origins) > 0 {
+		req.Steps = pinNow(req.Steps, origins)
+		return req
+	}
 	if numbers := c.numbers[s.Commit]; s.Commit != 0 && len(numbers) > 0 {
 		req.Steps = c.serialNumbers(s.Op, req, numbers)
 	}
@@ -304,4 +313,29 @@ func (c *txChecker) serialValues(s SerialStep) Request {
 		req.Steps[j].SQL = b.String()
 	}
 	return req
+}
+
+// pinNow returns the statements steps of a DDL with the values origins in
+// place of the calls of NOW(), in their order: the values that the rows from
+// before each column that ADD COLUMN added with the DEFAULT NOW() hold in
+// the run.
+func pinNow(steps []Step, origins []Value) []Step {
+	out := slices.Clone(steps)
+	k := 0
+	for j, st := range out {
+		var b strings.Builder
+		rest := st.SQL
+		for k < len(origins) {
+			t := strings.Index(rest, "NOW()")
+			if t < 0 {
+				break
+			}
+			fmt.Fprintf(&b, "%sTIMESTAMP '%s'", rest[:t], *origins[k].Timestamp)
+			rest = rest[t+len("NOW()"):]
+			k++
+		}
+		b.WriteString(rest)
+		out[j].SQL = b.String()
+	}
+	return out
 }

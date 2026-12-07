@@ -446,3 +446,14 @@ func TestRunFaultsReportsTwoScheduledEventsWithOneName(t *testing.T) {
 func TestRunFaultsReportsEventsWithoutTableChangesOnAServer(t *testing.T) {
 	runDefectOf(t, "events_without_table_changes", ofInvariant("TX-2"), harness.Size{Kills: 12}, "of a server")
 }
+
+// TestRunFaultsReportsAnAlterThatRewritesRows runs clock jumps of a server
+// with a defect of the sync of the catalog: the sync of an immediate ALTER
+// TABLE of a standard table to a Data Shard writes each row of the table
+// again. The worker of the changes of each load changes the definition of
+// altA, whose rows the setup inserts on the global shard, so each run on a
+// server meets the defect, and the check of the online changes reports
+// OP-1.
+func TestRunFaultsReportsAnAlterThatRewritesRows(t *testing.T) {
+	runDefectOf(t, "alter_table_rewrites_rows", ofInvariant("OP-1"), harness.Size{ClockJumps: 3}, serverClockJumps)
+}

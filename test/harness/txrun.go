@@ -42,8 +42,9 @@ import (
 // entries after it, with CheckReplay, the layers of that state against the
 // committed entries with CheckModel, that state with CheckState and
 // CheckRemovedKeys, the files of the Columnar Store of each shard at the
-// stop with CheckColumnarFiles, and the leader times of the entries with
-// CheckLeaderTime. Then CheckSameParts replays the entries of each shard
+// stop with CheckColumnarFiles, the leader times of the entries with
+// CheckLeaderTime, and the online changes of the definitions of the tables
+// with CheckOnlineChanges. Then CheckSameParts replays the entries of each shard
 // twice, and a serial run sends the batches again, one at a time, to a new
 // server, and CheckSerial and CheckSerialState check it.
 
@@ -163,6 +164,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	}
 	res.Violations = append(res.Violations, tc.violations...)
 	res.Violations = append(res.Violations, CheckCatalogSync(mr.frames, ops)...)
+	res.Violations = append(res.Violations, CheckOnlineChanges(mr.frames, ops)...)
 
 	globalRB := mr.byShard[shardmap.GlobalID]
 	replay := Replay{Path: PathEmpty, State: globalRB.state}
@@ -224,6 +226,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Scenes.Add(countAppendScenes(ops))
 	res.Scenes.Add(tc.scenes)
 	res.Scenes[SceneKillAfterPurge] += countKillsAfterPurge(tc, ends.killed)
+	res.Scenes.Add(countAlterScenes(ops, tc, ends.killed))
 	res.Scenes.Add(countLifeScheduledScenes(tc, ends))
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // When the catalog changed after the snapshot of a transaction, its commit
@@ -373,9 +374,16 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 		if w.err != nil {
 			return w.err
 		}
+		testport.Scene(sceneRowsBuiltAgain)
 	}
 	return nil
 }
+
+// sceneRowsBuiltAgain is the scene of the test-only build in which buildRows
+// builds the rows of a table again, because a change of its definition
+// committed after the snapshot. The leader counts it in the commit of a
+// transaction that ran across an ALTER TABLE of a table that it wrote.
+const sceneRowsBuiltAgain = "alter_rows_built_again"
 
 // sameDefinition reports whether a and b are the same definition.
 func sameDefinition(a, b *catalog.Table) (bool, error) {

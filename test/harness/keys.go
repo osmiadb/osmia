@@ -89,7 +89,7 @@ func (p *planner) addKeys(seed Seed, l *txLoad) {
 			m, marked := opMarker(op)
 			// A request whose client sets values at its send would send
 			// other content with its key again.
-			if !marked || op.decide != nil || op.pageWalk != nil || op.sched != nil || op.key != "" || rng.IntN(keyedOneIn) != 0 {
+			if !marked || op.decide != nil || op.pageWalk != nil || op.sched != nil || op.key != "" || op.planned || rng.IntN(keyedOneIn) != 0 {
 				ops = append(ops, op)
 				continue
 			}

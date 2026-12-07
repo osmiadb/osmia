@@ -1,7 +1,6 @@
 package harness
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -684,7 +683,7 @@ func (c *txChecker) checkSingleSnapshotPagination() error {
 		if fwdComplete && fwdChained {
 			qr := newQueryRun(c.model.source(snapLSN, op.Request.Tenant), evaluator{params: firstStep.Params, ids: anyVolatile{}, everyTenant: op.Request.Tenant == ""})
 			ps, err := evalPaged(qr, q, spec)
-			if err != nil && !errors.Is(err, errNoTable) {
+			if err != nil && !missingName(err) {
 				return fmt.Errorf("operation %d: %w", op.ID, err)
 			}
 			if err == nil && ps.ok {

@@ -303,6 +303,7 @@ func TestCheckStop(t *testing.T) {
 		written  = `{"time":"2026-11-30T00:00:01Z","level":"error","event":"write_failed","message":"write could not be made durable"}`
 		corrupt  = `{"time":"2026-11-30T00:00:01Z","level":"error","event":"data_corrupted","message":"committed data could not be read correctly"}`
 		stopping = `{"time":"2026-11-30T00:00:02Z","level":"info","event":"server_stopping","message":"server stopping"}`
+		stopped  = `{"time":"2026-11-30T00:00:03Z","level":"info","event":"server_stopped","message":"server stopped"}`
 		debug    = `{"time":"2026-11-30T00:00:02Z","level":"debug","message":"a detail"}`
 	)
 	lines := func(t *testing.T, text ...string) []harness.LogLine {
@@ -344,6 +345,21 @@ func TestCheckStop(t *testing.T) {
 		}, []string{"EL-3"}},
 		{"the lines of a stop that SIGTERM asks for", func(t *testing.T) harness.Stop {
 			return harness.Stop{Want: "write_failed", Stopped: true, ExitCode: 1, Lines: lines(t, started, stopping, written)}
+		}, []string{"EL-3"}},
+		{"the line of server_stopping of a stop by itself", func(t *testing.T) harness.Stop {
+			return harness.Stop{Want: "data_corrupted", Stopped: true, ExitCode: 1, Lines: lines(t, started, stopping, corrupt)}
+		}, []string{"EL-3"}},
+		{"a stop by itself in the stop that SIGTERM began", func(t *testing.T) harness.Stop {
+			return harness.Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: lines(t, started, stopping, corrupt)}
+		}, nil},
+		{"the end of the stop that SIGTERM began before a stop by itself", func(t *testing.T) harness.Stop {
+			return harness.Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: lines(t, started, stopping, stopped, corrupt)}
+		}, []string{"EL-3"}},
+		{"two lines of server_stopping before a stop by itself in the stop that SIGTERM began", func(t *testing.T) harness.Stop {
+			return harness.Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: lines(t, started, stopping, stopping, corrupt)}
+		}, []string{"EL-3"}},
+		{"a line after the error line of a stop by itself in the stop that SIGTERM began", func(t *testing.T) harness.Stop {
+			return harness.Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: lines(t, started, corrupt, stopping)}
 		}, []string{"EL-3"}},
 		{"an expected event that is not a case of a stop", func(t *testing.T) harness.Stop {
 			return harness.Stop{Want: "server_started", Stopped: true, ExitCode: 1, Lines: lines(t, started)}

@@ -44,6 +44,11 @@ const LineLimit = 5 * time.Second
 // faultLineLimit is the clock fault that makes LineLimit pass at once.
 const faultLineLimit = "stop_line"
 
+// defectStoppingLine is the defect switch that makes Stop write the line of
+// server_stopping before the line of its case, which only a stop that
+// SIGTERM asks for writes. The stop check of the harness finds it.
+const defectStoppingLine = "halt_writes_stopping"
+
 // lineLimit returns how long Stop waits for the write of the line.
 func lineLimit() time.Duration {
 	if testport.Enabled && testport.Fault(testport.Clock, faultLineLimit) {
@@ -84,6 +89,9 @@ func (h *Halter) Stop(ctx context.Context, err error) error {
 		return h.stopped
 	}
 	r := Record(err)
+	if testport.Enabled && testport.Defect(defectStoppingLine) {
+		h.logger.Log(context.WithoutCancel(ctx), events.ServerStopping())
+	}
 	code := serverexitcodes.Code1
 	if !h.writeLine(context.WithoutCancel(ctx), r) {
 		code = serverexitcodes.Code4

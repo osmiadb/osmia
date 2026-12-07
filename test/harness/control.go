@@ -90,6 +90,9 @@ type controlRequest struct {
 	// 3339, and Advance is the positive duration by which it advances it.
 	Set     string `json:"set,omitempty"`
 	Advance string `json:"advance,omitempty"`
+	// Count is the least number of the goroutines that the stalled request
+	// waits for at the point of the fault.
+	Count int `json:"count,omitempty"`
 }
 
 // controlResponse is the response to a controlRequest.

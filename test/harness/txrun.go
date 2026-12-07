@@ -319,7 +319,7 @@ func runServerLife(ctx context.Context, dir string, i int, dataDir string, load 
 	if p.addr != "" {
 		loadErr = load(p.addr)
 	}
-	stop, err := endServer(p, dir, i, syscall.SIGTERM)
+	stop, _, err := endServer(p, dir, i, syscall.SIGTERM)
 	if err = errors.Join(loadErr, err); err != nil {
 		return Stop{}, fmt.Errorf("life %d: %w", i, err)
 	}
@@ -327,37 +327,39 @@ func runServerLife(ctx context.Context, dir string, i int, dataDir string, load 
 }
 
 // endServer sends sig (when non-zero) to the server process p of life i, waits
-// for its exit, keeps its output in dir, and returns how it ended.
-func endServer(p *serverProcess, dir string, i int, sig syscall.Signal) (Stop, error) {
+// for its exit, keeps its output in dir, and returns how it ended. It also
+// reports whether p still ran when sig went out (ran): a process that exited
+// before sig stopped by itself, and sig did not begin its stop.
+func endServer(p *serverProcess, dir string, i int, sig syscall.Signal) (_ Stop, ran bool, _ error) {
 	var signalErr error
 	if sig != 0 {
-		signalErr = p.signal(sig)
+		ran, signalErr = p.signalRunning(sig)
 	}
 	code, killed, err := p.wait()
 	if err = errors.Join(signalErr, err); err != nil {
-		return Stop{}, err
+		return Stop{}, false, err
 	}
 	stdout := p.out.text()
 	for name, out := range map[string]string{"stdout": stdout, "stderr": p.stderr.String()} {
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("life-%d.%s", i, name)), []byte(out), 0o644); err != nil {
-			return Stop{}, fmt.Errorf("keep the %s of the server process: %w", name, err)
+			return Stop{}, false, fmt.Errorf("keep the %s of the server process: %w", name, err)
 		}
 	}
 	if code == childFailed {
-		return Stop{}, fmt.Errorf("the server process could not run the server: %s", strings.TrimSpace(p.stderr.String()))
+		return Stop{}, false, fmt.Errorf("the server process could not run the server: %s", strings.TrimSpace(p.stderr.String()))
 	}
 	lines, err := ParseLogLines([]byte(stdout))
 	if err != nil {
-		return Stop{}, fmt.Errorf("the stdout of the server process is not log lines: %w", err)
+		return Stop{}, false, fmt.Errorf("the stdout of the server process is not log lines: %w", err)
 	}
 	if killed {
-		return Stop{Killed: true, Lines: lines}, nil
+		return Stop{Killed: true, Lines: lines}, ran, nil
 	}
 	stop := Stop{Stopped: code != 0, ExitCode: code, Lines: lines}
 	if code != 0 {
 		stop.Cause = fmt.Sprintf("the server process of life %d exited with the code %d after %v; its stderr: %s", i, code, sig, strings.TrimSpace(p.stderr.String()))
 	}
-	return stop, nil
+	return stop, ran, nil
 }
 
 // copySegments copies the WAL segments, the files *.wal, in the directory

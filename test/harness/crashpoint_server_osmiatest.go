@@ -284,7 +284,7 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 		}
 		loadErr = recordServerLoad(ctx, p.addr, spec.Marks, s, sc.rec, afterSetup)
 	}
-	stop, err := endServer(p, dir, 0, syscall.SIGTERM)
+	stop, _, err := endServer(p, dir, 0, syscall.SIGTERM)
 	if err = errors.Join(loadErr, err); err != nil {
 		return nil, nil, err
 	}

@@ -218,7 +218,7 @@ func fuzzValue(a, b byte) uint64 {
 // on two reference models of sorted intervals, and checks after each step
 // that each bitmap holds the set of its model, in the one form that its
 // methods keep, with an encoding that equals the encoding of the same set
-// built another way.
+// built another way. CloneRange copies a range of one bitmap into the other.
 func FuzzRoaringMatchesAModel(f *testing.F) {
 	f.Add([]byte{1, 0, 0, 3, 11, 9, 2, 0, 0, 5})
 	f.Add([]byte{1, 0, 0, 2, 10, 2, 0, 3, 10, 4, 1, 0, 6, 6, 8, 7, 10, 10})
@@ -286,6 +286,11 @@ func FuzzRoaringMatchesAModel(f *testing.F) {
 					m = m.add(v, v+1)
 					return true
 				})
+			case 10:
+				// The later steps change the two bitmaps apart, so a
+				// container that they share breaks one of the models.
+				bms[1-s], models[1-s] = b.CloneRange(lo, hi), m.intersect(model{{lo, hi}})
+				checkModel(t, "a range of a bitmap", bms[1-s], models[1-s])
 			case 9:
 				back, err := DecodeRoaring(b.Encode())
 				if err != nil {

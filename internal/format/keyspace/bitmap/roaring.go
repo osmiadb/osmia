@@ -298,6 +298,36 @@ func (b *RoaringBitmap) AddRange(lo, hi uint64) {
 	b.bytes += int64(cap(b.entries)-oldCap)*sizeOfContainerEntry + after - before
 }
 
+// CloneRange returns a copy of the row IDs of b from lo up to hi, with
+// independent backing storage: lo is in the range, and hi is not. It costs
+// one step for each entry of b that the range touches.
+func (b *RoaringBitmap) CloneRange(lo, hi uint64) *RoaringBitmap {
+	out := &RoaringBitmap{}
+	if lo >= hi {
+		return out
+	}
+	hlo, hhi := lo>>16, (hi-1)>>16
+	i := sort.Search(len(b.entries), func(i int) bool { return b.entries[i].end() > hlo })
+	j := i + sort.Search(len(b.entries)-i, func(k int) bool { return b.entries[i+k].high > hhi })
+	r := NewRoaring()
+	r.AddRange(lo, hi)
+	out.setEntries(merge(b.entries[i:j], r.entries, func(x, y part) (container, bool) {
+		switch {
+		case !x.full && x.c == nil, !y.full && y.c == nil:
+			return nil, false
+		case x.full && y.full:
+			return nil, true
+		case x.full:
+			return y.c, false
+		case y.full:
+			return x.c.clone(), false
+		default:
+			return andContainers(x.c, y.c), false
+		}
+	}))
+	return out
+}
+
 // runEntry returns the entry of the chunk high that holds the offsets from
 // start up to end, both in the range.
 func runEntry(high uint64, start, end uint16) containerEntry {

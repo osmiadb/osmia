@@ -30,8 +30,14 @@ type BitmapScanOptions struct {
 	// OrderBy optionally orders candidate row IDs using 0x01 reverse entries
 	// before fetching table_rows.
 	OrderBy []BitmapOrderCol
-	// RowSource attributes row_id_map and table_row point reads for OCC.
+	// RowSource attributes row_id_map, table_row, and 0x01 point reads of a
+	// row for OCC.
 	RowSource txn.Source
+	// Columns holds the positions of the columns that the caller reads, or is
+	// nil for every column. When the keys of the scan hold each of them, a
+	// row holds their values and NULL in each other column, and the scan
+	// reads no table_row (cover.go).
+	Columns []int
 }
 
 // compareEncodedBitmapValues orders two ascending encoded_val slices (0x01 for
@@ -64,7 +70,9 @@ func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
 
 // ScanBitmap evaluates opts.Where via EvalBitmap, optionally sorts the
 // candidate row IDs using 0x01 reverse entries on opts.OrderBy before fetching
-// table_rows, and maps row_id -> pk -> table_row via row_id_map.
+// table_rows, and maps row_id -> pk -> table_row via row_id_map. When the keys
+// of the scan hold every column of opts.Columns, it gives each row from them
+// instead, and fn gets the bytes of the keys that the scan read for the row.
 func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
 	if opts.Where == nil {
 		return fmt.Errorf("bitmap scan on table %d: Where expression is nil", t.Def.ID)
@@ -91,7 +99,25 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 		return nil
 	}
 
-	fetchAndEmit := func(rowID uint64) (bool, error) {
+	var given []uint32
+	for _, oc := range opts.OrderBy {
+		given = append(given, oc.IndexID)
+	}
+	cover, err := newBitmapCover(t, kt, opts.Columns, opts.Where, given)
+	if err != nil {
+		return err
+	}
+	fetchAndEmit := func(rowID uint64, keys [][]byte) (bool, error) {
+		if cover != nil {
+			row, size, err := cover.row(tx, opts.RowSource, rowID, nil, keys)
+			if err != nil {
+				return false, err
+			}
+			if err := acct.Pass(size); err != nil {
+				return false, err
+			}
+			return fn(row, size)
+		}
 		mapKey, err := keyspace.RowIdMapKey(tableID, kt, rowID)
 		if err != nil {
 			return false, err
@@ -128,7 +154,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 	if len(opts.OrderBy) == 0 {
 		var loopErr error
 		evalRes.Rows.ForEach(func(rowID uint64) bool {
-			more, err := fetchAndEmit(rowID)
+			more, err := fetchAndEmit(rowID, nil)
 			if err != nil {
 				loopErr = err
 				return false
@@ -208,7 +234,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 	})
 
 	for _, c := range candidates {
-		more, err := fetchAndEmit(c.rowID)
+		more, err := fetchAndEmit(c.rowID, c.keys)
 		if err != nil {
 			return err
 		}
@@ -266,11 +292,14 @@ type BitmapPageOptions struct {
 	Where *BitmapExpr
 	// OrderSource attributes 0x00 range reads on OrderIndexID for OCC.
 	OrderSource txn.Source
-	// RowSource attributes row_id_map and table_row reads for OCC.
+	// RowSource attributes row_id_map, table_row, and 0x01 reads for OCC.
 	RowSource txn.Source
 	// ScanLimit overrides PageScanMaxBytes when positive; PageScanNoLimit
 	// disables the scanned-byte cutoff.
 	ScanLimit int64
+	// Columns holds the positions of the columns that the caller reads, or is
+	// nil for every column, as BitmapScanOptions.Columns says.
+	Columns []int
 }
 
 // BitmapPageResult reports the outcome of ScanBitmapPage.
@@ -305,7 +334,9 @@ type bitmapPagePhase struct {
 // opts.Where (when non-nil), breaks <col> ties by PK via row_id_map, stops
 // cleanly when accumulated scanned bytes would exceed PageScanMaxBytes (64 MiB,
 // processing at least one entry first), supports 1-entry PageLookahead without
-// fetching table_row, and records page-scoped OCC read spans.
+// fetching table_row, and records page-scoped OCC read spans. When the keys of
+// the scan hold every column of opts.Columns, it gives each row from them
+// without fetching table_row, and counts the bytes of those keys alone.
 func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPageOptions, fn func(row Row, size int) (PageAction, error)) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
@@ -347,6 +378,11 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 
 	// Build phase spans and boundary filter.
 	phases, boundaryEncVal, boundaryPK, err := buildBitmapPagePhases(t, tableID, spec, kt, effDesc, effNullsFirst, opts)
+	if err != nil {
+		return BitmapPageResult{}, err
+	}
+
+	cover, err := newBitmapCover(t, kt, opts.Columns, opts.Where, []uint32{opts.OrderIndexID})
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
@@ -619,19 +655,27 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 					return errPageStop
 				}
 
-				rowKey := make([]byte, len(rowPrefix)+len(tie.pkBytes))
-				copy(rowKey, rowPrefix)
-				copy(rowKey[len(rowPrefix):], tie.pkBytes)
-
-				rowVal, found, err := tx.Lookup(rowKey)
-				if err != nil {
-					return err
+				var row Row
+				var rowKey, rowVal []byte
+				var rowSize int
+				if cover != nil {
+					if row, rowSize, err = cover.row(tx, opts.RowSource, tie.rowID, tie.pkBytes, [][]byte{g.encVal}); err != nil {
+						return err
+					}
+				} else {
+					rowKey = make([]byte, len(rowPrefix)+len(tie.pkBytes))
+					copy(rowKey, rowPrefix)
+					copy(rowKey[len(rowPrefix):], tie.pkBytes)
+					var found bool
+					if rowVal, found, err = tx.Lookup(rowKey); err != nil {
+						return err
+					} else if !found {
+						return fmt.Errorf("bitmap page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
+					}
+					rowSize = len(rowKey) + len(rowVal)
 				}
-				if !found {
-					return fmt.Errorf("bitmap page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
-				}
 
-				entryBytes := tie.mapBytes + int64(len(rowKey)+len(rowVal))
+				entryBytes := tie.mapBytes + int64(rowSize)
 				if ti == 0 {
 					entryBytes += g.groupBytes + skippedMapBytes
 				}
@@ -653,18 +697,24 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
 					return err
 				}
-				if err := tx.RecordReadKey(opts.RowSource, rowKey); err != nil {
-					return err
+				if cover == nil {
+					if err := tx.RecordReadKey(opts.RowSource, rowKey); err != nil {
+						return err
+					}
 				}
 				processedUnits++
 				res.ScannedBytes += entryBytes
 				if err := acct.Pass(int(entryBytes)); err != nil {
 					return err
 				}
-				values, rid, err := t.DecodeRowWithID(rowKey, rowVal)
-				if err != nil {
-					return err
+				if cover == nil {
+					values, rid, err := t.DecodeRowWithID(rowKey, rowVal)
+					if err != nil {
+						return err
+					}
+					row = Row{Values: values, key: rowKey, rowID: rid}
 				}
+				values := row.Values
 				var cursor []types.Value
 				if !types.Equal(values[spec.colPos], g.orderVal) {
 					cursor = slices.Clone(values)
@@ -678,7 +728,8 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				res.LastScannedOrderValue = g.orderVal
 				res.HasLastOrderValue = true
 
-				mode, err = fn(Row{Values: values, cursor: cursor, key: rowKey, rowID: rid}, len(rowKey)+len(rowVal))
+				row.cursor = cursor
+				mode, err = fn(row, rowSize)
 				if err != nil {
 					return err
 				}

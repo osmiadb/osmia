@@ -266,6 +266,9 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 // scan reads the rows of s and calls fn with each row and its size. It
 // evaluates the scan bounds for the row left of the items of FROM before s, in
 // the environment env, each time it runs. fn returns false to stop the scan.
+// A row holds every column of the table, or, when s.Columns is not nil and
+// the keys of the read hold each of its columns, those columns alone, and its
+// size is then the bytes of those keys.
 func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row access.Row, size int) (bool, error)) error {
 	c := r.claim(s)
 	defer c.release()
@@ -299,7 +302,7 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 	if err != nil {
 		return err
 	}
-	return access.Scan(tx, r.acct, s.Table.Table, rng, s, func(row access.Row, size int) (bool, error) {
+	return access.Scan(tx, r.acct, s.Table.Table, rng, s.Columns, s, func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err
@@ -499,6 +502,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			ScanLimit:    access.PageScanNoLimit,
 			OrderSource:  oc.Source,
 			RowSource:    oc.Source,
+			Columns:      s.Columns,
 		}
 		_, err = access.ScanBitmapPage(tx, r.acct, s.Table.Table, opts, func(row access.Row, size int) (access.PageAction, error) {
 			more, err := fn(row, size)
@@ -529,6 +533,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		Where:     whereExpr,
 		OrderBy:   orderCols,
 		RowSource: bp.Reads[0],
+		Columns:   s.Columns,
 	}
 	return access.ScanBitmap(tx, r.acct, s.Table.Table, opts, func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)

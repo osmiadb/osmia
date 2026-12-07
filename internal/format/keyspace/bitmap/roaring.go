@@ -1010,10 +1010,11 @@ func decodeContainer(r *roaringReader, tag byte) container {
 	var c container
 	switch tag {
 	case roaringTagArray:
-		card := r.uvarint("the number of offsets of an array") + 1
-		if r.err == nil && card > roaringMaxArrayCard {
-			r.fail("an array has %d offsets, more than %d", card, roaringMaxArrayCard)
+		cardMinus1 := r.uvarint("the number of offsets of an array")
+		if r.err == nil && cardMinus1 >= roaringMaxArrayCard {
+			r.fail("an array has too many offsets, more than %d", roaringMaxArrayCard)
 		}
+		card := cardMinus1 + 1
 		raw := r.bytes(2*card, "an array")
 		if r.err != nil {
 			return nil
@@ -1039,11 +1040,12 @@ func decodeContainer(r *roaringReader, tag byte) container {
 		}
 		c = bs
 	default:
-		runs := r.uvarint("the number of runs") + 1
+		runsMinus1 := r.uvarint("the number of runs")
 		// A run container of the smallest kind has fewer than 2,048 runs.
-		if r.err == nil && runs >= roaringBitsetWords*2 {
-			r.fail("a run container has %d runs", runs)
+		if r.err == nil && runsMinus1 >= roaringBitsetWords*2-1 {
+			r.fail("a run container has too many runs")
 		}
+		runs := runsMinus1 + 1
 		raw := r.bytes(4*runs, "the runs")
 		if r.err != nil {
 			return nil

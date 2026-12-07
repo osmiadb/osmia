@@ -514,6 +514,7 @@ osmiadb/
 │   │   ├── halt/                   # サーバーが自分で止まる場合のプロセスの停止
 │   │   └── memlimit/               # 使えるメモリから Go のランタイムのメモリ上限を決める
 │   ├── testkit/                    # テストの道具（パッケージをまとめるだけのディレクトリ）
+│   │   ├── fuzzcheck/              # ディスク・WAL 復号の正規符号化と割り当て上限の検査
 │   │   ├── leakcheck/              # テストの後に残った goroutine の検出
 │   │   ├── testworkers/            # テストの部分を複数の goroutine で動かす
 │   │   └── testport/               # //go:build osmiatest のテスト用の口
@@ -575,7 +576,7 @@ osmiadb/
 | 14 | `environment/clock` | | |
 | 15 | `environment/vfs`、`environment/diskerr`、`tzdata`、`version`、`process/memlimit`、`testkit/testport` | | |
 | 16 | `gen` | | |
-| テスト | `testkit/testworkers`、`testkit/leakcheck` | | |
+| テスト | `testkit/testworkers`、`testkit/leakcheck`、`testkit/fuzzcheck` | | |
 
 ## 外部の部品の障害
 

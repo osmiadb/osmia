@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // A receipt decodes to what built it, and a string that decodes is the one
@@ -34,16 +35,37 @@ func FuzzReceipt(f *testing.F) {
 				t.Fatalf("DecodeReceipt(%q) = %+v, %v, want %+v", s, got, err, r)
 			}
 		}
-		got, err := keyspace.DecodeReceipt(other)
+		var got keyspace.Receipt
+		fuzzcheck.Alloc(t, len(other), func() {
+			got, err = keyspace.DecodeReceipt(other)
+		})
 		if err != nil {
 			if !errors.Is(err, keyspace.ErrReceipt) {
 				t.Fatalf("DecodeReceipt(%q) fails with %v, which has no ErrReceipt", other, err)
 			}
+		} else {
+			again, err := keyspace.EncodeReceipt(got)
+			if err != nil {
+				t.Fatalf("EncodeReceipt(%+v): %v", got, err)
+			}
+			fuzzcheck.SameBytes(t, "receipt", []byte(other), []byte(again))
+		}
+		// Bypass the base64url + 32-bit CRC-32C wall to reach post-CRC field validation.
+		patched := withCRC([]byte(other))
+		fuzzcheck.Alloc(t, len(patched), func() {
+			got, err = keyspace.DecodeReceipt(patched)
+		})
+		if err != nil {
+			if !errors.Is(err, keyspace.ErrReceipt) {
+				t.Fatalf("DecodeReceipt(withCRC) fails with %v, which has no ErrReceipt", err)
+			}
 			return
 		}
-		if again, err := keyspace.EncodeReceipt(got); err != nil || again != other {
-			t.Fatalf("the receipt %q decodes to %+v, which encodes to %q, %v", other, got, again, err)
+		again, err := keyspace.EncodeReceipt(got)
+		if err != nil {
+			t.Fatalf("EncodeReceipt(withCRC %+v): %v", got, err)
 		}
+		fuzzcheck.SameBytes(t, "CRC-patched receipt", []byte(patched), []byte(again))
 	})
 }
 

@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 func TestBuildAndLookupAcrossTinyAndLargeSets(t *testing.T) {
@@ -206,38 +206,19 @@ func FuzzDecode(f *testing.F) {
 	f.Add(Append(nil, BuildKeys([][]byte{[]byte("a")})))
 	f.Add(Append(nil, BuildKeys([][]byte{[]byte("apple"), []byte("apricot"), []byte("banana")})))
 	f.Fuzz(func(t *testing.T, b []byte) {
-		flt, err := Decode(b)
-		checkAlloc(t, len(b), func() { _, _ = Decode(b) })
+		var flt Filter
+		var err error
+		fuzzcheck.Alloc(t, len(b), func() { flt, err = Decode(b) })
 		if err != nil {
 			if !errors.Is(err, diskerr.ErrDataCorrupted) {
 				t.Fatalf("Decode = %v, want ErrDataCorrupted", err)
 			}
 			return
 		}
-		again := Append(nil, flt)
-		if !bytes.Equal(b, again) {
-			t.Fatalf("Decode/Append mismatch: %d bytes -> %d bytes", len(b), len(again))
-		}
+		fuzzcheck.SameBytes(t, "binary fuse filter", b, Append(nil, flt))
 		// Ensure lookup never panics on any decoded filter.
 		_ = flt.MayContain(nil)
 		_ = flt.MayContain([]byte("probe"))
 		_ = flt.MayContainHash(math.MaxUint64)
 	})
-}
-
-// checkAlloc mirrors fuzzcheck.Alloc (4096 + 8*n bytes bound).
-func checkAlloc(t testing.TB, n int, fn func()) {
-	t.Helper()
-	got := uint64(math.MaxUint64)
-	for range 3 {
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		fn()
-		runtime.ReadMemStats(&after)
-		got = min(got, after.TotalAlloc-before.TotalAlloc)
-	}
-	bound := 4096 + 8*uint64(n)
-	if got > bound {
-		t.Fatalf("Decode allocated %d bytes for input of %d bytes, more than bound %d", got, n, bound)
-	}
 }

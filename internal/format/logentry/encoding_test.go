@@ -147,6 +147,24 @@ func TestDecodeEntryRefusesDataThatIsNotAnEntryOfThisBuild(t *testing.T) {
 		}}),
 		want:    "mutation 1 of 2 has a kind that this build does not know",
 		unknown: true,
+	}, {
+		name: "a range deletion whose lower key is its upper key",
+		data: marshal(t, &internalv1.Entry{LeaderTime: ts, Effects: []*internalv1.Effect{
+			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: []byte("k"), Upper: []byte("k")}}},
+		}}),
+		want: "not before the upper key",
+	}, {
+		name: "a range deletion whose lower key is after its upper key",
+		data: marshal(t, &internalv1.Entry{LeaderTime: ts, Effects: []*internalv1.Effect{
+			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: []byte("l"), Upper: []byte("k")}}},
+		}}),
+		want: "not before the upper key",
+	}, {
+		name: "a range deletion with empty bounds",
+		data: marshal(t, &internalv1.Entry{LeaderTime: ts, Effects: []*internalv1.Effect{
+			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{}}},
+		}}),
+		want: "not before the upper key",
 	}}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

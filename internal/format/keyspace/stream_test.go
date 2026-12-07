@@ -400,6 +400,28 @@ func TestTheStreamValuesRefuseBrokenBytes(t *testing.T) {
 			t.Errorf("%s: the value with an optional flag of 2 decoded", name)
 		}
 	}
+	// Non-minimal overlong varint lengths (0x80 0x00 instead of 0x00) must be
+	// refused by every value decoder that reads varint-prefixed string fields.
+	overlong := func(prefixLen int, suffix ...byte) []byte {
+		b := make([]byte, prefixLen, prefixLen+2+len(suffix))
+		b = append(b, 0x80, 0x00)
+		return append(b, suffix...)
+	}
+	overlongCases := map[string]struct {
+		raw    []byte
+		decode func([]byte) error
+	}{
+		"by visible_at": {overlong(36, 0), func(b []byte) error { _, err := keyspace.DecodeStreamByVisibleAtValue(b); return err }},
+		"scheduled":     {append(make([]byte, 52), 0, 0x80, 0x00, 0), func(b []byte) error { _, err := keyspace.DecodeStreamScheduled(b); return err }},
+		"pending":       {overlong(36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), func(b []byte) error { _, err := keyspace.DecodeConsumerPending(b); return err }},
+		"inflight":      {overlong(36, append(make([]byte, 42), 0)...), func(b []byte) error { _, err := keyspace.DecodeConsumerInflight(b); return err }},
+		"dead letter":   {overlong(36, append(make([]byte, 17), byte(keyspace.DeadLetterTerm), 0)...), func(b []byte) error { _, err := keyspace.DecodeConsumerDeadLetter(b); return err }},
+	}
+	for name, c := range overlongCases {
+		if c.decode(c.raw) == nil {
+			t.Errorf("%s: non-minimal overlong varint length decoded", name)
+		}
+	}
 }
 
 func TestTheStreamKeysRefuseATenantIDWithTheEndByte(t *testing.T) {

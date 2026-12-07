@@ -1,7 +1,6 @@
 package shardmap_test
 
 import (
-	"bytes"
 	"maps"
 	"slices"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 func FuzzDecodeShardMap(f *testing.F) {
@@ -132,7 +132,11 @@ func FuzzDecodeShardMap(f *testing.F) {
 	})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		m, err := shardmap.Unmarshal(data)
+		var m shardmap.Map
+		var err error
+		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
+			m, err = shardmap.Unmarshal(data)
+		})
 		if err != nil {
 			if err.Error() == "" {
 				t.Fatalf("Unmarshal returned empty error message")
@@ -206,9 +210,7 @@ func FuzzDecodeShardMap(f *testing.F) {
 		if err != nil {
 			t.Fatalf("second Marshal failed: %v", err)
 		}
-		if !bytes.Equal(encoded, encodedAgain) {
-			t.Fatalf("Marshal is not deterministic")
-		}
+		fuzzcheck.SameBytes(t, "shard map", encoded, encodedAgain)
 		rt, err := shardmap.Unmarshal(encoded)
 		if err != nil {
 			t.Fatalf("round-trip Unmarshal failed: %v", err)

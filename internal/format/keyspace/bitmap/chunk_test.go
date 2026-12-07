@@ -6,6 +6,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 func TestChunkCanonicalSelectionAndRoundTrips(t *testing.T) {
@@ -326,4 +328,39 @@ func TestDecodeChunkRejectsCorruptAndNonCanonicalInputs(t *testing.T) {
 	if err != nil || !c.Contains(42) || c.Cardinality() != 1 {
 		t.Fatalf("self-update chunk = card:%d contains42:%v err:%v", c.Cardinality(), c.Contains(42), err)
 	}
+}
+
+func FuzzDecodeChunk(f *testing.F) {
+	// Empty, Array, Run, and Bitmap canonical seeds.
+	f.Add([]byte{})
+	var arr Chunk
+	arr.Set(0)
+	arr.Set(100)
+	arr.Set(ChunkBits - 1)
+	f.Add(arr.Encode())
+	var run Chunk
+	for i := uint16(10); i < 600; i++ {
+		run.Set(i)
+	}
+	f.Add(run.Encode())
+	var bm Chunk
+	for i := uint16(0); i < ChunkBits; i += 2 {
+		bm.Set(i)
+	}
+	f.Add(bm.Encode())
+	f.Add([]byte{TagArray, 0, 0})
+	f.Add([]byte{TagRun, 0, 0, 10, 0})
+	f.Add([]byte{0xff})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var c Chunk
+		var err error
+		fuzzcheck.Alloc(t, len(data), func() {
+			c, err = DecodeChunk(data)
+		})
+		if err != nil {
+			return
+		}
+		fuzzcheck.SameBytes(t, "bitmap chunk", data, c.Encode())
+	})
 }

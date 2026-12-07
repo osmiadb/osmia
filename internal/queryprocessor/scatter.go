@@ -619,6 +619,9 @@ func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
 func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
 	return nil, errors.New("the bind of a query reads no event")
 }
+func (b *metaBindView) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
+	return nil, errors.New("the bind of a query reads no event")
+}
 func (b *metaBindView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	b.mv.wroteOnce()
 	return txn.Emitted{}, b.mv.wrote()
@@ -1856,6 +1859,43 @@ func (mv *MultiView) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	err = sn.read(func(v View) error {
 		var err error
 		data, err = v.StreamEvent(logentry.StreamID(id), pos)
+		return err
+	})
+	return data, err
+}
+
+// StreamEventAt returns the bytes of the event at the position pos of the
+// Stream streamID, from the snapshot of the shard of key: the Data Shard of
+// the tenant of key, a key of the state of a Consumer or of the events of a
+// Stream, or Shard 0 for a key with no tenant.
+func (mv *MultiView) StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
+	if err := mv.acct.Check(); err != nil {
+		return nil, err
+	}
+	var kt keyspace.Tenant
+	var err error
+	switch kind, _ := keys.KindOf(key); kind {
+	case keys.ConsumerState:
+		_, kt, _, err = keyspace.DecodeConsumerStatePrefix(key)
+	default:
+		_, kt, _, err = keyspace.DecodeStreamEventPrefix(key)
+	}
+	if err != nil {
+		return nil, err
+	}
+	sn := mv.global
+	if id, ok := kt.ID(); ok {
+		if sn, err = mv.tenantShard(id); err != nil {
+			return nil, err
+		}
+	}
+	if sn == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for the events with no tenant", mv.router.Global().ID())
+	}
+	var data []byte
+	err = sn.read(func(v View) error {
+		var err error
+		data, err = v.StreamEvent(streamID, pos)
 		return err
 	})
 	return data, err

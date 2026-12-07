@@ -177,13 +177,17 @@ func TestSecretsAndDataValuesStayOutOfErrorsAndLogs(t *testing.T) {
 			infoRes, infoErr := bad.db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 			for _, o := range []outcome{
 				secretsCall(t, "ExecuteTx", txRes, txErr),
-				secretsCall(t, "Settle", settleRes, settleErr),
 				secretsCall(t, "Control", controlRes, controlErr),
 				secretsCall(t, "GetServerInfo", infoRes, infoErr),
 			} {
 				if o.code == 0 {
 					t.Errorf("%v, want an error", o)
 				}
+			}
+			// Settle gives each action its own result: the marker is no
+			// receipt, so its action fails with a reason and no message.
+			if o := secretsCall(t, "Settle", settleRes, settleErr); o.code != 0 || len(settleRes.GetResults()) != 1 || settleRes.GetResults()[0].GetErrorReason() != "RECEIPT_INVALID" {
+				t.Errorf("Settle of a marker = %v, want the result RECEIPT_INVALID", o)
 			}
 
 			if code := s.stop(t); code != 0 {

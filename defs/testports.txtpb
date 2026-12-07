@@ -391,4 +391,14 @@ names {
   port: PORT_SCENE
   description: "The leader builds the appends of a transaction to an Append-Only table again with a catalog in which an `ALTER TABLE` that committed after the snapshot of the transaction changed the definition of the table"
 }
+names {
+  name: "ack_after_expiry"
+  port: PORT_DEFECT
+  description: "A settlement of a delivery whose `ack_wait` passed still takes effect, so a stale receipt settles an event that waits for a redelivery"
+}
+names {
+  name: "cap_blocks_redelivery"
+  port: PORT_DEFECT
+  description: "A redelivery counts against the in-flight limit of a Consumer on a shard and against `max_inflight_per_tenant`, as a first delivery does, so the deliveries stop when every place waits for a redelivery"
+}
 retired: "reclaim_hold"

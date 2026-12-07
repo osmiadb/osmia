@@ -1,0 +1,627 @@
+//go:build osmiatest
+
+package adjudicator
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"maps"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// With the small thresholds, the schedulers of the deliveries hold 64 KiB
+// of tenants. A Consumer with more tenants that have events to deliver
+// walks its tenants from a cursor in the order of their keys, and still
+// delivers each event once, in the order of each tenant, with the tenants
+// in turn.
+func TestTheSchedulerOverItsBudgetWalksTheTenantsInTurn(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	if e.a.streams.cons.maxBytes != smallSchedBytes {
+		t.Fatalf("the budget of the schedulers is %d bytes, want %d", e.a.streams.cons.maxBytes, smallSchedBytes)
+	}
+	const tenants, each = 600, 3
+	for i := 0; i < tenants; i += 250 {
+		var ops []commitrequest.StreamOp
+		for j := i; j < min(tenants, i+250); j++ {
+			for range each {
+				ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", j), "e", ""))
+			}
+		}
+		e.mustCommit(t, ops...)
+	}
+	got := map[string][]uint64{}
+	total := 0
+	for round := 0; total < tenants*each; round++ {
+		ds := e.deliver(t, c, commitrequest.MaxDeliveredEvents)
+		if len(ds) == 0 {
+			t.Fatalf("after %d deliveries a delivery gave none, want %d", total, tenants*each)
+		}
+		for _, d := range ds {
+			got[d.Tenant] = append(got[d.Tenant], d.Seq)
+			total++
+		}
+		if round == 0 && !e.a.streams.cons.scheds[c.ID].overflow {
+			t.Fatal("the scheduler holds the members of 600 tenants within 64 KiB")
+		}
+		counts := map[int]int{}
+		for _, seqs := range got {
+			counts[len(seqs)]++
+		}
+		if keys := slices.Sorted(maps.Keys(counts)); len(got) == tenants && keys[len(keys)-1]-keys[0] > 1 {
+			t.Fatalf("after %d deliveries the tenants have the numbers of deliveries %v, want a difference of 1 at most", total, counts)
+		}
+	}
+	for tn, seqs := range got {
+		if len(seqs) != each || !slices.IsSorted(seqs) {
+			t.Fatalf("the tenant %s got the events %v, want %d events in order", tn, seqs, each)
+		}
+	}
+	e.checkConsumer(t, c)
+}
+
+// The defect cap_blocks_redelivery makes a redelivery count against
+// max_inflight_per_tenant, so a NAK at the limit never comes again: the test
+// of the redeliveries finds it.
+func TestTheDefectCapBlocksRedeliveryHoldsBackARedelivery(t *testing.T) {
+	testport.SetDefect("cap_blocks_redelivery", true)
+	t.Cleanup(func() { testport.SetDefect("cap_blocks_redelivery", false) })
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 1
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", ""))
+	first := e.deliver(t, c, 1)
+	if err := e.settle(t, c, first[0], commitrequest.SettleNak, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if again := e.deliver(t, c, 1); len(again) != 0 {
+		t.Fatalf("with the defect, the deliveries after a NAK at the limit are %+v, want none", again)
+	}
+}
+
+// The defect ack_after_expiry makes a settlement of a delivery whose
+// ack_wait passed take effect: the test of the stale receipts finds it.
+func TestTheDefectAckAfterExpiryTakesAStaleReceipt(t *testing.T) {
+	testport.SetDefect("ack_after_expiry", true)
+	t.Cleanup(func() { testport.SetDefect("ack_after_expiry", false) })
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", ""))
+	d := e.deliver(t, c, 1)[0]
+	e.clk.add(time.Minute)
+	if err := e.settle(t, c, d, commitrequest.SettleAck, 0, false); hasReason(err, reasons.ReceiptInvalid) || err != nil {
+		t.Fatalf("with the defect, an ACK after the deadline = %v, want it to take effect", err)
+	}
+}
+
+// Over its budget, a Consumer that walks its tenants goes on with the scan
+// of a tenant past a long run of held events in the next decision, so the
+// event of a free key after the run and the tenants after it are delivered,
+// and the walks end with no more work after that.
+func TestAWalkingSchedulerGoesOnPastHeldEvents(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 100
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for i := range 600 {
+		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+	}
+	for range maxScan + 500 {
+		ops = append(ops, e.event(1, "a", "e", "k"))
+	}
+	free := e.event(1, "a", "e", "k2")
+	e.commitMany(t, append(ops, free))
+	got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100)
+	if !e.a.streams.cons.scheds[c.ID].overflow {
+		t.Fatal("the scheduler holds the members of 601 tenants within 64 KiB")
+	}
+	if len(got) != 602 || !got[free.Event.EventID] {
+		t.Fatalf("the Consumer delivered %d events, want the 600 tenants, the first event of k, and the event of k2", len(got))
+	}
+	e.checkConsumer(t, c)
+}
+
+// A Consumer that walks its tenants answers that it has more to deliver
+// after a decision that delivered: the decision takes one event of each
+// tenant, so the tenants can have more. A worker that asks again while the
+// answer says so gets every event.
+func TestAWalkingSchedulerHasMoreAfterItsDeliveries(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	for _, limit := range []int{100, commitrequest.MaxDeliveredEvents} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			c := testConsumer(10, 1)
+			c.MaxInflightPerTenant = 100
+			e := newConsumerEnv(newTestSet().add(c, "#"))
+			var ops []commitrequest.StreamOp
+			for i := range 600 {
+				for range 2 {
+					ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+				}
+			}
+			e.commitMany(t, ops)
+			got := e.deliverWhileMore(t, c, limit, 100)
+			if !e.a.streams.cons.scheds[c.ID].overflow {
+				t.Fatal("the scheduler holds the members of 600 tenants within 64 KiB")
+			}
+			if len(got) != 1200 {
+				t.Fatalf("asked again while the answer had more, the Consumer delivered %d events, want 1200", len(got))
+			}
+			e.checkConsumer(t, c)
+		})
+	}
+}
+
+// An event that comes in a tenant that the walks of a Consumer have passed,
+// while they find nothing to deliver, is delivered: a change of the state of
+// the Consumer starts the round that ends the walks again.
+func TestAWalkingSchedulerGoesRoundAgainAfterAChange(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 100
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for i := range 1000 {
+		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+	}
+	e.commitMany(t, ops)
+	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100); len(got) != 1000 {
+		t.Fatalf("the Consumer delivered %d events, want 1000", len(got))
+	}
+	s := e.a.streams.cons.scheds[c.ID]
+	if !s.overflow {
+		t.Fatal("the scheduler holds the members of 1000 tenants within 64 KiB")
+	}
+	from := s.cursor
+	if from == nil {
+		from = keyspace.ConsumerStateGroupSpan(c.ID).Start
+	}
+	ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: commitrequest.MaxDeliveredEvents})
+	if err != nil || len(ans.Deliveries) != 0 || !ans.More {
+		t.Fatalf("a walk with nothing to deliver = %+v, %v, want no delivery and more walks", ans, err)
+	}
+	to := s.cursor
+	passed := ""
+	for i := range 1000 {
+		name := fmt.Sprintf("tenant-%04d", i)
+		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, before := bytes.Compare(span.Start, from) >= 0, bytes.Compare(span.Start, to) < 0
+		if (bytes.Compare(from, to) < 0 && after && before) || (bytes.Compare(from, to) >= 0 && (after || before)) {
+			passed = name
+			break
+		}
+	}
+	if passed == "" {
+		t.Fatal("the walk passed no tenant")
+	}
+	late := e.event(1, passed, "e", "")
+	e.mustCommit(t, late)
+	got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100)
+	if len(got) != 1 || !got[late.Event.EventID] {
+		t.Fatalf("after an event in the tenant %s that the walk passed, the Consumer delivered %d events, want that event", passed, len(got))
+	}
+	e.checkConsumer(t, c)
+}
+
+// deliverWhileMore asks for the deliveries of the Consumer c, at most n in
+// each request, as a worker with credits does: again while the answer says
+// that c has more to deliver. It fails the test after bound requests.
+func (e *consumerEnv) deliverWhileMore(t *testing.T, c Consumer, n, bound int) map[[16]byte]bool {
+	t.Helper()
+	got := map[[16]byte]bool{}
+	for range bound {
+		ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: n})
+		if err != nil || ans.Kind != Committed {
+			t.Fatalf("delivery = %+v, %v", ans, err)
+		}
+		for _, d := range ans.Deliveries {
+			if got[d.EventID] {
+				t.Fatalf("the event %x was delivered twice", d.EventID)
+			}
+			got[d.EventID] = true
+		}
+		if !ans.More {
+			return got
+		}
+	}
+	t.Fatalf("the Consumer still had more to deliver after %d requests, with %d events delivered", bound, len(got))
+	return nil
+}
+
+// A retry delay that expires for a tenant that an idle round of a walking
+// scheduler already passed wakes the walk so the redelivery is delivered
+// instead of ending the round with More=false.
+func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for i := range 1000 {
+		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+	}
+	e.commitMany(t, ops)
+	var all []commitrequest.Delivery
+	for range 100 {
+		ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: commitrequest.MaxDeliveredEvents})
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, ans.Deliveries...)
+		if !ans.More {
+			break
+		}
+	}
+	if len(all) != 1000 {
+		t.Fatalf("delivered %d events, want 1000", len(all))
+	}
+	s := e.a.streams.cons.scheds[c.ID]
+	if !s.overflow {
+		t.Fatal("the scheduler holds 1000 tenants within 64 KiB")
+	}
+	from := s.cursor
+	if len(from) == 0 {
+		from = keyspace.ConsumerStateGroupSpan(c.ID).Start
+	}
+	var target commitrequest.Delivery
+	var best []byte
+	for _, d := range all {
+		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(d.Tenant))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Compare(span.Start, from) >= 0 && (best == nil || bytes.Compare(span.Start, best) < 0) {
+			best, target = span.Start, d
+		}
+	}
+	if best == nil {
+		t.Fatal("no tenant at or after cursor")
+	}
+	if err := e.settle(t, c, target, commitrequest.SettleNak, time.Second, true); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: commitrequest.MaxDeliveredEvents})
+	if err != nil || len(ans.Deliveries) != 0 || !ans.More {
+		t.Fatalf("first idle walk = %+v, %v, want 0 deliveries and More=true", ans, err)
+	}
+	if bytes.Compare(s.cursor, best) <= 0 {
+		t.Fatalf("walk did not pass %s", target.Tenant)
+	}
+	e.clk.add(2 * time.Second)
+	got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100)
+	if !got[target.EventID] {
+		t.Fatalf("the due redelivery of %s was not delivered (got %d deliveries)", target.Tenant, len(got))
+	}
+	e.checkConsumer(t, c)
+}
+
+// Over its memory budget with thousands of in-process timers and a tenant
+// holding more than maxScan pending events on one ordering key, the scheduler
+// stays within its hard byte budget, delivers due redeliveries ahead of the
+// held-run scan, and advances its scan cursor past the held run to deliver a
+// free ordering key behind it.
+func TestAWalkingSchedulerDeliversDueRedeliveriesPastAHeldRunWithinItsBudget(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for range maxScan + 500 {
+		ops = append(ops, e.event(1, "a", "e", "k"))
+	}
+	for i := range 3000 {
+		ops = append(ops, e.event(1, fmt.Sprintf("t-%04d", i), "e", ""))
+	}
+	e.commitMany(t, ops)
+	var all []commitrequest.Delivery
+	for range 100 {
+		ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: commitrequest.MaxDeliveredEvents})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkSchedulerBudget(t, &e.a.streams.cons)
+		all = append(all, ans.Deliveries...)
+		if !ans.More {
+			break
+		}
+	}
+	if len(all) != 3001 {
+		t.Fatalf("delivered %d events, want 3001", len(all))
+	}
+	for _, d := range all {
+		if err := e.settle(t, c, d, commitrequest.SettleNak, 0, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := map[[16]byte]bool{}
+	for range 200 {
+		ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: commitrequest.MaxDeliveredEvents})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkSchedulerBudget(t, &e.a.streams.cons)
+		for _, d := range ans.Deliveries {
+			got[d.EventID] = true
+		}
+		if !ans.More {
+			break
+		}
+	}
+	if len(got) != 3001 {
+		t.Fatalf("redelivered %d of 3001 NAKed events", len(got))
+	}
+	free := e.event(1, "a", "e", "k2")
+	e.mustCommit(t, free)
+	after := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 50)
+	if len(after) != 1 || !after[free.Event.EventID] {
+		t.Fatalf("deliveries of k2 behind held run while 3001 timers active = %d, want k2", len(after))
+	}
+	e.checkConsumer(t, c)
+}
+
+// When a walking decision scans a lexically late held tenant, wraps around to
+// the start of the key range, and pauses at maxScan inside a lexically
+// earlier tenant, the cursor keeps the paused position of that earlier tenant
+// so the next decision finishes scanning it.
+func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 100
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+
+	var early, late string
+	var earlyStart, lateStart []byte
+	for i := range 700 {
+		name := fmt.Sprintf("tenant-%04d", i)
+		sp, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if earlyStart == nil || bytes.Compare(sp.Start, earlyStart) < 0 {
+			early, earlyStart = name, sp.Start
+		}
+		if lateStart == nil || bytes.Compare(sp.Start, lateStart) > 0 {
+			late, lateStart = name, sp.Start
+		}
+	}
+
+	var ops []commitrequest.StreamOp
+	for i := range 700 {
+		name := fmt.Sprintf("tenant-%04d", i)
+		if name == early || name == late {
+			continue
+		}
+		ops = append(ops, e.event(1, name, "e", ""))
+	}
+	for range 10 {
+		ops = append(ops, e.event(1, late, "e", "k"))
+	}
+	for range maxScan + 200 {
+		ops = append(ops, e.event(1, early, "e", "k"))
+	}
+	e.commitMany(t, ops)
+	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100); len(got) != 700 {
+		t.Fatalf("initial deliveries = %d, want 700", len(got))
+	}
+
+	s := e.a.streams.cons.scheds[c.ID]
+	if !s.overflow {
+		t.Fatal("scheduler did not enter walking mode")
+	}
+	e.a.streams.cons.setBytes(s, &s.cursor, lateStart)
+	e.a.streams.cons.wakeWalk(s)
+
+	free := e.event(1, early, "e", "k2")
+	e.mustCommit(t, free)
+	got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 20)
+	if len(got) != 1 || !got[free.Event.EventID] {
+		t.Fatalf("after wrap-around across held tenants, delivered %d events, want k2 of %s", len(got), early)
+	}
+	e.checkConsumer(t, c)
+}
+
+// Randomized model-based checks over immediate and scheduled EMITs, deliveries,
+// ACK, NAK (delay 0, explicit delay, and jittered backoff), TERM, TRUNCATE,
+// ALTER max_inflight_per_tenant, and clock advances verify (I1), (I2), (I3),
+// round-robin fairness (diff <= 1), (visible_at, seq) order across pending
+// events and due redeliveries, and both in-process caps (including reaching
+// the shard limit) in walking mode and under the normal 16 MiB bound.
+func TestTheWalkingSchedulerModelInvariantsHold(t *testing.T) {
+	t.Run("walking", func(t *testing.T) {
+		testport.SetSmallThresholds(true)
+		t.Cleanup(func() { testport.SetSmallThresholds(false) })
+		for _, tc := range []schedModelConfig{
+			{seed: 1, bgTenants: 520, steps: 130, wantOverflow: true},
+			{seed: 2, bgTenants: 520, steps: 130, wantOverflow: true},
+			{seed: 3, bgTenants: 520, steps: 130, shardCap: 14, wantOverflow: true},
+			{seed: 4, bgTenants: 760, steps: 90, shardCap: 16, wantOverflow: true},
+		} {
+			t.Run(fmt.Sprint(tc.seed), func(t *testing.T) {
+				runSchedulerModel(t, tc)
+			})
+		}
+		t.Run("held-burst", func(t *testing.T) {
+			runSchedulerModel(t, schedModelConfig{seed: 77, bgTenants: 500, heldBurst: maxScan + 200, steps: 90, wantOverflow: true})
+		})
+	})
+	t.Run("normal-bound", func(t *testing.T) {
+		testport.SetSmallThresholds(false)
+		runSchedulerModel(t, schedModelConfig{seed: 1, bgTenants: 520, steps: 160, shardCap: 18, visitCap: 6, wantOverflow: false})
+	})
+}
+
+// When the State Machine has applied only up to the LSN that ReadChunk and
+// ReadRange ask for, a walking scheduler still waits for the latest stream
+// and consumer writes before scanning loose tenant and pending ranges, and
+// replays timer windows across immediate NAK redeliveries.
+func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	c := testConsumer(10, 1)
+	set := newTestSet().add(c, "#")
+	j := newJournal(0)
+	clk := &streamClock{now: t0}
+	applied := logentry.LSN(0)
+	kv := map[string][]byte{}
+	applyTo := func(to logentry.LSN) logentry.LSN {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		target := min(to, j.last)
+		for applied < target {
+			applied++
+			entry, err := logentry.DecodeEntry(applied, j.entries[applied])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range entry.Mutations {
+				switch m := m.(type) {
+				case logentry.TablePut:
+					kv[string(m.Key)] = bytes.Clone(m.Value)
+				case logentry.TableDelete:
+					delete(kv, string(m.Key))
+				case logentry.TableDeleteRange:
+					for k := range kv {
+						if bytes.Compare([]byte(k), m.Lower) >= 0 && (m.Upper == nil || bytes.Compare([]byte(k), m.Upper) < 0) {
+							delete(kv, k)
+						}
+					}
+				case logentry.StreamAppend:
+					kv[string(keyspace.StreamEndKey(uint64(m.Stream)))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
+				}
+			}
+		}
+		return max(applied, to)
+	}
+	readPoint := func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+		at := applyTo(from)
+		return bytes.Clone(kv[string(key)]), at, nil
+	}
+	readSpan := func(_ context.Context, lower, upper []byte, limit int, from logentry.LSN) ([]commitrequest.KeyValue, logentry.LSN, error) {
+		at := applyTo(from)
+		var ks []string
+		for k := range kv {
+			if k >= string(lower) && k < string(upper) {
+				ks = append(ks, k)
+			}
+		}
+		slices.Sort(ks)
+		out := make([]commitrequest.KeyValue, 0, min(len(ks), limit))
+		for _, k := range ks[:min(len(ks), limit)] {
+			out = append(out, commitrequest.KeyValue{Key: []byte(k), Value: bytes.Clone(kv[k])})
+		}
+		return out, at, nil
+	}
+	e := &consumerEnv{streamEnv: &streamEnv{j: j, cs: newChunkStore(j), clk: clk}, set: set, ready: map[uint64]int{}}
+	e.a = Start(Config{
+		Journal: j, Clock: clk, ReadChunk: readPoint, ReadRange: readSpan,
+		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
+	})
+	var ops []commitrequest.StreamOp
+	for i := range 600 {
+		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+	}
+	e.commitMany(t, ops)
+	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 50); len(got) != 600 {
+		t.Fatalf("initial deliveries with lazy State Machine = %d, want 600", len(got))
+	}
+	var other []commitrequest.StreamOp
+	for i := range 400 {
+		other = append(other, e.event(2, fmt.Sprintf("other-%04d", i), "e", ""))
+	}
+	e.mustCommit(t, other...)
+	late := e.event(1, "tenant-9999", "e", "k1")
+	e.mustCommit(t, late)
+	ds := e.deliver(t, c, 10)
+	if len(ds) != 1 || ds[0].EventID != late.Event.EventID {
+		t.Fatalf("late delivery with lazy State Machine = %+v, want %x", ds, late.Event.EventID)
+	}
+	if err := e.settle(t, c, ds[0], commitrequest.SettleNak, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	re := e.deliver(t, c, 10)
+	if len(re) != 1 || re[0].EventID != late.Event.EventID || re[0].DeliverCount != 2 {
+		t.Fatalf("redelivery after NAK(0) with lazy State Machine = %+v, want %x again", re, late.Event.EventID)
+	}
+	e.checkConsumer(t, c)
+
+	c2 := testConsumer(20, 1)
+	c2.Start = ConsumerStartEarliest
+	j2 := newJournal(0)
+	applied2 := logentry.LSN(0)
+	kv2 := map[string][]byte{}
+	applyTo2 := func(to logentry.LSN) logentry.LSN {
+		j2.mu.Lock()
+		defer j2.mu.Unlock()
+		target := min(to, j2.last)
+		for applied2 < target {
+			applied2++
+			entry, err := logentry.DecodeEntry(applied2, j2.entries[applied2])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range entry.Mutations {
+				switch m := m.(type) {
+				case logentry.TablePut:
+					kv2[string(m.Key)] = bytes.Clone(m.Value)
+				case logentry.TableDelete:
+					delete(kv2, string(m.Key))
+				case logentry.StreamAppend:
+					kv2[string(keyspace.StreamEndKey(uint64(m.Stream)))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
+				}
+			}
+		}
+		return max(applied2, to)
+	}
+	e2 := &consumerEnv{streamEnv: &streamEnv{j: j2, cs: newChunkStore(j2), clk: clk}, set: newTestSet(), ready: map[uint64]int{}}
+	e2.a = Start(Config{
+		Journal: j2, Clock: clk,
+		ReadChunk: func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+			at := applyTo2(from)
+			return bytes.Clone(kv2[string(key)]), at, nil
+		},
+		ReadRange: func(_ context.Context, lower, upper []byte, limit int, from logentry.LSN) ([]commitrequest.KeyValue, logentry.LSN, error) {
+			at := applyTo2(from)
+			var ks []string
+			for k := range kv2 {
+				if k >= string(lower) && k < string(upper) {
+					ks = append(ks, k)
+				}
+			}
+			slices.Sort(ks)
+			out := make([]commitrequest.KeyValue, 0, min(len(ks), limit))
+			for _, k := range ks[:min(len(ks), limit)] {
+				out = append(out, commitrequest.KeyValue{Key: []byte(k), Value: bytes.Clone(kv2[k])})
+			}
+			return out, at, nil
+		},
+		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e2.set, nil },
+	})
+	for i := range 5 {
+		e2.mustCommit(t, e2.event(1, fmt.Sprintf("early-%d", i), "e", ""))
+	}
+	e2.changeCatalog(t, newTestSet().add(c2, "#"))
+	e2.run(t, commitrequest.ConsumerBackfill{Stream: c2.Stream, Consumer: c2.ID})
+	if got2 := e2.deliver(t, c2, 10); len(got2) != 5 {
+		t.Fatalf("backfill deliveries with lazy State Machine = %d, want 5", len(got2))
+	}
+	e2.checkConsumer(t, c2)
+}

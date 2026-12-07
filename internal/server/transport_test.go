@@ -47,7 +47,7 @@ func newTestHTTPServer(t *testing.T, logOut io.Writer) (*http.Server, *state) {
 		t.Fatalf("make the registry of the metrics: %v", err)
 	}
 	st := newState(d)
-	hs := newHTTPServer(d, reg, st, newDatabaseService(d), newTestService(d))
+	hs := newHTTPServer(d, reg, st, newDatabaseService(d, st.conns), newTestService(d))
 	return hs, st
 }
 

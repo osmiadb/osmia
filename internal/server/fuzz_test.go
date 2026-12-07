@@ -350,7 +350,7 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 	})
 
 	st := newState(d)
-	db := newDatabaseService(d)
+	db := newDatabaseService(d, st.conns)
 	db.leader.Store(lead)
 	hs := newHTTPServer(d, reg, st, db, newTestService(d))
 	st.serving(context.Background(), "pipe")

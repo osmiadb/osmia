@@ -60,6 +60,23 @@
 // The drop of a Stream on Meta reaches each Data Shard through the
 // CatalogSyncer, which adds the deletion of the keys of the events and of
 // the counts of the Stream, and its drop from the Stream layer.
+//
+// # Consumers
+//
+// The Adjudicator of each Data Shard decides the deliveries and the
+// settlements of its events. The node gives it the Consumers of the catalog
+// of the shard: their settings, and a tree of their filters on the words
+// before their first wildcard, which checks each filter on the path of a
+// TYPE with catalog.MatchTopic. A worker attaches to a Consumer with
+// Subscribe and asks for events with credits, and the node asks the shards
+// that can have events to deliver for deliveries, in turn, and gives the
+// events to the workers with credits. The same pass of the timer runs the
+// backfill of the Consumers, the expiry of their deliveries, and the limits
+// of their DLQs, and sleeps until the next deadline of a delivery, at most
+// transitionInterval. Each request of a Consumer first catches the catalog
+// of its shard up with Meta, so that it takes the last settings of the
+// Consumer. A SIGTERM ends the workers through the server, and Close stops
+// the dispatchers before the shards.
 package node
 
 import (
@@ -165,6 +182,8 @@ type shardUnit struct {
 	// leadEnds holds the end of each stream of the Stream layer when the
 	// node began to lead.
 	leadEnds map[uint64]uint64
+	// consumers keeps the Consumers of the catalog of the shard.
+	consumers shardConsumers
 }
 
 func (sh *shardUnit) catalogVersion() logentry.LSN {
@@ -186,6 +205,8 @@ type Node struct {
 	syncer     *CatalogSyncer
 	metaAdj    *metaAdjudicator
 	metricsAgg *nodeMetricsAgg
+	// consumers holds the workers of the Consumers.
+	consumers *consumerEngine
 
 	durable     bool
 	amount      int64
@@ -430,6 +451,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		sh.nextTransition.Store(noTransition)
 	}
 	n.router = newNodeRouter(n)
+	n.consumers = newConsumerEngine(n)
 	n.syncer = newCatalogSyncer(n, n.meta.catalogVersion())
 	n.metricsAgg = newNodeMetricsAgg(o.Metrics)
 	if o.Metrics != nil {
@@ -570,6 +592,8 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			Metrics:        adjM,
 			ReadChunk:      queryprocessor.ReadChunk(state),
 			ReadRange:      readRange(views),
+			Consumers:      n.consumerSource(sh),
+			ConsumersReady: n.consumersReady(sh),
 		})
 	}
 
@@ -783,6 +807,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		<-n.expiryDone
 		n.stopTransitions()
 		<-n.transitioned
+		n.consumers.stop()
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr)
 		}

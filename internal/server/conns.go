@@ -21,10 +21,16 @@ type conns struct {
 	open map[net.Conn]*connection
 	// stopped is true after stop. A request that comes then is refused.
 	stopped bool
-	// accepted counts the requests in progress that came before stop.
+	// accepted counts the requests in progress that came before stop,
+	// except the streams of Consume.
 	accepted int
 	// ended is closed when accepted reaches 0 after stop.
 	ended chan struct{}
+	// consumes is closed when the server ends the streams of Consume, and
+	// consumeReqs holds the streams of Consume in progress.
+	consumes     chan struct{}
+	consumesDone bool
+	consumeReqs  map[*request]struct{}
 }
 
 // connection is a connection of the HTTP server.
@@ -40,8 +46,10 @@ type request struct {
 	// cancel ends the context of the request.
 	cancel context.CancelFunc
 	rc     *http.ResponseController
-	// refused is true when the request came after stop.
+	// refused is true when the request came after stop, and consume is true
+	// for a stream of Consume, which the stop does not wait for.
 	refused bool
+	consume bool
 }
 
 // The keys of the values that conns puts in the contexts of a connection
@@ -51,7 +59,9 @@ type (
 	requestKey struct{}
 )
 
-func newConns() *conns { return &conns{open: map[net.Conn]*connection{}} }
+func newConns() *conns {
+	return &conns{open: map[net.Conn]*connection{}, consumes: make(chan struct{}), consumeReqs: map[*request]struct{}{}}
+}
 
 // connContext is the ConnContext of the HTTP server. It puts the connection
 // c in the context of each request on c.
@@ -105,12 +115,13 @@ func (cs *conns) add(c net.Conn, req *request) {
 func (cs *conns) remove(c net.Conn, req *request) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	if !req.refused {
+	if !req.refused && !req.consume {
 		cs.accepted--
 		if cs.accepted == 0 && cs.ended != nil {
 			close(cs.ended)
 		}
 	}
+	delete(cs.consumeReqs, req)
 	if cn, ok := cs.open[c]; ok {
 		delete(cn.requests, req)
 	}
@@ -128,6 +139,45 @@ func (cs *conns) stop() <-chan struct{} {
 		close(cs.ended)
 	}
 	return cs.ended
+}
+
+// consume records that the request of ctx is a stream of Consume: the stop
+// does not wait for it. It returns a channel that is closed when the server
+// ends the streams of Consume, after the other requests in progress. A
+// stream that the server ends then gets the end of its reads, so that a
+// read of a message that the client does not send returns.
+func (cs *conns) consume(ctx context.Context) <-chan struct{} {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	req, ok := ctx.Value(requestKey{}).(*request)
+	if ok && !req.refused && !req.consume {
+		req.consume = true
+		cs.consumeReqs[req] = struct{}{}
+		cs.accepted--
+		if cs.accepted == 0 && cs.ended != nil {
+			close(cs.ended)
+		}
+	}
+	return cs.consumes
+}
+
+// endConsumes ends the streams of Consume: it closes the channel of consume,
+// and ends the reads of each stream.
+func (cs *conns) endConsumes() error {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.consumesDone {
+		return nil
+	}
+	cs.consumesDone = true
+	close(cs.consumes)
+	var errs []error
+	for req := range cs.consumeReqs {
+		if err := req.rc.SetReadDeadline(past); err != nil {
+			errs = append(errs, fmt.Errorf("end the reads of a stream of Consume: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // refused reports whether the request of ctx came after stop.

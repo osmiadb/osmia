@@ -25,6 +25,10 @@ type streamMemTxn struct {
 	fetched []uint64
 }
 
+func (m *streamMemTxn) StreamEventAt(_ logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
+	return m.StreamEvent(key, pos)
+}
+
 func (m *streamMemTxn) StreamEvent(_ []byte, pos uint64) ([]byte, error) {
 	data, ok := m.events[pos]
 	if !ok {

@@ -126,7 +126,8 @@ func shortRunSeeds(t *testing.T) []harness.Seed {
 // max_size_per_tenant rejects, the delete of the oldest events to make room
 // for an event, the delete of the events older than max_age, and a new
 // segment of the Stream layer. The runs of the fixed seeds also reach each
-// scene of the Append-Only tables and of the Columnar Store. With
+// scene of the Append-Only tables and of the Columnar Store, and each scene
+// of the online changes of the definitions of tables. With
 // -short-part, the run takes a part of the fixed seeds, and leaves out these
 // checks of the scenes, which need every fixed seed.
 func TestShortRun(t *testing.T) {
@@ -183,6 +184,9 @@ func TestShortRun(t *testing.T) {
 		faults.Add(total)
 		if missing := faults.Missing(harness.AppendSceneNames); len(missing) > 0 {
 			t.Errorf("the scenes %v of the Append-Only tables did not happen in the runs of the fixed seeds", missing)
+		}
+		if missing := faults.Missing(harness.AlterSceneNames); len(missing) > 0 {
+			t.Errorf("the scenes %v of the online changes of the definitions of tables did not happen in the runs of the fixed seeds", missing)
 		}
 	}
 }

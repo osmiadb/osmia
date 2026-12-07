@@ -102,6 +102,11 @@ names {
   description: "The CommitLog omits the entries of the second shard from a multi-shard group frame when it writes the frame, and still reports them as committed"
 }
 names {
+  name: "alter_table_rewrites_rows"
+  port: PORT_DEFECT
+  description: "The sync of an immediate `ALTER TABLE` of a standard table to a Data Shard writes each row of the table again in the entry of the sync, as a change that rewrote the existing rows would"
+}
+names {
   name: "wrong_table_value"
   port: PORT_DEFECT
   description: "The State Machine writes each value of a table change with one more byte at its end"
@@ -365,5 +370,15 @@ names {
   name: "columnar_reverse_limit_stopped"
   port: PORT_SCENE
   description: "The reader of a scan of the Columnar Store in the reverse order of the time stops the scan before its end, as `ORDER BY` of the column of `TIME INDEX` with `DESC` and `LIMIT` does"
+}
+names {
+  name: "alter_rows_built_again"
+  port: PORT_SCENE
+  description: "The leader builds the writes of the rows of a transaction again with a catalog in which an `ALTER TABLE` that committed after the snapshot of the transaction changed the definition of a table that the transaction wrote"
+}
+names {
+  name: "alter_appends_built_again"
+  port: PORT_SCENE
+  description: "The leader builds the appends of a transaction to an Append-Only table again with a catalog in which an `ALTER TABLE` that committed after the snapshot of the transaction changed the definition of the table"
 }
 retired: "reclaim_hold"

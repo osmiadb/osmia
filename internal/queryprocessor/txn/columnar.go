@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The rows of an Append-Only table are in the Columnar Store, apart from the
@@ -752,9 +753,15 @@ func (w *columnarWrites) buildAgain(t *Tx, c catalog.Reader, b Builder) error {
 			g.values[i] = value
 		}
 		g.def = def
+		testport.Scene(sceneAppendsBuiltAgain)
 	}
 	return nil
 }
+
+// sceneAppendsBuiltAgain is the scene of the test-only build in which
+// buildAgain builds the appends to an Append-Only table again, because a
+// change of its definition committed after the snapshot.
+const sceneAppendsBuiltAgain = "alter_appends_built_again"
 
 // append returns the append of the rows of g, with the key of the counter
 // of the sequence numbers of its table and tenant. The Adjudicator gives the

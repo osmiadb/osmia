@@ -85,24 +85,29 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 		}
 		// Under asynchronous catalog sync, a Data Shard may still hold rows
 		// for a table whose drop committed on meta before syncing to that
-		// shard; skip those pending-drop spans in merged state validation
-		// while still surfacing genuine orphan rows missing from both meta
-		// and the Data Shard.
+		// shard, or entries of an index, of a unique constraint, or of a
+		// counter that an ALTER TABLE on meta dropped; skip those pending-drop
+		// spans in merged state validation while still surfacing genuine
+		// orphan rows missing from both meta and the Data Shard.
 		var pendingDropSpans []keyspace.Span
 		if hasMeta {
-			for k := range m.Tables {
+			for k, v := range m.Tables {
 				kb := []byte(k)
 				if !bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
-					continue
-				}
-				if _, onMeta := meta.Tables[k]; onMeta {
 					continue
 				}
 				id, err := catalog.DecodeDescriptorKey(kb)
 				if err != nil {
 					continue
 				}
-				pendingDropSpans = append(pendingDropSpans, access.TableSpans(id)...)
+				onMeta, ok := meta.Tables[k]
+				if !ok {
+					pendingDropSpans = append(pendingDropSpans, access.TableSpans(id)...)
+					continue
+				}
+				if onMeta != v {
+					pendingDropSpans = append(pendingDropSpans, pendingAlterSpans(id, []byte(v), []byte(onMeta))...)
+				}
 			}
 		}
 		for k, v := range m.Tables {
@@ -127,6 +132,31 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 		}
 	}
 	return out, vs
+}
+
+// pendingAlterSpans returns the spans of the keys of the table id that the
+// change of its definition from shard, which a Data Shard holds, to meta,
+// which Meta holds, takes away, or none when either is not the definition of
+// a table.
+func pendingAlterSpans(id catalog.ObjectID, shard, meta []byte) []keyspace.Span {
+	before, err := catalog.DecodeDescriptor(id, shard)
+	if err != nil {
+		return nil
+	}
+	after, err := catalog.DecodeDescriptor(id, meta)
+	if err != nil {
+		return nil
+	}
+	old, ok := before.(*catalog.Table)
+	def, isTable := after.(*catalog.Table)
+	if !ok || !isTable {
+		return nil
+	}
+	spans, err := access.DroppedSpans(old, def)
+	if err != nil {
+		return nil
+	}
+	return spans
 }
 
 func collectTableDescriptors(layersByShard map[string]Model, commitsByShard map[string][]Commit) map[catalog.ObjectID]*catalog.Table {
@@ -473,11 +503,15 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 // CheckCatalogSync verifies SH-3 across CommitLog frames and client operation history:
 //   - Before Meta commits catalog version V_{k+1}, every Data Shard already committed >= V_k.
 //   - Data Shard catalog sync entries carry strictly increasing CatalogVersion <= metaCatalogVer
-//     and mutate only catalog keys, dropped-table TableDeleteRange spans, and
-//     the StreamDelete of a dropped Stream.
+//     and mutate only catalog keys, the TableDeleteRange spans of dropped
+//     tables and of the keys that a change of a definition takes away, the
+//     StreamDelete of a dropped Stream, and the ColumnarAlterTable and
+//     ColumnarDelete of a changed and of a dropped Append-Only table.
 //   - A Data Shard op starting after a CREATE TABLE succeeded, or carrying
-//     x-osmia-min-catalog-version, never fails with OBJECT_NOT_FOUND unless a
-//     DROP TABLE overlapped or preceded it.
+//     x-osmia-min-catalog-version, never fails with OBJECT_NOT_FOUND of a
+//     table unless a DROP TABLE, or an ALTER TABLE ... RENAME TO that took the
+//     name away, overlapped or preceded it. A RENAME TO counts as the create
+//     of its new name.
 func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 	var vs []Violation
 	var metaVer logentry.LSN
@@ -527,6 +561,10 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 					}
 				case logentry.TableDeleteRange:
 					// Dropped-table span cleanup is permitted during catalog sync.
+				case logentry.ColumnarAlterTable, logentry.ColumnarDelete:
+					// The sync of a change of the definition of an Append-Only
+					// table changes its columns in the Columnar Store, and the
+					// sync of its drop deletes its rows there.
 				case logentry.StreamDelete:
 					// The sync of a dropped Stream deletes its events from the
 					// Stream layer.
@@ -584,6 +622,26 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 						unknown: op.Outcome == Unknown,
 					})
 				}
+			case *syntax.AlterTable:
+				// RENAME TO takes the old name away, as a drop does, and
+				// gives the table the new name, as a create does.
+				if s.Action == syntax.AlterRenameTable && s.Name != nil && s.Name.Name != nil && s.NewName != nil {
+					ddls = append(ddls, ddlEvent{
+						table:   s.Name.Name.Name,
+						life:    op.Request.Life,
+						invoked: op.Invoked,
+						ended:   op.Ended,
+						isDrop:  true,
+						ok:      op.Outcome == OK || op.Outcome == Unknown,
+						unknown: op.Outcome == Unknown,
+					}, ddlEvent{
+						table:   s.NewName.Name,
+						life:    op.Request.Life,
+						invoked: op.Invoked,
+						ended:   op.Ended,
+						ok:      op.Outcome == OK,
+					})
+				}
 			}
 		}
 	}
@@ -597,9 +655,14 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 		}
 		// Determine which table caused OBJECT_NOT_FOUND when named in the error,
 		// falling back to all referenced tables when the error does not identify one.
+		// A column, an index, or a constraint that does not exist is no
+		// missing table: an ALTER TABLE before the operation dropped or
+		// renamed it.
 		var refTables []string
 		if missing, ok := missingTableFromError(op.Error); ok {
 			refTables = []string{missing}
+		} else if missingPartOfTable(op.Error) {
+			continue
 		} else if op.Error == "" || !strings.Contains(op.Error, " does not exist") {
 			for _, st := range op.Request.Steps {
 				p, err := syntax.Parse(st.SQL)
@@ -658,6 +721,18 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 		}
 	}
 	return vs
+}
+
+// missingPartOfTable reports whether the message of an OBJECT_NOT_FOUND
+// error names a column, an index, or a constraint of a table that does not
+// exist ("the column <table>.<name> does not exist").
+func missingPartOfTable(errMsg string) bool {
+	for _, kind := range []string{"column", "index", "constraint"} {
+		if _, rest, ok := strings.Cut(errMsg, "the "+kind+" "); ok && strings.Contains(rest, " does not exist") {
+			return true
+		}
+	}
+	return false
 }
 
 // missingTableFromError extracts the unqualified table name from an

@@ -29,9 +29,12 @@ import (
 // other mutations of the load stay as they are.
 
 // The Append-Only tables of the load at the boundary, by their table IDs.
+// Only worker 0 writes colAltered, whose columns it changes, as ALTER TABLE
+// does (columnarAlters).
 const (
 	colShared   uint64 = 1001
 	colTenanted uint64 = 1002
+	colAltered  uint64 = 1003
 )
 
 // colTenants are the tenants of the rows of colTenanted.
@@ -152,4 +155,84 @@ func colRow(at, key int64, x float64, s *string) []byte {
 		b = field(b, colString, []byte(*s))
 	}
 	return b
+}
+
+// columnarAlters makes the mutations of worker 0 on colAltered, whose columns
+// change as the sync of ALTER TABLE ... ADD COLUMN and DROP COLUMN changes the
+// columns of an Append-Only table: a ColumnarAlterTable with the columns of
+// the table after the change. An added column gets a new ID, and holds a
+// value in the rows from before it, or NULL. A drop removes an added column.
+// Each append to colAltered has the columns that the changes before it give,
+// as an append that the server builds with the definition of the table has.
+// The worker sends its operations in order and gives up on none of them, so
+// an append follows the changes of the operations before it, and the
+// columns of each change follow from the change before it.
+type columnarAlters struct {
+	rng *rand.Rand
+	// added are the columns that the changes added and did not drop, in
+	// increasing order of their IDs, with the values of the rows from before
+	// them, and nextID is the ID of the next column.
+	added  []logentry.ColumnarAlterColumn
+	nextID uint32
+}
+
+func newColumnarAlters(rng *rand.Rand) *columnarAlters {
+	return &columnarAlters{rng: rng, nextID: colString + 1}
+}
+
+// next returns the mutations of operation i of worker 0 on colAltered: a
+// change of its columns, an append of rows to it, or none.
+func (a *columnarAlters) next(i int) []logentry.Mutation {
+	switch k := a.rng.IntN(100); {
+	case k < 15:
+		return []logentry.Mutation{a.alter()}
+	case k < 55:
+		return []logentry.Mutation{a.append(fmt.Sprintf("w0.%d.a", i))}
+	}
+	return nil
+}
+
+// alter returns a change that adds a column, or that drops an added column.
+// Its slices are empty and not nil, as the history reads them back.
+func (a *columnarAlters) alter() logentry.ColumnarAlterTable {
+	out := logentry.ColumnarAlterTable{TableID: colAltered, DroppedColumnIDs: []uint32{}}
+	if len(a.added) > 0 && a.rng.IntN(2) == 0 {
+		j := a.rng.IntN(len(a.added))
+		out.DroppedColumnIDs = []uint32{a.added[j].ColumnID}
+		a.added = append(a.added[:j:j], a.added[j+1:]...)
+	} else {
+		c := logentry.ColumnarAlterColumn{ColumnID: a.nextID, Kind: uint8(internalv1.TypeKind_TYPE_KIND_INT64), OriginDefault: []byte{}}
+		if a.rng.IntN(3) > 0 {
+			c.HasOriginDefault, c.OriginDefault = true, binary.AppendVarint(nil, int64(a.rng.IntN(1000)))
+		}
+		a.added = append(a.added, c)
+		a.nextID++
+	}
+	for _, c := range colColumns {
+		out.Columns = append(out.Columns, logentry.ColumnarAlterColumn{ColumnID: c.ColumnID, Kind: c.Kind, Indexed: c.Indexed, OriginDefault: []byte{}})
+	}
+	out.Columns = append(out.Columns, a.added...)
+	return out
+}
+
+// append returns an append of rows to colAltered, with the columns that the
+// changes give it. An added column holds a value or NULL.
+func (a *columnarAlters) append(name string) logentry.ColumnarAppend {
+	app := colAppend(a.rng, colAltered, "", name)
+	for _, c := range a.added {
+		app.Columns = append(app.Columns, logentry.ColumnarColumnSpec{ColumnID: c.ColumnID, Kind: c.Kind, Nullable: true})
+	}
+	for r := range app.Rows {
+		v := app.Rows[r]
+		for _, c := range a.added {
+			if a.rng.IntN(3) > 0 {
+				v = binary.AppendUvarint(v, uint64(c.ColumnID))
+				payload := binary.AppendVarint(nil, int64(a.rng.IntN(1000)))
+				v = binary.AppendUvarint(v, uint64(len(payload))+1)
+				v = append(v, payload...)
+			}
+		}
+		app.Rows[r] = v
+	}
+	return app
 }

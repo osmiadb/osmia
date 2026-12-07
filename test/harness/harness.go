@@ -63,6 +63,12 @@
 //     elements with its other writes (TX-2, CL-1), an expiry of a TTL deletes
 //     only the rows whose TTL passed (CL-1), and a batch with an AppendBatch
 //     row that breaks a rule fails with the error of that row (TX-4).
+//     It runs ALTER TABLE: the entry of each change writes the definition
+//     that its statement gives the table, with the IDs of the columns and of
+//     the fields of each Struct, and the value of the rows from before an
+//     added column (TX-2), and the rows of the table follow the change by
+//     those IDs. A transaction that ran across a rename commits with the
+//     names of its snapshot (TX-3).
 //   - CheckSerial and CheckSerialState check TX-3 on a serial run: the
 //     batches of a run on a server, sent again one at a time, in the commit
 //     order, to a new server, with the values of NOW() and uuidv7(), and the
@@ -74,8 +80,13 @@
 //     a dropped table, or of a range that a committed entry deleted.
 //   - CheckModel checks TX-2 at the unit of an entry, without a State
 //     Machine: it compares the two layers with a model of the committed
-//     entries. It checks CL-1 on the rows of the Columnar Store. A run on a
-//     server checks the layers of each shard.
+//     entries. It checks CL-1 on the rows of the Columnar Store, through the
+//     changes of the columns of the Append-Only tables. A run on a server
+//     checks the layers of each shard.
+//   - CheckOnlineChanges checks OP-1 on a run on a server: the entries of an
+//     immediate ALTER TABLE, on Meta and in the sync of the catalog to each
+//     Data Shard, rewrite no row, and a transaction that ran across a DROP
+//     COLUMN and touched no dropped column does not fail with a conflict.
 //   - CheckReplay checks that a replay of the committed entries builds the
 //     state of the run, from the empty state and from a checkpoint.
 //   - CheckLeaderTime checks TX-7 on the committed entries.
@@ -233,6 +244,11 @@ const streamStreamShape uint64 = 1 << 41
 // worker as they are.
 const streamColumnar uint64 = 1 << 42
 
+// streamColumnarAlter is the stream of the changes of the columns of
+// colAltered, and of the appends to it, that worker 0 of a run at the
+// boundary between the Journal and the State Machine makes.
+const streamColumnarAlter uint64 = 1 << 48
+
 // streamAppends is the stream of the requests of worker 0 of a run on a
 // server on the Append-Only tables: worker w reads streamAppends + w, so
 // that these requests leave the other streams of the worker as they are.
@@ -253,6 +269,18 @@ const (
 const (
 	streamScheduled      uint64 = 1 << 46
 	streamScheduledShape uint64 = 1 << 47
+)
+
+// The streams of the load of the changes of the definitions of a run on a
+// server (alterload.go). streamAlterShape decides the rows that the setup
+// inserts into the tables of the changes, and streamAlterPlan the requests
+// of the worker of the changes. streamAlters is the stream of the requests
+// of worker 0 on those tables: worker w reads streamAlters + w, so that
+// these requests leave the other streams of the worker as they are.
+const (
+	streamAlterShape uint64 = 1 << 49
+	streamAlterPlan  uint64 = 1<<49 + 1
+	streamAlters     uint64 = 1 << 50
 )
 
 // Rand returns the stream of random numbers with the number stream.

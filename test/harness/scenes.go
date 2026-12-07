@@ -238,7 +238,7 @@ func engineScenes() Scenes {
 var batchScenes = slices.Concat([]string{
 	SceneRetried, SceneSerialized, SceneMergeWithOlderSnapshot, SceneReadAfterFailure,
 	SceneStreamFull, SceneStreamDropOldest, SceneStreamMaxAge, SceneStreamTenantQuota, SceneStreamSegment,
-}, ColumnarPortScenes)
+}, ColumnarPortScenes, AlterPortScenes)
 
 // TxSceneNames are the names of the scenes of the load of batches and
 // interactive transactions on a server. A run of many faults on servers

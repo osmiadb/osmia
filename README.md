@@ -196,7 +196,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ### Simple, predictable queries and indexes
 
 * **No composite indexes, no column-order rules, no `ASC`/`DESC`.** Declare `INDEX (<column>)` inside `CREATE TABLE` on each column you filter or sort by. OsmiaDB combines single-column indexes automatically (`AND`, `OR`, `NOT`, and `ORDER BY`) — so list screens with arbitrary filter and sort combinations stay fast without maintaining dozens of composite indexes.
-* **Predictable plans with practical index features.** Index usage follows strictly from your SQL and schema, never from shifting table statistics, so you never need index hints. `REF` links get automatic indexes, `Array(T)` columns support multi-valued indexes, and `STORED` generated columns let you index JSON fields or enforce conditional uniqueness (such as unique `email` only for active users).
+* **Predictable plans across data sizes, with practical index features.** Index selection follows strictly from your SQL and schema rather than row counts or table statistics, so a query that is fast in development never flips to a slow `ORDER BY ... LIMIT` scan on a large tenant or skewed filter in production, and you never need index hints. `REF` links get automatic indexes, `Array(T)` columns support multi-valued indexes, and `STORED` generated columns let you index JSON fields or enforce conditional uniqueness (such as unique `email` only for active users).
 * **Native cursor pagination.** Every ordered `SELECT` supports `page_size` and opaque `page_token` cursors in both directions. OsmiaDB appends a tie-breaker key automatically and keeps tokens valid even if rows are deleted or indexes change.
 
 ### Reliable background jobs built in
@@ -231,7 +231,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42
 * **Pull just one buggy tenant from staging and reproduce locally.** Pass `--tenant` to copy the schema, shared tables, and only that tenant's rows into memory without downloading everyone else's data, so you or an agent can debug the exact state right away.
 * **Even if an agent forgets `WHERE tenant_id = ?`, tenants never leak.** The scariest AI-generated bugs pass unit tests and leak or corrupt data in production. `TENANT KEY` enforces isolation at the transaction boundary, while `Serializable` transactions and atomic `EMIT` / `ACK` eliminate missing locks and dual-write bugs.
 * **One `schema.sql` and an official Agent Skill fit your whole backend in context.** Tables, history tables, Streams, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs.
-* **Zero composite-index puzzles or sudden query-plan regressions.** Agents declare single-column `INDEX (<column>)` definitions without guessing column order, and query plans never flip when production table statistics change.
+* **Zero composite-index puzzles or production-only plan regressions.** Agents declare single-column `INDEX (<column>)` definitions without guessing column order, and a query that is fast on small local data never switches to a different plan and stalls on a large tenant or skewed filter in production.
 * **Millisecond feedback loops and a non-interactive CLI that never hangs.** `osmia migrate validate` checks migrations in memory without a server, and `AdvanceClock` tests 30-day reminders and TTLs in milliseconds without `sleep`. Every operation runs through the `osmia` CLI, which defaults to JSON output in non-TTY shells. `migrate diff` never hangs on prompts or guesses a `DROP`, and errors and logs never expose row values or secrets.
 
 ## Start with one server, scale by adding nodes
@@ -258,7 +258,7 @@ Read the full contract in [Guarantees](docs/guarantees.ja.md).
 | Omitted feature | Why OsmiaDB leaves it out | What to use instead |
 | --- | --- | --- |
 | PostgreSQL / MySQL compatibility | Legacy protocols and dialects distort the tenant and event model | Native gRPC and HTTP/JSON APIs built for OsmiaDB |
-| `JOIN` and statistics-based optimizer | Shifting statistics cause sudden query-plan regressions in production | Declared `REF` links (`t.project.name`) and nested `ARRAY(SELECT ...)` |
+| `JOIN` and statistics-based optimizer | Data growth and value skew make query plans flip and slow down sharply on specific tenants or filters in production | Declared `REF` links (`t.project.name`) and nested `ARRAY(SELECT ...)` |
 | `OFFSET` pagination | Deep offsets scan and discard growing numbers of rows | Native forward/backward cursor pagination (`page_size`, `page_token`) |
 | Weak isolation levels and row locks | Multiple isolation levels hide subtle concurrency bugs | Serializable transactions everywhere, and Streams for job distribution |
 | Triggers and stored procedures | Splitting logic between app and DB makes testing and debugging harder | Application workers driven by Streams and Schedules |

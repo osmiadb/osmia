@@ -406,14 +406,19 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.AlterStream:
 		return Result{}, access.AlterStream(tx, p.Full, p.Def)
 	case *plan.DropStream:
-		access.DropStream(tx, p.Namespace, p.Name, p.ID)
-		return Result{}, nil
+		return Result{}, access.DropStream(tx, p.Namespace, p.Name, p.Full, p.ID, p.Cascade)
 	case *plan.TruncateStream:
 		return r.truncateStream(p, env)
 	case *plan.Emit:
 		return r.emit(p, env)
 	case *plan.Cancel:
 		return r.cancel(p, env)
+	case *plan.CreateConsumer:
+		return r.createConsumer(p)
+	case *plan.AlterConsumer:
+		return Result{}, access.AlterConsumer(tx, p.Full, p.Def)
+	case *plan.DropConsumer:
+		return Result{}, access.DropConsumer(tx, p.Namespace, p.Name, p.ID)
 	case *plan.Nothing:
 		return Result{}, nil
 	}

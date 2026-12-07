@@ -32,7 +32,8 @@ type catalogDelta struct {
 // Data Shards through each Data Shard's Adjudicator and Journal.
 // The deletion of the definition of a Stream also deletes, on each Data
 // Shard, the keys of its events and of its counts, and drops it from the
-// Stream layer. A change of the definition of an Append-Only table that
+// Stream layer. The deletion of the definition of a Consumer also deletes,
+// on each Data Shard, the keys of its state. A change of the definition of an Append-Only table that
 // changes its columns or its indexes also changes them in the Columnar
 // Store, with a ColumnarAlterTable (columnarAlters).
 type CatalogSyncer struct {
@@ -54,8 +55,8 @@ func newCatalogSyncer(n *Node, baseVersion logentry.LSN) *CatalogSyncer {
 // before Meta applies it. Mutations unrelated to catalog sync (such as Meta
 // idempotency keys or ShardMap) are excluded while catalog keys and
 // dropped-table TableDeleteRange spans are preserved. The deletion of the
-// definition of a Stream, which the state of Meta before the entry holds,
-// gets the mutations that delete the Stream from a Data Shard.
+// definition of a Stream or of a Consumer, which the state of Meta before
+// the entry holds, gets the mutations that delete it from a Data Shard.
 func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) error {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
 		return nil
@@ -73,7 +74,7 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 		case logentry.TableDelete:
 			if logentry.ChangesCatalog(m) {
 				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
-				drop, err := s.droppedStream(m.Key)
+				drop, err := s.droppedObject(m.Key)
 				if err != nil {
 					return err
 				}
@@ -94,9 +95,10 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 	return nil
 }
 
-// droppedStream returns the mutations that delete a Stream from a Data Shard
-// when key is the descriptor key of a Stream in the state of Meta, or none.
-func (s *CatalogSyncer) droppedStream(key []byte) ([]logentry.Mutation, error) {
+// droppedObject returns the mutations that delete a Stream or a Consumer
+// from a Data Shard when key is the descriptor key of one in the state of
+// Meta, or none.
+func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, error) {
 	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
 		return nil, nil
 	}
@@ -115,10 +117,21 @@ func (s *CatalogSyncer) droppedStream(key []byte) ([]logentry.Mutation, error) {
 	if err != nil || !found {
 		return nil, err
 	}
-	if _, ok := d.(*catalog.Stream); !ok {
-		return nil, nil
+	return dropMutations(d), nil
+}
+
+// dropMutations returns the mutations that delete the keys of the Stream or
+// the Consumer d from a Data Shard when its definition is deleted, or none
+// for another object.
+func dropMutations(d catalog.Descriptor) []logentry.Mutation {
+	switch d := d.(type) {
+	case *catalog.Stream:
+		return streamDropMutations(d.ID)
+	case *catalog.Consumer:
+		state := keyspace.ConsumerStateGroupSpan(uint64(d.ID))
+		return []logentry.Mutation{logentry.TableDeleteRange{Lower: state.Start, Upper: state.End}}
 	}
-	return streamDropMutations(id), nil
+	return nil
 }
 
 func (s *CatalogSyncer) deltasFor(cur, target logentry.LSN) ([]catalogDelta, bool) {
@@ -295,8 +308,8 @@ func (s *CatalogSyncer) syncShard(ctx context.Context, sh *shardUnit, target log
 // version on the Data Shard sh. The ranges that the entry writes, which
 // decide the conflicts of the transactions of the shard, are the keys that
 // it puts and deletes and the ranges that it deletes, except the put of the
-// definition of a table. A transaction that used the definition of a table
-// does not conflict with a change of it: when the catalog changed after its
+// definition of a table, a Stream, or a Consumer. A transaction that used
+// such a definition does not conflict with a change of it: when the catalog changed after its
 // snapshot, its commit builds its writes again with the new definitions, as
 // txn.Tx.BuildAgain says. The drop of a table deletes its definition, which
 // conflicts with each transaction that used the table, and the ranges of
@@ -307,11 +320,11 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 	for _, m := range mutations {
 		switch m := m.(type) {
 		case logentry.TablePut:
-			table, err := isTableDefinition(m)
+			def, err := isDefinition(m)
 			if err != nil {
 				return err
 			}
-			if !table {
+			if !def {
 				writes = append(writes, commitrequest.Point(m.Key))
 			}
 		case logentry.TableDelete:
@@ -375,8 +388,9 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 	}
 }
 
-// isTableDefinition reports whether m puts the definition of a table.
-func isTableDefinition(m logentry.TablePut) (bool, error) {
+// isDefinition reports whether m puts the definition of a table, a Stream,
+// or a Consumer.
+func isDefinition(m logentry.TablePut) (bool, error) {
 	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
 		return false, nil
 	}
@@ -388,8 +402,11 @@ func isTableDefinition(m logentry.TablePut) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, ok := d.(*catalog.Table)
-	return ok, nil
+	switch d.(type) {
+	case *catalog.Table, *catalog.Stream, *catalog.Consumer:
+		return true, nil
+	}
+	return false, nil
 }
 
 func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
@@ -471,17 +488,15 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 				id, err := catalog.DecodeDescriptorKey(kb)
 				if err == nil {
 					if d, derr := catalog.DecodeDescriptor(id, sv); derr == nil {
-						switch d.(type) {
-						case *catalog.Table:
+						if _, ok := d.(*catalog.Table); ok {
 							for _, span := range access.TableSpans(id) {
 								mutations = append(mutations, logentry.TableDeleteRange{
 									Lower: span.Start,
 									Upper: span.End,
 								})
 							}
-						case *catalog.Stream:
-							mutations = append(mutations, streamDropMutations(id)...)
 						}
+						mutations = append(mutations, dropMutations(d)...)
 					}
 				}
 			}

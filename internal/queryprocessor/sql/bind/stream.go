@@ -61,10 +61,13 @@ type AlterStream struct {
 // DropStream is a DROP STREAM of a Stream that exists.
 type DropStream struct {
 	// Namespace is the namespace of the Stream, Name the name of the
-	// Stream in it, and ID its object ID.
-	Namespace catalog.ObjectID
-	Name      string
-	ID        catalog.ObjectID
+	// Stream in it, Full the name with the namespace, and ID its object ID.
+	Namespace  catalog.ObjectID
+	Name, Full string
+	ID         catalog.ObjectID
+	// Cascade is true when the statement drops the Consumers of the Stream
+	// with it.
+	Cascade bool
 }
 
 // TruncateStream is a TRUNCATE STREAM.
@@ -336,10 +339,9 @@ func setStream(def *catalog.Stream, values map[string]ddlsettings.Value) error {
 // bindDropStream binds DROP STREAM [IF EXISTS] <stream> [CASCADE]. It reads
 // the names of the namespace and of the Stream, and the definition of the
 // Stream, through Reads, so the transaction reads the definition that it
-// changes. No Consumer and no Schedule exist, so CASCADE binds to the same.
-// With IF EXISTS, a Stream that does not exist binds to Nothing.
+// changes. With IF EXISTS, a Stream that does not exist binds to Nothing.
 func (b *binder) bindDropStream(s *syntax.DropStream) (Statement, error) {
-	def, _, err := stream(s.Name, b.catalog.Reads)
+	def, nsName, err := stream(s.Name, b.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
 			return &Nothing{}, nil
@@ -350,7 +352,7 @@ func (b *binder) bindDropStream(s *syntax.DropStream) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DropStream{Namespace: ns, Name: s.Name.Name.Name, ID: def.ID}, nil
+	return &DropStream{Namespace: ns, Name: s.Name.Name.Name, Full: nsName + "." + s.Name.Name.Name, ID: def.ID, Cascade: s.Cascade}, nil
 }
 
 // bindTruncateStream binds TRUNCATE STREAM <stream> [FOR { TENANT

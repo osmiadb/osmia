@@ -820,8 +820,8 @@ func (r *fieldReader) field() string {
 		return ""
 	}
 	n, size := binary.Uvarint(r.rest)
-	if size <= 0 || n > uint64(len(r.rest)-size) {
-		r.err = fmt.Errorf("decode the value of %s: a string field runs past the end of the value", r.what)
+	if size <= 0 || (size > 1 && r.rest[size-1] == 0) || n > uint64(len(r.rest)-size) {
+		r.err = fmt.Errorf("decode the value of %s: a string field has an invalid length", r.what)
 		return ""
 	}
 	s := string(r.rest[size : size+int(n)])

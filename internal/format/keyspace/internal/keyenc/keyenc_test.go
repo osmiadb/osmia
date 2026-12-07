@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // part is the encoding of one kind of part: its Append and Decode functions,
@@ -285,14 +286,17 @@ func FuzzDecode(f *testing.F) {
 }
 
 func fuzzPart[T any](t *testing.T, p part[T], data []byte) {
-	v, rest, err := p.decode(data)
+	var v T
+	var rest []byte
+	var err error
+	fuzzcheck.Alloc(t, len(data), func() {
+		v, rest, err = p.decode(data)
+	})
 	if err != nil {
 		return
 	}
 	read := data[:len(data)-len(rest)]
-	if got := p.append(nil, v); !bytes.Equal(got, read) {
-		t.Errorf("%s: Decode(%x) read %x, and the encoding of its value is %x", p.name, data, read, got)
-	}
+	fuzzcheck.SameBytes(t, p.name, read, p.append(nil, v))
 }
 
 func mustHex(t *testing.T, s string) []byte {

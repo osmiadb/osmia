@@ -7,6 +7,8 @@ import (
 	"math"
 	"slices"
 	"testing"
+
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // interval is the row IDs from lo up to hi of a reference model.
@@ -349,7 +351,11 @@ func FuzzDecodeRoaring(f *testing.F) {
 	f.Add([]byte{2, 0, roaringTagSpan, 0, 0, roaringTagSpan, 0})
 	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0x0f, 0, roaringTagArray, 0xff, 0x1f})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		got, err := DecodeRoaring(data)
+		var got *RoaringBitmap
+		var err error
+		fuzzcheck.AllocPerByte(t, len(data), 24, func() {
+			got, err = DecodeRoaring(data)
+		})
 		if err != nil {
 			if !errors.Is(err, errNotCanonical) {
 				t.Fatalf("DecodeRoaring returned %v, want an error with %v", err, errNotCanonical)
@@ -357,9 +363,7 @@ func FuzzDecodeRoaring(f *testing.F) {
 			return
 		}
 		checkForm(t, "decoded", got)
-		if enc := got.Encode(); !bytes.Equal(enc, data) {
-			t.Fatalf("the bytes %x decode to a bitmap that encodes to %x", data, enc)
-		}
+		fuzzcheck.SameBytes(t, "roaring bitmap", data, got.Encode())
 	})
 }
 

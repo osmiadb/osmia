@@ -150,7 +150,11 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 			e.Mutations[i] = TableDelete{Key: kind.TableDelete.GetKey()}
 		case *internalv1.Effect_TableDeleteRange:
 			r := kind.TableDeleteRange
-			e.Mutations[i] = TableDeleteRange{Lower: r.GetLower(), Upper: r.GetUpper()}
+			del := TableDeleteRange{Lower: r.GetLower(), Upper: r.GetUpper()}
+			if err := CheckRange(i, len(msg.Effects), del); err != nil {
+				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
+			}
+			e.Mutations[i] = del
 		case *internalv1.Effect_StreamAppend:
 			a := kind.StreamAppend
 			e.Mutations[i] = StreamAppend{Stream: StreamID(a.GetStreamId()), Position: a.GetPosition(), Events: a.GetEvents()}

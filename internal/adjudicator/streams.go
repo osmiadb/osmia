@@ -50,11 +50,20 @@ const (
 // gets the sequence number of the event before it. With
 // defectIgnoresMaxSize, an EMIT checks neither max_size nor
 // max_size_per_tenant. With defectPurgeKeepsEvents, PURGE TENANT keeps the
-// events of the tenant.
+// events of the tenant. With defectVisibleEarly, a StreamPromote makes each
+// scheduled event visible, also before its visible_at. With
+// defectCancelMakesVisible, a CANCEL makes its scheduled event visible in
+// place of deleting it. With defectCancelAfterVisible, a CANCEL whose
+// receipt names no scheduled event succeeds and changes nothing. With
+// defectNameNotHeld, a scheduled event writes no key of its name.
 const (
-	defectSeqNotMonotonic  = "stream_seq_not_monotonic"
-	defectIgnoresMaxSize   = "stream_ignores_max_size"
-	defectPurgeKeepsEvents = "purge_keeps_stream_events"
+	defectSeqNotMonotonic    = "stream_seq_not_monotonic"
+	defectIgnoresMaxSize     = "stream_ignores_max_size"
+	defectPurgeKeepsEvents   = "purge_keeps_stream_events"
+	defectVisibleEarly       = "stream_visible_early"
+	defectCancelMakesVisible = "cancel_makes_event_visible"
+	defectCancelAfterVisible = "cancel_after_visible"
+	defectNameNotHeld        = "stream_name_not_held"
 )
 
 var (
@@ -1280,6 +1289,12 @@ func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev keysp
 	return true
 }
 
+// due reports whether a scheduled event with the visible_at at becomes
+// visible at the leader time of the run.
+func (r *streamRun) due(at int64) bool {
+	return at <= r.now || testport.Enabled && testport.Defect(defectVisibleEarly)
+}
+
 // promote makes the scheduled events of s whose visible_at is at or before
 // the leader time visible, from the earliest, at most limit of them. Their
 // bytes stay at their positions.
@@ -1312,7 +1327,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 		r.err = fmt.Errorf("stream %d: %w", s.id, err)
 		return false, false
 	}
-	if at > r.now {
+	if !r.due(at) {
 		return true, true
 	}
 	if !r.shardStats(s) {
@@ -1378,7 +1393,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 func (r *streamRun) prefetchPromotion(s *runStream, n int) {
 	for _, kv := range s.scheds.peek(n) {
 		_, at, _, err := keyspace.DecodeStreamShardSchedKey(kv.Key)
-		if err != nil || at > r.now {
+		if err != nil || !r.due(at) {
 			return
 		}
 		tenant, err := keyspace.DecodeStreamTenantPart(kv.Value)
@@ -1398,7 +1413,7 @@ func (r *streamRun) prefetchPromotion(s *runStream, n int) {
 		}
 		for _, e := range t.schedByTime.peek(n) {
 			_, _, eat, _, err := keyspace.DecodeStreamSchedByTimeKey(e.Key)
-			if err != nil || eat > r.now {
+			if err != nil || !r.due(eat) {
 				break
 			}
 			id, err := keyspace.DecodeStreamEventIDValue(e.Value)
@@ -1481,7 +1496,7 @@ func (r *streamRun) addScheduled(s *runStream, t *runTenant, id [16]byte, ev key
 		return false
 	}
 	idValue := keyspace.EncodeStreamEventIDValue(id)
-	if ev.HasName {
+	if ev.HasName && (!testport.Enabled || !testport.Defect(defectNameNotHeld)) {
 		byName, err := keyspace.StreamSchedByNameKey(st, tenant, ev.Name)
 		if err != nil {
 			r.err = err
@@ -1691,10 +1706,22 @@ func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
 	switch {
 	case !ok:
 		return nil
+	case !found && testport.Enabled && testport.Defect(defectCancelAfterVisible):
+		return nil
 	case !found || ev.Token != c.Token:
 		return dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of the stream: the event became visible, was canceled or deleted, or the receipt is not a receipt of a scheduled event")
 	}
 	if !r.unschedule(s, t, c.EventID, ev) {
+		return nil
+	}
+	if testport.Enabled && testport.Defect(defectCancelMakesVisible) {
+		byVisible := keyspace.StreamByVisibleAtValue{
+			StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: c.EventID,
+			Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		}
+		if r.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
+			r.putStats(t)
+		}
 		return nil
 	}
 	s.deleted = append(s.deleted, ev.Pos)

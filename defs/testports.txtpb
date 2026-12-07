@@ -257,6 +257,26 @@ names {
   description: "`PURGE TENANT` keeps the events of the tenant in each stream"
 }
 names {
+  name: "stream_visible_early"
+  port: PORT_DEFECT
+  description: "The Adjudicator makes each scheduled event of a stream visible when it decides a request that references the stream, also before its `visible_at`"
+}
+names {
+  name: "cancel_makes_event_visible"
+  port: PORT_DEFECT
+  description: "`CANCEL` makes the scheduled event visible, in place of deleting it"
+}
+names {
+  name: "cancel_after_visible"
+  port: PORT_DEFECT
+  description: "`CANCEL` succeeds and changes nothing when its receipt names no scheduled event, as after the event became visible"
+}
+names {
+  name: "stream_name_not_held"
+  port: PORT_DEFECT
+  description: "A scheduled event with `NAMED` does not hold its name, so a second `EMIT` with the name in the same stream and tenant schedules a second event"
+}
+names {
   name: "wal_segment_started"
   port: PORT_SCENE
   description: "The WAL starts a new segment, because the last segment reached the segment size"

@@ -49,6 +49,13 @@
 //     unique and the sequence numbers grow in the commit order (EV-1), a
 //     Stream holds no more bytes than its limits (EV-9), and the events and
 //     the reads of the Streams keep the rules of the tenants (TN-1, TN-2).
+//     It follows the scheduled events through the scheduled index: no entry
+//     makes an event visible before its visible_at, and no read returns an
+//     event before an entry made it visible; a CANCEL that commits removes a
+//     scheduled event, which never becomes visible then, and a receipt of
+//     an event that became visible, that a CANCEL canceled, or that an
+//     entry deleted, makes its CANCEL fail; at most one scheduled event of a
+//     Stream and a tenant holds a name (EV-5).
 //     It follows the rows of the Append-Only tables through the committed
 //     entries, and reads them with date_trunc, date_part, time_bucket, and
 //     percentile, as it reads the rows of the other tables: the entry of a
@@ -75,8 +82,9 @@
 //   - CheckStop checks EL-3 on a recorded stop. A stop after the storage
 //     engine of the test-only build found a violation of one of its
 //     invariants (SE-3, SE-4, SE-5, SE-7, SE-11) is a violation of it.
-//   - CheckPageTokenLeaks checks EL-1 on errors and server log lines so no
-//     page_token marker or opaque token value appears in either.
+//   - CheckOutputLeaks checks EL-1 on errors and server log lines so no
+//     page_token, receipt, or name of an event of the load appears in
+//     either.
 //   - CheckOpened checks SE-1 on the Table / State layer that a start opens
 //     after a crash, and CheckViews checks SE-2 on the views that a life
 //     held while it applied later entries, and CL-2 on the rows of the
@@ -235,6 +243,16 @@ const (
 	streamAppends         uint64 = 1 << 43
 	streamPercentileProbe uint64 = 1 << 44
 	streamAppendShape     uint64 = 1 << 45
+)
+
+// streamScheduled is the stream of the requests of worker 0 of a run on a
+// server on the scheduled events: worker w reads streamScheduled + w, so that
+// these requests leave the other streams of the worker as they are.
+// streamScheduledShape decides the requests on the scheduled events that
+// each load has: its drop of a Stream.
+const (
+	streamScheduled      uint64 = 1 << 46
+	streamScheduledShape uint64 = 1 << 47
 )
 
 // Rand returns the stream of random numbers with the number stream.

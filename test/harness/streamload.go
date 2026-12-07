@@ -35,8 +35,10 @@ import (
 //   - a Query that reads the events of a Stream: of its tenant, or of every
 //     tenant without a tenant ID.
 //
-// The last life reads every event of each Stream, and the events of each
-// tenant of the Stream that keeps them.
+// The last life reads every event of each Stream, the events of each tenant
+// of the Stream that keeps them, and the scheduled events of the Stream of
+// the scheduled events (schedload.go). After a kill, it then sends the
+// batches of promoteOps.
 //
 // The PURGE TENANT of the load (removal) deletes the events of the tenant in
 // each Stream too. In about one load in agedOneIn, a run without a fault
@@ -93,6 +95,12 @@ var loadStreams = []streamSpec{
 		maxSize:    64 << 20,
 		dropOldest: true,
 		workQueue:  true,
+	},
+	{
+		name:             schedStream,
+		settings:         "max_size = '16 MiB', max_size_per_tenant = '4 MiB'",
+		maxSize:          16 << 20,
+		maxSizePerTenant: 4 << 20,
 	},
 }
 
@@ -155,6 +163,8 @@ type loadEvent struct {
 	// tenantClause says that the EMIT, or the EmitMutation, names the
 	// tenant of its batch.
 	tenantClause bool
+	// vis is when the event becomes visible, and its name (schedload.go).
+	vis visibility
 }
 
 // eventTag returns the tag that begins the payload of event k of the batch
@@ -225,14 +235,23 @@ func (p *planner) events(rng *rand.Rand, tn string, n int, burst bool) []loadEve
 // tenant ID tn, or with none, that do not go structured, in their order,
 // and the structured EmitMutations of the others.
 func (p *planner) emitSteps(tn string, events []loadEvent) ([]Step, []Emit) {
+	steps, emits, _ := p.emitStepsSoon(tn, events)
+	return steps, emits
+}
+
+// emitStepsSoon returns what emitSteps returns, and the parameters of VISIBLE
+// AT of its statements that the client sets at the send.
+func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, []soonParam) {
 	var steps []Step
 	var emits []Emit
+	var soon []soonParam
 	for _, e := range events {
 		if e.structured {
 			em := Emit{Stream: e.stream, Type: e.typ, OrderingKey: e.orderingKey, Headers: e.headers, Payload: e.payload}
 			if e.tenantClause {
 				em.Tenant = tn
 			}
+			e.vis.structured(&em)
 			emits = append(emits, em)
 			continue
 		}
@@ -259,9 +278,12 @@ func (p *planner) emitSteps(tn string, events []loadEvent) ([]Step, []Emit) {
 		}
 		sql.WriteString(" PAYLOAD ?")
 		params = append(params, BytesValue(e.payload))
+		if at, ok := e.vis.clause(&sql, &params); ok {
+			soon = append(soon, soonParam{place: paramPlace{step: len(steps), param: at}, after: e.vis.soon})
+		}
 		steps = append(steps, Step{SQL: sql.String(), Params: params})
 	}
-	return steps, emits
+	return steps, emits, soon
 }
 
 // truncateStream returns the statements of a batch with the tenant ID tn, or
@@ -301,12 +323,15 @@ const agedOneIn = 4
 
 // setupEvents returns steps, the statements of a batch of the setup with
 // the tenant ID tn, or with none, with an EMIT of an event to the Stream that
-// keeps its events, and the structured EmitMutation of another.
+// keeps its events, the structured EmitMutation of another, and an EMIT of
+// an event to the Stream of the scheduled events that becomes visible after
+// an hour, with the first name of the load.
 func (p *planner) setupEvents(tn string, steps []Step) ([]Step, []Emit) {
-	events := make([]loadEvent, 2)
+	events := make([]loadEvent, 3)
 	for k := range events {
 		events[k] = loadEvent{stream: keepStream, typ: eventTypes[k], payload: []byte(eventTag(p.markers+1, k)), structured: k == 1}
 	}
+	events[2].stream, events[2].vis = schedStream, visibility{kind: visAfter, after: time.Hour, name: eventNames[0]}
 	emit, emits := p.emitSteps(tn, events)
 	return append(steps, emit...), emits
 }
@@ -404,7 +429,9 @@ func (p *planner) streamRead(rng *rand.Rand, tn string) txOp {
 
 // streamFinalReads returns the Queries that read every event of each Stream
 // of the load after the load, without a tenant ID, and the events of the
-// Stream that keeps them with each tenant ID of tenants.
+// Stream that keeps them with each tenant ID of tenants, and then the
+// scheduled events of the Stream of the scheduled events, without a tenant
+// ID and with each tenant ID.
 func streamFinalReads(tenants []string) []txOp {
 	var ops []txOp
 	for _, s := range loadStreams {
@@ -412,6 +439,42 @@ func streamFinalReads(tenants []string) []txOp {
 	}
 	for _, tn := range tenants {
 		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + keepStream}}})
+	}
+	for _, tn := range append([]string{""}, tenants...) {
+		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: scheduledRead}}})
+	}
+	return ops
+}
+
+// finalMarkers is the marker of the first batch of promoteOps of life 0,
+// and promoteMarkers the number of the markers of the batches of each life.
+// No batch of the load has a marker as high, and the batches after the
+// workers have higher ones.
+const (
+	finalMarkers   = fillerMarkers / 2
+	promoteMarkers = 64
+)
+
+// promoteOps returns the batches that end the reads of the life life after
+// the load: one without a tenant ID, and one with each tenant ID of tenants,
+// each on its own shard. Each reads the events of its tenant, or of no
+// tenant, of the Stream of the scheduled events below the first sequence
+// number, which it has none of, and inserts its marker. A batch that writes
+// makes the scheduled events of the Streams that it reads on its shard
+// visible when their time came, in entries before its own, so these
+// batches make visible the events that a kill left scheduled, also before
+// the first pass of the server over the times of the events after its
+// start. The range of the read has no key that those entries write, so the
+// batch does not conflict with them, and its entry has their leader time.
+func promoteOps(life int, tenants []string) []txOp {
+	var ops []txOp
+	for k, tn := range append([]string{""}, tenants...) {
+		read := Step{SQL: "SELECT seq FROM " + schedStream + " WHERE seq < 1"}
+		if tn == "" {
+			read.SQL += " AND tenant IS NULL"
+		}
+		m := finalMarkers + int64(life)*promoteMarkers + int64(k)
+		ops = append(ops, txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{read, markerStepIn(tn, m)}})
 	}
 	return ops
 }

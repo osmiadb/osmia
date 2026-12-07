@@ -7,6 +7,8 @@ import (
 	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // The methods of the requests that the load of a server sends: a batch, a
@@ -75,38 +77,58 @@ type Request struct {
 
 // Emit is a structured EmitMutation: an event to the Stream Stream. Tenant
 // is "" for an event that names no tenant, and OrderingKey is "" for an
-// event without an ordering key.
+// event without an ordering key. VisibleAt and VisibleAfter, a period in
+// microseconds, at most one of which is not nil, are its visibility. Name is "" for an event without a
+// name, and IgnoreConflict says ON_CONFLICT_IGNORE.
 type Emit struct {
-	Stream      string            `json:"stream"`
-	Type        string            `json:"type"`
-	Tenant      string            `json:"tenant,omitempty"`
-	OrderingKey string            `json:"ordering_key,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
-	Payload     []byte            `json:"payload,omitempty"`
+	Stream         string            `json:"stream"`
+	Type           string            `json:"type"`
+	Tenant         string            `json:"tenant,omitempty"`
+	OrderingKey    string            `json:"ordering_key,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Payload        []byte            `json:"payload,omitempty"`
+	VisibleAt      *time.Time        `json:"visible_at,omitempty"`
+	VisibleAfter   *int64            `json:"visible_after_micros,omitempty"`
+	Name           string            `json:"name,omitempty"`
+	IgnoreConflict bool              `json:"ignore_conflict,omitempty"`
 }
 
 // EmitResult is what the server answered for an event that a request
-// emitted: its event ID, in the standard form of a UUID, and its sequence
-// number.
+// emitted: its event ID, in the standard form of a UUID, its sequence
+// number, and its receipt, or "" for an event without visibility. Ignored
+// says that ON CONFLICT IGNORE emitted no event, which then has no other
+// field.
 type EmitResult struct {
 	EventID string `json:"event_id"`
 	Seq     uint64 `json:"seq"`
+	Ignored bool   `json:"ignored,omitempty"`
+	Receipt string `json:"receipt,omitempty"`
 }
 
 // protoEmits returns the EmitMutations of emits.
 func protoEmits(emits []Emit) []*osmiav1.EmitMutation {
 	out := make([]*osmiav1.EmitMutation, len(emits))
 	for i, e := range emits {
-		out[i] = &osmiav1.EmitMutation{Stream: e.Stream, Type: e.Type, Tenant: e.Tenant, OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload}
+		m := &osmiav1.EmitMutation{Stream: e.Stream, Type: e.Type, Tenant: e.Tenant, OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload, Name: e.Name}
+		switch {
+		case e.VisibleAt != nil:
+			m.Visibility = &osmiav1.EmitMutation_VisibleAt{VisibleAt: timestamppb.New(*e.VisibleAt)}
+		case e.VisibleAfter != nil:
+			m.Visibility = &osmiav1.EmitMutation_VisibleAfter{VisibleAfter: durationpb.New(time.Duration(*e.VisibleAfter) * time.Microsecond)}
+		}
+		if e.IgnoreConflict {
+			m.OnConflict = osmiav1.EmitMutation_ON_CONFLICT_IGNORE
+		}
+		out[i] = m
 	}
 	return out
 }
 
-// emitResults returns the event IDs and the sequence numbers of results.
+// emitResults returns what the server gave each event of results.
 func emitResults(results []*osmiav1.EmitResult) []EmitResult {
 	var out []EmitResult
 	for _, r := range results {
-		out = append(out, EmitResult{EventID: r.GetEventId(), Seq: r.GetSeq()})
+		out = append(out, EmitResult{EventID: r.GetEventId(), Seq: r.GetSeq(), Ignored: r.GetIgnored(), Receipt: r.GetReceipt()})
 	}
 	return out
 }

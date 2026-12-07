@@ -127,6 +127,9 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 	if err := c.checkEmitResults(); err != nil {
 		return nil, err
 	}
+	if err := c.countScheduledScenes(); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -445,6 +448,14 @@ func canBeNoOpDDL(stmts []syntax.Statement) bool {
 				return false
 			}
 		case *syntax.DropTable:
+			if !s.IfExists {
+				return false
+			}
+		case *syntax.CreateStream:
+			if !s.IfNotExists {
+				return false
+			}
+		case *syntax.DropStream:
 			if !s.IfExists {
 				return false
 			}
@@ -1264,7 +1275,7 @@ func (c *txChecker) observations(i int) ([]observation, error) {
 	var out []observation
 	for j, s := range c.statements[i] {
 		q, ok := s.(*syntax.Query)
-		if _, stream := streamRead(s); !ok || stream {
+		if _, _, stream := streamRead(s); !ok || stream {
 			// checkStreamReads checks the reads of the Streams.
 			continue
 		}
@@ -1343,7 +1354,7 @@ func (c *txChecker) checkOrders() {
 		res := results(op)
 		for j, s := range c.statements[i] {
 			q, ok := s.(*syntax.Query)
-			if _, stream := streamRead(s); !ok || stream || j >= len(res) {
+			if _, _, stream := streamRead(s); !ok || stream || j >= len(res) {
 				continue
 			}
 			// observations reports a read of another form.
@@ -1652,6 +1663,8 @@ type entryChanges struct {
 	// in the order of the entry: the appends to the Stream layer and its
 	// deletes, and the writes and the deletes of the keys of the Streams.
 	events []logentry.Mutation
+	// droppedObjects are the objects whose definitions the entry deletes.
+	droppedObjects []catalog.ObjectID
 }
 
 // decode returns the changes of the entry e on the state of m.
@@ -1735,6 +1748,9 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.entries[string(eff.Key)] = false
 				delete(ch.entryValues, string(eff.Key))
 				continue
+			}
+			if id, ok := droppedObject(eff.Key); ok {
+				ch.droppedObjects = append(ch.droppedObjects, id)
 			}
 			ch.deletes = append(ch.deletes, eff.Key)
 		case logentry.TableDeleteRange:
@@ -1925,6 +1941,9 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 			if _, ok := m.names[name]; ok && ns == catalog.PublicID {
 				delete(m.names, name)
 				changed[name] = true
+			}
+			if ns == catalog.PublicID {
+				delete(m.streams, name)
 			}
 		case bytes.HasPrefix(key, keys.Descriptor.Tag()):
 			id, err := catalog.DecodeDescriptorKey(key)

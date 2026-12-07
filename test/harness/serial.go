@@ -37,6 +37,14 @@ import (
 // serial run gets other such values than the run. So the checks compare the
 // tables by their names and the rows by their values, and leave out those
 // values, and the state digests, which hold them.
+//
+// The events of the serial run have other IDs, receipts, and times than
+// those of the run, and become visible at other times. So the serial run
+// leaves out each CANCEL, whose receipt names an event of the run, and each
+// read of a Stream, and the checks do not compare the result of an EMIT with
+// RETURNING. A CANCEL of the load cancels only an event without a name, and
+// an event with a name stays scheduled for an hour or more, so each EMIT
+// with a name gives the result of the run.
 
 // CheckNameSerial is the name of the check of a serial run.
 const CheckNameSerial = "serial"
@@ -119,7 +127,7 @@ func CheckSerial(ops []Op, steps []SerialStep) []Violation {
 		if op.Outcome != OK || len(s.Sends) > 0 {
 			continue
 		}
-		if d := diffResponses(op.Response, s.Response, op.Request.Steps); d != "" {
+		if d := diffSerial(op.Response, s.Response, op.Request.Steps); d != "" {
 			vs = append(vs, serialViolation("the transaction of operation %d, committed at LSN %d, %s", op.ID, s.Commit, d))
 		}
 	}
@@ -132,7 +140,7 @@ func CheckSerial(ops []Op, steps []SerialStep) []Violation {
 		for _, s := range rs {
 			d := "fails with " + describeSerialError(s)
 			if s.Response != nil {
-				if d = diffResponses(op.Response, s.Response, op.Request.Steps); d == "" {
+				if d = diffSerial(op.Response, s.Response, op.Request.Steps); d == "" {
 					break
 				}
 			}
@@ -164,7 +172,7 @@ func checkSerialSends(ops []Op, steps []SerialStep) []Violation {
 		if steps[k].Response == nil {
 			return "fails in the serial run"
 		}
-		return diffResponses(ops[i].Response, steps[k].Response, ops[i].Request.Steps)
+		return diffSerial(ops[i].Response, steps[k].Response, ops[i].Request.Steps)
 	}
 	if _, ok := matchSends(ops, candidates, succeeded, func(k, i int) bool { return !succeeded[i] || diff(k, i) == "" }); ok {
 		return nil
@@ -193,6 +201,56 @@ func describeSerialError(s SerialStep) string {
 		return fmt.Sprintf("the error %s: %s", s.Reason, s.Error)
 	}
 	return fmt.Sprintf("an error with the code %q: %s", s.Code, s.Error)
+}
+
+// serialLeftOut reports whether the serial run leaves out the statement sql:
+// a CANCEL, or a read of a Stream.
+func serialLeftOut(sql string) bool {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return false
+	}
+	_, isCancel := p.Statement.(*syntax.Cancel)
+	_, _, read := streamRead(p.Statement)
+	return isCancel || read
+}
+
+// serialUncompared reports whether the checks do not compare the result of
+// the statement sql in the serial run: an EMIT with RETURNING.
+func serialUncompared(sql string) bool {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return false
+	}
+	e, ok := p.Statement.(*syntax.Emit)
+	return ok && len(e.Returning) > 0
+}
+
+// diffSerial says how got, the answer of the serial run, differs from want,
+// the answer of the run of the statements steps, as diffResponses does. It
+// leaves out the results of the statements that the serial run leaves out,
+// and does not compare those that serialUncompared names.
+func diffSerial(want, got *Response, steps []Step) string {
+	w := &Response{}
+	var kept []Step
+	for j, st := range steps {
+		if serialLeftOut(st.SQL) || j >= len(want.Results) {
+			continue
+		}
+		r := want.Results[j]
+		if serialUncompared(st.SQL) {
+			r = StepResult{}
+		}
+		w.Results = append(w.Results, r)
+		kept = append(kept, st)
+	}
+	g := &Response{Results: slices.Clone(got.Results)}
+	for k, st := range kept {
+		if serialUncompared(st.SQL) && k < len(g.Results) {
+			g.Results[k] = StepResult{}
+		}
+	}
+	return diffResponses(w, g, kept)
 }
 
 // diffResponses says how got, the answer of the serial run, differs from
@@ -365,7 +423,7 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 	reads := make([][]SerialStep, len(commits)+1)
 	done := c.done()
 	for i, op := range c.ops {
-		if op.Request.Method == MethodQuery || c.marker[i] != 0 || op.Outcome != OK {
+		if op.Request.Method == MethodQuery || c.marker[i] != 0 || op.Outcome != OK || onlyStreamReads(c.statements[i]) {
 			continue
 		}
 		obs, err := c.observations(i)

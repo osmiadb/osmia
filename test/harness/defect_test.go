@@ -387,6 +387,48 @@ func TestRunFaultsReportsAPurgeThatKeepsTheEventsOfItsTenant(t *testing.T) {
 	runDefectOf(t, "purge_keeps_stream_events", ofInvariant("TN-2"), harness.Size{ClockJumps: 3}, serverClockJumps)
 }
 
+// The defects of the scheduled events run the clock jumps of a server too.
+// Before its other requests, worker 0 of each load sends the requests that
+// meet them (schedSetupOps), on the events that the setup scheduled for an
+// hour, so each run on a server meets the defect.
+
+// TestRunFaultsReportsAnEventVisibleBeforeItsTime runs clock jumps with a
+// defect of the Adjudicator: it makes each scheduled event of a Stream
+// visible when it decides a request that references the Stream. The first
+// request of worker 0 emits to the Stream of the scheduled events, whose
+// events of the setup become visible an hour early, and the history check
+// reports EV-5.
+func TestRunFaultsReportsAnEventVisibleBeforeItsTime(t *testing.T) {
+	runDefectOf(t, "stream_visible_early", ofInvariant("EV-5"), harness.Size{ClockJumps: 3}, serverClockJumps)
+}
+
+// TestRunFaultsReportsACanceledEventThatBecomesVisible runs clock jumps with
+// a defect of the Adjudicator: a CANCEL makes its event visible. A
+// Transaction of worker 0 emits an event that becomes visible after an hour
+// and cancels it, and the history check reports EV-5 for the entry that
+// makes the canceled event visible.
+func TestRunFaultsReportsACanceledEventThatBecomesVisible(t *testing.T) {
+	runDefectOf(t, "cancel_makes_event_visible", ofInvariant("EV-5"), harness.Size{ClockJumps: 3}, serverClockJumps)
+}
+
+// TestRunFaultsReportsACancelAfterTheEventBecameVisible runs clock jumps with
+// a defect of the Adjudicator: a CANCEL whose receipt names no scheduled
+// event succeeds. A Transaction of worker 0 emits an event that is visible
+// at its commit and cancels it, which commits then, and the history check
+// reports EV-5.
+func TestRunFaultsReportsACancelAfterTheEventBecameVisible(t *testing.T) {
+	runDefectOf(t, "cancel_after_visible", ofInvariant("EV-5"), harness.Size{ClockJumps: 3}, serverClockJumps)
+}
+
+// TestRunFaultsReportsTwoScheduledEventsWithOneName runs clock jumps with a
+// defect of the Adjudicator: a scheduled event does not hold its name. The
+// first request of worker 0 emits an event with the name of the event of
+// the setup, with ON CONFLICT IGNORE, which then schedules a second event
+// with the name, and the history check reports EV-5.
+func TestRunFaultsReportsTwoScheduledEventsWithOneName(t *testing.T) {
+	runDefectOf(t, "stream_name_not_held", ofInvariant("EV-5"), harness.Size{ClockJumps: 3}, serverClockJumps)
+}
+
 // TestRunFaultsReportsEventsWithoutTableChangesOnAServer runs the kills of a
 // server with the defect of TestRunFaultsReportsEventsWithoutTableChanges.
 // Each batch of the setup of a load writes rows and emits events in one

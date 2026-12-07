@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -123,6 +124,10 @@ func TestAnArgumentHasATypeOfItsParameter(t *testing.T) {
 		{"byte_length(NULL)", nullableOf(t, types.Of(types.Int64))},
 		{"byte_length(X'00')", types.Of(types.Int64)},
 		{"round(NULL, 2)", nullableOf(t, decimalTypeOf(t, 38, 2))},
+		{"round(2, 0)", decimalTypeOf(t, 38, 0)},
+		{"round(-2, 1)", decimalTypeOf(t, 38, 1)},
+		{"round(1.5e0, 2)", types.Of(types.Float64)},
+		{"round_half_even(CAST(1 AS FLOAT64), 2)", types.Of(types.Float64)},
 		{"json_value(NULL, '$')", nullableOf(t, types.Of(types.String))},
 		{"json_set('{}', '$.a', NULL)", types.Of(types.JSON)},
 		{"json_object('a', NULL)", types.Of(types.JSON)},
@@ -250,5 +255,50 @@ func TestExprFailsForACallOfMoreArgumentsThanItTakes(t *testing.T) {
 	c := &call{name: "f", args: make([]*Expr, maxArgs+1)}
 	if x, err := c.expr(nil); err == nil {
 		t.Errorf("expr of %d arguments returned %v, want an error", maxArgs+1, x)
+	}
+}
+
+// roundFloat rounds the shortest decimal number of a FLOAT64, and gives the
+// nearest FLOAT64 to the rounded number: half away from 0, or half to even.
+// A digit after the halfway 5 rounds up in both. A value that rounds to 0
+// is 0 and not -0.
+func TestRoundFloatRoundsTheDecimalNumberOfTheText(t *testing.T) {
+	for _, c := range []struct {
+		x        float64
+		s        int
+		away, ev float64
+	}{
+		{2.5, 0, 3, 2},
+		{3.5, 0, 4, 4},
+		{-2.5, 0, -3, -2},
+		{0.5, 0, 1, 0},
+		{2.675, 2, 2.68, 2.68},
+		{2.665, 2, 2.67, 2.66},
+		{2.6651, 2, 2.67, 2.67},
+		{1.005, 2, 1.01, 1.0},
+		{99.95, 1, 100, 100},
+		{9.96, 1, 10, 10},
+		{0.04, 1, 0, 0},
+		{0.05, 1, 0.1, 0},
+		{0.05, 0, 0, 0},
+		{-0.04, 1, 0, 0},
+		{-0.001, 0, 0, 0},
+		{0.1 + 0.2, 2, 0.3, 0.3},
+		{1.5, 5, 1.5, 1.5},
+		{123456.789, 0, 123457, 123457},
+		{1e300, 2, 1e300, 1e300},
+		{5e-324, 38, 0, 0},
+		{1.7976931348623157e308, 0, 1.7976931348623157e308, 1.7976931348623157e308},
+		{0, 3, 0, 0},
+	} {
+		for _, r := range []struct {
+			halfEven bool
+			want     float64
+		}{{false, c.away}, {true, c.ev}} {
+			got := roundFloat(c.x, c.s, r.halfEven)
+			if got != r.want || math.Signbit(got) != math.Signbit(r.want) {
+				t.Errorf("roundFloat(%v, %d, %t) = %v, want %v", c.x, c.s, r.halfEven, got, r.want)
+			}
+		}
 	}
 }

@@ -184,7 +184,7 @@ func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 				{"addr[1]", "["},
 				{"has(tags, 1)", "1"},
 				{"has_any(tags, lists['k'])", "lists"},
-				{"length(attrs)", "attrs"},
+				{"length(addr)", "addr"},
 			} {
 				at := len(prefix) + strings.Index(cs.expr, cs.at)
 				cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": strconv.Itoa(at)}},
@@ -200,6 +200,61 @@ func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 					values(mapValue(stringValue("color"), stringValue("red")), arrayValue(stringValue("a"), stringValue("b"))),
 					values(mapValue(), arrayValue()),
 				}, true)
+		},
+	})
+}
+
+// length counts the keys of a Map, map_contains_key finds a key as m[k]
+// does, and map_keys gives the keys in their ascending order. A NULL
+// argument gives NULL. An argument of another type fails with TYPE_MISMATCH
+// at the argument. A CHECK constraint can limit the number of the keys with
+// length.
+func TestMapFunctionsReadTheKeys(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: []configuration{configInMemory, configSingleNode},
+		sends:          eachSendMode,
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createDocs),
+				sqlStep("CREATE TABLE limited (id INT64, attrs Map(STRING, INT64), CHECK (length(attrs) <= 2), PRIMARY KEY (id))"))
+			cl.batch(t, sqlStep(insertDocs))
+			yes, no, null := boolValue(true), boolValue(false), nullValue()
+			cl.checkBoth(t, "SELECT id, length(attrs) AS n, map_contains_key(attrs, 'color') AS c, map_contains_key(lists, ?) AS k, map_keys(alt.extra) AS e, map_keys(attrs) AS a FROM docs ORDER BY id",
+				[]*osmiav1.Value{stringValue("k")},
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "c", Type: "BOOL"}, {Name: "k", Type: "BOOL"}, {Name: "e", Type: "Array(STRING)"}, {Name: "a", Type: "Array(STRING)"}},
+				[]*osmiav1.Row{
+					values(int64Value(1), int64Value(1), yes, yes, arrayValue(stringValue("q")), arrayValue(stringValue("color"))),
+					values(int64Value(2), int64Value(0), no, no, arrayValue(), arrayValue()),
+				}, true)
+			cl.checkBoth(t, "SELECT map_keys(MAP[3 => 'c', 1 => 'a', 2 => 'b']) AS k, length(MAP[1.5 => 1, 2.5 => 2]) AS n, "+
+				"map_contains_key(MAP[1.50 => 'x'], 1.5) AS d, map_contains_key(MAP['a' => 1], NULL) AS kn, map_contains_key(NULL, 1) AS mn",
+				nil,
+				[]*osmiav1.Column{{Name: "k", Type: "Array(INT64)"}, {Name: "n", Type: "INT64"}, {Name: "d", Type: "BOOL"}, {Name: "kn", Type: "Nullable(BOOL)"}, {Name: "mn", Type: "Nullable(BOOL)"}},
+				[]*osmiav1.Row{values(arrayValue(int64Value(1), int64Value(2), int64Value(3)), int64Value(2), yes, null, null)}, true)
+			cl.checkBoth(t, "SELECT id FROM docs WHERE map_contains_key(attrs, 'color') ORDER BY id", nil,
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(1))}, true)
+
+			// The CHECK constraint refuses a Map with more keys than it
+			// allows, and the failed batch writes nothing.
+			cl.batch(t, sqlStep("INSERT INTO limited (id, attrs) VALUES (1, MAP['a' => 1, 'b' => 2])"))
+			cl.failsAs(t, violation("CHECK_VIOLATION"), "INSERT INTO limited (id, attrs) VALUES (2, MAP['a' => 1, 'b' => 2, 'c' => 3])")
+
+			const prefix = "SELECT "
+			for _, cs := range []struct{ expr, at string }{
+				{"map_contains_key(attrs, 1)", "1"},
+				{"map_contains_key(tags, 'a')", "tags"},
+				{"map_keys(tags)", "tags"},
+			} {
+				at := len(prefix) + strings.Index(cs.expr, cs.at)
+				cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": strconv.Itoa(at)}},
+					sqlStep(prefix+cs.expr+" AS v FROM docs"))
+			}
+			cl.checkBoth(t, "SELECT id, attrs FROM limited", nil,
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "attrs", Type: "Map(STRING, INT64)"}},
+				[]*osmiav1.Row{values(int64Value(1), mapValue(stringValue("a"), int64Value(1), stringValue("b"), int64Value(2)))}, true)
 		},
 	})
 }

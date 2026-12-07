@@ -68,7 +68,7 @@
 
 ### 明示的な型変換（`CAST`）
 
-`CAST(<式> AS <型>)` で明示的に型を変換する。`NULL` を `CAST` した結果は、変換先の型の `NULL` とする。変換先が `Array(T)` か `Map(K, V)` の場合は、`NULL` を持たない型なので、空の値とする。同じ型への `CAST` は、`REF` を除くすべての型で、値をそのまま返す。それ以外で下表にない組み合わせはエラー（`TYPE_MISMATCH`）とする。`REF` の `CAST` は、[`REF`](#ref) にある。
+`CAST(<式> AS <型>)` で明示的に型を変換する。`NULL` を `CAST` した結果は、変換先の型の `NULL` とする。変換先が `Array(T)` か `Map(K, V)` の場合は、`NULL` を持たない型なので、空の値とする。結果の型は、`NULL` になりうる場合に `Nullable` とする。同じ型への `CAST` は、`REF` を除くすべての型で、値をそのまま返す。それ以外で下表にない組み合わせはエラー（`TYPE_MISMATCH`）とする。`REF` の `CAST` は、[`REF`](#ref) にある。
 
 | 変換元 | 変換先 | 規則・エラー条件 |
 | --- | --- | --- |
@@ -85,7 +85,8 @@
 | `BYTES` | `STRING` | 正しい UTF-8 であれば変換する。不正なバイト列はエラー（`INVALID_VALUE`） |
 | `STRING` / `BYTES` | `JSON` | 正しい JSON 文書（`BYTES` は UTF-8）であれば変換する。不正ならエラー（`INVALID_VALUE`） |
 | `JSON` | `STRING` / `BYTES` | [`JSON`](#json) に定めた形の文字列（またはその UTF-8 バイト列）に変換する。JSON 文字列の値自体を取り出すには `json_value` / `->>` を使う |
-| `JSON` | `Array(T)`、`Struct(...)`、`Map(STRING, V)` | 下記の規則で変換する |
+| `JSON` | `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL` | 下記の規則で変換する。JSON の `null` は `NULL` にする。そのため、結果の型は `Nullable` である |
+| `JSON` | `Array(T)`、`Struct(...)`、`Map(STRING, V)` | 下記の規則で変換する。`Array(T)` と `Map(STRING, V)` には、JSON の `null` を、`NULL` と同じく空の値にする |
 | `Struct(...)`、`Map(STRING, V)` | `JSON` | JSON オブジェクトにする。値を JSON にする対応は、`json_object` と同じである（[JSON](expressions.ja.md#json)） |
 | `Array(T)` | `JSON` | JSON 配列にする。要素を JSON にする対応は、`json_array` と同じである（[JSON](expressions.ja.md#json)） |
 | `TIMESTAMP` | `DATE` | `TIMESTAMP('<tz>')` のタイムゾーン（引数なしは UTC）における暦の日付を返す |
@@ -95,7 +96,7 @@
 * ある `Struct` の型から、別の `Struct` の型への `CAST` は持たない。フィールドを名前で対応させるか、位置で対応させるかが、1 つに決まらないためである。値を別の形にするには、`STRUCT(...)` で組み立てる。
 * `STRING` 以外のキーを持つ `Map` と、`JSON` の間の変換は持たない。
 
-`JSON` から `Array(T)`、`Struct(...)`、`Map(STRING, V)` への変換では、JSON の値を、次の表のとおりに変換する。`Array` の要素と、`Struct` のフィールドと、`Map` の値も、同じ表で変換する。
+`JSON` から `STRING` と `BYTES` 以外の型への変換では、JSON の値を、次の表のとおりに変換する。`Array` の要素と、`Struct` のフィールドと、`Map` の値も、同じ表で変換する。
 
 | 型 | 受け付ける値 | 変換 |
 | --- | --- | --- |
@@ -110,7 +111,8 @@
 | `Map(STRING, V)` | オブジェクト | キーと値の組を、1 つずつ `Map` のキーと値にする |
 | `Nullable(T)` | `null`、または `T` が受け付ける値 | `null` は `NULL` にする。それ以外は `T` として変換する |
 
-* 値の種類が表と違う場合は、エラー（`INVALID_VALUE`）とする。数値を `STRING` にすることも、文字列を数値にすることもしない。`Nullable` でない型に `null` を変換する場合も、同じである。
+* 値の種類が表と違う場合は、エラー（`INVALID_VALUE`）とする。数値を `STRING` にすることも、文字列を数値にすることもしない。`Nullable` でない型に `null` を変換する場合も、同じである。ただし、`CAST` する値の全体が `null` の場合の規則は、`CAST` の表にある。
+* たとえば、`CAST(doc->'qty' AS INT64)` は、`qty` が数値なら `INT64` の値を、`null` かキーがなければ `NULL` を返す。`"3"` のような文字列は、エラー（`INVALID_VALUE`）とする。
 * `1.0` と `1e2` は、`INT64` に変換できる。`1.5` は変換できない。
 * この対応は、`json_object` と `json_array` が SQL の値を JSON にするときの対応（[JSON](expressions.ja.md#json)）の逆である。
 

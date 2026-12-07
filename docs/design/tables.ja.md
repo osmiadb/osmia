@@ -196,7 +196,7 @@ CREATE TABLE orders (
   id       UUID DEFAULT uuidv7(),
   body     JSON,
   customer STRING AS (body->>'customer_id') STORED,
-  tags     Array(STRING) AS (COALESCE(CAST(body->'tags' AS Array(STRING)), ARRAY[])) STORED,
+  tags     Array(STRING) AS (CAST(body->'tags' AS Array(STRING))) STORED,
   ...
   PRIMARY KEY (id),
   INDEX (customer),

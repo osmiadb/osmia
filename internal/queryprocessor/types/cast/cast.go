@@ -18,6 +18,8 @@
 //     in the text form of the type, and STRING to each of them, from it,
 //   - STRING to BYTES, BYTES to STRING, STRING and BYTES to JSON, and JSON
 //     to STRING and BYTES,
+//   - JSON to BOOL, a numeric type, UUID, TIMESTAMP, DATE, and INTERVAL,
+//     as the value of JSON of the type,
 //   - JSON to an Array, a Struct, or a Map with STRING keys, and an Array,
 //     a Struct, or a Map with STRING keys to JSON,
 //   - TIMESTAMP to DATE, and DATE to TIMESTAMP.
@@ -43,33 +45,42 @@ import (
 // Func converts a value of one type to a value of another.
 type Func func(types.Value) (types.Value, error)
 
-// Compile returns the conversion of CAST from the type from to the type to.
-// The zero Type from is the type of NULL written alone: every CAST takes it.
-// from can have parts without a type, as the type of a parameter does: the
-// conversion then checks the value against to, as the write of a column
-// does.
+// Compile returns the conversion of CAST from the type from to the type to,
+// and the type of its result. The zero Type from is the type of NULL
+// written alone: every CAST takes it. from can have parts without a type, as
+// the type of a parameter does: the conversion then checks the value against
+// to, as the write of a column does.
 //
 // The conversion of NULL is the NULL of to. An Array and a Map have no
 // NULL: the conversion of NULL to them is the empty Array and the empty
-// Map, the values that have nothing.
+// Map, the values that have nothing. The null of JSON is the same where
+// the type of JSON of to takes it: a CAST of JSON to a type of jsonScalars,
+// to an Array, or to a Map gives the value that has nothing for it. The type
+// of the result is to, Nullable when the conversion can give NULL and
+// Nullable holds to.
 //
 // Compile fails with TYPE_MISMATCH when CAST has no conversion from from to
 // to.
-func Compile(from, to types.Type) (Func, error) {
+func Compile(from, to types.Type) (Func, types.Type, error) {
+	typ := to
+	nullable := from.Kind() == 0 || from.Nullable() || from.Kind() == types.JSON && jsonScalars[to.Kind()]
+	if nullable && !typ.Nullable() && types.CheckNullable(typ) == nil {
+		typ, _ = types.NullableOf(typ)
+	}
 	to = to.NonNull()
 	if from.Kind() == 0 {
-		return func(types.Value) (types.Value, error) { return types.NullOf(to), nil }, nil
+		return func(types.Value) (types.Value, error) { return types.NullOf(to), nil }, typ, nil
 	}
 	f, err := convert(from.NonNull(), to)
 	if err != nil {
-		return nil, err
+		return nil, types.Type{}, err
 	}
 	return func(v types.Value) (types.Value, error) {
 		if v.IsNull() {
 			return types.NullOf(to), nil
 		}
 		return f(v)
-	}, nil
+	}, typ, nil
 }
 
 // pair is a kind to convert from, and a kind to convert to.
@@ -135,6 +146,20 @@ var rules = map[pair]rule{
 
 	{types.Timestamp, types.Date}: timestampToDate,
 	{types.Date, types.Timestamp}: dateToTimestamp,
+}
+
+// jsonScalars holds the kinds without parts that a CAST of JSON gives as
+// their values of JSON. The others are STRING and BYTES, which take the
+// text form of JSON.
+var jsonScalars = map[types.Kind]bool{
+	types.Bool: true, types.Int64: true, types.Uint64: true, types.Decimal: true, types.Float64: true,
+	types.UUID: true, types.Timestamp: true, types.Date: true, types.Interval: true,
+}
+
+func init() {
+	for k := range jsonScalars {
+		rules[pair{types.JSON, k}] = jsonToScalar
+	}
 }
 
 // convert returns the conversion from the type from to the type to,

@@ -138,6 +138,9 @@ const (
 	// A FLOAT64 that the statement writes as a literal, so that its value is
 	// known before the statement runs.
 	ArgRuleFloat64Literal ArgRule = 12
+	// `K`
+	// The type of the keys of the Map of the first argument.
+	ArgRuleKey ArgRule = 13
 )
 
 // String returns the name of the value in lower case, or "" for a number
@@ -168,6 +171,8 @@ func (v ArgRule) String() string {
 		return "string_literal"
 	case ArgRuleFloat64Literal:
 		return "float64_literal"
+	case ArgRuleKey:
+		return "key"
 	}
 	return ""
 }
@@ -212,6 +217,9 @@ const (
 	// `TIMESTAMP`
 	// TIMESTAMP in the time zone of the type of the first operand.
 	ResultRuleTimestampOfFirst ResultRule = 9
+	// `Array(K)`
+	// An Array of the type of the keys of the Map of the first argument.
+	ResultRuleKeys ResultRule = 10
 )
 
 // String returns the name of the value in lower case, or "" for a number
@@ -236,6 +244,8 @@ func (v ResultRule) String() string {
 		return "decimal_divide"
 	case ResultRuleTimestampOfFirst:
 		return "timestamp_of_first"
+	case ResultRuleKeys:
+		return "keys"
 	}
 	return ""
 }

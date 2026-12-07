@@ -39,11 +39,12 @@ var castTypes = []castType{
 }
 
 // conversion is the CAST of a pair of types that CAST converts: the value
-// that it converts, when it is not the value of castTypes, and the value
-// that it returns.
+// that it converts, when it is not the value of castTypes, the value that it
+// returns, and the type of the result, when it is not the type to.
 type conversion struct {
 	from string
 	want *osmiav1.Value
+	typ  string
 }
 
 // the instant 2026-01-15T00:00:00Z, the value of the TIMESTAMP of castTypes.
@@ -114,6 +115,18 @@ var conversions = map[[2]string]conversion{
 	{"BYTES", "JSON"}:   {from: "X'5b315d'", want: jsonValue(`[1]`)},
 	{"JSON", "STRING"}:  {from: `JSON '{"b": 1, "a": "é"}'`, want: stringValue(`{"a":"é","b":1}`)},
 	{"JSON", "BYTES"}:   {from: `JSON '[1]'`, want: bytesValue('[', '1', ']')},
+	// JSON to BOOL, the numeric types, UUID, TIMESTAMP, DATE, and INTERVAL,
+	// from the values of JSON of their kinds. The null of JSON is NULL, so
+	// the result is Nullable.
+	{"JSON", "BOOL"}:           {from: `JSON 'true'`, want: boolValue(true), typ: "Nullable(BOOL)"},
+	{"JSON", "INT64"}:          {from: `JSON '4.2e1'`, want: int64Value(42), typ: "Nullable(INT64)"},
+	{"JSON", "UINT64"}:         {from: `JSON '42'`, want: uint64Value(42), typ: "Nullable(UINT64)"},
+	{"JSON", "DECIMAL(10, 2)"}: {from: `JSON '42.5'`, want: decimalValue("42.50"), typ: "Nullable(DECIMAL(10, 2))"},
+	{"JSON", "FLOAT64"}:        {from: `JSON '42'`, want: float64Value(42), typ: "Nullable(FLOAT64)"},
+	{"JSON", "UUID"}:           {from: `JSON '"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"'`, want: uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), typ: "Nullable(UUID)"},
+	{"JSON", "TIMESTAMP"}:      {from: `JSON '"2026-01-15T09:00:00+09:00"'`, want: timestampValue(castInstant, 0), typ: "Nullable(TIMESTAMP)"},
+	{"JSON", "DATE"}:           {from: `JSON '"2026-01-15"'`, want: dateValue(2026, 1, 15), typ: "Nullable(DATE)"},
+	{"JSON", "INTERVAL"}:       {from: `JSON '"1 day 2 hours"'`, want: intervalValue(93600, 0), typ: "Nullable(INTERVAL)"},
 	// JSON to an Array, a Struct, and a Map with STRING keys, and an Array, a
 	// Struct, and a Map with STRING keys to JSON.
 	{"JSON", "Array(INT64)"}:       {from: `JSON '[1, 2.0, 3e0]'`, want: arrayValue(int64Value(1), int64Value(2), int64Value(3))},
@@ -167,7 +180,11 @@ func TestCastOfEveryPairOfTypes(t *testing.T) {
 			for i, p := range converts {
 				name := "c" + strconv.Itoa(i)
 				items = append(items, "CAST("+p.conv.from+" AS "+p.to.name+") AS "+name)
-				columns = append(columns, &osmiav1.Column{Name: name, Type: p.to.name})
+				typ := p.conv.typ
+				if typ == "" {
+					typ = p.to.name
+				}
+				columns = append(columns, &osmiav1.Column{Name: name, Type: typ})
 				row = append(row, p.conv.want)
 			}
 			cl.checkBoth(t, "SELECT "+strings.Join(items, ", "), nil, columns, []*osmiav1.Row{values(row...)}, true)
@@ -184,8 +201,9 @@ func TestCastOfEveryPairOfTypes(t *testing.T) {
 // of the rule: VALUE_OUT_OF_RANGE for a value that the type does not hold,
 // and INVALID_VALUE for a text or a value of JSON that is not of the type.
 // A CAST of NULL is the NULL of its type, and the empty value of an Array
-// and a Map. A CAST to a TIMESTAMP with a time zone gives the value that
-// time zone.
+// and a Map, and so is a CAST of the null of JSON to a type other than
+// STRING, BYTES, JSON, and a Struct. A CAST to a TIMESTAMP with a time zone
+// gives the value that time zone.
 func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -234,6 +252,18 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 				{"CAST(JSON '{\"a\": 1, \"b\": 1}' AS Struct(a INT64))", invalid},
 				{"CAST(JSON '{\"a\": null}' AS Map(STRING, INT64))", invalid},
 				{"CAST(JSON '[\"AP8\"]' AS Array(BYTES))", invalid},
+				{"CAST(JSON '1.5' AS INT64)", outOfRange},
+				{"CAST(JSON '-1' AS UINT64)", outOfRange},
+				{"CAST(JSON '1e400' AS FLOAT64)", outOfRange},
+				{"CAST(JSON '1.255' AS DECIMAL(5, 2))", outOfRange},
+				{"CAST(JSON '\"1\"' AS INT64)", invalid},
+				{"CAST(JSON '1' AS BOOL)", invalid},
+				{"CAST(JSON '20260115' AS DATE)", invalid},
+				{"CAST(JSON '\"2026-02-30\"' AS DATE)", invalid},
+				{"CAST(JSON '[1]' AS INT64)", invalid},
+				{"CAST(JSON '{}' AS INTERVAL)", invalid},
+				{"CAST(JSON '\"3652501 days\"' AS INTERVAL)", outOfRange},
+				{"CAST(JSON 'null' AS Struct(a INT64))", invalid},
 				{"CAST(TIMESTAMP '9999-12-31T23:59:59Z' AS TIMESTAMP('Asia/Tokyo'))", failure{}},
 				{"CAST(CAST(TIMESTAMP '9999-12-31T23:59:59Z' AS TIMESTAMP('Asia/Tokyo')) AS DATE)", outOfRange},
 			} {
@@ -249,13 +279,17 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 				"CAST('2026-01-15T09:00:00' AS "+tokyo+") AS z, CAST(DATE '2026-01-15' AS "+tokyo+") AS zd, CAST(TIMESTAMP '2026-01-14T15:00:00Z' AS "+tokyo+") AS zt, "+
 				"CAST(CAST(TIMESTAMP '2026-01-14T15:00:00Z' AS "+tokyo+") AS DATE) AS dz, CAST(CAST(TIMESTAMP '2026-01-14T15:00:00Z' AS "+tokyo+") AS STRING) AS sz, "+
 				"CAST(JSON '{\"t\": \"2026-01-15T09:00:00\", \"b\": \"AP8=\", \"n\": null}' AS Struct(t "+tokyo+", b BYTES, n Nullable(STRING), j Nullable(JSON))) AS js, "+
-				"CAST(ARRAY[STRUCT(X'00ff' AS b, CAST(TIMESTAMP '2026-01-14T15:00:00Z' AS "+tokyo+") AS t)] AS JSON) AS ja",
+				"CAST(ARRAY[STRUCT(X'00ff' AS b, CAST(TIMESTAMP '2026-01-14T15:00:00Z' AS "+tokyo+") AS t)] AS JSON) AS ja, "+
+				"CAST(JSON 'null' AS INT64) AS jn, CAST(JSON 'null' AS Array(STRING)) AS jna, CAST(JSON 'null' AS Map(STRING, INT64)) AS jnm, "+
+				"CAST(JSON '{\"a\": 1}'->'b' AS Array(STRING)) AS jma, CAST(JSON '{\"a\": 1}'->'b' AS DATE) AS jmd, CAST(JSON 'null' AS STRING) AS jns",
 				nil,
 				[]*osmiav1.Column{
 					{Name: "i", Type: "Nullable(INT64)"}, {Name: "s", Type: "Nullable(Struct(a INT64))"}, {Name: "a", Type: "Array(STRING)"}, {Name: "m", Type: "Map(STRING, INT64)"},
 					{Name: "e", Type: "Array(DATE)"}, {Name: "em", Type: "Map(UUID, JSON)"}, {Name: "p", Type: "Struct(a UINT64, b STRING)"},
 					{Name: "z", Type: tokyo}, {Name: "zd", Type: tokyo}, {Name: "zt", Type: tokyo}, {Name: "dz", Type: "DATE"}, {Name: "sz", Type: "STRING"},
 					{Name: "js", Type: "Struct(t " + tokyo + ", b BYTES, n Nullable(STRING), j Nullable(JSON))"}, {Name: "ja", Type: "JSON"},
+					{Name: "jn", Type: "Nullable(INT64)"}, {Name: "jna", Type: "Array(STRING)"}, {Name: "jnm", Type: "Map(STRING, INT64)"},
+					{Name: "jma", Type: "Array(STRING)"}, {Name: "jmd", Type: "Nullable(DATE)"}, {Name: "jns", Type: "STRING"},
 				},
 				[]*osmiav1.Row{values(
 					nullValue(), nullValue(), arrayValue(), mapValue(),
@@ -263,6 +297,7 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 					timestampValue(castInstant, 0), timestampValue(castInstant-9*3600, 0), timestampValue(castInstant-9*3600, 0), dateValue(2026, 1, 15), stringValue("2026-01-15T00:00:00.000000+09:00"),
 					structValue(timestampValue(castInstant, 0), bytesValue(0x00, 0xff), nullValue(), nullValue()),
 					jsonValue(`[{"b":"AP8=","t":"2026-01-15T00:00:00.000000+09:00"}]`),
+					nullValue(), arrayValue(), mapValue(), arrayValue(), nullValue(), stringValue("null"),
 				)},
 				true)
 		},

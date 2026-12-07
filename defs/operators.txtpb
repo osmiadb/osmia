@@ -422,7 +422,15 @@ forms {
   operands: "INTERVAL"
   operands: "INT64"
   result { type: "INTERVAL" }
-  description: "The division truncates toward 0 in microseconds. A division by 0 fails with `DIVISION_BY_ZERO`. A result out of the range fails with `VALUE_OUT_OF_RANGE`"
+  description: "A result out of the range fails with `VALUE_OUT_OF_RANGE`"
+  table: FORM_TABLE_TIMES
+}
+forms {
+  operator: "multiply"
+  operands: "INT64"
+  operands: "INTERVAL"
+  result { type: "INTERVAL" }
+  description: "A result out of the range fails with `VALUE_OUT_OF_RANGE`"
   table: FORM_TABLE_TIMES
 }
 forms {
@@ -431,6 +439,20 @@ forms {
   operands: "INT64"
   result { type: "INTERVAL" }
   description: "The division truncates toward 0 in microseconds. A division by 0 fails with `DIVISION_BY_ZERO`. A result out of the range fails with `VALUE_OUT_OF_RANGE`"
+  table: FORM_TABLE_TIMES
+}
+forms {
+  operator: "divide"
+  operands: "INTERVAL"
+  operands: "INTERVAL"
+  result { type: "INT64" }
+  description: "Returns how many times the second fits in the first, truncated toward 0. A division by 0 fails with `DIVISION_BY_ZERO`"
+  table: FORM_TABLE_TIMES
+}
+forms {
+  operator: "negate"
+  operands: "INTERVAL"
+  result { type: "INTERVAL" }
   table: FORM_TABLE_TIMES
 }
 forms {

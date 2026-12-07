@@ -149,7 +149,7 @@ func TestCastConvertsEachValueByItsRule(t *testing.T) {
 		{"a TIMESTAMP to another time zone", tsT, tsTokyo, instant, instant, ok},
 	}
 	for _, c := range cases {
-		f, err := cast.Compile(c.from, c.to)
+		f, _, err := cast.Compile(c.from, c.to)
 		if err != nil {
 			t.Errorf("%s: Compile(%s, %s): %v", c.name, c.from, c.to, err)
 			continue
@@ -177,7 +177,7 @@ func TestCastRefusesThePairsWithoutAConversion(t *testing.T) {
 		{uuidT, bytesT},
 		{dateT, intervalT},
 		{intervalT, int64T},
-		{jsonT, int64T},
+		{int64T, jsonT},
 		{arrayT(int64T), arrayT(uint64T)},
 		{arrayT(decimalT(5, 2)), arrayT(decimalT(6, 2))},
 		{arrayT(mapT(int64T, stringT)), jsonT},
@@ -191,7 +191,7 @@ func TestCastRefusesThePairsWithoutAConversion(t *testing.T) {
 		{structT(types.Field{Name: "m", Type: intMap}), jsonT},
 		{intMap, mapT(int64T, bytesT)},
 	} {
-		if _, err := cast.Compile(c.from, c.to); reasonOf(err) != reasons.TypeMismatch {
+		if _, _, err := cast.Compile(c.from, c.to); reasonOf(err) != reasons.TypeMismatch {
 			t.Errorf("Compile(%s, %s): %v, want TYPE_MISMATCH", c.from, c.to, err)
 		}
 	}
@@ -211,13 +211,40 @@ func TestCastOfNullIsTheNullOfTheTarget(t *testing.T) {
 		{typestest.Nullable(jsonT), mapT(stringT, int64T), must(types.MapValue(nil, nil))},
 		{types.Type{}, structT(types.Field{Name: "a", Type: int64T}), types.Null()},
 	} {
-		f, err := cast.Compile(c.from, c.to)
+		f, _, err := cast.Compile(c.from, c.to)
 		if err != nil {
 			t.Errorf("Compile(%s, %s): %v", c.from, c.to, err)
 			continue
 		}
 		if got, err := f(types.Null()); err != nil || !types.Equal(got, c.want) {
 			t.Errorf("CAST(NULL of %s AS %s) = %#v, %v, want %#v", c.from, c.to, got, err, c.want)
+		}
+	}
+}
+
+// The result of a CAST is Nullable where the conversion can give NULL and
+// Nullable holds the target: from a Nullable type, from NULL alone, and from
+// JSON to a type without parts other than STRING and BYTES, whose null is
+// NULL.
+func TestCastGivesANullableTypeWhereItCanGiveNull(t *testing.T) {
+	nullable := typestest.Nullable
+	for _, c := range []struct{ from, to, want types.Type }{
+		{int64T, stringT, stringT},
+		{nullable(int64T), stringT, nullable(stringT)},
+		{types.Type{}, dateT, nullable(dateT)},
+		{int64T, nullable(stringT), nullable(stringT)},
+		{jsonT, int64T, nullable(int64T)},
+		{jsonT, tsTokyo, nullable(tsTokyo)},
+		{jsonT, stringT, stringT},
+		{jsonT, bytesT, bytesT},
+		{jsonT, jsonT, jsonT},
+		{jsonT, arrayT(int64T), arrayT(int64T)},
+		{nullable(jsonT), arrayT(int64T), arrayT(int64T)},
+		{jsonT, structT(types.Field{Name: "a", Type: int64T}), structT(types.Field{Name: "a", Type: int64T})},
+	} {
+		_, got, err := cast.Compile(c.from, c.to)
+		if err != nil || !got.Equal(c.want) || got.Nullable() != c.want.Nullable() {
+			t.Errorf("Compile(%s, %s) gives the type %s, %v, want %s", c.from, c.to, got, err, c.want)
 		}
 	}
 }
@@ -231,7 +258,7 @@ func TestCastFromTheTypeOfAParameterChecksTheValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := cast.Compile(from, row)
+	f, _, err := cast.Compile(from, row)
 	if err != nil {
 		t.Fatalf("Compile(%s, %s): %v", from, row, err)
 	}
@@ -242,13 +269,13 @@ func TestCastFromTheTypeOfAParameterChecksTheValue(t *testing.T) {
 		t.Errorf("CAST of a Struct that fits = %#v, %v", got, err)
 	}
 	empty, _ := types.TypeOf(types.ArrayValue(nil))
-	if _, err := cast.Compile(empty, arrayT(int64T)); err != nil {
+	if _, _, err := cast.Compile(empty, arrayT(int64T)); err != nil {
 		t.Errorf("CAST of an empty Array of a parameter: %v", err)
 	}
-	if _, err := cast.Compile(empty, jsonT); reasonOf(err) != reasons.TypeMismatch {
+	if _, _, err := cast.Compile(empty, jsonT); reasonOf(err) != reasons.TypeMismatch {
 		t.Errorf("CAST of an empty Array of a parameter to JSON: %v, want TYPE_MISMATCH", err)
 	}
-	if _, err := cast.Compile(from, jsonT); reasonOf(err) != reasons.TypeMismatch {
+	if _, _, err := cast.Compile(from, jsonT); reasonOf(err) != reasons.TypeMismatch {
 		t.Errorf("CAST of a Struct of a parameter, whose fields have no names, to JSON: %v, want TYPE_MISMATCH", err)
 	}
 }
@@ -268,7 +295,7 @@ func TestCastOfAnArrayToJSON(t *testing.T) {
 		{arrayT(structT(types.Field{Name: "b", Type: typestest.Nullable(stringT)}, types.Field{Name: "a", Type: dateT})),
 			types.ArrayValue([]types.Value{types.StructValue([]types.Value{types.Null(), text(t, dateT, "2026-01-15")})}), `[{"a":"2026-01-15","b":null}]`},
 	} {
-		f, err := cast.Compile(c.typ, jsonT)
+		f, _, err := cast.Compile(c.typ, jsonT)
 		if err != nil {
 			t.Fatalf("Compile(%s, JSON): %v", c.typ, err)
 		}
@@ -378,13 +405,36 @@ func TestCastOfJSONToAType(t *testing.T) {
 		{`{"j": null}`, structT(types.Field{Name: "j", Type: typestest.Nullable(jsonT)}), types.StructValue([]types.Value{types.Null()}), ok},
 		{`{"j": null}`, structT(types.Field{Name: "j", Type: jsonT}), types.StructValue([]types.Value{types.JSONValue(`null`)}), ok},
 		{`[{"id": 1}, {"id": "x"}]`, arrayT(row), types.Value{}, invalid},
+		// The null of JSON at the top is the empty Array and the empty Map.
+		{`null`, arrayT(int64T), types.ArrayValue(nil), ok},
+		{`null`, mapT(stringT, int64T), must(types.MapValue(nil, nil)), ok},
+		// A type without parts takes the value of JSON of its kind, as an
+		// element of an Array does, and the null of JSON is NULL.
+		{`true`, boolT, types.BoolValue(true), ok},
+		{`1e2`, int64T, types.Int64Value(100), ok},
+		{`1.5`, int64T, types.Value{}, outOfRange},
+		{`"1"`, int64T, types.Value{}, invalid},
+		{`18446744073709551615`, uint64T, types.Uint64Value(math.MaxUint64), ok},
+		{`-1`, uint64T, types.Value{}, outOfRange},
+		{`1.25`, decimalT(5, 2), dec(t, "1.25"), ok},
+		{`1.255`, decimalT(5, 2), types.Value{}, outOfRange},
+		{`0.1`, float64T, types.Float64Value(0.1), ok},
+		{`1e400`, float64T, types.Value{}, outOfRange},
+		{`"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"`, uuidT, text(t, uuidT, "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), ok},
+		{`"2026-01-15T00:00:00"`, tsTokyo, text(t, tsT, "2026-01-14T15:00:00Z"), ok},
+		{`"2026-02-30"`, dateT, types.Value{}, invalid},
+		{`"1 day"`, intervalT, text(t, intervalT, "1 day"), ok},
+		{`1`, intervalT, types.Value{}, invalid},
+		{`[1]`, int64T, types.Value{}, invalid},
+		{`null`, int64T, types.Null(), ok},
+		{`null`, typestest.Nullable(dateT), types.Null(), ok},
 	}
 	for _, c := range cases {
 		doc, perr := jsonvalue.Parse(c.doc)
 		if perr != nil {
 			t.Fatalf("Parse(%s): %v", c.doc, perr)
 		}
-		f, err := cast.Compile(jsonT, c.to)
+		f, _, err := cast.Compile(jsonT, c.to)
 		if err != nil {
 			t.Errorf("Compile(JSON, %s): %v", c.to, err)
 			continue
@@ -498,11 +548,11 @@ func TestAValueReadsBackFromItsText(t *testing.T) {
 		if k == types.Bytes {
 			v = types.BytesValue(randomUTF8(r))
 		}
-		toText, err := cast.Compile(typ, stringT)
+		toText, _, err := cast.Compile(typ, stringT)
 		if err != nil {
 			t.Fatalf("Compile(%s, STRING): %v", typ, err)
 		}
-		fromText, err := cast.Compile(stringT, typ)
+		fromText, _, err := cast.Compile(stringT, typ)
 		if err != nil {
 			t.Fatalf("Compile(STRING, %s): %v", typ, err)
 		}

@@ -224,8 +224,14 @@ type Forms[K any] interface {
 	SubtractIntervalInterval(f Form) K
 	// MultiplyIntervalInt64 returns the kernel of INTERVAL * INT64.
 	MultiplyIntervalInt64(f Form) K
+	// MultiplyInt64Interval returns the kernel of INT64 * INTERVAL.
+	MultiplyInt64Interval(f Form) K
 	// DivideIntervalInt64 returns the kernel of INTERVAL / INT64.
 	DivideIntervalInt64(f Form) K
+	// DivideIntervalInterval returns the kernel of INTERVAL / INTERVAL.
+	DivideIntervalInterval(f Form) K
+	// NegateInterval returns the kernel of -INTERVAL.
+	NegateInterval(f Form) K
 	// AndBoolBool returns the kernel of BOOL AND BOOL.
 	AndBoolBool(f Form) K
 	// OrBoolBool returns the kernel of BOOL OR BOOL.
@@ -273,13 +279,16 @@ func FormKernels[K any](impl Forms[K]) Kernels[K] {
 	ks.k[28] = impl.AddIntervalInterval(Form{28})
 	ks.k[29] = impl.SubtractIntervalInterval(Form{29})
 	ks.k[30] = impl.MultiplyIntervalInt64(Form{30})
-	ks.k[31] = impl.DivideIntervalInt64(Form{31})
-	ks.k[32] = impl.AndBoolBool(Form{32})
-	ks.k[33] = impl.OrBoolBool(Form{33})
-	ks.k[34] = impl.NotBool(Form{34})
-	ks.k[35] = impl.ConcatStringString(Form{35})
-	ks.k[36] = impl.ConcatBytesBytes(Form{36})
-	ks.k[37] = impl.LikeStringString(Form{37})
+	ks.k[31] = impl.MultiplyInt64Interval(Form{31})
+	ks.k[32] = impl.DivideIntervalInt64(Form{32})
+	ks.k[33] = impl.DivideIntervalInterval(Form{33})
+	ks.k[34] = impl.NegateInterval(Form{34})
+	ks.k[35] = impl.AndBoolBool(Form{35})
+	ks.k[36] = impl.OrBoolBool(Form{36})
+	ks.k[37] = impl.NotBool(Form{37})
+	ks.k[38] = impl.ConcatStringString(Form{38})
+	ks.k[39] = impl.ConcatBytesBytes(Form{39})
+	ks.k[40] = impl.LikeStringString(Form{40})
 	return ks
 }
 
@@ -367,9 +376,9 @@ var operatorTable = [...]operatorEntry{
 	{},
 	{name: "add", syntax: []string{"+"}, fixity: FixityInfix, level: LevelAdditive, forms: []Form{{1}, {2}, {3}, {4}, {22}, {25}, {28}}},
 	{name: "subtract", syntax: []string{"-"}, fixity: FixityInfix, level: LevelAdditive, forms: []Form{{5}, {6}, {7}, {8}, {23}, {24}, {26}, {27}, {29}}},
-	{name: "multiply", syntax: []string{"*"}, fixity: FixityInfix, level: LevelMultiplicative, forms: []Form{{9}, {10}, {11}, {12}, {30}}},
-	{name: "divide", syntax: []string{"/"}, fixity: FixityInfix, level: LevelMultiplicative, forms: []Form{{13}, {14}, {15}, {16}, {31}}},
-	{name: "negate", syntax: []string{"-"}, fixity: FixityPrefix, level: LevelUnary, forms: []Form{{17}, {18}, {19}}},
+	{name: "multiply", syntax: []string{"*"}, fixity: FixityInfix, level: LevelMultiplicative, forms: []Form{{9}, {10}, {11}, {12}, {30}, {31}}},
+	{name: "divide", syntax: []string{"/"}, fixity: FixityInfix, level: LevelMultiplicative, forms: []Form{{13}, {14}, {15}, {16}, {32}, {33}}},
+	{name: "negate", syntax: []string{"-"}, fixity: FixityPrefix, level: LevelUnary, forms: []Form{{17}, {18}, {19}, {34}}},
 	{name: "modulo", syntax: []string{"%"}, fixity: FixityInfix, level: LevelMultiplicative, forms: []Form{{20}, {21}}},
 	{name: "equal", syntax: []string{"="}, fixity: FixityInfix, level: LevelComparison, operandRule: sqltypes.ArgRuleEquality},
 	{name: "not_equal", syntax: []string{"!=", "<>"}, fixity: FixityInfix, level: LevelComparison, operandRule: sqltypes.ArgRuleEquality},
@@ -381,11 +390,11 @@ var operatorTable = [...]operatorEntry{
 	{name: "is_distinct_from", syntax: []string{"IS [NOT] DISTINCT FROM"}, fixity: FixityInfix, level: LevelTest, operandRule: sqltypes.ArgRuleAny},
 	{name: "between", syntax: []string{"[NOT] BETWEEN"}, fixity: FixityInfix, level: LevelRange, operandRule: sqltypes.ArgRuleOrder},
 	{name: "in", syntax: []string{"[NOT] IN"}, fixity: FixityInfix, level: LevelRange, operandRule: sqltypes.ArgRuleEquality},
-	{name: "and", syntax: []string{"AND"}, fixity: FixityInfix, level: LevelAnd, forms: []Form{{32}}},
-	{name: "or", syntax: []string{"OR"}, fixity: FixityInfix, level: LevelOr, forms: []Form{{33}}},
-	{name: "not", syntax: []string{"NOT"}, fixity: FixityPrefix, level: LevelNot, forms: []Form{{34}}},
-	{name: "concat", syntax: []string{"||"}, fixity: FixityInfix, level: LevelConcatenation, forms: []Form{{35}, {36}}},
-	{name: "like", syntax: []string{"[NOT] LIKE"}, fixity: FixityInfix, level: LevelRange, forms: []Form{{37}}},
+	{name: "and", syntax: []string{"AND"}, fixity: FixityInfix, level: LevelAnd, forms: []Form{{35}}},
+	{name: "or", syntax: []string{"OR"}, fixity: FixityInfix, level: LevelOr, forms: []Form{{36}}},
+	{name: "not", syntax: []string{"NOT"}, fixity: FixityPrefix, level: LevelNot, forms: []Form{{37}}},
+	{name: "concat", syntax: []string{"||"}, fixity: FixityInfix, level: LevelConcatenation, forms: []Form{{38}, {39}}},
+	{name: "like", syntax: []string{"[NOT] LIKE"}, fixity: FixityInfix, level: LevelRange, forms: []Form{{40}}},
 	{name: "element", syntax: []string{"arr[i]"}, fixity: FixityPostfix, level: LevelPostfix},
 	{name: "map_value", syntax: []string{"m[k]"}, fixity: FixityPostfix, level: LevelPostfix},
 	{name: "field", syntax: []string{".field"}, fixity: FixityPostfix, level: LevelPostfix},
@@ -426,7 +435,10 @@ var formTable = [...]formEntry{
 	{operator: Add, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                             // INTERVAL + INTERVAL
 	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                        // INTERVAL - INTERVAL
 	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                           // INTERVAL * INT64
+	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                           // INT64 * INTERVAL
 	{operator: Divide, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                             // INTERVAL / INT64
+	{operator: Divide, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                             // INTERVAL / INTERVAL
+	{operator: Negate, operands: []sqltypes.Type{sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                                             // -INTERVAL
 	{operator: And, operands: []sqltypes.Type{sqltypes.Bool, sqltypes.Bool}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                         // BOOL AND BOOL
 	{operator: Or, operands: []sqltypes.Type{sqltypes.Bool, sqltypes.Bool}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                          // BOOL OR BOOL
 	{operator: Not, operands: []sqltypes.Type{sqltypes.Bool}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                                        // NOT BOOL

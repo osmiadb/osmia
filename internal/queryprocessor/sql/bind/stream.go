@@ -81,15 +81,15 @@ type Emit struct {
 	Stream Stream
 	// Query gives the parts of the events: one row for each event, with
 	// the value of TYPE, then the value of ORDERING KEY when the statement
-	// writes it, then the value of each header in the order of Headers,
+	// writes it, then the value of HEADERS when the statement writes it,
 	// then the value of PAYLOAD, then the time of VISIBLE AT or the period
 	// of VISIBLE AFTER, and last the value of NAMED, when the statement
 	// writes them. A statement with no FROM has one row.
 	Query *Query
 	// HasOrderingKey says that the statement writes ORDERING KEY.
 	HasOrderingKey bool
-	// Headers are the names of the headers that the statement writes.
-	Headers []string
+	// HasHeaders says that the statement writes HEADERS.
+	HasHeaders bool
 	// Visible says when the events become visible. Named says that the
 	// statement writes NAMED, and IgnoreConflict that it writes ON CONFLICT
 	// IGNORE.
@@ -374,12 +374,10 @@ const receiptColumn = "receipt"
 // VISIBLE AFTER ...} [NAMED ... [ON CONFLICT ...]]] [FROM ... [WHERE ...]
 // [ORDER BY ...]] [RETURNING ...]. The parts of the event are the items of a
 // query: the query has the FROM, the WHERE, and the ORDER BY of the
-// statement, and gives one row for each event. TYPE, ORDERING KEY, NAMED,
-// and the values of the headers take STRING, PAYLOAD takes BYTES, VISIBLE
-// AT takes TIMESTAMP, and VISIBLE AFTER takes INTERVAL. The names of the
-// headers are string literals, and two headers of one name fail with
-// INVALID_REQUEST. ON CONFLICT is REJECT when the statement does not write
-// it.
+// statement, and gives one row for each event. TYPE, ORDERING KEY, and
+// NAMED take STRING, HEADERS takes the type of the column headers, PAYLOAD
+// takes BYTES, VISIBLE AT takes TIMESTAMP, and VISIBLE AFTER takes
+// INTERVAL. ON CONFLICT is REJECT when the statement does not write it.
 func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	st, err := b.useStream(s.Stream)
 	if err != nil {
@@ -393,17 +391,10 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 		items = append(items, &syntax.SelectItem{At: s.OrderingKey.Pos(), Expr: s.OrderingKey})
 		targets = append(targets, str)
 	}
-	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil}
-	for _, h := range s.Headers {
-		for _, seen := range out.Headers {
-			if seen == h.Name.Text {
-				//msgcheck:allow the name of a header is a name that the statement writes, as the name of a column is
-				return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("HEADERS names the header %s twice; a header has one value", h.Name.Text))
-			}
-		}
-		out.Headers = append(out.Headers, h.Name.Text)
-		items = append(items, &syntax.SelectItem{At: h.Value.Pos(), Expr: h.Value})
-		targets = append(targets, str)
+	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil}
+	if s.Headers != nil {
+		items = append(items, &syntax.SelectItem{At: s.Headers.Pos(), Expr: s.Headers})
+		targets = append(targets, headersType())
 	}
 	items = append(items, &syntax.SelectItem{At: s.Payload.Pos(), Expr: s.Payload})
 	targets = append(targets, bytesType)
@@ -435,6 +426,9 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	return out, nil
 }
 
+// headersType returns the type of the headers of an event.
+func headersType() types.Type { return access.StreamColumns()[access.HeadersColumn].Type }
+
 // checkEmitTypes checks the types of the parts of the event of the EMIT s,
 // which the items of the query of out give.
 func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error {
@@ -465,9 +459,13 @@ func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error
 			return err
 		}
 	}
-	for range s.Headers {
-		if err := check("the value of a header", types.String); err != nil {
-			return err
+	if out.HasHeaders {
+		want := headersType()
+		t := cols[at].Type
+		e := items[at].Expr
+		at++
+		if !isNull(t) && !t.Equal(want) {
+			return mismatch(e.Pos(), fmt.Sprintf("HEADERS takes %s, and the expression has the type %s", want, t))
 		}
 	}
 	if err := check("PAYLOAD", types.Bytes); err != nil {

@@ -34,9 +34,11 @@ func TestStreamStatements(t *testing.T) {
 		// EMIT.
 		{"EMIT INTO s TYPE 'a' PAYLOAD ?", "(emit s (type 'a') (payload ?0))"},
 		{
-			"emit into app.s type ? ordering key 'order:7' headers ('traceparent' = ?, 'source' = 'billing') payload CAST(? AS BYTES) returning event_id, seq AS n",
-			"(emit app.s (type ?0) (ordering-key 'order:7') (headers 'traceparent' = ?1, 'source' = 'billing') (payload (cast ?2 BYTES)) (returning [event_id, seq as n]))",
+			"emit into app.s type ? ordering key 'order:7' headers MAP['traceparent' => ?, 'source' => 'billing'] payload CAST(? AS BYTES) returning event_id, seq AS n",
+			"(emit app.s (type ?0) (ordering-key 'order:7') (headers (map (=> 'traceparent' ?1) (=> 'source' 'billing'))) (payload (cast ?2 BYTES)) (returning [event_id, seq as n]))",
 		},
+		{"EMIT INTO s TYPE 'a' HEADERS ? PAYLOAD ?", "(emit s (type 'a') (headers ?0) (payload ?1))"},
+		{"EMIT INTO s TYPE 'a' HEADERS h || MAP[] PAYLOAD p FROM t", "(emit s (type 'a') (headers (|| h (map))) (payload p) (from t))"},
 		{
 			"EMIT INTO t TYPE 'x' PAYLOAD p VISIBLE AT NOW() + INTERVAL '1 hour'",
 			"(emit t (type 'x') (payload p) (visible-at (+ (call NOW) (INTERVAL '1 hour'))))",
@@ -71,8 +73,8 @@ func TestStreamStatements(t *testing.T) {
 		// The words of the Stream statements are not reserved: each is a
 		// name where the grammar does not expect it.
 		{
-			"EMIT INTO stream TYPE type ORDERING KEY key HEADERS ('a' = headers) PAYLOAD payload VISIBLE AT visible NAMED named ON CONFLICT IGNORE FROM ordering WHERE at = after RETURNING conflict, ignore, reject, no, set",
-			"(emit stream (type type) (ordering-key key) (headers 'a' = headers) (payload payload) (visible-at visible (named named) on-conflict-ignore) (from ordering) (where (= at after)) (returning [conflict, ignore, reject, no, set]))",
+			"EMIT INTO stream TYPE type ORDERING KEY key HEADERS headers PAYLOAD payload VISIBLE AT visible NAMED named ON CONFLICT IGNORE FROM ordering WHERE at = after RETURNING conflict, ignore, reject, no, set",
+			"(emit stream (type type) (ordering-key key) (headers headers) (payload payload) (visible-at visible (named named) on-conflict-ignore) (from ordering) (where (= at after)) (returning [conflict, ignore, reject, no, set]))",
 		},
 		{"CREATE STREAM stream (set = 1, no = NULL)", "(create-stream stream (settings set = 1, no = NULL))"},
 		{"ALTER STREAM set SET (stream = 1)", "(alter-stream set (settings stream = 1))"},
@@ -131,12 +133,8 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"EMIT INTO s TYPE 'a' ORDERING k PAYLOAD p", "k", "expected KEY, found a name"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p TENANT t", "TENANT", "expected the end of the statement, found a name"},
 		{"EMIT INTO s TYPE 'a' TENANT 't' PAYLOAD p", "TENANT", "expected PAYLOAD, found a name"},
-		{"EMIT INTO s TYPE 'a' HEADERS (traceparent = 'x') PAYLOAD p", "traceparent", "expected the name of a header as a string literal, found a name"},
-		{`EMIT INTO s TYPE 'a' HEADERS ("traceparent" = 'x') PAYLOAD p`, `"traceparent"`, "expected the name of a header as a string literal, found a quoted name"},
-		{"EMIT INTO s TYPE 'a' HEADERS (? = 'x') PAYLOAD p", "?", "expected the name of a header as a string literal, found a parameter"},
-		{"EMIT INTO s TYPE 'a' HEADERS () PAYLOAD p", ")", "expected the name of a header as a string literal, found ')'"},
-		{"EMIT INTO s TYPE 'a' HEADERS ('secret' 'x') PAYLOAD p", "'x'", "expected '=', found a string literal"},
-		{"EMIT INTO s TYPE 'a' HEADERS 'a' = 'x' PAYLOAD p", "'a' =", "expected '(', found a string literal"},
+		{"EMIT INTO s TYPE 'a' HEADERS PAYLOAD p", "p", "expected PAYLOAD, found a name"},
+		{"EMIT INTO s TYPE 'a' HEADERS MAP['h' => 'x'] 'y' PAYLOAD p", "'y'", "expected PAYLOAD, found a string literal"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE", "", "expected AT or AFTER, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE IN 5", "IN 5", "expected AT or AFTER, found a reserved word"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p NAMED 'n'", "NAMED", "expected the end of the statement, found a name"},
@@ -167,7 +165,7 @@ func TestStreamStatementErrors(t *testing.T) {
 // TestStreamPositions checks the offsets of the nodes of the Stream
 // statements, which an error of a later stage reports in sqlOffset.
 func TestStreamPositions(t *testing.T) {
-	const emit = "EMIT INTO app.s TYPE ? ORDERING KEY k HEADERS ('h1' = ?, 'h2' = 'v') PAYLOAD p VISIBLE AFTER d NAMED n FROM r WHERE w ORDER BY o RETURNING x"
+	const emit = "EMIT INTO app.s TYPE ? ORDERING KEY k HEADERS MAP['h' => ?] PAYLOAD p VISIBLE AFTER d NAMED n FROM r WHERE w ORDER BY o RETURNING x"
 	parsed, err := Parse(emit)
 	if err != nil {
 		t.Fatal(err)
@@ -212,10 +210,7 @@ func TestStreamPositions(t *testing.T) {
 		{emit, e.Stream, "app.s"},
 		{emit, e.Type, "?"},
 		{emit, e.OrderingKey, "k "},
-		{emit, e.Headers[0].Name, "'h1'"},
-		{emit, e.Headers[0].Value, "?, 'h2'"},
-		{emit, e.Headers[1].Name, "'h2'"},
-		{emit, e.Headers[1].Value, "'v'"},
+		{emit, e.Headers, "MAP["},
 		{emit, e.Payload, "p VISIBLE"},
 		{emit, e.Visibility.Time, "d NAMED"},
 		{emit, e.Visibility.Named, "n FROM"},

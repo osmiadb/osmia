@@ -477,11 +477,13 @@ type StreamsRow[V any] struct {
 	UtilizationPct        V // utilization_pct Nullable(FLOAT64)
 	UnmatchedCount        V // unmatched_count UINT64
 	OldestUnmatchedAge    V // oldest_unmatched_age Nullable(INTERVAL)
+	ScheduledEventCount   V // scheduled_event_count UINT64
+	NextScheduledAt       V // next_scheduled_at Nullable(TIMESTAMP)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r StreamsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.StreamName, r.Retention, r.MaxAge, r.MaxSizeBytes, r.MaxSizePerTenantBytes, r.OnFull, r.Cron, r.CronTimeZone, r.CronNextAt, r.CronBlockedReason, r.CronLastScheduledAt, r.CronSkippedCount, r.EventCount, r.SizeBytes, r.UtilizationPct, r.UnmatchedCount, r.OldestUnmatchedAge}
+	return []V{r.SchemaName, r.StreamName, r.Retention, r.MaxAge, r.MaxSizeBytes, r.MaxSizePerTenantBytes, r.OnFull, r.Cron, r.CronTimeZone, r.CronNextAt, r.CronBlockedReason, r.CronLastScheduledAt, r.CronSkippedCount, r.EventCount, r.SizeBytes, r.UtilizationPct, r.UnmatchedCount, r.OldestUnmatchedAge, r.ScheduledEventCount, r.NextScheduledAt}
 }
 
 // StreamTenantsRow is a row of system.stream_tenants, with one field for each column. The linter
@@ -489,19 +491,21 @@ func (r StreamsRow[V]) Values() []V {
 //
 //exhaustruct:enforce
 type StreamTenantsRow[V any] struct {
-	SchemaName         V // schema_name STRING
-	StreamName         V // stream_name STRING
-	Tenant             V // tenant Nullable(STRING)
-	EventCount         V // event_count UINT64
-	SizeBytes          V // size_bytes UINT64
-	UtilizationPct     V // utilization_pct Nullable(FLOAT64)
-	UnmatchedCount     V // unmatched_count UINT64
-	OldestUnmatchedAge V // oldest_unmatched_age Nullable(INTERVAL)
+	SchemaName          V // schema_name STRING
+	StreamName          V // stream_name STRING
+	Tenant              V // tenant Nullable(STRING)
+	EventCount          V // event_count UINT64
+	SizeBytes           V // size_bytes UINT64
+	UtilizationPct      V // utilization_pct Nullable(FLOAT64)
+	UnmatchedCount      V // unmatched_count UINT64
+	OldestUnmatchedAge  V // oldest_unmatched_age Nullable(INTERVAL)
+	ScheduledEventCount V // scheduled_event_count UINT64
+	NextScheduledAt     V // next_scheduled_at Nullable(TIMESTAMP)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r StreamTenantsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.StreamName, r.Tenant, r.EventCount, r.SizeBytes, r.UtilizationPct, r.UnmatchedCount, r.OldestUnmatchedAge}
+	return []V{r.SchemaName, r.StreamName, r.Tenant, r.EventCount, r.SizeBytes, r.UtilizationPct, r.UnmatchedCount, r.OldestUnmatchedAge, r.ScheduledEventCount, r.NextScheduledAt}
 }
 
 // ConsumersRow is a row of system.consumers, with one field for each column. The linter
@@ -859,8 +863,10 @@ var viewTable = [...]viewEntry{
 		{name: "event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events that it holds"},
 		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of what it holds, in bytes"},
 		{name: "utilization_pct", typeName: "Nullable(FLOAT64)", typ: sqltypes.Float64, nullable: true, description: "The use relative to `max_size` (0 to 100). `NULL` when there is no limit"},
-		{name: "unmatched_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events of a `'WORKQUEUE'` Stream that match the filter of no Consumer"},
+		{name: "unmatched_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the visible events of a `'WORKQUEUE'` Stream that match the filter of no Consumer"},
 		{name: "oldest_unmatched_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The age of the oldest of those events. `NULL` when there is none"},
+		{name: "scheduled_event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the scheduled events that it holds and that are not visible"},
+		{name: "next_scheduled_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The time at which the earliest of those events becomes visible. `NULL` when there is none"},
 	}},
 	{name: "stream_tenants", access: AccessTenant, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -869,8 +875,10 @@ var viewTable = [...]viewEntry{
 		{name: "event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events that it holds"},
 		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of what it holds, in bytes"},
 		{name: "utilization_pct", typeName: "Nullable(FLOAT64)", typ: sqltypes.Float64, nullable: true, description: "The use relative to `max_size_per_tenant`. `NULL` for the row of the events with no tenant, and when there is no limit"},
-		{name: "unmatched_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events of a `'WORKQUEUE'` Stream that match no filter"},
+		{name: "unmatched_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the visible events of a `'WORKQUEUE'` Stream that match no filter"},
 		{name: "oldest_unmatched_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The age of the oldest of those events"},
+		{name: "scheduled_event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the scheduled events that it holds and that are not visible"},
+		{name: "next_scheduled_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The time at which the earliest of those events becomes visible. `NULL` when there is none"},
 	}},
 	{name: "consumers", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},

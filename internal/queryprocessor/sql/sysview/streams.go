@@ -20,6 +20,12 @@ import (
 // have events, so system.stream_tenants reads one key for each tenant, and
 // not for each event.
 //
+// The counts of a shard keep the visible and the scheduled events apart.
+// event_count, size_bytes, and utilization_pct count both, because both
+// take room in the Stream. Only a visible event can be delivered, so
+// unmatched_count and oldest_unmatched_age count the visible events alone,
+// and scheduled_event_count and next_scheduled_at the scheduled ones.
+//
 // No Consumer exists, so each event of a 'WORKQUEUE' Stream matches the
 // filter of no Consumer, and a 'LIMITS' Stream has no such event. No
 // Schedule exists either: the columns of cron have the values of a Stream
@@ -97,6 +103,13 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 			UtilizationPct:        types.Null(),
 			UnmatchedCount:        types.Uint64Value(0),
 			OldestUnmatchedAge:    types.Null(),
+			ScheduledEventCount:   types.Uint64Value(t.ScheduledCount),
+			NextScheduledAt:       types.Null(),
+		}
+		if t.HasNextScheduled {
+			if row.NextScheduledAt, err = nextScheduledAt(s, t.NextScheduledAt); err != nil {
+				return err
+			}
 		}
 		if s.HasMaxAge {
 			age, ok := timeval.IntervalFromMicros(s.MaxAgeMicros)
@@ -112,7 +125,7 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 		if s.HasMaxSizePerTenant {
 			row.MaxSizePerTenantBytes = types.Uint64Value(s.MaxSizePerTenantBytes)
 		}
-		if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, t.EventCount, t.HasOldest, t.OldestVisibleAt); err != nil {
+		if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, t.EventCount-t.ScheduledCount, t.HasOldest, t.OldestVisibleAt); err != nil {
 			return err
 		}
 		return yield(row)
@@ -126,14 +139,22 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 	return eachStream(c, func(schema, name string, s *catalog.Stream) error {
 		return access.ReadTenantStreamStats(access.Look(c.Look), c.Acct, s.ID, c.Tenant, func(st access.TenantStreamStats) error {
 			row := systemviews.StreamTenantsRow[types.Value]{
-				SchemaName:         types.StringValue(schema),
-				StreamName:         types.StringValue(name),
-				Tenant:             types.Null(),
-				EventCount:         types.Uint64Value(st.EventCount),
-				SizeBytes:          types.Uint64Value(st.SizeBytes),
-				UtilizationPct:     types.Null(),
-				UnmatchedCount:     types.Uint64Value(0),
-				OldestUnmatchedAge: types.Null(),
+				SchemaName:          types.StringValue(schema),
+				StreamName:          types.StringValue(name),
+				Tenant:              types.Null(),
+				EventCount:          types.Uint64Value(st.EventCount),
+				SizeBytes:           types.Uint64Value(st.SizeBytes),
+				UtilizationPct:      types.Null(),
+				UnmatchedCount:      types.Uint64Value(0),
+				OldestUnmatchedAge:  types.Null(),
+				ScheduledEventCount: types.Uint64Value(st.ScheduledCount),
+				NextScheduledAt:     types.Null(),
+			}
+			var err error
+			if st.ScheduledCount > 0 {
+				if row.NextScheduledAt, err = nextScheduledAt(s, st.NextScheduledAt); err != nil {
+					return err
+				}
 			}
 			if st.HasTenant {
 				row.Tenant = types.StringValue(st.Tenant)
@@ -141,8 +162,8 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 					row.UtilizationPct = utilization(st.SizeBytes, s.MaxSizePerTenantBytes)
 				}
 			}
-			var err error
-			if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, st.EventCount, st.EventCount > 0, st.OldestVisibleAt); err != nil {
+			visible := st.EventCount - st.ScheduledCount
+			if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, visible, visible > 0, st.OldestVisibleAt); err != nil {
 				return err
 			}
 			return yield(row)
@@ -169,6 +190,16 @@ func onFull(s *catalog.Stream) string {
 // utilization returns used bytes of the limit of limit bytes, in percent.
 func utilization(used, limit uint64) types.Value {
 	return types.Float64Value(float64(used) / float64(limit) * 100)
+}
+
+// nextScheduledAt returns the visible_at at, in microseconds, of the next
+// scheduled event of the Stream s as a TIMESTAMP.
+func nextScheduledAt(s *catalog.Stream, at int64) (types.Value, error) {
+	ts, ok := timeval.TimestampFromMicros(at)
+	if !ok {
+		return types.Value{}, fmt.Errorf("the next scheduled event of the stream %d becomes visible at %d microseconds, outside the range of TIMESTAMP", s.ID, at)
+	}
+	return types.TimestampValue(ts), nil
 }
 
 // unmatched returns the number of the events of n events of the Stream s

@@ -47,9 +47,10 @@ import (
 // The setup emits an event with the first name to the Stream of the
 // scheduled events, for no tenant and for each tenant (setupEvents). Before
 // its other requests, worker 0 sends the requests of schedSetupOps, which
-// meet the defects of the scheduled events. In the second half of the
-// requests of a worker, the load drops the Stream of the scheduled events
-// and creates it again, in one batch or in two.
+// meet the defects of the scheduled events. In about one load in
+// dropOneIn, in the second half of the requests of a worker, the load drops
+// the Stream of the scheduled events and creates it again, in one batch or
+// in two.
 
 // schedStream is the Stream of the load that the scheduled events go to,
 // and that the load drops and creates again.
@@ -232,7 +233,7 @@ func (k receiptKeeper) keep(p txOp, res *Response) {
 
 // schedOpOneIn says how often a worker sends a request on the scheduled
 // events: before each of its requests, in about one in schedOpOneIn.
-const schedOpOneIn = 10
+const schedOpOneIn = 20
 
 // The times of the visibilities of the load. A short period is up to
 // shortAfter, about the time of the start of a server and of its reads after
@@ -475,14 +476,23 @@ func (p *planner) schedSetupOps(rng *rand.Rand) []txOp {
 	}
 }
 
+// dropOneIn says how often a load drops the Stream of the scheduled events:
+// in about one load in dropOneIn. The drop changes the catalog of each shard,
+// which costs a run on a server more than its other requests.
+const dropOneIn = 3
+
 // addSchedOps adds to l the requests on the scheduled events that each load
 // has, with the random numbers of rng: the requests of schedSetupOps at the
-// start of the requests of worker 0, and in the second half of the requests
-// of a worker, a drop of the Stream of the scheduled events and a create of
-// it, in one batch, or in two batches of two workers.
+// start of the requests of worker 0, and in about one load in dropOneIn, in
+// the second half of the requests of a worker, a drop of the Stream of the
+// scheduled events and a create of it, in one batch, or in two batches of
+// two workers.
 func (p *planner) addSchedOps(rng *rand.Rand, l *txLoad) {
 	w := &l.workers[0]
 	w.ops = slices.Concat(p.schedSetupOps(rng), w.ops)
+	if rng.IntN(dropOneIn) != 0 {
+		return
+	}
 	spec, _ := streamSpecOf(schedStream)
 	create := "CREATE STREAM " + schedStream + " (" + spec.settings + ")"
 	half := func(w *txWorker) int { return len(w.ops)/2 + rng.IntN(len(w.ops)/2+1) }

@@ -20,7 +20,7 @@ func (r *run) unnest(n *plan.Unnest, env *bind.Env, left []types.Value, out emit
 	}
 	for _, e := range arr.Elems() {
 		row := []types.Value{e}
-		size := access.ValuesSize(row)
+		size := access.ValuesMemorySize(row)
 		if err := r.acct.Pass(size); err != nil {
 			return err
 		}

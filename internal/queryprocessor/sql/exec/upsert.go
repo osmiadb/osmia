@@ -86,7 +86,7 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 			if err != nil {
 				return false, err
 			}
-			if err := held.Hold(row.Size()); err != nil {
+			if err := held.Hold(access.RowMemorySize(row.Size(), row.Values)); err != nil {
 				return false, err
 			}
 			rows = append(rows, row)
@@ -196,7 +196,7 @@ func (u *upserted) add(r *run, p *plan.Insert, row access.Row) error {
 	if p.Items == nil {
 		return nil
 	}
-	if err := r.acct.Hold(row.Size()); err != nil {
+	if err := r.acct.Hold(access.RowMemorySize(row.Size(), row.Values)); err != nil {
 		return err
 	}
 	u.rows = append(u.rows, row)

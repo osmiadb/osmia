@@ -9,8 +9,8 @@ import (
 )
 
 // collected is the Rows that keeps the columns and every row. It counts
-// the values of each row that it keeps in the working memory of the
-// statement acct, with the size that access.ValuesSize gives.
+// each row that it keeps in the working memory of the statement acct, with
+// access.CollectedRowSize.
 type collected struct {
 	acct    *account.Statement
 	columns []Column
@@ -23,7 +23,7 @@ func (c *collected) Columns(cols []Column) error {
 }
 
 func (c *collected) Row(values []types.Value) error {
-	if err := c.acct.Hold(access.ValuesSize(values)); err != nil {
+	if err := c.acct.Hold(access.CollectedRowSize(values)); err != nil {
 		return err
 	}
 	c.rows = append(c.rows, values)

@@ -71,7 +71,7 @@ func (r *run) Follow(p *bind.Path, v types.Value) ([]types.Value, bool, error) {
 	}
 	last.held.Release()
 	last.key, last.row, last.found = types.Null(), nil, false
-	if err := last.held.Hold(size); err != nil {
+	if err := last.held.Hold(access.RowMemorySize(size, row)); err != nil {
 		return nil, false, err
 	}
 	last.key, last.row, last.found = v, row, found

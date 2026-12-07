@@ -35,7 +35,7 @@ func (r *run) appendRows(p *plan.Insert, env *bind.Env) (Result, error) {
 		if p.Items == nil {
 			return nil
 		}
-		if err := r.acct.Hold(row.Size()); err != nil {
+		if err := r.acct.Hold(access.RowMemorySize(row.Size(), row.Values)); err != nil {
 			return err
 		}
 		written = append(written, access.Row{Values: row.Values})
@@ -72,7 +72,7 @@ func (r *run) appendRows(p *plan.Insert, env *bind.Env) (Result, error) {
 			if err != nil {
 				return false, err
 			}
-			if err := r.acct.Hold(row.Size()); err != nil {
+			if err := r.acct.Hold(access.RowMemorySize(row.Size(), row.Values)); err != nil {
 				return false, err
 			}
 			rows = append(rows, row)

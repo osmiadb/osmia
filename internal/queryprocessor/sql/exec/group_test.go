@@ -119,8 +119,16 @@ func TestAGroupGivesARowForEachGroup(t *testing.T) {
 	}
 	n := groupOf(t, "SELECT k, count(*) AS c, count(v) AS cv, count(DISTINCT v) AS d, sum(v) AS s FROM t GROUP BY k", rows...)
 	r := newRunOf(t)
-	got, err := runGroup(t, r, n)
-	sizeOf := func(vs ...types.Value) string { return "/" + strconv.Itoa(access.ValuesSize(vs)) }
+	var peakMem int64
+	var got []string
+	err := r.rows(n, &bind.Env{Work: r.acct, Queries: r}, nil, func(row []types.Value, size int) (bool, error) {
+		if len(got) == 0 {
+			peakMem = r.acct.Memory()
+		}
+		got = append(got, groupText(row)+"/"+strconv.Itoa(size))
+		return true, nil
+	})
+	sizeOf := func(vs ...types.Value) string { return "/" + strconv.Itoa(access.ValuesMemorySize(vs)) }
 	i := types.Int64Value
 	want := []string{
 		`{"a":1},3,3,2,16` + sizeOf(types.JSONValue(`{"a":1}`), i(3), i(3), i(2), i(16)),
@@ -130,10 +138,12 @@ func TestAGroupGivesARowForEachGroup(t *testing.T) {
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("the Group = %v with %q, want %q", err, got, want)
 	}
-	held := access.ValuesSize([]types.Value{types.JSONValue(`{"a":1}`)}) + access.ValuesSize([]types.Value{types.Null()}) + access.ValuesSize([]types.Value{types.JSONValue("[2]")})
-	held += access.ValuesSize([]types.Value{i(5)}) + access.ValuesSize([]types.Value{i(6)}) + access.ValuesSize([]types.Value{i(7)})
-	if r.acct.Memory() != int64(held) {
-		t.Errorf("the Group holds %d bytes, want %d: the keys of its groups and the values of count(DISTINCT v)", r.acct.Memory(), held)
+	held := access.GroupMemorySize([]types.Value{types.JSONValue(`{"a":1}`)}, 4, 1) +
+		access.GroupMemorySize([]types.Value{types.Null()}, 4, 1) +
+		access.GroupMemorySize([]types.Value{types.JSONValue("[2]")}, 4, 1)
+	held += access.HashEntrySize([]types.Value{i(5)}) + access.HashEntrySize([]types.Value{i(6)}) + access.HashEntrySize([]types.Value{i(7)})
+	if peakMem != int64(held) || r.acct.Memory() != 0 {
+		t.Errorf("the Group peaked at %d bytes and left %d bytes, want %d and 0", peakMem, r.acct.Memory(), held)
 	}
 }
 
@@ -142,7 +152,7 @@ func TestAGroupGivesARowForEachGroup(t *testing.T) {
 // no row. A Group stops when its receiver takes no more row.
 func TestAGroupWithNoKeysGivesOneRow(t *testing.T) {
 	got, err := runGroup(t, newRunOf(t), groupOf(t, "SELECT count(*) AS c, sum(v) AS s FROM t"))
-	if want := "0,NULL/" + strconv.Itoa(access.ValuesSize([]types.Value{types.Int64Value(0), types.Null()})); err != nil || !slices.Equal(got, []string{want}) {
+	if want := "0,NULL/" + strconv.Itoa(access.ValuesMemorySize([]types.Value{types.Int64Value(0), types.Null()})); err != nil || !slices.Equal(got, []string{want}) {
 		t.Errorf("the Group with no keys of no row = %v with %q, want the row %s", err, got, want)
 	}
 	got, err = runGroup(t, newRunOf(t), groupOf(t, "SELECT count(*) AS c FROM t GROUP BY v"))
@@ -244,7 +254,7 @@ func TestADistinctPassesEachRowOnce(t *testing.T) {
 	n := &plan.Distinct{Input: fixed(1, 2, 1, 3, 2)}
 	held := int64(0)
 	for _, v := range []int64{1, 2, 3} {
-		held += int64(access.ValuesSize([]types.Value{types.Int64Value(v)}))
+		held += int64(access.HashEntrySize([]types.Value{types.Int64Value(v)}))
 	}
 	if got := collect(t, r, n); !slices.Equal(got, []string{"1/10", "2/10", "3/10"}) || r.acct.Memory() != held {
 		t.Errorf("the Distinct passes %q and holds %d bytes, want 1, 2, and 3, and %d bytes", got, r.acct.Memory(), held)
@@ -269,7 +279,7 @@ func reasonOf(err error) reasons.Error {
 // working memory held, percentile of three values runs, and of four values
 // fails with SIZE_LIMIT_EXCEEDED at the fourth. A NULL is no value.
 func TestAGroupCountsTheValuesThatPercentileKeeps(t *testing.T) {
-	const others = account.MemoryMax - 3*8
+	others := account.MemoryMax - access.GroupMemorySize(nil, 1, 0) - 3*8
 	for _, c := range []struct {
 		vs     []*int64
 		passed int
@@ -301,7 +311,7 @@ func TestAGroupCountsTheValuesThatPercentileKeeps(t *testing.T) {
 		case !c.fails && (err != nil || !slices.Equal(got, []float64{2})):
 			t.Errorf("percentile of %d rows = %v with %v, want the median 2", len(c.vs), err, got)
 		}
-		if r.acct.Memory() != others {
+		if r.acct.Memory() != int64(others) {
 			t.Errorf("after percentile of %d rows, the statement holds %d bytes, want %d", len(c.vs), r.acct.Memory(), int64(others))
 		}
 	}

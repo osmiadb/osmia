@@ -228,7 +228,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 				if err != nil || !ok {
 					return err
 				}
-				more, err := fn(access.Row{Values: values}, access.ValuesSize(values))
+				more, err := fn(access.Row{Values: values}, access.ValuesMemorySize(values))
 				if err == nil && !more {
 					err = errEnough
 				}
@@ -440,7 +440,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok
 	}
 
 	// Reverse (prev_page_token) key-order scan: buffer projected rows in
-	// statement_memory (counted by access.ValuesSize), reverse into ORDER BY
+	// statement_memory (counted by access.CollectedRowSize), reverse into ORDER BY
 	// order, then release each row from revScope before emitting to out so
 	// ExecuteTx/Transaction collected does not double-count.
 	revScope := r.acct.Scope()
@@ -467,7 +467,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok
 		if err != nil {
 			return access.PageStop, err
 		}
-		sz := access.ValuesSize(proj)
+		sz := access.CollectedRowSize(proj)
 		if err := revScope.Hold(sz); err != nil {
 			return access.PageStop, err
 		}
@@ -699,7 +699,7 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedP
 		if err != nil {
 			return access.PageStop, err
 		}
-		sz := access.ValuesSize(proj)
+		sz := access.CollectedRowSize(proj)
 		if err := revScope.Hold(sz); err != nil {
 			return access.PageStop, err
 		}
@@ -895,9 +895,10 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 				}
 			}
 		}
-		cand := held{row: row.Values, keys: keys, size: size}
+		heldSize := access.SortRowOverhead + access.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, keys)
+		cand := held{row: row.Values, keys: keys, size: heldSize}
 		if uint64(len(h)) < maxHeap {
-			if err := heapScope.Hold(size); err != nil {
+			if err := heapScope.Hold(heldSize); err != nil {
 				return false, err
 			}
 			h = append(h, cand)
@@ -909,7 +910,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 		}
 		evicted := h[0].size
 		heapScope.ReleaseBytes(evicted)
-		if err := heapScope.Hold(size); err != nil {
+		if err := heapScope.Hold(heldSize); err != nil {
 			_ = heapScope.Hold(evicted)
 			return false, err
 		}
@@ -981,7 +982,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 		if err != nil {
 			return 0, PageTokens{}, err
 		}
-		sz := access.ValuesSize(proj)
+		sz := access.CollectedRowSize(proj)
 		if err := revScope.Hold(sz); err != nil {
 			return 0, PageTokens{}, err
 		}
@@ -1017,6 +1018,21 @@ func evalOrderValues(order []bind.SortKey, row []types.Value, env *bind.Env) ([]
 		vals[i] = v
 	}
 	return vals, nil
+}
+
+// orderKeysMemorySize returns the in-memory size of the evaluated ORDER BY
+// keys held by a heap entry: ValueSlotBytes for column references and full
+// ValueMemorySize for computed expressions.
+func orderKeysMemorySize(order []bind.SortKey, keys []types.Value) int {
+	n := 0
+	for i, k := range order {
+		if k.Value.Slot < 0 {
+			n += access.ValueMemorySize(keys[i])
+		} else {
+			n += access.ValueSlotBytes
+		}
+	}
+	return n
 }
 
 func projectPageRow(pp *plan.PagePlan, row, orderVals []types.Value, env *bind.Env) ([]types.Value, error) {

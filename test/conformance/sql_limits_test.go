@@ -14,17 +14,14 @@ import (
 )
 
 // The tests in this file check the limits of the size of a row and of the
-// working memory of a statement at their boundary values. Both count the
-// encoded bytes that the server computes in one place, so the tests compute
-// them with the same encoding.
+// working memory of a statement at their boundary values.
 
 const (
 	// rowMaxBytes is the limit of the size of a row, counted in the bytes
 	// of the encoded value of the row.
 	rowMaxBytes = 32 << 20
 	// statementMemoryMaxBytes is the limit of the working memory of one
-	// statement, counted in the bytes of the key and the value of each row
-	// that the statement holds to sort the rows.
+	// statement.
 	statementMemoryMaxBytes = 64 << 20
 )
 
@@ -76,6 +73,38 @@ func blobBody(t *testing.T, tbl *catalog.Table, id int64, letter string, size in
 	}
 }
 
+// blobRowMemorySize returns the in-memory row size of a row of blobs.
+func blobRowMemorySize(t *testing.T, tbl *catalog.Table, id int64, body string) int {
+	t.Helper()
+	vals := []types.Value{types.Int64Value(id), types.StringValue(body)}
+	k, v, err := access.Table{Def: tbl}.EncodeRow(vals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return access.RowMemorySize(len(k)+len(v), vals)
+}
+
+// blobBodyForMemory returns a body of the letter letter for the row id of
+// blobs such that its RowMemorySize is exactly size bytes.
+func blobBodyForMemory(t *testing.T, tbl *catalog.Table, id int64, letter string, size int) string {
+	t.Helper()
+	n := size - 2*access.ValueSlotBytes
+	if n < 0 {
+		t.Fatalf("no body gives the row %d memory size %d", id, size)
+	}
+	body := strings.Repeat(letter, n)
+	if got := blobRowMemorySize(t, tbl, id, body); got != size {
+		t.Fatalf("row %d memory size = %d, want %d", id, got, size)
+	}
+	return body
+}
+
+// sortBlobRowSize returns the bytes that Sort holds for a row of blobs with
+// one ORDER BY column from the row.
+func sortBlobRowSize(rowMem int) int {
+	return access.SortRowOverhead + rowMem + access.ValueSlotBytes
+}
+
 // A row whose value has exactly 32 MiB is written by INSERT and by UPDATE.
 // A row with one byte more fails with SIZE_LIMIT_EXCEEDED and limit=row, and
 // the failed batch writes nothing.
@@ -121,11 +150,9 @@ func TestASortOverTheWorkingMemoryLimitFails(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			tbl := blobsTable(t)
 			first := blobBody(t, tbl, 1, "a", rowMaxBytes, false)
-			k1, v1, err := access.Table{Def: tbl}.EncodeRow([]types.Value{types.Int64Value(1), types.StringValue(first)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			second := blobBody(t, tbl, 2, "b", statementMemoryMaxBytes-len(k1)-len(v1)-idsSize(1, 2), true)
+			s1 := blobRowMemorySize(t, tbl, 1, first)
+			secondMem := statementMemoryMaxBytes - sortBlobRowSize(s1) - (access.SortRowOverhead + access.ValueSlotBytes) - idsSize(1, 2)
+			second := blobBodyForMemory(t, tbl, 2, "b", secondMem)
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createBlobs))
@@ -166,23 +193,20 @@ func TestTheRowsThatAStatementCollectsCountInTheWorkingMemory(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			tbl := blobsTable(t)
 			first := blobBody(t, tbl, 1, "a", rowMaxBytes, false)
-			k1, v1, err := access.Table{Def: tbl}.EncodeRow([]types.Value{types.Int64Value(1), types.StringValue(first)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			s1 := len(k1) + len(v1)
+			s1 := blobRowMemorySize(t, tbl, 1, first)
 			// The rows 1 and 2 have 64 MiB together, and the rows 1 and 3 one
 			// byte more: as a DELETE holds them, or, with second and third,
-			// with their ids in the result of a SELECT.
-			second := blobBody(t, tbl, 2, "b", statementMemoryMaxBytes-s1-idsSize(1, 2), true)
-			third := blobBody(t, tbl, 3, "c", statementMemoryMaxBytes-s1-idsSize(1, 3)+1, true)
-			secondDeleted := blobBody(t, tbl, 2, "d", statementMemoryMaxBytes-s1, true)
-			thirdDeleted := blobBody(t, tbl, 3, "e", statementMemoryMaxBytes-s1+1, true)
+			// as ORDER BY holds them with their ids in the result of a SELECT.
+			sortOverhead := access.SortRowOverhead + access.ValueSlotBytes
+			second := blobBodyForMemory(t, tbl, 2, "b", statementMemoryMaxBytes-sortBlobRowSize(s1)-sortOverhead-idsSize(1, 2))
+			third := blobBodyForMemory(t, tbl, 3, "c", statementMemoryMaxBytes-sortBlobRowSize(s1)-sortOverhead-idsSize(1, 3)+1)
+			secondDeleted := blobBodyForMemory(t, tbl, 2, "d", statementMemoryMaxBytes-s1)
+			thirdDeleted := blobBodyForMemory(t, tbl, 3, "e", statementMemoryMaxBytes-s1+1)
 			// An UPDATE of the row 1 to the body at holds 64 MiB: the row
 			// before and the row after. The body over makes the row after one
 			// byte larger.
-			at := blobBody(t, tbl, 1, "u", statementMemoryMaxBytes-s1-len(k1), false)
-			over := blobBody(t, tbl, 1, "v", statementMemoryMaxBytes-s1-len(k1)+1, false)
+			at := blobBodyForMemory(t, tbl, 1, "u", statementMemoryMaxBytes-s1)
+			over := blobBodyForMemory(t, tbl, 1, "v", statementMemoryMaxBytes-s1+1)
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createBlobs))
@@ -226,7 +250,7 @@ func TestTheRowsThatAStatementCollectsCountInTheWorkingMemory(t *testing.T) {
 func idsSize(ids ...int64) int {
 	n := 0
 	for _, id := range ids {
-		n += access.ValuesSize([]types.Value{types.Int64Value(id)})
+		n += access.CollectedRowSize([]types.Value{types.Int64Value(id)})
 	}
 	return n
 }
@@ -249,15 +273,15 @@ func TestBitmapCombinationOverWorkingMemoryLimitFails(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			tbl := blobsTable(t)
 			first := blobBody(t, tbl, 1, "a", rowMaxBytes, false)
-			k1, v1, err := access.Table{Def: tbl}.EncodeRow([]types.Value{types.Int64Value(1), types.StringValue(first)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			// Leave 128 B below 64 MiB: enough for the outer sort and two tiny
-			// (INT64, BOOL) result rows in ExecuteTx, but smaller than the
-			// RoaringBitmaps built for 100 matching rows across two indexes.
-			tight := blobBody(t, tbl, 2, "b", statementMemoryMaxBytes-len(k1)-len(v1)-128, true)
-			roomy := blobBody(t, tbl, 2, "b", statementMemoryMaxBytes-len(k1)-len(v1)-8192, true)
+			s1 := blobRowMemorySize(t, tbl, 1, first)
+			// Leave 128 B below 64 MiB after the outer sort and two (INT64, BOOL)
+			// result rows in ExecuteTx: enough when bitmaps are empty, but smaller
+			// than the RoaringBitmaps built for 300 matching rows across two indexes.
+			resultRows := 2 * access.CollectedRowSize([]types.Value{types.Int64Value(0), types.BoolValue(false)})
+			sortOverhead := access.SortRowOverhead + access.ValueSlotBytes
+			base := statementMemoryMaxBytes - sortBlobRowSize(s1) - sortOverhead - resultRows
+			tight := blobBodyForMemory(t, tbl, 2, "b", base-128)
+			roomy := blobBodyForMemory(t, tbl, 2, "b", base-8192)
 
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

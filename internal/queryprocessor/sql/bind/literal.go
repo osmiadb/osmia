@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
@@ -511,12 +512,16 @@ func literalType(w types.Type, kind types.Kind, want expect, fits func(types.Typ
 }
 
 // checked returns v, the value of the literal what at the offset at, of the
-// type typ. When check is true, it checks v against typ first.
+// type typ. When check is true, it checks v against typ first. It also enforces
+// the computed-value size limit on the constructed composite value.
 func checked(v types.Value, typ types.Type, check bool, what string, at int) (types.Value, error) {
 	if check {
 		if err := typ.Check(v); err != nil {
 			return types.Value{}, inLiteral(err, what, at)
 		}
+	}
+	if err := checkComputed(access.ValueMemorySize(v), what, at); err != nil {
+		return types.Value{}, err
 	}
 	return v, nil
 }
@@ -671,6 +676,11 @@ func (b *binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 		}
 		if v, err = conv(v); err != nil {
 			return types.Value{}, inLiteral(err, "CAST", e.At)
+		}
+		if !v.IsNull() {
+			if err := checkComputed(access.ValueMemorySize(v), "CAST", e.At); err != nil {
+				return types.Value{}, err
+			}
 		}
 		return v, nil
 	}, x), nil

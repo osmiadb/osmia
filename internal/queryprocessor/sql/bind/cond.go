@@ -505,7 +505,7 @@ func (b *binder) compileConcat(e *syntax.Chain, sc *scope) (*Expr, error) {
 				}
 				size += len(parts[i])
 				if i > 0 {
-					if err := checkComputed(access.BytesSize(size), "the operator || before the operand", e.Terms[i].Pos()); err != nil {
+					if err := checkComputed(access.BytesMemorySize(size), "the operator || before the operand", e.Terms[i].Pos()); err != nil {
 						return types.Value{}, err
 					}
 				}

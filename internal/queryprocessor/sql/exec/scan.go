@@ -67,7 +67,7 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 			case len(vs) == 0:
 				return access.Range{}, false, nil
 			case len(vs) > 1:
-				if err := acct().Hold(access.ValuesSize(vs)); err != nil {
+				if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
 					return access.Range{}, false, err
 				}
 			}
@@ -135,7 +135,7 @@ func equalValues(xs []*bind.Expr, left []types.Value, env *bind.Env, acct func()
 	}
 	vs = buf.values[first:len(buf.values):len(buf.values)]
 	if len(xs) > 1 {
-		if err := acct().Hold(access.ValuesSize(vs)); err != nil {
+		if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
 			return nil, false, err
 		}
 	}
@@ -190,7 +190,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			vs[i] = v
 		}
 		if len(vs) > 1 {
-			if err := acct().Hold(access.ValuesSize(vs)); err != nil {
+			if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
 				return nil, err
 			}
 		}
@@ -205,7 +205,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			vs = append(vs, types.Null())
 		}
 		if len(vs) > 1 {
-			if err := acct().Hold(access.ValuesSize(vs)); err != nil {
+			if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
 				return nil, err
 			}
 		}
@@ -254,7 +254,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 		}
 		vs := v.Elems()
 		if len(vs) > 1 {
-			if err := acct().Hold(access.ValuesSize(vs)); err != nil {
+			if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
 				return nil, err
 			}
 		}

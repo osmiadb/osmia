@@ -69,7 +69,7 @@ func rangeOf(t *testing.T, where string) plan.Range {
 // condition of one value counts nothing.
 func TestTheValuesOfAnInCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 	list := []types.Value{types.Int64Value(1), types.Int64Value(2), types.Int64Value(3)}
-	size := access.ValuesSize(list)
+	size := access.ValuesMemorySize(list)
 	r := rangeOf(t, "a IN (1, 2, 3) AND b = 4")
 	for _, c := range []struct {
 		held int
@@ -252,7 +252,7 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 // memory runs, and one more byte fails with SIZE_LIMIT_EXCEEDED.
 func TestTheElementsOfHasAnyCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 	list := []types.Value{types.StringValue("x"), types.StringValue("y")}
-	size := access.ValuesSize(list)
+	size := access.ValuesMemorySize(list)
 	bp := bitmapPlanOf(t, "has_any(e, ARRAY['x', 'y'])")
 	for _, c := range []struct {
 		held int

@@ -17,7 +17,7 @@ func init() { register((*run).distinct) }
 func (r *run) distinct(n *plan.Distinct, env *bind.Env, left []types.Value, out emit) error {
 	seen := rowSet{seed: maphash.MakeSeed(), rows: map[uint64][][]types.Value{}}
 	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
-		added, err := seen.add(r, row)
+		added, err := seen.add(r, r.acct, row)
 		if err != nil || !added {
 			return err == nil, err
 		}

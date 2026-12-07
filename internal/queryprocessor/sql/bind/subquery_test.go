@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -135,6 +136,7 @@ func inWith(t *testing.T, sql string, x types.Value, rows [][]types.Value, w Wor
 func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 	i, null := types.Int64Value, types.Null()
 	ints := [][]types.Value{{i(1)}, {i(1)}, {null}, {i(2)}, {null}, {i(1)}, {i(3)}}
+	wantIntHolds := 4 * (access.HashEntryOverhead + access.ValueSlotBytes)
 	for _, c := range []struct {
 		x    types.Value
 		want types.Value
@@ -143,12 +145,13 @@ func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 		{i(5), null},
 	} {
 		v, runner, err := inWith(t, "SELECT ? IN (SELECT id FROM u) AS v", c.x, ints, unlimited{})
-		if err != nil || !types.Equal(v, c.want) || runner.holds != 40 {
-			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and 40", c.x, v, err, runner.holds, c.want)
+		if err != nil || !types.Equal(v, c.want) || runner.holds != wantIntHolds {
+			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and %d", c.x, v, err, runner.holds, c.want, wantIntHolds)
 		}
 	}
 	pair := func(a, b types.Value) types.Value { return types.StructValue([]types.Value{a, b}) }
 	pairs := [][]types.Value{{pair(i(1), i(1))}, {pair(i(2), null)}, {pair(i(2), null)}, {pair(i(3), i(3))}}
+	wantPairHolds := 3 * (access.HashEntryOverhead + 3*access.ValueSlotBytes)
 	for _, c := range []struct {
 		x    types.Value
 		want types.Value
@@ -160,8 +163,8 @@ func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 		{pair(i(4), null), types.BoolValue(false)},
 	} {
 		v, runner, err := inWith(t, "SELECT ? IN (SELECT STRUCT(id AS a, ref AS b) FROM u) AS v", c.x, pairs, unlimited{})
-		if err != nil || !types.Equal(v, c.want) || runner.holds != 30 {
-			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and 30", c.x, v, err, runner.holds, c.want)
+		if err != nil || !types.Equal(v, c.want) || runner.holds != wantPairHolds {
+			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and %d", c.x, v, err, runner.holds, c.want, wantPairHolds)
 		}
 	}
 }

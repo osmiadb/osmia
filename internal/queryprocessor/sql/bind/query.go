@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -80,21 +81,11 @@ func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 // target at the end of ORDER BY using the direction of the last explicit ORDER
 // BY item.
 func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
-	switch {
-	case len(q.OrderBy) == 0:
+	if len(q.OrderBy) == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires ORDER BY")
-	case q.Limit != nil:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have LIMIT")
-	case len(q.Unions) > 0:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have UNION")
-	case q.Selects[0].Distinct:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have DISTINCT")
-	case len(q.Selects[0].GroupBy) > 0 || q.Selects[0].Having != nil:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have GROUP BY or HAVING")
-	case q.Selects[0].From == nil:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires FROM a single table")
-	case q.Selects[0].From.Unnest != nil:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have unnest in FROM")
+	}
+	if err := CheckPageShape(q); err != nil {
+		return nil, err
 	}
 	sc := newScope(nil)
 	sc.level.items = q.Selects[0].From.Items()
@@ -106,9 +97,6 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		return nil, err
 	}
 	out := sel.query
-	if out.Grouped() {
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot use aggregate functions")
-	}
 	if len(out.From) != 1 {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires FROM a single table")
 	}
@@ -171,6 +159,43 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		})
 	}
 	return &Select{Query: *out, Paginated: true}, nil
+}
+
+// CheckPageShape fails with INVALID_REQUEST when the shape of the query q
+// takes no pagination with any ORDER BY: it has LIMIT, UNION, DISTINCT,
+// GROUP BY, HAVING, or an item that calls an aggregate function, it has no
+// FROM, or it reads unnest, a system view, or a query of its WITH. It reads
+// only the syntax of q, so that a client can tell such a query before it
+// sends it.
+func CheckPageShape(q *syntax.Query) error {
+	sel := q.Selects[0]
+	switch {
+	case q.Limit != nil:
+		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have LIMIT")
+	case len(q.Unions) > 0:
+		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have UNION")
+	case sel.Distinct:
+		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have DISTINCT")
+	case len(sel.GroupBy) > 0 || sel.Having != nil:
+		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have GROUP BY or HAVING")
+	case slices.ContainsFunc(sel.Items, func(item *syntax.SelectItem) bool { return item.Expr != nil && callsAggregate(item.Expr) }):
+		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot use aggregate functions")
+	case sel.From == nil:
+		return dberr.New(reasons.InvalidRequest, "a paginated SELECT requires FROM a single table")
+	case sel.From.Unnest != nil:
+		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have unnest in FROM")
+	}
+	name, ok := sel.From.First.(*syntax.TableName)
+	if !ok {
+		return nil
+	}
+	if s := name.Name.Schema; s != nil && s.Name == catalog.SystemName {
+		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read a system view")
+	}
+	if name.Name.Schema == nil && slices.ContainsFunc(q.With, func(c *syntax.CTE) bool { return c.Name.Name == name.Name.Name.Name }) {
+		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read a query of WITH in FROM")
+	}
+	return nil
 }
 
 // everyTenantPage returns the error of a paginated SELECT that reads the

@@ -101,7 +101,7 @@ jobs:
           }
           case "${{ matrix.part }}" in
             units)
-              packages=$(go list -tags osmiatest ./... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$')
+              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$')
               stress 13m 25m -race -count=5 -tags osmiatest $packages ;;
             recovery)
               stress 12m 25m -race -count=5 -tags osmiatest ./test/recovery ;;

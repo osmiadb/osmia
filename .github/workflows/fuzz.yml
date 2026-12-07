@@ -3,7 +3,9 @@ name: fuzz
 # The fuzz run looks for new inputs that break a fuzz target. The tests of
 # ci.yml run only the saved inputs of each target, in testdata/fuzz. This
 # workflow partitions all fuzz targets across parallel shards and runs each
-# target for a fixed time. No pull request waits for it.
+# target for a fixed time on the test-only build (-tags osmiatest) so storage
+# and engine invariant self-checks are active during fuzzing. No pull request
+# waits for it.
 #
 # A shard that fails here found an input that breaks a target, or failed to
 # run its targets. Go writes a breaking input to testdata/fuzz of the package
@@ -43,11 +45,12 @@ jobs:
       # The time for which each target runs.
       FUZZTIME: 3m
       SHARDS: "8"
+      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go
         with:
-          kind: test-release
+          kind: test-osmiatest
           save: "false"
       - name: Run the fuzz targets of this shard for a fixed time
         env:
@@ -71,7 +74,7 @@ jobs:
           while IFS= read -r dir <&3; do
             # go test takes a directory as a package only after "./".
             dir="./${dir#./}"
-            listed=$(go test -list '^Fuzz' "$dir" < /dev/null)
+            listed=$(go test -tags osmiatest -list '^Fuzz' "$dir" < /dev/null)
             printf '%s\n' "$listed" | awk -v dir="$dir" '/^Fuzz/ { print dir "\t" $0 }' >> "$pairs"
           done 3< "$dirs"
           LC_ALL=C sort -u -o "$pairs" "$pairs"
@@ -88,7 +91,7 @@ jobs:
           while IFS=$'\t' read -r dir target <&3; do
             if [ $((index % SHARDS)) -eq "$SHARD" ]; then
               echo "::group::$dir $target"
-              if ! go test -run '^$' -fuzz "^$target\$" -fuzztime "$FUZZTIME" "$dir" < /dev/null; then
+              if ! go test -tags osmiatest -run '^$' -fuzz "^$target\$" -fuzztime "$FUZZTIME" "$dir" < /dev/null; then
                 status=1
                 printf '%s\t%s\n' "$target" "$dir" >> "$failed"
               fi

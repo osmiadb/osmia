@@ -353,15 +353,15 @@ func readDirectory(b []byte, h *header, start, end, rows uint64) ([]rowGroup, er
 		return nil, fmt.Errorf("the directory has %d row groups for %d rows", n, rows)
 	}
 	at := start
-	next := func(ref chunkRef, what string) {
+	next := func(ref chunkRef, maxRaw uint32, what string) {
 		switch {
 		case r.err != nil:
 		case ref.off != at:
 			r.fail("the %s chunk starts at the offset %d, and the chunk before it ends at %d", what, ref.off, at)
 		case ref.size <= 4 || uint64(ref.size) > end-at:
 			r.fail("the %s chunk has %d bytes, outside its file", what, ref.size)
-		case ref.raw > chunkRawMax:
-			r.fail("the %s chunk has %d raw bytes, more than %d", what, ref.raw, chunkRawMax)
+		case ref.raw > maxRaw:
+			r.fail("the %s chunk has %d raw bytes, more than %d", what, ref.raw, maxRaw)
 		default:
 			at += uint64(ref.size)
 		}
@@ -392,12 +392,12 @@ func readDirectory(b []byte, h *header, start, end, rows uint64) ([]rowGroup, er
 				r.fail("a row group has a lowest tenant ID above its highest one")
 			}
 			g.tenants = r.ref()
-			next(g.tenants, "tenant")
+			next(g.tenants, chunkRawMax, "tenant")
 		}
 		g.seqs = r.ref()
-		next(g.seqs, "sequence")
+		next(g.seqs, 1+8*uint32(g.rows), "sequence")
 		g.lsns = r.ref()
-		next(g.lsns, "LSN")
+		next(g.lsns, 1+8*uint32(g.rows), "LSN")
 		g.cols = make([]colMeta, len(h.cols))
 		for j := range g.cols {
 			if r.err != nil {
@@ -410,11 +410,11 @@ func readDirectory(b []byte, h *header, start, end, rows uint64) ([]rowGroup, er
 			}
 			if c.nonNull > 0 {
 				c.values = r.ref()
-				next(c.values, "value")
+				next(c.values, maxRawBytes(h.cols[j].Kind, c.nonNull), "value")
 			}
 			if c.nonNull < g.rows {
 				c.validity = r.ref()
-				next(c.validity, "validity")
+				next(c.validity, uint32(packedLen(g.rows, 1)), "validity")
 			}
 			zf := r.take(1)
 			if zf != nil {
@@ -425,7 +425,7 @@ func readDirectory(b []byte, h *header, start, end, rows uint64) ([]rowGroup, er
 			}
 			if c.zone {
 				c.min, c.max = r.bytes(zoneKeyMax), r.bytes(zoneKeyMax)
-				if r.err == nil && (bytes.Compare(c.min, c.max) > 0 || c.nonNull == 0 || !ordered(h.cols[j].Kind)) {
+				if r.err == nil && (bytes.Compare(c.min, c.max) > 0 || c.nonNull == 0 || !ordered(h.cols[j].Kind) || (c.maxShort && len(c.max) != zoneKeyMax)) {
 					r.fail("a zone map is not valid for its column")
 				}
 			}
@@ -494,10 +494,24 @@ func readFooter(b []byte, size int64) (footer, error) {
 		dirCRC: binary.LittleEndian.Uint32(b[12:]),
 		rows:   binary.LittleEndian.Uint64(b[16:]),
 	}
-	if f.dirOff > uint64(size) || uint64(f.dirLen) != uint64(size)-footerSize-f.dirOff || f.rows == 0 {
+	if size < footerSize || f.dirOff > uint64(size)-footerSize || uint64(f.dirLen) != uint64(size)-footerSize-f.dirOff || f.rows == 0 {
 		return footer{}, fmt.Errorf("the footer of a file of %d bytes gives a directory of %d bytes at the offset %d for %d rows, which does not fit the file", size, f.dirLen, f.dirOff, f.rows)
 	}
 	return f, nil
+}
+
+// maxRawBytes returns the largest raw byte length of a chunk holding n values
+// of kind.
+func maxRawBytes(kind uint8, n int) uint32 {
+	switch kind {
+	case kindInt64, kindTimestamp, kindDate, kindInterval, kindUint64, kindFloat64:
+		return 1 + 8*uint32(n)
+	case kindDecimal, kindUUID:
+		return 16 * uint32(n)
+	case kindBool:
+		return uint32(packedLen(n, 1))
+	}
+	return chunkRawMax
 }
 
 // appendChunk appends the chunk of raw to b: its zstd frame and the CRC-32C
@@ -512,6 +526,9 @@ func appendChunk(c *codecs, b []byte, off uint64, raw []byte) ([]byte, chunkRef)
 // openChunk checks the CRC-32C of the chunk b, the bytes of ref, and returns
 // its raw bytes.
 func openChunk(c *codecs, b []byte, ref chunkRef) ([]byte, error) {
+	if len(b) < 4 {
+		return nil, fmt.Errorf("the chunk at the offset %d has %d bytes, fewer than a checksum", ref.off, len(b))
+	}
 	frame := b[:len(b)-4]
 	if got, want := binary.LittleEndian.Uint32(b[len(b)-4:]), crc32.Checksum(frame, crcTable); got != want {
 		return nil, fmt.Errorf("the chunk at the offset %d has the CRC-32C %#x, and its bytes have %#x", ref.off, got, want)
@@ -585,7 +602,14 @@ func encodeRowGroup(cs *codecs, b []byte, off uint64, h *header, rows []Row) ([]
 		}
 		c.zone, c.maxShort, c.min, c.max = zoneOf(col.Kind, values)
 		if col.Indexed {
-			f := binaryfuse.BuildKeys(values)
+			keys := values
+			if col.Kind == kindFloat64 {
+				keys = make([][]byte, len(values))
+				for i, p := range values {
+					keys[i] = filterKey(col.Kind, p)
+				}
+			}
+			f := binaryfuse.BuildKeys(keys)
 			c.filter = binaryfuse.Append(nil, f)
 		}
 	}
@@ -629,7 +653,7 @@ func decodeRowGroup(h *header, g *rowGroup, want func(j int) bool, read func(chu
 		if err != nil {
 			return nil, err
 		}
-		if d.tenants, err = readStrings(raw, g.rows, make([][]byte, 0, g.rows)); err != nil {
+		if d.tenants, err = readStrings(raw, g.rows, nil); err != nil {
 			return nil, err
 		}
 		if !bytes.Equal(appendStrings(nil, d.tenants, true), raw) {
@@ -721,7 +745,7 @@ func readIntChunk(ref chunkRef, n int, read func(chunkRef) ([]byte, error)) ([]u
 	if err != nil {
 		return nil, err
 	}
-	vs, err := readInts(raw, n, make([]uint64, 0, n))
+	vs, err := readInts(raw, n, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -111,10 +111,13 @@ func decodeLayout(key, value []byte) (uint64, *layout, error) {
 		return 0, nil, bad("the version is not known")
 	}
 	n, k := binary.Uvarint(value[1:])
-	if k <= 0 || n > columnsMax {
+	if k <= 0 || k != uvarintLen(n) || n > columnsMax {
 		return 0, nil, bad("the number of the columns is not valid")
 	}
 	r := &dirReader{b: value[1+k:]}
+	if uint64(len(r.b)) < 7*n {
+		return 0, nil, bad("the value ends before its columns")
+	}
 	l := &layout{cols: make([]layoutColumn, 0, n)}
 	for i := range n {
 		id := r.u32()

@@ -164,7 +164,9 @@ func appendFloats(b []byte, vs []uint64) []byte {
 // readFloats reads the bits of n FLOAT64 values from b, which holds exactly
 // their encoding, into out.
 func readFloats(b []byte, n int, out []uint64) ([]uint64, error) {
-	out = out[:0]
+	if n < 0 {
+		return nil, fmt.Errorf("the FLOAT64 values have the count %d, which is negative", n)
+	}
 	if len(b) == 0 {
 		return nil, fmt.Errorf("the FLOAT64 values have no mode")
 	}
@@ -173,6 +175,11 @@ func readFloats(b []byte, n int, out []uint64) ([]uint64, error) {
 	case alpRaw:
 		if len(b) != 8*n {
 			return nil, fmt.Errorf("the raw FLOAT64 values of %d rows have %d bytes, and they have %d", n, len(b), 8*n)
+		}
+		if cap(out) < n {
+			out = make([]uint64, 0, n)
+		} else {
+			out = out[:0]
 		}
 		for i := range n {
 			out = append(out, binary.LittleEndian.Uint64(b[8*i:]))
@@ -199,35 +206,43 @@ func readFloats(b []byte, n int, out []uint64) ([]uint64, error) {
 	if len(b) < pl {
 		return nil, fmt.Errorf("the scaled FLOAT64 values of %d rows have %d bytes for their integers, fewer than %d", n, len(b), pl)
 	}
-	packed, err := readPacked(b[:pl], n, width, make([]uint64, 0, n))
-	if err != nil {
-		return nil, err
-	}
-	b = b[pl:]
-	count, m := binary.Uvarint(b)
+	rest := b[pl:]
+	count, m := binary.Uvarint(rest)
 	if m <= 0 || count > uint64(n) {
 		return nil, fmt.Errorf("the scaled FLOAT64 values of %d rows have no valid number of exceptions", n)
 	}
-	b = b[m:]
+	rest = rest[m:]
+	if uint64(len(rest)) < 9*count {
+		return nil, fmt.Errorf("the %d exceptions of the scaled FLOAT64 values have %d bytes, fewer than %d", count, len(rest), 9*count)
+	}
+	packed, err := readPacked(b[:pl], n, width, nil)
+	if err != nil {
+		return nil, err
+	}
 	positions := make([]int, 0, count)
 	prev := -1
 	for range count {
-		gap, m := binary.Uvarint(b)
+		gap, m := binary.Uvarint(rest)
 		if m <= 0 || gap >= uint64(n) || uint64(prev)+1+gap >= uint64(n) {
 			return nil, fmt.Errorf("the scaled FLOAT64 values of %d rows have an exception outside the rows", n)
 		}
 		prev += 1 + int(gap)
 		positions = append(positions, prev)
-		b = b[m:]
+		rest = rest[m:]
 	}
-	if uint64(len(b)) != 8*count {
-		return nil, fmt.Errorf("the %d exceptions of the scaled FLOAT64 values have %d bytes, and they have %d", count, len(b), 8*count)
+	if uint64(len(rest)) != 8*count {
+		return nil, fmt.Errorf("the %d exceptions of the scaled FLOAT64 values have %d bytes, and they have %d", count, len(rest), 8*count)
+	}
+	if cap(out) < n {
+		out = make([]uint64, 0, n)
+	} else {
+		out = out[:0]
 	}
 	for i := range n {
 		out = append(out, alpDecode(base+int64(packed[i]), e, f))
 	}
 	for j, i := range positions {
-		out[i] = binary.LittleEndian.Uint64(b[8*j:])
+		out[i] = binary.LittleEndian.Uint64(rest[8*j:])
 	}
 	return out, nil
 }

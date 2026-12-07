@@ -34,6 +34,9 @@ func appendPacked(b []byte, vs []uint64, width uint8) []byte {
 // readPacked reads n values of width bits each from b, which has exactly
 // their bytes, into out.
 func readPacked(b []byte, n int, width uint8, out []uint64) ([]uint64, error) {
+	if n < 0 {
+		return nil, fmt.Errorf("a packed array has the count %d, which is negative", n)
+	}
 	if width > 64 {
 		return nil, fmt.Errorf("a packed array has values of %d bits, more than 64", width)
 	}
@@ -43,7 +46,11 @@ func readPacked(b []byte, n int, width uint8, out []uint64) ([]uint64, error) {
 	if n*int(width)%8 != 0 && b[len(b)-1]>>(n*int(width)%8) != 0 {
 		return nil, fmt.Errorf("a packed array has bits that are not zero after its last value")
 	}
-	out = out[:0]
+	if cap(out) < n {
+		out = make([]uint64, 0, n)
+	} else {
+		out = out[:0]
+	}
 	pos := 0
 	for range n {
 		var v uint64

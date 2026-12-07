@@ -172,14 +172,16 @@ func TestAPartDecodesAndEncodesToTheSameBytes(t *testing.T) {
 // FuzzDecodeCPart decodes bytes as a part file. A decoding that succeeds
 // writes the rows again to the same bytes. The metadata of a part, which a
 // read decodes before it reads a chunk, takes memory within a bound of the
-// input.
+// input on every input.
 func FuzzDecodeCPart(f *testing.F) {
 	f.Add(partFile(f))
+	for _, b := range craftedParts() {
+		f.Add(b)
+	}
+	f.Add(craftedHugeRawPart())
 	f.Fuzz(func(t *testing.T, b []byte) {
-		if _, err := DecodePartFile(b); err == nil {
-			return
-		}
 		fuzzcheck.Alloc(t, len(b), func() { _, _ = readMeta(&memFile{b: b}, int64(len(b))) })
+		_, _ = DecodePartFile(b)
 	})
 }
 

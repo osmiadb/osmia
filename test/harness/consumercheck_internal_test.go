@@ -441,3 +441,23 @@ func TestTheChecksOfTheConsumersTakeAnExpiryOverANAKOfAnUnknownOutcome(t *testin
 		t.Fatalf("the checks of the Consumers report %v for a delivery whose deadline passed, and a NAK of an unknown outcome", vs)
 	}
 }
+
+// A range of the state of a tenant, as PURGE TENANT deletes it, ends a
+// delivery whose ACK of an unknown outcome never ran.
+func TestTheChecksOfTheConsumersTakeARangeOverAnACKOfAnUnknownOutcome(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.c.consumes = append(h.c.consumes, ConsumeRecord{Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
+		Actions: []Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: SettleAck}}, Outcome: Unknown,
+	}})
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.now += 2e6
+	span, err := keyspace.ConsumerTenantStateSpan(testConsumer, tenantOfTest("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.entry(-1, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for a delivery that a range of its tenant ended", vs)
+	}
+}

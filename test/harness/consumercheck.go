@@ -661,7 +661,8 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		f := b.val.inflight
 		var wanted []string
 		switch {
-		case f.RetryWaiting:
+		case f.RetryWaiting, a.kind == ckOther && c.leftLegally(lsn, ev, ranged):
+			// A deletion of the event or of its tenant ends the delivery.
 		case a.kind == ckDLQ:
 			wanted = []string{SettleTerm, SettleNak}
 		case a.kind == ckOther:

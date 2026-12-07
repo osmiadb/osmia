@@ -785,15 +785,118 @@ func TestWideNullStructComputedValueLimit(t *testing.T) {
 
 	overSQL := fmt.Sprintf("SELECT length(ARRAY(SELECT s FROM t WHERE id <= %d)) AS n", fitCount+1)
 	err = Stream(tx, newMemAcct(t, nil), planSQL(t, tx, overSQL, nil, false), nil, &pageTestLeader{}, &sinkRows{})
+	wantComputedValueLimit(t, fmt.Sprintf("ARRAY of %d 256-NULL Structs", fitCount+1), err)
+}
+
+func wantComputedValueLimit(t *testing.T, label string, err error) {
+	t.Helper()
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok || e.Reason() != reasons.SizeLimitExceeded {
-		t.Fatalf("ARRAY of %d 256-NULL Structs: err = %v, want SIZE_LIMIT_EXCEEDED(computed_value)", fitCount+1, err)
+		t.Fatalf("%s: err = %v, want SIZE_LIMIT_EXCEEDED(computed_value)", label, err)
 	}
 	detail, uerr := connectproto.UnmarshalErrorDetail(e.Wire("t").Details()[0])
 	if uerr != nil {
 		t.Fatal(uerr)
 	}
 	if got := detail.(*errdetails.ErrorInfo).GetMetadata()["limit"]; got != "computed_value" {
-		t.Fatalf("limit metadata = %q, want computed_value", got)
+		t.Fatalf("%s: limit metadata = %q, want computed_value", label, got)
 	}
+}
+
+// CAST and map_keys must enforce the 32 MiB computed_value limit on their
+// produced value: a tiny JSON array of empty objects cast to Array(Struct)
+// with 256 nullable fields, a NUL-heavy string cast to JSON, and map_keys
+// over a large Map column all hit SIZE_LIMIT_EXCEEDED(computed_value) above
+// 32 MiB while succeeding at or below 32 MiB.
+func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
+	const (
+		computedMax  = 32 << 20
+		structFields = 256
+	)
+	// 1. CAST(JSON AS Array(Struct(f0 Nullable(INT64), ..., f255 Nullable(INT64))))
+	oneStructBytes := (1 + structFields) * access.ValueSlotBytes
+	fitCount := (computedMax - access.ValueSlotBytes) / oneStructBytes
+
+	var fieldDefs strings.Builder
+	for i := range structFields {
+		if i > 0 {
+			fieldDefs.WriteString(", ")
+		}
+		fmt.Fprintf(&fieldDefs, "f%d Nullable(INT64)", i)
+	}
+	castStructSQL := fmt.Sprintf("SELECT length(CAST(? AS Array(Struct(%s)))) AS n", fieldDefs.String())
+
+	makeEmptyObjJSON := func(n int) types.Value {
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString("{}")
+		}
+		b.WriteByte(']')
+		return types.JSONValue(b.String())
+	}
+
+	_, emptyTx := memTable(t, nil, [][]types.Value{{types.Int64Value(1)}})
+	atParam := []types.Value{makeEmptyObjJSON(fitCount)}
+	sink := &sinkRows{}
+	if err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castStructSQL, atParam, false), atParam, &pageTestLeader{}, sink); err != nil {
+		t.Fatalf("CAST JSON to %d 256-NULL Structs failed: %v", fitCount, err)
+	}
+	if sink.count != 1 {
+		t.Fatalf("CAST JSON at limit returned %d rows, want 1", sink.count)
+	}
+
+	overParam := []types.Value{makeEmptyObjJSON(fitCount + 1)}
+	err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castStructSQL, overParam, false), overParam, &pageTestLeader{}, &sinkRows{})
+	wantComputedValueLimit(t, "CAST JSON to 256-NULL Structs over 32 MiB", err)
+
+	// 2. CAST(ARRAY[STRING] AS JSON) expanding '\x00' -> '\u0000' (6x expansion).
+	const castJSONSQL = "SELECT CAST(ARRAY[?] AS JSON) IS NOT NULL AS ok"
+	atNul := []types.Value{types.StringValue(strings.Repeat("\x00", 5<<20))}
+	sink = &sinkRows{}
+	if err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castJSONSQL, atNul, false), atNul, &pageTestLeader{}, sink); err != nil {
+		t.Fatalf("CAST ARRAY[5 MiB NUL string] to JSON failed: %v", err)
+	}
+	overNul := []types.Value{types.StringValue(strings.Repeat("\x00", 6<<20))}
+	err = Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castJSONSQL, overNul, false), overNul, &pageTestLeader{}, &sinkRows{})
+	wantComputedValueLimit(t, "CAST ARRAY[6 MiB NUL string] to JSON over 32 MiB", err)
+
+	// 3. map_keys(m) over a Map(STRING, INT64) column that fits in a 32 MiB row
+	// but whose key array exceeds 32 MiB in ValueMemorySize.
+	mapType, err := types.MapOf(types.Of(types.String), types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := strings.Repeat("a", 3294)
+	buildMap := func(entries int) types.Value {
+		ks := make([]types.Value, entries)
+		vs := make([]types.Value, entries)
+		for i := range entries {
+			ks[i] = types.StringValue(fmt.Sprintf("%06d%s", i, pad))
+			vs[i] = types.Int64Value(int64(i))
+		}
+		mv, err := types.MapValue(ks, vs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mv
+	}
+	_, mapTx := memTable(t, []catalog.Column{{Name: "m", Type: mapType}}, [][]types.Value{
+		{types.Int64Value(1), buildMap(9000)},
+		{types.Int64Value(2), buildMap(10000)},
+	})
+	const mapKeysAtSQL = "SELECT length(map_keys(m)) AS n FROM t WHERE id = 1"
+	sink = &sinkRows{}
+	if err := Stream(mapTx, newMemAcct(t, nil), planSQL(t, mapTx, mapKeysAtSQL, nil, false), nil, &pageTestLeader{}, sink); err != nil {
+		t.Fatalf("map_keys at 9000 entries failed: %v", err)
+	}
+	if sink.count != 1 {
+		t.Fatalf("map_keys at limit returned %d rows, want 1", sink.count)
+	}
+	const mapKeysOverSQL = "SELECT length(map_keys(m)) AS n FROM t WHERE id = 2"
+	err = Stream(mapTx, newMemAcct(t, nil), planSQL(t, mapTx, mapKeysOverSQL, nil, false), nil, &pageTestLeader{}, &sinkRows{})
+	wantComputedValueLimit(t, "map_keys at 10000 entries over 32 MiB", err)
 }

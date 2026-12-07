@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -211,7 +212,11 @@ func (scalars) MapKeys(functions.Signature) scalarKernel {
 			for i := range keys {
 				keys[i], _ = m.Entry(i)
 			}
-			return types.ArrayValue(keys), nil
+			out := types.ArrayValue(keys)
+			if err := checkComputed(access.ValueMemorySize(out), "the function map_keys", c.at); err != nil {
+				return types.Value{}, err
+			}
+			return out, nil
 		})
 	}
 }

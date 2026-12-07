@@ -48,8 +48,7 @@ func BytesMemorySize(n int) int { return ValueSlotBytes + n }
 
 // ValueMemorySize returns the deterministic in-memory size of v: ValueSlotBytes
 // plus byte-slice payload for STRING/BYTES/JSON, plus the recursive sizes of
-// all elements, map entries, or struct fields (including NULL fields), plus any
-// attached cross-tenant ID.
+// all elements, map entries, or struct fields (including NULL fields).
 func ValueMemorySize(v types.Value) int {
 	n := ValueSlotBytes
 	if v.IsNull() {
@@ -79,9 +78,6 @@ func ValueMemorySize(v types.Value) int {
 			n += ValueMemorySize(f)
 		}
 		return n
-	}
-	if tid, ok := v.Tenant(); ok {
-		n += ValueSlotBytes + len(tid)
 	}
 	return n
 }

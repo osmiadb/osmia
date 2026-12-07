@@ -677,6 +677,11 @@ func (b *binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 		if v, err = conv(v); err != nil {
 			return types.Value{}, inLiteral(err, "CAST", e.At)
 		}
+		if !v.IsNull() {
+			if err := checkComputed(access.ValueMemorySize(v), "CAST", e.At); err != nil {
+				return types.Value{}, err
+			}
+		}
 		return v, nil
 	}, x), nil
 }

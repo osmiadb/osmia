@@ -398,7 +398,13 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 		if rec.Code == http.StatusInternalServerError {
 			t.Fatalf("POST %s (ct=%q ce=%q) returned HTTP 500: body=%q", proc, contentType, contentEncoding, rec.Body.String())
 		}
-		if res := rec.Result(); res.Header.Get("Grpc-Status") == "13" || res.Trailer.Get("Grpc-Status") == "13" {
+		res := rec.Result()
+		grpcStatus := res.Header.Get("Grpc-Status")
+		grpcTrailerStatus := res.Trailer.Get("Grpc-Status")
+		if err := res.Body.Close(); err != nil {
+			t.Fatalf("close recorded response body: %v", err)
+		}
+		if grpcStatus == "13" || grpcTrailerStatus == "13" {
 			t.Fatalf("POST %s (ct=%q ce=%q) returned gRPC INTERNAL (status 13)", proc, contentType, contentEncoding)
 		}
 		if rec.Code >= http.StatusBadRequest && strings.Contains(rec.Header().Get("Content-Type"), "json") {

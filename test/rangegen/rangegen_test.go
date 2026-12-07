@@ -181,7 +181,11 @@ func TestMultiIndexExplainAgreesWithOCC(t *testing.T) {
 
 	var totalConflicts, totalClean, totalMultiIndex, totalOrderOnly, totalReadOnly int
 	logID := int64(0)
-	for seed := range uint64(5) {
+	// Besides the first seeds, seed 44 has an AND in parentheses whose terms
+	// narrow the read, seed 253 has a subquery whose read can name the
+	// conflict for an outer row that WHERE does not keep, and seed 946 has
+	// an ORDER BY whose index also narrows the read.
+	for _, seed := range []uint64{0, 1, 2, 3, 4, 44, 253, 946} {
 		if seed > 0 {
 			execBatch("DROP TABLE IF EXISTS g0", "DROP TABLE IF EXISTS g1", "DROP TABLE IF EXISTS g2", "DROP TABLE IF EXISTS log")
 		}

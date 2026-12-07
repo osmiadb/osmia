@@ -140,7 +140,7 @@ func rangeValues(t *testing.T, r Range, params []types.Value) []column {
 // of equality on the first columns of the key: '=', IN with a list, and IS
 // NULL, which has no value. They then take the conditions of '<', '<=',
 // '>', '>=', and BETWEEN on the next column, from the outermost chain of
-// AND. Each such condition on a column of the ranges narrows them, also a
+// AND, which takes in the terms of an AND in parentheses. Each such condition on a column of the ranges narrows them, also a
 // second condition on one column. Another condition does not narrow the
 // ranges. The columns of the ranges are the range_columns of EXPLAIN.
 func TestTheRangeOfAScanFollowsTheConditionsOnThePrimaryKey(t *testing.T) {
@@ -179,6 +179,8 @@ func TestTheRangeOfAScanFollowsTheConditionsOnThePrimaryKey(t *testing.T) {
 		{where: "a IN (3, ?, 1)", params: []types.Value{i(2)}, want: cols(eq(is(i(3), i(2), i(1)))), columns: []string{"a"}},
 		{where: "a IN (1) AND b IN ('y', 'x')", want: cols(eq(is(i(1))), eq(is(s("y"), s("x")))), columns: []string{"a", "b"}},
 		{where: "a IN (1, 2) AND a = 2 AND b < 'x'", want: cols(eq(is(i(1), i(2)), is(i(2))), column{upper: []bound{after(s("x"))}}), columns: []string{"a", "b"}},
+		{where: "a IN (1, 2) AND (a = 2 AND b < 'x')", want: cols(eq(is(i(1), i(2)), is(i(2))), column{upper: []bound{after(s("x"))}}), columns: []string{"a", "b"}},
+		{where: "(a = 1 AND (c = 3 AND (b = 'x')))", want: cols(eq(is(i(1))), eq(is(s("x")))), columns: []string{"a", "b"}},
 		{where: "a IS NULL", want: cols(eq(is())), columns: []string{"a"}},
 		{where: "a IS NULL AND b IS NULL AND c IS NULL", want: cols(eq(is()), eq(is())), columns: []string{"a", "b"}},
 		{where: "a = 1 AND b IS NULL", want: cols(eq(is(i(1))), eq(is())), columns: []string{"a", "b"}},
@@ -193,6 +195,7 @@ func TestTheRangeOfAScanFollowsTheConditionsOnThePrimaryKey(t *testing.T) {
 		{where: "b = 'x'"},
 		{where: "b IN ('x')"},
 		{where: "a = 1 OR a = 2"},
+		{where: "a = 1 OR (a = 2 AND b = 'x')"},
 		{where: "a = c"},
 		{where: "c = 1"},
 		{where: "a + 0 = 1"},

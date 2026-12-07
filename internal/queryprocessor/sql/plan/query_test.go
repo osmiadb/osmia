@@ -181,7 +181,8 @@ func TestAJoinEvaluatesEachTermOfWhereAfterTheFirstItemThatHasItsColumns(t *test
 		{" WHERE x = 2 AND u.a = 1", []int{0, 2}},
 		{" WHERE u.a = x AND u.a = 1", []int{0, 2}},
 		{" WHERE u.a = 1 OR x = 2", []int{0, 1}},
-		{" WHERE (u.a = 1 OR u.a = 2) AND (x = 2 AND u.id = 1)", []int{1, 1}},
+		// The terms of an AND in parentheses are terms of the outermost AND.
+		{" WHERE (u.a = 1 OR u.a = 2) AND (x = 2 AND u.id = 1)", []int{1, 2}},
 		{" WHERE 1 = 2 AND x = 2", []int{1, 1}},
 		{" WHERE NOT (u.a = 1 AND x = 2)", []int{0, 1}},
 		{" WHERE u.a = 1 AND uuidv4() = uuidv4() AND u.id = 2", []int{1, 2}},

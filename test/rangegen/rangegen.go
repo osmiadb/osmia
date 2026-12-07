@@ -434,8 +434,10 @@ type Statement struct {
 	Tables   []Table
 	HasLimit bool
 	IsSelect bool
-	outer    *exprNode
-	sub      *exprNode
+	// orderBy is the column of ORDER BY of the statement, or empty.
+	orderBy string
+	outer   *exprNode
+	sub     *exprNode
 }
 
 // truth is a value of 3-valued SQL logic: FALSE < UNKNOWN < TRUE, so AND is
@@ -491,13 +493,13 @@ type exprNode struct {
 	children []*exprNode
 
 	// Leaf fields:
-	leaf       leafKind
-	col        int
-	narrow     bool
-	evalFn     func(row, first []Value) truth
-	posSpanFn  func(row, first []Value) bool
-	compAllFn  func(first []Value) bool
-	bounds     []rangeBound // populated for leafRange and leafBetween
+	leaf      leafKind
+	col       int
+	narrow    bool
+	evalFn    func(row, first []Value) truth
+	posSpanFn func(row, first []Value) bool
+	compAllFn func(first []Value) bool
+	bounds    []rangeBound // populated for leafRange and leafBetween
 }
 
 func (e *exprNode) eval(row, first []Value) truth {
@@ -861,8 +863,10 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 		// An UPDATE of an existing row that matched the bitmap WHERE changes
 		// a row that the statement of item 0 returns or writes whole, so it
 		// conflicts. The read of the row is attributed to reads[0], and the
-		// read of the 0x01 reverse entry of any ORDER BY-only index whose
-		// column changed to that index. The count of the subquery returns no
+		// read of the 0x01 reverse entry of the index of the column of ORDER
+		// BY, when the column changed, to that index: the sort reads the
+		// entry of each candidate row, also when the index narrows the
+		// candidates. The count of the subquery returns no
 		// column of a row, so whether it conflicts with an update that writes
 		// into none of its ranges is not a promise.
 		if old != nil && bm != nil && bm.eval(old, first) == isTrue {
@@ -874,7 +878,7 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 				hit = true
 				addKey(&keys, ConflictKey{KeyType: reads[0].KeyType, KeyName: reads[0].KeyName})
 				for _, r := range reads {
-					if len(r.RangeColumns) == 0 {
+					if item == 0 && r.KeyType == "INDEX" && r.KeyName == s.orderBy {
 						col := t.ColIndex(r.KeyName)
 						if col >= 0 && !valuesEqual(old[col], next[col]) {
 							addKey(&keys, ConflictKey{KeyType: r.KeyType, KeyName: r.KeyName})
@@ -908,7 +912,12 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 		return bm == nil || bm.eval(first, nil) == isTrue
 	}
 
+	// mayKeys holds the keys of the reads of the subquery that hit the write
+	// for an outer row whose WHERE is not TRUE: AND evaluates its terms
+	// until one is FALSE, so the subquery can run for the row. When the
+	// statement conflicts, the conflict can name such a read.
 	maybe := false
+	var mayKeys []ConflictKey
 	for i, t := range s.Tables {
 		if t.Name != table {
 			continue
@@ -948,10 +957,16 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 				conflict = true
 			} else {
 				maybe = true
+				for _, k := range keys {
+					addKey(&mayKeys, k)
+				}
 			}
 		}
 	}
 	if conflict {
+		for _, k := range mayKeys {
+			addKey(&wantKeys, k)
+		}
 		return true, true, wantKeys
 	}
 	return false, !maybe, nil
@@ -980,7 +995,8 @@ func (g *Gen) Statement(ts []Table) *Statement {
 			s.SQL = "SELECT * FROM " + t.Name + whereSQL
 			switch g.r.IntN(5) {
 			case 0:
-				s.SQL += " ORDER BY " + t.Column(0)
+				s.orderBy = t.Column(0)
+				s.SQL += " ORDER BY " + s.orderBy
 			case 1, 2:
 				// ORDER BY on a separate indexed column (prefer z or y) with ASC/DESC and NULLS FIRST/LAST.
 				ordCol := len(t.Key) + 2 // z
@@ -989,7 +1005,8 @@ func (g *Gen) Statement(ts []Table) *Statement {
 				}
 				dir := []string{"", " ASC", " DESC"}[g.r.IntN(3)]
 				nulls := []string{"", " NULLS FIRST", " NULLS LAST"}[g.r.IntN(3)]
-				s.SQL += " ORDER BY " + t.Column(ordCol) + dir + nulls
+				s.orderBy = t.Column(ordCol)
+				s.SQL += " ORDER BY " + s.orderBy + dir + nulls
 			}
 			if whereSQL != "" && g.r.IntN(3) == 0 {
 				s.SQL += " LIMIT " + strconv.Itoa(1+g.r.IntN(2))
@@ -1028,7 +1045,22 @@ func (g *Gen) where(s *Statement, item int, aliased bool) (string, *exprNode) {
 	if n == 1 {
 		return " WHERE " + sqls[0], nodes[0]
 	}
-	return " WHERE " + strings.Join(sqls, " AND "), &exprNode{kind: exprAnd, children: nodes}
+	return " WHERE " + strings.Join(sqls, " AND "), chain(exprAnd, nodes...)
+}
+
+// chain returns the node of AND or OR (kind) of the terms ts. A term of the
+// same kind gives its terms in its place, as the server does: a AND (b AND c)
+// has the terms a, b, and c, so the sibling ranges of all three merge.
+func chain(kind exprKind, ts ...*exprNode) *exprNode {
+	n := &exprNode{kind: kind}
+	for _, t := range ts {
+		if t.kind == kind {
+			n.children = append(n.children, t.children...)
+		} else {
+			n.children = append(n.children, t)
+		}
+	}
+	return n
 }
 
 func (g *Gen) boolExpr(s *Statement, item int, aliased bool, depth int) (string, *exprNode) {
@@ -1040,11 +1072,11 @@ func (g *Gen) boolExpr(s *Statement, item int, aliased bool, depth int) (string,
 		case n < 6:
 			lSQL, lNode := g.boolExpr(s, item, aliased, depth-1)
 			rSQL, rNode := g.boolExpr(s, item, aliased, depth-1)
-			return "(" + lSQL + " OR " + rSQL + ")", &exprNode{kind: exprOr, children: []*exprNode{lNode, rNode}}
+			return "(" + lSQL + " OR " + rSQL + ")", chain(exprOr, lNode, rNode)
 		case n < 8:
 			lSQL, lNode := g.boolExpr(s, item, aliased, depth-1)
 			rSQL, rNode := g.boolExpr(s, item, aliased, depth-1)
-			return "(" + lSQL + " AND " + rSQL + ")", &exprNode{kind: exprAnd, children: []*exprNode{lNode, rNode}}
+			return "(" + lSQL + " AND " + rSQL + ")", chain(exprAnd, lNode, rNode)
 		}
 	}
 	return g.leafExpr(s, item, aliased)

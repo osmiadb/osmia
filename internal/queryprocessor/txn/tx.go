@@ -13,11 +13,12 @@
 // of the values that the commit order fixes.
 //
 // A transaction keeps each write of a row as the row: its key and its value,
-// with the table whose definition encoded them. It keeps a delete of the
-// ranges that depend on the catalog with what builds the ranges. When the
-// catalog changed after the snapshot, the commit builds the key and the
-// value of each row again through its table, with the new definitions, and
-// the ranges with the tables of the new catalog. It does not read again.
+// with the table whose definition encoded them, and the key at the snapshot
+// of the row that it comes from. It keeps a delete of the ranges that depend
+// on the catalog with what builds the ranges. When the catalog changed after
+// the snapshot, the commit builds the writes of the rows of each table
+// whose definition changed again, with the new definition, and the ranges
+// with the tables of the new catalog. It does not read again (build.go).
 //
 // The account of a transaction counts its writes and the record of its
 // reads. The buffer of the writes and the record of the reads hold no count
@@ -63,6 +64,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -166,6 +168,13 @@ type Tx struct {
 	// wroteCatalog is true when tx wrote or deleted a key of a kind of the
 	// catalog. Its statements then read the catalog from its writes.
 	wroteCatalog bool
+	// readColumns holds the columns that the statements of tx used, each
+	// with the first statement that used it, in the order of their first
+	// uses, and usedColumns the same as a set. written holds the columns
+	// that the statements of tx wrote of each table.
+	readColumns []columnRead
+	usedColumns map[tableColumn]struct{}
+	written     map[catalog.ObjectID]*columnsWritten
 	// record is the mark of the record of the idempotency key of tx, or
 	// nil when tx has no key. response gives the response of the record
 	// when the commit completes the results of tx, or is nil.
@@ -265,8 +274,24 @@ func markSize(m commitrequest.Mark) int {
 }
 
 // Preconditions returns the conditions that the commit of t requires, in the
-// order of the statements that added them.
-func (t *Tx) Preconditions() []Required { return t.preconditions }
+// order of the statements that added them. The condition that a table that
+// t wrote rows of still exists also requires the columns that t wrote of
+// it, as UseColumns says. The request of the commit checks the conditions on
+// the snapshot, which has those columns, so it checks the existence alone.
+func (t *Tx) Preconditions() []Required {
+	if len(t.written) == 0 {
+		return t.preconditions
+	}
+	out := slices.Clone(t.preconditions)
+	for i, r := range out {
+		if c, ok := r.Precondition.(WriteCondition); ok {
+			if w, ok := t.written[c.Table()]; ok {
+				out[i].Precondition = withColumns{WriteCondition: c, written: w}
+			}
+		}
+	}
+	return out
+}
 
 // Failed returns the first failure of t, or nil. When t did not fail
 // before, Failed checks through the account that the request was not
@@ -625,36 +650,47 @@ func (t *Tx) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 // Put writes value at key. When the writes of t would grow over their
 // limit, t fails with TX_TOO_LARGE, and does not write. The account keeps
 // the failure, and the next read returns it.
-func (t *Tx) Put(key, value []byte) { t.PutRow(key, value, nil) }
+func (t *Tx) Put(key, value []byte) {
+	if t.writes.put(key, value) == nil {
+		t.wrote(logentry.TablePut{Key: key})
+	}
+}
 
 // Delete removes key. When the writes of t would grow over their limit, t
 // fails as for Put.
-func (t *Tx) Delete(key []byte) { t.DeleteRow(key, nil) }
+func (t *Tx) Delete(key []byte) {
+	if t.writes.del(key) == nil {
+		t.wrote(logentry.TableDelete{Key: key})
+	}
+}
 
 // Rows is the table of the rows that a statement writes. The package of the
 // table access encodes the key and the value of a row with its definition,
 // so a key and a value with their Rows are the row. A transaction keeps the
-// Rows with each write of a row.
+// Rows with each write of a row, and its commit builds the row again with a
+// newer definition of the table through a Builder.
 type Rows interface {
-	// BuildPut returns the key and the value of the row that key and value
-	// encode, built again with the definition of the table in the catalog c.
-	BuildPut(c catalog.Reader, key, value []byte) (newKey, newValue []byte, err error)
-	// BuildDelete returns the key of the row with the key key, built again
-	// as BuildPut builds it.
-	BuildDelete(c catalog.Reader, key []byte) ([]byte, error)
+	// Def returns the definition of the table that encoded the rows.
+	Def() *catalog.Table
+	// From returns the key of the row that a put of a row replaces: the
+	// key of the row before the statement, which the transaction wrote
+	// before or which is at the snapshot, or nil for a row that the
+	// statement inserts.
+	From() []byte
 }
 
 // PutRow writes value at key, as Put does. key and value encode a row of
-// rows, which t keeps.
+// rows, which t keeps. t also keeps the origin of the row: the key at the
+// snapshot of the row that the row comes from through the rows that the
+// statements replaced, from the From of rows, or none for a row that a
+// statement of t inserted.
 func (t *Tx) PutRow(key, value []byte, rows Rows) {
-	if t.writes.put(key, value, rows) == nil {
+	if t.writes.set(key, write{value: value, rows: rows, origin: t.writes.origin(rows.From())}) == nil {
 		t.wrote(logentry.TablePut{Key: key})
 	}
-	if rows != nil {
-		for id := range t.truncated {
+	for id := range t.truncated {
 			if span := keyspace.TableRowGroupSpan(uint64(id)); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
-				delete(t.truncated, id)
-			}
+			delete(t.truncated, id)
 		}
 	}
 }
@@ -702,9 +738,10 @@ func (t *Tx) HasTruncated(id catalog.ObjectID, ten tenant.ID) bool {
 }
 
 // DeleteRow removes key, as Delete does. key is the key of a row of rows,
-// which t keeps.
+// which t keeps with the origin of the row that it removes, as PutRow
+// does.
 func (t *Tx) DeleteRow(key []byte, rows Rows) {
-	if t.writes.del(key, rows) == nil {
+	if t.writes.set(key, write{deleted: true, rows: rows, origin: t.writes.origin(key)}) == nil {
 		t.wrote(logentry.TableDelete{Key: key})
 	}
 }

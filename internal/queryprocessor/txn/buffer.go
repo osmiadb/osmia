@@ -2,14 +2,12 @@ package txn
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // buffer holds the writes of a transaction: for each key, the last value
@@ -54,6 +52,11 @@ type write struct {
 	// write holds. It is nil for a key that is not the key of a row, such
 	// as a key of the catalog.
 	rows Rows
+	// origin is the key at the snapshot of the row that the write of a row
+	// comes from: the row that a put changed, also after it moved the row
+	// to another key, or that a delete removed. It is nil for a row that
+	// the transaction inserted, and for a key that is not the key of a row.
+	origin []byte
 }
 
 // newBuffer returns an empty buffer whose writes acct counts.
@@ -61,17 +64,31 @@ func newBuffer(acct *account.Transaction) buffer {
 	return buffer{acct: acct, writes: map[string]write{}}
 }
 
-// put records the write of value at key, which encode a row of rows, or of
-// no table when rows is nil. The buffer keeps value and rows. It fails when
-// the account refuses the write, and then records nothing.
-func (b *buffer) put(key, value []byte, rows Rows) error {
-	return b.set(key, write{value: value, rows: rows})
+// put records the write of value at key, which is not the key of a row. The
+// buffer keeps value. It fails when the account refuses the write, and then
+// records nothing.
+func (b *buffer) put(key, value []byte) error {
+	return b.set(key, write{value: value})
 }
 
-// del records the delete of key, the key of a row of rows, or of no table
-// when rows is nil. It fails as put does.
-func (b *buffer) del(key []byte, rows Rows) error {
-	return b.set(key, write{deleted: true, rows: rows})
+// del records the delete of key, which is not the key of a row. It fails as
+// put does.
+func (b *buffer) del(key []byte) error {
+	return b.set(key, write{deleted: true})
+}
+
+// origin returns the origin of a row that replaces the row at the key from,
+// or of a row that a statement inserts for a nil from: the origin of the
+// write of a row at from, or from itself, the key of a row at the snapshot,
+// when the transaction did not write a row there.
+func (b *buffer) origin(from []byte) []byte {
+	if from == nil {
+		return nil
+	}
+	if w, ok := b.writes[string(from)]; ok && w.rows != nil {
+		return w.origin
+	}
+	return from
 }
 
 // set makes w the last write at key, when the account counts it.
@@ -264,42 +281,6 @@ func (b *buffer) mutations(keys []string) ([]logentry.Mutation, []commitrequest.
 		}
 	}
 	return mutations, written
-}
-
-// buildAgain builds the key of each write of a row again through the table
-// of the row, with the catalog c, and for a put its value too. The new
-// writes take the place of the old ones, in the order of the old keys, and
-// the account counts them in place of the old ones. The writes of the other
-// keys stay. buildAgain fails at the first row that does not build, or whose
-// write the account refuses. The buffer then keeps the old writes, which the
-// account no longer counts, and the transaction must not commit.
-func (b *buffer) buildAgain(c catalog.Reader) error {
-	writes := make(map[string]write, len(b.writes))
-	for _, k := range b.keys(nil, nil) {
-		w := b.writes[k]
-		if w.rows == nil {
-			writes[k] = w
-			continue
-		}
-		var key, value []byte
-		var err error
-		if w.deleted {
-			key, err = w.rows.BuildDelete(c, []byte(k))
-		} else {
-			key, value, err = w.rows.BuildPut(c, []byte(k), w.value)
-		}
-		if err != nil {
-			return err
-		}
-		b.acct.Unwrite([]byte(k), w.value)
-		if err := b.acct.Write(key, value); err != nil {
-			return err
-		}
-		writes[string(key)] = write{value: value, deleted: w.deleted, rows: w.rows}
-	}
-	b.writes = writes
-	b.order = keyOrder{base: slices.Sorted(maps.Keys(writes))}
-	return nil
 }
 
 // keyOrder is a set of keys in order. It keeps them in two sorted slices: a

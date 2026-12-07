@@ -11,7 +11,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // errConflict is the failure of the commit of a transaction that conflicts:
@@ -158,7 +161,9 @@ type send func(context.Context, commitrequest.Request) (commitrequest.Answer, er
 // When the catalog changed after the snapshot, and the request does not
 // conflict, the Adjudicator answers BuildAgain. commit then builds the writes
 // of tx again from its rows, with the new catalog, and sends the request
-// again. It does not read again.
+// again. It does not read again. A change of a definition that the writes
+// cannot follow without reads, such as the drop of a column that tx read,
+// makes the commit fail with conflictError, as a drop of the table does.
 //
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
@@ -226,8 +231,12 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 // until the State Machine applied the entry at lsn, and reads the catalog of
 // the last state that it applied: the catalog of lsn, or of a later
 // version. The new request has the version of that catalog. The rows that tx
-// wrote give their keys and values again through the table access, and tx
-// reads no row again.
+// wrote give their writes again through the table access, and tx reads no
+// row again. A column that the catalog added has its DEFAULT at the
+// transaction time of tx in a row that tx inserted. When a change of a
+// definition conflicts with tx, buildAgain fails with conflictError, which
+// names the definition, and with the LSN to read from at lsn: the batch runs
+// again on a state with the change.
 func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitrequest.Request, lsn logentry.LSN) (commitrequest.Request, error) {
 	if err := p.waitApplied(ctx, lsn); err != nil {
 		return commitrequest.Request{}, err
@@ -237,10 +246,16 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 		return commitrequest.Request{}, stateStopped()
 	}
 	v := p.catalogs.Take(view.CatalogVersion())
-	req, err = tx.BuildAgain(req, view, v)
+	b := access.Builder{Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
+		return bind.ColumnDefault(def, c, tx.Time(), p.lead)
+	}}
+	req, err = tx.BuildAgain(req, view, v, b)
 	p.catalogs.Release(v)
 	if cerr := view.Close(); err == nil {
 		err = cerr
+	}
+	if d, ok := errors.AsType[txn.DefinitionChanged](err); ok {
+		return commitrequest.Request{}, conflictError{last: lsn, reason: commitrequest.Conflict, read: d.Read}
 	}
 	return req, err
 }

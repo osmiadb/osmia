@@ -717,6 +717,45 @@ func (w *columnarWrites) request(req *commitrequest.Request, tables []*catalog.T
 	return nil
 }
 
+// buildAgain builds the canonical value of each row that t appended to an
+// Append-Only table whose definition in c changed again, through b, with
+// the definition of c. The account of t counts the new values in place of
+// the old ones. It fails when a row does not build, or the writes grow over
+// their limit, and t must not commit.
+func (w *columnarWrites) buildAgain(t *Tx, c catalog.Reader, b Builder) error {
+	for _, g := range w.order {
+		d, found, err := c.Descriptor(g.def.ID)
+		if err != nil {
+			return err
+		}
+		def, ok := d.(*catalog.Table)
+		if !found || !ok {
+			return fmt.Errorf("build the rows appended to the table %d again: the catalog of the commit has no such table", g.def.ID)
+		}
+		same, err := sameDefinition(g.def, def)
+		if err != nil {
+			return err
+		}
+		if same {
+			continue
+		}
+		name := t.tableName(def.ID)
+		for i, v := range g.values {
+			value, err := b.Append(g.def, def, name, v)
+			if err != nil {
+				return err
+			}
+			t.acct.UnwriteOfSize(g.points[i], len(v))
+			if err := t.acct.WriteOfSize(g.points[i], len(value)); err != nil {
+				return err
+			}
+			g.values[i] = value
+		}
+		g.def = def
+	}
+	return nil
+}
+
 // append returns the append of the rows of g, with the key of the counter
 // of the sequence numbers of its table and tenant. The Adjudicator gives the
 // sequence numbers.

@@ -301,7 +301,7 @@ func TestAPurgeDeletesTheTenantInEachAppendOnlyTableAtTheCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := newSnapshot(9, append(append(encoded(t7), encoded(t8)...), encoded(shared)...)...)
-	again, err := tx.BuildAgain(req, state, catalog.NewVersions().Take(6))
+	again, err := tx.BuildAgain(req, state, catalog.NewVersions().Take(6), shapes{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -27,8 +27,9 @@ type catalogDelta struct {
 }
 
 // CatalogSyncer replicates committed Meta catalog mutations (NameKey,
-// DescriptorKey, IdCounter, auth keys, and dropped-table TableDeleteRange
-// spans) to Data Shards through each Data Shard's Adjudicator and Journal.
+// DescriptorKey, IdCounter, auth keys, and the TableDeleteRange spans of
+// dropped tables and of the keys that a change of a table takes away) to
+// Data Shards through each Data Shard's Adjudicator and Journal.
 // The deletion of the definition of a Stream also deletes, on each Data
 // Shard, the keys of its events and of its counts, and drops it from the
 // Stream layer.
@@ -288,12 +289,29 @@ func (s *CatalogSyncer) syncShard(ctx context.Context, sh *shardUnit, target log
 	return nil
 }
 
+// applyDelta commits the catalog mutations of the Meta catalog version
+// version on the Data Shard sh. The ranges that the entry writes, which
+// decide the conflicts of the transactions of the shard, are the keys that
+// it puts and deletes and the ranges that it deletes, except the put of the
+// definition of a table. A transaction that used the definition of a table
+// does not conflict with a change of it: when the catalog changed after its
+// snapshot, its commit builds its writes again with the new definitions, as
+// txn.Tx.BuildAgain says. The drop of a table deletes its definition, which
+// conflicts with each transaction that used the table, and the ranges of
+// the keys that a drop or a change of a definition takes away conflict
+// with the reads of those keys, such as a scan of a dropped index.
 func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version logentry.LSN, mutations []logentry.Mutation) error {
 	writes := make([]commitrequest.Range, 0, len(mutations))
 	for _, m := range mutations {
 		switch m := m.(type) {
 		case logentry.TablePut:
-			writes = append(writes, commitrequest.Point(m.Key))
+			table, err := isTableDefinition(m)
+			if err != nil {
+				return err
+			}
+			if !table {
+				writes = append(writes, commitrequest.Point(m.Key))
+			}
 		case logentry.TableDelete:
 			writes = append(writes, commitrequest.Point(m.Key))
 		case logentry.TableDeleteRange:
@@ -349,6 +367,23 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		defer sh.adj.Release(ans.LSN)
 		return waitShardAppliedLSN(ctx, sh, ans.LSN)
 	}
+}
+
+// isTableDefinition reports whether m puts the definition of a table.
+func isTableDefinition(m logentry.TablePut) (bool, error) {
+	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
+		return false, nil
+	}
+	id, err := catalog.DecodeDescriptorKey(m.Key)
+	if err != nil {
+		return false, err
+	}
+	d, err := catalog.DecodeDescriptor(id, m.Value)
+	if err != nil {
+		return false, err
+	}
+	_, ok := d.(*catalog.Table)
+	return ok, nil
 }
 
 func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
@@ -416,6 +451,13 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 		switch {
 		case inMeta && (!inSh || !bytes.Equal(mv, sv)):
 			mutations = append(mutations, logentry.TablePut{Key: []byte(k), Value: mv})
+			if inSh {
+				dropped, err := changedTableSpans([]byte(k), sv, mv)
+				if err != nil {
+					return err
+				}
+				mutations = append(mutations, dropped...)
+			}
 		case !inMeta && inSh:
 			kb := []byte(k)
 			mutations = append(mutations, logentry.TableDelete{Key: kb})
@@ -441,6 +483,44 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 	}
 
 	return s.applyDelta(ctx, sh, metaVer, mutations)
+}
+
+// changedTableSpans returns the deletes of the ranges of the keys that the
+// change of the definition of a table at the descriptor key key, from the
+// value before to the value after, takes away, as access.DroppedSpans gives
+// them, or none when key is not the descriptor key of a table. A Data Shard
+// that catches up by the difference of two catalogs so removes the keys that
+// the entries of the DDL between them removed.
+func changedTableSpans(key, before, after []byte) ([]logentry.Mutation, error) {
+	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
+		return nil, nil
+	}
+	id, err := catalog.DecodeDescriptorKey(key)
+	if err != nil {
+		return nil, err
+	}
+	old, err := catalog.DecodeDescriptor(id, before)
+	if err != nil {
+		return nil, err
+	}
+	def, err := catalog.DecodeDescriptor(id, after)
+	if err != nil {
+		return nil, err
+	}
+	oldTable, ok := old.(*catalog.Table)
+	newTable, isTable := def.(*catalog.Table)
+	if !ok || !isTable {
+		return nil, nil
+	}
+	spans, err := access.DroppedSpans(oldTable, newTable)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]logentry.Mutation, len(spans))
+	for i, span := range spans {
+		out[i] = logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
+	}
+	return out, nil
 }
 
 func waitShardApplied(ctx context.Context, sh *shardUnit) error {

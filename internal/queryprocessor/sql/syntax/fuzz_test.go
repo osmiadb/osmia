@@ -27,6 +27,8 @@ func FuzzParse(f *testing.F) {
 		"EXPLAIN UPDATE t SET a = ? WHERE b = ?",
 		"CREATE STREAM IF NOT EXISTS s.e (retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = -1)",
 		"ALTER STREAM e SET (max_size = '1.5 GiB')",
+		"ALTER TABLE s.t ALTER COLUMN c ADD FIELD a.b Nullable(Struct(x INT64)) IN BACKGROUND",
+		"ALTER TABLE t ADD CONSTRAINT u CHECK (a > 0)",
 		"DROP STREAM IF EXISTS e CASCADE",
 		"TRUNCATE STREAM e FOR NO TENANT",
 		"TRUNCATE STREAM e FOR TENANT ?",

@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The rows of a table decide the entries of its unique constraints. For each
@@ -30,12 +29,9 @@ import (
 // Single-column secondary indexes and REF column keys use bitmap entries
 // maintained in bitmap_write.go.
 //
-// The entries are writes of the transaction like any other key. The
-// transaction builds the rows again at its commit when the catalog changed
-// after its snapshot. It keeps the entries as they are: the commit
-// conflicts when an entry after the snapshot wrote the definition of a
-// table that the transaction used, so the definitions that built the
-// entries are the definitions at the commit.
+// The entries are writes of the transaction like any other key. When the
+// definition of the table changed after the snapshot, the commit builds the
+// rows and their entries again with the new definition (changes.go).
 
 // defectEntryKeptOnUpdate is the defect of the test-only build that makes a
 // change of a row keep the entries of the old row that the new row does not
@@ -239,22 +235,22 @@ func without(a, b []writtenEntry) []writtenEntry {
 	return out
 }
 
-// removeEntries removes the entries of the sets of t that the change c
-// takes from its row. It passes each write through acct.
-func removeEntries(tx Txn, acct *account.Statement, t Table, sets []entrySet, c Change) error {
-	if len(sets) == 0 || c.Old == nil || c.New != nil && testport.Enabled && testport.Defect(defectEntryKeptOnUpdate) {
+// removeEntries removes the entries of the unique constraints of the table
+// of cw that the change c takes from its row.
+func (cw *changeWriter) removeEntries(c Change) error {
+	if len(cw.sets) == 0 || c.Old == nil || c.New != nil && cw.keepOnUpdate {
 		return nil
 	}
-	held := acct.Scope()
-	defer held.Release()
-	changes, err := entryChanges(t, sets, c, acct, held)
+	held := cw.scope()
+	defer held.release()
+	changes, err := entryChanges(*cw.t, cw.sets, c, cw.acct, held.acct)
 	if err != nil {
 		return err
 	}
 	for _, ch := range changes {
 		for _, e := range ch.gone {
-			tx.Delete(e.key)
-			if err := acct.Pass(len(e.key)); err != nil {
+			cw.w.Delete(e.key)
+			if err := cw.pass(len(e.key)); err != nil {
 				return err
 			}
 		}
@@ -262,32 +258,32 @@ func removeEntries(tx Txn, acct *account.Statement, t Table, sets []entrySet, c 
 	return nil
 }
 
-// addEntries writes the entries of the sets of t that the change c gives to
-// its row, and appends to written the entries of the sets with a check,
-// for verifyEntries. It passes each write through acct, and fails with
-// INVALID_VALUE when the key of an entry is larger than keyMaxBytes. which
-// says which row it is, for the error.
-func addEntries(tx Txn, acct *account.Statement, t Table, sets []entrySet, c Change, which string, written [][]writtenEntry) error {
-	if len(sets) == 0 || c.New == nil {
+// addEntries writes the entries of the unique constraints of the table of
+// cw that the change c gives to its row, and appends to written the entries
+// of the sets with a check, for verifyEntries. It fails with INVALID_VALUE
+// when the key of an entry is larger than keyMaxBytes. which says which row
+// it is, for the error.
+func (cw *changeWriter) addEntries(c Change, which string, written [][]writtenEntry) error {
+	if len(cw.sets) == 0 || c.New == nil {
 		return nil
 	}
-	held := acct.Scope()
-	defer held.Release()
-	changes, err := entryChanges(t, sets, c, acct, held)
+	held := cw.scope()
+	defer held.release()
+	changes, err := entryChanges(*cw.t, cw.sets, c, cw.acct, held.acct)
 	if err != nil {
 		return err
 	}
 	for i, ch := range changes {
 		for _, e := range ch.added {
-			if err := sets[i].checkSize(t, e, which); err != nil {
+			if err := cw.sets[i].checkSize(*cw.t, e, which); err != nil {
 				return err
 			}
-			tx.Put(e.key, nil)
-			if err := acct.Pass(len(e.key)); err != nil {
+			cw.w.Put(e.key, nil)
+			if err := cw.pass(len(e.key)); err != nil {
 				return err
 			}
-			if sets[i].verify != nil {
-				if err := acct.Hold(len(e.key)); err != nil {
+			if cw.sets[i].verify != nil && cw.acct != nil {
+				if err := cw.acct.Hold(len(e.key)); err != nil {
 					return err
 				}
 				written[i] = append(written[i], e)
@@ -295,6 +291,24 @@ func addEntries(tx Txn, acct *account.Statement, t Table, sets []entrySet, c Cha
 		}
 	}
 	return nil
+}
+
+// heldScope is the account of a scope that holds the entries of a change
+// until release, or no account for a changeWriter without one.
+type heldScope struct{ acct *account.Statement }
+
+// scope returns the scope of the entries of one change.
+func (cw *changeWriter) scope() heldScope {
+	if cw.acct == nil {
+		return heldScope{}
+	}
+	return heldScope{acct: cw.acct.Scope()}
+}
+
+func (h heldScope) release() {
+	if h.acct != nil {
+		h.acct.Release()
+	}
 }
 
 // checkSize fails with INVALID_VALUE when the key of the entry e of s, an

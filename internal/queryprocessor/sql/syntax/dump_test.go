@@ -282,6 +282,8 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		items = appendTail(items, n.Returning, n.InBackground)
 		list("delete", items...)
+	case *AlterTable:
+		list("alter-table", n.Name, dumpAlter(n))
 	case *CreateTable:
 		items := []any{}
 		if n.IfNotExists {
@@ -289,31 +291,10 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		items = append(items, n.Name)
 		for _, c := range n.Columns {
-			s := "(column " + dump(c.Name) + " " + dump(c.Type)
-			switch {
-			case c.Default != nil:
-				s += " (default " + dump(c.Default) + ")"
-			case c.AutoIncrement:
-				s += " auto-increment"
-			case c.Generated != nil:
-				s += " (stored " + dump(c.Generated) + ")"
-			}
-			if c.TTL != nil {
-				s += " (ttl " + dump(c.TTL) + " " + dump(c.TTLSet) + ")"
-			}
-			items = append(items, s+")")
+			items = append(items, dumpColumn(c))
 		}
 		for _, c := range n.Constraints {
-			s := "(" + map[ConstraintKind]string{ConstraintPrimaryKey: "primary-key", ConstraintUnique: "unique", ConstraintCheck: "check"}[c.Kind]
-			if c.Name != nil {
-				s += " " + dump(c.Name)
-			}
-			if c.Check != nil {
-				s += " " + dump(c.Check)
-			} else {
-				s += " (" + dumpList(idents(c.Columns)) + ")"
-			}
-			items = append(items, s+")")
+			items = append(items, dumpConstraint(c))
 		}
 		for _, ix := range n.Indexes {
 			items = append(items, "(index "+dump(ix.Column)+")")
@@ -450,6 +431,100 @@ func dumpTo(b *strings.Builder, n any) {
 	default:
 		panic(fmt.Sprintf("dump: unknown node %T", n))
 	}
+}
+
+// dumpColumn returns the dump of the definition of a column.
+func dumpColumn(c *ColumnDef) string {
+	s := "(column " + dump(c.Name) + " " + dump(c.Type)
+	switch {
+	case c.Default != nil:
+		s += " (default " + dump(c.Default) + ")"
+	case c.AutoIncrement:
+		s += " auto-increment"
+	case c.Generated != nil:
+		s += " (stored " + dump(c.Generated) + ")"
+	}
+	if c.TTL != nil {
+		s += " (ttl " + dump(c.TTL) + " " + dump(c.TTLSet) + ")"
+	}
+	return s + ")"
+}
+
+// dumpConstraint returns the dump of a constraint.
+func dumpConstraint(c *Constraint) string {
+	s := "(" + map[ConstraintKind]string{ConstraintPrimaryKey: "primary-key", ConstraintUnique: "unique", ConstraintCheck: "check"}[c.Kind]
+	if c.Name != nil {
+		s += " " + dump(c.Name)
+	}
+	if c.Check != nil {
+		s += " " + dump(c.Check)
+	} else {
+		s += " (" + dumpList(idents(c.Columns)) + ")"
+	}
+	return s + ")"
+}
+
+// dumpAlter returns the dump of the action of an ALTER TABLE, with
+// in-background after it when the statement has IN BACKGROUND.
+func dumpAlter(n *AlterTable) string {
+	path := func() string {
+		names := make([]string, len(n.Field))
+		for i, f := range n.Field {
+			names[i] = dump(f)
+		}
+		return strings.Join(names, ".")
+	}
+	var s string
+	switch n.Action {
+	case AlterAddColumn:
+		s = "(add-column " + dumpColumn(n.ColumnDef) + ")"
+	case AlterDropColumn:
+		s = "(drop-column " + dump(n.Column) + ")"
+	case AlterRenameTable:
+		s = "(rename-to " + dump(n.NewName) + ")"
+	case AlterRenameColumn:
+		s = "(rename-column " + dump(n.Column) + " " + dump(n.NewName) + ")"
+	case AlterSetDefault:
+		s = "(set-default " + dump(n.Column) + " " + dump(n.Default) + ")"
+	case AlterDropDefault:
+		s = "(drop-default " + dump(n.Column) + ")"
+	case AlterSetDataType:
+		s = "(set-data-type " + dump(n.Column) + " " + dump(n.Type) + ")"
+	case AlterDropExpression:
+		s = "(drop-expression " + dump(n.Column) + ")"
+	case AlterAddField:
+		s = "(add-field " + dump(n.Column) + " " + path() + " " + dump(n.Type) + ")"
+	case AlterRenameField:
+		s = "(rename-field " + dump(n.Column) + " " + path() + " " + dump(n.NewName) + ")"
+	case AlterDropField:
+		s = "(drop-field " + dump(n.Column) + " " + path() + ")"
+	case AlterSetColumnTTL:
+		s = "(set-column-ttl " + dump(n.Column) + " " + dump(n.TTL) + " " + dump(n.TTLSet) + ")"
+	case AlterDropColumnTTL:
+		s = "(drop-column-ttl " + dump(n.Column) + ")"
+	case AlterAddIndex:
+		s = "(add-index " + dump(n.Column) + ")"
+	case AlterDropIndex:
+		s = "(drop-index " + dump(n.Column) + ")"
+	case AlterRebuildIndex:
+		s = "(rebuild-index " + dump(n.Column) + ")"
+	case AlterAddConstraint:
+		s = "(add " + dumpConstraint(n.Constraint) + ")"
+	case AlterDropConstraint:
+		s = "(drop-constraint " + dump(n.ConstraintName) + ")"
+	case AlterRebuildConstraint:
+		s = "(rebuild-constraint " + dump(n.ConstraintName) + ")"
+	case AlterSetTTL:
+		s = "(set-ttl " + dump(n.TTL) + ")"
+	case AlterDropTTL:
+		s = "(drop-ttl)"
+	default:
+		panic(fmt.Sprintf("dump: unknown action %d of ALTER TABLE", n.Action))
+	}
+	if n.InBackground {
+		s += " in-background"
+	}
+	return s
 }
 
 var binaryNames = map[BinaryOp]string{

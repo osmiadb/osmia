@@ -42,6 +42,44 @@ func TestADescriptorDecodesToTheDefinitionThatWasEncoded(t *testing.T) {
 	}
 }
 
+// TestTheValueOfTheRowsBeforeAnAddedColumnDecodesToWhatWasEncoded checks
+// the columns that ADD COLUMN adds: with NULL, which has no bytes, with a
+// value, and with an empty STRING, whose bytes are its header alone, apart
+// from NULL.
+func TestTheValueOfTheRowsBeforeAnAddedColumnDecodesToWhatWasEncoded(t *testing.T) {
+	tbl := accounts(t, 5)
+	for _, c := range []struct {
+		name  string
+		typ   types.Type
+		value []byte
+	}{
+		{"added_null", nullString, nil},
+		{"added_flag", boolType, []byte{2, 1}},
+		{"added_empty", nullString, []byte{1}},
+	} {
+		id, err := tbl.AddColumn(c.name, c.typ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos, _ := tbl.ColumnIndex(id)
+		tbl.Columns[pos].HasOriginDefault, tbl.Columns[pos].OriginDefault = true, c.value
+	}
+	value, err := EncodeDescriptor(tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeDescriptor(tbl.ID, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range got.(*Table).Columns {
+		want := tbl.Columns[i]
+		if c.HasOriginDefault != want.HasOriginDefault || !slices.Equal(c.OriginDefault, want.OriginDefault) {
+			t.Errorf("the column %s decodes with %v %x, want %v %x", c.Name, c.HasOriginDefault, c.OriginDefault, want.HasOriginDefault, want.OriginDefault)
+		}
+	}
+}
+
 // invalidTables are changes to the table accounts that make a definition
 // that a build cannot read and write.
 var invalidTables = []struct {
@@ -67,6 +105,16 @@ var invalidTables = []struct {
 	{"a tenant column that the table does not have", func(t *Table) { t.TenantColumn = 6 }},
 	{"a BOOL tenant column", func(t *Table) { t.TenantColumn = 4 }},
 	{"a tenant column that allows NULL", func(t *Table) { t.TenantColumn = 5 }},
+	{"a value of the rows before a column that ADD COLUMN did not add", func(t *Table) { t.Columns[3].OriginDefault = []byte{2, 1} }},
+	{"a value of the rows before a column with no payload after its header", func(t *Table) {
+		t.Columns[3].HasOriginDefault, t.Columns[3].OriginDefault = true, []byte{2}
+	}},
+	{"a value of the rows before a column with the header of NULL", func(t *Table) {
+		t.Columns[4].HasOriginDefault, t.Columns[4].OriginDefault = true, []byte{0}
+	}},
+	{"a value of the rows before a column with bytes after its payload", func(t *Table) {
+		t.Columns[3].HasOriginDefault, t.Columns[3].OriginDefault = true, []byte{2, 1, 0}
+	}},
 }
 
 func TestEncodeDescriptorRefusesADefinitionThatABuildCannotUse(t *testing.T) {

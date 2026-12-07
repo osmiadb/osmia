@@ -85,7 +85,7 @@ func TestStatements(t *testing.T) {
 
 		// EXPLAIN.
 		{"EXPLAIN SELECT * FROM t WHERE a = ?", "(explain (query (select [*] (from t) (where (= a ?0)))))"},
-		{"EXPLAIN ALTER TABLE t DROP COLUMN a", "(explain (unparsed ALTER TABLE))"},
+		{"EXPLAIN ALTER TABLE t DROP COLUMN a", "(explain (alter-table t (drop-column a)))"},
 
 		// Comments and white space.
 		{"-- a comment\nSELECT /* one /* inside */ more */ 1 -- the end", "(query (select [1]))"},

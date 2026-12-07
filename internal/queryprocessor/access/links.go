@@ -106,22 +106,8 @@ func (c *Checks) Apply(tx Txn, acct *account.Statement, t *Table, of string, cha
 	if err != nil {
 		return err
 	}
-	if !HasBitmapIndexes(t.Def) {
-		if err := apply(tx, acct, t, of, uniqueSets, changes); err != nil {
-			return err
-		}
-	} else {
-		btx, ok := tx.(BitmapTxn)
-		if !ok {
-			return fmt.Errorf("write to bitmap-indexed table %d: transaction does not implement BitmapTxn", t.Def.ID)
-		}
-		specs, err := bitmapIndexSpecs(t.Def)
-		if err != nil {
-			return err
-		}
-		if err := applyBitmap(btx, acct, t, of, specs, uniqueSets, changes); err != nil {
-			return err
-		}
+	if err := apply(tx, acct, t, of, uniqueSets, changes); err != nil {
+		return err
 	}
 	if t.Links == nil {
 		return nil

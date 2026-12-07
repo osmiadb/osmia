@@ -341,7 +341,7 @@ func TestBitmapZeroExtraWriteOnUnindexedTable(t *testing.T) {
 
 // TestBitmapRowIDPrefixAnd32MiBLimit verifies [0x00, uvarint(row_id)] prefixing
 // after the 32 MiB rowMaxBytes check, DecodeRow projection, DecodeRowWithID,
-// rejection of invalid tag 0 prefixes, and preservation across BuildPut.
+// and rejection of invalid tag 0 prefixes.
 func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 	tbl := bitmapItemsTable(t, 21, false)
 	m := newBitmapMemTxn()
@@ -373,20 +373,7 @@ func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 		t.Fatalf("DecodeRow = %v, %v", projVals, err)
 	}
 
-	// BuildPut preserves row_id prefix across catalog rebuild.
 	small := encoded(t, tbl, makeItemValues(false, "", 2, types.StringValue("closed"), types.Int64Value(20), strArray(), types.Null(), types.StringValue("hi")))
-	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: small}); err != nil {
-		t.Fatal(err)
-	}
-	storedSmall := m.keys[string(small.key)]
-	newK, newV, err := (*rows)(&tbl).BuildPut(singleTableCatalog{tbl.Def}, small.key, storedSmall)
-	if err != nil {
-		t.Fatalf("BuildPut: %v", err)
-	}
-	_, rebuiltID, err := tbl.DecodeRowWithID(newK, newV)
-	if err != nil || rebuiltID != small.RowID() {
-		t.Fatalf("BuildPut rebuilt rowID = %d, want %d (err=%v)", rebuiltID, small.RowID(), err)
-	}
 
 	// Invalid tag-0 prefixes are rejected.
 	for name, bad := range map[string][]byte{
@@ -398,19 +385,6 @@ func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 			t.Errorf("DecodeRowWithID accepted %s", name)
 		}
 	}
-}
-
-type singleTableCatalog struct{ def *catalog.Table }
-
-func (c singleTableCatalog) Name(catalog.ObjectID, string) (catalog.NameTarget, bool, error) {
-	return catalog.NameTarget{}, false, nil
-}
-
-func (c singleTableCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
-	if id == c.def.ID {
-		return c.def, true, nil
-	}
-	return nil, false, nil
 }
 
 // TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits tests INSERT, UPDATE

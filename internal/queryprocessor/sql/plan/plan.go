@@ -41,8 +41,8 @@ import (
 
 // Plan is the plan of a statement: *Select, *Explain, *Insert, *Update,
 // *Delete, *TruncateTable, *PurgeTenant, *CreateSchema, *DropSchema,
-// *CreateTable, *DropTable, *CreateStream, *AlterStream, *DropStream,
-// *TruncateStream, *Emit, *Cancel, or *Nothing.
+// *CreateTable, *AlterTable, *DropTable, *CreateStream, *AlterStream,
+// *DropStream, *TruncateStream, *Emit, *Cancel, or *Nothing.
 type Plan interface {
 	planned()
 }
@@ -157,6 +157,9 @@ type CreateTable struct{ bind.CreateTable }
 // DropTable is the plan of a DROP TABLE.
 type DropTable struct{ bind.DropTable }
 
+// AlterTable is the plan of an ALTER TABLE. It reads no key and no range.
+type AlterTable struct{ bind.AlterTable }
+
 // Nothing is the plan of a statement that changes nothing and returns
 // nothing.
 type Nothing struct{}
@@ -171,6 +174,7 @@ func (*CreateSchema) planned()  {}
 func (*DropSchema) planned()    {}
 func (*CreateTable) planned()   {}
 func (*DropTable) planned()     {}
+func (*AlterTable) planned()    {}
 func (*Nothing) planned()       {}
 
 // Build returns the plan of the bound statement s.
@@ -205,6 +209,8 @@ func Build(s bind.Statement) Plan {
 		return &CreateTable{*s}
 	case *bind.DropTable:
 		return &DropTable{*s}
+	case *bind.AlterTable:
+		return &AlterTable{*s}
 	case *bind.CreateStream:
 		return &CreateStream{*s}
 	case *bind.AlterStream:

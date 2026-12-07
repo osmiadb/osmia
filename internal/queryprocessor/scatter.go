@@ -613,6 +613,8 @@ func (b *metaBindView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.V
 	return nil, nil, false
 }
 func (b *metaBindView) UseTable(catalog.ObjectID, string, string) {}
+func (b *metaBindView) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+}
 func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
 func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
 	return nil, errors.New("the bind of a query reads no event")
@@ -1809,6 +1811,10 @@ func (mv *MultiView) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn fun
 func (mv *MultiView) Tenant() tenant.ID                     { return mv.acct.Request().Tenant() }
 func (mv *MultiView) Time() time.Time                       { return mv.meta.taken }
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string) {}
+
+// UseColumns records nothing: a query does not commit.
+func (mv *MultiView) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+}
 func (mv *MultiView) UseStream(catalog.ObjectID, string, string) {}
 func (mv *MultiView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	mv.wroteOnce()

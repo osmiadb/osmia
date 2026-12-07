@@ -21,9 +21,11 @@
 //
 // The functions read and write through a Txn: the transaction of the
 // statement, which records the reads that decide its conflicts. The
-// transaction keeps the table with each write of a row. When the catalog
-// changed before the commit, it builds the row again through the table,
-// with the new definition.
+// transaction keeps the table with each write of a row. When the definition
+// of the table changed before the commit, the commit builds the writes of
+// the rows again with the new definition through a Builder (rebuild.go),
+// which turns the change of each row into its writes as a statement does
+// (changes.go).
 //
 // The events of the Streams are no rows: stream.go checks the parts of an
 // event, which the transaction keeps until its commit, reads the events of
@@ -349,46 +351,6 @@ func Apply(tx Txn, acct *account.Statement, t *Table, of string, changes ...Chan
 	return c.Finish(tx, acct)
 }
 
-// apply writes the changes as Apply does, with the sets of entries sets of
-// the definition of t.
-func apply(tx Txn, acct *account.Statement, t *Table, of string, sets []entrySet, changes []Change) error {
-	for _, c := range changes {
-		if removed, _, _ := writes(c); removed != nil {
-			tx.DeleteRow(removed.key, (*rows)(t))
-			if err := acct.Pass(len(removed.key)); err != nil {
-				return err
-			}
-		}
-		if err := removeEntries(tx, acct, *t, sets, c); err != nil {
-			return err
-		}
-	}
-	written := make([][]writtenEntry, len(sets))
-	for _, c := range changes {
-		_, put, free := writes(c)
-		if put == nil {
-			continue
-		}
-		if free {
-			_, found, err := tx.Get(keyOf(*t, Key{Kind: PrimaryKey}), put.key)
-			if err != nil {
-				return err
-			}
-			if found {
-				return duplicateKey(*t, rowName(c.N, of))
-			}
-		}
-		tx.PutRow(put.key, put.value, (*rows)(t))
-		if err := acct.Pass(len(put.key) + len(put.value)); err != nil {
-			return err
-		}
-		if err := addEntries(tx, acct, *t, sets, c, rowName(c.N, of), written); err != nil {
-			return err
-		}
-	}
-	return verifyEntries(tx, acct, *t, sets, written)
-}
-
 // duplicateKey returns the UNIQUE_VIOLATION error of a row of the table t,
 // whose primary key another row has. which says which row it is.
 func duplicateKey(t Table, which string) error {
@@ -419,6 +381,11 @@ type tableExists struct {
 	id   catalog.ObjectID
 	name string
 }
+
+var _ txn.WriteCondition = tableExists{}
+
+// Table returns the object ID of the table.
+func (c tableExists) Table() catalog.ObjectID { return c.id }
 
 // Check returns OBJECT_NOT_FOUND when state has no definition of the table.
 func (c tableExists) Check(state txn.State) error {

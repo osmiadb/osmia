@@ -893,8 +893,21 @@ type ColumnDescriptor struct {
 	//
 	// Skip: as max_field_id.
 	AutoIncrement bool `protobuf:"varint,7,opt,name=auto_increment,json=autoIncrement,proto3" json:"auto_increment,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Whether the column has the value of the rows that were there when
+	// ALTER TABLE ... ADD COLUMN added it: has_origin_default is true for a
+	// column that ADD COLUMN added, and false for a column of CREATE TABLE.
+	// A row without a field of the column reads origin_default_payload as
+	// the value of the column. The bytes are empty for NULL. For another
+	// value they are the bytes of the field of the value in a row after the
+	// column ID: the unsigned varint of the size of the payload plus 1, and
+	// then the payload. SET DEFAULT and DROP DEFAULT do not change them.
+	//
+	// Skip: as max_field_id.
+	HasOriginDefault bool `protobuf:"varint,8,opt,name=has_origin_default,json=hasOriginDefault,proto3" json:"has_origin_default,omitempty"`
+	// Skip: as max_field_id.
+	OriginDefaultPayload []byte `protobuf:"bytes,9,opt,name=origin_default_payload,json=originDefaultPayload,proto3" json:"origin_default_payload,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ColumnDescriptor) Reset() {
@@ -974,6 +987,20 @@ func (x *ColumnDescriptor) GetAutoIncrement() bool {
 		return x.AutoIncrement
 	}
 	return false
+}
+
+func (x *ColumnDescriptor) GetHasOriginDefault() bool {
+	if x != nil {
+		return x.HasOriginDefault
+	}
+	return false
+}
+
+func (x *ColumnDescriptor) GetOriginDefaultPayload() []byte {
+	if x != nil {
+		return x.OriginDefaultPayload
+	}
+	return nil
 }
 
 // Expression is an expression of the definition of a table: a DEFAULT, the
@@ -1649,7 +1676,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\btable_id\x18\x01 \x01(\x04R\atableId\x12\x1b\n" +
 	"\tcolumn_id\x18\x02 \x01(\rR\bcolumnId\x12\x1d\n" +
 	"\n" +
-	"table_name\x18\x03 \x01(\tR\ttableName\"\xa1\x02\n" +
+	"table_name\x18\x03 \x01(\tR\ttableName\"\x85\x03\n" +
 	"\x10ColumnDescriptor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +
@@ -1658,7 +1685,9 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"maxFieldId\x12<\n" +
 	"\rdefault_value\x18\x05 \x01(\v2\x17.internal.v1.ExpressionR\fdefaultValue\x125\n" +
 	"\tgenerated\x18\x06 \x01(\v2\x17.internal.v1.ExpressionR\tgenerated\x12%\n" +
-	"\x0eauto_increment\x18\a \x01(\bR\rautoIncrement\"\x1e\n" +
+	"\x0eauto_increment\x18\a \x01(\bR\rautoIncrement\x12,\n" +
+	"\x12has_origin_default\x18\b \x01(\bR\x10hasOriginDefault\x124\n" +
+	"\x16origin_default_payload\x18\t \x01(\fR\x14originDefaultPayload\"\x1e\n" +
 	"\n" +
 	"Expression\x12\x10\n" +
 	"\x03sql\x18\x01 \x01(\tR\x03sql\"\x85\x01\n" +

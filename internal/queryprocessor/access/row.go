@@ -331,6 +331,10 @@ type rowDecoder struct {
 	// each position.
 	byID  []columnAt
 	inKey []bool
+	// origins holds, at the position of each column that ADD COLUMN added,
+	// the value of the rows that were there when it was added, which a row
+	// without a field of the column has.
+	origins []types.Value
 	// err is the failure of each decode, when the definition gives the
 	// primary key or the tenant column a column that the table does not
 	// have, or the primary key a column of a type that a key has no value
@@ -353,6 +357,20 @@ func newRowDecoder(t *catalog.Table) *rowDecoder {
 		d.byID[pos] = columnAt{id: c.ID, pos: pos}
 	}
 	slices.SortFunc(d.byID, func(a, b columnAt) int { return cmp.Compare(a.id, b.id) })
+	for pos, c := range t.Columns {
+		if !c.HasOriginDefault {
+			continue
+		}
+		if d.origins == nil {
+			d.origins = make([]types.Value, len(t.Columns))
+		}
+		v, err := originDefault(c)
+		if err != nil {
+			d.err = fmt.Errorf("decode a row of the table %d: the value of the rows before the column %q: %w", t.ID, c.Name, err)
+			return d
+		}
+		d.origins[pos] = v
+	}
 	for i, id := range t.PrimaryKey.Columns {
 		c, err := keyColumn(t, i)
 		if err != nil {
@@ -566,6 +584,21 @@ func encodeRow(t *catalog.Table, id tenant.ID, row []types.Value) (key, value []
 		value = appendField(value, c, row[pos])
 	}
 	return key, value, nil
+}
+
+// primaryKeyOf returns the values of the primary key of t in row, which has
+// a value for each column of t in the order of its columns. The values are
+// in the order of the key.
+func primaryKeyOf(t *catalog.Table, row []types.Value) ([]types.Value, error) {
+	pk := make([]types.Value, len(t.PrimaryKey.Columns))
+	for i, id := range t.PrimaryKey.Columns {
+		pos, found := t.ColumnIndex(id)
+		if !found {
+			return nil, fmt.Errorf("encode a row: the primary key %q of the table %d has the column ID %d, which is no column of the table", t.PrimaryKey.Name, t.ID, id)
+		}
+		pk[i] = row[pos]
+	}
+	return pk, nil
 }
 
 // inPrimaryKey reports whether the column id is a column of the primary key
@@ -880,7 +913,7 @@ func decodeRowIDPrefix(tableID catalog.ObjectID, value []byte) (rowID uint64, re
 // of every tenant, whatever the tenant of the transaction is. It skips the
 // internal row ID prefix when present and skips the field of a column that t
 // does not have. It fails when the value has no field of a column of t whose
-// value the key does not hold.
+// value the key does not hold, and which ADD COLUMN did not add.
 func (tbl Table) DecodeRow(key, value []byte) ([]types.Value, error) {
 	values, _, err := tbl.DecodeRowWithID(key, value)
 	return values, err
@@ -888,6 +921,9 @@ func (tbl Table) DecodeRow(key, value []byte) ([]types.Value, error) {
 
 // DecodeRowWithID decodes a table_row key and value, returning both the user
 // column values and the internal row ID (0 when the value has no row ID tag).
+// A column that ADD COLUMN added, whose field the value does not have, has
+// the value of the rows that were there when it was added: the row was
+// written before the column was added. An explicit NULL has a field.
 func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, uint64, error) {
 	t, d := tbl.Def, tbl.rowDecoder()
 	row, err := d.decodeKey(t, key)
@@ -947,11 +983,30 @@ func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, uint64, erro
 		seen[pos] = true
 	}
 	for pos, c := range t.Columns {
-		if !seen[pos] && !d.inKey[pos] {
+		switch {
+		case seen[pos] || d.inKey[pos]:
+		case c.HasOriginDefault:
+			row[pos] = d.origins[pos]
+		default:
 			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the value has no field of the column %q", t.ID, c.Name)
 		}
 	}
 	return row, rowID, nil
+}
+
+// originDefault returns the value of the rows that were there when ADD
+// COLUMN added the column c: NULL for no bytes, and otherwise the value of
+// the field whose header and payload the bytes are.
+func originDefault(c catalog.Column) (types.Value, error) {
+	b := c.OriginDefault
+	if len(b) == 0 {
+		return types.Null(), nil
+	}
+	header, n := uvarint(b)
+	if n == 0 || header == 0 || header-1 != uint64(len(b)-n) {
+		return types.Value{}, fmt.Errorf("the bytes are not the header and the payload of a field")
+	}
+	return decodeField(c, false, b[n:])
 }
 
 // decodeField returns the value of the column c in a field: NULL when null

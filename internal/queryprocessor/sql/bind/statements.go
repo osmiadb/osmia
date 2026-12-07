@@ -47,7 +47,7 @@ func (kindBinders) CreateSchema(statements.Kind) bindFunc          { return type
 func (kindBinders) DropSchema(statements.Kind) bindFunc            { return typed((*binder).bindDropSchema) }
 func (kindBinders) CreateTable(statements.Kind) bindFunc           { return typed((*binder).bindCreateTable) }
 func (kindBinders) CreateAppendOnlyTable(statements.Kind) bindFunc { return createTable }
-func (kindBinders) AlterTable(statements.Kind) bindFunc            { return unbuilt }
+func (kindBinders) AlterTable(statements.Kind) bindFunc            { return typed((*binder).bindAlterTable) }
 func (kindBinders) DropTable(statements.Kind) bindFunc             { return typed((*binder).bindDropTable) }
 func (kindBinders) CreateStream(statements.Kind) bindFunc          { return typed((*binder).bindCreateStream) }
 func (kindBinders) AlterStream(statements.Kind) bindFunc           { return typed((*binder).bindAlterStream) }

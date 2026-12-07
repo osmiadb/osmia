@@ -43,6 +43,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -92,6 +93,13 @@ type Txn interface {
 	// conflicts at its commit when a transaction that committed after its
 	// snapshot dropped the table, and the conflict names the table.
 	UseTable(id catalog.ObjectID, schema, object string)
+	// UseColumns records that a statement read the columns read and wrote
+	// the columns written of the table def, whose namespace and name are
+	// schema and object. The commit of a transaction that wrote a column
+	// that a transaction that committed after its snapshot dropped fails
+	// with OBJECT_NOT_FOUND, and the commit of a transaction that read such
+	// a column, and wrote, conflicts on the definition of the table.
+	UseColumns(def *catalog.Table, schema, object string, read, written []catalog.ColumnID)
 	// DeleteRanges removes the ranges that r builds in the catalog of the
 	// transaction. The commit builds them again in the catalog of the
 	// commit when the catalog changed after the snapshot.
@@ -293,17 +301,55 @@ func newRun(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, 
 
 // useTables records that the statement of the plan p uses the definition of
 // each table and of each Stream that it scans, and of each table that a
-// path of it reads.
+// path of it reads. It records the columns of each of those tables that the
+// statement reads, and of the table of an INSERT, which RETURNING reads, and
+// the columns that an INSERT or an UPDATE writes: the columns that the
+// statement names, whose drop makes the statement fail with
+// OBJECT_NOT_FOUND in the order of the commits.
 func useTables(tx Txn, p plan.Plan) {
 	for _, s := range plan.Scans(p) {
 		tx.UseTable(s.Table.Def.ID, s.Table.Schema, s.Table.Object)
+		tx.UseColumns(s.Table.Def, s.Table.Schema, s.Table.Object, readColumns(s.Table), nil)
 	}
 	for _, s := range plan.StreamScans(p) {
 		tx.UseStream(s.Stream.Def.ID, s.Stream.Schema, s.Stream.Object)
 	}
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)
+		tx.UseColumns(path.Target.Def, path.Target.Schema, path.Target.Object, readColumns(path.Target), nil)
 	}
+	switch p := p.(type) {
+	case *plan.Insert:
+		targets := p.Targets
+		if p.OnConflict != nil && p.OnConflict.Update != nil {
+			targets = append(slices.Clip(targets), p.OnConflict.Update.Targets...)
+		}
+		tx.UseColumns(p.Table.Def, p.Table.Schema, p.Table.Object, readColumns(p.Table), columnIDs(p.Table.Def, targets))
+	case *plan.Update:
+		tx.UseColumns(p.Scan.Table.Def, p.Scan.Table.Schema, p.Scan.Table.Object, nil, columnIDs(p.Scan.Table.Def, p.Targets))
+	}
+}
+
+// readColumns returns the IDs of the columns of t that the statement reads:
+// each column, when the binder did not count them.
+func readColumns(t bind.Table) []catalog.ColumnID {
+	pos := t.Reads.Positions()
+	if pos == nil {
+		pos = make([]int, len(t.Def.Columns))
+		for i := range pos {
+			pos[i] = i
+		}
+	}
+	return columnIDs(t.Def, pos)
+}
+
+// columnIDs returns the IDs of the columns of def at the positions pos.
+func columnIDs(def *catalog.Table, pos []int) []catalog.ColumnID {
+	ids := make([]catalog.ColumnID, len(pos))
+	for i, at := range pos {
+		ids[i] = def.Columns[at].ID
+	}
+	return ids
 }
 
 // Execute runs the plan p with the values params of its parameters in tx,
@@ -353,6 +399,8 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.createTable(p)
 	case *plan.DropTable:
 		return Result{}, access.DropTable(tx, p.Namespace, p.Name, p.Full, p.ID)
+	case *plan.AlterTable:
+		return r.alterTable(p)
 	case *plan.CreateStream:
 		return r.createStream(p)
 	case *plan.AlterStream:

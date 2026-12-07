@@ -46,10 +46,10 @@ func TestBuildAgainChecksTheSizeOfTheCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := grow.BuildAgain(req, withDefinition(withDefinition(newSnapshot(3), 1, half), 2, half), catalog.NewVersions().Take(6)); err != nil {
+	if _, err := grow.BuildAgain(req, withDefinition(withDefinition(newSnapshot(3), 1, half), 2, half), catalog.NewVersions().Take(6), shapes{}); err != nil {
 		t.Errorf("BuildAgain of a change of a definition to a smaller size, on a catalog at the limit = %v, want the request", err)
 	}
-	_, err = grow.BuildAgain(req, withDefinition(withDefinition(newSnapshot(3), 1, half), 4, half), catalog.NewVersions().Take(6))
+	_, err = grow.BuildAgain(req, withDefinition(withDefinition(newSnapshot(3), 1, half), 4, half), catalog.NewVersions().Take(6), shapes{})
 	wantReason(t, "BuildAgain of a new definition on a catalog at the limit", err, reasons.SizeLimitExceeded)
 
 	shrink := New(withDefinition(newSnapshot(3), 1, half), &counter{}, request(t))
@@ -59,7 +59,7 @@ func TestBuildAgainChecksTheSizeOfTheCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := shrink.BuildAgain(req, withDefinition(withDefinition(newSnapshot(3), 1, half), 4, half+1), catalog.NewVersions().Take(6)); err != nil {
+	if _, err := shrink.BuildAgain(req, withDefinition(withDefinition(newSnapshot(3), 1, half), 4, half+1), catalog.NewVersions().Take(6), shapes{}); err != nil {
 		t.Errorf("BuildAgain of a transaction that makes a catalog over the limit smaller = %v, want the request", err)
 	}
 }

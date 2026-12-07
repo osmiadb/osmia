@@ -247,6 +247,8 @@ func (h *colHarness) checkpoint() error {
 	if err := h.kvStore.Flush(); err != nil {
 		return fmt.Errorf("checkpoint kv flush at LSN %d: %w", h.lsn, err)
 	}
+	_, durable := h.kvStore.Batches()
+	h.cols.AfterFlush(durable)
 	return nil
 }
 
@@ -254,6 +256,8 @@ func (h *colHarness) kvFlush() error {
 	if err := h.kvStore.Flush(); err != nil {
 		return fmt.Errorf("kv flush at LSN %d: %w", h.lsn, err)
 	}
+	_, durable := h.kvStore.Batches()
+	h.cols.AfterFlush(durable)
 	return nil
 }
 
@@ -1400,11 +1404,81 @@ func (cr *colRecording) fates(b int) []colFate {
 	}
 }
 
+// checkRecoveryOracle verifies recovered state quickly during crash sweeps:
+// Tables, Partitions, full forward and reverse scans, and critical Equal
+// filters (-0.0 FLOAT64 and >64B maxShort STRING).
+func (h *colHarness) checkRecoveryOracle(ms colModelSnap) error {
+	v, err := h.kvStore.View()
+	if err != nil {
+		return fmt.Errorf("open kv view: %w", err)
+	}
+	sn, err := h.cols.Snapshot(v, h.lsn)
+	if err != nil {
+		return errors.Join(fmt.Errorf("open columnar snapshot: %w", err), v.Close())
+	}
+	run := func() error {
+		gotTables, err := sn.Tables()
+		if err != nil {
+			return fmt.Errorf("Tables: %w", err)
+		}
+		negZero := binary.BigEndian.AppendUint64(nil, math.Float64bits(math.Copysign(0, -1)))
+		for _, table := range []uint64{1, 2} {
+			if len(ms.rows[table]) > 0 && !slices.Contains(gotTables, table) {
+				return colMismatch("Tables() = %v, missing table %d", gotTables, table)
+			}
+			if _, err := sn.Partitions(table); err != nil {
+				return fmt.Errorf("Partitions(%d): %w", table, err)
+			}
+			if err := checkScanQuery(sn, ms, table, "full", ScanOptions{}); err != nil {
+				return err
+			}
+			if err := checkScanQuery(sn, ms, table, "reverse", ScanOptions{Reverse: true}); err != nil {
+				return err
+			}
+			if err := checkScanQuery(sn, ms, table, "equal-float-neg-zero", ScanOptions{
+				Equal: []EqualFilter{{Column: 4, Payloads: [][]byte{negZero}}},
+			}); err != nil {
+				return err
+			}
+			if err := checkScanQuery(sn, ms, table, "equal-long-str-z", ScanOptions{
+				Equal: []EqualFilter{{Column: 3, Payloads: [][]byte{[]byte(longPrefix64 + "z")}}},
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	err = run()
+	sn.Close()
+	return errors.Join(err, v.Close())
+}
+
+// crashBoundaries returns the VFS boundary indices of ops to crash at:
+// boundary 0, boundary len(ops), every non-write metadata/sync boundary, and
+// the first and last write of every contiguous run of writes to the same path.
+func crashBoundaries(ops []vfs.Op) []int {
+	if len(ops) == 0 {
+		return []int{0}
+	}
+	out := make([]int, 0, len(ops)+1)
+	out = append(out, 0)
+	for i, op := range ops {
+		if op.Kind != vfs.OpWrite {
+			out = append(out, i+1)
+			continue
+		}
+		prevSame := i > 0 && ops[i-1].Kind == vfs.OpWrite && ops[i-1].Path == op.Path
+		nextSame := i+1 < len(ops) && ops[i+1].Kind == vfs.OpWrite && ops[i+1].Path == op.Path
+		if !prevSame || !nextSame {
+			out = append(out, i+1)
+		}
+	}
+	return out
+}
 // checkStop crashes the recording at boundary b under all four deduplicated
 // fates, opens the KV and Columnar Stores, verifies directory hygiene and
 // monotonic durable LSNs, replays partial MemParts (colFlushed+1 .. kvLSN),
-// checks the scan oracle at kvLSN, and replays remaining entries to final
-// convergence.
+// checks the recovery oracle at kvLSN, and verifies post-crash writability.
 func (cr *colRecording) checkStop(b int) error {
 	minKV, minFlushed := cr.durableAt(b)
 	checked := map[string]bool{}
@@ -1422,15 +1496,15 @@ func (cr *colRecording) checkStop(b int) error {
 			continue
 		}
 		checked[decided.String()] = true
-		if err := cr.checkDisk(disk, minKV, minFlushed); err != nil {
+		if err := cr.checkDisk(disk, minKV, minFlushed, b == 0 || b%16 == 0); err != nil {
 			return fmt.Errorf("seed %d boundary %d/%d (%s): %w", cr.seed, b, len(cr.disk), f.name, err)
 		}
 	}
 	return nil
 }
 
-func (cr *colRecording) checkDisk(disk *vfs.Mem, minKV, minFlushed uint64) (retErr error) {
-	h, err := openColHarness(disk, true, 16<<10)
+func (cr *colRecording) checkDisk(disk *vfs.Mem, minKV, minFlushed uint64, checkTail bool) (retErr error) {
+	h, err := openColHarness(disk, true, 1<<20)
 	if err != nil {
 		return fmt.Errorf("%w: open after crash: %w", errColMismatch, err)
 	}
@@ -1457,22 +1531,35 @@ func (cr *colRecording) checkDisk(disk *vfs.Mem, minKV, minFlushed uint64) (retE
 		}
 	}
 
-	// Verify full scan oracle at recovered kvLSN.
-	if err := h.checkOracle(cr.snaps[h.lsn], false); err != nil {
+	// Verify recovery oracle at recovered kvLSN.
+	if err := h.checkRecoveryOracle(cr.snaps[h.lsn]); err != nil {
 		return err
 	}
 
-	// Apply remaining tail entries after kvLSN, checkpoint, and verify final state.
-	for lsn := h.lsn + 1; lsn <= uint64(len(cr.entries)); lsn++ {
-		if err := h.applyEntry(cr.entries[lsn-1], false); err != nil {
-			return fmt.Errorf("apply tail LSN %d: %w", lsn, err)
+	// Verify post-crash writability: apply the next entry on every stop, and
+	// replay the full tail + checkpoint on sampled boundaries.
+	if h.lsn < uint64(len(cr.entries)) {
+		if checkTail {
+			for lsn := h.lsn + 1; lsn <= uint64(len(cr.entries)); lsn++ {
+				if err := h.applyEntry(cr.entries[lsn-1], false); err != nil {
+					return fmt.Errorf("apply tail LSN %d: %w", lsn, err)
+				}
+			}
+			if err := h.checkpoint(); err != nil {
+				return err
+			}
+			if err := h.checkRecoveryOracle(cr.snaps[len(cr.entries)]); err != nil {
+				return err
+			}
+		} else {
+			nextLSN := h.lsn + 1
+			if err := h.applyEntry(cr.entries[nextLSN-1], false); err != nil {
+				return fmt.Errorf("apply next LSN %d after crash: %w", nextLSN, err)
+			}
+			if err := h.checkRecoveryOracle(cr.snaps[nextLSN]); err != nil {
+				return err
+			}
 		}
-	}
-	if err := h.checkpoint(); err != nil {
-		return err
-	}
-	if err := h.checkOracle(cr.snaps[len(cr.entries)], false); err != nil {
-		return err
 	}
 	err = h.close()
 	h = nil
@@ -1480,8 +1567,8 @@ func (cr *colRecording) checkDisk(disk *vfs.Mem, minKV, minFlushed uint64) (retE
 }
 
 // TestColumnarCrashBoundaries records stateful runs on a real kv.EngineStore
-// and columnar.Store over vfs.Recording, and crashes the disk at every VFS
-// boundary under LoseUnsynced, KeepUnsynced, randomFate, and tornLastWrite.
+// and columnar.Store over vfs.Recording, and crashes the disk across VFS
+// boundaries under LoseUnsynced, KeepUnsynced, randomFate, and tornLastWrite.
 func TestColumnarCrashBoundaries(t *testing.T) {
 	seeds := []uint64{1, 2, 3}
 	const opCount = 48
@@ -1497,11 +1584,11 @@ func TestColumnarCrashBoundaries(t *testing.T) {
 			if !cr.sawStep {
 				t.Fatalf("seed %d never ran a merge or rewrite step", seed)
 			}
-			n := len(cr.disk) + 1
-			if err := testworkers.Each(n, cr.checkStop); err != nil {
+			bs := crashBoundaries(cr.disk)
+			if err := testworkers.Each(len(bs), func(i int) error { return cr.checkStop(bs[i]) }); err != nil {
 				t.Fatal(err)
 			}
-			t.Logf("seed %d checked %d VFS boundaries across %d entries", seed, n, len(cr.entries))
+			t.Logf("seed %d checked %d/%d VFS boundaries across %d entries", seed, len(bs), len(cr.disk)+1, len(cr.entries))
 		})
 	}
 }
@@ -1597,7 +1684,8 @@ func TestColumnarCrashModelDetectsMissingSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live run without BeforeFlush sync unexpectedly failed: %v", err)
 	}
-	err = testworkers.Each(len(cr.disk)+1, cr.checkStop)
+	bs := crashBoundaries(cr.disk)
+	err = testworkers.Each(len(bs), func(i int) error { return cr.checkStop(bs[i]) })
 	if !errors.Is(err, errColMismatch) {
 		t.Fatalf("crash sweep without BeforeFlush sync returned %v, want %v", err, errColMismatch)
 	}

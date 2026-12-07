@@ -2,6 +2,8 @@ version: "2"
 
 linters:
   enable:
+    - bidichk
+    - bodyclose
     - depguard
     - errcheck
     - errorlint
@@ -48,6 +50,59 @@ linters:
           deny:
             - pkg: github.com/prometheus/client_golang
               desc: register and serve metrics only through the generated package internal/gen/defs/metrics
+        restricted_stdlib:
+          files:
+            - "$all"
+            - "!**/tools/**"
+            - "!**/test/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: os/exec
+              desc: the server spawns no subprocesses
+            - pkg: plugin
+              desc: the server loads no dynamic plugins
+            - pkg: net/http/pprof
+              desc: the server exposes no pprof HTTP handlers
+            - pkg: net/http/cgi
+              desc: the server exposes no CGI HTTP handlers
+            - pkg: net/rpc
+              desc: the server exposes no net/rpc handlers
+        unsafe_imports:
+          files:
+            - "$all"
+            - "!**/internal/gen/**"
+            - "!**/api/go/**"
+            - "!**/internal/format/keyspace/bitmap/roaring.go"
+            - "!**/internal/adjudicator/bitmaps.go"
+            - "!**/internal/adjudicator/streams.go"
+            - "!**/internal/storage/columnar/format_test.go"
+          deny:
+            - pkg: unsafe
+              desc: unsafe is restricted to generated protobuf packages and explicit layout-accounting files
+        internal_os:
+          files:
+            - "**/internal/**"
+            - "!**/*_test.go"
+            - "!**/internal/environment/vfs/**"
+            - "!**/internal/logging/**"
+            - "!**/internal/testkit/leakcheck/**"
+            - "!**/internal/testkit/testport/**"
+          deny:
+            - pkg: os
+              desc: internal packages access the filesystem and process environment through internal/environment/vfs
+        non_crypto_rand:
+          files:
+            - "$all"
+            - "!**/*_test.go"
+            - "!**/test/**"
+            - "!**/tools/**"
+            - "!**/internal/queryprocessor/types/typestest/**"
+            - "!**/internal/storage/kv/kvtest/**"
+          deny:
+            - pkg: math/rand
+              desc: production code does not use math/rand; use crypto/rand or deterministic sources
+            - pkg: math/rand/v2
+              desc: production code does not use math/rand/v2; use crypto/rand or deterministic sources
     forbidigo:
       analyze-types: true
       forbid:
@@ -78,6 +133,10 @@ linters:
         - pattern: ^log\.(Logger\.)?(Print|Fatal|Panic).*$
           pkg: ^log$
           msg: write a log line with internal/logging, which takes a generated event
+        # Handwritten unsafe imports inspect type layout only (Sizeof, Alignof,
+        # Offsetof). Generated protobuf packages are excluded below.
+        - pattern: ^unsafe\.(Pointer|Slice|SliceData|String|StringData|Add)$
+          msg: inspect type layout only; do not use unsafe pointer, slice, or string conversions
   exclusions:
     rules:
       - path-except: internal/(storage/statemachine|format/logentry)/
@@ -112,6 +171,11 @@ linters:
         linters:
           - forbidigo
         text: (build an error of the server with dberr\.New|write a log line with internal/logging)
+      # Generated protobuf packages use unsafe pointer operations internally.
+      - path: ^(internal/gen|api/go)/
+        linters:
+          - forbidigo
+        text: inspect type layout only
       # The clock of the operating system is the one place that reads it.
       - path: internal/environment/clock/clock\.go
         linters:

@@ -119,10 +119,10 @@ type Txn interface {
 	Emits() int
 	// Cancel deletes the scheduled event that the receipt r names at the
 	// commit. CancelNamed deletes the scheduled event of the tenant tn of
-	// the Stream id with the name name at the commit, and reports whether
-	// there is such an event.
+	// the Stream id, whose name with its namespace is stream, with the name
+	// name at the commit, and reports whether there is such an event.
 	Cancel(r keyspace.Receipt) error
-	CancelNamed(id catalog.ObjectID, tn keyspace.Tenant, name string) (bool, error)
+	CancelNamed(id catalog.ObjectID, stream string, tn keyspace.Tenant, name string) (bool, error)
 	// TruncateStream deletes the events of the tenant tenant of the Stream
 	// id at the commit, or its events with no tenant when hasTenant is
 	// false.

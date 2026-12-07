@@ -394,7 +394,8 @@ func TestCancelByNameDeletesTheScheduledEventWithTheName(t *testing.T) {
 
 // A CANCEL by name decides its event when it runs. When the event becomes
 // visible after the snapshot of an interactive transaction with the CANCEL,
-// the commit fails with TX_CONFLICT and cancels nothing: the event stays
+// the commit fails with TX_CONFLICT, which names the read of the event
+// name, and cancels nothing: the event stays
 // visible. The CANCEL in a new transaction finds no event, and its count is
 // 0.
 func TestACancelByNameConflictsWithTheEventBecomingVisible(t *testing.T) {
@@ -410,10 +411,8 @@ func TestACancelByNameConflictsWithTheEventBecomingVisible(t *testing.T) {
 		checkCount(t, "a CANCEL by name before the event becomes visible", a.run(t, sqlStep("CANCEL FROM ev NAMED 'n'")), 1)
 		advance(time.Minute)
 		checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY seq", typeColumn, typeRows("soon"))
-		got := a.commit(t)
-		if got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" {
-			t.Errorf("CommitTx after the event became visible = %v, want TX_CONFLICT", got)
-		}
+		wantError(t, "CommitTx after the event became visible", a.commit(t), connect.CodeAborted, "TX_CONFLICT",
+			map[string]string{"objectType": "stream", "objectName": "public.ev", "keyType": "EVENT_NAME"})
 		checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY seq", typeColumn, typeRows("soon"))
 
 		b := cl.begin(t, &osmiav1.BeginTx{})

@@ -17,6 +17,7 @@ import (
 // conflictTables are the tables and the rows of the tests of the metadata
 // of TX_CONFLICT. w has an index on k, and u a unique constraint on email.
 // orders links to customers, and employees to itself. A test drops gone.
+// The Stream ev has the scheduled event with the name taken.
 var conflictTables = []string{
 	"CREATE TABLE w (id INT64, n INT64, k INT64, s STRING, PRIMARY KEY (id), INDEX (k))",
 	"CREATE TABLE u (id INT64, email STRING, PRIMARY KEY (id), CONSTRAINT u_email UNIQUE (email))",
@@ -26,12 +27,18 @@ var conflictTables = []string{
 	"CREATE TABLE gone (id INT64, n INT64, PRIMARY KEY (id))",
 	"CREATE TABLE log (id INT64, PRIMARY KEY (id))",
 	"CREATE TABLE bm (id INT64, a INT64, b INT64, ord INT64, tags Array(STRING), parent REF(customers), PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (ord), INDEX (tags))",
+	"CREATE STREAM ev",
 	"INSERT INTO w (id, n, k, s) VALUES (1, 0, 1, 'a'), (2, 0, 2, 'b')",
 	"INSERT INTO customers (id, name) VALUES (1, 'c'), (2, 'c2')",
 	"INSERT INTO employees (id, name, manager) VALUES (1, 'boss', NULL), (2, 'staff', 1)",
 	"INSERT INTO gone (id, n) VALUES (1, 0)",
 	"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (1, 1, 2, 10, ARRAY['x'], 1), (2, 3, 4, 20, ARRAY['y'], 2)",
+	"EMIT INTO ev TYPE 'e' VISIBLE AFTER INTERVAL '1 hour' NAMED 'taken'",
 }
+
+// eventNameMetadata is the metadata of TX_CONFLICT that names a read of an
+// event name of the Stream ev.
+var eventNameMetadata = map[string]string{"objectType": "stream", "objectName": "public.ev", "keyType": "EVENT_NAME"}
 
 // readMetadata returns the metadata of TX_CONFLICT that names a read of the
 // table object, with its namespace, by the key of the kind keyType with the
@@ -54,7 +61,8 @@ func readMetadata(object, keyType, keyName, rangeColumns, path string) map[strin
 // the primary key, under an alias, of every row, by an index, and of a
 // path. It also names the reads that EXPLAIN shows no row for: the key of
 // a row that an INSERT finds absent, for the primary key and for a unique
-// constraint. It names the read of the check of a link, and the definition
+// constraint, and the name of an event that an EMIT or a CANCEL by name
+// reads. It names the read of the check of a link, and the definition
 // of a table that a DDL statement dropped, by the table alone. When the
 // reads of two statements conflicted, it names the read of the first
 // statement, also when the commit that wrote into it came later. The
@@ -67,7 +75,7 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 		cl := newClient(t, s, c.entryPoint)
 		var ddlSteps, dmlSteps []*osmiav1.SqlStep
 		for i, sql := range conflictTables {
-			if i < 8 {
+			if i < 9 {
 				ddlSteps = append(ddlSteps, sqlStep(sql))
 			} else {
 				dmlSteps = append(dmlSteps, sqlStep(sql))
@@ -97,6 +105,9 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 			{"a multi-index bitmap read hitting its second index", []string{"SELECT id FROM bm WHERE a = 1 AND b = 2 ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (11, 99, 2, 99, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "b", "b", "bm")},
 			{"a multi-index REF and Array read hitting REF", []string{"SELECT id FROM bm WHERE parent = 1 AND has(tags, 'x')"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (12, 99, 99, 99, ARRAY['z'], 1)"}, readMetadata("public.bm", "REF", "parent", "parent", "bm")},
 			{"a multi-index REF and Array read hitting Array INDEX", []string{"SELECT id FROM bm WHERE parent = 1 AND has(tags, 'x')"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (13, 99, 99, 99, ARRAY['x'], 2)"}, readMetadata("public.bm", "INDEX", "tags", "tags", "bm")},
+			{"the name of an event that an EMIT finds absent", []string{"EMIT INTO ev TYPE 'a' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"}, []string{"EMIT INTO ev TYPE 'b' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"}, eventNameMetadata},
+			{"the name of an event that a CANCEL finds", []string{"CANCEL FROM ev NAMED 'taken'"}, []string{"CANCEL FROM ev NAMED 'taken'"}, eventNameMetadata},
+			{"the name of an event that a CANCEL finds absent", []string{"CANCEL FROM ev NAMED 'none'"}, []string{"EMIT INTO ev TYPE 'b' VISIBLE AFTER INTERVAL '1 hour' NAMED 'none'"}, eventNameMetadata},
 			{"an ORDER BY-only bitmap index read", []string{"SELECT id FROM bm ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (14, 99, 99, 5, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "ord", "", "bm")},
 		} {
 			a := cl.begin(t, &osmiav1.BeginTx{})
@@ -140,7 +151,7 @@ func TestTxConflictOfABatchNamesTheReadAndItsStatement(t *testing.T) {
 // in place of stepIndex, and names the read as for a statement. Here the
 // AppendBatch used a definition that DDL changes in each run, and the Emit
 // read that no event has its name, and another batch emits an event with
-// the name in each run.
+// the name in each run: the metadata names the read of the event name.
 func TestTxConflictOfABatchNamesTheStructuredFieldOfTheRead(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -180,9 +191,8 @@ func TestTxConflictOfABatchNamesTheStructuredFieldOfTheRead(t *testing.T) {
 				r.cl.batch(t, sqlStep("EMIT INTO s TYPE 'x' PAYLOAD CAST('' AS BYTES) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
 				r.cl.batch(t, sqlStep("CANCEL (SELECT receipt FROM scheduled_events(s))"))
 			})
-			if got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" || got.metadata["emitIndex"] != "1" || got.metadata["stepIndex"] != "" || got.metadata["appendIndex"] != "" {
-				t.Errorf("the long batch whose Emit keeps conflicting = %v, want TX_CONFLICT with the emitIndex 1 alone of the indexes", got)
-			}
+			wantError(t, "the long batch whose Emit keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT",
+				map[string]string{"objectType": "stream", "objectName": "public.s", "keyType": "EVENT_NAME", "emitIndex": "1"})
 		},
 	})
 }

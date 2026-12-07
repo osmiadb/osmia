@@ -3,6 +3,7 @@ package txn
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -84,8 +85,8 @@ func scheduled(token uint64, ignore bool) commitrequest.Schedule {
 // and a CANCEL of the transaction releases the name of the event that it
 // names. A taken name fails with NAMED_EVENT_EXISTS, or the transaction
 // ignores the event, and keeps no operation of it. The check reads the key
-// of the name, with no source, once for each EMIT that the events of the
-// transaction do not decide. The receipt of an event holds its Stream, its
+// of the name, named as the read of an event name of the Stream, once for
+// each EMIT that the events of the transaction do not decide. The receipt of an event holds its Stream, its
 // ID, and its token.
 func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 	const stream = 1
@@ -140,9 +141,10 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 		t.Errorf("the transaction has %d events, want 3", tx.Emits())
 	}
 	reads := 0
+	want := ReadName{Stream: true, Schema: "public", Object: "s", KeyType: KeyTypeEventName}
 	for _, r := range tx.Reads() {
-		if r.Kind != keys.StreamEvent || r.Object != stream || r.name != 0 {
-			t.Errorf("the read of %x has the kind %s, the object %d, and the name %d, want a read of the Stream with no source", r.Lower, r.Kind.Name(), r.Object, r.name)
+		if name, ok := tx.reads.named(r); r.Kind != keys.StreamEvent || r.Object != stream || !ok || !reflect.DeepEqual(name, want) {
+			t.Errorf("the read of %x has the kind %s, the object %d, and the name %+v, want a read of an event name of the Stream", r.Lower, r.Kind.Name(), r.Object, name)
 		}
 		reads++
 	}

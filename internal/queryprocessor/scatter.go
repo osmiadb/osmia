@@ -627,7 +627,7 @@ func (b *metaBindView) Cancel(keyspace.Receipt) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
 }
-func (b *metaBindView) CancelNamed(catalog.ObjectID, keyspace.Tenant, string) (bool, error) {
+func (b *metaBindView) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
 	b.mv.wroteOnce()
 	return false, b.mv.wrote()
 }
@@ -1828,7 +1828,7 @@ func (mv *MultiView) Cancel(keyspace.Receipt) error {
 	mv.wroteOnce()
 	return mv.wrote()
 }
-func (mv *MultiView) CancelNamed(catalog.ObjectID, keyspace.Tenant, string) (bool, error) {
+func (mv *MultiView) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
 	mv.wroteOnce()
 	return false, mv.wrote()
 }

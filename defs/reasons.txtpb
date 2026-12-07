@@ -328,13 +328,14 @@ metadata_fields {
 }
 metadata_fields {
   name: "keyType"
-  description: "The kind of the key that the read that conflicted used, as the column `key_type` of `EXPLAIN` shows it"
+  description: "The kind of the key that the read that conflicted used, as the column `key_type` of `EXPLAIN` shows it. It is `EVENT_NAME` for the read of the name of a scheduled event in a Stream, which `EXPLAIN` does not show"
   reasons: "TX_CONFLICT"
   values: "PRIMARY_KEY"
   values: "UNIQUE"
   values: "INDEX"
   values: "REF"
   values: "TIME_INDEX"
+  values: "EVENT_NAME"
 }
 metadata_fields {
   name: "keyName"

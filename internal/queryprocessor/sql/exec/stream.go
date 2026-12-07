@@ -468,7 +468,7 @@ func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if has {
 		tn = keyspace.ForTenant(tenant)
 	}
-	canceled, err := r.tx.CancelNamed(s.Def.ID, tn, name)
+	canceled, err := r.tx.CancelNamed(s.Def.ID, s.Name, tn, name)
 	if err != nil || !canceled {
 		return Result{}, err
 	}

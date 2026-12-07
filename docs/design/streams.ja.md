@@ -120,7 +120,7 @@ EMIT INTO <stream>
 | `RETURNING` | 任意 | 出したイベントの列を返す（下記） |
 
 * 句の値はすべて式であり、パラメータも関数も使える。
-* 必須句の `TYPE` および `PAYLOAD`、`HEADERS` の値、`VISIBLE AT`、`VISIBLE AFTER`、`NAMED` に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。任意句の `ORDERING KEY` に `NULL` が渡った場合は、指定なしとして扱う。
+* `TYPE` の値と、書いた `PAYLOAD`、`HEADERS`、`VISIBLE AT`、`VISIBLE AFTER`、`NAMED` の値に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。任意句の `ORDERING KEY` に `NULL` が渡った場合は、指定なしとして扱う。
 * `EMIT` は、出したイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。
 * `RETURNING` には、[Stream を読む](#stream-を読む)の表にある列と `receipt`（`Nullable(STRING)`）を書ける。出したイベントごとに 1 行を返す。`ON CONFLICT IGNORE` で出さなかったイベントの行は返さない。`receipt` は、`VISIBLE AT` または `VISIBLE AFTER` を指定したときに発行した文字列を返し、どちらも指定しないときは `NULL` を返す。
 * `seq`、`emitted_at`、`visible_at` は、コミットのときに決まる。一括トランザクションでは、`RETURNING` はコミットのときの値を返す。対話型トランザクションでは、この 3 つの列を `RETURNING` に書けない。値はコミットの応答で返す（[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`event_id` と `receipt` は、対話型トランザクションの途中でも `RETURNING` に書ける。

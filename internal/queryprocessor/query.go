@@ -561,7 +561,7 @@ func (q *queryRead) Time() time.Time { return q.snapshot.entry.Taken }
 func (q *queryRead) UseTable(catalog.ObjectID, string, string) {}
 
 // UseColumns records nothing: a query does not commit.
-func (q *queryRead) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+func (q *queryRead) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 
 // UseStream records nothing, because a query does not commit.

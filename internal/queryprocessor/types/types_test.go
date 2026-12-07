@@ -223,6 +223,42 @@ func TestTypesAreEqualByTheirKindsArgumentsAndParts(t *testing.T) {
 	}
 }
 
+// Two types are identical when they are equal, with the same time zone in
+// each TIMESTAMP and the same ID in each field of a Struct, also inside an
+// Array and a Map. The name of the table of a REF does not count.
+func TestTypesAreIdenticalWithTheirZonesAndTheIDsOfTheirFields(t *testing.T) {
+	withID := func(name string, id types.FieldID, t types.Type) types.Field {
+		return types.Field{Name: name, ID: id, Type: t}
+	}
+	tokyo := types.TimestampIn(zone(t, "Asia/Tokyo"))
+	for _, c := range []struct {
+		a, b types.Type
+		want bool
+	}{
+		{int64Type, int64Type, true},
+		{int64Type, typestest.Nullable(int64Type), false},
+		{decimalOf(12, 2), decimalOf(18, 2), false},
+		{tokyo, types.TimestampIn(zone(t, "Asia/Tokyo")), true},
+		{types.Of(types.Timestamp), tokyo, false},
+		{arrayOf(tokyo), arrayOf(types.Of(types.Timestamp)), false},
+		{mapOf(stringType, tokyo), mapOf(stringType, types.Of(types.Timestamp)), false},
+		{structOf(withID("a", 1, int64Type)), structOf(withID("a", 1, int64Type)), true},
+		{structOf(withID("a", 1, int64Type)), structOf(withID("a", 7, int64Type)), false},
+		{structOf(withID("a", 1, int64Type)), structOf(withID("b", 1, int64Type)), false},
+		{structOf(withID("a", 1, int64Type)), structOf(withID("a", 1, int64Type), withID("b", 2, typestest.Nullable(int64Type))), false},
+		{arrayOf(structOf(withID("a", 1, tokyo))), arrayOf(structOf(withID("a", 1, types.Of(types.Timestamp)))), false},
+		{types.RefOf(types.RefTarget{ID: 7, Name: "public.customers"}, int64Type), types.RefOf(types.RefTarget{ID: 7, Name: "public.clients"}, int64Type), true},
+		{types.RefOf(types.RefTarget{ID: 7, Name: "public.customers"}, int64Type), types.RefOf(types.RefTarget{ID: 8, Name: "public.customers"}, int64Type), false},
+	} {
+		if got := c.a.Identical(c.b); got != c.want || c.b.Identical(c.a) != c.want {
+			t.Errorf("%s and %s are identical: %v, want %v", c.a, c.b, got, c.want)
+		}
+		if c.want && !c.a.Equal(c.b) {
+			t.Errorf("%s and %s are identical, and not equal", c.a, c.b)
+		}
+	}
+}
+
 // typeOf returns the type that the value v of a parameter gives.
 func typeOf(t *testing.T, v types.Value) types.Type {
 	t.Helper()

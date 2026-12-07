@@ -176,7 +176,7 @@ func (m *pageTestTxn) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Va
 	return nil, nil, false
 }
 func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string)             {}
-func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error                         { return nil }
 func (m *pageTestTxn) Tenant() tenant.ID                                     { return m.tenant }

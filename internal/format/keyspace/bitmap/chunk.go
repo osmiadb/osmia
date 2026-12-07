@@ -13,9 +13,11 @@
 //
 // RoaringBitmap partitions 64-bit row IDs by their upper 48 bits
 // (high = row_id >> 16) into sorted 65,536-bit containers (array, bitset, or
-// run). Sixteen 4,096-bit disk chunks map directly onto one 65,536-bit
-// container. ByteSize tracks the exact heap memory owned by a RoaringBitmap so
-// query execution can charge statement memory accurately.
+// run), and keeps each run of consecutive full containers as one span. Sixteen
+// 4,096-bit disk chunks map directly onto one 65,536-bit container. ByteSize
+// tracks the exact heap memory owned by a RoaringBitmap so query execution can
+// charge statement memory accurately. Encode gives each set one canonical
+// encoding, which DecodeRoaring reads back.
 package bitmap
 
 import (

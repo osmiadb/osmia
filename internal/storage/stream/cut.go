@@ -27,14 +27,21 @@ var ErrMissingData = errors.New("a stream does not hold the events that a sync m
 // that Append moved a dropped stream to: it removes the directory when lsn
 // is at the drop or after it, and otherwise moves the first of them back to
 // the name of the stream, in place of a stream with that ID that came after
-// the drop. Then Cut removes every stream that has no root, or the end 0,
-// and, in each other
-// stream, the segments that start at its end or after it, and the bytes
-// after the last whole record that it keeps of each segment. It also removes
-// each segment whose positions are all deleted, except the last one: such a
-// segment retired before a crash, and Reclaim did not remove it yet. A crash
-// can leave written bytes after the end, a part of a record, segments and
-// streams that no Sync made durable, and retired segments, so Open would
+// the drop. Then Cut removes every stream that has no root, or the end 0.
+//
+// In each other stream, Cut removes the segments that start at its end or
+// after it, and the files that a compaction wrote before its rename. Of the
+// files of each segment, it keeps the latest generation whose compacted LSN
+// is lsn or before it: a later one names deletions after the root, which a
+// start at the root does not have, and an earlier one waited for the root
+// that names those deletions. It removes the bytes after the last whole
+// record that it keeps of each file, and the records of a compaction at the
+// end of the stream or after it, which the root does not name. It removes
+// the other files only after it checked the files that it keeps, so a file
+// that does not hold what the root names never takes the place of one that
+// does. It also removes each segment whose positions are all
+// deleted, except the last one: such a segment retired before a crash, and
+// Reclaim did not remove it yet. A crash can leave all these, so Open would
 // refuse the store without the cut. Cut syncs what it changes. A segment
 // that Reclaim removed before the crash can be missing: its positions are
 // all deleted.
@@ -96,13 +103,14 @@ func cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN)
 			rootDirty = true
 			continue
 		}
-		if err := cutStream(fsys, id, path, root); err != nil {
+		if err := cutStream(fsys, id, path, &root, lsn); err != nil {
 			return err
 		}
 		delete(keep, id)
 	}
 	for _, id := range slices.Sorted(maps.Keys(keep)) {
-		if err := checkGap(id, keep[id], 0, keep[id].End); err != nil {
+		root := keep[id]
+		if err := checkGap(id, &root, 0, root.End); err != nil {
 			return err
 		}
 	}
@@ -159,9 +167,9 @@ func parseDroppedName(name string) (id uint64, drop logentry.LSN, ok bool) {
 	return id, logentry.LSN(d), ok1 && ok2
 }
 
-// cutStream cuts the stream id in the directory path back to root, whose
-// end is not 0.
-func cutStream(fsys vfs.FS, id uint64, path string, root StreamRoot) error {
+// cutStream cuts the stream id in the directory path back to root at lsn,
+// whose end is not 0.
+func cutStream(fsys vfs.FS, id uint64, path string, root *StreamRoot, lsn logentry.LSN) error {
 	names, err := fsys.List(path)
 	if err != nil {
 		return diskerr.Corrupted(err)
@@ -174,45 +182,96 @@ func cutStream(fsys vfs.FS, id uint64, path string, root StreamRoot) error {
 		dirDirty = true
 		return nil
 	}
-	// firsts holds the first position of each segment that starts before
-	// the end, in increasing order, as List sorts the names.
-	var firsts []uint64
-	var segs []string
+	// segs holds the files of each segment that starts before the end, in
+	// increasing order of the first positions and then of the generations,
+	// as List sorts the names.
+	type files struct {
+		first uint64
+		gens  []uint32
+	}
+	var segs []files
 	for _, name := range names {
-		first, ok := parseSegmentName(name)
+		if base, ok := strings.CutSuffix(name, tmpSuffix); ok {
+			if _, _, ok := parseSegmentName(base); ok {
+				if err := remove(name); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		first, gen, ok := parseSegmentName(name)
 		switch {
 		case !ok:
 		case first >= root.End:
 			if err := remove(name); err != nil {
 				return err
 			}
+		case len(segs) > 0 && segs[len(segs)-1].first == first:
+			segs[len(segs)-1].gens = append(segs[len(segs)-1].gens, gen)
 		default:
-			firsts, segs = append(firsts, first), append(segs, name)
+			segs = append(segs, files{first: first, gens: []uint32{gen}})
+		}
+	}
+	// kept holds the generation that Cut keeps of each segment, and others
+	// the names of the other files, which go only after Cut checked that
+	// the kept files hold what the root names: a file that does not must
+	// not take the place of one that does.
+	kept := make([]uint32, len(segs))
+	var others []string
+	for i, sf := range segs {
+		keep := -1
+		for j := len(sf.gens) - 1; j >= 0 && keep < 0; j-- {
+			gen := sf.gens[j]
+			if gen > 0 {
+				compacted, err := compactedLSN(fsys, filepath.Join(path, segmentName(sf.first, gen)), gen)
+				if err != nil {
+					return fmt.Errorf("segment %s of stream %d: %w", segmentName(sf.first, gen), id, err)
+				}
+				if compacted > lsn {
+					continue
+				}
+			}
+			keep = j
+		}
+		if keep < 0 {
+			return diskerr.Corrupted(fmt.Errorf("stream %d: %w: the segment at position %d has no file of generation 0, and each of its files has a compacted LSN after the root at LSN %d", id, ErrMissingData, sf.first, lsn))
+		}
+		kept[i] = sf.gens[keep]
+		for j, gen := range sf.gens {
+			if j != keep {
+				others = append(others, segmentName(sf.first, gen))
+			}
 		}
 	}
 	var next uint64
-	for i, name := range segs {
+	for i, sf := range segs {
 		// A segment holds no position of the segment after it.
 		limit := root.End
-		if i+1 < len(firsts) {
-			limit = firsts[i+1]
+		if i+1 < len(segs) {
+			limit = segs[i+1].first
 		}
-		count, err := cutSegment(fsys, filepath.Join(path, name), limit-firsts[i])
+		name := segmentName(sf.first, kept[i])
+		if err := checkGap(id, root, next, sf.first); err != nil {
+			return err
+		}
+		end, err := cutFile(fsys, filepath.Join(path, name), kept[i], sf.first, limit, func(lo, hi uint64) error {
+			return checkGap(id, root, lo, hi)
+		})
 		if err != nil {
 			return fmt.Errorf("segment %s of stream %d: %w", name, id, err)
 		}
-		if err := checkGap(id, root, next, firsts[i]); err != nil {
-			return err
-		}
-		next = firsts[i] + count
-		if i+1 < len(segs) && root.Deleted.CountIn(firsts[i], next) == count {
-			if err := remove(name); err != nil {
-				return err
-			}
+		next = end
+		if i+1 < len(segs) && root.Deleted.CountRange(sf.first, end) == end-sf.first {
+			others = append(others, name)
 		}
 	}
 	if err := checkGap(id, root, next, root.End); err != nil {
 		return err
+	}
+	for _, name := range others {
+		if err := remove(name); err != nil {
+			return err
+		}
 	}
 	if dirDirty {
 		return diskerr.WriteFailed(syncDir(fsys, path))
@@ -220,10 +279,34 @@ func cutStream(fsys vfs.FS, id uint64, path string, root StreamRoot) error {
 	return nil
 }
 
-// cutSegment cuts the segment at path after its whole records, at most n of
-// them, and syncs it when it changes. It returns the number of the records
-// that it keeps.
-func cutSegment(fsys vfs.FS, path string, n uint64) (_ uint64, err error) {
+// compactedLSN returns the compacted LSN of the header of the segment file
+// at path of the generation gen.
+func compactedLSN(fsys vfs.FS, path string, gen uint32) (_ logentry.LSN, err error) {
+	f, err := fsys.Open(path)
+	if err != nil {
+		return 0, diskerr.Corrupted(err)
+	}
+	defer func() {
+		if cerr := closeRead(f); err == nil {
+			err = cerr
+		}
+	}()
+	info, err := fsys.Stat(path)
+	if err != nil {
+		return 0, diskerr.Corrupted(err)
+	}
+	h, err := readSegmentHeader(f, info.Size(), gen)
+	return h.compacted, err
+}
+
+// cutFile cuts the segment file at path of the generation gen, whose first
+// position is first, after its whole records before limit, and syncs it
+// when it changes. It returns the end of the segment: the position after its
+// last record for generation 0, and limit, or the end of its header when
+// that is lower, for a compaction. It calls gap with each range of the
+// positions of a compaction from first up to that end that the file left
+// out.
+func cutFile(fsys vfs.FS, path string, gen uint32, first, limit uint64, gap func(lo, hi uint64) error) (_ uint64, err error) {
 	f, err := fsys.Open(path)
 	if err != nil {
 		return 0, diskerr.Corrupted(err)
@@ -233,12 +316,12 @@ func cutSegment(fsys vfs.FS, path string, n uint64) (_ uint64, err error) {
 		return 0, errors.Join(diskerr.Corrupted(err), closeRead(f))
 	}
 	size := info.Size()
-	keep, count, err := wholeRecords(f, size, n)
+	keep, end, err := wholeRecords(f, path, size, gen, first, limit, gap)
 	if cerr := closeRead(f); err == nil {
 		err = cerr
 	}
 	if err != nil || keep == size {
-		return count, err
+		return end, err
 	}
 	w, err := fsys.OpenReadWrite(path)
 	if err != nil {
@@ -252,5 +335,58 @@ func cutSegment(fsys vfs.FS, path string, n uint64) (_ uint64, err error) {
 	if err := w.Truncate(keep); err != nil {
 		return 0, diskerr.WriteFailed(err)
 	}
-	return count, diskerr.WriteFailed(w.Sync())
+	return end, diskerr.WriteFailed(w.Sync())
+}
+
+// wholeRecords reads the records of the segment file f at path of size bytes
+// and of the generation gen, whose first position is first, up to limit, and
+// returns the size of the header and the records that it read, and the end
+// of the segment, as cutFile returns it. It stops at the end of the file,
+// before a part of a record, and before the record of limit or of a later
+// position, whose bytes it does not check: a crash can tear the records
+// after the root, and leave zeros where a later write passed them. It fails
+// when the header is not valid, when a record before them has a checksum
+// that does not match or a position out of order, and with the error of
+// gap.
+func wholeRecords(f vfs.File, path string, size int64, gen uint32, first, limit uint64, gap func(lo, hi uint64) error) (int64, uint64, error) {
+	h, err := readSegmentHeader(f, size, gen)
+	if err != nil {
+		return 0, 0, err
+	}
+	if gen > 0 {
+		if h.end <= first {
+			return 0, 0, diskerr.Corrupted(fmt.Errorf("the header names the end %d, which is not after the first position %d", h.end, first))
+		}
+		limit = min(limit, h.end)
+	}
+	rr := newRecordReader(f, path, size)
+	// The records of a compaction are whole, as it synced them, so their
+	// positions say where they end. The records of generation 0 after the
+	// root can be torn, so the count of the records ends them.
+	rr.stop = func(pos uint64) bool { return pos >= limit }
+	keep, next := int64(segmentHeaderSize), first
+	for {
+		var rec record
+		ok := false
+		if gen > 0 || next < limit {
+			rec, ok, err = rr.next()
+		}
+		switch {
+		case errors.Is(err, errPartialRecord), err == nil && !ok:
+			if gen == 0 {
+				return keep, next, nil
+			}
+			return keep, limit, gap(next, limit)
+		case err != nil:
+			return 0, 0, err
+		case rec.pos < next || (gen == 0 && rec.pos != next):
+			return 0, 0, diskerr.Corrupted(fmt.Errorf("the record at offset %d has the position %d, and the position after the record before it is %d", rec.off, rec.pos, next))
+		}
+		if gen > 0 {
+			if err := gap(next, rec.pos); err != nil {
+				return 0, 0, err
+			}
+		}
+		keep, next = rr.off, rec.pos+1
+	}
 }

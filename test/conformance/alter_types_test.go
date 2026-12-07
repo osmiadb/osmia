@@ -274,35 +274,6 @@ func TestTheFieldActionsChangeTheStructsOfTheRows(t *testing.T) {
 	})
 }
 
-// A transaction that wrote a Struct before a field action commits after
-// it: its value takes the fields of the definition at the commit, by the
-// IDs of the fields. A field that the action removed is not in the value,
-// and a field of the same name that a later action adds reads NULL.
-func TestAWriteOfAStructCommitsAcrossAFieldAction(t *testing.T) {
-	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
-		s := startIn(t, c.configuration)
-		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, s STRUCT(a INT64, b STRING), PRIMARY KEY (id))"))
-		cl.batch(t, sqlStep("INSERT INTO t (id, s) VALUES (1, STRUCT(1 AS a, 'one' AS b))"))
-
-		tx := cl.begin(t, &osmiav1.BeginTx{})
-		tx.run(t, sqlStep("UPDATE t SET s = STRUCT(2 AS a, 'two' AS b) WHERE id = 1"))
-		tx.run(t, sqlStep("INSERT INTO t (id, s) VALUES (2, STRUCT(3 AS a, 'three' AS b))"))
-		cl.execDDL(t, sqlStep("ALTER TABLE t ALTER COLUMN s DROP FIELD b"), sqlStep("ALTER TABLE t ALTER COLUMN s ADD FIELD c Nullable(STRING)"))
-		if got := tx.commit(t); got.code != 0 {
-			t.Fatalf("CommitTx after the field actions = %v, want committed", got)
-		}
-		cl.execDDL(t, sqlStep("ALTER TABLE t ALTER COLUMN s ADD FIELD b Nullable(STRING)"))
-		sType := "Struct(a INT64, c Nullable(STRING), b Nullable(STRING))"
-		cl.checkBoth(t, "SELECT * FROM t", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "s", Type: sType}},
-			[]*osmiav1.Row{
-				values(int64Value(1), structValue(int64Value(2), nullValue(), nullValue())),
-				values(int64Value(2), structValue(int64Value(3), nullValue(), nullValue())),
-			}, true)
-	}))
-}
-
 // On a table that the same transaction created, the actions that check or
 // fill the rows of a table that exists end at once: ADD INDEX, ADD UNIQUE,
 // ADD CHECK, REBUILD INDEX, REBUILD CONSTRAINT, a column that stops
@@ -488,13 +459,14 @@ func TestARefThatStopsAllowingNullClosesNoCycle(t *testing.T) {
 	})
 }
 
-// Transactions that wrote rows under the definitions before commit after
-// RENAME FIELD and DROP FIELD of a Struct in an Array and in a Map, a wider
-// DECIMAL, and a REF that turns into the type of its key: their values take
-// the fields of the definitions at the commit, the index finds the rows by
-// the wider values, and the old REF no longer checks the rows, also after a
-// restart.
-func TestWritesCommitAcrossFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
+// Rows written under the definitions before RENAME FIELD and DROP FIELD of
+// a Struct in an Array and in a Map, a wider DECIMAL, and a REF that turns
+// into the type of its key take the fields of the definitions after the
+// changes, the index finds the rows by the wider values, and the old REF no
+// longer checks the rows, also after a restart. A transaction that wrote
+// the changed columns before the changes conflicts at its commit, and
+// writes nothing.
+func TestRowsTakeTheFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
@@ -502,10 +474,10 @@ func TestWritesCommitAcrossFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 		cl.execDDL(t, sqlStep("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
 			sqlStep("CREATE TABLE t (id INT64, xs Array(STRUCT(a INT64, b STRING)), m Map(STRING, STRUCT(y INT64, w STRING)), d DECIMAL(5, 2), r REF(p), PRIMARY KEY (id), INDEX (d))"))
 		cl.batch(t, sqlStep("INSERT INTO p (id) VALUES (1), (2)"),
-			sqlStep("INSERT INTO t (id, xs, m, d, r) VALUES (1, ARRAY[STRUCT(1 AS a, 'x' AS b)], MAP['k' => STRUCT(1 AS y, 'w' AS w)], 1.00, 1)"))
+			sqlStep("INSERT INTO t (id, xs, m, d, r) VALUES (1, ARRAY[STRUCT(2 AS a, 'y' AS b), STRUCT(3 AS a, 'z' AS b)], MAP['k' => STRUCT(2 AS y, 'v' AS w)], 999.99, 1)"),
+			sqlStep("INSERT INTO t (id, xs, m, d, r) VALUES (2, ARRAY[STRUCT(4 AS a, 'q' AS b)], MAP['j' => STRUCT(5 AS y, 'u' AS w)], -999.99, 2)"))
 		tx := cl.begin(t, &osmiav1.BeginTx{})
-		tx.run(t, sqlStep("UPDATE t SET xs = ARRAY[STRUCT(2 AS a, 'y' AS b), STRUCT(3 AS a, 'z' AS b)], m = MAP['k' => STRUCT(2 AS y, 'v' AS w)], d = 999.99 WHERE id = 1"))
-		tx.run(t, sqlStep("INSERT INTO t (id, xs, m, d, r) VALUES (2, ARRAY[STRUCT(4 AS a, 'q' AS b)], MAP['j' => STRUCT(5 AS y, 'u' AS w)], -999.99, 2)"))
+		tx.run(t, sqlStep("UPDATE t SET xs = ARRAY[STRUCT(6 AS a, 'f' AS b)], m = MAP['k' => STRUCT(6 AS y, 'f' AS w)], d = 6.00 WHERE id = 1"))
 		cl.execDDL(t,
 			sqlStep("ALTER TABLE t ALTER COLUMN xs RENAME FIELD a TO aa"),
 			sqlStep("ALTER TABLE t ALTER COLUMN xs DROP FIELD b"),
@@ -514,9 +486,7 @@ func TestWritesCommitAcrossFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 			sqlStep("ALTER TABLE t ALTER COLUMN m ADD FIELD w Nullable(STRING)"),
 			sqlStep("ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(10, 2)"),
 			sqlStep("ALTER TABLE t ALTER COLUMN r SET DATA TYPE INT64"))
-		if got := tx.commit(t); got.code != 0 {
-			t.Fatalf("CommitTx after the type changes = %v, want committed", got)
-		}
+		checkFailure(t, "CommitTx after the type changes", tx.commit(t), failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.t"}})
 		cl.batch(t, sqlStep("DELETE FROM p WHERE id = 2"))
 		check := func(cl *client) {
 			t.Helper()
@@ -538,11 +508,12 @@ func TestWritesCommitAcrossFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 }
 
 // The field actions take a path through nested Structs and the elements
-// of an Array: a row written before and a row of a transaction that
-// commits after the actions both read NULL in an added field, keep their
-// values under renamed fields, and lose a dropped field, which reads NULL
-// when ADD FIELD adds it again. The generated column and the CHECK
-// constraint that read renamed fields read them under the new names.
+// of an Array: a row written before reads NULL in an added field, keeps its
+// values under renamed fields, and loses a dropped field, which reads NULL
+// when ADD FIELD adds it again. A transaction that wrote the column before
+// the actions conflicts at its commit, and a row written after them has the
+// same shape. The generated column and the CHECK constraint that read
+// renamed fields read them under the new names.
 func TestNestedFieldPathsChangeTheRowsAndTheExpressions(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
@@ -558,9 +529,8 @@ func TestNestedFieldPathsChangeTheRowsAndTheExpressions(t *testing.T) {
 			sqlStep("ALTER TABLE t ALTER COLUMN s RENAME FIELD b.e.f TO ff"),
 			sqlStep("ALTER TABLE t ALTER COLUMN s DROP FIELD b.e.g"),
 			sqlStep("ALTER TABLE t ALTER COLUMN s ADD FIELD b.e.g Nullable(STRING)"))
-		if got := tx.commit(t); got.code != 0 {
-			t.Fatalf("CommitTx after the field actions = %v, want committed", got)
-		}
+		checkFailure(t, "CommitTx after the field actions", tx.commit(t), failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.t"}})
+		cl.batch(t, sqlStep("INSERT INTO t (id, s) VALUES (2, STRUCT(2 AS a, STRUCT('y' AS cc, ARRAY[STRUCT(6 AS ff, NULL AS g)] AS e, NULL AS d) AS b))"))
 		sType := "Struct(a INT64, b Struct(cc STRING, e Array(Struct(ff INT64, g Nullable(STRING))), d Nullable(INT64)))"
 		check := func(cl *client, first *osmiav1.Value, h int64) {
 			t.Helper()

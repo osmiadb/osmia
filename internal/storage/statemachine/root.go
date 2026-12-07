@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -51,11 +52,15 @@ var ErrDataCorrupted = diskerr.ErrDataCorrupted
 //
 // The value of a key of the kind stream_end is the end as 8 bytes, big
 // endian, and then, when the stream has deleted positions, the canonical
-// encoding of the set of them (stream.Positions). A StreamDelete that drops
-// the stream deletes the key. The set is runs of deleted positions, so its
-// size grows with the runs, and not with the positions: the positions of the
-// retired segments, and the positions below the first segment with an event
-// that is not deleted, are each one run.
+// encoding of the set of them (bitmap.RoaringBitmap). A StreamDelete that
+// drops the stream deletes the key. The bitmap keeps each run of chunks of
+// 65,536 deleted positions as one span, so its size grows with the gaps
+// between the deleted positions, and not with their number: the positions of
+// the retired segments, and the positions below the first segment with an
+// event that is not deleted, are each one span and at most two partial
+// chunks. Equal sets have equal encodings, so the value, which the state
+// digest hashes, does not depend on the order of the deletions or on the
+// compactions of the Stream layer.
 
 // root is the point at which the durable state of the two layers starts.
 type root struct {
@@ -159,7 +164,7 @@ func streamEndKey(id logentry.StreamID) []byte {
 // end as 8 bytes, big endian, and then the encoding of the deleted
 // positions, which is empty when none is deleted.
 func streamEndValue(r stream.StreamRoot) []byte {
-	return r.Deleted.AppendEncoding(binary.BigEndian.AppendUint64(nil, r.End))
+	return append(binary.BigEndian.AppendUint64(nil, r.End), r.Deleted.Encode()...)
 }
 
 // decodeStreamEnd returns the stream, and its end and deleted positions,
@@ -186,14 +191,17 @@ func decodeStreamEndValue(value []byte) (stream.StreamRoot, error) {
 		return stream.StreamRoot{}, fmt.Errorf("the value has %d bytes, and an end has 8", len(value))
 	}
 	r := stream.StreamRoot{End: binary.BigEndian.Uint64(value)}
-	deleted, err := stream.DecodePositions(value[8:])
+	deleted, err := bitmap.DecodeRoaring(value[8:])
 	if err != nil {
 		return stream.StreamRoot{}, err
 	}
-	if deleted.Max() > r.End {
-		return stream.StreamRoot{}, fmt.Errorf("a deleted position is at the end %d or after it", r.End)
+	for last := range deleted.Backward() {
+		if last >= r.End {
+			return stream.StreamRoot{}, fmt.Errorf("a deleted position is at the end %d or after it", r.End)
+		}
+		break
 	}
-	r.Deleted = deleted
+	r.Deleted = *deleted
 	return r, nil
 }
 

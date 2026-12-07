@@ -209,14 +209,14 @@ func (st streamTimes) nextExpiry(d *catalog.Stream) (at int64, ok bool) {
 func deadRanges(root stream.StreamRoot, below uint64, limit int) []logentry.StreamPosRange {
 	var out []logentry.StreamPosRange
 	next := uint64(0)
-	for _, r := range root.Deleted.Ranges() {
-		if r[0] >= below || len(out) == limit {
+	for start, end := range root.Deleted.Ranges() {
+		if start >= below || len(out) == limit {
 			break
 		}
-		if r[0] > next {
-			out = append(out, logentry.StreamPosRange{Start: next, End: r[0]})
+		if start > next {
+			out = append(out, logentry.StreamPosRange{Start: next, End: start})
 		}
-		next = r[1]
+		next = end
 	}
 	if next < below && len(out) < limit {
 		out = append(out, logentry.StreamPosRange{Start: next, End: below})

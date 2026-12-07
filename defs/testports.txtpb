@@ -297,6 +297,11 @@ names {
   description: "The Stream Store starts a new segment of a stream, because the next event does not fit in the last segment"
 }
 names {
+  name: "stream_segment_compacted"
+  port: PORT_SCENE
+  description: "The Stream Store rewrites a segment of a stream without its deleted events, because fewer than half of its events are live"
+}
+names {
   name: "stream_full_rejected"
   port: PORT_SCENE
   description: "The Adjudicator rejects an event of `EMIT` with `STREAM_FULL`, because the stream on the shard has no room for it within `max_size`"

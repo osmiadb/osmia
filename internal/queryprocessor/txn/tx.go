@@ -171,13 +171,14 @@ type Tx struct {
 	// wroteCatalog is true when tx wrote or deleted a key of a kind of the
 	// catalog. Its statements then read the catalog from its writes.
 	wroteCatalog bool
-	// readColumns holds the columns that the statements of tx used, each
-	// with the first statement that used it, in the order of their first
-	// uses, and usedColumns the same as a set. written holds the columns
-	// that the statements of tx wrote of each table.
-	readColumns []columnRead
-	usedColumns map[tableColumn]struct{}
-	written     map[catalog.ObjectID]*columnsWritten
+	// columnUses holds the parts of the columns that the statements of tx
+	// used, each with the first statement that used it and the definition
+	// of the column that it used, in the order of their first uses, and
+	// usedParts the same as a set. written holds the columns that the
+	// statements of tx wrote of each table by their names.
+	columnUses []columnUse
+	usedParts  map[usedPart]struct{}
+	written    map[catalog.ObjectID]*columnsWritten
 	// record is the mark of the record of the idempotency key of tx, or
 	// nil when tx has no key. response gives the response of the record
 	// when the commit completes the results of tx, or is nil.

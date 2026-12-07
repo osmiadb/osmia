@@ -613,7 +613,7 @@ func (b *metaBindView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.V
 	return nil, nil, false
 }
 func (b *metaBindView) UseTable(catalog.ObjectID, string, string) {}
-func (b *metaBindView) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+func (b *metaBindView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
 func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
@@ -1813,7 +1813,7 @@ func (mv *MultiView) Time() time.Time                       { return mv.meta.tak
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string) {}
 
 // UseColumns records nothing: a query does not commit.
-func (mv *MultiView) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+func (mv *MultiView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (mv *MultiView) UseStream(catalog.ObjectID, string, string) {}
 func (mv *MultiView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {

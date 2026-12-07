@@ -46,6 +46,9 @@ type exprRule struct {
 	// it. A statement that changes a name finds the names to change in the
 	// text with it.
 	names func(n *syntax.Ident, use nameUse)
+	// reads, when it is not nil, receives the position of each column of
+	// the row that the expression reads.
+	reads *ColumnSet
 }
 
 // kept checks an expression of the definition of the table of the rule r,
@@ -54,16 +57,18 @@ type exprRule struct {
 func (b *binder) kept(r *exprRule, name string, check func(sc *scope) (*Expr, error)) (*Expr, error) {
 	b.rule = r
 	defer func() { b.rule = nil }()
-	return check(rowScope(r.table, name))
+	return check(rowScope(r.table, name, r.reads))
 }
 
 // rowScope returns the scope of an expression that reads a row of the table
 // t, whose name without its namespace is name: the columns of t, by their
 // names alone, at the slots of their positions. No name in front of a
 // column names the row, so the text of a kept expression does not depend on
-// the name of its table.
-func rowScope(t *catalog.Table, name string) *scope {
-	r := &relation{name: name, columns: make([]Column, len(t.Columns))}
+// the name of its table. reads, when it is not nil, receives the position
+// of each column that the expressions of the scope read, as the reads of a
+// table that a statement reads do.
+func rowScope(t *catalog.Table, name string, reads *ColumnSet) *scope {
+	r := &relation{name: name, columns: make([]Column, len(t.Columns)), reads: reads}
 	for i, c := range t.Columns {
 		r.columns[i] = Column{Name: c.Name, Type: c.Type}
 	}
@@ -259,7 +264,15 @@ func (b *binder) columnDefault(t *catalog.Table, name string, col catalog.Column
 // generatedValue checks the expression e of the generated column col of the
 // table t, whose name without its namespace is name, and returns it.
 func (b *binder) generatedValue(t *catalog.Table, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
-	return b.kept(generatedRule(t, col), name, func(sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
+	return b.generatedReading(t, name, col, e, nil)
+}
+
+// generatedReading checks the expression e as generatedValue does, and adds
+// the position of each column that e reads to reads, when reads is not nil.
+func (b *binder) generatedReading(t *catalog.Table, name string, col catalog.Column, e syntax.Expr, reads *ColumnSet) (*Expr, error) {
+	r := generatedRule(t, col)
+	r.reads = reads
+	return b.kept(r, name, func(sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
 }
 
 // insertDefaults returns the DEFAULT of each column of the table t that an
@@ -280,14 +293,18 @@ func (b *binder) insertDefaults(t Table, targets []int) ([]ColumnExpr, error) {
 }
 
 // generatedColumns returns the expression of each generated column of the
-// table t, which a write of a row of t computes from the row.
+// table t, which a write of a row of t computes from the row. The statement
+// reads the columns that the expressions read, so they count in the reads
+// of t, as the columns that its CHECK conditions read do.
 func (b *binder) generatedColumns(t Table) ([]ColumnExpr, error) {
 	var out []ColumnExpr
 	for pos, col := range t.Def.Columns {
 		if col.Generated == nil {
 			continue
 		}
-		x, err := b.keptExpr(t, col, col.Generated, b.generatedValue)
+		x, err := b.keptExpr(t, col, col.Generated, func(def *catalog.Table, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+			return b.generatedReading(def, name, col, e, t.Reads)
+		})
 		if err != nil {
 			return nil, err
 		}

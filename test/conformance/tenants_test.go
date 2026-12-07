@@ -331,9 +331,9 @@ func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantKey(t *tes
 					check: wantSelect(1, 2, 5, 40),
 				},
 				{
-					name:     "a scan of the tenant b by the primary key, and a truncate for the tenant b",
+					name:     "a scan of the tenant b by the primary key, and a truncate of the tenant b",
 					a:        inTenant("b", sqlStep("SELECT id FROM t WHERE id = 1"), sqlStep("INSERT INTO t (id, n) VALUES (60, 0)")),
-					b:        inTenant("b", sqlStep("TRUNCATE TABLE t FOR TENANT 'b'")),
+					b:        inTenant("b", sqlStep("TRUNCATE TABLE t")),
 					conflict: true,
 					check:    wantSelect(),
 				},
@@ -489,25 +489,23 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				checkFailure(t, "Query with tenant of "+sql, qgot, invalid)
 			}
 
-			// 4. Tenant TRUNCATE TABLE / FOR TENANT / PURGE TENANT match tenant, mismatch -> TENANT_MISMATCH.
+			// 4. Tenant TRUNCATE TABLE / PURGE TENANT match tenant, mismatch -> TENANT_MISMATCH.
 			mismatch := failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}
-			cl.failsIn(t, "a", mismatch, sqlStep("TRUNCATE TABLE invoices FOR TENANT 'b'"))
 			cl.failsIn(t, "a", mismatch, sqlStep("PURGE TENANT 'b'"))
-			cl.batchIn(t, "a", sqlStep("TRUNCATE TABLE invoices FOR TENANT 'a'"), sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 20)"))
+			cl.batchIn(t, "a", sqlStep("TRUNCATE TABLE invoices"), sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 20)"))
 			cl.checkIn(t, "a", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 20)}, false)
 			cl.batchIn(t, "a", sqlStep("TRUNCATE TABLE invoices"), sqlStep("INSERT INTO invoices (id, amount) VALUES (3, 30)"))
 			cl.batchIn(t, "a", sqlStep("PURGE TENANT 'a'"))
 			cl.checkIn(t, "a", "SELECT * FROM invoices", invoicesColumns, nil, false)
 			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (4, 40)"))
 
-			// 5. No-tenant ExecuteTx and Transaction reject TENANT KEY, FOR TENANT, PURGE TENANT, and system.table_tenants.
+			// 5. No-tenant ExecuteTx and Transaction reject TENANT KEY, PURGE TENANT, and system.table_tenants.
 			for _, sql := range []string{
 				"SELECT * FROM invoices",
 				"INSERT INTO invoices (tenant_id, id, amount) VALUES ('a', 1, 10)",
 				"UPDATE invoices SET amount = 0",
 				"DELETE FROM invoices",
 				"TRUNCATE TABLE invoices",
-				"TRUNCATE TABLE invoices FOR TENANT 'a'",
 				"PURGE TENANT 'a'",
 				"SELECT * FROM system.table_tenants",
 				"EXPLAIN SELECT * FROM invoices",

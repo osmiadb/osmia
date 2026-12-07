@@ -66,8 +66,8 @@ import (
 //     without a marker,
 //   - a batch that reads, and then writes rows,
 //   - a Query that reads a whole table, or a range of its keys,
-//   - a batch that truncates a table that no batch drops, sometimes with
-//     FOR TENANT, and sometimes inserts rows into it after the truncate.
+//   - a batch that truncates a table that no batch drops, and sometimes
+//     inserts rows into it after the truncate.
 //     With a tenant ID, it truncates only the rows of the tenant of a table
 //     with a tenant column,
 //   - a batch that purges a tenant, its own with a tenant ID, and sometimes
@@ -663,9 +663,8 @@ func (p *planner) postDDLFollowUp(rng *rand.Rand, op txOp) (txOp, bool) {
 }
 
 // removal returns statements that remove rows in a batch with the tenant ID
-// tn, or with none when tn is "": a truncate of a table in scope (sometimes
-// with FOR TENANT when tn is non-empty), or a purge of tn when tn is
-// non-empty. An insert into the same table sometimes follows.
+// tn, or with none when tn is "": a truncate of a table in scope, or a purge
+// of tn when tn is non-empty. An insert into the same table sometimes follows.
 func (p *planner) removal(rng *rand.Rand, tn string) []Step {
 	if tn == "" {
 		name := p.tables[rng.IntN(len(p.tables))]
@@ -678,12 +677,9 @@ func (p *planner) removal(rng *rand.Rand, tn string) []Step {
 	}
 	name := p.tenantTables[rng.IntN(len(p.tenantTables))]
 	var steps []Step
-	switch k := rng.IntN(4); {
-	case k < 2:
+	if rng.IntN(2) == 0 {
 		steps = []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tn)}}}
-	case k < 3:
-		steps = []Step{{SQL: "TRUNCATE TABLE " + name + " FOR TENANT ?", Params: []Value{StringValue(tn)}}}
-	default:
+	} else {
 		steps = []Step{{SQL: "TRUNCATE TABLE " + name}}
 	}
 	if rng.IntN(2) == 0 {

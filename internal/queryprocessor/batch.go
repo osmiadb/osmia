@@ -124,9 +124,7 @@ type Emit struct {
 	// or its name alone for a Stream of the namespace public.
 	Stream string
 	Type   string
-	// Tenant is the tenant ID of the event, or empty for none. OrderingKey
-	// is the ordering key, or empty for none.
-	Tenant      string
+	// OrderingKey is the ordering key, or empty for none.
 	OrderingKey string
 	Headers     []logentry.StreamHeader
 	Payload     []byte
@@ -538,16 +536,8 @@ func emitOne(tx *txn.Tx, e Emit, lead exec.Leader) (EmitResult, error) {
 		return EmitResult{}, err
 	}
 	tx.UseStream(s.Def.ID, s.Schema, s.Object)
-	var named tenant.ID
-	if e.Tenant != "" {
-		if named, err = tenant.Parse(e.Tenant, "the field tenant of the emit"); err != nil {
-			return EmitResult{}, err
-		}
-	}
 	ev := access.Event{Type: e.Type, HasOrderingKey: e.OrderingKey != "", OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload}
-	if ev.HasTenant, ev.Tenant, err = access.EventTenant(s.Stream, e.Tenant != "", named); err != nil {
-		return EmitResult{}, err
-	}
+	ev.HasTenant, ev.Tenant = access.EventTenant(s.Stream)
 	id := lead.NewV7()
 	event, err := access.NewEvent(s.Stream, ev, id)
 	if err != nil {

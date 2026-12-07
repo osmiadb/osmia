@@ -131,10 +131,11 @@ func PurgeTenant(id tenant.ID) txn.Ranges { return purge{id: id} }
 // purge is the delete of PURGE TENANT of one tenant.
 type purge struct{ id tenant.ID }
 
-// TruncateTenantSpans returns the key spans deleted by TRUNCATE TABLE ... FOR
-// TENANT for tenant id in table t: table_row, index_entry, unique_entry,
-// ref_key, and row_id_map. It preserves auto_increment and row_id_counter so
-// post-TRUNCATE inserts never reuse prior numbers or row IDs.
+// TruncateTenantSpans returns the key spans deleted by TRUNCATE TABLE in a
+// transaction with the tenant ID id in table t: table_row, index_entry,
+// unique_entry, ref_key, and row_id_map. It preserves auto_increment and
+// row_id_counter so post-TRUNCATE inserts never reuse prior numbers or row
+// IDs.
 func TruncateTenantSpans(t *catalog.Table, id tenant.ID) ([]keyspace.Span, error) {
 	return tenantSpans(t, id)
 }

@@ -105,34 +105,20 @@ type Stream struct {
 	Every bool
 }
 
-// EventTenant returns the tenant of an event of the Stream s whose TENANT
-// clause or field gives the tenant ID id, or none when has is false. A
-// transaction with a tenant ID gives each event its tenant: a clause that
-// names another tenant fails with TENANT_MISMATCH. A transaction without
-// one emits events with no tenant: a clause that names a tenant fails with
-// INVALID_REQUEST.
-func EventTenant(s Stream, has bool, id tenant.ID) (hasTenant bool, tenantID string, err error) {
+// EventTenant returns the tenant of an event that the transaction of the
+// Stream s emits: the tenant ID of the transaction, or none when the
+// transaction has no tenant ID.
+func EventTenant(s Stream) (hasTenant bool, tenantID string) {
 	if testport.Enabled && testport.Defect(defectStreamIgnoresTenant) {
-		v, _ := id.Get()
-		return has, v, nil
+		return false, ""
 	}
-	txID, tenanted := s.Tenant.Get()
-	if !has {
-		return tenanted, txID, nil
-	}
-	if !tenanted {
-		return false, "", dberr.New(reasons.InvalidRequest, "a transaction without a tenant ID emits only events with no tenant, and the event names a tenant; specify the tenant ID on the request")
-	}
-	if v, _ := id.Get(); v != txID {
-		return false, "", dberr.New(reasons.TenantMismatch, "the event names another tenant ID than the transaction; a transaction with a tenant ID emits only events of its tenant")
-	}
-	return true, txID, nil
+	tenantID, hasTenant = s.Tenant.Get()
+	return hasTenant, tenantID
 }
 
 // defectStreamIgnoresTenant is the defect of the test-only build that gives
-// an event the tenant of its TENANT clause, or no tenant without the clause,
-// whatever the tenant ID of the transaction, and that makes a read of one
-// tenant read the events of every tenant of its shard.
+// an event no tenant, whatever the tenant ID of the transaction, and that
+// makes a read of one tenant read the events of every tenant of its shard.
 const defectStreamIgnoresTenant = "stream_ignores_tenant"
 
 // CreateStream writes the definition of the new Stream s and its name name

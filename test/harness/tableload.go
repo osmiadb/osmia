@@ -499,11 +499,8 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		// DELETE hot row from tn_bm.
 		return []Step{{SQL: "DELETE FROM " + tbmTable + " WHERE id = ?", Params: []Value{bmKey(rng)}}}, 0
 	default:
-		// TRUNCATE tn_bm (FOR TENANT or scoped) + re-insert verifying row_id non-reuse.
+		// TRUNCATE tn_bm + re-insert verifying row_id non-reuse.
 		trunc := Step{SQL: "TRUNCATE TABLE " + tbmTable}
-		if rng.IntN(2) == 0 {
-			trunc = Step{SQL: "TRUNCATE TABLE " + tbmTable + " FOR TENANT ?", Params: []Value{StringValue(tn)}}
-		}
 		ins := insert(tbmTable, "id, cat, flag, tags, p, w", 2, func(j int) []Value {
 			return []Value{Int64Value(int64(j)), Int64Value(int64(j % 3)), bmFlag(rng), bmIntTags(rng), NullValue(), w}
 		})

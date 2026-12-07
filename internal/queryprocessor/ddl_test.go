@@ -570,7 +570,6 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		"UPDATE tenanted SET name = 'y' WHERE id = 1",
 		"DELETE FROM tenanted WHERE id = 1",
 		"TRUNCATE TABLE tenanted",
-		"TRUNCATE TABLE tenanted FOR TENANT 'a'",
 		"PURGE TENANT 'a'",
 		"SELECT * FROM system.table_tenants",
 		"EXPLAIN SELECT * FROM tenanted",

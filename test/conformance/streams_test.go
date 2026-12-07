@@ -258,7 +258,7 @@ func TestAStructuredEmitAndAnEmitMakeTheSameEvent(t *testing.T) {
 					Stream: "domain_events", Type: "invoice.paid", OrderingKey: "order:7", Headers: headers, Payload: []byte("{}"),
 				}}})
 				cl.emitTx(t, &osmiav1.ExecuteTxRequest{Tenant: tenant, Emits: []*osmiav1.EmitMutation{{
-					Stream: "public.domain_events", Type: "invoice.paid", Tenant: tenant, OrderingKey: "order:7", Headers: headers, Payload: []byte("{}"),
+					Stream: "public.domain_events", Type: "invoice.paid", OrderingKey: "order:7", Headers: headers, Payload: []byte("{}"),
 				}}})
 				h := `{"source":"billing","traceparent":"00-1"}`
 				cl.checkQueryIn(t, tenant, "SELECT "+eventColumns+" FROM domain_events ORDER BY seq", eventColumnsOf, []*osmiav1.Row{
@@ -542,17 +542,14 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 				{emit("TYPE 'e' HEADERS ('" + strings.Repeat("h", 65) + "' = 'v') PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'e' HEADERS ('h' = 5) PAYLOAD X''"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS ('h' = 5) PAYLOAD X''"), "5")}}},
 				{emit("TYPE 'e' PAYLOAD JSON '{}'"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' PAYLOAD JSON '{}'"), "JSON")}}},
-				{emit("TYPE 'e' TENANT 'acme' PAYLOAD X''"), nil, invalidRequest},
 			} {
 				cl.fails(t, f.want, sqlStep(f.sql, f.params...))
 			}
-			mismatch := failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}
-			cl.failsIn(t, "acme", mismatch, sqlStep("EMIT INTO ev TYPE 'e' TENANT 'other' PAYLOAD X''"))
 			cl.emitIn(t, "acme",
-				sqlStep("EMIT INTO ev TYPE 'e' TENANT 'acme' PAYLOAD X'01'"),
-				sqlStep("EMIT INTO ev TYPE 'e' TENANT NULL ORDERING KEY NULL PAYLOAD X'02'"),
+				sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"),
+				sqlStep("EMIT INTO ev TYPE 'e' ORDERING KEY NULL PAYLOAD X'02'"),
 			)
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'a.b-c_d.e9' TENANT NULL ORDERING KEY 'k:1' HEADERS ('trace-id_2' = '') PAYLOAD X'03'"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'a.b-c_d.e9' ORDERING KEY 'k:1' HEADERS ('trace-id_2' = '') PAYLOAD X'03'"))
 			cl.checkQueryIn(t, "", "SELECT "+eventColumns+" FROM ev ORDER BY tenant NULLS FIRST, seq", eventColumnsOf, []*osmiav1.Row{
 				event(1, "a.b-c_d.e9", "", "k:1", `{"trace-id_2":""}`, 3),
 				event(1, "e", "acme", "", "{}", 1),
@@ -599,21 +596,17 @@ func TestAStructuredEmitChecksItsEvent(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
 			ok := &osmiav1.EmitMutation{Stream: "ev", Type: "e"}
 			for _, f := range []struct {
-				name   string
-				tenant string
-				emit   *osmiav1.EmitMutation
-				want   failure
+				name string
+				emit *osmiav1.EmitMutation
+				want failure
 			}{
-				{"an empty type", "", &osmiav1.EmitMutation{Stream: "ev"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"a header of the DB", "", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Headers: map[string]string{"_x": "v"}}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"a tenant without a tenant ID", "", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Tenant: "acme"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"another tenant", "acme", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Tenant: "other"}, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}},
-				{"a tenant ID that breaks its rule", "acme", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Tenant: "a b"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"a name without a visibility", "", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Name: "n"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"a table", "", &osmiav1.EmitMutation{Stream: "t", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "stream", "objectName": "public.t"}}},
-				{"a namespace that does not exist", "", &osmiav1.EmitMutation{Stream: "nope.ev", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "schema", "objectName": "nope"}}},
+				{"an empty type", &osmiav1.EmitMutation{Stream: "ev"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
+				{"a header of the DB", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Headers: map[string]string{"_x": "v"}}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
+				{"a name without a visibility", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Name: "n"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"a table", &osmiav1.EmitMutation{Stream: "t", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "stream", "objectName": "public.t"}}},
+				{"a namespace that does not exist", &osmiav1.EmitMutation{Stream: "nope.ev", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "schema", "objectName": "nope"}}},
 			} {
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: f.tenant, Emits: []*osmiav1.EmitMutation{ok, f.emit}})
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Emits: []*osmiav1.EmitMutation{ok, f.emit}})
 				f.want.metadata = withField(f.want.metadata, "emitIndex", "1")
 				checkFailure(t, "a structured emit with "+f.name, got, f.want)
 			}
@@ -981,12 +974,8 @@ func TestTxConflictNamesTheReadOfAStream(t *testing.T) {
 }
 
 // TRUNCATE STREAM deletes the events of the tenant of its transaction, or
-// the events with no tenant in a transaction without a tenant ID. FOR
-// TENANT names the tenant of the transaction, and FOR NO TENANT the events
-// with no tenant: another tenant, and FOR NO TENANT in a transaction with a
-// tenant ID, fail with TENANT_MISMATCH, and FOR TENANT in a transaction
-// without one fails with INVALID_REQUEST. The next event gets a higher seq
-// than the deleted ones.
+// the events with no tenant in a transaction without a tenant ID. The next
+// event gets a higher seq than the deleted ones.
 func TestTruncateStreamDeletesTheEventsOfOneTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -1000,12 +989,8 @@ func TestTruncateStreamDeletesTheEventsOfOneTenant(t *testing.T) {
 			for _, tenant := range []string{"", "acme", "beta"} {
 				cl.emitIn(t, tenant, sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"))
 			}
-			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("TRUNCATE STREAM ev FOR TENANT 'acme'"))
-			cl.failsIn(t, "acme", failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("TRUNCATE STREAM ev FOR NO TENANT"))
-			cl.failsIn(t, "acme", failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("TRUNCATE STREAM ev FOR TENANT 'beta'"))
-			cl.failsIn(t, "acme", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, sqlStep("TRUNCATE STREAM ev FOR TENANT NULL"))
-			cl.batch(t, sqlStep("TRUNCATE STREAM ev FOR NO TENANT"))
-			cl.batchIn(t, "acme", sqlStep("TRUNCATE STREAM ev FOR TENANT 'acme'"))
+			cl.batch(t, sqlStep("TRUNCATE STREAM ev"))
+			cl.batchIn(t, "acme", sqlStep("TRUNCATE STREAM ev"))
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'new' PAYLOAD X''"))
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'new' PAYLOAD X''"))
 			cl.batchIn(t, "beta", sqlStep("TRUNCATE STREAM ev"))

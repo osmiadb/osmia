@@ -50,8 +50,7 @@ func TestStatements(t *testing.T) {
 
 		// TRUNCATE TABLE.
 		{"TRUNCATE TABLE t", "(truncate-table t)"},
-		{"truncate table s.t for tenant ?;", "(truncate-table s.t (for-tenant ?0))"},
-		{"TRUNCATE TABLE invoices FOR TENANT 'tenant_42'", "(truncate-table invoices (for-tenant 'tenant_42'))"},
+		{"truncate table s.t;", "(truncate-table s.t)"},
 
 		// PURGE TENANT.
 		{"PURGE TENANT 'tenant_42'", "(purge-tenant 'tenant_42')"},
@@ -224,9 +223,7 @@ func TestStatementErrors(t *testing.T) {
 		{"DROP SCHEMA", 11, "expected the name of a namespace, found the end of the statement"},
 		{"DROP SCHEMA a RESTRICT", 14, "expected the end of the statement, found a name"},
 		{"TRUNCATE TABLE", 14, "expected the name of a table, found the end of the statement"},
-		{"TRUNCATE TABLE t FOR", 20, "expected TENANT, found the end of the statement"},
-		{"TRUNCATE TABLE t FOR TENANT", 27, "expected an expression, found the end of the statement"},
-		{"TRUNCATE TABLE t FOR NO TENANT", 21, "expected TENANT, found a name"},
+		{"TRUNCATE TABLE t FOR TENANT 'a'", 17, "expected the end of the statement, found a reserved word"},
 		{"TRUNCATE TABLE t CASCADE", 17, "expected the end of the statement, found a name"},
 		{"PURGE TENANT", 12, "expected an expression, found the end of the statement"},
 		{"PURGE TENANT 'a' 'b'", 17, "expected the end of the statement, found a string literal"},

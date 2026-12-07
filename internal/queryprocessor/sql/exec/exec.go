@@ -422,7 +422,7 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.Delete:
 		return r.delete(p, env)
 	case *plan.TruncateTable:
-		return r.truncateTable(p, env)
+		return r.truncateTable(p)
 	case *plan.PurgeTenant:
 		return r.purgeTenant(p, env)
 	case *plan.CreateSchema:
@@ -442,7 +442,7 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.DropStream:
 		return Result{}, access.DropStream(tx, p.Namespace, p.Name, p.Full, p.ID, p.Cascade)
 	case *plan.TruncateStream:
-		return r.truncateStream(p, env)
+		return r.truncateStream(p)
 	case *plan.Emit:
 		return r.emit(p, env)
 	case *plan.Cancel:

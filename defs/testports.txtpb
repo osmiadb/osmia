@@ -264,7 +264,7 @@ names {
 names {
   name: "stream_ignores_tenant"
   port: PORT_DEFECT
-  description: "An event of a transaction with a tenant ID gets the tenant of its `TENANT` clause, or no tenant without the clause, and a read of a stream with a tenant ID reads the events of every tenant of its shard"
+  description: "An event of a transaction with a tenant ID gets no tenant, and a read of a stream with a tenant ID reads the events of every tenant of its shard"
 }
 names {
   name: "purge_keeps_stream_events"

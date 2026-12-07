@@ -113,15 +113,11 @@ func (p *parser) delete() *Delete {
 	return d
 }
 
-// truncateTable parses TRUNCATE TABLE <table> [FOR TENANT <expression>].
+// truncateTable parses TRUNCATE TABLE <table>.
 func (p *parser) truncateTable() *TruncateTable {
 	tr := &TruncateTable{At: p.advance().pos}
 	p.advance()
 	tr.Table = p.objectName("the name of a table")
-	if p.acceptKeyword("FOR") {
-		p.expectKeyword("TENANT")
-		tr.Tenant = p.expr()
-	}
 	return tr
 }
 

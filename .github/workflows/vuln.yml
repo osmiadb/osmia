@@ -1,0 +1,208 @@
+name: vuln
+
+# The vuln run checks the dependencies of every workspace module for known
+# vulnerabilities once a day. The checks of ci.yml run govulncheck only on pull
+# requests and merge-queue runs. This workflow catches vulnerabilities published
+# between changes. No pull request waits for it.
+#
+# A job that fails here found a known vulnerability or failed to check a module.
+# The output of govulncheck is an artifact of the run. The job report opens a
+# bug issue for the modules that failed, or adds a comment to the open issue of
+# a module.
+on:
+  schedule:
+    # Once a day off-peak, at a minute distinct from stress.yml and fuzz.yml.
+    - cron: "13 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One vuln run of a branch runs at a time, and a newer one waits for it.
+concurrency:
+  group: vuln-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    # With this shell, a step fails when a command before a pipe fails.
+    shell: bash
+
+jobs:
+  vuln:
+    name: vuln
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/go
+        with:
+          kind: static
+          save: "false"
+      # govulncheck reads the versions of the dependencies from the go.mod of
+      # each module of the workspace, without the workspace: a user of a
+      # module builds it with those versions.
+      - name: Check the dependencies of each module for known vulnerabilities
+        env:
+          GOVULNCHECK: v1.10.0
+        run: |
+          output="$RUNNER_TEMP/vuln.txt"
+          failed="$RUNNER_TEMP/failed-vuln.tsv"
+          : > "$output"
+          : > "$failed"
+          status=0
+          for module in $(go list -m -f '{{.Dir}}'); do
+            modpath=$(GOWORK=off go list -C "$module" -m -f '{{.Path}}')
+            echo "::group::module $modpath ($module)"
+            printf 'module %s\n' "$modpath" | tee -a "$output"
+            if ! GOWORK=off go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK" -C "$module" ./... 2>&1 | tee -a "$output"; then
+              status=1
+              printf '%s\n' "$modpath" >> "$failed"
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+      - name: Show what failed
+        if: failure()
+        run: |
+          {
+            echo '```'
+            if [ -s "$RUNNER_TEMP/vuln.txt" ]; then
+              head -n 200 "$RUNNER_TEMP/vuln.txt"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # The job report reads this file. It has a line for each module that
+      # failed. A job that failed outside a module has a line with "-".
+      - name: Record the modules that failed
+        if: failure()
+        run: |
+          failed="$RUNNER_TEMP/failed-vuln.tsv"
+          if [ ! -s "$failed" ]; then
+            printf '-\n' > "$failed"
+          else
+            LC_ALL=C sort -u -o "$failed" "$failed"
+          fi
+      - name: Keep the names of the modules that failed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: failed-vuln
+          path: ${{ runner.temp }}/failed-vuln.tsv
+          retention-days: 7
+      - name: Keep the output of govulncheck
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vuln-output
+          path: ${{ runner.temp }}/vuln.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # report runs after a vuln run that did not pass. It opens one bug issue for
+  # the modules that failed, with a link to the run. A module that has an open
+  # issue gets a comment on that issue instead. When a call to GitHub fails,
+  # the job fails. Only this job can write issues.
+  report:
+    needs: [vuln]
+    # The condition holds after a job that failed and after a job that ran out
+    # of time, but not when the job passed or a person cancelled the run.
+    if: ${{ !cancelled() && needs.vuln.result != 'success' && needs.vuln.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # To find the job of the run that did not pass.
+      actions: read
+      issues: write
+    steps:
+      - name: Get the names of the modules that failed
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: failed-vuln
+          path: ${{ runner.temp }}/failed
+          merge-multiple: true
+      - name: Open an issue, or add a comment to the open issue of each module
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          dir="$RUNNER_TEMP/report"
+          mkdir -p "$dir"
+          run_desc="the vuln run $RUN_URL of \`$REF_NAME\` at $SHA"
+          # rows has a line for each failure: the key of its issue and the
+          # module. The key is the module path, or the name of the job when the
+          # job failed outside a module, as when it ran out of time.
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" --paginate \
+            --jq '.jobs[] | select(.name == "vuln") | select(.conclusion != "success" and .conclusion != "skipped") | .name' |
+            while IFS= read -r job; do
+              failed="$RUNNER_TEMP/failed/failed-vuln.tsv"
+              if [ -s "$failed" ]; then
+                awk -F '\t' -v OFS='\t' -v job="$job" '{ print ($1 == "-" ? job : $1), $1 }' "$failed"
+              else
+                printf '%s\t-\n' "$job"
+              fi
+            done > "$dir/rows"
+          if [ ! -s "$dir/rows" ]; then
+            echo 'the vuln job did not pass, and the run has no job named "vuln" that did not pass'
+            exit 1
+          fi
+          # issues has a line for each open issue: its number, its title, and
+          # the key of each failure that this job wrote in it.
+          gh issue list --state open --limit 1000 --json number,title,body \
+            --jq '.[] | [.number, .title] + [(.body // "") | scan("<!-- vuln-failure: (.+?) -->") | .[0]] | @tsv' > "$dir/issues"
+          # plan has each line of rows after the number of the open issue of
+          # its key, or after "new".
+          awk -F '\t' -v OFS='\t' '
+            FILENAME == ARGV[1] {
+              for (i = 3; i <= NF; i++) if (!($i in marked)) marked[$i] = $1
+              next
+            }
+            { print ($1 in marked ? marked[$1] : "new"), $0 }
+          ' "$dir/issues" "$dir/rows" > "$dir/plan"
+          # table writes the table of the lines of plan for the issue $1.
+          table() {
+            printf '| Module |\n| --- |\n'
+            awk -F '\t' -v issue="$1" '
+              function code(s) { return s == "-" ? s : "`" s "`" }
+              $1 == issue { printf "| %s |\n", code($3) }
+            ' "$dir/plan"
+          }
+          for issue in $(awk -F '\t' '$1 != "new" { print $1 }' "$dir/plan" | sort -un); do
+            { printf '%s failed again:\n\n' "${run_desc^}"; table "$issue"; } > "$dir/comment"
+            gh issue comment "$issue" --body-file "$dir/comment"
+          done
+          awk -F '\t' '$1 == "new" && !seen[$2]++ { print $2 }' "$dir/plan" > "$dir/keys"
+          if [ ! -s "$dir/keys" ]; then
+            exit 0
+          fi
+          first=$(head -n 1 "$dir/keys")
+          count=$(wc -l < "$dir/keys")
+          more=$((count - 1))
+          title="$first fails govulncheck"
+          if [ "$more" -gt 0 ]; then
+            title="$first and $more more fail govulncheck"
+          fi
+          {
+            printf '%s failed. The output of govulncheck is an artifact of the run.\n\n' "${run_desc^}"
+            table new
+            if awk -F '\t' '$1 == "new" && $3 == "-" { found = 1 } END { exit !found }' "$dir/plan"; then
+              printf '\nA line with no module is a vuln job that failed before checking a module or ran out of time.\n'
+            fi
+            printf '\nClosing condition: `main` updates or mitigates each affected dependency, and a later vuln run of `main` passes.\n\n'
+            # The marks give the keys of the issue to a later run of this job.
+            while IFS= read -r key; do
+              printf '<!-- vuln-failure: %s -->\n' "$key"
+            done < "$dir/keys"
+          } > "$dir/issue"
+          # A bug issue has the GitHub milestone of the current milestone,
+          # which is the one open GitHub milestone. With none open, or more
+          # than one, a person chooses it.
+          milestones=$(gh api "repos/$GH_REPO/milestones?state=open" --jq '.[].title')
+          milestone=()
+          if [ -n "$milestones" ] && [ "$(printf '%s\n' "$milestones" | wc -l)" -eq 1 ]; then
+            milestone=(--milestone "$milestones")
+          fi
+          gh issue create --title "$title" --body-file "$dir/issue" --label bug --label needs-decision "${milestone[@]}"

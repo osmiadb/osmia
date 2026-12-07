@@ -2,11 +2,14 @@ name: fuzz
 
 # The fuzz run looks for new inputs that break a fuzz target. The tests of
 # ci.yml run only the saved inputs of each target, in testdata/fuzz. This
-# workflow runs each target for a fixed time. No pull request waits for it.
+# workflow partitions all fuzz targets across parallel shards and runs each
+# target for a fixed time. No pull request waits for it.
 #
-# A job that fails here found an input that breaks a target. Go writes the
-# input to testdata/fuzz of the package of the target. The job keeps these
-# files as an artifact of the run. The fix of the defect adds the input to
+# A shard that fails here found an input that breaks a target, or failed to
+# run its targets. Go writes a breaking input to testdata/fuzz of the package
+# of the target. The shard keeps these files as an artifact of the run. The
+# job report opens a bug issue for the targets that failed, or adds a comment
+# to the open issue of a target. The fix of the defect adds the input to
 # testdata/fuzz, so that every later run of the tests replays it.
 on:
   schedule:
@@ -29,35 +32,70 @@ defaults:
 
 jobs:
   fuzz:
+    name: fuzz (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       # The time for which each target runs.
-      FUZZTIME: 5m
+      FUZZTIME: 3m
+      SHARDS: "8"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/go
         with:
           kind: test-release
           save: "false"
-      - name: Run each fuzz target for a fixed time
+      - name: Run the fuzz targets of this shard for a fixed time
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          # The packages whose test files have a fuzz target.
-          dirs=$(grep -rl --include='*_test.go' '^func Fuzz' . | xargs -r -n 1 dirname | sort -u)
-          if [ -z "$dirs" ]; then
+          files="$RUNNER_TEMP/fuzz-files.txt"
+          dirs="$RUNNER_TEMP/fuzz-dirs.txt"
+          pairs="$RUNNER_TEMP/fuzz-pairs.tsv"
+          failed="$RUNNER_TEMP/failed-fuzz-$SHARD.tsv"
+          : > "$pairs"
+          : > "$failed"
+
+          # Find the packages whose test files have a fuzz target.
+          if ! grep -rl --exclude-dir=.git --include='*_test.go' '^func Fuzz' . > "$files"; then
             echo "no test file has a function whose name begins with Fuzz"
             exit 1
           fi
-          status=0
-          for dir in $dirs; do
+          xargs -n 1 dirname < "$files" | LC_ALL=C sort -u > "$dirs"
+
+          # Discover every (dir, target) pair in deterministic sorted order.
+          while IFS= read -r dir <&3; do
             # go test takes a directory as a package only after "./".
             dir="./${dir#./}"
-            for target in $(go test -list '^Fuzz' "$dir" | grep '^Fuzz'); do
+            listed=$(go test -list '^Fuzz' "$dir" < /dev/null)
+            printf '%s\n' "$listed" | awk -v dir="$dir" '/^Fuzz/ { print dir "\t" $0 }' >> "$pairs"
+          done 3< "$dirs"
+          LC_ALL=C sort -u -o "$pairs" "$pairs"
+
+          total=$(wc -l < "$pairs")
+          if [ "$total" -eq 0 ]; then
+            echo "no fuzz targets found"
+            exit 1
+          fi
+          echo "discovered $total fuzz targets; running shard $SHARD of $SHARDS"
+
+          index=0
+          status=0
+          while IFS=$'\t' read -r dir target <&3; do
+            if [ $((index % SHARDS)) -eq "$SHARD" ]; then
               echo "::group::$dir $target"
-              go test -run '^$' -fuzz "^$target\$" -fuzztime "$FUZZTIME" "$dir" || status=1
+              if ! go test -run '^$' -fuzz "^$target\$" -fuzztime "$FUZZTIME" "$dir" < /dev/null; then
+                status=1
+                printf '%s\t%s\n' "$target" "$dir" >> "$failed"
+              fi
               echo "::endgroup::"
-            done
-          done
+            fi
+            index=$((index + 1))
+          done 3< "$pairs"
           exit "$status"
       - name: List the inputs that broke a target
         if: failure()
@@ -67,11 +105,149 @@ jobs:
             git ls-files --others --exclude-standard -- '*/testdata/fuzz/*'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      # The job report reads this file. It has a line for each target that
+      # failed: the name of the target and its package. A shard that failed
+      # outside a target has a line with "-" for both fields.
+      - name: Record the targets that failed
+        if: failure()
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          failed="$RUNNER_TEMP/failed-fuzz-$SHARD.tsv"
+          if [ ! -s "$failed" ]; then
+            printf '-\t-\n' > "$failed"
+          else
+            LC_ALL=C sort -u -o "$failed" "$failed"
+          fi
+      - name: Keep the names of the targets that failed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: failed-fuzz-${{ matrix.shard }}
+          path: ${{ runner.temp }}/failed-fuzz-${{ matrix.shard }}.tsv
+          retention-days: 7
       - name: Keep the inputs that broke a target
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: fuzz-inputs
+          name: fuzz-inputs-${{ matrix.shard }}
           path: "**/testdata/fuzz/**"
           if-no-files-found: ignore
           retention-days: 30
+
+  # report runs after a round with a shard that did not pass. It opens one bug
+  # issue for the targets that failed, with a link to the run. A target that
+  # has an open issue gets a comment on that issue instead. When a call to
+  # GitHub fails, the job fails. Only this job can write issues.
+  report:
+    needs: [fuzz]
+    # The condition holds after a shard that failed and after a shard that ran
+    # out of time, but not when every shard passed or a person cancelled the
+    # run.
+    if: ${{ !cancelled() && needs.fuzz.result != 'success' && needs.fuzz.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # To find the shards of the run that did not pass.
+      actions: read
+      issues: write
+    steps:
+      - name: Get the names of the targets that failed
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: failed-fuzz-*
+          path: ${{ runner.temp }}/failed
+          merge-multiple: true
+      - name: Open an issue, or add a comment to the open issue of each target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          dir="$RUNNER_TEMP/report"
+          mkdir -p "$dir"
+          run_desc="the fuzz run $RUN_URL of \`$REF_NAME\` at $SHA"
+          # rows has a line for each failure: the key of its issue, the target,
+          # the package, and the shard. The key is "<package> <target>" when a
+          # target failed, and the name of the job when the shard failed outside
+          # a target, as when it ran out of time.
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" --paginate \
+            --jq '.jobs[] | select(.name | startswith("fuzz (")) | select(.conclusion != "success" and .conclusion != "skipped") | .name' |
+            while IFS= read -r job; do
+              shard=${job#"fuzz ("}
+              shard=${shard%")"}
+              failed="$RUNNER_TEMP/failed/failed-fuzz-$shard.tsv"
+              if [ -s "$failed" ]; then
+                awk -F '\t' -v OFS='\t' -v job="$job" -v shard="$shard" '
+                  {
+                    key = ($1 == "-" && $2 == "-") ? job : ($1 == "-" ? $2 : $2 " " $1)
+                    print key, $1, $2, shard
+                  }
+                ' "$failed"
+              else
+                printf '%s\t-\t-\t%s\n' "$job" "$shard"
+              fi
+            done > "$dir/rows"
+          if [ ! -s "$dir/rows" ]; then
+            echo 'a fuzz shard did not pass, and the run has no job named "fuzz (<shard>)" that did not pass'
+            exit 1
+          fi
+          # issues has a line for each open issue: its number, its title, and
+          # the key of each failure that this job wrote in it.
+          gh issue list --state open --limit 1000 --json number,title,body \
+            --jq '.[] | [.number, .title] + [(.body // "") | scan("<!-- fuzz-failure: (.+?) -->") | .[0]] | @tsv' > "$dir/issues"
+          # plan has each line of rows after the number of the open issue of
+          # its key, or after "new".
+          awk -F '\t' -v OFS='\t' '
+            FILENAME == ARGV[1] {
+              for (i = 3; i <= NF; i++) if (!($i in marked)) marked[$i] = $1
+              next
+            }
+            { print ($1 in marked ? marked[$1] : "new"), $0 }
+          ' "$dir/issues" "$dir/rows" > "$dir/plan"
+          # table writes the table of the lines of plan for the issue $1.
+          table() {
+            printf '| Target | Package | Shard |\n| --- | --- | --- |\n'
+            awk -F '\t' -v issue="$1" '
+              function code(s) { return s == "-" ? s : "`" s "`" }
+              $1 == issue { printf "| %s | %s | %s |\n", code($3), code($4), $5 }
+            ' "$dir/plan"
+          }
+          for issue in $(awk -F '\t' '$1 != "new" { print $1 }' "$dir/plan" | sort -un); do
+            { printf '%s failed again:\n\n' "${run_desc^}"; table "$issue"; } > "$dir/comment"
+            gh issue comment "$issue" --body-file "$dir/comment"
+          done
+          awk -F '\t' '$1 == "new" && !seen[$2]++ { print $2 }' "$dir/plan" > "$dir/keys"
+          if [ ! -s "$dir/keys" ]; then
+            exit 0
+          fi
+          first=$(head -n 1 "$dir/keys")
+          count=$(wc -l < "$dir/keys")
+          more=$((count - 1))
+          title="$first fails in the fuzz run"
+          if [ "$more" -gt 0 ]; then
+            title="$first and $more more fail in the fuzz run"
+          fi
+          {
+            printf '%s failed. Any failing inputs are kept as artifacts of the run.\n\n' "${run_desc^}"
+            table new
+            if awk -F '\t' '$1 == "new" && $3 == "-" { found = 1 } END { exit !found }' "$dir/plan"; then
+              printf '\nA line with no target is a shard that failed outside a fuzz target or ran out of time.\n'
+            fi
+            printf '\nClosing condition: `main` has a fix of the cause of each failure, the failing input is added to `testdata/fuzz` when one was found, and a later fuzz run of `main` passes.\n\n'
+            # The marks give the keys of the issue to a later run of this job.
+            while IFS= read -r key; do
+              printf '<!-- fuzz-failure: %s -->\n' "$key"
+            done < "$dir/keys"
+          } > "$dir/issue"
+          # A bug issue has the GitHub milestone of the current milestone,
+          # which is the one open GitHub milestone. With none open, or more
+          # than one, a person chooses it.
+          milestones=$(gh api "repos/$GH_REPO/milestones?state=open" --jq '.[].title')
+          milestone=()
+          if [ -n "$milestones" ] && [ "$(printf '%s\n' "$milestones" | wc -l)" -eq 1 ]; then
+            milestone=(--milestone "$milestones")
+          fi
+          gh issue create --title "$title" --body-file "$dir/issue" --label bug --label needs-decision "${milestone[@]}"

@@ -59,6 +59,8 @@ func onlineViolation(invariant, format string, args ...any) Violation {
 //     commit is a violation of TX-3, as its run after the change in the
 //     commit order fails or gives another result. One whose statements used
 //     no part that the change changed commits, and a failure breaks OP-1.
+//     An insert that used the DEFAULT alone of a column that the change
+//     drops used no such part: after the drop, it writes no value there.
 //
 //   - A request of the worker of the changes, which carries the catalog
 //     version of the changes before it, runs on the definitions that they
@@ -72,7 +74,8 @@ func onlineViolation(invariant, format string, args ...any) Violation {
 // Only a failure without an answer of the server, of an error of the
 // connection or of a server that a fault ended, or with LEADER_UNAVAILABLE,
 // of a server that stops, excuses a request of the worker of the changes or
-// a Transaction across a drop that fails otherwise than its plan gives it.
+// a Transaction across a change that fails otherwise than its plan gives
+// it.
 //
 // frames are the committed CommitLog frames of every shard in their order,
 // and ops the history of the run.

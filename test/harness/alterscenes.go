@@ -54,8 +54,8 @@ const (
 	// changed, wrote, and committed.
 	SceneUnusedPartWriteCommit = "unused_part_write_commit"
 	// SceneWritesAcrossPartChange is a request of a worker that wrote rows
-	// of altTypes while a change of a part of the definition of a column of
-	// the table ran, and committed, as the change did.
+	// of altTypes or of altChild while a change of a part of the definition
+	// of a column of the table ran, and committed, as the change did.
 	SceneWritesAcrossPartChange = "writes_across_part_change"
 	// SceneAlterAborted is a batch of two ALTER TABLE statements whose
 	// second failed, so that the batch changed nothing.
@@ -117,11 +117,13 @@ func countAlterScenes(ops []Op, c *txChecker, killed []int) Scenes {
 		if len(alters) > 1 && len(alters) == len(c.statements[i]) && op.Outcome == Fail && op.Reason == reasons.ObjectNotFound.Reason() {
 			s[SceneAlterAborted]++
 		}
-		if op.Outcome == OK && changesPart(alters, altTypes) && slices.ContainsFunc(ops, func(other Op) bool {
-			return other.Request != nil && !other.Request.Planned && other.Request.Straddle == "" && other.Request.Life == op.Request.Life && other.Outcome == OK &&
-				writesRows(other, altTypes) && other.Invoked < op.Ended && op.Invoked < other.Ended
-		}) {
-			s[SceneWritesAcrossPartChange]++
+		for _, name := range []string{altTypes, altChild} {
+			if op.Outcome == OK && changesPart(alters, name) && slices.ContainsFunc(ops, func(other Op) bool {
+				return other.Request != nil && !other.Request.Planned && other.Request.Straddle == "" && other.Request.Life == op.Request.Life && other.Outcome == OK &&
+					writesRows(other, name) && other.Invoked < op.Ended && op.Invoked < other.Ended
+			}) {
+				s[SceneWritesAcrossPartChange]++
+			}
 		}
 		if op.Outcome != OK || len(alters) != 1 || alters[0].Name.Name.Name != altAppend {
 			continue

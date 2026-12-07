@@ -70,15 +70,14 @@ CREATE STREAM async_jobs (
 ```sql
 EMIT INTO domain_events
   TYPE 'invoice.paid'
-  HEADERS ('traceparent' = ?, 'source' = 'billing')
+  HEADERS MAP['traceparent' => ?, 'source' => 'billing']
   PAYLOAD ?;
 ```
 
 * ヘッダは、文字列のキーと文字列の値の組からなる平らなマップである。1 つのキーには 1 つの値だけを持つ。
-* 値は `STRING` でなければならない。他の型の値を入れる場合は、`CAST` で明示的に変換する。
+* ヘッダの型は、SQL では `Map(STRING, STRING)` である（[`Map`](types.ja.md#map)）。値が `STRING` でない場合は、`CAST` で明示的に変換する。
 * `_` で始まるヘッダの名前は、DB が予約する。利用者が `_` で始まるヘッダを `EMIT` しようとした場合はエラー（`INVALID_VALUE`）とする。
-* SQL から読む場合、ヘッダは `JSON` 型の値（文字列の値だけを持つオブジェクト）として返す。
-* ヘッダの名前や数が実行時まで決まらない場合は、Protobuf の構造化 `Emit` を使う（[API](api.ja.md#設計方針)）。
+* ヘッダの名前や数が実行時まで決まらない場合は、`HEADERS ?` に `Map(STRING, STRING)` のパラメータを渡す。
 
 ### 順序キー
 
@@ -100,7 +99,7 @@ EMIT INTO order_events
 EMIT INTO <stream>
   TYPE <式>
   [ORDERING KEY <式>]
-  [HEADERS ('<名前>' = <式>, ...)]
+  [HEADERS <式>]
   PAYLOAD <式>
   [{ VISIBLE AT <式> | VISIBLE AFTER <式> } [NAMED <式> [ON CONFLICT {IGNORE | REJECT}]]]
   [FROM ... [WHERE ...] [ORDER BY ...]]
@@ -111,7 +110,7 @@ EMIT INTO <stream>
 | --- | --- | --- |
 | `TYPE` | 必須 | 出来事の種類 |
 | `ORDERING KEY` | 任意 | 順序キー |
-| `HEADERS` | 任意 | ヘッダ。名前は文字列リテラルで書き、値は `STRING` の式で書く |
+| `HEADERS` | 任意 | ヘッダ（[ヘッダ](#ヘッダ)）。`Map(STRING, STRING)` の式 |
 | `PAYLOAD` | 必須 | イベントの本体。`BYTES` の式。`STRING` や `JSON` を渡す場合は `CAST(... AS BYTES)` で明示的に変換する |
 | `VISIBLE AT` | 任意 | イベントが見えるようになる時刻（`TIMESTAMP` の式） |
 | `VISIBLE AFTER` | 任意 | コミット時刻からイベントが見えるようになるまでの期間（`INTERVAL` の式） |
@@ -213,7 +212,7 @@ ORDER BY e.seq;
 | `tenant` | `Nullable(STRING)` | テナントなしのイベントなら `NULL` |
 | `ordering_key` | `Nullable(STRING)` | 順序キー。付けていなければ `NULL` |
 | `name` | `Nullable(STRING)` | `NAMED` で付けた名前 |
-| `headers` | `JSON` | [ヘッダ](#ヘッダ) |
+| `headers` | `Map(STRING, STRING)` | [ヘッダ](#ヘッダ) |
 | `payload` | `BYTES` | 文字列や JSON として扱うときは、`CAST` で明示的に変換する |
 
 * `SELECT` は読むだけで、配信や ACK の状態には影響しない。

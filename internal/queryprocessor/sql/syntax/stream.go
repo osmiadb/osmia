@@ -48,7 +48,7 @@ type Emit struct {
 	// OrderingKey is nil when the statement has no ORDERING KEY.
 	OrderingKey Expr
 	// Headers is nil when the statement has no HEADERS.
-	Headers []*Header
+	Headers Expr
 	Payload Expr
 	// Visibility is nil when the statement has neither VISIBLE AT nor
 	// VISIBLE AFTER.
@@ -66,12 +66,6 @@ type Emit struct {
 type Cancel struct {
 	At      int
 	Receipt Expr
-}
-
-// Header is '<name>' = <value> in HEADERS. Name is a string literal.
-type Header struct {
-	Name  *Literal
-	Value Expr
 }
 
 // Visibility is VISIBLE AT <time> or VISIBLE AFTER <interval>, with an
@@ -229,7 +223,7 @@ func (p *parser) emit() *Emit {
 		e.OrderingKey = p.expr()
 	}
 	if p.acceptKeyword("HEADERS") {
-		e.Headers = p.headers()
+		e.Headers = p.expr()
 	}
 	p.expectKeyword("PAYLOAD")
 	e.Payload = p.expr()
@@ -254,31 +248,6 @@ func (p *parser) emit() *Emit {
 	p.nests(p.high + items)
 	p.high = max(around, p.high+items)
 	return e
-}
-
-// headers parses '(' '<name>' = <expression>, ... ')' with at least one
-// header. A name is a string literal.
-func (p *parser) headers() []*Header {
-	p.expect(tLParen)
-	p.enter()
-	var list []*Header
-	for {
-		t := p.peek()
-		if t.kind != tString {
-			p.unexpected("the name of a header as a string literal")
-		}
-		p.advance()
-		name := &Literal{At: t.pos, Kind: LiteralString, Text: t.text}
-		p.expect(tEq)
-		list = append(list, &Header{Name: name, Value: p.expr()})
-		if p.peek().kind != tComma {
-			break
-		}
-		p.advance()
-	}
-	p.leave()
-	p.expect(tRParen)
-	return list
 }
 
 // visibility parses { VISIBLE AT <expression> | VISIBLE AFTER <expression> }

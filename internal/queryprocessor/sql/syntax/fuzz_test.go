@@ -31,7 +31,7 @@ func FuzzParse(f *testing.F) {
 		"ALTER TABLE t ADD CONSTRAINT u CHECK (a > 0)",
 		"DROP STREAM IF EXISTS e CASCADE",
 		"TRUNCATE STREAM e",
-		"EMIT INTO e TYPE ? ORDERING KEY 'k' HEADERS ('a' = ?, 'b' = 'c') PAYLOAD CAST(? AS BYTES) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE RETURNING receipt",
+		"EMIT INTO e TYPE ? ORDERING KEY 'k' HEADERS MAP['a' => ?, 'b' => 'c'] PAYLOAD CAST(? AS BYTES) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE RETURNING receipt",
 		"EMIT INTO e TYPE 'x' PAYLOAD p VISIBLE AT ? FROM t, unnest(t.a) AS u WHERE b ORDER BY c DESC RETURNING *",
 		"CREATE TOKEN ISSUER i (a = 'b')",
 		"-- c\nSELECT /* a /* b */ c */ 'it''s', \"q\"\"n\", 1.5e-3, .5",

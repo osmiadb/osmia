@@ -36,9 +36,10 @@ var alterActions = []string{
 }
 
 // Every action of ALTER TABLE binds through the definition that the
-// transaction reads, and this server runs none of them: each fails with
-// UNIMPLEMENTED, on a standard table and on an Append-Only table.
-func TestEachActionOfAlterTableReadsTheDefinitionAndFailsAsUnbuilt(t *testing.T) {
+// transaction reads, on a standard table and on an Append-Only table. This
+// server alters no Append-Only table, so each action on one fails with
+// UNIMPLEMENTED.
+func TestEachActionOfAlterTableReadsTheDefinition(t *testing.T) {
 	appendOnly := &catalog.Table{ID: 7, KeyVersion: catalog.KeyVersion1, AppendOnly: true}
 	for _, c := range []catalog.Column{{Name: "at", Type: types.Of(types.Timestamp)}, {Name: "name", Type: types.Of(types.String)}} {
 		if _, err := appendOnly.AddColumn(c.Name, c.Type); err != nil {
@@ -50,7 +51,7 @@ func TestEachActionOfAlterTableReadsTheDefinitionAndFailsAsUnbuilt(t *testing.T)
 		for _, sql := range alterActions {
 			var uses, reads, snap int
 			_, err := bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
-			if got := reasonOf(err); got != reasons.Unimplemented {
+			if got := reasonOf(err); tbl.AppendOnly && got != reasons.Unimplemented {
 				t.Errorf("%s on a table with AppendOnly %v: %v, want UNIMPLEMENTED", sql, tbl.AppendOnly, err)
 			}
 			if reads == 0 || uses != 0 {

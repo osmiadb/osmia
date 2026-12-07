@@ -371,7 +371,7 @@ func newTxLoad(seed Seed) txLoad {
 	p.types = newTypeLoad(typeShape, p.hot)
 	p.rules = newRuleLoad(seed.Rand(streamRuleShape), p.contended)
 	l := txLoad{tables: p.tables, dropped: p.dropped, tenantTables: p.tenantTables, tenants: p.tenants, types: p.types}
-	ddlSteps := []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}
+	ddlSteps := []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}}
 	for _, name := range slices.Concat(p.tables[:created], p.tenantTables[:setupTenantTables], p.dropped) {
 		ddlSteps = append(ddlSteps, Step{SQL: createDataForLoad(name, false)})
 	}
@@ -387,6 +387,7 @@ func newTxLoad(seed Seed) txLoad {
 		sharedSteps = append(sharedSteps, p.hotRows(name, ""))
 	}
 	sharedSteps = append(sharedSteps, p.types.insertSteps(typeShape)...)
+	sharedSteps = append(sharedSteps, flipSetupStep())
 	sharedSteps = append(sharedSteps, exprInsertSteps(seed.Rand(streamExprShape))...)
 	sharedSteps = append(sharedSteps, p.ruleSharedSetup()...)
 	appendShape := seed.Rand(streamAppendShape)
@@ -939,7 +940,7 @@ func (l txLoad) finalReads() []txOp {
 	for _, name := range slices.Concat([]string{markerTable, tenantMarkerTable}, l.tables, l.dropped, l.tenantTables) {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
 	}
-	return slices.Concat(ops, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), finalAppendReads(), streamFinalReads(l.tenants), altFinalReads())
+	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), finalAppendReads(), streamFinalReads(l.tenants), altFinalReads())
 }
 
 // serverClient sends the requests of the load to a server through one entry

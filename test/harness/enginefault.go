@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -50,10 +51,31 @@ type engineChange struct {
 	name   string
 }
 
-// flipEngine changes one bit of a data file in any shard's KV directory under
-// shardsDir, as f picks it, and returns the change. Each error of a read of a
-// data file names the file.
-func flipEngine(shardsDir string, f Flip) (engineChange, error) {
+// flipTable holds one row, which the setup of the load writes and no other
+// request changes, and which each life reads. Its value flipValue is a
+// string that no other item of the storage engine holds, so that a changed
+// bit of a committed file can land in a value that a Query of the life
+// reads: a read that does not check the checksum of its block then returns
+// another row (SE-6).
+const (
+	flipTable       = "flip_target"
+	flipValue       = "the value of the row that a changed bit of a committed file of the storage engine reaches"
+	createFlipTable = "CREATE TABLE " + flipTable + " (id INT64, v STRING, PRIMARY KEY (id))"
+)
+
+// flipSetupStep returns the insert of the row of flipTable.
+func flipSetupStep() Step {
+	return Step{SQL: "INSERT INTO " + flipTable + " (id, v) VALUES (1, ?)", Params: []Value{StringValue(flipValue)}}
+}
+
+// flipFinalRead returns the Query of the row of flipTable.
+func flipFinalRead() txOp {
+	return txOp{method: MethodQuery, steps: []Step{selectAll(flipTable)}}
+}
+
+// engineFiles returns the paths of the data files in each shard's KV
+// directory under shardsDir, in order.
+func engineFiles(shardsDir string) ([]string, error) {
 	var paths []string
 	err := filepath.WalkDir(shardsDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -65,15 +87,25 @@ func flipEngine(shardsDir string, f Flip) (engineChange, error) {
 		return nil
 	})
 	if err != nil {
-		return engineChange{}, fmt.Errorf("list the files of the storage engine: %w", err)
+		return nil, fmt.Errorf("list the files of the storage engine: %w", err)
 	}
 	if len(paths) == 0 {
-		return engineChange{}, fmt.Errorf("the directory %s of the storage engine has no data file", shardsDir)
+		return nil, fmt.Errorf("the directory %s of the storage engine has no data file", shardsDir)
 	}
 	slices.Sort(paths)
+	return paths, nil
+}
+
+// flipEngine changes one bit of a data file in any shard's KV directory under
+// shardsDir, as f picks it, and returns the change. Each error of a read of a
+// data file names the file.
+func flipEngine(shardsDir string, f Flip) (engineChange, error) {
+	paths, err := engineFiles(shardsDir)
+	if err != nil {
+		return engineChange{}, err
+	}
 	r := rand.New(rand.NewPCG(f.Seed, 1))
 	path := paths[r.IntN(len(paths))]
-	name := filepath.Base(path)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return engineChange{}, err
@@ -81,12 +113,53 @@ func flipEngine(shardsDir string, f Flip) (engineChange, error) {
 	if len(data) == 0 {
 		return engineChange{}, fmt.Errorf("the file %s of the storage engine is empty", path)
 	}
-	c := bitChange{path: path, off: r.Int64N(int64(len(data))), bit: 1 << r.IntN(8), removable: true}
+	return writeEngineChange(path, data, r.Int64N(int64(len(data))), 1<<r.IntN(8))
+}
+
+// flipEngineValue changes one bit of a byte of flipValue in the data file
+// under shardsDir that holds it, as f picks the byte and the bit, and
+// returns the change. The changed byte is still an ASCII character, so the
+// value is still a string. The value is in one place of one data file:
+// another place is an error of the harness, because a read can then return
+// the value from the place that the change missed.
+func flipEngineValue(shardsDir string, f Flip) (engineChange, error) {
+	paths, err := engineFiles(shardsDir)
+	if err != nil {
+		return engineChange{}, err
+	}
+	var (
+		found []byte
+		path  string
+		at    int
+		n     int
+	)
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return engineChange{}, err
+		}
+		c := bytes.Count(data, []byte(flipValue))
+		if c > 0 && n == 0 {
+			found, path, at = data, p, bytes.Index(data, []byte(flipValue))
+		}
+		n += c
+	}
+	if n != 1 {
+		return engineChange{}, fmt.Errorf("the data files in %s hold the value of the row of %s %d times, want once", shardsDir, flipTable, n)
+	}
+	r := rand.New(rand.NewPCG(f.Seed, 1))
+	return writeEngineChange(path, found, int64(at+r.IntN(len(flipValue))), 1<<r.IntN(7))
+}
+
+// writeEngineChange changes the bit bit of the byte at off of data, the
+// bytes of the data file at path, writes the file, and returns the change.
+func writeEngineChange(path string, data []byte, off int64, bit byte) (engineChange, error) {
+	c := bitChange{path: path, off: off, bit: bit, removable: true}
 	data[c.off] ^= c.bit
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return engineChange{}, err
 	}
-	return engineChange{change: c, name: name}, nil
+	return engineChange{change: c, name: filepath.Base(path)}, nil
 }
 
 // checkChangedEngine checks SE-6 on life, which ran after the change c of a
@@ -279,6 +352,16 @@ func planServerEngineFlip(s Seed) []serverLife {
 		{small: true, engineFlip: &Flip{Seed: r.Uint64()}, restore: true},
 		{small: true},
 	}
+}
+
+// planServerEngineValueFlip returns the lives of a run with a changed bit of
+// the value of the row of flipTable in a committed file of the storage
+// engine of a server, as planServerEngineFlip has them. Each life reads the
+// row, so the life after the change reads the changed bit.
+func planServerEngineValueFlip(s Seed) []serverLife {
+	lives := planServerEngineFlip(s)
+	lives[2].flipValue = true
+	return lives
 }
 
 // planServerEngineRead returns the lives of a run with a read with an I/O

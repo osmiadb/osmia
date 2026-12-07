@@ -191,6 +191,11 @@ type txLoad struct {
 	// aged are the requests that wait for the max_age of a Stream, which a
 	// run without a fault sends (withAged), or none.
 	aged []txOp
+	// partRows is a batch that appends a row in each day of aoDays to
+	// aoTable. A life sends it after the workers when the run needs a part
+	// of the Columnar Store, since the workers can truncate the Append-Only
+	// tables and purge their tenants.
+	partRows txOp
 }
 
 // txWorker is one worker of the load. It sends its requests one after the
@@ -464,6 +469,7 @@ func newTxLoad(seed Seed) txLoad {
 		l.workers[0].ops = slices.Insert(l.workers[0].ops, mid, bitmapMemProbeOp())
 	}
 	p.addKeys(seed, &l)
+	l.partRows = txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.appendSetup(appendShape, aoTable)})}
 	return l
 }
 

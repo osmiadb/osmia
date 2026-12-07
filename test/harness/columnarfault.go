@@ -84,8 +84,8 @@ func planServerColumnarFlushWrite(s Seed) []serverLife {
 }
 
 // planServerColumnarFlip returns the lives of a run with a changed bit of a
-// part of the Columnar Store: a life with the load, after whose stop the
-// MemParts are in parts, a life that reads every table, with the counts,
+// part of the Columnar Store: a life with the load and the batch of
+// txLoad.partRows after it, after whose stop the MemParts are in parts, a life that reads every table, with the counts,
 // the sums, and the percentiles of the Append-Only tables, a life that reads
 // them after the change, which either stops with data_corrupted or reads
 // what the life before it read, after which the harness changes the bit
@@ -93,7 +93,7 @@ func planServerColumnarFlushWrite(s Seed) []serverLife {
 func planServerColumnarFlip(s Seed) []serverLife {
 	r := s.Rand(StreamFaults)
 	return []serverLife{
-		{load: true, small: true},
+		{load: true, small: true, partRows: true},
 		{small: true},
 		{small: true, columnarFlip: &Flip{Seed: r.Uint64()}, restore: true},
 		{small: true},

@@ -605,7 +605,9 @@ func compareTenants(a, b keyspace.Tenant) int {
 // takeAct returns the settlement of the delivery of ev with the token token
 // that the entry has, of one of the actions actions: of its batch, or of an
 // action of Settle, and marks it used. ok is false when the entry has none.
-func (cc *consumerChecker) takeAct(acts []settleAct, ev cevent, token uint64, actions ...string) (action string, fromSettle bool, ok bool) {
+// An ACK of a Settle whose outcome is unknown counts only with unknownAck:
+// a delivery whose deadline passed waits for a redelivery without it.
+func (cc *consumerChecker) takeAct(acts []settleAct, ev cevent, token uint64, unknownAck bool, actions ...string) (action string, fromSettle bool, ok bool) {
 	d := deliveryKey{ev: ev, token: token}
 	for k := range acts {
 		if !acts[k].used && acts[k].ev == ev && acts[k].token == token && slices.Contains(actions, acts[k].action) {
@@ -615,7 +617,7 @@ func (cc *consumerChecker) takeAct(acts []settleAct, ev cevent, token uint64, ac
 		}
 	}
 	for _, a := range cc.settles[d] {
-		if !a.used && slices.Contains(actions, a.action) {
+		if !a.used && slices.Contains(actions, a.action) && (!a.unknown || a.action != SettleAck || unknownAck) {
 			a.used = true
 			cc.settled[d] = true
 			return a.action, true, true
@@ -675,7 +677,7 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		}
 		fromSettle, settled := false, false
 		if len(wanted) > 0 {
-			action, fromSettle, settled = cc.takeAct(acts, ev, f.Token, wanted...)
+			action, fromSettle, settled = cc.takeAct(acts, ev, f.Token, a.kind == ckOther, wanted...)
 		}
 		if settled {
 			c.checkSettleValid(lsn, i, ev, f, now, fromSettle)

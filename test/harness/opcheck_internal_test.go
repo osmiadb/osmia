@@ -95,6 +95,21 @@ func straddleOps(kind string, outcome Outcome, reason string, drop Outcome) []Op
 	}
 }
 
+// partStraddleOps returns the history of two Transactions of the same
+// worker across a SET DEFAULT and a SET DATA TYPE in one batch, as
+// partStraddle sends them: the Transaction of the kind
+// StraddleUsedPartWrite, which ends with the outcome used and the reason
+// usedReason, runs around the Transaction of the kind
+// StraddleUnusedPartWrite, which ends with the outcome unused and the
+// reason unusedReason, and the change, which succeeds.
+func partStraddleOps(used Outcome, usedReason string, unused Outcome, unusedReason string) []Op {
+	return []Op{
+		{ID: 0, Worker: 3, Request: &Request{Method: MethodTransaction, Straddle: StraddleUsedPartWrite, Steps: []Step{{SQL: "INSERT INTO t (k) VALUES (1)"}}}, Outcome: used, Reason: usedReason, Invoked: 0, Ended: 7},
+		{ID: 1, Worker: 3, Request: &Request{Method: MethodTransaction, Straddle: StraddleUnusedPartWrite, Steps: []Step{{SQL: "UPDATE t SET u = 'a' WHERE k = 2"}}}, Outcome: unused, Reason: unusedReason, Invoked: 1, Ended: 5},
+		{ID: 2, Worker: 3, Request: &Request{Method: MethodExecuteTx, Key: "ddl-m-1", Steps: []Step{{SQL: "ALTER TABLE t ALTER COLUMN v SET DEFAULT 'y'"}, {SQL: "ALTER TABLE t ALTER COLUMN p SET DATA TYPE DECIMAL(12, 2)"}}}, Outcome: OK, Invoked: 2, Ended: 3},
+	}
+}
+
 // TestCheckOnlineChangesReportsASpuriousConflict gives CheckOnlineChanges the
 // Transactions across a DROP COLUMN: one that touched no dropped column and
 // failed breaks OP-1, as does one across a DROP INDEX that scanned no entry
@@ -126,14 +141,34 @@ func TestCheckOnlineChangesReportsASpuriousConflict(t *testing.T) {
 	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleIndexDisjointWrite, Fail, conflict, OK)), "OP-1", "of the kind index_disjoint_write", "failed with TX_CONFLICT")
 	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleReadDroppedWrite, Fail, notFound, OK)), "OP-1", "the change gives it TX_CONFLICT")
 	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleReadDroppedWrite, OK, "", OK)), "TX-3", "committed")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleWriteDropped, OK, "", OK)), "TX-3", "fails with OBJECT_NOT_FOUND")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleWriteDropped, OK, "", OK)), "TX-3", "gives it OBJECT_NOT_FOUND")
+}
+
+// TestCheckOnlineChangesReportsAWriteAcrossAChangeOfAPartThatItUsed gives
+// CheckOnlineChanges the two Transactions across a change of the parts of
+// the definitions of columns: the one that used a part that the change
+// changed, and wrote, and the one that used none. The first fails with
+// TX_CONFLICT and the second commits, which breaks nothing, also when a
+// server that stops answers neither. A commit of the first breaks TX-3,
+// and a conflict of the second, or another error of either, OP-1.
+func TestCheckOnlineChangesReportsAWriteAcrossAChangeOfAPartThatItUsed(t *testing.T) {
+	conflict, unavailable := reasons.TxConflict.Reason(), reasons.LeaderUnavailable.Reason()
+	if vs := CheckOnlineChanges(nil, partStraddleOps(Fail, conflict, OK, "")); len(vs) > 0 {
+		t.Fatalf("Transactions that ended as the change gives them: got the violations %v, want none", vs)
+	}
+	if vs := CheckOnlineChanges(nil, partStraddleOps(Fail, unavailable, Fail, unavailable)); len(vs) > 0 {
+		t.Fatalf("Transactions without an answer of the server: got the violations %v, want none", vs)
+	}
+	onlineReports(t, CheckOnlineChanges(nil, partStraddleOps(OK, "", OK, "")), "TX-3", "operation 0, a Transaction of the kind used_part_write across the change of operation 2, committed", "gives it TX_CONFLICT")
+	onlineReports(t, CheckOnlineChanges(nil, partStraddleOps(Fail, conflict, Fail, conflict)), "OP-1", "operation 1, a Transaction of the kind unused_part_write", "failed with TX_CONFLICT, and the change gives it a commit")
+	onlineReports(t, CheckOnlineChanges(nil, partStraddleOps(Fail, reasons.TypeMismatch.Reason(), OK, "")), "OP-1", "operation 0", "failed with TYPE_MISMATCH, and the change gives it TX_CONFLICT")
 }
 
 // TestCheckOnlineChangesReportsARequestOnAnOldDefinition gives
 // CheckOnlineChanges the requests of the worker of the changes: one that
 // fails with TYPE_MISMATCH after the requests before it succeeded breaks
-// SH-3, and no request after a request that did not succeed counts. A
-// request of another worker that fails with TYPE_MISMATCH is a violation.
+// SH-3, and no request after a request that did not succeed counts. The
+// TYPE_MISMATCH of a request of another worker is for checkErrors.
 func TestCheckOnlineChangesReportsARequestOnAnOldDefinition(t *testing.T) {
 	planned := func(id int, outcome Outcome, reason string) Op {
 		return Op{ID: id, Request: &Request{Method: MethodExecuteTx, Planned: true, MinCatalogVersion: "9", Steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (1, ?)"}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
@@ -148,19 +183,15 @@ func TestCheckOnlineChangesReportsARequestOnAnOldDefinition(t *testing.T) {
 	}
 	other := planned(0, Fail, mismatch)
 	other.Request.Planned = false
-	onlineReports(t, CheckOnlineChanges(nil, []Op{other}), "", "failed with TYPE_MISMATCH")
-	other.Request.BadRow = &BadRow{Reason: mismatch}
 	if vs := CheckOnlineChanges(nil, []Op{other}); len(vs) > 0 {
-		t.Fatalf("a batch with a bad row: got the violations %v, want none", vs)
+		t.Fatalf("a request of another worker: got the violations %v, want none", vs)
 	}
 }
 
 // TestCheckOnlineChangesReportsAnyOtherFailureOfAStraddle gives
 // CheckOnlineChanges Transactions across a drop that fail with a reason
 // that is neither the one that the change gives them nor one without an
-// answer of the server: each breaks OP-1. A Transaction whose
-// change failed, and that failed with TYPE_MISMATCH, is a violation too:
-// no change gives a column that it writes another type.
+// answer of the server: each breaks OP-1.
 func TestCheckOnlineChangesReportsAnyOtherFailureOfAStraddle(t *testing.T) {
 	for _, kind := range []string{StraddleReadOnly, StraddleDisjointWrite, StraddleIndexDisjointWrite, StraddleWriteDropped, StraddleReadDroppedWrite} {
 		for _, reason := range []string{reasons.NotNullViolation.Reason(), reasons.TypeMismatch.Reason(), reasons.ObjectAlreadyExists.Reason()} {
@@ -175,7 +206,6 @@ func TestCheckOnlineChangesReportsAnyOtherFailureOfAStraddle(t *testing.T) {
 			}
 		}
 	}
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleReadOnly, Fail, reasons.TypeMismatch.Reason(), Fail)), "", "failed with TYPE_MISMATCH")
 }
 
 // TestCheckOnlineChangesReportsAnyOtherFailureOfAPlannedRequest gives

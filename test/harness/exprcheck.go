@@ -11,17 +11,21 @@ import (
 )
 
 // errorFailures are the failures of the errors of the evaluation of the
-// expressions, and ruleFailures those of the rules of the tables, which
+// expressions, ruleFailures those of the rules of the tables, and
+// typeFailures those of a value of another type than its place, which
 // checkErrors checks.
 const (
 	errorFailures = failRange | failZero | failInvalid
 	ruleFailures  = failUnique | failCheck | failReference | failDependents
+	typeFailures  = failType
 )
 
 // checkErrors checks the error of each request that failed with the reason
 // of an error of an expression: VALUE_OUT_OF_RANGE, DIVISION_BY_ZERO, or
-// INVALID_VALUE, or of a rule of the tables: UNIQUE_VIOLATION,
-// CHECK_VIOLATION, REFERENCE_VIOLATION, or DEPENDENTS_EXIST. The statements
+// INVALID_VALUE, of a rule of the tables: UNIQUE_VIOLATION,
+// CHECK_VIOLATION, REFERENCE_VIOLATION, or DEPENDENTS_EXIST, or of a value
+// of another type than the column that it goes into: TYPE_MISMATCH, which
+// a write of a Struct whose fields a change changed gets. The statements
 // of the request run on the states that it can have read, as in checkReads,
 // and one of them gives an error with that reason. The load causes the
 // errors of the expressions only with such statements. A request whose
@@ -32,11 +36,18 @@ const (
 // marker, which reads nothing, but for the errors of the rules: the marker
 // of another send of an idempotency key fails the insert of the marker with
 // UNIQUE_VIOLATION. They leave out a request with the error of a rule that
-// creates or drops a table.
+// creates or drops a table, and the TYPE_MISMATCH of a request of the
+// worker of the changes and of a Transaction across a committed change,
+// which the check of the online changes checks (opcheck.go).
 func (c *txChecker) checkErrors() error {
 	done := c.done()
 	for i, op := range c.ops {
-		want := failureOf(op.Reason) & (errorFailures | ruleFailures)
+		want := failureOf(op.Reason) & (errorFailures | ruleFailures | typeFailures)
+		if want == failType {
+			if _, judged := straddleOf(c.ops, i); op.Request.Planned || judged {
+				continue
+			}
+		}
 		// checkBadRows checks the error of a row of an AppendBatch.
 		if op.Outcome != Fail || want == 0 || replayed(op) || isInvalidPageProbe(op) || op.Request.BadRow != nil {
 			continue
@@ -77,7 +88,7 @@ func (c *txChecker) checkErrors() error {
 			}
 		}
 		if got&want == 0 {
-			c.add("TX-4", "operation %d failed with %s, and its statements give that error on no committed state from LSN %d to LSN %d: they can give %s", op.ID, op.Reason, lower, upper, got&(errorFailures|ruleFailures))
+			c.add("TX-4", "operation %d failed with %s, and its statements give that error on no committed state from LSN %d to LSN %d: they can give %s", op.ID, op.Reason, lower, upper, got&(errorFailures|ruleFailures|typeFailures))
 		}
 	}
 	return nil

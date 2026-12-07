@@ -200,7 +200,7 @@ func storeValue(v Value, t types.Type) (Value, error) {
 		return v, nil
 	}
 	if v.kind() != t.Kind() {
-		return Value{}, fmt.Errorf("a value of the kind %s in a place of the type %s", v.kind(), t)
+		return Value{}, &storeError{fail: failType, msg: fmt.Sprintf("a value of the kind %s in a place of the type %s", v.kind(), t)}
 	}
 	// The values of the other kinds stay as they are.
 	//exhaustive:ignore
@@ -226,7 +226,7 @@ func storeValue(v Value, t types.Type) (Value, error) {
 	case types.Struct:
 		fields := t.Fields()
 		if len(*v.Struct) != len(fields) {
-			return Value{}, fmt.Errorf("a Struct has %d fields in a place of the type %s", len(*v.Struct), t)
+			return Value{}, &storeError{fail: failType, msg: fmt.Sprintf("a Struct has %d fields in a place of the type %s", len(*v.Struct), t)}
 		}
 		out := make([]Value, len(fields))
 		for i, f := range *v.Struct {

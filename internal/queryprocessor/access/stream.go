@@ -29,12 +29,14 @@ import (
 // and its times then. TRUNCATE STREAM and PURGE TENANT are such operations
 // too. So none of them shows in a read of the same transaction.
 //
-// A read of a Stream reads the keys of its index by sequence number or of
-// its index by time, which hold the position of each event in the Stream
-// layer, and then the bytes of each event at its position. The read of the
-// keys is the read of the transaction that decides its conflicts. The
-// events of one tenant are one range of each index, and so are the events
-// with no tenant. A read of the events of every tenant, which only a Query
+// A read of a Stream reads the keys of the visible events of its index by
+// sequence number or of its index by emitted_at, which hold the position of
+// each event in the Stream layer, and then the bytes of each event at its
+// position. The read of the keys is the read of the transaction that decides
+// its conflicts. The visible events of one tenant are one range of each
+// index, and so are the visible events with no tenant. A scheduled event,
+// which is not visible yet, has no key of these indexes, so no read of the
+// Stream finds it. A read of the events of every tenant, which only a Query
 // without a tenant ID makes, reads the whole Stream: the ranges of the
 // tenants are apart, so no condition on seq or emitted_at narrows it, and it
 // takes the keys of the index by sequence number alone.
@@ -366,12 +368,12 @@ type StreamRange struct {
 	// tenant of the events of another read.
 	Every  bool
 	Tenant keyspace.Tenant
-	// ByTime is true for a read of the index by time, and false for a read
-	// of the index by sequence number.
+	// ByTime is true for a read of the index by emitted_at, and false for a
+	// read of the index by sequence number.
 	ByTime bool
 	// SeqLower and SeqUpper bound the sequence numbers of a read by
 	// sequence number, and TimeLower and TimeUpper the emitted_at, in
-	// microseconds, of a read by time. The lower bound is in the range, and
+	// microseconds, of a read by emitted_at. The lower bound is in the range, and
 	// the upper one is not. A bound whose Has field is false does not bound
 	// the range.
 	HasLower, HasUpper   bool
@@ -389,7 +391,7 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 	}
 	var whole keyspace.Span
 	if r.ByTime {
-		whole, err = keyspace.StreamByTimeSpan(id, r.Tenant)
+		whole, err = keyspace.StreamByEmittedAtSpan(id, r.Tenant)
 	} else {
 		whole, err = keyspace.StreamBySeqSpan(id, r.Tenant)
 	}
@@ -401,7 +403,7 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 	lower, upper = whole.Start, whole.End
 	bound := func(v uint64, t int64) ([]byte, error) {
 		if r.ByTime {
-			return keyspace.StreamByTimeKey(id, r.Tenant, t, 0)
+			return keyspace.StreamByEmittedAtKey(id, r.Tenant, t, 0)
 		}
 		return keyspace.StreamBySeqKey(id, r.Tenant, v)
 	}
@@ -435,8 +437,9 @@ func ScanStream(tx StreamReader, src txn.Source, acct *account.Statement, s Stre
 	var tenantSpan, seqSpan keyspace.Span
 	return tx.Scan(src, lower, upper, func(key, value []byte) error {
 		if r.Every {
-			// The whole Stream holds the keys of both indexes and the counts
-			// of each tenant. Only the keys by sequence number are events.
+			// The whole Stream holds the keys of every index and the counts
+			// of each tenant. Only the keys of the visible events by
+			// sequence number are events that the read returns.
 			if !inSpan(key, tenantSpan) {
 				_, kt, _, err := keyspace.DecodeStreamEventPrefix(key)
 				if err != nil {
@@ -455,11 +458,11 @@ func ScanStream(tx StreamReader, src txn.Source, acct *account.Statement, s Stre
 		}
 		var pos uint64
 		if r.ByTime {
-			ref, err := keyspace.DecodeStreamByTimeValue(value)
+			v, err := keyspace.DecodeStreamByEmittedAtValue(value)
 			if err != nil {
 				return err
 			}
-			pos = ref.Pos
+			pos = v.Pos
 		} else {
 			v, err := keyspace.DecodeStreamBySeqValue(value)
 			if err != nil {
@@ -556,20 +559,26 @@ type Look func(lower, upper []byte, fn func(key, value []byte) error) error
 
 // StreamTotals is what the shards hold of the events of a Stream.
 type StreamTotals struct {
-	// EventCount and SizeBytes are the sums of the shards, and
-	// MaxShardBytes the most bytes of one shard.
+	// EventCount and SizeBytes are the sums of the shards, of the visible
+	// and the scheduled events, and MaxShardBytes the most bytes of one
+	// shard. ScheduledCount is the sum of the scheduled events alone.
 	EventCount, SizeBytes, MaxShardBytes uint64
-	// OldestVisibleAt is the visible_at of the oldest event, in
+	ScheduledCount                       uint64
+	// OldestVisibleAt is the visible_at of the oldest visible event, in
 	// microseconds, when HasOldest is true.
 	HasOldest       bool
 	OldestVisibleAt int64
+	// NextScheduledAt is the visible_at of the next scheduled event, in
+	// microseconds, when HasNextScheduled is true.
+	HasNextScheduled bool
+	NextScheduledAt  int64
 }
 
 // ReadStreamTotals reads with look what the shards that look reads hold of
-// the events of the Stream id: the counts of each shard, and the oldest
-// event of each tenant. Each shard has its own key of its counts, so look
-// passes one for each shard that has events of the Stream. It passes each
-// key through acct.
+// the events of the Stream id: the counts of each shard, the oldest visible
+// event of each tenant, and the next scheduled event of each tenant. Each
+// shard has its own key of its counts, so look passes one for each shard
+// that has events of the Stream. It passes each key through acct.
 func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (StreamTotals, error) {
 	var t StreamTotals
 	key := keyspace.StreamShardStatsKey(uint64(id))
@@ -581,9 +590,11 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 		if err != nil {
 			return err
 		}
-		t.EventCount += s.EventCount
-		t.SizeBytes += s.SizeBytes
-		t.MaxShardBytes = max(t.MaxShardBytes, s.SizeBytes)
+		count, size := s.Events()
+		t.EventCount += count
+		t.SizeBytes += size
+		t.ScheduledCount += s.ScheduledCount
+		t.MaxShardBytes = max(t.MaxShardBytes, size)
 		return nil
 	})
 	if err != nil {
@@ -606,6 +617,23 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 	if err != nil {
 		return StreamTotals{}, err
 	}
+	scheds := keyspace.StreamShardSchedSpan(uint64(id))
+	err = look(scheds.Start, scheds.End, func(k, v []byte) error {
+		if err := acct.Pass(len(k) + len(v)); err != nil {
+			return err
+		}
+		_, at, _, err := keyspace.DecodeStreamShardSchedKey(k)
+		if err != nil {
+			return err
+		}
+		if !t.HasNextScheduled || at < t.NextScheduledAt {
+			t.HasNextScheduled, t.NextScheduledAt = true, at
+		}
+		return nil
+	})
+	if err != nil {
+		return StreamTotals{}, err
+	}
 	return t, nil
 }
 
@@ -616,30 +644,36 @@ type TenantStreamStats struct {
 	// tenant ID of the others.
 	HasTenant bool
 	Tenant    string
-	// EventCount is the number of the events, and SizeBytes the sum of
-	// their sizes.
+	// EventCount is the number of the events, visible and scheduled, and
+	// SizeBytes the sum of their sizes. ScheduledCount is the number of the
+	// scheduled events alone.
 	EventCount, SizeBytes uint64
-	// OldestVisibleAt is the visible_at of the oldest event, in
-	// microseconds.
+	ScheduledCount        uint64
+	// OldestVisibleAt is the visible_at of the oldest visible event, in
+	// microseconds, when the tenant has a visible event.
 	OldestVisibleAt int64
+	// NextScheduledAt is the visible_at of the next scheduled event, in
+	// microseconds, when ScheduledCount is more than 0.
+	NextScheduledAt int64
 }
 
 // ReadTenantStreamStats calls fn with what look reads of each tenant of the
 // Stream id that has events: of the tenant tn alone, or of every tenant and
-// of the events with no tenant for the zero ID. The keys of the oldest
-// events of the tenants on each shard name the tenants that have events,
-// one key for each, so the read grows with the tenants and not with the
-// events. It passes each key through acct.
+// of the events with no tenant for the zero ID. The keys of the lowest
+// positions of the live events of the tenants on each shard name the
+// tenants that have events, visible or scheduled, one key for each, so the
+// read grows with the tenants and not with the events. It passes each key
+// through acct.
 func ReadTenantStreamStats(look Look, acct *account.Statement, id catalog.ObjectID, tn tenant.ID, fn func(TenantStreamStats) error) error {
 	if s, ok := tn.Get(); ok {
 		return tenantStats(look, acct, id, keyspace.ForTenant(s), fn)
 	}
-	ages := keyspace.StreamShardAgeSpan(uint64(id))
-	return look(ages.Start, ages.End, func(k, v []byte) error {
+	owners := keyspace.StreamShardMinPosSpan(uint64(id))
+	return look(owners.Start, owners.End, func(k, v []byte) error {
 		if err := acct.Pass(len(k) + len(v)); err != nil {
 			return err
 		}
-		kt, err := keyspace.DecodeStreamShardAgeValue(v)
+		kt, err := keyspace.DecodeStreamTenantPart(v)
 		if err != nil {
 			return err
 		}
@@ -671,5 +705,9 @@ func tenantStats(look Look, acct *account.Statement, id catalog.ObjectID, kt key
 		return err
 	}
 	tid, has := kt.ID()
-	return fn(TenantStreamStats{HasTenant: has, Tenant: tid, EventCount: stats.EventCount, SizeBytes: stats.SizeBytes, OldestVisibleAt: stats.OldestVisibleAt})
+	count, size := stats.Events()
+	return fn(TenantStreamStats{
+		HasTenant: has, Tenant: tid, EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
+		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt,
+	})
 }

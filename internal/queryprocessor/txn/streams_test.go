@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
@@ -36,5 +38,33 @@ func TestTheEventsOfATransactionCountInItsWrites(t *testing.T) {
 	}
 	if err := tx.Failed(); err == nil {
 		t.Error("the transaction did not fail")
+	}
+}
+
+// A read of the events of a Stream, of one tenant or of every tenant, has the
+// kind stream_event and the ID of the Stream as its object, so that the
+// reads of a request say which Streams they read.
+func TestAReadOfTheEventsOfAStreamNamesTheStream(t *testing.T) {
+	const stream = 0x1234
+	bySeq, err := keyspace.StreamBySeqSpan(stream, keyspace.ForTenant("tenant-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, err := keyspace.StreamSchedByNameKey(stream, keyspace.NoTenant(), "n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	every := keyspace.StreamEventGroupSpan(stream)
+	for _, r := range []Read{
+		spanRead(0, 0, bySeq.Start, bySeq.End),
+		spanRead(0, 0, every.Start, every.End),
+		pointRead(0, 0, name),
+	} {
+		if r.Kind != keys.StreamEvent || r.Object != stream {
+			t.Errorf("the read of %x has the kind %s and the object %d, want stream_event and %d", r.Lower, r.Kind.Name(), r.Object, stream)
+		}
+	}
+	if r := spanRead(0, 0, keys.StreamEvent.Tag(), keys.StreamEvent.End()); r.Object != 0 {
+		t.Errorf("the read of every Stream has the object %d, want 0", r.Object)
 	}
 }

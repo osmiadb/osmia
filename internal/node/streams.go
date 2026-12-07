@@ -28,8 +28,9 @@ const transitionInterval = time.Second
 // retirement deletes.
 const maxRetiredRanges = 1000
 
-// noExpiry is the nextExpiry of a shard with no event that can expire.
-const noExpiry = math.MaxInt64
+// noTransition is the nextTransition of a shard with no event that can
+// expire or become visible.
+const noTransition = math.MaxInt64
 
 // readRange returns the reader of ranges of the state of views for the
 // Adjudicator: it waits until views applied from, takes a View, and reads
@@ -132,46 +133,75 @@ func listStreams(v *statemachine.View) ([]streamDef, error) {
 	return defs, err
 }
 
-// oldestEvent returns the visible_at, in microseconds since the Unix epoch,
-// and the position of the oldest event of the stream id in the state v.
-// found is false when the stream has no event.
-func oldestEvent(v *statemachine.View, id uint64) (visibleAt int64, pos uint64, found bool, err error) {
-	span := keyspace.StreamShardAgeSpan(id)
-	var key, value []byte
+// firstKey returns the first key of span in the state v, and its value.
+// found is false when span has no key.
+func firstKey(v *statemachine.View, span keyspace.Span) (key, value []byte, found bool, err error) {
 	err = v.Scan(span.Start, span.End, func(k, val []byte) error {
 		key, value = bytes.Clone(k), bytes.Clone(val)
 		return errEnough
 	})
 	if err != nil && !errors.Is(err, errEnough) {
-		return 0, 0, false, err
+		return nil, nil, false, err
 	}
-	if key == nil {
-		return 0, 0, false, nil
+	return key, value, key != nil, nil
+}
+
+// streamTimes is what a pass of the transitions needs of a stream on a
+// shard: the visible_at of its oldest visible event, the visible_at of its
+// next scheduled event, and the lowest position of its live events, each
+// when the Has field is true.
+type streamTimes struct {
+	hasOldest, hasNext, hasMinPos bool
+	oldest, next                  int64
+	minPos                        uint64
+}
+
+// readStreamTimes reads the streamTimes of the stream id in the state v: the
+// first key of each of its indexes of the tenants.
+func readStreamTimes(v *statemachine.View, id uint64) (streamTimes, error) {
+	var st streamTimes
+	key, _, found, err := firstKey(v, keyspace.StreamShardAgeSpan(id))
+	if err == nil && found {
+		_, st.oldest, _, err = keyspace.DecodeStreamShardAgeKey(key)
+		st.hasOldest = err == nil
 	}
-	_, visibleAt, seq, err := keyspace.DecodeStreamShardAgeKey(key)
 	if err != nil {
-		return 0, 0, false, err
+		return streamTimes{}, err
 	}
-	tenant, err := keyspace.DecodeStreamShardAgeValue(value)
+	key, _, found, err = firstKey(v, keyspace.StreamShardSchedSpan(id))
+	if err == nil && found {
+		_, st.next, _, err = keyspace.DecodeStreamShardSchedKey(key)
+		st.hasNext = err == nil
+	}
 	if err != nil {
-		return 0, 0, false, err
+		return streamTimes{}, err
 	}
-	bySeq, err := keyspace.StreamBySeqKey(id, tenant, seq)
+	key, _, found, err = firstKey(v, keyspace.StreamShardMinPosSpan(id))
+	if err == nil && found {
+		_, st.minPos, _, err = keyspace.DecodeStreamShardMinPosKey(key)
+		st.hasMinPos = err == nil
+	}
 	if err != nil {
-		return 0, 0, false, err
+		return streamTimes{}, err
 	}
-	raw, ok, err := v.Get(bySeq)
-	if err != nil {
-		return 0, 0, false, err
+	return st, nil
+}
+
+// nextExpiry returns the time at which the next event of the stream d
+// expires, or becomes visible and can expire, as st shows them. ok is false
+// when no event can expire.
+func (st streamTimes) nextExpiry(d *catalog.Stream) (at int64, ok bool) {
+	if !d.HasMaxAge {
+		return 0, false
 	}
-	if !ok {
-		return 0, 0, false, fmt.Errorf("stream %d has an oldest event at the sequence number %d with no key by sequence number", id, seq)
+	first, ok := st.oldest, st.hasOldest
+	if st.hasNext && (!ok || st.next < first) {
+		first, ok = st.next, true
 	}
-	ref, err := keyspace.DecodeStreamBySeqValue(raw)
-	if err != nil {
-		return 0, 0, false, err
+	if !ok || first > math.MaxInt64-d.MaxAgeMicros {
+		return 0, false
 	}
-	return visibleAt, ref.Pos, true, nil
+	return first + d.MaxAgeMicros, true
 }
 
 // deadRanges returns the ranges of the positions of a stream below below
@@ -222,10 +252,10 @@ func (n *Node) startTransitions() {
 
 // AdvanceTransitions runs the changes of the state over time at once, after
 // the clock moved to now: a pass of the transitions of the Streams, which
-// deletes the events whose max_age passed and retires the positions that
-// TRUNCATE STREAM and PURGE TENANT left, and then a round of the TTL expiry
-// of the Append-Only tables. It returns after the entries of both were
-// applied.
+// makes the scheduled events whose visible_at came visible, deletes the
+// events whose max_age passed, and retires the positions that no live event
+// holds, and then a round of the TTL expiry of the Append-Only tables. It
+// returns after the entries of both were applied.
 func (n *Node) AdvanceTransitions(ctx context.Context, now time.Time) error {
 	if n.leader == nil {
 		return nil
@@ -241,9 +271,9 @@ func (n *Node) AdvanceTransitions(ctx context.Context, now time.Time) error {
 }
 
 // wakeTransitions makes the goroutine of the passes run a pass, when the
-// time at which the next event of sh expires has come. It does not wait.
+// time of the next transition of sh has come. It does not wait.
 func (n *Node) wakeTransitions(sh *shardUnit) {
-	if sh.nextExpiry.Load() > n.o.Clock.Now().UnixMicro() {
+	if sh.nextTransition.Load() > n.o.Clock.Now().UnixMicro() {
 		return
 	}
 	select {
@@ -258,47 +288,55 @@ func (n *Node) transitions(ctx context.Context) error {
 	defer n.transitionMu.Unlock()
 	for _, sh := range n.dataShards {
 		if err := n.shardTransitions(ctx, sh); err != nil {
-			return fmt.Errorf("delete the expired events and retire the dead positions of the streams of shard %q: %w", sh.id, err)
+			return fmt.Errorf("run the transitions of the streams of shard %q: %w", sh.id, err)
 		}
 	}
 	return nil
 }
 
-// shardTransitions runs the pass on the shard sh, and then sets the time at
-// which the next event of sh expires.
+// shardTransitions runs the pass on the shard sh, and then sets the time of
+// the next transition of sh.
 func (n *Node) shardTransitions(ctx context.Context, sh *shardUnit) error {
 	v, err := sh.machine.Views().View()
 	if err != nil {
-		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server deletes no expired event")
+		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")
 	}
 	defs, err := n.streamDefs.of(v)
 	if err == nil {
-		err = n.expireAndRetire(ctx, sh, v, defs)
+		err = n.runTransitions(ctx, sh, v, defs)
 	}
 	err = errors.Join(err, v.Close())
 	if err != nil {
 		return err
 	}
 	// The next pass, a request after AdvanceTransitions, and the time of
-	// the next expiry read the state after the entries of the pass.
+	// the next transition read the state after the entries of the pass.
 	if err := waitShardApplied(ctx, sh); err != nil {
 		return err
 	}
-	return n.setNextExpiry(sh, defs)
+	return n.setNextTransition(sh, defs)
 }
 
-// expireAndRetire deletes the expired events and retires the dead positions
-// of each stream of defs on sh, as the state v shows them.
-func (n *Node) expireAndRetire(ctx context.Context, sh *shardUnit, v *statemachine.View, defs []streamDef) error {
+// runTransitions makes the due scheduled events visible, deletes the
+// expired events, and retires the dead positions of each stream of defs on
+// sh, as the state v shows them. The positions below the lowest position of
+// the live events, visible or scheduled, are dead: TRUNCATE STREAM and PURGE
+// TENANT left them.
+func (n *Node) runTransitions(ctx context.Context, sh *shardUnit, v *statemachine.View, defs []streamDef) error {
 	now := sh.adj.LeaderTime().UnixMicro()
 	for _, d := range defs {
 		id := uint64(d.def.ID)
-		visibleAt, pos, found, err := oldestEvent(v, id)
+		st, err := readStreamTimes(v, id)
 		if err != nil {
 			return err
 		}
-		if found && d.def.HasMaxAge && visibleAt <= now-d.def.MaxAgeMicros {
-			if err := n.expire(ctx, sh, v.CatalogVersion(), d.def); err != nil {
+		if st.hasNext && st.next <= now {
+			if err := n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}); err != nil {
+				return err
+			}
+		}
+		if at, ok := st.nextExpiry(d.def); ok && at <= now {
+			if err := n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: d.def.MaxAgeMicros}); err != nil {
 				return err
 			}
 		}
@@ -309,10 +347,11 @@ func (n *Node) expireAndRetire(ctx context.Context, sh *shardUnit, v *statemachi
 		if !ok {
 			continue
 		}
-		if !found {
-			pos = root.End
+		below := root.End
+		if st.hasMinPos {
+			below = st.minPos
 		}
-		if ranges := deadRanges(root, pos, maxRetiredRanges); len(ranges) > 0 {
+		if ranges := deadRanges(root, below, maxRetiredRanges); len(ranges) > 0 {
 			if err := n.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}); err != nil {
 				return err
 			}
@@ -321,13 +360,13 @@ func (n *Node) expireAndRetire(ctx context.Context, sh *shardUnit, v *statemachi
 	return nil
 }
 
-// expire commits StreamExpire requests for the stream s on sh until one
-// finds no expired event.
-func (n *Node) expire(ctx context.Context, sh *shardUnit, catalogVersion logentry.LSN, s *catalog.Stream) error {
+// transition commits requests of the operation op on sh until one changes
+// no event and writes no entry. op is a StreamPromote or a StreamExpire.
+func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion logentry.LSN, op commitrequest.StreamOp) error {
 	for {
 		ans, err := sh.adj.Commit(ctx, commitrequest.Request{
 			Snapshot:  sh.log.CommittedLSN(),
-			StreamOps: []commitrequest.StreamOp{commitrequest.StreamExpire{Stream: logentry.StreamID(s.ID), MaxAgeMicros: s.MaxAgeMicros}},
+			StreamOps: []commitrequest.StreamOp{op},
 			Catalog:   catalogVersion,
 		})
 		if err != nil {
@@ -372,33 +411,34 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 	return nil
 }
 
-// setNextExpiry sets the time at which the next event of the streams of defs
-// on sh expires, from the state after the pass.
-func (n *Node) setNextExpiry(sh *shardUnit, defs []streamDef) error {
+// setNextTransition sets the time of the next transition of the streams of
+// defs on sh, from the state after the pass: the time at which the next
+// scheduled event becomes visible, or the next event expires.
+func (n *Node) setNextTransition(sh *shardUnit, defs []streamDef) error {
 	v, err := sh.machine.Views().View()
 	if err != nil {
-		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server deletes no expired event")
+		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")
 	}
-	next := int64(noExpiry)
+	next := int64(noTransition)
 	for _, d := range defs {
-		if !d.def.HasMaxAge {
-			continue
-		}
-		visibleAt, _, found, err := oldestEvent(v, uint64(d.def.ID))
+		st, err := readStreamTimes(v, uint64(d.def.ID))
 		if err != nil {
 			return errors.Join(err, v.Close())
 		}
-		if found && visibleAt <= math.MaxInt64-d.def.MaxAgeMicros {
-			next = min(next, visibleAt+d.def.MaxAgeMicros)
+		if st.hasNext {
+			next = min(next, st.next)
+		}
+		if at, ok := st.nextExpiry(d.def); ok {
+			next = min(next, at)
 		}
 	}
-	sh.nextExpiry.Store(next)
+	sh.nextTransition.Store(next)
 	return v.Close()
 }
 
 // expiringViews is the state of a Data Shard that its Query Processor
-// reads. A snapshot that it takes after the time at which the next event of
-// the shard expires wakes the pass of the transitions.
+// reads. A snapshot that it takes after the time of the next transition of
+// the shard wakes the pass of the transitions.
 type expiringViews struct {
 	stateViews
 	n  *Node

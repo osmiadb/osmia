@@ -33,9 +33,10 @@ type Read struct {
 	// has no kind.
 	Kind keys.Kind
 	// Object is the ID of the object of the keys: the table of the rows or
-	// of the entries, the object of the descriptor, or the namespace of the
-	// name. It is 0 when the keys of the kind belong to no object, such as
-	// the key of id_counter, and when Lower ends before the ID.
+	// of the entries, the Stream of the events, the object of the
+	// descriptor, or the namespace of the name. It is 0 when the keys of the
+	// kind belong to no object, such as the key of id_counter, and when
+	// Lower ends before the ID.
 	Object uint64
 	// Lower and Upper are the range.
 	Lower, Upper []byte
@@ -126,7 +127,7 @@ func spanRead(step int, name int32, lower, upper []byte) Read {
 func readObject(key []byte) (keys.Kind, uint64) {
 	kind, id, ok := keyspace.GroupID(key)
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.RowIdMap, keys.Descriptor, keys.Name:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.RowIdMap, keys.StreamEvent, keys.Descriptor, keys.Name:
 		if ok {
 			return kind, id
 		}

@@ -25,28 +25,37 @@
 //
 // # Streams over time
 //
-// Each Data Shard leader deletes the events of each Stream with a max_age
-// that have been visible for max_age or longer, with StreamExpire requests
-// to its Adjudicator, each of which deletes at most
-// commitrequest.MaxExpiredEvents events, until a request finds no expired
-// event and writes no entry. So a pass over the shards writes nothing when no
-// event expired.
+// Each Data Shard leader runs the transitions of each Stream over time with
+// requests to its Adjudicator. A StreamPromote makes the scheduled events
+// whose visible_at came visible, and a StreamExpire deletes the visible
+// events of a Stream with a max_age that have been visible for max_age or
+// longer. Each entry of either changes at most
+// commitrequest.MaxPromotedEvents or commitrequest.MaxExpiredEvents events,
+// and the leader sends requests until one changes no event and writes no
+// entry. So a pass over the shards writes nothing when no event became
+// visible or expired. The Adjudicator also makes the due events of a Stream
+// visible before it decides any request that references the Stream, with
+// the same StreamPromote, so the pass only finds the events that no request
+// needed.
 //
 // The same pass retires the positions of the Stream layer that TRUNCATE
 // STREAM and PURGE TENANT left: those delete only the keys of the events,
-// because the positions of one tenant are scattered. Every event becomes
-// visible at its commit, so the oldest event of the tenants of a Stream, the
-// first key of its index of the oldest events, is the event with the lowest
-// position that the keys hold. Every position below it is dead, and the pass
-// deletes the ones that are not deleted yet with a StreamDelete, at most
-// maxRetiredRanges ranges in one entry. Then the deleted positions below the
-// oldest event are one run, and the segments wholly below it retire.
+// because the positions of one tenant are scattered. The first key of the
+// index of the lowest positions of the live events of the tenants of a
+// Stream is the lowest position of a live event, visible or scheduled. A
+// scheduled event can be at a lower position than every visible event,
+// because it becomes visible after the events emitted after it. Every
+// position below the lowest live one is dead, and the pass deletes the ones
+// that are not deleted yet with a StreamDelete, at most maxRetiredRanges
+// ranges in one entry. Then the deleted positions below the lowest live
+// event are one run, and the segments wholly below it retire.
 //
 // The pass runs on a timer every transitionInterval, at once when
 // AdvanceTransitions asks for it, and when a snapshot of a Data Shard is
-// taken after the time at which the next event of the shard expires. The
-// last wakes the pass and does not wait for it: a snapshot can be taken while
-// a run alone holds the Adjudicator, which the pass needs.
+// taken after the time of the next transition of the shard: the time at
+// which its next scheduled event becomes visible or its next event expires.
+// The last wakes the pass and does not wait for it: a snapshot can be taken
+// while a run alone holds the Adjudicator, which the pass needs.
 //
 // The drop of a Stream on Meta reaches each Data Shard through the
 // CatalogSyncer, which adds the deletion of the keys of the events and of
@@ -148,10 +157,11 @@ type shardUnit struct {
 	node     *Node
 	adj      *adjudicator.Adjudicator
 	proc     *queryprocessor.Processor
-	// nextExpiry is the time, in microseconds since the Unix epoch, at
-	// which the next event of a Stream with a max_age on the shard expires,
-	// as the last pass of the transitions saw it, or noExpiry.
-	nextExpiry atomic.Int64
+	// nextTransition is the time, in microseconds since the Unix epoch, at
+	// which the next scheduled event of a Stream on the shard becomes
+	// visible, or its next event expires, as the last pass of the
+	// transitions saw it, or noTransition.
+	nextTransition atomic.Int64
 	// leadEnds holds the end of each stream of the Stream layer when the
 	// node began to lead.
 	leadEnds map[uint64]uint64
@@ -399,7 +409,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 	}
 	for _, sh := range shards {
 		sh.node = n
-		sh.nextExpiry.Store(noExpiry)
+		sh.nextTransition.Store(noTransition)
 	}
 	n.router = newNodeRouter(n)
 	n.syncer = newCatalogSyncer(n, n.meta.catalogVersion())

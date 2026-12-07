@@ -932,8 +932,8 @@ func (p *planner) ddlOp(steps []Step) txOp {
 }
 
 // finalReads returns the requests that read every table of the load after
-// the load: a Query of each table of the data, of markerTable and
-// tenantMarkerTable, of each table of the types, in the order of its key,
+// the load: a Query of each table of the data, of markerTable,
+// tenantMarkerTable, and flipTable, of each table of the types, in the order of its key,
 // and of the tables of the expressions, with the Query of uuidv7() and NOW().
 func (l txLoad) finalReads() []txOp {
 	var ops []txOp

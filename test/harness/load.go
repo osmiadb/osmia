@@ -40,7 +40,8 @@ type plannedOp struct {
 // newLoad returns the load that seed decides. Each value and each event names
 // the worker, the operation, and the mutation, so that no two operations send
 // the same entry. Each entry starts with a TablePut or a StreamAppend, which
-// holds such a value.
+// holds such a value. Some entries end with Columnar mutations
+// (columnarload.go).
 func newLoad(seed Seed) load {
 	shape := seed.Rand(streamShape)
 	workers := 2 + shape.IntN(5)
@@ -50,6 +51,7 @@ func newLoad(seed Seed) load {
 	l := load{workers: make([][]plannedOp, workers)}
 	for w := range workers {
 		rng := seed.Rand(streamWorker + uint64(w))
+		crng := seed.Rand(streamColumnar + uint64(w))
 		ops := make([]plannedOp, opsPerWorker)
 		for i := range ops {
 			n := 1 + rng.IntN(5)
@@ -84,6 +86,7 @@ func newLoad(seed Seed) load {
 					op.mutations[j] = logentry.StreamAppend{Stream: logentry.StreamID(1 + rng.IntN(streams)), Events: events}
 				}
 			}
+			op.mutations = append(op.mutations, columnarMutations(crng, w, i)...)
 			ops[i] = op
 		}
 		l.workers[w] = ops
@@ -119,10 +122,11 @@ func (c *seedClock) Now() time.Time {
 }
 
 // leader stands in for the Client / Leader layer. It gives each entry its
-// leader time and the positions of its stream appends, records the start of
-// the operation, and appends the entry, all under one lock. So the order of
-// the LSNs is the order of the leader times, of the positions, and of the
-// starts in the history.
+// leader time, the positions of its stream appends, and the first sequence
+// numbers of its Columnar appends, records the start of the operation, and
+// appends the entry, all under one lock. So the order of the LSNs is the
+// order of the leader times, of the positions, of the sequence numbers, and
+// of the starts in the history.
 type leader struct {
 	log journal.Log
 	// clock gives the leader times. They do not go back, also when the
@@ -132,14 +136,16 @@ type leader struct {
 
 	mu sync.Mutex
 	// lengths holds the number of events of each stream in the entries
-	// that Append took.
+	// that Append took, and seqs the last sequence number of each table and
+	// tenant of the Columnar Store in those entries.
 	lengths map[logentry.StreamID]uint64
+	seqs    map[colSeqKey]uint64
 }
 
 // newLeader returns the leader of a run with the empty state, on the clock c
 // of the run.
 func newLeader(l journal.Log, c clock.Clock, h *recorder) *leader {
-	return &leader{log: l, clock: adjudicator.NewLeaderClock(c, time.Time{}), history: h, lengths: map[logentry.StreamID]uint64{}}
+	return &leader{log: l, clock: adjudicator.NewLeaderClock(c, time.Time{}), history: h, lengths: map[logentry.StreamID]uint64{}, seqs: map[colSeqKey]uint64{}}
 }
 
 // appendEntry makes the entry of the mutations, records the start of the
@@ -150,9 +156,22 @@ func (ld *leader) appendEntry(ctx context.Context, worker int, mutations []logen
 	ld.mu.Lock()
 	defer ld.mu.Unlock()
 	e := logentry.Entry{LeaderTime: ld.clock.Now(), Mutations: make([]logentry.Mutation, len(mutations))}
-	// lengths holds the lengths of the streams that this entry appends to.
+	// lengths holds the lengths of the streams that this entry appends to,
+	// and seqs the last sequence numbers of its Columnar appends.
 	lengths := map[logentry.StreamID]uint64{}
+	seqs := map[colSeqKey]uint64{}
 	for i, eff := range mutations {
+		if a, ok := eff.(logentry.ColumnarAppend); ok {
+			k := colSeqKey{table: a.TableID, tenant: a.Tenant}
+			n, ok := seqs[k]
+			if !ok {
+				n = ld.seqs[k]
+			}
+			a.FirstSeq = n + 1
+			seqs[k] = n + uint64(len(a.Rows))
+			e.Mutations[i] = a
+			continue
+		}
 		a, ok := eff.(logentry.StreamAppend)
 		if !ok {
 			e.Mutations[i] = eff
@@ -180,6 +199,9 @@ func (ld *leader) appendEntry(ctx context.Context, worker int, mutations []logen
 	}
 	for s, n := range lengths {
 		ld.lengths[s] = n
+	}
+	for k, n := range seqs {
+		ld.seqs[k] = n
 	}
 	return op, lsn, nil, nil
 }

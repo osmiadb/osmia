@@ -207,6 +207,26 @@ names {
   description: "The bound of the bytes that a step of the storage engine writes counts only the raw bytes of its input, with no overhead of an item or of a file"
 }
 names {
+  name: "columnar_flush_drops_a_row"
+  port: PORT_DEFECT
+  description: "A flush of the MemParts of the Columnar Store writes each part without the last row of its MemPart, and still empties the MemPart"
+}
+names {
+  name: "columnar_view_reads_current_parts"
+  port: PORT_DEFECT
+  description: "A view of the state reads the parts and the deletions of the Columnar Store that the KV Store names at the time of the read, in place of those of the view"
+}
+names {
+  name: "columnar_part_name_varies"
+  port: PORT_DEFECT
+  description: "The name of each part that the Columnar Store writes also hashes the number of the parts that the process wrote before it, so the same rows get another name in another run"
+}
+names {
+  name: "columnar_parts_stay_on_disk"
+  port: PORT_DEFECT
+  description: "The Columnar Store does not remove a part when no state names it and no snapshot reads it"
+}
+names {
   name: "route_tenant_to_wrong_shard"
   port: PORT_DEFECT
   description: "A request with a tenant ID routes to a different Data Shard than the ShardMap assigns to that tenant"
@@ -295,5 +315,30 @@ names {
   name: "read_returned_after_failure"
   port: PORT_SCENE
   description: "A read of the storage engine that started before the storage engine broke returns after the break"
+}
+names {
+  name: "columnar_mempart_flushed"
+  port: PORT_SCENE
+  description: "The Columnar Store writes the rows of its MemParts into parts, after an entry whose rows reach the bytes of a flush"
+}
+names {
+  name: "columnar_step_with_older_snapshot"
+  port: PORT_SCENE
+  description: "The Columnar Store commits a merge or a rewrite of parts while a snapshot of a state before the step is open"
+}
+names {
+  name: "columnar_purge_single_tenant_part"
+  port: PORT_SCENE
+  description: "A deletion of the rows of a tenant removes a part of the Columnar Store that holds only rows of that tenant"
+}
+names {
+  name: "columnar_purge_rewrite_mixed_part"
+  port: PORT_SCENE
+  description: "The Columnar Store plans a rewrite of a part that holds rows of a tenant whose rows a deletion removed, and rows of other tenants"
+}
+names {
+  name: "columnar_reverse_limit_stopped"
+  port: PORT_SCENE
+  description: "The reader of a scan of the Columnar Store in the reverse order of the time stops the scan before its end, as `ORDER BY` of the column of `TIME INDEX` with `DESC` and `LIMIT` does"
 }
 retired: "reclaim_hold"

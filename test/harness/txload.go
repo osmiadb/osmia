@@ -243,6 +243,13 @@ type txOp struct {
 	pageChain int
 	// pageWalk, when non-nil, executes a multi-page forward/backward walk.
 	pageWalk *pageWalk
+	// appends are the structured AppendBatch elements of a batch, badRow is
+	// the row of one of them that breaks a rule, and percentileProbe says
+	// that a Query keeps values of percentile over the working memory of a
+	// statement (appendload.go).
+	appends         []AppendBatch
+	badRow          *BadRow
+	percentileProbe bool
 	// emits are the structured EmitMutations of a batch.
 	emits []Emit
 	// minLatestCatalog asks the worker to attach the latest catalog version
@@ -293,6 +300,8 @@ type planner struct {
 	rules *ruleLoad
 	// pageChains assigns unique IDs to multi-request Query pagination walks.
 	pageChains int
+	// ao is the shape of the load of the Append-Only tables.
+	ao *appendLoad
 }
 
 // newTxLoad returns the load that seed decides.
@@ -329,6 +338,7 @@ func newTxLoad(seed Seed) txLoad {
 		seenShards[sid] = true
 		p.tenants = append(p.tenants, cand)
 	}
+	p.ao = newAppendLoad(p.tenants)
 	typeShape := seed.Rand(streamTypeShape)
 	p.types = newTypeLoad(typeShape, p.hot)
 	p.rules = newRuleLoad(seed.Rand(streamRuleShape), p.contended)
@@ -340,6 +350,7 @@ func newTxLoad(seed Seed) txLoad {
 	ddlSteps = append(ddlSteps, p.types.createSteps()...)
 	ddlSteps = append(ddlSteps, exprCreateSteps()...)
 	ddlSteps = append(ddlSteps, ruleCreateSteps()...)
+	ddlSteps = append(ddlSteps, createAppendOnlySteps()...)
 	ddlSteps = append(ddlSteps, createStreamSteps()...)
 
 	var sharedSteps []Step
@@ -349,6 +360,8 @@ func newTxLoad(seed Seed) txLoad {
 	sharedSteps = append(sharedSteps, p.types.insertSteps(typeShape)...)
 	sharedSteps = append(sharedSteps, exprInsertSteps(seed.Rand(streamExprShape))...)
 	sharedSteps = append(sharedSteps, p.ruleSharedSetup()...)
+	appendShape := seed.Rand(streamAppendShape)
+	sharedSteps = append(sharedSteps, p.appendSetup(appendShape, aoTable))
 	sharedSteps, sharedEmits := p.setupEvents("", sharedSteps)
 
 	l.setup = []txOp{
@@ -361,6 +374,7 @@ func newTxLoad(seed Seed) txLoad {
 			tenantSteps = append(tenantSteps, p.hotRows(name, tn))
 		}
 		tenantSteps = append(tenantSteps, p.ruleTenantSetup(tn)...)
+		tenantSteps = append(tenantSteps, p.appendSetup(appendShape, tnaoTable))
 		tenantSteps, tenantEmits := p.setupEvents(tn, tenantSteps)
 		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), emits: tenantEmits, minLatestCatalog: true})
 	}
@@ -372,6 +386,7 @@ func newTxLoad(seed Seed) txLoad {
 		queries := seed.Rand(streamQueries + uint64(w))
 		rules := seed.Rand(streamRules + uint64(w))
 		pages := seed.Rand(streamPages + uint64(w))
+		appends := seed.Rand(streamAppends + uint64(w))
 		events := seed.Rand(streamEvents + uint64(w))
 		tw := txWorker{entry: EntryGRPC}
 		if rng.IntN(2) == 1 {
@@ -409,6 +424,9 @@ func newTxLoad(seed Seed) txLoad {
 			if pages.IntN(pageOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.pageOp(pages))
 			}
+			if appends.IntN(appendOpOneIn) == 0 {
+				tw.ops = append(tw.ops, p.appendOp(appends, appends))
+			}
 			if events.IntN(streamOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.streamOp(events))
 			}
@@ -422,6 +440,13 @@ func newTxLoad(seed Seed) txLoad {
 			}
 		}
 		l.workers = append(l.workers, tw)
+	}
+	if len(l.workers) >= 2 && seed.Rand(streamPercentileProbe).IntN(percentileProbeOneIn) == 0 {
+		// The probe of the working memory of percentile goes in the middle
+		// of the requests of worker 1, so that it overlaps the requests of
+		// the other workers.
+		mid := len(l.workers[1].ops) / 2
+		l.workers[1].ops = slices.Insert(l.workers[1].ops, mid, percentileProbeOp())
 	}
 	p.addStreamOps(seed.Rand(streamStreamShape), &l)
 	if len(l.workers) >= 2 && seed.Rand(streamBitmapMemProbe).IntN(bitmapMemProbeOneIn) == 0 {
@@ -877,7 +902,7 @@ func (l txLoad) finalReads() []txOp {
 	for _, name := range slices.Concat([]string{markerTable, tenantMarkerTable}, l.tables, l.dropped, l.tenantTables) {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
 	}
-	return slices.Concat(ops, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), streamFinalReads(l.tenants))
+	return slices.Concat(ops, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), finalAppendReads(), streamFinalReads(l.tenants))
 }
 
 // serverClient sends the requests of the load to a server through one entry
@@ -971,7 +996,11 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		}
 		return &Response{Results: run.results, Replayed: run.replayed, Emits: run.emits}, nil
 	case MethodExecuteTx:
-		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), Emits: protoEmits(req.Emits)}
+		appends, err := protoAppends(req.Appends)
+		if err != nil {
+			return nil, err
+		}
+		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), Appends: appends, Emits: protoEmits(req.Emits)}
 		for _, s := range req.Steps {
 			params, err := protoValues(s.Params)
 			if err != nil {
@@ -993,6 +1022,9 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 			return nil, err
 		}
 		res := &Response{Replayed: out.GetReplayed(), Emits: emitResults(out.GetEmits())}
+		for _, a := range out.GetAppends() {
+			res.AppendCounts = append(res.AppendCounts, a.GetCount())
+		}
 		if vals := info.ResponseHeader().Values("x-osmia-catalog-version"); len(vals) > 0 {
 			res.CatalogVersion = vals[0]
 		}
@@ -1241,6 +1273,9 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		PageChain:         p.pageChain,
 		PageProbe:         p.pageProbe,
 		BitmapMemProbe:    p.bitmapMemProbe,
+		Appends:           p.appends,
+		BadRow:            p.badRow,
+		PercentileProbe:   p.percentileProbe,
 		Emits:             p.emits,
 	}
 	if p.method != MethodTransaction {
@@ -1434,6 +1469,9 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 	tenantPaged := req.Tenant != "" && hasPagedStep(req.Steps)
 	if p.cut == nil {
 		res, sendErr := c.send(opCtx, req)
+		if end, ok, err := appendProbeEnd(sendErr, false, req); ok || err != nil {
+			return end, err
+		}
 		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
 	}
 	//testcheck:allow the client cuts its connection at a time in the middle of the request, as a client that goes away does
@@ -1442,13 +1480,16 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 	cutErr := make(chan error, 1)
 	stop := context.AfterFunc(at, func() { cutErr <- c.cut() })
 	res, sendErr := c.send(opCtx, req)
-	if stop() {
-		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
+	cut := !stop()
+	if cut {
+		if err := <-cutErr; err != nil {
+			return Event{}, err
+		}
 	}
-	if err := <-cutErr; err != nil {
-		return Event{}, err
+	if end, ok, err := appendProbeEnd(sendErr, cut, req); ok || err != nil {
+		return end, err
 	}
-	return requestEnd(res, sendErr, true, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
+	return requestEnd(res, sendErr, cut, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
 }
 
 // requestEnd returns the end of the operation of a batch or a Query that

@@ -272,30 +272,41 @@ func (sm stateMachines) open(ctx context.Context) (*machine, error) {
 // m. A Machine on the disk closes first, which makes a checkpoint. Then the
 // state and the layers are those of a Machine that opens the layers again at
 // that checkpoint, as a restart does, so that the layers are read back from
-// the disk.
-func (sm stateMachines) finish(ctx context.Context, m *machine) (State, Model, error) {
+// the disk. For a Machine on the disk, finish also returns the files that
+// the close left in the directory of its Columnar Store, and the parts that
+// its state names.
+func (sm stateMachines) finish(ctx context.Context, m *machine) (State, Model, *ColumnarFiles, error) {
+	var files *ColumnarFiles
 	if sm.dir != "" {
 		lsn := m.AppliedLSN()
 		if err := m.Close(); err != nil {
-			return State{}, Model{}, sm.stop(ctx, "close the state machine", err)
+			return State{}, Model{}, nil, sm.stop(ctx, "close the state machine", err)
 		}
-		var err error
+		names, err := listColumnar(sm.disk, sm.dir)
+		if err != nil {
+			return State{}, Model{}, nil, sm.stop(ctx, "list the files of the columnar store", err)
+		}
 		if m, err = openMachine(sm.disk, sm.dir, sm.onBroken); err != nil {
-			return State{}, Model{}, sm.stop(ctx, fmt.Sprintf("open the state machine again at LSN %d", lsn), err)
+			return State{}, Model{}, nil, sm.stop(ctx, fmt.Sprintf("open the state machine again at LSN %d", lsn), err)
 		}
+		parts, tombs, err := readParts(m)
+		if err != nil {
+			return State{}, Model{}, nil, errors.Join(sm.stop(ctx, "read the parts of the columnar store", err), m.Close())
+		}
+		files = &ColumnarFiles{Files: names, Parts: parts, Tombstones: tombs}
 	}
 	state, err := stateOf(m.Machine)
 	if err != nil {
-		return State{}, Model{}, errors.Join(sm.stop(ctx, "read the state of the state machine", err), m.Close())
+		return State{}, Model{}, nil, errors.Join(sm.stop(ctx, "read the state of the state machine", err), m.Close())
 	}
 	layers, err := m.layers()
 	if err != nil {
-		return State{}, Model{}, errors.Join(sm.stop(ctx, "read the layers of the state machine", err), m.Close())
+		return State{}, Model{}, nil, errors.Join(sm.stop(ctx, "read the layers of the state machine", err), m.Close())
 	}
 	if err := m.Close(); err != nil {
-		return State{}, Model{}, sm.stop(ctx, "close the state machine", err)
+		return State{}, Model{}, nil, sm.stop(ctx, "close the state machine", err)
 	}
-	return state, layers, nil
+	return state, layers, files, nil
 }
 
 // errCut is why the outcome of the entry of a life with TornTail is unknown.
@@ -319,7 +330,7 @@ func loadLife(ctx context.Context, spec childSpec, l journal.Log, machines state
 			err = errors.Join(err, fmt.Errorf("close the state machine of the life: %w", cerr))
 		}
 	}()
-	live := &liveMachine{m: lm.Machine, every: spec.Checkpoint, hold: true}
+	live := &liveMachine{m: lm.Machine, every: spec.Checkpoint, hold: true, steps: true}
 	liveRun := journaltest.Start(ctx, l, live)
 	ld := newLeader(l, newSeedClock(spec.Seed), rec)
 	plan := newLoad(spec.Seed)
@@ -349,11 +360,15 @@ func loadLife(ctx context.Context, spec childSpec, l journal.Log, machines state
 		return nil, machines.stop(ctx, "read the views of the state", err)
 	}
 	finished = true
-	state, layers, err := machines.finish(ctx, lm)
+	state, layers, files, err := machines.finish(ctx, lm)
 	if err != nil {
 		return nil, err
 	}
-	out := &lifeRecord{Live: &state, Layers: &layers, Views: views}
+	if files != nil {
+		// The Machine ran the steps after its last entry.
+		files.Quiet = true
+	}
+	out := &lifeRecord{Live: &state, Layers: &layers, Views: views, Columnar: files}
 
 	for i, data := range spec.Foreign {
 		lsn, err := l.Append(ctx, data)
@@ -438,7 +453,7 @@ func fileSizes(dir string) (map[string]int64, error) {
 // last checkpoint, and l passes it the entries after the checkpoint. A
 // refused entry stops the process, because the Run of l then fails.
 func readLife(ctx context.Context, l journal.Log, machines stateMachines) (*lifeRecord, error) {
-	r, state, layers, err := replayLife(ctx, l, stateMachines{h: machines.h})
+	r, state, layers, _, err := replayLife(ctx, l, stateMachines{h: machines.h})
 	if err != nil {
 		return nil, err
 	}
@@ -446,22 +461,24 @@ func readLife(ctx context.Context, l journal.Log, machines stateMachines) (*life
 	if machines.dir == "" {
 		return out, nil
 	}
-	r, state, layers, err = replayLife(ctx, l, machines)
+	r, state, layers, files, err := replayLife(ctx, l, machines)
 	if err != nil {
 		return nil, err
 	}
 	out.Checkpoint = &Replay{Path: PathCheckpoint, From: r.from, State: state}
 	out.CheckpointLayers = &layers
 	out.Opened = r.opened
+	out.Columnar = files
 	return out, nil
 }
 
 // replayLife opens a State Machine of machines, runs l on it up to the last
-// committed entry, and returns what it applied, its state, and its layers.
-func replayLife(ctx context.Context, l journal.Log, machines stateMachines) (_ *restart, _ State, _ Model, err error) {
+// committed entry, and returns what it applied, its state, its layers, and
+// the files of its Columnar Store, as finish returns them.
+func replayLife(ctx context.Context, l journal.Log, machines stateMachines) (_ *restart, _ State, _ Model, _ *ColumnarFiles, err error) {
 	m, err := machines.open(ctx)
 	if err != nil {
-		return nil, State{}, Model{}, err
+		return nil, State{}, Model{}, nil, err
 	}
 	finished := false
 	defer func() {
@@ -476,7 +493,7 @@ func replayLife(ctx context.Context, l journal.Log, machines stateMachines) (_ *
 	if machines.dir != "" {
 		opened, err := readOpened(m.tables, m.streams)
 		if err != nil {
-			return nil, State{}, Model{}, machines.stop(ctx, "read the table / state layer that the start opened", err)
+			return nil, State{}, Model{}, nil, machines.stop(ctx, "read the table / state layer that the start opened", err)
 		}
 		r.opened = &opened
 	}
@@ -485,18 +502,18 @@ func replayLife(ctx context.Context, l journal.Log, machines stateMachines) (_ *
 		run := journaltest.Start(ctx, l, r)
 		werr := run.WaitApplied(ctx, target)
 		if err := stopRun(run); err != nil {
-			return nil, State{}, Model{}, fmt.Errorf("the replay of the data directory stopped: %w", err)
+			return nil, State{}, Model{}, nil, fmt.Errorf("the replay of the data directory stopped: %w", err)
 		}
 		if werr != nil {
-			return nil, State{}, Model{}, fmt.Errorf("read the committed entries up to LSN %d: %w", target, werr)
+			return nil, State{}, Model{}, nil, fmt.Errorf("read the committed entries up to LSN %d: %w", target, werr)
 		}
 	}
 	finished = true
-	state, layers, err := machines.finish(ctx, m)
+	state, layers, files, err := machines.finish(ctx, m)
 	if err != nil {
-		return nil, State{}, Model{}, err
+		return nil, State{}, Model{}, nil, err
 	}
-	return r, state, layers, nil
+	return r, state, layers, files, nil
 }
 
 // restart is the State Machine of a life that reads back the committed

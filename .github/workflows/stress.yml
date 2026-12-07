@@ -70,7 +70,7 @@ jobs:
             kind: test-release
     env:
       # One part runs the tests of the harness whose names match the pattern,
-      # and the other skips them, as the race jobs of ci.yml do.
+      # and the other skips them, so each test runs in one of the two.
       HARNESS_A: ^Test([A-R]|St|T)
       # The one conformance test that connects before the line of
       # server_started.

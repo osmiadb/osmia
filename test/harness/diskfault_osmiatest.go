@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
@@ -35,6 +36,7 @@ func faultDisk(disk vfs.FS, faults []DiskFault, injected func(), after func(what
 		return nil, err
 	}
 	kv.SetBreakHook(in.broke)
+	columnar.SetWriterHook(watchWriter)
 	return vfs.NewFault(disk, in.inject), nil
 }
 
@@ -48,9 +50,9 @@ func newInjector(faults []DiskFault, injected func(), after func(what string)) (
 			return nil, fmt.Errorf("a fault of the disk has the class %q; the classes are %s, %s, and %s", f.Op, DiskWrite, DiskSync, DiskRead)
 		}
 		switch f.Step {
-		case "", StepFlush, StepMerge:
+		case "", StepFlush, StepMerge, StepColumnarFlush:
 		default:
-			return nil, fmt.Errorf("a fault of the disk waits for the step %q; the steps are %s and %s", f.Step, StepFlush, StepMerge)
+			return nil, fmt.Errorf("a fault of the disk waits for the step %q; the steps are %s, %s, and %s", f.Step, StepFlush, StepMerge, StepColumnarFlush)
 		}
 		in.classes = append(in.classes, c)
 	}
@@ -133,7 +135,12 @@ func (in *injector) inject(class vfs.Class, path string) error {
 		if class != in.classes[i] || !strings.Contains(filepath.Base(path), f.File) {
 			continue
 		}
-		if f.Step != "" && (!isEngine || !stepIs(f.Step, stepNow())) {
+		switch {
+		case f.Step == StepColumnarFlush:
+			if writerKind(path) != "flush" {
+				continue
+			}
+		case f.Step != "" && (!isEngine || !stepIs(f.Step, stepNow())):
 			continue
 		}
 		if f.Served && !served.Load() {
@@ -215,6 +222,24 @@ func watchSteps(hold <-chan struct{}) {
 		}
 		runningStep.Store(&kind)
 	})
+}
+
+// writers holds the kind of the step of each file of a part that the
+// Columnar Store of this process started to write, by its path, as
+// columnar.StepKindNames names it.
+var writers sync.Map
+
+// watchWriter keeps the kind of the step of the file of a part at path. It
+// is the hook of the writers of the Columnar Store of the process.
+func watchWriter(path, kind string) { writers.Store(path, kind) }
+
+// writerKind returns the kind of the step that writes the file of a part at
+// path, or "" for another file.
+func writerKind(path string) string {
+	if k, ok := writers.Load(path); ok {
+		return k.(string)
+	}
+	return ""
 }
 
 // stepNow returns the kind of the step of the storage engine that runs now,

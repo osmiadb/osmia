@@ -31,12 +31,14 @@ type partWriter struct {
 	info    PartInfo
 }
 
-// newPartWriter makes a new file for a part with the header h.
-func (s *Store) newPartWriter(h header) (*partWriter, error) {
+// newPartWriter makes a new file for a part with the header h, for a step
+// of the kind kind.
+func (s *Store) newPartWriter(h header, kind int) (*partWriter, error) {
 	tmp, err := s.newTemp()
 	if err != nil {
 		return nil, err
 	}
+	writerStarts(tmp, StepKindNames[kind])
 	f, err := s.fs.Create(tmp)
 	if err != nil {
 		return nil, s.fail(diskerr.WriteFailed(fmt.Errorf("make a part in %s: %w", s.dir, err)))
@@ -118,6 +120,7 @@ func (w *partWriter) finish(sync bool) (PartInfo, error) {
 		w.abort()
 		return PartInfo{}, err
 	}
+	w.sum.Write(nameNonce())
 	copy(w.info.Hash[:], w.sum.Sum(nil))
 	w.info.Size = int64(w.off)
 	if sync {

@@ -853,6 +853,15 @@ func (sc *serverScenario) recoverShardCrash(ctx context.Context, disk vfs.FS, sl
 	if merr != nil {
 		return stopped("shard %q state machine did not open after the crash: %v", sid, merr)
 	}
+	// The State Machine applies only committed entries, so a state past the
+	// end of the WAL holds entries that the WAL lost, and a start of the
+	// server refuses it with data_corrupted, as the harness does here.
+	if state := m.StateLSN(); state > committed {
+		if cerr := m.Close(); cerr != nil {
+			return stopped("shard %q state machine did not close after the crash: %v", sid, cerr)
+		}
+		return stopped("shard %q holds the entries up to LSN %d after the crash, past the end of its WAL at LSN %d, and the start stops with data_corrupted", sid, state, committed)
+	}
 	opened, oerr := readOpened(m.tables, m.streams)
 	if oerr != nil {
 		return stopped("shard %q table / state layer could not be read after the crash: %v", sid, errors.Join(oerr, m.Close()))

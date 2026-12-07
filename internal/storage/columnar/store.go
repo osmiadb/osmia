@@ -402,6 +402,7 @@ func (s *Store) unlinkLocked() error {
 			// The file is live again: a part of the same rows took its name.
 			delete(s.pending, name)
 		case s.reserved[name] > 0 || p.batch > s.durable || (minPin != 0 && minPin < p.version):
+		case defectOn(defectPartsStayOnDisk):
 		default:
 			if err := s.fs.Remove(filepath.Join(s.dir, name)); err != nil {
 				return s.failLocked(diskerr.WriteFailed(fmt.Errorf("remove the part %s: %w", name, err)))

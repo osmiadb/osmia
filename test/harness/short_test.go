@@ -2,6 +2,7 @@ package harness_test
 
 import (
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,8 @@ import (
 var seedFlag = flag.String("seed", "", `the seed: empty uses each test's default (the fixed seeds for the short run, the first fixed seed for runs with a defect switch, and a new seed for the completion run), "new" draws one new seed, and a decimal integer runs that seed`)
 
 const seedNew = "new"
+
+var shortPartFlag = flag.String("short-part", "", `a part of the fixed seeds of the short run, as k/n: the short run takes the fixed seeds whose index in their list, modulo n, is k, and leaves out the checks of the scenes, which need every fixed seed; empty takes every seed`)
 
 // keepEnv names the environment variable that holds the directory for the
 // runs that find a violation. Without it, the runs go to the directory
@@ -48,6 +51,22 @@ func resolveShortRunSeeds(flagVal string, newSeed func() harness.Seed) (seeds []
 	}
 }
 
+// shortRunPart returns the seeds of seeds whose index modulo n is k, for
+// the part "k/n" of the flag -short-part.
+func shortRunPart(seeds []harness.Seed, part string) ([]harness.Seed, error) {
+	var k, n int
+	if _, err := fmt.Sscanf(part, "%d/%d", &k, &n); err != nil || n < 1 || k < 0 || k >= n || fmt.Sprintf("%d/%d", k, n) != part {
+		return nil, fmt.Errorf("the part %q of the short run is not k/n with 0 <= k < n", part)
+	}
+	var out []harness.Seed
+	for i, s := range seeds {
+		if i%n == k {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
 // resolveDefectSeed returns the seed of a run with a defect switch for
 // flagVal: the first fixed seed by default, a fresh seed for "new", or the
 // parsed decimal seed.
@@ -81,6 +100,15 @@ func shortRunSeeds(t *testing.T) []harness.Seed {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if *shortPartFlag != "" {
+		if *seedFlag != "" {
+			t.Fatal("-short-part takes a part of the fixed seeds, and -seed gives other seeds")
+		}
+		if seeds, err = shortRunPart(seeds, *shortPartFlag); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("the part %s of the fixed seeds: %v", *shortPartFlag, seeds)
+	}
 	if drawn {
 		t.Logf("the new seed is %s; run it again with: go test ./test/harness -run '^TestShortRun$' -seed=%s", seeds[0], seeds[0])
 	}
@@ -97,7 +125,10 @@ func shortRunSeeds(t *testing.T) []harness.Seed {
 // happens in the runs on a server: an EMIT that max_size rejects, one that
 // max_size_per_tenant rejects, the delete of the oldest events to make room
 // for an event, the delete of the events older than max_age, and a new
-// segment of the Stream layer.
+// segment of the Stream layer. The runs of the fixed seeds also reach each
+// scene of the Append-Only tables and of the Columnar Store. With
+// -short-part, the run takes a part of the fixed seeds, and leaves out these
+// checks of the scenes, which need every fixed seed.
 func TestShortRun(t *testing.T) {
 	seeds := shortRunSeeds(t)
 	total := harness.Scenes{}
@@ -123,10 +154,11 @@ func TestShortRun(t *testing.T) {
 			}
 			t.Logf("%d events, %d commits, state at %s, scenes %v", len(res.History), len(res.Commits), res.Live, res.Scenes)
 			servers.Add(res.Scenes)
+			total.Add(res.Scenes)
 			reportViolations(t, res)
 		})
 	}
-	if testport.Enabled && *seedFlag == "" {
+	if testport.Enabled && *seedFlag == "" && *shortPartFlag == "" {
 		if missing := servers.Missing(harness.StreamSceneNames); len(missing) > 0 {
 			t.Errorf("the scenes %v of the Streams did not happen in the runs of the fixed seeds on a server", missing)
 		}
@@ -147,6 +179,12 @@ func TestShortRun(t *testing.T) {
 	t.Logf("scenes of the faults of the short run, with the size %+v: %v", size, faults)
 	t.Logf("faults that the short run injected: %v", injected)
 	checkFaults(t, size, len(seeds), injected, faults)
+	if testport.Enabled && *seedFlag == "" && *shortPartFlag == "" {
+		faults.Add(total)
+		if missing := faults.Missing(harness.AppendSceneNames); len(missing) > 0 {
+			t.Errorf("the scenes %v of the Append-Only tables did not happen in the runs of the fixed seeds", missing)
+		}
+	}
 }
 
 // reportViolations fails the test on each violation that the run res found.

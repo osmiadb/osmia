@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
@@ -60,6 +61,11 @@ type TableState struct {
 	// Streams holds the events of each stream of the Stream layer that a
 	// start opened, that are not deleted, or nil for a view.
 	Streams map[logentry.StreamID][]StreamEvent `json:"streams,omitempty"`
+	// Columnar holds the rows of each table of the Columnar Store that a
+	// view read: none for a start. ColumnarError says why a view did not
+	// read them.
+	Columnar      map[uint64][]columnar.Row `json:"columnar,omitempty"`
+	ColumnarError string                    `json:"columnar_error,omitempty"`
 }
 
 // readOpened returns the LSN of the applied record of tables, its keys and
@@ -121,11 +127,14 @@ func CheckOpened(commits []Commit, opened TableState) []Violation {
 
 // CheckViews checks SE-2 on views, the reads of views that a life held while
 // the State Machine applied later entries: each read the writes of the
-// committed entries up to its LSN, and none of a later entry.
+// committed entries up to its LSN, and none of a later entry. It checks CL-2
+// on the rows of the Columnar Store that each view read, while the State
+// Machine flushed its MemParts, and merged and rewrote its parts.
 func CheckViews(commits []Commit, views []TableState) []Violation {
 	var vs []Violation
 	for _, v := range views {
 		vs = append(vs, checkTables("SE-2", fmt.Sprintf("the view at LSN %d", v.LSN), commits, v)...)
+		vs = append(vs, checkViewRows(commits, v)...)
 	}
 	return vs
 }
@@ -190,15 +199,17 @@ func engineFailure(err error) (_ Violation, ok bool) {
 // jsonTableState is a TableState as JSON holds it: its tables in
 // hexadecimal, as in a Model.
 type jsonTableState struct {
-	LSN     logentry.LSN                        `json:"lsn"`
-	Tables  map[string]string                   `json:"tables"`
-	Streams map[logentry.StreamID][]StreamEvent `json:"streams,omitempty"`
+	LSN           logentry.LSN                        `json:"lsn"`
+	Tables        map[string]string                   `json:"tables"`
+	Streams       map[logentry.StreamID][]StreamEvent `json:"streams,omitempty"`
+	Columnar      map[uint64][]columnar.Row           `json:"columnar,omitempty"`
+	ColumnarError string                              `json:"columnar_error,omitempty"`
 }
 
 // MarshalJSON writes s with the keys and the values of its tables in
 // hexadecimal.
 func (s TableState) MarshalJSON() ([]byte, error) {
-	return json.Marshal(jsonTableState{LSN: s.LSN, Tables: hexTables(s.Tables), Streams: s.Streams})
+	return json.Marshal(jsonTableState{LSN: s.LSN, Tables: hexTables(s.Tables), Streams: s.Streams, Columnar: s.Columnar, ColumnarError: s.ColumnarError})
 }
 
 // UnmarshalJSON reads a TableState that MarshalJSON wrote.
@@ -211,6 +222,6 @@ func (s *TableState) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
-	s.LSN, s.Tables, s.Streams = j.LSN, tables, j.Streams
+	s.LSN, s.Tables, s.Streams, s.Columnar, s.ColumnarError = j.LSN, tables, j.Streams, j.Columnar, j.ColumnarError
 	return nil
 }

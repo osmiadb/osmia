@@ -91,6 +91,10 @@ type Event struct {
 	Code       string `json:"code,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 	ErrorLimit string `json:"error_limit,omitempty"`
+	// AppendIndex and RowIndex are the metadata "appendIndex" and
+	// "rowIndex" of the error that ended a batch with appends, or "".
+	AppendIndex string `json:"append_index,omitempty"`
+	RowIndex    string `json:"row_index,omitempty"`
 	// Error is the error that ended the operation, or why its outcome is
 	// unknown.
 	Error string `json:"error,omitempty"`
@@ -104,11 +108,15 @@ type EntryRecord struct {
 }
 
 // EffectRecord is one mutation of an entry. Exactly one of its members is set.
+// The Columnar mutations keep the fields of their types.
 type EffectRecord struct {
-	Put         *PutRecord         `json:"put,omitempty"`
-	Delete      *DeleteRecord      `json:"delete,omitempty"`
-	DeleteRange *DeleteRangeRecord `json:"delete_range,omitempty"`
-	Append      *AppendRecord      `json:"append,omitempty"`
+	Put            *PutRecord                    `json:"put,omitempty"`
+	Delete         *DeleteRecord                 `json:"delete,omitempty"`
+	DeleteRange    *DeleteRangeRecord            `json:"delete_range,omitempty"`
+	Append         *AppendRecord                 `json:"append,omitempty"`
+	ColumnarAppend *logentry.ColumnarAppend      `json:"columnar_append,omitempty"`
+	ColumnarDelete *logentry.ColumnarDelete      `json:"columnar_delete,omitempty"`
+	ColumnarExpiry *logentry.ExpireColumnarParts `json:"columnar_expiry,omitempty"`
 }
 
 // PutRecord is a logentry.TablePut.
@@ -153,6 +161,12 @@ func recordOf(e logentry.Entry) (*EntryRecord, error) {
 				a.Events[j] = string(ev)
 			}
 			r.Effects[i].Append = a
+		case logentry.ColumnarAppend:
+			r.Effects[i].ColumnarAppend = &eff
+		case logentry.ColumnarDelete:
+			r.Effects[i].ColumnarDelete = &eff
+		case logentry.ExpireColumnarParts:
+			r.Effects[i].ColumnarExpiry = &eff
 		default:
 			return nil, fmt.Errorf("mutation %d of %d has the type %T, which the history cannot record", i, len(e.Mutations), eff)
 		}
@@ -186,8 +200,20 @@ func (r *EntryRecord) entry() (logentry.Entry, error) {
 			}
 			e.Mutations[i] = a
 		}
+		if eff.ColumnarAppend != nil {
+			set++
+			e.Mutations[i] = *eff.ColumnarAppend
+		}
+		if eff.ColumnarDelete != nil {
+			set++
+			e.Mutations[i] = *eff.ColumnarDelete
+		}
+		if eff.ColumnarExpiry != nil {
+			set++
+			e.Mutations[i] = *eff.ColumnarExpiry
+		}
 		if set != 1 {
-			return logentry.Entry{}, fmt.Errorf("mutation %d of %d has %d of the members put, delete, delete_range, and append, and a mutation has exactly 1", i, len(r.Effects), set)
+			return logentry.Entry{}, fmt.Errorf("mutation %d of %d has %d of the members put, delete, delete_range, append, columnar_append, columnar_delete, and columnar_expiry, and a mutation has exactly 1", i, len(r.Effects), set)
 		}
 	}
 	return e, nil
@@ -211,6 +237,8 @@ type Op struct {
 	// Reason are the code and the reason of the error that ended a request.
 	Response                 *Response
 	Code, Reason, ErrorLimit string
+	// AppendIndex and RowIndex are those of the end.
+	AppendIndex, RowIndex string
 	// Finish and Cut are the Finish and the Cut of the end.
 	Finish string
 	Cut    bool
@@ -292,6 +320,7 @@ func Ops(h []Event) ([]Op, error) {
 			op := &ops[ev.Op]
 			op.Outcome, op.LSN, op.Error = o, ev.LSN, ev.Error
 			op.Response, op.Code, op.Reason, op.ErrorLimit, op.Ended = ev.Response, ev.Code, ev.Reason, ev.ErrorLimit, i
+			op.AppendIndex, op.RowIndex = ev.AppendIndex, ev.RowIndex
 			op.Finish, op.Cut = ev.Finish, ev.Cut
 		default:
 			return nil, fmt.Errorf("event %d has the type %q; the types are invoke, step, ok, fail, and unknown", i, ev.Type)

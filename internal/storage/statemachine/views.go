@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // ErrClosed is in the chain of the error of Views after the Machine closed.
@@ -374,7 +375,11 @@ func (v *Views) view() (*View, error) {
 		var r record
 		if r, err = decodeRecord(data); err == nil {
 			var cols *columnar.Snapshot
-			if cols, err = v.cols.Snapshot(tables, uint64(r.lsn)); err == nil {
+			var parts columnar.KVReader = tables
+			if testport.Enabled && testport.Defect(defectViewReadsCurrentParts) {
+				parts = v.tables
+			}
+			if cols, err = v.cols.Snapshot(parts, uint64(r.lsn)); err == nil {
 				v.pins[v.published]++
 				return &View{tables: tables, streams: v.streams, views: v, record: r, cols: cols, pin: v.published}, nil
 			}

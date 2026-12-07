@@ -49,6 +49,13 @@
 //     unique and the sequence numbers grow in the commit order (EV-1), a
 //     Stream holds no more bytes than its limits (EV-9), and the events and
 //     the reads of the Streams keep the rules of the tenants (TN-1, TN-2).
+//     It follows the rows of the Append-Only tables through the committed
+//     entries, and reads them with date_trunc, date_part, time_bucket, and
+//     percentile, as it reads the rows of the other tables: the entry of a
+//     batch appends the rows of its INSERT statements and of its AppendBatch
+//     elements with its other writes (TX-2, CL-1), an expiry of a TTL deletes
+//     only the rows whose TTL passed (CL-1), and a batch with an AppendBatch
+//     row that breaks a rule fails with the error of that row (TX-4).
 //   - CheckSerial and CheckSerialState check TX-3 on a serial run: the
 //     batches of a run on a server, sent again one at a time, in the commit
 //     order, to a new server, with the values of NOW() and uuidv7(), and the
@@ -60,7 +67,8 @@
 //     a dropped table, or of a range that a committed entry deleted.
 //   - CheckModel checks TX-2 at the unit of an entry, without a State
 //     Machine: it compares the two layers with a model of the committed
-//     entries. A run on a server checks the layers of each shard.
+//     entries. It checks CL-1 on the rows of the Columnar Store. A run on a
+//     server checks the layers of each shard.
 //   - CheckReplay checks that a replay of the committed entries builds the
 //     state of the run, from the empty state and from a checkpoint.
 //   - CheckLeaderTime checks TX-7 on the committed entries.
@@ -71,10 +79,19 @@
 //     page_token marker or opaque token value appears in either.
 //   - CheckOpened checks SE-1 on the Table / State layer that a start opens
 //     after a crash, and CheckViews checks SE-2 on the views that a life
-//     held while it applied later entries.
+//     held while it applied later entries, and CL-2 on the rows of the
+//     Columnar Store that they read while the State Machine flushed its
+//     MemParts and merged and rewrote its parts.
+//   - CheckParts checks CL-3: the same entries, with the same checkpoints
+//     and steps, applied to a new State Machine, give parts of the same
+//     names. CheckSameParts checks it on the entries of each shard of a run
+//     on a server.
+//   - CheckColumnarFiles checks CL-4 on the files that a State Machine leaves
+//     when it closes: each is a part that its state names, and no deletion
+//     waits for a rewrite after every step ran (columnar.go).
 //   - A run of a fault on a server checks SE-6 after a changed bit of a data
-//     file of the storage engine, and SE-10 after a failed write to a file
-//     of the engine.
+//     file of the storage engine or of a part of the Columnar Store, and
+//     SE-10 after a failed write to a file of the engine.
 //
 // A run that finds a violation keeps its seed, its history, and its data
 // directory.
@@ -202,6 +219,24 @@ const streamEvents uint64 = 1 << 40
 // waits for the max_age of a Stream.
 const streamStreamShape uint64 = 1 << 41
 
+// streamColumnar is the stream of the Columnar mutations of worker 0 of a run
+// at the boundary between the Journal and the State Machine: worker w reads
+// streamColumnar + w, so that these mutations leave the other streams of the
+// worker as they are.
+const streamColumnar uint64 = 1 << 42
+
+// streamAppends is the stream of the requests of worker 0 of a run on a
+// server on the Append-Only tables: worker w reads streamAppends + w, so
+// that these requests leave the other streams of the worker as they are.
+// streamPercentileProbe decides whether a run on a server sends a Query that
+// keeps values of percentile over the working memory of a statement.
+// streamAppendShape is the stream of the rows that the setup appends.
+const (
+	streamAppends         uint64 = 1 << 43
+	streamPercentileProbe uint64 = 1 << 44
+	streamAppendShape     uint64 = 1 << 45
+)
+
 // Rand returns the stream of random numbers with the number stream.
 func (s Seed) Rand(stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(uint64(s), stream))
@@ -273,11 +308,14 @@ func stateOf(m *statemachine.Machine) (State, error) {
 }
 
 // machine is a Machine with its two layers, so that the harness can read
-// the layers without the Machine.
+// the layers without the Machine, and the directory dir of disk that holds
+// it.
 type machine struct {
 	*statemachine.Machine
 	tables  kv.Store
 	streams *stream.Store
+	disk    vfs.FS
+	dir     string
 }
 
 // newMachine returns a Machine on new empty layers in memory. The checkers
@@ -298,7 +336,7 @@ func openMachine(disk vfs.FS, dir string, onBroken func(err error)) (*machine, e
 		return nil, err
 	}
 	tables, streams := m.Layers()
-	return &machine{Machine: m, tables: tables, streams: streams}, nil
+	return &machine{Machine: m, tables: tables, streams: streams, disk: disk, dir: dir}, nil
 }
 
 // layers returns the content of the layers of m.

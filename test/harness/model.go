@@ -262,7 +262,9 @@ func scanOrder(a, b columnar.Row) int {
 // commits are the committed entries in LSN order. state is the state of the
 // State Machine of the run, and layers is the content of its two layers.
 // The layers must hold exactly what ModelOf builds from the commits up to the
-// LSN of state.
+// LSN of state. A row of the Columnar Store that the layers lack or have
+// more breaks CL-1: no committed row is lost but by a deletion or an
+// expiry, and the rows of an entry are there with its table changes.
 //
 // CheckHistory and CheckReplay build their states through the same State
 // Machine as the run, so they do not see a defect that every State Machine
@@ -299,7 +301,9 @@ func CheckModel(commits []Commit, state State, layers Model) []Violation {
 			add("the table / state layer has a value of %d bytes at key %q, which is not the value of %d bytes that the committed entries up to LSN %d put there", len(g), k, len(w), state.LSN)
 		}
 	}
-	vs = append(vs, checkColumnar(want, layers, state.LSN)...)
+	if layers.Columnar != nil {
+		vs = append(vs, compareColumnar(CheckNameHistory, "CL-1", "the columnar store", want.Columnar, layers.Columnar, state.LSN)...)
+	}
 	ids := slices.Sorted(maps.Keys(want.Streams))
 	for id := range layers.Streams {
 		if _, ok := want.Streams[id]; !ok {
@@ -323,38 +327,6 @@ func CheckModel(commits []Commit, state State, layers Model) []Violation {
 				continue
 			}
 			break
-		}
-	}
-	return vs
-}
-
-// checkColumnar returns a violation of TX-2 for each table of the Columnar
-// Store whose rows in layers are not the rows of want, the model of the
-// committed entries up to lsn. A Model of the layers that has no Columnar
-// holds no rows of the Columnar Store, and checkColumnar skips it.
-func checkColumnar(want, layers Model, lsn logentry.LSN) []Violation {
-	if layers.Columnar == nil {
-		return nil
-	}
-	var vs []Violation
-	ids := slices.Sorted(maps.Keys(want.Columnar))
-	for id := range layers.Columnar {
-		if _, ok := want.Columnar[id]; !ok {
-			ids = append(ids, id)
-		}
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		w, g := want.Columnar[id], layers.Columnar[id]
-		if len(g) != len(w) {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-2", Message: fmt.Sprintf("table %d of the columnar store has %d rows, and the committed entries up to LSN %d leave %d", id, len(g), lsn, len(w))})
-			continue
-		}
-		for i := range w {
-			if g[i].Tenant != w[i].Tenant || g[i].Time != w[i].Time || g[i].Seq != w[i].Seq || g[i].LSN != w[i].LSN || !bytes.Equal(g[i].Value, w[i].Value) {
-				vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-2", Message: fmt.Sprintf("row %d of table %d of the columnar store is not the row that the committed entries up to LSN %d put there", i, id, lsn)})
-				break
-			}
 		}
 	}
 	return vs

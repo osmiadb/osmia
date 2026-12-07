@@ -158,10 +158,13 @@ type DiskFault struct {
 }
 
 // The kinds of the steps of the storage engine that a DiskFault can wait
-// for.
+// for, and StepColumnarFlush, a flush of the MemParts of the Columnar Store,
+// whose fault counts only the operations on the files of the parts of the
+// flush.
 const (
-	StepFlush = "flush"
-	StepMerge = "merge"
+	StepFlush         = "flush"
+	StepMerge         = "merge"
+	StepColumnarFlush = "columnar_flush"
 )
 
 // ProcessConfig is the configuration of a run in child processes.
@@ -243,6 +246,10 @@ type lifeRecord struct {
 	// Views are the reads of the views of the state that a life with Load
 	// held while it applied later entries.
 	Views []TableState `json:"views,omitempty"`
+	// Columnar is what the State Machine of a life with StateOnDisk left of
+	// its Columnar Store when it closed: of the life with Load, or of the
+	// start at the checkpoint of a life without Load.
+	Columnar *ColumnarFiles `json:"columnar,omitempty"`
 	// Scenes are the scenes of the storage engine that the test-only build
 	// counted in the process of the life.
 	Scenes Scenes `json:"scenes,omitempty"`
@@ -367,6 +374,9 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 		live       *State
 		liveLayers *Model
 		liveLife   int
+		// liveFiles is what the State Machine of the life with Load left of
+		// its Columnar Store.
+		liveFiles *ColumnarFiles
 		// read is the record of the last life that read back the entries
 		// and ended.
 		read     *lifeRecord
@@ -453,7 +463,7 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 			read, readLife = rec, i
 			continue
 		}
-		live, liveLayers, liveLife = rec.Live, rec.Layers, i
+		live, liveLayers, liveLife, liveFiles = rec.Live, rec.Layers, i, rec.Columnar
 		views, viewsLife = rec.Views, i
 		if rec.Cut != nil {
 			if err := os.Truncate(filepath.Join(dataDir, rec.Cut.Name), rec.Cut.Size); err != nil {
@@ -506,6 +516,13 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 			res.Violations = append(res.Violations, lifeViolations(o.life, CheckOpened(res.Commits, o.tables))...)
 		}
 		res.Violations = append(res.Violations, lifeViolations(viewsLife, CheckViews(res.Commits, views))...)
+		if live != nil && liveFiles != nil {
+			res.Violations = append(res.Violations, lifeViolations(liveLife, CheckParts(res.Commits, live.LSN, cfg.Lives[liveLife].Checkpoint, liveFiles.Parts))...)
+			res.Violations = append(res.Violations, lifeViolations(liveLife, CheckColumnarFiles("the state machine of the life", *liveFiles))...)
+		}
+		if read.Columnar != nil {
+			res.Violations = append(res.Violations, lifeViolations(readLife, CheckColumnarFiles("the state machine of the start at the checkpoint", *read.Columnar))...)
+		}
 	} else if live != nil {
 		res.Live, res.Layers = *live, *liveLayers
 	}
@@ -538,6 +555,8 @@ func stopScenes(life Life) []string {
 				add(SceneStopOnFlushFailure)
 			case StepMerge:
 				add(SceneStopOnMergeFailure)
+			case StepColumnarFlush:
+				add(SceneStopOnMemPartFlushFailure)
 			}
 		}
 	case events.DataCorrupted("").Event():

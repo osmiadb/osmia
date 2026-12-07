@@ -479,7 +479,9 @@ func (m *Machine) write(e logentry.Entry, r record, apps []*columnar.Append) err
 		}
 	}
 	txn := m.cols.Load().Begin(uint64(r.lsn), e.LeaderTime, false)
-	applyColumnar(txn, e, apps)
+	if !dropTables {
+		applyColumnar(txn, e, apps)
+	}
 	// The entry at LSN 1 flushes what it appends, so that no applied record
 	// names the columnar flushed LSN 0 after an entry, which a record of an
 	// older build gives.

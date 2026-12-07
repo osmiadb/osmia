@@ -35,8 +35,12 @@ import (
 // of a TTL keep the counters.
 
 // maxSeqCounters is the most counters of the sequence numbers that the cache
-// of one Adjudicator holds.
-const maxSeqCounters = 1 << 16
+// of one Adjudicator holds, and smallSeqCounters is the limit with the small
+// thresholds of the test-only build.
+const (
+	maxSeqCounters   = 1 << 16
+	smallSeqCounters = 1
+)
 
 // columnarSeqPrefix is the Protobuf tag of ColumnarSeqCounter.highest_seq,
 // which the value of a counter has before the unsigned varint of the number.

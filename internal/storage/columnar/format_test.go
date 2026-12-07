@@ -11,7 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // payloadCases holds canonical payloads of each kind with a codec of its

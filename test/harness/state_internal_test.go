@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
 // scriptState runs scriptRequests on a server, and returns the content of
@@ -592,5 +593,143 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		}
 		m2.Tables[string(ghostMap)] = "pk"
 		stateReports(t, CheckState(m2), "row_id_map key", "of the table 999, which has no descriptor")
+	})
+}
+
+func TestCheckStateColumnarAndStreamFalsification(t *testing.T) {
+	ts := TimestampValue(1_700_000_000, 0)
+	aoSteps := createAppendOnlySteps()
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			aoSteps[0], // ao
+			aoSteps[1], // tnao
+			{SQL: "CREATE STREAM " + keepStream + " (" + loadStreams[3].settings + ")"},
+		}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "INSERT INTO " + aoTable + " (at, k, x, w, note) VALUES (?, ?, ?, ?, ?)", Params: []Value{ts, Int64Value(1), Float64Value(1.5), StringValue("w1"), NullValue()}},
+			{SQL: "EMIT INTO " + keepStream + " TYPE ? PAYLOAD ?", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
+			{SQL: "INSERT INTO " + markerTable + " (id) VALUES (?)", Params: []Value{Int64Value(1)}},
+		}},
+		{method: MethodExecuteTx, tenant: "a", steps: []Step{
+			{SQL: "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, ?, ?, ?)", Params: []Value{ts, Int64Value(2), Float64Value(2.5), StringValue("w2"), NullValue()}},
+			markerStepIn("a", 2),
+		}},
+	}
+	_, _, base := runScript(t, reqs, []Outcome{OK, OK, OK})
+	if vs := CheckState(base); len(vs) > 0 {
+		t.Fatalf("CheckState on clean 3-store state reported %v, want none", vs)
+	}
+	aoTbl := tableOf(t, base, aoTable)
+	tnaoTbl := tableOf(t, base, tnaoTable)
+	markerTbl := tableOf(t, base, markerTable)
+	keepTarget, err := catalog.DecodeNameTarget([]byte(base.Tables[string(catalog.NameKey(catalog.PublicID, keepStream))]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepID := logentry.StreamID(keepTarget.ID)
+
+	clone := func() Model {
+		col := make(map[uint64][]columnar.Row, len(base.Columnar))
+		for k, v := range base.Columnar {
+			col[k] = slices.Clone(v)
+		}
+		st := make(map[logentry.StreamID][]StreamEvent, len(base.Streams))
+		for k, v := range base.Streams {
+			st[k] = slices.Clone(v)
+		}
+		return Model{Tables: maps.Clone(base.Tables), Columnar: col, Streams: st}
+	}
+
+	aoSeqKey, err := keyspace.ColumnarSeqKey(uint64(aoTbl.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("orphan columnar_seq and columnar rows", func(t *testing.T) {
+		m := clone()
+		ghostSeq, err := keyspace.ColumnarSeqKey(999, keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(ghostSeq)] = "\x08\x01"
+		stateReports(t, CheckState(m), "columnar_seq key", "table 999, which has no descriptor")
+
+		m2 := clone()
+		stdSeq, err := keyspace.ColumnarSeqKey(uint64(markerTbl.ID), keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m2.Tables[string(stdSeq)] = "\x08\x01"
+		stateReports(t, CheckState(m2), "columnar_seq key", "standard table")
+
+		m3 := clone()
+		m3.Columnar[999] = []columnar.Row{{Seq: 1, Time: 100}}
+		stateReports(t, CheckState(m3), "columnar store has 1 rows of the table 999, which has no descriptor")
+
+		m4 := clone()
+		m4.Columnar[uint64(markerTbl.ID)] = []columnar.Row{{Seq: 1, Time: 100}}
+		stateReports(t, CheckState(m4), "columnar store has 1 rows of the standard table")
+	})
+
+	t.Run("Append-Only table with stray KV table_row", func(t *testing.T) {
+		m := clone()
+		span := keyspace.TableRowGroupSpan(uint64(aoTbl.ID))
+		m.Tables[string(span.Start)+"\x01"] = "bad"
+		stateReports(t, CheckState(m), "Append-Only table", "has KV table_row")
+	})
+
+	t.Run("missing or lowered columnar_seq", func(t *testing.T) {
+		m := clone()
+		delete(m.Tables, string(aoSeqKey))
+		stateReports(t, CheckState(m), "no columnar_seq entry")
+
+		m2 := clone()
+		low, err := proto.Marshal(&internalv1.ColumnarSeqCounter{HighestSeq: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m2.Tables[string(aoSeqKey)] = string(low)
+		stateReports(t, CheckState(m2), "below max live seq")
+	})
+
+	t.Run("duplicate seq and zero seq in columnar row", func(t *testing.T) {
+		m := clone()
+		r := m.Columnar[uint64(aoTbl.ID)][0]
+		m.Columnar[uint64(aoTbl.ID)] = append(m.Columnar[uint64(aoTbl.ID)], r)
+		stateReports(t, CheckState(m), "duplicate columnar sequence number")
+
+		m2 := clone()
+		m2.Columnar[uint64(aoTbl.ID)][0].Seq = 0
+		stateReports(t, CheckState(m2), "has sequence number 0")
+	})
+
+	t.Run("columnar TIME INDEX mismatch and TENANT KEY mismatch", func(t *testing.T) {
+		m := clone()
+		m.Columnar[uint64(aoTbl.ID)][0].Time += 1
+		stateReports(t, CheckState(m), "does not match row time")
+
+		m2 := clone()
+		m2.Columnar[uint64(tnaoTbl.ID)][0].Tenant = "other"
+		stateReports(t, CheckState(m2), "does not match row tenant")
+	})
+
+	t.Run("orphan stream keys, bad stream event, and missing Stream layer event", func(t *testing.T) {
+		m := clone()
+		m.Streams[999] = []StreamEvent{{Pos: 0, Data: "x"}}
+		stateReports(t, CheckState(m), "stream layer has stream 999, which has no descriptor")
+
+		m2 := clone()
+		m2.Tables[string(keyspace.StreamEndKey(999))] = "x"
+		stateReports(t, CheckState(m2), "stream_end key", "stream 999, which has no descriptor")
+
+		m3 := clone()
+		m3.Streams[keepID] = append(m3.Streams[keepID], StreamEvent{Pos: 99, Data: "not-protobuf"})
+		stateReports(t, CheckState(m3), "does not decode")
+
+		m4 := clone()
+		m4.Streams[keepID] = nil
+		stateReports(t, CheckState(m4), "missing from the Stream layer")
 	})
 }

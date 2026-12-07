@@ -382,9 +382,9 @@ func Start(c Config) *Adjudicator {
 		catalog:   c.CatalogVersion,
 		history:   history{floor: c.Floor, max: maxHistoryBytes},
 		ids:       objectIDs{highest: c.ObjectIDs},
-		counters:  counters{held: map[string]*counter{}, max: maxHeldCounters, flush: flushCounters, floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
-		bitmaps:   newBitmapCache(c.Floor, maxBitmapCacheBytes),
-		seqs:      newSeqCache(c.Floor, maxSeqCounters),
+		counters:  counters{held: map[string]*counter{}, max: int(testport.Threshold(maxHeldCounters, smallHeldCounters)), flush: int(testport.Threshold(flushCounters, smallFlushCounters)), floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
+		bitmaps:   newBitmapCache(c.Floor, testport.Threshold(int64(maxBitmapCacheBytes), int64(smallBitmapCacheBytes))),
+		seqs:      newSeqCache(c.Floor, int(testport.Threshold(maxSeqCounters, smallSeqCounters))),
 		streams:   newStreamCache(c.Floor, testport.Threshold(maxStreamCacheBytes, smallStreamCacheBytes)),
 		readChunk: c.ReadChunk,
 		readRange: c.ReadRange,
@@ -589,13 +589,15 @@ func checkMarks(marks []commitrequest.Mark) error {
 // before the caller takes the token of serial. Its streams lives across the
 // tries of the request, and gathers what each try asked for.
 type preloaded struct {
-	chunks  map[string]loadedChunk
-	seqs    map[string]loadedSeq
-	streams *streamLoads
+	chunks   map[string]loadedChunk
+	seqs     map[string]loadedSeq
+	counters map[string]loadedChunk
+	streams  *streamLoads
 }
 
-// preload reads the bitmap chunks, the counters of the sequence numbers, and
-// the state of the Streams of req that the caches do not hold.
+// preload reads the bitmap chunks, the counters of the sequence numbers, any
+// evicted counters deleted in the same batch, and the state of the Streams of
+// req that the caches do not hold.
 func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pre *preloaded) error {
 	chunks, err := a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, a.readChunk)
 	if err != nil {
@@ -605,7 +607,11 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 	if err != nil {
 		return err
 	}
-	pre.chunks, pre.seqs = chunks, seqs
+	counters, err := a.counters.preloadDeleted(ctx, req.Marks, req.Mutations, a.readChunk)
+	if err != nil {
+		return err
+	}
+	pre.chunks, pre.seqs, pre.counters = chunks, seqs, counters
 	return a.streams.preload(ctx, pre.streams, a.readChunk, a.readRange)
 }
 
@@ -665,7 +671,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil || run == nil {
 		return commitrequest.Answer{}, run == nil && err == nil, err
 	}
-	mutations, filled := a.fill(req.Mutations, req.Marks, now)
+	restored, retryCounters := a.counters.prepareDeleted(req.Marks, req.Mutations, pre.counters, a.readChunk != nil)
+	if retryCounters {
+		return commitrequest.Answer{}, true, nil
+	}
+	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored)
 	columnar, streams := columnarMutations(req, seqs), run.mutations()
 	if len(streams) == 0 && transitionOnly(req) {
 		a.streams.applyConsumers(run)
@@ -826,7 +836,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now ti
 // returns the value that each other mark of a counter writes. The caller
 // holds the token of serial, so the values of the marks follow the order of
 // the LSNs.
-func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time) ([]logentry.Mutation, []filled) {
+func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, restored map[string][]byte) ([]logentry.Mutation, []filled) {
 	if len(marks) == 0 {
 		return mutations, nil
 	}
@@ -846,6 +856,9 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 		case commitrequest.Counter:
 			c, high := a.counters.value(m.Key)
 			if c == nil {
+				if raw, ok := restored[string(m.Key)]; ok {
+					out = append(out, logentry.TablePut{Key: m.Key, Value: raw})
+				}
 				continue
 			}
 			v = high

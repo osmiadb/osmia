@@ -86,7 +86,7 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 	c := &txChecker{
 		ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, genRows: map[logentry.LSN][]genRow{}, numbers: map[logentry.LSN]map[string][]Value{},
-		given: map[string]map[string]logentry.LSN{}, rowIDCounters: map[string]uint64{}, usedRowIDs: map[string]map[uint64]logentry.LSN{},
+		given: map[string]map[string]logentry.LSN{}, autoCounters: map[string]uint64{}, rowIDCounters: map[string]uint64{}, usedRowIDs: map[string]map[uint64]logentry.LSN{},
 		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 		matchedLSN: map[int]logentry.LSN{},
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
@@ -171,11 +171,14 @@ type txChecker struct {
 	group  []int
 	groups []keyGroup
 	// numbers holds the numbers of the counters of the AUTO_INCREMENT
-	// columns that each committed entry of a batch gave (recordNumbers), and
+	// columns that each committed entry of a batch gave (recordNumbers),
 	// given holds the LSN of the commit of each number that each counter
-	// gave, by the key of the counter and the text of the number.
-	numbers map[logentry.LSN]map[string][]Value
-	given   map[string]map[string]logentry.LSN
+	// gave, by the key of the counter and the text of the number, and
+	// autoCounters holds the latest committed value of each AUTO_INCREMENT
+	// counter key until a TableDeleteRange removes it.
+	numbers      map[logentry.LSN]map[string][]Value
+	given        map[string]map[string]logentry.LSN
+	autoCounters map[string]uint64
 	// rowIDCounters tracks the latest committed highest_row_id per
 	// row_id_counter key, and usedRowIDs tracks every committed newly allocated
 	// row_id per row_id_counter key until a TableDeleteRange removes that

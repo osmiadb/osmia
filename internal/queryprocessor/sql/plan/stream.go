@@ -285,7 +285,10 @@ type Emit struct {
 }
 
 // Cancel is the plan of a CANCEL. It reads the ranges of the scans of the
-// subqueries of its receipt, and no key of the event that it cancels.
+// subqueries of its receipt or its name. With a receipt, it reads no key of
+// the event that it cancels. With a name, it reads the key of the name and
+// the key of the event, as the check of the name of an EMIT reads the key
+// of the name: a read of a key that no scan shows.
 type Cancel struct {
 	Subplans
 	bind.Cancel

@@ -47,6 +47,8 @@ func TestStatements(t *testing.T) {
 		{"DELETE FROM s.t WHERE a = 1 RETURNING *", "(delete s.t (where (= a 1)) (returning [*]))"},
 		{"DELETE FROM t WHERE a < NOW() - INTERVAL '90 days' IN BACKGROUND", "(delete t (where (< a (- (call NOW) (INTERVAL '90 days')))) in-background)"},
 		{"DELETE FROM dead_letters(w) WHERE type = 'x' RETURNING id", "(delete (dead-letters w) (where (= type 'x')) (returning [id]))"},
+		{"DELETE FROM dead_letters(w) WHERE type = 'x' LIMIT ? RETURNING id", "(delete (dead-letters w) (where (= type 'x')) (limit ?0) (returning [id]))"},
+		{"delete from dead_letters(w) limit 100", "(delete (dead-letters w) (limit 100))"},
 
 		// TRUNCATE TABLE.
 		{"TRUNCATE TABLE t", "(truncate-table t)"},
@@ -200,6 +202,8 @@ func TestStatementErrors(t *testing.T) {
 		{"UPDATE t SET a == 1", 16, "expected an expression, found '='"},
 		{"DELETE t", 7, "expected FROM, found a name"},
 		{"DELETE FROM other(x)", 17, "expected the end of the statement, found '('"},
+		{"DELETE FROM t WHERE a = 1 LIMIT 1", 26, "expected the end of the statement, found a reserved word"},
+		{"DELETE FROM dead_letters(w) LIMIT", 33, "expected an expression, found the end of the statement"},
 		{"CREATE TABLE t (a INT64 DEFAULT 1 AUTO_INCREMENT)", 34, "expected ')', found a name"},
 		{"CREATE TABLE t (a INT64 AS (1))", 30, "expected STORED, found ')'"},
 		{"CREATE TABLE t ()", 16, "expected the name of a column or a constraint, found ')'"},

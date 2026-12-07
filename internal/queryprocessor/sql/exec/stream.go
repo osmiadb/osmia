@@ -290,11 +290,13 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visi
 			e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: value.AsString()})
 		}
 	}
-	payload := next()
-	if payload.IsNull() {
-		return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the PAYLOAD of the event is NULL; an event has a PAYLOAD of BYTES")
+	if p.HasPayload {
+		payload := next()
+		if payload.IsNull() {
+			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the PAYLOAD of the event is NULL; write BYTES, or no PAYLOAD for an event with an empty payload")
+		}
+		e.Payload = []byte(payload.AsBytes())
 	}
-	e.Payload = []byte(payload.AsBytes())
 	vis := Visibility{Kind: p.Visible, IgnoreConflict: p.IgnoreConflict}
 	switch p.Visible {
 	case bind.VisibleAtCommit:
@@ -393,7 +395,7 @@ func checkEventName(name string) error {
 // cancel runs the plan p of a CANCEL. It gives the transaction the deletion
 // of the scheduled event that the receipt names, at the commit, where the
 // Adjudicator checks that the event is still scheduled. So the statement
-// reads no key of the event, and has no count. A NULL receipt fails with
+// reads no key of the event, and its count is 1. A NULL receipt fails with
 // INVALID_VALUE. A string that is not the receipt of a scheduled event of a
 // Stream that exists fails with RECEIPT_INVALID, and the receipt of an
 // event of another tenant than the transaction with TENANT_MISMATCH: a
@@ -402,6 +404,9 @@ func checkEventName(name string) error {
 // the Stream still exists: a dropped Stream makes the receipts of its events
 // invalid.
 func (r *run) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
+	if p.Receipt == nil {
+		return r.cancelNamed(p, env)
+	}
 	v, err := p.Receipt.Eval(nil, env)
 	if err != nil {
 		return Result{}, err
@@ -435,7 +440,39 @@ func (r *run) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	r.tx.Require(receiptStream{id: stream})
-	return Result{}, nil
+	return Result{Count: 1}, nil
+}
+
+// cancelNamed runs the plan p of a CANCEL FROM <stream> NAMED <name>. It
+// cancels the scheduled event with the name of the tenant of the
+// transaction in the Stream, or of no tenant in a transaction without a
+// tenant ID, as the transaction sees it. The count is 1 when there is such
+// an event, and 0 otherwise. A NULL name, and a name that no event can
+// have, fail with INVALID_VALUE, as in an EMIT.
+func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
+	s := p.Stream
+	r.tx.UseStream(s.Def.ID, s.Schema, s.Object)
+	v, err := p.Name.Eval(nil, env)
+	if err != nil {
+		return Result{}, err
+	}
+	if v.IsNull() {
+		return Result{}, dberr.New(reasons.InvalidValue, "the NAMED of CANCEL is NULL; CANCEL FROM <stream> NAMED takes the name of a scheduled event")
+	}
+	name := v.AsString()
+	if err := checkEventName(name); err != nil {
+		return Result{}, err
+	}
+	has, tenant := access.EventTenant(s.Stream)
+	tn := keyspace.NoTenant()
+	if has {
+		tn = keyspace.ForTenant(tenant)
+	}
+	canceled, err := r.tx.CancelNamed(s.Def.ID, tn, name)
+	if err != nil || !canceled {
+		return Result{}, err
+	}
+	return Result{Count: 1}, nil
 }
 
 // receiptOfNoStream returns the RECEIPT_INVALID error of a receipt whose

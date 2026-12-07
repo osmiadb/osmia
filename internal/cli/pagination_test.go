@@ -809,3 +809,59 @@ func TestSQLInteractivePagerEOFAndZeroRowCutoffAndTxAbort(t *testing.T) {
 		t.Errorf("stdout missing 0-row cutoff table and row 42:\n%s", stdout.String())
 	}
 }
+
+// Without --page-token, --page-size leaves out the pagination of a SELECT
+// whose shape takes none with any ORDER BY, outside and inside BEGIN, and
+// still paginates the other SELECT statements, so that the server rejects a
+// SELECT that needs only an ORDER BY.
+func TestSQLPageSizeRunsAnUnpageableShapeWithoutPagination(t *testing.T) {
+	shapes := map[string]uint32{
+		"SELECT id FROM t ORDER BY id":                                      2,
+		"SELECT id FROM t":                                                  2,
+		"EXPLAIN SELECT id FROM t ORDER BY id":                              2,
+		"SELECT id FROM t ORDER BY id LIMIT 5":                              0,
+		"SELECT DISTINCT id FROM t ORDER BY id":                             0,
+		"SELECT id FROM t GROUP BY id ORDER BY id":                          0,
+		"SELECT count(*) FROM t ORDER BY 1":                                 0,
+		"SELECT id FROM t UNION ALL SELECT id FROM t ORDER BY id":           0,
+		"SELECT 1 ORDER BY 1":                                               0,
+		"SELECT x FROM t, unnest(t.tags) AS x ORDER BY x":                   0,
+		"SELECT name FROM system.tables ORDER BY name":                      0,
+		"WITH w AS (SELECT id FROM t) SELECT id FROM w ORDER BY id":         0,
+		"EXPLAIN SELECT name FROM system.tables ORDER BY name":              0,
+		"EXPLAIN SELECT id FROM t GROUP BY id ORDER BY id":                  0,
+		"WITH w AS (SELECT id FROM t) SELECT id FROM t ORDER BY id":         2,
+		"SELECT id FROM t WHERE id IN (SELECT count(*) FROM t) ORDER BY id": 2,
+	}
+	page := pagedPage{cols: idCols(), rows: []*osmiav1.Row{idRow(1)}}
+	db := &mockPagedDB{
+		queryHandler: func(*osmiav1.QueryRequest) pagedPage { return page },
+		txHandler:    func(*osmiav1.SqlStep) (pagedPage, bool) { return page, false },
+	}
+	addr := startMockPagedServer(t, db)
+	for sql, want := range shapes {
+		for _, script := range []string{sql, "BEGIN; " + sql + "; COMMIT"} {
+			db.queryCalls, db.txStepCalls = nil, nil
+			var stdout, stderr bytes.Buffer
+			code := Run(t.Context(), []string{"sql", "--addr", addr, "--format", "json", "--page-size", "2", "-c", script}, IO{
+				Stdin:     strings.NewReader(""),
+				Stdout:    &stdout,
+				Stderr:    &stderr,
+				LookupEnv: noEnv,
+			})
+			if code != clidefs.ExitCode0 {
+				t.Fatalf("%q exited with %d, want 0 (stderr=%q)", script, code.Code(), stderr.String())
+			}
+			var sizes []uint32
+			for _, c := range db.queryCalls {
+				sizes = append(sizes, c.pageSize)
+			}
+			for _, c := range db.txStepCalls {
+				sizes = append(sizes, c.pageSize)
+			}
+			if !slices.Equal(sizes, []uint32{want}) {
+				t.Errorf("%q sent the page sizes %v, want [%d]", script, sizes, want)
+			}
+		}
+	}
+}

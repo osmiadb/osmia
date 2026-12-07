@@ -446,7 +446,7 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	s := cc.shard(shard)
 	canBefore := map[cgroup]bool{}
 	for g := range s.groups {
-		canBefore[g] = c.deliverable(shard, g)
+		canBefore[g] = c.deliverable(shard, g, c.leaderTime[lsn].UnixMicro())
 	}
 	before := map[cevent]cstate{}
 	groupOf := map[cevent]cgroup{}
@@ -881,19 +881,17 @@ func (c *txChecker) checkDLQSizes(lsn logentry.LSN, shard string, touched map[cg
 }
 
 // deliverable reports whether the tenant g of a Consumer on the shard can
-// take a first delivery, and waits for no redelivery: an event waits whose
-// ordering key no event in process holds, the tenant has fewer events in
-// process than the max_inflight_per_tenant of the Consumer, and none of
-// them waits for a redelivery, whose time to come again the checks do not
-// follow.
-func (c *txChecker) deliverable(shard string, g cgroup) bool {
+// take a delivery at the leader time now: a redelivery is due, or an event
+// waits whose ordering key no event in process holds and the tenant has
+// fewer events in process than the max_inflight_per_tenant of the Consumer.
+func (c *txChecker) deliverable(shard string, g cgroup, now int64) bool {
 	st := c.consumers.shards[shard].groups[g]
 	if st == nil {
 		return false
 	}
 	for _, v := range st.inflight {
-		if v.inflight.RetryWaiting {
-			return false
+		if v.inflight.RetryWaiting && v.inflight.DueAt <= now {
+			return true
 		}
 	}
 	if d := c.consumers.def(g.consumer); g.tenant.HasTenant() && (d == nil || uint64(len(st.inflight)) >= d.MaxInflightPerTenant) {
@@ -912,10 +910,11 @@ func (c *txChecker) deliverable(shard string, g cgroup) bool {
 
 // checkFairness checks EV-8 on the deliveries delivered of the entry at lsn
 // on the shard: for each pair of tenants of a Consumer that can take a
-// delivery before and after the entry, it adds the difference of their
-// deliveries, and a difference of more than 1 is a violation. A pair whose
-// tenants cannot both take a delivery starts again from 0. canBefore says
-// which tenants could take a delivery before the entry.
+// delivery before and after the entry, at its leader time, it adds the
+// difference of their deliveries, and a difference of more than 1 is a
+// violation. A pair whose tenants cannot both take a delivery starts again
+// from 0. canBefore says which tenants could take a delivery before the
+// entry.
 func (c *txChecker) checkFairness(lsn logentry.LSN, shard string, canBefore map[cgroup]bool, delivered map[cgroup]int) {
 	cc := c.consumers
 	s := cc.shards[shard]
@@ -933,7 +932,7 @@ func (c *txChecker) checkFairness(lsn logentry.LSN, shard string, canBefore map[
 		slices.SortFunc(groups, compareCGroups)
 		can := map[cgroup]bool{}
 		for _, g := range groups {
-			can[g] = c.deliverable(shard, g)
+			can[g] = c.deliverable(shard, g, c.leaderTime[lsn].UnixMicro())
 			can[g] = can[g] && canBefore[g]
 		}
 		for x, a := range groups {

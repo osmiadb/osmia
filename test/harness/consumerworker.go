@@ -38,11 +38,11 @@ import (
 // deliveries that it did not settle, and opens another. It keeps its first
 // delivery to its end, and settles a kept delivery whose ack_wait passed on
 // its clock. After the workers of the load end, it waits until no delivery
-// comes for consumerQuiet, and in a life with jumps of the clock of the
-// server, until it got a delivery. In such a life, it then moves that clock
-// forward by consumerJump, past the ack_wait of each delivery in process,
-// and settles each delivery that it kept at once, before the server ends
-// the expired deliveries: these are the probes of a stale receipt. It sends
+// comes for consumerQuiet. In a life with jumps of the clock of the server,
+// a worker that kept a delivery then moves that clock forward by
+// consumerJump, past the ack_wait of each delivery in process, and settles
+// each delivery that it kept at once, before the server ends the expired
+// deliveries: these are the probes of a stale receipt. It sends
 // a Query, whose snapshot makes the server end the expired deliveries when
 // the server knows their deadlines, and waits for a redelivery, up to
 // consumerJumpWait, by which the next pass of the server over the times of
@@ -54,9 +54,9 @@ import (
 // the history. Its batches and Transactions go to the history as the other
 // requests do.
 
-// consumerWorkerOf are the Consumers of the workers of the Consumers: two
-// workers share c_work, and one takes c_fan.
-var consumerWorkerOf = []string{cwWorkName, cwWorkName, cwFanName}
+// consumerWorkerOf are the Consumers of the workers of the Consumers: one
+// worker takes c_work, and two share c_fan.
+var consumerWorkerOf = []string{cwWorkName, cwFanName, cwFanName}
 
 // The kinds of the records of the Consumers.
 const (
@@ -151,16 +151,9 @@ func (r *recorder) consumeHistory() []ConsumeRecord {
 // streams that it opens again, so that a worker ends with a server that
 // delivers without end.
 const (
-	consumerWindow = 3
+	consumerWindow = 4
 	consumerPoll   = time.Millisecond
 	consumerQuiet  = 25 * time.Millisecond
-	// consumerFirstWait is the longest time from its start for which a
-	// worker of a life with jumps of the clock that got no delivery waits for
-	// its first one after the workers of the load ended. A server makes a new
-	// Consumer of a 'WORKQUEUE' Stream, or of start_at = 'EARLIEST', deliver
-	// after its first pass over the times of its Consumers, which comes up to
-	// a second after the server starts.
-	consumerFirstWait = 1200 * time.Millisecond
 	// consumerJump is the move of the clock of the server forward after the
 	// workers of the load, which passes each ack_wait of the Consumers,
 	// consumerJumpQuiet the time without a delivery after a redelivery after
@@ -326,7 +319,6 @@ func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Se
 		return err
 	}
 	var quiet time.Duration
-	started := clock.Real{}.Now()
 	reopens := 0
 	// jumped is when the worker moved the clock forward, and redelivered
 	// says that a delivery came again after it.
@@ -369,7 +361,7 @@ func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Se
 			if redelivered && quiet >= consumerJumpQuiet || now.Sub(jumped) >= consumerJumpWait {
 				return cw.end(ctx)
 			}
-		case quiet >= consumerQuiet && (cw.taken > 0 || forward == nil || now.Sub(started) >= consumerFirstWait):
+		case quiet >= consumerQuiet:
 			if forward == nil || len(cw.kept) == 0 {
 				return cw.end(ctx)
 			}

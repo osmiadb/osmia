@@ -25,12 +25,16 @@ import (
 // the order in which they become visible. Some of these requests truncate a
 // Stream of the Consumers. Each load also has (addConsumerOps):
 //
+//   - before the other requests of the first worker, a batch of each tenant
+//     of the load that emits keyedEvents events of one ordering key, which
+//     c_fan delivers one at a time, and which c_idle keeps,
 //   - a flood: a batch of a tenant on the shard of the first tenant of the
-//     load that emits floodEvents events, right after a batch of the first
+//     load that emits floodEvents events, right before a batch of the first
 //     tenant that emits a few, so that the two tenants of one shard wait
 //     for their deliveries at the same time,
-//   - two events of almost 1 MiB of no tenant, which the workers of the
-//     Consumers TERM, so that the DLQ passes its dead_letter_max_size,
+//   - two events of almost 1 MiB of no tenant to the 'LIMITS' Stream, which
+//     the workers of c_fan TERM, so that its DLQ passes its
+//     dead_letter_max_size,
 //   - an ALTER CONSUMER in the middle of the requests of a worker, while
 //     the Consumers deliver.
 //
@@ -73,9 +77,11 @@ type consumerSpec struct {
 
 // consumerSpecs are the Consumers of the load. c_work takes every event of
 // the 'WORKQUEUE' Stream, two at a time for each tenant, and its DLQ keeps
-// an event for a second. c_fan takes the events of the 'LIMITS' Stream from
-// its first event. c_idle takes some of them, and no worker attaches to it,
-// so its events wait for their deliveries for the whole run.
+// an event for a second. A server makes it deliver after its first pass over
+// the times of its Consumers, up to a second after its start. c_fan takes
+// the events of the 'LIMITS' Stream that become visible after its creation,
+// at once. c_idle takes some of them, and no worker attaches to it, so its
+// events wait for their deliveries for the whole run.
 var consumerSpecs = []consumerSpec{
 	{
 		name: cwWorkName, stream: cwWorkStream,
@@ -88,9 +94,9 @@ var consumerSpecs = []consumerSpec{
 	},
 	{
 		name: cwFanName, stream: cwFanStream,
-		settings: "filter = 'cw.#', start_at = 'EARLIEST', max_inflight_per_tenant = 8, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'",
+		settings: "filter = 'cw.#', max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'",
 		def: catalog.Consumer{
-			Filter: "cw.#", StartAt: catalog.StartEarliest, MaxInflightPerTenant: 8, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2,
+			Filter: "cw.#", StartAt: catalog.StartLatest, MaxInflightPerTenant: 6, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2,
 			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
 			HasDeadLetterMaxAge: true, DeadLetterMaxAge: (14 * 24 * time.Hour).Microseconds(), HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 		},
@@ -124,8 +130,8 @@ type consumerAlter struct {
 // consumerAlters are the ALTER CONSUMER statements of the load. A load has
 // one of them.
 var consumerAlters = []consumerAlter{
-	{consumer: cwFanName, sql: "ALTER CONSUMER " + cwFanName + " SET (max_inflight_per_tenant = 6, ack_wait = '2 seconds')", apply: func(c *catalog.Consumer) {
-		c.MaxInflightPerTenant, c.AckWaitMicros = 6, (2 * time.Second).Microseconds()
+	{consumer: cwFanName, sql: "ALTER CONSUMER " + cwFanName + " SET (max_inflight_per_tenant = 7, ack_wait = '2 seconds')", apply: func(c *catalog.Consumer) {
+		c.MaxInflightPerTenant, c.AckWaitMicros = 7, (2 * time.Second).Microseconds()
 	}},
 	{consumer: cwWorkName, sql: "ALTER CONSUMER " + cwWorkName + " SET (max_deliver = 4, max_inflight_per_tenant = 3)", apply: func(c *catalog.Consumer) {
 		c.MaxDeliver, c.MaxInflightPerTenant = 4, 3
@@ -176,13 +182,15 @@ var consumerTypes = []string{cwJobType, cwJobType, cwPaidType, cwNakType, cwTerm
 // The shape of the requests on the Streams of the Consumers. A worker sends
 // one before each of its requests in about one in consumerOpOneIn, and one
 // such request in consumerTruncateOneIn truncates a Stream. floodEvents is
-// the number of the events of the flood, and bigEvents the number of the
+// the number of the events of the flood, keyedEvents the number of the
+// events of one ordering key of each tenant, and bigEvents the number of the
 // events of almost 1 MiB, of bigPayload bytes each, which pass the
-// dead_letter_max_size of c_work together.
+// dead_letter_max_size of c_fan together.
 const (
 	consumerOpOneIn       = 8
 	consumerTruncateOneIn = 25
 	floodEvents           = 16
+	keyedEvents           = 3
 	bigEvents             = 2
 	bigPayload            = 530 << 10
 )
@@ -243,32 +251,38 @@ func consumerTenants(tenants []string) []string {
 }
 
 // eventsOf returns the batch of the tenant tn that emits n events of the
-// type typ, each with the payload of size bytes after its tag, to the
-// Stream stream.
-func (p *planner) eventsOf(tn, stream, typ string, n, size int) txOp {
+// type typ, each with the payload of size bytes after its tag and the
+// ordering key key, or none for "", to the Stream stream.
+func (p *planner) eventsOf(tn, stream, typ string, n, size int, key string) txOp {
 	m := p.markers + 1
 	events := make([]loadEvent, n)
 	for k := range events {
-		events[k] = loadEvent{stream: stream, typ: typ, payload: append([]byte(eventTag(m, k)), slices.Repeat([]byte{'f'}, size)...)}
+		events[k] = loadEvent{stream: stream, typ: typ, orderingKey: key, payload: append([]byte(eventTag(m, k)), slices.Repeat([]byte{'f'}, size)...)}
 	}
 	steps, emits := p.emitSteps(tn, events)
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
 }
 
 // addConsumerOps adds to l the requests on the Consumers that each load has,
-// with the random numbers of rng: the flood, the events of almost 1 MiB, and
-// an ALTER CONSUMER.
+// with the random numbers of rng: the events of one ordering key of each
+// tenant first, the flood, the events of almost 1 MiB, and an ALTER CONSUMER.
 func (p *planner) addConsumerOps(rng *rand.Rand, l *txLoad) {
+	var keyed []txOp
+	for _, tn := range p.tenants {
+		keyed = append(keyed, p.eventsOf(tn, cwFanStream, cwPaidType, keyedEvents, 8, "ok:0"))
+	}
+	l.workers[0].ops = slices.Insert(l.workers[0].ops, 0, keyed...)
+
 	w := &l.workers[rng.IntN(len(l.workers))]
 	at := rng.IntN(len(w.ops)/2 + 1)
 	flood := []txOp{
-		p.eventsOf(p.tenants[0], cwFanStream, cwJobType, 4, 8),
-		p.eventsOf(floodTenant(p.tenants), cwFanStream, cwJobType, floodEvents, 8),
+		p.eventsOf(floodTenant(p.tenants), cwFanStream, cwJobType, floodEvents, 8, ""),
+		p.eventsOf(p.tenants[0], cwFanStream, cwJobType, 4, 8, ""),
 	}
 	w.ops = slices.Insert(w.ops, at, flood...)
 
 	w = &l.workers[rng.IntN(len(l.workers))]
-	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), p.eventsOf("", cwWorkStream, cwBigType, bigEvents, bigPayload))
+	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), p.eventsOf("", cwFanStream, cwBigType, bigEvents, bigPayload, ""))
 
 	alter := consumerAlters[rng.IntN(len(consumerAlters))]
 	w = &l.workers[rng.IntN(len(l.workers))]

@@ -472,11 +472,13 @@ func TestRunFaultsReportsACommitAcrossAChangeOfAPartThatItUsed(t *testing.T) {
 // The defects of the Consumers run the clock jumps of a server, whose load
 // emits events to the Streams of the Consumers while the workers of the
 // Consumers take and settle them (consumerload.go). The runs in the process
-// have no Consumer, so the tests leave them out. In a life with jumps of the
-// clock, each worker of the Consumers waits for its first delivery, keeps
-// it, and after the workers of the load moves the clock forward past each
-// ack_wait and settles what it kept (consumerworker.go). So almost each run
-// meets each defect, and the sizes run six runs.
+// have no Consumer, so the tests leave them out. c_fan delivers from the
+// start of the load, and each worker keeps its first delivery. In a life with
+// jumps of the clock, after the workers of the load, a worker that kept a
+// delivery moves the clock forward past each ack_wait and settles what it
+// kept (consumerworker.go). So most runs meet each defect, and the sizes run
+// six runs, or ten for the defect of the turns of the tenants, which a run
+// meets when the two tenants of the flood can both take deliveries.
 
 // TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops runs clock jumps
 // with a defect of the Adjudicator: a delivery whose ack_wait passed ends as
@@ -539,7 +541,7 @@ func TestRunFaultsReportsATenantOverMaxInflight(t *testing.T) {
 // one shard wait for their deliveries, and the check of the Consumers
 // reports EV-8.
 func TestRunFaultsReportsATenantThatStarvesTheOthers(t *testing.T) {
-	runDefectOf(t, "consumer_starves_other_tenants", ofInvariant("EV-8"), harness.Size{ClockJumps: 6}, serverClockJumps)
+	runDefectOf(t, "consumer_starves_other_tenants", ofInvariant("EV-8"), harness.Size{ClockJumps: 10}, serverClockJumps)
 }
 
 // TestRunFaultsReportsADLQOverItsMaxSize runs clock jumps with a defect of

@@ -64,7 +64,7 @@ func TestTheClassOfAnActionAndInBackgroundDecideWhetherItBinds(t *testing.T) {
 // action alone decides: an action that changes the definition alone fails
 // with IN BACKGROUND, and an index or a constraint that it adds or rebuilds
 // on a table that existed fails without it. ADD COLUMN and SET DATA TYPE
-// leave the check to their binders.
+// leave the check to their binders, which find the class.
 func TestAlterTableChecksInBackgroundOfTheActionsOfAFixedClass(t *testing.T) {
 	tbl := items(t)
 	var uses, reads, snap int
@@ -83,7 +83,9 @@ func TestAlterTableChecksInBackgroundOfTheActionsOfAFixedClass(t *testing.T) {
 		{"ALTER TABLE t ADD CHECK (id > 0)", reasons.InvalidRequest},
 		{"ALTER TABLE t REBUILD CONSTRAINT u", reasons.InvalidRequest},
 		{"ALTER TABLE t ADD INDEX (name) IN BACKGROUND", reasons.Unimplemented},
-		{"ALTER TABLE t ADD COLUMN n Nullable(INT64) IN BACKGROUND", reasons.Unimplemented},
+		{"ALTER TABLE t ADD COLUMN n Nullable(INT64) IN BACKGROUND", reasons.InvalidRequest},
+		{"ALTER TABLE t ADD COLUMN n INT64 AS (id) STORED", reasons.InvalidRequest},
+		{"ALTER TABLE t ADD COLUMN n INT64 AS (id) STORED IN BACKGROUND", reasons.Unimplemented},
 		{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE Nullable(STRING) IN BACKGROUND", reasons.Unimplemented},
 	} {
 		_, err := bindAlter(t, c.sql, oneTable{t: tbl, reads: &uses}, cat, snapshot)

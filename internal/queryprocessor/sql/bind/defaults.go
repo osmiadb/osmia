@@ -41,6 +41,11 @@ type exprRule struct {
 	// the functions whose values depend on the transaction or change at
 	// each call.
 	deterministic bool
+	// names, when it is not nil, receives each name of the expression that
+	// names a table or a column, with what it names, as the binder resolves
+	// it. A statement that changes a name finds the names to change in the
+	// text with it.
+	names func(n *syntax.Ident, use nameUse)
 }
 
 // kept checks an expression of the definition of the table of the rule r,
@@ -183,9 +188,8 @@ type ColumnExpr struct {
 
 // columnExpressions checks the DEFAULT and the AS (...) STORED of the
 // columns of the statement s, a step of CREATE TABLE, and keeps their texts
-// in t. A generated column is in no primary key and is no tenant column. A
-// DEFAULT of a column that does not allow NULL is not NULL alone, which
-// would fail each INSERT that uses it.
+// in t. A generated column is in no primary key and is no tenant column.
+// Each DEFAULT passes checkedDefault.
 func (b *binder) columnExpressions(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	for i, c := range s.Columns {
 		if c.Default != nil {
@@ -201,11 +205,7 @@ func (b *binder) columnExpressions(t *catalog.Table, s *syntax.CreateTable, full
 		var err error
 		switch {
 		case c.Default != nil:
-			var x *Expr
-			if x, err = b.columnDefault(t, short, col, c.Default); err == nil && isNull(x.typ) && !col.Type.Nullable() {
-				//msgcheck:allow the names of a column and a table are allowed in an error
-				err = dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT of the column %s of the table %s is NULL, and the column does not allow NULL", col.Name, full))
-			}
+			_, err = b.checkedDefault(t, short, full, col, c.Default)
 		case c.Generated != nil:
 			if err = generatedKey(t, col, full); err == nil {
 				_, err = b.generatedValue(t, short, col, c.Generated)
@@ -232,6 +232,22 @@ func generatedKey(t *catalog.Table, col catalog.Column, full string) error {
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s is a generated column; the column of TENANT KEY is not a generated column", col.Name, full))
 	}
 	return nil
+}
+
+// checkedDefault checks the DEFAULT e of the column col of the table t,
+// whose names without and with its namespace are short and full, as
+// columnDefault does, and returns it. A DEFAULT of a column that does not
+// allow NULL is not NULL alone, which would fail each INSERT that uses it.
+func (b *binder) checkedDefault(t *catalog.Table, short, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+	x, err := b.columnDefault(t, short, col, e)
+	if err != nil {
+		return nil, err
+	}
+	if isNull(x.typ) && !col.Type.Nullable() {
+		//msgcheck:allow the names of a column and a table are allowed in an error
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT of the column %s of the table %s is NULL, and the column does not allow NULL", col.Name, full))
+	}
+	return x, nil
 }
 
 // columnDefault checks the DEFAULT e of the column col of the table t,

@@ -42,17 +42,24 @@ func (b *binder) linkTarget(s *syntax.CreateTable, full string) refType {
 		if sameName(st.Target, s.Name) {
 			return types.RefOf(types.RefTarget{Name: full}, types.Type{}), nil
 		}
-		def, nsName, err := table(st.Target, b.catalog.Reads)
-		if err != nil {
-			return types.Type{}, err
-		}
-		name := nsName + "." + st.Target.Name.Name
-		key, err := linkKey(def, name)
-		if err != nil {
-			return types.Type{}, err
-		}
-		return types.RefOf(types.RefTarget{ID: uint64(def.ID), Name: name}, key), nil
+		return b.existingTarget(st)
 	}
+}
+
+// existingTarget returns the REF type of the type st, whose target is a
+// table that exists. It reads the name and the definition of the target
+// through Reads, so the transaction conflicts with a change of the target.
+func (b *binder) existingTarget(st *syntax.Type) (types.Type, error) {
+	def, nsName, err := table(st.Target, b.catalog.Reads)
+	if err != nil {
+		return types.Type{}, err
+	}
+	name := nsName + "." + st.Target.Name.Name
+	key, err := linkKey(def, name)
+	if err != nil {
+		return types.Type{}, err
+	}
+	return types.RefOf(types.RefTarget{ID: uint64(def.ID), Name: name}, key), nil
 }
 
 // sameName reports whether the names a and b name the same object: the
@@ -186,8 +193,7 @@ func (b *binder) links(t *catalog.Table, s *syntax.CreateTable, full string) err
 			continue
 		}
 		if s.Columns[i].Generated != nil {
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the generated column %s of the table %s has a REF type; a generated column does not have one", c.Name, full))
+			return generatedLink(c.Name, full)
 		}
 		target := c.Type.Target()
 		if target.ID == 0 {
@@ -204,12 +210,28 @@ func (b *binder) links(t *catalog.Table, s *syntax.CreateTable, full string) err
 			}
 		}
 		counts[target.ID]++
-		if n := counts[target.ID] + b.linksTo(target.ID); n > maxLinksTo {
-			//msgcheck:allow the message holds the name of a table and counts, which the rule allows
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d REF columns that point to it, more than the limit of %d REF columns that point to one table", target.Name, n, maxLinksTo))
+		if err := checkLinksTo(target, counts[target.ID]+b.linksTo(target.ID)); err != nil {
+			return err
 		}
 	}
 	return checkEntrySets(t, full)
+}
+
+// generatedLink returns the INVALID_REQUEST error of the generated column
+// name of the table full with a REF type.
+func generatedLink(name, full string) error {
+	//msgcheck:allow the names of a column and a table are allowed in an error
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the generated column %s of the table %s has a REF type; a generated column does not have one", name, full))
+}
+
+// checkLinksTo fails with INVALID_VALUE when n, the number of the links
+// that would point to the table target, is more than maxLinksTo.
+func checkLinksTo(target types.RefTarget, n int) error {
+	if n > maxLinksTo {
+		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d REF columns that point to it, more than the limit of %d REF columns that point to one table", target.Name, n, maxLinksTo))
+	}
+	return nil
 }
 
 // linksTo returns the number of the links that point to the table id that

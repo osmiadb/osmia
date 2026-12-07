@@ -330,6 +330,7 @@ func (b *binder) compileColumnRef(ref *syntax.ColumnRef, sc *scope) (*Expr, erro
 		if err := b.rule.column(x, ref.Parts[0].At); err != nil {
 			return nil, err
 		}
+		b.rule.columnNames(ref.Parts[:len(ref.Parts)-len(fields)], x)
 	}
 	var err error
 	if len(fields) == 0 {

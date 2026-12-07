@@ -13,8 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// settingsOf parses the statement sql, CREATE STREAM or ALTER STREAM, and
-// returns its kind and its settings.
+// settingsOf parses the statement sql, a CREATE or an ALTER of a Stream or
+// of a Consumer, and returns its kind and its settings.
 func settingsOf(t *testing.T, sql string) (Op, []*syntax.Setting) {
 	t.Helper()
 	parsed, err := syntax.Parse(sql)
@@ -25,6 +25,10 @@ func settingsOf(t *testing.T, sql string) (Op, []*syntax.Setting) {
 	case *syntax.CreateStream:
 		return Create, s.Settings
 	case *syntax.AlterStream:
+		return Alter, s.Settings
+	case *syntax.CreateConsumer:
+		return Create, s.Settings
+	case *syntax.AlterConsumer:
 		return Alter, s.Settings
 	}
 	t.Fatalf("Parse(%q) is a %T", sql, parsed.Statement)

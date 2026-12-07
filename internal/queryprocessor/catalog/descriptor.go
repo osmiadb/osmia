@@ -10,8 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// Descriptor is the definition of one object: a *Namespace, a *Table, or a
-// *Stream.
+// Descriptor is the definition of one object: a *Namespace, a *Table, a
+// *Stream, or a *Consumer.
 type Descriptor interface {
 	// Object returns the kind and the ID of the object.
 	Object() NameTarget
@@ -423,8 +423,10 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 		msg.Kind = &internalv1.Descriptor_Table{Table: tableMessage(d)}
 	case *Stream:
 		msg.Kind = &internalv1.Descriptor_Stream{Stream: streamMessage(d)}
+	case *Consumer:
+		msg.Kind = &internalv1.Descriptor_Consumer{Consumer: consumerMessage(d)}
 	default:
-		return nil, fmt.Errorf("encode a descriptor: the descriptor has the type %T, and the descriptors are the types *Namespace, *Table, and *Stream", d)
+		return nil, fmt.Errorf("encode a descriptor: the descriptor has the type %T, and the descriptors are the types *Namespace, *Table, *Stream, and *Consumer", d)
 	}
 	value, err := marshal(&msg)
 	if err != nil {
@@ -690,6 +692,8 @@ func DecodeDescriptor(id ObjectID, value []byte) (Descriptor, error) {
 		d = t
 	case *internalv1.Descriptor_Stream:
 		d = stream(id, kind.Stream)
+	case *internalv1.Descriptor_Consumer:
+		d = consumer(id, kind.Consumer)
 	default:
 		return nil, fmt.Errorf("decode the descriptor of the object %d: the descriptor has a kind that this build does not know", id)
 	}

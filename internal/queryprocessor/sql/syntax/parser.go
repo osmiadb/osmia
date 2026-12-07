@@ -433,6 +433,12 @@ func (p *parser) statement() Statement {
 		return p.alterStream()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "STREAM"):
 		return p.dropStream()
+	case isWord(t, "CREATE") && isWord(p.peekAt(1), "CONSUMER"):
+		return p.createConsumer()
+	case isWord(t, "ALTER") && isWord(p.peekAt(1), "CONSUMER"):
+		return p.alterConsumer()
+	case isWord(t, "DROP") && isWord(p.peekAt(1), "CONSUMER"):
+		return p.dropConsumer()
 	}
 	if k, ok := p.otherKind(); ok {
 		// The rest of the statement is not parsed, only split into tokens

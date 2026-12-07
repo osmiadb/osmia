@@ -1,0 +1,91 @@
+package syntax
+
+import "github.com/osmiadb/osmia/internal/gen/defs/statements"
+
+// CreateConsumer is CREATE CONSUMER.
+type CreateConsumer struct {
+	At          int
+	IfNotExists bool
+	Name        *ObjectName
+	Stream      *ObjectName
+	// Settings is nil when the statement writes no settings.
+	Settings []*Setting
+}
+
+// AlterConsumer is ALTER CONSUMER ... SET (...). Settings is not empty.
+type AlterConsumer struct {
+	At       int
+	Name     *ObjectName
+	Settings []*Setting
+}
+
+// DropConsumer is DROP CONSUMER. CASCADE drops what DROP CONSUMER drops
+// without it.
+type DropConsumer struct {
+	At       int
+	IfExists bool
+	Name     *ObjectName
+	Cascade  bool
+}
+
+// Pos returns the offset of CREATE.
+func (n *CreateConsumer) Pos() int { return n.At }
+
+// Pos returns the offset of ALTER.
+func (n *AlterConsumer) Pos() int { return n.At }
+
+// Pos returns the offset of DROP.
+func (n *DropConsumer) Pos() int { return n.At }
+
+// Kind returns statements.CreateConsumer.
+func (*CreateConsumer) Kind() statements.Kind { return statements.CreateConsumer }
+
+// Kind returns statements.AlterConsumer.
+func (*AlterConsumer) Kind() statements.Kind { return statements.AlterConsumer }
+
+// Kind returns statements.DropConsumer.
+func (*DropConsumer) Kind() statements.Kind { return statements.DropConsumer }
+
+// createConsumer parses CREATE CONSUMER [IF NOT EXISTS] <consumer> ON
+// <stream> [(<setting>, ...)].
+func (p *parser) createConsumer() *CreateConsumer {
+	c := &CreateConsumer{At: p.advance().pos}
+	p.expectKeyword("CONSUMER")
+	if isWord(p.peek(), "IF") && p.isKeywordAt(1, "NOT") {
+		p.advance()
+		p.advance()
+		p.expectKeyword("EXISTS")
+		c.IfNotExists = true
+	}
+	c.Name = p.objectName("the name of a consumer")
+	p.expectKeyword("ON")
+	c.Stream = p.objectName("the name of a stream")
+	if p.peek().kind == tLParen {
+		c.Settings = p.settings()
+	}
+	return c
+}
+
+// alterConsumer parses ALTER CONSUMER <consumer> SET (<setting>, ...).
+func (p *parser) alterConsumer() *AlterConsumer {
+	a := &AlterConsumer{At: p.advance().pos}
+	p.expectKeyword("CONSUMER")
+	a.Name = p.objectName("the name of a consumer")
+	p.expectKeyword("SET")
+	a.Settings = p.settings()
+	return a
+}
+
+// dropConsumer parses DROP CONSUMER [IF EXISTS] <consumer> [CASCADE].
+func (p *parser) dropConsumer() *DropConsumer {
+	d := &DropConsumer{At: p.advance().pos}
+	p.expectKeyword("CONSUMER")
+	if isWord(p.peek(), "IF") && isWord(p.peekAt(1), "EXISTS") {
+		p.advance()
+		p.advance()
+		d.IfExists = true
+	}
+	d.Name = p.objectName("the name of a consumer")
+	d.Cascade = p.acceptKeyword("CASCADE")
+	return d
+}

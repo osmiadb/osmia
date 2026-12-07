@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"reflect"
 	"maps"
 	"slices"
 	"strings"
@@ -115,7 +116,7 @@ func sameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 	if spec.maxSizePerTenant > 0 {
 		want.HasMaxSizePerTenant, want.MaxSizePerTenantBytes = true, spec.maxSizePerTenant
 	}
-	if *d != want {
+	if !reflect.DeepEqual(*d, want) {
 		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)
 	}
 	return nil

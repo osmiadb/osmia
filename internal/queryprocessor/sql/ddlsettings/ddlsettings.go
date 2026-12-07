@@ -19,8 +19,9 @@
 // An integer is an integer literal, with an optional '-' before it. Every
 // other value is a string literal: an interval in the form of the text of
 // an INTERVAL, a size such as '1.5 GiB', a time in the form of the text of a
-// TIMESTAMP with its offset, or one of the choices of an enum, in the case
-// of the choice. A size is a decimal number and a unit, with one space
+// TIMESTAMP with its offset or one of the choices of the setting, one of the
+// choices of an enum, in the case of the choice, or a text that the check of
+// its setting accepts. A size is a decimal number and a unit, with one space
 // between them. The unit is B, KiB, MiB, GiB, or TiB, in this case. The
 // parser computes the size exactly, and fails when it is not a whole number
 // of bytes or does not fit in a uint64.
@@ -33,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -54,10 +56,12 @@ const (
 	// Size is a string literal of a number of bytes, such as '10 GiB'.
 	Size
 	// Timestamp is a string literal in the form of the text of a TIMESTAMP,
-	// with its offset.
+	// with its offset, or one of the choices of the setting.
 	Timestamp
 	// Enum is a string literal that is one of the choices of the setting.
 	Enum
+	// Text is a string literal that the check of the setting accepts.
+	Text
 )
 
 // Setting is a setting that a kind of object has.
@@ -69,8 +73,12 @@ type Setting struct {
 	Nullable bool
 	// Mutable says that ALTER can change the setting.
 	Mutable bool
-	// Choices are the values of an Enum.
+	// Choices are the values of an Enum, and the words that a Timestamp
+	// takes besides a time.
 	Choices []string
+	// Text checks the value of a Text. It returns INVALID_VALUE for a text
+	// that the setting does not take.
+	Text func(string) error
 	// Min and Max bound the value: the value of an Integer, the
 	// microseconds of an Interval, and the bytes of a Size. Max 0 means no
 	// upper bound.
@@ -87,7 +95,9 @@ type Value struct {
 	Interval  timeval.Interval
 	Size      uint64
 	Timestamp timeval.Timestamp
-	Enum      string
+	// Enum is the choice of an Enum, or of a Timestamp that is not a time.
+	Enum string
+	Text string
 }
 
 // Schema is the settings of a kind of object.
@@ -189,6 +199,9 @@ func (st *Setting) value(e syntax.Expr) (Value, error) {
 	case Size:
 		return st.size(lit.Text)
 	case Timestamp:
+		if slices.Contains(st.Choices, lit.Text) {
+			return Value{Enum: lit.Text}, nil
+		}
 		ts, err := timeval.ParseTimestamp(lit.Text, timeval.Zone{})
 		if err != nil {
 			return Value{}, st.within(err)
@@ -202,6 +215,11 @@ func (st *Setting) value(e syntax.Expr) (Value, error) {
 		}
 		//msgcheck:allow the name of a setting and its choices, which are constants, name no data
 		return Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the setting %s takes one of %s", st.Name, st.choices()))
+	case Text:
+		if err := st.Text(lit.Text); err != nil {
+			return Value{}, st.within(err)
+		}
+		return Value{Text: lit.Text}, nil
 	}
 	panic(fmt.Sprintf("ddlsettings: the setting %s has no kind", st.Name))
 }
@@ -235,9 +253,14 @@ func (st *Setting) form() string {
 	case Size:
 		return "a string literal of a size such as '100 MiB'"
 	case Timestamp:
+		if len(st.Choices) > 0 {
+			return "a string literal of one of " + st.choices() + ", or of a time such as '2026-01-15T09:00:00+09:00'"
+		}
 		return "a string literal of a time such as '2026-01-15T09:00:00+09:00'"
 	case Enum:
 		return "a string literal of one of " + st.choices()
+	case Text:
+		return "a string literal"
 	}
 	return "a literal"
 }

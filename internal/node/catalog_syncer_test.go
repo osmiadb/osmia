@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -280,16 +281,44 @@ func TestTheSyncOfAChangedTableDeletesWhatTheChangeTookAway(t *testing.T) {
 		t.Errorf("the sync of a name deletes %v, %v, want nothing", more, err)
 	}
 	for _, c := range []struct {
-		name  string
-		put   logentry.TablePut
-		table bool
+		name string
+		put  logentry.TablePut
+		def  bool
 	}{
 		{"the definition of a table", logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}, true},
+		{"the definition of a stream", logentry.TablePut{Key: catalog.DescriptorKey(10), Value: encode(catalog.NewStream(10))}, true},
+		{"the definition of a consumer", logentry.TablePut{Key: catalog.DescriptorKey(11), Value: encode(testConsumer(11, 10))}, true},
 		{"the definition of a namespace", logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: encode(&catalog.Namespace{ID: catalog.PublicID})}, false},
 		{"a name", logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}, false},
 	} {
-		if got, err := isTableDefinition(c.put); err != nil || got != c.table {
-			t.Errorf("%s: isTableDefinition = %v, %v, want %v", c.name, got, err, c.table)
+		if got, err := isDefinition(c.put); err != nil || got != c.def {
+			t.Errorf("%s: isDefinition = %v, %v, want %v", c.name, got, err, c.def)
 		}
+	}
+}
+
+// testConsumer returns the definition of the Consumer id of the Stream
+// stream with the default settings.
+func testConsumer(id, stream catalog.ObjectID) *catalog.Consumer {
+	return &catalog.Consumer{
+		ID: id, Stream: stream, StreamSchema: "public", StreamName: "s", Filter: "#", StartAt: catalog.StartLatest,
+		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+	}
+}
+
+// TestDropMutations checks that the deletion of the definition of a
+// Consumer deletes the keys of its state on a Data Shard, and that of a
+// namespace deletes nothing more.
+func TestDropMutations(t *testing.T) {
+	got := dropMutations(testConsumer(11, 10))
+	span := keyspace.ConsumerStateGroupSpan(11)
+	if len(got) != 1 {
+		t.Fatalf("the drop of a consumer gives %v, want one range", got)
+	}
+	if r, ok := got[0].(logentry.TableDeleteRange); !ok || !bytes.Equal(r.Lower, span.Start) || !bytes.Equal(r.Upper, span.End) {
+		t.Errorf("the drop of a consumer gives %v, want the range [%x, %x)", got[0], span.Start, span.End)
+	}
+	if got := dropMutations(&catalog.Namespace{ID: 5}); got != nil {
+		t.Errorf("the drop of a namespace gives %v, want nothing", got)
 	}
 }

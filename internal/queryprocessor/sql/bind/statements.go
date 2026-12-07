@@ -52,9 +52,9 @@ func (kindBinders) DropTable(statements.Kind) bindFunc             { return type
 func (kindBinders) CreateStream(statements.Kind) bindFunc          { return typed((*binder).bindCreateStream) }
 func (kindBinders) AlterStream(statements.Kind) bindFunc           { return typed((*binder).bindAlterStream) }
 func (kindBinders) DropStream(statements.Kind) bindFunc            { return typed((*binder).bindDropStream) }
-func (kindBinders) CreateConsumer(statements.Kind) bindFunc        { return unbuilt }
-func (kindBinders) AlterConsumer(statements.Kind) bindFunc         { return unbuilt }
-func (kindBinders) DropConsumer(statements.Kind) bindFunc          { return unbuilt }
+func (kindBinders) CreateConsumer(statements.Kind) bindFunc        { return typed((*binder).bindCreateConsumer) }
+func (kindBinders) AlterConsumer(statements.Kind) bindFunc         { return typed((*binder).bindAlterConsumer) }
+func (kindBinders) DropConsumer(statements.Kind) bindFunc          { return typed((*binder).bindDropConsumer) }
 func (kindBinders) CreateRole(statements.Kind) bindFunc            { return unbuilt }
 func (kindBinders) DropRole(statements.Kind) bindFunc              { return unbuilt }
 func (kindBinders) Grant(statements.Kind) bindFunc                 { return unbuilt }

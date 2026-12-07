@@ -369,6 +369,28 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "cascade")
 		}
 		list("drop-stream", items...)
+	case *CreateConsumer:
+		items := []any{}
+		if n.IfNotExists {
+			items = append(items, "if-not-exists")
+		}
+		items = append(items, n.Name, "(on "+dump(n.Stream)+")")
+		if n.Settings != nil {
+			items = append(items, settings(n.Settings))
+		}
+		list("create-consumer", items...)
+	case *AlterConsumer:
+		list("alter-consumer", n.Name, settings(n.Settings))
+	case *DropConsumer:
+		items := []any{}
+		if n.IfExists {
+			items = append(items, "if-exists")
+		}
+		items = append(items, n.Name)
+		if n.Cascade {
+			items = append(items, "cascade")
+		}
+		list("drop-consumer", items...)
 	case *TruncateStream:
 		items := []any{n.Stream}
 		switch {

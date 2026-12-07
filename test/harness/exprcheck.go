@@ -37,8 +37,8 @@ const (
 // of another send of an idempotency key fails the insert of the marker with
 // UNIQUE_VIOLATION. They leave out a request with the error of a rule that
 // creates or drops a table, and the TYPE_MISMATCH of a request of the
-// worker of the changes and of a Transaction across a change that
-// committed, which the check of the online changes checks (opcheck.go).
+// worker of the changes and of a Transaction across a committed change,
+// which the check of the online changes checks (opcheck.go).
 func (c *txChecker) checkErrors() error {
 	done := c.done()
 	for i, op := range c.ops {

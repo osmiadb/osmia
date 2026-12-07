@@ -1,0 +1,256 @@
+package access
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+const dlqConsumerID = 88
+
+// dlqAt holds the time at which each event of dlqStream moved to the DLQ,
+// by its sequence number: the events 2 and 3 moved at one time, so their
+// event IDs order them.
+var dlqAt = map[uint64]int64{1: 5000, 2: 3000, 3: 3000, 4: 1000, 5: 4000}
+
+// dlqOrder is the order of the events of dlqStream in the DLQ.
+var dlqOrder = []uint64{4, 2, 3, 5, 1}
+
+// dlqEventID returns the event ID of the event seq of dlqStream.
+func dlqEventID(seq uint64) [16]byte { return [16]byte{14: 0xdd, 15: byte(seq)} }
+
+// dlqStream adds to tx the DLQ of the Consumer dlqConsumerID for the tenant
+// kt: an event for each sequence number from 1 to 5, at the position base +
+// its sequence number, whose payload has payloadBytes bytes and whose one
+// header has two bytes. The bytes of each event hold other times than its
+// value in the DLQ, so a read shows the times of the DLQ. An event of an
+// odd sequence number moved with TERM and no reason, and one of an even
+// sequence number with MAX_DELIVER and the reason "r<seq>".
+func dlqStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base uint64, payloadBytes int) {
+	t.Helper()
+	tid, has := kt.ID()
+	for seq := uint64(1); seq <= 5; seq++ {
+		id := dlqEventID(seq)
+		e := logentry.StreamEvent{EventID: id, Seq: 99, EmittedAt: 1, VisibleAt: 1, Type: "d", HasTenant: has, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
+		data, err := logentry.EncodeStreamEvent(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos := base + seq
+		tx.events[pos] = data
+		d := keyspace.ConsumerDeadLetter{
+			Event: keyspace.ConsumerEvent{
+				StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
+				Seq:            seq, EmittedAt: int64(seq) * 100, VisibleAt: int64(seq) * 200, Type: e.Type,
+			},
+			Reason: keyspace.DeadLetterTerm, DeliverCount: seq, RedriveCount: 2 * seq,
+		}
+		if seq%2 == 0 {
+			d.Reason, d.HasLastError, d.LastError = keyspace.DeadLetterMaxDeliver, true, fmt.Sprintf("r%d", seq)
+		}
+		key, err := keyspace.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.keys[string(key)] = keyspace.EncodeConsumerDeadLetter(d)
+	}
+	age, err := keyspace.ConsumerDLQAgeKey(dlqConsumerID, dlqAt[dlqOrder[0]], kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.keys[string(age)] = []byte{}
+}
+
+// newDLQTxn returns a transaction with the DLQ of dlqStream for each tenant
+// of kts, the first at the positions from 100, and the DLQ.
+func newDLQTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (schedMemTxn, DeadLetters) {
+	t.Helper()
+	tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
+	for i, kt := range kts {
+		dlqStream(t, tx, kt, 100*uint64(i+1), payloadBytes)
+	}
+	return schedMemTxn{tx}, DeadLetters{Consumer: &catalog.Consumer{ID: dlqConsumerID, Stream: pageStreamID}}
+}
+
+// An event of a DLQ has the columns of an event of a Stream, with the
+// times and the sequence number of its value in the DLQ, and then the time
+// of its move from its key, its reason, its last error, and its counts. The
+// events of a tenant are in the order of the time of their move, and of
+// their event IDs at one time.
+func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
+	kt := keyspace.ForTenant("acme")
+	tx, d := newDLQTxn(t, 1, kt)
+	var rows [][]types.Value
+	err := ScanDeadLetters(tx, nil, pageStatement(t), d, false, kt, func(values []types.Value) error {
+		rows = append(rows, values)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []uint64
+	for _, v := range rows {
+		seq := v[SeqColumn].AsUint64()
+		order = append(order, seq)
+		if len(v) != len(DeadLetterColumns()) || v[EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || v[VisibleAtColumn].AsTimestamp().Micros() != int64(seq)*200 ||
+			v[TenantColumn].AsString() != "acme" || v[DeadLetteredAtColumn].AsTimestamp().Micros() != dlqAt[seq] ||
+			v[DeliverCountColumn].AsUint64() != seq || v[RedriveCountColumn].AsUint64() != 2*seq {
+			t.Errorf("the event %d = %v, want the times, the tenant, and the counts of its key and value", seq, v)
+		}
+		reason, lastError := "TERM", types.Null()
+		if seq%2 == 0 {
+			reason, lastError = "MAX_DELIVER", types.StringValue(fmt.Sprintf("r%d", seq))
+		}
+		if v[DeadLetterReasonColumn].AsString() != reason || !types.Identical(v[LastErrorColumn], lastError) {
+			t.Errorf("the event %d has the reason %v and the last error %v, want %s and %v", seq, v[DeadLetterReasonColumn], v[LastErrorColumn], reason, lastError)
+		}
+	}
+	if !slices.Equal(order, dlqOrder) {
+		t.Errorf("the read gave the events %v, want %v", order, dlqOrder)
+	}
+	span, err := keyspace.ConsumerDLQSpan(dlqConsumerID, kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.recordedRanges) != 1 || !bytes.Equal(tx.recordedRanges[0][0], span.Start) || !bytes.Equal(tx.recordedRanges[0][1], span.End) {
+		t.Errorf("the read recorded the reads %x, want the DLQ of the tenant", tx.recordedRanges)
+	}
+}
+
+// A read of the DLQ of every tenant finds the tenants by the keys of their
+// oldest events in the DLQ, and reads the DLQ of each, recording the range
+// of the keys of the oldest events and the DLQ of each tenant.
+func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
+	a, none := keyspace.ForTenant("a"), keyspace.NoTenant()
+	tx, d := newDLQTxn(t, 1, a, none)
+	var got []string
+	err := ScanDeadLetters(tx, nil, pageStatement(t), d, true, keyspace.Tenant{}, func(values []types.Value) error {
+		tn := "NULL"
+		if v := values[TenantColumn]; !v.IsNull() {
+			tn = v.AsString()
+		}
+		got = append(got, fmt.Sprintf("%s/%d", tn, values[SeqColumn].AsUint64()))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 10 {
+		t.Errorf("the read of every tenant gave %v, want the 5 events of each of the 2 tenants", got)
+	}
+	if len(tx.recordedRanges) != 3 {
+		t.Errorf("the read recorded %d ranges, want the keys of the oldest events and the DLQ of each tenant", len(tx.recordedRanges))
+	}
+}
+
+// dlqPageOf reads a page of the DLQ of kt with ScanDeadLetterPage, ending it
+// with a lookahead after size events, and returns the sequence numbers of
+// the events that fn got.
+func dlqPageOf(t *testing.T, tx schedMemTxn, d DeadLetters, kt keyspace.Tenant, opts DeadLetterPageOptions, size int) ([]uint64, PageScanResult) {
+	t.Helper()
+	var got []uint64
+	res, err := ScanDeadLetterPage(tx, nil, pageStatement(t), d, kt, opts, func(values []types.Value, _ int) (PageAction, error) {
+		got = append(got, values[SeqColumn].AsUint64())
+		if len(got) == size {
+			return PageLookahead, nil
+		}
+		return PageContinue, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got, res
+}
+
+// The scan bound of a page of a DLQ counts the size of each event that its
+// value holds: with events of 12 bytes, a limit of 36 bytes reads three
+// events, and a limit of 35 bytes two. The first event is read whatever its
+// size, and the page reads the bytes of no event after the bound.
+func TestScanDeadLetterPageCountsTheSizeOfEachEvent(t *testing.T) {
+	for _, c := range []struct {
+		limit int64
+		want  []uint64
+	}{
+		{36, []uint64{4, 2, 3}},
+		{35, []uint64{4, 2}},
+		{1, []uint64{4}},
+	} {
+		t.Run(fmt.Sprint(c.limit), func(t *testing.T) {
+			tx, d := newDLQTxn(t, 10, keyspace.NoTenant())
+			got, res := dlqPageOf(t, tx, d, keyspace.NoTenant(), DeadLetterPageOptions{ScanLimit: c.limit}, 100)
+			if !slices.Equal(got, c.want) {
+				t.Errorf("the page has the events %v, want %v", got, c.want)
+			}
+			if !res.HasMore || !res.CutOff || res.ScannedBytes != int64(12*len(c.want)) {
+				t.Errorf("the result = %+v, want a cut off after %d bytes", res, 12*len(c.want))
+			}
+			var fetched []uint64
+			for _, pos := range tx.fetched {
+				fetched = append(fetched, pos-100)
+			}
+			if !slices.Equal(fetched, c.want) {
+				t.Errorf("the scan read the events %v, want %v", fetched, c.want)
+			}
+		})
+	}
+}
+
+// A page of a DLQ records the read of its keys from its boundary up to the
+// key that it touched last: the lookahead, the last event before a cut off,
+// or the end of the range. A boundary of dead_lettered_at and event_id
+// orders the events of one time by event ID.
+func TestScanDeadLetterPageRecordsTheTouchedSpan(t *testing.T) {
+	kt := keyspace.ForTenant("a")
+	key := func(seq uint64) []byte {
+		k, err := keyspace.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], dlqEventID(seq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	whole, err := keyspace.ConsumerDLQSpan(dlqConsumerID, kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(seq uint64) DeadLetterPageOptions {
+		return DeadLetterPageOptions{HasBoundary: true, BoundaryAt: dlqAt[seq], BoundaryID: dlqEventID(seq)}
+	}
+	with := func(o DeadLetterPageOptions, f func(*DeadLetterPageOptions)) DeadLetterPageOptions {
+		f(&o)
+		return o
+	}
+	for _, c := range []struct {
+		name  string
+		opts  DeadLetterPageOptions
+		size  int
+		want  []uint64
+		lower []byte
+		upper []byte
+	}{
+		{"forward from the start", DeadLetterPageOptions{}, 100, dlqOrder, whole.Start, whole.End},
+		{"forward after a boundary", at(2), 2, []uint64{3, 5}, keyAfter(key(2)), keyAfter(key(1))},
+		{"forward at a boundary", with(at(3), func(o *DeadLetterPageOptions) { o.Inclusive = true }), 2, []uint64{3, 5}, key(3), keyAfter(key(1))},
+		{"forward to the end", at(5), 5, []uint64{1}, keyAfter(key(5)), whole.End},
+		{"forward cut off", with(at(4), func(o *DeadLetterPageOptions) { o.ScanLimit = 24 }), 5, []uint64{2, 3}, keyAfter(key(4)), keyAfter(key(3))},
+		{"reverse before a boundary", with(at(1), func(o *DeadLetterPageOptions) { o.Reverse = true }), 2, []uint64{5, 3}, key(2), key(1)},
+		{"reverse at a boundary", with(at(1), func(o *DeadLetterPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{1, 5}, key(3), keyAfter(key(1))},
+		{"reverse to the start", with(at(3), func(o *DeadLetterPageOptions) { o.Reverse = true }), 5, []uint64{2, 4}, whole.Start, key(3)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tx, d := newDLQTxn(t, 10, kt)
+			got, _ := dlqPageOf(t, tx, d, kt, c.opts, c.size)
+			if !slices.Equal(got, c.want) {
+				t.Fatalf("the page has the events %v, want %v", got, c.want)
+			}
+			if len(tx.recordedRanges) != 1 || !bytes.Equal(tx.recordedRanges[0][0], c.lower) || !bytes.Equal(tx.recordedRanges[0][1], c.upper) {
+				t.Errorf("the page recorded the reads %x, want [%x %x]", tx.recordedRanges, c.lower, c.upper)
+			}
+		})
+	}
+}

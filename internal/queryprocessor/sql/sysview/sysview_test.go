@@ -223,7 +223,8 @@ func read(t *testing.T, v systemviews.View, c *Context) []string {
 }
 
 // literal returns the value x as SQL writes it: NULL, TRUE, FALSE, an
-// integer, a string in quotes, or an Array.
+// integer, a string in quotes, or an Array. An INTERVAL and a TIMESTAMP are
+// their microseconds, and a UUID its text.
 func literal(t *testing.T, x types.Value) string {
 	t.Helper()
 	//exhaustive:ignore
@@ -239,6 +240,12 @@ func literal(t *testing.T, x types.Value) string {
 		return fmt.Sprint(x.AsUint64())
 	case types.String:
 		return "'" + strings.ReplaceAll(x.AsString(), "'", "''") + "'"
+	case types.Interval:
+		return fmt.Sprintf("INTERVAL %d µs", x.AsInterval().Micros())
+	case types.Timestamp:
+		return fmt.Sprintf("TIMESTAMP %d µs", x.AsTimestamp().Micros())
+	case types.UUID:
+		return "UUID '" + x.AsUUID().String() + "'"
 	case types.Array:
 		elems := make([]string, len(x.Elems()))
 		for i, e := range x.Elems() {
@@ -250,16 +257,19 @@ func literal(t *testing.T, x types.Value) string {
 	return ""
 }
 
-// The server reads the views of system.server, of the definitions, and of
-// the Streams, and no other view of the list.
+// The server reads the views of system.server, of the definitions, of the
+// Streams, and of the Consumers, and no other view of the list.
 func TestTheServerBuildsTheViewsOfTheServerAndOfTheDefinitions(t *testing.T) {
-	built := []systemviews.View{systemviews.Server, systemviews.Schemas, systemviews.Tables, systemviews.TableTenants, systemviews.Columns, systemviews.Indexes, systemviews.Constraints, systemviews.Streams, systemviews.StreamTenants}
+	built := []systemviews.View{
+		systemviews.Server, systemviews.Schemas, systemviews.Tables, systemviews.TableTenants, systemviews.Columns, systemviews.Indexes, systemviews.Constraints,
+		systemviews.Streams, systemviews.StreamTenants, systemviews.Consumers, systemviews.ConsumerTenants, systemviews.Inflight,
+	}
 	for _, v := range systemviews.All() {
 		if got, want := Built(v), slices.Contains(built, v); got != want {
 			t.Errorf("Built(%s) = %v, want %v", v, got, want)
 		}
 	}
-	err := Read(systemviews.Consumers, newState().context(t, ""), func([]types.Value) error { return nil })
+	err := Read(systemviews.Jobs, newState().context(t, ""), func([]types.Value) error { return nil })
 	if err == nil {
 		t.Error("a read of a view that the server does not build succeeded")
 	}

@@ -67,7 +67,8 @@ func TestASetOfRangesHoldsTheKeysOfEachRange(t *testing.T) {
 // historyMetrics records the last size of the history.
 type historyMetrics struct{ size int64 }
 
-func (m *historyMetrics) TxHistorySize(bytes int64) { m.size = bytes }
+func (m *historyMetrics) TxHistorySize(bytes int64)              { m.size = bytes }
+func (m *historyMetrics) ConsumerCounted(uint64, ConsumerCounts) {}
 
 // The history keeps its size within its budget: after each entry, it drops
 // the oldest entries while the size is over the budget, and reports the size

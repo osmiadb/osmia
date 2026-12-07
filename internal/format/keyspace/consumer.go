@@ -649,6 +649,9 @@ type ConsumerInflight struct {
 	// deliveries.
 	DueAt        int64
 	RetryWaiting bool
+	// DeliveredAt is the leader time of the last delivery of the event, in
+	// microseconds since the Unix epoch.
+	DeliveredAt int64
 	// AckWaitMicros is the ack_wait of the delivery, as the Consumer had it
 	// when it delivered the event, and Token the token of its receipt.
 	AckWaitMicros int64
@@ -671,7 +674,7 @@ type ConsumerInflight struct {
 // or waiting for a redelivery.
 func EncodeConsumerInflight(f ConsumerInflight) []byte {
 	v := appendConsumerEvent(nil, f.Event)
-	v = appendTime(appendTime(v, f.DueAt), f.AckWaitMicros)
+	v = appendTime(appendTime(appendTime(v, f.DueAt), f.AckWaitMicros), f.DeliveredAt)
 	for _, n := range []uint64{f.Token, f.DeliverCount, f.RedriveCount} {
 		v = binary.BigEndian.AppendUint64(v, n)
 	}
@@ -690,9 +693,9 @@ func EncodeConsumerInflight(f ConsumerInflight) []byte {
 func DecodeConsumerInflight(value []byte) (ConsumerInflight, error) {
 	r := fieldReader{rest: value, what: "an event in delivery"}
 	f := ConsumerInflight{Event: r.consumerEvent()}
-	v := r.fixed(5 * 8)
-	f.DueAt, f.AckWaitMicros = decodeTime(v), decodeTime(v[8:])
-	f.Token, f.DeliverCount, f.RedriveCount = binary.BigEndian.Uint64(v[16:]), binary.BigEndian.Uint64(v[24:]), binary.BigEndian.Uint64(v[32:])
+	v := r.fixed(6 * 8)
+	f.DueAt, f.AckWaitMicros, f.DeliveredAt = decodeTime(v), decodeTime(v[8:]), decodeTime(v[16:])
+	f.Token, f.DeliverCount, f.RedriveCount = binary.BigEndian.Uint64(v[24:]), binary.BigEndian.Uint64(v[32:]), binary.BigEndian.Uint64(v[40:])
 	flags := r.flags(consumerFromRedriveFlag | consumerRetryWaitingFlag)
 	f.FromRedrive, f.RetryWaiting = flags&consumerFromRedriveFlag != 0, flags&consumerRetryWaitingFlag != 0
 	f.HasLastError, f.LastError = r.optional()

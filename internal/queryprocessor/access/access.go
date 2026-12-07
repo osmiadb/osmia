@@ -31,7 +31,9 @@
 // event, which the transaction keeps until its commit, reads the events of
 // a Stream through the keys of its indexes, and writes the definitions of
 // the Streams. streampage.go reads a page of the events of one tenant in the
-// order of seq.
+// order of seq. deadletters.go reads the events in the DLQ of a Consumer,
+// and consumers_view.go the counts of the Consumers that the system views
+// and the metrics show.
 //
 // Single-column bitmap indexes and internal monotonic row IDs are maintained
 // through BitmapTxn (ApplyBitmap), evaluated with 3-valued (True, False)

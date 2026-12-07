@@ -688,6 +688,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		n.o.Metrics.ObserveSnapshots(n.oldestSnapshotAge)
 		n.o.Metrics.ObserveCatalog(metaProc.CatalogVersions, metaProc.CatalogBytes)
 		n.o.Metrics.ObserveStreams(n.streamMetrics)
+		n.o.Metrics.ObserveConsumers(n.consumerMetrics)
 	}
 	n.leader = metaProc
 	n.removeExpiredRecords(metaProc)
@@ -1142,7 +1143,7 @@ func makeDataDir(fsys vfs.FS, dir string) error {
 }
 
 func (n *Node) server() sysview.Server {
-	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit}
+	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumerWorkers}
 	if !n.o.InMemory {
 		fsys, dir := n.o.FS, n.o.Dir
 		s.DiskFree = func() (uint64, error) {

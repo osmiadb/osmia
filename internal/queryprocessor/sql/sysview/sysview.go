@@ -38,8 +38,8 @@
 //
 // The readers are in files by area: server.go reads system.server,
 // definitions.go the views of the namespaces, the tables, and their
-// columns, indexes, and constraints, and streams.go the views of the
-// Streams.
+// columns, indexes, and constraints, streams.go the views of the Streams,
+// and consumers.go the views of the Consumers.
 package sysview
 
 import (
@@ -120,6 +120,10 @@ type Server struct {
 	// in bytes. It is nil for a server in memory, which has no data
 	// directory.
 	DiskFree func() (uint64, error)
+	// ConsumerWorkers returns the number of the Consume streams that are
+	// connected to the Consumer id. It is nil for a server that connects
+	// none.
+	ConsumerWorkers func(id catalog.ObjectID) uint64
 }
 
 // Reader reads the rows of a view in a Context, each as its values in the
@@ -222,15 +226,15 @@ func (handlers) StreamTenants(systemviews.View) systemviews.Reader[*Context, sys
 }
 
 func (handlers) Consumers(systemviews.View) systemviews.Reader[*Context, systemviews.ConsumersRow[types.Value]] {
-	return nil
+	return readConsumers
 }
 
 func (handlers) ConsumerTenants(systemviews.View) systemviews.Reader[*Context, systemviews.ConsumerTenantsRow[types.Value]] {
-	return nil
+	return readConsumerTenants
 }
 
 func (handlers) Inflight(systemviews.View) systemviews.Reader[*Context, systemviews.InflightRow[types.Value]] {
-	return nil
+	return readInflight
 }
 
 func (handlers) Jobs(systemviews.View) systemviews.Reader[*Context, systemviews.JobsRow[types.Value]] {

@@ -1266,7 +1266,7 @@ type OsmiaConsumerInflightEventsMetric struct {
 // RegisterOsmiaConsumerInflightEvents registers the gauge osmia_consumer_inflight_events in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaConsumerInflightEvents() (*OsmiaConsumerInflightEventsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_inflight_events", Help: "The number of events in processing"}, []string{"schema_name", "consumer_name"})
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_inflight_events", Help: "The number of events in processing"}, []string{"schema_name", "consumer_name", "shard_id"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -1274,8 +1274,8 @@ func (r *Registry) RegisterOsmiaConsumerInflightEvents() (*OsmiaConsumerInflight
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaConsumerInflightEventsMetric) Set(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Set(n)
+func (m *OsmiaConsumerInflightEventsMetric) Set(schemaName, consumerName, shardID string, n float64) {
+	m.v.WithLabelValues(schemaName, consumerName, shardID).Set(n)
 }
 
 // RegisterOsmiaConsumerInflightEventsFunc registers the gauge osmia_consumer_inflight_events in r.
@@ -1283,9 +1283,9 @@ func (m *OsmiaConsumerInflightEventsMetric) Set(schemaName, consumerName string,
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerInflightEventsFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_inflight_events", "The number of events in processing", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
+func (r *Registry) RegisterOsmiaConsumerInflightEventsFunc(f func(add func(schemaName, consumerName, shardID string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_inflight_events", "The number of events in processing", []string{"schema_name", "consumer_name", "shard_id"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(schemaName, consumerName, shardID string, n float64) { add(n, schemaName, consumerName, shardID) })
 	}})
 }
 

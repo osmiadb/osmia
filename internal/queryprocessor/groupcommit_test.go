@@ -6,6 +6,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -131,6 +132,8 @@ func (m *recordedMetrics) TxHistoryLimitConflicted(kind string) {
 	defer m.mu.Unlock()
 	m.limited[kind]++
 }
+
+func (m *recordedMetrics) ConsumerCounted(uint64, adjudicator.ConsumerCounts) {}
 
 func (m *recordedMetrics) TxHistorySize(bytes int64) {
 	m.mu.Lock()

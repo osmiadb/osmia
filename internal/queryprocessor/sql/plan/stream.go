@@ -82,19 +82,7 @@ func buildStreamScan(s bind.Stream, at int, where *bind.Expr, place Place) *Stre
 	scan := &StreamScan{Stream: s, At: at}
 	conds := terms(where)
 	if s.Every {
-		for _, x := range conds {
-			switch {
-			case x.Form == bind.FormIsNull && streamColumn(x.Args[0], place, access.TenantColumn):
-				scan.Pinned, scan.TenantNull = true, true
-			case x.Form == bind.FormCompare && x.Op == syntax.OpEq:
-				if v, ok := compared(x, place, access.TenantColumn); ok {
-					scan.Pinned, scan.Tenant = true, v
-				}
-			}
-			if scan.Pinned {
-				break
-			}
-		}
+		scan.Pinned, scan.TenantNull, scan.Tenant = pinnedTenant(conds, place)
 		if !scan.Pinned {
 			return scan
 		}
@@ -109,6 +97,24 @@ func buildStreamScan(s bind.Stream, at int, where *bind.Expr, place Place) *Stre
 		scan.ByTime, scan.Lower, scan.Upper = true, timeLower, timeUpper
 	}
 	return scan
+}
+
+// pinnedTenant returns how the terms conds make a read of the events of
+// every tenant, of the item of FROM at place, a read of one tenant: pinned
+// is true when a term is tenant IS NULL, and then null is true, or tenant =
+// <value> with a value that is fixed for the scan, which tenant is.
+func pinnedTenant(conds []*bind.Expr, place Place) (pinned, null bool, tenant *bind.Expr) {
+	for _, x := range conds {
+		switch {
+		case x.Form == bind.FormIsNull && streamColumn(x.Args[0], place, access.TenantColumn):
+			return true, true, nil
+		case x.Form == bind.FormCompare && x.Op == syntax.OpEq:
+			if v, ok := compared(x, place, access.TenantColumn); ok {
+				return true, false, v
+			}
+		}
+	}
+	return false, false, nil
 }
 
 // streamColumn reports whether x is the column pos of the events of the

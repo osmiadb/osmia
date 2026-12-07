@@ -56,10 +56,63 @@ func (c *codecs) compress(b, raw []byte) []byte {
 	return e.EncodeAll(raw, b)
 }
 
-// decompress returns the n bytes of the zstd frame src. It allocates the n
-// bytes before it reads, and fails when the frame holds another number of
-// bytes. The caller checks n against the bounds of the format first.
+// zstdBlockMax is the largest decompressed size of a zstd block.
+const zstdBlockMax = 1 << 17
+
+// decompress returns the n bytes of the zstd frame src. It checks the frame
+// header and block structure before it allocates the n bytes, and fails when
+// the frame holds another number of bytes. The caller checks n against the
+// bounds of the format first.
 func (c *codecs) decompress(src []byte, n int) ([]byte, error) {
+	if n < 0 || n > chunkRawMax {
+		return nil, fmt.Errorf("a column chunk has %d raw bytes, outside 0 to %d", n, chunkRawMax)
+	}
+	var h zstd.Header
+	rem, err := h.DecodeAndStrip(src)
+	if err != nil {
+		return nil, fmt.Errorf("decompress a column chunk of %d bytes: %w", n, err)
+	}
+	if h.Skippable || h.DictionaryID != 0 || (h.HasFCS && h.FrameContentSize != uint64(n)) {
+		return nil, fmt.Errorf("a column chunk header does not declare %d raw bytes", n)
+	}
+	var maxOut uint64
+	for {
+		if len(rem) < 3 {
+			return nil, fmt.Errorf("a column chunk of %d bytes ends before a block", n)
+		}
+		bh := uint32(rem[0]) | uint32(rem[1])<<8 | uint32(rem[2])<<16
+		rem = rem[3:]
+		last := bh&1 != 0
+		btype := (bh >> 1) & 3
+		bsize := int(bh >> 3)
+		var need int
+		var blockMax uint64
+		switch btype {
+		case 0:
+			need, blockMax = bsize, uint64(bsize)
+		case 1:
+			need, blockMax = 1, uint64(bsize)
+		case 2:
+			need, blockMax = bsize, zstdBlockMax
+		default:
+			return nil, fmt.Errorf("a column chunk of %d bytes has a reserved block type", n)
+		}
+		if bsize > zstdBlockMax || need > len(rem) {
+			return nil, fmt.Errorf("a column chunk of %d bytes ends before its block data", n)
+		}
+		rem = rem[need:]
+		maxOut += blockMax
+		if last {
+			break
+		}
+	}
+	wantTrail := 0
+	if h.HasCheckSum {
+		wantTrail = 4
+	}
+	if len(rem) != wantTrail || maxOut < uint64(n) {
+		return nil, fmt.Errorf("a column chunk of %d bytes does not hold %d raw bytes", n, n)
+	}
 	d := c.decoders.Get().(*zstd.Decoder)
 	defer c.decoders.Put(d)
 	out, err := d.DecodeAll(src, make([]byte, 0, n))

@@ -65,6 +65,9 @@ func appendSegmentHeader(b []byte, h segmentHeader) []byte {
 // decodeSegmentHeader reads the header of a segment of the generation gen at
 // the start of b, which has segmentHeaderSize bytes.
 func decodeSegmentHeader(b []byte, gen uint32) (segmentHeader, error) {
+	if len(b) != segmentHeaderSize {
+		return segmentHeader{}, fmt.Errorf("the header of the segment has %d bytes, want %d", len(b), segmentHeaderSize)
+	}
 	switch {
 	case !bytes.Equal(b[:8], segmentMagic[:]):
 		return segmentHeader{}, errors.New("the file does not start with the magic bytes of a segment")
@@ -139,8 +142,10 @@ type recordReader struct {
 }
 
 func newRecordReader(f vfs.File, path string, size int64) *recordReader {
+	body := max(size-segmentHeaderSize, 0)
+	bufSize := int(min(max(body, 16), readBufferSize))
 	return &recordReader{
-		r:    bufio.NewReaderSize(io.NewSectionReader(f, segmentHeaderSize, size-segmentHeaderSize), readBufferSize),
+		r:    bufio.NewReaderSize(io.NewSectionReader(f, segmentHeaderSize, body), bufSize),
 		path: path, off: segmentHeaderSize, size: size,
 	}
 }

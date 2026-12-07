@@ -61,7 +61,9 @@ func appendInts(b []byte, vs []uint64) []byte {
 
 // readInts reads n integers from b, which holds exactly their encoding.
 func readInts(b []byte, n int, out []uint64) ([]uint64, error) {
-	out = out[:0]
+	if n < 0 {
+		return nil, fmt.Errorf("the integers have the count %d, which is negative", n)
+	}
 	if len(b) == 0 {
 		return nil, fmt.Errorf("the integers have no mode")
 	}
@@ -71,10 +73,23 @@ func readInts(b []byte, n int, out []uint64) ([]uint64, error) {
 		if len(b) != 8*n {
 			return nil, fmt.Errorf("the %d fixed integers have %d bytes, and they have %d", n, len(b), 8*n)
 		}
+		if cap(out) < n {
+			out = make([]uint64, 0, n)
+		} else {
+			out = out[:0]
+		}
 		for i := range n {
 			out = append(out, binary.LittleEndian.Uint64(b[8*i:]))
 		}
 	case intDelta:
+		if len(b) < n {
+			return nil, fmt.Errorf("the %d integers of differences end early", n)
+		}
+		if cap(out) < n {
+			out = make([]uint64, 0, n)
+		} else {
+			out = out[:0]
+		}
 		var prev uint64
 		for range n {
 			z, m := binary.Uvarint(b)
@@ -135,13 +150,18 @@ func appendStrings(b []byte, vs [][]byte, dict bool) []byte {
 // readStrings reads n strings from b, which holds exactly their encoding.
 // The strings point into b.
 func readStrings(b []byte, n int, out [][]byte) ([][]byte, error) {
-	out = out[:0]
+	if n < 0 {
+		return nil, fmt.Errorf("the strings have the count %d, which is negative", n)
+	}
 	if len(b) == 0 {
 		return nil, fmt.Errorf("the strings have no mode")
 	}
 	mode, b := b[0], b[1:]
 	switch mode {
 	case strPlain:
+		if len(b) < n {
+			return nil, fmt.Errorf("the lengths of %d strings end early", n)
+		}
 		lengths := make([]uint64, 0, n)
 		var total uint64
 		for range n {
@@ -151,10 +171,18 @@ func readStrings(b []byte, n int, out [][]byte) ([][]byte, error) {
 			}
 			b = b[m:]
 			total += l
+			if total > uint64(len(b)) {
+				return nil, fmt.Errorf("the %d strings have %d bytes, fewer than %d", n, len(b), total)
+			}
 			lengths = append(lengths, l)
 		}
 		if total != uint64(len(b)) {
 			return nil, fmt.Errorf("the %d strings have %d bytes, and their lengths sum to %d", n, len(b), total)
+		}
+		if cap(out) < n {
+			out = make([][]byte, 0, n)
+		} else {
+			out = out[:0]
 		}
 		for _, l := range lengths {
 			out = append(out, b[:l:l])
@@ -166,6 +194,9 @@ func readStrings(b []byte, n int, out [][]byte) ([][]byte, error) {
 			return nil, fmt.Errorf("the dictionary of %d strings has no valid size", n)
 		}
 		b = b[m:]
+		if uint64(len(b)) < d+1 {
+			return nil, fmt.Errorf("the dictionary of %d strings ends early", n)
+		}
 		dict := make([][]byte, 0, d)
 		for range d {
 			l, m := binary.Uvarint(b)
@@ -179,9 +210,14 @@ func readStrings(b []byte, n int, out [][]byte) ([][]byte, error) {
 			return nil, fmt.Errorf("the dictionary of %d strings has no width of its indexes", n)
 		}
 		width := b[0]
-		ids, err := readPacked(b[1:], n, width, make([]uint64, 0, n))
+		ids, err := readPacked(b[1:], n, width, nil)
 		if err != nil {
 			return nil, err
+		}
+		if cap(out) < n {
+			out = make([][]byte, 0, n)
+		} else {
+			out = out[:0]
 		}
 		for _, id := range ids {
 			if id >= d {
@@ -208,7 +244,7 @@ func appendBits(b []byte, vs []bool) []byte {
 
 // readBits reads n bits from b, which holds exactly their bytes.
 func readBits(b []byte, n int) ([]bool, error) {
-	u, err := readPacked(b, n, 1, make([]uint64, 0, n))
+	u, err := readPacked(b, n, 1, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -282,9 +318,12 @@ func readValues(kind uint8, raw []byte, n int) ([][]byte, error) {
 // decodeValues reads the canonical payloads of n values of the kind kind
 // from raw.
 func decodeValues(kind uint8, raw []byte, n int) ([][]byte, error) {
+	if n < 0 {
+		return nil, fmt.Errorf("the values have the count %d, which is negative", n)
+	}
 	switch kind {
 	case kindInt64, kindTimestamp, kindDate, kindInterval:
-		vs, err := readInts(raw, n, make([]uint64, 0, n))
+		vs, err := readInts(raw, n, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -295,7 +334,7 @@ func decodeValues(kind uint8, raw []byte, n int) ([][]byte, error) {
 			return buf[start:len(buf):len(buf)]
 		}), nil
 	case kindUint64:
-		vs, err := readInts(raw, n, make([]uint64, 0, n))
+		vs, err := readInts(raw, n, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -306,7 +345,7 @@ func decodeValues(kind uint8, raw []byte, n int) ([][]byte, error) {
 			return buf[start:len(buf):len(buf)]
 		}), nil
 	case kindFloat64:
-		vs, err := readFloats(raw, n, make([]uint64, 0, n))
+		vs, err := readFloats(raw, n, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -338,7 +377,7 @@ func decodeValues(kind uint8, raw []byte, n int) ([][]byte, error) {
 			return boolFalse
 		}), nil
 	}
-	return readStrings(raw, n, make([][]byte, 0, n))
+	return readStrings(raw, n, nil)
 }
 
 // The payloads of the BOOL values.

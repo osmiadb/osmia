@@ -224,6 +224,19 @@ func ZoneKey(kind uint8, payload []byte) ([]byte, bool) {
 	return nil, false
 }
 
+// posZeroPayload is the canonical big-endian payload of FLOAT64 +0.0.
+var posZeroPayload = []byte{0, 0, 0, 0, 0, 0, 0, 0}
+
+// filterKey returns the key that a Binary Fuse Filter hashes for the payload p
+// of a column of the kind kind. For FLOAT64, -0 and 0 compare equal, so -0
+// maps to +0.
+func filterKey(kind uint8, p []byte) []byte {
+	if kind == kindFloat64 && len(p) == 8 && p[0] == 0x80 && binary.BigEndian.Uint64(p) == uint64(1)<<63 {
+		return posZeroPayload
+	}
+	return p
+}
+
 // ordered reports whether the values of the kind kind have an order, so
 // that a zone map holds their lowest and highest values.
 func ordered(kind uint8) bool {

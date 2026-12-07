@@ -51,9 +51,10 @@ type conflictError struct {
 // for a structured Emit. A batch sends its parts in one request, so the
 // index tells the client which part it is. An interactive transaction sends
 // one statement at a time, and its errors have no index: b is nil. The read
-// of a definition has the object alone. The read of a Stream has no key,
-// and has rangeColumns also when nothing narrows its range, as the empty
-// string.
+// of a definition has the object alone. The read of the events of a Stream
+// has no key, and has rangeColumns also when nothing narrows its range, as
+// the empty string. The read of an event name of a Stream has the kind of
+// its key alone, as EXPLAIN shows no row for it.
 func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 	var fields []dberr.FieldValue
 	if b != nil && r.InStep {
@@ -75,6 +76,10 @@ func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 		dberr.Field(reasons.MetadataObjectName, n.Schema+"."+n.Object))
 	if n.Definition || !n.Stream && n.KeyType == "" {
 		return fields
+	}
+	if n.Stream && n.KeyType != "" {
+		//msgcheck:allow the kind of a key is a constant
+		return append(fields, dberr.Field(reasons.MetadataKeyType, n.KeyType))
 	}
 	if n.Stream {
 		//msgcheck:allow the names of columns are allowed in an error
@@ -111,8 +116,11 @@ func conflictRead(r txn.Conflicted) string {
 	n := r.Name
 	if n.Stream {
 		stream := "the stream " + n.Schema + "." + n.Object
-		if n.Definition {
+		switch {
+		case n.Definition:
 			return "the definition of " + stream
+		case n.KeyType == txn.KeyTypeEventName:
+			return "the read of an event name of " + stream
 		}
 		return "the read of the events of " + stream
 	}

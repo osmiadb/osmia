@@ -597,7 +597,7 @@ func (q *queryRead) Cancel(keyspace.Receipt) error {
 }
 
 // CancelNamed cancels no event, because a query writes nothing.
-func (q *queryRead) CancelNamed(catalog.ObjectID, keyspace.Tenant, string) (bool, error) {
+func (q *queryRead) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
 	q.wroteOnce()
 	return false, q.wrote()
 }

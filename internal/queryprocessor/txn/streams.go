@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -147,8 +148,9 @@ type Emitted struct {
 // When e has a name that a scheduled event of its tenant in the Stream has,
 // as t sees it, Emit fails with NAMED_EVENT_EXISTS, or, when sch ignores the
 // conflict, returns Ignored and adds nothing. The check records the read of
-// the key of the name, with no source. The event holds its name for the
-// later EMITs of t when sch can leave it scheduled at the commit.
+// the key of the name through an eventNameRead of the Stream. The event
+// holds its name for the later EMITs of t when sch can leave it scheduled at
+// the commit.
 func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
 	tn := eventTenant(e.HasTenant, e.Tenant)
 	var nameKey, idKey []byte
@@ -160,7 +162,7 @@ func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch 
 		if idKey, err = keyspace.StreamSchedByIDKey(uint64(id), tn, e.EventID); err != nil {
 			return Emitted{}, err
 		}
-		taken, err := t.nameTaken(id, tn, nameKey)
+		taken, err := t.nameTaken(id, tn, nameKey, eventNameOf(name))
 		switch {
 		case err != nil:
 			return Emitted{}, err
@@ -212,9 +214,9 @@ func (t *Tx) mayBeScheduled(sch commitrequest.Schedule) bool {
 // id has the name whose key is key, as t sees it: an event of an EMIT of t
 // with the name, or else the event of the snapshot with the name, unless a
 // CANCEL of t names the event. It reads the key on the snapshot when no
-// event of t holds the name.
-func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte) (bool, error) {
-	_, _, taken, err := t.namedEvent(id, tn, key)
+// event of t holds the name, through the source src.
+func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src Source) (bool, error) {
+	_, _, taken, err := t.namedEvent(id, tn, key, src)
 	return taken, err
 }
 
@@ -222,13 +224,13 @@ func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte) (boo
 // with the name whose key is key, as nameTaken finds it. own is true when t
 // emitted the event; otherwise the receipt of ev has no token. found is
 // false when no such event is scheduled, as t sees it.
-func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte) (ev namedEvent, own, found bool, err error) {
+func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src Source) (ev namedEvent, own, found bool, err error) {
 	if ev, ok := t.names.named[string(key)]; ok {
 		if _, gone := t.names.canceled[ev.idKey]; !gone {
 			return ev, true, true, nil
 		}
 	}
-	value, found, err := t.Get(nil, key)
+	value, found, err := t.Get(src, key)
 	if err != nil || !found {
 		return namedEvent{}, false, false, err
 	}
@@ -281,25 +283,28 @@ func (t *Tx) Cancel(r keyspace.Receipt) error {
 }
 
 // CancelNamed deletes at the commit of t the scheduled event of the tenant
-// tn of the Stream id with the name name, as Cancel does with its receipt,
+// tn of the Stream id, whose name with its namespace is stream, with the
+// name name, as Cancel does with its receipt,
 // and reports whether such an event is scheduled, as t sees it: an event
 // that an EMIT of t gave the name, or else the event with the name at the
 // snapshot. It finds no event that a CANCEL of t names. For an event at the
 // snapshot, it reads the key of the name and the key of the event by its
 // ID, which holds the token of the receipt, so a commit after the snapshot
 // that adds, cancels, extends, or makes visible an event with the name is a
-// conflict of t.
-func (t *Tx) CancelNamed(id catalog.ObjectID, tn keyspace.Tenant, name string) (bool, error) {
+// conflict of t. Both reads are the read of the event name of the Stream,
+// as for an EMIT.
+func (t *Tx) CancelNamed(id catalog.ObjectID, stream string, tn keyspace.Tenant, name string) (bool, error) {
 	key, err := keyspace.StreamSchedByNameKey(uint64(id), tn, name)
 	if err != nil {
 		return false, err
 	}
-	ev, own, found, err := t.namedEvent(id, tn, key)
+	src := eventNameOf(stream)
+	ev, own, found, err := t.namedEvent(id, tn, key, src)
 	if err != nil || !found {
 		return false, err
 	}
 	if !own {
-		value, found, err := t.Get(nil, []byte(ev.idKey))
+		value, found, err := t.Get(src, []byte(ev.idKey))
 		if err != nil {
 			return false, err
 		}
@@ -313,6 +318,28 @@ func (t *Tx) CancelNamed(id catalog.ObjectID, tn keyspace.Tenant, name string) (
 		ev.receipt.Token = sched.Token
 	}
 	return true, t.Cancel(ev.receipt)
+}
+
+// KeyTypeEventName is the kind of the key of the read of the name of a
+// scheduled event, which an EMIT with a name and a CANCEL by name make.
+// EXPLAIN shows no row for the read: a conflict names it by the Stream and
+// this kind alone.
+const KeyTypeEventName = "EVENT_NAME"
+
+// eventNameRead is the source of the reads of the keys of the names of the
+// scheduled events of the Stream with the namespace schema and the name
+// object.
+type eventNameRead struct{ schema, object string }
+
+// eventNameOf returns the source of the reads of the event names of the
+// Stream whose name with its namespace is stream.
+func eventNameOf(stream string) eventNameRead {
+	i := strings.LastIndexByte(stream, '.')
+	return eventNameRead{schema: stream[:max(i, 0)], object: stream[i+1:]}
+}
+
+func (r eventNameRead) ReadName() ReadName {
+	return ReadName{Stream: true, Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
 }
 
 // eventTenant returns the tenant of an event with the tenant ID tenant, or

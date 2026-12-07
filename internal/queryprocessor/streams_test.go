@@ -191,6 +191,20 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 	}
 }
 
+// The message of TX_CONFLICT names the read of an event name as the read
+// of an event name of its Stream, apart from a read of its events, and its
+// metadata has the kind of the key and no range columns or path.
+func TestTheConflictOfAReadOfAnEventNameNamesTheEventName(t *testing.T) {
+	r := txn.Conflicted{Named: true, Name: txn.ReadName{Stream: true, Schema: "public", Object: "s", KeyType: txn.KeyTypeEventName}}
+	if got, want := conflictRead(r), "the read of an event name of the stream public.s"; got != want {
+		t.Errorf("the read of an event name is named %q, want %q", got, want)
+	}
+	want := map[string]string{"objectType": "stream", "objectName": "public.s", "keyType": "EVENT_NAME"}
+	if got := metadataOf(t, dberr.New(reasons.TxConflict, "", conflictFields(r, nil)...)); !maps.Equal(got, want) {
+		t.Errorf("the metadata of the conflict = %v, want %v", got, want)
+	}
+}
+
 // PURGE TENANT deletes the events of its tenant in each Stream of the
 // catalog of its commit: a Stream that another transaction created after the
 // snapshot, and to which it emitted events of the tenant, loses them too.

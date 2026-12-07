@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -49,6 +50,28 @@ func CheckAppend(i, n int, a logentry.ColumnarAppend) (*Append, error) {
 		out.Rows[j] = Row{Tenant: a.Tenant, Time: a.Timestamps[j], Seq: a.FirstSeq + uint64(j), Value: canon}
 	}
 	return out, nil
+}
+
+// CheckAlter checks a, the mutation i of n: the rules of
+// logentry.CheckColumnarAlterTable, and the value of the rows from before
+// each column, which is the canonical payload of a value of the kind of the
+// column, of at most RowValueMax bytes.
+func CheckAlter(i, n int, a logentry.ColumnarAlterTable) error {
+	if err := logentry.CheckColumnarAlterTable(i, n, a); err != nil {
+		return err
+	}
+	for _, c := range a.Columns {
+		if !c.HasOriginDefault {
+			continue
+		}
+		if len(c.OriginDefault) > RowValueMax {
+			return fmt.Errorf("mutation %d of %d gives the column %d of the Append-Only table %d a value of %d bytes in the rows from before it, more than the %d bytes of a row", i, n, c.ColumnID, a.TableID, len(c.OriginDefault), RowValueMax)
+		}
+		if err := checkPayload(c.Kind, c.OriginDefault); err != nil {
+			return fmt.Errorf("mutation %d of %d gives the column %d of the Append-Only table %d a value in the rows from before it: %w", i, n, c.ColumnID, a.TableID, err)
+		}
+	}
+	return nil
 }
 
 // CheckAppends reports why the appends apps of one entry cannot go into the
@@ -162,7 +185,11 @@ func (t *Txn) Append(a *Append) {
 // entries before the Txn leave the snapshots at its LSN and after it. A
 // part that holds only such rows leaves at once. A part that also holds
 // other rows keeps them: the Txn writes a tombstone of the tenant, which
-// hides the rows until a rewrite of the part drops them.
+// hides the rows until a rewrite of the part drops them. A deletion of the
+// whole table also deletes the layout of the table: no part is left that
+// lacks a column, and the appends after it carry the columns of the table.
+// A snapshot before the deletion still reads the layout in its view of the
+// KV Store, as it reads the parts.
 func (t *Txn) Delete(d logentry.ColumnarDelete) {
 	m := mark{lsn: t.lsn, table: d.TableID, kind: markTable}
 	if d.HasTenant {
@@ -192,6 +219,10 @@ func (t *Txn) Delete(d logentry.ColumnarDelete) {
 			t.deleteTomb(tb)
 		}
 		delete(h.tombs, d.TableID)
+		if _, ok := h.layouts[d.TableID]; ok {
+			t.writes = append(t.writes, kvWrite{key: keyspace.ColumnarTableKey(d.TableID)})
+			delete(h.layouts, d.TableID)
+		}
 		return
 	}
 	need := false
@@ -244,21 +275,107 @@ func (t *Txn) Expire(x logentry.ExpireColumnarParts) {
 		}
 	}
 	if len(tb.Days) > 0 {
-		// An earlier expiry of the table in the same entry has the key of
-		// the same table, no tenant, and LSN: the tombstone takes the days
-		// of both.
-		i := slices.IndexFunc(h.tombs[x.TableID], func(o Tombstone) bool { return !o.HasTenant && o.LSN == t.lsn })
-		if i >= 0 {
-			tb.Days = mergeDays(h.tombs[x.TableID][i].Days, tb.Days)
-			h.tombs[x.TableID][i] = tb
-		} else {
-			h.tombs[x.TableID] = append(h.tombs[x.TableID], tb)
-		}
-		key, value := t.tombKV(tb)
-		t.writes = append(t.writes, kvWrite{key: key, value: value})
-		t.partsChanged = true
+		t.addTableTomb(tb)
 	}
 	t.gcTombs(x.TableID)
+}
+
+// addTableTomb adds tb, a tombstone with no tenant at the LSN of the Txn, to
+// head, and writes it. An earlier expiry or drop of columns of the table in
+// the same entry has the key of the same table, no tenant, and LSN: the
+// tombstone takes the days and the columns of both.
+func (t *Txn) addTableTomb(tb Tombstone) {
+	h := &t.s.head
+	i := slices.IndexFunc(h.tombs[tb.Table], func(o Tombstone) bool { return !o.HasTenant && o.LSN == t.lsn })
+	if i >= 0 {
+		o := h.tombs[tb.Table][i]
+		tb.Days = mergeDays(o.Days, tb.Days)
+		tb.Columns = slices.Compact(slices.Sorted(slices.Values(slices.Concat(o.Columns, tb.Columns))))
+		h.tombs[tb.Table][i] = tb
+	} else {
+		h.tombs[tb.Table] = append(h.tombs[tb.Table], tb)
+	}
+	key, value := t.tombKV(tb)
+	t.writes = append(t.writes, kvWrite{key: key, value: value})
+	t.partsChanged = true
+}
+
+// Alter applies a, a change of the columns of a table, which
+// logentry.CheckColumnarAlterTable accepted. The snapshots at the LSN of the
+// Txn and after it read the rows of the table with the columns of a. The
+// rows of the MemParts of the table lose the values of the dropped columns,
+// take the value of the rows from before each column that they lack, and
+// the MemParts take the columns of a, with their indexes. The Txn writes the
+// layout of a, and, when a part of the table can hold a dropped column, a
+// tombstone of the dropped columns, which hides their values until a
+// rewrite of each such part drops them.
+func (t *Txn) Alter(a logentry.ColumnarAlterTable) {
+	h := &t.s.head
+	l := layoutOf(a)
+	gone := map[uint32]bool{}
+	for _, id := range a.DroppedColumnIDs {
+		gone[id] = true
+	}
+	for _, k := range slices.SortedFunc(maps.Keys(h.mem), dayKey.compare) {
+		if k.table != a.TableID {
+			continue
+		}
+		mp := h.mem[k]
+		t.keepPre(k)
+		var adds []field
+		for _, c := range l.cols {
+			if _, found := columnIndex(mp.cols, c.ID); c.hasOrigin && !found {
+				adds = append(adds, field{column: c.ID, payload: c.origin})
+			}
+		}
+		c := *mp
+		c.cols = l.columns()
+		c.rows = make([]Row, len(mp.rows))
+		c.bytes = 0
+		for i, r := range mp.rows {
+			r.Value = alterValue(r.Value, gone, adds)
+			c.rows[i] = r
+			c.bytes += r.size()
+		}
+		h.memBytes += c.bytes - mp.bytes
+		t.memDelta += c.bytes - mp.bytes
+		h.mem[k] = &c
+	}
+	t.changed = true
+	if t.replay {
+		return
+	}
+	h.layouts[a.TableID] = l
+	t.writes = append(t.writes, kvWrite{key: keyspace.ColumnarTableKey(a.TableID), value: l.encode()})
+	if len(a.DroppedColumnIDs) > 0 && len(t.s.daysOf(a.TableID)) > 0 {
+		t.addTableTomb(Tombstone{Table: a.TableID, LSN: t.lsn, At: t.at.UTC(), Columns: slices.Clone(a.DroppedColumnIDs)})
+	}
+}
+
+// alterValue returns the canonical value v of a row without the fields of
+// the columns of gone, and with the fields adds, which v does not have, in
+// increasing order of their columns.
+func alterValue(v []byte, gone map[uint32]bool, adds []field) []byte {
+	out := make([]byte, 0, len(v))
+	j := 0
+	for rest := v; len(rest) > 0; {
+		f, next, _, err := nextField(rest)
+		if err != nil {
+			panic(fmt.Sprintf("columnar: a checked row has a field that is not valid: %v", err))
+		}
+		rest = next
+		for j < len(adds) && adds[j].column < f.column {
+			out = appendField(out, adds[j].column, adds[j].payload)
+			j++
+		}
+		if !gone[f.column] {
+			out = appendField(out, f.column, f.payload)
+		}
+	}
+	for ; j < len(adds); j++ {
+		out = appendField(out, adds[j].column, adds[j].payload)
+	}
+	return out
 }
 
 // mergeDays returns the days of a and b, each sorted by its days, in one

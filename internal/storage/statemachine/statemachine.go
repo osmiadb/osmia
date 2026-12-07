@@ -532,6 +532,8 @@ func applyColumnar(txn *columnar.Txn, e logentry.Entry, apps []*columnar.Append)
 			txn.Delete(eff)
 		case logentry.ExpireColumnarParts:
 			txn.Expire(eff)
+		case logentry.ColumnarAlterTable:
+			txn.Alter(eff)
 		}
 	}
 }
@@ -601,7 +603,7 @@ func (m *Machine) check(e logentry.Entry) ([]*columnar.Append, error) {
 				end = 0
 			}
 			ends[eff.Stream] = end
-		case logentry.ColumnarAppend, logentry.ColumnarDelete, logentry.ExpireColumnarParts:
+		case logentry.ColumnarAppend, logentry.ColumnarDelete, logentry.ExpireColumnarParts, logentry.ColumnarAlterTable:
 		default:
 			return nil, fmt.Errorf("mutation %d of %d has the type %T, which is not a mutation", i, len(e.Mutations), eff)
 		}
@@ -612,11 +614,14 @@ func (m *Machine) check(e logentry.Entry) ([]*columnar.Append, error) {
 // checkColumnar checks the Columnar mutations of e, and returns the checked
 // append of each ColumnarAppend, at the index of its mutation. A deletion or
 // an expiry of a table must not follow an append to the table in the entry,
-// so that a deletion never removes the rows of its own entry.
+// so that a deletion never removes the rows of its own entry. A change of
+// the columns of a table and an append to the table must not share an
+// entry, so that each append meets the columns of the MemPart that
+// CheckAppends checks it with.
 func (m *Machine) checkColumnar(e logentry.Entry) ([]*columnar.Append, error) {
 	var apps []*columnar.Append
 	var checked []*columnar.Append
-	appended := map[uint64]bool{}
+	appended, altered := map[uint64]bool{}, map[uint64]bool{}
 	for i, eff := range e.Mutations {
 		var table uint64
 		switch eff := eff.(type) {
@@ -625,12 +630,24 @@ func (m *Machine) checkColumnar(e logentry.Entry) ([]*columnar.Append, error) {
 			if err != nil {
 				return nil, err
 			}
+			if altered[eff.TableID] {
+				return nil, fmt.Errorf("mutation %d of %d appends rows to the Append-Only table %d after a change of its columns in the same entry", i, len(e.Mutations), eff.TableID)
+			}
 			if apps == nil {
 				apps = make([]*columnar.Append, len(e.Mutations))
 			}
 			apps[i] = a
 			checked = append(checked, a)
 			appended[eff.TableID] = true
+			continue
+		case logentry.ColumnarAlterTable:
+			if err := columnar.CheckAlter(i, len(e.Mutations), eff); err != nil {
+				return nil, err
+			}
+			if appended[eff.TableID] {
+				return nil, fmt.Errorf("mutation %d of %d changes the columns of the Append-Only table %d after an append to it in the same entry", i, len(e.Mutations), eff.TableID)
+			}
+			altered[eff.TableID] = true
 			continue
 		case logentry.ColumnarDelete:
 			if err := logentry.CheckColumnarDelete(i, len(e.Mutations), eff); err != nil {

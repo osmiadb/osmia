@@ -577,7 +577,7 @@ func TestAScanAfterAPlaceGivesTheRowsOfTheModel(t *testing.T) {
 		e := newSmallEnv(t)
 		r := rand.New(rand.NewPCG(seed, 31))
 		md := newModel()
-		for _, o := range randomOps(rand.New(rand.NewPCG(seed, 7)), 120) {
+		for _, o := range randomOps(rand.New(rand.NewPCG(seed, 7)), 120, false) {
 			switch o.name {
 			case "checkpoint":
 				e.checkpoint()

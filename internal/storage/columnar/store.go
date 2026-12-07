@@ -104,7 +104,9 @@ type Store struct {
 type head struct {
 	parts map[dayKey][]PartInfo
 	tombs map[uint64][]Tombstone
-	mem   map[dayKey]*memPart
+	// layouts holds the layout of each table whose columns changed.
+	layouts map[uint64]*layout
+	mem     map[dayKey]*memPart
 	// memBytes is the bytes of the rows of mem, and memRows their number.
 	memBytes int64
 	memRows  int
@@ -147,7 +149,9 @@ var StepKindNames = [stepKinds]string{"flush", "merge", "rewrite"}
 // Open opens the Store in the directory dir on fsys, and makes the
 // directory when it does not exist. tables is the durable state of the KV
 // Store of the same shard: its keys of the kinds columnar_part and
-// columnar_tombstone name the live parts and the deletions. Open removes
+// columnar_tombstone name the live parts and the deletions, and its keys of
+// the kind columnar_table hold the columns of the tables whose columns
+// changed. Open removes
 // each file of the directory that no key names: the files of flushes and
 // steps that no durable state holds. It fails, with diskerr.ErrDataCorrupted
 // in the chain, when a named part is missing, has another size, or has a
@@ -155,7 +159,7 @@ var StepKindNames = [stepKinds]string{"flush", "merge", "rewrite"}
 func Open(fsys vfs.FS, dir string, tables KVReader, o Options) (*Store, error) {
 	s := &Store{
 		fs: fsys, dir: dir, pool: o.Pool, lim: loadLimits(), onBroken: o.OnBroken, onChange: o.OnChange,
-		head: head{parts: map[dayKey][]PartInfo{}, tombs: map[uint64][]Tombstone{}, mem: map[dayKey]*memPart{}},
+		head: head{parts: map[dayKey][]PartInfo{}, tombs: map[uint64][]Tombstone{}, layouts: map[uint64]*layout{}, mem: map[dayKey]*memPart{}},
 		pins: map[uint64]int{}, live: map[string]bool{}, reserved: map[string]int{}, pending: map[string]pendingFile{},
 		stall: make(chan struct{}),
 	}
@@ -190,6 +194,17 @@ func (s *Store) open(tables KVReader) error {
 			return diskerr.Corrupted(err)
 		}
 		s.head.tombs[t.Table] = append(s.head.tombs[t.Table], t)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	err = tables.Scan(keys.ColumnarTable.Tag(), keys.ColumnarTable.End(), func(key, value []byte) error {
+		table, l, err := decodeLayout(key, value)
+		if err != nil {
+			return diskerr.Corrupted(err)
+		}
+		s.head.layouts[table] = l
 		return nil
 	})
 	if err != nil {

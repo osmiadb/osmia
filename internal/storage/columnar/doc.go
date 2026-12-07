@@ -17,8 +17,9 @@
 //
 // The Store keeps no root of its own. The keys of the Table / State layer
 // are the root: a key of the kind columnar_part names each live part, with a
-// PartInfo, and a key of the kind columnar_tombstone each deletion that a
-// part can still hold. The owner writes these keys in the batches of its
+// PartInfo, a key of the kind columnar_tombstone each deletion that a part
+// can still hold, and a key of the kind columnar_table the columns of each
+// table whose columns changed. The owner writes these keys in the batches of its
 // entries, with the writes of the Store that Txn.Write and Commit give. Open
 // reads them from the durable state, removes each file that no key names,
 // and fails with diskerr.ErrDataCorrupted when a named part is missing, has
@@ -64,6 +65,33 @@
 // a tombstone at its horizon or before it deletes. So a rewrite of a part
 // with the tombstones of its plan gives a part that no tombstone at that
 // LSN holds, and a tombstone that no part holds leaves the KV Store.
+//
+// # Changes of the columns
+//
+// A change of the columns of a table replaces its layout: the columns of
+// the table, with their kinds, their indexes, and the value that the rows
+// from before each column that ADD COLUMN added hold in it. The key of the
+// kind columnar_table of the table holds the layout, and the deletion of the
+// whole table deletes it with the parts. The change reshapes the rows of the
+// MemParts of the table at once: they lose the values of the dropped
+// columns, and take the value of the rows from before each column that they
+// lack. A part keeps its bytes. Every part written after a column was added
+// holds the column, so a part that lacks a column of the layout holds only
+// rows from before it. A drop of columns writes a tombstone of the columns
+// when a part of the table can hold them: a part whose horizon is before the
+// drop.
+//
+// A read of a part reshapes its rows in the same way, with the layout and
+// the tombstones that it reads: a scan with those of the view of its
+// snapshot, and a step with those of head at its plan. The rows lose the
+// values of the columns of the drops after the horizon of the part, and
+// take the value of the rows from before each column of the layout that
+// the part lacks. A step writes its parts with the columns of the reshaped
+// inputs and with the indexes of the layout, so a merge writes the values
+// of the rows from before a column into its part, and keeps no filter of a
+// dropped index. A rewrite of each part that a tombstone of a drop holds
+// erases the values of the dropped columns, and the tombstone leaves with
+// the last such part, as the tombstones of the deletions of rows do.
 //
 // # Snapshots
 //
@@ -118,7 +146,8 @@
 //
 // A Step replaces parts: a merge of the unmerged parts of a day, with the
 // small merged ones, into parts of the target size, or a rewrite of a part
-// that a tombstone holds without the rows that the tombstones delete. Plan
+// that a tombstone holds without the rows and the columns that the
+// tombstones delete. Plan
 // chooses the step from head alone. Run writes and syncs the new parts with
 // no lock of the owner held. Commit replaces the inputs with the outputs
 // when each input is still live, and drops the outputs otherwise. A merge

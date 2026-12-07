@@ -7,10 +7,10 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
 
-// The Columnar mutations change the rows of the Append-Only tables in the
-// Columnar Store. Each holds what the State Machine needs to apply it: the
-// State Machine reads no catalog descriptor, so a mutation names the
-// columns, their kinds, and the tenant itself.
+// The Columnar mutations change the rows and the columns of the Append-Only
+// tables in the Columnar Store. Each holds what the State Machine needs to
+// apply it: the State Machine reads no catalog descriptor, so a mutation
+// names the columns, their kinds, and the tenant itself.
 
 // MicrosPerDay is the number of microseconds in one UTC day: the length of a
 // partition of the rows of an Append-Only table.
@@ -105,9 +105,84 @@ type ExpiredPartition struct {
 	MaxTimestamp int64
 }
 
+// ColumnarAlterTable changes the columns of an Append-Only table in the
+// Columnar Store, after a change of the definition of the table: Columns are
+// the columns of the table after the change, and DroppedColumnIDs the
+// columns that the change dropped. The snapshots at the entry and after it
+// read the rows of the table with the columns after the change. The
+// snapshots before it read them as before.
+type ColumnarAlterTable struct {
+	TableID uint64
+	// Columns are in increasing order of their IDs.
+	Columns []ColumnarAlterColumn
+	// DroppedColumnIDs are in increasing order. No column of Columns has
+	// one of them.
+	DroppedColumnIDs []uint32
+}
+
+// ColumnarAlterColumn is a column of an Append-Only table after a change of
+// the definition of the table.
+type ColumnarAlterColumn struct {
+	// ColumnID is the ID of the column in its table. It is 1 or more.
+	ColumnID uint32
+	// Kind is the kind of the type of the column, without its arguments, as
+	// ColumnarColumnSpec.Kind says.
+	Kind uint8
+	// Scale is the scale of a DECIMAL(p, s) column, and 0 for the other
+	// kinds.
+	Scale uint8
+	// Indexed says whether the table has INDEX on the column.
+	Indexed bool
+	// HasOriginDefault says whether the rows that were there when ALTER
+	// TABLE ... ADD COLUMN added the column hold a value of it that is not
+	// NULL. OriginDefault is then the canonical payload of that value, as
+	// the field of the value in a row holds it, and is empty otherwise. A
+	// row from before the column holds this value.
+	HasOriginDefault bool
+	OriginDefault    []byte
+}
+
 func (ColumnarAppend) isMutation()      {}
 func (ColumnarDelete) isMutation()      {}
 func (ExpireColumnarParts) isMutation() {}
+func (ColumnarAlterTable) isMutation()  {}
+
+// CheckColumnarAlterTable returns an error when a, the mutation i of n, has
+// no table ID, columns or dropped columns that are not in increasing order of
+// their IDs, a column ID of 0, a column of no kind or of a kind that this
+// build does not know, a dropped column that is also a column, or the payload
+// of a value for a column without one.
+func CheckColumnarAlterTable(i, n int, a ColumnarAlterTable) error {
+	what := fmt.Sprintf("mutation %d of %d changes the columns of the Append-Only table %d", i, n, a.TableID)
+	if a.TableID == 0 {
+		return fmt.Errorf("%s, and the table ID 0 is no table", what)
+	}
+	live := make(map[uint32]bool, len(a.Columns))
+	for j, c := range a.Columns {
+		switch {
+		case c.ColumnID == 0:
+			return fmt.Errorf("%s, and its column %d has the ID 0", what, j)
+		case j > 0 && c.ColumnID <= a.Columns[j-1].ColumnID:
+			return fmt.Errorf("%s, and its column %d has the ID %d after the ID %d; the columns are in increasing order of their IDs", what, j, c.ColumnID, a.Columns[j-1].ColumnID)
+		case !knownKind(c.Kind):
+			return fmt.Errorf("%s, and its column %d has the kind %d, which this build does not know", what, j, c.Kind)
+		case !c.HasOriginDefault && len(c.OriginDefault) > 0:
+			return fmt.Errorf("%s, and its column %d has the payload of a value of the rows before it, and no such value", what, j)
+		}
+		live[c.ColumnID] = true
+	}
+	for j, id := range a.DroppedColumnIDs {
+		switch {
+		case id == 0:
+			return fmt.Errorf("%s, and its dropped column %d has the ID 0", what, j)
+		case j > 0 && id <= a.DroppedColumnIDs[j-1]:
+			return fmt.Errorf("%s, and its dropped column %d has the ID %d after the ID %d; the dropped columns are in increasing order of their IDs", what, j, id, a.DroppedColumnIDs[j-1])
+		case live[id]:
+			return fmt.Errorf("%s, and the column %d is both a column and a dropped column", what, id)
+		}
+	}
+	return nil
+}
 
 // CheckColumnarAppend returns an error when a, the mutation i of n, is not a
 // ColumnarAppend that every build can apply: it has no table ID, no row,

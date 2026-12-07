@@ -36,9 +36,7 @@ var alterActions = []string{
 }
 
 // Every action of ALTER TABLE binds through the definition that the
-// transaction reads, on a standard table and on an Append-Only table. This
-// server alters no Append-Only table, so each action on one fails with
-// UNIMPLEMENTED.
+// transaction reads, on a standard table and on an Append-Only table.
 func TestEachActionOfAlterTableReadsTheDefinition(t *testing.T) {
 	appendOnly := &catalog.Table{ID: 7, KeyVersion: catalog.KeyVersion1, AppendOnly: true}
 	for _, c := range []catalog.Column{{Name: "at", Type: types.Of(types.Timestamp)}, {Name: "name", Type: types.Of(types.String)}} {
@@ -50,10 +48,7 @@ func TestEachActionOfAlterTableReadsTheDefinition(t *testing.T) {
 	for _, tbl := range []*catalog.Table{items(t), appendOnly} {
 		for _, sql := range alterActions {
 			var uses, reads, snap int
-			_, err := bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
-			if got := reasonOf(err); tbl.AppendOnly && got != reasons.Unimplemented {
-				t.Errorf("%s on a table with AppendOnly %v: %v, want UNIMPLEMENTED", sql, tbl.AppendOnly, err)
-			}
+			_, _ = bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
 			if reads == 0 || uses != 0 {
 				t.Errorf("%s read the catalog of the reads %d times and the catalog of the uses %d times, want the reads alone", sql, reads, uses)
 			}

@@ -18,7 +18,8 @@ import (
 // bytes. It fails when a mutation is nil or a pointer, when a TableDeleteRange
 // does not have Lower before Upper, when a StreamDelete breaks the rules of
 // CheckStreamDelete, when a Columnar mutation breaks the rules of
-// CheckColumnarAppend, CheckColumnarDelete, or CheckExpireColumnarParts, or
+// CheckColumnarAppend, CheckColumnarDelete, CheckExpireColumnarParts, or
+// CheckColumnarAlterTable, or
 // when the leader time is outside the years 1 to 9999. Every build
 // refuses to apply such an entry, so the leader must not pass it to the
 // Journal.
@@ -67,10 +68,15 @@ func EncodeEntry(e Entry) ([]byte, error) {
 				return nil, fmt.Errorf("encode the entry: %w", err)
 			}
 			kind = &internalv1.Effect{Kind: &internalv1.Effect_StreamDelete{StreamDelete: streamDeleteMessage(eff)}}
+		case ColumnarAlterTable:
+			if err := CheckColumnarAlterTable(i, len(e.Mutations), eff); err != nil {
+				return nil, fmt.Errorf("encode the entry: %w", err)
+			}
+			kind = &internalv1.Effect{Kind: &internalv1.Effect_ColumnarAlterTable{ColumnarAlterTable: alterMessage(eff)}}
 		case nil:
 			return nil, fmt.Errorf("encode the entry: mutation %d of %d is nil", i, len(e.Mutations))
 		default:
-			return nil, fmt.Errorf("encode the entry: mutation %d of %d has the type %T, and the mutations are the types TablePut, TableDelete, TableDeleteRange, StreamAppend, StreamDelete, ColumnarAppend, ColumnarDelete, and ExpireColumnarParts", i, len(e.Mutations), eff)
+			return nil, fmt.Errorf("encode the entry: mutation %d of %d has the type %T, and the mutations are the types TablePut, TableDelete, TableDeleteRange, StreamAppend, StreamDelete, ColumnarAppend, ColumnarDelete, ExpireColumnarParts, and ColumnarAlterTable", i, len(e.Mutations), eff)
 		}
 		msg.Effects[i] = kind
 	}
@@ -173,6 +179,12 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
 			}
 			e.Mutations[i] = x
+		case *internalv1.Effect_ColumnarAlterTable:
+			a, err := alterTable(i, len(msg.Effects), kind.ColumnarAlterTable)
+			if err != nil {
+				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
+			}
+			e.Mutations[i] = a
 		default:
 			return Entry{}, &unknownMutationError{lsn: lsn, i: i, n: len(msg.Effects)}
 		}
@@ -256,4 +268,49 @@ func expire(msg *internalv1.ExpireColumnarParts) ExpireColumnarParts {
 		x.Partitions[j] = ExpiredPartition{PartitionDay: p.GetPartitionDay(), MaxTimestamp: p.GetMaxTimestamp()}
 	}
 	return x
+}
+
+// alterMessage returns the message of a, which CheckColumnarAlterTable
+// accepts.
+func alterMessage(a ColumnarAlterTable) *internalv1.ColumnarAlterTable {
+	msg := &internalv1.ColumnarAlterTable{TableId: a.TableID, Columns: make([]*internalv1.ColumnarAlterColumn, len(a.Columns)), DroppedColumnIds: a.DroppedColumnIDs}
+	for j, c := range a.Columns {
+		msg.Columns[j] = &internalv1.ColumnarAlterColumn{
+			ColumnId:             c.ColumnID,
+			Kind:                 internalv1.TypeKind(c.Kind),
+			Scale:                uint32(c.Scale),
+			Indexed:              c.Indexed,
+			HasOriginDefault:     c.HasOriginDefault,
+			OriginDefaultPayload: c.OriginDefault,
+		}
+	}
+	return msg
+}
+
+// alterTable returns the ColumnarAlterTable of msg, the mutation i of n. It
+// fails when a kind or a scale does not fit in a byte, or when the result
+// breaks a rule of CheckColumnarAlterTable.
+func alterTable(i, n int, msg *internalv1.ColumnarAlterTable) (ColumnarAlterTable, error) {
+	a := ColumnarAlterTable{TableID: msg.GetTableId(), DroppedColumnIDs: msg.GetDroppedColumnIds()}
+	if cols := msg.GetColumns(); len(cols) > 0 {
+		a.Columns = make([]ColumnarAlterColumn, len(cols))
+	}
+	for j, c := range msg.GetColumns() {
+		kind, scale := c.GetKind(), c.GetScale()
+		if kind < 0 || kind > math.MaxUint8 || scale > math.MaxUint8 {
+			return ColumnarAlterTable{}, fmt.Errorf("mutation %d of %d changes the columns of the Append-Only table %d, and its column %d has the kind %d and the scale %d; each fits in a byte", i, n, a.TableID, j, kind, scale)
+		}
+		a.Columns[j] = ColumnarAlterColumn{
+			ColumnID:         c.GetColumnId(),
+			Kind:             uint8(kind),
+			Scale:            uint8(scale),
+			Indexed:          c.GetIndexed(),
+			HasOriginDefault: c.GetHasOriginDefault(),
+			OriginDefault:    c.GetOriginDefaultPayload(),
+		}
+	}
+	if err := CheckColumnarAlterTable(i, n, a); err != nil {
+		return ColumnarAlterTable{}, err
+	}
+	return a, nil
 }

@@ -167,8 +167,12 @@ func (sn *Snapshot) ScanBatches(table uint64, o ScanOptions, fn func([]Row) erro
 	if err != nil {
 		return err
 	}
+	l, err := sn.layoutOf(table)
+	if err != nil {
+		return err
+	}
 	days := sn.newDayCursor(table, DayOf(lo), DayOf(hi), o.Reverse)
-	sc := &scanner{sn: sn, table: table, o: &o, lo: lo, hi: hi, tombs: tombs, fn: fn}
+	sc := &scanner{sn: sn, table: table, o: &o, lo: lo, hi: hi, tombs: tombs, layout: l, fn: fn}
 	sc.want, sc.filter = wantColumns(o.Columns, o.Filter), wantColumns(o.Filter, nil)
 	for {
 		if err := sc.flush(); err != nil {
@@ -346,6 +350,9 @@ type scanner struct {
 	o      *ScanOptions
 	lo, hi int64
 	tombs  *tombSet
+	// layout is the layout of the table in the view of the snapshot, or
+	// nil.
+	layout *layout
 	// want holds the columns of the rows that the scan gives, and filter
 	// the columns that Select reads; nil holds each column.
 	want, filter map[uint32]bool
@@ -436,7 +443,7 @@ func (sc *scanner) scanDay(day int32, parts []PartInfo, mem []Row) error {
 		}
 	}()
 	for i := range parts {
-		srcs = append(srcs, newPartSource(sc.sn, parts[i], sc.o, sc.want, sc.filter, sc.keeper(day), sc.choose))
+		srcs = append(srcs, newPartSource(sc.sn, parts[i], sc.o, sc.layout, sc.tombs, sc.want, sc.filter, sc.keeper(day), sc.choose))
 	}
 	if len(mem) > 0 {
 		s, err := sc.memSource(day, mem)
@@ -541,11 +548,20 @@ func (s *sliceSource) close()      {}
 
 // partSource gives the rows of a part, row group by row group, and skips
 // the row groups that the options rule out. It opens the file at its first
-// fill.
+// fill. It gives the rows with the columns of their table that the reshape
+// of the part gives: without the columns that a drop after the part
+// dropped, and with the value of the rows from before each column of the
+// layout that the part lacks.
 type partSource struct {
 	sn *Snapshot
 	p  PartInfo
 	o  *ScanOptions
+	// layout is the layout of the table, or nil, and tombs its tombstones,
+	// of which the reshape takes the drops of columns. rs is the reshape,
+	// which opened makes from the header.
+	layout *layout
+	tombs  *tombSet
+	rs     *reshape
 	// want holds the columns of the rows that the source gives, and
 	// filter the columns that choose reads; nil holds each column. keep
 	// says which rows of a row group the scan reads, and choose which of
@@ -563,9 +579,10 @@ type partSource struct {
 	bound Row
 }
 
-// newPartSource returns the source of the rows of the part p.
-func newPartSource(sn *Snapshot, p PartInfo, o *ScanOptions, want, filter map[uint32]bool, keep func(*Row) bool, choose func([]Row) ([]int, error)) *partSource {
-	s := &partSource{sn: sn, p: p, o: o, want: want, filter: filter, keep: keep, choose: choose}
+// newPartSource returns the source of the rows of the part p of a table
+// with the layout l, which can be nil, and the tombstones tombs.
+func newPartSource(sn *Snapshot, p PartInfo, o *ScanOptions, l *layout, tombs *tombSet, want, filter map[uint32]bool, keep func(*Row) bool, choose func([]Row) ([]int, error)) *partSource {
+	s := &partSource{sn: sn, p: p, o: o, layout: l, tombs: tombs, want: want, filter: filter, keep: keep, choose: choose}
 	s.bound = s.boundOf(p.TenantMin, p.TenantMax, p.TimeMin, p.TimeMax)
 	return s
 }
@@ -611,6 +628,7 @@ func (s *partSource) opened() error {
 	if s.m.h.table != s.p.Table || s.m.h.day != s.p.Day || s.m.h.hasTenant != s.p.HasTenant {
 		return s.sn.s.corrupted(&s.p, fmt.Errorf("the header names another table or day than the key of the part"))
 	}
+	s.rs = newReshape(s.m.h, s.p.Horizon, s.layout, s.tombs)
 	if s.o.After && (s.o.HasTenant || !s.m.h.hasTenant) {
 		if err := s.seekAfter(); err != nil {
 			return err
@@ -739,15 +757,18 @@ func (s *partSource) decode(g *rowGroup) ([]Row, error) {
 	h := s.m.h
 	st := s.sn.s
 	read := func(ref chunkRef) ([]byte, error) { return s.sn.s.readChunk(&s.p, s.f, ref) }
-	wants := func(set map[uint32]bool) func(int) bool {
-		return func(j int) bool { return set == nil || set[h.cols[j].ID] }
+	wants := func(set map[uint32]bool) func(uint32) bool {
+		return func(id uint32) bool { return set == nil || set[id] }
+	}
+	decodes := func(want func(uint32) bool) func(int) bool {
+		return func(j int) bool { return !s.rs.dropped[j] && want(h.cols[j].ID) }
 	}
 	selecting := s.o.Select != nil
 	first := wants(s.want)
 	if selecting {
 		first = wants(s.filter)
 	}
-	d, err := decodeRowGroup(h, g, first, read)
+	d, err := decodeRowGroup(h, g, decodes(first), read)
 	if err != nil {
 		return nil, st.corrupted(&s.p, err)
 	}
@@ -759,20 +780,20 @@ func (s *partSource) decode(g *rowGroup) ([]Row, error) {
 		}
 	}
 	if !selecting {
-		return rowsAt(h, d, cands, first), nil
+		return rowsAt(h, d, cands, s.rs, first), nil
 	}
-	kept, err := s.choose(rowsAt(h, d, cands, first))
+	kept, err := s.choose(rowsAt(h, d, cands, s.rs, first))
 	if err != nil || len(kept) == 0 {
 		return nil, err
 	}
-	if err := decodeColumns(h, g, d, wants(s.want), read); err != nil {
+	if err := decodeColumns(h, g, d, decodes(wants(s.want)), read); err != nil {
 		return nil, st.corrupted(&s.p, err)
 	}
 	idx := make([]int, len(kept))
 	for j, i := range kept {
 		idx[j] = cands[i]
 	}
-	return rowsAt(h, d, idx, wants(s.want)), nil
+	return rowsAt(h, d, idx, s.rs, wants(s.want)), nil
 }
 
 // groupMayMatch reports whether the row group g can hold a row that the
@@ -948,6 +969,22 @@ func (sn *Snapshot) tombstones(table uint64) (*tombSet, error) {
 		return nil
 	})
 	return newTombSet(out), err
+}
+
+// layoutOf returns the layout of the table in the view of the snapshot, or
+// nil when the table has none.
+func (sn *Snapshot) layoutOf(table uint64) (*layout, error) {
+	key := keyspace.ColumnarTableKey(table)
+	var l *layout
+	err := sn.kv.Scan(key, append(bytes.Clone(key), 0), func(k, value []byte) error {
+		_, got, err := decodeLayout(k, value)
+		if err != nil {
+			return diskerr.Corrupted(err)
+		}
+		l = got
+		return nil
+	})
+	return l, err
 }
 
 // parts returns the parts of the table in the view of the snapshot.

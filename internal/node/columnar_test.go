@@ -413,3 +413,141 @@ func TestTheExpiryLoopDoesNotStopTheProcessWhenTheAdjudicatorsStopped(t *testing
 		}
 	})
 }
+
+// commitMetaCatalog commits the catalog mutations on Meta alone, as a DDL
+// does: the Data Shards keep the catalog before it until a sync.
+func commitMetaCatalog(t *testing.T, n *Node, muts []logentry.Mutation) {
+	t.Helper()
+	var writes []commitrequest.Range
+	for _, m := range muts {
+		if p, ok := m.(logentry.TablePut); ok {
+			writes = append(writes, commitrequest.Point(p.Key))
+		}
+	}
+	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
+		Snapshot: n.meta.log.CommittedLSN(), Writes: writes, Mutations: muts,
+		Catalog: n.meta.catalogVersion(), ChangesCatalog: true,
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit the catalog = %+v, %v", ans, err)
+	}
+	n.metaAdj.Release(ans.LSN)
+	if err := waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// eventsTable returns the definition of the table of createAppendOnlyTable
+// that Meta holds.
+func eventsTable(t *testing.T, n *Node) *catalog.Table {
+	t.Helper()
+	v, err := n.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	d, found, err := catalog.Get(v.Get).Descriptor(columnarTableID)
+	if err != nil || !found {
+		t.Fatalf("the definition of the table = %v, %v", found, err)
+	}
+	return d.(*catalog.Table).Clone()
+}
+
+// putTable returns the put of the definition def.
+func putTable(def *catalog.Table) logentry.Mutation {
+	return logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: mustEncode(catalog.EncodeDescriptor(def))}
+}
+
+// A round of the TTL expiry reads the TTLs from the catalog of Meta, so it
+// expires by the TTL that the last DDL gave: DROP TTL stops the expiry of a
+// Data Shard whose catalog still has the TTL, and SET TTL starts the expiry
+// of a Data Shard whose catalog has none.
+func TestTheExpiryReadsTheTTLOfTheLastDDL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		vc := clock.NewVirtual(fixedClock{start})
+		n, _ := columnarNode(t, vc, nil)
+		createAppendOnlyTable(t, n, 24*time.Hour)
+		appendEvents(t, n, start.Add(time.Hour))
+		def := eventsTable(t, n)
+		def.TTLInterval = timeval.Interval{}
+		commitMetaCatalog(t, n, []logentry.Mutation{putTable(def)})
+		if _, err := vc.Advance(30 * time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.AdvanceTransitions(t.Context(), vc.Now()); err != nil {
+			t.Fatalf("AdvanceTransitions: %v", err)
+		}
+		if got := len(partitionsOf(t, n)); got != 1 {
+			t.Fatalf("after DROP TTL, the expiry leaves %d days, want 1", got)
+		}
+		interval, _ := timeval.IntervalFromMicros((24 * time.Hour).Microseconds())
+		def.TTLInterval = interval
+		commitMetaCatalog(t, n, []logentry.Mutation{putTable(def)})
+		if err := n.AdvanceTransitions(t.Context(), vc.Now()); err != nil {
+			t.Fatalf("AdvanceTransitions: %v", err)
+		}
+		if got := len(partitionsOf(t, n)); got != 0 {
+			t.Errorf("after SET TTL, the expiry leaves %d days, want none", got)
+		}
+	})
+}
+
+// The sync of a change of the definition of an Append-Only table that
+// changes its columns carries the columns to the Columnar Store of the Data
+// Shard: the rows from before an added column hold the value of the rows
+// from before it, and the layout of the table is in the state. A change of
+// the TTL alone changes no column, and writes no layout.
+func TestTheSyncOfAChangeOfAnAppendOnlyTableChangesItsColumns(t *testing.T) {
+	n, _ := columnarNode(t, clock.Real{}, nil)
+	createAppendOnlyTable(t, n, 0)
+	appendEvents(t, n, time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC))
+	if err := n.checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	layout := func() bool {
+		v, err := n.global.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		found := false
+		key := keyspace.ColumnarTableKey(columnarTableID)
+		if err := v.Scan(key, append(slices.Clone(key), 0), func(_, _ []byte) error { found = true; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	def := eventsTable(t, n)
+	interval, _ := timeval.IntervalFromMicros((48 * time.Hour).Microseconds())
+	def.TTLInterval = interval
+	commitCatalog(t, n, []logentry.Mutation{putTable(def)})
+	if layout() {
+		t.Errorf("a change of the TTL alone writes the layout of the table")
+	}
+	if _, err := def.AddColumn("n", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	payload := binary.AppendVarint(nil, 42)
+	def.Columns[1].HasOriginDefault, def.Columns[1].OriginDefault = true, append(binary.AppendUvarint(nil, uint64(len(payload))+1), payload...)
+	commitCatalog(t, n, []logentry.Mutation{putTable(def)})
+	if !layout() {
+		t.Fatalf("the change of the columns wrote no layout of the table")
+	}
+	v, err := n.global.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	var values [][]byte
+	if err := v.Columnar().Scan(columnarTableID, columnar.ScanOptions{}, func(r columnar.Row) error {
+		values = append(values, r.Value)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := append(append(binary.AppendUvarint(nil, 2), byte(len(payload)+1)), payload...)
+	if len(values) != 1 || !strings.HasSuffix(string(values[0]), string(want)) {
+		t.Errorf("the row from before the column reads %x, want it to end with the field %x", values, want)
+	}
+}

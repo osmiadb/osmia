@@ -38,7 +38,7 @@ var history = []entry{
 	{at: t0.Add(3 * time.Second), mutations: []logentry.Mutation{del("c"), del("never"), put("", "empty key"), emit(3, 0, "")}},
 	{at: t0.Add(3 * time.Second), mutations: []logentry.Mutation{put("b", ""), emit(2, 3, "f3"), emit(3, 1, "g1")}},
 	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("c", "7"), delRange("a", "c"), put("a\x00", "7"), delRange("x", "y"), emit(1, 7, "e7")}},
-	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("b", "8"), delRange("", "\x14"), delRange("\x17", "a\x00"), put("a", "8")}},
+	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("b", "8"), delRange("", "\x14"), delRange("\x17", "\x1d"), delRange("\x1e", "a\x00"), put("a", "8")}},
 	{at: t0.Add(5 * time.Second), mutations: []logentry.Mutation{deleteEvents(1, 2, 4, 6, 7), emit(1, 8, "e8"), put("d", "9")}},
 	{at: t0.Add(5 * time.Second), mutations: []logentry.Mutation{dropStream(3), emit(2, 4, "f4"), deleteEvents(2, 0, 2)}},
 	{at: t0.Add(6 * time.Second), mutations: []logentry.Mutation{deleteEvents(1, 0, 2, 4, 6), dropStream(9), deleteEvents(2, 2, 3)}},

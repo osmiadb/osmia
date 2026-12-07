@@ -298,4 +298,13 @@ kinds {
   encodings: "opaque"
   class: KEY_CLASS_DATA
 }
+kinds {
+  name: "columnar_table"
+  tag: "1d"
+  parts: "table ID"
+  value: "The columns of the table as the Columnar Store reads and writes its rows: the ID, the kind, the scale, and the index of each column, and the value that the rows from before a column hold in it"
+  description: "The columns of one Append-Only table in the Columnar Store, after the last change of its columns. A `.cpart` file written before an `ADD COLUMN` lacks the column, and its rows hold the value of the rows from before the column"
+  encodings: "uint"
+  class: KEY_CLASS_DATA
+}
 retired: "reclaim"

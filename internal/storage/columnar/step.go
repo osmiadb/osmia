@@ -24,9 +24,12 @@ type Step struct {
 	// inputs are the parts that the step reads, in the order of their
 	// names.
 	inputs []PartInfo
-	// tombs are the tombstones of the table: the step drops the rows that
-	// they delete.
-	tombs *tombSet
+	// tombs are the tombstones of the table: the step drops the rows and
+	// the values of the columns that they delete. layout is the layout of
+	// the table, or nil: the step writes the value of the rows from before
+	// each column that an input lacks, and the indexes of the layout.
+	tombs  *tombSet
+	layout *layout
 	// horizon is the LSN of head at the plan.
 	horizon uint64
 	// Urgent says that the step does not wait for the background speed:
@@ -68,7 +71,7 @@ func (s *Store) Plan(applied uint64) (*Step, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Step{s: s, kind: kind, key: k, inputs: inputs, tombs: newTombSet(h.tombs[k.table]), horizon: applied, Urgent: urgent, v: v}, nil
+		return &Step{s: s, kind: kind, key: k, inputs: inputs, tombs: newTombSet(h.tombs[k.table]), layout: h.layouts[k.table], horizon: applied, Urgent: urgent, v: v}, nil
 	}
 	mergeInputs := func(k dayKey) []PartInfo {
 		var in []PartInfo
@@ -108,10 +111,14 @@ func (s *Store) Plan(applied uint64) (*Step, error) {
 
 // Run reads the inputs, merges their rows in the order of a part without
 // the rows that the tombstones delete, and writes them into new parts,
-// which it makes durable. A part takes the rows of whole tenants up to the
-// target bytes of a part, and a tenant whose rows reach the bytes of a
-// tenant of its own takes parts of its own, so that a deletion of the
-// tenant drops whole files. A failure breaks the Store.
+// which it makes durable. The new parts hold the columns of the inputs as
+// the reshape of each gives them: without the columns that a drop after the
+// input dropped, with the value of the rows from before each column of the
+// layout that the input lacks, and with the indexes of the layout. A part
+// takes the rows of whole tenants up to the target bytes of a part, and a
+// tenant whose rows reach the bytes of a tenant of its own takes parts of
+// its own, so that a deletion of the tenant drops whole files. A failure
+// breaks the Store.
 func (st *Step) Run() error {
 	if st.ran {
 		return fmt.Errorf("the step ran already")
@@ -129,7 +136,7 @@ func (st *Step) Run() error {
 	keep := func(r *Row) bool { return !st.tombs.deletes(st.key.day, r) }
 	var h header
 	for i, p := range st.inputs {
-		src := newPartSource(sn, p, all, nil, nil, keep, nil)
+		src := newPartSource(sn, p, all, st.layout, st.tombs, nil, nil, keep, nil)
 		srcs = append(srcs, src)
 		f, err := s.openFile(&src.p)
 		if err != nil {
@@ -144,10 +151,10 @@ func (st *Step) Run() error {
 		}
 		ph := src.m.h
 		if i == 0 {
-			h = header{table: ph.table, day: ph.day, hasTenant: ph.hasTenant, timeIndex: ph.timeIndex, cols: ph.cols}
+			h = header{table: ph.table, day: ph.day, hasTenant: ph.hasTenant, timeIndex: ph.timeIndex, cols: src.rs.cols}
 			continue
 		}
-		cols, ok := mergeColumns(h.cols, ph.cols)
+		cols, ok := mergeColumns(h.cols, src.rs.cols)
 		if !ok || ph.table != h.table || ph.day != h.day || ph.hasTenant != h.hasTenant || ph.timeIndex != h.timeIndex {
 			return s.corrupted(&src.p, fmt.Errorf("the part does not agree with the other parts of its day"))
 		}

@@ -110,14 +110,20 @@ func (e *env) apply(muts ...logentry.Mutation) error {
 	apps := make([]*Append, len(muts))
 	var checked []*Append
 	for i, m := range muts {
-		if a, ok := m.(logentry.ColumnarAppend); ok {
-			ca, err := CheckAppend(i, len(muts), a)
+		switch m := m.(type) {
+		case logentry.ColumnarAppend:
+			ca, err := CheckAppend(i, len(muts), m)
 			if err != nil {
 				e.lsn--
 				return err
 			}
 			apps[i] = ca
 			checked = append(checked, ca)
+		case logentry.ColumnarAlterTable:
+			if err := CheckAlter(i, len(muts), m); err != nil {
+				e.lsn--
+				return err
+			}
 		}
 	}
 	if err := e.s.CheckAppends(checked); err != nil {
@@ -133,6 +139,8 @@ func (e *env) apply(muts ...logentry.Mutation) error {
 			txn.Delete(m)
 		case logentry.ExpireColumnarParts:
 			txn.Expire(m)
+		case logentry.ColumnarAlterTable:
+			txn.Alter(m)
 		}
 	}
 	if err := txn.Finish(false); err != nil {
@@ -316,10 +324,17 @@ func micros(d int32, sec int64) int64 { return int64(d)*logentry.MicrosPerDay + 
 // model is the rows of the Columnar Store as the entries define them,
 // without a Store.
 type model struct {
-	rows map[uint64][]Row
+	rows map[uint64][]modelRow
 }
 
-func newModel() *model { return &model{rows: map[uint64][]Row{}} }
+// modelRow is a row of the model, with the columns that its table had at
+// the last append or change of the columns of the row.
+type modelRow struct {
+	Row
+	cols map[uint32]bool
+}
+
+func newModel() *model { return &model{rows: map[uint64][]modelRow{}} }
 
 // apply applies the mutations of the entry at lsn to m.
 func (m *model) apply(t testing.TB, lsn uint64, muts ...logentry.Mutation) {
@@ -331,19 +346,51 @@ func (m *model) apply(t testing.TB, lsn uint64, muts ...logentry.Mutation) {
 			if err != nil {
 				t.Fatalf("CheckAppend: %v", err)
 			}
+			cols := map[uint32]bool{}
+			for _, c := range mu.Columns {
+				cols[c.ColumnID] = true
+			}
 			for _, r := range a.Rows {
 				r.LSN = lsn
-				m.rows[mu.TableID] = append(m.rows[mu.TableID], r)
+				m.rows[mu.TableID] = append(m.rows[mu.TableID], modelRow{r, cols})
 			}
 		case logentry.ColumnarDelete:
-			m.rows[mu.TableID] = slices.DeleteFunc(m.rows[mu.TableID], func(r Row) bool {
+			m.rows[mu.TableID] = slices.DeleteFunc(m.rows[mu.TableID], func(r modelRow) bool {
 				return r.LSN < lsn && (!mu.HasTenant || r.Tenant == mu.Tenant)
 			})
 		case logentry.ExpireColumnarParts:
 			for _, p := range mu.Partitions {
-				m.rows[mu.TableID] = slices.DeleteFunc(m.rows[mu.TableID], func(r Row) bool {
+				m.rows[mu.TableID] = slices.DeleteFunc(m.rows[mu.TableID], func(r modelRow) bool {
 					return r.LSN < lsn && logentry.PartitionDayOf(r.Time) == p.PartitionDay && r.Time <= p.MaxTimestamp
 				})
+			}
+		case logentry.ColumnarAlterTable:
+			// A row loses the values of the dropped columns, and holds the
+			// value of the rows from before each column that it lacks.
+			cols := map[uint32]bool{}
+			for _, c := range mu.Columns {
+				cols[c.ColumnID] = true
+			}
+			rows := m.rows[mu.TableID]
+			for j := range rows {
+				fields := map[uint32][]byte{}
+				for rest := rows[j].Value; len(rest) > 0; {
+					f, next, _, err := nextField(rest)
+					if err != nil {
+						t.Fatalf("the model holds a row that is not valid: %v", err)
+					}
+					fields[f.column] = f.payload
+					rest = next
+				}
+				var v []byte
+				for _, c := range mu.Columns {
+					if p, ok := fields[c.ColumnID]; ok {
+						v = appendField(v, c.ColumnID, p)
+					} else if c.HasOriginDefault && !rows[j].cols[c.ColumnID] {
+						v = appendField(v, c.ColumnID, c.OriginDefault)
+					}
+				}
+				rows[j].Value, rows[j].cols = v, cols
 			}
 		}
 	}
@@ -352,7 +399,10 @@ func (m *model) apply(t testing.TB, lsn uint64, muts ...logentry.Mutation) {
 // sorted returns the rows of the table in the order of a scan: by day, and
 // in each day in the order of a part.
 func (m *model) sorted(table uint64) []Row {
-	out := slices.Clone(m.rows[table])
+	var out []Row
+	for _, r := range m.rows[table] {
+		out = append(out, r.Row)
+	}
 	slices.SortFunc(out, func(a, b Row) int {
 		if c := cmp.Compare(logentry.PartitionDayOf(a.Time), logentry.PartitionDayOf(b.Time)); c != 0 {
 			return c

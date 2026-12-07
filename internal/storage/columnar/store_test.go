@@ -1,6 +1,7 @@
 package columnar
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -47,12 +48,22 @@ type op struct {
 }
 
 // randomOps returns n random operations on the tables 1 (with tenants) and
-// 2 (with no tenant), and the sequence numbers that they give.
-func randomOps(r *rand.Rand, n int) []op {
+// 2 (with no tenant), and the sequence numbers that they give. With alters,
+// a quarter of the operations change the columns of a table: they add a
+// column, whose rows from before it hold a value or NULL, drop a column, or
+// drop the index of a column, and the appends after them have the columns
+// of their table.
+func randomOps(r *rand.Rand, n int, alters bool) []op {
 	seqs := map[string]uint64{}
 	tenants := []string{"a", "b", "c"}
+	schemas := map[uint64]*testSchema{1: newTestSchema(), 2: newTestSchema()}
 	var ops []op
 	for range n {
+		if alters && r.IntN(4) == 0 {
+			table := uint64(1 + r.IntN(2))
+			ops = append(ops, op{"alter", []logentry.Mutation{schemas[table].alter(r, table)}})
+			continue
+		}
 		switch k := r.IntN(20); {
 		case k < 11:
 			table, tenant := uint64(1), tenants[r.IntN(len(tenants))]
@@ -65,7 +76,11 @@ func randomOps(r *rand.Rand, n int) []op {
 			for range 1 + r.IntN(12) {
 				rows = append(rows, testRow{time: micros(day, int64(r.IntN(86400))), n: int64(r.IntN(100)) - 50, s: fmt.Sprint("s", r.IntN(5)), f: float64(r.IntN(1000)) / 10, null: r.IntN(5) == 0, uuidID: byte(r.IntN(8))})
 			}
-			ops = append(ops, op{"append", []logentry.Mutation{appendOf(table, tenant, seqs[key]+1, rows...)}})
+			a := appendOf(table, tenant, seqs[key]+1, rows...)
+			if alters {
+				schemas[table].shape(r, &a)
+			}
+			ops = append(ops, op{"append", []logentry.Mutation{a}})
 			seqs[key] += uint64(len(rows))
 		case k < 13:
 			ops = append(ops, op{"delete tenant", []logentry.Mutation{logentry.ColumnarDelete{TableID: 1, HasTenant: true, Tenant: tenants[r.IntN(len(tenants))]}}})
@@ -83,6 +98,101 @@ func randomOps(r *rand.Rand, n int) []op {
 		}
 	}
 	return ops
+}
+
+// testSchema is the columns of a test table as the changes of its columns
+// leave them.
+type testSchema struct {
+	cols []logentry.ColumnarAlterColumn
+	// nullable holds the columns that allow NULL, and next is the ID of the
+	// next column.
+	nullable map[uint32]bool
+	next     uint32
+}
+
+func newTestSchema() *testSchema {
+	ts := &testSchema{nullable: map[uint32]bool{}, next: 8}
+	for _, c := range testColumns {
+		ts.cols = append(ts.cols, logentry.ColumnarAlterColumn{ColumnID: c.ColumnID, Kind: c.Kind, Scale: c.Scale, Indexed: c.Indexed})
+		ts.nullable[c.ColumnID] = c.Nullable
+	}
+	return ts
+}
+
+// alter changes the columns of ts at random, and returns the change of the
+// table.
+func (ts *testSchema) alter(r *rand.Rand, table uint64) logentry.ColumnarAlterTable {
+	a := logentry.ColumnarAlterTable{TableID: table}
+	switch k := r.IntN(5); {
+	case k < 2 || len(ts.cols) == 1:
+		c := logentry.ColumnarAlterColumn{ColumnID: ts.next}
+		switch r.IntN(3) {
+		case 0:
+			c.Kind = kindInt64
+		case 1:
+			c.Kind = kindString
+		default:
+			c.Kind, c.Scale = kindDecimal, 2
+		}
+		if r.IntN(3) > 0 {
+			c.HasOriginDefault, c.OriginDefault = true, testPayload(r, c.Kind)
+		}
+		ts.next++
+		ts.cols = append(ts.cols, c)
+		ts.nullable[c.ColumnID] = true
+	case k < 4:
+		i := 1 + r.IntN(len(ts.cols)-1)
+		a.DroppedColumnIDs = []uint32{ts.cols[i].ColumnID}
+		ts.cols = slices.Delete(ts.cols, i, i+1)
+	default:
+		for i := range ts.cols {
+			ts.cols[i].Indexed = false
+		}
+	}
+	a.Columns = slices.Clone(ts.cols)
+	return a
+}
+
+// shape gives the append a the columns of ts: it drops the values of the
+// columns that ts does not have, and gives the columns that ts added random
+// values or NULL.
+func (ts *testSchema) shape(r *rand.Rand, a *logentry.ColumnarAppend) {
+	a.Columns = nil
+	for _, c := range ts.cols {
+		a.Columns = append(a.Columns, logentry.ColumnarColumnSpec{ColumnID: c.ColumnID, Kind: c.Kind, Nullable: ts.nullable[c.ColumnID], Scale: c.Scale, Indexed: c.Indexed})
+	}
+	for i, v := range a.Rows {
+		fields := map[uint32][]byte{}
+		for rest := v; len(rest) > 0; {
+			f, next, _, _ := nextField(rest)
+			fields[f.column] = f.payload
+			rest = next
+		}
+		var out []byte
+		for _, c := range ts.cols {
+			p, ok := fields[c.ColumnID]
+			if !ok && c.ColumnID >= 8 && r.IntN(3) > 0 {
+				p, ok = testPayload(r, c.Kind), true
+			}
+			if ok {
+				out = appendField(out, c.ColumnID, p)
+			}
+		}
+		a.Rows[i] = out
+	}
+}
+
+// testPayload returns the canonical payload of a random value of the kind,
+// one of INT64, STRING, and DECIMAL.
+func testPayload(r *rand.Rand, kind uint8) []byte {
+	switch kind {
+	case kindInt64:
+		return binary.AppendVarint(nil, int64(r.IntN(1000))-500)
+	case kindString:
+		return []byte(fmt.Sprint("v", r.IntN(4)))
+	}
+	d := decimal16(binary.BigEndian.AppendUint64(nil, uint64(r.IntN(1000))))
+	return decimalPayload(d[:])
 }
 
 // run runs ops on e, checks each state against the model, and returns the
@@ -152,7 +262,7 @@ func TestAStoreReadsTheRowsOfTheEntriesAcrossFlushesMergesAndRewrites(t *testing
 		t.Run(fmt.Sprint("seed ", seed), func(t *testing.T) {
 			e := newSmallEnv(t)
 			defer func() { e.close() }()
-			run(t, e, randomOps(rand.New(rand.NewPCG(seed, 7)), 150), true)
+			run(t, e, randomOps(rand.New(rand.NewPCG(seed, 7)), 150, false), true)
 			e.checkpoint()
 			e.steps()
 			e.checkpoint()
@@ -178,7 +288,7 @@ func partFiles(names []string) []string {
 // and checks that the names of their live parts, the hashes of their bytes,
 // are the same after each operation (CL-3).
 func TestTheSameEntriesGiveTheSameParts(t *testing.T) {
-	ops := randomOps(rand.New(rand.NewPCG(11, 3)), 200)
+	ops := randomOps(rand.New(rand.NewPCG(11, 3)), 200, false)
 	a := run(t, newSmallEnv(t), ops, false)
 	b := run(t, newSmallEnv(t), ops, false)
 	for i := range a {
@@ -601,7 +711,7 @@ func TestAScanSkipsRowGroupsByTheirZoneMapsAndFilters(t *testing.T) {
 		{Column: 6, Payloads: [][]byte{u}},
 		{Column: 2, Payloads: [][]byte{appendVarint(9)}},
 	} {
-		src := newPartSource(sn, e.s.head.parts[dayKey{2, 20000}][0], &ScanOptions{Equal: []EqualFilter{eq}}, nil, nil, nil, nil)
+		src := newPartSource(sn, e.s.head.parts[dayKey{2, 20000}][0], &ScanOptions{Equal: []EqualFilter{eq}}, nil, nil, nil, nil, nil, nil)
 		read := 0
 		for {
 			_, ready, ok := src.head()
@@ -788,5 +898,53 @@ func TestTwoExpiriesOfATableInOneEntryHideTheRowsOfBoth(t *testing.T) {
 	check("after the rewrites")
 	if len(md.rows[1]) != 2 || len(e.s.head.tombs[1]) != 0 {
 		t.Errorf("after the rewrites, the table has %d rows and %d tombstones, want 2 and 0", len(md.rows[1]), len(e.s.head.tombs[1]))
+	}
+}
+
+// TestAStoreReadsTheRowsOfTheEntriesAcrossChangesOfTheColumns runs the
+// random operations with changes of the columns of the tables, and checks
+// after each one that a snapshot reads the rows that the entries define: a
+// row from before a column holds the value of the rows from before it, a
+// NULL that an append wrote stays NULL, and a dropped column has no value.
+// Snapshots that stay open across the later changes, flushes, merges, and
+// rewrites read the same rows at the end (CL-2). After the last steps, no
+// tombstone of a drop is left, and no part holds a dropped column.
+func TestAStoreReadsTheRowsOfTheEntriesAcrossChangesOfTheColumns(t *testing.T) {
+	for seed := range uint64(8) {
+		t.Run(fmt.Sprint("seed ", seed), func(t *testing.T) {
+			e := newSmallEnv(t)
+			defer func() { e.close() }()
+			run(t, e, randomOps(rand.New(rand.NewPCG(seed, 9)), 200, true), true)
+			e.checkpoint()
+			e.steps()
+			e.checkpoint()
+			for table, tombs := range e.s.head.tombs {
+				for _, tb := range tombs {
+					if len(tb.Columns) > 0 {
+						t.Errorf("after the steps, the table %d keeps the tombstone of the drop of the columns %v at LSN %d", table, tb.Columns, tb.LSN)
+					}
+				}
+			}
+			if got, want := partFiles(e.files()), e.liveNames(); !slices.Equal(got, want) {
+				t.Errorf("the directory holds the parts %v, and the KV Store names %v", got, want)
+			}
+		})
+	}
+}
+
+// TestTheSameEntriesGiveTheSamePartsAcrossChangesOfTheColumns runs the same
+// operations with changes of the columns on two Stores, and checks that
+// their live parts have the same names after each operation (CL-3).
+func TestTheSameEntriesGiveTheSamePartsAcrossChangesOfTheColumns(t *testing.T) {
+	ops := randomOps(rand.New(rand.NewPCG(13, 5)), 250, true)
+	a := run(t, newSmallEnv(t), ops, false)
+	b := run(t, newSmallEnv(t), ops, false)
+	for i := range a {
+		if !slices.Equal(a[i], b[i]) {
+			t.Fatalf("after operation %d (%s), the parts are %v and %v", i, ops[i].name, a[i], b[i])
+		}
+	}
+	if len(a[len(a)-1]) == 0 {
+		t.Fatalf("the operations leave no part, so the check shows nothing")
 	}
 }

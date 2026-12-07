@@ -47,6 +47,25 @@ func validAppend() logentry.ColumnarAppend {
 	}
 }
 
+// validAlter returns a ColumnarAlterTable that every build can apply: the
+// columns of validAppend after a change that dropped the column 3, took the
+// index of the column 9, and added the column 10, whose rows before it hold
+// an empty STRING, and the column 11, whose rows before it hold NULL.
+func validAlter() logentry.ColumnarAlterTable {
+	return logentry.ColumnarAlterTable{
+		TableID: 7,
+		Columns: []logentry.ColumnarAlterColumn{
+			{ColumnID: 1, Kind: kindString},
+			{ColumnID: 2, Kind: kindTimestamp},
+			{ColumnID: 4, Kind: kindDecimal, Scale: 2},
+			{ColumnID: 9, Kind: kindString},
+			{ColumnID: 10, Kind: kindString, HasOriginDefault: true, OriginDefault: []byte{}},
+			{ColumnID: 11, Kind: kindDecimal, Scale: 3, Indexed: true},
+		},
+		DroppedColumnIDs: []uint32{3, 5},
+	}
+}
+
 func TestTheColumnarMutationsKeepTheirFieldsThroughTheEncoding(t *testing.T) {
 	noTenant := validAppend()
 	noTenant.HasTenant, noTenant.Tenant = false, ""
@@ -66,11 +85,21 @@ func TestTheColumnarMutationsKeepTheirFieldsThroughTheEncoding(t *testing.T) {
 			{PartitionDay: -1, MaxTimestamp: -1},
 			{PartitionDay: day, MaxTimestamp: dayStart + 5},
 		}},
+		validAlter(),
+		logentry.ColumnarAlterTable{TableID: 8, Columns: []logentry.ColumnarAlterColumn{{ColumnID: 1, Kind: kindTimestamp, HasOriginDefault: true, OriginDefault: []byte{4}}}},
 	}}
 	got, err := logentry.DecodeEntry(9, mustEncode(t, e))
 	if err != nil {
 		t.Fatalf("DecodeEntry: %v", err)
 	}
+	// The encoding gives an empty payload as nil: HasOriginDefault tells it
+	// from no payload.
+	alter := got.Mutations[8].(logentry.ColumnarAlterTable)
+	if c := alter.Columns[4]; !c.HasOriginDefault || len(c.OriginDefault) != 0 {
+		t.Errorf("the column 10 after the encoding = %+v, want an empty payload of a value", c)
+	}
+	alter.Columns[4].OriginDefault = []byte{}
+	got.Mutations[8] = alter
 	if !reflect.DeepEqual(got.Mutations, e.Mutations) {
 		t.Errorf("DecodeEntry(EncodeEntry(e)).Mutations =\n%+v\nwant\n%+v", got.Mutations, e.Mutations)
 	}
@@ -114,11 +143,25 @@ func TestTheChecksRefuseAColumnarMutationThatNoBuildCanApply(t *testing.T) {
 		edit(&a)
 		return a
 	}
+	withAlter := func(edit func(*logentry.ColumnarAlterTable)) logentry.Mutation {
+		a := validAlter()
+		edit(&a)
+		return a
+	}
 	tests := []struct {
 		name string
 		m    logentry.Mutation
 		want string
 	}{
+		{"an alter of the table 0", withAlter(func(a *logentry.ColumnarAlterTable) { a.TableID = 0 }), "the table ID 0 is no table"},
+		{"an alter with a column ID 0", withAlter(func(a *logentry.ColumnarAlterTable) { a.Columns[0].ColumnID = 0 }), "its column 0 has the ID 0"},
+		{"an alter with columns out of order", withAlter(func(a *logentry.ColumnarAlterTable) { a.Columns[0].ColumnID = 3 }), "its column 1 has the ID 2 after the ID 3"},
+		{"an alter with a column of no kind", withAlter(func(a *logentry.ColumnarAlterTable) { a.Columns[1].Kind = 0 }), "its column 1 has the kind 0"},
+		{"an alter with a column of an unknown kind", withAlter(func(a *logentry.ColumnarAlterTable) { a.Columns[1].Kind = 200 }), "its column 1 has the kind 200"},
+		{"an alter with a payload and no value", withAlter(func(a *logentry.ColumnarAlterTable) { a.Columns[3].OriginDefault = []byte{1} }), "its column 3 has the payload of a value of the rows before it"},
+		{"an alter that drops the column ID 0", withAlter(func(a *logentry.ColumnarAlterTable) { a.DroppedColumnIDs[0] = 0 }), "its dropped column 0 has the ID 0"},
+		{"an alter that drops columns out of order", withAlter(func(a *logentry.ColumnarAlterTable) { a.DroppedColumnIDs[1] = 3 }), "its dropped column 1 has the ID 3 after the ID 3"},
+		{"an alter that drops a column that it keeps", withAlter(func(a *logentry.ColumnarAlterTable) { a.DroppedColumnIDs[1] = 9 }), "the column 9 is both a column and a dropped column"},
 		{"an append to the table 0", withAppend(func(a *logentry.ColumnarAppend) { a.TableID = 0 }), "the table ID 0 is no table"},
 		{"an append with no row", withAppend(func(a *logentry.ColumnarAppend) { a.Rows, a.Timestamps = nil, nil }), "an append has at least 1 row"},
 		{"an append with a time index value too few", withAppend(func(a *logentry.ColumnarAppend) { a.Timestamps = a.Timestamps[:1] }), "with 1 time index values"},
@@ -179,6 +222,12 @@ func effectOf(m logentry.Mutation) *internalv1.Effect {
 			msg.Partitions = append(msg.Partitions, &internalv1.ExpiredPartition{PartitionDay: p.PartitionDay, MaxTimestamp: p.MaxTimestamp})
 		}
 		return &internalv1.Effect{Kind: &internalv1.Effect_ExpireColumnarParts{ExpireColumnarParts: msg}}
+	case logentry.ColumnarAlterTable:
+		msg := &internalv1.ColumnarAlterTable{TableId: m.TableID, DroppedColumnIds: m.DroppedColumnIDs}
+		for _, c := range m.Columns {
+			msg.Columns = append(msg.Columns, &internalv1.ColumnarAlterColumn{ColumnId: c.ColumnID, Kind: internalv1.TypeKind(c.Kind), Scale: uint32(c.Scale), Indexed: c.Indexed, HasOriginDefault: c.HasOriginDefault, OriginDefaultPayload: c.OriginDefault})
+		}
+		return &internalv1.Effect{Kind: &internalv1.Effect_ColumnarAlterTable{ColumnarAlterTable: msg}}
 	}
 	panic("effectOf takes a Columnar mutation")
 }
@@ -198,6 +247,18 @@ func TestDecodeEntryRefusesAColumnWhoseKindOrScaleDoesNotFitInAByte(t *testing.T
 			t.Errorf("DecodeEntry error = %v, want one about a byte", err)
 		}
 	}
+	for _, edit := range []func(*internalv1.ColumnarAlterColumn){
+		func(c *internalv1.ColumnarAlterColumn) { c.Kind = 256 },
+		func(c *internalv1.ColumnarAlterColumn) { c.Kind = -1 },
+		func(c *internalv1.ColumnarAlterColumn) { c.Scale = 256 },
+	} {
+		eff := effectOf(validAlter())
+		edit(eff.GetColumnarAlterTable().Columns[0])
+		data := marshal(t, &internalv1.Entry{LeaderTime: timestamppb.New(t0), Effects: []*internalv1.Effect{eff}})
+		if _, err := logentry.DecodeEntry(5, data); err == nil || !strings.Contains(err.Error(), "each fits in a byte") {
+			t.Errorf("DecodeEntry error = %v, want one about a byte", err)
+		}
+	}
 }
 
 func TestTheColumnarMutationsDoNotChangeTheCatalog(t *testing.T) {
@@ -205,6 +266,7 @@ func TestTheColumnarMutationsDoNotChangeTheCatalog(t *testing.T) {
 		validAppend(),
 		logentry.ColumnarDelete{TableID: 7},
 		logentry.ExpireColumnarParts{TableID: 7, Partitions: []logentry.ExpiredPartition{{PartitionDay: day, MaxTimestamp: dayStart}}},
+		validAlter(),
 	} {
 		if logentry.ChangesCatalog(m) {
 			t.Errorf("ChangesCatalog(%T) = true, want false", m)

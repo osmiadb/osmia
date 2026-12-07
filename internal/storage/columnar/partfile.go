@@ -320,28 +320,34 @@ func (s *Store) openFile(p *PartInfo) (vfs.File, error) {
 	return f, nil
 }
 
-// rowsOf returns the rows of the row group data d, with the payloads of the
-// columns want of the header h in their values.
-func rowsOf(h *header, d *rowGroupData, want func(j int) bool) []Row {
+// rowsOf returns the rows of the row group data d of a part with the header
+// h, as rowsAt gives them.
+func rowsOf(h *header, d *rowGroupData, rs *reshape, want func(id uint32) bool) []Row {
 	idx := make([]int, d.n)
 	for i := range idx {
 		idx[i] = i
 	}
-	return rowsAt(h, d, idx, want)
+	return rowsAt(h, d, idx, rs, want)
 }
 
-// rowsAt returns the rows at the indexes idx of the row group data d, as
-// rowsOf does.
-func rowsAt(h *header, d *rowGroupData, idx []int, want func(j int) bool) []Row {
+// rowsAt returns the rows at the indexes idx of the row group data d of a
+// part with the header h, with the reshape rs: the payloads of the columns
+// of rs that want takes in their values. d holds the columns of the part
+// that the reshape keeps and want takes.
+func rowsAt(h *header, d *rowGroupData, idx []int, rs *reshape, want func(id uint32) bool) []Row {
 	rows := make([]Row, len(idx))
 	for k, i := range idx {
 		r := keyOf(h, d, i)
 		var v []byte
-		for j, c := range h.cols {
-			if !want(j) {
+		for n, c := range rs.cols {
+			if !want(c.ID) {
 				continue
 			}
-			if p := d.cols[j][i]; p != nil {
+			p := rs.origins[n]
+			if j := rs.at[n]; j >= 0 {
+				p = d.cols[j][i]
+			}
+			if p != nil {
 				v = appendField(v, c.ID, p)
 			}
 		}
@@ -385,7 +391,7 @@ func DecodePartFile(b []byte) (rows int, err error) {
 		if err != nil {
 			return 0, err
 		}
-		rs := rowsOf(m.h, d, all)
+		rs := rowsOf(m.h, d, identityReshape(m.h), func(uint32) bool { return true })
 		for j := 1; j < len(rs); j++ {
 			if compareRows(&rs[j-1], &rs[j]) >= 0 {
 				return 0, fmt.Errorf("the rows of a row group are not in the order of a part")

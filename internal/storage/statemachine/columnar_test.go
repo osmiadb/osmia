@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -204,5 +205,153 @@ func TestTheDigestHashesTheRowsAndNotTheParts(t *testing.T) {
 	applyAll(t, busy, entry{t0, nil})
 	if digest(t, plain) == before || digest(t, plain) == digest(t, busy) {
 		t.Errorf("a deletion of rows does not change the digest")
+	}
+}
+
+// The kinds of the columns of the tests of the changes of the columns.
+var (
+	kindTimestamp = uint8(internalv1.TypeKind_TYPE_KIND_TIMESTAMP)
+	kindString    = uint8(internalv1.TypeKind_TYPE_KIND_STRING)
+	kindInt64     = uint8(internalv1.TypeKind_TYPE_KIND_INT64)
+)
+
+// appendWith returns the append of one row to the table 7 of the tenant,
+// with the sequence number seq, at the second sec of the day of t0, with
+// the columns cols, each but the time index allowing NULL, and the payload
+// of each column of values. A column without a payload is NULL.
+func appendWith(tenant string, seq uint64, sec int64, cols []uint32, values map[uint32][]byte) logentry.ColumnarAppend {
+	at := int64(rowsDay)*logentry.MicrosPerDay + sec*1_000_000
+	a := logentry.ColumnarAppend{TableID: 7, PartitionDay: rowsDay, HasTenant: true, Tenant: tenant, TimeIndexColumnID: 1, FirstSeq: seq, Timestamps: []int64{at}}
+	row := field(nil, 1, binary.AppendVarint(nil, at))
+	for _, id := range cols {
+		if id == 1 {
+			a.Columns = append(a.Columns, logentry.ColumnarColumnSpec{ColumnID: 1, Kind: kindTimestamp})
+			continue
+		}
+		kind := kindString
+		if id == 4 {
+			kind = kindInt64
+		}
+		a.Columns = append(a.Columns, logentry.ColumnarColumnSpec{ColumnID: id, Kind: kind, Nullable: true})
+		if p, ok := values[id]; ok {
+			row = field(row, uint64(id), p)
+		}
+	}
+	a.Rows = [][]byte{row}
+	return a
+}
+
+// alterHistory appends rows to the table 7, drops its column 2 and adds the
+// column 3, whose rows from before it hold "o", appends rows that give the
+// column 3 a value and NULL, adds the column 4, whose rows from before it
+// hold 9, and appends again.
+var alterHistory = func() []entry {
+	var out []entry
+	for i := range 6 {
+		tenant := []string{"a", "b"}[i%2]
+		out = append(out, entry{t0, []logentry.Mutation{appendWith(tenant, uint64(i/2+1), int64(i), []uint32{1, 2}, map[uint32][]byte{2: fmt.Appendf(nil, "two %d", i)})}})
+	}
+	out = append(out, entry{t0.Add(time.Second), []logentry.Mutation{logentry.ColumnarAlterTable{TableID: 7, DroppedColumnIDs: []uint32{2}, Columns: []logentry.ColumnarAlterColumn{
+		{ColumnID: 1, Kind: kindTimestamp},
+		{ColumnID: 3, Kind: kindString, HasOriginDefault: true, OriginDefault: []byte("o")},
+	}}}})
+	out = append(out,
+		entry{t0.Add(time.Second), []logentry.Mutation{appendWith("a", 4, 10, []uint32{1, 3}, map[uint32][]byte{3: []byte("x")})}},
+		entry{t0.Add(time.Second), []logentry.Mutation{appendWith("b", 4, 11, []uint32{1, 3}, nil)}},
+	)
+	out = append(out, entry{t0.Add(2 * time.Second), []logentry.Mutation{logentry.ColumnarAlterTable{TableID: 7, Columns: []logentry.ColumnarAlterColumn{
+		{ColumnID: 1, Kind: kindTimestamp},
+		{ColumnID: 3, Kind: kindString, HasOriginDefault: true, OriginDefault: []byte("o")},
+		{ColumnID: 4, Kind: kindInt64, HasOriginDefault: true, OriginDefault: binary.AppendVarint(nil, 9)},
+	}}}})
+	out = append(out, entry{t0.Add(2 * time.Second), []logentry.Mutation{appendWith("a", 5, 12, []uint32{1, 3, 4}, map[uint32][]byte{4: binary.AppendVarint(nil, 1)})}})
+	return out
+}()
+
+// runSteps runs the steps of the Columnar Store of m until it plans none,
+// and returns their number.
+func runSteps(t *testing.T, m *statemachine.Machine) int {
+	t.Helper()
+	n := 0
+	for {
+		st, err := m.PlanColumnarStep()
+		if err != nil {
+			t.Fatalf("PlanColumnarStep: %v", err)
+		}
+		if st == nil {
+			return n
+		}
+		err = st.Run()
+		if err == nil {
+			err = m.CommitColumnarStep(st)
+		}
+		st.Release()
+		if err != nil {
+			t.Fatalf("a step: %v", err)
+		}
+		n++
+	}
+}
+
+// valuesAt returns the values of the rows of the table 7 that a View of m
+// reads, and closes the View.
+func valuesAt(t *testing.T, m *statemachine.Machine) []string {
+	t.Helper()
+	v := view(t, m)
+	defer closeView(t, v)
+	var out []string
+	if err := v.Columnar().Scan(7, columnar.ScanOptions{}, func(r columnar.Row) error {
+		out = append(out, fmt.Sprintf("%q", r.Value))
+		return nil
+	}); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	return out
+}
+
+// TestTheDigestStaysAcrossTheStepsAfterAChangeOfTheColumns applies the
+// changes of the columns of alterHistory to two Machines. One makes a
+// checkpoint after each entry, so its rows from before each change are in
+// parts that lack the added columns and hold the dropped one. The steps
+// rewrite and merge those parts, and the digest is the same before and
+// after them, and the same as the digest of the other Machine, whose rows
+// were in the MemParts at each change.
+func TestTheDigestStaysAcrossTheStepsAfterAChangeOfTheColumns(t *testing.T) {
+	plain := newMachine(t)
+	applyAll(t, plain, alterHistory...)
+	busy := newMachine(t)
+	for _, e := range alterHistory {
+		applyAll(t, busy, e)
+		if err := busy.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+	}
+	if busy.Columnar().Stats().DeletedDataParts == 0 {
+		t.Fatalf("no part holds the dropped column before the steps, so the test shows nothing")
+	}
+	before := digest(t, busy)
+	if n := runSteps(t, busy); n == 0 {
+		t.Fatalf("no step ran")
+	}
+	if got := digest(t, busy); got != before {
+		t.Errorf("the steps change the digest from %s to %s", before, got)
+	}
+	if got, want := digest(t, busy), digest(t, plain); got != want {
+		t.Errorf("the Machine with the checkpoints has the digest %s, want %s", got, want)
+	}
+	if got, want := valuesAt(t, busy), valuesAt(t, plain); !slices.Equal(got, want) {
+		t.Errorf("the Machine with the checkpoints reads %v, want %v", got, want)
+	}
+	if busy.Columnar().Stats().DeletedDataParts != 0 {
+		t.Errorf("after the steps, a part holds the dropped column")
+	}
+	other := build(t, alterHistory[:len(alterHistory)-2]...)
+	applyAll(t, other, entry{t0.Add(2 * time.Second), []logentry.Mutation{logentry.ColumnarAlterTable{TableID: 7, Columns: []logentry.ColumnarAlterColumn{
+		{ColumnID: 1, Kind: kindTimestamp},
+		{ColumnID: 3, Kind: kindString, HasOriginDefault: true, OriginDefault: []byte("o")},
+		{ColumnID: 4, Kind: kindInt64, HasOriginDefault: true, OriginDefault: binary.AppendVarint(nil, 8)},
+	}}}}, alterHistory[len(alterHistory)-1])
+	if digest(t, other) == digest(t, plain) {
+		t.Errorf("another value of the rows from before a column does not change the digest")
 	}
 }

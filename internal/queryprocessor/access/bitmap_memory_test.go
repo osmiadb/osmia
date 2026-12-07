@@ -260,8 +260,8 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 		}
 		amp := float64(delta) / float64(peakAcct)
 		t.Logf("EvalBitmap: accounted=%d B liveHeapDelta=%d B amplification=%.2fx", peakAcct, delta, amp)
-		if amp > 12 {
-			t.Errorf("EvalBitmap amplification %.2fx exceeds bound 12x", amp)
+		if amp > 4 {
+			t.Errorf("EvalBitmap amplification %.2fx exceeds bound 4x", amp)
 		}
 	})
 
@@ -296,8 +296,8 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 		}
 		amp := float64(delta) / float64(peakAcct)
 		t.Logf("ScanBitmap ORDER BY: rows=%d accounted=%d B liveHeapDelta=%d B amplification=%.2fx", count, peakAcct, delta, amp)
-		if amp > 25 {
-			t.Errorf("ScanBitmap ORDER BY amplification %.2fx exceeds bound 25x", amp)
+		if amp > 6 {
+			t.Errorf("ScanBitmap ORDER BY amplification %.2fx exceeds bound 6x", amp)
 		}
 
 		// Mid-stream error must leave zero leaked bytes.
@@ -346,8 +346,8 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 		}
 		amp := float64(delta) / float64(peakAcct)
 		t.Logf("ScanBitmapPage tie group: accounted=%d B liveHeapDelta=%d B amplification=%.2fx", peakAcct, delta, amp)
-		if amp > 25 {
-			t.Errorf("ScanBitmapPage tie group amplification %.2fx exceeds bound 25x", amp)
+		if amp > 6 {
+			t.Errorf("ScanBitmapPage tie group amplification %.2fx exceeds bound 6x", amp)
 		}
 	})
 }

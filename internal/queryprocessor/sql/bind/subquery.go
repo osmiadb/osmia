@@ -171,16 +171,16 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 	q.KeepsRows = q.Fixed()
 	x := q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		return keep(q, env, func(hold func(int) error) (types.Value, error) {
-			v, size, rows := none, 0, 0
-			err := env.Queries.Run(q, row, env, func(r []types.Value, n int) (bool, error) {
+			v, rows := none, 0
+			err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
 				if rows++; rows > 1 {
 					return false, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the subquery at the offset %d returns more than one row, and a subquery that gives one value returns at most one", e.Query.At))
 				}
-				v, size = r[0], n
+				v = r[0]
 				return true, nil
 			})
-			if err == nil {
-				err = hold(size)
+			if err == nil && rows == 1 {
+				err = hold(access.ValueMemorySize(v))
 			}
 			return v, err
 		})
@@ -341,12 +341,12 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 	return q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		return keep(q, env, func(hold func(int) error) (types.Value, error) {
 			var elems []types.Value
-			size := 0
+			size := access.ValueSlotBytes
 			err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
 				// The run of a subquery that is not fixed counts the row
 				// itself, and hold counts nothing.
 				if q.Fixed() {
-					if err := hold(access.ValuesSize(r)); err != nil {
+					if err := hold(access.ValuesMemorySize(r)); err != nil {
 						return false, err
 					}
 				}
@@ -354,7 +354,7 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 				if !one {
 					v = types.StructValue(r)
 				}
-				size += access.ValuesSize([]types.Value{v})
+				size += access.ValueMemorySize(v)
 				if err := checkComputed(size, "ARRAY(<query>)", e.At); err != nil {
 					return false, err
 				}
@@ -365,7 +365,7 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 				return types.Value{}, err
 			}
 			v := types.ArrayValue(elems)
-			return v, checkComputed(access.ValuesSize([]types.Value{v}), "ARRAY(<query>)", e.At)
+			return v, checkComputed(access.ValueMemorySize(v), "ARRAY(<query>)", e.At)
 		})
 	}), nil
 }
@@ -412,11 +412,11 @@ type valueSet struct {
 }
 
 // collectValues runs the subquery q for the row row in env, and returns the
-// set of the values of its rows. It counts each value that the set holds
-// with hold, by the size of its row.
+// set of the values of its rows. It counts each unique value that the set
+// holds with hold, using HashEntryOverhead + ValueMemorySize.
 func collectValues(q *Subquery, row []types.Value, env *Env, hold func(int) error) (*valueSet, error) {
 	s := &valueSet{byHash: map[uint64][]int{}}
-	err := env.Queries.Run(q, row, env, func(r []types.Value, size int) (bool, error) {
+	err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
 		v := r[0]
 		var h uint64
 		if v.IsNull() {
@@ -429,7 +429,7 @@ func collectValues(q *Subquery, row []types.Value, env *Env, hold func(int) erro
 				return err == nil, err
 			}
 		}
-		if err := hold(size); err != nil {
+		if err := hold(access.HashEntryOverhead + access.ValueMemorySize(v)); err != nil {
 			return false, err
 		}
 		s.add(v, h)

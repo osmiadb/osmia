@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -794,48 +795,37 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	sids := shardmap.DefaultDataShardIDs()
 
-	// Insert 7 rows of 8 MiB across shards 1..7, then size row 8 on shard_8 so
-	// totalKVBytes == account.MemoryMax exactly (64 MiB).
+	// Insert 7 rows of ~8 MiB across shards 1..7, then size row 8 on shard_8 so
+	// ORDER BY id holds exactly account.MemoryMax (64 MiB) across both MultiView
+	// and ref.
 	chunk := strings.Repeat("m", (8<<20)-512)
 	for i := range 7 {
 		e.execTenant(byShard[sids[i]][0], step("INSERT INTO big (id, payload) VALUES (?, ?)", i64(int64(i+1)), types.StringValue(chunk)))
 	}
-	res7, err := runQueryResult(t.Context(), e.ref, tenant.ID{}, "SELECT size_bytes FROM system.tables WHERE table_name = 'big'")
-	if err != nil || len(res7.Rows) != 1 {
-		t.Fatalf("measure size_bytes: %v %v", res7, err)
-	}
-	usedBytes := int(res7.Rows[0][0].AsUint64())
-
-	// Measure the KV byte overhead of 1 row on shard_8 with an empty payload, then
-	// adjust payload so the encoded row adds exact remaining bytes.
 	probeTn := byShard[sids[7]][0]
 	e.execTenant(probeTn, step("INSERT INTO big (id, payload) VALUES (8, '')"))
-	res8, err := runQueryResult(t.Context(), e.ref, tenant.ID{}, "SELECT size_bytes FROM system.tables WHERE table_name = 'big'")
-	if err != nil {
-		t.Fatal(err)
+	// Compute exact working memory of 8 rows of (tn, id, payload) in Sort
+	// (ORDER BY id, Slot >= 0): each row has
+	// RowMemorySize = ValuesMemorySize([tn, id, payload])
+	// plus SortRowOverhead (128) + ValueSlotBytes (64).
+	usedMem := 0
+	for i := range 7 {
+		tn := byShard[sids[i]][0]
+		usedMem += access.SortRowOverhead + access.ValueSlotBytes +
+			access.ValuesMemorySize([]types.Value{
+				types.StringValue(tn),
+				types.Int64Value(int64(i + 1)),
+				types.StringValue(chunk),
+			})
 	}
-	emptyRowBytes := int(res8.Rows[0][0].AsUint64()) - usedBytes
-	// Replace row 8 with a payload sized so total KV bytes == account.MemoryMax.
-	// Note: a string of ~8 MiB uses a 4-byte uvarint length prefix vs 1-byte for "".
-	targetAdd := account.MemoryMax - usedBytes
-	payloadLen := targetAdd - emptyRowBytes - 3
-	// Fine-tune by measuring actual encoded size in ref.
-	for delta := -8; delta <= 8; delta++ {
-		cand := strings.Repeat("m", payloadLen+delta)
-		e.execTenant(probeTn, step("UPDATE big SET payload = ? WHERE id = 8", types.StringValue(cand)))
-		r, err := runQueryResult(t.Context(), e.ref, tenant.ID{}, "SELECT size_bytes FROM system.tables WHERE table_name = 'big'")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if int(r.Rows[0][0].AsUint64()) == account.MemoryMax {
-			payloadLen += delta
-			break
-		}
-	}
-	rExact, err := runQueryResult(t.Context(), e.ref, tenant.ID{}, "SELECT size_bytes FROM system.tables WHERE table_name = 'big'")
-	if err != nil || int(rExact.Rows[0][0].AsUint64()) != account.MemoryMax {
-		t.Fatalf("failed to construct exact 64 MiB table: got %v, want %d", rExact.Rows, account.MemoryMax)
-	}
+	row8Base := access.SortRowOverhead + access.ValueSlotBytes +
+		access.ValuesMemorySize([]types.Value{
+			types.StringValue(probeTn),
+			types.Int64Value(8),
+			types.StringValue(""),
+		})
+	payloadLen := account.MemoryMax - usedMem - row8Base
+	e.execTenant(probeTn, step("UPDATE big SET payload = ? WHERE id = 8", types.StringValue(strings.Repeat("m", payloadLen))))
 
 	// ORDER BY at exact 64 MiB succeeds on both MultiView and ref.
 	assertSameQuery(t, e, "SELECT id FROM big ORDER BY id")

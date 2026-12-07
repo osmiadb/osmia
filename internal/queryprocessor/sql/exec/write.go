@@ -60,7 +60,7 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 			r.forget()
 			r.tx.Inserted(t.Def, next.Values)
 			if p.Items != nil {
-				if err := r.acct.Hold(next.Size()); err != nil {
+				if err := r.acct.Hold(access.RowMemorySize(next.Size(), next.Values)); err != nil {
 					return Result{}, err
 				}
 				written = append(written, next)
@@ -76,7 +76,7 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 			if err != nil {
 				return false, err
 			}
-			if err := r.acct.Hold(next.Size()); err != nil {
+			if err := r.acct.Hold(access.RowMemorySize(next.Size(), next.Values)); err != nil {
 				return false, err
 			}
 			changes = append(changes, access.Change{New: &next, N: len(changes)})
@@ -248,7 +248,7 @@ func (r *run) update(p *plan.Update, env *bind.Env) (Result, error) {
 		if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
 			return false, err
 		}
-		if err := r.acct.Hold(size + next.Size()); err != nil {
+		if err := r.acct.Hold(access.RowMemorySize(size, old.Values) + access.RowMemorySize(next.Size(), next.Values)); err != nil {
 			return false, err
 		}
 		changes = append(changes, access.Change{Old: &old, New: &next, N: len(changes)})
@@ -279,7 +279,7 @@ func (r *run) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	t := p.Scan.Table.Table
 	var removed []access.Change
 	err := r.scanWhere(&p.Scan, p.Where, env, func(old access.Row, size int) (bool, error) {
-		if err := r.acct.Hold(size); err != nil {
+		if err := r.acct.Hold(access.RowMemorySize(size, old.Values)); err != nil {
 			return false, err
 		}
 		removed = append(removed, access.Change{Old: &old, N: len(removed)})

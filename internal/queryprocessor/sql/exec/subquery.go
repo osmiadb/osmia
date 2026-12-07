@@ -73,10 +73,10 @@ func (s *subRun) exit() {
 	s.busy = false
 }
 
-// holdRow holds the row in the account of s, by the size of its values,
+// holdRow holds the row in the account of s, by access.ValuesMemorySize,
 // and passes it to the fn of s.
 func (s *subRun) holdRow(row []types.Value, size int) (bool, error) {
-	if err := s.run.acct.Hold(access.ValuesSize(row)); err != nil {
+	if err := s.run.acct.Hold(access.ValuesMemorySize(row)); err != nil {
 		return false, err
 	}
 	return s.fn(row, size)

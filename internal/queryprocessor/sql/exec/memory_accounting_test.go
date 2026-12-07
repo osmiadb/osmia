@@ -276,6 +276,42 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 	}
 	_, arrTx := memTable(t, []catalog.Column{{Name: "a", Type: arrInt}}, arrRows)
 
+	// 256-field Struct (id + 255 NULL fields) table for Sort / Distinct.
+	const structFields = 256
+	sFields := make([]types.Field, structFields)
+	sFields[0] = types.Field{Name: "f0", Type: types.Of(types.Int64)}
+	for i := 1; i < structFields; i++ {
+		sFields[i] = types.Field{Name: fmt.Sprintf("f%d", i), Type: nullInt}
+	}
+	wideStructType, err := types.StructOf(sFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	structRows := make([][]types.Value, wideN)
+	for i := range structRows {
+		fv := make([]types.Value, structFields)
+		fv[0] = types.Int64Value(int64(wideN - i))
+		for j := 1; j < structFields; j++ {
+			fv[j] = types.Null()
+		}
+		structRows[i] = []types.Value{types.Int64Value(int64(wideN - i)), types.StructValue(fv)}
+	}
+	_, structTx := memTable(t, []catalog.Column{{Name: "s", Type: wideStructType}}, structRows)
+
+	// 1,000-row table for many-groups 20-COUNT(DISTINCT) stress test.
+	const distinctGroupsN = 1000
+	dgRows := make([][]types.Value, distinctGroupsN)
+	for i := range dgRows {
+		dgRows[i] = []types.Value{types.Int64Value(int64(i + 1))}
+	}
+	_, dgTx := memTable(t, nil, dgRows)
+	var twentyDistinct strings.Builder
+	twentyDistinct.WriteString("SELECT id")
+	for i := range 20 {
+		fmt.Fprintf(&twentyDistinct, ", count(DISTINCT id) AS d%d", i)
+	}
+	twentyDistinct.WriteString(" FROM t GROUP BY id")
+
 	type probeCase struct {
 		name      string
 		tx        *pageTestTxn
@@ -299,35 +335,49 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 			tx:       smallTx,
 			sql:      "SELECT id FROM t ORDER BY -id",
 			wantRows: smallN,
-			maxAmp:   60,
+			maxAmp:   4,
 		},
 		{
 			name:     "Sort/wide-100-NULL",
 			tx:       wideTx,
 			sql:      "SELECT id FROM t ORDER BY -id",
 			wantRows: wideN,
-			maxAmp:   50,
+			maxAmp:   4,
+		},
+		{
+			name:     "Sort/wide-256-null-struct",
+			tx:       structTx,
+			sql:      "SELECT id, s FROM t ORDER BY -id",
+			wantRows: wideN,
+			maxAmp:   4,
 		},
 		{
 			name:     "Group/many-groups-count",
 			tx:       smallTx,
 			sql:      "SELECT id, count(*) AS n FROM t GROUP BY id",
 			wantRows: smallN,
-			maxAmp:   350,
+			maxAmp:   4,
+		},
+		{
+			name:     "Group/many-groups-20-count-distinct",
+			tx:       dgTx,
+			sql:      twentyDistinct.String(),
+			wantRows: distinctGroupsN,
+			maxAmp:   4,
 		},
 		{
 			name:     "Group/single-group-count-distinct",
 			tx:       smallTx,
 			sql:      "SELECT count(DISTINCT id) AS n FROM t",
 			wantRows: 1,
-			maxAmp:   120,
+			maxAmp:   4,
 		},
 		{
 			name:     "Group/single-group-percentile",
 			tx:       smallTx,
 			sql:      "SELECT percentile(id, 0.5) AS p FROM t",
 			wantRows: 1,
-			maxAmp:   6,
+			maxAmp:   4,
 		},
 		{
 			name:          "Distinct/empty-array-pairs",
@@ -335,7 +385,15 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 			sql:           "SELECT DISTINCT id, a FROM t",
 			measureAtLast: true,
 			wantRows:      smallN,
-			maxAmp:        120,
+			maxAmp:        4,
+		},
+		{
+			name:          "Distinct/wide-256-null-struct",
+			tx:            structTx,
+			sql:           "SELECT DISTINCT id, s FROM t",
+			measureAtLast: true,
+			wantRows:      wideN,
+			maxAmp:        4,
 		},
 		{
 			name:          "Union/dedup-small-INT64",
@@ -343,14 +401,14 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 			sql:           "SELECT id FROM t UNION SELECT id FROM t WHERE id = 0",
 			measureAtLast: true,
 			wantRows:      smallN,
-			maxAmp:        120,
+			maxAmp:        4,
 		},
 		{
 			name:     "With/outer-sort",
 			tx:       smallTx,
 			sql:      "WITH w AS (SELECT id FROM t) SELECT id FROM w ORDER BY -id",
 			wantRows: smallN,
-			maxAmp:   60,
+			maxAmp:   4,
 		},
 		{
 			name:      "runHeapPage/non-key-order",
@@ -359,7 +417,7 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 			paginated: true,
 			pageSize:  smallN - 1,
 			wantRows:  smallN - 1,
-			maxAmp:    60,
+			maxAmp:    4,
 		},
 		{
 			name:      "prevPageToken/reverse-buffer",
@@ -369,7 +427,7 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 			pageSize:  smallN - 1,
 			prevPage:  true,
 			wantRows:  smallN - 1,
-			maxAmp:    120,
+			maxAmp:    4,
 		},
 		{
 			name:      "Collected/small-INT64",
@@ -377,7 +435,7 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 			sql:       "SELECT id FROM t",
 			collected: true,
 			wantRows:  smallN,
-			maxAmp:    100,
+			maxAmp:    4,
 		},
 		{
 			name:      "Collected/wide-100-NULL",
@@ -385,7 +443,7 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 			sql:       "SELECT * FROM t",
 			collected: true,
 			wantRows:  wideN,
-			maxAmp:    150,
+			maxAmp:    4,
 		},
 	}
 
@@ -678,4 +736,64 @@ func TestWorkingMemoryZeroLeakOnMidStreamAbortAndError(t *testing.T) {
 		}
 		checkBaseline(t, "percentile snapshot expired", acct)
 	})
+}
+
+// A 256-NULL-field Struct counts all of its field slots in computed_value so
+// ARRAY(<query>) of 256-NULL-field Structs hits the 32 MiB computed_value
+// limit instead of amplifying thousands of times in Go heap memory.
+func TestWideNullStructComputedValueLimit(t *testing.T) {
+	const structFields = 256
+	nullInt, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := make([]types.Field, structFields)
+	for i := range fields {
+		fields[i] = types.Field{Name: fmt.Sprintf("f%d", i), Type: nullInt}
+	}
+	structType, err := types.StructOf(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allNull := make([]types.Value, structFields)
+	for i := range allNull {
+		allNull[i] = types.Null()
+	}
+	sv := types.StructValue(allNull)
+	oneStructBytes := access.ValueMemorySize(sv)
+	if want := (1 + structFields) * access.ValueSlotBytes; oneStructBytes != want {
+		t.Fatalf("ValueMemorySize(256-NULL Struct) = %d, want %d", oneStructBytes, want)
+	}
+	// Exact boundary: fitCount elements fit in 32 MiB (computed_value), and
+	// fitCount+1 elements exceed 32 MiB.
+	const computedMax = 32 << 20
+	fitCount := (computedMax - access.ValueSlotBytes) / oneStructBytes
+	rows := make([][]types.Value, fitCount+1)
+	for i := range rows {
+		rows[i] = []types.Value{types.Int64Value(int64(i + 1)), sv}
+	}
+	_, tx := memTable(t, []catalog.Column{{Name: "s", Type: structType}}, rows)
+
+	atSQL := fmt.Sprintf("SELECT length(ARRAY(SELECT s FROM t WHERE id <= %d)) AS n", fitCount)
+	sink := &sinkRows{}
+	if err := Stream(tx, newMemAcct(t, nil), planSQL(t, tx, atSQL, nil, false), nil, &pageTestLeader{}, sink); err != nil {
+		t.Fatalf("ARRAY of %d 256-NULL Structs failed: %v", fitCount, err)
+	}
+	if sink.count != 1 {
+		t.Fatalf("ARRAY of %d 256-NULL Structs returned %d rows, want 1", fitCount, sink.count)
+	}
+
+	overSQL := fmt.Sprintf("SELECT length(ARRAY(SELECT s FROM t WHERE id <= %d)) AS n", fitCount+1)
+	err = Stream(tx, newMemAcct(t, nil), planSQL(t, tx, overSQL, nil, false), nil, &pageTestLeader{}, &sinkRows{})
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || e.Reason() != reasons.SizeLimitExceeded {
+		t.Fatalf("ARRAY of %d 256-NULL Structs: err = %v, want SIZE_LIMIT_EXCEEDED(computed_value)", fitCount+1, err)
+	}
+	detail, uerr := connectproto.UnmarshalErrorDetail(e.Wire("t").Details()[0])
+	if uerr != nil {
+		t.Fatal(uerr)
+	}
+	if got := detail.(*errdetails.ErrorInfo).GetMetadata()["limit"]; got != "computed_value" {
+		t.Fatalf("limit metadata = %q, want computed_value", got)
+	}
 }

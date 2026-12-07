@@ -350,7 +350,7 @@ func percentileProbeOp() txOp {
 		"SELECT w AS x FROM " + aoTable +
 		") SELECT percentile(char_length(x), 0.5) AS m FROM u"
 	seedStr := StringValue(strings.Repeat("a", 1023))
-	padStr := StringValue(strings.Repeat("b", 32756))
+	padStr := StringValue(strings.Repeat("b", 32408))
 	return txOp{method: MethodQuery, steps: []Step{{SQL: sql, Params: []Value{seedStr, padStr, padStr}}}, percentileProbe: true}
 }
 

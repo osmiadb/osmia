@@ -34,11 +34,11 @@ func TestCaseGrowthBoundsTheMappingOfEveryCharacter(t *testing.T) {
 // its lower case U+2C65 has three.
 func TestACaseMappingThatGrowsOverTheLimitFails(t *testing.T) {
 	// The result of k characters has 3k bytes, and a STRING of n bytes
-	// takes access.BytesSize(n).
-	k := (computedMax - 4) / 3
-	pad := computedMax - 4 - 3*k
-	if access.BytesSize(3*k+pad) != computedMax {
-		t.Fatalf("access.BytesSize(%d) = %d, want %d", 3*k+pad, access.BytesSize(3*k+pad), computedMax)
+	// takes access.BytesMemorySize(n).
+	k := (computedMax - access.ValueSlotBytes) / 3
+	pad := computedMax - access.ValueSlotBytes - 3*k
+	if access.BytesMemorySize(3*k+pad) != computedMax {
+		t.Fatalf("access.BytesMemorySize(%d) = %d, want %d", 3*k+pad, access.BytesMemorySize(3*k+pad), computedMax)
 	}
 	s := strings.Repeat("Ⱥ", k) + strings.Repeat("a", pad)
 	got, err := mapCase(s, unicode.ToLower, "the function lower", 7)

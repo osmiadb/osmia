@@ -34,7 +34,7 @@ func jsonRows(texts ...string) *probe {
 func TestAUnionGivesTheRowsOfItsFirstPartsOnce(t *testing.T) {
 	held := int64(0)
 	for _, v := range []int64{1, 2, 3} {
-		held += int64(access.ValuesSize([]types.Value{types.Int64Value(v)}))
+		held += int64(access.HashEntrySize([]types.Value{types.Int64Value(v)}))
 	}
 	for _, c := range []struct {
 		dedup int
@@ -131,7 +131,7 @@ func unnestOf(r *run, left []types.Value) ([]string, error) {
 // through the account, so a run whose transaction ended stops after the
 // elements of one check.
 func TestUnnestGivesTheElementsInTheirOrder(t *testing.T) {
-	size := "/" + strconv.Itoa(access.ValuesSize([]types.Value{types.Int64Value(3)}))
+	size := "/" + strconv.Itoa(access.ValuesMemorySize([]types.Value{types.Int64Value(3)}))
 	got, err := unnestOf(newRunOf(t), []types.Value{arrayOf(3, 1, 2)})
 	if err != nil || !slices.Equal(got, []string{"3" + size, "1" + size, "2" + size}) {
 		t.Errorf("the Unnest = %v with %q, want 3, 1, and 2", err, got)

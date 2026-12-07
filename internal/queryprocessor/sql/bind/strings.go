@@ -77,12 +77,12 @@ func caseGrowth(n int) int { return n + n/2 }
 // s, so mapCase checks its size before it builds it, as the value that what
 // at the offset pos computes.
 func mapCase(s string, to func(rune) rune, what string, pos int) (string, error) {
-	if access.BytesSize(caseGrowth(len(s))) > computedMax {
+	if access.BytesMemorySize(caseGrowth(len(s))) > computedMax {
 		n := 0
 		for _, r := range s {
 			n += utf8.RuneLen(to(r))
 		}
-		if err := checkComputed(access.BytesSize(n), what, pos); err != nil {
+		if err := checkComputed(access.BytesMemorySize(n), what, pos); err != nil {
 			return "", err
 		}
 	}

@@ -188,7 +188,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 	var gatherErr error
 	evalRes.Rows.ForEach(func(rowID uint64) bool {
 		keys := make([][]byte, len(opts.OrderBy))
-		rowMem := 8
+		rowMem := BitmapOrderEntryOverhead + len(opts.OrderBy)*BitmapOrderKeyOverhead
 		for i, oc := range opts.OrderBy {
 			revKey, err := keyspace.BitmapReverseKey(tableID, uint64(oc.IndexID), kt, rowID)
 			if err != nil {
@@ -579,7 +579,7 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				ch.ForEach(func(off uint16) bool {
 					rid := keyspace.BitmapRowID(gc.chunkID, off)
 					if whereBM == nil || whereBM.Contains(rid) {
-						if err := groupScope.Hold(8); err != nil {
+						if err := groupScope.Hold(BitmapOrderEntryOverhead); err != nil {
 							matchErr = err
 							return false
 						}
@@ -629,7 +629,7 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 						if err := tx.RecordReadKey(opts.RowSource, mapKey); err != nil {
 							return err
 						}
-						groupScope.ReleaseBytes(8)
+						groupScope.ReleaseBytes(BitmapOrderEntryOverhead)
 						skippedMapBytes += mapBytes
 						continue
 					}

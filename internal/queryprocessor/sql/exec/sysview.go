@@ -41,7 +41,7 @@ func (r *run) systemView(n *plan.SystemView, _ *bind.Env, _ []types.Value, out e
 		c.ColumnarLookup = sl.SystemColumnar(ctx, r.tx.Tenant(), r.tx)
 	}
 	err := sysview.Read(n.View, c, func(row []types.Value) error {
-		size := access.ValuesSize(row)
+		size := access.ValuesMemorySize(row)
 		if err := r.acct.Pass(size); err != nil {
 			return err
 		}

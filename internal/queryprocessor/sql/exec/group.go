@@ -20,16 +20,15 @@ type group struct {
 	keys   []types.Value
 	states []bind.State
 	seen   []rowSet
-	// kept holds, for each aggregate that Keeps a value, the part of the
-	// working memory of the statement that counts the value, and keptSize
-	// its size.
-	kept     []*account.Statement
+	// keptSize holds, for each aggregate that Keeps a value, the bytes
+	// currently counted in the scope of the Group.
 	keptSize []int
 }
 
 // groups holds the groups of a Group, in the order of their first rows,
 // and finds the group of the values of the keys of a row by their hash.
 type groups struct {
+	acct  *account.Statement
 	seed  maphash.Seed
 	index map[uint64][]*group
 	list  []*group
@@ -38,17 +37,14 @@ type groups struct {
 // group runs the Group n. It reads every row of its input, and evaluates
 // the keys and the argument of each aggregate for each row, before it
 // passes a row. The working memory of the statement counts what the groups
-// hold, which are values that the Group computes and no rows of tables:
-// the values of the keys of each group, each value that an aggregate with
-// DISTINCT takes, and the values that an aggregate such as max or
-// percentile keeps, until it keeps others, or the Group ends. It counts the
-// keys and the values of DISTINCT with the size of a row of a result,
-// access.ValuesSize, and the kept values with State.KeptBytes. Then it
-// passes the row of each group, in the order of the first rows of the
-// groups, with the size of a row of a result.
+// hold: each group's fixed overhead, keys, aggregate states, each value that
+// an aggregate with DISTINCT takes, and the values that an aggregate such as
+// max or percentile keeps until the Group ends. Then it passes the row of
+// each group, in the order of the first rows of the groups.
 func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) error {
-	all := groups{seed: maphash.MakeSeed(), index: map[uint64][]*group{}}
-	defer all.release()
+	scope := r.acct.Scope()
+	defer scope.Release()
+	all := groups{acct: scope, seed: maphash.MakeSeed(), index: map[uint64][]*group{}}
 	if s, ok := n.Input.(*plan.Scan); ok && s.Time != nil {
 		done, err := r.groupColumns(n, s, &all, env, left)
 		if err != nil {
@@ -82,7 +78,7 @@ func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) 
 					continue
 				}
 			}
-			if err := g.take(r, i, a, v, env); err != nil {
+			if err := g.take(r, all.acct, i, a, v, env); err != nil {
 				return false, err
 			}
 		}
@@ -96,9 +92,9 @@ func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) 
 
 // take adds the value v, which is not NULL unless a is count(*), to the
 // state of the aggregate a at i of g: once for each value with DISTINCT.
-func (g *group) take(r *run, i int, a *bind.Aggregate, v types.Value, env *bind.Env) error {
+func (g *group) take(r *run, acct *account.Statement, i int, a *bind.Aggregate, v types.Value, env *bind.Env) error {
 	if a.Distinct {
-		added, err := g.seen[i].add(r, []types.Value{v})
+		added, err := g.seen[i].add(r, acct, []types.Value{v})
 		if err != nil || !added {
 			return err
 		}
@@ -107,7 +103,7 @@ func (g *group) take(r *run, i int, a *bind.Aggregate, v types.Value, env *bind.
 		return err
 	}
 	if a.Keeps() {
-		return g.keep(r, i)
+		return g.keep(acct, i)
 	}
 	return nil
 }
@@ -189,7 +185,7 @@ func (r *run) groupColumns(n *plan.Group, s *plan.Scan, all *groups, env *bind.E
 						continue
 					}
 				}
-				if err := g.take(r, j, a, v, env); err != nil {
+				if err := g.take(r, all.acct, j, a, v, env); err != nil {
 					return false, err
 				}
 			}
@@ -216,7 +212,7 @@ func (r *run) passGroups(n *plan.Group, all *groups, out emit) error {
 			}
 			row = append(row, v)
 		}
-		more, err := out(row, access.ValuesSize(row))
+		more, err := out(row, access.ValuesMemorySize(row))
 		if err != nil || !more {
 			return err
 		}
@@ -230,7 +226,7 @@ func (r *run) passGroups(n *plan.Group, all *groups, out emit) error {
 // newGroup returns the group of the keys keys, with the state of each
 // aggregate of aggs over no row.
 func newGroup(keys []types.Value, aggs []*bind.Aggregate) *group {
-	g := &group{keys: keys, states: make([]bind.State, len(aggs)), seen: make([]rowSet, len(aggs)), kept: make([]*account.Statement, len(aggs)), keptSize: make([]int, len(aggs))}
+	g := &group{keys: keys, states: make([]bind.State, len(aggs)), seen: make([]rowSet, len(aggs)), keptSize: make([]int, len(aggs))}
 	for i, a := range aggs {
 		g.states[i] = a.Start()
 		if a.Distinct {
@@ -243,33 +239,18 @@ func newGroup(keys []types.Value, aggs []*bind.Aggregate) *group {
 // keep counts the values that the state of the aggregate i of g keeps, in
 // place of the values that it kept before: it holds or releases the
 // difference of their sizes only.
-func (g *group) keep(r *run, i int) error {
+func (g *group) keep(acct *account.Statement, i int) error {
 	size := g.states[i].KeptBytes()
-	if g.kept[i] == nil {
-		g.kept[i] = r.acct.Scope()
-	}
 	switch d := size - g.keptSize[i]; {
 	case d > 0:
-		if err := g.kept[i].Hold(d); err != nil {
+		if err := acct.Hold(d); err != nil {
 			return err
 		}
 	case d < 0:
-		g.kept[i].ReleaseBytes(-d)
+		acct.ReleaseBytes(-d)
 	}
 	g.keptSize[i] = size
 	return nil
-}
-
-// release gives back the working memory that counts the values that the
-// aggregates of the groups keep.
-func (s *groups) release() {
-	for _, g := range s.list {
-		for _, k := range g.kept {
-			if k != nil {
-				k.Release()
-			}
-		}
-	}
 }
 
 // find returns the group of the values keys of a row. It begins the group
@@ -303,7 +284,13 @@ func (s *groups) findOrBegin(r *run, keys []types.Value, aggs []*bind.Aggregate,
 			return g, nil
 		}
 	}
-	if err := r.acct.Hold(access.ValuesSize(keys)); err != nil {
+	distinctAggs := 0
+	for _, a := range aggs {
+		if a.Distinct {
+			distinctAggs++
+		}
+	}
+	if err := s.acct.Hold(access.GroupMemorySize(keys, len(aggs), distinctAggs)); err != nil {
 		return nil, err
 	}
 	if copyKeys {

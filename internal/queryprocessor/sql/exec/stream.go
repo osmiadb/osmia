@@ -39,7 +39,7 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 		return err
 	}
 	err = r.scanEvents(n, rng, func(values []types.Value) error {
-		more, err := out(values, access.ValuesSize(values))
+		more, err := out(values, access.ValuesMemorySize(values))
 		switch {
 		case err != nil:
 			return err
@@ -558,22 +558,18 @@ func (ret *emitReturning) add(e logentry.StreamEvent, receipt string, env *bind.
 		}
 		row[j] = v
 	}
-	if err := ret.acct.Hold(access.ValuesSize(row) + committedSize*len(row)); err != nil {
+	if err := ret.acct.Hold(access.CollectedRowSize(row)); err != nil {
 		return err
 	}
 	ret.rows = append(ret.rows, row)
 	if ret.events != nil {
-		if err := ret.acct.Hold(access.ValuesSize(values)); err != nil {
+		if err := ret.acct.Hold(access.CollectedRowSize(values)); err != nil {
 			return err
 		}
 		ret.events = append(ret.events, values)
 	}
 	return nil
 }
-
-// committedSize is the most bytes of a value that the commit gives a row of
-// RETURNING, which the row holds before the commit: a UINT64 or a TIMESTAMP.
-const committedSize = 10
 
 // complete returns the function that completes the rows of RETURNING with
 // the values that the commit gives the events. The events of the statement

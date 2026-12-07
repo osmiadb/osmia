@@ -136,7 +136,7 @@ func (r *run) runTimeKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedPag
 				return false, err
 			}
 			if isPrev {
-				sz := access.ValuesSize(proj)
+				sz := access.CollectedRowSize(proj)
 				if err := revScope.Hold(sz); err != nil {
 					return false, err
 				}

@@ -65,14 +65,16 @@ func (b *sortBuffer) release() {
 
 // sort runs the Sort n: it holds the rows of its input, each with the value
 // of each key, sorts them, and then passes each row, with its keys after it
-// when n stores them. It counts each row that it holds, plus the values of
-// computed ORDER BY keys, in the working memory of the statement.
+// when n stores them. It counts each row that it holds, plus fixed per-row
+// sort overhead and the keys of ORDER BY, in the working memory of the
+// statement.
 func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) error {
 	b := r.sortBuffer(n)
 	defer b.release()
 	err := r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		at := len(b.keys)
 		keySize := 0
+		computedKeySize := 0
 		for _, k := range n.Keys {
 			v, err := k.Value.Eval(row, env)
 			if err != nil {
@@ -81,17 +83,22 @@ func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) er
 				return false, err
 			}
 			if k.Value.Slot < 0 {
-				keySize += access.ValuesSize([]types.Value{v})
+				s := access.ValueMemorySize(v)
+				keySize += s
+				computedKeySize += s
+			} else {
+				keySize += access.ValueSlotBytes
 			}
 			b.keys = append(b.keys, v)
 		}
-		heldSize := size + keySize
+		rowSize := access.RowMemorySize(size, row)
+		heldSize := access.SortRowOverhead + rowSize + keySize
 		if err := r.acct.Hold(heldSize); err != nil {
 			clear(b.keys[at:])
 			b.keys = b.keys[:at]
 			return false, err
 		}
-		b.all = append(b.all, held{row: row, keys: b.keys[at:len(b.keys):len(b.keys)], size: heldSize})
+		b.all = append(b.all, held{row: row, keys: b.keys[at:len(b.keys):len(b.keys)], size: rowSize + computedKeySize})
 		return true, nil
 	})
 	if err != nil {

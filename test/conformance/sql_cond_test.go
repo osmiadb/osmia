@@ -315,12 +315,12 @@ func TestAConcatenationOverTheComputedValueLimitFails(t *testing.T) {
 		sends:          eachSendMode,
 		large:          true,
 		run: func(t *testing.T, c combination) {
-			// A STRING of n bytes in a result takes n bytes and the varint
-			// of n + 1.
+			// A STRING of n bytes takes BytesMemorySize(n) bytes as a computed
+			// value.
 			const limit = 32 << 20
-			half := (limit - 4) / 2
-			if access.BytesSize(2*half) != limit {
-				t.Fatalf("a value of %d bytes takes %d bytes, want %d", 2*half, access.BytesSize(2*half), limit)
+			half := (limit - access.ValueSlotBytes) / 2
+			if access.BytesMemorySize(2*half) != limit {
+				t.Fatalf("a value of %d bytes takes %d bytes, want %d", 2*half, access.BytesMemorySize(2*half), limit)
 			}
 			body := strings.Repeat("a", half)
 			s := startIn(t, c.configuration)

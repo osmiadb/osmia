@@ -153,6 +153,6 @@ func (r *run) project(n *plan.Project, env *bind.Env, left []types.Value, out em
 			}
 			values[j] = v
 		}
-		return out(values, max(size, access.ValuesSize(values)))
+		return out(values, access.RowMemorySize(size, values))
 	})
 }

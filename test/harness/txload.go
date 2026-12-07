@@ -526,7 +526,7 @@ func bitmapMemProbeOp() txOp {
 		"SELECT w AS x FROM " + bmTable + " WHERE (cat = 0 OR cat = 1) AND (flag = true OR has(tags, 'a'))" +
 		") SELECT count(*) FROM u"
 	seedStr := StringValue(strings.Repeat("a", 1023))
-	padStr := StringValue(strings.Repeat("b", 32756))
+	padStr := StringValue(strings.Repeat("b", 32408))
 	return txOp{
 		method:         MethodQuery,
 		steps:          []Step{{SQL: sql, Params: []Value{seedStr, padStr, padStr}}},

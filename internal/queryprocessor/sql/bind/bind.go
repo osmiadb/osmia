@@ -330,6 +330,9 @@ type binder struct {
 	// rule is the rule of the expression that the definition of a table
 	// keeps, while the binder checks one, and nil otherwise.
 	rule *exprRule
+	// observe, when it is not nil, gets each expression that compileAs
+	// checks, with the expression that it checked in its place.
+	observe func(e syntax.Expr, x *Expr)
 }
 
 // Bind binds the statement p in the catalog c, with the request req. req

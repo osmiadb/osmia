@@ -86,7 +86,7 @@ func TestAlterTableChecksInBackgroundOfTheActionsOfAFixedClass(t *testing.T) {
 		{"ALTER TABLE t ADD COLUMN n Nullable(INT64) IN BACKGROUND", reasons.InvalidRequest},
 		{"ALTER TABLE t ADD COLUMN n INT64 AS (id) STORED", reasons.InvalidRequest},
 		{"ALTER TABLE t ADD COLUMN n INT64 AS (id) STORED IN BACKGROUND", reasons.Unimplemented},
-		{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE Nullable(STRING) IN BACKGROUND", reasons.Unimplemented},
+		{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE Nullable(STRING) IN BACKGROUND", reasons.InvalidRequest},
 	} {
 		_, err := bindAlter(t, c.sql, oneTable{t: tbl, reads: &uses}, cat, snapshot)
 		if got := reasonOf(err); got != c.want {

@@ -122,10 +122,10 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable, short string) er
 	return b.checkAlterClass(s, a, class)
 }
 
-// addLink gives the table of a the key of its new link col, and the target
-// of col the link, by the rules of the links of CREATE TABLE. A link that
-// does not allow NULL closes no cycle of such links: the first row of a
-// table of the cycle could not be written.
+// addLink gives the table of a the key of its new link col, unless its
+// primary key begins with col, and the target of col the link, by the
+// rules of the links of CREATE TABLE. A link that does not allow NULL
+// closes no cycle of such links (checkNotNullLink).
 func (b *binder) addLink(a *AlterTable, col catalog.Column) error {
 	def, full := a.Def, a.Full
 	target := col.Type.Target()
@@ -136,23 +136,17 @@ func (b *binder) addLink(a *AlterTable, col catalog.Column) error {
 		}
 	}
 	if !col.Type.Nullable() {
-		closes, err := b.reaches(id, def.ID)
-		if err != nil {
+		if err := b.checkNotNullLink(a, col); err != nil {
 			return err
-		}
-		if closes && id == def.ID {
-			return selfCycle(col.Name, full)
-		}
-		if closes {
-			//msgcheck:allow the message holds the names of a column and tables, which the rule allows
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is a REF to the table %s that does not allow NULL, and REF columns that do not allow NULL lead from %s back to %s, so no row of them could be the first; give the column the type Nullable(REF(...))", col.Name, full, target.Name, target.Name, full))
 		}
 	}
 	if err := checkLinksTo(target, b.linksTo(target.ID)+1); err != nil {
 		return err
 	}
-	if err := def.AddRefKey(col.ID); err != nil {
-		return err
+	if !def.KeyLeads(col.ID) {
+		if err := def.AddRefKey(col.ID); err != nil {
+			return err
+		}
 	}
 	t, err := b.peer(a, id, target.Name)
 	if err != nil {
@@ -160,6 +154,25 @@ func (b *binder) addLink(a *AlterTable, col catalog.Column) error {
 	}
 	t.AddIncomingLink(catalog.IncomingLink{Table: def.ID, Column: col.ID, TableName: full})
 	return checkEntrySets(def, full)
+}
+
+// checkNotNullLink fails with INVALID_REQUEST when col, a link of the table
+// of a that does not allow NULL, closes a cycle of such links: the first
+// row of a table of the cycle could not be written. A new link and a link
+// that stops allowing NULL check it.
+func (b *binder) checkNotNullLink(a *AlterTable, col catalog.Column) error {
+	def, full := a.Def, a.Full
+	target := col.Type.Target()
+	id := catalog.ObjectID(target.ID)
+	closes, err := b.reaches(id, def.ID)
+	switch {
+	case err != nil || !closes:
+		return err
+	case id == def.ID:
+		return selfCycle(col.Name, full)
+	}
+	//msgcheck:allow the message holds the names of a column and tables, which the rule allows
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is a REF to the table %s that does not allow NULL, and REF columns that do not allow NULL lead from %s back to %s, so no row of them could be the first; give the column the type Nullable(REF(...))", col.Name, full, target.Name, target.Name, full))
 }
 
 // reaches reports whether the table from is the table to, or links that do

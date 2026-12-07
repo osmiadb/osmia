@@ -76,7 +76,7 @@ var nestings = map[string]func(n int) string{
 		return "CREATE STREAM s (a = " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + ")"
 	},
 	"HEADERS": func(n int) string {
-		return "EMIT INTO s TYPE 1 HEADERS ('a' = " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + ") PAYLOAD 1"
+		return "EMIT INTO s TYPE 1 HEADERS MAP['a' => " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + "] PAYLOAD 1"
 	},
 	"EMIT": func(n int) string {
 		return "EMIT INTO s TYPE 1 PAYLOAD " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n)
@@ -169,10 +169,10 @@ var joins = map[string]func(n int) string{
 	"EXPLAIN":           func(n int) string { return "EXPLAIN SELECT " + nest(n-3, "1") + items },
 	// Each expression of an EMIT runs for each row that its FROM reads.
 	"the clauses of EMIT before FROM": func(n int) string {
-		return "EMIT INTO s TYPE 1 ORDERING KEY 1 HEADERS ('h' = ((1))) PAYLOAD " + nest(n-2, "1") + " VISIBLE AT ((1)) NAMED ((1))" + items
+		return "EMIT INTO s TYPE 1 ORDERING KEY 1 HEADERS MAP['h' => ((1))] PAYLOAD " + nest(n-2, "1") + " VISIBLE AT ((1)) NAMED ((1))" + items
 	},
 	"the HEADERS of EMIT": func(n int) string {
-		return "EMIT INTO s TYPE 1 HEADERS ('h' = " + nest(n-3, "1") + ") PAYLOAD 1" + items
+		return "EMIT INTO s TYPE 1 HEADERS MAP['h' => " + nest(n-3, "1") + "] PAYLOAD 1" + items
 	},
 	"the WHERE of EMIT": func(n int) string {
 		return "EMIT INTO s TYPE 1 PAYLOAD 1" + items + " WHERE " + nest(n-2, "TRUE")

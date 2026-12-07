@@ -11,7 +11,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/osmiadb/osmia/actions/workflows/judge.yml"><img alt="Verification Harness" src="https://github.com/osmiadb/osmia/actions/workflows/judge.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/osmiadb/osmia/actions/workflows/codeql.yml"><img alt="CodeQL" src="https://github.com/osmiadb/osmia/actions/workflows/codeql.yml/badge.svg?branch=main"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/osmiadb/osmia"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/osmiadb/osmia/badge"></a>
+  <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg"></a>
 </p>
 
 *Pronounced /ˈɑːzmiə ˌdiːˈbiː/.*
@@ -30,6 +33,8 @@ Save data, publish events, and schedule future work in one atomic transaction. D
 </picture>
 
 ## What disappears from your stack
+
+OsmiaDB replaces both sprawling external middleware and queues or history bolted onto mutable tables in a single-primary database. It handles state, history, and async work in one engine, backed by dedicated KV, columnar, and stream stores that shard automatically by tenant.
 
 | Plumbing you usually maintain | Built into OsmiaDB |
 | --- | --- |
@@ -298,11 +303,30 @@ OsmiaDB puts **correctness and safety first**, then simplicity, then performance
 
 Here is what this structure means for you in production:
 
-* **Failure cases are tested, not hoped away.** Because committed entries store exact values, Storage applies them deterministically, and disk, clock, network, object storage, and randomness live behind one isolated Environment layer at the bottom, OsmiaDB injects real crashes and I/O faults to verify every promise before shipping it. That same isolated clock is also what powers instant virtual-clock testing (`AdvanceClock`) in your own tests.
+* **Deterministic core above an isolated Environment.** Committed entries carry exact values, Storage applies them deterministically, and disk, clock, network, object storage, and randomness sit behind one isolated Environment layer at the bottom. That boundary makes real crash and I/O fault injection possible on the production engine and powers instant virtual-clock testing (`AdvanceClock`) in your own tests.
 * **Fast reads that stay out of the write path.** Snapshot reads go straight to Storage without passing through the Adjudicator or Journal.
 * **One transaction on the outside, three purpose-built stores on the inside.** When queues and history share mutable MVCC tables and B-tree indexes with app state, high-frequency `INSERT`, `UPDATE`, and `DELETE` cycles cause dead-tuple bloat, `VACUUM` pressure, and OLTP cache pollution. Heavy per-connection processes combined with polling or notification locks also make connection costs climb as workers scale. OsmiaDB commits state, history, and events atomically while storing them separately in the KV Store, the Columnar Store, and the Stream Store. Many workers share a single multiplexed gRPC connection with push delivery instead of polling. Consumed events and expired history drop by segment or partition without bloating table indexes or polluting the OLTP cache.
 * **Upgrades without breaking your app.** Once stable, the `v1` API only adds new capabilities and never breaks existing clients. On-disk data migrates automatically from older releases, and upgrades stay rollback-safe until you run `osmia finalize` (see [Compatibility](docs/design/operations.ja.md#互換性)).
 * **Errors your code can handle cleanly.** Every error carries a stable reason code and structured metadata, so your application never has to parse error message text.
+
+## How OsmiaDB is verified
+
+OsmiaDB does not add a guarantee to the specification without an automated way to verify it. Every change passes compile-time structural guards, multi-axis conformance suites, and deterministic fault-injection runs, while scheduled workflows keep searching for race conditions and edge-case bugs ([Verification](docs/roadmap.ja.md#検証の手段)).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/verification-en-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/verification-en.svg">
+  <img alt="OsmiaDB Verification Pipeline and Oracles" src="docs/assets/verification-en.svg">
+</picture>
+
+| Stage | What it enforces or verifies | In this repository |
+| --- | --- | --- |
+| **Single-source codegen** | Generates RPCs, SQL types and functions, error reasons, log events, metrics, CLI commands, and server flags from machine-readable definitions so docs, server, and SDK cannot drift. | [`proto/osmia/v1`](proto/osmia/v1), [`defs/`](defs), [`tools/defgen`](tools/defgen) |
+| **Compile-time static guards** | Custom analyzers enforce deterministic State Machine code, forbid unmanaged goroutines or sleeps in tests, and verify package layer imports and every doc SQL example against the design docs. They also type-check error and log call sites so row values and secrets cannot leak, enforce a pure-Go (`CGO_ENABLED=0`) dependency allowlist, and require 40-char commit SHAs on CI actions. | [`tools/detcheck`](tools/detcheck), [`tools/testcheck`](tools/testcheck), [`tools/msgcheck`](tools/msgcheck), [`tools/archcheck`](tools/archcheck), [`tools/doccheck`](tools/doccheck), [`tools/depcheck`](tools/depcheck), [`tools/pincheck`](tools/pincheck) |
+| **Multi-axis conformance & scale** | Checks every specification promise — including failure paths, exact limit boundaries, and external standard test vectors — across gRPC and HTTP/JSON, `--in-memory` and disk, and batch and interactive transactions. Scale checks also measure 10x input growth and verify that deleted rows and consumed events reclaim disk space. | [`test/conformance`](test/conformance), [`test/boundary`](test/boundary) |
+| **Deterministic fault harness** | Drives concurrent workloads while injecting seed-scheduled `SIGKILL` crashes, exhaustive stops at every write and `fsync` boundary, disk I/O errors, committed-byte corruption, OS clock jumps, and client disconnects. Dedicated runs also shrink internal WAL, Stream, memtable, and checkpoint thresholds and assert through closed counters that every rollover and recovery path actually fired. | [`test/harness`](test/harness), [`test/recovery`](test/recovery), [`defs/testports.txtpb`](defs/testports.txtpb) |
+| **Independent recovery oracles** | Re-executes committed transactions one by one in commit order to verify that every statement result and final state match a serial execution oracle. It also checks that replaying the WAL from empty state matches replaying from checkpoints, and verifies index consistency, tenant isolation, and structured error and log invariants. | [`serial.go`](test/harness/serial.go), [`state.go`](test/harness/state.go), [`judge.yml`](.github/workflows/judge.yml) |
+| **Oracle self-tests & scheduled runs** | Test-only builds plant deliberate State Machine defects to prove that the independent model and serial oracles catch bugs even when every WAL replay repeats the same wrong state. Scheduled workflows run multi-CPU race stress tests with fresh seeds four times a day and sharded fuzzing daily, retaining failure artifacts and filing bug issues automatically. | [`defect_test.go`](test/harness/defect_test.go), [`stress.yml`](.github/workflows/stress.yml), [`fuzz.yml`](.github/workflows/fuzz.yml) |
 
 ## Why OsmiaDB & the name
 
@@ -319,10 +343,13 @@ OsmiaDB is under active development and has no stable release yet. Check the [ro
 * [Documentation map](docs/README.md): full specification and design documents.
 * [Guarantees](docs/guarantees.ja.md), [Design principles](docs/principles.ja.md), and [Non-goals](docs/non-goals.ja.md).
 * [Roadmap](docs/roadmap.ja.md): milestone order and verification criteria.
+* [gRPC service definitions](proto/osmia/v1) and [definition files](defs): machine-readable English specifications for RPCs, SQL types and functions, error reasons, metrics, CLI commands, and flags.
+
+The prose design documents are currently written in Japanese ([Language of the documents](docs/README.md#language-of-the-documents)).
 
 ## Contributing
 
-OsmiaDB is not ready for code contributions yet. Questions and feedback on the design are welcome in [GitHub Issues](https://github.com/osmiadb/osmia/issues). The rules for issues are in [CONTRIBUTING.md](CONTRIBUTING.md).
+OsmiaDB is not ready for code contributions yet. Questions, use cases, and feedback on the design are welcome via a [Discussion issue](https://github.com/osmiadb/osmia/issues/new?template=0-discussion.yml). Rules for development issues and milestones are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

@@ -8,7 +8,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
    一括トランザクションは `ExecuteTx`（単一 RPC）で、対話型トランザクションは `Transaction`（gRPC 双方向ストリーム）で提供する。`ExecuteTx` は 1 回の RPC にテナント ID、条件ガード付き SQL 文、構造化 `AppendBatch`、構造化 `Emit`、決着（`Settlement`）、冪等キーをまとめて送れるため、HTTP/JSON からもそのまま利用できる。公式 SDK は、対話型トランザクションを関数として受け取り、競合時に自動でやり直す API（例：`db.Transaction(ctx, func(tx) error)`）を主な入り口とする。
 2. **SQL 文と構造化フィールドの併用：**
    `EMIT`、`CANCEL`、`ACK` / `NAK` / `TERM`、および Append-Only テーブルへの追記（`AppendBatch`）は、SQL 文としてだけでなく、`ExecuteTx` の Protobuf 構造化フィールドとしても渡せる。
-   * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** SQL では `EMIT ... FROM`、`INSERT ... SELECT`、`RETURNING`、対話型トランザクション、CLI で自然に書け、構造化フィールドでは実行時まで数が決まらない `headers`、バイナリペイロード、大量行のバッチ追記を SQL 文字列の組み立てやエスケープなしに型安全かつ高スループットに扱えるためである。
+   * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** SQL では `EMIT ... FROM`、`INSERT ... SELECT`、`RETURNING`、対話型トランザクション、CLI で自然に書け、構造化フィールドではバイナリペイロード、大量行のバッチ追記を SQL 文字列の組み立てやエスケープなしに型安全かつ高スループットに扱えるためである。
      * HTTP/JSON の補助口の利用者には、公式 SDK がない。構造化フィールドがあれば、イベントと追記する行を JSON の値として送れ、SQL 文字列を組み立てずに済む。
      * `ExecuteTxRequest.settlements` は、`Settle` RPC の `SettleAction` と同じ形で、受け取った配信の決着を書き込みと同じトランザクションで確定する。一度に決着する `receipt` の数は実行時まで決まらないため、`receipt` ごとに SQL 文を作らずに済むようにする。
    * 構造化 `EmitMutation` は、`EMIT` 文の `FROM` 句と `RETURNING` 句以外の句に対応する（`visible_at` は `VISIBLE AT` に、`visible_after` は `VISIBLE AFTER` に対応する）。

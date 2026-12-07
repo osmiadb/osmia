@@ -33,7 +33,7 @@ var streamColumns = []*osmiav1.Column{
 	{Name: "tenant", Type: "Nullable(STRING)"},
 	{Name: "ordering_key", Type: "Nullable(STRING)"},
 	{Name: "name", Type: "Nullable(STRING)"},
-	{Name: "headers", Type: "JSON"},
+	{Name: "headers", Type: "Map(STRING, STRING)"},
 	{Name: "payload", Type: "BYTES"},
 }
 
@@ -44,16 +44,26 @@ const eventColumns = "seq, type, tenant, ordering_key, name, headers, payload"
 // eventColumnsOf are the columns of a query of eventColumns.
 var eventColumnsOf = []*osmiav1.Column{streamColumns[1], streamColumns[4], streamColumns[5], streamColumns[6], streamColumns[7], streamColumns[8], streamColumns[9]}
 
+// headers returns the value of the column headers with the pairs of kv: the
+// name of a header, and then its value.
+func headers(kv ...string) *osmiav1.Value {
+	vs := make([]*osmiav1.Value, len(kv))
+	for i, s := range kv {
+		vs[i] = stringValue(s)
+	}
+	return mapValue(vs...)
+}
+
 // event returns a row of eventColumns. tenant and orderingKey are empty for
 // NULL.
-func event(seq uint64, typ, tenant, orderingKey, headers string, payload ...byte) *osmiav1.Row {
+func event(seq uint64, typ, tenant, orderingKey string, headers *osmiav1.Value, payload ...byte) *osmiav1.Row {
 	opt := func(s string) *osmiav1.Value {
 		if s == "" {
 			return nullValue()
 		}
 		return stringValue(s)
 	}
-	return values(uint64Value(seq), stringValue(typ), opt(tenant), opt(orderingKey), nullValue(), jsonValue(headers), bytesValue(payload...))
+	return values(uint64Value(seq), stringValue(typ), opt(tenant), opt(orderingKey), nullValue(), headers, bytesValue(payload...))
 }
 
 // sendNotRecorded sends req in the send mode of c, and returns the
@@ -250,17 +260,17 @@ func TestAStructuredEmitAndAnEmitMakeTheSameEvent(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM domain_events"))
-			sql := "EMIT INTO domain_events TYPE 'invoice.paid' ORDERING KEY 'order:7' HEADERS ('traceparent' = ?, 'source' = 'billing') PAYLOAD ?"
-			headers := map[string]string{"traceparent": "00-1", "source": "billing"}
+			sql := "EMIT INTO domain_events TYPE 'invoice.paid' ORDERING KEY 'order:7' HEADERS MAP['traceparent' => ?, 'source' => 'billing'] PAYLOAD ?"
+			hs := map[string]string{"traceparent": "00-1", "source": "billing"}
 			for _, tenant := range []string{"", "acme"} {
 				cl.emitIn(t, tenant, sqlStep(sql, stringValue("00-1"), bytesValue('{', '}')))
 				cl.emitTx(t, &osmiav1.ExecuteTxRequest{Tenant: tenant, Emits: []*osmiav1.EmitMutation{{
-					Stream: "domain_events", Type: "invoice.paid", OrderingKey: "order:7", Headers: headers, Payload: []byte("{}"),
+					Stream: "domain_events", Type: "invoice.paid", OrderingKey: "order:7", Headers: hs, Payload: []byte("{}"),
 				}}})
 				cl.emitTx(t, &osmiav1.ExecuteTxRequest{Tenant: tenant, Emits: []*osmiav1.EmitMutation{{
-					Stream: "public.domain_events", Type: "invoice.paid", OrderingKey: "order:7", Headers: headers, Payload: []byte("{}"),
+					Stream: "public.domain_events", Type: "invoice.paid", OrderingKey: "order:7", Headers: hs, Payload: []byte("{}"),
 				}}})
-				h := `{"source":"billing","traceparent":"00-1"}`
+				h := headers("source", "billing", "traceparent", "00-1")
 				cl.checkQueryIn(t, tenant, "SELECT "+eventColumns+" FROM domain_events ORDER BY seq", eventColumnsOf, []*osmiav1.Row{
 					event(1, "invoice.paid", tenant, "order:7", h, '{', '}'),
 					event(2, "invoice.paid", tenant, "order:7", h, '{', '}'),
@@ -491,9 +501,10 @@ func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 // The parts of an event follow their rules. TYPE has 1 to 255 bytes of at
 // most 16 segments of the lower case letters, the digits, '_', and '-', and
 // does not begin with '_'. A header has a name of 1 to 64 bytes of the same
-// characters that does not begin with '_', and a STRING value, at most 64
-// headers have at most 16 KiB, and two headers of one name fail with
-// INVALID_REQUEST. An ordering key has 1 to 255 bytes and no control
+// characters that does not begin with '_', and a STRING value, and at most
+// 64 headers have at most 16 KiB. HEADERS takes a Map(STRING, STRING),
+// which a parameter gives as well as a literal, and is not NULL; an empty
+// Map gives no header. An ordering key has 1 to 255 bytes and no control
 // character, and NULL stands for none. PAYLOAD is not NULL, and the payload
 // and the headers have at most 1 MiB. A transaction with a tenant ID emits
 // the events of its tenant, and one without a tenant ID the events with no
@@ -509,11 +520,10 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-			invalidRequest := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			emit := func(clauses string) string { return "EMIT INTO ev " + clauses }
-			manyHeaders := make([]string, 65)
-			for i := range manyHeaders {
-				manyHeaders[i] = "'h" + string(rune('a'+i/26)) + string(rune('a'+i%26)) + "' = 'v'"
+			var manyHeaders []string
+			for i := range 65 {
+				manyHeaders = append(manyHeaders, "h"+string(rune('a'+i/26))+string(rune('a'+i%26)), "v")
 			}
 			for _, f := range []struct {
 				sql    string
@@ -531,29 +541,34 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 				{emit("TYPE 'e' ORDERING KEY '' PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'e' ORDERING KEY ? PAYLOAD X''"), []*osmiav1.Value{stringValue("a\nb")}, invalidValue},
 				{emit("TYPE 'e' ORDERING KEY ? PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("k", 256))}, invalidValue},
-				{emit("TYPE 'e' HEADERS ('_db' = 'v') PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS ('Upper' = 'v') PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS ('' = 'v') PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS ('h' = NULL) PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS (? = 'v') PAYLOAD X''"), nil, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS (? = 'v') PAYLOAD X''"), "?")}}},
-				{emit("TYPE 'e' HEADERS ('h' = 'a', 'h' = 'b') PAYLOAD X''"), nil, invalidRequest},
-				{emit("TYPE 'e' HEADERS (" + strings.Join(manyHeaders, ", ") + ") PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS ('h' = ?) PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("v", 16<<10))}, invalidValue},
-				{emit("TYPE 'e' HEADERS ('" + strings.Repeat("h", 65) + "' = 'v') PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS ('h' = 5) PAYLOAD X''"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS ('h' = 5) PAYLOAD X''"), "5")}}},
+				{emit("TYPE 'e' HEADERS MAP['_db' => 'v'] PAYLOAD X''"), nil, invalidValue},
+				{emit("TYPE 'e' HEADERS ? PAYLOAD X''"), []*osmiav1.Value{headers("_db", "v")}, invalidValue},
+				{emit("TYPE 'e' HEADERS MAP['Upper' => 'v'] PAYLOAD X''"), nil, invalidValue},
+				{emit("TYPE 'e' HEADERS MAP['' => 'v'] PAYLOAD X''"), nil, invalidValue},
+				{emit("TYPE 'e' HEADERS MAP['h' => NULL] PAYLOAD X''"), nil, invalidValue},
+				{emit("TYPE 'e' HEADERS NULL PAYLOAD X''"), nil, invalidValue},
+				{emit("TYPE 'e' HEADERS ? PAYLOAD X''"), []*osmiav1.Value{nullValue()}, invalidValue},
+				{emit("TYPE 'e' HEADERS MAP['h' => 'a', 'h' => 'b'] PAYLOAD X''"), nil, invalidValue},
+				{emit("TYPE 'e' HEADERS ? PAYLOAD X''"), []*osmiav1.Value{headers(manyHeaders...)}, invalidValue},
+				{emit("TYPE 'e' HEADERS MAP['h' => ?] PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("v", 16<<10))}, invalidValue},
+				{emit("TYPE 'e' HEADERS MAP['" + strings.Repeat("h", 65) + "' => 'v'] PAYLOAD X''"), nil, invalidValue},
+				{emit("TYPE 'e' HEADERS MAP['h' => 5] PAYLOAD X''"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS MAP['h' => 5] PAYLOAD X''"), "MAP")}}},
+				{emit("TYPE 'e' HEADERS 'h' PAYLOAD X''"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS 'h' PAYLOAD X''"), "'h'")}}},
 				{emit("TYPE 'e' PAYLOAD JSON '{}'"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' PAYLOAD JSON '{}'"), "JSON")}}},
 			} {
 				cl.fails(t, f.want, sqlStep(f.sql, f.params...))
 			}
 			cl.emitIn(t, "acme",
 				sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"),
-				sqlStep("EMIT INTO ev TYPE 'e' ORDERING KEY NULL PAYLOAD X'02'"),
+				sqlStep("EMIT INTO ev TYPE 'e' ORDERING KEY NULL HEADERS MAP[] PAYLOAD X'02'"),
+				sqlStep("EMIT INTO ev TYPE 'e' HEADERS ? PAYLOAD X'04'", headers("b", "2", "a", "1")),
 			)
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'a.b-c_d.e9' ORDERING KEY 'k:1' HEADERS ('trace-id_2' = '') PAYLOAD X'03'"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'a.b-c_d.e9' ORDERING KEY 'k:1' HEADERS MAP['trace-id_2' => ''] PAYLOAD X'03'"))
 			cl.checkQueryIn(t, "", "SELECT "+eventColumns+" FROM ev ORDER BY tenant NULLS FIRST, seq", eventColumnsOf, []*osmiav1.Row{
-				event(1, "a.b-c_d.e9", "", "k:1", `{"trace-id_2":""}`, 3),
-				event(1, "e", "acme", "", "{}", 1),
-				event(2, "e", "acme", "", "{}", 2),
+				event(1, "a.b-c_d.e9", "", "k:1", headers("trace-id_2", ""), 3),
+				event(1, "e", "acme", "", headers(), 1),
+				event(2, "e", "acme", "", headers(), 2),
+				event(3, "e", "acme", "", headers("a", "1", "b", "2"), 4),
 			}, true)
 		},
 	})
@@ -573,7 +588,7 @@ func TestAnEventHasAtMostOneMebibyte(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
 			payload := make([]byte, 1<<20-2)
-			sql := "EMIT INTO ev TYPE 'e' HEADERS ('h' = 'v') PAYLOAD ?"
+			sql := "EMIT INTO ev TYPE 'e' HEADERS MAP['h' => 'v'] PAYLOAD ?"
 			cl.emitIn(t, "", sqlStep(sql, bytesValue(payload...)))
 			cl.fails(t, failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "event"}}, sqlStep(sql, bytesValue(append(payload, 0)...)))
 		},
@@ -789,7 +804,7 @@ func TestReadTheEventsOfAStream(t *testing.T) {
 			)
 			cl.batch(t, sqlStep("INSERT INTO invoices (id, status) VALUES (1, 'PAID'), (2, 'UNPAID'), (3, 'VOID')"))
 			cl.emitIn(t, "",
-				sqlStep(`EMIT INTO ev TYPE 'invoice.paid' HEADERS ('source' = 'billing') PAYLOAD CAST('{"invoice_id":1}' AS BYTES)`),
+				sqlStep(`EMIT INTO ev TYPE 'invoice.paid' HEADERS MAP['source' => 'billing'] PAYLOAD CAST('{"invoice_id":1}' AS BYTES)`),
 				sqlStep(`EMIT INTO ev TYPE 'invoice.created' PAYLOAD CAST('{"invoice_id":2}' AS BYTES)`),
 				sqlStep("EMIT INTO jobs TYPE 'job' PAYLOAD X'00'"),
 			)
@@ -853,7 +868,7 @@ func TestReadTheEventsOfAStream(t *testing.T) {
 			}
 			cl.checkTx(t, "", joined, joinedColumns, joinedRows, true)
 			cl.checkQueryIn(t, "", joined, joinedColumns, joinedRows, true)
-			cl.checkTx(t, "", "SELECT id, (SELECT count(*) FROM ev WHERE headers->>'source' = 'billing') AS n FROM invoices WHERE id = 1",
+			cl.checkTx(t, "", "SELECT id, (SELECT count(*) FROM ev WHERE headers['source'] = 'billing') AS n FROM invoices WHERE id = 1",
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "n", Type: "Nullable(INT64)"}}, []*osmiav1.Row{values(int64Value(1), int64Value(1))}, true)
 			cl.checkTx(t, "", "SELECT type FROM jobs", []*osmiav1.Column{streamColumns[4]}, []*osmiav1.Row{values(stringValue("job"))}, true)
 		},
@@ -1053,7 +1068,7 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM ev (retention = 'WORKQUEUE', max_size_per_tenant = '1 MiB')"))
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'0102'"))
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'e' HEADERS ('k' = 'vv') PAYLOAD X'01'"), sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'e' HEADERS MAP['k' => 'vv'] PAYLOAD X'01'"), sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"))
 			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
 			const sql = "SELECT schema_name, stream_name, tenant, event_count, size_bytes, utilization_pct, unmatched_count, oldest_unmatched_age IS NOT NULL FROM system.stream_tenants"
 			cols := append(viewColumns(systemviews.StreamTenants)[:7], &osmiav1.Column{Type: "BOOL"})

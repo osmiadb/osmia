@@ -11,7 +11,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/osmiadb/osmia/actions/workflows/judge.yml"><img alt="Verification Harness" src="https://github.com/osmiadb/osmia/actions/workflows/judge.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/osmiadb/osmia/actions/workflows/codeql.yml"><img alt="CodeQL" src="https://github.com/osmiadb/osmia/actions/workflows/codeql.yml/badge.svg?branch=main"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/osmiadb/osmia"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/osmiadb/osmia/badge"></a>
+  <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg"></a>
 </p>
 
 *読み方は「オズミア・ディービー」（/ˈɑːzmiə ˌdiːˈbiː/）です。*
@@ -30,6 +33,8 @@
 </picture>
 
 ## もう保守しなくてよい配管
+
+OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデータベースで通常のテーブルにキューや履歴を相乗りさせる構成の両方を置き換えます。状態・履歴・非同期処理を 1 つのエンジンで扱いながら、内側では専用の KV・列指向・Stream ストアとテナント単位の自動シャーディングで支えます。
 
 | ふだん保守している配管 | OsmiaDB に最初から入っているもの |
 | --- | --- |
@@ -298,11 +303,30 @@ OsmiaDB は、**整合性と安全性**を最優先し、その次に単純さ�
 
 この構造が、本番運用で次の安心につながります。
 
-* **不安な障害パターンを、願望ではなくテストで潰せる。** 確定エントリが絶対値を持ち、Storage がそれを決定論的に適用し、さらにディスク・時計・ネットワーク・オブジェクトストレージ・乱数を最下層の Environment 層に隔離しているため、本物の強制終了や I/O 障害を注入してすべての約束を検証できます。この隔離された時計の仕組みがあるからこそ、アプリ側のテストでも仮想時計（`AdvanceClock`）が一瞬で動きます。
+* **隔離された Environment 層の上で動く決定論的コア。** 確定エントリは絶対値を持ち、Storage はそれを決定論的に適用し、さらにディスク・時計・ネットワーク・オブジェクトストレージ・乱数は最下層の Environment 層に隔離されています。この境界があるからこそ、本番と同じエンジンへの強制終了や I/O 障害の注入が可能になり、アプリ側のテストでも仮想時計（`AdvanceClock`）が一瞬で動きます。
 * **読み取りが書き込み経路に邪魔されない。** Snapshot 読み出しは Adjudicator や Journal を通らず、Storage から直接一貫した状態を読み取れます。
 * **外側は 1 つのトランザクション、内側は 3 つの専用ストア。** キューや履歴をアプリの状態と同じ MVCC テーブルと B-tree 索引に載せると、高頻度の `INSERT`・`UPDATE`・`DELETE` によってデッドタプルの肥大化、`VACUUM` 負荷、OLTP キャッシュ汚染が起きます。さらに 1 接続あたりの重いプロセスとポーリングや通知待ちが重なるため、ワーカーが増えるほど接続コストが効いてきます。OsmiaDB は状態・履歴・イベントを原子的にコミットしつつ、保存先は KV Store、Columnar Store、Stream Store に分離しています。多数のワーカーがポーリングなしで 1 本の多重化 gRPC 接続を共有してプッシュ配信を受け取ります。消費済みのイベントや期限切れの履歴もセグメントやパーティション単位で破棄され、テーブルの索引肥大や OLTP キャッシュ汚染を起こしません。
 * **アプリを壊さないアップグレード。** 安定版以降の `v1` API は追加のみを行い、既存のクライアントを壊しません。ディスク上のデータは過去のリリースから自動で移行され、`osmia finalize` を実行するまで安全に巻き戻せます（[互換性](docs/design/operations.ja.md#互換性)）。
 * **プログラムで分岐しやすいエラー。** すべてのエラーが安定した理由コードと構造化されたメタデータを持つため、アプリ側でエラーメッセージの文面をパースする必要がありません。
+
+## どう検証しているか
+
+OsmiaDB は、自動で確かめる手段がない保証を仕様に入れません。すべての変更に対してビルド時の構造検査、多軸の適合テスト、決定論的な障害注入ハーネスを実行し、さらに定期ワークフローで競合や境界条件の不具合を探し続けます（[検証の手段](docs/roadmap.ja.md#検証の手段)）。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/verification-ja-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/verification-ja.svg">
+  <img alt="OsmiaDB の多層検証パイプラインと照合オラクル" src="docs/assets/verification-ja.svg">
+</picture>
+
+| 段階 | 強制・検証していること | リポジトリ内の実体 |
+| --- | --- | --- |
+| **単一正本からのコード生成** | RPC、SQL の型と関数、エラー理由、ログの `event`、監視指標、CLI コマンド、サーバーフラグを機械可読な定義から生成し、文書・サーバー・SDK の食い違いを防ぎます。 | [`proto/osmia/v1`](proto/osmia/v1)、[`defs/`](defs)、[`tools/defgen`](tools/defgen) |
+| **ビルド時の静的構造検査** | 専用の静的解析ツールが State Machine の決定論を強制し、テスト内の管理外ゴルーチンや待機を禁じ、パッケージ間の層境界と文書内の全 SQL 例を設計文書と照合します。さらにエラーとログの生成箇所を型検査して行データの値や秘密の流出を遮断し、純 Go（`CGO_ENABLED=0`）の外部依存許可リストと CI アクションの 40 桁コミット SHA 固定を強制します。 | [`tools/detcheck`](tools/detcheck)、[`tools/testcheck`](tools/testcheck)、[`tools/msgcheck`](tools/msgcheck)、[`tools/archcheck`](tools/archcheck)、[`tools/doccheck`](tools/doccheck)、[`tools/depcheck`](tools/depcheck)、[`tools/pincheck`](tools/pincheck) |
+| **多軸の適合テストと規模検査** | 失敗経路、上限の境界値、外部標準のテストベクタを含むすべての仕様の約束を、gRPC と HTTP/JSON、`--in-memory` とディスク、一括と対話型トランザクションの組み合わせで検証します。規模の検査では入力を 10 倍にしたときの資源増加を実測し、削除や消費のあとにディスク容量が戻ることも確かめます。 | [`test/conformance`](test/conformance)、[`test/boundary`](test/boundary) |
+| **決定論的な障害注入ハーネス** | 並行負荷を流しながら、種（seed）から決まる `SIGKILL` 強制終了、書き込みと `fsync` の全境界での総当たり停止、ディスク I/O エラー、確定済みバイトの破損、OS 時計の進み・戻り、クライアント切断を注入します。さらに WAL・Stream・memtable・チェックポイントの内部閾値を極小化した実行を行い、閉じたカウンタによってすべての切り替え・復旧経路を実際に通過したことを検証します。 | [`test/harness`](test/harness)、[`test/recovery`](test/recovery)、[`defs/testports.txtpb`](defs/testports.txtpb) |
+| **独立オラクルによる復旧照合** | コミットされたトランザクションをコミット順に 1 件ずつ再実行し、各文の結果と最終状態が直列実行オラクルと一致することを確かめます。あわせて空の状態からの WAL 再生とチェックポイントからの再生が一致すること、索引と行の整合、テナント隔離、構造化エラーとログの出力不変条件を照合します。 | [`serial.go`](test/harness/serial.go)、[`state.go`](test/harness/state.go)、[`judge.yml`](.github/workflows/judge.yml) |
+| **オラクル自身の検証と定期実行** | テスト専用ビルドで State Machine に故意の欠陥を仕込み、すべての WAL 再生が同じ誤った状態を再現する状況でも独立モデルと直列オラクルが確実に検知することをテストします。定期ワークフローが 1 日 4 回の新 seed による並列レース・ストレステストと日次の並列ファジングを実行し、失敗時は再現データを保存して自動でバグ issue を起票します。 | [`defect_test.go`](test/harness/defect_test.go)、[`stress.yml`](.github/workflows/stress.yml)、[`fuzz.yml`](.github/workflows/fuzz.yml) |
 
 ## なぜ OsmiaDB を作るのか・名前の由来
 
@@ -319,10 +343,13 @@ OsmiaDB は現在も活発に開発中であり、まだ安定版をリリース
 * [設計文書一覧](docs/README.ja.md)：仕様と設計の全体マップです。
 * [保証](docs/guarantees.ja.md)、[設計原則](docs/principles.ja.md)、[目指さないもの](docs/non-goals.ja.md)。
 * [ロードマップ](docs/roadmap.ja.md)：実装の順番と検証の条件です。
+* [gRPC サービス定義](proto/osmia/v1)と[定義ファイル](defs)：RPC、SQL の型と関数、エラー理由、監視指標、CLI コマンド、フラグを英語で定める機械可読な正本です。
+
+散文の設計文書は現在日本語で書かれています（[文書の言語](docs/README.ja.md#文書の言語)）。
 
 ## コントリビュート
 
-OsmiaDB は、まだコードの貢献を受け付けていません。設計についての質問やフィードバックは、[GitHub Issues](https://github.com/osmiadb/osmia/issues) で歓迎しています。issue の規則は、[CONTRIBUTING.ja.md](CONTRIBUTING.ja.md) にあります。
+OsmiaDB は、まだコードの貢献を受け付けていません。設計についての質問、ユースケースの相談、フィードバックは、[Discussion issue](https://github.com/osmiadb/osmia/issues/new?template=0-discussion.yml) で歓迎しています。開発用の issue と Milestone の規則は、[CONTRIBUTING.ja.md](CONTRIBUTING.ja.md) にあります。
 
 ## ライセンス
 

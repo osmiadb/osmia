@@ -247,6 +247,77 @@ LAYERS_TEXT = {
     },
 }
 
+VERIFICATION_TEXT = {
+    "en": {
+        "title": "Verification Pipeline & Oracles",
+        "leg_c": "Guards & fault injection",
+        "leg_s": "Oracles & scheduled runs",
+        "s1_t": "1. Single-Source Codegen & Compile-Time Guards",
+        "s1_r": "defs/ · proto/ · tools/*",
+        "g1_t": "defgen",
+        "g1_s": "1 source: API, SQL & errors",
+        "g2_t": "detcheck · testcheck",
+        "g2_s": "Deterministic State Machine",
+        "g3_t": "msgcheck · depcheck",
+        "g3_s": "No data leaks · Pure Go",
+        "g4_t": "archcheck · doccheck",
+        "g4_s": "Layer rules & doc SQL parse",
+        "s2_t": "2. Multi-Axis Load",
+        "s2_s": "Same promises across every axis",
+        "m1": "gRPC  ×  HTTP/JSON",
+        "m2": "--in-memory  ×  On-disk",
+        "m3": "Batch × Interactive · Shrunk limits",
+        "s3_t": "3. Deterministic Fault Harness",
+        "s3_s": "Seed-scheduled Environment faults",
+        "f1": "SIGKILL & every write / fsync stop",
+        "f2": "Disk I/O errors & byte corruption",
+        "f3": "OS clock jumps & disconnects",
+        "s4_t": "4. Independent Oracles",
+        "s4_s": "Every run must match all three",
+        "o1": "Serial execution oracle",
+        "o2": "Empty vs checkpoint WAL replay",
+        "o3": "Index, tenant & log invariants",
+        "b1_t": "5. Deliberate Defect Injection (defect_test)",
+        "b1_s": "Plants State Machine bugs to prove the oracles fail",
+        "b2_t": "6. Scheduled Stress & Fuzzing (stress · fuzz)",
+        "b2_s": "Fresh race seeds 4×/day · Daily fuzzing · Auto-files bug issues",
+    },
+    "ja": {
+        "title": "多層検証パイプラインと照合オラクル",
+        "leg_c": "構造検査・障害注入",
+        "leg_s": "独立オラクル・定期実行",
+        "s1_t": "1. 単一正本コード生成とビルド時の構造検査",
+        "s1_r": "defs/ · proto/ · tools/*",
+        "g1_t": "defgen",
+        "g1_s": "API・SQL・エラーの単一正本",
+        "g2_t": "detcheck · testcheck",
+        "g2_s": "State Machine とテストの決定論",
+        "g3_t": "msgcheck · depcheck",
+        "g3_s": "データ漏洩遮断・純 Go 制限",
+        "g4_t": "archcheck · doccheck",
+        "g4_s": "層境界と文書内 SQL を検査",
+        "s2_t": "2. 多軸マトリクス負荷",
+        "s2_s": "全組み合わせで同一結果を検証",
+        "m1": "gRPC  ×  HTTP/JSON",
+        "m2": "--in-memory  ×  ディスク",
+        "m3": "一括 × 対話型 · 内部閾値の極小化",
+        "s3_t": "3. 決定論的ハーネスと障害注入",
+        "s3_s": "種 (seed) で再現する環境障害を注入",
+        "f1": "SIGKILL・全 write / fsync 境界停止",
+        "f2": "ディスク I/O 障害・確定バイト破損",
+        "f3": "OS 時計の進み/戻り・通信途中切断",
+        "s4_t": "4. 独立オラクルによる照合",
+        "s4_s": "復旧後に 3 つすべての照合を通過",
+        "o1": "直列実行オラクルとの結果一致",
+        "o2": "空再生とチェックポイント再生一致",
+        "o3": "索引・テナント隔離・出力不変条件",
+        "b1_t": "5. 故意の欠陥注入によるオラクル検証 (defect_test)",
+        "b1_s": "State Machine に欠陥を仕込み、オラクルが見抜くことを検証",
+        "b2_t": "6. 定期ストレステストと並列ファジング (stress · fuzz)",
+        "b2_s": "1 日 4 回の新 seed 実行と日次ファジングで失敗時に自動起票",
+    },
+}
+
 
 def e(s: str) -> str:
     return html.escape(s, quote=True)
@@ -471,6 +542,121 @@ def gen_layers_svg(lang: str, theme: str) -> str:
 '''
 
 
+def gen_verification_svg(lang: str, theme: str) -> str:
+    c = THEMES[theme]
+    t = VERIFICATION_TEXT[lang]
+    w, h = 920, 468
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{e(t['title'])}">
+  <defs>
+    <filter id="soft-shadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="{c['shadow']}"/>
+    </filter>
+    <marker id="arr-brand" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="{c['brand']}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-read" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 2.2 2 L 7.5 5 L 2.2 8" fill="none" stroke="{c['read']}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <style>
+    text {{ font-family: {FONT_SANS}; }}
+    .mono {{ font-family: {FONT_MONO}; }}
+  </style>
+
+  <!-- Outer Canvas -->
+  <rect x="0.75" y="0.75" width="{w - 1.5}" height="{h - 1.5}" rx="16" fill="{c['canvas']}" stroke="{c['canvas_border']}" stroke-width="1.2"/>
+
+  <!-- Header & Legend -->
+  <text x="36" y="40" fill="{c['ink']}" font-size="14" font-weight="700">{e(t['title'])}</text>
+  <circle cx="566" cy="36" r="4" fill="{c['brand']}"/>
+  <text x="578" y="40" fill="{c['brand_text']}" font-size="11.5" font-weight="600">{e(t['leg_c'])}</text>
+  <circle cx="734" cy="36" r="4" fill="{c['read']}"/>
+  <text x="746" y="40" fill="{c['read_text']}" font-size="11.5" font-weight="600">{e(t['leg_s'])}</text>
+
+  <!-- Stage 1: Single-Source Codegen & Compile-Time Guards -->
+  <rect x="36" y="58" width="848" height="110" rx="12" fill="{c['panel_muted']}" stroke="{c['panel_muted_border']}" stroke-width="1"/>
+  <text x="54" y="80" fill="{c['ink']}" font-size="12.2" font-weight="700">{e(t['s1_t'])}</text>
+  <text x="866" y="80" text-anchor="end" fill="{c['muted']}" font-size="10.8" class="mono">{e(t['s1_r'])}</text>
+
+  <rect x="54" y="92" width="194" height="62" rx="9" fill="{c['card']}" stroke="{c['card_border']}" stroke-width="1"/>
+  <text x="151" y="118" text-anchor="middle" fill="{c['brand_text']}" font-size="11.5" font-weight="700" class="mono">{e(t['g1_t'])}</text>
+  <text x="151" y="138" text-anchor="middle" fill="{c['muted']}" font-size="10.2">{e(t['g1_s'])}</text>
+
+  <rect x="260" y="92" width="194" height="62" rx="9" fill="{c['card']}" stroke="{c['card_border']}" stroke-width="1"/>
+  <text x="357" y="118" text-anchor="middle" fill="{c['brand_text']}" font-size="11.5" font-weight="700" class="mono">{e(t['g2_t'])}</text>
+  <text x="357" y="138" text-anchor="middle" fill="{c['muted']}" font-size="10.2">{e(t['g2_s'])}</text>
+
+  <rect x="466" y="92" width="194" height="62" rx="9" fill="{c['card']}" stroke="{c['card_border']}" stroke-width="1"/>
+  <text x="563" y="118" text-anchor="middle" fill="{c['brand_text']}" font-size="11.5" font-weight="700" class="mono">{e(t['g3_t'])}</text>
+  <text x="563" y="138" text-anchor="middle" fill="{c['muted']}" font-size="10.2">{e(t['g3_s'])}</text>
+
+  <rect x="672" y="92" width="194" height="62" rx="9" fill="{c['card']}" stroke="{c['card_border']}" stroke-width="1"/>
+  <text x="769" y="118" text-anchor="middle" fill="{c['brand_text']}" font-size="11.5" font-weight="700" class="mono">{e(t['g4_t'])}</text>
+  <text x="769" y="138" text-anchor="middle" fill="{c['muted']}" font-size="10.2">{e(t['g4_s'])}</text>
+
+  <!-- Stage 1 -> Stage 2 arrow -->
+  <line x1="158" y1="168" x2="158" y2="192" stroke="{c['brand']}" stroke-width="1.8" marker-end="url(#arr-brand)"/>
+
+  <!-- Stage 2: Multi-Axis Load -->
+  <rect x="36" y="196" width="244" height="176" rx="12" fill="{c['card']}" stroke="{c['card_border']}" stroke-width="1.1" filter="url(#soft-shadow)"/>
+  <text x="54" y="220" fill="{c['ink']}" font-size="12.2" font-weight="700">{e(t['s2_t'])}</text>
+  <text x="54" y="237" fill="{c['muted']}" font-size="10.2">{e(t['s2_s'])}</text>
+
+  <rect x="52" y="248" width="212" height="32" rx="7" fill="{c['sub_bg']}" stroke="{c['sub_border']}" stroke-width="1"/>
+  <text x="158" y="268" text-anchor="middle" fill="{c['ink_soft']}" font-size="10.6" font-weight="600" class="mono">{e(t['m1'])}</text>
+
+  <rect x="52" y="286" width="212" height="32" rx="7" fill="{c['sub_bg']}" stroke="{c['sub_border']}" stroke-width="1"/>
+  <text x="158" y="306" text-anchor="middle" fill="{c['ink_soft']}" font-size="10.6" font-weight="600">{e(t['m2'])}</text>
+
+  <rect x="52" y="324" width="212" height="32" rx="7" fill="{c['sub_bg']}" stroke="{c['sub_border']}" stroke-width="1"/>
+  <text x="158" y="344" text-anchor="middle" fill="{c['ink_soft']}" font-size="10.2" font-weight="600">{e(t['m3'])}</text>
+
+  <!-- Stage 2 -> Stage 3 arrow -->
+  <line x1="280" y1="284" x2="304" y2="284" stroke="{c['brand']}" stroke-width="2" marker-end="url(#arr-brand)"/>
+
+  <!-- Stage 3: Deterministic Fault Harness -->
+  <rect x="308" y="196" width="276" height="176" rx="12" fill="{c['brand_soft']}" stroke="{c['brand_border']}" stroke-width="1.3" filter="url(#soft-shadow)"/>
+  <text x="326" y="220" fill="{c['brand_text']}" font-size="12.2" font-weight="700">{e(t['s3_t'])}</text>
+  <text x="326" y="237" fill="{c['ink_soft']}" font-size="10.2">{e(t['s3_s'])}</text>
+
+  <rect x="324" y="248" width="244" height="32" rx="7" fill="{c['brand_tile_bg']}" stroke="{c['brand_tile_border']}" stroke-width="1"/>
+  <text x="446" y="268" text-anchor="middle" fill="{c['ink']}" font-size="10.6" font-weight="600">{e(t['f1'])}</text>
+
+  <rect x="324" y="286" width="244" height="32" rx="7" fill="{c['brand_tile_bg']}" stroke="{c['brand_tile_border']}" stroke-width="1"/>
+  <text x="446" y="306" text-anchor="middle" fill="{c['ink']}" font-size="10.6" font-weight="600">{e(t['f2'])}</text>
+
+  <rect x="324" y="324" width="244" height="32" rx="7" fill="{c['brand_tile_bg']}" stroke="{c['brand_tile_border']}" stroke-width="1"/>
+  <text x="446" y="344" text-anchor="middle" fill="{c['ink']}" font-size="10.6" font-weight="600">{e(t['f3'])}</text>
+
+  <!-- Stage 3 -> Stage 4 arrow -->
+  <line x1="584" y1="284" x2="608" y2="284" stroke="{c['read']}" stroke-width="2" marker-end="url(#arr-read)"/>
+
+  <!-- Stage 4: Independent Oracles -->
+  <rect x="612" y="196" width="272" height="176" rx="12" fill="{c['read_soft']}" stroke="{c['read_border']}" stroke-width="1.3" filter="url(#soft-shadow)"/>
+  <text x="630" y="220" fill="{c['read_text']}" font-size="12.2" font-weight="700">{e(t['s4_t'])}</text>
+  <text x="630" y="237" fill="{c['ink_soft']}" font-size="10.2">{e(t['s4_s'])}</text>
+
+  <rect x="628" y="248" width="240" height="32" rx="7" fill="{c['card']}" stroke="{c['read_border']}" stroke-width="1"/>
+  <text x="748" y="268" text-anchor="middle" fill="{c['ink']}" font-size="10.6" font-weight="600">{e(t['o1'])}</text>
+
+  <rect x="628" y="286" width="240" height="32" rx="7" fill="{c['card']}" stroke="{c['read_border']}" stroke-width="1"/>
+  <text x="748" y="306" text-anchor="middle" fill="{c['ink']}" font-size="10.6" font-weight="600">{e(t['o2'])}</text>
+
+  <rect x="628" y="324" width="240" height="32" rx="7" fill="{c['card']}" stroke="{c['read_border']}" stroke-width="1"/>
+  <text x="748" y="344" text-anchor="middle" fill="{c['ink']}" font-size="10.6" font-weight="600">{e(t['o3'])}</text>
+
+  <!-- Bottom Meta-Verification & Continuous Search -->
+  <rect x="36" y="388" width="416" height="54" rx="10" fill="{c['card']}" stroke="{c['brand_border']}" stroke-width="1.1" stroke-dasharray="4 3"/>
+  <text x="54" y="410" fill="{c['brand_text']}" font-size="11.3" font-weight="700">{e(t['b1_t'])}</text>
+  <text x="54" y="429" fill="{c['muted']}" font-size="10.2">{e(t['b1_s'])}</text>
+
+  <rect x="468" y="388" width="416" height="54" rx="10" fill="{c['read_soft']}" stroke="{c['read_border']}" stroke-width="1.1"/>
+  <text x="486" y="410" fill="{c['read_text']}" font-size="11.3" font-weight="700">{e(t['b2_t'])}</text>
+  <text x="486" y="429" fill="{c['ink_soft']}" font-size="10.2">{e(t['b2_s'])}</text>
+</svg>
+'''
+
+
 def main() -> None:
     for lang in ("en", "ja"):
         for theme, suffix in (("light", ""), ("dark", "-dark")):
@@ -479,6 +665,9 @@ def main() -> None:
             )
             (OUT / f"layers-{lang}{suffix}.svg").write_text(
                 gen_layers_svg(lang, theme), encoding="utf-8"
+            )
+            (OUT / f"verification-{lang}{suffix}.svg").write_text(
+                gen_verification_svg(lang, theme), encoding="utf-8"
             )
 
 

@@ -89,7 +89,7 @@ func readRow(e logentry.StreamEvent) []Value {
 	}
 	return []Value{
 		UUIDValue(eventIDText(e.EventID)), Uint64Value(e.Seq), microsValue(e.EmittedAt), microsValue(e.VisibleAt),
-		StringValue(e.Type), tn, NullValue(), NullValue(), JSONValue("{}"), BytesValue(e.Payload),
+		StringValue(e.Type), tn, NullValue(), NullValue(), Value{Map: &[]MapEntry{}}, BytesValue(e.Payload),
 	}
 }
 

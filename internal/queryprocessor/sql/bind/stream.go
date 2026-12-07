@@ -82,7 +82,7 @@ type Emit struct {
 	// Query gives the parts of the events: one row for each event, with
 	// the value of TYPE, then the value of ORDERING KEY when the statement
 	// writes it, then the value of HEADERS when the statement writes it,
-	// then the value of PAYLOAD, then the time of VISIBLE AT or the period
+	// then the value of PAYLOAD when the statement writes it, then the time of VISIBLE AT or the period
 	// of VISIBLE AFTER, and last the value of NAMED, when the statement
 	// writes them. A statement with no FROM has one row.
 	Query *Query
@@ -90,6 +90,9 @@ type Emit struct {
 	HasOrderingKey bool
 	// HasHeaders says that the statement writes HEADERS.
 	HasHeaders bool
+	// HasPayload says that the statement writes PAYLOAD. An event of a
+	// statement without PAYLOAD has an empty payload.
+	HasPayload bool
 	// Visible says when the events become visible. Named says that the
 	// statement writes NAMED, and IgnoreConflict that it writes ON CONFLICT
 	// IGNORE.
@@ -120,11 +123,16 @@ const (
 )
 
 // Cancel is a CANCEL, which deletes the scheduled event that the receipt
-// names.
+// names, or the scheduled event of the Stream with the name.
 type Cancel struct {
 	Nested
-	// Receipt is the expression of the receipt, of the type STRING.
+	// Receipt is the expression of the receipt, of the type STRING, or nil
+	// when the statement names the event by Stream and name.
 	Receipt *Expr
+	// Stream is the Stream of the event, and Name the expression of its
+	// name, of the type STRING, when Receipt is nil.
+	Stream Stream
+	Name   *Expr
 }
 
 func (*CreateStream) bound()   {}
@@ -370,7 +378,7 @@ var committedColumns = []int{access.SeqColumn, access.EmittedAtColumn, access.Vi
 // NULL for an event without them.
 const receiptColumn = "receipt"
 
-// bindEmit binds EMIT INTO <stream> TYPE ... PAYLOAD ... [{VISIBLE AT ... |
+// bindEmit binds EMIT INTO <stream> TYPE ... [PAYLOAD ...] [{VISIBLE AT ... |
 // VISIBLE AFTER ...} [NAMED ... [ON CONFLICT ...]]] [FROM ... [WHERE ...]
 // [ORDER BY ...]] [RETURNING ...]. The parts of the event are the items of a
 // query: the query has the FROM, the WHERE, and the ORDER BY of the
@@ -391,13 +399,15 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 		items = append(items, &syntax.SelectItem{At: s.OrderingKey.Pos(), Expr: s.OrderingKey})
 		targets = append(targets, str)
 	}
-	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil}
+	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, HasPayload: s.Payload != nil}
 	if s.Headers != nil {
 		items = append(items, &syntax.SelectItem{At: s.Headers.Pos(), Expr: s.Headers})
 		targets = append(targets, headersType())
 	}
-	items = append(items, &syntax.SelectItem{At: s.Payload.Pos(), Expr: s.Payload})
-	targets = append(targets, bytesType)
+	if s.Payload != nil {
+		items = append(items, &syntax.SelectItem{At: s.Payload.Pos(), Expr: s.Payload})
+		targets = append(targets, bytesType)
+	}
 	if v := s.Visibility; v != nil {
 		out.Visible, out.Named, out.IgnoreConflict = VisibleAt, v.Named != nil, v.OnConflict == syntax.ConflictIgnore
 		target := types.Of(types.Timestamp)
@@ -468,8 +478,10 @@ func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error
 			return mismatch(e.Pos(), fmt.Sprintf("HEADERS takes %s, and the expression has the type %s", want, t))
 		}
 	}
-	if err := check("PAYLOAD", types.Bytes); err != nil {
-		return err
+	if out.HasPayload {
+		if err := check("PAYLOAD", types.Bytes); err != nil {
+			return err
+		}
 	}
 	switch out.Visible {
 	case VisibleAtCommit:
@@ -489,17 +501,33 @@ func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error
 	return nil
 }
 
-// bindCancel binds CANCEL <receipt>. The receipt takes STRING. The
-// statement names no Stream: the receipt names it when the statement runs.
+// bindCancel binds CANCEL <receipt> and CANCEL FROM <stream> NAMED <name>.
+// The receipt and the name take STRING. A statement with a receipt names no
+// Stream: the receipt names it when the statement runs.
 func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
-	x, err := b.compile(s.Receipt, &scope{})
+	if s.Stream == nil {
+		x, err := b.compile(s.Receipt, &scope{})
+		if err != nil {
+			return nil, err
+		}
+		if !isNull(x.typ) && x.typ.Kind() != types.String {
+			return nil, mismatch(s.Receipt.Pos(), fmt.Sprintf("CANCEL takes a receipt of the type STRING, and the expression has the type %s", x.typ))
+		}
+		return &Cancel{Receipt: x}, nil
+	}
+	st, err := b.useStream(s.Stream)
+	if err != nil {
+		return nil, err
+	}
+	st.Every = false
+	x, err := b.compile(s.Name, &scope{})
 	if err != nil {
 		return nil, err
 	}
 	if !isNull(x.typ) && x.typ.Kind() != types.String {
-		return nil, mismatch(s.Receipt.Pos(), fmt.Sprintf("CANCEL takes a receipt of the type STRING, and the expression has the type %s", x.typ))
+		return nil, mismatch(s.Name.Pos(), fmt.Sprintf("NAMED takes STRING, and the expression has the type %s", x.typ))
 	}
-	return &Cancel{Receipt: x}, nil
+	return &Cancel{Stream: st, Name: x}, nil
 }
 
 // kindNames returns the names of the types of the kinds ks, such as "STRING,

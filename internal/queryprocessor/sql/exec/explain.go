@@ -28,6 +28,10 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
 	case *plan.Emit:
 		tx.UseStream(of.Stream.Def.ID, of.Stream.Schema, of.Stream.Object)
+	case *plan.Cancel:
+		if of.Receipt == nil {
+			tx.UseStream(of.Stream.Def.ID, of.Stream.Schema, of.Stream.Object)
+		}
 	case *plan.TruncateStream:
 		tx.UseStream(of.Stream.Def.ID, of.Stream.Schema, of.Stream.Object)
 	}

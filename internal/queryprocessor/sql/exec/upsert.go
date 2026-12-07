@@ -86,7 +86,7 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 			if err != nil {
 				return false, err
 			}
-			if err := held.Hold(row.Size()); err != nil {
+			if err := held.Hold(access.RowMemorySize(row.Size(), row.Values)); err != nil {
 				return false, err
 			}
 			rows = append(rows, row)
@@ -143,6 +143,7 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 		if err := u.checks.Apply(r.tx, r.acct, t, of, access.Change{New: &row, N: n}); err != nil {
 			return false, err
 		}
+		r.forget()
 		return true, u.add(r, p, row)
 	}
 	set := p.OnConflict.Update
@@ -179,6 +180,7 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 	if err := u.checks.Apply(r.tx, r.acct, t, of, access.Change{Old: &old, New: &next, N: n}); err != nil {
 		return false, err
 	}
+	r.forget()
 	return false, u.add(r, p, next)
 }
 
@@ -196,7 +198,7 @@ func (u *upserted) add(r *run, p *plan.Insert, row access.Row) error {
 	if p.Items == nil {
 		return nil
 	}
-	if err := r.acct.Hold(row.Size()); err != nil {
+	if err := r.acct.Hold(access.RowMemorySize(row.Size(), row.Values)); err != nil {
 		return err
 	}
 	u.rows = append(u.rows, row)

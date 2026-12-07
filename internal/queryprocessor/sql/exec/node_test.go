@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -441,22 +442,23 @@ func TestANodeStopsItsInputsWhenItsReceiverTakesNoMoreRow(t *testing.T) {
 // the statement.
 func TestASortHoldsItsRowsAndCountsThem(t *testing.T) {
 	keys := []bind.SortKey{{Value: slot(0), Desc: true}}
+	wantHeld := int64(3 * (access.SortRowOverhead + access.ValueSlotBytes + access.ValueSlotBytes))
 	for _, c := range []struct {
 		store bool
 		want  []string
 	}{
-		{false, []string{"4/10", "3/10", "1/10"}},
-		{true, []string{"4,4/10", "3,3/10", "1,1/10"}},
+		{false, []string{"4/64", "3/64", "1/64"}},
+		{true, []string{"4,4/64", "3,3/64", "1,1/64"}},
 	} {
 		r := newRunOf(t)
 		n := &plan.Sort{Input: fixed(3, 1, 4), Keys: keys, Store: c.store}
-		if got := collect(t, r, n); !slices.Equal(got, c.want) || r.acct.Memory() != 30 {
-			t.Errorf("the sort that stores its keys %t passes %q and holds %d bytes, want %q and 30", c.store, got, r.acct.Memory(), c.want)
+		if got := collect(t, r, n); !slices.Equal(got, c.want) || r.acct.Memory() != wantHeld {
+			t.Errorf("the sort that stores its keys %t passes %q and holds %d bytes, want %q and %d", c.store, got, r.acct.Memory(), c.want, wantHeld)
 		}
 	}
 	r := newRunOf(t)
 	n := &plan.Project{Input: &plan.Filter{Input: &plan.Sort{Input: fixed(3, 1, 4), Keys: keys, Store: true}, Cond: nil}, Items: []*bind.Expr{slot(1), slot(0), slot(1)}}
-	if got, want := collect(t, r, n), []string{"4,4,4/10", "3,3,3/10", "1,1,1/10"}; !slices.Equal(got, want) {
+	if got, want := collect(t, r, n), []string{"4,4,4/192", "3,3,3/192", "1,1,1/192"}; !slices.Equal(got, want) {
 		t.Errorf("the items over the sort pass %q, want %q", got, want)
 	}
 	big := &probe{rows: fixed(1, 2, 3).rows, size: account.MemoryMax/2 + 1}

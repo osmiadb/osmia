@@ -321,10 +321,11 @@ func sameResult(a, b Result, keyed int) bool {
 // SIZE_LIMIT_EXCEEDED.
 func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 	c, x := newCoverRun(t)
-	// stored returns the size of the row with the primary key id, as the
-	// table stores it.
+	// stored returns the working-memory body size of the row with the primary
+	// key id.
 	stored := func(id types.Value) int {
-		key, err := access.Table{Def: c.tbl, Tenant: x}.RowKey([]types.Value{id})
+		tbl := access.Table{Def: c.tbl, Tenant: x}
+		key, err := tbl.RowKey([]types.Value{id})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -332,7 +333,11 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 		if !ok {
 			t.Fatalf("no row has the key %v", id)
 		}
-		return len(key) + len(v)
+		row, err := tbl.DecodeRow(key, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return access.RowMemorySize(len(key)+len(v), row)
 	}
 	const first = "SELECT id, e FROM t WHERE e > 'e' ORDER BY e LIMIT 1"
 	one, _ := c.run(c.plan(first, nil), nil, first)
@@ -350,18 +355,18 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 		{"SELECT id, k1 FROM t WHERE k1 = 3 ORDER BY id DESC", nil, func(res Result) int {
 			n := 0
 			for _, r := range res.Rows {
-				n += stored(r[0])
+				n += access.SortRowOverhead + stored(r[0]) + access.ValueSlotBytes
 			}
 			return n
 		}},
-		{"SELECT (SELECT id FROM t WHERE e = ?)", []types.Value{e}, func(Result) int { return stored(id) }},
-		{"SELECT ? IN (SELECT id FROM t WHERE e = ?)", []types.Value{types.Int64Value(0), e}, func(Result) int { return stored(id) }},
+		{"SELECT (SELECT id FROM t WHERE e = ?)", []types.Value{e}, func(Result) int { return access.ValueMemorySize(id) }},
+		{"SELECT ? IN (SELECT id FROM t WHERE e = ?)", []types.Value{types.Int64Value(0), e}, func(Result) int { return access.HashEntryOverhead + access.ValueMemorySize(id) }},
 	} {
 		p := c.plan(q.sql, q.params)
 		res, _ := c.run(p, q.params, q.sql)
 		total := q.rows(res)
 		for _, r := range res.Rows {
-			total += access.ValuesSize(r)
+			total += access.CollectedRowSize(r)
 		}
 		for _, held := range []int{account.MemoryMax - total, account.MemoryMax - total + 1} {
 			acct := account.NewRequest(t.Context(), x, account.User).Transaction(func() error { return nil }).Statement()

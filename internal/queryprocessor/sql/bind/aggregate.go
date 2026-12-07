@@ -90,9 +90,9 @@ func (s *State) Add(v types.Value, env *Env) error {
 }
 
 // KeptBytes returns the size of the values of the argument that the state
-// keeps, when its call Keeps, and 0 otherwise: the size of a row of a
-// result, access.ValuesSize, of the value that min or max keeps, and 8
-// bytes for each value that percentile keeps.
+// keeps, when its call Keeps, and 0 otherwise: access.ValueMemorySize of the
+// value that min or max keeps, and 8 bytes for each value that percentile
+// keeps.
 func (s *State) KeptBytes() int {
 	if k, ok := s.acc.(valueKeeper); ok {
 		return k.keptBytes()
@@ -393,4 +393,4 @@ func (s *extreme) add(v types.Value, env *Env) error {
 
 func (s *extreme) result() (types.Value, error) { return s.v, nil }
 
-func (s *extreme) keptBytes() int { return access.ValuesSize([]types.Value{s.v}) }
+func (s *extreme) keptBytes() int { return access.ValueMemorySize(s.v) }

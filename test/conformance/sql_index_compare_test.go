@@ -40,20 +40,21 @@ var indexKeyKinds = []string{
 
 // Single-column bitmap indexes, unique constraints, and the reverse keys of
 // links do not change the rows of a read. A generator makes two sets of tables
-// with the same columns. The tables of one set have multiple inline single-
-// column INDEX (<column>) declarations on scalar and Array columns, unique
-// constraints, and links with automatic REF indexes (plus one composite
+// with the same columns across all comparable scalar types, a STORED generated
+// column, and Array columns. The tables of one set have multiple inline single-
+// column INDEX (<column>) declarations, unique constraints (including typed
+// composites), and links with automatic REF indexes (plus one composite
 // primary key beginning with its link). The tables of the other set have only
 // their primary keys, and an INT64 column in the place of each link. The same
-// rows go into both sets, and the same writes change them: an UPDATE of one
-// row that changes its keys and its links, a DELETE of one row, and an UPDATE
-// and a DELETE whose conditions choose their rows, which return the same rows
-// on both sets. Then generated unpaginated and forward/backward paginated
-// queries combining AND, OR, NOT, equality, IN, IN (<query>), range bounds,
-// BETWEEN, IS NULL / IS NOT NULL, has, has_any, has_all (including ARRAY[]),
-// and ORDER BY (ASC, DESC, NULLS FIRST, NULLS LAST) give the same rows on both
-// sets. The test fails when the reads on the set with indexes do not choose
-// each kind of key and multi-index combination.
+// rows go into both sets, and the same writes change them: single-row UPDATE,
+// UPSERT, DELETE, and filtered UPDATE/DELETE whose conditions choose their
+// rows, which return the same counts and rows on both sets. Then generated
+// unpaginated and forward/backward paginated queries (walking both the indexed
+// and plain twins page-by-page) combining AND, OR, NOT, equality, IN,
+// IN (<query>), range bounds, BETWEEN, IS NULL / IS NOT NULL, has, has_any,
+// has_all (including ARRAY[]), and ORDER BY (ASC, DESC, NULLS FIRST, NULLS
+// LAST) give the same rows on both sets. The test fails when the reads on the
+// set with indexes do not choose each kind of key and multi-index combination.
 func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -68,7 +69,7 @@ func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 			for _, tw := range g.Create() {
 				create = append(create, twinSteps(tw)...)
 			}
-			cl.batch(t, create...)
+			cl.execDDL(t, create...)
 			keys := map[string]int{}
 			for range indexRounds {
 				var inserts []*osmiav1.SqlStep
@@ -87,12 +88,12 @@ func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 				}
 				for range indexQueries {
 					tw := g.Query()
-					checkTwinQuery(t, cl, tw)
+					checkTwinQuery(t, cl, "", tw)
 					countKeys(t, cl, tw.Indexed, keys)
 				}
 				for pIdx := range indexPaginatedQueries {
 					tw := g.PaginatedQuery()
-					checkTwinPaginatedQuery(t, cl, tw, uint32(1+(pIdx%3)))
+					checkTwinPaginatedQuery(t, cl, "", tw, uint32(1+(pIdx%3)))
 					countKeys(t, cl, tw.Indexed, keys)
 				}
 			}
@@ -104,6 +105,223 @@ func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 			}
 		},
 	})
+}
+
+// Intra-transaction uncommitted mutations on tables with single-column bitmap
+// indexes, unique constraints, STORED generated columns, and REF links must
+// give the same counts and rows as tables without them, both on shared tables
+// and on TENANT KEY tables (including tenant-scoped reads/writes and
+// cross-tenant Query reads). Runs in both batch (ExecuteTx) and interactive
+// (Transaction) send modes across in-memory and single-node disk storage.
+func TestIndexesMatchPlainInsideTransactions(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: []configuration{configInMemory, configSingleNode},
+		sends:          eachSendMode,
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			rng := newGenerator(t).r
+
+			gShared := querygen.NewIndexGen(rng)
+			gTen1 := querygen.NewTenantedIndexGen(rng)
+			gTen2 := gTen1.NewTenant(rng)
+
+			var create []*osmiav1.SqlStep
+			for _, tw := range gShared.Create() {
+				create = append(create, twinSteps(tw)...)
+			}
+			for _, tw := range gTen1.Create() {
+				create = append(create, twinSteps(tw)...)
+			}
+			cl.execDDL(t, create...)
+
+			runTxOverlay := func(g *querygen.IndexGen, tn string) {
+				var inserts []*osmiav1.SqlStep
+				for _, tw := range g.Insert(indexInserts) {
+					inserts = append(inserts, twinSteps(tw)...)
+				}
+				cl.batchIn(t, tn, inserts...)
+
+				for round := range 2 {
+					var steps []*osmiav1.SqlStep
+					type check struct {
+						idx, plain int
+						ordered    bool
+						what       string
+					}
+					var checks []check
+					addTwin := func(tw querygen.Twin, pageSize uint32, ordered bool) {
+						iPos := len(steps)
+						steps = append(steps, &osmiav1.SqlStep{Sql: tw.Indexed, PageSize: pageSize})
+						pPos := len(steps)
+						steps = append(steps, &osmiav1.SqlStep{Sql: tw.Plain, PageSize: pageSize})
+						checks = append(checks, check{
+							idx:     iPos,
+							plain:   pPos,
+							ordered: ordered,
+							what:    fmt.Sprintf("tx round %d (tenant=%q) %s vs %s", round, tn, tw.Indexed, tw.Plain),
+						})
+					}
+
+					addTwin(g.InsertOne(round%3, 1), 0, false)
+					for _, tw := range g.UpdateSameRowChain() {
+						addTwin(tw, 0, false)
+					}
+					addTwin(g.Upsert(), 0, false)
+					for _, tw := range g.DeleteAndReinsert() {
+						addTwin(tw, 0, false)
+					}
+					addTwin(g.Write(), 0, false)
+					for range 6 {
+						q := g.Query()
+						addTwin(q, 0, q.Ordered)
+					}
+					for pIdx := range 4 {
+						pq := g.PaginatedQuery()
+						if pq.SameOrder {
+							addTwin(querygen.Twin{Indexed: pq.Indexed, Plain: pq.Plain}, uint32(1+pIdx%3), true)
+						}
+					}
+
+					got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: tn, Statements: steps})
+					if got.code != 0 {
+						t.Fatalf("tx overlay round %d (tenant=%q) = %v, want commit", round, tn, got)
+					}
+					results := res.GetResults()
+					for _, ch := range checks {
+						ri, rp := results[ch.idx], results[ch.plain]
+						if ri.GetCount() != rp.GetCount() {
+							t.Errorf("%s: counts %d and %d, want equal", ch.what, ri.GetCount(), rp.GetCount())
+						}
+						checkTwinRows(t, func() string { return ch.what }, ch.ordered, ri.GetRows().GetRows(), rp.GetRows().GetRows())
+					}
+
+					for range 6 {
+						checkTwinQuery(t, cl, tn, g.Query())
+					}
+					for pIdx := range 4 {
+						checkTwinPaginatedQuery(t, cl, tn, g.PaginatedQuery(), uint32(1+pIdx%3))
+					}
+				}
+			}
+
+			runTxOverlay(gShared, "")
+			runTxOverlay(gTen1, "t1")
+			runTxOverlay(gTen2, "t2")
+
+			// Cross-tenant Query reads (no tenant ID) must match between Indexed
+			// and Plain twins across all populated tenants.
+			for range 20 {
+				checkTwinQuery(t, cl, "", gTen1.CrossTenantQuery())
+			}
+		},
+	})
+}
+
+// Interactive transactions support forward and backward multi-page walks over
+// uncommitted mutations on tables with single-column bitmap indexes, unique
+// constraints, STORED generated columns, and REF links, and RollbackTx leaves
+// pre-transaction state intact identically on indexed and plain twins.
+func TestIndexesMatchPlainInInteractiveTransactions(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		rng := newGenerator(t).r
+
+		gShared := querygen.NewIndexGen(rng)
+		gTen := querygen.NewTenantedIndexGen(rng)
+		var create []*osmiav1.SqlStep
+		for _, tw := range gShared.Create() {
+			create = append(create, twinSteps(tw)...)
+		}
+		for _, tw := range gTen.Create() {
+			create = append(create, twinSteps(tw)...)
+		}
+		cl.execDDL(t, create...)
+
+		runInteractive := func(g *querygen.IndexGen, tn string) {
+			var inserts []*osmiav1.SqlStep
+			for _, tw := range g.Insert(indexInserts) {
+				inserts = append(inserts, twinSteps(tw)...)
+			}
+			cl.batchIn(t, tn, inserts...)
+
+			for _, doCommit := range []bool{false, true} {
+				snap := g.Snapshot()
+				tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+
+				runTwin := func(tw querygen.Twin, ordered bool) {
+					ri := tx.run(t, sqlStep(tw.Indexed))
+					rp := tx.run(t, sqlStep(tw.Plain))
+					what := func() string {
+						return fmt.Sprintf("interactive (tenant=%q commit=%v) %s vs %s", tn, doCommit, tw.Indexed, tw.Plain)
+					}
+					if ri.GetCount() != rp.GetCount() {
+						t.Errorf("%s: counts %d and %d, want equal", what(), ri.GetCount(), rp.GetCount())
+					}
+					checkTwinRows(t, what, ordered, ri.GetRows().GetRows(), rp.GetRows().GetRows())
+				}
+
+				runTwin(g.InsertOne(0, 1), false)
+				for _, tw := range g.UpdateSameRowChain() {
+					runTwin(tw, false)
+				}
+				runTwin(g.Upsert(), false)
+				for _, tw := range g.DeleteAndReinsert() {
+					runTwin(tw, false)
+				}
+				for range 6 {
+					q := g.Query()
+					runTwin(q, q.Ordered)
+				}
+				for pIdx := range 8 {
+					pq := g.PaginatedQuery()
+					refIdx := tx.run(t, sqlStep(pq.RefIndexed)).GetRows().GetRows()
+					refPlain := tx.run(t, sqlStep(pq.RefPlain)).GetRows().GetRows()
+					if pq.SameOrder {
+						checkTwinRows(t, func() string {
+							return fmt.Sprintf("interactive ref (tenant=%q) %s vs %s", tn, pq.RefIndexed, pq.RefPlain)
+						}, true, refIdx, refPlain)
+					}
+					ps := uint32(1 + pIdx%3)
+					idxFwd, idxBwd, okIdx := walkInteractivePages(t, tx, pq.Indexed, ps, refIdx)
+					plainFwd, plainBwd, okPlain := walkInteractivePages(t, tx, pq.Plain, ps, refPlain)
+					if pq.SameOrder && okIdx && okPlain {
+						checkTwinRows(t, func() string {
+							return fmt.Sprintf("interactive forward parity (tenant=%q page_size=%d) %s vs %s", tn, ps, pq.Indexed, pq.Plain)
+						}, true, idxFwd, plainFwd)
+						checkTwinRows(t, func() string {
+							return fmt.Sprintf("interactive backward parity (tenant=%q page_size=%d) %s vs %s", tn, ps, pq.Indexed, pq.Plain)
+						}, true, idxBwd, plainBwd)
+					}
+				}
+
+				if doCommit {
+					if got := tx.commit(t); got.code != 0 {
+						t.Fatalf("interactive CommitTx (tenant=%q) = %v, want commit", tn, got)
+					}
+				} else {
+					if got, _ := tx.call(t, "RollbackTx", rollbackMessage); got.code != 0 || got.response != endOfStream {
+						t.Fatalf("interactive RollbackTx (tenant=%q) = %v, want end of stream", tn, got)
+					}
+					g.Restore(snap)
+				}
+
+				for range 6 {
+					checkTwinQuery(t, cl, tn, g.Query())
+				}
+				for pIdx := range 4 {
+					checkTwinPaginatedQuery(t, cl, tn, g.PaginatedQuery(), uint32(1+pIdx%3))
+				}
+			}
+		}
+
+		runInteractive(gShared, "")
+		runInteractive(gTen, "t1")
+	}))
 }
 
 // twinSteps returns the steps of the forms of tw: the form for the tables
@@ -119,11 +337,13 @@ func twinSteps(tw querygen.Twin) []*osmiav1.SqlStep {
 
 // checkTwinQuery runs the two forms of the query tw with Query, and checks
 // that they give the same rows.
-func checkTwinQuery(t *testing.T, cl *client, tw querygen.Twin) {
+func checkTwinQuery(t *testing.T, cl *client, tn string, tw querygen.Twin) {
 	t.Helper()
-	what := func() string { return fmt.Sprintf("the query %s and the query %s", tw.Indexed, tw.Plain) }
-	got, res := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Indexed})
-	want, wantRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Plain})
+	what := func() string {
+		return fmt.Sprintf("the query %s and the query %s (tenant=%q)", tw.Indexed, tw.Plain, tn)
+	}
+	got, res := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Indexed, Tenant: tn})
+	want, wantRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Plain, Tenant: tn})
 	if got.code != 0 || want.code != 0 {
 		t.Errorf("%s: %v and %v, want their rows", what(), got, want)
 		return
@@ -147,33 +367,59 @@ func checkTwinRows(t *testing.T, what func() string, ordered bool, got, want []*
 }
 
 // checkTwinPaginatedQuery checks that forward and backward paginated walks of
-// tw.Indexed match its unpaginated reference, and match tw.Plain when both
-// share the same completed ORDER BY.
-func checkTwinPaginatedQuery(t *testing.T, cl *client, tw querygen.PaginatedTwin, pageSize uint32) {
+// both tw.Indexed and tw.Plain match their unpaginated references, and match
+// each other directly whenever tw.SameOrder holds.
+func checkTwinPaginatedQuery(t *testing.T, cl *client, tn string, tw querygen.PaginatedTwin, pageSize uint32) {
 	t.Helper()
-	gotRef, refRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefIndexed})
-	if gotRef.code != 0 {
-		t.Errorf("unpaginated reference %s = %v, want its rows", tw.RefIndexed, gotRef)
+	gotRefIdx, refIdxRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefIndexed, Tenant: tn})
+	if gotRefIdx.code != 0 {
+		t.Errorf("unpaginated reference %s = %v, want its rows", tw.RefIndexed, gotRefIdx)
 		return
 	}
-	wantRows := refRes.GetRows()
+	gotRefPlain, refPlainRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefPlain, Tenant: tn})
+	if gotRefPlain.code != 0 {
+		t.Errorf("unpaginated plain reference %s = %v, want its rows", tw.RefPlain, gotRefPlain)
+		return
+	}
+	wantIdx := refIdxRes.GetRows()
+	wantPlain := refPlainRes.GetRows()
 	if tw.SameOrder {
-		gotPlain, plainRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefPlain})
-		if gotPlain.code != 0 {
-			t.Errorf("unpaginated plain reference %s = %v, want its rows", tw.RefPlain, gotPlain)
-			return
-		}
-		checkTwinRows(t, func() string { return fmt.Sprintf("paginated ref %s vs %s", tw.RefIndexed, tw.RefPlain) }, true, wantRows, plainRes.GetRows())
+		checkTwinRows(t, func() string { return fmt.Sprintf("paginated ref %s vs %s", tw.RefIndexed, tw.RefPlain) }, true, wantIdx, wantPlain)
 	}
 
-	var fwd []*osmiav1.Row
+	idxFwd, idxBwd, okIdx := walkQueryPages(t, cl, tw.Indexed, tn, pageSize, wantIdx)
+	plainFwd, plainBwd, okPlain := walkQueryPages(t, cl, tw.Plain, tn, pageSize, wantPlain)
+	if tw.SameOrder && okIdx && okPlain {
+		checkTwinRows(t, func() string {
+			return fmt.Sprintf("forward pagination parity (page_size=%d) %s vs %s", pageSize, tw.Indexed, tw.Plain)
+		}, true, idxFwd, plainFwd)
+		checkTwinRows(t, func() string {
+			return fmt.Sprintf("backward pagination parity (page_size=%d) %s vs %s", pageSize, tw.Indexed, tw.Plain)
+		}, true, idxBwd, plainBwd)
+	}
+}
+
+func walkQueryPages(t *testing.T, cl *client, sql, tn string, pageSize uint32, wantRows []*osmiav1.Row) (fwd, bwd []*osmiav1.Row, ok bool) {
+	t.Helper()
 	var tok, lastPrev string
 	var lastPage []*osmiav1.Row
 	for pages := 0; ; pages++ {
-		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: tw.Indexed, PageSize: pageSize, PageToken: tok})
+		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Tenant: tn, PageSize: pageSize, PageToken: tok})
 		if out.code != 0 {
-			t.Errorf("forward page %d of %s = %v, want rows", pages, tw.Indexed, out)
-			return
+			t.Errorf("forward page %d of %s = %v, want rows", pages, sql, out)
+			return nil, nil, false
+		}
+		if uint32(len(res.GetRows())) > pageSize {
+			t.Errorf("forward page %d of %s returned %d rows, want <= %d", pages, sql, len(res.GetRows()), pageSize)
+			return nil, nil, false
+		}
+		if pages == 0 && res.GetPrevPageToken() != "" {
+			t.Errorf("first page of %s returned non-empty prev_page_token", sql)
+			return nil, nil, false
+		}
+		if pages > 0 && res.GetPrevPageToken() == "" {
+			t.Errorf("forward page %d of %s returned empty prev_page_token", pages, sql)
+			return nil, nil, false
 		}
 		fwd = append(fwd, res.GetRows()...)
 		lastPrev = res.GetPrevPageToken()
@@ -183,34 +429,112 @@ func checkTwinPaginatedQuery(t *testing.T, cl *client, tw querygen.PaginatedTwin
 		}
 		tok = res.GetNextPageToken()
 		if pages > len(wantRows)+5 {
-			t.Errorf("forward pagination loop exceeded bound on %s", tw.Indexed)
-			return
+			t.Errorf("forward pagination loop exceeded bound on %s", sql)
+			return nil, nil, false
 		}
 	}
-	checkTwinRows(t, func() string { return fmt.Sprintf("forward pagination of %s (page_size=%d)", tw.Indexed, pageSize) }, true, fwd, wantRows)
+	checkTwinRows(t, func() string { return fmt.Sprintf("forward pagination of %s (page_size=%d)", sql, pageSize) }, true, fwd, wantRows)
 
 	if lastPrev == "" {
-		return
+		return fwd, fwd, true
 	}
 	revPages := [][]*osmiav1.Row{lastPage}
 	for bPages, tok := 0, lastPrev; tok != ""; bPages++ {
-		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: tw.Indexed, PageSize: pageSize, PageToken: tok})
+		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Tenant: tn, PageSize: pageSize, PageToken: tok})
 		if out.code != 0 {
-			t.Errorf("backward page %d of %s = %v, want rows", bPages, tw.Indexed, out)
-			return
+			t.Errorf("backward page %d of %s = %v, want rows", bPages, sql, out)
+			return nil, nil, false
+		}
+		if uint32(len(res.GetRows())) > pageSize {
+			t.Errorf("backward page %d of %s returned %d rows, want <= %d", bPages, sql, len(res.GetRows()), pageSize)
+			return nil, nil, false
+		}
+		if res.GetNextPageToken() == "" {
+			t.Errorf("backward page %d of %s returned empty next_page_token", bPages, sql)
+			return nil, nil, false
 		}
 		revPages = append(revPages, res.GetRows())
 		tok = res.GetPrevPageToken()
 		if bPages > len(wantRows)+5 {
-			t.Errorf("backward pagination loop exceeded bound on %s", tw.Indexed)
-			return
+			t.Errorf("backward pagination loop exceeded bound on %s", sql)
+			return nil, nil, false
 		}
 	}
-	var bwd []*osmiav1.Row
 	for i := len(revPages) - 1; i >= 0; i-- {
 		bwd = append(bwd, revPages[i]...)
 	}
-	checkTwinRows(t, func() string { return fmt.Sprintf("backward pagination of %s (page_size=%d)", tw.Indexed, pageSize) }, true, bwd, wantRows)
+	checkTwinRows(t, func() string { return fmt.Sprintf("backward pagination of %s (page_size=%d)", sql, pageSize) }, true, bwd, wantRows)
+	return fwd, bwd, true
+}
+
+func walkInteractivePages(t *testing.T, tx *txStream, sql string, pageSize uint32, wantRows []*osmiav1.Row) (fwd, bwd []*osmiav1.Row, ok bool) {
+	t.Helper()
+	var tok, lastPrev string
+	var lastPage []*osmiav1.Row
+	for pages := 0; ; pages++ {
+		res := tx.run(t, &osmiav1.SqlStep{Sql: sql, PageSize: pageSize, PageToken: tok})
+		rows := res.GetRows().GetRows()
+		if uint32(len(rows)) > pageSize {
+			t.Errorf("tx forward page %d of %s returned %d rows, want <= %d", pages, sql, len(rows), pageSize)
+			return nil, nil, false
+		}
+		if res.GetCount() != uint64(len(rows)) {
+			t.Errorf("tx forward page %d of %s count = %d, want %d", pages, sql, res.GetCount(), len(rows))
+			return nil, nil, false
+		}
+		if pages == 0 && res.GetPrevPageToken() != "" {
+			t.Errorf("tx first page of %s returned non-empty prev_page_token", sql)
+			return nil, nil, false
+		}
+		if pages > 0 && res.GetPrevPageToken() == "" {
+			t.Errorf("tx forward page %d of %s returned empty prev_page_token", pages, sql)
+			return nil, nil, false
+		}
+		fwd = append(fwd, rows...)
+		lastPrev = res.GetPrevPageToken()
+		lastPage = rows
+		if res.GetNextPageToken() == "" {
+			break
+		}
+		tok = res.GetNextPageToken()
+		if pages > len(wantRows)+5 {
+			t.Errorf("tx forward pagination loop exceeded bound on %s", sql)
+			return nil, nil, false
+		}
+	}
+	checkTwinRows(t, func() string { return fmt.Sprintf("tx forward pagination of %s (page_size=%d)", sql, pageSize) }, true, fwd, wantRows)
+
+	if lastPrev == "" {
+		return fwd, fwd, true
+	}
+	revPages := [][]*osmiav1.Row{lastPage}
+	for bPages, tok := 0, lastPrev; tok != ""; bPages++ {
+		res := tx.run(t, &osmiav1.SqlStep{Sql: sql, PageSize: pageSize, PageToken: tok})
+		rows := res.GetRows().GetRows()
+		if uint32(len(rows)) > pageSize {
+			t.Errorf("tx backward page %d of %s returned %d rows, want <= %d", bPages, sql, len(rows), pageSize)
+			return nil, nil, false
+		}
+		if res.GetCount() != uint64(len(rows)) {
+			t.Errorf("tx backward page %d of %s count = %d, want %d", bPages, sql, res.GetCount(), len(rows))
+			return nil, nil, false
+		}
+		if res.GetNextPageToken() == "" {
+			t.Errorf("tx backward page %d of %s returned empty next_page_token", bPages, sql)
+			return nil, nil, false
+		}
+		revPages = append(revPages, rows)
+		tok = res.GetPrevPageToken()
+		if bPages > len(wantRows)+5 {
+			t.Errorf("tx backward pagination loop exceeded bound on %s", sql)
+			return nil, nil, false
+		}
+	}
+	for i := len(revPages) - 1; i >= 0; i-- {
+		bwd = append(bwd, revPages[i]...)
+	}
+	checkTwinRows(t, func() string { return fmt.Sprintf("tx backward pagination of %s (page_size=%d)", sql, pageSize) }, true, bwd, wantRows)
+	return fwd, bwd, true
 }
 
 // countKeys adds to keys the kind of the key of each read of the query sql

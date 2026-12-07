@@ -811,10 +811,16 @@ func (s *partSource) groupMayMatch(g *rowGroup) bool {
 	}
 	for _, eq := range s.o.Equal {
 		j, ok := slices.BinarySearchFunc(s.m.h.cols, eq.Column, func(c Column, id uint32) int { return cmp.Compare(c.ID, id) })
-		if !ok {
+		if !ok || s.rs.dropped[j] {
 			continue
 		}
-		if !colMayHold(s.m.h.cols[j], &g.cols[j], eq.Payloads) {
+		col := s.m.h.cols[j]
+		if col.Indexed && s.layout != nil {
+			if lc, found := s.layout.find(col.ID); found && !lc.Indexed {
+				col.Indexed = false
+			}
+		}
+		if !colMayHold(col, &g.cols[j], eq.Payloads) {
 			return false
 		}
 	}
@@ -834,19 +840,14 @@ func colMayHold(c Column, m *colMeta, payloads [][]byte) bool {
 				continue
 			}
 		}
-		if c.Indexed && !filterMayContain(m.filter, p) {
-			continue
+		if c.Indexed {
+			if f, err := binaryfuse.Decode(m.filter); err == nil && !f.MayContain(filterKey(c.Kind, p)) {
+				continue
+			}
 		}
 		return true
 	}
 	return false
-}
-
-// filterMayContain reports whether the Binary Fuse Filter encoded in b,
-// which readDirectory checked, can hold the payload p.
-func filterMayContain(b, p []byte) bool {
-	f, err := binaryfuse.Decode(b)
-	return err != nil || f.MayContain(p)
 }
 
 // aboveMax reports whether the key k is above the highest key of the zone

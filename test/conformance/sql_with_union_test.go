@@ -347,15 +347,15 @@ func TestAUnionOverTheWorkingMemoryLimitFails(t *testing.T) {
 		large:          true,
 		run: func(t *testing.T, c combination) {
 			// Each of the first two has 30 MiB, and the third fills the
-			// working memory with the count of the result.
+			// working memory alongside the outer count(*) group.
 			first, second := strings.Repeat("a", 30<<20), strings.Repeat("b", 30<<20)
-			rest := statementMemoryMaxBytes - access.ValuesSize([]types.Value{types.Int64Value(3)}) - access.BytesSize(len(first)) - access.BytesSize(len(second))
-			n := rest
-			for access.BytesSize(n) > rest {
-				n--
-			}
-			if access.BytesSize(n) != rest {
-				t.Fatalf("no body has the size %d in a row of a result", rest)
+			groupBytes := access.GroupMemorySize(nil, 1, 0)
+			rest := statementMemoryMaxBytes - groupBytes -
+				access.HashEntrySize([]types.Value{types.StringValue(first)}) -
+				access.HashEntrySize([]types.Value{types.StringValue(second)})
+			n := rest - access.HashEntryOverhead - access.ValueSlotBytes
+			if access.HashEntrySize([]types.Value{types.StringValue(strings.Repeat("c", n))}) != rest {
+				t.Fatalf("no body has the hash entry size %d", rest)
 			}
 			third := strings.Repeat("c", n)
 			s := startIn(t, c.configuration)

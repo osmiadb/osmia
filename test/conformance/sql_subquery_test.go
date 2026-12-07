@@ -377,30 +377,29 @@ func TestTheValuesThatAStatementKeepsOfASubqueryCountInTheWorkingMemory(t *testi
 		run: func(t *testing.T, c combination) {
 			tbl := blobsTable(t)
 			first := blobBody(t, tbl, 1, "a", rowMaxBytes, false)
-			k1, v1, err := access.Table{Def: tbl}.EncodeRow([]types.Value{types.Int64Value(1), types.StringValue(first)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			// The rows 1 and 2 have 64 MiB together, and the rows 1 and 3 one
-			// byte more.
-			second := blobBody(t, tbl, 2, "b", statementMemoryMaxBytes-len(k1)-len(v1), true)
-			third := blobBody(t, tbl, 3, "c", statementMemoryMaxBytes-len(k1)-len(v1)+1, true)
+			firstVal := access.ValueMemorySize(types.StringValue(first))
+			// IN holds HashEntryOverhead + ValueMemorySize per distinct value;
+			// a scalar subquery holds ValueMemorySize of its kept value.
+			inSecondLen := statementMemoryMaxBytes - (access.HashEntryOverhead + firstVal) - access.HashEntryOverhead - access.ValueSlotBytes
+			scalarSecondLen := statementMemoryMaxBytes - firstVal - access.ValueSlotBytes
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createBlobs))
 			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, ?)", stringValue(first)))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (2, ?)", stringValue(second)))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (3, ?)", stringValue(third)))
+			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (2, ?)", stringValue(strings.Repeat("b", inSecondLen))))
+			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (3, ?)", stringValue(strings.Repeat("c", inSecondLen+1))))
+			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (4, ?)", stringValue(strings.Repeat("d", scalarSecondLen))))
+			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (5, ?)", stringValue(strings.Repeat("e", scalarSecondLen+1))))
 			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "statement_memory"}}
 			idColumn := cols("id", "INT64")
 			for _, q := range []struct{ at, over string }{
 				{
-					"SELECT id FROM blobs WHERE id = 1 AND 'none' IN (SELECT body FROM blobs WHERE id <> 3)",
-					"SELECT id FROM blobs WHERE id = 1 AND 'none' IN (SELECT body FROM blobs WHERE id <> 2)",
+					"SELECT id FROM blobs WHERE id = 1 AND 'none' IN (SELECT body FROM blobs WHERE id <= 2)",
+					"SELECT id FROM blobs WHERE id = 1 AND 'none' IN (SELECT body FROM blobs WHERE id <= 3 AND id <> 2)",
 				},
 				{
-					"SELECT id FROM blobs WHERE id = 1 AND (SELECT body FROM blobs WHERE id = 1) = (SELECT body FROM blobs WHERE id = 2)",
-					"SELECT id FROM blobs WHERE id = 1 AND (SELECT body FROM blobs WHERE id = 1) = (SELECT body FROM blobs WHERE id = 3)",
+					"SELECT id FROM blobs WHERE id = 1 AND (SELECT body FROM blobs WHERE id = 1) = (SELECT body FROM blobs WHERE id = 4)",
+					"SELECT id FROM blobs WHERE id = 1 AND (SELECT body FROM blobs WHERE id = 1) = (SELECT body FROM blobs WHERE id = 5)",
 				},
 			} {
 				cl.checkBoth(t, q.at, nil, idColumn, nil, false)

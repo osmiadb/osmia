@@ -205,7 +205,7 @@ func (scalars) JsonSet(functions.Signature) scalarKernel {
 			if perr != nil {
 				return types.Value{}, perr.DBError(fmt.Sprintf("the function json_set at the offset %d cannot set the value: the path", at))
 			}
-			if err := checkComputed(access.BytesSize(len(out)), "the function json_set", at); err != nil {
+			if err := checkComputed(access.BytesMemorySize(len(out)), "the function json_set", at); err != nil {
 				return types.Value{}, err
 			}
 			return types.JSONValue(out), nil
@@ -250,7 +250,7 @@ type builder struct {
 func (bd *builder) value(v types.Value, t types.Type) error {
 	n := len(bd.buf)
 	bd.buf = cast.AppendJSON(bd.buf, v, t)
-	if err := checkComputed(access.BytesSize(len(bd.buf)), "the function "+bd.name, bd.at); err != nil {
+	if err := checkComputed(access.BytesMemorySize(len(bd.buf)), "the function "+bd.name, bd.at); err != nil {
 		return err
 	}
 	return bd.env.Step(len(bd.buf) - n)

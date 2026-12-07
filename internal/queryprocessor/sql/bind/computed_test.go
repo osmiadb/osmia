@@ -14,19 +14,18 @@ import (
 )
 
 // A value that an expression computes has at most 32 MiB, as
-// access.BytesSize counts a STRING or a BYTES value. A value with one byte
-// more fails with SIZE_LIMIT_EXCEEDED and the limit computed_value, and the
-// message names the operator, its offset, the size, and the limit.
+// access.BytesMemorySize counts a STRING or a BYTES value. A value with one
+// byte more fails with SIZE_LIMIT_EXCEEDED and the limit computed_value, and
+// the message names the operator, its offset, the size, and the limit.
 func TestAComputedValueOverTheLimitFails(t *testing.T) {
-	// A STRING of n bytes takes n bytes and the varint of n + 1.
-	n := computedMax - 4
-	if access.BytesSize(n) != computedMax {
-		t.Fatalf("access.BytesSize(%d) = %d, want %d", n, access.BytesSize(n), computedMax)
+	n := computedMax - access.ValueSlotBytes
+	if access.BytesMemorySize(n) != computedMax {
+		t.Fatalf("access.BytesMemorySize(%d) = %d, want %d", n, access.BytesMemorySize(n), computedMax)
 	}
-	if err := checkComputed(access.BytesSize(n), "the operator ||", 7); err != nil {
+	if err := checkComputed(access.BytesMemorySize(n), "the operator ||", 7); err != nil {
 		t.Errorf("a value of exactly %d bytes: %v, want no error", computedMax, err)
 	}
-	err := checkComputed(access.BytesSize(n+1), "the operator ||", 7)
+	err := checkComputed(access.BytesMemorySize(n+1), "the operator ||", 7)
 	var e *dberr.Error
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded {
 		t.Fatalf("a value of %d bytes: %v, want SIZE_LIMIT_EXCEEDED", computedMax+1, err)

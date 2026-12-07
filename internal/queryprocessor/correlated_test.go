@@ -195,26 +195,27 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 	tx := begin(t, l)
 	// held is the size of the rows with an id up to 25, as the table
 	// stores them, and ids the size of their ids in a result.
-	var held, ids int64
+	var sorted, ids int64
 	span := access.RowSpan(tbl.ID)
 	err := tx.Scan(nil, span.Start, span.End, func(key, value []byte) error {
 		row, err := access.Table{Def: tbl}.DecodeRow(key, value)
 		if err == nil && row[0].AsInt64() <= 25 {
-			held += int64(len(key) + len(value))
-			ids += int64(access.ValuesSize(row[:1]))
+			joined := append(row, types.Int64Value(1))
+			joinedSize := len(key) + len(value) + access.ValuesMemorySize([]types.Value{types.Int64Value(1)})
+			sorted += int64(access.SortRowOverhead + access.RowMemorySize(joinedSize, joined) + access.ValueSlotBytes)
+			ids += int64(access.CollectedRowSize(row[:1]))
 		}
 		return err
 	})
-	if err != nil || held == 0 {
-		t.Fatalf("the scan of t = %v with %d bytes of rows up to 25, want rows", err, held)
+	if err != nil || sorted == 0 {
+		t.Fatalf("the scan of t = %v with %d bytes of rows up to 25, want rows", err, sorted)
 	}
-	element := 25 * int64(access.ValuesSize([]types.Value{types.Int64Value(1)}))
 	for i, c := range []struct {
 		sql  string
 		want int64
 	}{
 		{"SELECT a.id FROM t AS a, unnest(ARRAY[1]) AS x WHERE a.id <= 25", ids},
-		{"SELECT a.id FROM t AS a, unnest(ARRAY[1]) AS x WHERE a.id <= 25 ORDER BY a.s", held + element + ids},
+		{"SELECT a.id FROM t AS a, unnest(ARRAY[1]) AS x WHERE a.id <= 25 ORDER BY a.s", sorted + ids},
 	} {
 		parsed, err := parse(c.sql, 0, statements.RpcTransaction, tenant.ID{})
 		if err != nil {

@@ -184,11 +184,11 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 		rowID uint64
 		keys  [][]byte
 	}
-	candidates := make([]sortCandidate, 0, evalRes.Rows.Cardinality())
+	candidates := make([]sortCandidate, 0, min(evalRes.Rows.Cardinality(), 1024))
 	var gatherErr error
 	evalRes.Rows.ForEach(func(rowID uint64) bool {
 		keys := make([][]byte, len(opts.OrderBy))
-		rowMem := 8
+		rowMem := BitmapOrderEntryOverhead + len(opts.OrderBy)*BitmapOrderKeyOverhead
 		for i, oc := range opts.OrderBy {
 			revKey, err := keyspace.BitmapReverseKey(tableID, uint64(oc.IndexID), kt, rowID)
 			if err != nil {
@@ -570,6 +570,7 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 			defer groupScope.Release()
 
 			var matchingIDs []uint64
+			var matchErr error
 			for _, gc := range g.chunks {
 				ch, err := bitmap.DecodeChunk(gc.data)
 				if err != nil {
@@ -578,10 +579,17 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				ch.ForEach(func(off uint16) bool {
 					rid := keyspace.BitmapRowID(gc.chunkID, off)
 					if whereBM == nil || whereBM.Contains(rid) {
+						if err := groupScope.Hold(BitmapOrderEntryOverhead); err != nil {
+							matchErr = err
+							return false
+						}
 						matchingIDs = append(matchingIDs, rid)
 					}
 					return true
 				})
+				if matchErr != nil {
+					return matchErr
+				}
 			}
 
 			if len(matchingIDs) == 0 {
@@ -595,14 +603,11 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				return acct.Pass(int(g.groupBytes))
 			}
 
-			ties := make([]tieEntry, 0, len(matchingIDs))
+			ties := make([]tieEntry, 0, min(len(matchingIDs), 1024))
 			var skippedMapBytes int64
 			if byRowID {
 				slices.Sort(matchingIDs)
 				for _, rid := range matchingIDs {
-					if err := groupScope.Hold(8); err != nil {
-						return err
-					}
 					ties = append(ties, tieEntry{rowID: rid})
 				}
 			} else {
@@ -624,10 +629,11 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 						if err := tx.RecordReadKey(opts.RowSource, mapKey); err != nil {
 							return err
 						}
+						groupScope.ReleaseBytes(BitmapOrderEntryOverhead)
 						skippedMapBytes += mapBytes
 						continue
 					}
-					if err := groupScope.Hold(8 + len(mapKey) + len(pkBytes)); err != nil {
+					if err := groupScope.Hold(len(mapKey) + len(pkBytes)); err != nil {
 						return err
 					}
 					ties = append(ties, tieEntry{
@@ -645,6 +651,7 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 					return c
 				})
 			}
+			matchingIDs = nil
 
 			if len(ties) == 0 {
 				if err := markGroupOCC(g.encVal); err != nil {

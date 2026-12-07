@@ -93,12 +93,12 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 			if !ok {
 				t.Fatalf("the commit = %v, want a conflict", err)
 			}
-			if got := metadataOf(t, dberr.New(reasons.TxConflict, "", conflictFields(conflict.read, false)...)); !maps.Equal(got, tc.want) {
+			if got := metadataOf(t, dberr.New(reasons.TxConflict, "", conflictFields(conflict.read, nil)...)); !maps.Equal(got, tc.want) {
 				t.Errorf("the metadata of the conflict = %v, want %v", got, tc.want)
 			}
 			inBatch := maps.Clone(tc.want)
 			inBatch["stepIndex"] = "0"
-			if got := metadataOf(t, dberr.New(reasons.TxConflict, "", conflictFields(conflict.read, true)...)); !maps.Equal(got, inBatch) {
+			if got := metadataOf(t, dberr.New(reasons.TxConflict, "", conflictFields(conflict.read, &batchRun{steps: make([]Step, 2)})...)); !maps.Equal(got, inBatch) {
 				t.Errorf("the metadata of the conflict in a batch = %v, want %v", got, inBatch)
 			}
 		})

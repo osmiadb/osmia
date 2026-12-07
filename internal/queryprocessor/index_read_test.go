@@ -87,8 +87,8 @@ func TestAReadByAnIndexReturnsTheRowsOfAReadWithoutIt(t *testing.T) {
 		}
 		explained := query(t, l, "EXPLAIN SELECT id FROM idx WHERE "+c.where)
 		if c.wantKeys == nil {
-			if len(explained.Rows) != 1 || !types.Equal(explained.Rows[0][3], str("PRIMARY KEY")) {
-				t.Errorf("EXPLAIN of idx WHERE %s = %v, want PRIMARY KEY", c.where, explained.Rows)
+			if len(explained.Rows) != 1 || !types.Equal(explained.Rows[0][3], str("PRIMARY_KEY")) {
+				t.Errorf("EXPLAIN of idx WHERE %s = %v, want PRIMARY_KEY", c.where, explained.Rows)
 			}
 			continue
 		}
@@ -323,7 +323,7 @@ func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 		t.Errorf("the rows of every tenant with s = 'a' = %v, want %v", everyTenant.Rows, want)
 	}
 	explainedAll := query(t, l, "EXPLAIN "+sql)
-	if got := explainedAll.Rows; len(got) != 1 || !types.Equal(got[0][3], str("PRIMARY KEY")) || got[0][5].Len() != 0 {
+	if got := explainedAll.Rows; len(got) != 1 || !types.Equal(got[0][3], str("PRIMARY_KEY")) || got[0][5].Len() != 0 {
 		t.Errorf("EXPLAIN without a tenant = %v, want a read of the whole table by the primary key", got)
 	}
 }

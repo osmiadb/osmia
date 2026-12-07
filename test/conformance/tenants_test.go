@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"maps"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -102,9 +103,9 @@ func invoice(tenant string, id, amount int64) *osmiav1.Row {
 // the tenant column that it does not name with the tenant ID. A transaction
 // and a query without a tenant ID read and write the rows of every tenant,
 // and ORDER BY orders them over the tenants. Every transaction reads and
-// writes each row of a table without TENANT KEY. An INT64 tenant column has
-// the tenant ID of its decimal, so a tenant ID with a leading 0 is no
-// tenant of its rows.
+// writes each row of a table without TENANT KEY. An INT64 or a UINT64
+// tenant column has the tenant ID of its decimal, so a tenant ID with a
+// leading 0 is no tenant of its rows.
 func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -164,6 +165,18 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 			cl.checkIn(t, "007", "SELECT * FROM members", members, nil, false)
 			cl.checkQueryIn(t, "", "SELECT * FROM members", members, []*osmiav1.Row{values(int64Value(7), int64Value(1)), values(int64Value(-7), int64Value(1))}, false)
 
+			// A UINT64 tenant column: the tenant ID is its decimal without
+			// leading zeros, up to the largest UINT64.
+			cl.execDDL(t, sqlStep("CREATE TABLE devices (org UINT64, id INT64, TENANT KEY (org), PRIMARY KEY (org, id))"))
+			cl.batchIn(t, "18446744073709551615", sqlStep("INSERT INTO devices (id) VALUES (1)"))
+			cl.batchIn(t, "7", sqlStep("INSERT INTO devices (org, id) VALUES (?, 2)", uint64Value(7)))
+			devices := []*osmiav1.Column{{Name: "org", Type: "UINT64"}, {Name: "id", Type: "INT64"}}
+			cl.checkIn(t, "18446744073709551615", "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(math.MaxUint64), int64Value(1))}, false)
+			cl.checkIn(t, "7", "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(7), int64Value(2))}, false)
+			cl.checkIn(t, "007", "SELECT * FROM devices", devices, nil, false)
+			cl.failsIn(t, "007", failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO devices (id) VALUES (3)"))
+			cl.failsIn(t, "-7", failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO devices (id) VALUES (3)"))
+
 			// TRUNCATE TABLE removes the rows of the tenant alone.
 			cl.batchIn(t, "b", sqlStep("TRUNCATE TABLE invoices"))
 			cl.checkQueryIn(t, "", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 0), invoice("a", 3, 31)}, false)
@@ -182,7 +195,7 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 // A statement of a transaction with a tenant ID cannot write a row of
 // another tenant, nor change the tenant of a row, nor change a definition.
 // A STRING tenant column takes only tenant IDs that follow the rule. TENANT
-// KEY names one column of the table, of the type STRING, UUID, or INT64, which does
+// KEY names one column of the table, of the type STRING, UUID, INT64, or UINT64, which does
 // not allow NULL. Each failure leaves no write.
 func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 	parallel(t)

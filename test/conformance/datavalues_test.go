@@ -170,7 +170,7 @@ func TestMarkedDataValuesStayOutOfSQLErrorsAndLogs(t *testing.T) {
 				{"scalar bitmap index key over 4 KiB parameter", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over2', 1, ?, ARRAY[])", stringValue(overKeyParam)), "INVALID_VALUE", execOnly},
 				{"array bitmap index key over 4 KiB parameter", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over3', 1, NULL, ARRAY[?])", stringValue(overKeyParam)), "INVALID_VALUE", execOnly},
 				// Multi-index bitmap query failure paths with marker values.
-				{"bitmap WHERE type mismatch", sqlStep("SELECT k FROM marked_idx WHERE n = " + lit + " AND note = ?", str), "TYPE_MISMATCH", both},
+				{"bitmap WHERE type mismatch", sqlStep("SELECT k FROM marked_idx WHERE n = "+lit+" AND note = ?", str), "TYPE_MISMATCH", both},
 				{"bitmap Array has type mismatch", sqlStep("SELECT k FROM marked_idx WHERE has(tags, ?) AND note = "+lit, num), "TYPE_MISMATCH", both},
 				{"bitmap scan value overflow", sqlStep("SELECT n + 9223372036854775807 AS s FROM marked_idx WHERE note = ? AND has(tags, ?)", str, str), "VALUE_OUT_OF_RANGE", both},
 			} {

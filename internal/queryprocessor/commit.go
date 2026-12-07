@@ -45,18 +45,21 @@ type conflictError struct {
 
 // conflictFields returns the fields of the metadata of TX_CONFLICT that name
 // the read r: the table or the Stream of the read, the key of the read of a
-// table, the columns that narrow its range, and its path, and stepIndex when
-// batch is true. A batch sends its statements in one request, so the index
-// of the statement of the read tells the client which statement it is. An
-// interactive transaction sends one statement at a time, and its errors
-// have no stepIndex. The read of a definition has the object alone. The
-// read of a Stream has no key, and has rangeColumns also when nothing
-// narrows its range, as the empty string.
-func conflictFields(r txn.Conflicted, batch bool) []dberr.FieldValue {
+// table, the columns that narrow its range, and its path, and, when b is not
+// nil, the index of the part of the batch b that made the read: stepIndex
+// for a statement, appendIndex for a structured AppendBatch, and emitIndex
+// for a structured Emit. A batch sends its parts in one request, so the
+// index tells the client which part it is. An interactive transaction sends
+// one statement at a time, and its errors have no index: b is nil. The read
+// of a definition has the object alone. The read of a Stream has no key,
+// and has rangeColumns also when nothing narrows its range, as the empty
+// string.
+func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 	var fields []dberr.FieldValue
-	if batch && r.InStep {
-		//msgcheck:allow the value is the decimal digits of the position of the statement in its batch
-		fields = append(fields, dberr.Field(reasons.MetadataStepIndex, strconv.Itoa(r.Step)))
+	if b != nil && r.InStep {
+		field, index, _ := b.part(r.Step)
+		//msgcheck:allow the value is the decimal digits of the position of the part in its batch
+		fields = append(fields, dberr.Field(field, strconv.Itoa(index)))
 	}
 	if !r.Named {
 		return fields

@@ -24,8 +24,8 @@ const defectFirstTableOnly = "statement_records_first_table_only"
 // that it read through: the kind of its keys, and the ID at their start. It
 // keeps the name of its source too, so that a conflict names it.
 type Read struct {
-	// Step is the index of the statement that read, in its batch, or -1 for
-	// a read before the first statement.
+	// Step is the position of the part of the batch that read, as Statement
+	// took it, or -1 for a read before the first part.
 	Step int
 	// Kind is the kind of the keys of the range. The rows of a table are
 	// the keys of its primary key, and a read by a unique constraint or an

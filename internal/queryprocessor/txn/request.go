@@ -293,9 +293,9 @@ func (t *Tx) requested() iter.Seq[Read] {
 // Conflicted is a read of a transaction that a commit after its snapshot
 // wrote into.
 type Conflicted struct {
-	// Step is the index of the statement that made the read, in its batch.
-	// InStep is false for a read that no statement made, such as the read
-	// of the record of an idempotency key.
+	// Step is the position of the part of the batch that made the read, as
+	// Statement took it. InStep is false for a read that no part made, such
+	// as the read of the record of an idempotency key.
 	Step   int
 	InStep bool
 	// Name names the read. Named is false for a read with no name, such as

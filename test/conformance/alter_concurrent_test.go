@@ -98,7 +98,9 @@ func TestADropOfAColumnConflictsWithTheBatchesThatReadItAndWrote(t *testing.T) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			drop := func() { cl.execDDL(t, sqlStep("ALTER TABLE marks DROP COLUMN c")) }
-			reset := func() { cl.execDDL(t, sqlStep("DROP TABLE pins"), sqlStep("DROP TABLE marks"), sqlStep("DROP TABLE seen")) }
+			reset := func() {
+				cl.execDDL(t, sqlStep("DROP TABLE pins"), sqlStep("DROP TABLE marks"), sqlStep("DROP TABLE seen"))
+			}
 			for _, read := range []string{
 				"SELECT c FROM marks",
 				"SELECT id FROM marks WHERE c > 0",

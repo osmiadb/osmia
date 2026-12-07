@@ -102,10 +102,10 @@ func TestTheRangeOfTheFirstItemFollowsWhere(t *testing.T) {
 		sql  string
 		want []string
 	}{
-		{"SELECT * FROM u, unnest(ARRAY[u.a]) AS x WHERE u.id = ?", []string{"TABLE public.u PRIMARY KEY (id)"}},
-		{"SELECT * FROM u, unnest(ARRAY[u.a]) AS x WHERE u.id = x", []string{"TABLE public.u PRIMARY KEY ()"}},
-		{"SELECT * FROM t, unnest(ARRAY[t.c]) AS x WHERE t.a = 1 AND t.b > 'x' AND x = 2", []string{"TABLE public.t PRIMARY KEY (a, b)"}},
-		{"SELECT * FROM t, unnest(ARRAY[t.c]) AS x WHERE t.a = x OR t.a = 1", []string{"TABLE public.t PRIMARY KEY ()"}},
+		{"SELECT * FROM u, unnest(ARRAY[u.a]) AS x WHERE u.id = ?", []string{"TABLE public.u PRIMARY_KEY (id)"}},
+		{"SELECT * FROM u, unnest(ARRAY[u.a]) AS x WHERE u.id = x", []string{"TABLE public.u PRIMARY_KEY ()"}},
+		{"SELECT * FROM t, unnest(ARRAY[t.c]) AS x WHERE t.a = 1 AND t.b > 'x' AND x = 2", []string{"TABLE public.t PRIMARY_KEY (a, b)"}},
+		{"SELECT * FROM t, unnest(ARRAY[t.c]) AS x WHERE t.a = x OR t.a = 1", []string{"TABLE public.t PRIMARY_KEY ()"}},
 	} {
 		p := Build(selectOf(t, c, q.sql, types.Of(types.Int64)))
 		if got := readsOf(p); !slices.Equal(got, q.want) {
@@ -246,9 +246,9 @@ func TestTheReadsOfAPlanAreInTheOrderOfTheText(t *testing.T) {
 		t.Fatalf("the plan has the subqueries %v, want the plan of each at its Index", subs)
 	}
 	const (
-		whole  = "TABLE public.t PRIMARY KEY ()"
-		inner1 = "TABLE public.u PRIMARY KEY (id)"
-		inner2 = "TABLE public.t PRIMARY KEY (a, b)"
+		whole  = "TABLE public.t PRIMARY_KEY ()"
+		inner1 = "TABLE public.u PRIMARY_KEY (id)"
+		inner2 = "TABLE public.t PRIMARY_KEY (a, b)"
 	)
 	if got, want := readsOf(p), []string{whole, inner1, inner2}; !slices.Equal(got, want) {
 		t.Errorf("the reads of the statement with its subqueries = %q, want %q", got, want)

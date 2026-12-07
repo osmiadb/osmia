@@ -37,6 +37,8 @@ func TestACoveringReadConflictsWithAChangeOfAValueThatItRead(t *testing.T) {
 		{"the value of an entry of a unique constraint", byEmail, "UPDATE u SET email = 'c@x' WHERE id = 1", true},
 		{"another column of the row of an entry", byEmail, "UPDATE u SET name = 'z' WHERE id = 1", false},
 		{"a column that no entry holds", "SELECT name FROM u WHERE email = 'a@x'", "UPDATE u SET name = 'z' WHERE id = 1", true},
+		{"a delete of a row of a read in the order of an index", "SELECT a FROM e ORDER BY a", "DELETE FROM e WHERE id = 2", true},
+		{"another column of a row of a read in the order of an index", "SELECT a FROM e ORDER BY a", "UPDATE e SET v = 1 WHERE id = 2", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			l := newEnv(t, true).start(t, &fixedClock{t0})

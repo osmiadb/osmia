@@ -298,7 +298,11 @@ type BitmapPageOptions struct {
 	// disables the scanned-byte cutoff.
 	ScanLimit int64
 	// Columns holds the positions of the columns that the caller reads, or is
-	// nil for every column, as BitmapScanOptions.Columns says.
+	// nil for every column, as BitmapScanOptions.Columns says. When the keys
+	// hold each of them, none is a column of the primary key, and Boundary
+	// is nil, the scan gives the rows of one value of <col> in the order of
+	// their row IDs instead of their primary keys, and reads no row_id_map.
+	// So a caller that pages gives no Columns.
 	Columns []int
 }
 
@@ -336,7 +340,9 @@ type bitmapPagePhase struct {
 // processing at least one entry first), supports 1-entry PageLookahead without
 // fetching table_row, and records page-scoped OCC read spans. When the keys of
 // the scan hold every column of opts.Columns, it gives each row from them
-// without fetching table_row, and counts the bytes of those keys alone.
+// without fetching table_row, and counts the bytes of those keys alone; it
+// orders ties by row ID, as BitmapPageOptions.Columns says, when it needs no
+// primary key.
 func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPageOptions, fn func(row Row, size int) (PageAction, error)) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
@@ -386,6 +392,7 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
+	byRowID := cover != nil && !cover.pk && opts.Boundary == nil
 
 	var res BitmapPageResult
 	var whereBM *bitmap.RoaringBitmap
@@ -588,37 +595,54 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				return acct.Pass(int(g.groupBytes))
 			}
 
-			needPKFilter := isBoundaryVal(g.encVal)
 			ties := make([]tieEntry, 0, len(matchingIDs))
 			var skippedMapBytes int64
-			for _, rid := range matchingIDs {
-				mapKey, err := keyspace.RowIdMapKey(tableID, kt, rid)
-				if err != nil {
-					return err
-				}
-				pkBytes, found, err := tx.Lookup(mapKey)
-				if err != nil {
-					return err
-				}
-				if !found {
-					return fmt.Errorf("bitmap page scan on table %d: row ID %d missing from row_id_map", t.Def.ID, rid)
-				}
-				mapBytes := int64(len(mapKey) + len(pkBytes))
-				if needPKFilter && !pkPassesBoundary(pkBytes) {
-					if err := tx.RecordReadKey(opts.RowSource, mapKey); err != nil {
+			if byRowID {
+				slices.Sort(matchingIDs)
+				for _, rid := range matchingIDs {
+					if err := groupScope.Hold(8); err != nil {
 						return err
 					}
-					skippedMapBytes += mapBytes
-					continue
+					ties = append(ties, tieEntry{rowID: rid})
 				}
-				if err := groupScope.Hold(8 + len(mapKey) + len(pkBytes)); err != nil {
-					return err
+			} else {
+				needPKFilter := isBoundaryVal(g.encVal)
+				for _, rid := range matchingIDs {
+					mapKey, err := keyspace.RowIdMapKey(tableID, kt, rid)
+					if err != nil {
+						return err
+					}
+					pkBytes, found, err := tx.Lookup(mapKey)
+					if err != nil {
+						return err
+					}
+					if !found {
+						return fmt.Errorf("bitmap page scan on table %d: row ID %d missing from row_id_map", t.Def.ID, rid)
+					}
+					mapBytes := int64(len(mapKey) + len(pkBytes))
+					if needPKFilter && !pkPassesBoundary(pkBytes) {
+						if err := tx.RecordReadKey(opts.RowSource, mapKey); err != nil {
+							return err
+						}
+						skippedMapBytes += mapBytes
+						continue
+					}
+					if err := groupScope.Hold(8 + len(mapKey) + len(pkBytes)); err != nil {
+						return err
+					}
+					ties = append(ties, tieEntry{
+						rowID:    rid,
+						mapKey:   mapKey,
+						pkBytes:  bytes.Clone(pkBytes),
+						mapBytes: mapBytes,
+					})
 				}
-				ties = append(ties, tieEntry{
-					rowID:    rid,
-					mapKey:   mapKey,
-					pkBytes:  bytes.Clone(pkBytes),
-					mapBytes: mapBytes,
+				slices.SortFunc(ties, func(a, b tieEntry) int {
+					c := bytes.Compare(a.pkBytes, b.pkBytes)
+					if effPKDesc {
+						return -c
+					}
+					return c
 				})
 			}
 
@@ -634,21 +658,15 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				return acct.Pass(int(total))
 			}
 
-			slices.SortFunc(ties, func(a, b tieEntry) int {
-				c := bytes.Compare(a.pkBytes, b.pkBytes)
-				if effPKDesc {
-					return -c
-				}
-				return c
-			})
-
 			for ti, tie := range ties {
 				if mode == PageLookahead {
 					if err := markGroupOCC(g.encVal); err != nil {
 						return err
 					}
-					if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
-						return err
+					if tie.mapKey != nil {
+						if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
+							return err
+						}
 					}
 					res.HasMore = true
 					stopped = true
@@ -694,8 +712,10 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 				if err := markGroupOCC(g.encVal); err != nil {
 					return err
 				}
-				if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
-					return err
+				if tie.mapKey != nil {
+					if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
+						return err
+					}
 				}
 				if cover == nil {
 					if err := tx.RecordReadKey(opts.RowSource, rowKey); err != nil {

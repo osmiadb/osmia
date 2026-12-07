@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -194,10 +195,10 @@ func newCoverRun(t *testing.T) (coverRun, tenant.ID) {
 // A scan through the entries of a unique constraint, or through
 // single-column bitmap indexes, that gives only the columns that the
 // statement reads gives the same result as the same plan that reads whole
-// rows, over rows of values that repeat and that statements changed. A scan
-// whose keys hold each column that the statement reads gets no key of a row,
-// and gets no key of row_id_map unless it reads a column of the primary key
-// or orders the rows by it.
+// rows, over rows of values that repeat and that statements changed, up to
+// the order of rows with equal ORDER BY keys. A scan whose keys hold each
+// column that the statement reads gets no key of a row, and gets no key of
+// row_id_map unless it reads a column of the primary key.
 func TestACoveringScanGivesTheResultOfAScanOfWholeRows(t *testing.T) {
 	c, _ := newCoverRun(t)
 
@@ -220,29 +221,34 @@ func TestACoveringScanGivesTheResultOfAScanOfWholeRows(t *testing.T) {
 		// the statement reads, and rowMap when the covering scan reads
 		// row_id_map.
 		covers, rowMap bool
+		// keyed is the number of the first columns of the result that
+		// ORDER BY orders by, when rows with equal values in them can come
+		// in any order, and 0 when the order of the rows is fixed.
+		keyed int
 	}{
-		{"SELECT count(*) FROM t WHERE s = ?", []func() types.Value{str}, true, false},
-		{"SELECT id FROM t WHERE s = ?", []func() types.Value{str}, true, true},
-		{"SELECT tn, s, n FROM t WHERE n IN (?, ?)", []func() types.Value{num, num}, true, false},
-		{"SELECT id, n, d FROM t WHERE n > ? AND s IS NULL", []func() types.Value{num}, true, true},
-		{"SELECT count(*), max(n) FROM t WHERE NOT (s = ?) OR n = ?", []func() types.Value{str, num}, true, false},
-		{"SELECT d, s FROM t WHERE d = ?", []func() types.Value{dec}, true, false},
-		{"SELECT id, d FROM t WHERE d >= ? AND n = ?", []func() types.Value{dec, num}, true, true},
-		{"SELECT id, s FROM t WHERE n = ? ORDER BY s", []func() types.Value{num}, true, true},
-		{"SELECT id, s, n FROM t WHERE n >= ? ORDER BY s DESC NULLS FIRST, n", []func() types.Value{num}, true, true},
-		{"SELECT id, s FROM t ORDER BY s", nil, true, true},
-		{"SELECT n, s FROM t ORDER BY n DESC", nil, true, true},
-		{"SELECT s, count(*) FROM t WHERE n >= ? GROUP BY s ORDER BY s", []func() types.Value{num}, true, false},
-		{"SELECT EXISTS (SELECT 1 FROM t WHERE s = ? AND n = ?)", []func() types.Value{str, num}, true, false},
-		{"SELECT id FROM t WHERE n = ? AND EXISTS (SELECT 1 FROM t AS b WHERE b.s = t.s AND b.n = ?)", []func() types.Value{num, num}, true, true},
-		{"SELECT id FROM t WHERE e = ?", []func() types.Value{entry}, true, false},
-		{"SELECT k1, k2, id, tn FROM t WHERE k1 = ?", []func() types.Value{num}, true, false},
-		{"SELECT count(*) FROM t WHERE k1 = ? AND k2 > ?", []func() types.Value{num, key2}, true, false},
-		{"SELECT tn, e FROM t WHERE e IS NULL", nil, true, false},
-		{"SELECT e FROM t WHERE e > ? ORDER BY e", []func() types.Value{entry}, true, false},
-		{"SELECT id FROM t WHERE has(tags, ?)", []func() types.Value{str}, false, false},
-		{"SELECT e, u FROM t WHERE e = ?", []func() types.Value{entry}, false, false},
-		{"SELECT id, s FROM t WHERE s = ? ORDER BY id DESC", []func() types.Value{str}, false, false},
+		{"SELECT count(*) FROM t WHERE s = ?", []func() types.Value{str}, true, false, 0},
+		{"SELECT id FROM t WHERE s = ?", []func() types.Value{str}, true, true, 0},
+		{"SELECT tn, s, n FROM t WHERE n IN (?, ?)", []func() types.Value{num, num}, true, false, 0},
+		{"SELECT id, n, d FROM t WHERE n > ? AND s IS NULL", []func() types.Value{num}, true, true, 0},
+		{"SELECT count(*), max(n) FROM t WHERE NOT (s = ?) OR n = ?", []func() types.Value{str, num}, true, false, 0},
+		{"SELECT d, s FROM t WHERE d = ?", []func() types.Value{dec}, true, false, 0},
+		{"SELECT id, d FROM t WHERE d >= ? AND n = ?", []func() types.Value{dec, num}, true, true, 0},
+		{"SELECT id, s FROM t WHERE n = ? ORDER BY s", []func() types.Value{num}, true, true, 0},
+		{"SELECT id, s, n FROM t WHERE n >= ? ORDER BY s DESC NULLS FIRST, n", []func() types.Value{num}, true, true, 0},
+		{"SELECT id, s FROM t ORDER BY s", nil, true, true, 0},
+		{"SELECT n, s FROM t ORDER BY n DESC", nil, true, false, 1},
+		{"SELECT s FROM t ORDER BY s", nil, true, false, 1},
+		{"SELECT s, count(*) FROM t WHERE n >= ? GROUP BY s ORDER BY s", []func() types.Value{num}, true, false, 0},
+		{"SELECT EXISTS (SELECT 1 FROM t WHERE s = ? AND n = ?)", []func() types.Value{str, num}, true, false, 0},
+		{"SELECT id FROM t WHERE n = ? AND EXISTS (SELECT 1 FROM t AS b WHERE b.s = t.s AND b.n = ?)", []func() types.Value{num, num}, true, true, 0},
+		{"SELECT id FROM t WHERE e = ?", []func() types.Value{entry}, true, false, 0},
+		{"SELECT k1, k2, id, tn FROM t WHERE k1 = ?", []func() types.Value{num}, true, false, 0},
+		{"SELECT count(*) FROM t WHERE k1 = ? AND k2 > ?", []func() types.Value{num, key2}, true, false, 0},
+		{"SELECT tn, e FROM t WHERE e IS NULL", nil, true, false, 0},
+		{"SELECT e FROM t WHERE e > ? ORDER BY e", []func() types.Value{entry}, true, false, 0},
+		{"SELECT id FROM t WHERE has(tags, ?)", []func() types.Value{str}, false, false, 0},
+		{"SELECT e, u FROM t WHERE e = ?", []func() types.Value{entry}, false, false, 0},
+		{"SELECT id, s FROM t WHERE s = ? ORDER BY id DESC", []func() types.Value{str}, false, false, 0},
 	} {
 		fetched := 0
 		for range 8 {
@@ -261,7 +267,7 @@ func TestACoveringScanGivesTheResultOfAScanOfWholeRows(t *testing.T) {
 			}
 			whole, wholeReads := c.run(p, params, q.sql)
 			fetched += wholeReads[keys.TableRow]
-			if !reflect.DeepEqual(covered, whole) {
+			if !sameResult(covered, whole, q.keyed) {
 				t.Errorf("%s with %v gives %v, and with whole rows %v", q.sql, params, covered.Rows, whole.Rows)
 			}
 			switch {
@@ -281,6 +287,30 @@ func TestACoveringScanGivesTheResultOfAScanOfWholeRows(t *testing.T) {
 			t.Errorf("%s reads no row with whole rows for 8 values of its parameters", q.sql)
 		}
 	}
+}
+
+// sameResult reports whether a and b have the same columns and rows, in the
+// same order, or, for keyed above 0, the same rows with the same values of
+// their first keyed columns in the same order: the order of rows with equal
+// values in those columns is not fixed.
+func sameResult(a, b Result, keyed int) bool {
+	if keyed == 0 || len(a.Rows) != len(b.Rows) {
+		return reflect.DeepEqual(a, b)
+	}
+	sorted := func(r Result) []string {
+		out := make([]string, len(r.Rows))
+		for i, row := range r.Rows {
+			out[i] = fmt.Sprint(row)
+		}
+		slices.Sort(out)
+		return out
+	}
+	for i := range a.Rows {
+		if !reflect.DeepEqual(a.Rows[i][:keyed], b.Rows[i][:keyed]) {
+			return false
+		}
+	}
+	return a.Count == b.Count && reflect.DeepEqual(a.Columns, b.Columns) && slices.Equal(sorted(a), sorted(b))
 }
 
 // A Sort over a scan through the entries of a unique constraint holds each

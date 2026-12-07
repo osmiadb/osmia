@@ -21,9 +21,9 @@ import (
 // When the caller gives the columns that the statement reads, and these keys
 // hold each of them, the scan gives the row with the values of these columns
 // and NULL in each other column, and reads no table_row. A bitmap scan reads
-// row_id_map only for a column of the primary key, or to order its rows by
-// the primary key, and the 0x01 entry of an index only for a column whose
-// value no leaf gives. So a count of the rows of a bitmap predicate reads the
+// row_id_map only for a column of the primary key, or to resume a page after
+// its boundary, which orders the rows of one value by their primary keys, and
+// the 0x01 entry of an index only for a column whose value no leaf gives. So a count of the rows of a bitmap predicate reads the
 // ranges of its predicate alone. The reads of the scan are its ranges and
 // these keys: a commit that changes a value that a row gives writes into one
 // of them, and a commit that changes only other columns of the row does not

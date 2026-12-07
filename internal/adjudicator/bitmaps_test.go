@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -743,9 +744,9 @@ func rangeDeleteTime(t *testing.T, n int) time.Duration {
 		}
 		c.mu.Unlock()
 		lsn++
-		start := time.Now()
+		start := clock.Real{}.Now()
 		c.commit(lsn, del, nil)
-		best = min(best, time.Since(start))
+		best = min(best, clock.Real{}.Now().Sub(start))
 	}
 	if _, missing, err := c.prepare(inside, nil, nil); err != nil || len(missing) != n {
 		t.Fatalf("after the range delete, %d of the %d chunks in the range need a read (err %v), want all", len(missing), n, err)

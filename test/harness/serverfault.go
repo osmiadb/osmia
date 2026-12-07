@@ -111,6 +111,9 @@ type serverLife struct {
 	// a merge, can read the file. It needs restore. A write of the life can
 	// merge the file into other files, and remove it.
 	engineFlip *Flip
+	// flipValue makes engineFlip change a bit of the value of the row of
+	// flipTable, instead of a bit of any data file.
+	flipValue bool
 	// columnarFlip changes one bit of a part of the Columnar Store before
 	// the life starts, as engineFlip changes a file of the storage engine.
 	// It needs restore.
@@ -342,7 +345,11 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		}
 		var changed *engineChange
 		if life.engineFlip != nil {
-			c, err := flipEngine(filepath.Join(l.dataDir, serverShardsDir), *life.engineFlip)
+			flip := flipEngine
+			if life.flipValue {
+				flip = flipEngineValue
+			}
+			c, err := flip(filepath.Join(l.dataDir, serverShardsDir), *life.engineFlip)
 			if err != nil {
 				return 0, fmt.Errorf("change a bit of a committed file of the storage engine before life %d: %w", i, err)
 			}

@@ -60,15 +60,14 @@ func TestRunFaultsReportsFilesThatStayAfterTheirState(t *testing.T) {
 	runDefect(t, "files_stay_after_their_state", "SE-5", harness.Size{Kills: 8})
 }
 
-// TestRunFaultsReportsAReadThatSkipsChecksums runs the changes of a bit of a
-// data file of the storage engine with a defect of the reads of the data
-// files: a read of a block does not check its checksum. A changed bit of a
-// value in a data file then reaches a Query, which reads other rows than
-// before the change, and the harness reports SE-6. With ten shards on disk,
-// a subset of changes land in a user-row block that a Query returns without
-// failing decode.
+// TestRunFaultsReportsAReadThatSkipsChecksums runs the change of a bit of a
+// value of a row in a data file of the storage engine with a defect of the
+// reads of the data files: a read of a block does not check its checksum.
+// Each life reads the row, so the Query of the life after the change reads
+// the changed value instead of stopping with data_corrupted, and the harness
+// reports SE-6 in each run.
 func TestRunFaultsReportsAReadThatSkipsChecksums(t *testing.T) {
-	runDefectOf(t, "read_skips_checksums", ofInvariant("SE-6"), harness.Size{Corruptions: 160}, "committed file of the storage engine")
+	runDefectOf(t, "read_skips_checksums", ofInvariant("SE-6"), harness.Size{Corruptions: 1}, "value of a row that each life reads")
 }
 
 // TestRunFaultsReportsAReferenceToAMissingValueFile runs clock jumps on a

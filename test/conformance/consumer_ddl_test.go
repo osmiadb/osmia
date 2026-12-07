@@ -7,9 +7,9 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 )
 
-// The tests in this file create, change, and drop Consumers. A Consumer
-// shows in no read yet, so the tests observe a Consumer by the statements
-// that its name and its Stream make fail or succeed.
+// The tests in this file create, change, and drop Consumers. No read shows
+// a Consumer, so the tests observe a Consumer by the statements that its
+// name and its Stream make fail or succeed.
 
 // dependentsExist is the DEPENDENTS_EXIST failure that names the object name
 // of the type objectType.

@@ -97,6 +97,11 @@ names {
   description: "The WAL ignores a failed sync of the segment, and commits the group"
 }
 names {
+  name: "halt_writes_stopping"
+  port: PORT_DEFECT
+  description: "A stop of the process by itself writes the line of `server_stopping` before the line of its case, as a stop that SIGTERM asks for does"
+}
+names {
   name: "commitlog_drops_second_shard"
   port: PORT_DEFECT
   description: "The CommitLog omits the entries of the second shard from a multi-shard group frame when it writes the frame, and still reports them as committed"

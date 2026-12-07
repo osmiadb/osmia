@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -134,6 +135,25 @@ type serverLife struct {
 	// SNAPSHOT_EXPIRED limit between pages.
 	sqlCLIPagination   bool
 	sqlCLIClockAdvance bool
+	// selfStop makes the server of a life with a changed file stop by
+	// itself, through a hook of the server process, at a point that fixes
+	// the order of the stop and SIGTERM. Tests set it. It needs the
+	// test-only build.
+	selfStop *selfStop
+}
+
+// selfStop is a stop of a server by itself with data_corrupted for a read
+// of the data file file, which a hook of the server process makes, as a
+// step of the storage engine that reads a changed bit of the file does.
+// Without inTerm, the harness asks for the stop after the reads of the life,
+// and waits for the exit of the process before it sends SIGTERM. With
+// inTerm, the process stops right after its line of server_stopping, in the
+// stop that SIGTERM began. The life holds that stop where the server waits
+// for the removal of the expired records of the idempotency keys, so the
+// server does not end the stop first.
+type selfStop struct {
+	file   string
+	inTerm bool
 }
 
 // serverKill is the point at which SIGKILL ends a server process. Exactly
@@ -274,10 +294,8 @@ func (l *serverLives) reads(life int) []txOp {
 // after the workers of the load.
 func (l *serverLives) driver() int { return len(l.plan.workers) }
 
-// runServerRun runs the lives of run in the directory dir, and checks the
-// record in res. It returns the number of the jumps of the clock that the
-// lives made.
-func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (jumps int, _ error) {
+// newServerLives returns the lives of run in the directory dir.
+func newServerLives(run serverRun, dir string) (*serverLives, error) {
 	l := &serverLives{
 		run: run, dir: dir, dataDir: filepath.Join(dir, "data"), plan: newTxLoad(run.seed), rec: &recorder{},
 		long:   testport.Enabled && run.seed.Rand(streamLongBatches).IntN(longBatchesOneIn) == 0,
@@ -287,7 +305,18 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		l.plan = l.plan.withAged()
 	}
 	if err := os.MkdirAll(filepath.Join(dir, removedWALDir), 0o755); err != nil {
-		return 0, fmt.Errorf("make the directory of the removed WAL segments: %w", err)
+		return nil, fmt.Errorf("make the directory of the removed WAL segments: %w", err)
+	}
+	return l, nil
+}
+
+// runServerRun runs the lives of run in the directory dir, and checks the
+// record in res. It returns the number of the jumps of the clock that the
+// lives made.
+func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (jumps int, _ error) {
+	l, err := newServerLives(run, dir)
+	if err != nil {
+		return 0, err
 	}
 	res.Scenes = Scenes{}
 	var (
@@ -439,11 +468,18 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	if k := life.kill; k != nil {
 		spec.KillFrameSync, spec.KillCheckpoint = k.FrameSync, k.Checkpoint
 	}
+	stopInTerm := false
+	if s := life.selfStop; s != nil {
+		if !testport.Enabled {
+			return Stop{}, nil, 0, errors.New("a stop of a server by itself through the hook of the server process needs the test-only build; run the tests with -tags osmiatest")
+		}
+		spec.SelfStop, spec.SelfStopInTerm, stopInTerm = s.file, s.inTerm, s.inTerm
+	}
 	long := life.load && l.long
 	cliAdvance := life.sqlCLIPagination && life.sqlCLIClockAdvance && testport.Enabled
 	var ctl *controlSocket
 	var initReqs []controlRequest
-	if len(life.clock) > 0 || long || cliAdvance || !life.clockAt.IsZero() {
+	if len(life.clock) > 0 || long || cliAdvance || !life.clockAt.IsZero() || stopInTerm {
 		if ctl, err = listenControl(); err != nil {
 			return Stop{}, nil, 0, err
 		}
@@ -452,7 +488,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	if !life.clockAt.IsZero() {
 		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: life.clockAt.UTC().Format(time.RFC3339Nano)})
 	}
-	if cliAdvance {
+	if cliAdvance || stopInTerm {
 		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), On: true})
 	}
 	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl, initReqs...)
@@ -489,9 +525,13 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 			// stop that SIGTERM begins: the checkpoint of that stop writes
 			// each shard that an entry of the life changed, and a step after
 			// that write, such as a merge, can read the changed file. When
-			// the server answered every request of the life, the stop after
-			// SIGTERM is a stop that SIGTERM began.
+			// the server answered every request of the life, and its process
+			// still ran when SIGTERM went out, the stop after SIGTERM is a
+			// stop that SIGTERM began.
 			terminated, loadErr = answeredAll(l.rec.history(), i)
+		}
+		if loadErr == nil && life.selfStop != nil {
+			loadErr = readySelfStop(p, life.selfStop)
 		}
 		if loadErr == nil && life.sqlCLIPagination {
 			if target, ok := pickSQLCLIPageTarget(l.run.seed, l.plan, l.rec.history(), i); ok {
@@ -534,11 +574,11 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 		_, _ = p.control.do(controlRequest{Op: "fault", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), On: false})
 		endSig = 0
 	}
-	stop, err := endServer(p, l.dir, i, endSig)
+	stop, ran, err := endServer(p, l.dir, i, endSig)
 	if err = errors.Join(loadErr, err); err != nil {
 		return Stop{}, nil, 0, err
 	}
-	stop.Terminated = terminated && stop.Stopped
+	stop.Terminated = terminated && ran && stop.Stopped
 	trace, err := readTrace(tracePath)
 	if err != nil {
 		return Stop{}, nil, 0, err
@@ -551,15 +591,34 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	return stop, trace, jumps, nil
 }
 
+// readySelfStop readies the stop by itself s of the server process p, after
+// the reads of its life and before SIGTERM. Without inTerm, it asks p for
+// the stop, and waits for the exit of p. With inTerm, it waits until the
+// removal of the expired records of the idempotency keys stalls, so that the
+// stop that SIGTERM begins waits for that removal until p stops by itself.
+func readySelfStop(p *serverProcess, s *selfStop) error {
+	if s.inTerm {
+		_, err := p.control.do(controlRequest{Op: "stalled", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), Count: 1})
+		return err
+	}
+	if err := p.askSelfStop(); err != nil {
+		return err
+	}
+	<-p.exited
+	return nil
+}
+
 // answeredAll reports whether the server answered every request of life in
-// the history h: no request of the life has an outcome that is not known.
+// the history h while it served: no request of the life has an outcome that
+// is not known, or was refused with LEADER_UNAVAILABLE, as a server that
+// starts or stops refuses a request.
 func answeredAll(h []Event, life int) (bool, error) {
 	ops, err := Ops(h)
 	if err != nil {
 		return false, fmt.Errorf("read the history: %w", err)
 	}
 	for _, op := range ops {
-		if op.Request != nil && op.Request.Life == life && op.Outcome == Unknown {
+		if op.Request != nil && op.Request.Life == life && (op.Outcome == Unknown || op.Reason == reasons.LeaderUnavailable.Reason()) {
 			return false, nil
 		}
 	}

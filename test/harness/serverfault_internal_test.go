@@ -309,9 +309,10 @@ func TestAKillWhileTheScenesAreWrittenLeavesNoPartOfTheFile(t *testing.T) {
 }
 
 // The harness takes a stop after its SIGTERM as a stop that SIGTERM began
-// only when the server answered every request of the life. A request whose
-// outcome is not known can have ended in a stop by itself before SIGTERM.
-// The requests of the other lives do not count.
+// only when the server answered every request of the life while it served.
+// A request whose outcome is not known can have ended in a stop by itself
+// before SIGTERM, and a server that stops refuses a request with
+// LEADER_UNAVAILABLE. The requests of the other lives do not count.
 func TestTheServerAnsweredEveryRequestOfALifeOnlyWhenNoOutcomeIsUnknown(t *testing.T) {
 	answered := func(h []Event, life int) bool {
 		t.Helper()
@@ -332,6 +333,14 @@ func TestTheServerAnsweredEveryRequestOfALifeOnlyWhenNoOutcomeIsUnknown(t *testi
 	)
 	if !answered(h, 2) {
 		t.Error("a request that failed with an answer of the server has no answer")
+	}
+	refused := &Request{Method: MethodQuery, Life: 3, Steps: []Step{{SQL: "SELECT k FROM ex ORDER BY k"}}}
+	h3 := append(slices.Clone(h),
+		Event{Index: len(h), Op: 3, Type: typeInvoke, Request: refused},
+		Event{Index: len(h) + 1, Op: 3, Type: string(Fail), Code: "unavailable", Reason: "LEADER_UNAVAILABLE"},
+	)
+	if answered(h3, 3) {
+		t.Error("a request that a stopping server refused with LEADER_UNAVAILABLE has an answer of a server that serves")
 	}
 	cut := &Request{Method: MethodQuery, Life: 2, Steps: []Step{{SQL: "SELECT k FROM ex ORDER BY k"}}}
 	h = append(h, Event{Index: len(h), Op: 3, Type: typeInvoke, Request: cut})

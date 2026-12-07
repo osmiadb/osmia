@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
@@ -94,6 +95,14 @@ type serverSpec struct {
 	// process gets SIGTERM, so that no step reads or writes a file of the
 	// storage engine while the server serves. It needs the test-only build.
 	HoldSteps bool `json:"hold_steps,omitempty"`
+	// SelfStop, when it is not "", names a data file of the storage engine.
+	// The process then stops by itself through its Halter, with
+	// data_corrupted for a read of the file, as a step of the storage engine
+	// that reads a changed bit of the file does: right after its line of
+	// server_stopping with SelfStopInTerm, and at SIGUSR1 on a Unix system
+	// otherwise. Tests set it to fix the order of such a stop and SIGTERM.
+	SelfStop       string `json:"self_stop,omitempty"`
+	SelfStopInTerm bool   `json:"self_stop_in_term,omitempty"`
 }
 
 // runServer runs the server of the spec in the file at path, as the osmia
@@ -137,11 +146,27 @@ func runServer(path string) serverexitcodes.Item {
 	if err != nil {
 		failChild(err)
 	}
-	logger := logging.New(startedWriter{os.Stdout}, cfg.LogLevel)
-	halter := halt.New(logger, func(code int) {
+	var halter *halt.Halter
+	w := startedWriter{w: os.Stdout}
+	if spec.SelfStop != "" && spec.SelfStopInTerm {
+		var once sync.Once
+		w.stopping = func() {
+			once.Do(func() {
+				// The write of the line of server_stopping holds the logger,
+				// which the line of the stop needs.
+				//testcheck:allow the process stops by itself after the write of its line of server_stopping
+				go stopByItself(halter, spec.SelfStop)
+			})
+		}
+	}
+	logger := logging.New(w, cfg.LogLevel)
+	halter = halt.New(logger, func(code int) {
 		writeScenes(spec.Scenes)
 		os.Exit(code)
 	})
+	if spec.SelfStop != "" && !spec.SelfStopInTerm {
+		stopOnSignal(halter, spec.SelfStop)
+	}
 	// The process of the server passes its memory limit down, as the command
 	// osmia does.
 	limit := debug.SetMemoryLimit(-1)
@@ -172,14 +197,30 @@ var served atomic.Bool
 
 // startedWriter passes each write to w. It sets served before it passes the
 // line of server_started, so that served is set before the parent reads the
-// line. The logger writes each line in one write.
-type startedWriter struct{ w io.Writer }
+// line. It calls stopping, when it is not nil, after it passed the line of
+// server_stopping. The logger writes each line in one write.
+type startedWriter struct {
+	w        io.Writer
+	stopping func()
+}
 
 func (s startedWriter) Write(p []byte) (int, error) {
 	if !served.Load() && bytes.Contains(p, []byte(`"event":"`+events.ServerStarted("", "", nil).Event()+`"`)) {
 		served.Store(true)
 	}
-	return s.w.Write(p)
+	n, err := s.w.Write(p)
+	if s.stopping != nil && bytes.Contains(p, []byte(`"event":"`+events.ServerStopping().Event()+`"`)) {
+		s.stopping()
+	}
+	return n, err
+}
+
+// stopByItself stops the process through h, with data_corrupted for a read
+// of the data file file, as a step of the storage engine that reads a
+// changed bit of the file does. The Halter of the process ends the process,
+// so it does not return.
+func stopByItself(h *halt.Halter, file string) {
+	_ = h.Stop(context.Background(), diskerr.Corrupted(fmt.Errorf("read a block of the data file %s: the block does not match its checksum", file)))
 }
 
 // writeScenes writes the counts of batchScenes to the file at path, as a
@@ -462,6 +503,14 @@ func (p *serverProcess) signal(sig os.Signal) error {
 		return fmt.Errorf("send %v to the server process: %w", sig, err)
 	}
 	return nil
+}
+
+// signalRunning sends sig to the process, as signal does, and reports
+// whether the process still ran when sig went out. A process that exited
+// gets no signal.
+func (p *serverProcess) signalRunning(sig os.Signal) (bool, error) {
+	ran := !p.hasExited()
+	return ran, p.signal(sig)
 }
 
 // wait waits for the exit of the process, and returns its exit code, and

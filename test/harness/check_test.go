@@ -355,6 +355,9 @@ func TestCheckStop(t *testing.T) {
 		{"the end of the stop that SIGTERM began before a stop by itself", func(t *testing.T) harness.Stop {
 			return harness.Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: lines(t, started, stopping, stopped, corrupt)}
 		}, []string{"EL-3"}},
+		{"two lines of server_stopping before a stop by itself in the stop that SIGTERM began", func(t *testing.T) harness.Stop {
+			return harness.Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: lines(t, started, stopping, stopping, corrupt)}
+		}, []string{"EL-3"}},
 		{"a line after the error line of a stop by itself in the stop that SIGTERM began", func(t *testing.T) harness.Stop {
 			return harness.Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: lines(t, started, corrupt, stopping)}
 		}, []string{"EL-3"}},

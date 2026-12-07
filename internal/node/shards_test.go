@@ -485,6 +485,9 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("lead: %v", err)
 		}
+		// The first removal ends here, before the records exist, so the
+		// removal after the clock moves is the one that the timer starts.
+		synctest.Wait()
 
 		// Record one keyed DDL (meta), one keyed tenantless write (shard_0),
 		// and two keyed tenant writes (shardA and shardB) with 1s TTL.

@@ -162,25 +162,61 @@ func TestAReadByAnIndexInTheOrderOfOrderByReturnsTheRowsInThatOrder(t *testing.T
 }
 
 // A read by a single-column bitmap index records the forward 0x00 value span
-// in IndexEntry, the row_id_map point read, and the table_row point read.
-func TestAReadByAnIndexRecordsItsEntriesAndItsRows(t *testing.T) {
+// of its condition, and then, for each row, the keys that give the columns
+// that the statement reads: row_id_map for a column of the primary key, the
+// 0x01 entry of an indexed column that the condition does not fix, and
+// table_row for a column that no key holds, or for a row that a sort holds.
+func TestAReadByAnIndexRecordsItsEntriesAndTheKeysOfTheColumnsThatItReads(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, createTwinsDDL...)
 	batch(t, l, createTwinsDML...)
 	tab := tableOf(t, l, "idx")
-	tx := begin(t, l)
-	runIn(t, tx, step("SELECT id FROM idx WHERE s = 'b'"))
 	entries, err := keyspace.BitmapForwardValueSpan(uint64(tab.ID), 1, keyspace.NoTenant(), keyspace.BitmapOf(keyspace.String("b")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	row := rowKey(t, tab, 2)
-	got := tx.Reads()
-	if len(got) != 3 ||
-		got[0].Kind != keys.IndexEntry || got[0].Object != uint64(tab.ID) || !bytes.Equal(got[0].Lower, entries.Start) || !bytes.Equal(got[0].Upper, entries.End) ||
-		got[1].Kind != keys.RowIdMap || got[1].Object != uint64(tab.ID) ||
-		got[2].Kind != keys.TableRow || got[2].Object != uint64(tab.ID) || !bytes.Equal(got[2].Lower, row) || !bytes.Equal(got[2].Upper, append(bytes.Clone(row), 0)) {
-		t.Errorf("the reads of the read by the index = %+v, want IndexEntry %x..%x, RowIdMap, and TableRow %x", got, entries.Start, entries.End, row)
+	reverseN, err := keyspace.BitmapReverseKey(uint64(tab.ID), 2, keyspace.NoTenant(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapKey, err := keyspace.RowIdMapKey(uint64(tab.ID), keyspace.NoTenant(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type read struct {
+		kind keys.Kind
+		key  []byte
+	}
+	span, rowMap, reverse, row := read{keys.IndexEntry, nil}, read{keys.RowIdMap, mapKey}, read{keys.IndexEntry, reverseN}, read{keys.TableRow, rowKey(t, tab, 2)}
+	for _, c := range []struct {
+		sql  string
+		want []read
+	}{
+		{"SELECT count(*) FROM idx WHERE s = 'b'", []read{span}},
+		{"SELECT s FROM idx WHERE s = 'b'", []read{span}},
+		{"SELECT id FROM idx WHERE s = 'b'", []read{span, rowMap}},
+		{"SELECT n, s FROM idx WHERE s = 'b'", []read{span, reverse}},
+		{"SELECT u FROM idx WHERE s = 'b'", []read{span, rowMap, row}},
+		{"SELECT id FROM idx WHERE s = 'b' ORDER BY id DESC", []read{span, rowMap, row}},
+	} {
+		tx := begin(t, l)
+		runIn(t, tx, step(c.sql))
+		got := tx.Reads()
+		ok := len(got) == len(c.want)
+		for i := 0; ok && i < len(got); i++ {
+			w := c.want[i]
+			switch {
+			case got[i].Kind != w.kind || got[i].Object != uint64(tab.ID):
+				ok = false
+			case w.key == nil:
+				ok = bytes.Equal(got[i].Lower, entries.Start) && bytes.Equal(got[i].Upper, entries.End)
+			default:
+				ok = bytes.Equal(got[i].Lower, w.key) && bytes.Equal(got[i].Upper, append(bytes.Clone(w.key), 0))
+			}
+		}
+		if !ok {
+			t.Errorf("the reads of %s = %+v, want %+v", c.sql, got, c.want)
+		}
 	}
 }
 
@@ -201,7 +237,10 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 		{"an insert of a row in the range", byS, "INSERT INTO d (id, s, v, tags) VALUES (4, 'a', 0, ARRAY[])", true},
 		{"a change of a row out of the range", byS, "UPDATE d SET v = 1 WHERE id = 2", false},
 		{"a change of a row out of the range, read by the primary key", "SELECT id FROM d WHERE v = 0", "UPDATE d SET v = 1 WHERE id = 2", true},
-		{"a change of a row that the read read", byS, "UPDATE d SET v = 1 WHERE id = 1", true},
+		{"a change of a column of a row that the read did not read", byS, "UPDATE d SET v = 1 WHERE id = 1", false},
+		{"a change of a column of a row that the read read", "SELECT v FROM d WHERE s = 'a'", "UPDATE d SET v = 1 WHERE id = 1", true},
+		{"a change of an indexed column that the read read by its entry", "SELECT s FROM d WHERE s IN ('a', 'b')", "UPDATE d SET s = 'b' WHERE id = 1", true},
+		{"a change of another column of a row that the read read by its entries", "SELECT s FROM d WHERE s IN ('a', 'b')", "UPDATE d SET v = 1 WHERE id = 1", false},
 		{"a row that comes into the range", byS, "UPDATE d SET s = 'a' WHERE id = 2", true},
 		{"a row that leaves the range", byS, "UPDATE d SET s = 'c' WHERE id = 1", true},
 		{"a row that moves out of the range", byS, "UPDATE d SET s = 'c' WHERE id = 2", false},

@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -37,6 +38,9 @@ type pageTestTxn struct {
 	tenant  tenant.ID
 	now     time.Time
 	nextNum uint64
+	// points counts the reads of one key, through Get and Lookup, by the
+	// kind of the key, when it is not nil.
+	points map[keys.Kind]int
 }
 
 func (tx *pageTestTxn) Append(*catalog.Table, []txn.Appended) error { return nil }
@@ -55,10 +59,13 @@ func newPageTestTxn(cat catalog.Reader) *pageTestTxn {
 }
 
 func (m *pageTestTxn) Get(_ txn.Source, key []byte) ([]byte, bool, error) {
-	v, ok := m.keys[string(key)]
-	return v, ok, nil
+	return m.Lookup(key)
 }
 func (m *pageTestTxn) Lookup(key []byte) ([]byte, bool, error) {
+	if m.points != nil {
+		k, _ := keys.KindOf(key)
+		m.points[k]++
+	}
 	v, ok := m.keys[string(key)]
 	return v, ok, nil
 }
@@ -780,7 +787,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 		// Re-fetch oldRow with its assigned rowID for update.
 		var cur access.Row
 		var src txn.Source
-		if err := access.Scan(tx, acct, atbl, access.Range{}, src, func(r access.Row, _ int) (bool, error) {
+		if err := access.Scan(tx, acct, atbl, access.Range{}, nil, src, func(r access.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == 1 {
 				cur = r
 				return false, nil

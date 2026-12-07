@@ -148,7 +148,7 @@ func TestAScanReadsEachOfItsRangesInTheOrderOfTheKeys(t *testing.T) {
 	read := func(stop int, fail error) ([][2]types.Value, error) {
 		var got [][2]types.Value
 		m.reads = nil
-		err := Scan(m, statementAccount(t), tbl, r, nil, func(row Row, _ int) (bool, error) {
+		err := Scan(m, statementAccount(t), tbl, r, nil, nil, func(row Row, _ int) (bool, error) {
 			got = append(got, [2]types.Value{row.Values[0], row.Values[1]})
 			if len(got) == stop {
 				return false, fail

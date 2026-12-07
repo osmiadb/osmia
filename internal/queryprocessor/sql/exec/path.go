@@ -53,7 +53,7 @@ func (r *run) Follow(p *bind.Path, v types.Value) ([]types.Value, bool, error) {
 	c := r.claim(pathCursor(p.Index))
 	tx, err := r.reader(c)
 	if err == nil {
-		err = access.Scan(tx, r.acct, t, key, plan.PathSource(p), func(read access.Row, n int) (bool, error) {
+		err = access.Scan(tx, r.acct, t, key, nil, plan.PathSource(p), func(read access.Row, n int) (bool, error) {
 			row, size, found = read.Values, n, true
 			return false, nil
 		})

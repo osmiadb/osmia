@@ -217,6 +217,26 @@ names {
   description: "A Data Shard request skips catching up its local catalog to Meta before opening its snapshot"
 }
 names {
+  name: "stream_seq_not_monotonic"
+  port: PORT_DEFECT
+  description: "Each event after the first that the Adjudicator adds to a stream on a shard gets the sequence number of the event before it, so a stream reuses its sequence numbers"
+}
+names {
+  name: "stream_ignores_max_size"
+  port: PORT_DEFECT
+  description: "The Adjudicator adds each event of `EMIT` without the checks of `max_size` and `max_size_per_tenant`, so a stream keeps more bytes than its limits"
+}
+names {
+  name: "stream_ignores_tenant"
+  port: PORT_DEFECT
+  description: "An event of a transaction with a tenant ID gets the tenant of its `TENANT` clause, or no tenant without the clause, and a read of a stream with a tenant ID reads the events of every tenant of its shard"
+}
+names {
+  name: "purge_keeps_stream_events"
+  port: PORT_DEFECT
+  description: "`PURGE TENANT` keeps the events of the tenant in each stream"
+}
+names {
   name: "wal_segment_started"
   port: PORT_SCENE
   description: "The WAL starts a new segment, because the last segment reached the segment size"
@@ -225,6 +245,26 @@ names {
   name: "stream_segment_started"
   port: PORT_SCENE
   description: "The Stream Store starts a new segment of a stream, because the next event does not fit in the last segment"
+}
+names {
+  name: "stream_full_rejected"
+  port: PORT_SCENE
+  description: "The Adjudicator rejects an event of `EMIT` with `STREAM_FULL`, because the stream on the shard has no room for it within `max_size`"
+}
+names {
+  name: "stream_drop_oldest"
+  port: PORT_SCENE
+  description: "The Adjudicator commits an entry that deletes the oldest events of a stream with `on_full = 'DROP_OLDEST'`, to make room for an event within `max_size` or `max_size_per_tenant`"
+}
+names {
+  name: "stream_max_age_expired"
+  port: PORT_SCENE
+  description: "The Adjudicator commits an entry that deletes the events of a stream that have been visible for `max_age` or longer"
+}
+names {
+  name: "stream_tenant_quota_rejected"
+  port: PORT_SCENE
+  description: "The Adjudicator rejects an event of `EMIT` with `TENANT_QUOTA_EXCEEDED`, because the tenant has no room for it within `max_size_per_tenant`"
 }
 names {
   name: "memtable_flushed"

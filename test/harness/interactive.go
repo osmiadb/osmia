@@ -281,6 +281,9 @@ type txRun struct {
 	// replayed says that the server answered BeginTx with the committed
 	// answer of the idempotency key, in place of begun.
 	replayed bool
+	// emits are what the answer committed gave the events of the
+	// transaction.
+	emits []EmitResult
 	// err is the error that ended the transaction: of the server, of the
 	// connection, or errClientCut.
 	err error
@@ -320,7 +323,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		return run, nil
 	case !end && p.key != "" && res.GetCommitted().GetReplayed():
 		// The key has a valid record: the stream ends after committed.
-		run.replayed = true
+		run.replayed, run.emits = true, emitResults(res.GetCommitted().GetEmits())
 		res, end, err = t.answer()
 		if err == nil && !end {
 			return run, outOfOrder("BeginTx", "the end of the stream after committed", res)
@@ -465,6 +468,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 	case end || res.GetCommitted() == nil:
 		return run, outOfOrder("CommitTx", "committed", res)
 	}
+	run.emits = emitResults(res.GetCommitted().GetEmits())
 	// The answer committed says that the transaction committed. An error of
 	// the stream after it, as when a kill ends the server, does not change
 	// that.
@@ -544,7 +548,7 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, r
 	if err != nil {
 		return Event{}, err
 	}
-	end := Event{Type: string(o), Response: &Response{Results: run.results, Replayed: run.replayed}, Code: code, Reason: reason, Finish: run.finish, Cut: run.cut}
+	end := Event{Type: string(o), Response: &Response{Results: run.results, Replayed: run.replayed, Emits: run.emits}, Code: code, Reason: reason, Finish: run.finish, Cut: run.cut}
 	if run.err != nil {
 		end.Error = run.err.Error()
 	}

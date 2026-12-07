@@ -188,6 +188,9 @@ type txLoad struct {
 	setup []txOp
 	// workers holds the entry point and the requests of each worker.
 	workers []txWorker
+	// aged are the requests that wait for the max_age of a Stream, which a
+	// run without a fault sends (withAged), or none.
+	aged []txOp
 }
 
 // txWorker is one worker of the load. It sends its requests one after the
@@ -240,6 +243,8 @@ type txOp struct {
 	pageChain int
 	// pageWalk, when non-nil, executes a multi-page forward/backward walk.
 	pageWalk *pageWalk
+	// emits are the structured EmitMutations of a batch.
+	emits []Emit
 	// minLatestCatalog asks the worker to attach the latest catalog version
 	// seen from a prior DDL response via x-osmia-min-catalog-version.
 	minLatestCatalog  bool
@@ -335,6 +340,7 @@ func newTxLoad(seed Seed) txLoad {
 	ddlSteps = append(ddlSteps, p.types.createSteps()...)
 	ddlSteps = append(ddlSteps, exprCreateSteps()...)
 	ddlSteps = append(ddlSteps, ruleCreateSteps()...)
+	ddlSteps = append(ddlSteps, createStreamSteps()...)
 
 	var sharedSteps []Step
 	for _, name := range p.tables[:created] {
@@ -343,10 +349,11 @@ func newTxLoad(seed Seed) txLoad {
 	sharedSteps = append(sharedSteps, p.types.insertSteps(typeShape)...)
 	sharedSteps = append(sharedSteps, exprInsertSteps(seed.Rand(streamExprShape))...)
 	sharedSteps = append(sharedSteps, p.ruleSharedSetup()...)
+	sharedSteps, sharedEmits := p.setupEvents("", sharedSteps)
 
 	l.setup = []txOp{
 		p.ddlOp(ddlSteps),
-		{method: MethodExecuteTx, steps: p.marked(sharedSteps), minLatestCatalog: true},
+		{method: MethodExecuteTx, steps: p.marked(sharedSteps), emits: sharedEmits, minLatestCatalog: true},
 	}
 	for _, tn := range p.tenants {
 		var tenantSteps []Step
@@ -354,7 +361,8 @@ func newTxLoad(seed Seed) txLoad {
 			tenantSteps = append(tenantSteps, p.hotRows(name, tn))
 		}
 		tenantSteps = append(tenantSteps, p.ruleTenantSetup(tn)...)
-		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), minLatestCatalog: true})
+		tenantSteps, tenantEmits := p.setupEvents(tn, tenantSteps)
+		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), emits: tenantEmits, minLatestCatalog: true})
 	}
 	for w := range workers {
 		rng := seed.Rand(streamWorker + uint64(w))
@@ -364,6 +372,7 @@ func newTxLoad(seed Seed) txLoad {
 		queries := seed.Rand(streamQueries + uint64(w))
 		rules := seed.Rand(streamRules + uint64(w))
 		pages := seed.Rand(streamPages + uint64(w))
+		events := seed.Rand(streamEvents + uint64(w))
 		tw := txWorker{entry: EntryGRPC}
 		if rng.IntN(2) == 1 {
 			tw.entry = EntryHTTPJSON
@@ -400,6 +409,9 @@ func newTxLoad(seed Seed) txLoad {
 			if pages.IntN(pageOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.pageOp(pages))
 			}
+			if events.IntN(streamOpOneIn) == 0 {
+				tw.ops = append(tw.ops, p.streamOp(events))
+			}
 			op := p.next(rng, created)
 			if rng.IntN(100) < 3 {
 				op.limit = time.Duration(1 + rng.Int64N(int64(2*time.Millisecond)))
@@ -411,6 +423,7 @@ func newTxLoad(seed Seed) txLoad {
 		}
 		l.workers = append(l.workers, tw)
 	}
+	p.addStreamOps(seed.Rand(streamStreamShape), &l)
 	if len(l.workers) >= 2 && seed.Rand(streamBitmapMemProbe).IntN(bitmapMemProbeOneIn) == 0 {
 		// Place the bitmap working-memory probe mid-stream on worker 0 so it
 		// overlaps concurrent worker requests cleanly without stalling TestShortRun.
@@ -864,7 +877,7 @@ func (l txLoad) finalReads() []txOp {
 	for _, name := range slices.Concat([]string{markerTable, tenantMarkerTable}, l.tables, l.dropped, l.tenantTables) {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
 	}
-	return slices.Concat(ops, l.types.finalReads(), exprFinalReads(), ruleFinalReads())
+	return slices.Concat(ops, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), streamFinalReads(l.tenants))
 }
 
 // serverClient sends the requests of the load to a server through one entry
@@ -956,9 +969,9 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if run.err != nil {
 			return nil, run.err
 		}
-		return &Response{Results: run.results, Replayed: run.replayed}, nil
+		return &Response{Results: run.results, Replayed: run.replayed, Emits: run.emits}, nil
 	case MethodExecuteTx:
-		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds)}
+		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), Emits: protoEmits(req.Emits)}
 		for _, s := range req.Steps {
 			params, err := protoValues(s.Params)
 			if err != nil {
@@ -979,7 +992,7 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if err != nil {
 			return nil, err
 		}
-		res := &Response{Replayed: out.GetReplayed()}
+		res := &Response{Replayed: out.GetReplayed(), Emits: emitResults(out.GetEmits())}
 		if vals := info.ResponseHeader().Values("x-osmia-catalog-version"); len(vals) > 0 {
 			res.CatalogVersion = vals[0]
 		}
@@ -1070,6 +1083,10 @@ var notRun = map[string]bool{
 	// The load never sends another request with a key that it used in a
 	// tenant, and the check of TX-6 reports this error.
 	reasons.IdempotencyKeyReused.Reason(): true,
+	// The limits of the Streams, which reject an EMIT and abort its
+	// transaction.
+	reasons.StreamFull.Reason():          true,
+	reasons.TenantQuotaExceeded.Reason(): true,
 	// The errors of the expressions, whose reasons checkErrors checks.
 	reasons.ValueOutOfRange.Reason(): true,
 	reasons.DivisionByZero.Reason():  true,
@@ -1224,6 +1241,7 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		PageChain:         p.pageChain,
 		PageProbe:         p.pageProbe,
 		BitmapMemProbe:    p.bitmapMemProbe,
+		Emits:             p.emits,
 	}
 	if p.method != MethodTransaction {
 		req.Steps = p.steps

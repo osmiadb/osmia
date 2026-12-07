@@ -616,6 +616,8 @@ func (g *IndexGen) typedValue(k valueKind) string {
 		return g.gen().of(iboolValues)
 	case uint64Kind:
 		return g.gen().of(iuint64Vals)
+	case intKind, stringKind, intsKind, stringsKind:
+		panic("querygen: typedValue on non-typed kind")
 	default:
 		panic("querygen: typedValue on unexpected kind")
 	}

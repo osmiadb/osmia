@@ -691,10 +691,14 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		cr := catalog.Get(view.Get)
 		targetObj, found, err := cr.Name(catalog.PublicID, tableName)
 		if err != nil || !found {
-			_ = view.Close()
+			if cerr := view.Close(); cerr != nil {
+				t.Errorf("close view: %v", cerr)
+			}
 			t.Fatalf("lookup table %s: found=%v err=%v", tableName, found, err)
 		}
-		_ = view.Close()
+		if err := view.Close(); err != nil {
+			t.Fatal(err)
+		}
 
 		ctrKey, err := keyspace.RowIdCounterKey(uint64(targetObj.ID), keyspace.NoTenant())
 		if err != nil {
@@ -837,12 +841,16 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 	cr := catalog.Get(view.Get)
 	mcObj, _, err := cr.Name(catalog.PublicID, "i_mc")
 	if err != nil {
-		_ = view.Close()
+		if cerr := view.Close(); cerr != nil {
+			t.Errorf("close view: %v", cerr)
+		}
 		t.Fatal(err)
 	}
 	span, err := keyspace.RowIdMapSpan(uint64(mcObj.ID), keyspace.NoTenant().Scope())
 	if err != nil {
-		_ = view.Close()
+		if cerr := view.Close(); cerr != nil {
+			t.Errorf("close view: %v", cerr)
+		}
 		t.Fatal(err)
 	}
 	highs := map[uint64]int{}
@@ -858,10 +866,14 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		}
 		return nil
 	}); err != nil {
-		_ = view.Close()
+		if cerr := view.Close(); cerr != nil {
+			t.Errorf("close view: %v", cerr)
+		}
 		t.Fatal(err)
 	}
-	_ = view.Close()
+	if err := view.Close(); err != nil {
+		t.Fatal(err)
+	}
 	for _, h := range []uint64{0, 1, 2} {
 		if highs[h] == 0 {
 			t.Fatalf("i_mc row_id_map missing high16=%d (counts=%v)", h, highs)

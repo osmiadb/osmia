@@ -584,6 +584,18 @@ func (q *queryRead) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	return data, err
 }
 
+// StreamEventAt returns the bytes of the event at the position pos of the
+// Stream streamID at the snapshot of the query, which reads one shard.
+func (q *queryRead) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]byte, error) {
+	var data []byte
+	err := q.read(func(v View) error {
+		var err error
+		data, err = v.StreamEvent(streamID, pos)
+		return err
+	})
+	return data, err
+}
+
 // Emit emits no event, because a query writes nothing.
 func (q *queryRead) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	q.wroteOnce()

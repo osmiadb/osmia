@@ -52,7 +52,9 @@ type Request struct {
 	// StreamOps are the operations on the Streams of the shard, in the
 	// order in which the transaction ran them: each a StreamEmit, a
 	// StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote,
-	// or a StreamCancel. The Adjudicator applies them when it decides the
+	// a StreamCancel, or a StreamExtend, or the one operation of a Consumer:
+	// a ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, or a
+	// ConsumerBackfill. The Adjudicator applies them when it decides the
 	// commit, so it gives the events their sequence numbers and times in the
 	// order of the LSNs, and checks the limits of the Streams on the state
 	// of the commit. The entry has their writes after the Columnar
@@ -94,8 +96,10 @@ func (r Request) NoWrite() bool {
 }
 
 // StreamOp is an operation on a Stream of a commit request: a StreamEmit, a
-// StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote, or a
-// StreamCancel.
+// StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote, a
+// StreamCancel, a StreamExtend, or an operation on a Consumer of a Stream: a
+// ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, or a
+// ConsumerBackfill.
 type StreamOp interface {
 	isStreamOp()
 }
@@ -247,12 +251,149 @@ type StreamCancel struct {
 	Token     uint64
 }
 
+// StreamExtend moves the visible_at of the scheduled event of a Stream with
+// the event ID EventID, of the tenant Tenant, or with no tenant when
+// HasTenant is false, to the leader time of the entry plus the period of its
+// VISIBLE AFTER. When the shard has no such event that is still scheduled,
+// its receipt has another token than Token, or the event has no period
+// because it came from VISIBLE AT, the request fails with RECEIPT_INVALID.
+// When the new visible_at is after LatestMicros, the end of the range of
+// TIMESTAMP, it fails with VALUE_OUT_OF_RANGE.
+type StreamExtend struct {
+	Stream       logentry.StreamID
+	HasTenant    bool
+	Tenant       string
+	EventID      [16]byte
+	Token        uint64
+	LatestMicros int64
+}
+
+// ConsumerDeliver delivers at most Max events of the Consumer Consumer of
+// the Stream Stream on the shard, more than 0 and at most
+// MaxDeliveredEvents: the events whose redelivery is due, and then the
+// events that wait for a delivery, one for each tenant in turn. The answer
+// has the deliveries, and More when the Consumer can deliver more events
+// now. A request of ConsumerDeliver has no other operation, and makes no
+// entry when it delivers nothing.
+type ConsumerDeliver struct {
+	Stream   logentry.StreamID
+	Consumer uint64
+	Max      int
+}
+
+// MaxDeliveredEvents is the most events that one ConsumerDeliver delivers.
+const MaxDeliveredEvents = 1000
+
+// SettleAction is what a ConsumerSettle does with a delivery.
+type SettleAction uint8
+
+// The actions of a ConsumerSettle.
+const (
+	// SettleAck completes the event.
+	SettleAck SettleAction = iota + 1
+	// SettleNak makes the event wait for a redelivery, or moves it to the
+	// DLQ when its deliveries reached max_deliver.
+	SettleNak
+	// SettleTerm moves the event to the DLQ.
+	SettleTerm
+	// SettleExtend moves the deadline of the delivery to the leader time of
+	// the entry plus the ack_wait of the delivery.
+	SettleExtend
+)
+
+// ConsumerSettle settles the delivery of the event with the event ID
+// EventID, of the tenant Tenant, or with no tenant when HasTenant is false,
+// to the Consumer Consumer of the Stream Stream: the delivery that the
+// receipt with SeekEpoch and Token names. When that delivery is not in
+// progress at the leader time of the entry, the request fails with
+// RECEIPT_INVALID.
+type ConsumerSettle struct {
+	Stream    logentry.StreamID
+	Consumer  uint64
+	HasTenant bool
+	Tenant    string
+	EventID   [16]byte
+	SeekEpoch uint64
+	Token     uint64
+	Action    SettleAction
+	// HasDelay and DelayMicros are the delay of a NAK, from 0 up to
+	// MaxNakDelayMicros. A NAK with no delay waits for the backoff of the
+	// Consumer.
+	HasDelay    bool
+	DelayMicros int64
+	// HasReason and Reason are the reason of a NAK or a TERM, which the DLQ
+	// keeps as the last error.
+	HasReason bool
+	Reason    string
+}
+
+// MaxNakDelayMicros is the longest delay of a NAK.
+const MaxNakDelayMicros = 24 * 60 * 60 * 1_000_000
+
+// ConsumerExpire runs the changes over time of the Consumer Consumer of the
+// Stream Stream on the shard: the deliveries whose ack_wait passed wait for
+// a redelivery or move to the DLQ, and the events of the DLQ that are older
+// than its dead_letter_max_age leave it. One entry changes at most
+// MaxExpiredEvents events, and the answer has More when more are due. A
+// request of ConsumerExpire has no other operation, and makes no entry when
+// nothing is due.
+type ConsumerExpire struct {
+	Stream   logentry.StreamID
+	Consumer uint64
+}
+
+// ConsumerBackfill gives the Consumer Consumer of the Stream Stream the
+// events of the shard that were visible before the Consumer was on the
+// shard and that it takes: the events from its start_at of a 'LIMITS'
+// Stream, and the events of a 'WORKQUEUE' Stream that no Consumer took. One
+// entry gives at most MaxBackfilledEvents events, and the answer has More
+// until the Consumer took every such event. A request of ConsumerBackfill
+// has no other operation, and makes no entry when it changes nothing.
+type ConsumerBackfill struct {
+	Stream   logentry.StreamID
+	Consumer uint64
+}
+
+// MaxBackfilledEvents is the most events that one ConsumerBackfill gives.
+const MaxBackfilledEvents = 1000
+
 func (StreamEmit) isStreamOp()        {}
 func (StreamTruncate) isStreamOp()    {}
 func (StreamPurgeTenant) isStreamOp() {}
 func (StreamExpire) isStreamOp()      {}
 func (StreamPromote) isStreamOp()     {}
 func (StreamCancel) isStreamOp()      {}
+func (StreamExtend) isStreamOp()      {}
+func (ConsumerDeliver) isStreamOp()   {}
+func (ConsumerSettle) isStreamOp()    {}
+func (ConsumerExpire) isStreamOp()    {}
+func (ConsumerBackfill) isStreamOp()  {}
+
+// Delivery is one delivery of an event to a Consumer, which a
+// ConsumerDeliver made.
+type Delivery struct {
+	Stream logentry.StreamID
+	// Pos is the position of the event in the Stream layer, which holds its
+	// bytes.
+	Pos       uint64
+	EventID   [16]byte
+	HasTenant bool
+	Tenant    string
+	Seq       uint64
+	// EmittedAt is the commit time of the event, in microseconds since the
+	// Unix epoch.
+	EmittedAt      int64
+	Type           string
+	HasOrderingKey bool
+	OrderingKey    string
+	// DeliverCount counts this delivery, and RedriveCount the times that
+	// the event came back from the DLQ.
+	DeliverCount uint64
+	RedriveCount uint64
+	// AckWaitMicros is the ack_wait of the delivery.
+	AckWaitMicros int64
+	Receipt       string
+}
 
 // Finalized is what Finalize gets: the commit time of the entry, and what
 // the Adjudicator gave each StreamEmit of the request, in the order of the
@@ -467,4 +608,11 @@ type Answer struct {
 	// Emits is, for Committed, what the Adjudicator gave the event of each
 	// StreamEmit of the request, in the order of the StreamOps.
 	Emits []AssignedEmit
+	// Deliveries are, for Committed, the deliveries of the ConsumerDeliver
+	// of the request, in the order in which it made them.
+	Deliveries []Delivery
+	// More is, for Committed, true when the ConsumerDeliver,
+	// ConsumerExpire, or ConsumerBackfill of the request left work that a
+	// next request of the same operation does now.
+	More bool
 }

@@ -1,0 +1,858 @@
+package conformance
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+// The tests in this file attach workers to Consumers with Consume, and
+// settle the deliveries with Settle. Consume is a gRPC stream, so these tests
+// run on the gRPC entry point. The deliveries come when the server sends
+// them, so a reader holds each stream, and a test waits for the deliveries
+// on real time.
+
+// consumePatience is how long a test waits for a delivery, and consumeQuiet
+// how long it waits to see that no delivery comes.
+const (
+	consumePatience = 20 * time.Second
+	consumeQuiet    = 300 * time.Millisecond
+)
+
+// consumeStream is a stream of Consume and what its reader received.
+type consumeStream struct {
+	stream osmiav1connect.DatabaseServiceConsumeClientStream
+	mu     sync.Mutex
+	got    []*osmiav1.DeliveredMessage
+	err    error
+	ended  bool
+	// done is closed when the reader returned.
+	done chan struct{}
+}
+
+// close ends the stream from the client, and waits for its reader.
+func (s *consumeStream) close(t *testing.T) {
+	t.Helper()
+	if err := s.stream.Close(); err != nil {
+		t.Errorf("close the stream of Consume: %v", err)
+	}
+	<-s.done
+}
+
+// consume opens a stream of Consume through c, and subscribes it to the
+// Consumer name. The stream closes at the end of the test.
+func (c *client) consume(t *testing.T, name string) *consumeStream {
+	t.Helper()
+	s := c.openConsume(t)
+	s.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: name}}})
+	return s
+}
+
+// openConsume opens a stream of Consume through c with nothing sent, and
+// starts its reader.
+func (c *client) openConsume(t *testing.T) *consumeStream {
+	t.Helper()
+	stream, err := c.db.Consume(t.Context())
+	if err != nil {
+		t.Fatalf("open a stream of Consume: %v", err)
+	}
+	done := make(chan struct{})
+	s := &consumeStream{stream: stream, done: done}
+	//testcheck:allow the server sends the deliveries outside the test, so a reader holds the stream
+	go func() {
+		defer close(done)
+		for {
+			res, err := stream.Receive()
+			s.mu.Lock()
+			if err != nil {
+				s.err, s.ended = err, true
+				s.mu.Unlock()
+				return
+			}
+			s.got = append(s.got, res.GetMessage())
+			s.mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		if err := stream.Close(); err != nil {
+			t.Errorf("close the stream of Consume: %v", err)
+		}
+		<-done
+	})
+	return s
+}
+
+func (s *consumeStream) send(t *testing.T, msg *osmiav1.ConsumeRequest) {
+	t.Helper()
+	if err := s.stream.Send(msg); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("send %v on the stream of Consume: %v", msg, err)
+	}
+}
+
+// credit adds n credits to the stream.
+func (s *consumeStream) credit(t *testing.T, n uint32) {
+	t.Helper()
+	s.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: n}}})
+}
+
+// next waits for the next delivery of the stream, and returns it.
+func (s *consumeStream) next(t *testing.T) *osmiav1.DeliveredMessage {
+	t.Helper()
+	return s.take(t, 1)[0]
+}
+
+// take waits for the next n deliveries of the stream, and returns them.
+func (s *consumeStream) take(t *testing.T, n int) []*osmiav1.DeliveredMessage {
+	t.Helper()
+	deadline := osClock.Now().Add(consumePatience)
+	for {
+		s.mu.Lock()
+		if len(s.got) >= n {
+			out := slices.Clone(s.got[:n])
+			s.got = s.got[n:]
+			s.mu.Unlock()
+			return out
+		}
+		got, err, ended := len(s.got), s.err, s.ended
+		s.mu.Unlock()
+		if ended {
+			t.Fatalf("the stream of Consume ended with %v after %d of %d deliveries", err, got, n)
+		}
+		if osClock.Now().After(deadline) {
+			t.Fatalf("the stream of Consume got %d of %d deliveries in %s", got, n, consumePatience)
+		}
+		pause(t, 5*time.Millisecond)
+	}
+}
+
+// quiet checks that the stream gets no delivery for consumeQuiet.
+func (s *consumeStream) quiet(t *testing.T) {
+	t.Helper()
+	pause(t, consumeQuiet)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.got) > 0 {
+		t.Fatalf("the stream of Consume got %d deliveries, want none: %v", len(s.got), s.got)
+	}
+}
+
+// end waits for the end of the stream, and returns the error that ended it.
+func (s *consumeStream) end(t *testing.T) error {
+	t.Helper()
+	deadline := osClock.Now().Add(consumePatience)
+	for {
+		s.mu.Lock()
+		err, ended := s.err, s.ended
+		s.mu.Unlock()
+		if ended {
+			return err
+		}
+		if osClock.Now().After(deadline) {
+			t.Fatalf("the stream of Consume did not end in %s", consumePatience)
+		}
+		pause(t, 5*time.Millisecond)
+	}
+}
+
+// settleAction returns an action of Settle on the receipt.
+func ackAction(receipt string) *osmiav1.SettleAction {
+	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Ack{Ack: &osmiav1.Ack{}}}
+}
+
+func nakAction(receipt string, delay *durationpb.Duration, reason string) *osmiav1.SettleAction {
+	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Nak{Nak: &osmiav1.Nak{Delay: delay, Reason: reason}}}
+}
+
+func termAction(receipt, reason string) *osmiav1.SettleAction {
+	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Term{Term: &osmiav1.Term{Reason: reason}}}
+}
+
+func extendAction(receipt string) *osmiav1.SettleAction {
+	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Extend{Extend: &osmiav1.Extend{}}}
+}
+
+func cancelAction(receipt string) *osmiav1.SettleAction {
+	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Cancel{Cancel: &osmiav1.Cancel{}}}
+}
+
+// settleReasons calls Settle with the actions, and returns the error_reason
+// of each result. It fails the test when the RPC fails.
+func (c *client) settleReasons(t *testing.T, actions ...*osmiav1.SettleAction) []string {
+	t.Helper()
+	res, err := c.db.Settle(t.Context(), &osmiav1.SettleRequest{Actions: actions})
+	if err != nil {
+		t.Fatalf("Settle of %d actions: %v", len(actions), err)
+	}
+	if len(res.GetResults()) != len(actions) {
+		t.Fatalf("Settle of %d actions returned %d results", len(actions), len(res.GetResults()))
+	}
+	out := make([]string, len(actions))
+	for i, r := range res.GetResults() {
+		if r.GetReceipt() != actions[i].GetReceipt() {
+			t.Errorf("the result %d of Settle has the receipt %q, want %q", i, r.GetReceipt(), actions[i].GetReceipt())
+		}
+		out[i] = r.GetErrorReason()
+	}
+	return out
+}
+
+// settleOK calls Settle with the actions, and fails the test unless each
+// takes effect.
+func (c *client) settleOK(t *testing.T, actions ...*osmiav1.SettleAction) {
+	t.Helper()
+	for i, r := range c.settleReasons(t, actions...) {
+		if r != "" {
+			t.Fatalf("the action %d of Settle failed with %s, want success", i, r)
+		}
+	}
+}
+
+// consumeScenario is the scenario of a test of Consume: the gRPC entry point,
+// and the configurations cfs.
+func consumeScenario(cfs []configuration, reason string, run func(t *testing.T, cl *client)) scenario {
+	return scenario{
+		entryPoints:         []entryPoint{entryGRPC},
+		configurations:      cfs,
+		configurationReason: reason,
+		sends:               batchOnly("the tests of Consume send their transactions as batches; the send mode does not change a delivery"),
+		run: func(t *testing.T, c combination) {
+			run(t, newClient(t, startIn(t, c.configuration), c.entryPoint))
+		},
+	}
+}
+
+// bothStores are the configurations of the tests that do not move the clock.
+var bothStores = []configuration{configInMemory, configSingleNode}
+
+// virtualClock is the configuration of the tests that move the clock, and
+// the reason why they run in it alone.
+var virtualClock = []configuration{configInMemory}
+
+const virtualClockReason = "the test moves the clock with AdvanceClock, which only a server with --in-memory has"
+
+// A worker that subscribes and sends credits receives the events of its
+// Consumer that become visible after the Consumer was created, with their
+// parts and a receipt. An ACK completes an event, so it does not come again.
+func TestConsumeDeliversTheEventsAndAckCompletesThem(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"))
+		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'before' PAYLOAD X'00'"))
+		cl.execDDL(t, sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds')"))
+		cl.batch(t,
+			sqlStep("EMIT INTO jobs TYPE 'a.b' ORDERING KEY 'k' HEADERS ('h' = 'v') PAYLOAD X'01'"),
+			sqlStep("EMIT INTO jobs TYPE 'c' PAYLOAD X'02'"),
+		)
+		cs := cl.consume(t, "w")
+		cs.credit(t, 2)
+		got := cs.take(t, 2)
+		first, second := got[0], got[1]
+		if first.GetType() != "a.b" || string(first.GetPayload()) != "\x01" || first.GetHeaders()["h"] != "v" || first.GetOrderingKey() != "k" {
+			t.Errorf("the first delivery = %v, want the event of the TYPE a.b", first)
+		}
+		if second.GetType() != "c" || second.GetOrderingKey() != "" {
+			t.Errorf("the second delivery = %v, want the event of the TYPE c", second)
+		}
+		for _, m := range got {
+			if m.GetDeliverCount() != 1 || m.GetReceipt() == "" || m.GetAckWait().AsDuration() != 10*time.Second || m.GetTenant() != "" || m.GetEventId() == "" {
+				t.Errorf("a delivery = %v, want the first delivery with a receipt and the ack_wait of 10 seconds", m)
+			}
+		}
+		if first.GetSeq() >= second.GetSeq() {
+			t.Errorf("the deliveries have the seq %d and %d, want them in the order of the events", first.GetSeq(), second.GetSeq())
+		}
+		cl.settleOK(t, ackAction(first.GetReceipt()), ackAction(second.GetReceipt()))
+		if got := cl.settleReasons(t, ackAction(first.GetReceipt())); got[0] != "RECEIPT_INVALID" {
+			t.Errorf("a second ACK of a receipt = %s, want RECEIPT_INVALID", got[0])
+		}
+		cs.credit(t, 1)
+		cs.quiet(t)
+	}))
+}
+
+// emitN emits n events of the TYPE typ, with the tenant ID tenant or no
+// tenant for "", to the Stream stream, in one transaction.
+func (c *client) emitN(t *testing.T, tenant, stream, typ string, n int) {
+	t.Helper()
+	steps := make([]*osmiav1.SqlStep, n)
+	for i := range steps {
+		steps[i] = sqlStep(fmt.Sprintf("EMIT INTO %s TYPE '%s' PAYLOAD X'%02x'", stream, typ, i%256))
+	}
+	c.batchIn(t, tenant, steps...)
+}
+
+// eventTypes returns the TYPE of each delivery.
+func eventTypes(ms []*osmiav1.DeliveredMessage) []string {
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		out[i] = m.GetType()
+	}
+	return out
+}
+
+// failsWith checks that err is the error of the gRPC code code and the
+// reason reason.
+func failsWith(t *testing.T, what string, err error, code connect.Code, reason string) {
+	t.Helper()
+	if err == nil {
+		t.Errorf("%s ended with no error, want %s with %s", what, code, reason)
+		return
+	}
+	got := outcomeOf(t, what, nil, err)
+	if got.code != code || got.reason != reason {
+		t.Errorf("%s = %+v, want %s with %s", what, got, code, reason)
+	}
+}
+
+// A stream of Consume begins with SubscribeInit, which names a Consumer that
+// exists. A first message of another kind, a second SubscribeInit, and a
+// message with no action end the stream with INVALID_REQUEST. A Consumer
+// that does not exist ends it with OBJECT_NOT_FOUND.
+func TestConsumeRefusesAStreamThatBreaksItsForm(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		credit := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}
+		first := cl.openConsume(t)
+		first.send(t, credit)
+		failsWith(t, "a stream that begins with PullCredit", first.end(t), connect.CodeInvalidArgument, "INVALID_REQUEST")
+
+		second := cl.consume(t, "w")
+		second.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "w"}}})
+		failsWith(t, "a stream with two SubscribeInit", second.end(t), connect.CodeInvalidArgument, "INVALID_REQUEST")
+
+		empty := cl.consume(t, "w")
+		empty.send(t, &osmiav1.ConsumeRequest{})
+		failsWith(t, "a stream with a message with no action", empty.end(t), connect.CodeInvalidArgument, "INVALID_REQUEST")
+
+		missing := cl.consume(t, "nope")
+		err := missing.end(t)
+		if err == nil {
+			t.Fatal("a stream of a Consumer that does not exist ended with no error")
+		}
+		if got := outcomeOf(t, "Consume", nil, err); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" || got.metadata["objectType"] != "consumer" || got.metadata["objectName"] != "public.nope" {
+			t.Errorf("a stream of a Consumer that does not exist = %+v, want OBJECT_NOT_FOUND of the consumer public.nope", got)
+		}
+	}))
+}
+
+// A Consumer with start_at 'LATEST' takes the events that become visible
+// after it is created, one with 'EARLIEST' every event that the Stream keeps,
+// and one with a time the events whose visible_at is at that time or after
+// it. A Consumer takes the events whose TYPE its filter matches.
+func TestAConsumerTakesTheEventsFromItsStartAndItsFilter(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(virtualClock, virtualClockReason, func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+		cl.batch(t, sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X'00'"))
+		mid := advance(t, cl, time.Hour)
+		cl.batch(t, sqlStep("EMIT INTO ev TYPE 'mid' PAYLOAD X'00'"))
+		cl.execDDL(t,
+			sqlStep("CREATE CONSUMER latest ON ev"),
+			sqlStep("CREATE CONSUMER earliest ON ev (start_at = 'EARLIEST')"),
+			sqlStep("CREATE CONSUMER since ON ev (start_at = '"+mid.UTC().Truncate(time.Second).Format(time.RFC3339)+"')"),
+			sqlStep("CREATE CONSUMER emails ON ev (start_at = 'EARLIEST', filter = 'email.*')"),
+			sqlStep("CREATE CONSUMER anything ON ev (start_at = 'EARLIEST', filter = 'email.#')"),
+		)
+		cl.batch(t,
+			sqlStep("EMIT INTO ev TYPE 'new' PAYLOAD X'00'"),
+			sqlStep("EMIT INTO ev TYPE 'email' PAYLOAD X'00'"),
+			sqlStep("EMIT INTO ev TYPE 'email.send' PAYLOAD X'00'"),
+			sqlStep("EMIT INTO ev TYPE 'email.send.welcome' PAYLOAD X'00'"),
+		)
+		for _, c := range []struct {
+			name string
+			want []string
+		}{
+			{"latest", []string{"new", "email", "email.send", "email.send.welcome"}},
+			{"earliest", []string{"old", "mid", "new", "email", "email.send", "email.send.welcome"}},
+			{"since", []string{"mid", "new", "email", "email.send", "email.send.welcome"}},
+			{"emails", []string{"email.send"}},
+			{"anything", []string{"email", "email.send", "email.send.welcome"}},
+		} {
+			cs := cl.consume(t, c.name)
+			cs.credit(t, uint32(len(c.want)+1))
+			if got := eventTypes(cs.take(t, len(c.want))); !slices.Equal(got, c.want) {
+				t.Errorf("the Consumer %s got the events %q, want %q", c.name, got, c.want)
+			}
+			cs.quiet(t)
+		}
+	}))
+}
+
+// On a 'WORKQUEUE' Stream, an event that no Consumer takes stays in the
+// Stream, and a Consumer created later takes it. An ACK and a TERM take the
+// event out of the Stream. When a Consumer is dropped, the events that it
+// did not finish stay, and a Consumer created again takes them.
+func TestAWorkQueueConsumerTakesTheEventsThatNoConsumerTook(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM q (retention = 'WORKQUEUE')"))
+		cl.batch(t,
+			sqlStep("EMIT INTO q TYPE 'a.one' PAYLOAD X'01'"),
+			sqlStep("EMIT INTO q TYPE 'b.one' PAYLOAD X'02'"),
+			sqlStep("EMIT INTO q TYPE 'a.two' PAYLOAD X'03'"),
+		)
+		cl.execDDL(t, sqlStep("CREATE CONSUMER a ON q (filter = 'a.*')"))
+		cs := cl.consume(t, "a")
+		cs.credit(t, 3)
+		got := cs.take(t, 2)
+		if !slices.Equal(eventTypes(got), []string{"a.one", "a.two"}) {
+			t.Fatalf("the late Consumer got %q, want the events of a.* from before it", eventTypes(got))
+		}
+		cs.quiet(t)
+		cl.settleOK(t, ackAction(got[0].GetReceipt()), termAction(got[1].GetReceipt(), "bad"))
+		cl.checkTx(t, "", "SELECT type FROM q ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, typeRows("b.one"), true)
+
+		cl.batch(t, sqlStep("EMIT INTO q TYPE 'a.three' PAYLOAD X'04'"), sqlStep("EMIT INTO q TYPE 'a.four' PAYLOAD X'05'"))
+		three := cs.next(t)
+		if three.GetType() != "a.three" {
+			t.Fatalf("the Consumer got %q, want a.three", three.GetType())
+		}
+		cl.execDDL(t, sqlStep("DROP CONSUMER a"))
+		if got := cl.settleReasons(t, ackAction(three.GetReceipt())); got[0] != "RECEIPT_INVALID" {
+			t.Errorf("an ACK after the drop of the Consumer = %s, want RECEIPT_INVALID", got[0])
+		}
+		cl.execDDL(t, sqlStep("CREATE CONSUMER again ON q (filter = 'a.#')"))
+		again := cl.consume(t, "again")
+		again.credit(t, 3)
+		if got := eventTypes(again.take(t, 2)); !slices.Equal(got, []string{"a.three", "a.four"}) {
+			t.Errorf("the Consumer created again got %q, want the events that the dropped Consumer left", got)
+		}
+		again.quiet(t)
+		cl.checkTx(t, "", "SELECT type FROM q ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, typeRows("b.one", "a.three", "a.four"), true)
+	}))
+}
+
+// The workers of one Consumer share its events by their credits: each gets
+// as many events as it gave credits. A credit of one gets an event from any
+// shard that has one.
+func TestTheWorkersOfAConsumerShareItsEventsByTheirCredits(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		tenants := conformanceDistinctTenants(t, 3)
+		cl.emitN(t, "", "jobs", "none", 2)
+		for _, tn := range tenants {
+			cl.emitN(t, tn, "jobs", "of."+tn, 2)
+		}
+		one, two := cl.consume(t, "w"), cl.consume(t, "w")
+		one.credit(t, 3)
+		two.credit(t, 5)
+		got := append(one.take(t, 3), two.take(t, 5)...)
+		one.quiet(t)
+		two.quiet(t)
+		count := map[string]int{}
+		for _, m := range got {
+			count[m.GetType()]++
+		}
+		if count["none"] != 2 || len(count) != 4 {
+			t.Errorf("the workers got the events %v, want the 8 events of the shards", count)
+		}
+		for i := range 2 {
+			if m := cl.consume(t, "w"); true {
+				m.credit(t, 1)
+				m.quiet(t)
+				_ = i
+			}
+		}
+	}))
+}
+
+// The tenants of one Data Shard get their events in turn: while two tenants
+// have events to deliver, the numbers of their deliveries differ by one at
+// most. Within a tenant, the events come in the order in which they became
+// visible.
+func TestTheTenantsOfAShardGetTheirEventsInTurn(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 100)"))
+		ts := sameShardTenants(t, 3)
+		cl.emitN(t, ts[0], "jobs", ts[0], 12)
+		cl.emitN(t, ts[1], "jobs", ts[1], 6)
+		cl.emitN(t, ts[2], "jobs", ts[2], 3)
+		cs := cl.consume(t, "w")
+		count := map[string]int{}
+		last := map[string]uint64{}
+		for range 21 {
+			cs.credit(t, 1)
+			m := cs.next(t)
+			count[m.GetTenant()]++
+			if m.GetSeq() <= last[m.GetTenant()] {
+				t.Errorf("the tenant %s got seq %d after %d", m.GetTenant(), m.GetSeq(), last[m.GetTenant()])
+			}
+			last[m.GetTenant()] = m.GetSeq()
+			var open []int
+			for i, tn := range ts {
+				if count[tn] < []int{12, 6, 3}[i] {
+					open = append(open, count[tn])
+				}
+			}
+			if len(open) > 1 && slices.Max(open)-slices.Min(open) > 1 {
+				t.Fatalf("the tenants with events to deliver have %v deliveries, want a difference of 1 at most", open)
+			}
+		}
+		if count[ts[0]] != 12 || count[ts[1]] != 6 || count[ts[2]] != 3 {
+			t.Errorf("the tenants got %v deliveries, want all their events", count)
+		}
+	}))
+}
+
+// max_inflight_per_tenant bounds the events of a tenant in delivery or
+// waiting for a redelivery: a further event waits until one settles. It does
+// not bound the events with no tenant.
+func TestMaxInflightPerTenantBoundsTheEventsOfATenantInProcess(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 2)"))
+		tn := conformanceDistinctTenants(t, 1)[0]
+		cl.emitN(t, tn, "jobs", "t", 3)
+		cl.emitN(t, "", "jobs", "none", 4)
+		cs := cl.consume(t, "w")
+		cs.credit(t, 10)
+		got := cs.take(t, 6)
+		cs.quiet(t)
+		var tenant []*osmiav1.DeliveredMessage
+		for _, m := range got {
+			if m.GetTenant() == tn {
+				tenant = append(tenant, m)
+			}
+		}
+		if len(tenant) != 2 {
+			t.Fatalf("the tenant got %d events in process, want 2", len(tenant))
+		}
+		cl.settleOK(t, nakAction(tenant[0].GetReceipt(), durationpb.New(time.Hour), ""))
+		cs.quiet(t)
+		cl.settleOK(t, ackAction(tenant[1].GetReceipt()))
+		if m := cs.next(t); m.GetTenant() != tn || m.GetDeliverCount() != 1 {
+			t.Errorf("after an ACK, the stream got %v, want the third event of the tenant", m)
+		}
+	}))
+}
+
+// The events of one ordering key are in process one at a time, in the order
+// in which they became visible. A NAK holds the key, and a move to the DLQ
+// lets the next event of the key go. The events of other keys go on.
+func TestTheEventsOfAnOrderingKeyAreInProcessOneAtATime(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		cl.batch(t,
+			sqlStep("EMIT INTO jobs TYPE 'k1.a' ORDERING KEY 'k1' PAYLOAD X''"),
+			sqlStep("EMIT INTO jobs TYPE 'k1.b' ORDERING KEY 'k1' PAYLOAD X''"),
+			sqlStep("EMIT INTO jobs TYPE 'k2.a' ORDERING KEY 'k2' PAYLOAD X''"),
+			sqlStep("EMIT INTO jobs TYPE 'none' PAYLOAD X''"),
+		)
+		cs := cl.consume(t, "w")
+		cs.credit(t, 10)
+		got := cs.take(t, 3)
+		if !slices.Equal(eventTypes(got), []string{"k1.a", "k2.a", "none"}) {
+			t.Fatalf("the stream got %q, want the first event of each key and the event with no key", eventTypes(got))
+		}
+		cs.quiet(t)
+		cl.settleOK(t, nakAction(got[0].GetReceipt(), durationpb.New(0), "again"))
+		again := cs.next(t)
+		if again.GetType() != "k1.a" || again.GetDeliverCount() != 2 {
+			t.Fatalf("after a NAK, the stream got %v, want k1.a again", again)
+		}
+		cs.quiet(t)
+		cl.settleOK(t, termAction(again.GetReceipt(), "give up"))
+		if m := cs.next(t); m.GetType() != "k1.b" {
+			t.Errorf("after a TERM, the stream got %q, want k1.b", m.GetType())
+		}
+	}))
+}
+
+// A delivery whose ack_wait passes comes again at once, with a new receipt.
+// A settlement with the receipt of the delivery that expired fails with
+// RECEIPT_INVALID. A worker that ends its stream leaves its deliveries in
+// process until their ack_wait passes.
+func TestAnExpiredDeliveryComesAgainAndItsReceiptIsInvalid(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(virtualClock, virtualClockReason, func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds', max_deliver = 3)"))
+		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
+		gone := cl.consume(t, "w")
+		gone.credit(t, 1)
+		first := gone.next(t)
+		gone.close(t)
+		cs := cl.consume(t, "w")
+		cs.credit(t, 10)
+		cs.quiet(t)
+		advance(t, cl, 9*time.Second)
+		cs.quiet(t)
+		advance(t, cl, time.Second)
+		second := cs.next(t)
+		if second.GetDeliverCount() != 2 || second.GetReceipt() == first.GetReceipt() || second.GetEventId() != first.GetEventId() {
+			t.Fatalf("after ack_wait, the stream got %v, want the second delivery of %v", second, first)
+		}
+		if got := cl.settleReasons(t, ackAction(first.GetReceipt()), extendAction(first.GetReceipt())); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
+			t.Errorf("the settlements of an expired delivery = %q, want RECEIPT_INVALID", got)
+		}
+		advance(t, cl, 10*time.Second)
+		third := cs.next(t)
+		advance(t, cl, 10*time.Second)
+		cs.quiet(t)
+		if got := cl.settleReasons(t, ackAction(third.GetReceipt())); got[0] != "RECEIPT_INVALID" {
+			t.Errorf("an ACK after the last delivery expired = %s, want RECEIPT_INVALID", got[0])
+		}
+	}))
+}
+
+// A NAK with a delay makes the event come again after the delay. A NAK with
+// no delay waits from retry_delay_min, doubled with each delivery up to
+// retry_delay_max, with a jitter of a quarter of the wait around it.
+func TestANakDelaysTheRedelivery(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(virtualClock, virtualClockReason, func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (retry_delay_min = '4 seconds', retry_delay_max = '8 seconds', max_deliver = 10)"))
+		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
+		cs := cl.consume(t, "w")
+		cs.credit(t, 10)
+		m := cs.next(t)
+		cl.settleOK(t, nakAction(m.GetReceipt(), durationpb.New(20*time.Second), ""))
+		advance(t, cl, 19*time.Second)
+		cs.quiet(t)
+		advance(t, cl, time.Second)
+		m = cs.next(t)
+		for _, w := range []struct{ lo, hi time.Duration }{
+			{3 * time.Second, 5 * time.Second},
+			{6 * time.Second, 8 * time.Second},
+			{6 * time.Second, 8 * time.Second},
+		} {
+			cl.settleOK(t, nakAction(m.GetReceipt(), nil, ""))
+			advance(t, cl, w.lo-time.Millisecond)
+			cs.quiet(t)
+			advance(t, cl, w.hi-w.lo+time.Millisecond)
+			m = cs.next(t)
+		}
+	}))
+}
+
+// The ack_wait of a delivery is the one of the Consumer when it delivered
+// the event: ALTER CONSUMER changes the deliveries after it. EXTEND moves
+// the deadline by the ack_wait of the delivery from the time of the EXTEND,
+// as often as a worker asks.
+func TestTheAckWaitOfADeliveryIsTheOneOfItsDelivery(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(virtualClock, virtualClockReason, func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds')"))
+		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
+		cs := cl.consume(t, "w")
+		cs.credit(t, 10)
+		first := cs.next(t)
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (ack_wait = '1 minute')"))
+		advance(t, cl, 8*time.Second)
+		cl.settleOK(t, extendAction(first.GetReceipt()))
+		advance(t, cl, 8*time.Second)
+		cl.settleOK(t, extendAction(first.GetReceipt()))
+		advance(t, cl, 9*time.Second)
+		cs.quiet(t)
+		advance(t, cl, 2*time.Second)
+		second := cs.next(t)
+		if second.GetAckWait().AsDuration() != time.Minute || second.GetDeliverCount() != 2 {
+			t.Errorf("the delivery after the ALTER = %v, want the ack_wait of 1 minute", second)
+		}
+	}))
+}
+
+// A delivery that reaches max_deliver with a NAK or an expiry moves to the
+// DLQ, and comes no more.
+func TestADeliveryThatReachesMaxDeliverComesNoMore(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(virtualClock, virtualClockReason, func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds', max_deliver = 2)"))
+		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'nak' PAYLOAD X''"), sqlStep("EMIT INTO jobs TYPE 'expire' PAYLOAD X''"))
+		cs := cl.consume(t, "w")
+		cs.credit(t, 10)
+		for _, m := range cs.take(t, 2) {
+			if m.GetType() == "nak" {
+				cl.settleOK(t, nakAction(m.GetReceipt(), durationpb.New(0), ""))
+			}
+		}
+		again := cs.next(t)
+		cl.settleOK(t, nakAction(again.GetReceipt(), durationpb.New(0), ""))
+		advance(t, cl, 10*time.Second)
+		last := cs.next(t)
+		if last.GetType() != "expire" || last.GetDeliverCount() != 2 {
+			t.Fatalf("after ack_wait, the stream got %v, want the second delivery of expire", last)
+		}
+		advance(t, cl, 10*time.Second)
+		cs.quiet(t)
+	}))
+}
+
+// EXTEND of the receipt of a scheduled event of VISIBLE AFTER moves its
+// visible_at to the time of the EXTEND plus its period. An event of VISIBLE
+// AT has no period, so EXTEND of its receipt fails with RECEIPT_INVALID, and
+// an EXTEND whose visible_at would pass the last TIMESTAMP fails with
+// VALUE_OUT_OF_RANGE. CANCEL of the receipt deletes the event. A receipt of a
+// scheduled event does not settle, and a receipt of a delivery does not
+// cancel.
+func TestSettleExtendsAndCancelsScheduledEvents(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:         entryPoints,
+		configurations:      virtualClock,
+		configurationReason: virtualClockReason,
+		sends:               batchOnly("the test sends its transactions as batches"),
+		run: func(t *testing.T, c combination) {
+			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			res := cl.sendNotRecorded(t, inTenant("",
+				sqlStep("EMIT INTO ev TYPE 'after' PAYLOAD X'' VISIBLE AFTER INTERVAL '10 seconds' RETURNING receipt"),
+				sqlStep("EMIT INTO ev TYPE 'at' PAYLOAD X'' VISIBLE AT ? RETURNING receipt", timestampValue(osClock.Now().Add(time.Hour).Unix(), 0)),
+				sqlStep("EMIT INTO ev TYPE 'cancel' PAYLOAD X'' VISIBLE AFTER INTERVAL '10 seconds' RETURNING receipt"),
+				sqlStep("EMIT INTO ev TYPE 'far' PAYLOAD X'' VISIBLE AFTER ? RETURNING receipt", intervalValue(253402300799-osClock.Now().Unix()-2*24*3600, 0)),
+			)).GetResults()
+			after, at, cancel, far := receiptOf(t, res[0]).GetStringValue(), receiptOf(t, res[1]).GetStringValue(), receiptOf(t, res[2]).GetStringValue(), receiptOf(t, res[3]).GetStringValue()
+			advance(t, cl, 5*time.Second)
+			if got := cl.settleReasons(t, extendAction(after), extendAction(at), cancelAction(cancel), ackAction(after), nakAction(at, nil, "")); !slices.Equal(got, []string{"", "RECEIPT_INVALID", "", "RECEIPT_INVALID", "RECEIPT_INVALID"}) {
+				t.Errorf("the settlements of the scheduled events = %q", got)
+			}
+			advance(t, cl, 6*time.Second)
+			cl.checkTx(t, "", "SELECT type FROM ev ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, nil, true)
+			advance(t, cl, 5*time.Second)
+			cl.checkTx(t, "", "SELECT type FROM ev ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, typeRows("after"), true)
+			if got := cl.settleReasons(t, extendAction(after), cancelAction(cancel)); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
+				t.Errorf("EXTEND and CANCEL of an event that is visible or canceled = %q, want RECEIPT_INVALID", got)
+			}
+			advance(t, cl, 3*24*time.Hour)
+			if got := cl.settleReasons(t, extendAction(far)); got[0] != "VALUE_OUT_OF_RANGE" {
+				t.Errorf("an EXTEND past the last TIMESTAMP = %s, want VALUE_OUT_OF_RANGE", got[0])
+			}
+		},
+	})
+}
+
+// A request of Settle has at least one action, and each action sets one
+// action. A receipt that is not a receipt fails in its own result.
+func TestSettleRefusesARequestThatBreaksItsForm(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: bothStores,
+		run: func(t *testing.T, c combination) {
+			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
+			for _, req := range []*osmiav1.SettleRequest{
+				{},
+				{Actions: []*osmiav1.SettleAction{{Receipt: "x"}}},
+			} {
+				if got := cl.settle(t, req); got.code != connect.CodeInvalidArgument || got.reason != "INVALID_REQUEST" {
+					t.Errorf("Settle of %v = %+v, want INVALID_REQUEST", req, got)
+				}
+			}
+			if got := cl.settleReasons(t, ackAction("not a receipt"), cancelAction("")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
+				t.Errorf("Settle of strings that are no receipts = %q, want RECEIPT_INVALID", got)
+			}
+		},
+	})
+}
+
+// TRUNCATE STREAM, PURGE TENANT, and DROP CONSUMER end the deliveries of the
+// events that they delete: their receipts are no longer valid, and the
+// events come no more.
+func TestTheDeletionOfAnEventEndsItsDelivery(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		ts := conformanceDistinctTenants(t, 2)
+		cl.emitN(t, "", "jobs", "none", 2)
+		cl.emitN(t, ts[0], "jobs", "truncated", 2)
+		cl.emitN(t, ts[1], "jobs", "purged", 2)
+		cs := cl.consume(t, "w")
+		cs.credit(t, 3)
+		got := cs.take(t, 3)
+		byType := map[string]string{}
+		for _, m := range got {
+			byType[m.GetType()] = m.GetReceipt()
+		}
+		if len(byType) != 3 {
+			t.Fatalf("the stream got %q, want one event of each tenant", eventTypes(got))
+		}
+		cl.batchIn(t, ts[0], sqlStep("TRUNCATE STREAM jobs"))
+		cl.batchIn(t, ts[1], sqlStep("PURGE TENANT ?", stringValue(ts[1])))
+		if r := cl.settleReasons(t, ackAction(byType["truncated"]), ackAction(byType["purged"])); !slices.Equal(r, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
+			t.Errorf("ACK after TRUNCATE STREAM and PURGE TENANT = %q, want RECEIPT_INVALID", r)
+		}
+		cs.credit(t, 10)
+		if m := cs.next(t); m.GetType() != "none" {
+			t.Errorf("after the deletions, the stream got %q, want only the events with no tenant", m.GetType())
+		}
+		cs.quiet(t)
+		cl.execDDL(t, sqlStep("DROP CONSUMER w"))
+		if r := cl.settleReasons(t, ackAction(byType["none"])); r[0] != "RECEIPT_INVALID" {
+			t.Errorf("ACK after DROP CONSUMER = %s, want RECEIPT_INVALID", r[0])
+		}
+	}))
+}
+
+// SIGTERM ends the streams of Consume with LEADER_UNAVAILABLE after the other
+// requests in progress, and the server exits at once with the code 0.
+func TestSIGTERMEndsTheStreamsOfConsume(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	cl := newClient(t, s, entryGRPC)
+	cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+	cs := cl.consume(t, "w")
+	cs.credit(t, 1)
+	cs.quiet(t)
+	start := osClock.Now()
+	if err := s.p.proc.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM to osmia: %v", err)
+	}
+	failsWith(t, "the stream of Consume after SIGTERM", cs.end(t), connect.CodeUnavailable, "LEADER_UNAVAILABLE")
+	if code := s.p.wait(t); code != 0 {
+		t.Errorf("osmia exited with %d after SIGTERM, want 0", code)
+	}
+	if took := osClock.Now().Sub(start); took > 10*time.Second {
+		t.Errorf("osmia took %s to stop with a stream of Consume, want less than the wait for the requests in progress", took)
+	}
+}
+
+// A Consumer has at most 10,000 events of one shard in delivery or waiting
+// for a redelivery, also events with no tenant: a further event waits
+// without an error until one settles. A redelivery takes no new place, so a
+// NAK at the limit still comes again.
+func TestAConsumerHasAtMostTenThousandEventsInProcessOnAShard(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(bothStores, "", func(t *testing.T, cl *client) {
+		const limit = 10_000
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE TABLE ids (id INT64, PRIMARY KEY (id))"))
+		var sql strings.Builder
+		sql.WriteString("INSERT INTO ids (id) VALUES ")
+		for i := range limit + 1 {
+			if i > 0 {
+				sql.WriteString(", ")
+			}
+			fmt.Fprintf(&sql, "(%d)", i)
+		}
+		cl.batch(t, sqlStep(sql.String()))
+		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X'' FROM ids ORDER BY id"))
+		cs := cl.consume(t, "w")
+		cs.credit(t, limit+1)
+		got := cs.take(t, limit)
+		cs.quiet(t)
+		cl.settleOK(t, nakAction(got[0].GetReceipt(), durationpb.New(0), ""))
+		if m := cs.next(t); m.GetEventId() != got[0].GetEventId() || m.GetDeliverCount() != 2 {
+			t.Fatalf("after a NAK at the limit, the stream got %v, want the event of the NAK again", m)
+		}
+		cs.credit(t, 1)
+		cs.quiet(t)
+		cl.settleOK(t, ackAction(got[1].GetReceipt()))
+		if m := cs.next(t); m.GetDeliverCount() != 1 || m.GetSeq() <= got[limit-1].GetSeq() {
+			t.Errorf("after an ACK at the limit, the stream got %v, want the event after the limit", m)
+		}
+	}))
+}

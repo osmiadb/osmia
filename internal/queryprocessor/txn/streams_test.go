@@ -251,3 +251,38 @@ func TestOnlyAnEventThatCanStayScheduledHoldsItsName(t *testing.T) {
 		}
 	}
 }
+
+// eventSnapshot is a memSnapshot that holds events.
+type eventSnapshot struct {
+	*memSnapshot
+	events map[logentry.StreamID]map[uint64][]byte
+}
+
+func (s eventSnapshot) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
+	if e, ok := s.events[id][pos]; ok {
+		return e, nil
+	}
+	return nil, fmt.Errorf("no event at position %d of stream %d", pos, id)
+}
+
+// StreamEventAt reads the event of the Stream at the position on the
+// snapshot of the transaction, which reads one shard, and fails at once
+// after the transaction failed.
+func TestStreamEventAtReadsTheEventOfTheSnapshot(t *testing.T) {
+	snap := eventSnapshot{memSnapshot: newSnapshot(7), events: map[logentry.StreamID]map[uint64][]byte{3: {5: []byte("e")}}}
+	tx := New(snap, &counter{}, request(t))
+	key, err := keyspace.ConsumerDLQByIDKey(9, keyspace.ForTenant("a"), [16]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := tx.StreamEventAt(3, key, 5); err != nil || string(got) != "e" {
+		t.Fatalf("StreamEventAt = %q, %v, want the event", got, err)
+	}
+	if _, err := tx.StreamEventAt(3, key, 6); err == nil {
+		t.Fatal("StreamEventAt of a position with no event returned no error")
+	}
+	_, _ = tx.Emit(1, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, account.WritesMax+1)
+	if _, err := tx.StreamEventAt(3, key, 5); err == nil {
+		t.Fatal("StreamEventAt after the transaction failed returned no error")
+	}
+}

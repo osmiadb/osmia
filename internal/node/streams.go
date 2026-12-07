@@ -231,7 +231,7 @@ func (n *Node) startTransitions() {
 	go func() {
 		defer close(n.transitioned)
 		for {
-			t := clock.NewTimer(n.o.Clock, transitionInterval)
+			t := clock.NewTimer(n.o.Clock, n.transitionWait())
 			select {
 			case <-ctx.Done():
 				t.Stop()
@@ -248,6 +248,21 @@ func (n *Node) startTransitions() {
 			}
 		}
 	}()
+}
+
+// transitionWait returns the time until the next pass of the timer: the
+// time until the earliest next transition of the Data Shards, and at most
+// transitionInterval.
+func (n *Node) transitionWait() time.Duration {
+	now := n.o.Clock.Now().UnixMicro()
+	next := int64(noTransition)
+	for _, sh := range n.dataShards {
+		next = min(next, sh.nextTransition.Load())
+	}
+	if next >= now+transitionInterval.Microseconds() {
+		return transitionInterval
+	}
+	return max(time.Millisecond, time.Duration(next-now)*time.Microsecond)
 }
 
 // AdvanceTransitions runs the changes of the state over time at once, after
@@ -305,6 +320,10 @@ func (n *Node) shardTransitions(ctx context.Context, sh *shardUnit) error {
 	if err == nil {
 		err = n.runTransitions(ctx, sh, v, defs)
 	}
+	consumerNext := int64(noTransition)
+	if err == nil {
+		consumerNext, err = n.consumerTransitions(ctx, sh, v)
+	}
 	err = errors.Join(err, v.Close())
 	if err != nil {
 		return err
@@ -314,7 +333,7 @@ func (n *Node) shardTransitions(ctx context.Context, sh *shardUnit) error {
 	if err := waitShardApplied(ctx, sh); err != nil {
 		return err
 	}
-	return n.setNextTransition(sh, defs)
+	return n.setNextTransition(sh, defs, consumerNext)
 }
 
 // runTransitions makes the due scheduled events visible, deletes the
@@ -413,13 +432,14 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 
 // setNextTransition sets the time of the next transition of the streams of
 // defs on sh, from the state after the pass: the time at which the next
-// scheduled event becomes visible, or the next event expires.
-func (n *Node) setNextTransition(sh *shardUnit, defs []streamDef) error {
+// scheduled event becomes visible, or the next event expires, and the time
+// consumerNext of the next change of the Consumers.
+func (n *Node) setNextTransition(sh *shardUnit, defs []streamDef, consumerNext int64) error {
 	v, err := sh.machine.Views().View()
 	if err != nil {
 		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")
 	}
-	next := int64(noTransition)
+	next := consumerNext
 	for _, d := range defs {
 		st, err := readStreamTimes(v, uint64(d.def.ID))
 		if err != nil {

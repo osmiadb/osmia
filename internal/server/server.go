@@ -76,7 +76,7 @@ func Run(ctx context.Context, d Deps) error {
 	if err != nil {
 		return &StartupError{fmt.Errorf("listen on %s: %w", d.Config.Listen, err)}
 	}
-	db := newDatabaseService(d)
+	db := newDatabaseService(d, st.conns)
 	ts := newTestService(d)
 	hs := newHTTPServer(d, reg, st, db, ts)
 	served := make(chan error, 1)
@@ -96,6 +96,7 @@ func Run(ctx context.Context, d Deps) error {
 	if err == nil {
 		var t transitioner = n
 		ts.transitions.Store(&t)
+		db.node.Store(n)
 		db.leader.Store(lead)
 		err = serve(ctx, d, st, hs, ln, served, n.Failed(), lead.StopWaiting)
 	} else {
@@ -259,6 +260,9 @@ func serve(ctx context.Context, d Deps, st *state, hs *http.Server, ln net.Liste
 	case <-inProgress:
 	case <-waitCtx.Done():
 	}
+	// The streams of Consume end after the other requests, so that a worker
+	// settles what it processed, and then connects again.
+	st.conns.endConsumes()
 	err := hs.Shutdown(waitCtx)
 	if errors.Is(err, context.DeadlineExceeded) {
 		// After the limit, a commit that waits for the Journal gets

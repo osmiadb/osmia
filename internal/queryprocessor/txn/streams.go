@@ -300,6 +300,17 @@ func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	return t.snapshot.StreamEvent(logentry.StreamID(id), pos)
 }
 
+// StreamEventAt returns the bytes of the event at the position pos of the
+// Stream streamID at the snapshot of t. A transaction reads one shard, so
+// key, a key of the shard that names the tenant of the event, does not
+// choose the shard. It fails at once when t failed before.
+func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]byte, error) {
+	if err := t.Failed(); err != nil {
+		return nil, err
+	}
+	return t.snapshot.StreamEvent(streamID, pos)
+}
+
 // Finish makes fn run when the Adjudicator has decided that t commits, with
 // what it gave the events of t, when t emitted events. fn completes the
 // results of t with them. It runs while the Adjudicator decides no other

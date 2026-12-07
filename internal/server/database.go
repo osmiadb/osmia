@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -28,12 +29,18 @@ import (
 type databaseService struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
 	d Deps
-	// leader runs the transactions and the queries. It is nil until the
-	// storage is open.
+	// leader runs the transactions and the queries, and node the deliveries
+	// and the settlements of the Consumers. Each is nil until the storage is
+	// open.
 	leader atomic.Pointer[queryprocessor.Processor]
+	node   atomic.Pointer[node.Node]
+	// conns tells the streams of Consume when the server ends them.
+	conns *conns
 }
 
-func newDatabaseService(d Deps) *databaseService { return &databaseService{d: d} }
+func newDatabaseService(d Deps, cs *conns) *databaseService {
+	return &databaseService{d: d, conns: cs}
+}
 
 // GetServerInfo returns the version of this build and the level of the
 // finalized features.
@@ -289,6 +296,16 @@ func (s *databaseService) running() (*queryprocessor.Processor, error) {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
 	return l, nil
+}
+
+// consumers returns the node, which runs the Consumers. It fails with
+// LEADER_UNAVAILABLE before the storage is open.
+func (s *databaseService) consumers() (*node.Node, error) {
+	n := s.node.Load()
+	if n == nil {
+		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
+	}
+	return n, nil
 }
 
 // failed returns err, the failure of a transaction or a query. When err is

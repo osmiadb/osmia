@@ -384,6 +384,11 @@ type StreamReader interface {
 	// of the key holds the event. It reads the state that the transaction
 	// reads.
 	StreamEvent(key []byte, pos uint64) ([]byte, error)
+	// StreamEventAt returns the bytes of the event at the position pos of
+	// the Stream streamID in the Stream layer of the shard of key: a key of
+	// the state of a Consumer or of the events of a Stream, whose tenant
+	// names the shard. It reads the state that the transaction reads.
+	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
 }
 
 // StreamRange is what a scan of the events of a Stream reads. A read of

@@ -115,6 +115,80 @@
 // name that the decisions read. It reads what it does not hold before it
 // takes the token. When a decision needs more than it read, it lets go of
 // the token, reads more, and decides again.
+//
+// # Consumers
+//
+// The Adjudicator also decides every change of the state of the Consumers of
+// the shard, which the keys of the kind consumer_state hold, as package
+// keyspace describes them. Each change is decided while the Adjudicator holds
+// the token of serial, on the state after the last entry, and the entry
+// writes its result: the leader picks the events, the tokens of the
+// receipts, the deadlines, and the jitter of a NAK before it appends the
+// entry, and the State Machine applies only the puts and the deletions. So a
+// new leader takes over the receipts and the deadlines from the state.
+//
+// The Adjudicator knows no catalog. The node gives it a ConsumerSource,
+// which returns the ConsumerSet of a catalog version: the Consumers of each
+// Stream with their settings, and the match of their filters. A decision
+// takes the set of the catalog version of the last entry that changed the
+// catalog, and reads it again before the token when the catalog changed, so
+// that no EMIT, promotion, or settlement takes the Consumers of an older
+// catalog.
+//
+// An event that becomes visible, by an EMIT or by a promotion, waits for a
+// delivery by each Consumer whose filter matches its TYPE and that takes it
+// from its start_at. An event of a 'WORKQUEUE' Stream that no Consumer
+// matches is recorded among the events that no Consumer took. A
+// ConsumerBackfill gives a Consumer the events from before it was on the
+// shard, in entries of at most commitrequest.MaxBackfilledEvents events: on a
+// 'LIMITS' Stream the events of its start_at, and on a 'WORKQUEUE' Stream the
+// events that no Consumer took. A Consumer delivers nothing on a shard until
+// its backfill there ends, so on a 'LIMITS' Stream each event that it took
+// still waits for a delivery, and a backfill that a new leader runs again
+// from the start finds the events that it took and adds none twice.
+//
+// A ConsumerDeliver makes the deliveries of a Consumer. The scheduler of the
+// Consumer holds in memory the tenants that have events to deliver, in a
+// ring in the order in which they joined it, and the deadline of each event
+// in delivery or waiting for a redelivery. A decision takes one event of each
+// tenant in turn: the older, in the order of visible_at and seq, of its
+// oldest due redelivery and of its oldest event that waits and whose
+// ordering key no event in process holds. max_inflight_per_tenant and
+// MaxShardInflight hold back only a first delivery: a redelivery already
+// counts among the events in process, so the deliveries go on when every
+// place waits for a redelivery. A tenant with nothing to deliver now leaves
+// the ring until an entry changes its state. The members of the schedulers
+// of a shard are bounded by a budget (16 MiB, and 64 KiB with the small
+// thresholds of the test-only build); a Consumer whose members pass it
+// holds none, and walks its tenants in the order of their keys from a
+// cursor instead. The deadlines are bounded by MaxShardInflight. A new
+// leader loads the scheduler of a Consumer with a walk over its tenants, in
+// bounded steps, before its first delivery.
+//
+// A ConsumerSettle takes a delivery that is still in process at the leader
+// time of the entry: its receipt has the token and the seek epoch of the
+// record of the event, and its deadline has not passed. An ACK completes the
+// event, a NAK makes it wait for a redelivery, after its delay or after a
+// backoff that doubles from retry_delay_min up to retry_delay_max with a
+// jitter, a TERM, and a NAK or an expiry at max_deliver, move it to the DLQ,
+// and an EXTEND moves the deadline by the ack_wait of the delivery. A
+// 'WORKQUEUE' Stream deletes an event that is completed or in the DLQ. The
+// DLQ holds the position of each of its events, under the lowest positions
+// of the live events of the Stream, so the Stream layer deletes a position
+// only when neither the Stream nor a DLQ holds it. A ConsumerExpire ends the
+// deliveries whose deadlines passed and deletes the oldest events of the DLQ
+// past dead_letter_max_age or dead_letter_max_size, in bounded entries.
+//
+// The deletion of the oldest events by the limits of a Stream deletes the
+// state of each Consumer for the event that is not in its DLQ, which ends a
+// delivery and releases its ordering key. TRUNCATE STREAM and PURGE TENANT
+// delete the state of each Consumer for the tenant with one range, and the
+// keys under the keys of the shard and of the Stream that name the tenant,
+// which the counts of the tenant name. The drop of a Consumer deletes its
+// state on the shard in entries of their own before the entry of the drop,
+// one range for each tenant; on a 'WORKQUEUE' Stream it first gives the
+// events that the Consumer did not finish back to the events that no
+// Consumer took, so that a Consumer created again takes them.
 package adjudicator
 
 import (
@@ -192,6 +266,14 @@ type Config struct {
 	// does not hold. Required when commit requests carry StreamOps; may be
 	// nil otherwise.
 	ReadRange commitrequest.ReadRange
+	// Consumers gives the Consumers of the Streams of the shard at a catalog
+	// version. When it is nil, the Streams of the shard have no Consumers.
+	Consumers ConsumerSource
+	// ConsumersReady, when it is not nil, gets the IDs of the Consumers that
+	// can deliver more events after an entry: events wait for them, a
+	// redelivery became due, or a settlement made room. The Adjudicator calls
+	// it while it decides no other request, so it does not block.
+	ConsumersReady func(ids []uint64)
 }
 
 // Adjudicator decides the commit requests of one term. Its methods are safe
@@ -266,6 +348,7 @@ func Start(c Config) *Adjudicator {
 		readRange: c.ReadRange,
 		waits:     newWaits(),
 	}
+	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
 	if c.CatalogVersion > 0 {
 		a.catalogLSN.Store(uint64(c.Floor))
 	}
@@ -500,6 +583,9 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 // aborts reads again. A request with no write gets the check only.
 func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre *preloaded, checked bool) (ans commitrequest.Answer, retry bool, err error) {
 	now := a.clock.Now()
+	if pre.streams != nil {
+		pre.streams.catalog = a.catalog
+	}
 	var promoted logentry.LSN
 	defer func() {
 		if promoted != 0 && (ans.Kind != commitrequest.Committed || ans.LSN != promoted) {
@@ -520,6 +606,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
+	if retry, err := a.detachDropped(ctx, req, pre.streams, now); err != nil || retry {
+		return commitrequest.Answer{}, retry, err
+	}
 	updates, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
 	if err != nil || len(missing) > 0 {
 		return commitrequest.Answer{}, len(missing) > 0, err
@@ -535,7 +624,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	mutations, filled := a.fill(req.Mutations, req.Marks, now)
 	columnar, streams := columnarMutations(req, seqs), run.mutations()
 	if len(streams) == 0 && transitionOnly(req) {
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted}, false, nil
+		a.streams.applyConsumers(run)
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted, More: run.more}, false, nil
 	}
 	if len(updates) > 0 || len(columnar) > 0 || len(streams) > 0 {
 		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(columnar)+len(streams))
@@ -584,7 +674,51 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Emits: run.emits}, false, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Emits: run.emits, Deliveries: run.deliveries, More: run.more}, false, nil
+}
+
+// detachDropped takes each Consumer that the catalog change req drops off
+// the shard before the entry of req: in entries of their own, it gives the
+// events that the Consumer took on a 'WORKQUEUE' Stream back to the events
+// that no Consumer took, and deletes the state of its tenants and the keys
+// of the Stream that its DLQ holds. The entry of req then deletes what is
+// left of its state. Each entry changes at most maxConsumerChanges tenants
+// or events. A Consumer whose Stream req drops as well needs none of it.
+// retry is true when a step needs state that the cache does not hold.
+func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Request, loads *streamLoads, now time.Time) (retry bool, err error) {
+	if loads == nil || !req.ChangesCatalog {
+		return false, nil
+	}
+	ids, streams := droppedConsumers(req.Mutations)
+	defer func() {
+		for _, id := range ids {
+			if s, ok := a.streams.cons.scheds[id]; ok {
+				s.dropping = false
+			}
+		}
+	}()
+	for _, id := range ids {
+		for {
+			run, done, err := a.streams.prepareDetach(id, loads, now, streams)
+			if err != nil || run == nil {
+				return run == nil && err == nil, err
+			}
+			if mutations := run.mutations(); len(mutations) > 0 {
+				lsn, err := a.append(ctx, now, 0, mutations)
+				if err != nil {
+					return false, err
+				}
+				a.waits.done(lsn)
+				a.streams.commit(lsn, nil, run)
+				a.history.add(lsn, run.writes)
+				a.metrics.TxHistorySize(a.history.size)
+			}
+			if done {
+				break
+			}
+		}
+	}
+	return false, nil
 }
 
 // conflict returns the answer Aborted when the history cannot tell what an

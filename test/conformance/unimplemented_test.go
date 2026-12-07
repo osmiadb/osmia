@@ -18,7 +18,6 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 			s := startServer(t)
 			cl := newClient(t, s, c.entryPoint)
 			for _, got := range []outcome{
-				cl.settle(t, &osmiav1.SettleRequest{}),
 				cl.control(t, &osmiav1.ControlRequest{}),
 			} {
 				if got.code != connect.CodeUnimplemented || got.reason != "" || len(got.metadata) != 0 {

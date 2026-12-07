@@ -421,7 +421,42 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 	if inflight > MaxShardInflight {
 		t.Fatalf("consumer %d has %d events in process on the shard, more than %d", c.ID, inflight, MaxShardInflight)
 	}
+	checkSchedulerBudget(t, &e.a.streams.cons)
 	return st
+}
+
+// checkSchedulerBudget checks invariant (I3): consumers.bytes stays within
+// [0, consumers.maxBytes], matches the exact sum of every scheduler's
+// members, ring nodes, and cursors, and a walking scheduler holds no members.
+func checkSchedulerBudget(t *testing.T, cs *consumers) {
+	t.Helper()
+	if cs.bytes < 0 || cs.bytes > cs.maxBytes {
+		t.Fatalf("scheduler bytes = %d, want 0..%d", cs.bytes, cs.maxBytes)
+	}
+	var total int64
+	for id, s := range cs.scheds {
+		want := int64(len(s.walk)+len(s.cursor)+len(s.idle)+len(s.backfill)) + int64(s.ring.nodes)*sizeOfRingNode
+		if s.overflow && (len(s.members) != 0 || s.ring.count != 0 || s.ring.nodes != 0) {
+			t.Fatalf("consumer %d: walking scheduler still holds %d members and %d/%d ring entries/nodes", id, len(s.members), s.ring.count, s.ring.nodes)
+		}
+		inRing := 0
+		for part, st := range s.members {
+			want += sizeOfSchedTenant + int64(len(part)+len(st.skip))
+			if st.inRing {
+				inRing++
+			}
+		}
+		if inRing != s.ring.count {
+			t.Fatalf("consumer %d: %d members marked inRing, ring count = %d", id, inRing, s.ring.count)
+		}
+		if s.bytes != want {
+			t.Fatalf("consumer %d: scheduler bytes = %d, want exact %d", id, s.bytes, want)
+		}
+		total += want
+	}
+	if cs.bytes != total {
+		t.Fatalf("total scheduler bytes = %d, want exact %d", cs.bytes, total)
+	}
 }
 
 // A model of the events of a Consumer: what each event is, and the
@@ -1121,4 +1156,606 @@ func TestAConsumerDeliversTenThousandEventsOfAShardAtMost(t *testing.T) {
 		t.Fatalf("after an ACK at the limit the deliveries are %+v, want one new event", next)
 	}
 	e.checkConsumer(t, c)
+}
+
+// ringTree keeps its members in increasing order of their tenant parts and
+// collects them in cyclic order from any turn position across splits,
+// borrows, and merges.
+func TestTheRingTreeOrdersAndWrapsTheTenants(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(11, 29))
+	var tree ringTree
+	held := map[string]*schedTenant{}
+	all := make([]string, 300)
+	for i := range all {
+		all[i] = fmt.Sprintf("part-%03d", i)
+	}
+	check := func(turn string, limit int) {
+		t.Helper()
+		keys := slices.Sorted(maps.Keys(held))
+		if tree.count != len(keys) {
+			t.Fatalf("ring count = %d, want %d", tree.count, len(keys))
+		}
+		if (tree.count == 0) != (tree.nodes == 0) {
+			t.Fatalf("ring count = %d with %d nodes", tree.count, tree.nodes)
+		}
+		idx, _ := slices.BinarySearch(keys, turn)
+		var want []string
+		for j := idx; j < len(keys) && len(want) < limit; j++ {
+			want = append(want, keys[j])
+		}
+		for j := 0; j < idx && len(want) < limit; j++ {
+			want = append(want, keys[j])
+		}
+		got := tree.collectFrom(turn, limit)
+		gotParts := make([]string, len(got))
+		for i, st := range got {
+			gotParts[i] = st.part
+		}
+		if !slices.Equal(gotParts, want) {
+			t.Fatalf("collectFrom(%q, %d) = %v, want %v", turn, limit, gotParts, want)
+		}
+	}
+	for range 1500 {
+		part := all[rnd.IntN(len(all))]
+		if st, ok := held[part]; ok && rnd.IntN(2) == 0 {
+			tree.remove(st)
+			delete(held, part)
+		} else if !ok {
+			st := &schedTenant{part: part}
+			tree.insert(st)
+			held[part] = st
+		}
+		check(all[rnd.IntN(len(all))], 1+rnd.IntN(40))
+		check("", len(held)+5)
+	}
+	for _, part := range slices.Sorted(maps.Keys(held)) {
+		tree.remove(held[part])
+		delete(held, part)
+		check("", 10)
+	}
+}
+
+type refEventStatus uint8
+
+const (
+	refPending refEventStatus = iota + 1
+	refDelivering
+	refRetry
+	refDone
+	refDLQ
+)
+
+type refEvent struct {
+	id          [16]byte
+	tenant      string
+	hasTenant   bool
+	orderingKey string
+	hasKey      bool
+	visibleAt   int64
+	seq         uint64
+	status      refEventStatus
+	deliveries  uint64
+	dueAt       int64
+	pendingKey  []byte
+	receipt     commitrequest.Delivery
+}
+
+// schedRefModel is a reference model of the delivery scheduler of one
+// Consumer on one shard.
+type schedRefModel struct {
+	events           []*refEvent
+	byID             map[[16]byte]*refEvent
+	waitingSinceLast map[string]map[string]bool
+}
+
+func newSchedRefModel() *schedRefModel {
+	return &schedRefModel{
+		byID:             map[[16]byte]*refEvent{},
+		waitingSinceLast: map[string]map[string]bool{},
+	}
+}
+
+func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, op commitrequest.StreamEmit, em commitrequest.AssignedEmit) {
+	t.Helper()
+	tn := keyspace.NoTenant()
+	if op.Event.HasTenant {
+		tn = keyspace.ForTenant(op.Event.Tenant)
+	}
+	pkey, err := keyspace.ConsumerPendingKey(consumerID, tn, em.EmittedAt.UnixMicro(), em.Seq, op.Event.EventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := &refEvent{
+		id:          op.Event.EventID,
+		tenant:      op.Event.Tenant,
+		hasTenant:   op.Event.HasTenant,
+		orderingKey: op.Event.OrderingKey,
+		hasKey:      op.Event.HasOrderingKey,
+		visibleAt:   em.EmittedAt.UnixMicro(),
+		seq:         em.Seq,
+		status:      refPending,
+		pendingKey:  pkey,
+	}
+	m.events = append(m.events, ev)
+	m.byID[ev.id] = ev
+}
+
+func (m *schedRefModel) hasExpiredDelivering(now int64) bool {
+	for _, ev := range m.events {
+		if ev.status == refDelivering && ev.dueAt <= now {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *schedRefModel) expireAt(now int64, maxDeliver uint64, stillExpired []*timer) {
+	rem := map[[16]byte]bool{}
+	for _, x := range stillExpired {
+		rem[x.id] = true
+	}
+	for _, ev := range m.events {
+		if ev.status != refDelivering || ev.dueAt > now || rem[ev.id] {
+			continue
+		}
+		if ev.deliveries >= maxDeliver {
+			ev.status = refDLQ
+		} else {
+			ev.status = refRetry
+		}
+	}
+}
+
+// snapshot computes the exact set of tenants that have an event they may
+// deliver at now, the expected next event for each such tenant, and the
+// locked ordering keys per tenant, checking both caps and lock uniqueness.
+func (m *schedRefModel) snapshot(t *testing.T, step int, c Consumer, now int64) (picks map[string]*refEvent, locks map[string]map[string]bool) {
+	t.Helper()
+	var shardInflight uint64
+	tenantInflight := map[string]uint64{}
+	locks = map[string]map[string]bool{}
+	dueRetry := map[string]*refEvent{}
+	for _, ev := range m.events {
+		if ev.status != refDelivering && ev.status != refRetry {
+			continue
+		}
+		shardInflight++
+		tenantInflight[ev.tenant]++
+		if ev.hasKey {
+			if locks[ev.tenant] == nil {
+				locks[ev.tenant] = map[string]bool{}
+			}
+			if locks[ev.tenant][ev.orderingKey] {
+				t.Fatalf("step %d: tenant %q has two events in process for ordering key %q", step, ev.tenant, ev.orderingKey)
+			}
+			locks[ev.tenant][ev.orderingKey] = true
+		}
+		if ev.status == refRetry && ev.dueAt <= now {
+			cur := dueRetry[ev.tenant]
+			if cur == nil || refRetryBefore(ev, cur) {
+				dueRetry[ev.tenant] = ev
+			}
+		}
+	}
+	if shardInflight > MaxShardInflight {
+		t.Fatalf("step %d: shard has %d events in process, limit is %d", step, shardInflight, MaxShardInflight)
+	}
+	for tn, n := range tenantInflight {
+		if tn != "" && n > c.MaxInflightPerTenant {
+			t.Fatalf("step %d: tenant %q has %d events in process, limit is %d", step, tn, n, c.MaxInflightPerTenant)
+		}
+	}
+	picks = map[string]*refEvent{}
+	for tn, ev := range dueRetry {
+		picks[tn] = ev
+	}
+	if shardInflight < MaxShardInflight {
+		for _, ev := range m.events {
+			if ev.status != refPending {
+				continue
+			}
+			if _, hasRetry := picks[ev.tenant]; hasRetry {
+				continue
+			}
+			if ev.hasTenant && tenantInflight[ev.tenant] >= c.MaxInflightPerTenant {
+				continue
+			}
+			if ev.hasKey && locks[ev.tenant][ev.orderingKey] {
+				continue
+			}
+			cur := picks[ev.tenant]
+			if cur == nil || refPendingBefore(ev, cur) {
+				picks[ev.tenant] = ev
+			}
+		}
+	}
+	return picks, locks
+}
+
+func refRetryBefore(a, b *refEvent) bool {
+	if a.dueAt != b.dueAt {
+		return a.dueAt < b.dueAt
+	}
+	if a.seq != b.seq {
+		return a.seq < b.seq
+	}
+	return bytes.Compare(a.id[:], b.id[:]) < 0
+}
+
+func refPendingBefore(a, b *refEvent) bool {
+	if a.visibleAt != b.visibleAt {
+		return a.visibleAt < b.visibleAt
+	}
+	if a.seq != b.seq {
+		return a.seq < b.seq
+	}
+	return bytes.Compare(a.id[:], b.id[:]) < 0
+}
+
+func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consumer, now int64, d commitrequest.Delivery) {
+	t.Helper()
+	picks, _ := m.snapshot(t, step, c, now)
+	for _, wait := range m.waitingSinceLast {
+		for tn := range wait {
+			if picks[tn] == nil {
+				delete(wait, tn)
+			}
+		}
+	}
+	u := d.Tenant
+	if !d.HasTenant {
+		u = ""
+	}
+	want := picks[u]
+	if want == nil {
+		t.Fatalf("step %d: delivered event %x for tenant %q, which had no deliverable event in the model", step, d.EventID, u)
+	}
+	if wait := m.waitingSinceLast[u]; len(wait) > 0 {
+		starved := slices.Sorted(maps.Keys(wait))[0]
+		t.Fatalf("step %d: round-robin fairness broken: tenant %q received a second delivery before continuously deliverable tenant %q", step, u, starved)
+	}
+	if d.EventID != want.id {
+		t.Fatalf("step %d: tenant %q delivered event %x (seq=%d count=%d), want %x (seq=%d status=%d)", step, u, d.EventID, d.Seq, d.DeliverCount, want.id, want.seq, want.status)
+	}
+	if d.DeliverCount != want.deliveries+1 {
+		t.Fatalf("step %d: event %x has deliver_count %d, want %d", step, d.EventID, d.DeliverCount, want.deliveries+1)
+	}
+	for _, wait := range m.waitingSinceLast {
+		delete(wait, u)
+	}
+	nextWait := map[string]bool{}
+	for tn := range picks {
+		if tn != u {
+			nextWait[tn] = true
+		}
+	}
+	m.waitingSinceLast[u] = nextWait
+	want.status = refDelivering
+	want.deliveries = d.DeliverCount
+	want.dueAt = now + d.AckWaitMicros
+	want.receipt = d
+	m.snapshot(t, step, c, now)
+}
+
+// verifyNoDeliverableNow checks invariant (I1) when a decision answers More=false.
+func (m *schedRefModel) verifyNoDeliverableNow(t *testing.T, step int, c Consumer, now int64) {
+	t.Helper()
+	if m.hasExpiredDelivering(now) {
+		t.Fatalf("step %d: decision answered More=false while an in-flight delivery had expired at %d", step, now)
+	}
+	picks, _ := m.snapshot(t, step, c, now)
+	if len(picks) > 0 {
+		tn := slices.Sorted(maps.Keys(picks))[0]
+		ev := picks[tn]
+		t.Fatalf("step %d: invariant (I1) broken: decision answered More=false while tenant %q could deliver event %x (status=%d)", step, tn, ev.id, ev.status)
+	}
+}
+
+// verifyScanCursors checks invariant (I2): no pending-scan cursor skips a
+// pending event whose ordering key is free.
+func (m *schedRefModel) verifyScanCursors(t *testing.T, step int, e *consumerEnv, c Consumer) {
+	t.Helper()
+	s := e.a.streams.cons.scheds[c.ID]
+	if s == nil {
+		return
+	}
+	now := e.clk.now.UnixMicro()
+	_, locks := m.snapshot(t, step, c, now)
+	checkCursor := func(tn keyspace.Tenant, skip []byte) {
+		if len(skip) == 0 {
+			return
+		}
+		tnID, hasTn := tn.ID()
+		if !hasTn {
+			tnID = ""
+		}
+		for _, ev := range m.events {
+			if ev.status != refPending || ev.hasTenant != hasTn || ev.tenant != tnID {
+				continue
+			}
+			if bytes.Compare(ev.pendingKey, skip) < 0 && (!ev.hasKey || !locks[tnID][ev.orderingKey]) {
+				t.Fatalf("step %d: invariant (I2) broken: scan cursor of tenant %q skipped unlocked pending event %x (seq=%d key=%q)", step, tnID, ev.id, ev.seq, ev.orderingKey)
+			}
+		}
+	}
+	for part, st := range s.members {
+		if len(st.skip) == 0 {
+			continue
+		}
+		tn, err := keyspace.DecodeStreamTenantPart([]byte(part))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkCursor(tn, st.skip)
+	}
+	if tn, _, isMid := pendingCursor(c.ID, s.cursor); isMid {
+		checkCursor(tn, s.cursor)
+	}
+}
+
+type schedModelConfig struct {
+	seed         uint64
+	bgTenants    int
+	heldBurst    int
+	steps        int
+	wantOverflow bool
+}
+
+func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
+	t.Helper()
+	rnd := rand.New(rand.NewPCG(cfg.seed, 99))
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 3
+	c.MaxDeliver = 3
+	c.AckWaitMicros = 6_000_000
+	c.RetryDelayMinMicros = 1_000_000
+	c.RetryDelayMaxMicros = 4_000_000
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	m := newSchedRefModel()
+
+	commitEmits := func(emits []commitrequest.StreamEmit) {
+		for len(emits) > 0 {
+			n := min(len(emits), 500)
+			ops := make([]commitrequest.StreamOp, n)
+			for i := range n {
+				ops[i] = emits[i]
+			}
+			ans := e.mustCommit(t, ops...)
+			for i := range n {
+				m.addEmit(t, c.ID, emits[i], ans.Emits[i])
+			}
+			emits = emits[n:]
+		}
+	}
+
+	if cfg.bgTenants > 0 {
+		bg := make([]commitrequest.StreamEmit, cfg.bgTenants)
+		for i := range bg {
+			bg[i] = e.event(1, fmt.Sprintf("bg-%04d", i), "e", "")
+		}
+		commitEmits(bg)
+	}
+	if cfg.heldBurst > 0 {
+		burst := make([]commitrequest.StreamEmit, cfg.heldBurst)
+		for i := range burst {
+			burst[i] = e.event(1, "t-a", "e", "k1")
+		}
+		commitEmits(burst)
+	}
+
+	s := e.a.streams.cons.scheds[c.ID]
+	if cfg.wantOverflow && (s == nil || !s.overflow) {
+		t.Fatalf("seed %d: scheduler did not enter walking mode (bytes=%d/%d)", cfg.seed, e.a.streams.cons.bytes, e.a.streams.cons.maxBytes)
+	}
+	if !cfg.wantOverflow && s != nil && s.overflow {
+		t.Fatalf("seed %d: scheduler entered walking mode under normal budget", cfg.seed)
+	}
+
+	hot := []string{"", "t-a", "t-b", "t-c", "t-d", "t-e"}
+	okeys := []string{"", "k1", "k2", "k3"}
+	batches := []int{1, 2, 4, 16, 128, commitrequest.MaxDeliveredEvents}
+
+	stepDeliver := func(step, limit, maxDecisions int) {
+		for range maxDecisions {
+			now := e.clk.now.UnixMicro()
+			cur := e.a.streams.cons.scheds[c.ID]
+			wasLoaded := cur != nil && cur.loaded
+			hadExpired := wasLoaded && m.hasExpiredDelivering(now)
+			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
+			if err != nil || ans.Kind != Committed {
+				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
+			}
+			switch {
+			case !wasLoaded:
+				if len(ans.Deliveries) != 0 || !ans.More {
+					t.Fatalf("step %d: loader step = %+v, want 0 deliveries and More=true", step, ans)
+				}
+			case hadExpired:
+				if len(ans.Deliveries) != 0 || !ans.More {
+					t.Fatalf("step %d: expiry step = %+v, want 0 deliveries and More=true", step, ans)
+				}
+				m.expireAt(now, c.MaxDeliver, e.a.streams.cons.scheds[c.ID].expired)
+			default:
+				for _, d := range ans.Deliveries {
+					m.verifyAndApplyDelivery(t, step, c, now, d)
+				}
+				if !ans.More {
+					m.verifyNoDeliverableNow(t, step, c, now)
+					return
+				}
+			}
+		}
+		t.Fatalf("step %d: ConsumerDeliver did not reach More=false in %d decisions", step, maxDecisions)
+	}
+
+	oneDeliverSteps := func(step, limit, count int) {
+		for range count {
+			now := e.clk.now.UnixMicro()
+			cur := e.a.streams.cons.scheds[c.ID]
+			wasLoaded := cur != nil && cur.loaded
+			hadExpired := wasLoaded && m.hasExpiredDelivering(now)
+			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
+			if err != nil || ans.Kind != Committed {
+				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
+			}
+			switch {
+			case !wasLoaded:
+				if len(ans.Deliveries) != 0 || !ans.More {
+					t.Fatalf("step %d: loader step = %+v", step, ans)
+				}
+			case hadExpired:
+				if len(ans.Deliveries) != 0 || !ans.More {
+					t.Fatalf("step %d: expiry step = %+v", step, ans)
+				}
+				m.expireAt(now, c.MaxDeliver, e.a.streams.cons.scheds[c.ID].expired)
+			default:
+				for _, d := range ans.Deliveries {
+					m.verifyAndApplyDelivery(t, step, c, now, d)
+				}
+				if !ans.More {
+					m.verifyNoDeliverableNow(t, step, c, now)
+					return
+				}
+			}
+		}
+	}
+
+	for step := range cfg.steps {
+		switch r := rnd.IntN(12); {
+		case r < 4:
+			n := 1 + rnd.IntN(4)
+			emits := make([]commitrequest.StreamEmit, n)
+			for i := range emits {
+				tn := hot[rnd.IntN(len(hot))]
+				if cfg.bgTenants > 0 && rnd.IntN(5) == 0 {
+					tn = fmt.Sprintf("bg-%04d", rnd.IntN(cfg.bgTenants))
+				}
+				emits[i] = e.event(1, tn, "e", okeys[rnd.IntN(len(okeys))])
+			}
+			commitEmits(emits)
+		case r < 8:
+			limit := batches[rnd.IntN(len(batches))]
+			oneDeliverSteps(step, limit, 1+rnd.IntN(3))
+		case r < 11:
+			var live []*refEvent
+			for _, ev := range m.events {
+				if ev.status == refDelivering {
+					live = append(live, ev)
+				}
+			}
+			if len(live) == 0 {
+				continue
+			}
+			ev := live[rnd.IntN(len(live))]
+			now := e.clk.now.UnixMicro()
+			var action commitrequest.SettleAction
+			var delay time.Duration
+			hasDelay := false
+			switch rnd.IntN(5) {
+			case 0, 1:
+				action = commitrequest.SettleAck
+			case 2:
+				action, hasDelay, delay = commitrequest.SettleNak, true, 0
+			case 3:
+				action, hasDelay, delay = commitrequest.SettleNak, true, time.Duration(1+rnd.IntN(4))*time.Second
+			case 4:
+				if rnd.IntN(2) == 0 {
+					action = commitrequest.SettleTerm
+				} else {
+					action = commitrequest.SettleNak
+				}
+			}
+			err := e.settle(t, c, ev.receipt, action, delay, hasDelay)
+			if ev.dueAt <= now {
+				if !hasReason(err, reasons.ReceiptInvalid) {
+					t.Fatalf("step %d: settle of expired delivery %x = %v, want RECEIPT_INVALID", step, ev.id, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("step %d: settle of live delivery %x = %v", step, ev.id, err)
+			}
+			switch {
+			case action == commitrequest.SettleAck:
+				ev.status = refDone
+			case action == commitrequest.SettleTerm, action == commitrequest.SettleNak && ev.deliveries >= c.MaxDeliver:
+				ev.status = refDLQ
+			case action == commitrequest.SettleNak && hasDelay:
+				ev.status = refRetry
+				ev.dueAt = now + delay.Microseconds()
+			case action == commitrequest.SettleNak:
+				ev.status = refRetry
+				lo := backoff(c, ev.deliveries, func(int64) int64 { return 0 })
+				hi := backoff(c, ev.deliveries, func(n int64) int64 { return n - 1 })
+				tn := keyspace.NoTenant()
+				if ev.hasTenant {
+					tn = keyspace.ForTenant(ev.tenant)
+				}
+				ikey, err := keyspace.ConsumerInflightKey(c.ID, tn, ev.id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, _, err := e.cs.read(t.Context(), ikey, e.j.last)
+				if err != nil || len(raw) == 0 {
+					t.Fatalf("step %d: read inflight %x after jittered NAK = %d bytes, %v", step, ev.id, len(raw), err)
+				}
+				inf, err := keyspace.DecodeConsumerInflight(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if inf.DueAt < now+lo || inf.DueAt > now+hi {
+					t.Fatalf("step %d: jittered NAK due = %d, want in [%d, %d]", step, inf.DueAt, now+lo, now+hi)
+				}
+				ev.dueAt = inf.DueAt
+			}
+		default:
+			e.clk.add(time.Duration(1+rnd.IntN(4)) * time.Second)
+			if rnd.IntN(2) == 0 {
+				now := e.clk.now.UnixMicro()
+				e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+				m.expireAt(now, c.MaxDeliver, nil)
+			}
+		}
+		checkSchedulerBudget(t, &e.a.streams.cons)
+		m.verifyScanCursors(t, step, e, c)
+		if step == cfg.steps/2 {
+			stepDeliver(step, commitrequest.MaxDeliveredEvents, 200)
+			e.checkConsumer(t, c)
+		}
+	}
+	stepDeliver(cfg.steps, commitrequest.MaxDeliveredEvents, 400)
+	st := e.checkConsumer(t, c)
+	var gotPending, gotInflight, gotDLQ int
+	for _, ts := range st.tenants {
+		gotPending += len(ts.pending)
+		gotInflight += len(ts.inflight)
+		gotDLQ += len(ts.dlq)
+	}
+	var wantPending, wantInflight, wantDLQ int
+	for _, ev := range m.events {
+		switch ev.status {
+		case refPending:
+			wantPending++
+		case refDelivering, refRetry:
+			wantInflight++
+		case refDLQ:
+			wantDLQ++
+		case refDone:
+		}
+	}
+	if gotPending != wantPending || gotInflight != wantInflight || gotDLQ != wantDLQ {
+		t.Fatalf("seed %d: KV counts (pending=%d inflight=%d dlq=%d) != model (%d %d %d)", cfg.seed, gotPending, gotInflight, gotDLQ, wantPending, wantInflight, wantDLQ)
+	}
+}
+
+// Random sequences of EMIT, deliveries, ACK, NAK, TERM, and clock advances
+// under the normal scheduler budget obey invariants (I1), (I2), and (I3),
+// round-robin fairness (diff <= 1), oldest-unlocked-first order, due
+// redelivery priority, and both in-process caps.
+func TestTheSchedulerModelInvariantsHold(t *testing.T) {
+	for _, seed := range []uint64{1, 2, 3} {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			runSchedulerModel(t, schedModelConfig{seed: seed, bgTenants: 8, steps: 250})
+		})
+	}
 }

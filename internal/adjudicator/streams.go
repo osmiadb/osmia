@@ -93,8 +93,9 @@ type streamCache struct {
 	head     *streamItem // most recently used
 	tail     *streamItem // least recently used
 	bytes    int64
-	maxBytes int64
-	floor    logentry.LSN
+	maxBytes   int64
+	floor      logentry.LSN
+	looseFloor logentry.LSN
 	// loose holds the windows of ranges that no run replays: the steps of
 	// the walks over the tenants. A commit drops each that a key it writes
 	// falls in.
@@ -122,7 +123,7 @@ type streamItem struct {
 }
 
 func newStreamCache(floor logentry.LSN, maxBytes int64) streamCache {
-	return streamCache{items: map[string]*streamItem{}, maxBytes: maxBytes, floor: floor, loose: map[string]*streamItem{}}
+	return streamCache{items: map[string]*streamItem{}, maxBytes: maxBytes, floor: floor, looseFloor: floor, loose: map[string]*streamItem{}}
 }
 
 // pointID and windowID return the IDs of the item of a key and of a range.
@@ -284,6 +285,13 @@ func (l *streamLoads) windowSize(id string) int {
 		return l.wants[i].n
 	}
 	return streamWindow
+}
+
+func (l *streamLoads) isLoose(id string) bool {
+	if i, ok := l.byID[id]; ok {
+		return l.wants[i].loose
+	}
+	return false
 }
 
 // tenantOf returns the Tenant of a tenant ID that a request gives.
@@ -638,11 +646,15 @@ func (c *streamCache) preload(ctx context.Context, loads *streamLoads, readPoint
 				c.mu.Unlock()
 				break
 			}
-			if l, ok := loads.loaded[w.id]; ok && l.holds(w) && l.at >= c.floor && (it == nil || it.lsn <= l.at) {
+			minLSN := c.floor
+			if w.loose {
+				minLSN = max(minLSN, c.looseFloor)
+			}
+			if l, ok := loads.loaded[w.id]; ok && l.holds(w) && l.at >= minLSN && (it == nil || it.lsn <= l.at) {
 				c.mu.Unlock()
 				break
 			}
-			from := c.floor
+			from := minLSN
 			if it != nil {
 				from = max(from, it.lsn)
 			}
@@ -663,7 +675,11 @@ func (c *streamCache) preload(ctx context.Context, loads *streamLoads, readPoint
 				return err
 			}
 			c.mu.Lock()
-			if it := c.items[w.id]; (it != nil && it.lsn > l.at) || l.at < c.floor {
+			minLSN = c.floor
+			if w.loose {
+				minLSN = max(minLSN, c.looseFloor)
+			}
+			if it := c.items[w.id]; (it != nil && it.lsn > l.at) || l.at < minLSN {
 				// An entry changed the key or the range after the state
 				// that the read saw.
 				c.mu.Unlock()
@@ -871,7 +887,11 @@ func (r *streamRun) load(w *runWindow) bool {
 		return true
 	}
 	l, found := r.loads.loaded[w.id]
-	usable := found && (l.complete || len(l.entries) >= n) && l.at >= r.c.floor && (it == nil || it.lsn <= l.at)
+	minLSN := r.c.floor
+	if r.loads.isLoose(w.id) {
+		minLSN = max(minLSN, r.c.looseFloor)
+	}
+	usable := found && (l.complete || len(l.entries) >= n) && l.at >= minLSN && (it == nil || it.lsn <= l.at)
 	r.c.mu.Unlock()
 	if usable {
 		w.base, w.complete, w.loaded = l.entries, l.complete, true
@@ -2348,7 +2368,7 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 	}
 	for _, rc := range r.consList {
 		for _, t := range rc.tenants {
-			for _, w := range []*runWindow{t.pending, t.inflight, t.dlq, t.held} {
+			for _, w := range []*runWindow{t.pending, t.inflight, t.timers, t.dlq, t.held} {
 				c.replayLocked(w, lsn)
 			}
 		}
@@ -2362,7 +2382,11 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 // increasing order, or a range of ranges falls in, and raises the floor to
 // lsn.
 func (c *streamCache) dropLooseLocked(lsn logentry.LSN, written []string, ranges []commitrequest.Range) {
-	if len(c.loose) == 0 || (len(written) == 0 && len(ranges) == 0) {
+	if len(written) == 0 && len(ranges) == 0 {
+		return
+	}
+	c.looseFloor = max(c.looseFloor, lsn)
+	if len(c.loose) == 0 {
 		return
 	}
 	for _, id := range slices.Sorted(maps.Keys(c.loose)) {

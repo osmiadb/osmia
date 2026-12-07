@@ -148,29 +148,41 @@
 // from the start finds the events that it took and adds none twice.
 //
 // A ConsumerDeliver makes the deliveries of a Consumer. The scheduler of the
-// Consumer holds in memory the tenants that have events to deliver, in a
-// ring in the order in which they joined it, and the deadline of each event
-// in delivery or waiting for a redelivery. A decision takes one event of each
-// tenant in turn: the older, in the order of visible_at and seq, of its
-// oldest due redelivery and of its oldest event that waits and whose
-// ordering key no event in process holds. max_inflight_per_tenant and
-// MaxShardInflight hold back only a first delivery: a redelivery already
-// counts among the events in process, so the deliveries go on when every
-// place waits for a redelivery. A tenant with nothing to deliver now leaves
-// the ring until an entry changes its state. A decision reads a bounded
-// number of keys of the events: the scan of a tenant for its oldest event
-// that a delivery can take goes on from a cursor past the events whose
-// ordering keys are held, so a decision that runs out of keys leaves the
-// tenant in the ring, and the next decision goes on where it stopped. An
-// entry that releases an ordering key of the tenant, or adds an event below
-// the cursor, resets it. The members of the schedulers of a shard are
-// bounded by a budget (16 MiB, and 64 KiB with the small thresholds of the
-// test-only build); a Consumer whose members pass it holds none, and walks
-// its tenants in the order of their keys from a cursor instead, and has no
-// more to deliver when the walks since its last delivery went once round.
-// The deadlines are bounded by MaxShardInflight. A new leader loads the
-// scheduler of a Consumer with a walk over its tenants, in bounded steps,
-// before its first delivery.
+// Consumer visits the tenants of the shard in the cyclic order of their keys
+// from an in-memory cursor, and holds the deadline of each event in delivery
+// or waiting for a redelivery. At each tenant, a due redelivery wins over the
+// scan of the events that wait for a first delivery: max_inflight_per_tenant
+// and MaxShardInflight gate only a first delivery, because a redelivery
+// already holds an in-process place, so the deliveries go on when every place
+// waits for a redelivery. Without a due redelivery, a decision takes the
+// oldest event of the tenant, by visible_at and seq, whose ordering key no
+// event in process holds. A decision reads a bounded number of keys: the scan
+// of a tenant goes on from a cursor past the events whose ordering keys are
+// held, and a decision that reaches the read bound keeps the cursor on that
+// tenant so the next decision resumes there. An entry that releases an
+// ordering key of the tenant, or adds an event below the cursor, resets it.
+// While the active tenants of the schedulers of the shard fit within their
+// memory budget (16 MiB, and 64 KiB with the small thresholds of the
+// test-only build), the scheduler holds them in a key-ordered ring and parks
+// a tenant that has nothing to deliver now; an entry or a due retry timer
+// that makes the tenant able to deliver puts it back in the ring. When the
+// budget cannot hold them, the scheduler drops its members and walks the
+// tenants in KV from the same cursor, ending an idle walk once a full round
+// with no delivery, no state change, and no newly due timer completes. All
+// cursors live only in leader memory and are never written to Journal
+// entries. The deadlines are bounded by MaxShardInflight per Consumer, and a
+// new leader loads them with a bounded walk over the tenants before the first
+// delivery.
+//
+// The scheduler keeps three invariants:
+//   - (I1) A decision answers More=false only when no tenant of the shard has
+//     an event it may deliver now (a pending event under both caps with an
+//     unlocked ordering key, or a due redelivery).
+//   - (I2) A tenant's scan cursor never skips an event it may deliver now.
+//   - (I3) The scheduler memory is a hard bound: what cannot fit is dropped
+//     from memory and found again from KV in order, never kept unaccounted,
+//     and the position the walk needs to make progress is accounted for
+//     within the bound.
 //
 // A ConsumerSettle takes a delivery that is still in process at the leader
 // time of the entry: its receipt has the token and the seek epoch of the

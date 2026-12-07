@@ -5,12 +5,13 @@ import (
 	"container/heap"
 	"container/list"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"math"
-	"math/rand/v2"
+	"reflect"
 	"slices"
-	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -257,8 +258,8 @@ func readyBefore(a, b *timer) bool {
 }
 
 var (
-	sizeOfSchedTenant = int64(unsafe.Sizeof(schedTenant{})) + int64(unsafe.Sizeof(list.Element{}))
-	sizeOfTimer       = int64(unsafe.Sizeof(timer{}))
+	sizeOfSchedTenant = int64(reflect.TypeFor[schedTenant]().Size() + reflect.TypeFor[list.Element]().Size())
+	sizeOfTimer       = int64(reflect.TypeFor[timer]().Size())
 )
 
 // consumers holds the Consumers of the shard: their set, its source, and the
@@ -1682,8 +1683,19 @@ func backoff(c Consumer, deliverCount uint64, jitter func(n int64) int64) int64 
 	return from + jitter(to-from+1)
 }
 
-// jitter returns a uniform random number from 0 up to n, n not included.
-func jitter(n int64) int64 { return rand.Int64N(n) }
+// jitter returns a random number from 0 up to n, n not included, for n
+// above 0. The remainder of a random uint64 makes some numbers more likely
+// than others by at most n/2^64 of their chance, nothing for a backoff.
+func jitter(n int64) int64 { return int64(randomUint64() % uint64(n)) }
+
+// randomUint64 returns a random number from the operating system.
+func randomUint64() uint64 {
+	// rand.Read never fails: it stops the process when the operating
+	// system gives no random bytes.
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return binary.BigEndian.Uint64(b[:])
+}
 
 // receiptInvalid is the failure of a settlement whose receipt names no
 // delivery in progress.
@@ -1770,7 +1782,7 @@ func (r *streamRun) redeliver(c *runConsumer, t *runCTenant, id [16]byte) bool {
 	}
 	old := f.DueAt
 	f.RetryWaiting, f.DueAt, f.AckWaitMicros = false, r.now+c.def.AckWaitMicros, c.def.AckWaitMicros
-	f.Token, f.DeliverCount = rand.Uint64(), f.DeliverCount+1
+	f.Token, f.DeliverCount = randomUint64(), f.DeliverCount+1
 	if !r.putInflight(c, t, id, f, old, true) {
 		return false
 	}
@@ -1795,7 +1807,7 @@ func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, kv commitreque
 	}
 	f := keyspace.ConsumerInflight{
 		Event: p.Event, DueAt: r.now + c.def.AckWaitMicros, AckWaitMicros: c.def.AckWaitMicros,
-		Token: rand.Uint64(), DeliverCount: 1, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive,
+		Token: randomUint64(), DeliverCount: 1, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive,
 	}
 	if f.Event.HasOrderingKey {
 		lock, err := keyspace.ConsumerOrderingKey(c.id, t.tenant, f.Event.OrderingKey)

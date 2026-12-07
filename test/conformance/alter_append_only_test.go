@@ -32,7 +32,8 @@ func TestAlterTableOfAnAppendOnlyTable(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE products (id INT64, PRIMARY KEY (id))"), sqlStep(createOrderFacts))
-			cl.batchIn(t, "t1", sqlStep("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (?, 1, 10), (?, 2, 20)", epochAt(daySeconds), epochAt(2*daySeconds)))
+			now := osClock.Now().Unix()
+			cl.batchIn(t, "t1", sqlStep("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (?, 1, 10), (?, 2, 20)", epochAt(now), epochAt(now+daySeconds)))
 			for _, sql := range []string{
 				"ALTER TABLE order_facts ADD COLUMN n INT64 AUTO_INCREMENT",
 				"ALTER TABLE order_facts ADD COLUMN p Nullable(REF(products))",
@@ -69,7 +70,7 @@ func TestAlterTableOfAnAppendOnlyTable(t *testing.T) {
 				sqlStep("ALTER TABLE order_facts SET TTL occurred_at + INTERVAL '30 days'"),
 				sqlStep("ALTER TABLE order_facts DROP COLUMN shape"),
 				sqlStep("ALTER TABLE order_facts RENAME TO facts"))
-			cl.batchIn(t, "t1", sqlStep("INSERT INTO facts (occurred_at, order_id, amount, price) VALUES (?, 3, -1, NULL)", epochAt(3*daySeconds)))
+			cl.batchIn(t, "t1", sqlStep("INSERT INTO facts (occurred_at, order_id, amount, price) VALUES (?, 3, -1, NULL)", epochAt(now+2*daySeconds)))
 
 			sv := stringValue
 			factColumns := []*osmiav1.Column{{Name: "order_id", Type: "INT64"}, {Name: "amount", Type: "INT64"}, {Name: "remark", Type: "Nullable(STRING)"}, {Name: "region", Type: "STRING"}, {Name: "memo", Type: "Nullable(STRING)"}, {Name: "price", Type: "Nullable(DECIMAL(18, 2))"}}
@@ -291,8 +292,9 @@ func TestAnAppendCommitsAcrossAChangeOfItsAppendOnlyTable(t *testing.T) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE facts (at TIMESTAMP, n Nullable(INT64), code STRING DEFAULT 'c', TIME INDEX (at), INDEX (code))"))
+			now := osClock.Now().Unix()
 			appendN := func(n int64) *osmiav1.ExecuteTxRequest {
-				return &osmiav1.ExecuteTxRequest{Appends: []*osmiav1.AppendBatch{appendBatch("facts", []string{"at", "n"}, values(epochAt(n*daySeconds), int64Value(n)))}}
+				return &osmiav1.ExecuteTxRequest{Appends: []*osmiav1.AppendBatch{appendBatch("facts", []string{"at", "n"}, values(epochAt(now+n*daySeconds), int64Value(n)))}}
 			}
 			for i, change := range []string{
 				"ALTER TABLE facts ADD COLUMN region STRING DEFAULT 'jp'",
@@ -310,7 +312,7 @@ func TestAnAppendCommitsAcrossAChangeOfItsAppendOnlyTable(t *testing.T) {
 					t.Errorf("an append across %s made %v conflicts, want none", change, after.conflicts-before.conflicts)
 				}
 			}
-			insert := &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("INSERT INTO events (at, n) VALUES (?, 6)", epochAt(6*daySeconds))}}
+			insert := &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("INSERT INTO events (at, n) VALUES (?, 6)", epochAt(now+6*daySeconds))}}
 			got, _ := heldBatch(t, cl, control, insert, func() {
 				cl.execDDL(t, sqlStep("ALTER TABLE events ADD COLUMN memo Nullable(STRING) DEFAULT 'm'"))
 			})
@@ -330,7 +332,7 @@ func TestAnAppendCommitsAcrossAChangeOfItsAppendOnlyTable(t *testing.T) {
 				}, true)
 
 			before := batchTxCounts(t, s)
-			got, _ = heldBatch(t, cl, control, &osmiav1.ExecuteTxRequest{Appends: []*osmiav1.AppendBatch{appendBatch("events", []string{"at", "n"}, values(epochAt(7*daySeconds), int64Value(7)))}}, func() {
+			got, _ = heldBatch(t, cl, control, &osmiav1.ExecuteTxRequest{Appends: []*osmiav1.AppendBatch{appendBatch("events", []string{"at", "n"}, values(epochAt(now+7*daySeconds), int64Value(7)))}}, func() {
 				cl.execDDL(t, sqlStep("ALTER TABLE events DROP COLUMN n"))
 			})
 			if got.reason != "OBJECT_NOT_FOUND" || !strings.Contains(got.metadata["objectName"], "n") {

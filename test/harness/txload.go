@@ -1172,10 +1172,12 @@ var notRun = map[string]bool{
 	reasons.ValueOutOfRange.Reason(): true,
 	reasons.DivisionByZero.Reason():  true,
 	reasons.InvalidValue.Reason():    true,
-	// A value that a statement of the worker of the changes writes into a
-	// column whose type a change before it changed, on a server that runs
-	// it on the definition before the change, which the check of the online
-	// changes reports.
+	// A Struct of another shape than its column, which a worker writes
+	// without knowing what the changes of the fields did so far, and which
+	// checkErrors checks on the states that its request can have read. A
+	// statement of the worker of the changes or of a Transaction across a
+	// change gets it only from a server that runs it on the definition
+	// before a change, which the check of the online changes reports.
 	reasons.TypeMismatch.Reason(): true,
 }
 

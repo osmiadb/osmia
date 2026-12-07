@@ -1541,6 +1541,16 @@ func (c *txChecker) window(i int, done []int) (lower, upper logentry.LSN, last i
 // before the commit of its batch, or the last LSN of a commit whose
 // operation started before operation i ended. The commit of a key is the
 // commit of only one of its sends.
+//
+// An operation that ended reads no state at or after the commit of an
+// operation that started after its end, so upper stops before the first
+// such commit, and the entries that no operation committed after it, such
+// as those of the upkeep of the Streams, do not count. In a run on more
+// than one shard, the order of the LSNs puts the entries of a Data Shard
+// with the catalog version that the shard had, and so an entry of a shard
+// that synced a newer version later can come after the commit of another
+// shard that it came before. An entry of Meta has no such entry after it
+// that came before it, so only a commit on Meta stops upper there.
 func (c *txChecker) upper(i int) logentry.LSN {
 	if at := c.committed[i]; len(at) == 1 && (c.group[i] < 0 || c.executor(c.group[i]) == i) {
 		return at[0] - 1
@@ -1549,6 +1559,9 @@ func (c *txChecker) upper(i int) logentry.LSN {
 	var upper logentry.LSN
 	for _, lsn := range c.lsns {
 		if j, ok := c.commitOp[lsn]; ok && end >= 0 && c.started(j) > end {
+			if !c.multiShard || c.shardOf[lsn] == shardmap.MetaID {
+				break
+			}
 			continue
 		}
 		upper = max(upper, lsn)

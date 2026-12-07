@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -351,4 +352,79 @@ func TestCheckTransactionsReportsATypeMismatchThatNoStateGives(t *testing.T) {
 	checkReports(t, edited, commits, "TX-4", "operation 4 failed with TYPE_MISMATCH", "on no committed state")
 	edited[partsOpMismatch].Request.Straddle = StraddleUnusedPartWrite
 	checkReports(t, edited, commits, "TX-4", "operation 4 failed with TYPE_MISMATCH", "on no committed state")
+}
+
+// lateScriptRequests are the requests of a script whose insert of a Struct
+// of the shape after ADD FIELD fails with UNIQUE_VIOLATION, at a key that
+// is there. DROP FIELD starts after that insert ended.
+func lateScriptRequests() []txOp {
+	ddl := func(m int64, sqls ...string) txOp {
+		op := txOp{method: MethodExecuteTx, key: ddlMarkerKey(m)}
+		for _, sql := range sqls {
+			op.steps = append(op.steps, Step{SQL: sql})
+		}
+		return op
+	}
+	return []txOp{
+		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))"),
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (1, ?)", Params: []Value{StructValue(Int64Value(1), StringValue("a"))}}, markerStep(2)}},
+		ddl(3, "ALTER TABLE t ALTER COLUMN s ADD FIELD c Nullable(INT64)"),
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (1, ?)", Params: []Value{StructValue(Int64Value(1), StringValue("b"), NullValue())}}, markerStep(4)}},
+		ddl(5, "ALTER TABLE t ALTER COLUMN s DROP FIELD a"),
+	}
+}
+
+// TestCheckTransactionsReportsATypeMismatchThatOnlyALaterChangeGives edits
+// the history of lateScriptRequests so that the insert failed with
+// TYPE_MISMATCH, and adds an entry that no operation committed after the
+// entry of DROP FIELD, as the upkeep of the Streams writes one. Only the
+// state after DROP FIELD gives the insert TYPE_MISMATCH, and DROP FIELD
+// started after the insert ended, so the insert cannot have read it: the
+// checks report TX-4. With UNIQUE_VIOLATION, which each state that it can
+// have read gives it, they report nothing.
+func TestCheckTransactionsReportsATypeMismatchThatOnlyALaterChangeGives(t *testing.T) {
+	ops, commits, _ := runScript(t, lateScriptRequests(), []Outcome{OK, OK, OK, Fail, OK})
+	if got := ops[3].Reason; got != reasons.UniqueViolation.Reason() {
+		t.Fatalf("the insert at a key that is there failed with %q, want UNIQUE_VIOLATION", got)
+	}
+	last := commits[len(commits)-1]
+	e, err := logentry.DecodeEntry(last.LSN, last.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late, err := logentry.EncodeEntry(logentry.Entry{LSN: last.LSN + 1, LeaderTime: e.LeaderTime})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commits = append(slices.Clone(commits), Commit{LSN: last.LSN + 1, Data: late})
+	if vs, err := CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
+		t.Fatalf("CheckTransactions = %v, %v with the late entry, want no violation", vs, err)
+	}
+	ops = slices.Clone(ops)
+	ops[3].Reason = reasons.TypeMismatch.Reason()
+	checkReports(t, ops, commits, "TX-4", "operation 3 failed with TYPE_MISMATCH", "on no committed state")
+}
+
+// TestUpperStopsAtACommitThatAnOperationCannotRead checks the last LSN that
+// operation 0, which failed, can read: a commit of an operation that started
+// after it ended stops it, and an entry that no operation committed after
+// that does not count. In a run on more than one shard, a commit on a Data
+// Shard does not stop it, as the order of the LSNs can put an entry of
+// another shard that came before it after it, and a commit on Meta does.
+func TestUpperStopsAtACommitThatAnOperationCannotRead(t *testing.T) {
+	c := &txChecker{
+		ops:       []Op{{ID: 0, Outcome: Fail, Invoked: 0, Ended: 3}, {ID: 1, Outcome: OK, Invoked: 4, Ended: 5}, {ID: 2, Outcome: OK, Invoked: 6, Ended: 7}},
+		group:     []int{-1, -1, -1},
+		committed: map[int][]logentry.LSN{1: {12}, 2: {14}},
+		commitOp:  map[logentry.LSN]int{12: 1, 14: 2},
+		lsns:      []logentry.LSN{10, 11, 12, 13, 14, 15},
+	}
+	if got := c.upper(0); got != 11 {
+		t.Errorf("upper = %d in a run on one shard, want 11, before the commit of operation 1", got)
+	}
+	c.multiShard = true
+	c.shardOf = map[logentry.LSN]string{10: shardmap.GlobalID, 11: shardmap.GlobalID, 12: shardmap.GlobalID, 13: shardmap.GlobalID, 14: shardmap.MetaID, 15: shardmap.GlobalID}
+	if got := c.upper(0); got != 13 {
+		t.Errorf("upper = %d in a run on more than one shard, want 13, before the commit of operation 2 on Meta", got)
+	}
 }

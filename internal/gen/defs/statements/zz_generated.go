@@ -346,7 +346,7 @@ var kindTable = [...]kindEntry{
 	{name: "DELETE", class: Class{2}, hasCount: true},
 	{name: "TRUNCATE TABLE", class: Class{2}, hasCount: false},
 	{name: "EMIT", class: Class{3}, hasCount: true},
-	{name: "CANCEL", class: Class{3}, hasCount: false},
+	{name: "CANCEL", class: Class{3}, hasCount: true},
 	{name: "ACK", class: Class{3}, hasCount: false},
 	{name: "NAK", class: Class{3}, hasCount: false},
 	{name: "TERM", class: Class{3}, hasCount: false},

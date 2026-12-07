@@ -91,7 +91,8 @@ func (p *parser) update() *Update {
 	return u
 }
 
-// delete parses DELETE, from a table or from dead_letters(<consumer>).
+// delete parses DELETE, from a table or from dead_letters(<consumer>). Only
+// a delete from dead_letters() takes LIMIT.
 func (p *parser) delete() *Delete {
 	d := &Delete{At: p.advance().pos}
 	p.expectKeyword("FROM")
@@ -107,6 +108,9 @@ func (p *parser) delete() *Delete {
 	}
 	if p.acceptKeyword("WHERE") {
 		d.Where = p.expr()
+	}
+	if d.DeadLetters != nil && p.acceptKeyword("LIMIT") {
+		d.Limit = p.expr()
 	}
 	d.Returning = p.returning()
 	d.InBackground = p.inBackground()

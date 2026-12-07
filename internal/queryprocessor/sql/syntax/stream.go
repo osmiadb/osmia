@@ -49,6 +49,7 @@ type Emit struct {
 	OrderingKey Expr
 	// Headers is nil when the statement has no HEADERS.
 	Headers Expr
+	// Payload is nil when the statement has no PAYLOAD.
 	Payload Expr
 	// Visibility is nil when the statement has neither VISIBLE AT nor
 	// VISIBLE AFTER.
@@ -62,10 +63,15 @@ type Emit struct {
 	Returning []*SelectItem
 }
 
-// Cancel is CANCEL <receipt>.
+// Cancel is CANCEL <receipt>, or CANCEL FROM <stream> NAMED <name>.
 type Cancel struct {
-	At      int
+	At int
+	// Receipt is nil when the statement names the event by its Stream and
+	// its name.
 	Receipt Expr
+	// Stream and Name are nil when the statement gives a receipt.
+	Stream *ObjectName
+	Name   Expr
 }
 
 // Visibility is VISIBLE AT <time> or VISIBLE AFTER <interval>, with an
@@ -197,10 +203,17 @@ func (p *parser) truncateStream() *TruncateStream {
 	return tr
 }
 
-// cancel parses CANCEL <expression>.
+// cancel parses CANCEL <expression> or CANCEL FROM <stream> NAMED
+// <expression>.
 func (p *parser) cancel() *Cancel {
 	c := &Cancel{At: p.advance().pos}
-	c.Receipt = p.expr()
+	if !p.acceptKeyword("FROM") {
+		c.Receipt = p.expr()
+		return c
+	}
+	c.Stream = p.objectName("the name of a stream")
+	p.expectKeyword("NAMED")
+	c.Name = p.expr()
 	return c
 }
 
@@ -225,8 +238,9 @@ func (p *parser) emit() *Emit {
 	if p.acceptKeyword("HEADERS") {
 		e.Headers = p.expr()
 	}
-	p.expectKeyword("PAYLOAD")
-	e.Payload = p.expr()
+	if p.acceptKeyword("PAYLOAD") {
+		e.Payload = p.expr()
+	}
 	if isWord(p.peek(), "VISIBLE") {
 		e.Visibility = p.visibility()
 	}

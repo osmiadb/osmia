@@ -33,6 +33,8 @@ func TestStreamStatements(t *testing.T) {
 
 		// EMIT.
 		{"EMIT INTO s TYPE 'a' PAYLOAD ?", "(emit s (type 'a') (payload ?0))"},
+		{"EMIT INTO s TYPE 'a'", "(emit s (type 'a'))"},
+		{"EMIT INTO s TYPE 'a' HEADERS ? VISIBLE AFTER ? NAMED ? RETURNING receipt", "(emit s (type 'a') (headers ?0) (visible-after ?1 (named ?2)) (returning [receipt]))"},
 		{
 			"emit into app.s type ? ordering key 'order:7' headers MAP['traceparent' => ?, 'source' => 'billing'] payload CAST(? AS BYTES) returning event_id, seq AS n",
 			"(emit app.s (type ?0) (ordering-key 'order:7') (headers (map (=> 'traceparent' ?1) (=> 'source' 'billing'))) (payload (cast ?2 BYTES)) (returning [event_id, seq as n]))",
@@ -69,6 +71,10 @@ func TestStreamStatements(t *testing.T) {
 		{"CANCEL r || x", "(cancel (|| r x))"},
 		{"EXPLAIN CANCEL ?", "(explain (cancel ?0))"},
 		{"CANCEL cancel", "(cancel cancel)"},
+		{"CANCEL FROM payment_timers NAMED 'order:123:expire'", "(cancel payment_timers (named 'order:123:expire'))"},
+		{"cancel from app.s named ? || 'x';", "(cancel app.s (named (|| ?0 'x')))"},
+		{"EXPLAIN CANCEL FROM s NAMED ?", "(explain (cancel s (named ?0)))"},
+		{"CANCEL named", "(cancel named)"},
 
 		// The words of the Stream statements are not reserved: each is a
 		// name where the grammar does not expect it.
@@ -128,13 +134,12 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"EMIT orders TYPE 'a' PAYLOAD p", "orders", "expected INTO, found a name"},
 		{"EMIT INTO TYPE 'a' PAYLOAD p", "'a'", "expected TYPE, found a string literal"},
 		{"EMIT INTO s PAYLOAD p", "PAYLOAD", "expected TYPE, found a name"},
-		{"EMIT INTO s TYPE 'a'", "", "expected PAYLOAD, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD", "", "expected an expression, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' ORDERING k PAYLOAD p", "k", "expected KEY, found a name"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p TENANT t", "TENANT", "expected the end of the statement, found a name"},
-		{"EMIT INTO s TYPE 'a' TENANT 't' PAYLOAD p", "TENANT", "expected PAYLOAD, found a name"},
-		{"EMIT INTO s TYPE 'a' HEADERS PAYLOAD p", "p", "expected PAYLOAD, found a name"},
-		{"EMIT INTO s TYPE 'a' HEADERS MAP['h' => 'x'] 'y' PAYLOAD p", "'y'", "expected PAYLOAD, found a string literal"},
+		{"EMIT INTO s TYPE 'a' TENANT 't' PAYLOAD p", "TENANT", "expected the end of the statement, found a name"},
+		{"EMIT INTO s TYPE 'a' HEADERS PAYLOAD p", "p", "expected the end of the statement, found a name"},
+		{"EMIT INTO s TYPE 'a' HEADERS MAP['h' => 'x'] 'y' PAYLOAD p", "'y'", "expected the end of the statement, found a string literal"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE", "", "expected AT or AFTER, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE IN 5", "IN 5", "expected AT or AFTER, found a reserved word"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p NAMED 'n'", "NAMED", "expected the end of the statement, found a name"},
@@ -150,6 +155,10 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"EMIT INTO s TYPE 'a' PAYLOAD p RETURNING", "", "expected an expression, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p IN BACKGROUND", "IN B", "expected the end of the statement, found a reserved word"},
 		{"CANCEL", "", "expected an expression, found the end of the statement"},
+		{"CANCEL FROM s", "", "expected NAMED, found the end of the statement"},
+		{"CANCEL FROM s NAMED", "", "expected an expression, found the end of the statement"},
+		{"CANCEL FROM NAMED 'n'", "'n'", "expected NAMED, found a string literal"},
+		{"CANCEL FROM s 'n'", "'n'", "expected NAMED, found a string literal"},
 		{"CANCEL ? 'secret'", "'secret'", "expected the end of the statement, found a string literal"},
 		{"CANCEL ?, ?", ",", "expected the end of the statement, found ','"},
 	}

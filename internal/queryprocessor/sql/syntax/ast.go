@@ -651,8 +651,11 @@ type Delete struct {
 	// The statement has either Table or DeadLetters.
 	Table *ObjectName
 	// DeadLetters is the argument of dead_letters().
-	DeadLetters  Expr
-	Where        Expr
+	DeadLetters Expr
+	Where       Expr
+	// Limit is the LIMIT of a delete from dead_letters(), or nil when the
+	// statement has no LIMIT. A delete from a table has no LIMIT.
+	Limit        Expr
 	Returning    []*SelectItem
 	InBackground bool
 }

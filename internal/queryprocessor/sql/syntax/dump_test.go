@@ -280,6 +280,9 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.Where != nil {
 			items = append(items, "(where "+dump(n.Where)+")")
 		}
+		if n.Limit != nil {
+			items = append(items, "(limit "+dump(n.Limit)+")")
+		}
 		items = appendTail(items, n.Returning, n.InBackground)
 		list("delete", items...)
 	case *AlterTable:
@@ -397,7 +400,9 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.Headers != nil {
 			items = append(items, "(headers "+dump(n.Headers)+")")
 		}
-		items = append(items, "(payload "+dump(n.Payload)+")")
+		if n.Payload != nil {
+			items = append(items, "(payload "+dump(n.Payload)+")")
+		}
 		if v := n.Visibility; v != nil {
 			s := "(visible-" + map[bool]string{false: "at", true: "after"}[v.After] + " " + dump(v.Time)
 			if v.Named != nil {
@@ -427,7 +432,11 @@ func dumpTo(b *strings.Builder, n any) {
 		items = appendTail(items, n.Returning, false)
 		list("emit", items...)
 	case *Cancel:
-		list("cancel", n.Receipt)
+		if n.Stream != nil {
+			list("cancel", n.Stream, "(named "+dump(n.Name)+")")
+		} else {
+			list("cancel", n.Receipt)
+		}
 	case *Explain:
 		list("explain", n.Statement)
 	case *Unparsed:

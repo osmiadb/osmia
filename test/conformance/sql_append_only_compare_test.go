@@ -272,7 +272,7 @@ func checkAppendExplain(t *testing.T, cl *client, q querygen.AppendQuery) bool {
 		if i == 1 {
 			indexes, want = nil, nil
 		}
-		ok := keyType == "TIME INDEX" && slices.IsSorted(filters) && len(slices.Compact(slices.Clone(filters))) == len(filters)
+		ok := keyType == "TIME_INDEX" && slices.IsSorted(filters) && len(slices.Compact(slices.Clone(filters))) == len(filters)
 		for _, f := range filters {
 			ok = ok && slices.Contains(indexes, f)
 		}

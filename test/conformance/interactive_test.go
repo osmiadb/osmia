@@ -277,7 +277,7 @@ func TestAConflictAbortsAnInteractiveTransactionWithTxConflict(t *testing.T) {
 		a.run(t, sqlStep("SELECT * FROM t WHERE id = 1"))
 		cl.batch(t, sqlStep("DELETE FROM t WHERE id = 1"))
 		a.run(t, sqlStep("INSERT INTO t (id) VALUES (2)"))
-		wantError(t, "CommitTx after a conflicting commit", a.commit(t), connect.CodeAborted, "TX_CONFLICT", readMetadata("public.t", "PRIMARY KEY", "", "id", "t"))
+		wantError(t, "CommitTx after a conflicting commit", a.commit(t), connect.CodeAborted, "TX_CONFLICT", readMetadata("public.t", "PRIMARY_KEY", "", "id", "t"))
 		wantIDs(t, "after the conflict", cl)
 		if n := interactiveCount(t, s, "osmia_tx_conflicts_total"); n != 1 {
 			t.Errorf("osmia_tx_conflicts_total{kind=\"INTERACTIVE_TX\"} = %v after one conflict, want 1", n)

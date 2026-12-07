@@ -225,7 +225,7 @@ func (t Table) IndexedColumns() map[int]bool {
 // KeyColumns returns the names of the columns of the key of t that EXPLAIN
 // names with keyType and name. ok is false when t has no such key.
 func (t Table) KeyColumns(keyType, name string) (cols []string, ok bool) {
-	if keyType == "PRIMARY KEY" {
+	if keyType == "PRIMARY_KEY" {
 		if name != "" {
 			return nil, false
 		}

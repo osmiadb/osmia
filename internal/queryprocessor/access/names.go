@@ -17,11 +17,11 @@ import (
 
 // The kinds of the keys that a read uses, as EXPLAIN shows them.
 const (
-	KeyTypePrimaryKey = "PRIMARY KEY"
+	KeyTypePrimaryKey = "PRIMARY_KEY"
 	KeyTypeUnique     = "UNIQUE"
 	KeyTypeIndex      = "INDEX"
 	KeyTypeRef        = "REF"
-	KeyTypeTimeIndex  = "TIME INDEX"
+	KeyTypeTimeIndex  = "TIME_INDEX"
 )
 
 // KeyName returns the kind of the key k of the table def, as EXPLAIN shows

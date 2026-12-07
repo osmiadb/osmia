@@ -142,23 +142,85 @@ func TestExplainOfAScheduledEmitAndOfACancel(t *testing.T) {
 	}
 }
 
-// Each event that an EMIT of a transaction gave a name holds the name for
-// the later EMITs of the transaction, whatever its time: no event of the
-// transaction is visible before the commit. The commit decides the time.
-func TestAnEventOfTheTransactionHoldsItsName(t *testing.T) {
+// An event of a transaction that is visible at the commit holds no name:
+// VISIBLE AT a time that is not after the transaction time, such as NOW(),
+// and VISIBLE AFTER a period of 0 or less. A later EMIT of the transaction
+// with the name emits its event, and that event, which stays scheduled,
+// holds the name after the commit.
+func TestAnEventOfTheTransactionThatIsVisibleAtTheCommitHoldsNoName(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM s"))
-	_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{
-		step("EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z' NAMED 'p'"),
-		step("EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'p'"),
-	}, nil, nil)
-	wantReason(t, "the second EMIT of a name in a transaction", err, reasons.NamedEventExists)
-	if res := batch(t, l, step("EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z' NAMED 'p'")); res[0].Count != 1 {
-		t.Fatalf("the EMIT of a visible event with the name has the count %d, want 1", res[0].Count)
+	scheduled := func(name string) Step {
+		return step("EMIT INTO s TYPE 'scheduled' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED ?", types.StringValue(name))
 	}
-	if res := batch(t, l, step("EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'p'")); res[0].Count != 1 {
-		t.Errorf("the EMIT of the name of a visible event has the count %d, want 1", res[0].Count)
+	var steps []Step
+	names := []string{"past", "now", "zero", "negative"}
+	for i, visibility := range []string{"VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z'", "VISIBLE AT NOW()", "VISIBLE AFTER INTERVAL '0 seconds'", "VISIBLE AFTER INTERVAL '-1 hour'"} {
+		steps = append(steps, step("EMIT INTO s TYPE 'visible' PAYLOAD X'' "+visibility+" NAMED ?", types.StringValue(names[i])), scheduled(names[i]))
+	}
+	res, err := l.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range res {
+		if r.Count != 1 {
+			t.Errorf("%s has the count %d, want 1", steps[i].SQL, r.Count)
+		}
+	}
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s WHERE type = 'visible'"); n != len(names) {
+		t.Errorf("the stream has %d visible events of the type visible, want %d", n, len(names))
+	}
+	for _, name := range names {
+		_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{scheduled(name)}, nil, nil)
+		wantReason(t, "an EMIT of the name "+name+" of the scheduled event", err, reasons.NamedEventExists)
+	}
+}
+
+// An event of a transaction whose VISIBLE AT is after the transaction time
+// holds its name for the later EMITs of the transaction, also when the
+// commit comes after that time and makes the event visible at once: the
+// transaction cannot know the commit time. The later EMIT fails with
+// NAMED_EVENT_EXISTS, or with ON CONFLICT IGNORE emits no event, and the
+// commit, where the Adjudicator would find the name free, agrees with the
+// results of the statements.
+func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
+	e := newEnv(t, true)
+	c := &fixedClock{t0}
+	l := e.start(t, c)
+	batch(t, l, step("CREATE STREAM s"))
+	first := step("EMIT INTO s TYPE 'first' PAYLOAD X'' VISIBLE AT NOW() + INTERVAL '1 minute' NAMED 'p'")
+	second := "EMIT INTO s TYPE 'second' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'p'"
+	err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		if _, err := it.Execute(first); err != nil {
+			return Rollback, err
+		}
+		_, err := it.Execute(step(second))
+		return Commit, err
+	})
+	wantReason(t, "the second EMIT of the name", err, reasons.NamedEventExists)
+	var it *Interactive
+	err = l.Transaction(t.Context(), Begin{}, func(i *Interactive) (End, error) {
+		it = i
+		if _, err := i.Execute(first); err != nil {
+			return Rollback, err
+		}
+		res, err := i.Execute(step(second + " ON CONFLICT IGNORE"))
+		if err == nil && res.Count != 0 {
+			t.Errorf("the second EMIT of the name with ON CONFLICT IGNORE has the count %d, want 0", res.Count)
+		}
+		c.now = t0.Add(2 * time.Minute)
+		return Commit, err
+	})
+	if err != nil {
+		t.Fatalf("the commit after the time of the first event = %v, want nil", err)
+	}
+	emitted := it.Emitted()
+	if len(emitted) != 1 || !emitted[0].VisibleAt.Equal(emitted[0].EmittedAt) {
+		t.Errorf("the commit gave %+v, want the first event alone, visible at the commit", emitted)
+	}
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
+		t.Errorf("the stream has %d visible events, want the first one", n)
 	}
 }
 

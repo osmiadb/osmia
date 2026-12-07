@@ -34,18 +34,29 @@ import (
 // conflicts: whether its tenant has a scheduled event with that name in the
 // Stream. It reads the key of the name on its snapshot, and counts its own
 // operations before the EMIT: an event that an earlier EMIT gave the name
-// holds it, and a CANCEL of an event releases the name of the event. A
-// TRUNCATE STREAM or a PURGE TENANT of the transaction releases no name, as
-// the reads of the transaction see no effect of them. An EMIT that conflicts
-// fails with NAMED_EVENT_EXISTS, or, when its schedule ignores the conflict,
-// emits nothing: the request has no operation for it. The read of the key
-// makes a commit after the snapshot that adds, cancels, or makes visible an
-// event with the name a conflict of the transaction. Only an EMIT adds a
-// name, and a commit that makes events visible before the entry of the
-// request only releases names, so the Adjudicator finds no conflict on the
-// names of the events of the request. The transaction owns the decision:
-// the Adjudicator checks the names again, and a commit where it finds a
-// conflict fails, with NAMED_EVENT_EXISTS or in Finalize.
+// holds it when the event can still be scheduled at the commit, and a
+// CANCEL of an event releases the name of the event. The commit time is not
+// before the transaction time, so an event whose VISIBLE AFTER is 0 or
+// less, or whose VISIBLE AT is not after the transaction time, is visible at
+// the commit, and holds no name. An event whose VISIBLE AT is after the
+// transaction time holds its name, also when the commit comes after that
+// time and makes the event visible at once: the transaction cannot know the
+// commit time, and takes the stricter answer. A TRUNCATE STREAM or a PURGE
+// TENANT of the transaction releases no name, as the reads of the
+// transaction see no effect of them. An EMIT that conflicts fails with
+// NAMED_EVENT_EXISTS, or, when its schedule ignores the conflict, emits
+// nothing: the request has no operation for it. The read of the key makes a
+// commit after the snapshot that adds, cancels, or makes visible an event
+// with the name a conflict of the transaction. Only an EMIT adds a name, a
+// commit that makes events visible before the entry of the request only
+// releases names, and an event of the request that holds no name in the
+// transaction is visible at the commit, so the Adjudicator finds no conflict
+// on the names of the events of the request. The transaction owns the
+// decision: the Adjudicator checks the names again, and a commit where it
+// finds a conflict fails, with NAMED_EVENT_EXISTS or in Finalize. Where the
+// transaction found a conflict that the Adjudicator would not find, the
+// request has no event of the EMIT, so the Adjudicator has nothing to
+// disagree with.
 //
 // The receipt of a scheduled event is known at the EMIT: it holds the
 // Stream, the ID and the tenant of the event, and the token of its
@@ -124,7 +135,8 @@ type Emitted struct {
 // When e has a name that a scheduled event of its tenant in the Stream has,
 // as t sees it, Emit fails with NAMED_EVENT_EXISTS, or, when sch ignores the
 // conflict, returns Ignored and adds nothing. The check records the read of
-// the key of the name, with no source.
+// the key of the name, with no source. The event holds its name for the
+// later EMITs of t when sch can leave it scheduled at the commit.
 func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
 	tn := eventTenant(e.HasTenant, e.Tenant)
 	var nameKey, idKey []byte
@@ -159,7 +171,7 @@ func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch 
 		return Emitted{}, err
 	}
 	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, event: e, schedule: sch})
-	if e.HasName {
+	if e.HasName && t.mayBeScheduled(sch) {
 		if t.names.named == nil {
 			t.names.named = map[string]string{}
 		}
@@ -168,6 +180,20 @@ func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch 
 	t.emits++
 	t.streamBytes += int64(size)
 	return Emitted{Index: t.emits - 1, Receipt: receipt}, nil
+}
+
+// mayBeScheduled reports whether an event with the schedule sch can still be
+// scheduled at the commit of t: whether its visible_at can be after the
+// commit time. The commit time is not before the transaction time.
+func (t *Tx) mayBeScheduled(sch commitrequest.Schedule) bool {
+	switch sch.Kind {
+	case commitrequest.ScheduleAt:
+		return sch.AtMicros > t.Time().UnixMicro()
+	case commitrequest.ScheduleAfter:
+		return sch.AfterMicros > 0
+	case commitrequest.ScheduleNone:
+	}
+	return false
 }
 
 // nameTaken reports whether a scheduled event of the tenant tn of the Stream

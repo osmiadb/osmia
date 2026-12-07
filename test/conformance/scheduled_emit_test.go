@@ -169,7 +169,9 @@ func TestTheValuesOfAScheduledEmit(t *testing.T) {
 // ON CONFLICT IGNORE, it emits no event: its count is 0, and RETURNING
 // returns no row. The check counts the EMITs and the CANCELs of the
 // transaction, and the events of one EMIT ... FROM. A visible event holds no
-// name.
+// name, and neither does an event of the transaction that is visible at the
+// commit: with VISIBLE AT a past time or NOW(), or VISIBLE AFTER a period of
+// 0 or less.
 func TestANamedEventIsUniqueAmongTheScheduledEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -206,6 +208,18 @@ func TestANamedEventIsUniqueAmongTheScheduledEvents(t *testing.T) {
 			cl.emitIn(t, "", sqlStep("INSERT INTO keys (id, name) VALUES (1, 'k'), (2, 'k'), (3, 'j')"))
 			from := cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'from' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED name ON CONFLICT IGNORE FROM keys ORDER BY id RETURNING type"))[0]
 			check("an EMIT ... FROM whose rows have one name twice", from, typeRows("from", "from"))
+
+			var steps []*osmiav1.SqlStep
+			for i, visibility := range []string{"VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z'", "VISIBLE AT NOW()", "VISIBLE AFTER INTERVAL '0 seconds'", "VISIBLE AFTER INTERVAL '-1 hour'"} {
+				name := "visible-" + strconv.Itoa(i)
+				steps = append(steps, sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'' "+visibility+" NAMED ? RETURNING type", stringValue(name)), named("ev", name, ""))
+			}
+			for i, r := range cl.emitIn(t, "", steps...) {
+				check("the EMIT "+strconv.Itoa(i)+" of a transaction with events visible at the commit", r, one)
+			}
+			for i := range 4 {
+				cl.failsIn(t, "", exists, named("ev", "visible-"+strconv.Itoa(i), ""))
+			}
 
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'past' PAYLOAD X'' VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z' NAMED 'gone'"))
 			check("the name of a visible event", cl.emitIn(t, "", named("ev", "gone", ""))[0], one)

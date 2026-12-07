@@ -2,6 +2,7 @@ package txn
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -218,5 +219,35 @@ func TestTheCommitFailsWhenTheAdjudicatorIgnoresAnEvent(t *testing.T) {
 	}
 	if _, err := finalize(commitrequest.Finalized{Emits: []commitrequest.AssignedEmit{{Ignored: true}}}); err == nil {
 		t.Error("a Finalize of an ignored event did not fail")
+	}
+}
+
+// An event of the transaction holds its name only when it can still be
+// scheduled at the commit. The commit time is not before the transaction
+// time, so an event whose VISIBLE AT is not after the transaction time, or
+// whose VISIBLE AFTER is 0 or less, is visible at the commit, and a later
+// EMIT of the transaction finds its name free.
+func TestOnlyAnEventThatCanStayScheduledHoldsItsName(t *testing.T) {
+	tx := New(newSnapshot(7), &counter{}, request(t))
+	now := tx.Time().UnixMicro()
+	for i, c := range []struct {
+		sch   commitrequest.Schedule
+		holds bool
+	}{
+		{commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: now - 1}, false},
+		{commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: now}, false},
+		{commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: now + 1}, true},
+		{commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: -1}, false},
+		{commitrequest.Schedule{Kind: commitrequest.ScheduleAfter}, false},
+		{commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1}, true},
+	} {
+		name := fmt.Sprintf("n%d", i)
+		if _, err := tx.Emit(1, "public.s", logentry.StreamEvent{EventID: [16]byte{byte(2 * i)}, Type: "e", HasName: true, Name: name}, c.sch, 10); err != nil {
+			t.Fatal(err)
+		}
+		got, err := tx.Emit(1, "public.s", logentry.StreamEvent{EventID: [16]byte{byte(2*i + 1)}, Type: "e", HasName: true, Name: name}, scheduled(1, true), 10)
+		if err != nil || got.Ignored != c.holds {
+			t.Errorf("an EMIT of the name of an event with the schedule %+v = %+v, %v, want Ignored %t", c.sch, got, err, c.holds)
+		}
 	}
 }

@@ -157,7 +157,7 @@ func checkModel(t *testing.T, label string, b *RoaringBitmap, m model) {
 	for lo, hi := range b.Ranges() {
 		got = append(got, interval{lo, hi})
 	}
-	if !slices.Equal(got, m) && !(len(got) == 0 && len(m) == 0) {
+	if !slices.Equal(got, m) {
 		t.Fatalf("%s: Ranges = %v, want %v", label, got, m)
 	}
 	if got, want := b.Cardinality(), m.count(0, math.MaxUint64); got != want {
@@ -316,7 +316,7 @@ func FuzzRoaringMatchesAModel(f *testing.F) {
 					want = append(want, v)
 				}
 			}
-			if !slices.Equal(forward, want) && !(len(forward) == 0 && len(want) == 0) {
+			if !slices.Equal(forward, want) {
 				t.Fatalf("All gives %d row IDs, want %d", len(forward), len(want))
 			}
 			var backward []uint64
@@ -324,7 +324,7 @@ func FuzzRoaringMatchesAModel(f *testing.F) {
 				backward = append(backward, v)
 			}
 			slices.Reverse(want)
-			if !slices.Equal(backward, want) && !(len(backward) == 0 && len(want) == 0) {
+			if !slices.Equal(backward, want) {
 				t.Fatalf("Backward gives %d row IDs, want %d", len(backward), len(want))
 			}
 		}
@@ -357,7 +357,7 @@ func FuzzDecodeRoaring(f *testing.F) {
 			return
 		}
 		checkForm(t, "decoded", got)
-		if enc := got.Encode(); !bytes.Equal(enc, data) && !(len(enc) == 0 && len(data) == 0) {
+		if enc := got.Encode(); !bytes.Equal(enc, data) {
 			t.Fatalf("the bytes %x decode to a bitmap that encodes to %x", data, enc)
 		}
 	})

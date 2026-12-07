@@ -90,10 +90,10 @@ var stateItems = []stateItem{
 		field: "streams",
 		read:  readStreams,
 		change: func(t *testing.T, _ *Machine, fsys vfs.FS) {
-			// The second event of stream 3 is "e1", after the record of
-			// "e0" in the first segment. A record of the same size with a
-			// good checksum takes its place.
-			writeRecord(t, fsys, "state/streams/00000000000000000003/00000000000000000000.seg", 14, "f1")
+			// The second event of stream 3 is "e1", after the header of
+			// the first segment and the record of "e0". A record of the
+			// same position and size with a good checksum takes its place.
+			writeRecord(t, fsys, "state/streams/00000000000000000003/00000000000000000000-00000000.seg", 32+18, 1, "f1")
 		},
 	},
 }
@@ -298,13 +298,14 @@ func appendEvents(t *testing.T, m *Machine, id, position uint64, events ...strin
 	}
 }
 
-// writeRecord writes the record of the event at the offset off of the
-// segment at path: its length, its checksum, and its bytes.
-func writeRecord(t *testing.T, fsys vfs.FS, path string, off int64, event string) {
+// writeRecord writes the record of the event at the position pos at the
+// offset off of the segment at path: the position, the length, the bytes,
+// and the checksum.
+func writeRecord(t *testing.T, fsys vfs.FS, path string, off int64, pos uint64, event string) {
 	t.Helper()
-	record := binary.BigEndian.AppendUint64(nil, uint64(len(event)))
-	sum := crc32.Update(crc32.Checksum(record, crc32.MakeTable(crc32.Castagnoli)), crc32.MakeTable(crc32.Castagnoli), []byte(event))
-	record = append(binary.BigEndian.AppendUint32(record, sum), event...)
+	record := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(nil, pos), uint32(len(event)))
+	record = append(record, event...)
+	record = binary.BigEndian.AppendUint32(record, crc32.Checksum(record, crc32.MakeTable(crc32.Castagnoli)))
 	f, err := fsys.OpenReadWrite(path)
 	if err != nil {
 		t.Fatalf("OpenReadWrite: %v", err)

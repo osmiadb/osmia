@@ -3,50 +3,66 @@
 //
 // The data in the directory of a Store has this shape:
 //
-//	<dir>/<stream>/<first>.seg
+//	<dir>/<stream>/<first>-<gen>.seg
 //
 // <stream> is the ID of a stream, and <first> is the position of the first
 // event of the segment. Both are decimal numbers of 20 digits, so that the
-// names sort in the order of the numbers. The positions of a stream start at
-// 0, and each event gets the position after the one before it. The end of a
-// stream is the position after its last event. A segment holds the events of
-// the positions from its first one, one after another. Only the last segment
-// of a stream gets new events, and a segment ends when the next event does
-// not fit in its size.
-//
-// A segment is a list of records, one for each event:
-//
-//	length   8 bytes, big endian: the length of the event
-//	checksum 4 bytes, big endian: the CRC-32C of length and the event
-//	event    the bytes of the event
+// names sort in the order of the numbers. <gen> is the generation of the
+// file of the segment, a hexadecimal number of 8 digits: a compaction
+// writes the next generation. The positions of a stream start at 0, and
+// each event gets the position after the one before it. The end of a stream
+// is the position after its last event. A segment holds the events of the
+// positions from its first one up to its end. Only the last segment of a
+// stream gets new events, and a segment ends when the next event does not
+// fit in its size. The format of a segment file is in segment.go: a header,
+// and then a record of each event, which starts with its position.
 //
 // # Reads by position
 //
-// The Store keeps, for each segment, a sparse index of its records: the
-// index and the offset of the first record that starts at or after each
-// 4 KiB of the segment. Open and Append build it, so it costs at most 8 bytes
-// for each 4 KiB of a segment. ReadPosition finds the segment of a position
-// by a binary search of the segments, then the nearest entry of the index
-// before the record, and reads at most 4 KiB of records from there, without
-// a lock of the Store held during the read.
+// The Store keeps, for each segment file, a sparse index of its records: the
+// position and the offset of the first record that starts at or after each
+// 4 KiB of the file. Open, Append, and a compaction build it, so it costs at
+// most 8 bytes for each 4 KiB of a file. ReadPosition finds the segment of a
+// position by a binary search of the segments, then the nearest entry of the
+// index before the record by a binary search of the index, and reads at most
+// 4 KiB of records from there, without a lock of the Store held during the
+// read. A file of generation 0 holds every position of its segment, one
+// after another, so the index of a record is its position less the first
+// one.
 //
-// # Deletion and retirement
+// # Deletion, retirement, and compaction
 //
 // Delete deletes positions of a stream, or drops the whole stream, at the
 // LSN of the entry of the owner that deletes them. The bytes of a deleted
 // event stay in their segment, because a snapshot of the owner at an
 // earlier LSN can still read them. The Store keeps the deleted positions of
-// each stream as runs (Positions), and the number of the positions of each
-// segment that are not deleted. A segment whose positions are all deleted is
-// retired at the LSN of the deletion that deleted its last position. The
-// last segment of a stream is never retired, because it gets the next
-// events.
+// each stream in a bitmap.RoaringBitmap, whose size grows with the gaps
+// between the deleted positions and not with their number, and the number
+// of the positions of each segment that are not deleted, its live count.
+// A segment whose positions are all deleted is retired at the LSN of the
+// deletion that deleted its last position. A segment that is not the last
+// one, with live events in fewer than half of its records, is compactable
+// from the LSN of the deletion that made it so. The last segment of a
+// stream is never retired or compacted, because it gets the next events.
 //
 // Reclaim removes the file of each retired segment, and the directory of
 // each dropped stream, once two things hold: the durable root of the owner
 // is at the LSN of the retirement or after it, so a start never needs the
 // file again, and no snapshot of the owner reads the state before that LSN.
 // Segments retire in any order, and Reclaim removes them in any order.
+//
+// Reclaim also compacts each compactable segment whose LSN is ready in the
+// same way: it writes the next generation of its file with the records that
+// are not deleted, and names in its header the end of the segment and the
+// LSN of the last deletion of a position of the segment, the compacted LSN.
+// It reads and writes in steps of 64 KiB without the lock of the Store, so
+// that the Appends and the reads go on; it syncs the new file, renames it to
+// its name, and syncs the directory. The file of the generation before stays
+// until the compacted LSN is ready: a snapshot before that LSN, and a start
+// at a root before it, read the deleted events that the new file left out.
+// A segment compacts again only after that file is gone, so a segment has at
+// most two files. So the disk holds at most about twice the bytes of the
+// live events of a stream, besides its last segment.
 //
 // A drop frees the ID of the stream at once: the stream then has no
 // position, as a stream that never got an event, whether or not Reclaim
@@ -63,10 +79,12 @@
 // A write to a segment is durable only after Sync. The Store keeps no record
 // of what is durable. The owner keeps, in the root of its durable state, the
 // end and the deleted positions of each stream (StreamRoot). Before Open, it
-// calls Cut with those roots, and Cut makes the files hold exactly what the
-// roots name: it removes what a crash left after an end, and the segments
-// that retired before the crash. A position that the root does not name as
-// deleted must be in a segment.
+// calls Cut with those roots and their LSN, and Cut makes the files hold
+// exactly what the roots name: it removes what a crash left after an end,
+// the segments that retired before the crash, and the files that a
+// compaction left behind, and it goes back to the generation before a
+// compaction whose compacted LSN is after the root. A position that the root
+// does not name as deleted must be in a segment file.
 //
 // The errors of the disk have a mark: a write, a sync, or a removal that
 // fails has diskerr.ErrWriteFailed, and a segment that the Store cannot read
@@ -86,11 +104,11 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -108,9 +126,13 @@ const smallSegmentSize = 1 << 10
 // index.
 const maxSegmentSize = 1 << 31
 
-// sceneSegmentStarted is the scene of a new segment of a stream that starts
-// because the next event does not fit in the last segment.
-const sceneSegmentStarted = "stream_segment_started"
+// The scenes of the Stream layer: a new segment of a stream that starts
+// because the next event does not fit in the last segment, and a segment
+// that a compaction rewrote without its deleted events.
+const (
+	sceneSegmentStarted   = "stream_segment_started"
+	sceneSegmentCompacted = "stream_segment_compacted"
+)
 
 // Options are the options of a Store.
 type Options struct {
@@ -125,7 +147,7 @@ type Options struct {
 // end.
 type StreamRoot struct {
 	End     uint64
-	Deleted Positions
+	Deleted bitmap.RoaringBitmap
 }
 
 // ErrClosed is the error of a Store after Close.
@@ -133,26 +155,22 @@ var ErrClosed = errors.New("the stream store is closed")
 
 // ErrNotFound is in the chain of the error of ReadPosition for a position
 // that the stream does not hold: a position at its end or after it, a
-// deleted position whose segment Reclaim removed, or a position of a stream
-// that the Store does not have.
+// deleted position whose segment Reclaim removed or compacted, or a position
+// of a stream that the Store does not have.
 var ErrNotFound = errors.New("the stream store does not hold the position")
 
-// headerSize is the size of the length and the checksum of a record.
-const headerSize = 12
-
-// readBufferSize is the size of the buffer that reads a segment.
+// readBufferSize is the size of the buffer that reads a segment, and of the
+// steps of the writes of a compaction.
 const readBufferSize = 64 << 10
-
-// segmentSuffix ends the name of each segment file.
-const segmentSuffix = ".seg"
 
 // crcTable is the table of CRC-32C.
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // Store is the Stream layer in one directory. Its methods are safe for
 // concurrent use: one method runs at a time, and a method waits for the one
-// that runs, except the reads of ReadPosition, which run without the lock.
-// So a Sync can run on another goroutine than the Appends.
+// that runs, except the reads of ReadPosition and the reads and writes of a
+// compaction in Reclaim, which run without the lock. So a Sync can run on
+// another goroutine than the Appends.
 //
 // When a write, a sync, or a removal fails, the Store breaks, because the
 // files can then hold a part of the change. Every later method returns the
@@ -161,6 +179,11 @@ type Store struct {
 	fs          vfs.FS
 	dir         string
 	segmentSize int64
+
+	// reclaiming lets one Reclaim run at a time, and makes Close wait for
+	// the compaction that a Reclaim runs without mu. A method that holds it
+	// takes mu after it.
+	reclaiming sync.Mutex
 
 	// mu guards the fields below.
 	mu sync.Mutex
@@ -173,9 +196,9 @@ type Store struct {
 	// rootDirty says that a stream directory was made or removed since the
 	// last Sync.
 	rootDirty bool
-	// nextReclaim is the lowest LSN of retirement or drop of a segment or a
-	// stream that Reclaim can remove, or noReclaim when there is none. So
-	// Reclaim returns at once while it is not ready.
+	// nextReclaim is the lowest LSN at which Reclaim can remove or compact
+	// something, or noReclaim when there is nothing. So Reclaim returns at
+	// once while it is not ready.
 	nextReclaim logentry.LSN
 	closed      bool
 	broken      error
@@ -184,7 +207,7 @@ type Store struct {
 // noReclaim is the nextReclaim of a Store with nothing to remove.
 const noReclaim = logentry.LSN(math.MaxUint64)
 
-// mayReclaim notes that Reclaim can remove something at lsn.
+// mayReclaim notes that Reclaim can remove or compact something at lsn.
 func (s *Store) mayReclaim(lsn logentry.LSN) { s.nextReclaim = min(s.nextReclaim, lsn) }
 
 // stream is one stream of a Store.
@@ -194,7 +217,7 @@ type stream struct {
 	// end is the position after the last event.
 	end uint64
 	// deleted holds the deleted positions.
-	deleted Positions
+	deleted bitmap.RoaringBitmap
 	// segments holds the segments in the order of their positions. A range
 	// of positions between two segments has no segment, because Reclaim
 	// removed its segments, and all of its positions are deleted.
@@ -208,49 +231,70 @@ type stream struct {
 	dirDirty bool
 }
 
-// segment is one segment file of a stream.
+// segment is one segment of a stream: the positions from first up to end.
 type segment struct {
-	path  string
-	first uint64
-	count uint64
-	// size is the size of the file: the records of its count events.
-	size int64
-	// marks is the sparse index of the records.
-	marks []mark
+	first, end uint64
+	// file is the file of the latest generation, and prev the file of the
+	// generation before, which a compaction keeps for the reads at LSNs
+	// before file.compacted, or nil.
+	file *segFile
+	prev *segFile
 	// live is the number of its positions that are not deleted, and
 	// retired the LSN at which live became 0.
 	live    uint64
 	retired logentry.LSN
-	// file is open for writing, or nil. Only the last segment and the
-	// segments that wait for Sync are open.
-	file vfs.File
+	// compactLSN is the LSN at which the segment became compactable, and
+	// lastDelete the LSN of the last deletion of one of its positions since
+	// the Store opened, or 0.
+	compactLSN logentry.LSN
+	lastDelete logentry.LSN
+	// w is open for writing, or nil. Only the last segment and the segments
+	// that wait for Sync are open.
+	w vfs.File
 	// dirty says that the file changed since the last Sync.
 	dirty bool
 }
 
-// markEvery is the distance in bytes between the entries of the sparse
-// index of a segment.
-const markEvery = 4 << 10
-
-// mark is one entry of the sparse index of a segment: the record with the
-// index index in the segment starts at offset, and no record between the
-// mark before it and this one starts markEvery bytes or more after that
-// mark.
-type mark struct {
-	index, offset uint32
-}
-
-// addRecord adds the record of the index index that starts at offset to the
-// sparse index of seg.
-func (seg *segment) addRecord(index uint64, offset int64) {
-	if n := len(seg.marks); n > 0 && offset < int64(seg.marks[n-1].offset)+markEvery {
-		return
-	}
-	seg.marks = append(seg.marks, mark{index: uint32(index), offset: uint32(offset)})
+// segFile is one file of a segment.
+type segFile struct {
+	path string
+	gen  uint32
+	// size is the size of the file: its header and its records.
+	size int64
+	// records is the number of its records.
+	records uint64
+	// marks is the sparse index of the records.
+	marks []mark
+	// compacted is the compacted LSN of the header, or 0 for generation 0.
+	compacted logentry.LSN
 }
 
 // holds reports whether pos is one of the positions of seg.
-func (seg *segment) holds(pos uint64) bool { return pos >= seg.first && pos-seg.first < seg.count }
+func (seg *segment) holds(pos uint64) bool { return pos >= seg.first && pos < seg.end }
+
+// compactable reports whether fewer than half of the records of the file of
+// seg are live, and some are.
+func (seg *segment) compactable() bool { return seg.live > 0 && seg.live*2 < seg.file.records }
+
+// markEvery is the distance in bytes between the entries of the sparse
+// index of a segment file.
+const markEvery = 4 << 10
+
+// mark is one entry of the sparse index of a segment file: the record of the
+// position first + delta starts at offset, and no record between the mark
+// before it and this one starts markEvery bytes or more after that mark.
+type mark struct {
+	delta, offset uint32
+}
+
+// addRecord adds the record of the position first + delta that starts at
+// offset to the sparse index of f.
+func (f *segFile) addRecord(delta uint64, offset int64) {
+	if n := len(f.marks); n > 0 && offset < int64(f.marks[n-1].offset)+markEvery {
+		return
+	}
+	f.marks = append(f.marks, mark{delta: uint32(delta), offset: uint32(offset)})
+}
 
 // lastSegment returns the last segment of st, or nil.
 func (st *stream) lastSegment() *segment {
@@ -271,10 +315,12 @@ func (st *stream) segmentOf(pos uint64) int {
 
 // Open opens the Store in the directory dir on fsys, and makes the directory
 // when it does not exist. roots names the end and the deleted positions of
-// each stream, as Cut cut the files back to them. Open reads every segment,
-// and fails when a segment does not hold whole events with good checksums,
-// when a directory is not a stream of roots, or when a position before the
-// end of a stream that roots does not name as deleted is in no segment.
+// each stream, as Cut cut the files back to them. Open reads every segment
+// file, and fails when a file does not hold whole events with good
+// checksums at the positions of its segment, when a directory is not a
+// stream of roots, when a segment has two files or a file that a compaction
+// left behind, or when a position before the end of a stream that roots
+// does not name as deleted is in no segment file.
 func Open(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, opts Options) (*Store, error) {
 	s := &Store{fs: fsys, dir: dir, segmentSize: opts.SegmentSize, streams: map[uint64]*stream{}, nextReclaim: noReclaim}
 	if s.segmentSize <= 0 {
@@ -305,8 +351,12 @@ func Open(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, opts Options) (*
 		}
 		s.streams[id] = st
 		for i, seg := range st.segments {
-			if seg.live == 0 && i < len(st.segments)-1 {
+			switch {
+			case i == len(st.segments)-1:
+			case seg.live == 0:
 				s.mayReclaim(seg.retired)
+			case seg.compactable():
+				s.mayReclaim(seg.compactLSN)
 			}
 		}
 	}
@@ -315,60 +365,121 @@ func Open(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, opts Options) (*
 		if _, ok := s.streams[id]; ok || root.End == 0 {
 			continue
 		}
-		if err := checkGap(id, root, 0, root.End); err != nil {
+		if err := checkGap(id, &root, 0, root.End); err != nil {
 			return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
 		}
-		s.streams[id] = &stream{id: id, dir: filepath.Join(dir, formatNumber(id)), end: root.End, deleted: root.Deleted.Clone()}
+		s.streams[id] = &stream{id: id, dir: filepath.Join(dir, formatNumber(id)), end: root.End, deleted: *root.Deleted.Clone()}
 	}
 	return s, nil
 }
 
 // load reads the segments of the stream id in the directory path, whose
-// root is root.
+// root is root. A compactable segment is compactable from LSN 0: its deleted
+// positions are in the root.
 func (s *Store) load(id uint64, path string, root StreamRoot) (*stream, error) {
-	st := &stream{id: id, dir: path, dirExists: true, end: root.End, deleted: root.Deleted.Clone()}
+	st := &stream{id: id, dir: path, dirExists: true, end: root.End, deleted: *root.Deleted.Clone()}
 	names, err := s.fs.List(path)
 	if err != nil {
 		return nil, diskerr.Corrupted(err)
 	}
-	var next uint64
+	type named struct {
+		name  string
+		first uint64
+		gen   uint32
+	}
+	var files []named
 	for _, name := range names {
-		first, ok := parseSegmentName(name)
+		first, gen, ok := parseSegmentName(name)
 		if !ok {
 			return nil, diskerr.Corrupted(fmt.Errorf("stream %d has the file %q, which is not a segment", id, name))
 		}
-		if first < next {
-			return nil, diskerr.Corrupted(fmt.Errorf("segment %s of stream %d starts at position %d, and the segment before it ends at position %d", name, id, first, next))
+		if n := len(files); n > 0 && files[n-1].first == first {
+			return nil, diskerr.Corrupted(fmt.Errorf("stream %d has two files of the segment at position %d", id, first))
 		}
-		if err := checkGap(id, root, next, first); err != nil {
-			return nil, err
-		}
-		seg := &segment{path: filepath.Join(path, name), first: first}
-		info, err := s.fs.Stat(seg.path)
-		if err != nil {
-			return nil, diskerr.Corrupted(err)
-		}
-		seg.size = info.Size()
-		if seg.count, err = s.read(seg, true, func(uint64, []byte) error { return nil }); err != nil {
-			return nil, err
-		}
-		if seg.count > root.End-first || first >= root.End {
-			return nil, diskerr.Corrupted(fmt.Errorf("segment %s of stream %d holds %d events from position %d, after the end %d of the stream", name, id, seg.count, first, root.End))
-		}
-		seg.live = seg.count - root.Deleted.CountIn(first, first+seg.count)
-		st.segments = append(st.segments, seg)
-		next = first + seg.count
+		files = append(files, named{name, first, gen})
 	}
-	if err := checkGap(id, root, next, root.End); err != nil {
+	var next uint64
+	for i, f := range files {
+		if f.first < next {
+			return nil, diskerr.Corrupted(fmt.Errorf("segment %s of stream %d starts at position %d, and the segment before it ends at position %d", f.name, id, f.first, next))
+		}
+		if f.first >= root.End {
+			return nil, diskerr.Corrupted(fmt.Errorf("segment %s of stream %d starts at position %d, at the end %d of the stream or after it", f.name, id, f.first, root.End))
+		}
+		if err := checkGap(id, &root, next, f.first); err != nil {
+			return nil, err
+		}
+		limit := root.End
+		if i+1 < len(files) {
+			limit = files[i+1].first
+		}
+		seg, err := s.loadSegment(id, filepath.Join(path, f.name), f.first, f.gen, limit, &root)
+		if err != nil {
+			return nil, err
+		}
+		st.segments = append(st.segments, seg)
+		next = seg.end
+	}
+	if err := checkGap(id, &root, next, root.End); err != nil {
 		return nil, err
 	}
 	return st, nil
 }
 
+// loadSegment reads the file of the generation gen at path of the segment
+// of the stream id whose first position is first, and which ends at limit or
+// before it.
+func (s *Store) loadSegment(id uint64, path string, first uint64, gen uint32, limit uint64, root *StreamRoot) (*segment, error) {
+	info, err := s.fs.Stat(path)
+	if err != nil {
+		return nil, diskerr.Corrupted(err)
+	}
+	file := &segFile{path: path, gen: gen, size: info.Size()}
+	seg := &segment{first: first, end: limit, file: file}
+	f, err := s.fs.Open(path)
+	if err != nil {
+		return nil, diskerr.Corrupted(err)
+	}
+	h, err := readSegmentHeader(f, file.size, gen)
+	if err == nil {
+		file.compacted = h.compacted
+		if gen > 0 {
+			if h.end <= first {
+				err = diskerr.Corrupted(fmt.Errorf("the header names the end %d, which is not after the first position %d", h.end, first))
+			}
+			seg.end = min(seg.end, h.end)
+		}
+	}
+	var live uint64
+	if err == nil {
+		err = read(seg.first, seg.end, file, f, true, func(pos uint64, _ []byte) error {
+			if !root.Deleted.Contains(pos) {
+				live++
+			}
+			return nil
+		})
+	}
+	if cerr := closeRead(f); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, fmt.Errorf("segment %s of stream %d: %w", path, id, err)
+	}
+	if gen == 0 {
+		seg.end = first + file.records
+	}
+	seg.live = live
+	// The positions of the segment that its file left out are deleted.
+	if want := seg.end - seg.first - root.Deleted.CountRange(seg.first, seg.end); want != live {
+		return nil, diskerr.Corrupted(fmt.Errorf("segment %s of stream %d: %w: the file holds %d of the %d positions from %d up to %d that are not deleted", path, id, ErrMissingData, live, want, seg.first, seg.end))
+	}
+	return seg, nil
+}
+
 // checkGap fails, with ErrMissingData, when a position of the stream id
-// from lo up to hi, which no segment holds, is not deleted in root.
-func checkGap(id uint64, root StreamRoot, lo, hi uint64) error {
-	if lo >= hi || root.Deleted.CountIn(lo, hi) == hi-lo {
+// from lo up to hi, which no segment file holds, is not deleted in root.
+func checkGap(id uint64, root *StreamRoot, lo, hi uint64) error {
+	if lo >= hi || root.Deleted.CountRange(lo, hi) == hi-lo {
 		return nil
 	}
 	return diskerr.Corrupted(fmt.Errorf("stream %d: %w: no segment holds the positions from %d up to %d, and some of them are not deleted", id, ErrMissingData, lo, hi))
@@ -403,7 +514,8 @@ func (s *Store) Len(id uint64) uint64 {
 
 // Root returns the end and a copy of the deleted positions of the stream id,
 // as the root of the owner names them. ok is false for a stream with no
-// position, and for a stream that Delete dropped.
+// position, and for a stream that Delete dropped. The copy costs one step
+// for each entry of the bitmap of the deleted positions.
 func (s *Store) Root(id uint64) (root StreamRoot, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -411,7 +523,7 @@ func (s *Store) Root(id uint64) (root StreamRoot, ok bool) {
 	if !found || st.end == 0 {
 		return StreamRoot{}, false
 	}
-	return StreamRoot{End: st.end, Deleted: st.deleted.Clone()}, true
+	return StreamRoot{End: st.end, Deleted: *st.deleted.Clone()}, true
 }
 
 // check returns the error that every method returns now, or nil.
@@ -431,12 +543,18 @@ func (s *Store) fail(err error) error {
 // Append adds events to the end of the stream id. position is the end of
 // the stream before the first of events: Append writes the events at that
 // fixed position, and fails when the stream has another end. A stream that
-// Delete dropped ends at 0.
+// Delete dropped ends at 0. Append fails, and changes nothing, for an event
+// of more than 4 GiB.
 func (s *Store) Append(id, position uint64, events [][]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
 		return err
+	}
+	for i, ev := range events {
+		if len(ev) > maxEventSize {
+			return fmt.Errorf("append %d events to stream %d at position %d: event %d has %d bytes, more than the %d bytes of a record", len(events), id, position, i, len(ev), int64(maxEventSize))
+		}
 	}
 	st, ok := s.streams[id]
 	if !ok {
@@ -460,25 +578,26 @@ func (s *Store) Append(id, position uint64, events [][]byte) error {
 		if err != nil {
 			return s.fail(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, st.end, diskerr.WriteFailed(err)))
 		}
-		n, size := 0, seg.size
+		n, size := 0, seg.file.size
 		for n < len(events) && (n == 0 || size+recordSize(events[n]) <= s.segmentSize) {
 			size += recordSize(events[n])
 			n++
 		}
-		buf := make([]byte, 0, size-seg.size)
-		for _, ev := range events[:n] {
-			buf = appendRecord(buf, ev)
+		buf := make([]byte, 0, size-seg.file.size)
+		for i, ev := range events[:n] {
+			buf = appendRecord(buf, st.end+uint64(i), ev)
 		}
-		if _, err := seg.file.WriteAt(buf, seg.size); err != nil {
+		if _, err := seg.w.WriteAt(buf, seg.file.size); err != nil {
 			return s.fail(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, st.end, diskerr.WriteFailed(err)))
 		}
-		off := seg.size
+		off := seg.file.size
 		for i, ev := range events[:n] {
-			seg.addRecord(seg.count+uint64(i), off)
+			seg.file.addRecord(seg.file.records+uint64(i), off)
 			off += recordSize(ev)
 		}
-		seg.size = size
-		seg.count += uint64(n)
+		seg.file.size = size
+		seg.file.records += uint64(n)
+		seg.end += uint64(n)
 		seg.live += uint64(n)
 		seg.dirty = true
 		st.end += uint64(n)
@@ -501,7 +620,11 @@ func (s *Store) moveDropped(dir string) error {
 		}
 		d.dir = moved
 		for _, seg := range d.segments {
-			seg.path = filepath.Join(moved, filepath.Base(seg.path))
+			for _, f := range []*segFile{seg.file, seg.prev} {
+				if f != nil {
+					f.path = filepath.Join(moved, filepath.Base(f.path))
+				}
+			}
 		}
 		return syncDir(s.fs, s.dir)
 	}
@@ -510,33 +633,39 @@ func (s *Store) moveDropped(dir string) error {
 
 // appendable returns the segment of st that gets the next record, of next
 // bytes, and opens it for writing. It starts a new segment when the last
-// segment does not end at the end of st, or when the record does not fit in
-// the last segment and that segment has an event.
+// segment does not end at the end of st, when its file is a compaction, or
+// when the record does not fit in the last segment and that segment has an
+// event.
 func (s *Store) appendable(st *stream, next int64) (*segment, error) {
-	if last := st.lastSegment(); last != nil && last.first+last.count == st.end {
-		if last.count == 0 || last.size+next <= s.segmentSize {
-			if last.file == nil {
-				f, err := s.fs.OpenReadWrite(last.path)
+	if last := st.lastSegment(); last != nil && last.end == st.end && last.file.gen == 0 {
+		if last.file.records == 0 || last.file.size+next <= s.segmentSize {
+			if last.w == nil {
+				f, err := s.fs.OpenReadWrite(last.file.path)
 				if err != nil {
 					return nil, err
 				}
-				last.file = f
+				last.w = f
 			}
 			return last, nil
 		}
 		testport.Scene(sceneSegmentStarted)
 		// A segment that waits for Sync stays open, so that Sync can sync
 		// it.
-		if !last.dirty && last.file != nil {
-			if err := last.file.Close(); err != nil {
+		if !last.dirty && last.w != nil {
+			if err := last.w.Close(); err != nil {
 				return nil, err
 			}
-			last.file = nil
+			last.w = nil
 		}
 	}
-	// The last segment becomes one that can retire.
-	if last := st.lastSegment(); last != nil && last.live == 0 {
-		s.mayReclaim(last.retired)
+	// The last segment becomes one that can retire or compact.
+	if last := st.lastSegment(); last != nil {
+		switch {
+		case last.live == 0:
+			s.mayReclaim(last.retired)
+		case last.compactable():
+			s.mayReclaim(last.compactLSN)
+		}
 	}
 	if !st.dirExists {
 		if err := s.fs.Mkdir(st.dir); err != nil {
@@ -545,14 +674,19 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 		st.dirExists = true
 		s.rootDirty = true
 	}
-	seg := &segment{path: filepath.Join(st.dir, formatNumber(st.end)+segmentSuffix), first: st.end}
-	f, err := s.fs.Create(seg.path)
+	seg := &segment{first: st.end, end: st.end, file: &segFile{path: filepath.Join(st.dir, segmentName(st.end, 0))}}
+	f, err := s.fs.Create(seg.file.path)
 	if err != nil {
 		return nil, err
 	}
-	seg.file = f
+	seg.w = f
 	st.segments = append(st.segments, seg)
 	st.dirDirty = true
+	if _, err := f.WriteAt(appendSegmentHeader(nil, segmentHeader{}), 0); err != nil {
+		return nil, err
+	}
+	seg.file.size = segmentHeaderSize
+	seg.dirty = true
 	return seg, nil
 }
 
@@ -561,9 +695,9 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 // drop is true. The ranges are in increasing order, each before the end of
 // the stream. A position that is deleted already stays deleted. After a
 // drop, the stream has no position. A drop of a stream with no position does
-// nothing. Delete changes no file: Reclaim removes the files later. It fails,
-// and changes nothing, when a range is not valid, or when it deletes
-// positions of a stream with no position.
+// nothing. Delete changes no file: Reclaim removes and compacts the files
+// later. It fails, and changes nothing, when a range is not valid, or when
+// it deletes positions of a stream with no position.
 func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry.StreamPosRange) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -588,11 +722,7 @@ func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry
 		}
 	}
 	for _, r := range ranges {
-		for _, added := range st.deleted.add(r.Start, r.End) {
-			if st.retire(added, lsn) {
-				s.mayReclaim(lsn)
-			}
-		}
+		s.deleteRange(st, r, lsn)
 	}
 	if drop {
 		st.dropLSN = lsn
@@ -603,119 +733,36 @@ func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry
 	return nil
 }
 
-// retire takes the newly deleted positions of r from the live counts of
-// the segments of st, and marks each segment whose count becomes 0 as
-// retired at lsn. It reports whether a segment other than the last one
-// retired.
-func (st *stream) retire(r posRun, lsn logentry.LSN) bool {
-	retired := false
-	i := sort.Search(len(st.segments), func(i int) bool { return st.segments[i].first+st.segments[i].count > r.start })
-	for ; i < len(st.segments) && st.segments[i].first < r.end; i++ {
+// deleteRange deletes the positions of r of st at lsn. It takes the newly
+// deleted positions from the live counts of the segments of st, and marks
+// each segment whose count becomes 0 as retired at lsn, and each segment
+// that becomes compactable as compactable from lsn.
+func (s *Store) deleteRange(st *stream, r logentry.StreamPosRange, lsn logentry.LSN) {
+	i := sort.Search(len(st.segments), func(i int) bool { return st.segments[i].end > r.Start })
+	for ; i < len(st.segments) && st.segments[i].first < r.End; i++ {
 		seg := st.segments[i]
-		n := min(r.end, seg.first+seg.count) - max(r.start, seg.first)
-		seg.live -= n
-		if seg.live == 0 {
-			seg.retired = lsn
-			retired = retired || i < len(st.segments)-1
-		}
-	}
-	return retired
-}
-
-// Reclaim removes the file of each retired segment, and the directory of
-// each dropped stream, whose LSN of retirement or drop is durableLSN or
-// before it, and before minOpenViewLSN. durableLSN is the LSN of the durable
-// root of the owner, and minOpenViewLSN the lowest LSN that a snapshot of
-// the owner that is open can read, or a number after every LSN when no
-// snapshot is open. The last segment of a stream that is not dropped stays.
-// Reclaim then syncs the Store, so that the removals are durable.
-func (s *Store) Reclaim(durableLSN, minOpenViewLSN logentry.LSN) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.check(); err != nil {
-		return err
-	}
-	ready := func(lsn logentry.LSN) bool { return lsn <= durableLSN && lsn < minOpenViewLSN }
-	if !ready(s.nextReclaim) {
-		return nil
-	}
-	s.nextReclaim = noReclaim
-	removed := false
-	dropped := s.dropped[:0]
-	for _, st := range s.dropped {
-		if !ready(st.dropLSN) {
-			s.mayReclaim(st.dropLSN)
-			dropped = append(dropped, st)
+		lo, hi := max(r.Start, seg.first), min(r.End, seg.end)
+		n := hi - lo - st.deleted.CountRange(lo, hi)
+		if n == 0 {
 			continue
 		}
-		if err := s.removeStream(st); err != nil {
-			return s.fail(fmt.Errorf("remove the dropped stream %d: %w", st.id, diskerr.WriteFailed(err)))
+		was := seg.compactable()
+		seg.live -= n
+		seg.lastDelete = lsn
+		last := i == len(st.segments)-1
+		switch {
+		case seg.live == 0:
+			seg.retired = lsn
+		case !was && seg.compactable():
+			seg.compactLSN = lsn
+		default:
+			continue
 		}
-		removed = true
-	}
-	clear(s.dropped[len(dropped):])
-	s.dropped = dropped
-	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
-		st := s.streams[id]
-		kept := st.segments[:0]
-		for i, seg := range st.segments {
-			if i == len(st.segments)-1 || seg.live > 0 || !ready(seg.retired) {
-				if i < len(st.segments)-1 && seg.live == 0 {
-					s.mayReclaim(seg.retired)
-				}
-				kept = append(kept, seg)
-				continue
-			}
-			if err := s.removeSegment(st, seg); err != nil {
-				return s.fail(fmt.Errorf("remove the retired segment %s of stream %d: %w", seg.path, id, diskerr.WriteFailed(err)))
-			}
-			removed = true
-		}
-		clear(st.segments[len(kept):])
-		st.segments = kept
-	}
-	if !removed {
-		return nil
-	}
-	if err := s.sync(); err != nil {
-		return s.fail(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(err)))
-	}
-	return nil
-}
-
-// removeSegment closes the file of seg, a segment of st, and removes it.
-func (s *Store) removeSegment(st *stream, seg *segment) error {
-	if seg.file != nil {
-		if err := seg.file.Close(); err != nil {
-			return err
-		}
-		seg.file = nil
-	}
-	if err := s.fs.Remove(seg.path); err != nil {
-		return err
-	}
-	st.dirDirty = true
-	return nil
-}
-
-// removeStream closes the files of st, and removes its directory.
-func (s *Store) removeStream(st *stream) error {
-	for _, seg := range st.segments {
-		if seg.file != nil {
-			if err := seg.file.Close(); err != nil {
-				return err
-			}
-			seg.file = nil
+		if !last {
+			s.mayReclaim(lsn)
 		}
 	}
-	if !st.dirExists {
-		return nil
-	}
-	if err := vfs.RemoveAll(s.fs, st.dir); err != nil {
-		return err
-	}
-	s.rootDirty = true
-	return nil
+	st.deleted.AddRange(r.Start, r.End)
 }
 
 // Scan calls fn with the position and the bytes of each event of the stream
@@ -737,17 +784,21 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) error {
 		if seg.live == 0 {
 			continue
 		}
-		count, err := s.read(seg, false, func(pos uint64, event []byte) error {
+		f, err := s.fs.Open(seg.file.path)
+		if err != nil {
+			return diskerr.Corrupted(err)
+		}
+		err = read(seg.first, seg.end, seg.file, f, false, func(pos uint64, event []byte) error {
 			if st.deleted.Contains(pos) {
 				return nil
 			}
 			return fn(pos, event)
 		})
+		if cerr := closeRead(f); err == nil {
+			err = cerr
+		}
 		if err != nil {
 			return err
-		}
-		if count != seg.count {
-			return diskerr.Corrupted(fmt.Errorf("segment %s holds %d events, and the stream store wrote %d", seg.path, count, seg.count))
 		}
 	}
 	return nil
@@ -775,16 +826,16 @@ func (s *Store) sync() error {
 	for _, st := range all {
 		for i, seg := range st.segments {
 			if seg.dirty {
-				if err := seg.file.Sync(); err != nil {
+				if err := seg.w.Sync(); err != nil {
 					return err
 				}
 				seg.dirty = false
 			}
-			if i < len(st.segments)-1 && seg.file != nil {
-				if err := seg.file.Close(); err != nil {
+			if i < len(st.segments)-1 && seg.w != nil {
+				if err := seg.w.Close(); err != nil {
 					return err
 				}
-				seg.file = nil
+				seg.w = nil
 			}
 		}
 	}
@@ -815,10 +866,13 @@ func (s *Store) all() []*stream {
 	return append(out, s.dropped...)
 }
 
-// Close syncs the Store, and closes its files. After Close, every method
-// that returns an error returns ErrClosed. When the Store is broken, Close
-// closes the files, and returns the error that broke it.
+// Close syncs the Store, and closes its files, after the compaction that a
+// Reclaim runs. After Close, every method that returns an error returns
+// ErrClosed. When the Store is broken, Close closes the files, and returns
+// the error that broke it.
 func (s *Store) Close() error {
+	s.reclaiming.Lock()
+	defer s.reclaiming.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -833,11 +887,11 @@ func (s *Store) Close() error {
 	s.closed = true
 	for _, st := range s.all() {
 		for _, seg := range st.segments {
-			if seg.file != nil {
-				if cerr := seg.file.Close(); cerr != nil {
-					err = errors.Join(err, fmt.Errorf("close segment %s: %w", seg.path, diskerr.WriteFailed(cerr)))
+			if seg.w != nil {
+				if cerr := seg.w.Close(); cerr != nil {
+					err = errors.Join(err, fmt.Errorf("close segment %s: %w", seg.file.path, diskerr.WriteFailed(cerr)))
 				}
-				seg.file = nil
+				seg.w = nil
 			}
 		}
 	}
@@ -854,16 +908,6 @@ func parseNumber(name string) (uint64, bool) {
 	}
 	n, err := strconv.ParseUint(name, 10, 64)
 	return n, err == nil && formatNumber(n) == name
-}
-
-// parseSegmentName returns the first position of the segment that the file
-// name names.
-func parseSegmentName(name string) (uint64, bool) {
-	digits, ok := strings.CutSuffix(name, segmentSuffix)
-	if !ok {
-		return 0, false
-	}
-	return parseNumber(digits)
 }
 
 // makeDir makes the directory dir and each parent that does not exist, and

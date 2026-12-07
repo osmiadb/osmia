@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -64,8 +65,8 @@ func StreamEndValue(n int) string { return string(bin.BigEndian.AppendUint64(nil
 // streamEndValue returns the value of a key of the kind stream_end for the
 // end n of a stream with the deleted positions: n as 8 bytes, big endian,
 // and then the encoding of the positions.
-func streamEndValue(n uint64, deleted stream.Positions) string {
-	return string(deleted.AppendEncoding(bin.BigEndian.AppendUint64(nil, n)))
+func streamEndValue(n uint64, deleted *bitmap.RoaringBitmap) string {
+	return string(append(bin.BigEndian.AppendUint64(nil, n), deleted.Encode()...))
 }
 
 // ReadLayers reads every key and value of tables, without the keys that
@@ -117,7 +118,7 @@ func ReadMachine(m *statemachine.Machine) (Model, error) {
 // positions, and the positions that are deleted.
 type modelStream struct {
 	events  []string
-	deleted stream.Positions
+	deleted bitmap.RoaringBitmap
 }
 
 // ModelOf applies the committed entries up to lsn to an empty Model, in the
@@ -183,7 +184,7 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 					if s == nil || r.End > uint64(len(s.events)) {
 						return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d deletes the positions of stream %d up to %d, after the end of the stream", i, len(e.Mutations), c.LSN, eff.Stream, r.End)
 					}
-					s.deleted.Add(r.Start, r.End)
+					s.deleted.AddRange(r.Start, r.End)
 				}
 				if eff.Drop {
 					delete(streams, eff.Stream)
@@ -214,7 +215,7 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 		}
 		for id := range changed {
 			if s, ok := streams[id]; ok {
-				m.Tables[StreamEndKey(id)] = streamEndValue(uint64(len(s.events)), s.deleted)
+				m.Tables[StreamEndKey(id)] = streamEndValue(uint64(len(s.events)), &s.deleted)
 			} else {
 				delete(m.Tables, StreamEndKey(id))
 			}

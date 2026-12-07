@@ -602,7 +602,8 @@ func TestAlterTableKeepsTheLimitOfTheCatalog(t *testing.T) {
 // The rows of the tables of the scale check of ALTER TABLE: the smaller run
 // fills scaleAlterRows rows of about 1 KiB, 10 MiB in all, and the larger
 // run scaleFactor times as many, more than the writes of one transaction.
-// The rows have a unique value each, and one of a few values of an index.
+// The rows have a unique value each, one of a few values of an index, and
+// a value of their own of another index.
 const (
 	scaleAlterRows     = 10_000
 	scaleAlterPadBytes = 1 << 10
@@ -616,6 +617,7 @@ var scaleAlterActions = []string{
 	"ALTER TABLE big RENAME COLUMN extra TO more",
 	"ALTER TABLE big DROP COLUMN more",
 	"ALTER TABLE big DROP INDEX (grp)",
+	"ALTER TABLE big DROP INDEX (num)",
 	"ALTER TABLE big DROP CONSTRAINT tag_key",
 	"ALTER TABLE big RENAME TO huge",
 }
@@ -646,14 +648,14 @@ func TestScaleAlterTableTakesTheSameTimeWhateverTheRows(t *testing.T) {
 		t.Helper()
 		s := startIn(t, configInMemory)
 		cl := newClient(t, s, entryGRPC)
-		cl.execDDL(t, sqlStep("CREATE TABLE big (id INT64, grp INT64, tag STRING, pad STRING, PRIMARY KEY (id), INDEX (grp), CONSTRAINT tag_key UNIQUE (tag))"))
+		cl.execDDL(t, sqlStep("CREATE TABLE big (id INT64, grp INT64, num INT64, tag STRING, pad STRING, PRIMARY KEY (id), INDEX (grp), INDEX (num), CONSTRAINT tag_key UNIQUE (tag))"))
 		pad := stringValue(strings.Repeat("p", scaleAlterPadBytes))
 		for first := 1; first <= rows; first += scaleAlterPerBatch {
 			ids := make([]string, 0, scaleAlterPerBatch)
 			for id := first; id < first+scaleAlterPerBatch && id <= rows; id++ {
 				ids = append(ids, strconv.Itoa(id))
 			}
-			cl.batch(t, sqlStep("INSERT INTO big (id, grp, tag, pad) SELECT x, x % 4, CAST(x AS STRING), ? FROM unnest(ARRAY["+strings.Join(ids, ", ")+"]) AS x", pad))
+			cl.batch(t, sqlStep("INSERT INTO big (id, grp, num, tag, pad) SELECT x, x % 4, x, CAST(x AS STRING), ? FROM unnest(ARRAY["+strings.Join(ids, ", ")+"]) AS x", pad))
 		}
 		total := 0.0
 		for _, sql := range scaleAlterActions {

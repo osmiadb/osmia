@@ -16,16 +16,32 @@ import (
 // Adjudicator bitmap chunk LRU cache (32 MiB).
 const maxBitmapCacheBytes = 32 << 20
 
-var sizeOfBitmapCacheEntry = int64(unsafe.Sizeof(bitmapCacheEntry{}))
+var (
+	sizeOfBitmapCacheEntry = int64(unsafe.Sizeof(bitmapCacheEntry{}))
+	sizeOfBitmapCut        = int64(unsafe.Sizeof(bitmapCut{}) + unsafe.Sizeof(intervalItem{}))
+)
 
 // bitmapCache is a deterministic, LSN-tagged LRU cache of canonical 4,096-bit
 // forward bitmap chunks bounded at maxBytes per shard. It uses no wall clock,
 // no randomness, and no map iteration so behavior is completely deterministic.
 //
-// Invariant: for every key K in entries, entry.data holds the exact committed
-// canonical bytes of K (nil when empty) as of entry.lsn, and no subsequent
-// committed entry has modified or deleted K. For any key K not in entries,
-// any state at LSN >= floor holds K's exact committed value.
+// A range delete visits no entry. It records its range as a cut, with its
+// LSN, and the cache holds an entry as live only while no cut after the LSN
+// of the entry holds its key. So the time of a range delete does not grow
+// with the entries, in its range or outside it. The entries that a cut holds
+// stay until the cache evicts them, or until a put of their key replaces
+// them. The list of use is also in the order of the puts, so the least
+// recently used entry has the oldest put. A cut matters only to the entries
+// that were put before it, and the cache drops it when the least recently
+// used entry was put after it. The bytes of the cuts count in maxBytes with
+// the entries, and an eviction drops the cuts that it leaves without an
+// older entry.
+//
+// Invariant: for every live entry of key K, entry.data holds the exact
+// committed canonical bytes of K (nil when empty) as of entry.lsn, and no
+// subsequent committed entry has modified or deleted K. For any key K
+// without a live entry, any state at LSN >= floor holds K's exact committed
+// value.
 type bitmapCache struct {
 	mu       sync.Mutex
 	entries  map[string]*bitmapCacheEntry
@@ -34,6 +50,12 @@ type bitmapCache struct {
 	bytes    int64
 	maxBytes int64
 	floor    logentry.LSN
+	// puts is the number of the puts so far.
+	puts uint64
+	// cuts holds the range of each cut with the highest LSN of the cuts of
+	// that range, and cutOrder holds the cuts in the order of their puts.
+	cuts     intervalTree
+	cutOrder []bitmapCut
 }
 
 type bitmapCacheEntry struct {
@@ -42,6 +64,17 @@ type bitmapCacheEntry struct {
 	lsn        logentry.LSN
 	size       int64
 	prev, next *bitmapCacheEntry
+	// put is the number of the put that gave the entry its data.
+	put uint64
+}
+
+// bitmapCut is the range of a range delete at lsn, after the put with the
+// number put.
+type bitmapCut struct {
+	rng  commitrequest.Range
+	lsn  logentry.LSN
+	put  uint64
+	size int64
 }
 
 type loadedChunk struct {
@@ -100,30 +133,76 @@ func (c *bitmapCache) moveToFront(e *bitmapCacheEntry) {
 	c.pushFront(e)
 }
 
+// removeLocked removes e from the cache.
+func (c *bitmapCache) removeLocked(e *bitmapCacheEntry) {
+	c.unlink(e)
+	delete(c.entries, e.key)
+	c.bytes -= e.size
+}
+
+// evictLocked drops the cuts that no entry was put before, and evicts the
+// least recently used entries while the bytes are over maxBytes.
 func (c *bitmapCache) evictLocked() {
-	for c.bytes > c.maxBytes && c.tail != nil {
+	for {
+		for len(c.cutOrder) > 0 && (c.tail == nil || c.tail.put > c.cutOrder[0].put) {
+			cut := c.cutOrder[0]
+			c.cutOrder[0] = bitmapCut{}
+			c.cutOrder = c.cutOrder[1:]
+			c.cuts.deleteIfLSN(cut.rng, cut.lsn)
+			c.bytes -= cut.size
+		}
+		if c.bytes <= c.maxBytes || c.tail == nil {
+			return
+		}
 		victim := c.tail
-		c.unlink(victim)
-		delete(c.entries, victim.key)
-		c.bytes -= victim.size
+		c.removeLocked(victim)
 		c.floor = max(c.floor, victim.lsn)
 	}
+}
+
+// liveLocked returns the entry of key, or nil when the cache holds no entry
+// of key or a cut after the LSN of the entry holds key.
+func (c *bitmapCache) liveLocked(key []byte) *bitmapCacheEntry {
+	e, ok := c.entries[string(key)]
+	switch {
+	case !ok:
+		return nil
+	case len(c.cutOrder) == 0 || e.put > c.cutOrder[len(c.cutOrder)-1].put:
+		return e
+	case c.cuts.overlapsAfter(commitrequest.Point(key), e.lsn):
+		return nil
+	}
+	return e
+}
+
+// cutLocked records the range delete of rng at lsn. The cut holds a copy of
+// rng, so that it holds the bytes that it counts.
+func (c *bitmapCache) cutLocked(rng commitrequest.Range, lsn logentry.LSN) {
+	if empty(rng) || c.tail == nil {
+		return
+	}
+	rng = commitrequest.Range{Lower: bytes.Clone(rng.Lower), Upper: bytes.Clone(rng.Upper)}
+	cut := bitmapCut{rng: rng, lsn: lsn, put: c.puts, size: sizeOfBitmapCut + int64(len(rng.Lower)+len(rng.Upper))}
+	c.cuts.upsert(rng, lsn)
+	c.cutOrder = append(c.cutOrder, cut)
+	c.bytes += cut.size
 }
 
 func (c *bitmapCache) putLocked(key string, data []byte, lsn logentry.LSN) {
 	sz := bitmapEntrySize(key, data)
 	if existing, ok := c.entries[key]; ok {
 		if sz > c.maxBytes {
-			c.unlink(existing)
-			delete(c.entries, key)
-			c.bytes -= existing.size
+			c.removeLocked(existing)
 			c.floor = max(c.floor, max(existing.lsn, lsn))
+			c.evictLocked()
 			return
 		}
+		c.puts++
 		c.bytes += sz - existing.size
 		existing.data = data
 		existing.lsn = lsn
 		existing.size = sz
+		existing.put = c.puts
 		c.moveToFront(existing)
 		c.evictLocked()
 		return
@@ -132,7 +211,8 @@ func (c *bitmapCache) putLocked(key string, data []byte, lsn logentry.LSN) {
 		c.floor = max(c.floor, lsn)
 		return
 	}
-	e := &bitmapCacheEntry{key: key, data: data, lsn: lsn, size: sz}
+	c.puts++
+	e := &bitmapCacheEntry{key: key, data: data, lsn: lsn, size: sz, put: c.puts}
 	c.entries[key] = e
 	c.pushFront(e)
 	c.bytes += sz
@@ -202,7 +282,7 @@ func (c *bitmapCache) preload(ctx context.Context, edits []commitrequest.BitmapE
 		}
 		for {
 			c.mu.Lock()
-			if entry, ok := c.entries[k]; ok {
+			if entry := c.liveLocked(e.Key); entry != nil {
 				if preloaded == nil {
 					preloaded = make(map[string]loadedChunk)
 				}
@@ -219,7 +299,7 @@ func (c *bitmapCache) preload(ctx context.Context, edits []commitrequest.BitmapE
 			}
 			// Ensure we never trust a view older than the current floor.
 			c.mu.Lock()
-			if entry, ok := c.entries[k]; ok {
+			if entry := c.liveLocked(e.Key); entry != nil {
 				if preloaded == nil {
 					preloaded = make(map[string]loadedChunk)
 				}
@@ -285,7 +365,7 @@ func (c *bitmapCache) prepare(edits []commitrequest.BitmapEdit, mutations []loge
 			bases[i] = nil
 			continue
 		}
-		if entry, ok := c.entries[g.kstr]; ok {
+		if entry := c.liveLocked(g.key); entry != nil {
 			bases[i] = entry.data
 			continue
 		}
@@ -325,42 +405,25 @@ func (c *bitmapCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, up
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var ranges []commitrequest.Range
 	for _, m := range mutations {
 		switch m := m.(type) {
 		case logentry.TableDeleteRange:
-			ranges = append(ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+			c.cutLocked(commitrequest.Range{Lower: m.Lower, Upper: m.Upper}, lsn)
+			c.floor = max(c.floor, lsn)
 		case logentry.TableDelete:
 			if e, ok := c.entries[string(m.Key)]; ok {
-				c.unlink(e)
-				delete(c.entries, e.key)
-				c.bytes -= e.size
+				c.removeLocked(e)
 			}
 			c.floor = max(c.floor, lsn)
 		case logentry.TablePut:
 			if e, ok := c.entries[string(m.Key)]; ok {
-				c.unlink(e)
-				delete(c.entries, e.key)
-				c.bytes -= e.size
+				c.removeLocked(e)
 				c.floor = max(c.floor, lsn)
 			}
 		}
 	}
-	if len(ranges) > 0 {
-		deleted := newRangeSet(ranges)
-		// Walk the LRU doubly-linked list in deterministic order (never range over map).
-		for cur := c.head; cur != nil; {
-			next := cur.next
-			if deleted.holds(commitrequest.Point([]byte(cur.key))) {
-				c.unlink(cur)
-				delete(c.entries, cur.key)
-				c.bytes -= cur.size
-			}
-			cur = next
-		}
-		c.floor = max(c.floor, lsn)
-	}
 	for _, u := range updates {
 		c.putLocked(string(u.key), u.data, lsn)
 	}
+	c.evictLocked()
 }

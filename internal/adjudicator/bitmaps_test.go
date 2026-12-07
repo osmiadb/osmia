@@ -7,14 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -689,5 +692,328 @@ func TestRowIDCounterMonotonicAndMaxUint64Boundary(t *testing.T) {
 	defer alone.End()
 	if got, err := alone.TakeRowID(t.Context(), aloneKey, alone.LSN(), s.read(string(aloneKey))); err != nil || got != 1 {
 		t.Fatalf("Alone.TakeRowID = %d, %v, want 1", got, err)
+	}
+}
+
+// The sizes of the scale check of a range delete in the bitmap cache: the
+// chunks in the range, and as many outside it, in the smaller run, how many
+// times as many the larger run holds, and the range deletes of each run. The
+// larger run fills about 20 MiB of the cache budget.
+const (
+	scaleChunks  = 10_000
+	scaleFactor  = 10
+	scaleDeletes = 10
+)
+
+// rangeDeleteTime fills a bitmap cache with n chunks of the tables 1 and 3,
+// outside the range of the keys of the table 2. Then, scaleDeletes times,
+// it puts n chunks of the table 2 and deletes that range. It returns the
+// shortest time of a range delete. After the last one, the cache gives the
+// chunks outside the range and none in it.
+func rangeDeleteTime(t *testing.T, n int) time.Duration {
+	t.Helper()
+	ch, err := bitmap.DecodeChunk(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.Apply([]uint16{7}, nil); err != nil {
+		t.Fatal(err)
+	}
+	data := ch.Encode()
+	inside := make([]commitrequest.BitmapEdit, n)
+	outside := make([]commitrequest.BitmapEdit, n)
+	for i := range n {
+		inside[i] = commitrequest.BitmapEdit{Key: fwdKey(t, 2, 1, keyspace.NoTenant(), int64(i), 0), Set: []uint16{8}}
+		outside[i] = commitrequest.BitmapEdit{Key: fwdKey(t, uint64(1+2*(i%2)), 1, keyspace.NoTenant(), int64(i), 0), Set: []uint16{8}}
+	}
+	c := newBitmapCache(0, maxBitmapCacheBytes)
+	c.mu.Lock()
+	for _, e := range outside {
+		c.putLocked(string(e.Key), data, 1)
+	}
+	c.mu.Unlock()
+	span := keyspace.IndexEntryGroupSpan(2)
+	del := []logentry.Mutation{logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}}
+	best := time.Duration(math.MaxInt64)
+	lsn := logentry.LSN(1)
+	for range scaleDeletes {
+		lsn++
+		c.mu.Lock()
+		for _, e := range inside {
+			c.putLocked(string(e.Key), data, lsn)
+		}
+		c.mu.Unlock()
+		lsn++
+		start := clock.Real{}.Now()
+		c.commit(lsn, del, nil)
+		best = min(best, clock.Real{}.Now().Sub(start))
+	}
+	if _, missing, err := c.prepare(inside, nil, nil); err != nil || len(missing) != n {
+		t.Fatalf("after the range delete, %d of the %d chunks in the range need a read (err %v), want all", len(missing), n, err)
+	}
+	if _, missing, err := c.prepare(outside, nil, nil); err != nil || len(missing) != 0 {
+		t.Fatalf("after the range delete, %d of the %d chunks outside the range need a read (err %v), want none", len(missing), n, err)
+	}
+	return best
+}
+
+// TestScaleBitmapCacheRangeDeleteTakesTheSameTimeWhateverTheChunks deletes
+// a range from a bitmap cache that holds scaleChunks chunks in the range and
+// as many outside it, and scaleFactor times as many. The range delete takes
+// at most twice the time with the smaller number plus a margin of the
+// measure, far below the time of a visit of the chunks.
+func TestScaleBitmapCacheRangeDeleteTakesTheSameTimeWhateverTheChunks(t *testing.T) {
+	small := rangeDeleteTime(t, scaleChunks)
+	large := rangeDeleteTime(t, scaleChunks*scaleFactor)
+	t.Logf("a range delete took %s with %d chunks in the range and as many outside it, and %s with %d", small, scaleChunks, large, scaleChunks*scaleFactor)
+	if large > 2*small+rangeDeleteMargin {
+		t.Errorf("a range delete took %s with %d chunks in the range and as many outside it, and %s with %d, want at most twice the first plus %s",
+			small, scaleChunks, large, scaleChunks*scaleFactor, rangeDeleteMargin)
+	}
+}
+
+// rangeDeleteMargin is the margin of the scale check of a range delete: the
+// time of a range delete changes from run to run with the load of the
+// machine. A visit of 200,000 chunks takes more than 1 ms.
+const rangeDeleteMargin = 100 * time.Microsecond
+
+// chunkVersion is the value of a chunk from the entry at lsn on, or nil
+// when the chunk is empty.
+type chunkVersion struct {
+	lsn  logentry.LSN
+	data []byte
+}
+
+// chunkModel is the committed state of the chunks in the model test of the
+// bitmap cache: the versions of each key, oldest first, and the LSN of the
+// last entry.
+type chunkModel struct {
+	versions map[string][]chunkVersion
+	lsn      logentry.LSN
+}
+
+// at returns the value of key in the state at lsn.
+func (m *chunkModel) at(key string, lsn logentry.LSN) []byte {
+	vs := m.versions[key]
+	for i := len(vs) - 1; i >= 0; i-- {
+		if vs[i].lsn <= lsn {
+			return vs[i].data
+		}
+	}
+	return nil
+}
+
+// set makes data the value of key from the last entry on.
+func (m *chunkModel) set(key string, data []byte) {
+	if !bytes.Equal(m.at(key, m.lsn), data) {
+		m.versions[key] = append(m.versions[key], chunkVersion{lsn: m.lsn, data: bytes.Clone(data)})
+	}
+}
+
+// changed returns the LSN of the last entry that changed the value of key,
+// or 0.
+func (m *chunkModel) changed(key string) logentry.LSN {
+	vs := m.versions[key]
+	if len(vs) == 0 {
+		return 0
+	}
+	return vs[len(vs)-1].lsn
+}
+
+// apply applies the mutations of the last entry to m.
+func (m *chunkModel) apply(keys []string, mutations []logentry.Mutation) {
+	for _, mu := range mutations {
+		switch mu := mu.(type) {
+		case logentry.TableDeleteRange:
+			for _, k := range keys {
+				if k >= string(mu.Lower) && (mu.Upper == nil || k < string(mu.Upper)) {
+					m.set(k, nil)
+				}
+			}
+		case logentry.TableDelete:
+			m.set(string(mu.Key), nil)
+		case logentry.TablePut:
+			m.set(string(mu.Key), mu.Value)
+		}
+	}
+}
+
+// TestBitmapCacheGivesTheCommittedChunks runs random requests on a bitmap
+// cache: bitmap edits, alone or with range deletes and deletes in the same
+// request, range deletes and deletes alone, and puts of cached keys. The
+// reads of the chunks return the state at a random LSN from the floor on.
+// It runs under a budget that evicts, and under the default one. The base of
+// each edit is the committed chunk, or an empty one when the request deletes
+// it, so no range delete leaves an old chunk in use. After each request, the
+// entries and the cuts fill the bytes of the cache within its budget, the
+// cache keeps no cut that no entry was put before, and each key has a live
+// entry with the committed chunk, or was last changed at the floor or
+// before it.
+func TestBitmapCacheGivesTheCommittedChunks(t *testing.T) {
+	for _, budget := range []int64{2 << 10, maxBitmapCacheBytes} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			r := rand.New(rand.NewPCG(uint64(budget), 7))
+			var keys []string
+			for table := uint64(1); table <= 3; table++ {
+				for index := uint64(1); index <= 2; index++ {
+					for v := range int64(8) {
+						keys = append(keys, string(fwdKey(t, table, index, keyspace.NoTenant(), v, 0)))
+					}
+				}
+			}
+			slices.Sort(keys)
+			m := &chunkModel{versions: map[string][]chunkVersion{}}
+			c := new(newBitmapCache(0, budget))
+			read := func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+				at := from + logentry.LSN(r.Uint64N(uint64(m.lsn-from)+1))
+				return bytes.Clone(m.at(string(key), at)), at, nil
+			}
+			randomRange := func() logentry.TableDeleteRange {
+				switch r.IntN(4) {
+				case 0:
+					span := keyspace.IndexEntryGroupSpan(1 + r.Uint64N(3))
+					return logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
+				case 1:
+					span, err := keyspace.IndexEntrySpan(1+r.Uint64N(3), 1+r.Uint64N(2), keyspace.NoTenant().Scope())
+					if err != nil {
+						t.Fatal(err)
+					}
+					return logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
+				case 2:
+					i, j := r.IntN(len(keys)), r.IntN(len(keys))
+					return logentry.TableDeleteRange{Lower: []byte(keys[min(i, j)]), Upper: []byte(keys[max(i, j)])}
+				}
+				return logentry.TableDeleteRange{Lower: []byte(keys[r.IntN(len(keys))])}
+			}
+			for step := range 2000 {
+				var mutations []logentry.Mutation
+				var updates []bitmapUpdate
+				switch kind := r.IntN(10); {
+				case kind < 6:
+					var edits []commitrequest.BitmapEdit
+					for range 1 + r.IntN(3) {
+						e := commitrequest.BitmapEdit{Key: []byte(keys[r.IntN(len(keys))])}
+						for off := range uint16(12) {
+							switch r.IntN(4) {
+							case 0:
+								e.Set = append(e.Set, off)
+							case 1:
+								e.Clear = append(e.Clear, off)
+							}
+						}
+						edits = append(edits, e)
+					}
+					if r.IntN(3) == 0 {
+						mutations = append(mutations, randomRange())
+					}
+					if r.IntN(6) == 0 {
+						mutations = append(mutations, logentry.TableDelete{Key: []byte(keys[r.IntN(len(keys))])})
+					}
+					for attempt := 0; ; attempt++ {
+						if attempt == 10 {
+							t.Fatalf("step %d: the cache still misses chunks after %d reads", step, attempt)
+						}
+						pre, err := c.preload(t.Context(), edits, mutations, read)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var missing [][]byte
+						if updates, missing, err = c.prepare(edits, mutations, pre); err != nil {
+							t.Fatal(err)
+						}
+						if len(missing) == 0 {
+							break
+						}
+					}
+					deleted := deletedInBatch(mutations)
+					for _, u := range updates {
+						var base []byte
+						if deleted == nil || !deleted.holds(commitrequest.Point(u.key)) {
+							base = m.at(string(u.key), m.lsn)
+						}
+						ch, err := bitmap.DecodeChunk(base)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, e := range edits {
+							if bytes.Equal(e.Key, u.key) {
+								if err := ch.Apply(e.Set, e.Clear); err != nil {
+									t.Fatal(err)
+								}
+							}
+						}
+						if want := ch.Encode(); !bytes.Equal(u.data, want) {
+							t.Fatalf("step %d: the edit of %x has the chunk %x, want %x from the committed chunk %x", step, u.key, u.data, want, base)
+						}
+					}
+				case kind < 8:
+					mutations = append(mutations, randomRange())
+				case kind < 9:
+					mutations = append(mutations, logentry.TableDelete{Key: []byte(keys[r.IntN(len(keys))])})
+				default:
+					for _, k := range keys[r.IntN(len(keys)):] {
+						if _, ok := c.entries[k]; ok {
+							var ch bitmap.Chunk
+							ch.Set(uint16(100 + r.IntN(8)))
+							mutations = append(mutations, logentry.TablePut{Key: []byte(k), Value: ch.Encode()})
+							break
+						}
+					}
+				}
+				m.lsn++
+				m.apply(keys, mutations)
+				for _, u := range updates {
+					m.set(string(u.key), u.data)
+				}
+				c.commit(m.lsn, mutations, updates)
+				checkBitmapCache(t, step, c, m, keys)
+			}
+		})
+	}
+}
+
+// checkBitmapCache checks the entries, the cuts, and the bytes of c, and the
+// chunk that c holds for each key of keys, against m.
+func checkBitmapCache(t *testing.T, step int, c *bitmapCache, m *chunkModel, keys []string) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var size int64
+	n := 0
+	prevPut := uint64(math.MaxUint64)
+	for e := c.head; e != nil; e = e.next {
+		n++
+		size += e.size
+		if c.entries[e.key] != e {
+			t.Fatalf("step %d: the list of use has the entry %x, which the map does not hold", step, e.key)
+		}
+		if e.put >= prevPut {
+			t.Fatalf("step %d: the entry %x of put %d follows put %d in the list of use", step, e.key, e.put, prevPut)
+		}
+		prevPut = e.put
+	}
+	if n != len(c.entries) {
+		t.Fatalf("step %d: the list of use has %d entries, and the map %d", step, n, len(c.entries))
+	}
+	for i, cut := range c.cutOrder {
+		size += cut.size
+		if i > 0 && cut.put < c.cutOrder[i-1].put {
+			t.Fatalf("step %d: the cut after put %d follows the cut after put %d", step, cut.put, c.cutOrder[i-1].put)
+		}
+	}
+	if size != c.bytes || c.bytes > c.maxBytes {
+		t.Fatalf("step %d: the cache counts %d bytes, its entries and cuts have %d, and its budget is %d", step, c.bytes, size, c.maxBytes)
+	}
+	if len(c.cutOrder) > 0 && (c.tail == nil || c.tail.put > c.cutOrder[0].put) {
+		t.Fatalf("step %d: the cache keeps the cut after put %d, and no entry was put before it", step, c.cutOrder[0].put)
+	}
+	for _, k := range keys {
+		if e := c.liveLocked([]byte(k)); e != nil {
+			if want := m.at(k, m.lsn); !bytes.Equal(e.data, want) {
+				t.Fatalf("step %d: the cache holds %x for %x as of LSN %d, and the committed chunk is %x", step, e.data, k, e.lsn, want)
+			}
+		} else if changed := m.changed(k); changed > c.floor {
+			t.Fatalf("step %d: the cache holds no chunk of %x, and the entry at LSN %d changed it after the floor %d", step, k, changed, c.floor)
+		}
 	}
 }

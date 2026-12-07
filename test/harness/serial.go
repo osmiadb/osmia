@@ -285,8 +285,10 @@ func describeRowDiff(aName string, a []string, bName string, b []string) string 
 // content of the Table / State layer of the run at its last stop, and serial
 // that of the server of the serial run at its stop. The two states have the
 // same tables in the namespace public, by their names, with the same
-// definitions and the same rows, by their values. Each other key has the same
-// value in both, except the id_counter, and the records of the idempotency
+// definitions and the same rows, by their values, and the same Streams, by
+// their names, with the same definitions. Each other key has the same value
+// in both, except the id_counter, the keys of the events of the Streams,
+// which hold the times of their commits, and the records of the idempotency
 // keys: the serial run sends no key, and a record holds leader times.
 func CheckSerialState(state, serial Model) []Violation {
 	a, _ := decodeState(state)
@@ -304,6 +306,18 @@ func CheckSerialState(state, serial Model) []Violation {
 			vs = append(vs, serialViolation("the table %s has another definition in the state of the run than in the state after the serial run", name))
 		case !slices.Equal(ta.rows, tb.rows):
 			vs = append(vs, serialViolation("the table %s has other rows in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", ta.rows, "the serial run", tb.rows)))
+		}
+	}
+	for _, name := range unionKeys(a.streams, b.streams) {
+		da, inRun := a.streams[name]
+		db, inSerial := b.streams[name]
+		switch {
+		case !inSerial:
+			vs = append(vs, serialViolation("the state of the run has the Stream %s, and the state after the serial run does not", name))
+		case !inRun:
+			vs = append(vs, serialViolation("the state after the serial run has the Stream %s, and the state of the run does not", name))
+		case da != db:
+			vs = append(vs, serialViolation("the Stream %s has another definition in the state of the run than in the state after the serial run", name))
 		}
 	}
 	for _, key := range unionKeys(a.other, b.other) {

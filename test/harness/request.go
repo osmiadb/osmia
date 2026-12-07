@@ -68,6 +68,47 @@ type Request struct {
 	// of a Transaction in the history has no statements, and Ops puts them in
 	// from their own events.
 	Steps []Step `json:"steps,omitempty"`
+	// Emits are the structured EmitMutations of a batch, which the batch
+	// emits after the events of its statements.
+	Emits []Emit `json:"emits,omitempty"`
+}
+
+// Emit is a structured EmitMutation: an event to the Stream Stream. Tenant
+// is "" for an event that names no tenant, and OrderingKey is "" for an
+// event without an ordering key.
+type Emit struct {
+	Stream      string            `json:"stream"`
+	Type        string            `json:"type"`
+	Tenant      string            `json:"tenant,omitempty"`
+	OrderingKey string            `json:"ordering_key,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Payload     []byte            `json:"payload,omitempty"`
+}
+
+// EmitResult is what the server answered for an event that a request
+// emitted: its event ID, in the standard form of a UUID, and its sequence
+// number.
+type EmitResult struct {
+	EventID string `json:"event_id"`
+	Seq     uint64 `json:"seq"`
+}
+
+// protoEmits returns the EmitMutations of emits.
+func protoEmits(emits []Emit) []*osmiav1.EmitMutation {
+	out := make([]*osmiav1.EmitMutation, len(emits))
+	for i, e := range emits {
+		out[i] = &osmiav1.EmitMutation{Stream: e.Stream, Type: e.Type, Tenant: e.Tenant, OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload}
+	}
+	return out
+}
+
+// emitResults returns the event IDs and the sequence numbers of results.
+func emitResults(results []*osmiav1.EmitResult) []EmitResult {
+	var out []EmitResult
+	for _, r := range results {
+		out = append(out, EmitResult{EventID: r.GetEventId(), Seq: r.GetSeq()})
+	}
+	return out
 }
 
 // Page directions for paginated steps.
@@ -102,6 +143,10 @@ type Response struct {
 	// CatalogVersion holds the x-osmia-catalog-version response header
 	// returned by a committed DDL request, or "".
 	CatalogVersion string `json:"catalog_version,omitempty"`
+	// Emits holds what the server gave the structured EmitMutations of a
+	// batch, in their order, or each event of a Transaction that committed,
+	// in the order of its statements.
+	Emits []EmitResult `json:"emits,omitempty"`
 }
 
 // defaultTTL is the TTL of the record of an idempotency key whose request

@@ -92,8 +92,13 @@ func shortRunSeeds(t *testing.T) []harness.Seed {
 // its public entries, and the faults of the short size with each of these
 // seeds. It passes when the checkers find no violation, when the run injects
 // each fault of the size, and when each scene of the faults of the size
-// happens. In the test-only build, the runs of the fixed seeds also reach
-// each scene of the Append-Only tables and of the Columnar Store.
+// happens. With the fixed seeds, in the test-only build, whose server
+// processes count the scenes of the Streams, each scene of the Streams
+// happens in the runs on a server: an EMIT that max_size rejects, one that
+// max_size_per_tenant rejects, the delete of the oldest events to make room
+// for an event, the delete of the events older than max_age, and a new
+// segment of the Stream layer. The runs of the fixed seeds also reach each
+// scene of the Append-Only tables and of the Columnar Store.
 func TestShortRun(t *testing.T) {
 	seeds := shortRunSeeds(t)
 	total := harness.Scenes{}
@@ -110,6 +115,7 @@ func TestShortRun(t *testing.T) {
 			})
 		}
 	}
+	servers := harness.Scenes{}
 	for _, seed := range seeds {
 		t.Run(harness.ServerLogLayer+"/seed="+seed.String(), func(t *testing.T) {
 			res, err := harness.RunServer(t.Context(), harness.ServerConfig{Seed: seed, Root: keepRoot()})
@@ -117,9 +123,15 @@ func TestShortRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("%d events, %d commits, state at %s, scenes %v", len(res.History), len(res.Commits), res.Live, res.Scenes)
+			servers.Add(res.Scenes)
 			total.Add(res.Scenes)
 			reportViolations(t, res)
 		})
+	}
+	if testport.Enabled && *seedFlag == "" {
+		if missing := servers.Missing(harness.StreamSceneNames); len(missing) > 0 {
+			t.Errorf("the scenes %v of the Streams did not happen in the runs of the fixed seeds on a server", missing)
+		}
 	}
 	size := harness.ShortSize()
 	faults := harness.Scenes{}

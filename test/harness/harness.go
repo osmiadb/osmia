@@ -43,7 +43,13 @@
 //     expression or of a rule of the tables gives that error on a state that
 //     it can read (TX-4). The values of NOW() and uuidv7(), which it cannot
 //     compute, keep the order that their rules promise (TX-7 for NOW()). It
-//     follows the rows of the Append-Only tables through the committed
+//     follows the events of the Streams through the committed entries: the
+//     entry of a batch appends the events of its EMIT statements and its
+//     EmitMutations with the rows of the batch (TX-2), the event IDs are
+//     unique and the sequence numbers grow in the commit order (EV-1), a
+//     Stream holds no more bytes than its limits (EV-9), and the events and
+//     the reads of the Streams keep the rules of the tenants (TN-1, TN-2).
+//     It follows the rows of the Append-Only tables through the committed
 //     entries, and reads them with date_trunc, date_part, time_bucket, and
 //     percentile, as it reads the rows of the other tables: the entry of a
 //     batch appends the rows of its INSERT statements and of its AppendBatch
@@ -61,7 +67,8 @@
 //     a dropped table, or of a range that a committed entry deleted.
 //   - CheckModel checks TX-2 at the unit of an entry, without a State
 //     Machine: it compares the two layers with a model of the committed
-//     entries. It checks CL-1 on the rows of the Columnar Store.
+//     entries. It checks CL-1 on the rows of the Columnar Store. A run on a
+//     server checks the layers of each shard.
 //   - CheckReplay checks that a replay of the committed entries builds the
 //     state of the run, from the empty state and from a checkpoint.
 //   - CheckLeaderTime checks TX-7 on the committed entries.
@@ -201,6 +208,16 @@ const streamPages uint64 = 1 << 38
 // streamBitmapMemProbe decides whether a run on a server schedules a bitmap
 // working-memory limit probe alongside concurrent worker traffic.
 const streamBitmapMemProbe uint64 = 1 << 39
+
+// streamEvents is the stream of the requests of worker 0 of a run on a
+// server on the Streams: worker w reads streamEvents + w, so that these
+// requests leave the other streams of the worker as they are.
+const streamEvents uint64 = 1 << 40
+
+// streamStreamShape decides the requests on the Streams that each load of a
+// run on a server has: its burst, its purge of a tenant, and whether it
+// waits for the max_age of a Stream.
+const streamStreamShape uint64 = 1 << 41
 
 // streamColumnar is the stream of the Columnar mutations of worker 0 of a run
 // at the boundary between the Journal and the State Machine: worker w reads

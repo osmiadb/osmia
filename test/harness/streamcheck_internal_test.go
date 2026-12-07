@@ -1,0 +1,355 @@
+package harness
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+)
+
+// The tests of the checks of the Streams give the checks a history and
+// committed entries that they write by hand: the entries of the events, and
+// not the rows, which the other checks of the history check. Each test
+// breaks one rule of a history that keeps them all, and expects the
+// violation of the invariant of the rule.
+
+// The Streams of the tests, by their IDs, and the shard of the tenant.
+const (
+	keepID  logentry.StreamID = 41
+	limitID logentry.StreamID = 42
+	shardA                    = "shard_1"
+)
+
+// streamHistory is a history and committed entries that a test of the checks
+// of the Streams writes.
+type streamHistory struct {
+	t   *testing.T
+	ops []Op
+	// commits are the entries of the history, in the commit order.
+	commits []streamCommit
+}
+
+// streamCommit is a committed entry of the events: the operation of its
+// batch, or -1, its shard, the events that it appends, with their keys of the
+// index by sequence number, and its other mutations of the Streams after
+// them.
+type streamCommit struct {
+	op     int
+	shard  string
+	events []streamEventOf
+	more   []logentry.Mutation
+}
+
+// streamEventOf is an event of a Stream.
+type streamEventOf struct {
+	stream logentry.StreamID
+	event  logentry.StreamEvent
+}
+
+// addOp adds the operation of a request with the statements steps, which
+// ended with the outcome o and the response res, and returns its index.
+func (h *streamHistory) addOp(method, tenant string, o Outcome, res *Response, steps ...Step) int {
+	i := len(h.ops)
+	h.ops = append(h.ops, Op{ID: i, Request: &Request{Method: method, Tenant: tenant, Steps: steps}, Outcome: o, Response: res, Invoked: 2 * i, Ended: 2*i + 1})
+	return i
+}
+
+// eventOf returns an event of the tenant tn, or of no tenant, with the
+// sequence number seq, whose payload begins with the tag of the marker m and
+// the place k.
+func eventOf(tn string, seq uint64, m int64, k int, size int) logentry.StreamEvent {
+	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, Type: "order.created", HasTenant: tn != "", Tenant: tn}
+	e.EventID[0], e.EventID[1], e.EventID[15] = byte(m), byte(k), byte(seq)
+	e.Payload = append([]byte(eventTag(m, k)), strings.Repeat("x", size)...)
+	return e
+}
+
+// emitOfEvent returns the EMIT of the event e to the Stream name.
+func emitOfEvent(name string, e logentry.StreamEvent) Step {
+	return Step{SQL: "EMIT INTO " + name + " TYPE ? PAYLOAD ?", Params: []Value{StringValue(e.Type), BytesValue(e.Payload)}}
+}
+
+// readRow returns the row of the event e in a read of SELECT *.
+func readRow(e logentry.StreamEvent) []Value {
+	tn := NullValue()
+	if e.HasTenant {
+		tn = StringValue(e.Tenant)
+	}
+	return []Value{
+		UUIDValue(eventIDText(e.EventID)), Uint64Value(e.Seq), TimestampValue(0, int32(e.EmittedAt*1000)), TimestampValue(0, int32(e.VisibleAt*1000)),
+		StringValue(e.Type), tn, NullValue(), NullValue(), JSONValue("{}"), BytesValue(e.Payload),
+	}
+}
+
+// readResult returns the result of SELECT * of a Stream that returns the
+// events.
+func readResult(events ...logentry.StreamEvent) StepResult {
+	res := StepResult{}
+	for _, name := range []string{"event_id", "seq", "emitted_at", "visible_at", "type", "tenant", "ordering_key", "name", "headers", "payload"} {
+		res.Columns = append(res.Columns, Column{Name: name})
+	}
+	for _, e := range events {
+		res.Rows = append(res.Rows, readRow(e))
+	}
+	return res
+}
+
+// check runs the checks of the Streams on the history, and returns their
+// violations.
+func (h *streamHistory) check() []Violation {
+	h.t.Helper()
+	c := &txChecker{
+		ops: h.ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{},
+		shardOf: map[logentry.LSN]string{}, streams: newStreamChecker(), group: make([]int, len(h.ops)),
+	}
+	for i, op := range h.ops {
+		c.group[i] = -1
+		var stmts []syntax.Statement
+		for _, s := range op.Request.Steps {
+			p, err := syntax.Parse(s.SQL)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			stmts = append(stmts, p.Statement)
+		}
+		c.statements = append(c.statements, stmts)
+	}
+	c.streams.names[keepID], c.streams.names[limitID] = "ev_keep", "ev_drop"
+	ends := map[eventPlace]uint64{}
+	for k, cm := range h.commits {
+		lsn := logentry.LSN(k + 1)
+		c.lsns = append(c.lsns, lsn)
+		c.shardOf[lsn] = cm.shard
+		if cm.op >= 0 {
+			c.committed[cm.op] = append(c.committed[cm.op], lsn)
+			c.commitOp[lsn] = cm.op
+		}
+		ch := &entryChanges{}
+		for _, e := range cm.events {
+			data, err := logentry.EncodeStreamEvent(e.event)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			end := eventPlace{shard: cm.shard, stream: e.stream}
+			ch.events = append(ch.events, logentry.StreamAppend{Stream: e.stream, Position: ends[end], Events: [][]byte{data}})
+			key, err := keyspace.StreamBySeqKey(uint64(e.stream), tenantKey(e.event), e.event.Seq)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			value := keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: keyspace.StreamEventRef{Pos: ends[end], Size: uint32(eventSize(e.event))}, EmittedAt: e.event.EmittedAt})
+			ch.events = append(ch.events, logentry.TablePut{Key: key, Value: value})
+			ends[end]++
+		}
+		ch.events = append(ch.events, cm.more...)
+		if err := c.applyEvents(lsn, cm.op, ch); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	if err := c.checkStreamReads(); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := c.checkEmitResults(); err != nil {
+		h.t.Fatal(err)
+	}
+	return c.violations
+}
+
+// tenantKey returns the tenant of the event e in a key.
+func tenantKey(e logentry.StreamEvent) keyspace.Tenant {
+	if e.HasTenant {
+		return keyspace.ForTenant(e.Tenant)
+	}
+	return keyspace.NoTenant()
+}
+
+// purgeRange returns the range of the events of the tenant tn of the Stream
+// id, which a TRUNCATE STREAM or a PURGE TENANT deletes.
+func purgeRange(t *testing.T, id logentry.StreamID, tn string) logentry.TableDeleteRange {
+	t.Helper()
+	span, err := keyspace.StreamEventSpan(uint64(id), keyspace.ForTenant(tn).Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
+}
+
+// The events of goodStreamHistory.
+var (
+	eventA1 = eventOf(tenantA, 1, 1, 0, 10)
+	eventA2 = eventOf(tenantA, 2, 2, 0, 10)
+	event0  = eventOf("", 1, 3, 0, 10)
+	eventB  = eventOf(tenantB, 1, 4, 0, 10)
+)
+
+// The operations of goodStreamHistory.
+const (
+	opStreamEmitA1 = iota
+	opStreamEmitA2
+	opStreamEmitNoTenant
+	opStreamReadA
+	opStreamReadEvery
+	opStreamPurgeA
+	opStreamReadAfterPurge
+	opStreamEmitB
+)
+
+// goodStreamHistory returns a history that keeps every rule of the checks of
+// the Streams: batches that emit events, reads, and a purge of a tenant.
+func goodStreamHistory(t *testing.T) *streamHistory {
+	h := &streamHistory{t: t}
+	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, emitOfEvent("ev_keep", eventA1))
+	h.addOp(MethodTransaction, tenantA, OK, &Response{Emits: []EmitResult{{EventID: eventIDText(eventA2.EventID), Seq: eventA2.Seq}}}, emitOfEvent("ev_keep", eventA2))
+	h.addOp(MethodExecuteTx, "", OK, &Response{}, emitOfEvent("ev_keep", event0))
+	read := Step{SQL: "SELECT * FROM ev_keep ORDER BY seq"}
+	h.addOp(MethodQuery, tenantA, OK, &Response{Results: []StepResult{readResult(eventA1, eventA2)}}, read)
+	h.addOp(MethodQuery, "", OK, &Response{Results: []StepResult{readResult(eventA1, event0, eventA2)}}, read)
+	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tenantA)}})
+	h.addOp(MethodQuery, "", OK, &Response{Results: []StepResult{readResult(event0)}}, read)
+	h.addOp(MethodExecuteTx, tenantB, OK, &Response{}, emitOfEvent("ev_keep", eventB))
+	h.commits = []streamCommit{
+		{op: opStreamEmitA1, shard: shardA, events: []streamEventOf{{keepID, eventA1}}},
+		{op: opStreamEmitA2, shard: shardA, events: []streamEventOf{{keepID, eventA2}}},
+		{op: opStreamEmitNoTenant, shard: shardmap.GlobalID, events: []streamEventOf{{keepID, event0}}},
+		{op: opStreamPurgeA, shard: shardA, more: []logentry.Mutation{purgeRange(t, keepID, tenantA)}},
+		{op: opStreamEmitB, shard: "shard_2", events: []streamEventOf{{keepID, eventB}}},
+	}
+	return h
+}
+
+// wantStreamViolation fails the test unless vs has a violation of the
+// invariant whose message holds says.
+func wantStreamViolation(t *testing.T, vs []Violation, invariant, says string) {
+	t.Helper()
+	if !slices.ContainsFunc(vs, func(v Violation) bool { return v.Invariant == invariant && strings.Contains(v.Message, says) }) {
+		t.Fatalf("the checks reported %v, want a violation of %s that says %q", vs, invariant, says)
+	}
+}
+
+func TestStreamChecksPassAHistoryThatKeepsTheirRules(t *testing.T) {
+	if vs := goodStreamHistory(t).check(); len(vs) > 0 {
+		t.Fatalf("the checks reported %v for a history that keeps their rules", vs)
+	}
+}
+
+// TX-2: the entry of a batch appends the events of the batch, and an entry
+// without a batch appends none.
+func TestStreamChecksReportAnEntryThatAppendsOtherEvents(t *testing.T) {
+	h := goodStreamHistory(t)
+	other := eventA1
+	other.Payload = []byte(eventTag(9, 0))
+	h.commits[0].events[0].event = other
+	vs := h.check()
+	wantStreamViolation(t, vs, "TX-2", "does not append the event e1.0")
+	wantStreamViolation(t, vs, "TX-2", "appends the event e9.0 to the Stream ev_keep, which no statement")
+
+	h = goodStreamHistory(t)
+	h.commits = append(h.commits, streamCommit{op: -1, shard: shardA, events: []streamEventOf{{keepID, eventOf(tenantA, 3, 9, 0, 1)}}})
+	wantStreamViolation(t, h.check(), "TX-2", "has no batch, and appends 1 events, such as e9.0")
+}
+
+// TX-2: a PURGE TENANT or a TRUNCATE STREAM deletes the events of its tenant
+// that entries before it appended.
+func TestStreamChecksReportAPurgeThatKeepsEvents(t *testing.T) {
+	h := goodStreamHistory(t)
+	h.commits[3].more = nil
+	h.ops[opStreamReadAfterPurge].Response = &Response{Results: []StepResult{readResult(eventA1, event0)}}
+	vs := h.check()
+	wantStreamViolation(t, vs, "TX-2", "and the Stream still holds the event e1.0")
+	wantStreamViolation(t, vs, "TN-2", "reads the event e1.0 of the tenant tenant-a")
+}
+
+// TN-2 and TX-2: a read follows a PURGE TENANT when the purge committed at
+// or before the commit of a batch that succeeded before the read started,
+// also when the answer of the purge is lost. Such a read returns no event of
+// the tenant that the purge deleted.
+func TestStreamChecksReportAReadAfterAPurgeWhoseAnswerIsLost(t *testing.T) {
+	h := goodStreamHistory(t)
+	h.ops[opStreamPurgeA].Outcome, h.ops[opStreamPurgeA].Response = Unknown, nil
+	h.ops[opStreamPurgeA].Invoked, h.ops[opStreamPurgeA].Ended = 9, 13
+	// The emit of tenant B commits at LSN 5, after the purge at LSN 4, and
+	// succeeds before the read starts.
+	h.ops[opStreamEmitB].Invoked, h.ops[opStreamEmitB].Ended = 10, 11
+	h.ops[opStreamReadAfterPurge].Response = &Response{Results: []StepResult{readResult(eventA1, event0)}}
+	vs := h.check()
+	wantStreamViolation(t, vs, "TN-2", "reads the event e1.0 of the tenant tenant-a, which the committed entry at LSN 1 appended before the PURGE TENANT of operation 5, committed at LSN 4")
+	wantStreamViolation(t, vs, "TX-2", "reads the event e1.0, which the committed entry at LSN 4 of operation 5 deleted, and a batch that succeeded before the read started committed at LSN 5")
+}
+
+// TX-2: a read returns no event that a batch that succeeded before it
+// deleted, and a read after the load returns each event that the Stream
+// holds.
+func TestStreamChecksReportAReadOfADeletedEvent(t *testing.T) {
+	h := goodStreamHistory(t)
+	// The read after the purge returns an event of the tenant: the purge
+	// deleted it before the read started.
+	h.ops[opStreamReadAfterPurge].Response = &Response{Results: []StepResult{readResult(event0, eventA2)}}
+	vs := h.check()
+	wantStreamViolation(t, vs, "TX-2", "reads the event e2.0, which the committed entry at LSN 4 of operation 5 deleted, and a batch that succeeded before the read started committed at LSN 4")
+
+	// The read after the purge is the read of a life without load, after a
+	// restart: it misses an event that the Stream holds.
+	h = goodStreamHistory(t)
+	h.ops, h.commits = h.ops[:opStreamEmitB], h.commits[:4]
+	h.ops[opStreamReadAfterPurge].Request.Life = 1
+	h.ops[opStreamReadAfterPurge].Response = &Response{Results: []StepResult{readResult()}}
+	wantStreamViolation(t, h.check(), "TX-2", "does not return 1 events that the Stream holds at LSN 4, such as the event e3.0")
+}
+
+// EV-1: the event IDs are unique, the sequence numbers grow, and a read and
+// the answer of a commit give each event what its entry gives it.
+func TestStreamChecksReportTheIdentifiersOfEvents(t *testing.T) {
+	h := goodStreamHistory(t)
+	h.commits[1].events[0].event.EventID = eventA1.EventID
+	wantStreamViolation(t, h.check(), "EV-1", "has the event ID of the event e1.0")
+
+	h = goodStreamHistory(t)
+	h.commits[1].events[0].event.Seq = 1
+	wantStreamViolation(t, h.check(), "EV-1", "has the sequence number 1, and an event of the same Stream and tenant of the committed entry at LSN 1 has 1")
+
+	h = goodStreamHistory(t)
+	changed := eventA2
+	changed.Type = "order.paid"
+	h.ops[opStreamReadA].Response = &Response{Results: []StepResult{readResult(eventA1, changed)}}
+	wantStreamViolation(t, h.check(), "EV-1", "statement 0 of operation 3 reads the event e2.0 of the committed entry at LSN 2 with another type")
+
+	h = goodStreamHistory(t)
+	h.ops[opStreamEmitA2].Response.Emits[0].Seq = 7
+	wantStreamViolation(t, h.check(), "EV-1", "gives its event e2.0 the event ID")
+}
+
+// EV-9: a Stream holds at most max_size bytes on a shard, and at most
+// max_size_per_tenant bytes of a tenant.
+func TestStreamChecksReportAStreamOverItsLimits(t *testing.T) {
+	spec, _ := streamSpecOf("ev_drop")
+	big := func(tn string, seq uint64, m int64) logentry.StreamEvent {
+		return eventOf(tn, seq, m, 0, int(spec.maxSize/2))
+	}
+	h := &streamHistory{t: t}
+	for k, e := range []logentry.StreamEvent{big("", 1, 1), big("", 2, 2), big(tenantA, 1, 3), big(tenantA, 2, 4)} {
+		i := h.addOp(MethodExecuteTx, e.Tenant, OK, &Response{}, emitOfEvent("ev_drop", e))
+		shard := shardmap.GlobalID
+		if k >= 2 {
+			shard = shardA
+		}
+		h.commits = append(h.commits, streamCommit{op: i, shard: shard, events: []streamEventOf{{limitID, e}}})
+	}
+	vs := h.check()
+	wantStreamViolation(t, vs, "EV-9", "the Stream ev_drop holds 1048586 bytes of events on the shard \"shard_0\", more than its max_size of 1048576 bytes")
+	wantStreamViolation(t, vs, "EV-9", "the Stream ev_drop holds 1048586 bytes of events of the tenant tenant-a, more than its max_size_per_tenant of 1048576 bytes")
+}
+
+// TN-1: the events of a batch with a tenant ID have its tenant, and a read
+// with a tenant ID returns only events of its tenant.
+func TestStreamChecksReportAnEventOfAnotherTenant(t *testing.T) {
+	h := goodStreamHistory(t)
+	h.commits[0].events[0].event.HasTenant, h.commits[0].events[0].event.Tenant = false, ""
+	wantStreamViolation(t, h.check(), "TN-1", "appends the event e1.0 of no tenant, and the transaction has the tenant ID tenant-a")
+
+	h = goodStreamHistory(t)
+	h.ops[opStreamReadA].Response = &Response{Results: []StepResult{readResult(eventA1, eventA2, event0)}}
+	wantStreamViolation(t, h.check(), "TN-1", "statement 0 of operation 3 with the tenant tenant-a reads the event e3.0 of no tenant")
+}

@@ -43,10 +43,19 @@ func isCatalogKey(key []byte) bool {
 	return false
 }
 
+// isShardStreamKey reports whether key is a key of the end or of the counts
+// of a Stream. Each shard that has events of a Stream keeps them under the
+// same keys.
+func isShardStreamKey(key []byte) bool {
+	return bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag())
+}
+
 // mergeShardLayers combines the KV and Stream layers across all shards into a
 // single unified Model for state-wide validation (catalog and ShardMap from
 // meta, data and streams from Data Shards), reporting any cross-shard data key
-// collision as an SH-1 violation.
+// collision as an SH-1 violation. The merged Model leaves out the keys of the
+// end and of the counts of each Stream, which each shard keeps under the
+// same keys.
 func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 	out := Model{
 		Tables:  map[string]string{},
@@ -98,7 +107,7 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 		}
 		for k, v := range m.Tables {
 			kb := []byte(k)
-			if isCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) {
+			if isCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || isShardStreamKey(kb) {
 				continue
 			}
 			if slices.ContainsFunc(pendingDropSpans, func(sp keyspace.Span) bool { return sp.Contains(kb) }) {
@@ -321,6 +330,20 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			want := sm.ShardForTenant(tenantID)
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d unique entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.StreamEvent.Tag()):
+			_, tn, _, derr := keyspace.DecodeStreamEventPrefix(key)
+			if derr != nil {
+				vs = append(vs, shardViolation("SH-1", "shard %q (%s) has the stream_event key %x, which does not decode: %v", shardID, where, key, derr))
+				return
+			}
+			want := shardmap.GlobalID
+			tenantID, hasTenant := tn.ID()
+			if hasTenant {
+				want = sm.ShardForTenant(tenantID)
+			}
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "the stream_event key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.RowIdMap.Tag()):
 			id, _, _, derr := keyspace.DecodeRowIdMapPrefix(key, false)

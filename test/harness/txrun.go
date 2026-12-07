@@ -39,7 +39,8 @@ import (
 // them with CheckTransactions. It also checks each stop with CheckStop, the
 // replay of the committed entries from the empty state against the
 // checkpoint that the server made at its last stop, with the committed
-// entries after it, with CheckReplay, that state with CheckState and
+// entries after it, with CheckReplay, the layers of that state against the
+// committed entries with CheckModel, that state with CheckState and
 // CheckRemovedKeys, the files of the Columnar Store of each shard at the
 // stop with CheckColumnarFiles, and the leader times of the entries with
 // CheckLeaderTime. Then CheckSameParts replays the entries of each shard
@@ -109,7 +110,7 @@ func RunServer(ctx context.Context, cfg ServerConfig) (*Result, error) {
 // and checks the record.
 func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) error {
 	lives := []serverLife{{load: true, small: true}, {small: true, sqlCLIPagination: true}}
-	_, err := runServerRun(ctx, serverRun{seed: seed, lives: lives, serial: true}, dir, res)
+	_, err := runServerRun(ctx, serverRun{seed: seed, lives: lives, serial: true, waits: true}, dir, res)
 	return err
 }
 
@@ -190,6 +191,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 					shardReplay.Error = sb.refused.Error()
 				}
 				res.Violations = append(res.Violations, CheckReplay(liveStates[sid], []Replay{shardReplay})...)
+				res.Violations = append(res.Violations, CheckModel(sb.commits, liveStates[sid], liveLayers[sid])...)
 				res.Violations = append(res.Violations, CheckRemovedKeys(sb.commits, liveStates[sid], liveLayers[sid])...)
 			}
 			res.Violations = append(res.Violations, CheckShardPlacement(liveLayers, commitsByShard)...)

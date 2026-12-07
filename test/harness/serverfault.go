@@ -64,6 +64,9 @@ type serverRun struct {
 	defects []string
 	// serial runs the serial run after the last life.
 	serial bool
+	// waits makes the load wait for the max_age of a Stream, when the seed
+	// gives it such requests (txLoad.withAged).
+	waits bool
 	// lateExit makes the lives see the exit of a server process only when
 	// they wait for it, as when the harness reaps a killed process after the
 	// workers of the load end. Tests set it to fix that order.
@@ -258,6 +261,9 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		run: run, dir: dir, dataDir: filepath.Join(dir, "data"), plan: newTxLoad(run.seed), rec: &recorder{},
 		long:   testport.Enabled && run.seed.Rand(streamLongBatches).IntN(longBatchesOneIn) == 0,
 		scenes: Scenes{},
+	}
+	if run.waits {
+		l.plan = l.plan.withAged()
 	}
 	if err := os.MkdirAll(filepath.Join(dir, removedWALDir), 0o755); err != nil {
 		return 0, fmt.Errorf("make the directory of the removed WAL segments: %w", err)

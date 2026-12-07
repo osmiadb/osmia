@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The events of a Stream are not keys of the transaction. An EMIT gives its
@@ -109,6 +110,10 @@ type Stream struct {
 // one emits events with no tenant: a clause that names a tenant fails with
 // INVALID_REQUEST.
 func EventTenant(s Stream, has bool, id tenant.ID) (hasTenant bool, tenantID string, err error) {
+	if testport.Enabled && testport.Defect(defectStreamIgnoresTenant) {
+		v, _ := id.Get()
+		return has, v, nil
+	}
 	txID, tenanted := s.Tenant.Get()
 	if !has {
 		return tenanted, txID, nil
@@ -121,6 +126,12 @@ func EventTenant(s Stream, has bool, id tenant.ID) (hasTenant bool, tenantID str
 	}
 	return true, txID, nil
 }
+
+// defectStreamIgnoresTenant is the defect of the test-only build that gives
+// an event the tenant of its TENANT clause, or no tenant without the clause,
+// whatever the tenant ID of the transaction, and that makes a read of one
+// tenant read the events of every tenant of its shard.
+const defectStreamIgnoresTenant = "stream_ignores_tenant"
 
 // CreateStream writes the definition of the new Stream s and its name name
 // in the namespace ns. full is the name of s with its namespace.
@@ -426,6 +437,9 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 // in them.
 func ScanStream(tx StreamReader, src txn.Source, acct *account.Statement, s Stream, r StreamRange, fn func(values []types.Value) error) error {
 	id := uint64(s.Def.ID)
+	if testport.Enabled && testport.Defect(defectStreamIgnoresTenant) {
+		r = StreamRange{Every: true}
+	}
 	lower, upper, ok, err := r.span(id)
 	if err != nil || !ok {
 		return err

@@ -90,7 +90,7 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 		matchedLSN: map[int]logentry.LSN{},
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
-		multiShard: shardOf != nil, shardOf: shardOf,
+		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(),
 	}
 	if err := c.readRequests(); err != nil {
 		return nil, err
@@ -121,6 +121,12 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 	c.checkIDs()
 	c.checkBadRows()
 	c.checkPercentileProbes()
+	if err := c.checkStreamReads(); err != nil {
+		return nil, err
+	}
+	if err := c.checkEmitResults(); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -177,6 +183,8 @@ type txChecker struct {
 	violations []Violation
 	multiShard bool
 	shardOf    map[logentry.LSN]string
+	// streams holds what the checks of the Streams read (streamcheck.go).
+	streams *streamChecker
 }
 
 func (c *txChecker) add(invariant, format string, args ...any) {
@@ -297,6 +305,8 @@ func (c *txChecker) apply(cm Commit) error {
 	}
 	c.checkNumbers(cm.LSN, numbers, ch)
 	c.checkRowIDs(cm.LSN, ch)
+	// batch is the operation of the batch of the entry, or -1.
+	batch := -1
 	switch {
 	case len(markers) > 1:
 		c.add("TX-2", "the committed entry at LSN %d has the markers %v of %d batches, and the entry of a transaction has one", cm.LSN, markers, len(markers))
@@ -310,6 +320,7 @@ func (c *txChecker) apply(cm Commit) error {
 			c.committed[j] = append(c.committed[j], cm.LSN)
 		}
 		c.commitOp[cm.LSN] = i
+		batch = i
 		_, isDDL := parseDDLMarker(c.ops[i].Request.Key)
 		if isDDL && ch.noDataOrCatalogEffects() && canBeNoOpDDL(c.statements[i]) {
 			// A conditional DDL batch that finds its precondition already met writes
@@ -337,6 +348,9 @@ func (c *txChecker) apply(cm Commit) error {
 		if err := c.checkRecords(cm.LSN, -1, ch); err != nil {
 			return err
 		}
+	}
+	if err := c.applyEvents(cm.LSN, batch, ch); err != nil {
+		return err
 	}
 	if err := c.model.apply(cm.LSN, ch); err != nil {
 		return err
@@ -448,7 +462,8 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 		len(ch.puts) == 0 && len(ch.orphans) == 0 && len(ch.deletes) == 0 &&
 		len(ch.ranges) == 0 && len(ch.entries) == 0 &&
 		len(ch.counters) == 0 && len(ch.rowIDCounters) == 0 && len(ch.other) == 0 &&
-		len(ch.columnar) == 0 && len(ch.seqs) == 0
+		len(ch.columnar) == 0 && len(ch.seqs) == 0 &&
+		len(ch.streams) == 0 && len(ch.streamNames) == 0 && len(ch.events) == 0
 }
 
 // assignMultiCommitOps matches each committed LSN of a key group that committed
@@ -811,8 +826,23 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			add("TX-2", "writes the descriptor of the object %d, which has no name of the entry", id)
 		}
 	}
-	if ch.counter && len(b.created) == 0 {
-		add("TX-2", "writes the id_counter, and no statement of the batch creates a table")
+	for name, id := range ch.streamNames {
+		s, ok := b.createdStreams[name]
+		if !ok {
+			add("TX-2", "changes the name of the Stream %s, which no statement of the batch creates", name)
+			continue
+		}
+		if err := sameStream(s, ch.streams[id]); err != nil {
+			add("TX-2", "creates the Stream %s with another definition than its statement: %v", name, err)
+		}
+	}
+	for id := range ch.streams {
+		if !slices.Contains(slices.Collect(maps.Values(ch.streamNames)), id) {
+			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
+		}
+	}
+	if ch.counter && len(b.created)+len(b.createdStreams) == 0 {
+		add("TX-2", "writes the id_counter, and no statement of the batch creates a table or a Stream")
 	}
 	if ch.system {
 		add("TX-2", "writes the catalog of a namespace, which no statement of the batch writes")
@@ -1234,7 +1264,8 @@ func (c *txChecker) observations(i int) ([]observation, error) {
 	var out []observation
 	for j, s := range c.statements[i] {
 		q, ok := s.(*syntax.Query)
-		if !ok {
+		if _, stream := streamRead(s); !ok || stream {
+			// checkStreamReads checks the reads of the Streams.
 			continue
 		}
 		spec, err := readOf(q)
@@ -1312,7 +1343,7 @@ func (c *txChecker) checkOrders() {
 		res := results(op)
 		for j, s := range c.statements[i] {
 			q, ok := s.(*syntax.Query)
-			if !ok || j >= len(res) {
+			if _, stream := streamRead(s); !ok || stream || j >= len(res) {
 				continue
 			}
 			// observations reports a read of another form.
@@ -1497,6 +1528,9 @@ type txModel struct {
 	// seqs holds the value of each counter of the sequence numbers of the
 	// rows of the Append-Only tables, by its key.
 	seqs map[string]uint64
+	// streams holds the object ID of the Stream of each name of the
+	// namespace public.
+	streams map[string]catalog.ObjectID
 }
 
 // storedRow is a row that the Table / State layer holds: the text of its
@@ -1533,7 +1567,7 @@ func newTxModel() *txModel {
 	return &txModel{
 		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{}, rows: map[catalog.ObjectID]map[string]storedRow{},
 		keys: map[catalog.ObjectID]map[string]string{}, versions: map[string][]*tableVersion{}, rules: map[*catalog.Table]*tableRules{},
-		fwdChunks: map[string][]byte{}, seqs: map[string]uint64{},
+		fwdChunks: map[string][]byte{}, seqs: map[string]uint64{}, streams: map[string]catalog.ObjectID{},
 	}
 }
 
@@ -1609,6 +1643,15 @@ type entryChanges struct {
 	// writes, by their keys (appendcheck.go).
 	columnar []logentry.Mutation
 	seqs     map[string][]byte
+	// streams holds the definitions of the Streams that the entry writes,
+	// and streamNames the Stream of each name of the namespace public that
+	// it writes.
+	streams     map[catalog.ObjectID]*catalog.Stream
+	streamNames map[string]catalog.ObjectID
+	// events are the mutations of the entry on the events of the Streams,
+	// in the order of the entry: the appends to the Stream layer and its
+	// deletes, and the writes and the deletes of the keys of the Streams.
+	events []logentry.Mutation
 }
 
 // decode returns the changes of the entry e on the state of m.
@@ -1617,7 +1660,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 		names: map[string]catalog.ObjectID{}, tables: map[catalog.ObjectID]*catalog.Table{}, puts: map[string][]byte{}, rowTables: map[string]*catalog.Table{},
 		stored: map[string]storedRow{}, broken: map[string]error{}, deletedRows: map[string]rowRef{}, records: map[string][]byte{},
 		entries: map[string]bool{}, entryValues: map[string][]byte{}, counters: map[string][]byte{}, rowIDCounters: map[string][]byte{},
-		seqs: map[string][]byte{},
+		seqs:    map[string][]byte{},
+		streams: map[catalog.ObjectID]*catalog.Stream{}, streamNames: map[string]catalog.ObjectID{},
 	}
 	var rowPuts []logentry.TablePut
 	for _, eff := range e.Mutations {
@@ -1636,6 +1680,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				switch d := d.(type) {
 				case *catalog.Table:
 					ch.tables[id] = d
+				case *catalog.Stream:
+					ch.streams[id] = d
 				default:
 					ch.system = true
 				}
@@ -1647,6 +1693,10 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				target, err := catalog.DecodeNameTarget(eff.Value)
 				if err != nil {
 					return nil, err
+				}
+				if ns == catalog.PublicID && target.Kind == catalog.KindStream {
+					ch.streamNames[name] = target.ID
+					continue
 				}
 				if ns != catalog.PublicID || target.Kind != catalog.KindTable {
 					ch.system = true
@@ -1668,11 +1718,16 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.rowIDCounters[string(eff.Key)] = eff.Value
 			case bytes.HasPrefix(eff.Key, keys.ColumnarSeq.Tag()):
 				ch.seqs[string(eff.Key)] = eff.Value
+			case isStreamKey(eff.Key):
+				ch.events = append(ch.events, eff)
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
 		case logentry.TableDelete:
 			switch {
+			case isStreamKey(eff.Key):
+				ch.events = append(ch.events, eff)
+				continue
 			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
 				ch.recordDeletes = append(ch.recordDeletes, eff.Key)
 				continue
@@ -1683,9 +1738,15 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 			}
 			ch.deletes = append(ch.deletes, eff.Key)
 		case logentry.TableDeleteRange:
+			if isStreamRange(eff) {
+				ch.events = append(ch.events, eff)
+				continue
+			}
 			ch.ranges = append(ch.ranges, eff)
 		case logentry.ColumnarAppend, logentry.ColumnarDelete, logentry.ExpireColumnarParts:
 			ch.columnar = append(ch.columnar, eff)
+		case logentry.StreamAppend, logentry.StreamDelete:
+			ch.events = append(ch.events, eff)
 		default:
 			return nil, fmt.Errorf("a mutation of the type %T, which the load does not cause", eff)
 		}
@@ -1879,6 +1940,9 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 	for name, id := range ch.names {
 		m.names[name] = id
 		changed[name] = true
+	}
+	for name, id := range ch.streamNames {
+		m.streams[name] = id
 	}
 	for key := range ch.puts {
 		t := ch.rowTables[key]

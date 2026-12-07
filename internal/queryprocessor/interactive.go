@@ -240,7 +240,7 @@ func (it *Interactive) commit(ctx context.Context) error {
 	tx.Finish(func(f commitrequest.Finalized) error {
 		it.emitted = make([]EmitResult, len(f.Emits))
 		for i, a := range f.Emits {
-			it.emitted[i] = EmitResult{EventID: a.EventID, Seq: a.Seq, EmittedAt: a.EmittedAt, VisibleAt: a.VisibleAt}
+			it.emitted[i] = emitResult(a)
 		}
 		if it.fit != nil {
 			return it.fit(it.emitted)

@@ -581,9 +581,15 @@ func (q *queryRead) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 }
 
 // Emit emits no event, because a query writes nothing.
-func (q *queryRead) Emit(catalog.ObjectID, string, logentry.StreamEvent, int) (int, error) {
+func (q *queryRead) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	q.wroteOnce()
-	return 0, q.wrote()
+	return txn.Emitted{}, q.wrote()
+}
+
+// Cancel cancels no event, because a query writes nothing.
+func (q *queryRead) Cancel(keyspace.Receipt) error {
+	q.wroteOnce()
+	return q.wrote()
 }
 
 // Emits returns 0, because a query emits no event.

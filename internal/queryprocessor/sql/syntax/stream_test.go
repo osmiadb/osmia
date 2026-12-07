@@ -62,6 +62,14 @@ func TestStreamStatements(t *testing.T) {
 		},
 		{"EXPLAIN EMIT INTO s TYPE 'a' PAYLOAD ?", "(explain (emit s (type 'a') (payload ?0)))"},
 
+		// CANCEL.
+		{"CANCEL ?", "(cancel ?0)"},
+		{"cancel 'abc';", "(cancel 'abc')"},
+		{"CANCEL (SELECT receipt FROM scheduled_events(s) WHERE name = ?)", "(cancel (subquery (query (select [receipt] (from (func scheduled_events s)) (where (= name ?0))))))"},
+		{"CANCEL r || x", "(cancel (|| r x))"},
+		{"EXPLAIN CANCEL ?", "(explain (cancel ?0))"},
+		{"CANCEL cancel", "(cancel cancel)"},
+
 		// The words of the Stream statements are not reserved: each is a
 		// name where the grammar does not expect it.
 		{
@@ -147,6 +155,9 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"EMIT INTO s TYPE 'a' PAYLOAD p FROM t, unnest((SELECT 1))", "unnest", "unnest after a comma in FROM takes no subquery"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p RETURNING", "", "expected an expression, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p IN BACKGROUND", "IN B", "expected the end of the statement, found a reserved word"},
+		{"CANCEL", "", "expected an expression, found the end of the statement"},
+		{"CANCEL ? 'secret'", "'secret'", "expected the end of the statement, found a string literal"},
+		{"CANCEL ?, ?", ",", "expected the end of the statement, found ','"},
 	}
 	for _, tt := range tests {
 		off := len(tt.sql)
@@ -190,6 +201,12 @@ func TestStreamPositions(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := parsed.Statement.(*DropStream)
+	const cancel = "CANCEL  r || ?"
+	parsed, err = Parse(cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := parsed.Statement.(*Cancel)
 	for _, tt := range []struct {
 		sql  string
 		node Node
@@ -224,6 +241,8 @@ func TestStreamPositions(t *testing.T) {
 		{truncate, tr.Tenant, "?"},
 		{drop, d, "DROP"},
 		{drop, d.Name, "s"},
+		{cancel, ca, "CANCEL"},
+		{cancel, ca.Receipt, "r ||"},
 	} {
 		got := tt.node.Pos()
 		if got < 0 || got+len(tt.want) > len(tt.sql) || tt.sql[got:got+len(tt.want)] != tt.want {

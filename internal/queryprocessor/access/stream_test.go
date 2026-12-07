@@ -1,0 +1,113 @@
+package access
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+// shardKeys is the state of one shard: its keys and their values.
+type shardKeys map[string][]byte
+
+// putTenant writes the counts of the events of the tenant kt of the stream
+// id, and its keys among the oldest visible events, the next scheduled
+// events, and the lowest positions, as the Adjudicator writes them.
+func (s shardKeys) putTenant(t *testing.T, id uint64, kt keyspace.Tenant, st keyspace.StreamTenantStats) {
+	t.Helper()
+	part, err := keyspace.EncodeStreamTenantPart(kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := keyspace.StreamTenantStatsKey(id, kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s[string(key)] = keyspace.EncodeStreamTenantStats(st)
+	if st.VisibleCount > 0 {
+		s[string(keyspace.StreamShardAgeKey(id, st.OldestVisibleAt, st.OldestVisibleSeq))] = part
+	}
+	if st.ScheduledCount > 0 {
+		s[string(keyspace.StreamShardSchedKey(id, st.NextScheduledAt, st.NextScheduledID))] = part
+	}
+	s[string(keyspace.StreamShardMinPosKey(id, st.MinLivePos, keyspace.StreamOwnerTenant))] = part
+}
+
+// lookShards returns a Look that reads the keys of each shard in turn, as a
+// read of every shard does.
+func lookShards(shards ...shardKeys) Look {
+	return func(lower, upper []byte, fn func(key, value []byte) error) error {
+		for _, s := range shards {
+			var keys []string
+			for k := range s {
+				if k >= string(lower) && k < string(upper) {
+					keys = append(keys, k)
+				}
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				if err := fn([]byte(k), s[k]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+}
+
+// The totals of a Stream sum the visible and the scheduled events of the
+// shards, and give the oldest visible event and the next scheduled event of
+// any tenant. The tenants are each tenant with events, visible or scheduled,
+// with the counts of both.
+func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
+	const id = 7
+	a, b, c := keyspace.ForTenant("a"), keyspace.ForTenant("b"), keyspace.ForTenant("c")
+	shardA, shardB := shardKeys{}, shardKeys{}
+	stA := keyspace.StreamTenantStats{VisibleCount: 2, VisibleBytes: 20, OldestVisibleAt: 100, OldestVisibleSeq: 1, ScheduledCount: 1, ScheduledBytes: 5, NextScheduledAt: 500, NextScheduledID: [16]byte{1}}
+	stB := keyspace.StreamTenantStats{ScheduledCount: 2, ScheduledBytes: 8, NextScheduledAt: 300, NextScheduledID: [16]byte{2}, MinLivePos: 3}
+	stC := keyspace.StreamTenantStats{VisibleCount: 1, VisibleBytes: 7, OldestVisibleAt: 50, OldestVisibleSeq: 1}
+	shardA.putTenant(t, id, a, stA)
+	shardA.putTenant(t, id, b, stB)
+	shardB.putTenant(t, id, c, stC)
+	shardA[string(keyspace.StreamShardStatsKey(id))] = keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: 6, VisibleCount: 2, VisibleBytes: 20, ScheduledCount: 3, ScheduledBytes: 13})
+	shardB[string(keyspace.StreamShardStatsKey(id))] = keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: 2, VisibleCount: 1, VisibleBytes: 7})
+	look := lookShards(shardA, shardB)
+
+	got, err := ReadStreamTotals(look, pageStatement(t), id)
+	want := StreamTotals{EventCount: 6, SizeBytes: 40, MaxShardBytes: 33, ScheduledCount: 3, HasOldest: true, OldestVisibleAt: 50, HasNextScheduled: true, NextScheduledAt: 300}
+	if err != nil || got != want {
+		t.Errorf("ReadStreamTotals = %+v, %v, want %+v", got, err, want)
+	}
+
+	read := func(tn tenant.ID) string {
+		t.Helper()
+		var out []string
+		err := ReadTenantStreamStats(look, pageStatement(t), catalog.ObjectID(id), tn, func(s TenantStreamStats) error {
+			out = append(out, fmt.Sprintf("%+v", s))
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(out)
+		return fmt.Sprint(out)
+	}
+	of := func(tid string, n, size, scheduled uint64, oldest, next int64) string {
+		return fmt.Sprintf("%+v", TenantStreamStats{HasTenant: true, Tenant: tid, EventCount: n, SizeBytes: size, ScheduledCount: scheduled, OldestVisibleAt: oldest, NextScheduledAt: next})
+	}
+	all := []string{of("a", 3, 25, 1, 100, 500), of("b", 2, 8, 2, 0, 300), of("c", 1, 7, 0, 50, 0)}
+	slices.Sort(all)
+	if got, want := read(tenant.ID{}), fmt.Sprint(all); got != want {
+		t.Errorf("the tenants are %s, want %s", got, want)
+	}
+	pinned, err := tenant.Parse("b", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(pinned), fmt.Sprint([]string{of("b", 2, 8, 2, 0, 300)}); got != want {
+		t.Errorf("the tenant b is %s, want %s", got, want)
+	}
+}

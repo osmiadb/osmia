@@ -197,12 +197,14 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		return nil, fmt.Errorf("open the key-value store in %s: %w", dir, err)
 	}
 	s.e = e
+	//detcheck:allow background flush and compaction owner goroutine
 	go s.run()
 	return s, nil
 }
 
 // signal puts a value in c, unless it holds one. It does not wait.
 func signal(c chan struct{}) {
+	//detcheck:allow non-blocking wakeup signal to background owner goroutine
 	select {
 	case c <- struct{}{}:
 	default:
@@ -222,6 +224,7 @@ func (s *EngineStore) brokenBy(err error) {
 
 // isBroken reports whether the storage engine broke.
 func (s *EngineStore) isBroken() bool {
+	//detcheck:allow non-blocking check for closed broken channel
 	select {
 	case <-s.broken:
 		return true
@@ -252,6 +255,7 @@ func (s *EngineStore) stall() func() {
 func (s *EngineStore) run() {
 	defer close(s.done)
 	for {
+		//detcheck:allow background loop stop check on broken or quit channel
 		select {
 		case <-s.broken:
 			s.report()
@@ -338,6 +342,7 @@ func (s *EngineStore) pace(r engine.Result) {
 		if err != nil || p.Urgent || p.Kind == engine.StepNone {
 			return
 		}
+		//detcheck:allow background compaction pacing wait
 		select {
 		case <-t.C():
 			return
@@ -354,6 +359,7 @@ func (s *EngineStore) pace(r engine.Result) {
 // storage engine failed. A failed call broke the storage engine, or found it
 // closed, so the wait is short.
 func (s *EngineStore) waitEnd() {
+	//detcheck:allow background owner waits for break or close signal
 	select {
 	case <-s.broken:
 	case <-s.quit:
@@ -370,6 +376,7 @@ func (s *EngineStore) idle(rewrite time.Time) {
 		defer t.Stop()
 		at = t.C()
 	}
+	//detcheck:allow background owner idle wait for flush, rewrite, break, or close
 	select {
 	case <-s.wake:
 	case <-s.released:
@@ -387,6 +394,7 @@ func (s *EngineStore) idle(rewrite time.Time) {
 func (s *EngineStore) noRoom() {
 	t := clock.NewTimer(s.clock, s.fixed.RoomRetryInterval)
 	defer t.Stop()
+	//detcheck:allow background owner retry wait when disk has no room
 	select {
 	case <-s.wake:
 	case <-s.released:
@@ -424,6 +432,7 @@ func (s *EngineStore) acquirePace() (proceed, urgent bool) {
 		if claimed {
 			return true, false
 		}
+		//detcheck:allow background compaction pacer turn wait
 		select {
 		case <-w.signal:
 		case <-timer:
@@ -440,6 +449,7 @@ func (s *EngineStore) acquirePace() (proceed, urgent bool) {
 // serve takes the steps that a test asks for, until Close or until the Store
 // breaks.
 func (s *EngineStore) serve() {
+	//detcheck:allow stepped-mode test driver channel handshake
 	select {
 	case req := <-s.steps:
 		req <- s.runSteps()
@@ -483,6 +493,7 @@ func (s *EngineStore) runSteps() error {
 // Close.
 func (s *EngineStore) step() error {
 	req := make(chan error, 1)
+	//detcheck:allow stepped-mode test driver channel send or done check
 	select {
 	case s.steps <- req:
 	case <-s.done:

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -336,7 +337,7 @@ func (e *Engine) boundsOf(cur *manifest.State) stepBounds {
 				names := overlapping(runOf(cur, level+1), in.slices)
 				sum := dataInput(in.file)
 				ss := slices.Clone(in.slices)
-				for name := range names {
+				for _, name := range slices.SortedFunc(maps.Keys(names), base.FileName.Compare) {
 					sum = sum.plus(dataInput(below[name].file))
 					ss = append(ss, below[name].slices...)
 				}

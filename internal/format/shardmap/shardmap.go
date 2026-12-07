@@ -141,7 +141,8 @@ func (m Map) Validate() error {
 	if next != keyspace.BucketCount {
 		return fmt.Errorf("validate shard map: gap covering buckets [%d, %d) after last range", next, keyspace.BucketCount)
 	}
-	for tenantID, shardID := range m.Pins {
+	for _, tenantID := range slices.Sorted(maps.Keys(m.Pins)) {
+		shardID := m.Pins[tenantID]
 		if tenantID == "" {
 			return fmt.Errorf("validate shard map: pin has an empty tenant ID")
 		}

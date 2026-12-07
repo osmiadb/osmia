@@ -313,6 +313,7 @@ func (scalars) JsonObject(functions.Signature) scalarKernel {
 					return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the key of the argument %d of the function json_object at the offset %d is NULL; a key of an object is a string", i+1, pos))
 				}
 				if first, dup := keys[k.AsString()]; dup {
+					//msgcheck:allow first is the argument position of the earlier duplicate key, not a data value
 					return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the keys of the arguments %d and %d of the function json_object at the offset %d are the same; an object has each key once", first, i+1, pos))
 				}
 				keys[k.AsString()] = i + 1

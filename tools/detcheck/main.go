@@ -1,21 +1,27 @@
-// Command detcheck checks that the code of the State Machine does nothing
-// whose result changes from run to run, where the type checker and the lint
-// configuration cannot see it. It reports:
+// Command detcheck checks that the State Machine and its internal storage and
+// format dependencies do nothing whose result changes from run to run. It
+// reports, directly and transitively across internal packages:
 //
-//   - a go statement, because the order in which goroutines run changes from
-//     run to run,
-//   - a select statement, because select picks among the ready cases at
-//     random,
-//   - a range over a map, because the order of a map changes from run to
-//     run,
-//   - a use of maps.Keys, maps.Values, or maps.All, except as the argument of
-//     slices.Sorted, slices.SortedFunc, or slices.SortedStableFunc, for the
-//     same reason.
+//   - a go statement, sync.WaitGroup.Go, or errgroup.Group.Go/TryGo,
+//   - a select statement or reflect.Select,
+//   - a range over a map, maps.DeleteFunc, maps.EqualFunc, sync.Map.Range, or
+//     reflect.Value.MapRange/MapKeys,
+//   - a use of maps.Keys, maps.Values, or maps.All, except
+//     slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp), or
+//     slices.Sorted(maps.Values(m)),
+//   - proto.Marshal or proto.MarshalOptions without Deterministic: true,
+//   - calls to math/rand, math/rand/v2, crypto/rand, hash/maphash, or
+//     uuid.New*.
 //
-// It checks every package that it gets. Run it on the packages of the State
-// Machine:
+// It skips test files. Outside internal/storage/statemachine and
+// internal/format, an async coordination goroutine or select may carry
+// //detcheck:allow with a reason on the line above or at the end of its line.
+// No allowance silences map iteration, non-deterministic marshaling, or
+// randomness.
 //
-//	go run ./tools/detcheck ./internal/storage/statemachine/...
+// Run it on the packages of the State Machine and deterministic layers:
+//
+//	go run ./tools/detcheck ./internal/storage/statemachine/... ./internal/format/...
 //
 // To check the files of the test-only build, set GOFLAGS=-tags=osmiatest.
 // The exit code is 0 when it finds nothing, 3 when it reports a finding, and

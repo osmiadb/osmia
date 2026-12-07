@@ -114,6 +114,7 @@ func (p *Pool) Background(ctx context.Context, c clock.Clock, urgent bool, wake 
 		if claimed {
 			return func(n uint64) { p.pacer.release(c, n) }, nil
 		}
+		//detcheck:allow shared background compaction pacer wait
 		select {
 		case <-w.signal:
 		case <-timer:
@@ -213,6 +214,7 @@ func (w *waiter) poll() (claimed bool, timer <-chan time.Time) {
 		return false, nil
 	}
 	if p.timer != nil {
+		//detcheck:allow non-blocking check whether background pacer timer already elapsed
 		select {
 		case <-p.timer.C():
 			p.elapsedLocked(w.c)
@@ -270,6 +272,7 @@ func (p *pacer) wakeHeadLocked() {
 	if len(p.queue) == 0 {
 		return
 	}
+	//detcheck:allow non-blocking wakeup signal to next background pacer waiter
 	select {
 	case p.queue[0].signal <- struct{}{}:
 	default:

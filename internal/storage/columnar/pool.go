@@ -93,6 +93,7 @@ func (p *Pool) WaitRoom(ctx context.Context) error {
 		if start.IsZero() {
 			start = p.clock.Now()
 		}
+		//detcheck:allow backpressure wait before admitting a new append; never called during Apply
 		select {
 		case <-room:
 		case <-ctx.Done():

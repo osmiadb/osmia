@@ -6,14 +6,17 @@
 //     constant and whose arguments are allowed.
 //   - An argument of the error or the line, other than the message, is a
 //     constant, or has an integer, a float, or a boolean type.
-//   - No argument is a call of a method that returns the data of a value of
-//     a row, a literal, or a parameter: types.Value of
-//     internal/queryprocessor/types and Value of the API. Such a call can
-//     return an integer, a float, or a boolean that is data.
+//   - No argument reads or derives from a data value or a secret through
+//     local variables, assignments, struct fields, range loops, type switches,
+//     unary or binary operations, indexing, conversions, closures, or calls.
+//     Sizes, counts, and type metadata (such as len, cap, Value.IsNull,
+//     Value.Kind, Value.Len, Value.Entries, Decimal.Scale, and Literal.At)
+//     are allowed.
 //
 // It checks these calls:
 //
 //   - dberr.New: the message,
+//   - dberr.Internal: tainted arguments of fmt.Errorf in the cause,
 //   - Error.Within of dberr: the text in front of the message,
 //   - dberr.Field: the value of the field of the metadata,
 //   - Logger.Debug of internal/logging: the message, and the key and the

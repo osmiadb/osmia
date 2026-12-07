@@ -5,6 +5,7 @@ import (
 	"container/heap"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 
@@ -152,7 +153,7 @@ func overlapping(r *manifest.Run, ss []base.Slice) map[base.FileName]bool {
 // overlap one of ss. It is 0 when r is nil.
 func overlapBytes(r *manifest.Run, ss []base.Slice) uint64 {
 	var n uint64
-	for name := range overlapping(r, ss) {
+	for _, name := range slices.SortedFunc(maps.Keys(overlapping(r, ss)), base.FileName.Compare) {
 		f, _ := r.File(name)
 		n += f.Size
 	}

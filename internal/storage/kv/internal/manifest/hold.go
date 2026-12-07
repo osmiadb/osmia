@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -101,11 +102,7 @@ func (d *Dir) Close() error {
 		d.mu.Unlock()
 		return ErrClosed
 	}
-	open := make([]*Hold, 0, len(d.holds))
-	for h := range d.holds {
-		open = append(open, h)
-	}
-	slices.SortFunc(open, func(a, b *Hold) int { return cmp.Compare(d.holds[a], d.holds[b]) })
+	open := slices.SortedFunc(maps.Keys(d.holds), func(a, b *Hold) int { return cmp.Compare(d.holds[a], d.holds[b]) })
 	var err error
 	for _, h := range open {
 		h.released = true

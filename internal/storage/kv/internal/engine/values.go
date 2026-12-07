@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -27,8 +28,8 @@ func (in inlineBytes) addGroups(groups []datafile.GroupBytes) {
 // It is nil when no group does.
 func (e *Engine) splitOf(in inlineBytes) map[string]bool {
 	var out map[string]bool
-	for prefix, n := range in {
-		if n >= uint64(max(e.fixed.ValueSplitMin, 0)) {
+	for _, prefix := range slices.Sorted(maps.Keys(in)) {
+		if in[prefix] >= uint64(max(e.fixed.ValueSplitMin, 0)) {
 			if out == nil {
 				out = map[string]bool{}
 			}

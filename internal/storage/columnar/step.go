@@ -390,7 +390,8 @@ func (s *Store) AfterCommit(st *Step, batch uint64) {
 // pinnedBefore reports whether a snapshot pins a version before the version
 // id. The pin of the step own does not count. The caller holds mu.
 func (s *Store) pinnedBefore(id uint64, own *version) bool {
-	for pinned, n := range s.pins {
+	for _, pinned := range slices.Sorted(maps.Keys(s.pins)) {
+		n := s.pins[pinned]
 		if own != nil && pinned == own.id {
 			n--
 		}

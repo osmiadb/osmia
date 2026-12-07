@@ -36,14 +36,14 @@ var scheduledFactsOf = []*osmiav1.Column{streamColumns[1], streamColumns[4], str
 
 // scheduledFact returns a row of scheduledFacts with no tenant. orderingKey
 // and name are empty for NULL.
-func scheduledFact(seq uint64, typ, orderingKey, name, headers string, delay time.Duration, payload ...byte) *osmiav1.Row {
+func scheduledFact(seq uint64, typ, orderingKey, name string, headers *osmiav1.Value, delay time.Duration, payload ...byte) *osmiav1.Row {
 	opt := func(s string) *osmiav1.Value {
 		if s == "" {
 			return nullValue()
 		}
 		return stringValue(s)
 	}
-	return values(uint64Value(seq), stringValue(typ), nullValue(), opt(orderingKey), opt(name), jsonValue(headers), bytesValue(payload...), intervalValue(int64(delay/time.Second), 0))
+	return values(uint64Value(seq), stringValue(typ), nullValue(), opt(orderingKey), opt(name), headers, bytesValue(payload...), intervalValue(int64(delay/time.Second), 0))
 }
 
 // scheduled_events() gives the events that are committed and not visible
@@ -63,7 +63,7 @@ func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
 			advance := stopClock(t, c.configuration, cl, control)
 			res := cl.sendNotRecorded(t, inTenant("",
-				sqlStep("EMIT INTO ev TYPE 'later' ORDERING KEY 'k' HEADERS ('h' = 'v') PAYLOAD X'01' VISIBLE AFTER INTERVAL '2 hours' NAMED 'n' RETURNING receipt"),
+				sqlStep("EMIT INTO ev TYPE 'later' ORDERING KEY 'k' HEADERS MAP['h' => 'v'] PAYLOAD X'01' VISIBLE AFTER INTERVAL '2 hours' NAMED 'n' RETURNING receipt"),
 				sqlStep("EMIT INTO ev TYPE 'soon' PAYLOAD X'02' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt"),
 				sqlStep("EMIT INTO ev TYPE 'plain' PAYLOAD X'03'"),
 			))
@@ -75,8 +75,8 @@ func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 			cl.checkQueryIn(t, "", none, scheduledColumns, nil, true)
 			sql := "SELECT " + scheduledFacts + " FROM scheduled_events(ev) ORDER BY visible_at"
 			want := []*osmiav1.Row{
-				scheduledFact(2, "soon", "", "", "{}", time.Hour, 2),
-				scheduledFact(1, "later", "k", "n", `{"h":"v"}`, 2*time.Hour, 1),
+				scheduledFact(2, "soon", "", "", headers(), time.Hour, 2),
+				scheduledFact(1, "later", "k", "n", headers("h", "v"), 2*time.Hour, 1),
 			}
 			cl.checkTx(t, "", sql, scheduledFactsOf, want, true)
 			cl.checkQueryIn(t, "", "SELECT "+scheduledFacts+" FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY visible_at", scheduledFactsOf, want, true)
@@ -315,7 +315,7 @@ func TestScheduledEventsPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 				if i == 64 || i == 65 {
 					typ = "k" + strings.Repeat("x", i-63)
 				}
-				cl.emitIn(t, "", sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS ('h' = ?) PAYLOAD ?"+visibleAtFar(0), header, payload))
+				cl.emitIn(t, "", sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS MAP['h' => ?] PAYLOAD ?"+visibleAtFar(0), header, payload))
 			}
 			for _, q := range []struct {
 				what string

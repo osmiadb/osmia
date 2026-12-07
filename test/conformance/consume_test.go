@@ -262,7 +262,7 @@ func TestConsumeDeliversTheEventsAndAckCompletesThem(t *testing.T) {
 		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'before' PAYLOAD X'00'"))
 		cl.execDDL(t, sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds')"))
 		cl.batch(t,
-			sqlStep("EMIT INTO jobs TYPE 'a.b' ORDERING KEY 'k' HEADERS ('h' = 'v') PAYLOAD X'01'"),
+			sqlStep("EMIT INTO jobs TYPE 'a.b' ORDERING KEY 'k' HEADERS MAP['h' => 'v'] PAYLOAD X'01'"),
 			sqlStep("EMIT INTO jobs TYPE 'c' PAYLOAD X'02'"),
 		)
 		cs := cl.consume(t, "w")

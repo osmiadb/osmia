@@ -260,7 +260,7 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 
 // event returns the event of the EMIT p that the parts row give, with an
 // ID of version 7 from the leader, and when it becomes visible. A NULL
-// VISIBLE AT, VISIBLE AFTER, or NAMED fails with INVALID_VALUE.
+// HEADERS, VISIBLE AT, VISIBLE AFTER, or NAMED fails with INVALID_VALUE.
 func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visibility, error) {
 	var e access.Event
 	at := 0
@@ -280,13 +280,15 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visi
 			e.HasOrderingKey, e.OrderingKey = true, v.AsString()
 		}
 	}
-	for _, name := range p.Headers {
+	if p.HasHeaders {
 		v := next()
 		if v.IsNull() {
-			//msgcheck:allow the name of a header is a name that the statement writes, as the name of a column is
-			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the value of the header %s is NULL; a header has a STRING value", name))
+			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the HEADERS of the event are NULL; write a Map(STRING, STRING), or no HEADERS for an event with no headers")
 		}
-		e.Headers = append(e.Headers, logentry.StreamHeader{Name: name, Value: v.AsString()})
+		for i := range v.Entries() {
+			name, value := v.Entry(i)
+			e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: value.AsString()})
+		}
 	}
 	payload := next()
 	if payload.IsNull() {

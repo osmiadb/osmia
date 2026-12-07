@@ -239,7 +239,7 @@ func TestStreamPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 				if i == 64 || i == 65 {
 					typ = "k" + strings.Repeat("x", i-63)
 				}
-				cl.emitIn(t, "", sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS ('h' = ?) PAYLOAD ?", header, payload))
+				cl.emitIn(t, "", sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS MAP['h' => ?] PAYLOAD ?", header, payload))
 			}
 			for _, q := range []struct {
 				what string

@@ -2,7 +2,6 @@ package access
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -18,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -69,6 +67,10 @@ var streamColumns = func() []StreamColumn {
 	if err != nil {
 		panic("access: a STRING cannot be Nullable: " + err.Error())
 	}
+	headers, err := types.MapOf(types.Of(types.String), types.Of(types.String))
+	if err != nil {
+		panic("access: a Map cannot have STRING keys and values: " + err.Error())
+	}
 	return []StreamColumn{
 		{Name: "event_id", Type: types.Of(types.UUID)},
 		{Name: "seq", Type: types.Of(types.Uint64)},
@@ -78,7 +80,7 @@ var streamColumns = func() []StreamColumn {
 		{Name: "tenant", Type: nullableString},
 		{Name: "ordering_key", Type: nullableString},
 		{Name: "name", Type: nullableString},
-		{Name: "headers", Type: types.Of(types.JSON)},
+		{Name: "headers", Type: headers},
 		{Name: "payload", Type: types.Of(types.Bytes)},
 	}
 }()
@@ -518,7 +520,7 @@ func inSpan(key []byte, s keyspace.Span) bool {
 // EventValues returns the values of the event e, in the order of
 // StreamColumns.
 func EventValues(e logentry.StreamEvent) ([]types.Value, error) {
-	headers, err := HeadersJSON(e.Headers)
+	headers, err := headersValue(e.Headers)
 	if err != nil {
 		return nil, err
 	}
@@ -539,7 +541,7 @@ func EventValues(e logentry.StreamEvent) ([]types.Value, error) {
 	values[TenantColumn] = optionalString(e.HasTenant, e.Tenant)
 	values[OrderingKeyColumn] = optionalString(e.HasOrderingKey, e.OrderingKey)
 	values[NameColumn] = optionalString(e.HasName, e.Name)
-	values[HeadersColumn] = types.JSONValue(headers)
+	values[HeadersColumn] = headers
 	values[PayloadColumn] = types.BytesValue(string(e.Payload))
 	return values, nil
 }
@@ -552,25 +554,18 @@ func optionalString(has bool, s string) types.Value {
 	return types.StringValue(s)
 }
 
-// HeadersJSON returns the headers as the text form of a JSON object with a
-// string member for each header.
-func HeadersJSON(headers []logentry.StreamHeader) (string, error) {
-	if len(headers) == 0 {
-		return "{}", nil
+// headersValue returns the headers as a Map(STRING, STRING) value.
+func headersValue(headers []logentry.StreamHeader) (types.Value, error) {
+	keys := make([]types.Value, len(headers))
+	values := make([]types.Value, len(headers))
+	for i, h := range headers {
+		keys[i], values[i] = types.StringValue(h.Name), types.StringValue(h.Value)
 	}
-	m := make(map[string]string, len(headers))
-	for _, h := range headers {
-		m[h.Name] = h.Value
-	}
-	doc, err := json.Marshal(m)
+	v, err := types.MapValue(keys, values)
 	if err != nil {
-		return "", fmt.Errorf("write the headers of an event as JSON: %w", err)
+		return types.Value{}, fmt.Errorf("the headers of an event as a Map: %w", err)
 	}
-	text, jerr := jsonvalue.Parse(string(doc))
-	if jerr != nil {
-		return "", fmt.Errorf("write the headers of an event as JSON: %w", jerr)
-	}
-	return text, nil
+	return v, nil
 }
 
 // Look reads the keys from lower up to upper, as a statement reads a

@@ -3,7 +3,6 @@ package harness
 import (
 	"bytes"
 	"encoding/hex"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"reflect"
@@ -333,6 +332,19 @@ func eventContent(name string, e logentry.StreamEvent) wantEvent {
 	return w
 }
 
+// mapHeaders returns the headers that the entries of a Map(STRING, STRING)
+// give, in the form of headersText.
+func mapHeaders(entries []MapEntry) (string, error) {
+	m := make(map[string]string, len(entries))
+	for _, en := range entries {
+		if en.Key.String == nil || en.Value.String == nil {
+			return "", errors.New("a header is not a STRING with a STRING value")
+		}
+		m[*en.Key.String] = *en.Value.String
+	}
+	return headersText(m), nil
+}
+
 // headersText returns the headers m in one form for each set of headers.
 func headersText(m map[string]string) string {
 	var b strings.Builder
@@ -406,8 +418,8 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 }
 
 // emitOf returns the event of the EMIT s with the parameters params. The
-// load writes each clause of an EMIT with a parameter, and the names of the
-// headers with literals, and returns no column but receipt.
+// load writes each clause of an EMIT with a parameter, and returns no
+// column but receipt.
 func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 	if s.From != nil {
 		return wantEvent{}, notRunForm("an EMIT with FROM")
@@ -442,13 +454,15 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 			return wantEvent{}, err
 		}
 	}
-	headers := map[string]string{}
-	for _, h := range s.Headers {
-		if headers[h.Name.Text], _, err = text(h.Value, "header"); err != nil {
+	if s.Headers != nil {
+		p, ok := s.Headers.(*syntax.Param)
+		if !ok || p.Index >= len(params) || params[p.Index].Map == nil {
+			return wantEvent{}, notRunForm("the HEADERS of an EMIT that is not a parameter of a Map")
+		}
+		if w.headers, err = mapHeaders(*params[p.Index].Map); err != nil {
 			return wantEvent{}, err
 		}
 	}
-	w.headers = headersText(headers)
 	if w.payload, _, err = text(s.Payload, "PAYLOAD"); err != nil {
 		return wantEvent{}, err
 	}
@@ -1022,14 +1036,12 @@ func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 			}
 		}
 		v := get("headers")
-		if v.JSON == nil {
-			return nil, errors.New("the headers are not JSON")
+		if v.Map == nil {
+			return nil, errors.New("the headers are not a Map")
 		}
-		var headers map[string]string
-		if err := json.Unmarshal([]byte(*v.JSON), &headers); err != nil {
-			return nil, fmt.Errorf("the headers: %w", err)
+		if e.headers, err = mapHeaders(*v.Map); err != nil {
+			return nil, err
 		}
-		e.headers = headersText(headers)
 		if v := get("payload"); v.Bytes != nil {
 			b, err := hex.DecodeString(*v.Bytes)
 			if err != nil {

@@ -395,11 +395,7 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "(ordering-key "+dump(n.OrderingKey)+")")
 		}
 		if n.Headers != nil {
-			hs := make([]string, len(n.Headers))
-			for i, h := range n.Headers {
-				hs[i] = dump(h.Name) + " = " + dump(h.Value)
-			}
-			items = append(items, "(headers "+strings.Join(hs, ", ")+")")
+			items = append(items, "(headers "+dump(n.Headers)+")")
 		}
 		items = append(items, "(payload "+dump(n.Payload)+")")
 		if v := n.Visibility; v != nil {

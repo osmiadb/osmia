@@ -255,15 +255,15 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 			sql.WriteString(" ORDERING KEY ?")
 			params = append(params, StringValue(e.orderingKey))
 		}
-		var names []string
+		var headers []MapEntry
 		for _, h := range headerNames {
 			if v, ok := e.headers[h]; ok {
-				names = append(names, "'"+h+"' = ?")
-				params = append(params, StringValue(v))
+				headers = append(headers, MapEntry{Key: StringValue(h), Value: StringValue(v)})
 			}
 		}
-		if len(names) > 0 {
-			sql.WriteString(" HEADERS (" + strings.Join(names, ", ") + ")")
+		if len(headers) > 0 {
+			sql.WriteString(" HEADERS ?")
+			params = append(params, Value{Map: &headers})
 		}
 		sql.WriteString(" PAYLOAD ?")
 		params = append(params, BytesValue(e.payload))

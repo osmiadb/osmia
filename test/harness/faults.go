@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -297,6 +298,11 @@ type FaultConfig struct {
 	// run only the kinds of scenarios whose names hold Variant. A run of a
 	// defect switch takes the variants that reach the defect.
 	Variant string
+	// Enough, when it is not nil, says whether the record of a run holds
+	// what the caller looks for. After the first run for which it says so,
+	// no more runs start, and the runs that started run to their end. The
+	// size is then the most runs that RunFaults runs.
+	Enough func(*Result) bool
 }
 
 // checkDefects returns an error when this build cannot turn on the defect
@@ -342,10 +348,10 @@ func faultSeed(s Seed, f, i int) Seed {
 	return Seed(rand.New(rand.NewPCG(uint64(s), StreamFaults<<40|uint64(f)<<32|uint64(i))).Uint64())
 }
 
-// RunFaults runs the faults of cfg.Size, each in a run of its own, and
-// returns the record of all of them. The seed of each run comes from
-// cfg.Seed. A run that finds a violation is kept in its directory under
-// cfg.Root, and is in FaultReport.Failed.
+// RunFaults runs the faults of cfg.Size, each in a run of its own, or fewer
+// when cfg.Enough ends them, and returns the record of all of them. The seed
+// of each run comes from cfg.Seed. A run that finds a violation is kept in
+// its directory under cfg.Root, and is in FaultReport.Failed.
 //
 // RunFaults returns an error when it cannot run a run or check it, which is
 // a defect in the harness or in its environment.
@@ -396,9 +402,13 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 	add(5, cfg.Size.Disconnects)
 
 	var mu sync.Mutex
+	var enough atomic.Bool
 	collect := func(fr faultRun, res *Result, injected int) {
 		mu.Lock()
 		defer mu.Unlock()
+		if cfg.Enough != nil && cfg.Enough(res) {
+			enough.Store(true)
+		}
 		rep.Runs++
 		rep.Injected[fr.fault] += injected
 		rep.Scenes.Add(res.Scenes)
@@ -415,7 +425,7 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 			kinds = append(kinds, k)
 		}
 	}
-	for i := 0; cfg.Size.CrashPoints > 0 && len(kinds) > 0 && (rep.Injected[FaultCrashPoint] < cfg.Size.CrashPoints || i < len(kinds)); i++ {
+	for i := 0; cfg.Size.CrashPoints > 0 && len(kinds) > 0 && !enough.Load() && (rep.Injected[FaultCrashPoint] < cfg.Size.CrashPoints || i < len(kinds)); i++ {
 		k := kinds[i%len(kinds)]
 		fr := faultRun{fault: FaultCrashPoint, variant: k, seed: faultSeed(cfg.Seed, 1, i), name: crashKinds[k].name}
 		res, points, err := crashKinds[k].run(ctx, cfg.Root, fr.seed, parallel, cfg.Defects)
@@ -430,6 +440,9 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 	err := testworkers.EachOn(parallel, len(runs), func(i int) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if enough.Load() {
+			return nil
 		}
 		fr := runs[i]
 		res, injected, err := fr.run(ctx, cfg.Root, cfg.Defects)

@@ -271,13 +271,15 @@ jobs:
       # OSMIATEST_HARNESS_DEFECTS, and the job other runs every other test.
       # The job defects-a runs the runs with a defect switch whose names
       # match OSMIATEST_HARNESS_DEFECTS_A, and the job defects-b runs the rest
-      # of them. So each test runs in one job. The tests of defects-a take
-      # about half of the time of all the runs with a defect switch: about 160
-      # of 320 seconds on 4 CPUs, and a runner takes 1.5 to 2 times as long.
-      # Move a test from one of the two jobs to the other by those times when
-      # a job nears the timeout.
+      # of them. So each test runs in one job. A test with a defect switch
+      # ends at its first run that finds the defect, so its time depends on
+      # where that run is. The tests of defects-a take about 40 percent of the
+      # time of all the runs with a defect switch: about 70 of 180 seconds on
+      # 4 CPUs, and a runner takes 1.5 to 2 times as long. Move a test from
+      # one of the two jobs to the other by those times when a job nears the
+      # timeout.
       OSMIATEST_HARNESS_DEFECTS: ^TestRunFaults
-      OSMIATEST_HARNESS_DEFECTS_A: ^TestRunFaultsReports(ANowThatGoesBack|AReadThatSkipsChecksums|ACommitWithoutAConflictCheck|AUUIDv7ThatGoesBack|ANullInAColumnThatDoesNotAllowNull)$
+      OSMIATEST_HARNESS_DEFECTS_A: ^TestRunFaultsReports(ANowThatGoesBack|AReadThatSkipsChecksums|ACommitWithoutAConflictCheck|AUUIDv7ThatGoesBack|ANullInAColumnThatDoesNotAllowNull|AStatementThatRecordsItsFirstTableOnly|ADiskThatKeepsNoFailure)$
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/go

@@ -92,7 +92,9 @@ func ofInvariant(invariant string) violationKind {
 // runDefectOf runs the faults of size with the defect switch defect on, with
 // only the variants whose names hold variant. It fails the test unless a run
 // reports a violation of the kind, and unless each run with a violation is
-// kept.
+// kept. No run starts after the first run that reports a violation of the
+// kind, because a later run would show nothing more. So size is the most
+// runs, for a seed whose first runs miss the defect.
 //
 // A test binary with the race detector skips these runs. They show that the
 // checks find a defect, and the test-only build without the race detector
@@ -108,7 +110,9 @@ func runDefectOf(t *testing.T, defect string, kind violationKind, size harness.S
 		t.Fatal(err)
 	}
 	t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^%s$' -seed=%s", seed, t.Name(), seed)
-	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: seed, Root: t.TempDir(), Size: size, Defects: []string{defect}, Variant: variant})
+	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: seed, Root: t.TempDir(), Size: size, Defects: []string{defect}, Variant: variant, Enough: func(res *harness.Result) bool {
+		return slices.ContainsFunc(res.Violations, kind.is)
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,12 +185,14 @@ func TestRunFaultsReportsALeaderTimeThatGoesBack(t *testing.T) {
 // request that ended before it. The history check reports it as a violation
 // of TX-7. The server stops at the first entry after the jump back, so only
 // the requests with NOW() that start between the jump and that entry meet
-// the defect: about one run on a server in twenty. The size runs two hundred
-// runs on a server.
+// the defect: about one run in twenty of the clock jumps of a server. The
+// other variants of the clock jumps cannot meet it: a run in the process
+// sends no request with NOW(), and the clock of the TTL does not go back.
+// So the test runs only the clock jumps of a server, up to 140 of them.
 func TestRunFaultsReportsANowThatGoesBack(t *testing.T) {
 	runDefectOf(t, "leader_time_goes_back", violationKind{name: "TX-7 of NOW()", is: func(v harness.Violation) bool {
 		return v.Check == harness.CheckNameHistory && v.Invariant == "TX-7" && strings.Contains(v.Message, "NOW()")
-	}}, harness.Size{ClockJumps: 400}, "")
+	}}, harness.Size{ClockJumps: 140}, serverClockJumps)
 }
 
 // TestRunFaultsReportsAUUIDv7ThatGoesBack runs clock jumps with a defect of

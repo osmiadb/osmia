@@ -26,10 +26,15 @@ const (
 	String
 	// Decimal is DECIMAL(3, 1).
 	Decimal
+	// StringArray is Array(STRING) (non-null).
+	StringArray
 )
 
+// scalarKinds is the number of scalar column kinds usable in primary keys.
+const scalarKinds = 3
+
 // typeNames holds the name of the type of each kind.
-var typeNames = [...]string{Int64: "INT64", String: "STRING", Decimal: "DECIMAL(3, 1)"}
+var typeNames = [...]string{Int64: "INT64", String: "STRING", Decimal: "DECIMAL(3, 1)", StringArray: "Array(STRING)"}
 
 // Value is a value of a column of a key or index, or NULL. A DECIMAL holds its
 // value in hundredths, so that a constant can have more digits after the point
@@ -41,6 +46,8 @@ type Value struct {
 	Int int64
 	// Str is the value of a STRING.
 	Str string
+	// Elems holds the elements of a StringArray.
+	Elems []string
 }
 
 // SQL returns v as a literal.
@@ -52,6 +59,15 @@ func (v Value) SQL() string {
 		return "'" + v.Str + "'"
 	case v.Kind == Decimal:
 		return v.Text()
+	case v.Kind == StringArray:
+		if len(v.Elems) == 0 {
+			return "CAST(ARRAY[] AS Array(STRING))"
+		}
+		parts := make([]string, len(v.Elems))
+		for i, s := range v.Elems {
+			parts[i] = "'" + s + "'"
+		}
+		return "ARRAY[" + strings.Join(parts, ", ") + "]"
 	}
 	return strconv.FormatInt(v.Int, 10)
 }
@@ -84,13 +100,56 @@ func compare(a, b Value) int {
 	return 0
 }
 
+// Equal reports whether a and b represent the same column value (treating two
+// NULLs as equal for change detection).
+func (a Value) Equal(b Value) bool {
+	return valuesEqual(a, b)
+}
+
 // valuesEqual reports whether a and b represent the same column value (treating
 // two NULLs as equal for change detection).
 func valuesEqual(a, b Value) bool {
+	if a.Kind == StringArray || b.Kind == StringArray {
+		return a.Kind == b.Kind && slices.Equal(a.Elems, b.Elems)
+	}
 	if a.Null || b.Null {
 		return a.Null == b.Null
 	}
 	return compare(a, b) == 0
+}
+
+// distinctElems returns the sorted distinct elements of a StringArray value.
+func distinctElems(v Value) []string {
+	if len(v.Elems) == 0 {
+		return nil
+	}
+	out := slices.Clone(v.Elems)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// changedArrayElems returns the sorted distinct elements present in exactly one
+// of old and next (the forward 0x00 bitmap keys written by UPDATE).
+func changedArrayElems(old, next Value) []string {
+	a, b := distinctElems(old), distinctElems(next)
+	var out []string
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		switch strings.Compare(a[i], b[j]) {
+		case 0:
+			i++
+			j++
+		case -1:
+			out = append(out, a[i])
+			i++
+		default:
+			out = append(out, b[j])
+			j++
+		}
+	}
+	out = append(out, a[i:]...)
+	out = append(out, b[j:]...)
+	return out
 }
 
 // The values of the columns of the keys and indexes of the rows of each kind,
@@ -108,6 +167,8 @@ var (
 		String:  strs("", "aa", "bb", "d"),
 		Decimal: decs(-6, -4, 4, 6, 15, 16, 34),
 	}
+	tagDomain    = []string{"p", "q", "r"}
+	tagConstants = []string{"p", "q", "r", "s"}
 )
 
 func ints(ns ...int64) []Value {
@@ -134,13 +195,17 @@ func decs(ns ...int64) []Value {
 	return vs
 }
 
-// ExtraCols is the number of nullable indexed columns (x, y, z) on each table.
-const ExtraCols = 3
+// ExtraCols is the number of indexed extra columns (x, y, z, tags) on each table.
+const ExtraCols = 4
+
+// scalarExtraCols is the number of nullable scalar indexed columns (x, y, z).
+const scalarExtraCols = 3
 
 // Table is a generated table: primary key columns k0, k1, ..., three nullable
-// indexed columns x, y, z, and an unindexed column v INT64, with unique
-// constraints Uniques and inline single-column indexes Indexes. A row holds
-// columns in order: [k0.., x, y, z, v] (or without v for write payloads).
+// scalar indexed columns x, y, z, an indexed Array(STRING) column tags, and an
+// unindexed column v INT64, with unique constraints Uniques and inline
+// single-column indexes Indexes. A row holds columns in order:
+// [k0.., x, y, z, tags, v] (or without v for write payloads).
 type Table struct {
 	Name    string
 	Key     []Kind
@@ -183,6 +248,8 @@ func (t Table) Column(i int) string {
 	case 2:
 		return "z"
 	case 3:
+		return "tags"
+	case 4:
 		return "v"
 	default:
 		return "k" + strconv.Itoa(i)
@@ -261,7 +328,11 @@ func (t Table) Create() []string {
 		b.WriteString(names[i] + " " + typeNames[k] + ", ")
 	}
 	for j := range ExtraCols {
-		b.WriteString(t.Column(len(t.Key)+j) + " Nullable(" + typeNames[t.Extra[j]] + "), ")
+		if t.Extra[j] == StringArray {
+			b.WriteString(t.Column(len(t.Key)+j) + " " + typeNames[t.Extra[j]] + ", ")
+		} else {
+			b.WriteString(t.Column(len(t.Key)+j) + " Nullable(" + typeNames[t.Extra[j]] + "), ")
+		}
 	}
 	b.WriteString("v INT64, PRIMARY KEY (" + strings.Join(names, ", ") + ")")
 	for _, u := range t.Uniques {
@@ -336,21 +407,23 @@ type Gen struct {
 // New returns a Gen that takes its choices from r.
 func New(r *rand.Rand) *Gen { return &Gen{r: r} }
 
-// Tables returns one multi-index table for each kind (g0, g1, g2). Each table
-// has a 1-to-3-column primary key, three single-column inline indexes on
-// nullable columns x, y, and z (plus an optional inline index on k1 for
-// composite primary keys), and an optional UNIQUE constraint u0 on (x, k0...).
+// Tables returns one multi-index table for each scalar kind (g0, g1, g2). Each
+// table has a 1-to-3-column primary key, single-column inline indexes on
+// nullable scalar columns x, y, and z and on Array(STRING) column tags (plus
+// an optional inline index on k1 for composite primary keys), and an optional
+// UNIQUE constraint u0 on (x, k0...).
 func (g *Gen) Tables() []Table {
-	ts := make([]Table, len(typeNames))
+	ts := make([]Table, scalarKinds)
 	for i := range ts {
 		extra := [ExtraCols]Kind{
-			Kind(g.r.IntN(len(typeNames))),
-			Kind(g.r.IntN(len(typeNames))),
-			Kind(g.r.IntN(len(typeNames))),
+			Kind(g.r.IntN(scalarKinds)),
+			Kind(g.r.IntN(scalarKinds)),
+			Kind(g.r.IntN(scalarKinds)),
+			StringArray,
 		}
 		ts[i] = Table{Name: "g" + strconv.Itoa(i), Key: []Kind{Kind(i)}, Extra: extra}
 		for range g.r.IntN(3) {
-			ts[i].Key = append(ts[i].Key, Kind(g.r.IntN(len(typeNames))))
+			ts[i].Key = append(ts[i].Key, Kind(g.r.IntN(scalarKinds)))
 		}
 		for j := range ExtraCols {
 			col := len(ts[i].Key) + j
@@ -388,15 +461,25 @@ func (g *Gen) Rows(t Table) [][]Value {
 	return rows
 }
 
-// Extra returns values [x, y, z] for a row of t. When old is non-nil:
-//   - changeIdx in 0..2 changes only that extra column (keeping the others equal to old)
-//   - changeIdx < 0 changes all three extra columns to values distinct from old.
+// Extra returns values [x, y, z, tags] for a row of t. When old is non-nil:
+//   - changeIdx in 0..ExtraCols-1 changes only that extra column (keeping the others equal to old)
+//   - changeIdx < 0 changes all extra columns to values distinct from old.
 func (g *Gen) Extra(t Table, old []Value, changeIdx int) []Value {
 	vals := make([]Value, ExtraCols)
 	for j := range ExtraCols {
 		kind := t.Extra[j]
 		if old != nil && changeIdx >= 0 && changeIdx != j {
 			vals[j] = old[len(t.Key)+j]
+			continue
+		}
+		if kind == StringArray {
+			for {
+				v := g.randomTagArray(tagDomain)
+				if old == nil || !slices.Equal(distinctElems(v), distinctElems(old[len(t.Key)+j])) {
+					vals[j] = v
+					break
+				}
+			}
 			continue
 		}
 		for {
@@ -413,6 +496,18 @@ func (g *Gen) Extra(t Table, old []Value, changeIdx int) []Value {
 	return vals
 }
 
+func (g *Gen) randomTagArray(alphabet []string) Value {
+	if g.r.IntN(4) == 0 {
+		return Value{Kind: StringArray}
+	}
+	n := 1 + g.r.IntN(3)
+	elems := make([]string, n)
+	for i := range n {
+		elems[i] = alphabet[g.r.IntN(len(alphabet))]
+	}
+	return Value{Kind: StringArray, Elems: elems}
+}
+
 // ExplainedRead is one EXPLAIN row for a table read.
 type ExplainedRead struct {
 	KeyType      string
@@ -424,6 +519,19 @@ type ExplainedRead struct {
 type ConflictKey struct {
 	KeyType string
 	KeyName string
+}
+
+// inSubquery describes an uncorrelated a.<aCol> IN (SELECT b.<bCol> FROM b ...).
+type inSubquery struct {
+	aCol int
+	bCol int
+}
+
+// dynamicIn holds the evaluated result set of an uncorrelated IN subquery for
+// one Conflicts call.
+type dynamicIn struct {
+	vals    []Value
+	hasNull bool
 }
 
 // Statement is a generated statement on the tables, with the structured meaning
@@ -438,6 +546,7 @@ type Statement struct {
 	orderBy string
 	outer   *exprNode
 	sub     *exprNode
+	inSub   *inSubquery
 }
 
 // truth is a value of 3-valued SQL logic: FALSE < UNKNOWN < TRUE, so AND is
@@ -476,9 +585,13 @@ type leafKind int
 const (
 	leafEq leafKind = iota
 	leafIn
+	leafInQuery
 	leafRange
 	leafBetween
 	leafIsNull
+	leafHas
+	leafHasAny
+	leafHasAll
 	leafOther
 )
 
@@ -497,12 +610,14 @@ type exprNode struct {
 	col       int
 	narrow    bool
 	evalFn    func(row, first []Value) truth
+	evalDynFn func(row []Value, dyn *dynamicIn) truth
+	touchFn   func(old, next, first []Value, inNot bool, dyn *dynamicIn) bool
 	posSpanFn func(row, first []Value) bool
 	compAllFn func(first []Value) bool
 	bounds    []rangeBound // populated for leafRange and leafBetween
 }
 
-func (e *exprNode) eval(row, first []Value) truth {
+func (e *exprNode) eval(row, first []Value, dyn *dynamicIn) truth {
 	if e == nil {
 		return isTrue
 	}
@@ -510,18 +625,21 @@ func (e *exprNode) eval(row, first []Value) truth {
 	case exprAnd:
 		res := isTrue
 		for _, ch := range e.children {
-			res = min(res, ch.eval(row, first))
+			res = min(res, ch.eval(row, first, dyn))
 		}
 		return res
 	case exprOr:
 		res := isFalse
 		for _, ch := range e.children {
-			res = max(res, ch.eval(row, first))
+			res = max(res, ch.eval(row, first, dyn))
 		}
 		return res
 	case exprNot:
-		return not(e.children[0].eval(row, first))
+		return not(e.children[0].eval(row, first, dyn))
 	case exprLeaf:
+		if e.evalDynFn != nil {
+			return e.evalDynFn(row, dyn)
+		}
 		return e.evalFn(row, first)
 	}
 	return isFalse
@@ -544,12 +662,12 @@ func topLevelLeaves(e *exprNode) []*exprNode {
 
 // narrowedPKOrUnique reports whether row satisfies every outermost narrowing
 // leaf on cols.
-func narrowedPKOrUnique(where *exprNode, t Table, cols []string, row, first []Value) bool {
+func narrowedPKOrUnique(where *exprNode, t Table, cols []string, row, first []Value, dyn *dynamicIn) bool {
 	for _, n := range topLevelLeaves(where) {
 		if n.kind != exprLeaf || !n.narrow || !slices.Contains(cols, t.Column(n.col)) {
 			continue
 		}
-		if n.eval(row, first) != isTrue {
+		if n.eval(row, first, dyn) != isTrue {
 			return false
 		}
 	}
@@ -703,7 +821,7 @@ func evalBound(v Value, b rangeBound, first []Value) truth {
 	return isFalse
 }
 
-func (n *bmPlanNode) eval(row, first []Value) truth {
+func (n *bmPlanNode) eval(row, first []Value, dyn *dynamicIn) truth {
 	if n == nil {
 		return isTrue
 	}
@@ -711,17 +829,17 @@ func (n *bmPlanNode) eval(row, first []Value) truth {
 	case exprAnd:
 		res := isTrue
 		for _, ch := range n.children {
-			res = min(res, ch.eval(row, first))
+			res = min(res, ch.eval(row, first, dyn))
 		}
 		return res
 	case exprOr:
 		res := isFalse
 		for _, ch := range n.children {
-			res = max(res, ch.eval(row, first))
+			res = max(res, ch.eval(row, first, dyn))
 		}
 		return res
 	case exprNot:
-		return not(n.children[0].eval(row, first))
+		return not(n.children[0].eval(row, first, dyn))
 	case exprLeaf:
 		if n.mergedCol >= 0 {
 			res := isTrue
@@ -730,24 +848,24 @@ func (n *bmPlanNode) eval(row, first []Value) truth {
 			}
 			return res
 		}
-		return n.leaf.eval(row, first)
+		return n.leaf.eval(row, first, dyn)
 	}
 	return isFalse
 }
 
 // collectBitmapTouches records every indexed column whose scanned 0x00 (or
 // row_id_map under NOT) span is touched by the write (old -> next).
-func collectBitmapTouches(n *bmPlanNode, t Table, old, next, first []Value, inNot bool, touched map[string]bool) {
+func collectBitmapTouches(n *bmPlanNode, t Table, old, next, first []Value, inNot bool, dyn *dynamicIn, touched map[string]bool) {
 	if n == nil {
 		return
 	}
 	switch n.kind {
 	case exprAnd, exprOr:
 		for _, ch := range n.children {
-			collectBitmapTouches(ch, t, old, next, first, inNot, touched)
+			collectBitmapTouches(ch, t, old, next, first, inNot, dyn, touched)
 		}
 	case exprNot:
-		collectBitmapTouches(n.children[0], t, old, next, first, !inNot, touched)
+		collectBitmapTouches(n.children[0], t, old, next, first, !inNot, dyn, touched)
 	case exprLeaf:
 		var col int
 		if n.mergedCol >= 0 {
@@ -756,6 +874,12 @@ func collectBitmapTouches(n *bmPlanNode, t Table, old, next, first []Value, inNo
 			col = n.leaf.col
 		}
 		colName := t.Column(col)
+		if n.mergedCol < 0 && n.leaf.touchFn != nil {
+			if n.leaf.touchFn(old, next, first, inNot, dyn) {
+				touched[colName] = true
+			}
+			return
+		}
 		// On same-PK UPDATE, 0x00 is written only when col's value changed.
 		// On INSERT (old == nil), 0x00 and row_id_map are always written.
 		writesCol := old == nil || !valuesEqual(old[col], next[col])
@@ -807,35 +931,52 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 			*keys = append(*keys, k)
 		}
 	}
+	var dyn *dynamicIn
+	if s.inSub != nil {
+		d := &dynamicIn{}
+		for _, brow := range rows[s.Tables[1].Name] {
+			if s.sub.eval(brow, nil, nil) == isTrue {
+				v := brow[s.inSub.bCol]
+				if v.Null {
+					d.hasNull = true
+				} else {
+					d.vals = append(d.vals, v)
+				}
+			}
+		}
+		dyn = d
+	}
 	// itemOutcome computes (hit, uncertain, keys) for reading item with first.
 	itemOutcome := func(item int, first []Value) (hit, uncertain bool, keys []ConflictKey) {
 		reads := explained[item]
 		t := s.Tables[item]
 		where := s.outer
+		itemDyn := dyn
 		if item == 1 {
 			where = s.sub
+			itemDyn = nil
 		}
 		if len(reads) == 1 && reads[0].KeyType != "INDEX" {
 			// PRIMARY KEY or UNIQUE scan.
 			r := reads[0]
-			inOld := old != nil && narrowedPKOrUnique(where, t, r.RangeColumns, old, first)
-			inNext := narrowedPKOrUnique(where, t, r.RangeColumns, next, first)
+			inOld := old != nil && narrowedPKOrUnique(where, t, r.RangeColumns, old, first, itemDyn)
+			inNext := narrowedPKOrUnique(where, t, r.RangeColumns, next, first, itemDyn)
 			if !inOld && !inNext {
 				return false, false, nil
 			}
-			// The count of the subquery returns no column of a row. An
-			// update that keeps the entry of the row writes into no range
-			// of the read of its unique constraint, and whether the read
-			// conflicts with it is not a promise.
+			// The subquery may be covered by a UNIQUE index without reading
+			// table_row. An update that keeps the entry of the row writes into
+			// no range of the read of its unique constraint, and whether the
+			// read conflicts with it is not a promise.
 			if item == 1 && r.KeyType == "UNIQUE" && old != nil && t.sameEntry(r.KeyName, old, next) {
-				return false, true, nil
+				return false, true, []ConflictKey{{KeyType: r.KeyType, KeyName: r.KeyName}}
 			}
 			return true, false, []ConflictKey{{KeyType: r.KeyType, KeyName: r.KeyName}}
 		}
 		if len(reads) == 1 && reads[0].KeyType == "INDEX" && len(reads[0].RangeColumns) == 0 {
 			// Priority 3b: ORDER BY-only bitmap scan over 0x00 of reads[0].KeyName.
 			if s.HasLimit && item == 0 {
-				return false, true, nil
+				return false, true, []ConflictKey{{KeyType: "INDEX", KeyName: reads[0].KeyName}}
 			}
 			return true, false, []ConflictKey{{KeyType: "INDEX", KeyName: reads[0].KeyName}}
 		}
@@ -851,7 +992,7 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 		}
 		bm := extractBM(where, bmCols, false)
 		touched := map[string]bool{}
-		collectBitmapTouches(bm, t, old, next, first, false, touched)
+		collectBitmapTouches(bm, t, old, next, first, false, itemDyn, touched)
 		for _, r := range reads {
 			if touched[r.KeyName] {
 				addKey(&keys, ConflictKey{KeyType: r.KeyType, KeyName: r.KeyName})
@@ -866,14 +1007,16 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 		// read of the 0x01 reverse entry of the index of the column of ORDER
 		// BY, when the column changed, to that index: the sort reads the
 		// entry of each candidate row, also when the index narrows the
-		// candidates. The count of the subquery returns no
-		// column of a row, so whether it conflicts with an update that writes
-		// into none of its ranges is not a promise.
-		if old != nil && bm != nil && bm.eval(old, first) == isTrue {
+		// candidates. A subquery may be covered without reading table_row, so
+		// whether it conflicts with an update that writes into none of its
+		// ranges is not a promise.
+		if old != nil && bm != nil && bm.eval(old, first, itemDyn) == isTrue {
 			if !hit && (item == 1 || s.HasLimit) {
-				// LIMIT may stop before it reads the row of old when no
-				// 0x00 span was touched.
+				// LIMIT or a covered subquery may stop before it reads the row
+				// of old when no 0x00 span was touched; if it does read the
+				// row, the conflict is attributed to reads[0].
 				uncertain = true
+				addKey(&keys, ConflictKey{KeyType: reads[0].KeyType, KeyName: reads[0].KeyName})
 			} else {
 				hit = true
 				addKey(&keys, ConflictKey{KeyType: reads[0].KeyType, KeyName: reads[0].KeyName})
@@ -895,7 +1038,7 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 		reads := explained[0]
 		t := s.Tables[0]
 		if len(reads) == 1 && reads[0].KeyType != "INDEX" {
-			return narrowedPKOrUnique(s.outer, t, reads[0].RangeColumns, first, nil)
+			return narrowedPKOrUnique(s.outer, t, reads[0].RangeColumns, first, nil, dyn)
 		}
 		if len(reads) == 1 && reads[0].KeyType == "INDEX" && len(reads[0].RangeColumns) == 0 {
 			return true
@@ -909,7 +1052,7 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 			}
 		}
 		bm := extractBM(s.outer, bmCols, false)
-		return bm == nil || bm.eval(first, nil) == isTrue
+		return bm == nil || bm.eval(first, nil, dyn) == isTrue
 	}
 
 	// mayKeys holds the keys of the reads of the subquery that hit the write
@@ -932,10 +1075,29 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 			}
 			if unc {
 				maybe = true
+				for _, k := range keys {
+					addKey(&mayKeys, k)
+				}
 			}
 			continue
 		}
 		if i != 1 {
+			continue
+		}
+		if s.inSub != nil {
+			hit, unc, keys := itemOutcome(1, nil)
+			if hit {
+				for _, k := range keys {
+					addKey(&wantKeys, k)
+				}
+				conflict = true
+			}
+			if unc {
+				maybe = true
+				for _, k := range keys {
+					addKey(&mayKeys, k)
+				}
+			}
 			continue
 		}
 		for _, first := range rows[s.Tables[0].Name] {
@@ -945,12 +1107,15 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 			hit, unc, keys := itemOutcome(1, first)
 			if unc {
 				maybe = true
+				for _, k := range keys {
+					addKey(&mayKeys, k)
+				}
 				continue
 			}
 			if !hit {
 				continue
 			}
-			if s.outer.eval(first, nil) == isTrue {
+			if s.outer.eval(first, nil, dyn) == isTrue {
 				for _, k := range keys {
 					addKey(&wantKeys, k)
 				}
@@ -973,12 +1138,14 @@ func (s *Statement) Conflicts(table string, old, next []Value, explained [][]Exp
 }
 
 // Statement returns a generated statement on the tables ts: SELECT, UPDATE, or
-// DELETE of one table (including multi-condition AND/OR/NOT and ORDER BY on a
-// separate indexed column), or SELECT of one table with a correlated subquery
-// reading a second table.
+// DELETE of one table (including multi-condition AND/OR/NOT, Array bitmap
+// has/has_any/has_all, and ORDER BY on a separate indexed column), SELECT with
+// an uncorrelated col IN (SELECT ...) dynamic bitmap subquery, or SELECT with
+// a correlated subquery reading a second table.
 func (g *Gen) Statement(ts []Table) *Statement {
 	s := &Statement{}
-	if g.r.IntN(3) < 2 {
+	switch g.r.IntN(6) {
+	case 0, 1, 2, 3:
 		t := ts[g.r.IntN(len(ts))]
 		s.Tables = []Table{t}
 		var whereSQL string
@@ -998,10 +1165,10 @@ func (g *Gen) Statement(ts []Table) *Statement {
 				s.orderBy = t.Column(0)
 				s.SQL += " ORDER BY " + s.orderBy
 			case 1, 2:
-				// ORDER BY on a separate indexed column (prefer z or y) with ASC/DESC and NULLS FIRST/LAST.
+				// ORDER BY on a separate scalar indexed column (prefer z or y) with ASC/DESC and NULLS FIRST/LAST.
 				ordCol := len(t.Key) + 2 // z
 				if g.r.IntN(3) == 0 {
-					ordCol = len(t.Key) + g.r.IntN(ExtraCols)
+					ordCol = len(t.Key) + g.r.IntN(scalarExtraCols)
 				}
 				dir := []string{"", " ASC", " DESC"}[g.r.IntN(3)]
 				nulls := []string{"", " NULLS FIRST", " NULLS LAST"}[g.r.IntN(3)]
@@ -1014,21 +1181,125 @@ func (g *Gen) Statement(ts []Table) *Statement {
 			}
 		}
 		return s
+
+	case 4:
+		// Uncorrelated a.<aCol> IN (SELECT b.<bCol> FROM b AS b WHERE <sub>)
+		// dynamically narrowing a secondary scalar bitmap index on a.
+		a, b := ts[g.r.IntN(len(ts))], ts[g.r.IntN(len(ts))]
+		type pair struct{ aCol, bCol int }
+		var pairs []pair
+		for aj := range scalarExtraCols {
+			ac := len(a.Key) + aj
+			for bc := range len(b.Key) + scalarExtraCols {
+				if a.kind(ac) == b.kind(bc) {
+					pairs = append(pairs, pair{ac, bc})
+				}
+			}
+		}
+		if len(pairs) == 0 {
+			b = a
+			pairs = []pair{{len(a.Key), len(a.Key)}}
+		}
+		picked := pairs[g.r.IntN(len(pairs))]
+		s.Tables = []Table{a, b}
+		s.IsSelect = true
+		s.inSub = &inSubquery{aCol: picked.aCol, bCol: picked.bCol}
+		subSQL, sub := g.where(s, 1, true)
+		s.sub = sub
+		aCol := picked.aCol
+		inSQL := "a." + a.Column(aCol) + " IN (SELECT b." + b.Column(picked.bCol) + " FROM " + b.Name + " AS b" + subSQL + ")"
+		inNode := &exprNode{
+			kind:   exprLeaf,
+			leaf:   leafInQuery,
+			col:    aCol,
+			narrow: true,
+			evalDynFn: func(row []Value, dyn *dynamicIn) truth {
+				if dyn == nil || (len(dyn.vals) == 0 && !dyn.hasNull) {
+					return isFalse
+				}
+				if row[aCol].Null {
+					return isUnknown
+				}
+				for _, v := range dyn.vals {
+					if compare(row[aCol], v) == 0 {
+						return isTrue
+					}
+				}
+				if dyn.hasNull {
+					return isUnknown
+				}
+				return isFalse
+			},
+			touchFn: func(old, next, _ []Value, inNot bool, dyn *dynamicIn) bool {
+				if dyn == nil {
+					return false
+				}
+				if inNot {
+					if dyn.hasNull {
+						return false
+					}
+					if len(dyn.vals) == 0 {
+						return old == nil
+					}
+					return old == nil || !valuesEqual(old[aCol], next[aCol])
+				}
+				if len(dyn.vals) == 0 {
+					return false
+				}
+				if old != nil && valuesEqual(old[aCol], next[aCol]) {
+					return false
+				}
+				matches := func(v Value) bool {
+					if v.Null {
+						return false
+					}
+					for _, dv := range dyn.vals {
+						if compare(v, dv) == 0 {
+							return true
+						}
+					}
+					return false
+				}
+				return matches(next[aCol]) || (old != nil && matches(old[aCol]))
+			},
+		}
+		outerSQL := inSQL
+		s.outer = inNode
+		if g.r.IntN(4) == 0 {
+			outerSQL = "NOT (" + outerSQL + ")"
+			s.outer = &exprNode{kind: exprNot, children: []*exprNode{inNode}}
+		}
+		if g.r.IntN(2) == 0 {
+			// Combine with an indexed tags leaf so multi-index AND is exercised
+			// without triggering Priority 1 PK/UNIQUE bypass.
+			tagSQL, tagNode := g.arrayLeafExpr(s, 0, true)
+			outerSQL = outerSQL + " AND " + tagSQL
+			s.outer = chain(exprAnd, s.outer, tagNode)
+		}
+		s.SQL = "SELECT * FROM " + a.Name + " AS a WHERE " + outerSQL
+		if g.r.IntN(3) == 0 {
+			ordCol := len(a.Key) + 2 // z
+			s.orderBy = a.Column(ordCol)
+			s.SQL += " ORDER BY a." + s.orderBy
+		}
+		return s
+
+	default:
+		a, b := ts[g.r.IntN(len(ts))], ts[g.r.IntN(len(ts))]
+		s.Tables = []Table{a, b}
+		s.IsSelect = true
+		whereSQL, outer := g.where(s, 0, true)
+		s.outer = outer
+		subSQL, sub := g.where(s, 1, true)
+		s.sub = sub
+		if whereSQL == "" {
+			whereSQL = " WHERE "
+		} else {
+			whereSQL += " AND "
+		}
+		s.SQL = "SELECT * FROM " + a.Name + " AS a" + whereSQL + "(SELECT count(*) FROM " + b.Name + " AS b" + subSQL + ") >= 0"
+		return s
 	}
-	a, b := ts[g.r.IntN(len(ts))], ts[g.r.IntN(len(ts))]
-	s.Tables = []Table{a, b}
-	s.IsSelect = true
-	whereSQL, outer := g.where(s, 0, true)
-	s.outer = outer
-	subSQL, sub := g.where(s, 1, true)
-	s.sub = sub
-	if whereSQL == "" {
-		whereSQL = " WHERE "
-	} else {
-		whereSQL += " AND "
-	}
-	s.SQL = "SELECT * FROM " + a.Name + " AS a" + whereSQL + "(SELECT count(*) FROM " + b.Name + " AS b" + subSQL + ") >= 0"
-	return s
 }
 
 func (g *Gen) where(s *Statement, item int, aliased bool) (string, *exprNode) {
@@ -1116,10 +1387,10 @@ func (g *Gen) leafExpr(s *Statement, item int, aliased bool) (string, *exprNode)
 			evalFn: func(row, _ []Value) truth { return op.value(row) },
 		}
 	}
-	// Favor indexed columns x and y (leaving z mostly for ORDER BY on a
+	// Favor indexed columns x, y, and tags (leaving z mostly for ORDER BY on a
 	// separate indexed column) plus k0 and occasional other key/extra columns.
 	var col int
-	switch g.r.IntN(10) {
+	switch g.r.IntN(12) {
 	case 0, 1, 2:
 		col = len(t.Key) // x
 	case 3, 4, 5:
@@ -1127,9 +1398,11 @@ func (g *Gen) leafExpr(s *Statement, item int, aliased bool) (string, *exprNode)
 	case 6:
 		col = len(t.Key) + 2 // z
 	case 7, 8:
+		return g.arrayLeafExpr(s, item, aliased)
+	case 9, 10:
 		col = 0 // k0
 	default:
-		col = g.r.IntN(len(t.Key) + ExtraCols)
+		col = g.r.IntN(len(t.Key) + scalarExtraCols)
 	}
 	kind := t.kind(col)
 	c := name(t.Column(col))
@@ -1284,13 +1557,170 @@ func (g *Gen) leafExpr(s *Statement, item int, aliased bool) (string, *exprNode)
 	return sql, node
 }
 
+func (g *Gen) arrayLeafExpr(s *Statement, item int, aliased bool) (string, *exprNode) {
+	t := s.Tables[item]
+	col := len(t.Key) + 3 // tags
+	c := "tags"
+	if aliased {
+		c = string(rune('a'+item)) + ".tags"
+	}
+	changedOf := func(old, next []Value) []string {
+		if old == nil {
+			return distinctElems(next[col])
+		}
+		return changedArrayElems(old[col], next[col])
+	}
+	pickTagElem := func() operand {
+		switch g.r.IntN(10) {
+		case 0:
+			return fixed("NULL", Value{Kind: String, Null: true})
+		case 1, 2:
+			v := Value{Kind: String, Str: tagConstants[g.r.IntN(len(tagConstants))]}
+			s.Params = append(s.Params, v)
+			return fixed("?", v)
+		default:
+			v := Value{Kind: String, Str: tagConstants[g.r.IntN(len(tagConstants))]}
+			return fixed(v.SQL(), v)
+		}
+	}
+	pickTagArr := func() operand {
+		var v Value
+		switch g.r.IntN(5) {
+		case 0:
+			v = Value{Kind: StringArray}
+		case 1, 2:
+			v = Value{Kind: StringArray, Elems: []string{tagConstants[g.r.IntN(len(tagConstants))]}}
+		default:
+			v = Value{Kind: StringArray, Elems: []string{
+				tagConstants[g.r.IntN(len(tagConstants))],
+				tagConstants[g.r.IntN(len(tagConstants))],
+			}}
+		}
+		if g.r.IntN(4) == 0 {
+			s.Params = append(s.Params, v)
+			return fixed("?", v)
+		}
+		return fixed(v.SQL(), v)
+	}
+
+	node := &exprNode{kind: exprLeaf, col: col, narrow: true}
+	switch g.r.IntN(8) {
+	case 0, 1, 2:
+		elem := pickTagElem()
+		sql := "has(" + c + ", " + elem.sql + ")"
+		node.leaf = leafHas
+		node.evalFn = func(row, first []Value) truth {
+			ev := elem.value(first)
+			if ev.Null {
+				return isUnknown
+			}
+			if slices.Contains(row[col].Elems, ev.Str) {
+				return isTrue
+			}
+			return isFalse
+		}
+		node.touchFn = func(old, next, first []Value, inNot bool, _ *dynamicIn) bool {
+			ev := elem.value(first)
+			if ev.Null {
+				return false
+			}
+			if inNot {
+				return old == nil || len(changedArrayElems(old[col], next[col])) > 0
+			}
+			return slices.Contains(changedOf(old, next), ev.Str)
+		}
+		return sql, node
+
+	case 3, 4:
+		arr := pickTagArr()
+		sql := "has_any(" + c + ", " + arr.sql + ")"
+		if g.r.IntN(2) == 0 {
+			sql = "has_any(" + arr.sql + ", " + c + ")"
+		}
+		node.leaf = leafHasAny
+		node.evalFn = func(row, first []Value) truth {
+			av := arr.value(first)
+			for _, e := range av.Elems {
+				if slices.Contains(row[col].Elems, e) {
+					return isTrue
+				}
+			}
+			return isFalse
+		}
+		node.touchFn = func(old, next, first []Value, inNot bool, _ *dynamicIn) bool {
+			av := arr.value(first)
+			if inNot {
+				return old == nil || len(changedArrayElems(old[col], next[col])) > 0
+			}
+			if len(av.Elems) == 0 {
+				return false
+			}
+			changed := changedOf(old, next)
+			for _, e := range av.Elems {
+				if slices.Contains(changed, e) {
+					return true
+				}
+			}
+			return false
+		}
+		return sql, node
+
+	case 5, 6:
+		arr := pickTagArr()
+		sql := "has_all(" + c + ", " + arr.sql + ")"
+		node.leaf = leafHasAll
+		node.evalFn = func(row, first []Value) truth {
+			av := arr.value(first)
+			for _, e := range av.Elems {
+				if !slices.Contains(row[col].Elems, e) {
+					return isFalse
+				}
+			}
+			return isTrue
+		}
+		node.touchFn = func(old, next, first []Value, inNot bool, _ *dynamicIn) bool {
+			av := arr.value(first)
+			if inNot {
+				if len(av.Elems) == 0 {
+					return false
+				}
+				return old == nil || len(changedArrayElems(old[col], next[col])) > 0
+			}
+			if len(av.Elems) == 0 {
+				return old == nil
+			}
+			changed := changedOf(old, next)
+			for _, e := range av.Elems {
+				if slices.Contains(changed, e) {
+					return true
+				}
+			}
+			return false
+		}
+		return sql, node
+
+	default:
+		// Non-narrowing equality on Array(STRING).
+		arr := pickTagArr()
+		node.narrow = false
+		node.leaf = leafOther
+		node.evalFn = func(row, first []Value) truth {
+			if slices.Equal(row[col].Elems, arr.value(first).Elems) {
+				return isTrue
+			}
+			return isFalse
+		}
+		return c + " = " + arr.sql, node
+	}
+}
+
 var flipped = map[string]string{"=": "=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
 
 func (g *Gen) operand(s *Statement, item int, kind Kind) operand {
-	if item == 1 {
+	if item == 1 && s.inSub == nil {
 		first := s.Tables[0]
 		var cols []int
-		for i := range len(first.Key) + ExtraCols {
+		for i := range len(first.Key) + scalarExtraCols {
 			if first.kind(i) == kind {
 				cols = append(cols, i)
 			}

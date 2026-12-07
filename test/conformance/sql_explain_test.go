@@ -358,6 +358,8 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 			orderOnlyReads   int
 			orReads          int
 			notReads         int
+			arrayReads       int
+			inSubReads       int
 			checkedConflicts int
 			checkedClean     int
 			checkedReadOnly  int
@@ -384,6 +386,12 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 			}
 			if strings.Contains(st.SQL, "NOT (") {
 				notReads++
+			}
+			if strings.Contains(st.SQL, "has(") || strings.Contains(st.SQL, "has_any(") || strings.Contains(st.SQL, "has_all(") {
+				arrayReads++
+			}
+			if strings.Contains(st.SQL, " IN (SELECT ") {
+				inSubReads++
 			}
 			for _, w := range candidateWrites(g, r, st, explained, tableRows(t, cl, st.Tables)) {
 				rows := tableRows(t, cl, st.Tables)
@@ -435,9 +443,9 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 				}
 			}
 		}
-		if multiIndexReads == 0 || orderOnlyReads == 0 || orReads == 0 || notReads == 0 || checkedConflicts == 0 || checkedClean == 0 || checkedReadOnly == 0 {
-			t.Errorf("insufficient rangegen coverage: multiIndex=%d orderOnly=%d or=%d not=%d conflicts=%d clean=%d readOnly=%d",
-				multiIndexReads, orderOnlyReads, orReads, notReads, checkedConflicts, checkedClean, checkedReadOnly)
+		if multiIndexReads == 0 || orderOnlyReads == 0 || orReads == 0 || notReads == 0 || arrayReads == 0 || inSubReads == 0 || checkedConflicts == 0 || checkedClean == 0 || checkedReadOnly == 0 {
+			t.Errorf("insufficient rangegen coverage: multiIndex=%d orderOnly=%d or=%d not=%d array=%d inSub=%d conflicts=%d clean=%d readOnly=%d",
+				multiIndexReads, orderOnlyReads, orReads, notReads, arrayReads, inSubReads, checkedConflicts, checkedClean, checkedReadOnly)
 		}
 	}))
 }
@@ -446,7 +454,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 // or nil when no row has key.
 func rowOf(rows [][]rangegen.Value, key []rangegen.Value) []rangegen.Value {
 	for _, row := range rows {
-		if slices.Equal(row[:len(key)], key) {
+		if slices.EqualFunc(row[:len(key)], key, rangegen.Value.Equal) {
 			return row[:len(key)+rangegen.ExtraCols]
 		}
 	}
@@ -462,6 +470,12 @@ func rangeParam(v rangegen.Value) *osmiav1.Value {
 		return stringValue(v.Str)
 	case v.Kind == rangegen.Decimal:
 		return decimalValue(v.Text())
+	case v.Kind == rangegen.StringArray:
+		elems := make([]*osmiav1.Value, len(v.Elems))
+		for i, s := range v.Elems {
+			elems[i] = stringValue(s)
+		}
+		return arrayValue(elems...)
 	}
 	return int64Value(v.Int)
 }
@@ -556,6 +570,15 @@ func tableRows(t *testing.T, cl *client, tables []rangegen.Table) map[string][][
 			vs := r.GetValues()
 			row := make([]rangegen.Value, len(colKinds)+1)
 			for i, k := range colKinds {
+				if k == rangegen.StringArray {
+					src := vs[i].GetArrayValue().GetValues()
+					elems := make([]string, len(src))
+					for j, e := range src {
+						elems[j] = e.GetStringValue()
+					}
+					row[i] = rangegen.Value{Kind: k, Elems: elems}
+					continue
+				}
 				row[i] = rangegen.Value{Kind: k, Int: vs[i].GetInt64Value(), Str: vs[i].GetStringValue()}
 				switch {
 				case isNull(vs[i]):

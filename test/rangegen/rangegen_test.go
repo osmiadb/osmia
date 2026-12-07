@@ -34,7 +34,7 @@ func TestMain(m *testing.M) {
 // Every generated table DDL, row DML, and multi-condition statement parses with
 // the SQL grammar and covers AND, OR, NOT, and ORDER BY clauses.
 func TestGeneratedRangeStatementsParse(t *testing.T) {
-	var seenAnd, seenOr, seenNot, seenOrderBy int
+	var seenAnd, seenOr, seenNot, seenOrderBy, seenArray, seenInSub int
 	for seed := range uint64(10) {
 		g := rangegen.New(rand.New(rand.NewPCG(seed+1, seed+101)))
 		tables := g.Tables()
@@ -72,10 +72,17 @@ func TestGeneratedRangeStatementsParse(t *testing.T) {
 			if strings.Contains(st.SQL, " ORDER BY ") {
 				seenOrderBy++
 			}
+			if strings.Contains(st.SQL, "has(") || strings.Contains(st.SQL, "has_any(") || strings.Contains(st.SQL, "has_all(") {
+				seenArray++
+			}
+			if strings.Contains(st.SQL, " IN (SELECT ") {
+				seenInSub++
+			}
 		}
 	}
-	if seenAnd == 0 || seenOr == 0 || seenNot == 0 || seenOrderBy == 0 {
-		t.Fatalf("insufficient generated syntax coverage: and=%d or=%d not=%d orderBy=%d", seenAnd, seenOr, seenNot, seenOrderBy)
+	if seenAnd == 0 || seenOr == 0 || seenNot == 0 || seenOrderBy == 0 || seenArray == 0 || seenInSub == 0 {
+		t.Fatalf("insufficient generated syntax coverage: and=%d or=%d not=%d orderBy=%d array=%d inSub=%d",
+			seenAnd, seenOr, seenNot, seenOrderBy, seenArray, seenInSub)
 	}
 }
 
@@ -105,6 +112,12 @@ func toTypesValue(t *testing.T, v rangegen.Value) types.Value {
 			t.Fatal(err)
 		}
 		return types.DecimalValue(d)
+	case rangegen.StringArray:
+		elems := make([]types.Value, len(v.Elems))
+		for i, s := range v.Elems {
+			elems[i] = types.StringValue(s)
+		}
+		return types.ArrayValue(elems)
 	}
 	t.Fatalf("unknown kind %d", v.Kind)
 	return types.Null()
@@ -135,6 +148,13 @@ func fromTypesValue(t *testing.T, k rangegen.Kind, v types.Value) rangegen.Value
 			n = -n
 		}
 		return rangegen.Value{Kind: k, Int: n}
+	case rangegen.StringArray:
+		src := v.Elems()
+		elems := make([]string, len(src))
+		for i, e := range src {
+			elems[i] = e.AsString()
+		}
+		return rangegen.Value{Kind: k, Elems: elems}
 	}
 	t.Fatalf("unknown kind %d", k)
 	return rangegen.Value{}
@@ -179,7 +199,7 @@ func TestMultiIndexExplainAgreesWithOCC(t *testing.T) {
 		}
 	}
 
-	var totalConflicts, totalClean, totalMultiIndex, totalOrderOnly, totalReadOnly int
+	var totalConflicts, totalClean, totalMultiIndex, totalOrderOnly, totalReadOnly, totalArray, totalInSub int
 	logID := int64(0)
 	// Besides the first seeds, seed 44 has an AND in parentheses whose terms
 	// narrow the read, seed 253 has a subquery whose read can name the
@@ -232,6 +252,12 @@ func TestMultiIndexExplainAgreesWithOCC(t *testing.T) {
 
 		for range 40 {
 			st := g.Statement(tables)
+			if strings.Contains(st.SQL, "has(") || strings.Contains(st.SQL, "has_any(") || strings.Contains(st.SQL, "has_all(") {
+				totalArray++
+			}
+			if strings.Contains(st.SQL, " IN (SELECT ") {
+				totalInSub++
+			}
 			params := make([]types.Value, len(st.Params))
 			for i, v := range st.Params {
 				params[i] = toTypesValue(t, v)
@@ -299,7 +325,7 @@ func TestMultiIndexExplainAgreesWithOCC(t *testing.T) {
 				for _, key := range tb.Keys() {
 					var old []rangegen.Value
 					for _, row := range rows[tb.Name] {
-						if slices.Equal(row[:len(key)], key) {
+						if slices.EqualFunc(row[:len(key)], key, rangegen.Value.Equal) {
 							old = row[:len(key)+rangegen.ExtraCols]
 							break
 						}
@@ -331,7 +357,7 @@ func TestMultiIndexExplainAgreesWithOCC(t *testing.T) {
 					curRows := loadRows(st.Tables)
 					var old []rangegen.Value
 					for _, row := range curRows[tb.Name] {
-						if slices.Equal(row[:len(w.key)], w.key) {
+						if slices.EqualFunc(row[:len(w.key)], w.key, rangegen.Value.Equal) {
 							old = row[:len(w.key)+rangegen.ExtraCols]
 							break
 						}
@@ -386,9 +412,9 @@ func TestMultiIndexExplainAgreesWithOCC(t *testing.T) {
 			}
 		}
 	}
-	if totalConflicts == 0 || totalClean == 0 || totalMultiIndex == 0 || totalOrderOnly == 0 || totalReadOnly == 0 {
-		t.Fatalf("insufficient multi-seed coverage: conflicts=%d clean=%d multiIndex=%d orderOnly=%d readOnly=%d",
-			totalConflicts, totalClean, totalMultiIndex, totalOrderOnly, totalReadOnly)
+	if totalConflicts == 0 || totalClean == 0 || totalMultiIndex == 0 || totalOrderOnly == 0 || totalReadOnly == 0 || totalArray == 0 || totalInSub == 0 {
+		t.Fatalf("insufficient multi-seed coverage: conflicts=%d clean=%d multiIndex=%d orderOnly=%d readOnly=%d array=%d inSub=%d",
+			totalConflicts, totalClean, totalMultiIndex, totalOrderOnly, totalReadOnly, totalArray, totalInSub)
 	}
 }
 

@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
@@ -278,35 +277,6 @@ func CheckSameParts(what string, commits []Commit) []Violation {
 		vs[i].Message = what + ": " + vs[i].Message
 	}
 	return vs
-}
-
-// columnarFilesAtStop returns the files that the State Machine of each
-// shard under dataDir left in the directory of its Columnar Store at the
-// stop of the server, and the parts that the state of the stop names. It
-// lists the files before it opens the State Machine, which removes each file
-// that the state does not name.
-func columnarFilesAtStop(dataDir string) (map[string]ColumnarFiles, error) {
-	out := map[string]ColumnarFiles{}
-	for _, sid := range node.AllShardIDs() {
-		dir := node.ShardDir(dataDir, sid)
-		names, err := listColumnar(vfs.OS{}, dir)
-		if err != nil {
-			return nil, fmt.Errorf("shard %q: %w", sid, err)
-		}
-		m, err := openMachine(vfs.OS{}, dir, nil)
-		if err != nil {
-			return nil, fmt.Errorf("shard %q: %w", sid, err)
-		}
-		parts, tombs, err := readParts(m)
-		if cerr := m.Close(); cerr != nil {
-			err = errors.Join(err, cerr)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("shard %q: %w", sid, err)
-		}
-		out[sid] = ColumnarFiles{Files: names, Parts: parts, Tombstones: tombs}
-	}
-	return out, nil
 }
 
 // firstOf returns the first of names, or "none".

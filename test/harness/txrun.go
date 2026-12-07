@@ -163,20 +163,15 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	}
 	res.Replays = []Replay{replay}
 	if clean {
-		files, err := columnarFilesAtStop(dataDir)
-		if err != nil {
-			return err
-		}
-		for _, sid := range node.AllShardIDs() {
-			res.Violations = append(res.Violations, CheckColumnarFiles(fmt.Sprintf("the state machine of shard %q at the stop of the server", sid), files[sid])...)
-			if serial {
-				// The runs of the faults check CL-3 in their child
-				// processes, so only the run with the serial run replays
-				// the entries of a server twice.
+		if serial {
+			// The runs of the faults check CL-3 in their child processes,
+			// so only the run with the serial run replays the entries of a
+			// server twice.
+			for _, sid := range node.AllShardIDs() {
 				res.Violations = append(res.Violations, CheckSameParts(fmt.Sprintf("shard %q", sid), mr.byShard[sid].commits)...)
 			}
 		}
-		liveStates, liveLayers, err := openStopAll(dataDir, mr.byShard)
+		liveStates, liveLayers, files, err := openStopShards(dataDir, mr.byShard)
 		if v, ok := engineFailure(err); ok {
 			res.Violations = append(res.Violations, v)
 			return nil
@@ -185,6 +180,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 			res.Violations = append(res.Violations, Violation{Check: CheckNameReplay, Invariant: "TX-1", Message: fmt.Sprintf("the state that the server kept at its stop does not open, or does not apply the committed entries after it: %v", err)})
 		} else {
 			for _, sid := range node.AllShardIDs() {
+				res.Violations = append(res.Violations, CheckColumnarFiles(fmt.Sprintf("the state machine of shard %q at the stop of the server", sid), files[sid])...)
 				sb := mr.byShard[sid]
 				shardReplay := Replay{Path: PathEmpty, State: sb.state}
 				if sb.refused != nil {
@@ -227,13 +223,37 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 // dataDir at its stop, applies any trailing committed entries from byShard, and
 // returns each shard's live State and decoded Model.
 func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]State, map[string]Model, error) {
+	states, layers, _, err := openStopShards(dataDir, byShard)
+	return states, layers, err
+}
+
+// openStopShards is openStopAll, and also returns the files that the State
+// Machine of each shard left in the directory of its Columnar Store at the
+// stop, and the parts that the state of the stop names. It lists the files
+// before it opens the State Machine, which removes each file that the state
+// does not name. It opens each shard once: an open right after the close of
+// the same shard can find the lock of its key-value store still held,
+// because a process that the harness forks at that moment shares the
+// locked file until it starts its program.
+func openStopShards(dataDir string, byShard map[string]*shardReadBack) (map[string]State, map[string]Model, map[string]ColumnarFiles, error) {
 	states := make(map[string]State, len(node.AllShardIDs()))
 	layers := make(map[string]Model, len(node.AllShardIDs()))
+	files := make(map[string]ColumnarFiles, len(node.AllShardIDs()))
 	for _, sid := range node.AllShardIDs() {
-		m, err := openMachine(vfs.OS{}, node.ShardDir(dataDir, sid), nil)
+		dir := node.ShardDir(dataDir, sid)
+		names, err := listColumnar(vfs.OS{}, dir)
 		if err != nil {
-			return nil, nil, fmt.Errorf("shard %q: %w", sid, err)
+			return nil, nil, nil, fmt.Errorf("shard %q: %w", sid, err)
 		}
+		m, err := openMachine(vfs.OS{}, dir, nil)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("shard %q: %w", sid, err)
+		}
+		parts, tombs, err := readParts(m)
+		if err != nil {
+			return nil, nil, nil, errors.Join(fmt.Errorf("shard %q: %w", sid, err), m.Close())
+		}
+		files[sid] = ColumnarFiles{Files: names, Parts: parts, Tombstones: tombs}
 		if byShard != nil {
 			if sb := byShard[sid]; sb != nil {
 				for _, c := range sb.commits {
@@ -241,7 +261,7 @@ func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]
 						continue
 					}
 					if err := m.Apply(c.LSN, c.Data); err != nil {
-						return nil, nil, errors.Join(fmt.Errorf("shard %q apply committed entry at LSN %d: %w", sid, c.LSN, err), m.Close())
+						return nil, nil, nil, errors.Join(fmt.Errorf("shard %q apply committed entry at LSN %d: %w", sid, c.LSN, err), m.Close())
 					}
 				}
 			}
@@ -250,12 +270,12 @@ func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]
 		ly, lerr := m.layers()
 		cerr := m.Close()
 		if err := errors.Join(serr, lerr, cerr); err != nil {
-			return nil, nil, fmt.Errorf("shard %q: %w", sid, err)
+			return nil, nil, nil, fmt.Errorf("shard %q: %w", sid, err)
 		}
 		states[sid] = st
 		layers[sid] = ly
 	}
-	return states, layers, nil
+	return states, layers, files, nil
 }
 
 // serverArgs returns the settings of a server on the data directory dataDir,

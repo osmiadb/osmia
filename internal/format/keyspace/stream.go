@@ -59,10 +59,11 @@ import (
 // bytes in the encoding that keeps the order of the values. A name has the
 // encoding of a string, which keeps the order of the names. The tenant part
 // is the tenant as a stream_event key has it. A value has its numbers in big
-// endian order, its times as two's complement, and each string as its length
-// as an unsigned varint and its bytes. The size of an event is the size that
-// the limits of a Stream count: the bytes of its payload and of the names and
-// the values of its headers.
+// endian order, its times as two's complement, each string as its length as
+// an unsigned varint and its bytes, and each string that an event can lack,
+// such as a name, as the byte 0, or the byte 1 and the string. The size of an
+// event is the size that the limits of a Stream count: the bytes of its
+// payload and of the names and the values of its headers.
 
 // The bytes after the prefix of a key of the kind stream_event.
 const (

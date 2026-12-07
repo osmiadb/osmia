@@ -15,7 +15,7 @@ import (
 // the committed entries, and from what it injects.
 const (
 	// SceneMemPartFlushed is a flush of the MemParts of the Columnar Store
-	// into parts.
+	// into parts after an entry whose rows reach the bytes of a flush.
 	SceneMemPartFlushed = "columnar_mempart_flushed"
 	// SceneColumnarStepWithOlderSnapshot is a commit of a merge or a rewrite
 	// of parts of the Columnar Store while a snapshot of a state before the
@@ -71,9 +71,11 @@ const (
 
 // AppendSceneNames are the scenes of the Append-Only tables and of the
 // Columnar Store. A run of many faults on servers reaches each of them: a
-// single run reaches only some of them.
+// single run reaches only some of them. SceneMemPartFlushed is not one of
+// them: a size starts that flush, and the runs with the small thresholds
+// reach it, as they reach the other paths that a size starts.
 var AppendSceneNames = []string{
-	SceneMemPartFlushed, SceneColumnarStepWithOlderSnapshot, ScenePurgeSingleTenantPart, ScenePurgeRewriteMixedPart, SceneReverseLimitStopped,
+	SceneColumnarStepWithOlderSnapshot, ScenePurgeSingleTenantPart, ScenePurgeRewriteMixedPart, SceneReverseLimitStopped,
 	SceneKillInMemPartFlush, SceneStopOnMemPartFlushFailure, SceneColumnarByteChanged, SceneTTLExpired,
 	SceneAppendRowRejected, SceneDateTruncAcrossDST, ScenePercentileMemoryExceeded,
 }

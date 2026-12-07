@@ -279,7 +279,7 @@ names {
 names {
   name: "columnar_mempart_flushed"
   port: PORT_SCENE
-  description: "The Columnar Store writes the rows of its MemParts into parts, after an entry whose rows reach the bytes of a flush, or at a checkpoint"
+  description: "The Columnar Store writes the rows of its MemParts into parts, after an entry whose rows reach the bytes of a flush"
 }
 names {
   name: "columnar_step_with_older_snapshot"

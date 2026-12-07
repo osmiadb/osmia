@@ -361,7 +361,7 @@ func (s *Store) AfterCommit(st *Step, batch uint64) {
 	}
 	s.mu.Lock()
 	v := s.publishLocked(s.cur.mem, s.cur.marks)
-	if s.pinnedBefore(v.id, st.v) {
+	if testport.Enabled && s.pinnedBefore(v.id, st.v) {
 		testport.Scene(sceneStepWithOlderSnapshot)
 	}
 	for _, o := range st.outputs {

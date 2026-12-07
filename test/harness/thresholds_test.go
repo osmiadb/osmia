@@ -58,7 +58,7 @@ var thresholdScenes = []string{"wal_segment_started", "stream_segment_started", 
 // the checkers find no violation, and when the scene of each path that a size
 // starts happened: the change of a WAL segment, the change of a segment of a
 // stream, the flush of a full memtable, a checkpoint, and the flush of the
-// MemParts of the Columnar Store.
+// MemParts of the Columnar Store that their bytes start.
 func TestSmallThresholdsReachEachPath(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })

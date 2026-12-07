@@ -26,7 +26,9 @@ const (
 
 // The scenes of the Columnar Store that the test-only build counts.
 const (
-	// sceneMemPartFlushed is a flush of the MemParts into parts.
+	// sceneMemPartFlushed is a flush of the MemParts into parts after an
+	// entry whose rows reach the bytes of a flush. A flush with force, at a
+	// checkpoint or at Close, does not count.
 	sceneMemPartFlushed = "columnar_mempart_flushed"
 	// sceneStepWithOlderSnapshot is a commit of a merge or a rewrite while a
 	// snapshot of a state before the step is open.

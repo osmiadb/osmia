@@ -431,7 +431,9 @@ func (t *Txn) Finish(force bool) error {
 	t.memDelta -= h.memBytes
 	h.mem, h.memBytes, h.memRows = map[dayKey]*memPart{}, 0, 0
 	t.changed, t.partsChanged = true, true
-	testport.Scene(sceneMemPartFlushed)
+	if !force {
+		testport.Scene(sceneMemPartFlushed)
+	}
 	return nil
 }
 

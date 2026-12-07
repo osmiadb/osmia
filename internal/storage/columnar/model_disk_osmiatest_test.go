@@ -1141,17 +1141,35 @@ type colRecording struct {
 	sawStep         bool
 }
 
-func recordColRun(seed uint64, count int, syncBeforeFlush bool) (*colRecording, error) {
+func (h *colHarness) checkOracle(ms colModelSnap, exactMeta bool) error {
+	v, err := h.kvStore.View()
+	if err != nil {
+		return fmt.Errorf("open kv view: %w", err)
+	}
+	sn, err := h.cols.Snapshot(v, h.lsn)
+	if err != nil {
+		return errors.Join(fmt.Errorf("open columnar snapshot: %w", err), v.Close())
+	}
+	err = checkScanOracle(sn, h.pool, ms, exactMeta)
+	sn.Close()
+	return errors.Join(err, v.Close())
+}
+
+func recordColRun(seed uint64, count int, syncBeforeFlush bool) (cr *colRecording, retErr error) {
 	ops := genColOps(seed, count)
 	rec := vfs.NewRecording(vfs.NewMem())
 	h, err := openColHarness(rec, syncBeforeFlush, 16<<10)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = h.close() }()
+	defer func() {
+		if h != nil {
+			retErr = errors.Join(retErr, h.close())
+		}
+	}()
 
 	md := newColModel()
-	cr := &colRecording{
+	cr = &colRecording{
 		seed:            seed,
 		ops:             ops,
 		rec:             rec,
@@ -1166,22 +1184,19 @@ func recordColRun(seed uint64, count int, syncBeforeFlush bool) (*colRecording, 
 	}
 	var held []heldSnap
 	closeAllHeld := func() error {
+		var err error
 		for _, hs := range held {
-			if err := checkScanOracle(hs.sn, h.pool, hs.want, false); err != nil {
-				hs.sn.Close()
-				hs.view.Close()
-				return err
-			}
+			err = errors.Join(err, checkScanOracle(hs.sn, h.pool, hs.want, false))
 			hs.sn.Close()
-			hs.view.Close()
+			err = errors.Join(err, hs.view.Close())
 		}
 		held = nil
-		return nil
+		return err
 	}
 	defer func() {
 		for _, hs := range held {
 			hs.sn.Close()
-			hs.view.Close()
+			retErr = errors.Join(retErr, hs.view.Close())
 		}
 	}()
 
@@ -1253,8 +1268,7 @@ func recordColRun(seed uint64, count int, syncBeforeFlush bool) (*colRecording, 
 				}
 				sn, err := h.cols.Snapshot(v, h.lsn)
 				if err != nil {
-					v.Close()
-					return nil, fmt.Errorf("op %d (%s): snapshot: %w", i, op.label, err)
+					return nil, errors.Join(fmt.Errorf("op %d (%s): snapshot: %w", i, op.label, err), v.Close())
 				}
 				held = append(held, heldSnap{sn: sn, view: v, want: cr.snaps[h.lsn]})
 			}
@@ -1264,7 +1278,7 @@ func recordColRun(seed uint64, count int, syncBeforeFlush bool) (*colRecording, 
 				held = held[1:]
 				err := checkScanOracle(hs.sn, h.pool, hs.want, false)
 				hs.sn.Close()
-				hs.view.Close()
+				err = errors.Join(err, hs.view.Close())
 				if err != nil {
 					return nil, fmt.Errorf("op %d (%s): %w", i, op.label, err)
 				}
@@ -1296,19 +1310,7 @@ func recordColRun(seed uint64, count int, syncBeforeFlush bool) (*colRecording, 
 
 		// Periodically run the full scan oracle live.
 		if i%5 == 0 || i == len(ops)-1 {
-			v, err := h.kvStore.View()
-			if err != nil {
-				return nil, err
-			}
-			sn, err := h.cols.Snapshot(v, h.lsn)
-			if err != nil {
-				v.Close()
-				return nil, err
-			}
-			err = checkScanOracle(sn, h.pool, cr.snaps[h.lsn], false)
-			sn.Close()
-			v.Close()
-			if err != nil {
+			if err := h.checkOracle(cr.snaps[h.lsn], false); err != nil {
 				return nil, fmt.Errorf("live check after op %d (%s): %w", i, op.label, err)
 			}
 		}
@@ -1338,24 +1340,13 @@ func recordColRun(seed uint64, count int, syncBeforeFlush bool) (*colRecording, 
 	if err := h.checkDirHygiene(); err != nil {
 		return nil, fmt.Errorf("final dir hygiene: %w", err)
 	}
-	v, err := h.kvStore.View()
-	if err != nil {
-		return nil, err
-	}
-	sn, err := h.cols.Snapshot(v, h.lsn)
-	if err != nil {
-		v.Close()
-		return nil, err
-	}
-	err = checkScanOracle(sn, h.pool, cr.snaps[h.lsn], true)
-	sn.Close()
-	v.Close()
-	if err != nil {
+	if err := h.checkOracle(cr.snaps[h.lsn], true); err != nil {
 		return nil, fmt.Errorf("final oracle: %w", err)
 	}
 	if err := h.close(); err != nil {
 		return nil, err
 	}
+	h = nil
 	cr.disk = rec.Ops()
 	return cr, nil
 }
@@ -1438,12 +1429,16 @@ func (cr *colRecording) checkStop(b int) error {
 	return nil
 }
 
-func (cr *colRecording) checkDisk(disk *vfs.Mem, minKV, minFlushed uint64) error {
+func (cr *colRecording) checkDisk(disk *vfs.Mem, minKV, minFlushed uint64) (retErr error) {
 	h, err := openColHarness(disk, true, 16<<10)
 	if err != nil {
-		return fmt.Errorf("%w: open after crash: %v", errColMismatch, err)
+		return fmt.Errorf("%w: open after crash: %w", errColMismatch, err)
 	}
-	defer func() { _ = h.close() }()
+	defer func() {
+		if h != nil {
+			retErr = errors.Join(retErr, h.close())
+		}
+	}()
 
 	if err := h.checkDirHygiene(); err != nil {
 		return err
@@ -1458,24 +1453,12 @@ func (cr *colRecording) checkDisk(disk *vfs.Mem, minKV, minFlushed uint64) error
 	// Partial MemPart replay for entries already in KV but not flushed to .cpart.
 	for lsn := h.colFlushed + 1; lsn <= h.lsn; lsn++ {
 		if err := h.applyEntry(cr.entries[lsn-1], true); err != nil {
-			return fmt.Errorf("%w: replay LSN %d: %v", errColMismatch, lsn, err)
+			return fmt.Errorf("%w: replay LSN %d: %w", errColMismatch, lsn, err)
 		}
 	}
 
 	// Verify full scan oracle at recovered kvLSN.
-	v, err := h.kvStore.View()
-	if err != nil {
-		return err
-	}
-	sn, err := h.cols.Snapshot(v, h.lsn)
-	if err != nil {
-		v.Close()
-		return err
-	}
-	err = checkScanOracle(sn, h.pool, cr.snaps[h.lsn], false)
-	sn.Close()
-	v.Close()
-	if err != nil {
+	if err := h.checkOracle(cr.snaps[h.lsn], false); err != nil {
 		return err
 	}
 
@@ -1488,22 +1471,12 @@ func (cr *colRecording) checkDisk(disk *vfs.Mem, minKV, minFlushed uint64) error
 	if err := h.checkpoint(); err != nil {
 		return err
 	}
-	v, err = h.kvStore.View()
-	if err != nil {
+	if err := h.checkOracle(cr.snaps[len(cr.entries)], false); err != nil {
 		return err
 	}
-	sn, err = h.cols.Snapshot(v, h.lsn)
-	if err != nil {
-		v.Close()
-		return err
-	}
-	err = checkScanOracle(sn, h.pool, cr.snaps[len(cr.entries)], false)
-	sn.Close()
-	v.Close()
-	if err != nil {
-		return err
-	}
-	return h.close()
+	err = h.close()
+	h = nil
+	return err
 }
 
 // TestColumnarCrashBoundaries records stateful runs on a real kv.EngineStore
@@ -1583,7 +1556,11 @@ func TestPoolCacheEvictionUnderConcurrentScansAndSteps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("View: %v", err)
 	}
-	defer v.Close()
+	defer func() {
+		if err := v.Close(); err != nil {
+			t.Errorf("close view: %v", err)
+		}
+	}()
 	sn, err := h.cols.Snapshot(v, lsn)
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)

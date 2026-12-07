@@ -96,7 +96,9 @@ func flipEngine(shardsDir string, f Flip) (engineChange, error) {
 // stop read what the life before it read: each Query of the life before it
 // that succeeded gets the same rows again, or ends with an outcome that is
 // not known. A Query that calls NOW() or a volatile function, such as
-// uuidv7(), gets other values in each life, so the check leaves it out.
+// uuidv7(), gets other values in each life, and a Stream with max_age
+// deletes its old events between the lives, so the check leaves out such
+// Queries.
 func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Violation, error) {
 	se6 := func(format string, args ...any) []Violation {
 		return []Violation{{Check: CheckNameEngine, Invariant: "SE-6", Message: fmt.Sprintf(format, args...)}}
@@ -123,7 +125,7 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 			continue
 		}
 		sql := op.Request.Steps[0].SQL
-		want, ok := before[sql]
+		want, ok := before[queryKey{tenant: op.Request.Tenant, sql: sql}]
 		if !ok {
 			continue
 		}
@@ -131,7 +133,7 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 		if err != nil {
 			return nil, err
 		}
-		if changing {
+		if changing || readsAgingStream(sql) {
 			continue
 		}
 		if op.Outcome != OK {
@@ -193,10 +195,31 @@ func callsChangingFunction(sql string) (bool, error) {
 	return found, nil
 }
 
+// readsAgingStream reports whether the statement sql reads a Stream of the
+// load with max_age.
+func readsAgingStream(sql string) bool {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return false
+	}
+	name, ok := streamRead(p.Statement)
+	if !ok {
+		return false
+	}
+	spec, ok := streamSpecOf(name)
+	return ok && spec.maxAge > 0
+}
+
+// queryKey is a Query of a life: its tenant ID, or "" for none, and its
+// SQL.
+type queryKey struct {
+	tenant, sql string
+}
+
 // queryResults returns the response of each Query of life that succeeded,
-// encoded, by its SQL.
-func queryResults(ops []Op, life int) (map[string]string, error) {
-	out := map[string]string{}
+// encoded, by its tenant ID and its SQL.
+func queryResults(ops []Op, life int) (map[queryKey]string, error) {
+	out := map[queryKey]string{}
 	for _, op := range ops {
 		if op.Request == nil || op.Request.Life != life || op.Request.Method != MethodQuery || op.Outcome != OK {
 			continue
@@ -205,7 +228,7 @@ func queryResults(ops []Op, life int) (map[string]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("encode the response of a Query: %w", err)
 		}
-		out[op.Request.Steps[0].SQL] = string(b)
+		out[queryKey{tenant: op.Request.Tenant, sql: op.Request.Steps[0].SQL}] = string(b)
 	}
 	return out, nil
 }

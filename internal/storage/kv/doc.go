@@ -126,17 +126,19 @@
 // can free space with no wake of the owner.
 //
 // After a step, the owner waits for the bytes that the step read and wrote
-// divided by BackgroundSpeed, on the clock of the store, before the next
-// step. It does not wait when the next step is urgent: a frozen memtable
-// waits for its flush, or the row 2 or the row 3 of the order of the steps
-// holds. A Write wakes the owner only when it freezes a memtable or asks for
-// a freeze, and each Freeze and Flush wakes it. A wake ends the wait when
-// the next step is then urgent; otherwise the owner keeps the rest of the
-// wait. So a flush never waits for the background speed, and the writes
-// that freeze no memtable do not end the wait of the background steps, and
-// do not wake the owner. With no step, the owner waits for a Write that
-// freezes a memtable or asks for a freeze, a Freeze, a Flush, the Close of a
-// View, or the time at which the next rewrite starts.
+// divided by BackgroundSpeed before the next step. A timer of the clock of
+// the store measures the wait as a duration, so a clock that goes back or
+// stops neither lengthens the wait nor holds it. It does not wait when the
+// next step is urgent: a frozen memtable waits for its flush, or the row 2
+// or the row 3 of the order of the steps holds. A Write wakes the owner
+// only when it freezes a memtable or asks for a freeze, and each Freeze and
+// Flush wakes it. A wake ends the wait when the next step is then urgent;
+// otherwise the owner keeps the rest of the wait. So a flush never waits for
+// the background speed, and the writes that freeze no memtable do not end
+// the wait of the background steps, and do not wake the owner. With no
+// step, the owner waits for a Write that freezes a memtable or asks for a
+// freeze, a Freeze, a Flush, the Close of a View, or the time at which the
+// next rewrite starts.
 //
 // Close stops the owner goroutine and waits for it, and then runs the
 // flushes itself. After a break, Close does not wait for the owner
@@ -160,6 +162,13 @@
 // that store's cached descriptors and pinned-memtable accounting. When
 // Options.Pool is nil, Open allocates an internal single-store Pool owned by
 // that EngineStore.
+//
+// The steps that are not urgent of all the stores on a Pool, and the steps
+// that Pool.Background paces, run one at a time, and get their turns in the
+// order in which they ask for them: a step that ends its turn and asks for
+// the next one waits behind the steps that asked before it. A wake of the
+// owner while its step waits for the turn plans again, and the step keeps
+// its place while it is still not urgent.
 //
 // The cache of blocks takes its size from the memory budget in the options,
 // as the fixed values say. The owner of the process decides the budget: the

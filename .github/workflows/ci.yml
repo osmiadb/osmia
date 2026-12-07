@@ -258,15 +258,26 @@ jobs:
             kind: test-release
           - build: osmiatest-rest
             kind: test-osmiatest
-          - build: osmiatest-harness-defects
+          - build: osmiatest-harness-defects-a
+            kind: test-osmiatest
+          - build: osmiatest-harness-defects-b
             kind: test-osmiatest
           - build: osmiatest-harness-other
             kind: test-osmiatest
     env:
-      # Run TestRunFaults* defect suites and the rest of test/harness in
-      # complementary shards so each osmiatest test invocation stays well under
-      # the default timeout of go test.
-      OSMIATEST_HARNESS_A: ^TestRunFaults
+      # The tests of test/harness run in three jobs, so that each go test
+      # stays well under its default timeout of 10 minutes on a runner. The
+      # names of the runs with a defect switch match
+      # OSMIATEST_HARNESS_DEFECTS, and the job other runs every other test.
+      # The job defects-a runs the runs with a defect switch whose names
+      # match OSMIATEST_HARNESS_DEFECTS_A, and the job defects-b runs the rest
+      # of them. So each test runs in one job. The tests of defects-a take
+      # about half of the time of all the runs with a defect switch: about 160
+      # of 320 seconds on 4 CPUs, and a runner takes 1.5 to 2 times as long.
+      # Move a test from one of the two jobs to the other by those times when
+      # a job nears the timeout.
+      OSMIATEST_HARNESS_DEFECTS: ^TestRunFaults
+      OSMIATEST_HARNESS_DEFECTS_A: ^TestRunFaultsReports(ANowThatGoesBack|AReadThatSkipsChecksums|ACommitWithoutAConflictCheck|AUUIDv7ThatGoesBack|ANullInAColumnThatDoesNotAllowNull)$
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/go
@@ -282,10 +293,12 @@ jobs:
             osmiatest-rest)
               packages=$(go list -tags osmiatest ./cmd/... ./internal/... ./test/... | grep -v -e '/test/harness$')
               go test -count=1 -shuffle=on -tags osmiatest $packages ;;
-            osmiatest-harness-defects)
-              go test -count=1 -shuffle=on -tags osmiatest -run "$OSMIATEST_HARNESS_A" ./test/harness ;;
+            osmiatest-harness-defects-a)
+              go test -count=1 -shuffle=on -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
+            osmiatest-harness-defects-b)
+              go test -count=1 -shuffle=on -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS" -skip "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
             osmiatest-harness-other)
-              go test -count=1 -shuffle=on -tags osmiatest -skip "$OSMIATEST_HARNESS_A" ./test/harness ;;
+              go test -count=1 -shuffle=on -tags osmiatest -skip "$OSMIATEST_HARNESS_DEFECTS" ./test/harness ;;
           esac
         env:
           CGO_ENABLED: "0"

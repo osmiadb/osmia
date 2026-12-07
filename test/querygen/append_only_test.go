@@ -104,3 +104,43 @@ func TestAppendOnlyGenKnowsTheConflictsOfSomeReads(t *testing.T) {
 		t.Errorf("of %d reads, %d have known conflicts and %d conflict, want some of each", len(conflicts), known, conflict)
 	}
 }
+
+// AppendOnlyGen emits strings around and past the 64-byte zone-map truncation
+// boundary (63, 64, 65, and 96 bytes sharing a 64-byte prefix).
+func TestAppendOnlyGenCoversLongStringBoundary(t *testing.T) {
+	stmts, _, _, writes := appendOnlyStatements(1)
+	seen := map[int]bool{}
+	p64 := strings.Repeat("p", 64)
+	sharedPrefix := 0
+	for _, w := range writes {
+		for _, a := range w.Appends {
+			for _, row := range a.Rows {
+				for _, v := range row {
+					if s, ok := v.(string); ok {
+						seen[len(s)] = true
+						if len(s) > 64 && strings.HasPrefix(s, p64) {
+							sharedPrefix++
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, wantLen := range []int{63, 64, 65, 96} {
+		if !seen[wantLen] {
+			t.Errorf("AppendOnlyGen appends did not include a %d-byte string (seen lengths=%v)", wantLen, seen)
+		}
+	}
+	if sharedPrefix == 0 {
+		t.Errorf("AppendOnlyGen appends did not include strings >64 bytes sharing a 64-byte prefix")
+	}
+	longQueries := 0
+	for _, s := range stmts {
+		if strings.Contains(s, "SELECT ") && strings.Contains(s, p64) {
+			longQueries++
+		}
+	}
+	if longQueries == 0 {
+		t.Errorf("AppendOnlyGen queries did not compare against 64+ byte strings")
+	}
+}

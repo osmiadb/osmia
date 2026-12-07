@@ -21,6 +21,20 @@ type AlterTable struct {
 	// Peers are the definitions of the other tables that the statement
 	// changes, such as the target of a link that the statement removes.
 	Peers []access.Definition
+	// Origin is the DEFAULT of the column that ADD COLUMN adds, when the
+	// rows that are there take it: the statement evaluates it once, at the
+	// transaction time, into the OriginDefault of the column in Def. It is
+	// nil for another action.
+	Origin *ColumnExpr
+	// Rename is the name that RENAME TO gives the table, or nil for another
+	// action.
+	Rename *Rename
+}
+
+// Rename is a new name of a table in its namespace.
+type Rename struct {
+	Namespace catalog.ObjectID
+	From, To  string
 }
 
 func (*AlterTable) bound() {}

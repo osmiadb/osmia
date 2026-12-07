@@ -23,20 +23,30 @@ func (b *binder) autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, f
 		if !c.AutoIncrement {
 			continue
 		}
-		col := t.Columns[i]
-		switch k := col.Type.Kind(); {
-		case k != types.Int64 && k != types.Uint64:
-			//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the AUTO_INCREMENT column %s of the table %s has the type %s; an AUTO_INCREMENT column has the type INT64 or UINT64", col.Name, full, col.Type))
-		case col.Type.Nullable():
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the AUTO_INCREMENT column %s of the table %s allows NULL; an AUTO_INCREMENT column does not allow NULL", col.Name, full))
-		case col.ID == t.TenantColumn:
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s is an AUTO_INCREMENT column; the column of TENANT KEY holds the tenant ID of the row, and is not an AUTO_INCREMENT column", col.Name, full))
+		if err := autoIncrementColumn(t, i, full); err != nil {
+			return err
 		}
-		t.Columns[i].AutoIncrement = true
 	}
+	return nil
+}
+
+// autoIncrementColumn makes the column at the position pos of t, whose name
+// with its namespace is full, an AUTO_INCREMENT column, by the rules of
+// autoIncrementColumns.
+func autoIncrementColumn(t *catalog.Table, pos int, full string) error {
+	col := t.Columns[pos]
+	switch k := col.Type.Kind(); {
+	case k != types.Int64 && k != types.Uint64:
+		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the AUTO_INCREMENT column %s of the table %s has the type %s; an AUTO_INCREMENT column has the type INT64 or UINT64", col.Name, full, col.Type))
+	case col.Type.Nullable():
+		//msgcheck:allow the names of a column and a table are allowed in an error
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the AUTO_INCREMENT column %s of the table %s allows NULL; an AUTO_INCREMENT column does not allow NULL", col.Name, full))
+	case col.ID == t.TenantColumn:
+		//msgcheck:allow the names of a column and a table are allowed in an error
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s is an AUTO_INCREMENT column; the column of TENANT KEY holds the tenant ID of the row, and is not an AUTO_INCREMENT column", col.Name, full))
+	}
+	t.Columns[pos].AutoIncrement = true
 	return nil
 }
 

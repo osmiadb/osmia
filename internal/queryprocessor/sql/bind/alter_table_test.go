@@ -17,7 +17,11 @@ var alterActions = []string{
 	"ALTER TABLE t RENAME COLUMN name TO title",
 	"ALTER TABLE t ALTER COLUMN name SET DEFAULT ''",
 	"ALTER TABLE t ALTER COLUMN name DROP DEFAULT",
-	"ALTER TABLE t ALTER COLUMN id SET DATA TYPE REF(t) IN BACKGROUND",
+	"ALTER TABLE t ALTER COLUMN name SET DATA TYPE Nullable(STRING)",
+	"ALTER TABLE t ALTER COLUMN name DROP EXPRESSION",
+	"ALTER TABLE t ALTER COLUMN name ADD FIELD a Nullable(INT64)",
+	"ALTER TABLE t ALTER COLUMN name RENAME FIELD a TO b",
+	"ALTER TABLE t ALTER COLUMN name DROP FIELD a",
 	"ALTER TABLE t ALTER COLUMN name SET TTL NOW() SET ''",
 	"ALTER TABLE t ALTER COLUMN name DROP TTL",
 	"ALTER TABLE t ADD INDEX (name) IN BACKGROUND",
@@ -32,9 +36,10 @@ var alterActions = []string{
 }
 
 // Every action of ALTER TABLE binds through the definition that the
-// transaction reads, and this server runs none of them: each fails with
-// UNIMPLEMENTED, on a standard table and on an Append-Only table.
-func TestEachActionOfAlterTableReadsTheDefinitionAndFailsAsUnbuilt(t *testing.T) {
+// transaction reads, on a standard table and on an Append-Only table. This
+// server alters no Append-Only table, so each action on one fails with
+// UNIMPLEMENTED.
+func TestEachActionOfAlterTableReadsTheDefinition(t *testing.T) {
 	appendOnly := &catalog.Table{ID: 7, KeyVersion: catalog.KeyVersion1, AppendOnly: true}
 	for _, c := range []catalog.Column{{Name: "at", Type: types.Of(types.Timestamp)}, {Name: "name", Type: types.Of(types.String)}} {
 		if _, err := appendOnly.AddColumn(c.Name, c.Type); err != nil {
@@ -46,7 +51,7 @@ func TestEachActionOfAlterTableReadsTheDefinitionAndFailsAsUnbuilt(t *testing.T)
 		for _, sql := range alterActions {
 			var uses, reads, snap int
 			_, err := bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
-			if got := reasonOf(err); got != reasons.Unimplemented {
+			if got := reasonOf(err); tbl.AppendOnly && got != reasons.Unimplemented {
 				t.Errorf("%s on a table with AppendOnly %v: %v, want UNIMPLEMENTED", sql, tbl.AppendOnly, err)
 			}
 			if reads == 0 || uses != 0 {

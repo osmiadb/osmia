@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/reservedwords"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -273,19 +272,6 @@ func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.T
 		dberr.Field(reasons.MetadataObjectName, access.LinkName(l.TableName, column)))
 }
 
-// readTable returns the definition of the table id through Reads.
-func (b *binder) readTable(id catalog.ObjectID) (*catalog.Table, error) {
-	d, found, err := b.catalog.Reads.Descriptor(id)
-	if err != nil {
-		return nil, err
-	}
-	def, ok := d.(*catalog.Table)
-	if !found || !ok {
-		return nil, fmt.Errorf("the table %d, which a link names, has no definition", id)
-	}
-	return def, nil
-}
-
 // alterRefType returns the type REF(<table>) that st writes in ALTER TABLE:
 // a table that exists, or that the transaction created, whose name and
 // definition it reads through Reads, as a REF of CREATE TABLE does.
@@ -300,28 +286,6 @@ func (b *binder) alterRefType(st *syntax.Type) (types.Type, error) {
 		return types.Type{}, err
 	}
 	return types.RefOf(types.RefTarget{ID: uint64(def.ID), Name: name}, key), nil
-}
-
-// peer returns the definition of the table id, whose name with its
-// namespace is name, that the statement a changes: a.Def for the table of
-// the statement, and else a copy of the definition that Reads gives, which
-// a writes with its own as a peer.
-func (b *binder) peer(a *AlterTable, id catalog.ObjectID, name string) (*catalog.Table, error) {
-	if id == a.Def.ID {
-		return a.Def, nil
-	}
-	for _, p := range a.Peers {
-		if p.Def.ID == id {
-			return p.Def, nil
-		}
-	}
-	def, err := b.readTable(id)
-	if err != nil {
-		return nil, err
-	}
-	def = def.Clone()
-	a.Peers = append(a.Peers, access.Definition{Def: def, Name: name})
-	return def, nil
 }
 
 // unlink removes the link of the column col, a REF that turns into the type
@@ -364,7 +328,7 @@ func (b *binder) checkDependents(a *AlterTable, short, column string) error {
 	}
 	tbl := Table{Table: access.Table{Def: t, Name: a.Full}, Schema: strings.TrimSuffix(a.Full, "."+short), Object: short, As: short}
 	for _, ck := range t.Checks {
-		e, err := keptSyntax(t, ck.Condition)
+		e, err := parseKept(t, ck.Condition.SQL)
 		if err != nil {
 			return err
 		}
@@ -380,21 +344,11 @@ func (b *binder) checkDependents(a *AlterTable, short, column string) error {
 // defect, which fails with INTERNAL. An error of the bind is the error of
 // check.
 func (b *binder) keptAgain(t *catalog.Table, short string, col catalog.Column, x *catalog.Expression, check func(*catalog.Table, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
-	e, err := keptSyntax(t, *x)
+	e, err := parseKept(t, x.SQL)
 	if err != nil {
 		return nil, err
 	}
 	return check(t, short, col, e)
-}
-
-// keptSyntax parses the text of the expression x that the table t keeps. A
-// text that does not parse is a defect, which fails with INTERNAL.
-func keptSyntax(t *catalog.Table, x catalog.Expression) (syntax.Expr, error) {
-	e, perr := syntax.ParseExpression(x.SQL)
-	if perr != nil {
-		return nil, dberr.Internal(fmt.Errorf("the table %d keeps an expression that does not parse: %w", t.ID, perr))
-	}
-	return e, nil
 }
 
 // dependent returns the DEPENDENTS_EXIST error of a change of the column
@@ -492,7 +446,7 @@ func (b *binder) alterField(s *syntax.AlterTable, a *AlterTable) error {
 // before the change.
 func renameField(t *catalog.Table, short string, col catalog.Column, path []string, name string) error {
 	rename := func(x catalog.Expression) (catalog.Expression, error) {
-		e, err := keptSyntax(t, x)
+		e, err := parseKept(t, x.SQL)
 		if err != nil {
 			return catalog.Expression{}, err
 		}
@@ -607,31 +561,11 @@ func fieldNames(e syntax.Expr, short string, col catalog.Column, path []string) 
 }
 
 // replaceNames returns the text sql with each name of names replaced by the
-// name name, in double quotes when it is a reserved word. A name in double
-// quotes in sql ends at its closing quote.
+// name name, as quoteName writes it.
 func replaceNames(sql string, names []*syntax.Ident, name string) string {
-	written := name
-	if _, reserved := reservedwords.Lookup([]byte(strings.ToUpper(name))); reserved {
-		written = `"` + name + `"`
-	}
 	sorted := slices.SortedFunc(slices.Values(names), func(x, y *syntax.Ident) int { return y.At - x.At })
 	for _, n := range sorted {
-		end := n.At + len(n.Name)
-		if n.Quoted {
-			end = n.At + 1
-			for end < len(sql) {
-				if sql[end] == '"' {
-					if end+1 < len(sql) && sql[end+1] == '"' {
-						end += 2
-						continue
-					}
-					end++
-					break
-				}
-				end++
-			}
-		}
-		sql = sql[:n.At] + written + sql[end:]
+		sql = sql[:n.At] + quoteName(name) + sql[identEnd(sql, n):]
 	}
 	return sql
 }
@@ -752,7 +686,7 @@ func (b *binder) checkZoneUses(t *catalog.Table, short string, pos int) error {
 	}
 	col := t.Columns[pos]
 	use := func(x catalog.Expression, generated int, objectType, name, what string) error {
-		e, err := keptSyntax(t, x)
+		e, err := parseKept(t, x.SQL)
 		if err != nil {
 			return err
 		}

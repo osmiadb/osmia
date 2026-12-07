@@ -21,6 +21,9 @@ SELECT * FROM invoices WHERE id <> 0 AND id < ? ORDER BY id;
 WITH t AS (SELECT id FROM invoices) SELECT id FROM t;
 DELETE FROM invoices WHERE id = 1 /* a ';' here */;
 CANCEL ?;
+ACK ?;
+NAK ? DELAY INTERVAL '10 minutes' REASON 'timeout';
+TERM ? REASON 'invalid order';
 DROP TABLE invoices
 ` + "```\n\n" + "```sql\n" + `-- The syntax of a statement is not an example.
 SELECT <列> FROM <テーブル> [WHERE <条件>];
@@ -33,8 +36,8 @@ balance INT64 AS (balance * 100) STORED,
 ` + "```\n\n" + "```sql\n" + `-- A statement that the parser knows only by its first keywords is not
 -- checked.
 SEEK CONSUMER w TO 1;
-ACK ?;
-ACK ? ? @;
+PAUSE JOB ?;
+PAUSE JOB ? ? @;
 ` + "```\n\n" + "```go\nSELECT FROM;\n```\n",
 	})
 	code, stdout, stderr := runDoccheck("-sql", root)
@@ -114,6 +117,9 @@ func TestParsedInFull(t *testing.T) {
 		statements.Explain:               true,
 		statements.Emit:                  true,
 		statements.Cancel:                true,
+		statements.Ack:                   true,
+		statements.Nak:                   true,
+		statements.Term:                  true,
 		statements.TruncateStream:        true,
 		statements.CreateStream:          true,
 		statements.AlterStream:           true,

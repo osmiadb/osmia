@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -48,10 +49,11 @@ func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoReq
 	return &osmiav1.GetServerInfoResponse{Version: version.String(), FeatureLevel: version.FeatureLevel()}, nil
 }
 
-// ExecuteTx runs the statements and then the structured emits of the request
-// as one batch transaction, with the tenant ID of the request. A request
-// with an idempotency key gets the first response of the key, with
-// replayed, when the key has a valid record of the same request.
+// ExecuteTx runs the statements, then the structured appends, then the
+// structured emits, and then the structured settlements of the request as
+// one batch transaction, with the tenant ID of the request. A request with
+// an idempotency key gets the first response of the key, with replayed,
+// when the key has a valid record of the same request.
 func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	if err := refuseUnbuiltTxFields(req); err != nil {
 		return nil, err
@@ -65,7 +67,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	if len(req.GetStatements()) == 0 && len(req.GetAppends()) == 0 && len(req.GetEmits()) == 0 {
+	if len(req.GetStatements()) == 0 && len(req.GetAppends()) == 0 && len(req.GetEmits()) == 0 && len(req.GetSettlements()) == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "the batch has no statement, no append, no emit, and no settlement; a batch has at least one")
 	}
 	steps := make([]queryprocessor.Step, len(req.GetStatements()))
@@ -88,6 +90,14 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		}
 		emits[i] = emit
 	}
+	settlements := make([]exec.Settlement, len(req.GetSettlements()))
+	for i, st := range req.GetSettlements() {
+		settlement, err := toSettlement(st)
+		if err != nil {
+			return nil, queryprocessor.AtSettlement(i, err)
+		}
+		settlements[i] = settlement
+	}
 	l, err := s.running()
 	if err != nil {
 		return nil, err
@@ -106,7 +116,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Appends: appends, Emits: emits, Fit: fit, Key: key})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Appends: appends, Emits: emits, Settlements: settlements, Fit: fit, Key: key})
 	if err != nil {
 		return nil, s.failed(ctx, err)
 	}
@@ -194,6 +204,36 @@ func toEmit(e *osmiav1.EmitMutation) (queryprocessor.Emit, error) {
 	return out, nil
 }
 
+// toSettlement returns s, a structured Settlement, as the leader runs it. A
+// Settlement that sets no action fails with INVALID_REQUEST. The delay of a
+// NAK takes an INTERVAL, as the parameter of DELAY does, and an empty
+// reason is no reason, as in Settle.
+func toSettlement(s *osmiav1.Settlement) (exec.Settlement, error) {
+	out := exec.Settlement{Receipt: s.GetReceipt()}
+	switch a := s.GetAction().(type) {
+	case *osmiav1.Settlement_Ack:
+		out.Action = statements.Ack
+	case *osmiav1.Settlement_Nak:
+		out.Action = statements.Nak
+		out.HasReason, out.Reason = a.Nak.GetReason() != "", a.Nak.GetReason()
+		if d := a.Nak.GetDelay(); d != nil {
+			delay, err := interval(d)
+			if err != nil {
+				return exec.Settlement{}, err
+			}
+			out.HasDelay, out.Delay = true, delay
+		}
+	case *osmiav1.Settlement_Term:
+		out.Action = statements.Term
+		out.HasReason, out.Reason = a.Term.GetReason() != "", a.Term.GetReason()
+	case *osmiav1.Settlement_Cancel:
+		out.Action = statements.Cancel
+	case nil:
+		return exec.Settlement{}, dberr.New(reasons.InvalidRequest, "the settlement sets none of ack, nak, term, and cancel; set one")
+	}
+	return out, nil
+}
+
 // emitResults returns the events rs of the structured emits of a batch, or
 // of the statements of an interactive transaction, as a response has them.
 func emitResults(rs []queryprocessor.EmitResult) []*osmiav1.EmitResult {
@@ -256,16 +296,10 @@ func fitResponse(res proto.Message) error {
 // refuseUnbuiltTxFields returns UNIMPLEMENTED when the request sets a field
 // whose feature the server does not build.
 func refuseUnbuiltTxFields(req *osmiav1.ExecuteTxRequest) error {
-	var field string
-	switch {
-	case len(req.GetSettlements()) > 0:
-		field = "settlements"
-	case req.GetTag() != "":
-		field = "tag"
-	default:
-		return nil
+	if req.GetTag() != "" {
+		return unbuilt("tag", "ExecuteTxRequest")
 	}
-	return unbuilt(field, "ExecuteTxRequest")
+	return nil
 }
 
 // unbuilt returns the UNIMPLEMENTED error of the field field of the message

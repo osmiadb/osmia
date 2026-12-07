@@ -342,7 +342,7 @@ type Visibility struct {
 }
 
 // eventNameMaxBytes is the longest name of an event.
-const eventNameMaxBytes = 255
+const eventNameMaxBytes = commitrequest.MaxEventNameBytes
 
 // EmitEvent gives tx the event e of the Stream s, which becomes visible as v
 // says, and returns what tx did with it: an EMIT and a structured Emit give
@@ -392,17 +392,9 @@ func checkEventName(name string) error {
 	return nil
 }
 
-// cancel runs the plan p of a CANCEL. It gives the transaction the deletion
-// of the scheduled event that the receipt names, at the commit, where the
-// Adjudicator checks that the event is still scheduled. So the statement
-// reads no key of the event, and its count is 1. A NULL receipt fails with
-// INVALID_VALUE. A string that is not the receipt of a scheduled event of a
-// Stream that exists fails with RECEIPT_INVALID, and the receipt of an
-// event of another tenant than the transaction with TENANT_MISMATCH: a
-// transaction with a tenant ID cancels the events of its tenant, and one
-// without a tenant ID the events with no tenant. The commit requires that
-// the Stream still exists: a dropped Stream makes the receipts of its events
-// invalid.
+// cancel runs the plan p of a CANCEL. A NULL receipt fails with
+// INVALID_VALUE. The statement cancels the event of the receipt as
+// cancelReceipt does, and its count is 1.
 func (r *run) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if p.Receipt == nil {
 		return r.cancelNamed(p, env)
@@ -414,33 +406,59 @@ func (r *run) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if v.IsNull() {
 		return Result{}, dberr.New(reasons.InvalidValue, "the receipt of CANCEL is NULL; CANCEL takes the receipt of a scheduled event")
 	}
-	rc, err := keyspace.DecodeReceipt(v.AsString())
-	if err != nil || rc.Kind != keyspace.ReceiptScheduled {
-		return Result{}, dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not the receipt of a scheduled event")
+	if err := cancelReceipt(r.tx, v.AsString()); err != nil {
+		return Result{}, err
 	}
-	txID, tenanted := r.tx.Tenant().Get()
-	id, has := rc.Tenant.ID()
-	switch {
-	case tenanted && !has:
-		return Result{}, dberr.New(reasons.TenantMismatch, "the receipt of CANCEL names an event with no tenant; a transaction with a tenant ID cancels only the events of its tenant")
-	case tenanted && id != txID:
-		return Result{}, dberr.New(reasons.TenantMismatch, "the receipt of CANCEL names an event of another tenant than the transaction; a transaction with a tenant ID cancels only the events of its tenant")
-	case !tenanted && has:
-		return Result{}, dberr.New(reasons.TenantMismatch, "the receipt of CANCEL names an event of a tenant; a transaction without a tenant ID cancels only the events with no tenant, so specify the tenant ID on the request")
+	return Result{Count: 1}, nil
+}
+
+// cancelReceipt gives tx the deletion of the scheduled event that the
+// receipt s names, at the commit, where the Adjudicator checks that the
+// event is still scheduled. So it reads no key of the event. A string that
+// is not the receipt of a scheduled event of a Stream that exists fails with
+// RECEIPT_INVALID, and the receipt of an event of another tenant than the
+// transaction with TENANT_MISMATCH, as receiptTenant says. The commit
+// requires that the Stream still exists: a dropped Stream makes the receipts
+// of its events invalid.
+func cancelReceipt(tx Txn, s string) error {
+	rc, err := keyspace.DecodeReceipt(s)
+	if err != nil || rc.Kind != keyspace.ReceiptScheduled {
+		return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not the receipt of a scheduled event")
+	}
+	if err := receiptTenant(tx, rc.Tenant); err != nil {
+		return err
 	}
 	stream := catalog.ObjectID(rc.ObjectID)
-	d, found, err := r.tx.Catalog().Descriptor(stream)
+	d, found, err := tx.Catalog().Descriptor(stream)
 	if err != nil {
-		return Result{}, err
+		return err
 	}
 	if _, ok := d.(*catalog.Stream); !found || !ok {
-		return Result{}, receiptOfNoStream()
+		return receiptOfNoStream()
 	}
-	if err := r.tx.Cancel(rc); err != nil {
-		return Result{}, err
+	if err := tx.Cancel(rc); err != nil {
+		return err
 	}
-	r.tx.Require(receiptStream{id: stream})
-	return Result{Count: 1}, nil
+	tx.Require(receiptStream{id: stream})
+	return nil
+}
+
+// receiptTenant fails with TENANT_MISMATCH when the receipt of an event of
+// the tenant tn names an event of another tenant than tx: a transaction
+// with a tenant ID settles and cancels the events of its tenant, and one
+// without a tenant ID the events with no tenant.
+func receiptTenant(tx Txn, tn keyspace.Tenant) error {
+	txID, tenanted := tx.Tenant().Get()
+	id, has := tn.ID()
+	switch {
+	case tenanted && !has:
+		return dberr.New(reasons.TenantMismatch, "the receipt names an event with no tenant; a transaction with a tenant ID settles and cancels only the events of its tenant")
+	case tenanted && id != txID:
+		return dberr.New(reasons.TenantMismatch, "the receipt names an event of another tenant than the transaction; a transaction with a tenant ID settles and cancels only the events of its tenant")
+	case !tenanted && has:
+		return dberr.New(reasons.TenantMismatch, "the receipt names an event of a tenant; a transaction without a tenant ID settles and cancels only the events with no tenant, so specify the tenant ID on the request")
+	}
+	return nil
 }
 
 // cancelNamed runs the plan p of a CANCEL FROM <stream> NAMED <name>. It

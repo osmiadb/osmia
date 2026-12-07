@@ -4,8 +4,9 @@
 // and a Pratt parser for the expressions. It covers the whole grammar of
 // SELECT, INSERT, UPDATE, DELETE, TRUNCATE TABLE, PURGE TENANT, CREATE TABLE,
 // CREATE APPEND ONLY TABLE, ALTER TABLE, DROP TABLE, CREATE SCHEMA, DROP
-// SCHEMA, EMIT, CANCEL, TRUNCATE STREAM, CREATE STREAM, ALTER STREAM, DROP
-// STREAM, and EXPLAIN. It recognizes every other statement by its first keywords, and
+// SCHEMA, EMIT, CANCEL, ACK, NAK, TERM, TRUNCATE STREAM, CREATE STREAM, ALTER
+// STREAM, DROP STREAM, CREATE CONSUMER, ALTER CONSUMER, DROP CONSUMER, and
+// EXPLAIN. It recognizes every other statement by its first keywords, and
 // returns it as an Unparsed statement of its kind, so that the caller can
 // refuse it by its kind and its class.
 //
@@ -25,6 +26,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 )
 
 // MaxStatementBytes is the limit on the size of a statement, in bytes. The
@@ -425,6 +427,12 @@ func (p *parser) statement() Statement {
 		return p.emit()
 	case isWord(t, "CANCEL"):
 		return p.cancel()
+	case isWord(t, "ACK"):
+		return p.settle(statements.Ack)
+	case isWord(t, "NAK"):
+		return p.settle(statements.Nak)
+	case isWord(t, "TERM"):
+		return p.settle(statements.Term)
 	case isWord(t, "TRUNCATE") && isWord(p.peekAt(1), "STREAM"):
 		return p.truncateStream()
 	case isWord(t, "CREATE") && isWord(p.peekAt(1), "STREAM"):

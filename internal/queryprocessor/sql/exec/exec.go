@@ -23,8 +23,9 @@
 // of each type. The file of a node registers its function. The functions
 // are in node.go (the function of a node, and the nodes that no area owns),
 // scan.go, stream.go, join.go, and sort.go. stream.go also runs the
-// statements on the Streams, and append.go appends the rows of an INSERT and
-// of a structured AppendBatch to an Append-Only table.
+// statements on the Streams, consumer_dml.go the settlements of the
+// deliveries, and append.go appends the rows of an INSERT and of a
+// structured AppendBatch to an Append-Only table.
 //
 // A statement counts the rows that it holds in the account of the
 // statement: the rows that it sorts, the changes of an UPDATE, the rows that
@@ -123,6 +124,10 @@ type Txn interface {
 	// name at the commit, and reports whether there is such an event.
 	Cancel(r keyspace.Receipt) error
 	CancelNamed(id catalog.ObjectID, stream string, tn keyspace.Tenant, name string) (bool, error)
+	// Settle settles the delivery that s names at the commit, where the
+	// Adjudicator checks that the delivery is still in progress, for a
+	// Consumer of a 'WORKQUEUE' Stream when workQueue is true.
+	Settle(s commitrequest.ConsumerSettle, workQueue bool) error
 	// TruncateStream deletes the events of the tenant tenant of the Stream
 	// id at the commit, or its events with no tenant when hasTenant is
 	// false.
@@ -450,6 +455,8 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.emit(p, env)
 	case *plan.Cancel:
 		return r.cancel(p, env)
+	case *plan.Settle:
+		return Result{}, r.settle(p, env)
 	case *plan.CreateConsumer:
 		return r.createConsumer(p)
 	case *plan.AlterConsumer:

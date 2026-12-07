@@ -43,7 +43,7 @@ import (
 // Plan is the plan of a statement: *Select, *Explain, *Insert, *Update,
 // *Delete, *TruncateTable, *PurgeTenant, *CreateSchema, *DropSchema,
 // *CreateTable, *AlterTable, *DropTable, *CreateStream, *AlterStream,
-// *DropStream, *TruncateStream, *Emit, *Cancel, *CreateConsumer,
+// *DropStream, *TruncateStream, *Emit, *Cancel, *Settle, *CreateConsumer,
 // *AlterConsumer, *DropConsumer, or *Nothing.
 type Plan interface {
 	planned()
@@ -236,6 +236,8 @@ func build(s bind.Statement) Plan {
 		return &Emit{Subplans: nested(s.Nested), Emit: *s, Source: query(s.Query)}
 	case *bind.Cancel:
 		return &Cancel{Subplans: nested(s.Nested), Cancel: *s}
+	case *bind.Settle:
+		return &Settle{Subplans: nested(s.Nested), Settle: *s}
 	case *bind.CreateConsumer:
 		return &CreateConsumer{*s}
 	case *bind.AlterConsumer:

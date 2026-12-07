@@ -614,6 +614,12 @@ func (q *queryRead) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, strin
 	return false, q.wrote()
 }
 
+// Settle settles no delivery, because a query writes nothing.
+func (q *queryRead) Settle(commitrequest.ConsumerSettle, bool) error {
+	q.wroteOnce()
+	return q.wrote()
+}
+
 // Emits returns 0, because a query emits no event.
 func (q *queryRead) Emits() int { return 0 }
 

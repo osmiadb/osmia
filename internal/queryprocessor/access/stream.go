@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -203,7 +204,7 @@ const (
 	// the values of the headers of one event.
 	eventMaxBytes = 1 << 20
 	// typeMaxBytes and typeMaxSegments bound the TYPE of an event.
-	typeMaxBytes    = 255
+	typeMaxBytes    = commitrequest.MaxEventTypeBytes
 	typeMaxSegments = 16
 	// headersMax is the most headers of an event, headerNameMaxBytes the
 	// longest name of a header, and headersMaxBytes the most bytes of the
@@ -212,7 +213,7 @@ const (
 	headerNameMaxBytes = 64
 	headersMaxBytes    = 16 << 10
 	// orderingKeyMaxBytes is the longest ordering key.
-	orderingKeyMaxBytes = 255
+	orderingKeyMaxBytes = commitrequest.MaxOrderingKeyBytes
 )
 
 // Event is an event as an EMIT or a structured Emit gives it, before the

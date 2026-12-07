@@ -437,6 +437,15 @@ func dumpTo(b *strings.Builder, n any) {
 		} else {
 			list("cancel", n.Receipt)
 		}
+	case *Settle:
+		items := []any{n.Receipt}
+		if n.Delay != nil {
+			items = append(items, "(delay "+dump(n.Delay)+")")
+		}
+		if n.Reason != nil {
+			items = append(items, "(reason "+dump(n.Reason)+")")
+		}
+		list(strings.ToLower(n.Kind().Name()), items...)
 	case *Explain:
 		list("explain", n.Statement)
 	case *Unparsed:

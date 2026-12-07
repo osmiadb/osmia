@@ -142,6 +142,7 @@ func (m *pageTestTxn) Cancel(keyspace.Receipt) error { return nil }
 func (m *pageTestTxn) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
 	return false, nil
 }
+func (m *pageTestTxn) Settle(commitrequest.ConsumerSettle, bool) error { return nil }
 func (m *pageTestTxn) Emits() int                                                         { return 0 }
 func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, bool, string)              {}
 func (m *pageTestTxn) PurgeStreams(string)                                                {}

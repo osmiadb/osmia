@@ -986,7 +986,7 @@ func ageKey(s *runStream, t *runTenant) []byte {
 }
 
 func schedKey(s *runStream, t *runTenant) []byte {
-	return keyspace.StreamShardSchedKey(uint64(s.id), t.stats.NextScheduledAt, t.stats.NextScheduledID)
+	return keyspace.StreamShardSchedKey(uint64(s.id), t.stats.NextScheduledAt, t.stats.NextScheduledSeq)
 }
 
 func minPosKey(s *runStream, t *runTenant) []byte {
@@ -1219,7 +1219,7 @@ func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev keysp
 		r.err = err
 		return false
 	}
-	byTime, err := keyspace.StreamSchedByTimeKey(st, tenant, ev.VisibleAt, id)
+	byTime, err := keyspace.StreamSchedByTimeKey(st, tenant, ev.VisibleAt, ev.Seq)
 	if err != nil {
 		r.err = err
 		return false
@@ -1252,10 +1252,10 @@ func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev keysp
 	s.shard.ScheduledBytes -= size
 	s.shardDirty = true
 
-	next := t.stats.NextScheduledAt == ev.VisibleAt && t.stats.NextScheduledID == id
+	next := t.stats.NextScheduledAt == ev.VisibleAt && t.stats.NextScheduledSeq == ev.Seq
 	if next {
 		r.dropSched(s, t)
-		t.stats.NextScheduledAt, t.stats.NextScheduledID = 0, [16]byte{}
+		t.stats.NextScheduledAt, t.stats.NextScheduledSeq = 0, 0
 	}
 	t.stats.ScheduledCount--
 	t.stats.ScheduledBytes -= size
@@ -1270,12 +1270,12 @@ func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev keysp
 		r.err = fmt.Errorf("stream %d has a tenant with %d scheduled events and no event in its index by visible_at", s.id, t.stats.ScheduledCount)
 		return false
 	}
-	_, _, at, nextID, err := keyspace.DecodeStreamSchedByTimeKey(kv.Key)
+	_, _, at, nextSeq, err := keyspace.DecodeStreamSchedByTimeKey(kv.Key)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	t.stats.NextScheduledAt, t.stats.NextScheduledID = at, nextID
+	t.stats.NextScheduledAt, t.stats.NextScheduledSeq = at, nextSeq
 	r.putSched(s, t)
 	return true
 }
@@ -1299,14 +1299,15 @@ func (r *streamRun) promote(s *runStream, limit int) {
 }
 
 // promoteNext makes the next scheduled event of s visible when its
-// visible_at is at or before the leader time. done is true when s has no
-// such event, and ok is false when the run does not have what it needs.
+// visible_at is at or before the leader time: the first in the order of
+// visible_at and then of seq, across the tenants. done is true when s has
+// no such event, and ok is false when the run does not have what it needs.
 func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 	kv, found, ok := r.first(s.scheds)
 	if !ok || !found {
 		return true, ok
 	}
-	_, at, id, err := keyspace.DecodeStreamShardSchedKey(kv.Key)
+	_, at, seq, err := keyspace.DecodeStreamShardSchedKey(kv.Key)
 	if err != nil {
 		r.err = fmt.Errorf("stream %d: %w", s.id, err)
 		return false, false
@@ -1321,8 +1322,29 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 	if !ok {
 		return false, false
 	}
-	if t.stats.ScheduledCount == 0 || t.stats.NextScheduledAt != at || t.stats.NextScheduledID != id {
+	if t.stats.ScheduledCount == 0 || t.stats.NextScheduledAt != at || t.stats.NextScheduledSeq != seq {
 		r.err = fmt.Errorf("stream %d has a next scheduled event of a tenant that the counts of the tenant do not name", s.id)
+		return false, false
+	}
+	first, found, ok := r.first(t.schedByTime)
+	if !ok {
+		return false, false
+	}
+	var id [16]byte
+	if found {
+		var firstAt int64
+		var firstSeq uint64
+		if _, _, firstAt, firstSeq, err = keyspace.DecodeStreamSchedByTimeKey(first.Key); err == nil {
+			id, err = keyspace.DecodeStreamEventIDValue(first.Value)
+		}
+		if err != nil {
+			r.err = fmt.Errorf("stream %d: %w", s.id, err)
+			return false, false
+		}
+		found = firstAt == at && firstSeq == seq
+	}
+	if !found {
+		r.err = fmt.Errorf("stream %d has a next scheduled event of a tenant that is not the first of its index by visible_at", s.id)
 		return false, false
 	}
 	ev, found, ok := r.scheduledEvent(s, t, id)
@@ -1348,13 +1370,14 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 }
 
 // prefetchPromotion asks for what the next n promotions of s need, as far as
-// the run knows it: the counts and the scheduled events of the tenants of
-// the next scheduled events, and the keys by event ID of the scheduled
-// events of the tenants that the run has. So the promotion of many events
-// reads them in a few rounds, and not in one round for each event.
+// the run knows it: the counts and the scheduled events by visible_at of the
+// tenants of the next scheduled events, and the keys by event ID of the
+// scheduled events of the tenants that the run has. So the promotion of
+// many events reads them in a few rounds, and not in one round for each
+// event.
 func (r *streamRun) prefetchPromotion(s *runStream, n int) {
 	for _, kv := range s.scheds.peek(n) {
-		_, at, id, err := keyspace.DecodeStreamShardSchedKey(kv.Key)
+		_, at, _, err := keyspace.DecodeStreamShardSchedKey(kv.Key)
 		if err != nil || at > r.now {
 			return
 		}
@@ -1366,9 +1389,6 @@ func (r *streamRun) prefetchPromotion(s *runStream, n int) {
 		if key, err := keyspace.StreamTenantStatsKey(st, tenant); err == nil {
 			r.loads.wantPoint(key)
 		}
-		if key, err := keyspace.StreamSchedByIDKey(st, tenant, id); err == nil {
-			r.loads.wantPoint(key)
-		}
 		if span, err := keyspace.StreamSchedByTimeSpan(st, tenant); err == nil {
 			r.loads.wantWindow(span, streamWindow)
 		}
@@ -1377,11 +1397,15 @@ func (r *streamRun) prefetchPromotion(s *runStream, n int) {
 			continue
 		}
 		for _, e := range t.schedByTime.peek(n) {
-			_, _, eat, eid, err := keyspace.DecodeStreamSchedByTimeKey(e.Key)
+			_, _, eat, _, err := keyspace.DecodeStreamSchedByTimeKey(e.Key)
 			if err != nil || eat > r.now {
 				break
 			}
-			if key, err := keyspace.StreamSchedByIDKey(st, tenant, eid); err == nil {
+			id, err := keyspace.DecodeStreamEventIDValue(e.Value)
+			if err != nil {
+				break
+			}
+			if key, err := keyspace.StreamSchedByIDKey(st, tenant, id); err == nil {
 				r.loads.wantPoint(key)
 			}
 		}
@@ -1441,7 +1465,7 @@ func (r *streamRun) addScheduled(s *runStream, t *runTenant, id [16]byte, ev key
 		r.err = err
 		return false
 	}
-	byTime, err := keyspace.StreamSchedByTimeKey(st, tenant, ev.VisibleAt, id)
+	byTime, err := keyspace.StreamSchedByTimeKey(st, tenant, ev.VisibleAt, ev.Seq)
 	if err != nil {
 		r.err = err
 		return false
@@ -1466,20 +1490,20 @@ func (r *streamRun) addScheduled(s *runStream, t *runTenant, id [16]byte, ev key
 		r.putPoint(t, byName, idValue, true)
 	}
 	r.putPoint(t, byID, keyspace.EncodeStreamScheduled(ev), true)
-	r.putEvent(t, byTime, nil)
+	r.putEvent(t, byTime, idValue)
 	r.putEvent(t, bySeq, idValue)
 	r.putEvent(t, byEmitted, idValue)
-	t.schedByTime.insert(byTime, nil)
+	t.schedByTime.insert(byTime, idValue)
 	t.schedBySeq.insert(bySeq, idValue)
 	size := uint64(ev.Size)
 	s.shard.ScheduledCount++
 	s.shard.ScheduledBytes += size
 	s.shardDirty = true
-	if t.stats.ScheduledCount == 0 || ev.VisibleAt < t.stats.NextScheduledAt || (ev.VisibleAt == t.stats.NextScheduledAt && bytes.Compare(id[:], t.stats.NextScheduledID[:]) < 0) {
+	if t.stats.ScheduledCount == 0 || ev.VisibleAt < t.stats.NextScheduledAt || (ev.VisibleAt == t.stats.NextScheduledAt && ev.Seq < t.stats.NextScheduledSeq) {
 		if t.stats.ScheduledCount > 0 {
 			r.dropSched(s, t)
 		}
-		t.stats.NextScheduledAt, t.stats.NextScheduledID = ev.VisibleAt, id
+		t.stats.NextScheduledAt, t.stats.NextScheduledSeq = ev.VisibleAt, ev.Seq
 		r.putSched(s, t)
 	}
 	t.stats.ScheduledCount++

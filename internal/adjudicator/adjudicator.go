@@ -58,8 +58,11 @@
 // the visible indexes, so no read of the visible events finds it. A
 // StreamPromote moves the scheduled events whose visible_at has come to the
 // visible indexes, by sequence number, by emitted_at, and by visible_at, in
-// the order of their visible_at, and leaves their bytes at their positions
-// in the Stream layer. A CANCEL deletes the keys of a scheduled event, and
+// the order of their visible_at and then of their sequence numbers, which is
+// the order of the visible index by visible_at, and leaves their bytes at
+// their positions in the Stream layer. So the events at one visible_at that
+// one entry cannot take become visible after the ones before them in that
+// order, and never before. A CANCEL deletes the keys of a scheduled event, and
 // its position. An EMIT with a name reads the key of the name, and a CANCEL
 // the key of the event ID, both after the changes of the earlier operations
 // of the request, so they see the events that the request emitted or

@@ -112,10 +112,13 @@ func (e *streamEnv) emit(stream logentry.StreamID, tenant string, size int, lim 
 	}}
 }
 
-// emitID returns the event ID of the nth event that emit gave.
+// emitID returns the event ID of the nth event that emit gave. The IDs do
+// not sort as the events were emitted, so a test sees an order of event IDs
+// in place of the order of the sequence numbers.
 func emitID(n uint64) [16]byte {
+	m := (n * 0x9e3779b1) & 0xffffff
 	var id [16]byte
-	id[0], id[13], id[14], id[15] = 0x01, byte(n>>16), byte(n>>8), byte(n)
+	id[0], id[13], id[14], id[15] = 0x01, byte(m>>16), byte(m>>8), byte(m)
 	return id
 }
 
@@ -440,14 +443,14 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 					StreamEventRef: ref, Seq: ev.seq, EmittedAt: ev.emitted, VisibleAt: ev.visible, AfterMicros: ev.after, Token: ev.token,
 					HasName: ev.hasName, Name: ev.name, Type: "test.event",
 				})
-				out[must(keyspace.StreamSchedByTimeKey(sid, tn, ev.visible, ev.id))] = nil
+				out[must(keyspace.StreamSchedByTimeKey(sid, tn, ev.visible, ev.seq))] = idValue
 				if ev.hasName {
 					out[must(keyspace.StreamSchedByNameKey(sid, tn, ev.name))] = idValue
 				}
 				out[must(keyspace.StreamSchedBySeqKey(sid, tn, ev.seq))] = idValue
 				out[must(keyspace.StreamSchedByEmittedAtKey(sid, tn, ev.emitted, ev.seq))] = idValue
-				if st.ScheduledCount == 0 || ev.visible < st.NextScheduledAt || (ev.visible == st.NextScheduledAt && bytes.Compare(ev.id[:], st.NextScheduledID[:]) < 0) {
-					st.NextScheduledAt, st.NextScheduledID = ev.visible, ev.id
+				if st.ScheduledCount == 0 || ev.visible < st.NextScheduledAt || (ev.visible == st.NextScheduledAt && ev.seq < st.NextScheduledSeq) {
+					st.NextScheduledAt, st.NextScheduledSeq = ev.visible, ev.seq
 				}
 				st.ScheduledCount++
 				st.ScheduledBytes += ev.size
@@ -480,7 +483,7 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 				out[string(keyspace.StreamShardAgeKey(sid, st.OldestVisibleAt, st.OldestVisibleSeq))] = part
 			}
 			if st.ScheduledCount > 0 {
-				out[string(keyspace.StreamShardSchedKey(sid, st.NextScheduledAt, st.NextScheduledID))] = part
+				out[string(keyspace.StreamShardSchedKey(sid, st.NextScheduledAt, st.NextScheduledSeq))] = part
 			}
 			out[string(keyspace.StreamShardMinPosKey(sid, st.MinLivePos, keyspace.StreamOwnerTenant))] = part
 		}
@@ -840,8 +843,8 @@ func TestMaxAgeDeletesTheOldEventsBeforeTheLimits(t *testing.T) {
 	e.clk.add(5 * time.Second)
 	e.mustCommit(t, e.emit(1, "c", 30, lim))
 	m := streamModel{1: {nextSeq: 4, end: 3, emitted: true, deleted: []uint64{0}, events: []modelEvent{
-		visibleEvent(2, "b", 2, t0.Add(5 * time.Second).UnixMicro(), 1, 30),
-		visibleEvent(4, "c", 3, t0.Add(10 * time.Second).UnixMicro(), 2, 30),
+		visibleEvent(2, "b", 2, t0.Add(5*time.Second).UnixMicro(), 1, 30),
+		visibleEvent(4, "c", 3, t0.Add(10*time.Second).UnixMicro(), 2, 30),
 	}}}
 	e.check(t, m)
 }
@@ -1193,6 +1196,45 @@ func TestAPromotionOfManyEventsWritesBoundedEntries(t *testing.T) {
 	}
 }
 
+// A promotion of more events at one visible_at than one entry takes makes
+// them visible in the order of their sequence numbers, across the tenants,
+// whatever the order of their event IDs: the first entry has the first
+// MaxPromotedEvents of them, and the next entry the rest.
+func TestAPromotionKeepsTheOrderOfTheSequenceNumbersAtOneVisibleAt(t *testing.T) {
+	e := newStreamEnv(0)
+	none := commitrequest.StreamLimits{}
+	const n = commitrequest.MaxPromotedEvents + 1
+	due := micros(time.Second)
+	for batch := 0; batch < n; batch += 100 {
+		var ops []commitrequest.StreamOp
+		for i := batch; i < min(batch+100, n); i++ {
+			op := at(e.emit(1, []string{"a", "b"}[i%2], 10, none), due, uint64(i))
+			// The event IDs fall as the sequence numbers grow.
+			v := 1<<20 - i
+			op.Event.EventID = [16]byte{0: 0x02, 13: byte(v >> 16), 14: byte(v >> 8), 15: byte(v)}
+			ops = append(ops, op)
+		}
+		e.mustCommit(t, ops...)
+	}
+	before := e.j.count()
+	e.clk.add(2 * time.Second)
+	e.mustCommit(t, commitrequest.StreamPromote{Stream: 1})
+	for i, want := range [][2]uint64{{1, commitrequest.MaxPromotedEvents}, {commitrequest.MaxPromotedEvents + 1, n}} {
+		var seqs []uint64
+		for _, mu := range e.j.entry(t, logentry.LSN(before+i+1)).Mutations {
+			if p, ok := mu.(logentry.TablePut); ok {
+				if _, _, _, seq, err := keyspace.DecodeStreamByVisibleAtKey(p.Key); err == nil {
+					seqs = append(seqs, seq)
+				}
+			}
+		}
+		slices.Sort(seqs)
+		if len(seqs) == 0 || seqs[0] != want[0] || seqs[len(seqs)-1] != want[1] || uint64(len(seqs)) != want[1]-want[0]+1 {
+			t.Fatalf("the promotion entry %d makes %d events visible, want the sequence numbers %d to %d", i, len(seqs), want[0], want[1])
+		}
+	}
+}
+
 // A promotion that the cache holds nothing of reads what the next events
 // need in a few rounds, and not in one round for each event: the decisions
 // of the request are bounded by the windows of the events, and not by their
@@ -1344,7 +1386,7 @@ func TestAPromotionBeforeARequestConflictsWithItsReads(t *testing.T) {
 	snapshot = e.j.last
 	before := e.j.count()
 	for name, req := range map[string]Request{
-		"with a write": {Snapshot: snapshot, Reads: span("a"), Mutations: puts("z")},
+		"with a write":  {Snapshot: snapshot, Reads: span("a"), Mutations: puts("z")},
 		"with no write": {Snapshot: snapshot, Reads: span("a")},
 	} {
 		if ans := commit(t, e.a, req); ans.Kind != Aborted || ans.Reason != Conflict {

@@ -31,7 +31,7 @@ func (s shardKeys) putTenant(t *testing.T, id uint64, kt keyspace.Tenant, st key
 		s[string(keyspace.StreamShardAgeKey(id, st.OldestVisibleAt, st.OldestVisibleSeq))] = part
 	}
 	if st.ScheduledCount > 0 {
-		s[string(keyspace.StreamShardSchedKey(id, st.NextScheduledAt, st.NextScheduledID))] = part
+		s[string(keyspace.StreamShardSchedKey(id, st.NextScheduledAt, st.NextScheduledSeq))] = part
 	}
 	s[string(keyspace.StreamShardMinPosKey(id, st.MinLivePos, keyspace.StreamOwnerTenant))] = part
 }
@@ -66,8 +66,8 @@ func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 	const id = 7
 	a, b, c := keyspace.ForTenant("a"), keyspace.ForTenant("b"), keyspace.ForTenant("c")
 	shardA, shardB := shardKeys{}, shardKeys{}
-	stA := keyspace.StreamTenantStats{VisibleCount: 2, VisibleBytes: 20, OldestVisibleAt: 100, OldestVisibleSeq: 1, ScheduledCount: 1, ScheduledBytes: 5, NextScheduledAt: 500, NextScheduledID: [16]byte{1}}
-	stB := keyspace.StreamTenantStats{ScheduledCount: 2, ScheduledBytes: 8, NextScheduledAt: 300, NextScheduledID: [16]byte{2}, MinLivePos: 3}
+	stA := keyspace.StreamTenantStats{VisibleCount: 2, VisibleBytes: 20, OldestVisibleAt: 100, OldestVisibleSeq: 1, ScheduledCount: 1, ScheduledBytes: 5, NextScheduledAt: 500, NextScheduledSeq: 3}
+	stB := keyspace.StreamTenantStats{ScheduledCount: 2, ScheduledBytes: 8, NextScheduledAt: 300, NextScheduledSeq: 4, MinLivePos: 3}
 	stC := keyspace.StreamTenantStats{VisibleCount: 1, VisibleBytes: 7, OldestVisibleAt: 50, OldestVisibleSeq: 1}
 	shardA.putTenant(t, id, a, stA)
 	shardA.putTenant(t, id, b, stB)

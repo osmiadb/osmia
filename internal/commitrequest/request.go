@@ -219,9 +219,10 @@ type StreamExpire struct {
 const MaxExpiredEvents = 1000
 
 // StreamPromote makes the scheduled events of a Stream on the shard whose
-// visible_at is at or before the leader time of the entry visible, from the
-// one with the earliest visible_at, at most MaxPromotedEvents of them. Their
-// bytes stay at their positions in the Stream layer. A request whose
+// visible_at is at or before the leader time of the entry visible, in the
+// order of their visible_at and then of their sequence numbers, at most
+// MaxPromotedEvents of them. Their bytes stay at their positions in the
+// Stream layer. A request whose
 // StreamOps are only StreamExpire and StreamPromote, and that has nothing
 // else to write, makes no entry when no event changes. Its answer is then
 // Committed with the LSN of the last entry that made the events of its

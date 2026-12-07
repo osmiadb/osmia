@@ -69,9 +69,9 @@ func eventKeys(t *testing.T, stream uint64, tenant keyspace.Tenant, seq uint64, 
 			s, tn, e, err := keyspace.DecodeStreamSchedByIDKey(b)
 			return same(s, tn, err) && e == id
 		}},
-		{"scheduled by time", k(keyspace.StreamSchedByTimeKey(stream, tenant, at, id)), sp(keyspace.StreamSchedByTimeSpan(stream, tenant)), func(b []byte) bool {
-			s, tn, a, e, err := keyspace.DecodeStreamSchedByTimeKey(b)
-			return same(s, tn, err) && a == at && e == id
+		{"scheduled by time", k(keyspace.StreamSchedByTimeKey(stream, tenant, at, seq)), sp(keyspace.StreamSchedByTimeSpan(stream, tenant)), func(b []byte) bool {
+			s, tn, a, q, err := keyspace.DecodeStreamSchedByTimeKey(b)
+			return same(s, tn, err) && a == at && q == seq
 		}},
 		{"scheduled by name", k(keyspace.StreamSchedByNameKey(stream, tenant, name)), sp(keyspace.StreamSchedByNameSpan(stream, tenant)), func(b []byte) bool {
 			s, tn, n, err := keyspace.DecodeStreamSchedByNameKey(b)
@@ -158,13 +158,13 @@ func FuzzStreamMetaKeys(f *testing.F) {
 	f.Fuzz(func(t *testing.T, stream uint64, at int64, n uint64, rawID []byte, hasTenant bool, tid string) {
 		var id [16]byte
 		copy(id[:], rawID)
-		age, sched := keyspace.StreamShardAgeKey(stream, at, n), keyspace.StreamShardSchedKey(stream, at, id)
+		age, sched := keyspace.StreamShardAgeKey(stream, at, n), keyspace.StreamShardSchedKey(stream, at, n)
 		minPos, stats := keyspace.StreamShardMinPosKey(stream, n, keyspace.StreamOwnerTenant), keyspace.StreamShardStatsKey(stream)
 		if s, a, q, err := keyspace.DecodeStreamShardAgeKey(age); err != nil || s != stream || a != at || q != n {
 			t.Fatalf("DecodeStreamShardAgeKey = %d, %d, %d, %v", s, a, q, err)
 		}
-		if s, a, e, err := keyspace.DecodeStreamShardSchedKey(sched); err != nil || s != stream || a != at || e != id {
-			t.Fatalf("DecodeStreamShardSchedKey = %d, %d, %x, %v", s, a, e, err)
+		if s, a, q, err := keyspace.DecodeStreamShardSchedKey(sched); err != nil || s != stream || a != at || q != n {
+			t.Fatalf("DecodeStreamShardSchedKey = %d, %d, %d, %v", s, a, q, err)
 		}
 		if s, p, kind, err := keyspace.DecodeStreamShardMinPosKey(minPos); err != nil || s != stream || p != n || kind != keyspace.StreamOwnerTenant {
 			t.Fatalf("DecodeStreamShardMinPosKey = %d, %d, %d, %v", s, p, kind, err)
@@ -218,8 +218,8 @@ func FuzzStreamMetaKeys(f *testing.F) {
 }
 
 // The keys of each index are in the order of their parts: the times, also
-// before the epoch, then the sequence numbers or the event IDs; the names;
-// and the positions.
+// before the epoch, then the sequence numbers; the names; and the
+// positions.
 func TestTheStreamKeysAreInTheOrderOfTheirParts(t *testing.T) {
 	type at struct {
 		time int64
@@ -231,21 +231,15 @@ func TestTheStreamKeysAreInTheOrderOfTheirParts(t *testing.T) {
 			want = append(want, at{tm, n})
 		}
 	}
-	idOf := func(n uint64) [16]byte {
-		var id [16]byte
-		id[0], id[15] = byte(n>>56), byte(n)
-		id[1], id[14] = byte(n>>48), byte(n>>8)
-		return id
-	}
 	tenant := keyspace.ForTenant("t")
 	k := keyOf(t)
 	for name, key := range map[string]func(at) []byte{
 		"by emitted_at":           func(a at) []byte { return k(keyspace.StreamByEmittedAtKey(9, tenant, a.time, a.n)) },
 		"by visible_at":           func(a at) []byte { return k(keyspace.StreamByVisibleAtKey(9, tenant, a.time, a.n)) },
 		"scheduled by emitted_at": func(a at) []byte { return k(keyspace.StreamSchedByEmittedAtKey(9, tenant, a.time, a.n)) },
-		"scheduled by time":       func(a at) []byte { return k(keyspace.StreamSchedByTimeKey(9, tenant, a.time, idOf(a.n))) },
+		"scheduled by time":       func(a at) []byte { return k(keyspace.StreamSchedByTimeKey(9, tenant, a.time, a.n)) },
 		"oldest visible":          func(a at) []byte { return keyspace.StreamShardAgeKey(9, a.time, a.n) },
-		"next scheduled":          func(a at) []byte { return keyspace.StreamShardSchedKey(9, a.time, idOf(a.n)) },
+		"next scheduled":          func(a at) []byte { return keyspace.StreamShardSchedKey(9, a.time, a.n) },
 		"by seq":                  func(a at) []byte { return k(keyspace.StreamBySeqKey(9, tenant, uint64(a.time)^1<<63)) },
 		"min pos": func(a at) []byte {
 			return keyspace.StreamShardMinPosKey(9, uint64(a.time)^1<<63, keyspace.StreamOwnerTenant)
@@ -318,7 +312,7 @@ func TestTheStreamValuesKeepTheirFields(t *testing.T) {
 	}
 	ts := keyspace.StreamTenantStats{
 		VisibleCount: 3, VisibleBytes: 1 << 40, OldestVisibleAt: math.MinInt64, OldestVisibleSeq: 7,
-		ScheduledCount: math.MaxUint64, ScheduledBytes: 5, NextScheduledAt: math.MaxInt64, NextScheduledID: id, MinLivePos: math.MaxUint64 - 1,
+		ScheduledCount: math.MaxUint64, ScheduledBytes: 5, NextScheduledAt: math.MaxInt64, NextScheduledSeq: math.MaxUint64 - 2, MinLivePos: math.MaxUint64 - 1,
 	}
 	if got, err := keyspace.DecodeStreamTenantStats(keyspace.EncodeStreamTenantStats(ts)); err != nil || got != ts {
 		t.Errorf("counts of a tenant: %+v, %v, want %+v", got, err, ts)
@@ -385,7 +379,7 @@ func TestTheStreamKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 		"by emitted_at":           func() ([]byte, error) { return keyspace.StreamByEmittedAtKey(1, bad, 0, 1) },
 		"by visible_at":           func() ([]byte, error) { return keyspace.StreamByVisibleAtKey(1, bad, 0, 1) },
 		"scheduled by id":         func() ([]byte, error) { return keyspace.StreamSchedByIDKey(1, bad, id) },
-		"scheduled by time":       func() ([]byte, error) { return keyspace.StreamSchedByTimeKey(1, bad, 0, id) },
+		"scheduled by time":       func() ([]byte, error) { return keyspace.StreamSchedByTimeKey(1, bad, 0, 1) },
 		"scheduled by name":       func() ([]byte, error) { return keyspace.StreamSchedByNameKey(1, bad, "n") },
 		"scheduled by seq":        func() ([]byte, error) { return keyspace.StreamSchedBySeqKey(1, bad, 1) },
 		"scheduled by emitted_at": func() ([]byte, error) { return keyspace.StreamSchedByEmittedAtKey(1, bad, 0, 1) },

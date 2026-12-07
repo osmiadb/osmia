@@ -342,7 +342,7 @@ type Visibility struct {
 }
 
 // eventNameMaxBytes is the longest name of an event.
-const eventNameMaxBytes = 255
+const eventNameMaxBytes = commitrequest.MaxEventNameBytes
 
 // EmitEvent gives tx the event e of the Stream s, which becomes visible as v
 // says, and returns what tx did with it: an EMIT and a structured Emit give

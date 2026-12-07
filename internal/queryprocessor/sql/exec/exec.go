@@ -125,8 +125,9 @@ type Txn interface {
 	Cancel(r keyspace.Receipt) error
 	CancelNamed(id catalog.ObjectID, stream string, tn keyspace.Tenant, name string) (bool, error)
 	// Settle settles the delivery that s names at the commit, where the
-	// Adjudicator checks that the delivery is still in progress.
-	Settle(s commitrequest.ConsumerSettle) error
+	// Adjudicator checks that the delivery is still in progress, for a
+	// Consumer of a 'WORKQUEUE' Stream when workQueue is true.
+	Settle(s commitrequest.ConsumerSettle, workQueue bool) error
 	// TruncateStream deletes the events of the tenant tenant of the Stream
 	// id at the commit, or its events with no tenant when hasTenant is
 	// false.

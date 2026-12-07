@@ -634,7 +634,7 @@ func (b *metaBindView) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, st
 	b.mv.wroteOnce()
 	return false, b.mv.wrote()
 }
-func (b *metaBindView) Settle(commitrequest.ConsumerSettle) error {
+func (b *metaBindView) Settle(commitrequest.ConsumerSettle, bool) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
 }
@@ -1839,7 +1839,7 @@ func (mv *MultiView) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, stri
 	mv.wroteOnce()
 	return false, mv.wrote()
 }
-func (mv *MultiView) Settle(commitrequest.ConsumerSettle) error {
+func (mv *MultiView) Settle(commitrequest.ConsumerSettle, bool) error {
 	mv.wroteOnce()
 	return mv.wrote()
 }

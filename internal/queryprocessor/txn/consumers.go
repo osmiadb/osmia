@@ -27,18 +27,23 @@ import (
 // never equals the receipt of a delivery.
 
 // Settle settles at the commit of t the delivery that s names, as the
-// Adjudicator settles it for the Settle RPC. A settlement counts in the
-// writes of t: the key of the delivery with the seek epoch and the token of
-// its receipt, and the bytes of its reason. Settle fails with
+// Adjudicator settles it for the Settle RPC, for a Consumer of a 'WORKQUEUE'
+// Stream when workQueue is true. A settlement counts in the writes of t the
+// most that the entry of the commit writes for it, as
+// commitrequest.ConsumerSettle.MaxWrites says. Settle fails with
 // INVALID_REQUEST when t settled or canceled the receipt before, and with
 // TX_TOO_LARGE when the writes of t would grow over their limit.
-func (t *Tx) Settle(s commitrequest.ConsumerSettle) error {
+func (t *Tx) Settle(s commitrequest.ConsumerSettle, workQueue bool) error {
 	key, err := keyspace.ConsumerInflightKey(s.Consumer, eventTenant(s.HasTenant, s.Tenant), s.EventID)
 	if err != nil {
 		return err
 	}
+	size, err := s.MaxWrites(workQueue)
+	if err != nil {
+		return err
+	}
 	receipt := string(binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(key, s.SeekEpoch), s.Token))
-	if err := t.useReceipt(receipt, len(receipt)+len(s.Reason)); err != nil {
+	if err := t.useReceipt(receipt, size); err != nil {
 		return err
 	}
 	t.streamOps = append(t.streamOps, streamOp{kind: opSettle, settle: s})

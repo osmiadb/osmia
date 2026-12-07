@@ -14,8 +14,8 @@ import (
 )
 
 // The settlements of a transaction are among its operations on the Streams,
-// in the order of its statements, with no definition of their Streams. Each
-// counts in the writes of the transaction, with its reason. A receipt that
+// in the order of its statements, with no definition of their Streams. A
+// receipt that
 // the transaction settled or canceled before fails with INVALID_REQUEST,
 // whatever the action, and the transaction keeps no operation of it. Another
 // token or another seek epoch of the same delivery is another receipt.
@@ -26,7 +26,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	if _, err := tx.Emit(3, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, 10); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Settle(ack); err != nil {
+	if err := tx.Settle(ack, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Cancel(cancel); err != nil {
@@ -34,17 +34,17 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	}
 	nak := ack
 	nak.Action, nak.HasDelay, nak.DelayMicros, nak.HasReason, nak.Reason = commitrequest.SettleNak, true, 0, true, "timeout"
-	wantReason(t, "a NAK of a receipt that an ACK settled", tx.Settle(nak), reasons.InvalidRequest)
+	wantReason(t, "a NAK of a receipt that an ACK settled", tx.Settle(nak, false), reasons.InvalidRequest)
 	wantReason(t, "a second CANCEL of a receipt", tx.Cancel(cancel), reasons.InvalidRequest)
 	term := ack
 	term.Token++
 	term.Action, term.HasReason, term.Reason = commitrequest.SettleTerm, true, strings.Repeat("r", commitrequest.MaxReasonBytes)
-	if err := tx.Settle(term); err != nil {
+	if err := tx.Settle(term, true); err != nil {
 		t.Fatalf("a TERM of another token of the delivery = %v", err)
 	}
 	epoch := ack
 	epoch.SeekEpoch++
-	if err := tx.Settle(epoch); err != nil {
+	if err := tx.Settle(epoch, false); err != nil {
 		t.Fatalf("an ACK of another seek epoch of the delivery = %v", err)
 	}
 	if err := tx.Recount(); err != nil {
@@ -66,42 +66,46 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	}
 }
 
-// A settlement that takes the writes over their limit fails with
-// TX_TOO_LARGE, and the transaction keeps no operation of it. Its reason
-// counts in its size.
+// A settlement counts in the writes of its transaction the most that the
+// entry of the commit writes for it, which depends on its action and on the
+// retention of its Stream. A settlement that takes the writes over their
+// limit fails with TX_TOO_LARGE, and the transaction keeps no operation of
+// it.
 func TestASettlementCountsInTheWritesOfItsTransaction(t *testing.T) {
-	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, EventID: [16]byte{1}, Token: 5, Action: commitrequest.SettleAck}
-	key, err := keyspace.ConsumerInflightKey(9, keyspace.NoTenant(), [16]byte{1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	size := len(key) + 16
+	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, HasTenant: true, Tenant: "acme", EventID: [16]byte{1}, Token: 5, Action: commitrequest.SettleAck}
+	term := ack
+	term.Action = commitrequest.SettleTerm
 	for _, c := range []struct {
-		name   string
-		reason string
-		fits   bool
+		name      string
+		s         commitrequest.ConsumerSettle
+		workQueue bool
 	}{
-		{"a settlement that fills the writes", "", true},
-		{"a settlement one byte over the writes", "r", false},
+		{"an ACK", ack, false},
+		{"an ACK on a 'WORKQUEUE' Stream", ack, true},
+		{"a TERM", term, false},
 	} {
-		tx := New(newSnapshot(7), &counter{}, request(t))
-		if _, err := tx.Emit(3, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, account.WritesMax-size); err != nil {
+		size, err := c.s.MaxWrites(c.workQueue)
+		if err != nil {
 			t.Fatal(err)
 		}
-		s := ack
-		s.HasReason, s.Reason = c.reason != "", c.reason
-		err := tx.Settle(s)
-		switch {
-		case c.fits && (err != nil || len(tx.streamOps) != 2):
-			t.Errorf("%s = %v with %d operations, want no error and 2", c.name, err, len(tx.streamOps))
-		case !c.fits:
-			wantReason(t, c.name, err, reasons.TxTooLarge)
-			if len(tx.streamOps) != 1 || len(tx.receipts) != 0 {
-				t.Errorf("%s kept %d operations and %d receipts, want the event alone", c.name, len(tx.streamOps), len(tx.receipts))
+		for _, room := range []int{size, size - 1} {
+			tx := New(newSnapshot(7), &counter{}, request(t))
+			if _, err := tx.Emit(3, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
+				t.Fatal(err)
 			}
-		}
-		if err := tx.Recount(); c.fits && err != nil {
-			t.Errorf("%s: %v", c.name, err)
+			err := tx.Settle(c.s, c.workQueue)
+			switch {
+			case room == size && (err != nil || len(tx.streamOps) != 2 || tx.acct.Writes() != account.WritesMax):
+				t.Errorf("%s with %d bytes of room = %v with %d operations and %d bytes of writes, want no error, 2 operations, and %d bytes", c.name, room, err, len(tx.streamOps), tx.acct.Writes(), account.WritesMax)
+			case room < size:
+				wantReason(t, c.name+" over the writes", err, reasons.TxTooLarge)
+				if len(tx.streamOps) != 1 || len(tx.receipts) != 0 {
+					t.Errorf("%s over the writes kept %d operations and %d receipts, want the event alone", c.name, len(tx.streamOps), len(tx.receipts))
+				}
+			}
+			if err := tx.Recount(); room == size && err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			}
 		}
 	}
 }

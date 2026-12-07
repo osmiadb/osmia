@@ -84,8 +84,9 @@ func (r *run) settle(p *plan.Settle, env *bind.Env) error {
 // delivery of a Consumer that the catalog of tx has fails with
 // RECEIPT_INVALID, and the receipt of an event of another tenant than the
 // transaction with TENANT_MISMATCH, as receiptTenant says. The Stream of
-// the settlement is the Stream of the Consumer, which no statement
-// changes.
+// the settlement is the Stream of the Consumer, and neither the Stream of a
+// Consumer nor the retention of a Stream changes, so the settlement counts
+// in the writes of tx the most that it writes on that Stream.
 func settleReceipt(tx Txn, s Settlement) error {
 	switch {
 	case s.HasDelay && (s.Delay.Micros() < 0 || s.Delay.Micros() > commitrequest.MaxNakDelayMicros):
@@ -109,7 +110,15 @@ func settleReceipt(tx Txn, s Settlement) error {
 	}
 	c, ok := d.(*catalog.Consumer)
 	if !found || !ok {
-		return dberr.New(reasons.ReceiptInvalid, "the receipt names a delivery of a consumer that does not exist; the drop of a consumer makes the receipts of its deliveries invalid")
+		return receiptOfNoConsumer()
+	}
+	d, found, err = tx.Catalog().Descriptor(c.Stream)
+	if err != nil {
+		return err
+	}
+	stream, ok := d.(*catalog.Stream)
+	if !found || !ok {
+		return receiptOfNoConsumer()
 	}
 	tenant, has := rc.Tenant.ID()
 	op := commitrequest.ConsumerSettle{
@@ -127,5 +136,11 @@ func settleReceipt(tx Txn, s Settlement) error {
 	default:
 		return fmt.Errorf("a settlement of a delivery has the action %s, which settles no delivery", s.Action)
 	}
-	return tx.Settle(op)
+	return tx.Settle(op, stream.Retention == catalog.RetentionWorkQueue)
+}
+
+// receiptOfNoConsumer returns the RECEIPT_INVALID error of a receipt whose
+// Consumer does not exist.
+func receiptOfNoConsumer() error {
+	return dberr.New(reasons.ReceiptInvalid, "the receipt names a delivery of a consumer that does not exist; the drop of a consumer makes the receipts of its deliveries invalid")
 }

@@ -146,8 +146,10 @@ views {
   columns { name: "event_count" type: "UINT64" description: "The number of the events that it holds" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of what it holds, in bytes" }
   columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size` (0 to 100). `NULL` when there is no limit" }
-  columns { name: "unmatched_count" type: "UINT64" description: "The number of the events of a `'WORKQUEUE'` Stream that match the filter of no Consumer" }
+  columns { name: "unmatched_count" type: "UINT64" description: "The number of the visible events of a `'WORKQUEUE'` Stream that match the filter of no Consumer" }
   columns { name: "oldest_unmatched_age" type: "INTERVAL" nullable: true description: "The age of the oldest of those events. `NULL` when there is none" }
+  columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
+  columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
 }
 views {
   name: "stream_tenants"
@@ -158,8 +160,10 @@ views {
   columns { name: "event_count" type: "UINT64" description: "The number of the events that it holds" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of what it holds, in bytes" }
   columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size_per_tenant`. `NULL` for the row of the events with no tenant, and when there is no limit" }
-  columns { name: "unmatched_count" type: "UINT64" description: "The number of the events of a `'WORKQUEUE'` Stream that match no filter" }
+  columns { name: "unmatched_count" type: "UINT64" description: "The number of the visible events of a `'WORKQUEUE'` Stream that match no filter" }
   columns { name: "oldest_unmatched_age" type: "INTERVAL" nullable: true description: "The age of the oldest of those events" }
+  columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
+  columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
 }
 views {
   name: "consumers"

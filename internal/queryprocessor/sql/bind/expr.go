@@ -657,12 +657,19 @@ func (b *binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 // evaluated from left to right, and an operand that decides the result
 // stops the evaluation: FALSE for AND, and TRUE for OR. NULL is UNKNOWN, in
 // the three-valued logic of SQL.
+//
+// An operand that is itself a chain of the same operator gives its terms to
+// the chain in its place, so that a AND (b AND c) has the terms a, b, and c,
+// as a AND b AND c has. The two give the same value and evaluate their terms
+// in the same order, and the planner narrows a scan by the terms of the
+// outermost chain of AND: parentheses do not change the range that a
+// statement reads.
 func (b *binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
-	stop, name := e.Op == syntax.OpOr, "AND"
+	stop, name, form := e.Op == syntax.OpOr, "AND", FormAnd
 	if stop {
-		name = "OR"
+		name, form = "OR", FormOr
 	}
-	terms := make([]*Expr, len(e.Terms))
+	terms := make([]*Expr, 0, len(e.Terms))
 	nullable := false
 	for i, t := range e.Terms {
 		x, err := b.compile(t, sc)
@@ -673,7 +680,11 @@ func (b *binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 			return nil, mismatch(t.Pos(), fmt.Sprintf("the operator %s takes BOOL, and its operand %d has the type %s", name, i+1, x.typ))
 		}
 		nullable = nullable || x.typ.Nullable() || isNull(x.typ)
-		terms[i] = x
+		if x.Form == form {
+			terms = append(terms, x.Args...)
+		} else {
+			terms = append(terms, x)
+		}
 	}
 	x := newExpr(scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
 		unknown := false
@@ -695,11 +706,7 @@ func (b *binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 		}
 		return types.BoolValue(!stop), nil
 	}, terms...)
-	if stop {
-		x.Form, x.Args = FormOr, terms
-	} else {
-		x.Form, x.Args = FormAnd, terms
-	}
+	x.Form, x.Args = form, terms
 	return x, nil
 }
 

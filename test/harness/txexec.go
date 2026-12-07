@@ -186,6 +186,9 @@ type batchRun struct {
 	// those that create a Stream.
 	created        map[string]*syntax.CreateTable
 	createdStreams map[string]*syntax.CreateStream
+	// droppedStreams holds the names of the Streams that the statements
+	// drop.
+	droppedStreams map[string]bool
 	// appended holds the rows that the statements append to the
 	// Append-Only tables, and colDeletes the deletions of their rows, in
 	// their order (appendcheck.go).
@@ -277,7 +280,7 @@ func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
 func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 	return &batchRun{
 		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, writes: map[rowRef]batchWrite{}, keyDeletes: map[string]bool{},
-		created: map[string]*syntax.CreateTable{}, createdStreams: map[string]*syntax.CreateStream{}, ids: anyVolatile{},
+		created: map[string]*syntax.CreateTable{}, createdStreams: map[string]*syntax.CreateStream{}, droppedStreams: map[string]bool{}, ids: anyVolatile{},
 		numbers: map[string][]Value{}, counters: map[string]bool{}, entries: map[string]bool{},
 		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
 		expectedRowIDs: map[string]uint64{},
@@ -297,6 +300,15 @@ func (b *batchRun) queries(params []Value) *queryRun {
 		}
 		return t, b.rows(t), nil
 	}, evaluator{params: params, ids: b.ids, everyTenant: b.tenant == ""})
+}
+
+// stream returns the Stream of the name on the state of the batch.
+func (b *batchRun) stream(name string) (catalog.ObjectID, bool) {
+	if b.droppedStreams[name] {
+		return 0, false
+	}
+	id, ok := b.m.streams[name]
+	return id, ok
 }
 
 // errNoTable says that a statement names a table that the state does not
@@ -609,6 +621,10 @@ func statementTenant(e syntax.Expr, params []Value, batch string) (string, error
 func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 	switch s := s.(type) {
 	case *syntax.Query:
+		if _, _, stream := streamRead(s); stream {
+			// checkStreamReads checks the reads of the Streams.
+			return nil, nil
+		}
 		return b.read(s, params)
 	case *syntax.CreateTable:
 		name := s.Name.Name.Name
@@ -630,7 +646,7 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		return nil, nil
 	case *syntax.CreateStream:
 		name := s.Name.Name.Name
-		if _, ok := b.m.streams[name]; ok {
+		if _, ok := b.stream(name); ok {
 			if s.IfNotExists {
 				return nil, nil
 			}
@@ -641,10 +657,27 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			return nil, nil
 		}
 		b.createdStreams[name] = s
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
-	case *syntax.Emit, *syntax.TruncateStream:
+	case *syntax.DropStream:
+		name := s.Name.Name.Name
+		id, ok := b.stream(name)
+		switch {
+		case !ok && s.IfExists:
+			return nil, nil
+		case !ok:
+			return nil, fmt.Errorf("no Stream has the name %s", name)
+		}
+		if _, ok := b.createdStreams[name]; ok {
+			return nil, fmt.Errorf("%w: a DROP STREAM of a Stream that the batch creates", errNotRun)
+		}
+		b.droppedStreams[name] = true
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
+		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
+		return nil, nil
+	case *syntax.Emit, *syntax.TruncateStream, *syntax.Cancel:
 		// The checks of the Streams compare the events of the entry with
-		// these statements (streamcheck.go).
+		// these statements (streamcheck.go, schedcheck.go).
 		return nil, nil
 	case *syntax.DropTable:
 		name := s.Name.Name.Name

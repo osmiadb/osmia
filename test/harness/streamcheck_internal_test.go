@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -21,6 +22,7 @@ import (
 const (
 	keepID  logentry.StreamID = 41
 	limitID logentry.StreamID = 42
+	schedID logentry.StreamID = 43
 	shardA                    = "shard_1"
 )
 
@@ -35,13 +37,19 @@ type streamHistory struct {
 
 // streamCommit is a committed entry of the events: the operation of its
 // batch, or -1, its shard, the events that it appends, with their keys of the
-// index by sequence number, and its other mutations of the Streams after
-// them.
+// index by sequence number, the events that it appends and schedules, with
+// their keys of the scheduled index by event ID, the events of earlier
+// entries that it makes visible, and its other mutations of the Streams
+// after them. leader is its leader time in microseconds, or 0 for an entry
+// whose leader time the checks do not read.
 type streamCommit struct {
-	op     int
-	shard  string
-	events []streamEventOf
-	more   []logentry.Mutation
+	op      int
+	shard   string
+	events  []streamEventOf
+	sched   []streamEventOf
+	promote []streamEventOf
+	more    []logentry.Mutation
+	leader  int64
 }
 
 // streamEventOf is an event of a Stream.
@@ -80,10 +88,14 @@ func readRow(e logentry.StreamEvent) []Value {
 		tn = StringValue(e.Tenant)
 	}
 	return []Value{
-		UUIDValue(eventIDText(e.EventID)), Uint64Value(e.Seq), TimestampValue(0, int32(e.EmittedAt*1000)), TimestampValue(0, int32(e.VisibleAt*1000)),
+		UUIDValue(eventIDText(e.EventID)), Uint64Value(e.Seq), microsValue(e.EmittedAt), microsValue(e.VisibleAt),
 		StringValue(e.Type), tn, NullValue(), NullValue(), JSONValue("{}"), BytesValue(e.Payload),
 	}
 }
+
+// microsValue returns the TIMESTAMP of the time us in microseconds since the
+// Unix epoch.
+func microsValue(us int64) Value { return TimestampValue(us/1e6, int32(us%1e6*1000)) }
 
 // readResult returns the result of SELECT * of a Stream that returns the
 // events.
@@ -102,9 +114,17 @@ func readResult(events ...logentry.StreamEvent) StepResult {
 // violations.
 func (h *streamHistory) check() []Violation {
 	h.t.Helper()
+	return h.checker().violations
+}
+
+// checker runs the checks of the Streams on the history, and returns the
+// checker with what it read.
+func (h *streamHistory) checker() *txChecker {
+	h.t.Helper()
 	c := &txChecker{
 		ops: h.ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{},
 		shardOf: map[logentry.LSN]string{}, streams: newStreamChecker(), group: make([]int, len(h.ops)),
+		leaderTime: map[logentry.LSN]time.Time{}, marker: make([]int64, len(h.ops)), scenes: Scenes{},
 	}
 	for i, op := range h.ops {
 		c.group[i] = -1
@@ -118,31 +138,41 @@ func (h *streamHistory) check() []Violation {
 		}
 		c.statements = append(c.statements, stmts)
 	}
-	c.streams.names[keepID], c.streams.names[limitID] = "ev_keep", "ev_drop"
+	for id, name := range map[logentry.StreamID]string{keepID: "ev_keep", limitID: "ev_drop", schedID: schedStream} {
+		c.streams.names[id], c.streams.ids[name] = name, id
+	}
 	ends := map[eventPlace]uint64{}
+	pos := map[[16]byte]uint64{}
 	for k, cm := range h.commits {
 		lsn := logentry.LSN(k + 1)
 		c.lsns = append(c.lsns, lsn)
 		c.shardOf[lsn] = cm.shard
+		if cm.leader != 0 {
+			c.leaderTime[lsn] = time.UnixMicro(cm.leader)
+		}
 		if cm.op >= 0 {
 			c.committed[cm.op] = append(c.committed[cm.op], lsn)
 			c.commitOp[lsn] = cm.op
 		}
 		ch := &entryChanges{}
-		for _, e := range cm.events {
+		for _, e := range slices.Concat(cm.events, cm.sched) {
 			data, err := logentry.EncodeStreamEvent(e.event)
 			if err != nil {
 				h.t.Fatal(err)
 			}
 			end := eventPlace{shard: cm.shard, stream: e.stream}
 			ch.events = append(ch.events, logentry.StreamAppend{Stream: e.stream, Position: ends[end], Events: [][]byte{data}})
-			key, err := keyspace.StreamBySeqKey(uint64(e.stream), tenantKey(e.event), e.event.Seq)
-			if err != nil {
-				h.t.Fatal(err)
-			}
-			value := keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: keyspace.StreamEventRef{Pos: ends[end], Size: uint32(eventSize(e.event))}, EmittedAt: e.event.EmittedAt})
-			ch.events = append(ch.events, logentry.TablePut{Key: key, Value: value})
+			pos[e.event.EventID] = ends[end]
 			ends[end]++
+		}
+		for _, e := range cm.events {
+			ch.events = append(ch.events, visiblePut(h.t, e, pos[e.event.EventID]))
+		}
+		for _, e := range cm.sched {
+			ch.events = append(ch.events, scheduledPut(h.t, e, pos[e.event.EventID]))
+		}
+		for _, e := range cm.promote {
+			ch.events = append(ch.events, visiblePut(h.t, e, pos[e.event.EventID]), scheduledDelete(h.t, e))
 		}
 		ch.events = append(ch.events, cm.more...)
 		if err := c.applyEvents(lsn, cm.op, ch); err != nil {
@@ -155,8 +185,53 @@ func (h *streamHistory) check() []Violation {
 	if err := c.checkEmitResults(); err != nil {
 		h.t.Fatal(err)
 	}
-	return c.violations
+	return c
 }
+
+// visiblePut returns the write of the key of the index by sequence number of
+// the event e at the position pos.
+func visiblePut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
+	t.Helper()
+	key, err := keyspace.StreamBySeqKey(uint64(e.stream), tenantKey(e.event), e.event.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(eventSize(e.event))}, EmittedAt: e.event.EmittedAt, VisibleAt: e.event.VisibleAt})
+	return logentry.TablePut{Key: key, Value: value}
+}
+
+// scheduledKey returns the key of the scheduled index by event ID of the
+// event e.
+func scheduledKey(t *testing.T, e streamEventOf) []byte {
+	t.Helper()
+	key, err := keyspace.StreamSchedByIDKey(uint64(e.stream), tenantKey(e.event), e.event.EventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// scheduledPut returns the write of the key of the scheduled index by event
+// ID of the event e at the position pos, with the token of its receipt.
+func scheduledPut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
+	t.Helper()
+	ev := e.event
+	value := keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
+		StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(eventSize(ev))}, Seq: ev.Seq, EmittedAt: ev.EmittedAt, VisibleAt: ev.VisibleAt,
+		Token: tokenOf(ev), HasName: ev.HasName, Name: ev.Name, Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+	})
+	return logentry.TablePut{Key: scheduledKey(t, e), Value: value}
+}
+
+// scheduledDelete returns the delete of the key of the scheduled index by
+// event ID of the event e.
+func scheduledDelete(t *testing.T, e streamEventOf) logentry.TableDelete {
+	t.Helper()
+	return logentry.TableDelete{Key: scheduledKey(t, e)}
+}
+
+// tokenOf returns the token of the receipt of the event e in the tests.
+func tokenOf(e logentry.StreamEvent) uint64 { return uint64(e.Seq)<<8 | uint64(e.EventID[0]) }
 
 // tenantKey returns the tenant of the event e in a key.
 func tenantKey(e logentry.StreamEvent) keyspace.Tenant {
@@ -296,7 +371,7 @@ func TestStreamChecksReportAReadOfADeletedEvent(t *testing.T) {
 	h.ops, h.commits = h.ops[:opStreamEmitB], h.commits[:4]
 	h.ops[opStreamReadAfterPurge].Request.Life = 1
 	h.ops[opStreamReadAfterPurge].Response = &Response{Results: []StepResult{readResult()}}
-	wantStreamViolation(t, h.check(), "TX-2", "does not return 1 events that the Stream holds at LSN 4, such as the event e3.0")
+	wantStreamViolation(t, h.check(), "TX-2", "does not return 1 events that the Stream holds from LSN 4 to LSN 4, such as the event e3.0")
 }
 
 // EV-1: the event IDs are unique, the sequence numbers grow, and a read and

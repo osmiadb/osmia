@@ -4,11 +4,14 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -210,5 +213,30 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 				t.Errorf("CheckShardPlacement reported %v, want SH-1 mentioning %q", vs, tc.wantWord)
 			}
 		})
+	}
+}
+
+// TestCheckCatalogSyncAllowsTheDropOfAStream gives CheckCatalogSync the
+// catalog sync entry of a Data Shard after a DROP STREAM, which deletes the
+// stream from the Stream layer, and one that deletes positions of a stream
+// without dropping it, which no sync does.
+func TestCheckCatalogSyncAllowsTheDropOfAStream(t *testing.T) {
+	frames := func(d logentry.StreamDelete) []commitlog.FrameEntry {
+		meta, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(9)}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), CatalogVersion: 1, Mutations: []logentry.Mutation{d}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []commitlog.FrameEntry{{ShardID: shardmap.MetaID, LSN: 1, Data: meta}, {ShardID: shardmap.GlobalID, LSN: 1, Data: data}}
+	}
+	if vs := CheckCatalogSync(frames(logentry.StreamDelete{Stream: 9, Drop: true}), nil); len(vs) != 0 {
+		t.Fatalf("the sync of a dropped Stream: got the violations %v, want none", vs)
+	}
+	vs := CheckCatalogSync(frames(logentry.StreamDelete{Stream: 9, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}}), nil)
+	if len(vs) != 1 || vs[0].Invariant != "SH-3" || !strings.Contains(vs[0].Message, "deletes positions of stream 9 without dropping it") {
+		t.Fatalf("the sync of positions of a stream: got the violations %v, want one of SH-3", vs)
 	}
 }

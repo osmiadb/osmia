@@ -160,8 +160,8 @@ func TestPaginationScriptPassesChecksAndSerial(t *testing.T) {
 	if vs, err := CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v on pagination script, want none", vs, err)
 	}
-	if vs := CheckPageTokenLeaks(ops, lines); len(vs) > 0 {
-		t.Errorf("CheckPageTokenLeaks reported %v, want none", vs)
+	if vs := CheckOutputLeaks(ops, lines); len(vs) > 0 {
+		t.Errorf("CheckOutputLeaks reported %v, want none", vs)
 	}
 	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
 		t.Errorf("serial check reported %v on pagination script, want none", vs)
@@ -515,7 +515,7 @@ func TestCheckTransactionsReportsPaginatedViolations(t *testing.T) {
 	})
 }
 
-func TestCheckPageTokenLeaksReportsEL1(t *testing.T) {
+func TestCheckOutputLeaksReportsAPageToken(t *testing.T) {
 	const realTok = "AQAYrealTokenSampleValue1234567890"
 	baseOps := []Op{
 		{
@@ -541,14 +541,14 @@ func TestCheckPageTokenLeaksReportsEL1(t *testing.T) {
 		},
 	}
 	cleanLogs := []LogLine{{Level: "info", Event: "server_started", Text: `{"level":"info","event":"server_started"}`}}
-	if vs := CheckPageTokenLeaks(baseOps, cleanLogs); len(vs) > 0 {
+	if vs := CheckOutputLeaks(baseOps, cleanLogs); len(vs) > 0 {
 		t.Fatalf("clean ops/logs reported %v, want none", vs)
 	}
 
 	// Leak marker token in client error.
 	leakedErrOps := slices.Clone(baseOps)
 	leakedErrOps[0].Error = "invalid_argument: bad token " + pageTokenMarker
-	vs := CheckPageTokenLeaks(leakedErrOps, cleanLogs)
+	vs := CheckOutputLeaks(leakedErrOps, cleanLogs)
 	if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, "operation 0") {
 		t.Errorf("leaked error token = %v, want 1 EL-1 violation on operation 0", vs)
 	}
@@ -559,8 +559,8 @@ func TestCheckPageTokenLeaksReportsEL1(t *testing.T) {
 		Event: "query_done",
 		Text:  `{"level":"debug","event":"query_done","token":"` + realTok + `"}`,
 	})
-	vs = CheckPageTokenLeaks(baseOps, leakedLogs)
-	if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, "server log line 1") {
+	vs = CheckOutputLeaks(baseOps, leakedLogs)
+	if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, "server log line 1") || !strings.Contains(vs[0].Message, "a page_token") {
 		t.Errorf("leaked log token = %v, want 1 EL-1 violation on server log line 1", vs)
 	}
 }

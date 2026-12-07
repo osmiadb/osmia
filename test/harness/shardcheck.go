@@ -473,7 +473,8 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 // CheckCatalogSync verifies SH-3 across CommitLog frames and client operation history:
 //   - Before Meta commits catalog version V_{k+1}, every Data Shard already committed >= V_k.
 //   - Data Shard catalog sync entries carry strictly increasing CatalogVersion <= metaCatalogVer
-//     and mutate only catalog keys and dropped-table TableDeleteRange spans.
+//     and mutate only catalog keys, dropped-table TableDeleteRange spans, and
+//     the StreamDelete of a dropped Stream.
 //   - A Data Shard op starting after a CREATE TABLE succeeded, or carrying
 //     x-osmia-min-catalog-version, never fails with OBJECT_NOT_FOUND unless a
 //     DROP TABLE overlapped or preceded it.
@@ -526,6 +527,12 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 					}
 				case logentry.TableDeleteRange:
 					// Dropped-table span cleanup is permitted during catalog sync.
+				case logentry.StreamDelete:
+					// The sync of a dropped Stream deletes its events from the
+					// Stream layer.
+					if !m.Drop {
+						vs = append(vs, shardViolation("SH-3", "catalog sync entry on %q at LSN %d deletes positions of stream %d without dropping it", fe.ShardID, fe.LSN, m.Stream))
+					}
 				default:
 					vs = append(vs, shardViolation("SH-3", "catalog sync entry on %q at LSN %d has unexpected mutation %T", fe.ShardID, fe.LSN, mut))
 				}

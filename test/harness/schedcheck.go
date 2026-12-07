@@ -1,0 +1,418 @@
+package harness
+
+import (
+	"bytes"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+)
+
+// The checks of the scheduled events run with the checks of the Streams
+// (streamcheck.go), on the history and the committed entries of a run on a
+// server. An event is scheduled from the entry that puts its key of the
+// scheduled index by event ID up to the entry that deletes the key: the
+// entry that makes it visible, which puts its key of the index by sequence
+// number, a CANCEL, a TRUNCATE STREAM, a PURGE TENANT, or the DROP STREAM of
+// its Stream, whose entry on Meta deletes the definition of the Stream. The
+// entries of the Data Shards that delete the events of a dropped Stream
+// come with their catalog, and the commit order puts them after the entry
+// on Meta.
+//
+//   - EV-5: the entry that makes an event visible has a leader time at or
+//     after the visible_at of the event, and the visible_at of an event is
+//     not before the time of its VISIBLE AT, or its commit time plus the
+//     period of its VISIBLE AFTER. A read of a Stream returns only events
+//     that became visible. A CANCEL that commits names an event that is
+//     scheduled before its entry, or that its batch emitted and that is not
+//     visible at its commit, and its entry deletes the event from the
+//     scheduled index; an event that a CANCEL canceled never becomes
+//     visible. A CANCEL whose receipt names an event that became visible,
+//     that a CANCEL canceled, or that an entry deleted, does not commit. At
+//     each committed entry, at most one scheduled event of a Stream and a
+//     tenant, or of a Stream and no tenant, has a name, and an EMIT with a
+//     name that a scheduled event holds emits no event. A receipt that a
+//     commit or a read gives names its event.
+//   - TX-2: an event whose visible_at is after its commit time is scheduled
+//     by its entry, and the others are visible at it; an entry without a
+//     batch deletes a scheduled event only to make it visible. A read of
+//     the scheduled events returns only scheduled events of committed
+//     entries, and no event that the entry of a batch removed from the
+//     scheduled index at or before the commit of a batch that succeeded
+//     before the read started. A read in a life without load returns each
+//     event that the scheduled index holds through that life, and only
+//     events that it held during it.
+//   - TN-1 and TN-2: as for the reads of the visible events.
+
+// nameScope is a name of an event in a Stream, for a tenant or for no
+// tenant.
+type nameScope struct {
+	stream    logentry.StreamID
+	hasTenant bool
+	tenant    string
+	name      string
+}
+
+// nameOf returns the name of the event ce.
+func nameOf(ce *committedEvent) nameScope {
+	return nameScope{stream: ce.stream, hasTenant: ce.event.HasTenant, tenant: ce.event.Tenant, name: ce.event.Name}
+}
+
+// putSchedKey applies the write m of the entry at lsn of operation i on the
+// shard when it is a key of the scheduled index by event ID: it schedules
+// the event of the key.
+func (c *txChecker) putSchedKey(lsn logentry.LSN, i int, shard string, m logentry.TablePut, touched map[heldScope]bool, names map[nameScope]bool) {
+	sc := c.streams
+	stream, _, id, err := keyspace.DecodeStreamSchedByIDKey(m.Key)
+	if err != nil {
+		return
+	}
+	v, err := keyspace.DecodeStreamScheduled(m.Value)
+	if err != nil {
+		c.add("TX-2", "the committed entry at LSN %d writes the key %x of the scheduled index by event ID with a value that does not decode: %v", lsn, m.Key, err)
+		return
+	}
+	ce := sc.byID[id]
+	switch {
+	case ce == nil || ce.stream != logentry.StreamID(stream) || ce.shard != shard:
+		c.add("TX-2", "the committed entry at LSN %d writes the key %x of the scheduled index by event ID, which names no event that an entry appended to stream %d of the shard %q", lsn, m.Key, stream, shard)
+		return
+	case ce.schedAt != 0:
+		c.add("TX-2", "the committed entry at LSN %d schedules the event %s, which the entry at LSN %d already scheduled", lsn, ce.tag(), ce.schedAt)
+		return
+	case v.Pos != ce.pos || v.Seq != ce.event.Seq || v.EmittedAt != ce.event.EmittedAt || v.VisibleAt != ce.event.VisibleAt ||
+		v.HasName != ce.event.HasName || v.Name != ce.event.Name || v.Type != ce.event.Type:
+		c.add("TX-2", "the committed entry at LSN %d schedules the event %s with another position, sequence number, time, name, or type than the event has", lsn, ce.tag())
+	case ce.event.VisibleAt <= ce.event.EmittedAt:
+		c.add("TX-2", "the committed entry at LSN %d schedules the event %s, whose visible_at %d is not after its commit time %d", lsn, ce.tag(), ce.event.VisibleAt, ce.event.EmittedAt)
+	}
+	if sc.sched[shard] == nil {
+		sc.sched[shard] = map[string]*committedEvent{}
+	}
+	sc.sched[shard][string(m.Key)] = ce
+	ce.schedAt, ce.sched = lsn, v
+	sc.recount(ce, touched)
+	if ce.event.HasName {
+		n := nameOf(ce)
+		if sc.named[n] == nil {
+			sc.named[n] = map[*committedEvent]bool{}
+		}
+		sc.named[n][ce] = true
+		names[n] = true
+	}
+}
+
+// unschedule removes the event ce of the key key from the scheduled index at
+// the entry at lsn of operation i.
+func (sc *streamChecker) unschedule(ce *committedEvent, key string, lsn logentry.LSN, i int, touched map[heldScope]bool, names map[nameScope]bool) {
+	delete(sc.sched[ce.shard], key)
+	ce.unschedAt, ce.unschedBy = lsn, i
+	sc.recount(ce, touched)
+	if ce.event.HasName {
+		names[nameOf(ce)] = true
+	}
+}
+
+// checkVisibleAt checks EV-5 on the event ce that the entry at lsn makes
+// visible: the leader time of the entry is not before its visible_at, and no
+// CANCEL canceled it before. An entry without a batch makes an event visible
+// only when it deletes it from the scheduled index.
+func (c *txChecker) checkVisibleAt(lsn logentry.LSN, ce *committedEvent) {
+	if at, ok := c.leaderTime[lsn]; ok && at.UnixMicro() < ce.event.VisibleAt {
+		c.add("EV-5", "the committed entry at LSN %d, with the leader time %d, makes the event %s visible before its visible_at %d", lsn, at.UnixMicro(), ce.tag(), ce.event.VisibleAt)
+	}
+	if ce.canceledAt != 0 {
+		c.add("EV-5", "the committed entry at LSN %d makes the event %s visible, which the CANCEL of operation %d canceled at LSN %d", lsn, ce.tag(), c.ops[ce.canceledBy].ID, ce.canceledAt)
+	}
+}
+
+// dropStreams removes the events of each Stream whose definition the entry
+// at lsn of operation i deletes: of every shard, from both indexes.
+func (c *txChecker) dropStreams(lsn logentry.LSN, i int, ch *entryChanges, touched map[heldScope]bool, names map[nameScope]bool) {
+	sc := c.streams
+	for _, id := range ch.droppedObjects {
+		stream := logentry.StreamID(id)
+		if _, ok := sc.names[stream]; !ok {
+			continue
+		}
+		for _, shard := range slices.Sorted(maps.Keys(sc.held)) {
+			for _, key := range slices.Sorted(maps.Keys(sc.held[shard])) {
+				if ce := sc.held[shard][key]; ce.stream == stream {
+					sc.release(ce, key, lsn, i, touched)
+				}
+			}
+		}
+		for _, shard := range slices.Sorted(maps.Keys(sc.sched)) {
+			for _, key := range slices.Sorted(maps.Keys(sc.sched[shard])) {
+				if ce := sc.sched[shard][key]; ce.stream == stream {
+					sc.unschedule(ce, key, lsn, i, touched, names)
+				}
+			}
+		}
+	}
+}
+
+// checkNames checks EV-5 on the names that the entry at lsn changed: at most
+// one scheduled event of a Stream and a tenant has the name.
+func (c *txChecker) checkNames(lsn logentry.LSN, names map[nameScope]bool) {
+	sc := c.streams
+	for _, n := range slices.SortedFunc(maps.Keys(names), func(a, b nameScope) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) }) {
+		var held []*committedEvent
+		for ce := range sc.named[n] {
+			if ce.unschedAt == 0 {
+				held = append(held, ce)
+			}
+		}
+		if len(held) > 1 {
+			slices.SortFunc(held, func(a, b *committedEvent) int { return strings.Compare(a.tag(), b.tag()) })
+			c.add("EV-5", "after the committed entry at LSN %d, %d scheduled events of the Stream %s %s have one name, such as the events %s and %s", lsn, len(held), sc.names[n.stream], describeTenant(n.hasTenant, n.tenant), held[0].tag(), held[1].tag())
+		}
+	}
+}
+
+// nameScopeOf returns the name of the event w of the batch of operation i,
+// in the Stream of that name before the entry at lsn. ok is false when no
+// Stream has the name then.
+func (c *txChecker) nameScopeOf(i int, w wantEvent) (nameScope, bool) {
+	id, ok := c.streams.ids[w.stream]
+	tn := c.ops[i].Request.Tenant
+	return nameScope{stream: id, hasTenant: tn != "", tenant: tn, name: w.name}, ok
+}
+
+// heldBy returns the scheduled event of the name n at the LSN at, or nil.
+func (sc *streamChecker) heldBy(n nameScope, at logentry.LSN) *committedEvent {
+	for _, ce := range slices.SortedFunc(maps.Keys(sc.named[n]), func(a, b *committedEvent) int { return strings.Compare(a.tag(), b.tag()) }) {
+		if ce.scheduledAtLSN(at) {
+			return ce
+		}
+	}
+	return nil
+}
+
+// nameHeldFor reports whether a scheduled event held the name of the event
+// w, which the batch of operation i emits with ON CONFLICT IGNORE, when the
+// batch decided it: at some LSN from the last commit of a batch on the shard
+// of the entry at lsn up to the LSN before it. A run alone decides on the
+// state before the entries that make the scheduled events of its Streams
+// visible, which come before its own entry.
+func (c *txChecker) nameHeldFor(lsn logentry.LSN, i int, w wantEvent) bool {
+	n, ok := c.nameScopeOf(i, w)
+	if !ok || !w.hasName {
+		return false
+	}
+	from := c.lastBatchBefore(lsn)
+	for at := lsn - 1; at >= from && at > 0; at-- {
+		if c.streams.heldBy(n, at) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// lastBatchBefore returns the LSN of the last commit of a batch before lsn
+// on the shard of lsn, or 0.
+func (c *txChecker) lastBatchBefore(lsn logentry.LSN) logentry.LSN {
+	shard := c.shardOf[lsn]
+	k, _ := slices.BinarySearch(c.lsns, lsn)
+	for k--; k >= 0; k-- {
+		at := c.lsns[k]
+		if _, ok := c.commitOp[at]; ok && c.shardOf[at] == shard {
+			return at
+		}
+	}
+	return 0
+}
+
+// checkEmitted checks the event ce that the entry at lsn of operation i
+// appended with the visibility v: its visible_at (EV-5), whether the entry
+// schedules it or makes it visible (TX-2), and its name (EV-5). cuts are the
+// truncations of the batch.
+func (c *txChecker) checkEmitted(lsn logentry.LSN, i int, ce *committedEvent, v wantVis, cuts []truncation) {
+	op := c.ops[i]
+	add := func(invariant, format string, args ...any) {
+		c.add(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
+	}
+	ev := ce.event
+	if at, ok := c.leaderTime[lsn]; ok && at.UnixMicro() != ev.EmittedAt {
+		add("TX-2", "gives the event %s the emitted_at %d, and its leader time is %d", ce.tag(), ev.EmittedAt, at.UnixMicro())
+	}
+	switch want := v.visibleAt(ev.EmittedAt); {
+	case ev.VisibleAt < want:
+		add("EV-5", "gives the event %s the visible_at %d, before the time %d that its EMIT gives it", ce.tag(), ev.VisibleAt, want)
+	case ev.VisibleAt > want:
+		add("TX-2", "gives the event %s the visible_at %d, after the time %d that its EMIT gives it", ce.tag(), ev.VisibleAt, want)
+	}
+	// An event that is visible at its commit can leave in its own entry, to
+	// make room for a later event of the batch, and a scheduled event only
+	// with a CANCEL or a truncation of the batch.
+	cut := slices.ContainsFunc(cuts, func(t truncation) bool { return t.covers(c.streams.names[ce.stream], ev) })
+	if ev.VisibleAt > ev.EmittedAt && ce.schedAt != lsn && ce.canceledAt != lsn && !cut {
+		add("TX-2", "appends the event %s, whose visible_at is after its commit time, and does not schedule it", ce.tag())
+	}
+	if ev.HasName {
+		if other := c.streams.heldBy(nameOf(ce), lsn-1); other != nil && other.unschedAt != lsn {
+			add("EV-5", "emits the event %s with the name of the scheduled event %s", ce.tag(), other.tag())
+		}
+	}
+}
+
+// cancelOf returns the receipt of the CANCEL s with the parameters params,
+// or false for a receipt that is not a parameter of a string.
+func cancelOf(s *syntax.Cancel, params []Value) (string, bool) {
+	p, ok := s.Receipt.(*syntax.Param)
+	if !ok || p.Index >= len(params) || params[p.Index].String == nil {
+		return "", false
+	}
+	return *params[p.Index].String, true
+}
+
+// checkCancels checks EV-5 on the CANCEL statements of the batch of
+// operation i, whose entry at lsn committed: the receipt of each names an
+// event that is scheduled before the entry, or that the batch emitted and
+// that is not visible at the entry, and the entry deletes the event from
+// the scheduled index and does not make it visible.
+func (c *txChecker) checkCancels(lsn logentry.LSN, i int) {
+	sc := c.streams
+	op := c.ops[i]
+	add := func(format string, args ...any) {
+		c.add("EV-5", "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
+	}
+	for j, s := range c.statements[i] {
+		cs, ok := s.(*syntax.Cancel)
+		if !ok {
+			continue
+		}
+		text, ok := cancelOf(cs, op.Request.Steps[j].Params)
+		if !ok {
+			add("has the CANCEL %d, whose receipt is no string that the checks know", j)
+			continue
+		}
+		r, err := keyspace.DecodeReceipt(text)
+		if err != nil {
+			add("has the CANCEL %d, whose receipt is not a receipt", j)
+			continue
+		}
+		ce := sc.byID[r.EventID]
+		if ce == nil || ce.stream != logentry.StreamID(r.ObjectID) {
+			add("has the CANCEL %d, whose receipt names no event that a committed entry appended", j)
+			continue
+		}
+		switch {
+		case ce.canceledAt != 0:
+			add("has the CANCEL %d of the event %s, which the CANCEL of operation %d canceled at LSN %d", j, ce.tag(), c.ops[ce.canceledBy].ID, ce.canceledAt)
+			continue
+		case ce.heldAt != 0 && ce.heldAt < lsn:
+			add("has the CANCEL %d of the event %s, which became visible at LSN %d", j, ce.tag(), ce.heldAt)
+			continue
+		case ce.unschedAt != 0 && ce.unschedAt < lsn:
+			add("has the CANCEL %d of the event %s, which the committed entry at LSN %d deleted", j, ce.tag(), ce.unschedAt)
+			continue
+		case ce.lsn < lsn && ce.schedAt == 0:
+			add("has the CANCEL %d of the event %s, which the committed entry at LSN %d did not schedule", j, ce.tag(), ce.lsn)
+			continue
+		case ce.event.VisibleAt <= ce.event.EmittedAt:
+			add("has the CANCEL %d of the event %s, which is visible at its commit", j, ce.tag())
+			continue
+		case ce.schedAt != 0 && r.Token != ce.sched.Token:
+			add("has the CANCEL %d of the event %s, with a receipt of another token than the event has", j, ce.tag())
+			continue
+		}
+		ce.canceledAt, ce.canceledBy = lsn, i
+		switch {
+		case ce.heldAt == lsn:
+			add("has the CANCEL %d of the event %s, and makes the event visible", j, ce.tag())
+		case ce.schedAt != 0 && ce.unschedAt != lsn:
+			add("has the CANCEL %d of the event %s, and keeps the event in the scheduled index", j, ce.tag())
+		}
+	}
+}
+
+// receiptNames returns how the receipt text does not name the event ce, or
+// "".
+func receiptNames(text string, ce *committedEvent) string {
+	r, err := keyspace.DecodeReceipt(text)
+	switch {
+	case err != nil:
+		return "is not a receipt"
+	case r.Kind != keyspace.ReceiptScheduled:
+		return "is not the receipt of a scheduled event"
+	case r.EventID != ce.event.EventID || r.ObjectID != uint64(ce.stream):
+		return "names another event"
+	}
+	id, has := r.Tenant.ID()
+	if has != ce.event.HasTenant || id != ce.event.Tenant {
+		return "names another tenant"
+	}
+	if ce.schedAt != 0 && r.Token != ce.sched.Token {
+		return "has another token than the event"
+	}
+	return ""
+}
+
+// isDescriptorKey reports whether key is the key of a definition of an
+// object of the catalog.
+func isDescriptorKey(key []byte) bool { return bytes.HasPrefix(key, keys.Descriptor.Tag()) }
+
+// droppedObject returns the object whose definition the delete of key
+// deletes. ok is false for another key.
+func droppedObject(key []byte) (catalog.ObjectID, bool) {
+	if !isDescriptorKey(key) {
+		return 0, false
+	}
+	id, err := catalog.DecodeDescriptorKey(key)
+	return id, err == nil
+}
+
+// checkScheduledRead checks the event e that the statement j of operation i
+// read with scheduled_events(), which is the committed event ce: its receipt
+// names it (EV-5), a committed entry scheduled it, and no batch that
+// committed at or before lower removed it from the scheduled index (TX-2).
+// lower is the LSN of the latest commit of a batch that succeeded before
+// the read started.
+func (c *txChecker) checkScheduledRead(i, j int, e readEvent, ce *committedEvent, lower logentry.LSN) {
+	op := c.ops[i]
+	if d := receiptNames(e.receipt, ce); d != "" {
+		c.add("EV-5", "statement %d of operation %d reads the scheduled event %s with a receipt that %s", j, op.ID, ce.tag(), d)
+	}
+	switch {
+	case ce.schedAt == 0:
+		c.add("TX-2", "statement %d of operation %d reads the event %s among the scheduled events, and no committed entry scheduled it", j, op.ID, ce.tag())
+	case ce.unschedBy >= 0 && ce.unschedAt <= lower:
+		c.add("TX-2", "statement %d of operation %d reads the scheduled event %s, which the committed entry at LSN %d of operation %d removed from the scheduled events, and a batch that succeeded before the read started committed at LSN %d", j, op.ID, ce.tag(), ce.unschedAt, c.ops[ce.unschedBy].ID, lower)
+	}
+}
+
+// checkReadReceipts checks the receipts that the statement j of operation i
+// read from the scheduled events of the Stream name in the result res, as
+// checkScheduledRead does, and that a read with a tenant ID returns only
+// the receipts of its tenant (TN-1).
+func (c *txChecker) checkReadReceipts(i, j int, name string, res StepResult, lower logentry.LSN) {
+	op := c.ops[i]
+	col := slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == "receipt" })
+	if col < 0 {
+		return
+	}
+	for _, row := range res.Rows {
+		v := row[col].String
+		if v == nil {
+			c.add("", "statement %d of operation %d reads a receipt of the Stream %s that is not a STRING", j, op.ID, name)
+			continue
+		}
+		r, err := keyspace.DecodeReceipt(*v)
+		ce := c.streams.byID[r.EventID]
+		if err != nil || ce == nil {
+			c.add("TX-2", "statement %d of operation %d reads a receipt of the Stream %s that names no committed event", j, op.ID, name)
+			continue
+		}
+		if tn := op.Request.Tenant; tn != "" && (!ce.event.HasTenant || ce.event.Tenant != tn) {
+			c.add("TN-1", "statement %d of operation %d with the tenant %s reads the receipt of the event %s %s", j, op.ID, tn, ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant))
+		}
+		c.checkScheduledRead(i, j, readEvent{receipt: *v}, ce, lower)
+	}
+}

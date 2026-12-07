@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 	"sort"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -782,62 +781,6 @@ func opMutatesTable(stmts []syntax.Statement, table string) bool {
 		}
 	}
 	return false
-}
-
-// CheckPageTokenLeaks checks EL-1 on errors in ops and server log lines: no
-// page_token sent or returned in the history, nor pageTokenMarker, ever appears
-// in any client error or server log line.
-func CheckPageTokenLeaks(ops []Op, lines []LogLine) []Violation {
-	tokens := map[string]bool{pageTokenMarker: true}
-	for _, op := range ops {
-		if op.Request != nil {
-			for _, st := range op.Request.Steps {
-				if st.PageToken != "" {
-					tokens[st.PageToken] = true
-				}
-			}
-		}
-		if op.Response != nil {
-			for _, sr := range op.Response.Results {
-				if sr.NextPageToken != "" {
-					tokens[sr.NextPageToken] = true
-				}
-				if sr.PrevPageToken != "" {
-					tokens[sr.PrevPageToken] = true
-				}
-			}
-		}
-	}
-	tokenList := slices.Sorted(maps.Keys(tokens))
-	var vs []Violation
-	for _, op := range ops {
-		if op.Error == "" {
-			continue
-		}
-		for _, tok := range tokenList {
-			if strings.Contains(op.Error, tok) {
-				vs = append(vs, Violation{
-					Check:     CheckNameOutput,
-					Invariant: "EL-1",
-					Message:   fmt.Sprintf("error of operation %d leaked a page_token value", op.ID),
-				})
-				break
-			}
-		}
-	}
-	for idx, l := range lines {
-		for _, tok := range tokenList {
-			if strings.Contains(l.Text, tok) {
-				vs = append(vs, Violation{
-					Check:     CheckNameOutput,
-					Invariant: "EL-1",
-					Message:   fmt.Sprintf("server log line %d (event %q) leaked a page_token value", idx, l.Event),
-				})
-				break
-			}
-		}
-	}
-	return vs
 }
 
 // isInvalidPageProbe reports whether op is a request that intentionally sends

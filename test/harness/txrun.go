@@ -114,14 +114,22 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 	return err
 }
 
+// lifeEnds is what the lives of a run on a server did that its checks need:
+// the lives that a kill ended, and the jumps of the clock back that the
+// lives made.
+type lifeEnds struct {
+	killed []int
+	back   []clockJump
+}
+
 // checkServerRun reads the committed entries of the run in the directory
 // dir, whose data directory is dataDir, and checks the record of the run in
 // res. clean says that the last life of the run ended with the stop that
 // SIGTERM asks for, so that the checkpoint of that stop holds every
 // committed entry. Then checkServerRun also checks the state of that
-// checkpoint, and with serial, it runs the serial run. killed are the lives
-// that a kill ended.
-func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, killed []int) error {
+// checkpoint, and with serial, it runs the serial run. ends is what the
+// lives did.
+func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends lifeEnds) error {
 	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if v, ok := engineFailure(err); ok {
 		res.Violations = append(res.Violations, v)
@@ -215,7 +223,8 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Scenes.Add(countRuleScenes(ops, len(res.History)))
 	res.Scenes.Add(countAppendScenes(ops))
 	res.Scenes.Add(tc.scenes)
-	res.Scenes[SceneKillAfterPurge] += countKillsAfterPurge(tc, killed)
+	res.Scenes[SceneKillAfterPurge] += countKillsAfterPurge(tc, ends.killed)
+	res.Scenes.Add(countLifeScheduledScenes(tc, ends))
 	return nil
 }
 

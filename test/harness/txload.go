@@ -252,6 +252,9 @@ type txOp struct {
 	percentileProbe bool
 	// emits are the structured EmitMutations of a batch.
 	emits []Emit
+	// sched, when it is not nil, is what the client sets in the request at
+	// its send, and keeps of its answer (schedload.go).
+	sched *schedFill
 	// minLatestCatalog asks the worker to attach the latest catalog version
 	// seen from a prior DDL response via x-osmia-min-catalog-version.
 	minLatestCatalog  bool
@@ -388,6 +391,7 @@ func newTxLoad(seed Seed) txLoad {
 		pages := seed.Rand(streamPages + uint64(w))
 		appends := seed.Rand(streamAppends + uint64(w))
 		events := seed.Rand(streamEvents + uint64(w))
+		sched := seed.Rand(streamScheduled + uint64(w))
 		tw := txWorker{entry: EntryGRPC}
 		if rng.IntN(2) == 1 {
 			tw.entry = EntryHTTPJSON
@@ -430,6 +434,9 @@ func newTxLoad(seed Seed) txLoad {
 			if events.IntN(streamOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.streamOp(events))
 			}
+			if sched.IntN(schedOpOneIn) == 0 {
+				tw.ops = append(tw.ops, p.schedOp(sched)...)
+			}
 			op := p.next(rng, created)
 			if rng.IntN(100) < 3 {
 				op.limit = time.Duration(1 + rng.Int64N(int64(2*time.Millisecond)))
@@ -449,6 +456,7 @@ func newTxLoad(seed Seed) txLoad {
 		l.workers[1].ops = slices.Insert(l.workers[1].ops, mid, percentileProbeOp())
 	}
 	p.addStreamOps(seed.Rand(streamStreamShape), &l)
+	p.addSchedOps(seed.Rand(streamScheduledShape), &l)
 	if len(l.workers) >= 2 && seed.Rand(streamBitmapMemProbe).IntN(bitmapMemProbeOneIn) == 0 {
 		// Place the bitmap working-memory probe mid-stream on worker 0 so it
 		// overlaps concurrent worker requests cleanly without stalling TestShortRun.
@@ -1119,6 +1127,14 @@ var notRun = map[string]bool{
 	// transaction.
 	reasons.StreamFull.Reason():          true,
 	reasons.TenantQuotaExceeded.Reason(): true,
+	// The scheduled events: a name that a scheduled event holds, and a
+	// receipt that names no scheduled event. A CANCEL of a receipt of an
+	// event of another tenant than the transaction fails with
+	// TENANT_MISMATCH, which only an event of the wrong tenant causes, and
+	// the checks of the events report that event (TN-1).
+	reasons.NamedEventExists.Reason(): true,
+	reasons.ReceiptInvalid.Reason():   true,
+	reasons.TenantMismatch.Reason():   true,
 	// The errors of the expressions, whose reasons checkErrors checks.
 	reasons.ValueOutOfRange.Reason(): true,
 	reasons.DivisionByZero.Reason():  true,
@@ -1208,6 +1224,7 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 		}
 	}()
 	var lastCatalogVersion string
+	receipts := receiptKeeper{}
 	for _, p := range ops {
 		e := entry
 		if p.method == MethodTransaction {
@@ -1232,10 +1249,12 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 			}
 			continue
 		}
-		o, ver, _, err := c.sendOp(ctx, life, w, p, rec)
+		p = receipts.fill(p)
+		o, ver, res, err := c.sendOp(ctx, life, w, p, rec)
 		if err != nil {
 			return err
 		}
+		receipts.keep(p, res)
 		if ver != "" {
 			lastCatalogVersion = ver
 		}

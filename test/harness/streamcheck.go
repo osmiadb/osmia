@@ -9,12 +9,14 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 )
 
@@ -25,11 +27,12 @@ import (
 // which make an event a part of its Stream. An event is in its Stream from
 // the entry that puts its key of that index up to the entry that deletes the
 // key, or a range that holds it: a delete of the oldest events, of the
-// events that are too old, a TRUNCATE STREAM, or a PURGE TENANT. A read of a
-// Stream reads that index, so the events that the index holds are the events
-// that a read can return. The checks take the limits of each Stream from
-// the load (loadStreams), and check that the entry that creates the Stream
-// gives it these limits.
+// events that are too old, a TRUNCATE STREAM, a PURGE TENANT, or the drop
+// of the Stream. A read of a Stream reads that index, so the events that the
+// index holds are the events that a read can return. A scheduled event is
+// in the scheduled index before it is in that index (schedcheck.go). The
+// checks take the limits of each Stream from the load (loadStreams), and
+// check that the entry that creates the Stream gives it these limits.
 //
 //   - TX-2: the committed entry of a batch appends exactly the events of the
 //     EMIT statements and of the structured EmitMutations of the batch, with
@@ -41,17 +44,20 @@ import (
 //     the index still holds. A read returns only the events of committed
 //     entries, and no event that the entry of a batch deleted at or before
 //     the commit of a batch that succeeded before the read started. A read
-//     in a life without load returns each event that the Streams hold at
-//     the end of that life, and only events that they held at its start.
+//     with no request that writes before it in its life returns each event
+//     that the Streams hold from the last commit of a batch before it to
+//     the first commit of a batch after it, and only events that they hold
+//     at some point between them.
 //   - EV-1: no two committed events have the same event ID, and a read and
 //     the answer of a commit give an event the ID, the sequence number, the
 //     times, and the content that its entry gives it. The sequence numbers
 //     of the events of a Stream and a tenant, and of a Stream and no tenant,
 //     grow in the commit order.
-//   - EV-9: after each committed entry, the events that a Stream holds on a
-//     shard have at most its max_size bytes, and those of each tenant at
-//     most its max_size_per_tenant. The size of an event is the bytes of its
-//     payload, and of the name and the value of each header.
+//   - EV-9: after each committed entry, the visible and the scheduled
+//     events of a Stream on a shard have at most its max_size bytes, and
+//     those of each tenant at most its max_size_per_tenant. The size of an
+//     event is the bytes of its payload, and of the name and the value of
+//     each header.
 //   - TN-1: the events that the entry of a batch with a tenant ID appends
 //     have that tenant, and those of a batch without one have no tenant. A
 //     read with a tenant ID returns only events of that tenant.
@@ -128,6 +134,20 @@ type committedEvent struct {
 	// it, or 0. removedBy is the operation of the batch of that entry, or -1.
 	heldAt, removedAt logentry.LSN
 	removedBy         int
+	// schedAt is the LSN of the entry that put the key of the event in the
+	// scheduled index by event ID, and unschedAt that of the entry that
+	// deleted it, or 0. unschedBy is the operation of the batch of that
+	// entry, or -1. sched is the value of that key.
+	schedAt, unschedAt logentry.LSN
+	unschedBy          int
+	sched              keyspace.StreamScheduled
+	// canceledAt is the LSN of the committed entry of a CANCEL of the event,
+	// or 0, and canceledBy the operation of its batch.
+	canceledAt logentry.LSN
+	canceledBy int
+	// counted says that the bytes of the event count in the limits of its
+	// Stream: the event is visible or scheduled.
+	counted bool
 }
 
 // tag returns the tag of the event, which begins its payload, for the
@@ -143,9 +163,30 @@ func payloadTag(p []byte) string {
 	return fmt.Sprintf("<a payload of %d bytes without a tag>", len(p))
 }
 
-// heldAtLSN reports whether the index held the event at lsn.
-func (e *committedEvent) heldAtLSN(lsn logentry.LSN) bool {
-	return e.heldAt != 0 && e.heldAt <= lsn && (e.removedAt == 0 || lsn < e.removedAt)
+// heldThrough reports whether the index held the event at each LSN from lo
+// to hi, and heldIn whether it held it at some LSN from lo to hi.
+func (e *committedEvent) heldThrough(lo, hi logentry.LSN) bool {
+	return e.heldAt != 0 && e.heldAt <= lo && (e.removedAt == 0 || hi < e.removedAt)
+}
+
+func (e *committedEvent) heldIn(lo, hi logentry.LSN) bool {
+	return e.heldAt != 0 && e.heldAt <= hi && (e.removedAt == 0 || lo < e.removedAt)
+}
+
+// scheduledAtLSN reports whether the scheduled index held the event at lsn.
+func (e *committedEvent) scheduledAtLSN(lsn logentry.LSN) bool {
+	return e.schedAt != 0 && e.schedAt <= lsn && (e.unschedAt == 0 || lsn < e.unschedAt)
+}
+
+// scheduledThrough reports whether the scheduled index held the event at
+// each LSN from lo to hi, and scheduledIn whether it held it at some LSN
+// from lo to hi.
+func (e *committedEvent) scheduledThrough(lo, hi logentry.LSN) bool {
+	return e.schedAt != 0 && e.schedAt <= lo && (e.unschedAt == 0 || hi < e.unschedAt)
+}
+
+func (e *committedEvent) scheduledIn(lo, hi logentry.LSN) bool {
+	return e.schedAt != 0 && e.schedAt <= hi && (e.unschedAt == 0 || lo < e.unschedAt)
 }
 
 // eventSize returns the size of the event e that the limits of a Stream
@@ -193,15 +234,22 @@ type seqAt struct {
 // streamChecker holds what the checks of the Streams have read of the
 // committed entries so far.
 type streamChecker struct {
-	// names holds the name of each Stream that a committed entry created.
+	// names holds the name of each Stream that a committed entry created,
+	// and ids the Stream of each name that no committed entry dropped.
 	names map[logentry.StreamID]string
+	ids   map[string]logentry.StreamID
 	// byID holds each committed event by its event ID, and at by its place.
 	byID map[[16]byte]*committedEvent
 	at   map[eventPlace]*committedEvent
 	// held holds the event of each key of the index by sequence number that
-	// each shard holds, and bytes the bytes of the events of each scope.
+	// each shard holds, sched the event of each key of the scheduled index
+	// by event ID, and bytes the bytes of the visible and the scheduled
+	// events of each scope.
 	held  map[string]map[string]*committedEvent
+	sched map[string]map[string]*committedEvent
 	bytes map[heldScope]uint64
+	// named holds the scheduled events of each name.
+	named map[nameScope]map[*committedEvent]bool
 	// lastSeq holds the last event of each scope of the sequence numbers.
 	lastSeq map[seqScope]seqAt
 	// appended holds the events that each committed entry appended, in the
@@ -213,29 +261,69 @@ type streamChecker struct {
 
 func newStreamChecker() *streamChecker {
 	return &streamChecker{
-		names: map[logentry.StreamID]string{}, byID: map[[16]byte]*committedEvent{}, at: map[eventPlace]*committedEvent{},
-		held: map[string]map[string]*committedEvent{}, bytes: map[heldScope]uint64{}, lastSeq: map[seqScope]seqAt{},
-		appended: map[logentry.LSN][]*committedEvent{},
+		names: map[logentry.StreamID]string{}, ids: map[string]logentry.StreamID{},
+		byID: map[[16]byte]*committedEvent{}, at: map[eventPlace]*committedEvent{},
+		held: map[string]map[string]*committedEvent{}, sched: map[string]map[string]*committedEvent{}, bytes: map[heldScope]uint64{},
+		named: map[nameScope]map[*committedEvent]bool{}, lastSeq: map[seqScope]seqAt{}, appended: map[logentry.LSN][]*committedEvent{},
 	}
 }
 
 // wantEvent is an event that a batch emits, as its statements and its
 // EmitMutations give it. step is the statement of an EMIT, or -1 for an
-// EmitMutation.
+// EmitMutation. vis is its visibility, which is not a part of the content of
+// the event.
 type wantEvent struct {
 	stream      string
 	typ         string
 	hasKey      bool
 	orderingKey string
+	hasName     bool
+	name        string
 	headers     string
 	payload     string
 	step        int
+	vis         wantVis
+}
+
+// wantVis is the visibility of an event that a batch emits: VISIBLE AFTER
+// after, or VISIBLE AT at, in microseconds, or neither. ignore says ON
+// CONFLICT IGNORE, and receipt RETURNING receipt.
+type wantVis struct {
+	after, at bool
+	micros    int64
+	ignore    bool
+	receipt   bool
+}
+
+// given reports whether the event has VISIBLE AT or VISIBLE AFTER, which
+// give it a receipt.
+func (v wantVis) given() bool { return v.after || v.at }
+
+// content returns w without its step and its visibility, as eventContent
+// gives an event.
+func (w wantEvent) content() wantEvent {
+	w.step, w.vis = -1, wantVis{}
+	return w
+}
+
+// visibleAt returns the visible_at that an event with the visibility v that
+// commits at the time emitted has: the time of VISIBLE AT, or the commit
+// time plus the period of VISIBLE AFTER, when it is after the commit time,
+// and the commit time otherwise.
+func (v wantVis) visibleAt(emitted int64) int64 {
+	switch {
+	case v.after && v.micros > 0:
+		return emitted + v.micros
+	case v.at && v.micros > emitted:
+		return v.micros
+	}
+	return emitted
 }
 
 // eventContent returns the content of the event e of the Stream name in the
 // form of a wantEvent, without its step.
 func eventContent(name string, e logentry.StreamEvent) wantEvent {
-	w := wantEvent{stream: name, typ: e.Type, hasKey: e.HasOrderingKey, orderingKey: e.OrderingKey, payload: string(e.Payload), step: -1}
+	w := wantEvent{stream: name, typ: e.Type, hasKey: e.HasOrderingKey, orderingKey: e.OrderingKey, hasName: e.HasName, name: e.Name, payload: string(e.Payload), step: -1}
 	m := map[string]string{}
 	for _, h := range e.Headers {
 		m[h.Name] = h.Value
@@ -313,17 +401,25 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 		}
 	}
 	for _, e := range op.Request.Emits {
-		out = append(out, wantEvent{stream: e.Stream, typ: e.Type, hasKey: e.OrderingKey != "", orderingKey: e.OrderingKey, headers: headersText(e.Headers), payload: string(e.Payload), step: -1})
+		w := wantEvent{stream: e.Stream, typ: e.Type, hasKey: e.OrderingKey != "", orderingKey: e.OrderingKey, hasName: e.Name != "", name: e.Name, headers: headersText(e.Headers), payload: string(e.Payload), step: -1}
+		switch {
+		case e.VisibleAt != nil:
+			w.vis = wantVis{at: true, micros: e.VisibleAt.UnixMicro()}
+		case e.VisibleAfter != nil:
+			w.vis = wantVis{after: true, micros: *e.VisibleAfter}
+		}
+		w.vis.ignore = e.IgnoreConflict
+		out = append(out, w)
 	}
 	return out, cuts, nil
 }
 
 // emitOf returns the event of the EMIT s with the parameters params. The
 // load writes each clause of an EMIT with a parameter, and the names of the
-// headers with literals.
+// headers with literals, and returns no column but receipt.
 func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
-	if s.From != nil || s.Visibility != nil || s.Returning != nil {
-		return wantEvent{}, notRunForm("an EMIT with FROM, VISIBLE, or RETURNING")
+	if s.From != nil {
+		return wantEvent{}, notRunForm("an EMIT with FROM")
 	}
 	text := func(e syntax.Expr, what string) (string, bool, error) {
 		p, ok := e.(*syntax.Param)
@@ -365,6 +461,43 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 	if w.payload, _, err = text(s.Payload, "PAYLOAD"); err != nil {
 		return wantEvent{}, err
 	}
+	if len(s.Returning) > 0 {
+		c, ok := s.Returning[0].Expr.(*syntax.ColumnRef)
+		if len(s.Returning) != 1 || !ok || len(c.Parts) != 1 || c.Parts[0].Name != "receipt" {
+			return wantEvent{}, notRunForm("an EMIT that returns another column than receipt")
+		}
+		w.vis.receipt = true
+	}
+	v := s.Visibility
+	if v == nil {
+		return w, nil
+	}
+	p, ok := v.Time.(*syntax.Param)
+	if !ok || p.Index >= len(params) {
+		return wantEvent{}, notRunForm("the time of VISIBLE that is not a parameter")
+	}
+	switch t := params[p.Index]; {
+	case v.After && t.Interval != nil:
+		iv, err := timeval.ParseInterval(*t.Interval)
+		if err != nil {
+			return wantEvent{}, fmt.Errorf("the period of VISIBLE AFTER: %w", err)
+		}
+		w.vis.after, w.vis.micros = true, iv.Micros()
+	case !v.After && t.Timestamp != nil:
+		at, err := parseTimestamp(*t.Timestamp)
+		if err != nil {
+			return wantEvent{}, fmt.Errorf("the time of VISIBLE AT: %w", err)
+		}
+		w.vis.at, w.vis.micros = true, at.Truncate(time.Microsecond).UnixMicro()
+	default:
+		return wantEvent{}, notRunForm("the time of VISIBLE of the kind %s", t.kind())
+	}
+	if v.Named != nil {
+		if w.name, w.hasName, err = text(v.Named, "NAMED"); err != nil {
+			return wantEvent{}, err
+		}
+	}
+	w.vis.ignore = v.OnConflict == syntax.ConflictIgnore
 	return w, nil
 }
 
@@ -377,8 +510,14 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 	sc.lastLSN = lsn
 	for name, id := range ch.streamNames {
 		sc.names[logentry.StreamID(id)] = name
+		sc.ids[name] = logentry.StreamID(id)
 	}
-	if len(ch.events) == 0 && i < 0 {
+	for _, id := range ch.droppedObjects {
+		if name, ok := sc.names[logentry.StreamID(id)]; ok && sc.ids[name] == logentry.StreamID(id) {
+			delete(sc.ids, name)
+		}
+	}
+	if len(ch.events) == 0 && len(ch.droppedObjects) == 0 && i < 0 {
 		return nil
 	}
 	shard := c.shardOf[lsn]
@@ -393,7 +532,7 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 			if err != nil {
 				return fmt.Errorf("the committed entry at LSN %d appends an event that does not decode: %w", lsn, err)
 			}
-			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: a.Position + uint64(k), lsn: lsn, removedBy: -1}
+			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: a.Position + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1}
 			appended = append(appended, ce)
 			sc.at[eventPlace{shard: shard, stream: a.Stream, pos: ce.pos}] = ce
 		}
@@ -403,15 +542,19 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 		c.checkNewEvent(ce)
 	}
 	touched := map[heldScope]bool{}
+	names := map[nameScope]bool{}
 	for _, m := range ch.events {
 		switch m := m.(type) {
 		case logentry.TablePut:
-			if err := c.putEventKey(lsn, i, shard, m, touched); err != nil {
+			if err := c.putEventKey(lsn, i, shard, m, touched, names); err != nil {
 				return err
 			}
 		case logentry.TableDelete:
 			if ce := sc.held[shard][string(m.Key)]; ce != nil {
 				sc.release(ce, string(m.Key), lsn, i, touched)
+			}
+			if ce := sc.sched[shard][string(m.Key)]; ce != nil {
+				sc.unschedule(ce, string(m.Key), lsn, i, touched, names)
 			}
 		case logentry.TableDeleteRange:
 			span := keyspace.Span{Start: m.Lower, End: m.Upper}
@@ -420,18 +563,27 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 					sc.release(sc.held[shard][key], key, lsn, i, touched)
 				}
 			}
-		case logentry.StreamDelete:
-			for key, ce := range sc.held[shard] {
-				if ce.stream != m.Stream {
-					continue
+			for _, key := range slices.Sorted(maps.Keys(sc.sched[shard])) {
+				if span.Contains([]byte(key)) {
+					sc.unschedule(sc.sched[shard][key], key, lsn, i, touched, names)
 				}
-				if m.Drop || slices.ContainsFunc(m.Ranges, func(r logentry.StreamPosRange) bool { return r.Start <= ce.pos && ce.pos < r.End }) {
-					c.add("TX-2", "the committed entry at LSN %d deletes the event %s at position %d of stream %d of the Stream layer of the shard %q, and the index holds its key %x", lsn, ce.tag(), ce.pos, ce.stream, shard, key)
+			}
+		case logentry.StreamDelete:
+			for _, held := range []map[string]*committedEvent{sc.held[shard], sc.sched[shard]} {
+				for key, ce := range held {
+					if ce.stream != m.Stream {
+						continue
+					}
+					if m.Drop || slices.ContainsFunc(m.Ranges, func(r logentry.StreamPosRange) bool { return r.Start <= ce.pos && ce.pos < r.End }) {
+						c.add("TX-2", "the committed entry at LSN %d deletes the event %s at position %d of stream %d of the Stream layer of the shard %q, and the index holds its key %x", lsn, ce.tag(), ce.pos, ce.stream, shard, key)
+					}
 				}
 			}
 		}
 	}
+	c.dropStreams(lsn, i, ch, touched, names)
 	c.checkLimits(lsn, touched)
+	c.checkNames(lsn, names)
 	if i < 0 {
 		if len(appended) > 0 {
 			c.add("TX-2", "the committed entry at LSN %d has no batch, and appends %d events, such as %s, which only a batch emits", lsn, len(appended), appended[0].tag())
@@ -443,8 +595,9 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 
 // putEventKey applies the write m of a key of the Streams of the entry at
 // lsn of operation i on the shard: a key of the index by sequence number
-// makes the event at its position a part of its Stream.
-func (c *txChecker) putEventKey(lsn logentry.LSN, i int, shard string, m logentry.TablePut, touched map[heldScope]bool) error {
+// makes the event at its position a part of its Stream, and a key of the
+// scheduled index by event ID schedules the event.
+func (c *txChecker) putEventKey(lsn logentry.LSN, i int, shard string, m logentry.TablePut, touched map[heldScope]bool, names map[nameScope]bool) error {
 	sc := c.streams
 	k, ok := keys.KindOf(m.Key)
 	if !ok || k != keys.StreamEvent {
@@ -452,7 +605,8 @@ func (c *txChecker) putEventKey(lsn logentry.LSN, i int, shard string, m logentr
 	}
 	stream, _, seq, err := keyspace.DecodeStreamBySeqKey(m.Key)
 	if err != nil {
-		// Another key of the kind: of the index by time, or of the counts.
+		// Another key of the kind: of another index, or of the counts.
+		c.putSchedKey(lsn, i, shard, m, touched, names)
 		return nil
 	}
 	v, err := keyspace.DecodeStreamBySeqValue(m.Value)
@@ -480,10 +634,8 @@ func (c *txChecker) putEventKey(lsn logentry.LSN, i int, shard string, m logentr
 	}
 	sc.held[shard][string(m.Key)] = ce
 	ce.heldAt = lsn
-	for _, s := range scopesOf(ce) {
-		sc.bytes[s] += eventSize(ce.event)
-		touched[s] = true
-	}
+	sc.recount(ce, touched)
+	c.checkVisibleAt(lsn, ce)
 	return nil
 }
 
@@ -492,8 +644,23 @@ func (c *txChecker) putEventKey(lsn logentry.LSN, i int, shard string, m logentr
 func (sc *streamChecker) release(ce *committedEvent, key string, lsn logentry.LSN, i int, touched map[heldScope]bool) {
 	delete(sc.held[ce.shard], key)
 	ce.removedAt, ce.removedBy = lsn, i
+	sc.recount(ce, touched)
+}
+
+// recount counts the bytes of the event ce in the limits of its Stream while
+// it is visible or scheduled, and not after.
+func (sc *streamChecker) recount(ce *committedEvent, touched map[heldScope]bool) {
+	live := ce.heldAt != 0 && ce.removedAt == 0 || ce.schedAt != 0 && ce.unschedAt == 0
+	if live == ce.counted {
+		return
+	}
+	ce.counted = live
 	for _, s := range scopesOf(ce) {
-		sc.bytes[s] -= eventSize(ce.event)
+		if live {
+			sc.bytes[s] += eventSize(ce.event)
+		} else {
+			sc.bytes[s] -= eventSize(ce.event)
+		}
 		touched[s] = true
 	}
 }
@@ -576,27 +743,39 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 			add("TN-1", "appends the event %s %s, and the transaction has %s", ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant), describeTxTenant(op.Request.Tenant))
 		}
 	}
-	// byStep holds the event of each EMIT of the batch.
+	// byStep holds the event of each EMIT of the batch, and vis the
+	// visibility of each event that the batch appended.
 	byStep := map[int]*committedEvent{}
+	vis := map[*committedEvent]wantVis{}
 	for _, w := range want {
-		key := w
-		key.step = -1
+		key := w.content()
 		if len(got[key]) == 0 {
+			if w.vis.ignore && c.nameHeldFor(lsn, i, w) {
+				continue
+			}
 			add("TX-2", "does not append the event %s that its batch emits to the Stream %s", payloadTag([]byte(w.payload)), w.stream)
 			continue
 		}
-		if w.step >= 0 {
-			byStep[w.step] = got[key][0]
-		}
+		ce := got[key][0]
 		got[key] = got[key][1:]
+		if w.step >= 0 {
+			byStep[w.step] = ce
+		}
+		vis[ce] = w.vis
 	}
 	for _, w := range slices.SortedFunc(maps.Keys(got), func(a, b wantEvent) int { return strings.Compare(a.payload, b.payload) }) {
 		for _, ce := range got[w] {
 			add("TX-2", "appends the event %s to the Stream %s, which no statement and no EmitMutation of its batch emits", ce.tag(), w.stream)
 		}
 	}
+	c.checkCancels(lsn, i)
+	for _, ce := range appended {
+		if v, ok := vis[ce]; ok {
+			c.checkEmitted(lsn, i, ce, v, cuts)
+		}
+	}
 	for _, t := range cuts {
-		for _, held := range sc.held {
+		for _, held := range slices.Concat(slices.Collect(maps.Values(sc.held)), slices.Collect(maps.Values(sc.sched))) {
 			for _, ce := range held {
 				if ce.lsn < lsn && t.covers(sc.names[ce.stream], ce.event) {
 					add("TX-2", "has the statement %d, which deletes the events of the Stream %s %s, and the Stream still holds the event %s of the committed entry at LSN %d", t.step, sc.names[ce.stream], describeTenant(t.hasTenant, t.tenant), ce.tag(), ce.lsn)
@@ -604,7 +783,8 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 			}
 		}
 		for step, ce := range byStep {
-			if step < t.step && ce.heldAt != 0 && ce.removedAt == 0 && t.covers(sc.names[ce.stream], ce.event) {
+			live := ce.heldAt != 0 && ce.removedAt == 0 || ce.schedAt != 0 && ce.unschedAt == 0
+			if step < t.step && live && t.covers(sc.names[ce.stream], ce.event) {
 				add("TX-2", "has the EMIT %d of the event %s before the statement %d, which deletes the events of the Stream %s %s, and the Stream holds the event after the entry", step, ce.tag(), t.step, sc.names[ce.stream], describeTenant(t.hasTenant, t.tenant))
 			}
 		}
@@ -641,18 +821,83 @@ func (c *txChecker) checkEmitResults() error {
 			continue
 		}
 		for k, w := range want {
+			got := op.Response.Emits[k]
 			idx := slices.IndexFunc(sc.appended[at[0]], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
-			if idx < 0 {
-				// The check of the entry reports the missing event.
+			switch {
+			case idx < 0:
+				// The check of the entry reports a missing event that is not
+				// ignored.
+				continue
+			case got.Ignored:
+				c.add("TX-2", "the answer of operation %d says that ON CONFLICT IGNORE emitted no event %s, and the committed entry at LSN %d appends it", op.ID, payloadTag([]byte(w.payload)), at[0])
 				continue
 			}
-			ce, got := sc.appended[at[0]][idx], op.Response.Emits[k]
+			ce := sc.appended[at[0]][idx]
 			if id := eventIDText(ce.event.EventID); got.EventID != id || got.Seq != ce.event.Seq {
 				c.add("EV-1", "the answer of operation %d gives its event %s the event ID %s and the sequence number %d, and the committed entry at LSN %d gives it %s and %d", op.ID, ce.tag(), got.EventID, got.Seq, at[0], id, ce.event.Seq)
 			}
+			c.checkGivenReceipt(i, ce, w, got.Receipt)
 		}
 	}
+	c.checkReturnedReceipts()
 	return nil
+}
+
+// checkGivenReceipt checks EV-5 on the receipt that the answer of operation
+// i gave its event ce, which its batch emitted as w: an event with VISIBLE
+// AT or VISIBLE AFTER gets a receipt that names it, and another event none.
+func (c *txChecker) checkGivenReceipt(i int, ce *committedEvent, w wantEvent, receipt string) {
+	op := c.ops[i]
+	switch {
+	case !w.vis.given() && receipt != "":
+		c.add("EV-5", "the answer of operation %d gives its event %s a receipt, and the event has no VISIBLE AT or VISIBLE AFTER", op.ID, ce.tag())
+	case w.vis.given() && receipt == "":
+		c.add("EV-5", "the answer of operation %d gives its event %s with VISIBLE AT or VISIBLE AFTER no receipt", op.ID, ce.tag())
+	case w.vis.given():
+		if d := receiptNames(receipt, ce); d != "" {
+			c.add("EV-5", "the answer of operation %d gives its event %s a receipt that %s", op.ID, ce.tag(), d)
+		}
+	}
+}
+
+// checkReturnedReceipts checks EV-5 on the receipts that the EMIT statements
+// with RETURNING receipt of the batches that succeeded returned: a row with
+// the receipt of the event of the statement, or no row for an event that ON
+// CONFLICT IGNORE did not emit.
+func (c *txChecker) checkReturnedReceipts() {
+	sc := c.streams
+	for i, op := range c.ops {
+		at := c.committed[i]
+		res := results(op)
+		if op.Outcome != OK || len(at) != 1 || len(res) != len(c.statements[i]) {
+			continue
+		}
+		for j, s := range c.statements[i] {
+			e, ok := s.(*syntax.Emit)
+			if !ok || len(e.Returning) == 0 {
+				continue
+			}
+			w, err := emitOf(e, op.Request.Steps[j].Params)
+			if err != nil {
+				continue
+			}
+			idx := slices.IndexFunc(sc.appended[at[0]], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
+			rows := res[j].Rows
+			switch {
+			case idx < 0 && len(rows) == 0:
+			case idx < 0:
+				c.add("TX-2", "statement %d of operation %d returns %d rows, and the committed entry at LSN %d appends no event %s", j, op.ID, len(rows), at[0], payloadTag([]byte(w.payload)))
+			case len(rows) != 1 || len(rows[0]) != 1 || !rows[0][0].isNull() && rows[0][0].String == nil:
+				c.add("EV-5", "statement %d of operation %d returns no receipt of its event %s", j, op.ID, sc.appended[at[0]][idx].tag())
+			default:
+				var receipt string
+				if v := rows[0][0].String; v != nil {
+					receipt = *v
+				}
+				c.checkGivenReceipt(i, sc.appended[at[0]][idx], w, receipt)
+			}
+		}
+	}
 }
 
 // eventIDText returns the event ID id in the standard form of a UUID.
@@ -662,17 +907,28 @@ func eventIDText(id [16]byte) string {
 }
 
 // streamRead returns the name of the Stream that the statement s reads, and
-// whether it is a read of a Stream of the load.
-func streamRead(s syntax.Statement) (string, bool) {
+// whether it is a read of a Stream of the load: of its visible events, or of
+// its scheduled events with scheduled_events(), which scheduled says.
+func streamRead(s syntax.Statement) (name string, scheduled, ok bool) {
 	q, ok := s.(*syntax.Query)
 	if !ok || len(q.Selects) != 1 || q.Selects[0].From == nil {
-		return "", false
+		return "", false, false
+	}
+	if f, isFunc := q.Selects[0].From.First.(*syntax.TableFunc); isFunc {
+		if f.Name.Name != "scheduled_events" || len(f.Args) != 1 {
+			return "", false, false
+		}
+		c, isCol := f.Args[0].(*syntax.ColumnRef)
+		if !isCol || len(c.Parts) != 1 || !isStreamName(c.Parts[0].Name) {
+			return "", false, false
+		}
+		return c.Parts[0].Name, true, true
 	}
 	name, _, err := fromName(q.Selects[0].From.First)
 	if err != nil || !isStreamName(name) {
-		return "", false
+		return "", false, false
 	}
-	return name, true
+	return name, false, true
 }
 
 // readEvent is an event that a read returned.
@@ -687,17 +943,24 @@ type readEvent struct {
 	hasKey    bool
 	key       string
 	hasName   bool
+	name      string
 	headers   string
 	payload   string
+	receipt   string
 }
 
-// readEvents returns the events of the result res of a read of a Stream.
-func readEvents(res StepResult) ([]readEvent, error) {
+// readEvents returns the events of the result res of a read of a Stream, with
+// their receipts for a read of its scheduled events.
+func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 	col := func(name string) int {
 		return slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == name })
 	}
 	idx := map[string]int{}
-	for _, name := range []string{"event_id", "seq", "emitted_at", "visible_at", "type", "tenant", "ordering_key", "name", "headers", "payload"} {
+	names := []string{"event_id", "seq", "emitted_at", "visible_at", "type", "tenant", "ordering_key", "name", "headers", "payload"}
+	if scheduled {
+		names = append(names, "receipt")
+	}
+	for _, name := range names {
 		if idx[name] = col(name); idx[name] < 0 {
 			return nil, fmt.Errorf("the result has no column %s", name)
 		}
@@ -757,8 +1020,15 @@ func readEvents(res StepResult) ([]readEvent, error) {
 		if e.hasKey, e.key, err = optional(get("ordering_key")); err != nil {
 			return nil, err
 		}
-		if e.hasName, _, err = optional(get("name")); err != nil {
+		if e.hasName, e.name, err = optional(get("name")); err != nil {
 			return nil, err
+		}
+		if scheduled {
+			if v := get("receipt"); v.String != nil {
+				e.receipt = *v.String
+			} else {
+				return nil, errors.New("the receipt is not a STRING")
+			}
 		}
 		v := get("headers")
 		if v.JSON == nil {
@@ -796,7 +1066,7 @@ func sameEvent(e readEvent, ce *committedEvent) string {
 		return fmt.Sprintf("the sequence number %d, and its entry gives it %d", e.seq, ev.Seq)
 	case e.emitted != ev.EmittedAt || e.visible != ev.VisibleAt:
 		return fmt.Sprintf("the emitted_at %d and the visible_at %d, and its entry gives it %d and %d", e.emitted, e.visible, ev.EmittedAt, ev.VisibleAt)
-	case e.typ != ev.Type, e.hasKey != ev.HasOrderingKey, e.key != ev.OrderingKey, e.hasName != ev.HasName,
+	case e.typ != ev.Type, e.hasKey != ev.HasOrderingKey, e.key != ev.OrderingKey, e.hasName != ev.HasName, e.name != ev.Name,
 		e.headers != headersText(headers), e.payload != string(ev.Payload):
 		return "another type, ordering key, name, headers, or payload than its entry gives it"
 	case e.hasTenant != ev.HasTenant || e.tenant != ev.Tenant:
@@ -809,20 +1079,27 @@ func sameEvent(e readEvent, ce *committedEvent) string {
 func (c *txChecker) checkStreamReads() error {
 	sc := c.streams
 	purges := c.purges()
-	quiet := c.quietLives()
+	quiet := c.quietWindows()
 	done := c.done()
 	for i, op := range c.ops {
 		res := results(op)
 		// lower is the LSN of the latest commit of a batch that succeeded
 		// before the read started: the read sees the state at lower or
-		// after it.
-		lower, _, _ := c.window(i, done)
+		// after it. upper is the last LSN whose state it can see.
+		lower, upper, _ := c.window(i, done)
 		for j, s := range c.statements[i] {
-			name, ok := streamRead(s)
+			name, scheduled, ok := streamRead(s)
 			if !ok || j >= len(res) || op.Outcome != OK {
 				continue
 			}
-			read, err := readEvents(res[j])
+			q := s.(*syntax.Query)
+			if !selectsAll(q) {
+				if scheduled {
+					c.checkReadReceipts(i, j, name, res[j], lower)
+				}
+				continue
+			}
+			read, err := readEvents(res[j], scheduled)
 			if err != nil {
 				c.add("", "statement %d of operation %d reads the Stream %s, and its result is not events: %v", j, op.ID, name, err)
 				continue
@@ -856,29 +1133,67 @@ func (c *txChecker) checkStreamReads() error {
 						break
 					}
 				}
+				if scheduled {
+					c.checkScheduledRead(i, j, e, ce, lower)
+					continue
+				}
+				switch {
+				case ce.heldAt == 0:
+					c.add("EV-5", "statement %d of operation %d reads the event %s, which no committed entry made visible", j, op.ID, ce.tag())
+				case ce.heldAt > upper:
+					c.add("EV-5", "statement %d of operation %d reads the event %s, which the committed entry at LSN %d made visible after the last state that the read can see, at LSN %d", j, op.ID, ce.tag(), ce.heldAt, upper)
+				}
 				if ce.removedBy >= 0 && ce.removedAt > 0 && ce.removedAt <= lower {
 					c.add("TX-2", "statement %d of operation %d reads the event %s, which the committed entry at LSN %d of operation %d deleted, and a batch that succeeded before the read started committed at LSN %d", j, op.ID, ce.tag(), ce.removedAt, c.ops[ce.removedBy].ID, lower)
 				}
 			}
-			if lo, hi, ok := quiet(op.Request.Life); ok && len(res[j].Rows) == len(read) && len(op.Request.Steps[j].Params) == 0 {
-				c.checkQuietRead(i, j, name, seen, lo, hi)
+			if lo, hi, ok := quiet(i); ok && len(res[j].Rows) == len(read) && wholeRead(q, op.Request.Steps[j]) {
+				c.checkQuietRead(i, j, name, scheduled, seen, lo, hi)
 			}
 		}
 	}
 	return nil
 }
 
+// onlyStreamReads reports whether each statement of stmts reads a Stream.
+func onlyStreamReads(stmts []syntax.Statement) bool {
+	for _, s := range stmts {
+		if _, _, ok := streamRead(s); !ok {
+			return false
+		}
+	}
+	return len(stmts) > 0
+}
+
+// selectsAll reports whether the read q selects every column: SELECT *.
+func selectsAll(q *syntax.Query) bool {
+	items := q.Selects[0].Items
+	return len(items) == 1 && items[0].Star && items[0].Table == nil
+}
+
+// wholeRead reports whether the statement q of the step reads every event of
+// its Stream on one page: it has no WHERE, no LIMIT, no parameter, and no
+// page size.
+func wholeRead(q *syntax.Query, step Step) bool {
+	return q.Selects[0].Where == nil && q.Limit == nil && len(step.Params) == 0 && step.PageSize == 0
+}
+
 // checkReadOrder checks the read statement j of operation i of the Stream
-// name: with ORDER BY seq, the events come in the order of their sequence
-// numbers, and with WHERE seq >= ?, each has a sequence number from the
-// parameter. Another read is a violation of TX-3.
+// name: with ORDER BY seq or ORDER BY visible_at, the events come in the
+// order of that column, and with WHERE seq >= ?, each has a sequence number
+// from the parameter. Another read is a violation of TX-3.
 func (c *txChecker) checkReadOrder(i, j int, name string, read []readEvent) {
 	op := c.ops[i]
 	q := c.statements[i][j].(*syntax.Query)
 	if len(q.OrderBy) > 0 {
+		key := func(e readEvent) int64 { return int64(e.seq) }
+		column := "seq"
+		if r, ok := q.OrderBy[0].Expr.(*syntax.ColumnRef); ok && len(r.Parts) == 1 && r.Parts[0].Name == "visible_at" {
+			key, column = func(e readEvent) int64 { return e.visible }, "visible_at"
+		}
 		for k := 1; k < len(read); k++ {
-			if read[k].seq < read[k-1].seq {
-				c.add("TX-3", "statement %d of operation %d reads the Stream %s with ORDER BY seq, and returns the sequence number %d after %d", j, op.ID, name, read[k].seq, read[k-1].seq)
+			if key(read[k]) < key(read[k-1]) {
+				c.add("TX-3", "statement %d of operation %d reads the Stream %s with ORDER BY %s, and returns the event of the %s %d after %d", j, op.ID, name, column, column, key(read[k]), key(read[k-1]))
 				break
 			}
 		}
@@ -893,33 +1208,38 @@ func (c *txChecker) checkReadOrder(i, j int, name string, read []readEvent) {
 	}
 }
 
-// quietLives returns the function that gives the LSNs of the commits around
-// a life of the server without load: lo is the LSN of the last commit of a
-// batch of an earlier life, and hi the LSN before the first commit of a
-// batch of a later life, or the last LSN. Only entries without a batch,
-// which delete events and append none, commit between lo and hi. ok is
-// false for a life with load.
-func (c *txChecker) quietLives() func(life int) (lo, hi logentry.LSN, ok bool) {
-	loaded := map[int]bool{}
-	for _, op := range c.ops {
-		if op.Request.Method != MethodQuery {
-			loaded[op.Request.Life] = true
-		}
+// quietWindows returns the function that gives the LSNs of the commits
+// around the read of operation i when no request that can write starts in
+// its life before the read ends: lo is the LSN of the last commit of a batch
+// of an earlier life, and hi the LSN before the first commit of a batch that
+// started after the read ended, or the last LSN. Only entries without a
+// batch, which delete events, append none, and make scheduled events
+// visible, commit between lo and hi. ok is false for a read in a life with
+// load.
+func (c *txChecker) quietWindows() func(i int) (lo, hi logentry.LSN, ok bool) {
+	writes := func(j int) bool {
+		return c.ops[j].Request.Method != MethodQuery && (c.marker[j] != 0 || !onlyStreamReads(c.statements[j]))
 	}
-	return func(life int) (lo, hi logentry.LSN, ok bool) {
-		if loaded[life] {
+	return func(i int) (lo, hi logentry.LSN, ok bool) {
+		op := c.ops[i]
+		if op.Ended < 0 {
 			return 0, 0, false
+		}
+		for j, o := range c.ops {
+			if writes(j) && o.Request.Life == op.Request.Life && o.Invoked < op.Ended {
+				return 0, 0, false
+			}
 		}
 		hi = c.streams.lastLSN
 		for _, lsn := range c.lsns {
-			i, ok := c.commitOp[lsn]
+			j, ok := c.commitOp[lsn]
 			if !ok {
 				continue
 			}
-			switch l := c.ops[i].Request.Life; {
-			case l < life:
+			switch o := c.ops[j]; {
+			case o.Request.Life < op.Request.Life:
 				lo = max(lo, lsn)
-			case l > life:
+			default:
 				hi = min(hi, lsn-1)
 			}
 		}
@@ -928,29 +1248,35 @@ func (c *txChecker) quietLives() func(life int) (lo, hi logentry.LSN, ok bool) {
 }
 
 // checkQuietRead checks the read statement j of operation i of the whole
-// Stream name, in a life without load whose commits are from lo to hi, which
-// returned the events seen: TX-2 holds when the read returns each event of
-// its tenant that the Stream holds at hi, and only events that it held at
-// lo. Between them, the entries only delete events.
-func (c *txChecker) checkQuietRead(i, j int, name string, seen map[*committedEvent]bool, lo, hi logentry.LSN) {
+// Stream name, of its visible events or of its scheduled events, in a life
+// without load whose commits are from lo to hi, which returned the events
+// seen: TX-2 holds when the read returns each event of its tenant that the
+// index holds from lo to hi, and only events that it holds at some LSN from
+// lo to hi. Between them, the entries only delete events, and move the
+// scheduled events whose time came to the visible ones.
+func (c *txChecker) checkQuietRead(i, j int, name string, scheduled bool, seen map[*committedEvent]bool, lo, hi logentry.LSN) {
 	sc := c.streams
 	op := c.ops[i]
 	inScope := func(ce *committedEvent) bool {
 		return sc.names[ce.stream] == name && (op.Request.Tenant == "" || ce.event.HasTenant && ce.event.Tenant == op.Request.Tenant)
 	}
+	through, in, what := (*committedEvent).heldThrough, (*committedEvent).heldIn, "the Stream holds"
+	if scheduled {
+		through, in, what = (*committedEvent).scheduledThrough, (*committedEvent).scheduledIn, "are scheduled"
+	}
 	var missing []*committedEvent
 	for _, ce := range sc.byID {
-		if inScope(ce) && ce.heldAtLSN(hi) && !seen[ce] {
+		if inScope(ce) && through(ce, lo, hi) && !seen[ce] {
 			missing = append(missing, ce)
 		}
 	}
 	if len(missing) > 0 {
 		slices.SortFunc(missing, func(a, b *committedEvent) int { return strings.Compare(a.tag(), b.tag()) })
-		c.add("TX-2", "statement %d of operation %d reads the Stream %s %s after the load, and does not return %d events that the Stream holds at LSN %d, such as the event %s of the committed entry at LSN %d", j, op.ID, name, describeReadTenant(op.Request.Tenant), len(missing), hi, missing[0].tag(), missing[0].lsn)
+		c.add("TX-2", "statement %d of operation %d reads the Stream %s %s after the load, and does not return %d events that %s from LSN %d to LSN %d, such as the event %s of the committed entry at LSN %d", j, op.ID, name, describeReadTenant(op.Request.Tenant), len(missing), what, lo, hi, missing[0].tag(), missing[0].lsn)
 	}
 	for _, ce := range slices.SortedFunc(maps.Keys(seen), func(a, b *committedEvent) int { return strings.Compare(a.tag(), b.tag()) }) {
-		if inScope(ce) && !ce.heldAtLSN(lo) {
-			c.add("TX-2", "statement %d of operation %d reads the Stream %s after the load, and returns the event %s of the committed entry at LSN %d, which the Stream does not hold at LSN %d", j, op.ID, name, ce.tag(), ce.lsn, lo)
+		if inScope(ce) && !in(ce, lo, hi) {
+			c.add("TX-2", "statement %d of operation %d reads the Stream %s after the load, and returns the event %s of the committed entry at LSN %d, which no index of the read holds from LSN %d to LSN %d", j, op.ID, name, ce.tag(), ce.lsn, lo, hi)
 		}
 	}
 }

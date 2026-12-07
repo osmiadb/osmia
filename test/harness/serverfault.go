@@ -246,6 +246,18 @@ type serverLives struct {
 	cliViolations []Violation
 	// logLines holds every log line written by every server life for EL-1 checks.
 	logLines []LogLine
+	// killed says that a kill ended the life before.
+	killed bool
+}
+
+// reads returns the reads of the life life after the load. After a kill, a
+// batch that makes the scheduled events whose time came visible ends them.
+func (l *serverLives) reads(life int) []txOp {
+	ops := l.plan.finalReads()
+	if l.killed {
+		ops = append(ops, promoteOps(life, l.plan.tenants)...)
+	}
+	return ops
 }
 
 // driver returns the worker of the requests of the setup, of the batches
@@ -279,8 +291,8 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		// clean says that the last life that ran is the last life of the
 		// run, and that SIGTERM stopped it.
 		clean bool
-		// killed are the lives that a kill ended.
-		killed []int
+		// ends is what the lives did that the checks of the run need.
+		ends lifeEnds
 	)
 	for i, life := range run.lives {
 		if life.flip != nil {
@@ -315,6 +327,11 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		l.logLines = append(l.logLines, stop.Lines...)
 		jumps += made
 		res.Scenes.Add(clockScenes(life.clock[:min(made, len(life.clock))], res.History))
+		for _, j := range life.clock[:min(made, len(life.clock))] {
+			if j.By < 0 {
+				ends.back = append(ends.back, j)
+			}
+		}
 		want := life.want
 		if changed != nil && stop.Stopped {
 			want = events.DataCorrupted("").Event()
@@ -347,7 +364,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		res.Scenes[SceneSharedSync] += uint64(sharedSyncs(trace))
 		if stop.Killed {
 			res.Killed++
-			killed = append(killed, i)
+			ends.killed = append(ends.killed, i)
 			if killedInGroupCommit(trace) {
 				res.Scenes[SceneKillInGroupCommit]++
 			}
@@ -381,6 +398,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			flipped = nil
 		}
 		clean = !stop.Stopped && !stop.Killed && want == ""
+		l.killed = stop.Killed
 		if stop.Stopped && want == "" {
 			// The stop check reports a server that stopped by itself. The
 			// lives after it do not run.
@@ -390,11 +408,11 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	}
 	res.Scenes.Add(l.scenes)
 	res.Violations = append(res.Violations, l.cliViolations...)
-	if err := checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, killed); err != nil {
+	if err := checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, ends); err != nil {
 		return jumps, err
 	}
 	if ops, oerr := Ops(res.History); oerr == nil {
-		res.Violations = append(res.Violations, CheckPageTokenLeaks(ops, l.logLines)...)
+		res.Violations = append(res.Violations, CheckOutputLeaks(ops, l.logLines)...)
 	}
 	return jumps, nil
 }
@@ -453,7 +471,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 			jumps, loadErr = l.load(ctx, p, life, injected)
 		}
 	case life.want == "":
-		loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.plan.finalReads(), l.rec)
+		loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.reads(i), l.rec)
 		if loadErr == nil && life.sqlCLIPagination {
 			if target, ok := pickSQLCLIPageTarget(l.run.seed, l.plan, l.rec.history(), i); ok {
 				var c *control
@@ -479,7 +497,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 		// The life waits for the stop, so that SIGTERM does not begin a stop
 		// before the fault lands. A server that does not stop then gets
 		// SIGTERM, and the stop check reports it.
-		err := sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.plan.finalReads(), l.rec)
+		err := sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.reads(i), l.rec)
 		if !p.waitExit(stopWait) {
 			loadErr = err
 		}

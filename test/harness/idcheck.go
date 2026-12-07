@@ -262,6 +262,14 @@ func extreme(vs []Value, sign int) Value {
 // NOW() of a committed transaction is the value that its entry wrote, as a
 // typed literal, so that the serial run writes the same rows.
 func (c *txChecker) serialRequest(s SerialStep) Request {
+	req := c.serialValues(s)
+	req.Steps = slices.DeleteFunc(slices.Clone(req.Steps), func(st Step) bool { return serialLeftOut(st.SQL) })
+	return req
+}
+
+// serialValues returns the request of the step s of a serial run with the
+// values of the run, before the serial run leaves out statements.
+func (c *txChecker) serialValues(s SerialStep) Request {
 	req := *c.ops[s.Op].Request
 	if numbers := c.numbers[s.Commit]; s.Commit != 0 && len(numbers) > 0 {
 		req.Steps = c.serialNumbers(s.Op, req, numbers)

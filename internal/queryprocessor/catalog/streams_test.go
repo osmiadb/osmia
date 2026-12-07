@@ -92,7 +92,7 @@ func TestACloneOfAStreamChangesAlone(t *testing.T) {
 	c := s.Clone()
 	c.MaxSizeBytes = 1 << 40
 	c.OnFull = OnFullReject
-	if *s != want {
+	if !reflect.DeepEqual(*s, want) {
 		t.Errorf("a change of the clone changed the stream to %+v, want %+v", *s, want)
 	}
 	if c.ID != s.ID || c.Retention != s.Retention {

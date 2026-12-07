@@ -118,6 +118,9 @@ func TestParsedInFull(t *testing.T) {
 		statements.CreateStream:          true,
 		statements.AlterStream:           true,
 		statements.DropStream:            true,
+		statements.CreateConsumer:        true,
+		statements.AlterConsumer:         true,
+		statements.DropConsumer:          true,
 	}
 	for _, k := range statements.All() {
 		if got := parsedInFull(k); got != full[k] {

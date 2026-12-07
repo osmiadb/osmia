@@ -156,12 +156,27 @@ func AlterStream(tx Txn, full string, s *catalog.Stream) error {
 }
 
 // DropStream removes the name name of the Stream id in the namespace ns, and
-// its definition. The events of the Stream are on the shards of their
-// tenants, and the removal of the definition removes them there: no key of
-// the catalog holds an event.
-func DropStream(tx Txn, ns catalog.ObjectID, name string, id catalog.ObjectID) {
+// its definition. full is the name of the Stream with its namespace. It
+// reads the definition of the Stream. A Stream with a Consumer fails with
+// DEPENDENTS_EXIST, unless cascade is true: then it also removes the name
+// and the definition of each Consumer of the Stream, in every namespace. The
+// events of the Stream are on the shards of their tenants, and the removal
+// of the definition removes them there: no key of the catalog holds an
+// event.
+func DropStream(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID, cascade bool) error {
+	st, err := streamDef(tx, id)
+	if err != nil {
+		return err
+	}
+	if len(st.Consumers) > 0 {
+		if !cascade {
+			return consumersExist(full, st.Consumers[0])
+		}
+		dropAttached(tx, st)
+	}
 	tx.Delete(catalog.NameKey(ns, name))
 	tx.Delete(catalog.DescriptorKey(id))
+	return nil
 }
 
 // WroteStream adds to the transaction the condition that the Stream s still

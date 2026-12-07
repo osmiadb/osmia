@@ -12,7 +12,8 @@ package internal.v1;
 // object is in a name key. A descriptor holds the names of other objects
 // only where a link between two tables is: the type of a REF column has the
 // name of the table that it points to, and the table that it points to has
-// the name of the table of the column.
+// the name of the table of the column. A Consumer has the name of its Stream,
+// and a Stream has the names of its Consumers.
 //
 // A build that finds a kind that it does not know refuses the value.
 message Descriptor {
@@ -23,6 +24,8 @@ message Descriptor {
     // with no kind that it knows, and refuses the value, so it never reads
     // a Stream as another object.
     StreamDescriptor stream = 3;
+    // Skip: as stream, for a Consumer.
+    ConsumerDescriptor consumer = 4;
   }
 }
 
@@ -110,6 +113,66 @@ message StreamDescriptor {
   uint64 max_size_per_tenant_bytes = 7;
   // What an EMIT does when a size limit has no room for its event.
   StreamOnFull on_full = 8;
+  // The Consumers of the Stream, in the order of their IDs.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  repeated AttachedConsumer consumers = 9;
+}
+
+// AttachedConsumer is a Consumer of a Stream, in the definition of the
+// Stream: a DROP of the Stream finds its Consumers by it, also those in
+// another namespace, and a CREATE CONSUMER on a 'WORKQUEUE' Stream compares
+// the filter of the new Consumer with their filters.
+message AttachedConsumer {
+  uint64 consumer_id = 1;
+  // The namespace of the Consumer, by its ID and by its name, and the name
+  // of the Consumer in it.
+  uint64 namespace_id = 2;
+  string schema_name = 3;
+  string consumer_name = 4;
+  // The filter of the Consumer. It does not change after CREATE CONSUMER.
+  string filter = 5;
+}
+
+// ConsumerDescriptor is the definition of a Consumer. A limit that the
+// Consumer does not have has its has_ field false and its value 0.
+message ConsumerDescriptor {
+  // The Stream of the Consumer, by its ID, and the name of its namespace
+  // and its name.
+  uint64 stream_id = 1;
+  string stream_schema = 2;
+  string stream_name = 3;
+  // The pattern of the TYPEs of the events that the Consumer receives.
+  string filter = 4;
+  // Where the Consumer starts to receive the events. start_at_micros is the
+  // time of CONSUMER_START_AT_TIME, in microseconds since the Unix epoch,
+  // and 0 for another kind.
+  ConsumerStartAt start_at_kind = 5;
+  int64 start_at_micros = 6;
+  uint64 max_inflight_per_tenant = 7;
+  int64 ack_wait_micros = 8;
+  uint64 max_deliver = 9;
+  int64 retry_delay_min_micros = 10;
+  int64 retry_delay_max_micros = 11;
+  // How long the DLQ keeps an event, in microseconds.
+  bool has_dead_letter_max_age = 12;
+  int64 dead_letter_max_age_micros = 13;
+  // The most bytes of events that the DLQ keeps on one shard.
+  bool has_dead_letter_max_size = 14;
+  uint64 dead_letter_max_size_bytes = 15;
+}
+
+// ConsumerStartAt is where a Consumer starts to receive the events. A build
+// that finds a value that it does not know refuses the descriptor.
+enum ConsumerStartAt {
+  CONSUMER_START_AT_UNSPECIFIED = 0;
+  // The first event that the Stream keeps.
+  CONSUMER_START_AT_EARLIEST = 1;
+  // The first event that becomes visible after the Consumer is created.
+  CONSUMER_START_AT_LATEST = 2;
+  // The first event whose visible_at is at the time or after it.
+  CONSUMER_START_AT_TIME = 3;
 }
 
 // StreamRetention is how a Stream keeps its events. A build that finds a
@@ -340,6 +403,7 @@ enum ObjectKind {
   OBJECT_KIND_NAMESPACE = 1;
   OBJECT_KIND_TABLE = 2;
   OBJECT_KIND_STREAM = 3;
+  OBJECT_KIND_CONSUMER = 4;
 }
 
 // IdCounter is the value of the id_counter key.

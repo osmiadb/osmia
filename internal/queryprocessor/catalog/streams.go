@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
@@ -60,6 +61,8 @@ type Stream struct {
 	HasMaxSizePerTenant   bool
 	MaxSizePerTenantBytes uint64
 	OnFull                StreamOnFull
+	// Consumers are the Consumers of the Stream, in the order of their IDs.
+	Consumers []AttachedConsumer
 }
 
 // NewStream returns the definition of a new Stream with the object ID id and
@@ -75,13 +78,14 @@ func (s *Stream) Object() NameTarget { return NameTarget{Kind: KindStream, ID: s
 // Clone returns a copy of s that a change can edit while s stays as it is.
 func (s *Stream) Clone() *Stream {
 	c := *s
+	c.Consumers = slices.Clone(s.Consumers)
 	return &c
 }
 
 // validate checks that s is a definition that a build can read and write:
 // it has an object ID, a known retention and a known on_full, and each limit
 // that it has is at least its lowest value, and each that it does not have
-// is 0.
+// is 0, and its Consumers are valid.
 func (s *Stream) validate() error {
 	switch {
 	case s.ID == 0:
@@ -107,7 +111,7 @@ func (s *Stream) validate() error {
 			return fmt.Errorf("the stream %d has no %s and a %s of %d bytes", s.ID, l.name, l.name, l.bytes)
 		}
 	}
-	return nil
+	return s.validateAttached()
 }
 
 // streamMessage returns the message of the definition s, which is valid.
@@ -121,6 +125,7 @@ func streamMessage(s *Stream) *internalv1.StreamDescriptor {
 		HasMaxSizePerTenant:   s.HasMaxSizePerTenant,
 		MaxSizePerTenantBytes: s.MaxSizePerTenantBytes,
 		OnFull:                internalv1.StreamOnFull_STREAM_ON_FULL_REJECT,
+		Consumers:             attachedMessages(s.Consumers),
 	}
 	if s.Retention == RetentionWorkQueue {
 		msg.Retention = internalv1.StreamRetention_STREAM_RETENTION_WORKQUEUE
@@ -142,6 +147,7 @@ func stream(id ObjectID, msg *internalv1.StreamDescriptor) *Stream {
 		MaxSizeBytes:          msg.GetMaxSizeBytes(),
 		HasMaxSizePerTenant:   msg.GetHasMaxSizePerTenant(),
 		MaxSizePerTenantBytes: msg.GetMaxSizePerTenantBytes(),
+		Consumers:             attached(msg.GetConsumers()),
 	}
 	switch msg.GetRetention() {
 	case internalv1.StreamRetention_STREAM_RETENTION_LIMITS:

@@ -2,6 +2,8 @@ package harness_test
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -164,4 +166,122 @@ func TestTheShortRunPartsTakeEachFixedSeedOnce(t *testing.T) {
 			t.Errorf("the part %q was taken, want an error", part)
 		}
 	}
+}
+
+func TestCompletionConfigAndReportMerge(t *testing.T) {
+	const drawnSeed harness.Seed = 777777
+	var calls int
+	stubNew := func() harness.Seed {
+		calls++
+		return drawnSeed
+	}
+
+	seed, part, err := resolveCompletionConfig("", "", stubNew)
+	if err != nil || seed != drawnSeed || part != (harness.FaultPart{}) || calls != 1 {
+		t.Fatalf("empty flags = (%s, %+v, %v, calls=%d), want (%s, zero, nil, 1)", seed, part, err, calls, drawnSeed)
+	}
+
+	calls = 0
+	seed, part, err = resolveCompletionConfig("12345", "1/4", stubNew)
+	if err != nil || seed != 12345 || part != (harness.FaultPart{Index: 1, Total: 4}) || calls != 0 {
+		t.Fatalf("part 1/4 = (%s, %+v, %v, calls=%d), want (12345, 1/4, nil, 0)", seed, part, err, calls)
+	}
+
+	for _, tc := range []struct {
+		seed, part string
+	}{
+		{"", "0/2"},
+		{"new", "0/2"},
+		{"bad", "0/2"},
+		{"42", "2/2"},
+		{"42", "-1/2"},
+		{"42", "0/0"},
+	} {
+		calls = 0
+		if _, _, err := resolveCompletionConfig(tc.seed, tc.part, stubNew); err == nil {
+			t.Errorf("resolveCompletionConfig(%q, %q) succeeded, want an error", tc.seed, tc.part)
+		} else if calls != 0 {
+			t.Errorf("resolveCompletionConfig(%q, %q) called newSeed %d times, want 0", tc.seed, tc.part, calls)
+		}
+	}
+
+	t.Run("merge_valid", func(t *testing.T) {
+		dir := t.TempDir()
+		const wantSeed harness.Seed = 18446744073709551600
+		for k := range 3 {
+			rep := &harness.FaultReport{
+				Seed:     wantSeed,
+				Runs:     k + 1,
+				Injected: map[string]int{harness.FaultKill: 10 * (k + 1)},
+				Scenes:   harness.Scenes{harness.SceneUnknown: uint64(k + 1)},
+			}
+			err := writeCompletionPartReport(filepath.Join(dir, fmt.Sprintf("part-%d.json", k)), wantSeed, harness.FaultPart{Index: k, Total: 3}, rep)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		merged, total, err := mergeCompletionPartReports(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total != 3 || merged.Seed != wantSeed || merged.Runs != 6 || merged.Injected[harness.FaultKill] != 60 || merged.Scenes[harness.SceneUnknown] != 6 {
+			t.Fatalf("unexpected merged report: total=%d seed=%s runs=%d injected=%v scenes=%v", total, merged.Seed, merged.Runs, merged.Injected, merged.Scenes)
+		}
+	})
+
+	t.Run("merge_errors", func(t *testing.T) {
+		if _, _, err := mergeCompletionPartReports(t.TempDir()); err == nil {
+			t.Error("empty directory succeeded, want an error")
+		}
+
+		missingDir := t.TempDir()
+		rep := &harness.FaultReport{Seed: 1, Runs: 1, Injected: map[string]int{harness.FaultKill: 1}, Scenes: harness.Scenes{}}
+		if err := writeCompletionPartReport(filepath.Join(missingDir, "p0.json"), 1, harness.FaultPart{Index: 0, Total: 2}, rep); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mergeCompletionPartReports(missingDir); err == nil {
+			t.Error("missing part 1/2 succeeded, want an error")
+		}
+
+		dupDir := t.TempDir()
+		if err := writeCompletionPartReport(filepath.Join(dupDir, "a.json"), 1, harness.FaultPart{Index: 0, Total: 2}, rep); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCompletionPartReport(filepath.Join(dupDir, "b.json"), 1, harness.FaultPart{Index: 0, Total: 2}, rep); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mergeCompletionPartReports(dupDir); err == nil {
+			t.Error("duplicate part 0/2 succeeded, want an error")
+		}
+
+		seedMismatchDir := t.TempDir()
+		if err := writeCompletionPartReport(filepath.Join(seedMismatchDir, "a.json"), 1, harness.FaultPart{Index: 0, Total: 2}, rep); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCompletionPartReport(filepath.Join(seedMismatchDir, "b.json"), 2, harness.FaultPart{Index: 1, Total: 2}, rep); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mergeCompletionPartReports(seedMismatchDir); err == nil {
+			t.Error("mismatched seeds succeeded, want an error")
+		}
+
+		totalMismatchDir := t.TempDir()
+		if err := writeCompletionPartReport(filepath.Join(totalMismatchDir, "a.json"), 1, harness.FaultPart{Index: 0, Total: 2}, rep); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCompletionPartReport(filepath.Join(totalMismatchDir, "b.json"), 1, harness.FaultPart{Index: 1, Total: 3}, rep); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mergeCompletionPartReports(totalMismatchDir); err == nil {
+			t.Error("mismatched totals succeeded, want an error")
+		}
+
+		unknownFaultDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(unknownFaultDir, "a.json"), []byte(`{"seed":"1","part_index":0,"part_total":1,"runs":1,"injected":{"bogus":1},"scenes":{}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mergeCompletionPartReports(unknownFaultDir); err == nil {
+			t.Error("unknown fault name succeeded, want an error")
+		}
+	})
 }

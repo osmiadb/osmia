@@ -1,61 +1,173 @@
 name: judge
 
-# judge runs the completion run of the verification harness on main. It runs
-# only when a push to main changes files that test/harness depends on, or when
-# started manually. A newer push to main ends a run of an older push.
+# judge runs the sharded completion run of the verification harness on demand
+# to judge milestone completion at a specific commit on main. Each dispatch has
+# its own concurrency group so later pushes or other dispatches never cancel an
+# in-flight completion run.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "internal/**"
-      - "api/go/**"
-      - "test/harness/**"
-      - "go.mod"
-      - "go.sum"
-      - "go.work"
-      - "go.work.sum"
-      - "sdk/go/go.mod"
-      - "sdk/go/go.sum"
-      - ".github/actions/go/**"
-      - ".github/workflows/judge.yml"
   workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit SHA or ref to judge (defaults to the workflow ref)
+        type: string
+        default: ""
+      seed:
+        description: Harness seed (unsigned 64-bit decimal integer, or empty/new for a fresh seed)
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: judge-${{ github.ref }}
-  cancel-in-progress: true
+  group: judge-${{ github.run_id }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  judge:
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      seed: ${{ steps.resolve.outputs.seed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: resolve
+        name: Resolve target commit and seed
+        env:
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          set -euo pipefail
+          if [ -z "$INPUT_COMMIT" ]; then
+            sha="$GITHUB_SHA"
+          else
+            if ! git rev-parse --verify "${INPUT_COMMIT}^{commit}" >/dev/null 2>&1; then
+              if ! git fetch --no-tags --depth=1 origin "$INPUT_COMMIT" >/dev/null 2>&1; then
+                git fetch --no-tags --unshallow origin || git fetch --no-tags origin
+              fi
+            fi
+            if git rev-parse --verify "${INPUT_COMMIT}^{commit}" >/dev/null 2>&1; then
+              sha=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
+            else
+              sha=$(git rev-parse --verify "FETCH_HEAD^{commit}")
+            fi
+          fi
+
+          case "$INPUT_SEED" in
+            ""|new)
+              seed=$(od -An -N8 -tu8 /dev/urandom | tr -d ' \n') ;;
+            *)
+              if [[ ! "$INPUT_SEED" =~ ^[0-9]+$ ]]; then
+                echo "seed must be an unsigned decimal integer, 'new', or empty" >&2
+                exit 1
+              fi
+              seed="$INPUT_SEED" ;;
+          esac
+
+          {
+            echo "sha=$sha"
+            echo "seed=$seed"
+          } | tee -a "$GITHUB_OUTPUT"
+          {
+            echo "Target commit: \`$sha\`"
+            echo ""
+            echo "Seed: \`$seed\`"
+            echo ""
+            echo "Reproduce locally:"
+            echo '```sh'
+            echo "go test -tags osmiatest ./test/harness -run '^TestCompletionRun\$' -completion -seed=$seed"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  shard:
+    name: judge (shard ${{ matrix.shard }})
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      SHARDS: "8"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: ./.github/actions/go
         with:
-          kind: judge
-      # -timeout 70m leaves room inside timeout-minutes: 75 for setup and
+          kind: test-osmiatest
+          save: "false"
+      # -timeout 20m leaves room inside timeout-minutes: 25 for setup and
       # artifact upload. It also makes go test print goroutine stacks on
       # timeout.
-      - name: Run the completion run of the verification harness
-        run: go test -v -count=1 -shuffle=on -timeout 70m -tags osmiatest -run '^TestCompletionRun$' ./test/harness -args -completion
+      - name: Run shard of the completion run
         env:
           CGO_ENABLED: "0"
           OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
           OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
+          SEED: ${{ needs.prepare.outputs.seed }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          go test -v -count=1 -shuffle=on -timeout 20m -tags osmiatest \
+            -run '^TestCompletionRun$' ./test/harness \
+            -args -completion -seed="$SEED" \
+            -completion-part="$SHARD/$SHARDS" \
+            -completion-report="$RUNNER_TEMP/report/part-$SHARD.json"
+      - name: Upload shard completion report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: completion-report-${{ matrix.shard }}
+          path: ${{ runner.temp }}/report/part-${{ matrix.shard }}.json
+          retention-days: 7
       - name: Keep the runs of the verification harness that found a violation
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: harness-runs-judge
+          name: harness-runs-judge-${{ matrix.shard }}
           path: ${{ runner.temp }}/harness
           if-no-files-found: ignore
       - name: Keep the crashes that the recovery tests could not recover from
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: recovery-crashes-judge
+          name: recovery-crashes-judge-${{ matrix.shard }}
           path: ${{ runner.temp }}/recovery
           if-no-files-found: ignore
+
+  judge:
+    needs: [prepare, shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: ./.github/actions/go
+        with:
+          kind: test-osmiatest
+          save: "false"
+      - name: Download shard completion reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: completion-report-*
+          path: ${{ runner.temp }}/reports
+          merge-multiple: true
+      - name: Merge shard reports, verify scenes, and measure purge cost
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go test -v -count=1 -shuffle=on -timeout 10m -tags osmiatest \
+            -run '^TestCompletionMerge$' ./test/harness \
+            -args -completion-merge="$RUNNER_TEMP/reports"
+      - name: Record judged commit and seed
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          SEED: ${{ needs.prepare.outputs.seed }}
+        run: |
+          echo "Judged commit \`$SHA\` with seed \`$SEED\`." >> "$GITHUB_STEP_SUMMARY"

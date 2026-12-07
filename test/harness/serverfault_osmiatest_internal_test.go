@@ -274,3 +274,66 @@ func TestColumnarFlipOfAServerAfterALoadThatTruncatesTheAppendOnlyTables(t *test
 		t.Errorf("the run changed %d bits of parts of the columnar store, want 1", res.Scenes[SceneColumnarByteChanged])
 	}
 }
+
+// TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt runs
+// a life with a changed file whose server reads every table, and then stops
+// by itself with data_corrupted at a point that a hook of the server process
+// fixes. In the stop that SIGTERM began, the server writes the line of
+// server_stopping, and then stops on the changed file: the harness takes the
+// stop as a stop that SIGTERM began (Stop.Terminated), and the stop check
+// passes. Before SIGTERM, a server with a defect writes the line of
+// server_stopping in its stop by itself: the process exited before the
+// harness sent SIGTERM, so the stop is not Terminated, and the stop check
+// reports EL-3.
+func TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt(t *testing.T) {
+	const file = "1.data"
+	run := func(t *testing.T, s *selfStop, defects ...string) Stop {
+		t.Helper()
+		l, err := newServerLives(serverRun{seed: 5, defects: defects}, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := l.life(t.Context(), 0, serverLife{load: true}); err != nil {
+			t.Fatal(err)
+		}
+		// The harness changes no bit of a file here: the hook of the
+		// server process stands for the step that reads the changed bit.
+		stop, _, _, err := l.life(t.Context(), 1, serverLife{engineFlip: &Flip{}, selfStop: s})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := answeredAll(l.rec.history(), 1); err != nil || !ok {
+			t.Fatalf("the server answered every read of the life: %v (%v), want true", ok, err)
+		}
+		var got []string
+		for _, line := range stop.Lines {
+			got = append(got, line.Event)
+		}
+		want := []string{"server_started", "server_stopping", "data_corrupted"}
+		if !stop.Stopped || stop.ExitCode != 1 || !slices.Equal(got, want) || !strings.Contains(stop.Lines[2].Text, file) {
+			t.Fatalf("the life ended with the stop %+v and the events %v, want a stop with the exit code 1 and the events %v, and the file %s in the last line", stop, got, want, file)
+		}
+		// runServerRun expects data_corrupted for a life with a changed
+		// file that stopped.
+		stop.Want = "data_corrupted"
+		return stop
+	}
+	t.Run("in the stop that SIGTERM began", func(t *testing.T) {
+		stop := run(t, &selfStop{file: file, inTerm: true})
+		if !stop.Terminated {
+			t.Errorf("the stop %+v is not Terminated, want a stop that SIGTERM began", stop)
+		}
+		if vs := CheckStop(stop); len(vs) != 0 {
+			t.Errorf("the stop check reported %v, want no violation", vs)
+		}
+	})
+	t.Run("before SIGTERM, with the line of server_stopping of a defect", func(t *testing.T) {
+		stop := run(t, &selfStop{file: file}, "halt_writes_stopping")
+		if stop.Terminated {
+			t.Errorf("the stop %+v is Terminated, want a stop by itself before SIGTERM", stop)
+		}
+		if vs := CheckStop(stop); len(vs) != 1 || vs[0].Invariant != "EL-3" {
+			t.Errorf("the stop check reported %v, want one violation of EL-3", vs)
+		}
+	})
+}

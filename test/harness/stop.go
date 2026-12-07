@@ -16,6 +16,12 @@ type Stop struct {
 	// for the faults that the run injected. It is empty when the run
 	// injected no fault after which the DB stops.
 	Want string `json:"want,omitempty"`
+	// Terminated says that the harness sent SIGTERM after the DB answered
+	// every request of its life, while the process of the DB still ran, and
+	// that the fault of Want can land in the stop that SIGTERM begins. That
+	// stop writes the line of server_stopping first, and the DB then stops
+	// by itself when the fault lands in it.
+	Terminated bool `json:"terminated,omitempty"`
 	// Stopped says that the DB stopped by itself.
 	Stopped bool `json:"stopped"`
 	// Killed says that the harness ended the process with SIGKILL. A kill
@@ -78,7 +84,9 @@ var (
 // CheckStop checks EL-3 on the record s of a stop. When the run injected a
 // fault after which the DB stops, the DB stopped by itself with the exit code
 // 1, and its last log line, which is its only error line, has the event of
-// the case. When the run injected no such fault, the DB did not stop by
+// the case. It wrote no line of a stop that SIGTERM asks for, except one
+// line of server_stopping of a stop that SIGTERM began before the fault
+// landed (Terminated). When the run injected no such fault, the DB did not stop by
 // itself. A stop that the design does not define is a violation of no single
 // invariant.
 //
@@ -108,13 +116,23 @@ func CheckStop(s Stop) []Violation {
 		return el3("the DB stopped after a fault of the case of %s with the exit code %d, want %d", s.Want, s.ExitCode, want)
 	}
 	var errorLines []LogLine
+	stopping := 0
 	for _, l := range s.Lines {
 		if l.Level == "error" {
 			errorLines = append(errorLines, l)
 		}
+		if l.Event == events.ServerStopping().Event() {
+			stopping++
+		}
 		for _, a := range asked {
-			if l.Event == a {
+			switch {
+			case l.Event != a:
+			case !s.Terminated:
 				return el3("the DB stopped by itself after a fault of the case of %s, and wrote the line of %s, which only a stop that SIGTERM asks for writes", s.Want, a)
+			case a != events.ServerStopping().Event():
+				return el3("the DB stopped by itself after a fault of the case of %s in the stop that SIGTERM began, and wrote the line of %s, which only the end of a stop that SIGTERM asks for writes", s.Want, a)
+			case stopping > 1:
+				return el3("the DB stopped by itself after a fault of the case of %s in the stop that SIGTERM began, and wrote %d lines of %s, want at most 1", s.Want, stopping, a)
 			}
 		}
 	}

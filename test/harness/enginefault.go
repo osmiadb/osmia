@@ -91,14 +91,16 @@ func flipEngine(shardsDir string, f Flip) (engineChange, error) {
 
 // checkChangedEngine checks SE-6 on life, which ran after the change c of a
 // committed file of the storage engine or of a part of the Columnar Store,
-// and ended with stop. A stop is a stop with data_corrupted, which CheckStop checks, and its line names the
-// file that c changed: no other file has a changed byte. A life that did not
-// stop read what the life before it read: each Query of the life before it
-// that succeeded gets the same rows again, or ends with an outcome that is
-// not known. A Query that calls NOW() or a volatile function, such as
-// uuidv7(), gets other values in each life, and a Stream with max_age
-// deletes its old events between the lives, so the check leaves out such
-// Queries.
+// and ended with stop. A stop is a stop with data_corrupted, which CheckStop
+// checks, and its line names the file that c changed: no other file has a
+// changed byte. A life that did not stop, or that stopped in the stop that
+// SIGTERM began after the server answered every request of the life
+// (Stop.Terminated), read what the life before it read: each Query of the
+// life before it that succeeded gets the same rows again, or ends with an
+// outcome that is not known. A Query that calls NOW() or a volatile
+// function, such as uuidv7(), gets other values in each life, and a Stream
+// with max_age deletes its old events between the lives, so the check
+// leaves out such Queries.
 func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Violation, error) {
 	se6 := func(format string, args ...any) []Violation {
 		return []Violation{{Check: CheckNameEngine, Invariant: "SE-6", Message: fmt.Sprintf(format, args...)}}
@@ -109,7 +111,9 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 				return se6("after a change of a bit of the committed file %s, the server stopped with data_corrupted at another place: %s", c.name, l.Text), nil
 			}
 		}
-		return nil, nil
+		if !stop.Terminated {
+			return nil, nil
+		}
 	}
 	ops, err := Ops(h)
 	if err != nil {

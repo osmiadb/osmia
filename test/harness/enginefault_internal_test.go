@@ -134,3 +134,38 @@ func TestTheCheckOfAChangedFileComparesTheQueriesOfOneTenant(t *testing.T) {
 		t.Errorf("the check of a read of a Stream with max_age reported %v, want no violation", vs)
 	}
 }
+
+// After a change of a bit of a data file, the reads of a life can miss the
+// bit, and the stop that SIGTERM begins after them can read it. The server
+// answered every read of the life before that stop, so the life read what
+// the life before it read, and a Query that gets other rows is a violation,
+// as in a life that did not stop. The line of the stop names the changed
+// file.
+func TestTheCheckOfAChangedFileComparesTheReadsBeforeAStopThatSIGTERMBegan(t *testing.T) {
+	c := engineChange{name: "1.data"}
+	stop := func(file string) Stop {
+		text := `{"level":"error","event":"data_corrupted","error":"read the block at the offset 5652 of the data file ` + file + `"}`
+		return Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: []LogLine{{Level: "error", Event: "data_corrupted", Text: text}}}
+	}
+	sql := "SELECT k FROM ex ORDER BY k"
+	for _, tc := range []struct {
+		name string
+		stop Stop
+		h    []Event
+		want int
+	}{
+		{"the same rows", stop(c.name), queryHistory(sql, StringValue("a"), StringValue("a")), 0},
+		{"other rows", stop(c.name), queryHistory(sql, StringValue("a"), StringValue("b")), 1},
+		{"a stop at another file", stop("2.data"), queryHistory(sql, StringValue("a"), StringValue("a")), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs, err := checkChangedEngine(c, tc.stop, tc.h, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(vs) != tc.want || (len(vs) == 1 && vs[0].Invariant != "SE-6") {
+				t.Errorf("the check reported %v, want %d violations of SE-6", vs, tc.want)
+			}
+		})
+	}
+}

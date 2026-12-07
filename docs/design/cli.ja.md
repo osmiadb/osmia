@@ -6,7 +6,7 @@
 
 ### リモート操作コマンド
 
-公開している gRPC API のみを使い、稼働中のサーバーに対して実行する。コマンドの一覧は [`defs/cli.txtpb`](../../defs/cli.txtpb)（`remote_commands`）にある。
+公開している gRPC API（`osmia ready` は公開している HTTP エンドポイント [`/readyz`](operations.ja.md#エンドポイントと認証)）のみを使い、稼働中のサーバーに対して実行する。コマンドの一覧は [`defs/cli.txtpb`](../../defs/cli.txtpb)（`remote_commands`）にある。
 
 * 各コマンドの仕様は、次の節にある。
   * `osmia sql`：[`osmia sql`](#osmia-sql)
@@ -20,6 +20,7 @@
   * `osmia dlq delete`：[削除](consumers.ja.md#削除)
   * `osmia cluster add`、`osmia cluster remove`、`osmia cluster transfer-leader`、`osmia cluster pin-tenant`、`osmia cluster unpin-tenant`、`osmia cluster add-learner`、`osmia cluster remove-learner`：[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)
   * `osmia finalize`：[アップグレード](operations.ja.md#アップグレード)
+  * `osmia ready`：[`osmia ready`](#osmia-ready)（認証と権限を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
 
 ### ローカル操作コマンド
 
@@ -58,6 +59,10 @@
 
 一覧は [`defs/cli.txtpb`](../../defs/cli.txtpb)（`remote_options`）にある。
 
+* **TLS と平文の選択：**
+  * `--addr` のホストがループバックアドレス（`127.0.0.0/8`、`::1`）または `localhost` の場合は、`--tls-ca` を指定したときだけ TLS（指定した CA でサーバー証明書を検証）を使い、指定しないときは平文で接続する。
+  * `--addr` のホストがそれ以外の場合は、既定で TLS（`--tls-ca` を指定したときはその CA、指定しないときは OS が信頼する CA でサーバー証明書を検証）を使い、`--insecure` を指定したときだけ平文で接続する。
+  * `--tls-ca` と `--insecure`（`true`）を同時に指定した場合は、終了コード `3` のエラーとする。
 * `--tag` が付ける `tag` は、[`tag`](api.ja.md#tag)にある。
 
 ### ローカル操作コマンド共通
@@ -162,6 +167,28 @@ osmia import --addr 127.0.0.1:17600 -f seed.jsonl
 * **入力の検証と上限：** 先頭の開始の行がない場合、形式が不正な場合、1 行が `64 MiB` を超える場合、または末尾の完了の行を読む前に入力が終わった場合は、終了コード `1` のエラーとする。パイプ（`osmia export | osmia import`）で前段の `osmia export` が途中で失敗した場合も、完了の行がないため必ず非ゼロで終了する。
 * **適用の順序と途中失敗：** 定義を DDL の一括トランザクションで作成し（テーブル間の相互の `Nullable` リンクは同じ DDL トランザクション内の `ALTER TABLE ... ADD COLUMN` で作成する。[変更できるもの](schema-changes.ja.md#変更できるもの)）、一時停止していた Consumer と Schedule を `Control` で一時停止にしたうえで、記録の表・共有テーブル・各テナントの行を[大きさと時間の上限](limits.ja.md#大きさと時間の上限)に収まる塊に分けて一括トランザクション（パラメータ付き `INSERT` / `UPDATE` と構造化 `AppendBatch`）で書き込む。複数のトランザクションに分けて実行するため、途中で失敗した場合は即座に終了コード `1` で終了し、それまでに確定した定義や行は残る。やり直す場合は、空の DB に対して最初から実行し直す。
 * **必要な権限：** ロールまたは `GRANT` を含む場合は `admin` ロールを要する。それ以外の場合は、含まれる定義を作成する権限、一時停止の運用制御を行う権限、対象のテーブルへの `INSERT`（循環する `Nullable` リンクがある場合は `UPDATE` も）の権限、およびテナントの行を含む場合は `ANY TENANT` 権限を要する。
+
+## `osmia ready`
+
+```sh
+# ローカルで待ち受けているサーバーの準備完了を確かめる
+osmia ready
+
+# アドレスとプライベート CA を指定して確かめる
+osmia ready --addr 10.0.0.11:7600 --tls-ca /etc/osmia/ca.crt
+```
+
+```yaml
+# Docker Compose（シェルや curl のない最小イメージでは CMD 配列形式で指定する）
+healthcheck:
+  test: ["CMD", "osmia", "ready"]
+```
+
+稼働中のサーバーの [`/readyz`](operations.ja.md#エンドポイントと認証) に HTTP（または HTTPS）の `GET` を送り、このノードがリクエストを受け付けられる状態かを終了コードで返す（実装する Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）。コンテナ内部でコマンドを実行するヘルスチェック（Docker Compose や ALB なしのコンテナ実行基盤）や、起動待ちスクリプトで使う。
+
+* **応答と終了コード：** ステータスコード `200` が返った場合は、`--format` の値にかかわらず標準出力にも標準エラー出力にも何も書かずに終了コード `0` で終了する。`200` 以外の応答（起動中の `503` や `3xx` のリダイレクトを含む）、接続の失敗、TLS 証明書の検証の失敗、または時間切れの場合は、理由を標準エラー出力へ書いて終了コード `1` で終了する。リダイレクトには従わない。
+* **時間切れ：** 1 回の確認は、接続から応答を受け取るまでで 5 秒で打ち切る。
+* **接続先とオプション：** `--addr`、`--tls-ca`、`--insecure` は[リモート操作コマンド共通](#リモート操作コマンド共通)に従う。`/readyz` は認証を要しないため、`--token`（`OSMIA_TOKEN`）と `--tag`（`OSMIA_TAG`）が指定されていてもリクエストには送らない（同じ環境変数を設定したまま後続の `osmia migrate up` などの前段で呼び出せるよう、エラーにはしない）。ノード全体を確かめるコマンドであるため、`--tenant`（`OSMIA_TENANT`）を指定した場合は終了コード `3` のエラーとする。独自フラグやフラグでない引数も終了コード `3` のエラーとする。
 
 ## `osmia version`
 

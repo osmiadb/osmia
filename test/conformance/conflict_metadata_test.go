@@ -3,9 +3,11 @@ package conformance
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // The tests in this file make a transaction conflict on a chosen read, and
@@ -132,11 +134,13 @@ func TestTxConflictOfABatchNamesTheReadAndItsStatement(t *testing.T) {
 	})
 }
 
-// A long batch whose structured AppendBatch or structured Emit used a
-// definition that a DDL statement changes in each of its runs gets
-// TX_CONFLICT. Its metadata names the definition, and the index of the
-// AppendBatch in appendIndex or of the Emit in emitIndex, as it names the
-// statement of a read in stepIndex.
+// A long batch that conflicts in each of its runs on a read of a structured
+// AppendBatch or of a structured Emit gets TX_CONFLICT. Its metadata has
+// the index of the AppendBatch in appendIndex or of the Emit in emitIndex,
+// in place of stepIndex, and names the read as for a statement. Here the
+// AppendBatch used a definition that DDL changes in each run, and the Emit
+// read that no event has its name, and another batch emits an event with
+// the name in each run.
 func TestTxConflictOfABatchNamesTheStructuredFieldOfTheRead(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -157,22 +161,28 @@ func TestTxConflictOfABatchNamesTheStructuredFieldOfTheRead(t *testing.T) {
 				Appends:    []*osmiav1.AppendBatch{appendBatch("other", []string{"at", "n"}, row), appendBatch("facts", []string{"at", "n"}, row)},
 				Emits:      []*osmiav1.EmitMutation{{Stream: "quiet", Type: "a"}},
 			}
-			got, _ := r.conflictEachRunWith(t, first, func(i int) *osmiav1.ExecuteTxRequest {
-				return sqlBatch(fmt.Sprintf("ALTER TABLE facts ALTER COLUMN code SET DEFAULT 'd%d'", i))
+			got, _ := r.conflictEachRunWith(t, first, func(i int) {
+				r.cl.execDDL(t, sqlStep(fmt.Sprintf("ALTER TABLE facts ALTER COLUMN code SET DEFAULT 'd%d'", i)))
 			})
 			wantError(t, "the long batch whose AppendBatch keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT",
 				map[string]string{"objectType": "table", "objectName": "public.facts", "appendIndex": "1"})
 
+			after := &osmiav1.EmitMutation_VisibleAfter{VisibleAfter: durationpb.New(time.Hour)}
 			second := &osmiav1.ExecuteTxRequest{
 				Statements: []*osmiav1.SqlStep{sqlStep("SELECT n FROM w WHERE id = 1")},
 				Appends:    []*osmiav1.AppendBatch{appendBatch("other", []string{"at", "n"}, row)},
-				Emits:      []*osmiav1.EmitMutation{{Stream: "quiet", Type: "a"}, {Stream: "s", Type: "b"}},
+				Emits: []*osmiav1.EmitMutation{
+					{Stream: "quiet", Type: "a"},
+					{Stream: "s", Type: "b", Visibility: after, Name: "n", OnConflict: osmiav1.EmitMutation_ON_CONFLICT_IGNORE},
+				},
 			}
-			got, _ = r.conflictEachRunWith(t, second, func(i int) *osmiav1.ExecuteTxRequest {
-				return sqlBatch(fmt.Sprintf("ALTER STREAM s SET (max_age = '%d hours')", i+1))
+			got, _ = r.conflictEachRunWith(t, second, func(int) {
+				r.cl.batch(t, sqlStep("EMIT INTO s TYPE 'x' PAYLOAD CAST('' AS BYTES) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
+				r.cl.batch(t, sqlStep("CANCEL (SELECT receipt FROM scheduled_events(s))"))
 			})
-			wantError(t, "the long batch whose Emit keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT",
-				map[string]string{"objectType": "stream", "objectName": "public.s", "emitIndex": "1"})
+			if got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" || got.metadata["emitIndex"] != "1" || got.metadata["stepIndex"] != "" || got.metadata["appendIndex"] != "" {
+				t.Errorf("the long batch whose Emit keeps conflicting = %v, want TX_CONFLICT with the emitIndex 1 alone of the indexes", got)
+			}
 		},
 	})
 }

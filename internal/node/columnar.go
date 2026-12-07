@@ -502,7 +502,11 @@ func columnarAlters(sh *shardUnit, mutations []logentry.Mutation) ([]logentry.Mu
 		if err != nil {
 			return nil, err
 		}
-		if was, _ := columnarAlter(old, old); len(a.DroppedColumnIDs) == 0 && reflect.DeepEqual(a.Columns, was.Columns) {
+		was, err := columnarAlter(old, old)
+		if err != nil {
+			return nil, err
+		}
+		if len(a.DroppedColumnIDs) == 0 && reflect.DeepEqual(a.Columns, was.Columns) {
 			continue
 		}
 		out = append(out, a)

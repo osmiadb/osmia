@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -353,5 +354,54 @@ func TestTheDigestStaysAcrossTheStepsAfterAChangeOfTheColumns(t *testing.T) {
 	}}}}, alterHistory[len(alterHistory)-1])
 	if digest(t, other) == digest(t, plain) {
 		t.Errorf("another value of the rows from before a column does not change the digest")
+	}
+}
+
+// TestAnEmptyValueOfTheRowsBeforeAColumnStaysAcrossTheSteps adds a STRING
+// column and a BYTES column whose rows from before them hold the empty
+// value, through entries that the encoding gives back with no payload, and
+// drops a column, so that the rows from before them are in parts that a
+// rewrite and a merge write again. The rows from before the columns hold
+// the empty values, not NULL, before and after the steps, and the digest
+// stays.
+func TestAnEmptyValueOfTheRowsBeforeAColumnStaysAcrossTheSteps(t *testing.T) {
+	kindBytes := uint8(internalv1.TypeKind_TYPE_KIND_BYTES)
+	var entries []entry
+	for i := range 4 {
+		entries = append(entries, entry{t0, []logentry.Mutation{appendWith("a", uint64(i+1), int64(i), []uint32{1, 2}, map[uint32][]byte{2: []byte("two")})}})
+	}
+	entries = append(entries, entry{t0.Add(time.Second), []logentry.Mutation{logentry.ColumnarAlterTable{TableID: 7, DroppedColumnIDs: []uint32{2}, Columns: []logentry.ColumnarAlterColumn{
+		{ColumnID: 1, Kind: kindTimestamp},
+		{ColumnID: 3, Kind: kindString, HasOriginDefault: true, OriginDefault: []byte{}},
+		{ColumnID: 5, Kind: kindBytes, HasOriginDefault: true, OriginDefault: []byte{}},
+	}}}})
+	busy := newMachine(t)
+	for _, e := range entries {
+		applyAll(t, busy, e)
+		if err := busy.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+	}
+	plain := build(t, entries...)
+	empty := fmt.Sprintf("%q", field(field(nil, 3, nil), 5, nil))
+	check := func(when string) {
+		t.Helper()
+		for _, v := range valuesAt(t, busy) {
+			if !strings.HasSuffix(v, empty[1:]) {
+				t.Errorf("%s, a row from before the columns reads %s, want it to end with the empty values %s", when, v, empty)
+			}
+		}
+	}
+	check("before the steps")
+	before := digest(t, busy)
+	if n := runSteps(t, busy); n == 0 {
+		t.Fatalf("no step ran")
+	}
+	check("after the steps")
+	if got := digest(t, busy); got != before {
+		t.Errorf("the steps change the digest from %s to %s", before, got)
+	}
+	if got, want := digest(t, busy), digest(t, plain); got != want {
+		t.Errorf("the Machine with the steps has the digest %s, want %s", got, want)
 	}
 }

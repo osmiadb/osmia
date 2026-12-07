@@ -155,30 +155,34 @@ func (e *erasureServer) stepBytes(t *testing.T, kind string) float64 {
 
 // A row that was in an Append-Only table when ADD COLUMN added a column
 // holds the value of the DEFAULT of the column, in the rows of a .cpart file
-// and of the memory alike, and a row that an append gives NULL in the
-// column holds NULL. The values stay the same after the flushes and the
-// merges of the rows, and after a restart.
+// and of the memory alike, also an empty STRING or BYTES, and a row that an
+// append gives NULL in the column holds NULL. The values stay the same after
+// a merge and a rewrite write the rows again, and after a restart.
 func TestTheRowsFromBeforeAColumnHoldItsDefaultAndANullStaysNull(t *testing.T) {
 	parallel(t)
 	e := startErasureServer(t)
 	e.cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE logs (at TIMESTAMP, body BYTES, note STRING, TIME INDEX (at))"))
 	before := e.appendRows(t, "logs", "", erasureDay, erasureFlushRows)
+	other := e.appendRows(t, "logs", "", erasureDay.Add(24*time.Hour), erasureFlushRows)
 	e.checkStored(t, "the rows before the columns", before)
+	e.checkStored(t, "the rows of another day before the columns", other)
 	e.appendRecent(t, "logs", "", erasureDay)
-	merged := e.stepBytes(t, "merge")
+	merged, rewritten := e.stepBytes(t, "merge"), e.stepBytes(t, "rewrite")
 	e.cl.execDDL(t,
 		sqlStep("ALTER TABLE logs ADD COLUMN size INT64 DEFAULT 5"),
-		sqlStep("ALTER TABLE logs ADD COLUMN memo Nullable(STRING) DEFAULT 'm'"))
+		sqlStep("ALTER TABLE logs ADD COLUMN memo Nullable(STRING) DEFAULT 'm'"),
+		sqlStep("ALTER TABLE logs ADD COLUMN e STRING DEFAULT ''"),
+		sqlStep("ALTER TABLE logs ADD COLUMN eb BYTES DEFAULT X''"))
 	x := "x"
 	e.appendWide(t, erasureDay, erasureFlushRows/2, 7, nil)
 	e.appendWide(t, erasureDay, erasureFlushRows/2, 7, &x)
-	columns := []*osmiav1.Column{{Name: "size", Type: "INT64"}, {Name: "memo", Type: "Nullable(STRING)"}, {Name: "n", Type: "INT64"}}
+	columns := []*osmiav1.Column{{Name: "size", Type: "INT64"}, {Name: "memo", Type: "Nullable(STRING)"}, {Name: "e", Type: "STRING"}, {Name: "eb", Type: "BYTES"}, {Name: "n", Type: "INT64"}}
 	want := []*osmiav1.Row{
-		values(int64Value(5), stringValue("m"), int64Value(erasureFlushRows+recentRows)),
-		values(int64Value(7), nullValue(), int64Value(erasureFlushRows/2)),
-		values(int64Value(7), stringValue("x"), int64Value(erasureFlushRows/2)),
+		values(int64Value(5), stringValue("m"), stringValue(""), bytesValue(), int64Value(2*erasureFlushRows+recentRows)),
+		values(int64Value(7), nullValue(), stringValue(""), bytesValue(), int64Value(erasureFlushRows/2)),
+		values(int64Value(7), stringValue("x"), stringValue(""), bytesValue(), int64Value(erasureFlushRows/2)),
 	}
-	const sql = "SELECT size, memo, count(*) AS n FROM logs GROUP BY size, memo"
+	const sql = "SELECT size, memo, e, eb, count(*) AS n FROM logs GROUP BY size, memo, e, eb"
 	e.cl.checkBoth(t, sql, nil, columns, want, false)
 	deadline := osClock.Now().Add(erasurePatience)
 	for e.stepBytes(t, "merge") == merged {
@@ -188,6 +192,13 @@ func TestTheRowsFromBeforeAColumnHoldItsDefaultAndANullStaysNull(t *testing.T) {
 		pause(t, 20*time.Millisecond)
 	}
 	e.checkpointed(t)
+	e.cl.checkBoth(t, sql, nil, columns, want, false)
+	e.cl.execDDL(t, sqlStep("ALTER TABLE logs DROP COLUMN note"))
+	e.cl.checkBoth(t, sql, nil, columns, want, false)
+	e.awaitGauge(t, "osmia_columnar_deleted_data_parts", 0)
+	if e.stepBytes(t, "rewrite") == rewritten {
+		t.Fatalf("no rewrite of the rows before the columns ran after DROP COLUMN")
+	}
 	e.cl.checkBoth(t, sql, nil, columns, want, false)
 	e.stop(t)
 	e.start(t)

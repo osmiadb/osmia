@@ -130,11 +130,36 @@ func (m *mark) deletes(key dayKey, r *Row) bool {
 
 // memView is a MemPart as a version holds it: its rows up to the length of
 // the version, and the hash of the part that a flush wrote them to, when
-// the version is the one before the KV Store holds that part.
+// the version is the one before the KV Store holds that part. The version
+// before the write of an entry that changes the columns of the table holds
+// the rows before the change, with the change in alters.
 type memView struct {
 	part    *memPart
 	flushed bool
 	into    fileHash
+	alters  []memAlter
+}
+
+// memAlter is a change of the columns of the table of a MemPart at the LSN
+// lsn, as the version before the write of its entry holds it: the change
+// drops the fields of the columns of gone from the rows before it, and adds
+// the fields adds, as it did to the rows of head.
+type memAlter struct {
+	lsn  uint64
+	gone map[uint32]bool
+	adds []field
+}
+
+// value returns the value of the row r of mv as a snapshot at lsn reads it:
+// with each change of mv at lsn or before it, after r.
+func (mv *memView) value(r *Row, lsn uint64) []byte {
+	v := r.Value
+	for _, a := range mv.alters {
+		if a.lsn <= lsn && r.LSN < a.lsn {
+			v = alterValue(v, a.gone, a.adds)
+		}
+	}
+	return v
 }
 
 // version is the state of the MemParts that a snapshot reads, with the

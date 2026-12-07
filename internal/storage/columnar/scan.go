@@ -194,9 +194,9 @@ func (sn *Snapshot) ScanBatches(table uint64, o ScanOptions, fn func([]Row) erro
 			}
 			parts = append(parts, p)
 		}
-		var mem []Row
+		var mem *memView
 		if mv, ok := sn.v.mem[dayKey{table: table, day: day}]; ok && (!mv.flushed || !hashes[mv.into]) {
-			mem = mv.part.rows
+			mem = &mv
 		}
 		if err := sc.scanDay(day, parts, mem); err != nil {
 			return err
@@ -433,9 +433,9 @@ func (sc *scanner) choose(rows []Row) ([]int, error) {
 	return out, nil
 }
 
-// scanDay merges the rows of the parts of the day day and of the rows mem
-// of its MemPart, in the order of a part, or in the reverse order.
-func (sc *scanner) scanDay(day int32, parts []PartInfo, mem []Row) error {
+// scanDay merges the rows of the parts of the day day and of its MemPart
+// mem, which can be nil, in the order of a part, or in the reverse order.
+func (sc *scanner) scanDay(day int32, parts []PartInfo, mem *memView) error {
 	var srcs []rowSource
 	defer func() {
 		for _, s := range srcs {
@@ -445,7 +445,7 @@ func (sc *scanner) scanDay(day int32, parts []PartInfo, mem []Row) error {
 	for i := range parts {
 		srcs = append(srcs, newPartSource(sc.sn, parts[i], sc.o, sc.layout, sc.tombs, sc.want, sc.filter, sc.keeper(day), sc.choose))
 	}
-	if len(mem) > 0 {
+	if mem != nil && len(mem.part.rows) > 0 {
 		s, err := sc.memSource(day, mem)
 		if err != nil {
 			return err
@@ -460,15 +460,18 @@ func (sc *scanner) keeper(day int32) func(*Row) bool {
 	return func(r *Row) bool { return sc.keeps(day, r) }
 }
 
-// memSource returns the source of the rows mem of the MemPart of the day
-// day that the snapshot reads and the scan keeps, in the order of the scan.
-func (sc *scanner) memSource(day int32, mem []Row) (rowSource, error) {
+// memSource returns the source of the rows of the MemPart mem of the day
+// day that the snapshot reads and the scan keeps, in the order of the scan,
+// with their values at the LSN of the snapshot.
+func (sc *scanner) memSource(day int32, mem *memView) (rowSource, error) {
 	k := dayKey{table: sc.table, day: day}
 	var rows []Row
-	for i := range mem {
-		r := &mem[i]
+	for i := range mem.part.rows {
+		r := &mem.part.rows[i]
 		if sc.sn.v.visible(k, r, sc.sn.lsn) && sc.keeps(day, r) {
-			rows = append(rows, *r)
+			row := *r
+			row.Value = mem.value(r, sc.sn.lsn)
+			rows = append(rows, row)
 		}
 	}
 	rows = sortedRows(rows)

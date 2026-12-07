@@ -741,7 +741,8 @@ func TestAScanSkipsRowGroupsByTheirZoneMapsAndFilters(t *testing.T) {
 func appendVarint(v int64) []byte { return timePayload(v) }
 
 // TestASnapshotAroundTheWriteOfAnEntryReadsOneState applies entries that
-// append, delete, expire, and flush, and takes snapshots at the two points
+// append, delete, expire, change the columns, and flush, and takes
+// snapshots at the two points
 // around the write of the batch of each entry: the version before the
 // write with the view of the KV Store before it, and the same version with
 // the view after it. The first reads the state before the entry, and the
@@ -752,9 +753,12 @@ func TestASnapshotAroundTheWriteOfAnEntryReadsOneState(t *testing.T) {
 	defer e.close()
 	md := newModel()
 	day := int32(20000)
+	five := int64(5)
 	entries := [][]logentry.Mutation{
-		{appendOf(1, "a", 1, testRow{time: micros(day, 1)}, testRow{time: micros(day, 2)})},
-		{appendOf(1, "b", 1, testRow{time: micros(day, 3)})},
+		{appendOf(1, "a", 1, testRow{time: micros(day, 1), s: "dropped"}, testRow{time: micros(day, 2)})},
+		{appendOf(1, "b", 1, testRow{time: micros(day, 3), s: "dropped"})},
+		{alterOf(1, []uint32{3}, map[uint32]bool{6: true}, int64Column(8, &five))},
+		{alterOf(1, []uint32{3, 4}, map[uint32]bool{6: true}, int64Column(8, &five), logentry.ColumnarAlterColumn{ColumnID: 9, Kind: kindString, HasOriginDefault: true, OriginDefault: nil})},
 		{logentry.ColumnarDelete{TableID: 1, HasTenant: true, Tenant: "a"}, appendOf(1, "a", 3, testRow{time: micros(day, 4)})},
 		{logentry.ExpireColumnarParts{TableID: 1, Partitions: []logentry.ExpiredPartition{{PartitionDay: day, MaxTimestamp: micros(day, 3)}}}},
 		{appendOf(1, "c", 1, testRow{time: micros(day, 5), s: string(make([]byte, 3000))})},
@@ -778,6 +782,8 @@ func TestASnapshotAroundTheWriteOfAnEntryReadsOneState(t *testing.T) {
 				txn.Delete(m)
 			case logentry.ExpireColumnarParts:
 				txn.Expire(m)
+			case logentry.ColumnarAlterTable:
+				txn.Alter(m)
 			}
 		}
 		if err := txn.Finish(false); err != nil {

@@ -106,6 +106,9 @@
 //     their LSN, which the view before the write does not read.
 //   - It holds the rows that the entry deletes, with a mark of the deletion
 //     at its LSN, which hides them from the view after the write only.
+//   - It holds the rows of a MemPart before a change of the columns of its
+//     table, with the change, which reshapes them for the view after the
+//     write only.
 //   - It holds the rows of each MemPart that the entry flushes, with the
 //     hash of its part: a snapshot reads them when its view names no such
 //     part, and the part when it does.

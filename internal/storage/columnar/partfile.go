@@ -333,7 +333,8 @@ func rowsOf(h *header, d *rowGroupData, rs *reshape, want func(id uint32) bool) 
 // rowsAt returns the rows at the indexes idx of the row group data d of a
 // part with the header h, with the reshape rs: the payloads of the columns
 // of rs that want takes in their values. d holds the columns of the part
-// that the reshape keeps and want takes.
+// that the reshape keeps and want takes, with nil for NULL. A column that
+// the reshape adds holds its value in each row, also an empty one.
 func rowsAt(h *header, d *rowGroupData, idx []int, rs *reshape, want func(id uint32) bool) []Row {
 	rows := make([]Row, len(idx))
 	for k, i := range idx {
@@ -343,12 +344,12 @@ func rowsAt(h *header, d *rowGroupData, idx []int, rs *reshape, want func(id uin
 			if !want(c.ID) {
 				continue
 			}
-			p := rs.origins[n]
-			if j := rs.at[n]; j >= 0 {
-				p = d.cols[j][i]
-			}
-			if p != nil {
-				v = appendField(v, c.ID, p)
+			j := rs.at[n]
+			switch {
+			case j < 0:
+				v = appendField(v, c.ID, rs.origins[n])
+			case d.cols[j][i] != nil:
+				v = appendField(v, c.ID, d.cols[j][i])
 			}
 		}
 		r.Value = v

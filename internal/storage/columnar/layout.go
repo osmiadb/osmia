@@ -163,8 +163,9 @@ type reshape struct {
 	// adds.
 	cols []Column
 	// at holds, for each of cols, the index of the column in the header of
-	// the part, or -1 for a column that the reshape adds, whose payload is
-	// in origins.
+	// the part, or -1 for a column that the reshape adds: a column whose
+	// rows from before it hold a value, whose payload is in origins and can
+	// be empty.
 	at      []int
 	origins [][]byte
 	// dropped holds, by the index of the header, the columns that the

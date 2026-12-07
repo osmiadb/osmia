@@ -117,6 +117,10 @@ type Txn struct {
 	// deletion removes, which the marks hide from the snapshots at lsn.
 	pre   map[dayKey]*memPart
 	marks []mark
+	// alters holds the changes of the columns of the Txn of each MemPart of
+	// pre, which the version before the write applies to its rows for the
+	// snapshots at the LSN of the Txn.
+	alters map[dayKey][]memAlter
 	// writes are the writes of the keys of the KV Store, in their order.
 	writes []kvWrite
 	// added are the parts of the flush, dropped the parts that the entry
@@ -138,7 +142,7 @@ type kvWrite struct {
 // by a checkpoint at the LSN lsn of the last entry. With replay, the Txn
 // changes only the MemParts.
 func (s *Store) Begin(lsn uint64, at time.Time, replay bool) *Txn {
-	return &Txn{s: s, lsn: lsn, at: at, replay: replay, pre: map[dayKey]*memPart{}, flushed: map[dayKey]fileHash{}}
+	return &Txn{s: s, lsn: lsn, at: at, replay: replay, pre: map[dayKey]*memPart{}, alters: map[dayKey][]memAlter{}, flushed: map[dayKey]fileHash{}}
 }
 
 // keepPre keeps the MemPart k of head as the version before the write holds
@@ -328,6 +332,7 @@ func (t *Txn) Alter(a logentry.ColumnarAlterTable) {
 				adds = append(adds, field{column: c.ID, payload: c.origin})
 			}
 		}
+		t.alters[k] = append(t.alters[k], memAlter{lsn: t.lsn, gone: gone, adds: adds})
 		c := *mp
 		c.cols = l.columns()
 		c.rows = make([]Row, len(mp.rows))
@@ -575,12 +580,14 @@ func (t *Txn) Write(b KVWriter) {
 // PublishBefore publishes the version before the write of the batch of the
 // Txn: the MemParts with the new rows, the rows that the deletions remove,
 // the marks that hide those rows from the snapshots at the LSN of the Txn,
-// and the part of each MemPart of a flush. The owner holds the lock that
+// the rows before a change of the columns, with the change that the
+// snapshots at the LSN of the Txn apply to them, and the part of each
+// MemPart of a flush. The owner holds the lock that
 // orders the publications and the views of the KV Store.
 func (t *Txn) PublishBefore() {
 	mem := t.s.headMem()
 	for k, p := range t.pre {
-		mem[k] = memView{part: p.clone()}
+		mem[k] = memView{part: p.clone(), alters: t.alters[k]}
 	}
 	for k, h := range t.flushed {
 		v := mem[k]

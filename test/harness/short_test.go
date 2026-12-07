@@ -2,7 +2,6 @@ package harness_test
 
 import (
 	"flag"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -54,13 +53,13 @@ func resolveShortRunSeeds(flagVal string, newSeed func() harness.Seed) (seeds []
 // shortRunPart returns the seeds of seeds whose index modulo n is k, for
 // the part "k/n" of the flag -short-part.
 func shortRunPart(seeds []harness.Seed, part string) ([]harness.Seed, error) {
-	var k, n int
-	if _, err := fmt.Sscanf(part, "%d/%d", &k, &n); err != nil || n < 1 || k < 0 || k >= n || fmt.Sprintf("%d/%d", k, n) != part {
-		return nil, fmt.Errorf("the part %q of the short run is not k/n with 0 <= k < n", part)
+	p, err := harness.ParseFaultPart(part)
+	if err != nil {
+		return nil, err
 	}
 	var out []harness.Seed
 	for i, s := range seeds {
-		if i%n == k {
+		if i%p.Total == p.Index {
 			out = append(out, s)
 		}
 	}
@@ -207,7 +206,14 @@ func reportViolations(t *testing.T, res *harness.Result) {
 // each violation.
 func runFaults(t *testing.T, seed harness.Seed, size harness.Size) *harness.FaultReport {
 	t.Helper()
-	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: seed, Root: keepRoot(), Size: size})
+	return runFaultsPart(t, seed, size, harness.FaultPart{})
+}
+
+// runFaultsPart runs part of the faults of size with the seed, and fails the
+// test on each violation.
+func runFaultsPart(t *testing.T, seed harness.Seed, size harness.Size, part harness.FaultPart) *harness.FaultReport {
+	t.Helper()
+	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: seed, Root: keepRoot(), Size: size, Part: part})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
 )
 
@@ -182,4 +183,55 @@ func TestEnoughEndsTheRunsOfTheFaults(t *testing.T) {
 	if rep.Runs != 2 || calls != 2 {
 		t.Errorf("the run of the faults ran %d runs, and asked Enough %d times, want 2 and 2", rep.Runs, calls)
 	}
+}
+
+func TestRunFaultsRefusesAnInvalidPart(t *testing.T) {
+	for _, cfg := range []harness.FaultConfig{
+		{Size: harness.Size{Kills: 2}, Part: harness.FaultPart{Index: -1, Total: 2}},
+		{Size: harness.Size{Kills: 2}, Part: harness.FaultPart{Index: 2, Total: 2}},
+		{Size: harness.Size{Kills: 2}, Part: harness.FaultPart{Index: 1, Total: 0}},
+		{Size: harness.Size{Kills: 2}, Part: harness.FaultPart{Index: 0, Total: -1}},
+		{
+			Size:   harness.Size{Kills: 2},
+			Part:   harness.FaultPart{Index: 0, Total: 2},
+			Enough: func(*harness.Result) bool { return true },
+		},
+	} {
+		root := t.TempDir()
+		cfg.Seed, cfg.Root = 1, root
+		if rep, err := harness.RunFaults(t.Context(), cfg); err == nil {
+			t.Fatalf("RunFaults(%+v) = %+v, want an error", cfg, rep)
+		}
+		emptyDir(t, root)
+	}
+}
+
+func TestRunFaultsPartsMergeToTheWholeSize(t *testing.T) {
+	const parts = 3
+	seed := harness.Seed(19)
+	size := harness.Size{ClockJumps: 2, Disconnects: 2}
+	wantRuns := 4
+	if testport.Enabled {
+		size.CrashPoints = 1
+		size.WriteFailures = 2
+		// CrashPoints=1 runs both crash scenario kinds across parts 0 and 1.
+		wantRuns += 2 + 2
+	}
+	dir := t.TempDir()
+	for k := range parts {
+		part := harness.FaultPart{Index: k, Total: parts}
+		rep := runFaultsPart(t, seed, size, part)
+		path := fmt.Sprintf("%s/part-%d.json", dir, k)
+		if err := writeCompletionPartReport(path, seed, part, rep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	merged, gotParts, err := mergeCompletionPartReports(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotParts != parts || merged.Seed != seed || merged.Runs != wantRuns {
+		t.Fatalf("merged (%d parts, seed %s, runs %d), want (%d, %s, %d)", gotParts, merged.Seed, merged.Runs, parts, seed, wantRuns)
+	}
+	checkFaults(t, size, 1, merged.Injected, merged.Scenes)
 }

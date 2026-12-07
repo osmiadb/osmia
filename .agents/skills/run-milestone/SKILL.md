@@ -60,7 +60,7 @@ Never trust a worker's summary alone. Before approving or merging any worker PR:
 
 ## 6. Gate milestone completion
 
-* When every issue in the GitHub milestone is closed (or moved to `deferred` per [/CONTRIBUTING.md](/CONTRIBUTING.md#closing)), verify that every completion condition of the milestone in [/docs/roadmap.ja.md](/docs/roadmap.ja.md) holds and that CI (including the `judge` completion run) passes on `main`.
+* When every issue in the GitHub milestone is closed (or moved to `deferred` per [/CONTRIBUTING.md](/CONTRIBUTING.md#closing)), verify that every completion condition of the milestone in [/docs/roadmap.ja.md](/docs/roadmap.ja.md) holds, that CI passes on `main`, and that a `judge.yml` sharded completion run (`gh workflow run judge.yml --ref main -f commit=<sha>`) passes for the milestone's completion commit on `main`. Each `judge.yml` dispatch runs in its own concurrency group so subsequent merges to `main` do not cancel it.
 * Report to the maintainer: each task's outcome and PR link, any redesigned tasks or `deferred` / problem issues opened along the way, and the verification result on `main`.
 
 ## What done looks like

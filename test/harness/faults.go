@@ -280,6 +280,54 @@ func (s Size) Scenes() []string {
 	return out
 }
 
+// FaultPart selects one part of a run of the faults: part Index of Total
+// parts, with 0 <= Index < Total. The zero value runs every part.
+type FaultPart struct {
+	Index int
+	Total int
+}
+
+// String returns the part as Index/Total.
+func (p FaultPart) String() string {
+	return fmt.Sprintf("%d/%d", p.Index, p.Total)
+}
+
+// ParseFaultPart parses a part written as k/n with 0 <= k < n.
+func ParseFaultPart(text string) (FaultPart, error) {
+	var p FaultPart
+	if _, err := fmt.Sscanf(text, "%d/%d", &p.Index, &p.Total); err != nil || p.Total < 1 || p.Index < 0 || p.Index >= p.Total || p.String() != text {
+		return FaultPart{}, fmt.Errorf("the part %q is not k/n with 0 <= k < n", text)
+	}
+	return p, nil
+}
+
+func (p FaultPart) check() error {
+	if p == (FaultPart{}) {
+		return nil
+	}
+	if p.Total < 1 || p.Index < 0 || p.Index >= p.Total {
+		return fmt.Errorf("the part %s does not satisfy 0 <= Index < Total", p)
+	}
+	return nil
+}
+
+func (p FaultPart) normalized() FaultPart {
+	if p.Total == 0 {
+		return FaultPart{Index: 0, Total: 1}
+	}
+	return p
+}
+
+// partShare returns the share of total that part index of parts takes. The sum
+// of the shares over index from 0 to parts-1 equals total.
+func partShare(total, index, parts int) int {
+	q, r := total/parts, total%parts
+	if index < r {
+		return q + 1
+	}
+	return q
+}
+
 // FaultConfig is the configuration of a run of the faults.
 type FaultConfig struct {
 	// Seed decides the seed of each run, and so its load and its faults.
@@ -287,6 +335,9 @@ type FaultConfig struct {
 	// Root is the directory that holds the directories of the runs.
 	Root string
 	Size Size
+	// Part selects one part of the runs of Size. The zero value runs every
+	// part.
+	Part FaultPart
 	// Defects names the defect switches of the test-only build that the
 	// runs turn on. RunFaults turns them on in this process while it runs,
 	// for the runs in this process, and turns them off before it returns.
@@ -349,36 +400,8 @@ func faultSeed(s Seed, f, i int) Seed {
 	return Seed(rand.New(rand.NewPCG(uint64(s), StreamFaults<<40|uint64(f)<<32|uint64(i))).Uint64())
 }
 
-// RunFaults runs the faults of cfg.Size, each in a run of its own, or fewer
-// when cfg.Enough ends them, and returns the record of all of them. The seed
-// of each run comes from cfg.Seed. A run that finds a violation is kept in
-// its directory under cfg.Root, and is in FaultReport.Failed.
-//
-// RunFaults returns an error when it cannot run a run or check it, which is
-// a defect in the harness or in its environment.
-func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
-	if err := cfg.Size.check(); err != nil {
-		return nil, err
-	}
-	if err := checkDefects(cfg.Defects); err != nil {
-		return nil, err
-	}
-	for _, name := range cfg.Defects {
-		testport.SetDefect(name, true)
-	}
-	defer func() {
-		for _, name := range cfg.Defects {
-			testport.SetDefect(name, false)
-		}
-	}()
-	parallel := cfg.Size.Parallel
-	if parallel == 0 {
-		parallel = runtime.GOMAXPROCS(0)
-	}
-	rep := &FaultReport{Seed: cfg.Seed, Injected: map[string]int{}, Scenes: Scenes{}}
-	for _, name := range FaultNames {
-		rep.Injected[name] = 0
-	}
+// planFaultRuns returns the non-crash-point runs of cfg, filtered to cfg.Part.
+func planFaultRuns(cfg FaultConfig) []faultRun {
 	var runs []faultRun
 	add := func(f int, n int) {
 		vs := faultVariants(FaultNames[f])
@@ -401,6 +424,57 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 	add(3, cfg.Size.Corruptions)
 	add(4, cfg.Size.ClockJumps)
 	add(5, cfg.Size.Disconnects)
+	part := cfg.Part.normalized()
+	if part.Total > 1 {
+		var partRuns []faultRun
+		for i, fr := range runs {
+			if i%part.Total == part.Index {
+				partRuns = append(partRuns, fr)
+			}
+		}
+		runs = partRuns
+	}
+	return runs
+}
+
+// RunFaults runs the faults of cfg.Size, each in a run of its own, or fewer
+// when cfg.Enough ends them, and returns the record of all of them. The seed
+// of each run comes from cfg.Seed. A run that finds a violation is kept in
+// its directory under cfg.Root, and is in FaultReport.Failed.
+//
+// RunFaults returns an error when it cannot run a run or check it, which is
+// a defect in the harness or in its environment.
+func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
+	if err := cfg.Size.check(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Part.check(); err != nil {
+		return nil, err
+	}
+	if cfg.Enough != nil && cfg.Part.Total > 1 {
+		return nil, errors.New("a run of a part of the faults cannot stop early with Enough")
+	}
+	if err := checkDefects(cfg.Defects); err != nil {
+		return nil, err
+	}
+	for _, name := range cfg.Defects {
+		testport.SetDefect(name, true)
+	}
+	defer func() {
+		for _, name := range cfg.Defects {
+			testport.SetDefect(name, false)
+		}
+	}()
+	parallel := cfg.Size.Parallel
+	if parallel == 0 {
+		parallel = runtime.GOMAXPROCS(0)
+	}
+	rep := &FaultReport{Seed: cfg.Seed, Injected: map[string]int{}, Scenes: Scenes{}}
+	for _, name := range FaultNames {
+		rep.Injected[name] = 0
+	}
+	part := cfg.Part.normalized()
+	runs := planFaultRuns(cfg)
 
 	var mu sync.Mutex
 	var enough atomic.Bool
@@ -426,7 +500,8 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 			kinds = append(kinds, k)
 		}
 	}
-	for i := 0; cfg.Size.CrashPoints > 0 && len(kinds) > 0 && !enough.Load() && (rep.Injected[FaultCrashPoint] < cfg.Size.CrashPoints || i < len(kinds)); i++ {
+	crashTarget := partShare(cfg.Size.CrashPoints, part.Index, part.Total)
+	for i := part.Index; cfg.Size.CrashPoints > 0 && len(kinds) > 0 && !enough.Load() && (rep.Injected[FaultCrashPoint] < crashTarget || i < len(kinds)); i += part.Total {
 		k := kinds[i%len(kinds)]
 		fr := faultRun{fault: FaultCrashPoint, variant: k, seed: faultSeed(cfg.Seed, 1, i), name: crashKinds[k].name}
 		res, points, err := crashKinds[k].run(ctx, cfg.Root, fr.seed, parallel, cfg.Defects)

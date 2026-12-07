@@ -318,3 +318,162 @@ func TestADropOfAnIndexOrAConstraintLetsABatchInProgressCommit(t *testing.T) {
 		},
 	})
 }
+
+// An interactive transaction that read and wrote a table by its old names
+// commits across RENAME TO and RENAME COLUMN, and later queries see its
+// rows under the new names.
+func TestARenameLetsAnInteractiveTransactionInProgressCommit(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		marksSetUp(t, cl)
+		tx := cl.begin(t, &osmiav1.BeginTx{})
+		tx.run(t, sqlStep("SELECT b, c FROM marks WHERE id = 1"))
+		tx.run(t, sqlStep("INSERT INTO marks (id, b, c) VALUES (2, 'b', 20)"))
+		tx.run(t, sqlStep("INSERT INTO pins (id, mark) VALUES (2, 2)"))
+		cl.execDDL(t, sqlStep("ALTER TABLE marks RENAME TO notes"), sqlStep("ALTER TABLE notes RENAME COLUMN c TO cc"))
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx across RENAME = %v, want committed", got)
+		}
+		cl.checkBoth(t, "SELECT p.id, p.mark.cc AS cc FROM pins AS p ORDER BY p.id", nil,
+			[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "cc", Type: "Nullable(INT64)"}},
+			[]*osmiav1.Row{values(int64Value(1), int64Value(10)), values(int64Value(2), int64Value(20))}, true)
+	}))
+}
+
+// An interactive transaction that writes rows without reading a dropped index
+// or constraint commits across DROP INDEX and DROP CONSTRAINT, and leaves no
+// dropped index or constraint rule behind.
+func TestADropOfAnIndexOrAConstraintLetsAnInteractiveTransactionCommit(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE codes (id INT64, name STRING, code STRING, PRIMARY KEY (id), INDEX (name), CONSTRAINT code_key UNIQUE (code), CONSTRAINT name_ok CHECK (name <> ''))"))
+
+		// INSERT does not read INDEX (name) or CHECK (name_ok), so it commits across dropping both.
+		txIns := cl.begin(t, &osmiav1.BeginTx{})
+		txIns.run(t, sqlStep("INSERT INTO codes (id, name, code) VALUES (1, 'a', 'x')"))
+		cl.execDDL(t, sqlStep("ALTER TABLE codes DROP INDEX (name)"), sqlStep("ALTER TABLE codes DROP CONSTRAINT name_ok"))
+		if got := txIns.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx of INSERT across DROP INDEX and DROP CHECK = %v, want committed", got)
+		}
+
+		// UPDATE of a column outside UNIQUE (code) does not read code_key, so it commits across DROP CONSTRAINT code_key.
+		txUpd := cl.begin(t, &osmiav1.BeginTx{})
+		txUpd.run(t, sqlStep("UPDATE codes SET name = 'b' WHERE id = 1"))
+		cl.execDDL(t, sqlStep("ALTER TABLE codes DROP CONSTRAINT code_key"))
+		if got := txUpd.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx of UPDATE across DROP UNIQUE = %v, want committed", got)
+		}
+
+		cl.batch(t, sqlStep("INSERT INTO codes (id, name, code) VALUES (2, 'b', 'x'), (3, '', 'y')"))
+		cl.checkBoth(t, "SELECT id FROM codes WHERE name = 'b' OR code = 'x' ORDER BY id", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}},
+			[]*osmiav1.Row{values(int64Value(1)), values(int64Value(2))}, true)
+	}))
+}
+
+// An interactive transaction on an Append-Only table commits across ADD
+// COLUMN (taking the commit-time DEFAULT), RENAME COLUMN, RENAME TO, SET
+// TTL, and DROP INDEX. When it reads a time range and writes, dropping a
+// filter index does not weaken TIME_INDEX conflict detection against a
+// concurrent insert in that range. Across DROP COLUMN, an interactive
+// transaction that read the column (by name or through *) and wrote fails
+// with TX_CONFLICT naming the table, one that wrote the column fails with
+// OBJECT_NOT_FOUND naming the column, and one that only read or neither read
+// nor wrote the column commits.
+func TestAnInteractiveTransactionAcrossChangesOfAnAppendOnlyTable(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t,
+			sqlStep("CREATE APPEND ONLY TABLE facts (at TIMESTAMP, n Nullable(INT64), code STRING DEFAULT 'c', TIME INDEX (at), INDEX (code))"),
+			sqlStep(createSeen),
+		)
+		now := osClock.Now().Unix()
+
+		// 1. ADD COLUMN + SET DEFAULT, RENAME COLUMN, SET TTL, RENAME TO:
+		// interactive INSERT commits with the commit-time DEFAULT.
+		txAdd := cl.begin(t, &osmiav1.BeginTx{})
+		txAdd.run(t, sqlStep("INSERT INTO facts (at, n) VALUES (?, 1)", epochAt(now+daySeconds)))
+		cl.execDDL(t,
+			sqlStep("ALTER TABLE facts ADD COLUMN region STRING DEFAULT 'jp'"),
+			sqlStep("ALTER TABLE facts ALTER COLUMN region SET DEFAULT 'us'"),
+			sqlStep("ALTER TABLE facts RENAME COLUMN code TO kode"),
+			sqlStep("ALTER TABLE facts SET TTL at + INTERVAL '30 days'"),
+			sqlStep("ALTER TABLE facts RENAME TO events"),
+		)
+		if got := txAdd.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx of Append-Only INSERT across DDL = %v, want committed", got)
+		}
+		cl.checkBoth(t, "SELECT n, kode, region FROM events ORDER BY n", nil,
+			[]*osmiav1.Column{{Name: "n", Type: "Nullable(INT64)"}, {Name: "kode", Type: "STRING"}, {Name: "region", Type: "STRING"}},
+			[]*osmiav1.Row{values(int64Value(1), stringValue("c"), stringValue("us"))}, true)
+
+		// 2. DROP INDEX on an Append-Only table: a non-conflicting INSERT
+		// commits, while a transaction that read a TIME_INDEX range and
+		// wrote still detects a concurrent INSERT in that range.
+		txAppend := cl.begin(t, &osmiav1.BeginTx{})
+		txAppend.run(t, sqlStep("INSERT INTO events (at, n) VALUES (?, 2)", epochAt(now+2*daySeconds)))
+
+		txRange := cl.begin(t, &osmiav1.BeginTx{})
+		txRange.run(t, sqlStep("SELECT n FROM events WHERE kode = 'c' AND at >= ?", epochAt(now)))
+		txRange.run(t, sqlStep("INSERT INTO seen (id) VALUES (1)"))
+
+		cl.execDDL(t, sqlStep("ALTER TABLE events DROP INDEX (kode)"))
+		if got := txAppend.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx of Append-Only INSERT across DROP INDEX = %v, want committed", got)
+		}
+		wantError(t, "Append-Only range read across DROP INDEX and concurrent INSERT", txRange.commit(t),
+			connect.CodeAborted, "TX_CONFLICT", readMetadata("public.events", "TIME_INDEX", "", "at", "events"))
+		seenRows(t, cl, "seen after conflicted Append-Only read")
+
+		// 3. DROP COLUMN on an Append-Only table decides interactive commits.
+		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.events"}}
+		droppedN := notFoundOf("column", "events.n")
+		for i, tc := range []struct {
+			name  string
+			steps []*osmiav1.SqlStep
+			want  failure
+		}{
+			{
+				"read and wrote",
+				[]*osmiav1.SqlStep{sqlStep("SELECT n FROM events"), sqlStep("INSERT INTO seen (id) VALUES (10)")},
+				conflict,
+			},
+			{
+				"read through * and wrote",
+				[]*osmiav1.SqlStep{sqlStep("SELECT * FROM events"), sqlStep("INSERT INTO seen (id) VALUES (11)")},
+				conflict,
+			},
+			{
+				"wrote",
+				[]*osmiav1.SqlStep{sqlStep("INSERT INTO events (at, n) VALUES (?, 99)", epochAt(now+3*daySeconds))},
+				droppedN,
+			},
+			{
+				"only read",
+				[]*osmiav1.SqlStep{sqlStep("SELECT n FROM events")},
+				failure{},
+			},
+			{
+				"neither read nor wrote",
+				[]*osmiav1.SqlStep{sqlStep("SELECT kode FROM events"), sqlStep("INSERT INTO events (at, kode) VALUES (?, 'k')", epochAt(now+4*daySeconds)), sqlStep("INSERT INTO seen (id) VALUES (12)")},
+				failure{},
+			},
+		} {
+			if i > 0 {
+				cl.execDDL(t, sqlStep("ALTER TABLE events ADD COLUMN n Nullable(INT64)"))
+			}
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			for _, st := range tc.steps {
+				tx.run(t, st)
+			}
+			cl.execDDL(t, sqlStep("ALTER TABLE events DROP COLUMN n"))
+			checkFailure(t, "Append-Only commit after "+tc.name+" a dropped column", tx.commit(t), tc.want)
+		}
+		seenRows(t, cl, "seen after Append-Only DROP COLUMN matrix", 12)
+	}))
+}

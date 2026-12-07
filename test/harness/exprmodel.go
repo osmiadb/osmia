@@ -352,7 +352,15 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 		// The other kinds of the place keep the string a STRING.
 		//exhaustive:ignore
 		switch k := want.Kind(); k {
-		case types.UUID, types.Timestamp, types.Date, types.Interval, types.JSON:
+		case types.Timestamp:
+			// In the place of a TIMESTAMP of a time zone, a time without an
+			// offset is a time on the clock of the zone.
+			t, err := timeval.ParseTimestamp(e.Text, want.Zone())
+			if err != nil {
+				return outcome{}, notRunForm("the TIMESTAMP %q in the place of %s: %v", e.Text, want, err)
+			}
+			return give(timestampOfMicros(t.Micros()), types.Of(types.Timestamp)), nil
+		case types.UUID, types.Date, types.Interval, types.JSON:
 			return typedLiteral(typedKinds[k], e.Text)
 		}
 		return give(StringValue(e.Text), types.Of(types.String)), nil

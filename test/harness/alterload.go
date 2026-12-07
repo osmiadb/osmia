@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
-// The load of a run on a server changes the definitions of five tables of
+// The load of a run on a server changes the definitions of six tables of
 // its own with ALTER TABLE, while the other workers read and write them:
 //
 //   - altA is a standard table, which the setup creates as altNames[0]
@@ -41,6 +41,14 @@ import (
 //     link into a column of the type of the key of altParent, and drops
 //     the other, so that the definition of altParent no longer lists them,
 //     and a delete of a row of altParent that they named succeeds.
+//   - altGen is a standard table with a Struct that a generated column
+//     reads a field of, and a TIMESTAMP in the time zone Asia/Tokyo. The
+//     workers update rows, which computes the generated column, write the
+//     TIMESTAMP with a string without an offset, which the zone of the
+//     column reads, and insert rows with a Struct of a shape that the
+//     changes give it at some time. ALTER TABLE adds a field to the Struct,
+//     which changes the type of a column that the generated column reads,
+//     and moves the TIMESTAMP to the time zone America/New_York.
 //   - altAppend is an Append-Only table. The workers append rows to it,
 //     with INSERT and with AppendBatch, and read it. ALTER TABLE adds
 //     columns, sets and drops its TTL, drops its index and the columns.
@@ -87,6 +95,7 @@ const (
 	altAppend = "alto"
 	altParent = "altp"
 	altChild  = "altr"
+	altGen    = "altq"
 )
 
 var altNames = [2]string{"alta", "altb"}
@@ -98,7 +107,13 @@ const (
 	createAltC = "CREATE APPEND ONLY TABLE " + altAppend + " (at TIMESTAMP, w STRING, n INT64, TIME INDEX (at), INDEX (n))"
 	createAltP = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
 	createAltR = "CREATE TABLE " + altChild + " (k INT64, p Nullable(REF(" + altParent + ")), q Nullable(REF(" + altParent + ")), PRIMARY KEY (k))"
+	createAltQ = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t Nullable(TIMESTAMP('Asia/Tokyo')), u Nullable(STRING), PRIMARY KEY (k))"
 )
+
+// altLocalTime is a time without an offset, which a write of the TIMESTAMP
+// t of altGen gives as a string: the time zone of the column at the write
+// decides the instant. Its day has no change of the clock in either zone.
+const altLocalTime = "'2026-01-15T09:00:00'"
 
 // The columns of altA that a change adds and renames: altAdded, which
 // RENAME COLUMN renames to altRenamed, and altDefault, which has a DEFAULT
@@ -171,13 +186,13 @@ var altDays = []time.Time{
 // alterCreateSteps returns the statements of the setup that create the
 // tables of the changes.
 func alterCreateSteps() []Step {
-	return []Step{{SQL: createAltA}, {SQL: createAltB}, {SQL: createAltC}, {SQL: createAltP}, {SQL: createAltR}}
+	return []Step{{SQL: createAltA}, {SQL: createAltB}, {SQL: createAltC}, {SQL: createAltP}, {SQL: createAltR}, {SQL: createAltQ}}
 }
 
 // alterSetupSteps returns the statements of the setup that insert the rows
-// of the tables of the changes: a row at each hot key of altA and of
-// altTypes, the rows altUsedKey and altUnusedKey of altTypes, a row in each
-// day of altDays of altAppend, three rows of altParent, and the rows of
+// of the tables of the changes: a row at each hot key of altA, and of
+// altTypes and altGen with the rows altUsedKey and altUnusedKey, a row in
+// each day of altDays of altAppend, three rows of altParent, and the rows of
 // altChild at its hot keys, which name them, and at altUsedKey and
 // altUnusedKey.
 func (p *planner) alterSetupSteps(rng *rand.Rand) []Step {
@@ -192,6 +207,7 @@ func (p *planner) alterSetupSteps(rng *rand.Rand) []Step {
 	steps = append(steps,
 		Step{SQL: "INSERT INTO " + altParent + " (k, w) VALUES (0, ?), (1, ?), (2, ?)", Params: []Value{p.writer(), p.writer(), p.writer()}},
 		Step{SQL: "INSERT INTO " + altChild + " (k, p, q) VALUES (0, 0, 1), (1, 1, NULL), (?, 0, NULL), (?, 0, NULL)", Params: []Value{Int64Value(altUsedKey), Int64Value(altUnusedKey)}},
+		p.altGenInsert(rng, []int64{0, 1, altUsedKey, altUnusedKey}, altStructStart),
 	)
 	return append(steps, p.altCInsert(rng))
 }
@@ -238,6 +254,24 @@ func (p *planner) altTypesInsert(rng *rand.Rand, keys []int64, shape int, with .
 	return Step{SQL: "INSERT INTO " + altTypes + " (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
+// altGenInsert returns an INSERT of rows at the keys of altGen, with a
+// Struct of the shape shape, altStructStart or altStructAdded, and with
+// altLocalTime as t.
+func (p *planner) altGenInsert(rng *rand.Rand, keys []int64, shape int) Step {
+	var tuples []string
+	var params []Value
+	for _, k := range keys {
+		tuples = append(tuples, "(?, ?, "+altLocalTime+", ?)")
+		a, b := Int64Value(int64(rng.IntN(100))), StringValue(fmt.Sprintf("q%d", k))
+		s := StructValue(a, b)
+		if shape == altStructAdded {
+			s = StructValue(a, b, NullValue())
+		}
+		params = append(params, Int64Value(k), s, StringValue(fmt.Sprintf("u%d", k)))
+	}
+	return Step{SQL: "INSERT INTO " + altGen + " (k, s, t, u) VALUES " + strings.Join(tuples, ", "), Params: params}
+}
+
 // altCRow returns the values of a row of altAppend for the columns at, w, and n.
 func (p *planner) altCRow(rng *rand.Rand) []Value {
 	p.altRows++
@@ -274,6 +308,8 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 		return p.altTypesOp(rng)
 	case 2:
 		return p.altChildOp(rng)
+	case 3:
+		return p.altGenOp(rng)
 	}
 	name := altNames[rng.IntN(len(altNames))]
 	hot := func() Value { return Int64Value(int64(rng.IntN(altHot))) }
@@ -321,9 +357,9 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 }
 
 // altPartsOpOneIn says how often a request of a worker on the tables of
-// the changes writes altTypes, two in altPartsOpOneIn, and altChild, one in
-// altPartsOpOneIn.
-const altPartsOpOneIn = 6
+// the changes writes altTypes, two in altPartsOpOneIn, and altChild and
+// altGen, one in altPartsOpOneIn each.
+const altPartsOpOneIn = 7
 
 // altTypesOp returns a request of a worker that writes altTypes, which
 // reads its random numbers from rng: an insert of a row at a key of the
@@ -361,6 +397,25 @@ func (p *planner) altChildOp(rng *rand.Rand) txOp {
 	steps := []Step{{SQL: "UPDATE " + altChild + " SET p = ? WHERE k = ?", Params: []Value{parent, Int64Value(int64(rng.IntN(altPartsHot)))}}}
 	if rng.IntN(2) == 0 {
 		steps = []Step{{SQL: "INSERT INTO " + altChild + " (k, p) VALUES (?, ?)", Params: []Value{Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), parent}}}
+	}
+	return p.altMode(rng, txOp{method: MethodExecuteTx, steps: p.marked(steps)})
+}
+
+// altGenOp returns a request of a worker that writes altGen, which reads
+// its random numbers from rng: an update of u of a hot row, which computes
+// j from s; an update of t of a hot row with altLocalTime; or an insert of
+// a row at a key of the batch alone with a Struct of one of the shapes of
+// s, and with altLocalTime.
+func (p *planner) altGenOp(rng *rand.Rand) txOp {
+	hot := Int64Value(int64(rng.IntN(altPartsHot)))
+	var steps []Step
+	switch rng.IntN(3) {
+	case 0:
+		steps = []Step{{SQL: "UPDATE " + altGen + " SET u = ? WHERE k = ?", Params: []Value{StringValue(fmt.Sprintf("u%d", rng.IntN(100))), hot}}}
+	case 1:
+		steps = []Step{{SQL: "UPDATE " + altGen + " SET t = " + altLocalTime + " WHERE k = ?", Params: []Value{hot}}}
+	default:
+		steps = []Step{p.altGenInsert(rng, []int64{uniqueKeys + (p.markers+1)*rowsPerBatch}, rng.IntN(2))}
 	}
 	return p.altMode(rng, txOp{method: MethodExecuteTx, steps: p.marked(steps)})
 }
@@ -459,6 +514,15 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "INSERT INTO " + altChild + " (k, p, q) VALUES (2, 99, 2)"}})})
 	ddl("ALTER TABLE " + altChild + " DROP COLUMN q")
 	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "DELETE FROM " + altParent + " WHERE k = 1"}})})
+	// altGen: the type of the Struct that the generated column reads, and the
+	// time zone of the TIMESTAMP.
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altGen + " ALTER COLUMN s ADD FIELD c Nullable(INT64)"},
+		[]Step{{SQL: "UPDATE " + altGen + " SET u = 'j' WHERE k = ?", Params: []Value{used}}},
+		[]Step{{SQL: "SELECT k, u FROM " + altGen + " WHERE k = ?", Params: []Value{unused}}}))
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altGen + " ALTER COLUMN t SET DATA TYPE Nullable(TIMESTAMP('America/New_York'))"},
+		[]Step{{SQL: "UPDATE " + altGen + " SET t = " + altLocalTime + " WHERE k = ?", Params: []Value{used}}},
+		[]Step{{SQL: "UPDATE " + altGen + " SET u = 'z' WHERE k = ?", Params: []Value{unused}}}))
+	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altGenInsert(rng, []int64{2}, altStructAdded)})})
 	// altA: the renames, and the drops of the index, the constraint, and
 	// the columns. The batch of two changes fails at its second.
 	b := altNames[1]
@@ -510,8 +574,8 @@ func (p *planner) straddle(a string, k int) []txOp {
 }
 
 // partStraddle returns the request of the worker of the changes for the
-// change of a part of a column of altTypes or altChild by the ALTER TABLE
-// statements
+// change of a part of a column of altTypes, altChild, or altGen by the
+// ALTER TABLE statements
 // change: a Transaction of the kind StraddleUsedPartWrite with the
 // statements used, and inside it a Transaction of the kind
 // StraddleUnusedPartWrite with the statements unused. The worker sends the
@@ -556,7 +620,7 @@ func (p *planner) indexStraddle(b string) []txOp {
 // after the load.
 func altFinalReads() []txOp {
 	var ops []txOp
-	for _, name := range []string{altNames[0], altNames[1], altTypes, altAppend, altParent, altChild} {
+	for _, name := range []string{altNames[0], altNames[1], altTypes, altAppend, altParent, altChild, altGen} {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
 	}
 	return ops

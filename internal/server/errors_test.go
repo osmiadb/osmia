@@ -22,6 +22,9 @@ func TestToListed(t *testing.T) {
 	defer cancelExpired()
 	listed := dberr.New(reasons.ObjectNotFound, "table app.users does not exist")
 	invalid := connect.NewError(connect.CodeInvalidArgument, "unmarshal message")
+	framing := connect.NewError(connect.CodeInternal, "protocol error: incomplete envelope")
+	unknownRead := connect.NewError(connect.CodeUnknown, "read enveloped message")
+	tooLarge := connect.NewError(connect.CodeResourceExhausted, "message is larger than configured max")
 	for _, tc := range []struct {
 		name string
 		ctx  context.Context
@@ -30,7 +33,11 @@ func TestToListed(t *testing.T) {
 	}{
 		{"an error of the list", context.Background(), listed, reasons.ObjectNotFound},
 		{"a request that cannot be decoded", context.Background(), &receiveError{invalid}, reasons.InvalidRequest},
+		{"a framing protocol error in Receive", context.Background(), &receiveError{framing}, reasons.InvalidRequest},
+		{"an unknown read error in Receive", context.Background(), &receiveError{unknownRead}, reasons.InvalidRequest},
+		{"a request over the read limit in Receive", context.Background(), &receiveError{tooLarge}, reasons.SizeLimitExceeded},
 		{"INVALID_ARGUMENT outside Receive", context.Background(), invalid, reasons.Internal},
+		{"INTERNAL outside Receive", context.Background(), framing, reasons.Internal},
 		{"another error", context.Background(), errors.New("defect"), reasons.Internal},
 		{"a canceled request", canceled, &receiveError{context.Canceled}, reasons.Cancelled},
 		{"a request after its deadline", expired, &receiveError{context.DeadlineExceeded}, reasons.DeadlineExceeded},

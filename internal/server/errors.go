@@ -157,14 +157,13 @@ func toListed(ctx context.Context, err error) *dberr.Error {
 	}
 	if re, ok := errors.AsType[*receiveError](err); ok {
 		// The message of a receive error can quote the request, so the error
-		// does not include it.
-		switch ce, _ := errors.AsType[*connect.Error](re); {
-		case ce == nil:
-		case ce.Code() == connect.CodeInvalidArgument:
-			return dberr.New(reasons.InvalidRequest, "the request message cannot be decoded")
-		case ce.Code() == connect.CodeResourceExhausted:
+		// does not include it. Every receive error comes from reading or
+		// decoding the client's wire stream, including framing errors that
+		// Connect reports as CodeInternal or CodeUnknown.
+		if ce, ok := errors.AsType[*connect.Error](re); ok && ce.Code() == connect.CodeResourceExhausted {
 			return requestTooLarge()
 		}
+		return dberr.New(reasons.InvalidRequest, "the request message cannot be decoded")
 	}
 	return dberr.Internal(err)
 }

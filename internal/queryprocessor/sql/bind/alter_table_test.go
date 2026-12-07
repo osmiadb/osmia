@@ -48,8 +48,8 @@ func TestEachActionOfAlterTableReadsTheDefinitionAndFailsAsUnbuilt(t *testing.T)
 	appendOnly.TimeIndexColumn = 1
 	for _, tbl := range []*catalog.Table{items(t), appendOnly} {
 		for _, sql := range alterActions {
-			var uses, reads int
-			_, err := bindIn(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads})
+			var uses, reads, snap int
+			_, err := bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
 			if got := reasonOf(err); got != reasons.Unimplemented {
 				t.Errorf("%s on a table with AppendOnly %v: %v, want UNIMPLEMENTED", sql, tbl.AppendOnly, err)
 			}

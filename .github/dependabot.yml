@@ -1,32 +1,19 @@
 version: 2
 
-# Dependabot checks GitHub Actions and Go modules once a week. Updates in each
-# ecosystem are grouped into one pull request so caches on main do not turn over
-# on every single package release.
+# Dependabot checks GitHub Actions workflows and composite actions once a week.
+# Updates are grouped into one pull request after a 7-day cooldown.
+# Go modules are updated manually or in response to govulncheck findings.
 updates:
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/go"
     schedule:
       interval: "weekly"
       day: "monday"
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns:
           - "*"
-
-  - package-ecosystem: "gomod"
-    directories:
-      - "/"
-      - "/api/go"
-      - "/sdk/go"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    groups:
-      go-dependencies:
-        patterns:
-          - "*"
-    ignore:
-      # Modules of this repository use a local replace directive before a
-      # release exists on the module proxy.
-      - dependency-name: "github.com/osmiadb/osmia/*"

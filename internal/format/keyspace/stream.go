@@ -11,54 +11,97 @@ import (
 // The keys of the kinds stream_event and stream_meta hold the state of the
 // events of a Stream on one shard. The Stream layer keeps the bytes of the
 // events at their positions, and these keys say which events the Stream
-// has, in which order, and how large they are.
+// has, which of them are visible, in which order, and how large they are.
+//
+// An event is visible or scheduled. A visible event has the three keys of
+// the visible indexes. A scheduled event, one that is committed and not
+// visible yet, has the keys of the scheduled indexes instead. When it
+// becomes visible, its keys move from the scheduled indexes to the visible
+// ones, and its bytes stay at their position.
 //
 // After its prefix, the stream ID and the tenant part, a stream_event key has
 // one byte that says what it is:
 //
-//   - 0x01, by sequence number: prefix || 0x01 || seq (8 bytes, big
-//     endian). The value is the position (8 bytes, big endian), the size (4
-//     bytes, big endian), and emitted_at in microseconds (8 bytes, big
-//     endian, two's complement).
-//   - 0x02, by time: prefix || 0x02 || emitted_at (8 bytes, ordered) || seq
-//     (8 bytes, big endian). The value is the position and the size.
-//   - 0x03, the counts of the tenant: prefix || 0x03. The value is the
-//     number of events (8 bytes), their size (8 bytes), and the visible_at
-//     (8 bytes, ordered) and the seq (8 bytes) of the oldest event.
+//   - 0x00, the counts of the tenant: prefix || 0x00. The value is a
+//     StreamTenantStats.
+//   - 0x01, the visible events by sequence number: prefix || 0x01 || seq.
+//     The value is a StreamBySeqValue.
+//   - 0x02, the visible events by emitted_at: prefix || 0x02 || emitted_at ||
+//     seq. The value is a StreamByEmittedAtValue.
+//   - 0x03, the visible events by visible_at: prefix || 0x03 || visible_at ||
+//     seq. The value is a StreamByVisibleAtValue.
+//   - 0x10, the scheduled events by event ID: prefix || 0x10 || event_id.
+//     The value is a StreamScheduled.
+//   - 0x11, the scheduled events by visible_at: prefix || 0x11 ||
+//     visible_at || seq. The value is the event ID.
+//   - 0x12, the scheduled events by name, for the events with a name:
+//     prefix || 0x12 || name. The value is the event ID.
+//   - 0x13, the scheduled events by sequence number: prefix || 0x13 || seq.
+//     The value is the event ID.
+//   - 0x14, the scheduled events by emitted_at: prefix || 0x14 || emitted_at
+//     || seq. The value is the event ID.
 //
 // After its prefix, the stream ID, a stream_meta key has one byte too:
 //
-//   - 0x00, the counts of the shard: prefix || 0x00. The value is the next
-//     sequence number (8 bytes), the number of events (8 bytes), and their
-//     size (8 bytes), all big endian.
-//   - 0x01, the oldest event of a tenant: prefix || 0x01 || visible_at (8
-//     bytes, ordered) || seq (8 bytes, big endian). The value is the tenant
-//     part of the tenant, as a stream_event key has it.
+//   - 0x00, the counts of the shard: prefix || 0x00. The value is a
+//     StreamShardStats.
+//   - 0x01, the oldest visible event of each tenant with visible events:
+//     prefix || 0x01 || visible_at || seq. The value is the tenant part.
+//   - 0x02, the next scheduled event of each tenant with scheduled events:
+//     prefix || 0x02 || visible_at || seq. The value is the tenant part.
+//   - 0x03, the lowest position of a live event of each owner of positions:
+//     prefix || 0x03 || pos || owner_kind. The value is the part of the
+//     owner. The owners are the tenants with events, of the kind
+//     StreamOwnerTenant, whose part is the tenant part.
 //
-// The ordered encoding of a time keeps the order of the values. The size of
-// an event is the size that the limits of a Stream count: the bytes of its
+// A sequence number, a position, and an event ID are 8, 8, and 16 bytes in
+// big endian order, and a time in microseconds since the Unix epoch is 8
+// bytes in the encoding that keeps the order of the values. A name has the
+// encoding of a string, which keeps the order of the names. The tenant part
+// is the tenant as a stream_event key has it. A value has its numbers in big
+// endian order, its times as two's complement, each string as its length as
+// an unsigned varint and its bytes, and each string that an event can lack,
+// such as a name, as the byte 0, or the byte 1 and the string. The size of an
+// event is the size that the limits of a Stream count: the bytes of its
 // payload and of the names and the values of its headers.
 
 // The bytes after the prefix of a key of the kind stream_event.
 const (
-	streamBySeqMark       byte = 0x01
-	streamByTimeMark      byte = 0x02
-	streamTenantStatsMark byte = 0x03
+	streamTenantStatsMark    byte = 0x00
+	streamBySeqMark          byte = 0x01
+	streamByEmittedAtMark    byte = 0x02
+	streamByVisibleAtMark    byte = 0x03
+	streamSchedByIDMark      byte = 0x10
+	streamSchedByTimeMark    byte = 0x11
+	streamSchedByNameMark    byte = 0x12
+	streamSchedBySeqMark     byte = 0x13
+	streamSchedByEmittedMark byte = 0x14
 )
 
 // The bytes after the prefix of a key of the kind stream_meta.
 const (
-	streamShardStatsMark byte = 0x00
-	streamShardAgeMark   byte = 0x01
+	streamShardStatsMark  byte = 0x00
+	streamShardAgeMark    byte = 0x01
+	streamShardSchedMark  byte = 0x02
+	streamShardMinPosMark byte = 0x03
 )
 
-// The sizes of the values of the keys of the kinds stream_event and
+// StreamOwnerKind is the kind of an owner of the positions of a Stream on a
+// shard, in a key of the lowest positions of the live events.
+type StreamOwnerKind byte
+
+// StreamOwnerTenant is the kind of a tenant with events, or of the events
+// with no tenant.
+const StreamOwnerTenant StreamOwnerKind = 0x01
+
+// The sizes of the fixed values of the keys of the kinds stream_event and
 // stream_meta.
 const (
-	streamBySeqValueSize       = 8 + 4 + 8
-	streamByTimeValueSize      = 8 + 4
-	streamTenantStatsValueSize = 8 + 8 + 8 + 8
-	streamShardStatsValueSize  = 8 + 8 + 8
+	streamBySeqValueSize       = 8 + 4 + 8 + 8
+	streamByEmittedAtValueSize = 8 + 4 + 8
+	streamEventIDValueSize     = 16
+	streamTenantStatsValueSize = 9 * 8
+	streamShardStatsValueSize  = 5 * 8
 )
 
 // streamEventKey returns the prefix of the keys of the kind stream_event of
@@ -69,6 +112,16 @@ func streamEventKey(streamID uint64, tenant Tenant, mark byte) ([]byte, error) {
 		return nil, err
 	}
 	return append(prefix, mark), nil
+}
+
+// streamEventSpan returns the range of the keys of the kind stream_event of
+// the stream and the tenant with mark after their prefix.
+func streamEventSpan(streamID uint64, tenant Tenant, mark byte) (Span, error) {
+	key, err := streamEventKey(streamID, tenant, mark)
+	if err != nil {
+		return Span{}, err
+	}
+	return prefixSpan(key), nil
 }
 
 // cutStreamEventKey reads the stream ID and the tenant of a key of the kind
@@ -85,79 +138,38 @@ func cutStreamEventKey(key []byte, mark byte, what string) (streamID uint64, ten
 	return streamID, tenant, rest[1:], nil
 }
 
-// StreamBySeqKey returns the key of the event of the stream and the tenant
-// with the sequence number seq, in the index by sequence number. It fails
-// when the tenant ID has the byte that ends a tenant ID in a key.
-func StreamBySeqKey(streamID uint64, tenant Tenant, seq uint64) ([]byte, error) {
-	key, err := streamEventKey(streamID, tenant, streamBySeqMark)
+// cutStreamMetaKey reads the stream ID of a key of the kind stream_meta, and
+// checks that mark follows it and that size bytes follow mark.
+func cutStreamMetaKey(key []byte, mark byte, size int, what string) (streamID uint64, rest []byte, err error) {
+	streamID, rest, err = DecodeStreamMetaPrefix(key)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
-	return binary.BigEndian.AppendUint64(key, seq), nil
+	if len(rest) != 1+size || rest[0] != mark {
+		return 0, nil, fmt.Errorf("decode a stream_meta key: the key is not a key %s", what)
+	}
+	return streamID, rest[1:], nil
 }
 
-// DecodeStreamBySeqKey reads a key that StreamBySeqKey made. It fails when
-// the key is not such a key, or has bytes after the sequence number.
-func DecodeStreamBySeqKey(key []byte) (streamID uint64, tenant Tenant, seq uint64, err error) {
-	streamID, tenant, rest, err := cutStreamEventKey(key, streamBySeqMark, "by sequence number")
-	if err != nil {
-		return 0, Tenant{}, 0, err
-	}
-	if len(rest) != 8 {
-		return 0, Tenant{}, 0, fmt.Errorf("decode a stream_event key: the key has %d bytes after the mark of the index by sequence number, want 8", len(rest))
-	}
-	return streamID, tenant, binary.BigEndian.Uint64(rest), nil
+// appendTimeSeq appends a time and a sequence number, as the keys by time
+// have them.
+func appendTimeSeq(key []byte, at int64, seq uint64) []byte {
+	return binary.BigEndian.AppendUint64(keyenc.AppendInt64(key, at), seq)
 }
 
-// StreamBySeqSpan returns the range of the keys of the index by sequence
-// number of the stream and the tenant. It fails as StreamBySeqKey does.
-func StreamBySeqSpan(streamID uint64, tenant Tenant) (Span, error) {
-	key, err := streamEventKey(streamID, tenant, streamBySeqMark)
-	if err != nil {
-		return Span{}, err
-	}
-	return prefixSpan(key), nil
-}
-
-// StreamByTimeKey returns the key of the event of the stream and the tenant
-// that was emitted at emittedAt, in microseconds since the Unix epoch, with
-// the sequence number seq, in the index by time. It fails as StreamBySeqKey
-// does.
-func StreamByTimeKey(streamID uint64, tenant Tenant, emittedAt int64, seq uint64) ([]byte, error) {
-	key, err := streamEventKey(streamID, tenant, streamByTimeMark)
-	if err != nil {
-		return nil, err
-	}
-	key = keyenc.AppendInt64(key, emittedAt)
-	return binary.BigEndian.AppendUint64(key, seq), nil
-}
-
-// DecodeStreamByTimeKey reads a key that StreamByTimeKey made. It fails when
-// the key is not such a key, or has bytes after the sequence number.
-func DecodeStreamByTimeKey(key []byte) (streamID uint64, tenant Tenant, emittedAt int64, seq uint64, err error) {
-	streamID, tenant, rest, err := cutStreamEventKey(key, streamByTimeMark, "by time")
-	if err != nil {
-		return 0, Tenant{}, 0, 0, err
-	}
+// decodeTimeSeq reads the bytes that appendTimeSeq appended, which are all
+// of rest.
+func decodeTimeSeq(rest []byte, what string) (at int64, seq uint64, err error) {
 	if len(rest) != 16 {
-		return 0, Tenant{}, 0, 0, fmt.Errorf("decode a stream_event key: the key has %d bytes after the mark of the index by time, want 16", len(rest))
+		return 0, 0, fmt.Errorf("decode a stream key: the key has %d bytes after the mark %s, want 16", len(rest), what)
 	}
-	emittedAt, rest, _ = keyenc.DecodeInt64(rest)
-	return streamID, tenant, emittedAt, binary.BigEndian.Uint64(rest), nil
-}
-
-// StreamByTimeSpan returns the range of the keys of the index by time of the
-// stream and the tenant. It fails as StreamBySeqKey does.
-func StreamByTimeSpan(streamID uint64, tenant Tenant) (Span, error) {
-	key, err := streamEventKey(streamID, tenant, streamByTimeMark)
-	if err != nil {
-		return Span{}, err
-	}
-	return prefixSpan(key), nil
+	at, rest, _ = keyenc.DecodeInt64(rest)
+	return at, binary.BigEndian.Uint64(rest), nil
 }
 
 // StreamTenantStatsKey returns the key of the counts of the events of the
-// stream and the tenant. It fails as StreamBySeqKey does.
+// stream and the tenant. It fails when the tenant ID has the byte that ends a
+// tenant ID in a key, as each key of the kind stream_event does.
 func StreamTenantStatsKey(streamID uint64, tenant Tenant) ([]byte, error) {
 	return streamEventKey(streamID, tenant, streamTenantStatsMark)
 }
@@ -175,43 +187,329 @@ func DecodeStreamTenantStatsKey(key []byte) (streamID uint64, tenant Tenant, err
 	return streamID, tenant, nil
 }
 
+// StreamBySeqKey returns the key of the visible event of the stream and the
+// tenant with the sequence number seq.
+func StreamBySeqKey(streamID uint64, tenant Tenant, seq uint64) ([]byte, error) {
+	key, err := streamEventKey(streamID, tenant, streamBySeqMark)
+	if err != nil {
+		return nil, err
+	}
+	return binary.BigEndian.AppendUint64(key, seq), nil
+}
+
+// DecodeStreamBySeqKey reads a key that StreamBySeqKey made. It fails when
+// the key is not such a key, or has bytes after the sequence number.
+func DecodeStreamBySeqKey(key []byte) (streamID uint64, tenant Tenant, seq uint64, err error) {
+	streamID, tenant, rest, err := cutStreamEventKey(key, streamBySeqMark, "of a visible event by sequence number")
+	if err != nil {
+		return 0, Tenant{}, 0, err
+	}
+	if len(rest) != 8 {
+		return 0, Tenant{}, 0, fmt.Errorf("decode a stream_event key: the key has %d bytes after the mark of the visible events by sequence number, want 8", len(rest))
+	}
+	return streamID, tenant, binary.BigEndian.Uint64(rest), nil
+}
+
+// StreamBySeqSpan returns the range of the keys of the visible events of the
+// stream and the tenant by sequence number.
+func StreamBySeqSpan(streamID uint64, tenant Tenant) (Span, error) {
+	return streamEventSpan(streamID, tenant, streamBySeqMark)
+}
+
+// StreamByEmittedAtKey returns the key of the visible event of the stream and
+// the tenant that was emitted at emittedAt, in microseconds since the Unix
+// epoch, with the sequence number seq.
+func StreamByEmittedAtKey(streamID uint64, tenant Tenant, emittedAt int64, seq uint64) ([]byte, error) {
+	key, err := streamEventKey(streamID, tenant, streamByEmittedAtMark)
+	if err != nil {
+		return nil, err
+	}
+	return appendTimeSeq(key, emittedAt, seq), nil
+}
+
+// DecodeStreamByEmittedAtKey reads a key that StreamByEmittedAtKey made.
+func DecodeStreamByEmittedAtKey(key []byte) (streamID uint64, tenant Tenant, emittedAt int64, seq uint64, err error) {
+	streamID, tenant, rest, err := cutStreamEventKey(key, streamByEmittedAtMark, "of a visible event by emitted_at")
+	if err != nil {
+		return 0, Tenant{}, 0, 0, err
+	}
+	emittedAt, seq, err = decodeTimeSeq(rest, "of the visible events by emitted_at")
+	return streamID, tenant, emittedAt, seq, err
+}
+
+// StreamByEmittedAtSpan returns the range of the keys of the visible events
+// of the stream and the tenant by emitted_at.
+func StreamByEmittedAtSpan(streamID uint64, tenant Tenant) (Span, error) {
+	return streamEventSpan(streamID, tenant, streamByEmittedAtMark)
+}
+
+// StreamByVisibleAtKey returns the key of the visible event of the stream and
+// the tenant that became visible at visibleAt, in microseconds since the
+// Unix epoch, with the sequence number seq.
+func StreamByVisibleAtKey(streamID uint64, tenant Tenant, visibleAt int64, seq uint64) ([]byte, error) {
+	key, err := streamEventKey(streamID, tenant, streamByVisibleAtMark)
+	if err != nil {
+		return nil, err
+	}
+	return appendTimeSeq(key, visibleAt, seq), nil
+}
+
+// DecodeStreamByVisibleAtKey reads a key that StreamByVisibleAtKey made.
+func DecodeStreamByVisibleAtKey(key []byte) (streamID uint64, tenant Tenant, visibleAt int64, seq uint64, err error) {
+	streamID, tenant, rest, err := cutStreamEventKey(key, streamByVisibleAtMark, "of a visible event by visible_at")
+	if err != nil {
+		return 0, Tenant{}, 0, 0, err
+	}
+	visibleAt, seq, err = decodeTimeSeq(rest, "of the visible events by visible_at")
+	return streamID, tenant, visibleAt, seq, err
+}
+
+// StreamByVisibleAtSpan returns the range of the keys of the visible events
+// of the stream and the tenant by visible_at.
+func StreamByVisibleAtSpan(streamID uint64, tenant Tenant) (Span, error) {
+	return streamEventSpan(streamID, tenant, streamByVisibleAtMark)
+}
+
+// StreamSchedByIDKey returns the key of the scheduled event of the stream and
+// the tenant with the event ID eventID.
+func StreamSchedByIDKey(streamID uint64, tenant Tenant, eventID [16]byte) ([]byte, error) {
+	key, err := streamEventKey(streamID, tenant, streamSchedByIDMark)
+	if err != nil {
+		return nil, err
+	}
+	return append(key, eventID[:]...), nil
+}
+
+// DecodeStreamSchedByIDKey reads a key that StreamSchedByIDKey made.
+func DecodeStreamSchedByIDKey(key []byte) (streamID uint64, tenant Tenant, eventID [16]byte, err error) {
+	streamID, tenant, rest, err := cutStreamEventKey(key, streamSchedByIDMark, "of a scheduled event by event ID")
+	if err != nil {
+		return 0, Tenant{}, eventID, err
+	}
+	if len(rest) != 16 {
+		return 0, Tenant{}, eventID, fmt.Errorf("decode a stream_event key: the key has %d bytes after the mark of the scheduled events by event ID, want 16", len(rest))
+	}
+	return streamID, tenant, [16]byte(rest), nil
+}
+
+// StreamSchedByTimeKey returns the key of the scheduled event of the stream
+// and the tenant with the sequence number seq that becomes visible at
+// visibleAt, in microseconds since the Unix epoch.
+func StreamSchedByTimeKey(streamID uint64, tenant Tenant, visibleAt int64, seq uint64) ([]byte, error) {
+	key, err := streamEventKey(streamID, tenant, streamSchedByTimeMark)
+	if err != nil {
+		return nil, err
+	}
+	return appendTimeSeq(key, visibleAt, seq), nil
+}
+
+// DecodeStreamSchedByTimeKey reads a key that StreamSchedByTimeKey made.
+func DecodeStreamSchedByTimeKey(key []byte) (streamID uint64, tenant Tenant, visibleAt int64, seq uint64, err error) {
+	streamID, tenant, rest, err := cutStreamEventKey(key, streamSchedByTimeMark, "of a scheduled event by visible_at")
+	if err != nil {
+		return 0, Tenant{}, 0, 0, err
+	}
+	visibleAt, seq, err = decodeTimeSeq(rest, "of the scheduled events by visible_at")
+	return streamID, tenant, visibleAt, seq, err
+}
+
+// StreamSchedByTimeSpan returns the range of the keys of the scheduled events
+// of the stream and the tenant by visible_at.
+func StreamSchedByTimeSpan(streamID uint64, tenant Tenant) (Span, error) {
+	return streamEventSpan(streamID, tenant, streamSchedByTimeMark)
+}
+
+// StreamSchedByNameKey returns the key of the scheduled event of the stream
+// and the tenant with the name name.
+func StreamSchedByNameKey(streamID uint64, tenant Tenant, name string) ([]byte, error) {
+	key, err := streamEventKey(streamID, tenant, streamSchedByNameMark)
+	if err != nil {
+		return nil, err
+	}
+	return keyenc.AppendString(key, name), nil
+}
+
+// DecodeStreamSchedByNameKey reads a key that StreamSchedByNameKey made.
+func DecodeStreamSchedByNameKey(key []byte) (streamID uint64, tenant Tenant, name string, err error) {
+	streamID, tenant, rest, err := cutStreamEventKey(key, streamSchedByNameMark, "of a scheduled event by name")
+	if err != nil {
+		return 0, Tenant{}, "", err
+	}
+	name, rest, err = keyenc.DecodeString(rest)
+	if err != nil {
+		return 0, Tenant{}, "", err
+	}
+	if len(rest) != 0 {
+		return 0, Tenant{}, "", fmt.Errorf("decode a stream_event key: the key has %d bytes after the name of a scheduled event", len(rest))
+	}
+	return streamID, tenant, name, nil
+}
+
+// StreamSchedByNameSpan returns the range of the keys of the scheduled events
+// of the stream and the tenant by name.
+func StreamSchedByNameSpan(streamID uint64, tenant Tenant) (Span, error) {
+	return streamEventSpan(streamID, tenant, streamSchedByNameMark)
+}
+
+// StreamSchedBySeqKey returns the key of the scheduled event of the stream
+// and the tenant with the sequence number seq.
+func StreamSchedBySeqKey(streamID uint64, tenant Tenant, seq uint64) ([]byte, error) {
+	key, err := streamEventKey(streamID, tenant, streamSchedBySeqMark)
+	if err != nil {
+		return nil, err
+	}
+	return binary.BigEndian.AppendUint64(key, seq), nil
+}
+
+// DecodeStreamSchedBySeqKey reads a key that StreamSchedBySeqKey made.
+func DecodeStreamSchedBySeqKey(key []byte) (streamID uint64, tenant Tenant, seq uint64, err error) {
+	streamID, tenant, rest, err := cutStreamEventKey(key, streamSchedBySeqMark, "of a scheduled event by sequence number")
+	if err != nil {
+		return 0, Tenant{}, 0, err
+	}
+	if len(rest) != 8 {
+		return 0, Tenant{}, 0, fmt.Errorf("decode a stream_event key: the key has %d bytes after the mark of the scheduled events by sequence number, want 8", len(rest))
+	}
+	return streamID, tenant, binary.BigEndian.Uint64(rest), nil
+}
+
+// StreamSchedBySeqSpan returns the range of the keys of the scheduled events
+// of the stream and the tenant by sequence number.
+func StreamSchedBySeqSpan(streamID uint64, tenant Tenant) (Span, error) {
+	return streamEventSpan(streamID, tenant, streamSchedBySeqMark)
+}
+
+// StreamSchedByEmittedAtKey returns the key of the scheduled event of the
+// stream and the tenant that was emitted at emittedAt, in microseconds since
+// the Unix epoch, with the sequence number seq.
+func StreamSchedByEmittedAtKey(streamID uint64, tenant Tenant, emittedAt int64, seq uint64) ([]byte, error) {
+	key, err := streamEventKey(streamID, tenant, streamSchedByEmittedMark)
+	if err != nil {
+		return nil, err
+	}
+	return appendTimeSeq(key, emittedAt, seq), nil
+}
+
+// DecodeStreamSchedByEmittedAtKey reads a key that StreamSchedByEmittedAtKey
+// made.
+func DecodeStreamSchedByEmittedAtKey(key []byte) (streamID uint64, tenant Tenant, emittedAt int64, seq uint64, err error) {
+	streamID, tenant, rest, err := cutStreamEventKey(key, streamSchedByEmittedMark, "of a scheduled event by emitted_at")
+	if err != nil {
+		return 0, Tenant{}, 0, 0, err
+	}
+	emittedAt, seq, err = decodeTimeSeq(rest, "of the scheduled events by emitted_at")
+	return streamID, tenant, emittedAt, seq, err
+}
+
+// StreamSchedByEmittedAtSpan returns the range of the keys of the scheduled
+// events of the stream and the tenant by emitted_at.
+func StreamSchedByEmittedAtSpan(streamID uint64, tenant Tenant) (Span, error) {
+	return streamEventSpan(streamID, tenant, streamSchedByEmittedMark)
+}
+
 // StreamShardStatsKey returns the key of the counts of the events of the
 // stream on the shard.
 func StreamShardStatsKey(streamID uint64) []byte {
 	return append(StreamMetaPrefix(streamID), streamShardStatsMark)
 }
 
-// StreamShardAgeKey returns the key of the oldest event of a tenant of the
-// stream, which became visible at visibleAt, in microseconds since the Unix
-// epoch, and has the sequence number seq.
+// StreamShardAgeKey returns the key of the oldest visible event of a tenant
+// of the stream, which became visible at visibleAt, in microseconds since the
+// Unix epoch, and has the sequence number seq.
 func StreamShardAgeKey(streamID uint64, visibleAt int64, seq uint64) []byte {
-	key := append(StreamMetaPrefix(streamID), streamShardAgeMark)
-	key = keyenc.AppendInt64(key, visibleAt)
-	return binary.BigEndian.AppendUint64(key, seq)
+	return appendTimeSeq(append(StreamMetaPrefix(streamID), streamShardAgeMark), visibleAt, seq)
 }
 
-// DecodeStreamShardAgeKey reads a key that StreamShardAgeKey made. It fails
-// when the key is not such a key, or has bytes after the sequence number.
+// DecodeStreamShardAgeKey reads a key that StreamShardAgeKey made.
 func DecodeStreamShardAgeKey(key []byte) (streamID uint64, visibleAt int64, seq uint64, err error) {
-	streamID, rest, err := DecodeStreamMetaPrefix(key)
+	streamID, rest, err := cutStreamMetaKey(key, streamShardAgeMark, 16, "of the oldest visible event of a tenant")
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	if len(rest) != 17 || rest[0] != streamShardAgeMark {
-		return 0, 0, 0, fmt.Errorf("decode a stream_meta key: the key is not a key of the oldest event of a tenant")
-	}
-	visibleAt, rest, _ = keyenc.DecodeInt64(rest[1:])
-	return streamID, visibleAt, binary.BigEndian.Uint64(rest), nil
+	visibleAt, seq, err = decodeTimeSeq(rest, "of the oldest visible events")
+	return streamID, visibleAt, seq, err
 }
 
-// StreamShardAgeSpan returns the range of the keys of the oldest events of
-// the tenants of the stream.
+// StreamShardAgeSpan returns the range of the keys of the oldest visible
+// events of the tenants of the stream.
 func StreamShardAgeSpan(streamID uint64) Span {
 	return prefixSpan(append(StreamMetaPrefix(streamID), streamShardAgeMark))
 }
 
-// StreamEventRef is where an event is, and how large it is: the value of a
-// key of the index by time.
+// StreamShardSchedKey returns the key of the next scheduled event of a
+// tenant of the stream, which becomes visible at visibleAt, in microseconds
+// since the Unix epoch, and has the sequence number seq.
+func StreamShardSchedKey(streamID uint64, visibleAt int64, seq uint64) []byte {
+	return appendTimeSeq(append(StreamMetaPrefix(streamID), streamShardSchedMark), visibleAt, seq)
+}
+
+// DecodeStreamShardSchedKey reads a key that StreamShardSchedKey made.
+func DecodeStreamShardSchedKey(key []byte) (streamID uint64, visibleAt int64, seq uint64, err error) {
+	streamID, rest, err := cutStreamMetaKey(key, streamShardSchedMark, 16, "of the next scheduled event of a tenant")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	visibleAt, seq, err = decodeTimeSeq(rest, "of the next scheduled events")
+	return streamID, visibleAt, seq, err
+}
+
+// StreamShardSchedSpan returns the range of the keys of the next scheduled
+// events of the tenants of the stream.
+func StreamShardSchedSpan(streamID uint64) Span {
+	return prefixSpan(append(StreamMetaPrefix(streamID), streamShardSchedMark))
+}
+
+// StreamShardMinPosKey returns the key of the lowest position pos of a live
+// event of an owner of the kind kind of positions of the stream.
+func StreamShardMinPosKey(streamID uint64, pos uint64, kind StreamOwnerKind) []byte {
+	key := binary.BigEndian.AppendUint64(append(StreamMetaPrefix(streamID), streamShardMinPosMark), pos)
+	return append(key, byte(kind))
+}
+
+// DecodeStreamShardMinPosKey reads a key that StreamShardMinPosKey made. It
+// fails on an owner kind that it does not know.
+func DecodeStreamShardMinPosKey(key []byte) (streamID uint64, pos uint64, kind StreamOwnerKind, err error) {
+	streamID, rest, err := cutStreamMetaKey(key, streamShardMinPosMark, 9, "of the lowest position of the live events of an owner")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if kind = StreamOwnerKind(rest[8]); kind != StreamOwnerTenant {
+		return 0, 0, 0, fmt.Errorf("decode a stream_meta key: the owner of the lowest position of live events has the kind %d, which has no meaning", kind)
+	}
+	return streamID, binary.BigEndian.Uint64(rest), kind, nil
+}
+
+// StreamShardMinPosSpan returns the range of the keys of the lowest positions
+// of the live events of the owners of positions of the stream.
+func StreamShardMinPosSpan(streamID uint64) Span {
+	return prefixSpan(append(StreamMetaPrefix(streamID), streamShardMinPosMark))
+}
+
+// EncodeStreamTenantPart returns the tenant part of the tenant, as a
+// stream_event key has it: the value of a key of the oldest visible event,
+// of the next scheduled event, and of the lowest position of a tenant. It
+// fails when the tenant ID has the byte that ends a tenant ID in a key.
+func EncodeStreamTenantPart(tenant Tenant) ([]byte, error) {
+	v, err := appendTenant(nil, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode the value of a key of the kind %s: %w", keys.StreamMeta.Name(), err)
+	}
+	return v, nil
+}
+
+// DecodeStreamTenantPart reads a value that EncodeStreamTenantPart made.
+func DecodeStreamTenantPart(value []byte) (Tenant, error) {
+	tenant, rest, err := decodeTenant(value)
+	if err != nil {
+		return Tenant{}, fmt.Errorf("decode the tenant part of a key of the kind %s: %w", keys.StreamMeta.Name(), err)
+	}
+	if len(rest) != 0 {
+		return Tenant{}, fmt.Errorf("decode the tenant part of a key of the kind %s: the value has %d bytes after the tenant", keys.StreamMeta.Name(), len(rest))
+	}
+	return tenant, nil
+}
+
+// StreamEventRef is where an event is, and how large it is.
 type StreamEventRef struct {
 	// Pos is the position of the event in the Stream layer.
 	Pos uint64
@@ -219,72 +517,290 @@ type StreamEventRef struct {
 	Size uint32
 }
 
-// EncodeStreamByTimeValue returns the value of a key of the index by time.
-func EncodeStreamByTimeValue(r StreamEventRef) []byte {
-	v := make([]byte, 0, streamByTimeValueSize)
-	v = binary.BigEndian.AppendUint64(v, r.Pos)
-	return binary.BigEndian.AppendUint32(v, r.Size)
+func appendRef(v []byte, r StreamEventRef) []byte {
+	return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(v, r.Pos), r.Size)
 }
 
-// DecodeStreamByTimeValue reads a value that EncodeStreamByTimeValue made.
-func DecodeStreamByTimeValue(value []byte) (StreamEventRef, error) {
-	if len(value) != streamByTimeValueSize {
-		return StreamEventRef{}, fmt.Errorf("decode the value of a stream_event key by time: it has %d bytes, want %d", len(value), streamByTimeValueSize)
-	}
-	return StreamEventRef{Pos: binary.BigEndian.Uint64(value), Size: binary.BigEndian.Uint32(value[8:])}, nil
+func decodeRef(v []byte) StreamEventRef {
+	return StreamEventRef{Pos: binary.BigEndian.Uint64(v), Size: binary.BigEndian.Uint32(v[8:])}
 }
 
-// StreamBySeqValue is the value of a key of the index by sequence number.
+func appendTime(v []byte, at int64) []byte { return binary.BigEndian.AppendUint64(v, uint64(at)) }
+
+func decodeTime(v []byte) int64 { return int64(binary.BigEndian.Uint64(v)) }
+
+// StreamBySeqValue is the value of a key of a visible event by sequence
+// number.
 type StreamBySeqValue struct {
 	StreamEventRef
-	// EmittedAt is the commit time of the event, in microseconds since the
-	// Unix epoch.
+	// EmittedAt is the commit time of the event, and VisibleAt the time from
+	// which it is visible, in microseconds since the Unix epoch.
 	EmittedAt int64
+	VisibleAt int64
 }
 
-// EncodeStreamBySeqValue returns the value of a key of the index by
+// EncodeStreamBySeqValue returns the value of a key of a visible event by
 // sequence number.
 func EncodeStreamBySeqValue(v StreamBySeqValue) []byte {
-	out := make([]byte, 0, streamBySeqValueSize)
-	out = binary.BigEndian.AppendUint64(out, v.Pos)
-	out = binary.BigEndian.AppendUint32(out, v.Size)
-	return binary.BigEndian.AppendUint64(out, uint64(v.EmittedAt))
+	out := appendRef(make([]byte, 0, streamBySeqValueSize), v.StreamEventRef)
+	return appendTime(appendTime(out, v.EmittedAt), v.VisibleAt)
 }
 
 // DecodeStreamBySeqValue reads a value that EncodeStreamBySeqValue made.
 func DecodeStreamBySeqValue(value []byte) (StreamBySeqValue, error) {
 	if len(value) != streamBySeqValueSize {
-		return StreamBySeqValue{}, fmt.Errorf("decode the value of a stream_event key by sequence number: it has %d bytes, want %d", len(value), streamBySeqValueSize)
+		return StreamBySeqValue{}, fmt.Errorf("decode the value of a visible event by sequence number: it has %d bytes, want %d", len(value), streamBySeqValueSize)
 	}
-	return StreamBySeqValue{
-		StreamEventRef: StreamEventRef{Pos: binary.BigEndian.Uint64(value), Size: binary.BigEndian.Uint32(value[8:])},
-		EmittedAt:      int64(binary.BigEndian.Uint64(value[12:])),
-	}, nil
+	return StreamBySeqValue{StreamEventRef: decodeRef(value), EmittedAt: decodeTime(value[12:]), VisibleAt: decodeTime(value[20:])}, nil
+}
+
+// StreamByEmittedAtValue is the value of a key of a visible event by
+// emitted_at.
+type StreamByEmittedAtValue struct {
+	StreamEventRef
+	// VisibleAt is the time from which the event is visible, in
+	// microseconds since the Unix epoch.
+	VisibleAt int64
+}
+
+// EncodeStreamByEmittedAtValue returns the value of a key of a visible event
+// by emitted_at.
+func EncodeStreamByEmittedAtValue(v StreamByEmittedAtValue) []byte {
+	return appendTime(appendRef(make([]byte, 0, streamByEmittedAtValueSize), v.StreamEventRef), v.VisibleAt)
+}
+
+// DecodeStreamByEmittedAtValue reads a value that
+// EncodeStreamByEmittedAtValue made.
+func DecodeStreamByEmittedAtValue(value []byte) (StreamByEmittedAtValue, error) {
+	if len(value) != streamByEmittedAtValueSize {
+		return StreamByEmittedAtValue{}, fmt.Errorf("decode the value of a visible event by emitted_at: it has %d bytes, want %d", len(value), streamByEmittedAtValueSize)
+	}
+	return StreamByEmittedAtValue{StreamEventRef: decodeRef(value), VisibleAt: decodeTime(value[12:])}, nil
+}
+
+// StreamByVisibleAtValue is the value of a key of a visible event by
+// visible_at: what the order of the events as they became visible needs
+// without the bytes of the event.
+type StreamByVisibleAtValue struct {
+	StreamEventRef
+	// EmittedAt is the commit time of the event, in microseconds since the
+	// Unix epoch.
+	EmittedAt int64
+	EventID   [16]byte
+	Type      string
+	// HasOrderingKey says whether the event has an ordering key, and
+	// OrderingKey is the key when it has one.
+	HasOrderingKey bool
+	OrderingKey    string
+}
+
+// EncodeStreamByVisibleAtValue returns the value of a key of a visible event
+// by visible_at.
+func EncodeStreamByVisibleAtValue(v StreamByVisibleAtValue) []byte {
+	out := make([]byte, 0, 8+4+8+16+2*binary.MaxVarintLen64+1+len(v.Type)+len(v.OrderingKey))
+	out = appendTime(appendRef(out, v.StreamEventRef), v.EmittedAt)
+	out = append(out, v.EventID[:]...)
+	out = appendField(out, v.Type)
+	return appendOptional(out, v.HasOrderingKey, v.OrderingKey)
+}
+
+// DecodeStreamByVisibleAtValue reads a value that
+// EncodeStreamByVisibleAtValue made.
+func DecodeStreamByVisibleAtValue(value []byte) (StreamByVisibleAtValue, error) {
+	const fixed = 8 + 4 + 8 + 16
+	if len(value) < fixed {
+		return StreamByVisibleAtValue{}, fmt.Errorf("decode the value of a visible event by visible_at: it has %d bytes, want at least %d", len(value), fixed)
+	}
+	v := StreamByVisibleAtValue{StreamEventRef: decodeRef(value), EmittedAt: decodeTime(value[12:]), EventID: [16]byte(value[20:fixed])}
+	r := fieldReader{rest: value[fixed:], what: "a visible event by visible_at"}
+	v.Type = r.field()
+	v.HasOrderingKey, v.OrderingKey = r.optional()
+	return v, r.end()
+}
+
+// StreamScheduled is the value of a key of a scheduled event by event ID:
+// all that the event needs to become visible, to be canceled, and to be
+// read as a scheduled event, without the bytes of the event.
+type StreamScheduled struct {
+	StreamEventRef
+	Seq uint64
+	// EmittedAt is the commit time of the event, and VisibleAt the time at
+	// which it becomes visible, in microseconds since the Unix epoch.
+	EmittedAt int64
+	VisibleAt int64
+	// AfterMicros is the period of VISIBLE AFTER, more than 0, or 0 for an
+	// event of VISIBLE AT.
+	AfterMicros int64
+	// Token is the token of the receipt of the event.
+	Token uint64
+	// HasName says whether the event has a name, and Name is its name when
+	// it has one.
+	HasName bool
+	Name    string
+	Type    string
+	// HasOrderingKey says whether the event has an ordering key, and
+	// OrderingKey is the key when it has one.
+	HasOrderingKey bool
+	OrderingKey    string
+}
+
+// EncodeStreamScheduled returns the value of a key of a scheduled event by
+// event ID.
+func EncodeStreamScheduled(v StreamScheduled) []byte {
+	out := make([]byte, 0, 8+4+5*8+3*binary.MaxVarintLen64+2+len(v.Name)+len(v.Type)+len(v.OrderingKey))
+	out = binary.BigEndian.AppendUint64(appendRef(out, v.StreamEventRef), v.Seq)
+	out = appendTime(appendTime(appendTime(out, v.EmittedAt), v.VisibleAt), v.AfterMicros)
+	out = binary.BigEndian.AppendUint64(out, v.Token)
+	out = appendOptional(out, v.HasName, v.Name)
+	out = appendField(out, v.Type)
+	return appendOptional(out, v.HasOrderingKey, v.OrderingKey)
+}
+
+// DecodeStreamScheduled reads a value that EncodeStreamScheduled made.
+func DecodeStreamScheduled(value []byte) (StreamScheduled, error) {
+	const fixed = 8 + 4 + 5*8
+	if len(value) < fixed {
+		return StreamScheduled{}, fmt.Errorf("decode the value of a scheduled event by event ID: it has %d bytes, want at least %d", len(value), fixed)
+	}
+	v := StreamScheduled{
+		StreamEventRef: decodeRef(value),
+		Seq:            binary.BigEndian.Uint64(value[12:]),
+		EmittedAt:      decodeTime(value[20:]),
+		VisibleAt:      decodeTime(value[28:]),
+		AfterMicros:    decodeTime(value[36:]),
+		Token:          binary.BigEndian.Uint64(value[44:]),
+	}
+	r := fieldReader{rest: value[fixed:], what: "a scheduled event by event ID"}
+	v.HasName, v.Name = r.optional()
+	v.Type = r.field()
+	v.HasOrderingKey, v.OrderingKey = r.optional()
+	return v, r.end()
+}
+
+// EncodeStreamEventIDValue returns the value of a key of a scheduled event by
+// name, by sequence number, or by emitted_at: the event ID.
+func EncodeStreamEventIDValue(eventID [16]byte) []byte {
+	return append(make([]byte, 0, streamEventIDValueSize), eventID[:]...)
+}
+
+// DecodeStreamEventIDValue reads a value that EncodeStreamEventIDValue made.
+func DecodeStreamEventIDValue(value []byte) ([16]byte, error) {
+	if len(value) != streamEventIDValueSize {
+		return [16]byte{}, fmt.Errorf("decode the event ID of a scheduled event: the value has %d bytes, want %d", len(value), streamEventIDValueSize)
+	}
+	return [16]byte(value), nil
+}
+
+// appendField appends the length of s as an unsigned varint, and s.
+func appendField(v []byte, s string) []byte {
+	return append(binary.AppendUvarint(v, uint64(len(s))), s...)
+}
+
+// appendOptional appends the byte 1 and the field s when has is true, and the
+// byte 0 alone otherwise.
+func appendOptional(v []byte, has bool, s string) []byte {
+	if !has {
+		return append(v, 0)
+	}
+	return appendField(append(v, 1), s)
+}
+
+// fieldReader reads the fields that appendField and appendOptional
+// appended. It keeps the first error, and gives empty fields after it.
+type fieldReader struct {
+	rest []byte
+	what string
+	err  error
+}
+
+func (r *fieldReader) field() string {
+	if r.err != nil {
+		return ""
+	}
+	n, size := binary.Uvarint(r.rest)
+	if size <= 0 || n > uint64(len(r.rest)-size) {
+		r.err = fmt.Errorf("decode the value of %s: a string field runs past the end of the value", r.what)
+		return ""
+	}
+	s := string(r.rest[size : size+int(n)])
+	r.rest = r.rest[size+int(n):]
+	return s
+}
+
+func (r *fieldReader) optional() (bool, string) {
+	if r.err != nil {
+		return false, ""
+	}
+	if len(r.rest) == 0 || r.rest[0] > 1 {
+		r.err = fmt.Errorf("decode the value of %s: an optional field has no flag of 0 or 1", r.what)
+		return false, ""
+	}
+	has := r.rest[0] == 1
+	r.rest = r.rest[1:]
+	if !has {
+		return false, ""
+	}
+	return true, r.field()
+}
+
+func (r *fieldReader) end() error {
+	if r.err == nil && len(r.rest) != 0 {
+		r.err = fmt.Errorf("decode the value of %s: it has %d bytes after its last field", r.what, len(r.rest))
+	}
+	return r.err
 }
 
 // StreamTenantStats is the value of the key of the counts of the events of a
-// tenant. A tenant with no event has no such key.
+// tenant. A tenant with no event, visible or scheduled, has no such key.
 type StreamTenantStats struct {
-	// EventCount is the number of the events, at least 1, and SizeBytes the
+	// VisibleCount is the number of the visible events, and VisibleBytes the
 	// sum of their sizes.
-	EventCount uint64
-	SizeBytes  uint64
-	// OldestVisibleAt, in microseconds since the Unix epoch, and OldestSeq
-	// are the visible_at and the sequence number of the oldest event: the
-	// parts of the key of the tenant among the oldest events of the tenants
-	// of the stream.
-	OldestVisibleAt int64
-	OldestSeq       uint64
+	VisibleCount uint64
+	VisibleBytes uint64
+	// OldestVisibleAt, in microseconds since the Unix epoch, and
+	// OldestVisibleSeq are the visible_at and the sequence number of the
+	// oldest visible event: the parts of the key of the tenant among the
+	// oldest visible events of the tenants of the stream. They are 0 when
+	// VisibleCount is 0.
+	OldestVisibleAt  int64
+	OldestVisibleSeq uint64
+	// ScheduledCount is the number of the scheduled events, and
+	// ScheduledBytes the sum of their sizes.
+	ScheduledCount uint64
+	ScheduledBytes uint64
+	// NextScheduledAt, in microseconds since the Unix epoch, and
+	// NextScheduledSeq are the visible_at and the sequence number of the
+	// next scheduled event, the first in the order of visible_at and then of
+	// seq: the parts of the key of the tenant among the next scheduled
+	// events of the tenants of the stream. They are 0 when ScheduledCount is
+	// 0.
+	NextScheduledAt  int64
+	NextScheduledSeq uint64
+	// MinLivePos is the lowest position of an event of the tenant, visible
+	// or scheduled: the part of the key of the tenant among the lowest
+	// positions of the live events of the stream.
+	MinLivePos uint64
+}
+
+// Events returns the number of the events of s, visible and scheduled, and
+// the sum of their sizes.
+func (s StreamTenantStats) Events() (count, bytes uint64) {
+	return s.VisibleCount + s.ScheduledCount, s.VisibleBytes + s.ScheduledBytes
 }
 
 // EncodeStreamTenantStats returns the value of the key of the counts of a
 // tenant.
 func EncodeStreamTenantStats(s StreamTenantStats) []byte {
 	v := make([]byte, 0, streamTenantStatsValueSize)
-	v = binary.BigEndian.AppendUint64(v, s.EventCount)
-	v = binary.BigEndian.AppendUint64(v, s.SizeBytes)
-	v = keyenc.AppendInt64(v, s.OldestVisibleAt)
-	return binary.BigEndian.AppendUint64(v, s.OldestSeq)
+	v = binary.BigEndian.AppendUint64(v, s.VisibleCount)
+	v = binary.BigEndian.AppendUint64(v, s.VisibleBytes)
+	v = appendTime(v, s.OldestVisibleAt)
+	v = binary.BigEndian.AppendUint64(v, s.OldestVisibleSeq)
+	v = binary.BigEndian.AppendUint64(v, s.ScheduledCount)
+	v = binary.BigEndian.AppendUint64(v, s.ScheduledBytes)
+	v = appendTime(v, s.NextScheduledAt)
+	v = binary.BigEndian.AppendUint64(v, s.NextScheduledSeq)
+	return binary.BigEndian.AppendUint64(v, s.MinLivePos)
 }
 
 // DecodeStreamTenantStats reads a value that EncodeStreamTenantStats made.
@@ -292,10 +808,17 @@ func DecodeStreamTenantStats(value []byte) (StreamTenantStats, error) {
 	if len(value) != streamTenantStatsValueSize {
 		return StreamTenantStats{}, fmt.Errorf("decode the counts of the events of a tenant: the value has %d bytes, want %d", len(value), streamTenantStatsValueSize)
 	}
-	s := StreamTenantStats{EventCount: binary.BigEndian.Uint64(value), SizeBytes: binary.BigEndian.Uint64(value[8:])}
-	s.OldestVisibleAt, _, _ = keyenc.DecodeInt64(value[16:])
-	s.OldestSeq = binary.BigEndian.Uint64(value[24:])
-	return s, nil
+	return StreamTenantStats{
+		VisibleCount:     binary.BigEndian.Uint64(value),
+		VisibleBytes:     binary.BigEndian.Uint64(value[8:]),
+		OldestVisibleAt:  decodeTime(value[16:]),
+		OldestVisibleSeq: binary.BigEndian.Uint64(value[24:]),
+		ScheduledCount:   binary.BigEndian.Uint64(value[32:]),
+		ScheduledBytes:   binary.BigEndian.Uint64(value[40:]),
+		NextScheduledAt:  decodeTime(value[48:]),
+		NextScheduledSeq: binary.BigEndian.Uint64(value[56:]),
+		MinLivePos:       binary.BigEndian.Uint64(value[64:]),
+	}, nil
 }
 
 // StreamShardStats is the value of the key of the counts of the events of a
@@ -304,10 +827,20 @@ type StreamShardStats struct {
 	// NextSeq is the sequence number that the next event gets, at least 1.
 	// A stream with no such key on the shard gives its first event 1.
 	NextSeq uint64
-	// EventCount is the number of the events, and SizeBytes the sum of their
-	// sizes.
-	EventCount uint64
-	SizeBytes  uint64
+	// VisibleCount is the number of the visible events, and VisibleBytes the
+	// sum of their sizes.
+	VisibleCount uint64
+	VisibleBytes uint64
+	// ScheduledCount is the number of the scheduled events, and
+	// ScheduledBytes the sum of their sizes.
+	ScheduledCount uint64
+	ScheduledBytes uint64
+}
+
+// Events returns the number of the events of s, visible and scheduled, and
+// the sum of their sizes.
+func (s StreamShardStats) Events() (count, bytes uint64) {
+	return s.VisibleCount + s.ScheduledCount, s.VisibleBytes + s.ScheduledBytes
 }
 
 // EncodeStreamShardStats returns the value of the key of the counts of a
@@ -315,8 +848,10 @@ type StreamShardStats struct {
 func EncodeStreamShardStats(s StreamShardStats) []byte {
 	v := make([]byte, 0, streamShardStatsValueSize)
 	v = binary.BigEndian.AppendUint64(v, s.NextSeq)
-	v = binary.BigEndian.AppendUint64(v, s.EventCount)
-	return binary.BigEndian.AppendUint64(v, s.SizeBytes)
+	v = binary.BigEndian.AppendUint64(v, s.VisibleCount)
+	v = binary.BigEndian.AppendUint64(v, s.VisibleBytes)
+	v = binary.BigEndian.AppendUint64(v, s.ScheduledCount)
+	return binary.BigEndian.AppendUint64(v, s.ScheduledBytes)
 }
 
 // DecodeStreamShardStats reads a value that EncodeStreamShardStats made.
@@ -325,32 +860,10 @@ func DecodeStreamShardStats(value []byte) (StreamShardStats, error) {
 		return StreamShardStats{}, fmt.Errorf("decode the counts of the events of a stream on a shard: the value has %d bytes, want %d", len(value), streamShardStatsValueSize)
 	}
 	return StreamShardStats{
-		NextSeq:    binary.BigEndian.Uint64(value),
-		EventCount: binary.BigEndian.Uint64(value[8:]),
-		SizeBytes:  binary.BigEndian.Uint64(value[16:]),
+		NextSeq:        binary.BigEndian.Uint64(value),
+		VisibleCount:   binary.BigEndian.Uint64(value[8:]),
+		VisibleBytes:   binary.BigEndian.Uint64(value[16:]),
+		ScheduledCount: binary.BigEndian.Uint64(value[24:]),
+		ScheduledBytes: binary.BigEndian.Uint64(value[32:]),
 	}, nil
-}
-
-// EncodeStreamShardAgeValue returns the value of the key of the oldest event
-// of the tenant: its tenant part, as a stream_event key has it. It fails when
-// the tenant ID has the byte that ends a tenant ID in a key.
-func EncodeStreamShardAgeValue(tenant Tenant) ([]byte, error) {
-	v, err := appendTenant(nil, tenant)
-	if err != nil {
-		return nil, fmt.Errorf("encode the value of a key of the kind %s: %w", keys.StreamMeta.Name(), err)
-	}
-	return v, nil
-}
-
-// DecodeStreamShardAgeValue reads a value that EncodeStreamShardAgeValue
-// made.
-func DecodeStreamShardAgeValue(value []byte) (Tenant, error) {
-	tenant, rest, err := decodeTenant(value)
-	if err != nil {
-		return Tenant{}, fmt.Errorf("decode the tenant of the oldest event of a tenant: %w", err)
-	}
-	if len(rest) != 0 {
-		return Tenant{}, fmt.Errorf("decode the tenant of the oldest event of a tenant: the value has %d bytes after the tenant", len(rest))
-	}
-	return tenant, nil
 }

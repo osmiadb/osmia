@@ -1527,7 +1527,7 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 	const stream = 40
 	a, b, none := keyspace.ForTenant(r.tA), keyspace.ForTenant(r.tB), keyspace.NoTenant()
 	global := r.e.router.global
-	seqA, timeA, statsA := key(keyspace.StreamBySeqKey(stream, a, 1)), key(keyspace.StreamByTimeKey(stream, a, 5, 1)), key(keyspace.StreamTenantStatsKey(stream, a))
+	seqA, timeA, statsA := key(keyspace.StreamBySeqKey(stream, a, 1)), key(keyspace.StreamByEmittedAtKey(stream, a, 5, 1)), key(keyspace.StreamTenantStatsKey(stream, a))
 	seqB := key(keyspace.StreamBySeqKey(stream, b, 2))
 	seqNone, statsNone := key(keyspace.StreamBySeqKey(stream, none, 1)), key(keyspace.StreamTenantStatsKey(stream, none))
 	meta := keyspace.StreamShardStatsKey(stream)

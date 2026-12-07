@@ -199,6 +199,7 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 	}
 	out := make([]metrics.Stream, len(defs))
 	oldest := make([]int64, len(defs))
+	visible := make([]uint64, len(defs))
 	for i, d := range defs {
 		out[i] = metrics.Stream{SchemaName: d.schema, StreamName: d.name, HasMaxSize: d.def.HasMaxSize, MaxSizeBytes: d.def.MaxSizeBytes}
 		oldest[i] = math.MaxInt64
@@ -215,14 +216,16 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 			if err != nil {
 				return nil, errors.Join(err, v.Close())
 			}
-			out[i].Events += stats.EventCount
-			out[i].SizeBytes += stats.SizeBytes
-			visibleAt, _, found, err := oldestEvent(v, id)
+			count, size := stats.Events()
+			out[i].Events += count
+			out[i].SizeBytes += size
+			visible[i] += stats.VisibleCount
+			st, err := readStreamTimes(v, id)
 			if err != nil {
 				return nil, errors.Join(err, v.Close())
 			}
-			if found {
-				oldest[i] = min(oldest[i], visibleAt)
+			if st.hasOldest {
+				oldest[i] = min(oldest[i], st.oldest)
 			}
 			out[i].EmittedEvents += n.emittedSinceLead(sh, streams, id)
 		}
@@ -232,12 +235,13 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 	}
 	now := n.o.Clock.Now()
 	for i, d := range defs {
-		// No Consumer exists, so each event of a 'WORKQUEUE' Stream
-		// matches none, and a 'LIMITS' Stream has no such event.
-		if d.def.Retention != catalog.RetentionWorkQueue || out[i].Events == 0 {
+		// No Consumer exists, so each visible event of a 'WORKQUEUE'
+		// Stream matches none, and a 'LIMITS' Stream has no such event. A
+		// scheduled event is not in a queue until it becomes visible.
+		if d.def.Retention != catalog.RetentionWorkQueue || visible[i] == 0 {
 			continue
 		}
-		out[i].UnmatchedEvents = out[i].Events
+		out[i].UnmatchedEvents = visible[i]
 		out[i].HasOldestUnmatched = oldest[i] != math.MaxInt64
 		out[i].OldestUnmatchedAge = max(0, now.Sub(time.UnixMicro(oldest[i])))
 	}

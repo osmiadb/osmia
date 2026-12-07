@@ -1,0 +1,142 @@
+package keyspace_test
+
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+)
+
+// A receipt decodes to what built it, and a string that decodes is the one
+// string of what it decodes to. Any other string fails with ErrReceipt.
+func FuzzReceipt(f *testing.F) {
+	f.Add(byte(1), uint64(7), []byte("event-id"), uint64(0), uint64(42), true, "tenant-a", "")
+	f.Add(byte(2), uint64(math.MaxUint64), []byte{}, uint64(math.MaxUint64), uint64(0), false, "", "AQ")
+	f.Add(byte(3), uint64(0), []byte{0xff}, uint64(1), uint64(1), true, "", "not a receipt")
+	f.Fuzz(func(t *testing.T, kind byte, object uint64, rawID []byte, epoch, token uint64, hasTenant bool, tid string, other string) {
+		r := keyspace.Receipt{Kind: keyspace.ReceiptKind(kind), ObjectID: object, SeekEpoch: epoch, Token: token}
+		copy(r.EventID[:], rawID)
+		if hasTenant {
+			r.Tenant = keyspace.ForTenant(tid)
+		}
+		s, err := keyspace.EncodeReceipt(r)
+		valid := (kind == 1 || kind == 2) && (!hasTenant || tid != "")
+		if (err == nil) != valid {
+			t.Fatalf("EncodeReceipt(%+v) = %q, %v", r, s, err)
+		}
+		if valid {
+			if got, err := keyspace.DecodeReceipt(s); err != nil || got != r {
+				t.Fatalf("DecodeReceipt(%q) = %+v, %v, want %+v", s, got, err, r)
+			}
+		}
+		got, err := keyspace.DecodeReceipt(other)
+		if err != nil {
+			if !errors.Is(err, keyspace.ErrReceipt) {
+				t.Fatalf("DecodeReceipt(%q) fails with %v, which has no ErrReceipt", other, err)
+			}
+			return
+		}
+		if again, err := keyspace.EncodeReceipt(got); err != nil || again != other {
+			t.Fatalf("the receipt %q decodes to %+v, which encodes to %q, %v", other, got, again, err)
+		}
+	})
+}
+
+// receiptBytes returns the bytes of a receipt with a tenant.
+func receiptBytes(t *testing.T) []byte {
+	t.Helper()
+	s, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 9, EventID: [16]byte{1, 2, 3}, Token: 77, Tenant: keyspace.ForTenant("tenant-a")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// withCRC returns body with its CRC-32C after it, as a receipt string.
+func withCRC(body []byte) string {
+	b := binary.BigEndian.AppendUint32(append([]byte(nil), body...), crc32.Checksum(body, crc32.MakeTable(crc32.Castagnoli)))
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// The CRC catches every change of one bit and every cut, and a receipt with
+// a right CRC still fails when its version, kind, or flags have no meaning,
+// or its tenant ID does not agree with its flags.
+func TestABrokenReceiptDoesNotDecode(t *testing.T) {
+	good := receiptBytes(t)
+	for i := range len(good) * 8 {
+		b := append([]byte(nil), good...)
+		b[i/8] ^= 1 << (i % 8)
+		if _, err := keyspace.DecodeReceipt(base64.RawURLEncoding.EncodeToString(b)); !errors.Is(err, keyspace.ErrReceipt) {
+			t.Fatalf("the receipt with the bit %d changed decodes: %v", i, err)
+		}
+	}
+	for n := range len(good) {
+		if _, err := keyspace.DecodeReceipt(base64.RawURLEncoding.EncodeToString(good[:n])); !errors.Is(err, keyspace.ErrReceipt) {
+			t.Fatalf("the first %d bytes of a receipt decode: %v", n, err)
+		}
+	}
+	body := good[:len(good)-4]
+	change := func(at int, v byte) []byte {
+		b := append([]byte(nil), body...)
+		b[at] = v
+		return b
+	}
+	noTenant := append(append([]byte(nil), body[:42]...), 0)
+	urlOnly := withCRC(append(append([]byte(nil), body[:42]...), 1, 0xfb, 0xff, 0xfe))
+	if !strings.ContainsAny(urlOnly, "-_") {
+		t.Fatalf("the receipt %q has no character of base64url alone", urlOnly)
+	}
+	for name, s := range map[string]string{
+		"version 2":                    withCRC(change(0, 2)),
+		"kind 0":                       withCRC(change(1, 0)),
+		"kind 3":                       withCRC(change(1, 3)),
+		"a flag with no meaning":       withCRC(change(42, 0x03)),
+		"a tenant ID and no flag":      withCRC(change(42, 0)),
+		"the flag and no tenant ID":    withCRC(append(append([]byte(nil), body[:42]...), 1)),
+		"padding":                      base64.RawURLEncoding.EncodeToString(good) + "=",
+		"standard base64":              strings.NewReplacer("-", "+", "_", "/").Replace(urlOnly),
+		"a newline":                    withCRC(noTenant) + "\n",
+		"the empty string":             "",
+		"a receipt with trailing data": base64.RawURLEncoding.EncodeToString(append(append([]byte(nil), good...), 0)),
+	} {
+		if _, err := keyspace.DecodeReceipt(s); !errors.Is(err, keyspace.ErrReceipt) {
+			t.Errorf("%s: the receipt decodes: %v", name, err)
+		}
+	}
+	if r, err := keyspace.DecodeReceipt(withCRC(noTenant)); err != nil || r.Tenant.HasTenant() {
+		t.Errorf("a receipt with no tenant decodes to %+v, %v", r, err)
+	}
+}
+
+// A receipt of no tenant, of the kind of a delivery, and of a long tenant ID
+// keeps its fields, and the string is base64url with no padding.
+func TestAReceiptKeepsItsFields(t *testing.T) {
+	for _, r := range []keyspace.Receipt{
+		{Kind: keyspace.ReceiptScheduled, ObjectID: 1, EventID: [16]byte{0xff}, Token: math.MaxUint64},
+		{Kind: keyspace.ReceiptDelivery, ObjectID: math.MaxUint64, SeekEpoch: 3, Tenant: keyspace.ForTenant("t")},
+		{Kind: keyspace.ReceiptScheduled, Tenant: keyspace.ForTenant(strings.Repeat("x", 128))},
+	} {
+		s, err := keyspace.EncodeReceipt(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.ContainsAny(s, "+/=") {
+			t.Errorf("the receipt %q is not base64url with no padding", s)
+		}
+		if got, err := keyspace.DecodeReceipt(s); err != nil || got != r {
+			t.Errorf("DecodeReceipt(%q) = %+v, %v, want %+v", s, got, err, r)
+		}
+	}
+	if _, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, Tenant: keyspace.ForTenant("")}); err == nil {
+		t.Error("EncodeReceipt took a tenant with an empty tenant ID")
+	}
+}

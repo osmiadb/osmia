@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -128,8 +129,32 @@ func emitEvents(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, 
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})
 }
 
+// emitScheduled commits count events of the tenant to the stream id, VISIBLE
+// AT the time at, in one request, and waits until the shard applied it. It
+// returns the receipts of the events.
+func emitScheduled(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, tenant string, count int, at time.Time) []string {
+	t.Helper()
+	sh := shardOf(n, tenant)
+	var ops []commitrequest.StreamOp
+	for i := range count {
+		var eid [16]byte
+		eid[0], eid[1], eid[14], eid[15] = 0x02, byte(at.Unix()), byte(i>>8), byte(i)
+		ops = append(ops, commitrequest.StreamEmit{
+			Stream: logentry.StreamID(id), Limits: limitsOf(def),
+			Event:    logentry.StreamEvent{EventID: eid, Type: "test.later", HasTenant: tenant != "", Tenant: tenant, Payload: []byte(fmt.Sprintf("later %d", i))},
+			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: at.UnixMicro(), LatestMicros: math.MaxInt64, Token: uint64(i)},
+		})
+	}
+	ans := commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})
+	var receipts []string
+	for _, e := range ans.Emits {
+		receipts = append(receipts, e.Receipt)
+	}
+	return receipts
+}
+
 // commitOn commits req on sh, and waits until sh applied it.
-func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) {
+func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) commitrequest.Answer {
 	t.Helper()
 	ans, err := sh.adj.Commit(t.Context(), req)
 	if err != nil || ans.Kind != commitrequest.Committed {
@@ -139,6 +164,7 @@ func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) {
 	if err := waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
 		t.Fatal(err)
 	}
+	return ans
 }
 
 // streamOn is what the state of sh holds of the stream id.
@@ -231,8 +257,8 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 			t.Fatalf("AdvanceTransitions: %v", err)
 		}
 		global := readStream(t, n.global, id)
-		if global.stats.EventCount != 1 || len(global.live) != 1 || global.live[0] != 2*commitrequest.MaxExpiredEvents+500 {
-			t.Errorf("shard_0 has %d events at %v, want the last one", global.stats.EventCount, global.live)
+		if global.stats.VisibleCount != 1 || len(global.live) != 1 || global.live[0] != 2*commitrequest.MaxExpiredEvents+500 {
+			t.Errorf("shard_0 has %d events at %v, want the last one", global.stats.VisibleCount, global.live)
 		}
 		if global.runs != 1 {
 			t.Errorf("shard_0 has %d runs of deleted positions, want 1", global.runs)
@@ -241,8 +267,8 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 			t.Errorf("the expiry of shard_0 wrote %d entries, want %d of at most %d events", got, want, commitrequest.MaxExpiredEvents)
 		}
 		tenant := readStream(t, shardOf(n, "tenant-a"), id)
-		if tenant.stats.EventCount != 0 || len(tenant.live) != 0 {
-			t.Errorf("the shard of tenant-a has %d events at %v, want none", tenant.stats.EventCount, tenant.live)
+		if tenant.stats.VisibleCount != 0 || len(tenant.live) != 0 {
+			t.Errorf("the shard of tenant-a has %d events at %v, want none", tenant.stats.VisibleCount, tenant.live)
 		}
 		before = committed(n)
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
@@ -264,8 +290,8 @@ func TestTheTimerDeletesTheExpiredEvents(t *testing.T) {
 		emitEvents(t, n, id, def, "", 3)
 		sleep(t, 2*transitionInterval+time.Duration(def.MaxAgeMicros)*time.Microsecond)
 		synctest.Wait()
-		if got := readStream(t, n.global, id); got.stats.EventCount != 0 || len(got.live) != 0 {
-			t.Errorf("after max_age, shard_0 has %d events at %v, want none", got.stats.EventCount, got.live)
+		if got := readStream(t, n.global, id); got.stats.VisibleCount != 0 || len(got.live) != 0 {
+			t.Errorf("after max_age, shard_0 has %d events at %v, want none", got.stats.VisibleCount, got.live)
 		}
 	})
 }
@@ -286,8 +312,8 @@ func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if got := readStream(t, n.global, id); got.stats.EventCount != 3 {
-			t.Fatalf("before a snapshot, shard_0 has %d events, want 3: the pass ran before the test woke it", got.stats.EventCount)
+		if got := readStream(t, n.global, id); got.stats.VisibleCount != 3 {
+			t.Fatalf("before a snapshot, shard_0 has %d events, want 3: the pass ran before the test woke it", got.stats.VisibleCount)
 		}
 		v, err := expiringViews{stateViews: stateViews{n.global.machine.Views()}, n: n, sh: n.global}.View()
 		if err != nil {
@@ -297,8 +323,8 @@ func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if got := readStream(t, n.global, id); got.stats.EventCount != 0 {
-			t.Errorf("after the snapshot, shard_0 has %d events, want none", got.stats.EventCount)
+		if got := readStream(t, n.global, id); got.stats.VisibleCount != 0 {
+			t.Errorf("after the snapshot, shard_0 has %d events, want none", got.stats.VisibleCount)
 		}
 	})
 }
@@ -522,6 +548,9 @@ func TestTheMetricsOfTheStreams(t *testing.T) {
 			emitEvents(t, n, limitsID, limits, tenant, 2)
 		}
 		emitEvents(t, n, queueID, queue, "tenant-a", 3)
+		// The scheduled events count in the events and their size, and not
+		// in the unmatched events, until they become visible.
+		emitScheduled(t, n, queueID, queue, "tenant-a", 2, clk.Now().Add(time.Hour))
 		if _, err := clk.Advance(90 * time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -534,13 +563,14 @@ func TestTheMetricsOfTheStreams(t *testing.T) {
 			name, stream, value string
 		}{
 			{"osmia_stream_events", "limited", "6"},
-			{"osmia_stream_events", "queue", "3"},
+			{"osmia_stream_events", "queue", "5"},
+			{"osmia_stream_size_bytes", "queue", "35"},
 			{"osmia_stream_size_bytes", "limited", "42"},
 			{"osmia_stream_max_size_bytes", "limited", "4.194304e+06"},
 			{"osmia_stream_unmatched_events", "limited", "0"},
 			{"osmia_stream_unmatched_events", "queue", "3"},
 			{"osmia_stream_emitted_events_total", "limited", "6"},
-			{"osmia_stream_emitted_events_total", "queue", "3"},
+			{"osmia_stream_emitted_events_total", "queue", "5"},
 		} {
 			key := series(c.name, c.stream)
 			if got, want := lines[key], key+" "+c.value; got != want {
@@ -559,6 +589,215 @@ func TestTheMetricsOfTheStreams(t *testing.T) {
 			if got, ok := lines[absent]; ok {
 				t.Errorf("/metrics has %q, want no series", got)
 			}
+		}
+	})
+}
+
+// visibleOn reports whether the event of the tenant with the sequence number
+// seq of the stream id is visible in the last state of its shard.
+func visibleOn(t *testing.T, n *Node, id catalog.ObjectID, tenant string, seq uint64) bool {
+	t.Helper()
+	v, err := shardOf(n, tenant).machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := v.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	key, err := keyspace.StreamBySeqKey(uint64(id), keyspace.ForTenant(tenant), seq)
+	if tenant == "" {
+		key, err = keyspace.StreamBySeqKey(uint64(id), keyspace.NoTenant(), seq)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, found, err := v.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+// A pass of the transitions makes the scheduled events whose visible_at came
+// visible on every Data Shard, and writes no entry before their time or once
+// they are visible. The time of the next transition of a shard is the time
+// of its next scheduled event, and a snapshot after it wakes the pass.
+func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, nil)
+		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+		id := createStream(t, n, "s", def)
+		due := clk.Now().Add(5 * time.Second)
+		emitScheduled(t, n, id, def, "", 3, due)
+		emitScheduled(t, n, id, def, "tenant-a", 2, due.Add(time.Second))
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := n.global.nextTransition.Load(), due.UnixMicro(); got != want {
+			t.Fatalf("the next transition of shard_0 is at %d, want the visible_at %d", got, want)
+		}
+		before := committed(n)
+		if _, err := clk.Advance(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if visibleOn(t, n, id, "", 1) {
+			t.Fatal("the event is visible before a pass ran")
+		}
+		v, err := expiringViews{stateViews: stateViews{n.global.machine.Views()}, n: n, sh: n.global}.View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		for seq := uint64(1); seq <= 3; seq++ {
+			if !visibleOn(t, n, id, "", seq) {
+				t.Errorf("after the snapshot woke the pass, the event %d of no tenant is not visible", seq)
+			}
+		}
+		if visibleOn(t, n, id, "tenant-a", 1) {
+			t.Error("the event of tenant-a is visible before its visible_at")
+		}
+		if _, err := clk.Advance(time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if !visibleOn(t, n, id, "tenant-a", 1) || !visibleOn(t, n, id, "tenant-a", 2) {
+			t.Error("after AdvanceTransitions, the events of tenant-a are not visible")
+		}
+		if got := readStream(t, shardOf(n, "tenant-a"), id).stats; got.ScheduledCount != 0 || got.VisibleCount != 2 {
+			t.Errorf("the shard of tenant-a has the counts %+v, want 2 visible events", got)
+		}
+		after := committed(n)
+		if fmt.Sprint(after) == fmt.Sprint(before) {
+			t.Fatal("the promotions wrote no entry")
+		}
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if got := committed(n); fmt.Sprint(got) != fmt.Sprint(after) {
+			t.Errorf("a pass with no due event wrote entries: the shards are at %v, and were at %v", got, after)
+		}
+		if got := n.global.nextTransition.Load(); got != noTransition {
+			t.Errorf("the next transition of shard_0 is at %d, want none", got)
+		}
+	})
+}
+
+// The retirement keeps the positions of the scheduled events: a scheduled
+// event at the lowest position stays when the visible events after it
+// expire and the positions that TRUNCATE left after it are dead, and the
+// dead positions retire once no live event is below them.
+func TestTheRetirementKeepsAScheduledEventAtALowPosition(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, nil)
+		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 10_000_000}
+		id := createStream(t, n, "s", def)
+		a, b := sameShardTenants(t)
+		sh := shardOf(n, a)
+		pass := func() {
+			t.Helper()
+			if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+				t.Fatalf("AdvanceTransitions: %v", err)
+			}
+		}
+		truncate := func(tenant string) {
+			t.Helper()
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+				commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: tenant},
+			}})
+		}
+		// The scheduled event of a is at the position 0.
+		emitScheduled(t, n, id, def, a, 1, clk.Now().Add(time.Hour))
+		emitEvents(t, n, id, def, a, 3)
+		emitEvents(t, n, id, def, b, 2)
+		truncate(b)
+		if _, err := clk.Advance(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		emitEvents(t, n, id, def, a, 1)
+		if _, err := clk.Advance(6 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		pass()
+		got := readStream(t, sh, id)
+		if fmt.Sprint(got.live) != "[0 4 5 6]" || got.stats.VisibleCount != 1 || got.stats.ScheduledCount != 1 {
+			t.Fatalf("after the expiry, the stream has the events at %v and the counts %+v, want the scheduled event at 0, the dead positions 4 and 5 above it, and the visible event at 6", got.live, got.stats)
+		}
+		// At the visible_at of the scheduled event, which is not past
+		// max_age yet.
+		if _, err := clk.Advance(time.Hour - 11*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		pass()
+		if !visibleOn(t, n, id, a, 1) {
+			t.Fatal("the scheduled event at the position 0 did not become visible")
+		}
+		truncate(a)
+		pass()
+		got = readStream(t, sh, id)
+		if len(got.live) != 0 || got.runs != 1 {
+			t.Errorf("after the TRUNCATE of every tenant, the stream has the events at %v and %d runs of deleted positions, want none and 1", got.live, got.runs)
+		}
+	})
+}
+
+// A scheduled event survives a restart of the node, and becomes visible at
+// its time after it.
+func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		fsys := vfs.NewMem()
+		h, _, codes := testHalter()
+		open := func() *Node {
+			t.Helper()
+			n, err := Open(Options{FS: fsys, Dir: "data", Clock: clk, Stop: h.Stop})
+			if err != nil {
+				t.Fatalf("open the node: %v", err)
+			}
+			if _, err := n.Lead(t.Context()); err != nil {
+				t.Fatalf("lead: %v", err)
+			}
+			return n
+		}
+		n := open()
+		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+		id := createStream(t, n, "s", def)
+		emitScheduled(t, n, id, def, "tenant-a", 2, clk.Now().Add(time.Minute))
+		if err := n.Close(t.Context(), false); err != nil {
+			t.Fatalf("close the node: %v", err)
+		}
+		n = open()
+		defer func() {
+			if err := n.Close(context.Background(), true); err != nil {
+				t.Errorf("close the node: %v", err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("the node stopped the process with the codes %v", *codes)
+			}
+		}()
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if got := readStream(t, shardOf(n, "tenant-a"), id).stats; got.ScheduledCount != 2 || visibleOn(t, n, id, "tenant-a", 1) {
+			t.Fatalf("after the restart, the shard has the counts %+v, want 2 scheduled events", got)
+		}
+		if _, err := clk.Advance(time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if !visibleOn(t, n, id, "tenant-a", 1) || !visibleOn(t, n, id, "tenant-a", 2) {
+			t.Error("after the restart and the visible_at, the events are not visible")
 		}
 	})
 }

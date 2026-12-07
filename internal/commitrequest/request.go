@@ -51,12 +51,12 @@ type Request struct {
 	ColumnarAppends     []ColumnarAppend
 	// StreamOps are the operations on the Streams of the shard, in the
 	// order in which the transaction ran them: each a StreamEmit, a
-	// StreamTruncate, a StreamPurgeTenant, or a StreamExpire. The
-	// Adjudicator applies them
-	// when it decides the commit, so it gives the events their sequence
-	// numbers and times in the order of the LSNs, and checks the limits of
-	// the Streams on the state of the commit. The entry has their writes
-	// after the Columnar mutations.
+	// StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote,
+	// or a StreamCancel. The Adjudicator applies them when it decides the
+	// commit, so it gives the events their sequence numbers and times in the
+	// order of the LSNs, and checks the limits of the Streams on the state
+	// of the commit. The entry has their writes after the Columnar
+	// mutations.
 	StreamOps []StreamOp
 	// Finalize, when it is not nil, runs when the Adjudicator has decided
 	// that the request commits, and has given the events of StreamOps their
@@ -94,18 +94,27 @@ func (r Request) NoWrite() bool {
 }
 
 // StreamOp is an operation on a Stream of a commit request: a StreamEmit, a
-// StreamTruncate, a StreamPurgeTenant, or a StreamExpire.
+// StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote, or a
+// StreamCancel.
 type StreamOp interface {
 	isStreamOp()
 }
 
 // StreamEmit adds one event to a Stream. The Adjudicator gives the event its
 // sequence number, after the last one of the Stream on the shard, and its
-// times, the leader time of the entry. Before it adds the event, it deletes
-// the events of the Stream that Limits says are too old, and it makes room
-// for the event within the size limits, or rejects the request. An EMIT
-// reads nothing, so two EMITs to one Stream at the same time both commit,
-// one after the other.
+// times: its emitted_at is the leader time of the entry, and its visible_at
+// the time that Schedule gives. Before it adds the event, it deletes the
+// events of the Stream that Limits says are too old, and it makes room for
+// the event within the size limits, or rejects the request. An EMIT reads
+// nothing, so two EMITs to one Stream at the same time both commit, one
+// after the other.
+//
+// An event whose visible_at is after the commit time is scheduled: it is
+// committed, and not visible until visible_at. An event with a name
+// (Event.HasName) has a Schedule. When the tenant of the event has a
+// scheduled event with the same name in the Stream, the request fails with
+// NAMED_EVENT_EXISTS, or the event is not emitted with
+// Schedule.IgnoreConflict.
 type StreamEmit struct {
 	Stream logentry.StreamID
 	// Limits are the limits of the Stream, from the catalog that built the
@@ -114,7 +123,48 @@ type StreamEmit struct {
 	// Event is the event. The Adjudicator sets its Seq, EmittedAt, and
 	// VisibleAt.
 	Event logentry.StreamEvent
+	// Schedule is when the event becomes visible. The zero Schedule makes
+	// it visible at the commit.
+	Schedule Schedule
 }
+
+// Schedule is when the event of a StreamEmit becomes visible, and what a
+// scheduled event has.
+type Schedule struct {
+	Kind ScheduleKind
+	// AtMicros is the time of ScheduleAt, and AfterMicros the period of
+	// ScheduleAfter, in microseconds. The event becomes visible at the
+	// commit when that time is not after the commit time, or when that
+	// period is not more than 0.
+	AtMicros    int64
+	AfterMicros int64
+	// LatestMicros is the latest visible_at, in microseconds since the
+	// Unix epoch: the end of the range of TIMESTAMP. When the commit time
+	// plus the period of ScheduleAfter is after it, the request fails with
+	// VALUE_OUT_OF_RANGE.
+	LatestMicros int64
+	// Token is the token of the receipt of the event.
+	Token uint64
+	// IgnoreConflict says what an EMIT with a name does when the tenant has
+	// a scheduled event with the same name: emit no event when it is true,
+	// and fail the request otherwise.
+	IgnoreConflict bool
+}
+
+// ScheduleKind is the kind of a Schedule.
+type ScheduleKind uint8
+
+// The kinds of the Schedules.
+const (
+	// ScheduleNone makes the event visible at the commit, and gives it no
+	// receipt.
+	ScheduleNone ScheduleKind = iota
+	// ScheduleAt is VISIBLE AT: the event becomes visible at AtMicros.
+	ScheduleAt
+	// ScheduleAfter is VISIBLE AFTER: the event becomes visible
+	// AfterMicros after the commit time.
+	ScheduleAfter
+)
 
 // StreamLimits are the limits of the events that a Stream keeps on a shard.
 // A limit that the Stream does not have has its Has field false.
@@ -159,7 +209,7 @@ type StreamPurgeTenant struct {
 // the oldest, as a StreamEmit to a Stream with that max_age does, and at most
 // MaxExpiredEvents of them. MaxAgeMicros is more than 0. A request whose
 // StreamOps are only StreamExpire, and that has nothing else to write, makes
-// no entry when no event is expired: its answer is Committed with the LSN 0.
+// no entry when no event is expired, as StreamPromote says.
 type StreamExpire struct {
 	Stream       logentry.StreamID
 	MaxAgeMicros int64
@@ -168,10 +218,41 @@ type StreamExpire struct {
 // MaxExpiredEvents is the most events that one StreamExpire deletes.
 const MaxExpiredEvents = 1000
 
+// StreamPromote makes the scheduled events of a Stream on the shard whose
+// visible_at is at or before the leader time of the entry visible, in the
+// order of their visible_at and then of their sequence numbers, at most
+// MaxPromotedEvents of them. Their bytes stay at their positions in the
+// Stream layer. A request whose
+// StreamOps are only StreamExpire and StreamPromote, and that has nothing
+// else to write, makes no entry when no event changes. Its answer is then
+// Committed with the LSN of the last entry that made the events of its
+// Streams visible before it, or with the LSN 0 when there was none.
+type StreamPromote struct {
+	Stream logentry.StreamID
+}
+
+// MaxPromotedEvents is the most events that one StreamPromote makes
+// visible.
+const MaxPromotedEvents = 1000
+
+// StreamCancel deletes the scheduled event of a Stream with the event ID
+// EventID, of the tenant Tenant, or with no tenant when HasTenant is false.
+// When the shard has no such event that is still scheduled, or its receipt
+// has another token than Token, the request fails with RECEIPT_INVALID.
+type StreamCancel struct {
+	Stream    logentry.StreamID
+	HasTenant bool
+	Tenant    string
+	EventID   [16]byte
+	Token     uint64
+}
+
 func (StreamEmit) isStreamOp()        {}
 func (StreamTruncate) isStreamOp()    {}
 func (StreamPurgeTenant) isStreamOp() {}
 func (StreamExpire) isStreamOp()      {}
+func (StreamPromote) isStreamOp()     {}
+func (StreamCancel) isStreamOp()      {}
 
 // Finalized is what Finalize gets: the commit time of the entry, and what
 // the Adjudicator gave each StreamEmit of the request, in the order of the
@@ -184,11 +265,19 @@ type Finalized struct {
 // AssignedEmit is what the Adjudicator gave the event of a StreamEmit.
 type AssignedEmit struct {
 	EventID [16]byte
+	// Ignored is true when the StreamEmit emitted no event, because its
+	// tenant had a scheduled event with the same name and the StreamEmit
+	// ignores the conflict. The other fields are then zero.
+	Ignored bool
 	Seq     uint64
-	// EmittedAt and VisibleAt are the commit time of the entry, truncated to
-	// the microsecond.
+	// EmittedAt is the commit time of the entry, truncated to the
+	// microsecond, and VisibleAt the time from which the event is visible.
 	EmittedAt time.Time
 	VisibleAt time.Time
+	// Receipt is the receipt of the event of a StreamEmit with a Schedule,
+	// or empty for one with the zero Schedule. It is invalid at once when
+	// the event became visible at the commit.
+	Receipt string
 }
 
 // ColumnarAppend is an append of rows to an Append-Only table whose sequence

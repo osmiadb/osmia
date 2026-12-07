@@ -14,17 +14,18 @@ import (
 // of s: n events of size bytes, the oldest of which became visible at
 // oldest, of the tenant kt.
 func shardCounts(s *state, id catalog.ObjectID, kt keyspace.Tenant, n, size uint64, oldest int64) error {
-	s.Put(keyspace.StreamShardStatsKey(uint64(id)), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: n + 1, EventCount: n, SizeBytes: size}))
-	part, err := keyspace.EncodeStreamShardAgeValue(kt)
+	s.Put(keyspace.StreamShardStatsKey(uint64(id)), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: n + 1, VisibleCount: n, VisibleBytes: size}))
+	part, err := keyspace.EncodeStreamTenantPart(kt)
 	if err != nil {
 		return err
 	}
 	s.Put(keyspace.StreamShardAgeKey(uint64(id), oldest, 1), part)
+	s.Put(keyspace.StreamShardMinPosKey(uint64(id), 0, keyspace.StreamOwnerTenant), part)
 	key, err := keyspace.StreamTenantStatsKey(uint64(id), kt)
 	if err != nil {
 		return err
 	}
-	s.Put(key, keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{EventCount: n, SizeBytes: size, OldestVisibleAt: oldest, OldestSeq: 1}))
+	s.Put(key, keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{VisibleCount: n, VisibleBytes: size, OldestVisibleAt: oldest, OldestVisibleSeq: 1}))
 	return nil
 }
 

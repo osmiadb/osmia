@@ -17,6 +17,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 )
 
 // The tests in this file send interactive transactions: one stream of
@@ -611,17 +612,21 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 	sc := interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		// Each row holds a quarter of the limit of the working memory of a
-		// statement with the bytes that the encoding of its value adds, so
-		// a statement can return the four rows.
-		quarter := strings.Repeat("q", responseMaxBytes/4-4)
+		// Four copies of quarter in one collected row take exactly 64 MiB of
+		// working memory (CollectedRowOverhead + 4*(ValueSlotBytes + len)),
+		// while 100-byte column aliases push the protobuf response past 64 MiB.
+		quarter := strings.Repeat("q", responseMaxBytes/4-access.CollectedRowOverhead/4-access.ValueSlotBytes)
+		aliases := make([]string, 4)
+		for i := range aliases {
+			aliases[i] = "c" + strconv.Itoa(i+1) + "_" + strings.Repeat("a", 97)
+		}
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, v STRING, PRIMARY KEY (id))"))
 		for id := int64(1); id <= 4; id++ {
 			cl.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (?, ?)", int64Value(id), stringValue(quarter)))
 		}
 		var each []*osmiav1.SqlStep
 		for id := int64(1); id <= 4; id++ {
-			each = append(each, sqlStep("SELECT v FROM t WHERE id = ?", int64Value(id)))
+			each = append(each, sqlStep("SELECT v AS "+aliases[id-1]+" FROM t WHERE id = ?", int64Value(id)))
 		}
 		got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: each})
 		wantError(t, "ExecuteTx of the four statements", got, connect.CodeResourceExhausted, "SIZE_LIMIT_EXCEEDED", map[string]string{"limit": "response"})
@@ -633,7 +638,8 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 				t.Fatalf("the statement %q has the count %d, want 1", st.GetSql(), res.GetCount())
 			}
 		}
-		got, _ = tx.execute(t, sqlStep("SELECT v FROM t WHERE id <= 4"))
+		wide := "SELECT v AS " + aliases[0] + ", v AS " + aliases[1] + ", v AS " + aliases[2] + ", v AS " + aliases[3] + " FROM t WHERE id = 1"
+		got, _ = tx.execute(t, sqlStep(wide))
 		wantError(t, "a statement with a result over the limit", got, connect.CodeResourceExhausted, "SIZE_LIMIT_EXCEEDED", map[string]string{"limit": "response"})
 		wantIDs(t, "after the statement over the limit", cl, 1, 2, 3, 4)
 	})

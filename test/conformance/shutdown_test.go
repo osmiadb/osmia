@@ -43,6 +43,9 @@ func TestShutdownRefusesNewRequestsOnSIGTERM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the answer to the head of the request: %v", err)
 	}
+	if err := res.Body.Close(); err != nil {
+		t.Fatalf("close the body of the answer to the head of the request: %v", err)
+	}
 	if res.StatusCode != http.StatusContinue {
 		t.Fatalf("the answer to the head of the request is %d, want 100", res.StatusCode)
 	}
@@ -235,6 +238,9 @@ func holdBodyRequest(t *testing.T, addr string) (net.Conn, *bufio.Reader) {
 	if err != nil {
 		t.Fatalf("read the answer to the head of the request: %v", err)
 	}
+	if err := res.Body.Close(); err != nil {
+		t.Fatalf("close the body of the answer to the head of the request: %v", err)
+	}
 	if res.StatusCode != http.StatusContinue {
 		t.Fatalf("the answer to the head of the request is %d, want 100", res.StatusCode)
 	}
@@ -303,6 +309,9 @@ func TestShutdownEndsAtOnceOnASecondSignal(t *testing.T) {
 				t.Fatalf("osmia ended with %v after a second signal, want the end by %v", s.p.state, c.second)
 			}
 			if res, err := http.ReadResponse(br, nil); err == nil {
+				if cerr := res.Body.Close(); cerr != nil {
+					t.Errorf("close unexpected response body: %v", cerr)
+				}
 				t.Errorf("the request in progress got the response %d, want a closed connection", res.StatusCode)
 			}
 			if slices.ContainsFunc(s.p.logLines(), eventLine("server_stopped")) {

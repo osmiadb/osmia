@@ -164,8 +164,10 @@ jobs:
         run: go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...
         env:
           GOFLAGS: -tags=osmiatest
-      - name: Check that each action from outside the repository is pinned to a commit
-        run: go run ./tools/pincheck
+      - name: Check workflow action pinning, permissions, and script safety
+        run: |
+          go run ./tools/pincheck
+          go test -count=1 ./tools/pincheck
       # govulncheck reads the versions of the dependencies from the go.mod of
       # each module of the workspace, without the workspace: a user of a
       # module builds it with those versions.
@@ -223,6 +225,10 @@ jobs:
         run: |
           go run ./tools/archcheck
           go test -count=1 ./tools/archcheck
+      - name: Check the external module allowlists of the binary and Go modules
+        run: |
+          go run ./tools/depcheck
+          go test -count=1 ./tools/depcheck
       - name: Check that errors and log lines are built from no data value
         run: go run ./tools/msgcheck ./...
       - name: Check that errors and log lines of the test-only build are built from no data value

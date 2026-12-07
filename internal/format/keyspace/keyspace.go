@@ -31,7 +31,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -50,7 +49,14 @@ var noBucket = [2]byte{0xff, 0xfe}
 
 // BucketOf returns the deterministic virtual bucket (0..1023) of tenantID.
 func BucketOf(tenantID string) uint16 {
-	sum := sha256.Sum256(unsafe.Slice(unsafe.StringData(tenantID), len(tenantID)))
+	var sum [sha256.Size]byte
+	if len(tenantID) <= 1024 {
+		var buf [1024]byte
+		n := copy(buf[:], tenantID)
+		sum = sha256.Sum256(buf[:n])
+	} else {
+		sum = sha256.Sum256([]byte(tenantID))
+	}
 	return binary.BigEndian.Uint16(sum[:2]) & bucketMask
 }
 

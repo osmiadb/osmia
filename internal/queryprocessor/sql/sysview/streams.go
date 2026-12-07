@@ -26,10 +26,11 @@ import (
 // unmatched_count and oldest_unmatched_age count the visible events alone,
 // and scheduled_event_count and next_scheduled_at the scheduled ones.
 //
-// No Consumer exists, so each event of a 'WORKQUEUE' Stream matches the
-// filter of no Consumer, and a 'LIMITS' Stream has no such event. No
-// Schedule exists either: the columns of cron have the values of a Stream
-// with no cron.
+// The counts of a 'WORKQUEUE' Stream also count its visible events that no
+// Consumer took, and keep the oldest of them for each tenant. A 'LIMITS'
+// Stream keeps each event for its limits, so no event counts as unmatched.
+// No Schedule exists: the columns of cron have the values of a Stream with
+// no cron.
 
 // The values of the columns of the views of the Streams.
 const (
@@ -125,7 +126,7 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 		if s.HasMaxSizePerTenant {
 			row.MaxSizePerTenantBytes = types.Uint64Value(s.MaxSizePerTenantBytes)
 		}
-		if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, t.EventCount-t.ScheduledCount, t.HasOldest, t.OldestVisibleAt); err != nil {
+		if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, t.UnmatchedCount, t.HasOldestUnmatched, t.OldestUnmatchedAt); err != nil {
 			return err
 		}
 		return yield(row)
@@ -162,8 +163,7 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 					row.UtilizationPct = utilization(st.SizeBytes, s.MaxSizePerTenantBytes)
 				}
 			}
-			visible := st.EventCount - st.ScheduledCount
-			if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, visible, visible > 0, st.OldestVisibleAt); err != nil {
+			if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, st.UnmatchedCount, st.UnmatchedCount > 0, st.OldestUnmatchedAt); err != nil {
 				return err
 			}
 			return yield(row)
@@ -202,11 +202,10 @@ func nextScheduledAt(s *catalog.Stream, at int64) (types.Value, error) {
 	return types.TimestampValue(ts), nil
 }
 
-// unmatched returns the number of the events of n events of the Stream s
-// that match the filter of no Consumer, and the age at the time of the
-// statement of the oldest of them, whose visible_at is oldest when has is
-// true. Every event of a 'WORKQUEUE' Stream matches none, and no event of a
-// 'LIMITS' Stream counts.
+// unmatched returns n, the number of the visible events of the Stream s
+// that no Consumer took, and the age at the time of the statement of the
+// oldest of them, whose visible_at is oldest when has is true. No event of
+// a 'LIMITS' Stream counts.
 func unmatched(c *Context, s *catalog.Stream, n uint64, has bool, oldest int64) (types.Value, types.Value, error) {
 	if s.Retention != catalog.RetentionWorkQueue || n == 0 || !has {
 		return types.Uint64Value(0), types.Null(), nil

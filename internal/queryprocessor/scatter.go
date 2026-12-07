@@ -193,11 +193,21 @@ func planNeeds(p plan.Plan) shardNeeds {
 			return
 		}
 		seen[n] = true
-		if sv, ok := n.(*plan.SystemView); ok {
-			switch sv.View {
+		switch n := n.(type) {
+		case *plan.SystemView:
+			switch n.View {
 			case systemviews.TableTenants:
 				needs.dataShards = true
-			case systemviews.StreamTenants:
+			case systemviews.StreamTenants, systemviews.ConsumerTenants, systemviews.Inflight:
+				needs.global, needs.dataShards = true, true
+			}
+		case *plan.DeadLetterScan:
+			switch {
+			case !n.Source.Every:
+				needs.dataShards = true
+			case n.Pinned && n.TenantNull:
+				needs.global = true
+			default:
 				needs.global, needs.dataShards = true, true
 			}
 		}
@@ -215,12 +225,21 @@ func planNeeds(p plan.Plan) shardNeeds {
 }
 
 // pinnedStreamPage reports whether the plan p is a paginated SELECT of the
-// events of a Stream whose WHERE gives the read one tenant. The value of the
-// tenant is known only when the scan runs, so the Query opens every shard
-// that a read of every tenant opens, and the scan reads one.
+// events of a Stream or of a DLQ whose WHERE gives the read one tenant. The
+// value of the tenant is known only when the scan runs, so the Query opens
+// every shard that a read of every tenant opens, and the scan reads one.
 func pinnedStreamPage(p plan.Plan) bool {
 	sel, ok := p.(*plan.Select)
-	return ok && sel.Page != nil && sel.Page.Stream != nil && sel.Page.Stream.Scan.Pinned
+	if !ok || sel.Page == nil {
+		return false
+	}
+	switch {
+	case sel.Page.Stream != nil:
+		return sel.Page.Stream.Scan.Pinned
+	case sel.Page.DeadLetters != nil:
+		return sel.Page.DeadLetters.Scan.Pinned
+	}
+	return false
 }
 
 // shardSnap holds the open linearizable snapshot of a single shard inside
@@ -757,11 +776,16 @@ func isTableDataKind(k keys.Kind) bool {
 	return false
 }
 
-// isStreamKind reports whether the keys of k hold the events of a Stream.
-// The keys of the events of a tenant are on the Data Shard of the tenant,
-// and the keys of the events with no tenant are on Shard 0. Each of these
-// shards has its own stream_meta keys, for the events that it holds.
-func isStreamKind(k keys.Kind) bool { return k == keys.StreamEvent || k == keys.StreamMeta }
+// isStreamKind reports whether the keys of k hold the events of a Stream, or
+// the state of a Consumer of them. The keys of the events of a tenant, and
+// of the state of a Consumer for the tenant, are on the Data Shard of the
+// tenant, and the keys of the events with no tenant are on Shard 0. Each of
+// these shards has its own stream_meta keys, for the events that it holds,
+// and its own keys of the state of a Consumer on the shard, under the
+// prefix of no tenant.
+func isStreamKind(k keys.Kind) bool {
+	return k == keys.StreamEvent || k == keys.StreamMeta || k == keys.ConsumerState
+}
 
 // singleTenantRange checks whether [lower, upper) falls strictly within one
 // tenant's span of a TENANT KEY table or of a Stream, returning that tenant
@@ -830,6 +854,12 @@ func singleTenantRange(k keys.Kind, lower, upper []byte) (string, bool) {
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.StreamEventSpan(streamID, kt.Scope())
 		}
+	case keys.ConsumerState:
+		var consumerID uint64
+		consumerID, kt, _, err = keyspace.DecodeConsumerStatePrefix(lower)
+		if err == nil && kt.HasTenant() {
+			span, err = keyspace.ConsumerStateSpan(consumerID, kt.Scope())
+		}
 	default:
 		return "", false
 	}
@@ -860,10 +890,12 @@ func noTenantStreamRange(lower, upper []byte) bool {
 // streamShards returns the shards that hold the keys of the kind k of a
 // Stream in [lower, upper): the Data Shard of one tenant when the range is
 // in the span of that tenant, Shard 0 when it is in the span of the events
-// with no tenant, and Shard 0 and every Data Shard otherwise. Each shard is
-// once in the result.
+// with no tenant, and Shard 0 and every Data Shard otherwise. A range of
+// the keys of the state of a Consumer with no tenant is on every shard too,
+// because each shard has the keys of the state of the Consumer on the shard
+// under that prefix. Each shard is once in the result.
 func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
-	if k == keys.StreamEvent {
+	if k == keys.StreamEvent || k == keys.ConsumerState {
 		if tid, single := singleTenantRange(k, lower, upper); single {
 			sn, err := mv.tenantShard(tid)
 			if err != nil {
@@ -901,14 +933,22 @@ func (mv *MultiView) tenantShard(tid string) (*shardSnap, error) {
 }
 
 // streamShardForKey returns the shard of key, a key of the kind k of a
-// Stream: the Data Shard of the tenant of a stream_event key, or Shard 0 for
-// one with no tenant. A stream_meta key belongs to each shard, so a read of
-// one key has no shard.
+// Stream: the Data Shard of the tenant of a stream_event or a consumer_state
+// key, or Shard 0 for one with no tenant. A stream_meta key belongs to each
+// shard, so a read of one key has no shard.
 func (mv *MultiView) streamShardForKey(k keys.Kind, key []byte) (*shardSnap, error) {
-	if k == keys.StreamMeta {
+	var (
+		kt  keyspace.Tenant
+		err error
+	)
+	switch k {
+	case keys.StreamMeta:
 		return nil, fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", k.Name())
+	case keys.ConsumerState:
+		_, kt, _, err = keyspace.DecodeConsumerStatePrefix(key)
+	default:
+		_, kt, _, err = keyspace.DecodeStreamEventPrefix(key)
 	}
-	_, kt, _, err := keyspace.DecodeStreamEventPrefix(key)
 	if err != nil {
 		return nil, err
 	}

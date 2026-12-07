@@ -101,8 +101,9 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires FROM a single table")
 	}
 	// The unique key of the target: the primary key of a standard table,
-	// the sequence number of the rows of an Append-Only table, and seq of
-	// the events of a Stream and of its scheduled events.
+	// the sequence number of the rows of an Append-Only table, seq of the
+	// events of a Stream and of its scheduled events, and event_id of the
+	// events of a DLQ.
 	var unique []int
 	seqSlot := -1
 	switch src := out.From[0].Source.(type) {
@@ -127,8 +128,13 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 			return nil, everyTenantPage()
 		}
 		unique = []int{access.SeqColumn}
+	case *DeadLetters:
+		if src.Every && !pinsTenant(out.Where) {
+			return nil, everyTenantPage()
+		}
+		unique = []int{access.EventIDColumn}
 	default:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, or scheduled_events() in FROM")
+		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), or dead_letters() in FROM")
 	}
 	if out.Order, err = b.orderBy(q.OrderBy, sel); err != nil {
 		return nil, err
@@ -205,7 +211,7 @@ func everyTenantPage() error {
 }
 
 // pinsTenant reports whether the condition where of a paginated SELECT,
-// which reads the events of a Stream alone, makes a read of every tenant a
+// which reads the events of a Stream or of a DLQ alone, makes a read of every tenant a
 // read of one tenant: a term of its outermost AND is tenant IS NULL, or
 // tenant = <value> with a value that reads no event and has one value for
 // the statement. The planner narrows the read by the same terms.

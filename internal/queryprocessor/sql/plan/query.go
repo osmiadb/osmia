@@ -88,16 +88,19 @@ const (
 // WHERE filter, completed ORDER BY keys, select-list items, and key-order
 // classification.
 type PagePlan struct {
-	// Scan is the scan of a table, and nil for a read of a Stream.
+	// Scan is the scan of a table, and nil for a read of a Stream or of a
+	// DLQ.
 	Scan *Scan
-	// Stream is the scan of a Stream, and nil for a read of a table.
-	Stream     *StreamPage
-	Where      *bind.Expr
-	Order      []bind.SortKey
-	Items      []*bind.Expr
-	StoredItem []int
-	KeyOrder   KeyOrder
-	OneCol     []bool
+	// Stream is the scan of a Stream, and DeadLetters the scan of a DLQ.
+	// Each is nil for a read of another source.
+	Stream      *StreamPage
+	DeadLetters *DeadLetterPage
+	Where       *bind.Expr
+	Order       []bind.SortKey
+	Items       []*bind.Expr
+	StoredItem  []int
+	KeyOrder    KeyOrder
+	OneCol      []bool
 }
 
 // paginatedSelect builds the plan of a paginated SELECT statement.
@@ -125,10 +128,14 @@ func paginatedSelect(s *bind.Select) *Select {
 		Items:      s.Items,
 		StoredItem: stored,
 	}
-	if ss, ok := scanNode.(*StreamScan); ok {
-		page.Stream = streamPage(ss, where, s.Order)
+	switch n := scanNode.(type) {
+	case *StreamScan:
+		page.Stream = streamPage(n, where, s.Order)
 		page.KeyOrder = page.Stream.keyOrder(s.Order)
-	} else {
+	case *DeadLetterScan:
+		page.DeadLetters = deadLetterPage(n, s.Order)
+		page.KeyOrder = page.DeadLetters.keyOrder(s.Order)
+	default:
 		page.Scan = scanNode.(*Scan)
 		page.KeyOrder = keyOrderMatch(s.Order, rows, true)
 		_, page.OneCol = page.Scan.keyOrder()

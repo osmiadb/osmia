@@ -110,6 +110,9 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 	if pp.Stream != nil {
 		return r.streamSelectPage(pp, hasTok, tok, page, env, out)
 	}
+	if pp.DeadLetters != nil {
+		return r.deadLetterSelectPage(pp, hasTok, tok, page, env, out)
+	}
 	if pp.KeyOrder != plan.NoKeyOrder && pp.Scan.Time != nil {
 		return r.runTimeKeyOrderPage(pp, hasTok, tok, page, env, out)
 	}

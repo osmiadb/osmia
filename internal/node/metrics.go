@@ -2,13 +2,19 @@ package node
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
@@ -23,6 +29,9 @@ type nodeMetricsAgg struct {
 	inProgress     map[string]map[string]int
 	idemRecords    map[string]int64
 	idemRecordByte map[string]int64
+	// consumerCounts holds the counters of each Consumer, by its ID, since
+	// the node began to lead.
+	consumerCounts map[uint64]adjudicator.ConsumerCounts
 }
 
 func newNodeMetricsAgg(reg *metrics.Registry) *nodeMetricsAgg {
@@ -32,6 +41,7 @@ func newNodeMetricsAgg(reg *metrics.Registry) *nodeMetricsAgg {
 		inProgress:     make(map[string]map[string]int),
 		idemRecords:    make(map[string]int64),
 		idemRecordByte: make(map[string]int64),
+		consumerCounts: make(map[uint64]adjudicator.ConsumerCounts),
 	}
 }
 
@@ -199,7 +209,6 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 	}
 	out := make([]metrics.Stream, len(defs))
 	oldest := make([]int64, len(defs))
-	visible := make([]uint64, len(defs))
 	for i, d := range defs {
 		out[i] = metrics.Stream{SchemaName: d.schema, StreamName: d.name, HasMaxSize: d.def.HasMaxSize, MaxSizeBytes: d.def.MaxSizeBytes}
 		oldest[i] = math.MaxInt64
@@ -219,13 +228,17 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 			count, size := stats.Events()
 			out[i].Events += count
 			out[i].SizeBytes += size
-			visible[i] += stats.VisibleCount
-			st, err := readStreamTimes(v, id)
+			out[i].UnmatchedEvents += stats.UnmatchedCount
+			key, _, found, err := firstKey(v, keyspace.StreamShardUnmatchedSpan(id))
 			if err != nil {
 				return nil, errors.Join(err, v.Close())
 			}
-			if st.hasOldest {
-				oldest[i] = min(oldest[i], st.oldest)
+			if found {
+				_, at, _, err := keyspace.DecodeStreamShardUnmatchedKey(key)
+				if err != nil {
+					return nil, errors.Join(err, v.Close())
+				}
+				oldest[i] = min(oldest[i], at)
 			}
 			out[i].EmittedEvents += n.emittedSinceLead(sh, streams, id)
 		}
@@ -235,15 +248,16 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 	}
 	now := n.o.Clock.Now()
 	for i, d := range defs {
-		// No Consumer exists, so each visible event of a 'WORKQUEUE'
-		// Stream matches none, and a 'LIMITS' Stream has no such event. A
-		// scheduled event is not in a queue until it becomes visible.
-		if d.def.Retention != catalog.RetentionWorkQueue || visible[i] == 0 {
+		// Only the visible events of a 'WORKQUEUE' Stream count as
+		// unmatched.
+		if d.def.Retention != catalog.RetentionWorkQueue {
+			out[i].UnmatchedEvents = 0
 			continue
 		}
-		out[i].UnmatchedEvents = visible[i]
-		out[i].HasOldestUnmatched = oldest[i] != math.MaxInt64
-		out[i].OldestUnmatchedAge = max(0, now.Sub(time.UnixMicro(oldest[i])))
+		if oldest[i] != math.MaxInt64 {
+			out[i].HasOldestUnmatched = true
+			out[i].OldestUnmatchedAge = max(0, now.Sub(time.UnixMicro(oldest[i])))
+		}
 	}
 	return out, nil
 }
@@ -269,5 +283,157 @@ func (n *Node) recordLeadEnds() {
 		for _, id := range streams.Streams() {
 			sh.leadEnds[id] = streams.Len(id)
 		}
+	}
+}
+
+// ConsumerCounted adds what an entry of the shard did to the events of the
+// Consumer id to the counters of the node.
+func (m *shardMetrics) ConsumerCounted(id uint64, n adjudicator.ConsumerCounts) {
+	a := m.agg
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c := a.consumerCounts[id]
+	c.Delivered += n.Delivered
+	c.Acked += n.Acked
+	c.Naked += n.Naked
+	c.Termed += n.Termed
+	c.Expired += n.Expired
+	c.DeadLetteredMaxDeliver += n.DeadLetteredMaxDeliver
+	c.DeadLetteredTerm += n.DeadLetteredTerm
+	a.consumerCounts[id] = c
+}
+
+// counted returns what the entries since the node began to lead did to the
+// events of the Consumer id.
+func (a *nodeMetricsAgg) counted(id catalog.ObjectID) adjudicator.ConsumerCounts {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.consumerCounts[uint64(id)]
+}
+
+// consumerWorkers returns the number of the Consume streams connected to the
+// Consumer id.
+func (n *Node) consumerWorkers(id catalog.ObjectID) uint64 {
+	e := n.consumers
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if sub, ok := e.subs[uint64(id)]; ok {
+		return uint64(len(sub.workers))
+	}
+	return 0
+}
+
+// consumerMetrics returns the numbers of the metrics of the Consumers,
+// summed over the Data Shards, with the number of the events in process of
+// each shard apart.
+func (n *Node) consumerMetrics() ([]metrics.Consumer, error) {
+	meta, err := n.meta.machine.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	defs, err := listConsumers(meta)
+	if cerr := meta.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]metrics.Consumer, len(defs))
+	oldest := make([]int64, len(defs))
+	for i, d := range defs {
+		counts := n.metricsAgg.counted(d.def.ID)
+		out[i] = metrics.Consumer{
+			SchemaName: d.schema, ConsumerName: d.name, Workers: n.consumerWorkers(d.def.ID),
+			Delivered: counts.Delivered, Acked: counts.Acked, Naked: counts.Naked, Termed: counts.Termed, Expired: counts.Expired,
+			DeadLetteredMaxDeliver: counts.DeadLetteredMaxDeliver, DeadLetteredTerm: counts.DeadLetteredTerm,
+		}
+		oldest[i] = math.MaxInt64
+	}
+	for _, sh := range n.dataShards {
+		v, err := sh.machine.Views().View()
+		if err != nil {
+			return nil, err
+		}
+		look := access.Look(v.Scan)
+		for i, d := range defs {
+			t, err := access.ReadConsumerTotals(look, nil, d.def.ID)
+			if err != nil {
+				return nil, errors.Join(err, v.Close())
+			}
+			c := &out[i]
+			c.Inflight = append(c.Inflight, metrics.ShardCount{ShardID: sh.id, N: t.InflightCount})
+			c.DeadLetterEvents += t.DLQCount
+			c.DeadLetterSizeBytes += t.DLQBytes
+			c.DroppedUnconsumed += t.DroppedUnconsumedCount
+			c.DeadLetterDropped += t.DLQDroppedCount
+			err = access.ReadConsumerTenants(look, nil, d.def, tenant.ID{}, func(ct access.ConsumerTenant) error {
+				c.LagEvents += ct.Stats.LagCount
+				c.BlockedOrderingKeys += ct.Stats.BlockedKeyCount
+				if ct.Stats.LagCount > 0 {
+					oldest[i] = min(oldest[i], ct.Stats.OldestPendingAt)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, errors.Join(err, v.Close())
+			}
+		}
+		if err := v.Close(); err != nil {
+			return nil, err
+		}
+	}
+	now := n.o.Clock.Now()
+	for i := range out {
+		if oldest[i] != math.MaxInt64 {
+			out[i].HasOldestPending = true
+			out[i].OldestPendingAge = max(0, now.Sub(time.UnixMicro(oldest[i])))
+		}
+	}
+	return out, nil
+}
+
+// namedConsumer is a Consumer of the catalog, with its names.
+type namedConsumer struct {
+	schema, name string
+	def          *catalog.Consumer
+}
+
+// listConsumers returns the Consumers of the catalog of v, by namespace and
+// then by name.
+func listConsumers(v *statemachine.View) ([]namedConsumer, error) {
+	names := catalog.Scan(v.Scan)
+	get := catalog.Get(v.Get)
+	var defs []namedConsumer
+	err := names.Names(catalog.NoNamespace, func(schema string, ns catalog.NameTarget) error {
+		if ns.Kind != catalog.KindNamespace {
+			return nil
+		}
+		return names.Names(ns.ID, func(name string, target catalog.NameTarget) error {
+			if target.Kind != catalog.KindConsumer {
+				return nil
+			}
+			d, found, err := get.Descriptor(target.ID)
+			if err != nil {
+				return err
+			}
+			c, ok := d.(*catalog.Consumer)
+			if !found || !ok {
+				return fmt.Errorf("the name of the consumer %d names no definition of a consumer", target.ID)
+			}
+			defs = append(defs, namedConsumer{schema: schema, name: name, def: c})
+			return nil
+		})
+	})
+	return defs, err
+}
+
+// SettleFailed counts an action of Settle, of the action action, that failed
+// with the reason reason.
+func (n *Node) SettleFailed(action, reason string) {
+	if n.o.Metrics != nil {
+		n.o.Metrics.SettleFailed(action, reason)
 	}
 }

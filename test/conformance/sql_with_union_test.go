@@ -432,7 +432,8 @@ func TestUnnestGivesARowForEachElement(t *testing.T) {
 // does an Array that gives no type of its elements. Another number of
 // arguments, and a name that no function in FROM has, fail with SQL_SYNTAX.
 // unnest reads the tables before it, and not the tables after it.
-// dead_letters() fails with UNIMPLEMENTED.
+// dead_letters() takes the name of a Consumer, and a string fails with
+// TYPE_MISMATCH.
 func TestAnUnnestThatIsNoStatementFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -453,6 +454,7 @@ func TestAnUnnestThatIsNoStatementFails(t *testing.T) {
 				twoArgs  = "SELECT x FROM unnest(ARRAY[1], ARRAY[2]) AS x"
 				noArgs   = "SELECT x FROM unnest() AS x"
 				unknown  = "SELECT x FROM explode(ARRAY[1]) AS x"
+				dlqName  = "SELECT 1 FROM dead_letters('c')"
 			)
 			for _, q := range []struct {
 				sql  string
@@ -465,7 +467,7 @@ func TestAnUnnestThatIsNoStatementFails(t *testing.T) {
 				{noArgs, at("SQL_SYNTAX", noArgs, "unnest")},
 				{unknown, at("SQL_SYNTAX", unknown, "explode")},
 				{"SELECT tag FROM unnest(l.tags) AS tag", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "l"}}},
-				{"SELECT 1 FROM dead_letters('c')", failure{code: connect.CodeUnimplemented}},
+				{dlqName, at("TYPE_MISMATCH", dlqName, "'c'")},
 			} {
 				cl.fails(t, q.want, sqlStep(q.sql))
 			}

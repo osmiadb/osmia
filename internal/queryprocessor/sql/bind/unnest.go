@@ -6,8 +6,10 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Unnest is the source of the item unnest(arr) of FROM: one row for each
@@ -30,6 +32,23 @@ type ScheduledEvents struct {
 }
 
 func (*ScheduledEvents) source() {}
+
+// DeadLetters is the source of the item dead_letters(<consumer>) of FROM:
+// the events in the DLQ of the Consumer. The row of an event has the
+// columns of access.DeadLetterColumns.
+type DeadLetters struct {
+	access.DeadLetters
+	// Schema is the name of the namespace of the Consumer, and Object its
+	// name.
+	Schema, Object string
+	// Tenant is the tenant ID of the transaction, or the zero ID when it has
+	// none. Every is true when the statement reads the DLQ of every tenant:
+	// a Query without a tenant ID.
+	Tenant tenant.ID
+	Every  bool
+}
+
+func (*DeadLetters) source() {}
 
 // tableKernel is the kernel of a signature of a table function: it adds the
 // relation of the rows of the call c, the item f of FROM, to the scope sc of
@@ -127,10 +146,47 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 	}
 }
 
-// notRead is the kernel of a table function that this server does not run:
-// a call of it fails with UNIMPLEMENTED.
-func notRead(_ *binder, c *call, _ *syntax.TableFunc, _ *scope) (Source, error) {
-	return nil, notBuilt("this server does not run the function " + c.name)
+// DeadLetters is the kernel of dead_letters(<consumer>). The argument is
+// the name of a Consumer, with or without its namespace, and not an
+// expression: another argument fails with TYPE_MISMATCH. The statement
+// reads the DLQ of the tenants that a read of the Stream of the Consumer
+// reads. The item has the name that AS gives, or else the name
+// dead_letters.
+func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
+	return func(b *binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+		arg := c.written[0]
+		ref, ok := arg.(*syntax.ColumnRef)
+		if !ok || len(ref.Parts) > 2 {
+			return nil, mismatch(arg.Pos(), "the function "+c.name+" takes the name of a consumer as its argument 1, not an expression")
+		}
+		name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
+		if len(ref.Parts) == 2 {
+			name.Schema = ref.Parts[0]
+		}
+		def, _, schema, err := consumer(name, b.catalog.Uses)
+		if err != nil {
+			return nil, at(err, arg.Pos())
+		}
+		_, tenanted := b.tenant.Get()
+		cols := access.DeadLetterColumns()
+		columns := make([]Column, len(cols))
+		for i, col := range cols {
+			columns[i] = Column{Name: col.Name, Type: col.Type}
+		}
+		r := &relation{name: c.name, columns: columns, at: f.Pos()}
+		if f.Alias != nil {
+			r.name = f.Alias.Name
+		}
+		r.qualifiers = []qualifier{{name: r.name}}
+		if err := sc.add(r, f.Pos()); err != nil {
+			return nil, err
+		}
+		return &DeadLetters{
+			DeadLetters: access.DeadLetters{Consumer: def},
+			Schema:      schema,
+			Object:      name.Name.Name,
+			Tenant:      b.tenant,
+			Every:       b.query && !tenanted,
+		}, nil
+	}
 }
-
-func (tableFunctions) DeadLetters(functions.Signature) tableKernel { return notRead }

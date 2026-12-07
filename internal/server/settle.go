@@ -19,7 +19,8 @@ import (
 // shard that is not reachable gets LEADER_UNAVAILABLE, while the actions on
 // the other shards keep their effect. A request with no action, or with an
 // action that sets none of the actions, fails with INVALID_REQUEST and
-// applies nothing.
+// applies nothing. Each action that fails counts in the metric of the
+// failures of Settle.
 func (s *databaseService) Settle(ctx context.Context, req *osmiav1.SettleRequest) (*osmiav1.SettleResponse, error) {
 	if len(req.GetActions()) == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "the request has no action; a request of Settle has at least one")
@@ -77,8 +78,19 @@ func (s *databaseService) Settle(ctx context.Context, req *osmiav1.SettleRequest
 				return nil, s.failed(ctx, err)
 			}
 			r.ErrorReason = e.Reason().Reason()
+			n.SettleFailed(settleActionNames[actions[i].Kind], r.ErrorReason)
 		}
 		res.Results[i] = r
 	}
 	return res, nil
+}
+
+// settleActionNames holds the name of each action of Settle, as the metric
+// of the failures of Settle labels it.
+var settleActionNames = map[node.SettleKind]string{
+	node.SettleAck:    "ACK",
+	node.SettleNak:    "NAK",
+	node.SettleTerm:   "TERM",
+	node.SettleExtend: "EXTEND",
+	node.SettleCancel: "CANCEL",
 }

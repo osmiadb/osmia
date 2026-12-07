@@ -617,6 +617,8 @@ type consumers struct {
 	maxBytes         int64
 	maxShardInflight uint64
 	maxVisits        int
+	// metrics counts what the entries did to the events of the Consumers.
+	metrics Metrics
 }
 
 func newConsumers(source ConsumerSource, ready func([]uint64), catalog logentry.LSN) consumers {
@@ -1035,6 +1037,9 @@ type runConsumer struct {
 	walk       *walkResult
 	backfill   []byte
 	backfilled bool
+	// counts is what the run did to the events of the Consumer, which the
+	// metrics count once the entry of the run is appended.
+	counts ConsumerCounts
 }
 
 // runCTenant is the state of a Consumer for one tenant as a run changes it.
@@ -1925,6 +1930,11 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, id [16]byte, f keyspace
 			return false
 		}
 	}
+	if reason == keyspace.DeadLetterTerm {
+		c.counts.DeadLetteredTerm++
+	} else {
+		c.counts.DeadLetteredMaxDeliver++
+	}
 	return r.enforceDLQSize(c, maxConsumerChanges)
 }
 
@@ -2167,9 +2177,12 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 			}
 			r.removeVisible(c.s, st, f.Event, true)
 		}
+		c.counts.Acked++
 	case commitrequest.SettleTerm:
+		c.counts.Termed++
 		r.toDLQ(c, t, op.EventID, f, keyspace.DeadLetterTerm)
 	case commitrequest.SettleNak:
+		c.counts.Naked++
 		if f.DeliverCount >= c.def.MaxDeliver {
 			r.toDLQ(c, t, op.EventID, f, keyspace.DeadLetterMaxDeliver)
 			return nil
@@ -2212,7 +2225,7 @@ func (r *streamRun) redeliverRecord(c *runConsumer, t *runCTenant, id [16]byte, 
 	}
 	c.usedDue[id] = true
 	old := f.DueAt
-	f.RetryWaiting, f.DueAt, f.AckWaitMicros = false, r.now+c.def.AckWaitMicros, c.def.AckWaitMicros
+	f.RetryWaiting, f.DueAt, f.AckWaitMicros, f.DeliveredAt = false, r.now+c.def.AckWaitMicros, c.def.AckWaitMicros, r.now
 	f.Token, f.DeliverCount = randomUint64(), f.DeliverCount+1
 	if !r.putInflight(c, t, id, f, old, true) {
 		return false
@@ -2257,7 +2270,7 @@ func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, kv commitreque
 		return false
 	}
 	f := keyspace.ConsumerInflight{
-		Event: p.Event, DueAt: r.now + c.def.AckWaitMicros, AckWaitMicros: c.def.AckWaitMicros,
+		Event: p.Event, DueAt: r.now + c.def.AckWaitMicros, AckWaitMicros: c.def.AckWaitMicros, DeliveredAt: r.now,
 		Token: randomUint64(), DeliverCount: 1, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive,
 	}
 	if f.Event.HasOrderingKey {
@@ -2296,6 +2309,7 @@ func (r *streamRun) delivered(c *runConsumer, t *runCTenant, id [16]byte, f keys
 		Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 		DeliverCount: f.DeliverCount, RedriveCount: f.RedriveCount, AckWaitMicros: f.AckWaitMicros, Receipt: receipt,
 	})
+	c.counts.Delivered++
 	return true
 }
 
@@ -3214,6 +3228,7 @@ func (r *streamRun) expireDeliveries(c *runConsumer, limit int) bool {
 			r.err = fmt.Errorf("consumer %d has an expired delivery that its state does not hold", c.id)
 			return false
 		}
+		c.counts.Expired++
 		if f.DeliverCount >= c.def.MaxDeliver {
 			if !r.toDLQ(c, t, x.id, f, keyspace.DeadLetterMaxDeliver) {
 				return false
@@ -3579,6 +3594,9 @@ func (c *streamCache) applyConsumers(r *streamRun) {
 		}
 	}
 	for _, rc := range r.consList {
+		if rc.counts != (ConsumerCounts{}) {
+			cs.metrics.ConsumerCounted(rc.id, rc.counts)
+		}
 		s, ok := cs.scheds[rc.id]
 		if !ok {
 			continue

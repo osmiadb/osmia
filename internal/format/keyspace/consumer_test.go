@@ -251,7 +251,7 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 				s   string
 			}{{false, ""}, {true, ""}, {true, "payment API timeout"}} {
 				f := keyspace.ConsumerInflight{
-					Event: ev, DueAt: -5, RetryWaiting: !redrive, AckWaitMicros: math.MaxInt64, Token: math.MaxUint64, DeliverCount: 7,
+					Event: ev, DueAt: -5, RetryWaiting: !redrive, AckWaitMicros: math.MaxInt64, DeliveredAt: math.MinInt64 + 1, Token: math.MaxUint64, DeliverCount: 7,
 					RedriveCount: 8, HasLastError: lastErr.has, LastError: lastErr.s, FromRedrive: redrive,
 				}
 				if got, err := keyspace.DecodeConsumerInflight(keyspace.EncodeConsumerInflight(f)); err != nil || got != f {

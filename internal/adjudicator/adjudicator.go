@@ -199,6 +199,11 @@
 // only when neither the Stream nor a DLQ holds it. A ConsumerExpire ends the
 // deliveries whose deadlines passed and deletes the oldest events of the DLQ
 // past dead_letter_max_age or dead_letter_max_size, in bounded entries.
+// A delivery records its leader time, which the views of the events in
+// process show. The decision of an entry counts its deliveries, its
+// settlements, its expiries, and its moves to the DLQ for each Consumer, and
+// the Adjudicator reports the counts to its Metrics after it appended the
+// entry: a decision that reads more and decides again reports nothing.
 //
 // The deletion of the oldest events by the limits of a Stream deletes the
 // state of each Consumer for the event that is not in its DLQ, which ends a
@@ -247,6 +252,22 @@ type Metrics interface {
 	// TxHistorySize records the size of the history, counted as its budget
 	// counts it.
 	TxHistorySize(bytes int64)
+	// ConsumerCounted records what an appended entry did to the events of
+	// the Consumer consumerID.
+	ConsumerCounted(consumerID uint64, n ConsumerCounts)
+}
+
+// ConsumerCounts is what entries did to the events of one Consumer.
+type ConsumerCounts struct {
+	// Delivered counts the deliveries, and the redeliveries.
+	Delivered uint64
+	// Acked, Naked, and Termed count the settlements of each action.
+	Acked, Naked, Termed uint64
+	// Expired counts the deliveries whose ack_wait passed.
+	Expired uint64
+	// DeadLetteredMaxDeliver and DeadLetteredTerm count the events that
+	// moved to the DLQ, by the reason of the move.
+	DeadLetteredMaxDeliver, DeadLetteredTerm uint64
 }
 
 // Config is what an Adjudicator runs on.
@@ -376,6 +397,7 @@ func Start(c Config) *Adjudicator {
 	if a.metrics == nil {
 		a.metrics = noMetrics{}
 	}
+	a.streams.cons.metrics = a.metrics
 	a.metrics.TxHistorySize(0)
 	return a
 }
@@ -392,7 +414,8 @@ func checkMark(m commitrequest.Mark) error {
 // noMetrics records nothing.
 type noMetrics struct{}
 
-func (noMetrics) TxHistorySize(int64) {}
+func (noMetrics) TxHistorySize(int64)                    {}
+func (noMetrics) ConsumerCounted(uint64, ConsumerCounts) {}
 
 // LeaderTime returns the leader time now. It does not go back: the leader
 // time of an entry that the Adjudicator appends later is at it or after it.

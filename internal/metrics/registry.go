@@ -18,12 +18,12 @@ import (
 // list. A metric of the list that the server does not record is not
 // registered, so /metrics does not return it.
 type Registry struct {
-	reg         *metrics.Registry
-	rpcRequests *metrics.OsmiaRpcRequestsTotalMetric
-	rpcDuration *metrics.OsmiaRpcRequestDurationSecondsMetric
-	txCommits   *metrics.OsmiaTxCommitsTotalMetric
-	txConflicts *metrics.OsmiaTxConflictsTotalMetric
-	txDuration  *metrics.OsmiaTxCommitDurationSecondsMetric
+	reg            *metrics.Registry
+	rpcRequests    *metrics.OsmiaRpcRequestsTotalMetric
+	rpcDuration    *metrics.OsmiaRpcRequestDurationSecondsMetric
+	txCommits      *metrics.OsmiaTxCommitsTotalMetric
+	txConflicts    *metrics.OsmiaTxConflictsTotalMetric
+	txDuration     *metrics.OsmiaTxCommitDurationSecondsMetric
 	txHistory      *metrics.OsmiaTxHistoryBytesMetric
 	txLimited      *metrics.OsmiaTxHistoryLimitConflictsTotalMetric
 	inProgress     *metrics.OsmiaQueriesActiveMetric
@@ -51,6 +51,10 @@ type Registry struct {
 	// streams gives the values of the metrics osmia_stream_*. It is nil
 	// until the server sets it, and the metrics have no series then.
 	streams atomic.Pointer[func() ([]Stream, error)]
+	// consumers gives the values of the metrics osmia_consumer_*. It is nil
+	// until the server sets it, and the metrics have no series then.
+	consumers      atomic.Pointer[func() ([]Consumer, error)]
+	settleFailures *metrics.OsmiaSettleFailuresTotalMetric
 	// columnar returns the numbers of the metrics of the Columnar Store. It
 	// is nil until the server opened the storage.
 	columnar atomic.Pointer[func() (Columnar, error)]
@@ -161,6 +165,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerStreams(); err != nil {
+		return nil, err
+	}
+	if err := r.registerConsumers(); err != nil {
 		return nil, err
 	}
 	if err := r.registerColumnar(); err != nil {

@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -587,11 +588,18 @@ type StreamTotals struct {
 	// microseconds, when HasNextScheduled is true.
 	HasNextScheduled bool
 	NextScheduledAt  int64
+	// UnmatchedCount is the number of the visible events of a 'WORKQUEUE'
+	// Stream that no Consumer took, and OldestUnmatchedAt the visible_at of
+	// the oldest of them, in microseconds, when HasOldestUnmatched is true.
+	UnmatchedCount     uint64
+	HasOldestUnmatched bool
+	OldestUnmatchedAt  int64
 }
 
 // ReadStreamTotals reads with look what the shards that look reads hold of
 // the events of the Stream id: the counts of each shard, the oldest visible
-// event of each tenant, and the next scheduled event of each tenant. Each
+// event of each tenant, the next scheduled event of each tenant, and the
+// oldest event of each tenant that no Consumer took. Each
 // shard has its own key of its counts, so look passes one for each shard
 // that has events of the Stream. It passes each key through acct.
 func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (StreamTotals, error) {
@@ -609,6 +617,7 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 		t.EventCount += count
 		t.SizeBytes += size
 		t.ScheduledCount += s.ScheduledCount
+		t.UnmatchedCount += s.UnmatchedCount
 		t.MaxShardBytes = max(t.MaxShardBytes, size)
 		return nil
 	})
@@ -649,6 +658,23 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 	if err != nil {
 		return StreamTotals{}, err
 	}
+	unmatched := keyspace.StreamShardUnmatchedSpan(uint64(id))
+	err = look(unmatched.Start, unmatched.End, func(k, v []byte) error {
+		if err := acct.Pass(len(k) + len(v)); err != nil {
+			return err
+		}
+		_, at, _, err := keyspace.DecodeStreamShardUnmatchedKey(k)
+		if err != nil {
+			return err
+		}
+		if !t.HasOldestUnmatched || at < t.OldestUnmatchedAt {
+			t.HasOldestUnmatched, t.OldestUnmatchedAt = true, at
+		}
+		return nil
+	})
+	if err != nil {
+		return StreamTotals{}, err
+	}
 	return t, nil
 }
 
@@ -670,6 +696,12 @@ type TenantStreamStats struct {
 	// NextScheduledAt is the visible_at of the next scheduled event, in
 	// microseconds, when ScheduledCount is more than 0.
 	NextScheduledAt int64
+	// UnmatchedCount is the number of the visible events of a 'WORKQUEUE'
+	// Stream that no Consumer took, and OldestUnmatchedAt the visible_at of
+	// the oldest of them, in microseconds, when UnmatchedCount is more than
+	// 0.
+	UnmatchedCount    uint64
+	OldestUnmatchedAt int64
 }
 
 // ReadTenantStreamStats calls fn with what look reads of each tenant of the
@@ -677,8 +709,9 @@ type TenantStreamStats struct {
 // of the events with no tenant for the zero ID. The keys of the lowest
 // positions of the live events of the tenants on each shard name the
 // tenants that have events, visible or scheduled, one key for each, so the
-// read grows with the tenants and not with the events. It passes each key
-// through acct.
+// read grows with the tenants and not with the events. The keys of the
+// lowest positions that a Consumer holds name no tenant with live events,
+// so the read skips them. It passes each key through acct.
 func ReadTenantStreamStats(look Look, acct *account.Statement, id catalog.ObjectID, tn tenant.ID, fn func(TenantStreamStats) error) error {
 	if s, ok := tn.Get(); ok {
 		return tenantStats(look, acct, id, keyspace.ForTenant(s), fn)
@@ -687,6 +720,13 @@ func ReadTenantStreamStats(look Look, acct *account.Statement, id catalog.Object
 	return look(owners.Start, owners.End, func(k, v []byte) error {
 		if err := acct.Pass(len(k) + len(v)); err != nil {
 			return err
+		}
+		_, _, owner, err := keyspace.DecodeStreamShardMinPosKey(k)
+		if err != nil {
+			return err
+		}
+		if _, held := owner.Consumer(); held {
+			return nil
 		}
 		kt, err := keyspace.DecodeStreamTenantPart(v)
 		if err != nil {
@@ -721,8 +761,29 @@ func tenantStats(look Look, acct *account.Statement, id catalog.ObjectID, kt key
 	}
 	tid, has := kt.ID()
 	count, size := stats.Events()
-	return fn(TenantStreamStats{
+	out := TenantStreamStats{
 		HasTenant: has, Tenant: tid, EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
-		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt,
-	})
+		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt, UnmatchedCount: stats.UnmatchedCount,
+	}
+	if stats.UnmatchedCount > 0 {
+		span, err := keyspace.StreamUnmatchedSpan(uint64(id), kt)
+		if err != nil {
+			return err
+		}
+		err = look(span.Start, span.End, func(k, v []byte) error {
+			if err := acct.Pass(len(k) + len(v)); err != nil {
+				return err
+			}
+			_, _, at, _, err := keyspace.DecodeStreamUnmatchedKey(k)
+			if err != nil {
+				return err
+			}
+			out.OldestUnmatchedAt = at
+			return errPageStop
+		})
+		if err != nil && !errors.Is(err, errPageStop) {
+			return err
+		}
+	}
+	return fn(out)
 }

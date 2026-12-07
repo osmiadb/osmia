@@ -335,10 +335,12 @@ func cutFile(fsys vfs.FS, path string, gen uint32, first, limit uint64, gap func
 // and of the generation gen, whose first position is first, up to limit, and
 // returns the size of the header and the records that it read, and the end
 // of the segment, as cutFile returns it. It stops at the end of the file,
-// before a part of a record, and before a record at limit or after it. It
-// fails when the header is not valid, when a record before them has a
-// checksum that does not match or a position out of order, and with the
-// error of gap.
+// before a part of a record, and before the record of limit or of a later
+// position, whose bytes it does not check: a crash can tear the records
+// after the root, and leave zeros where a later write passed them. It fails
+// when the header is not valid, when a record before them has a checksum
+// that does not match or a position out of order, and with the error of
+// gap.
 func wholeRecords(f vfs.File, path string, size int64, gen uint32, first, limit uint64, gap func(lo, hi uint64) error) (int64, uint64, error) {
 	h, err := readSegmentHeader(f, size, gen)
 	if err != nil {
@@ -351,11 +353,19 @@ func wholeRecords(f vfs.File, path string, size int64, gen uint32, first, limit 
 		limit = min(limit, h.end)
 	}
 	rr := newRecordReader(f, path, size)
+	// The records of a compaction are whole, as it synced them, so their
+	// positions say where they end. The records of generation 0 after the
+	// root can be torn, so the count of the records ends them.
+	rr.stop = func(pos uint64) bool { return pos >= limit }
 	keep, next := int64(segmentHeaderSize), first
 	for {
-		rec, ok, err := rr.next()
+		var rec record
+		ok := false
+		if gen > 0 || next < limit {
+			rec, ok, err = rr.next()
+		}
 		switch {
-		case errors.Is(err, errPartialRecord), err == nil && (!ok || rec.pos >= limit):
+		case errors.Is(err, errPartialRecord), err == nil && !ok:
 			if gen == 0 {
 				return keep, next, nil
 			}

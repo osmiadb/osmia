@@ -112,6 +112,7 @@ func TestEveryCrashOfACompactionOpensAtTheDurableRoot(t *testing.T) {
 	reclaimNow(noView)
 	del(t, s, 1, next(), logentry.StreamPosRange{Start: 17, End: 18})
 	add(1, 21, 23)
+	add(1, 23, 24)
 	if got := testport.SceneCount("stream_segment_compacted") - compactions; got != 4 {
 		t.Fatalf("the store compacted %d segments, want 4", got)
 	}
@@ -260,4 +261,65 @@ func TestAFailedCompactionBreaksTheStore(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCutStopsAtTheEndBeforeAWriteThatACrashTore appends twice after the
+// durable root without a Sync, and crashes with each write kept in half, so
+// the second write leaves zeros after the half of the first. Cut stops at
+// the end of the root without reading the records after it, of a file of
+// generation 0 and of a compaction, and the store opens at the root.
+func TestCutStopsAtTheEndBeforeAWriteThatACrashTore(t *testing.T) {
+	torn := func(_ int, op vfs.Op) vfs.Fate {
+		if op.Kind == vfs.OpWrite && len(op.Data) > 1 {
+			return vfs.Fate{Keep: true, Torn: len(op.Data) / 2}
+		}
+		return vfs.Fate{Keep: true}
+	}
+	t.Run("generation 0", func(t *testing.T) {
+		rec := vfs.NewRecording(vfs.NewMem())
+		s := open(t, rec, ten, nil)
+		mustAppend(t, s, 1, 0, "00")
+		if err := s.Sync(); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		roots := rootsOf(s)
+		mustAppend(t, s, 1, 1, "first-unsynced")
+		mustAppend(t, s, 1, 2, "second-unsynced")
+		disk, err := rec.Crash(len(rec.Ops()), torn)
+		if err != nil {
+			t.Fatalf("Crash: %v", err)
+		}
+		if err := stream.Cut(disk, "streams", roots, 0); err != nil {
+			t.Fatalf("Cut: %v", err)
+		}
+		checkStream(t, open(t, disk, ten, roots), 1, "00")
+	})
+	t.Run("a compaction", func(t *testing.T) {
+		// The compaction holds the events after the root, and the
+		// unsynced appends tear the last segment.
+		rec := vfs.NewRecording(vfs.NewMem())
+		s := open(t, rec, ten, nil)
+		mustAppend(t, s, 1, 0, evs(0, 7)...)
+		del(t, s, 1, 4, logentry.StreamPosRange{Start: 0, End: 6})
+		roots := rootsOf(s)
+		mustAppend(t, s, 1, 7, evs(7, 11)...)
+		if err := s.Sync(); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		reclaim(t, s, 4, noView)
+		reclaim(t, s, 4, noView)
+		mustAppend(t, s, 1, 11, "first-unsynced")
+		mustAppend(t, s, 1, 12, "second-unsynced")
+		disk, err := rec.Crash(len(rec.Ops()), torn)
+		if err != nil {
+			t.Fatalf("Crash: %v", err)
+		}
+		if err := stream.Cut(disk, "streams", roots, 4); err != nil {
+			t.Fatalf("Cut: %v", err)
+		}
+		s = open(t, disk, ten, roots)
+		if got, pos := read(t, s, 1); !slices.Equal(got, []string{"06"}) || !slices.Equal(pos, []uint64{6}) {
+			t.Errorf("after Cut, Scan gave %q at %v, want 06 at 6", got, pos)
+		}
+	})
 }

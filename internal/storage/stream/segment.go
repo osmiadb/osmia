@@ -132,6 +132,10 @@ type recordReader struct {
 	off  int64
 	size int64
 	buf  []byte
+	// stop, when it is not nil, ends the records before the record of a
+	// position for which it returns true: next reads its position, and not
+	// the rest of it.
+	stop func(pos uint64) bool
 }
 
 func newRecordReader(f vfs.File, path string, size int64) *recordReader {
@@ -141,7 +145,8 @@ func newRecordReader(f vfs.File, path string, size int64) *recordReader {
 	}
 }
 
-// next reads the next record. It returns false at the end of the file. It
+// next reads the next record. It returns false at the end of the file, and
+// at a record that stop ends. It
 // fails with errPartialRecord, which has no mark, at a part of a record, and
 // with the mark of corrupted data when a read fails or a checksum does not
 // match.
@@ -159,6 +164,9 @@ func (rr *recordReader) next() (record, bool, error) {
 	rr.buf = rr.buf[:recordHeaderSize]
 	if _, err := io.ReadFull(rr.r, rr.buf); err != nil {
 		return record{}, false, diskerr.Corrupted(fmt.Errorf("read segment %s at offset %d: %w", rr.path, rr.off, err))
+	}
+	if rr.stop != nil && rr.stop(binary.BigEndian.Uint64(rr.buf)) {
+		return record{}, false, nil
 	}
 	length := int64(binary.BigEndian.Uint32(rr.buf[8:]))
 	if length > rest-recordOverhead {

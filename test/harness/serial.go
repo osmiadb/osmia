@@ -39,12 +39,13 @@ import (
 // values, and the state digests, which hold them.
 //
 // The events of the serial run have other IDs, receipts, and times than
-// those of the run, and become visible at other times. So the serial run
-// leaves out each CANCEL, whose receipt names an event of the run, and each
-// read of a Stream, and the checks do not compare the result of an EMIT with
-// RETURNING. A CANCEL of the load cancels only an event without a name, and
-// an event with a name stays scheduled for an hour or more, so each EMIT
-// with a name gives the result of the run.
+// those of the run, and become visible at other times, and its Consumers
+// deliver nothing. So the serial run leaves out each CANCEL, ACK, NAK, and
+// TERM, and each structured Settlement, whose receipt names an event of the
+// run, and each read of a Stream or of the Consumers, and the checks do not
+// compare the result of an EMIT with RETURNING. A CANCEL of the load cancels
+// only an event without a name, and an event with a name stays scheduled for
+// an hour or more, so each EMIT with a name gives the result of the run.
 
 // CheckNameSerial is the name of the check of a serial run.
 const CheckNameSerial = "serial"
@@ -204,15 +205,18 @@ func describeSerialError(s SerialStep) string {
 }
 
 // serialLeftOut reports whether the serial run leaves out the statement sql:
-// a CANCEL, or a read of a Stream.
+// a CANCEL, an ACK, a NAK, or a TERM, whose receipt names an event of the
+// run, or a read of a Stream or of the Consumers.
 func serialLeftOut(sql string) bool {
 	p, err := syntax.Parse(sql)
 	if err != nil {
 		return false
 	}
 	_, isCancel := p.Statement.(*syntax.Cancel)
+	_, isSettle := p.Statement.(*syntax.Settle)
 	_, _, read := streamRead(p.Statement)
-	return isCancel || read
+	_, consumers := consumerRead(p.Statement)
+	return isCancel || isSettle || read || consumers
 }
 
 // serialUncompared reports whether the checks do not compare the result of

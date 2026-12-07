@@ -468,3 +468,92 @@ func TestRunFaultsReportsAnAlterThatRewritesRows(t *testing.T) {
 func TestRunFaultsReportsACommitAcrossAChangeOfAPartThatItUsed(t *testing.T) {
 	runDefectOf(t, "used_column_part_kept", ofInvariant("TX-3"), harness.Size{ClockJumps: 3}, serverClockJumps)
 }
+
+// The defects of the Consumers run the clock jumps of a server, whose load
+// emits events to the Streams of the Consumers while the workers of the
+// Consumers take and settle them (consumerload.go). The runs in the process
+// have no Consumer, so the tests leave them out. A Consumer delivers after
+// the first pass of the server over the times of its Consumers, up to a
+// second after the setup, so a run whose load is shorter delivers nothing,
+// and the sizes run more than one run.
+
+// TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops runs clock jumps
+// with a defect of the Adjudicator: a delivery whose ack_wait passed ends as
+// an ACK ends it. The jump of the clock forward passes the ack_wait of the
+// deliveries in process, and the check of the Consumers reports EV-2 for the
+// event that leaves its Consumer with no ACK.
+func TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops(t *testing.T) {
+	runDefectOf(t, "consumer_drops_expired_delivery", ofInvariant("EV-2"), harness.Size{ClockJumps: 12}, serverClockJumps)
+}
+
+// TestRunFaultsReportsAnAcknowledgedEventDeliveredAgain runs clock jumps with
+// a defect of the Adjudicator: an ACK makes its event wait for a redelivery,
+// as a NAK does. The check of the Consumers reports EV-3 for the ACK after
+// which the Consumer keeps the event.
+func TestRunFaultsReportsAnAcknowledgedEventDeliveredAgain(t *testing.T) {
+	runDefectOf(t, "consumer_redelivers_acked_event", ofInvariant("EV-3"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}
+
+// TestRunFaultsReportsASettlementAfterItsAckWait runs clock jumps with a
+// defect of the Adjudicator: a settlement of a delivery whose ack_wait
+// passed still takes effect. A worker of the Consumers settles a kept
+// delivery once its ack_wait passed on the clock of the worker, and the jump
+// of the clock forward passes the ack_wait of the deliveries in process. A
+// settlement that the server decides before the entry that ends the expired
+// delivery commits, and the check of the Consumers reports EV-4.
+func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
+	runDefectOf(t, "ack_after_expiry", ofInvariant("EV-4"), harness.Size{ClockJumps: 40}, serverClockJumps)
+}
+
+// TestRunFaultsReportsDeliveriesOutOfOrder runs clock jumps with a defect of
+// the Adjudicator: a first delivery of a tenant takes its newest event that
+// it can take. The flood of each load leaves many events of one tenant
+// waiting, and the check of the Consumers reports EV-5 for a delivery that
+// leaves an older event waiting.
+func TestRunFaultsReportsDeliveriesOutOfOrder(t *testing.T) {
+	runDefectOf(t, "consumer_delivers_out_of_order", ofInvariant("EV-5"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}
+
+// TestRunFaultsReportsTwoEventsOfAnOrderingKeyInProcess runs clock jumps
+// with a defect of the Adjudicator: a first delivery takes an event whose
+// ordering key an event in process holds. About half of the events of the
+// Consumers have one of three ordering keys, and the check of the Consumers
+// reports EV-6.
+func TestRunFaultsReportsTwoEventsOfAnOrderingKeyInProcess(t *testing.T) {
+	runDefectOf(t, "consumer_ignores_ordering_key", ofInvariant("EV-6"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}
+
+// TestRunFaultsReportsATenantOverMaxInflight runs clock jumps with a defect
+// of the Adjudicator: a first delivery does not check
+// max_inflight_per_tenant. The flood of each load gives one tenant more
+// events than the limit of c_fan, and the check of the Consumers reports
+// EV-7.
+func TestRunFaultsReportsATenantOverMaxInflight(t *testing.T) {
+	runDefectOf(t, "consumer_ignores_max_inflight", ofInvariant("EV-7"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}
+
+// TestRunFaultsReportsATenantThatStarvesTheOthers runs clock jumps with a
+// defect of the Adjudicator: a decision of the deliveries goes on with the
+// tenant that it delivered to. The flood of each load makes two tenants of
+// one shard wait for their deliveries, and the check of the Consumers
+// reports EV-8.
+func TestRunFaultsReportsATenantThatStarvesTheOthers(t *testing.T) {
+	runDefectOf(t, "consumer_starves_other_tenants", ofInvariant("EV-8"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}
+
+// TestRunFaultsReportsADLQOverItsMaxSize runs clock jumps with a defect of
+// the Adjudicator: the DLQ deletes no event for its dead_letter_max_size.
+// Each load emits two events of almost 1 MiB that the workers TERM, and the
+// check of the Consumers reports EV-9.
+func TestRunFaultsReportsADLQOverItsMaxSize(t *testing.T) {
+	runDefectOf(t, "consumer_ignores_dlq_max_size", ofInvariant("EV-9"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}
+
+// TestRunFaultsReportsAPurgeThatKeepsTheStateOfTheConsumers runs clock jumps
+// with a defect of the Adjudicator: PURGE TENANT keeps the state of the
+// Consumers for the tenant. The events of the Consumers have the tenants of
+// the load, one of which the load purges, and the check of the Consumers
+// reports TN-2.
+func TestRunFaultsReportsAPurgeThatKeepsTheStateOfTheConsumers(t *testing.T) {
+	runDefectOf(t, "purge_keeps_consumer_state", ofInvariant("TN-2"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}

@@ -950,3 +950,18 @@ func hashShardDir(fsys *vfs.Mem, root string) (exists bool, digest [32]byte, ok 
 	h.Sum(digest[:0])
 	return true, digest, true
 }
+
+// runTxWorkers runs the workers of the load against the server at addr, in
+// the life life, and waits for them. The workers start together, so that
+// their requests overlap.
+func runTxWorkers(ctx context.Context, addr string, life int, workers []txWorker, rec *recorder) error {
+	errs := make([]error, len(workers))
+	begin := make(chan struct{})
+	calls := testworkers.Start(len(workers), func(w int) error {
+		<-begin
+		errs[w] = sendAll(ctx, addr, workers[w].entry, life, w, workers[w].ops, rec)
+		return nil
+	})
+	close(begin)
+	return errors.Join(append(errs, calls.Wait())...)
+}

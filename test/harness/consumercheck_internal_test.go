@@ -1,0 +1,394 @@
+package harness
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+)
+
+// The tests of the checks of the Consumers give the checks committed entries
+// of the state of one Consumer that they write by hand, and the settlements
+// of Settle that succeeded. Each test breaks one rule of a history that
+// keeps them all, and expects the violation of the invariant of the rule.
+
+// The Consumer of the tests and its definition.
+const testConsumer uint64 = 77
+
+func testConsumerDef() *catalog.Consumer {
+	return &catalog.Consumer{
+		ID: catalog.ObjectID(testConsumer), Filter: "#", StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2,
+		AckWaitMicros: 1e6, MaxDeliver: 3, HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+	}
+}
+
+// consumerHistory is a history of the state of testConsumer that a test
+// writes, one entry at a time, on shardA.
+type consumerHistory struct {
+	t   *testing.T
+	c   *txChecker
+	lsn logentry.LSN
+	// now is the leader time of the next entry, in microseconds.
+	now int64
+}
+
+func newConsumerHistory(t *testing.T, ops ...Op) *consumerHistory {
+	c := &txChecker{
+		ops: ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{}, shardOf: map[logentry.LSN]string{},
+		leaderTime: map[logentry.LSN]time.Time{}, streams: newStreamChecker(), consumers: newConsumerChecker(), scenes: Scenes{},
+	}
+	for _, op := range ops {
+		var stmts []syntax.Statement
+		for _, s := range op.Request.Steps {
+			p, err := syntax.Parse(s.SQL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stmts = append(stmts, p.Statement)
+		}
+		c.statements = append(c.statements, stmts)
+	}
+	c.consumers.defs[testConsumer] = testConsumerDef()
+	c.consumers.names[testConsumer] = "c_test"
+	return &consumerHistory{t: t, c: c, now: 10e6}
+}
+
+// settled records an action of Settle that succeeded on the delivery of
+// receipt.
+func (h *consumerHistory) settled(receipt, action string) {
+	h.c.consumes = append(h.c.consumes, ConsumeRecord{Index: len(h.c.consumes), Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
+		Actions: []Settlement{{Receipt: receipt, Action: action}}, Outcome: OK, Reasons: []string{""},
+	}})
+}
+
+// entry applies a committed entry of the batch of operation op, or of no
+// batch for -1, with the mutations of the state of the Consumer muts.
+func (h *consumerHistory) entry(op int, muts ...logentry.Mutation) {
+	h.t.Helper()
+	h.lsn++
+	h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = shardA, time.UnixMicro(h.now)
+	if op >= 0 {
+		h.c.committed[op] = append(h.c.committed[op], h.lsn)
+		h.c.commitOp[h.lsn] = op
+	}
+	if h.lsn == 1 {
+		h.c.readSettlements(h.c.consumes)
+	}
+	if err := h.c.applyConsumers(h.lsn, op, &entryChanges{cstate: muts}); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// consumerEventID returns the event ID of the event n of a test.
+func consumerEventID(n byte) [16]byte { return [16]byte{0: 1, 15: n} }
+
+// testEvent is the event n of the tenant tn of a test, with the ordering
+// key key, or none for "", visible at the time n.
+func testEvent(n byte, key string) keyspace.ConsumerEvent {
+	return keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: uint64(n), Size: 100}, Seq: uint64(n), VisibleAt: int64(n), Type: "t", HasOrderingKey: key != "", OrderingKey: key}
+}
+
+func tenantOfTest(tn string) keyspace.Tenant {
+	if tn == "" {
+		return keyspace.NoTenant()
+	}
+	return keyspace.ForTenant(tn)
+}
+
+func (h *consumerHistory) pending(tn string, n byte, key string) logentry.TablePut {
+	h.t.Helper()
+	ev := testEvent(n, key)
+	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), ev.VisibleAt, ev.Seq, consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev})}
+}
+
+func (h *consumerHistory) delPending(tn string, n byte) logentry.TableDelete {
+	h.t.Helper()
+	ev := testEvent(n, "")
+	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), ev.VisibleAt, ev.Seq, consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TableDelete{Key: k}
+}
+
+// inflight returns the write of the delivery count of the event n of the
+// tenant tn with the token token, due at dueAt, waiting for a redelivery
+// with retry.
+func (h *consumerHistory) inflight(tn string, n byte, key string, count uint64, token uint64, dueAt int64, retry bool) logentry.TablePut {
+	h.t.Helper()
+	k, err := keyspace.ConsumerInflightKey(testConsumer, tenantOfTest(tn), consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	f := keyspace.ConsumerInflight{Event: testEvent(n, key), DueAt: dueAt, RetryWaiting: retry, AckWaitMicros: 1e6, Token: token, DeliverCount: count}
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerInflight(f)}
+}
+
+func (h *consumerHistory) delInflight(tn string, n byte) logentry.TableDelete {
+	h.t.Helper()
+	k, err := keyspace.ConsumerInflightKey(testConsumer, tenantOfTest(tn), consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TableDelete{Key: k}
+}
+
+func (h *consumerHistory) lock(tn, key string, n byte) logentry.TablePut {
+	h.t.Helper()
+	k, err := keyspace.ConsumerOrderingKey(testConsumer, tenantOfTest(tn), key)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeStreamEventIDValue(consumerEventID(n))}
+}
+
+func (h *consumerHistory) unlock(tn, key string) logentry.TableDelete {
+	h.t.Helper()
+	k, err := keyspace.ConsumerOrderingKey(testConsumer, tenantOfTest(tn), key)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TableDelete{Key: k}
+}
+
+// dlq returns the write of the event n of the tenant tn into the DLQ, with
+// the size size and the reason reason.
+func (h *consumerHistory) dlq(tn string, n byte, size uint32, reason keyspace.DeadLetterReason) logentry.TablePut {
+	h.t.Helper()
+	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest(tn), h.now, consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	ev := testEvent(n, "")
+	ev.Size = size
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{Event: ev, Reason: reason, DeliverCount: 1})}
+}
+
+// receiptOf returns the receipt of the delivery of the event n of the tenant
+// tn with the token token.
+func (h *consumerHistory) receiptOf(tn string, n byte, token uint64) string {
+	h.t.Helper()
+	r, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptDelivery, ObjectID: testConsumer, EventID: consumerEventID(n), Token: token, Tenant: tenantOfTest(tn)})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return r
+}
+
+// violations returns the violations of the checks of the Consumers so far,
+// with those that need every commit.
+func (h *consumerHistory) violations() []Violation {
+	h.c.checkConsumerEnds()
+	return h.c.violations
+}
+
+// expectOnly fails the test unless each violation is of the invariant, and
+// one holds want.
+func expectOnly(t *testing.T, vs []Violation, invariant, want string) {
+	t.Helper()
+	if len(vs) == 0 {
+		t.Fatalf("the checks of the Consumers found no violation; want one of %s that says %q", invariant, want)
+	}
+	for _, v := range vs {
+		if v.Invariant != invariant {
+			t.Errorf("violation %v is not of %s", v, invariant)
+		}
+	}
+	if !slices.ContainsFunc(vs, func(v Violation) bool { return strings.Contains(v.Message, want) }) {
+		t.Errorf("no violation says %q: %v", want, vs)
+	}
+}
+
+// keepRules writes a history that keeps the rules: two events wait, the
+// older is delivered first, the newer next, the first is ACKed with Settle,
+// the delivery of the second expires and comes again, and a TERM moves it
+// to the DLQ.
+func keepRules(t *testing.T) *consumerHistory {
+	h := newConsumerHistory(t)
+	h.settled(h.receiptOf("a", 1, 11), SettleAck)
+	h.settled(h.receiptOf("a", 2, 13), SettleTerm)
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+	h.entry(-1, h.delInflight("a", 1))
+	h.now += 2e6
+	h.entry(-1, h.inflight("a", 2, "", 1, 12, h.now-1e6, true))
+	h.entry(-1, h.inflight("a", 2, "", 2, 13, h.now+1e6, false))
+	h.entry(-1, h.delInflight("a", 2), h.dlq("a", 2, 100, keyspace.DeadLetterTerm))
+	return h
+}
+
+func TestTheChecksOfTheConsumersFindNoViolationInAHistoryThatKeepsTheirRules(t *testing.T) {
+	h := keepRules(t)
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers found violations in a history that keeps their rules: %v", vs)
+	}
+	h.c.countConsumerScenes()
+	if n := h.c.scenes[SceneRedeliveredAfterExpiry]; n != 1 {
+		t.Errorf("the history has %d scenes of %s, want 1", n, SceneRedeliveredAfterExpiry)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportADeliveryThatEndsWithNoACK(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.now += 2e6
+	h.entry(-1, h.delInflight("a", 1))
+	expectOnly(t, h.violations(), "EV-2", "with no ACK and no move to the DLQ")
+}
+
+func TestTheChecksOfTheConsumersReportAnACKAfterWhichTheEventWaits(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.settled(h.receiptOf("a", 1, 11), SettleAck)
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
+	expectOnly(t, h.violations(), "EV-3", "keeps the event waiting for a redelivery")
+}
+
+func TestTheChecksOfTheConsumersReportADeliveryAfterItsACK(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.settled(h.receiptOf("a", 1, 11), SettleAck)
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.entry(-1, h.delInflight("a", 1))
+	h.entry(-1, h.inflight("a", 1, "", 2, 12, h.now+1e6, false))
+	expectOnly(t, h.violations(), "EV-3", "for the Consumer again")
+}
+
+func TestTheChecksOfTheConsumersReportASettlementAfterTheDeadline(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.settled(h.receiptOf("a", 1, 11), SettleAck)
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.now += 1e6
+	h.entry(-1, h.delInflight("a", 1))
+	expectOnly(t, h.violations(), "EV-4", "and the ack_wait of the delivery passed")
+}
+
+func TestTheChecksOfTheConsumersReportASettleWithNoEffect(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.settled(h.receiptOf("a", 1, 11), SettleAck)
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	expectOnly(t, h.violations(), "EV-4", "and no committed entry settles that delivery")
+}
+
+func TestTheChecksOfTheConsumersReportADeliveryOutOfOrder(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
+	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+	expectOnly(t, h.violations(), "EV-5", "and the older event")
+}
+
+func TestTheChecksOfTheConsumersTakeAHeldOrderingKeyForAReasonToWait(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.entry(-1, h.pending("a", 1, "k"), h.pending("a", 2, "k"), h.pending("a", 3, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "k", 1, 11, h.now+1e6, false), h.lock("a", "k", 1))
+	h.entry(-1, h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+1e6, false))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("an event whose ordering key an event in process holds waits, and the checks report %v", vs)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportTwoEventsOfAnOrderingKeyInProcess(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.entry(-1, h.pending("a", 1, "k"), h.pending("a", 2, "k"))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "k", 1, 11, h.now+1e6, false), h.lock("a", "k", 1))
+	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "k", 1, 12, h.now+1e6, false), h.lock("a", "k", 2))
+	expectOnly(t, h.violations(), "EV-6", "events of one ordering key")
+}
+
+func TestTheChecksOfTheConsumersReportATenantOverMaxInflight(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false),
+		h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false),
+		h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+1e6, false))
+	expectOnly(t, h.violations(), "EV-7", "more than its max_inflight_per_tenant of 2")
+}
+
+func TestTheChecksOfTheConsumersReportATenantThatTheDeliveriesPass(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 100
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("a", 4, ""), h.pending("b", 5, ""), h.pending("b", 6, ""))
+	for n := byte(1); n <= 3; n++ {
+		h.entry(-1, h.delPending("a", n), h.inflight("a", n, "", 1, uint64(10+n), h.now+1e6, false))
+	}
+	expectOnly(t, h.violations(), "EV-8", "delivered 2 more events of the tenant a than of the tenant b")
+}
+
+func TestTheChecksOfTheConsumersReportADLQOverItsMaxSize(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.entry(-1, h.dlq("a", 1, 600<<10, keyspace.DeadLetterTerm), h.dlq("a", 2, 600<<10, keyspace.DeadLetterTerm))
+	expectOnly(t, h.violations(), "EV-9", "more than its dead_letter_max_size")
+}
+
+func TestTheChecksOfTheConsumersReportAPurgeThatKeepsTheStateOfItsTenant(t *testing.T) {
+	purge := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}}}, Outcome: OK}
+	h := newConsumerHistory(t, purge)
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(0)
+	expectOnly(t, h.violations(), "TN-2", "still has events of the tenant a")
+}
+
+func TestTheScenesOfTheConsumersCountTheMovesOfTheOrderingKeys(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.settled(h.receiptOf("a", 1, 11), SettleNak)
+	h.settled(h.receiptOf("a", 1, 12), SettleTerm)
+	h.entry(-1, h.pending("a", 1, "k"), h.pending("a", 2, "k"), h.pending("a", 3, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "k", 1, 11, h.now+1e6, false), h.lock("a", "k", 1),
+		h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+1e6, false))
+	h.entry(-1, h.inflight("a", 1, "k", 1, 11, h.now, true))
+	h.entry(-1, h.inflight("a", 1, "k", 2, 12, h.now+1e6, false))
+	h.entry(-1, h.delInflight("a", 1), h.unlock("a", "k"), h.dlq("a", 1, 100, keyspace.DeadLetterTerm))
+	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "k", 1, 14, h.now+1e6, false), h.lock("a", "k", 2))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers found violations in a history that keeps their rules: %v", vs)
+	}
+	for name, want := range map[string]uint64{SceneOrderingKeyBlockedByNak: 1, SceneOrderingKeyResumedAfterDLQ: 1, SceneTenantAtMaxInflight: 1} {
+		if n := h.c.consumers.scenes[name]; n != want {
+			t.Errorf("the history has %d scenes of %s, want %d", n, name, want)
+		}
+	}
+}
+
+func TestTheScenesOfTheConsumersCountTheRecordOfTheConsumers(t *testing.T) {
+	h := keepRules(t)
+	h.c.consumes = append(h.c.consumes,
+		ConsumeRecord{Kind: ConsumeDelivery, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{Tenant: "a"}},
+		ConsumeRecord{Kind: ConsumeDelivery, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{}},
+		ConsumeRecord{Kind: ConsumeDelivery, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{}},
+		ConsumeRecord{Kind: ConsumeDisconnect, Worker: 5, Conn: 0, Unsettled: 2},
+		ConsumeRecord{Kind: ConsumeDisconnect, Worker: 5, Conn: 1},
+		ConsumeRecord{Kind: ConsumeSettle, Settle: &SettleRecord{Actions: []Settlement{{Receipt: h.receiptOf("a", 2, 12), Action: SettleAck}}, Outcome: OK, Reasons: []string{"RECEIPT_INVALID"}}},
+	)
+	h.c.countConsumerScenes()
+	for name, want := range map[string]uint64{SceneTenantAndNoTenant: 1, SceneConsumeCut: 1, SceneStaleSettleRejected: 1} {
+		if n := h.c.scenes[name]; n != want {
+			t.Errorf("the record has %d scenes of %s, want %d", n, name, want)
+		}
+	}
+}
+
+func TestTheChecksOfTheConsumersReportAnEffectThatAppearsTwice(t *testing.T) {
+	h := newConsumerHistory(t)
+	const table catalog.ObjectID = 90
+	h.c.model.names[cwTable] = table
+	h.c.model.rows[table] = map[string]storedRow{
+		"r1": {values: []Value{StringValue(effectKey("c_test", "e1", 1))}},
+		"r2": {values: []Value{StringValue(effectKey("c_test", "e1", 2))}},
+		"r3": {values: []Value{StringValue(effectKey("c_test", "e2", 1))}},
+	}
+	expectOnly(t, h.violations(), "EV-3", "hold 2 rows of the event with the event ID e1")
+}

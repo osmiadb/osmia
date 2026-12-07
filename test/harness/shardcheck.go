@@ -44,9 +44,12 @@ func isCatalogKey(key []byte) bool {
 }
 
 // isShardStreamKey reports whether key is a key of the end or of the counts
-// of a Stream. Each shard that has events of a Stream keeps them under the
-// same keys.
+// of a Stream, or of the state of a Consumer on a shard. Each shard that has
+// events of a Stream keeps them under the same keys.
 func isShardStreamKey(key []byte) bool {
+	if _, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
+		return true
+	}
 	return bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag())
 }
 

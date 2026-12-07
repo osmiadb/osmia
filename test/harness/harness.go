@@ -69,6 +69,23 @@
 //     added column (TX-2), and the rows of the table follow the change by
 //     those IDs. A transaction that ran across a rename commits with the
 //     names of its snapshot (TX-3).
+//     It follows the state of each Consumer on each shard through the
+//     committed entries, with the record of the Consumers of the run
+//     (ConsumeRecord), and finds the cause of each move of an event: an
+//     event leaves a Consumer only with an ACK, a move to the DLQ, or a
+//     deletion of the event or of its tenant (EV-2); an event whose ACK
+//     committed, or that is in the DLQ, is not delivered again, and a
+//     transaction that ACKs an event, and writes its effect, commits once
+//     for it (EV-3); each settlement that commits names a delivery in
+//     process before its deadline (EV-4); a first delivery leaves no older
+//     event of its tenant waiting with a free ordering key (EV-5); at most
+//     one event of an ordering key is in process (EV-6); a first delivery
+//     keeps max_inflight_per_tenant (EV-7); two tenants of a shard that can
+//     take deliveries get them in turn (EV-8); a DLQ holds at most its
+//     dead_letter_max_size (EV-9); and PURGE TENANT deletes the state of the
+//     Consumers for its tenant, with writes that do not grow with its
+//     events (TN-2). A read of dead_letters() or of system.inflight after the
+//     load returns what the entries hold (TX-2).
 //   - CheckSerial and CheckSerialState check TX-3 on a serial run: the
 //     batches of a run on a server, sent again one at a time, in the commit
 //     order, to a new server, with the values of NOW() and uuidv7(), and the
@@ -111,6 +128,9 @@
 //   - A run of a fault on a server checks SE-6 after a changed bit of a data
 //     file of the storage engine or of a part of the Columnar Store, and
 //     SE-10 after a failed write to a file of the engine.
+//
+// MeasureConsumerMemory and MeasureConsumerDisk measure the memory and the
+// disk of the Consumers for the scale checks (consumerscale.go).
 //
 // A run that finds a violation keeps its seed, its history, and its data
 // directory.
@@ -281,6 +301,19 @@ const (
 	streamAlterShape uint64 = 1 << 49
 	streamAlterPlan  uint64 = 1<<49 + 1
 	streamAlters     uint64 = 1 << 50
+)
+
+// The streams of the load of the Consumers of a run on a server
+// (consumerload.go). streamConsumers is the stream of the requests of worker
+// 0 on the Streams of the Consumers: worker w reads streamConsumers + w, so
+// that these requests leave the other streams of the worker as they are.
+// streamConsumerShape decides the requests on the Consumers that each load
+// has, and streamConsumerWorkers is the stream of worker 0 of the Consumers:
+// worker k reads streamConsumerWorkers + k.
+const (
+	streamConsumers       uint64 = 1 << 51
+	streamConsumerShape   uint64 = 1 << 52
+	streamConsumerWorkers uint64 = 1<<52 + 1
 )
 
 // Rand returns the stream of random numbers with the number stream.

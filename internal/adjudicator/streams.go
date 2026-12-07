@@ -51,20 +51,22 @@ const (
 // gets the sequence number of the event before it. With
 // defectIgnoresMaxSize, an EMIT checks neither max_size nor
 // max_size_per_tenant. With defectPurgeKeepsEvents, PURGE TENANT keeps the
-// events of the tenant. With defectVisibleEarly, a StreamPromote makes each
+// events of the tenant, and with defectPurgeKeepsConsumerState, it keeps the
+// state of each Consumer for the tenant. With defectVisibleEarly, a StreamPromote makes each
 // scheduled event visible, also before its visible_at. With
 // defectCancelMakesVisible, a CANCEL makes its scheduled event visible in
 // place of deleting it. With defectCancelAfterVisible, a CANCEL whose
 // receipt names no scheduled event succeeds and changes nothing. With
 // defectNameNotHeld, a scheduled event writes no key of its name.
 const (
-	defectSeqNotMonotonic    = "stream_seq_not_monotonic"
-	defectIgnoresMaxSize     = "stream_ignores_max_size"
-	defectPurgeKeepsEvents   = "purge_keeps_stream_events"
-	defectVisibleEarly       = "stream_visible_early"
-	defectCancelMakesVisible = "cancel_makes_event_visible"
-	defectCancelAfterVisible = "cancel_after_visible"
-	defectNameNotHeld        = "stream_name_not_held"
+	defectSeqNotMonotonic         = "stream_seq_not_monotonic"
+	defectIgnoresMaxSize          = "stream_ignores_max_size"
+	defectPurgeKeepsEvents        = "purge_keeps_stream_events"
+	defectPurgeKeepsConsumerState = "purge_keeps_consumer_state"
+	defectVisibleEarly            = "stream_visible_early"
+	defectCancelMakesVisible      = "cancel_makes_event_visible"
+	defectCancelAfterVisible      = "cancel_after_visible"
+	defectNameNotHeld             = "stream_name_not_held"
 )
 
 var (
@@ -88,11 +90,11 @@ var (
 // key or a range with no item, every state at floor or after it holds its
 // value or its keys.
 type streamCache struct {
-	mu       sync.Mutex
-	items    map[string]*streamItem
-	head     *streamItem // most recently used
-	tail     *streamItem // least recently used
-	bytes    int64
+	mu         sync.Mutex
+	items      map[string]*streamItem
+	head       *streamItem // most recently used
+	tail       *streamItem // least recently used
+	bytes      int64
 	maxBytes   int64
 	floor      logentry.LSN
 	looseFloor logentry.LSN
@@ -1968,8 +1970,9 @@ func (r *streamRun) extend(e commitrequest.StreamExtend) error {
 }
 
 // truncate deletes the events of the tenant of s, and every key of its
-// range. It keeps the next sequence number of s.
-func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant) {
+// range. It keeps the next sequence number of s. With keepConsumers, it
+// keeps the state of the Consumers for the tenant.
+func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepConsumers bool) {
 	s := r.stream(id)
 	if !r.shardStats(s) {
 		return
@@ -1978,7 +1981,7 @@ func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant) {
 	if !ok {
 		return
 	}
-	if !r.truncateConsumers(s, t) {
+	if !keepConsumers && !r.truncateConsumers(s, t) {
 		return
 	}
 	if t.has {
@@ -2132,10 +2135,10 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		case commitrequest.StreamEmit:
 			err = r.emit(op)
 		case commitrequest.StreamTruncate:
-			r.truncate(op.Stream, tenantOf(op.HasTenant, op.Tenant))
+			r.truncate(op.Stream, tenantOf(op.HasTenant, op.Tenant), false)
 		case commitrequest.StreamPurgeTenant:
 			if !testport.Enabled || !testport.Defect(defectPurgeKeepsEvents) {
-				r.truncate(op.Stream, keyspace.ForTenant(op.Tenant))
+				r.truncate(op.Stream, keyspace.ForTenant(op.Tenant), testport.Enabled && testport.Defect(defectPurgeKeepsConsumerState))
 			}
 		case commitrequest.StreamExpire:
 			r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents)

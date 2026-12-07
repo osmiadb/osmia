@@ -488,10 +488,12 @@ func decodeState(m Model) (decodedState, []Violation) {
 				streamNames[target.ID] = name
 				continue
 			}
-		case isStreamKey(k):
+		case isStreamKey(k), isConsumerKey(k):
 			// The keys of the events hold the times and the positions that
-			// the server gives the events when it commits them. The checks of
-			// the Streams follow the events through the entries.
+			// the server gives the events when it commits them, and the keys
+			// of the Consumers the deliveries, which only the run makes. The
+			// checks of the Streams and of the Consumers follow them through
+			// the entries.
 			continue
 		case bytes.HasPrefix(k, keys.IdCounter.Tag()), isEntryKey(k),
 			bytes.HasPrefix(k, keys.RowIdMap.Tag()), bytes.HasPrefix(k, keys.RowIdCounter.Tag()),

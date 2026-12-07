@@ -201,6 +201,9 @@ func checkCompletionOutcome(t *testing.T, size harness.Size, injected map[string
 	if missing := scenes.Missing(harness.AlterSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the online changes of the definitions of tables did not happen", missing)
 	}
+	if missing := scenes.Missing(harness.ConsumerSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of the Consumers did not happen", missing)
+	}
 }
 
 func measureCompletionPurgeCost(t *testing.T) {

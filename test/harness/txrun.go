@@ -158,7 +158,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	tc, err := checkTransactionsMulti(ops, res.Commits, shardOf)
+	tc, err := checkRunTransactions(ops, res.Commits, shardOf, res.Consumes)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}
@@ -228,6 +228,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Scenes[SceneKillAfterPurge] += countKillsAfterPurge(tc, ends.killed)
 	res.Scenes.Add(countAlterScenes(ops, tc, ends.killed))
 	res.Scenes.Add(countLifeScheduledScenes(tc, ends))
+	res.Scenes.Add(countLifeConsumerScenes(tc, ends))
 	return nil
 }
 

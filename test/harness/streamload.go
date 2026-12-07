@@ -112,11 +112,12 @@ func isStreamName(name string) bool { return strings.HasPrefix(name, streamPrefi
 
 // streamSpecOf returns the Stream of the load with the name name.
 func streamSpecOf(name string) (streamSpec, bool) {
-	i := slices.IndexFunc(loadStreams, func(s streamSpec) bool { return s.name == name })
+	all := slices.Concat(loadStreams, consumerStreams)
+	i := slices.IndexFunc(all, func(s streamSpec) bool { return s.name == name })
 	if i < 0 {
 		return streamSpec{}, false
 	}
-	return loadStreams[i], true
+	return all[i], true
 }
 
 // createStreamSteps returns the statements that create the Streams of the

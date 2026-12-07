@@ -33,7 +33,7 @@ runs:
   using: composite
   steps:
     - if: inputs.lookup != 'true'
-      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: go.mod
         # setup-go has one cache for every job. The cache below is of one
@@ -47,7 +47,7 @@ runs:
     # identity of a cache.
     - if: inputs.lookup != 'true' && inputs.save != 'false'
       id: restore
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cache/go-build
@@ -56,7 +56,7 @@ runs:
         key: ${{ steps.key.outputs.key }}
     - if: inputs.lookup != 'true' && inputs.save == 'false'
       id: restore-only
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cache/go-build
@@ -65,7 +65,7 @@ runs:
         key: ${{ steps.key.outputs.key }}
     - if: inputs.lookup == 'true'
       id: lookup
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cache/go-build

@@ -25,9 +25,10 @@ import (
 // not dropped stays as it is. Reclaim makes the removals and the new files
 // durable.
 //
-// Reclaim holds the lock of the Store only to choose what it does and to
-// change the segments; a compaction reads and writes without it. One Reclaim
-// runs at a time.
+// Reclaim holds the lock of the Store to choose what it does, to change the
+// segments, and to open, create, and rename the files of a compaction; a
+// compaction reads and writes the records without it. One Reclaim runs at a
+// time.
 func (s *Store) Reclaim(durableLSN, minOpenViewLSN logentry.LSN) error {
 	s.reclaiming.Lock()
 	defer s.reclaiming.Unlock()
@@ -37,8 +38,7 @@ func (s *Store) Reclaim(durableLSN, minOpenViewLSN logentry.LSN) error {
 		return err
 	}
 	for _, job := range jobs {
-		next, err := s.compact(job)
-		if err := s.install(job, next, err); err != nil {
+		if err := s.compact(job); err != nil {
 			return err
 		}
 	}
@@ -182,20 +182,22 @@ func (s *Store) removeStream(st *stream) error {
 }
 
 // compact writes the next generation of the file of job without its deleted
-// records: in a file with the suffix tmpSuffix, which it syncs, renames to
-// its name, and makes durable with a sync of the directory. It runs without
-// the lock of the Store.
-func (s *Store) compact(job compaction) (*segFile, error) {
+// records, and makes it the file of the segment. A name in the directory of
+// a stream belongs to the stream that has the directory now: an Append to
+// the ID of a dropped stream moves the directory of the dropped stream, and
+// a new stream gets its name. So compact opens the file of job and creates
+// the new file, with the suffix tmpSuffix, under the lock, and only while
+// the directory of the stream is job.dir. Then it copies the records and
+// syncs the new file through the open files, without the lock. Then install
+// renames the new file to its name under the lock, again only while the
+// directory is job.dir. When the directory moved, the compaction stops: the
+// compaction of a dropped stream does not matter, and what it wrote stays in
+// the moved directory, which Reclaim removes, or Cut removes or takes back.
+func (s *Store) compact(job compaction) error {
 	next := &segFile{gen: job.file.gen + 1, compacted: job.compacted}
-	next.path = filepath.Join(job.dir, segmentName(job.first, next.gen))
-	tmp := next.path + tmpSuffix
-	r, err := s.fs.Open(job.file.path)
-	if err != nil {
-		return nil, diskerr.Corrupted(err)
-	}
-	w, err := s.fs.Create(tmp)
-	if err != nil {
-		return nil, errors.Join(diskerr.WriteFailed(err), closeRead(r))
+	r, w, err := s.openCompaction(job, next)
+	if err != nil || r == nil {
+		return err
 	}
 	err = s.copyLive(job, r, w, next)
 	if err == nil {
@@ -207,16 +209,30 @@ func (s *Store) compact(job compaction) (*segFile, error) {
 	if cerr := closeRead(r); err == nil {
 		err = cerr
 	}
-	if err == nil {
-		err = diskerr.WriteFailed(s.fs.Rename(tmp, next.path))
+	return s.install(job, next, err)
+}
+
+// openCompaction opens the file of job for reading and creates the file of
+// next with the suffix tmpSuffix, under the lock. It returns no files when
+// the directory of the stream is no longer job.dir. A failure breaks the
+// Store.
+func (s *Store) openCompaction(job compaction, next *segFile) (r, w vfs.File, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return nil, nil, err
 	}
-	if err == nil {
-		err = diskerr.WriteFailed(syncDir(s.fs, filepath.Dir(next.path)))
+	if job.st.dir != job.dir {
+		return nil, nil, nil
 	}
-	if err != nil {
-		return nil, err
+	next.path = filepath.Join(job.dir, segmentName(job.first, next.gen))
+	if r, err = s.fs.Open(job.file.path); err != nil {
+		return nil, nil, s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, diskerr.Corrupted(err)))
 	}
-	return next, nil
+	if w, err = s.fs.Create(next.path + tmpSuffix); err != nil {
+		return nil, nil, s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), closeRead(r))))
+	}
+	return r, w, nil
 }
 
 // copyLive writes to w the header of next, and the records of the file r of
@@ -254,20 +270,26 @@ func (s *Store) copyLive(job compaction, r, w vfs.File, next *segFile) error {
 	return flush()
 }
 
-// install makes next, the file that the compaction job wrote, the file of
-// its segment, and keeps the file before it for the reads before its
-// compacted LSN. A failed compaction err breaks the Store, unless an Append
-// to the ID of the stream after its drop moved its directory during the
-// compaction: the compaction of a dropped stream does not matter, and Reclaim
-// and Cut remove what it wrote with the directory.
+// install renames next, the file that the compaction job wrote, to its name,
+// makes the name durable, and makes next the file of its segment, which
+// keeps the file before it for the reads before the compacted LSN. It does
+// this under the lock, and only while the directory of the stream is
+// job.dir. A failure of the compaction err, of the rename, or of the sync
+// breaks the Store.
 func (s *Store) install(job compaction, next *segFile, err error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cerr := s.check(); cerr != nil {
 		return cerr
 	}
-	if job.st.dir != job.dir {
+	if err == nil && job.st.dir != job.dir {
 		return nil
+	}
+	if err == nil {
+		err = diskerr.WriteFailed(s.fs.Rename(next.path+tmpSuffix, next.path))
+	}
+	if err == nil {
+		err = diskerr.WriteFailed(syncDir(s.fs, job.dir))
 	}
 	if err != nil {
 		return s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))

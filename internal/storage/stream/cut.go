@@ -32,12 +32,14 @@ var ErrMissingData = errors.New("a stream does not hold the events that a sync m
 // In each other stream, Cut removes the segments that start at its end or
 // after it, and the files that a compaction wrote before its rename. Of the
 // files of each segment, it keeps the latest generation whose compacted LSN
-// is lsn or before it, and removes the others: a later one names deletions
-// after the root, which a start at the root does not have, and an earlier
-// one waited for the root that names those deletions. Then it removes the
-// bytes after the last whole record that it keeps of each file, and the
-// records of a compaction at the end of the stream or after it, which the
-// root does not name. It also removes each segment whose positions are all
+// is lsn or before it: a later one names deletions after the root, which a
+// start at the root does not have, and an earlier one waited for the root
+// that names those deletions. It removes the bytes after the last whole
+// record that it keeps of each file, and the records of a compaction at the
+// end of the stream or after it, which the root does not name. It removes
+// the other files only after it checked the files that it keeps, so a file
+// that does not hold what the root names never takes the place of one that
+// does. It also removes each segment whose positions are all
 // deleted, except the last one: such a segment retired before a crash, and
 // Reclaim did not remove it yet. A crash can leave all these, so Open would
 // refuse the store without the cut. Cut syncs what it changes. A segment
@@ -210,8 +212,12 @@ func cutStream(fsys vfs.FS, id uint64, path string, root *StreamRoot, lsn logent
 			segs = append(segs, files{first: first, gens: []uint32{gen}})
 		}
 	}
-	// kept holds the generation that Cut keeps of each segment.
+	// kept holds the generation that Cut keeps of each segment, and others
+	// the names of the other files, which go only after Cut checked that
+	// the kept files hold what the root names: a file that does not must
+	// not take the place of one that does.
 	kept := make([]uint32, len(segs))
+	var others []string
 	for i, sf := range segs {
 		keep := -1
 		for j := len(sf.gens) - 1; j >= 0 && keep < 0; j-- {
@@ -227,17 +233,15 @@ func cutStream(fsys vfs.FS, id uint64, path string, root *StreamRoot, lsn logent
 			}
 			keep = j
 		}
-		for j, gen := range sf.gens {
-			if j != keep {
-				if err := remove(segmentName(sf.first, gen)); err != nil {
-					return err
-				}
-			}
-		}
 		if keep < 0 {
 			return diskerr.Corrupted(fmt.Errorf("stream %d: %w: the segment at position %d has no file of generation 0, and each of its files has a compacted LSN after the root at LSN %d", id, ErrMissingData, sf.first, lsn))
 		}
 		kept[i] = sf.gens[keep]
+		for j, gen := range sf.gens {
+			if j != keep {
+				others = append(others, segmentName(sf.first, gen))
+			}
+		}
 	}
 	var next uint64
 	for i, sf := range segs {
@@ -258,13 +262,16 @@ func cutStream(fsys vfs.FS, id uint64, path string, root *StreamRoot, lsn logent
 		}
 		next = end
 		if i+1 < len(segs) && root.Deleted.CountRange(sf.first, end) == end-sf.first {
-			if err := remove(name); err != nil {
-				return err
-			}
+			others = append(others, name)
 		}
 	}
 	if err := checkGap(id, root, next, root.End); err != nil {
 		return err
+	}
+	for _, name := range others {
+		if err := remove(name); err != nil {
+			return err
+		}
 	}
 	if dirDirty {
 		return diskerr.WriteFailed(syncDir(fsys, path))

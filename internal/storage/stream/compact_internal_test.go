@@ -2,6 +2,7 @@ package stream
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -9,15 +10,16 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
-// ioHookFS calls hook with the path of each ReadAt of the files that it
-// opens for reading, and of each WriteAt and Sync of the files that it
-// creates, and with the paths of each Rename.
+// ioHookFS calls hook with the path of each Open and Create, of each ReadAt
+// of the files that it opens for reading, of each WriteAt and Sync of the
+// files that it creates, and with the old path of each Rename.
 type ioHookFS struct {
 	vfs.FS
 	hook func(op, path string)
 }
 
 func (h ioHookFS) Open(name string) (vfs.File, error) {
+	h.hook("open", name)
 	f, err := h.FS.Open(name)
 	if err != nil {
 		return nil, err
@@ -26,6 +28,7 @@ func (h ioHookFS) Open(name string) (vfs.File, error) {
 }
 
 func (h ioHookFS) Create(name string) (vfs.File, error) {
+	h.hook("create", name)
 	f, err := h.FS.Create(name)
 	if err != nil {
 		return nil, err
@@ -84,8 +87,10 @@ func compactable(t *testing.T, fsys vfs.FS) *Store {
 }
 
 // TestACompactionHoldsNoLockDuringItsReadsAndWrites compacts a segment, and
-// checks in each read, write, sync, and rename of the compaction that the
-// lock of the Store is free, so the Appends and the reads go on.
+// checks in each read, write, and sync of the records of the compaction that
+// the lock of the Store is free, so the Appends and the reads go on, and in
+// each open, create, and rename that the lock is held, so the directory of
+// the stream does not move.
 func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 	var s *Store
 	checking := false
@@ -95,11 +100,20 @@ func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 			return
 		}
 		seen[op] = true
-		if !s.mu.TryLock() {
-			t.Errorf("the compaction holds the lock of the Store in a %s of %s", op, path)
-			return
+		free := s.mu.TryLock()
+		if free {
+			s.mu.Unlock()
 		}
-		s.mu.Unlock()
+		switch op {
+		case "read", "write", "sync":
+			if !free {
+				t.Errorf("the compaction holds the lock of the Store in a %s of %s", op, path)
+			}
+		default:
+			if free {
+				t.Errorf("the compaction does not hold the lock of the Store in a %s of %s", op, path)
+			}
+		}
 	}}
 	s = compactable(t, fsys)
 	checking = true
@@ -107,7 +121,7 @@ func TestACompactionHoldsNoLockDuringItsReadsAndWrites(t *testing.T) {
 		t.Fatalf("Reclaim: %v", err)
 	}
 	checking = false
-	for _, op := range []string{"read", "write", "sync", "rename"} {
+	for _, op := range []string{"open", "create", "read", "write", "sync", "rename"} {
 		if !seen[op] {
 			t.Errorf("the compaction made no %s", op)
 		}
@@ -149,6 +163,78 @@ func TestAReadOfAFileThatReclaimRemovesReadsItsBytes(t *testing.T) {
 		t.Error("the read did not reach the hook")
 	}
 	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestADropAndAnAppendDuringACompactionKeepTheNewStream drops a stream and
+// appends to its ID again in the first operation of a compaction of the
+// stream that runs without the lock of the Store, so that the dropped stream
+// moves aside and a new stream gets the name of its directory. The
+// compaction writes nothing under the name of the new stream, and after a
+// Sync, a Cut to the root of the new stream, and an Open, the new stream has
+// all its events.
+func TestADropAndAnAppendDuringACompactionKeepTheNewStream(t *testing.T) {
+	var s *Store
+	reclaiming, done := false, false
+	mem := vfs.NewMem()
+	var appended []string
+	fsys := ioHookFS{FS: mem, hook: func(op, path string) {
+		if !reclaiming || done || !strings.Contains(path, "00000000000000000001") {
+			return
+		}
+		if !s.mu.TryLock() {
+			return
+		}
+		s.mu.Unlock()
+		done = true
+		if err := s.Delete(1, 5, true, nil); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		var evs [][]byte
+		for i := range 12 {
+			ev := fmt.Sprintf("n%d", i%10)
+			evs, appended = append(evs, []byte(ev)), append(appended, ev)
+		}
+		if err := s.Append(1, 0, evs); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}}
+	s = compactable(t, fsys)
+	reclaiming = true
+	if err := s.Reclaim(4, 5); err != nil {
+		t.Fatalf("Reclaim: %v", err)
+	}
+	reclaiming = false
+	if !done {
+		t.Fatal("the compaction made no operation without the lock")
+	}
+	if err := s.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	root, _ := s.Root(1)
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	roots := map[uint64]StreamRoot{1: root}
+	if err := Cut(mem, "streams", roots, 10); err != nil {
+		t.Fatalf("Cut to a root of the new stream: %v", err)
+	}
+	again, err := Open(mem, "streams", roots, Options{SegmentSize: 32 + 10*18})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	var got []string
+	if err := again.Scan(1, func(_ uint64, ev []byte) error {
+		got = append(got, string(ev))
+		return nil
+	}); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if !slices.Equal(got, appended) {
+		t.Errorf("after the restart, the new stream has %q, want %q", got, appended)
+	}
+	if err := again.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 }

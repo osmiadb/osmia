@@ -265,3 +265,33 @@ func TestACompactionAfterTheRootCutsItsRecordsAfterTheEnd(t *testing.T) {
 		}
 	}
 }
+
+// TestCutRemovesNoFileBeforeItChecksTheKeptOne puts a compaction of the
+// first segment that lost live events next to the file before it, as a
+// defect could write it. Cut keeps the compaction by its compacted LSN, finds
+// that it does not hold the events of the root, and fails with
+// ErrMissingData, and the file before it stays.
+func TestCutRemovesNoFileBeforeItChecksTheKeptOne(t *testing.T) {
+	fsys := vfs.NewMem()
+	s := open(t, fsys, ten, nil)
+	mustAppend(t, s, 1, 0, evs(0, 12)...)
+	roots := closeStore(t, s)
+	bad := segmentFile(10, 0, []uint64{9}, "09")
+	f, err := fsys.Create(filepath.Join(streamDir(1), genName(0, 1)))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := f.Write(bad); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	before := segments(t, fsys, 1)
+	if err := stream.Cut(fsys, "streams", roots, 5); !errors.Is(err, stream.ErrMissingData) {
+		t.Fatalf("Cut returned %v, want an error with %v", err, stream.ErrMissingData)
+	}
+	if got := segments(t, fsys, 1); !slices.Equal(got, before) {
+		t.Errorf("after the failed Cut, the files are %q, want %q", got, before)
+	}
+}

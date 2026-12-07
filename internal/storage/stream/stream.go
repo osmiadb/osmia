@@ -55,9 +55,12 @@
 // same way: it writes the next generation of its file with the records that
 // are not deleted, and names in its header the end of the segment and the
 // LSN of the last deletion of a position of the segment, the compacted LSN.
-// It reads and writes in steps of 64 KiB without the lock of the Store, so
-// that the Appends and the reads go on; it syncs the new file, renames it to
-// its name, and syncs the directory. The file of the generation before stays
+// It reads and writes the records in steps of 64 KiB without the lock of the
+// Store, so that the Appends and the reads go on, and syncs the new file. It
+// opens, creates, and renames the files under the lock, while the directory
+// of the stream is the one that it chose the segment in: an Append to the ID
+// of a dropped stream gives the name of the directory to a new stream. It
+// syncs the directory after the rename. The file of the generation before stays
 // until the compacted LSN is ready: a snapshot before that LSN, and a start
 // at a root before it, read the deleted events that the new file left out.
 // A segment compacts again only after that file is gone, so a segment has at

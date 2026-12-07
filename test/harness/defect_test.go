@@ -457,3 +457,15 @@ func TestRunFaultsReportsEventsWithoutTableChangesOnAServer(t *testing.T) {
 func TestRunFaultsReportsAnAlterThatRewritesRows(t *testing.T) {
 	runDefectOf(t, "alter_table_rewrites_rows", ofInvariant("OP-1"), harness.Size{ClockJumps: 3}, serverClockJumps)
 }
+
+// TestRunFaultsReportsACommitAcrossAChangeOfAPartThatItUsed runs clock
+// jumps of a server with a defect of the commit: a change of a part of the
+// definition of a column that a statement of a transaction used, such as
+// the DEFAULT of a column that an INSERT left out, or the type of a column
+// that it read, is no conflict. The worker of the changes of each load runs
+// a Transaction that uses the part across each such change of altTypes, so
+// each run on a server meets the defect: the Transaction commits, and the
+// check of the online changes reports TX-3.
+func TestRunFaultsReportsACommitAcrossAChangeOfAPartThatItUsed(t *testing.T) {
+	runDefectOf(t, "used_column_part_kept", ofInvariant("TX-3"), harness.Size{ClockJumps: 3}, serverClockJumps)
+}

@@ -45,6 +45,18 @@ const (
 	// ran across its DROP COLUMN, wrote another column, and failed with
 	// TX_CONFLICT.
 	SceneDropColumnReadWriteConflict = "drop_column_read_write_conflict"
+	// SceneUsedPartWriteConflict is a Transaction that used a part of the
+	// definition of a column, ran across a change of the part, wrote, and
+	// failed with TX_CONFLICT.
+	SceneUsedPartWriteConflict = "used_part_write_conflict"
+	// SceneUnusedPartWriteCommit is a Transaction that ran across a change
+	// of a part of the definition of a column, used no part that the change
+	// changed, wrote, and committed.
+	SceneUnusedPartWriteCommit = "unused_part_write_commit"
+	// SceneWritesAcrossPartChange is a request of a worker that wrote rows
+	// of altTypes while a change of a part of the definition of a column of
+	// the table ran, and committed, as the change did.
+	SceneWritesAcrossPartChange = "writes_across_part_change"
 	// SceneAlterAborted is a batch of two ALTER TABLE statements whose
 	// second failed, so that the batch changed nothing.
 	SceneAlterAborted = "alter_batch_aborted"
@@ -66,6 +78,7 @@ const (
 // reaches only some of them.
 var AlterSceneNames = slices.Concat(AlterPortScenes, []string{
 	SceneDropColumnReadOnly, SceneDropColumnDisjointWrite, SceneDropColumnWriteRejected, SceneDropColumnReadWriteConflict,
+	SceneUsedPartWriteConflict, SceneUnusedPartWriteCommit, SceneWritesAcrossPartChange,
 	SceneAlterAborted, SceneKillAfterAlter,
 	SceneAppendsAcrossAddColumn, SceneAppendsAcrossDropColumn, SceneAppendsAcrossSetTTL, SceneAppendsAcrossDropTTL,
 })
@@ -77,6 +90,8 @@ var straddleScenes = map[string]string{
 	StraddleDisjointWrite:    SceneDropColumnDisjointWrite,
 	StraddleWriteDropped:     SceneDropColumnWriteRejected,
 	StraddleReadDroppedWrite: SceneDropColumnReadWriteConflict,
+	StraddleUsedPartWrite:    SceneUsedPartWriteConflict,
+	StraddleUnusedPartWrite:  SceneUnusedPartWriteCommit,
 }
 
 // countAlterScenes counts the scenes of the online changes of the
@@ -101,6 +116,12 @@ func countAlterScenes(ops []Op, c *txChecker, killed []int) Scenes {
 		alters := alterStatements(c.statements[i])
 		if len(alters) > 1 && len(alters) == len(c.statements[i]) && op.Outcome == Fail && op.Reason == reasons.ObjectNotFound.Reason() {
 			s[SceneAlterAborted]++
+		}
+		if op.Outcome == OK && changesPart(alters, altTypes) && slices.ContainsFunc(ops, func(other Op) bool {
+			return other.Request != nil && !other.Request.Planned && other.Request.Straddle == "" && other.Request.Life == op.Request.Life && other.Outcome == OK &&
+				writesRows(other, altTypes) && other.Invoked < op.Ended && op.Invoked < other.Ended
+		}) {
+			s[SceneWritesAcrossPartChange]++
 		}
 		if op.Outcome != OK || len(alters) != 1 || alters[0].Name.Name.Name != altAppend {
 			continue
@@ -139,6 +160,43 @@ func alterStatements(stmts []syntax.Statement) []*syntax.AlterTable {
 		}
 	}
 	return out
+}
+
+// changesPart reports whether alters, the ALTER TABLE statements of a
+// request, change a part of the definition of a column of the table name
+// that a write can use: its DEFAULT, its generated expression, or its type
+// with the fields of a Struct.
+func changesPart(alters []*syntax.AlterTable, name string) bool {
+	return slices.ContainsFunc(alters, func(a *syntax.AlterTable) bool {
+		if a.Name.Name.Name != name {
+			return false
+		}
+		//exhaustive:ignore
+		switch a.Action {
+		case syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropExpression, syntax.AlterSetDataType,
+			syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField:
+			return true
+		}
+		return false
+	})
+}
+
+// writesRows reports whether op writes rows of the table name with INSERT
+// or UPDATE.
+func writesRows(op Op, name string) bool {
+	return slices.ContainsFunc(op.Request.Steps, func(st Step) bool {
+		p, err := syntax.Parse(st.SQL)
+		if err != nil {
+			return false
+		}
+		switch s := p.Statement.(type) {
+		case *syntax.Insert:
+			return s.Table.Name.Name == name
+		case *syntax.Update:
+			return s.Table.Name.Name == name
+		}
+		return false
+	})
 }
 
 // appendsTo reports whether op appends rows to the Append-Only table name:

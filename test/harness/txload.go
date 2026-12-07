@@ -271,9 +271,9 @@ type txOp struct {
 	// planned says that the request is one of the worker of the changes of
 	// the definitions (alterload.go), whose client neither cuts it nor gives
 	// it an idempotency key. straddle is the kind of a Transaction across a
-	// DROP COLUMN, and between is the request that its client sends after
-	// the first statements of the Transaction and before the statements that
-	// it decides.
+	// change of a definition, and between is the request that its client
+	// sends after the first statements of the Transaction and before the
+	// statements that it decides: the change, or another such Transaction.
 	planned  bool
 	straddle string
 	between  *txOp
@@ -1316,8 +1316,10 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 
 // sendOp sends the request p as worker w of the life life, records it in
 // rec, as sendAll does, and returns its outcome, catalog version header, and
-// response (if any). After a cut of its connections, the client connects again
-// for its next request.
+// response (if any). A Transaction has no catalog version header, and
+// returns the one of the request that its client sent between its
+// statements. After a cut of its connections, the client connects again for
+// its next request.
 func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *recorder) (Outcome, string, *Response, error) {
 	req := &Request{
 		Method:            p.method,
@@ -1346,11 +1348,17 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		return "", "", nil, fmt.Errorf("worker %d: record the start of a request: %w", w, err)
 	}
 	var end Event
+	var ver string
 	if p.method == MethodTransaction {
 		between := func() error { return nil }
 		if p.between != nil {
 			between = func() error {
-				_, _, _, err := c.sendOp(ctx, life, w, *p.between, rec)
+				b := *p.between
+				if b.minLatestCatalog {
+					b.minCatalogVersion = p.minCatalogVersion
+				}
+				var err error
+				_, ver, _, err = c.sendOp(ctx, life, w, b, rec)
 				return err
 			}
 		}
@@ -1367,8 +1375,7 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 			return "", "", nil, fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 		}
 	}
-	var ver string
-	if end.Response != nil {
+	if end.Response != nil && end.Response.CatalogVersion != "" {
 		ver = end.Response.CatalogVersion
 	}
 	return Outcome(end.Type), ver, end.Response, nil

@@ -55,7 +55,8 @@ type failError struct {
 func (e *failError) Error() string { return fmt.Sprintf("%s: %s", e.what, e.fails) }
 
 // storeError says that a place does not hold a value: NULL where its type
-// allows none, and a DECIMAL with more digits than its type holds.
+// allows none, a DECIMAL with more digits than its type holds, and a value
+// of another type, such as a Struct with other fields.
 type storeError struct {
 	fail failures
 	msg  string

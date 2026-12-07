@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -256,4 +257,98 @@ func TestColumnSetsAlterGivesTheRowsFromBeforeTheValue(t *testing.T) {
 	if want := value(field(1, 4)); !bytes.Equal(rows[1].Value, want) {
 		t.Fatalf("the row after the add is %x, want %x", rows[1].Value, want)
 	}
+}
+
+// partsScriptRequests are the requests of a script of the changes of the
+// parts of the definitions of columns: a Transaction that names the column
+// v in its insert runs across SET DEFAULT of v, and commits. Then an insert
+// of a Struct of the shape before ADD FIELD fails with TYPE_MISMATCH after
+// it, and an insert of the new shape succeeds.
+func partsScriptRequests() []txOp {
+	ddl := func(m int64, sqls ...string) txOp {
+		op := txOp{method: MethodExecuteTx, key: ddlMarkerKey(m)}
+		for _, sql := range sqls {
+			op.steps = append(op.steps, Step{SQL: sql})
+		}
+		return op
+	}
+	setDefault := ddl(3, "ALTER TABLE t ALTER COLUMN v SET DEFAULT 'y'")
+	return []txOp{
+		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, v Nullable(STRING) DEFAULT 'x', s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))"),
+		{method: MethodTransaction, steps: []Step{{SQL: "INSERT INTO t (k, v, s) VALUES (1, 'x', ?)", Params: []Value{StructValue(Int64Value(1), StringValue("a"))}}}, between: &setDefault, decide: func([]StepResult) ([]Step, bool) {
+			return []Step{markerStep(2)}, false
+		}},
+		ddl(4, "ALTER TABLE t ALTER COLUMN s ADD FIELD c Nullable(INT64)"),
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (2, ?)", Params: []Value{StructValue(Int64Value(2), StringValue("b"))}}, markerStep(5)}},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (3, ?)", Params: []Value{StructValue(Int64Value(3), StringValue("c"), NullValue())}}, markerStep(6)}},
+	}
+}
+
+// The operations of partsScriptRequests in the history: the Transaction
+// across SET DEFAULT, and the insert that fails with TYPE_MISMATCH.
+const (
+	partsOpAcross   = 1
+	partsOpMismatch = 4
+)
+
+// partsScriptOutcomes are the outcomes of partsScriptRequests: SET DEFAULT
+// is an operation of its own inside the Transaction, and the insert of the
+// old shape of the Struct fails.
+var partsScriptOutcomes = []Outcome{OK, OK, OK, OK, Fail, OK}
+
+// withStep returns ops with the statement j of operation i replaced by st.
+func withStep(ops []Op, i, j int, st Step) []Op {
+	ops = slices.Clone(ops)
+	req := *ops[i].Request
+	req.Steps = slices.Clone(req.Steps)
+	req.Steps[j] = st
+	ops[i].Request = &req
+	return ops
+}
+
+// TestCheckTransactionsFollowsTheChangesOfTheParts runs the script of the
+// changes of the parts on a server: the Transaction across SET DEFAULT that
+// named v commits, and the insert of a Struct of the shape before ADD FIELD
+// fails with TYPE_MISMATCH, which its statement gives on the state after
+// the change. The checks find no violation.
+func TestCheckTransactionsFollowsTheChangesOfTheParts(t *testing.T) {
+	ops, commits, _ := runScript(t, partsScriptRequests(), partsScriptOutcomes)
+	if got := ops[partsOpMismatch].Reason; got != reasons.TypeMismatch.Reason() {
+		t.Fatalf("the insert of the old shape of the Struct failed with %q, want TYPE_MISMATCH", got)
+	}
+	if vs, err := CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
+		t.Fatalf("CheckTransactions = %v, %v on the script of the changes of the parts, want no violation", vs, err)
+	}
+}
+
+// TestCheckTransactionsReportsAWriteWithTheOldDefaultAcrossSetDefault edits
+// the history of the script of the changes of the parts so that the
+// Transaction across SET DEFAULT leaves v out of its insert, and so used
+// the DEFAULT of v before the change: its entry holds the old DEFAULT 'x',
+// and its statement gives the new DEFAULT 'y' on the state before the
+// entry, so the checks report TX-3. As a Transaction of the kind
+// StraddleUsedPartWrite, its commit breaks TX-3 in the check of the online
+// changes too.
+func TestCheckTransactionsReportsAWriteWithTheOldDefaultAcrossSetDefault(t *testing.T) {
+	ops, commits, _ := runScript(t, partsScriptRequests(), partsScriptOutcomes)
+	edited := withStep(ops, partsOpAcross, 0, Step{SQL: "INSERT INTO t (k, s) VALUES (1, ?)", Params: ops[partsOpAcross].Request.Steps[0].Params})
+	checkReports(t, edited, commits, "TX-3", "operation 1", `{"string":"x"}`, `{"string":"y"}`, "and its statements write")
+	edited[partsOpAcross].Request.Straddle = StraddleUsedPartWrite
+	onlineReports(t, CheckOnlineChanges(nil, edited), "TX-3", "operation 1, a Transaction of the kind used_part_write across the change of operation 2, committed")
+}
+
+// TestCheckTransactionsReportsATypeMismatchThatNoStateGives edits the
+// history of the script of the changes of the parts so that the insert that
+// failed with TYPE_MISMATCH has a Struct of the shape after ADD FIELD,
+// which fits the column on each state that the insert can read: the checks
+// report TX-4. A Transaction across a change that failed is no Transaction
+// that the check of the online changes judges, so the checks report its
+// TYPE_MISMATCH the same way.
+func TestCheckTransactionsReportsATypeMismatchThatNoStateGives(t *testing.T) {
+	ops, commits, _ := runScript(t, partsScriptRequests(), partsScriptOutcomes)
+	fits := Step{SQL: "INSERT INTO t (k, s) VALUES (2, ?)", Params: []Value{StructValue(Int64Value(2), StringValue("b"), NullValue())}}
+	edited := withStep(ops, partsOpMismatch, 0, fits)
+	checkReports(t, edited, commits, "TX-4", "operation 4 failed with TYPE_MISMATCH", "on no committed state")
+	edited[partsOpMismatch].Request.Straddle = StraddleUnusedPartWrite
+	checkReports(t, edited, commits, "TX-4", "operation 4 failed with TYPE_MISMATCH", "on no committed state")
 }

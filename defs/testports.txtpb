@@ -127,6 +127,11 @@ names {
   description: "The leader checks no conflict on the rows that a transaction read, and commits it also when a transaction that committed after its snapshot wrote a row that it read"
 }
 names {
+  name: "used_column_part_kept"
+  port: PORT_DEFECT
+  description: "A change of the `DEFAULT`, of the expression of a generated column, or of the type of a column that a statement of a transaction used is no conflict at the commit of the transaction, which builds its writes again with the new definition"
+}
+names {
   name: "statement_records_first_table_only"
   port: PORT_DEFECT
   description: "A statement records the reads of the rows of only the first table whose rows it reads, so a write to the rows of a later table of a join, a subquery, WITH, UNION, or INSERT ... SELECT does not conflict with its transaction"

@@ -40,7 +40,7 @@ import (
 
 // failures is a set of the reasons of the errors that an evaluation can end
 // with.
-type failures uint8
+type failures uint16
 
 const (
 	failRange failures = 1 << iota
@@ -51,6 +51,7 @@ const (
 	failCheck
 	failReference
 	failDependents
+	failType
 )
 
 // failureReasons holds the reason of each failure.
@@ -66,6 +67,7 @@ var failureReasons = [...]struct {
 	{failCheck, reasons.CheckViolation},
 	{failReference, reasons.ReferenceViolation},
 	{failDependents, reasons.DependentsExist},
+	{failType, reasons.TypeMismatch},
 }
 
 // failureOf returns the failure of the reason, or 0 for a reason of no

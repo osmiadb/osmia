@@ -164,15 +164,17 @@ type fairPair struct {
 }
 
 // settleAct is a settlement of a delivery: of an ACK, a NAK, or a TERM of a
-// batch, or of an action of Settle that succeeded, with the delivery that
-// its receipt names. rec is the index of the record of the Settle, or -1
-// for a settlement of a batch.
+// batch, or of an action of Settle that succeeded, or whose outcome is
+// unknown, with the delivery that its receipt names. rec is the index of the
+// record of the Settle, or -1 for a settlement of a batch. unknown says that
+// the Settle may not have run.
 type settleAct struct {
-	action string
-	ev     cevent
-	token  uint64
-	rec    int
-	used   bool
+	action  string
+	ev      cevent
+	token   uint64
+	rec     int
+	unknown bool
+	used    bool
 }
 
 // consumerChecker holds what the checks of the Consumers read.
@@ -354,7 +356,8 @@ func settleActionOf(s *syntax.Settle) string {
 }
 
 // readSettlements reads the settlements of each batch of the history, and
-// the actions of Settle of the record of the Consumers that succeeded.
+// the actions of Settle of the record of the Consumers that succeeded or
+// whose outcome is unknown.
 func (c *txChecker) readSettlements(consumes []ConsumeRecord) {
 	cc := c.consumers
 	for i, op := range c.ops {
@@ -383,15 +386,16 @@ func (c *txChecker) readSettlements(consumes []ConsumeRecord) {
 		}
 	}
 	for k, rc := range consumes {
-		if rc.Kind != ConsumeSettle || rc.Settle.Outcome != OK {
+		if rc.Kind != ConsumeSettle || rc.Settle.Outcome == Fail {
 			continue
 		}
+		unknown := rc.Settle.Outcome == Unknown
 		for j, a := range rc.Settle.Actions {
-			if j >= len(rc.Settle.Reasons) || rc.Settle.Reasons[j] != "" {
+			if !unknown && (j >= len(rc.Settle.Reasons) || rc.Settle.Reasons[j] != "") {
 				continue
 			}
 			if d, ok := deliveryOf(a.Receipt); ok {
-				cc.settles[d] = append(cc.settles[d], &settleAct{action: a.Action, ev: d.ev, token: d.token, rec: k})
+				cc.settles[d] = append(cc.settles[d], &settleAct{action: a.Action, ev: d.ev, token: d.token, rec: k, unknown: unknown})
 			}
 		}
 	}
@@ -1013,7 +1017,7 @@ func (c *txChecker) checkConsumerEnds() {
 		return cmp.Or(compareCEvents(a.ev, b.ev), cmp.Compare(a.token, b.token))
 	}) {
 		for _, a := range cc.settles[d] {
-			if !a.used && a.action != SettleExtend {
+			if !a.used && !a.unknown && a.action != SettleExtend {
 				c.add("EV-4", "an action of Settle succeeded with %s of a delivery of the event %s to the Consumer %s, and no committed entry settles that delivery", strings.ToUpper(a.action), c.eventTagOf(d.ev.id), cc.consumerName(d.ev.consumer))
 			}
 		}

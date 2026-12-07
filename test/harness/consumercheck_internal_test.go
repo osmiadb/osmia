@@ -392,3 +392,20 @@ func TestTheChecksOfTheConsumersReportAnEffectThatAppearsTwice(t *testing.T) {
 	}
 	expectOnly(t, h.violations(), "EV-3", "hold 2 rows of the event with the event ID e1")
 }
+
+// A Settle whose outcome is unknown, as after a kill, can have settled its
+// delivery, and need not have.
+func TestTheChecksOfTheConsumersTakeASettleOfAnUnknownOutcomeForACause(t *testing.T) {
+	h := newConsumerHistory(t)
+	for _, n := range []byte{1, 2} {
+		h.c.consumes = append(h.c.consumes, ConsumeRecord{Index: len(h.c.consumes), Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
+			Actions: []Settlement{{Receipt: h.receiptOf("a", n, uint64(10+n)), Action: SettleAck}}, Outcome: Unknown,
+		}})
+	}
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false), h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+	h.entry(-1, h.delInflight("a", 1))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v, and a Settle of an unknown outcome ACKed the first event, and did not run for the second", vs)
+	}
+}

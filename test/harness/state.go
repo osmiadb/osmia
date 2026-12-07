@@ -368,7 +368,10 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 				}
 			}
 		}
-	} else if rowID != 0 {
+	} else if rowID != 0 && t.MaxIndexID == 0 {
+		// A row that a table wrote while it had a single-column bitmap index
+		// keeps its internal row ID after the drop of the last such index,
+		// until the next write of the row: the drop rewrites no row.
 		vs = append(vs, stateViolation("the row %x of the unindexed table %d has non-zero internal row ID %d", key, t.ID, rowID))
 	}
 	return vs

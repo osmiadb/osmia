@@ -749,6 +749,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]Violation, Scenes, 
 		var vs []Violation
 		vs = append(vs, tc.violations...)
 		vs = append(vs, CheckCatalogSync(survivingFrames, ops)...)
+		vs = append(vs, CheckOnlineChanges(survivingFrames, ops)...)
 		entry.vs = vs
 		entry.scenes = CountScenes(h, globalCommits)
 	})

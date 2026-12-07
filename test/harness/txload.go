@@ -91,7 +91,11 @@ import (
 //     and RETURNING (queryload.go), and a request on the tables of the rules
 //     of the tables: unique constraints, CHECK constraints, generated
 //     columns, AUTO_INCREMENT keys, indexes, and links, with paths,
-//     ARRAY(<query>), and IN (<query>) (tableload.go).
+//     ARRAY(<query>), and IN (<query>) (tableload.go), and a request on the
+//     tables whose definitions ALTER TABLE changes (alterload.go).
+//
+// One more worker, the worker of the changes, changes the definitions of
+// those tables while the other workers run (alterload.go).
 //
 // About a third of the batches go as an interactive transaction instead
 // (interactive.go): the same statements, one at a time on a stream of
@@ -264,6 +268,18 @@ type txOp struct {
 	// seen from a prior DDL response via x-osmia-min-catalog-version.
 	minLatestCatalog  bool
 	minCatalogVersion string
+	// planned says that the request is one of the worker of the changes of
+	// the definitions (alterload.go), whose client neither cuts it nor gives
+	// it an idempotency key. straddle is the kind of a Transaction across a
+	// DROP COLUMN, and between is the request that its client sends after
+	// the first statements of the Transaction and before the statements that
+	// it decides.
+	planned  bool
+	straddle string
+	between  *txOp
+	// mayFail says that a planned request fails by its plan, as the batch
+	// whose second ALTER TABLE names a column that the table does not have.
+	mayFail bool
 }
 
 // pageWalk describes a multi-page forward and optional backward paginated read
@@ -310,6 +326,9 @@ type planner struct {
 	pageChains int
 	// ao is the shape of the load of the Append-Only tables.
 	ao *appendLoad
+	// altRows is the number of the rows of altAppend that the requests so far
+	// insert, which makes their times unique.
+	altRows int
 }
 
 // newTxLoad returns the load that seed decides.
@@ -360,6 +379,7 @@ func newTxLoad(seed Seed) txLoad {
 	ddlSteps = append(ddlSteps, ruleCreateSteps()...)
 	ddlSteps = append(ddlSteps, createAppendOnlySteps()...)
 	ddlSteps = append(ddlSteps, createStreamSteps()...)
+	ddlSteps = append(ddlSteps, alterCreateSteps()...)
 
 	var sharedSteps []Step
 	for _, name := range p.tables[:created] {
@@ -370,6 +390,7 @@ func newTxLoad(seed Seed) txLoad {
 	sharedSteps = append(sharedSteps, p.ruleSharedSetup()...)
 	appendShape := seed.Rand(streamAppendShape)
 	sharedSteps = append(sharedSteps, p.appendSetup(appendShape, aoTable))
+	sharedSteps = append(sharedSteps, p.alterSetupSteps(seed.Rand(streamAlterShape))...)
 	sharedSteps, sharedEmits := p.setupEvents("", sharedSteps)
 
 	l.setup = []txOp{
@@ -397,6 +418,7 @@ func newTxLoad(seed Seed) txLoad {
 		appends := seed.Rand(streamAppends + uint64(w))
 		events := seed.Rand(streamEvents + uint64(w))
 		sched := seed.Rand(streamScheduled + uint64(w))
+		alters := seed.Rand(streamAlters + uint64(w))
 		tw := txWorker{entry: EntryGRPC}
 		if rng.IntN(2) == 1 {
 			tw.entry = EntryHTTPJSON
@@ -442,6 +464,9 @@ func newTxLoad(seed Seed) txLoad {
 			if sched.IntN(schedOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.schedOp(sched)...)
 			}
+			if alters.IntN(altOpOneIn) == 0 {
+				tw.ops = append(tw.ops, p.altOp(alters))
+			}
 			op := p.next(rng, created)
 			if rng.IntN(100) < 3 {
 				op.limit = time.Duration(1 + rng.Int64N(int64(2*time.Millisecond)))
@@ -460,6 +485,7 @@ func newTxLoad(seed Seed) txLoad {
 		mid := len(l.workers[1].ops) / 2
 		l.workers[1].ops = slices.Insert(l.workers[1].ops, mid, percentileProbeOp())
 	}
+	l.workers = append(l.workers, txWorker{entry: EntryGRPC, ops: p.alterPlan(seed.Rand(streamAlterPlan))})
 	p.addStreamOps(seed.Rand(streamStreamShape), &l)
 	p.addSchedOps(seed.Rand(streamScheduledShape), &l)
 	if len(l.workers) >= 2 && seed.Rand(streamBitmapMemProbe).IntN(bitmapMemProbeOneIn) == 0 {
@@ -916,7 +942,7 @@ func (l txLoad) finalReads() []txOp {
 	for _, name := range slices.Concat([]string{markerTable, tenantMarkerTable}, l.tables, l.dropped, l.tenantTables) {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
 	}
-	return slices.Concat(ops, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), finalAppendReads(), streamFinalReads(l.tenants))
+	return slices.Concat(ops, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), finalAppendReads(), streamFinalReads(l.tenants), altFinalReads())
 }
 
 // serverClient sends the requests of the load to a server through one entry
@@ -1001,7 +1027,7 @@ func (c *serverClient) reconnect() error {
 func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error) {
 	switch req.Method {
 	case MethodTransaction:
-		run, err := c.transact(ctx, txOp{tenant: req.Tenant, steps: req.Steps, key: req.Key, ttlSeconds: req.TTLSeconds}, nil)
+		run, err := c.transact(ctx, txOp{tenant: req.Tenant, steps: req.Steps, key: req.Key, ttlSeconds: req.TTLSeconds}, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -1145,6 +1171,11 @@ var notRun = map[string]bool{
 	reasons.ValueOutOfRange.Reason(): true,
 	reasons.DivisionByZero.Reason():  true,
 	reasons.InvalidValue.Reason():    true,
+	// A value that a statement of the worker of the changes writes into a
+	// column whose type a change before it changed, on a server that runs
+	// it on the definition before the change, which the check of the online
+	// changes reports.
+	reasons.TypeMismatch.Reason(): true,
 }
 
 // errUnexpected says that the server answered with an error that the load
@@ -1302,6 +1333,8 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		BadRow:            p.badRow,
 		PercentileProbe:   p.percentileProbe,
 		Emits:             p.emits,
+		Straddle:          p.straddle,
+		Planned:           p.planned && !p.mayFail && p.straddle == "",
 	}
 	if p.method != MethodTransaction {
 		req.Steps = p.steps
@@ -1312,7 +1345,14 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 	}
 	var end Event
 	if p.method == MethodTransaction {
-		end, err = c.sendTransaction(ctx, op, w, p, rec)
+		between := func() error { return nil }
+		if p.between != nil {
+			between = func() error {
+				_, _, _, err := c.sendOp(ctx, life, w, *p.between, rec)
+				return err
+			}
+		}
+		end, err = c.sendTransaction(ctx, op, w, p, rec, between)
 	} else {
 		end, err = c.sendRequest(ctx, req, p)
 	}
@@ -1497,6 +1537,9 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 		if end, ok, err := appendProbeEnd(sendErr, false, req); ok || err != nil {
 			return end, err
 		}
+		if end, ok := plannedEnd(sendErr, req); ok {
+			return end, nil
+		}
 		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
 	}
 	//testcheck:allow the client cuts its connection at a time in the middle of the request, as a client that goes away does
@@ -1515,6 +1558,23 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 		return end, err
 	}
 	return requestEnd(res, sendErr, cut, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
+}
+
+// plannedEnd returns the end of a request of the worker of the changes of
+// the definitions that the server refused with an error of a reason, when
+// the load does not cause that reason: the request runs on an old
+// definition, and the check of the online changes reports it. ok is false
+// for another request and another error.
+func plannedEnd(sendErr error, req *Request) (end Event, ok bool) {
+	ce, isConnect := errors.AsType[*connect.Error](sendErr)
+	if !req.Planned || !isConnect || !ce.IsRemote() {
+		return Event{}, false
+	}
+	reason, err := reasonOf(ce)
+	if err != nil || reason == "" || notRun[reason] || reason == reasons.CommitResultUnknown.Reason() {
+		return Event{}, false
+	}
+	return Event{Type: string(Fail), Code: ce.Code().String(), Reason: reason, Error: sendErr.Error()}, true
 }
 
 // requestEnd returns the end of the operation of a batch or a Query that

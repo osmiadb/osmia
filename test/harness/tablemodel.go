@@ -56,9 +56,10 @@ type rowChange struct {
 // tableRules holds the rules of a table that the checks run on its writes.
 type tableRules struct {
 	t *catalog.Table
-	// generated holds the expression of each generated column, by its
-	// position.
+	// generated holds the expression of each generated column, and
+	// defaults the DEFAULT of each column with one, by its position.
 	generated map[int]syntax.Expr
+	defaults  map[int]syntax.Expr
 	// checks are the conditions of the CHECK constraints.
 	checks []checkRule
 	// uniques holds the positions of the columns of each unique constraint.
@@ -84,7 +85,7 @@ func (m *txModel) rulesOf(t *catalog.Table) (*tableRules, error) {
 	if r, ok := m.rules[t]; ok {
 		return r, nil
 	}
-	r := &tableRules{t: t, generated: map[int]syntax.Expr{}, entries: len(t.Indexes)+len(t.Uniques)+len(t.RefKeys) > 0}
+	r := &tableRules{t: t, generated: map[int]syntax.Expr{}, defaults: map[int]syntax.Expr{}, entries: len(t.Indexes)+len(t.Uniques)+len(t.RefKeys) > 0}
 	for i, c := range t.Columns {
 		if c.Generated != nil {
 			e, err := syntax.ParseExpression(c.Generated.SQL)
@@ -92,6 +93,13 @@ func (m *txModel) rulesOf(t *catalog.Table) (*tableRules, error) {
 				return nil, fmt.Errorf("the expression of the generated column %s of the table %d: %w", c.Name, t.ID, err)
 			}
 			r.generated[i] = e
+		}
+		if c.Default != nil {
+			e, err := syntax.ParseExpression(c.Default.SQL)
+			if err != nil {
+				return nil, fmt.Errorf("the DEFAULT of the column %s of the table %d: %w", c.Name, t.ID, err)
+			}
+			r.defaults[i] = e
 		}
 		if c.AutoIncrement {
 			r.auto = append(r.auto, i)

@@ -24,10 +24,11 @@ import (
 // of the Columnar Store, in a form that needs no State Machine.
 type Model struct {
 	// Tables maps each key of the Table / State layer to its value, without
-	// the keys of the kinds columnar_part and columnar_tombstone. Those keys
-	// name the files of the Columnar Store, which its steps change outside
-	// the entries, so the model holds the rows of the Columnar Store in
-	// their place.
+	// the keys of the kinds columnar_part, columnar_tombstone, and
+	// columnar_table. Those keys name the files of the Columnar Store and
+	// the columns that it reads them with, which the Columnar Store writes
+	// outside the mutations of the entries, so the model holds the rows of
+	// the Columnar Store in their place.
 	Tables map[string]string `json:"tables"`
 	// Streams holds the events of each stream that has at least one
 	// position, that no StreamDelete deleted, in the order of their
@@ -45,10 +46,10 @@ type StreamEvent struct {
 	Data string `json:"data"`
 }
 
-// columnarKey reports whether key is of a kind that names the files of the
-// Columnar Store, which the model leaves out.
+// columnarKey reports whether key is of a kind that the Columnar Store
+// writes outside the mutations of the entries, which the model leaves out.
 func columnarKey(key []byte) bool {
-	return bytes.HasPrefix(key, keys.ColumnarPart.Tag()) || bytes.HasPrefix(key, keys.ColumnarTombstone.Tag())
+	return bytes.HasPrefix(key, keys.ColumnarPart.Tag()) || bytes.HasPrefix(key, keys.ColumnarTombstone.Tag()) || bytes.HasPrefix(key, keys.ColumnarTable.Tag())
 }
 
 // StreamEndKey returns the key of the kind stream_end of the stream id: its
@@ -129,7 +130,10 @@ type modelStream struct {
 // entry, a ColumnarDelete removes the rows of its table, or of its tenant,
 // from the entries before its own, and an ExpireColumnarParts removes the
 // rows of each of its days up to the highest time index value of the day,
-// from the entries before its own. An entry that appends to or deletes from
+// from the entries before its own. A ColumnarAlterTable removes the fields
+// of its dropped columns from the rows of its table, and gives each row the
+// value of each column that it adds with a value of the rows from before it
+// (alterColumns). An entry that appends to or deletes from
 // a stream also sets the key of the kind stream_end of the stream to its end
 // and its deleted positions, after its other mutations, or deletes the key
 // of a stream that it drops. ModelOf fails when the commits do not reach
@@ -139,6 +143,7 @@ type modelStream struct {
 func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 	m := Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]StreamEvent{}, Columnar: map[uint64][]columnar.Row{}}
 	streams := map[logentry.StreamID]*modelStream{}
+	cols := columnSets{}
 	var last logentry.LSN
 	for _, c := range commits {
 		if c.LSN > lsn {
@@ -198,6 +203,7 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 					r.LSN = uint64(c.LSN)
 					m.Columnar[eff.TableID] = append(m.Columnar[eff.TableID], r)
 				}
+				cols.appended(eff)
 			case logentry.ColumnarDelete:
 				m.Columnar[eff.TableID] = slices.DeleteFunc(m.Columnar[eff.TableID], func(r columnar.Row) bool {
 					return r.LSN < uint64(c.LSN) && (!eff.HasTenant || r.Tenant == eff.Tenant)
@@ -208,6 +214,15 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 						return r.LSN < uint64(c.LSN) && columnar.DayOf(r.Time) == p.PartitionDay && r.Time <= p.MaxTimestamp
 					})
 				}
+			case logentry.ColumnarAlterTable:
+				if err := logentry.CheckColumnarAlterTable(i, len(e.Mutations), eff); err != nil {
+					return Model{}, fmt.Errorf("the entry at LSN %d: %w", c.LSN, err)
+				}
+				rows, err := cols.alter(eff, m.Columnar[eff.TableID])
+				if err != nil {
+					return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d: %w", i, len(e.Mutations), c.LSN, err)
+				}
+				m.Columnar[eff.TableID] = rows
 			default:
 				return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d has the type %T, which the model cannot apply", i, len(e.Mutations), c.LSN, eff)
 			}

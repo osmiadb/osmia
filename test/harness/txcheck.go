@@ -91,6 +91,7 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 		matchedLSN: map[int]logentry.LSN{},
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
 		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(),
+		boundSteps: map[logentry.LSN][]Step{}, nowOrigins: map[logentry.LSN][]Value{},
 	}
 	if err := c.readRequests(); err != nil {
 		return nil, err
@@ -188,6 +189,13 @@ type txChecker struct {
 	shardOf    map[logentry.LSN]string
 	// streams holds what the checks of the Streams read (streamcheck.go).
 	streams *streamChecker
+	// boundSteps holds the statements, with the names before the renames
+	// after its start put in place, of each commit of a transaction that
+	// ran across RENAME TO or RENAME COLUMN, and nowOrigins the values of
+	// the rows from before each column that the ALTER TABLE statements of a
+	// commit added with the DEFAULT NOW(), in their order (alterexec.go).
+	boundSteps map[logentry.LSN][]Step
+	nowOrigins map[logentry.LSN][]Value
 }
 
 func (c *txChecker) add(invariant, format string, args ...any) {
@@ -758,6 +766,57 @@ func (c *txChecker) checkEntryReads() {
 // the commit order. checkEntry returns an error for a statement that the
 // checks do not run.
 func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error {
+	before := c.markChecks()
+	if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps); err != nil || c.clean(before) {
+		return err
+	}
+	for _, names := range c.renameCandidates(i, lsn) {
+		steps := renameSteps(c.ops[i].Request.Steps, names)
+		stmts := make([]syntax.Statement, len(steps))
+		for j, st := range steps {
+			p, err := syntax.Parse(st.SQL)
+			if err != nil {
+				return fmt.Errorf("statement %d of operation %d with the names %v: %w", j, c.ops[i].ID, names, err)
+			}
+			stmts[j] = p.Statement
+		}
+		c.resetChecks(before, lsn)
+		if err := c.checkEntryAs(lsn, i, ch, stmts, steps); err != nil {
+			return err
+		}
+		if c.clean(before) {
+			c.boundSteps[lsn] = steps
+			return nil
+		}
+	}
+	c.resetChecks(before, lsn)
+	return c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps)
+}
+
+// checkMark is how far the checks went: the numbers of the violations and
+// of the reads that they found, and the counts of the scenes.
+type checkMark struct {
+	violations, reads, pages int
+	scenes                   Scenes
+}
+
+// markChecks returns how far the checks went.
+func (c *txChecker) markChecks() checkMark {
+	return checkMark{violations: len(c.violations), reads: len(c.entryReads), pages: len(c.entryPages), scenes: maps.Clone(c.scenes)}
+}
+
+// clean reports whether the checks found no violation after m.
+func (c *txChecker) clean(m checkMark) bool { return len(c.violations) == m.violations }
+
+// resetChecks takes back what the checks of the entry at lsn found after m.
+func (c *txChecker) resetChecks(m checkMark, lsn logentry.LSN) {
+	c.violations, c.entryReads, c.entryPages, c.scenes = c.violations[:m.violations], c.entryReads[:m.reads], c.entryPages[:m.pages], maps.Clone(m.scenes)
+	delete(c.nowOrigins, lsn)
+}
+
+// checkEntryAs is checkEntry with the statements stmts, whose steps are
+// steps, in place of the statements of operation i.
+func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmts []syntax.Statement, steps []Step) error {
 	op := c.ops[i]
 	add := func(invariant, format string, args ...any) {
 		c.add(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
@@ -765,10 +824,10 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	b := newBatchRun(c.model, ch, op.Request.Tenant)
 	b.ids = &recorded{rows: c.genRows[lsn], calls: map[types.Kind]int{}}
 	b.numbers = maps.Clone(c.numbers[lsn])
-	for j, s := range c.statements[i] {
-		if op.Request.Steps[j].PageSize > 0 {
+	for j, s := range stmts {
+		if steps[j].PageSize > 0 {
 			if q, ok := s.(*syntax.Query); ok {
-				ps, err := b.readPaged(q, op.Request.Steps[j].Params)
+				ps, err := b.readPaged(q, steps[j].Params)
 				if errors.Is(err, errNotRun) {
 					return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 				}
@@ -777,12 +836,12 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 					return nil
 				}
 				c.entryPages = append(c.entryPages, entryPageCheck{
-					lsn: lsn, op: i, step: j, stepSpec: op.Request.Steps[j], ps: ps,
+					lsn: lsn, op: i, step: j, stepSpec: steps[j], ps: ps,
 				})
 				continue
 			}
 		}
-		res, err := b.run(s, op.Request.Steps[j].Params)
+		res, err := b.run(s, steps[j].Params)
 		if errors.Is(err, errNotRun) {
 			return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
@@ -809,7 +868,11 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	for _, w := range b.wrong {
 		add("TX-2", "%s", w)
 	}
+	c.checkAlters(lsn, b, ch, add)
 	for name, id := range ch.names {
+		if b.renamed[name] == id && id != 0 {
+			continue
+		}
 		s, ok := b.created[name]
 		if !ok {
 			add("TX-2", "changes the name of the table %s, which no statement of the batch creates", name)
@@ -821,7 +884,13 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	}
 	c.checkEntryWrites(b, ch, add)
 	for id, t := range ch.tables {
-		if slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
+		if _, altered := b.altered[id]; altered || slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
+			continue
+		}
+		// An ALTER TABLE that drops a link, or changes its type, writes the
+		// definition of the target, which lists the links that name it.
+		if unlinked := b.unlinked(id, ch); len(unlinked) > 0 {
+			checkUnlinked(c.model.tables[id], t, unlinked, add)
 			continue
 		}
 		// The create or drop of a table with a link writes the definition of
@@ -1046,6 +1115,24 @@ func (b *batchRun) rowsOfTuples(t *catalog.Table, columns []*syntax.Ident, tuple
 				continue
 			}
 			r.row[col] = o.v
+		}
+		for _, pos := range slices.Sorted(maps.Keys(rules.defaults)) {
+			if err != nil || given[pos] {
+				continue
+			}
+			// A column that the insert leaves out takes its DEFAULT, which
+			// the statement evaluates as its own expressions.
+			ev := evaluator{ids: b.ids}
+			var o outcome
+			if o, err = ev.eval(rules.defaults[pos], t.Columns[pos].Type); err != nil {
+				break
+			}
+			r.fails |= o.fails
+			if !o.ok {
+				failed |= o.fails
+				continue
+			}
+			r.row[pos] = o.v
 		}
 		for _, pos := range rules.auto {
 			if err == nil && !given[pos] {
@@ -1542,6 +1629,9 @@ type txModel struct {
 	// streams holds the object ID of the Stream of each name of the
 	// namespace public.
 	streams map[string]catalog.ObjectID
+	// renames are the renames of the tables and of the columns that the
+	// committed entries made, in their order (alterexec.go).
+	renames []rename
 }
 
 // storedRow is a row that the Table / State layer holds: the text of its
@@ -1899,6 +1989,7 @@ func (ch *entryChanges) tableEffects() []string {
 // entry, and then the deletes: the entry holds one write for each key, and
 // a write after a range stays.
 func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
+	m.renames = append(m.renames, m.renamesOf(lsn, ch)...)
 	changed := map[string]bool{}
 	// tableChanged marks the names of the table id as changed.
 	tableChanged := func(id catalog.ObjectID) {
@@ -1954,6 +2045,18 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 		}
 	}
 	for id, t := range ch.tables {
+		if old := m.tables[id]; old != nil {
+			// A change of the definition writes no row: the rows of the
+			// table follow it.
+			rows, err := projectRows(old, t, m.rows[id])
+			if err != nil {
+				return err
+			}
+			if len(rows) > 0 {
+				m.rows[id] = rows
+			}
+			tableChanged(id)
+		}
 		m.tables[id] = t
 	}
 	for name, id := range ch.names {
@@ -2080,7 +2183,7 @@ func (m *txModel) matches(obs []observation, lsn logentry.LSN, tokenBounds map[s
 		if o.step.PageSize > 0 {
 			qr := newQueryRun(m.source(lsn, o.tenant), evaluator{params: o.params, ids: anyVolatile{}, everyTenant: o.tenant == ""})
 			ps, err := evalPaged(qr, o.spec.q, o.spec)
-			if errors.Is(err, errNoTable) {
+			if missingName(err) {
 				if o.exists {
 					return false, nil
 				}
@@ -2122,7 +2225,7 @@ func (m *txModel) matches(obs []observation, lsn logentry.LSN, tokenBounds map[s
 			}
 		}
 		res, err := o.spec.run(newQueryRun(m.source(lsn, o.tenant), evaluator{params: o.params, ids: anyVolatile{}, everyTenant: o.tenant == ""}))
-		if errors.Is(err, errNoTable) {
+		if missingName(err) {
 			if o.exists {
 				return false, nil
 			}
@@ -2518,7 +2621,7 @@ func (m *txModel) matchesComposite(obs []observation, snapByShard map[string]log
 	src := m.compositeSource(snapByShard, sm)
 	for _, o := range obs {
 		res, err := o.spec.run(newQueryRun(src, evaluator{params: o.params, ids: anyVolatile{}, everyTenant: true}))
-		if errors.Is(err, errNoTable) {
+		if missingName(err) {
 			if o.exists {
 				return false, nil
 			}
@@ -2541,9 +2644,19 @@ func (m *txModel) compositeSource(snapByShard map[string]logentry.LSN, sm shardm
 		if mv.table == nil {
 			return nil, nil, fmt.Errorf("%w %s", errNoTable, name)
 		}
+		// The read uses the definition of Meta, and a shard can hold its rows
+		// as an older definition gives them: the rows follow the changes of
+		// the definition between the two (projectRows).
 		if !mv.table.HasTenant() {
 			gv := m.version(name, snapByShard[shardmap.GlobalID])
-			return mv.table, gv.keyed(""), nil
+			rows := gv.keyed("")
+			if gv.table != nil && gv.table != mv.table {
+				var err error
+				if rows, err = projectKeyed(gv.table, mv.table, rows); err != nil {
+					return nil, nil, err
+				}
+			}
+			return mv.table, rows, nil
 		}
 		var combined []keyedRow
 		for _, sid := range shardmap.DefaultDataShardIDs() {
@@ -2560,7 +2673,13 @@ func (m *txModel) compositeSource(snapByShard map[string]logentry.LSN, sm shardm
 				if err != nil {
 					key = rowText(row)
 				}
-				combined = append(combined, keyedRow{key: key, row: row})
+				kr := []keyedRow{{key: key, row: row}}
+				if sv.table != mv.table {
+					if kr, err = projectKeyed(sv.table, mv.table, kr); err != nil {
+						return nil, nil, err
+					}
+				}
+				combined = append(combined, kr...)
 			}
 		}
 		slices.SortFunc(combined, func(a, b keyedRow) int { return strings.Compare(a.key, b.key) })

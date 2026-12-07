@@ -226,7 +226,7 @@ func (l txLoad) withCuts(s Seed, kind int) []txWorker {
 	for w, tw := range l.workers {
 		ops := slices.Clone(tw.ops)
 		for i := range ops {
-			if rng.IntN(cutOneIn) != 0 {
+			if rng.IntN(cutOneIn) != 0 || ops[i].planned {
 				continue
 			}
 			switch {
@@ -295,7 +295,7 @@ type txRun struct {
 // fails, when the client cannot cut its connection, or when the server
 // answers out of the order of Transaction: a defect in the harness or in the
 // server.
-func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) error) (run txRun, err error) {
+func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) error, between func() error) (run txRun, err error) {
 	if p.minCatalogVersion != "" {
 		cctx, info := connect.NewClientContext(ctx)
 		info.RequestHeader().Set("x-osmia-min-catalog-version", p.minCatalogVersion)
@@ -355,6 +355,11 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 	}
 	for i := 0; ; i++ {
 		if i == len(steps) && !decided {
+			if between != nil {
+				if err := between(); err != nil {
+					return run, err
+				}
+			}
 			more, rb := p.decide(run.results)
 			steps, rollback, decided = append(steps, more...), rollback || rb, true
 		}
@@ -533,18 +538,21 @@ func outOfOrder(sent, want string, res *osmiav1.TransactionResponse) error {
 // sendTransaction runs the Transaction p as the operation op of worker w,
 // records each statement in rec before it sends it, and returns the end of
 // the operation.
-func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, rec *recorder) (Event, error) {
+func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, rec *recorder, between func() error) (Event, error) {
 	run, err := c.transact(ctx, p, func(s Step) error {
 		if err := rec.step(op, w, s); err != nil {
 			return fmt.Errorf("record a statement of a Transaction: %w", err)
 		}
 		return nil
-	})
+	}, between)
 	if err != nil {
 		return Event{}, err
 	}
 	tenantPaged := p.tenant != "" && (p.pageWalk != nil || hasPagedStep(p.steps))
 	o, code, reason, err := transactionOutcome(run, tenantPaged)
+	if planned, ok := plannedEnd(run.err, &Request{Planned: p.planned && !p.mayFail}); err != nil && ok {
+		o, code, reason, err = Fail, planned.Code, planned.Reason, nil
+	}
 	if err != nil {
 		return Event{}, err
 	}

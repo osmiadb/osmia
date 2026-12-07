@@ -232,6 +232,11 @@ type batchRun struct {
 	// selfDeletes is the number of the statements of the batch that deleted
 	// a row and a row whose link names it.
 	selfDeletes int
+	// altered holds the tables that the ALTER TABLE statements of the batch
+	// change, by their IDs, and renamed the ID of the table of each name
+	// that RENAME TO gives (alterexec.go).
+	altered map[catalog.ObjectID]*alteredTable
+	renamed map[string]catalog.ObjectID
 }
 
 type transientKey struct {
@@ -285,7 +290,8 @@ func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
 		expectedRowIDs: map[string]uint64{},
 		bitmapDeltas:   map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},
-		newRowIDs:     map[transientKey][]uint64{}, newRowIDsInit: map[catalog.ObjectID]bool{},
+		newRowIDs: map[transientKey][]uint64{}, newRowIDsInit: map[catalog.ObjectID]bool{},
+		altered: map[catalog.ObjectID]*alteredTable{}, renamed: map[string]catalog.ObjectID{},
 	}
 }
 
@@ -312,8 +318,17 @@ func (b *batchRun) stream(name string) (catalog.ObjectID, bool) {
 }
 
 // errNoTable says that a statement names a table that the state does not
-// have.
-var errNoTable = errors.New("no table has the name")
+// have, and errNoColumn a column that its table does not have: ALTER TABLE
+// drops and renames columns, so a column of a statement can be missing at
+// a state, as a table can.
+var (
+	errNoTable  = errors.New("no table has the name")
+	errNoColumn = errors.New("no column has the name")
+)
+
+// missingName reports whether err says that a statement names a table or a
+// column that the state does not have.
+func missingName(err error) bool { return errors.Is(err, errNoTable) || errors.Is(err, errNoColumn) }
 
 // table returns the table of the name on the state of the batch.
 func (b *batchRun) table(name string) (*catalog.Table, error) {
@@ -675,6 +690,8 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
 		return nil, nil
+	case *syntax.AlterTable:
+		return nil, b.alterTable(s)
 	case *syntax.Emit, *syntax.TruncateStream, *syntax.Cancel:
 		// The checks of the Streams compare the events of the entry with
 		// these statements (streamcheck.go, schedcheck.go).

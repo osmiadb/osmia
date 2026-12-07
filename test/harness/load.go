@@ -49,6 +49,7 @@ func newLoad(seed Seed) load {
 	keys := 4 + shape.IntN(13)
 	streams := 1 + shape.IntN(3)
 	l := load{workers: make([][]plannedOp, workers)}
+	alters := newColumnarAlters(seed.Rand(streamColumnarAlter))
 	for w := range workers {
 		rng := seed.Rand(streamWorker + uint64(w))
 		crng := seed.Rand(streamColumnar + uint64(w))
@@ -87,6 +88,14 @@ func newLoad(seed Seed) load {
 				}
 			}
 			op.mutations = append(op.mutations, columnarMutations(crng, w, i)...)
+			if w == 0 {
+				if more := alters.next(i); len(more) > 0 {
+					// The changes of the columns of colAltered and the appends to
+					// it follow one another, as the sync of each change and the
+					// appends after it do, so no request of them gives up.
+					op.mutations, op.cancel = append(op.mutations, more...), false
+				}
+			}
 			ops[i] = op
 		}
 		l.workers[w] = ops

@@ -117,6 +117,7 @@ type EffectRecord struct {
 	ColumnarAppend *logentry.ColumnarAppend      `json:"columnar_append,omitempty"`
 	ColumnarDelete *logentry.ColumnarDelete      `json:"columnar_delete,omitempty"`
 	ColumnarExpiry *logentry.ExpireColumnarParts `json:"columnar_expiry,omitempty"`
+	ColumnarAlter  *logentry.ColumnarAlterTable  `json:"columnar_alter,omitempty"`
 }
 
 // PutRecord is a logentry.TablePut.
@@ -167,6 +168,8 @@ func recordOf(e logentry.Entry) (*EntryRecord, error) {
 			r.Effects[i].ColumnarDelete = &eff
 		case logentry.ExpireColumnarParts:
 			r.Effects[i].ColumnarExpiry = &eff
+		case logentry.ColumnarAlterTable:
+			r.Effects[i].ColumnarAlter = &eff
 		default:
 			return nil, fmt.Errorf("mutation %d of %d has the type %T, which the history cannot record", i, len(e.Mutations), eff)
 		}
@@ -212,8 +215,12 @@ func (r *EntryRecord) entry() (logentry.Entry, error) {
 			set++
 			e.Mutations[i] = *eff.ColumnarExpiry
 		}
+		if eff.ColumnarAlter != nil {
+			set++
+			e.Mutations[i] = *eff.ColumnarAlter
+		}
 		if set != 1 {
-			return logentry.Entry{}, fmt.Errorf("mutation %d of %d has %d of the members put, delete, delete_range, append, columnar_append, columnar_delete, and columnar_expiry, and a mutation has exactly 1", i, len(r.Effects), set)
+			return logentry.Entry{}, fmt.Errorf("mutation %d of %d has %d of the members put, delete, delete_range, append, columnar_append, columnar_delete, columnar_expiry, and columnar_alter, and a mutation has exactly 1", i, len(r.Effects), set)
 		}
 	}
 	return e, nil

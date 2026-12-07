@@ -131,8 +131,8 @@ type Request struct {
 
 // Statement is a statement after bind: *Select, *Explain, *Insert,
 // *Update, *Delete, *TruncateTable, *PurgeTenant, *CreateSchema,
-// *DropSchema, *CreateTable, *DropTable, *CreateStream, *AlterStream,
-// *DropStream, *TruncateStream, *Emit, *Cancel, or *Nothing.
+// *DropSchema, *CreateTable, *AlterTable, *DropTable, *CreateStream,
+// *AlterStream, *DropStream, *TruncateStream, *Emit, *Cancel, or *Nothing.
 type Statement interface {
 	bound()
 }

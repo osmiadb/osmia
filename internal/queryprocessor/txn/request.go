@@ -93,17 +93,29 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 // BuildAgain returns req, the request that Request gave, with the writes of
 // t built again with the catalog of the state s, whose decoded catalog is v.
 // The commit calls it when the catalog of req is older than the last catalog
-// that the Adjudicator committed. t can be closed.
+// that the Adjudicator committed. t can be closed. b builds the writes of the
+// rows and of the appends again.
 //
 // The catalog is the one that a statement of t would read on s: the catalog
 // of v, or the catalog of the writes of t over s when t wrote a key of the
-// catalog. A table that t created then has its definition. Each row that t
-// wrote gets its key, and for a put its value, through its table, with that
-// catalog. Each delete of ranges that depend on the catalog gets its ranges
-// with the tables of that catalog. The other writes stay. The catalog
-// version of the new request is the version of v. The reads, the marks, and
-// whether the request changes the catalog stay: the key of a row is no key
-// of the catalog, and the ranges hold no key of the catalog.
+// catalog. A table that t created then has its definition.
+//
+// BuildAgain first checks the preconditions of t on s: a table that a
+// statement wrote, or a column that it wrote, which s no longer has, fails
+// the commit with the error of the condition, OBJECT_NOT_FOUND. A column
+// that a statement read, which the catalog no longer has, fails it with
+// DefinitionChanged, as a write of the definition that the statement read,
+// and so does a new rule on the truncation of a table, as checkTruncations
+// says.
+//
+// Then it builds again, with that catalog, the writes of the rows of each
+// table whose definition changed, as buildRows says, the counters that
+// the catalog keeps, the rows that t appended to each Append-Only table
+// whose definition changed, and each delete of ranges that depends on the
+// catalog. The other writes stay. The catalog version of the new request is
+// the version of v. The reads, and whether the request changes the
+// catalog, stay: the key of a row is no key of the catalog, and the ranges
+// hold no key of the catalog.
 //
 // When t wrote a key of the catalog, BuildAgain checks the limit of the size
 // of the catalog again on the catalog of s with the definitions of t, as a
@@ -113,7 +125,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 //
 // When a row or a delete does not build, or the writes grow over their
 // limit, BuildAgain fails, and t must not commit.
-func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version) (commitrequest.Request, error) {
+func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, b Builder) (commitrequest.Request, error) {
 	view := s
 	c := v.Reader(s.Get)
 	if t.wroteCatalog {
@@ -129,7 +141,18 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version) 
 			return commitrequest.Request{}, err
 		}
 	}
-	if err := t.writes.buildAgain(c); err != nil {
+	for _, p := range t.Preconditions() {
+		if err := p.Check(s); err != nil {
+			return commitrequest.Request{}, err
+		}
+	}
+	if read, dropped, err := t.droppedRead(c); err != nil || dropped {
+		if err == nil {
+			err = DefinitionChanged{Read: read}
+		}
+		return commitrequest.Request{}, err
+	}
+	if err := t.checkTruncations(c, b); err != nil {
 		return commitrequest.Request{}, err
 	}
 	if t.writes.dependsOnCatalog() {
@@ -141,7 +164,28 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version) 
 			return commitrequest.Request{}, err
 		}
 	}
+	before := func(key []byte) ([]byte, bool, error) {
+		if t.writes.dropped(key) {
+			return nil, false, nil
+		}
+		return s.Get(key)
+	}
+	if err := t.buildRows(c, before, b); err != nil {
+		return commitrequest.Request{}, err
+	}
+	if err := t.columnar.buildAgain(t, c, b); err != nil {
+		return commitrequest.Request{}, err
+	}
+	if err := t.acct.Err(); err != nil {
+		return commitrequest.Request{}, err
+	}
+	marks, err := survivingMarks(c, b, req.Marks)
+	if err != nil {
+		return commitrequest.Request{}, err
+	}
+	req.Marks = marks
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(nil, nil))
+	req.BitmapEdits = t.writes.bitmapEdits()
 	req.ColumnarDeletes, req.ColumnarAppends = nil, nil
 	if err := t.columnarRequest(&req, view, c); err != nil {
 		return commitrequest.Request{}, err

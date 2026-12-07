@@ -602,7 +602,7 @@ func (b *metaBindView) DeleteRange([]byte, []byte)                            { 
 func (b *metaBindView) DeleteRanges(txn.Ranges) error                         { b.mv.wroteOnce(); return b.mv.wrote() }
 func (b *metaBindView) Wrote([]byte) bool                                     { return false }
 func (b *metaBindView) Require(txn.Precondition)                              { b.mv.wroteOnce() }
-func (b *metaBindView) Truncated(catalog.ObjectID, tenant.ID)                 { b.mv.wroteOnce() }
+func (b *metaBindView) Truncated(*catalog.Table, tenant.ID)                   { b.mv.wroteOnce() }
 func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.ID) bool         { return false }
 func (b *metaBindView) CatalogBytes() (int64, error)                          { b.mv.wroteOnce(); return 0, b.mv.wrote() }
 func (b *metaBindView) NewObjectID() (catalog.ObjectID, error)                { b.mv.wroteOnce(); return 0, b.mv.wrote() }
@@ -613,6 +613,8 @@ func (b *metaBindView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.V
 	return nil, nil, false
 }
 func (b *metaBindView) UseTable(catalog.ObjectID, string, string) {}
+func (b *metaBindView) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+}
 func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
 func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
 	return nil, errors.New("the bind of a query reads no event")
@@ -1761,7 +1763,7 @@ func (mv *MultiView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Val
 	return nil, nil, false
 }
 func (mv *MultiView) Require(txn.Precondition)              { mv.wroteOnce() }
-func (mv *MultiView) Truncated(catalog.ObjectID, tenant.ID) { mv.wroteOnce() }
+func (mv *MultiView) Truncated(*catalog.Table, tenant.ID) { mv.wroteOnce() }
 func (mv *MultiView) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
 }
@@ -1809,6 +1811,10 @@ func (mv *MultiView) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn fun
 func (mv *MultiView) Tenant() tenant.ID                     { return mv.acct.Request().Tenant() }
 func (mv *MultiView) Time() time.Time                       { return mv.meta.taken }
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string) {}
+
+// UseColumns records nothing: a query does not commit.
+func (mv *MultiView) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+}
 func (mv *MultiView) UseStream(catalog.ObjectID, string, string) {}
 func (mv *MultiView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	mv.wroteOnce()

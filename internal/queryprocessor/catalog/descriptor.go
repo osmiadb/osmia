@@ -140,6 +140,16 @@ type Column struct {
 	// AUTO_INCREMENT column. A column has at most one of the three.
 	Default, Generated *Expression
 	AutoIncrement      bool
+	// HasOriginDefault is true for a column that ALTER TABLE ... ADD COLUMN
+	// added, and false for a column of CREATE TABLE. OriginDefault is then
+	// the value of the column in the rows that were there when the column
+	// was added: a row with no field of the column has it. OriginDefault is
+	// empty for NULL. For another value, it holds the bytes of the field of
+	// the value in a row after the column ID: the unsigned varint of the
+	// size of the payload plus 1, and then the payload. No statement changes
+	// OriginDefault after ADD COLUMN.
+	HasOriginDefault bool
+	OriginDefault    []byte
 }
 
 // PrimaryKey is the primary key of a table.
@@ -449,6 +459,9 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 			DefaultValue:  expressionMessage(c.Default),
 			Generated:     expressionMessage(c.Generated),
 			AutoIncrement: c.AutoIncrement,
+
+			HasOriginDefault:     c.HasOriginDefault,
+			OriginDefaultPayload: c.OriginDefault,
 		}
 	}
 	msg.PrimaryKey.ColumnIds = columnIDs(t.PrimaryKey.Columns)
@@ -727,6 +740,9 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 				Default:       expression(c.GetDefaultValue()),
 				Generated:     expression(c.GetGenerated()),
 				AutoIncrement: c.GetAutoIncrement(),
+
+				HasOriginDefault: c.GetHasOriginDefault(),
+				OriginDefault:    c.GetOriginDefaultPayload(),
 			}
 		}
 	}

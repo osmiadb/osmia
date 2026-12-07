@@ -72,7 +72,7 @@ func (m *pageTestTxn) PutRow(key, value []byte, _ txn.Rows)  { m.Put(key, value)
 func (m *pageTestTxn) DeleteRow(key []byte, _ txn.Rows)      { m.Delete(key) }
 func (m *pageTestTxn) Wrote(_ []byte) bool                   { return false }
 func (m *pageTestTxn) Require(_ txn.Precondition)            {}
-func (m *pageTestTxn) Truncated(catalog.ObjectID, tenant.ID) {}
+func (m *pageTestTxn) Truncated(*catalog.Table, tenant.ID) {}
 func (m *pageTestTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
 }
@@ -176,6 +176,8 @@ func (m *pageTestTxn) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Va
 	return nil, nil, false
 }
 func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string)             {}
+func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+}
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error                         { return nil }
 func (m *pageTestTxn) Tenant() tenant.ID                                     { return m.tenant }
 func (m *pageTestTxn) Time() time.Time                                       { return m.now }

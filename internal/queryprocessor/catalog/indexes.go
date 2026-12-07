@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -177,8 +178,10 @@ func (t *Table) Clone() *Table {
 
 // validateColumn checks the rules of the column c of t that do not depend
 // on the other columns: it has at most one of a DEFAULT, a generated
-// expression, and AUTO_INCREMENT, each expression has a text, and an
-// AUTO_INCREMENT column is INT64 or UINT64 and does not allow NULL.
+// expression, and AUTO_INCREMENT, each expression has a text, an
+// AUTO_INCREMENT column is INT64 or UINT64 and does not allow NULL, and the
+// value of the rows before a column, which only a column that ADD COLUMN
+// added has, is empty or a header with a payload of its size.
 func (t *Table) validateColumn(c Column) error {
 	n := 0
 	for _, x := range []*Expression{c.Default, c.Generated} {
@@ -201,6 +204,15 @@ func (t *Table) validateColumn(c Column) error {
 	}
 	if c.Generated != nil && inKeyOf(t, c.ID) {
 		return fmt.Errorf("the generated column %q of the table %d is in the primary key or is the tenant column", c.Name, t.ID)
+	}
+	if !c.HasOriginDefault && len(c.OriginDefault) > 0 {
+		return fmt.Errorf("the column %q of the table %d has the value of the rows before it, and was not added by ADD COLUMN", c.Name, t.ID)
+	}
+	if b := c.OriginDefault; len(b) > 0 {
+		header, n := binary.Uvarint(b)
+		if n <= 0 || header == 0 || header-1 != uint64(len(b)-n) {
+			return fmt.Errorf("the value of the rows before the column %q of the table %d is not the header and the payload of a field", c.Name, t.ID)
+		}
 	}
 	return nil
 }

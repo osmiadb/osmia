@@ -34,7 +34,7 @@ func (w *writeCounter) TruncateColumnar(*catalog.Table, tenant.ID) error { retur
 func (w *writeCounter) PurgeColumnar(tenant.ID) error                    { return nil }
 func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)          { return w.Get(nil, key) }
 func (w *writeCounter) Require(_ txn.Precondition)                       {}
-func (w *writeCounter) Truncated(catalog.ObjectID, tenant.ID)            {}
+func (w *writeCounter) Truncated(*catalog.Table, tenant.ID)              {}
 func (w *writeCounter) HasTruncated(catalog.ObjectID, tenant.ID) bool    { return false }
 
 // The loops of Apply pass each write through the account of the statement.

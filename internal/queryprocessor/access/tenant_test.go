@@ -204,7 +204,7 @@ func (m *memTxn) Wrote([]byte) bool                             { return false }
 func (m *memTxn) CatalogBytes() (int64, error)                  { return catalog.Scan(m.scan).Bytes() }
 func (m *memTxn) Lookup(key []byte) ([]byte, bool, error)       { return m.get(key) }
 func (m *memTxn) Require(_ txn.Precondition)                    {}
-func (m *memTxn) Truncated(catalog.ObjectID, tenant.ID)         {}
+func (m *memTxn) Truncated(*catalog.Table, tenant.ID)           {}
 func (m *memTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
 func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 	t.Helper()
@@ -310,13 +310,10 @@ func TestARowOfATenantBuildsAgainInItsTenant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := definitions{11: tbl.Def}
-	key, value, err := (*rows)(&tbl).BuildPut(in, row.key, row.value)
-	if err != nil || !bytes.Equal(key, row.key) || !bytes.Equal(value, row.value) {
-		t.Errorf("the put builds %x, %x, %v; want %x, %x", key, value, err, row.key, row.value)
-	}
-	key, err = (*rows)(&tbl).BuildDelete(in, row.key)
-	if err != nil || !bytes.Equal(key, row.key) {
-		t.Errorf("the delete builds %x, %v; want %x", key, err, row.key)
+	renamed := tbl.Def.Clone()
+	renamed.Columns[2].Name = "renamed"
+	got := buildRows(t, tbl, renamed, nil, txn.RowChange{Key: row.key, Value: row.value})
+	if v, ok := got.puts[string(row.key)]; !ok || !bytes.Equal(v, row.value) {
+		t.Errorf("the put builds %x at %x, want %x", v, row.key, row.value)
 	}
 }

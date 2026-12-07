@@ -545,7 +545,7 @@ func (q *queryRead) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Valu
 func (q *queryRead) Require(txn.Precondition) { q.wroteOnce() }
 
 // Truncated records nothing, because a query truncates no table.
-func (q *queryRead) Truncated(catalog.ObjectID, tenant.ID) { q.wroteOnce() }
+func (q *queryRead) Truncated(*catalog.Table, tenant.ID) { q.wroteOnce() }
 
 // HasTruncated reports false, because a query truncates no table.
 func (q *queryRead) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
@@ -559,6 +559,10 @@ func (q *queryRead) Time() time.Time { return q.snapshot.entry.Taken }
 
 // UseTable records nothing, because a query does not commit.
 func (q *queryRead) UseTable(catalog.ObjectID, string, string) {}
+
+// UseColumns records nothing: a query does not commit.
+func (q *queryRead) UseColumns(*catalog.Table, string, string, []catalog.ColumnID, []catalog.ColumnID) {
+}
 
 // UseStream records nothing, because a query does not commit.
 func (q *queryRead) UseStream(catalog.ObjectID, string, string) {}

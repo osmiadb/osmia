@@ -35,38 +35,64 @@ func definition(t *testing.T, id catalog.ObjectID, n int) []string {
 	return []string{string(catalog.DescriptorKey(id)), string(value)}
 }
 
-// shapeRows is the table with the ID table in a test. The key and the value
-// of its rows show the number of the columns of the definition that built
-// them: the key is a name, "#", and the number, and the value is "columns="
-// and the number.
-type shapeRows struct{ table catalog.ObjectID }
+// shapeRows is the table with the definition def in a test. The key and the
+// value of its rows show the number of the columns of the definition that
+// built them: the key is a name, "#", and the number, and the value is
+// "columns=" and the number.
+type shapeRows struct{ def *catalog.Table }
 
-func (r shapeRows) BuildPut(c catalog.Reader, key, _ []byte) ([]byte, []byte, error) {
-	n, err := r.columns(c)
-	if err != nil {
-		return nil, nil, err
-	}
-	return shapeKey(key, n), fmt.Appendf(nil, "columns=%d", n), nil
+func (r shapeRows) Def() *catalog.Table { return r.def }
+func (r shapeRows) From() []byte        { return nil }
+
+// shapes is the Builder of the rows of shapeRows: it builds the key and the
+// value of each row again with the number of the columns of the new
+// definition. grow makes each value one byte longer instead. It keeps every
+// counter but those of the table drop.
+type shapes struct {
+	grow bool
+	drop catalog.ObjectID
 }
 
-func (r shapeRows) BuildDelete(c catalog.Reader, key []byte) ([]byte, error) {
-	n, err := r.columns(c)
-	if err != nil {
-		return nil, err
+func (b shapes) Rows(_ Rows, def *catalog.Table, changes []RowChange, _ func([]byte) ([]byte, bool, error), w RowWriter) error {
+	n := len(def.Columns)
+	for _, ch := range changes {
+		key := shapeKey(ch.Key, n)
+		switch {
+		case ch.Deleted:
+			w.DeleteRow(key, shapeRows{def: def})
+		case b.grow:
+			w.PutRow(ch.Key, append(slices.Clone(ch.Value), 0), shapeRows{def: def})
+		default:
+			w.PutRow(key, fmt.Appendf(nil, "columns=%d", n), shapeRows{def: def})
+		}
 	}
-	return shapeKey(key, n), nil
+	return nil
 }
 
-// columns returns the number of the columns of the table in c.
-func (r shapeRows) columns(c catalog.Reader) (int, error) {
-	d, found, err := c.Descriptor(r.table)
+func (shapes) Append(_, _ *catalog.Table, _ string, value []byte) ([]byte, error) {
+	return value, nil
+}
+
+func (b shapes) Counter(def *catalog.Table, _ []byte) (bool, error) { return def.ID != b.drop, nil }
+
+// Truncation fails with ErrNewRule when def has more links that point to
+// the table than old.
+func (shapes) Truncation(old, def *catalog.Table) error {
+	if len(def.IncomingLinks) > len(old.IncomingLinks) {
+		return ErrNewRule
+	}
+	return nil
+}
+
+// tableOf returns the definition of the table with the ID id and n INT64
+// columns, as definition encodes it.
+func tableOf(t *testing.T, id catalog.ObjectID, n int) *catalog.Table {
+	t.Helper()
+	d, err := catalog.DecodeDescriptor(id, []byte(definition(t, id, n)[1]))
 	if err != nil {
-		return 0, err
+		t.Fatal(err)
 	}
-	if !found {
-		return 0, catalog.NotFound("table", fmt.Sprint(r.table))
-	}
-	return len(d.(*catalog.Table).Columns), nil
+	return d.(*catalog.Table)
 }
 
 // shapeKey returns the name of the key key, "#", and n.
@@ -117,8 +143,9 @@ func TestBuildAgainBuildsTheWritesOfTheRowsWithTheNewCatalog(t *testing.T) {
 				}
 			}
 			before := map[bool]int{false: 1, true: 3}[c.created]
-			tx.PutRow(fmt.Appendf(nil, "\x7fr1#%d", before), fmt.Appendf(nil, "columns=%d", before), shapeRows{table: c.table})
-			tx.DeleteRow(fmt.Appendf(nil, "\x7fr2#%d", before), shapeRows{table: c.table})
+			rows := shapeRows{def: tableOf(t, c.table, before)}
+			tx.PutRow(fmt.Appendf(nil, "\x7fr1#%d", before), fmt.Appendf(nil, "columns=%d", before), rows)
+			tx.DeleteRow(fmt.Appendf(nil, "\x7fr2#%d", before), rows)
 			tx.Put([]byte("\x7fplain"), []byte("v"))
 			tx.DeleteRange([]byte("\x7fq"), []byte("\x7fr"))
 			req, failure, err := tx.Request()
@@ -130,7 +157,7 @@ func TestBuildAgainBuildsTheWritesOfTheRowsWithTheNewCatalog(t *testing.T) {
 			}
 
 			state := newSnapshot(9, definition(t, 7, 2)...)
-			again, err := tx.BuildAgain(req, state, catalog.NewVersions().Take(6))
+			again, err := tx.BuildAgain(req, state, catalog.NewVersions().Take(6), shapes{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -160,37 +187,28 @@ func TestBuildAgainBuildsTheWritesOfTheRowsWithTheNewCatalog(t *testing.T) {
 	}
 }
 
-// BuildAgain fails when a row does not build, and when the rows built again
-// are over the limit of the writes.
+// BuildAgain fails when the table of a row is gone, and when the rows built
+// again are over the limit of the writes.
 func TestBuildAgainFailsWhenARowDoesNotBuild(t *testing.T) {
 	tx := New(newSnapshot(3, definition(t, 7, 1)...), &counter{}, request(t))
-	tx.PutRow([]byte("\x7fr1#1"), []byte("columns=1"), shapeRows{table: 7})
+	tx.PutRow([]byte("\x7fr1#1"), []byte("columns=1"), shapeRows{def: tableOf(t, 7, 1)})
 	req, _, err := tx.Request()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tx.BuildAgain(req, newSnapshot(9), catalog.NewVersions().Take(6))
-	wantReason(t, "BuildAgain after the drop of the table", err, reasons.ObjectNotFound)
+	if _, err = tx.BuildAgain(req, newSnapshot(9), catalog.NewVersions().Take(6), shapes{}); err == nil {
+		t.Error("BuildAgain after the drop of the table: no error")
+	}
 
 	big := New(newSnapshot(3, definition(t, 7, 1)...), &counter{}, request(t))
-	big.PutRow([]byte("\x7fr1"), make([]byte, account.WritesMax-len("\x7fr1")), growRows{})
+	big.PutRow([]byte("\x7fr1"), make([]byte, account.WritesMax-len("\x7fr1")), shapeRows{def: tableOf(t, 7, 1)})
 	req, _, err = big.Request()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = big.BuildAgain(req, newSnapshot(9), catalog.NewVersions().Take(6))
+	_, err = big.BuildAgain(req, newSnapshot(9, definition(t, 7, 2)...), catalog.NewVersions().Take(6), shapes{grow: true})
 	wantReason(t, "BuildAgain over the limit of the writes", err, reasons.TxTooLarge)
 }
-
-// growRows is a table whose rows grow by one byte when they are built
-// again.
-type growRows struct{}
-
-func (growRows) BuildPut(_ catalog.Reader, key, value []byte) ([]byte, []byte, error) {
-	return key, append(value, 0), nil
-}
-
-func (growRows) BuildDelete(_ catalog.Reader, key []byte) ([]byte, error) { return key, nil }
 
 // mutationKey returns the key of a put or of a delete.
 func mutationKey(m logentry.Mutation) []byte {
@@ -298,7 +316,7 @@ func TestBuildAgainBuildsTheRangesThatDependOnTheCatalog(t *testing.T) {
 			}
 
 			state := newSnapshot(9, append(definition(t, 7, 1), definition(t, 9, 1)...)...)
-			again, err := tx.BuildAgain(req, state, catalog.NewVersions().Take(6))
+			again, err := tx.BuildAgain(req, state, catalog.NewVersions().Take(6), shapes{})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -145,7 +145,7 @@ func checkTruncate(tx Txn, t *catalog.Table, name string, ten tenant.ID) error {
 			return linkedTable(tx, name, l, truncateTable)
 		}
 	}
-	tx.Truncated(t.ID, ten)
+	tx.Truncated(t, ten)
 	return nil
 }
 

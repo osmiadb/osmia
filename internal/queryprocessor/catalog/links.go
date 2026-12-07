@@ -23,9 +23,14 @@ import (
 // The target lists each link that points to it in its IncomingLinks, so
 // that a statement that removes a row of the target, or that drops the
 // target, knows the links to check from the definition of the target alone.
-// A statement that creates a link writes the definition of the target, so a
-// transaction that used the definition of the target, and that commits
-// after it, conflicts.
+// A statement that creates a link writes the definition of the target with
+// the link. That write is no conflict of the transactions that used the
+// target: when the catalog changed after the snapshot of a transaction, its
+// commit builds its writes again with the new definitions, and reads
+// nothing again. A link that the new definition of the target adds is a
+// rule on the rows of the target that a write checks with a read, so the
+// commit of a transaction that wrote rows of the target with the definition
+// before conflicts on the definition, and its next run checks the link.
 
 // RefKey is the key of a REF column whose values the primary key of its
 // table does not begin with. Its entries hold the value of the column and
@@ -95,6 +100,12 @@ func (t *Table) AddIncomingLink(l IncomingLink) {
 // the table id.
 func (t *Table) RemoveIncomingLinks(id ObjectID) {
 	t.IncomingLinks = slices.DeleteFunc(t.IncomingLinks, func(l IncomingLink) bool { return l.Table == id })
+}
+
+// RemoveIncomingLink removes from the links that point to t the link of the
+// column col of the table id, and keeps the other links of that table.
+func (t *Table) RemoveIncomingLink(id ObjectID, col ColumnID) {
+	t.IncomingLinks = slices.DeleteFunc(t.IncomingLinks, func(l IncomingLink) bool { return l.Table == id && l.Column == col })
 }
 
 // compareLinks orders the links by their tables, and then by their columns.

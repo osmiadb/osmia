@@ -147,3 +147,24 @@ func TestSetIDGivesTheLinksOfATableToItselfItsID(t *testing.T) {
 		t.Errorf("EncodeDescriptor after SetID: %v", err)
 	}
 }
+
+// RemoveIncomingLink removes the link of one column, and keeps the other
+// links of the same table and of the other tables, while
+// RemoveIncomingLinks removes every link of a table.
+func TestRemoveIncomingLinkKeepsTheOtherLinksOfTheSameTable(t *testing.T) {
+	tbl := employees(t, 6)
+	tbl.AddIncomingLink(IncomingLink{Table: 5, Column: 4, TableName: "public.badges"})
+	tbl.RemoveIncomingLink(5, 2)
+	want := []IncomingLink{{Table: 5, Column: 4, TableName: "public.badges"}, {Table: 6, Column: 3, TableName: "public.employees"}}
+	if !reflect.DeepEqual(tbl.IncomingLinks, want) {
+		t.Errorf("after RemoveIncomingLink(5, 2), the links = %+v, want %+v", tbl.IncomingLinks, want)
+	}
+	tbl.RemoveIncomingLink(5, 9)
+	if !reflect.DeepEqual(tbl.IncomingLinks, want) {
+		t.Errorf("RemoveIncomingLink of a column with no link changed the links to %+v", tbl.IncomingLinks)
+	}
+	tbl.RemoveIncomingLinks(5)
+	if want := want[1:]; !reflect.DeepEqual(tbl.IncomingLinks, want) {
+		t.Errorf("after RemoveIncomingLinks(5), the links = %+v, want %+v", tbl.IncomingLinks, want)
+	}
+}

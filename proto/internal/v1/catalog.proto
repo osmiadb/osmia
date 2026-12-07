@@ -186,6 +186,19 @@ message ColumnDescriptor {
   //
   // Skip: as max_field_id.
   bool auto_increment = 7;
+  // Whether the column has the value of the rows that were there when
+  // ALTER TABLE ... ADD COLUMN added it: has_origin_default is true for a
+  // column that ADD COLUMN added, and false for a column of CREATE TABLE.
+  // A row without a field of the column reads origin_default_payload as
+  // the value of the column. The bytes are empty for NULL. For another
+  // value they are the bytes of the field of the value in a row after the
+  // column ID: the unsigned varint of the size of the payload plus 1, and
+  // then the payload. SET DEFAULT and DROP DEFAULT do not change them.
+  //
+  // Skip: as max_field_id.
+  bool has_origin_default = 8;
+  // Skip: as max_field_id.
+  bytes origin_default_payload = 9;
 }
 
 // Expression is an expression of the definition of a table: a DEFAULT, the

@@ -428,3 +428,32 @@ func TestUpperStopsAtACommitThatAnOperationCannotRead(t *testing.T) {
 		t.Errorf("upper = %d in a run on more than one shard, want 13, before the commit of operation 2 on Meta", got)
 	}
 }
+
+// TestCheckTransactionsFollowsALinkThatALaterChangeTakesAway runs a script
+// whose batch writes the link p of a row of y and inserts a row of z at a
+// key that is there, and fails with UNIQUE_VIOLATION. Then a change turns p
+// into a column that links nowhere. The states that the batch can have read
+// are before the change, where the write of p reads the row of x that it
+// names, so the checks give the batch UNIQUE_VIOLATION on them and report
+// nothing.
+func TestCheckTransactionsFollowsALinkThatALaterChangeTakesAway(t *testing.T) {
+	ddl := func(m int64, sqls ...string) txOp {
+		op := txOp{method: MethodExecuteTx, key: ddlMarkerKey(m)}
+		for _, sql := range sqls {
+			op.steps = append(op.steps, Step{SQL: sql})
+		}
+		return op
+	}
+	ops, commits, _ := runScript(t, []txOp{
+		ddl(1, createMarkerTable, "CREATE TABLE x (k INT64, PRIMARY KEY (k))", "CREATE TABLE y (k INT64, p Nullable(REF(x)), PRIMARY KEY (k))", "CREATE TABLE z (k INT64, PRIMARY KEY (k))"),
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO x (k) VALUES (0), (1)"}, {SQL: "INSERT INTO y (k, p) VALUES (0, 0)"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, markerStep(2)}},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "UPDATE y SET p = 1 WHERE k = 0"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, markerStep(3)}},
+		ddl(4, "ALTER TABLE y ALTER COLUMN p SET DATA TYPE Nullable(INT64)"),
+	}, []Outcome{OK, OK, Fail, OK})
+	if got := ops[2].Reason; got != reasons.UniqueViolation.Reason() {
+		t.Fatalf("the batch with a row of z that is there failed with %q, want UNIQUE_VIOLATION", got)
+	}
+	if vs, err := CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
+		t.Fatalf("CheckTransactions = %v, %v, want no violation", vs, err)
+	}
+}

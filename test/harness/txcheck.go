@@ -1645,6 +1645,10 @@ type txModel struct {
 	// renames are the renames of the tables and of the columns that the
 	// committed entries made, in their order (alterexec.go).
 	renames []rename
+	// linkedTo holds the tables that a definition of each table linked to,
+	// in any version of the table so far: a change of a definition can take
+	// a link away, and a state before the change still has it.
+	linkedTo map[catalog.ObjectID]map[catalog.ObjectID]bool
 }
 
 // storedRow is a row that the Table / State layer holds: the text of its
@@ -1682,6 +1686,7 @@ func newTxModel() *txModel {
 		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{}, rows: map[catalog.ObjectID]map[string]storedRow{},
 		keys: map[catalog.ObjectID]map[string]string{}, versions: map[string][]*tableVersion{}, rules: map[*catalog.Table]*tableRules{},
 		fwdChunks: map[string][]byte{}, seqs: map[string]uint64{}, streams: map[string]catalog.ObjectID{},
+		linkedTo: map[catalog.ObjectID]map[catalog.ObjectID]bool{},
 	}
 }
 
@@ -2071,6 +2076,15 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 			tableChanged(id)
 		}
 		m.tables[id] = t
+		for _, c := range t.Columns {
+			if !c.IsLink() {
+				continue
+			}
+			if m.linkedTo[id] == nil {
+				m.linkedTo[id] = map[catalog.ObjectID]bool{}
+			}
+			m.linkedTo[id][catalog.ObjectID(c.Type.Target().ID)] = true
+		}
 	}
 	for name, id := range ch.names {
 		m.names[name] = id
@@ -2148,28 +2162,24 @@ func (m *txModel) changes(obs []observation, lower, upper logentry.LSN) []logent
 // linked returns the names, and the names of the tables that the tables of
 // the names link to or that link to them, and so on: the tables whose rows a
 // statement on the tables of the names can read through its paths, or check
-// through the links. The definitions of the tables of the links of the load
-// do not change, so the latest definitions give them.
+// through the links. A link of any definition of a table so far counts
+// (linkedTo), as a statement on a state before a change that took the link
+// away still reads through it.
 func (m *txModel) linked(names []string) []string {
 	out := slices.Clone(names)
 	for k := 0; k < len(out); k++ {
-		t := m.tables[m.names[out[k]]]
-		if t == nil {
+		id, ok := m.names[out[k]]
+		if !ok {
 			continue
 		}
-		for _, other := range m.tables {
-			if other == t {
-				continue
+		for _, target := range slices.Sorted(maps.Keys(m.linkedTo[id])) {
+			if target != id {
+				out = appendName(out, m, target)
 			}
-			for _, c := range t.Columns {
-				if c.IsLink() && catalog.ObjectID(c.Type.Target().ID) == other.ID {
-					out = appendName(out, m, other.ID)
-				}
-			}
-			for _, c := range other.Columns {
-				if c.IsLink() && catalog.ObjectID(c.Type.Target().ID) == t.ID {
-					out = appendName(out, m, other.ID)
-				}
+		}
+		for _, child := range slices.Sorted(maps.Keys(m.linkedTo)) {
+			if child != id && m.linkedTo[child][id] {
+				out = appendName(out, m, child)
 			}
 		}
 	}

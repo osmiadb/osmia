@@ -15,7 +15,9 @@ import (
 // fixed seed with a defect of the State Machine in how it writes a layer.
 // Every State Machine of the process has the defect, so the replay and the
 // history check, which apply the entries through a State Machine, build the
-// same wrong state, and report nothing. The model check reports it.
+// same wrong state, and report nothing. The model check reports it, and so
+// does the check of the views of the run, which compares them with the same
+// model.
 func TestModelCheckReportsADefectThatEveryStateMachineRepeats(t *testing.T) {
 	for _, tc := range []struct {
 		defect   string
@@ -54,8 +56,13 @@ func TestModelCheckReportsADefectThatEveryStateMachineRepeats(t *testing.T) {
 					t.Errorf("violation %q is not of TX-2, or does not say %q", v, tc.contains)
 				}
 			}
-			if len(res.Violations) != len(mv) || res.Kept == "" {
-				t.Errorf("the run found %d violations and kept %q, want the %d violations of the model check and a kept run", len(res.Violations), res.Kept, len(mv))
+			for _, v := range res.Violations {
+				if !slices.Contains(mv, v) && (v.Check != harness.CheckNameEngine || v.Invariant != "SE-2") {
+					t.Errorf("the run found the violation %q, which is neither of the model check nor of the check of the views", v)
+				}
+			}
+			if res.Kept == "" {
+				t.Errorf("the run found %d violations and was not kept", len(res.Violations))
 			}
 		})
 	}

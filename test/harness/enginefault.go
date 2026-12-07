@@ -90,8 +90,8 @@ func flipEngine(shardsDir string, f Flip) (engineChange, error) {
 }
 
 // checkChangedEngine checks SE-6 on life, which ran after the change c of a
-// committed file of the storage engine, and ended with stop. A stop is a
-// stop with data_corrupted, which CheckStop checks, and its line names the
+// committed file of the storage engine or of a part of the Columnar Store,
+// and ended with stop. A stop is a stop with data_corrupted, which CheckStop checks, and its line names the
 // file that c changed: no other file has a changed byte. A life that did not
 // stop read what the life before it read: each Query of the life before it
 // that succeeded gets the same rows again, or ends with an outcome that is
@@ -104,7 +104,7 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 	if stop.Stopped {
 		for _, l := range stop.Lines {
 			if l.Event == events.DataCorrupted("").Event() && !strings.Contains(l.Text, c.name) {
-				return se6("after a change of a bit of the file %s of the storage engine, the server stopped with data_corrupted at another place: %s", c.name, l.Text), nil
+				return se6("after a change of a bit of the committed file %s, the server stopped with data_corrupted at another place: %s", c.name, l.Text), nil
 			}
 		}
 		return nil, nil
@@ -135,7 +135,7 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 			continue
 		}
 		if op.Outcome != OK {
-			vs = append(vs, se6("after a change of a bit of the file %s of the storage engine, the Query %q failed with %s %s, did not stop the server, and succeeded in the life before", c.name, sql, op.Code, op.Reason)...)
+			vs = append(vs, se6("after a change of a bit of the committed file %s, the Query %q failed with %s %s, did not stop the server, and succeeded in the life before", c.name, sql, op.Code, op.Reason)...)
 			continue
 		}
 		got, err := json.Marshal(op.Response)
@@ -143,7 +143,7 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 			return nil, fmt.Errorf("encode the response of a Query: %w", err)
 		}
 		if string(got) != want {
-			vs = append(vs, se6("after a change of a bit of the file %s of the storage engine, the Query %q read other rows than in the life before", c.name, sql)...)
+			vs = append(vs, se6("after a change of a bit of the committed file %s, the Query %q read other rows than in the life before", c.name, sql)...)
 		}
 	}
 	return vs, nil

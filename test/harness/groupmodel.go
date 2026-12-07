@@ -18,11 +18,12 @@ import (
 // first row of the group, whose values of GROUP BY are those of each row of
 // the group, and the aggregate functions read every row of the group.
 //
-// The load calls count, sum, and avg of INT64, and min and max, of the rows
-// of a group or of their values with DISTINCT. The functions ignore NULL.
+// The load calls count, sum, and avg of INT64, min and max, and percentile
+// of INT64 (timefuncs.go), of the rows of a group or of their values with
+// DISTINCT. The functions ignore NULL.
 
 // aggregateFuncs holds the names of the aggregate functions.
-var aggregateFuncs = map[string]bool{"count": true, "sum": true, "avg": true, "min": true, "max": true}
+var aggregateFuncs = map[string]bool{"count": true, "sum": true, "avg": true, "min": true, "max": true, "percentile": true}
 
 // rowGroup is the rows of one group of a grouped query, each as the frame
 // of its FROM items.
@@ -124,7 +125,16 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 		}
 		return give(Int64Value(int64(len(ev.group.rows))), int64Type), nil
 	}
-	if len(e.Args) != 1 {
+	args := e.Args
+	var p *big.Rat
+	if name == "percentile" && len(args) == 2 {
+		var err error
+		if p, err = percentileArg(args[1]); err != nil {
+			return outcome{}, err
+		}
+		args = args[:1]
+	}
+	if len(args) != 1 || name == "percentile" && p == nil {
 		return outcome{}, notRunForm("the aggregate function %s with %d arguments", name, len(e.Args))
 	}
 	var t types.Type
@@ -135,7 +145,7 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 	for _, f := range ev.group.rows {
 		rev := *ev
 		rev.frame, rev.group = f, nil
-		o, err := rev.eval(e.Args[0], types.Type{})
+		o, err := rev.eval(args[0], types.Type{})
 		if err != nil {
 			return outcome{}, err
 		}
@@ -157,6 +167,11 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 	switch name {
 	case "count":
 		out = give(Int64Value(int64(len(vs))), int64Type)
+	case "percentile":
+		if t.Kind() != types.Int64 && t.Kind() != 0 {
+			return outcome{}, notRunForm("percentile of %s", t)
+		}
+		out = percentileOf(vs, p)
 	case "min", "max":
 		out = give(nullOf(t), orNull(t))
 		for _, v := range vs {

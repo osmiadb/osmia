@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/storage/internal/binaryfuse"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Snapshot reads the rows of the Columnar Store at one LSN: the parts that
@@ -148,6 +149,16 @@ func (sn *Snapshot) Scan(table uint64, o ScanOptions, fn func(Row) error) error 
 // the end of each day. So a caller that stops at a batch leaves the later
 // row groups, parts, and days unread.
 func (sn *Snapshot) ScanBatches(table uint64, o ScanOptions, fn func([]Row) error) error {
+	if testport.Enabled && o.Reverse {
+		read := fn
+		fn = func(rows []Row) error {
+			err := read(rows)
+			if err != nil {
+				testport.Scene(sceneReverseStopped)
+			}
+			return err
+		}
+	}
 	lo, hi := o.timeRange()
 	if lo > hi {
 		return nil

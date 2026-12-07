@@ -407,6 +407,10 @@ const (
 	// defectEventsWithoutTableChanges writes only the events of an entry
 	// that has an event, and drops the table changes of the entry.
 	defectEventsWithoutTableChanges = "events_without_table_changes"
+	// defectViewReadsCurrentParts makes the snapshot of the Columnar Store of
+	// a View read the parts and the deletions that the Table / State layer
+	// names at the time of the read, in place of those of the View (CL-2).
+	defectViewReadsCurrentParts = "columnar_view_reads_current_parts"
 )
 
 // wrong returns b with one more byte at its end, in a new slice.

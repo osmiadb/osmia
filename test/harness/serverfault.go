@@ -102,6 +102,14 @@ type serverLife struct {
 	// stop, and reads what the life before it read. It needs restore. A
 	// write of the life can merge the file into other files, and remove it.
 	engineFlip *Flip
+	// columnarFlip changes one bit of a part of the Columnar Store before
+	// the life starts, as engineFlip changes a file of the storage engine.
+	// It needs restore.
+	columnarFlip *Flip
+	// clockAt, when it is not zero, stops the clock of the operating
+	// system, as the server reads it, at this time before the server opens
+	// its storage. It needs the test-only build.
+	clockAt time.Time
 	// holdSteps makes each step of the storage engine of the life wait
 	// until SIGTERM. It needs the test-only build.
 	holdSteps bool
@@ -196,7 +204,7 @@ func runServerFault(ctx context.Context, root string, run serverRun) (*Result, i
 		return nil, 0, fmt.Errorf("run the seed %s on a server, kept in %s: %w", run.seed, dir, err)
 	}
 	injected := res.Killed + jumps
-	for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError, SceneEngineByteChanged, SceneCutInRequest, SceneCutAfterCommit} {
+	for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError, SceneEngineByteChanged, SceneColumnarByteChanged, SceneCutInRequest, SceneCutAfterCommit} {
 		injected += int(res.Scenes[name])
 	}
 	if len(res.Violations) == 0 {
@@ -285,6 +293,14 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			changed, flipped = &c, &c.change
 			res.Scenes[SceneEngineByteChanged]++
 		}
+		if life.columnarFlip != nil {
+			c, err := flipColumnar(filepath.Join(l.dataDir, serverShardsDir), *life.columnarFlip)
+			if err != nil {
+				return 0, fmt.Errorf("change a bit of a part of the columnar store before life %d: %w", i, err)
+			}
+			changed, flipped = &c, &c.change
+			res.Scenes[SceneColumnarByteChanged]++
+		}
 		stop, trace, made, err := l.life(ctx, i, life)
 		res.History = l.rec.history()
 		if err != nil {
@@ -341,6 +357,8 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 					res.Scenes[SceneKillInFlush]++
 				case f.Kill && f.Step == StepMerge:
 					res.Scenes[SceneKillInMerge]++
+				case f.Kill && f.Step == StepColumnarFlush:
+					res.Scenes[SceneKillInMemPartFlush]++
 				}
 			}
 		}
@@ -392,11 +410,14 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	cliAdvance := life.sqlCLIPagination && life.sqlCLIClockAdvance && testport.Enabled
 	var ctl *controlSocket
 	var initReqs []controlRequest
-	if len(life.clock) > 0 || long || cliAdvance {
+	if len(life.clock) > 0 || long || cliAdvance || !life.clockAt.IsZero() {
 		if ctl, err = listenControl(); err != nil {
 			return Stop{}, nil, 0, err
 		}
 		defer func() { err = errors.Join(err, ctl.close()) }()
+	}
+	if !life.clockAt.IsZero() {
+		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: life.clockAt.UTC().Format(time.RFC3339Nano)})
 	}
 	if cliAdvance {
 		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), On: true})
@@ -406,6 +427,11 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 		return Stop{}, nil, 0, err
 	}
 	var loadErr error
+	if !life.clockAt.IsZero() && p.addr != "" {
+		// The server served with its clock stopped at clockAt: a jump of
+		// its clock.
+		jumps = 1
+	}
 	switch {
 	case p.addr == "":
 		// The server stopped, or a kill ended it, before it served.

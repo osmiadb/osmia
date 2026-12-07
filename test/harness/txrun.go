@@ -40,10 +40,11 @@ import (
 // replay of the committed entries from the empty state against the
 // checkpoint that the server made at its last stop, with the committed
 // entries after it, with CheckReplay, that state with CheckState and
-// CheckRemovedKeys, and the leader times of the entries with
-// CheckLeaderTime. Then a serial run sends
-// the batches again, one at a time, to a new server, and CheckSerial and
-// CheckSerialState check it.
+// CheckRemovedKeys, the files of the Columnar Store of each shard at the
+// stop with CheckColumnarFiles, and the leader times of the entries with
+// CheckLeaderTime. Then CheckSameParts replays the entries of each shard
+// twice, and a serial run sends the batches again, one at a time, to a new
+// server, and CheckSerial and CheckSerialState check it.
 
 // ServerLogLayer is the name of the Journal of a run on a server: the WAL
 // in the data directory of the server.
@@ -161,6 +162,19 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	}
 	res.Replays = []Replay{replay}
 	if clean {
+		files, err := columnarFilesAtStop(dataDir)
+		if err != nil {
+			return err
+		}
+		for _, sid := range node.AllShardIDs() {
+			res.Violations = append(res.Violations, CheckColumnarFiles(fmt.Sprintf("the state machine of shard %q at the stop of the server", sid), files[sid])...)
+			if serial {
+				// The runs of the faults check CL-3 in their child
+				// processes, so only the run with the serial run replays
+				// the entries of a server twice.
+				res.Violations = append(res.Violations, CheckSameParts(fmt.Sprintf("shard %q", sid), mr.byShard[sid].commits)...)
+			}
+		}
 		liveStates, liveLayers, err := openStopAll(dataDir, mr.byShard)
 		if v, ok := engineFailure(err); ok {
 			res.Violations = append(res.Violations, v)
@@ -201,6 +215,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Scenes.Add(CountScenes(res.History, res.Commits))
 	res.Scenes.Add(countTxScenes(ops, len(res.History)))
 	res.Scenes.Add(countRuleScenes(ops, len(res.History)))
+	res.Scenes.Add(countAppendScenes(ops))
 	res.Scenes.Add(tc.scenes)
 	res.Scenes[SceneKillAfterPurge] += countKillsAfterPurge(tc, killed)
 	return nil

@@ -119,6 +119,8 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 	c.checkTenantReads()
 	c.checkPurgedReads()
 	c.checkIDs()
+	c.checkBadRows()
+	c.checkPercentileProbes()
 	return c, nil
 }
 
@@ -327,6 +329,11 @@ func (c *txChecker) apply(cm Commit) error {
 		if names := ch.tableEffects(); len(names) > 0 {
 			c.add("TX-2", "the committed entry at LSN %d has no marker, and changes the tables %v, which only a batch changes", cm.LSN, names)
 		}
+		for _, mu := range ch.columnar {
+			if x, ok := mu.(logentry.ExpireColumnarParts); ok {
+				c.checkExpiry(cm.LSN, e.LeaderTime, x)
+			}
+		}
 		if err := c.checkRecords(cm.LSN, -1, ch); err != nil {
 			return err
 		}
@@ -440,7 +447,8 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 	return len(ch.names) == 0 && len(ch.tables) == 0 && !ch.counter && !ch.system &&
 		len(ch.puts) == 0 && len(ch.orphans) == 0 && len(ch.deletes) == 0 &&
 		len(ch.ranges) == 0 && len(ch.entries) == 0 &&
-		len(ch.counters) == 0 && len(ch.rowIDCounters) == 0 && len(ch.other) == 0
+		len(ch.counters) == 0 && len(ch.rowIDCounters) == 0 && len(ch.other) == 0 &&
+		len(ch.columnar) == 0 && len(ch.seqs) == 0
 }
 
 // assignMultiCommitOps matches each committed LSN of a key group that committed
@@ -766,6 +774,11 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			})
 		}
 	}
+	if err := b.runAppends(op.Request.Appends); err != nil {
+		add("TX-3", "has its AppendBatch elements, which fail on the state before the entry: %v", err)
+		return nil
+	}
+	c.checkColumnarWrites(b, ch, add)
 	c.scenes[SceneManagerAndReports] += uint64(b.selfDeletes)
 	for _, w := range b.wrong {
 		add("TX-2", "%s", w)
@@ -931,19 +944,26 @@ type insertRow struct {
 // It returns the error of a query that fails, or that the checks do not
 // run.
 func (b *batchRun) insertRows(t *catalog.Table, s *syntax.Insert, ev evaluator) ([]insertRow, error) {
+	tuples, err := insertTuples(s, ev)
+	if err != nil {
+		return nil, err
+	}
+	return b.rowsOfTuples(t, s.Columns, tuples)
+}
+
+// rowsOfTuples returns the rows that a statement writes into t with the
+// tuples of the columns columns, or of every column for nil columns, as
+// insertRows says.
+func (b *batchRun) rowsOfTuples(t *catalog.Table, columns []*syntax.Ident, tuples [][]func(types.Type) (outcome, error)) ([]insertRow, error) {
 	rules, err := b.m.rulesOf(t)
 	if err != nil {
 		return nil, err
 	}
 	var out []insertRow
 	fill := -1
-	if pos, ok := t.ColumnIndex(t.TenantColumn); ok && b.tenant != "" && t.HasTenant() && s.Columns != nil &&
-		!slices.ContainsFunc(s.Columns, func(c *syntax.Ident) bool { return c.Name == t.Columns[pos].Name }) {
+	if pos, ok := t.ColumnIndex(t.TenantColumn); ok && b.tenant != "" && t.HasTenant() && columns != nil &&
+		!slices.ContainsFunc(columns, func(c *syntax.Ident) bool { return c.Name == t.Columns[pos].Name }) {
 		fill = pos
-	}
-	tuples, err := insertTuples(s, ev)
-	if err != nil {
-		return nil, err
 	}
 	for _, tuple := range tuples {
 		r, err := insertRow{}, error(nil)
@@ -962,10 +982,10 @@ func (b *batchRun) insertRows(t *catalog.Table, s *syntax.Insert, ev evaluator) 
 				break
 			}
 			col := k
-			if s.Columns != nil {
-				pos, found := t.ColumnIndexByName(s.Columns[k].Name)
+			if columns != nil {
+				pos, found := t.ColumnIndexByName(columns[k].Name)
 				if !found {
-					err = fmt.Errorf("the table has no column %s", s.Columns[k].Name)
+					err = fmt.Errorf("the table has no column %s", columns[k].Name)
 					break
 				}
 				col = pos
@@ -1019,7 +1039,7 @@ func (b *batchRun) insertRows(t *catalog.Table, s *syntax.Insert, ev evaluator) 
 		if err == nil && b.tenant != "" && !rowTenantIs(t, r.row, b.tenant) {
 			err = fmt.Errorf("a row of the table %d has another tenant than the batch", t.ID)
 		}
-		if err == nil {
+		if err == nil && !t.AppendOnly {
 			r.key, err = rowKey(t, r.row)
 		}
 		r.err = err
@@ -1143,6 +1163,9 @@ func sameDefinition(s *syntax.CreateTable, t *catalog.Table) error {
 		}
 	}
 	if err := sameRules(s, t); err != nil {
+		return err
+	}
+	if err := sameAppendOnly(s, t); err != nil {
 		return err
 	}
 	var pk []string
@@ -1471,6 +1494,9 @@ type txModel struct {
 	rules map[*catalog.Table]*tableRules
 	// fwdChunks holds the committed 0x00 forward bitmap chunk bytes by raw key.
 	fwdChunks map[string][]byte
+	// seqs holds the value of each counter of the sequence numbers of the
+	// rows of the Append-Only tables, by its key.
+	seqs map[string]uint64
 }
 
 // storedRow is a row that the Table / State layer holds: the text of its
@@ -1507,7 +1533,7 @@ func newTxModel() *txModel {
 	return &txModel{
 		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{}, rows: map[catalog.ObjectID]map[string]storedRow{},
 		keys: map[catalog.ObjectID]map[string]string{}, versions: map[string][]*tableVersion{}, rules: map[*catalog.Table]*tableRules{},
-		fwdChunks: map[string][]byte{},
+		fwdChunks: map[string][]byte{}, seqs: map[string]uint64{},
 	}
 }
 
@@ -1578,6 +1604,11 @@ type entryChanges struct {
 	counters map[string][]byte
 	// rowIDCounters holds the values of the row_id_counter keys written by the entry.
 	rowIDCounters map[string][]byte
+	// columnar holds the Columnar mutations of the entry, in their order,
+	// and seqs the values of the counters of the sequence numbers that it
+	// writes, by their keys (appendcheck.go).
+	columnar []logentry.Mutation
+	seqs     map[string][]byte
 }
 
 // decode returns the changes of the entry e on the state of m.
@@ -1586,6 +1617,7 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 		names: map[string]catalog.ObjectID{}, tables: map[catalog.ObjectID]*catalog.Table{}, puts: map[string][]byte{}, rowTables: map[string]*catalog.Table{},
 		stored: map[string]storedRow{}, broken: map[string]error{}, deletedRows: map[string]rowRef{}, records: map[string][]byte{},
 		entries: map[string]bool{}, entryValues: map[string][]byte{}, counters: map[string][]byte{}, rowIDCounters: map[string][]byte{},
+		seqs: map[string][]byte{},
 	}
 	var rowPuts []logentry.TablePut
 	for _, eff := range e.Mutations {
@@ -1634,6 +1666,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.counters[string(eff.Key)] = eff.Value
 			case bytes.HasPrefix(eff.Key, keys.RowIdCounter.Tag()):
 				ch.rowIDCounters[string(eff.Key)] = eff.Value
+			case bytes.HasPrefix(eff.Key, keys.ColumnarSeq.Tag()):
+				ch.seqs[string(eff.Key)] = eff.Value
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
@@ -1650,6 +1684,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 			ch.deletes = append(ch.deletes, eff.Key)
 		case logentry.TableDeleteRange:
 			ch.ranges = append(ch.ranges, eff)
+		case logentry.ColumnarAppend, logentry.ColumnarDelete, logentry.ExpireColumnarParts:
+			ch.columnar = append(ch.columnar, eff)
 		default:
 			return nil, fmt.Errorf("a mutation of the type %T, which the load does not cause", eff)
 		}
@@ -1771,6 +1807,12 @@ func (ch *entryChanges) tableEffects() []string {
 	if len(ch.puts) > 0 || len(ch.orphans) > 0 || len(ch.deletes) > 0 || len(ch.ranges) > 0 || len(ch.entries) > 0 {
 		out = append(out, "rows")
 	}
+	if len(ch.seqs) > 0 || slices.ContainsFunc(ch.columnar, func(m logentry.Mutation) bool {
+		_, expiry := m.(logentry.ExpireColumnarParts)
+		return !expiry
+	}) {
+		out = append(out, "rows of Append-Only tables")
+	}
 	slices.Sort(out)
 	return out
 }
@@ -1859,6 +1901,7 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 			delete(m.fwdChunks, key)
 		}
 	}
+	m.applyColumnar(ch, tableChanged)
 	for name := range changed {
 		id, ok := m.names[name]
 		if !ok {

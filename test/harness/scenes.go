@@ -197,11 +197,11 @@ const (
 // the test-only build counts. A run of many faults reaches each of them.
 var EngineSceneNames = []string{SceneMergeWithOlderSnapshot, SceneReadAfterFailure}
 
-// engineScenes returns the counts of EngineSceneNames in this process. They
-// are 0 in the release build.
+// engineScenes returns the counts of EngineSceneNames and of
+// ColumnarPortScenes in this process. They are 0 in the release build.
 func engineScenes() Scenes {
 	s := Scenes{}
-	for _, name := range EngineSceneNames {
+	for _, name := range slices.Concat(EngineSceneNames, ColumnarPortScenes) {
 		s[name] = testport.SceneCount(name)
 	}
 	return s
@@ -209,7 +209,7 @@ func engineScenes() Scenes {
 
 // batchScenes are the scenes of the test-only build that a server process
 // counts, and writes when it ends without a kill.
-var batchScenes = []string{SceneRetried, SceneSerialized, SceneMergeWithOlderSnapshot, SceneReadAfterFailure}
+var batchScenes = slices.Concat([]string{SceneRetried, SceneSerialized, SceneMergeWithOlderSnapshot, SceneReadAfterFailure}, ColumnarPortScenes)
 
 // TxSceneNames are the names of the scenes of the load of batches and
 // interactive transactions on a server. A run of many faults on servers
@@ -571,6 +571,9 @@ func multiBitmapIndexedColumns(table string) []string {
 	switch table {
 	case bmTable, tbmTable:
 		return []string{"cat", "flag", "tags", "p"}
+	}
+	if isAppendOnlyTable(table) {
+		return nil
 	}
 	if table == "" || table == "t0" || table == tenantTablePrefix+"0" || table == markerTable || table == tenantMarkerTable {
 		return nil

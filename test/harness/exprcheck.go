@@ -37,7 +37,8 @@ func (c *txChecker) checkErrors() error {
 	done := c.done()
 	for i, op := range c.ops {
 		want := failureOf(op.Reason) & (errorFailures | ruleFailures)
-		if op.Outcome != Fail || want == 0 || replayed(op) || isInvalidPageProbe(op) {
+		// checkBadRows checks the error of a row of an AppendBatch.
+		if op.Outcome != Fail || want == 0 || replayed(op) || isInvalidPageProbe(op) || op.Request.BadRow != nil {
 			continue
 		}
 		var stmts []int

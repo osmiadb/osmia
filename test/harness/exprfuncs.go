@@ -46,6 +46,9 @@ func init() {
 		"json_remove":     jsonRemoveFunc,
 		"json_object":     jsonBuildFunc(true),
 		"json_array":      jsonBuildFunc(false),
+		"date_trunc":      dateTruncFunc,
+		"date_part":       datePartFunc,
+		"time_bucket":     timeBucketFunc,
 	}
 }
 

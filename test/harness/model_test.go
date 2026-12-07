@@ -214,7 +214,7 @@ func columnarRow(tenant string, seq uint64, sec int64) logentry.ColumnarAppend {
 // deletion of a tenant, and an expiry, with checkpoints and the steps of
 // the Columnar Store between them, so that the keys of the parts change
 // outside the entries. The model of the entries agrees with the layers,
-// and a layer that misses a row breaks TX-2.
+// and a layer that misses a row breaks CL-1.
 func TestCheckModelComparesTheRowsOfTheColumnarStore(t *testing.T) {
 	r := newRecord(t)
 	entries := []logentry.Entry{
@@ -255,7 +255,7 @@ func TestCheckModelComparesTheRowsOfTheColumnarStore(t *testing.T) {
 		t.Errorf("the model of the commits is not the model of the layers: %v", vs)
 	}
 	layers.Columnar[7] = layers.Columnar[7][1:]
-	wantViolations(t, harness.CheckModel(r.commits, r.state(t), layers), "table 7 of the columnar store", "TX-2")
+	wantViolations(t, harness.CheckModel(r.commits, r.state(t), layers), "table 7 of the columnar store", "CL-1")
 }
 
 // TestCheckOpenedLeavesOutTheKeysOfTheColumnarStore applies an append at

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
 )
 
@@ -91,7 +92,8 @@ func shortRunSeeds(t *testing.T) []harness.Seed {
 // its public entries, and the faults of the short size with each of these
 // seeds. It passes when the checkers find no violation, when the run injects
 // each fault of the size, and when each scene of the faults of the size
-// happens.
+// happens. In the test-only build, the runs of the fixed seeds also reach
+// each scene of the Append-Only tables and of the Columnar Store.
 func TestShortRun(t *testing.T) {
 	seeds := shortRunSeeds(t)
 	total := harness.Scenes{}
@@ -115,6 +117,7 @@ func TestShortRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("%d events, %d commits, state at %s, scenes %v", len(res.History), len(res.Commits), res.Live, res.Scenes)
+			total.Add(res.Scenes)
 			reportViolations(t, res)
 		})
 	}
@@ -134,6 +137,12 @@ func TestShortRun(t *testing.T) {
 	t.Logf("scenes of the faults of the short run, with the size %+v: %v", size, faults)
 	t.Logf("faults that the short run injected: %v", injected)
 	checkFaults(t, size, len(seeds), injected, faults)
+	if testport.Enabled && *seedFlag == "" {
+		faults.Add(total)
+		if missing := faults.Missing(harness.AppendSceneNames); len(missing) > 0 {
+			t.Errorf("the scenes %v of the Append-Only tables did not happen in the runs of the fixed seeds", missing)
+		}
+	}
 }
 
 // reportViolations fails the test on each violation that the run res found.

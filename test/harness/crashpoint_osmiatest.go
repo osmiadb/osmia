@@ -83,7 +83,7 @@ func recordScenario(ctx context.Context, s Seed) (_ *scenario, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("open the state machine: %w", err)
 	}
-	live := &liveMachine{m: m.Machine, every: checkpointEvery(s.Rand(StreamFaults))}
+	live := &liveMachine{m: m.Machine, every: checkpointEvery(s.Rand(StreamFaults)), steps: true}
 	liveRun := journaltest.Start(ctx, l, live)
 	ld := newLeader(l, newSeedClock(s), sc.rec)
 	werr := runWorkers(ctx, ld, crashLoad(s))
@@ -271,6 +271,15 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []Viol
 	m, err := openMachine(disk, crashState, nil)
 	if err != nil {
 		return stopped("the state machine did not open after the crash: %v", err)
+	}
+	// The State Machine applies only committed entries, so a state past the
+	// end of the WAL holds entries that the WAL lost, and a start refuses it
+	// with data_corrupted, as a server does.
+	if state, committed := m.StateLSN(), l.CommittedLSN(); state > committed {
+		if cerr := m.Close(); cerr != nil {
+			return stopped("the state machine did not close after the crash: %v", cerr)
+		}
+		return stopped("the state holds the entries up to LSN %d after the crash, past the end of the WAL at LSN %d, and the start stops with data_corrupted", state, committed)
 	}
 	opened, err := readOpened(m.tables, m.streams)
 	if err != nil {

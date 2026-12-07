@@ -168,12 +168,17 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 	if err != nil {
 		return fmt.Errorf("open the state machine of the run: %w", err)
 	}
+	// finished says that the run closed lm itself.
+	finished := false
 	defer func() {
+		if finished {
+			return
+		}
 		if cerr := lm.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("close the state machine of the run: %w", cerr))
 		}
 	}()
-	live := &liveMachine{m: lm.Machine}
+	live := &liveMachine{m: lm.Machine, hold: true, steps: true}
 	liveRun := journaltest.Start(ctx, l, live)
 	rec := &recorder{}
 	ld := newLeader(l, cfg.Faults.Clock(newSeedClock(cfg.Seed)), rec)
@@ -217,6 +222,17 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 	if res.Layers, err = lm.layers(); err != nil {
 		return fmt.Errorf("read the layers of the state machine of the run: %w", err)
 	}
+	views, err := live.readViews()
+	if err != nil {
+		return fmt.Errorf("read the views of the state machine of the run: %w", err)
+	}
+	finished = true
+	files, err := lm.finishColumnar()
+	if err != nil {
+		return fmt.Errorf("close the state machine of the run: %w", err)
+	}
+	// The Machine ran the steps after its last entry.
+	files.Quiet = true
 
 	if cfg.LogLayer.Reopen != nil {
 		if err := cfg.Faults.BeforeReopen(disk, dataDir); err != nil {
@@ -273,6 +289,11 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 	if err := res.check(lag); err != nil {
 		return err
 	}
+	if len(res.Commits) > 0 {
+		res.Violations = append(res.Violations, CheckViews(res.Commits, views)...)
+		res.Violations = append(res.Violations, CheckParts(res.Commits, res.Live.LSN, 0, files.Parts)...)
+	}
+	res.Violations = append(res.Violations, CheckColumnarFiles("the state machine of the run", files)...)
 	if sc, ok := cfg.Faults.(sceneCounter); ok {
 		res.Scenes.Add(sc.Scenes())
 	}
@@ -319,6 +340,10 @@ type liveMachine struct {
 	// viewsMax views, in views. The life reads them after the load.
 	hold  bool
 	views []*statemachine.View
+	// steps, when it is true, makes the Machine run the steps of its
+	// Columnar Store after each entry, and after its checkpoint, until it
+	// plans none.
+	steps bool
 }
 
 // The views that a life with the load holds: one after each viewEvery
@@ -346,6 +371,9 @@ func (s *liveMachine) Apply(lsn logentry.LSN, data []byte) error {
 		if err := s.m.Checkpoint(); err != nil {
 			return err
 		}
+	}
+	if s.steps {
+		return runSteps(s.m)
 	}
 	return nil
 }
@@ -479,6 +507,11 @@ func (s *liveMachine) readViews() ([]TableState, error) {
 		})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("read the view at LSN %d: %w", v.LSN(), err))
+		}
+		// A view that cannot read its rows of the Columnar Store breaks
+		// CL-2, which CheckViews reports.
+		if ts.Columnar, err = readSnapshot(v.Columnar()); err != nil {
+			ts.Columnar, ts.ColumnarError = nil, err.Error()
 		}
 		if cerr := v.Close(); cerr != nil {
 			errs = append(errs, fmt.Errorf("close the view at LSN %d: %w", v.LSN(), cerr))

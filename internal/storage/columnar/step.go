@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Step is a background step of the Columnar Store: a merge of the parts of
@@ -86,6 +88,9 @@ func (s *Store) Plan(applied uint64) (*Step, error) {
 		for _, p := range h.parts[k] {
 			for _, tb := range h.tombs[k.table] {
 				if tb.heldBy(&p) {
+					if tb.HasTenant {
+						testport.Scene(scenePurgeRewriteMixedPart)
+					}
 					return plan(stepRewrite, k, []PartInfo{p}, false)
 				}
 			}
@@ -220,7 +225,7 @@ func (sp *splitter) add(r Row) error {
 // closes the part when it reaches target bytes.
 func (sp *splitter) write(w **partWriter, r Row, target int64) error {
 	if *w == nil {
-		pw, err := sp.st.s.newPartWriter(sp.h)
+		pw, err := sp.st.s.newPartWriter(sp.h, sp.st.kind)
 		if err != nil {
 			return err
 		}
@@ -356,6 +361,9 @@ func (s *Store) AfterCommit(st *Step, batch uint64) {
 	}
 	s.mu.Lock()
 	v := s.publishLocked(s.cur.mem, s.cur.marks)
+	if s.pinnedBefore(v.id, st.v) {
+		testport.Scene(sceneStepWithOlderSnapshot)
+	}
 	for _, o := range st.outputs {
 		s.live[o.Name()] = true
 	}
@@ -370,6 +378,20 @@ func (s *Store) AfterCommit(st *Step, batch uint64) {
 	s.unreserve(st.outputs)
 	s.stepBytes[st.kind].Add(uint64(st.written))
 	s.refreshStats(true)
+}
+
+// pinnedBefore reports whether a snapshot pins a version before the version
+// id. The pin of the step own does not count. The caller holds mu.
+func (s *Store) pinnedBefore(id uint64, own *version) bool {
+	for pinned, n := range s.pins {
+		if own != nil && pinned == own.id {
+			n--
+		}
+		if pinned < id && n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Release ends the pin of the inputs of st.

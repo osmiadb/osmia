@@ -203,12 +203,16 @@ func TestCrashPointsOfAServerReportACommitWithoutFsync(t *testing.T) {
 	}
 }
 
-// TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTX1 verifies that
-// the commit_without_fsync crash scenario keeps post-setup commits in one WAL
-// segment for the entire load, so LoseUnsynced crashes during the load never
-// fail CommitLog.Open with a segment-header mismatch and always reach the TX-1
-// check.
-func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTX1(t *testing.T) {
+// TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits
+// verifies that the commit_without_fsync crash scenario keeps post-setup
+// commits in one WAL segment for the entire load, so LoseUnsynced crashes
+// during the load never fail CommitLog.Open with a segment-header mismatch.
+// Each such crash either reaches the check of TX-1, or leaves a shard whose
+// state is past the end of its WAL: the shard made its Table / State layer
+// durable with entries that the WAL lost, which only the defect does, and
+// its start stops with data_corrupted. The crash at the end of the load
+// reports one of the two.
+func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *testing.T) {
 	run := commitWithoutFsyncServerCrashRun
 	sc, stopped, err := recordServerScenarioWith(t.Context(), t.TempDir(), run.seed, run.smallThresholds, run.defects)
 	if err != nil || len(stopped) > 0 {
@@ -235,13 +239,16 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTX1(t *testing.T) 
 		}
 	}
 	lose := crashFate{name: "lose what is not durable", crash: func() vfs.Crash { return vfs.LoseUnsynced }}
+	pastTheWAL := func(v Violation) bool {
+		return v.Check == CheckNameStop && strings.Contains(v.Message, "past the end of its WAL") && strings.Contains(v.Message, "data_corrupted")
+	}
 	for b := setupEnd; b <= loadEnd; b++ {
 		vs, _, err := checkServerCrash(t.Context(), sc, b, lose)
 		if err != nil {
 			t.Fatalf("check crash at boundary %d: %v", b, err)
 		}
 		for _, v := range vs {
-			if v.Check == CheckNameStop {
+			if v.Check == CheckNameStop && !pastTheWAL(v) {
 				t.Fatalf("LoseUnsynced crash at boundary %d stopped before TX-1 checks: %s", b, v)
 			}
 		}
@@ -250,7 +257,7 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTX1(t *testing.T) 
 	if err != nil {
 		t.Fatalf("check crash at load end boundary %d: %v", loadEnd, err)
 	}
-	if !slices.ContainsFunc(vs, func(v Violation) bool { return v.Invariant == "TX-1" }) {
-		t.Errorf("LoseUnsynced crash at load end boundary %d reported %v, want TX-1", loadEnd, vs)
+	if !slices.ContainsFunc(vs, func(v Violation) bool { return v.Invariant == "TX-1" || pastTheWAL(v) }) {
+		t.Errorf("LoseUnsynced crash at load end boundary %d reported %v, want TX-1, or a stop with data_corrupted of a state past the end of the WAL", loadEnd, vs)
 	}
 }

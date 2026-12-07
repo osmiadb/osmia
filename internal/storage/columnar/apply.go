@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Append is a checked append of rows: a ColumnarAppend whose rows have
@@ -176,6 +177,9 @@ func (t *Txn) Delete(d logentry.ColumnarDelete) {
 		kept := h.parts[k][:0:0]
 		for _, p := range h.parts[k] {
 			if !d.HasTenant || p.singleTenant(d.Tenant) {
+				if d.HasTenant {
+					testport.Scene(scenePurgeSingleTenantPart)
+				}
 				t.drop(p)
 				continue
 			}
@@ -398,11 +402,15 @@ func (t *Txn) Finish(force bool) error {
 	}
 	for _, k := range slices.SortedFunc(maps.Keys(h.mem), dayKey.compare) {
 		m := h.mem[k]
-		w, err := t.s.newPartWriter(header{table: k.table, day: k.day, hasTenant: m.hasTenant, timeIndex: m.timeIndex, cols: m.cols})
+		w, err := t.s.newPartWriter(header{table: k.table, day: k.day, hasTenant: m.hasTenant, timeIndex: m.timeIndex, cols: m.cols}, stepFlush)
 		if err != nil {
 			return err
 		}
-		for _, r := range sortedRows(m.rows) {
+		rows := sortedRows(m.rows)
+		if defectOn(defectFlushDropsARow) && len(rows) > 1 {
+			rows = rows[:len(rows)-1]
+		}
+		for _, r := range rows {
 			if err := w.add(r); err != nil {
 				w.abort()
 				return err
@@ -423,6 +431,7 @@ func (t *Txn) Finish(force bool) error {
 	t.memDelta -= h.memBytes
 	h.mem, h.memBytes, h.memRows = map[dayKey]*memPart{}, 0, 0
 	t.changed, t.partsChanged = true, true
+	testport.Scene(sceneMemPartFlushed)
 	return nil
 }
 

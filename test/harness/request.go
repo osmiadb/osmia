@@ -78,9 +78,12 @@ type Request struct {
 	// statements, or "" for another request (alterload.go).
 	Straddle string `json:"straddle,omitempty"`
 	// Planned says that the request is one of the worker of the changes of
-	// the definitions that succeeds after the requests of that worker
-	// before it succeeded (alterload.go).
-	Planned bool `json:"planned,omitempty"`
+	// the definitions (alterload.go), other than its Transactions across a
+	// drop. FailsWith is the reason of the error with which such a request
+	// fails by its plan, or "" for a request that succeeds after the
+	// requests of that worker before it succeeded.
+	Planned   bool   `json:"planned,omitempty"`
+	FailsWith string `json:"fails_with,omitempty"`
 }
 
 // Emit is a structured EmitMutation: an event to the Stream Stream. Tenant

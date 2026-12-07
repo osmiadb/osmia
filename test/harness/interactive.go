@@ -550,9 +550,6 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, r
 	}
 	tenantPaged := p.tenant != "" && (p.pageWalk != nil || hasPagedStep(p.steps))
 	o, code, reason, err := transactionOutcome(run, tenantPaged)
-	if planned, ok := plannedEnd(run.err, &Request{Planned: p.planned && !p.mayFail}); err != nil && ok {
-		o, code, reason, err = Fail, planned.Code, planned.Reason, nil
-	}
 	if err != nil {
 		return Event{}, err
 	}

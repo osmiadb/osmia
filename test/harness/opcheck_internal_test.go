@@ -154,3 +154,54 @@ func TestCheckOnlineChangesReportsARequestOnAnOldDefinition(t *testing.T) {
 		t.Fatalf("a batch with a bad row: got the violations %v, want none", vs)
 	}
 }
+
+// TestCheckOnlineChangesReportsAnyOtherFailureOfAStraddle gives
+// CheckOnlineChanges Transactions across a drop that fail with a reason
+// that is neither the one that the change gives them nor one without an
+// answer of the server: each breaks OP-1. A Transaction whose
+// change failed, and that failed with TYPE_MISMATCH, is a violation too:
+// no change gives a column that it writes another type.
+func TestCheckOnlineChangesReportsAnyOtherFailureOfAStraddle(t *testing.T) {
+	for _, kind := range []string{StraddleReadOnly, StraddleDisjointWrite, StraddleIndexDisjointWrite, StraddleWriteDropped, StraddleReadDroppedWrite} {
+		for _, reason := range []string{reasons.NotNullViolation.Reason(), reasons.TypeMismatch.Reason(), reasons.ObjectAlreadyExists.Reason()} {
+			vs := CheckOnlineChanges(nil, straddleOps(kind, Fail, reason, OK))
+			if len(vs) != 1 || vs[0].Invariant != "OP-1" || !strings.Contains(vs[0].Message, "failed with "+reason) {
+				t.Errorf("a Transaction of the kind %s that failed with %s: got the violations %v, want one of OP-1", kind, reason, vs)
+			}
+		}
+		for _, reason := range []string{reasons.LeaderUnavailable.Reason(), ""} {
+			if vs := CheckOnlineChanges(nil, straddleOps(kind, Fail, reason, OK)); len(vs) > 0 {
+				t.Errorf("a Transaction of the kind %s without an answer of the server (%q): got the violations %v, want none", kind, reason, vs)
+			}
+		}
+	}
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(StraddleReadOnly, Fail, reasons.TypeMismatch.Reason(), Fail)), "", "failed with TYPE_MISMATCH")
+}
+
+// TestCheckOnlineChangesReportsAnyOtherFailureOfAPlannedRequest gives
+// CheckOnlineChanges requests of the worker of the changes that fail with a
+// reason that the plan does not give them: each is a violation, and a
+// request after one without an answer of the server, which a fault ends,
+// counts no more. The batch that fails by its plan fails with OBJECT_NOT_FOUND and
+// breaks nothing; with another reason, it is a violation.
+func TestCheckOnlineChangesReportsAnyOtherFailureOfAPlannedRequest(t *testing.T) {
+	planned := func(id int, outcome Outcome, reason string) Op {
+		return Op{ID: id, Request: &Request{Method: MethodExecuteTx, Planned: true, Steps: []Step{{SQL: "ALTER TABLE t ALTER COLUMN s DROP FIELD a"}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
+	}
+	for _, reason := range []string{reasons.InvalidState.Reason(), reasons.SqlSyntax.Reason(), reasons.AssertionFailed.Reason()} {
+		vs := CheckOnlineChanges(nil, []Op{planned(0, OK, ""), planned(1, Fail, reason)})
+		if len(vs) != 1 || vs[0].Invariant != "OP-1" || !strings.Contains(vs[0].Message, "failed with "+reason) {
+			t.Errorf("a planned request that failed with %s: got the violations %v, want one of OP-1", reason, vs)
+		}
+	}
+	for _, reason := range []string{reasons.LeaderUnavailable.Reason(), ""} {
+		if vs := CheckOnlineChanges(nil, []Op{planned(0, Fail, reason), planned(1, Fail, reasons.InvalidState.Reason())}); len(vs) > 0 {
+			t.Errorf("a planned request after one without an answer of the server (%q): got the violations %v, want none", reason, vs)
+		}
+	}
+	fails := planned(0, Fail, reasons.ObjectNotFound.Reason())
+	fails.Request.FailsWith = reasons.ObjectNotFound.Reason()
+	onlineReports(t, CheckOnlineChanges(nil, []Op{fails, planned(1, Fail, reasons.InvalidState.Reason())}), "OP-1", "operation 1")
+	fails.Reason = reasons.InvalidState.Reason()
+	onlineReports(t, CheckOnlineChanges(nil, []Op{fails}), "OP-1", "operation 0", "failed with INVALID_STATE")
+}

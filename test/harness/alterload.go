@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"strings"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
 // The load of a run on a server changes the definitions of five tables of
@@ -22,8 +24,9 @@ import (
 //     workers read it. ALTER TABLE adds a column with the DEFAULT NOW() and
 //     drops the DEFAULT, adds a column with a DEFAULT, widens the DECIMAL
 //     and a column to Nullable, adds, renames, and drops fields of the
-//     Struct, turns the generated column into a column, sets and drops the
-//     DEFAULT, drops the CHECK constraint and the columns.
+//     Struct, turns the generated column into a column, which the inserts
+//     after it leave out, sets and drops the DEFAULT, drops the CHECK
+//     constraint and the columns.
 //   - altChild has two links to altParent. Only the worker of the changes
 //     writes them. ALTER TABLE turns one link into a column of the type of
 //     the key of altParent, and drops the other, so that the definition of
@@ -73,7 +76,7 @@ var altNames = [2]string{"alta", "altb"}
 // The statements that create the tables of the changes.
 const (
 	createAltA = "CREATE TABLE alta (k INT64, w STRING, n INT64, u Nullable(STRING), PRIMARY KEY (k), INDEX (n), CONSTRAINT alta_ck CHECK (n > -1000000000), CONSTRAINT alta_u UNIQUE (u))"
-	createAltB = "CREATE TABLE " + altTypes + " (k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), g INT64 AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT alty_ck CHECK (k >= 0))"
+	createAltB = "CREATE TABLE " + altTypes + " (k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), g Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT alty_ck CHECK (k >= 0))"
 	createAltC = "CREATE APPEND ONLY TABLE " + altAppend + " (at TIMESTAMP, w STRING, n INT64, TIME INDEX (at), INDEX (n))"
 	createAltP = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
 	createAltR = "CREATE TABLE " + altChild + " (k INT64, p Nullable(REF(" + altParent + ")), q Nullable(REF(" + altParent + ")), PRIMARY KEY (k))"
@@ -161,9 +164,10 @@ const (
 	altStructDropped
 )
 
-// altTypesInsert returns an INSERT of rows at the keys of altTypes, with a Struct of
-// the shape shape, and with a value of each of the columns with, which have
-// no DEFAULT then: bt, a TIMESTAMP, and g, which is no longer generated.
+// altTypesInsert returns an INSERT of rows at the keys of altTypes, with a
+// Struct of the shape shape, and with a value of each of the columns with,
+// which have no DEFAULT then: bt, a TIMESTAMP. The insert leaves out g: after
+// DROP EXPRESSION, a row that it inserts has NULL there.
 func (p *planner) altTypesInsert(rng *rand.Rand, keys []int64, shape int, with ...string) Step {
 	cols := append([]string{"k", "w", "p", "s", "u"}, with...)
 	var tuples []string
@@ -183,8 +187,6 @@ func (p *planner) altTypesInsert(rng *rand.Rand, keys []int64, shape int, with .
 			switch col {
 			case "bt":
 				params = append(params, TimestampValue(clockStart.Unix()+k, 0))
-			case "g":
-				params = append(params, Int64Value(k*10+1))
 			}
 		}
 	}
@@ -312,8 +314,10 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	if rng.IntN(2) == 0 {
 		addDefault = " DEFAULT 3"
 	}
+	own := Int64Value(altOwnKeys + int64(len(altStraddled)) + 1)
+	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "INSERT INTO " + a + " (k, w, n) VALUES (?, ?, ?)", Params: []Value{own, p.writer(), Int64Value(startAmount)}}})})
 	ddl("ALTER TABLE " + a + " ADD COLUMN " + altAdded + " Nullable(INT64)" + addDefault)
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "UPDATE " + a + " SET " + altAdded + " = ?, w = ? WHERE k = ?", Params: []Value{Int64Value(9), p.writer(), Int64Value(0)}}})})
+	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "UPDATE " + a + " SET " + altAdded + " = ?, w = ? WHERE k = ?", Params: []Value{Int64Value(9), p.writer(), own}}})})
 	ddl("ALTER TABLE " + a + " ADD COLUMN " + altDefault + " INT64 DEFAULT 7")
 	ddl("ALTER TABLE " + a + " RENAME COLUMN " + altAdded + " TO " + altRenamed)
 	order := rng.Perm(len(straddleKinds))
@@ -335,10 +339,10 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ddl("ALTER TABLE " + altTypes + " ALTER COLUMN s DROP FIELD a")
 	ddl("ALTER TABLE " + altTypes + " ALTER COLUMN g DROP EXPRESSION")
 	ddl("ALTER TABLE " + altTypes + " ALTER COLUMN v SET DEFAULT 'y'")
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altTypesInsert(rng, []int64{4}, altStructDropped, "bt", "g")})})
+	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altTypesInsert(rng, []int64{4}, altStructDropped, "bt")})})
 	ddl("ALTER TABLE "+altTypes+" ALTER COLUMN v DROP DEFAULT", "ALTER TABLE "+altTypes+" DROP CONSTRAINT alty_ck")
 	ddl("ALTER TABLE " + altTypes + " DROP COLUMN bn")
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altTypesInsert(rng, []int64{5}, altStructDropped, "bt", "g")})})
+	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altTypesInsert(rng, []int64{5}, altStructDropped, "bt")})})
 	ddl("ALTER TABLE " + altTypes + " DROP COLUMN bt")
 	// altChild: the links that a change takes away.
 	ddl("ALTER TABLE " + altChild + " ALTER COLUMN p SET DATA TYPE Nullable(INT64)")
@@ -353,7 +357,7 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ddl("ALTER TABLE " + b + " DROP CONSTRAINT alta_ck")
 	ddl("ALTER TABLE " + b + " DROP CONSTRAINT alta_u")
 	ddl("ALTER TABLE "+b+" ADD COLUMN af Nullable(INT64)", "ALTER TABLE "+b+" DROP COLUMN nosuch")
-	ops[len(ops)-1].mayFail = true
+	ops[len(ops)-1].failsWith = reasons.ObjectNotFound.Reason()
 	ddl("ALTER TABLE " + b + " DROP COLUMN " + altDefault)
 	ddl("ALTER TABLE " + b + " RENAME TO " + a)
 	ddl("ALTER TABLE " + a + " DROP COLUMN " + altRenamed)

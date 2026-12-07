@@ -277,9 +277,10 @@ type txOp struct {
 	planned  bool
 	straddle string
 	between  *txOp
-	// mayFail says that a planned request fails by its plan, as the batch
-	// whose second ALTER TABLE names a column that the table does not have.
-	mayFail bool
+	// failsWith is the reason of the error with which a planned request
+	// fails by its plan, as the batch whose second ALTER TABLE names a
+	// column that the table does not have, or "".
+	failsWith string
 }
 
 // pageWalk describes a multi-page forward and optional backward paginated read
@@ -1334,7 +1335,8 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		PercentileProbe:   p.percentileProbe,
 		Emits:             p.emits,
 		Straddle:          p.straddle,
-		Planned:           p.planned && !p.mayFail && p.straddle == "",
+		Planned:           p.planned && p.straddle == "",
+		FailsWith:         p.failsWith,
 	}
 	if p.method != MethodTransaction {
 		req.Steps = p.steps
@@ -1537,9 +1539,6 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 		if end, ok, err := appendProbeEnd(sendErr, false, req); ok || err != nil {
 			return end, err
 		}
-		if end, ok := plannedEnd(sendErr, req); ok {
-			return end, nil
-		}
 		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
 	}
 	//testcheck:allow the client cuts its connection at a time in the middle of the request, as a client that goes away does
@@ -1558,23 +1557,6 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 		return end, err
 	}
 	return requestEnd(res, sendErr, cut, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
-}
-
-// plannedEnd returns the end of a request of the worker of the changes of
-// the definitions that the server refused with an error of a reason, when
-// the load does not cause that reason: the request runs on an old
-// definition, and the check of the online changes reports it. ok is false
-// for another request and another error.
-func plannedEnd(sendErr error, req *Request) (end Event, ok bool) {
-	ce, isConnect := errors.AsType[*connect.Error](sendErr)
-	if !req.Planned || !isConnect || !ce.IsRemote() {
-		return Event{}, false
-	}
-	reason, err := reasonOf(ce)
-	if err != nil || reason == "" || notRun[reason] || reason == reasons.CommitResultUnknown.Reason() {
-		return Event{}, false
-	}
-	return Event{Type: string(Fail), Code: ce.Code().String(), Reason: reason, Error: sendErr.Error()}, true
 }
 
 // requestEnd returns the end of the operation of a batch or a Query that

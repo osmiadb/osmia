@@ -35,27 +35,34 @@ func onlineViolation(invariant, format string, args ...any) Violation {
 //     its idempotency key, and deletes of the ranges of the keys of the
 //     indexes, the unique constraints, and the counters that the change
 //     takes away. It writes no row, and deletes no range of rows.
+//
 //   - The entries of the sync of such a batch to each Data Shard write no
 //     row, and delete no range of rows, no rows of the Columnar Store, of a
 //     table whose definition stays. They change the columns of an
 //     Append-Only table with a ColumnarAlterTable, which writes no part.
+//
 //   - A Transaction of the load that ran across a DROP COLUMN commits when
 //     it neither read nor wrote the column, and one that ran across a DROP
-//     INDEX commits when it scanned no entry of the index: a failure with
-//     TX_CONFLICT or OBJECT_NOT_FOUND is a spurious conflict. One that wrote
-//     the dropped column fails with OBJECT_NOT_FOUND, and one that read it
-//     and wrote another column fails with TX_CONFLICT: a commit of either is
-//     a violation of TX-3, as the run of the transactions one at a time in
-//     the commit order fails at the statement on the column.
+//     INDEX commits when it scanned no entry of the index: a failure is a
+//     spurious conflict, or another error that the change does not cause.
+//     One that wrote the dropped column fails with OBJECT_NOT_FOUND, and one
+//     that read it and wrote another column fails with TX_CONFLICT: a
+//     failure with another error breaks OP-1, and a commit of either is a
+//     violation of TX-3, as the run of the transactions one at a time in the
+//     commit order fails at the statement on the column.
 //
 //   - A request of the worker of the changes, which carries the catalog
 //     version of the changes before it, runs on the definitions that they
-//     give: while each request of the worker before it succeeded, it does
-//     not fail with an error of an old definition, such as TYPE_MISMATCH,
-//     OBJECT_NOT_FOUND, or INVALID_REQUEST for a write of a generated column
-//     that a change made an ordinary column (SH-3). No other request fails with TYPE_MISMATCH but
-//     a batch with an AppendBatch row of another type, which checkBadRows
-//     checks: no change gives the columns that they write another type.
+//     give: while each request of the worker before it succeeded, it
+//     succeeds, or fails with the reason of its plan. An error of an old
+//     definition, such as TYPE_MISMATCH or OBJECT_NOT_FOUND, breaks SH-3,
+//     and another error OP-1. No other request fails with TYPE_MISMATCH: no
+//     change gives a column that it writes another type.
+//
+// Only a failure without an answer of the server, of an error of the
+// connection or of a server that a fault ended, or with LEADER_UNAVAILABLE,
+// of a server that stops, excuses a request of the worker of the changes or
+// a Transaction across a drop that fails otherwise than its plan gives it.
 //
 // frames are the committed CommitLog frames of every shard in their order,
 // and ops the history of the run.
@@ -272,8 +279,8 @@ func (st straddleRun) got() string {
 }
 
 // checkStraddles checks the Transactions of ops that ran across a DROP
-// COLUMN. A failure with a reason other than TX_CONFLICT and
-// OBJECT_NOT_FOUND, such as of a server that stopped, decides nothing.
+// COLUMN or a DROP INDEX: each ends as the change gives it. Only a failure
+// without an answer of the server decides nothing (noAnswer).
 func checkStraddles(ops []Op) []Violation {
 	var vs []Violation
 	for i := range ops {
@@ -286,11 +293,20 @@ func checkStraddles(ops []Op) []Violation {
 		case got == want:
 		case got == committed:
 			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and its run after the change in the commit order fails with %s", st.tx.ID, st.tx.Request.Straddle, st.drop.ID, want))
-		case got == reasons.TxConflict.Reason() || got == reasons.ObjectNotFound.Reason():
+		case noAnswer(got):
+		default:
 			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.tx.ID, st.tx.Request.Straddle, st.drop.ID, got, want, strings.TrimSpace(st.tx.Error)))
 		}
 	}
 	return vs
+}
+
+// noAnswer reports whether a request that failed with the reason has no
+// answer of a server that ran it: no reason, of an error of the connection
+// or of a server that a fault ended, or LEADER_UNAVAILABLE, of a server that
+// stops.
+func noAnswer(reason string) bool {
+	return reason == "" || reason == reasons.LeaderUnavailable.Reason()
 }
 
 // oldDefinition holds the reasons of the errors of a statement that runs on a
@@ -305,20 +321,24 @@ var oldDefinition = map[string]bool{
 }
 
 // checkPlanned checks the requests of the worker of the changes of ops, in
-// each life: the first that fails with an error of an old definition, while
-// each one before it succeeded, breaks SH-3. A request that does not succeed
-// ends the check of the life, as the requests after it need it. It also
-// checks that no other request fails with TYPE_MISMATCH, but a batch with an
-// AppendBatch row of another type.
+// each life. Each succeeds, or fails with the reason that its plan gives it
+// (Request.FailsWith): the first that fails otherwise, while each one before
+// it succeeded, breaks SH-3 with an error of an old definition, and OP-1
+// with another error. Only a failure without an answer of the server is no
+// violation (noAnswer). A request that does not succeed by its plan
+// ends the check of the life, as the requests after it need it. No other
+// request fails with TYPE_MISMATCH, but a batch with an AppendBatch row of
+// another type, which checkBadRows checks, and a Transaction across a drop
+// that checkStraddles checks.
 func checkPlanned(ops []Op) []Violation {
 	var vs []Violation
 	broken := map[int]bool{}
-	for _, op := range ops {
+	for i, op := range ops {
 		if op.Request == nil {
 			continue
 		}
 		if !op.Request.Planned {
-			if op.Outcome == Fail && op.Reason == reasons.TypeMismatch.Reason() && op.Request.Straddle == "" && op.Request.BadRow == nil {
+			if _, judged := straddleOf(ops, i); op.Outcome == Fail && op.Reason == reasons.TypeMismatch.Reason() && op.Request.BadRow == nil && !judged {
 				vs = append(vs, onlineViolation("", "operation %d, which writes no column whose type a change changes, failed with TYPE_MISMATCH: %s", op.ID, strings.TrimSpace(op.Error)))
 			}
 			continue
@@ -326,8 +346,14 @@ func checkPlanned(ops []Op) []Violation {
 		life := op.Request.Life
 		switch {
 		case broken[life], op.Outcome == OK:
+		case op.Outcome == Fail && op.Request.FailsWith != "" && op.Reason == op.Request.FailsWith:
+		case op.Outcome == Fail && noAnswer(op.Reason):
+			broken[life] = true
 		case op.Outcome == Fail && oldDefinition[op.Reason]:
 			vs = append(vs, onlineViolation("SH-3", "operation %d of the worker of the changes, with the catalog version %q of the changes before it, which succeeded, failed with %s, an error of a definition before them: %s", op.ID, op.Request.MinCatalogVersion, op.Reason, strings.TrimSpace(op.Error)))
+			broken[life] = true
+		case op.Outcome == Fail:
+			vs = append(vs, onlineViolation("OP-1", "operation %d of the worker of the changes, after the requests before it succeeded, failed with %s, which its plan does not give it: %s", op.ID, op.Reason, strings.TrimSpace(op.Error)))
 			broken[life] = true
 		default:
 			broken[life] = true

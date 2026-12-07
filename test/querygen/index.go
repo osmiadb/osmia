@@ -10,11 +10,16 @@ import (
 // IndexGen makes two sets of tables with the same columns and the same
 // rows, and statements that read and write both sets. The tables of the
 // set with indexes have multiple inline single-column INDEX (<column>)
-// declarations across scalar and Array columns, unique constraints, and
-// links, whose automatic REF indexes and reverse keys the reads can
-// choose. The tables of the other set have none of them: an INT64 column
-// takes the place of each link. A statement has a form for each set, and
-// the two forms must give the same rows.
+// declarations across all comparable scalar types, a STORED generated
+// column, and Array columns, unique constraints (including typed-column
+// leading composites), and links, whose automatic REF indexes and reverse
+// keys the reads can choose. The tables of the other set have none of them:
+// an INT64 column takes the place of each link. A statement has a form for
+// each set, and the two forms must give the same rows.
+//
+// In tenanted mode (NewTenantedIndexGen), every table also declares a
+// TENANT KEY (tenant_id) column so callers can exercise tenant-scoped reads,
+// writes, and pagination alongside cross-tenant Query reads.
 //
 // The conditions combine AND, OR, and NOT over equality, IN with values
 // and with a query, range bounds, BETWEEN, IS NULL / IS NOT NULL, has,
@@ -24,10 +29,22 @@ import (
 // covers ASC, DESC, NULLS FIRST, and NULLS LAST across unpaginated and
 // paginated reads.
 type IndexGen struct {
-	r      *rand.Rand
-	tables []*itable
+	r        *rand.Rand
+	tenanted bool
+	tables   []*itable
 	// names counts the aliases of the statement being made.
 	names int
+}
+
+// IndexState is a snapshot of the tracked row state of an IndexGen, used to
+// restore the generator after a rolled-back transaction.
+type IndexState struct {
+	tables []tableState
+}
+
+type tableState struct {
+	next int64
+	rows []irow
 }
 
 // Twin is a statement with a form for each set of tables.
@@ -78,31 +95,60 @@ type valueKind int
 const (
 	intKind valueKind = iota
 	stringKind
+	decimalKind
+	floatKind
+	timestampKind
+	dateKind
+	intervalKind
+	uuidKind
+	bytesKind
+	boolKind
+	uint64Kind
 	intsKind
 	stringsKind
 )
+
+// isArray reports whether k is an Array column kind.
+func (k valueKind) isArray() bool { return k == intsKind || k == stringsKind }
 
 // icol is a column of a generated table besides its links.
 type icol struct {
 	name string
 	kind valueKind
 	null bool
+	// generated is true for STORED generated columns, which statements read
+	// and index but do not write directly.
+	generated bool
+	// genExpr is the SQL expression of a STORED generated column.
+	genExpr string
 	// lo and hi bound the INT64 constants that conditions compare it
 	// with. The values of the rows are in the bounds.
 	lo, hi int64
 }
 
-// icols are the columns of each generated table besides its links: id is
-// the primary key, u has the values of one row each, and a and s together
-// have the values of one row each when s is not NULL.
+// icols are the columns of each generated table besides its links and optional
+// tenant column: id is the primary key, u has the values of one row each, a and
+// s together have the values of one row each when s is not NULL, d/f/ts/dt/iv/
+// uu/by/ok/u64 exercise every comparable scalar SQL type, tags and names are
+// Array columns, and g is a Nullable STORED generated column derived from a and b.
 var icols = []icol{
 	{name: "id", kind: intKind},
 	{name: "a", kind: intKind, lo: -2, hi: 4},
 	{name: "b", kind: intKind, null: true, lo: -2, hi: 4},
 	{name: "s", kind: stringKind, null: true},
 	{name: "u", kind: intKind, null: true, lo: 0, hi: 40},
+	{name: "d", kind: decimalKind, null: true},
+	{name: "f", kind: floatKind, null: true},
+	{name: "ts", kind: timestampKind, null: true},
+	{name: "dt", kind: dateKind, null: true},
+	{name: "iv", kind: intervalKind, null: true},
+	{name: "uu", kind: uuidKind, null: true},
+	{name: "by", kind: bytesKind, null: true},
+	{name: "ok", kind: boolKind, null: true},
+	{name: "u64", kind: uint64Kind, null: true},
 	{name: "tags", kind: intsKind},
 	{name: "names", kind: stringsKind},
+	{name: "g", kind: intKind, null: true, generated: true, genExpr: "CASE WHEN b IS NULL THEN NULL ELSE a * 3 + b END", lo: -8, hi: 16},
 }
 
 // columnType returns the type of the column c.
@@ -113,6 +159,24 @@ func columnType(c icol) string {
 		t = "INT64"
 	case stringKind:
 		t = "STRING"
+	case decimalKind:
+		t = "DECIMAL(10, 2)"
+	case floatKind:
+		t = "FLOAT64"
+	case timestampKind:
+		t = "TIMESTAMP"
+	case dateKind:
+		t = "DATE"
+	case intervalKind:
+		t = "INTERVAL"
+	case uuidKind:
+		t = "UUID"
+	case bytesKind:
+		t = "BYTES"
+	case boolKind:
+		t = "BOOL"
+	case uint64Kind:
+		t = "UINT64"
 	case intsKind:
 		return "Array(INT64)"
 	case stringsKind:
@@ -125,9 +189,55 @@ func columnType(c icol) string {
 }
 
 // The values of the generated rows, and the constants of the conditions.
+// Canonicalization pairs appear explicitly: DECIMAL trailing-zero forms (1.0 vs
+// 1.00, plus out-of-scale 1.005 and out-of-precision 999999999.00 in queries),
+// FLOAT64 -0.0e0 vs 0e0, TIMESTAMP instants across UTC/+09:00/-05:00, INTERVAL
+// 1 day vs 24 hours, BYTES with 0x00 and 0x00ff escaping, and UINT64 values
+// above math.MaxInt64.
 var (
-	istrings = []string{"''", "'a'", "'b'", "'ab'", "'B'"}
-	ielems   = []string{"'a'", "'b'", "'c'"}
+	istrings         = []string{"''", "'a'", "'b'", "'ab'", "'B'"}
+	ielems           = []string{"'a'", "'b'", "'c'"}
+	idecimalInsert   = []string{"-1.50", "0", "1.0", "1.00", "2.25"}
+	idecimalQuery    = []string{"-1.50", "0", "0.00", "1", "1.0", "1.00", "1.000", "1.005", "2.25", "999999999.00"}
+	ifloatInsert     = []string{"-1.5e0", "-0.0e0", "0e0", "0.25e0", "2e0"}
+	ifloatQuery      = []string{"-1.5e0", "-0.0e0", "0e0", "0.0e0", "0.25e0", "2e0", "9e0"}
+	itimestampValues = []string{
+		"TIMESTAMP '2025-12-31T23:59:59.500000Z'",
+		"TIMESTAMP '2026-01-15T00:00:00Z'",
+		"TIMESTAMP '2026-01-15T09:00:00+09:00'",
+		"TIMESTAMP '2026-01-14T19:00:00-05:00'",
+		"TIMESTAMP '2026-06-15T12:30:00.123456Z'",
+	}
+	idateValues = []string{
+		"DATE '1999-12-31'",
+		"DATE '2026-01-15'",
+		"DATE '2026-01-16'",
+		"DATE '2026-12-31'",
+	}
+	iintervalValues = []string{
+		"INTERVAL '-2 hours'",
+		"INTERVAL '0 seconds'",
+		"INTERVAL '90 minutes'",
+		"INTERVAL '1 day'",
+		"INTERVAL '24 hours'",
+	}
+	iuuidValues = []string{
+		"UUID '00000000-0000-4000-8000-000000000000'",
+		"UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'",
+		"UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8092'",
+		"UUID 'ffffffff-ffff-4fff-bfff-ffffffffffff'",
+	}
+	ibytesValues = []string{"X''", "X'00'", "X'00ff'", "X'01'", "X'ff'"}
+	iboolValues  = []string{"FALSE", "TRUE"}
+	iuint64Vals  = []string{
+		"CAST(0 AS UINT64)",
+		"CAST(1 AS UINT64)",
+		"CAST('9223372036854775808' AS UINT64)",
+		"CAST('18446744073709551615' AS UINT64)",
+	}
+	// typedIndexCols are the non-INT64/STRING scalar columns distributed across
+	// tables so every comparable scalar type is indexed on multiple tables.
+	typedIndexCols = []string{"d", "f", "ts", "dt", "iv", "uu", "by", "ok", "u64"}
 )
 
 // ilink is a link of a generated table: its column and the index of its
@@ -174,13 +284,33 @@ type irow struct {
 // of t1 and begins its primary key in the set with indexes, which makes the
 // primary key the reverse key of o.
 func NewIndexGen(r *rand.Rand) *IndexGen {
-	g := &IndexGen{r: r, tables: []*itable{
-		{name: "t0", links: []ilink{{name: "up", target: 0, null: true}}},
-		{name: "t1", links: []ilink{{name: "p", target: 0}}},
-		{name: "t2", links: []ilink{{name: "q", target: 1, null: true}, {name: "r", target: 0}}},
-		{name: "t3", links: []ilink{{name: KeyLink, target: 1}}, keyLink: KeyLink},
-	}}
-	for _, tb := range g.tables {
+	return newIndexGen(r, false)
+}
+
+// NewTenantedIndexGen returns an IndexGen whose tables declare TENANT KEY
+// (tenant_id). Use NewTenant to create independent per-tenant state over the
+// same generated schema.
+func NewTenantedIndexGen(r *rand.Rand) *IndexGen {
+	return newIndexGen(r, true)
+}
+
+func newIndexGen(r *rand.Rand, tenanted bool) *IndexGen {
+	g := &IndexGen{
+		r:        r,
+		tenanted: tenanted,
+		tables: []*itable{
+			{name: "t0", links: []ilink{{name: "up", target: 0, null: true}}},
+			{name: "t1", links: []ilink{{name: "p", target: 0}}},
+			{name: "t2", links: []ilink{{name: "q", target: 1, null: true}, {name: "r", target: 0}}},
+			{name: "t3", links: []ilink{{name: KeyLink, target: 1}}, keyLink: KeyLink},
+		},
+	}
+	typedPerm := slices.Clone(typedIndexCols)
+	r.Shuffle(len(typedPerm), func(i, j int) { typedPerm[i], typedPerm[j] = typedPerm[j], typedPerm[i] })
+	typedUniques := []string{"d, u", "ts, u", "f, u", "uu, u", "by, u", "u64, u"}
+	r.Shuffle(len(typedUniques), func(i, j int) { typedUniques[i], typedUniques[j] = typedUniques[j], typedUniques[i] })
+
+	for ti, tb := range g.tables {
 		tb.next = 1
 		scalars := []string{"a", "b", "s", "u"}
 		if tb.keyLink != "" {
@@ -192,6 +322,14 @@ func NewIndexGen(r *rand.Rand) *IndexGen {
 		if tb.keyLink != "" && r.IntN(2) == 0 {
 			tb.indexes = append(tb.indexes, "id")
 		}
+		// Always index the STORED generated column g on every table so updates
+		// and upserts continuously exercise recomputed generated indexes.
+		tb.indexes = append(tb.indexes, "g")
+		// Assign 5 typed columns per table in a rotating window so every
+		// comparable scalar type is indexed on at least two tables.
+		for k := range 5 {
+			tb.indexes = append(tb.indexes, typedPerm[(ti*2+k)%len(typedPerm)])
+		}
 		arrays := []string{"tags", "names"}
 		r.Shuffle(len(arrays), func(i, j int) { arrays[i], arrays[j] = arrays[j], arrays[i] })
 		tb.indexes = append(tb.indexes, arrays[:1+r.IntN(len(arrays))]...)
@@ -200,14 +338,75 @@ func NewIndexGen(r *rand.Rand) *IndexGen {
 
 		uniques := []string{"u", "a, s", "s, a", "u, b"}
 		r.Shuffle(len(uniques), func(i, j int) { uniques[i], uniques[j] = uniques[j], uniques[i] })
-		tb.uniques = uniques[:1+r.IntN(2)]
+		tb.uniques = append([]string(nil), uniques[:1+r.IntN(2)]...)
+		tb.uniques = append(tb.uniques, typedUniques[ti%len(typedUniques)])
 	}
 	return g
 }
 
+// NewTenant returns a sibling IndexGen sharing g's table schemas and tenanted
+// flag with independent empty row state, for populating another tenant in the
+// same TENANT KEY tables.
+func (g *IndexGen) NewTenant(r *rand.Rand) *IndexGen {
+	cp := &IndexGen{
+		r:        r,
+		tenanted: g.tenanted,
+		tables:   make([]*itable, len(g.tables)),
+	}
+	for i, tb := range g.tables {
+		cp.tables[i] = &itable{
+			name:    tb.name,
+			links:   slices.Clone(tb.links),
+			uniques: slices.Clone(tb.uniques),
+			indexes: slices.Clone(tb.indexes),
+			keyLink: tb.keyLink,
+			next:    1,
+		}
+	}
+	return cp
+}
+
+// Snapshot captures the tracked row state of g so it can be restored after a
+// rolled-back transaction.
+func (g *IndexGen) Snapshot() IndexState {
+	st := IndexState{tables: make([]tableState, len(g.tables))}
+	for i, tb := range g.tables {
+		rows := make([]irow, len(tb.rows))
+		for j, r := range tb.rows {
+			rows[j] = irow{
+				id:    r.id,
+				a:     r.a,
+				s:     r.s,
+				u:     r.u,
+				links: slices.Clone(r.links),
+			}
+		}
+		st.tables[i] = tableState{next: tb.next, rows: rows}
+	}
+	return st
+}
+
+// Restore resets g's tracked row state to a previous Snapshot.
+func (g *IndexGen) Restore(st IndexState) {
+	for i, ts := range st.tables {
+		tb := g.tables[i]
+		tb.next = ts.next
+		tb.rows = make([]*irow, len(ts.rows))
+		for j, r := range ts.rows {
+			cp := r
+			cp.links = slices.Clone(r.links)
+			tb.rows[j] = &cp
+		}
+	}
+}
+
 // tableName returns the names of the table i in the two sets.
 func (g *IndexGen) tableName(i int) pair {
-	return pair{"i_" + g.tables[i].name, "p_" + g.tables[i].name}
+	prefix := ""
+	if g.tenanted {
+		prefix = "ten_"
+	}
+	return pair{prefix + "i_" + g.tables[i].name, prefix + "p_" + g.tables[i].name}
 }
 
 // Create returns the statements that create the tables of both sets and
@@ -226,8 +425,15 @@ func (g *IndexGen) Create() []Twin {
 			return n
 		}
 		var defs []pair
+		if g.tenanted {
+			defs = append(defs, both("tenant_id STRING"), both("TENANT KEY (tenant_id)"))
+		}
 		for _, c := range icols {
-			defs = append(defs, both(c.name+" "+columnType(c)))
+			def := c.name + " " + columnType(c)
+			if c.generated {
+				def += " AS (" + c.genExpr + ") STORED"
+			}
+			defs = append(defs, both(def))
 		}
 		for _, l := range tb.links {
 			typ := pair{"REF(" + g.tableName(l.target)[0] + ")", "INT64"}
@@ -269,6 +475,22 @@ func joinSkipEmpty(ps []pair) pair {
 	return out
 }
 
+// writableColumnNames returns the column names of table i that INSERT writes
+// (omitting STORED generated columns and tenant_id).
+func (g *IndexGen) writableColumnNames(i int) []string {
+	var names []string
+	for _, c := range icols {
+		if c.generated {
+			continue
+		}
+		names = append(names, c.name)
+	}
+	for _, l := range g.tables[i].links {
+		names = append(names, l.name)
+	}
+	return names
+}
+
 // Insert returns the statements that insert n new rows into each table,
 // the first table first, so that each link names a row that is there.
 func (g *IndexGen) Insert(n int) []Twin {
@@ -282,18 +504,31 @@ func (g *IndexGen) Insert(n int) []Twin {
 			g.fill(i, row)
 			rows = append(rows, "("+strings.Join(g.rowValues(i, row), ", ")+")")
 		}
-		var names []string
-		for _, c := range icols {
-			names = append(names, c.name)
-		}
-		for _, l := range tb.links {
-			names = append(names, l.name)
-		}
-		stmt := " (" + strings.Join(names, ", ") + ") VALUES " + strings.Join(rows, ", ")
+		stmt := " (" + strings.Join(g.writableColumnNames(i), ", ") + ") VALUES " + strings.Join(rows, ", ")
 		name := g.tableName(i)
 		out = append(out, Twin{Indexed: "INSERT INTO " + name[0] + stmt, Plain: "INSERT INTO " + name[1] + stmt})
 	}
 	return out
+}
+
+// InsertOne returns a statement that inserts n new rows (defaulting to 1 when
+// n <= 0) into table i (0..3) with RETURNING id, a, g.
+func (g *IndexGen) InsertOne(i, n int) Twin {
+	if n <= 0 {
+		n = 1
+	}
+	tb := g.tables[i]
+	var rows []string
+	for range n {
+		row := &irow{id: tb.next}
+		tb.next += 1 + int64(g.r.IntN(2))
+		tb.rows = append(tb.rows, row)
+		g.fill(i, row)
+		rows = append(rows, "("+strings.Join(g.rowValues(i, row), ", ")+")")
+	}
+	stmt := " (" + strings.Join(g.writableColumnNames(i), ", ") + ") VALUES " + strings.Join(rows, ", ") + " RETURNING id, a, g"
+	name := g.tableName(i)
+	return Twin{Indexed: "INSERT INTO " + name[0] + stmt, Plain: "INSERT INTO " + name[1] + stmt}
 }
 
 // fill sets the values of the row of the table i that a unique constraint
@@ -356,10 +591,57 @@ func (g *IndexGen) newAS(tb *itable, row *irow) (a, s string) {
 	}
 }
 
-// rowValues returns the values of the columns of row, a row of the table
-// i, in the order of the columns. b, tags, and names take new values.
+// typedValue returns a value (or NULL 1/4 of the time) for one of the typed
+// scalar columns during INSERT/UPDATE.
+func (g *IndexGen) typedValue(k valueKind) string {
+	if g.r.IntN(4) == 0 {
+		return "NULL"
+	}
+	switch k {
+	case decimalKind:
+		return g.gen().of(idecimalInsert)
+	case floatKind:
+		return g.gen().of(ifloatInsert)
+	case timestampKind:
+		return g.gen().of(itimestampValues)
+	case dateKind:
+		return g.gen().of(idateValues)
+	case intervalKind:
+		return g.gen().of(iintervalValues)
+	case uuidKind:
+		return g.gen().of(iuuidValues)
+	case bytesKind:
+		return g.gen().of(ibytesValues)
+	case boolKind:
+		return g.gen().of(iboolValues)
+	case uint64Kind:
+		return g.gen().of(iuint64Vals)
+	default:
+		panic("querygen: typedValue on unexpected kind")
+	}
+}
+
+// rowValues returns the values of the writable columns of row, a row of the
+// table i, in the order of writableColumnNames.
 func (g *IndexGen) rowValues(i int, row *irow) []string {
-	vs := []string{strconv.FormatInt(row.id, 10), row.a, g.bValue(), row.s, row.u, g.ints(), g.strs()}
+	vs := []string{
+		strconv.FormatInt(row.id, 10),
+		row.a,
+		g.bValue(),
+		row.s,
+		row.u,
+		g.typedValue(decimalKind),
+		g.typedValue(floatKind),
+		g.typedValue(timestampKind),
+		g.typedValue(dateKind),
+		g.typedValue(intervalKind),
+		g.typedValue(uuidKind),
+		g.typedValue(bytesKind),
+		g.typedValue(boolKind),
+		g.typedValue(uint64Kind),
+		g.ints(),
+		g.strs(),
+	}
 	for _, k := range row.links {
 		vs = append(vs, keyText(k))
 	}
@@ -427,17 +709,15 @@ func (g *IndexGen) referenced(i int, row *irow) bool {
 }
 
 // Write returns a statement that changes the rows of both sets: an UPDATE
-// of one row that changes the values of its keys and its links, a DELETE of
-// one row that no link names, or an UPDATE or a DELETE whose generated
-// condition chooses its rows. The last two return the keys of their rows,
-// and change only the columns that no key and no link of the generator
-// holds, or delete the rows of t2 and t3, which no link names.
+// of one row that changes the values of its keys, typed columns, and links,
+// a DELETE of one row that no link names, an UPSERT, or an UPDATE or DELETE
+// whose generated condition chooses its rows.
 func (g *IndexGen) Write() Twin {
 	g.names = 0
 	i := g.r.IntN(len(g.tables))
 	tb := g.tables[i]
 	name := g.tableName(i)
-	switch n := g.r.IntN(8); {
+	switch n := g.r.IntN(10); {
 	case n < 3 && len(tb.rows) > 0:
 		row := pick(g.gen(), tb.rows)
 		sets := []string{"b = " + g.bValue()}
@@ -450,6 +730,23 @@ func (g *IndexGen) Write() Twin {
 			sets = append(sets, "a = "+row.a, "s = "+row.s)
 		}
 		if g.r.IntN(2) == 0 {
+			sets = append(sets,
+				"d = "+g.typedValue(decimalKind),
+				"f = "+g.typedValue(floatKind),
+				"ts = "+g.typedValue(timestampKind),
+				"dt = "+g.typedValue(dateKind),
+				"iv = "+g.typedValue(intervalKind),
+			)
+		}
+		if g.r.IntN(2) == 0 {
+			sets = append(sets,
+				"uu = "+g.typedValue(uuidKind),
+				"by = "+g.typedValue(bytesKind),
+				"ok = "+g.typedValue(boolKind),
+				"u64 = "+g.typedValue(uint64Kind),
+			)
+		}
+		if g.r.IntN(2) == 0 {
 			sets = append(sets, "tags = "+g.ints(), "names = "+g.strs())
 		}
 		for j, l := range tb.links {
@@ -460,7 +757,11 @@ func (g *IndexGen) Write() Twin {
 		}
 		set := " SET " + strings.Join(sets, ", ") + " WHERE id = " + strconv.FormatInt(row.id, 10)
 		return Twin{Indexed: "UPDATE " + name[0] + set, Plain: "UPDATE " + name[1] + set}
-	case n < 4:
+	case n < 5:
+		if up, ok := g.upsert(g.r.IntN(3)); ok {
+			return up
+		}
+	case n < 6:
 		var free []*irow
 		for _, r := range tb.rows {
 			if !g.referenced(i, r) {
@@ -478,28 +779,208 @@ func (g *IndexGen) Write() Twin {
 	where := g.where(src, 1)
 	if i >= 2 && g.r.IntN(2) == 0 {
 		// No link names a row of t2 or t3. The rows that the statement
-		// deletes stay in the rows of the
-		// generator: their values of the keys are not taken by new rows,
-		// and a later write of one of them changes no row in either set.
-		s := cat(both("DELETE FROM "), name, both(" WHERE "), where, both(" RETURNING id"))
+		// deletes stay in the rows of the generator: their values of the keys
+		// are not taken by new rows, and a later write of one of them changes
+		// no row in either set.
+		s := cat(both("DELETE FROM "), name, both(" WHERE "), where, both(" RETURNING id, g"))
 		return Twin{Indexed: s[0], Plain: s[1]}
 	}
-	s := cat(both("UPDATE "), name, both(" SET b = "+g.bValue()+", tags = "+g.ints()+" WHERE "), where, both(" RETURNING id, b"))
+	s := cat(both("UPDATE "), name, both(" SET b = "+g.bValue()+", d = "+g.typedValue(decimalKind)+", f = "+g.typedValue(floatKind)+", tags = "+g.ints()+" WHERE "), where, both(" RETURNING id, b, g"))
 	return Twin{Indexed: s[0], Plain: s[1]}
+}
+
+// Upsert returns an INSERT ... ON CONFLICT (id) DO UPDATE or DO NOTHING
+// statement targeting t0, t1, or t2 (where both sets share PRIMARY KEY (id)),
+// combining an existing conflicting row and optionally a new row. On t0, it
+// also exercises self-referencing REF path evaluation across WHERE and
+// RETURNING.
+func (g *IndexGen) Upsert() Twin {
+	for _, i := range []int{g.r.IntN(3), 0, 1, 2} {
+		if tw, ok := g.upsert(i); ok {
+			return tw
+		}
+	}
+	return g.InsertOne(0, 1)
+}
+
+func (g *IndexGen) upsert(i int) (Twin, bool) {
+	tb := g.tables[i]
+	if len(tb.rows) == 0 {
+		return Twin{}, false
+	}
+	g.names = 0
+	name := g.tableName(i)
+	existing := pick(g.gen(), tb.rows)
+
+	doNothing := g.r.IntN(4) == 0
+	// Build the conflicting excluded row with fresh unique values that do not
+	// collide with any other row of tb.
+	excl := &irow{id: existing.id}
+	g.fill(i, excl)
+	// Keep excl.u and (excl.a, excl.s) distinct from existing too so even if
+	// DO UPDATE keeps or swaps them, no UNIQUE constraint fails.
+	for excl.u != "NULL" && excl.u == existing.u {
+		excl.u = g.newU(tb, existing)
+	}
+	for excl.s != "NULL" && excl.a == existing.a && excl.s == existing.s {
+		excl.a, excl.s = g.newAS(tb, existing)
+	}
+
+	vals := []string{"(" + strings.Join(g.rowValues(i, excl), ", ") + ")"}
+	if g.r.IntN(2) == 0 {
+		added := &irow{id: tb.next}
+		tb.next += 1 + int64(g.r.IntN(2))
+		tb.rows = append(tb.rows, added)
+		g.fill(i, added)
+		vals = append(vals, "("+strings.Join(g.rowValues(i, added), ", ")+")")
+	}
+
+	cols := " (" + strings.Join(g.writableColumnNames(i), ", ") + ") VALUES " + strings.Join(vals, ", ")
+	if doNothing {
+		stmt := cols + " ON CONFLICT (id) DO NOTHING RETURNING id, a, b, g"
+		return Twin{Indexed: "INSERT INTO " + name[0] + stmt, Plain: "INSERT INTO " + name[1] + stmt}, true
+	}
+
+	// Update existing's tracked unique/link fields to match DO UPDATE SET.
+	existing.a, existing.s, existing.u = excl.a, excl.s, excl.u
+	existing.links = slices.Clone(excl.links)
+
+	sets := []string{
+		"a = excluded.a",
+		"b = excluded.b",
+		"s = excluded.s",
+		"u = excluded.u",
+		"d = excluded.d",
+		"f = excluded.f",
+		"ts = excluded.ts",
+		"dt = excluded.dt",
+		"iv = excluded.iv",
+		"uu = excluded.uu",
+		"by = excluded.by",
+		"ok = excluded.ok",
+		"u64 = excluded.u64",
+		"tags = excluded.tags",
+		"names = excluded.names",
+	}
+	for _, l := range tb.links {
+		sets = append(sets, l.name+" = excluded."+l.name)
+	}
+
+	if i == 0 {
+		// On t0, follow the self-referencing up link in both DO UPDATE WHERE
+		// (always true) and RETURNING to verify fresh post-write path reads.
+		zW := g.alias()
+		zR := g.alias()
+		whereIdx := " WHERE " + name[0] + ".up IS NULL OR " + name[0] + ".up.a >= -100"
+		wherePlain := " WHERE " + name[1] + ".up IS NULL OR (SELECT " + zW + ".a FROM " + name[1] + " AS " + zW + " WHERE " + zW + ".id = " + name[1] + ".up) >= -100"
+		retIdx := " RETURNING id, a, b, g, up.a"
+		retPlain := " RETURNING id, a, b, g, (SELECT " + zR + ".a FROM " + name[1] + " AS " + zR + " WHERE " + zR + ".id = " + name[1] + ".up)"
+		clause := " ON CONFLICT (id) DO UPDATE SET " + strings.Join(sets, ", ")
+		return Twin{
+			Indexed: "INSERT INTO " + name[0] + cols + clause + whereIdx + retIdx,
+			Plain:   "INSERT INTO " + name[1] + cols + clause + wherePlain + retPlain,
+		}, true
+	}
+
+	clause := " ON CONFLICT (id) DO UPDATE SET " + strings.Join(sets, ", ") + " RETURNING id, a, b, g"
+	return Twin{
+		Indexed: "INSERT INTO " + name[0] + cols + clause,
+		Plain:   "INSERT INTO " + name[1] + cols + clause,
+	}, true
+}
+
+// DeleteAndReinsert returns a DELETE of an unreferenced row followed by an
+// INSERT of the same primary key with fresh indexed values, exercising old
+// row_id bit clearing and new row_id bit setting within one transaction.
+func (g *IndexGen) DeleteAndReinsert() []Twin {
+	order := []int{2, 3, 1, 0}
+	g.r.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+	for _, i := range order {
+		tb := g.tables[i]
+		var free []*irow
+		for _, r := range tb.rows {
+			if !g.referenced(i, r) {
+				free = append(free, r)
+			}
+		}
+		if len(free) == 0 {
+			continue
+		}
+		row := pick(g.gen(), free)
+		name := g.tableName(i)
+		delWhere := " WHERE id = " + strconv.FormatInt(row.id, 10) + " RETURNING id, a, g"
+		del := Twin{Indexed: "DELETE FROM " + name[0] + delWhere, Plain: "DELETE FROM " + name[1] + delWhere}
+		g.fill(i, row)
+		insStmt := " (" + strings.Join(g.writableColumnNames(i), ", ") + ") VALUES (" + strings.Join(g.rowValues(i, row), ", ") + ") RETURNING id, a, g"
+		ins := Twin{Indexed: "INSERT INTO " + name[0] + insStmt, Plain: "INSERT INTO " + name[1] + insStmt}
+		return []Twin{del, ins}
+	}
+	return []Twin{g.InsertOne(2, 1)}
+}
+
+// UpdateSameRowChain returns three consecutive UPDATE statements on one row
+// that flip indexed scalar, typed, STORED, and Array columns through non-NULL
+// -> NULL / empty ARRAY[] -> non-NULL transitions within a single transaction.
+func (g *IndexGen) UpdateSameRowChain() []Twin {
+	var populated []int
+	for i, tb := range g.tables {
+		if len(tb.rows) > 0 {
+			populated = append(populated, i)
+		}
+	}
+	if len(populated) == 0 {
+		return nil
+	}
+	i := populated[g.r.IntN(len(populated))]
+	tb := g.tables[i]
+	row := pick(g.gen(), tb.rows)
+	name := g.tableName(i)
+	where := " WHERE id = " + strconv.FormatInt(row.id, 10) + " RETURNING id, a, b, g"
+
+	// Step 1: non-NULL values including canonicalization forms (-0.0e0, 1.0, +09:00).
+	row.u = g.newU(tb, row)
+	row.a, row.s = g.newAS(tb, row)
+	step1 := " SET a = " + row.a + ", b = 2, s = " + row.s + ", u = " + row.u +
+		", d = 1.0, f = -0.0e0, ts = TIMESTAMP '2026-01-15T09:00:00+09:00', dt = DATE '2026-01-15', iv = INTERVAL '1 day'" +
+		", uu = UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', by = X'00ff', ok = TRUE, u64 = CAST('18446744073709551615' AS UINT64)" +
+		", tags = ARRAY[1, 2], names = ARRAY['a', 'b']" + where
+
+	// Step 2: transition nullable columns to NULL (including g via b = NULL) and Arrays to ARRAY[].
+	step2 := " SET b = NULL, s = NULL, u = NULL, d = NULL, f = NULL, ts = NULL, dt = NULL, iv = NULL, uu = NULL, by = NULL, ok = NULL, u64 = NULL" +
+		", tags = CAST(ARRAY[] AS Array(INT64)), names = CAST(ARRAY[] AS Array(STRING))" + where
+
+	// Step 3: transition back to fresh non-NULL values with alternate canonical forms.
+	row.u = g.newU(tb, row)
+	row.a, row.s = g.newAS(tb, row)
+	step3 := " SET a = " + row.a + ", b = " + g.bValue() + ", s = " + row.s + ", u = " + row.u +
+		", d = 1.00, f = 0e0, ts = TIMESTAMP '2026-01-15T00:00:00Z', dt = " + g.typedValue(dateKind) +
+		", iv = INTERVAL '24 hours', uu = " + g.typedValue(uuidKind) + ", by = " + g.typedValue(bytesKind) +
+		", ok = " + g.typedValue(boolKind) + ", u64 = " + g.typedValue(uint64Kind) +
+		", tags = ARRAY[2], names = ARRAY['b']" + where
+
+	return []Twin{
+		{Indexed: "UPDATE " + name[0] + step1, Plain: "UPDATE " + name[1] + step1},
+		{Indexed: "UPDATE " + name[0] + step2, Plain: "UPDATE " + name[1] + step2},
+		{Indexed: "UPDATE " + name[0] + step3, Plain: "UPDATE " + name[1] + step3},
+	}
 }
 
 // source is a read of a table that expressions read: the name that
 // qualifies its columns, and the index of the table.
 type source struct {
-	q     pair
-	table int
+	q           pair
+	table       int
+	crossTenant bool
 }
 
 // operand is an expression of a column of a read, or of a column at the
 // end of a path from it.
 type operand struct {
 	text pair
-	col  icol
+	// tenantQual is the alias whose tenant_id scopes links followed from this
+	// operand in a cross-tenant query on TENANT KEY tables.
+	tenantQual string
+	col        icol
 	// link is the link that the operand is, or nil.
 	link *ilink
 	// keyOf is the index of the table whose primary key the operand
@@ -517,12 +998,16 @@ func (g *IndexGen) alias() string {
 
 // own returns the operands of the columns of the read src itself.
 func (g *IndexGen) own(src source) []operand {
+	tq := ""
+	if src.crossTenant {
+		tq = src.q[1]
+	}
 	var out []operand
 	for _, c := range icols {
-		out = append(out, operand{text: cat(src.q, both("."+c.name)), col: c, keyOf: src.table})
+		out = append(out, operand{text: cat(src.q, both("."+c.name)), tenantQual: tq, col: c, keyOf: src.table})
 	}
 	for _, l := range g.tables[src.table].links {
-		out = append(out, operand{text: cat(src.q, both("."+l.name)), col: icol{name: l.name, kind: intKind, null: l.null}, link: &l, keyOf: l.target})
+		out = append(out, operand{text: cat(src.q, both("."+l.name)), tenantQual: tq, col: icol{name: l.name, kind: intKind, null: l.null}, link: &l, keyOf: l.target})
 	}
 	return out
 }
@@ -533,11 +1018,16 @@ func (g *IndexGen) own(src source) []operand {
 func (g *IndexGen) follow(op operand, c icol) operand {
 	z := g.alias()
 	target := g.tableName(op.link.target)
+	tenantCond := ""
+	if op.tenantQual != "" {
+		tenantCond = " AND " + z + ".tenant_id = " + op.tenantQual + ".tenant_id"
+	}
 	out := operand{
-		text:     pair{op.text[0] + "." + c.name, "(SELECT " + z + "." + c.name + " FROM " + target[1] + " AS " + z + " WHERE " + z + ".id = " + op.text[1] + ")"},
-		col:      c,
-		keyOf:    op.link.target,
-		nullPath: op.nullPath || op.link.null,
+		text:       pair{op.text[0] + "." + c.name, "(SELECT " + z + "." + c.name + " FROM " + target[1] + " AS " + z + " WHERE " + z + ".id = " + op.text[1] + tenantCond + ")"},
+		tenantQual: op.tenantQual,
+		col:        c,
+		keyOf:      op.link.target,
+		nullPath:   op.nullPath || op.link.null,
 	}
 	if op.link.null {
 		out.col.null = true
@@ -551,12 +1041,28 @@ func (g *IndexGen) follow(op operand, c icol) operand {
 // empty Array, and the subquery that takes its place gives NULL.
 func (g *IndexGen) operand(src source) operand {
 	ops := g.own(src)
-	op := pick(g.gen(), ops)
+	// Balance core columns (id, a, b, s, u, g, tags, names, links) against the
+	// 9 typed scalar columns so every key kind and every comparable type gets
+	// frequent coverage.
+	var core, typed []operand
+	for _, op := range ops {
+		if op.link != nil || op.col.kind == intKind || op.col.kind == stringKind || op.col.kind.isArray() {
+			core = append(core, op)
+		} else {
+			typed = append(typed, op)
+		}
+	}
+	var op operand
+	if len(typed) > 0 && g.r.IntN(3) == 0 {
+		op = pick(g.gen(), typed)
+	} else {
+		op = pick(g.gen(), core)
+	}
 	for hops := 0; op.link != nil && hops < 2 && g.r.IntN(3) == 0; hops++ {
 		target := g.tables[op.link.target]
 		var next []operand
 		for _, c := range icols {
-			if (c.kind == intsKind || c.kind == stringsKind) && (op.nullPath || op.link.null) {
+			if c.kind.isArray() && (op.nullPath || op.link.null) {
 				continue
 			}
 			next = append(next, g.follow(op, c))
@@ -588,6 +1094,24 @@ func (g *IndexGen) constant(op operand) string {
 	switch op.col.kind {
 	case stringKind:
 		return g.gen().of(istrings)
+	case decimalKind:
+		return g.gen().of(idecimalQuery)
+	case floatKind:
+		return g.gen().of(ifloatQuery)
+	case timestampKind:
+		return g.gen().of(itimestampValues)
+	case dateKind:
+		return g.gen().of(idateValues)
+	case intervalKind:
+		return g.gen().of(iintervalValues)
+	case uuidKind:
+		return g.gen().of(iuuidValues)
+	case bytesKind:
+		return g.gen().of(ibytesValues)
+	case boolKind:
+		return g.gen().of(iboolValues)
+	case uint64Kind:
+		return g.gen().of(iuint64Vals)
 	case intsKind:
 		return strconv.Itoa(g.r.IntN(6) - 1)
 	case stringsKind:
@@ -665,7 +1189,7 @@ func (g *IndexGen) boolExpr(src source, subDepth, boolDepth int) pair {
 // leafTerm returns a single predicate on an operand of src.
 func (g *IndexGen) leafTerm(src source) pair {
 	op := g.operand(src)
-	if op.col.kind == intsKind || op.col.kind == stringsKind {
+	if op.col.kind.isArray() {
 		x := op.text
 		switch g.r.IntN(5) {
 		case 0, 1:
@@ -722,22 +1246,26 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 		}
 		op := pick(g.gen(), links)
 		z := g.alias()
-		sub := source{q: both(z), table: op.link.target}
-		return cat(op.text, both(" IN (SELECT "+z+".id FROM "), g.tableName(op.link.target), both(" AS "+z+" WHERE "), g.where(sub, depth), both(")")), true
+		sub := source{q: both(z), table: op.link.target, crossTenant: src.crossTenant}
+		subWhere := g.where(sub, depth)
+		if src.crossTenant {
+			subWhere = cat(subWhere, pair{"", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
+		}
+		return cat(op.text, both(" IN (SELECT "+z+".id FROM "), g.tableName(op.link.target), both(" AS "+z+" WHERE "), subWhere, both(")")), true
 	case 1:
 		var cols []operand
 		for _, op := range own {
-			if (op.col.kind == intKind || op.col.kind == stringKind) && op.link == nil {
+			if !op.col.kind.isArray() && op.link == nil {
 				cols = append(cols, op)
 			}
 		}
 		op := pick(g.gen(), cols)
 		z := g.alias()
 		other := g.r.IntN(len(g.tables))
-		sub := source{q: both(z), table: other}
-		col := "s"
+		sub := source{q: both(z), table: other, crossTenant: src.crossTenant}
+		col := op.col.name
 		if op.col.kind == intKind {
-			col = g.gen().one("a", "b", "u")
+			col = g.gen().one("a", "b", "u", "g")
 		}
 		return cat(op.text, both(" IN (SELECT "+z+"."+col+" FROM "), g.tableName(other), both(" AS "+z+" WHERE "), g.where(sub, depth), both(")")), true
 	}
@@ -746,8 +1274,11 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 		return pair{}, false
 	}
 	z := g.alias()
-	sub := source{q: both(z), table: child.table}
+	sub := source{q: both(z), table: child.table, crossTenant: src.crossTenant}
 	cond := cat(both(z+"."+child.link+" = "), src.q, both(".id"))
+	if src.crossTenant {
+		cond = cat(cond, pair{"", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
+	}
 	if g.r.IntN(2) == 0 {
 		cond = cat(cond, both(" AND "), g.where(sub, depth))
 	}
@@ -784,8 +1315,11 @@ func (g *IndexGen) child(src source) (childLink, bool) {
 func (g *IndexGen) item(src source) pair {
 	if child, ok := g.child(src); ok && g.r.IntN(4) == 0 {
 		z := g.alias()
-		sub := source{q: both(z), table: child.table}
+		sub := source{q: both(z), table: child.table, crossTenant: src.crossTenant}
 		cond := cat(both(z+"."+child.link+" = "), src.q, both(".id"))
+		if src.crossTenant {
+			cond = cat(cond, pair{"", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
+		}
 		if g.r.IntN(2) == 0 {
 			return cat(both("ARRAY(SELECT "+z+".id FROM "), g.tableName(child.table), both(" AS "+z+" WHERE "), cond, both(" ORDER BY "+z+".id)"))
 		}
@@ -798,10 +1332,25 @@ func (g *IndexGen) item(src source) pair {
 // paths, and at times ORDER BY (covering ASC, DESC, NULLS FIRST, NULLS LAST)
 // with or without LIMIT.
 func (g *IndexGen) Query() Twin {
+	return g.query(false)
+}
+
+// CrossTenantQuery returns a query of one TENANT KEY table intended for a
+// cross-tenant Query (no tenant ID on the request). It includes t.tenant_id
+// in the SELECT list and in the ORDER BY tie-breaker so cross-tenant row
+// ordering is deterministic when Ordered is true.
+func (g *IndexGen) CrossTenantQuery() Twin {
+	return g.query(true)
+}
+
+func (g *IndexGen) query(crossTenant bool) Twin {
 	g.names = 0
 	i := g.r.IntN(len(g.tables))
-	src := source{q: both("t"), table: i}
+	src := source{q: both("t"), table: i, crossTenant: crossTenant}
 	items := []pair{both("t.id")}
+	if crossTenant {
+		items = []pair{both("t.tenant_id"), both("t.id")}
+	}
 	for range 1 + g.r.IntN(3) {
 		items = append(items, g.item(src))
 	}
@@ -819,14 +1368,14 @@ func (g *IndexGen) Query() Twin {
 		for range numKeys {
 			var key pair
 			if g.r.IntN(4) < 3 {
-				key = both("t." + g.gen().one("a", "b", "s", "u", "id"))
+				key = both("t." + g.gen().one("a", "b", "s", "u", "g", "id", "d", "f", "ts", "dt", "iv", "uu", "by", "ok", "u64"))
 			} else {
 				for {
 					op := g.operand(src)
 					if op.link != nil {
 						op = keyStep(op)
 					}
-					if op.col.kind == intKind || op.col.kind == stringKind {
+					if !op.col.kind.isArray() {
 						key = op.text
 						break
 					}
@@ -835,6 +1384,9 @@ func (g *IndexGen) Query() Twin {
 			dir := g.gen().one("", " ASC", " DESC")
 			nulls := g.gen().one("", " NULLS FIRST", " NULLS LAST")
 			orderParts = append(orderParts, cat(key, both(dir+nulls)))
+		}
+		if crossTenant {
+			orderParts = append(orderParts, both("t.tenant_id ASC"))
 		}
 		orderParts = append(orderParts, both("t.id"+g.gen().one("", " ASC", " DESC")))
 		q = cat(q, both(" ORDER BY "), joined(", ", orderParts))
@@ -859,7 +1411,8 @@ type PaginatedTwin struct {
 
 // PaginatedQuery returns a single-table SELECT with ORDER BY (and no LIMIT)
 // covering ASC/DESC, NULLS FIRST/LAST, single and multi-column keys, nullable
-// and non-nullable columns, indexed and unindexed columns, and PK auto-completion.
+// and non-nullable columns, all comparable scalar types, STORED generated
+// columns, indexed and unindexed columns, and PK auto-completion.
 func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 	g.names = 0
 	i := g.r.IntN(len(g.tables))
@@ -885,6 +1438,16 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 		{both("t.b"), "b"},
 		{both("t.s"), "s"},
 		{both("t.u"), "u"},
+		{both("t.g"), "g"},
+		{both("t.d"), "d"},
+		{both("t.f"), "f"},
+		{both("t.ts"), "ts"},
+		{both("t.dt"), "dt"},
+		{both("t.iv"), "iv"},
+		{both("t.uu"), "uu"},
+		{both("t.by"), "by"},
+		{both("t.ok"), "ok"},
+		{both("t.u64"), "u64"},
 	}
 	for _, l := range tb.links {
 		candidates = append(candidates, orderCol{pair{"t." + l.name + ".id", "t." + l.name}, l.name})

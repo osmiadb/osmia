@@ -45,6 +45,32 @@ type acol struct {
 	extra []string
 }
 
+// appendStrings and appendExtraStrings exercise short strings alongside strings
+// at and past the 64-byte zone-map truncation boundary (63 B, 64 B, 65 B, and
+// 96 B sharing a 64-byte prefix with differing suffixes), so columnar min/max
+// truncation and Binary Fuse Filter skipping are both covered.
+var (
+	appendPrefix63 = strings.Repeat("p", 63)
+	appendPrefix64 = strings.Repeat("p", 64)
+	appendPrefix95 = appendPrefix64 + strings.Repeat("x", 31)
+	appendStrings  = []string{
+		"''", "'a'", "'b'", "'ab'", "'B'",
+		"'" + appendPrefix63 + "'",
+		"'" + appendPrefix64 + "'",
+		"'" + appendPrefix64 + "a'",
+		"'" + appendPrefix64 + "m'",
+		"'" + appendPrefix95 + "1'",
+		"'" + appendPrefix95 + "9'",
+	}
+	appendExtraStrings = []string{
+		"'zz'",
+		"'" + appendPrefix64 + "b'",
+		"'" + appendPrefix64 + "z'",
+		"'" + appendPrefix95 + "5'",
+		"'" + strings.Repeat("q", 70) + "'",
+	}
+)
+
 // The columns of the generated tables. at is the TIME INDEX. n has a
 // DEFAULT, and g is a STORED column of k. Each table also has the tenant
 // column tenant_id when it has a TENANT KEY.
@@ -53,7 +79,7 @@ var (
 	acols = []acol{
 		{name: "k", typ: "INT64", consts: []string{"-2", "-1", "0", "1", "2", "3", "4"}, extra: []string{"-5", "9"}},
 		{name: "b", typ: "INT64", null: true, consts: intRange(0, 24), extra: []string{"-1", "30"}},
-		{name: "s", typ: "STRING", null: true, consts: istrings, extra: []string{"'zz'"}},
+		{name: "s", typ: "STRING", null: true, consts: appendStrings, extra: appendExtraStrings},
 		{name: "f", typ: "FLOAT64", consts: []string{"-1.5e0", "0e0", "2.5e-1", "2e0", "3.75e0"}, extra: []string{"-9e0", "1e1"}},
 		{name: "e", typ: "TIMESTAMP", consts: []string{"TIMESTAMP '2025-12-31T23:00:00Z'", "TIMESTAMP '2026-01-01T00:00:00Z'", "TIMESTAMP '2026-06-15T12:30:00Z'"}, extra: []string{"TIMESTAMP '2020-01-01T00:00:00Z'"}},
 		{name: "ok", typ: "BOOL", consts: []string{"TRUE", "FALSE"}},
@@ -98,6 +124,9 @@ func NewAppendOnlyGen(r *rand.Rand) *AppendOnlyGen {
 		cols := slices.Clone(indexable)
 		r.Shuffle(len(cols), func(i, j int) { cols[i], cols[j] = cols[j], cols[i] })
 		tb.indexes = cols[:2+r.IntN(len(cols)-1)]
+		if !slices.Contains(tb.indexes, "s") {
+			tb.indexes = append(tb.indexes, "s")
+		}
 		slices.Sort(tb.indexes)
 	}
 	return g

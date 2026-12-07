@@ -143,6 +143,7 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 		if err := u.checks.Apply(r.tx, r.acct, t, of, access.Change{New: &row, N: n}); err != nil {
 			return false, err
 		}
+		r.forget()
 		return true, u.add(r, p, row)
 	}
 	set := p.OnConflict.Update
@@ -179,6 +180,7 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 	if err := u.checks.Apply(r.tx, r.acct, t, of, access.Change{Old: &old, New: &next, N: n}); err != nil {
 		return false, err
 	}
+	r.forget()
 	return false, u.add(r, p, next)
 }
 

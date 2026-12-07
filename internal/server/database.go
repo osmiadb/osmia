@@ -158,7 +158,6 @@ func toEmit(e *osmiav1.EmitMutation) (queryprocessor.Emit, error) {
 	out := queryprocessor.Emit{
 		Stream:      e.GetStream(),
 		Type:        e.GetType(),
-		Tenant:      e.GetTenant(),
 		OrderingKey: e.GetOrderingKey(),
 		Payload:     e.GetPayload(),
 		Name:        e.GetName(),

@@ -88,7 +88,7 @@ func tenantRequests() []txOp {
 		opTruncatePlain:    in("", Step{SQL: "TRUNCATE TABLE t0"}, marker(markerTruncatePlain)),
 		opQueryEveryTenant: {method: MethodQuery, steps: []Step{selectAll("tn0")}},
 		opInsertInB:        in(tenantB, insert("tn0", row(6, markerInsertInB)), markerIn(tenantB, markerInsertInB)),
-		opTruncateForB:     in(tenantB, Step{SQL: "TRUNCATE TABLE tn0 FOR TENANT ?", Params: []Value{StringValue(tenantB)}}, markerIn(tenantB, markerTruncateForB)),
+		opTruncateForB:     in(tenantB, Step{SQL: "TRUNCATE TABLE tn0"}, markerIn(tenantB, markerTruncateForB)),
 		opPurgeA:           in(tenantA, Step{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tenantA)}}, markerIn(tenantA, markerPurgeA)),
 		opQueryAfterPurge:  {method: MethodQuery, steps: []Step{selectAll("tn0")}},
 	}

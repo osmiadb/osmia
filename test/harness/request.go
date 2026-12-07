@@ -94,7 +94,6 @@ type Request struct {
 type Emit struct {
 	Stream         string            `json:"stream"`
 	Type           string            `json:"type"`
-	Tenant         string            `json:"tenant,omitempty"`
 	OrderingKey    string            `json:"ordering_key,omitempty"`
 	Headers        map[string]string `json:"headers,omitempty"`
 	Payload        []byte            `json:"payload,omitempty"`
@@ -120,7 +119,7 @@ type EmitResult struct {
 func protoEmits(emits []Emit) []*osmiav1.EmitMutation {
 	out := make([]*osmiav1.EmitMutation, len(emits))
 	for i, e := range emits {
-		m := &osmiav1.EmitMutation{Stream: e.Stream, Type: e.Type, Tenant: e.Tenant, OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload, Name: e.Name}
+		m := &osmiav1.EmitMutation{Stream: e.Stream, Type: e.Type, OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload, Name: e.Name}
 		switch {
 		case e.VisibleAt != nil:
 			m.Visibility = &osmiav1.EmitMutation_VisibleAt{VisibleAt: timestamppb.New(*e.VisibleAt)}

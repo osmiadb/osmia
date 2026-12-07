@@ -73,10 +73,6 @@ type DropStream struct {
 // TruncateStream is a TRUNCATE STREAM.
 type TruncateStream struct {
 	Stream Stream
-	// Tenant is the tenant ID of FOR TENANT, or nil when the statement has
-	// no FOR TENANT. NoTenant is true for FOR NO TENANT.
-	Tenant   *Expr
-	NoTenant bool
 }
 
 // Emit is an EMIT, which emits one event for each row of Query.
@@ -84,15 +80,14 @@ type Emit struct {
 	Nested
 	Stream Stream
 	// Query gives the parts of the events: one row for each event, with
-	// the value of TYPE, then the values of TENANT and of ORDERING KEY when
-	// the statement writes them, then the value of each header in the
-	// order of Headers, then the value of PAYLOAD, then the time of VISIBLE
-	// AT or the period of VISIBLE AFTER, and last the value of NAMED, when
-	// the statement writes them. A statement with no FROM has one row.
+	// the value of TYPE, then the value of ORDERING KEY when the statement
+	// writes it, then the value of each header in the order of Headers,
+	// then the value of PAYLOAD, then the time of VISIBLE AT or the period
+	// of VISIBLE AFTER, and last the value of NAMED, when the statement
+	// writes them. A statement with no FROM has one row.
 	Query *Query
-	// HasTenant and HasOrderingKey say that the statement writes TENANT and
-	// ORDERING KEY.
-	HasTenant, HasOrderingKey bool
+	// HasOrderingKey says that the statement writes ORDERING KEY.
+	HasOrderingKey bool
 	// Headers are the names of the headers that the statement writes.
 	Headers []string
 	// Visible says when the events become visible. Named says that the
@@ -355,31 +350,16 @@ func (b *binder) bindDropStream(s *syntax.DropStream) (Statement, error) {
 	return &DropStream{Namespace: ns, Name: s.Name.Name.Name, Full: nsName + "." + s.Name.Name.Name, ID: def.ID, Cascade: s.Cascade}, nil
 }
 
-// bindTruncateStream binds TRUNCATE STREAM <stream> [FOR { TENANT
-// <expression> | NO TENANT }]. The statement only uses the definition of
-// the Stream. A transaction with a tenant ID truncates the events of its
-// tenant, so FOR NO TENANT fails with TENANT_MISMATCH, and FOR TENANT with
-// another tenant ID fails when it runs. A transaction without one truncates
-// the events with no tenant, so FOR TENANT fails with INVALID_REQUEST.
+// bindTruncateStream binds TRUNCATE STREAM <stream>. The statement only uses
+// the definition of the Stream. It truncates the events of the tenant of the
+// transaction, or the events with no tenant in a transaction without a
+// tenant ID.
 func (b *binder) bindTruncateStream(s *syntax.TruncateStream) (Statement, error) {
 	st, err := b.useStream(s.Stream)
 	if err != nil {
 		return nil, err
 	}
-	_, tenanted := b.tenant.Get()
-	switch {
-	case tenanted && s.NoTenant:
-		return nil, dberr.New(reasons.TenantMismatch, "TRUNCATE STREAM with FOR NO TENANT names the events with no tenant, and a transaction with a tenant ID truncates only the events of its tenant")
-	case !tenanted && s.Tenant != nil:
-		return nil, dberr.New(reasons.InvalidRequest, "a transaction without a tenant ID cannot truncate the events of a tenant; specify the tenant ID on the request")
-	}
-	out := &TruncateStream{Stream: st, NoTenant: s.NoTenant}
-	if s.Tenant != nil {
-		if out.Tenant, err = b.tenantID(s.Tenant, "FOR TENANT"); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
+	return &TruncateStream{Stream: st}, nil
 }
 
 // The positions of the columns of an event that the commit gives.
@@ -396,10 +376,10 @@ const receiptColumn = "receipt"
 // query: the query has the FROM, the WHERE, and the ORDER BY of the
 // statement, and gives one row for each event. TYPE, ORDERING KEY, NAMED,
 // and the values of the headers take STRING, PAYLOAD takes BYTES, VISIBLE
-// AT takes TIMESTAMP, VISIBLE AFTER takes INTERVAL, and TENANT takes a
-// tenant ID, as FOR TENANT does. The names of the headers are string
-// literals, and two headers of one name fail with INVALID_REQUEST. ON
-// CONFLICT is REJECT when the statement does not write it.
+// AT takes TIMESTAMP, and VISIBLE AFTER takes INTERVAL. The names of the
+// headers are string literals, and two headers of one name fail with
+// INVALID_REQUEST. ON CONFLICT is REJECT when the statement does not write
+// it.
 func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	st, err := b.useStream(s.Stream)
 	if err != nil {
@@ -409,15 +389,11 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	str, bytesType := types.Of(types.String), types.Of(types.Bytes)
 	items := []*syntax.SelectItem{{At: s.Type.Pos(), Expr: s.Type}}
 	targets := []types.Type{str}
-	if s.Tenant != nil {
-		items = append(items, &syntax.SelectItem{At: s.Tenant.Pos(), Expr: s.Tenant})
-		targets = append(targets, str)
-	}
 	if s.OrderingKey != nil {
 		items = append(items, &syntax.SelectItem{At: s.OrderingKey.Pos(), Expr: s.OrderingKey})
 		targets = append(targets, str)
 	}
-	out := &Emit{Stream: st, HasTenant: s.Tenant != nil, HasOrderingKey: s.OrderingKey != nil}
+	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil}
 	for _, h := range s.Headers {
 		for _, seen := range out.Headers {
 			if seen == h.Name.Text {
@@ -483,11 +459,6 @@ func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error
 	}
 	if err := check("TYPE", types.String); err != nil {
 		return err
-	}
-	if s.Tenant != nil {
-		if err := check("TENANT", types.String, types.UUID, types.Int64); err != nil {
-			return err
-		}
 	}
 	if s.OrderingKey != nil {
 		if err := check("ORDERING KEY", types.String); err != nil {

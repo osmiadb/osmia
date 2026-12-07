@@ -265,9 +265,6 @@ type Delete struct {
 // TruncateTable is a TRUNCATE TABLE.
 type TruncateTable struct {
 	Table Table
-	// Tenant is the tenant ID of FOR TENANT, or nil when the statement has
-	// no FOR TENANT. The table then has a tenant column.
-	Tenant *Expr
 }
 
 // PurgeTenant is a PURGE TENANT.

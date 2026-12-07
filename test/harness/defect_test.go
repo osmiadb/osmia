@@ -376,10 +376,9 @@ func TestRunFaultsReportsAStreamOverItsLimits(t *testing.T) {
 
 // TestRunFaultsReportsAStreamThatIgnoresItsTenant runs clock jumps with a
 // defect of the statements: an event of a transaction with a tenant ID gets
-// the tenant of its TENANT clause, or no tenant without one, and a read of a
-// Stream with a tenant ID reads the events of every tenant of its shard. The
-// events of the setup of each tenant leave out TENANT, so the entry of the
-// setup appends events of no tenant, and the history check reports TN-1.
+// no tenant, and a read of a Stream with a tenant ID reads the events of
+// every tenant of its shard. The entry of the setup of each tenant appends
+// events of no tenant, and the history check reports TN-1.
 func TestRunFaultsReportsAStreamThatIgnoresItsTenant(t *testing.T) {
 	runDefectOf(t, "stream_ignores_tenant", ofInvariant("TN-1"), harness.Size{ClockJumps: 3}, serverClockJumps)
 }

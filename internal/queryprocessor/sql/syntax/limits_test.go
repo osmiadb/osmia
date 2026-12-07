@@ -81,9 +81,6 @@ var nestings = map[string]func(n int) string{
 	"EMIT": func(n int) string {
 		return "EMIT INTO s TYPE 1 PAYLOAD " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n)
 	},
-	"TRUNCATE STREAM": func(n int) string {
-		return "TRUNCATE STREAM s FOR TENANT " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n)
-	},
 	"mixed": func(n int) string {
 		var b, e strings.Builder
 		b.WriteString("SELECT ")
@@ -172,7 +169,7 @@ var joins = map[string]func(n int) string{
 	"EXPLAIN":           func(n int) string { return "EXPLAIN SELECT " + nest(n-3, "1") + items },
 	// Each expression of an EMIT runs for each row that its FROM reads.
 	"the clauses of EMIT before FROM": func(n int) string {
-		return "EMIT INTO s TYPE 1 TENANT 1 ORDERING KEY 1 HEADERS ('h' = ((1))) PAYLOAD " + nest(n-2, "1") + " VISIBLE AT ((1)) NAMED ((1))" + items
+		return "EMIT INTO s TYPE 1 ORDERING KEY 1 HEADERS ('h' = ((1))) PAYLOAD " + nest(n-2, "1") + " VISIBLE AT ((1)) NAMED ((1))" + items
 	},
 	"the HEADERS of EMIT": func(n int) string {
 		return "EMIT INTO s TYPE 1 HEADERS ('h' = " + nest(n-3, "1") + ") PAYLOAD 1" + items

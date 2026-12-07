@@ -384,11 +384,11 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 				sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t2', 1)"),
 				sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 10, 1)"),
 			)
-			cl.batchIn(t, "t1", sqlStep("TRUNCATE TABLE invoices FOR TENANT 't1'"), sqlStep("TRUNCATE TABLE customers FOR TENANT 't1'"))
-			cl.failsIn(t, "t2", wantLinked("invoices.customer"), sqlStep("TRUNCATE TABLE customers FOR TENANT 't2'"))
+			cl.batchIn(t, "t1", sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
+			cl.failsIn(t, "t2", wantLinked("invoices.customer"), sqlStep("TRUNCATE TABLE customers"))
 			cl.batchIn(t, "t2", sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"), sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t1', 10, 1)"),
-				sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers FOR TENANT 't1'"))
+				sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
 			cl.checkQueryIn(t, "", "SELECT id FROM customers", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, nil, false)
 		},
 	})

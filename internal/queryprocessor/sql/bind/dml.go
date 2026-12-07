@@ -240,26 +240,14 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	return out, nil
 }
 
-// bindTruncateTable binds TRUNCATE TABLE <table> [FOR TENANT <expression>].
-// The statement only uses the definition of the table, as DELETE does. FOR
-// TENANT fails with INVALID_REQUEST on a table without TENANT KEY.
+// bindTruncateTable binds TRUNCATE TABLE <table>. The statement only uses
+// the definition of the table, as DELETE does.
 func (b *binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
 	t, err := b.useTable(s.Table)
 	if err != nil {
 		return nil, err
 	}
-	out := &TruncateTable{Table: t}
-	if s.Tenant == nil {
-		return out, nil
-	}
-	if !t.Def.HasTenant() {
-		//msgcheck:allow the name of a table is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has no TENANT KEY, so TRUNCATE TABLE cannot name a tenant with FOR TENANT", t.Name))
-	}
-	if out.Tenant, err = b.tenantID(s.Tenant, "FOR TENANT"); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return &TruncateTable{Table: t}, nil
 }
 
 // bindPurgeTenant binds PURGE TENANT <expression>.

@@ -29,15 +29,13 @@ func TestStreamStatements(t *testing.T) {
 
 		// TRUNCATE STREAM.
 		{"TRUNCATE STREAM domain_events", "(truncate-stream domain_events)"},
-		{"truncate stream app.e for tenant ?", "(truncate-stream app.e (for-tenant ?0))"},
-		{"TRUNCATE STREAM e FOR TENANT 'tenant_42'", "(truncate-stream e (for-tenant 'tenant_42'))"},
-		{"TRUNCATE STREAM e FOR NO TENANT;", "(truncate-stream e for-no-tenant)"},
+		{"truncate stream app.e;", "(truncate-stream app.e)"},
 
 		// EMIT.
 		{"EMIT INTO s TYPE 'a' PAYLOAD ?", "(emit s (type 'a') (payload ?0))"},
 		{
-			"emit into app.s type ? tenant ? ordering key 'order:7' headers ('traceparent' = ?, 'source' = 'billing') payload CAST(? AS BYTES) returning event_id, seq AS n",
-			"(emit app.s (type ?0) (tenant ?1) (ordering-key 'order:7') (headers 'traceparent' = ?2, 'source' = 'billing') (payload (cast ?3 BYTES)) (returning [event_id, seq as n]))",
+			"emit into app.s type ? ordering key 'order:7' headers ('traceparent' = ?, 'source' = 'billing') payload CAST(? AS BYTES) returning event_id, seq AS n",
+			"(emit app.s (type ?0) (ordering-key 'order:7') (headers 'traceparent' = ?1, 'source' = 'billing') (payload (cast ?2 BYTES)) (returning [event_id, seq as n]))",
 		},
 		{
 			"EMIT INTO t TYPE 'x' PAYLOAD p VISIBLE AT NOW() + INTERVAL '1 hour'",
@@ -73,12 +71,12 @@ func TestStreamStatements(t *testing.T) {
 		// The words of the Stream statements are not reserved: each is a
 		// name where the grammar does not expect it.
 		{
-			"EMIT INTO stream TYPE type TENANT tenant ORDERING KEY key HEADERS ('a' = headers) PAYLOAD payload VISIBLE AT visible NAMED named ON CONFLICT IGNORE FROM ordering WHERE at = after RETURNING conflict, ignore, reject, no, set",
-			"(emit stream (type type) (tenant tenant) (ordering-key key) (headers 'a' = headers) (payload payload) (visible-at visible (named named) on-conflict-ignore) (from ordering) (where (= at after)) (returning [conflict, ignore, reject, no, set]))",
+			"EMIT INTO stream TYPE type ORDERING KEY key HEADERS ('a' = headers) PAYLOAD payload VISIBLE AT visible NAMED named ON CONFLICT IGNORE FROM ordering WHERE at = after RETURNING conflict, ignore, reject, no, set",
+			"(emit stream (type type) (ordering-key key) (headers 'a' = headers) (payload payload) (visible-at visible (named named) on-conflict-ignore) (from ordering) (where (= at after)) (returning [conflict, ignore, reject, no, set]))",
 		},
 		{"CREATE STREAM stream (set = 1, no = NULL)", "(create-stream stream (settings set = 1, no = NULL))"},
 		{"ALTER STREAM set SET (stream = 1)", "(alter-stream set (settings stream = 1))"},
-		{"TRUNCATE STREAM stream FOR TENANT tenant", "(truncate-stream stream (for-tenant tenant))"},
+		{"TRUNCATE STREAM stream", "(truncate-stream stream)"},
 		{"TRUNCATE TABLE stream", "(truncate-table stream)"},
 		{"DROP STREAM emit", "(drop-stream emit)"},
 		{
@@ -122,11 +120,8 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"DROP STREAM", "", "expected the name of a stream, found the end of the statement"},
 		{"DROP STREAM s RESTRICT", "RESTRICT", "expected the end of the statement, found a name"},
 		{"TRUNCATE STREAM", "", "expected the name of a stream, found the end of the statement"},
-		{"TRUNCATE STREAM s FOR", "", "expected TENANT or NO TENANT, found the end of the statement"},
-		{"TRUNCATE STREAM s FOR ALL", "ALL", "expected TENANT or NO TENANT, found a reserved word"},
-		{"TRUNCATE STREAM s FOR NO", "", "expected TENANT, found the end of the statement"},
-		{"TRUNCATE STREAM s FOR NO TENANT 'secret'", "'secret'", "expected the end of the statement, found a string literal"},
-		{"TRUNCATE STREAM s FOR TENANT", "", "expected an expression, found the end of the statement"},
+		{"TRUNCATE STREAM s FOR TENANT 'a'", "FOR", "expected the end of the statement, found a reserved word"},
+		{"TRUNCATE STREAM s FOR NO TENANT", "FOR", "expected the end of the statement, found a reserved word"},
 		{"EMIT", "", "expected INTO, found the end of the statement"},
 		{"EMIT orders TYPE 'a' PAYLOAD p", "orders", "expected INTO, found a name"},
 		{"EMIT INTO TYPE 'a' PAYLOAD p", "'a'", "expected TYPE, found a string literal"},
@@ -135,6 +130,7 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"EMIT INTO s TYPE 'a' PAYLOAD", "", "expected an expression, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' ORDERING k PAYLOAD p", "k", "expected KEY, found a name"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p TENANT t", "TENANT", "expected the end of the statement, found a name"},
+		{"EMIT INTO s TYPE 'a' TENANT 't' PAYLOAD p", "TENANT", "expected PAYLOAD, found a name"},
 		{"EMIT INTO s TYPE 'a' HEADERS (traceparent = 'x') PAYLOAD p", "traceparent", "expected the name of a header as a string literal, found a name"},
 		{`EMIT INTO s TYPE 'a' HEADERS ("traceparent" = 'x') PAYLOAD p`, `"traceparent"`, "expected the name of a header as a string literal, found a quoted name"},
 		{"EMIT INTO s TYPE 'a' HEADERS (? = 'x') PAYLOAD p", "?", "expected the name of a header as a string literal, found a parameter"},
@@ -171,7 +167,7 @@ func TestStreamStatementErrors(t *testing.T) {
 // TestStreamPositions checks the offsets of the nodes of the Stream
 // statements, which an error of a later stage reports in sqlOffset.
 func TestStreamPositions(t *testing.T) {
-	const emit = "EMIT INTO app.s TYPE ? TENANT 't' ORDERING KEY k HEADERS ('h1' = ?, 'h2' = 'v') PAYLOAD p VISIBLE AFTER d NAMED n FROM r WHERE w ORDER BY o RETURNING x"
+	const emit = "EMIT INTO app.s TYPE ? ORDERING KEY k HEADERS ('h1' = ?, 'h2' = 'v') PAYLOAD p VISIBLE AFTER d NAMED n FROM r WHERE w ORDER BY o RETURNING x"
 	parsed, err := Parse(emit)
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +179,7 @@ func TestStreamPositions(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := parsed.Statement.(*CreateStream)
-	const truncate = "TRUNCATE STREAM s FOR TENANT ?"
+	const truncate = "TRUNCATE STREAM s"
 	parsed, err = Parse(truncate)
 	if err != nil {
 		t.Fatal(err)
@@ -215,7 +211,6 @@ func TestStreamPositions(t *testing.T) {
 		{emit, e, "EMIT"},
 		{emit, e.Stream, "app.s"},
 		{emit, e.Type, "?"},
-		{emit, e.Tenant, "'t'"},
 		{emit, e.OrderingKey, "k "},
 		{emit, e.Headers[0].Name, "'h1'"},
 		{emit, e.Headers[0].Value, "?, 'h2'"},
@@ -237,8 +232,7 @@ func TestStreamPositions(t *testing.T) {
 		{alter, a, "ALTER"},
 		{alter, a.Settings[0].Value, "'REJECT'"},
 		{truncate, tr, "TRUNCATE"},
-		{truncate, tr.Stream, "s FOR"},
-		{truncate, tr.Tenant, "?"},
+		{truncate, tr.Stream, "s"},
 		{drop, d, "DROP"},
 		{drop, d.Name, "s"},
 		{cancel, ca, "CANCEL"},

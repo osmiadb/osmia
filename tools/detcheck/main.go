@@ -16,12 +16,16 @@
 // It skips test files. Outside internal/storage/statemachine and
 // internal/format, an async coordination goroutine or select may carry
 // //detcheck:allow with a reason on the line above or at the end of its line.
-// No allowance silences map iteration, non-deterministic marshaling, or
-// randomness.
+// Inside internal/adjudicator, explicit crypto/rand calls for leader-side
+// UUIDv7 and delivery tokens may also carry //detcheck:allow. No allowance
+// silences map iteration, non-deterministic marshaling, or math/rand.
 //
-// Run it on the packages of the State Machine and deterministic layers:
+// It also exports determinism requirements on interface methods invoked from
+// deterministic code and checks concrete-to-interface bindings across packages.
 //
-//	go run ./tools/detcheck ./internal/storage/statemachine/... ./internal/format/...
+// Run it on the packages of the State Machine, format, and Adjudicator:
+//
+//	go run ./tools/detcheck ./internal/storage/... ./internal/format/... ./internal/adjudicator/...
 //
 // To check the files of the test-only build, set GOFLAGS=-tags=osmiatest.
 // The exit code is 0 when it finds nothing, 3 when it reports a finding, and

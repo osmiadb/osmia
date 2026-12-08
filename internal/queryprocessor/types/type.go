@@ -151,7 +151,6 @@ func CheckMapValue(value Type) error {
 // syntaxError returns the SQL_SYNTAX error with the message msg, which is a
 // constant.
 func syntaxError(msg string) error {
-	//msgcheck:allow the callers pass constants
 	return dberr.New(reasons.SqlSyntax, msg)
 }
 

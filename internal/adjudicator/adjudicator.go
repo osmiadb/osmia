@@ -434,6 +434,7 @@ func (a *Adjudicator) CatalogLSN() logentry.LSN { return logentry.LSN(a.catalogL
 
 // lock takes the token of serial. It fails when ctx ends first.
 func (a *Adjudicator) lock(ctx context.Context) error {
+	//detcheck:allow serializes concurrent callers entering the adjudicator and honors caller context cancellation
 	select {
 	case a.serial <- struct{}{}:
 		return nil

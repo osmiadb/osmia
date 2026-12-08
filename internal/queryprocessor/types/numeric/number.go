@@ -1,6 +1,7 @@
 package numeric
 
 import (
+	"errors"
 	"math"
 	"math/big"
 	"math/bits"
@@ -246,7 +247,10 @@ func (n Number) Float64() (float64, error) {
 		return 0, outOfRange("the value is beyond the largest FLOAT64, about 1.8e+308")
 	}
 	if err != nil {
-		return 0, err
+		if f == 0 && errors.Is(err, strconv.ErrRange) {
+			return 0, nil
+		}
+		return 0, errors.New("the decimal number could not be parsed as FLOAT64")
 	}
 	if f == 0 {
 		// ParseFloat returns -0.0 for a negative number nearer to 0.0 than

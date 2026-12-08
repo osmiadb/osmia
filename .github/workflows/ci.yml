@@ -153,12 +153,14 @@ jobs:
           go run ./tools/doccheck -sql
         env:
           CGO_ENABLED: "0"
-      - name: Check that the state machine is deterministic
-        run: go run ./tools/detcheck ./internal/storage/... ./internal/format/...
-      - name: Check that the state machine of the test-only build is deterministic
-        run: go run ./tools/detcheck ./internal/storage/... ./internal/format/...
+      - name: Check that the state machine and adjudicator are deterministic
+        run: go run ./tools/detcheck ./internal/storage/... ./internal/format/... ./internal/adjudicator/...
+      - name: Check that the state machine and adjudicator of the test-only build are deterministic
+        run: go run ./tools/detcheck ./internal/storage/... ./internal/format/... ./internal/adjudicator/...
         env:
           GOFLAGS: -tags=osmiatest
+      - name: Run static analyzer and tool tests
+        run: go test -count=2 -shuffle=on ./tools/...
       - name: Check that test code writes no wait by hand
         run: go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...
       - name: Check that the test code of the test-only build writes no wait by hand
@@ -166,9 +168,7 @@ jobs:
         env:
           GOFLAGS: -tags=osmiatest
       - name: Check workflow action pinning, permissions, and script safety
-        run: |
-          go run ./tools/pincheck
-          go test -count=1 ./tools/pincheck
+        run: go run ./tools/pincheck
       # govulncheck reads the versions of the dependencies from the go.mod of
       # each module of the workspace, without the workspace: a user of a
       # module builds it with those versions.
@@ -223,13 +223,9 @@ jobs:
                   use:
                     - PACKAGE
       - name: Check the direction of the dependencies between the packages under internal
-        run: |
-          go run ./tools/archcheck
-          go test -count=1 ./tools/archcheck
+        run: go run ./tools/archcheck
       - name: Check the external module allowlists of the binary and Go modules
-        run: |
-          go run ./tools/depcheck
-          go test -count=1 ./tools/depcheck
+        run: go run ./tools/depcheck
       - name: Check that errors and log lines are built from no data value
         run: go run ./tools/msgcheck ./... ./api/go/... ./sdk/go/...
       - name: Check that errors and log lines of the test-only build are built from no data value
@@ -248,7 +244,7 @@ jobs:
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
-          args: --build-tags osmiatest ./...
+          args: --build-tags osmiatest ./... ./api/go/... ./sdk/go/...
           skip-cache: true
 
   test:
@@ -301,11 +297,12 @@ jobs:
         run: |
           case "${{ matrix.build }}" in
             release)
-              packages=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$')
-              go test -count=1 -shuffle=on $packages ;;
+              packages=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
+              go test -count=2 -shuffle=on $packages
+              go test -count=1 -shuffle=on ./test/harness ;;
             osmiatest-rest)
-              packages=$(go list -tags osmiatest ./cmd/... ./internal/... ./test/... | grep -v -e '/test/conformance$' -e '/test/harness$')
-              go test -count=1 -shuffle=on -tags osmiatest $packages ;;
+              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
+              go test -count=2 -shuffle=on -tags osmiatest $packages ;;
             osmiatest-harness-defects-a)
               go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
             osmiatest-harness-defects-b)
@@ -370,10 +367,10 @@ jobs:
           TAGS: ${{ matrix.tags }}
 
   # race runs the tests of the test-only build with the race detector, in
-  # three shards. It leaves out the tools, which are no part of the database,
-  # and the conformance tests: they build osmia without the race detector, so
-  # the race detector would see only the tests. Each test binary runs its
-  # tests in a random order, and writes "-test.shuffle" with the seed.
+  # five shards. It leaves out the conformance tests: they build osmia without
+  # the race detector, so the race detector would see only the tests. Each
+  # test binary runs its tests in a random order, and writes "-test.shuffle"
+  # with the seed.
   race:
     name: race (${{ matrix.shard }})
     needs: [changes]
@@ -430,7 +427,7 @@ jobs:
             harness-d)
               go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=2/3 ;;
             rest)
-              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$')
+              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
               go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest $packages ;;
           esac
         env:

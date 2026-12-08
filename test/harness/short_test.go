@@ -1,9 +1,15 @@
 package harness_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -14,7 +20,11 @@ var seedFlag = flag.String("seed", "", `the seed: empty uses each test's default
 
 const seedNew = "new"
 
-var shortPartFlag = flag.String("short-part", "", `a part of the fixed seeds of the short run, as k/n: the short run takes the fixed seeds whose index in their list, modulo n, is k, and leaves out the checks of the scenes, which need every fixed seed; empty takes every seed`)
+var (
+	shortPartFlag   = flag.String("short-part", "", `a part of the fixed seeds of the short run, as k/n: the short run takes the fixed seeds whose index in their list, modulo n, is k, and leaves out the checks of the scenes, which need every fixed seed; empty takes every seed`)
+	shortReportFlag = flag.String("short-report", "", "path to write the JSON summary of the scenes of the part of -short-part")
+	shortMergeFlag  = flag.String("short-merge", "", "directory of the JSON summaries of every part of the short run to merge, and to check the scenes of")
+)
 
 // keepEnv names the environment variable that holds the directory for the
 // runs that find a violation. Without it, the runs go to the directory
@@ -128,7 +138,9 @@ func shortRunSeeds(t *testing.T) []harness.Seed {
 // scene of the Append-Only tables and of the Columnar Store, and each scene
 // of the online changes of the definitions of tables. With
 // -short-part, the run takes a part of the fixed seeds, and leaves out these
-// checks of the scenes, which need every fixed seed.
+// checks of the scenes, which need every fixed seed. With -short-report, it
+// writes the scenes of the part, and TestShortMerge checks them with those of
+// the other parts.
 func TestShortRun(t *testing.T) {
 	seeds := shortRunSeeds(t)
 	total := harness.Scenes{}
@@ -158,11 +170,6 @@ func TestShortRun(t *testing.T) {
 			reportViolations(t, res)
 		})
 	}
-	if testport.Enabled && *seedFlag == "" && *shortPartFlag == "" {
-		if missing := servers.Missing(harness.StreamSceneNames); len(missing) > 0 {
-			t.Errorf("the scenes %v of the Streams did not happen in the runs of the fixed seeds on a server", missing)
-		}
-	}
 	size := harness.ShortSize()
 	faults := harness.Scenes{}
 	injected := map[string]int{}
@@ -179,15 +186,143 @@ func TestShortRun(t *testing.T) {
 	t.Logf("scenes of the faults of the short run, with the size %+v: %v", size, faults)
 	t.Logf("faults that the short run injected: %v", injected)
 	checkFaults(t, size, len(seeds), injected, faults)
-	if testport.Enabled && *seedFlag == "" && *shortPartFlag == "" {
-		faults.Add(total)
-		if missing := faults.Missing(harness.AppendSceneNames); len(missing) > 0 {
-			t.Errorf("the scenes %v of the Append-Only tables did not happen in the runs of the fixed seeds", missing)
-		}
-		if missing := faults.Missing(harness.AlterSceneNames); len(missing) > 0 {
-			t.Errorf("the scenes %v of the online changes of the definitions of tables did not happen in the runs of the fixed seeds", missing)
+	all := harness.Scenes{}
+	all.Add(total)
+	all.Add(faults)
+	if *shortReportFlag != "" {
+		if err := writeShortPartReport(*shortReportFlag, *shortPartFlag, seeds, servers, all); err != nil {
+			t.Fatal(err)
 		}
 	}
+	if testport.Enabled && *seedFlag == "" && *shortPartFlag == "" {
+		checkShortRunScenes(t, servers, all)
+	}
+}
+
+// checkShortRunScenes fails the test unless each scene that the runs of the
+// fixed seeds reach happened: servers holds the scenes of the runs on a
+// server, and all those of every run and of the faults.
+func checkShortRunScenes(t *testing.T, servers, all harness.Scenes) {
+	t.Helper()
+	if missing := servers.Missing(harness.StreamSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of the Streams did not happen in the runs of the fixed seeds on a server", missing)
+	}
+	if missing := all.Missing(harness.AppendSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of the Append-Only tables did not happen in the runs of the fixed seeds", missing)
+	}
+	if missing := all.Missing(harness.AlterSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of the online changes of the definitions of tables did not happen in the runs of the fixed seeds", missing)
+	}
+}
+
+// shortPartReport is the JSON summary of a part of the short run.
+type shortPartReport struct {
+	Part    string         `json:"part"`
+	Seeds   []harness.Seed `json:"seeds"`
+	Servers harness.Scenes `json:"servers"`
+	Scenes  harness.Scenes `json:"scenes"`
+}
+
+// writeShortPartReport writes the summary of the part of the short run to
+// path.
+func writeShortPartReport(path, part string, seeds []harness.Seed, servers, all harness.Scenes) error {
+	if part == "" {
+		return errors.New("-short-report needs -short-part")
+	}
+	data, err := json.MarshalIndent(shortPartReport{Part: part, Seeds: seeds, Servers: servers, Scenes: all}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode the report of the short run: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create the directory of the report of the short run: %w", err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		return fmt.Errorf("write the report of the short run: %w", err)
+	}
+	return nil
+}
+
+// mergeShortPartReports reads the summaries of the parts of the short run in
+// dir. It returns the scenes of the runs on a server and those of every run
+// and of the faults, and the number of parts. It refuses the summaries
+// unless they are every part k/n of one n, each with the fixed seeds of its
+// part.
+func mergeShortPartReports(dir string) (servers, all harness.Scenes, parts int, err error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("read the directory of the reports of the short run %s: %w", dir, err)
+	}
+	var seen []string
+	servers, all = harness.Scenes{}, harness.Scenes{}
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("read %s: %w", full, err)
+		}
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		var doc shortPartReport
+		if err := dec.Decode(&doc); err != nil {
+			return nil, nil, 0, fmt.Errorf("decode %s: %w", full, err)
+		}
+		if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+			return nil, nil, 0, fmt.Errorf("decode %s: data after the report", full)
+		}
+		p, err := harness.ParseFaultPart(doc.Part)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("%s: %w", full, err)
+		}
+		if seen == nil {
+			seen = make([]string, p.Total)
+		} else if p.Total != len(seen) {
+			return nil, nil, 0, fmt.Errorf("%s has the part %s, want a part of %d", full, doc.Part, len(seen))
+		}
+		if prev := seen[p.Index]; prev != "" {
+			return nil, nil, 0, fmt.Errorf("the part %s is in %s and in %s", doc.Part, prev, e.Name())
+		}
+		seen[p.Index] = e.Name()
+		want, err := shortRunPart(harness.FixedSeeds(), doc.Part)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if !slices.Equal(doc.Seeds, want) {
+			return nil, nil, 0, fmt.Errorf("%s has the seeds %v, want the fixed seeds of the part %s: %v", full, doc.Seeds, doc.Part, want)
+		}
+		servers.Add(doc.Servers)
+		all.Add(doc.Scenes)
+	}
+	if seen == nil {
+		return nil, nil, 0, fmt.Errorf("no report of the short run in %s", dir)
+	}
+	for k, name := range seen {
+		if name == "" {
+			return nil, nil, 0, fmt.Errorf("no report of the part %d/%d of the short run in %s", k, len(seen), dir)
+		}
+	}
+	return servers, all, len(seen), nil
+}
+
+// TestShortMerge merges the summaries that the parts of the short run wrote
+// with -short-report into the directory of -short-merge, and checks the
+// scenes that need every fixed seed. It needs the test-only build, whose
+// server processes count the scenes.
+func TestShortMerge(t *testing.T) {
+	if *shortMergeFlag == "" {
+		t.Skip("the merge of the parts of the short run runs only with the flag -short-merge")
+	}
+	if !testport.Enabled {
+		t.Fatal("the scenes of the short run need the test-only build; run the tests with -tags osmiatest")
+	}
+	servers, all, parts, err := mergeShortPartReports(*shortMergeFlag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("merged %d parts of the short run: scenes %v", parts, all)
+	checkShortRunScenes(t, servers, all)
 }
 
 // reportViolations fails the test on each violation that the run res found.

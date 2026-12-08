@@ -44,6 +44,8 @@ func sqlType(k types.Kind) sqltypes.Type {
 		return sqltypes.Map
 	case types.Ref:
 		return sqltypes.Ref
+	case types.Nominal:
+		return sqltypes.Type{}
 	}
 	return sqltypes.Type{}
 }
@@ -53,7 +55,9 @@ func sqlType(k types.Kind) sqltypes.Type {
 var kinds = func() map[sqltypes.Type]types.Kind {
 	m := make(map[sqltypes.Type]types.Kind)
 	for k := types.Int64; k.Valid(); k++ {
-		m[sqlType(k)] = k
+		if st := sqlType(k); st != (sqltypes.Type{}) {
+			m[st] = k
+		}
 	}
 	return m
 }()

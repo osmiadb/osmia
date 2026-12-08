@@ -367,6 +367,22 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "cascade")
 		}
 		list("drop-schema", items...)
+	case *CreateType:
+		items := []any{}
+		if n.IfNotExists {
+			items = append(items, "if-not-exists")
+		}
+		list("create-type", append(items, n.Name, n.Base)...)
+	case *DropType:
+		items := []any{}
+		if n.IfExists {
+			items = append(items, "if-exists")
+		}
+		items = append(items, n.Name)
+		if n.Cascade {
+			items = append(items, "cascade")
+		}
+		list("drop-type", items...)
 	case *TruncateTable:
 		list("truncate-table", n.Table)
 	case *PurgeTenant:

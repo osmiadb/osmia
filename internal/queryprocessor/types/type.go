@@ -59,6 +59,9 @@ type Type struct {
 	// target is the table that a REF names. elem is then the type of the
 	// primary key of that table.
 	target *RefTarget
+	// nominal identifies a Nominal type. elem holds its underlying built-in
+	// ordered scalar type, or is nil when parsed without a catalog.
+	nominal *NominalTarget
 }
 
 // RefTarget is the table whose rows a REF names: its object ID, and its
@@ -69,11 +72,29 @@ type RefTarget struct {
 	Name string
 }
 
+// NominalTarget identifies a nominal scalar type: its object ID, namespace
+// name, and type name. Two resolved nominal types are the same type when their
+// IDs match; unresolved nominal types (ID == 0, parsed without a catalog)
+// compare by Schema and Name.
+type NominalTarget struct {
+	ID     uint64
+	Schema string
+	Name   string
+}
+
+// FullName returns "<schema>.<name>", or "<name>" when Schema is empty.
+func (n NominalTarget) FullName() string {
+	if n.Schema == "" {
+		return n.Name
+	}
+	return n.Schema + "." + n.Name
+}
+
 // Of returns the type of the kind k: BOOL, INT64, UINT64, FLOAT64, STRING,
 // BYTES, UUID, TIMESTAMP without a time zone, DATE, INTERVAL, or JSON. It
 // panics for a kind that has arguments.
 func Of(k Kind) Type {
-	if !k.Valid() || k == Decimal || k == Ref || k.Composite() {
+	if !k.Valid() || k == Decimal || k == Ref || k == Nominal || k.Composite() {
 		panic(fmt.Sprintf("types: Of the kind %s, which has arguments or is no kind", k))
 	}
 	return Type{kind: k}
@@ -231,6 +252,21 @@ func RefOf(target RefTarget, key Type) Type {
 	return Type{kind: Ref, elem: &key, target: &target}
 }
 
+// NominalOf returns a nominal scalar type for target wrapping base. base must
+// be one of the 11 built-in ordered scalar types (neither Nullable nor
+// Nominal), or the zero Type when parsed without a catalog. NominalOf panics
+// otherwise. A Nominal type adds no composite nesting depth.
+func NominalOf(target NominalTarget, base Type) Type {
+	if base.kind != 0 {
+		if base.nullable || base.kind == Nominal || !base.kind.Ordered() {
+			panic(fmt.Sprintf("types: a nominal type has the base type %s, which is not an ordered built-in scalar type", base))
+		}
+		b := base
+		return Type{kind: Nominal, elem: &b, nominal: &target}
+	}
+	return Type{kind: Nominal, nominal: &target}
+}
+
 // nested returns t, an Array, a Map, or a Struct whose deepest part has
 // inner levels, with its depth. It fails with INVALID_VALUE when t has more
 // than MaxDepth levels.
@@ -311,16 +347,45 @@ func (t Type) KeyType() Type {
 	return *t.elem
 }
 
-// ValueType returns the type whose values the values of t are: the type of
-// the key of a REF, Nullable when t is, and t itself for the other kinds.
-// The encodings of the values of a column take this type.
-func (t Type) ValueType() Type {
-	if t.kind != Ref {
-		return t
+// NominalTarget returns the identity of a Nominal type. It panics when t is
+// not a Nominal type.
+func (t Type) NominalTarget() NominalTarget {
+	t.must(Nominal)
+	return *t.nominal
+}
+
+// BaseType returns the underlying built-in ordered scalar type of a Nominal
+// type (without Nullable) and true, or (Type{}, false) when the Nominal type
+// is unresolved (parsed without a catalog). It panics when t is not a Nominal
+// type.
+func (t Type) BaseType() (Type, bool) {
+	t.must(Nominal)
+	if t.elem == nil {
+		return Type{}, false
 	}
-	v := *t.elem
-	v.nullable = t.nullable
-	return v
+	return *t.elem, true
+}
+
+// ValueType returns the type whose values the values of t are: the underlying
+// built-in scalar type for REF or Nominal (Nullable when t is), and t itself
+// for the other kinds. The encodings of the values of a column take this type.
+func (t Type) ValueType() Type {
+	// The other kinds represent their own values directly.
+	//exhaustive:ignore
+	switch t.kind {
+	case Ref:
+		v := t.elem.ValueType()
+		v.nullable = t.nullable
+		return v
+	case Nominal:
+		if t.elem == nil {
+			return Type{nullable: t.nullable}
+		}
+		v := *t.elem
+		v.nullable = t.nullable
+		return v
+	}
+	return t
 }
 
 // Keyable reports whether a primary key, a unique constraint, and an index
@@ -377,6 +442,8 @@ func (t Type) Equal(u Type) bool {
 		return t.key.Equal(*u.key) && t.elem.Equal(*u.elem)
 	case Ref:
 		return t.target.ID == u.target.ID
+	case Nominal:
+		return nominalEqual(*t.nominal, *u.nominal)
 	case Struct:
 		if len(t.fields) != len(u.fields) {
 			return false
@@ -407,6 +474,14 @@ func (t Type) Identical(u Type) bool {
 		return t.key.Identical(*u.key) && t.elem.Identical(*u.elem)
 	case Ref:
 		return t.target.ID == u.target.ID
+	case Nominal:
+		if !nominalEqual(*t.nominal, *u.nominal) {
+			return false
+		}
+		if (t.elem == nil) != (u.elem == nil) {
+			return false
+		}
+		return t.elem == nil || t.elem.Identical(*u.elem)
 	case Struct:
 		if len(t.fields) != len(u.fields) {
 			return false
@@ -446,6 +521,8 @@ func (t Type) Accepts(p Type) bool {
 		return t.key.Accepts(*p.key) && t.elem.Accepts(*p.elem)
 	case Ref:
 		return t.target.ID == p.target.ID
+	case Nominal:
+		return nominalEqual(*t.nominal, *p.nominal)
 	case Struct:
 		if len(t.fields) != len(p.fields) {
 			return false
@@ -541,6 +618,12 @@ func (t Type) write(b *strings.Builder) {
 		b.WriteByte(')')
 	case Ref:
 		b.WriteString("REF(" + t.target.Name + ")")
+	case Nominal:
+		if t.nominal.Schema != "" {
+			b.WriteString(fieldName(t.nominal.Schema))
+			b.WriteByte('.')
+		}
+		b.WriteString(fieldName(t.nominal.Name))
 	case Struct:
 		b.WriteString("Struct(")
 		for i, f := range t.fields {
@@ -557,6 +640,16 @@ func (t Type) write(b *strings.Builder) {
 	default:
 		b.WriteString(t.kind.String())
 	}
+}
+
+// nominalEqual reports whether two nominal targets refer to the same nominal
+// type. Resolved targets (ID != 0) compare by ID; unresolved targets (both
+// ID == 0) compare by Schema and Name.
+func nominalEqual(a, b NominalTarget) bool {
+	if a.ID != 0 || b.ID != 0 {
+		return a.ID == b.ID
+	}
+	return a.Schema == b.Schema && a.Name == b.Name
 }
 
 // fieldName returns the name of a field as a statement writes it: in double

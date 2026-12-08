@@ -1,6 +1,14 @@
 package catalog
 
-import "github.com/osmiadb/osmia/internal/format/keyspace"
+import (
+	"errors"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+)
+
+// errStopScan terminates a catalog Scan early once the sought fact is found.
+var errStopScan = errors.New("stop catalog scan")
 
 // Scan reads the keys of the state from lower up to upper, in the order of
 // the keys, and calls fn with each key and its value. lower is in the range,
@@ -40,4 +48,26 @@ func (s Scan) Bytes() (int64, error) {
 		return nil
 	})
 	return n, err
+}
+
+// HasSharedTables reports whether the state contains any SHARED table
+// descriptor, stopping on the first match.
+func (s Scan) HasSharedTables() (bool, error) {
+	span := keyspace.DescriptorSpan()
+	var found bool
+	err := s(span.Start, span.End, func(_, value []byte) error {
+		var msg internalv1.Descriptor
+		if err := unmarshal(value, &msg); err != nil {
+			return err
+		}
+		if tbl := msg.GetTable(); tbl != nil && tbl.GetIsShared() {
+			found = true
+			return errStopScan
+		}
+		return nil
+	})
+	if errors.Is(err, errStopScan) {
+		return true, nil
+	}
+	return found, err
 }

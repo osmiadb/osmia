@@ -2,6 +2,20 @@
 # proto-message: osmia.defs.v1.FunctionList
 
 functions {
+  name: "non_null"
+  kind: FUNCTION_KIND_SCALAR
+  group: FUNCTION_GROUP_NULL
+  dependence: DEPENDENCE_ARGUMENTS
+  forms {
+    params { name: "x" }
+    signatures {
+      args { rule: ARG_RULE_NULLABLE }
+      result { rule: RESULT_RULE_NON_NULL }
+    }
+    description: "Returns `x` with its non-`Nullable` type `T`. Fails with `NOT_NULL_VIOLATION` when `x` is `NULL`"
+  }
+}
+functions {
   name: "lower"
   kind: FUNCTION_KIND_SCALAR
   group: FUNCTION_GROUP_STRING

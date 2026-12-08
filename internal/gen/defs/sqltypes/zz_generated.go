@@ -141,6 +141,9 @@ const (
 	// `K`
 	// The type of the keys of the Map of the first argument.
 	ArgRuleKey ArgRule = 13
+	// `Nullable(T)`
+	// A type that allows NULL.
+	ArgRuleNullable ArgRule = 14
 )
 
 // String returns the name of the value in lower case, or "" for a number
@@ -173,6 +176,8 @@ func (v ArgRule) String() string {
 		return "float64_literal"
 	case ArgRuleKey:
 		return "key"
+	case ArgRuleNullable:
+		return "nullable"
 	}
 	return ""
 }
@@ -220,6 +225,9 @@ const (
 	// `Array(K)`
 	// An Array of the type of the keys of the Map of the first argument.
 	ResultRuleKeys ResultRule = 10
+	// `T`
+	// The type of the first argument without Nullable.
+	ResultRuleNonNull ResultRule = 11
 )
 
 // String returns the name of the value in lower case, or "" for a number
@@ -246,6 +254,8 @@ func (v ResultRule) String() string {
 		return "timestamp_of_first"
 	case ResultRuleKeys:
 		return "keys"
+	case ResultRuleNonNull:
+		return "non_null"
 	}
 	return ""
 }

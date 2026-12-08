@@ -185,6 +185,10 @@ func (handlers) Schemas(systemviews.View) systemviews.Reader[*Context, systemvie
 	return readSchemas
 }
 
+func (handlers) Types(systemviews.View) systemviews.Reader[*Context, systemviews.TypesRow[types.Value]] {
+	return readTypes
+}
+
 func (handlers) Tables(systemviews.View) systemviews.Reader[*Context, systemviews.TablesRow[types.Value]] {
 	return readTables
 }
@@ -199,6 +203,10 @@ func (handlers) Columns(systemviews.View) systemviews.Reader[*Context, systemvie
 
 func (handlers) Indexes(systemviews.View) systemviews.Reader[*Context, systemviews.IndexesRow[types.Value]] {
 	return readIndexes
+}
+
+func (handlers) Links(systemviews.View) systemviews.Reader[*Context, systemviews.LinksRow[types.Value]] {
+	return readLinks
 }
 
 func (handlers) Constraints(systemviews.View) systemviews.Reader[*Context, systemviews.ConstraintsRow[types.Value]] {

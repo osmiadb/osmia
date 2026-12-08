@@ -454,6 +454,10 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.createSchema(p)
 	case *plan.DropSchema:
 		return Result{}, access.DropNamespace(tx, acct, p.ID, p.Name, p.Cascade)
+	case *plan.CreateType:
+		return Result{}, dberr.New(reasons.Unimplemented, "this server does not run CREATE TYPE")
+	case *plan.DropType:
+		return Result{}, dberr.New(reasons.Unimplemented, "this server does not run DROP TYPE")
 	case *plan.CreateTable:
 		return r.createTable(p)
 	case *plan.DropTable:

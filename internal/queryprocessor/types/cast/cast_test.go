@@ -614,3 +614,115 @@ func TestBytesInJSONIsTheBase64OfRFC4648(t *testing.T) {
 		t.Fatalf("rfc4648.txt has %d examples, want 10", n)
 	}
 }
+
+func TestNominalCastRules(t *testing.T) {
+	idInt := types.NominalOf(types.NominalTarget{ID: 1, Schema: "public", Name: "user_id"}, int64T)
+	otherInt := types.NominalOf(types.NominalTarget{ID: 2, Schema: "public", Name: "order_id"}, int64T)
+	planStr := types.NominalOf(types.NominalTarget{ID: 3, Schema: "public", Name: "plan_id"}, stringT)
+	amountDec := types.NominalOf(types.NominalTarget{ID: 4, Schema: "billing", Name: "amount"}, decimalT(5, 2))
+	taskUUID := types.NominalOf(types.NominalTarget{ID: 5, Schema: "public", Name: "task_id"}, uuidT)
+
+	// Allowed: M -> M, M -> B, B -> M, M -> JSON, JSON -> M.
+	fn, outType, err := cast.Compile(idInt, idInt)
+	if err != nil || outType.Nullable() {
+		t.Fatalf("Compile(M, M) = (%s, %v), want non-nullable, nil", outType, err)
+	}
+	if got, err := fn(types.Int64Value(42)); err != nil || got.AsInt64() != 42 {
+		t.Errorf("M -> M: (%v, %v), want 42", got, err)
+	}
+
+	fn, _, err = cast.Compile(idInt, int64T)
+	if err != nil {
+		t.Fatalf("Compile(M, B): %v", err)
+	}
+	if got, err := fn(types.Int64Value(7)); err != nil || got.AsInt64() != 7 {
+		t.Errorf("M -> B: (%v, %v), want 7", got, err)
+	}
+
+	fn, _, err = cast.Compile(int64T, idInt)
+	if err != nil {
+		t.Fatalf("Compile(B, M): %v", err)
+	}
+	if got, err := fn(types.Int64Value(9)); err != nil || got.AsInt64() != 9 {
+		t.Errorf("B -> M: (%v, %v), want 9", got, err)
+	}
+
+	// DECIMAL precision/scale check on B -> M.
+	fn, _, err = cast.Compile(decimalT(10, 2), amountDec)
+	if err != nil {
+		t.Fatalf("Compile(DECIMAL(10,2), amountDec): %v", err)
+	}
+	if got, err := fn(dec(t, "12.34")); err != nil || !types.Equal(got, dec(t, "12.34")) {
+		t.Errorf("B -> amountDec valid: (%v, %v)", got, err)
+	}
+	if _, err := fn(dec(t, "1234.56")); reasonOf(err) != reasons.ValueOutOfRange {
+		t.Errorf("B -> amountDec overflow: %v, want VALUE_OUT_OF_RANGE", err)
+	}
+
+	mapVal, err := types.MapValue([]types.Value{types.StringValue("pro")}, []types.Value{types.Int64Value(99)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// M <-> JSON (scalar and composites, including Map with STRING-based nominal key).
+	for _, tc := range []struct {
+		typ  types.Type
+		val  types.Value
+		want string
+	}{
+		{idInt, types.Int64Value(42), `42`},
+		{planStr, types.StringValue("pro"), `"pro"`},
+		{amountDec, dec(t, "12.50"), `12.50`},
+		{arrayT(idInt), types.ArrayValue([]types.Value{types.Int64Value(1), types.Int64Value(2)}), `[1,2]`},
+		{
+			structT(types.Field{Name: "id", Type: idInt}, types.Field{Name: "plan", Type: typestest.Nullable(planStr)}),
+			types.StructValue([]types.Value{types.Int64Value(5), types.Null()}),
+			`{"id":5,"plan":null}`,
+		},
+		{
+			mapT(planStr, idInt),
+			mapVal,
+			`{"pro":99}`,
+		},
+	} {
+		toJSON, _, err := cast.Compile(tc.typ, jsonT)
+		if err != nil {
+			t.Fatalf("Compile(%s, JSON): %v", tc.typ, err)
+		}
+		j, err := toJSON(tc.val)
+		if err != nil || j.AsJSON() != tc.want {
+			t.Errorf("CAST(%s AS JSON) = (%q, %v), want %q", tc.typ, j.AsJSON(), err, tc.want)
+		}
+		fromJSON, gotType, err := cast.Compile(jsonT, tc.typ)
+		if err != nil {
+			t.Fatalf("Compile(JSON, %s): %v", tc.typ, err)
+		}
+		if tc.typ.Kind() == types.Nominal && !gotType.Nullable() {
+			t.Errorf("Compile(JSON, %s) outType = %s, want Nullable", tc.typ, gotType)
+		}
+		back, err := fromJSON(j)
+		if err != nil || !types.Equal(back, tc.val) {
+			t.Errorf("CAST(%s AS %s) = (%#v, %v), want %#v", j.AsJSON(), tc.typ, back, err, tc.val)
+		}
+	}
+
+	// Disallowed casts must fail with TYPE_MISMATCH.
+	disallowed := [][2]types.Type{
+		{idInt, otherInt},                // M1 -> M2 (same base)
+		{idInt, planStr},                 // M1 -> M2 (different base)
+		{idInt, stringT},                 // M(INT64) -> STRING
+		{stringT, idInt},                 // STRING -> M(INT64)
+		{taskUUID, stringT},              // M(UUID) -> STRING
+		{stringT, taskUUID},              // STRING -> M(UUID)
+		{planStr, int64T},                // M(STRING) -> INT64
+		{int64T, planStr},                // INT64 -> M(STRING)
+		{idInt, float64T},                // M(INT64) -> FLOAT64
+		{float64T, idInt},                // FLOAT64 -> M(INT64)
+		{mapT(idInt, stringT), jsonT},    // Map with non-STRING nominal key -> JSON
+		{jsonT, mapT(idInt, stringT)},    // JSON -> Map with non-STRING nominal key
+	}
+	for _, pair := range disallowed {
+		if _, _, err := cast.Compile(pair[0], pair[1]); reasonOf(err) != reasons.TypeMismatch {
+			t.Errorf("Compile(%s, %s) = %v, want TYPE_MISMATCH", pair[0], pair[1], err)
+		}
+	}
+}

@@ -123,6 +123,12 @@ type Version struct {
 	size  int64
 	sized bool
 
+	// sharedMu guards hasShared and sharedKnown, caching HasSharedTables once
+	// per catalog version so subsequent checks run in O(1).
+	sharedMu    sync.Mutex
+	hasShared   bool
+	sharedKnown bool
+
 	mu sync.RWMutex
 	// names holds the objects of the names that exist, and descriptors the
 	// definitions of the objects that exist, each decoded at its first use.
@@ -155,6 +161,24 @@ func (v *Version) Bytes(scan Scan) (int64, error) {
 	}
 	v.size, v.sized = n, true
 	return n, nil
+}
+
+// HasSharedTables reports whether the catalog of v contains any SHARED table.
+// scan reads a state whose catalog version is the version of v. The first call
+// scans descriptor keys with scan (stopping on the first SHARED table), and
+// later calls return the cached result in O(1) without scanning.
+func (v *Version) HasSharedTables(scan Scan) (bool, error) {
+	v.sharedMu.Lock()
+	defer v.sharedMu.Unlock()
+	if v.sharedKnown {
+		return v.hasShared, nil
+	}
+	has, err := scan.HasSharedTables()
+	if err != nil {
+		return false, err
+	}
+	v.hasShared, v.sharedKnown = has, true
+	return has, nil
 }
 
 // Reader returns the catalog of v as a statement reads it: get reads the

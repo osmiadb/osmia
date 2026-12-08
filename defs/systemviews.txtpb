@@ -76,6 +76,13 @@ views {
   columns { name: "built_in" type: "BOOL" description: "Whether the namespace is built in (`public`, `system`)" }
 }
 views {
+  name: "types"
+  access: "authenticated"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "type_name" type: "STRING" description: "The name of the nominal type" }
+  columns { name: "base_type" type: "STRING" description: "The underlying scalar type" }
+}
+views {
   name: "tables"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
@@ -86,6 +93,7 @@ views {
   columns { name: "table_kind" type: "STRING" description: "`'STANDARD'` (a standard table) or `'APPEND_ONLY'` (an Append-Only table)" }
   columns { name: "time_index_column" type: "STRING" nullable: true description: "The `TIME INDEX` column of an Append-Only table. `NULL` for a standard table" }
   columns { name: "ttl_interval" type: "INTERVAL" nullable: true description: "The period of the `TTL` of an Append-Only table. `NULL` when it has no `TTL`, and for a standard table" }
+  columns { name: "is_shared" type: "BOOL" description: "Whether the table declares `SHARED`" }
 }
 views {
   name: "table_tenants"
@@ -116,6 +124,18 @@ views {
   columns { name: "column_name" type: "STRING" description: "The name of the indexed column" }
   columns { name: "multi_valued" type: "BOOL" description: "Whether it is a multi-valued index of an `Array(T)`" }
   columns { name: "key_encoding_version" type: "UINT64" nullable: true description: "The version of the encoding of the keys of the entries of the index. `NULL` for an Append-Only table" }
+  columns { name: "is_explicit" type: "BOOL" description: "Whether an explicit `INDEX (<column>)` is declared" }
+  columns { name: "is_link_auto" type: "BOOL" description: "Whether a non-primary-key-prefix `LINK` maintains the index" }
+}
+views {
+  name: "links"
+  access: "authenticated"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "table_name" type: "STRING" description: "The name of the table" }
+  columns { name: "link_name" type: "STRING" description: "The name of the link" }
+  columns { name: "column_names" type: "Array" element: "STRING" description: "The constituent columns of the link, in order" }
+  columns { name: "target_schema" type: "STRING" description: "The namespace of the target table" }
+  columns { name: "target_name" type: "STRING" description: "The name of the target table" }
 }
 views {
   name: "constraints"

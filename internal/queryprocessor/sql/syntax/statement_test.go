@@ -278,6 +278,8 @@ func TestStatementKinds(t *testing.T) {
 		{"PURGE TENANT 'a'", statements.PurgeTenant},
 		{"CREATE SCHEMA billing", statements.CreateSchema},
 		{"DROP SCHEMA billing CASCADE", statements.DropSchema},
+		{"CREATE TYPE task_id AS UUID", statements.CreateType},
+		{"DROP TYPE task_id", statements.DropType},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a))", statements.CreateTable},
 		{"CREATE APPEND ONLY TABLE t (a TIMESTAMP, TIME INDEX (a))", statements.CreateAppendOnlyTable},
 		{"CREATE APPEND ONLY TABLE t (at TIMESTAMP, TIME INDEX (at)) TTL INTERVAL '30 days'", statements.CreateAppendOnlyTable},
@@ -433,5 +435,48 @@ func TestParseExpressionRefusesTextThatIsNoExpression(t *testing.T) {
 	}
 	if _, err := ParseExpression(strings.Repeat("1", MaxStatementBytes+1)); err == nil || err.Reason().Reason() != "INVALID_VALUE" {
 		t.Errorf("ParseExpression of %d bytes = %v, want INVALID_VALUE", MaxStatementBytes+1, err)
+	}
+}
+
+func TestCreateAndDropTypeSyntax(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{"CREATE TYPE task_id AS UUID", "(create-type task_id UUID)"},
+		{"CREATE TYPE IF NOT EXISTS billing.amount AS DECIMAL(12, 2)", "(create-type if-not-exists billing.amount (DECIMAL 12 2))"},
+		{"CREATE TYPE ts AS TIMESTAMP('Asia/Tokyo')", "(create-type ts (TIMESTAMP 'Asia/Tokyo'))"},
+		{"CREATE TYPE if AS INT64", "(create-type if INT64)"},
+		{"CREATE TYPE b AS a", "(create-type b (named a))"},
+		{"DROP TYPE task_id", "(drop-type task_id)"},
+		{"DROP TYPE IF EXISTS billing.amount", "(drop-type if-exists billing.amount)"},
+		{"DROP TYPE IF EXISTS billing.amount CASCADE", "(drop-type if-exists billing.amount cascade)"},
+		{"DROP TYPE if", "(drop-type if)"},
+		{"EXPLAIN CREATE TYPE task_id AS UUID", "(explain (create-type task_id UUID))"},
+	} {
+		parsed, err := Parse(tc.sql)
+		if err != nil {
+			t.Errorf("Parse(%q): %v", tc.sql, err)
+			continue
+		}
+		if got := dump(parsed.Statement); got != tc.want {
+			t.Errorf("Parse(%q) = %s, want %s", tc.sql, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{
+		"CREATE TYPE",
+		"CREATE TYPE task_id",
+		"CREATE TYPE task_id AS",
+		"CREATE TYPE IF task_id AS INT64",
+		"CREATE TYPE task_id INT64",
+		"CREATE TYPE task_id AS INT64 EXTRA",
+		"DROP TYPE",
+		"DROP TYPE IF EXISTS",
+		"DROP TYPE task_id RESTRICT",
+	} {
+		if parsed, err := Parse(bad); err == nil {
+			t.Errorf("Parse(%q) = %s, want syntax error", bad, dump(parsed.Statement))
+		}
 	}
 }

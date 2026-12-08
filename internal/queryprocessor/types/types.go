@@ -55,6 +55,7 @@ const (
 	Struct
 	Map
 	Ref
+	Nominal
 )
 
 // kindNames holds the name in SQL of each kind.
@@ -75,6 +76,7 @@ var kindNames = [...]string{
 	Struct:    "Struct",
 	Map:       "Map",
 	Ref:       "REF",
+	Nominal:   "NOMINAL",
 }
 
 // String returns the name of the kind in SQL, such as "INT64" or "Array".
@@ -86,13 +88,13 @@ func (k Kind) String() string {
 }
 
 // Valid reports whether k is one of the kinds.
-func (k Kind) Valid() bool { return k >= Int64 && k <= Ref }
+func (k Kind) Valid() bool { return k >= Int64 && k <= Nominal }
 
 // Ordered reports whether the values of the kind k have an order: whether
 // the operators < and > take them, and a primary key and the key of a Map
 // can have the kind. Every kind but JSON, Array, Struct, Map, and REF has
 // one. A REF names a row, and a row has no order of its own.
-func (k Kind) Ordered() bool { return k.Valid() && k < JSON }
+func (k Kind) Ordered() bool { return k.Valid() && (k < JSON || k == Nominal) }
 
 // Composite reports whether a value of the kind k holds other values: an
 // Array, a Struct, or a Map.

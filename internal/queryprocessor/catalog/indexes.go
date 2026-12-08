@@ -20,6 +20,9 @@ type Index struct {
 	Column ColumnID
 	// KeyVersion is the version of the encoding of the keys of the entries.
 	KeyVersion KeyVersion
+	// Explicit is true when an explicit INDEX (<column>) was declared. A shared
+	// index can have both Explicit == true and Table.IsLinkAutoIndex(Column) == true.
+	Explicit bool
 }
 
 // MultiValued reports whether ix is a multi-valued index on an Array(T) column
@@ -76,7 +79,18 @@ func (t *Table) AddIndex(col ColumnID) (IndexID, error) {
 		keyVersion = 0
 	}
 	t.MaxIndexID++
-	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Column: col, KeyVersion: keyVersion})
+	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Column: col, KeyVersion: keyVersion, Explicit: true})
+	return t.MaxIndexID, nil
+}
+
+// AddLinkAutoIndex adds an automatic single-column secondary bitmap index for
+// a non-PK-prefix LINK on column col to t.
+func (t *Table) AddLinkAutoIndex(col ColumnID) (IndexID, error) {
+	if t.MaxIndexID == math.MaxUint32 {
+		return 0, fmt.Errorf("add the link auto-index on column %d to the table %d: the table has given every index ID up to %d", col, t.ID, t.MaxIndexID)
+	}
+	t.MaxIndexID++
+	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Column: col, KeyVersion: NewEntryKeyVersion, Explicit: false})
 	return t.MaxIndexID, nil
 }
 
@@ -173,6 +187,8 @@ func (t *Table) Clone() *Table {
 	c.Checks = slices.Clone(t.Checks)
 	c.RefKeys = slices.Clone(t.RefKeys)
 	c.IncomingLinks = slices.Clone(t.IncomingLinks)
+	c.Links = slices.Clone(t.Links)
+	c.IncomingTableLinks = slices.Clone(t.IncomingTableLinks)
 	return &c
 }
 
@@ -195,7 +211,7 @@ func (t *Table) validateColumn(c Column) error {
 	}
 	if c.AutoIncrement {
 		n++
-		if k := c.Type.Kind(); (k != types.Int64 && k != types.Uint64) || c.Type.Nullable() {
+		if k := c.Type.ValueType().Kind(); (k != types.Int64 && k != types.Uint64) || c.Type.Nullable() {
 			return fmt.Errorf("the AUTO_INCREMENT column %q of the table %d has the type %s, and an AUTO_INCREMENT column is INT64 or UINT64 without NULL", c.Name, t.ID, c.Type)
 		}
 	}
@@ -239,8 +255,8 @@ func (t *Table) validateIndexes() error {
 	}
 	if t.AppendOnly {
 		keyVersion, takes = 0, func(c Column) bool {
-			k := c.Type.Kind()
-			return k != types.Bool && k != types.Array && c.Type.Keyable() && c.ID != t.TimeIndexColumn
+			k := c.Type.ValueType().Kind()
+			return k != types.Bool && c.Type.Kind() != types.Array && c.Type.Keyable() && c.ID != t.TimeIndexColumn
 		}
 	}
 	for i, ix := range t.Indexes {
@@ -250,6 +266,8 @@ func (t *Table) validateIndexes() error {
 			return fmt.Errorf("%s has the ID %d, which is not from 1 to the highest index ID %d", what, ix.ID, t.MaxIndexID)
 		case ix.KeyVersion != keyVersion:
 			return fmt.Errorf("%s has the key version %d, and the indexes of the table have the key version %d", what, ix.KeyVersion, keyVersion)
+		case !ix.Explicit && !t.IsLinkAutoIndex(ix.Column):
+			return fmt.Errorf("%s on column %d is neither explicit nor maintained by a link", what, ix.Column)
 		}
 		for _, other := range t.Indexes[:i] {
 			if other.ID == ix.ID {

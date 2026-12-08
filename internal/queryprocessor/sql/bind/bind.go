@@ -294,6 +294,20 @@ type DropTable struct {
 	ID         catalog.ObjectID
 }
 
+// CreateType is a CREATE TYPE of a nominal type whose name no object has.
+type CreateType struct {
+	Namespace  catalog.ObjectID
+	Name, Full string
+	Def        *catalog.NominalType
+}
+
+// DropType is a DROP TYPE of a nominal type that exists.
+type DropType struct {
+	Namespace  catalog.ObjectID
+	Name, Full string
+	ID         catalog.ObjectID
+}
+
 // Nothing is a statement that changes nothing and returns nothing: CREATE
 // TABLE IF NOT EXISTS and CREATE STREAM IF NOT EXISTS of a name that an
 // object has, CREATE SCHEMA IF NOT EXISTS of a name that a namespace has,
@@ -309,6 +323,8 @@ func (*TruncateTable) bound() {}
 func (*PurgeTenant) bound()   {}
 func (*CreateTable) bound()   {}
 func (*DropTable) bound()     {}
+func (*CreateType) bound()    {}
+func (*DropType) bound()      {}
 func (*Nothing) bound()       {}
 
 // binder binds one statement.
@@ -395,25 +411,6 @@ func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
 		As:     name.Name.Name,
 		Reads:  newColumnSet(len(t.Columns)),
 	}, nil
-}
-
-// checkTableAccess enforces single-shard table boundaries for non-DDL
-// statements: a request with a tenant ID accesses only TENANT KEY tables, and
-// a transaction without a tenant ID accesses only shared tables. A Query
-// without a tenant ID reads both.
-func (b *binder) checkTableAccess(t *catalog.Table, full string) error {
-	if _, ok := b.tenant.Get(); ok {
-		if !t.HasTenant() {
-			//msgcheck:allow full is the qualified name of the table
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request with a tenant ID cannot access the shared table %s; send it without a tenant ID", full))
-		}
-		return nil
-	}
-	if !b.query && t.HasTenant() {
-		//msgcheck:allow full is the qualified name of the table
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a transaction without a tenant ID cannot access the TENANT KEY table %s; specify a tenant ID on the request or read it with Query", full))
-	}
-	return nil
 }
 
 // notBuilt returns the UNIMPLEMENTED error for a request that uses a feature

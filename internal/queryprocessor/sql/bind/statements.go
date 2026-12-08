@@ -45,6 +45,8 @@ func (kindBinders) TruncateStream(statements.Kind) bindFunc        { return type
 func (kindBinders) PurgeTenant(statements.Kind) bindFunc           { return typed((*binder).bindPurgeTenant) }
 func (kindBinders) CreateSchema(statements.Kind) bindFunc          { return typed((*binder).bindCreateSchema) }
 func (kindBinders) DropSchema(statements.Kind) bindFunc            { return typed((*binder).bindDropSchema) }
+func (kindBinders) CreateType(statements.Kind) bindFunc            { return unbuilt }
+func (kindBinders) DropType(statements.Kind) bindFunc              { return unbuilt }
 func (kindBinders) CreateTable(statements.Kind) bindFunc           { return typed((*binder).bindCreateTable) }
 func (kindBinders) CreateAppendOnlyTable(statements.Kind) bindFunc { return createTable }
 func (kindBinders) AlterTable(statements.Kind) bindFunc            { return typed((*binder).bindAlterTable) }

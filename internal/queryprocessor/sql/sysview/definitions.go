@@ -92,6 +92,34 @@ func readSchemas(c *Context, yield func(row systemviews.SchemasRow[types.Value])
 	return yield(row(catalog.SystemName, true))
 }
 
+// readTypes reads system.types: each nominal type, ordered by
+// (schema_name, type_name).
+func readTypes(c *Context, yield func(row systemviews.TypesRow[types.Value]) error) error {
+	return eachNamespace(c, func(schema string, ns catalog.ObjectID) error {
+		return c.names().Names(ns, func(name string, target catalog.NameTarget) error {
+			if target.Kind != catalog.KindType {
+				return nil
+			}
+			d, found, err := c.Catalog.Descriptor(target.ID)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return fmt.Errorf("the type %d has a name and no descriptor", target.ID)
+			}
+			nt, ok := d.(*catalog.NominalType)
+			if !ok {
+				return fmt.Errorf("the name of the type %d names a descriptor of a %s", target.ID, d.Object().Kind)
+			}
+			return yield(systemviews.TypesRow[types.Value]{
+				SchemaName: types.StringValue(schema),
+				TypeName:   types.StringValue(name),
+				BaseType:   types.StringValue(nt.Base.String()),
+			})
+		})
+	})
+}
+
 // readTables reads system.tables: each table, with its size in every
 // tenant, which access.TableSize measures from its keys, and
 // access.AppendOnlySize from the rows of an Append-Only table.
@@ -138,6 +166,7 @@ func readTables(c *Context, yield func(row systemviews.TablesRow[types.Value]) e
 			TableKind:       types.StringValue(kind),
 			TimeIndexColumn: timeIndex,
 			TtlInterval:     ttl,
+			IsShared:        types.BoolValue(t.Shared),
 		})
 	})
 }
@@ -220,9 +249,8 @@ func expression(x *catalog.Expression) types.Value {
 	return types.StringValue(x.SQL)
 }
 
-// readIndexes reads system.indexes: each declared single-column secondary
-// index of each table (excluding automatic REF indexes), ordered by
-// (schema_name, table_name, column_name).
+// readIndexes reads system.indexes: each single-column secondary index of each
+// table, ordered by (schema_name, table_name, column_name).
 func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value]) error) error {
 	return eachTable(c, func(schema, name string, t *catalog.Table) error {
 		type entry struct {
@@ -249,6 +277,42 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 				ColumnName:         types.StringValue(e.col),
 				MultiValued:        types.BoolValue(e.ix.MultiValued(t)),
 				KeyEncodingVersion: version,
+				IsExplicit:         types.BoolValue(e.ix.Explicit),
+				IsLinkAuto:         types.BoolValue(t.IsLinkAutoIndex(e.ix.Column)),
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// readLinks reads system.links: each declared table link of each table,
+// ordered by (schema_name, table_name, link_name).
+func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) error) error {
+	return eachTable(c, func(schema, name string, t *catalog.Table) error {
+		if len(t.Links) == 0 {
+			return nil
+		}
+		links := slices.Clone(t.Links)
+		slices.SortFunc(links, func(a, b catalog.Link) int { return cmp.Compare(a.Name, b.Name) })
+		for _, l := range links {
+			cols := make([]types.Value, len(l.Columns))
+			for i, cid := range l.Columns {
+				col, err := columnName(t, cid)
+				if err != nil {
+					return err
+				}
+				cols[i] = types.StringValue(col)
+			}
+			err := yield(systemviews.LinksRow[types.Value]{
+				SchemaName:   types.StringValue(schema),
+				TableName:    types.StringValue(name),
+				LinkName:     types.StringValue(l.Name),
+				ColumnNames:  types.ArrayValue(cols),
+				TargetSchema: types.StringValue(l.TargetSchema),
+				TargetName:   types.StringValue(l.TargetName),
 			})
 			if err != nil {
 				return err

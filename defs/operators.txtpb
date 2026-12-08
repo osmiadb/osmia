@@ -187,6 +187,13 @@ operators {
   group: OPERATOR_GROUP_ACCESS
 }
 operators {
+  name: "project"
+  syntax: ".(...)"
+  fixity: FIXITY_POSTFIX
+  level: "postfix"
+  group: OPERATOR_GROUP_ACCESS
+}
+operators {
   name: "json_get"
   syntax: "->"
   fixity: FIXITY_POSTFIX

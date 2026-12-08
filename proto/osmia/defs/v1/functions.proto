@@ -82,6 +82,8 @@ enum FunctionGroup {
   FUNCTION_GROUP_LAST_INSERT = 7;
   // Maps.
   FUNCTION_GROUP_MAP = 8;
+  // NULL handling.
+  FUNCTION_GROUP_NULL = 9;
 }
 
 // Form is one way to call a function: its parameters, the types of its

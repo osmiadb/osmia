@@ -157,6 +157,12 @@ type CreateSchema struct{ bind.CreateSchema }
 // DropSchema is the plan of a DROP SCHEMA.
 type DropSchema struct{ bind.DropSchema }
 
+// CreateType is the plan of a CREATE TYPE.
+type CreateType struct{ bind.CreateType }
+
+// DropType is the plan of a DROP TYPE.
+type DropType struct{ bind.DropType }
+
 // CreateTable is the plan of a CREATE TABLE.
 type CreateTable struct{ bind.CreateTable }
 
@@ -178,6 +184,8 @@ func (*TruncateTable) planned() {}
 func (*PurgeTenant) planned()   {}
 func (*CreateSchema) planned()  {}
 func (*DropSchema) planned()    {}
+func (*CreateType) planned()    {}
+func (*DropType) planned()      {}
 func (*CreateTable) planned()   {}
 func (*DropTable) planned()     {}
 func (*AlterTable) planned()    {}
@@ -218,6 +226,10 @@ func build(s bind.Statement) Plan {
 		return &CreateSchema{*s}
 	case *bind.DropSchema:
 		return &DropSchema{*s}
+	case *bind.CreateType:
+		return &CreateType{*s}
+	case *bind.DropType:
+		return &DropType{*s}
 	case *bind.CreateTable:
 		return &CreateTable{*s}
 	case *bind.DropTable:

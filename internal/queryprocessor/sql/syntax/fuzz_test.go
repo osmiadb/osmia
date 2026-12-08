@@ -17,6 +17,8 @@ func FuzzParse(f *testing.F) {
 		"SELECT a IN (SELECT b FROM u), EXISTS (SELECT 1), a NOT LIKE 'x%' ESCAPE '!', a IS NOT DISTINCT FROM b",
 		"SELECT STRUCT(1 AS id, MAP['a' => ARRAY[1.5e0]] AS m), STRUCT(?, NULL), MAP[], UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'",
 		"SELECT t.project.(id, name AS title, owner.(id, name)) FROM unnest(?) AS t(id task_id, title STRING)",
+		"CREATE TYPE IF NOT EXISTS billing.amount AS DECIMAL(12, 2)",
+		"DROP TYPE IF EXISTS billing.amount CASCADE",
 		"CREATE TABLE plans (id plan_id, SHARED, PRIMARY KEY (id), LINK parent (id) TO plans)",
 		"INSERT INTO t (a, b) VALUES (1, 'x'), (?, X'00') ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE t.a > 0 RETURNING *",
 		"INSERT INTO t (id, n) SELECT * FROM u ON CONFLICT DO NOTHING IN BACKGROUND",

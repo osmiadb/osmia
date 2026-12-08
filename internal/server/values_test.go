@@ -103,6 +103,11 @@ func TestAValueOfEachKindConvertsBothWays(t *testing.T) {
 		{"Array", arrayPV(pv(int64(1)), pv(int64(2))), typestest.Must(types.ArrayOf(types.Of(types.Int64))), nil},
 		{"Struct", structPV(pv(nil), decimalPV("2")), row, structPV(pv(nil), decimalPV("2.000"))},
 		{"Map", mapPV(pv("b"), arrayPV(), pv("a"), arrayPV(pv(int64(1)))), typestest.Must(types.MapOf(types.Of(types.String), typestest.Must(types.ArrayOf(types.Of(types.Int64))))), mapPV(pv("a"), arrayPV(pv(int64(1))), pv("b"), arrayPV())},
+		{"Nominal UUID", uuidPV("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), types.NominalOf(types.NominalTarget{ID: 1, Schema: "public", Name: "task_id"}, types.Of(types.UUID)), nil},
+		{"Nominal DECIMAL", decimalPV("-1.50"), types.NominalOf(types.NominalTarget{ID: 2, Schema: "billing", Name: "amount"}, typestest.Must(types.DecimalOf(10, 3))), decimalPV("-1.500")},
+		{"Unresolved Nominal DECIMAL", decimalPV("-1.55"), types.NominalOf(types.NominalTarget{Schema: "billing", Name: "amount"}, types.Type{}), decimalPV("-1.55")},
+		{"Nullable Nominal", pv(nil), typestest.Nullable(types.NominalOf(types.NominalTarget{ID: 1, Schema: "public", Name: "task_id"}, types.Of(types.UUID))), pv(nil)},
+		{"Array of Nominal", arrayPV(pv("a"), pv("b")), typestest.Must(types.ArrayOf(types.NominalOf(types.NominalTarget{ID: 3, Schema: "public", Name: "plan_id"}, types.Of(types.String)))), nil},
 	} {
 		vs, err := params([]*osmiav1.Value{c.sent}, "the test")
 		if err != nil {

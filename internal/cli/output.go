@@ -119,7 +119,7 @@ func valueOf(v *osmiav1.Value, t types.Type) (types.Value, error) {
 		if err != nil {
 			return types.Value{}, err
 		}
-		if !d.FitsIn(t.Precision(), t.Scale()) {
+		if vt := t.ValueType(); vt.Kind() == types.Decimal && !d.FitsIn(vt.Precision(), vt.Scale()) {
 			return types.Value{}, errors.New("the DECIMAL does not fit its type")
 		}
 		return types.DecimalValue(d), nil
@@ -228,10 +228,20 @@ func valueOf(v *osmiav1.Value, t types.Type) (types.Value, error) {
 	return types.Value{}, errors.New("it has no kind that osmia sql knows")
 }
 
-// refValueType returns the type of the value v of the type t: for a REF,
-// whose type in a result has no type of its key, the type that v gives, and
-// t for the other types. A REF is the value of its key.
+// refValueType returns the type of the value v of the type t: for a REF or
+// unresolved Nominal type, whose type in a result has no underlying base type,
+// the type that v gives, and t for the other types.
 func refValueType(v types.Value, t types.Type) types.Type {
+	if t.Kind() == types.Nominal {
+		if base, ok := t.BaseType(); ok {
+			return base
+		}
+		vt, err := types.TypeOf(v)
+		if err != nil {
+			return t
+		}
+		return vt
+	}
 	if t.Kind() != types.Ref {
 		return t
 	}
@@ -242,9 +252,16 @@ func refValueType(v types.Value, t types.Type) types.Type {
 	return vt
 }
 
-// ofKind fails when the type t does not have the kind k of a value. A REF
-// takes a value of any kind that a key has.
+// ofKind fails when the type t does not have the kind k of a value. A REF or
+// unresolved Nominal type takes a value of any ordered scalar kind.
 func ofKind(k types.Kind, t types.Type) error {
+	if t.Kind() == types.Nominal {
+		if base, ok := t.BaseType(); ok {
+			t = base
+		} else if k.Ordered() {
+			return nil
+		}
+	}
 	if t.Kind() == types.Ref && k.Ordered() {
 		return nil
 	}

@@ -294,7 +294,7 @@ func FormKernels[K any](impl Forms[K]) Kernels[K] {
 
 // All returns every operator, in the order of the list.
 func All() []Operator {
-	return []Operator{Add, Subtract, Multiply, Divide, Negate, Modulo, Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual, IsNull, IsDistinctFrom, Between, In, And, Or, Not, Concat, Like, Element, MapValue, Field, JsonGet, JsonGetText}
+	return []Operator{Add, Subtract, Multiply, Divide, Negate, Modulo, Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual, IsNull, IsDistinctFrom, Between, In, And, Or, Not, Concat, Like, Element, MapValue, Field, Project, JsonGet, JsonGetText}
 }
 
 // Levels returns every level, from the level that binds most tightly.
@@ -328,8 +328,9 @@ var (
 	Element        = Operator{22} // arr[i]
 	MapValue       = Operator{23} // m[k]
 	Field          = Operator{24} // .field
-	JsonGet        = Operator{25} // ->
-	JsonGetText    = Operator{26} // ->>
+	Project        = Operator{25} // .(...)
+	JsonGet        = Operator{26} // ->
+	JsonGetText    = Operator{27} // ->>
 )
 
 // The levels of the list, from the level that binds most tightly.
@@ -398,6 +399,7 @@ var operatorTable = [...]operatorEntry{
 	{name: "element", syntax: []string{"arr[i]"}, fixity: FixityPostfix, level: LevelPostfix},
 	{name: "map_value", syntax: []string{"m[k]"}, fixity: FixityPostfix, level: LevelPostfix},
 	{name: "field", syntax: []string{".field"}, fixity: FixityPostfix, level: LevelPostfix},
+	{name: "project", syntax: []string{".(...)"}, fixity: FixityPostfix, level: LevelPostfix},
 	{name: "json_get", syntax: []string{"->"}, fixity: FixityPostfix, level: LevelPostfix, result: sqltypes.ResultOf(sqltypes.Json, true), hasResult: true},
 	{name: "json_get_text", syntax: []string{"->>"}, fixity: FixityPostfix, level: LevelPostfix, result: sqltypes.ResultOf(sqltypes.String, true), hasResult: true},
 }
@@ -450,7 +452,7 @@ var formTable = [...]formEntry{
 // levelTable holds the levels. Its first entry is the zero value of Level.
 var levelTable = [...]levelEntry{
 	{},
-	{name: "postfix", associativity: AssociativityLeft, operators: []Operator{Element, MapValue, Field, JsonGet, JsonGetText}},
+	{name: "postfix", associativity: AssociativityLeft, operators: []Operator{Element, MapValue, Field, Project, JsonGet, JsonGetText}},
 	{name: "unary", associativity: AssociativityRight, operators: []Operator{Negate}},
 	{name: "multiplicative", associativity: AssociativityLeft, operators: []Operator{Multiply, Divide, Modulo}},
 	{name: "additive", associativity: AssociativityLeft, operators: []Operator{Add, Subtract}},

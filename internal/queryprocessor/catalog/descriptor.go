@@ -10,8 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// Descriptor is the definition of one object: a *Namespace, a *Table, a
-// *Stream, or a *Consumer.
+// Descriptor is the definition of one object: a *Namespace, a *NominalType, a
+// *Table, a *Stream, or a *Consumer.
 type Descriptor interface {
 	// Object returns the kind and the ID of the object.
 	Object() NameTarget
@@ -46,6 +46,9 @@ type IndexID uint32
 // ConstraintID is the ID of a constraint in its table, given like a
 // ColumnID. The primary key is a constraint.
 type ConstraintID uint32
+
+// LinkID is the ID of a table-level LINK in its table, given like a ColumnID.
+type LinkID uint32
 
 // KeyVersion is a version of the encoding of keys: of the keys of the rows
 // of a table, or of the keys of the entries of an index or of a unique
@@ -119,6 +122,18 @@ type Table struct {
 	// TTLInterval is the length of the TTL of an Append-Only table, at least
 	// AppendOnlyTTLMinMicros, or the zero Interval when the table has no TTL.
 	TTLInterval timeval.Interval
+	// Shared is true for a SHARED standard table readable from tenanted
+	// requests on Shard 0. A table cannot declare both Shared and TenantColumn,
+	// nor Shared and AppendOnly.
+	Shared bool
+	// MaxLinkID is the highest ID that the table gave to a table-level LINK.
+	// It only grows. 0 is the value before the table gives the first ID.
+	MaxLinkID LinkID
+	// Links are the table-level LINK definitions of the table, in the order of
+	// their IDs. IncomingTableLinks are the table-level LINKs of tables that
+	// point to t, in the order of their tables and then link IDs.
+	Links              []Link
+	IncomingTableLinks []IncomingTableLink
 }
 
 // Column is the definition of one column of a table.
@@ -283,11 +298,14 @@ func (t *Table) validate() error {
 		}
 	}
 	if t.HasTenant() {
+		if t.Shared {
+			return fmt.Errorf("the table %d declares both TENANT KEY and SHARED", t.ID)
+		}
 		c, found := t.ColumnIndex(t.TenantColumn)
 		switch {
 		case !found:
 			return fmt.Errorf("the table %d has the tenant column ID %d, which is no column of the table", t.ID, t.TenantColumn)
-		case !tenant.ColumnKind(t.Columns[c].Type.Kind()):
+		case !tenant.ColumnKind(t.Columns[c].Type.ValueType().Kind()):
 			return fmt.Errorf("the tenant column %q of the table %d has the type %s, which a tenant column does not have", t.Columns[c].Name, t.ID, t.Columns[c].Type)
 		case t.Columns[c].Type.Nullable():
 			return fmt.Errorf("the tenant column %q of the table %d allows NULL", t.Columns[c].Name, t.ID)
@@ -348,6 +366,10 @@ func (t *Table) validateAppendOnly() error {
 		return fmt.Errorf("the Append-Only table %d has %d unique constraints", t.ID, len(t.Uniques))
 	case len(t.RefKeys) > 0 || len(t.IncomingLinks) > 0:
 		return fmt.Errorf("the Append-Only table %d has %d keys of REF columns and %d links that point to it", t.ID, len(t.RefKeys), len(t.IncomingLinks))
+	case t.Shared:
+		return fmt.Errorf("the Append-Only table %d declares SHARED", t.ID)
+	case len(t.Links) > 0 || len(t.IncomingTableLinks) > 0:
+		return fmt.Errorf("the Append-Only table %d has %d links and %d incoming links", t.ID, len(t.Links), len(t.IncomingTableLinks))
 	}
 	for _, c := range t.Columns {
 		switch {
@@ -361,7 +383,7 @@ func (t *Table) validateAppendOnly() error {
 	switch {
 	case !found:
 		return fmt.Errorf("the Append-Only table %d has the TIME INDEX column ID %d, which is no column of the table", t.ID, t.TimeIndexColumn)
-	case t.Columns[i].Type.Kind() != types.Timestamp || t.Columns[i].Type.Nullable():
+	case t.Columns[i].Type.ValueType().Kind() != types.Timestamp || t.Columns[i].Type.Nullable():
 		return fmt.Errorf("the TIME INDEX column %q of the Append-Only table %d has the type %s, and a TIME INDEX column is TIMESTAMP without NULL", t.Columns[i].Name, t.ID, t.Columns[i].Type)
 	case t.Columns[i].Generated != nil:
 		return fmt.Errorf("the TIME INDEX column %q of the Append-Only table %d is generated", t.Columns[i].Name, t.ID)
@@ -425,8 +447,10 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 		msg.Kind = &internalv1.Descriptor_Stream{Stream: streamMessage(d)}
 	case *Consumer:
 		msg.Kind = &internalv1.Descriptor_Consumer{Consumer: consumerMessage(d)}
+	case *NominalType:
+		msg.Kind = &internalv1.Descriptor_NominalType{NominalType: nominalTypeMessage(d)}
 	default:
-		return nil, fmt.Errorf("encode a descriptor: the descriptor has the type %T, and the descriptors are the types *Namespace, *Table, *Stream, and *Consumer", d)
+		return nil, fmt.Errorf("encode a descriptor: the descriptor has the type %T, and the descriptors are the types *Namespace, *NominalType, *Table, *Stream, and *Consumer", d)
 	}
 	value, err := marshal(&msg)
 	if err != nil {
@@ -451,6 +475,8 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 		AppendOnly:        t.AppendOnly,
 		TimeIndexColumnId: uint32(t.TimeIndexColumn),
 		TtlIntervalMicros: t.TTLInterval.Micros(),
+		IsShared:          t.Shared,
+		MaxLinkId:         uint32(t.MaxLinkID),
 	}
 	for i, c := range t.Columns {
 		msg.Columns[i] = &internalv1.ColumnDescriptor{
@@ -472,6 +498,7 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 			IndexId:    uint32(ix.ID),
 			ColumnId:   uint32(ix.Column),
 			KeyVersion: uint32(ix.KeyVersion),
+			IsExplicit: ix.Explicit,
 		})
 	}
 	for _, u := range t.Uniques {
@@ -485,6 +512,24 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 	}
 	for _, l := range t.IncomingLinks {
 		msg.IncomingLinks = append(msg.IncomingLinks, &internalv1.IncomingLink{TableId: uint64(l.Table), ColumnId: uint32(l.Column), TableName: l.TableName})
+	}
+	for _, l := range t.Links {
+		msg.Links = append(msg.Links, &internalv1.LinkDescriptor{
+			Id:            uint32(l.ID),
+			Name:          l.Name,
+			ColumnIds:     columnIDs(l.Columns),
+			TargetTableId: uint64(l.TargetTable),
+			TargetSchema:  l.TargetSchema,
+			TargetName:    l.TargetName,
+		})
+	}
+	for _, l := range t.IncomingTableLinks {
+		msg.IncomingTableLinks = append(msg.IncomingTableLinks, &internalv1.IncomingTableLink{
+			TableId:   uint64(l.Table),
+			LinkId:    uint32(l.Link),
+			TableName: l.TableName,
+			LinkName:  l.LinkName,
+		})
 	}
 	return msg
 }
@@ -547,11 +592,12 @@ var typeKinds = map[types.Kind]internalv1.TypeKind{
 	types.Struct:    internalv1.TypeKind_TYPE_KIND_STRUCT,
 	types.Map:       internalv1.TypeKind_TYPE_KIND_MAP,
 	types.Ref:       internalv1.TypeKind_TYPE_KIND_REF,
+	types.Nominal:   internalv1.TypeKind_TYPE_KIND_NOMINAL,
 }
 
 // ColumnKind returns the kind of the type t as the internal encoding of the
 // catalog numbers it: the kind of a column that the Columnar Store stores.
-func ColumnKind(t types.Type) uint8 { return uint8(typeKinds[t.Kind()]) }
+func ColumnKind(t types.Type) uint8 { return uint8(typeKinds[t.ValueType().Kind()]) }
 
 // kindsOfMessages holds the kind of each kind of a message.
 var kindsOfMessages = func() map[internalv1.TypeKind]types.Kind {
@@ -583,6 +629,16 @@ func typeMessage(t types.Type) *internalv1.ColumnType {
 	case types.Ref:
 		target := t.Target()
 		msg.RefTableId, msg.RefTableName, msg.Element = target.ID, target.Name, typeMessage(t.KeyType())
+	case types.Nominal:
+		target := t.NominalTarget()
+		base, ok := t.BaseType()
+		if !ok {
+			panic("catalog: encode unresolved nominal type " + t.String())
+		}
+		msg.NominalTypeId = target.ID
+		msg.NominalSchemaName = target.Schema
+		msg.NominalTypeName = target.Name
+		msg.Element = typeMessage(base)
 	}
 	return msg
 }
@@ -634,6 +690,8 @@ func columnType(msg *internalv1.ColumnType) (types.Type, error) {
 		t, err = types.StructOf(fields)
 	case types.Ref:
 		t, err = refType(msg)
+	case types.Nominal:
+		t, err = nominalColumnType(msg)
 	default:
 		t = types.Of(kind)
 	}
@@ -644,6 +702,27 @@ func columnType(msg *internalv1.ColumnType) (types.Type, error) {
 		return types.NullableOf(t)
 	}
 	return t, nil
+}
+
+// nominalColumnType returns the Nominal type of the message msg. It fails when
+// the nominal type has no identity or an invalid base scalar type.
+func nominalColumnType(msg *internalv1.ColumnType) (types.Type, error) {
+	target := types.NominalTarget{
+		ID:     msg.GetNominalTypeId(),
+		Schema: msg.GetNominalSchemaName(),
+		Name:   msg.GetNominalTypeName(),
+	}
+	if target.ID == 0 || target.Schema == "" || target.Name == "" {
+		return types.Type{}, fmt.Errorf("the nominal type has no ID, schema, or name")
+	}
+	base, err := part(msg.GetElement(), "the base type of a nominal type")
+	if err != nil {
+		return types.Type{}, err
+	}
+	if base.Nullable() || base.Kind() == types.Nominal || !base.Kind().Ordered() {
+		return types.Type{}, fmt.Errorf("the nominal type %s has the base type %s, which is not a built-in ordered scalar type", target.FullName(), base)
+	}
+	return types.NominalOf(target, base), nil
 }
 
 // refType returns the REF of the message msg. It fails when the REF has no
@@ -694,6 +773,12 @@ func DecodeDescriptor(id ObjectID, value []byte) (Descriptor, error) {
 		d = stream(id, kind.Stream)
 	case *internalv1.Descriptor_Consumer:
 		d = consumer(id, kind.Consumer)
+	case *internalv1.Descriptor_NominalType:
+		nt, err := nominalType(id, kind.NominalType)
+		if err != nil {
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+		}
+		d = nt
 	default:
 		return nil, fmt.Errorf("decode the descriptor of the object %d: the descriptor has a kind that this build does not know", id)
 	}
@@ -721,6 +806,8 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 		AppendOnly:      msg.GetAppendOnly(),
 		TimeIndexColumn: ColumnID(msg.GetTimeIndexColumnId()),
 		TTLInterval:     ttl,
+		Shared:          msg.GetIsShared(),
+		MaxLinkID:       LinkID(msg.GetMaxLinkId()),
 	}
 	if cols := msg.GetColumns(); len(cols) > 0 {
 		t.Columns = make([]Column, len(cols))
@@ -752,11 +839,34 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 	}
 	pk := msg.GetPrimaryKey()
 	t.PrimaryKey = PrimaryKey{ID: ConstraintID(pk.GetConstraintId()), Name: pk.GetName(), Columns: columnIDsOf(pk.GetColumnIds())}
+	for _, m := range msg.GetLinks() {
+		t.Links = append(t.Links, Link{
+			ID:           LinkID(m.GetId()),
+			Name:         m.GetName(),
+			Columns:      columnIDsOf(m.GetColumnIds()),
+			TargetTable:  ObjectID(m.GetTargetTableId()),
+			TargetSchema: m.GetTargetSchema(),
+			TargetName:   m.GetTargetName(),
+		})
+	}
+	for _, m := range msg.GetIncomingTableLinks() {
+		t.IncomingTableLinks = append(t.IncomingTableLinks, IncomingTableLink{
+			Table:     ObjectID(m.GetTableId()),
+			Link:      LinkID(m.GetLinkId()),
+			TableName: m.GetTableName(),
+			LinkName:  m.GetLinkName(),
+		})
+	}
 	for _, m := range msg.GetIndexes() {
+		col := ColumnID(m.GetColumnId())
+		// Legacy descriptors encoded before is_explicit existed leave
+		// is_explicit false on explicit indexes that are not link auto-indexes.
+		explicit := m.GetIsExplicit() || !t.IsLinkAutoIndex(col)
 		t.Indexes = append(t.Indexes, Index{
 			ID:         IndexID(m.GetIndexId()),
-			Column:     ColumnID(m.GetColumnId()),
+			Column:     col,
 			KeyVersion: KeyVersion(m.GetKeyVersion()),
+			Explicit:   explicit,
 		})
 	}
 	for _, m := range msg.GetUniques() {

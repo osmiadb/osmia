@@ -1,10 +1,6 @@
 package queryprocessor
 
 import (
-	"errors"
-	"fmt"
-
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -34,13 +30,9 @@ type statementTx interface {
 // Transaction. It fails with TYPE_MISMATCH when the elements of an Array or the
 // entries of a Map in a value have different types.
 func prepare(tx statementTx, parsed *syntax.Parsed, params []types.Value, query bool) (plan.Plan, error) {
-	typs := make([]types.Type, len(params))
-	for i, v := range params {
-		t, err := types.TypeOf(v)
-		if err != nil {
-			return nil, ofParameter(err, i)
-		}
-		typs[i] = t
+	typs, err := paramTypes(params)
+	if err != nil {
+		return nil, err
 	}
 	// The statements that change the definitions read the catalog through
 	// the transaction, and those reads have no source.
@@ -51,15 +43,4 @@ func prepare(tx statementTx, parsed *syntax.Parsed, params []types.Value, query 
 		return nil, err
 	}
 	return plan.Build(s), nil
-}
-
-// ofParameter returns err, an error of the value of the parameter at the
-// index i, with the number of the parameter in front of its message. It
-// keeps the reason and the metadata of err.
-func ofParameter(err error, i int) error {
-	var e *dberr.Error
-	if !errors.As(err, &e) {
-		return err
-	}
-	return e.Within(fmt.Sprintf("the parameter %d", i+1))
 }

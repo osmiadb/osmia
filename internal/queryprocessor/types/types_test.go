@@ -81,7 +81,7 @@ func TestTypeNamesAreTheNamesOfSQL(t *testing.T) {
 			t.Errorf("the name of the type %s is %q, want %q", c.want, got, c.want)
 		}
 	}
-	if types.Kind(0).Valid() || !types.Ref.Valid() || types.Kind(types.Ref+1).Valid() {
+	if types.Kind(0).Valid() || !types.Nominal.Valid() || types.Kind(types.Nominal+1).Valid() {
 		t.Error("Valid does not hold exactly for the kinds")
 	}
 }
@@ -863,5 +863,157 @@ func TestAValueWithoutItsTenant(t *testing.T) {
 	}
 	if _, ok := key.InTenant("t1").WithoutTenant().Tenant(); ok {
 		t.Error("WithoutTenant keeps the tenant ID of a key")
+	}
+}
+
+func TestNominalType(t *testing.T) {
+	tokyo := zone(t, "Asia/Tokyo")
+	orderedBases := []types.Type{
+		types.Of(types.Bool),
+		int64Type,
+		types.Of(types.Uint64),
+		decimalOf(12, 2),
+		types.Of(types.Float64),
+		stringType,
+		types.Of(types.Bytes),
+		types.Of(types.UUID),
+		types.Of(types.Timestamp),
+		types.TimestampIn(tokyo),
+		types.Of(types.Date),
+		types.Of(types.Interval),
+	}
+	for i, base := range orderedBases {
+		id := uint64(100 + i)
+		nt := types.NominalOf(types.NominalTarget{ID: id, Schema: "public", Name: "t"}, base)
+		if nt.Kind() != types.Nominal || !nt.Kind().Ordered() || !nt.Keyable() || !nt.Complete() {
+			t.Errorf("Nominal(%s): kind=%v ordered=%v keyable=%v complete=%v", base, nt.Kind(), nt.Kind().Ordered(), nt.Keyable(), nt.Complete())
+		}
+		gotBase, ok := nt.BaseType()
+		if !ok || !gotBase.Identical(base) {
+			t.Errorf("BaseType(%s) = (%s, %v), want (%s, true)", nt, gotBase, ok, base)
+		}
+		if vt := nt.ValueType(); !vt.Identical(base) {
+			t.Errorf("ValueType(%s) = %s, want %s", nt, vt, base)
+		}
+		nullNT := typestest.Nullable(nt)
+		if vt := nullNT.ValueType(); !vt.Identical(typestest.Nullable(base)) {
+			t.Errorf("ValueType(%s) = %s, want Nullable(%s)", nullNT, vt, base)
+		}
+	}
+
+	taskID := types.NominalOf(types.NominalTarget{ID: 10, Schema: "public", Name: "task_id"}, types.Of(types.UUID))
+	taskIDRenamed := types.NominalOf(types.NominalTarget{ID: 10, Schema: "work", Name: "item_id"}, types.Of(types.UUID))
+	projID := types.NominalOf(types.NominalTarget{ID: 11, Schema: "public", Name: "project_id"}, types.Of(types.UUID))
+	if !taskID.Equal(taskIDRenamed) || !taskID.Accepts(taskIDRenamed) || !taskID.Identical(taskIDRenamed) {
+		t.Error("two nominal types with the same ID must be equal, identical, and mutually acceptable")
+	}
+	if taskID.Equal(projID) || taskID.Accepts(projID) || taskID.Accepts(types.Of(types.UUID)) || types.Of(types.UUID).Accepts(taskID) {
+		t.Error("distinct nominal types or base types must not be equal or mutually acceptable")
+	}
+	if got := taskID.String(); got != "public.task_id" {
+		t.Errorf("String() = %q, want public.task_id", got)
+	}
+	reserved := types.NominalOf(types.NominalTarget{ID: 12, Schema: "public", Name: "order"}, int64Type)
+	if got := reserved.String(); got != `public."order"` {
+		t.Errorf("String() for reserved word = %q, want public.\"order\"", got)
+	}
+
+	// Nominal inside Nullable, Array, Map (key & value), Struct.
+	planID := types.NominalOf(types.NominalTarget{ID: 13, Schema: "public", Name: "plan_id"}, stringType)
+	arr := arrayOf(taskID)
+	mp := mapOf(planID, taskID)
+	st := structOf(field("id", taskID), field("plan", typestest.Nullable(planID)))
+	if got := arr.String(); got != "Array(public.task_id)" {
+		t.Errorf("Array(nominal) = %q", got)
+	}
+	if got := mp.String(); got != "Map(public.plan_id, public.task_id)" {
+		t.Errorf("Map(nominal, nominal) = %q", got)
+	}
+	if got := st.String(); got != "Struct(id public.task_id, plan Nullable(public.plan_id))" {
+		t.Errorf("Struct(nominal) = %q", got)
+	}
+
+	// Nesting depth transparency: Nominal adds 0 depth, so nesting MaxDepth composites around Nominal succeeds, and MaxDepth+1 fails.
+	cur := taskID
+	for i := range types.MaxDepth {
+		var err error
+		switch i % 3 {
+		case 0:
+			cur, err = types.MapOf(planID, cur)
+		case 1:
+			cur, err = types.StructOf([]types.Field{field("f", cur)})
+		default:
+			cur, err = types.ArrayOf(cur)
+		}
+		if err != nil {
+			t.Fatalf("nesting nominal at depth %d failed: %v", i+1, err)
+		}
+	}
+	if _, err := types.ArrayOf(cur); err == nil {
+		t.Error("nesting past MaxDepth around Nominal succeeded, want error")
+	}
+
+	// MaxFields with nominal fields succeeds at MaxFields and fails at MaxFields+1.
+	fields := make([]types.Field, types.MaxFields)
+	for i := range fields {
+		fields[i] = field(fmt.Sprintf("f%d", i), taskID)
+	}
+	if _, err := types.StructOf(fields); err != nil {
+		t.Fatalf("StructOf MaxFields nominal fields: %v", err)
+	}
+	fields = append(fields, field("extra", taskID))
+	if _, err := types.StructOf(fields); err == nil {
+		t.Error("StructOf MaxFields+1 nominal fields succeeded, want error")
+	}
+
+	// Check validates against the base type and nullability.
+	amount := types.NominalOf(types.NominalTarget{ID: 14, Schema: "billing", Name: "amount"}, decimalOf(5, 2))
+	if err := amount.Check(types.DecimalValue(dec(t, "123.45"))); err != nil {
+		t.Errorf("Check valid decimal in nominal: %v", err)
+	}
+	if err := amount.Check(types.DecimalValue(dec(t, "1234.56"))); reasonOf(err) != reasons.ValueOutOfRange {
+		t.Errorf("Check overflow decimal in nominal: %v, want VALUE_OUT_OF_RANGE", err)
+	}
+	if err := amount.Check(types.Null()); err == nil {
+		t.Error("Check NULL in non-nullable nominal succeeded, want error")
+	}
+	if err := typestest.Nullable(amount).Check(types.Null()); err != nil {
+		t.Errorf("Check NULL in nullable nominal: %v", err)
+	}
+
+	// Unresolved nominal type (catalog-less ParseType).
+	unresolved := types.NominalOf(types.NominalTarget{Schema: "public", Name: "task_id"}, types.Type{})
+	if _, ok := unresolved.BaseType(); ok {
+		t.Error("unresolved nominal reported resolved base type")
+	}
+	if !unresolved.Complete() || unresolved.String() != "public.task_id" {
+		t.Errorf("unresolved nominal: complete=%v string=%q", unresolved.Complete(), unresolved.String())
+	}
+	if err := unresolved.Check(types.Null()); err == nil {
+		t.Error("unresolved non-nullable nominal accepted NULL")
+	}
+	if err := unresolved.Check(types.StringValue("abc")); err == nil {
+		t.Error("unresolved nominal Check scalar succeeded without base type, want error")
+	}
+
+	// Invalid base types panic.
+	invalidBases := []types.Type{
+		jsonType,
+		typestest.Nullable(int64Type),
+		arrayOf(int64Type),
+		structOf(field("a", int64Type)),
+		mapOf(stringType, int64Type),
+		types.RefOf(types.RefTarget{ID: 1, Name: "public.t"}, int64Type),
+		taskID,
+	}
+	for _, bad := range invalidBases {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("NominalOf(%s) did not panic", bad)
+				}
+			}()
+			types.NominalOf(types.NominalTarget{ID: 99, Schema: "public", Name: "bad"}, bad)
+		}()
 	}
 }

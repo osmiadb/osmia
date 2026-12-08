@@ -128,7 +128,7 @@ func scalarTypes() ([]types.Type, error) {
 	var out []types.Type
 	for k := types.Kind(1); k.Valid(); k++ {
 		switch {
-		case k.Composite(), k == types.Ref:
+		case k.Composite(), k == types.Ref, k == types.Nominal:
 		case k == types.Decimal:
 			for _, ps := range [][2]int{{38, 0}, {38, 38}, {12, 4}} {
 				t, err := types.DecimalOf(ps[0], ps[1])
@@ -660,6 +660,8 @@ func (g valueGen) value(t types.Type, depth int) Value {
 	switch t.Kind() {
 	case types.Ref:
 		return g.value(t.KeyType(), depth)
+	case types.Nominal:
+		return g.value(t.ValueType(), depth)
 	case types.Bool:
 		return BoolValue(r.IntN(2) == 0)
 	case types.Int64:

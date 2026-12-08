@@ -349,3 +349,135 @@ func TestUnreadableFile(t *testing.T) {
 		t.Fatalf("code %d, stderr %q; want %d and the name of the file", code, stderr, exitError)
 	}
 }
+
+func TestWorkspaceCoverageValid(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"go.work": `go 1.27
+
+use (
+	.
+	./api/go
+	./sdk/go
+)
+`,
+		".github/workflows/ci.yml": `permissions:
+  contents: read
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - run: go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...
+      - run: go run ./tools/msgcheck ./... ./api/go/... ./sdk/go/...
+      - uses: golangci/golangci-lint-action@` + hash + ` # v9.3.0
+        with:
+          args: ./... ./api/go/... ./sdk/go/...
+      - uses: golangci/golangci-lint-action@` + hash + ` # v9.3.0
+        with:
+          args: --build-tags osmiatest ./... ./api/go/... ./sdk/go/...
+      - run: |
+          for m in $(go list -m -f '{{.Dir}}'); do echo "$m"; done
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          packages=$(go list ./... ./api/go/... ./sdk/go/... | grep -v '/test/conformance$')
+          go test -count=2 $packages
+`,
+		".github/workflows/stress.yml": `permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v '/test/conformance$')
+          echo "$packages"
+`,
+		".github/workflows/fuzz.yml": `permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          while IFS= read -r mod; do
+            go test -C "$mod" -tags osmiatest -list '^Fuzz' ./...
+          done < <(go list -m -f '{{.Dir}}')
+`,
+	})
+	code, stdout, stderr := runPincheck(root)
+	if code != 0 || stdout != "" || stderr != "" {
+		t.Fatalf("code %d, stdout %q, stderr %q; want 0 and no output", code, stdout, stderr)
+	}
+}
+
+func TestWorkspaceCoverageMissingModules(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"go.work": `go 1.27
+
+use .
+use ./api/go
+use ./sdk/go // sdk module
+`,
+		".github/workflows/ci.yml": `permissions:
+  contents: read
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - run: go run ./tools/testcheck ./... ./api/go/...
+      - run: go run ./tools/msgcheck ./...
+      - uses: golangci/golangci-lint-action@` + hash + ` # v9.3.0
+        with:
+          args: --build-tags osmiatest ./...
+      - uses: golangci/golangci-lint-action@` + hash + ` # v9.3.0
+        with:
+          version: v2.15.0
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          packages=$(go list -tags osmiatest ./cmd/... ./internal/... | grep -v '/test/conformance$')
+          go test $packages
+`,
+		".github/workflows/stress.yml": `permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          packages=$(go list -tags osmiatest ./... ./api/go/...)
+          echo "$packages"
+`,
+		".github/workflows/fuzz.yml": `permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          go test -tags osmiatest -list '^Fuzz' ./internal/...
+`,
+	})
+	code, stdout, stderr := runPincheck(root)
+	if code != exitViolation {
+		t.Fatalf("code %d, stdout %q, stderr %q; want %d", code, stdout, stderr, exitViolation)
+	}
+	got := slices.Collect(strings.Lines(stdout))
+	want := []string{
+		".github/workflows/ci.yml:7: testcheck does not cover go.work modules ./sdk/go/...\n",
+		".github/workflows/ci.yml:8: msgcheck does not cover go.work modules ./api/go/..., ./sdk/go/...\n",
+		".github/workflows/ci.yml:11: golangci-lint args do not cover go.work modules ./api/go/..., ./sdk/go/...\n",
+		".github/workflows/ci.yml:12: golangci-lint args do not cover go.work modules ./..., ./api/go/..., ./sdk/go/...\n",
+		".github/workflows/ci.yml:19: go list does not cover go.work modules ./..., ./api/go/..., ./sdk/go/...\n",
+		".github/workflows/fuzz.yml:8: fuzz workflow does not cover go.work modules ./..., ./api/go/..., ./sdk/go/...; discover modules with \"go list -m\" and \"go test -C\"\n",
+		".github/workflows/stress.yml:8: go list does not cover go.work modules ./sdk/go/...\n",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, ""), strings.Join(want, ""))
+	}
+	if stderr != "pincheck: workflow problems: 7\n" {
+		t.Errorf("stderr %q", stderr)
+	}
+}

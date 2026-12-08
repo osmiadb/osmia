@@ -16,7 +16,7 @@ import (
 // test, or waits for it, by hand.
 var Analyzer = &analysis.Analyzer{
 	Name:     "testcheck",
-	Doc:      "report goroutines, select between channels, and time limits in test code",
+	Doc:      "report goroutines, select between channels, time limits, real-time waits, and invalid TestMain in test code",
 	Requires: []*analysis.Analyzer{inspect.Analyzer},
 	Run:      run,
 }
@@ -28,12 +28,20 @@ const directive = "//testcheck:allow"
 // time limit.
 var limits = []string{"WithTimeout", "WithTimeoutCause", "WithDeadline", "WithDeadlineCause"}
 
+// timeWaits are the functions of the package time that sleep or wait on real
+// time.
+var timeWaits = []string{"Sleep", "After", "Tick", "NewTimer", "NewTicker", "AfterFunc"}
+
 // bubbles are the functions of the package testing/synctest that run a
 // function in a bubble.
 var bubbles = []string{"Test"}
 
 // noGoroutine is the message for a place that starts a goroutine.
 const noGoroutine = "test code starts no goroutine outside a bubble of testing/synctest, because a wait that a test writes for a goroutine can decide from an old state"
+
+// noTimeWait is the message for a place that sleeps or starts a real-time
+// timer in test code.
+const noTimeWait = "test code waits on no real time outside a bubble of testing/synctest, because real-time sleeps and timers make tests slow and flaky"
 
 // place is a line of a file.
 type place struct {
@@ -52,14 +60,39 @@ type allowance struct {
 	used bool
 }
 
-// helper is the function that runs the tests of a test binary, and checks
-// the goroutines that remain after them.
-const helper = "github.com/osmiadb/osmia/internal/testkit/leakcheck.Run"
+// helperSuffix is the package and function suffix of the leakcheck helper in
+// each module of the repository.
+const helperSuffix = "/internal/testkit/leakcheck.Run"
 
-// module is the module whose test binaries run their tests through the
-// helper. The other modules of the repository cannot import its internal
-// packages without a dependency on the server.
+// module is the root module path of the repository. All modules in the
+// repository share this path prefix and run their tests through their module's
+// internal/testkit/leakcheck.Run.
 const module = "github.com/osmiadb/osmia"
+
+// isRepoModule reports whether path belongs to this repository (or is empty in
+// analyzer unit tests).
+func isRepoModule(path string) bool {
+	return path == "" || path == module || strings.HasPrefix(path, module+"/")
+}
+
+// helperPath returns the expected leakcheck.Run path for pass's module.
+func helperPath(pass *analysis.Pass) string {
+	if pass.Module != nil && pass.Module.Path != "" {
+		return pass.Module.Path + helperSuffix
+	}
+	return module + helperSuffix
+}
+
+// isLeakcheckRun reports whether fn is the Run function of an
+// internal/testkit/leakcheck package in this repository.
+func isLeakcheckRun(fn *types.Func) bool {
+	if fn == nil || fn.Name() != "Run" || fn.Signature().Recv() != nil || fn.Pkg() == nil {
+		return false
+	}
+	p := fn.Pkg().Path()
+	return p == module+"/internal/testkit/leakcheck" ||
+		(strings.HasPrefix(p, module+"/") && strings.HasSuffix(p, "/internal/testkit/leakcheck"))
+}
 
 func run(pass *analysis.Pass) (any, error) {
 	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
@@ -92,6 +125,30 @@ func run(pass *analysis.Pass) (any, error) {
 		pass.Reportf(n.Pos(), "%s; when this place needs it, write %s and the reason on the line above", msg, directive)
 	}
 
+	helper := helperPath(pass)
+	pkgFuncs := map[*types.Func]*ast.FuncDecl{}
+	var testMains []*ast.FuncDecl
+	for _, f := range pass.Files {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			if fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok {
+				pkgFuncs[fn] = fd
+			}
+			if isTestMainDecl(pass, fd) {
+				testMains = append(testMains, fd)
+			}
+		}
+	}
+
+	if pass.Module == nil || isRepoModule(pass.Module.Path) {
+		for _, tm := range testMains {
+			checkTestMainBody(pass, tm, pkgFuncs, helper, report)
+		}
+	}
+
 	filter := []ast.Node{(*ast.GoStmt)(nil), (*ast.SelectStmt)(nil), (*ast.Ident)(nil)}
 	insp.WithStack(filter, func(n ast.Node, push bool, stack []ast.Node) bool {
 		if !push {
@@ -117,7 +174,11 @@ func run(pass *analysis.Pass) (any, error) {
 			switch {
 			case isFunc(pass, n, "context", limits):
 				msg = "test code gives no context a time limit outside a bubble of testing/synctest, because a test does not wait on real time"
-			case isMethod(pass, n, "sync", "WaitGroup", "Go"):
+			case isFunc(pass, n, "time", timeWaits):
+				msg = noTimeWait
+			case isMethod(pass, n, "sync", "WaitGroup", "Go"),
+				isMethod(pass, n, "golang.org/x/sync/errgroup", "Group", "Go"),
+				isMethod(pass, n, "golang.org/x/sync/errgroup", "Group", "TryGo"):
 				// The method starts a goroutine, as a go statement does.
 				msg = noGoroutine
 			case isMethod(pass, n, "testing", "M", "Run"):
@@ -132,17 +193,121 @@ func run(pass *analysis.Pass) (any, error) {
 
 	for _, a := range allowed {
 		if !a.used {
-			pass.Reportf(a.pos, "%s allows nothing here: no goroutine, select, or time limit of test code begins on this line or on the next line", directive)
+			pass.Reportf(a.pos, "%s allows nothing here: no goroutine, select, time limit, or real-time wait of test code begins on this line or on the next line", directive)
 		}
 	}
 	return nil, nil
+}
+
+// isTestMainDecl reports whether fd declares func TestMain(m *testing.M) in a
+// *_test.go file.
+func isTestMainDecl(pass *analysis.Pass, fd *ast.FuncDecl) bool {
+	if fd.Recv != nil || fd.Name.Name != "TestMain" {
+		return false
+	}
+	if !strings.HasSuffix(position(pass, fd.Pos()).Filename, "_test.go") {
+		return false
+	}
+	fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func)
+	if !ok {
+		return false
+	}
+	sig := fn.Signature()
+	if sig.Params().Len() != 1 || sig.Results().Len() != 0 {
+		return false
+	}
+	ptr, ok := sig.Params().At(0).Type().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := ptr.Elem().(*types.Named)
+	return ok && named.Obj().Name() == "M" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "testing"
+}
+
+// checkTestMainBody verifies that TestMain invokes leakcheck.Run (directly or
+// through a same-package helper) and does not discard its return code.
+func checkTestMainBody(pass *analysis.Pass, tm *ast.FuncDecl, pkgFuncs map[*types.Func]*ast.FuncDecl, helper string, report func(ast.Node, string)) {
+	if tm.Body == nil {
+		report(tm, "TestMain does not call "+helper+", because it checks that no goroutine remains after the tests")
+		return
+	}
+	visited := map[*types.Func]bool{}
+	called := false
+	var discarded *ast.CallExpr
+
+	var walkBody func(body *ast.BlockStmt)
+	walkBody = func(body *ast.BlockStmt) {
+		var stack []ast.Node
+		ast.Inspect(body, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return false
+			}
+			var parent ast.Node
+			if len(stack) > 0 {
+				parent = stack[len(stack)-1]
+			}
+			stack = append(stack, n)
+
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			id := funcIdent(call.Fun)
+			if id == nil {
+				return true
+			}
+			fn, ok := pass.TypesInfo.Uses[id].(*types.Func)
+			if !ok {
+				return true
+			}
+			if isLeakcheckRun(fn) {
+				called = true
+				if isDiscardedCall(call, parent) && discarded == nil {
+					discarded = call
+				}
+				return true
+			}
+			if helperDecl, ok := pkgFuncs[fn]; ok && helperDecl.Body != nil && !visited[fn] {
+				visited[fn] = true
+				walkBody(helperDecl.Body)
+			}
+			return true
+		})
+	}
+
+	walkBody(tm.Body)
+	if !called {
+		report(tm, "TestMain does not call "+helper+"; write func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }, because it checks that no goroutine remains after the tests")
+		return
+	}
+	if discarded != nil {
+		report(discarded, "TestMain discards the exit code of "+helper+"; pass it to os.Exit")
+	}
+}
+
+// isDiscardedCall reports whether call's return value is ignored by its
+// immediate parent statement.
+func isDiscardedCall(call *ast.CallExpr, parent ast.Node) bool {
+	switch p := parent.(type) {
+	case *ast.ExprStmt:
+		return p.X == call
+	case *ast.DeferStmt:
+		return p.Call == call
+	case *ast.AssignStmt:
+		if len(p.Lhs) == 1 && len(p.Rhs) == 1 && p.Rhs[0] == call {
+			id, ok := p.Lhs[0].(*ast.Ident)
+			return ok && id.Name == "_"
+		}
+	}
+	return false
 }
 
 // checkTestMain checks the generated main package of a test binary. It
 // reports a test binary without TestMain, because only TestMain can run the
 // tests through the helper. It reports at the first test of the binary.
 func checkTestMain(pass *analysis.Pass) {
-	if pass.Module != nil && pass.Module.Path != "" && pass.Module.Path != module {
+	if pass.Module != nil && !isRepoModule(pass.Module.Path) {
 		return
 	}
 	at := token.NoPos
@@ -163,6 +328,7 @@ func checkTestMain(pass *analysis.Pass) {
 	if at == token.NoPos && len(pass.Files) > 0 {
 		at = pass.Files[0].Package
 	}
+	helper := helperPath(pass)
 	pass.Reportf(at, "the tests of %s have no TestMain; write func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }, because %s checks that no goroutine remains after the tests", strings.TrimSuffix(pass.Pkg.Path(), ".test"), helper)
 }
 
@@ -236,14 +402,14 @@ func funcIdent(fun ast.Expr) *ast.Ident {
 	return nil
 }
 
-// isFunc reports whether id refers to one of the functions names of the
-// standard package with the path pkg.
+// isFunc reports whether id refers to one of the package-level functions names
+// of the package with the path pkg.
 func isFunc(pass *analysis.Pass, id *ast.Ident, pkg string, names []string) bool {
 	if id == nil {
 		return false
 	}
 	fn, ok := pass.TypesInfo.Uses[id].(*types.Func)
-	return ok && fn.Pkg() != nil && fn.Pkg().Path() == pkg && slices.Contains(names, fn.Name())
+	return ok && fn.Signature().Recv() == nil && fn.Pkg() != nil && fn.Pkg().Path() == pkg && slices.Contains(names, fn.Name())
 }
 
 // isMethod reports whether id refers to the method name of the type recv of

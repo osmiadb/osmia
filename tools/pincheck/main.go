@@ -1,5 +1,5 @@
 // Command pincheck checks GitHub Actions workflows and composite actions of
-// the repository for three security invariants:
+// the repository for four invariants:
 //
 //  1. Action pinning: each "uses:" of an action from outside the repository
 //     names a full commit hash of 40 hexadecimal digits, with the tag of that
@@ -19,6 +19,12 @@
 //     fields (such as github.head_ref, github.event.issue.*, or
 //     github.event.pull_request.title). Pass untrusted values through an env:
 //     variable instead.
+//
+//  4. Workspace module coverage: when go.work exists at the repository root,
+//     every module listed in go.work is covered by ci.yml (msgcheck,
+//     testcheck, golangci-lint, and unit/race go list commands), stress.yml
+//     (units go list command), and fuzz.yml (multi-module discovery via
+//     go list -m and go test -C, or explicit module patterns).
 //
 // It reads .github/workflows/*.yml and *.yaml, and every action.yml and
 // action.yaml under .github/actions. Each problem is printed to standard
@@ -155,8 +161,23 @@ type jobInfo struct {
 	hasPermissions bool
 }
 
+type lintStep struct {
+	usesLine int
+	argsLine int
+	args     string
+}
+
+type workflowInfo struct {
+	runs      [][]runLine
+	lintSteps []lintStep
+}
+
 func check(fsys fs.FS) ([]string, error) {
 	names, err := files(fsys)
+	if err != nil {
+		return nil, err
+	}
+	mods, err := workspaceModules(fsys)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +188,10 @@ func check(fsys fs.FS) ([]string, error) {
 			return nil, err
 		}
 		isWorkflow := strings.HasPrefix(name, ".github/workflows/")
-		probs := checkFile(lines, isWorkflow)
+		probs, info := checkFile(lines, isWorkflow)
+		if len(mods) > 0 {
+			probs = append(probs, checkWorkspaceCoverage(name, info, mods)...)
+		}
 		slices.SortStableFunc(probs, func(a, b problem) int {
 			return cmp.Compare(a.line, b.line)
 		})
@@ -198,8 +222,9 @@ func readLines(fsys fs.FS, name string) ([]string, error) {
 	return lines, nil
 }
 
-func checkFile(lines []string, isWorkflow bool) []problem {
+func checkFile(lines []string, isWorkflow bool) ([]problem, workflowInfo) {
 	var probs []problem
+	var info workflowInfo
 
 	var (
 		inBlock           bool
@@ -218,12 +243,19 @@ func checkFile(lines []string, isWorkflow bool) []problem {
 		jobIndent             = -1
 		pendingJobPermissions bool
 		jobs                  []jobInfo
+
+		curLintIdx     = -1
+		curLintIndent  = -1
+		inLintWith     bool
+		lintWithIndent = -1
 	)
 
 	flushRun := func() {
 		if len(pendingRun) == 0 {
 			return
 		}
+		copied := slices.Clone(pendingRun)
+		info.runs = append(info.runs, copied)
 		probs = append(probs, checkRunScript(pendingRun)...)
 		pendingRun = nil
 	}
@@ -295,6 +327,17 @@ func checkFile(lines []string, isWorkflow bool) []problem {
 		}
 		keyIndent := indent + keyOffset
 
+		if curLintIdx >= 0 && (isSeq || keyIndent < curLintIndent) {
+			curLintIdx = -1
+			curLintIndent = -1
+			inLintWith = false
+			lintWithIndent = -1
+		}
+		if inLintWith && keyIndent <= lintWithIndent {
+			inLintWith = false
+			lintWithIndent = -1
+		}
+
 		if isWorkflow {
 			if indent == 0 && !isSeq {
 				inJobs = false
@@ -354,6 +397,25 @@ func checkFile(lines []string, isWorkflow bool) []problem {
 			if msg := checkUses(rest); msg != "" {
 				probs = append(probs, problem{line: lineNum, msg: msg})
 			}
+			val, _, _ := strings.Cut(rest, "#")
+			val = strings.Trim(strings.TrimSpace(val), `"'`)
+			if strings.HasPrefix(val, "golangci/golangci-lint-action@") {
+				info.lintSteps = append(info.lintSteps, lintStep{usesLine: lineNum})
+				curLintIdx = len(info.lintSteps) - 1
+				curLintIndent = keyIndent
+				inLintWith = false
+			}
+		case "with":
+			if curLintIdx >= 0 && keyIndent == curLintIndent {
+				inLintWith = true
+				lintWithIndent = keyIndent
+			}
+		case "args":
+			if curLintIdx >= 0 && inLintWith && keyIndent > lintWithIndent {
+				val, _, _ := strings.Cut(rest, "#")
+				info.lintSteps[curLintIdx].argsLine = lineNum
+				info.lintSteps[curLintIdx].args = strings.Trim(strings.TrimSpace(val), `"'`)
+			}
 		case "run":
 			if !inDefaults {
 				if trimmedRest != "" {
@@ -385,7 +447,7 @@ func checkFile(lines []string, isWorkflow bool) []problem {
 		}
 	}
 
-	return probs
+	return probs, info
 }
 
 func countLeadingSpaces(s string) int {
@@ -540,4 +602,268 @@ func checkUses(rest string) string {
 		return fmt.Sprintf("the action %q has no comment with its tag; add # <tag> after it", value)
 	}
 	return ""
+}
+
+// workspaceModules parses go.work (when present) and returns the sorted
+// package patterns covering every module listed in its use directives
+// (for example, "." becomes "./..." and "./api/go" becomes "./api/go/...").
+func workspaceModules(fsys fs.FS) ([]string, error) {
+	lines, err := readLines(fsys, "go.work")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var patterns []string
+	inUseBlock := false
+	addDir := func(raw string) {
+		dir := strings.Trim(strings.TrimSpace(raw), "\"`")
+		if dir == "" {
+			return
+		}
+		clean := path.Clean(dir)
+		var pat string
+		if clean == "." {
+			pat = "./..."
+		} else {
+			pat = "./" + strings.TrimPrefix(clean, "./") + "/..."
+		}
+		if !slices.Contains(patterns, pat) {
+			patterns = append(patterns, pat)
+		}
+	}
+	for _, raw := range lines {
+		line, _, _ := strings.Cut(raw, "//")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if inUseBlock {
+			if line == ")" {
+				inUseBlock = false
+				continue
+			}
+			if before, ok := strings.CutSuffix(line, ")"); ok {
+				addDir(before)
+				inUseBlock = false
+				continue
+			}
+			addDir(line)
+			continue
+		}
+		rest, ok := strings.CutPrefix(line, "use")
+		if !ok || (rest != "" && rest[0] != ' ' && rest[0] != '\t' && rest[0] != '(') {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if after, ok := strings.CutPrefix(rest, "("); ok {
+			if before, closed := strings.CutSuffix(strings.TrimSpace(after), ")"); closed {
+				addDir(before)
+				continue
+			}
+			addDir(after)
+			inUseBlock = true
+			continue
+		}
+		addDir(rest)
+	}
+	slices.Sort(patterns)
+	return patterns, nil
+}
+
+// checkWorkspaceCoverage checks that ci.yml, stress.yml, and fuzz.yml cover
+// every module listed in go.work.
+func checkWorkspaceCoverage(name string, info workflowInfo, mods []string) []problem {
+	var probs []problem
+	switch name {
+	case ".github/workflows/ci.yml":
+		for _, script := range info.runs {
+			for _, cmd := range logicalShellLines(script) {
+				switch {
+				case hasCommandToken(cmd.text, "./tools/msgcheck"):
+					if miss := missingModules(cmd.text, mods); len(miss) > 0 {
+						probs = append(probs, problem{
+							line: cmd.line,
+							msg:  fmt.Sprintf("msgcheck does not cover go.work modules %s", strings.Join(miss, ", ")),
+						})
+					}
+				case hasCommandToken(cmd.text, "./tools/testcheck"):
+					if miss := missingModules(cmd.text, mods); len(miss) > 0 {
+						probs = append(probs, problem{
+							line: cmd.line,
+							msg:  fmt.Sprintf("testcheck does not cover go.work modules %s", strings.Join(miss, ", ")),
+						})
+					}
+				case isWorkspaceGoList(cmd.text):
+					if miss := missingModules(cmd.text, mods); len(miss) > 0 {
+						probs = append(probs, problem{
+							line: cmd.line,
+							msg:  fmt.Sprintf("go list does not cover go.work modules %s", strings.Join(miss, ", ")),
+						})
+					}
+				}
+			}
+		}
+		for _, ls := range info.lintSteps {
+			if miss := missingModules(ls.args, mods); len(miss) > 0 {
+				line := ls.argsLine
+				if line == 0 {
+					line = ls.usesLine
+				}
+				probs = append(probs, problem{
+					line: line,
+					msg:  fmt.Sprintf("golangci-lint args do not cover go.work modules %s", strings.Join(miss, ", ")),
+				})
+			}
+		}
+	case ".github/workflows/stress.yml":
+		for _, script := range info.runs {
+			for _, cmd := range logicalShellLines(script) {
+				if isWorkspaceGoList(cmd.text) {
+					if miss := missingModules(cmd.text, mods); len(miss) > 0 {
+						probs = append(probs, problem{
+							line: cmd.line,
+							msg:  fmt.Sprintf("go list does not cover go.work modules %s", strings.Join(miss, ", ")),
+						})
+					}
+				}
+			}
+		}
+	case ".github/workflows/fuzz.yml":
+		hasGoListM := false
+		hasGoTestC := false
+		firstGoTestLine := 0
+		var goCmds strings.Builder
+		for _, script := range info.runs {
+			for _, cmd := range logicalShellLines(script) {
+				toks := shellTokens(cmd.text)
+				if hasSubsequence(toks, "go", "list", "-m") {
+					hasGoListM = true
+				}
+				if hasSubsequence(toks, "go", "test", "-C") {
+					hasGoTestC = true
+				}
+				if hasSubsequence(toks, "go", "test") || hasSubsequence(toks, "go", "list") {
+					if firstGoTestLine == 0 && hasSubsequence(toks, "go", "test") {
+						firstGoTestLine = cmd.line
+					}
+					goCmds.WriteByte(' ')
+					goCmds.WriteString(cmd.text)
+				}
+			}
+		}
+		if !hasGoListM || !hasGoTestC {
+			if miss := missingModules(goCmds.String(), mods); len(miss) > 0 {
+				line := firstGoTestLine
+				if line == 0 {
+					line = 1
+				}
+				probs = append(probs, problem{
+					line: line,
+					msg:  fmt.Sprintf("fuzz workflow does not cover go.work modules %s; discover modules with \"go list -m\" and \"go test -C\"", strings.Join(miss, ", ")),
+				})
+			}
+		}
+	}
+	return probs
+}
+
+// logicalShellLines strips comment lines and joins backslash-continued lines
+// in a run: block, preserving the starting line number of each command.
+func logicalShellLines(script []runLine) []runLine {
+	var out []runLine
+	var cur strings.Builder
+	startLine := 0
+	for _, rl := range script {
+		trimmed := strings.TrimSpace(rl.text)
+		if startLine == 0 {
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			startLine = rl.line
+		}
+		if before, cont := strings.CutSuffix(trimmed, `\`); cont {
+			cur.WriteString(strings.TrimSpace(before))
+			cur.WriteByte(' ')
+			continue
+		}
+		cur.WriteString(trimmed)
+		out = append(out, runLine{line: startLine, text: cur.String()})
+		cur.Reset()
+		startLine = 0
+	}
+	if startLine != 0 {
+		out = append(out, runLine{line: startLine, text: cur.String()})
+	}
+	return out
+}
+
+func shellTokens(line string) []string {
+	raw := strings.Fields(line)
+	out := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		tok = strings.Trim(tok, `"';|&()<>`)
+		if after, ok := strings.CutPrefix(tok, "$("); ok {
+			tok = after
+		}
+		if i := strings.Index(tok, "=$("); i >= 0 {
+			tok = tok[i+3:]
+		}
+		tok = strings.TrimLeft(tok, `"';|&()<>`)
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func hasCommandToken(line, want string) bool {
+	return slices.Contains(shellTokens(line), want)
+}
+
+func hasSubsequence(toks []string, seq ...string) bool {
+	for i := 0; i+len(seq) <= len(toks); i++ {
+		if toks[i] != seq[0] {
+			continue
+		}
+		ok := true
+		for j := 1; j < len(seq); j++ {
+			if toks[i+j] != seq[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isWorkspaceGoList reports whether a shell line runs "go list" to enumerate
+// workspace packages (as opposed to "go list -m" or "go list -C").
+func isWorkspaceGoList(line string) bool {
+	toks := shellTokens(line)
+	for i := 0; i+1 < len(toks); i++ {
+		if toks[i] == "go" && toks[i+1] == "list" {
+			rest := toks[i+2:]
+			if slices.Contains(rest, "-m") || slices.Contains(rest, "-C") {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func missingModules(text string, mods []string) []string {
+	toks := shellTokens(text)
+	var miss []string
+	for _, m := range mods {
+		if !slices.Contains(toks, m) {
+			miss = append(miss, m)
+		}
+	}
+	return miss
 }

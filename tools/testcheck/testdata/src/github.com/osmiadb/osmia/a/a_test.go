@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 func TestGoroutine(t *testing.T) {
@@ -37,6 +39,39 @@ func TestWaitGroupGo(t *testing.T) {
 	g.Wait()
 	// Nor does a method Go of another type.
 	other{}.Go(func() {})
+}
+
+type embeddedErrGroup struct{ errgroup.Group }
+
+func TestErrGroup(t *testing.T) {
+	var g errgroup.Group
+	g.Go(func() error { return nil })    // want `starts no goroutine`
+	g.TryGo(func() error { return nil }) // want `starts no goroutine`
+	start := g.Go                        // want `starts no goroutine`
+	start(func() error { return nil })
+	var eg embeddedErrGroup
+	eg.Go(func() error { return nil })    // want `starts no goroutine`
+	eg.TryGo(func() error { return nil }) // want `starts no goroutine`
+	_ = g.Wait()
+	_ = eg.Wait()
+}
+
+func TestTimeWaits(t *testing.T) {
+	time.Sleep(time.Millisecond)                        // want `waits on no real time`
+	<-time.After(time.Millisecond)                      // want `waits on no real time`
+	<-time.Tick(time.Millisecond)                       // want `waits on no real time`
+	tm := time.NewTimer(time.Millisecond)               // want `waits on no real time`
+	tm.Stop()
+	tk := time.NewTicker(time.Millisecond)              // want `waits on no real time`
+	tk.Stop()
+	af := time.AfterFunc(time.Millisecond, func() {})   // want `waits on no real time`
+	af.Stop()
+	sleepFn := time.Sleep                               // want `waits on no real time`
+	_ = sleepFn
+
+	// Method Time.After is a timestamp comparison, not a real-time wait.
+	var t1, t2 time.Time
+	_ = t1.After(t2)
 }
 
 func TestSelect(t *testing.T) {
@@ -100,6 +135,18 @@ func TestBubble(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Go(func() {})
 		wg.Wait()
+		var eg errgroup.Group
+		eg.Go(func() error { return nil })
+		eg.TryGo(func() error { return nil })
+		_ = eg.Wait()
+		time.Sleep(time.Millisecond)
+		<-time.After(time.Millisecond)
+		tm := time.NewTimer(time.Millisecond)
+		tm.Stop()
+		tk := time.NewTicker(time.Millisecond)
+		tk.Stop()
+		af := time.AfterFunc(time.Millisecond, func() {})
+		af.Stop()
 	})
 	// A function literal that is no argument of synctest.Test is no bubble.
 	func() {
@@ -120,6 +167,13 @@ func TestAllowed(t *testing.T) {
 	//testcheck:allow the test waits for a process outside the test
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
+	var eg errgroup.Group
+	//testcheck:allow the test starts a child helper
+	eg.Go(func() error { return nil })
+	eg.TryGo(func() error { return nil }) //testcheck:allow the test starts a child helper
+	//testcheck:allow the test waits for a child process
+	time.Sleep(time.Millisecond)
+	<-time.After(time.Millisecond) //testcheck:allow the test waits for a child process
 	//testcheck:allow the test wants the first of two answers
 	select {
 	case <-a:

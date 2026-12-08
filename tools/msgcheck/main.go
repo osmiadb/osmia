@@ -13,10 +13,13 @@
 //     Value.Kind, Value.Len, Value.Entries, Decimal.Scale, and Literal.At)
 //     are allowed.
 //
-// It checks these calls:
+// It checks these calls directly and transitively across functions and
+// packages via funcSummaryFact:
 //
 //   - dberr.New: the message,
-//   - dberr.Internal: tainted arguments of fmt.Errorf in the cause,
+//   - dberr.Internal: tainted data in inline or variable-indirected error causes,
+//   - diskerr.Corrupted and diskerr.WriteFailed: tainted data in error causes,
+//   - (*halt.Halter).Stop and halt.Record: tainted data in error causes,
 //   - Error.Within of dberr: the text in front of the message,
 //   - dberr.Field: the value of the field of the metadata,
 //   - Logger.Debug of internal/logging: the message, and the key and the

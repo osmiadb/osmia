@@ -2,6 +2,8 @@ package adjudicator
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -88,8 +90,8 @@ func (w *waits) stop() []context.Context {
 	if w.handing != nil {
 		ctxs = append(ctxs, w.handing)
 	}
-	for _, ctx := range w.byLSN {
-		ctxs = append(ctxs, ctx)
+	for _, lsn := range slices.Sorted(maps.Keys(w.byLSN)) {
+		ctxs = append(ctxs, w.byLSN[lsn])
 	}
 	return ctxs
 }

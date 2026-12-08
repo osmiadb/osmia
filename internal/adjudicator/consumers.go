@@ -948,15 +948,10 @@ func (cs *consumers) removeTimer(s *consumerSched, id [16]byte) {
 
 // removeTenantTimers lets go of the timers of the tenant part of s.
 func (cs *consumers) removeTenantTimers(s *consumerSched, part string) {
-	var ids [][16]byte
-	for id, t := range s.timers {
-		if t.part == part {
-			ids = append(ids, id)
+	for _, id := range slices.SortedFunc(maps.Keys(s.timers), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		if s.timers[id].part == part {
+			cs.removeTimer(s, id)
 		}
-	}
-	slices.SortFunc(ids, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
-	for _, id := range ids {
-		cs.removeTimer(s, id)
 	}
 }
 
@@ -1745,7 +1740,7 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 			r.cdel(keyspace.StreamShardMinPosKey(uint64(c.s.id), st.MinHeldPos, keyspace.StreamOwnerConsumer(c.id)))
 		}
 	}
-	for k := range r.diff {
+	for _, k := range slices.Sorted(maps.Keys(r.diff)) {
 		if t.span.Contains([]byte(k)) {
 			delete(r.diff, k)
 		}
@@ -2156,6 +2151,7 @@ func randomUint64() uint64 {
 	// rand.Read never fails: it stops the process when the operating
 	// system gives no random bytes.
 	var b [8]byte
+	//detcheck:allow leader draws cryptographic randomness for delivery receipt tokens and retry backoff jitter
 	_, _ = rand.Read(b[:])
 	return binary.BigEndian.Uint64(b[:])
 }
@@ -3009,7 +3005,8 @@ func (r *streamRun) walkEntries(w *runWindow) (entries []commitrequest.KeyValue,
 			entries = append(entries, e)
 		}
 	}
-	for k, d := range r.diff {
+	for _, k := range slices.Sorted(maps.Keys(r.diff)) {
+		d := r.diff[k]
 		if d.del {
 			continue
 		}

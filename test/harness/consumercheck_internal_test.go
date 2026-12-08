@@ -461,3 +461,26 @@ func TestTheChecksOfTheConsumersTakeARangeOverAnACKOfAnUnknownOutcome(t *testing
 		t.Fatalf("the checks of the Consumers report %v for a delivery that a range of its tenant ended", vs)
 	}
 }
+
+// Two events that enter the DLQ in one entry pass its dead_letter_max_size
+// together, and the DLQ deletes the older at once: the expiry at the last
+// delivery explains the end of that event, with the TERM of the other.
+func TestTheChecksOfTheConsumersTakeTheEventsThatEnterTheDLQTogether(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.settled(h.receiptOf("a", 2, 12), SettleTerm)
+	big := func(put logentry.TablePut) logentry.TablePut {
+		f, err := keyspace.DecodeConsumerInflight(put.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Event.Size = 600 << 10
+		return logentry.TablePut{Key: put.Key, Value: keyspace.EncodeConsumerInflight(f)}
+	}
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
+	h.entry(-1, h.delPending("a", 1), big(h.inflight("a", 1, "", 3, 11, h.now+1e6, false)), h.delPending("a", 2), big(h.inflight("a", 2, "", 1, 12, h.now+5e6, false)))
+	h.now += 2e6
+	h.entry(-1, h.delInflight("a", 1), h.delInflight("a", 2), h.dlq("a", 2, 600<<10, keyspace.DeadLetterTerm))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for an event that the DLQ deleted for the event that entered it with it", vs)
+	}
+}

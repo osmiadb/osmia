@@ -544,6 +544,13 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		}
 	}
 	now := c.leaderTime[lsn].UnixMicro()
+	// The events that leave delivery for the DLQ, or out of the state, in the
+	// entry go to the DLQ before it deletes its oldest events for its limit.
+	for ev, b := range before {
+		if a := s.stateOf(groupOf[ev], ev.id); b.kind == ckInflight && (a.kind == ckDLQ || a.kind == ckOther) {
+			dlqBefore[ev.consumer] += uint64(b.val.inflight.Event.Size)
+		}
+	}
 	firsts := map[cgroup][]cval{}
 	delivered := map[cgroup]int{}
 	for _, ev := range slices.SortedFunc(maps.Keys(before), compareCEvents) {
@@ -640,7 +647,9 @@ func (c *txChecker) leftLegally(lsn logentry.LSN, ev cevent, ranged bool) bool {
 
 // consumerMove checks the move of the event ev of a Consumer on the shard
 // from the state b to the state a at the entry at lsn of operation i, whose
-// batch has the settlements acts, at the leader time now.
+// batch has the settlements acts, at the leader time now. dlqBytes is the
+// bytes of the DLQ of the Consumer before the entry, with the events that
+// left delivery for the DLQ or out of the state in the entry.
 func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup, ev cevent, b, a cstate, ranged bool, dlqBytes uint64, acts []settleAct, now int64) {
 	cc := c.consumers
 	name, tag := cc.consumerName(ev.consumer), c.eventTagOf(ev.id)
@@ -677,7 +686,7 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		// settlement: a Settle whose outcome is unknown does not explain it.
 		maxed := cc.def(ev.consumer) != nil && f.DeliverCount >= cc.def(ev.consumer).MaxDeliver
 		expiry := f.DueAt <= now && !f.RetryWaiting &&
-			(a.kind == ckInflight && a.val.inflight.RetryWaiting || maxed && (a.kind == ckDLQ || a.kind == ckOther && c.dlqOver(ev.consumer, dlqBytes+uint64(f.Event.Size))))
+			(a.kind == ckInflight && a.val.inflight.RetryWaiting || maxed && (a.kind == ckDLQ || a.kind == ckOther && c.dlqOver(ev.consumer, dlqBytes)))
 		fromSettle, settled := false, false
 		if len(wanted) > 0 {
 			action, fromSettle, settled = cc.takeAct(acts, ev, f.Token, !expiry, wanted...)
@@ -687,7 +696,7 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		}
 		toDLQ := settled && (action == SettleTerm || action == SettleNak) || !settled && f.DueAt <= now
 		switch {
-		case a.kind == ckOther && toDLQ && c.dlqOver(ev.consumer, dlqBytes+uint64(f.Event.Size)):
+		case a.kind == ckOther && toDLQ && c.dlqOver(ev.consumer, dlqBytes):
 			// The event moved to the DLQ, which deleted it for its
 			// dead_letter_max_size in the same entry.
 			cc.scenes[SceneDLQLimitDeleted]++

@@ -402,7 +402,7 @@ func faultSeed(s Seed, f, i int) Seed {
 
 // planFaultRuns returns the non-crash-point runs of cfg, filtered to cfg.Part.
 //
-// The variants take a long time or a short time, and the variants of a fault
+// Some variants take much longer than others, and the variants of a fault
 // take turns in its runs. So the parts take the runs of each variant in turn,
 // and each part has the same share of each variant, give or take one run.
 // The turn of the parts goes on from one variant to the next, so each part

@@ -27,7 +27,7 @@ func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
 	wantSorted := slices.Clone(whole)
 	slices.SortFunc(wantSorted, order)
 
-	for _, total := range []int{1, 2, 3, 7, 8, 12, 16} {
+	for _, total := range []int{1, 2, 3, 7, 8, 12, 16, 24} {
 		var combined []faultRun
 		crashSum := 0
 		for idx := range total {
@@ -57,7 +57,7 @@ func TestPlanFaultRunsGivesEachPartAnEqualShareOfEachVariant(t *testing.T) {
 		variant int
 	}
 	base := FaultConfig{Seed: 424242, Size: CompletionSize}
-	for _, total := range []int{2, 3, 7, 8, 12, 16} {
+	for _, total := range []int{2, 3, 7, 8, 12, 16, 24} {
 		shares := map[key][]int{}
 		var sizes []int
 		for idx := range total {

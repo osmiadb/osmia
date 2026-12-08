@@ -39,6 +39,9 @@ func main() {
 			StdoutTerminal: term.IsTerminal(int(os.Stdout.Fd())),
 			LookupEnv:      os.LookupEnv,
 			ReadFile:       os.ReadFile,
+			NotifyInterrupt: func(ctx context.Context) (context.Context, context.CancelFunc) {
+				return signal.NotifyContext(ctx, os.Interrupt)
+			},
 		}).Code())
 	}
 	os.Exit(run().Code())

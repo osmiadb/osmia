@@ -1187,3 +1187,216 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		t.Fatalf("expected op 6 replay slots both before D_s1 (State=%d) and after D_s1 (State=%d) despite intervening D_s2, got steps=%+v", lsnM, lsnDs1, steps)
 	}
 }
+
+// TestSharedLinearizeAcrossUnrelatedMetaDDL verifies that a tenanted
+// Transaction reading a SHARED table whose Data Shard synced an unrelated Meta
+// DDL before commit while a concurrent Shard 0 update committed in the prior
+// epoch linearizes cleanly before the Shard 0 update (and passes checkSerial),
+// while rejecting TX-3 if the Meta DDL touched the SHARED table, if the Meta
+// DDL finished before the Transaction started, or if the Shard 0 update
+// finished before the Transaction started.
+func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
+	i, s := Int64Value, StringValue
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE alta (k INT64, w STRING, PRIMARY KEY (k))"},
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO sh_cfg (k, v, tag) VALUES (?, ?, ?)", i(1), i(20), s("init")),
+			markerStep(2),
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("UPDATE sh_cfg SET v = v + 1, tag = ? WHERE k = ?", s("t4"), i(1)),
+			markerStep(3),
+		}},
+		{method: MethodExecuteTx, key: ddlMarkerKey(4), steps: []Step{
+			{SQL: "ALTER TABLE alta ADD COLUMN dk3 Nullable(INT64)"},
+		}},
+		{method: MethodTransaction, tenant: "tenant-1", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, v, tag FROM sh_cfg WHERE k = ?", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(100), i(20)),
+			markerStepIn("tenant-1", 5),
+		}},
+	}
+	ops, commits, shardOf, layers, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
+
+	// Build a history with Op 4 returning the pre-G1 sh_cfg row [1, 20, "init"]
+	// and configurable [Invoked, Ended] intervals for G1 (op 2), M2 (op 3), D1 (op 4).
+	withSchedule := func(g1Inv, g1End, m2Inv, m2End, d1Inv, d1End int) []Op {
+		mut := slices.Clone(ops)
+		mut[0].Invoked, mut[0].Ended = 0, 2
+		mut[1].Invoked, mut[1].Ended = 4, 6
+		mut[2].Invoked, mut[2].Ended = g1Inv, g1End
+		mut[3].Invoked, mut[3].Ended = m2Inv, m2End
+		d1 := mut[4]
+		d1.Invoked, d1.Ended = d1Inv, d1End
+		res := slices.Clone(d1.Response.Results)
+		res[0] = StepResult{
+			Count:   res[0].Count,
+			Columns: res[0].Columns,
+			Rows:    [][]Value{{i(1), i(20), s("init")}},
+		}
+		d1.Response = &Response{Results: res}
+		mut[4] = d1
+		return mut
+	}
+
+	t.Run("concurrent_unrelated_meta_ddl", func(t *testing.T) {
+		// G1 [10..40], D1 [15..35], M2 [20..30]: all three overlap, M2 only
+		// alters unrelated table alta. D1 linearizes at G0 before G1.
+		validOps := withSchedule(10, 40, 20, 30, 15, 35)
+		c, err := checkTransactionsMulti(validOps, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c.violations) > 0 {
+			t.Fatalf("valid cross-unrelated-Meta-DDL SHARED race falsely rejected: %v", c.violations)
+		}
+		g0LSN := c.committed[1][0]
+		d1LSN := c.committed[4][0]
+		if got := c.sharedLinearize[d1LSN]; got != g0LSN {
+			t.Fatalf("sharedLinearize[D1=%d] = %d, want G0=%d", d1LSN, got, g0LSN)
+		}
+		serialVs, err := checkSerial(t.Context(), filepath.Join(t.TempDir(), "serial"), c, layers)
+		if err != nil {
+			t.Fatalf("checkSerial: %v", err)
+		}
+		if len(serialVs) > 0 {
+			t.Fatalf("checkSerial violations: %v", serialVs)
+		}
+	})
+
+	t.Run("meta_ddl_finished_before_tx_started", func(t *testing.T) {
+		// M2 [11..14] finished before D1 [15..35] started, while G1 [10..40]
+		// still overlapped D1. D1 must have synced >= M2 and seen G1.
+		badOps := withSchedule(10, 40, 11, 14, 15, 35)
+		c, err := checkTransactionsMulti(badOps, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 when unrelated Meta DDL finished before tx started, got %v", c.violations)
+		}
+	})
+
+	t.Run("shard0_update_finished_before_tx_started", func(t *testing.T) {
+		// G1 [10..14] finished before D1 [15..35] started.
+		badOps := withSchedule(10, 14, 20, 30, 15, 35)
+		c, err := checkTransactionsMulti(badOps, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 when Shard 0 update finished before tx started, got %v", c.violations)
+		}
+	})
+
+	t.Run("meta_ddl_touches_shared_table", func(t *testing.T) {
+		touchReqs := []txOp{
+			reqs[0],
+			reqs[1],
+			reqs[2],
+			{method: MethodExecuteTx, key: ddlMarkerKey(4), steps: []Step{
+				{SQL: "ALTER TABLE sh_cfg ADD COLUMN extra Nullable(INT64)"},
+			}},
+			reqs[4],
+		}
+		tOps, tCommits, tShardOf, _, _, _ := runMultiScript(t, touchReqs, []Outcome{OK, OK, OK, OK, OK})
+		mut := slices.Clone(tOps)
+		mut[0].Invoked, mut[0].Ended = 0, 2
+		mut[1].Invoked, mut[1].Ended = 4, 6
+		mut[2].Invoked, mut[2].Ended = 10, 40
+		mut[3].Invoked, mut[3].Ended = 20, 30
+		d1 := mut[4]
+		d1.Invoked, d1.Ended = 15, 35
+		res := slices.Clone(d1.Response.Results)
+		res[0] = StepResult{
+			Count:   res[0].Count,
+			Columns: res[0].Columns,
+			Rows:    [][]Value{{i(1), i(20), s("init")}},
+		}
+		d1.Response = &Response{Results: res}
+		mut[4] = d1
+		c, err := checkTransactionsMulti(mut, tCommits, tShardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 when Meta DDL touches sh_cfg, got %v", c.violations)
+		}
+	})
+
+	t.Run("meta_schema_cycle_rejected_by_reorder", func(t *testing.T) {
+		// G1 touches alta (before M2 alters alta) -> G1 -> M2.
+		// D0 on tenant-1 starts after M2 ended -> M2 -> D0 -> D1 (same shard).
+		// D1 linearizes before G1 -> D1 -> G1, forming cycle G1 -> M2 -> D0 -> D1 -> G1.
+		sm := shardmap.Default()
+		s1 := sm.ShardForTenant("tenant-1")
+		const (
+			lsnM1 logentry.LSN = 1
+			lsnG0 logentry.LSN = 2
+			lsnG1 logentry.LSN = 3
+			lsnM2 logentry.LSN = 4
+			lsnD0 logentry.LSN = 5
+			lsnD1 logentry.LSN = 6
+		)
+		synOps := []Op{
+			{ID: 1, Invoked: 0, Ended: 2, Outcome: OK, Request: &Request{Method: MethodExecuteTx}},
+			{ID: 2, Invoked: 4, Ended: 6, Outcome: OK, Request: &Request{Method: MethodExecuteTx}},
+			{ID: 3, Invoked: 10, Ended: 40, Outcome: OK, Request: &Request{Method: MethodExecuteTx}},
+			{ID: 4, Invoked: 12, Ended: 18, Outcome: OK, Request: &Request{Method: MethodExecuteTx}},
+			{ID: 5, Invoked: 20, Ended: 22, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "tenant-1"}},
+			{ID: 6, Invoked: 15, Ended: 35, Outcome: OK, Request: &Request{Method: MethodTransaction, Tenant: "tenant-1"}},
+		}
+		c := &txChecker{
+			ops:       synOps,
+			lsns:      []logentry.LSN{lsnM1, lsnG0, lsnG1, lsnM2, lsnD0, lsnD1},
+			commitOp:  map[logentry.LSN]int{lsnM1: 0, lsnG0: 1, lsnG1: 2, lsnM2: 3, lsnD0: 4, lsnD1: 5},
+			committed: map[int][]logentry.LSN{0: {lsnM1}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnM2}, 4: {lsnD0}, 5: {lsnD1}},
+			group:     []int{-1, -1, -1, -1, -1, -1},
+			marker:    []int64{1, 2, 3, 4, 5, 6},
+			model:     newTxModel(),
+			multiShard: true,
+			metaLSNs:  []logentry.LSN{lsnM1, lsnM2},
+			shardOf: map[logentry.LSN]string{
+				lsnM1: shardmap.MetaID, lsnG0: shardmap.GlobalID, lsnG1: shardmap.GlobalID,
+				lsnM2: shardmap.MetaID, lsnD0: s1, lsnD1: s1,
+			},
+			metaChanged: map[logentry.LSN]*objectScope{
+				lsnM1: {tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true, "alta": true}},
+				lsnM2: {tables: map[string]bool{"alta": true}},
+			},
+			commitScope: map[logentry.LSN]*objectScope{
+				lsnG0: {tables: map[string]bool{"sh_cfg": true}},
+				lsnG1: {tables: map[string]bool{"sh_cfg": true, "alta": true}},
+				lsnD0: {tables: map[string]bool{"tn_sh_out": true}},
+				lsnD1: {tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true}},
+			},
+			sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
+			sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
+			skipSerial:      map[logentry.LSN]bool{},
+			sendsOf:         map[logentry.LSN][]int{},
+		}
+		if _, ok := c.reorderSharedCommits(c.lsns); ok {
+			t.Fatalf("reorderSharedCommits accepted cycle G1 -> M2 -> D0 -> D1 -> G1")
+		}
+		// Removing alta from G1's scope breaks the G1 -> M2 edge so M2 -> D0 -> D1 -> G1 is valid.
+		c.commitScope[lsnG1] = &objectScope{tables: map[string]bool{"sh_cfg": true}}
+		order, ok := c.reorderSharedCommits(c.lsns)
+		if !ok {
+			t.Fatalf("reorderSharedCommits rejected valid acyclic order after removing alta from G1")
+		}
+		if slices.Index(order, lsnD1) >= slices.Index(order, lsnG1) {
+			t.Fatalf("expected D1 before G1 in reordered commits, got %v", order)
+		}
+		if slices.Index(order, lsnM2) >= slices.Index(order, lsnD0) {
+			t.Fatalf("expected M2 before D0 in reordered commits, got %v", order)
+		}
+	})
+}

@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -26,22 +28,211 @@ type sharedSnap struct {
 	shard0 logentry.LSN
 }
 
+// objectScope describes the catalog objects modified by a catalog-changing
+// Meta commit or touched by a non-Meta commit. When all is true, the commit
+// acts as a full catalog barrier.
+type objectScope struct {
+	all         bool
+	tables      map[string]bool
+	streams     map[string]bool
+	hasStream   bool
+	hasConsumer bool
+}
+
+// scopesOverlap reports whether a non-Meta commit scope and a Meta catalog
+// change scope share any catalog object. Missing scopes are treated as a full
+// barrier.
+func scopesOverlap(commit, meta *objectScope) bool {
+	if commit == nil || meta == nil || commit.all || meta.all {
+		return true
+	}
+	for name := range commit.tables {
+		if meta.tables[name] || meta.streams[name] {
+			return true
+		}
+	}
+	for name := range commit.streams {
+		if meta.streams[name] {
+			return true
+		}
+	}
+	if commit.hasStream && (len(meta.streams) > 0 || meta.hasConsumer) {
+		return true
+	}
+	if commit.hasConsumer && (meta.hasConsumer || len(meta.streams) > 0) {
+		return true
+	}
+	return false
+}
+
+// extractMetaScope collects the catalog objects created, altered, renamed, or
+// dropped by a catalog-changing Meta commit before ch is applied to c.model.
+func (c *txChecker) extractMetaScope(ch *entryChanges) *objectScope {
+	if ch.system {
+		return &objectScope{all: true}
+	}
+	s := &objectScope{
+		tables:  map[string]bool{},
+		streams: map[string]bool{},
+	}
+	addTableID := func(id catalog.ObjectID) {
+		for name, tid := range c.model.names {
+			if tid == id {
+				s.tables[name] = true
+			}
+		}
+	}
+	addStreamID := func(id catalog.ObjectID) {
+		for name, sid := range c.model.streams {
+			if sid == id {
+				s.streams[name] = true
+			}
+		}
+	}
+	for name := range ch.names {
+		s.tables[name] = true
+	}
+	for id := range ch.tables {
+		addTableID(id)
+	}
+	for name := range ch.streamNames {
+		s.streams[name] = true
+	}
+	for id := range ch.streams {
+		addStreamID(id)
+	}
+	if len(ch.consumers) > 0 || len(ch.consumerNames) > 0 {
+		s.hasConsumer = true
+		for _, d := range ch.consumers {
+			if d != nil {
+				addStreamID(d.Stream)
+			}
+		}
+	}
+	for _, id := range ch.droppedObjects {
+		addTableID(id)
+		addStreamID(id)
+	}
+	hasTypeOnly := len(ch.types) > 0 || len(ch.typeNames) > 0
+	for _, key := range ch.deletes {
+		if !bytes.HasPrefix(key, keys.Name.Tag()) {
+			continue
+		}
+		ns, name, err := catalog.DecodeNameKey(key)
+		if err != nil || ns != catalog.PublicID {
+			s.all = true
+			return s
+		}
+		switch {
+		case c.model.names[name] != 0:
+			s.tables[name] = true
+		case c.model.streams[name] != 0:
+			s.streams[name] = true
+		case c.model.typeNames[name] != 0:
+			hasTypeOnly = true
+		default:
+			s.hasConsumer = true
+		}
+	}
+	if len(s.tables) == 0 && len(s.streams) == 0 && !s.hasConsumer && !hasTypeOnly {
+		s.all = true
+	}
+	return s
+}
+
+// extractCommitScope collects the catalog objects read or written by non-Meta
+// commit operation i with changes ch before ch is applied to c.model.
+func (c *txChecker) extractCommitScope(i int, ch *entryChanges) *objectScope {
+	s := &objectScope{
+		tables:      map[string]bool{},
+		streams:     map[string]bool{},
+		hasStream:   len(ch.events) > 0,
+		hasConsumer: len(ch.cstate) > 0,
+	}
+	addTable := func(name string) {
+		if name == "" {
+			return
+		}
+		for _, linked := range c.model.linked([]string{name}) {
+			s.tables[linked] = true
+		}
+	}
+	for _, st := range c.statements[i] {
+		stmtReadTables(st, addTable)
+		switch st := st.(type) {
+		case *syntax.Query:
+		case *syntax.Insert:
+			addTable(st.Table.Name.Name)
+		case *syntax.Update:
+			addTable(st.Table.Name.Name)
+		case *syntax.Delete:
+			if st.Table != nil {
+				addTable(st.Table.Name.Name)
+			}
+		case *syntax.TruncateTable:
+			addTable(st.Table.Name.Name)
+		default:
+			// PURGE TENANT and any unexpected statements act as a full barrier.
+			s.all = true
+			return s
+		}
+	}
+	if req := c.ops[i].Request; req != nil {
+		for _, a := range req.Appends {
+			addTable(a.Table)
+		}
+		for _, em := range req.Emits {
+			s.streams[em.Stream] = true
+		}
+	}
+	seenID := map[catalog.ObjectID]bool{}
+	addTableID := func(id catalog.ObjectID) {
+		if seenID[id] {
+			return
+		}
+		seenID[id] = true
+		for name, tid := range c.model.names {
+			if tid == id {
+				addTable(name)
+			}
+		}
+	}
+	for _, t := range ch.rowTables {
+		if t != nil {
+			addTableID(t.ID)
+		}
+	}
+	for _, ref := range ch.deletedRows {
+		addTableID(ref.table)
+	}
+	return s
+}
+
+// commitEndedBefore reports whether commitLSN's operation (or any retried send
+// of its key group that maps uniquely to commitLSN) succeeded before operation
+// opIdx started.
+func (c *txChecker) commitEndedBefore(commitLSN logentry.LSN, opIdx int) bool {
+	gOp, ok := c.commitOp[commitLSN]
+	if !ok {
+		return false
+	}
+	start := c.started(opIdx)
+	for _, d := range c.sends(gOp) {
+		if c.ops[d].Outcome == OK && len(c.committed[d]) == 1 && c.ops[d].Ended >= 0 && c.ops[d].Ended <= start {
+			return true
+		}
+	}
+	return false
+}
+
 // lowerShard0Before returns the highest Shard 0 commit LSN seen so far whose
 // operation (or any retried send of its key group) succeeded before operation
 // opIdx started.
 func (c *txChecker) lowerShard0Before(opIdx int) logentry.LSN {
-	start := c.started(opIdx)
 	var lower logentry.LSN
 	for _, gLSN := range c.shard0LSNs {
-		gOp, ok := c.commitOp[gLSN]
-		if !ok {
-			continue
-		}
-		for _, d := range c.sends(gOp) {
-			if c.ops[d].Outcome == OK && len(c.committed[d]) == 1 && c.ops[d].Ended >= 0 && c.ops[d].Ended <= start {
-				lower = max(lower, gLSN)
-				break
-			}
+		if c.commitEndedBefore(gLSN, opIdx) {
+			lower = max(lower, gLSN)
 		}
 	}
 	return lower
@@ -136,10 +327,21 @@ func (c *txChecker) opReadsShared(i int) bool {
 }
 
 // sharedCommitCandidates returns candidate Shard 0 state LSNs strictly before
-// lsn in the same catalog epoch and not before c.maxSharedLSN[sid], ordered
-// newest first.
-func (c *txChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logentry.LSN {
-	minS0 := max(c.lastMetaLSN, c.maxSharedLSN[sid])
+// lsn that respect per-shard causality (c.maxSharedLSN[sid], which includes
+// lowerShard0Before(opIdx)) and every catalog-changing Meta commit before lsn
+// that either finished before opIdx started or modified a catalog object
+// touched by commit lsn. Candidates are ordered newest first.
+func (c *txChecker) sharedCommitCandidates(sid string, opIdx int, lsn logentry.LSN) []logentry.LSN {
+	minS0 := c.maxSharedLSN[sid]
+	cs := c.commitScope[lsn]
+	for _, mLSN := range c.metaLSNs {
+		if mLSN >= lsn {
+			break
+		}
+		if c.commitEndedBefore(mLSN, opIdx) || scopesOverlap(cs, c.metaChanged[mLSN]) {
+			minS0 = max(minS0, mLSN)
+		}
+	}
 	if minS0 >= lsn {
 		return nil
 	}
@@ -607,43 +809,76 @@ func (c *txChecker) reorderSharedCommits(commits []logentry.LSN) ([]logentry.LSN
 		indeg[v]++
 	}
 
-	// 1. Preserve per-shard order and catalog-changing Meta epoch boundaries.
+	// 1. Preserve per-shard order (including Meta-to-Meta order) and collect
+	// Meta epoch and Shard 0 positions.
 	lastOnShard := map[string]int{}
-	lastMeta := -1
+	var metaIdx []int
 	var shard0Idx []int
 	for i, lsn := range commits {
 		sid := c.shardOf[lsn]
-		if c.isMetaEpoch(lsn) {
-			for j := range i {
-				addEdge(j, i)
-			}
-			lastMeta = i
-			lastOnShard[sid] = i
-			continue
-		}
-		if lastMeta >= 0 {
-			addEdge(lastMeta, i)
-		}
 		if prev, ok := lastOnShard[sid]; ok {
 			addEdge(prev, i)
 		}
 		lastOnShard[sid] = i
+		if c.isMetaEpoch(lsn) {
+			metaIdx = append(metaIdx, i)
+		}
 		if sid == shardmap.GlobalID {
 			shard0Idx = append(shard0Idx, i)
 		}
 	}
 
-	// 2. Enforce sharedSeen lower bounds and sharedLinearize upper bounds.
-	for i, lsn := range commits {
-		if seen, ok := c.sharedSeen[lsn]; ok {
-			if u, exists := idxOf[seen]; exists {
-				addEdge(u, i)
+	// 2. Preserve Meta catalog epoch edges where required by real-time order or
+	// overlapping catalog objects. Concurrent commits on unrelated objects may
+	// reorder across an unrelated Meta DDL when required by sharedLinearize.
+	for _, mPos := range metaIdx {
+		mLSN := commits[mPos]
+		mOp, hasMOp := c.commitOp[mLSN]
+		ms := c.metaChanged[mLSN]
+		for j, jLSN := range commits {
+			if c.shardOf[jLSN] == shardmap.MetaID {
+				continue
+			}
+			js := c.commitScope[jLSN]
+			if j < mPos {
+				if (hasMOp && c.commitEndedBefore(jLSN, mOp)) || scopesOverlap(js, ms) {
+					addEdge(j, mPos)
+				}
+			} else {
+				jOp, hasJOp := c.commitOp[jLSN]
+				if (hasJOp && c.commitEndedBefore(mLSN, jOp)) || scopesOverlap(js, ms) {
+					addEdge(mPos, j)
+				}
 			}
 		}
-		if s0, ok := c.sharedLinearize[lsn]; ok {
-			if u, exists := idxOf[s0]; exists {
-				addEdge(u, i)
+	}
+
+	// 3. Enforce sharedSeen lower bounds and sharedLinearize upper bounds.
+	addShard0Floor := func(s0 logentry.LSN, dst int) {
+		if u, exists := idxOf[s0]; exists {
+			addEdge(u, dst)
+		}
+		// When s0 is a Meta LSN rather than a Shard 0 commit, also pin the
+		// latest Shard 0 commit at or before s0 ahead of dst so relaxing
+		// unrelated Meta barriers cannot float that Shard 0 commit past dst.
+		lastG := -1
+		for _, gIdx := range shard0Idx {
+			if commits[gIdx] <= s0 {
+				lastG = gIdx
+			} else {
+				break
 			}
+		}
+		if lastG >= 0 {
+			addEdge(lastG, dst)
+		}
+	}
+	for i, lsn := range commits {
+		if seen, ok := c.sharedSeen[lsn]; ok {
+			addShard0Floor(seen, i)
+		}
+		if s0, ok := c.sharedLinearize[lsn]; ok {
+			addShard0Floor(s0, i)
 			for _, gIdx := range shard0Idx {
 				if commits[gIdx] > s0 {
 					addEdge(i, gIdx)
@@ -694,13 +929,12 @@ func (c *txChecker) reorderedReadSlots(opIdx int, obs []observation, commits []l
 	minPos := 0
 	maxPos := len(commits)
 	for k, clsn := range commits {
-		isMeta := c.isMetaEpoch(clsn)
 		if ended, ok := doneEnd[clsn]; ok && ended <= op.Invoked {
-			if changedLSNs[clsn] || isMeta {
+			if changedLSNs[clsn] {
 				minPos = max(minPos, k+1)
 			}
 		}
-		if j, ok := c.commitOp[clsn]; ok && op.Ended >= 0 && c.started(j) > op.Ended && isMeta {
+		if j, ok := c.commitOp[clsn]; ok && op.Ended >= 0 && c.started(j) > op.Ended && c.isMetaEpoch(clsn) && changedLSNs[clsn] {
 			maxPos = min(maxPos, k)
 			break
 		}
@@ -714,7 +948,7 @@ func (c *txChecker) reorderedReadSlots(opIdx int, obs []observation, commits []l
 		if j, ok := c.commitOp[clsn]; ok && op.Ended >= 0 && c.started(j) > op.Ended {
 			continue
 		}
-		if changedLSNs[clsn] || c.isMetaEpoch(clsn) {
+		if changedLSNs[clsn] {
 			slots = append(slots, k+1)
 		}
 	}

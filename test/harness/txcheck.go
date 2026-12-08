@@ -102,6 +102,7 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 		maxSharedLSN: map[string]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{},
 		sharedSeen: map[logentry.LSN]logentry.LSN{}, shardCausalFloor: map[logentry.LSN]logentry.LSN{},
 		matchedSharedSnap: map[int]sharedSnap{},
+		metaChanged:       map[logentry.LSN]*objectScope{}, commitScope: map[logentry.LSN]*objectScope{},
 	}
 	if err := c.readRequests(); err != nil {
 		return nil, err
@@ -229,17 +230,17 @@ type txChecker struct {
 	// commit added with the DEFAULT NOW(), in their order (alterexec.go).
 	boundSteps map[logentry.LSN][]Step
 	nowOrigins map[logentry.LSN][]Value
-	// Cross-shard SHARED linearizability tracking: lastMetaLSN is the latest
-	// catalog epoch commit on Meta, metaLSNs and shard0LSNs list Meta and
-	// Shard 0 commits in order, maxSharedLSN tracks the lower bound of Shard 0
-	// state seen per Data Shard, shardCausalFloor records the Shard 0 causal
-	// floor at each Data Shard commit LSN, sharedLinearize records Data Shard
-	// commits that linearized against an earlier same-epoch Shard 0 state
-	// before a concurrent Shard 0 commit, sharedSeen records the Shard 0 state
-	// observed by each SHARED-reading Data Shard commit, and matchedSharedSnap
-	// records the matched (meta, tenant, shard0) snapshot for tenanted reads
-	// that matched via matchTenantSharedIn.
-	lastMetaLSN       logentry.LSN
+	// Cross-shard SHARED linearizability tracking: metaLSNs and shard0LSNs list
+	// catalog-changing Meta and Shard 0 commits in order, maxSharedLSN tracks
+	// the lower bound of Shard 0 state seen per Data Shard, shardCausalFloor
+	// records the Shard 0 causal floor at each Data Shard commit LSN,
+	// sharedLinearize records Data Shard commits that linearized against an
+	// earlier Shard 0 state before a concurrent Shard 0 commit, sharedSeen
+	// records the Shard 0 state observed by each SHARED-reading Data Shard
+	// commit, matchedSharedSnap records the matched (meta, tenant, shard0)
+	// snapshot for tenanted reads that matched via matchTenantSharedIn, and
+	// metaChanged / commitScope record catalog objects modified by Meta commits
+	// and touched by non-Meta commits.
 	metaLSNs          []logentry.LSN
 	shard0LSNs        []logentry.LSN
 	maxSharedLSN      map[string]logentry.LSN
@@ -247,6 +248,8 @@ type txChecker struct {
 	sharedLinearize   map[logentry.LSN]logentry.LSN
 	sharedSeen        map[logentry.LSN]logentry.LSN
 	matchedSharedSnap map[int]sharedSnap
+	metaChanged       map[logentry.LSN]*objectScope
+	commitScope       map[logentry.LSN]*objectScope
 }
 
 func (c *txChecker) add(invariant, format string, args ...any) {
@@ -387,14 +390,16 @@ func (c *txChecker) apply(cm Commit) error {
 			switch sid := c.shardOf[cm.LSN]; sid {
 			case shardmap.MetaID:
 				if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
-					c.lastMetaLSN = cm.LSN
 					c.metaLSNs = append(c.metaLSNs, cm.LSN)
+					c.metaChanged[cm.LSN] = c.extractMetaScope(ch)
 				}
 			case shardmap.GlobalID:
 				c.shard0LSNs = append(c.shard0LSNs, cm.LSN)
+				c.commitScope[cm.LSN] = c.extractCommitScope(i, ch)
 			default:
 				if sid != "" {
 					c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], c.lowerShard0Before(i))
+					c.commitScope[cm.LSN] = c.extractCommitScope(i, ch)
 				}
 			}
 		}
@@ -858,7 +863,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	}
 	if c.multiShard {
 		if sid := c.shardOf[lsn]; sid != "" && sid != shardmap.MetaID && sid != shardmap.GlobalID && c.opReadsShared(i) {
-			for _, s0 := range c.sharedCommitCandidates(sid, lsn) {
+			for _, s0 := range c.sharedCommitCandidates(sid, i, lsn) {
 				c.resetChecks(before, lsn)
 				if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, s0); err != nil {
 					return err

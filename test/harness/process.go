@@ -190,7 +190,7 @@ const childEnv = "OSMIA_HARNESS_CHILD"
 const childFailed = 3
 
 // childLimit is the longest time that a life runs.
-const childLimit = 10 * time.Minute
+const childLimit = 2 * time.Minute
 
 // childSpec is what a child process runs. The parent writes it to a file.
 type childSpec struct {
@@ -747,9 +747,7 @@ func runChild(ctx context.Context, dir string, i int, spec childSpec) (Stop, *li
 	// thread meanwhile, and the thread ends before the exit only with the
 	// test binary.
 	runtime.LockOSThread()
-	t0 := time.Now()
 	runErr := cmd.Run()
-	logLifeTime("child", specPath, time.Since(t0))
 	runtime.UnlockOSThread()
 	for name, out := range map[string][]byte{"stdout": stdout.Bytes(), "stderr": stderr.Bytes()} {
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("life-%d.%s", i, name)), out, 0o644); err != nil {

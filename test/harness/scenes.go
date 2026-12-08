@@ -132,6 +132,10 @@ const (
 	// more tenants, or of a tenant and of no tenant, sent, and that the
 	// server answered.
 	SceneSameKeyOtherTenant = "same_key_other_tenant"
+	// SceneIdempotencyKeyReused is a reuse probe that reused an active
+	// idempotency key with different content, TTL, or method and received
+	// IDEMPOTENCY_KEY_REUSED with zero marker commit.
+	SceneIdempotencyKeyReused = "idempotency_key_reused"
 	// SceneCrossTenantMultiShardQuery is a Query with empty tenant reading a
 	// tenant-partitioned table across Data Shards.
 	SceneCrossTenantMultiShardQuery = "cross_tenant_multi_shard_query"
@@ -248,7 +252,7 @@ var TxSceneNames = []string{
 	SceneBatchUnknown, SceneKillInCheckpoint, SceneDDLAndDML, SceneCreatesOfOneName,
 	SceneTenantsOverlap, SceneDDLDMLMixRejected, SceneTenantSharedRejected, ScenePurgeAndWrites, SceneKillAfterPurge,
 	SceneInteractiveConflict, SceneCutAfterCommit, SceneResendUnknown, SceneSameKeyAtOnce,
-	SceneResendAfterTTL, SceneBeginWaitsForKey, SceneSameKeyOtherTenant, SceneCrossTenantMultiShardQuery,
+	SceneResendAfterTTL, SceneBeginWaitsForKey, SceneSameKeyOtherTenant, SceneIdempotencyKeyReused, SceneCrossTenantMultiShardQuery,
 	ScenePaginatedQueryOverlapsWrites, SceneInteractiveSameSnapshotPagination, SceneSQLCLIPaginationPastSnapshotLimit,
 	SceneBitmapIndexConcurrentWrites, SceneBitmapPaginatedMultiFilterOverlapsWrites, SceneBitmapWorkingMemoryLimitExceeded,
 }
@@ -600,6 +604,10 @@ func multiBitmapIndexedColumns(table string) []string {
 	switch table {
 	case bmTable, tbmTable:
 		return []string{"cat", "flag", "tags", "p"}
+	case altTenantBitmap:
+		return []string{"b1", "b2", "b3", "b4"}
+	case altTenantTypes:
+		return nil
 	}
 	if isAppendOnlyTable(table) {
 		return nil
@@ -785,7 +793,7 @@ func tenantSharedRejected(op Op) bool {
 			continue
 		}
 		for _, name := range tables {
-			if !isTenantTable(name) {
+			if !isTenantTable(name) && name != altTenantTypes {
 				return true
 			}
 		}
@@ -813,7 +821,7 @@ func crossTenantMultiShardQuery(op Op) bool {
 			continue
 		}
 		for _, name := range spec.tables {
-			if isTenantTable(name) {
+			if isTenantTable(name) || name == altTenantTypes {
 				return true
 			}
 		}

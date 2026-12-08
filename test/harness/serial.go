@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 )
 
 // The serial run of a run on a server sends the batches of the run again,
@@ -230,12 +231,42 @@ func serialUncompared(sql string) bool {
 	return ok && len(e.Returning) > 0
 }
 
+// isValidUUIDv7 reports whether s parses as a version-7 RFC 9562 UUID.
+func isValidUUIDv7(s string) bool {
+	u, err := uuidvalue.Parse(s)
+	return err == nil && u[6]>>4 == 7 && u[8]>>6 == 2
+}
+
+// checkSerialEmitForm checks that an EmitResult is well-formed: a non-ignored
+// emit carries a valid UUIDv7 EventID, and an ignored emit carries no EventID,
+// Seq, or Receipt.
+func checkSerialEmitForm(e EmitResult, k int, where string) string {
+	if e.Ignored {
+		if e.EventID != "" {
+			return fmt.Sprintf("gives non-empty event_id %q for ignored emit %d%s", e.EventID, k, where)
+		}
+		if e.Seq != 0 {
+			return fmt.Sprintf("gives non-zero seq %d for ignored emit %d%s", e.Seq, k, where)
+		}
+		if e.Receipt != "" {
+			return fmt.Sprintf("gives non-empty receipt %q for ignored emit %d%s", e.Receipt, k, where)
+		}
+		return ""
+	}
+	if !isValidUUIDv7(e.EventID) {
+		return fmt.Sprintf("gives invalid UUIDv7 event_id %q for emit %d%s", e.EventID, k, where)
+	}
+	return ""
+}
+
 // diffSerial says how got, the answer of the serial run, differs from want,
 // the answer of the run of the statements steps, as diffResponses does. It
 // leaves out the results of the statements that the serial run leaves out,
-// and does not compare those that serialUncompared names.
+// does not compare those that serialUncompared names, and normalizes only
+// regenerated EventID and non-empty Receipt tokens of Emits after verifying
+// their well-formedness and parity.
 func diffSerial(want, got *Response, steps []Step) string {
-	w := &Response{}
+	w := &Response{AppendCounts: want.AppendCounts}
 	var kept []Step
 	for j, st := range steps {
 		if serialLeftOut(st.SQL) || j >= len(want.Results) {
@@ -248,10 +279,41 @@ func diffSerial(want, got *Response, steps []Step) string {
 		w.Results = append(w.Results, r)
 		kept = append(kept, st)
 	}
-	g := &Response{Results: slices.Clone(got.Results)}
+	g := &Response{Results: slices.Clone(got.Results), AppendCounts: got.AppendCounts}
 	for k, st := range kept {
 		if serialUncompared(st.SQL) && k < len(g.Results) {
 			g.Results[k] = StepResult{}
+		}
+	}
+	if len(want.Emits) != len(got.Emits) {
+		return fmt.Sprintf("gives %d emits, and %d in the serial run", len(want.Emits), len(got.Emits))
+	}
+	if len(want.Emits) > 0 {
+		w.Emits = make([]EmitResult, len(want.Emits))
+		g.Emits = make([]EmitResult, len(got.Emits))
+		for k := range want.Emits {
+			we, ge := want.Emits[k], got.Emits[k]
+			if d := checkSerialEmitForm(we, k, ""); d != "" {
+				return d
+			}
+			if d := checkSerialEmitForm(ge, k, " in the serial run"); d != "" {
+				return d
+			}
+			if we.Ignored != ge.Ignored {
+				return fmt.Sprintf("gives ignored=%t for emit %d, and %t in the serial run", we.Ignored, k, ge.Ignored)
+			}
+			if (we.Receipt != "") != (ge.Receipt != "") {
+				return fmt.Sprintf("gives receipt=%t for emit %d, and %t in the serial run", we.Receipt != "", k, ge.Receipt != "")
+			}
+			if !we.Ignored {
+				we.EventID = "<uuidv7>"
+				ge.EventID = "<uuidv7>"
+			}
+			if we.Receipt != "" {
+				we.Receipt = "<receipt>"
+				ge.Receipt = "<receipt>"
+			}
+			w.Emits[k], g.Emits[k] = we, ge
 		}
 	}
 	return diffResponses(w, g, kept)
@@ -259,10 +321,10 @@ func diffSerial(want, got *Response, steps []Step) string {
 
 // diffResponses says how got, the answer of the serial run, differs from
 // want, the answer of the run, as the end of a sentence about the request.
-// It returns "" when the two answers have the same results. steps are the
-// statements of the request, whose queries with LIMIT and without ORDER BY
-// have the same results with the same number of rows, or nil to compare
-// their rows too.
+// It returns "" when the two answers have the same results, append counts,
+// and emits. steps are the statements of the request, whose queries with
+// LIMIT and without ORDER BY have the same results with the same number of
+// rows, or nil to compare their rows too.
 func diffResponses(want, got *Response, steps []Step) string {
 	if len(want.Results) != len(got.Results) {
 		return fmt.Sprintf("has %d results, and %d in the serial run", len(want.Results), len(got.Results))
@@ -300,6 +362,27 @@ func diffResponses(want, got *Response, steps []Step) string {
 		}
 		if a, b := rowSet(w.Rows), rowSet(g.Rows); !slices.Equal(a, b) {
 			return fmt.Sprintf("gives other rows for statement %d than the serial run: %s", j, describeRowDiff("the run", a, "the serial run", b))
+		}
+	}
+	if !slices.Equal(want.AppendCounts, got.AppendCounts) {
+		return fmt.Sprintf("gives the append counts %v, and %v in the serial run", want.AppendCounts, got.AppendCounts)
+	}
+	if len(want.Emits) != len(got.Emits) {
+		return fmt.Sprintf("gives %d emits, and %d in the serial run", len(want.Emits), len(got.Emits))
+	}
+	for k, w := range want.Emits {
+		g := got.Emits[k]
+		if w.Ignored != g.Ignored {
+			return fmt.Sprintf("gives ignored=%t for emit %d, and %t in the serial run", w.Ignored, k, g.Ignored)
+		}
+		if w.Seq != g.Seq {
+			return fmt.Sprintf("gives seq %d for emit %d, and %d in the serial run", w.Seq, k, g.Seq)
+		}
+		if w.EventID != g.EventID {
+			return fmt.Sprintf("gives event_id %q for emit %d, and %q in the serial run", w.EventID, k, g.EventID)
+		}
+		if w.Receipt != g.Receipt {
+			return fmt.Sprintf("gives receipt %q for emit %d, and %q in the serial run", w.Receipt, k, g.Receipt)
 		}
 	}
 	return ""

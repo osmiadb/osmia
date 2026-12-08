@@ -68,7 +68,7 @@ func TestOnBrokenAndBreakHookBlockMutations(t *testing.T) {
 				if broke.Load() && (class == vfs.ClassWrite || class == vfs.ClassSync) {
 					mutationsAfterBreak = append(mutationsAfterBreak, string(class)+":"+path)
 				}
-				if failWrites.Load() && tc.mark == diskerr.ErrWriteFailed && class == vfs.ClassWrite {
+				if failWrites.Load() && errors.Is(tc.mark, diskerr.ErrWriteFailed) && class == vfs.ClassWrite {
 					return errDisk
 				}
 				return nil

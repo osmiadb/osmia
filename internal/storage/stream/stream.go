@@ -819,13 +819,13 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) (err er
 		if err != nil {
 			return s.failLocked(diskerr.Corrupted(err))
 		}
-		var fnErr error
+		fromFn := false
 		err = read(seg.first, seg.end, seg.file, f, false, func(pos uint64, event []byte) error {
 			if st.deleted.Contains(pos) {
 				return nil
 			}
 			if e := fn(pos, event); e != nil {
-				fnErr = e
+				fromFn = true
 				return e
 			}
 			return nil
@@ -834,7 +834,7 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) (err er
 			err = cerr
 		}
 		if err != nil {
-			if fnErr != nil && err == fnErr {
+			if fromFn {
 				return err
 			}
 			return s.failLocked(err)

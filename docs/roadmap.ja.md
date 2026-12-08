@@ -1267,7 +1267,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 検証ハーネスに、DML のジョブと通常テーブルの行・列の TTL を加える。JB-1、JB-2、JB-4、JB-5 の照合を始める。JB-3 を、DML のジョブに広げる。
 * トランザクションの上限を超える量の行を、ジョブおよびバックグラウンド TTL で処理できる。
 * 仮想時計を進めて、通常テーブルの行の TTL による削除（`LINK` DAG の子→親順削除、および同一チャンク内で同時に期限切れになった自己参照木の親子が不要なスキップ警告なしに削除されることを含む）と列の TTL による上書き（生成列の再計算、索引・ユニーク制約・リンク自動索引の更新、すでに置換値と一致する行を再書き換えしないこと、`NULL` 期限が期限切れにならないこと）を確かめる。
-* 場面：塊の途中での、プロセスの強制終了。ジョブと並行の、行の追加、削除、書き換え。塊の制約の違反による失敗と、再開。一時停止と、塊の確定の競り合い。未完了のジョブがある時点への復元。テナント ID を指定したジョブ、非テナントのジョブ、および全テナント横断のジョブ（単一テナント枠との排他、失敗時の `failed_tenant` と再開、途中の新規テナント追加と `PURGE TENANT`、`SHARED` テーブル参照の競合やり直しを含む）。行の TTL がリンク（`DEPENDENTS_EXIST`）でスキップされ、リンク削除後に回収されること。列の TTL が複数列 `CHECK` または生成列 `UNIQUE` でスキップされ、指標と警告ログに出ること。`DISK_FULL` 中に行の TTL による削除が進み、列の TTL による上書きが待機すること。
+* 場面：塊の途中での、プロセスの強制終了。ジョブと並行の、行の追加、削除、書き換え。塊の制約の違反による失敗と、再開。一時停止と、塊の確定の競り合い。未完了のジョブがある時点への復元。テナント ID を指定したジョブ、非テナントのジョブ、および全テナント横断のジョブ（単一テナント枠との排他、失敗時の `failed_tenant` と再開、途中の新規テナント追加と `PURGE TENANT`、`FENCE TENANT` 中のテナントでの `TENANT_FENCED` 停止と解除後の再開、`SHARED` テーブル参照の競合やり直しを含む）。`FENCE TENANT` 中のテナントの行をバックグラウンド TTL がスキップ警告なしに保留し、`UNFENCE TENANT` 後に処理すること。行の TTL がリンク（`DEPENDENTS_EXIST`）でスキップされ、リンク削除後に回収されること。列の TTL が複数列 `CHECK` または生成列 `UNIQUE` でスキップされ、指標と警告ログに出ること。`DISK_FULL` 中に行の TTL による削除が進み、列の TTL による上書きが待機すること。
 
 ### Milestone 29：マイグレーション
 
@@ -1291,7 +1291,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 * 定義の組を、機械的に作る。`diff` が書いたファイルを適用すると、定義が宣言と同じになる。
 * `osmia schema inspect` の出力を宣言にすると、`diff` は、差がないと報告する。
-* すべての種類のオブジェクト（名目型と `SHARED` テーブルを含む）、循環する `Nullable` の単一・複合 `LINK`、Append-Only テーブル、一時停止した Consumer と Schedule、および記録の表を持つ DB を `osmia export` で書き出して空の `--in-memory` サーバーへ `osmia import` し、定義と行（`--tenant` 指定時の絞り込みを含む）が一致すること、その後に新しいマイグレーションだけを `osmia migrate up` で適用できること、および空でない DB や途中で切れたストリームを拒否することを確かめる。
+* すべての種類のオブジェクト（名目型と `SHARED` テーブルを含む）、循環する `Nullable` の単一・複合 `LINK`、Append-Only テーブル、削除済み末尾行で進んだ `AUTO_INCREMENT` カウンタ、未可視の時刻指定イベントと DLQ イベント（`--include-events`）、一時停止した Consumer と Schedule、および記録の表を持つ DB を `osmia export` で書き出して空の `--in-memory` サーバーへ `osmia import` し、定義・行・採番カウンタ・予約イベント・DLQ（`--tenant` 指定時の絞り込みを含む）が一致すること、その後に新しいマイグレーションだけを `osmia migrate up` で適用できること、空でない DB や途中で切れたストリームを拒否すること、ならびに稼働中の DB に対する `osmia import --tenant <id> --replace -f`（`--dry-run`、`--skip-overdue-scheduled`、スキーマ互換性検査、Shard 0 不変、`FENCE TENANT` による並行アクセス・配信遮断と途中失敗後の Fence 保持からの再実行回復を含む）を確かめる。
 * `osmia fmt` がコメントを保って SQL を整形し、再実行しても出力が変わらないこと、`osmia migrate diff` と `osmia schema inspect` の出力が `osmia fmt --check` を通ること、および `osmia lint`（`--declaration` なしと指定ありの両方、標準入力と `--format json` を含む）が構文・名前・型の誤りを検出し、エラーの文面にデータの値を含めないことを確かめる。
 * 途中で何か起きたときの表（[`osmia migrate up`](design/migrations.ja.md#osmia-migrate-up)）のすべての行を、障害を注入して確かめる。
 * `--format json` の出力と、終了コードを確かめる。
@@ -1393,7 +1393,7 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 
 * SH-2 の照合を始める。
 * 単一ノードから 3 台へ、3 台から 6 台へ、負荷を流したまま移り、シャードを自動移動・分割しても不変条件が破れない。
-* 負荷を流したまま特定テナントを `PIN TENANT` で専用シャードへ切り出し（および `UNPIN TENANT` で戻し）、データと `system.tenant_stats` の統計行の欠損や二重計上が起きない（シャード分割時を含む）。
+* 負荷を流したまま特定テナントを `PIN TENANT` で専用シャードへ切り出し（および `UNPIN TENANT` で戻し）、データと `system.tenant_stats` の統計行の欠損や二重計上が起きず、`FENCE TENANT` 中のテナントの遮断状態（TN-4）もシャード分割・移動・`PIN TENANT`・`UNPIN TENANT` をまたいで保たれる。
 * 負荷を流したまま、1 台ずつアップグレードする。公式 SDK を使うトランザクションと `Query` は、すべて成功する。
 * 高可用性構成のシャード別バックアップから復元した DB が、単一ノード構成で起動する。
 * 新しいノードを足してシャードを自動退避してから、破損で止まったノードを外す。コミットしたデータを失わない。

@@ -265,6 +265,18 @@ CREATE TABLE users (
 * そのため、「前回読んだ番号より大きい行を読む」という方法で行を追いかけると、行を読み落とすことがある。追加された行を、もれなく順に処理する場合は、同じトランザクションで `EMIT` し、Consumer で受け取る（[Stream](streams.ja.md)）。
 * 一括トランザクションをサーバーがやり直した場合は、やり直すたびに採番し直す。前の試行の番号は、欠番になる。
 * 同じトランザクションの中で直前に挿入した値を取得するには、[`last_insert_value()`](expressions.ja.md#直前の挿入値の取得)を使う。
+* 現在のカウンタ値は [`system.auto_increments`](system-views.ja.md#systemauto_increments) で参照でき、削除された末尾の行の分を含めてカウンタを明示的に先へ進めるには次の文を使う（[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import) が採番位置を復元するときにも使う）。
+
+```sql
+SET AUTO_INCREMENT ON <テーブル> (<列>) = <式>;
+```
+
+```sql
+SET AUTO_INCREMENT ON invoices (id) = 1050;
+```
+
+  * `<テーブル>` は通常テーブル、`<列>` は `AUTO_INCREMENT` を宣言した列でなければならず、満たさない場合はエラー（`INVALID_REQUEST`）とする。`TENANT KEY` を宣言したテーブルではテナント ID を指定したトランザクションでそのテナントのカウンタを進め、非テナントテーブルではテナント ID を指定しないトランザクション（Shard 0）で進める（必要な権限は対象テーブルの `INSERT` 権限とする）。
+  * `<式>` は `<列>` と同じ型（`INT64`、`UINT64`、またはそれらを基底とする名目型）の式とする。`NULL` が渡った場合は `INVALID_VALUE`、負の値が渡った場合は `VALUE_OUT_OF_RANGE` とする。`<式>` の値が現在のカウンタより大きいときだけカウンタをその値へ進め（同じトランザクションの後続の `INSERT` からはその次の値以降が採番され、コミットで永続化する）、`0` 以上かつ現在のカウンタ以下のときは現在のカウンタを戻さずにそのまま保つ。
 
 ## 通常テーブルの行の TTL と列の TTL
 
@@ -319,7 +331,7 @@ tags    Array(STRING)    TTL created_at + INTERVAL '30 days' SET ARRAY[]
   * 行の TTL ワーカーは、テーブル間の [`LINK`](#リンク) の依存グラフ（DAG）に従い、参照元（子）から参照先（親）の順でテーブルを処理する。また、自己参照リンクを持つテーブルでは、同じ塊の中で同時に期限切れになっている行どうしの参照を一括で検査してまとめて削除する。これにより、同時に期限切れになった親子や自己参照木の行で不要なスキップ警告が出ない。
   * それでも期限切れでない行や別テーブルのリンクがまだ指している行（`DEPENDENTS_EXIST`）、および列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する場合（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）は、制約を破らないためその行をスキップする。
   * スキップした事実は、監視指標（`osmia_table_ttl_skipped_rows_total`）と `warn` ログ（テーブル名と理由だけを記録し、主キーや列の値は書かない）で運用者に伝える。原因が解消されれば、その後の走査で処理される。
-* **ディスク空き不足時と領域回収：** `DISK_FULL` の間も、行の TTL による削除は容量を空ける操作として継続する。列の TTL による上書きは `DISK_FULL` の間は待機する。削除または上書きされた古い値がディスク・WAL・バックアップから消える上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)に従う。
+* **Fence 中のテナントとディスク空き不足時・領域回収：** [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断されているテナントの行は、スキップ警告や `osmia_table_ttl_skipped_rows_total` に数えずに `UNFENCE TENANT` まで処理を保留する。`DISK_FULL` の間も、行の TTL による削除は容量を空ける操作として継続する。列の TTL による上書きは `DISK_FULL` の間は待機する。削除または上書きされた古い値がディスク・WAL・バックアップから消える上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)に従う。
 * **スキーマ変更と観測：** 行の TTL と列の TTL は `ALTER TABLE` でオンラインに追加・変更・解除できる（[変更できるもの](schema-changes.ja.md#変更できるもの)）。宣言は [`system.tables`](system-views.ja.md#systemtables) と [`system.columns`](system-views.ja.md#systemcolumns) で、進み具合は [監視指標](operations.ja.md#監視指標) で確認できる。
 
 ## Append-Only テーブル

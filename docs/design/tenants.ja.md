@@ -99,7 +99,7 @@ CREATE TABLE plans (
 | テナントなしのイベント | 読み書きできない（`INVALID_REQUEST`） | 読み書きできる（Shard 0） | 読み取れる（Shard 0） |
 
 * 横断の権限とは、読み取り専用の `CROSS TENANT SELECT` である（[権限](security.ja.md#権限)）。複数テナントにまたがる書き込みトランザクションは、権限があっても実行できない（`INVALID_REQUEST`）。全テナントにまたがるデータの更新・削除・複写は、テナントごとの塊（単一テナント・単一シャードのトランザクション）に分けて実行する全テナント横断の DML のジョブとして登録する（[テナントと権限](jobs.ja.md#テナントと権限)）。
-* 単一テナントのデータやイベントを対象とするすべての書き込み操作（`PURGE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`EMIT`、`CANCEL`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、単一テナントの DML ジョブ）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Data Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
+* 単一テナントのデータやイベントを対象とするすべての書き込み操作（`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`EMIT`、`CANCEL`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、単一テナントの DML ジョブ）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Data Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
 * 横断の権限が足りなければ、エラー（`PERMISSION_DENIED`）とする。対象を、黙って絞ることはしない。権限を後から与えたときに、動いている文の対象が、黙って広がるのを防ぐためである。
 * `TENANT KEY` の列の値は、`UPDATE` で変更できない。変更しようとした場合はエラー（`INVALID_REQUEST`）とする。
 * `PURGE TENANT` の対象となるデータはすべて 1 つの Data Shard に存在するため、シャードをまたぐ 2 相コミットなしで 1 シャード内のトランザクションとして確定する。
@@ -108,7 +108,7 @@ CREATE TABLE plans (
 
 * **`INSERT`:** `TENANT KEY` の列を省略すると、トランザクションのテナント ID が自動で設定される。
 * **`EMIT`:** イベントに、必ずトランザクションのテナント ID が付く。
-* **`PURGE TENANT <式>`:** リクエストの `tenant` に指定したテナント ID と一致する値を指定する（異なる値を書いた場合は `TENANT_MISMATCH`）。誤って別テナントを消す事故を防ぐため、文でも対象を明示する。
+* **`PURGE TENANT <式>` / `FENCE TENANT <式>` / `UNFENCE TENANT <式>`:** リクエストの `tenant` に指定したテナント ID と一致する値を指定する（異なる値を書いた場合は `TENANT_MISMATCH`）。誤って別テナントを操作する事故を防ぐため、文でも対象を明示する。
 * **`CANCEL`:** 同じテナント ID の、まだ見えていないイベントだけを取り消せる。
 * **`ACK` / `NAK` / `DEFER` / `TERM`:** 同じテナント ID のイベントだけを、決着できる。テナントに縛られた JWT では、決着できない（[トランザクションの外の RPC](#トランザクションの外の-rpc)）。
 * 列に別の値を書いた場合、別のテナントのイベントやテナントなしのイベントの `receipt` を含めた場合は、エラー（`TENANT_MISMATCH`）とする。決着と `CANCEL` では、トランザクション全体をアボートする。
@@ -124,7 +124,7 @@ CREATE TABLE plans (
 | 上の文に `tenant IS NULL` の条件を書いたもの | `Query` | テナントなしのイベント（Shard 0） | 要らない |
 | 上の文に特定の `tenant` の値の条件を書いたもの | `Query` | そのテナントのイベント | 要る（イベントの有無によらない） |
 | `FROM <stream>`、`dead_letters()`、`scheduled_events()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、`TRUNCATE STREAM`、`EMIT`、`TRIGGER SCHEDULE` | トランザクション（Shard 0） | テナントなしのイベントだけ（Shard 0） | 要らない |
-| `PURGE TENANT` | テナント未指定トランザクション | 実行できない（`INVALID_REQUEST`）。リクエストの `tenant` を指定して送る | — |
+| `PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT` | テナント未指定トランザクション | 実行できない（`INVALID_REQUEST`）。リクエストの `tenant` を指定して送る | — |
 | `ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL` | テナント未指定トランザクション | テナントなしのイベントだけ。テナント ID を持つイベントの `receipt` はエラー（`TENANT_MISMATCH`） | 要らない |
 
 * 「対象に、テナント ID を持つイベントがあるか」は、その `Query` が読む Stream、DLQ、または、まだ見えていないイベントの全体で判定する。判定に使う条件は、`tenant` の条件だけである。`type` や `seq` などの条件は、使わない。条件に一致するかどうかで判定すると、読めないイベントの中身や位置が、エラーの有無から分かるためである。
@@ -212,10 +212,40 @@ PURGE TENANT 'tenant_42';
   * そのテナントの冪等キー
   * そのテナント ID を指定して登録したジョブ（強制終了して、記録を消す）と、全テナント横断の DML のジョブがそのシャードに持つそのテナントの途中の進捗位置（横断ジョブ自体は止めない。[処理のしかた](jobs.ja.md#処理のしかた)）
 * 削除したイベントは、Seek や Replay でも、再投入でも現れない。処理中のイベントおよびまだ見えていないイベントの `receipt` は無効になり、決着と `CANCEL` は拒否される（`RECEIPT_INVALID`）。
+* `PURGE TENANT` は、そのテナントの Fence 状態（[`FENCE TENANT` と `UNFENCE TENANT`](#fence-tenant-と-unfence-tenant)）を消さない。
 * `TRUNCATE` と `PURGE TENANT` は、読んだ範囲を持たず、コミットの時点のデータを消す（[競合の条件](transactions.ja.md#競合の条件)）。消す量は、トランザクションの書き込みの上限に数えない（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * どちらも、他の操作と同じトランザクションで確定できる。
 * `TRUNCATE TABLE` と `PURGE TENANT` は、消すキーの範囲を、そのコミットのエントリで消す。消し方と、それより前のスナップショットからの読み取りは、[スナップショットと範囲の削除](architecture.ja.md#スナップショットと範囲の削除)にある。
 * `TRUNCATE` と `PURGE TENANT` が消したデータは、すぐには、ディスク、WAL、バックアップから消えない。消えるまでの上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)にある。
+
+## `FENCE TENANT` と `UNFENCE TENANT`
+
+```sql
+FENCE TENANT <式> [REPLACE];
+UNFENCE TENANT <式> [FORCE];
+```
+
+```sql
+FENCE TENANT 'tenant_42' REPLACE;
+UNFENCE TENANT 'tenant_42';
+```
+
+単一テナントの上書き復元（[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import)）や保守の間、指定した 1 つのテナントに対する通常の読み書きと配信をその担当 Data Shard 上で一時的に遮断し、`fence_token` を持つ操作だけを通す（他のテナントと Shard 0 には一切影響しない）。
+
+* `<式>` は対象のテナント ID を表す `STRING` の式であり、`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。リクエストの `tenant` を省略した場合（`INVALID_REQUEST`）、または `<式>` の値がリクエストの `tenant` と一致しない場合（`TENANT_MISMATCH`）はエラーとする。
+* 必要な権限は `PURGE TENANT` と `ANY TENANT` であり（[権限](security.ja.md#権限)）、コミットしたときは監査イベントを出力する（[監査](security.ja.md#監査)）。
+* **`FENCE TENANT` の振る舞いと `fence_token`：**
+  * 対象テナントがまだ Fence されていない場合、または `REPLACE` を付けた場合、またはリクエストの `fence_token` が現在の有効な値と一致する場合は、新しい秘密の `fence_token` を発行して担当 Data Shard にそのハッシュを記録し、`fence_token`（`STRING`）の 1 列を持つ 1 行を返す（[文の結果](sql.ja.md#文の結果)）。すでに Fence されているテナントに対して有効な `fence_token` も `REPLACE` も付けずに実行した場合は、エラー（`TENANT_FENCED`）とする。
+  * `REPLACE` で新しい `fence_token` を発行すると、前の `fence_token` はコミットと同時に無効になる。`FENCE TENANT <式> REPLACE` と `PURGE TENANT <式>` を同じ一括トランザクションに並べることで、古い復元プロセスの `fence_token` の失効と途中データの消去を原子的に確定できる。
+  * `CREATE TOKEN` と同じく、DB は `fence_token` のハッシュだけを永続化し、値そのものはディスク・WAL・バックアップ・システムビュー・エラー・ログに出さない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。冪等キーのために記録する応答にも `fence_token` の値を含めず、記録済みのキーで送り直した場合の `FENCE TENANT` の結果は行を持たない（値を受け取れなかった場合は `FENCE TENANT <式> REPLACE` で発行し直す）。
+* **`UNFENCE TENANT` の振る舞い：**
+  * 対象テナントの Fence 状態を解除する。Fence されていないテナントに対する実行は、エラー（`INVALID_STATE`）とする。
+  * `FORCE` を付けない場合は、リクエストの `fence_token` が現在の有効な値と一致するときだけ成功し、省略または不一致の場合はエラー（`TENANT_FENCED`）とする。`FORCE` を付けた場合は、`fence_token` なしで解除できる（途中失敗した復元の手動解除に使う）。
+* **Fence 中の遮断と影響範囲：**
+  * **単一テナントの `Query` とトランザクション：** 対象テナントが Fence されている間、リクエストの `fence_token`（[設計方針](api.ja.md#設計方針)）が現在の有効な値と一致しないリクエストは、文を 1 つも実行せずに `TENANT_FENCED` で拒否する。ただし、先頭の文が `FENCE TENANT <式> REPLACE` または `UNFENCE TENANT <式> FORCE` であるトランザクションに限り、`fence_token` なしで開始を受け付ける（先頭の文の実行によって新しい `fence_token` への置き換えまたは解除が行われるため、同じトランザクションの後続の文もそのまま実行できる）。`FENCE TENANT` がコミットした時点で進行中だった当該テナントの対話型トランザクション（新しい `fence_token` と一致しないもの）も、次のステップまたはコミットで `TENANT_FENCED` によりアボートする。
+  * **横断 `Query`：** `CROSS TENANT SELECT` の横断 `Query` が読む範囲に Fence 中のテナントが含まれる場合は、中途半端な行を返さず、対象を黙って絞ることもしないため、`TENANT_FENCED` で失敗する（`WHERE` の `tenant` 条件でそのテナントが読む範囲から除かれていれば成功する）。
+  * **配信・決着・バックグラウンド処理：** Fence 中のテナントは、担当 Data Shard の Consumer 配信対象およびラウンドロビン公平配分から一時除外され（[配信と順序](consumers.ja.md#配信と順序)）、`Settle` RPC でそのテナントの有効な `receipt` に対する操作が送られた場合は該当要素の `SettleResult.error_reason` に `TENANT_FENCED` を返す。通常テーブルのバックグラウンド `TTL` は Fence 中のテナントをスキップして `UNFENCE TENANT` の後に再開し（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)）、未完了の DML のジョブが Fence 中のテナントの塊を実行しようとした場合は `TENANT_FENCED` で `FAILED` になって止まり、`UNFENCE TENANT` の後に `RESUME JOB` でその塊から再開できる（[状態と操作](jobs.ja.md#状態と操作)）。
+  * **永続性と状態移動：** Fence 状態は担当 Data Shard の永続状態の一部であり、再起動、リーダーの交代、シャードの移動・分割、`PIN TENANT` / `UNPIN TENANT` の後も保たれる。現在 Fence 中のテナントは [`system.tenant_fences`](system-views.ja.md#systemtenant_fences) と `osmia_fenced_tenants`（[監視指標](operations.ja.md#監視指標)）で確認できる。
 
 ## テナントが関わる仕様
 

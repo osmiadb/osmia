@@ -107,7 +107,7 @@ Consumer は、受け取る対象のイベントごとに、次の状態のど�
 
 * 1 つの Consumer には何本でも `Consume` ストリームをつなげる。接続したワーカーは 1 つの Consumer として配信を分け合い、各ワーカーが出したクレジットに応じて振り分けられる。
 * テナント ID を持つイベントを購読できる認証情報の規則は、[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)にある。
-* 同じ Data Shard に属するテナントの間では、ラウンドロビンで公平に配信する（再配信待ち・先送り待ちからの再配信を含め、配信件数の差は 1 を超えない）。異なるシャードにまたがる配信では、入口ノードが対象シャード間でクレジットを配分する（[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)）。
+* 同じ Data Shard に属するテナント（[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) で遮断中のテナントを除く）の間では、ラウンドロビンで公平に配信する（再配信待ち・先送り待ちからの再配信を含め、配信件数の差は 1 を超えない）。Fence 中のテナントのイベントは `UNFENCE TENANT` まで配信しない。異なるシャードにまたがる配信では、入口ノードが対象シャード間でクレジットを配分する（[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)）。
 * テナントごとに配信の割合を変える設定（重み）は、持たない。同じシャードに属するテナントは、同じ割合で配信を受ける。特定のテナントに多くの処理を割り当てたい場合は、そのテナントを専用シャードへピン留めするか、別の Stream と Consumer で受け取る。
 * テナントなしのイベントは、まとめて 1 つのテナントと同じように、ラウンドロビンに加わる。
 * 配信のために使うメモリは、未処理のイベントを持つテナントと順序キーの数に比例する。未処理のイベントのないテナントは、メモリを使わない。
@@ -168,6 +168,8 @@ TERM ? REASON 'invalid order';
   * **原則の例外（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）：** DLQ が詰まって本来の配信やディスク容量を圧迫するのを防ぐため、既定でデータを失わない原則の例外とする。
 * DLQ の容量は、Stream の `max_size` と `max_size_per_tenant` に数えない。
 * DLQ は SQL の `dead_letters(<consumer>)` で読める。元のテナント ID を引き継ぐため、業務テーブルをサブクエリで読み合わせて、テナント別・エラー別に調査できる。[ページング](api.ja.md#ページング)で補う一意なキーは、`event_id` である。キーの順に読める `ORDER BY` は、`dead_lettered_at` だけのものである。
+* [`osmia import`](cli.ja.md#osmia-export-と-osmia-import) による DLQ 状態の復元や結合テストの初期データ投入では、`ExecuteTx` の構造化 `DeadLetterMutation`（[設計方針](api.ja.md#設計方針)）によって、同じ Stream の他の Consumer へ配信することなく指定した Consumer の DLQ へイベントを直接格納できる。
+  * 各要素は対象 `consumer`、`type`、`headers`、`payload`、任意の `ordering_key` と `name`、`dead_letter_reason`（`'MAX_DELIVER'`、`'MAX_DEFER'`、または `'TERM'`。それ以外は `INVALID_VALUE`）、任意の `last_error`（1 KiB 超は `INVALID_VALUE`）、`deliver_count`（1 以上。`0` は `INVALID_VALUE`）、`redrive_count`、`defer_count`（`dead_letter_reason = 'MAX_DEFER'` で `0` の場合は `INVALID_VALUE`）を持ち、トランザクションのテナント ID（省略時はテナントなし）でその Consumer の DLQ に入る。`type` と `headers`・`payload` の規則と上限は `EMIT` と同じとし（`_` で始まる予約 `TYPE` と予約ヘッダは `INVALID_VALUE`）、コミット時にリーダーが新しい `event_id` と対象 Stream の単調増加 `seq`、およびコミット時刻の `emitted_at`・`visible_at`・`dead_lettered_at` を与え、`dead_letter_max_size` の上限（古いイベントからの削除）を適用する。必要な権限は対象 Consumer の `REDRIVE` と `DELETE` の両方（テナント指定時は `ANY TENANT` も）とする。
 
 ### DLQ のイベントの列
 

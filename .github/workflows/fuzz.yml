@@ -56,27 +56,27 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          files="$RUNNER_TEMP/fuzz-files.txt"
-          dirs="$RUNNER_TEMP/fuzz-dirs.txt"
           pairs="$RUNNER_TEMP/fuzz-pairs.tsv"
           failed="$RUNNER_TEMP/failed-fuzz-$SHARD.tsv"
           : > "$pairs"
           : > "$failed"
 
-          # Find the packages whose test files have a fuzz target.
-          if ! grep -rl --exclude-dir=.git --include='*_test.go' '^func Fuzz' . > "$files"; then
-            echo "no test file has a function whose name begins with Fuzz"
-            exit 1
-          fi
-          xargs -n 1 dirname < "$files" | LC_ALL=C sort -u > "$dirs"
-
-          # Discover every (dir, target) pair in deterministic sorted order.
-          while IFS= read -r dir <&3; do
-            # go test takes a directory as a package only after "./".
-            dir="./${dir#./}"
-            listed=$(go test -tags osmiatest -list '^Fuzz' "$dir" < /dev/null)
-            printf '%s\n' "$listed" | awk -v dir="$dir" '/^Fuzz/ { print dir "\t" $0 }' >> "$pairs"
-          done 3< "$dirs"
+          # Discover every (mod_dir, rel_dir, pkg_path, target) tuple across all
+          # modules of the workspace in deterministic sorted order.
+          while IFS= read -r mod_dir <&3; do
+            while IFS=$'\t' read -r pkg_path pkg_dir <&4; do
+              [ -z "$pkg_path" ] && continue
+              if ! grep -q '^func Fuzz' "$pkg_dir"/*_test.go 2>/dev/null; then
+                continue
+              fi
+              rel_dir="."
+              if [ "$pkg_dir" != "$mod_dir" ]; then
+                rel_dir="./${pkg_dir#"$mod_dir"/}"
+              fi
+              listed=$(go test -C "$mod_dir" -tags osmiatest -list '^Fuzz' "$rel_dir" < /dev/null)
+              printf '%s\n' "$listed" | awk -v mod="$mod_dir" -v rel="$rel_dir" -v pkg="$pkg_path" '/^Fuzz/ { print mod "\t" rel "\t" pkg "\t" $0 }' >> "$pairs"
+            done 4< <(go list -C "$mod_dir" -tags osmiatest -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{"\t"}}{{.Dir}}{{end}}' ./...)
+          done 3< <(go list -m -f '{{.Dir}}' | LC_ALL=C sort -u)
           LC_ALL=C sort -u -o "$pairs" "$pairs"
 
           total=$(wc -l < "$pairs")
@@ -88,12 +88,12 @@ jobs:
 
           index=0
           status=0
-          while IFS=$'\t' read -r dir target <&3; do
+          while IFS=$'\t' read -r mod_dir rel_dir pkg target <&3; do
             if [ $((index % SHARDS)) -eq "$SHARD" ]; then
-              echo "::group::$dir $target"
-              if ! go test -tags osmiatest -run '^$' -fuzz "^$target\$" -fuzztime "$FUZZTIME" "$dir" < /dev/null; then
+              echo "::group::$pkg $target"
+              if ! go test -C "$mod_dir" -tags osmiatest -run '^$' -fuzz "^$target\$" -fuzztime "$FUZZTIME" "$rel_dir" < /dev/null; then
                 status=1
-                printf '%s\t%s\n' "$target" "$dir" >> "$failed"
+                printf '%s\t%s\n' "$target" "$pkg" >> "$failed"
               fi
               echo "::endgroup::"
             fi

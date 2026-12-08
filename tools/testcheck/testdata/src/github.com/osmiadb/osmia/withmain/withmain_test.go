@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestMain(m *testing.M) {
+func TestMain(m *testing.M) { // want `TestMain does not call`
 	os.Exit(m.Run()) // want `runs the tests through`
 }
 

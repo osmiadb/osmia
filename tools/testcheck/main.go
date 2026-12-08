@@ -4,24 +4,28 @@
 // in _test.go, and every file of a package under test/. In test code,
 // testcheck reports:
 //
-//   - a go statement and a use of sync.WaitGroup.Go, because a wait that a
-//     test writes for a goroutine can decide from an old state,
+//   - a go statement and a use of sync.WaitGroup.Go or errgroup.Group.Go/TryGo,
+//     because a wait that a test writes for a goroutine can decide from an old state,
 //   - a select statement with two or more channel cases, because select
 //     picks among the ready cases at random,
 //   - a use of context.WithTimeout, context.WithDeadline, or one of their
 //     forms with a cause, because a test does not wait on real time,
-//   - a call of testing.M.Run, because the tests run through
-//     internal/testkit/leakcheck, which checks that no goroutine remains after them.
+//   - a use of time.Sleep, time.After, time.Tick, time.NewTimer,
+//     time.NewTicker, or time.AfterFunc, because real-time sleeps and timers
+//     make tests slow and flaky,
+//   - a call of testing.M.Run or a TestMain that does not call
+//     internal/testkit/leakcheck.Run (or discards its exit code), because
+//     leakcheck checks that no goroutine remains after the tests.
 //
-// It also reports a test binary of the module github.com/osmiadb/osmia that
-// has no TestMain, because only TestMain can run the tests through
-// internal/testkit/leakcheck. The other modules of the repository cannot import it.
+// It also reports any test binary of the repository modules that has no
+// TestMain, because only TestMain can run the tests through
+// internal/testkit/leakcheck.
 //
-// It does not report a start of a goroutine or a time limit in the function
-// literal that testing/synctest.Test runs. In that bubble, the test waits for
-// its goroutines without a race, and on virtual time.
+// It does not report a start of a goroutine, a context time limit, or a
+// time wait in the function literal that testing/synctest.Test runs. In that
+// bubble, the test waits for its goroutines without a race, and on virtual time.
 //
-// A place that needs one of the three has a comment that begins with
+// A place that needs one of these has a comment that begins with
 // //testcheck:allow and gives the reason. The comment is on the line above
 // the place, or at the end of its line. testcheck reports such a comment that
 // gives no reason, or that allows nothing.

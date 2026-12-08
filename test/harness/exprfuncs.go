@@ -126,6 +126,7 @@ func roundFunc(halfEven bool) exprFunc {
 		if k := x.t.Kind(); k != types.Decimal && k != 0 {
 			return outcome{}, notRunForm("a round of %s", x.t)
 		}
+		//msgcheck:allow s is a validated ROUND scale in 0..38, not row data
 		t := decimalType(s)
 		return strict(t, NullValue(), []outcome{x}, func(vs []Value) outcome {
 			v, ok := decimalValue(roundRat(ratOf(*vs[0].Decimal), s, halfEven), s)

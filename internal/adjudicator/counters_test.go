@@ -563,3 +563,79 @@ func TestCommitRestoresAnEvictedCounterDeletedByTheSameBatch(t *testing.T) {
 		t.Fatalf("TakeNumber(c) after purge+insert commit = %d, %v, want 3", next, err)
 	}
 }
+
+// unwritten selects up to flush dirty counters in deterministic (at, key)
+// ascending order, regardless of map iteration order.
+func TestUnwrittenSortsDirtyCountersDeterministically(t *testing.T) {
+	cs := &counters{
+		held:  map[string]*counter{},
+		max:   12,
+		flush: 4,
+	}
+	entries := []struct {
+		key     string
+		at      logentry.LSN
+		written uint64
+		taken   uint64
+	}{
+		{"k-clean", 1, 5, 5},
+		{"k-d", 5, 1, 2},
+		{"k-b", 3, 1, 2},
+		{"k-a", 3, 1, 2},
+		{"k-c", 2, 1, 2},
+		{"k-f", 10, 1, 2},
+		{"k-e", 3, 1, 2},
+		{"k-g", 1, 1, 2},
+		{"k-h", 4, 1, 2},
+		{"k-i", 2, 1, 2},
+	}
+	for _, e := range entries {
+		cs.held[e.key] = &counter{
+			mark:    counterMark(e.key),
+			taken:   e.taken,
+			written: e.written,
+			at:      e.at,
+		}
+	}
+	want := []string{"k-g", "k-c", "k-i", "k-a"}
+	for range 8 {
+		marks := cs.unwritten()
+		got := make([]string, len(marks))
+		for i, m := range marks {
+			got[i] = string(m.Key)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("unwritten() returned %v, want %v", got, want)
+		}
+	}
+
+	// End-to-end flush when max held counters is reached appends the exact
+	// lowest (at, key) dirty counters in sorted order.
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a.counters.max = 4
+	a.counters.flush = 2
+	lsns := map[string]logentry.LSN{"d": 40, "c": 20, "b": 20, "a": 30, "e": 50}
+	readAt := func(key string) commitrequest.ReadCounter {
+		return func(from logentry.LSN) (uint64, logentry.LSN, error) {
+			return 0, max(lsns[key], from), nil
+		}
+	}
+	for _, k := range []string{"d", "c", "b", "a"} {
+		if _, err := a.TakeNumber(t.Context(), counterMark(k), 100, fresh, readAt(k)); err != nil {
+			t.Fatalf("TakeNumber(%s): %v", k, err)
+		}
+	}
+	if _, err := a.TakeNumber(t.Context(), counterMark("e"), 100, fresh, readAt("e")); err != nil {
+		t.Fatalf("TakeNumber(e): %v", err)
+	}
+	var flushedKeys []string
+	for _, m := range j.entry(t, 1).Mutations {
+		if put, ok := m.(logentry.TablePut); ok {
+			flushedKeys = append(flushedKeys, string(put.Key))
+		}
+	}
+	if !slices.Equal(flushedKeys, []string{"b", "c"}) {
+		t.Fatalf("flush entry wrote keys %v, want [b c]", flushedKeys)
+	}
+}

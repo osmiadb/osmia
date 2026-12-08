@@ -1,10 +1,13 @@
 package adjudicator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sync"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -419,7 +422,8 @@ func (cs *counters) room() bool {
 	if len(cs.held) < cs.max {
 		return true
 	}
-	for k, h := range cs.held {
+	for _, k := range slices.Sorted(maps.Keys(cs.held)) {
+		h := cs.held[k]
 		if h.high() == h.written {
 			delete(cs.held, k)
 			cs.floor = max(cs.floor, h.at)
@@ -429,16 +433,29 @@ func (cs *counters) room() bool {
 }
 
 // unwritten returns the marks of up to flush counters whose numbers no entry
-// wrote. The caller holds mu.
+// wrote, ordered by (at, key) ascending. The caller holds mu.
 func (cs *counters) unwritten() []commitrequest.Mark {
-	var marks []commitrequest.Mark
-	for _, c := range cs.held {
-		if len(marks) == cs.flush {
-			break
-		}
+	type dirty struct {
+		key  string
+		at   logentry.LSN
+		mark commitrequest.Mark
+	}
+	var candidates []dirty
+	for _, k := range slices.Sorted(maps.Keys(cs.held)) {
+		c := cs.held[k]
 		if c.high() != c.written {
-			marks = append(marks, c.mark)
+			candidates = append(candidates, dirty{key: k, at: c.at, mark: c.mark})
 		}
+	}
+	slices.SortFunc(candidates, func(a, b dirty) int {
+		return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.key, b.key))
+	})
+	if len(candidates) > cs.flush {
+		candidates = candidates[:cs.flush]
+	}
+	marks := make([]commitrequest.Mark, len(candidates))
+	for i, d := range candidates {
+		marks[i] = d.mark
 	}
 	return marks
 }
@@ -583,7 +600,7 @@ func (cs *counters) appended(lsn logentry.LSN, filled []filled, mutations []loge
 	}
 	if len(ranges) > 0 {
 		deleted := newRangeSet(ranges)
-		for k := range cs.held {
+		for _, k := range slices.Sorted(maps.Keys(cs.held)) {
 			if deleted.holds(commitrequest.Point([]byte(k))) {
 				delete(cs.held, k)
 			}

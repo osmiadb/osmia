@@ -9,7 +9,12 @@ import (
 )
 
 func TestAnalyzerReportsWaitsThatTestCodeWritesByHand(t *testing.T) {
-	analysistest.Run(t, analysistest.TestData(), Analyzer, "a", "test/suite", "nilchannel", "bothready", "withmain")
+	const base = "github.com/osmiadb/osmia/"
+	analysistest.Run(
+		t, analysistest.TestData(), Analyzer,
+		base+"a", base+"test/suite", base+"nilchannel", base+"bothready",
+		base+"withmain", base+"helpermain", base+"emptymain", base+"bypassmain", base+"discardmain", base+"discardblank",
+	)
 }
 
 // errors collects the errors that analysistest reports.
@@ -25,8 +30,8 @@ func (e *errors) Errorf(format string, args ...any) {
 // so analysistest finds it unexpected.
 func TestAnalyzerReportsTestsWithoutTestMain(t *testing.T) {
 	var e errors
-	analysistest.Run(&e, analysistest.TestData(), Analyzer, "nomain")
-	want := "nomain/nomain_test.go:5:6: unexpected diagnostic: the tests of nomain have no TestMain"
+	analysistest.Run(&e, analysistest.TestData(), Analyzer, "github.com/osmiadb/osmia/nomain")
+	want := "nomain/nomain_test.go:5:6: unexpected diagnostic: the tests of github.com/osmiadb/osmia/nomain have no TestMain"
 	if len(e.list) != 1 || !strings.Contains(e.list[0], want) {
 		t.Errorf("analysistest reported %q, want one report that contains %q", e.list, want)
 	}

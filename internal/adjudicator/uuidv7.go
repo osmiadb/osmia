@@ -89,6 +89,7 @@ func (l *LeaderClock) NewV7() uuid.UUID {
 	// rand.Read never fails: it stops the process when the operating
 	// system gives no random bytes.
 	var r [12]byte
+	//detcheck:allow leader generates UUIDv7 random seed and tail bits
 	_, _ = rand.Read(r[:])
 	seed := binary.BigEndian.Uint64(r[:8]) >> (64 - (v7CounterBits - 1))
 	l.mu.Lock()

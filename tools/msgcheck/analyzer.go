@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -15,20 +16,26 @@ import (
 // Analyzer reports the calls that build an error or a log line from a value
 // that can hold data.
 var Analyzer = &analysis.Analyzer{
-	Name:     "msgcheck",
-	Doc:      "report errors and log lines whose message is not a constant, or whose arguments can hold data",
-	Requires: []*analysis.Analyzer{inspect.Analyzer},
-	Run:      run,
+	Name:      "msgcheck",
+	Doc:       "report errors and log lines whose message is not a constant, or whose arguments can hold data",
+	Requires:  []*analysis.Analyzer{inspect.Analyzer},
+	FactTypes: []analysis.Fact{(*funcSummaryFact)(nil)},
+	Run:       run,
 }
 
 // The packages whose functions build errors and log lines, and the packages
 // whose types or fields carry data or secrets.
 const (
+	moduleInternal = "github.com/osmiadb/osmia/internal/"
+
 	dberrPkg   = "github.com/osmiadb/osmia/internal/dberr"
+	diskerrPkg = "github.com/osmiadb/osmia/internal/environment/diskerr"
+	haltPkg    = "github.com/osmiadb/osmia/internal/process/halt"
 	loggingPkg = "github.com/osmiadb/osmia/internal/logging"
 	eventsPkg  = "github.com/osmiadb/osmia/internal/gen/defs/events"
 
 	typesPkg         = "github.com/osmiadb/osmia/internal/queryprocessor/types"
+	catalogPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	decimalPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	numericPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/types/numeric"
 	timevalPkg       = "github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -38,6 +45,126 @@ const (
 	commitrequestPkg = "github.com/osmiadb/osmia/internal/commitrequest"
 	apiV1Pkg         = "github.com/osmiadb/osmia/api/go/osmia/v1"
 )
+
+// paramReq encodes the sink requirements placed on a formal parameter or
+// receiver of a named function or method.
+type paramReq uint8
+
+const (
+	reqNone      paramReq = 0
+	reqSafeCause paramReq = 1 << 0
+	reqSafeArg   paramReq = 1 << 1
+	reqConstMsg  paramReq = 1 << 2
+)
+
+func (r paramReq) String() string {
+	var parts []string
+	if r&reqConstMsg != 0 {
+		parts = append(parts, "constMsg")
+	}
+	if r&reqSafeArg != 0 {
+		parts = append(parts, "safeArg")
+	}
+	if r&reqSafeCause != 0 {
+		parts = append(parts, "safeCause")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "|")
+}
+
+// Dependency bitmask layout for ReturnTaint and local variable tracking.
+const (
+	maxTrackedParams = 62
+	bitRecv          = uint64(1) << 62
+	bitAlways        = uint64(1) << 63
+)
+
+func bitParam(i int) uint64 {
+	if i < 0 || i >= maxTrackedParams {
+		return 0
+	}
+	return uint64(1) << uint(i)
+}
+
+// funcSummaryFact summarizes a named function or method's parameter sink
+// requirements and return taint dependencies across packages.
+type funcSummaryFact struct {
+	ParamReqs       []paramReq
+	RecvReq         paramReq
+	ReturnTaint     []uint64
+	ReturnSafeCause bool
+	CleanReturn     bool
+}
+
+func (*funcSummaryFact) AFact() {}
+
+func (f *funcSummaryFact) String() string {
+	var parts []string
+	if f.RecvReq != reqNone {
+		parts = append(parts, "recv:"+f.RecvReq.String())
+	}
+	for i, r := range f.ParamReqs {
+		if r != reqNone {
+			parts = append(parts, fmt.Sprintf("p%d:%s", i, r))
+		}
+	}
+	for i, m := range f.ReturnTaint {
+		if m != 0 {
+			parts = append(parts, fmt.Sprintf("r%d:%x", i, m))
+		}
+	}
+	if f.ReturnSafeCause {
+		parts = append(parts, "safeCause")
+	}
+	if f.CleanReturn {
+		parts = append(parts, "cleanReturn")
+	}
+	return strings.Join(parts, " ")
+}
+
+func (f *funcSummaryFact) hasStrictParamReq() bool {
+	if f.RecvReq&(reqConstMsg|reqSafeArg) != 0 {
+		return true
+	}
+	for _, r := range f.ParamReqs {
+		if r&(reqConstMsg|reqSafeArg) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcSummaryFact) hasParamReq() bool {
+	if f.RecvReq != reqNone {
+		return true
+	}
+	for _, r := range f.ParamReqs {
+		if r != reqNone {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcSummaryFact) nonTrivial() bool {
+	if f.hasParamReq() || f.ReturnSafeCause || f.CleanReturn {
+		return true
+	}
+	for _, m := range f.ReturnTaint {
+		if m != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+var errorInterface = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
+
+func isErrorType(t types.Type) bool {
+	return t != nil && types.Implements(t, errorInterface)
+}
 
 // pkgType identifies a named type or package-level symbol by package path and name.
 type pkgType struct {
@@ -113,12 +240,14 @@ var taintedFields = map[pkgType][]string{
 var safeMethods = map[pkgType][]string{
 	{typesPkg, "Value"}:     {"IsNull", "Kind", "Len", "Entries"},
 	{decimalPkg, "Decimal"}: {"Scale", "IntegerDigits"},
-	{numericPkg, "Number"}:  {"Digits"},
+	{numericPkg, "Number"}:  {"Digits", "integerDigits", "scale"},
 }
 
-// safeFields are fields on types of dataTypes that hold only metadata.
+// safeFields are fields on types of dataTypes or schema descriptors that hold
+// only metadata (not row data or secrets).
 var safeFields = map[pkgType][]string{
-	{typesPkg, "Value"}: {"kind", "scale"},
+	{typesPkg, "Value"}:   {"kind", "scale"},
+	{catalogPkg, "Table"}: {"TTLInterval"},
 }
 
 // safeFuncs are package-level functions that return only sizes, counts, or
@@ -128,7 +257,9 @@ var safeFuncs = map[pkgType]bool{
 	{"unicode/utf8", "RuneCountInString"}: true,
 	{"unicode/utf8", "Valid"}:             true,
 	{"unicode/utf8", "ValidString"}:       true,
+	{"errors", "Is"}:                      true,
 	{typesPkg, "TypeOf"}:                  true,
+	{catalogPkg, "DecodeDescriptor"}:      true,
 }
 
 // directive begins the comment that allows one place.
@@ -140,10 +271,11 @@ var attrFuncs = []string{"Any", "Bool", "Duration", "Float64", "Int", "Int64", "
 
 // The messages of the findings.
 const (
-	notConstant = "the message of an error or a log line is a constant, or a call of fmt.Sprintf with a constant format, because a message built from a value can hold data"
-	notAllowed  = "an argument of an error or a log line is a constant, or has an integer, a float, or a boolean type, because another value can hold data"
-	notData     = "an argument of an error or a log line is not the data of a value of a row, a literal, or a parameter, even when it is an integer, a float, or a boolean"
-	notAttr     = "an attribute of a log line is a call of a function of log/slog with a constant key, so that msgcheck can check its value"
+	notConstant  = "the message of an error or a log line is a constant, or a call of fmt.Sprintf with a constant format, because a message built from a value can hold data"
+	notAllowed   = "an argument of an error or a log line is a constant, or has an integer, a float, or a boolean type, because another value can hold data"
+	notData      = "an argument of an error or a log line is not the data of a value of a row, a literal, or a parameter, even when it is an integer, a float, or a boolean"
+	notAttr      = "an attribute of a log line is a call of a function of log/slog with a constant key, so that msgcheck can check its value"
+	notFuncValue = "a function whose parameter flows into an error or log sink cannot be used as a function value, because msgcheck cannot check its callers"
 )
 
 // place is a line of a file.
@@ -169,24 +301,146 @@ type varField struct {
 	field *types.Var
 }
 
-// taintState holds the monotone fixed-point taint information for the non-test
-// files of one package.
-type taintState struct {
-	vars     map[*types.Var]bool
-	fields   map[varField]bool
-	varFlds  map[*types.Var][]*types.Var
-	funcLits map[*types.Var][]*ast.FuncLit
-	retTaint map[*ast.FuncLit]bool
+// funcInfo holds metadata for one named function or method declared in the
+// current package.
+type funcInfo struct {
+	fn       *types.Func
+	decl     *ast.FuncDecl
+	recv     *types.Var
+	params   []*types.Var
+	paramIdx map[*types.Var]int
 }
 
-func (ts *taintState) markField(v, fld *types.Var) bool {
-	k := varField{v, fld}
-	if ts.fields[k] {
+// taintState holds the monotone fixed-point taint and parameter-dependency
+// information for the non-test files of one package.
+type taintState struct {
+	pass         *analysis.Pass
+	vars         map[*types.Var]uint64
+	errVars      map[*types.Var]uint64
+	fields       map[varField]uint64
+	varFlds      map[*types.Var][]*types.Var
+	funcLits     map[*types.Var][]*ast.FuncLit
+	retTaint     map[*ast.FuncLit][]uint64
+	funcs        map[*types.Func]*funcInfo
+	summaries    map[*types.Func]*funcSummaryFact
+	reassigned   map[*types.Var]bool
+	directCall   map[*types.Func]int
+	escaped      map[*types.Func]bool
+	localIface   map[string]bool
+	calleeIdents map[*ast.Ident]bool
+}
+
+func (ts *taintState) addErrVar(v *types.Var, mask uint64) bool {
+	if v == nil || mask == 0 {
 		return false
 	}
-	ts.fields[k] = true
-	ts.varFlds[v] = append(ts.varFlds[v], fld)
+	prev := ts.errVars[v]
+	next := prev | mask
+	if next == prev {
+		return false
+	}
+	ts.errVars[v] = next
 	return true
+}
+
+func (ts *taintState) addVar(v *types.Var, mask uint64) bool {
+	if v == nil || mask == 0 {
+		return false
+	}
+	prev := ts.vars[v]
+	next := prev | mask
+	if next == prev {
+		return false
+	}
+	ts.vars[v] = next
+	return true
+}
+
+func (ts *taintState) addField(v, fld *types.Var, mask uint64) bool {
+	if v == nil || fld == nil || mask == 0 {
+		return false
+	}
+	k := varField{v, fld}
+	prev := ts.fields[k]
+	next := prev | mask
+	if next == prev {
+		return false
+	}
+	if prev == 0 {
+		ts.varFlds[v] = append(ts.varFlds[v], fld)
+	}
+	ts.fields[k] = next
+	return true
+}
+
+func (ts *taintState) varFieldsMask(v *types.Var) uint64 {
+	var m uint64
+	for _, fld := range ts.varFlds[v] {
+		m |= ts.fields[varField{v, fld}]
+	}
+	return m
+}
+
+func (ts *taintState) lookupSummary(fn *types.Func) *funcSummaryFact {
+	if fn == nil {
+		return nil
+	}
+	orig := fn.Origin()
+	if orig.Pkg() == ts.pass.Pkg {
+		return ts.summaries[orig]
+	}
+	if orig.Pkg() == nil {
+		return nil
+	}
+	var fact funcSummaryFact
+	if ts.pass.ImportObjectFact(orig, &fact) {
+		return &fact
+	}
+	return nil
+}
+
+// canDeferToCallers reports whether a formal parameter of fn flowing into a
+// sink may defer its requirement to call sites instead of reporting inside fn.
+func (ts *taintState) canDeferToCallers(fn *types.Func) bool {
+	if fn == nil || ts.escaped[fn] {
+		return false
+	}
+	if !fn.Exported() {
+		if ts.directCall[fn] == 0 {
+			return false
+		}
+		if fn.Signature().Recv() != nil && ts.localIface[fn.Name()] {
+			return false
+		}
+		return true
+	}
+	// Exported package-level helpers inside internal/ are only callable within
+	// this repository, so every caller is checked via funcSummaryFact.
+	return fn.Signature().Recv() == nil && strings.HasPrefix(ts.pass.Pkg.Path(), moduleInternal)
+}
+
+func (ts *taintState) directParamIndex(fn *types.Func, e ast.Expr) (int, bool) {
+	fi := ts.funcs[fn]
+	if fi == nil {
+		return -1, false
+	}
+	v := directVar(ts.pass, e)
+	if v == nil || ts.reassigned[v] {
+		return -1, false
+	}
+	idx, ok := fi.paramIdx[v]
+	return idx, ok
+}
+
+func hasAllowance(pass *analysis.Pass, allowed map[place]*allowance, e ast.Expr) *allowance {
+	p := position(pass, e.Pos())
+	if a := allowed[place{p.Filename, p.Line}]; a != nil && !a.alone {
+		return a
+	}
+	if a := allowed[place{p.Filename, p.Line - 1}]; a != nil && a.alone {
+		return a
+	}
+	return nil
 }
 
 func run(pass *analysis.Pass) (any, error) {
@@ -195,60 +449,68 @@ func run(pass *analysis.Pass) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ts := computeTaint(pass)
+	ts := computeTaintAndSummaries(pass, allowed)
+
+	// Export non-trivial summaries for all named functions and methods.
+	for fn, sum := range ts.summaries {
+		if sum.nonTrivial() {
+			pass.ExportObjectFact(fn, sum)
+		}
+	}
 
 	// report reports the expression e with the message msg, unless a comment
 	// allows it.
 	report := func(e ast.Expr, msg string) {
-		p := position(pass, e.Pos())
-		if a := allowed[place{p.Filename, p.Line}]; a != nil && !a.alone {
-			a.used = true
-			return
-		}
-		if a := allowed[place{p.Filename, p.Line - 1}]; a != nil && a.alone {
+		if a := hasAllowance(pass, allowed, e); a != nil {
 			a.used = true
 			return
 		}
 		pass.Reportf(e.Pos(), "%s; when the value is one that errors and logs may hold, such as the name of an object, write %s and the reason on the line above", msg, directive)
 	}
 
-	insp.Preorder([]ast.Node{(*ast.CallExpr)(nil)}, func(n ast.Node) {
-		call := n.(*ast.CallExpr)
-		if strings.HasSuffix(position(pass, call.Pos()).Filename, "_test.go") {
-			return
-		}
-		fn := callee(pass, call)
-		if fn == nil || fn.Pkg() == nil {
-			return
-		}
-		switch {
-		case isFunc(fn, dberrPkg, "New") && len(call.Args) >= 2:
-			if r, ok := ast.Unparen(call.Args[0]).(*ast.CallExpr); ok {
-				if m := callee(pass, r); m != nil && isMethod(m, dberrPkg, "Error", "Reason") {
-					pass.Reportf(call.Pos(), "dberr.New with the reason of another *dberr.Error drops the metadata and the cause of that error; call Within on it to put text in front of its message")
+	var funcStack []*types.Func
+	insp.Nodes([]ast.Node{(*ast.FuncDecl)(nil), (*ast.CallExpr)(nil), (*ast.Ident)(nil)}, func(n ast.Node, push bool) bool {
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			if push {
+				if isTestFile(pass, node.Pos()) {
+					return false
 				}
+				fn, _ := pass.TypesInfo.Defs[node.Name].(*types.Func)
+				funcStack = append(funcStack, fn)
+			} else {
+				funcStack = funcStack[:len(funcStack)-1]
 			}
-			checkMessage(pass, ts, call.Args[1], report)
-		case isFunc(fn, dberrPkg, "Internal") && len(call.Args) == 1:
-			checkInternalCause(pass, ts, call.Args[0], report)
-		case isMethod(fn, dberrPkg, "Error", "Within") && len(call.Args) == 1:
-			checkMessage(pass, ts, call.Args[0], report)
-		case isFunc(fn, dberrPkg, "Field") && len(call.Args) == 2:
-			checkArg(pass, ts, call.Args[1], report)
-		case isMethod(fn, loggingPkg, "Logger", "Debug") && len(call.Args) >= 2:
-			checkMessage(pass, ts, call.Args[1], report)
-			if call.Ellipsis.IsValid() {
-				report(call.Args[len(call.Args)-1], notAttr)
-				return
+			return true
+		case *ast.CallExpr:
+			if !push || isTestFile(pass, node.Pos()) {
+				return false
 			}
-			for _, a := range call.Args[2:] {
-				checkAttr(pass, ts, a, report)
+			var curFn *types.Func
+			if len(funcStack) > 0 {
+				curFn = funcStack[len(funcStack)-1]
 			}
-		case fn.Pkg().Path() == eventsPkg && fn.Signature().Recv() == nil && returnsRecord(fn):
-			for _, a := range call.Args {
-				checkArg(pass, ts, a, report)
+			checkCall(pass, ts, allowed, curFn, node, report)
+			return true
+		case *ast.Ident:
+			if !push || isTestFile(pass, node.Pos()) {
+				return false
 			}
+			// Reject using an imported function with strict sink requirements
+			// as a function value, because its callers cannot be checked.
+			fn, ok := pass.TypesInfo.Uses[node].(*types.Func)
+			if !ok || fn.Pkg() == nil || fn.Pkg() == pass.Pkg {
+				return true
+			}
+			if ts.calleeIdents[node] {
+				return true
+			}
+			if sum := ts.lookupSummary(fn); sum != nil && sum.hasStrictParamReq() {
+				report(node, notFuncValue)
+			}
+			return true
 		}
+		return true
 	})
 
 	for _, a := range allowed {
@@ -259,38 +521,291 @@ func run(pass *analysis.Pass) (any, error) {
 	return nil, nil
 }
 
-// computeTaint computes the intra-procedural taint fixed point for all
-// non-test files of pass.
-func computeTaint(pass *analysis.Pass) *taintState {
-	ts := &taintState{
-		vars:     map[*types.Var]bool{},
-		fields:   map[varField]bool{},
-		varFlds:  map[*types.Var][]*types.Var{},
-		funcLits: map[*types.Var][]*ast.FuncLit{},
-		retTaint: map[*ast.FuncLit]bool{},
+// checkCall validates built-in error/log/halt/diskerr sinks and calls to any
+// function carrying a funcSummaryFact.
+func checkCall(
+	pass *analysis.Pass,
+	ts *taintState,
+	allowed map[place]*allowance,
+	curFn *types.Func,
+	call *ast.CallExpr,
+	report func(ast.Expr, string),
+) {
+	fn := callee(pass, call)
+	if fn == nil || fn.Pkg() == nil {
+		return
+	}
+	switch {
+	case isFunc(fn, dberrPkg, "New") && len(call.Args) >= 2:
+		if r, ok := ast.Unparen(call.Args[0]).(*ast.CallExpr); ok {
+			if m := callee(pass, r); m != nil && isMethod(m, dberrPkg, "Error", "Reason") {
+				pass.Reportf(call.Pos(), "dberr.New with the reason of another *dberr.Error drops the metadata and the cause of that error; call Within on it to put text in front of its message")
+			}
+		}
+		checkExprReq(pass, ts, allowed, curFn, call.Args[1], reqConstMsg, report)
+		return
+	case isFunc(fn, dberrPkg, "Internal") && len(call.Args) == 1:
+		checkSafeCause(pass, ts, curFn, call.Args[0], report)
+		return
+	case isFunc(fn, diskerrPkg, "Corrupted") && len(call.Args) == 1:
+		checkSafeCause(pass, ts, curFn, call.Args[0], report)
+		return
+	case isFunc(fn, diskerrPkg, "WriteFailed") && len(call.Args) == 1:
+		checkSafeCause(pass, ts, curFn, call.Args[0], report)
+		return
+	case isMethod(fn, haltPkg, "Halter", "Stop") && len(call.Args) == 2:
+		checkSafeCause(pass, ts, curFn, call.Args[1], report)
+		return
+	case isFunc(fn, haltPkg, "Record") && len(call.Args) == 1:
+		checkSafeCause(pass, ts, curFn, call.Args[0], report)
+		return
+	case isMethod(fn, dberrPkg, "Error", "Within") && len(call.Args) == 1:
+		checkExprReq(pass, ts, allowed, curFn, call.Args[0], reqConstMsg, report)
+		return
+	case isFunc(fn, dberrPkg, "Field") && len(call.Args) == 2:
+		checkExprReq(pass, ts, allowed, curFn, call.Args[1], reqSafeArg, report)
+		return
+	case isMethod(fn, loggingPkg, "Logger", "Debug") && len(call.Args) >= 2:
+		checkExprReq(pass, ts, allowed, curFn, call.Args[1], reqConstMsg, report)
+		if call.Ellipsis.IsValid() {
+			report(call.Args[len(call.Args)-1], notAttr)
+			return
+		}
+		for _, a := range call.Args[2:] {
+			checkAttr(pass, ts, allowed, curFn, a, report)
+		}
+		return
+	case fn.Pkg().Path() == eventsPkg && fn.Signature().Recv() == nil && returnsRecord(fn):
+		for _, a := range call.Args {
+			checkExprReq(pass, ts, allowed, curFn, a, reqSafeArg, report)
+		}
+		return
 	}
 
+	// Check propagated requirements from funcSummaryFact on the callee.
+	sum := ts.lookupSummary(fn)
+	if sum == nil || !sum.hasParamReq() {
+		return
+	}
+	if sum.RecvReq != reqNone {
+		if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+			checkExprReq(pass, ts, allowed, curFn, sel.X, sum.RecvReq, report)
+		}
+	}
+	sig := fn.Signature()
+	for i, arg := range call.Args {
+		pIdx := paramIndexForArg(sig, i)
+		if pIdx < 0 || pIdx >= len(sum.ParamReqs) {
+			continue
+		}
+		req := sum.ParamReqs[pIdx]
+		if req == reqNone {
+			continue
+		}
+		checkExprReq(pass, ts, allowed, curFn, arg, req, report)
+	}
+}
+
+func paramIndexForArg(sig *types.Signature, argIdx int) int {
+	n := sig.Params().Len()
+	if n == 0 {
+		return -1
+	}
+	if sig.Variadic() && argIdx >= n-1 {
+		return n - 1
+	}
+	if argIdx >= n {
+		return -1
+	}
+	return argIdx
+}
+
+func checkExprReq(
+	pass *analysis.Pass,
+	ts *taintState,
+	allowed map[place]*allowance,
+	curFn *types.Func,
+	e ast.Expr,
+	req paramReq,
+	report func(ast.Expr, string),
+) {
+	if req == reqNone {
+		return
+	}
+	// If e is directly an unmodified formal parameter of a deferrable helper
+	// and has no explicit //msgcheck:allow here, defer non-taint checks to the
+	// helper's call sites (still report if the parameter type itself is data).
+	if hasAllowance(pass, allowed, e) == nil && ts.canDeferToCallers(curFn) {
+		if _, isParam := ts.directParamIndex(curFn, e); isParam && !isTaintedIn(pass, ts, curFn, e) {
+			return
+		}
+	}
+	switch {
+	case req&reqSafeArg != 0:
+		checkArg(pass, ts, curFn, e, report)
+	case req&reqConstMsg != 0:
+		checkMessage(pass, ts, allowed, curFn, e, report)
+	case req&reqSafeCause != 0:
+		checkSafeCause(pass, ts, curFn, e, report)
+	}
+}
+
+// computeTaintAndSummaries computes the intra-package taint, parameter
+// dependency bitmasks, return taint summaries, and parameter sink requirements
+// to a fixed point for all non-test files of pass.
+func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance) *taintState {
+	ts := &taintState{
+		pass:         pass,
+		vars:         map[*types.Var]uint64{},
+		errVars:      map[*types.Var]uint64{},
+		fields:       map[varField]uint64{},
+		varFlds:      map[*types.Var][]*types.Var{},
+		funcLits:     map[*types.Var][]*ast.FuncLit{},
+		retTaint:     map[*ast.FuncLit][]uint64{},
+		funcs:        map[*types.Func]*funcInfo{},
+		summaries:    map[*types.Func]*funcSummaryFact{},
+		reassigned:   map[*types.Var]bool{},
+		directCall:   map[*types.Func]int{},
+		escaped:      map[*types.Func]bool{},
+		localIface:   map[string]bool{},
+		calleeIdents: map[*ast.Ident]bool{},
+	}
+
+	// Seed data-typed local variables (excluding formal parameters and
+	// receivers of named functions, whose dependency flows via bitParam/bitRecv
+	// so safeFields passed to methods like Interval.Micros stay untainted).
+	formalVars := map[*types.Var]bool{}
+	for _, f := range pass.Files {
+		if isTestFile(pass, f.Pos()) {
+			continue
+		}
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			if fd.Recv != nil {
+				for _, fld := range fd.Recv.List {
+					for _, name := range fld.Names {
+						if v, ok := pass.TypesInfo.Defs[name].(*types.Var); ok {
+							formalVars[v] = true
+						}
+					}
+				}
+			}
+			if fd.Type.Params != nil {
+				for _, fld := range fd.Type.Params.List {
+					for _, name := range fld.Names {
+						if v, ok := pass.TypesInfo.Defs[name].(*types.Var); ok {
+							formalVars[v] = true
+						}
+					}
+				}
+			}
+		}
+	}
 	for _, obj := range pass.TypesInfo.Defs {
-		if v, ok := obj.(*types.Var); ok && !v.IsField() && isDataType(v.Type()) {
-			ts.vars[v] = true
+		if v, ok := obj.(*types.Var); ok && !v.IsField() && !formalVars[v] && isDataType(v.Type()) {
+			ts.vars[v] |= bitAlways
 		}
 	}
 	for _, obj := range pass.TypesInfo.Implicits {
-		if v, ok := obj.(*types.Var); ok && !v.IsField() && isDataType(v.Type()) {
-			ts.vars[v] = true
+		if v, ok := obj.(*types.Var); ok && !v.IsField() && !formalVars[v] && isDataType(v.Type()) {
+			ts.vars[v] |= bitAlways
 		}
 	}
 
+	// Collect local interface method names, function declarations, direct call
+	// callee identifiers, function literals, and reassigned variables.
+	calleeIdents := ts.calleeIdents
 	var allFuncLits []*ast.FuncLit
+	var funcList []*funcInfo
+
 	for _, f := range pass.Files {
-		if strings.HasSuffix(position(pass, f.Pos()).Filename, "_test.go") {
+		if isTestFile(pass, f.Pos()) {
 			continue
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch x := n.(type) {
+			case *ast.InterfaceType:
+				if x.Methods != nil {
+					for _, fld := range x.Methods.List {
+						for _, name := range fld.Names {
+							ts.localIface[name.Name] = true
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if x.Body == nil {
+					return true
+				}
+				fn, ok := pass.TypesInfo.Defs[x.Name].(*types.Func)
+				if !ok {
+					return true
+				}
+				fi := &funcInfo{
+					fn:       fn,
+					decl:     x,
+					paramIdx: map[*types.Var]int{},
+				}
+				if x.Recv != nil {
+					for _, fld := range x.Recv.List {
+						for _, name := range fld.Names {
+							if v, ok := pass.TypesInfo.Defs[name].(*types.Var); ok {
+								fi.recv = v
+								ts.vars[v] |= bitRecv
+								if isErrorType(v.Type()) {
+									ts.errVars[v] |= bitRecv
+								}
+							}
+						}
+					}
+				}
+				if x.Type.Params != nil {
+					idx := 0
+					for _, fld := range x.Type.Params.List {
+						if len(fld.Names) == 0 {
+							fi.params = append(fi.params, nil)
+							idx++
+							continue
+						}
+						for _, name := range fld.Names {
+							v, _ := pass.TypesInfo.Defs[name].(*types.Var)
+							fi.params = append(fi.params, v)
+							if v != nil {
+								fi.paramIdx[v] = idx
+								ts.vars[v] |= bitParam(idx)
+								if isErrorType(v.Type()) {
+									ts.errVars[v] |= bitParam(idx)
+								}
+							}
+							idx++
+						}
+					}
+				}
+				ts.funcs[fn] = fi
+				funcList = append(funcList, fi)
+				ts.summaries[fn] = &funcSummaryFact{
+					ParamReqs:   make([]paramReq, len(fi.params)),
+					ReturnTaint: make([]uint64, fn.Signature().Results().Len()),
+				}
 			case *ast.FuncLit:
 				allFuncLits = append(allFuncLits, x)
+			case *ast.CallExpr:
+				if id := calleeIdent(x.Fun); id != nil {
+					calleeIdents[id] = true
+					if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok && fn.Pkg() == pass.Pkg {
+						ts.directCall[fn.Origin()]++
+					}
+				}
 			case *ast.AssignStmt:
+				if x.Tok != token.DEFINE {
+					for _, lhs := range x.Lhs {
+						if v := directVar(pass, lhs); v != nil {
+							ts.reassigned[v] = true
+						}
+					}
+				}
 				if len(x.Lhs) == len(x.Rhs) {
 					for i, rhs := range x.Rhs {
 						if fl, ok := ast.Unparen(rhs).(*ast.FuncLit); ok {
@@ -299,6 +814,10 @@ func computeTaint(pass *analysis.Pass) *taintState {
 							}
 						}
 					}
+				}
+			case *ast.IncDecStmt:
+				if v := directVar(pass, x.X); v != nil {
+					ts.reassigned[v] = true
 				}
 			case *ast.ValueSpec:
 				if len(x.Names) == len(x.Values) {
@@ -315,43 +834,76 @@ func computeTaint(pass *analysis.Pass) *taintState {
 		})
 	}
 
-	markTarget := func(lhs ast.Expr) bool {
-		if sel, ok := ast.Unparen(lhs).(*ast.SelectorExpr); ok {
+	// Mark any local function/method used outside a direct CallExpr.Fun as escaped.
+	for _, f := range pass.Files {
+		if isTestFile(pass, f.Pos()) {
+			continue
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok || calleeIdents[id] {
+				return true
+			}
+			if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok && fn.Pkg() == pass.Pkg {
+				ts.escaped[fn.Origin()] = true
+			}
+			return true
+		})
+	}
+
+	markTarget := func(lhs ast.Expr, mask uint64) bool {
+		if mask == 0 {
+			return false
+		}
+		target := ast.Unparen(lhs)
+		for {
+			idx, ok := target.(*ast.IndexExpr)
+			if !ok {
+				break
+			}
+			target = ast.Unparen(idx.X)
+		}
+		if sel, ok := target.(*ast.SelectorExpr); ok {
 			if fld, ok := pass.TypesInfo.Uses[sel.Sel].(*types.Var); ok && fld.IsField() {
 				if rv := rootVar(pass, sel.X); rv != nil {
-					return ts.markField(rv, fld)
+					return ts.addField(rv, fld, mask)
 				}
 			}
 		}
 		v := rootVar(pass, lhs)
-		if v == nil || ts.vars[v] {
-			return false
+		if v != nil && isErrorType(v.Type()) {
+			return ts.addErrVar(v, mask)
 		}
-		ts.vars[v] = true
-		return true
+		return ts.addVar(v, mask)
 	}
 
 	assignOne := func(lhs, rhs ast.Expr) bool {
+		if isErrorType(pass.TypesInfo.TypeOf(lhs)) {
+			if m := errDeps(pass, ts, rhs); m != 0 {
+				return markTarget(lhs, m)
+			}
+			return false
+		}
 		changed := false
 		// For keyed struct literals assigned to a direct variable, record
 		// field-level taint so sibling safe fields stay untainted.
 		if lv := directVar(pass, lhs); lv != nil {
 			if cl, ok := unwrapCompositeLit(rhs); ok && isKeyedStructLit(pass, cl) {
 				if isDataType(pass.TypesInfo.TypeOf(cl)) {
-					return markTarget(lhs)
+					return markTarget(lhs, bitAlways)
 				}
 				for _, elt := range cl.Elts {
 					kv := elt.(*ast.KeyValueExpr)
-					if isTainted(pass, ts, kv.Value) {
+					if m := exprDeps(pass, ts, kv.Value); m != 0 {
 						if id, ok := kv.Key.(*ast.Ident); ok {
 							if fld, ok := pass.TypesInfo.Uses[id].(*types.Var); ok && fld.IsField() {
-								if ts.markField(lv, fld) {
+								if ts.addField(lv, fld, m) {
 									changed = true
 								}
 								continue
 							}
 						}
-						if markTarget(lhs) {
+						if markTarget(lhs, m) {
 							changed = true
 						}
 					}
@@ -362,16 +914,59 @@ func computeTaint(pass *analysis.Pass) *taintState {
 			if rv := rootVar(pass, rhs); rv != nil && len(ts.varFlds[rv]) > 0 {
 				if _, isSel := ast.Unparen(rhs).(*ast.SelectorExpr); !isSel {
 					for _, fld := range ts.varFlds[rv] {
-						if ts.markField(lv, fld) {
+						if ts.addField(lv, fld, ts.fields[varField{rv, fld}]) {
 							changed = true
 						}
 					}
 				}
 			}
 		}
-		if isTainted(pass, ts, rhs) {
-			if markTarget(lhs) {
+		if m := exprDeps(pass, ts, rhs); m != 0 {
+			if markTarget(lhs, m) {
 				changed = true
+			}
+		}
+		return changed
+	}
+
+	assignMulti := func(lhsList []ast.Expr, rhs ast.Expr) bool {
+		changed := false
+		rhs = ast.Unparen(rhs)
+		if _, isTA := rhs.(*ast.TypeAssertExpr); isTA {
+			if m := exprDeps(pass, ts, rhs); m != 0 && len(lhsList) > 0 {
+				return markTarget(lhsList[0], m)
+			}
+			return false
+		}
+		if call, ok := rhs.(*ast.CallExpr); ok {
+			if perRes, ok := callResultDeps(pass, ts, call); ok {
+				for i, lhs := range lhsList {
+					if i < len(perRes) && markTarget(lhs, perRes[i]) {
+						changed = true
+					}
+				}
+				return changed
+			}
+			if perRes, ok := funcLitCallResultDeps(pass, ts, call); ok {
+				for i, lhs := range lhsList {
+					if i < len(perRes) && markTarget(lhs, perRes[i]) {
+						changed = true
+					}
+				}
+				return changed
+			}
+		}
+		if m := exprDeps(pass, ts, rhs); m != 0 {
+			for _, lhs := range lhsList {
+				if isErrorType(pass.TypesInfo.TypeOf(lhs)) {
+					if em := errDeps(pass, ts, rhs); em != 0 && markTarget(lhs, em) {
+						changed = true
+					}
+					continue
+				}
+				if markTarget(lhs, m) {
+					changed = true
+				}
 			}
 		}
 		return changed
@@ -391,34 +986,158 @@ func computeTaint(pass *analysis.Pass) *taintState {
 		}
 		changed := false
 		for i, a := range args {
-			if !isTainted(pass, ts, a) && !argHasTaintedField(pass, ts, a) {
+			idx := min(i, len(params)-1)
+			if idx < 0 {
 				continue
 			}
-			idx := min(i, len(params)-1)
-			if idx >= 0 && !ts.vars[params[idx]] {
-				ts.vars[params[idx]] = true
+			if m := exprDeps(pass, ts, a); m != 0 && ts.addVar(params[idx], m) {
 				changed = true
+			}
+			if rv := rootVar(pass, a); rv != nil && len(ts.varFlds[rv]) > 0 {
+				if _, isSel := ast.Unparen(a).(*ast.SelectorExpr); !isSel {
+					for _, fld := range ts.varFlds[rv] {
+						if ts.addField(params[idx], fld, ts.fields[varField{rv, fld}]) {
+							changed = true
+						}
+					}
+				}
 			}
 		}
 		return changed
 	}
 
+	recordParamReq := func(curFn *types.Func, e ast.Expr, req paramReq) bool {
+		if curFn == nil || req == reqNone {
+			return false
+		}
+		sum := ts.summaries[curFn]
+		if sum == nil {
+			return false
+		}
+		changed := false
+		addParam := func(idx int, r paramReq) {
+			if idx >= 0 && idx < len(sum.ParamReqs) {
+				if prev := sum.ParamReqs[idx]; prev|r != prev {
+					sum.ParamReqs[idx] = prev | r
+					changed = true
+				}
+			}
+		}
+		addRecv := func(r paramReq) {
+			if prev := sum.RecvReq; prev|r != prev {
+				sum.RecvReq = prev | r
+				changed = true
+			}
+		}
+
+		if hasAllowance(pass, allowed, e) != nil {
+			return false
+		}
+
+		if req == reqConstMsg {
+			if idx, ok := ts.directParamIndex(curFn, e); ok {
+				addParam(idx, reqConstMsg)
+				return changed
+			}
+			if call, ok := ast.Unparen(e).(*ast.CallExpr); ok {
+				if fn := callee(pass, call); fn != nil && fn.Pkg() != nil && isFunc(fn, "fmt", "Sprintf") && len(call.Args) >= 1 && isConstant(pass, call.Args[0]) && !call.Ellipsis.IsValid() {
+					for _, a := range call.Args[1:] {
+						if recordParamReqArg(pass, ts, allowed, curFn, sum, a, reqSafeArg) {
+							changed = true
+						}
+					}
+					return changed
+				}
+			}
+			// Fallback: any param flowing into e must at least not carry data.
+			m := exprDepsWithFields(pass, ts, e)
+			for i := range min(len(sum.ParamReqs), maxTrackedParams) {
+				if m&bitParam(i) != 0 {
+					addParam(i, reqSafeCause)
+				}
+			}
+			if m&bitRecv != 0 {
+				addRecv(reqSafeCause)
+			}
+			return changed
+		}
+
+		if recordParamReqArg(pass, ts, allowed, curFn, sum, e, req) {
+			changed = true
+		}
+		return changed
+	}
+
+	// Fixed-point loop for taint, parameter dependencies, return taint, and
+	// intra-package sink requirement propagation (handles SCCs / mutual recursion).
 	for {
 		changed := false
+
+		// 1. FuncLit return dependencies (tracked per result position).
 		for _, fl := range allFuncLits {
-			if ts.retTaint[fl] {
+			flSig, _ := pass.TypesInfo.TypeOf(fl).(*types.Signature)
+			numRes := 0
+			if flSig != nil {
+				numRes = flSig.Results().Len()
+			}
+			if numRes == 0 {
 				continue
 			}
+			if len(ts.retTaint[fl]) < numRes {
+				ts.retTaint[fl] = make([]uint64, numRes)
+			}
 			ast.Inspect(fl.Body, func(n ast.Node) bool {
-				if _, nested := n.(*ast.FuncLit); nested {
-					return false
+				if n != fl.Body {
+					if _, nested := n.(*ast.FuncLit); nested {
+						return false
+					}
 				}
 				if ret, ok := n.(*ast.ReturnStmt); ok {
-					for _, r := range ret.Results {
-						if isTainted(pass, ts, r) {
-							ts.retTaint[fl] = true
-							changed = true
-							return false
+					if len(ret.Results) == numRes {
+						for i, r := range ret.Results {
+							var m uint64
+							if isErrorType(flSig.Results().At(i).Type()) {
+								m = errDeps(pass, ts, r)
+							} else {
+								m = exprDeps(pass, ts, r)
+							}
+							if m != 0 && ts.retTaint[fl][i]|m != ts.retTaint[fl][i] {
+								ts.retTaint[fl][i] |= m
+								changed = true
+							}
+						}
+					} else if len(ret.Results) == 1 && numRes > 1 {
+						if call, ok := ast.Unparen(ret.Results[0]).(*ast.CallExpr); ok {
+							if perRes, ok := callResultDeps(pass, ts, call); ok {
+								for i := 0; i < numRes && i < len(perRes); i++ {
+									if ts.retTaint[fl][i]|perRes[i] != ts.retTaint[fl][i] {
+										ts.retTaint[fl][i] |= perRes[i]
+										changed = true
+									}
+								}
+								return true
+							}
+							if perRes, ok := funcLitCallResultDeps(pass, ts, call); ok {
+								for i := 0; i < numRes && i < len(perRes); i++ {
+									if ts.retTaint[fl][i]|perRes[i] != ts.retTaint[fl][i] {
+										ts.retTaint[fl][i] |= perRes[i]
+										changed = true
+									}
+								}
+								return true
+							}
+						}
+						for i := range numRes {
+							var m uint64
+							if isErrorType(flSig.Results().At(i).Type()) {
+								m = errDeps(pass, ts, ret.Results[0])
+							} else {
+								m = exprDeps(pass, ts, ret.Results[0])
+							}
+							if m != 0 && ts.retTaint[fl][i]|m != ts.retTaint[fl][i] {
+								ts.retTaint[fl][i] |= m
+								changed = true
+							}
 						}
 					}
 				}
@@ -426,8 +1145,156 @@ func computeTaint(pass *analysis.Pass) *taintState {
 			})
 		}
 
+		// 2. Named function/method return dependencies and sink requirements.
+		for _, fi := range funcList {
+			sum := ts.summaries[fi.fn]
+			ast.Inspect(fi.decl.Body, func(n ast.Node) bool {
+				if _, nested := n.(*ast.FuncLit); nested {
+					// Still inspect sinks inside nested closures, since they
+					// capture enclosing parameters; handle returns only for fi.
+					return false
+				}
+				if ret, ok := n.(*ast.ReturnStmt); ok {
+					resTypes := fi.fn.Signature().Results()
+					if len(ret.Results) == len(sum.ReturnTaint) {
+						for i, r := range ret.Results {
+							var m uint64
+							if isErrorType(resTypes.At(i).Type()) {
+								m = errDeps(pass, ts, r)
+							} else {
+								m = exprDeps(pass, ts, r)
+							}
+							if m != 0 && sum.ReturnTaint[i]|m != sum.ReturnTaint[i] {
+								sum.ReturnTaint[i] |= m
+								changed = true
+							}
+						}
+					} else if len(ret.Results) == 1 && len(sum.ReturnTaint) > 1 {
+						if call, ok := ast.Unparen(ret.Results[0]).(*ast.CallExpr); ok {
+							if perRes, ok := callResultDeps(pass, ts, call); ok {
+								for i := 0; i < len(sum.ReturnTaint) && i < len(perRes); i++ {
+									if sum.ReturnTaint[i]|perRes[i] != sum.ReturnTaint[i] {
+										sum.ReturnTaint[i] |= perRes[i]
+										changed = true
+									}
+								}
+								return true
+							}
+						}
+						for i := range sum.ReturnTaint {
+							var m uint64
+							if isErrorType(resTypes.At(i).Type()) {
+								m = errDeps(pass, ts, ret.Results[0])
+							} else {
+								m = exprDeps(pass, ts, ret.Results[0])
+							}
+							if m != 0 && sum.ReturnTaint[i]|m != sum.ReturnTaint[i] {
+								sum.ReturnTaint[i] |= m
+								changed = true
+							}
+						}
+					}
+				}
+				return true
+			})
+
+			// Inspect all calls inside fi.decl.Body (including closures) to
+			// propagate sink parameter requirements onto fi.fn.
+			ast.Inspect(fi.decl.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				fn := callee(pass, call)
+				if fn == nil || fn.Pkg() == nil {
+					return true
+				}
+				switch {
+				case isFunc(fn, dberrPkg, "New") && len(call.Args) >= 2:
+					if recordParamReq(fi.fn, call.Args[1], reqConstMsg) {
+						changed = true
+					}
+				case isFunc(fn, dberrPkg, "Internal") && len(call.Args) == 1:
+					if recordParamReq(fi.fn, call.Args[0], reqSafeCause) {
+						changed = true
+					}
+				case isFunc(fn, diskerrPkg, "Corrupted") && len(call.Args) == 1:
+					if recordParamReq(fi.fn, call.Args[0], reqSafeCause) {
+						changed = true
+					}
+				case isFunc(fn, diskerrPkg, "WriteFailed") && len(call.Args) == 1:
+					if recordParamReq(fi.fn, call.Args[0], reqSafeCause) {
+						changed = true
+					}
+				case isMethod(fn, haltPkg, "Halter", "Stop") && len(call.Args) == 2:
+					if recordParamReq(fi.fn, call.Args[1], reqSafeCause) {
+						changed = true
+					}
+				case isFunc(fn, haltPkg, "Record") && len(call.Args) == 1:
+					if recordParamReq(fi.fn, call.Args[0], reqSafeCause) {
+						changed = true
+					}
+				case isMethod(fn, dberrPkg, "Error", "Within") && len(call.Args) == 1:
+					if recordParamReq(fi.fn, call.Args[0], reqConstMsg) {
+						changed = true
+					}
+				case isFunc(fn, dberrPkg, "Field") && len(call.Args) == 2:
+					if recordParamReq(fi.fn, call.Args[1], reqSafeArg) {
+						changed = true
+					}
+				case isMethod(fn, loggingPkg, "Logger", "Debug") && len(call.Args) >= 2:
+					if recordParamReq(fi.fn, call.Args[1], reqConstMsg) {
+						changed = true
+					}
+					if !call.Ellipsis.IsValid() {
+						for _, a := range call.Args[2:] {
+							if ac, ok := ast.Unparen(a).(*ast.CallExpr); ok && len(ac.Args) == 2 {
+								if afn := callee(pass, ac); afn != nil && afn.Pkg() != nil && slices.ContainsFunc(attrFuncs, func(name string) bool { return isFunc(afn, "log/slog", name) }) {
+									if recordParamReq(fi.fn, ac.Args[1], reqSafeArg) {
+										changed = true
+									}
+								}
+							}
+						}
+					}
+				case fn.Pkg().Path() == eventsPkg && fn.Signature().Recv() == nil && returnsRecord(fn):
+					for _, a := range call.Args {
+						if recordParamReq(fi.fn, a, reqSafeArg) {
+							changed = true
+						}
+					}
+				default:
+					csum := ts.lookupSummary(fn)
+					if csum == nil || !csum.hasParamReq() {
+						return true
+					}
+					if csum.RecvReq != reqNone {
+						if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+							if recordParamReq(fi.fn, sel.X, csum.RecvReq) {
+								changed = true
+							}
+						}
+					}
+					sig := fn.Signature()
+					for i, arg := range call.Args {
+						pIdx := paramIndexForArg(sig, i)
+						if pIdx < 0 || pIdx >= len(csum.ParamReqs) {
+							continue
+						}
+						if csum.ParamReqs[pIdx] != reqNone {
+							if recordParamReq(fi.fn, arg, csum.ParamReqs[pIdx]) {
+								changed = true
+							}
+						}
+					}
+				}
+				return true
+			})
+		}
+
+		// 3. Local statement-level taint and parameter dependency propagation.
 		for _, f := range pass.Files {
-			if strings.HasSuffix(position(pass, f.Pos()).Filename, "_test.go") {
+			if isTestFile(pass, f.Pos()) {
 				continue
 			}
 			ast.Inspect(f, func(n ast.Node) bool {
@@ -440,19 +1307,8 @@ func computeTaint(pass *analysis.Pass) *taintState {
 							}
 						}
 					} else if len(s.Rhs) == 1 && len(s.Lhs) > 1 {
-						rhs := ast.Unparen(s.Rhs[0])
-						if isTainted(pass, ts, rhs) {
-							if _, isTA := rhs.(*ast.TypeAssertExpr); isTA {
-								if markTarget(s.Lhs[0]) {
-									changed = true
-								}
-							} else {
-								for _, lhs := range s.Lhs {
-									if markTarget(lhs) {
-										changed = true
-									}
-								}
-							}
+						if assignMulti(s.Lhs, s.Rhs[0]) {
+							changed = true
 						}
 					}
 				case *ast.ValueSpec:
@@ -463,42 +1319,55 @@ func computeTaint(pass *analysis.Pass) *taintState {
 							}
 						}
 					} else if len(s.Values) == 1 && len(s.Names) > 1 {
-						if isTainted(pass, ts, s.Values[0]) {
-							for _, name := range s.Names {
-								if markTarget(name) {
-									changed = true
-								}
-							}
+						lhs := make([]ast.Expr, len(s.Names))
+						for i, name := range s.Names {
+							lhs[i] = name
+						}
+						if assignMulti(lhs, s.Values[0]) {
+							changed = true
 						}
 					}
 				case *ast.RangeStmt:
-					if isTainted(pass, ts, s.X) {
-						taintKey, taintVal := rangeTaintKinds(pass.TypesInfo.TypeOf(s.X))
-						if taintKey && s.Key != nil && markTarget(s.Key) {
+					taintKey, taintVal := rangeTaintKinds(pass.TypesInfo.TypeOf(s.X))
+					var m uint64
+					if s.Value != nil && isErrorType(pass.TypesInfo.TypeOf(s.Value)) {
+						m = errDeps(pass, ts, s.X)
+					} else {
+						m = exprDeps(pass, ts, s.X)
+					}
+					if m != 0 {
+						if taintKey && s.Key != nil && markTarget(s.Key, m) {
 							changed = true
 						}
-						if taintVal && s.Value != nil && markTarget(s.Value) {
+						if taintVal && s.Value != nil && markTarget(s.Value, m) {
 							changed = true
 						}
 					}
 				case *ast.TypeSwitchStmt:
 					if as, ok := s.Assign.(*ast.AssignStmt); ok && len(as.Rhs) == 1 {
-						if ta, ok := ast.Unparen(as.Rhs[0]).(*ast.TypeAssertExpr); ok && isTainted(pass, ts, ta.X) {
-							if len(as.Lhs) == 1 && markTarget(as.Lhs[0]) {
-								changed = true
-							}
-							for _, stmt := range s.Body.List {
-								if cc, ok := stmt.(*ast.CaseClause); ok {
-									if v, ok := pass.TypesInfo.Implicits[cc].(*types.Var); ok && !ts.vars[v] {
-										ts.vars[v] = true
-										changed = true
+						if ta, ok := ast.Unparen(as.Rhs[0]).(*ast.TypeAssertExpr); ok {
+							if m := exprDeps(pass, ts, ta.X); m != 0 {
+								if len(as.Lhs) == 1 && markTarget(as.Lhs[0], m) {
+									changed = true
+								}
+								for _, stmt := range s.Body.List {
+									if cc, ok := stmt.(*ast.CaseClause); ok {
+										if v, ok := pass.TypesInfo.Implicits[cc].(*types.Var); ok && ts.addVar(v, m) {
+											changed = true
+										}
 									}
 								}
 							}
 						}
 					}
 				case *ast.SendStmt:
-					if isTainted(pass, ts, s.Value) && markTarget(s.Chan) {
+					var m uint64
+					if isErrorType(pass.TypesInfo.TypeOf(s.Value)) {
+						m = errDeps(pass, ts, s.Value)
+					} else {
+						m = exprDeps(pass, ts, s.Value)
+					}
+					if m != 0 && markTarget(s.Chan, m) {
 						changed = true
 					}
 				case *ast.CallExpr:
@@ -520,11 +1389,125 @@ func computeTaint(pass *analysis.Pass) *taintState {
 				return true
 			})
 		}
+
 		if !changed {
 			break
 		}
 	}
+
+	// Finalize ReturnSafeCause and CleanReturn on each function summary.
+	for _, fi := range funcList {
+		sum := ts.summaries[fi.fn]
+		if len(fi.params) == 0 && fi.recv == nil {
+			continue
+		}
+		res := fi.fn.Signature().Results()
+		if res.Len() == 0 {
+			continue
+		}
+		last := res.Len() - 1
+		if isErrorType(res.At(last).Type()) && sum.ReturnTaint[last] == 0 {
+			sum.ReturnSafeCause = true
+		}
+		allClean := true
+		for _, m := range sum.ReturnTaint {
+			if m != 0 {
+				allClean = false
+				break
+			}
+		}
+		if allClean && fi.recv == nil {
+			hasDataParam := false
+			for _, p := range fi.params {
+				if p != nil && isDataType(p.Type()) {
+					hasDataParam = true
+					break
+				}
+			}
+			if hasDataParam {
+				sum.CleanReturn = true
+			}
+		}
+	}
+
 	return ts
+}
+
+func recordParamReqArg(
+	pass *analysis.Pass,
+	ts *taintState,
+	allowed map[place]*allowance,
+	curFn *types.Func,
+	sum *funcSummaryFact,
+	e ast.Expr,
+	req paramReq,
+) bool {
+	changed := false
+	if hasAllowance(pass, allowed, e) != nil {
+		return false
+	}
+	if req&reqSafeArg != 0 {
+		if idx, ok := ts.directParamIndex(curFn, e); ok {
+			if sum.ParamReqs[idx]|reqSafeArg != sum.ParamReqs[idx] {
+				sum.ParamReqs[idx] |= reqSafeArg
+				changed = true
+			}
+			return changed
+		}
+	}
+	// For reqSafeCause or derived expressions passed to reqSafeArg, propagate
+	// reqSafeCause to every value-typed formal parameter / receiver flowing into e.
+	fi := ts.funcs[curFn]
+	var m uint64
+	if req == reqSafeCause && isErrorType(pass.TypesInfo.TypeOf(e)) {
+		m = errDeps(pass, ts, e)
+	} else {
+		m = exprDepsWithFields(pass, ts, e)
+	}
+	for i := range min(len(sum.ParamReqs), maxTrackedParams) {
+		if m&bitParam(i) != 0 && fi != nil && i < len(fi.params) && fi.params[i] != nil && isValueParamType(fi.params[i].Type()) {
+			if sum.ParamReqs[i]|reqSafeCause != sum.ParamReqs[i] {
+				sum.ParamReqs[i] |= reqSafeCause
+				changed = true
+			}
+		}
+	}
+	if m&bitRecv != 0 && fi != nil && fi.recv != nil && isValueParamType(fi.recv.Type()) {
+		if sum.RecvReq|reqSafeCause != sum.RecvReq {
+			sum.RecvReq |= reqSafeCause
+			changed = true
+		}
+	}
+	return changed
+}
+
+// isValueParamType reports whether a parameter of type t carries a scalar,
+// string, byte slice, error, any, or data value whose taint flows directly
+// into derived values and sinks (as opposed to a structural container such as
+// a binder, checker, AST node, or configuration struct).
+func isValueParamType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if isDataType(t) || isErrorType(t) {
+		return true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return true
+	case *types.Slice:
+		return isValueParamType(u.Elem())
+	case *types.Array:
+		return isValueParamType(u.Elem())
+	case *types.Map:
+		return isValueParamType(u.Key()) || isValueParamType(u.Elem())
+	case *types.Chan:
+		return isValueParamType(u.Elem())
+	case *types.Interface:
+		return u.NumMethods() == 0
+	default:
+		return false
+	}
 }
 
 func unwrapCompositeLit(e ast.Expr) (*ast.CompositeLit, bool) {
@@ -555,13 +1538,115 @@ func isKeyedStructLit(pass *analysis.Pass, cl *ast.CompositeLit) bool {
 	return true
 }
 
-func argHasTaintedField(pass *analysis.Pass, ts *taintState, e ast.Expr) bool {
+func exprDepsWithFields(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
+	m := exprDeps(pass, ts, e)
 	if rv := rootVar(pass, e); rv != nil && len(ts.varFlds[rv]) > 0 {
 		if _, isSel := ast.Unparen(e).(*ast.SelectorExpr); !isSel {
-			return true
+			m |= ts.varFieldsMask(rv)
 		}
 	}
-	return false
+	return m
+}
+
+// callResultDeps computes per-result dependency bitmasks for a call to a
+// function/method with a known funcSummaryFact or safe call.
+func callResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallExpr) ([]uint64, bool) {
+	fn := callee(pass, call)
+	if fn == nil {
+		return nil, false
+	}
+	if isSafeCall(fn) {
+		return make([]uint64, fn.Signature().Results().Len()), true
+	}
+	sum := ts.lookupSummary(fn)
+	if sum == nil || len(sum.ReturnTaint) == 0 {
+		return nil, false
+	}
+	var recvMask uint64
+	if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+		if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
+			if _, isPkg := pass.TypesInfo.Uses[id].(*types.PkgName); !isPkg {
+				if isErrorType(pass.TypesInfo.TypeOf(sel.X)) {
+					recvMask = errDeps(pass, ts, sel.X)
+				} else {
+					recvMask = exprDepsWithFields(pass, ts, sel.X)
+				}
+			}
+		} else {
+			if isErrorType(pass.TypesInfo.TypeOf(sel.X)) {
+				recvMask = errDeps(pass, ts, sel.X)
+			} else {
+				recvMask = exprDepsWithFields(pass, ts, sel.X)
+			}
+		}
+	}
+	sig := fn.Signature()
+	paramMasks := make([]uint64, sig.Params().Len())
+	for i, a := range call.Args {
+		pIdx := paramIndexForArg(sig, i)
+		if pIdx >= 0 && pIdx < len(paramMasks) {
+			if isErrorType(pass.TypesInfo.TypeOf(a)) {
+				paramMasks[pIdx] |= errDeps(pass, ts, a)
+			} else {
+				paramMasks[pIdx] |= exprDepsWithFields(pass, ts, a)
+			}
+		}
+	}
+	out := make([]uint64, len(sum.ReturnTaint))
+	dataRecv := sig.Recv() != nil && isDataType(sig.Recv().Type())
+	res := sig.Results()
+	for r, rm := range sum.ReturnTaint {
+		var dep uint64
+		if rm&bitAlways != 0 {
+			dep |= bitAlways
+		}
+		if rm&bitRecv != 0 || (dataRecv && r < res.Len() && !isErrorType(res.At(r).Type())) {
+			dep |= recvMask
+		}
+		for i := range min(len(paramMasks), maxTrackedParams) {
+			if rm&bitParam(i) != 0 {
+				dep |= paramMasks[i]
+			}
+		}
+		out[r] = dep
+	}
+	return out, true
+}
+
+func funcLitCallResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallExpr) ([]uint64, bool) {
+	var lits []*ast.FuncLit
+	if fl, ok := ast.Unparen(call.Fun).(*ast.FuncLit); ok {
+		lits = []*ast.FuncLit{fl}
+	} else if v := directVar(pass, call.Fun); v != nil && len(ts.funcLits[v]) > 0 {
+		lits = ts.funcLits[v]
+	}
+	if len(lits) == 0 {
+		return nil, false
+	}
+	var out []uint64
+	for _, fl := range lits {
+		rt := ts.retTaint[fl]
+		if len(rt) > len(out) {
+			grown := make([]uint64, len(rt))
+			copy(grown, out)
+			out = grown
+		}
+		for i, m := range rt {
+			out[i] |= m
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func unionMask(xs []uint64) uint64 {
+	var m uint64
+	for _, x := range xs {
+		m |= x
+	}
+	return m
 }
 
 // rangeTaintKinds reports whether the key and value variables of a range over
@@ -628,124 +1713,349 @@ func rootVar(pass *analysis.Pass, e ast.Expr) *types.Var {
 	}
 }
 
-// isTainted reports whether e holds or is derived from user data or a secret.
-func isTainted(pass *analysis.Pass, ts *taintState, e ast.Expr) bool {
+// dataParamMask returns the bitmask of parameters and receiver of fn whose
+// type is in dataTypes.
+func (ts *taintState) dataParamMask(fn *types.Func) uint64 {
+	fi := ts.funcs[fn]
+	if fi == nil {
+		return 0
+	}
+	var m uint64
+	if fi.recv != nil && isDataType(fi.recv.Type()) {
+		m |= bitRecv
+	}
+	for i, p := range fi.params {
+		if i < maxTrackedParams && p != nil && isDataType(p.Type()) {
+			m |= bitParam(i)
+		}
+	}
+	return m
+}
+
+// isTaintedIn reports whether e holds or is derived from user data or a secret
+// within curFn.
+func isTaintedIn(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr) bool {
+	return exprDeps(pass, ts, e)&(bitAlways|ts.dataParamMask(curFn)) != 0
+}
+
+// isUnsafeCause reports whether error expression e can embed tainted user data
+// or secrets in its message.
+func isUnsafeCause(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr) bool {
+	return errDeps(pass, ts, e)&(bitAlways|ts.dataParamMask(curFn)) != 0
+}
+
+// errDeps returns the bitmask of unsafe error taint (bitAlways) and enclosing
+// parameters/receiver that flow into the message of an error expression e.
+// Unlike exprDeps, calls to I/O or storage interfaces with tainted payloads
+// (such as vfs.File.Write or kv.Store.Put) do not automatically taint their
+// returned error; only error constructors, parsers that quote input, and
+// functions whose funcSummaryFact propagates error taint do.
+func errDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 	if e == nil || isConstant(pass, e) {
-		return false
+		return 0
 	}
 	switch x := ast.Unparen(e).(type) {
 	case *ast.Ident:
 		if v := directVar(pass, x); v != nil {
-			return ts.vars[v] || isDataType(v.Type())
+			if isErrorType(v.Type()) {
+				return ts.errVars[v]
+			}
+			return exprDeps(pass, ts, x)
 		}
+		return 0
+	case *ast.SelectorExpr:
+		if fld, ok := pass.TypesInfo.Uses[x.Sel].(*types.Var); ok && fld.IsField() {
+			if rv := rootVar(pass, x.X); rv != nil {
+				return ts.fields[varField{rv, fld}]
+			}
+		}
+		return 0
+	case *ast.CallExpr:
+		if tv, ok := pass.TypesInfo.Types[x.Fun]; ok && tv.IsType() {
+			if len(x.Args) == 1 {
+				return errDeps(pass, ts, x.Args[0])
+			}
+			return 0
+		}
+		fn := callee(pass, x)
+		if fn != nil && fn.Pkg() != nil {
+			switch {
+			case isFunc(fn, "fmt", "Errorf"):
+				var m uint64
+				for i, a := range x.Args {
+					if i > 0 && isErrorType(pass.TypesInfo.TypeOf(a)) {
+						m |= errDeps(pass, ts, a)
+					} else {
+						m |= exprDepsWithFields(pass, ts, a)
+					}
+				}
+				return m
+			case isFunc(fn, "errors", "New"):
+				if len(x.Args) == 1 {
+					return exprDepsWithFields(pass, ts, x.Args[0])
+				}
+				return 0
+			case isFunc(fn, "errors", "Join"):
+				var m uint64
+				for _, a := range x.Args {
+					m |= errDeps(pass, ts, a)
+				}
+				return m
+			case isFunc(fn, dberrPkg, "New"), isMethod(fn, dberrPkg, "Error", "Within"):
+				// Checked at the dberr.New / Within call site.
+				return 0
+			case isFunc(fn, dberrPkg, "Internal"),
+				isFunc(fn, diskerrPkg, "Corrupted"),
+				isFunc(fn, diskerrPkg, "WriteFailed"):
+				if len(x.Args) == 1 {
+					return errDeps(pass, ts, x.Args[0])
+				}
+				return 0
+			case isQuotingStdlibParser(fn):
+				var m uint64
+				for _, a := range x.Args {
+					m |= exprDepsWithFields(pass, ts, a)
+				}
+				return m
+			}
+			if perRes, ok := callResultDeps(pass, ts, x); ok {
+				res := fn.Signature().Results()
+				var m uint64
+				for i := 0; i < res.Len() && i < len(perRes); i++ {
+					if isErrorType(res.At(i).Type()) {
+						m |= perRes[i]
+					}
+				}
+				return m
+			}
+		}
+		// Unknown/interface call: propagate only if an error argument passed
+		// into it is already unsafe (e.g. a wrapper callback).
+		var m uint64
+		for _, a := range x.Args {
+			if isErrorType(pass.TypesInfo.TypeOf(a)) {
+				m |= errDeps(pass, ts, a)
+			}
+		}
+		return m
+	case *ast.UnaryExpr:
+		return errDeps(pass, ts, x.X)
+	case *ast.StarExpr:
+		return errDeps(pass, ts, x.X)
+	case *ast.TypeAssertExpr:
+		return errDeps(pass, ts, x.X)
+	case *ast.CompositeLit:
+		var m uint64
+		for _, elt := range x.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if isErrorType(pass.TypesInfo.TypeOf(kv.Value)) {
+					m |= errDeps(pass, ts, kv.Value)
+				} else {
+					m |= exprDeps(pass, ts, kv.Value)
+				}
+			} else {
+				if isErrorType(pass.TypesInfo.TypeOf(elt)) {
+					m |= errDeps(pass, ts, elt)
+				} else {
+					m |= exprDeps(pass, ts, elt)
+				}
+			}
+		}
+		return m
+	default:
+		return 0
+	}
+}
+
+// isQuotingStdlibParser reports whether fn is a standard library parser whose
+// returned error embeds the input text (such as *strconv.NumError).
+func isQuotingStdlibParser(fn *types.Func) bool {
+	if fn.Pkg() == nil || fn.Signature().Recv() != nil {
 		return false
+	}
+	switch fn.Pkg().Path() {
+	case "strconv":
+		return fn.Name() == "Atoi" || strings.HasPrefix(fn.Name(), "Parse") || strings.HasPrefix(fn.Name(), "Unquote")
+	case "time":
+		return strings.HasPrefix(fn.Name(), "Parse")
+	case "net/url":
+		return strings.HasPrefix(fn.Name(), "Parse")
+	}
+	return false
+}
+
+// exprDeps returns the bitmask of data taint (bitAlways) and enclosing
+// function parameters/receiver that flow into e.
+func exprDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
+	if e == nil || isConstant(pass, e) {
+		return 0
+	}
+	switch x := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		if v := directVar(pass, x); v != nil {
+			if isErrorType(v.Type()) {
+				return ts.errVars[v]
+			}
+			m := ts.vars[v]
+			if m == 0 && isDataType(v.Type()) {
+				m |= bitAlways
+			}
+			return m
+		}
+		return 0
 	case *ast.FuncLit:
-		return ts.retTaint[x]
+		return unionMask(ts.retTaint[x])
 	case *ast.SelectorExpr:
 		if isSafeFieldSelector(pass, x) {
-			return false
+			return 0
 		}
+		if cl, ok := unwrapCompositeLit(x.X); ok && !isDataType(pass.TypesInfo.TypeOf(cl)) && isKeyedStructLit(pass, cl) {
+			for _, elt := range cl.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					if id, ok := kv.Key.(*ast.Ident); ok && id.Name == x.Sel.Name {
+						return exprDeps(pass, ts, kv.Value)
+					}
+				}
+			}
+			return 0
+		}
+		var m uint64
 		if isTaintedFieldSelector(pass, x) {
-			return true
+			m |= bitAlways
 		}
 		if fld, ok := pass.TypesInfo.Uses[x.Sel].(*types.Var); ok && fld.IsField() {
-			if rv := rootVar(pass, x.X); rv != nil && ts.fields[varField{rv, fld}] {
-				return true
+			if rv := rootVar(pass, x.X); rv != nil {
+				m |= ts.fields[varField{rv, fld}]
 			}
 		}
 		if t := pass.TypesInfo.TypeOf(x); t != nil && isDataType(t) {
-			return true
+			m |= bitAlways
 		}
-		return isTainted(pass, ts, x.X)
+		xDeps := exprDeps(pass, ts, x.X)
+		m |= xDeps & bitAlways
+		if isValueParamType(pass.TypesInfo.TypeOf(x.X)) {
+			m |= xDeps &^ bitAlways
+		}
+		return m
 	case *ast.CallExpr:
 		if tv, ok := pass.TypesInfo.Types[x.Fun]; ok && tv.IsType() {
-			return len(x.Args) == 1 && isTainted(pass, ts, x.Args[0])
+			if len(x.Args) == 1 {
+				return exprDeps(pass, ts, x.Args[0])
+			}
+			return 0
 		}
 		if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok {
 			if b, ok := pass.TypesInfo.Uses[id].(*types.Builtin); ok {
 				switch b.Name() {
 				case "len", "cap", "make", "new", "delete", "clear", "close":
-					return false
+					return 0
 				default:
+					var m uint64
 					for _, a := range x.Args {
-						if isTainted(pass, ts, a) {
-							return true
-						}
+						m |= exprDeps(pass, ts, a)
 					}
-					return false
+					return m
 				}
 			}
 		}
-		if fl, ok := ast.Unparen(x.Fun).(*ast.FuncLit); ok && ts.retTaint[fl] {
-			return true
+		var m uint64
+		if fl, ok := ast.Unparen(x.Fun).(*ast.FuncLit); ok {
+			m |= unionMask(ts.retTaint[fl])
 		}
 		if v := directVar(pass, x.Fun); v != nil {
 			for _, fl := range ts.funcLits[v] {
-				if ts.retTaint[fl] {
-					return true
-				}
+				m |= unionMask(ts.retTaint[fl])
 			}
 		}
 		fn := callee(pass, x)
+		isIfaceCall := false
 		if fn != nil {
 			if isSafeCall(fn) {
-				return false
+				return 0
 			}
 			if isTaintedMethodCall(fn) {
-				return true
+				m |= bitAlways
+			}
+			if fn.Signature().Recv() != nil {
+				if _, ok := fn.Signature().Recv().Type().Underlying().(*types.Interface); ok && !isDataType(fn.Signature().Recv().Type()) && !isErrorType(fn.Signature().Recv().Type()) {
+					isIfaceCall = true
+				}
+			}
+			if perRes, ok := callResultDeps(pass, ts, x); ok {
+				for _, r := range perRes {
+					m |= r
+				}
+				if t := pass.TypesInfo.TypeOf(x); t != nil && isDataType(t) {
+					m |= bitAlways
+				}
+				return m
 			}
 		}
 		if t := pass.TypesInfo.TypeOf(x); t != nil && isDataType(t) {
-			return true
+			m |= bitAlways
 		}
 		if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
 			if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
 				if _, isPkg := pass.TypesInfo.Uses[id].(*types.PkgName); !isPkg {
-					if isTainted(pass, ts, sel.X) || argHasTaintedField(pass, ts, sel.X) {
-						return true
+					rDeps := exprDepsWithFields(pass, ts, sel.X)
+					m |= rDeps & bitAlways
+					if isValueParamType(pass.TypesInfo.TypeOf(sel.X)) {
+						m |= rDeps &^ bitAlways
 					}
 				}
-			} else if isTainted(pass, ts, sel.X) || argHasTaintedField(pass, ts, sel.X) {
-				return true
+			} else {
+				rDeps := exprDepsWithFields(pass, ts, sel.X)
+				m |= rDeps & bitAlways
+				if isValueParamType(pass.TypesInfo.TypeOf(sel.X)) {
+					m |= rDeps &^ bitAlways
+				}
 			}
-		} else if isTainted(pass, ts, x.Fun) {
-			return true
+		} else {
+			m |= exprDeps(pass, ts, x.Fun)
 		}
 		for _, a := range x.Args {
-			if isTainted(pass, ts, a) || argHasTaintedField(pass, ts, a) {
-				return true
+			aDeps := exprDepsWithFields(pass, ts, a)
+			m |= aDeps & bitAlways
+			if !isIfaceCall && isValueParamType(pass.TypesInfo.TypeOf(a)) {
+				m |= aDeps &^ bitAlways
 			}
 		}
-		return false
+		return m
 	case *ast.UnaryExpr:
-		return isTainted(pass, ts, x.X)
+		return exprDeps(pass, ts, x.X)
 	case *ast.StarExpr:
-		return isTainted(pass, ts, x.X)
+		return exprDeps(pass, ts, x.X)
 	case *ast.BinaryExpr:
-		return isTainted(pass, ts, x.X) || isTainted(pass, ts, x.Y)
+		return exprDeps(pass, ts, x.X) | exprDeps(pass, ts, x.Y)
 	case *ast.IndexExpr:
-		return isTainted(pass, ts, x.X) || isTainted(pass, ts, x.Index)
+		return exprDeps(pass, ts, x.X) | exprDeps(pass, ts, x.Index)
 	case *ast.SliceExpr:
-		return isTainted(pass, ts, x.X) ||
-			isTainted(pass, ts, x.Low) ||
-			isTainted(pass, ts, x.High) ||
-			isTainted(pass, ts, x.Max)
+		return exprDeps(pass, ts, x.X) |
+			exprDeps(pass, ts, x.Low) |
+			exprDeps(pass, ts, x.High) |
+			exprDeps(pass, ts, x.Max)
 	case *ast.TypeAssertExpr:
-		return isTainted(pass, ts, x.X) || isDataType(pass.TypesInfo.TypeOf(x))
+		m := exprDeps(pass, ts, x.X)
+		if isDataType(pass.TypesInfo.TypeOf(x)) {
+			m |= bitAlways
+		}
+		return m
 	case *ast.CompositeLit:
 		if isDataType(pass.TypesInfo.TypeOf(x)) {
-			return true
+			return bitAlways
 		}
+		if isKeyedStructLit(pass, x) {
+			return 0
+		}
+		var m uint64
 		for _, elt := range x.Elts {
-			if isTainted(pass, ts, elt) {
-				return true
-			}
+			m |= exprDeps(pass, ts, elt)
 		}
-		return false
+		return m
 	case *ast.KeyValueExpr:
-		return isTainted(pass, ts, x.Key) || isTainted(pass, ts, x.Value)
+		return exprDeps(pass, ts, x.Key) | exprDeps(pass, ts, x.Value)
 	default:
-		return false
+		return 0
 	}
 }
 
@@ -838,7 +2148,14 @@ func isSafeCall(fn *types.Func) bool {
 // checkMessage reports the message e of an error or a log line when it is
 // not a constant, or a call of fmt.Sprintf with a constant format and allowed
 // arguments.
-func checkMessage(pass *analysis.Pass, ts *taintState, e ast.Expr, report func(ast.Expr, string)) {
+func checkMessage(
+	pass *analysis.Pass,
+	ts *taintState,
+	allowed map[place]*allowance,
+	curFn *types.Func,
+	e ast.Expr,
+	report func(ast.Expr, string),
+) {
 	if isConstant(pass, e) {
 		return
 	}
@@ -849,7 +2166,7 @@ func checkMessage(pass *analysis.Pass, ts *taintState, e ast.Expr, report func(a
 				return
 			}
 			for _, a := range call.Args[1:] {
-				checkArg(pass, ts, a, report)
+				checkExprReq(pass, ts, allowed, curFn, a, reqSafeArg, report)
 			}
 			return
 		}
@@ -857,32 +2174,51 @@ func checkMessage(pass *analysis.Pass, ts *taintState, e ast.Expr, report func(a
 	report(e, notConstant)
 }
 
-// checkInternalCause reports any tainted argument of fmt.Errorf passed to
-// dberr.Internal, because the server logs the cause in internal_error.
-func checkInternalCause(pass *analysis.Pass, ts *taintState, e ast.Expr, report func(ast.Expr, string)) {
-	call, ok := ast.Unparen(e).(*ast.CallExpr)
-	if !ok {
-		return
-	}
-	fn := callee(pass, call)
-	if fn == nil || fn.Pkg() == nil || !isFunc(fn, "fmt", "Errorf") || len(call.Args) < 2 {
-		return
-	}
-	for _, a := range call.Args[1:] {
-		if isTainted(pass, ts, a) {
-			report(a, notData)
+// checkSafeCause reports any tainted data flowing into an error cause passed
+// to dberr.Internal, diskerr.Corrupted, diskerr.WriteFailed, (*halt.Halter).Stop,
+// or halt.Record.
+func checkSafeCause(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr, report func(ast.Expr, string)) {
+	if call, ok := ast.Unparen(e).(*ast.CallExpr); ok {
+		if fn := callee(pass, call); fn != nil && fn.Pkg() != nil {
+			switch {
+			case isFunc(fn, "fmt", "Errorf") && len(call.Args) >= 1:
+				if isTaintedIn(pass, ts, curFn, call.Args[0]) {
+					report(call.Args[0], notData)
+				}
+				for _, a := range call.Args[1:] {
+					if isErrorType(pass.TypesInfo.TypeOf(a)) {
+						if isUnsafeCause(pass, ts, curFn, a) {
+							report(a, notData)
+						}
+					} else if isTaintedIn(pass, ts, curFn, a) {
+						report(a, notData)
+					}
+				}
+				return
+			case isFunc(fn, "errors", "Join"):
+				for _, a := range call.Args {
+					checkSafeCause(pass, ts, curFn, a, report)
+				}
+				return
+			case isFunc(fn, diskerrPkg, "Corrupted") || isFunc(fn, diskerrPkg, "WriteFailed"):
+				// Checked at the inner diskerr call site.
+				return
+			}
 		}
+	}
+	if isUnsafeCause(pass, ts, curFn, e) {
+		report(e, notData)
 	}
 }
 
 // checkArg reports the argument e when it is not a constant, and its type is
 // not an integer, a float, or a boolean type. It also reports e when it reads
 // or derives from user data or a secret.
-func checkArg(pass *analysis.Pass, ts *taintState, e ast.Expr, report func(ast.Expr, string)) {
+func checkArg(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr, report func(ast.Expr, string)) {
 	if isConstant(pass, e) {
 		return
 	}
-	if isTainted(pass, ts, e) {
+	if isTaintedIn(pass, ts, curFn, e) {
 		report(e, notData)
 		return
 	}
@@ -894,7 +2230,14 @@ func checkArg(pass *analysis.Pass, ts *taintState, e ast.Expr, report func(ast.E
 
 // checkAttr reports the attribute e of a log line when it is not a call of a
 // function of log/slog with a constant key, and checks the value.
-func checkAttr(pass *analysis.Pass, ts *taintState, e ast.Expr, report func(ast.Expr, string)) {
+func checkAttr(
+	pass *analysis.Pass,
+	ts *taintState,
+	allowed map[place]*allowance,
+	curFn *types.Func,
+	e ast.Expr,
+	report func(ast.Expr, string),
+) {
 	call, ok := ast.Unparen(e).(*ast.CallExpr)
 	if !ok {
 		report(e, notAttr)
@@ -905,7 +2248,7 @@ func checkAttr(pass *analysis.Pass, ts *taintState, e ast.Expr, report func(ast.
 		report(e, notAttr)
 		return
 	}
-	checkArg(pass, ts, call.Args[1], report)
+	checkExprReq(pass, ts, allowed, curFn, call.Args[1], reqSafeArg, report)
 }
 
 // isConstant reports whether e is a constant expression.
@@ -917,25 +2260,27 @@ func isConstant(pass *analysis.Pass, e ast.Expr) bool {
 // callee returns the function or the method that call calls, or nil when it
 // calls something else, such as a function value.
 func callee(pass *analysis.Pass, call *ast.CallExpr) *types.Func {
-	return calleeExpr(pass, call.Fun)
-}
-
-func calleeExpr(pass *analysis.Pass, expr ast.Expr) *types.Func {
-	var id *ast.Ident
-	switch f := ast.Unparen(expr).(type) {
-	case *ast.Ident:
-		id = f
-	case *ast.SelectorExpr:
-		id = f.Sel
-	case *ast.IndexExpr:
-		return calleeExpr(pass, f.X)
-	case *ast.IndexListExpr:
-		return calleeExpr(pass, f.X)
-	default:
+	id := calleeIdent(call.Fun)
+	if id == nil {
 		return nil
 	}
 	fn, _ := pass.TypesInfo.Uses[id].(*types.Func)
 	return fn
+}
+
+func calleeIdent(expr ast.Expr) *ast.Ident {
+	switch f := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return f
+	case *ast.SelectorExpr:
+		return f.Sel
+	case *ast.IndexExpr:
+		return calleeIdent(f.X)
+	case *ast.IndexListExpr:
+		return calleeIdent(f.X)
+	default:
+		return nil
+	}
 }
 
 // isFunc reports whether fn is the function name of the package with the
@@ -968,6 +2313,10 @@ func returnsRecord(fn *types.Func) bool {
 	}
 	named, ok := res.At(0).Type().(*types.Named)
 	return ok && named.Obj().Name() == "Record" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == eventsPkg
+}
+
+func isTestFile(pass *analysis.Pass, pos token.Pos) bool {
+	return strings.HasSuffix(position(pass, pos).Filename, "_test.go")
 }
 
 // allowances returns the comments of the package that begin with the

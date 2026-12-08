@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -100,8 +101,27 @@ func tenantOfTest(tn string) keyspace.Tenant {
 	return keyspace.ForTenant(tn)
 }
 
+// streamEvent makes the event n of the tenant tn with the ordering key key,
+// as testEvent gives it, an event that the first entry appended to its
+// Stream, and that the Stream holds as visible from that entry.
+func (h *consumerHistory) streamEvent(tn string, n byte, key string) {
+	id := consumerEventID(n)
+	if h.c.streams.byID[id] != nil {
+		return
+	}
+	ev := testEvent(n, key)
+	h.c.streams.byID[id] = &committedEvent{
+		event: logentry.StreamEvent{
+			EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, Type: ev.Type, HasTenant: tn != "", Tenant: tn,
+			HasOrderingKey: key != "", OrderingKey: key, Payload: []byte(fmt.Sprintf("e%d.0;", n)),
+		},
+		lsn: 1, heldAt: 1,
+	}
+}
+
 func (h *consumerHistory) pending(tn string, n byte, key string) logentry.TablePut {
 	h.t.Helper()
+	h.streamEvent(tn, n, key)
 	ev := testEvent(n, key)
 	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), ev.VisibleAt, ev.Seq, consumerEventID(n))
 	if err != nil {
@@ -125,6 +145,7 @@ func (h *consumerHistory) delPending(tn string, n byte) logentry.TableDelete {
 // with retry.
 func (h *consumerHistory) inflight(tn string, n byte, key string, count uint64, token uint64, dueAt int64, retry bool) logentry.TablePut {
 	h.t.Helper()
+	h.streamEvent(tn, n, key)
 	k, err := keyspace.ConsumerInflightKey(testConsumer, tenantOfTest(tn), consumerEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
@@ -325,7 +346,7 @@ func TestTheChecksOfTheConsumersReportATenantThatTheDeliveriesPass(t *testing.T)
 	for n := byte(1); n <= 3; n++ {
 		h.entry(-1, h.delPending("a", n), h.inflight("a", n, "", 1, uint64(10+n), h.now+1e6, false))
 	}
-	expectOnly(t, h.violations(), "EV-8", "delivered 2 more events of the tenant a than of the tenant b")
+	expectOnly(t, h.violations(), "EV-8", "no order of these deliveries keeps the difference at most 1")
 }
 
 func TestTheChecksOfTheConsumersReportADLQOverItsMaxSize(t *testing.T) {
@@ -482,5 +503,247 @@ func TestTheChecksOfTheConsumersTakeTheEventsThatEnterTheDLQTogether(t *testing.
 	h.entry(-1, h.delInflight("a", 1), h.delInflight("a", 2), h.dlq("a", 2, 600<<10, keyspace.DeadLetterTerm))
 	if vs := h.violations(); len(vs) > 0 {
 		t.Fatalf("the checks of the Consumers report %v for an event that the DLQ deleted for the event that entered it with it", vs)
+	}
+}
+
+// delivered records a delivery that a worker got of the event n of the
+// tenant tn with the ordering key key, as the committed event has it, with
+// the deliver_count count and the token token.
+func (h *consumerHistory) delivered(tn string, n byte, key string, count, token uint64) *DeliveryRecord {
+	h.t.Helper()
+	d := &DeliveryRecord{
+		Receipt: h.receiptOf(tn, n, token), EventID: eventIDText(consumerEventID(n)), Seq: uint64(n), Type: "t", Tenant: tn,
+		OrderingKey: key, DeliverCount: count, AckWaitMicros: 1e6, Tag: fmt.Sprintf("e%d.0", n),
+	}
+	h.c.consumes = append(h.c.consumes, ConsumeRecord{Index: len(h.c.consumes), Kind: ConsumeDelivery, Consumer: "c_test", Delivery: d})
+	return d
+}
+
+func TestTheChecksOfTheConsumersTakeTheDeliveriesThatTheEntriesStarted(t *testing.T) {
+	h := keepRules(t)
+	h.delivered("a", 1, "", 1, 11)
+	h.delivered("a", 2, "", 1, 12)
+	h.delivered("a", 2, "", 2, 13)
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for the deliveries that the committed entries started", vs)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportADeliveryThatNoEntryStarted(t *testing.T) {
+	h := keepRules(t)
+	h.delivered("a", 1, "", 1, 99)
+	expectOnly(t, h.violations(), "EV-4", "no committed entry started the delivery that its receipt names")
+}
+
+func TestTheChecksOfTheConsumersReportADeliveryWithAnotherDeliverCount(t *testing.T) {
+	h := keepRules(t)
+	h.delivered("a", 2, "", 1, 13)
+	expectOnly(t, h.violations(), "EV-4", "with the deliver_count 1 and the ack_wait of 1000000 microseconds")
+}
+
+func TestTheChecksOfTheConsumersReportADeliveryThatDiffersFromItsEvent(t *testing.T) {
+	h := keepRules(t)
+	d := h.delivered("a", 1, "", 1, 11)
+	d.Seq, d.Tag = d.Seq+7, "tampered"
+	expectOnly(t, h.violations(), "EV-1", "the sequence number 8 in place of 1, the tag of the payload tampered in place of e1.0")
+}
+
+func TestTheChecksOfTheConsumersReportADeliveryWithTheReceiptOfAnotherEvent(t *testing.T) {
+	h := keepRules(t)
+	d := h.delivered("a", 1, "", 1, 11)
+	d.EventID = eventIDText(consumerEventID(2))
+	expectOnly(t, h.violations(), "EV-4", "its receipt does not name a delivery of that event")
+}
+
+// After its ACK commits, an event gets no delivery: a delivery after it has
+// a receipt that no committed entry started.
+func TestTheChecksOfTheConsumersReportADeliveryRecordAfterTheACK(t *testing.T) {
+	h := keepRules(t)
+	h.delivered("a", 1, "", 2, 21)
+	expectOnly(t, h.violations(), "EV-4", "no committed entry started the delivery")
+}
+
+// An event that a TERM moved to the DLQ, and that the DLQ then deleted, is
+// not delivered again.
+func TestTheChecksOfTheConsumersReportADeliveryAfterTheDLQDeletedTheEvent(t *testing.T) {
+	h := keepRules(t)
+	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest("a"), h.now, consumerEventID(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.entry(-1, logentry.TableDelete{Key: k})
+	h.entry(-1, h.inflight("a", 2, "", 3, 31, h.now+1e6, false))
+	expectOnly(t, h.violations(), "EV-3", "went to the DLQ of the Consumer c_test")
+}
+
+// After a PURGE TENANT, no event of the tenant from before it comes back.
+func TestTheChecksOfTheConsumersReportAnEventOfAPurgedTenantDeliveredAfterThePurge(t *testing.T) {
+	purge := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}}}, Outcome: OK}
+	h := newConsumerHistory(t, purge)
+	h.entry(-1, h.pending("a", 1, ""))
+	span, err := keyspace.ConsumerTenantStateSpan(testConsumer, tenantOfTest("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.entry(0, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.delivered("a", 1, "", 1, 11)
+	expectOnly(t, h.violations(), "TN-2", "the PURGE TENANT of the tenant a committed at LSN 2")
+}
+
+// pendingAt returns the write of the event n of the tenant tn, waiting for
+// a delivery, with the visible_at at.
+func (h *consumerHistory) pendingAt(tn string, n byte, at int64) (logentry.TablePut, keyspace.ConsumerEvent) {
+	h.t.Helper()
+	h.streamEvent(tn, n, "")
+	ev := testEvent(n, "")
+	ev.VisibleAt = at
+	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), ev.VisibleAt, ev.Seq, consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev})}, ev
+}
+
+func TestTheChecksOfTheConsumersReportAnEventBeforeItsVisibleAt(t *testing.T) {
+	h := newConsumerHistory(t)
+	put, ev := h.pendingAt("a", 1, h.now+5e6)
+	h.entry(-1, put)
+	k, err := keyspace.ConsumerInflightKey(testConsumer, tenantOfTest("a"), consumerEventID(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := keyspace.ConsumerInflight{Event: ev, DueAt: h.now + 1e6, AckWaitMicros: 1e6, Token: 11, DeliverCount: 1}
+	h.entry(-1, logentry.TableDelete{Key: put.Key}, logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerInflight(f)})
+	vs := h.violations()
+	expectOnly(t, vs, "EV-5", "before its visible_at")
+	if n := len(vs); n != 2 {
+		t.Errorf("the checks report %d violations, want one for the wait and one for the delivery: %v", n, vs)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportAnEventThatItsStreamDoesNotShow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*committedEvent)
+		want string
+	}{
+		{"scheduled", func(ce *committedEvent) { ce.heldAt = 0 }, "its Stream does not hold it as visible"},
+		{"canceled", func(ce *committedEvent) { ce.heldAt, ce.canceledAt = 0, 1 }, "its CANCEL committed at LSN 1"},
+		{"unknown", nil, "no committed entry appended it"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newConsumerHistory(t)
+			put := h.pending("a", 1, "")
+			if tc.set == nil {
+				delete(h.c.streams.byID, consumerEventID(1))
+			} else {
+				tc.set(h.c.streams.byID[consumerEventID(1)])
+			}
+			h.entry(-1, put)
+			expectOnly(t, h.violations(), "EV-5", tc.want)
+		})
+	}
+}
+
+// One entry that delivers three events of a tenant, and none of another
+// that can take one, breaks EV-8, also when the first tenant can take no
+// more after it.
+func TestTheChecksOfTheConsumersReportAnEntryThatDeliversToOneTenantOnly(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 3
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("a", 4, ""), h.pending("b", 5, ""), h.pending("b", 6, ""))
+	var muts []logentry.Mutation
+	for n := byte(1); n <= 3; n++ {
+		muts = append(muts, h.delPending("a", n), h.inflight("a", n, "", 1, uint64(10+n), h.now+1e6, false))
+	}
+	h.entry(-1, muts...)
+	expectOnly(t, h.violations(), "EV-8", "delivers 3 events of the tenant a and 0 events of the tenant b")
+}
+
+// An entry whose deliveries can alternate between two tenants keeps EV-8.
+func TestTheChecksOfTheConsumersTakeAnEntryWhoseDeliveriesCanAlternate(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 3
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("b", 5, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false), h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false),
+		h.delPending("b", 5), h.inflight("b", 5, "", 1, 15, h.now+1e6, false))
+	h.entry(-1, h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+1e6, false))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for deliveries that can alternate", vs)
+	}
+}
+
+func TestFairOrders(t *testing.T) {
+	for _, tc := range []struct {
+		d0, ca, cb, da, db int
+		want               bool
+	}{
+		{0, 3, 1, 3, 0, false},
+		{0, 2, 1, 2, 0, false},
+		{0, 1, 1, 1, 0, true},
+		{0, 3, 2, 2, 1, true},
+		{1, 3, 3, 1, 0, false},
+		{1, 3, 3, 0, 2, true},
+		{0, 2, 5, 2, 0, false},
+		{0, 1, 5, 2, 0, true},
+		{-1, 4, 4, 3, 2, true},
+	} {
+		if got := fairOrderExists(tc.d0, tc.ca, tc.cb, tc.da, tc.db); got != tc.want {
+			t.Errorf("fairOrderExists(%d, %d, %d, %d, %d) = %v, want %v", tc.d0, tc.ca, tc.cb, tc.da, tc.db, got, tc.want)
+		}
+	}
+}
+
+// A read of a DLQ that returns an event twice breaks the read.
+func TestTheChecksOfTheConsumersReportAnEventThatAReadOfTheDLQReturnsTwice(t *testing.T) {
+	id := eventIDText(consumerEventID(1))
+	read := Op{
+		ID: 0, Request: &Request{Method: MethodQuery, Life: 1, Steps: []Step{{SQL: "SELECT * FROM dead_letters(c_test)"}}}, Outcome: OK, Ended: 2,
+		Response: &Response{Results: []StepResult{{Columns: []Column{{Name: "event_id"}}, Rows: [][]Value{{{UUID: &id}}, {{UUID: &id}}}}}},
+	}
+	h := newConsumerHistory(t, read)
+	h.entry(-1, h.dlq("a", 1, 100, keyspace.DeadLetterTerm))
+	h.c.streams.lastLSN = h.lsn
+	h.c.checkConsumerReads()
+	expectOnly(t, h.c.violations, "TX-2", "of the Consumer c_test in 2 rows")
+}
+
+// A stream of Consume of one worker that has the same number in two lives
+// is two streams.
+func TestTheScenesOfTheConsumersTellTheStreamsOfTwoLivesApart(t *testing.T) {
+	h := keepRules(t)
+	h.c.consumes = append(h.c.consumes,
+		ConsumeRecord{Kind: ConsumeDelivery, Life: 0, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{Tenant: "a"}},
+		ConsumeRecord{Kind: ConsumeDelivery, Life: 1, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{}},
+	)
+	h.c.countConsumerScenes()
+	if n := h.c.scenes[SceneTenantAndNoTenant]; n != 0 {
+		t.Errorf("the record has %d scenes of %s, want 0", n, SceneTenantAndNoTenant)
+	}
+}
+
+// A kill counts for a delivery that was in process at the last commit of a
+// batch of its life, before its deadline: not for one whose ack_wait passed,
+// nor for one that ended.
+func TestTheScenesOfTheConsumersCountAKillWhileADeliveryIsInProcess(t *testing.T) {
+	batch := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Steps: []Step{{SQL: "SELECT 1"}}}, Outcome: OK}
+	h := newConsumerHistory(t, batch)
+	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 3
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.entry(-1, h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+5e6, false))
+	h.entry(-1, h.inflight("a", 3, "", 1, 13, h.now, true))
+	h.now += 2e6
+	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+	h.entry(0)
+	for l := logentry.LSN(1); l <= h.lsn; l++ {
+		h.c.lsns = append(h.c.lsns, l)
+	}
+	h.delivered("a", 1, "", 1, 11)
+	h.delivered("a", 2, "", 1, 12)
+	h.delivered("a", 3, "", 1, 13)
+	if n := countLifeConsumerScenes(h.c, lifeEnds{killed: []int{0}})[SceneKillAfterDelivery]; n != 1 {
+		t.Errorf("the kill has %d scenes of %s, want 1", n, SceneKillAfterDelivery)
 	}
 }

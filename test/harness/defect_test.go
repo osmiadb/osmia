@@ -477,8 +477,7 @@ func TestRunFaultsReportsACommitAcrossAChangeOfAPartThatItUsed(t *testing.T) {
 // jumps of the clock, after the workers of the load, a worker that kept a
 // delivery moves the clock forward past each ack_wait and settles what it
 // kept (consumerworker.go). So most runs meet each defect, and the sizes run
-// six runs, or ten for the defect of the turns of the tenants, which a run
-// meets when the two tenants of the flood can both take deliveries.
+// six runs.
 
 // TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops runs clock jumps
 // with a defect of the Adjudicator: a delivery whose ack_wait passed ends as
@@ -539,9 +538,9 @@ func TestRunFaultsReportsATenantOverMaxInflight(t *testing.T) {
 // defect of the Adjudicator: a decision of the deliveries goes on with the
 // tenant that it delivered to. The flood of each load makes two tenants of
 // one shard wait for their deliveries, and the check of the Consumers
-// reports EV-8.
+// reports EV-8, also on the deliveries of one entry.
 func TestRunFaultsReportsATenantThatStarvesTheOthers(t *testing.T) {
-	runDefectOf(t, "consumer_starves_other_tenants", ofInvariant("EV-8"), harness.Size{ClockJumps: 10}, serverClockJumps)
+	runDefectOf(t, "consumer_starves_other_tenants", ofInvariant("EV-8"), harness.Size{ClockJumps: 6}, serverClockJumps)
 }
 
 // TestRunFaultsReportsADLQOverItsMaxSize runs clock jumps with a defect of

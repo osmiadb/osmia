@@ -3,6 +3,7 @@ package harness
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -25,7 +26,8 @@ const (
 	// deliveries reached max_deliver.
 	SceneDLQMaxDeliver = "consumer_dlq_max_deliver"
 	// SceneKillAfterDelivery is a delivery that a worker got in a life that
-	// SIGKILL ended, with no settlement of it.
+	// SIGKILL ended while the delivery was in process, before its ack_wait
+	// passed.
 	SceneKillAfterDelivery = "consumer_kill_after_delivery"
 	// SceneConsumeCut is an end of a stream of Consume by its worker while
 	// the worker had deliveries of the stream that it had not settled.
@@ -205,7 +207,7 @@ func (c *txChecker) countConsumerScenes() {
 			s[SceneSettleAborted]++
 		}
 	}
-	mixed := map[[2]int][2]bool{}
+	mixed := map[[3]int][2]bool{}
 	for _, rc := range c.consumes {
 		switch rc.Kind {
 		case ConsumeSettle:
@@ -219,7 +221,7 @@ func (c *txChecker) countConsumerScenes() {
 				s[SceneConsumeCut]++
 			}
 		case ConsumeDelivery:
-			k := [2]int{rc.Worker, rc.Conn}
+			k := [3]int{rc.Life, rc.Worker, rc.Conn}
 			m := mixed[k]
 			m[min(1, len(rc.Delivery.Tenant))] = true
 			if !mixed[k][0] || !mixed[k][1] {
@@ -236,14 +238,25 @@ func (c *txChecker) countConsumerScenes() {
 // countLifeConsumerScenes counts the scenes of the Consumers that the kills
 // of the lives of a run on a server ends show, with the history and the
 // committed entries that c checked: a delivery in a life that a kill ended,
-// with no settlement of it.
+// which was in process at the last commit of a batch of the life, before
+// its deadline. The kill came after that commit, while the workers sent
+// their batches.
 func countLifeConsumerScenes(c *txChecker, ends lifeEnds) Scenes {
 	s := Scenes{SceneKillAfterDelivery: 0}
+	last := map[int]logentry.LSN{}
+	for _, lsn := range c.lsns {
+		if i, ok := c.commitOp[lsn]; ok && slices.Contains(ends.killed, c.ops[i].Request.Life) {
+			last[c.ops[i].Request.Life] = lsn
+		}
+	}
 	for _, rc := range c.consumes {
-		if rc.Kind != ConsumeDelivery || !slices.Contains(ends.killed, rc.Life) {
+		at, ok := last[rc.Life]
+		if rc.Kind != ConsumeDelivery || !ok {
 			continue
 		}
-		if d, ok := deliveryOf(rc.Delivery.Receipt); ok && !c.consumers.settled[d] {
+		d, ok := deliveryOf(rc.Delivery.Receipt)
+		start := c.consumers.deliveries[d]
+		if ok && start != nil && start.lsn <= at && (start.end == 0 || at < start.end) && c.leaderTime[at].UnixMicro() < start.f.DueAt {
 			s[SceneKillAfterDelivery]++
 		}
 	}

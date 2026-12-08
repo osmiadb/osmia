@@ -955,16 +955,13 @@ func precTable() []*osmiav1.SqlStep {
 func TestEachPairOfOperatorsFollowsThePrecedence(t *testing.T) {
 	parallel(t)
 	pairs := precPairs()
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it sends one batch to create its table, and runs its expressions with Query, whose parse does not depend on the send mode"),
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("table setup runs once; the test evaluates every operator pair through Query"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			steps := precTable()
-			cl.execDDL(t, steps[0])
-			cl.batch(t, steps[1:]...)
 			run := func(expr string) outcome {
 				t.Helper()
 				o, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT " + expr + " AS v FROM p"})
@@ -1002,6 +999,10 @@ func TestEachPairOfOperatorsFollowsThePrecedence(t *testing.T) {
 				})
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		steps := precTable()
+		admin.execDDL(t, steps[0])
+		admin.batch(t, steps[1:]...)
 	})
 }
 

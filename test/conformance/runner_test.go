@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 )
 
 // The tests in this file check the runner itself: the build of osmia, the
@@ -407,34 +409,39 @@ func TestRunnerMatrixNames(t *testing.T) {
 		{
 			name: "every value",
 			scenario: scenario{
-				entryPoints:    entryPoints,
-				configurations: configurations,
-				sends:          eachSendMode,
+				entry:     AllEntryPoints(),
+				config:    AllConfigs(),
+				send:      EachSendMode(),
+				skipAudit: true,
 			},
 			want: []string{
 				"grpc,in-memory,batch",
 				"grpc,in-memory,interactive",
 				"grpc,single-node,batch",
 				"grpc,single-node,interactive",
-				"grpc,high-availability,batch",
-				"grpc,high-availability,interactive",
 				"http-json,in-memory,batch",
 				"http-json,single-node,batch",
-				"http-json,high-availability,batch",
 			},
 		},
 		{
 			name: "some values",
 			scenario: scenario{
-				entryPoints:    []entryPoint{entryGRPC},
-				configurations: []configuration{configSingleNode, configInMemory, configSingleNode},
+				entry:     GRPCOnly("synthetic matrix test"),
+				config:    AllConfigs(),
+				send:      NoTransactions("synthetic matrix test"),
+				skipAudit: true,
 			},
 			want: []string{"grpc,in-memory", "grpc,single-node"},
 		},
 		{
-			name:     "no axis",
-			scenario: scenario{},
-			want:     []string{""},
+			name: "no axis",
+			scenario: scenario{
+				entry:     NoEntryPoint("synthetic matrix test"),
+				config:    NoConfig("synthetic matrix test"),
+				send:      NoTransactions("synthetic matrix test"),
+				skipAudit: true,
+			},
+			want: []string{""},
 		},
 	}
 	for _, tt := range tests {
@@ -476,10 +483,10 @@ func TestRunnerMatrixReportsFailures(t *testing.T) {
 	if runsAsChild(t) {
 		t.Run("failing", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints:         entryPoints,
-				configurations:      []configuration{configInMemory},
-				configurationReason: "deliberate",
-				sends:               eachSendMode,
+				entry:     AllEntryPoints(),
+				config:    InMemoryOnly("deliberate"),
+				send:      EachSendMode(),
+				skipAudit: true,
 				run: func(t *testing.T, c combination) {
 					if c.sendMode == sendInteractive {
 						t.Error("deliberate failure")
@@ -489,17 +496,19 @@ func TestRunnerMatrixReportsFailures(t *testing.T) {
 		})
 		t.Run("empty", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints: []entryPoint{entryHTTPJSON},
-				sends:       sends{modes: []sendMode{sendInteractive}, reason: "deliberate"},
-				run:         func(*testing.T, combination) {},
+				entry:     HTTPJSONOnly("deliberate"),
+				config:    NoConfig("deliberate"),
+				send:      InteractiveOnly("deliberate"),
+				skipAudit: true,
+				run:       func(*testing.T, combination) {},
 			})
 		})
 		t.Run("batch only", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints:         entryPoints,
-				configurations:      []configuration{configInMemory},
-				configurationReason: "deliberate",
-				sends:               batchOnly("deliberate"),
+				entry:     AllEntryPoints(),
+				config:    InMemoryOnly("deliberate"),
+				send:      BatchOnly("deliberate"),
+				skipAudit: true,
 				run: func(t *testing.T, c combination) {
 					if c.sendMode != sendBatch {
 						t.Errorf("the combination %s runs, want only the batch mode", c.name())
@@ -509,16 +518,37 @@ func TestRunnerMatrixReportsFailures(t *testing.T) {
 		})
 		t.Run("one configuration with no reason", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints:    []entryPoint{entryGRPC},
-				configurations: []configuration{configSingleNode},
-				run:            func(*testing.T, combination) {},
+				entry:     GRPCOnly("deliberate"),
+				config:    DiskOnly(""),
+				send:      NoTransactions("deliberate"),
+				skipAudit: true,
+				run:       func(*testing.T, combination) {},
 			})
 		})
 		t.Run("one send mode with no reason", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints: []entryPoint{entryGRPC},
-				sends:       sends{modes: []sendMode{sendBatch}},
-				run:         func(*testing.T, combination) {},
+				entry:     GRPCOnly("deliberate"),
+				config:    NoConfig("deliberate"),
+				send:      BatchOnly(""),
+				skipAudit: true,
+				run:       func(*testing.T, combination) {},
+			})
+		})
+		t.Run("one entry point with no reason", func(t *testing.T) {
+			runScenario(t, scenario{
+				entry:     GRPCOnly(""),
+				config:    NoConfig("deliberate"),
+				send:      NoTransactions("deliberate"),
+				skipAudit: true,
+				run:       func(*testing.T, combination) {},
+			})
+		})
+		t.Run("undeclared axis", func(t *testing.T) {
+			runScenario(t, scenario{
+				entry:     AllEntryPoints(),
+				send:      NoTransactions("deliberate"),
+				skipAudit: true,
+				run:       func(*testing.T, combination) {},
 			})
 		})
 		return
@@ -549,9 +579,118 @@ func TestRunnerMatrixReportsFailures(t *testing.T) {
 		name + "/batch_only/http-json,in-memory,batch":  "PASS",
 		name + "/one_configuration_with_no_reason":      "FAIL",
 		name + "/one_send_mode_with_no_reason":          "FAIL",
+		name + "/one_entry_point_with_no_reason":        "FAIL",
+		name + "/undeclared_axis":                       "FAIL",
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("child reported %v, want %v\n%s", got, want, out)
+	}
+}
+
+// combinationAudit catches scenarios that declare interactive send mode without
+// opening a Transaction stream, bypass startIn with startServer, or never send
+// RPCs over their declared entry point; startReadOnlyIn catches blocked
+// mutating RPCs and post-setup writes.
+func TestCombinationAuditAndReadOnlyGuardCatchViolations(t *testing.T) {
+	parallel(t)
+	if runsAsChild(t) {
+		t.Run("unused interactive", func(t *testing.T) {
+			runScenario(t, scenario{
+				entry:  GRPCOnly("audit unit test"),
+				config: InMemoryOnly("audit unit test"),
+				send:   InteractiveOnly("audit unit test"),
+				run: func(t *testing.T, c combination) {
+					s := startIn(t, c.configuration)
+					cl := newClient(t, s, c.entryPoint)
+					// Sends only GetServerInfo and never opens a Transaction stream.
+					cl.getServerInfo(t)
+				},
+			})
+		})
+		t.Run("bypassed startServer", func(t *testing.T) {
+			runScenario(t, scenario{
+				entry:  GRPCOnly("audit unit test"),
+				config: InMemoryOnly("audit unit test"),
+				send:   NoTransactions("audit unit test"),
+				run: func(t *testing.T, c combination) {
+					s := startServer(t)
+					cl := newClient(t, s, c.entryPoint)
+					cl.getServerInfo(t)
+				},
+			})
+		})
+		t.Run("dead entryPoint", func(t *testing.T) {
+			runScenario(t, scenario{
+				entry:  GRPCOnly("audit unit test"),
+				config: InMemoryOnly("audit unit test"),
+				send:   NoTransactions("audit unit test"),
+				run: func(t *testing.T, c combination) {
+					_ = startIn(t, c.configuration)
+				},
+			})
+		})
+		t.Run("readonly blocks mutating rpc", func(t *testing.T) {
+			startReadOnlyIn(t, scenario{
+				entry:  GRPCOnly("audit unit test"),
+				config: InMemoryOnly("audit unit test"),
+				send:   NoTransactions("audit unit test"),
+				run: func(t *testing.T, c combination) {
+					s := startIn(t, c.configuration)
+					cl := newClient(t, s, c.entryPoint)
+					_, _ = cl.db.Settle(t.Context(), &osmiav1.SettleRequest{})
+				},
+			}, nil)
+		})
+		t.Run("readonly catches post-setup write", func(t *testing.T) {
+			startReadOnlyIn(t, scenario{
+				entry:  GRPCOnly("audit unit test"),
+				config: InMemoryOnly("audit unit test"),
+				send:   BatchOnly("audit unit test"),
+				run: func(t *testing.T, c combination) {
+					s := startIn(t, c.configuration)
+					cl := newClient(t, s, c.entryPoint)
+					cl.batch(t, sqlStep("INSERT INTO ro_audit (id) VALUES (1)"))
+				},
+			}, func(t *testing.T, admin *client) {
+				admin.execDDL(t, sqlStep("CREATE TABLE ro_audit (id INT64, PRIMARY KEY (id))"))
+			})
+		})
+		return
+	}
+
+	path, argv, env := childCommand(t, "-test.v")
+	cmd := exec.Command(path, argv...)
+	cmd.Env = env
+	out, err := cmd.Output()
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
+		t.Fatalf("child returned %v, want exit code 1\n%s", err, out)
+	}
+	got := map[string]string{}
+	for _, m := range regexp.MustCompile(`(?m)^\s*--- (\w+): ([^/\s]+/[^/\s]+) `).FindAllSubmatch(out, -1) {
+		got[string(m[2])] = string(m[1])
+	}
+	name := t.Name()
+	want := map[string]string{
+		name + "/unused_interactive":                "FAIL",
+		name + "/bypassed_startServer":              "FAIL",
+		name + "/dead_entryPoint":                   "FAIL",
+		name + "/readonly_blocks_mutating_rpc":      "FAIL",
+		name + "/readonly_catches_post-setup_write": "FAIL",
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("child reported %v, want %v\n%s", got, want, out)
+	}
+	text := string(out)
+	for _, needle := range []string{
+		"opened 0 Transaction streams",
+		"called startServer() directly",
+		"sent 0 RPCs over it",
+		"readOnlyGuard: mutating RPC",
+		"server state mutated after setup",
+	} {
+		if !strings.Contains(text, needle) {
+			t.Errorf("child output missing expected audit diagnostic %q\n%s", needle, text)
+		}
 	}
 }
 
@@ -565,8 +704,10 @@ func TestRunnerMatrixGivesTheClientTheSendMode(t *testing.T) {
 	}
 	t.Run("each send mode", func(t *testing.T) {
 		runScenario(t, scenario{
-			entryPoints: []entryPoint{entryGRPC},
-			sends:       eachSendMode,
+			entry:     GRPCOnly("synthetic send mode test"),
+			config:    NoConfig("synthetic send mode test"),
+			send:      EachSendMode(),
+			skipAudit: true,
 			run: func(t *testing.T, c combination) {
 				t.Run("step", func(t *testing.T) {
 					if m := modeOf(t); m != c.sendMode {
@@ -578,7 +719,10 @@ func TestRunnerMatrixGivesTheClientTheSendMode(t *testing.T) {
 	})
 	t.Run("no send mode", func(t *testing.T) {
 		runScenario(t, scenario{
-			entryPoints: []entryPoint{entryGRPC},
+			entry:     GRPCOnly("synthetic send mode test"),
+			config:    NoConfig("synthetic send mode test"),
+			send:      NoTransactions("synthetic send mode test"),
+			skipAudit: true,
 			run: func(t *testing.T, _ combination) {
 				_, err := (&client{mode: modeOf(t)}).send(t.Context(), sqlBatch("SELECT 1"))
 				if !errors.Is(err, errNoSendMode) {

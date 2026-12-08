@@ -104,9 +104,9 @@ func checkQuery(t *testing.T, what string, cl *client) {
 func TestBatchesAndQueriesReadTheCommittedRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -152,9 +152,9 @@ func TestBatchesAndQueriesReadTheCommittedRows(t *testing.T) {
 func TestAQueryOfAnEmptyTableReturnsTheColumns(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it checks Query, and its transactions only write the rows that the Query reads"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it checks Query, and its transactions only write the rows that the Query reads"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -176,9 +176,9 @@ func TestAQueryOfAnEmptyTableReturnsTheColumns(t *testing.T) {
 func TestAnEmptyBatchAndAWrongNumberOfValuesAreInvalidRequests(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("a batch with no statement is invalid, and an interactive transaction with no statement commits"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a batch with no statement is invalid, and an interactive transaction with no statement commits"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

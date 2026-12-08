@@ -49,9 +49,9 @@ func keyReadAs(path, table, keyType, name string, cols ...string) *osmiav1.Row {
 func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -114,9 +114,9 @@ func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 func TestAReadByAnIndexReturnsTheRowsOfAReadWithoutIt(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -179,9 +179,9 @@ func matchedOn(t *testing.T, cl *client, on string) []*osmiav1.Row {
 func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -257,9 +257,9 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -481,15 +481,15 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 // isolated per tenant.
 func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 	parallel(t)
-	tenants := conformanceDistinctTenants(t, 2)
-	t1, t2 := tenants[0], tenants[1]
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 2)
+			t1, t2 := tenants[0], tenants[1]
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
@@ -557,11 +557,11 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 // TX_CONFLICT matching EXPLAIN metadata.
 func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
 	parallel(t)
-	tenants := conformanceDistinctTenants(t, 2)
-	t1, t2 := tenants[0], tenants[1]
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
+		tenants := probeDistinctTenants(t, s, cl, 2)
+		t1, t2 := tenants[0], tenants[1]
 		cl.execDDL(t,
 			sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
 			sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),

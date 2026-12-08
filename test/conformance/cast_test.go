@@ -167,10 +167,10 @@ func TestCastOfEveryPairOfTypes(t *testing.T) {
 	if len(converts) != len(conversions) {
 		t.Fatalf("the table has %d pairs, and %d of them are pairs of the list of the types", len(conversions), len(converts))
 	}
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -194,7 +194,7 @@ func TestCastOfEveryPairOfTypes(t *testing.T) {
 					sqlStep(prefix+"CAST("+p.conv.from+" AS "+p.to.name+")"))
 			}
 		},
-	})
+	}, nil)
 }
 
 // A CAST of a value that its rule does not convert fails with the reason
@@ -206,10 +206,10 @@ func TestCastOfEveryPairOfTypes(t *testing.T) {
 // gives the value that time zone.
 func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -301,5 +301,5 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 				)},
 				true)
 		},
-	})
+	}, nil)
 }

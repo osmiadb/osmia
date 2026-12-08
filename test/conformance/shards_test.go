@@ -1,7 +1,6 @@
 package conformance
 
 import (
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -10,45 +9,22 @@ import (
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 
-	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
-
-func conformanceDistinctTenants(t *testing.T, want int) []string {
-	t.Helper()
-	sm := shardmap.Default()
-	seen := make(map[string]bool, want)
-	out := make([]string, 0, want)
-	for i := range 500 {
-		cand := fmt.Sprintf("conf-tenant-%03d", i)
-		sid := sm.ShardForTenant(cand)
-		if seen[sid] {
-			continue
-		}
-		seen[sid] = true
-		out = append(out, cand)
-		if len(out) == want {
-			return out
-		}
-	}
-	t.Fatalf("could not find %d tenants mapped to distinct data shards", want)
-	return nil
-}
 
 // TestImmediateDDLToInsertVisibilityAcrossShards verifies that a Data Shard
 // request immediately following a DDL sees the committed schema cleanly on both
 // shared tables and tenanted tables across distinct Data Shards.
 func TestImmediateDDLToInsertVisibilityAcrossShards(t *testing.T) {
 	parallel(t)
-	tenants := conformanceDistinctTenants(t, 2)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 2)
 
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE sh_plans (id INT64, name STRING, PRIMARY KEY (id))"),
@@ -89,14 +65,14 @@ func TestImmediateDDLToInsertVisibilityAcrossShards(t *testing.T) {
 // versions higher than Meta's committed catalog version with INVALID_VALUE.
 func TestMinCatalogVersionCatchUpAcrossShards(t *testing.T) {
 	parallel(t)
-	tenants := conformanceDistinctTenants(t, 2)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("request header checks use ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("request header checks use ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 2)
 
 			got, _, hdrs := cl.execTxWithHeaders(t, sqlBatch(
 				"CREATE TABLE sh_mv_items (tn STRING, id INT64, v STRING, TENANT KEY (tn), PRIMARY KEY (id))",
@@ -137,14 +113,14 @@ func TestMinCatalogVersionCatchUpAcrossShards(t *testing.T) {
 // commit path does not block commits on another tenant shard.
 func TestDistinctTenantShardsCommitConcurrentlyWhileSiblingShardIsHeld(t *testing.T) {
 	parallel(t)
-	tenants := conformanceDistinctTenants(t, 2)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 2)
 			cl.execDDL(t, sqlStep("CREATE TABLE sh_conc (tn STRING, id INT64, val INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
 
 			// Warm up both tenant shards before enabling batch_hold so only
@@ -196,14 +172,14 @@ func TestDistinctTenantShardsCommitConcurrentlyWhileSiblingShardIsHeld(t *testin
 // Shards, including joins, aggregates, ORDER BY / LIMIT, and system.table_tenants.
 func TestMultiShardCrossTenantQueries(t *testing.T) {
 	parallel(t)
-	tenants := conformanceDistinctTenants(t, 3)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 3)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE ct_tiers (id INT64, name STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE ct_usage (tn STRING, id INT64, tier_id INT64, units INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
@@ -271,15 +247,14 @@ func (c combination) checkQuery(t *testing.T, cl *client, sql string, cols []*os
 // reclaim WAL segments, and confirms recovery on disk restart.
 func TestMultiShardCheckpointAndDiskRecovery(t *testing.T) {
 	parallel(t)
-	tenants := conformanceDistinctTenants(t, 2)
 	runScenario(t, scenario{
-		entryPoints:         entryPoints,
-		configurations:      []configuration{configSingleNode},
-		configurationReason: "WAL segment reclamation and disk restart recovery require --data-dir",
-		sends:               eachSendMode,
+		entry:  AllEntryPoints(),
+		config: DiskOnly("WAL segment reclamation and disk restart recovery require --data-dir"),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, checkpoints := startSmallIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 2)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE rec_global (id INT64, body STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE rec_items (tn STRING, id INT64, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
@@ -332,14 +307,14 @@ func TestMultiShardCheckpointAndDiskRecovery(t *testing.T) {
 // osmia_commitlog_fsync_duration_seconds, and osmia_commitlog_group_size.
 func TestShardAndCommitLogMetricsAreExported(t *testing.T) {
 	parallel(t)
-	tenants := conformanceDistinctTenants(t, 2)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("metrics scrape test"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("metrics scrape test"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			tenants, tenantShards := probeDistinctTenantsWithShards(t, s, cl, 2)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE met_items (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
 			)
@@ -382,7 +357,11 @@ func TestShardAndCommitLogMetricsAreExported(t *testing.T) {
 			if got := seriesVal("osmia_shard_split_in_progress", nil); got != 0 {
 				t.Errorf("osmia_shard_split_in_progress = %v, want 0", got)
 			}
-			for _, id := range node.AllShardIDs() {
+			shardIDs := allShardIDs(t, s)
+			if len(shardIDs) != 10 {
+				t.Errorf("osmia_shard_epoch shard count = %d (%v), want 10", len(shardIDs), shardIDs)
+			}
+			for _, id := range shardIDs {
 				if got := seriesVal("osmia_shard_epoch", map[string]string{"shard_id": id}); got != 1 {
 					t.Errorf("osmia_shard_epoch{shard_id=%s} = %v, want 1", id, got)
 				}
@@ -392,13 +371,12 @@ func TestShardAndCommitLogMetricsAreExported(t *testing.T) {
 			if metaVer <= 0 || localVer > metaVer {
 				t.Errorf("catalog versions meta=%v local=%v, want meta>0 and local<=meta", metaVer, localVer)
 			}
-			sm := shardmap.Default()
 			touched := map[string]bool{
-				sm.ShardForTenant(tenants[0]): true,
-				sm.ShardForTenant(tenants[1]): true,
+				tenantShards[0]: true,
+				tenantShards[1]: true,
 			}
-			for _, id := range node.AllShardIDs() {
-				if id == shardmap.MetaID {
+			for _, id := range shardIDs {
+				if id == "meta" {
 					continue
 				}
 				lag := seriesVal("osmia_catalog_sync_lag_versions", map[string]string{"shard_id": id})

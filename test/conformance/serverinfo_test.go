@@ -18,8 +18,9 @@ const versionVariable = "github.com/osmiadb/osmia/internal/version.version"
 func TestGetServerInfoOfABuildWithoutAVersion(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("the scenario sends no transactions"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			checkServerInfo(t, s, c.entryPoint, "0.0.0")
@@ -32,8 +33,9 @@ func TestGetServerInfoOfAReleaseBuild(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "osmia-release")
 	buildWithVersion(t, path, "1.2.0")
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("the scenario sends no transactions"),
 		run: func(t *testing.T, c combination) {
 			s := startServerAt(t, path, c.configuration)
 			checkServerInfo(t, s, c.entryPoint, "1.2.0")
@@ -45,8 +47,9 @@ func TestGetServerInfoOfAnInstalledReleaseModule(t *testing.T) {
 	parallel(t)
 	path := installReleaseModule(t, "1.2.0")
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("the scenario sends no transactions"),
 		run: func(t *testing.T, c combination) {
 			s := startServerAt(t, path, c.configuration)
 			checkServerInfo(t, s, c.entryPoint, "1.2.0")
@@ -133,6 +136,7 @@ func installReleaseModule(t *testing.T, v string) string {
 // startIn starts the build of the tests.
 func startServerAt(t *testing.T, path string, cf configuration) *osmiaServer {
 	t.Helper()
+	recordServerConfig(t, cf)
 	var args []string
 	switch cf {
 	case configInMemory:

@@ -143,9 +143,9 @@ func millisOf(u uuid.UUID) int64 {
 func TestNowIsTheTimeAtWhichTheTransactionBegan(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -180,7 +180,7 @@ func nowRows(at time.Time) []*osmiav1.Row {
 // move when the clock moves between its statements.
 func TestNowStaysInAnInteractiveTransactionWhileTheClockMoves(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s, control := startControlledIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE at (id INT64, at TIMESTAMP, PRIMARY KEY (id))"))
@@ -206,9 +206,9 @@ func TestNowStaysInAnInteractiveTransactionWhileTheClockMoves(t *testing.T) {
 func TestNowAndUUIDsAreNewInEachRunOfABatch(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -242,9 +242,9 @@ func TestNowAndUUIDsAreNewInEachRunOfABatch(t *testing.T) {
 func TestUUIDFunctionsGiveANewValueAtEachEvaluation(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -313,9 +313,9 @@ func TestUUIDFunctionsGiveANewValueAtEachEvaluation(t *testing.T) {
 func TestATimeOrIDFunctionWithAnArgumentIsASyntaxError(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -452,9 +452,9 @@ func generationOrder(txs []*idTx) error {
 func TestUUIDv7GrowsInTheOrderOfGenerationWhileTheClockGoesBack(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -471,9 +471,9 @@ func TestUUIDv7GrowsInTheOrderOfGenerationWhileTheClockGoesBack(t *testing.T) {
 func TestTheCheckOfTheUUIDv7OrderFindsUUIDsThatGoBack(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			control(`{"op":"defect","name":"uuidv7_goes_back","on":true}`)
@@ -492,10 +492,9 @@ func TestTheCheckOfTheUUIDv7OrderFindsUUIDsThatGoBack(t *testing.T) {
 func TestUUIDv7AfterARestartIsGreaterThanEachCommittedValue(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:         entryPoints,
-		configurations:      []configuration{configSingleNode},
-		configurationReason: "a server with --in-memory keeps no committed value across a restart",
-		sends:               eachSendMode,
+		entry:  AllEntryPoints(),
+		config: DiskOnly("a server with --in-memory keeps no committed value across a restart"),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			dir := t.TempDir()
 			start := func() (*osmiaServer, *client, func(string)) {

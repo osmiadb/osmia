@@ -63,16 +63,13 @@ type queryCase struct {
 // the row of its group.
 func TestGroupByMakesOneRowForEachGroup(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createSales))
-			cl.batch(t, sqlStep(insertSales))
-			extremesTable(t, cl)
 			i, str, dec, f, null := int64Value, stringValue, decimalValue, float64Value, nullValue()
 			for _, q := range []queryCase{
 				{
@@ -195,6 +192,10 @@ func TestGroupByMakesOneRowForEachGroup(t *testing.T) {
 				cl.checkBoth(t, q.sql, q.params, q.columns, q.want, q.ordered)
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createSales))
+		admin.batch(t, sqlStep(insertSales))
+		extremesTable(t, admin)
 	})
 }
 
@@ -205,15 +206,13 @@ func TestGroupByMakesOneRowForEachGroup(t *testing.T) {
 // of the groups of GROUP BY.
 func TestDistinctGivesEachRowOnce(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createSales))
-			cl.batch(t, sqlStep(insertSales))
 			i, str, b, null := int64Value, stringValue, boolValue, nullValue()
 			for _, q := range []queryCase{
 				{
@@ -272,6 +271,9 @@ func TestDistinctGivesEachRowOnce(t *testing.T) {
 				cl.checkBoth(t, q.sql, q.params, q.columns, q.want, q.ordered)
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createSales))
+		admin.batch(t, sqlStep(insertSales))
 	})
 }
 
@@ -291,16 +293,13 @@ func TestDistinctGivesEachRowOnce(t *testing.T) {
 // DECIMAL whose type does not hold it.
 func TestAGroupedQueryThatBreaksItsRulesFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createSales))
-			cl.batch(t, sqlStep(insertSales))
-			extremesTable(t, cl)
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			at := func(reason, sql, part string) failure {
 				return failure{code: connect.CodeInvalidArgument, reason: reason, metadata: offsetOf(t, sql, part)}
@@ -351,6 +350,10 @@ func TestAGroupedQueryThatBreaksItsRulesFails(t *testing.T) {
 				cl.fails(t, q.want, sqlStep(q.sql))
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createSales))
+		admin.batch(t, sqlStep(insertSales))
+		extremesTable(t, admin)
 	})
 }
 
@@ -363,21 +366,14 @@ func TestAGroupedQueryThatBreaksItsRulesFails(t *testing.T) {
 // and in a Query. The same statement over fewer rows runs.
 func TestAGroupOverTheWorkingMemoryLimitFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
-			// Three bodies of 30 MiB: two fit in the working memory, and three
-			// do not.
-			bodies := []string{strings.Repeat("a", 30<<20), strings.Repeat("b", 30<<20), strings.Repeat("c", 30<<20)}
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createBlobs))
-			for k, body := range bodies {
-				cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (?, ?)", int64Value(int64(k+1)), stringValue(body)))
-			}
 			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "statement_memory"}}
 			one, two := values(int64Value(1)), values(int64Value(2))
 			for _, q := range []struct {
@@ -396,5 +392,12 @@ func TestAGroupOverTheWorkingMemoryLimitFails(t *testing.T) {
 				cl.checkBoth(t, strings.Replace(q.sql, "%s", "WHERE id <= 2", 1), nil, cols("n", "INT64"), q.under, false)
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		// Three bodies of 30 MiB generated server-side: two fit in working
+		// memory, and three do not.
+		admin.execDDL(t, sqlStep(createBlobs))
+		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 1, 'a', 30<<20)))
+		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 2, 'b', 30<<20)))
+		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 3, 'c', 30<<20)))
 	})
 }

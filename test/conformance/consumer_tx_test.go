@@ -21,15 +21,26 @@ import (
 // settleScenario is the scenario of a test of the settlements in
 // transactions: cl sends the transactions through the entry point and in
 // the send mode of the combination, and worker takes the deliveries.
-func settleScenario(cfs []configuration, reason string, s sends, run func(t *testing.T, cl, worker *client)) scenario {
+func settleScenario(cfg ConfigAxis, send SendAxis, run func(t *testing.T, cl, worker *client)) scenario {
 	return scenario{
-		entryPoints:         entryPoints,
-		configurations:      cfs,
-		configurationReason: reason,
-		sends:               s,
+		entry:  AllEntryPoints(),
+		config: cfg,
+		send:   send,
 		run: func(t *testing.T, c combination) {
 			srv := startIn(t, c.configuration)
 			run(t, newClient(t, srv, c.entryPoint), newClient(t, srv, entryGRPC))
+		},
+	}
+}
+
+func settleClockScenario(send SendAxis, run func(t *testing.T, cl, worker *client, adv func(time.Duration) time.Time)) scenario {
+	return scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   send,
+		run: func(t *testing.T, c combination) {
+			srv, _, adv := startClockControlledIn(t, c.configuration)
+			run(t, newClient(t, srv, c.entryPoint), newClient(t, srv, entryGRPC), adv)
 		},
 	}
 }
@@ -114,7 +125,7 @@ const nakDelayMax = 24 * time.Hour
 // gets its first response and settles nothing more.
 func TestSettlementsCommitWithTheWritesOfTheirTransaction(t *testing.T) {
 	parallel(t)
-	runScenario(t, settleScenario(bothStores, "", eachSendMode, func(t *testing.T, cl, worker *client) {
+	runScenario(t, settleScenario(AllConfigs(), EachSendMode(), func(t *testing.T, cl, worker *client) {
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE STREAM out"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"),
 			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
 		cl.emitIn(t, "", emitStep("ack"), emitStep("nak"), emitStep("term"))
@@ -173,7 +184,7 @@ func TestSettlementsCommitWithTheWritesOfTheirTransaction(t *testing.T) {
 // 24 hours, a REASON of 1 KiB, and a NULL DELAY and REASON commit.
 func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 	parallel(t)
-	runScenario(t, settleScenario(bothStores, "", eachSendMode, func(t *testing.T, cl, worker *client) {
+	runScenario(t, settleScenario(AllConfigs(), EachSendMode(), func(t *testing.T, cl, worker *client) {
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"))
 		cl.emitIn(t, "", emitStep("a"), emitStep("b"), emitStep("c"))
 		cl.emitIn(t, "acme", emitStep("t"))
@@ -250,7 +261,7 @@ func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 func TestTheStructuredSettlementsOfABatch(t *testing.T) {
 	parallel(t)
 	reason := "the settlements of the request are fields of ExecuteTx, which an interactive transaction does not send"
-	runScenario(t, settleScenario(bothStores, "", batchOnly(reason), func(t *testing.T, cl, worker *client) {
+	runScenario(t, settleScenario(AllConfigs(), BatchOnly(reason), func(t *testing.T, cl, worker *client) {
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"),
 			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
 		cl.emitIn(t, "", emitStep("ack"), emitStep("nak"), emitStep("term"), emitStep("later"))
@@ -360,14 +371,14 @@ func TestTheStructuredSettlementsOfABatch(t *testing.T) {
 // fails with RECEIPT_INVALID too.
 func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 	parallel(t)
-	runScenario(t, settleScenario(virtualClock, virtualClockReason, eachSendMode, func(t *testing.T, cl, worker *client) {
+	runScenario(t, settleClockScenario(EachSendMode(), func(t *testing.T, cl, worker *client, adv func(time.Duration) time.Time) {
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds', max_deliver = 5)"),
 			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
 		cl.emitIn(t, "", emitStep("a"))
 		cs := worker.consume(t, "w")
 		cs.credit(t, 1)
 		first := cs.next(t)
-		advance(t, cl, 10*time.Second)
+		adv(10 * time.Second)
 		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{}}
 		got := cl.executeTx(t, inTenant("", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("ACK ?", stringValue(first.GetReceipt()))))
 		checkFailure(t, "a transaction that acks a delivery at its deadline", got, stale)
@@ -399,7 +410,7 @@ func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 // and ACK a delivery.
 func TestAnInteractiveTransactionWithNoCommitSettlesNothing(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive(bothStores, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))

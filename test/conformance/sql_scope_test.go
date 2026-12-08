@@ -66,14 +66,13 @@ func TestSQLScopeSyntaxTheDBDoesNotHaveFails(t *testing.T) {
 		// after it.
 		{sql: "CREATE TABLE cards (id INT64, account_id INT64, PRIMARY KEY (id), FOREIGN KEY (account_id) REFERENCES accounts (id))", at: "KEY (account_id)"},
 	}
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly(parseOnly),
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly(parseOnly),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createAccounts))
 			for _, f := range forms {
 				at := strings.Index(f.sql, f.at)
 				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: sqlSteps("INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)", f.sql)})
@@ -89,6 +88,8 @@ func TestSQLScopeSyntaxTheDBDoesNotHaveFails(t *testing.T) {
 			}
 			cl.checkBoth(t, "SELECT * FROM accounts", nil, accountsColumns, nil, false)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createAccounts))
 	})
 }
 
@@ -99,9 +100,9 @@ func TestSQLScopeSyntaxTheDBDoesNotHaveFails(t *testing.T) {
 func TestAReservedWordIsANameOnlyInQuotes(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly(parseOnly),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly(parseOnly),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -159,9 +160,9 @@ func TestAReservedWordIsANameOnlyInQuotes(t *testing.T) {
 func TestAKeywordThatIsNotReservedIsAName(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly(parseOnly),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly(parseOnly),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -188,9 +189,9 @@ func TestAKeywordThatIsNotReservedIsAName(t *testing.T) {
 func TestFunctionAndTypeNamesMatchInAnyCase(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly(parseOnly),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly(parseOnly),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -221,9 +222,9 @@ func TestFunctionAndTypeNamesMatchInAnyCase(t *testing.T) {
 func TestASemicolonMayEndTheOneStatementOfAStep(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly(parseOnly),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly(parseOnly),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

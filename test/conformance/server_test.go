@@ -29,23 +29,44 @@ type osmiaServer struct {
 // test does not look for a port that is free.
 const listenAnyPort = "127.0.0.1:0"
 
-// startServer starts the osmia binary with --in-memory, on a port of
-// 127.0.0.1 that the operating system chooses, and with args after them. See
-// awaitServer.
-func startServer(t *testing.T, args ...string) *osmiaServer {
+// startInMemoryServer starts the osmia binary with --in-memory without
+// checking for a scenario configuration bypass.
+func startInMemoryServer(t *testing.T, args ...string) *osmiaServer {
 	t.Helper()
 	return awaitServer(t, startOsmia(t, append([]string{"--in-memory", "--listen", listenAnyPort}, args...), nil))
+}
+
+// startServer starts the osmia binary with --in-memory, on a port of
+// 127.0.0.1 that the operating system chooses, and with args after them.
+// Calling startServer directly inside a scenario that declared a configuration
+// is flagged by combinationAudit; use startIn(t, c.configuration) instead.
+func startServer(t *testing.T, args ...string) *osmiaServer {
+	t.Helper()
+	recordStartServerCall(t)
+	return startInMemoryServer(t, args...)
 }
 
 // startIn starts the osmia binary for the configuration cf, on a port of
 // 127.0.0.1 that the operating system chooses, with args after the settings
 // of cf. configInMemory runs the server with --in-memory. configSingleNode
-// runs it with --data-dir and a new directory of the test. See awaitServer.
+// runs it with --data-dir and a new directory of the test. Inside
+// startReadOnlyIn with no extra args, startIn returns the shared read-only
+// server for cf. See awaitServer.
 func startIn(t *testing.T, cf configuration, args ...string) *osmiaServer {
 	t.Helper()
+	if len(args) == 0 {
+		if ro, ok := readOnlyFixtures.nearest(t); ok {
+			if ro.cf != cf {
+				t.Fatalf("startIn(%q) inside startReadOnlyIn for configuration %q", cf, ro.cf)
+			}
+			recordServerConfig(t, cf)
+			return ro.srv
+		}
+	}
+	recordServerConfig(t, cf)
 	switch cf {
 	case configInMemory:
-		return startServer(t, args...)
+		return startInMemoryServer(t, args...)
 	case configSingleNode:
 		dir := t.TempDir()
 		s := startDiskServer(t, append([]string{"--data-dir", dir}, args...), nil)
@@ -179,9 +200,11 @@ func (s *osmiaServer) stop(t *testing.T) int {
 func TestServerAnswersAndStopsOnSIGTERM(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t)
+			s := startIn(t, c.configuration)
 			got := newClient(t, s, c.entryPoint).getServerInfo(t)
 			if got.code != connect.CodeUnimplemented && got.code != 0 {
 				t.Errorf("GetServerInfo = %+v, want a response or UNIMPLEMENTED", got)

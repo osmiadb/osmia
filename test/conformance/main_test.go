@@ -46,10 +46,16 @@ var sources []string
 // childEnv names the environment variable that makes the test binary run as
 // the child process of a self-test. Its value is the name of that self-test.
 // A child does not build osmia.
-const childEnv = "CONFORMANCE_CHILD"
+const (
+	childEnv         = "CONFORMANCE_CHILD"
+	childReleaseEnv  = "CONFORMANCE_CHILD_OSMIA"
+	childTestOnlyEnv = "CONFORMANCE_CHILD_OSMIA_TEST"
+)
 
 func TestMain(m *testing.M) {
 	if os.Getenv(childEnv) != "" {
+		releasePath = os.Getenv(childReleaseEnv)
+		testOnlyPath = os.Getenv(childTestOnlyEnv)
 		os.Exit(leakcheck.Run(m))
 	}
 	code, err := runWithOsmia(m)
@@ -251,5 +257,10 @@ func childCommand(t *testing.T, args ...string) (path string, argv, env []string
 		t.Fatalf("find the test binary: %v", err)
 	}
 	argv = append([]string{"-test.run=^" + t.Name() + "$"}, args...)
-	return path, argv, []string{childEnv + "=" + t.Name()}
+	env = []string{
+		childEnv + "=" + t.Name(),
+		childReleaseEnv + "=" + releasePath,
+		childTestOnlyEnv + "=" + testOnlyPath,
+	}
+	return path, argv, env
 }

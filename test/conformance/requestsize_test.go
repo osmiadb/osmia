@@ -51,10 +51,10 @@ func sizedRequest(t *testing.T, n int) *osmiav1.ExecuteTxRequest {
 func TestARequestOverTheSizeLimitFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it checks the limit of the size of the request of ExecuteTx, which holds every statement"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it checks the limit of the size of the request of ExecuteTx, which holds every statement"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -121,8 +121,8 @@ func paddedClient(t *testing.T, s *osmiaServer, n int64) *client {
 	tr := &http.Transport{Protocols: &protocols}
 	t.Cleanup(tr.CloseIdleConnections)
 	hc := &http.Client{Transport: paddedBody{base: tr, n: n}}
-	cc := newConnectClient(t, connecthttp.NewTransport(hc, s.baseURL(), connecthttp.WithProtoJSON()))
-	return &client{db: osmiav1connect.NewDatabaseServiceClient(cc), test: osmiav1connect.NewTestServiceClient(cc)}
+	cc := newConnectClientWith(t, connecthttp.NewTransport(hc, s.baseURL(), connecthttp.WithProtoJSON()), auditInterceptor(t, entryHTTPJSON, true))
+	return &client{db: osmiav1connect.NewDatabaseServiceClient(cc), test: osmiav1connect.NewTestServiceClient(cc), srv: s, mode: modeOf(t)}
 }
 
 // The server reads up to 256 MiB of the body of an HTTP/JSON request before
@@ -133,9 +133,10 @@ func paddedClient(t *testing.T, s *osmiaServer, n int64) *client {
 func TestAnHTTPJSONBodyOverItsLimitFailsBeforeItIsDecoded(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryHTTPJSON},
-		configurations: []configuration{configInMemory, configSingleNode},
-		large:          true,
+		entry:  HTTPJSONOnly("tests the 256 MiB HTTP/JSON raw body size limit"),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			if got := paddedClient(t, s, httpBodyMaxBytes).getServerInfo(t); got.code != 0 {

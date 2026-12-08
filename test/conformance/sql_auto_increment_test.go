@@ -37,9 +37,9 @@ var idColumn = []*osmiav1.Column{{Name: "id", Type: "INT64"}}
 func TestAutoIncrementNumbersTheRowsOfATableAndOfEachTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -98,7 +98,7 @@ func TestAutoIncrementNumbersTheRowsOfATableAndOfEachTenant(t *testing.T) {
 // number, and a later INSERT takes the next one.
 func TestConcurrentInsertsTakeDifferentNumbers(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createNumberedOrders))
@@ -131,7 +131,7 @@ func TestConcurrentInsertsTakeDifferentNumbers(t *testing.T) {
 // one.
 func TestNoNumberIsGivenAgainAfterTheServerStops(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createNumberedOrders))

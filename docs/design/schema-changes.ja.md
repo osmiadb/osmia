@@ -227,6 +227,7 @@ DROP { SCHEMA | TABLE | STREAM | CONSUMER | SCHEDULE } [IF EXISTS] <名前> [CAS
 | `DROP SCHEDULE` | Schedule と、その状態を削除する。すでに Stream へ発行したイベントは削除しない | 既定と同じ |
 | `DROP SCHEMA` | 中にテーブル、Stream、Consumer、Schedule が残っていればエラーとする。空であれば削除する | 中のテーブル、Stream、Consumer、Schedule のすべてを削除する |
 
+* Consumer を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その Consumer を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`）で終了する。
 * 既定の名前空間 `public` と予約名前空間 `system` は削除できない。
 * 他のテーブルのリンクが指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、行の削除と同じく、指しているリンクの列を示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つテーブルを同じ文が削除する場合は、成功する。`CASCADE` を付けても、同じである。`CASCADE` は、他のテーブルの列を削除しない。
   * 理由：リンクは、他のテーブルの列の型である。リンクを外すには、その列を消すか、型を変えることになる。テーブルを削除する文が、他のテーブルの列を変えないようにするためである。リンクを持つテーブルか列を先に削除すれば、同じトランザクションで削除できる。

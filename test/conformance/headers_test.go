@@ -81,9 +81,9 @@ func parseCatalogVersionHeader(t *testing.T, what string, vals []string) uint64 
 func TestCatalogVersionHeaderOnDDLAndReplays(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("DDL and response headers are tested on ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("DDL and response headers are tested on ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -194,9 +194,9 @@ func TestCatalogVersionHeaderOnDDLAndReplays(t *testing.T) {
 func TestMinCatalogVersionHeaderValidation(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("ExecuteTx and Query header validation"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("ExecuteTx and Query header validation"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -256,9 +256,9 @@ func TestMinCatalogVersionHeaderValidation(t *testing.T) {
 func TestMinCatalogVersionOnInteractiveTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("interactive Transaction stream uses gRPC"),
+		entry:  GRPCOnly("interactive Transaction stream requires bidirectional streaming over gRPC"),
+		config: AllConfigs(),
+		send:   BatchOnly("the test opens its own Transaction streams and uses ExecuteTx only for DDL setup"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

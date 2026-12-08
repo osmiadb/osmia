@@ -97,9 +97,9 @@ func reasonOf(w wireError) string {
 func TestMarkedDataValuesStayOutOfSQLErrorsAndLogs(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			// At the level debug, the server writes a line for each request.
 			// The rule covers every level.
@@ -251,9 +251,9 @@ const nameMaxBytes = 63
 func TestALongNameIsCutInTheError(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("CREATE TABLE DDL statements run in ExecuteTx batches"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

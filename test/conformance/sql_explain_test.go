@@ -60,14 +60,13 @@ func readAs(path, table string, cols ...string) *osmiav1.Row {
 // transaction.
 func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			rows := func(rs ...*osmiav1.Row) []*osmiav1.Row { return rs }
 			i, str := int64Value, stringValue
 			for _, q := range []struct {
@@ -129,7 +128,7 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 				cl.checkBoth(t, q.sql, q.params, explainColumns, q.want, true)
 			}
 		},
-	})
+	}, orderTables)
 }
 
 // EXPLAIN does not run its statement: an UPDATE, a DELETE, and an INSERT
@@ -138,14 +137,13 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 // it binds alone.
 func TestExplainDoesNotRunItsStatement(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			const overflow = "9223372036854775807 + 1"
 			for _, q := range []struct {
 				sql  string
@@ -163,7 +161,7 @@ func TestExplainDoesNotRunItsStatement(t *testing.T) {
 			cl.checkBoth(t, "SELECT * FROM orders", nil, cols("id", "INT64", "customer", "STRING"),
 				[]*osmiav1.Row{values(int64Value(1), stringValue("ann")), values(int64Value(2), stringValue("bob")), values(int64Value(3), stringValue("cat"))}, false)
 		},
-	})
+	}, orderTables)
 }
 
 // EXPLAIN takes a query, a statement of table DML, and a statement on
@@ -176,14 +174,13 @@ func TestExplainDoesNotRunItsStatement(t *testing.T) {
 // parameters is checked as for the statement.
 func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			for _, q := range []struct {
 				step *osmiav1.SqlStep
@@ -212,7 +209,7 @@ func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 				checkFailure(t, "Query of "+sql, got, invalid)
 			}
 		},
-	})
+	}, orderTables)
 }
 
 // A condition of IN or IS NULL on the primary key narrows the ranges that
@@ -227,9 +224,9 @@ func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 func TestInAndIsNullNarrowTheRangesOfAConflict(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -332,7 +329,7 @@ const generatedStatements = 80
 // transactions never conflict.
 func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		r := newGenerator(t).r

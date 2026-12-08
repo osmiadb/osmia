@@ -54,9 +54,9 @@ var thirdAccount = &osmiav1.Row{Values: []*osmiav1.Value{int64Value(3), stringVa
 func TestEachStatementOfABatchReturnsItsCountAndRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -95,9 +95,9 @@ func TestEachStatementOfABatchReturnsItsCountAndRows(t *testing.T) {
 func TestUpdateAndDeleteCountTheirRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -147,9 +147,9 @@ const manyStatements = 10000
 func TestABatchOfManyStatementsReturnsEachResult(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it checks the number of the statements of one ExecuteTx request"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it checks the number of the statements of one ExecuteTx request"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -184,9 +184,9 @@ func TestABatchOfManyStatementsReturnsEachResult(t *testing.T) {
 func TestAFailedBatchReturnsTheErrorAloneAndAppliesNothing(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -290,10 +290,10 @@ func sizedResponse(t *testing.T, big string, n int) (*osmiav1.ExecuteTxRequest, 
 func TestAResponseOverTheSizeLimitFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it checks the limit of the size of the response of ExecuteTx, which holds the results of every statement"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it checks the limit of the size of the response of ExecuteTx, which holds the results of every statement"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

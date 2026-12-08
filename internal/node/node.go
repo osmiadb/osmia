@@ -888,11 +888,14 @@ func (a shardApplier) AppliedLSN() logentry.LSN {
 func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
 	n := a.n
+	var droppedConsumers []uint64
 	if sh.id == shardmap.MetaID {
 		e, err := logentry.DecodeEntry(lsn, data)
 		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
-			if err := n.syncer.RecordDelta(lsn, e.Mutations); err != nil {
-				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, err)
+			var rerr error
+			droppedConsumers, rerr = n.syncer.recordDelta(lsn, e.Mutations)
+			if rerr != nil {
+				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
 			}
 		}
 	}
@@ -902,6 +905,9 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh.applyMu.Unlock()
 	if err != nil {
 		return err
+	}
+	for _, id := range droppedConsumers {
+		n.consumers.drop(id)
 	}
 	if fn := n.afterApply.Load(); fn != nil {
 		(*fn)(lsn)

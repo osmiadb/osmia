@@ -13,9 +13,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
-	"github.com/osmiadb/osmia/internal/version"
 )
 
 // lower and upper map each character on its own, char_length counts the
@@ -28,15 +25,13 @@ import (
 // the name of the function. A failed batch writes nothing.
 func TestStringAndByteFunctions(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE texts (id INT64, s STRING, n Nullable(STRING), b BYTES, PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO texts (id, s, n, b) VALUES (1, ?, NULL, x'00ff10')", stringValue(" \t\nStraße Ǆ ΣΑΣ İı\v\f\r ")))
 			type item struct {
 				expr, typ string
 				want      *osmiav1.Value
@@ -135,6 +130,9 @@ func TestStringAndByteFunctions(t *testing.T) {
 			cl.checkBoth(t, "SELECT s FROM texts", nil, []*osmiav1.Column{{Name: "s", Type: "STRING"}},
 				[]*osmiav1.Row{values(stringValue(" \t\nStraße Ǆ ΣΑΣ İı\v\f\r "))}, true)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep("CREATE TABLE texts (id INT64, s STRING, n Nullable(STRING), b BYTES, PRIMARY KEY (id))"))
+		admin.batch(t, sqlStep("INSERT INTO texts (id, s, n, b) VALUES (1, ?, NULL, x'00ff10')", stringValue(" \t\nStraße Ǆ ΣΑΣ İı\v\f\r ")))
 	})
 }
 
@@ -149,23 +147,22 @@ const computedMaxBytes = 32 << 20
 // limit=computed_value, though the argument is smaller than the limit.
 func TestACaseMappingOverTheComputedValueLimitFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
-			// The result of k characters U+2C65 and pad letters has 3k + pad
-			// bytes, whose computed value size is exactly the limit.
-			k := (computedMaxBytes - access.ValueSlotBytes) / 3
-			pad := computedMaxBytes - access.ValueSlotBytes - 3*k
-			if access.BytesMemorySize(3*k+pad) != computedMaxBytes {
-				t.Fatalf("a STRING of %d bytes takes %d bytes, want %d", 3*k+pad, access.BytesMemorySize(3*k+pad), computedMaxBytes)
-			}
-			lowerArg := strings.Repeat("\u023a", k) + strings.Repeat("A", pad)
-			upperArg := strings.Repeat("\u0250", k) + strings.Repeat("a", pad)
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			// Probe the exact computed_value string byte limit black-box, then
+			// build k characters U+2C65 and pad letters whose mapped result has
+			// 3k + pad == maxStr bytes.
+			maxStr := maxComputedStrBytes(t, cl)
+			k := maxStr / 3
+			pad := maxStr - 3*k
+			lowerArg := strings.Repeat("\u023a", k) + strings.Repeat("A", pad)
+			upperArg := strings.Repeat("\u0250", k) + strings.Repeat("a", pad)
 			size := []*osmiav1.Column{{Name: "n", Type: "INT64"}}
 			want := []*osmiav1.Row{values(int64Value(int64(3*k + pad)))}
 			cl.checkBoth(t, "SELECT byte_length(lower(?)) AS n", []*osmiav1.Value{stringValue(lowerArg)}, size, want, true)
@@ -174,7 +171,7 @@ func TestACaseMappingOverTheComputedValueLimitFails(t *testing.T) {
 			cl.fails(t, over, sqlStep("SELECT byte_length(lower(?)) AS n", stringValue(lowerArg+"A")))
 			cl.fails(t, over, sqlStep("SELECT byte_length(upper(?)) AS n", stringValue(upperArg+"a")))
 		},
-	})
+	}, nil)
 }
 
 // ucdDir is the directory of the files of the Unicode Character Database,
@@ -225,12 +222,9 @@ func codePoint(t *testing.T, h string) rune {
 	return rune(n)
 }
 
-// The Unicode Character Database in the testdata is of the version of the
-// data that the binary carries. lower and upper map every character, each
-// code point other than the surrogates, as the simple case mappings of
-// UnicodeData.txt say. A character without a mapping stays as it is.
-func TestLowerAndUpperFollowTheUnicodeData(t *testing.T) {
-	parallel(t)
+// ucdVersionFromTestdata reads the Unicode version named in test/testdata/ucd/ReadMe.txt.
+func ucdVersionFromTestdata(t *testing.T) string {
+	t.Helper()
 	readMe, err := os.ReadFile(filepath.Join(append(ucdDir, "ReadMe.txt")...))
 	if err != nil {
 		t.Fatalf("read the Unicode data: %v", err)
@@ -239,9 +233,16 @@ func TestLowerAndUpperFollowTheUnicodeData(t *testing.T) {
 	if m == nil {
 		t.Fatal("ReadMe.txt of the Unicode data names no version")
 	}
-	if got, want := string(m[1]), version.UnicodeVersion(); got != want {
-		t.Fatalf("the Unicode data in the testdata has the version %s, and the binary carries %s", got, want)
-	}
+	return string(m[1])
+}
+
+// The Unicode Character Database in the testdata is of the version of the
+// data that the binary carries. lower and upper map every character, each
+// code point other than the surrogates, as the simple case mappings of
+// UnicodeData.txt say. A character without a mapping stays as it is.
+func TestLowerAndUpperFollowTheUnicodeData(t *testing.T) {
+	parallel(t)
+	testdataVer := ucdVersionFromTestdata(t)
 	lower, upper := caseMappings(t)
 	// Each chunk holds the characters from a code point, in their order.
 	// A simple case mapping maps one character to one, so the character
@@ -270,13 +271,17 @@ func TestLowerAndUpperFollowTheUnicodeData(t *testing.T) {
 		}
 		chunks = append(chunks, ch)
 	}
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			verRows := cl.queryNotRecorded(t, "", "SELECT unicode_version FROM system.server")
+			if len(verRows) != 1 || verRows[0].GetValues()[0].GetStringValue() != testdataVer {
+				t.Fatalf("system.server unicode_version = %v, want %s", verRows, testdataVer)
+			}
 			const sql = "SELECT lower(?) AS l, upper(?) AS u"
 			for _, ch := range chunks {
 				arg := stringValue(string(ch.arg))
@@ -290,7 +295,7 @@ func TestLowerAndUpperFollowTheUnicodeData(t *testing.T) {
 				checkMapped(t, "Query", ch.arg, res.GetRows(), ch.lower, ch.upper)
 			}
 		},
-	})
+	}, nil)
 }
 
 // checkMapped fails the test when rows, the result that what returns for

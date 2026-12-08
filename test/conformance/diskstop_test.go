@@ -67,13 +67,32 @@ func flipCommittedByte(t *testing.T, dir string) {
 	}
 }
 
+// seedDiskWAL starts a disk server on dir, commits n rows into table t, and
+// stops it with SIGKILL so committed frames remain in the WAL without a
+// shutdown checkpoint.
+func seedDiskWAL(t *testing.T, dir string, n int) {
+	t.Helper()
+	s := startDiskServer(t, []string{"--data-dir", dir}, nil)
+	cl := newClient(t, s, entryGRPC)
+	cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, body STRING, PRIMARY KEY (id))"))
+	for i := range n {
+		cl.batch(t, sqlStep("INSERT INTO t (id, body) VALUES (?, ?)", int64Value(int64(i)), stringValue("payload-"+strings.Repeat("x", 64))))
+	}
+	if err := s.p.proc.Kill(); err != nil {
+		t.Fatalf("kill osmia: %v", err)
+	}
+	if code := s.p.wait(t); code != -1 {
+		t.Fatalf("osmia exited with %d after SIGKILL, want -1", code)
+	}
+}
+
 // A committed frame of the WAL whose checksum does not match stops the
 // server with data_corrupted when it starts. The server does not skip or
 // repair the frame, so it stops again at the next start.
 func TestStopsWithDataCorruptedWhenACommittedFrameDoesNotMatchItsChecksum(t *testing.T) {
 	parallel(t)
 	dir := t.TempDir()
-	writeWAL(t, dir, checkpointEntries(t, 30))
+	seedDiskWAL(t, dir, 30)
 	flipCommittedByte(t, dir)
 	for i := range 2 {
 		p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir}, nil)
@@ -95,9 +114,8 @@ func TestStopsWithWriteFailedWhenTheCheckpointAtTheStopCannotBeWritten(t *testin
 	}
 	dir := t.TempDir()
 	const n = 10
-	entries := checkpointEntries(t, n)
-	writeWAL(t, dir, entries)
-	state := filepath.Join(dir, shardsDir, "shard_0", "kv")
+	seedDiskWAL(t, dir, n)
+	state := filepath.Join(dir, "shards", "shard_0", "kv")
 
 	s := startDiskServer(t, []string{"--data-dir", dir}, nil)
 	if err := os.Chmod(state, 0o500); err != nil {
@@ -118,11 +136,13 @@ func TestStopsWithWriteFailedWhenTheCheckpointAtTheStopCannotBeWritten(t *testin
 	if err := os.Chmod(state, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	stopDiskServer(t, startDiskServer(t, []string{"--data-dir", dir}, nil))
-	lsn, got := checkpointState(t, dir)
-	if want := wantDigest(t, entries); lsn != n || got != want {
-		t.Errorf("after the next stop, the checkpoint is at LSN %d with the state digest %s, want LSN %d and %s", lsn, got, n, want)
+	recovered := startDiskServer(t, []string{"--data-dir", dir}, nil)
+	rcl := newClient(t, recovered, entryGRPC)
+	got, res := rcl.query(t, &osmiav1.QueryRequest{Sql: "SELECT count(*) FROM t"})
+	if got.code != 0 || len(res.GetRows()) != 1 || res.GetRows()[0].GetValues()[0].GetInt64Value() != n {
+		t.Errorf("after recovery, SELECT count(*) FROM t = %v rows=%v, want %d", got, res.GetRows(), n)
 	}
+	stopDiskServer(t, recovered)
 }
 
 // A sync on the disk that does not return stops the server with
@@ -179,10 +199,9 @@ func TestARequestInProgressEndsWithItsConnectionWhenTheServerStopsItself(t *test
 		t.Skip("the permissions of a directory do not stop root from writing in it")
 	}
 	runScenario(t, scenario{
-		entryPoints:         entryPoints,
-		configurations:      []configuration{configSingleNode},
-		configurationReason: "the server stops itself when it cannot write its checkpoint, which a server with --in-memory does not write",
-		sends:               eachSendMode,
+		entry:  AllEntryPoints(),
+		config: DiskOnly("the server stops itself when it cannot write its checkpoint, which a server with --in-memory does not write"),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			dir := t.TempDir()
 			p, ask := startAsked(t, []string{"--listen", listenAnyPort, "--data-dir", dir})

@@ -87,9 +87,9 @@ func pageStep(sql string, pageSize uint32, token string, params ...*osmiav1.Valu
 func TestPaginationForwardBackwardAndAutoCompletion(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -287,9 +287,9 @@ func TestPaginationForwardBackwardAndAutoCompletion(t *testing.T) {
 func TestPaginationConcurrentWritesAndEmptyBoundaryBounce(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -343,15 +343,15 @@ func TestPaginationConcurrentWritesAndEmptyBoundaryBounce(t *testing.T) {
 // and ExecuteTx idempotency caching of pagination tokens.
 func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 	parallel(t)
-	tenants := conformanceDistinctTenants(t, 2)
-	t1, t2 := tenants[0], tenants[1]
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("tests ExecuteTx idempotency caching and Query/ExecuteTx validation"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("tests ExecuteTx idempotency caching and Query/ExecuteTx validation"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 2)
+			t1, t2 := tenants[0], tenants[1]
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE shared (id INT64, v INT64, tags Array(INT64), PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE scoped (ten STRING, id INT64, v INT64, TENANT KEY (ten), PRIMARY KEY (ten, id))"),
@@ -529,10 +529,10 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 func TestPaginationScanCutoffDeferredEvalAndPrevMemory(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("exercises large-payload scan cutoff, deferred evaluation, and prev_page_token memory accounting"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -568,9 +568,9 @@ func TestPaginationScanCutoffDeferredEvalAndPrevMemory(t *testing.T) {
 
 			// 2. 64 MiB scan cutoff including 0-matching-row cutoff.
 			// Insert 5 rows of 18 MiB each (total 90 MiB > 64 MiB); only id=5 has keep=TRUE.
-			chunk18 := strings.Repeat("z", 18<<20)
+			chunk18SQL := "INSERT INTO bigt (id, keep, pad) VALUES (?, ?, (" + sqlRepeatQuery('z', 18<<20) + "))"
 			for i := int64(1); i <= 5; i++ {
-				cl.batch(t, sqlStep("INSERT INTO bigt (id, keep, pad) VALUES (?, ?, ?)", int64Value(i), boolValue(i == 5), stringValue(chunk18)))
+				cl.batch(t, sqlStep(chunk18SQL, int64Value(i), boolValue(i == 5)))
 			}
 			// Request page_size=10 with WHERE keep=TRUE: rows 1..3 = 54 MiB, row 4 pushes > 64 MiB ->
 			// cuts off with 0 matching rows and non-empty next_page_token; continuing returns id=5!
@@ -600,9 +600,9 @@ func TestPaginationScanCutoffDeferredEvalAndPrevMemory(t *testing.T) {
 			// - Reversing 3 rows (42 MiB <= 64 MiB) succeeds in ExecuteTx (no double-count!).
 			// - Reversing 5 rows (70 MiB > 64 MiB) fails with SIZE_LIMIT_EXCEEDED(statement_memory) on both Query and ExecuteTx!
 			cl.execDDL(t, sqlStep("CREATE TABLE revt (id INT64, pad STRING, PRIMARY KEY (id))"))
-			chunk7 := strings.Repeat("m", 7<<20)
+			chunk7SQL := "INSERT INTO revt (id, pad) VALUES (?, (" + sqlRepeatQuery('m', 7<<20) + "))"
 			for i := int64(1); i <= 6; i++ {
-				cl.batch(t, sqlStep("INSERT INTO revt (id, pad) VALUES (?, ?)", int64Value(i), stringValue(chunk7)))
+				cl.batch(t, sqlStep(chunk7SQL, int64Value(i)))
 			}
 			revSQL := "SELECT id, pad || pad FROM revt ORDER BY id"
 			// Step forward to page starting at id=4 (page 1 has ids 1..3).
@@ -650,7 +650,7 @@ func TestPaginationScanCutoffDeferredEvalAndPrevMemory(t *testing.T) {
 // interactive transactions share one snapshot and union their per-page ranges.
 func TestPaginationPageScopedOCCConflicts(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
@@ -734,22 +734,22 @@ func TestPaginationPageScopedOCCConflicts(t *testing.T) {
 func TestPaginationBitmapMultiIndexScanCutoff(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("exercises 64 MiB per-page scan cutoff on large-payload multi-index bitmap pagination"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(
 				"CREATE TABLE bmcut (id INT64, a INT64, b INT64, ord INT64, keep BOOL, pad STRING, PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (ord))",
 			))
-			chunk18 := strings.Repeat("z", 18<<20)
+			chunk18SQL := "INSERT INTO bmcut (id, a, b, ord, keep, pad) VALUES (?, 1, 2, ?, ?, (" + sqlRepeatQuery('z', 18<<20) + "))"
 			for i := int64(1); i <= 5; i++ {
 				keep := i == 1 || i == 5
 				cl.batch(t, sqlStep(
-					"INSERT INTO bmcut (id, a, b, ord, keep, pad) VALUES (?, 1, 2, ?, ?, ?)",
-					int64Value(i), int64Value(i*10), boolValue(keep), stringValue(chunk18),
+					chunk18SQL,
+					int64Value(i), int64Value(i*10), boolValue(keep),
 				))
 			}
 			// Add a small distractor row outside WHERE a = 1 AND b = 2.

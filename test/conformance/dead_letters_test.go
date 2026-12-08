@@ -57,12 +57,12 @@ func dlqFact(typ, tenant string, payload byte, reason, lastError string, deliver
 
 // dlqScenario is the scenario of a test of dead_letters(): each entry point
 // and each configuration with a disk and in memory.
-func dlqScenario(sends sends, run func(t *testing.T, c combination)) scenario {
+func dlqScenario(send SendAxis, run func(t *testing.T, c combination)) scenario {
 	return scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          sends,
-		run:            run,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   send,
+		run:    run,
 	}
 }
 
@@ -117,7 +117,7 @@ func awaitDLQ(t *testing.T, cl *client, tenant, sql string, want []*osmiav1.Row)
 // = <value> or tenant IS NULL in WHERE. A subquery reads it with a table.
 func TestDeadLettersReadsTheDLQOfAConsumer(t *testing.T) {
 	parallel(t)
-	runScenario(t, dlqScenario(eachSendMode, func(t *testing.T, c combination) {
+	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t,
 			sqlStep("CREATE STREAM jobs"),
@@ -172,7 +172,7 @@ func TestDeadLettersReadsTheDLQOfAConsumer(t *testing.T) {
 // DLQ holds more. system.consumers counts the events that they deleted.
 func TestTheDLQKeepsItsEventsUntilItsLimits(t *testing.T) {
 	parallel(t)
-	runScenario(t, dlqScenario(batchOnly("the test checks the reads of the DLQ, which do not depend on the send mode"), func(t *testing.T, c combination) {
+	runScenario(t, dlqScenario(BatchOnly("the test checks the reads of the DLQ, which do not depend on the send mode"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t,
 			sqlStep("CREATE STREAM wq (retention = 'WORKQUEUE')"),
@@ -271,7 +271,7 @@ func dlqWalkTx(t *testing.T, cl *client, tenant, sql string, size uint32) pageWa
 // reads every tenant fails with INVALID_REQUEST.
 func TestDeadLettersPagination(t *testing.T) {
 	parallel(t)
-	runScenario(t, dlqScenario(batchOnly("the pages of a batch and of a Query read the same events; the send mode does not change them"), func(t *testing.T, c combination) {
+	runScenario(t, dlqScenario(BatchOnly("the pages of a batch and of a Query read the same events; the send mode does not change them"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
 		// The events e1 to e5 move to the DLQ in the order e3, e1, e5, e2,
@@ -335,7 +335,7 @@ func TestDeadLettersPagination(t *testing.T) {
 // boundary, at the first event that is still there.
 func TestDeadLettersPaginationGoesOnAfterItsBoundaryEventIsGone(t *testing.T) {
 	parallel(t)
-	runScenario(t, dlqScenario(batchOnly("the test reads the pages with Query"), func(t *testing.T, c combination) {
+	runScenario(t, dlqScenario(BatchOnly("the test reads the pages with Query"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (dead_letter_max_age = '1 minute')"))
 		cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'e1' PAYLOAD X''"), sqlStep("EMIT INTO jobs TYPE 'e2' PAYLOAD X''"))
@@ -383,22 +383,26 @@ func runNotRecorded(t *testing.T, s *txStream, st *osmiav1.SqlStep) *osmiav1.Ste
 func TestDeadLettersPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the test moves 66 MiB of events to the DLQ, and the bound of a page does not depend on the send mode"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			cl, g, advance := dlqServer(t, c)
 			cl.execDDL(t, sqlStep("CREATE STREAM big"), sqlStep("CREATE CONSUMER w ON big (max_inflight_per_tenant = 100, ack_wait = '1 hour')"))
 			const headerBytes = 16 << 10
-			header := stringValue(strings.Repeat("v", headerBytes-1))
-			payload := bytesValue(make([]byte, 1<<20-headerBytes)...)
-			for i := 1; i <= 66; i++ {
-				typ := "skip"
-				if i == 64 || i == 65 {
-					typ = "k" + strings.Repeat("x", i-63)
+			hdrExpr := "(" + sqlRepeatQuery('v', headerBytes-1) + ")"
+			payExpr := "CAST((" + sqlRepeatQuery('p', 1<<20-headerBytes) + ") AS BYTES)"
+			for i := 1; i <= 66; i += 11 {
+				var steps []*osmiav1.SqlStep
+				for j := i; j < i+11 && j <= 66; j++ {
+					typ := "skip"
+					if j == 64 || j == 65 {
+						typ = "k" + strings.Repeat("x", j-63)
+					}
+					steps = append(steps, sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS MAP['h' => "+hdrExpr+"] PAYLOAD "+payExpr))
 				}
-				cl.emitIn(t, "", sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS MAP['h' => ?] PAYLOAD ?", header, payload))
+				cl.emitIn(t, "", steps...)
 			}
 			cs := g.consume(t, "w")
 			cs.credit(t, 66)
@@ -414,9 +418,9 @@ func TestDeadLettersPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 				sql  string
 			}{
 				{"a transaction", func(sql, tok string) ([]string, string, string) {
-					res, err := cl.db.ExecuteTx(t.Context(), inTenant("", pageStep(sql, 10, tok)))
+					res, err := cl.send(t.Context(), inTenant("", pageStep(sql, 10, tok)))
 					if err != nil {
-						t.Fatalf("ExecuteTx of %s: %v", sql, err)
+						t.Fatalf("transaction of %s: %v", sql, err)
 					}
 					r := res.GetResults()[0]
 					return rowStrings(r.GetRows().GetRows(), 0), r.GetNextPageToken(), r.GetPrevPageToken()
@@ -448,7 +452,7 @@ func TestDeadLettersPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 // alone.
 func TestExplainShowsNoReadOfDeadLetters(t *testing.T) {
 	parallel(t)
-	runScenario(t, dlqScenario(eachSendMode, func(t *testing.T, c combination) {
+	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER w ON ev"))
@@ -476,7 +480,7 @@ func TestExplainShowsNoReadOfDeadLetters(t *testing.T) {
 // in its pages.
 func TestDeadLettersConflictsOnlyInTheRangeThatItRead(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t, sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
 		for i, tc := range []struct {

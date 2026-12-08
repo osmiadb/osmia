@@ -109,9 +109,9 @@ func (w pageWalk) check(t *testing.T, what string, want []string) {
 func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -223,23 +223,27 @@ func rowString(r *osmiav1.Row) string {
 func TestStreamPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the test emits 66 MiB of events, and the bound of a page does not depend on the send mode"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM big"))
 			const headerBytes = 16 << 10
-			header := stringValue(strings.Repeat("v", headerBytes-1))
-			payload := bytesValue(make([]byte, 1<<20-headerBytes)...)
-			for i := 1; i <= 66; i++ {
-				typ := "skip"
-				if i == 64 || i == 65 {
-					typ = "k" + strings.Repeat("x", i-63)
+			hdrExpr := "(" + sqlRepeatQuery('v', headerBytes-1) + ")"
+			payExpr := "CAST((" + sqlRepeatQuery('p', 1<<20-headerBytes) + ") AS BYTES)"
+			for i := 1; i <= 66; i += 11 {
+				var steps []*osmiav1.SqlStep
+				for j := i; j < i+11 && j <= 66; j++ {
+					typ := "skip"
+					if j == 64 || j == 65 {
+						typ = "k" + strings.Repeat("x", j-63)
+					}
+					steps = append(steps, sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS MAP['h' => "+hdrExpr+"] PAYLOAD "+payExpr))
 				}
-				cl.emitIn(t, "", sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS MAP['h' => ?] PAYLOAD ?", header, payload))
+				cl.emitIn(t, "", steps...)
 			}
 			for _, q := range []struct {
 				what string
@@ -284,9 +288,9 @@ func TestStreamPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 func TestStreamPaginationGoesOnAfterItsBoundaryEventIsGone(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -329,7 +333,7 @@ func TestStreamPaginationGoesOnAfterItsBoundaryEventIsGone(t *testing.T) {
 // the last page goes to the end of the events, so an EMIT conflicts with it.
 func TestStreamPaginationConflictsOnlyInItsPage(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))

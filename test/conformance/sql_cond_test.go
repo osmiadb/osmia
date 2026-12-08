@@ -8,8 +8,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 )
 
 // The tests in this file check the conditional expressions (CASE, COALESCE,
@@ -55,15 +53,13 @@ func (c *client) checkItems(t *testing.T, from string, params []*osmiav1.Value, 
 // the type of the others: a number a UINT64, and a string a DATE.
 func TestConditionalExpressionsGiveTheirValues(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE conds (id INT64, n Nullable(INT64), u UINT64, d Nullable(DATE), s Nullable(STRING), PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO conds (id, n, u, d, s) VALUES (1, 1, 10, DATE '2026-01-15', 'a'), (2, NULL, 20, NULL, NULL), (3, 3, 30, NULL, 'b')"))
 			i, u, str, null := int64Value, uint64Value, stringValue, nullValue()
 			cl.checkItems(t, " FROM conds ORDER BY id", nil, []selectCase{
 				{"CASE WHEN n = 1 THEN 'one' WHEN n > 1 THEN 'many' END", "Nullable(STRING)", []*osmiav1.Value{str("one"), null, str("many")}},
@@ -80,6 +76,9 @@ func TestConditionalExpressionsGiveTheirValues(t *testing.T) {
 				{"NULLIF(s, 'b')", "Nullable(STRING)", []*osmiav1.Value{str("a"), null, null}},
 			})
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep("CREATE TABLE conds (id INT64, n Nullable(INT64), u UINT64, d Nullable(DATE), s Nullable(STRING), PRIMARY KEY (id))"))
+		admin.batch(t, sqlStep("INSERT INTO conds (id, n, u, d, s) VALUES (1, 1, 10, DATE '2026-01-15', 'a'), (2, NULL, 20, NULL, NULL), (3, 3, 30, NULL, 'b')"))
 	})
 }
 
@@ -91,10 +90,10 @@ func TestConditionalExpressionsGiveTheirValues(t *testing.T) {
 // matches itself. || joins two STRING values, or two BYTES values.
 func TestPredicatesAndConcatenationGiveTheirValues(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -149,8 +148,6 @@ func TestPredicatesAndConcatenationGiveTheirValues(t *testing.T) {
 				{"NULL || X'01'", "Nullable(BYTES)", null},
 			})
 			// The same operators on the values of columns and parameters.
-			cl.execDDL(t, sqlStep("CREATE TABLE preds (id INT64, n Nullable(INT64), s STRING, PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO preds (id, n, s) VALUES (1, 1, 'x_1'), (2, NULL, 'y%2'), (3, 3, 'x%3')"))
 			b := boolValue
 			cl.checkItems(t, " FROM preds ORDER BY id", []*osmiav1.Value{int64Value(3), stringValue("x"), stringValue("\\")}, []selectCase{
 				{"n BETWEEN 1 AND ?", nullableBool, []*osmiav1.Value{b(true), nullValue(), b(true)}},
@@ -163,6 +160,9 @@ func TestPredicatesAndConcatenationGiveTheirValues(t *testing.T) {
 			cl.checkBoth(t, "SELECT id FROM preds WHERE id BETWEEN 2 AND 3 AND s NOT LIKE 'y%'", nil, idColumn, int64Rows(3), false)
 			cl.checkBoth(t, "SELECT id FROM preds WHERE id NOT IN (1, 3)", nil, idColumn, int64Rows(2), false)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep("CREATE TABLE preds (id INT64, n Nullable(INT64), s STRING, PRIMARY KEY (id))"))
+		admin.batch(t, sqlStep("INSERT INTO preds (id, n, s) VALUES (1, 1, 'x_1'), (2, NULL, 'y%2'), (3, 3, 'x%3')"))
 	})
 }
 
@@ -177,15 +177,13 @@ func TestPredicatesAndConcatenationGiveTheirValues(t *testing.T) {
 // when LIKE is evaluated.
 func TestPredicatesAndConditionalsRefuseWrongOperands(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createItems))
-			cl.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', NULL)"))
 			for _, cs := range []struct {
 				sql, reason string
 				// at is the text at sqlOffset: its last occurrence in the
@@ -226,6 +224,9 @@ func TestPredicatesAndConditionalsRefuseWrongOperands(t *testing.T) {
 				cl.fails(t, want, sqlStep(cs.sql))
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createItems))
+		admin.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', NULL)"))
 	})
 }
 
@@ -240,9 +241,9 @@ func TestPredicatesAndConditionalsRefuseWrongOperands(t *testing.T) {
 func TestAnExpressionThatIsNotEvaluatedCausesNoError(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -309,44 +310,52 @@ func TestAnExpressionThatIsNotEvaluatedCausesNoError(t *testing.T) {
 // value. The value of a column is not a computed value.
 func TestAConcatenationOverTheComputedValueLimitFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
-			// A STRING of n bytes takes BytesMemorySize(n) bytes as a computed
-			// value.
-			const limit = 32 << 20
-			half := (limit - access.ValueSlotBytes) / 2
-			if access.BytesMemorySize(2*half) != limit {
-				t.Fatalf("a value of %d bytes takes %d bytes, want %d", 2*half, access.BytesMemorySize(2*half), limit)
-			}
-			body := strings.Repeat("a", half)
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createBlobs))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, ?)", stringValue(body)))
+			extraRows := cl.queryNotRecorded(t, "", "SELECT extra FROM blobs_meta")
+			extra := extraRows[0].GetValues()[0].GetStringValue()
 			ok := []*osmiav1.Column{{Name: "ok", Type: "BOOL"}}
 			for _, sql := range []string{
 				"SELECT body || body IS NOT NULL AS ok FROM blobs",
 				"SELECT CAST(body AS BYTES) || CAST(body AS BYTES) IS NOT NULL AS ok FROM blobs",
 				"SELECT body || body || NULL IS NULL AS ok FROM blobs",
-				"SELECT NULL || body || body || 'a' IS NULL AS ok FROM blobs",
+				"SELECT NULL || body || body || '" + extra + "' IS NULL AS ok FROM blobs",
 			} {
 				cl.checkBoth(t, sql, nil, ok, []*osmiav1.Row{values(boolValue(true))}, false)
 			}
 			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "computed_value"}}
+			extraHex := "X'00'"
+			if len(extra) == 2 {
+				extraHex = "X'0000'"
+			}
 			for _, sql := range []string{
-				"SELECT body || body || 'a' IS NOT NULL AS ok FROM blobs",
-				"SELECT body || 'a' || body IS NOT NULL AS ok FROM blobs",
-				"SELECT body || body || 'a' || NULL IS NULL AS ok FROM blobs",
-				"SELECT CAST(body AS BYTES) || CAST(body AS BYTES) || X'00' IS NOT NULL AS ok FROM blobs",
-				"UPDATE blobs SET body = body || body || 'a'",
+				"SELECT body || body || '" + extra + "' IS NOT NULL AS ok FROM blobs",
+				"SELECT body || '" + extra + "' || body IS NOT NULL AS ok FROM blobs",
+				"SELECT body || body || '" + extra + "' || NULL IS NULL AS ok FROM blobs",
+				"SELECT CAST(body AS BYTES) || CAST(body AS BYTES) || " + extraHex + " IS NOT NULL AS ok FROM blobs",
+				"UPDATE blobs SET body = body || body || '" + extra + "'",
 			} {
 				cl.fails(t, want, sqlStep(sql))
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		maxStr := maxComputedStrBytes(t, admin)
+		half := maxStr / 2
+		extra := "a"
+		if 2*half < maxStr {
+			extra = "aa"
+		}
+		admin.execDDL(t, sqlStep(createBlobs), sqlStep("CREATE TABLE blobs_meta (id INT64, extra STRING, PRIMARY KEY (id))"))
+		admin.batch(t,
+			sqlStep(sqlRepeatInsert("blobs", "id", "body", 1, 'a', half)),
+			sqlStep("INSERT INTO blobs_meta (id, extra) VALUES (1, ?)", stringValue(extra)),
+		)
 	})
 }
 
@@ -357,9 +366,9 @@ func TestAConcatenationOverTheComputedValueLimitFails(t *testing.T) {
 func TestBetweenNarrowsTheRangeThatABatchReads(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

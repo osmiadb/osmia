@@ -34,10 +34,10 @@ func sizedQuery(t *testing.T, n int) *osmiav1.QueryRequest {
 func TestAQueryRequestOverTheSizeLimitFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it checks Query, and its transactions only write the rows that the Query reads"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it checks Query, and its transactions only write the rows that the Query reads"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

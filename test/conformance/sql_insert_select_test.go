@@ -7,9 +7,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The tests in this file run INSERT ... SELECT, and INSERT, UPDATE, and
@@ -54,9 +51,9 @@ func offsetOf(t *testing.T, sql, part string) map[string]string {
 func TestInsertSelectWritesTheRowsOfItsQuery(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -95,9 +92,9 @@ func TestInsertSelectWritesTheRowsOfItsQuery(t *testing.T) {
 func TestInsertSelectFromItsOwnTableReadsTheRowsBeforeTheStatement(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -132,9 +129,9 @@ func TestInsertSelectFromItsOwnTableReadsTheRowsBeforeTheStatement(t *testing.T)
 func TestReturningGivesTheRowsThatTheStatementWrites(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -216,9 +213,9 @@ func TestReturningGivesTheRowsThatTheStatementWrites(t *testing.T) {
 func TestInsertSelectWithATenantIDWritesTheRowsOfItsTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -247,9 +244,9 @@ func TestInsertSelectWithATenantIDWritesTheRowsOfItsTenant(t *testing.T) {
 func TestAnInsertSelectOrAReturningThatBreaksARuleFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -305,9 +302,9 @@ func TestAnInsertSelectOrAReturningThatBreaksARuleFails(t *testing.T) {
 func TestAnInsertSelectConflictsOnTheRangesOfItsQuery(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -387,28 +384,23 @@ func TestAnInsertSelectConflictsOnTheRangesOfItsQuery(t *testing.T) {
 func TestAnInsertSelectOrAReturningOverTheWorkingMemoryLimitFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
-			tbl := blobsTable(t)
-			body := blobBody(t, tbl, 1, "a", rowMaxBytes, false)
-			k, v, err := access.Table{Def: tbl}.EncodeRow([]types.Value{types.Int64Value(1), types.StringValue(body)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if 2*(len(k)+len(v)) <= statementMemoryMaxBytes {
-				t.Fatalf("two rows of %d bytes fit in the working memory of a statement", len(k)+len(v))
-			}
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createBlobs), sqlStep("CREATE TABLE copies (id INT64, body STRING, PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, ?)", stringValue(body)))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (2, ?)", stringValue(body)))
+			// Three 22 MiB rows total 66 MiB (> 64 MiB statement_memory), while
+			// copying one row (22 MiB) or deleting one row returning its id fits.
+			const rowBytes = 22 << 20
+			cl.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 1, 'a', rowBytes)))
+			cl.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 2, 'a', rowBytes)))
+			cl.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 3, 'a', rowBytes)))
 			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "statement_memory"}}
 			cl.fails(t, want, sqlStep("INSERT INTO copies (id, body) SELECT id, body FROM blobs"))
-			cl.fails(t, want, sqlStep("DELETE FROM blobs WHERE id = 1 RETURNING body"))
+			cl.fails(t, want, sqlStep("DELETE FROM blobs WHERE id <= 2 RETURNING body"))
 			idColumn := cols("id", "INT64")
 			cl.checkBoth(t, "SELECT id FROM copies", nil, idColumn, nil, false)
 			if r := cl.batch(t, sqlStep("INSERT INTO copies (id, body) SELECT id, body FROM blobs WHERE id = 1"))[0]; r.GetCount() != 1 {
@@ -416,7 +408,7 @@ func TestAnInsertSelectOrAReturningOverTheWorkingMemoryLimitFails(t *testing.T) 
 			}
 			r := cl.batch(t, sqlStep("DELETE FROM blobs WHERE id = 1 RETURNING id"))[0]
 			checkResult(t, "the DELETE that returns the id", r, idColumn, []*osmiav1.Row{values(int64Value(1))}, false)
-			cl.checkBoth(t, "SELECT id FROM blobs", nil, idColumn, []*osmiav1.Row{values(int64Value(2))}, false)
+			cl.checkBoth(t, "SELECT id FROM blobs", nil, idColumn, []*osmiav1.Row{values(int64Value(2)), values(int64Value(3))}, false)
 		},
 	})
 }

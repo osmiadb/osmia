@@ -46,6 +46,7 @@ type reclaimServer struct {
 // startReclaimServer starts a server of the checks.
 func startReclaimServer(t *testing.T) *reclaimServer {
 	t.Helper()
+	recordServerConfig(t, configSingleNode)
 	dir := t.TempDir()
 	p, control := startControlled(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
 	control(`{"op":"threshold","on":true}`)

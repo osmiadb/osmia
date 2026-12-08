@@ -64,9 +64,9 @@ func stopClock(t *testing.T, cf configuration, cl *client, control func(string))
 func TestABatchThatHoldsItsSnapshotPastTheLimitGetsSnapshotExpired(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -98,9 +98,9 @@ func TestABatchThatHoldsItsSnapshotPastTheLimitGetsSnapshotExpired(t *testing.T)
 func TestTheMetricOfTheOldestSnapshotShowsItsAge(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			const name = "osmia_snapshot_oldest_age_seconds"
 			s, control := startControlledIn(t, c.configuration)
@@ -110,7 +110,7 @@ func TestTheMetricOfTheOldestSnapshotShowsItsAge(t *testing.T) {
 				t.Fatalf("with no live snapshot, %s = %v, want 0", name, age)
 			}
 			advance := stopClock(t, c.configuration, cl, control)
-			got, _ := heldBatch(t, cl, control, sqlBatch("INSERT INTO t (id) VALUES (1)"), func() {
+			got, _ := heldTx(t, cl, control, sqlBatch("INSERT INTO t (id) VALUES (1)"), func() {
 				advance(4 * time.Minute)
 				if age := gauge(t, s, name); age != 240 {
 					t.Errorf("with a snapshot held for 4 minutes, %s = %v, want 240", name, age)
@@ -139,9 +139,9 @@ func TestTheMetricOfTheOldestSnapshotShowsItsAge(t *testing.T) {
 func TestTheMetricOfTheCatalogVersionsCountsTheKeptVersions(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			const name = "osmia_catalog_versions"
 			s, control := startControlledIn(t, c.configuration)
@@ -150,13 +150,13 @@ func TestTheMetricOfTheCatalogVersionsCountsTheKeptVersions(t *testing.T) {
 			if n := gauge(t, s, name); n != 1 {
 				t.Fatalf("after a batch, %s = %v, want 1: the newest version", name, n)
 			}
-			got, _ := heldBatch(t, cl, control, sqlBatch("INSERT INTO t (id) VALUES (1)"), func() {
+			got, _ := heldTx(t, cl, control, sqlBatch("INSERT INTO t (id) VALUES (1)"), func() {
 				cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))
 				if q, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM u"}); q.code != 0 {
 					t.Fatalf("a query of u = %v, want its rows", q)
 				}
 				if n := gauge(t, s, name); n != 2 {
-					t.Errorf("while a batch holds a snapshot of the catalog before a change, after a query of the new catalog, %s = %v, want 2", name, n)
+					t.Errorf("while a transaction holds a snapshot of the catalog before a change, after a query of the new catalog, %s = %v, want 2", name, n)
 				}
 			})
 			if got.code != 0 {
@@ -236,8 +236,8 @@ func newSmallBufferClient(t *testing.T, s *osmiaServer, e entryPoint) *client {
 		},
 	}
 	t.Cleanup(tr.CloseIdleConnections)
-	cc := newConnectClient(t, connecthttp.NewTransport(&http.Client{Transport: tr}, s.baseURL(), opts...))
-	return &client{db: osmiav1connect.NewDatabaseServiceClient(cc), test: osmiav1connect.NewTestServiceClient(cc)}
+	cc := newConnectClientWith(t, connecthttp.NewTransport(&http.Client{Transport: tr}, s.baseURL(), opts...), auditInterceptor(t, e, true))
+	return &client{db: osmiav1connect.NewDatabaseServiceClient(cc), test: osmiav1connect.NewTestServiceClient(cc), srv: s, mode: modeOf(t)}
 }
 
 // bigQuery is a Query of the rows of the table of the tests, in the order
@@ -325,10 +325,10 @@ func (q *bigQuery) rest(t *testing.T) outcome {
 func TestAQueryThatHoldsItsSnapshotPastTheLimitGetsSnapshotExpiredAfterItsRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it checks Query, and its transactions only write the rows that the Query reads"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it checks Query, and its transactions only write the rows that the Query reads"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

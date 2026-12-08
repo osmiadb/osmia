@@ -28,7 +28,7 @@ import (
 // TENANT KEY table.
 func TestDropIndexWithConcurrentMatchingInsertPreventsPhantomRead(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
@@ -108,9 +108,9 @@ func TestDropIndexWithConcurrentMatchingInsertPreventsPhantomRead(t *testing.T) 
 func TestHeldBatchAcrossDropIndexOrConstraintAndMatchingInsertRerunsWithoutPhantom(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -162,7 +162,7 @@ func TestHeldBatchAcrossDropIndexOrConstraintAndMatchingInsertRerunsWithoutPhant
 // the window fail CommitTx with TX_CONFLICT matching EXPLAIN.
 func TestPaginatedForwardAndReverseOCCBoundariesAcrossKeyTypes(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
@@ -294,7 +294,7 @@ func TestPaginatedForwardAndReverseOCCBoundariesAcrossKeyTypes(t *testing.T) {
 // bitmap indexes.
 func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
@@ -468,7 +468,7 @@ func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 // PRIMARY_KEY and multi-bitmap key-ordered scans.
 func TestPaginatedScanCutoffOCCPrecision(t *testing.T) {
 	parallel(t)
-	sc := interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	sc := interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
@@ -556,7 +556,7 @@ func TestPaginatedScanCutoffOCCPrecision(t *testing.T) {
 // WHERE index commits cleanly.
 func TestNonKeyOrderedHeapPageOCCCoversFullScannedRange(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
@@ -606,7 +606,7 @@ func TestNonKeyOrderedHeapPageOCCCoversFullScannedRange(t *testing.T) {
 // row excluded by NOT has commits cleanly.
 func TestArrayBitmapPredicateOCCPrecision(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
@@ -678,7 +678,7 @@ func TestArrayBitmapPredicateOCCPrecision(t *testing.T) {
 // target table.
 func TestMultiHopNullableRefPathOCCPrecision(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
@@ -777,7 +777,7 @@ func TestMultiHopNullableRefPathOCCPrecision(t *testing.T) {
 // only NULL, zero point lookups are recorded on the outer table.
 func TestUncorrelatedInSubqueryDynamicBitmapOCCPrecision(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,

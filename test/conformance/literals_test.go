@@ -15,10 +15,10 @@ import (
 // STRUCT(...), and MAP[...] the types of their parts.
 func TestALiteralOfEachFormHasItsType(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -58,7 +58,7 @@ func TestALiteralOfEachFormHasItsType(t *testing.T) {
 			}
 			cl.checkBoth(t, "SELECT "+strings.Join(items, ", "), nil, columns, []*osmiav1.Row{values(row...)}, true)
 		},
-	})
+	}, nil)
 }
 
 // A literal that a statement writes to a column takes the type of the
@@ -69,19 +69,13 @@ func TestALiteralOfEachFormHasItsType(t *testing.T) {
 // a literal: the statement fails with TYPE_MISMATCH.
 func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE placed (id INT64, u UINT64, d DECIMAL(12, 2), f FLOAT64, uu UUID, tz TIMESTAMP('Asia/Tokyo'), dt DATE, iv INTERVAL, j JSON, "+
-				"a Array(DECIMAL(12, 2)), r Nullable(Struct(x INT64, y Nullable(STRING))), m Map(STRING, Array(UINT64)), PRIMARY KEY (u))"))
-			cl.batch(t, sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (1, 18446744073709551615, 0.5, 0.1, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00', '2026-01-15', '30 minutes', "+
-				"'{\"a\": 1}', ARRAY[1, 2.5, 1e1], STRUCT(1, NULL), MAP['k' => ARRAY[1]])"),
-				sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (2, 0, 100, 1, '00000000-0000-0000-0000-000000000000', TIMESTAMP '2026-01-15T09:00:00', "+
-					"'0001-01-01', '0 seconds', 'null', ARRAY[], STRUCT(2 AS x, 'z' AS y), MAP[])"))
 			columns := []*osmiav1.Column{
 				{Name: "id", Type: "INT64"}, {Name: "u", Type: "UINT64"}, {Name: "d", Type: "DECIMAL(12, 2)"}, {Name: "f", Type: "FLOAT64"},
 				{Name: "uu", Type: "UUID"}, {Name: "tz", Type: "TIMESTAMP('Asia/Tokyo')"}, {Name: "dt", Type: "DATE"}, {Name: "iv", Type: "INTERVAL"},
@@ -165,6 +159,13 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 				cl.fails(t, cs.want, sqlStep(cs.sql))
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep("CREATE TABLE placed (id INT64, u UINT64, d DECIMAL(12, 2), f FLOAT64, uu UUID, tz TIMESTAMP('Asia/Tokyo'), dt DATE, iv INTERVAL, j JSON, "+
+			"a Array(DECIMAL(12, 2)), r Nullable(Struct(x INT64, y Nullable(STRING))), m Map(STRING, Array(UINT64)), PRIMARY KEY (u))"))
+		admin.batch(t, sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (1, 18446744073709551615, 0.5, 0.1, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00', '2026-01-15', '30 minutes', "+
+			"'{\"a\": 1}', ARRAY[1, 2.5, 1e1], STRUCT(1, NULL), MAP['k' => ARRAY[1]])"),
+			sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (2, 0, 100, 1, '00000000-0000-0000-0000-000000000000', TIMESTAMP '2026-01-15T09:00:00', "+
+				"'0001-01-01', '0 seconds', 'null', ARRAY[], STRUCT(2 AS x, 'z' AS y), MAP[])"))
 	})
 }
 
@@ -174,15 +175,13 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 // VALUE_OUT_OF_RANGE.
 func TestTheRangeOfIntervalHoldsBothEnds(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE spans (k INTERVAL, PRIMARY KEY (k))"))
-			cl.batch(t, sqlStep("INSERT INTO spans (k) VALUES (?), (?), (INTERVAL '-3652499 days'), ('3652499 days')", intervalValue(315576000000, 0), intervalValue(-315576000000, 0)))
 			column := []*osmiav1.Column{{Name: "k", Type: "INTERVAL"}}
 			cl.checkBoth(t, "SELECT k FROM spans ORDER BY k", nil, column, []*osmiav1.Row{
 				values(intervalValue(-315576000000, 0)), values(intervalValue(-315575913600, 0)),
@@ -208,5 +207,8 @@ func TestTheRangeOfIntervalHoldsBothEnds(t *testing.T) {
 				cl.fails(t, outOfRange, sqlStep(sql))
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep("CREATE TABLE spans (k INTERVAL, PRIMARY KEY (k))"))
+		admin.batch(t, sqlStep("INSERT INTO spans (k) VALUES (?), (?), (INTERVAL '-3652499 days'), ('3652499 days')", intervalValue(315576000000, 0), intervalValue(-315576000000, 0)))
 	})
 }

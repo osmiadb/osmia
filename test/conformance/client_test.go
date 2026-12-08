@@ -31,6 +31,7 @@ const clientReadMaxBytes = 256 << 20
 type client struct {
 	db   osmiav1connect.DatabaseServiceClient
 	test osmiav1connect.TestServiceClient
+	srv  *osmiaServer
 	// mode is how the client sends a transaction. It is empty in a
 	// scenario that sends no transaction.
 	mode sendMode
@@ -65,8 +66,8 @@ func newClientWith(t *testing.T, s *osmiaServer, e entryPoint, configure func(*h
 	tr := &http.Transport{Protocols: &protocols}
 	configure(tr)
 	t.Cleanup(tr.CloseIdleConnections)
-	cc := newConnectClient(t, connecthttp.NewTransport(&http.Client{Transport: tr}, s.baseURL(), opts...))
-	return &client{db: osmiav1connect.NewDatabaseServiceClient(cc), test: osmiav1connect.NewTestServiceClient(cc), mode: modeOf(t)}
+	cc := newConnectClientWith(t, connecthttp.NewTransport(&http.Client{Transport: tr}, s.baseURL(), opts...), auditInterceptor(t, e, true))
+	return &client{db: osmiav1connect.NewDatabaseServiceClient(cc), test: osmiav1connect.NewTestServiceClient(cc), srv: s, mode: modeOf(t)}
 }
 
 // clientModes holds the send mode of each running combination of a

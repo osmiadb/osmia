@@ -79,9 +79,9 @@ var (
 func TestAnInsertAppendsRowsThatLaterReadsSee(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -123,9 +123,9 @@ func TestAnInsertAppendsRowsThatLaterReadsSee(t *testing.T) {
 func TestCreateAppendOnlyTableChecksItsDeclarations(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("DDL runs in a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("DDL runs in a batch"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -176,9 +176,9 @@ func TestCreateAppendOnlyTableChecksItsDeclarations(t *testing.T) {
 func TestAnAppendOnlyTableRefusesUpdateDeleteAndUpsert(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -210,9 +210,9 @@ func TestAnAppendOnlyTableRefusesUpdateDeleteAndUpsert(t *testing.T) {
 func TestAnAppendBatchAppendsRowsWithTheRulesOfInsert(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("a structured AppendBatch is a field of ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a structured AppendBatch is a field of ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -291,9 +291,9 @@ func TestAnAppendBatchAppendsRowsWithTheRulesOfInsert(t *testing.T) {
 func TestAnAppendBatchWithAnIdempotencyKeyAppendsOnce(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("a structured AppendBatch is a field of ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a structured AppendBatch is a field of ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -322,9 +322,9 @@ func TestAnAppendBatchWithAnIdempotencyKeyAppendsOnce(t *testing.T) {
 func TestAnAppendRespectsTheLimitsOfARowAndOfItsDays(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("a structured AppendBatch is a field of ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a structured AppendBatch is a field of ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -362,9 +362,9 @@ func TestAnAppendRespectsTheLimitsOfARowAndOfItsDays(t *testing.T) {
 func TestExplainShowsTheTimeIndexAndTheFilterIndexes(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -412,7 +412,7 @@ func TestExplainShowsTheTimeIndexAndTheFilterIndexes(t *testing.T) {
 // writes into every range of its rows.
 func TestAReadOfAnAppendOnlyTableConflictsWithAnAppendInItsTimeRange(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createOrderFacts), sqlStep("CREATE TABLE log (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"))
@@ -465,9 +465,9 @@ func TestAReadOfAnAppendOnlyTableConflictsWithAnAppendInItsTimeRange(t *testing.
 func TestTruncatePurgeAndDropRemoveTheRowsOfAnAppendOnlyTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -520,10 +520,9 @@ func TestTruncatePurgeAndDropRemoveTheRowsOfAnAppendOnlyTable(t *testing.T) {
 func TestAnAppendCommitsAtomicallyWithTheUpdateOfAStandardTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:         entryPoints,
-		configurations:      []configuration{configSingleNode},
-		configurationReason: "the test stops the process with SIGKILL, and starts a server on its data directory",
-		sends:               batchOnly("a structured AppendBatch is a field of ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: DiskOnly("the test stops the process with SIGKILL, and starts a server on its data directory"),
+		send:   BatchOnly("a structured AppendBatch is a field of ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -556,22 +555,59 @@ func TestAnAppendCommitsAtomicallyWithTheUpdateOfAStandardTable(t *testing.T) {
 	})
 }
 
+// startAppendOnlyClockIn starts a server for c whose clock can jump forward
+// and run Append-Only TTL expiry on both --in-memory (via AdvanceClock) and
+// --data-dir (by restarting on the same data directory with os_clock advanced,
+// which runs an expiry round immediately on startup).
+func startAppendOnlyClockIn(t *testing.T, c combination) (cl *client, now int64, advanceAndSweep func(d time.Duration)) {
+	t.Helper()
+	if c.configuration == configInMemory {
+		s, cur, adv := startClockControlledIn(t, configInMemory)
+		cl = newClient(t, s, c.entryPoint)
+		return cl, cur.Unix(), func(d time.Duration) {
+			t.Helper()
+			adv(d)
+		}
+	}
+	dir := t.TempDir()
+	cur, err := time.Parse(time.RFC3339Nano, clockStart)
+	if err != nil {
+		t.Fatalf("parse clockStart: %v", err)
+	}
+	startAt := func(at time.Time) *osmiaServer {
+		t.Helper()
+		recordServerConfig(t, c.configuration)
+		p, control := startControlled(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+		control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + at.UTC().Format(time.RFC3339Nano) + `"}`)
+		control(`{"op":"resume"}`)
+		return awaitServer(t, p)
+	}
+	s := startAt(cur)
+	cl = newClient(t, s, c.entryPoint)
+	return cl, cur.Unix(), func(d time.Duration) {
+		t.Helper()
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("stop server before advancing TTL clock: exit %d", code)
+		}
+		cur = cur.Add(d)
+		s = startAt(cur)
+		*cl = *newClient(t, s, c.entryPoint)
+	}
+}
+
 // The leader removes the UTC days of an Append-Only table with a TTL whose
-// rows all passed the TTL, on the time of the leader, which AdvanceClock
-// moves: a day stays until the clock passes its TTL, and its rows are gone
-// for each read after that. The rows of a later day stay.
+// rows all passed the TTL, on the time of the leader: a day stays until the
+// clock passes its TTL, and its rows are gone for each read after that. The
+// rows of a later day stay.
 func TestTheTTLOfAnAppendOnlyTableRemovesTheDaysThatPassedIt(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:         entryPoints,
-		configurations:      []configuration{configInMemory},
-		configurationReason: "AdvanceClock moves the virtual clock of a server with --in-memory, and runs the changes that the time makes",
-		sends:               batchOnly("the test moves the clock between batches"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test moves the clock between batches"),
 		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
+			cl, now, advanceAndSweep := startAppendOnlyClockIn(t, c)
 			cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE metrics (at TIMESTAMP, n INT64, TIME INDEX (at)) TTL at + INTERVAL '2 days'"))
-			now := advance(t, cl, time.Second).Unix()
 			var steps []*osmiav1.SqlStep
 			for n := range int64(8) {
 				steps = append(steps, sqlStep("INSERT INTO metrics (at, n) VALUES (?, ?)", epochAt(now), int64Value(n+1)))
@@ -586,9 +622,10 @@ func TestTheTTLOfAnAppendOnlyTableRemovesTheDaysThatPassedIt(t *testing.T) {
 				}
 				return out
 			}
-			advance(t, cl, time.Hour)
+			advanceAndSweep(time.Hour)
 			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, ns(1, 9), false)
-			advance(t, cl, 3*24*time.Hour)
+			advanceAndSweep(3 * 24 * time.Hour)
+			awaitRows(t, cl, "SELECT n FROM metrics", ns(9, 9))
 			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, ns(9, 9), false)
 			cl.checkBoth(t, "SELECT count(*) AS n FROM metrics WHERE at < ?", []*osmiav1.Value{epochAt(now + daySeconds)}, nColumns, ns(0, 0), false)
 		},
@@ -600,7 +637,7 @@ func TestTheTTLOfAnAppendOnlyTableRemovesTheDaysThatPassedIt(t *testing.T) {
 // table does: the drop is a change of the schema, and no conflict.
 func TestAnAppendIntoADroppedTableFailsWithObjectNotFound(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createOrderFacts))
@@ -621,9 +658,9 @@ func TestAnAppendIntoADroppedTableFailsWithObjectNotFound(t *testing.T) {
 func TestTheSystemViewsShowAnAppendOnlyTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -660,9 +697,9 @@ func TestTheSystemViewsShowAnAppendOnlyTable(t *testing.T) {
 func TestABatchAppendsAndEmitsInOneTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("a structured AppendBatch and a structured Emit are fields of ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a structured AppendBatch and a structured Emit are fields of ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

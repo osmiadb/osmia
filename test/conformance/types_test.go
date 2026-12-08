@@ -103,9 +103,9 @@ var everyColumns = []*osmiav1.Column{
 func TestAColumnOfEachTypeReturnsTheValuesOfItsParameters(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -209,9 +209,9 @@ var keyCases = []keyCase{
 func TestAPrimaryKeyOfEachTypeKeepsTheOrderOfItsValues(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -282,9 +282,9 @@ func outOfOrder(n int) []int {
 func TestTheLimitsAndTheRulesOfTheTypes(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("CREATE TABLE and DROP TABLE DDL statements run in ExecuteTx batches"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -348,9 +348,9 @@ func depth(levels int) string {
 func TestAParameterThatBreaksTheCheckOfItsTypeFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -436,18 +436,19 @@ func checkParameter(t *testing.T, cl *client, pos int, v *osmiav1.Value, reason,
 // cannot send them. They fail with the reason of the check.
 func TestAParameterOutsideTheRangeOfProtobufJSONFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  GRPCOnly("Protobuf JSON cannot encode out-of-range Timestamp or Duration values"),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createEvery))
 			checkParameter(t, cl, 8, timestampValue(253402300800, 0), "VALUE_OUT_OF_RANGE", "a TIMESTAMP after 9999")
 			checkParameter(t, cl, 8, timestampValue(0, -1), "INVALID_VALUE", "a TIMESTAMP with nanos out of range")
 			checkParameter(t, cl, 11, intervalValue(math.MaxInt64, 0), "VALUE_OUT_OF_RANGE", "an INTERVAL out of the range")
 			checkParameter(t, cl, 11, intervalValue(1, -1), "INVALID_VALUE", "an INTERVAL with nanos of another sign")
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createEvery))
 	})
 }

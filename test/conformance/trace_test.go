@@ -68,9 +68,11 @@ func requestLine(l outputLine) bool {
 func TestTraceparentSetsTheTraceIDOfTheRequest(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t, "--log-level", "debug")
+			s := startIn(t, c.configuration, "--log-level", "debug")
 			cl := newClient(t, s, c.entryPoint)
 			want := cl.getServerInfoWithTraceparent(t, "")
 			awaitLogLines(t, s.p, 1, requestLine)
@@ -101,9 +103,11 @@ func TestTraceparentSetsTheTraceIDOfTheRequest(t *testing.T) {
 func TestEveryLogLineAboutARequestHasItsTraceID(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t, "--log-level", "debug")
+			s := startIn(t, c.configuration, "--log-level", "debug")
 			before := len(s.p.logLines())
 			const header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 			newClient(t, s, c.entryPoint).getServerInfoWithTraceparent(t, header)

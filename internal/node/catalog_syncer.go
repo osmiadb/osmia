@@ -476,7 +476,7 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 }
 
 // isDefinition reports whether m puts the definition of a table, a Stream,
-// or a Consumer.
+// a Consumer, or a nominal type.
 func isDefinition(m logentry.TablePut) (bool, error) {
 	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
 		return false, nil
@@ -490,7 +490,7 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 		return false, err
 	}
 	switch d.(type) {
-	case *catalog.Table, *catalog.Stream, *catalog.Consumer:
+	case *catalog.Table, *catalog.Stream, *catalog.Consumer, *catalog.NominalType:
 		return true, nil
 	}
 	return false, nil

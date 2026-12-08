@@ -170,6 +170,12 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 		}
 		return commitrequest.Request{}, err
 	}
+	if read, changed, err := t.changedLinks(c); err != nil || changed {
+		if err == nil {
+			err = DefinitionChanged{Read: read}
+		}
+		return commitrequest.Request{}, err
+	}
 	if err := t.checkTruncations(c, b); err != nil {
 		return commitrequest.Request{}, err
 	}

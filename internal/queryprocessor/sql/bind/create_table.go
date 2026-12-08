@@ -104,7 +104,7 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 		if err := checkColumnName(c.Name.Name); err != nil {
 			return nil, err
 		}
-		typ, err := bindType(c.Type, b.linkTarget(s, full))
+		typ, err := b.bindColumnType(c.Type, b.linkTarget(s, full))
 		if err != nil {
 			return nil, err
 		}
@@ -201,15 +201,12 @@ func tenantKey(t *catalog.Table, s *syntax.CreateTable, full string) error {
 }
 
 // checkTableKind fails when the statement s declares what its kind of table
-// does not have, or what this server does not build. SHARED, LINK, and the TTL
-// of a standard table and of its columns fail with UNIMPLEMENTED. A standard
-// table has no TIME INDEX, which fails with INVALID_REQUEST. An Append-Only
-// table has no TTL of a column, which replaces a value that the table never
+// does not have, or what this server does not build. The TTL of a standard
+// table and of its columns fails with UNIMPLEMENTED. A standard table has no
+// TIME INDEX, which fails with INVALID_REQUEST. An Append-Only table has no
+// LINK, no TTL of a column, which replaces a value that the table never
 // updates, and no AUTO_INCREMENT column, which fail with INVALID_REQUEST.
 func checkTableKind(s *syntax.CreateTable, full string) error {
-	if len(s.Links) > 0 {
-		return notBuilt("this server does not build LINK definitions")
-	}
 	if !s.AppendOnly {
 		if len(s.TimeIndexes) > 0 {
 			//msgcheck:allow the name of a table is allowed in an error
@@ -219,6 +216,10 @@ func checkTableKind(s *syntax.CreateTable, full string) error {
 			return notBuilt("this server does not build the TTL of a standard table and of its columns")
 		}
 		return nil
+	}
+	if len(s.Links) > 0 {
+		//msgcheck:allow the name of a table is allowed in an error
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the Append-Only table %s declares LINK, which an Append-Only table does not have", full))
 	}
 	for _, c := range s.Columns {
 		switch {
@@ -276,7 +277,7 @@ func timeIndex(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	}
 	col := t.Columns[pos]
 	switch {
-	case col.Type.Kind() != types.Timestamp || col.Type.Nullable():
+	case col.Type.ValueType().Kind() != types.Timestamp || col.Type.Nullable():
 		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TIME INDEX column %s of the Append-Only table %s has the type %s; the column of TIME INDEX is a TIMESTAMP that does not allow NULL", col.Name, full, col.Type))
 	case s.Columns[pos].Generated != nil:
@@ -299,14 +300,6 @@ func (b *binder) appendOnlyTTL(t *catalog.Table, s *syntax.CreateTable, full str
 	}
 	short := s.Name.Name.Name
 	rule := &exprRule{what: "the TTL of the table " + short, table: t, deterministic: true}
-	x, err := b.kept(rule, short, func(sc *scope) (*Expr, error) { return b.compile(s.TTL, sc) })
-	if err != nil {
-		return err
-	}
-	if k := x.Type().Kind(); k != types.Timestamp {
-		//msgcheck:allow the message holds the name of a table and a type, which the rule allows
-		return dberr.New(reasons.TypeMismatch, fmt.Sprintf("the TTL of the Append-Only table %s has the type %s; a TTL is a TIMESTAMP", full, x.Type()))
-	}
 	pos, _ := t.ColumnIndex(t.TimeIndexColumn)
 	f, ok := s.TTL.(*syntax.Fold)
 	var lit *syntax.TypedLiteral
@@ -314,6 +307,14 @@ func (b *binder) appendOnlyTTL(t *catalog.Table, s *syntax.CreateTable, full str
 		lit, _ = f.Steps[0].Y.(*syntax.TypedLiteral)
 	}
 	if lit == nil || lit.Type != syntax.TypeInterval || !namesColumn(f.First, t.Columns[pos].Name) {
+		x, err := b.kept(rule, short, func(sc *scope) (*Expr, error) { return b.compile(s.TTL, sc) })
+		if err != nil {
+			return err
+		}
+		if k := x.Type().ValueType().Kind(); k != types.Timestamp {
+			//msgcheck:allow the message holds the name of a table and a type, which the rule allows
+			return dberr.New(reasons.TypeMismatch, fmt.Sprintf("the TTL of the Append-Only table %s has the type %s; a TTL is a TIMESTAMP", full, x.Type()))
+		}
 		//msgcheck:allow the message holds the names of a table and a column, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TTL of the Append-Only table %s is not %s + INTERVAL '<period>'; a TTL adds an INTERVAL literal to the column of TIME INDEX", full, t.Columns[pos].Name))
 	}
@@ -431,7 +432,7 @@ func setTenantColumn(t *catalog.Table, name, short, full string) error {
 	}
 	col := t.Columns[pos]
 	switch {
-	case !tenant.ColumnKind(col.Type.Kind()):
+	case !tenant.ColumnKind(col.Type.ValueType().Kind()):
 		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s has the type %s; the column of TENANT KEY has the type STRING, UUID, INT64, or UINT64", col.Name, full, col.Type))
 	case col.Type.Nullable():

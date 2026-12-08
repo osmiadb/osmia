@@ -35,7 +35,7 @@ func (b *binder) autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, f
 // autoIncrementColumns.
 func autoIncrementColumn(t *catalog.Table, pos int, full string) error {
 	col := t.Columns[pos]
-	switch k := col.Type.Kind(); {
+	switch k := col.Type.ValueType().Kind(); {
 	case k != types.Int64 && k != types.Uint64:
 		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the AUTO_INCREMENT column %s of the table %s has the type %s; an AUTO_INCREMENT column has the type INT64 or UINT64", col.Name, full, col.Type))

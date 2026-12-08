@@ -326,16 +326,12 @@ func TestOnlyTheNamesOfColumnsReserveTheUnderscorePrefix(t *testing.T) {
 	}
 }
 
-// Nominal types, SHARED tables, LINK definitions, and multi-field projections
-// bind to UNIMPLEMENTED where this server does not build them.
+// Multi-field projections bind to UNIMPLEMENTED where this server does not
+// build them, and unnest column lists bind cleanly.
 func TestBindRefusesUnbuiltTypeLinkSharedAndUnnestForms(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
 	for _, sql := range []string{
-		"CREATE TABLE u (id task_id, PRIMARY KEY (id))",
-		"CREATE TABLE u (id INT64, PRIMARY KEY (id), LINK parent (id) TO t)",
-		"ALTER TABLE t ADD LINK parent (id) TO t",
-		"ALTER TABLE t DROP LINK parent",
 		"SELECT t.name.(a, b) FROM t",
 		"SELECT (STRUCT(1 AS a, 2 AS b)).(a, b) FROM t",
 		"SELECT CAST(id AS task_id) FROM t",

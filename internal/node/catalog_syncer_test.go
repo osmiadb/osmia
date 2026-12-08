@@ -288,6 +288,7 @@ func TestTheSyncOfAChangedTableDeletesWhatTheChangeTookAway(t *testing.T) {
 		{"the definition of a table", logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}, true},
 		{"the definition of a stream", logentry.TablePut{Key: catalog.DescriptorKey(10), Value: encode(catalog.NewStream(10))}, true},
 		{"the definition of a consumer", logentry.TablePut{Key: catalog.DescriptorKey(11), Value: encode(testConsumer(11, 10))}, true},
+		{"the definition of a nominal type", logentry.TablePut{Key: catalog.DescriptorKey(12), Value: encode(&catalog.NominalType{ID: 12, Base: types.Of(types.Int64)})}, true},
 		{"the definition of a namespace", logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: encode(&catalog.Namespace{ID: catalog.PublicID})}, false},
 		{"a name", logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}, false},
 	} {

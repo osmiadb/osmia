@@ -36,6 +36,8 @@ func (b *binder) alterColumns(s *syntax.AlterTable, a *AlterTable) error {
 		return b.alterDefault(s, a, short)
 	case syntax.AlterDropIndex:
 		return dropIndex(s, a, short)
+	case syntax.AlterDropLink:
+		return b.dropLink(s, a, short)
 	}
 	return dropConstraint(s, a, short)
 }
@@ -68,10 +70,17 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable, short string) er
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, short+"."+name))
 	}
+	if def.HasLink(name) {
+		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
+		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a link with the name %s", full, name),
+			dberr.Field(reasons.MetadataObjectType, "column"),
+			//msgcheck:allow the name of an object is allowed in an error
+			dberr.Field(reasons.MetadataObjectName, short+"."+name))
+	}
 	if c.TTL != nil {
 		return notBuilt("this server does not build the TTL of a standard table and of its columns")
 	}
-	typ, err := bindType(c.Type, b.existingTarget)
+	typ, err := b.bindColumnType(c.Type, b.existingTarget)
 	if err != nil {
 		return err
 	}
@@ -199,8 +208,25 @@ func (b *binder) reaches(from, to catalog.ObjectID) (bool, error) {
 				next = append(next, catalog.ObjectID(c.Type.Target().ID))
 			}
 		}
+		for _, l := range def.Links {
+			if isMandatoryLink(def, l) {
+				next = append(next, l.TargetTable)
+			}
+		}
 	}
 	return false, nil
+}
+
+// isMandatoryLink reports whether every constituent column of l on def is
+// non-Nullable.
+func isMandatoryLink(def *catalog.Table, l catalog.Link) bool {
+	for _, cid := range l.Columns {
+		pos, found := def.ColumnIndex(cid)
+		if !found || def.Columns[pos].Type.Nullable() {
+			return false
+		}
+	}
+	return len(l.Columns) > 0
 }
 
 // readTable returns the definition of the table id, which a definition
@@ -289,6 +315,11 @@ func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable, short string) e
 			return dependentsExist(col.Name, full, short, "constraint", u.Name)
 		}
 	}
+	for _, l := range def.Links {
+		if slices.Contains(l.Columns, col.ID) {
+			return dependentsExist(col.Name, full, short, "link", l.Name)
+		}
+	}
 	use := nameUse{table: def.ID, column: col.ID}
 	err = b.keptNames(a.Old, full, func(k keptText, names []namedAt) error {
 		if k.col == pos || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
@@ -371,6 +402,28 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 		}
 		t.Columns[pos].Type = renamedTarget(t.Columns[pos].Type, full)
 	}
+	for _, l := range a.Old.Links {
+		t, err := b.peer(a, l.TargetTable, l.TargetSchema+"."+l.TargetName)
+		if err != nil {
+			return err
+		}
+		for i, in := range t.IncomingTableLinks {
+			if in.Table == def.ID {
+				t.IncomingTableLinks[i].TableName = full
+			}
+		}
+	}
+	for _, in := range a.Old.IncomingTableLinks {
+		t, err := b.peer(a, in.Table, in.TableName)
+		if err != nil {
+			return err
+		}
+		for i, l := range t.Links {
+			if l.ID == in.Link {
+				t.Links[i].TargetName = to
+			}
+		}
+	}
 	err = b.keptNames(a.Old, a.Full, func(k keptText, names []namedAt) error {
 		old := k.sql(a.Old)
 		if text := renameIn(old, names, nameUse{table: def.ID}, to); text != old {
@@ -415,6 +468,13 @@ func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable, short string)
 	if _, dup := def.ColumnIndexByName(to); dup {
 		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a column with the name %s", full, to),
+			dberr.Field(reasons.MetadataObjectType, "column"),
+			//msgcheck:allow the name of an object is allowed in an error
+			dberr.Field(reasons.MetadataObjectName, short+"."+to))
+	}
+	if def.HasLink(to) {
+		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
+		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a link with the name %s", full, to),
 			dberr.Field(reasons.MetadataObjectType, "column"),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, short+"."+to))
@@ -491,12 +551,40 @@ func dropIndex(s *syntax.AlterTable, a *AlterTable, short string) error {
 	def := a.Def
 	i := -1
 	if pos, found := def.ColumnIndexByName(s.Column.Name); found {
-		i = slices.IndexFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == def.Columns[pos].ID })
+		i = slices.IndexFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == def.Columns[pos].ID && ix.Explicit })
 	}
 	if i < 0 {
 		return notFound("index", short+"."+s.Column.Name)
 	}
+	if def.IsLinkAutoIndex(def.Indexes[i].Column) {
+		def.Indexes[i].Explicit = false
+		return nil
+	}
 	def.Indexes = slices.Delete(def.Indexes, i, i+1)
+	return nil
+}
+
+// dropLink binds DROP LINK <name> into a: removes the link from a.Def, removes
+// the incoming link record from the target table, and drops any automatic
+// single-column bitmap index on constituent columns that is neither explicitly
+// declared nor required by another non-PK-prefix link.
+func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable, short string) error {
+	def := a.Def
+	name := s.LinkName.Name
+	i := slices.IndexFunc(def.Links, func(l catalog.Link) bool { return l.Name == name })
+	if i < 0 {
+		return notFound("link", short+"."+name)
+	}
+	l := def.Links[i]
+	def.Links = slices.Delete(def.Links, i, i+1)
+	target, err := b.peer(a, l.TargetTable, l.TargetSchema+"."+l.TargetName)
+	if err != nil {
+		return err
+	}
+	target.RemoveIncomingTableLink(def.ID, l.ID)
+	def.Indexes = slices.DeleteFunc(def.Indexes, func(ix catalog.Index) bool {
+		return !ix.Explicit && !def.IsLinkAutoIndex(ix.Column)
+	})
 	return nil
 }
 

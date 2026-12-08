@@ -66,14 +66,21 @@ func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 		return fields
 	}
 	n := r.Name
-	objectType := "table"
-	if n.Stream {
-		objectType = "stream"
+	objectType := n.ObjectType
+	if objectType == "" {
+		objectType = "table"
+		if n.Stream {
+			objectType = "stream"
+		}
 	}
-	//msgcheck:allow the type of an object is one of two constants
+	objectName := n.Object
+	if n.Schema != "" {
+		objectName = n.Schema + "." + n.Object
+	}
+	//msgcheck:allow the type of an object is one of a fixed set of constants
 	fields = append(fields, dberr.Field(reasons.MetadataObjectType, objectType),
-		//msgcheck:allow the name of a table or of a stream is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, n.Schema+"."+n.Object))
+		//msgcheck:allow the name of a table, stream, type, or link is allowed in an error
+		dberr.Field(reasons.MetadataObjectName, objectName))
 	if n.Definition || !n.Stream && n.KeyType == "" {
 		return fields
 	}
@@ -114,6 +121,12 @@ func conflictRead(r txn.Conflicted) string {
 		return ""
 	}
 	n := r.Name
+	switch n.ObjectType {
+	case "type":
+		return "the definition of the type " + n.Schema + "." + n.Object
+	case "link":
+		return "the definition of the link " + n.Object
+	}
 	if n.Stream {
 		stream := "the stream " + n.Schema + "." + n.Object
 		switch {

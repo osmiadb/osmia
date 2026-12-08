@@ -290,8 +290,6 @@ func TestUnimplementedNominalAndNonNullStubs(t *testing.T) {
 		sql  string
 		want reasons.Error
 	}{
-		{"CREATE TYPE task_id AS UUID", reasons.Unimplemented},
-		{"DROP TYPE task_id", reasons.Unimplemented},
 		{"SELECT CAST(1 AS public.task_id)", reasons.Unimplemented},
 		{"SELECT non_null(CAST(1 AS Nullable(INT64)))", reasons.Error{}},
 		{"SELECT non_null(1)", reasons.TypeMismatch},

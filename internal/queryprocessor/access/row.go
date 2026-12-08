@@ -443,7 +443,7 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 	if err != nil {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant ID breaks the rule of tenant IDs", t.ID)
 	}
-	v, ok := tid.Value(c.Type.Kind())
+	v, ok := tid.Value(c.Type.ValueType().Kind())
 	switch {
 	case !ok:
 		return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant ID is no value of the tenant column %q of the type %s", t.ID, c.Name, c.Type)

@@ -2,6 +2,7 @@ package exec
 
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
@@ -25,10 +26,25 @@ func (r *run) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error) {
 			return Result{}, err
 		}
 	}
+	full := p.Full
 	if n := p.Rename; n != nil {
 		if err := access.RenameTable(r.tx, n.Namespace, n.From, n.To, def.ID); err != nil {
 			return Result{}, err
 		}
+		schema, _ := access.SplitName(p.Full)
+		full = schema + "." + n.To
+		if err := access.RenameTableTypeUsers(r.tx, def, full); err != nil {
+			return Result{}, err
+		}
 	}
-	return Result{}, access.AlterTable(r.tx, p.Old, def, p.Full, p.Peers)
+	if err := access.AlterTable(r.tx, p.Old, def, full, p.Peers); err != nil {
+		return Result{}, err
+	}
+	if p.CheckLinks {
+		id := def.ID
+		r.tx.DeferDDLCheck(func(c catalog.Reader) error {
+			return access.CheckTableLinkTypes(c, id, full)
+		})
+	}
+	return Result{}, nil
 }

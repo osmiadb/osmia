@@ -54,11 +54,12 @@ func (b *binder) appendOnlyAction(s *syntax.AlterTable, a *AlterTable) error {
 		case namesRef(c.Type):
 			return refuse("an Append-Only table has no REF column, and keeps the ID of a row in a column of the type of the key")
 		}
-	case syntax.AlterDropColumn, syntax.AlterSetDataType:
+	case syntax.AlterDropColumn:
 		if pos, ok := a.Old.ColumnIndexByName(s.Column.Name); ok && a.Old.Columns[pos].ID == a.Old.TimeIndexColumn {
 			return refuse("the column " + s.Column.Name + " is the column of TIME INDEX, which orders the rows and does not change")
 		}
-		if s.Action == syntax.AlterSetDataType && namesRef(s.Type) {
+	case syntax.AlterSetDataType:
+		if namesRef(s.Type) {
 			return refuse("an Append-Only table has no REF column, and keeps the ID of a row in a column of the type of the key")
 		}
 	case syntax.AlterAddConstraint:
@@ -73,6 +74,8 @@ func (b *binder) appendOnlyAction(s *syntax.AlterTable, a *AlterTable) error {
 		return refuse("an Append-Only table updates no value, and has the TTL of the table alone")
 	case syntax.AlterRebuildIndex, syntax.AlterRebuildConstraint:
 		return refuse("the indexes of an Append-Only table have no version of the encoding of their keys")
+	case syntax.AlterAddLink, syntax.AlterDropLink:
+		return refuse("an Append-Only table has no LINK")
 	}
 	return nil
 }

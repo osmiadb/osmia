@@ -72,8 +72,13 @@ type ReadName struct {
 	// Definition is true for the read of the definition of the object,
 	// which reads no key of its data.
 	Definition bool
-	// Schema is the name of the namespace of the table or of the Stream,
-	// and Object the name of the table or of the Stream.
+	// ObjectType names the kind of object for a definition read when it is
+	// neither a table nor a Stream, such as "type" or "link". When empty,
+	// Stream decides between "stream" and "table".
+	ObjectType string
+	// Schema is the name of the namespace of the object, and Object its
+	// name (or "<table>.<link>" when ObjectType is "link" and Schema is
+	// empty).
 	Schema, Object string
 	// KeyType is the kind of the key that the read uses, as EXPLAIN shows
 	// it: PRIMARY KEY, UNIQUE, INDEX, or REF. It is empty for the read of

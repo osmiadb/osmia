@@ -36,6 +36,9 @@ func AlterTable(tx Txn, old, def *catalog.Table, full string, peers []Definition
 			return err
 		}
 	}
+	if err := syncAlteredTypeUsers(tx, old, def, full); err != nil {
+		return err
+	}
 	spans, err := DroppedSpans(old, def)
 	if err != nil {
 		return err

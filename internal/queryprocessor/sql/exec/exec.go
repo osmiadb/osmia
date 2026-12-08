@@ -96,6 +96,16 @@ type Txn interface {
 	// conflicts at its commit when a transaction that committed after its
 	// snapshot dropped the table, and the conflict names the table.
 	UseTable(id catalog.ObjectID, schema, object string)
+	// UseType records that a statement used the nominal type id, whose
+	// namespace and name are schema and object.
+	UseType(id catalog.ObjectID, schema, object string)
+	// UseLink records that a statement traversed or checked the table-level
+	// LINK link on table table, whose short table name is tableShort and link
+	// name is linkName.
+	UseLink(table catalog.ObjectID, link catalog.LinkID, tableShort, linkName string)
+	// DeferDDLCheck registers fn to run at the end of a DDL transaction
+	// against the transaction's final catalog view before committing.
+	DeferDDLCheck(fn func(catalog.Reader) error)
 	// UseColumns records that a statement used the columns of the table
 	// def, whose namespace and name are schema and object, as use says. The
 	// commit of a transaction that wrote a column by its name that a
@@ -338,14 +348,18 @@ func transactionTime(tx Txn) time.Time {
 func useTables(tx Txn, p plan.Plan) {
 	for _, s := range plan.Scans(p) {
 		tx.UseTable(s.Table.Def.ID, s.Table.Schema, s.Table.Object)
-		tx.UseColumns(s.Table.Def, s.Table.Schema, s.Table.Object, txn.ColumnUse{Read: readColumns(s.Table)})
+		read := readColumns(s.Table)
+		tx.UseColumns(s.Table.Def, s.Table.Schema, s.Table.Object, txn.ColumnUse{Read: read})
+		useColumnNominalTypes(tx, s.Table.Def, read)
 	}
 	for _, s := range plan.StreamScans(p) {
 		tx.UseStream(s.Stream.Def.ID, s.Stream.Schema, s.Stream.Object)
 	}
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)
-		tx.UseColumns(path.Target.Def, path.Target.Schema, path.Target.Object, txn.ColumnUse{Read: readColumns(path.Target)})
+		read := readColumns(path.Target)
+		tx.UseColumns(path.Target.Def, path.Target.Schema, path.Target.Object, txn.ColumnUse{Read: read})
+		useColumnNominalTypes(tx, path.Target.Def, read)
 	}
 	switch p := p.(type) {
 	case *plan.Insert:
@@ -354,15 +368,125 @@ func useTables(tx Txn, p plan.Plan) {
 		if p.OnConflict != nil && p.OnConflict.Update != nil {
 			targets = append(slices.Clip(targets), p.OnConflict.Update.Targets...)
 		}
-		tx.UseColumns(def, p.Table.Schema, p.Table.Object, txn.ColumnUse{
+		use := txn.ColumnUse{
 			Read:      readColumns(p.Table),
 			Written:   columnIDs(def, targets),
 			Defaults:  leftOut(def, p.Targets),
 			Generated: generatedIDs(def, p.Generated),
-		})
+		}
+		tx.UseColumns(def, p.Table.Schema, p.Table.Object, use)
+		useColumnNominalTypes(tx, def, use.Read)
+		useColumnNominalTypes(tx, def, use.Written)
+		useColumnNominalTypes(tx, def, use.Generated)
+		useDefaultNominalTypes(tx, def, use.Defaults)
+		if p.Table.Links != nil {
+			for i := range p.Table.Links.TableTargets {
+				l := p.Table.Links.TableTargets[i].Link
+				tx.UseLink(def.ID, l.ID, p.Table.Object, l.Name)
+			}
+			if p.OnConflict != nil && p.OnConflict.Update != nil && setsKeyCols(def, p.OnConflict.Update.Targets) {
+				for i := range p.Table.Links.TableIncoming {
+					in := p.Table.Links.TableIncoming[i]
+					tx.UseLink(in.Def.ID, in.Link.ID, shortTableName(in.Name), in.Link.Name)
+				}
+			}
+		}
 	case *plan.Update:
 		def := p.Scan.Table.Def
-		tx.UseColumns(def, p.Scan.Table.Schema, p.Scan.Table.Object, txn.ColumnUse{Written: columnIDs(def, p.Targets), Generated: generatedIDs(def, p.Generated)})
+		written := columnIDs(def, p.Targets)
+		generated := generatedIDs(def, p.Generated)
+		tx.UseColumns(def, p.Scan.Table.Schema, p.Scan.Table.Object, txn.ColumnUse{Written: written, Generated: generated})
+		useColumnNominalTypes(tx, def, written)
+		useColumnNominalTypes(tx, def, generated)
+		if p.Scan.Table.Links != nil {
+			setsTenant := def.HasTenant() && slices.ContainsFunc(p.Targets, func(pos int) bool {
+				return def.Columns[pos].ID == def.TenantColumn
+			})
+			for i := range p.Scan.Table.Links.TableTargets {
+				target := &p.Scan.Table.Links.TableTargets[i]
+				if setsTenant || slices.ContainsFunc(target.Columns, func(pos int) bool { return slices.Contains(p.Targets, pos) }) {
+					tx.UseLink(def.ID, target.Link.ID, p.Scan.Table.Object, target.Link.Name)
+				}
+			}
+			if setsKeyCols(def, p.Targets) {
+				for i := range p.Scan.Table.Links.TableIncoming {
+					in := p.Scan.Table.Links.TableIncoming[i]
+					tx.UseLink(in.Def.ID, in.Link.ID, shortTableName(in.Name), in.Link.Name)
+				}
+			}
+		}
+	case *plan.Delete:
+		if p.Scan.Table.Links != nil {
+			for i := range p.Scan.Table.Links.TableIncoming {
+				in := p.Scan.Table.Links.TableIncoming[i]
+				tx.UseLink(in.Def.ID, in.Link.ID, shortTableName(in.Name), in.Link.Name)
+			}
+		}
+	case *plan.TruncateTable:
+		for _, in := range p.Table.Def.IncomingTableLinks {
+			tx.UseLink(in.Table, in.Link, shortTableName(in.TableName), in.LinkName)
+		}
+	case *plan.CreateTable:
+		useTableNominalTypes(tx, p.Def)
+	case *plan.AlterTable:
+		useTableNominalTypes(tx, p.Def)
+	}
+}
+
+func setsKeyCols(def *catalog.Table, targets []int) bool {
+	return slices.ContainsFunc(targets, func(pos int) bool {
+		id := def.Columns[pos].ID
+		return slices.Contains(def.PrimaryKey.Columns, id) || (def.HasTenant() && id == def.TenantColumn)
+	})
+}
+
+func shortTableName(full string) string {
+	if i := strings.LastIndexByte(full, '.'); i >= 0 {
+		return full[i+1:]
+	}
+	return full
+}
+
+func useTableNominalTypes(tx Txn, def *catalog.Table) {
+	for _, c := range def.Columns {
+		useTypeNominal(tx, c.Type)
+	}
+}
+
+func useColumnNominalTypes(tx Txn, def *catalog.Table, ids []catalog.ColumnID) {
+	for _, id := range ids {
+		if pos, found := def.ColumnIndex(id); found {
+			useTypeNominal(tx, def.Columns[pos].Type)
+		}
+	}
+}
+
+func useDefaultNominalTypes(tx Txn, def *catalog.Table, ids []catalog.ColumnID) {
+	for _, id := range ids {
+		if pos, found := def.ColumnIndex(id); found && def.Columns[pos].Default != nil {
+			useTypeNominal(tx, def.Columns[pos].Type)
+		}
+	}
+}
+
+func useTypeNominal(tx Txn, t types.Type) {
+	t = t.NonNull()
+	//exhaustive:ignore
+	switch t.Kind() {
+	case types.Nominal:
+		target := t.NominalTarget()
+		if target.ID != 0 {
+			tx.UseType(catalog.ObjectID(target.ID), target.Schema, target.Name)
+		}
+	case types.Array:
+		useTypeNominal(tx, t.Elem())
+	case types.Map:
+		useTypeNominal(tx, t.Key())
+		useTypeNominal(tx, t.Value())
+	case types.Struct:
+		for _, f := range t.Fields() {
+			useTypeNominal(tx, f.Type)
+		}
 	}
 }
 
@@ -455,9 +579,9 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.DropSchema:
 		return Result{}, access.DropNamespace(tx, acct, p.ID, p.Name, p.Cascade)
 	case *plan.CreateType:
-		return Result{}, dberr.New(reasons.Unimplemented, "this server does not run CREATE TYPE")
+		return r.createType(p)
 	case *plan.DropType:
-		return Result{}, dberr.New(reasons.Unimplemented, "this server does not run DROP TYPE")
+		return Result{}, access.DropType(tx, p.Namespace, p.Name, p.Full, p.ID)
 	case *plan.CreateTable:
 		return r.createTable(p)
 	case *plan.DropTable:

@@ -29,6 +29,10 @@ type AlterTable struct {
 	// Rename is the name that RENAME TO gives the table, or nil for another
 	// action.
 	Rename *Rename
+	// CheckLinks is true when SET DATA TYPE switched a column between a nominal
+	// type and its base scalar type, deferring LINK-to-PK exact type validation
+	// to the end of the DDL ExecuteTx.
+	CheckLinks bool
 }
 
 // Rename is a new name of a table in its namespace.
@@ -57,9 +61,6 @@ func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		return nil, err
 	}
 	a := &AlterTable{Full: nsName + "." + s.Name.Name.Name, Old: t, Def: t.Clone()}
-	if s.Action == syntax.AlterAddLink || s.Action == syntax.AlterDropLink {
-		return nil, unbuiltAction(s)
-	}
 	if t.AppendOnly {
 		if err := b.appendOnlyAction(s, a); err != nil {
 			return nil, err
@@ -73,7 +74,7 @@ func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
-		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropIndex, syntax.AlterDropConstraint:
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropIndex, syntax.AlterDropConstraint, syntax.AlterDropLink:
 		err = b.alterColumns(s, a)
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
 		err = b.alterTTL(s, a)

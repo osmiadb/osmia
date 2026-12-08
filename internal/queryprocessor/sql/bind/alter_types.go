@@ -76,6 +76,9 @@ type typeChange struct {
 	// fromRef is true when a REF turns into the type of its key, and toRef
 	// when the type of a key turns into a REF.
 	fromRef, toRef bool
+	// nominalSwitch is true when switching between a nominal type M and its
+	// exact base scalar type B without changing Nullable.
+	nominalSwitch bool
 	// zone is true when a TIMESTAMP gets another time zone.
 	zone bool
 }
@@ -112,6 +115,18 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 		base, c.fromRef = t, true
 	case t.Kind() == types.Ref && f.Kind() != types.Ref && sameType(f, t.KeyType()):
 		base, c.toRef = t, true
+	case f.Kind() == types.Nominal && t.Kind() != types.Nominal && sameType(f.ValueType(), t):
+		if from.Nullable() != to.Nullable() {
+			//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
+			return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", col.Name, full, from, to))
+		}
+		base, c.nominalSwitch = t, true
+	case t.Kind() == types.Nominal && f.Kind() != types.Nominal && sameType(f, t.ValueType()):
+		if from.Nullable() != to.Nullable() {
+			//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
+			return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", col.Name, full, from, to))
+		}
+		base, c.nominalSwitch = t, true
 	default:
 		//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
 		return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes the type %s of the column %s of the table %s to %s, which needs a conversion of the values; add a column AS (CAST(...)) STORED, and swap the columns after it is filled", from, col.Name, full, to))
@@ -175,7 +190,7 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 		return err
 	}
 	col := a.Def.Columns[pos]
-	to, err := bindType(s.Type, b.alterRefType)
+	to, err := b.bindColumnType(s.Type, b.alterRefType)
 	if err != nil {
 		return err
 	}
@@ -186,6 +201,10 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 	if err != nil {
 		return err
 	}
+	if a.Def.AppendOnly && col.ID == a.Def.TimeIndexColumn && !c.nominalSwitch {
+		//msgcheck:allow the message holds the names of a table and a column, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ALTER TABLE ... %s of the Append-Only table %s: the column %s is the column of TIME INDEX, which orders the rows and does not change", s.Action, a.Full, col.Name))
+	}
 	if err := b.checkAlterClass(s, a, c.class()); err != nil {
 		return err
 	}
@@ -194,8 +213,12 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 			return err
 		}
 	}
-	if err := b.checkLinkedKey(a.Def, col, c.to); err != nil {
+	short := s.Name.Name.Name
+	if err := b.checkLinkedKey(a.Def, col, c.to, c.nominalSwitch, short); err != nil {
 		return err
+	}
+	if c.nominalSwitch {
+		a.CheckLinks = true
 	}
 	a.Def.Columns[pos].Type = c.to
 	switch {
@@ -211,8 +234,11 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 		if err := b.checkNotNullLink(a, a.Def.Columns[pos]); err != nil {
 			return err
 		}
+	case c.refusesNull:
+		if err := b.checkNotNullTableLinks(a, col.ID); err != nil {
+			return err
+		}
 	}
-	short := s.Name.Name.Name
 	if err := b.checkDependents(a, short, col.Name); err != nil {
 		return err
 	}
@@ -244,32 +270,78 @@ func keepsNotNull(t *catalog.Table, col catalog.Column, full string) error {
 	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE makes the column %s of the table %s allow NULL, and it is %s, which does not allow NULL", col.Name, full, what))
 }
 
-// checkLinkedKey fails with DEPENDENTS_EXIST when col is a column of the
-// primary key of t, a link points to t, and SET DATA TYPE gives col the
-// other type to: the type of a link holds the type of the key. The error
-// names the first link.
-func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.Type) error {
-	if len(t.IncomingLinks) == 0 || !slices.Contains(t.PrimaryKey.Columns, col.ID) || sameType(col.Type, to) {
+// checkLinkedKey fails with DEPENDENTS_EXIST when SET DATA TYPE changes the
+// type of a column referenced by a REF or a table-level LINK. For nominal-to-
+// base switches (nominalSwitch == true), table-level LINK agreement is checked
+// at the end of the DDL ExecuteTx instead of immediately.
+func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.Type, nominalSwitch bool, short string) error {
+	isPK := slices.Contains(t.PrimaryKey.Columns, col.ID)
+	if len(t.IncomingLinks) > 0 && isPK && !sameType(col.Type, to) {
+		l := t.IncomingLinks[0]
+		from := t
+		if l.Table != t.ID {
+			var err error
+			if from, err = b.readTable(l.Table); err != nil {
+				return err
+			}
+		}
+		pos, found := from.ColumnIndex(l.Column)
+		if !found {
+			return fmt.Errorf("the link %d of the table %d, which points to the table %d, is no column of the table", l.Column, l.Table, t.ID)
+		}
+		column := from.Columns[pos].Name
+		//msgcheck:allow the message and the metadata hold the names of tables and of columns, which the rule allows
+		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the primary key column %s, and the column %s of the table %s points to its rows; drop that column or change its type first", col.Name, column, l.TableName),
+			dberr.Field(reasons.MetadataObjectType, "column"),
+			//msgcheck:allow the name of an object is allowed in an error
+			dberr.Field(reasons.MetadataObjectName, access.LinkName(l.TableName, column)))
+	}
+	if nominalSwitch || sameType(col.Type.NonNull(), to.NonNull()) {
 		return nil
 	}
-	l := t.IncomingLinks[0]
-	from := t
-	if l.Table != t.ID {
-		var err error
-		if from, err = b.readTable(l.Table); err != nil {
-			return err
+	if isPK && len(t.IncomingTableLinks) > 0 {
+		l := t.IncomingTableLinks[0]
+		//msgcheck:allow the message and the metadata hold the names of tables, a column, and a link, which the rule allows
+		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the primary key column %s, and the link %s of the table %s points to its rows; drop that link first", col.Name, l.LinkName, l.TableName),
+			dberr.Field(reasons.MetadataObjectType, "link"),
+			//msgcheck:allow the name of an object is allowed in an error
+			dberr.Field(reasons.MetadataObjectName, access.LinkName(l.TableName, l.LinkName)))
+	}
+	for _, l := range t.Links {
+		if slices.Contains(l.Columns, col.ID) {
+			//msgcheck:allow the message and the metadata hold the names of a column and a link, which the rule allows
+			return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the column %s, which the link %s uses; drop that link first", col.Name, l.Name),
+				dberr.Field(reasons.MetadataObjectType, "link"),
+				//msgcheck:allow the name of an object is allowed in an error
+				dberr.Field(reasons.MetadataObjectName, short+"."+l.Name))
 		}
 	}
-	pos, found := from.ColumnIndex(l.Column)
-	if !found {
-		return fmt.Errorf("the link %d of the table %d, which points to the table %d, is no column of the table", l.Column, l.Table, t.ID)
+	return nil
+}
+
+// checkNotNullTableLinks checks that making colID non-Nullable on a.Def does
+// not close a cycle of mandatory table-level LINKs.
+func (b *binder) checkNotNullTableLinks(a *AlterTable, colID catalog.ColumnID) error {
+	def, full := a.Def, a.Full
+	for _, l := range def.Links {
+		if !slices.Contains(l.Columns, colID) || !isMandatoryLink(def, l) {
+			continue
+		}
+		if l.TargetTable == def.ID {
+			//msgcheck:allow the names of a link and a table are allowed in an error
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to its own table with no Nullable column, so no row could be inserted first; keep at least one constituent column Nullable", l.Name, full))
+		}
+		closes, err := b.reaches(l.TargetTable, def.ID)
+		if err != nil {
+			return err
+		}
+		if closes {
+			targetFull := l.TargetSchema + "." + l.TargetName
+			//msgcheck:allow the names of a link and tables are allowed in an error
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s to %s closes a cycle of non-Nullable links, so no row could be inserted first; keep at least one constituent column Nullable", l.Name, full, targetFull))
+		}
 	}
-	column := from.Columns[pos].Name
-	//msgcheck:allow the message and the metadata hold the names of tables and of columns, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the primary key column %s, and the column %s of the table %s points to its rows; drop that column or change its type first", col.Name, column, l.TableName),
-		dberr.Field(reasons.MetadataObjectType, "column"),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, access.LinkName(l.TableName, column)))
+	return nil
 }
 
 // alterRefType returns the type REF(<table>) that st writes in ALTER TABLE:
@@ -408,7 +480,7 @@ func (b *binder) alterField(s *syntax.AlterTable, a *AlterTable) error {
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddField:
-		typ, err := bindType(s.Type, b.alterRefType)
+		typ, err := b.bindColumnType(s.Type, b.alterRefType)
 		if err != nil {
 			return err
 		}

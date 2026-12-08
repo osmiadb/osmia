@@ -48,15 +48,42 @@ const (
 	maxConsumerChanges = 1000
 )
 
-// The defects of the test-only build in the decisions of the Consumers. With
-// defectAckAfterExpiry, a settlement of a delivery whose ack_wait passed
-// still takes effect. With defectCapBlocksRedelivery, a redelivery counts
-// against MaxShardInflight and max_inflight_per_tenant, as a first delivery
-// does.
+// The defects of the test-only build in the decisions of the Consumers:
+//   - defectAckAfterExpiry: a settlement of a delivery whose ack_wait passed
+//     still takes effect.
+//   - defectCapBlocksRedelivery: a redelivery counts against
+//     MaxShardInflight and max_inflight_per_tenant, as a first delivery
+//     does.
+//   - defectDropsExpired: a delivery whose ack_wait passed ends as an ACK
+//     ends it.
+//   - defectRedeliversAcked: an ACK makes its event wait for a redelivery
+//     that is due at once.
+//   - defectOutOfOrder: a first delivery of a tenant takes the newest event
+//     that it can take among the events that one read of the scan holds.
+//   - defectIgnoresOrderingKey: a first delivery takes an event whose
+//     ordering key an event in process holds.
+//   - defectIgnoresMaxInflight: a first delivery of an event of a tenant
+//     does not check max_inflight_per_tenant.
+//   - defectStarvesTenants: a decision of the deliveries goes on with the
+//     tenant that it delivered to while the tenant can take a delivery, and
+//     the next decision starts at the same tenant.
+//   - defectIgnoresDLQMaxSize: the DLQ deletes no event for its
+//     dead_letter_max_size.
 const (
 	defectAckAfterExpiry      = "ack_after_expiry"
 	defectCapBlocksRedelivery = "cap_blocks_redelivery"
+	defectDropsExpired        = "consumer_drops_expired_delivery"
+	defectRedeliversAcked     = "consumer_redelivers_acked_event"
+	defectOutOfOrder          = "consumer_delivers_out_of_order"
+	defectIgnoresOrderingKey  = "consumer_ignores_ordering_key"
+	defectIgnoresMaxInflight  = "consumer_ignores_max_inflight"
+	defectStarvesTenants      = "consumer_starves_other_tenants"
+	defectIgnoresDLQMaxSize   = "consumer_ignores_dlq_max_size"
 )
+
+// consumerDefect reports whether the defect name of the test-only build is
+// on.
+func consumerDefect(name string) bool { return testport.Enabled && testport.Defect(name) }
 
 // ConsumerStart is where a Consumer of a 'LIMITS' Stream starts to take the
 // events.
@@ -2047,6 +2074,9 @@ func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyV
 // enforceDLQSize deletes the oldest events of the DLQ of c until it fits its
 // dead_letter_max_size, at most limit of them.
 func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) bool {
+	if consumerDefect(defectIgnoresDLQMaxSize) {
+		return true
+	}
 	for n := 0; c.def.HasDeadLetterMaxSize && c.meta.ShardDLQBytes > c.def.DeadLetterMaxSize; n++ {
 		if n == limit {
 			r.more = true
@@ -2167,6 +2197,14 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 	}
 	switch op.Action {
 	case commitrequest.SettleAck:
+		if consumerDefect(defectRedeliversAcked) {
+			old := f.DueAt
+			f.RetryWaiting, f.DueAt = true, r.now
+			r.putInflight(c, t, op.EventID, f, old, true)
+			c.notify = true
+			c.counts.Acked++
+			return nil
+		}
 		if !r.removeInflight(c, t, op.EventID, f) {
 			return nil
 		}
@@ -2360,11 +2398,13 @@ func pendingAfterTimer(key []byte, tm *timer) (bool, error) {
 // scanned so far.
 func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, before *timer) (kv commitrequest.KeyValue, nextSkip []byte, res scanResult, ok bool) {
 	pos := start
+	newest := consumerDefect(defectOutOfOrder)
 	for {
 		entries, next, ok := r.pendingFrom(t, pos)
 		if !ok {
 			return kv, nil, 0, false
 		}
+		var found *commitrequest.KeyValue
 		for _, e := range entries {
 			if before != nil {
 				after, err := pendingAfterTimer(e.Key, before)
@@ -2386,7 +2426,7 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, be
 				r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 				return kv, nil, 0, false
 			}
-			free := !p.Event.HasOrderingKey || t.stats.BlockedKeyCount == 0
+			free := !p.Event.HasOrderingKey || t.stats.BlockedKeyCount == 0 || consumerDefect(defectIgnoresOrderingKey)
 			if !free {
 				lock, err := keyspace.ConsumerOrderingKey(c.id, t.tenant, p.Event.OrderingKey)
 				if err != nil {
@@ -2399,10 +2439,17 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, be
 				}
 				free = !locked
 			}
+			if free && newest {
+				found = &e
+				continue
+			}
 			if free {
 				return e, append(bytes.Clone(e.Key), 0), scanFound, true
 			}
 			pos = append(bytes.Clone(e.Key), 0)
+		}
+		if found != nil {
+			return *found, append(bytes.Clone(found.Key), 0), scanFound, true
 		}
 		if next == nil {
 			return kv, pos, scanNone, true
@@ -2505,7 +2552,7 @@ func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byt
 	}
 	shardCap := r.c.cons.maxShardInflight
 	capBlocks := testport.Enabled && testport.Defect(defectCapBlocksRedelivery)
-	free := c.meta.ShardInflightCount < shardCap && (!t.tenant.HasTenant() || t.stats.InflightCount < c.def.MaxInflightPerTenant)
+	free := c.meta.ShardInflightCount < shardCap && (!t.tenant.HasTenant() || t.stats.InflightCount < c.def.MaxInflightPerTenant || consumerDefect(defectIgnoresMaxInflight))
 	var dueTm *timer
 	var dueRec keyspace.ConsumerInflight
 	if t.stats.InflightCount > 0 && (!capBlocks || free) {
@@ -2741,6 +2788,10 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 			nextCursor, hasCursor = nextSkip, true
 			r.more = true
 			break
+		}
+		if res == picked && consumerDefect(defectStarvesTenants) {
+			i--
+			continue
 		}
 		nextCursor, hasCursor = tenantAfterCursor(c.id, st.part), true
 		switch {
@@ -3229,6 +3280,18 @@ func (r *streamRun) expireDeliveries(c *runConsumer, limit int) bool {
 			return false
 		}
 		c.counts.Expired++
+		if consumerDefect(defectDropsExpired) {
+			if !r.removeInflight(c, t, x.id, f) {
+				return false
+			}
+			if c.workQueue {
+				st, ok := r.tenant(c.s, t.tenant)
+				if !ok || !r.removeVisible(c.s, st, f.Event, true) {
+					return false
+				}
+			}
+			continue
+		}
 		if f.DeliverCount >= c.def.MaxDeliver {
 			if !r.toDLQ(c, t, x.id, f, keyspace.DeadLetterMaxDeliver) {
 				return false

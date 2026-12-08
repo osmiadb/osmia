@@ -21,6 +21,9 @@ const (
 	fileHistory = "history.jsonl"
 	// fileCommits holds the committed entries, one on each line.
 	fileCommits = "commits.jsonl"
+	// fileConsumes holds the record of the Consumers, one record on each
+	// line.
+	fileConsumes = "consumes.jsonl"
 )
 
 // keptRun is the content of fileRun.
@@ -73,6 +76,20 @@ func (r *Result) Keep(dir string) error {
 		return fmt.Errorf("keep the record of the run: %w", err)
 	}
 	if err := writeFile(filepath.Join(dir, fileHistory), func(w *bufio.Writer) error { return WriteHistory(w, r.History) }); err != nil {
+		return err
+	}
+	if err := writeFile(filepath.Join(dir, fileConsumes), func(w *bufio.Writer) error {
+		for _, rc := range r.Consumes {
+			b, err := json.Marshal(rc)
+			if err != nil {
+				return fmt.Errorf("encode record %d of the Consumers: %w", rc.Index, err)
+			}
+			if _, err := w.Write(append(b, '\n')); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	return writeFile(filepath.Join(dir, fileCommits), func(w *bufio.Writer) error {

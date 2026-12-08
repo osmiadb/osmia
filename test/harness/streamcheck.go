@@ -115,6 +115,9 @@ func sameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 	if spec.maxSizePerTenant > 0 {
 		want.HasMaxSizePerTenant, want.MaxSizePerTenantBytes = true, spec.maxSizePerTenant
 	}
+	// CREATE CONSUMER writes the Consumers of a Stream, which the checks of
+	// the Consumers compare (checkConsumerDefs).
+	want.Consumers = d.Consumers
 	if !reflect.DeepEqual(*d, want) {
 		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)
 	}
@@ -1161,7 +1164,8 @@ func (c *txChecker) checkStreamReads() error {
 // onlyStreamReads reports whether each statement of stmts reads a Stream.
 func onlyStreamReads(stmts []syntax.Statement) bool {
 	for _, s := range stmts {
-		if _, _, ok := streamRead(s); !ok {
+		_, consumers := consumerRead(s)
+		if _, _, ok := streamRead(s); !ok && !consumers {
 			return false
 		}
 	}

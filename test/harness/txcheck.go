@@ -83,6 +83,13 @@ func checkTransactions(ops []Op, commits []Commit) (*txChecker, error) {
 }
 
 func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN]string) (*txChecker, error) {
+	return checkRunTransactions(ops, commits, shardOf, nil)
+}
+
+// checkRunTransactions runs the checks of CheckTransactions on the history
+// ops and the commits of a run on the shards of shardOf, with the record of
+// the Consumers consumes, and returns the checker.
+func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]string, consumes []ConsumeRecord) (*txChecker, error) {
 	c := &txChecker{
 		ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, genRows: map[logentry.LSN][]genRow{}, numbers: map[logentry.LSN]map[string][]Value{},
@@ -90,12 +97,13 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 		matchedLSN: map[int]logentry.LSN{},
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
-		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(),
+		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), consumes: consumes,
 		boundSteps: map[logentry.LSN][]Step{}, nowOrigins: map[logentry.LSN][]Value{},
 	}
 	if err := c.readRequests(); err != nil {
 		return nil, err
 	}
+	c.readSettlements(consumes)
 	for _, cm := range commits {
 		if err := c.apply(cm); err != nil {
 			return nil, err
@@ -131,6 +139,9 @@ func checkTransactionsMulti(ops []Op, commits []Commit, shardOf map[logentry.LSN
 	if err := c.countScheduledScenes(); err != nil {
 		return nil, err
 	}
+	c.checkConsumerEnds()
+	c.checkConsumerReads()
+	c.countConsumerScenes()
 	return c, nil
 }
 
@@ -190,8 +201,12 @@ type txChecker struct {
 	violations []Violation
 	multiShard bool
 	shardOf    map[logentry.LSN]string
-	// streams holds what the checks of the Streams read (streamcheck.go).
-	streams *streamChecker
+	// streams holds what the checks of the Streams read (streamcheck.go),
+	// and consumers what the checks of the Consumers read, with the record
+	// of the Consumers consumes (consumercheck.go).
+	streams   *streamChecker
+	consumers *consumerChecker
+	consumes  []ConsumeRecord
 	// boundSteps holds the statements, with the names before the renames
 	// after its start put in place, of each commit of a transaction that
 	// ran across RENAME TO or RENAME COLUMN, and nowOrigins the values of
@@ -364,6 +379,9 @@ func (c *txChecker) apply(cm Commit) error {
 		}
 	}
 	if err := c.applyEvents(cm.LSN, batch, ch); err != nil {
+		return err
+	}
+	if err := c.applyConsumers(cm.LSN, batch, ch); err != nil {
 		return err
 	}
 	if err := c.model.apply(cm.LSN, ch); err != nil {
@@ -919,12 +937,13 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "creates the Stream %s with another definition than its statement: %v", name, err)
 		}
 	}
-	for id := range ch.streams {
-		if !slices.Contains(slices.Collect(maps.Values(ch.streamNames)), id) {
+	c.checkConsumerDefs(b, ch, add)
+	for id, d := range ch.streams {
+		if !slices.Contains(slices.Collect(maps.Values(ch.streamNames)), id) && !attachesConsumer(b, d) {
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
-	if ch.counter && len(b.created)+len(b.createdStreams) == 0 {
+	if ch.counter && len(b.created)+len(b.createdStreams)+len(b.createdConsumers) == 0 {
 		add("TX-2", "writes the id_counter, and no statement of the batch creates a table or a Stream")
 	}
 	if ch.system {
@@ -1369,6 +1388,10 @@ func (c *txChecker) observations(i int) ([]observation, error) {
 			// checkStreamReads checks the reads of the Streams.
 			continue
 		}
+		if _, consumers := consumerRead(s); consumers {
+			// checkConsumerReads checks the reads of the Consumers.
+			continue
+		}
 		spec, err := readOf(q)
 		if err != nil {
 			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
@@ -1444,7 +1467,8 @@ func (c *txChecker) checkOrders() {
 		res := results(op)
 		for j, s := range c.statements[i] {
 			q, ok := s.(*syntax.Query)
-			if _, _, stream := streamRead(s); !ok || stream || j >= len(res) {
+			_, consumers := consumerRead(s)
+			if _, _, stream := streamRead(s); !ok || stream || consumers || j >= len(res) {
 				continue
 			}
 			// observations reports a read of another form.
@@ -1776,6 +1800,14 @@ type entryChanges struct {
 	events []logentry.Mutation
 	// droppedObjects are the objects whose definitions the entry deletes.
 	droppedObjects []catalog.ObjectID
+	// consumers holds the definitions of the Consumers that the entry
+	// writes, consumerNames the Consumer of each name of the namespace
+	// public that it writes, and cstate the writes and the deletes of the
+	// keys of the state of the Consumers, and the ranges of them, in the
+	// order of the entry (consumercheck.go).
+	consumers     map[catalog.ObjectID]*catalog.Consumer
+	consumerNames map[string]catalog.ObjectID
+	cstate        []logentry.Mutation
 }
 
 // decode returns the changes of the entry e on the state of m.
@@ -1786,6 +1818,7 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 		entries: map[string]bool{}, entryValues: map[string][]byte{}, counters: map[string][]byte{}, rowIDCounters: map[string][]byte{},
 		seqs:    map[string][]byte{},
 		streams: map[catalog.ObjectID]*catalog.Stream{}, streamNames: map[string]catalog.ObjectID{},
+		consumers: map[catalog.ObjectID]*catalog.Consumer{}, consumerNames: map[string]catalog.ObjectID{},
 	}
 	var rowPuts []logentry.TablePut
 	for _, eff := range e.Mutations {
@@ -1806,6 +1839,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 					ch.tables[id] = d
 				case *catalog.Stream:
 					ch.streams[id] = d
+				case *catalog.Consumer:
+					ch.consumers[id] = d
 				default:
 					ch.system = true
 				}
@@ -1820,6 +1855,10 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				}
 				if ns == catalog.PublicID && target.Kind == catalog.KindStream {
 					ch.streamNames[name] = target.ID
+					continue
+				}
+				if ns == catalog.PublicID && target.Kind == catalog.KindConsumer {
+					ch.consumerNames[name] = target.ID
 					continue
 				}
 				if ns != catalog.PublicID || target.Kind != catalog.KindTable {
@@ -1844,6 +1883,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.seqs[string(eff.Key)] = eff.Value
 			case isStreamKey(eff.Key):
 				ch.events = append(ch.events, eff)
+			case isConsumerKey(eff.Key):
+				ch.cstate = append(ch.cstate, eff)
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
@@ -1851,6 +1892,9 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 			switch {
 			case isStreamKey(eff.Key):
 				ch.events = append(ch.events, eff)
+				continue
+			case isConsumerKey(eff.Key):
+				ch.cstate = append(ch.cstate, eff)
 				continue
 			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
 				ch.recordDeletes = append(ch.recordDeletes, eff.Key)
@@ -1867,6 +1911,10 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 		case logentry.TableDeleteRange:
 			if isStreamRange(eff) {
 				ch.events = append(ch.events, eff)
+				continue
+			}
+			if isConsumerRange(eff) {
+				ch.cstate = append(ch.cstate, eff)
 				continue
 			}
 			ch.ranges = append(ch.ranges, eff)

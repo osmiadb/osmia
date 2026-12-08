@@ -237,7 +237,7 @@ func engineScenes() Scenes {
 // counts, and writes when it ends without a kill.
 var batchScenes = slices.Concat([]string{
 	SceneRetried, SceneSerialized, SceneMergeWithOlderSnapshot, SceneReadAfterFailure,
-	SceneStreamFull, SceneStreamDropOldest, SceneStreamMaxAge, SceneStreamTenantQuota, SceneStreamSegment,
+	SceneStreamFull, SceneStreamDropOldest, SceneStreamMaxAge, SceneStreamTenantQuota, SceneStreamSegment, SceneStreamSegmentCompacted,
 }, ColumnarPortScenes, AlterPortScenes)
 
 // TxSceneNames are the names of the scenes of the load of batches and

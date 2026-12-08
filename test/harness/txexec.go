@@ -187,6 +187,10 @@ type batchRun struct {
 	// those that create a Stream.
 	created        map[string]*syntax.CreateTable
 	createdStreams map[string]*syntax.CreateStream
+	// createdConsumers holds the statements that create a Consumer, and
+	// alteredConsumers the ALTER CONSUMER statements, in their order.
+	createdConsumers map[string]*syntax.CreateConsumer
+	alteredConsumers []*syntax.AlterConsumer
 	// droppedStreams holds the names of the Streams that the statements
 	// drop.
 	droppedStreams map[string]bool
@@ -286,7 +290,7 @@ func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
 func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 	return &batchRun{
 		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, writes: map[rowRef]batchWrite{}, keyDeletes: map[string]bool{},
-		created: map[string]*syntax.CreateTable{}, createdStreams: map[string]*syntax.CreateStream{}, droppedStreams: map[string]bool{}, ids: anyVolatile{},
+		created: map[string]*syntax.CreateTable{}, createdStreams: map[string]*syntax.CreateStream{}, droppedStreams: map[string]bool{}, createdConsumers: map[string]*syntax.CreateConsumer{}, ids: anyVolatile{},
 		numbers: map[string][]Value{}, counters: map[string]bool{}, entries: map[string]bool{},
 		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
 		expectedRowIDs: map[string]uint64{},
@@ -641,6 +645,10 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			// checkStreamReads checks the reads of the Streams.
 			return nil, nil
 		}
+		if _, consumers := consumerRead(s); consumers {
+			// checkConsumerReads checks the reads of the Consumers.
+			return nil, nil
+		}
 		return b.read(s, params)
 	case *syntax.CreateTable:
 		name := s.Name.Name.Name
@@ -696,6 +704,21 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 	case *syntax.Emit, *syntax.TruncateStream, *syntax.Cancel:
 		// The checks of the Streams compare the events of the entry with
 		// these statements (streamcheck.go, schedcheck.go).
+		return nil, nil
+	case *syntax.Settle:
+		// The checks of the Consumers compare the moves of the events of the
+		// entry with these statements (consumercheck.go).
+		return nil, nil
+	case *syntax.CreateConsumer:
+		name := s.Name.Name.Name
+		if _, ok := b.ch.consumerNames[name]; !ok {
+			b.wrong = append(b.wrong, fmt.Sprintf("does not create the Consumer %s of its statement", name))
+			return nil, nil
+		}
+		b.createdConsumers[name] = s
+		return nil, nil
+	case *syntax.AlterConsumer:
+		b.alteredConsumers = append(b.alteredConsumers, s)
 		return nil, nil
 	case *syntax.DropTable:
 		name := s.Name.Name.Name

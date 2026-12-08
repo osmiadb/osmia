@@ -401,4 +401,44 @@ names {
   port: PORT_DEFECT
   description: "A redelivery counts against the in-flight limit of a Consumer on a shard and against `max_inflight_per_tenant`, as a first delivery does, so the deliveries stop when every place waits for a redelivery"
 }
+names {
+  name: "consumer_drops_expired_delivery"
+  port: PORT_DEFECT
+  description: "A delivery whose `ack_wait` passed ends as an `ACK` ends it, so its event leaves the Consumer with no `ACK` and is not delivered again"
+}
+names {
+  name: "consumer_redelivers_acked_event"
+  port: PORT_DEFECT
+  description: "An `ACK` makes its event wait for a redelivery that is due at once, as a `NAK` with a `DELAY` of 0 does, so the Consumer delivers an acknowledged event again"
+}
+names {
+  name: "consumer_delivers_out_of_order"
+  port: PORT_DEFECT
+  description: "A first delivery of an event of a tenant takes the newest event that it can take among the events that one read of the scan of the tenant holds, in place of the oldest"
+}
+names {
+  name: "consumer_ignores_ordering_key"
+  port: PORT_DEFECT
+  description: "A first delivery takes an event whose ordering key an event in process holds"
+}
+names {
+  name: "consumer_ignores_max_inflight"
+  port: PORT_DEFECT
+  description: "A first delivery of an event of a tenant does not check `max_inflight_per_tenant`"
+}
+names {
+  name: "consumer_starves_other_tenants"
+  port: PORT_DEFECT
+  description: "A decision of the deliveries goes on with the tenant that it delivered to while the tenant can take a delivery, in place of the next tenant"
+}
+names {
+  name: "consumer_ignores_dlq_max_size"
+  port: PORT_DEFECT
+  description: "The DLQ of a Consumer deletes no event for its `dead_letter_max_size`"
+}
+names {
+  name: "purge_keeps_consumer_state"
+  port: PORT_DEFECT
+  description: "`PURGE TENANT` keeps the state of each Consumer for the tenant: its events that wait, its events in process, and its DLQ"
+}
 retired: "reclaim_hold"

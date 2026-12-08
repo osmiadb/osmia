@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"syscall"
 	"time"
 
@@ -366,7 +367,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			res.Scenes[SceneColumnarByteChanged]++
 		}
 		stop, trace, made, err := l.life(ctx, i, life)
-		res.History = l.rec.history()
+		res.History, res.Consumes = l.rec.history(), l.rec.consumeHistory()
 		if err != nil {
 			return 0, fmt.Errorf("life %d: %w", i, err)
 		}
@@ -458,7 +459,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		return jumps, err
 	}
 	if ops, oerr := Ops(res.History); oerr == nil {
-		res.Violations = append(res.Violations, CheckOutputLeaks(ops, l.logLines)...)
+		res.Violations = append(res.Violations, checkOutputLeaks(ops, res.Consumes, l.logLines)...)
 	}
 	return jumps, nil
 }
@@ -691,11 +692,20 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 			defer func() { err = errors.Join(err, stop()) }()
 		}
 	}
+	var forward func()
 	if len(life.clock) > 0 {
 		c := &serverClock{control: p.control, jumps: life.clock}
 		l.rec.mu.Lock()
 		l.rec.at = c.at
 		l.rec.mu.Unlock()
+		var once sync.Once
+		forward = func() {
+			once.Do(func() {
+				l.rec.mu.Lock()
+				defer l.rec.mu.Unlock()
+				c.forward(consumerJump)
+			})
+		}
 		defer func() {
 			l.rec.mu.Lock()
 			l.rec.at = nil
@@ -731,7 +741,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 	if life.cut != cutNone {
 		workers = l.plan.withCuts(l.run.seed, life.cut)
 	}
-	if err := runTxWorkers(ctx, p.addr, 0, workers, l.rec); err != nil {
+	if err := runLoadWorkers(ctx, p.addr, 0, workers, l.run.seed, l.rec, forward); err != nil {
 		return 0, err
 	}
 	if life.cut != cutNone && !cutLanded(l.rec.history(), life.cut) {
@@ -868,10 +878,11 @@ type serverClock struct {
 	jumps []clockJump
 	// now is the time of the clock after the last jump, or zero before the
 	// first. Before the first jump, the clock of the server is the clock of
-	// the operating system.
-	now  time.Time
-	made int
-	err  error
+	// the operating system. high is the latest time of the clock so far, from
+	// which the leader time does not go back.
+	now, high time.Time
+	made      int
+	err       error
 }
 
 // at makes the jumps that are due after the event number events of the
@@ -885,6 +896,9 @@ func (c *serverClock) at(events int) {
 		if base.IsZero() {
 			base = clock.Real{}.Now()
 		}
+		if base.After(c.high) {
+			c.high = base
+		}
 		res, err := c.control.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: base.Add(j.By).UTC().Format(time.RFC3339Nano)})
 		if err != nil {
 			c.err = fmt.Errorf("make the jump of the clock by %s after event %d: %w", j.By, j.At, err)
@@ -894,8 +908,35 @@ func (c *serverClock) at(events int) {
 			c.err = fmt.Errorf("read the time of the clock after a jump: %w", err)
 			return
 		}
+		if c.now.After(c.high) {
+			c.high = c.now
+		}
 		c.made++
 	}
+}
+
+// forward moves the clock of the server to d after the latest time of the
+// clock so far, after which the leader time moves by d too, and stops it
+// there. It does not count as a jump of the plan. The caller holds the mutex
+// of the recorder. An error stays in c.err.
+func (c *serverClock) forward(d time.Duration) {
+	if c.err != nil {
+		return
+	}
+	base := c.high
+	if c.now.IsZero() {
+		base = clock.Real{}.Now()
+	}
+	res, err := c.control.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: base.Add(d).UTC().Format(time.RFC3339Nano)})
+	if err != nil {
+		c.err = fmt.Errorf("move the clock forward by %s for the Consumers: %w", d, err)
+		return
+	}
+	if c.now, err = time.Parse(time.RFC3339Nano, res.Now); err != nil {
+		c.err = fmt.Errorf("read the time of the clock after a move forward: %w", err)
+		return
+	}
+	c.high = c.now
 }
 
 // clockScenes returns the scenes of the jumps of the clock made: a jump

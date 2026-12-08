@@ -264,6 +264,7 @@ func extreme(vs []Value, sign int) Value {
 func (c *txChecker) serialRequest(s SerialStep) Request {
 	req := c.serialValues(s)
 	req.Steps = slices.DeleteFunc(slices.Clone(req.Steps), func(st Step) bool { return serialLeftOut(st.SQL) })
+	req.Settlements = nil
 	return req
 }
 

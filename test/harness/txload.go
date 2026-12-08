@@ -26,7 +26,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // The load of a server sends batches and queries from a seed through the
@@ -91,11 +90,14 @@ import (
 //     and RETURNING (queryload.go), and a request on the tables of the rules
 //     of the tables: unique constraints, CHECK constraints, generated
 //     columns, AUTO_INCREMENT keys, indexes, and links, with paths,
-//     ARRAY(<query>), and IN (<query>) (tableload.go), and a request on the
-//     tables whose definitions ALTER TABLE changes (alterload.go).
+//     ARRAY(<query>), and IN (<query>) (tableload.go), a request on the
+//     tables whose definitions ALTER TABLE changes (alterload.go), and a
+//     request on the Streams of the Consumers (consumerload.go).
 //
 // One more worker, the worker of the changes, changes the definitions of
-// those tables while the other workers run (alterload.go).
+// those tables while the other workers run (alterload.go). The workers of
+// the Consumers take the events of the Consumers with Consume, and settle
+// them, while the other workers run (consumerworker.go).
 //
 // About a third of the batches go as an interactive transaction instead
 // (interactive.go): the same statements, one at a time on a stream of
@@ -259,8 +261,10 @@ type txOp struct {
 	appends         []AppendBatch
 	badRow          *BadRow
 	percentileProbe bool
-	// emits are the structured EmitMutations of a batch.
-	emits []Emit
+	// emits are the structured EmitMutations of a batch, and settlements
+	// its structured Settlements.
+	emits       []Emit
+	settlements []Settlement
 	// sched, when it is not nil, is what the client sets in the request at
 	// its send, and keeps of its answer (schedload.go).
 	sched *schedFill
@@ -392,6 +396,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	ddlSteps = append(ddlSteps, ruleCreateSteps()...)
 	ddlSteps = append(ddlSteps, createAppendOnlySteps()...)
 	ddlSteps = append(ddlSteps, createStreamSteps()...)
+	ddlSteps = append(ddlSteps, consumerCreateSteps()...)
 	ddlSteps = append(ddlSteps, alterCreateSteps()...)
 
 	var sharedSteps []Step
@@ -435,6 +440,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		events := seed.Rand(streamEvents + uint64(w))
 		sched := seed.Rand(streamScheduled + uint64(w))
 		alters := seed.Rand(streamAlters + uint64(w))
+		cons := seed.Rand(streamConsumers + uint64(w))
 		tw := txWorker{entry: EntryGRPC}
 		if rng.IntN(2) == 1 {
 			tw.entry = EntryHTTPJSON
@@ -483,6 +489,9 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 			if alters.IntN(altOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.altOp(alters))
 			}
+			if cons.IntN(consumerOpOneIn) == 0 {
+				tw.ops = append(tw.ops, p.consumerOp(cons))
+			}
 			op := p.next(rng, created)
 			if rng.IntN(100) < 3 {
 				op.limit = time.Duration(1 + rng.Int64N(int64(2*time.Millisecond)))
@@ -504,6 +513,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	l.workers = append(l.workers, txWorker{entry: EntryGRPC, ops: p.alterPlan(seed.Rand(streamAlterPlan))})
 	p.addStreamOps(seed.Rand(streamStreamShape), &l)
 	p.addSchedOps(seed.Rand(streamScheduledShape), &l)
+	p.addConsumerOps(seed.Rand(streamConsumerShape), &l)
 	if len(l.workers) >= 2 && seed.Rand(streamBitmapMemProbe).IntN(bitmapMemProbeOneIn) == 0 {
 		// Place the bitmap working-memory probe mid-stream on worker 0 so it
 		// overlaps concurrent worker requests cleanly without stalling TestShortRun.
@@ -1006,7 +1016,7 @@ func (l txLoad) finalReads() []txOp {
 	for _, name := range slices.Concat([]string{markerTable, tenantMarkerTable}, l.tables, l.dropped, l.tenantTables) {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
 	}
-	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), finalAppendReads(), streamFinalReads(l.tenants), altFinalReads())
+	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), finalAppendReads(), streamFinalReads(l.tenants), altFinalReads(), consumerFinalReads(consumerTenants(l.tenants)))
 }
 
 // serverClient sends the requests of the load to a server through one entry
@@ -1104,7 +1114,11 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if err != nil {
 			return nil, err
 		}
-		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), Appends: appends, Emits: protoEmits(req.Emits)}
+		settlements, err := protoSettlements(req.Settlements)
+		if err != nil {
+			return nil, err
+		}
+		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), Appends: appends, Emits: protoEmits(req.Emits), Settlements: settlements}
 		for _, s := range req.Steps {
 			params, err := protoValues(s.Params)
 			if err != nil {
@@ -1405,6 +1419,7 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		BadRow:            p.badRow,
 		PercentileProbe:   p.percentileProbe,
 		Emits:             p.emits,
+		Settlements:       p.settlements,
 		Straddle:          p.straddle,
 		Planned:           p.planned && p.straddle == "",
 		FailsWith:         p.failsWith,
@@ -1722,19 +1737,4 @@ func requestEnd(res *Response, sendErr error, cut, probe, pageProbe, bitmapMemPr
 		end.Error = sendErr.Error()
 	}
 	return end, nil
-}
-
-// runTxWorkers runs the workers of the load against the server at addr, in
-// the life life, and waits for them. The workers start together, so that
-// their requests overlap.
-func runTxWorkers(ctx context.Context, addr string, life int, workers []txWorker, rec *recorder) error {
-	errs := make([]error, len(workers))
-	begin := make(chan struct{})
-	calls := testworkers.Start(len(workers), func(w int) error {
-		<-begin
-		errs[w] = sendAll(ctx, addr, workers[w].entry, life, w, workers[w].ops, rec)
-		return nil
-	})
-	close(begin)
-	return errors.Join(append(errs, calls.Wait())...)
 }

@@ -396,6 +396,8 @@ type recorder struct {
 	// at, when it is not nil, runs after each event, with the number of the
 	// events so far. It runs with mu held.
 	at func(events int)
+	// consumes are the records of the Consumers (consumerworker.go).
+	consumes []ConsumeRecord
 }
 
 // add records ev at the end of the history. It runs with mu held.

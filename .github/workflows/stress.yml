@@ -52,6 +52,10 @@ jobs:
         include:
           - part: units
             kind: race-rest
+          - part: units-storage
+            kind: race-rest
+          - part: units-adjudicator
+            kind: race-rest
           - part: recovery
             kind: race-rest
           - part: harness-a
@@ -110,9 +114,27 @@ jobs:
             go run ./tools/stress -budget "$budget" -deadline "$deadline" -- -cpu 1,4 -shuffle=on "$@" 2>&1 | tee -a "$output"
           }
           case "${{ matrix.part }}" in
+            # The package tests run in three parts. A pass of all of them
+            # with -count=5 took more than the 40 minutes of the job: the
+            # ci.yml job race (rest), which runs each package once with
+            # -cpu 4, took 2,009 seconds of package time at dbe6125e, against
+            # 743 seconds at 81d53316. internal/adjudicator took 830 of them,
+            # internal/storage/columnar 301, and the other packages of
+            # internal/storage 310. So units-storage runs internal/storage,
+            # units-adjudicator runs internal/adjudicator, and units runs the
+            # rest. Move a package between units and units-storage when a
+            # part nears the deadline.
             units)
-              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$')
+              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$')
               stress 13m 25m -race -count=5 -tags osmiatest $packages ;;
+            units-storage)
+              stress 13m 25m -race -count=5 -tags osmiatest ./internal/storage/... ;;
+            # One run of internal/adjudicator with the race detector takes
+            # about 14 minutes on a runner, so a pass runs it once with each
+            # -cpu, -count=1 and not 5, and the part has the deadline of the
+            # conformance parts with the race detector.
+            units-adjudicator)
+              stress 12m 35m -race -count=1 -tags osmiatest ./internal/adjudicator ;;
             recovery)
               stress 12m 25m -race -count=5 -tags osmiatest ./test/recovery ;;
             # With -cpu 1,4 -race and -seed=new, each pass draws fresh random

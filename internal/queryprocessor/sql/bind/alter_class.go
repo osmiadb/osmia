@@ -31,7 +31,7 @@ func actionClass(a syntax.AlterAction) (alterClass, bool) {
 	switch a {
 	case syntax.AlterAddColumn, syntax.AlterSetDataType:
 		return 0, false
-	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterRebuildConstraint:
+	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterAddLink:
 		return background, true
 	}
 	return immediate, true

@@ -10,9 +10,31 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
+// CreateType writes the definition of the new nominal type nt and its name
+// name in the namespace ns. full is the name of nt with its namespace.
+func CreateType(tx Txn, ns catalog.ObjectID, name, full string, nt *catalog.NominalType) error {
+	target, err := catalog.EncodeNameTarget(nt.Object())
+	if err != nil {
+		return err
+	}
+	if err := putDefinition(tx, nt, full); err != nil {
+		return err
+	}
+	tx.Put(catalog.NameKey(ns, name), target)
+	return nil
+}
+
+// DropType removes the name name of the nominal type id in the namespace ns
+// and its definition. It fails with DEPENDENTS_EXIST when any table column
+// still uses the type.
+func DropType(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID) error {
+	return dropType(tx, droppedType{ns: ns, name: name, full: full, id: id}, "DROP TYPE")
+}
+
 // CreateTable writes the definition of the new table t, its name name in
-// the namespace ns, and the definition of each table that a link of t points
-// to, with the links of t. full is the name of t with its namespace.
+// the namespace ns, the definition of each table that a link of t points
+// to, with the links of t, and each nominal type that a column of t uses.
+// full is the name of t with its namespace.
 func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Table) error {
 	target, err := catalog.EncodeNameTarget(t.Object())
 	if err != nil {
@@ -22,7 +44,10 @@ func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Tabl
 		return err
 	}
 	tx.Put(catalog.NameKey(ns, name), target)
-	return linkTargets(tx, t, full)
+	if err := linkTargets(tx, t, full); err != nil {
+		return err
+	}
+	return addTableTypeUsers(tx, t, full)
 }
 
 // putDefinition writes d, the definition of the object name, which a

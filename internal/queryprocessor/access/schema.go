@@ -80,6 +80,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 		}
 	}
 	tables := make([]droppedTable, 0, len(objects))
+	var types []droppedType
 	for _, o := range objects {
 		switch o.target.Kind {
 		case catalog.KindStream:
@@ -93,9 +94,10 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			continue
 		case catalog.KindTable:
 		case catalog.KindType:
-			return dberr.New(reasons.Unimplemented, "this server does not drop nominal types in DROP SCHEMA")
+			types = append(types, droppedType{ns: id, name: o.name, full: name + "." + o.name, id: o.target.ID})
+			continue
 		case catalog.KindNamespace:
-			return fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only tables, streams, and consumers", id, o.name, o.target.Kind)
+			return fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, streams, and consumers", id, o.name, o.target.Kind)
 		}
 		d, found, err := catalog.Get(unnamed(tx)).Descriptor(o.target.ID)
 		if err != nil {
@@ -112,6 +114,14 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 	}
 	if err := dropTables(tx, tables, "DROP SCHEMA"); err != nil {
 		return err
+	}
+	for _, dt := range types {
+		if err := dropType(tx, dt, "DROP SCHEMA"); err != nil {
+			return err
+		}
+		if err := acct.Pass(0); err != nil {
+			return err
+		}
 	}
 	tx.Delete(catalog.NameKey(catalog.NoNamespace, name))
 	tx.Delete(catalog.DescriptorKey(id))

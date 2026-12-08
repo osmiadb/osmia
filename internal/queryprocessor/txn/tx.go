@@ -185,6 +185,14 @@ type Tx struct {
 	columnUses []columnUse
 	usedParts  map[usedPart]struct{}
 	written    map[catalog.ObjectID]*columnsWritten
+	// linkUses holds the table-level LINKs that the statements of tx
+	// traversed or checked, in the order of their first uses, and usedLinks
+	// the same as a set.
+	linkUses  []linkUse
+	usedLinks map[usedLink]struct{}
+	// ddlChecks holds end-of-DDL-transaction checks registered by DDL
+	// statements, run before commit against the transaction's catalog.
+	ddlChecks []ddlCheck
 	// record is the mark of the record of the idempotency key of tx, or
 	// nil when tx has no key. response gives the response of the record
 	// when the commit completes the results of tx, or is nil.
@@ -1020,6 +1028,67 @@ func (t *Tx) Require(p Precondition) {
 // table.
 func (t *Tx) UseTable(id catalog.ObjectID, schema, object string) {
 	t.use(id, ReadName{Schema: schema, Object: object})
+}
+
+// UseType records that a statement of t used the nominal type id, whose
+// namespace has the name schema, and which has the name object. The commit of
+// t conflicts when an entry after the snapshot of t dropped the type and t
+// wrote. The conflict names the type (objectType="type",
+// objectName="<schema>.<object>").
+func (t *Tx) UseType(id catalog.ObjectID, schema, object string) {
+	t.use(id, ReadName{ObjectType: "type", Schema: schema, Object: object})
+}
+
+// UseLink records that a statement of t traversed or checked the table-level
+// LINK link on table table, whose short table name is tableShort and link name
+// is linkName. When t wrote and a commit after the snapshot dropped the link,
+// BuildAgain conflicts naming the link (objectType="link",
+// objectName="<tableShort>.<linkName>").
+func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableShort, linkName string) {
+	k := usedLink{table: table, link: link}
+	if _, ok := t.usedLinks[k]; ok {
+		return
+	}
+	if t.usedLinks == nil {
+		t.usedLinks = map[usedLink]struct{}{}
+	}
+	t.usedLinks[k] = struct{}{}
+	t.linkUses = append(t.linkUses, linkUse{
+		step:       t.step,
+		table:      table,
+		link:       link,
+		tableShort: tableShort,
+		linkName:   linkName,
+	})
+}
+
+// ddlCheck is an end-of-DDL-transaction validation registered by a DDL
+// statement.
+type ddlCheck struct {
+	step int
+	fn   func(catalog.Reader) error
+}
+
+// DeferDDLCheck registers fn to run at the end of a DDL transaction against
+// the transaction's final catalog view before committing.
+func (t *Tx) DeferDDLCheck(fn func(catalog.Reader) error) {
+	t.ddlChecks = append(t.ddlChecks, ddlCheck{step: t.step, fn: fn})
+}
+
+// RunDDLChecks runs all deferred DDL checks in registration order against
+// t.Catalog(). If a check fails, it returns the step that registered it and
+// its error.
+func (t *Tx) RunDDLChecks() (int, error) {
+	if len(t.ddlChecks) == 0 {
+		return 0, nil
+	}
+	c := t.Catalog()
+	for _, chk := range t.ddlChecks {
+		if err := chk.fn(c); err != nil {
+			return chk.step, err
+		}
+	}
+	return 0, nil
 }
 
 // use records that a statement of t used the definition of the object id,

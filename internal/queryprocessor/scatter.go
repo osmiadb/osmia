@@ -640,7 +640,10 @@ func (b *metaBindView) Inserted(*catalog.Table, []types.Value) { b.mv.wroteOnce(
 func (b *metaBindView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
 	return nil, nil, false
 }
-func (b *metaBindView) UseTable(catalog.ObjectID, string, string) {}
+func (b *metaBindView) UseTable(catalog.ObjectID, string, string)                {}
+func (b *metaBindView) UseType(catalog.ObjectID, string, string)                 {}
+func (b *metaBindView) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
+func (b *metaBindView) DeferDDLCheck(func(catalog.Reader) error)                 {}
 func (b *metaBindView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
@@ -1891,7 +1894,10 @@ func (mv *MultiView) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn fun
 
 func (mv *MultiView) Tenant() tenant.ID                         { return mv.acct.Request().Tenant() }
 func (mv *MultiView) Time() time.Time                           { return mv.meta.taken }
-func (mv *MultiView) UseTable(catalog.ObjectID, string, string) {}
+func (mv *MultiView) UseTable(catalog.ObjectID, string, string)                {}
+func (mv *MultiView) UseType(catalog.ObjectID, string, string)                 {}
+func (mv *MultiView) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
+func (mv *MultiView) DeferDDLCheck(func(catalog.Reader) error)                 {}
 
 // UseColumns records nothing: a query does not commit.
 func (mv *MultiView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {

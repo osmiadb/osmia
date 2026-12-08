@@ -17,7 +17,10 @@ type usedColumns struct {
 	tables int
 }
 
-func (u *usedColumns) UseTable(catalog.ObjectID, string, string) { u.tables++ }
+func (u *usedColumns) UseTable(catalog.ObjectID, string, string)                { u.tables++ }
+func (u *usedColumns) UseType(catalog.ObjectID, string, string)                 {}
+func (u *usedColumns) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
+func (u *usedColumns) DeferDDLCheck(func(catalog.Reader) error)                 {}
 
 func (u *usedColumns) UseColumns(def *catalog.Table, schema, object string, use txn.ColumnUse) {
 	if schema != "public" || object != "t" || def.ID != 7 {

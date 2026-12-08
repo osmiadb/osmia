@@ -60,7 +60,7 @@ var counterPrefix = func() []byte {
 // CounterLimit returns the highest number of the counter of the
 // AUTO_INCREMENT column col: the largest value of its type, INT64 or UINT64.
 func CounterLimit(col catalog.Column) uint64 {
-	if col.Type.Kind() == types.Int64 {
+	if col.Type.ValueType().Kind() == types.Int64 {
 		return math.MaxInt64
 	}
 	return math.MaxUint64
@@ -69,7 +69,7 @@ func CounterLimit(col catalog.Column) uint64 {
 // Number returns the value of the AUTO_INCREMENT column col for the number n
 // of its counter, which is at most CounterLimit of col.
 func Number(col catalog.Column, n uint64) types.Value {
-	if col.Type.Kind() == types.Int64 {
+	if col.Type.ValueType().Kind() == types.Int64 {
 		return types.Int64Value(int64(n))
 	}
 	return types.Uint64Value(n)
@@ -82,7 +82,7 @@ func Raises(col catalog.Column, v types.Value) (uint64, bool) {
 	switch {
 	case v.IsNull():
 		return 0, false
-	case col.Type.Kind() == types.Int64:
+	case col.Type.ValueType().Kind() == types.Int64:
 		n := v.AsInt64()
 		return uint64(n), n > 0
 	}

@@ -2,6 +2,7 @@ package bind
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -16,7 +17,7 @@ import (
 // of equality on a scalar, so it takes no BOOL and no Array, and the TIME
 // INDEX already orders the rows by its column.
 func appendOnlyIndex(t *catalog.Table, col catalog.Column, full string) error {
-	switch k := col.Type.Kind(); {
+	switch k := col.Type.ValueType().Kind(); {
 	case k == types.Bool || k == types.Array:
 		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the index on the column %s of the Append-Only table %s has the type %s; an index of an Append-Only table takes a scalar with an order other than BOOL", col.Name, full, col.Type))
@@ -54,9 +55,13 @@ func (*binder) indexes(t *catalog.Table, s *syntax.CreateTable, full string) err
 				return err
 			}
 		}
-		if _, dup := t.IndexOf(col.ID); dup {
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s already declares INDEX (%s)", full, col.Name))
+		if idx := slices.IndexFunc(t.Indexes, func(e catalog.Index) bool { return e.Column == col.ID }); idx >= 0 {
+			if t.Indexes[idx].Explicit {
+				//msgcheck:allow the names of a column and a table are allowed in an error
+				return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s already declares INDEX (%s)", full, col.Name))
+			}
+			t.Indexes[idx].Explicit = true
+			continue
 		}
 		if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == col.ID {
 			//msgcheck:allow the names of a column and a table are allowed in an error

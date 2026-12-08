@@ -562,6 +562,9 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 		}
 		results[i] = res
 	}
+	if step, err := tx.RunDDLChecks(); err != nil {
+		return nil, AtStep(step, err)
+	}
 	b.appended = make([]uint64, len(b.appends))
 	for i, a := range b.appends {
 		n, err := appendRows(tx, b.appendStep(i), a, lead)

@@ -38,6 +38,8 @@ func (b *binder) addOrRebuild(s *syntax.AlterTable, a *AlterTable) error {
 		return b.checkConstraints(a.Def, decl, a.Full)
 	case syntax.AlterRebuildIndex:
 		return rebuildIndex(s, a)
+	case syntax.AlterAddLink:
+		return b.addTableLink(a.Def, s.Link, nil, s.Name.Name.Name, a.Full, map[uint64]int{}, a)
 	}
 	return rebuildConstraint(s, a)
 }

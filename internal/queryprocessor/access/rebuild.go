@@ -186,6 +186,11 @@ func addsLink(old, def *catalog.Table) bool {
 			return true
 		}
 	}
+	for _, l := range def.IncomingTableLinks {
+		if !slices.ContainsFunc(old.IncomingTableLinks, func(o catalog.IncomingTableLink) bool { return o.Table == l.Table && o.Link == l.Link }) {
+			return true
+		}
+	}
 	return false
 }
 

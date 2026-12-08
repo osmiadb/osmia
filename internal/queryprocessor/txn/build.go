@@ -125,7 +125,14 @@ type DefinitionChanged struct {
 }
 
 func (e DefinitionChanged) Error() string {
-	return fmt.Sprintf("the definition of the table %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", e.Read.Name.Schema, e.Read.Name.Object)
+	n := e.Read.Name
+	switch n.ObjectType {
+	case "type":
+		return fmt.Sprintf("the definition of the type %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
+	case "link":
+		return fmt.Sprintf("the definition of the link %s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Object)
+	}
+	return fmt.Sprintf("the definition of the table %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
 }
 
 // ColumnUse is the use of the columns of one table by a statement, by
@@ -364,6 +371,60 @@ func (t *Tx) changedUse(c catalog.Reader) (Conflicted, bool, error) {
 		}
 		if !has || !kept && u.changed(def.Columns[pos]) {
 			return t.definitionRead(u.table, u.step), true, nil
+		}
+	}
+	return Conflicted{}, false, nil
+}
+
+// usedLink identifies one table-level LINK used by a transaction.
+type usedLink struct {
+	table catalog.ObjectID
+	link  catalog.LinkID
+}
+
+// linkUse records the first statement that traversed or checked a table-level
+// LINK.
+type linkUse struct {
+	step       int
+	table      catalog.ObjectID
+	link       catalog.LinkID
+	tableShort string
+	linkName   string
+}
+
+// changedLinks returns the conflict of the first table-level LINK used by a
+// statement of t that no longer exists in catalog c, and false when every used
+// link still exists.
+func (t *Tx) changedLinks(c catalog.Reader) (Conflicted, bool, error) {
+	for _, lu := range t.linkUses {
+		d, found, err := c.Descriptor(lu.table)
+		if err != nil {
+			return Conflicted{}, false, err
+		}
+		def, ok := d.(*catalog.Table)
+		if !found || !ok {
+			return Conflicted{
+				Step:   lu.step,
+				InStep: lu.step >= 0,
+				Named:  true,
+				Name: ReadName{
+					Definition: true,
+					ObjectType: "link",
+					Object:     lu.tableShort + "." + lu.linkName,
+				},
+			}, true, nil
+		}
+		if _, has := def.LinkByID(lu.link); !has {
+			return Conflicted{
+				Step:   lu.step,
+				InStep: lu.step >= 0,
+				Named:  true,
+				Name: ReadName{
+					Definition: true,
+					ObjectType: "link",
+					Object:     lu.tableShort + "." + lu.linkName,
+				},
+			}, true, nil
 		}
 	}
 	return Conflicted{}, false, nil

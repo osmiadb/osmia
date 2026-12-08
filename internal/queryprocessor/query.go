@@ -688,6 +688,15 @@ func (q *queryRead) Time() time.Time { return q.snapshot.entry.Taken }
 // UseTable records nothing, because a query does not commit.
 func (q *queryRead) UseTable(catalog.ObjectID, string, string) {}
 
+// UseType records nothing, because a query does not commit.
+func (q *queryRead) UseType(catalog.ObjectID, string, string) {}
+
+// UseLink records nothing, because a query does not commit.
+func (q *queryRead) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
+
+// DeferDDLCheck records nothing, because a query does not run DDL.
+func (q *queryRead) DeferDDLCheck(func(catalog.Reader) error) {}
+
 // UseColumns records nothing: a query does not commit.
 func (q *queryRead) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }

@@ -189,7 +189,10 @@ func (m *pageTestTxn) Inserted(*catalog.Table, []types.Value)                {}
 func (m *pageTestTxn) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
 	return nil, nil, false
 }
-func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string)             {}
+func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string)                         {}
+func (m *pageTestTxn) UseType(catalog.ObjectID, string, string)                          {}
+func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string)          {}
+func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                          {}
 func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error                         { return nil }

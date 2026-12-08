@@ -73,6 +73,22 @@ type LinkColumn struct {
 	PKIdx int
 }
 
+// DirectLocalPos returns the local column position in the origin table when lc
+// is a 1-hop PK-shortcut link column whose nullability cannot diverge from
+// that local column (no other constituent column of the link is Nullable).
+func (lc *LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
+	if lc == nil || lc.RelOffset != relOffset || len(lc.Hops) != 1 || !lc.PKShortcut {
+		return 0, false
+	}
+	hop := lc.Hops[0]
+	for i, cp := range hop.ColPos {
+		if i != lc.PKIdx && hop.OriginDef.Columns[cp].Type.Nullable() {
+			return 0, false
+		}
+	}
+	return hop.ColPos[lc.PKIdx], true
+}
+
 // PathPrefetch describes an unconditional LINK path read made when evaluating
 // an expression, used by the executor to batch-prefetch distinct target keys
 // in ascending KV key order for finalized output rows.

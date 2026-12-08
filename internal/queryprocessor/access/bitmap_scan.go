@@ -91,8 +91,29 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 		return fmt.Errorf("bitmap scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}
 	// Source table without bitmap indexes (e.g., PK-prefix LINK cross-link WHERE):
-	// pull back small targets into PK-prefix spans or stream table_row lazily.
+	// handle OrderByPK via ScanPage (with 0-bitmap lazy probes) or pull back small
+	// targets into PK-prefix spans / stream table_row lazily.
 	if !HasBitmapIndexes(t.Def) {
+		if opts.OrderByPK {
+			rng := opts.PKRange
+			rng.Key = Key{Kind: PrimaryKey}
+			src := opts.PKSource
+			if src == nil {
+				src = opts.RowSource
+			}
+			_, err := ScanPage(tx, acct, t, rng, src, PageScanOptions{
+				Reverse:   opts.OrderPKDesc,
+				LazyLinks: opts.LazyLinks,
+				ScanLimit: PageScanNoLimit,
+			}, func(row Row, size int) (PageAction, error) {
+				more, err := fn(row, size)
+				if err != nil || !more {
+					return PageStop, err
+				}
+				return PageContinue, nil
+			})
+			return err
+		}
 		return scanNoBitmapCrossLink(tx, acct, t, opts, fn)
 	}
 	if opts.OrderByPK {
@@ -207,7 +228,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 				ScanLimit:    PageScanNoLimit,
 				OrderSource:  oc.Source,
 				RowSource:    opts.RowSource,
-			}, nil, st.probes, func(row Row, size int) (PageAction, error) {
+			}, nil, st.probes, 0, func(row Row, size int) (PageAction, error) {
 				more, err := fn(row, size)
 				if err != nil || !more {
 					return PageStop, err
@@ -215,6 +236,9 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 				return PageContinue, nil
 			})
 			return err
+		}
+		if len(opts.OrderBy) >= 2 {
+			return streamLazyMultiOrderBy(tx, acct, t, kt, opts, st.probes, fetchAndEmit)
 		}
 		return streamLazyLinkOrigin(tx, acct, t, kt, st.probes, fetchAndEmit, fn)
 	}
@@ -468,12 +492,10 @@ func ScanBitmapPage(tx ReverseTxn, acct *account.Statement, t Table, opts Bitmap
 		}
 		lazyProbes = st.probes
 	}
-	res, err := scanBitmapPageWithProbes(tx, acct, t, opts, whereBM, lazyProbes, fn)
-	res.ScannedBytes += extraBytes
-	return res, err
+	return scanBitmapPageWithProbes(tx, acct, t, opts, whereBM, lazyProbes, extraBytes, fn)
 }
 
-func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, lazyProbes []*lazyLinkProbe, fn func(row Row, size int) (PageAction, error)) (BitmapPageResult, error) {
+func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, lazyProbes []*lazyLinkProbe, initialScannedBytes int64, fn func(row Row, size int) (PageAction, error)) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}
@@ -527,7 +549,7 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 	}
 	byRowID := cover != nil && !cover.pk && opts.Boundary == nil
 
-	var res BitmapPageResult
+	res := BitmapPageResult{ScannedBytes: initialScannedBytes}
 	var extraNullBM *bitmap.RoaringBitmap
 	if opts.ExtraNullWhere != nil {
 		enRes, err := EvalBitmap(tx, acct, t, opts.ExtraNullWhere)
@@ -770,6 +792,7 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 				}
 				res.ScannedBytes += g.groupBytes
 				processedUnits++
+				res.LastScannedRow = nil
 				res.LastScannedOrderValue = g.orderVal
 				res.HasLastOrderValue = true
 				return acct.Pass(int(g.groupBytes))
@@ -832,16 +855,19 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 				total := g.groupBytes + skippedMapBytes
 				res.ScannedBytes += total
 				processedUnits++
+				res.LastScannedRow = nil
 				res.LastScannedOrderValue = g.orderVal
 				res.HasLastOrderValue = true
 				return acct.Pass(int(total))
 			}
 
-			for ti, tie := range ties {
+			groupCharged := false
+			for _, tie := range ties {
 				if len(lazyProbes) > 0 {
+					var probeBytes int64
 					matched := true
 					for _, p := range lazyProbes {
-						ok, err := p.probeRowID(tx, acct, tie.rowID, nil, &res.ScannedBytes)
+						ok, err := p.probeRowID(tx, acct, tie.rowID, nil, &probeBytes)
 						if err != nil {
 							return err
 						}
@@ -851,8 +877,66 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 						}
 					}
 					if !matched {
+						if mode == PageLookahead {
+							if err := markGroupOCC(g.encVal); err != nil {
+								return err
+							}
+							if tie.mapKey != nil {
+								if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
+									return err
+								}
+							}
+							continue
+						}
+						rowKey := make([]byte, len(rowPrefix)+len(tie.pkBytes))
+						copy(rowKey, rowPrefix)
+						copy(rowKey[len(rowPrefix):], tie.pkBytes)
+						rowVal, found, err := tx.Lookup(rowKey)
+						if err != nil {
+							return err
+						}
+						if !found {
+							return fmt.Errorf("bitmap page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
+						}
+						entryBytes := tie.mapBytes + probeBytes + int64(len(rowKey)+len(rowVal))
+						if !groupCharged {
+							entryBytes += g.groupBytes + skippedMapBytes
+						}
+						if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
+							if groupCharged {
+								if err := markGroupOCC(g.encVal); err != nil {
+									return err
+								}
+							}
+							res.HasMore = true
+							res.CutOff = true
+							stopped = true
+							return errPageStop
+						}
+						if err := markGroupOCC(g.encVal); err != nil {
+							return err
+						}
+						if tie.mapKey != nil {
+							if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
+								return err
+							}
+						}
+						groupCharged = true
+						processedUnits++
+						res.ScannedBytes += entryBytes
+						if err := acct.Pass(int(entryBytes)); err != nil {
+							return err
+						}
+						values, _, err := t.DecodeRowWithID(rowKey, rowVal)
+						if err != nil {
+							return err
+						}
+						res.LastScannedRow = values
+						res.LastScannedOrderValue = g.orderVal
+						res.HasLastOrderValue = true
 						continue
 					}
+					res.ScannedBytes += probeBytes
 				}
 				if mode == PageLookahead {
 					if err := markGroupOCC(g.encVal); err != nil {
@@ -889,11 +973,11 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 				}
 
 				entryBytes := tie.mapBytes + int64(rowSize)
-				if ti == 0 {
+				if !groupCharged {
 					entryBytes += g.groupBytes + skippedMapBytes
 				}
 				if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
-					if ti > 0 {
+					if groupCharged {
 						if err := markGroupOCC(g.encVal); err != nil {
 							return err
 						}
@@ -917,6 +1001,7 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 						return err
 					}
 				}
+				groupCharged = true
 				processedUnits++
 				res.ScannedBytes += entryBytes
 				if err := acct.Pass(int(entryBytes)); err != nil {
@@ -1501,21 +1586,328 @@ func streamLazyLinkOrigin(
 	return nil
 }
 
+// streamLazyMultiOrderBy streams candidates in exact multi-column opts.OrderBy
+// order when S has no local bitmap filter (st.localBM == nil) and all
+// cross-links chose the lazy-probe branch. It walks opts.OrderBy[0]'s forward
+// 0x00 value groups in order, filters each group with probes, sorts matching
+// ties within each group using 0x01 reverse entries of opts.OrderBy[1:], and
+// stops immediately when fetchAndEmit returns false (e.g., LIMIT).
+func streamLazyMultiOrderBy(
+	tx ReverseTxn,
+	acct *account.Statement,
+	t Table,
+	kt keyspace.Tenant,
+	opts BitmapScanOptions,
+	probes []*lazyLinkProbe,
+	fetchAndEmit func(rowID uint64, given [][]byte) (bool, error),
+) error {
+	tableID := uint64(t.Def.ID)
+	specs := make([]bitmapIndexSpec, len(opts.OrderBy))
+	for i, oc := range opts.OrderBy {
+		sp, err := bitmapIndexByID(t.Def, oc.IndexID)
+		if err != nil {
+			return err
+		}
+		specs[i] = sp
+	}
+	oc0 := opts.OrderBy[0]
+	spec0 := specs[0]
+	valKind, ok := keyKinds[spec0.colType.ValueType().Kind()]
+	if !ok {
+		return fmt.Errorf("bitmap scan on table %d: unsupported column type %s", t.Def.ID, spec0.colType)
+	}
+	fwdPrefix, err := keyspace.IndexEntryPrefix(tableID, spec0.id, kt)
+	if err != nil {
+		return err
+	}
+	fwdPrefixLen := len(fwdPrefix) + 1
+
+	nonNullSpan, err := keyspace.BitmapForwardRangeSpan(tableID, spec0.id, kt, nil, nil)
+	if err != nil {
+		return err
+	}
+	nullSpan, err := keyspace.BitmapForwardValueSpan(tableID, spec0.id, kt, keyspace.BitmapNull())
+	if err != nil {
+		return err
+	}
+	type phase struct {
+		span    keyspace.Span
+		reverse bool
+		isNull  bool
+	}
+	var phases []phase
+	if oc0.NullsFirst {
+		phases = []phase{
+			{span: nullSpan, reverse: false, isNull: true},
+			{span: nonNullSpan, reverse: oc0.Desc, isNull: false},
+		}
+	} else {
+		phases = []phase{
+			{span: nonNullSpan, reverse: oc0.Desc, isNull: false},
+			{span: nullSpan, reverse: false, isNull: true},
+		}
+	}
+
+	stopped := false
+	for _, ph := range phases {
+		if stopped {
+			break
+		}
+		var (
+			curEncVal  []byte
+			curIDs     []uint64
+			occUpper   []byte
+			occLower   []byte
+			groupScope *account.Statement
+		)
+		releaseGroup := func() {
+			if groupScope != nil {
+				groupScope.Release()
+				groupScope = nil
+			}
+			curEncVal = nil
+			curIDs = nil
+		}
+		flushGroup := func() error {
+			if len(curIDs) == 0 {
+				releaseGroup()
+				return nil
+			}
+			defer releaseGroup()
+			gSpan, err := keyspace.BitmapForwardValueEncodedSpan(tableID, spec0.id, kt, curEncVal)
+			if err != nil {
+				return err
+			}
+			if ph.reverse {
+				if occLower == nil || bytes.Compare(gSpan.Start, occLower) < 0 {
+					occLower = gSpan.Start
+				}
+			} else {
+				if occUpper == nil || bytes.Compare(gSpan.End, occUpper) > 0 {
+					occUpper = gSpan.End
+				}
+			}
+			var matched []uint64
+			for _, rid := range curIDs {
+				ok := true
+				for _, p := range probes {
+					hit, err := p.probeRowID(tx, acct, rid, nil, nil)
+					if err != nil {
+						return err
+					}
+					if !hit {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					matched = append(matched, rid)
+				}
+			}
+			if len(matched) == 0 {
+				return nil
+			}
+			if len(matched) > 1 {
+				type sortEntry struct {
+					rowID uint64
+					vals  []types.Value
+					encs  [][]byte
+				}
+				entries := make([]sortEntry, len(matched))
+				for i, rid := range matched {
+					vals := make([]types.Value, len(opts.OrderBy)-1)
+					encs := make([][]byte, len(opts.OrderBy)-1)
+					for k := 1; k < len(opts.OrderBy); k++ {
+						revKey, err := keyspace.BitmapReverseKey(tableID, uint64(opts.OrderBy[k].IndexID), kt, rid)
+						if err != nil {
+							return err
+						}
+						enc, found, err := tx.Get(opts.OrderBy[k].Source, revKey)
+						if err != nil {
+							return err
+						}
+						if !found {
+							return fmt.Errorf("bitmap scan on table %d: row ID %d missing 0x01 entry in index %d", t.Def.ID, rid, opts.OrderBy[k].IndexID)
+						}
+						if err := acct.Pass(len(revKey) + len(enc)); err != nil {
+							return err
+						}
+						v, err := reverseValue(specs[k], enc)
+						if err != nil {
+							return err
+						}
+						vals[k-1] = v
+						encs[k-1] = enc
+						if err := groupScope.Hold(ValueMemorySize(v) + len(enc)); err != nil {
+							return err
+						}
+					}
+					entries[i] = sortEntry{rowID: rid, vals: vals, encs: encs}
+				}
+				slices.SortFunc(entries, func(a, b sortEntry) int {
+					for k := 1; k < len(opts.OrderBy); k++ {
+						va, vb := a.vals[k-1], b.vals[k-1]
+						oc := opts.OrderBy[k]
+						if va.IsNull() != vb.IsNull() {
+							if va.IsNull() == oc.NullsFirst {
+								return -1
+							}
+							return 1
+						}
+						if !va.IsNull() {
+							if c := types.Compare(va, vb); c != 0 {
+								if oc.Desc {
+									return -c
+								}
+								return c
+							}
+						}
+					}
+					return cmp.Compare(a.rowID, b.rowID)
+				})
+				for _, e := range entries {
+					given := make([][]byte, len(opts.OrderBy))
+					given[0] = curEncVal
+					copy(given[1:], e.encs)
+					more, err := fetchAndEmit(e.rowID, given)
+					if err != nil {
+						return err
+					}
+					if !more {
+						stopped = true
+						return errPageStop
+					}
+				}
+				return nil
+			}
+			more, err := fetchAndEmit(matched[0], nil)
+			if err != nil {
+				return err
+			}
+			if !more {
+				stopped = true
+				return errPageStop
+			}
+			return nil
+		}
+
+		visit := func(key, value []byte) error {
+			if err := acct.Pass(len(key) + len(value)); err != nil {
+				return err
+			}
+			var encVal []byte
+			var chunkID uint64
+			if ph.isNull {
+				_, _, _, _, cid, err := keyspace.DecodeBitmapForwardKey(key, t.Def.HasTenant(), valKind)
+				if err != nil {
+					return err
+				}
+				encVal = bitmapNullEncoded
+				chunkID = cid
+			} else {
+				_, _, _, _, cid, err := keyspace.DecodeBitmapForwardKey(key, t.Def.HasTenant(), valKind)
+				if err != nil {
+					return err
+				}
+				rest := key[fwdPrefixLen:]
+				_, afterVal, err := keyspace.DecodeBitmapValue(rest, valKind)
+				if err != nil {
+					return err
+				}
+				encVal = rest[:len(rest)-len(afterVal)]
+				chunkID = cid
+			}
+			if curEncVal != nil && !bytes.Equal(curEncVal, encVal) {
+				if err := flushGroup(); err != nil {
+					return err
+				}
+			}
+			if curEncVal == nil {
+				groupScope = acct.Scope()
+				curEncVal = bytes.Clone(encVal)
+			}
+			chunk, err := bitmap.DecodeChunk(value)
+			if err != nil {
+				return err
+			}
+			var holdErr error
+			chunk.ForEach(func(off uint16) bool {
+				rid := keyspace.BitmapRowID(chunkID, off)
+				if err := groupScope.Hold(8); err != nil {
+					holdErr = err
+					return false
+				}
+				curIDs = append(curIDs, rid)
+				return true
+			})
+			if holdErr != nil {
+				return holdErr
+			}
+			return nil
+		}
+
+		var scanErr error
+		if ph.reverse {
+			scanErr = tx.LookupRangeReverse(ph.span.Start, ph.span.End, visit)
+		} else {
+			scanErr = tx.LookupRange(ph.span.Start, ph.span.End, visit)
+		}
+		if scanErr == nil {
+			scanErr = flushGroup()
+		} else {
+			releaseGroup()
+		}
+		if scanErr != nil && !errors.Is(scanErr, errPageStop) {
+			return scanErr
+		}
+		if !stopped {
+			if err := tx.RecordReadRange(oc0.Source, ph.span.Start, ph.span.End); err != nil {
+				return err
+			}
+		} else if ph.reverse {
+			if occLower != nil {
+				start := occLower
+				if bytes.Compare(start, ph.span.Start) < 0 {
+					start = ph.span.Start
+				}
+				if bytes.Compare(start, ph.span.End) < 0 {
+					if err := tx.RecordReadRange(oc0.Source, start, ph.span.End); err != nil {
+						return err
+					}
+				}
+			}
+		} else if occUpper != nil {
+			end := occUpper
+			if bytes.Compare(end, ph.span.End) > 0 {
+				end = ph.span.End
+			}
+			if bytes.Compare(ph.span.Start, end) < 0 {
+				if err := tx.RecordReadRange(oc0.Source, ph.span.Start, end); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // scanNoBitmapCrossLink executes a cross-link scan on a source table t that
 // has no bitmap indexes (!HasBitmapIndexes(t.Def)), where the first hop is a
 // primary-key prefix of t. Small targets pull back into sorted table_row prefix
 // spans; large targets stream table_row with memoized PeekRowID probes and stop
 // immediately on LIMIT.
 func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
-	if len(opts.LazyLinks) == 0 {
-		return fmt.Errorf("cross-link scan on 0-bitmap table %d: no cross-link predicate", t.Def.ID)
-	}
 	kt, err := keyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return err
 	}
 	scope := acct.Scope()
 	defer scope.Release()
+
+	fallbackSrc := opts.PKSource
+	if fallbackSrc == nil {
+		fallbackSrc = opts.RowSource
+	}
 
 	type evaluated struct {
 		pred      AdaptiveLinkPred
@@ -1536,6 +1928,9 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 		lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
 		target := lastHop.Target
 		if pred.Link.TargetUnique != nil {
+			if pred.Link.TargetUnique.AllRows {
+				continue
+			}
 			truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, pred.Link.TargetUnique, !pred.Not, pred.Not, nil)
 			if err != nil {
 				return err
@@ -1544,10 +1939,13 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 			if pred.Not {
 				pks = falsePKs
 			}
-			if len(pks) == 0 {
+			if len(pks) == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
 				return nil
 			}
 			evals = append(evals, evaluated{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true})
+			continue
+		}
+		if pred.Link.TargetExpr != nil && pred.Link.TargetExpr.Kind == BitmapAllRows {
 			continue
 		}
 		pair, err := evalBitmapPairOnTable(tx, acct, scope, target, pred.Link.TargetExpr, !pred.Not, pred.Not, nil)
@@ -1562,11 +1960,61 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 		if bm != nil {
 			card = bm.bm.Cardinality()
 		}
-		if card == 0 {
+		if card == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
 			bm.release()
 			return nil
 		}
 		evals = append(evals, evaluated{pred: pred, targetBM: bm, card: card})
+	}
+
+	// If every cross-link predicate degraded to AllRows (or none present),
+	// stream t's table_row directly for residual WHERE evaluation.
+	if len(evals) == 0 {
+		fullSpan, err := keyspace.TableRowSpan(uint64(t.Def.ID), kt.Scope())
+		if err != nil {
+			return err
+		}
+		var stopped bool
+		var lastTouchedKey []byte
+		visit := func(key, value []byte) error {
+			lastTouchedKey = bytes.Clone(key)
+			size := len(key) + len(value)
+			if err := acct.Pass(size); err != nil {
+				return err
+			}
+			values, rowID, err := t.DecodeRowWithID(key, value)
+			if err != nil {
+				return err
+			}
+			more, err := fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, size)
+			if err != nil {
+				return err
+			}
+			if !more {
+				stopped = true
+				return errPageStop
+			}
+			return nil
+		}
+		var scanErr error
+		if opts.OrderPKDesc {
+			scanErr = tx.LookupRangeReverse(fullSpan.Start, fullSpan.End, visit)
+		} else {
+			scanErr = tx.LookupRange(fullSpan.Start, fullSpan.End, visit)
+		}
+		if scanErr != nil && !errors.Is(scanErr, errPageStop) {
+			return scanErr
+		}
+		if !stopped {
+			return tx.RecordReadRange(fallbackSrc, fullSpan.Start, fullSpan.End)
+		}
+		if lastTouchedKey != nil {
+			if opts.OrderPKDesc {
+				return tx.RecordReadRange(fallbackSrc, lastTouchedKey, fullSpan.End)
+			}
+			return tx.RecordReadRange(fallbackSrc, fullSpan.Start, keyAfter(lastTouchedKey))
+		}
+		return nil
 	}
 
 	// Pick the most selective single-hop/multi-hop predicate as driver.
@@ -1589,8 +2037,11 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 	addProbe := func(i int) error {
 		el := evals[i]
 		if el.isUnique {
-			// Build a small PK-set probe or evaluate via pull-back below;
-			// convert uniquePKs check lazily via residual WHERE if needed.
+			p, err := newLazyLinkUniqueProbe(scope, el.pred.Link.Hops, el.uniquePKs, el.pred.Link.IsNull, el.pred.Not)
+			if err != nil {
+				return err
+			}
+			probes = append(probes, p)
 			return nil
 		}
 		p, err := newLazyLinkProbe(scope, el.pred.Link.Hops, el.targetBM, el.pred.Link.IsNull, el.pred.Not)
@@ -1602,7 +2053,7 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 		return nil
 	}
 
-	canPullDriver := driverHop0.PKPrefix && (driver.isUnique || driver.card <= crossLinkNoLocalPullLimit) && len(driver.pred.Link.Hops) == 1
+	canPullDriver := driverHop0.PKPrefix && (driver.isUnique || driver.card <= crossLinkNoLocalPullLimit) && len(driver.pred.Link.Hops) == 1 && !driverHop0.Nullable
 	if canPullDriver {
 		for i := range evals {
 			if i == bestIdx {
@@ -1853,20 +2304,36 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 		whereBM    *bitmap.RoaringBitmap
 		lazyProbes []*lazyLinkProbe
 	)
-	if HasBitmapIndexes(t.Def) && (opts.Where != nil || len(opts.LazyLinks) > 0) {
-		st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
-		if err != nil {
-			return BitmapPageResult{}, err
+	if opts.Where != nil || len(opts.LazyLinks) > 0 {
+		if HasBitmapIndexes(t.Def) {
+			st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
+			if err != nil {
+				return BitmapPageResult{}, err
+			}
+			defer st.release()
+			res.ScannedBytes += st.scannedBytes
+			if st.empty {
+				return res, nil
+			}
+			if st.localBM != nil {
+				whereBM = st.localBM.bm
+			}
+			lazyProbes = st.probes
+		} else if len(opts.LazyLinks) > 0 {
+			probes, empty, err := prepareNoBitmapLazyProbes(tx, acct, adaptScope, opts.LazyLinks, &res.ScannedBytes)
+			if err != nil {
+				return BitmapPageResult{}, err
+			}
+			defer func() {
+				for _, p := range probes {
+					p.release()
+				}
+			}()
+			if empty {
+				return res, nil
+			}
+			lazyProbes = probes
 		}
-		defer st.release()
-		res.ScannedBytes += st.scannedBytes
-		if st.empty {
-			return res, nil
-		}
-		if st.localBM != nil {
-			whereBM = st.localBM.bm
-		}
-		lazyProbes = st.probes
 	}
 
 	pkPassesBoundary := func(pkBytes []byte) bool {
@@ -2126,19 +2593,44 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 					return err
 				}
 				for _, tie := range ties {
-					if len(lazyProbes) > 0 && originHasBitmaps {
+					if len(lazyProbes) > 0 {
 						matched := true
-						for _, p := range lazyProbes {
-							ok, err := p.probeRowID(tx, acct, tie.rowID, nil, nil)
+						if originHasBitmaps {
+							for _, p := range lazyProbes {
+								ok, err := p.probeRowID(tx, acct, tie.rowID, nil, nil)
+								if err != nil {
+									return err
+								}
+								if !ok {
+									matched = false
+									break
+								}
+							}
+						} else {
+							vals, _, err := t.DecodeRowWithID(tie.rowKey, tie.rowVal)
 							if err != nil {
 								return err
 							}
-							if !ok {
-								matched = false
-								break
+							for _, p := range lazyProbes {
+								ok, err := p.probeRowValues(tx, acct, vals, nil)
+								if err != nil {
+									return err
+								}
+								if !ok {
+									matched = false
+									break
+								}
 							}
 						}
 						if !matched {
+							if err := markGroupOCC(g.encVal); err != nil {
+								return err
+							}
+							if tie.mapKey != nil {
+								if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
+									return err
+								}
+							}
 							continue
 						}
 					}
@@ -2181,27 +2673,114 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 				total := g.groupBytes + extraBytes
 				res.ScannedBytes += total
 				processedUnits++
+				res.LastScannedRow = nil
 				res.LastScannedOrderValue = g.orderVal
 				res.HasLastOrderValue = true
 				return acct.Pass(int(total))
 			}
 
-			for ti, tie := range ties {
-				if len(lazyProbes) > 0 && originHasBitmaps {
+			groupCharged := false
+			for _, tie := range ties {
+				var (
+					rowKey, rowVal []byte
+					decodedValues  []types.Value
+					decodedRID     uint64
+					probeBytes     int64
+				)
+				if len(lazyProbes) > 0 {
 					matched := true
-					for _, p := range lazyProbes {
-						ok, err := p.probeRowID(tx, acct, tie.rowID, nil, &res.ScannedBytes)
+					if originHasBitmaps {
+						for _, p := range lazyProbes {
+							ok, err := p.probeRowID(tx, acct, tie.rowID, nil, &probeBytes)
+							if err != nil {
+								return err
+							}
+							if !ok {
+								matched = false
+								break
+							}
+						}
+					} else {
+						rowKey, rowVal = tie.rowKey, tie.rowVal
+						decodedValues, decodedRID, err = t.DecodeRowWithID(rowKey, rowVal)
 						if err != nil {
 							return err
 						}
-						if !ok {
-							matched = false
-							break
+						for _, p := range lazyProbes {
+							ok, err := p.probeRowValues(tx, acct, decodedValues, &probeBytes)
+							if err != nil {
+								return err
+							}
+							if !ok {
+								matched = false
+								break
+							}
 						}
 					}
 					if !matched {
+						if mode == PageLookahead {
+							if err := markGroupOCC(g.encVal); err != nil {
+								return err
+							}
+							if tie.mapKey != nil {
+								if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
+									return err
+								}
+							}
+							continue
+						}
+						if originHasBitmaps {
+							rowKey = make([]byte, len(originRowPrefix)+len(tie.pkBytes))
+							copy(rowKey, originRowPrefix)
+							copy(rowKey[len(originRowPrefix):], tie.pkBytes)
+							var found bool
+							rowVal, found, err = tx.Lookup(rowKey)
+							if err != nil {
+								return err
+							}
+							if !found {
+								return fmt.Errorf("cross-link page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
+							}
+							decodedValues, _, err = t.DecodeRowWithID(rowKey, rowVal)
+							if err != nil {
+								return err
+							}
+						}
+						entryBytes := tie.mapBytes + probeBytes + int64(len(rowKey)+len(rowVal))
+						if !groupCharged {
+							entryBytes += g.groupBytes + extraBytes
+						}
+						if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
+							if groupCharged {
+								if err := markGroupOCC(g.encVal); err != nil {
+									return err
+								}
+							}
+							res.HasMore = true
+							res.CutOff = true
+							stopped = true
+							return errPageStop
+						}
+						if err := markGroupOCC(g.encVal); err != nil {
+							return err
+						}
+						if tie.mapKey != nil {
+							if err := tx.RecordReadKey(opts.RowSource, tie.mapKey); err != nil {
+								return err
+							}
+						}
+						groupCharged = true
+						processedUnits++
+						res.ScannedBytes += entryBytes
+						if err := acct.Pass(int(entryBytes)); err != nil {
+							return err
+						}
+						res.LastScannedRow = decodedValues
+						res.LastScannedOrderValue = g.orderVal
+						res.HasLastOrderValue = true
 						continue
 					}
+					res.ScannedBytes += probeBytes
 				}
 				if mode == PageLookahead {
 					if err := markGroupOCC(g.encVal); err != nil {
@@ -2217,7 +2796,6 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 					return errPageStop
 				}
 
-				var rowKey, rowVal []byte
 				if originHasBitmaps {
 					rowKey = make([]byte, len(originRowPrefix)+len(tie.pkBytes))
 					copy(rowKey, originRowPrefix)
@@ -2230,16 +2808,16 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 					if !found {
 						return fmt.Errorf("cross-link page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
 					}
-				} else {
+				} else if rowKey == nil {
 					rowKey, rowVal = tie.rowKey, tie.rowVal
 				}
 				rowSize := len(rowKey) + len(rowVal)
 				entryBytes := tie.mapBytes + int64(rowSize)
-				if ti == 0 {
+				if !groupCharged {
 					entryBytes += g.groupBytes + extraBytes
 				}
 				if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
-					if ti > 0 {
+					if groupCharged {
 						if err := markGroupOCC(g.encVal); err != nil {
 							return err
 						}
@@ -2263,14 +2841,18 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 						return err
 					}
 				}
+				groupCharged = true
 				processedUnits++
 				res.ScannedBytes += entryBytes
 				if err := acct.Pass(int(entryBytes)); err != nil {
 					return err
 				}
-				values, rid, err := t.DecodeRowWithID(rowKey, rowVal)
-				if err != nil {
-					return err
+				values, rid := decodedValues, decodedRID
+				if values == nil {
+					values, rid, err = t.DecodeRowWithID(rowKey, rowVal)
+					if err != nil {
+						return err
+					}
 				}
 				res.LastScannedRow = values
 				res.LastScannedOrderValue = g.orderVal

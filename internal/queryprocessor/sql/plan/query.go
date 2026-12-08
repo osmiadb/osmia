@@ -208,8 +208,11 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 	matches := func(reverse bool) bool {
 		next := 0
 		for _, k := range order {
-			pos := k.Value.Slot
-			if pos >= 0 && pos < len(one) && one[pos] {
+			pos, ok := directColPos(k.Value, &s.Table, Place{})
+			if !ok {
+				return false
+			}
+			if pos < len(one) && one[pos] {
 				continue
 			}
 			for next < len(cols) && one[cols[next].pos] {

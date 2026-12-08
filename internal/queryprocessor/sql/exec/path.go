@@ -153,9 +153,9 @@ func needsItemsBatch(items []*bind.Expr, storedItem []int) bool {
 // groups by hop depth (shallow to deep), deduplicates and sorts distinct target
 // KV keys in ascending byte order, and reads each path in one forward cursor
 // multi-seek pass into r.pathBatch.
-func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem []int, env *bind.Env, batchScope *account.Statement) (map[int]map[string]batchFollowed, error) {
+func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem []int, env *bind.Env, batchScope *account.Statement) (map[int]map[string]batchFollowed, bool, error) {
 	if len(rows) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	seenPath := map[int]bool{}
 	var pfs []bind.PathPrefetch
@@ -172,7 +172,7 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem
 		}
 	}
 	if len(pfs) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	slices.SortFunc(pfs, func(a, b bind.PathPrefetch) int {
 		if c := cmp.Compare(a.Path.Hops, b.Path.Hops); c != 0 {
@@ -230,7 +230,7 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem
 		if err != nil {
 			c.release()
 			r.pathBatch = prevBatch
-			return nil, err
+			return nil, false, err
 		}
 		src := plan.PathSource(p)
 		for _, sk := range seeks {
@@ -248,25 +248,25 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem
 			if err != nil {
 				c.release()
 				r.pathBatch = prevBatch
-				return nil, err
+				return nil, false, err
 			}
 			if err := r.acct.Pass(size); err != nil {
 				c.release()
 				r.pathBatch = prevBatch
-				return nil, err
+				return nil, false, err
 			}
 			charge := access.HashEntryOverhead + len(sk.rk) + access.RowMemorySize(size, targetRow)
 			if err := batchScope.Hold(charge); err != nil {
 				c.release()
 				r.pathBatch = prevBatch
-				return nil, err
+				return nil, false, err
 			}
 			pathMap[string(sk.rk)] = batchFollowed{row: targetRow, found: found}
 		}
 		c.release()
 		batch[p.Index] = pathMap
 	}
-	return prevBatch, nil
+	return prevBatch, true, nil
 }
 
 type batchSubResult struct {
@@ -402,11 +402,11 @@ func (r *run) projectBatch(rows [][]types.Value, sizes []int, orderVals [][]type
 	batchScope := r.acct.Scope()
 	defer batchScope.Release()
 
-	prevBatch, err := r.prefetchPaths(rows, items, storedItem, env, batchScope)
+	prevBatch, installed, err := r.prefetchPaths(rows, items, storedItem, env, batchScope)
 	if err != nil {
 		return false, err
 	}
-	if prevBatch != nil || r.pathBatch != nil {
+	if installed {
 		defer func() { r.pathBatch = prevBatch }()
 	}
 

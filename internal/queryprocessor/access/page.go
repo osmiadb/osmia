@@ -242,19 +242,35 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
 		adaptScope := acct.Scope()
 		defer adaptScope.Release()
-		st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
-		if err != nil {
-			return PageScanResult{}, err
+		if !HasBitmapIndexes(t.Def) {
+			probes, empty, err := prepareNoBitmapLazyProbes(tx, acct, adaptScope, opts.LazyLinks, &res.ScannedBytes)
+			if err != nil {
+				return PageScanResult{}, err
+			}
+			defer func() {
+				for _, p := range probes {
+					p.release()
+				}
+			}()
+			if empty {
+				return res, nil
+			}
+			lazyProbes = probes
+		} else {
+			st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
+			if err != nil {
+				return PageScanResult{}, err
+			}
+			defer st.release()
+			res.ScannedBytes += st.scannedBytes
+			if st.empty {
+				return res, nil
+			}
+			if st.localBM != nil {
+				whereBM = st.localBM.bm
+			}
+			lazyProbes = st.probes
 		}
-		defer st.release()
-		res.ScannedBytes += st.scannedBytes
-		if st.empty {
-			return res, nil
-		}
-		if st.localBM != nil {
-			whereBM = st.localBM.bm
-		}
-		lazyProbes = st.probes
 	}
 
 	err := r.rangesOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {

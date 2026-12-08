@@ -19,21 +19,27 @@ import (
 //
 // Key selection follows three priorities:
 //
-//  1. Full equality on every column of the primary key or any UNIQUE
-//     constraint in the outermost AND of WHERE reads directly from that key
-//     without bitmap indexes (tie-break: primary key, then UNIQUE name in byte
-//     order).
-//  2. Otherwise, all narrowing sub-trees over columns with single-column
-//     bitmap indexes (INDEX (<column>)) are extracted
-//     across AND, OR, and NOT (an OR with any non-narrowable branch stays
-//     residual). If at least one bitmap index narrows WHERE, those indexes are
-//     combined in a BitmapPlan, optionally ordering candidate row IDs via
-//     bitmap ORDER BY indexes or key-order pagination.
-//  3. Otherwise, the longest matching prefix of the primary key or a UNIQUE
+//  1. Direct PK or UNIQUE lookup without bitmap indexes:
+//     a. Single '=' on every column of PRIMARY KEY in the outermost AND of
+//        WHERE always reads directly from PRIMARY KEY.
+//     b. Otherwise, when no bitmap index or cross-link predicate participates
+//        in WHERE or ORDER BY, full equality (= / IN) on every column of
+//        PRIMARY KEY or any UNIQUE constraint reads directly from that key
+//        (tie-break: primary key, then UNIQUE name in UTF-8 byte order).
+//  2. Otherwise, single-column bitmap indexes (INDEX (<column>) and shared
+//     LINK auto-indexes), primary-key ranges (BitmapPK, including composite PK
+//     prefixes when the table has bitmap indexes), and cross-link predicates
+//     (t.<link>...<col>) are combined across AND, OR, and NOT into a
+//     BitmapPlan (an OR with any non-narrowable branch stays residual),
+//     optionally ordering via a uniform-direction PK prefix (OrderByPK), a
+//     1-hop cross-link index (CrossLinkOrder), or scalar bitmap ORDER BY
+//     indexes.
+//  3. Otherwise, the longest matching prefix of PRIMARY KEY or a UNIQUE
 //     constraint is scanned (tie-break: equality column count, primary key,
-//     UNIQUE name in byte order). If no prefix matches, a single-column bitmap
-//     index on the leading ORDER BY column is scanned if present; otherwise
-//     the scan reads the whole table by its primary key.
+//     UNIQUE name in UTF-8 byte order). If no prefix matches, a leading
+//     ORDER BY single-column bitmap index or 1-hop cross-link ORDER BY index
+//     is scanned if present; otherwise the scan reads the whole table by its
+//     primary key.
 //
 // A statement that reads the rows of every tenant of a table with a tenant
 // column reads the whole table by its primary key with no narrowing condition:
@@ -684,14 +690,15 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 				}
 			}
 		}
-		// Subcase C (paginated): uniform-direction PRIMARY KEY prefix (all PK
-		// columns in definition order sharing one direction).
-		if pkDesc, ok := matchesPKPrefix(order, t.Def, at, true); ok {
-			bp.OrderByPK = true
-			bp.OrderPKDesc = pkDesc
-			bp.KeyOrdered = true
-			return
-		}
+	}
+	// Subcase C (paginated and non-paginated): uniform-direction PRIMARY KEY
+	// prefix (all PK columns when paginated, 1+ leading PK columns when
+	// non-paginated).
+	if pkDesc, ok := matchesPKPrefix(order, t.Def, at, paginated); ok {
+		bp.OrderByPK = true
+		bp.OrderPKDesc = pkDesc
+		bp.KeyOrdered = true
+		return
 	}
 	// Subcase D (non-key-order or multi-col 0x01 pre-sort): collect maximal
 	// leading prefix of ORDER BY columns with scalar bitmap indexes.
@@ -732,15 +739,15 @@ func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, p
 		if lc.PKIdx != 0 {
 			return false
 		}
-		localPos := hop.ColPos[0]
-		if !hop.Nullable || len(hop.ColPos) == 1 {
-			// Single-column or non-nullable PK shortcut behaves identically to
-			// ordering by localPos directly (handled by directColPos / PKPrefix).
+		if _, direct := lc.DirectLocalPos(at.Offset); direct {
+			// Nullability cannot diverge from localPos: handled by directColPos / PKPrefix.
 			return false
 		}
-		// Nullable composite PK shortcut (e.g. s.milestone.project_id):
-		// requires scalar bitmap index on localPos and nullable constituent
-		// columns so unset-link rows merge into the NULL group.
+		localPos := hop.ColPos[0]
+		// Nullable composite PK shortcut where another constituent column is
+		// Nullable (e.g. s.milestone.project_id with milestone_id Nullable):
+		// requires scalar bitmap index on localPos and other nullable
+		// constituent columns so unset-link rows merge into the NULL group.
 		bm, ok := bmCols[localPos]
 		if !ok || bm.isArray {
 			return false
@@ -749,8 +756,9 @@ func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, p
 		keyOrdered := matchesPK
 		if !paginated && len(order) == 1 {
 			keyOrdered = true
+			pkDesc = order[0].Desc
 		}
-		if paginated && !keyOrdered {
+		if !keyOrdered {
 			return false
 		}
 		var nullChildren []*BitmapExpr
@@ -802,7 +810,7 @@ func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, p
 		keyOrdered = true
 		pkDesc = order[0].Desc
 	}
-	if paginated && !keyOrdered {
+	if !keyOrdered {
 		return false
 	}
 	bp.CrossLinkOrder = &CrossLinkOrderBy{
@@ -1192,7 +1200,7 @@ func matchesRemainingPK(rest []bind.SortKey, def *catalog.Table, firstPos int, a
 		}
 	}
 	for i, k := range rest {
-		pos, valid := colPos(k.Value, &bind.Table{Def: def}, at)
+		pos, valid := directColPos(k.Value, &bind.Table{Def: def}, at)
 		if !valid || pos != rem[i] {
 			return false, false
 		}
@@ -1217,19 +1225,12 @@ func colPos(x *bind.Expr, t *bind.Table, at Place) (int, bool) {
 
 // directColPos returns the local column position in t when x is either a
 // direct column reference of t or a 1-hop PK-shortcut link column whose
-// nullability cannot diverge from that single local column (non-nullable link
-// or single-column link).
+// nullability cannot diverge from that local column.
 func directColPos(x *bind.Expr, t *bind.Table, at Place) (int, bool) {
 	if pos, ok := colPos(x, t, at); ok {
 		return pos, true
 	}
-	if lc := x.LinkCol; lc != nil && lc.RelOffset == at.Offset && len(lc.Hops) == 1 && lc.PKShortcut {
-		hop := lc.Hops[0]
-		if !hop.Nullable || len(hop.ColPos) == 1 {
-			return hop.ColPos[lc.PKIdx], true
-		}
-	}
-	return 0, false
+	return x.LinkCol.DirectLocalPos(at.Offset)
 }
 
 // fixedExprs reports whether every expression in xs is fixed for a scan of the
@@ -1282,6 +1283,10 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		return &BitmapExpr{Kind: BitmapAnd, Children: children}
 
 	case bind.FormOr:
+		if !hasBM {
+			// A table without bitmap indexes has no row_id bitmaps to union.
+			return nil
+		}
 		children := make([]*BitmapExpr, 0, len(x.Args))
 		for _, arg := range x.Args {
 			ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, exact)
@@ -1298,6 +1303,16 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		return &BitmapExpr{Kind: BitmapOr, Children: children}
 
 	case bind.FormNot:
+		if !hasBM {
+			if exact {
+				return nil
+			}
+			ch := extractBitmapExpr(x.Args[0], t, at, bmCols, hasBM, pkKey, true)
+			if ch == nil || ch.Kind != BitmapLink {
+				return nil
+			}
+			return &BitmapExpr{Kind: BitmapNot, Children: []*BitmapExpr{ch}}
+		}
 		ch := extractBitmapExpr(x.Args[0], t, at, bmCols, hasBM, pkKey, true)
 		if ch == nil {
 			return nil
@@ -1808,13 +1823,20 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 			return children
 		}
 	}
-	pk0 := pkKey.columns[0].pos
+	inPKPrefix := func(pos int) bool {
+		for i := 0; i < len(r.Columns); i++ {
+			if pkKey.columns[i].pos == pos {
+				return true
+			}
+		}
+		return false
+	}
 	filtered := make([]*BitmapExpr, 0, len(children)+1)
 	for _, ch := range children {
 		if ch.Kind == BitmapPK {
 			continue
 		}
-		if len(r.Columns) > 1 && ch.Pos == pk0 && (ch.Kind == BitmapEq || ch.Kind == BitmapRange || ch.Kind == BitmapIn || ch.Kind == BitmapInQuery || ch.Kind == BitmapIsNull) {
+		if len(r.Columns) > 1 && inPKPrefix(ch.Pos) && (ch.Kind == BitmapEq || ch.Kind == BitmapRange || ch.Kind == BitmapIn || ch.Kind == BitmapInQuery || ch.Kind == BitmapIsNull) {
 			continue
 		}
 		filtered = append(filtered, ch)

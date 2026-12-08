@@ -1207,7 +1207,7 @@ func foldShadowCompositePK(t *TableDef, chs []*BMNode, directTerms []*Expr) []*B
 		if ch.IsPK {
 			continue
 		}
-		if len(pkCols) > 1 && ch.Col == pk0 && ch.Kind != ExprAnd && ch.Kind != ExprOr && ch.Kind != ExprNot {
+		if len(pkCols) > 1 && slices.Contains(pkCols, ch.Col) && ch.Kind != ExprAnd && ch.Kind != ExprOr && ch.Kind != ExprNot {
 			continue
 		}
 		out = append(out, ch)
@@ -1263,7 +1263,10 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 					sp.OrderPKDesc = pkDesc
 					sp.KeyOrdered = true
 				}
-			} else if pkDesc, ok := matchesShadowPKPrefix(t, order); ok {
+			}
+		}
+		if !sp.KeyOrdered {
+			if pkDesc, ok := matchesShadowPKPrefix(t, order, paginated); ok {
 				sp.OrderByPK = true
 				sp.OrderPKDesc = pkDesc
 				sp.KeyOrdered = true
@@ -1332,8 +1335,15 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 	return sp
 }
 
-func matchesShadowPKPrefix(t *TableDef, order []SortKey) (pkDesc bool, ok bool) {
-	if len(t.PK) == 0 || len(order) != len(t.PK) {
+func matchesShadowPKPrefix(t *TableDef, order []SortKey, exactLen bool) (pkDesc bool, ok bool) {
+	if len(t.PK) == 0 || len(order) == 0 {
+		return false, false
+	}
+	if exactLen {
+		if len(order) != len(t.PK) {
+			return false, false
+		}
+	} else if len(order) > len(t.PK) {
 		return false, false
 	}
 	for i, k := range order {
@@ -1557,6 +1567,10 @@ func predictCoverForCols(t *TableDef, sp *ScanPlan, cols map[int]bool, eligible 
 		return CoverInfo{Eligible: true, Covered: true, UniqueCovered: true}
 
 	case PlanBitmap:
+		if sp.OrderByPK {
+			// OrderByPK scans table_row directly via ScanPage.
+			return CoverInfo{Eligible: true, Covered: false}
+		}
 		// Mirror access/cover.go:newBitmapCover.
 		fixed := map[int]bool{}
 		var walkFixed func(n *BMNode)

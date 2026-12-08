@@ -808,6 +808,106 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 			src := bmReadSource(sp, sp.BMReads[0])
 			return execOrderOnlyBitmapScan(db, ten, sp, oc, ok, src, where, outerRow, dynSets, limit, rec, filterResidual)
 		}
+		// Priority 2 OrderByPK: ScanPage over table_row intersected with remaining bitmap WHERE.
+		if sp.OrderByPK {
+			src := bmPKSource(sp)
+			var pkNode *BMNode
+			var remNodes []*BMNode
+			var cs []*BMNode
+			if sp.BMWhere.Kind == ExprAnd {
+				cs = sp.BMWhere.Children
+			} else {
+				cs = []*BMNode{sp.BMWhere}
+			}
+			for _, ch := range cs {
+				if ch.IsPK && pkNode == nil {
+					pkNode = ch
+				} else {
+					remNodes = append(remNodes, ch)
+				}
+			}
+			var baseSpans []ReadSpan
+			if pkNode != nil {
+				var pkWhere *Expr
+				if len(pkNode.PKTerms) == 1 {
+					pkWhere = pkNode.PKTerms[0]
+				} else {
+					pkWhere = &Expr{Kind: ExprAnd, Children: pkNode.PKTerms}
+				}
+				pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.PKRangeCols}
+				var ok bool
+				baseSpans, ok = buildKeyRangeSpans(pkPlan, pkWhere, outerRow, dynSets, ten, src)
+				if !ok {
+					return nil, nil
+				}
+			} else {
+				baseSpans = []ReadSpan{{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange}}
+			}
+			var remWhere *BMNode
+			if len(remNodes) == 1 {
+				remWhere = remNodes[0]
+			} else if len(remNodes) > 1 {
+				remWhere = &BMNode{Kind: ExprAnd, Children: remNodes}
+			}
+			var whereSet map[uint64]bool
+			if remWhere != nil {
+				ids := evalShadowBitmap(db, ten, sp, remWhere, outerRow, dynSets, rec)
+				if len(ids) == 0 {
+					return nil, nil
+				}
+				whereSet = map[uint64]bool{}
+				for _, id := range ids {
+					whereSet[id] = true
+				}
+			}
+			if sp.OrderPKDesc {
+				slices.Reverse(baseSpans)
+			}
+			allRows := slices.Clone(ts.Rows)
+			if sp.OrderPKDesc {
+				slices.Reverse(allRows)
+			}
+			var out []ShadowRow
+			stopped := false
+			for _, s := range baseSpans {
+				var lastTouchedPK []Value
+				for _, r := range allRows {
+					pk := ExtractPK(t, r.Values)
+					if !s.MatchesWriteKey(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRow, PK: pk}) {
+						continue
+					}
+					lastTouchedPK = pk
+					if whereSet != nil && !whereSet[r.RowID] {
+						continue
+					}
+					if filterResidual && where != nil && where.Eval(r.Values, outerRow, dynSets) != TruthTrue {
+						continue
+					}
+					out = append(out, r.Clone())
+					if limit > 0 && len(out) >= limit {
+						stopped = true
+						break
+					}
+				}
+				if rec != nil {
+					if !stopped {
+						rec.add(s)
+					} else if lastTouchedPK != nil {
+						clipped := s
+						if sp.OrderPKDesc {
+							clipped.LoPK, clipped.LoIncl = lastTouchedPK, true
+						} else {
+							clipped.HiPK, clipped.HiIncl = lastTouchedPK, true
+						}
+						rec.add(clipped)
+					}
+				}
+				if stopped {
+					break
+				}
+			}
+			return out, nil
+		}
 		// Priority 2: EvalBitmap -> optional 0x01 OrderBy sort -> fetchAndEmit.
 		candIDs := evalShadowBitmap(db, ten, sp, sp.BMWhere, outerRow, dynSets, rec)
 		if len(candIDs) == 0 {

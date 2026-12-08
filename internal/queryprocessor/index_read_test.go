@@ -197,7 +197,7 @@ func TestAReadByAnIndexRecordsItsEntriesAndTheKeysOfTheColumnsThatItReads(t *tes
 		{"SELECT id FROM idx WHERE s = 'b'", []read{span, rowMap}},
 		{"SELECT n, s FROM idx WHERE s = 'b'", []read{span, reverse}},
 		{"SELECT u FROM idx WHERE s = 'b'", []read{span, rowMap, row}},
-		{"SELECT id FROM idx WHERE s = 'b' ORDER BY id DESC", []read{span, rowMap, row}},
+		{"SELECT id FROM idx WHERE s = 'b' ORDER BY id + 0 DESC", []read{span, rowMap, row}},
 	} {
 		tx := begin(t, l)
 		runIn(t, tx, step(c.sql))
@@ -315,8 +315,10 @@ func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 	if want := [][]types.Value{row(i64(1)), row(i64(4))}; !reflect.DeepEqual(res[0].Rows, want) {
 		t.Errorf("the rows of the tenant x with s = 'a' = %v, want %v", res[0].Rows, want)
 	}
-	if got := res[1].Rows; len(got) != 1 || !types.Equal(got[0][3], str("INDEX")) || !types.Equal(got[0][4], str("s")) {
-		t.Errorf("EXPLAIN in the tenant x = %v, want a read by the index s", got)
+	if got := res[1].Rows; len(got) != 2 ||
+		!types.Equal(got[0][3], str("PRIMARY_KEY")) || got[0][5].Len() != 0 ||
+		!types.Equal(got[1][3], str("INDEX")) || !types.Equal(got[1][4], str("s")) {
+		t.Errorf("EXPLAIN in the tenant x = %v, want PRIMARY_KEY () and INDEX s", got)
 	}
 	everyTenant := query(t, l, sql)
 	if want := [][]types.Value{row(i64(1)), row(i64(2)), row(i64(4))}; !reflect.DeepEqual(everyTenant.Rows, want) {

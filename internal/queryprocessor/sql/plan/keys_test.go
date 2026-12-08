@@ -295,7 +295,11 @@ func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 		{"f = 1", "d DESC, f ASC", false},
 		// Priority 2 with unindexed trailing ORDER BY column needs Sort.
 		{"f = 1", "d, g", true},
-		{"f = 1", "a, b", true},
+		// Priority 2 with PK-prefix ORDER BY streams table_row in PK order.
+		{"f = 1", "a, b", false},
+		{"f = 1", "a DESC, b DESC", false},
+		{"f = 1", "a DESC", false},
+		{"f = 1", "a ASC, b DESC", true},
 		// Priority 3 ORDER BY-only bitmap scan skips Sort for <col> or <col>, <pk...>.
 		{"TRUE", "d", false},
 		{"TRUE", "d DESC NULLS LAST", false},
@@ -411,6 +415,66 @@ func TestPaginatedKeyOrderDetection(t *testing.T) {
 		pp := pagePlanOf(c.tbl, c.sql)
 		if pp.KeyOrder != c.want {
 			t.Errorf("KeyOrder(%q) = %v, want %v", c.sql, pp.KeyOrder, c.want)
+		}
+	}
+}
+
+// When a composite PK range covers non-leading PK columns that also carry
+// bitmap indexes, folding the PK range drops those covered bitmap leaves so
+// Priority 1b / 3a stays on PRIMARY_KEY without a redundant bitmap index read.
+func TestFoldCompositePKDropsNonLeadingPKLeaves(t *testing.T) {
+	tbl := catalog.NewTable(20)
+	for _, name := range []string{"task_id", "tag_id"} {
+		if _, err := tbl.AddColumn(name, types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"SELECT * FROM t WHERE task_id IN (1, 2) AND tag_id = 3",
+		"SELECT * FROM t WHERE task_id = 1 AND tag_id > 5",
+	} {
+		p := planOf(t, tbl, sql, nil)
+		scans := Scans(p)
+		if len(scans) != 1 {
+			t.Fatalf("%q: got %d scans, want 1", sql, len(scans))
+		}
+		if scans[0].Bitmap != nil {
+			t.Errorf("%q: planned bitmap scan %+v, want pure PRIMARY_KEY scan", sql, scans[0].Bitmap)
+		}
+		if got, want := formatReads(Reads(p)), "TABLE public.t PRIMARY_KEY (task_id, tag_id)"; got != want {
+			t.Errorf("%q: reads = %q, want %q", sql, got, want)
+		}
+	}
+}
+
+// Non-paginated bitmap queries ordered by a PK prefix stream table_row in PK
+// order (OrderByPK) without a Sort node.
+func TestNonPaginatedOrderByPKPlan(t *testing.T) {
+	tbl := keyed(t)
+	for _, c := range []struct {
+		sql      string
+		wantDesc bool
+	}{
+		{"SELECT * FROM t WHERE f = 1 ORDER BY a, b LIMIT 2", false},
+		{"SELECT * FROM t WHERE f = 1 ORDER BY a DESC, b DESC LIMIT 2", true},
+		{"SELECT * FROM t WHERE f = 1 ORDER BY a DESC LIMIT 2", true},
+	} {
+		p := planOf(t, tbl, c.sql, nil)
+		if sorts(p) {
+			t.Errorf("%q: unexpected Sort node", c.sql)
+		}
+		scans := Scans(p)
+		if len(scans) != 1 || scans[0].Bitmap == nil {
+			t.Fatalf("%q: expected bitmap scan, got %+v", c.sql, scans)
+		}
+		if !scans[0].Bitmap.OrderByPK || scans[0].Bitmap.OrderPKDesc != c.wantDesc {
+			t.Errorf("%q: OrderByPK=%v OrderPKDesc=%v, want true/%v", c.sql, scans[0].Bitmap.OrderByPK, scans[0].Bitmap.OrderPKDesc, c.wantDesc)
 		}
 	}
 }

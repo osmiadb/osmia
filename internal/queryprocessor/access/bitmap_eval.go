@@ -86,6 +86,7 @@ type UniqueTargetPred struct {
 	Empty   bool
 	Unknown bool
 	IsNull  bool
+	AllRows bool
 }
 
 // BitmapLinkExpr describes a cross-link predicate along a chain of one or more
@@ -1286,6 +1287,23 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 	// Pull back hop by hop from len(Hops)-1 down to 0.
 	for i := len(le.Hops) - 1; i >= 0; i-- {
 		hop := le.Hops[i]
+		if i > 0 && !HasBitmapIndexes(hop.Origin.Def) {
+			var nextTrue, nextFalse [][]types.Value
+			if needTrue {
+				nextTrue, err = pullBackHopToPKs(ev.tx, ev.acct, ev.scope, hop, truePKs, &ev.scannedBytes)
+				if err != nil {
+					return bitmapEvalPair{}, err
+				}
+			}
+			if needFalse {
+				nextFalse, err = pullBackHopToPKs(ev.tx, ev.acct, ev.scope, hop, falsePKs, &ev.scannedBytes)
+				if err != nil {
+					return bitmapEvalPair{}, err
+				}
+			}
+			truePKs, falsePKs = nextTrue, nextFalse
+			continue
+		}
 		hopScope := ev.scope
 		if i > 0 {
 			hopScope = ev.acct.Scope()
@@ -1933,16 +1951,108 @@ const crossLinkNoLocalPullLimit uint64 = 1024
 // lazyLinkProbe evaluates a cross-link predicate lazily for candidate origin
 // rows using memoized PeekRowID lookups against the pre-evaluated target bitmap.
 type lazyLinkProbe struct {
-	hops      []BitmapLinkHop
-	targetBM  *trackedBitmap
-	isNull    bool
-	not       bool
-	scope     *account.Statement
-	originKT  keyspace.Tenant
-	targetKTs []keyspace.Tenant
-	colSpecs  []bitmapIndexSpec
-	midMemo   []map[string][]types.Value
-	finalMemo map[string]bool
+	hops         []BitmapLinkHop
+	targetBM     *trackedBitmap
+	uniqueKeySet map[string]struct{}
+	isNull       bool
+	not          bool
+	scope        *account.Statement
+	originKT     keyspace.Tenant
+	targetKTs    []keyspace.Tenant
+	colSpecs     []bitmapIndexSpec
+	midMemo      []map[string][]types.Value
+	finalMemo    map[string]bool
+}
+
+func newLazyLinkUniqueProbe(scope *account.Statement, hops []BitmapLinkHop, uniquePKs [][]types.Value, isNull, not bool) (*lazyLinkProbe, error) {
+	p, err := newLazyLinkProbe(scope, hops, nil, isNull, not)
+	if err != nil {
+		return nil, err
+	}
+	lastIdx := len(hops) - 1
+	lastHop := hops[lastIdx]
+	set := make(map[string]struct{}, len(uniquePKs))
+	for _, pkVals := range uniquePKs {
+		tKey, err := rowKey(lastHop.Target.Def, p.targetKTs[lastIdx], pkVals)
+		if err != nil {
+			return nil, err
+		}
+		ks := string(tKey)
+		if _, exists := set[ks]; !exists {
+			if err := scope.Hold(HashEntryOverhead + len(ks)); err != nil {
+				return nil, err
+			}
+			set[ks] = struct{}{}
+		}
+	}
+	p.uniqueKeySet = set
+	return p, nil
+}
+
+// pullBackHopToPKs pulls targetPKs back through a 0-bitmap-index PK-prefix hop
+// by scanning hop.Origin's matching table_row prefix spans and decoding PK
+// tuples directly from keys without touching row_id or row_id_map.
+func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHop, targetPKs [][]types.Value, scannedBytes *int64) ([][]types.Value, error) {
+	if len(targetPKs) == 0 {
+		return nil, nil
+	}
+	origin := hop.Origin
+	lay, err := origin.layout(Key{Kind: PrimaryKey})
+	if err != nil {
+		return nil, err
+	}
+	type pkSpan struct {
+		span keyspace.Span
+	}
+	spans := make([]pkSpan, 0, len(targetPKs))
+	seenSpan := map[string]struct{}{}
+	for _, pkVals := range targetPKs {
+		sp, err := lay.span(pkVals)
+		if err != nil {
+			return nil, err
+		}
+		sk := string(sp.Start)
+		if _, dup := seenSpan[sk]; dup {
+			continue
+		}
+		seenSpan[sk] = struct{}{}
+		spans = append(spans, pkSpan{span: sp})
+	}
+	slices.SortFunc(spans, func(a, b pkSpan) int { return bytes.Compare(a.span.Start, b.span.Start) })
+	pkColPos := make([]int, len(origin.Def.PrimaryKey.Columns))
+	for i, id := range origin.Def.PrimaryKey.Columns {
+		pkColPos[i], _ = origin.Def.ColumnIndex(id)
+	}
+	dec := origin.rowDecoder()
+	var out [][]types.Value
+	for _, ps := range spans {
+		err := tx.Scan(hop.PKSource, ps.span.Start, ps.span.End, func(key, value []byte) error {
+			n := len(key) + len(value)
+			if scannedBytes != nil {
+				*scannedBytes += int64(n)
+			}
+			if err := acct.Pass(n); err != nil {
+				return err
+			}
+			fullRow, err := dec.decodeKey(origin.Def, key)
+			if err != nil {
+				return err
+			}
+			pkTuple := make([]types.Value, len(pkColPos))
+			for i, pos := range pkColPos {
+				pkTuple[i] = fullRow[pos]
+			}
+			if err := scope.Hold(ValuesMemorySize(pkTuple)); err != nil {
+				return err
+			}
+			out = append(out, pkTuple)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func newLazyLinkProbe(scope *account.Statement, hops []BitmapLinkHop, targetBM *trackedBitmap, isNull, not bool) (*lazyLinkProbe, error) {
@@ -2178,12 +2288,16 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx ReverseTxn, acct *account.Statement
 		curVals = nextVals
 	}
 
-	// Final hop: memoized PeekRowID ∈ targetBM.
+	// Final hop: check uniqueKeySet (0-bitmap target) or memoized PeekRowID ∈ targetBM.
 	lastIdx := len(p.hops) - 1
 	lastHop := p.hops[lastIdx]
 	tKey, err := rowKey(lastHop.Target.Def, p.targetKTs[lastIdx], curVals)
 	if err != nil {
 		return false, err
+	}
+	if p.uniqueKeySet != nil {
+		_, hit := p.uniqueKeySet[string(tKey)]
+		return hit, nil
 	}
 	if hit, cached := p.finalMemo[string(tKey)]; cached {
 		return hit, nil
@@ -2411,6 +2525,13 @@ func pullBackChainFromTarget(tx ReverseTxn, acct, scope *account.Statement, hops
 	}
 	for i := len(hops) - 1; i >= 0; i-- {
 		hop := hops[i]
+		if i > 0 && !HasBitmapIndexes(hop.Origin.Def) {
+			pks, err = pullBackHopToPKs(tx, acct, scope, hop, pks, scannedBytes)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
 		hopScope := scope
 		if i > 0 {
 			hopScope = acct.Scope()
@@ -2442,4 +2563,73 @@ func pullBackChainFromTarget(tx ReverseTxn, acct, scope *account.Statement, hops
 		}
 	}
 	return newTrackedBitmap(scope), nil
+}
+
+// prepareNoBitmapLazyProbes evaluates cross-link target predicates for a
+// 0-bitmap-index origin table without ever constructing or touching row_id
+// bitmaps on the origin table.
+func prepareNoBitmapLazyProbes(tx ReverseTxn, acct, scope *account.Statement, lazyLinks []AdaptiveLinkPred, scannedBytes *int64) (probes []*lazyLinkProbe, empty bool, err error) {
+	cleanup := func() {
+		for _, p := range probes {
+			p.release()
+		}
+	}
+	for _, pred := range lazyLinks {
+		lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
+		target := lastHop.Target
+		if pred.Link.TargetUnique != nil {
+			if pred.Link.TargetUnique.AllRows {
+				continue
+			}
+			truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, pred.Link.TargetUnique, !pred.Not, pred.Not, scannedBytes)
+			if err != nil {
+				cleanup()
+				return nil, false, err
+			}
+			pks := truePKs
+			if pred.Not {
+				pks = falsePKs
+			}
+			if len(pks) == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+				cleanup()
+				return nil, true, nil
+			}
+			p, err := newLazyLinkUniqueProbe(scope, pred.Link.Hops, pks, pred.Link.IsNull, pred.Not)
+			if err != nil {
+				cleanup()
+				return nil, false, err
+			}
+			probes = append(probes, p)
+			continue
+		}
+		if pred.Link.TargetExpr != nil && pred.Link.TargetExpr.Kind == BitmapAllRows {
+			continue
+		}
+		pair, err := evalBitmapPairOnTable(tx, acct, scope, target, pred.Link.TargetExpr, !pred.Not, pred.Not, scannedBytes)
+		if err != nil {
+			cleanup()
+			return nil, false, err
+		}
+		bm := pair.trueBM
+		if pred.Not {
+			bm = pair.falseBM
+		}
+		card := uint64(0)
+		if bm != nil {
+			card = bm.bm.Cardinality()
+		}
+		if card == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+			bm.release()
+			cleanup()
+			return nil, true, nil
+		}
+		p, err := newLazyLinkProbe(scope, pred.Link.Hops, bm, pred.Link.IsNull, pred.Not)
+		if err != nil {
+			bm.release()
+			cleanup()
+			return nil, false, err
+		}
+		probes = append(probes, p)
+	}
+	return probes, false, nil
 }

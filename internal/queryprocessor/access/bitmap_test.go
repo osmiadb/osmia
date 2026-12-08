@@ -1511,3 +1511,143 @@ func (l *accessTestLeader) RaiseCounter(_ context.Context, m commitrequest.Mark,
 	}
 	return nil
 }
+
+// Multi-hop pull-back through a 0-bitmap intermediate table whose link matches
+// its PK prefix decodes intermediate PKs directly from table_row keys without
+// querying row_id_map.
+func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
+	i64 := types.Of(types.Int64)
+	str := types.Of(types.String)
+
+	// projects(id PK, status, INDEX(status))
+	projectsDef := catalog.NewTable(501)
+	for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "status", Type: str}} {
+		if _, err := projectsDef.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := projectsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	statusIdx, err := projectsDef.AddIndex(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// milestones(project_id, milestone_no, PK(project_id, milestone_no)) -- 0 bitmap indexes!
+	milestonesDef := catalog.NewTable(502)
+	for _, c := range []catalog.Column{{Name: "project_id", Type: i64}, {Name: "milestone_no", Type: i64}} {
+		if _, err := milestonesDef.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := milestonesDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	// tasks(id PK, project_id, milestone_no, INDEX(project_id), INDEX(milestone_no))
+	tasksDef := catalog.NewTable(503)
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: i64},
+		{Name: "project_id", Type: i64},
+		{Name: "milestone_no", Type: i64},
+	} {
+		if _, err := tasksDef.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tasksDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	projIdx, err := tasksDef.AddIndex(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msIdx, err := tasksDef.AddIndex(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projects := Table{Def: projectsDef}
+	milestones := Table{Def: milestonesDef}
+	tasks := Table{Def: tasksDef}
+
+	tx := newBitmapMemTxn()
+	acct := statement(t)
+	for _, r := range [][]types.Value{
+		{types.Int64Value(10), types.StringValue("ACTIVE")},
+		{types.Int64Value(20), types.StringValue("CLOSED")},
+	} {
+		if err := ApplyBitmap(tx, acct, &projects, "VALUES", Change{New: encoded(t, projects, r)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range [][]types.Value{
+		{types.Int64Value(10), types.Int64Value(1)},
+		{types.Int64Value(10), types.Int64Value(2)},
+		{types.Int64Value(20), types.Int64Value(1)},
+	} {
+		if err := Apply(tx, acct, &milestones, "VALUES", Change{New: encoded(t, milestones, r)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range [][]types.Value{
+		{types.Int64Value(1), types.Int64Value(10), types.Int64Value(1)},
+		{types.Int64Value(2), types.Int64Value(10), types.Int64Value(2)},
+		{types.Int64Value(3), types.Int64Value(20), types.Int64Value(1)},
+	} {
+		if err := ApplyBitmap(tx, acct, &tasks, "VALUES", Change{New: encoded(t, tasks, r)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	linkPred := BitmapLinkExpr{
+		Hops: []BitmapLinkHop{
+			{
+				Origin: tasks,
+				Target: milestones,
+				Cols: []LinkColumnAccess{
+					{ColPos: 1, IndexID: uint32(projIdx)},
+					{ColPos: 2, IndexID: uint32(msIdx)},
+				},
+			},
+			{
+				Origin:   milestones,
+				Target:   projects,
+				PKPrefix: true,
+				Cols:     []LinkColumnAccess{{ColPos: 0}},
+			},
+		},
+		TargetExpr: &BitmapExpr{
+			Kind:    BitmapEq,
+			IndexID: uint32(statusIdx),
+			Value:   types.StringValue("ACTIVE"),
+		},
+	}
+
+	// 1. Direct EvalBitmap (evalLink pull-back path).
+	res, err := EvalBitmap(tx, acct, tasks, &BitmapExpr{Kind: BitmapLink, Link: &linkPred})
+	if err != nil {
+		t.Fatalf("EvalBitmap: %v", err)
+	}
+	defer res.Release()
+	if got := res.Rows.Cardinality(); got != 2 {
+		t.Fatalf("EvalBitmap cardinality = %d, want 2", got)
+	}
+
+	// 2. ScanBitmap with adaptive LazyLinks (pullBackChainFromTarget path).
+	var gotIDs []int64
+	err = ScanBitmap(tx, acct, tasks, BitmapScanOptions{
+		LazyLinks: []AdaptiveLinkPred{{Link: linkPred}},
+	}, func(row Row, _ int) (bool, error) {
+		gotIDs = append(gotIDs, row.Values[0].AsInt64())
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ScanBitmap: %v", err)
+	}
+	slices.Sort(gotIDs)
+	if want := []int64{1, 2}; !slices.Equal(gotIDs, want) {
+		t.Fatalf("ScanBitmap ids = %v, want %v", gotIDs, want)
+	}
+}

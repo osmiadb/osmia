@@ -156,7 +156,15 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	}
 	baseRel := sel.sc.relations[0]
 	for _, pos := range unique {
-		if slices.ContainsFunc(out.Order, func(k SortKey) bool { return k.Value.Slot == pos }) {
+		if slices.ContainsFunc(out.Order, func(k SortKey) bool {
+			if k.Value.Slot == pos {
+				return true
+			}
+			if lp, ok := k.Value.LinkCol.DirectLocalPos(0); ok && lp == pos {
+				return true
+			}
+			return false
+		}) {
 			continue
 		}
 		out.Order = append(out.Order, SortKey{

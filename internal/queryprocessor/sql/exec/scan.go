@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -147,7 +148,7 @@ func equalValues(xs []*bind.Expr, left []types.Value, env *bind.Env, acct func()
 // fixed expression fails at runtime (and the statement account has not failed),
 // that leaf falls back to access.BitmapAllRows so per-row WHERE evaluation
 // preserves short-circuit error semantics.
-func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.Env, acct func() *account.Statement) (*access.BitmapExpr, error) {
+func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource txn.Source, baseHasBM bool) (*access.BitmapExpr, error) {
 	fallback := func(leaf *plan.BitmapExpr) (*access.BitmapExpr, error) {
 		if err := r.acct.Pass(0); err != nil {
 			return nil, err
@@ -165,7 +166,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 		}
 		ch := make([]*access.BitmapExpr, len(e.Children))
 		for i, c := range e.Children {
-			ev, err := r.evalBitmapExpr(c, left, env, acct)
+			ev, err := r.evalBitmapExpr(c, left, env, acct, baseRowSource, baseHasBM)
 			if err != nil {
 				return nil, err
 			}
@@ -283,7 +284,8 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			IsNull: e.Link.IsNull,
 		}
 		if e.Link.TargetWhere != nil {
-			tw, err := r.evalBitmapExpr(e.Link.TargetWhere, left, env, acct)
+			lastHop := e.Link.Hops[len(e.Link.Hops)-1]
+			tw, err := r.evalBitmapExpr(e.Link.TargetWhere, left, env, acct, lastHop.TargetPKSource, true)
 			if err != nil {
 				return nil, err
 			}
@@ -296,7 +298,14 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 				return nil, err
 			}
 			if failed {
-				return &access.BitmapExpr{Kind: access.BitmapAllRows, Source: tu.Source}, nil
+				if baseHasBM {
+					return &access.BitmapExpr{Kind: access.BitmapAllRows, Source: baseRowSource}, nil
+				}
+				le.TargetUnique = &access.UniqueTargetPred{
+					Source:  tu.Source,
+					AllRows: true,
+				}
+				return &access.BitmapExpr{Kind: access.BitmapLink, Link: le}, nil
 			}
 			le.TargetUnique = &access.UniqueTargetPred{
 				Range:   rng,
@@ -745,9 +754,10 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	}
 	bp := s.Bitmap
 	rowSource := bitmapRowSource(bp)
+	baseHasBM := access.HasBitmapIndexes(s.Table.Def)
 
 	if clo := bp.CrossLinkOrder; clo != nil {
-		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(bp.Where, clo, left, env, getAcct)
+		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(bp.Where, clo, left, env, getAcct, rowSource, baseHasBM)
 		if err != nil || empty {
 			return err
 		}
@@ -787,7 +797,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		oc := bp.OrderBy[0]
 		var extraNull *access.BitmapExpr
 		if bp.ExtraNullWhere != nil {
-			extraNull, err = r.evalBitmapExpr(bp.ExtraNullWhere, left, env, getAcct)
+			extraNull, err = r.evalBitmapExpr(bp.ExtraNullWhere, left, env, getAcct, rowSource, baseHasBM)
 			if err != nil {
 				return err
 			}
@@ -817,32 +827,31 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	}
 
 	if bp.ExtraNullWhere != nil && len(bp.OrderBy) == 1 {
+		// Nullable composite PK-shortcut ORDER BY (e.g. ORDER BY s.ms.p_id):
+		// keep WHERE predicates on oc.Key in remWhere so rows with
+		// (p_id = X, m_id IS NULL) are still visited in the merged NULL phase.
 		oc := bp.OrderBy[0]
-		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remExpr, empty, err := r.splitOrderWhere(bp.Where, oc.Key, left, env, getAcct)
-		if err != nil || empty {
+		whereExpr, err := r.evalBitmapExpr(bp.Where, left, env, getAcct, rowSource, baseHasBM)
+		if err != nil {
 			return err
 		}
-		remWhere, lazyLinks := splitTopLevelAdaptiveLinks(remExpr)
-		extraNull, err := r.evalBitmapExpr(bp.ExtraNullWhere, left, env, getAcct)
+		remWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
+		extraNull, err := r.evalBitmapExpr(bp.ExtraNullWhere, left, env, getAcct, rowSource, baseHasBM)
 		if err != nil {
 			return err
 		}
 		opts := access.BitmapPageOptions{
-			OrderIndexID:     oc.Key.ID,
-			Desc:             oc.Desc,
-			NullsFirst:       oc.NullsFirst,
-			PKDesc:           bp.OrderPKDesc,
-			OrderLower:       orderLower,
-			OrderUpper:       orderUpper,
-			OrderNullOnly:    orderNullOnly,
-			OrderExcludeNull: orderExcludeNull,
-			Where:            remWhere,
-			LazyLinks:        lazyLinks,
-			ExtraNullWhere:   extraNull,
-			ScanLimit:        access.PageScanNoLimit,
-			OrderSource:      oc.Source,
-			RowSource:        oc.Source,
-			Columns:          s.Columns,
+			OrderIndexID:   oc.Key.ID,
+			Desc:           oc.Desc,
+			NullsFirst:     oc.NullsFirst,
+			PKDesc:         bp.OrderPKDesc,
+			Where:          remWhere,
+			LazyLinks:      lazyLinks,
+			ExtraNullWhere: extraNull,
+			ScanLimit:      access.PageScanNoLimit,
+			OrderSource:    oc.Source,
+			RowSource:      oc.Source,
+			Columns:        s.Columns,
 		}
 		_, err = access.ScanBitmapPage(tx, r.acct, s.Table.Table, opts, func(row access.Row, size int) (access.PageAction, error) {
 			more, err := fn(row, size)
@@ -857,7 +866,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		return err
 	}
 
-	whereExpr, err := r.evalBitmapExpr(bp.Where, left, env, getAcct)
+	whereExpr, err := r.evalBitmapExpr(bp.Where, left, env, getAcct, rowSource, baseHasBM)
 	if err != nil {
 		return err
 	}

@@ -316,6 +316,10 @@ type Config struct {
 	// redelivery became due, or a settlement made room. The Adjudicator calls
 	// it while it decides no other request, so it does not block.
 	ConsumersReady func(ids []uint64)
+	// SharedHistory, when non-nil, is the local Shard 0 CommitHistory used by
+	// Data Shard Adjudicators to check req.SharedReads against
+	// req.SharedSnapshot on write commits.
+	SharedHistory *CommitHistory
 
 	// Optional cache budget overrides; zero uses the default (or small-threshold)
 	// budget for each cache.
@@ -343,8 +347,12 @@ type Adjudicator struct {
 	serial chan struct{}
 	// appended is the LSN of the last entry that the Adjudicator appended,
 	// or the floor before the first one. Only the holder of the token of
-	// serial uses it.
-	appended logentry.LSN
+	// serial uses it. appendedAtomic mirrors appended for concurrent readers.
+	appended       logentry.LSN
+	appendedAtomic atomic.Uint64
+	// sharedHistory is the local Shard 0 CommitHistory for validating
+	// req.SharedReads on Data Shard write commits, or nil on Meta/Shard 0.
+	sharedHistory *CommitHistory
 	// catalog is the catalog version of the last entry of the term that
 	// changed the catalog, or 0 when none did. Only the holder of the token of
 	// serial uses it. catalogLSN is the LSN of that entry on this Adjudicator's
@@ -421,9 +429,10 @@ func Start(c Config) *Adjudicator {
 		closed:    c.Closed,
 		clock:     lc,
 		metrics:   c.Metrics,
-		serial:    make(chan struct{}, 1),
-		appended:  c.Floor,
-		catalog:   c.CatalogVersion,
+		serial:        make(chan struct{}, 1),
+		appended:      c.Floor,
+		sharedHistory: c.SharedHistory,
+		catalog:       c.CatalogVersion,
 		history:   history{floor: c.Floor, max: histMax},
 		ids:       objectIDs{highest: c.ObjectIDs},
 		counters:  counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
@@ -434,6 +443,7 @@ func Start(c Config) *Adjudicator {
 		readRange: c.ReadRange,
 		waits:     newWaits(),
 	}
+	a.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
 	if c.MaxConsumerSchedBytes > 0 {
 		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes
@@ -478,6 +488,10 @@ func (a *Adjudicator) NewV7() uuid.UUID { return a.clock.NewV7() }
 // soon as the Adjudicator appends it to the Journal, before the Journal
 // commits it.
 func (a *Adjudicator) CatalogLSN() logentry.LSN { return logentry.LSN(a.catalogLSN.Load()) }
+
+// AppendedLSN returns the LSN of the last entry that the Adjudicator appended
+// to its journal, or the initial floor before the first append.
+func (a *Adjudicator) AppendedLSN() logentry.LSN { return logentry.LSN(a.appendedAtomic.Load()) }
 
 // lock takes the token of serial. It fails when ctx ends first.
 func (a *Adjudicator) lock(ctx context.Context) error {
@@ -831,13 +845,37 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 
 // conflict returns the answer Aborted when the history cannot tell what an
 // entry after the snapshot of req wrote, or when such an entry wrote into a
-// range that req read. The caller holds the token of serial.
+// range that req read. When SharedHistory is configured and req carries
+// SharedReads, it also validates req.SharedReads against req.SharedSnapshot
+// while keeping Answer.LSN at this shard's a.appended and selecting the
+// earliest conflicting read index when both conflict. The caller holds the
+// token of serial.
 func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer, bool) {
-	reason, read, ok := a.history.check(req.Snapshot, req.Reads)
-	if !ok {
-		return commitrequest.Answer{}, false
+	r1, idx1, ok1 := a.history.check(req.Snapshot, req.Reads)
+	var (
+		r2   commitrequest.Reason
+		idx2 int
+		ok2  bool
+	)
+	if a.sharedHistory != nil && len(req.SharedReads) > 0 {
+		r2, idx2, ok2 = a.sharedHistory.Check(req.SharedSnapshot, req.SharedReads)
 	}
-	return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: a.appended, Read: read}, true
+	switch {
+	case !ok1 && !ok2:
+		return commitrequest.Answer{}, false
+	case ok1 && !ok2:
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r1, LSN: a.appended, Read: idx1}, true
+	case !ok1 && ok2:
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r2, LSN: a.appended, Read: idx2, SharedConflict: true}, true
+	case r1 != commitrequest.Conflict:
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r1, LSN: a.appended}, true
+	case r2 != commitrequest.Conflict:
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r2, LSN: a.appended, SharedConflict: true}, true
+	case idx2 < idx1:
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r2, LSN: a.appended, Read: idx2, SharedConflict: true}, true
+	default:
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r1, LSN: a.appended, Read: idx1}, true
+	}
 }
 
 // promoteDue makes the scheduled events of each Stream of loads whose
@@ -946,6 +984,7 @@ func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion 
 	switch {
 	case err == nil:
 		a.appended = lsn
+		a.appendedAtomic.Store(uint64(lsn))
 		return lsn, nil
 	case ctx.Err() != nil:
 		return 0, ctx.Err()

@@ -45,6 +45,8 @@ type Read struct {
 	// name is the index of the name of the source of the read in the names
 	// of the record of the reads, plus 1, or 0 for a read with no source.
 	name int32
+	// shared is true when the read targeted a SHARED table on Shard 0.
+	shared bool
 }
 
 // Source is a read of a statement that makes reads of a transaction, such as
@@ -173,6 +175,8 @@ type readSet struct {
 	// it read, which the defect defectFirstTableOnly keeps.
 	firstStep int
 	first     uint64
+	// hasShared is true when reads contains at least one SHARED-table read.
+	hasShared bool
 }
 
 // sourced is a source of the reads of a statement, and the index of its name
@@ -235,13 +239,28 @@ func (s *readSet) laterTable(step int, key []byte) bool {
 // or with no source for nil. It fails when the account refuses the read,
 // and then records nothing.
 func (s *readSet) key(step int, src Source, key []byte) error {
+	return s.addKey(step, src, key, false)
+}
+
+// keyShared records a point read on Shard 0 for a SHARED table, charging the
+// same transaction read_record budget and preserving unified statement order.
+func (s *readSet) keyShared(step int, src Source, key []byte) error {
+	return s.addKey(step, src, key, true)
+}
+
+func (s *readSet) addKey(step int, src Source, key []byte, shared bool) error {
 	if s.laterTable(step, key) {
 		return nil
 	}
 	if err := s.acct.ReadKey(key); err != nil {
 		return err
 	}
-	s.reads = append(s.reads, pointRead(step, s.nameOf(step, src), key))
+	r := pointRead(step, s.nameOf(step, src), key)
+	r.shared = shared
+	if shared {
+		s.hasShared = true
+	}
+	s.reads = append(s.reads, r)
 	return nil
 }
 
@@ -250,6 +269,16 @@ func (s *readSet) key(step int, src Source, key []byte) error {
 // same range before: the range keeps the source of its first read. It fails
 // as key does.
 func (s *readSet) span(step int, src Source, lower, upper []byte) error {
+	return s.addSpan(step, src, lower, upper, false)
+}
+
+// spanShared records a range read on Shard 0 for a SHARED table, charging the
+// same transaction read_record budget and preserving unified statement order.
+func (s *readSet) spanShared(step int, src Source, lower, upper []byte) error {
+	return s.addSpan(step, src, lower, upper, true)
+}
+
+func (s *readSet) addSpan(step int, src Source, lower, upper []byte, shared bool) error {
 	if s.laterTable(step, lower) {
 		return nil
 	}
@@ -264,7 +293,12 @@ func (s *readSet) span(step int, src Source, lower, upper []byte) error {
 		return err
 	}
 	s.spans[string(s.buf)] = struct{}{}
-	s.reads = append(s.reads, spanRead(step, s.nameOf(step, src), lower, upper))
+	r := spanRead(step, s.nameOf(step, src), lower, upper)
+	r.shared = shared
+	if shared {
+		s.hasShared = true
+	}
+	s.reads = append(s.reads, r)
 	return nil
 }
 

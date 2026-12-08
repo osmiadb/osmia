@@ -1,0 +1,184 @@
+package bind
+
+import (
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+func sharedCatalog(t *testing.T) multiTable {
+	t.Helper()
+	// Shared standard table: public.plans (id INT64, name STRING, SHARED)
+	plans := catalog.NewTable(20)
+	idCol, _ := plans.AddColumn("id", types.Of(types.Int64))
+	_, _ = plans.AddColumn("name", types.Of(types.String))
+	_ = plans.SetPrimaryKey("_pkey", []catalog.ColumnID{idCol})
+	plans.Shared = true
+
+	// Non-SHARED non-tenant table: public.secrets (id INT64, val STRING)
+	secrets := catalog.NewTable(21)
+	sid, _ := secrets.AddColumn("id", types.Of(types.Int64))
+	_, _ = secrets.AddColumn("val", types.Of(types.String))
+	_ = secrets.SetPrimaryKey("_pkey", []catalog.ColumnID{sid})
+
+	// Shared table with REF to secrets: public.shared_ref (id INT64, sec REF(public.secrets), SHARED)
+	sharedRef := catalog.NewTable(22)
+	rid, _ := sharedRef.AddColumn("id", types.Of(types.Int64))
+	_, _ = sharedRef.AddColumn("sec", types.RefOf(types.RefTarget{ID: uint64(secrets.ID), Name: "public.secrets"}, types.Of(types.Int64)))
+	_ = sharedRef.SetPrimaryKey("_pkey", []catalog.ColumnID{rid})
+	sharedRef.Shared = true
+
+	// Tenant table: public.invoices (tn STRING, id INT64, plan_id INT64, TENANT KEY (tn))
+	invoices := catalog.NewTable(23)
+	tnCol, _ := invoices.AddColumn("tn", types.Of(types.String))
+	iid, _ := invoices.AddColumn("id", types.Of(types.Int64))
+	_, _ = invoices.AddColumn("plan_id", types.Of(types.Int64))
+	_ = invoices.SetPrimaryKey("_pkey", []catalog.ColumnID{iid})
+	invoices.TenantColumn = tnCol
+
+	return multiTable{
+		byName: map[string]*catalog.Table{
+			"plans":      plans,
+			"secrets":    secrets,
+			"shared_ref": sharedRef,
+			"invoices":   invoices,
+		},
+		byID: map[catalog.ObjectID]*catalog.Table{
+			plans.ID:     plans,
+			secrets.ID:   secrets,
+			sharedRef.ID: sharedRef,
+			invoices.ID:  invoices,
+		},
+	}
+}
+
+type multiTable struct {
+	byName map[string]*catalog.Table
+	byID   map[catalog.ObjectID]*catalog.Table
+}
+
+func (m multiTable) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
+	if ns == catalog.NoNamespace && name == catalog.PublicName {
+		return catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID}, true, nil
+	}
+	if ns == catalog.PublicID {
+		if tbl, ok := m.byName[name]; ok {
+			return catalog.NameTarget{Kind: catalog.KindTable, ID: tbl.ID}, true, nil
+		}
+	}
+	return catalog.NameTarget{}, false, nil
+}
+
+func (m multiTable) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	if tbl, ok := m.byID[id]; ok {
+		return tbl, true, nil
+	}
+	return nil, false, nil
+}
+
+func TestBindCreateTableSharedValidation(t *testing.T) {
+	cat := sharedCatalog(t)
+
+	// Valid SHARED standard table.
+	st, err := bindIn(t, "CREATE TABLE flags (id INT64, enabled BOOL, SHARED, PRIMARY KEY (id))", cat, cat)
+	if err != nil {
+		t.Fatalf("CREATE TABLE ... SHARED: %v", err)
+	}
+	ct, ok := st.(*CreateTable)
+	if !ok || !ct.Def.Shared {
+		t.Fatalf("CREATE TABLE ... SHARED got %T (Shared=%v), want *CreateTable with Shared=true", st, ct != nil && ct.Def.Shared)
+	}
+
+	// Reject duplicate SHARED, SHARED + TENANT KEY, and SHARED + APPEND ONLY.
+	for _, sql := range []string{
+		"CREATE TABLE dup_sh (id INT64, SHARED, SHARED, PRIMARY KEY (id))",
+		"CREATE TABLE both_sh (tn STRING, id INT64, TENANT KEY (tn), SHARED, PRIMARY KEY (id))",
+		"CREATE APPEND ONLY TABLE ao_sh (ts TIMESTAMP, v INT64, TIME INDEX (ts), SHARED)",
+	} {
+		if _, err := bindIn(t, sql, cat, cat); reasonOf(err) != reasons.InvalidRequest {
+			t.Errorf("bind %q = %v, want INVALID_REQUEST", sql, err)
+		}
+	}
+}
+
+func TestBindSharedTableTenantedAccessRules(t *testing.T) {
+	cat := sharedCatalog(t)
+	tn, err := tenant.Parse("acme", "test")
+	if err != nil {
+		t.Fatalf("tenant.Parse: %v", err)
+	}
+
+	bindReq := func(sql string, query, paginated bool) error {
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("Parse(%q): %v", sql, perr)
+		}
+		_, err := Bind(p, Catalog{Uses: cat, Reads: cat, Snapshot: cat}, Request{
+			Tenant:    tn,
+			Query:     query,
+			Paginated: paginated,
+		})
+		return err
+	}
+
+	// Tenanted reads of SHARED tables (Query, Tx, paginated, subqueries, DML reading SHARED) succeed.
+	for _, tc := range []struct {
+		sql       string
+		query     bool
+		paginated bool
+	}{
+		{"SELECT id, name FROM plans WHERE id = 1", true, false},
+		{"SELECT id, name FROM plans ORDER BY id", true, true},
+		{"SELECT id, name FROM plans WHERE id = 1", false, false},
+		{"SELECT id, name FROM plans ORDER BY id", false, true},
+		{"SELECT id FROM invoices WHERE plan_id IN (SELECT id FROM plans)", false, false},
+		{"SELECT id, (SELECT name FROM plans WHERE id = invoices.plan_id) FROM invoices", true, false},
+		{"INSERT INTO invoices (id, plan_id) SELECT 1, id FROM plans WHERE id = 1", false, false},
+		{"UPDATE invoices SET plan_id = (SELECT id FROM plans WHERE id = 2) WHERE id = 1", false, false},
+		{"DELETE FROM invoices WHERE plan_id IN (SELECT id FROM plans WHERE name = 'old')", false, false},
+		{"EXPLAIN SELECT id, name FROM plans", false, false},
+	} {
+		if err := bindReq(tc.sql, tc.query, tc.paginated); err != nil {
+			t.Errorf("tenanted bind %q (query=%v, paginated=%v) = %v, want nil", tc.sql, tc.query, tc.paginated, err)
+		}
+	}
+
+	// Tenanted writes / TRUNCATE on SHARED tables fail with INVALID_REQUEST.
+	for _, sql := range []string{
+		"INSERT INTO plans (id, name) VALUES (1, 'pro')",
+		"UPDATE plans SET name = 'pro' WHERE id = 1",
+		"DELETE FROM plans WHERE id = 1",
+		"TRUNCATE TABLE plans",
+		"EXPLAIN INSERT INTO plans (id, name) VALUES (1, 'pro')",
+		"EXPLAIN UPDATE plans SET name = 'pro' WHERE id = 1",
+		"EXPLAIN DELETE FROM plans WHERE id = 1",
+		"EXPLAIN TRUNCATE TABLE plans",
+	} {
+		if err := bindReq(sql, false, false); reasonOf(err) != reasons.InvalidRequest {
+			t.Errorf("tenanted write %q = %v, want INVALID_REQUEST", sql, err)
+		}
+	}
+
+	// Tenanted reads, writes, and REF path hops into non-SHARED non-tenant tables fail with INVALID_REQUEST.
+	for _, tc := range []struct {
+		sql   string
+		query bool
+	}{
+		{"SELECT id, val FROM secrets", true},
+		{"SELECT id, val FROM secrets", false},
+		{"INSERT INTO secrets (id, val) VALUES (1, 'x')", false},
+		{"UPDATE secrets SET val = 'y' WHERE id = 1", false},
+		{"DELETE FROM secrets WHERE id = 1", false},
+		{"TRUNCATE TABLE secrets", false},
+		{"SELECT r.sec.val FROM shared_ref AS r", true},
+		{"SELECT r.sec.val FROM shared_ref AS r", false},
+	} {
+		if err := bindReq(tc.sql, tc.query, false); reasonOf(err) != reasons.InvalidRequest {
+			t.Errorf("tenanted non-SHARED %q (query=%v) = %v, want INVALID_REQUEST", tc.sql, tc.query, err)
+		}
+	}
+}

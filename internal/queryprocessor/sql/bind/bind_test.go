@@ -332,7 +332,6 @@ func TestBindRefusesUnbuiltTypeLinkSharedAndUnnestForms(t *testing.T) {
 	c := oneTable{t: items(t), reads: &n}
 	for _, sql := range []string{
 		"CREATE TABLE u (id task_id, PRIMARY KEY (id))",
-		"CREATE TABLE u (id INT64, SHARED, PRIMARY KEY (id))",
 		"CREATE TABLE u (id INT64, PRIMARY KEY (id), LINK parent (id) TO t)",
 		"ALTER TABLE t ADD LINK parent (id) TO t",
 		"ALTER TABLE t DROP LINK parent",

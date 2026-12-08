@@ -26,6 +26,11 @@ import (
 // few writes into what it read commits without that stop.
 const concurrentRuns = 3
 
+// aloneSharedRetries is the maximum number of serialized attempts when a
+// tenanted batch reading a SHARED table keeps conflicting with concurrent
+// Shard 0 writes before returning TX_CONFLICT.
+const aloneSharedRetries = 3
+
 // shortBatch is the limit of the time of a short batch. A batch is short
 // when its last run at the same time as the others took less than it. A
 // batch that runs alone stops every other commit for the time of its run,
@@ -73,7 +78,13 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun) ([]exec.Result, e
 		return nil, p.failLong(ctx, b, limit)
 	}
 	testport.Scene(sceneSerialized)
-	return p.runAloneBatch(ctx, b)
+	for range aloneSharedRetries {
+		results, err = p.runAloneBatch(ctx, b)
+		if !errors.Is(err, errConflict) {
+			return results, err
+		}
+	}
+	return nil, p.failSharedConflict(ctx, b)
 }
 
 // again checks the preconditions of the run of the batch b that conflicted
@@ -134,5 +145,28 @@ func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Durati
 		message += "; in the last run, a transaction that committed after its snapshot wrote into " + read
 	}
 	//msgcheck:allow the message holds numbers, durations, and the words that name a table, a key, and columns, which an error can hold
+	return abort(tx, dberr.New(reasons.TxConflict, message, conflictFields(b.read, b)...))
+}
+
+// failSharedConflict converts a persistent Shard 0 SHARED-table conflict
+// during runAloneBatch into TX_CONFLICT with read metadata (or no read
+// metadata on history eviction), after rechecking preconditions.
+func (p *Processor) failSharedConflict(ctx context.Context, b *batchRun) error {
+	s, err := p.snapshot(ctx, b.seen, false)
+	if err != nil {
+		return err
+	}
+	tx := p.newTx(s, b.req)
+	if err := p.again(s, *b); err != nil {
+		return abort(tx, err)
+	}
+	message := fmt.Sprintf("the batch conflicted with concurrent writes to a SHARED table in each of its %d serialized runs", aloneSharedRetries)
+	if read := conflictRead(b.read); read != "" && b.read.InStep {
+		_, index, kind := b.part(b.read.Step)
+		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of %s %d", read, kind, index+1)
+	} else if read != "" {
+		message += "; in the last run, a transaction that committed after its snapshot wrote into " + read
+	}
+	//msgcheck:allow the message holds numbers and the words that name a table, a key, and columns, which an error can hold
 	return abort(tx, dberr.New(reasons.TxConflict, message, conflictFields(b.read, b)...))
 }

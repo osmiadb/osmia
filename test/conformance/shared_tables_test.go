@@ -1,0 +1,511 @@
+package conformance
+
+import (
+	"slices"
+	"testing"
+
+	"connectrpc.com/connect/v2"
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+)
+
+// TestSharedTablesReadAfterWriteAndAccessControl verifies SHARED table DDL
+// rules, system.tables.is_shared, immediate TX-4 read-after-write visibility
+// from Shard 0 to tenanted Query/ExecuteTx/Transaction across distinct Data
+// Shards, tenanted DML reading SHARED tables via subqueries, and INVALID_REQUEST
+// rejections for tenanted writes to SHARED tables and tenanted access to
+// non-SHARED non-tenant tables.
+func TestSharedTablesReadAfterWriteAndAccessControl(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 2)
+
+			// Invalid SHARED DDL declarations fail with INVALID_REQUEST.
+			for _, badDDL := range []string{
+				"CREATE TABLE sh_dup (id INT64, SHARED, SHARED, PRIMARY KEY (id))",
+				"CREATE TABLE sh_both (tn STRING, id INT64, TENANT KEY (tn), SHARED, PRIMARY KEY (id))",
+				"CREATE APPEND ONLY TABLE sh_ao (ts TIMESTAMP, v INT64, TIME INDEX (ts), SHARED)",
+			} {
+				got := cl.executeTx(t, sqlBatch(badDDL))
+				wantError(t, badDDL, got, connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "0"})
+			}
+
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE sh_plans (id INT64, name STRING, max_tasks INT64, SHARED, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE sh_private (id INT64, secret STRING, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE sh_tasks (tn STRING, id INT64, plan_id INT64, note STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
+			)
+
+			// Verify system.tables.is_shared reports true only for sh_plans.
+			got, res := cl.query(t, &osmiav1.QueryRequest{
+				Sql: "SELECT table_name, is_shared FROM system.tables WHERE schema_name = 'public' ORDER BY table_name",
+			})
+			if got.code != 0 {
+				t.Fatalf("Query system.tables = %v", got)
+			}
+			checkRowSet(t, "system.tables is_shared", res.GetColumns(), res.GetRows(),
+				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "is_shared", Type: "BOOL"}},
+				[]*osmiav1.Row{
+					values(stringValue("sh_plans"), boolValue(true)),
+					values(stringValue("sh_private"), boolValue(false)),
+					values(stringValue("sh_tasks"), boolValue(false)),
+				},
+				true,
+			)
+
+			// TX-4: INSERT on Shard 0 is immediately visible to tenanted Query and ExecuteTx.
+			if got := cl.executeTx(t, sqlBatch(
+				"INSERT INTO sh_plans (id, name, max_tasks) VALUES (1, 'starter', 10), (2, 'pro', 100)",
+				"INSERT INTO sh_private (id, secret) VALUES (1, 'top-secret')",
+			)); got.code != 0 {
+				t.Fatalf("Shard 0 INSERT = %v", got)
+			}
+
+			planCols := []*osmiav1.Column{
+				{Name: "id", Type: "INT64"},
+				{Name: "name", Type: "STRING"},
+				{Name: "max_tasks", Type: "INT64"},
+			}
+			for _, tn := range tenants {
+				cl.checkIn(t, tn, "SELECT id, name, max_tasks FROM sh_plans ORDER BY id", planCols, []*osmiav1.Row{
+					values(int64Value(1), stringValue("starter"), int64Value(10)),
+					values(int64Value(2), stringValue("pro"), int64Value(100)),
+				}, true)
+			}
+
+			// TX-4: UPDATE on Shard 0 is immediately visible to tenanted Query/Tx.
+			if got := cl.executeTx(t, sqlBatch("UPDATE sh_plans SET max_tasks = 250 WHERE id = 2")); got.code != 0 {
+				t.Fatalf("Shard 0 UPDATE = %v", got)
+			}
+			for _, tn := range tenants {
+				cl.checkIn(t, tn, "SELECT id, name, max_tasks FROM sh_plans WHERE id = 2", planCols, []*osmiav1.Row{
+					values(int64Value(2), stringValue("pro"), int64Value(250)),
+				}, true)
+			}
+
+			// Tenanted DML reading SHARED table via INSERT ... SELECT, UPDATE subquery,
+			// and DELETE subquery succeeds.
+			cl.batchIn(t, tenants[0],
+				sqlStep("INSERT INTO sh_tasks (id, plan_id, note) SELECT id, id, name FROM sh_plans WHERE id = 2"),
+				sqlStep("UPDATE sh_tasks SET note = (SELECT name FROM sh_plans WHERE id = 1) WHERE id = 2"),
+			)
+			cl.checkIn(t, tenants[0], "SELECT id, plan_id, note FROM sh_tasks", []*osmiav1.Column{
+				{Name: "id", Type: "INT64"}, {Name: "plan_id", Type: "INT64"}, {Name: "note", Type: "STRING"},
+			}, []*osmiav1.Row{
+				values(int64Value(2), int64Value(2), stringValue("starter")),
+			}, true)
+			cl.batchIn(t, tenants[0],
+				sqlStep("DELETE FROM sh_tasks WHERE plan_id IN (SELECT id FROM sh_plans WHERE max_tasks = 250)"),
+			)
+			cl.checkIn(t, tenants[0], "SELECT id, plan_id, note FROM sh_tasks", []*osmiav1.Column{
+				{Name: "id", Type: "INT64"}, {Name: "plan_id", Type: "INT64"}, {Name: "note", Type: "STRING"},
+			}, nil, true)
+
+			// TX-4: DELETE and TRUNCATE TABLE on Shard 0 are immediately visible.
+			if got := cl.executeTx(t, sqlBatch("DELETE FROM sh_plans WHERE id = 1")); got.code != 0 {
+				t.Fatalf("Shard 0 DELETE = %v", got)
+			}
+			cl.checkIn(t, tenants[1], "SELECT id, name, max_tasks FROM sh_plans", planCols, []*osmiav1.Row{
+				values(int64Value(2), stringValue("pro"), int64Value(250)),
+			}, true)
+			if got := cl.executeTx(t, sqlBatch("TRUNCATE TABLE sh_plans")); got.code != 0 {
+				t.Fatalf("Shard 0 TRUNCATE = %v", got)
+			}
+			cl.checkIn(t, tenants[0], "SELECT id, name, max_tasks FROM sh_plans", planCols, nil, true)
+
+			// Tenanted writes / TRUNCATE on SHARED table fail with INVALID_REQUEST.
+			for _, sql := range []string{
+				"INSERT INTO sh_plans (id, name, max_tasks) VALUES (9, 'bad', 1)",
+				"UPDATE sh_plans SET max_tasks = 1 WHERE id = 2",
+				"DELETE FROM sh_plans WHERE id = 2",
+				"TRUNCATE TABLE sh_plans",
+			} {
+				got := cl.executeTx(t, inTenant(tenants[0], sqlStep(sql)))
+				wantError(t, "tenanted write "+sql, got, connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "0"})
+			}
+
+			// Tenanted Query and ExecuteTx reject non-SHARED non-tenant table with INVALID_REQUEST.
+			got, _ = cl.query(t, &osmiav1.QueryRequest{Tenant: tenants[0], Sql: "SELECT id, secret FROM sh_private"})
+			wantError(t, "tenanted Query non-SHARED", got, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
+			for _, sql := range []string{
+				"SELECT id, secret FROM sh_private",
+				"INSERT INTO sh_private (id, secret) VALUES (2, 'no')",
+				"UPDATE sh_private SET secret = 'no' WHERE id = 1",
+				"DELETE FROM sh_private WHERE id = 1",
+				"TRUNCATE TABLE sh_private",
+			} {
+				got := cl.executeTx(t, inTenant(tenants[0], sqlStep(sql)))
+				wantError(t, "tenanted non-SHARED "+sql, got, connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "0"})
+			}
+		},
+	})
+}
+
+// TestSharedTablesSnapshotStabilityAndConflictMetadata verifies TX-3
+// multi-statement read-only snapshot stability on interactive transactions,
+// accurate TX_CONFLICT metadata for concurrent Shard 0 INSERT/UPDATE/DELETE/
+// TRUNCATE/DDL against tenanted write commits (PK, INDEX, UNIQUE, unified
+// statement order), and absence of false conflicts on disjoint Shard 0 rows.
+func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("interactive transactions use the gRPC bidirectional stream"),
+		config: AllConfigs(),
+		send:   InteractiveOnly("snapshot pinning and conflict inspection use interactive transactions"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 2)
+			tn := tenants[0]
+
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE sh_plans (id INT64, code STRING, tier STRING, lim INT64, SHARED, INDEX (tier), CONSTRAINT uq_code UNIQUE (code), PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE sh_orders (tn STRING, id INT64, lim INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
+			)
+			if got := cl.executeTx(t, sqlBatch(
+				"INSERT INTO sh_plans (id, code, tier, lim) VALUES (1, 'free', 'basic', 10), (2, 'pro', 'paid', 100)",
+			)); got.code != 0 {
+				t.Fatalf("seed sh_plans = %v", got)
+			}
+			cl.batchIn(t, tn, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (1, 10)"))
+
+			// 1. TX-3: Multi-statement read-only interactive transaction sees a
+			// stable pinned Shard 0 snapshot across concurrent Shard 0 mutations
+			// and commits without conflict.
+			ro := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			r1 := ro.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
+			if rows := r1.GetRows().GetRows(); len(rows) != 1 || rows[0].GetValues()[0].GetInt64Value() != 10 {
+				t.Fatalf("ro first read = %v, want 10", rows)
+			}
+			if got := cl.executeTx(t, sqlBatch(
+				"UPDATE sh_plans SET lim = 20 WHERE id = 1",
+				"INSERT INTO sh_plans (id, code, tier, lim) VALUES (3, 'ent', 'paid', 500)",
+			)); got.code != 0 {
+				t.Fatalf("concurrent Shard 0 write = %v", got)
+			}
+			r2 := ro.run(t, sqlStep("SELECT id, lim FROM sh_plans ORDER BY id"))
+			if rows := r2.GetRows().GetRows(); len(rows) != 2 || rows[0].GetValues()[1].GetInt64Value() != 10 {
+				t.Fatalf("ro second read saw concurrent Shard 0 writes: %v", rows)
+			}
+			if got, res := ro.call(t, "CommitTx", commitMessage); got.code != 0 || res.GetCommitted() == nil {
+				t.Fatalf("read-only interactive commit = %v, want committed", got)
+			}
+
+			// 2. Non-overlapping Shard 0 write does NOT conflict with tenanted write commit.
+			noConf := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			_ = noConf.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
+			if got := cl.executeTx(t, sqlBatch("UPDATE sh_plans SET lim = 110 WHERE id = 2")); got.code != 0 {
+				t.Fatalf("disjoint Shard 0 UPDATE = %v", got)
+			}
+			_ = noConf.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (2, 20)"))
+			if got, res := noConf.call(t, "CommitTx", commitMessage); got.code != 0 || res.GetCommitted() == nil {
+				t.Fatalf("disjoint Shard 0 write caused false conflict: %v", got)
+			}
+
+			// 3. Concurrent Shard 0 UPDATE on PK read -> TX_CONFLICT with PK metadata.
+			pkTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			_ = pkTx.run(t, sqlStep("SELECT lim FROM sh_plans AS p WHERE p.id = 1"))
+			if got := cl.executeTx(t, sqlBatch("UPDATE sh_plans SET lim = 25 WHERE id = 1")); got.code != 0 {
+				t.Fatalf("Shard 0 UPDATE id=1 = %v", got)
+			}
+			_ = pkTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (3, 20)"))
+			got, _ := pkTx.call(t, "CommitTx", commitMessage)
+			wantError(t, "PK SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
+				"objectType":   "table",
+				"objectName":   "public.sh_plans",
+				"keyType":      "PRIMARY_KEY",
+				"rangeColumns": "id",
+				"path":         "p",
+			})
+
+			// 4. Concurrent Shard 0 INSERT matching secondary INDEX read -> TX_CONFLICT with INDEX metadata.
+			idxTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			_ = idxTx.run(t, sqlStep("SELECT id FROM sh_plans WHERE tier = 'paid'"))
+			if got := cl.executeTx(t, sqlBatch("INSERT INTO sh_plans (id, code, tier, lim) VALUES (4, 'biz', 'paid', 300)")); got.code != 0 {
+				t.Fatalf("Shard 0 INSERT tier=paid = %v", got)
+			}
+			_ = idxTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (4, 300)"))
+			got, _ = idxTx.call(t, "CommitTx", commitMessage)
+			wantError(t, "INDEX SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
+				"objectType":   "table",
+				"objectName":   "public.sh_plans",
+				"keyType":      "INDEX",
+				"keyName":      "tier",
+				"rangeColumns": "tier",
+				"path":         "sh_plans",
+			})
+
+			// 5. Concurrent Shard 0 DELETE matching UNIQUE constraint read -> TX_CONFLICT with UNIQUE metadata.
+			uqTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			_ = uqTx.run(t, sqlStep("SELECT lim FROM sh_plans WHERE code = 'biz'"))
+			if got := cl.executeTx(t, sqlBatch("DELETE FROM sh_plans WHERE id = 4")); got.code != 0 {
+				t.Fatalf("Shard 0 DELETE id=4 = %v", got)
+			}
+			_ = uqTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (5, 300)"))
+			got, _ = uqTx.call(t, "CommitTx", commitMessage)
+			wantError(t, "UNIQUE SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
+				"objectType":   "table",
+				"objectName":   "public.sh_plans",
+				"keyType":      "UNIQUE",
+				"keyName":      "uq_code",
+				"rangeColumns": "code",
+				"path":         "sh_plans",
+			})
+
+			// 6. Unified statement-order attribution: Shard 0 read BEFORE Data Shard read
+			// when both conflict -> attributes Shard 0 read; and vice versa.
+			sharedFirst := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			_ = sharedFirst.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
+			_ = sharedFirst.run(t, sqlStep("SELECT lim FROM sh_orders WHERE id = 1"))
+			if got := cl.executeTx(t, sqlBatch("UPDATE sh_plans SET lim = 30 WHERE id = 1")); got.code != 0 {
+				t.Fatalf("Shard 0 UPDATE = %v", got)
+			}
+			cl.batchIn(t, tn, sqlStep("UPDATE sh_orders SET lim = 30 WHERE id = 1"))
+			_ = sharedFirst.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (6, 30)"))
+			got, _ = sharedFirst.call(t, "CommitTx", commitMessage)
+			wantError(t, "shared-first unified conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
+				"objectType":   "table",
+				"objectName":   "public.sh_plans",
+				"keyType":      "PRIMARY_KEY",
+				"rangeColumns": "id",
+				"path":         "sh_plans",
+			})
+
+			localFirst := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			_ = localFirst.run(t, sqlStep("SELECT lim FROM sh_orders WHERE id = 1"))
+			_ = localFirst.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
+			if got := cl.executeTx(t, sqlBatch("UPDATE sh_plans SET lim = 35 WHERE id = 1")); got.code != 0 {
+				t.Fatalf("Shard 0 UPDATE = %v", got)
+			}
+			cl.batchIn(t, tn, sqlStep("UPDATE sh_orders SET lim = 35 WHERE id = 1"))
+			_ = localFirst.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (7, 35)"))
+			got, _ = localFirst.call(t, "CommitTx", commitMessage)
+			wantError(t, "local-first unified conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
+				"objectType":   "table",
+				"objectName":   "public.sh_orders",
+				"keyType":      "PRIMARY_KEY",
+				"rangeColumns": "id",
+				"path":         "sh_orders",
+			})
+
+			// 7. Concurrent Shard 0 TRUNCATE TABLE conflicts with tenanted write commit.
+			truncTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			_ = truncTx.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
+			if got := cl.executeTx(t, sqlBatch("TRUNCATE TABLE sh_plans")); got.code != 0 {
+				t.Fatalf("Shard 0 TRUNCATE = %v", got)
+			}
+			_ = truncTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (8, 35)"))
+			got, _ = truncTx.call(t, "CommitTx", commitMessage)
+			wantError(t, "TRUNCATE SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
+				"objectType":   "table",
+				"objectName":   "public.sh_plans",
+				"keyType":      "PRIMARY_KEY",
+				"rangeColumns": "id",
+				"path":         "sh_plans",
+			})
+
+			// 8. Concurrent ALTER TABLE DROP COLUMN and DROP TABLE on a read SHARED
+			// table conflict on tenanted write commits.
+			dropColTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			_ = dropColTx.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
+			cl.execDDL(t, sqlStep("ALTER TABLE sh_plans DROP COLUMN lim"))
+			_ = dropColTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (9, 35)"))
+			got, _ = dropColTx.call(t, "CommitTx", commitMessage)
+			wantError(t, "DROP COLUMN SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
+				"objectType": "table",
+				"objectName": "public.sh_plans",
+			})
+
+			dropTblTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			_ = dropTblTx.run(t, sqlStep("SELECT id FROM sh_plans WHERE id = 1"))
+			cl.execDDL(t, sqlStep("DROP TABLE sh_plans"))
+			_ = dropTblTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (10, 35)"))
+			got, _ = dropTblTx.call(t, "CommitTx", commitMessage)
+			wantError(t, "DROP TABLE SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
+				"objectType": "table",
+				"objectName": "public.sh_plans",
+			})
+		},
+	})
+}
+
+// TestSharedTablesBatchAutoRetryOnConcurrentShard0Write verifies that a
+// tenanted ExecuteTx batch that reads a SHARED table and writes a TENANT KEY
+// table automatically retries on concurrent Shard 0 writes and commits the
+// post-update value (TX-3).
+func TestSharedTablesBatchAutoRetryOnConcurrentShard0Write(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("server-side batch retry uses ExecuteTx"),
+		run: func(t *testing.T, c combination) {
+			s, control := startControlledIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 1)
+			tn := tenants[0]
+
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE sh_cfg (id INT64, rate INT64, SHARED, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE sh_bill (tn STRING, id INT64, applied_rate INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
+			)
+			if got := cl.executeTx(t, sqlBatch("INSERT INTO sh_cfg (id, rate) VALUES (1, 10)")); got.code != 0 {
+				t.Fatalf("seed sh_cfg = %v", got)
+			}
+
+			// Hold the tenanted batch right before commit so a concurrent Shard 0
+			// UPDATE commits cleanly in between snapshot and commit.
+			control(`{"op":"fault","kind":"disk","name":"` + faultBatchHold + `","on":true}`)
+			batchClient := newClient(t, s, c.entryPoint)
+			var batchOutcome outcome
+			calls := testworkers.Start(1, func(int) error {
+				batchOutcome = batchClient.executeTx(t, inTenant(tn,
+					sqlStep("INSERT INTO sh_bill (id, applied_rate) SELECT 1, rate FROM sh_cfg WHERE id = 1"),
+				))
+				return nil
+			})
+			control(`{"op":"stalled","kind":"disk","name":"` + faultBatchHold + `"}`)
+
+			// Commit the Shard 0 update while the tenanted batch is held.
+			if got := cl.executeTx(t, sqlBatch("UPDATE sh_cfg SET rate = 99 WHERE id = 1")); got.code != 0 {
+				control(`{"op":"fault","kind":"disk","name":"` + faultBatchHold + `","on":false}`)
+				_ = calls.Wait()
+				t.Fatalf("Shard 0 concurrent UPDATE = %v", got)
+			}
+			control(`{"op":"fault","kind":"disk","name":"` + faultBatchHold + `","on":false}`)
+			if err := calls.Wait(); err != nil {
+				t.Fatalf("wait held batch: %v", err)
+			}
+			if batchOutcome.code != 0 {
+				t.Fatalf("retried batch outcome = %v, want success", batchOutcome)
+			}
+
+			// The retried batch must have written the updated rate (99), not stale 10.
+			cl.checkIn(t, tn, "SELECT id, applied_rate FROM sh_bill", []*osmiav1.Column{
+				{Name: "id", Type: "INT64"}, {Name: "applied_rate", Type: "INT64"},
+			}, []*osmiav1.Row{
+				values(int64Value(1), int64Value(99)),
+			}, true)
+		},
+	})
+}
+
+// TestSharedTablesPagination verifies forward and backward key-order pagination
+// over SHARED tables (both primary key and secondary INDEX order) from tenanted
+// Query, ExecuteTx, and Transaction.
+func TestSharedTablesPagination(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			tenants := probeDistinctTenants(t, s, cl, 1)
+			tn := tenants[0]
+
+			cl.execDDL(t, sqlStep("CREATE TABLE sh_cat (id INT64, grp STRING, SHARED, INDEX (grp), PRIMARY KEY (id))"))
+			if got := cl.executeTx(t, sqlBatch(
+				"INSERT INTO sh_cat (id, grp) VALUES (1, 'a'), (2, 'a'), (3, 'a'), (4, 'b'), (5, 'a')",
+			)); got.code != 0 {
+				t.Fatalf("seed sh_cat = %v", got)
+			}
+
+			// 1. Tenanted Query paginated forward and backward by PK.
+			var pkIDs []int64
+			var prevTok string
+			tok := ""
+			for {
+				out, res := queryPage(t, cl, &osmiav1.QueryRequest{
+					Tenant:    tn,
+					Sql:       "SELECT id FROM sh_cat ORDER BY id",
+					PageSize:  2,
+					PageToken: tok,
+				})
+				if out.code != 0 {
+					t.Fatalf("QueryPage PK = %v", out)
+				}
+				for _, row := range res.GetRows() {
+					pkIDs = append(pkIDs, row.GetValues()[0].GetInt64Value())
+				}
+				if res.GetNextPageToken() == "" {
+					prevTok = res.GetPrevPageToken()
+					break
+				}
+				tok = res.GetNextPageToken()
+			}
+			if !slices.Equal(pkIDs, []int64{1, 2, 3, 4, 5}) {
+				t.Fatalf("paginated PK Query = %v, want [1 2 3 4 5]", pkIDs)
+			}
+			if prevTok == "" {
+				t.Fatal("expected non-empty prev_page_token on last page")
+			}
+			out, prevRes := queryPage(t, cl, &osmiav1.QueryRequest{
+				Tenant:    tn,
+				Sql:       "SELECT id FROM sh_cat ORDER BY id",
+				PageSize:  2,
+				PageToken: prevTok,
+			})
+			if out.code != 0 {
+				t.Fatalf("QueryPage prev_page_token = %v", out)
+			}
+			var prevIDs []int64
+			for _, row := range prevRes.GetRows() {
+				prevIDs = append(prevIDs, row.GetValues()[0].GetInt64Value())
+			}
+			if !slices.Equal(prevIDs, []int64{3, 4}) {
+				t.Fatalf("prev page rows = %v, want [3 4]", prevIDs)
+			}
+
+			// 2. Tenanted Query paginated by secondary INDEX.
+			var idxIDs []int64
+			tok = ""
+			for {
+				out, res := queryPage(t, cl, &osmiav1.QueryRequest{
+					Tenant:    tn,
+					Sql:       "SELECT id FROM sh_cat WHERE grp = 'a' ORDER BY id",
+					PageSize:  2,
+					PageToken: tok,
+				})
+				if out.code != 0 {
+					t.Fatalf("QueryPage INDEX = %v", out)
+				}
+				for _, row := range res.GetRows() {
+					idxIDs = append(idxIDs, row.GetValues()[0].GetInt64Value())
+				}
+				if res.GetNextPageToken() == "" {
+					break
+				}
+				tok = res.GetNextPageToken()
+			}
+			if !slices.Equal(idxIDs, []int64{1, 2, 3, 5}) {
+				t.Fatalf("paginated INDEX Query = %v, want [1 2 3 5]", idxIDs)
+			}
+
+			// 3. Tenanted transaction paginated SELECT in the active send mode
+			// (ExecuteTx in batch mode, interactive Transaction in interactive mode).
+			var txIDs []int64
+			tok = ""
+			for {
+				st := cl.batchIn(t, tn, pageStep("SELECT id FROM sh_cat ORDER BY id", 2, tok))[0]
+				for _, row := range st.GetRows().GetRows() {
+					txIDs = append(txIDs, row.GetValues()[0].GetInt64Value())
+				}
+				if st.GetNextPageToken() == "" {
+					break
+				}
+				tok = st.GetNextPageToken()
+			}
+			if !slices.Equal(txIDs, []int64{1, 2, 3, 4, 5}) {
+				t.Fatalf("paginated tx = %v, want [1 2 3 4 5]", txIDs)
+			}
+		},
+	})
+}

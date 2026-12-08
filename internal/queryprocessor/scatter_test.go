@@ -38,6 +38,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 type instrumentedShard struct {
@@ -2094,57 +2095,95 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	}
 }
 
-// Layer 2 MidScanProbe for MultiView.scanMerged: streaming large rows across
-// all 8 Data Shards must not amplify live heap via eager multi-shard chunk
-// prefetching or buffering all 8 large values simultaneously in the merge heap.
-func TestMultiViewScanMergedMidScanProbeBoundedHeap(t *testing.T) {
+// midScanBound is the most memory that a merged scan over the blobs of
+// newBlobsEnv may hold at one time: one large row (~10 MiB) and its decoded
+// copies. Eager multi-shard prefetch or buffering of all 8 large values holds
+// ~160 MiB.
+const midScanBound = 65 << 20
+
+// newBlobsEnv stores 2 rows of 10 MiB in each of the 8 Data Shards, 160 MiB in
+// all. Each shard has its own bytes, so compression cannot hide the memory
+// that a scan holds.
+func newBlobsEnv(t *testing.T) *multiEnv {
 	e := newMultiEnv(t)
 	e.ddl(step("CREATE TABLE blobs (tn STRING, id INT64, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
-
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
-	sids := shardmap.DefaultDataShardIDs()
-
-	// 8 shards x 2 rows x 10 MiB = 160 MiB total across the 8 Data Shards.
-	// Without lazy large-value loading and pull-on-demand chunking, scanMerged
-	// buffers 8 merge-head chunks + 8 prefetched chunks (~160 MiB live heap)
-	// while the streaming callback is invoked.
-	const (
-		rowBytes  = 10 << 20
-		rowsPerSh = 2
-	)
-	for i, sid := range sids {
+	for i, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
-		for r := range rowsPerSh {
-			// Give each row distinct bytes so compression/dedup cannot hide heap usage.
-			payload := strings.Repeat(string(byte('a'+i)), rowBytes)
+		for r := range 2 {
+			payload := strings.Repeat(string(byte('a'+i)), 10<<20)
 			e.execTenant(tn, step("INSERT INTO blobs (id, body) VALUES (?, ?)", i64(int64(r+1)), types.StringValue(payload)))
 		}
 	}
+	return e
+}
 
-	readLiveHeap := func() uint64 {
-		runtime.GC()
-		runtime.GC()
-		var ms runtime.MemStats
-		runtime.ReadMemStats(&ms)
-		return ms.HeapAlloc
+// scanHeldBytes returns the bytes in use whose allocation stack passes through
+// the merged scan. The Data Shard stores run steps on their own goroutines
+// during the scan, and these steps read large values too. A measure of the
+// whole heap counts them; this measure does not. It needs
+// runtime.MemProfileRate = 1, so that the profile records every allocation.
+func scanHeldBytes(t *testing.T) uint64 {
+	t.Helper()
+	runtime.GC()
+	runtime.GC()
+	var recs []runtime.MemProfileRecord
+	n, _ := runtime.MemProfile(nil, true)
+	for {
+		recs = make([]runtime.MemProfileRecord, n+64)
+		var ok bool
+		if n, ok = runtime.MemProfile(recs, true); ok {
+			recs = recs[:n]
+			break
+		}
 	}
+	var held uint64
+	for i := range recs {
+		if b := recs[i].InUseBytes(); b > 0 && underMergedScan(recs[i].Stack()) {
+			held += uint64(b)
+		}
+	}
+	return held
+}
 
-	baseline := readLiveHeap()
-	var (
-		peakDelta uint64
-		seenRows  int
-	)
+func underMergedScan(stack []uintptr) bool {
+	frames := runtime.CallersFrames(stack)
+	for {
+		f, more := frames.Next()
+		for _, name := range []string{
+			"queryprocessor.(*MultiView).scanMerged",
+			"queryprocessor.scanChunkFromSnap",
+			"queryprocessor.(*shardStream)",
+		} {
+			if strings.Contains(f.Function, name) {
+				return true
+			}
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// probeMergedScan streams every row of blobs through a multi-shard merged scan
+// and returns the peak of scanHeldBytes over rows 1, 4, and 8. onRow runs for
+// each row before the probe.
+func probeMergedScan(t *testing.T, e *multiEnv, onRow func(row []types.Value)) (peak uint64, rows int) {
+	t.Helper()
+	prevRate := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
+	t.Cleanup(func() { runtime.MemProfileRate = prevRate })
+
+	baseline := scanHeldBytes(t)
 	probe := &callbackRows{
 		onRow: func(row []types.Value) error {
-			seenRows++
-			if seenRows == 1 || seenRows == 4 || seenRows == 8 {
-				if cur := readLiveHeap(); cur > baseline {
-					if d := cur - baseline; d > peakDelta {
-						peakDelta = d
-					}
+			rows++
+			onRow(row)
+			if rows == 1 || rows == 4 || rows == 8 {
+				if cur := scanHeldBytes(t); cur > baseline {
+					peak = max(peak, cur-baseline)
 				}
 			}
-			// Keep row alive across measurement of the current row only.
 			runtime.KeepAlive(row)
 			return nil
 		},
@@ -2152,16 +2191,61 @@ func TestMultiViewScanMergedMidScanProbeBoundedHeap(t *testing.T) {
 	if err := e.query.Query(t.Context(), tenant.ID{}, "SELECT tn, id, body FROM blobs", nil, probe); err != nil {
 		t.Fatalf("streaming Query over 8x2x10MiB blobs failed: %v", err)
 	}
-	if seenRows != len(sids)*rowsPerSh {
-		t.Fatalf("seenRows = %d, want %d", seenRows, len(sids)*rowsPerSh)
+	if want := 2 * len(shardmap.DefaultDataShardIDs()); rows != want {
+		t.Fatalf("rows = %d, want %d", rows, want)
 	}
-	// With bounded chunks + lazy large-value loading, only 1 large row (~10 MiB)
-	// plus its decoded copy (~20-45 MiB with GC headroom) are live at once;
-	// well under 65 MiB (vs ~180 MiB when all 8 shards buffer and prefetch).
-	const maxMidScanDelta = 65 << 20
-	t.Logf("MultiView.scanMerged MidScanProbe: rows=%d peakLiveHeapDelta=%d MiB (bound=%d MiB)", seenRows, peakDelta>>20, maxMidScanDelta>>20)
-	if peakDelta > maxMidScanDelta {
-		t.Fatalf("MultiView.scanMerged MidScanProbe live heap delta = %d MiB, exceeds bound %d MiB (unbounded multi-shard chunk buffering/prefetch)", peakDelta>>20, maxMidScanDelta>>20)
+	return peak, rows
+}
+
+// Layer 2 MidScanProbe for MultiView.scanMerged: streaming large rows across
+// all 8 Data Shards must not amplify live heap via eager multi-shard chunk
+// prefetching or buffering all 8 large values simultaneously in the merge heap.
+// Another goroutine holds 96 MiB during the probes, as the steps of the stores
+// can, and the measure must not count it.
+func TestMultiViewScanMergedMidScanProbeBoundedHeap(t *testing.T) {
+	e := newBlobsEnv(t)
+
+	grow, grown, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	other := testworkers.Start(1, func(int) error {
+		<-grow
+		held := make([]byte, 96<<20)
+		grown <- struct{}{}
+		<-release
+		runtime.KeepAlive(held)
+		return nil
+	})
+	first := true
+	peak, rows := probeMergedScan(t, e, func([]types.Value) {
+		if first {
+			first = false
+			grow <- struct{}{}
+			<-grown
+		}
+	})
+	close(release)
+	if err := other.Wait(); err != nil {
+		t.Fatalf("other goroutine: %v", err)
+	}
+
+	t.Logf("MultiView.scanMerged MidScanProbe: rows=%d peakScanHeld=%d MiB (bound=%d MiB)", rows, peak>>20, midScanBound>>20)
+	if peak > midScanBound {
+		t.Fatalf("MultiView.scanMerged MidScanProbe scan held %d MiB, exceeds bound %d MiB (unbounded multi-shard chunk buffering/prefetch)", peak>>20, midScanBound>>20)
+	}
+}
+
+// The probe of TestMultiViewScanMergedMidScanProbeBoundedHeap sees a buffer
+// that grows without bound under the scan: here the row callback keeps every
+// row.
+func TestMultiViewScanMergedMidScanProbeSeesUnboundedBuffer(t *testing.T) {
+	e := newBlobsEnv(t)
+	var kept [][]types.Value
+	peak, _ := probeMergedScan(t, e, func(row []types.Value) {
+		kept = append(kept, slices.Clone(row))
+	})
+	runtime.KeepAlive(kept)
+	t.Logf("MultiView.scanMerged MidScanProbe with kept rows: peakScanHeld=%d MiB (bound=%d MiB)", peak>>20, midScanBound>>20)
+	if peak <= midScanBound {
+		t.Fatalf("probe saw %d MiB with every row kept, want more than the bound %d MiB", peak>>20, midScanBound>>20)
 	}
 }
 

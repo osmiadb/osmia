@@ -55,3 +55,25 @@ func TestTheBoundOfADLQOperationRefusesATenantThatNoKeyHolds(t *testing.T) {
 		}
 	}
 }
+
+// The bound of a SEEK counts its events: it grows with the size of the
+// tenant ID by more than MaxSeekEvents bytes for each byte, for the keys of
+// the events that the SEEK gives, and fails for a tenant ID that a key
+// cannot hold.
+func TestTheBoundOfASeekCountsItsEvents(t *testing.T) {
+	bound := func(tenant string) int {
+		t.Helper()
+		n, err := commitrequest.ConsumerSeek{Stream: 1, Consumer: 2, HasTenant: true, Tenant: tenant, To: commitrequest.SeekEarliest}.MaxWrites()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	short, long := bound("a"), bound("ab")
+	if short <= 0 || long-short <= commitrequest.MaxSeekEvents {
+		t.Errorf("the bounds of a SEEK of the tenant IDs a and ab are %d and %d, want a step of more than %d", short, long, commitrequest.MaxSeekEvents)
+	}
+	if _, err := (commitrequest.ConsumerSeek{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "a\x00b"}).MaxWrites(); err == nil {
+		t.Error("the bound of a SEEK of a tenant ID with the byte 0 has no error")
+	}
+}

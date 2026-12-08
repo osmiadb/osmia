@@ -1,6 +1,8 @@
 package adjudicator
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,8 +28,9 @@ func longKey(b byte) string {
 
 // entryWrites returns what the entry at lsn of the journal j writes, as a
 // transaction counts its writes: the key and the value of each put, the key
-// of each delete, and commitrequest.StreamDeleteBytes for each range of
-// positions that it deletes from a Stream.
+// of each delete, the two keys of each range that it deletes, and
+// commitrequest.StreamDeleteBytes for each range of positions that it
+// deletes from a Stream.
 func entryWrites(t *testing.T, j *journal, lsn logentry.LSN) int {
 	t.Helper()
 	n := 0
@@ -37,13 +40,137 @@ func entryWrites(t *testing.T, j *journal, lsn logentry.LSN) int {
 			n += len(m.Key) + len(m.Value)
 		case logentry.TableDelete:
 			n += len(m.Key)
+		case logentry.TableDeleteRange:
+			n += len(m.Lower) + len(m.Upper)
 		case logentry.StreamDelete:
 			n += commitrequest.StreamDeleteBytes * len(m.Ranges)
 		default:
-			t.Fatalf("the entry at LSN %d has the mutation %T, which no settlement and no CANCEL writes", lsn, m)
+			t.Fatalf("the entry at LSN %d has the mutation %T, which no operation of a transaction on a Consumer or a Stream writes", lsn, m)
 		}
 	}
 	return n
+}
+
+// settleOf returns the settlement of the delivery d of the Consumer c with
+// the action and the reason.
+func settleOf(t *testing.T, c Consumer, d commitrequest.Delivery, action commitrequest.SettleAction, reason string) commitrequest.ConsumerSettle {
+	t.Helper()
+	r, err := keyspace.DecodeReceipt(d.Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return commitrequest.ConsumerSettle{
+		Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+		Action: action, HasDelay: action == commitrequest.SettleNak, HasReason: reason != "", Reason: reason,
+	}
+}
+
+// checkBound commits op, and checks that its entry writes at most what
+// bound counts for it.
+func checkBound(t *testing.T, e *consumerEnv, name string, bound func() (int, error), op commitrequest.StreamOp) {
+	t.Helper()
+	n, err := bound()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ans := e.mustCommit(t, op)
+	if got := entryWrites(t, e.j, ans.LSN); got > n {
+		t.Errorf("%s writes %d bytes, over its bound of %d", name, got, n)
+	}
+}
+
+// The entry of a settlement of an event that came back from the DLQ writes
+// at most what MaxWrites counts for it, with the largest event and the
+// longest reason: an ACK that releases the lowest held position, deletes the
+// position, and moves the key of the lowest held position, and a TERM that
+// moves the hold back to the DLQ.
+func TestTheEntryOfASettlementOfARedrivenEventWritesAtMostItsBound(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.Start = ConsumerStartEarliest
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for i := range 3 {
+		ops = append(ops, e.event(1, longTenant, longType, longKey(byte('a'+i))))
+	}
+	e.mustCommit(t, ops...)
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	ds := e.deliver(t, c, 3)
+	for _, d := range ds {
+		e.mustCommit(t, settleOf(t, c, d, commitrequest.SettleTerm, longReason))
+	}
+	e.clk.add(time.Hour)
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, e.redriveOf(t, c, ds...))
+	again := e.deliver(t, c, 3)
+	if len(again) != 3 {
+		t.Fatalf("got %d deliveries after the REDRIVE, want 3", len(again))
+	}
+	for _, x := range []struct {
+		name   string
+		d      commitrequest.Delivery
+		action commitrequest.SettleAction
+	}{
+		{"the ACK of the redriven event at the lowest held position", again[0], commitrequest.SettleAck},
+		{"the TERM of a redriven event", again[1], commitrequest.SettleTerm},
+		{"the ACK of the last redriven event", again[2], commitrequest.SettleAck},
+	} {
+		op := settleOf(t, c, x.d, x.action, longReason)
+		checkBound(t, e, x.name, func() (int, error) { return op.MaxWrites(false) }, op)
+		e.checkConsumer(t, c)
+	}
+	if deleted := e.deletedPositions(1); !deleted[again[0].Pos] || !deleted[again[2].Pos] {
+		t.Fatalf("the deleted positions are %v, want the positions of the ACKs", deleted)
+	}
+}
+
+// The entry of a SEEK writes at most what MaxWrites counts for it, with the
+// largest events and the longest tenant ID: a SEEK that gives
+// commitrequest.MaxSeekEvents events and starts a backfill, forgets the
+// events in process and the events that came back from the DLQ, and moves
+// the lowest held position to the DLQ; and a SEEK that ends the backfill of
+// the SEEK before it. The REDRIVE and the deletion of the events of the DLQ
+// ahead of the cursor of the backfill write the keys of the events that the
+// backfill skips within their bounds.
+func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.Start, c.MaxInflightPerTenant = ConsumerStartEarliest, 5000
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	n := commitrequest.MaxSeekEvents + 20
+	for i := range n {
+		key := fmt.Sprintf("%03d", i) + longKey('k')[3:]
+		ops = append(ops, e.event(1, longTenant, longType, key))
+	}
+	e.commitMany(t, ops)
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	ds := e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents)
+	if len(ds) != n {
+		t.Fatalf("got %d deliveries, want %d", len(ds), n)
+	}
+	for _, d := range append(slices.Clone(ds[:2]), ds[n-4:]...) {
+		e.mustCommit(t, settleOf(t, c, d, commitrequest.SettleTerm, longReason))
+	}
+	e.mustCommit(t, e.redriveOf(t, c, ds[0]))
+	seek := seekOf(c, longTenant, commitrequest.SeekEarliest, 0, 0)
+	checkBound(t, e, "a SEEK that starts a backfill", seek.MaxWrites, seek)
+	st := e.checkConsumer(t, c)
+	if len(st.seeking) != 1 || st.meta.ShardInflightCount != 0 {
+		t.Fatalf("after the SEEK the counts are %+v with %d backfills, want none in process and a backfill", st.meta, len(st.seeking))
+	}
+	redrive := e.redriveOf(t, c, ds[n-1], ds[n-2])
+	checkBound(t, e, "a REDRIVE ahead of the backfill", redrive.MaxWrites, redrive)
+	del := e.deleteOf(t, c, ds[n-3])
+	checkBound(t, e, "a deletion ahead of the backfill", del.MaxWrites, del)
+	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(longTenant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := e.checkConsumer(t, c); len(st.tenants[string(part)].skips) != 3 {
+		t.Fatal("the REDRIVE and the deletion ahead of the backfill left no keys of the events that it skips")
+	}
+	latest := seekOf(c, longTenant, commitrequest.SeekLatest, 0, 0)
+	checkBound(t, e, "a SEEK that ends a backfill", latest.MaxWrites, latest)
+	e.checkConsumer(t, c)
 }
 
 // The entry of a settlement writes at most what MaxWrites counts for it,

@@ -123,3 +123,60 @@ func (c singleStream) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool,
 	}
 	return nil, false, nil
 }
+
+// A SEEK counts in the writes of its transaction what MaxWrites counts for
+// it, and one that takes the writes over their limit fails with
+// TX_TOO_LARGE and leaves no operation. The commit builds a SEEK of a
+// Consumer that the catalog of the commit has, among the operations in the
+// order of the statements, and fails with OBJECT_NOT_FOUND for a Consumer
+// that it does not have.
+func TestASeekCountsInTheWritesOfItsTransaction(t *testing.T) {
+	seek := commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, HasTenant: true, Tenant: "acme", To: commitrequest.SeekSeq, Seq: 7}
+	size, err := seek.MaxWrites()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, room := range []int{size, size - 1} {
+		tx := New(newSnapshot(7), &counter{}, request(t))
+		if _, err := tx.Emit(3, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
+			t.Fatal(err)
+		}
+		err := tx.Seek(seek, "public.c")
+		if room < size {
+			wantReason(t, "a SEEK over the writes", err, reasons.TxTooLarge)
+			if len(tx.streamOps) != 1 {
+				t.Errorf("a SEEK over the writes kept %d operations, want the event alone", len(tx.streamOps))
+			}
+			continue
+		}
+		if err != nil || tx.acct.Writes() != account.WritesMax {
+			t.Fatalf("a SEEK with %d bytes of room = %v with %d bytes of writes, want no error and %d bytes", room, err, tx.acct.Writes(), account.WritesMax)
+		}
+		if err := tx.Recount(); err != nil {
+			t.Error(err)
+		}
+		consumer := &catalog.Consumer{ID: 9, Stream: 3}
+		ops, err := tx.buildStreamOps(tx.snapshot, withConsumer{singleStream{catalog.NewStream(3)}, consumer})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: 3, Event: logentry.StreamEvent{Type: "e"}}, seek}; !reflect.DeepEqual(ops, want) {
+			t.Errorf("the operations are %+v, want %+v", ops, want)
+		}
+		_, err = tx.buildStreamOps(tx.snapshot, singleStream{catalog.NewStream(3)})
+		wantReason(t, "a SEEK of a dropped Consumer", err, reasons.ObjectNotFound)
+	}
+}
+
+// withConsumer is the catalog c with the Consumer d too.
+type withConsumer struct {
+	singleStream
+	d *catalog.Consumer
+}
+
+func (c withConsumer) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	if id == c.d.ID {
+		return c.d, true, nil
+	}
+	return c.singleStream.Descriptor(id)
+}

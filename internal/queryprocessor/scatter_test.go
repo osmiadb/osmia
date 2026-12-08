@@ -1946,8 +1946,8 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 	commitDLQ(e.ref, e.refEnv.log, e.refEnv.machine, refStreamID.ID, refConsumerID.ID)
 }
 
-// NoTenant ConsumerState per-tenant subranges (marks 0x01..0x08, including
-// ConsumerDLQSpan 0x06) live exclusively on shard_0. Reverse scans
+// NoTenant ConsumerState per-tenant subranges (ConsumerTenantStateSpan,
+// including ConsumerDLQSpan) live exclusively on shard_0. Reverse scans
 // (ORDER BY dead_lettered_at DESC and prev_page_token) when dataShards are
 // open must route exclusively to shard_0 instead of failing with INTERNAL,
 // and forward scans must not touch shard_1..8.
@@ -2012,9 +2012,10 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	}
 
 	// 3. Direct MultiView routing: forward and reverse scans of NoTenant
-	//    ConsumerState per-tenant submarks (0x01..0x08) must hit ONLY shard_0
-	//    (0 scans on shard_1..8), while shard-wide marks (0x00, 0x09) still
-	//    fan out across shard_0 and shard_1..8.
+	//    ConsumerState per-tenant submarks (ConsumerTenantStateSpan) must hit
+	//    ONLY shard_0 (0 scans on shard_1..8), while shard-wide keys
+	//    (ConsumerShardMeta, ConsumerDLQAgeSpan) still fan out across shard_0
+	//    and shard_1..8.
 	r := newRouting(t)
 	global := r.e.router.global
 	const consumerID = 77
@@ -2080,7 +2081,7 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 		}
 	}
 
-	// Shard-wide ConsumerDLQAgeSpan (0x09) and ConsumerShardMeta (0x00) still fan out.
+	// Shard-wide ConsumerDLQAgeSpan and ConsumerShardMeta still fan out.
 	ageSpan := keyspace.ConsumerDLQAgeSpan(consumerID)
 	r.e.resetCounters()
 	var ageCount int

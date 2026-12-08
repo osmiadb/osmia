@@ -2,8 +2,12 @@ package bind
 
 import (
 	"fmt"
+	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -145,4 +149,64 @@ func (b *binder) deadLetterMatch(name *syntax.ObjectName, pos int, where, limit 
 		return DeadLetterMatch{}, nil, err
 	}
 	return m, sc, nil
+}
+
+// SeekConsumer is a SEEK CONSUMER, which moves the place from which the
+// Consumer takes the events of the tenant of the transaction at the commit.
+// The statement uses the definition of the Consumer.
+type SeekConsumer struct {
+	Nested
+	Consumer *catalog.Consumer
+	// Schema and Object are the name of the Consumer with its namespace.
+	Schema string
+	Object string
+	To     syntax.SeekTo
+	// Value is the expression of TIMESTAMP, of the type TIMESTAMP, or of
+	// SEQ, of the type UINT64 or INT64, and nil for EARLIEST and LATEST.
+	Value *Expr
+}
+
+func (*SeekConsumer) bound() {}
+
+// bindSeek binds SEEK CONSUMER <consumer> TO { EARLIEST | LATEST | TIMESTAMP
+// <time> | SEQ <seq> }. A Consumer of a 'WORKQUEUE' Stream fails with
+// INVALID_REQUEST: such a Stream keeps no event that a Consumer finished.
+// TIMESTAMP takes TIMESTAMP, and SEQ takes UINT64, or INT64, which the
+// statement checks when it runs. Each also takes NULL, which the statement
+// checks when it runs.
+func (b *binder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
+	def, _, schema, err := consumer(s.Consumer, b.catalog.Uses)
+	if err != nil {
+		return nil, at(err, s.Consumer.Pos())
+	}
+	d, found, err := b.catalog.Uses.Descriptor(def.Stream)
+	if err != nil {
+		return nil, err
+	}
+	st, ok := d.(*catalog.Stream)
+	if !found || !ok {
+		return nil, fmt.Errorf("the consumer %d names the stream %d, which has no definition of a stream", def.ID, def.Stream)
+	}
+	full := schema + "." + s.Consumer.Name.Name
+	if st.Retention == catalog.RetentionWorkQueue {
+		//msgcheck:allow the message holds the names of a consumer and of its stream, which the rule allows
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SEEK CONSUMER takes a consumer of a 'LIMITS' stream, and the consumer %s is on the 'WORKQUEUE' stream %s, which keeps no event that a consumer finished", full, def.StreamFull()))
+	}
+	out := &SeekConsumer{Consumer: def, Schema: schema, Object: s.Consumer.Name.Name, To: s.To}
+	if s.Value == nil {
+		return out, nil
+	}
+	want, what, takes := types.Timestamp, "TIMESTAMP", []types.Kind{types.Timestamp}
+	if s.To == syntax.SeekSeq {
+		want, what, takes = types.Uint64, "SEQ", []types.Kind{types.Uint64, types.Int64}
+	}
+	x, err := b.compileAs(s.Value, &scope{}, expect{t: types.Of(want)})
+	if err != nil {
+		return nil, err
+	}
+	if !isNull(x.typ) && !slices.Contains(takes, x.typ.Kind()) {
+		return nil, mismatch(s.Value.Pos(), fmt.Sprintf("SEEK CONSUMER TO %s takes %s, and the expression has the type %s", what, types.Of(want), x.typ))
+	}
+	out.Value = x
+	return out, nil
 }

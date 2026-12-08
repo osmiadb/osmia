@@ -25,6 +25,8 @@ func FuzzParse(f *testing.F) {
 		"UPDATE t SET a = a + 1 WHERE b IS NULL IN BACKGROUND",
 		"DELETE FROM dead_letters(w) WHERE t < NOW() - INTERVAL '1 day' RETURNING id;",
 		"REDRIVE CONSUMER s.w WHERE ordering_key = ? AND dead_lettered_at > ? LIMIT 10;",
+		"SEEK CONSUMER s.w TO TIMESTAMP NOW() - INTERVAL '2 hours';",
+		"SEEK CONSUMER w TO SEQ ?",
 		"CREATE TABLE IF NOT EXISTS t (id UUID DEFAULT uuidv7(), n INT64 AUTO_INCREMENT, c STRING AS (b->>'c') STORED, TENANT KEY (c), CONSTRAINT pk PRIMARY KEY (id), UNIQUE (n), CHECK (n >= 0))",
 		"DROP TABLE IF EXISTS s.t CASCADE",
 		"TRUNCATE TABLE s.t",

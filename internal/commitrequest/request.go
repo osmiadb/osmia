@@ -357,10 +357,12 @@ type ConsumerExpire struct {
 // ConsumerBackfill gives the Consumer Consumer of the Stream Stream the
 // events of the shard that were visible before the Consumer was on the
 // shard and that it takes: the events from its start_at of a 'LIMITS'
-// Stream, and the events of a 'WORKQUEUE' Stream that no Consumer took. One
-// entry gives at most MaxBackfilledEvents events, and the answer has More
-// until the Consumer took every such event. A request of ConsumerBackfill
-// has no other operation, and makes no entry when it changes nothing.
+// Stream, and the events of a 'WORKQUEUE' Stream that no Consumer took.
+// After that, it gives each tenant the rest of the events of its last
+// ConsumerSeek. One entry gives at most MaxBackfilledEvents events, and the
+// answer has More until the Consumer took every such event. A request of
+// ConsumerBackfill has no other operation, and makes no entry when it
+// changes nothing.
 type ConsumerBackfill struct {
 	Stream   logentry.StreamID
 	Consumer uint64
@@ -413,6 +415,49 @@ type ConsumerDeleteDLQ struct {
 	Items     []DeadLetter
 }
 
+// SeekTo is where a ConsumerSeek moves a Consumer.
+type SeekTo uint8
+
+// The places of a ConsumerSeek.
+const (
+	// SeekEarliest takes again every event that the Stream keeps.
+	SeekEarliest SeekTo = iota + 1
+	// SeekLatest takes only the events that become visible after the
+	// commit.
+	SeekLatest
+	// SeekTime takes again the events whose visible_at is
+	// ConsumerSeek.TimeMicros or after it.
+	SeekTime
+	// SeekSeq takes again the events whose sequence number is
+	// ConsumerSeek.Seq or more.
+	SeekSeq
+)
+
+// ConsumerSeek moves the Consumer Consumer of the 'LIMITS' Stream Stream,
+// for the tenant Tenant, or for the events with no tenant when HasTenant is
+// false, to the place To, as one SEEK CONSUMER does. At the commit, the
+// Consumer forgets the events of the tenant in process and that wait for a
+// delivery, and the receipts of their deliveries become invalid. Then the
+// visible events of the tenant from the place, of the filter of the
+// Consumer, and not in its DLQ, wait for a delivery, and the events that
+// become visible later wait when they are at the place or after it. The
+// entry of the commit gives at most MaxSeekEvents events, and the
+// ConsumerBackfills of the Consumer give the rest. The DLQ does not change.
+type ConsumerSeek struct {
+	Stream    logentry.StreamID
+	Consumer  uint64
+	HasTenant bool
+	Tenant    string
+	To        SeekTo
+	// TimeMicros is the visible_at of SeekTime, in microseconds since the
+	// Unix epoch, and Seq the sequence number of SeekSeq.
+	TimeMicros int64
+	Seq        uint64
+}
+
+// MaxSeekEvents is the most events that the entry of a ConsumerSeek gives.
+const MaxSeekEvents = 256
+
 func (StreamEmit) isStreamOp()        {}
 func (StreamTruncate) isStreamOp()    {}
 func (StreamPurgeTenant) isStreamOp() {}
@@ -426,6 +471,7 @@ func (ConsumerExpire) isStreamOp()    {}
 func (ConsumerBackfill) isStreamOp()  {}
 func (ConsumerRedrive) isStreamOp()   {}
 func (ConsumerDeleteDLQ) isStreamOp() {}
+func (ConsumerSeek) isStreamOp()      {}
 
 // Delivery is one delivery of an event to a Consumer, which a
 // ConsumerDeliver made.

@@ -71,7 +71,9 @@ func (cs *chunkStore) applyLocked() {
 		for _, m := range entry.Mutations {
 			switch m := m.(type) {
 			case logentry.TablePut:
-				cs.chunks[string(m.Key)] = bytes.Clone(m.Value)
+				// A key with an empty value is a key: the KV Store reads it
+				// back with a value that is not nil.
+				cs.chunks[string(m.Key)] = append([]byte{}, m.Value...)
 			case logentry.TableDelete:
 				delete(cs.chunks, string(m.Key))
 			case logentry.TableDeleteRange:

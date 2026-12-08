@@ -70,19 +70,44 @@ func consumerKeys(t *testing.T, consumer uint64, tenant keyspace.Tenant, at int6
 			c, tn, e, err := keyspace.DecodeConsumerDLQByIDKey(b)
 			return same(c, tn, err) && e == id
 		}},
-		{"held pos", k(keyspace.ConsumerHeldPosKey(consumer, tenant, n)), sp(keyspace.ConsumerHeldPosSpan(consumer, tenant)), false, func(b []byte) bool {
-			c, tn, p, err := keyspace.DecodeConsumerHeldPosKey(b)
-			return same(c, tn, err) && p == n
+		{"dlq held pos", k(keyspace.ConsumerHeldPosKey(consumer, tenant, keyspace.HeldByDLQ, n)), sp(keyspace.ConsumerHeldPosSpan(consumer, tenant, keyspace.HeldByDLQ)), false, func(b []byte) bool {
+			c, tn, h, p, err := keyspace.DecodeConsumerHeldPosKey(b)
+			return same(c, tn, err) && h == keyspace.HeldByDLQ && p == n
+		}},
+		{"redriven held pos", k(keyspace.ConsumerHeldPosKey(consumer, tenant, keyspace.HeldByRedrive, n)), sp(keyspace.ConsumerHeldPosSpan(consumer, tenant, keyspace.HeldByRedrive)), false, func(b []byte) bool {
+			c, tn, h, p, err := keyspace.DecodeConsumerHeldPosKey(b)
+			return same(c, tn, err) && h == keyspace.HeldByRedrive && p == n
+		}},
+		{"seek skip", k(keyspace.ConsumerSeekSkipKey(consumer, tenant, at, n)), sp(keyspace.ConsumerSeekSkipSpan(consumer, tenant)), false, func(b []byte) bool {
+			c, tn, a, q, err := keyspace.DecodeConsumerSeekSkipKey(b)
+			return same(c, tn, err) && a == at && q == n
+		}},
+		{"seek", k(keyspace.ConsumerSeekKey(consumer, tenant)), keyspace.ConsumerSeekSpan(consumer), true, func(b []byte) bool {
+			c, tn, err := keyspace.DecodeConsumerSeekKey(b)
+			return err == nil && c == consumer && tn == tenant
 		}},
 	}
+}
+
+// transient reports whether the key with the name name of consumerKeys is
+// a key that a SEEK replaces.
+func transient(name string) bool {
+	switch name {
+	case "pending", "inflight", "timer", "ordering", "redriven held pos", "seek skip":
+		return true
+	}
+	return false
 }
 
 // Each key of the state of a Consumer decodes to the parts that built it, and
 // no decoder of another index reads it. It is in the range of its Consumer
 // and in the range of its own index alone. A key of the state of a tenant is
-// in the range of the state of its tenant, and of no other tenant. A key of
-// the state of the shard has the prefix of no tenant, and is in no range of
-// the state of a tenant.
+// in the range of the state of its tenant, and of no other tenant, and in
+// the range that a SEEK replaces when it is a key of the events in process
+// or of the positions that they hold, and not when it is a key of the
+// counts or of the DLQ. A key of the state of the shard has the prefix of
+// no tenant, is in no range of the state of a tenant, and comes after every
+// key of the tenants when it names a tenant.
 func FuzzConsumerKeys(f *testing.F) {
 	f.Add(uint64(1), true, "tenant-a", int64(0), uint64(1), []byte("id"), "order:1")
 	f.Add(uint64(0xf7), false, "", int64(math.MinInt64), uint64(math.MaxUint64), []byte{}, "")
@@ -119,14 +144,21 @@ func FuzzConsumerKeys(f *testing.F) {
 			if !group.Contains(ck.key) {
 				t.Fatalf("the key %s is not in the range of its Consumer", ck.name)
 			}
+			tail := keyspace.ConsumerShardTailSpan(consumer)
 			if ck.shard {
 				if !noTenant.Contains(ck.key) || own.Contains(ck.key) {
 					t.Fatalf("the key %s of the shard is not under the prefix of no tenant alone", ck.name)
 				}
+				if tail.Contains(ck.key) != (ck.name != "shard meta") {
+					t.Fatalf("the key %s of the shard is in the tail of the keys of the shard: %v", ck.name, tail.Contains(ck.key))
+				}
 				continue
 			}
-			if !own.Contains(ck.key) {
-				t.Fatalf("the key %s is not in the range of the state of its tenant", ck.name)
+			if !own.Contains(ck.key) || tail.Contains(ck.key) {
+				t.Fatalf("the key %s is not in the range of the state of its tenant alone", ck.name)
+			}
+			if got := spanOf(t)(keyspace.ConsumerTransientSpan(consumer, tenant)).Contains(ck.key); got != transient(ck.name) {
+				t.Fatalf("the key %s is in the range that a SEEK replaces: %v", ck.name, got)
 			}
 			if hasTenant && (noTenant.Contains(ck.key) || spanOf(t)(keyspace.ConsumerTenantStateSpan(consumer, keyspace.ForTenant(tid+"x"))).Contains(ck.key)) {
 				t.Fatalf("the key %s is in the range of another tenant", ck.name)
@@ -139,8 +171,9 @@ func FuzzConsumerKeys(f *testing.F) {
 // before the epoch, then the sequence numbers, then the event IDs, with the
 // queue_gen between the time and the sequence number of the events that
 // wait for a delivery; the
-// ordering keys; the positions; and the times and then the tenants of the
-// oldest events in the DLQ.
+// ordering keys; the positions of each holder; the times and then the
+// sequence numbers of the events that a SEEK does not give; and the times
+// and then the tenants of the oldest events in the DLQ.
 func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 	type at struct {
 		time int64
@@ -198,13 +231,29 @@ func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 		t.Errorf("the keys of the DLQ sort as %v, want %v", got, dlqWant)
 	}
 	positions := []uint64{0, 1, 0xff, 0x100, math.MaxUint64}
-	gotPos := slices.Clone(positions)
-	slices.Reverse(gotPos)
-	slices.SortFunc(gotPos, func(a, b uint64) int {
-		return bytes.Compare(k(keyspace.ConsumerHeldPosKey(4, tenant, a)), k(keyspace.ConsumerHeldPosKey(4, tenant, b)))
+	for _, h := range []keyspace.ConsumerHolder{keyspace.HeldByDLQ, keyspace.HeldByRedrive} {
+		gotPos := slices.Clone(positions)
+		slices.Reverse(gotPos)
+		slices.SortFunc(gotPos, func(a, b uint64) int {
+			return bytes.Compare(k(keyspace.ConsumerHeldPosKey(4, tenant, h, a)), k(keyspace.ConsumerHeldPosKey(4, tenant, h, b)))
+		})
+		if !slices.Equal(gotPos, positions) {
+			t.Errorf("the keys of the positions that %d holds sort as %v, want %v", h, gotPos, positions)
+		}
+	}
+	var skipWant []at
+	for _, a := range want {
+		if a.id == 0 {
+			skipWant = append(skipWant, a)
+		}
+	}
+	gotSkip := slices.Clone(skipWant)
+	slices.Reverse(gotSkip)
+	slices.SortStableFunc(gotSkip, func(a, b at) int {
+		return bytes.Compare(k(keyspace.ConsumerSeekSkipKey(4, tenant, a.time, a.n)), k(keyspace.ConsumerSeekSkipKey(4, tenant, b.time, b.n)))
 	})
-	if !slices.Equal(gotPos, positions) {
-		t.Errorf("the keys of the held positions sort as %v, want %v", gotPos, positions)
+	if !slices.Equal(gotSkip, skipWant) {
+		t.Errorf("the keys of the events that a SEEK does not give sort as %v, want %v", gotSkip, skipWant)
 	}
 	names := []string{"", "\x00", "\x00\x01", "a", "a\x00b", "ab", "\xff"}
 	gotNames := slices.Clone(names)
@@ -249,9 +298,13 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 		SeekEpoch: math.MaxUint64, LagCount: 1, InflightCount: 2, BlockedKeyCount: 3, DLQCount: 4, DLQBytes: 5,
 		OldestPendingAt: math.MinInt64, OldestDLQAt: math.MaxInt64, HeldCount: 6, MinHeldPos: math.MaxUint64 - 7,
 		LastQueuedAt: math.MinInt64 + 1, LastQueueGen: math.MaxUint64 - 9,
+		SeekFloor: keyspace.SeekFloorSeq, SeekFloorAt: math.MinInt64 + 2, SeekFloorSeq: math.MaxUint64 - 10,
+		HasSeekBackfill: true, SeekBackfillAt: math.MaxInt64 - 1, SeekBackfillSeq: math.MaxUint64 - 11, SeekBackfillUntil: math.MinInt64,
 	}
-	if got, err := keyspace.DecodeConsumerTenantStats(keyspace.EncodeConsumerTenantStats(stats)); err != nil || got != stats {
-		t.Errorf("counts of a tenant: %+v, %v, want %+v", got, err, stats)
+	for _, st := range []keyspace.ConsumerTenantStats{stats, {}, {SeekFloor: keyspace.SeekFloorTime, SeekFloorAt: -1}} {
+		if got, err := keyspace.DecodeConsumerTenantStats(keyspace.EncodeConsumerTenantStats(st)); err != nil || got != st {
+			t.Errorf("counts of a tenant: %+v, %v, want %+v", got, err, st)
+		}
 	}
 	ref := keyspace.StreamEventRef{Pos: math.MaxUint64, Size: math.MaxUint32}
 	for _, ok := range []struct {
@@ -293,8 +346,8 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 }
 
 // A value of the wrong size, a value that ends early, a byte after the last
-// field, a flag or a reason with no meaning, and a held count of 0 do not
-// decode.
+// field, a flag, a reason, or a bound of a SEEK with no meaning, and a held
+// count of 0 do not decode.
 func TestTheConsumerValuesRefuseBrokenBytes(t *testing.T) {
 	ev := keyspace.ConsumerEvent{Type: "t", HasOrderingKey: true, OrderingKey: "k"}
 	variable := map[string]struct {
@@ -351,6 +404,17 @@ func TestTheConsumerValuesRefuseBrokenBytes(t *testing.T) {
 	if _, err := keyspace.DecodeConsumerShardMeta(flags); err == nil {
 		t.Error("shard meta: the value with a flag of 0x04 decoded")
 	}
+	counts := keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{})
+	for _, bad := range []struct {
+		at int
+		b  byte
+	}{{96, 3}, {97, 0x02}} {
+		b := bytes.Clone(counts)
+		b[bad.at] = bad.b
+		if _, err := keyspace.DecodeConsumerTenantStats(b); err == nil {
+			t.Errorf("counts: the value with the byte %#02x at %d decoded", bad.b, bad.at)
+		}
+	}
 	if _, err := keyspace.DecodeConsumerHeldCount(keyspace.EncodeConsumerHeldCount(0)); err == nil {
 		t.Error("held count: the count 0 decoded")
 	}
@@ -369,10 +433,16 @@ func TestTheConsumerKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 		"ordering":  func() ([]byte, error) { return keyspace.ConsumerOrderingKey(1, bad, "o") },
 		"dlq":       func() ([]byte, error) { return keyspace.ConsumerDLQKey(1, bad, 0, id) },
 		"dlq by id": func() ([]byte, error) { return keyspace.ConsumerDLQByIDKey(1, bad, id) },
-		"held pos":  func() ([]byte, error) { return keyspace.ConsumerHeldPosKey(1, bad, 1) },
+		"held pos":  func() ([]byte, error) { return keyspace.ConsumerHeldPosKey(1, bad, keyspace.HeldByRedrive, 1) },
+		"seek skip": func() ([]byte, error) { return keyspace.ConsumerSeekSkipKey(1, bad, 0, 1) },
+		"seek":      func() ([]byte, error) { return keyspace.ConsumerSeekKey(1, bad) },
 		"dlq age":   func() ([]byte, error) { return keyspace.ConsumerDLQAgeKey(1, 0, bad) },
 		"span": func() ([]byte, error) {
 			s, err := keyspace.ConsumerTenantStateSpan(1, bad)
+			return s.Start, err
+		},
+		"transient": func() ([]byte, error) {
+			s, err := keyspace.ConsumerTransientSpan(1, bad)
 			return s.Start, err
 		},
 	} {
@@ -386,5 +456,8 @@ func TestTheConsumerKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 	meta := append(bytes.Clone(stats[:len(stats)-1]), 0x00)
 	if _, err := keyspace.DecodeConsumerShardMetaKey(meta); err == nil {
 		t.Error("DecodeConsumerShardMetaKey read a key under the prefix of a tenant")
+	}
+	if _, err := keyspace.ConsumerHeldPosKey(1, keyspace.ForTenant("a"), 0, 1); err == nil {
+		t.Error("ConsumerHeldPosKey took the holder 0")
 	}
 }

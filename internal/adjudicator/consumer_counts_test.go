@@ -44,7 +44,7 @@ func (e *consumerEnv) dropStreamCache() {
 	c := &e.a.streams
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.items = map[string]*streamItem{}
+	c.items, c.loose = map[string]*streamItem{}, map[string]*streamItem{}
 	c.head, c.tail, c.bytes = nil, nil, 0
 	c.floor = e.j.last
 }

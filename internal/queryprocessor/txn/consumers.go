@@ -213,3 +213,26 @@ func (d *DeadLetterTake) consumer() catalog.ObjectID {
 	}
 	return catalog.ObjectID(d.op.deleteDLQ.Consumer)
 }
+
+// Seek moves at the commit of t the Consumer of s, whose name with its
+// namespace is name, for the tenant of t, as s says. A SEEK reads nothing:
+// it takes effect on the state at the commit. It counts in the writes of t
+// the most that the entry of the commit writes for it, as
+// commitrequest.ConsumerSeek.MaxWrites says, and fails with TX_TOO_LARGE
+// when the writes would grow over their limit. It fails at once when t
+// failed before.
+func (t *Tx) Seek(s commitrequest.ConsumerSeek, name string) error {
+	if err := t.Failed(); err != nil {
+		return err
+	}
+	size, err := s.MaxWrites()
+	if err != nil {
+		return err
+	}
+	if err := t.acct.WriteOfSize(nil, size); err != nil {
+		return err
+	}
+	t.streamBytes += int64(size)
+	t.streamOps = append(t.streamOps, streamOp{kind: opSeek, name: name, seek: s})
+	return nil
+}

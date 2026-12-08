@@ -273,7 +273,7 @@ func TestStatementKinds(t *testing.T) {
 		{"REDRIVE CONSUMER w", statements.RedriveConsumer},
 		{"DELETE FROM dead_letters(w)", statements.DeleteFromDeadLetters},
 		{"DELETE FROM DEAD_LETTERS(w)", statements.DeleteFromDeadLetters},
-		{"SEEK CONSUMER w TO 1", statements.SeekConsumer},
+		{"SEEK CONSUMER w TO EARLIEST", statements.SeekConsumer},
 		{"TRUNCATE STREAM s", statements.TruncateStream},
 		{"PURGE TENANT 'a'", statements.PurgeTenant},
 		{"CREATE SCHEMA billing", statements.CreateSchema},

@@ -94,3 +94,68 @@ func TestSettleRefusesAPartOfAnotherType(t *testing.T) {
 		}
 	}
 }
+
+// SEEK binds the Consumer of a 'LIMITS' Stream, and refuses a Consumer of a
+// 'WORKQUEUE' Stream with INVALID_REQUEST and a missing Consumer with
+// OBJECT_NOT_FOUND. TIMESTAMP takes TIMESTAMP, and SEQ takes UINT64 or
+// INT64, with a parameter of UINT64. Another type fails with TYPE_MISMATCH,
+// and NULL waits for the run of the statement.
+func TestSeekBindsItsConsumerAndItsPlace(t *testing.T) {
+	c := newStreamsCatalog()
+	c.objects[5] = &catalog.Consumer{ID: 5, Stream: 3, StreamSchema: "public", StreamName: "log", Filter: "#"}
+	names := map[string]catalog.ObjectID{"jobs": 2, "log": 3, "mail": 4, "audit": 5}
+	reader := namedCatalog{c, names}
+	for sql, want := range map[string]struct {
+		reason reasons.Error
+		to     syntax.SeekTo
+		// value is the kind of the type of the value, 0 for NULL, when has
+		// is true.
+		has   bool
+		value types.Kind
+	}{
+		"SEEK CONSUMER audit TO EARLIEST":                         {to: syntax.SeekEarliest},
+		"SEEK CONSUMER audit TO LATEST":                           {to: syntax.SeekLatest},
+		"SEEK CONSUMER audit TO TIMESTAMP ?":                      {to: syntax.SeekTimestamp, has: true, value: types.Timestamp},
+		"SEEK CONSUMER audit TO TIMESTAMP '2026-01-01T00:00:00Z'": {to: syntax.SeekTimestamp, has: true, value: types.Timestamp},
+		"SEEK CONSUMER audit TO SEQ 12345":                        {to: syntax.SeekSeq, has: true, value: types.Uint64},
+		"SEEK CONSUMER audit TO SEQ ?":                            {to: syntax.SeekSeq, has: true, value: types.Uint64},
+		"SEEK CONSUMER audit TO SEQ CAST(? AS INT64)":             {to: syntax.SeekSeq, has: true, value: types.Int64},
+		"SEEK CONSUMER audit TO SEQ NULL":                         {to: syntax.SeekSeq, has: true},
+		"SEEK CONSUMER audit TO SEQ 'x'":                          {reason: reasons.TypeMismatch},
+		"SEEK CONSUMER audit TO TIMESTAMP 1":                      {reason: reasons.TypeMismatch},
+		"SEEK CONSUMER audit TO TIMESTAMP CAST(? AS STRING)":      {reason: reasons.TypeMismatch},
+		"SEEK CONSUMER mail TO EARLIEST":                          {reason: reasons.InvalidRequest},
+		"SEEK CONSUMER nothing TO EARLIEST":                       {reason: reasons.ObjectNotFound},
+	} {
+		s, err := bindIn(t, sql, reader, reader)
+		if got := reasonOf(err); got != want.reason {
+			t.Errorf("bind %q: %v, want the reason %v", sql, err, want.reason)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		seek := s.(*SeekConsumer)
+		if seek.Consumer.ID != 5 || seek.To != want.to || (seek.Value != nil) != want.has || (seek.Value != nil && seek.Value.typ.Kind() != want.value) {
+			t.Errorf("bind %q: %+v, want the Consumer 5 to %d with a value of %v", sql, seek, want.to, want.value)
+		}
+	}
+}
+
+// namedCatalog is the catalog c with the names names in the namespace
+// public.
+type namedCatalog struct {
+	streamsCatalog
+	names map[string]catalog.ObjectID
+}
+
+func (c namedCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
+	if ns != catalog.PublicID {
+		return c.streamsCatalog.Name(ns, name)
+	}
+	id, ok := c.names[name]
+	if !ok {
+		return catalog.NameTarget{}, false, nil
+	}
+	return c.objects[id].Object(), true, nil
+}

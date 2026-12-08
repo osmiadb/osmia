@@ -169,9 +169,9 @@ func TestExplainDoesNotRunItsStatement(t *testing.T) {
 // statement of authentication and privileges, a statement of operational
 // control, a statement of a transaction of osmia sql, and EXPLAIN, also
 // when Query sends it. The statement binds as it binds alone: a missing
-// table, a parameter of another type, and a statement that this server
-// does not run fail as they fail without EXPLAIN, and the number of the
-// parameters is checked as for the statement.
+// table or consumer, and a parameter of another type fail as they fail
+// without EXPLAIN, and the number of the parameters is checked as for the
+// statement.
 func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 	parallel(t)
 	startReadOnlyIn(t, scenario{
@@ -201,7 +201,6 @@ func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 				{sqlStep("EXPLAIN SELECT * FROM nothing"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "table", "objectName": "public.nothing"}}},
 				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = ?", stringValue("1")), failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "40"}}},
 				{sqlStep("EXPLAIN REDRIVE CONSUMER c"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "consumer", "objectName": "public.c"}}},
-				{sqlStep("EXPLAIN SEEK CONSUMER c TO EARLIEST"), failure{code: connect.CodeUnimplemented}},
 			} {
 				cl.fails(t, q.want, q.step)
 			}

@@ -68,3 +68,57 @@ func (p *parser) redriveConsumer() *RedriveConsumer {
 	}
 	return r
 }
+
+// SeekConsumer is SEEK CONSUMER <consumer> TO { EARLIEST | LATEST |
+// TIMESTAMP <time> | SEQ <seq> }: the move of the place from which the
+// Consumer takes the events of the tenant of the transaction.
+type SeekConsumer struct {
+	At       int
+	Consumer *ObjectName
+	To       SeekTo
+	// Value is the expression of TIMESTAMP or SEQ, and nil for EARLIEST and
+	// LATEST.
+	Value Expr
+}
+
+// SeekTo is the place of a SEEK CONSUMER.
+type SeekTo uint8
+
+// The places of a SEEK CONSUMER.
+const (
+	SeekEarliest SeekTo = iota + 1
+	SeekLatest
+	SeekTimestamp
+	SeekSeq
+)
+
+// Pos returns the offset of SEEK.
+func (n *SeekConsumer) Pos() int { return n.At }
+
+// Kind returns statements.SeekConsumer.
+func (*SeekConsumer) Kind() statements.Kind { return statements.SeekConsumer }
+
+// seekConsumer parses SEEK CONSUMER <consumer> TO { EARLIEST | LATEST |
+// TIMESTAMP <expression> | SEQ <expression> }. In TIMESTAMP '<string>', the
+// word is the start of the expression: a TIMESTAMP literal.
+func (p *parser) seekConsumer() *SeekConsumer {
+	s := &SeekConsumer{At: p.advance().pos}
+	p.advance()
+	s.Consumer = p.objectName("the name of a consumer")
+	p.expectKeyword("TO")
+	switch t := p.peek(); {
+	case p.acceptKeyword("EARLIEST"):
+		s.To = SeekEarliest
+	case p.acceptKeyword("LATEST"):
+		s.To = SeekLatest
+	case isWord(t, "TIMESTAMP") && p.peekAt(1).kind == tString:
+		s.To, s.Value = SeekTimestamp, p.expr()
+	case p.acceptKeyword("TIMESTAMP"):
+		s.To, s.Value = SeekTimestamp, p.expr()
+	case p.acceptKeyword("SEQ"):
+		s.To, s.Value = SeekSeq, p.expr()
+	default:
+		p.unexpected("EARLIEST, LATEST, TIMESTAMP, or SEQ")
+	}
+	return s
+}

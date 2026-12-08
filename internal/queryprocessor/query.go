@@ -763,6 +763,12 @@ func (q *queryRead) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, 
 	return nil, q.wrote()
 }
 
+// Seek moves no Consumer, because a query writes nothing.
+func (q *queryRead) Seek(commitrequest.ConsumerSeek, string) error {
+	q.wroteOnce()
+	return q.wrote()
+}
+
 // Emits returns 0, because a query emits no event.
 func (q *queryRead) Emits() int { return 0 }
 

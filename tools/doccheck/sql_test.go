@@ -24,6 +24,7 @@ CANCEL ?;
 ACK ?;
 NAK ? DELAY INTERVAL '10 minutes' REASON 'timeout';
 TERM ? REASON 'invalid order';
+SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '2 hours';
 DROP TABLE invoices
 ` + "```\n\n" + "```sql\n" + `-- The syntax of a statement is not an example.
 SELECT <列> FROM <テーブル> [WHERE <条件>];
@@ -35,7 +36,7 @@ CREATE TABLE t ( ... );
 balance INT64 AS (balance * 100) STORED,
 ` + "```\n\n" + "```sql\n" + `-- A statement that the parser knows only by its first keywords is not
 -- checked.
-SEEK CONSUMER w TO 1;
+PAUSE CONSUMER w TO 1;
 PAUSE JOB ?;
 PAUSE JOB ? ? @;
 ` + "```\n\n" + "```go\nSELECT FROM;\n```\n",
@@ -123,6 +124,7 @@ func TestParsedInFull(t *testing.T) {
 		statements.Nak:                   true,
 		statements.Term:                  true,
 		statements.RedriveConsumer:       true,
+		statements.SeekConsumer:          true,
 		statements.TruncateStream:        true,
 		statements.CreateStream:          true,
 		statements.AlterStream:           true,

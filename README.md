@@ -52,7 +52,7 @@ OsmiaDB organizes everything into five first-class objects inside SQL namespaces
 
 | Object | Role | What you use it for |
 | --- | --- | --- |
-| **Table** (`CREATE TABLE`) | Current state | Mutable app data with primary keys, `REF` links, constraints, and optional row/column `TTL` |
+| **Table** (`CREATE TABLE`) | Current state | Mutable app data with primary keys, `LINK` relationships, constraints, `SHARED` lookup tables, and optional row/column `TTL` |
 | **Append-Only Table** (`CREATE APPEND ONLY TABLE`) | Historical facts | Immutable audit logs, activity history, and dashboard metrics stored in columnar format with `TTL` |
 | **Stream** (`CREATE STREAM`) | Async actions | Durable event logs for domain events, background jobs, and delayed reminders (`EMIT`, `VISIBLE AFTER` / `AT`) |
 | **Consumer** (`CREATE CONSUMER`) | Delivery worker group | Subscribes to a Stream with retries, `ORDERING KEY` serialization, per-tenant fairness, and a built-in DLQ |
@@ -64,49 +64,55 @@ A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any b
 
 ### 1. Define your whole backend in `schema.sql`
 
-Tables, relationships, indexes, history tables, event streams, consumers, schedules, and permissions are all declared as SQL DDL. You do not maintain separate queue YAML, cron configs, or external migration tools.
+Domain ID types, tables, relationships, indexes, history tables, event streams, consumers, schedules, and permissions are all declared as SQL DDL. You do not maintain separate queue YAML, cron configs, or external migration tools.
 
 ```sql
+CREATE TYPE workspace_id AS STRING;
+CREATE TYPE project_id   AS UUID;
+CREATE TYPE task_id      AS UUID;
+
 -- Current state: regular tables isolated per tenant
 CREATE TABLE projects (
-  tenant_id STRING,
-  id        UUID DEFAULT uuidv7(),
+  tenant_id workspace_id,
+  id        project_id DEFAULT uuidv7(),
   name      STRING,
   TENANT KEY (tenant_id),
   PRIMARY KEY (id)
 );
 
 CREATE TABLE tasks (
-  tenant_id  STRING,
-  id         UUID DEFAULT uuidv7(),
+  tenant_id  workspace_id,
+  id         task_id DEFAULT uuidv7(),
   number     INT64 AUTO_INCREMENT,   -- starts from 1 for each tenant
-  project    REF(projects),          -- declared link to projects (indexed automatically)
+  project_id project_id,
   title      STRING,
   status     STRING DEFAULT 'OPEN',
   created_at TIMESTAMP DEFAULT NOW(),
   ...
   TENANT KEY (tenant_id),
   PRIMARY KEY (id),
+  LINK project (project_id) TO projects, -- declared link (indexed automatically)
   UNIQUE (number),
-  INDEX (status),                    -- single-column index (no name, no ASC/DESC)
+  INDEX (status),                        -- single-column index (no name, no ASC/DESC)
   INDEX (created_at)
 );
 
 CREATE TABLE subtasks (
-  tenant_id STRING,
-  task      REF(tasks),              -- declared link to parent task
+  tenant_id workspace_id,
+  task_id   task_id,
   seq       INT64,
   title     STRING,
   done      BOOL DEFAULT FALSE,
   TENANT KEY (tenant_id),
-  PRIMARY KEY (task, seq)
+  PRIMARY KEY (task_id, seq),
+  LINK task (task_id) TO tasks           -- declared link to parent task
 );
 
 -- Historical facts: append-only columnar table with automatic TTL cleanup
 CREATE APPEND ONLY TABLE activity_logs (
-  tenant_id   STRING,
+  tenant_id   workspace_id,
   occurred_at TIMESTAMP DEFAULT NOW(),
-  task_id     UUID,
+  task_id     task_id,
   action      STRING,
   TENANT KEY (tenant_id),
   TIME INDEX (occurred_at),
@@ -133,7 +139,7 @@ When your app creates a task, it saves the row, emits an event, and schedules a 
 
 ```sql
 BEGIN FOR TENANT 'tenant_42';
-  INSERT INTO tasks (project, title) VALUES (?, ?);
+  INSERT INTO tasks (project_id, title) VALUES (?, ?);
   EMIT INTO notifications TYPE 'task.created' PAYLOAD ?;
   EMIT INTO notifications TYPE 'task.remind' PAYLOAD ?
     VISIBLE AFTER INTERVAL '7 days';
@@ -152,15 +158,15 @@ COMMIT;
 
 ### 3. Read related rows without `JOIN`, and paginate natively
 
-Because `tasks.project` is declared as `REF(projects)` and `subtasks.task` is declared as `REF(tasks)`, you follow links with `.` and fetch child rows with `ARRAY(SELECT ...)`. OsmiaDB checks referential integrity and maintains reverse indexes for `REF` columns automatically.
+Because `tasks` declares `LINK project (project_id) TO projects` and `subtasks` declares `LINK task (task_id) TO tasks`, you follow links with `.` (including multi-field projections like `t.project.(id, name)`) and fetch child rows with `ARRAY(SELECT ...)`. OsmiaDB checks referential integrity and maintains indexes for `LINK` columns automatically.
 
 ```sql
 SELECT t.number,
-       t.project.name AS project_name,
+       t.project.(id, name) AS project,
        ARRAY(
          SELECT s.title, s.done
          FROM subtasks AS s
-         WHERE s.task = t.id
+         WHERE s.task_id = t.id
          ORDER BY s.seq
        ) AS subtasks
 FROM tasks AS t
@@ -205,7 +211,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ### Simple, predictable queries and indexes
 
 * **No composite indexes, no column-order rules, no `ASC`/`DESC`.** Declare `INDEX (<column>)` inside `CREATE TABLE` on each column you filter or sort by. OsmiaDB combines single-column indexes automatically (`AND`, `OR`, `NOT`, and `ORDER BY`) — so list screens with arbitrary filter and sort combinations stay fast without maintaining dozens of composite indexes.
-* **Predictable plans across data sizes, with practical index features.** Index selection follows strictly from your SQL and schema rather than row counts or table statistics, so a query that is fast in development never flips to a slow `ORDER BY ... LIMIT` scan on a large tenant or skewed filter in production, and you never need index hints. `REF` links get automatic indexes, `Array(T)` columns support multi-valued indexes, and `STORED` generated columns let you index JSON fields or enforce conditional uniqueness (such as unique `email` only for active users).
+* **Predictable plans across data sizes, with practical index features.** Index selection follows strictly from your SQL and schema rather than row counts or table statistics, so a query that is fast in development never flips to a slow `ORDER BY ... LIMIT` scan on a large tenant or skewed filter in production, and you never need index hints. `LINK` relationships get automatic indexes, `Array(T)` columns support multi-valued indexes, and `STORED` generated columns let you index JSON fields or enforce conditional uniqueness (such as unique `email` only for active users).
 * **Native cursor pagination.** Every ordered `SELECT` supports `page_size` and opaque `page_token` cursors in both directions. OsmiaDB appends a tie-breaker key automatically and keeps tokens valid even if rows are deleted or indexes change.
 
 ### Reliable background jobs built in
@@ -216,7 +222,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### Multi-tenancy built in from day one
 
-* **Isolation you cannot forget.** Declare `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events. Cross-tenant reads require a dedicated privilege, and cross-tenant write transactions are disallowed.
+* **Isolation you cannot forget.** Declare `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events, plus read tables explicitly marked `SHARED` (such as pricing plans). Cross-tenant reads require a dedicated privilege, and cross-tenant write transactions are disallowed.
 * **Per-tenant numbering and constraints.** `AUTO_INCREMENT` starts from 1 for each tenant, and `UNIQUE` constraints apply within each tenant.
 * **Built-in noisy-neighbor protection.** Because event delivery, concurrency limits, and storage caps are managed per tenant inside the database, a traffic spike from one heavy tenant does not starve or block everyone else. You do not have to build per-tenant queues, custom fair schedulers, or throttling glue in your app.
 * **Zero cost for idle tenants.** Adding a tenant creates no tables, queues, or workers, so millions of idle tenants cost nothing.
@@ -237,7 +243,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42
 ```
 
 * **Clone your whole backend as easily as a frontend worktree.** Spinning up a git worktree on another port is easy for frontends, whereas duplicating Docker containers for a database, Redis, job queues, and cron on separate ports is usually a chore. With OsmiaDB, tables, rows, Streams, Consumers, Schedules, and applied migrations copy straight into a single-binary in-memory server without stopping your main dev DB, and vanish cleanly when you stop the process.
-* **Pull just one buggy tenant from staging and reproduce locally.** Pass `--tenant` to copy the schema, shared tables, and only that tenant's rows into memory without downloading everyone else's data, so you or an agent can debug the exact state right away.
+* **Pull just one buggy tenant from staging and reproduce locally.** Pass `--tenant` to copy the schema, non-tenant tables, and only that tenant's rows into memory without downloading everyone else's data, so you or an agent can debug the exact state right away.
 * **Even if an agent forgets `WHERE tenant_id = ?`, tenants never leak.** The scariest AI-generated bugs pass unit tests and leak or corrupt data in production. `TENANT KEY` enforces isolation at the transaction boundary, while `Serializable` transactions and atomic `EMIT` / `ACK` eliminate missing locks and dual-write bugs.
 * **One `schema.sql` and an official Agent Skill fit your whole backend in context.** Tables, history tables, Streams, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs.
 * **Zero composite-index puzzles or production-only plan regressions.** Agents declare single-column `INDEX (<column>)` definitions without guessing column order, and a query that is fast on small local data never switches to a different plan and stalls on a large tenant or skewed filter in production.
@@ -267,7 +273,7 @@ Read the full contract in [Guarantees](docs/guarantees.ja.md).
 | Omitted feature | Why OsmiaDB leaves it out | What to use instead |
 | --- | --- | --- |
 | PostgreSQL / MySQL compatibility | Legacy protocols and dialects distort the tenant and event model | Native gRPC and HTTP/JSON APIs built for OsmiaDB |
-| `JOIN` and statistics-based optimizer | Data growth and value skew make query plans flip and slow down sharply on specific tenants or filters in production | Declared `REF` links (`t.project.name`) and nested `ARRAY(SELECT ...)` |
+| `JOIN` and statistics-based optimizer | Data growth and value skew make query plans flip and slow down sharply on specific tenants or filters in production | Declared `LINK` relationships (`t.project.(id, name)`) and nested `(SELECT ...)` / `ARRAY(SELECT ...)` |
 | `OFFSET` pagination | Deep offsets scan and discard growing numbers of rows | Native forward/backward cursor pagination (`page_size`, `page_token`) |
 | Weak isolation levels and row locks | Multiple isolation levels hide subtle concurrency bugs | Serializable transactions everywhere, and Streams for job distribution |
 | Triggers and stored procedures | Splitting logic between app and DB makes testing and debugging harder | Application workers driven by Streams and Schedules |

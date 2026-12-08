@@ -75,9 +75,14 @@ func dumpTo(b *strings.Builder, n any) {
 		dumpTo(b, n.First)
 		for _, s := range n.Steps {
 			b.WriteByte(' ')
-			if s.Op == OpField {
+			// The other operators keep their right operand in Y.
+			//exhaustive:ignore
+			switch s.Op {
+			case OpField:
 				dumpTo(b, s.Name)
-			} else {
+			case OpProject:
+				w("(%s)", dumpProjectItems(s.Project))
+			default:
 				dumpTo(b, s.Y)
 			}
 			b.WriteByte(')')
@@ -167,6 +172,8 @@ func dumpTo(b *strings.Builder, n any) {
 			list(typeName(n.Kind), n.Key, n.Elem)
 		case TypeRef:
 			list(typeName(n.Kind), n.Target)
+		case TypeNamed:
+			list("named", n.Name)
 		case TypeStruct:
 			var items []any
 			for _, f := range n.Fields {
@@ -232,7 +239,19 @@ func dumpTo(b *strings.Builder, n any) {
 	case *TableFunc:
 		items := exprs(n.Args)
 		if n.Alias != nil {
-			items = append(items, "as "+dump(n.Alias))
+			s := "as " + dump(n.Alias)
+			if len(n.Columns) > 0 {
+				cols := make([]string, len(n.Columns))
+				for i, col := range n.Columns {
+					if col.Type != nil {
+						cols[i] = "(" + dump(col.Name) + " " + dump(col.Type) + ")"
+					} else {
+						cols[i] = dump(col.Name)
+					}
+				}
+				s += " (" + strings.Join(cols, " ") + ")"
+			}
+			items = append(items, s)
 		}
 		list("func "+n.Name.Name, items...)
 	case *Insert:
@@ -301,6 +320,12 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		for _, ix := range n.Indexes {
 			items = append(items, "(index "+dump(ix.Column)+")")
+		}
+		for _, l := range n.Links {
+			items = append(items, dumpLink(l))
+		}
+		for range n.Shares {
+			items = append(items, "shared")
 		}
 		for _, k := range n.TenantKeys {
 			items = append(items, "(tenant-key "+dump(k)+")")
@@ -540,6 +565,10 @@ func dumpAlter(n *AlterTable) string {
 		s = "(set-ttl " + dump(n.TTL) + ")"
 	case AlterDropTTL:
 		s = "(drop-ttl)"
+	case AlterAddLink:
+		s = "(add " + dumpLink(n.Link) + ")"
+	case AlterDropLink:
+		s = "(drop-link " + dump(n.LinkName) + ")"
 	default:
 		panic(fmt.Sprintf("dump: unknown action %d of ALTER TABLE", n.Action))
 	}
@@ -553,7 +582,30 @@ var binaryNames = map[BinaryOp]string{
 	OpAdd: "+", OpSub: "-", OpMul: "*", OpDiv: "/", OpMod: "%",
 	OpEq: "=", OpNe: "!=", OpLt: "<", OpLe: "<=", OpGt: ">", OpGe: ">=",
 	OpDistinct: "distinct-from", OpNotDistinct: "not-distinct-from",
-	OpJSON: "->", OpJSONText: "->>", OpIndex: "index", OpField: ".",
+	OpJSON: "->", OpJSONText: "->>", OpIndex: "index", OpField: ".", OpProject: "project",
+}
+
+func dumpLink(l *LinkDef) string {
+	return "(link " + dump(l.Name) + " (" + dumpList(idents(l.Columns)) + ") " + dump(l.Target) + ")"
+}
+
+func dumpProjectItems(list []*ProjectItem) string {
+	s := make([]string, len(list))
+	for i, it := range list {
+		parts := make([]string, len(it.Parts))
+		for j, p := range it.Parts {
+			parts[j] = dump(p)
+		}
+		item := strings.Join(parts, ".")
+		if len(it.Items) > 0 {
+			item += ".(" + dumpProjectItems(it.Items) + ")"
+		}
+		if it.Alias != nil {
+			item = "(as " + item + " " + dump(it.Alias) + ")"
+		}
+		s[i] = item
+	}
+	return strings.Join(s, " ")
 }
 
 func not(n bool, name string) string {

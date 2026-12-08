@@ -52,6 +52,10 @@ const (
 	AlterSetTTL
 	// AlterDropTTL is DROP TTL.
 	AlterDropTTL
+	// AlterAddLink is ADD LINK <name> (<column>, ...) TO <table>.
+	AlterAddLink
+	// AlterDropLink is DROP LINK <name>.
+	AlterDropLink
 )
 
 // alterActionNames holds the words of each action of ALTER TABLE.
@@ -77,6 +81,8 @@ var alterActionNames = [...]string{
 	AlterRebuildConstraint: "REBUILD CONSTRAINT",
 	AlterSetTTL:            "SET TTL",
 	AlterDropTTL:           "DROP TTL",
+	AlterAddLink:           "ADD LINK",
+	AlterDropLink:          "DROP LINK",
 }
 
 // String returns the words of the action a, such as "ADD COLUMN" or "ALTER
@@ -100,6 +106,9 @@ type AlterTable struct {
 	// ConstraintName the name of DROP CONSTRAINT and REBUILD CONSTRAINT.
 	Constraint     *Constraint
 	ConstraintName *Ident
+	// Link is the link of ADD LINK, and LinkName the name of DROP LINK.
+	Link     *LinkDef
+	LinkName *Ident
 	// NewName is the name after TO: of RENAME TO, RENAME COLUMN, and RENAME
 	// FIELD.
 	NewName *Ident
@@ -170,7 +179,8 @@ func (p *parser) alterTable() *AlterTable {
 }
 
 // alterAdd parses the action after ADD: COLUMN <column definition>, INDEX
-// (<column>), or [CONSTRAINT <name>] UNIQUE (...) or CHECK (...).
+// (<column>), LINK <name> (...) TO <table>, or [CONSTRAINT <name>] UNIQUE
+// (...) or CHECK (...).
 func (p *parser) alterAdd(a *AlterTable) {
 	t := p.peek()
 	switch {
@@ -179,13 +189,15 @@ func (p *parser) alterAdd(a *AlterTable) {
 	case isWord(t, "INDEX") && p.peekAt(1).kind == tLParen:
 		p.advance()
 		a.Action, a.Column = AlterAddIndex, p.indexColumn()
+	case isWord(t, "LINK"):
+		a.Action, a.Link = AlterAddLink, p.linkDef()
 	case p.acceptKeyword("CONSTRAINT"):
 		name := p.ident("the name of a constraint")
 		a.Action, a.Constraint = AlterAddConstraint, p.addedConstraint(t.pos, name)
 	case p.isKeyword("UNIQUE") || p.isKeyword("CHECK"):
 		a.Action, a.Constraint = AlterAddConstraint, p.addedConstraint(t.pos, nil)
 	default:
-		p.unexpected("COLUMN, INDEX, CONSTRAINT, UNIQUE, or CHECK")
+		p.unexpected("COLUMN, INDEX, LINK, CONSTRAINT, UNIQUE, or CHECK")
 	}
 }
 
@@ -200,19 +212,21 @@ func (p *parser) addedConstraint(at int, name *Ident) *Constraint {
 }
 
 // alterDrop parses the action after DROP: COLUMN <column>, INDEX
-// (<column>), CONSTRAINT <name>, or TTL.
+// (<column>), LINK <name>, CONSTRAINT <name>, or TTL.
 func (p *parser) alterDrop(a *AlterTable) {
 	switch {
 	case p.acceptKeyword("COLUMN"):
 		a.Action, a.Column = AlterDropColumn, p.ident("the name of a column")
 	case p.acceptKeyword("INDEX"):
 		a.Action, a.Column = AlterDropIndex, p.indexColumn()
+	case p.acceptKeyword("LINK"):
+		a.Action, a.LinkName = AlterDropLink, p.ident("the name of a link")
 	case p.acceptKeyword("CONSTRAINT"):
 		a.Action, a.ConstraintName = AlterDropConstraint, p.ident("the name of a constraint")
 	case p.acceptKeyword("TTL"):
 		a.Action = AlterDropTTL
 	default:
-		p.unexpected("COLUMN, INDEX, CONSTRAINT, or TTL")
+		p.unexpected("COLUMN, INDEX, LINK, CONSTRAINT, or TTL")
 	}
 }
 

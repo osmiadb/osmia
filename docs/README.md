@@ -36,13 +36,13 @@ The specification is what a user or an operator can depend on. It exists because
 
 | Document | Contents |
 | --- | --- |
-| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, Table, Stream, Consumer, and Schedule, and name uniqueness |
-| [Tables](design/tables.ja.md) | `CREATE TABLE`, primary keys, constraints, links between tables (`REF`), indexes, generated columns, auto-increment, row and column `TTL`, and Append-Only tables (`TIME INDEX`, `TTL`) |
+| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Consumer, and Schedule, and name uniqueness |
+| [Tables](design/tables.ja.md) | `CREATE TABLE`, `SHARED` tables, primary keys, constraints, links between tables (`LINK`), indexes, generated columns, auto-increment, row and column `TTL`, and Append-Only tables (`TIME INDEX`, `TTL`) |
 | [Streams](design/streams.ja.md) | `CREATE STREAM`, event structure, `EMIT`, scheduled events, `CANCEL`, and reading streams |
 | [Consumers](design/consumers.ja.md) | `CREATE CONSUMER`, filters, event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `TERM`, the DLQ, `REDRIVE` and deletion, `SEEK`, and pausing |
 | [Schedules](design/schedules.ja.md) | `CREATE SCHEDULE`, periodic event emission, `TRIGGER SCHEDULE`, pausing, cron expressions, and choosing the right mechanism |
-| [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, and rules for each type |
-| [Expressions and functions](design/expressions.ja.md) | Operators, following links, conditional expressions, nested results, evaluation order, and built-in scalar, aggregate, and table-valued functions |
+| [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, rules for each type, and nominal types (`CREATE TYPE`) |
+| [Expressions and functions](design/expressions.ja.md) | Operators, following links and multi-field projections, conditional expressions, nested results, parameter type inference, evaluation order, and built-in scalar, aggregate, and table-valued functions |
 | [SQL](design/sql.ja.md) | Syntax notation, lexical rules, list of SQL statements (including extensions) and how to send them, SQL scope, execution rules, `EXPLAIN`, statement results and `assert`, and upsert |
 | [Transactions](design/transactions.ja.md) | Serializable isolation, the two ways to send a transaction, conflicts, results, transaction time, and idempotency keys |
 | [Tenants](design/tenants.ja.md) | Tenant keys and tenant IDs, data with no tenant, rules for transactions and credentials, and `TRUNCATE` and `PURGE` |

@@ -70,11 +70,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 ```
 
 * 宣言は、1 つのファイルか、`.sql` のファイルを置いたディレクトリである。
-* 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE CONSUMER`、`CREATE SCHEDULE`、`CREATE ROLE`、`GRANT` である。
+* 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TYPE`、`CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE CONSUMER`、`CREATE SCHEDULE`、`CREATE ROLE`、`GRANT` である。
 * 次のものを書いた場合は、エラーとする。
   * 上記以外の文。`ALTER`、`DROP`、DML、トークンの文、トークンの発行元の文を含む
   * `IF NOT EXISTS`、`IN BACKGROUND`、パラメータ（`?`）
-* 文の順に、意味はない。道具は、名前空間、ロール、テーブル、Stream、Consumer、Schedule、権限の順に読む。ディレクトリの中の、ファイルの分け方と名前にも、意味はない。
+* 文の順に、意味はない。道具は、名前空間、ロール、名目型、テーブル、Stream、Consumer、Schedule、権限の順に読む（テーブルどうしが `LINK` で循環参照する場合も、宣言内の `CREATE TABLE` の順によらず解釈する）。ディレクトリの中の、ファイルの分け方と名前にも、意味はない。
 * コメントは書ける。コメントは、意味を持たない。
 * トークンは、宣言に書かない。値が秘密であるためである。作る文は、マイグレーションのファイルにも書けない（[マイグレーションのファイル](#マイグレーションのファイル)）。
 * トークンの発行元は、宣言に書かない。環境ごとに値が違うためである。発行元の文は、手で書くファイルに書ける。
@@ -158,23 +158,24 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 
 | 差 | `diff` がすること |
 | --- | --- |
-| 宣言にだけある、名前空間、テーブル、Stream、Consumer、Schedule、ロール、権限 | 作る文を書く |
+| 宣言にだけある、名前空間、名目型、テーブル、Stream、Consumer、Schedule、ロール、権限 | 作る文を書く |
 | 宣言にだけある列 | `ADD COLUMN` を書く。ジョブになる種類の列は、`IN BACKGROUND` を付ける |
-| 既定値の違い。`NULL` を許すようにする変更。`DECIMAL` の桁を広げる変更。`TIMESTAMP` のタイムゾーンの引数の変更。生成列を普通の列にする変更。テーブルと列の `TTL` の違い | 変える文を書く |
+| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更。`DECIMAL` の桁を広げる変更。`TIMESTAMP` のタイムゾーンの引数の変更。生成列を普通の列にする変更。テーブルと列の `TTL` の違い | 変える文を書く |
 | `NULL` を許さないようにする変更 | 変える文を書く。`IN BACKGROUND` を付ける |
-| 宣言にだけある、索引、ユニーク制約、`CHECK` 制約 | `ALTER TABLE ... ADD ... IN BACKGROUND` を書く |
+| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | `ALTER TABLE ... ADD ... IN BACKGROUND` を書く |
 | Stream、Consumer、Schedule の、変更できる設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値を書く |
-| ディレクトリの側にだけある、索引、制約、権限、ロール、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`） |
+| ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER TABLE ... DROP LINK <リンク名>`） |
+| 名目型の基底型の違い | 古い名目型を消す文と、新しい基底型で作る文を書く（使っている列が残っていれば、検証の段階で止まる） |
 | ディレクトリの側にだけある、テーブル、列、Stream、Consumer、Schedule | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
 | 変える文がない属性の違い | 利用者の指定を求める。`--drop` で指定された場合は、消す文と、作り直す文を書く |
-| 名前が同じで、定義が違う制約 | 止まる。宣言で、新しい名前を付ける |
+| 名前が同じで、定義が違うリンク（`LINK`）または制約 | 止まる。宣言で、新しい名前を付ける |
 | `NULL` を許さず、既定値も、生成の式も、`AUTO_INCREMENT` も持たない列の追加 | 止まる。足す文が、ないためである |
 
 * どの操作がすぐ終わり、どの操作がジョブになるかは、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。
-* 変える文がない属性とは、主キー、`TENANT KEY`、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Stream の `retention`、Consumer の `filter` と購読する Stream、Schedule の発行先 Stream である。
-* 名前が同じで定義が違う制約を、消して作り直す文は、書かない。作るジョブが終わるまで、制約がない状態になるためである。ジョブが失敗すると、ないまま残る。
+* 変える文がない属性とは、主キー、`TENANT KEY`、`SHARED`、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Stream の `retention`、Consumer の `filter` と購読する Stream、Schedule の発行先 Stream である。
+* 名前が同じで定義が違うリンクや制約を、消して作り直す文は、書かない。作るジョブが終わるまで、リンクや制約がない状態になるためである。ジョブが失敗すると、ないまま残る。
   * 新しい名前を付けると、`diff` は、新しいものを作る文を先に、古いものを消す文を最後に書く。
-* 同じ `diff` で作るテーブルの索引は、`CREATE TABLE`（または `CREATE APPEND ONLY TABLE`）の中に直接書く。
+* 同じ `diff` で作るテーブルの索引とリンクは、`CREATE TABLE`（または `CREATE APPEND ONLY TABLE`）の中に直接書く（新しいテーブルどうしが互いに `LINK` で指し合う場合は、循環を切る側のリンクを同じファイルの `ALTER TABLE ... ADD LINK` で書く）。
 * `CASCADE` は、書かない。
 
 ### 名前の変更と削除
@@ -193,7 +194,7 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 * 宣言にもある名前を `--drop` で指定すると、作り直しになる。`diff` は、古いものを消す文と、宣言のとおりに作る文を書く。変える文がない属性は、この方法で変える。
   * 作り直すと、そのオブジェクトのデータは消える。Consumer では、配信の位置と DLQ が消える。
 * 差に使われなかった指定は、エラーとする。
-* 索引、制約、権限、ロールは、指定がなくても、消す文を書く。後から作り直せるためである。
+* 索引、リンク、制約、権限、ロール、名目型は、指定がなくても、消す文を書く。データを持たず、後から作り直せるためである。
 
 ```sh
 $ osmia migrate diff rename_total
@@ -242,8 +243,8 @@ osmia migrate diff drop_balance --drop accounts.balance    # リリース 2
 | 注意 | 対象の文 |
 | --- | --- |
 | `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP CONSUMER`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、Stream の保持を短くする変更 |
-| `data_dependent`（既存の行によって失敗する） | ユニーク制約と `CHECK` 制約の追加、`NULL` を許さないようにする変更、DML のジョブ |
-| `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、制約の追加、`REVOKE`、`DROP EXPRESSION` |
+| `data_dependent`（既存の行によって失敗する） | リンク（`LINK`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、DML のジョブ |
+| `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、リンクと制約の追加、`REVOKE`、`DROP EXPRESSION` |
 
 * 注意は、表示するだけである。コマンドの成功と失敗を、変えない。
 * 注意を消すための書き方は、持たない。
@@ -350,7 +351,7 @@ osmia migrate up
 * 未適用のファイルの版が、適用済みの最も大きい版より大きい。小さい場合は、エラーとする。その場合は、`rebase` で版を付け直す。
   * 順を入れ替えて適用する指定は、持たない。順を変えて適用した結果は、`validate` が確かめた定義と、同じとは限らないためである。
 * 行がある版のファイルが、ディレクトリになくても、エラーにしない。その版は、状態にかかわらず、飛ばす。古い版のアプリと一緒に動かす場合と、強制終了した版をやめる場合が、あるためである。
-* 記録の表がなく、テーブル、Stream、Consumer、Schedule のどれかがある DB には、適用しない。エラーとする。その場合は、`--baseline` を使う（[既存の DB に導入する](#既存の-db-に導入する)）。
+* 記録の表がなく、名目型、テーブル、Stream、Consumer、Schedule のどれかがある DB には、適用しない。エラーとする。その場合は、`--baseline` を使う（[既存の DB に導入する](#既存の-db-に導入する)）。
 
 途中で何か起きたときは、次のとおりである。
 

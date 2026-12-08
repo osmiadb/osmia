@@ -6,7 +6,7 @@ Table と Stream の関係および名前空間の規則は、[オブジェク�
 
 ```sql
 CREATE TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | TENANT KEY (<列>) | <制約の定義> | <索引の定義> }, ...
+  { <列の定義> | TENANT KEY (<列>) | SHARED | <制約の定義> | <リンクの定義> | <索引の定義> }, ...
 ) [TTL <timestamp式>];
 ```
 
@@ -14,6 +14,7 @@ CREATE TABLE [IF NOT EXISTS] <テーブル> (
 | --- | --- |
 | `<列の定義>` | `<列> <型> [ DEFAULT <式> \| AUTO_INCREMENT \| AS (<式>) STORED ] [ TTL <timestamp式> SET <式> ]` |
 | `<制約の定義>` | `[CONSTRAINT <名前>] { PRIMARY KEY (<列>, ...) \| UNIQUE (<列>, ...) \| CHECK (<条件>) }` |
+| `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル>` |
 | `<索引の定義>` | `INDEX (<列>)` |
 
 ```sql
@@ -34,6 +35,7 @@ CREATE TABLE invoices (
 * 列は名前と型を持つ。列は既定で `NULL` を許さない（[NULL](types.ja.md#null)）。
 * `DEFAULT <式>` で、挿入時に省略された場合の既定値を宣言できる。既定値には、定数式と `uuidv7()`、`uuidv4()`、`NOW()` を使える。同じ行の他の列は参照できない。
 * `TENANT KEY (<列>)` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
+* `SHARED` で、テナント ID を指定した `Query` およびトランザクションからも `SELECT` できる共有マスタテーブルを宣言できる。`TENANT KEY` とは同時に宣言できない。規則は[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)にある。
 
 ## 主キー
 
@@ -82,78 +84,105 @@ CREATE TABLE invoices (
 ## リンク
 
 ```sql
-CREATE TABLE customers (
-  tenant_id STRING,
-  id        UUID DEFAULT uuidv7(),
+CREATE TYPE workspace_id AS UUID;
+CREATE TYPE user_id      AS UUID;
+CREATE TYPE project_id   AS UUID;
+CREATE TYPE task_id      AS UUID;
+
+CREATE TABLE users (
+  tenant_id workspace_id,
+  id        user_id DEFAULT uuidv7(),
+  name      STRING,
+  TENANT KEY (tenant_id),
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE projects (
+  tenant_id workspace_id,
+  id        project_id DEFAULT uuidv7(),
+  owner_id  user_id,
   name      STRING,
   status    STRING,
   TENANT KEY (tenant_id),
-  PRIMARY KEY (id)
+  PRIMARY KEY (id),
+  LINK owner (owner_id) TO users
 );
 
-CREATE TABLE invoices (
-  tenant_id  STRING,
-  id         UUID DEFAULT uuidv7(),
-  customer   REF(customers),
-  created_at TIMESTAMP DEFAULT NOW(),
+CREATE TABLE milestones (
+  tenant_id    workspace_id,
+  project_id   project_id,
+  milestone_no INT64,
+  title        STRING,
   TENANT KEY (tenant_id),
-  PRIMARY KEY (id)
+  PRIMARY KEY (project_id, milestone_no),
+  LINK project (project_id) TO projects
 );
 
-CREATE TABLE invoice_lines (
-  tenant_id STRING,
-  invoice   REF(invoices),
-  line_no   INT64,
-  sku       STRING,
-  amount    DECIMAL(12, 2),
+CREATE TABLE tasks (
+  tenant_id    workspace_id,
+  id           task_id DEFAULT uuidv7(),
+  project_id   project_id,
+  milestone_no Nullable(INT64),
+  assignee_id  Nullable(user_id),
+  title        STRING,
   TENANT KEY (tenant_id),
-  PRIMARY KEY (invoice, line_no)
+  PRIMARY KEY (id),
+  LINK project   (project_id)               TO projects,
+  LINK milestone (project_id, milestone_no) TO milestones,
+  LINK assignee  (assignee_id)              TO users
 );
 
 CREATE TABLE employees (
-  tenant_id STRING,
-  id        UUID DEFAULT uuidv7(),
-  name      STRING,
-  manager   Nullable(REF(employees)),
+  tenant_id  workspace_id,
+  id         user_id DEFAULT uuidv7(),
+  name       STRING,
+  manager_id Nullable(user_id),
   TENANT KEY (tenant_id),
-  PRIMARY KEY (id)
+  PRIMARY KEY (id),
+  LINK manager (manager_id) TO employees
 );
 ```
 
-* 型が `REF(<テーブル>)` か `Nullable(REF(<テーブル>))` の列を、リンクと呼ぶ。リンクの値は、対象のテーブルの 1 行を指す。指される行を親、指す行を子と呼ぶ。型の規則は、[`REF`](types.ja.md#ref) にある。
-* リンクは、テーブルの間の関係を、スキーマに宣言する。DB は、指す行があることを確かめ（[リンクの検査](#リンクの検査)）、逆向きに読むためのキーを持つ（[逆向きのキー](#逆向きのキー)）。文は、リンクを `.` でたどる（[リンクをたどる](expressions.ja.md#リンクをたどる)）。1 つの行と、それを指す行の一覧は、`ARRAY(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。
-* テナントの規則は、[リンクとテナント](tenants.ja.md#リンクとテナント)にある。
-* `CREATE TABLE` と `ALTER TABLE` は、対象を確かめる。対象は、テーブルである。すでにあるか、その文が作るテーブル自身である。1 つの列の主キーを持つ。対象がない場合は、エラー（`OBJECT_NOT_FOUND`）とする。それ以外の条件を満たさない場合は、エラー（`INVALID_REQUEST`）とする。
-* リンクは、定数の `DEFAULT` を持てる。生成列は、`REF` の型を持てない。
-* `CHECK` 制約、生成列、`DEFAULT` の式は、他の行を読まない。そのため、リンクをたどれない。
-* DB は、すべてのリンクを確かめる。確かめないリンクは、持たない。行がなくなった後も値を残す列（履歴や監査の列）は、`REF` ではなく、キーの型の普通の列にする。
-  * 理由：確かめるリンクと、確かめないリンクがあると、すべての規則が 2 通りになる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
-* `Nullable` でないリンクの列が、テーブルの間で循環する定義は、エラー（`INVALID_REQUEST`）とする。自分のテーブルを指すリンクも、循環である。そのようなテーブルには、最初の行を入れられないためである。`Nullable` のリンクは、循環を切る。最初の行は `NULL` を持ち、後の `UPDATE` がリンクを設定する。上の `employees.manager` が、その例である。
-* 1 つのテーブルを指すリンクの列の数には、上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+* テーブル要素 `LINK <リンク名> (<列>, ...) TO <テーブル>` は、平坦な 1 つ以上の通常列の上に、対象テーブルの主キーへの参照関係（リンク）を宣言する。指される行を親、指す行を子と呼ぶ。独立した参照用の列型やタプル列は作らず、ID 型の区別は [`CREATE TYPE`](types.ja.md#名目型) で、参照整合性とパス解決は `LINK` で直交して表す。
+* リンクはテーブルの間の関係をスキーマに宣言する。DB は指す行があることを確かめ（[リンクの検査](#リンクの検査)）、必要な単一列ビットマップ索引を自動で保つ（[リンクの自動索引](#リンクの自動索引)）。文は `<テーブル別名>.<リンク名>` を起点に `.` や複数項目射影 `.(...)` で親をたどり（[リンクをたどる](expressions.ja.md#リンクをたどる)）、子の一覧は `ARRAY(<query>)`、0..1 件の関連行はスカラーサブクエリ `(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。`SELECT *` および `<table>.*` の出力にはテーブルの列だけが含まれ、`<リンク名>` は含まれない。
+* `<リンク名>` は、同じテーブルの列名および他のリンク名と重なってはならない（[名前の一意性](objects.ja.md#名前の一意性)）。
+* 複数のリンクが同じ列を共有できる。上の `tasks` では `project` と `milestone` が `project_id` を共有しており、タスクの `project_id` とマイルストーンの `project_id` が食い違う状態を構造で防げる（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。また、子・孫の多階層集約では `PRIMARY KEY (invoice_id, line_no, tax_code)` のように平坦な複合主キーの上に `LINK line (invoice_id, line_no) TO invoice_lines` を宣言することで、同じ親の下の兄弟行が物理的に連続して並び、`WHERE invoice_id = ?` のような祖先プレフィックス検索・削除も主キー前方一致だけで実行できる。
+* テナントとシャードの規則は、[リンクとテナント](tenants.ja.md#リンクとテナント)にある。
+* `CREATE TABLE` と `ALTER TABLE` は、構成列と対象を確かめる。
+  * 対象 `<テーブル>` は、すでにある通常テーブルか、その文が作る通常テーブル自身でなければならない。対象がない場合はエラー（`OBJECT_NOT_FOUND`）、Append-Only テーブルや Stream などを指した場合はエラー（`INVALID_REQUEST`）とする。
+  * 構成列 `(<列>, ...)` は、同じテーブルの互いに異なる通常列（1 列以上）であり、生成列（`AS (...) STORED`）は指定できない（`INVALID_REQUEST`）。
+  * 構成列の数と並びは、対象テーブルの `PRIMARY KEY` の列の数と並びに 1 対 1 で対応し、各構成列の `Nullable` を除いた型が対応する主キー列の型と一致しなければならない（型が違う場合は `TYPE_MISMATCH`、列数が違う場合は `INVALID_REQUEST`）。
+* `CHECK` 制約、生成列、`DEFAULT`、および行・列の `TTL` の式は、他の行を読まないためリンクをたどれない。
+* DB は、すべてのリンクを確かめる。確かめないリンクは持たない。親の行が消えた後も ID を残す列（履歴・監査・Append-Only テーブルの列や、シャードをまたぐ `SHARED` テーブルの ID 列）には、同じ[名目型](types.ja.md#名目型)の列を `LINK` なしで宣言する。
+  * 理由：確かめるリンクと確かめないリンクがあると、すべての規則が 2 通りになる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+* **すべての構成列が `Nullable` でないリンク**だけでテーブルの間（自己参照を含む）に循環ができる定義は、エラー（`INVALID_REQUEST`）とする。最初の行をどの順でも挿入できないためである。構成列のうち 1 つ以上が `Nullable` であるリンクは未設定（`NULL`）で挿入できるため循環を切る。上の `employees` の `LINK manager` がその例である。
+* 1 つのテーブルに宣言できるリンクの数と、1 つのテーブルを指すリンクの数には上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 
 ### リンクの検査
 
-* `NULL` でない値をリンクに書く文は、指す行があることを確かめる。値を書く文は、`INSERT`、リンクの値を変える `UPDATE`、`ON CONFLICT DO UPDATE` である。行がない場合は、エラー（`REFERENCE_VIOLATION`）とする。`metadata` の `table` と `column` は、リンクの列を示す（[エラー](api.ja.md#エラー)）。
-* 行の `DELETE` と、行の主キーを変える `UPDATE` は、その行を指すリンクがないことを確かめる。ある場合は、エラー（`DEPENDENTS_EXIST`）とする。`objectType` は `column` である。`objectName` は、まだその行を指しているリンクの列を、`<テーブル>.<列>` で示す。
-  * プログラムは、オブジェクトの削除と同じに扱う。指している行を、先に消す。
-* 検査は、`RESTRICT` だけである。`CASCADE`、`SET NULL`、遅らせる検査は、持たない。
-  * 理由：`CASCADE` は、文が名指ししない行を書く。その量に上限がなく、読んだ範囲も予測しにくい（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。遅らせる検査は、検査の時点を 2 つにする。
+* **部分 `NULL` と存在強制：**
+  * リンクの構成列のうち **1 つでも `NULL` があれば**、そのリンクは未設定とみなし、対象テーブルの存在検査を行わない。
+  * リンクの構成列が **すべて非 `NULL` であれば**、その値の組を主キーに持つ行が対象テーブルに存在しなければならない。存在しない場合はエラー（`REFERENCE_VIOLATION`）とする。値を書く文は、`INSERT`、構成列の値を変える `UPDATE`、`ON CONFLICT DO UPDATE` である。`metadata` の `table` はリンクを持つテーブルを、`link` は `<リンク名>` を示す（[エラー](api.ja.md#エラー)）。
+* 行の `DELETE` と、行の主キーを変える `UPDATE` は、その行を指しているリンク（構成列がすべて非 `NULL` でその主キーと一致する行）がどのテーブルにも残っていないことを確かめる。残っている場合はエラー（`DEPENDENTS_EXIST`）とする。`objectType` は `link` であり、`objectName` は残っているリンクを `<テーブル>.<リンク名>` で示す。
+  * プログラムは、オブジェクトの削除と同じに扱う。指している子の行を先に消す（平坦な複合主キーを持つ多階層集約は、`WHERE root_id = ?` の主キー前方一致 `DELETE` で子の階層から順に消せる）。
+* 検査は `RESTRICT` の 1 種類だけとする。`CASCADE`、`SET NULL`、およびコミットまで遅らせる検査は持たない。
+  * 理由：`CASCADE` は文が名指ししない別テーブルの行を暗黙に書き換え、書き込み量と OCC の読取範囲がスキーマ変更だけで予測不能に膨らむ（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。どのテーブルをどの順で消すかはアプリケーションのトランザクションに明示する。テーブル間の依存関係はスキーマ宣言の `LINK` にすべて表れるため、アプリケーションや外部の静的検査ツールで削除順を検証できる。
 * 検査は、[制約](#制約)と同じく、文ごとに、文が終わった時点の状態で行う。DML のジョブの塊ごとの検査と、1 つの文が複数の規則に違反する場合の規則も、制約と同じである。
   * 例：1 つの `DELETE` で、上司と、その上司を指す部下を、まとめて消せる。
-  * 例：トランザクションは、親を、子より前の文で挿入する。
-* 検査が読むキーは、トランザクションの読んだ範囲に入る（[競合の条件](transactions.ja.md#競合の条件)）。そのため、親の削除と、その親を指す子の挿入を並行に実行すると、競合する。コミットした状態では、すべてのリンクが、ある行を指す。
+  * 例：トランザクションは、親を、子より前の文で挿入し、子を、親より前の文で削除する。
+* 検査が読むキーは、トランザクションの読んだ範囲に入る（[競合の条件](transactions.ja.md#競合の条件)）。そのため、親の削除と、その親を指す子の挿入を並行に実行すると、競合する。コミットした状態では、すべての非 `NULL` リンクが、実在する行を指す。
 * 検査には、対象のテーブルの権限は要らない（[リンクと権限](security.ja.md#リンクと権限)）。
 
-### 逆向きのキー
+### リンクの自動索引
 
-* 削除の検査と、親から子を読む読み取りは、リンクの列の索引を使う。
-* 主キーがリンクの列で始まる場合は、主キーが、そのキーである。上の `invoice_lines.invoice` は、主キーを使う。
-* それ以外の場合は、リンクの列が、その列だけの自動の単一列ビットマップ索引（[索引](#索引)）を持つ。DB が、その索引を保つ。上の `invoices.customer` は、自動の単一列ビットマップ索引を持つため、他の単一列索引とそのまま組み合わせて絞り込みや並べ替えに使える。
-* 利用者は、この索引を明示的に宣言せず、名前を付けず、消さない。同じリンクの列に明示的な `INDEX (<列>)` を書くことはできない（`INVALID_REQUEST`）。索引は、列を消したときと、列が `REF` でなくなったときに、なくなる。
-  * 理由：スキーマが、索引が要ることを、すでに述べている。
-* `EXPLAIN` は、この索引を、`key_type` が `'REF'`、`key_name` がリンクの列の名前の行で示す（[`EXPLAIN`](sql.ja.md#explain)）。
-* 文がこの索引を使う規則は、[索引の選び方](sql.ja.md#索引の選び方)にある。
-* この索引は、行ごとにエントリを書く。そのため、テーブルの索引と一意制約の数に数える（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+* 親の削除・主キー更新時の `DEPENDENTS_EXIST` 検査、および関係をまたぐ絞り込み・逆引きは、リンクの構成列の索引を使う。
+* **リンク全体の主キー前方一致判定：** リンクの構成列リスト `(c_1, ..., c_k)` が、そのテーブル自身の `PRIMARY KEY` の先頭 `k` 列と順序まで一致する場合、そのリンクは主キーそのものを索引として使うため、自動のビットマップ索引を **1 本も作らない**。
+  * 例：上の `milestones` の `LINK project (project_id)` や、孫テーブル `PRIMARY KEY (invoice_id, line_no, tax_code)` の `LINK line (invoice_id, line_no)` は、リンク全体が主キーの前方一致であるため追加の索引書き込みはゼロになる。
+* **非一致リンクの構成列に対する列単位の共有ビットマップ索引：** リンクの構成列リストが自テーブルの `PRIMARY KEY` の前方一致でない場合、DB はそのリンクの**すべての構成列**それぞれについて、単一列ビットマップ索引（[索引](#索引)）を自動で保つ。
+  * 複数のリンクが同じ列を共有している場合や、同じ列に明示的な `INDEX (<列>)` が宣言されている場合でも、物理的に維持される単一列ビットマップ索引は **列ごとに最大 1 本** とし、それらで共有する。
+  * 注意：たとえば `PRIMARY KEY (project_id, id)` のテーブルに `LINK milestone (project_id, milestone_no) TO milestones` を宣言した場合、リンク全体は主キーの前方一致ではないため、先頭列と重なる `project_id` にも `milestone_no` にも単一列ビットマップ索引が維持される。これにより、`milestones` の 1 行削除時の検査を 2 本のビットマップの交差だけで行える。
+* 自動で維持される単一列ビットマップ索引は、通常の `INDEX (<列>)` とまったく同じ構造を持ち、他の列の条件とのビットマップ集合演算や `ORDER BY` にもそのまま使われる（[索引の選び方](sql.ja.md#索引の選び方)）。`EXPLAIN` は明示・自動を区別せず、`key_type` が `'INDEX'`、`key_name` が列名の行で示す（[`EXPLAIN`](sql.ja.md#explain)）。
+* 自動索引は、その列を必要とする非主キー前方一致のリンクがすべて削除され、かつ明示的な `INDEX (<列>)` も宣言されていない状態になったときに自動で消える。物理的に存在する単一列ビットマップ索引は、列ごとに 1 つだけテーブルの索引と一意制約の上限に数える（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 
 ## 索引
 
@@ -179,8 +208,8 @@ CREATE TABLE invoices (
 * 索引は**単一列のみ**とし、名前や `ASC` / `DESC` の並び順指定は持たない。複数列の複合セカンダリ索引は持たない。
   * 理由：列の並び順や向きを覚える負担と、フィルタ列×ソート列の組み合わせ爆発をなくすためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。検索や並べ替えに使う列ごとに `INDEX (<列>)` を 1 つ宣言するだけでよい。
 * 通常テーブルの索引は、行ごとに DB が内部で付与する密な単調増加整数（Row ID。テーブルとテナントの組ごとに採番し、更新で変わらず、削除後に再利用しない。利用者からは見えない）に対する**ビットマップ索引**として保持する。値から `row_id` の集合を引く向きと、`row_id` から値を引く向きの 2 つを持ち、読み取り時に複数列の条件を集合演算（`AND`、`OR`、`NOT`）で結合し、`ORDER BY` の列の索引で並べ替える（[索引の選び方](sql.ja.md#索引の選び方)）。
-* 1 つの列に宣言できる索引は最大 1 つとする。同じ列への重複した `INDEX (<列>)`、単一列の主キー列への `INDEX (<列>)`、および主キーの先頭でない `REF` 列（すでに自動の索引を持つ）への `INDEX (<列>)` はエラー（`INVALID_REQUEST`）とする。複合主キーの 2 列目以降には宣言できる。
-* 索引に使える型は、[型の一覧と能力](types.ja.md#型の一覧と能力)に従う。索引の 1 つの値の大きさの上限（4 KiB）と 1 テーブルあたりの上限（一意制約・`REF` 自動索引と合わせて 64）は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
+* 1 つの列に宣言できる明示的な `INDEX (<列>)` は最大 1 つとする。同じ列への重複した `INDEX (<列>)`、および単一列の主キー列への `INDEX (<列>)` はエラー（`INVALID_REQUEST`）とする。複合主キーの各列、および単一列の主キー列を除く [`LINK`](#リンクの自動索引) の構成列には宣言でき、`LINK` の自動索引がある列では物理的に 1 本の単一列ビットマップ索引を共有する。
+* 索引に使える型は、[型の一覧と能力](types.ja.md#型の一覧と能力)に従う。索引の 1 つの値の大きさの上限（4 KiB）と 1 テーブルあたりの上限（一意制約・`LINK` 自動索引と合わせて 64）は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 * 索引は、読み取りの速度だけを変え、読み取りの結果および文の受理・拒否を変えない。索引を使った読み取りは、使わない読み取りと同じ結果を返す。
 * 使う索引は、文の字面とスキーマだけで決まる。統計情報にはよらない。索引を指定するヒント構文は持たない（[SQL のスコープ](sql.ja.md#sql-のスコープ)）。
 * `Array(T)` の列に張った索引は、要素の値ごとにその要素を含む `row_id` のビットマップを持つ（multi-valued index）。`has`、`has_any`、`has_all` の絞り込みに使われ、他の列の条件ともビットマップ集合演算でそのまま結合する。
@@ -225,7 +254,7 @@ CREATE TABLE users (
 ## 自動採番
 
 * `AUTO_INCREMENT` を宣言した列は、挿入時に省略すると 1 から 1 ずつ増える値で採番する。
-* 宣言できる型は `INT64` と `UINT64` とする。`Nullable` の列には宣言できない。
+* 宣言できる型は `INT64`、`UINT64`、およびそれらを基底とする[名目型](types.ja.md#名目型)とする。`Nullable` の列には宣言できない。
 * `TENANT KEY` を宣言したテーブルでは、テナントごとに 1 から採番する。宣言していないテーブルでは、テーブル全体で採番する。
 * 値を明示して `INSERT` できる。明示された値が現在のカウンタ以上であれば、カウンタをその値へ進める（次の自動採番と衝突しないようにする）。
 * `UPDATE` と、[upsert](sql.ja.md#upsert) の `DO UPDATE` も、書いた値が現在のカウンタ以上であれば、`INSERT` と同じくカウンタをその値へ進める。
@@ -264,7 +293,7 @@ tags    Array(STRING)    TTL created_at + INTERVAL '30 days' SET ARRAY[]
 
 * **期限の式（`TTL <timestamp式>`）：**
   * 行の TTL と列の TTL のどちらにも、同じ行の通常列と決定論的な式だけを書ける。生成列、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリ、リンクをたどるパスは書けない（`INVALID_REQUEST`）。
-  * 式の型は `TIMESTAMP` または `Nullable(TIMESTAMP)` でなければならない（それ以外の型は `TYPE_MISMATCH`）。
+  * 式の型は `TIMESTAMP`、`TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)、またはそれらの `Nullable` でなければならない（それ以外の型は `TYPE_MISMATCH`）。
   * 評価結果が `NULL` の行または列は、期限切れにならない。たとえば `shipped_at` が `NULL` の間は `shipped_at + INTERVAL '90 days'` が `NULL` になり、上書きされない。
   * 1 つの通常テーブルに、行の TTL と複数の列の TTL を同時に宣言できる。
 * **列の TTL の置換値（`SET <式>`）：**
@@ -272,22 +301,23 @@ tags    Array(STRING)    TTL created_at + INTERVAL '30 days' SET ARRAY[]
   * `Nullable` でない列に `SET NULL` は書けない（`TYPE_MISMATCH`）。
   * 暗黙のゼロ値や `DEFAULT` を流用せず、必ず `SET <式>` で明示する。`DATE` や `UUID` などの型で意図しない値に置き換わるのを防ぎ、`INSERT` 時に省略を許さない列にも列の TTL を宣言できるようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 * **列の TTL を宣言できない列：**
-  * 主キーの列、`TENANT KEY` の列、`AUTO_INCREMENT` の列、生成列（`AS (...) STORED`）、および `Nullable` でないリンクの列（`REF(<テーブル>)`）には宣言できない（`INVALID_REQUEST`）。`Nullable(REF(<テーブル>))` の列には `SET NULL` だけを書ける。
+  * 主キーの列、`TENANT KEY` の列、`AUTO_INCREMENT` の列、生成列（`AS (...) STORED`）、および [`LINK`](#リンク)の構成列のうち `Nullable` でない列には宣言できない（`INVALID_REQUEST`）。`LINK` の構成列のうち `Nullable` の列には `SET NULL` だけを書ける（期限切れ時にリンクを未設定にする）。
   * `UNIQUE` 制約に含まれる列には `SET NULL` だけを書ける。`NULL` 以外の定数では 2 行目の期限切れで必ず重複するため、宣言の時点でエラー（`INVALID_REQUEST`）とする。
   * その列だけを参照する `CHECK` 制約があり、置換値で必ず `FALSE` になる場合は、宣言の時点でエラー（`INVALID_REQUEST`）とする。
 
 ### 実行と可視性の規則
 
-* **バックグラウンドでの反映：** 期限を過ぎた行の削除と列の上書きは、各 Data Shard（共有テーブルは Shard 0）のリーダーがバックグラウンドで塊に分けてトランザクションとして確定する。期限切れの直後に読み取り側で動的に隠すことはしない。索引・制約・スナップショットとの整合を単純に保つためであり、厳密に期限内の値だけを読むクエリは `WHERE` で絞り込む。
+* **バックグラウンドでの反映：** 期限を過ぎた行の削除と列の上書きは、各 Data Shard（非テナントテーブルは Shard 0）のリーダーがバックグラウンドで塊に分けてトランザクションとして確定する。期限切れの直後に読み取り側で動的に隠すことはしない。索引・制約・スナップショットとの整合を単純に保つためであり、厳密に期限内の値だけを読むクエリは `WHERE` で絞り込む。
 * **期限の判定：** 期限を過ぎたかどうかは、リーダーの時刻で判定する（テストでは仮想時計が進んだ時刻を使う。[開発とテスト](operations.ja.md#開発とテスト)）。期限より前に削除または上書きすることはない（`JB-5`）。
 * **行の TTL と列の TTL が重なった場合：** 同じ行で行の TTL も期限切れになっている場合は、列の上書きではなく行ごと削除する。
 * **索引・生成列・制約の維持：**
-  * 行の TTL による削除は、通常の `DELETE` と同じく、その行の索引エントリ・ユニーク制約エントリ・リンクの逆向きキーを同じトランザクションで削除する。
-  * 列の TTL による上書きは、通常の `UPDATE` と同じく、その列を参照する生成列を再計算し、関連する索引・ユニーク制約・リンクの逆向きキーを同じトランザクションで更新する。
+  * 行の TTL による削除は、通常の `DELETE` と同じく、その行の索引エントリ・ユニーク制約エントリ・リンクの自動索引を同じトランザクションで削除する。
+  * 列の TTL による上書きは、通常の `UPDATE` と同じく、その列を参照する生成列を再計算し、関連する索引・ユニーク制約・リンクの自動索引を同じトランザクションで更新する。
   * すでに列の値が置換値と等しく、参照する生成列も一致している行は、再度上書きしない。
   * 他のトランザクションと競合した塊は、サーバーが自動でやり直す。
-* **リンクや制約により処理できない行：**
-  * 行の TTL で削除しようとする行を、他のテーブルのリンクがまだ指している場合（`DEPENDENTS_EXIST`）、および列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する場合（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）は、制約を破らないためその行をスキップする。
+* **リンクの順序と処理できない行：**
+  * 行の TTL ワーカーは、テーブル間の [`LINK`](#リンク) の依存グラフ（DAG）に従い、参照元（子）から参照先（親）の順でテーブルを処理する。また、自己参照リンクを持つテーブルでは、同じ塊の中で同時に期限切れになっている行どうしの参照を一括で検査してまとめて削除する。これにより、同時に期限切れになった親子や自己参照木の行で不要なスキップ警告が出ない。
+  * それでも期限切れでない行や別テーブルのリンクがまだ指している行（`DEPENDENTS_EXIST`）、および列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する場合（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）は、制約を破らないためその行をスキップする。
   * スキップした事実は、監視指標（`osmia_table_ttl_skipped_rows_total`）と `warn` ログ（テーブル名と理由だけを記録し、主キーや列の値は書かない）で運用者に伝える。原因が解消されれば、その後の走査で処理される。
 * **ディスク空き不足時と領域回収：** `DISK_FULL` の間も、行の TTL による削除は容量を空ける操作として継続する。列の TTL による上書きは `DISK_FULL` の間は待機する。削除または上書きされた古い値がディスク・WAL・バックアップから消える上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)に従う。
 * **スキーマ変更と観測：** 行の TTL と列の TTL は `ALTER TABLE` でオンラインに追加・変更・解除できる（[変更できるもの](schema-changes.ja.md#変更できるもの)）。宣言は [`system.tables`](system-views.ja.md#systemtables) と [`system.columns`](system-views.ja.md#systemcolumns) で、進み具合は [監視指標](operations.ja.md#監視指標) で確認できる。
@@ -323,13 +353,13 @@ TTL occurred_at + INTERVAL '180 days';
 ### 宣言と制約の規則
 
 * `CREATE APPEND ONLY TABLE` は、**`TIME INDEX (<列>)` をちょうど 1 つ必須**とする。
-  * `TIME INDEX` に指定できる列は `TIMESTAMP`（`Nullable` でないもの）の 1 列に限る。生成列は指定できない。
+  * `TIME INDEX` に指定できる列は `TIMESTAMP`（または `TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)）で `Nullable` でない 1 列に限る。生成列は指定できない。
   * `TIME INDEX` は時間パーティションの分割軸、シャード内の物理ソート順、時間範囲プルーニング、および[ページング](api.ja.md#ページング)の基準となる。ページングで補う一意なキーは、内部連番 `_seq` である。キーの順に読める `ORDER BY` は、`TIME INDEX` の列だけのものである（[書き込み・スナップショット・併合](columnar-storage.ja.md#書き込みスナップショット併合)）。
-* `PRIMARY KEY`、`UNIQUE` 制約、`AUTO_INCREMENT` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
-* リンク（[リンク](#リンク)）の列は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。主キーを持たないので、リンクの対象にもならない。
-  * 理由：Append-Only テーブルの行は、`TTL`、`TRUNCATE`、`PURGE TENANT` でしか消えない。行がリンクを持つと、1 つの事実が、親の削除を `TTL` の間ずっと止める。事実が指す行の ID は、履歴の列と同じく、キーの型の普通の列に持つ。
+* `PRIMARY KEY`、`UNIQUE` 制約、`AUTO_INCREMENT`、`SHARED` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
+* リンク（[`LINK`](#リンク)）は宣言できない。指定した場合はエラー（`INVALID_REQUEST`）とする。主キーを持たないので、リンクの対象にもならない。
+  * 理由：Append-Only テーブルの行は、`TTL`、`TRUNCATE`、`PURGE TENANT` でしか消えない。行がリンクを持つと、1 つの事実が、親の削除を `TTL` の間ずっと止める。事実が指す行の ID は、通常テーブルの主キーと同じ[名目型](types.ja.md#名目型)の列として持つ。
 * **索引（`INDEX (<列>)`）：** 通常テーブルと同じ `INDEX (<列>)`（既存テーブルへは `ALTER TABLE ... ADD INDEX (<列>)` / `DROP INDEX (<列>)`）で、高カーディナリティ列（例：`order_id`、`request_id`、`trace_id`）の等価検索（`=`、`IN`）を高速化するための索引を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
-  * 索引に指定できる型は、`BOOL` を除く比較可能なスカラー型とする。`Array(T)`、`JSON`、`Struct`、`Map`、および `TIME INDEX` の列には張れない（指定した場合は `INVALID_REQUEST`）。
+  * 索引に指定できる型は、`BOOL`（および `BOOL` を基底とする名目型）を除く比較可能なスカラー型（名目型を含む）とする。`Array(T)`、`JSON`、`Struct`、`Map`、および `TIME INDEX` の列には張れない（指定した場合は `INVALID_REQUEST`）。
   * この索引は `=` と `IN` の絞り込み（不要な Row Group のスキップ）にだけ使い、範囲比較（`<`、`<=`、`>`、`>=`）や `ORDER BY` には使われない。読み取りの結果および競合の条件（`(tenant_id, time_index の範囲)`）は変えない。
   * 1 テーブルあたりの索引数の上限は通常テーブルと同じく 64 とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * `TENANT KEY (<列>)`、`DEFAULT <式>`、`CHECK (<条件>)`、`AS (<式>) STORED` は通常テーブルと同じ規則で宣言できる。

@@ -27,6 +27,10 @@ func (p *parser) createTable() *CreateTable {
 			c.Constraints = append(c.Constraints, p.constraint(t.pos, nil))
 		case isWord(t, "INDEX") && p.peekAt(1).kind == tLParen:
 			c.Indexes = append(c.Indexes, p.indexDef())
+		case isWord(t, "SHARED") && (p.peekAt(1).kind == tComma || p.peekAt(1).kind == tRParen):
+			c.Shares = append(c.Shares, p.advance().pos)
+		case p.startsLink():
+			c.Links = append(c.Links, p.linkDef())
 		case isWord(t, "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
 			c.TenantKeys = append(c.TenantKeys, p.tenantKey())
 		case isWord(t, "TIME") && isWord(p.peekAt(1), "INDEX") && p.peekAt(2).kind == tLParen:
@@ -113,6 +117,61 @@ func (p *parser) indexDef() *IndexDef {
 	col := p.ident("the name of a column")
 	p.expect(tRParen)
 	return &IndexDef{At: at, Column: col}
+}
+
+// startsLink reports whether the next tokens begin a LINK table element, and
+// not a column named "link". It scans past p.ahead on a copy of p.lex so that
+// a column named "link" does not buffer the rest of the statement in p.ahead.
+func (p *parser) startsLink() bool {
+	if !isWord(p.peek(), "LINK") {
+		return false
+	}
+	second := p.peekAt(1)
+	if !isName(second) && second.kind != tKeyword {
+		return false
+	}
+	if p.peekAt(2).kind != tLParen {
+		return false
+	}
+	i := 3
+	lex := p.lex
+	next := func() token {
+		var t token
+		if i < len(p.ahead) {
+			t = p.ahead[i]
+		} else {
+			t = lex.next()
+		}
+		i++
+		return t
+	}
+	t := next()
+	if t.kind != tRParen {
+		for {
+			if !isName(t) && t.kind != tKeyword {
+				return false
+			}
+			t = next()
+			if t.kind == tRParen {
+				break
+			}
+			if t.kind != tComma {
+				return false
+			}
+			t = next()
+		}
+	}
+	return isWord(next(), "TO")
+}
+
+// linkDef parses LINK <name> (<column>, ...) TO <table>.
+func (p *parser) linkDef() *LinkDef {
+	at := p.expectKeyword("LINK")
+	name := p.ident("the name of a link")
+	cols := p.identList("the name of a column")
+	p.expectKeyword("TO")
+	target := p.objectName("the name of a table")
+	return &LinkDef{At: at, Name: name, Columns: cols, Target: target}
 }
 
 // tenantKey parses TENANT KEY (<column>) and returns the column.

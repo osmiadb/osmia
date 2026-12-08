@@ -45,6 +45,7 @@ OsmiaDB の公式 SDK（パッケージ名 `osmiadb`）は、対応するすべ�
 * 各言語の標準 UUID 型は、小文字でハイフン付きの標準形式へ変換して送信する（[`UUID`](types.ja.md#uuid)）。
 * テナント ID に `UUID` や整数型が渡された場合は、[テナント ID](tenants.ja.md#テナント-id) の規則に従って正規化した文字列に変換して送信する。
 * `DECIMAL`、`TIMESTAMP`、`DATE`、`INTERVAL`、`Array(T)` などの各型は、[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)に従って暗黙の精度劣化なく受け渡す。
+* 名目型（[名目型](types.ja.md#名目型)）は、実行時のパラメータと結果の `Value` では基底スカラー型と同じ規則で変換し、結果メタデータの `Column.type` には `<schema>.<type>` をそのまま保持する（呼び出し側や外部のコード生成ツールが、言語ごとの区別された型へ 1 対 1 に対応付けられるようにするため）。
 
 ## テスト支援
 

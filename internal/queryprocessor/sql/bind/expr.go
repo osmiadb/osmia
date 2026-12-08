@@ -587,7 +587,7 @@ func comparable(e *syntax.Binary, name string, a, b types.Type) error {
 	case syntax.OpEq, syntax.OpNe, syntax.OpDistinct, syntax.OpNotDistinct:
 		return nil
 	case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
-		syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex, syntax.OpField:
+		syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex, syntax.OpField, syntax.OpProject:
 	}
 	return mismatch(e.At, fmt.Sprintf("the operator %s takes values of a type with an order, and its operands have the type %s", name, a.Kind()))
 }

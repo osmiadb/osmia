@@ -198,12 +198,18 @@ func tenantKey(t *catalog.Table, s *syntax.CreateTable, full string) error {
 }
 
 // checkTableKind fails when the statement s declares what its kind of table
-// does not have. A standard table has no TIME INDEX, which fails with
-// INVALID_REQUEST. Its TTL and the TTL of its columns are not built, which
-// fails with UNIMPLEMENTED. An Append-Only table has no TTL of a column,
-// which replaces a value that the table never updates, and no
-// AUTO_INCREMENT column, which fail with INVALID_REQUEST.
+// does not have, or what this server does not build. SHARED, LINK, and the TTL
+// of a standard table and of its columns fail with UNIMPLEMENTED. A standard
+// table has no TIME INDEX, which fails with INVALID_REQUEST. An Append-Only
+// table has no TTL of a column, which replaces a value that the table never
+// updates, and no AUTO_INCREMENT column, which fail with INVALID_REQUEST.
 func checkTableKind(s *syntax.CreateTable, full string) error {
+	if len(s.Shares) > 0 {
+		return notBuilt("this server does not build SHARED tables")
+	}
+	if len(s.Links) > 0 {
+		return notBuilt("this server does not build LINK definitions")
+	}
 	if !s.AppendOnly {
 		if len(s.TimeIndexes) > 0 {
 			//msgcheck:allow the name of a table is allowed in an error

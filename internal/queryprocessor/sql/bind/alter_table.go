@@ -57,6 +57,9 @@ func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		return nil, err
 	}
 	a := &AlterTable{Full: nsName + "." + s.Name.Name.Name, Old: t, Def: t.Clone()}
+	if s.Action == syntax.AlterAddLink || s.Action == syntax.AlterDropLink {
+		return nil, unbuiltAction(s)
+	}
 	if t.AppendOnly {
 		if err := b.appendOnlyAction(s, a); err != nil {
 			return nil, err

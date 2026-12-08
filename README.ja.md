@@ -52,7 +52,7 @@ OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 5 つの第一級オ
 
 | オブジェクト | 役割 | 使いどころ |
 | --- | --- | --- |
-| **Table**（`CREATE TABLE`） | 現在の状態 | 主キー、`REF` リンク、制約、行・列の `TTL` を持つ通常のアプリデータ |
+| **Table**（`CREATE TABLE`） | 現在の状態 | 主キー、`LINK` リンク、制約、`SHARED` 共有テーブル、行・列の `TTL` を持つ通常のアプリデータ |
 | **Append-Only Table**（`CREATE APPEND ONLY TABLE`） | 過去の事実 | 監査ログ、活動履歴、ダッシュボード集計向けの `TTL` 付き列指向テーブル |
 | **Stream**（`CREATE STREAM`） | 非同期の動作・通知 | ドメインイベント、バックグラウンドジョブ、遅延リマインダー用の永続イベントログ（`EMIT`、`VISIBLE AFTER` / `AT`） |
 | **Consumer**（`CREATE CONSUMER`） | 配信の受け口 | Stream を購読し、リトライ、`ORDERING KEY` による直列化、テナント間公平配信、内蔵 DLQ を管理 |
@@ -64,49 +64,55 @@ OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 5 つの第一級オ
 
 ### 1. バックエンド全体の定義を `schema.sql` に書く
 
-テーブル、テーブル間の関係、索引、履歴テーブル、イベント用の Stream、Consumer、Schedule、そして権限まで、すべて SQL の DDL として宣言的に定義できます。キュー用の別 YAML や cron 設定ファイル、外部のマイグレーションツールを管理する必要はありません。
+ドメインの ID 型、テーブル、テーブル間の関係、索引、履歴テーブル、イベント用の Stream、Consumer、Schedule、そして権限まで、すべて SQL の DDL として宣言的に定義できます。キュー用の別 YAML や cron 設定ファイル、外部のマイグレーションツールを管理する必要はありません。
 
 ```sql
+CREATE TYPE workspace_id AS STRING;
+CREATE TYPE project_id   AS UUID;
+CREATE TYPE task_id      AS UUID;
+
 -- 現在の状態：テナントごとに隔離される通常テーブル
 CREATE TABLE projects (
-  tenant_id STRING,
-  id        UUID DEFAULT uuidv7(),
+  tenant_id workspace_id,
+  id        project_id DEFAULT uuidv7(),
   name      STRING,
   TENANT KEY (tenant_id),
   PRIMARY KEY (id)
 );
 
 CREATE TABLE tasks (
-  tenant_id  STRING,
-  id         UUID DEFAULT uuidv7(),
+  tenant_id  workspace_id,
+  id         task_id DEFAULT uuidv7(),
   number     INT64 AUTO_INCREMENT,   -- テナントごとに 1 から始まる
-  project    REF(projects),          -- projects への宣言的なリンク（自動で索引が付く）
+  project_id project_id,
   title      STRING,
   status     STRING DEFAULT 'OPEN',
   created_at TIMESTAMP DEFAULT NOW(),
   ...
   TENANT KEY (tenant_id),
   PRIMARY KEY (id),
+  LINK project (project_id) TO projects, -- 宣言的なリンク（自動で索引が付く）
   UNIQUE (number),
-  INDEX (status),                    -- 単一列の索引（名前も ASC/DESC も不要）
+  INDEX (status),                        -- 単一列の索引（名前も ASC/DESC も不要）
   INDEX (created_at)
 );
 
 CREATE TABLE subtasks (
-  tenant_id STRING,
-  task      REF(tasks),              -- 親タスクへの宣言的なリンク
+  tenant_id workspace_id,
+  task_id   task_id,
   seq       INT64,
   title     STRING,
   done      BOOL DEFAULT FALSE,
   TENANT KEY (tenant_id),
-  PRIMARY KEY (task, seq)
+  PRIMARY KEY (task_id, seq),
+  LINK task (task_id) TO tasks           -- 親タスクへの宣言的なリンク
 );
 
 -- 過去の事実：自動 TTL 付きの Append-Only 列指向テーブル
 CREATE APPEND ONLY TABLE activity_logs (
-  tenant_id   STRING,
+  tenant_id   workspace_id,
   occurred_at TIMESTAMP DEFAULT NOW(),
-  task_id     UUID,
+  task_id     task_id,
   action      STRING,
   TENANT KEY (tenant_id),
   TIME INDEX (occurred_at),
@@ -133,7 +139,7 @@ CREATE SCHEDULE daily_digest ON notifications (
 
 ```sql
 BEGIN FOR TENANT 'tenant_42';
-  INSERT INTO tasks (project, title) VALUES (?, ?);
+  INSERT INTO tasks (project_id, title) VALUES (?, ?);
   EMIT INTO notifications TYPE 'task.created' PAYLOAD ?;
   EMIT INTO notifications TYPE 'task.remind' PAYLOAD ?
     VISIBLE AFTER INTERVAL '7 days';
@@ -152,15 +158,15 @@ COMMIT;
 
 ### 3. `JOIN` なしで関連データを読み、そのままページングする
 
-`tasks.project` は `REF(projects)`、`subtasks.task` は `REF(tasks)` と宣言してあるので、`.` で親をたどり、`ARRAY(SELECT ...)` で子の一覧をまとめて取得できます。OsmiaDB は参照整合性を自動で確かめ、`REF` 列の逆引き用インデックスも自動で維持します。
+`tasks` に `LINK project (project_id) TO projects`、`subtasks` に `LINK task (task_id) TO tasks` と宣言してあるので、`.` で親をたどり（`t.project.(id, name)` のような複数項目射影を含む）、`ARRAY(SELECT ...)` で子の一覧をまとめて取得できます。OsmiaDB は参照整合性を自動で確かめ、`LINK` 構成列の逆引き用インデックスも自動で維持します。
 
 ```sql
 SELECT t.number,
-       t.project.name AS project_name,
+       t.project.(id, name) AS project,
        ARRAY(
          SELECT s.title, s.done
          FROM subtasks AS s
-         WHERE s.task = t.id
+         WHERE s.task_id = t.id
          ORDER BY s.seq
        ) AS subtasks
 FROM tasks AS t
@@ -205,7 +211,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ### シンプルで予測可能なクエリとインデックス
 
 * **複合インデックスも、列の並び順も、`ASC`/`DESC` も不要。** 検索やソートに使う列ごとに、`CREATE TABLE` 内で `INDEX (<列>)` を宣言するだけです。OsmiaDB が読み取り時に単一列インデックスを自動で組み合わせる（`AND`・`OR`・`NOT`・`ORDER BY`）ため、一覧画面でフィルタとソートを自由に組み合わせても大量の複合インデックスを保守せずに済みます。
-* **データ量に左右されない実行計画と実用的な索引機能。** 使うインデックスはデータ量や統計ではなく SQL とスキーマだけで決まるため、開発環境では速かったクエリが本番の大規模テナントや偏った条件で遅い `ORDER BY ... LIMIT` 走査へ勝手に切り替わることがなく、インデックスヒントも不要です。`REF` リンクには自動で索引が付き、`Array(T)` 列の multi-valued index や、`STORED` 生成列による JSON フィールド索引・条件付きユニーク制約（未削除ユーザーだけのユニークな `email` など）も素直に書けます。
+* **データ量に左右されない実行計画と実用的な索引機能。** 使うインデックスはデータ量や統計ではなく SQL とスキーマだけで決まるため、開発環境では速かったクエリが本番の大規模テナントや偏った条件で遅い `ORDER BY ... LIMIT` 走査へ勝手に切り替わることがなく、インデックスヒントも不要です。`LINK` リンクには自動で索引が付き、`Array(T)` 列の multi-valued index や、`STORED` 生成列による JSON フィールド索引・条件付きユニーク制約（未削除ユーザーだけのユニークな `email` など）も素直に書けます。
 * **ネイティブのカーソルページネーション。** 順序付きの `SELECT` なら、そのまま `page_size` と不透明な `page_token` で前後にページングできます。OsmiaDB が一意の並び順キーを自動で補い、行の削除やインデックス変更が起きてもトークンが壊れません。
 
 ### 安心して任せられるバックグラウンド処理
@@ -216,7 +222,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### 初日から組み込まれたマルチテナント
 
-* **書き忘れようのない隔離。** `TENANT KEY` を一度宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントしか読み書きできません。全テナント横断の読み取りには専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
+* **書き忘れようのない隔離。** `TENANT KEY` を一度宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントの読み書きと、`SHARED` を明示した共有マスタテーブル（料金プランなど）の読み取りだけを行えます。全テナント横断の読み取りには専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
 * **テナントごとの採番と制約。** `AUTO_INCREMENT` はテナントごとに 1 から始まり、`UNIQUE` 制約もテナントの中で効きます。
 * **ノイジーネイバー対策を標準で内蔵。** イベント配信、同時実行数、ストレージ容量の上限をデータベース側でテナントごとに管理するため、特定のテナントに負荷が集中してもほかのテナントの処理が止まりません。アプリ側でテナント別キューや公平スケジューラ、負荷制御の仕組みを作り込む必要はありません。
 * **休止テナントのコストはゼロ。** テナントを増やしてもテーブルやキューやワーカーは増えないため、動いていないテナントが何百万あってもコストはかかりません。
@@ -237,7 +243,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42
 ```
 
 * **フロントエンド感覚で、バックエンド丸ごと複製して使い捨て。** フロントエンドならワークツリーを切って別ポートで試すのは簡単ですが、バックエンドでは Docker 上の DB・Redis・キュー・cron を別ポートで複製するのが面倒になりがちです。OsmiaDB なら単一バイナリのインメモリ環境へ、テーブル・データ・Stream・Consumer・Schedule・適用済みマイグレーションまで `main` の開発 DB を止めずに丸ごと写せ、プロセスを止めれば跡形もなく消えます。
-* **ステージングで見つかったバグも、その 1 テナントだけ切り出して手元で即再現。** `--tenant` を付けるだけで、他テナントのデータを引かずにスキーマ・共有テーブルとそのテナントの行だけをインメモリ環境へ写せるため、そのままデバッグや修正確認に入れます。
+* **ステージングで見つかったバグも、その 1 テナントだけ切り出して手元で即再現。** `--tenant` を付けるだけで、他テナントのデータを引かずにスキーマ・非テナントテーブルとそのテナントの行だけをインメモリ環境へ写せるため、そのままデバッグや修正確認に入れます。
 * **AI が `WHERE tenant_id = ?` を書き忘れても、他テナントには漏れない。** AI が書いたコードで一番怖いのは、テストを通ったまま本番で起きる漏洩やデータ破損です。`TENANT KEY` がトランザクション境界で隔離を強制し、全トランザクション `Serializable` と同一トランザクションの `EMIT` / `ACK` がロック漏れや二重書きバグも塞ぎます。
 * **`schema.sql` 1 枚と公式 Skill で、バックエンド全体がコンテキストに収まる。** テーブル、履歴テーブル、Stream、Consumer、Schedule、権限が 1 つの宣言ファイルにまとまり、ORM・キュー・cron の設定ファイルを行き来せずに済みます。
 * **複合インデックスの順序パズルも、本番だけの実行計画の劣化もゼロ。** 列の並び順を悩まずに単一列の `INDEX (<列>)` を宣言でき、手元の少ないデータでは速かったクエリが、本番の大規模テナントや偏った条件で別の実行計画に切り替わって急激に遅くなることもありません。
@@ -267,7 +273,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42
 | 持たない機能 | 持たない理由 | 代わりのやり方 |
 | --- | --- | --- |
 | PostgreSQL / MySQL 互換 | 過去のプロトコルや方言が、テナントとイベントのモデルを歪めるため | OsmiaDB のモデルに合わせて設計した gRPC と HTTP/JSON API |
-| `JOIN` と統計ベースの最適化 | データ量や値の偏りによって、本番の特定テナントや特定条件で実行計画が切り替わり急激に遅くなるのを防ぐため | 宣言済みの `REF` リンク（`t.project.name`）とネストした `ARRAY(SELECT ...)` |
+| `JOIN` と統計ベースの最適化 | データ量や値の偏りによって、本番の特定テナントや特定条件で実行計画が切り替わり急激に遅くなるのを防ぐため | 宣言済みの `LINK` リンク（`t.project.(id, name)`）とネストした `(SELECT ...)` / `ARRAY(SELECT ...)` |
 | `OFFSET` ページング | 深いオフセットは大量の行を読んで捨てるため | 前後ネイティブのカーソルページネーション（`page_size`、`page_token`） |
 | 弱い分離レベルと行ロック | 分離レベルが増えるほど並行実行のバグを見落とすため | すべて Serializable に統一し、ジョブの配分は Stream で行う |
 | トリガーとストアドプロシージャ | ロジックがアプリと DB に分散するとテストや調査が難しくなるため | Stream と Schedule で駆動するアプリ側のワーカー |

@@ -99,7 +99,7 @@
 
   <rect x="506" y="242" width="180" height="58" rx="9" fill="#0f172b" stroke="#283c73" stroke-width="1"/>
   <text x="596" y="267" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="700">Tables &amp; Indexes</text>
-  <text x="596" y="285" text-anchor="middle" fill="#94a3b8" font-size="10" class="mono">TENANT KEY · REF · TTL</text>
+  <text x="596" y="285" text-anchor="middle" fill="#94a3b8" font-size="10" class="mono">TENANT KEY · LINK · TTL</text>
 
   <rect x="698" y="242" width="180" height="58" rx="9" fill="#0f172b" stroke="#283c73" stroke-width="1"/>
   <text x="788" y="267" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="700">Streams &amp; DLQ</text>

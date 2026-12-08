@@ -15,7 +15,9 @@ type Case struct {
 	Transformation string
 	// Query is the text of the query.
 	Query string
-	Forms []Form
+	// Features lists the structured AST features emitted inside Query.
+	Features []string
+	Forms    []Form
 }
 
 // Form is a form of the query of a case: statements whose rows, put
@@ -86,6 +88,7 @@ func (g *Gen) Cases(n int) []Case {
 		for _, tr := range transformations {
 			c := tr.make(g)
 			c.Transformation = tr.name
+			c.Features = g.featureList()
 			out = append(out, c)
 		}
 	}
@@ -128,7 +131,9 @@ func split(q *query, parts []*selectCore) []Form {
 func (g *Gen) where() Case {
 	q := g.top(shape{items: [2]int{1, 3}})
 	s := q.parts[0]
+	g.inWith = true
 	p := g.pred(s.sc, 2)
+	g.inWith = false
 	var parts []*selectCore
 	for _, c := range partition(p) {
 		part := s.clone()

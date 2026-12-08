@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -50,51 +51,9 @@ func recordGenDDLFeatures(stmts []string, features map[string]int) {
 	}
 }
 
-func recordGenQueryFeatures(sql string, features map[string]int) {
-	if strings.Contains(sql, "qg_") {
-		features["query_nominal_type"]++
-	}
-	if strings.Contains(sql, ".l.(id)") || strings.Contains(sql, ".p.(id)") || strings.Contains(sql, ".ml.(p_id, id)") {
-		features["link_proj_pk_only"]++
-	}
-	if strings.Contains(sql, " AS f1)") || strings.Contains(sql, " AS f1, ") {
-		features["link_proj_alias"]++
-	}
-	if strings.Contains(sql, ".ml.(") && strings.Contains(sql, "p.(id") {
-		features["link_proj_nested"]++
-	}
-	if strings.Contains(sql, ".(a, b AS bb)") {
-		features["struct_proj"]++
-	}
-	if strings.Contains(sql, " AS a, ") && strings.Contains(sql, " AS b FROM ") && strings.Contains(sql, " LIMIT 1)") {
-		features["multi_col_scalar_subquery"]++
-	}
-	if strings.Contains(sql, "non_null(") {
-		features["guarded_non_null"]++
-	}
-	if strings.Contains(sql, ".id IN (SELECT ") || strings.Contains(sql, ".p_id IN (SELECT ") {
-		features["pk_in_subquery"]++
-	}
-	if strings.Contains(sql, ".p_id = ") && strings.Contains(sql, ".id ") {
-		features["composite_pk_prefix"]++
-	}
-	if idx := strings.Index(sql, " WHERE "); idx >= 0 {
-		w := sql[idx:]
-		if strings.Contains(w, ".ml.") {
-			features["cross_link_where_composite"]++
-		}
-		if strings.Contains(w, ".ml.p.") {
-			features["cross_link_where_multihop"]++
-		}
-		if strings.Contains(w, ".l.") || strings.Contains(w, ".p.") {
-			features["cross_link_where_single"]++
-		}
-		if strings.Contains(w, "NOT (") && (strings.Contains(w, ".l.") || strings.Contains(w, ".ml.") || strings.Contains(w, ".p.")) {
-			features["cross_link_where_not"]++
-		}
-		if strings.Contains(w, " IS NULL") && (strings.Contains(w, ".l.") || strings.Contains(w, ".ml.") || strings.Contains(w, ".p.")) {
-			features["cross_link_where_is_null"]++
-		}
+func recordStructuredFeatures(feats []string, dst map[string]int) {
+	for _, f := range feats {
+		dst[f]++
 	}
 }
 
@@ -143,7 +102,7 @@ func TestGeneratedQueriesParse(t *testing.T) {
 			}
 		}
 		for _, c := range g.Cases(15) {
-			recordGenQueryFeatures(c.Query, features)
+			recordStructuredFeatures(c.Features, features)
 			if _, err := syntax.Parse(c.Query); err != nil {
 				t.Fatalf("seed %d (%s): parse query %q: %v", seed, c.Transformation, c.Query, err)
 			}
@@ -186,6 +145,29 @@ func rowsEqualDistinct(a, b []types.Value) bool {
 		}
 	}
 	return true
+}
+
+func assertTransformColumnsEqual(t *testing.T, label string, want []bind.Column, gotParts [][]bind.Column) {
+	t.Helper()
+	stripNullable := func(s string) string {
+		if inner, ok := strings.CutPrefix(s, "Nullable("); ok && strings.HasSuffix(inner, ")") {
+			return strings.TrimSuffix(inner, ")")
+		}
+		return s
+	}
+	for _, cols := range gotParts {
+		if len(cols) != len(want) {
+			t.Fatalf("%s: form columns %v, want %v", label, cols, want)
+		}
+		for i := range want {
+			wt := want[i].Type.String()
+			gt := cols[i].Type.String()
+			same := cols[i].Name == want[i].Name && (gt == wt || (len(gotParts) > 1 && stripNullable(gt) == stripNullable(wt)))
+			if !same {
+				t.Fatalf("%s: col %d got (%q, %s), want (%q, %s)", label, i, cols[i].Name, gt, want[i].Name, wt)
+			}
+		}
+	}
 }
 
 func assertTransformRowsEqual(t *testing.T, label string, want [][]types.Value, rs querygen.Rows, gotParts [][][]types.Value) {
@@ -235,8 +217,8 @@ func assertTransformRowsEqual(t *testing.T, label string, want [][]types.Value, 
 // TestGeneratedMetamorphicEquivalence runs Gen metamorphic query rewrites
 // across nominal types, single/composite/shared-column LINKs, x.(...), 2+-col
 // scalar subqueries, guarded non_null(...), pk IN (<query>), and cross-link
-// WHERE against an in-memory processor, asserting exact TX-5 equivalence and
-// non-zero executed coverage for every feature shape.
+// WHERE against an in-memory processor, asserting exact column and row
+// equivalence and non-zero verified coverage for every feature shape.
 func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 	p := openInMemoryProcessor(t)
 	features := map[string]int{}
@@ -255,10 +237,10 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 		}
 	}
 
-	runQ := func(sql string) ([][]types.Value, error) {
+	runQ := func(sql string) ([]bind.Column, [][]types.Value, error) {
 		sink := &querySink{}
 		err := p.Query(t.Context(), tenant.ID{}, sql, nil, sink)
-		return sink.rows, err
+		return sink.cols, sink.rows, err
 	}
 
 	for seed := range uint64(2) {
@@ -281,7 +263,7 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 		total := map[string]int{}
 
 		for _, cs := range g.Cases(20) {
-			wantRows, qErr := runQ(cs.Query)
+			wantCols, wantRows, qErr := runQ(cs.Query)
 			var qReason reasons.Error
 			if qErr != nil {
 				var ok bool
@@ -289,20 +271,21 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 				if !ok {
 					t.Fatalf("seed %d (%s): query %q unexpected error: %v", seed, cs.Transformation, cs.Query, qErr)
 				}
-			} else {
-				recordGenQueryFeatures(cs.Query, features)
 			}
 
+			verifiedForms := 0
 			for _, f := range cs.Forms {
 				total[cs.Transformation]++
+				var gotCols [][]bind.Column
 				var gotParts [][][]types.Value
 				var fErr error
 				for _, stmt := range f.Statements {
-					rows, err := runQ(stmt)
+					cols, rows, err := runQ(stmt)
 					if err != nil {
 						fErr = err
 						break
 					}
+					gotCols = append(gotCols, cols)
 					gotParts = append(gotParts, rows)
 				}
 				label := cs.Transformation + "/" + f.Name + ": " + cs.Query
@@ -325,8 +308,13 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 				case qErr != nil:
 					t.Fatalf("seed %d %s: query failed (%v) but form succeeded", seed, label, qErr)
 				default:
+					assertTransformColumnsEqual(t, label, wantCols, gotCols)
 					assertTransformRowsEqual(t, label, wantRows, f.Rows, gotParts)
+					verifiedForms++
 				}
+			}
+			if qErr == nil && verifiedForms > 0 {
+				recordStructuredFeatures(cs.Features, features)
 			}
 		}
 
@@ -339,7 +327,7 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 
 	for _, req := range requiredGenFeatures {
 		if features[req] == 0 {
-			t.Errorf("executed Gen queries did not exercise required feature %q (counts=%v)", req, features)
+			t.Errorf("verified Gen queries did not exercise required feature %q (counts=%v)", req, features)
 		}
 	}
 }

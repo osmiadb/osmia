@@ -96,7 +96,10 @@ func (g *Gen) aggregate() Case {
 	q := g.top(shape{items: [2]int{1, 3}})
 	s := q.parts[0]
 	combine := g.grouped(s, nil)
-	return Case{Query: q.String(), Forms: []Form{combined(q, s, combine, g.pred(s.sc, 2))}}
+	g.inWith = true
+	p := g.pred(s.sc, 2)
+	g.inWith = false
+	return Case{Query: q.String(), Forms: []Form{combined(q, s, combine, p)}}
 }
 
 // group returns a query with GROUP BY of one or two keys, whose items are
@@ -111,7 +114,10 @@ func (g *Gen) group() Case {
 		keys = append(keys, g.groupKey(s.sc))
 	}
 	combine := g.grouped(s, keys)
-	return Case{Query: q.String(), Forms: []Form{combined(q, s, combine, g.pred(s.sc, 2))}}
+	g.inWith = true
+	p := g.pred(s.sc, 2)
+	g.inWith = false
+	return Case{Query: q.String(), Forms: []Form{combined(q, s, combine, p)}}
 }
 
 // distinct returns a query with DISTINCT, and its forms: the query without

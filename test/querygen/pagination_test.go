@@ -26,10 +26,14 @@ import (
 )
 
 type querySink struct {
+	cols []bind.Column
 	rows [][]types.Value
 }
 
-func (s *querySink) Columns([]bind.Column) error { return nil }
+func (s *querySink) Columns(cols []bind.Column) error {
+	s.cols = slices.Clone(cols)
+	return nil
+}
 func (s *querySink) Row(v []types.Value) error {
 	s.rows = append(s.rows, slices.Clone(v))
 	return nil
@@ -240,47 +244,9 @@ func recordQueryFeatures(sql string, features map[string]int) {
 		" AND ", " OR ", "NOT (", " IN (SELECT ", " IS NULL", " IS NOT NULL",
 		"has(", "has_any(", "has_all(", "ARRAY[]",
 		" ASC", " DESC", " NULLS FIRST", " NULLS LAST", " BETWEEN ",
-		"non_null(", ".rec.(a, b AS bb)", "ig_i64", "ig_str", "ntags",
-		"cm_lnk", "cpk_lnk",
 	} {
 		if strings.Contains(sql, tok) {
 			features[tok]++
-		}
-	}
-	if strings.Contains(sql, "_lnk.(id)") || strings.Contains(sql, "_lnk.(k1, id)") {
-		features["link_proj_pk_only"]++
-	}
-	if strings.Contains(sql, " AS fa, s AS fs)") {
-		features["link_proj_alias"]++
-	}
-	if strings.Contains(sql, "_lnk.(") && (strings.Contains(sql, "k1_lnk.(") || strings.Contains(sql, "p_lnk.(") || strings.Contains(sql, "up_lnk.(")) {
-		features["link_proj_nested"]++
-	}
-	if strings.Contains(sql, " AS fa, ") && strings.Contains(sql, " AS fns FROM ") && strings.Contains(sql, " LIMIT 1)") {
-		features["multi_col_scalar_subquery"]++
-	}
-	if strings.Contains(sql, "t.id IN (SELECT ") || strings.Contains(sql, "t.k1 IN (SELECT ") || strings.Contains(sql, "t.ck1 IN (SELECT ") {
-		features["pk_in_subquery"]++
-	}
-	if strings.Contains(sql, "t.k1 = ") || strings.Contains(sql, "t.ck1 = ") {
-		features["composite_pk_prefix"]++
-	}
-	if idx := strings.Index(sql, " WHERE "); idx >= 0 {
-		w := sql[idx:]
-		if ord := strings.Index(w, " ORDER BY "); ord >= 0 {
-			w = w[:ord]
-		}
-		if strings.Contains(w, "_lnk.") {
-			features["cross_link_where"]++
-		}
-	}
-	if idx := strings.Index(sql, " ORDER BY "); idx >= 0 {
-		o := sql[idx:]
-		if strings.Contains(o, "_lnk.") {
-			features["cross_link_order_by"]++
-		}
-		if strings.Contains(o, "_lnk.id") || strings.Contains(o, "_lnk.k1") {
-			features["cross_link_order_by_pk"]++
 		}
 	}
 }
@@ -290,17 +256,25 @@ func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string
 	rows := runUnpaginated(t, p, "EXPLAIN "+sql)
 	byPath := map[string]int{}
 	pkWithRange := map[string]bool{}
+	basePKPrefix := map[string]bool{}
+	hasLinkHop := false
 	for _, r := range rows {
 		keyType := r[3].AsString()
 		path := r[7].AsString()
 		rangeCols := r[5].Elems()
+		isHop := strings.Contains(path, ".")
+		if isHop {
+			hasLinkHop = true
+		}
 		switch keyType {
 		case "PRIMARY_KEY":
 			if len(rangeCols) > 0 {
 				pkWithRange[path] = true
-				lead := rangeCols[0].AsString()
-				if lead == querygen.KeyLink || lead == "k1" || lead == "ck1" {
-					features["explain_pk_prefix_link"]++
+				if !isHop {
+					lead := rangeCols[0].AsString()
+					if lead == querygen.KeyLink || lead == "k1" || lead == "ck1" {
+						basePKPrefix[path] = true
+					}
 				}
 			}
 		case "UNIQUE":
@@ -308,23 +282,26 @@ func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string
 		case "INDEX":
 			if len(rangeCols) == 0 {
 				features["explain_order_only_index"]++
-				if strings.Contains(path, ".") {
+				if isHop {
 					features["explain_cross_link_order"]++
 				}
 			} else {
 				features["explain_index"]++
-				if strings.Contains(path, ".") {
+				if isHop {
 					features["explain_cross_link_hop"]++
 				}
 			}
 			byPath[path]++
 		}
 	}
+	if hasLinkHop && len(basePKPrefix) > 0 {
+		features["explain_pk_prefix_link"]++
+	}
 	for path, n := range byPath {
 		if n >= 2 {
 			features["explain_multi_index"]++
 		}
-		if n >= 1 && pkWithRange[path] {
+		if !strings.Contains(path, ".") && n >= 1 && pkWithRange[path] {
 			features["explain_bitmap_pk"]++
 		}
 	}
@@ -415,6 +392,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 			for range 30 {
 				tw := g.Query()
 				recordQueryFeatures(tw.Indexed, features)
+				recordStructuredFeatures(tw.Features, features)
 				recordExplainFeatures(t, p, tw.Indexed, features)
 				gotIdx := runUnpaginated(t, p, tw.Indexed)
 				gotPlain := runUnpaginated(t, p, tw.Plain)
@@ -427,6 +405,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 			for qIdx := range 40 {
 				tw := g.PaginatedQuery()
 				recordQueryFeatures(tw.Indexed, features)
+				recordStructuredFeatures(tw.Features, features)
 				recordExplainFeatures(t, p, tw.Indexed, features)
 				refIdx := runUnpaginated(t, p, tw.RefIndexed)
 				refPlain := runUnpaginated(t, p, tw.RefPlain)
@@ -472,8 +451,8 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 		" AND ", " OR ", "NOT (", " IN (SELECT ", " IS NULL", " IS NOT NULL",
 		"has(", "has_any(", "has_all(", "ARRAY[]",
 		" ASC", " DESC", " NULLS FIRST", " NULLS LAST", " BETWEEN ",
-		"non_null(", ".rec.(a, b AS bb)", "ig_i64", "ig_str", "ntags",
-		"cm_lnk", "cpk_lnk",
+		"guarded_non_null", "struct_proj", "nominal_scalar", "nominal_array", "nominal_map",
+		"composite_link",
 		"link_proj_pk_only", "link_proj_alias", "link_proj_nested",
 		"multi_col_scalar_subquery", "pk_in_subquery", "composite_pk_prefix",
 		"cross_link_where", "cross_link_order_by", "cross_link_order_by_pk",
@@ -1034,21 +1013,24 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 			if k%6 == 0 {
 				tagsVal = "CAST(ARRAY[] AS Array(INT64))"
 			}
-			pidVal := fmt.Sprintf("CAST(%d AS mc_pid)", (k%4)+1)
-			msMVal := "NULL"
-			switch k % 6 {
+			var pidVal, msMVal string
+			switch k % 8 {
 			case 0:
-				pidVal, msMVal = "CAST(1 AS mc_pid)", "10"
+				pidVal, msMVal = "CAST(1 AS mc_pid)", "10" // tier='gold', ms='open'
 			case 1:
-				pidVal, msMVal = "CAST(2 AS mc_pid)", "20"
+				pidVal, msMVal = "CAST(2 AS mc_pid)", "20" // tier='gold', ms='open'
 			case 2:
-				pidVal, msMVal = "CAST(1 AS mc_pid)", "20"
+				pidVal, msMVal = "CAST(1 AS mc_pid)", "20" // tier='gold', ms='closed'
 			case 3:
-				pidVal, msMVal = "CAST(2 AS mc_pid)", "10"
+				pidVal, msMVal = "CAST(2 AS mc_pid)", "10" // tier='gold', ms=NULL
 			case 4:
-				pidVal, msMVal = "NULL", "999"
+				pidVal, msMVal = "NULL", "999" // unset parent_id + partial-NULL ms
 			case 5:
-				pidVal, msMVal = "CAST(1 AS mc_pid)", "NULL"
+				pidVal, msMVal = "CAST(4 AS mc_pid)", "NULL" // non-NULL parent_id -> tier IS NULL
+			case 6:
+				pidVal, msMVal = "CAST(5 AS mc_pid)", "NULL" // non-NULL parent_id -> tier='std'
+			case 7:
+				pidVal, msMVal = "CAST(8 AS mc_pid)", "NULL" // second parent with tier IS NULL
 			}
 			rows = append(rows, fmt.Sprintf("(%d, %d, %s, %s, %s, %s, %s, %s)", id, aVal, bVal, sVal, dVal, tagsVal, pidVal, msMVal))
 		}
@@ -1126,6 +1108,22 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		if !exact[rid] {
 			t.Fatalf("i_mc row_id_map missing exact boundary row_id=%d", rid)
 		}
+	}
+
+	// Self-verify that multi-chunk rows (id >= 100000) cover both dual-NULL
+	// groups (parent_id IS NULL and non-NULL parent_id -> tier IS NULL) and at
+	// least two distinct non-NULL target sort values ('gold' and 'std').
+	unsetRows := runUnpaginated(t, p, "SELECT id FROM i_mc WHERE id >= 100000 AND parent_id IS NULL")
+	if len(unsetRows) == 0 {
+		t.Fatalf("multi-chunk rows missing parent_id IS NULL")
+	}
+	targetNullRows := runUnpaginated(t, p, "SELECT t.id FROM i_mc AS t WHERE t.id >= 100000 AND t.parent_id IS NOT NULL AND t.parent.tier IS NULL")
+	if len(targetNullRows) == 0 {
+		t.Fatalf("multi-chunk rows missing non-NULL parent_id pointing to tier IS NULL")
+	}
+	distinctTiers := runUnpaginated(t, p, "SELECT DISTINCT t.parent.tier FROM i_mc AS t WHERE t.id >= 100000 AND t.parent.tier IS NOT NULL")
+	if len(distinctTiers) < 2 {
+		t.Fatalf("multi-chunk rows have %d distinct non-NULL parent.tier values, want >= 2", len(distinctTiers))
 	}
 
 	// Committed AND / OR / NOT + Array + STORED + BitmapPK + adaptive cross-link
@@ -1216,6 +1214,9 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 			rIdx, rPln = q.refIdx, q.refPlain
 		}
 		want := runUnpaginated(t, p, rPln)
+		if len(want) == 0 {
+			t.Fatalf("multi-chunk query %q unexpectedly returned 0 rows", rPln)
+		}
 		got := runUnpaginated(t, p, rIdx)
 		assertRowsEqual(t, rIdx+" vs "+rPln, got, want)
 		if q.paginate {
@@ -1272,6 +1273,9 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 				refP, err := itx.Execute(queryprocessor.Step{SQL: rPln})
 				if err != nil {
 					t.Fatalf("tx ref %s: %v", rPln, err)
+				}
+				if len(refP.Rows) == 0 {
+					t.Fatalf("uncommitted multi-chunk query %q unexpectedly returned 0 rows", rPln)
 				}
 				assertRowsEqual(t, rIdx+" vs "+rPln+" [uncommitted]", refI.Rows, refP.Rows)
 				walkInteractiveForwardAndBackward(t, itx, q.idx, 5, refP.Rows)
@@ -1396,9 +1400,9 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 		{"CAST(10 AS ac_proj_id)", "NULL", "'rare'", 1},
 		{"CAST(11 AS ac_proj_id)", "NULL", "'rare'", 2},
 		{"CAST(3 AS ac_proj_id)", "10", "'mid'", 1},
-		{"CAST(4 AS ac_proj_id)", "NULL", "'mid'", 2},
+		{"CAST(4 AS ac_proj_id)", "NULL", "'bulk'", 2},
 		{"CAST(12 AS ac_proj_id)", "NULL", "'bulk'", 1},
-		{"CAST(13 AS ac_proj_id)", "NULL", "'bulk'", 2},
+		{"CAST(1 AS ac_proj_id)", "NULL", "'bulk'", 2},
 	}
 	for idx, sp := range seedSpecs {
 		taskSeed = append(taskSeed, fmt.Sprintf("(%d, %s, %s, %s, %d)", idx+1, sp.pid, sp.ms, sp.bucket, sp.prio))
@@ -1533,6 +1537,9 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 		recordExplainFeatures(t, p, tc.idx, features)
 		if tc.paginate {
 			want := runUnpaginated(t, p, tc.refPlain)
+			if len(want) == 0 {
+				t.Fatalf("%s [committed ref]: unexpectedly returned 0 rows", tc.tag)
+			}
 			got := runUnpaginated(t, p, tc.refIdx)
 			assertRowsEqual(t, tc.tag+" [ref]", got, want)
 			for _, ps := range []uint32{2, 3, 5} {
@@ -1542,6 +1549,9 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 			continue
 		}
 		want := runUnpaginated(t, p, tc.plain)
+		if len(want) == 0 {
+			t.Fatalf("%s [committed]: unexpectedly returned 0 rows", tc.tag)
+		}
 		got := runUnpaginated(t, p, tc.idx)
 		assertRowsEqual(t, tc.tag, got, want)
 	}
@@ -1585,6 +1595,9 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 					if err != nil {
 						return queryprocessor.Rollback, err
 					}
+					if len(rP.Rows) == 0 {
+						t.Fatalf("%s [tx ref]: unexpectedly returned 0 rows", tc.tag)
+					}
 					assertRowsEqual(t, tc.tag+" [tx ref]", rI.Rows, rP.Rows)
 					walkInteractiveForwardAndBackward(t, itx, tc.idx, 3, rP.Rows)
 					walkInteractiveForwardAndBackward(t, itx, tc.plain, 3, rP.Rows)
@@ -1596,6 +1609,9 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 					rP, err := itx.Execute(queryprocessor.Step{SQL: tc.plain})
 					if err != nil {
 						return queryprocessor.Rollback, err
+					}
+					if len(rP.Rows) == 0 {
+						t.Fatalf("%s [tx]: unexpectedly returned 0 rows", tc.tag)
 					}
 					assertRowsEqual(t, tc.tag+" [tx]", rI.Rows, rP.Rows)
 				}
@@ -1631,6 +1647,270 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 	} {
 		if features[req] == 0 {
 			t.Errorf("adaptive cross-link test did not exercise %q (counts=%v)", req, features)
+		}
+	}
+}
+
+// TestAllNominalBaseTypesIndexEquivalence verifies indexed vs plain equivalence
+// and forward/backward cursor pagination across all 11 ordered nominal scalar
+// base types (BOOL, INT64, UINT64, DECIMAL, FLOAT64, STRING, BYTES, UUID,
+// TIMESTAMP, DATE, INTERVAL), nominal Arrays, nominal Struct/Map values,
+// nominal-PK LINK cross-link WHERE/ORDER BY, and uncommitted interactive
+// overlays, confirming via EXPLAIN that every nominal scalar and Array column
+// uses its secondary INDEX.
+func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
+	p := openInMemoryProcessor(t)
+	mustExec := func(sqls ...string) {
+		t.Helper()
+		steps := make([]queryprocessor.Step, len(sqls))
+		for i, s := range sqls {
+			steps[i] = queryprocessor.Step{SQL: s}
+		}
+		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+			t.Fatalf("ExecuteTx: %v", err)
+		}
+	}
+
+	mustExec(
+		"CREATE TYPE IF NOT EXISTS nt_bool AS BOOL",
+		"CREATE TYPE IF NOT EXISTS nt_i64 AS INT64",
+		"CREATE TYPE IF NOT EXISTS nt_u64 AS UINT64",
+		"CREATE TYPE IF NOT EXISTS nt_dec AS DECIMAL(10, 2)",
+		"CREATE TYPE IF NOT EXISTS nt_f64 AS FLOAT64",
+		"CREATE TYPE IF NOT EXISTS nt_str AS STRING",
+		"CREATE TYPE IF NOT EXISTS nt_bytes AS BYTES",
+		"CREATE TYPE IF NOT EXISTS nt_uuid AS UUID",
+		"CREATE TYPE IF NOT EXISTS nt_ts AS TIMESTAMP",
+		"CREATE TYPE IF NOT EXISTS nt_date AS DATE",
+		"CREATE TYPE IF NOT EXISTS nt_iv AS INTERVAL",
+		"CREATE TABLE i_nom_parent (id nt_uuid, label Nullable(nt_str), PRIMARY KEY (id), INDEX (label))",
+		"CREATE TABLE p_nom_parent (id nt_uuid, label Nullable(nt_str), PRIMARY KEY (id))",
+		"CREATE TABLE i_nom_all ("+
+			"id INT64, "+
+			"pid Nullable(nt_uuid), "+
+			"c_bool Nullable(nt_bool), "+
+			"c_i64 Nullable(nt_i64), "+
+			"c_u64 Nullable(nt_u64), "+
+			"c_dec Nullable(nt_dec), "+
+			"c_f64 Nullable(nt_f64), "+
+			"c_str Nullable(nt_str), "+
+			"c_bytes Nullable(nt_bytes), "+
+			"c_uuid Nullable(nt_uuid), "+
+			"c_ts Nullable(nt_ts), "+
+			"c_date Nullable(nt_date), "+
+			"c_iv Nullable(nt_iv), "+
+			"c_arr_i64 Array(nt_i64), "+
+			"c_arr_str Array(nt_str), "+
+			"c_struct Nullable(Struct(a nt_i64, b Nullable(nt_str))), "+
+			"c_map Map(nt_str, nt_i64), "+
+			"PRIMARY KEY (id), "+
+			"LINK parent (pid) TO i_nom_parent, "+
+			"INDEX (c_bool), INDEX (c_i64), INDEX (c_u64), INDEX (c_dec), INDEX (c_f64), "+
+			"INDEX (c_str), INDEX (c_bytes), INDEX (c_uuid), INDEX (c_ts), INDEX (c_date), INDEX (c_iv), "+
+			"INDEX (c_arr_i64), INDEX (c_arr_str))",
+		"CREATE TABLE p_nom_all ("+
+			"id INT64, "+
+			"pid Nullable(nt_uuid), "+
+			"c_bool Nullable(nt_bool), "+
+			"c_i64 Nullable(nt_i64), "+
+			"c_u64 Nullable(nt_u64), "+
+			"c_dec Nullable(nt_dec), "+
+			"c_f64 Nullable(nt_f64), "+
+			"c_str Nullable(nt_str), "+
+			"c_bytes Nullable(nt_bytes), "+
+			"c_uuid Nullable(nt_uuid), "+
+			"c_ts Nullable(nt_ts), "+
+			"c_date Nullable(nt_date), "+
+			"c_iv Nullable(nt_iv), "+
+			"c_arr_i64 Array(nt_i64), "+
+			"c_arr_str Array(nt_str), "+
+			"c_struct Nullable(Struct(a nt_i64, b Nullable(nt_str))), "+
+			"c_map Map(nt_str, nt_i64), "+
+			"PRIMARY KEY (id))",
+	)
+
+	const (
+		u0 = "CAST(UUID '00000000-0000-4000-8000-000000000000' AS nt_uuid)"
+		u1 = "CAST(UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091' AS nt_uuid)"
+		u2 = "CAST(UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8092' AS nt_uuid)"
+		u3 = "CAST(UUID 'ffffffff-ffff-4fff-bfff-ffffffffffff' AS nt_uuid)"
+	)
+	parentVals := fmt.Sprintf(
+		"(%s, CAST('alpha' AS nt_str)), (%s, CAST('vip' AS nt_str)), (%s, NULL), (%s, CAST('zeta' AS nt_str))",
+		u0, u1, u2, u3,
+	)
+	mustExec(
+		"INSERT INTO i_nom_parent (id, label) VALUES "+parentVals,
+		"INSERT INTO p_nom_parent (id, label) VALUES "+parentVals,
+	)
+
+	rows := []string{
+		fmt.Sprintf("(1, %s, CAST(FALSE AS nt_bool), CAST(-10 AS nt_i64), CAST(CAST(0 AS UINT64) AS nt_u64), CAST(-1.50 AS nt_dec), CAST(-1.5e0 AS nt_f64), CAST('' AS nt_str), CAST(X'' AS nt_bytes), %s, CAST(TIMESTAMP '2025-12-31T23:59:59.500000Z' AS nt_ts), CAST(DATE '1999-12-31' AS nt_date), CAST(INTERVAL '-2 hours' AS nt_iv), CAST(ARRAY[] AS Array(nt_i64)), CAST(ARRAY[] AS Array(nt_str)), NULL, CAST(MAP[] AS Map(nt_str, nt_i64)))", u0, u0),
+		fmt.Sprintf(`(2, %s, CAST(TRUE AS nt_bool), CAST(1 AS nt_i64), CAST(CAST(1 AS UINT64) AS nt_u64), CAST(1.0 AS nt_dec), CAST(-0.0e0 AS nt_f64), CAST('a' AS nt_str), CAST(X'00' AS nt_bytes), %s, CAST(TIMESTAMP '2026-01-15T00:00:00Z' AS nt_ts), CAST(DATE '2026-01-15' AS nt_date), CAST(INTERVAL '1 day' AS nt_iv), ARRAY[CAST(1 AS nt_i64), CAST(2 AS nt_i64)], ARRAY[CAST('a' AS nt_str)], CAST(JSON '{"a":1,"b":"x"}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)])`, u1, u1),
+		fmt.Sprintf(`(3, %s, CAST(TRUE AS nt_bool), CAST(1 AS nt_i64), CAST(CAST('9223372036854775808' AS UINT64) AS nt_u64), CAST(1.00 AS nt_dec), CAST(0e0 AS nt_f64), CAST('b' AS nt_str), CAST(X'00ff' AS nt_bytes), %s, CAST(TIMESTAMP '2026-01-15T09:00:00+09:00' AS nt_ts), CAST(DATE '2026-01-16' AS nt_date), CAST(INTERVAL '24 hours' AS nt_iv), ARRAY[CAST(2 AS nt_i64), CAST(3 AS nt_i64)], ARRAY[CAST('b' AS nt_str), CAST('c' AS nt_str)], CAST(JSON '{"a":2,"b":null}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k1' AS nt_str) => CAST(20 AS nt_i64), CAST('k2' AS nt_str) => CAST(30 AS nt_i64)])`, u1, u2),
+		fmt.Sprintf("(4, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, CAST(ARRAY[] AS Array(nt_i64)), CAST(ARRAY[] AS Array(nt_str)), NULL, CAST(MAP[] AS Map(nt_str, nt_i64)))", u2),
+		fmt.Sprintf(`(5, NULL, CAST(FALSE AS nt_bool), CAST(5 AS nt_i64), CAST(CAST('18446744073709551615' AS UINT64) AS nt_u64), CAST(2.25 AS nt_dec), CAST(2.5e0 AS nt_f64), CAST('ab' AS nt_str), CAST(X'ff' AS nt_bytes), %s, CAST(TIMESTAMP '2026-06-15T12:30:00.123456Z' AS nt_ts), CAST(DATE '2026-12-31' AS nt_date), CAST(INTERVAL '90 minutes' AS nt_iv), ARRAY[CAST(1 AS nt_i64)], ARRAY[CAST('a' AS nt_str), CAST('b' AS nt_str)], CAST(JSON '{"a":5,"b":"y"}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k2' AS nt_str) => CAST(50 AS nt_i64)])`, u3),
+		fmt.Sprintf(`(6, %s, CAST(TRUE AS nt_bool), CAST(5 AS nt_i64), CAST(CAST(1 AS UINT64) AS nt_u64), CAST(0.00 AS nt_dec), CAST(0.25e0 AS nt_f64), CAST('B' AS nt_str), CAST(X'01' AS nt_bytes), %s, CAST(TIMESTAMP '2026-01-14T19:00:00-05:00' AS nt_ts), CAST(DATE '2026-01-15' AS nt_date), CAST(INTERVAL '0 seconds' AS nt_iv), ARRAY[CAST(3 AS nt_i64)], ARRAY[CAST('c' AS nt_str)], CAST(JSON '{"a":6,"b":"z"}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)])`, u3, u1),
+	}
+	const nomCols = "(id, pid, c_bool, c_i64, c_u64, c_dec, c_f64, c_str, c_bytes, c_uuid, c_ts, c_date, c_iv, c_arr_i64, c_arr_str, c_struct, c_map)"
+	mustExec(
+		"INSERT INTO i_nom_all "+nomCols+" VALUES "+strings.Join(rows, ", "),
+		"INSERT INTO p_nom_all "+nomCols+" VALUES "+strings.Join(rows, ", "),
+	)
+
+	type nomCase struct {
+		tag      string
+		idx      string
+		plain    string
+		refIdx   string
+		refPlain string
+		paginate bool
+	}
+	scalarPred := func(col, pred, order string) nomCase {
+		iSel := fmt.Sprintf("SELECT id, %s FROM i_nom_all WHERE %s ORDER BY %s", col, pred, order)
+		pSel := fmt.Sprintf("SELECT id, %s FROM p_nom_all WHERE %s ORDER BY %s", col, pred, order)
+		tie := ", id ASC"
+		if strings.Contains(order, " DESC") {
+			tie = ", id DESC"
+		}
+		return nomCase{tag: col, idx: iSel, plain: pSel, refIdx: iSel + tie, refPlain: pSel + tie, paginate: true}
+	}
+	cases := []nomCase{
+		scalarPred("c_bool", "c_bool = CAST(TRUE AS nt_bool) OR c_bool IS NULL", "c_bool ASC NULLS FIRST"),
+		scalarPred("c_i64", "(c_i64 BETWEEN CAST(-10 AS nt_i64) AND CAST(5 AS nt_i64)) OR c_i64 IS NULL", "c_i64 DESC NULLS LAST"),
+		scalarPred("c_u64", "c_u64 >= CAST(CAST('9223372036854775808' AS UINT64) AS nt_u64) OR c_u64 IS NULL", "c_u64 ASC NULLS LAST"),
+		// Canonical DECIMAL: 1.0 and 1.00 both match 1.00.
+		scalarPred("c_dec", "c_dec = CAST(1.00 AS nt_dec)", "c_dec ASC NULLS FIRST"),
+		// Canonical FLOAT64: -0.0e0 and 0e0 both match 0.0e0.
+		scalarPred("c_f64", "c_f64 = CAST(0.0e0 AS nt_f64)", "c_f64 DESC NULLS FIRST"),
+		scalarPred("c_str", "(c_str BETWEEN CAST('B' AS nt_str) AND CAST('b' AS nt_str)) OR c_str IS NULL", "c_str ASC NULLS LAST"),
+		scalarPred("c_bytes", "c_bytes >= CAST(X'00' AS nt_bytes) OR c_bytes IS NULL", "c_bytes DESC NULLS LAST"),
+		scalarPred("c_uuid", "c_uuid = "+u1+" OR c_uuid IS NULL", "c_uuid ASC NULLS FIRST"),
+		// Canonical TIMESTAMP: UTC, +09:00, and -05:00 representations of the same instant all match.
+		scalarPred("c_ts", "c_ts = CAST(TIMESTAMP '2026-01-15T00:00:00Z' AS nt_ts)", "c_ts ASC NULLS LAST"),
+		scalarPred("c_date", "c_date >= CAST(DATE '2026-01-15' AS nt_date) OR c_date IS NULL", "c_date DESC NULLS FIRST"),
+		// Canonical INTERVAL: '1 day' and '24 hours' both match.
+		scalarPred("c_iv", "c_iv = CAST(INTERVAL '24 hours' AS nt_iv)", "c_iv ASC NULLS FIRST"),
+		// Nominal Arrays: has, has_any, has_all (including empty ARRAY[]).
+		{
+			tag:      "c_arr_i64",
+			idx:      "SELECT id, c_arr_i64 FROM i_nom_all WHERE has(c_arr_i64, CAST(1 AS nt_i64)) OR has_all(c_arr_i64, CAST(ARRAY[] AS Array(nt_i64))) ORDER BY id ASC",
+			plain:    "SELECT id, c_arr_i64 FROM p_nom_all WHERE has(c_arr_i64, CAST(1 AS nt_i64)) OR has_all(c_arr_i64, CAST(ARRAY[] AS Array(nt_i64))) ORDER BY id ASC",
+			paginate: true,
+		},
+		{
+			tag:      "c_arr_str",
+			idx:      "SELECT id, c_arr_str FROM i_nom_all WHERE has_any(c_arr_str, ARRAY[CAST('a' AS nt_str), CAST('c' AS nt_str)]) ORDER BY id DESC",
+			plain:    "SELECT id, c_arr_str FROM p_nom_all WHERE has_any(c_arr_str, ARRAY[CAST('a' AS nt_str), CAST('c' AS nt_str)]) ORDER BY id DESC",
+			paginate: true,
+		},
+		// Nominal Struct projection + Map key lookup.
+		{
+			tag:      "c_struct_map",
+			idx:      "SELECT id, c_struct.(a, b AS bb), c_map[CAST('k1' AS nt_str)] FROM i_nom_all WHERE c_map[CAST('k1' AS nt_str)] = CAST(10 AS nt_i64) OR c_struct IS NULL ORDER BY id ASC",
+			plain:    "SELECT id, c_struct.(a, b AS bb), c_map[CAST('k1' AS nt_str)] FROM p_nom_all WHERE c_map[CAST('k1' AS nt_str)] = CAST(10 AS nt_i64) OR c_struct IS NULL ORDER BY id ASC",
+			paginate: true,
+		},
+		// Cross-link WHERE + ORDER BY over nominal UUID PK link with dual NULL groups.
+		{
+			tag:      "nom_uuid_link_where",
+			idx:      "SELECT t.id, t.parent.(id, label AS lb) FROM i_nom_all AS t WHERE t.parent.label = CAST('vip' AS nt_str) ORDER BY t.id ASC",
+			plain:    "SELECT t.id, (SELECT z.id, z.label AS lb FROM p_nom_parent AS z WHERE z.id = t.pid) FROM p_nom_all AS t WHERE (SELECT z2.label FROM p_nom_parent AS z2 WHERE z2.id = t.pid) = CAST('vip' AS nt_str) ORDER BY t.id ASC",
+			paginate: true,
+		},
+		{
+			tag:      "nom_uuid_link_order",
+			idx:      "SELECT t.id, t.parent.label FROM i_nom_all AS t ORDER BY t.parent.label ASC NULLS FIRST",
+			plain:    "SELECT t.id, (SELECT z.label FROM p_nom_parent AS z WHERE z.id = t.pid) FROM p_nom_all AS t ORDER BY (SELECT z2.label FROM p_nom_parent AS z2 WHERE z2.id = t.pid) ASC NULLS FIRST",
+			refIdx:   "SELECT t.id, t.parent.label FROM i_nom_all AS t ORDER BY t.parent.label ASC NULLS FIRST, t.id ASC",
+			refPlain: "SELECT t.id, (SELECT z.label FROM p_nom_parent AS z WHERE z.id = t.pid) FROM p_nom_all AS t ORDER BY (SELECT z2.label FROM p_nom_parent AS z2 WHERE z2.id = t.pid) ASC NULLS FIRST, t.id ASC",
+			paginate: true,
+		},
+	}
+
+	indexedColsSeen := map[string]int{}
+	recordIndexedCols := func(sql string) {
+		for _, r := range runUnpaginated(t, p, "EXPLAIN "+sql) {
+			if r[3].AsString() == "INDEX" {
+				indexedColsSeen[r[4].AsString()]++
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		recordIndexedCols(tc.idx)
+		rIdx, rPln := tc.idx, tc.plain
+		if tc.refIdx != "" {
+			rIdx, rPln = tc.refIdx, tc.refPlain
+		}
+		want := runUnpaginated(t, p, rPln)
+		if len(want) == 0 {
+			t.Fatalf("%s [committed]: unexpectedly returned 0 rows", tc.tag)
+		}
+		got := runUnpaginated(t, p, rIdx)
+		assertRowsEqual(t, tc.tag, got, want)
+		if tc.paginate {
+			for _, ps := range []uint32{2, 3} {
+				walkForwardAndBackward(t, p, tc.idx, ps, want)
+				walkForwardAndBackward(t, p, tc.plain, ps, want)
+			}
+		}
+	}
+
+	// Verify EXPLAIN used secondary INDEX on every one of the 11 nominal scalar
+	// base types plus both nominal Array columns.
+	for _, col := range []string{
+		"c_bool", "c_i64", "c_u64", "c_dec", "c_f64",
+		"c_str", "c_bytes", "c_uuid", "c_ts", "c_date", "c_iv",
+		"c_arr_i64", "c_arr_str",
+	} {
+		if indexedColsSeen[col] == 0 {
+			t.Errorf("EXPLAIN did not select INDEX on nominal column %q (seen=%v)", col, indexedColsSeen)
+		}
+	}
+
+	// Uncommitted interactive overlay flipping nominal scalar, Array, Map, and
+	// nominal-UUID link columns under both Rollback and Commit.
+	for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
+		err := p.Transaction(t.Context(), queryprocessor.Begin{}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+			dmls := []string{
+				fmt.Sprintf("UPDATE %%s SET pid = %s, c_bool = CAST(TRUE AS nt_bool), c_dec = CAST(1.0 AS nt_dec), c_f64 = CAST(-0.0e0 AS nt_f64), c_ts = CAST(TIMESTAMP '2026-01-15T09:00:00+09:00' AS nt_ts), c_iv = CAST(INTERVAL '1 day' AS nt_iv), c_arr_i64 = ARRAY[CAST(1 AS nt_i64)], c_map = MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)] WHERE id = 4", u1),
+				"DELETE FROM %s WHERE id = 1",
+			}
+			for _, tmpl := range dmls {
+				if _, err := itx.Execute(queryprocessor.Step{SQL: fmt.Sprintf(tmpl, "i_nom_all")}); err != nil {
+					return queryprocessor.Rollback, err
+				}
+				if _, err := itx.Execute(queryprocessor.Step{SQL: fmt.Sprintf(tmpl, "p_nom_all")}); err != nil {
+					return queryprocessor.Rollback, err
+				}
+			}
+			for _, tc := range cases {
+				rIdx, rPln := tc.idx, tc.plain
+				if tc.refIdx != "" {
+					rIdx, rPln = tc.refIdx, tc.refPlain
+				}
+				rI, err := itx.Execute(queryprocessor.Step{SQL: rIdx})
+				if err != nil {
+					return queryprocessor.Rollback, err
+				}
+				rP, err := itx.Execute(queryprocessor.Step{SQL: rPln})
+				if err != nil {
+					return queryprocessor.Rollback, err
+				}
+				if len(rP.Rows) == 0 {
+					t.Fatalf("%s [tx]: unexpectedly returned 0 rows", tc.tag)
+				}
+				assertRowsEqual(t, tc.tag+" [tx]", rI.Rows, rP.Rows)
+				if tc.paginate {
+					walkInteractiveForwardAndBackward(t, itx, tc.idx, 2, rP.Rows)
+					walkInteractiveForwardAndBackward(t, itx, tc.plain, 2, rP.Rows)
+				}
+			}
+			return end, nil
+		})
+		if err != nil {
+			t.Fatalf("all-nominal interactive tx (commit=%v): %v", end, err)
 		}
 	}
 }

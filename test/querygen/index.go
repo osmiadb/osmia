@@ -39,6 +39,27 @@ type IndexGen struct {
 	tables   []*itable
 	// names counts the aliases of the statement being made.
 	names int
+	// inOuterWhere is true while building the outer WHERE clause of Query or
+	// PaginatedQuery; features records structured AST features of the current
+	// query.
+	inOuterWhere bool
+	features     map[string]bool
+}
+
+func (g *IndexGen) resetFeatures() {
+	g.features = map[string]bool{}
+	g.inOuterWhere = false
+}
+
+func (g *IndexGen) mark(feat string) {
+	if g.features == nil {
+		g.features = map[string]bool{}
+	}
+	g.features[feat] = true
+}
+
+func (g *IndexGen) featureList() []string {
+	return slices.Sorted(maps.Keys(g.features))
 }
 
 // IndexState is a snapshot of the tracked row state of an IndexGen, used to
@@ -59,6 +80,8 @@ type Twin struct {
 	Indexed, Plain string
 	// Ordered is true when the rows of the statement have one order.
 	Ordered bool
+	// Features lists the structured AST features emitted in Indexed.
+	Features []string
 }
 
 // pair is a text with a form for each set of tables: the form for the
@@ -120,6 +143,9 @@ const (
 
 // isArray reports whether k is an Array column kind.
 func (k valueKind) isArray() bool { return k == intsKind || k == stringsKind || k == nomIntsKind }
+
+// isNominalScalar reports whether k is a nominal scalar column kind.
+func (k valueKind) isNominalScalar() bool { return k == nomIntKind || k == nomStringKind }
 
 // isOrdered reports whether k supports < / <= / > / >= / BETWEEN / ORDER BY.
 func (k valueKind) isOrdered() bool {
@@ -1291,6 +1317,8 @@ type operand struct {
 	keyOf int
 	// nullPath is true when the operand follows a link that can be NULL.
 	nullPath bool
+	// fromLink is true when this operand traverses a declared LINK path.
+	fromLink bool
 }
 
 // alias returns a new alias.
@@ -1455,7 +1483,12 @@ func (g *IndexGen) linkOperand(src source) (operand, bool) {
 	} else {
 		chosen = pick(g.gen(), cands)
 	}
-	return g.follow(op, chosen), true
+	out := g.follow(op, chosen)
+	out.fromLink = true
+	if len(l.cols) >= 2 {
+		g.mark("composite_link")
+	}
+	return out, true
 }
 
 // operand returns an operand of the read src: a column of its own, or a
@@ -1603,6 +1636,9 @@ func (g *IndexGen) boolExpr(src source, subDepth, boolDepth int) pair {
 			// Composite PK-prefix BitmapPK predicate on multi-column PK tables.
 			tb := g.tables[src.table]
 			if len(tb.pkPlain) >= 2 {
+				if g.inOuterWhere {
+					g.mark("composite_pk_prefix")
+				}
 				k0 := strconv.Itoa(1 + g.r.IntN(max(1, int(g.tables[0].next))))
 				k1 := strconv.Itoa(1 + g.r.IntN(max(1, int(tb.next))))
 				p0 := cat(src.q, both("."+tb.pkPlain[0]+" = "+k0))
@@ -1621,14 +1657,38 @@ func (g *IndexGen) boolExpr(src source, subDepth, boolDepth int) pair {
 func (g *IndexGen) leafTerm(src source) pair {
 	// Occasionally emit short-circuit guarded non_null(...) predicates.
 	if g.r.IntN(16) == 0 {
+		g.mark("guarded_non_null")
 		if g.r.IntN(2) == 0 {
 			c := strconv.Itoa(g.r.IntN(5) - 1)
 			return cat(both("("), src.q, both(".b IS NOT NULL AND non_null("), src.q, both(".b) >= "+c+")"))
 		}
+		g.mark("nominal_scalar")
 		v := "CAST(" + g.gen().of(istrings) + " AS ig_str)"
 		return cat(both("("), src.q, both(".ns IS NULL OR non_null("), src.q, both(".ns) = "+v+")"))
 	}
+	// Occasionally emit Map(ig_str, ig_i64) lookup predicates on nmap.
+	if g.r.IntN(18) == 0 {
+		g.mark("nominal_map")
+		k := "CAST('" + g.gen().of(jsonKeys) + "' AS ig_str)"
+		lookup := cat(src.q, both(".nmap["+k+"]"))
+		switch g.r.IntN(3) {
+		case 0:
+			return cat(lookup, both(" IS NULL"))
+		case 1:
+			return cat(lookup, both(" IS NOT NULL"))
+		default:
+			return cat(lookup, both(" = CAST("+strconv.Itoa(g.r.IntN(5)-1)+" AS ig_i64)"))
+		}
+	}
 	op := g.operand(src)
+	if op.fromLink && g.inOuterWhere {
+		g.mark("cross_link_where")
+	}
+	if op.col.kind.isNominalScalar() {
+		g.mark("nominal_scalar")
+	} else if op.col.kind == nomIntsKind {
+		g.mark("nominal_array")
+	}
 	if op.col.kind.isArray() {
 		x := op.text
 		switch g.r.IntN(5) {
@@ -1675,11 +1735,17 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 	switch g.r.IntN(4) {
 	case 0:
 		// Explicit pk IN (<query>) (single PK id or leading composite PK k1/ck1).
+		if g.inOuterWhere {
+			g.mark("pk_in_subquery")
+		}
 		leadPK := tb.pkPlain[0]
 		z := g.alias()
 		other := g.r.IntN(len(g.tables))
 		sub := source{q: both(z), table: other, crossTenant: src.crossTenant}
+		prevOuter := g.inOuterWhere
+		g.inOuterWhere = false
 		subWhere := g.where(sub, depth)
+		g.inOuterWhere = prevOuter
 		if src.crossTenant {
 			subWhere = cat(subWhere, pair{" AND " + z + ".tenant_id = " + src.q[0] + ".tenant_id", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
 		}
@@ -1796,6 +1862,10 @@ func (g *IndexGen) linkProjectionItem(src source) (pair, bool) {
 	}
 	switch choice {
 	case 0:
+		g.mark("link_proj_pk_only")
+		if len(l.cols) >= 2 {
+			g.mark("composite_link")
+		}
 		// PK-only projection (exercises PK-only zero-lookup & partial-NULL short-circuit).
 		if len(targetTB.pkPlain) >= 2 {
 			idxSQL := src.q[0] + "." + l.linkName + ".(" + strings.Join(targetTB.pkPlain, ", ") + ")"
@@ -1811,12 +1881,20 @@ func (g *IndexGen) linkProjectionItem(src source) (pair, bool) {
 		plnSQL := wrapPlain("SELECT STRUCT(" + z + ".id AS id) FROM " + g.tableName(l.target)[1] + " AS " + z + " WHERE " + wherePlain)
 		return pair{idxSQL, plnSQL}, true
 	case 1:
+		g.mark("link_proj_alias")
+		if len(l.cols) >= 2 {
+			g.mark("composite_link")
+		}
 		// Multi-field with alias.
 		pk0 := targetTB.pkPlain[0]
 		idxSQL := src.q[0] + "." + l.linkName + ".(" + pk0 + ", a AS fa, s AS fs)"
 		plnSQL := wrapPlain("SELECT " + z + "." + pk0 + ", " + z + ".a AS fa, " + z + ".s AS fs FROM " + g.tableName(l.target)[1] + " AS " + z + " WHERE " + wherePlain)
 		return pair{idxSQL, plnSQL}, true
 	default:
+		g.mark("link_proj_nested")
+		if len(l.cols) >= 2 {
+			g.mark("composite_link")
+		}
 		// Nested multi-field projection x.(pk0, a AS fa, sub.(id, s AS ps)).
 		sub := &targetTB.links[0]
 		subTarget := g.tables[sub.target]
@@ -1845,16 +1923,18 @@ func (g *IndexGen) linkProjectionItem(src source) (pair, bool) {
 // a 2+-column scalar subquery, a guarded non_null(...), an ARRAY(SELECT ...),
 // or a correlated count(*) subquery.
 func (g *IndexGen) item(src source) pair {
-	switch g.r.IntN(10) {
+	switch g.r.IntN(11) {
 	case 0, 1:
 		if p, ok := g.linkProjectionItem(src); ok {
 			return p
 		}
 	case 2:
 		// Struct multi-field projection with Nullable(Struct) short-circuit.
+		g.mark("struct_proj")
 		return cat(src.q, both(".rec.(a, b AS bb)"))
 	case 3:
 		// 2+-column scalar subquery (0..1 rows -> Nullable(Struct)).
+		g.mark("multi_col_scalar_subquery")
 		z := g.alias()
 		other := g.r.IntN(len(g.tables))
 		sub := source{q: both(z), table: other, crossTenant: src.crossTenant}
@@ -1865,11 +1945,20 @@ func (g *IndexGen) item(src source) pair {
 		return cat(both("(SELECT "+z+".id, "+z+".a AS fa, "+z+".ns AS fns FROM "), g.tableName(other), both(" AS "+z+" WHERE "), subWhere, both(" ORDER BY "+z+".id LIMIT 1)"))
 	case 4:
 		// Guarded non_null(...) inside CASE short-circuit.
+		g.mark("guarded_non_null")
 		if g.r.IntN(2) == 0 {
 			return cat(both("CASE WHEN "), src.q, both(".b IS NOT NULL THEN non_null("), src.q, both(".b) ELSE 0 END"))
 		}
+		g.mark("nominal_scalar")
 		return cat(both("CASE WHEN "), src.q, both(".ns IS NOT NULL THEN non_null("), src.q, both(".ns) ELSE CAST('a' AS ig_str) END"))
 	case 5:
+		// Nominal Map(ig_str, ig_i64) projection or key lookup.
+		g.mark("nominal_map")
+		if g.r.IntN(2) == 0 {
+			return cat(src.q, both(".nmap"))
+		}
+		return cat(src.q, both(".nmap[CAST('"+g.gen().of(jsonKeys)+"' AS ig_str)]"))
+	case 6:
 		if child, ok := g.child(src); ok {
 			z := g.alias()
 			sub := source{q: both(z), table: child.table, crossTenant: src.crossTenant}
@@ -1908,6 +1997,7 @@ func (g *IndexGen) CrossTenantQuery() Twin {
 
 func (g *IndexGen) query(crossTenant bool) Twin {
 	g.names = 0
+	g.resetFeatures()
 	i := g.r.IntN(len(g.tables))
 	src := source{q: both("t"), table: i, crossTenant: crossTenant}
 	items := []pair{both("t.id")}
@@ -1922,10 +2012,12 @@ func (g *IndexGen) query(crossTenant bool) Twin {
 	// ORDER BY so UNIQUE direct lookup is exercised consistently across seeds.
 	if i == 0 && !crossTenant && g.r.IntN(6) == 0 {
 		q = cat(q, both(" WHERE t.u = "+strconv.Itoa(g.r.IntN(40))))
-		return Twin{Indexed: q[0], Plain: q[1], Ordered: false}
+		return Twin{Indexed: q[0], Plain: q[1], Ordered: false, Features: g.featureList()}
 	}
 	if g.r.IntN(6) > 0 {
+		g.inOuterWhere = true
 		q = cat(q, both(" WHERE "), g.where(src, 1))
+		g.inOuterWhere = false
 	}
 	ordered := false
 	if g.r.IntN(5) < 3 {
@@ -1964,7 +2056,7 @@ func (g *IndexGen) query(crossTenant bool) Twin {
 		}
 		ordered = true
 	}
-	return Twin{Indexed: q[0], Plain: q[1], Ordered: ordered}
+	return Twin{Indexed: q[0], Plain: q[1], Ordered: ordered, Features: g.featureList()}
 }
 
 // PaginatedTwin is a paginated query pair with unpaginated reference forms
@@ -1976,6 +2068,8 @@ type PaginatedTwin struct {
 	RefIndexed, RefPlain string
 	// SameOrder is true when Indexed and Plain share the same completed ORDER BY.
 	SameOrder bool
+	// Features lists the structured AST features emitted in Indexed.
+	Features []string
 }
 
 // PaginatedQuery returns a single-table SELECT with ORDER BY (and no LIMIT)
@@ -1986,6 +2080,7 @@ type PaginatedTwin struct {
 // STORED generated columns, and PK auto-completion.
 func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 	g.names = 0
+	g.resetFeatures()
 	i := g.r.IntN(len(g.tables))
 	tb := g.tables[i]
 	src := source{q: both("t"), table: i}
@@ -1995,7 +2090,9 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 	}
 	base := cat(both("SELECT "), joined(", ", items), both(" FROM "), g.tableName(i), both(" AS t"))
 	if g.r.IntN(6) > 0 {
+		g.inOuterWhere = true
 		base = cat(base, both(" WHERE "), g.where(src, 1))
+		g.inOuterWhere = false
 	}
 
 	var orderParts []pair
@@ -2022,12 +2119,17 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 	switch mode := g.r.IntN(10); {
 	case mode < 4 && len(tb.links) > 0:
 		// 1-hop cross-link ORDER BY s.<link>.<indexed_col or leading_pk_col>.
+		g.mark("cross_link_order_by")
 		l := &tb.links[g.r.IntN(len(tb.links))]
+		if len(l.cols) >= 2 {
+			g.mark("composite_link")
+		}
 		targetTB := g.tables[l.target]
 		op := g.linkStart(src, l)
 		var col icol
 		if g.r.IntN(3) == 0 {
 			// Target leading PK column (e.g. id on t0/t1, k1 on t4).
+			g.mark("cross_link_order_by_pk")
 			col = icol{name: targetTB.pkPlain[0], kind: intKind}
 		} else {
 			// Indexed ordered scalar/nominal column on target.
@@ -2138,6 +2240,7 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 		RefIndexed: refIdx,
 		RefPlain:   refPlain,
 		SameOrder:  tb.keyLink == "" || seenBare["id"],
+		Features:   g.featureList(),
 	}
 }
 

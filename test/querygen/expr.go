@@ -42,6 +42,9 @@ func (g *Gen) column(sc *scope, t *typ) (text string, ok bool) {
 	if refs[i].isLink {
 		g.hasLink = true
 	}
+	if refs[i].t.nominal != "" {
+		g.mark("query_nominal_type")
+	}
 	return refs[i].text, true
 }
 
@@ -154,6 +157,9 @@ func (g *Gen) keyCond(sc *scope) (string, bool) {
 	lead := pk.alias + "." + pk.cols[0]
 	if len(pk.cols) >= 2 && g.r.IntN(3) == 0 {
 		second := pk.alias + "." + pk.cols[1]
+		if g.inWhere {
+			g.mark("composite_pk_prefix")
+		}
 		return lead + " = " + v() + " AND " + second + " " + g.one("=", "<", "<=", ">", ">=") + " " + v(), true
 	}
 	switch g.r.IntN(6) {
@@ -166,6 +172,9 @@ func (g *Gen) keyCond(sc *scope) (string, bool) {
 	case 3:
 		if sc.level < maxLevel && !g.noSub {
 			sub := g.subquery(sc, shape{types: []*typ{int64Type}, limit: true})
+			if g.inWhere {
+				g.mark("pk_in_subquery")
+			}
 			return lead + " IN (" + sub + ")", true
 		}
 	case 4:
@@ -203,6 +212,7 @@ func (g *Gen) multiColScalarSubquery(sc *scope, st *typ) (string, bool) {
 		g.lifts = append(g.lifts, s)
 	}
 	g.lowest = min(saved, g.lowest)
+	g.mark("multi_col_scalar_subquery")
 	return s, true
 }
 
@@ -240,6 +250,7 @@ func (g *Gen) general(sc *scope, t *typ, depth int) (string, bool) {
 	case 4:
 		// Guarded non_null(c) inside CASE short-circuit.
 		if c, ok := g.nullableColumn(sc, t); ok {
+			g.mark("guarded_non_null")
 			return "CASE WHEN " + c.text + " IS NOT NULL THEN non_null(" + c.text + ") ELSE " + g.expr(sc, t, depth) + " END", true
 		}
 		return "", false
@@ -265,6 +276,7 @@ func (g *Gen) general(sc *scope, t *typ, depth int) (string, bool) {
 func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 	e := func(u *typ) string { return paren(g.expr(sc, u, depth)) }
 	if t.nominal != "" {
+		g.mark("query_nominal_type")
 		switch t.base() {
 		case nomInt64Type.base():
 			switch g.r.IntN(3) {
@@ -462,9 +474,24 @@ func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
 	g.hasLink = true
 	baseT := *r.t
 	baseT.null = false
+	if g.inWhere {
+		switch r.linkKind {
+		case linkPathNone:
+		case linkPathSingle:
+			g.mark("cross_link_where_single")
+		case linkPathComposite:
+			g.mark("cross_link_where_composite")
+		case linkPathMultiHop:
+			g.mark("cross_link_where_multihop")
+		}
+	}
 	switch g.r.IntN(4) {
 	case 0:
-		return r.text + g.one(" IS NULL", " IS NOT NULL"), true
+		op := g.one(" IS NULL", " IS NOT NULL")
+		if g.inWhere && op == " IS NULL" {
+			g.mark("cross_link_where_is_null")
+		}
+		return r.text + op, true
 	case 1:
 		op := "="
 		if baseT.ordered() {
@@ -472,6 +499,9 @@ func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
 		}
 		return paren(r.text + " " + op + " " + paren(g.expr(sc, &baseT, depth))), true
 	case 2:
+		if g.inWhere {
+			g.mark("cross_link_where_not")
+		}
 		return "NOT (" + r.text + " = " + paren(g.expr(sc, &baseT, depth)) + ")", true
 	default:
 		if depth > 0 {
@@ -548,6 +578,7 @@ func (g *Gen) pred(sc *scope, depth int) string {
 		case n < 20:
 			// Short-circuit guarded non_null(...) predicate.
 			if c, ok := g.nullableColumn(sc, nil); ok {
+				g.mark("guarded_non_null")
 				baseT := *c.t
 				baseT.null = false
 				op := "="

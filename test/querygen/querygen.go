@@ -16,7 +16,9 @@
 package querygen
 
 import (
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -44,6 +46,28 @@ type Gen struct {
 	// hasLink is true when the current query traverses any table LINK path or
 	// LINK projection, preventing table-in-WITH rewrites (CTEs have no LINKs).
 	hasLink bool
+	// inWith is true while generating WITH CTE bodies; inWhere is true while
+	// generating top-level WHERE predicates. features records exact AST
+	// features emitted in the main query.
+	inWith   bool
+	inWhere  bool
+	features map[string]bool
+}
+
+// mark records a structured AST feature emitted in the main query.
+func (g *Gen) mark(feat string) {
+	if g.inWith {
+		return
+	}
+	if g.features == nil {
+		g.features = map[string]bool{}
+	}
+	g.features[feat] = true
+}
+
+// featureList returns the sorted structured features recorded for the last query.
+func (g *Gen) featureList() []string {
+	return slices.Sorted(maps.Keys(g.features))
 }
 
 // New returns a Gen that takes its choices from r.

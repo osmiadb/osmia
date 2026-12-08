@@ -33,12 +33,23 @@ type pkBinding struct {
 	cols  []string
 }
 
-// ref is a column that an expression reads: its text, its type, and whether it
-// traverses a table LINK path.
+// linkPathKind classifies the shape of a LINK path ref.
+type linkPathKind uint8
+
+const (
+	linkPathNone linkPathKind = iota
+	linkPathSingle
+	linkPathComposite
+	linkPathMultiHop
+)
+
+// ref is a column that an expression reads: its text, its type, and its LINK
+// path classification.
 type ref struct {
-	text   string
-	t      *typ
-	isLink bool
+	text     string
+	t        *typ
+	isLink   bool
+	linkKind linkPathKind
 }
 
 // fromItem is an item of FROM. The second item is unnest after a comma,
@@ -235,11 +246,16 @@ func (g *Gen) core(outer *scope, sh shape) *selectCore {
 		s.from = append(s.from, g.fromItem(sc, i, sh.tables || sh.one, with))
 	}
 	if outer != nil && g.r.IntN(3) > 0 || outer == nil && g.r.IntN(2) == 0 {
+		prevWhere := g.inWhere
+		if outer == nil {
+			g.inWhere = true
+		}
 		s.where = g.pred(sc, 2)
 		// A condition on a key narrows the range of a read.
 		if k, ok := g.keyCond(sc); ok && g.r.IntN(2) == 0 {
 			s.where = and(k, s.where)
 		}
+		g.inWhere = prevWhere
 	}
 	types := sh.types
 	if types == nil {
@@ -299,6 +315,7 @@ func (g *Gen) linkProjection(sc *scope) (string, *typ, bool) {
 	}
 	switch choice {
 	case 0:
+		g.mark("link_proj_pk_only")
 		for _, pk := range lb.target.pk {
 			parts = append(parts, pk)
 			fields = append(fields, field{name: pk, t: int64Type})
@@ -307,14 +324,17 @@ func (g *Gen) linkProjection(sc *scope) (string, *typ, bool) {
 		parts = append(parts, lb.target.pk[0])
 		fields = append(fields, field{name: lb.target.pk[0], t: int64Type})
 		if len(scalarCols) > 0 {
+			g.mark("link_proj_alias")
 			c := pick(g, scalarCols)
 			parts = append(parts, c.name+" AS f1")
 			fields = append(fields, field{name: "f1", t: c.t})
 		}
 	case 2:
+		g.mark("link_proj_nested")
 		parts = append(parts, lb.target.pk[0])
 		fields = append(fields, field{name: lb.target.pk[0], t: int64Type})
 		if len(scalarCols) > 0 {
+			g.mark("link_proj_alias")
 			c := pick(g, scalarCols)
 			parts = append(parts, c.name+" AS f1")
 			fields = append(fields, field{name: "f1", t: c.t})
@@ -356,6 +376,7 @@ func (g *Gen) structProjection(sc *scope) (string, *typ, bool) {
 		return "", nil, false
 	}
 	r := pick(g, structs)
+	g.mark("struct_proj")
 	f0, f1 := r.t.fields[0], r.t.fields[1]
 	st := &typ{
 		kind: kindStruct,
@@ -417,29 +438,33 @@ func (g *Gen) fromItem(sc *scope, i int, tables, with bool) fromItem {
 		for _, c := range tb.extra {
 			f.cols = append(f.cols, ref{text: f.alias + "." + c.name, t: c.t})
 		}
-		addLinkPaths := func(prefix string, target *table, null bool) {
+		addLinkPaths := func(prefix string, target *table, null bool, lk linkPathKind) {
 			pkTyp := int64Type
 			if null {
 				pkTyp = nullable(int64Type)
 			}
 			for _, pk := range target.pk {
-				f.cols = append(f.cols, ref{text: prefix + "." + pk, t: pkTyp, isLink: true})
+				f.cols = append(f.cols, ref{text: prefix + "." + pk, t: pkTyp, isLink: true, linkKind: lk})
 			}
 			for _, c := range target.cols {
 				t := c.t
 				if null && t.holdsNull() {
 					t = nullable(t)
 				}
-				f.cols = append(f.cols, ref{text: prefix + "." + c.name, t: t, isLink: true})
+				f.cols = append(f.cols, ref{text: prefix + "." + c.name, t: t, isLink: true, linkKind: lk})
 			}
 		}
 		for _, l := range tb.links {
 			p := f.alias + "." + l.name
 			sc.links = append(sc.links, linkBinding{path: p, target: l.target, null: l.null})
-			addLinkPaths(p, l.target, l.null)
+			lk := linkPathSingle
+			if len(l.cols) >= 2 {
+				lk = linkPathComposite
+			}
+			addLinkPaths(p, l.target, l.null, lk)
 			// Also add 2-hop link paths (e.g. t2.ml.p.*).
 			for _, l2 := range l.target.links {
-				addLinkPaths(p+"."+l2.name, l2.target, l.null || l2.null)
+				addLinkPaths(p+"."+l2.name, l2.target, l.null || l2.null, linkPathMultiHop)
 			}
 		}
 	case n < 8:
@@ -495,7 +520,12 @@ func (g *Gen) withQueries() []*withQuery {
 // subqueries to lift.
 func (g *Gen) start() []*withQuery {
 	g.names, g.lifts, g.withs, g.hasLink = 0, nil, nil, false
-	return g.withQueries()
+	g.features = map[string]bool{}
+	g.inWhere = false
+	g.inWith = true
+	ws := g.withQueries()
+	g.inWith = false
+	return ws
 }
 
 // top returns a query of one SELECT of the shape sh, with queries of WITH

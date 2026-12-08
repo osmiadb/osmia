@@ -34,7 +34,7 @@ CREATE CONSUMER email_worker ON async_jobs (
 
 * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
 * 一時的な Consumer は持たない。その場で中身を見るときは、[Stream を読む](streams.ja.md#stream-を読む)を使う。
-* `ALTER CONSUMER` で変更できるのは、`ack_wait`、`max_deliver`、`retry_delay_min`、`retry_delay_max`、`max_inflight_per_tenant`、`dead_letter_max_age`、`dead_letter_max_size` とする。`filter` を変更したい場合は Consumer を作り直す。`start_at` は作成時にだけ意味を持つ。
+* `ALTER CONSUMER` で変更できるのは、`filter`、`ack_wait`、`max_deliver`、`retry_delay_min`、`retry_delay_max`、`max_inflight_per_tenant`、`dead_letter_max_age`、`dead_letter_max_size` とする。購読する Stream は変えられない。`start_at` は作成時にだけ意味を持つ。
 * 既定値は、無設定で安全に運用できることを基準に決める（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
   * `start_at = 'LATEST'`：既存の Stream へ新しく Consumer を追加したときに、過去のイベントが一気に配信されるのを防ぐ。
   * `max_deliver = 20`（既定のバックオフと合わせて約 1 時間）：依存先の短時間障害や対応開始までの間にイベントを DLQ へ落とさず自動回復させる。回復見込みのない失敗はワーカーが `TERM` で明示的に DLQ へ送る。
@@ -43,7 +43,10 @@ CREATE CONSUMER email_worker ON async_jobs (
 ### フィルタ
 
 * フィルタのワイルドカードは、`*` がちょうど 1 階層に、`#` が 0 階層以上に一致する（AMQP トピックの記法）。たとえば `email.#` は、`email` と `email.send.welcome` の両方に一致する。
-* `'WORKQUEUE'` の Stream では、ワイルドカードを含めてフィルタが重なる Consumer を作れない。
+* `'WORKQUEUE'` の Stream では、`CREATE CONSUMER` でも `ALTER CONSUMER` でも、ワイルドカードを含めて他の Consumer とフィルタが重なる指定はできない（`INVALID_REQUEST`）。
+* `ALTER CONSUMER` で `filter` を変えたとき、まだ見えていないイベントは、見えるようになる時点で新しいフィルタで判定する。すでに配信中・再配信待ち・DLQ にあるイベントと、[`REDRIVE`](#再投入) で待機に戻したイベントは、そのままその Consumer に残り、完了するか DLQ に移るまで処理される。
+* `'LIMITS'` の Stream で `filter` を変えたとき、待機のイベント（`REDRIVE` で戻したものを除く）のうち新しいフィルタに一致しないものは、待機から外れて完了になる（Stream のイベントは消えない）。変更より前に見えていたイベントのうち変更前のフィルタに一致していなかったものは、自動では待機に入らない（過去の保持イベントを新しいフィルタで受け取り直すには [`SEEK`](#seek) を使う）。
+* `'WORKQUEUE'` の Stream で `filter` を変えたとき、待機のイベント（`REDRIVE` で戻したものを除く）のうち新しいフィルタに一致しないものは待機から外れ、その時点でフィルタが一致する他の Consumer があればその待機に、なければどの Consumer のフィルタにも一致しないイベントに戻る。どの Consumer のフィルタにも一致せず Stream に残っていた見えているイベントのうち新しいフィルタに一致するものは、元の `visible_at` と `seq` の順で待機に入る。`DROP CONSUMER` で Consumer を削除したときも、`REDRIVE` で戻したものを除く未処理のイベントは、同じ規則で他の Consumer の待機または一致しないイベントに移る（`REDRIVE` で戻したイベントは DLQ とともに消える）。
 
 ## イベントの状態
 
@@ -54,7 +57,7 @@ Consumer は、受け取る対象のイベントごとに、次の状態のど�
 | 待機 | 見えるようになり、配信を待っている |
 | 配信中 | ワーカーに配信され、決着を待っている |
 | 再配信待ち | `NAK` されたか、期限が切れて、次の配信を待っている |
-| 完了 | `ACK` されたか、`SEEK` で飛ばされた。配信しない |
+| 完了 | `ACK` されたか、`SEEK` で飛ばされたか、`'LIMITS'` の Stream で `filter` の変更により待機から外れた。配信しない |
 | DLQ | DLQ に移った |
 
 * 「処理中」は、配信中と再配信待ちを合わせたものである。
@@ -71,7 +74,8 @@ Consumer は、受け取る対象のイベントごとに、次の状態のど�
 | `NAK`、または `ack_wait` の期限切れ | 配信中から、再配信待ちになる。配信回数が `max_deliver` に達していれば、DLQ になる |
 | `TERM` | 配信中から、DLQ になる |
 | `REDRIVE` | DLQ から、待機になる。配信回数を 0 に戻す |
-| `SEEK` | 指定した位置より前のイベントは完了に、位置以降のイベントは待機になる。DLQ のイベントは変わらない |
+| `SEEK` | 指定した位置より前のイベントは完了に、位置以降のイベントのうちその時点のフィルタに一致するものは待機になる。DLQ のイベントは変わらない |
+| `ALTER CONSUMER` による `filter` の変更 | 配信中・再配信待ち・DLQ のイベントと、`REDRIVE` で戻した待機のイベントは変わらない。その他の待機のイベントと、`'WORKQUEUE'` の一致していなかったイベントは、[フィルタ](#フィルタ)の規則で移る |
 | 保持の上限による削除（`max_age`、`DROP_OLDEST`） | DLQ 以外のイベントが、状態ごとなくなる |
 | DLQ の上限による削除（`dead_letter_max_age`、`dead_letter_max_size`） | DLQ のイベントが、状態ごとなくなる |
 | `DELETE FROM dead_letters()`（[削除](#削除)） | DLQ のイベントが、状態ごとなくなる |
@@ -116,7 +120,7 @@ Consumer は、受け取る対象のイベントごとに、次の状態のど�
 * `NAK` されたイベントは、完了するか DLQ に移るまで、その順序キーだけを止める。
 * イベントが DLQ に移ったら、その順序キーの後続イベントの配信を再開する。1 件の不正なイベントでその順序キーの配信全体が止まり続けるのを防ぐためであり、後続を止める設定は持たない。
   * 1 件を飛ばすと後続を正しく処理できない場合は、業務更新および決着と同じトランザクション内で `dead_letters()` に同じ順序キーのイベントがあるかを確認し、あれば後続も `TERM` で DLQ に移す。原因の修正後に `REDRIVE ... WHERE ordering_key = ?` でまとめて戻すと、元の `seq` 順で処理し直される。
-* 時刻指定のイベントは、見えるようになった時点でその順序キーの待ち行列に並ぶ。再投入したイベントは、その順序キーの待ち行列の最後に並ぶ。
+* 時刻指定のイベントは、見えるようになった時点でその順序キーの待ち行列に並ぶ。`'WORKQUEUE'` の Stream で `filter` の変更や他の Consumer の削除により待機に入ったイベントは、元の `visible_at` と `seq` の位置に並ぶ（それより新しいイベントがすでに配信済みであっても巻き戻さず、同じ順序キーで処理中のイベントがあればその決着を待つ）。再投入したイベントは、その順序キーの待ち行列の最後に並ぶ。
 * `SEEK` すると、巻き戻した範囲のイベントを順序キーごとに再び順番に配信する。
 * テナントのすべてのイベントを一列に処理したい場合は、順序キーではなく `max_inflight_per_tenant = 1` を使う。
 
@@ -191,7 +195,7 @@ COMMIT;
 ```
 
 * **対象の選択：** `WHERE` には `dead_letters()` と同じ列を使った条件（サブクエリを含む）を書く。`WHERE` を省略すると全件を対象とする。`LIMIT` を指定すると `dead_lettered_at` の古い順にその件数までを戻す。戻した件数を返し、[`assert`](sql.ja.md#assert) で検証できる。事前の確認には同じ条件で `SELECT count(*) FROM dead_letters(<consumer>) WHERE ...` を使う。
-* **移動と状態のリセット：** コミット時に DLQ から待ち行列へ移動する（コピーではなく移動。アボート時は DLQ に残る）。その Consumer にだけ配信され、`'LIMITS'` Stream の他 Consumer には配信されない。`deliver_count` は 0 に戻し、`redrive_count` は数え続ける。`event_id` と `seq` は変わらず、`receipt` は配信のたびに新しくなる。
+* **移動と状態のリセット：** コミット時に DLQ から待ち行列へ移動する（コピーではなく移動。アボート時は DLQ に残る）。現在の `filter` に一致しない `TYPE` のイベントも再投入できる。その Consumer にだけ配信され、`'LIMITS'` Stream の他 Consumer には配信されない。`deliver_count` は 0 に戻し、`redrive_count` は数え続ける。`event_id` と `seq` は変わらず、`receipt` は配信のたびに新しくなる。
 * **並び順と保持：** コミット時点で見えるようになったものとして、そのテナントの待ち行列（順序キーがあればその待ち行列）の末尾に並べる。同じ文で戻したイベントどうしは、テナントごとに `seq` 順に並べる。再投入したイベントにも `max_inflight_per_tenant` を適用する。再投入したイベントは、完了するか DLQ に移るまで保持する（Stream の `max_age` を過ぎたイベントや `'WORKQUEUE'` の Consumer でも再投入できる）。
 * **テナントとトランザクション：** 対象と、要る権限は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。他の DML や `EMIT` と原子的に確定できる。トランザクションの上限を超える場合は `TX_TOO_LARGE` となり、`LIMIT` 付きで戻した件数が 0 になるまで繰り返す。
 * **配信の速さ：** 再投入に専用のレート制限は設けない。再投入したイベントの配信速度は、通常の配信と同じくワーカーのクレジットと `max_inflight_per_tenant` で制御する。
@@ -214,7 +218,7 @@ DELETE FROM dead_letters(email_worker)
 * `LIMIT` を指定すると、`dead_lettered_at` の古い順に、その件数までを消す（[再投入](#再投入)の `LIMIT` と同じ）。
 * 対象になるイベントの範囲と、要る権限は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
 * コミットしたときに消える。他の DML や `EMIT` と、同じトランザクションで確定できる。
-* 消したイベントは、`REDRIVE` で戻せない。その Consumer には、配信しない。ただし、`'LIMITS'` の Stream にイベントが残っている場合は、`SEEK` で巻き戻すと、再び配信の対象になる。DLQ の上限によって削除されたイベントも、同じである。
+* 消したイベントは、`REDRIVE` で戻せない。その Consumer には、配信しない。ただし、`'LIMITS'` の Stream にイベントが残っており、その時点の `filter` に一致する場合は、`SEEK` で巻き戻すと、再び配信の対象になる。DLQ の上限によって削除されたイベントも、同じである。
 * 消した件数を返す（[文の結果](sql.ja.md#文の結果)）。
 * 消す量は、トランザクションの書き込みの上限に数える。上限を超える場合は、`LIMIT` 付きで、消した件数が 0 になるまで繰り返す。
 * `DELETE` を書けるのは、`dead_letters()` だけである。`FROM <stream>` と `scheduled_events()` には、書けない。まだ見えていないイベントを取り消すには、[`CANCEL`](streams.ja.md#cancel) を使う。
@@ -241,6 +245,7 @@ SEEK CONSUMER billing_projector TO SEQ 12345;
 | `TO TIMESTAMP` | `visible_at` がその時刻以降のイベントから受け取り直す |
 | `TO SEQ` | `seq` がその値以上のイベントから受け取り直す |
 
+* 受け取り直す対象は、その時点の `filter` に一致するイベントである（[フィルタ](#フィルタ)）。
 * 対象と、要る権限は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。対象でないテナントの配信には影響しない。
 * `SEEK` を実行すると、対象のテナントで配信中だったイベントの `receipt` は、すぐに無効になる（[`receipt`](#receipt)）。対象のテナントで処理中だったイベントは、`max_inflight_per_tenant` の数からすぐに外れる。
 * `SEEK` は、DLQ のイベントには影響しない。巻き戻した範囲に DLQ のイベントがあっても、再配信しない。戻すには [`REDRIVE`](#再投入) を使う。

@@ -172,7 +172,8 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | `NULL` を許さず、既定値も、生成の式も、`AUTO_INCREMENT` も持たない列の追加 | 止まる。足す文が、ないためである |
 
 * どの操作がすぐ終わり、どの操作がジョブになるかは、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。
-* 変える文がない属性とは、主キー、`TENANT KEY`、`SHARED`、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Stream の `retention`、Consumer の `filter` と購読する Stream、Schedule の発行先 Stream である。
+* 変える文がない属性とは、主キー、`TENANT KEY`、`SHARED`、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Stream の `retention`、Consumer が購読する Stream、Schedule の発行先 Stream である。
+* `'WORKQUEUE'` の Stream の Consumer について、同じファイルの中で `ALTER CONSUMER` や `CREATE CONSUMER` が複数ある場合、`diff` は途中の状態でフィルタが重ならない順に文を並べる（[フィルタ](consumers.ja.md#フィルタ)）。どの順でも重なりを避けられない場合（2 つの Consumer の間でフィルタを入れ替える場合や、ジョブより後のファイルで消す Consumer と重なる場合）は、止まる（[段階に分ける変更](#段階に分ける変更)）。
 * 名前が同じで定義が違うリンクや制約を、消して作り直す文は、書かない。作るジョブが終わるまで、リンクや制約がない状態になるためである。ジョブが失敗すると、ないまま残る。
   * 新しい名前を付けると、`diff` は、新しいものを作る文を先に、古いものを消す文を最後に書く。
 * 同じ `diff` で作るテーブルの索引とリンクは、`CREATE TABLE`（または `CREATE APPEND ONLY TABLE`）の中に直接書く（新しいテーブルどうしが互いに `LINK` で指し合う場合は、循環を切る側のリンクを同じファイルの `ALTER TABLE ... ADD LINK` で書く）。

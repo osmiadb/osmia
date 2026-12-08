@@ -64,6 +64,10 @@ type View struct {
 // state before the first entry.
 func (v *View) LSN() logentry.LSN { return v.record.lsn }
 
+// LeaderTime returns the leader time of the entry whose state v reads, or the
+// zero time for the empty state before the first entry.
+func (v *View) LeaderTime() time.Time { return v.record.leaderTime }
+
 // CatalogVersion returns the catalog version of the state that v reads: the
 // LSN of the last entry up to LSN that wrote or deleted a key of a kind of
 // the catalog. v reads it from the same applied record as LSN, so two Views
@@ -231,10 +235,9 @@ type Views struct {
 	durable logentry.LSN
 	// pins holds the number of the open Views that hold each LSN.
 	pins map[logentry.LSN]int
-	// onBroken is OnBroken of the options of the Table / State layer, and
-	// broken makes the Views call it once.
+	// onBroken is the unified broken-store callback shared across the three
+	// layers behind one sync.Once.
 	onBroken func(error)
-	broken   sync.Once
 	// published is the last LSN that the Machine published, leaderTime is
 	// the leader time of the entry at that LSN, and catalog is the catalog
 	// version at that LSN.
@@ -302,7 +305,7 @@ func (v *Views) flushed() {
 		err = v.reclaim()
 	}
 	if err != nil && v.onBroken != nil {
-		v.broken.Do(func() { v.onBroken(err) })
+		v.onBroken(err)
 	}
 }
 
@@ -321,8 +324,13 @@ func (v *Views) reclaim() error {
 	if streams == nil || stopped != nil {
 		return nil
 	}
+	commitStage(StageBeforeStreamReclaim)
 	if err := streams.Reclaim(durable, minOpen); err != nil {
-		return fmt.Errorf("remove the files of the stream layer that the state no longer names: %w", err)
+		err = fmt.Errorf("remove the files of the stream layer that the state no longer names: %w", err)
+		if !errors.Is(err, stream.ErrClosed) && v.onBroken != nil {
+			v.onBroken(err)
+		}
+		return err
 	}
 	return nil
 }

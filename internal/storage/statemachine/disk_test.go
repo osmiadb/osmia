@@ -6,15 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 // errDisk is the error of the disk in the tests of failures.
@@ -250,4 +254,192 @@ func checkStart(t *testing.T, disk vfs.FS, checkpointed bool, digests []statemac
 		return fmt.Errorf("after the rest of the history from LSN %d, the digest is %s, want %s", n, got, want)
 	}
 	return nil
+}
+
+// TestViewCloseStreamReclaimFailureCallsOnBroken checks that when View.Close
+// unpins an LSN and triggers a stream segment unlink or <50% compaction that
+// fails, the unified OnBroken callback fires once immediately, even when only
+// Tables.OnBroken was provided.
+func TestViewCloseStreamReclaimFailureCallsOnBroken(t *testing.T) {
+	cases := []struct {
+		name   string
+		delete logentry.Mutation
+		suffix string
+	}{
+		{
+			name:   "retired segment unlink",
+			delete: deleteEvents(1, 0, 2),
+			suffix: "-00000000.seg",
+		},
+		{
+			name:   "compaction temp create",
+			delete: deleteEvents(1, 0, 3),
+			suffix: ".tmp",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var failing atomic.Bool
+				fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, path string) error {
+					if failing.Load() && class == vfs.ClassWrite && strings.HasPrefix(path, "state/streams/") && strings.HasSuffix(path, tc.suffix) {
+						return errDisk
+					}
+					return nil
+				})
+				var mu sync.Mutex
+				var broken []error
+				onBroken := func(err error) {
+					mu.Lock()
+					broken = append(broken, err)
+					mu.Unlock()
+				}
+				// SegmentSize 120 holds 4 events of 2 bytes (32 + 4*18 = 104 <= 120),
+				// so 6 events span 2 segments; deleting 3 of 4 in seg 0 triggers <50%
+				// compaction, and deleting all 4 retires seg 0.
+				segSize := int64(120)
+				if tc.name == "retired segment unlink" {
+					segSize = smallSegments
+				}
+				m, err := statemachine.Open(fsys, "state", statemachine.Options{
+					Tables:            kv.Options{Clock: clock.Real{}, OnBroken: onBroken},
+					StreamSegmentSize: segSize,
+				})
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				defer func() { _ = m.Close() }()
+
+				if tc.name == "retired segment unlink" {
+					applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3")}})
+				} else {
+					applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3", "e4", "e5")}})
+				}
+				checkpointAndWait(t, m)
+
+				// Pin a View before the delete so Checkpoint 2 cannot reclaim seg 0.
+				v := view(t, m)
+				applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{tc.delete}})
+				checkpointAndWait(t, m)
+
+				// Arm the disk fault, then close the View to trigger Views.reclaim().
+				failing.Store(true)
+				closeErr := v.Close()
+				if !errors.Is(closeErr, errDisk) || !errors.Is(closeErr, diskerr.ErrWriteFailed) {
+					t.Fatalf("View.Close returned %v, want %v with ErrWriteFailed", closeErr, errDisk)
+				}
+				mu.Lock()
+				got := append([]error(nil), broken...)
+				mu.Unlock()
+				if len(got) != 1 || !errors.Is(got[0], errDisk) {
+					t.Fatalf("OnBroken calls = %v, want 1 call with %v", got, errDisk)
+				}
+			})
+		})
+	}
+}
+
+// TestOnBrokenUnifiedAcrossAllThreeStores verifies that fatal errors across
+// KV, Stream, and Columnar fire OnBroken at most once, even when only
+// Tables.OnBroken is set or when explicit per-store callbacks are set.
+func TestOnBrokenUnifiedAcrossAllThreeStores(t *testing.T) {
+	t.Run("stream read corruption with only Tables.OnBroken", func(t *testing.T) {
+		mem := vfs.NewMem()
+		var mu sync.Mutex
+		var broken []error
+		m, err := statemachine.Open(mem, "state", statemachine.Options{
+			Tables:            kv.Options{Clock: clock.Real{}, OnBroken: func(err error) { mu.Lock(); broken = append(broken, err); mu.Unlock() }},
+			StreamSegmentSize: smallSegments,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = m.Close() }()
+		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "e0", "e1")}})
+		f, err := mem.OpenReadWrite("state/streams/00000000000000000001/00000000000000000000-00000000.seg")
+		if err != nil {
+			t.Fatalf("OpenReadWrite: %v", err)
+		}
+		if _, err := f.WriteAt([]byte("X"), 32+12); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+		_ = f.Close()
+
+		v := view(t, m)
+		defer func() { _ = v.Close() }()
+		if _, err := v.StreamEvent(1, 0); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Fatalf("StreamEvent = %v, want ErrDataCorrupted", err)
+		}
+		mu.Lock()
+		got := append([]error(nil), broken...)
+		mu.Unlock()
+		if len(got) != 1 || !errors.Is(got[0], diskerr.ErrDataCorrupted) {
+			t.Fatalf("OnBroken = %v, want 1 call with ErrDataCorrupted", got)
+		}
+	})
+
+	t.Run("columnar corruption with only Tables.OnBroken", func(t *testing.T) {
+		mem := vfs.NewMem()
+		var mu sync.Mutex
+		var broken []error
+		m, err := statemachine.Open(mem, "state", statemachine.Options{
+			Tables: kv.Options{Clock: clock.Real{}, OnBroken: func(err error) { mu.Lock(); broken = append(broken, err); mu.Unlock() }},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = m.Close() }()
+		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}})
+		if err := m.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		names, err := mem.List("state/columnar")
+		if err != nil || len(names) == 0 {
+			t.Fatalf("List state/columnar = %v, %v", names, err)
+		}
+		if err := mem.Remove("state/columnar/" + names[0]); err != nil {
+			t.Fatalf("Remove: %v", err)
+		}
+		v := view(t, m)
+		defer func() { _ = v.Close() }()
+		err = v.Columnar().Scan(7, columnar.ScanOptions{}, func(columnar.Row) error { return nil })
+		if !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Fatalf("Columnar.Scan = %v, want ErrDataCorrupted", err)
+		}
+		mu.Lock()
+		got := append([]error(nil), broken...)
+		mu.Unlock()
+		if len(got) != 1 || !errors.Is(got[0], diskerr.ErrDataCorrupted) {
+			t.Fatalf("OnBroken = %v, want 1 call with ErrDataCorrupted", got)
+		}
+	})
+
+	t.Run("cascading beforeFlush failure fires OnBroken once", func(t *testing.T) {
+		var failing atomic.Bool
+		fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, path string) error {
+			if failing.Load() && class == vfs.ClassSync && strings.HasPrefix(path, "state/streams/") {
+				return errDisk
+			}
+			return nil
+		})
+		var calls atomic.Int32
+		onBroken := func(error) { calls.Add(1) }
+		m, err := statemachine.Open(fsys, "state", statemachine.Options{
+			Tables:   kv.Options{Clock: clock.Real{}, OnBroken: onBroken},
+			Streams:  stream.Options{OnBroken: onBroken},
+			Columnar: columnar.Options{OnBroken: onBroken},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = m.Close() }()
+		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "e0")}})
+		failing.Store(true)
+		if err := m.Checkpoint(); !errors.Is(err, errDisk) {
+			t.Fatalf("Checkpoint = %v, want %v", err, errDisk)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("OnBroken called %d times on cascading stream+kv break, want 1", got)
+		}
+	})
 }

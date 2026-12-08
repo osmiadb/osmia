@@ -125,8 +125,9 @@ func (w *partWriter) finish(sync bool) (PartInfo, error) {
 	w.info.Size = int64(w.off)
 	if sync {
 		if err := w.f.Sync(); err != nil {
+			err = w.s.fail(diskerr.WriteFailed(fmt.Errorf("sync a part in %s: %w", w.s.dir, err)))
 			w.abort()
-			return PartInfo{}, w.s.fail(diskerr.WriteFailed(fmt.Errorf("sync a part in %s: %w", w.s.dir, err)))
+			return PartInfo{}, err
 		}
 	}
 	if err := w.s.install(w, sync); err != nil {
@@ -135,10 +136,13 @@ func (w *partWriter) finish(sync bool) (PartInfo, error) {
 	return w.info, nil
 }
 
-// abort closes and removes the file of w.
+// abort closes the file of w, and removes the temporary file when the Store
+// is not broken.
 func (w *partWriter) abort() {
 	_ = w.f.Close()
-	_ = w.s.fs.Remove(w.tmp)
+	if !w.s.isBroken() {
+		_ = w.s.fs.Remove(w.tmp)
+	}
 }
 
 // install renames the file of w to its name, and reserves the name until
@@ -181,16 +185,36 @@ func (s *Store) install(w *partWriter, sync bool) error {
 	return nil
 }
 
-// unreserve ends the reservations of the names of parts that install made.
-func (s *Store) unreserve(parts []PartInfo) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// unreserveLocked ends the reservations of the names of parts that install
+// made, and reports whether any reservation count reached zero. The caller
+// holds mu.
+func (s *Store) unreserveLocked(parts []PartInfo) bool {
+	dropped := false
 	for _, p := range parts {
 		name := p.Name()
 		s.reserved[name]--
 		if s.reserved[name] <= 0 {
 			delete(s.reserved, name)
+			dropped = true
 		}
+	}
+	return dropped
+}
+
+// unreserve ends the reservations of the names of parts that install made,
+// and removes pending files whose last reservation just ended.
+func (s *Store) unreserve(parts []PartInfo) {
+	if len(parts) == 0 {
+		return
+	}
+	s.mu.Lock()
+	var err error
+	if s.unreserveLocked(parts) && len(s.pending) > 0 {
+		err = s.unlinkLocked()
+	}
+	s.mu.Unlock()
+	if err != nil {
+		s.report()
 	}
 }
 

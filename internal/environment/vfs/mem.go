@@ -39,6 +39,9 @@ type node struct {
 	entries map[string]*node
 	// data holds the data of a file.
 	data []byte
+	// shared reports that data shares its backing array copy-on-write with
+	// another Mem.
+	shared bool
 }
 
 // NewMem returns an empty disk in memory.
@@ -366,9 +369,55 @@ func (m *Mem) Statfs(name string) (DiskSpace, error) {
 	return DiskSpace{Total: math.MaxUint64, Used: used, Avail: math.MaxUint64 - used}, nil
 }
 
+// Clone returns a copy of m with the same files, directories, and node numbers.
+// The copy has no open files, no locks, and records nothing. File contents are
+// shared copy-on-write until a write or truncate mutates a file.
+func (m *Mem) Clone() *Mem {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.clone()
+}
+
+// clone returns a copy of the tree of m, with the same node numbers. The copy
+// has no locks and records nothing. The caller holds m.mu.
+func (m *Mem) clone() *Mem {
+	copies := map[*node]*node{}
+	var cp func(n *node) *node
+	cp = func(n *node) *node {
+		if c, ok := copies[n]; ok {
+			return c
+		}
+		c := &node{id: n.id, dir: n.dir}
+		if !n.dir && len(n.data) > 0 {
+			n.shared = true
+			c.data = n.data
+			c.shared = true
+		}
+		copies[n] = c
+		if n.dir {
+			c.entries = make(map[string]*node, len(n.entries))
+			for name, child := range n.entries {
+				c.entries[name] = cp(child)
+			}
+		}
+		return c
+	}
+	return &Mem{root: cp(m.root), nextID: m.nextID, locked: map[*node]bool{}}
+}
+
+// unshare copies n.data before a mutation when another Mem shares its backing
+// array.
+func (n *node) unshare() {
+	if n.shared {
+		n.data = slices.Clone(n.data)
+		n.shared = false
+	}
+}
+
 // writeAt writes p to the file n at off. The file grows with zero bytes up to
 // off when it is shorter.
 func (n *node) writeAt(p []byte, off int64) {
+	n.unshare()
 	if end := off + int64(len(p)); end > int64(len(n.data)) {
 		n.data = append(n.data, make([]byte, end-int64(len(n.data)))...)
 	}
@@ -377,6 +426,7 @@ func (n *node) writeAt(p []byte, off int64) {
 
 // truncate changes the size of the file n to size.
 func (n *node) truncate(size int64) {
+	n.unshare()
 	if size <= int64(len(n.data)) {
 		n.data = n.data[:size:size]
 		return

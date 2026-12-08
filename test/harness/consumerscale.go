@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -40,6 +41,15 @@ import (
 // key of its own: scaleActiveTenants tenants on the first node, and ten times
 // as many on the second, and the measure is the growth of the live heap.
 //
+// Two readings of the live heap on one node agree to a few bytes, but two
+// nodes of the same work differ: a node keeps the memory of the most that
+// its maps and buffers held, which depends on the order of the work of its
+// goroutines, and the first node of a process finds less memory of the
+// process allocated before it. Now and then one node holds hundreds of KiB
+// more than the others. So MeasureConsumerMemory measures the four nodes
+// scaleRounds times, a round of the four after another, and a measure is the
+// median of its rounds, which no single node decides.
+//
 // MeasureConsumerDisk emits events to a 'WORKQUEUE' Stream and to a 'LIMITS'
 // Stream with max_age round after round, ACKs them in a random order, TERMs
 // some of them into DLQs with dead_letter_max_age, moves the clock past both
@@ -61,6 +71,7 @@ const (
 	scaleIdleTenants   = scaleIdleEvents / ConsumerScaleFactor
 	scaleActiveTenants = 40
 	scaleActiveEvents  = 3
+	scaleRounds        = 3
 	diskRounds         = 12
 	diskEvents         = 90
 	diskPayload        = 200
@@ -70,20 +81,62 @@ const (
 // ConsumerMemory is what MeasureConsumerMemory measured, in bytes of the live
 // heap of the process after a collection of the garbage.
 type ConsumerMemory struct {
-	// Idle holds the live heap of the node with scaleIdleTenants idle
-	// tenants, and of the node with ConsumerScaleFactor times as many.
-	Idle [2]int64
-	// Active holds the growth of the live heap over Idle[0] of the node with
-	// scaleActiveTenants active tenants, and of the node with
-	// ConsumerScaleFactor times as many.
-	Active [2]int64
+	// Heaps holds the live heap of each round for each of the four nodes:
+	// with scaleIdleTenants idle tenants, with ConsumerScaleFactor times as
+	// many, with scaleIdleTenants idle tenants and scaleActiveTenants active
+	// tenants, and with scaleIdleTenants idle tenants and
+	// ConsumerScaleFactor times as many active tenants.
+	Heaps [4][]int64
 }
 
-// String returns the measures on one line.
+// heap returns the median of the live heaps of the node k over the rounds.
+func (m ConsumerMemory) heap(k int) int64 {
+	h := slices.Sorted(slices.Values(m.Heaps[k]))
+	return h[len(h)/2]
+}
+
+// Idle returns the live heap of the node with scaleIdleTenants idle tenants,
+// and of the node with ConsumerScaleFactor times as many.
+func (m ConsumerMemory) Idle() [2]int64 { return [2]int64{m.heap(0), m.heap(1)} }
+
+// Active returns the growth of the live heap over the first of Idle of the
+// node with scaleActiveTenants active tenants, and of the node with
+// ConsumerScaleFactor times as many.
+func (m ConsumerMemory) Active() [2]int64 {
+	return [2]int64{m.heap(2) - m.heap(0), m.heap(3) - m.heap(0)}
+}
+
+// Check returns an error for each bound of the memory that m breaks, where
+// heapError is the error of the difference of two of its live heaps:
+//
+//   - With ConsumerScaleFactor times as many idle tenants, the live heap
+//     grows by at most heapError.
+//   - With ConsumerScaleFactor times as many active tenants, the growth is
+//     at most ConsumerScaleFactor times as much. The check is on
+//     Active[1] - F*Active[0], with F for ConsumerScaleFactor, which is
+//     h3 - F*h2 + (F-1)*h0 for the live heaps h of the nodes. Each live heap
+//     has half the error of a difference, so the sum has F times the error
+//     of a difference, and the bound is F*(Active[0] + heapError). A bound of
+//     F*Active[0] + heapError would multiply the error of Active[0] by F but
+//     allow for it once.
+func (m ConsumerMemory) Check(heapError int64) error {
+	var errs []error
+	idle, active := m.Idle(), m.Active()
+	if grown := idle[1] - idle[0]; grown > heapError {
+		errs = append(errs, fmt.Errorf("with %d times as many idle tenants, the live heap grew by %d bytes, more than the error of %d bytes", ConsumerScaleFactor, grown, heapError))
+	}
+	if limit := ConsumerScaleFactor * (max(active[0], 0) + heapError); active[1] > limit {
+		errs = append(errs, fmt.Errorf("with %d times as many active tenants, the live heap grew by %d bytes, more than %d times the %d bytes with fewer plus the error of %d bytes", ConsumerScaleFactor, active[1], ConsumerScaleFactor, active[0], heapError))
+	}
+	return errors.Join(errs...)
+}
+
+// String returns the measures on one line, and the live heaps of the rounds.
 func (m ConsumerMemory) String() string {
-	return fmt.Sprintf("live heap after %d events of %d idle tenants: %d bytes, of %d: %d bytes; growth with %d active tenants: %d bytes, with %d: %d bytes",
-		scaleIdleEvents, scaleIdleTenants, m.Idle[0], ConsumerScaleFactor*scaleIdleTenants, m.Idle[1],
-		scaleActiveTenants, m.Active[0], ConsumerScaleFactor*scaleActiveTenants, m.Active[1])
+	idle, active := m.Idle(), m.Active()
+	return fmt.Sprintf("live heap after %d events of %d idle tenants: %d bytes, of %d: %d bytes; growth with %d active tenants: %d bytes, with %d: %d bytes; live heaps of the rounds: %v",
+		scaleIdleEvents, scaleIdleTenants, idle[0], ConsumerScaleFactor*scaleIdleTenants, idle[1],
+		scaleActiveTenants, active[0], ConsumerScaleFactor*scaleActiveTenants, active[1], m.Heaps)
 }
 
 // ConsumerDisk is what MeasureConsumerDisk measured: the bytes of the files
@@ -275,25 +328,28 @@ func liveHeap() int64 {
 func scaleTenant(kind string, i int) string { return fmt.Sprintf("%s-%05d", kind, i) }
 
 // MeasureConsumerMemory measures the memory of the Consumers with idle and
-// with active tenants, on four nodes in directories under dir: with
-// scaleIdleTenants idle tenants and no active tenant, with
-// ConsumerScaleFactor times as many idle tenants, with scaleActiveTenants
-// active tenants, and with ConsumerScaleFactor times as many.
+// with active tenants, on four nodes in directories under dir in each of
+// scaleRounds rounds: with scaleIdleTenants idle tenants and no active
+// tenant, with ConsumerScaleFactor times as many idle tenants, with
+// scaleActiveTenants active tenants, and with ConsumerScaleFactor times as
+// many.
 func MeasureConsumerMemory(ctx context.Context, dir string) (ConsumerMemory, error) {
-	var heaps [4]int64
-	for k, shape := range [4][2]int{
-		{scaleIdleTenants, 0},
-		{ConsumerScaleFactor * scaleIdleTenants, 0},
-		{scaleIdleTenants, scaleActiveTenants},
-		{scaleIdleTenants, ConsumerScaleFactor * scaleActiveTenants},
-	} {
-		h, err := measureNodeMemory(ctx, filepath.Join(dir, fmt.Sprintf("node-%d", k)), shape[0], shape[1])
-		if err != nil {
-			return ConsumerMemory{}, err
+	var m ConsumerMemory
+	for r := range scaleRounds {
+		for k, shape := range [4][2]int{
+			{scaleIdleTenants, 0},
+			{ConsumerScaleFactor * scaleIdleTenants, 0},
+			{scaleIdleTenants, scaleActiveTenants},
+			{scaleIdleTenants, ConsumerScaleFactor * scaleActiveTenants},
+		} {
+			h, err := measureNodeMemory(ctx, filepath.Join(dir, fmt.Sprintf("node-%d-%d", r, k)), shape[0], shape[1])
+			if err != nil {
+				return ConsumerMemory{}, err
+			}
+			m.Heaps[k] = append(m.Heaps[k], h)
 		}
-		heaps[k] = h
 	}
-	return ConsumerMemory{Idle: [2]int64{heaps[0], heaps[1]}, Active: [2]int64{heaps[2] - heaps[0], heaps[3] - heaps[0]}}, nil
+	return m, nil
 }
 
 // measureNodeMemory runs the work of the memory measure on a node in the

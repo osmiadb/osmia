@@ -420,6 +420,8 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 // of the table again, as a change that rewrote the existing rows would.
 const defectAlterRewritesRows = "alter_table_rewrites_rows"
 
+const defectSyncFromDiffSkipsDroppedSpans = "sync_from_diff_skips_dropped_spans"
+
 // rewrittenRows returns a put of each row that the state of sh holds of each
 // standard table whose definition, which sh has, mutations change, when the
 // defect switch defectAlterRewritesRows is on, and nothing otherwise.
@@ -555,13 +557,14 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 	}
 	slices.Sort(allKeys)
 
+	skipDropped := testport.Enabled && testport.Defect(defectSyncFromDiffSkipsDroppedSpans)
 	for _, k := range allKeys {
 		mv, inMeta := metaCatalog[k]
 		sv, inSh := shCatalog[k]
 		switch {
 		case inMeta && (!inSh || !bytes.Equal(mv, sv)):
 			mutations = append(mutations, logentry.TablePut{Key: []byte(k), Value: mv})
-			if inSh {
+			if inSh && !skipDropped {
 				dropped, err := changedTableSpans([]byte(k), sv, mv)
 				if err != nil {
 					return err
@@ -571,7 +574,7 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 		case !inMeta && inSh:
 			kb := []byte(k)
 			mutations = append(mutations, logentry.TableDelete{Key: kb})
-			if bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
+			if !skipDropped && bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
 				id, err := catalog.DecodeDescriptorKey(kb)
 				if err == nil {
 					if d, derr := catalog.DecodeDescriptor(id, sv); derr == nil {

@@ -12,7 +12,10 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
+
+const defectStreamReadSkipsChecksums = "stream_read_skips_checksums"
 
 // ReadPosition returns the bytes of the event at the position pos of the
 // stream id, as a snapshot of the owner at the LSN lsn reads it: of the
@@ -169,8 +172,10 @@ func (r located) read() ([]byte, error) {
 		}
 		record = record[:recordOverhead+length]
 		n := len(record)
-		if got, want := crc32.Checksum(record[:n-4], crcTable), binary.BigEndian.Uint32(record[n-4:]); got != want {
-			return nil, diskerr.Corrupted(fmt.Errorf("the record at offset %d has the checksum %08x, and its bytes have the checksum %08x", start, want, got))
+		if !testport.Enabled || !testport.Defect(defectStreamReadSkipsChecksums) {
+			if got, want := crc32.Checksum(record[:n-4], crcTable), binary.BigEndian.Uint32(record[n-4:]); got != want {
+				return nil, diskerr.Corrupted(fmt.Errorf("the record at offset %d has the checksum %08x, and its bytes have the checksum %08x", start, want, got))
+			}
 		}
 		return append([]byte(nil), record[recordHeaderSize:n-4]...), nil
 	}

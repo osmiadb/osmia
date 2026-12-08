@@ -526,23 +526,84 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 }
 
 // newCrashTxLoad builds a compact multi-worker load for server VFS crash-point
-// sweeps. It preserves regular worker DML alongside atomic 3-store writes
-// (KV + Columnar + Stream), PURGE TENANT, CREATE/EMIT/DROP STREAM, and online
-// ALTER TABLE (shared, tenanted, Append-Only, and DROP COLUMN straddle) while
-// keeping total operations tight for CI budgets.
+// sweeps and store-fault runs. It covers regular worker DML, atomic 3-store
+// writes (KV + Columnar + Stream), arithmetic-minimal WORKQUEUE stream segment
+// rotation (3 events filling seg 0 + 4th starting seg 1 under smallSegmentSize)
+// and a surviving scheduled event, two mixed-tenant Columnar .cpart flushes
+// triggering both background merge and PURGE TENANT tombstone rewrite,
+// CREATE/EMIT/DROP STREAM, and online ALTER TABLE (shared, tenanted,
+// Append-Only, and DROP COLUMN straddle).
 func newCrashTxLoad(seed Seed) txLoad {
+	l, _ := newCrashTxLoadWithTail(seed)
+	return l
+}
+
+// newCrashTxLoadWithTail builds the crash load together with sequential tail
+// operations (CREATE/EMIT/DROP STREAM followed by a tenant-shard write that
+// pushes Meta's checkpoint ahead of shard_0 without syncing shard_0).
+func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	l, p := newTxLoadWithPlanner(seed)
 	rng := seed.Rand(streamAlterPlan + 1)
 	modes := seed.Rand(streamSendModes + 99)
 
-	// Regular worker 0: first 2 ops + Shard 0 atomic 3-store op + CREATE/EMIT/DROP STREAM.
+	// keepNonWorkQueue takes up to n regular ops that do not touch cwWorkStream
+	// so segment 0 of ev_cw holds exactly the 3 compaction-target events.
+	keepNonWorkQueue := func(ops []txOp, n int) []txOp {
+		var out []txOp
+		for _, op := range ops {
+			if len(out) == n {
+				break
+			}
+			touches := false
+			for _, st := range op.steps {
+				if strings.Contains(st.SQL, cwWorkStream) {
+					touches = true
+					break
+				}
+			}
+			for _, em := range op.emits {
+				if em.Stream == cwWorkStream {
+					touches = true
+					break
+				}
+			}
+			if !touches {
+				out = append(out, op)
+			}
+		}
+		return out
+	}
+
+	// Regular worker 0: first 2 ops + Shard 0 atomic 3-store op + 4 WORKQUEUE
+	// events rotating ev_cw seg 0 -> seg 1 (3 in seg 0, 1 in seg 1) + 1
+	// scheduled event on ev_sched.
 	var w0 txWorker
 	if len(l.workers) > 0 {
 		w0 = l.workers[0]
-		w0.ops = slices.Clone(w0.ops[:min(2, len(w0.ops))])
+		w0.ops = keepNonWorkQueue(w0.ops, 2)
 	}
+	wqMarker := p.markers + 1
+	wqEvents := make([]loadEvent, 0, 5)
+	for k := range 4 {
+		tag := eventTag(wqMarker, k)
+		pad := max(0, 230-len(tag))
+		payload := append([]byte(tag), slices.Repeat([]byte{byte('a' + k)}, pad)...)
+		wqEvents = append(wqEvents, loadEvent{
+			stream:  cwWorkStream,
+			typ:     cwJobType,
+			payload: payload,
+		})
+	}
+	wqEvents = append(wqEvents, loadEvent{
+		stream:  schedStream,
+		typ:     eventTypes[0],
+		payload: []byte(eventTag(wqMarker, 4) + "crash-sched"),
+		vis:     visibility{kind: visAfter, after: 5 * time.Second},
+	})
+	wqSteps, _ := p.emitSteps("", wqEvents)
 	w0.ops = append(w0.ops,
 		p.threeStoreOp(rng, modes, "", aoTable),
+		txOp{method: MethodExecuteTx, steps: p.marked(wqSteps)},
 		p.ddlOp([]Step{{SQL: "CREATE STREAM " + crashStream + " (" + crashStreamSpec.settings + ")"}}),
 		txOp{
 			method:           MethodExecuteTx,
@@ -555,17 +616,33 @@ func newCrashTxLoad(seed Seed) txLoad {
 		p.ddlOp([]Step{{SQL: "DROP STREAM " + crashStream}}),
 	)
 
-	// Regular worker 1: first 2 ops + Data Shard atomic 3-store op + PURGE TENANT.
+	// Regular worker 1: first 2 ops + Data Shard atomic 3-store op + two
+	// mixed-tenant Columnar .cpart flushes across 3 tenants on the same shard
+	// (each tenant ~1.5 KiB/flush -> ~3 KiB after merge < 4 KiB tenantBytes,
+	// so every part stays mixed) triggering background merge + PURGE TENANT
+	// mixed-part tombstone rewrite.
 	var w1 txWorker
 	if len(l.workers) > 1 {
 		w1 = l.workers[1]
-		w1.ops = slices.Clone(w1.ops[:min(2, len(w1.ops))])
+		w1.ops = keepNonWorkQueue(w1.ops, 2)
 	}
 	tn := p.tenants[0]
 	purgeTn := p.ao.tenants[0]
+	mixTenants := []string{purgeTn, p.ao.tenants[1], tn}
+	w1.ops = append(w1.ops, p.threeStoreOp(rng, modes, tn, tnaoTable))
+	for round := range 2 {
+		for ti, mtn := range mixTenants {
+			p.ao.rows++
+			at := uniqueTime(tnaoTimes[0], p.ao.rows)
+			wVal := fmt.Sprintf("mix%d-%d-%s", round, ti, strings.Repeat("m", 1500))
+			step := Step{
+				SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.5, ?, NULL)",
+				Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(round*10 + ti)), StringValue(wVal)},
+			}
+			w1.ops = append(w1.ops, txOp{method: MethodExecuteTx, tenant: mtn, steps: p.markedIn(mtn, []Step{step})})
+		}
+	}
 	w1.ops = append(w1.ops,
-		p.threeStoreOp(rng, modes, tn, tnaoTable),
-		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{p.appendInsert(rng, tnaoTable)})},
 		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue(purgeTn)}}})},
 	)
 
@@ -573,8 +650,35 @@ func newCrashTxLoad(seed Seed) txLoad {
 	// standard, tenanted Append-Only, and DROP COLUMN interactive straddle).
 	w2 := txWorker{entry: EntryGRPC, ops: p.crashAlterPlan()}
 
+	// Sequential tail: CREATE/EMIT/DROP STREAM ev_crash on shard_0 followed by
+	// a 4.5 KiB write on tn's Data Shard (not shard_0), forcing a checkpoint
+	// where Meta has checkpointed DROP STREAM ev_crash while shard_0 still
+	// holds ev_crash's state at an older catalog version.
+	p.ao.rows++
+	tailAt := uniqueTime(tnaoTimes[0], p.ao.rows)
+	tailOps := []txOp{
+		p.ddlOp([]Step{{SQL: "CREATE STREAM " + crashStream + " (" + crashStreamSpec.settings + ")"}}),
+		{
+			method:           MethodExecuteTx,
+			minLatestCatalog: true,
+			steps: p.marked([]Step{{
+				SQL:    "EMIT INTO " + crashStream + " TYPE ? PAYLOAD ?",
+				Params: []Value{StringValue("order.created"), BytesValue([]byte(eventTag(p.markers+1, 0)))},
+			}}),
+		},
+		p.ddlOp([]Step{{SQL: "DROP STREAM " + crashStream}}),
+		{
+			method: MethodExecuteTx,
+			tenant: tn,
+			steps: p.markedIn(tn, []Step{{
+				SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.5, ?, NULL)",
+				Params: []Value{TimestampValue(tailAt.Unix(), int32(tailAt.Nanosecond())), Int64Value(99), StringValue("meta-ahead-" + strings.Repeat("x", 4500))},
+			}}),
+		},
+	}
+
 	l.workers = []txWorker{w0, w1, w2}
-	return l
+	return l, tailOps
 }
 
 // bitmapMemProbeOneIn says how often a seed schedules a bitmap working-memory

@@ -446,4 +446,19 @@ names {
   port: PORT_DEFECT
   description: "`PURGE TENANT` keeps the state of each Consumer for the tenant: its events that wait, its events in process, and its DLQ"
 }
+names {
+  name: "stream_read_skips_checksums"
+  port: PORT_DEFECT
+  description: "A read of a record of a segment of the Stream Store does not check the checksum of the record"
+}
+names {
+  name: "sync_from_diff_skips_dropped_spans"
+  port: PORT_DEFECT
+  description: "A diff-based catalog sync omits the range deletions and drop mutations for dropped or changed tables, streams, and consumers"
+}
+names {
+  name: "consumer_cold_start_ignores_inflight"
+  port: PORT_DEFECT
+  description: "The pass of the transitions of the Consumers skips expiring in-flight deliveries of a Consumer whose state has not been loaded after a restart"
+}
 retired: "reclaim_hold"

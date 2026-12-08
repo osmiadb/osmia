@@ -1,18 +1,28 @@
 package harness
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	binenc "encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
+	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -166,7 +176,9 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 		}
 	}()
 
-	lm, err := newMachine()
+	memDisk := vfs.NewMem()
+	sfs := newSectionFS(memDisk, "state")
+	lm, err := openMachine(sfs, "state", nil)
 	if err != nil {
 		return fmt.Errorf("open the state machine of the run: %w", err)
 	}
@@ -180,7 +192,8 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 			err = errors.Join(err, fmt.Errorf("close the state machine of the run: %w", cerr))
 		}
 	}()
-	live := &liveMachine{m: lm.Machine, hold: true, steps: true}
+	kvStore, _ := lm.Machine.Layers()
+	live := &liveMachine{m: lm.Machine, kvFlush: kvStore, hold: true, steps: true}
 	liveRun := journaltest.Start(ctx, l, live)
 	rec := &recorder{}
 	ld := newLeader(l, cfg.Faults.Clock(newSeedClock(cfg.Seed)), rec)
@@ -294,6 +307,13 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 	if len(res.Commits) > 0 {
 		res.Violations = append(res.Violations, CheckViews(res.Commits, views)...)
 		res.Violations = append(res.Violations, CheckParts(res.Commits, res.Live.LSN, 0, files.Parts)...)
+		if !res.Stop.Stopped && res.Stop.Want == "" {
+			secVs, err := checkSectionReplays(res.Commits, res.Live, sfs.snapshotList())
+			if err != nil {
+				return fmt.Errorf("replay captured cross-section flushes: %w", err)
+			}
+			res.Violations = append(res.Violations, secVs...)
+		}
 	}
 	res.Violations = append(res.Violations, CheckColumnarFiles("the state machine of the run", files)...)
 	if sc, ok := cfg.Faults.(sceneCounter); ok {
@@ -334,14 +354,20 @@ func (res *Result) check(lag *Violation) error {
 // Machine.
 type liveMachine struct {
 	m *statemachine.Machine
+	// kvFlush, when non-nil, flushes KV alone every kvFlushEvery entries so
+	// sectionFS captures Split (colFlushed < kvLSN) durable states without
+	// altering Columnar MemPart flush boundaries.
+	kvFlush *kv.EngineStore
 	// every, when it is not 0, makes the Machine make a checkpoint after
 	// each entry whose LSN is a multiple of every.
 	every int
-	// hold, when it is true, makes the Machine keep a view of the state
-	// after each entry whose LSN is a multiple of viewEvery, up to
-	// viewsMax views, in views. The life reads them after the load.
-	hold  bool
-	views []*statemachine.View
+	// hold, when it is true, makes the Machine hold one long-lived anchor view
+	// plus sliding views closed mid-run so minOpen advances dynamically.
+	hold        bool
+	anchor      *statemachine.View
+	views       []*statemachine.View
+	closedViews []TableState
+	seenStreams map[logentry.StreamID]bool
 	// steps, when it is true, makes the Machine run the steps of its
 	// Columnar Store after each entry, and after its checkpoint, until it
 	// plans none.
@@ -349,28 +375,86 @@ type liveMachine struct {
 }
 
 // The views that a life with the load holds: one after each viewEvery
-// entries, and viewsMax at most. Each stays open while the Machine applies
-// the later entries, flushes, and merges.
+// entries, rotating sliding views and periodically advancing the long-lived
+// anchor so minOpen advances dynamically during the run.
 const (
-	viewEvery = 5
-	viewsMax  = 4
+	viewEvery    = 5
+	viewsMax     = 4
+	kvFlushEvery = 9
 )
 
 func (s *liveMachine) AppliedLSN() logentry.LSN { return s.m.AppliedLSN() }
 
+func (s *liveMachine) seenStreamIDs() []logentry.StreamID {
+	return slices.Sorted(maps.Keys(s.seenStreams))
+}
+
+func (s *liveMachine) recordEntryStreams(lsn logentry.LSN, data []byte) {
+	e, err := logentry.DecodeEntry(lsn, data)
+	if err != nil {
+		return
+	}
+	for _, mu := range e.Mutations {
+		switch mu := mu.(type) {
+		case logentry.StreamAppend:
+			if s.seenStreams == nil {
+				s.seenStreams = map[logentry.StreamID]bool{}
+			}
+			s.seenStreams[mu.Stream] = true
+		case logentry.StreamDelete:
+			if s.seenStreams == nil {
+				s.seenStreams = map[logentry.StreamID]bool{}
+			}
+			s.seenStreams[mu.Stream] = true
+		}
+	}
+}
+
 func (s *liveMachine) Apply(lsn logentry.LSN, data []byte) error {
+	if s.hold {
+		s.recordEntryStreams(lsn, data)
+	}
 	if err := s.m.Apply(lsn, data); err != nil {
 		return err
 	}
-	if s.hold && uint64(lsn)%viewEvery == 0 && len(s.views) < viewsMax {
+	if s.hold && uint64(lsn)%viewEvery == 0 {
 		v, err := s.m.Views().View()
 		if err != nil {
 			return err
 		}
-		s.views = append(s.views, v)
+		if s.anchor == nil {
+			s.anchor = v
+		} else {
+			s.views = append(s.views, v)
+			// Close the oldest sliding view once we exceed viewsMax-1 sliding
+			// views, and rotate the long-lived anchor periodically so minOpen
+			// advances dynamically and triggers mid-run stream reclamation.
+			if len(s.views) > viewsMax-1 {
+				oldest := s.views[0]
+				s.views = s.views[1:]
+				ts, rerr := readAndCloseView(oldest, s.seenStreamIDs())
+				if rerr != nil {
+					return rerr
+				}
+				s.closedViews = append(s.closedViews, ts)
+			}
+			if uint64(lsn)%(viewEvery*(viewsMax+2)) == 0 && len(s.views) > 0 {
+				ts, rerr := readAndCloseView(s.anchor, s.seenStreamIDs())
+				if rerr != nil {
+					return rerr
+				}
+				s.closedViews = append(s.closedViews, ts)
+				s.anchor = s.views[0]
+				s.views = s.views[1:]
+			}
+		}
 	}
 	if s.every > 0 && uint64(lsn)%uint64(s.every) == 0 {
 		if err := s.m.Checkpoint(); err != nil {
+			return err
+		}
+	} else if s.kvFlush != nil && uint64(lsn)%kvFlushEvery == 0 {
+		if err := s.kvFlush.Flush(); err != nil {
 			return err
 		}
 	}
@@ -496,30 +580,305 @@ func stopRun(r *journaltest.Run) error {
 	return nil
 }
 
-// readViews reads each view that the Machine of the run holds, and closes
-// it. It runs after the Run of the Journal returned.
+// readViews reads each remaining view that the Machine of the run holds,
+// closes it, and returns all mid-run and end-of-run view snapshots.
 func (s *liveMachine) readViews() ([]TableState, error) {
-	var out []TableState
+	out := slices.Clone(s.closedViews)
 	var errs []error
-	for _, v := range s.views {
-		ts := TableState{LSN: v.LSN(), Tables: map[string]string{}}
-		err := v.Scan(nil, nil, func(key, value []byte) error {
-			ts.Tables[string(key)] = string(value)
-			return nil
-		})
+	ids := s.seenStreamIDs()
+	var open []*statemachine.View
+	if s.anchor != nil {
+		open = append(open, s.anchor)
+		s.anchor = nil
+	}
+	open = append(open, s.views...)
+	s.views = nil
+	s.closedViews = nil
+	for _, v := range open {
+		ts, err := readAndCloseView(v, ids)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("read the view at LSN %d: %w", v.LSN(), err))
-		}
-		// A view that cannot read its rows of the Columnar Store breaks
-		// CL-2, which CheckViews reports.
-		if ts.Columnar, err = readSnapshot(v.Columnar()); err != nil {
-			ts.Columnar, ts.ColumnarError = nil, err.Error()
-		}
-		if cerr := v.Close(); cerr != nil {
-			errs = append(errs, fmt.Errorf("close the view at LSN %d: %w", v.LSN(), cerr))
+			errs = append(errs, err)
 		}
 		out = append(out, ts)
 	}
-	s.views = nil
 	return out, errors.Join(errs...)
+}
+
+// readAndCloseView reads KV, Columnar, StreamRoot/StreamEvent (including
+// ErrNoEvent probes at deleted, past-end, and unborn/dropped endpoints),
+// CatalogVersion, and View.Digest() from v, and closes v.
+func readAndCloseView(v *statemachine.View, seenStreams []logentry.StreamID) (TableState, error) {
+	var errs []error
+	ts := TableState{
+		LSN:            v.LSN(),
+		CatalogVersion: v.CatalogVersion(),
+		Tables:         map[string]string{},
+		Streams:        map[logentry.StreamID][]StreamEvent{},
+		HasDigest:      true,
+	}
+	streamIDs := map[logentry.StreamID]bool{999999: true}
+	for _, id := range seenStreams {
+		streamIDs[id] = true
+	}
+	err := v.Scan(nil, nil, func(key, value []byte) error {
+		ts.Tables[string(key)] = string(value)
+		if bytes.HasPrefix(key, keys.StreamEnd.Tag()) && len(key) == len(keys.StreamEnd.Tag())+8 {
+			id := logentry.StreamID(binenc.BigEndian.Uint64(key[len(keys.StreamEnd.Tag()):]))
+			streamIDs[id] = true
+		}
+		return nil
+	})
+	if err != nil {
+		errs = append(errs, fmt.Errorf("read the view at LSN %d: %w", v.LSN(), err))
+	}
+	// Read StreamRoot and StreamEvent for every live, deleted, unborn, and
+	// dropped stream endpoint.
+	for _, id := range slices.Sorted(maps.Keys(streamIDs)) {
+		root, found, serr := v.StreamRoot(id)
+		if serr != nil {
+			if ts.StreamError == "" {
+				ts.StreamError = fmt.Sprintf("StreamRoot(%d): %v", id, serr)
+			}
+			continue
+		}
+		if !found {
+			if _, eerr := v.StreamEvent(id, 0); !errors.Is(eerr, statemachine.ErrNoEvent) {
+				if ts.StreamError == "" {
+					ts.StreamError = fmt.Sprintf("StreamEvent(%d, 0) on absent/dropped stream returned %v, want ErrNoEvent", id, eerr)
+				}
+			}
+			continue
+		}
+		events := []StreamEvent{}
+		for pos := range root.End {
+			if root.Deleted.Contains(pos) {
+				if _, eerr := v.StreamEvent(id, pos); !errors.Is(eerr, statemachine.ErrNoEvent) {
+					if ts.StreamError == "" {
+						ts.StreamError = fmt.Sprintf("StreamEvent(%d, %d) on deleted position returned %v, want ErrNoEvent", id, pos, eerr)
+					}
+				}
+				continue
+			}
+			ev, eerr := v.StreamEvent(id, pos)
+			if eerr != nil {
+				if ts.StreamError == "" {
+					ts.StreamError = fmt.Sprintf("StreamEvent(%d, %d): %v", id, pos, eerr)
+				}
+				continue
+			}
+			events = append(events, StreamEvent{Pos: pos, Data: string(ev)})
+		}
+		if _, eerr := v.StreamEvent(id, root.End); !errors.Is(eerr, statemachine.ErrNoEvent) {
+			if ts.StreamError == "" {
+				ts.StreamError = fmt.Sprintf("StreamEvent(%d, %d) past end returned %v, want ErrNoEvent", id, root.End, eerr)
+			}
+		}
+		if root.End > 0 {
+			ts.Streams[id] = events
+		}
+	}
+	// A view that cannot read its rows of the Columnar Store breaks
+	// CL-2, which CheckViews reports.
+	if ts.Columnar, err = readSnapshot(v.Columnar()); err != nil {
+		ts.Columnar, ts.ColumnarError = nil, err.Error()
+	}
+	if d, derr := v.Digest(); derr != nil {
+		ts.DigestError = derr.Error()
+	} else {
+		ts.Digest = d
+	}
+	if cerr := v.Close(); cerr != nil {
+		errs = append(errs, fmt.Errorf("close the view at LSN %d: %w", v.LSN(), cerr))
+	}
+	return ts, errors.Join(errs...)
+}
+
+// sectionSnap is a CoW snapshot of the State Machine disk captured at a
+// durable manifest sync or post-reclaim removal.
+type sectionSnap struct {
+	label string
+	sig   [sha256.Size]byte
+	disk  *vfs.Mem
+}
+
+// sectionFS wraps a *vfs.Mem and captures deduplicated CoW mem.Clone()
+// snapshots on every KV manifest directory sync and on every post-reclaim file
+// removal in the Stream or Columnar directories.
+type sectionFS struct {
+	vfs.FS
+	mem    *vfs.Mem
+	root   string
+	kvDir  string
+	stDir  string
+	colDir string
+
+	mu              sync.Mutex
+	manifestRenamed bool
+	seen            map[[sha256.Size]byte]bool
+	sections        []sectionSnap
+}
+
+func newSectionFS(mem *vfs.Mem, rootDir string) *sectionFS {
+	return &sectionFS{
+		FS:     mem,
+		mem:    mem,
+		root:   filepath.Clean(rootDir),
+		kvDir:  filepath.Clean(filepath.Join(rootDir, engineDir)),
+		stDir:  filepath.Clean(filepath.Join(rootDir, streamDir)),
+		colDir: filepath.Clean(filepath.Join(rootDir, columnarDir)),
+		seen:   map[[sha256.Size]byte]bool{},
+	}
+}
+
+func (c *sectionFS) capture(label string) {
+	snap := c.mem.Clone()
+	sig := hashMemTree(snap, c.root)
+	c.mu.Lock()
+	if !c.seen[sig] {
+		c.seen[sig] = true
+		c.sections = append(c.sections, sectionSnap{label: label, sig: sig, disk: snap})
+	}
+	c.mu.Unlock()
+}
+
+func (c *sectionFS) snapshotList() []sectionSnap {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.sections)
+}
+
+func (c *sectionFS) Rename(oldname, newname string) error {
+	err := c.FS.Rename(oldname, newname)
+	if err == nil && filepath.Clean(filepath.Dir(newname)) == c.kvDir && strings.HasSuffix(newname, ".manifest") {
+		c.mu.Lock()
+		c.manifestRenamed = true
+		c.mu.Unlock()
+	}
+	return err
+}
+
+func (c *sectionFS) Remove(name string) error {
+	err := c.FS.Remove(name)
+	if err == nil {
+		clean := filepath.Clean(name)
+		if strings.HasPrefix(clean, c.stDir+string(filepath.Separator)) || strings.HasPrefix(clean, c.colDir+string(filepath.Separator)) {
+			c.capture("post-reclaim:" + filepath.Base(clean))
+		}
+	}
+	return err
+}
+
+func (c *sectionFS) OpenDir(name string) (vfs.Dir, error) {
+	d, err := c.FS.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return &sectionDir{Dir: d, parent: c, path: filepath.Clean(name)}, nil
+}
+
+type sectionDir struct {
+	vfs.Dir
+	parent *sectionFS
+	path   string
+}
+
+func (d *sectionDir) Sync() error {
+	if err := d.Dir.Sync(); err != nil {
+		return err
+	}
+	if d.path == d.parent.kvDir {
+		d.parent.mu.Lock()
+		fire := d.parent.manifestRenamed
+		d.parent.manifestRenamed = false
+		d.parent.mu.Unlock()
+		if fire {
+			d.parent.capture("kv-manifest-sync")
+		}
+	}
+	return nil
+}
+
+// hashMemTree computes a deterministic SHA-256 digest over all paths and file
+// bytes under root in fsys.
+func hashMemTree(fsys *vfs.Mem, root string) [sha256.Size]byte {
+	h := sha256.New()
+	var lenBuf [8]byte
+	var walk func(dir, relPrefix string)
+	walk = func(dir, relPrefix string) {
+		names, err := fsys.List(dir)
+		if err != nil {
+			return
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			p := filepath.Join(dir, name)
+			rel := name
+			if relPrefix != "" {
+				rel = relPrefix + "/" + name
+			}
+			fi, serr := fsys.Stat(p)
+			if serr != nil {
+				continue
+			}
+			if fi.IsDir() {
+				_, _ = io.WriteString(h, "D\x00"+rel+"\x00")
+				walk(p, rel)
+				continue
+			}
+			data, rerr := vfs.ReadFile(fsys, p)
+			if rerr != nil {
+				continue
+			}
+			_, _ = io.WriteString(h, "F\x00"+rel+"\x00")
+			binenc.LittleEndian.PutUint64(lenBuf[:], uint64(len(data)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.Write(data)
+		}
+	}
+	walk(root, "")
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// checkSectionReplays reopens every captured CoW sectionFS flush (including
+// Split colFlushed < kvLSN states), replays the trailing commits, and checks
+// exact 4-domain state digest parity against live.
+func checkSectionReplays(commits []Commit, live State, sections []sectionSnap) ([]Violation, error) {
+	if len(sections) == 0 {
+		return nil, nil
+	}
+	replays := make([]Replay, 0, len(sections))
+	for _, sec := range sections {
+		snap := sec.disk.Clone()
+		rp := Replay{Path: PathCheckpoint}
+		m, err := openMachine(snap, "state", nil)
+		if err != nil {
+			rp.Error = fmt.Sprintf("open cross-section %s: %v", sec.label, err)
+			replays = append(replays, rp)
+			continue
+		}
+		rp.From = m.AppliedLSN()
+		var applyErr error
+		for _, c := range commits {
+			if c.LSN <= m.AppliedLSN() {
+				continue
+			}
+			if aerr := m.Apply(c.LSN, c.Data); aerr != nil {
+				applyErr = fmt.Errorf("cross-section %s apply LSN %d: %w", sec.label, c.LSN, aerr)
+				break
+			}
+		}
+		st, serr := stateOf(m.Machine)
+		cerr := m.Close()
+		if applyErr != nil {
+			rp.Error = applyErr.Error()
+		} else if jerr := errors.Join(serr, cerr); jerr != nil {
+			rp.Error = fmt.Sprintf("cross-section %s state/close: %v", sec.label, jerr)
+		} else {
+			rp.State = st
+		}
+		replays = append(replays, rp)
+	}
+	return CheckReplay(live, replays), nil
 }

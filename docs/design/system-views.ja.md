@@ -140,8 +140,10 @@ Schedule ごとに 1 行を返す（[Schedule](schedules.ja.md)）。
 
 ジョブごとに 1 行を返す（[ジョブ](jobs.ja.md)）。
 
-
+* 高可用性構成では、入口ノードが Meta Raft（DDL のジョブと全テナント横断の DML のジョブ）、Shard 0（非テナントの DML のジョブ）、および各 Data Shard（単一テナントの DML のジョブ）へ並列に問い合わせて集約して返す。
 * DML のジョブの `statement` の形は、[文の形](#文の形)にある。
+* `tenant` は、登録したトランザクションに指定されたテナント ID である。DDL のジョブ、非テナントの DML のジョブ、および全テナント横断の DML のジョブでは `NULL` となる。
+* `failed_tenant`（`Nullable(STRING)`）は、DML のジョブがテナントごとの塊の実行中にエラーで `FAILED` になったときの、その塊のテナント ID である。`state` が `'FAILED'` でないとき、DDL のジョブ、非テナントの DML のジョブ、およびテナントの塊に入る前のエラー（テーブルや列の削除、権限の取り消し、ディスクの空き不足）では `NULL` となる（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.queries` と `KILL QUERY`
 

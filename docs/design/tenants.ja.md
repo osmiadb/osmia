@@ -94,12 +94,12 @@ CREATE TABLE plans (
 | --- | --- | --- | --- |
 | `SHARED` を宣言した通常テーブルの行 | 読み取れる（Shard 0。対象の `SELECT` 権限が要る）。書き込めない（`INVALID_REQUEST`） | 読み書きできる（Shard 0） | 読み取れる（Shard 0） |
 | `TENANT KEY` も `SHARED` も宣言していないテーブルの行 | 読み書きできない（`INVALID_REQUEST`） | 読み書きできる（Shard 0） | 読み取れる（Shard 0） |
-| `TENANT KEY` を宣言したテーブルの行 | 指定した値の行だけを読み書きできる（担当 Data Shard） | 読み書きできない（`INVALID_REQUEST`） | すべての行を読み取れる（`CROSS TENANT SELECT` が要る） |
+| `TENANT KEY` を宣言したテーブルの行 | 指定した値の行だけを読み書きできる（担当 Data Shard） | 直接の読み書きはできない（`INVALID_REQUEST`）。全テナント横断の DML のジョブの登録（`IN BACKGROUND`）だけを `ExecuteTx` で受け付ける（`ANY TENANT` が要る。[テナントと権限](jobs.ja.md#テナントと権限)） | すべての行を読み取れる（`CROSS TENANT SELECT` が要る） |
 | テナント ID を持つイベント | 指定した値のイベントだけを読み書きできる（担当 Data Shard） | 読み書きできない（`INVALID_REQUEST`） | すべてのイベントを読み取れる（`CROSS TENANT SELECT` が要る） |
 | テナントなしのイベント | 読み書きできない（`INVALID_REQUEST`） | 読み書きできる（Shard 0） | 読み取れる（Shard 0） |
 
-* 横断の権限とは、読み取り専用の `CROSS TENANT SELECT` である（[権限](security.ja.md#権限)）。複数テナントにまたがる書き込みトランザクションは、権限があっても実行できない（`INVALID_REQUEST`）。
-* 単一テナントのデータやイベントを対象とするすべての書き込み操作（`PURGE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`EMIT`、`CANCEL`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、DML ジョブ）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Data Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
+* 横断の権限とは、読み取り専用の `CROSS TENANT SELECT` である（[権限](security.ja.md#権限)）。複数テナントにまたがる書き込みトランザクションは、権限があっても実行できない（`INVALID_REQUEST`）。全テナントにまたがるデータの更新・削除・複写は、テナントごとの塊（単一テナント・単一シャードのトランザクション）に分けて実行する全テナント横断の DML のジョブとして登録する（[テナントと権限](jobs.ja.md#テナントと権限)）。
+* 単一テナントのデータやイベントを対象とするすべての書き込み操作（`PURGE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`EMIT`、`CANCEL`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、単一テナントの DML ジョブ）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Data Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
 * 横断の権限が足りなければ、エラー（`PERMISSION_DENIED`）とする。対象を、黙って絞ることはしない。権限を後から与えたときに、動いている文の対象が、黙って広がるのを防ぐためである。
 * `TENANT KEY` の列の値は、`UPDATE` で変更できない。変更しようとした場合はエラー（`INVALID_REQUEST`）とする。
 * `PURGE TENANT` の対象となるデータはすべて 1 つの Data Shard に存在するため、シャードをまたぐ 2 相コミットなしで 1 シャード内のトランザクションとして確定する。
@@ -210,7 +210,7 @@ PURGE TENANT 'tenant_42';
   * テナントごとの採番のカウンタ（`AUTO_INCREMENT` と Append-Only テーブルの内部連番）
   * テナントごとの監視指標と、Consumer の配信状態
   * そのテナントの冪等キー
-  * そのテナント ID で登録したジョブ。強制終了して、記録を消す（[ジョブ](jobs.ja.md)）
+  * そのテナント ID を指定して登録したジョブ（強制終了して、記録を消す）と、全テナント横断の DML のジョブがそのシャードに持つそのテナントの途中の進捗位置（横断ジョブ自体は止めない。[処理のしかた](jobs.ja.md#処理のしかた)）
 * 削除したイベントは、Seek や Replay でも、再投入でも現れない。処理中のイベントおよびまだ見えていないイベントの `receipt` は無効になり、決着と `CANCEL` は拒否される（`RECEIPT_INVALID`）。
 * `TRUNCATE` と `PURGE TENANT` は、読んだ範囲を持たず、コミットの時点のデータを消す（[競合の条件](transactions.ja.md#競合の条件)）。消す量は、トランザクションの書き込みの上限に数えない（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * どちらも、他の操作と同じトランザクションで確定できる。
@@ -225,7 +225,7 @@ PURGE TENANT 'tenant_42';
 | --- | --- |
 | テナントが異なるトランザクションどうしの競合 | [競合の条件](transactions.ja.md#競合の条件) |
 | DDL は、テナント ID を指定したトランザクションに書けない | [DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション) |
-| テナント ID を指定して登録した DML のジョブ | [テナントと権限](jobs.ja.md#テナントと権限) |
+| DML のジョブとテナント | [テナントと権限](jobs.ja.md#テナントと権限) |
 | 冪等キーはテナントごとに一意 | [冪等キー](transactions.ja.md#冪等キーidempotency_key) |
 | 自動採番はテナントごとに 1 から | [自動採番](tables.ja.md#自動採番) |
 | テナントごとの容量の上限（`max_size_per_tenant`） | [`CREATE STREAM`](streams.ja.md#create-stream) |

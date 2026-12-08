@@ -172,7 +172,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 | テナントに対する権限 | 意味 |
 | --- | --- |
-| `ANY TENANT` | 任意のテナント ID を指定して、トランザクションや `Query` を実行できる。テナント ID を持つイベントを、購読して決着できる |
+| `ANY TENANT` | 任意のテナント ID を指定して、トランザクションや `Query` を実行できる。テナント ID を指定せずに、全テナント横断の DML のジョブを登録できる。テナント ID を持つイベントを、購読して決着できる |
 | `CROSS TENANT SELECT` | テナント ID を指定せずに、読み取り専用の `Query` でテナントを横断して読める |
 
 * テナントに対する権限が、どの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナント ID を指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。

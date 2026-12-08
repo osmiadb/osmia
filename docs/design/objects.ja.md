@@ -57,7 +57,7 @@ Stream はイベントを保持する不変のログであり、Consumer はそ�
 * **Schedule：** 1 つの Stream に結び付き、cron 式が表す時刻ごとにテナントなしのイベントを 1 件発行する（[Schedule](schedules.ja.md)）。
 * **DLQ（Dead Letter Queue）：** Consumer ごとに自動で用意される退避先である。再配信の上限を超えたイベントや `TERM` されたイベントが移される。
 
-イベントは、`EMIT` で Stream に入り、Consumer からワーカーへ配信され、`ACK` で完了するか、再配信（`NAK` または期限切れ）を経て DLQ へ移ることで、処理を終える。
+イベントは、`EMIT` で Stream に入り、Consumer からワーカーへ配信され、`ACK` で完了するか、再配信・先送り（`NAK`、`DEFER`、または期限切れ）や `TERM` を経て DLQ へ移ることで、処理を終える。
 
 ## 名前の一意性
 

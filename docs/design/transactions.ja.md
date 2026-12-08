@@ -133,4 +133,4 @@
 * トランザクションにテナント ID を指定したときの規則は、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
 * スナップショットを保持できる時間とトランザクションの大きさの上限は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 * エラーの種類と、公式 SDK がやり直すかどうかは、[エラー](api.ja.md#エラー)にある。
-* `ACK` / `NAK` / `TERM` および `CANCEL` をトランザクションで確定する規則は、[`ACK` / `NAK` / `TERM`](consumers.ja.md#ack--nak--term)および[`CANCEL`](streams.ja.md#cancel)にある。
+* `ACK` / `NAK` / `DEFER` / `TERM` および `CANCEL` をトランザクションで確定する規則は、[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)および[`CANCEL`](streams.ja.md#cancel)にある。

@@ -965,7 +965,7 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 * イベントの状態と、`receipt`（[イベントの状態](design/consumers.ja.md#イベントの状態)）。
 * `Consume` と `Settle`（[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)）。未可視イベントの `CANCEL` と `EXTEND` を含む。
 * 配信と順序（[配信と順序](design/consumers.ja.md#配信と順序)）。テナントの間の公平な配信、`max_inflight_per_tenant`、順序キーによる直列配信、再配信の待ち時間を含む。
-* `ACK`、`NAK`、`TERM` の文と、構造化 `Settlement`（`CANCEL` を含む）（[`ACK` / `NAK` / `TERM`](design/consumers.ja.md#ack--nak--term)、[`CANCEL`](design/streams.ja.md#cancel)）。
+* `ACK`、`NAK`、`DEFER`、`TERM` の文と、構造化 `Settlement`（`CANCEL` を含む）（[`ACK` / `NAK` / `DEFER` / `TERM`](design/consumers.ja.md#ack--nak--defer--term)、[`CANCEL`](design/streams.ja.md#cancel)）。
 * DLQ と、`dead_letters()` の読み取りとページング（[DLQ](design/consumers.ja.md#dlq)、[ページング](design/api.ja.md#ページング)）。
 * `Consume` と `Settle` のテナントの規則（[トランザクションの外の RPC](design/tenants.ja.md#トランザクションの外の-rpc)）。
 * Consumer の削除と、Consumer が残っている Stream の削除（[削除](design/schema-changes.ja.md#削除)）。
@@ -974,7 +974,7 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 
 **後に回すもの**
 
-* `DISK_FULL` 中の `ACK` / `NAK` / `TERM` 受け入れと 24 時間以内の物理消去の規模検査（[Milestone 22](#milestone-22ディスクの空き)）。
+* `DISK_FULL` 中の `ACK` / `NAK` / `DEFER` / `TERM` 受け入れと 24 時間以内の物理消去の規模検査（[Milestone 22](#milestone-22ディスクの空き)）。
 * バックアップと復元での配信状態・DLQ の照合（[Milestone 23](#milestone-23バックアップと復元)）。
 * Consumer および `Consume` / `Settle` の権限と監査、TN-3 の配信への拡張（[Milestone 24](#milestone-24認証と権限)）。
 
@@ -1090,12 +1090,12 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ)、[Milestone 18](#milestone-18consumer-の配信と決着)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 21](#milestone-21名目型複合リンク共有テーブル) の完了（KV Store・Columnar Store・Stream Store の 3 系統のストレージ、`ACK`/`NAK`/`TERM`、Schedule、名目型・リンク・共有テーブルがそろっていること）。
+* **開始の前提：** [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ)、[Milestone 18](#milestone-18consumer-の配信と決着)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 21](#milestone-21名目型複合リンク共有テーブル) の完了（KV Store・Columnar Store・Stream Store の 3 系統のストレージ、`ACK`/`NAK`/`DEFER`/`TERM`、Schedule、名目型・リンク・共有テーブルがそろっていること）。
 * **並行できる Milestone：** [Milestone 19](#milestone-19dlq-の操作と-seek)、[Milestone 24](#milestone-24認証と権限)、[Milestone 25](#milestone-25外部の-jwt)、[Milestone 27](#milestone-27ジョブとバックグラウンドの-ddl)、[Milestone 35](#milestone-35osmia-sql-の対話シェル)（前提完了後）。
 
 **作るもの**
 
-* 書き込みを断る閾値と、その間の振る舞い（[ディスクの空きと書き込みの失敗](design/operations.ja.md#ディスクの空きと書き込みの失敗)）。容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、Append-Only テーブルの `TTL` 削除）と `ACK` / `NAK` / `TERM` の受け入れ、および Schedule の発行待ちを含む。
+* 書き込みを断る閾値と、その間の振る舞い（[ディスクの空きと書き込みの失敗](design/operations.ja.md#ディスクの空きと書き込みの失敗)）。容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、Append-Only テーブルの `TTL` 削除）と `ACK` / `NAK` / `DEFER` / `TERM` の受け入れ、および Schedule の発行待ちを含む。
 * 消したデータが、WAL とデータディレクトリ（KV Store・Columnar Store・Stream Store のすべてのファイル）から消えるまでの上限（[消したデータが残る時間](design/operations.ja.md#消したデータが残る時間)）。この時点にある、データを消す文で確かめる。データを消す文が増える Milestone で、広げる。
 
 **後に回すもの**
@@ -1108,7 +1108,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 節の規則を、空きを閾値の前後に動かして確かめる。見込みの警告は、時計の注入で確かめる。
 * 規模の検査：KV Store・Columnar Store・Stream Store のすべてについて、容量を空ける操作の後に、ディスクの空きが戻る。
 * 消したデータにだけ現れるバイト列が、上限の時間の後に、WAL とデータディレクトリのどのファイル（KV・`.cpart`・`.seg`）にも現れない（SE-8、CL-4）。時計の注入で確かめる。上限の前にプロセスを止めて起動し直した場合と、書き込みのないサーバーでも確かめる。
-* 場面：負荷の途中で、閾値を下回る。断っている間の、容量を空ける操作と `ACK` / `NAK` / `TERM`。ディスクの空きの不足で Schedule が発行を待つ。再開の直後の、プロセスの強制終了。
+* 場面：負荷の途中で、閾値を下回る。断っている間の、容量を空ける操作と `ACK` / `NAK` / `DEFER` / `TERM`。ディスクの空きの不足で Schedule が発行を待つ。再開の直後の、プロセスの強制終了。
 
 ### Milestone 23：バックアップと復元
 

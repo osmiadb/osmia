@@ -230,7 +230,7 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 
 * 未完了イベントの `(テナント ID, 順序キー, seq)` だけを記録する軽量な Pending Index を持つ。
 * メモリ上の Active Tenant Scheduler には、「現在未処理イベントが 1 件以上あるテナント」だけをリングキューとして保持する。アイドル状態のテナントはメモリを消費しないため、稼働中のテナント数 $O(\text{Active Tenants})$ に比例してスケールする。
-* 配信時はリングを巡回し、`inflight < max_inflight_per_tenant` のテナントから順に `seq` を払い出す。`inflight` には `NAK` されて再配信を待っているイベントも含める。
+* 配信時はリングを巡回し、期限が到来した再配信待ち・先送り待ちのイベント、および `inflight < max_inflight_per_tenant` のテナントの待機のイベントから順に払い出す。`inflight` には `NAK` や期限切れで再配信を待っているイベントと `DEFER` で先送り待ちのイベントも含める。
 * テナント内では順序キーごとの待ち行列を持つ。処理中のイベントがある順序キーは、そのイベントが決着するまで払い出しの対象から外す。払い出すのは、止められていない順序キーと順序キーのないイベントのうち最も古い `seq` とする。メモリ消費量は未処理イベントを持つ順序キーの数に比例する。
 * テナントなしのイベントはリングの中で 1 枠として扱い、`max_inflight_per_tenant` の制限をかけない。
 
@@ -283,7 +283,7 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | EV-4 | 1 つの Consumer で、1 つのイベントの有効な `receipt` は、同時に 1 つまでである。無効な `receipt` による決着、`CANCEL`、`EXTEND` は、成功しない | [`receipt`](consumers.ja.md#receipt)、[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend) |
 | EV-5 | イベントは、`visible_at` より前に、配信されず、`FROM <stream>` に現れない。`CANCEL` をコミットしたイベントは、配信されない。まだ見えていないイベントの `receipt` は、見えるようになった後と `CANCEL` の後は無効である。同じ Stream、同じテナント、同じ名前の、まだ見えていないイベントは、1 つまでである | [時刻指定のイベント](streams.ja.md#時刻指定のイベント)、[`CANCEL`](streams.ja.md#cancel) |
 | EV-6 | 1 つの Consumer で、同じ順序キーのイベントが、同時に 2 件以上、処理中にならない。待機にある同じ順序キーのイベントは、見えるようになった順（再投入したイベントは末尾）に配信する | [順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信) |
-| EV-7 | テナントごとの処理中のイベントの数は、`max_inflight_per_tenant` を超えない | [配信と順序](consumers.ja.md#配信と順序) |
+| EV-7 | テナントごとの処理中のイベントの数は、`max_inflight_per_tenant` を超えない（`ALTER CONSUMER` で引き下げた後は、それを下回るまで新たな待機のイベントを配信しない） | [配信と順序](consumers.ja.md#配信と順序) |
 | EV-8 | 同じ Data Shard に属し、配信できるイベントを持ち続けている 2 つのテナントについて、その間に配信した件数の差は、1 を超えない | [配信と順序](consumers.ja.md#配信と順序) |
 | EV-9 | 各シャードの Stream が保持する容量は `max_size` を、テナントごとの容量は `max_size_per_tenant` を、各シャードの DLQ の容量は `dead_letter_max_size` を超えない | [`CREATE STREAM`](streams.ja.md#create-stream) |
 | EV-10 | `PAUSE CONSUMER` が成功を返した後、`RESUME CONSUMER` まで、その Consumer は配信しない | [一時停止](consumers.ja.md#一時停止) |

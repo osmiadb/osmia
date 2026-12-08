@@ -401,11 +401,14 @@ jobs:
     # modulo 3. So each test and each fixed seed runs in one shard. The
     # checks of the scenes of TestShortRun need every fixed seed, and the
     # job osmiatest-harness-other runs them. Measured with the race detector
-    # on 4 CPUs: harness-a about 470 seconds, and part 0 of TestShortRun
-    # 360. A slow runner took up to 1.6 times as long for harness-a (770
-    # seconds), and 2 times as long for TestShortRun, which starts many
-    # server processes. Move tests or seeds between the shards by those
-    # times when a shard nears the timeout. The runs with a defect switch,
+    # on 4 CPUs, with the runs on a disk: harness-a about 580 seconds, and
+    # the parts 0, 1, and 2 of TestShortRun 546, 459, and 414. The runners
+    # of CI took up to 1.4 times as long for harness-a (779 seconds), and up
+    # to 2.3 times as long for the parts of TestShortRun (up to 1110
+    # seconds), which start many server processes. A life of the harness
+    # that hangs adds the limit of a life (childLimit in test/harness) to
+    # its shard. Move tests or seeds between the shards by those times when
+    # a shard nears the timeout. The runs with a defect switch,
     # and the measures of the scale, skip themselves with the race detector.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

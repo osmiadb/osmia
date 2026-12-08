@@ -146,6 +146,27 @@ func TestRunFaultsInjectsTheClockJumps(t *testing.T) {
 	}
 }
 
+// TestARunPastTheTTLExpiresADay runs the variant of the clock jumps that
+// starts a server past the TTL of an Append-Only table, with a seed whose
+// load truncates the table after its last append. The run still expires a
+// day.
+func TestARunPastTheTTLExpiresADay(t *testing.T) {
+	if !testport.Enabled {
+		t.Skip("the clock of a server stands at a time only in the test-only build")
+	}
+	size := harness.Size{ClockJumps: 1}
+	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: 9472641251533938065, Root: keepRoot(), Size: size, Variant: "TTL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, res := range rep.Failed {
+		t.Errorf("%s found the violations %v, kept in %s", res.Fault, res.Violations, res.Kept)
+	}
+	if got := rep.Scenes[harness.SceneTTLExpired]; got < uint64(size.ClockJumps) {
+		t.Errorf("%d runs past the TTL counted the scene %s %d times, want at least once for each run", size.ClockJumps, harness.SceneTTLExpired, got)
+	}
+}
+
 // TestRunFaultsInjectsTheCutsOfConnections runs the cuts of the
 // connections of clients of a server: in the middle of requests, and after
 // Transactions sent CommitTx. Each run cuts, and the checks find no

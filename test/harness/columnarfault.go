@@ -101,14 +101,16 @@ func planServerColumnarFlip(s Seed) []serverLife {
 }
 
 // planServerTTL returns the lives of a run past the TTL of aoTable: a life
-// with the load, and a life whose server starts with the clock of the
-// operating system stopped at ttlClock. The leader time of that life is
-// past the TTL of the first day of aoDays, and before that of the second,
-// so its first round of the expiry commits an entry that expires the first
-// day, and the life then reads every table.
+// with the load and the batch txLoad.partRows after it, and a life whose
+// server starts with the clock of the operating system stopped at ttlClock.
+// The load can truncate aoTable after its last append, so the batch gives
+// the first day of aoDays a row in every run. The leader time of the second
+// life is past the TTL of the first day of aoDays, and before that of the
+// second, so its first round of the expiry commits an entry that expires the
+// first day, and the life then reads every table.
 func planServerTTL(Seed) []serverLife {
 	return []serverLife{
-		{load: true, small: true},
+		{load: true, small: true, partRows: true},
 		{small: true, clockAt: ttlClock},
 	}
 }

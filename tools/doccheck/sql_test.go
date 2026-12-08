@@ -122,6 +122,7 @@ func TestParsedInFull(t *testing.T) {
 		statements.Ack:                   true,
 		statements.Nak:                   true,
 		statements.Term:                  true,
+		statements.RedriveConsumer:       true,
 		statements.TruncateStream:        true,
 		statements.CreateStream:          true,
 		statements.AlterStream:           true,

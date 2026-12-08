@@ -143,6 +143,9 @@ func (m *pageTestTxn) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, str
 	return false, nil
 }
 func (m *pageTestTxn) Settle(commitrequest.ConsumerSettle, bool) error { return nil }
+func (m *pageTestTxn) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
+	return nil, errors.New("the transaction of the test takes no event of a DLQ")
+}
 func (m *pageTestTxn) Emits() int                                                         { return 0 }
 func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, bool, string)              {}
 func (m *pageTestTxn) PurgeStreams(string)                                                {}

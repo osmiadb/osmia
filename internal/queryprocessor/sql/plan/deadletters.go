@@ -91,3 +91,36 @@ func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
 	}
 	return ForwardKeyOrder
 }
+
+// DeadLetterMatch is the read of a REDRIVE or a DELETE FROM dead_letters():
+// the keys of the DLQ of the Consumer of one tenant, in the order of
+// dead_lettered_at and then of event_id, which the terms of WHERE that
+// compare dead_lettered_at with a value fixed for the statement narrow.
+// EXPLAIN shows no row for it, as for a read of dead_letters().
+type DeadLetterMatch struct {
+	bind.DeadLetterMatch
+	// Lower and Upper bound dead_lettered_at.
+	Lower, Upper []Bound
+}
+
+// RedriveConsumer is the plan of a REDRIVE CONSUMER.
+type RedriveConsumer struct {
+	Subplans
+	DeadLetterMatch
+}
+
+// DeleteDeadLetters is the plan of a DELETE FROM dead_letters().
+type DeleteDeadLetters struct {
+	Subplans
+	DeadLetterMatch
+	bind.Returning
+}
+
+func (*RedriveConsumer) planned()   {}
+func (*DeleteDeadLetters) planned() {}
+
+// deadLetterMatch returns the read of the bound match m.
+func deadLetterMatch(m bind.DeadLetterMatch) DeadLetterMatch {
+	lower, upper := streamBounds(terms(m.Where), Place{}, access.DeadLetteredAtColumn)
+	return DeadLetterMatch{DeadLetterMatch: m, Lower: lower, Upper: upper}
+}

@@ -123,7 +123,8 @@ type Request struct {
 // *Update, *Delete, *TruncateTable, *PurgeTenant, *CreateSchema,
 // *DropSchema, *CreateTable, *AlterTable, *DropTable, *CreateStream,
 // *AlterStream, *DropStream, *TruncateStream, *Emit, *Cancel, *Settle,
-// *CreateConsumer, *AlterConsumer, *DropConsumer, or *Nothing.
+// *RedriveConsumer, *DeleteDeadLetters, *CreateConsumer, *AlterConsumer,
+// *DropConsumer, or *Nothing.
 type Statement interface {
 	bound()
 }

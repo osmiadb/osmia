@@ -140,6 +140,12 @@ type Txn interface {
 	// Adjudicator checks that the delivery is still in progress, for a
 	// Consumer of a 'WORKQUEUE' Stream when workQueue is true.
 	Settle(s commitrequest.ConsumerSettle, workQueue bool) error
+	// TakeDeadLetters starts a statement that takes events from the DLQ of
+	// the Consumer consumer of the Stream stream, whose name with its
+	// namespace is name, for the tenant of the transaction: a REDRIVE when
+	// redrive is true, and a DELETE FROM dead_letters() otherwise. The
+	// commit moves or deletes the events that it takes.
+	TakeDeadLetters(stream, consumer catalog.ObjectID, name string, redrive bool) (*txn.DeadLetterTake, error)
 	// TruncateStream deletes the events of the tenant tenant of the Stream
 	// id at the commit, or its events with no tenant when hasTenant is
 	// false.
@@ -608,6 +614,15 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.cancel(p, env)
 	case *plan.Settle:
 		return Result{}, r.settle(p, env)
+	case *plan.RedriveConsumer:
+		n, _, err := r.takeDeadLetters(&p.DeadLetterMatch, true, false, env)
+		return Result{Count: n}, err
+	case *plan.DeleteDeadLetters:
+		n, rows, err := r.takeDeadLetters(&p.DeadLetterMatch, false, p.Items != nil, env)
+		if err != nil {
+			return Result{}, err
+		}
+		return r.returned(p.Returning, n, rows, env)
 	case *plan.CreateConsumer:
 		return r.createConsumer(p)
 	case *plan.AlterConsumer:

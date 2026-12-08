@@ -485,6 +485,15 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "(reason "+dump(n.Reason)+")")
 		}
 		list(strings.ToLower(n.Kind().Name()), items...)
+	case *RedriveConsumer:
+		items := []any{n.Consumer}
+		if n.Where != nil {
+			items = append(items, "(where "+dump(n.Where)+")")
+		}
+		if n.Limit != nil {
+			items = append(items, "(limit "+dump(n.Limit)+")")
+		}
+		list("redrive-consumer", items...)
 	case *Explain:
 		list("explain", n.Statement)
 	case *Unparsed:

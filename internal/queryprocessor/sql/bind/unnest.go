@@ -522,30 +522,48 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 		if len(ref.Parts) == 2 {
 			name.Schema = ref.Parts[0]
 		}
-		def, _, schema, err := consumer(name, b.catalog.Uses)
+		src, err := b.deadLetters(name, arg.Pos())
 		if err != nil {
-			return nil, at(err, arg.Pos())
+			return nil, err
 		}
-		_, tenanted := b.tenant.Get()
-		cols := access.DeadLetterColumns()
-		columns := make([]Column, len(cols))
-		for i, col := range cols {
-			columns[i] = Column{Name: col.Name, Type: col.Type}
-		}
-		r := &relation{name: c.name, columns: columns, at: f.Pos()}
+		r := deadLetterRelation(c.name, f.Pos())
 		if f.Alias != nil {
 			r.name = f.Alias.Name
+			r.qualifiers = []qualifier{{name: r.name}}
 		}
-		r.qualifiers = []qualifier{{name: r.name}}
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
-		return &DeadLetters{
-			DeadLetters: access.DeadLetters{Consumer: def},
-			Schema:      schema,
-			Object:      name.Name.Name,
-			Tenant:      b.tenant,
-			Every:       b.query && !tenanted,
-		}, nil
+		return src, nil
 	}
+}
+
+// deadLetters returns the DLQ of the Consumer name, written at the offset
+// pos, as the statement reads it: of the tenant of the transaction, or of
+// every tenant for a Query without a tenant ID. The statement uses the
+// definition of the Consumer.
+func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, error) {
+	def, _, schema, err := consumer(name, b.catalog.Uses)
+	if err != nil {
+		return nil, at(err, pos)
+	}
+	_, tenanted := b.tenant.Get()
+	return &DeadLetters{
+		DeadLetters: access.DeadLetters{Consumer: def},
+		Schema:      schema,
+		Object:      name.Name.Name,
+		Tenant:      b.tenant,
+		Every:       b.query && !tenanted,
+	}, nil
+}
+
+// deadLetterRelation returns the relation of the events of a DLQ, with the
+// columns of access.DeadLetterColumns, by the name name at the offset at.
+func deadLetterRelation(name string, at int) *relation {
+	cols := access.DeadLetterColumns()
+	columns := make([]Column, len(cols))
+	for i, col := range cols {
+		columns[i] = Column{Name: col.Name, Type: col.Type}
+	}
+	return &relation{name: name, columns: columns, at: at, qualifiers: []qualifier{{name: name}}}
 }

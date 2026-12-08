@@ -46,9 +46,9 @@ func consumerKeys(t *testing.T, consumer uint64, tenant keyspace.Tenant, at int6
 			c, tn, err := keyspace.DecodeConsumerTenantStatsKey(b)
 			return same(c, tn, err)
 		}},
-		{"pending", k(keyspace.ConsumerPendingKey(consumer, tenant, at, n, id)), sp(keyspace.ConsumerPendingSpan(consumer, tenant)), false, func(b []byte) bool {
-			c, tn, a, q, e, err := keyspace.DecodeConsumerPendingKey(b)
-			return same(c, tn, err) && a == at && q == n && e == id
+		{"pending", k(keyspace.ConsumerPendingKey(consumer, tenant, keyspace.ConsumerQueuePos{QueuedAt: at, Gen: ^n, Seq: n}, id)), sp(keyspace.ConsumerPendingSpan(consumer, tenant)), false, func(b []byte) bool {
+			c, tn, pos, e, err := keyspace.DecodeConsumerPendingKey(b)
+			return same(c, tn, err) && pos == keyspace.ConsumerQueuePos{QueuedAt: at, Gen: ^n, Seq: n} && e == id
 		}},
 		{"inflight", k(keyspace.ConsumerInflightKey(consumer, tenant, id)), sp(keyspace.ConsumerInflightSpan(consumer, tenant)), false, func(b []byte) bool {
 			c, tn, e, err := keyspace.DecodeConsumerInflightKey(b)
@@ -136,7 +136,9 @@ func FuzzConsumerKeys(f *testing.F) {
 }
 
 // The keys of each index are in the order of their parts: the times, also
-// before the epoch, then the sequence numbers, then the event IDs; the
+// before the epoch, then the sequence numbers, then the event IDs, with the
+// queue_gen between the time and the sequence number of the events that
+// wait for a delivery; the
 // ordering keys; the positions; and the times and then the tenants of the
 // oldest events in the DLQ.
 func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
@@ -157,8 +159,10 @@ func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 	k := keyOf(t)
 	ident := func(b byte) [16]byte { return [16]byte{b, 15: b} }
 	for name, key := range map[string]func(at) []byte{
-		"pending": func(a at) []byte { return k(keyspace.ConsumerPendingKey(4, tenant, a.time, a.n, ident(a.id))) },
-		"timer":   func(a at) []byte { return k(keyspace.ConsumerTimerKey(4, tenant, a.time, a.n, ident(a.id))) },
+		"pending": func(a at) []byte {
+			return k(keyspace.ConsumerPendingKey(4, tenant, keyspace.ConsumerQueuePos{QueuedAt: a.time, Seq: a.n}, ident(a.id)))
+		},
+		"timer": func(a at) []byte { return k(keyspace.ConsumerTimerKey(4, tenant, a.time, a.n, ident(a.id))) },
 	} {
 		got := slices.Clone(want)
 		slices.Reverse(got)
@@ -166,6 +170,18 @@ func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Errorf("the keys %s sort as %v, want %v", name, got, want)
 		}
+	}
+	queue := []keyspace.ConsumerQueuePos{
+		{QueuedAt: -1, Gen: math.MaxUint64, Seq: math.MaxUint64}, {QueuedAt: 0, Seq: math.MaxUint64},
+		{QueuedAt: 0, Gen: 1}, {QueuedAt: 0, Gen: 1, Seq: 1}, {QueuedAt: 0, Gen: 2}, {QueuedAt: 1},
+	}
+	gotQueue := slices.Clone(queue)
+	slices.Reverse(gotQueue)
+	slices.SortFunc(gotQueue, func(a, b keyspace.ConsumerQueuePos) int {
+		return bytes.Compare(k(keyspace.ConsumerPendingKey(4, tenant, a, ident(9))), k(keyspace.ConsumerPendingKey(4, tenant, b, ident(9))))
+	})
+	if !slices.Equal(gotQueue, queue) {
+		t.Errorf("the keys of the events that wait for a delivery sort as %v, want %v", gotQueue, queue)
 	}
 	var dlqWant []at
 	for _, a := range want {
@@ -222,6 +238,7 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 	meta := keyspace.ConsumerShardMeta{
 		StartVisibleAt: math.MinInt64, LatestMode: true, BackfillDone: true, ShardInflightCount: 1,
 		ShardDLQCount: math.MaxUint64, ShardDLQBytes: 3, DroppedUnconsumedCount: 4, DLQDroppedCount: math.MaxUint64 - 1,
+		RedrivenCount: math.MaxUint64 - 2,
 	}
 	for _, m := range []keyspace.ConsumerShardMeta{meta, {}, {BackfillDone: true}} {
 		if got, err := keyspace.DecodeConsumerShardMeta(keyspace.EncodeConsumerShardMeta(m)); err != nil || got != m {
@@ -230,7 +247,8 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 	}
 	stats := keyspace.ConsumerTenantStats{
 		SeekEpoch: math.MaxUint64, LagCount: 1, InflightCount: 2, BlockedKeyCount: 3, DLQCount: 4, DLQBytes: 5,
-		OldestPendingAt: math.MinInt64, OldestDLQAt: math.MaxInt64, MinHeldPos: math.MaxUint64 - 7,
+		OldestPendingAt: math.MinInt64, OldestDLQAt: math.MaxInt64, HeldCount: 6, MinHeldPos: math.MaxUint64 - 7,
+		LastQueuedAt: math.MinInt64 + 1, LastQueueGen: math.MaxUint64 - 9,
 	}
 	if got, err := keyspace.DecodeConsumerTenantStats(keyspace.EncodeConsumerTenantStats(stats)); err != nil || got != stats {
 		t.Errorf("counts of a tenant: %+v, %v, want %+v", got, err, stats)
@@ -322,7 +340,7 @@ func TestTheConsumerValuesRefuseBrokenBytes(t *testing.T) {
 		"ordering id": func(b []byte) error { _, err := keyspace.DecodeStreamEventIDValue(b); return err },
 	}
 	for name, decode := range fixed {
-		for _, b := range [][]byte{nil, make([]byte, 7), make([]byte, 73)} {
+		for _, b := range [][]byte{nil, make([]byte, 7), make([]byte, 97)} {
 			if decode(b) == nil {
 				t.Errorf("%s: the value of %d bytes decoded", name, len(b))
 			}
@@ -342,8 +360,10 @@ func TestTheConsumerKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 	bad := keyspace.ForTenant("a\x00b")
 	var id [16]byte
 	for name, build := range map[string]func() ([]byte, error){
-		"counts":    func() ([]byte, error) { return keyspace.ConsumerTenantStatsKey(1, bad) },
-		"pending":   func() ([]byte, error) { return keyspace.ConsumerPendingKey(1, bad, 0, 1, id) },
+		"counts": func() ([]byte, error) { return keyspace.ConsumerTenantStatsKey(1, bad) },
+		"pending": func() ([]byte, error) {
+			return keyspace.ConsumerPendingKey(1, bad, keyspace.ConsumerQueuePos{Seq: 1}, id)
+		},
 		"inflight":  func() ([]byte, error) { return keyspace.ConsumerInflightKey(1, bad, id) },
 		"timer":     func() ([]byte, error) { return keyspace.ConsumerTimerKey(1, bad, 0, 1, id) },
 		"ordering":  func() ([]byte, error) { return keyspace.ConsumerOrderingKey(1, bad, "o") },

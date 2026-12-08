@@ -34,9 +34,10 @@ type Consumer struct {
 	Delivered, Acked, Naked, Termed, Expired uint64
 	DeadLetteredMaxDeliver, DeadLetteredTerm uint64
 	// DroppedUnconsumed and DeadLetterDropped are the totals of the events
-	// that the limits of the Stream and of the DLQ removed, which the state
-	// of the Consumer keeps.
-	DroppedUnconsumed, DeadLetterDropped uint64
+	// that the limits of the Stream and of the DLQ removed, and Redriven the
+	// total of the events that REDRIVE moved back from the DLQ, which the
+	// state of the Consumer keeps.
+	DroppedUnconsumed, DeadLetterDropped, Redriven uint64
 }
 
 // ShardCount is a number of one shard.
@@ -59,9 +60,9 @@ const (
 // that read returns, at each scrape: one series for each Consumer, and for
 // osmia_consumer_inflight_events one for each Consumer and shard. A
 // Consumer with no event that waits for a delivery has no series of
-// osmia_consumer_oldest_pending_age_seconds. No Consumer is paused, and
-// none had events redriven. Before the server sets it, the metrics have no
-// series. When read fails, /metrics answers 500.
+// osmia_consumer_oldest_pending_age_seconds. No Consumer is paused. Before
+// the server sets it, the metrics have no series. When read fails, /metrics
+// answers 500.
 func (r *Registry) ObserveConsumers(read func() ([]Consumer, error)) { r.consumers.Store(&read) }
 
 // SettleFailed counts an operation of Settle with the action action that
@@ -111,7 +112,7 @@ func (r *Registry) registerConsumers() error {
 		{"osmia_consumer_dead_letter_dropped_events_total", r.reg.RegisterOsmiaConsumerDeadLetterDroppedEventsTotalFunc, func(c Consumer) (float64, bool) {
 			return float64(c.DeadLetterDropped), true
 		}},
-		{"osmia_consumer_redriven_events_total", r.reg.RegisterOsmiaConsumerRedrivenEventsTotalFunc, func(Consumer) (float64, bool) { return 0, true }},
+		{"osmia_consumer_redriven_events_total", r.reg.RegisterOsmiaConsumerRedrivenEventsTotalFunc, func(c Consumer) (float64, bool) { return float64(c.Redriven), true }},
 	}
 	for _, g := range plain {
 		value := g.value

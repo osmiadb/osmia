@@ -92,7 +92,8 @@ func (p *parser) update() *Update {
 }
 
 // delete parses DELETE, from a table or from dead_letters(<consumer>). Only
-// a delete from dead_letters() takes LIMIT.
+// a delete from dead_letters() takes LIMIT, and only a delete from a table
+// takes IN BACKGROUND.
 func (p *parser) delete() *Delete {
 	d := &Delete{At: p.advance().pos}
 	p.expectKeyword("FROM")
@@ -113,7 +114,9 @@ func (p *parser) delete() *Delete {
 		d.Limit = p.expr()
 	}
 	d.Returning = p.returning()
-	d.InBackground = p.inBackground()
+	if d.Table != nil {
+		d.InBackground = p.inBackground()
+	}
 	return d
 }
 

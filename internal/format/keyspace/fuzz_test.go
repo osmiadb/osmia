@@ -97,7 +97,9 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	f.Add(byte(0), keyspace.ConsumerShardMetaKey(4))
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerDLQAgeKey(4, 10, tenant) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerTenantStatsKey(4, tenant) })
-	addErr(0, func() ([]byte, error) { return keyspace.ConsumerPendingKey(4, tenant, 10, 2, id) })
+	addErr(0, func() ([]byte, error) {
+		return keyspace.ConsumerPendingKey(4, tenant, keyspace.ConsumerQueuePos{QueuedAt: 10, Gen: 1, Seq: 2}, id)
+	})
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerInflightKey(4, tenant, id) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerTimerKey(4, tenant, 10, 2, id) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerOrderingKey(4, tenant, "ord") })
@@ -588,14 +590,14 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var cid, seq uint64
-		var at int64
+		var cid uint64
+		var pos keyspace.ConsumerQueuePos
 		var id [16]byte
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { cid, tn, at, seq, id, err = keyspace.DecodeConsumerPendingKey(data) })
+		fuzzcheck.Alloc(t, n, func() { cid, tn, pos, id, err = keyspace.DecodeConsumerPendingKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "consumer pending key", data, func() ([]byte, error) { return keyspace.ConsumerPendingKey(cid, tn, at, seq, id) })
+			checkCanonicalKey(t, "consumer pending key", data, func() ([]byte, error) { return keyspace.ConsumerPendingKey(cid, tn, pos, id) })
 		}
 	}
 	{

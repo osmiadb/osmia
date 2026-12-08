@@ -312,8 +312,8 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 	if id, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
 		return cval{kind: ckMeta, group: cgroup{consumer: id}}, nil
 	}
-	if c, tn, at, seq, id, err := keyspace.DecodeConsumerPendingKey(key); err == nil {
-		v := cval{kind: ckPending, group: cgroup{consumer: c, tenant: tn}, id: id, visibleAt: at, seq: seq}
+	if c, tn, pos, id, err := keyspace.DecodeConsumerPendingKey(key); err == nil {
+		v := cval{kind: ckPending, group: cgroup{consumer: c, tenant: tn}, id: id, visibleAt: pos.QueuedAt, seq: pos.Seq}
 		if value != nil {
 			p, err := keyspace.DecodeConsumerPending(value)
 			if err != nil {

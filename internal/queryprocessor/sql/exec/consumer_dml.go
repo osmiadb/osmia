@@ -9,9 +9,11 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -143,4 +145,89 @@ func settleReceipt(tx Txn, s Settlement) error {
 // Consumer does not exist.
 func receiptOfNoConsumer() error {
 	return dberr.New(reasons.ReceiptInvalid, "the receipt names a delivery of a consumer that does not exist; the drop of a consumer makes the receipts of its deliveries invalid")
+}
+
+// takeDeadLetters runs the match m of a REDRIVE, when redrive is true, or of
+// a DELETE FROM dead_letters(): it reads the DLQ of the Consumer for the
+// tenant of the transaction in the order of dead_lettered_at and then of
+// event_id, from the bounds of dead_lettered_at, and takes each event for
+// which WHERE holds, until LIMIT events. It skips an event that an earlier
+// statement of the transaction took, and reads nothing when an earlier
+// TRUNCATE STREAM or PURGE TENANT deletes the DLQ, or LIMIT is 0. It returns
+// the number of the events, and their rows when keep is true, which count in
+// the working memory of the statement. It reads the bytes of an event only
+// for WHERE and for the rows.
+func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *bind.Env) (uint64, []access.Row, error) {
+	src := m.Source
+	def := src.Consumer
+	limit, err := count(m.Limit, env)
+	if err != nil {
+		return 0, nil, err
+	}
+	take, err := r.tx.TakeDeadLetters(def.Stream, def.ID, src.Schema+"."+src.Object, redrive)
+	if err != nil {
+		return 0, nil, err
+	}
+	rng, ok := deadLetterRange(m, env)
+	if limit == 0 || take.Gone() || !ok {
+		return 0, nil, nil
+	}
+	kt := keyspace.NoTenant()
+	if id, has := src.Tenant.Get(); has {
+		kt = keyspace.ForTenant(id)
+	}
+	var n uint64
+	var rows []access.Row
+	err = access.MatchDeadLetters(r.tx, r.acct, src.DeadLetters, kt, rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
+		taken, err := take.Taken(it.EventID)
+		if err != nil || taken {
+			return true, err
+		}
+		var row []types.Value
+		if m.Where != nil || keep {
+			if row, err = values(); err != nil {
+				return false, err
+			}
+		}
+		if ok, err := holds(m.Where, row, env); err != nil || !ok {
+			return true, err
+		}
+		if err := take.Take(it); err != nil {
+			return false, err
+		}
+		if keep {
+			if err := r.acct.Hold(access.RowMemorySize(access.ValuesSize(row), row)); err != nil {
+				return false, err
+			}
+			rows = append(rows, access.Row{Values: row})
+		}
+		n++
+		return limit < 0 || n < uint64(limit), nil
+	})
+	return n, rows, err
+}
+
+// deadLetterRange returns the range of dead_lettered_at that the bounds of
+// the match m give in the environment env. ok is false when no event can be
+// in the range.
+func deadLetterRange(m *plan.DeadLetterMatch, env *bind.Env) (rng access.DeadLetterRange, ok bool) {
+	for _, b := range m.Lower {
+		v, ok, empty := streamBound(b, true, true, nil, env)
+		switch {
+		case empty:
+			return rng, false
+		case ok && (!rng.HasLower || v.time > rng.Lower):
+			rng.HasLower, rng.Lower = true, v.time
+		}
+	}
+	for _, b := range m.Upper {
+		v, ok, empty := streamBound(b, true, false, nil, env)
+		switch {
+		case empty:
+			return rng, false
+		case ok && (!rng.HasUpper || v.time < rng.Upper):
+			rng.HasUpper, rng.Upper = true, v.time
+		}
+	}
+	return rng, true
 }

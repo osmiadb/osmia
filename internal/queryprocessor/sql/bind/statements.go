@@ -38,8 +38,8 @@ func (kindBinders) Cancel(statements.Kind) bindFunc                { return type
 func (kindBinders) Ack(statements.Kind) bindFunc                   { return typed((*binder).bindSettle) }
 func (kindBinders) Nak(statements.Kind) bindFunc                   { return typed((*binder).bindSettle) }
 func (kindBinders) Term(statements.Kind) bindFunc                  { return typed((*binder).bindSettle) }
-func (kindBinders) RedriveConsumer(statements.Kind) bindFunc       { return unbuilt }
-func (kindBinders) DeleteFromDeadLetters(statements.Kind) bindFunc { return unbuilt }
+func (kindBinders) RedriveConsumer(statements.Kind) bindFunc       { return typed((*binder).bindRedrive) }
+func (kindBinders) DeleteFromDeadLetters(statements.Kind) bindFunc { return typed((*binder).bindDeleteDeadLetters) }
 func (kindBinders) SeekConsumer(statements.Kind) bindFunc          { return unbuilt }
 func (kindBinders) TruncateStream(statements.Kind) bindFunc        { return typed((*binder).bindTruncateStream) }
 func (kindBinders) PurgeTenant(statements.Kind) bindFunc           { return typed((*binder).bindPurgeTenant) }

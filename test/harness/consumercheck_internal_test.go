@@ -123,7 +123,7 @@ func (h *consumerHistory) pending(tn string, n byte, key string) logentry.TableP
 	h.t.Helper()
 	h.streamEvent(tn, n, key)
 	ev := testEvent(n, key)
-	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), ev.VisibleAt, ev.Seq, consumerEventID(n))
+	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), keyspace.VisibleQueuePos(ev), consumerEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func (h *consumerHistory) pending(tn string, n byte, key string) logentry.TableP
 func (h *consumerHistory) delPending(tn string, n byte) logentry.TableDelete {
 	h.t.Helper()
 	ev := testEvent(n, "")
-	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), ev.VisibleAt, ev.Seq, consumerEventID(n))
+	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), keyspace.VisibleQueuePos(ev), consumerEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -598,7 +598,7 @@ func (h *consumerHistory) pendingAt(tn string, n byte, at int64) (logentry.Table
 	h.streamEvent(tn, n, "")
 	ev := testEvent(n, "")
 	ev.VisibleAt = at
-	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), ev.VisibleAt, ev.Seq, consumerEventID(n))
+	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), keyspace.VisibleQueuePos(ev), consumerEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
 	}

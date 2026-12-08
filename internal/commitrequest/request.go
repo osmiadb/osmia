@@ -59,13 +59,14 @@ type Request struct {
 	// StreamOps are the operations on the Streams of the shard, in the
 	// order in which the transaction ran them: each a StreamEmit, a
 	// StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote,
-	// a StreamCancel, or a StreamExtend, or the one operation of a Consumer:
-	// a ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, or a
-	// ConsumerBackfill. The Adjudicator applies them when it decides the
-	// commit, so it gives the events their sequence numbers and times in the
-	// order of the LSNs, and checks the limits of the Streams on the state
-	// of the commit. The entry has their writes after the Columnar
-	// mutations.
+	// a StreamCancel, or a StreamExtend, or an operation on a Consumer: a
+	// ConsumerSettle, a ConsumerRedrive, or a ConsumerDeleteDLQ, or the one
+	// operation of its request on a Consumer: a ConsumerDeliver, a
+	// ConsumerExpire, or a ConsumerBackfill. The Adjudicator applies them
+	// when it decides the commit, so it gives the events their sequence
+	// numbers and times in the order of the LSNs, and checks the limits of
+	// the Streams on the state of the commit. The entry has their writes
+	// after the Columnar mutations.
 	StreamOps []StreamOp
 	// Finalize, when it is not nil, runs when the Adjudicator has decided
 	// that the request commits, and has given the events of StreamOps their
@@ -105,8 +106,8 @@ func (r Request) NoWrite() bool {
 // StreamOp is an operation on a Stream of a commit request: a StreamEmit, a
 // StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote, a
 // StreamCancel, a StreamExtend, or an operation on a Consumer of a Stream: a
-// ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, or a
-// ConsumerBackfill.
+// ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, a ConsumerBackfill, a
+// ConsumerRedrive, or a ConsumerDeleteDLQ.
 type StreamOp interface {
 	isStreamOp()
 }
@@ -368,6 +369,50 @@ type ConsumerBackfill struct {
 // MaxBackfilledEvents is the most events that one ConsumerBackfill gives.
 const MaxBackfilledEvents = 1000
 
+// DeadLetter names an event in the DLQ of a Consumer by the key of the
+// event there: the time at which it moved to the DLQ, in microseconds since
+// the Unix epoch, and its event ID.
+type DeadLetter struct {
+	DeadLetteredAt int64
+	EventID        [16]byte
+}
+
+// ConsumerRedrive moves the events Items from the DLQ of the Consumer
+// Consumer of the Stream Stream, of the tenant Tenant, or with no tenant
+// when HasTenant is false, back to the events that wait for a delivery by
+// the Consumer, as one REDRIVE does: after every event that waits for a
+// delivery before the commit, in the order of their sequence numbers. Each
+// event keeps its position in the Stream layer until it is settled or
+// deleted, also when the Stream deletes it, and its deliveries start again
+// from 0.
+//
+// The transaction read the DLQ where the events are, so a commit after its
+// snapshot that changed them is a conflict. Only an earlier operation of
+// the same request can remove an event from the DLQ before the
+// ConsumerRedrive: a move to the DLQ whose dead_letter_max_size deletes the
+// oldest events. The ConsumerRedrive skips such an event.
+type ConsumerRedrive struct {
+	Stream    logentry.StreamID
+	Consumer  uint64
+	HasTenant bool
+	Tenant    string
+	Items     []DeadLetter
+}
+
+// ConsumerDeleteDLQ deletes the events Items from the DLQ of the Consumer
+// Consumer of the Stream Stream, of the tenant Tenant, or with no tenant
+// when HasTenant is false, as one DELETE FROM dead_letters() does. The
+// position of an event in the Stream layer is deleted when nothing else
+// holds it. It skips an event that is no longer in the DLQ, as
+// ConsumerRedrive does.
+type ConsumerDeleteDLQ struct {
+	Stream    logentry.StreamID
+	Consumer  uint64
+	HasTenant bool
+	Tenant    string
+	Items     []DeadLetter
+}
+
 func (StreamEmit) isStreamOp()        {}
 func (StreamTruncate) isStreamOp()    {}
 func (StreamPurgeTenant) isStreamOp() {}
@@ -379,6 +424,8 @@ func (ConsumerDeliver) isStreamOp()   {}
 func (ConsumerSettle) isStreamOp()    {}
 func (ConsumerExpire) isStreamOp()    {}
 func (ConsumerBackfill) isStreamOp()  {}
+func (ConsumerRedrive) isStreamOp()   {}
+func (ConsumerDeleteDLQ) isStreamOp() {}
 
 // Delivery is one delivery of an event to a Consumer, which a
 // ConsumerDeliver made.

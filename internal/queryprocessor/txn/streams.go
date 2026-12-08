@@ -18,7 +18,8 @@ import (
 
 // A transaction keeps its operations on the Streams until its commit, in the
 // order of its statements: the events of EMIT, the scheduled events that
-// CANCEL deletes, the settlements of ACK, NAK, and TERM, the deletions of
+// CANCEL deletes, the settlements of ACK, NAK, and TERM, the events that
+// REDRIVE moves and DELETE FROM dead_letters() deletes, the deletions of
 // TRUNCATE STREAM, and the deletions of PURGE TENANT in each Stream. They are
 // no writes of keys: the Adjudicator applies them when it decides the
 // commit, so that it gives the events their sequence numbers and times in
@@ -86,13 +87,16 @@ const (
 	opSettle
 	opTruncate
 	opPurge
+	opRedrive
+	opDeleteDLQ
 )
 
 // streamOp is an operation of a transaction on a Stream.
 type streamOp struct {
 	kind streamOpKind
 	// stream is the Stream of an EMIT and of a TRUNCATE STREAM, and name its
-	// name with its namespace.
+	// name with its namespace, or the name of the Consumer of a REDRIVE and
+	// of a DELETE FROM dead_letters().
 	stream catalog.ObjectID
 	name   string
 	// event is the event of an EMIT, and schedule when it becomes visible.
@@ -102,6 +106,10 @@ type streamOp struct {
 	// settlement of an ACK, a NAK, or a TERM.
 	cancel commitrequest.StreamCancel
 	settle commitrequest.ConsumerSettle
+	// redrive is the REDRIVE of a REDRIVE CONSUMER, and deleteDLQ the
+	// deletion of a DELETE FROM dead_letters().
+	redrive   commitrequest.ConsumerRedrive
+	deleteDLQ commitrequest.ConsumerDeleteDLQ
 	// hasTenant and tenant are the tenant of a TRUNCATE STREAM, and tenant
 	// the tenant of a PURGE TENANT.
 	hasTenant bool
@@ -357,6 +365,10 @@ func eventTenant(has bool, tenant string) keyspace.Tenant {
 // the commit of t, or its events with no tenant when hasTenant is false.
 func (t *Tx) TruncateStream(id catalog.ObjectID, name string, hasTenant bool, tenant string) {
 	t.streamOps = append(t.streamOps, streamOp{kind: opTruncate, stream: id, name: name, hasTenant: hasTenant, tenant: tenant})
+	if t.dlq.truncated == nil {
+		t.dlq.truncated = map[streamTenant]struct{}{}
+	}
+	t.dlq.truncated[streamTenant{stream: id, tenant: eventTenant(hasTenant, tenant)}] = struct{}{}
 }
 
 // PurgeStreams deletes the events of the tenant tenant, and every key of each
@@ -364,6 +376,10 @@ func (t *Tx) TruncateStream(id catalog.ObjectID, name string, hasTenant bool, te
 // of t.
 func (t *Tx) PurgeStreams(tenant string) {
 	t.streamOps = append(t.streamOps, streamOp{kind: opPurge, tenant: tenant})
+	if t.dlq.purged == nil {
+		t.dlq.purged = map[keyspace.Tenant]struct{}{}
+	}
+	t.dlq.purged[keyspace.ForTenant(tenant)] = struct{}{}
 }
 
 // UseStream records that a statement of t used the definition of the Stream
@@ -433,6 +449,16 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 			ops = append(ops, op.cancel)
 		case opSettle:
 			ops = append(ops, op.settle)
+		case opRedrive:
+			if err := consumerDef(c, catalog.ObjectID(op.redrive.Consumer), op.name); err != nil {
+				return nil, err
+			}
+			ops = append(ops, op.redrive)
+		case opDeleteDLQ:
+			if err := consumerDef(c, catalog.ObjectID(op.deleteDLQ.Consumer), op.name); err != nil {
+				return nil, err
+			}
+			ops = append(ops, op.deleteDLQ)
 		case opTruncate:
 			if _, err := streamDef(c, op.stream, op.name); err != nil {
 				return nil, err
@@ -470,6 +496,20 @@ func streamDef(c catalog.Reader, id catalog.ObjectID, name string) (*catalog.Str
 		return nil, catalog.NotFound("stream", name)
 	}
 	return s, nil
+}
+
+// consumerDef checks that the catalog c has the Consumer id, whose name with
+// its namespace is name, as streamDef checks a Stream. It fails with
+// OBJECT_NOT_FOUND when c has no such Consumer.
+func consumerDef(c catalog.Reader, id catalog.ObjectID, name string) error {
+	d, found, err := c.Descriptor(id)
+	if err != nil {
+		return err
+	}
+	if _, ok := d.(*catalog.Consumer); !found || !ok {
+		return catalog.NotFound("consumer", name)
+	}
+	return nil
 }
 
 // streamLimits returns the limits of the events of s, as the Adjudicator

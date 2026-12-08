@@ -2,9 +2,11 @@ package access
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -120,6 +122,83 @@ func scanTenantDeadLetters(tx StreamReader, src txn.Source, acct *account.Statem
 	})
 }
 
+// DeadLetterRange bounds the dead_lettered_at of the events that a read of a
+// DLQ reads, in microseconds since the Unix epoch: from Lower, Lower
+// included, up to Upper, Upper not included. A bound whose Has field is false
+// does not bound the range.
+type DeadLetterRange struct {
+	HasLower, HasUpper bool
+	Lower, Upper       int64
+}
+
+// errMatchStop stops the read of MatchDeadLetters.
+var errMatchStop = errors.New("the read of the DLQ stops")
+
+// MatchDeadLetters calls fn with each event in the DLQ of the Consumer d for
+// the tenant kt whose dead_lettered_at is in rng, in the order of
+// dead_lettered_at and then of event_id: with the item that names the
+// event, and with values, which reads the bytes of the event and returns its
+// values in the order of DeadLetterColumns. fn returns false to stop the
+// read. It passes each key, each value, and the bytes of each event that
+// values reads through acct. A REDRIVE and a DELETE FROM dead_letters() read
+// the DLQ with it.
+//
+// It records the read of the keys that it touched, with no source: from the
+// start of rng up to the key at which fn stopped, that key included, or the
+// whole range when fn did not stop. So a commit after the snapshot that
+// changes an event in the keys before that key, or adds one there, is a
+// conflict, and an event that moves to the DLQ after them is not.
+func MatchDeadLetters(tx StreamReader, acct *account.Statement, d DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, fn func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error)) error {
+	id := uint64(d.Consumer.ID)
+	whole, err := keyspace.ConsumerDLQSpan(id, kt)
+	if err != nil {
+		// A tenant ID with the byte that ends a tenant ID in a key has no
+		// event.
+		return nil
+	}
+	lower, upper := whole.Start, whole.End
+	// The zero event ID comes first among the events of one time, so the
+	// key of a time with it is before every key of that time.
+	if rng.HasLower {
+		if lower, err = keyspace.ConsumerDLQKey(id, kt, rng.Lower, [16]byte{}); err != nil {
+			return err
+		}
+	}
+	if rng.HasUpper {
+		if upper, err = keyspace.ConsumerDLQKey(id, kt, rng.Upper, [16]byte{}); err != nil {
+			return err
+		}
+	}
+	if bytes.Compare(lower, upper) >= 0 {
+		return nil
+	}
+	dr := &deadLetterReader{tx: tx, acct: acct, stream: logentry.StreamID(d.Consumer.Stream)}
+	var touched []byte
+	stopped := false
+	err = tx.LookupRange(lower, upper, func(key, value []byte) error {
+		if _, err := dr.size(key, value); err != nil {
+			return err
+		}
+		touched = bytes.Clone(key)
+		more, err := fn(commitrequest.DeadLetter{DeadLetteredAt: dr.at, EventID: dr.id}, dr.values)
+		if err != nil {
+			return err
+		}
+		if !more {
+			stopped = true
+			return errMatchStop
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errMatchStop) {
+		return err
+	}
+	if stopped {
+		return tx.RecordReadRange(nil, lower, keyAfter(touched))
+	}
+	return tx.RecordReadRange(nil, lower, upper)
+}
+
 // DeadLetterPageOptions configures ScanDeadLetterPage.
 type DeadLetterPageOptions struct {
 	// Reverse reads the events from the last key of the DLQ to the first.
@@ -184,15 +263,16 @@ type deadLetterReader struct {
 	tx     StreamReader
 	acct   *account.Statement
 	stream logentry.StreamID
-	// key, at, and d are the key, the dead_lettered_at, and the value of the
-	// event of the last call of size.
+	// key, at, id, and d are the key, the dead_lettered_at, the event ID,
+	// and the value of the event of the last call of size.
 	key []byte
 	at  int64
+	id  [16]byte
 	d   keyspace.ConsumerDeadLetter
 }
 
 func (r *deadLetterReader) size(key, value []byte) (int64, error) {
-	_, _, at, _, err := keyspace.DecodeConsumerDLQKey(key)
+	_, _, at, id, err := keyspace.DecodeConsumerDLQKey(key)
 	if err != nil {
 		return 0, err
 	}
@@ -203,7 +283,7 @@ func (r *deadLetterReader) size(key, value []byte) (int64, error) {
 	if err := r.acct.Pass(len(key) + len(value)); err != nil {
 		return 0, err
 	}
-	r.key, r.at, r.d = key, at, d
+	r.key, r.at, r.id, r.d = key, at, id, d
 	return int64(d.Event.Size), nil
 }
 

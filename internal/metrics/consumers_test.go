@@ -34,7 +34,7 @@ func TestTheMetricsOfTheConsumersReadTheConsumers(t *testing.T) {
 			SchemaName: "public", ConsumerName: "w", Workers: 2, LagEvents: 3, HasOldestPending: true, OldestPendingAge: 4 * time.Second,
 			Inflight: []ShardCount{{ShardID: "shard_0", N: 1}, {ShardID: "shard_1", N: 5}}, BlockedOrderingKeys: 1,
 			DeadLetterEvents: 6, DeadLetterSizeBytes: 60, Delivered: 7, Acked: 8, Naked: 9, Termed: 10, Expired: 11,
-			DeadLetteredMaxDeliver: 12, DeadLetteredTerm: 13, DroppedUnconsumed: 14, DeadLetterDropped: 15,
+			DeadLetteredMaxDeliver: 12, DeadLetteredTerm: 13, DroppedUnconsumed: 14, DeadLetterDropped: 15, Redriven: 16,
 		},
 		{SchemaName: "public", ConsumerName: "idle"},
 	}
@@ -61,7 +61,7 @@ func TestTheMetricsOfTheConsumersReadTheConsumers(t *testing.T) {
 		`osmia_consumer_dead_lettered_events_total{consumer_name="w",dead_letter_reason="TERM",schema_name="public"} 13`,
 		series("osmia_consumer_dropped_unconsumed_events_total", "w", "") + " 14",
 		series("osmia_consumer_dead_letter_dropped_events_total", "w", "") + " 15",
-		series("osmia_consumer_redriven_events_total", "w", "") + " 0",
+		series("osmia_consumer_redriven_events_total", "w", "") + " 16",
 		series("osmia_consumer_workers", "idle", "") + " 0",
 		`osmia_settle_failures_total{action="ACK",reason="RECEIPT_INVALID"} 2`,
 	} {

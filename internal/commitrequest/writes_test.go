@@ -1,0 +1,57 @@
+package commitrequest_test
+
+import (
+	"os"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+)
+
+func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
+
+// dlqOp is a REDRIVE or a deletion from a DLQ of the events items.
+type dlqOp func(items []commitrequest.DeadLetter) interface{ MaxWrites() (int, error) }
+
+var dlqOps = map[string]dlqOp{
+	"redrive": func(items []commitrequest.DeadLetter) interface{ MaxWrites() (int, error) } {
+		return commitrequest.ConsumerRedrive{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "acme", Items: items}
+	},
+	"delete": func(items []commitrequest.DeadLetter) interface{ MaxWrites() (int, error) } {
+		return commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "acme", Items: items}
+	},
+}
+
+// The bound of a REDRIVE and of a deletion from a DLQ grows by the same
+// number of bytes for each event, whatever its time and its event ID, on top
+// of what the operation writes once.
+func TestTheBoundOfADLQOperationGrowsWithItsEvents(t *testing.T) {
+	for name, op := range dlqOps {
+		bound := func(items []commitrequest.DeadLetter) int {
+			t.Helper()
+			n, err := op(items).MaxWrites()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		base := bound(nil)
+		one := bound([]commitrequest.DeadLetter{{DeadLetteredAt: 1, EventID: [16]byte{1}}})
+		three := bound([]commitrequest.DeadLetter{{DeadLetteredAt: -5}, {DeadLetteredAt: 1 << 60, EventID: [16]byte{15: 0xff}}, {}})
+		if base <= 0 || one <= base || three-base != 3*(one-base) {
+			t.Errorf("%s: the bounds of 0, 1, and 3 events are %d, %d, and %d, want a base and one step for each event", name, base, one, three)
+		}
+	}
+}
+
+// The bound fails for a tenant ID that a key cannot hold.
+func TestTheBoundOfADLQOperationRefusesATenantThatNoKeyHolds(t *testing.T) {
+	for name, op := range map[string]interface{ MaxWrites() (int, error) }{
+		"redrive": commitrequest.ConsumerRedrive{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "a\x00b"},
+		"delete":  commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "a\x00b"},
+	} {
+		if _, err := op.MaxWrites(); err == nil {
+			t.Errorf("%s: the bound of a tenant ID with the byte 0 has no error", name)
+		}
+	}
+}

@@ -84,7 +84,7 @@ func (r *probeRows) Row(values []types.Value) error {
 	return nil
 }
 
-var probeStopScan = errors.New("probe stop scan")
+var errProbeStopScan = errors.New("probe stop scan")
 
 // probeStats tracks which post-crash continuation probes ran across a run.
 type probeStats struct {
@@ -333,9 +333,9 @@ func viewHasKeyInSpan(v *statemachine.View, sp keyspace.Span) (bool, error) {
 	found := false
 	err := v.Scan(sp.Start, sp.End, func(_, _ []byte) error {
 		found = true
-		return probeStopScan
+		return errProbeStopScan
 	})
-	if errors.Is(err, probeStopScan) {
+	if errors.Is(err, errProbeStopScan) {
 		return true, nil
 	}
 	return found, err
@@ -775,11 +775,11 @@ func probeScheduledAndConsumer(
 			}
 			if visAt <= targetNow.UnixMicro() {
 				hasDueSched = true
-				return probeStopScan
+				return errProbeStopScan
 			}
 			return nil
 		})
-		if errors.Is(err, probeStopScan) {
+		if errors.Is(err, errProbeStopScan) {
 			err = nil
 		}
 	}
@@ -813,11 +813,11 @@ func probeScheduledAndConsumer(
 			}
 			if visAt <= clk.Now().UnixMicro() {
 				remainingDue = true
-				return probeStopScan
+				return errProbeStopScan
 			}
 			return nil
 		})
-		if errors.Is(serr, probeStopScan) {
+		if errors.Is(serr, errProbeStopScan) {
 			serr = nil
 		}
 		if serr != nil {

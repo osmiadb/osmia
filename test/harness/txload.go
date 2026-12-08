@@ -653,9 +653,13 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	// Sequential tail: CREATE/EMIT/DROP STREAM ev_crash on shard_0 followed by
 	// a 4.5 KiB write on tn's Data Shard (not shard_0), forcing a checkpoint
 	// where Meta has checkpointed DROP STREAM ev_crash while shard_0 still
-	// holds ev_crash's state at an older catalog version.
+	// holds ev_crash's state at an older catalog version, and a follow-up
+	// barrier write on the same tenant shard so tn's Run loop finishes the
+	// synchronous checkpoint before SIGTERM runs Close's SyncAllTo.
 	p.ao.rows++
 	tailAt := uniqueTime(tnaoTimes[0], p.ao.rows)
+	p.ao.rows++
+	tailAt2 := uniqueTime(tnaoTimes[0], p.ao.rows)
 	tailOps := []txOp{
 		p.ddlOp([]Step{{SQL: "CREATE STREAM " + crashStream + " (" + crashStreamSpec.settings + ")"}}),
 		{
@@ -673,6 +677,14 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 			steps: p.markedIn(tn, []Step{{
 				SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.5, ?, NULL)",
 				Params: []Value{TimestampValue(tailAt.Unix(), int32(tailAt.Nanosecond())), Int64Value(99), StringValue("meta-ahead-" + strings.Repeat("x", 4500))},
+			}}),
+		},
+		{
+			method: MethodExecuteTx,
+			tenant: tn,
+			steps: p.markedIn(tn, []Step{{
+				SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.5, ?, NULL)",
+				Params: []Value{TimestampValue(tailAt2.Unix(), int32(tailAt2.Nanosecond())), Int64Value(100), StringValue("meta-ahead-barrier")},
 			}}),
 		},
 	}

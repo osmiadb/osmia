@@ -192,7 +192,7 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 			err = errors.Join(err, fmt.Errorf("close the state machine of the run: %w", cerr))
 		}
 	}()
-	kvStore, _ := lm.Machine.Layers()
+	kvStore, _ := lm.Layers()
 	live := &liveMachine{m: lm.Machine, kvFlush: kvStore, hold: true, steps: true}
 	liveRun := journaltest.Start(ctx, l, live)
 	rec := &recorder{}

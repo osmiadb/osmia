@@ -135,11 +135,17 @@ func (c *txChecker) opReadsShared(i int) bool {
 	return found
 }
 
-// sharedCommitCandidates returns candidate Shard 0 state LSNs strictly before
-// lsn in the same catalog epoch and not before c.maxSharedLSN[sid], ordered
-// newest first.
+// sharedCommitCandidates returns the candidate Shard 0 states of the SHARED
+// reads of the Data Shard commit at lsn on sid, newest first: the LSNs of the
+// Shard 0 commits and of the catalog-changing Meta commits that are before lsn
+// and not before c.maxSharedLSN[sid]. A Meta commit stands for Shard 0 right
+// after it syncs that catalog change. The commit reads SHARED tables at the
+// Shard 0 state of its snapshot, and its conflict check covers them up to the
+// Shard 0 state at its commit. Shard 0 syncs a catalog change apart from the
+// Data Shard, so both states can be in an earlier catalog epoch than the
+// commit.
 func (c *txChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logentry.LSN {
-	minS0 := max(c.lastMetaLSN, c.maxSharedLSN[sid])
+	minS0 := c.maxSharedLSN[sid]
 	if minS0 >= lsn {
 		return nil
 	}
@@ -147,7 +153,7 @@ func (c *txChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logen
 	if minS0 > 0 {
 		set[minS0] = true
 	}
-	for _, gLSN := range c.shard0LSNs {
+	for _, gLSN := range slices.Concat(c.shard0LSNs, c.metaLSNs) {
 		if gLSN >= minS0 && gLSN < lsn {
 			set[gLSN] = true
 		}
@@ -586,6 +592,14 @@ func (c *txChecker) checkSharedIsolation() {
 // first Shard 0 commit after s0, while preserving per-shard commit order,
 // Meta catalog epoch boundaries, and c.sharedSeen dependencies. It returns
 // ok = false if the constraints contain a cycle.
+//
+// A Data Shard commit whose s0 precedes the last Meta commit before it can run
+// before that Meta commit. Its transaction opened the snapshots of its Data
+// Shard and of Shard 0 at one catalog version. Its Shard 0 snapshot is not
+// after s0, because s0 is the newest candidate that its reads match. So it ran
+// on the catalog of the epoch of s0 or of an earlier epoch. A transaction that
+// a catalog change affects does not commit after its Data Shard syncs that
+// change, so the Meta commits after s0 do not change its result.
 func (c *txChecker) reorderSharedCommits(commits []logentry.LSN) ([]logentry.LSN, bool) {
 	if len(c.sharedLinearize) == 0 || len(commits) <= 1 {
 		return commits, true
@@ -621,7 +635,7 @@ func (c *txChecker) reorderSharedCommits(commits []logentry.LSN) ([]logentry.LSN
 			lastOnShard[sid] = i
 			continue
 		}
-		if lastMeta >= 0 {
+		if s0, ok := c.sharedLinearize[lsn]; lastMeta >= 0 && (!ok || s0 >= commits[lastMeta]) {
 			addEdge(lastMeta, i)
 		}
 		if prev, ok := lastOnShard[sid]; ok {

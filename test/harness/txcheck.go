@@ -229,17 +229,16 @@ type txChecker struct {
 	// commit added with the DEFAULT NOW(), in their order (alterexec.go).
 	boundSteps map[logentry.LSN][]Step
 	nowOrigins map[logentry.LSN][]Value
-	// Cross-shard SHARED linearizability tracking: lastMetaLSN is the latest
-	// catalog epoch commit on Meta, metaLSNs and shard0LSNs list Meta and
-	// Shard 0 commits in order, maxSharedLSN tracks the lower bound of Shard 0
-	// state seen per Data Shard, shardCausalFloor records the Shard 0 causal
-	// floor at each Data Shard commit LSN, sharedLinearize records Data Shard
-	// commits that linearized against an earlier same-epoch Shard 0 state
-	// before a concurrent Shard 0 commit, sharedSeen records the Shard 0 state
-	// observed by each SHARED-reading Data Shard commit, and matchedSharedSnap
-	// records the matched (meta, tenant, shard0) snapshot for tenanted reads
-	// that matched via matchTenantSharedIn.
-	lastMetaLSN       logentry.LSN
+	// Cross-shard SHARED linearizability tracking: metaLSNs and shard0LSNs
+	// list the catalog-changing Meta commits and the Shard 0 commits in order,
+	// maxSharedLSN tracks the lower bound of Shard 0 state seen per Data
+	// Shard, shardCausalFloor records the Shard 0 causal floor at each Data
+	// Shard commit LSN, sharedLinearize records Data Shard commits that
+	// linearized against an earlier Shard 0 state, possibly of an earlier
+	// catalog epoch, before a concurrent Shard 0 commit, sharedSeen records the
+	// Shard 0 state observed by each SHARED-reading Data Shard commit, and
+	// matchedSharedSnap records the matched (meta, tenant, shard0) snapshot for
+	// tenanted reads that matched via matchTenantSharedIn.
 	metaLSNs          []logentry.LSN
 	shard0LSNs        []logentry.LSN
 	maxSharedLSN      map[string]logentry.LSN
@@ -387,7 +386,6 @@ func (c *txChecker) apply(cm Commit) error {
 			switch sid := c.shardOf[cm.LSN]; sid {
 			case shardmap.MetaID:
 				if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
-					c.lastMetaLSN = cm.LSN
 					c.metaLSNs = append(c.metaLSNs, cm.LSN)
 				}
 			case shardmap.GlobalID:

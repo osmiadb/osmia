@@ -3,6 +3,7 @@ package harness
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -23,6 +25,34 @@ import (
 // runMultiScript executes reqs on a real server, returning the ops, ordered
 // multi-shard commits, shard map, merged state, and per-shard layers/commits.
 func runMultiScript(t *testing.T, reqs []txOp, want []Outcome) ([]Op, []Commit, map[logentry.LSN]string, Model, map[string]Model, map[string][]Commit) {
+	t.Helper()
+	ops, mr, dataDir := runMultiFrames(t, reqs, want)
+	globalCommits, shardOf, _, _, err := buildEpochCommits(mr.frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, byShard, err := openStopAll(dataDir, mr.byShard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers, mergeVs := mergeShardLayers(byShard)
+	if len(mergeVs) > 0 {
+		t.Fatalf("mergeShardLayers: %v", mergeVs)
+	}
+	if vs := CheckOnlineChanges(mr.frames, ops); len(vs) > 0 {
+		t.Fatalf("CheckOnlineChanges reported: %v", vs)
+	}
+	commitsByShard := make(map[string][]Commit, len(mr.byShard))
+	for sid, sb := range mr.byShard {
+		commitsByShard[sid] = sb.commits
+	}
+	return ops, globalCommits, shardOf, layers, byShard, commitsByShard
+}
+
+// runMultiFrames executes reqs on a real server, and returns the ops, the
+// committed entries that it read back from the CommitLog, and the data
+// directory of the server.
+func runMultiFrames(t *testing.T, reqs []txOp, want []Outcome) ([]Op, *multiReadBack, string) {
 	t.Helper()
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
@@ -54,26 +84,7 @@ func runMultiScript(t *testing.T, reqs []txOp, want []Outcome) ([]Op, []Commit, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	globalCommits, shardOf, _, _, err := buildEpochCommits(mr.frames)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, byShard, err := openStopAll(dataDir, mr.byShard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	layers, mergeVs := mergeShardLayers(byShard)
-	if len(mergeVs) > 0 {
-		t.Fatalf("mergeShardLayers: %v", mergeVs)
-	}
-	if vs := CheckOnlineChanges(mr.frames, ops); len(vs) > 0 {
-		t.Fatalf("CheckOnlineChanges reported: %v", vs)
-	}
-	commitsByShard := make(map[string][]Commit, len(mr.byShard))
-	for sid, sb := range mr.byShard {
-		commitsByShard[sid] = sb.commits
-	}
-	return ops, globalCommits, shardOf, layers, byShard, commitsByShard
+	return ops, mr, dataDir
 }
 
 // TestChecksPassOnNominalCompositeLinkAndSharedScript verifies that the
@@ -1186,4 +1197,129 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 	if !preDs1 || !postDs1 {
 		t.Fatalf("expected op 6 replay slots both before D_s1 (State=%d) and after D_s1 (State=%d) despite intervening D_s2, got steps=%+v", lsnM, lsnDs1, steps)
 	}
+}
+
+// TestCheckTransactionsMatchesSharedReadOfLaggingShard0 verifies that a
+// tenanted Transaction that commits on its Data Shard after the Data Shard
+// synced a Meta catalog change can match its SHARED read to the state of
+// Shard 0 before a Shard 0 write that Shard 0 commits after the Transaction,
+// on the catalog version before the change. Shard 0 syncs a catalog version
+// apart from the Data Shards, so the epoch order of the commits puts that
+// write before the Meta commit, and the Transaction after it. A server runs
+// the requests in turn, and the test moves the catalog sync of Shard 0 after
+// the write in the frames: the order of a run whose write caught up its
+// catalog before the Meta commit, and committed after the Transaction. When
+// the write ends before the Transaction starts, the read is stale, and the
+// check reports it.
+func TestCheckTransactionsMatchesSharedReadOfLaggingShard0(t *testing.T) {
+	i := Int64Value
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+			markerStep(2),
+		}},
+		{
+			method: MethodTransaction, tenant: "ta", minLatestCatalog: true,
+			steps: []Step{step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0))},
+			between: &txOp{method: MethodExecuteTx, key: ddlMarkerKey(3), steps: []Step{
+				{SQL: "CREATE TABLE ep2_marker (id INT64, PRIMARY KEY (id))"},
+			}},
+			decide: func(res []StepResult) ([]Step, bool) {
+				if len(res) == 0 || len(res[0].Rows) != 1 {
+					return nil, true
+				}
+				return []Step{
+					step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), res[0].Rows[0][1]),
+					markerStepIn("ta", 4),
+				}, false
+			},
+		},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(20), i(0)),
+			markerStep(5),
+		}},
+	}
+	ops, mr, dataDir := runMultiFrames(t, reqs, []Outcome{OK, OK, OK, OK, OK})
+	commits, shardOf, _, _, err := buildEpochCommits(lagShard0Sync(t, mr.frames))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := slices.IndexFunc(ops, func(op Op) bool { return op.Request.Method == MethodTransaction })
+	write := slices.IndexFunc(ops, func(op Op) bool {
+		return len(op.Request.Steps) > 0 && strings.HasPrefix(op.Request.Steps[0].SQL, "UPDATE sh_cfg")
+	})
+	c, err := checkTransactionsMulti(ops, commits, shardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at, txAt := c.committed[write], c.committed[tx]; len(at) != 1 || len(txAt) != 1 || at[0] > txAt[0] {
+		t.Fatalf("the epoch order puts the Shard 0 write at %v and the Transaction at %v, want the write before the Transaction", at, txAt)
+	}
+	if len(c.violations) > 0 {
+		t.Fatalf("CheckTransactions reported violations of a read of Shard 0 before its catalog sync: %v", c.violations)
+	}
+	_, byShard, err := openStopAll(dataDir, mr.byShard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers, vs := mergeShardLayers(byShard)
+	if len(vs) > 0 {
+		t.Fatalf("mergeShardLayers: %v", vs)
+	}
+	if vs, err := checkSerial(t.Context(), filepath.Join(t.TempDir(), "serial"), c, layers); err != nil || len(vs) > 0 {
+		t.Fatalf("the serial run reported %v, %v; want no violations", vs, err)
+	}
+
+	stale := slices.Clone(ops)
+	stale[write].Invoked, stale[write].Ended = ops[tx].Invoked-1, ops[tx].Invoked
+	c, err = checkTransactionsMulti(stale, commits, shardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(c.violations, func(v Violation) bool {
+		return v.Invariant == "TX-3" && strings.Contains(v.Message, fmt.Sprintf("operation %d has its read 0", ops[tx].ID))
+	}) {
+		t.Fatalf("CheckTransactions reported %v, want TX-3 for the read of the Transaction before a write that ended before it started", c.violations)
+	}
+}
+
+// lagShard0Sync returns frames with the last catalog sync of Shard 0 after
+// the Shard 0 commit that follows it, with their LSNs swapped: the order of a
+// run whose Shard 0 write caught up its catalog before a Meta catalog change,
+// and committed before Shard 0 synced the change.
+func lagShard0Sync(t *testing.T, frames []commitlog.FrameEntry) []commitlog.FrameEntry {
+	t.Helper()
+	sync := -1
+	for k, fe := range frames {
+		if fe.ShardID != shardmap.GlobalID {
+			continue
+		}
+		e, err := logentry.DecodeEntry(fe.LSN, fe.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.CatalogVersion > 0 {
+			sync = k
+		}
+	}
+	write := -1
+	for k := sync + 1; sync >= 0 && k < len(frames); k++ {
+		if frames[k].ShardID == shardmap.GlobalID {
+			write = k
+			break
+		}
+	}
+	if write < 0 {
+		t.Fatalf("no Shard 0 commit follows the last catalog sync of Shard 0")
+	}
+	out := slices.Concat(frames[:sync], frames[sync+1:write+1], frames[sync:sync+1], frames[write+1:])
+	out[write-1].LSN, out[write].LSN = frames[sync].LSN, frames[write].LSN
+	return out
 }

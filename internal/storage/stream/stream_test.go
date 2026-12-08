@@ -301,30 +301,89 @@ func TestOpenRefusesFilesThatTheStoreDidNotWrite(t *testing.T) {
 }
 
 // TestScanReportsCorruptedData changes a byte of an event after the Store
-// wrote it. Scan fails with the mark of corrupted data, and does not skip the
-// event.
+// wrote it. Scan and ReadPosition fail with the mark of corrupted data, break
+// the Store, call OnBroken once, and block further writes and reads.
 func TestScanReportsCorruptedData(t *testing.T) {
-	fsys := vfs.NewMem()
-	s := open(t, fsys, small, nil)
-	mustAppend(t, s, 1, 0, "e0", "e1")
-	writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte("X"), firstEvent)
-	var got []string
-	err := s.Scan(1, func(_ uint64, ev []byte) error {
-		got = append(got, string(ev))
-		return nil
+	t.Run("Scan", func(t *testing.T) {
+		fsys := vfs.NewMem()
+		var broken []error
+		opts := small
+		opts.OnBroken = func(err error) { broken = append(broken, err) }
+		s, err := stream.Open(fsys, "streams", nil, opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		mustAppend(t, s, 1, 0, "e0", "e1")
+		writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte("X"), firstEvent)
+		var got []string
+		err = s.Scan(1, func(_ uint64, ev []byte) error {
+			got = append(got, string(ev))
+			return nil
+		})
+		if !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, diskerr.ErrWriteFailed) {
+			t.Errorf("Scan returned %v, want an error with the mark of corrupted data", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("Scan gave the events %q before the changed one, want none", got)
+		}
+		if len(broken) != 1 || !errors.Is(broken[0], diskerr.ErrDataCorrupted) {
+			t.Errorf("OnBroken = %v, want one call with corrupted data", broken)
+		}
+		if aerr := s.Append(1, 2, events("e2")); !errors.Is(aerr, diskerr.ErrDataCorrupted) {
+			t.Errorf("Append after Scan corruption returned %v, want corrupted data", aerr)
+		}
+		if len(broken) != 1 {
+			t.Errorf("OnBroken ran %d times, want 1", len(broken))
+		}
 	})
-	if !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, diskerr.ErrWriteFailed) {
-		t.Errorf("Scan returned %v, want an error with the mark of corrupted data", err)
-	}
-	if len(got) != 0 {
-		t.Errorf("Scan gave the events %q before the changed one, want none", got)
-	}
-	if _, err := s.ReadPosition(1, now, 0); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, diskerr.ErrWriteFailed) {
-		t.Errorf("ReadPosition returned %v, want an error with the mark of corrupted data", err)
-	}
-	if got, err := s.ReadPosition(1, now, 1); err != nil || string(got) != "e1" {
-		t.Errorf("ReadPosition of the event after the changed one = %q, %v, want e1", got, err)
-	}
+
+	t.Run("ReadPosition", func(t *testing.T) {
+		fsys := vfs.NewMem()
+		var broken []error
+		opts := small
+		opts.OnBroken = func(err error) { broken = append(broken, err) }
+		s, err := stream.Open(fsys, "streams", nil, opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		mustAppend(t, s, 1, 0, "e0", "e1")
+		writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte("X"), firstEvent)
+
+		// Reading an uncorrupted record does not fail on an earlier record.
+		if got, err := s.ReadPosition(1, now, 1); err != nil || string(got) != "e1" {
+			t.Fatalf("ReadPosition of the event after the changed one = %q, %v, want e1", got, err)
+		}
+		if len(broken) != 0 {
+			t.Fatalf("OnBroken ran %d times before reading corrupted record", len(broken))
+		}
+
+		// Reading the corrupted record breaks the store and fires OnBroken once.
+		if _, err := s.ReadPosition(1, now, 0); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, diskerr.ErrWriteFailed) {
+			t.Errorf("ReadPosition returned %v, want an error with the mark of corrupted data", err)
+		}
+		if len(broken) != 1 || !errors.Is(broken[0], diskerr.ErrDataCorrupted) {
+			t.Fatalf("OnBroken = %v, want one call with corrupted data", broken)
+		}
+
+		// Subsequent reads, writes, syncs, and compactions are blocked.
+		if _, err := s.ReadPosition(1, now, 1); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Errorf("ReadPosition after break returned %v, want corrupted data", err)
+		}
+		if err := s.Append(1, 2, events("e2")); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Errorf("Append after break returned %v, want corrupted data", err)
+		}
+		if err := s.Sync(); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Errorf("Sync after break returned %v, want corrupted data", err)
+		}
+		if err := s.Reclaim(now, now); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Errorf("Reclaim after break returned %v, want corrupted data", err)
+		}
+		if len(broken) != 1 {
+			t.Errorf("OnBroken ran %d times, want 1", len(broken))
+		}
+	})
 }
 
 func truncate(t *testing.T, fsys vfs.FS, name string, size int64) {

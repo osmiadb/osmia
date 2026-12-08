@@ -33,17 +33,27 @@ import (
 // fails with the mark of corrupted data when the record cannot be read, does
 // not hold a whole event, or has a checksum that does not match, and when a
 // position that is not deleted is in no segment.
-func (s *Store) ReadPosition(id uint64, lsn logentry.LSN, pos uint64) ([]byte, error) {
+func (s *Store) ReadPosition(id uint64, lsn logentry.LSN, pos uint64) (_ []byte, err error) {
+	defer func() { s.reportIfBroken(err) }()
 	r, err := s.locate(id, lsn, pos)
 	if err != nil {
-		return nil, fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, err)
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrClosed) {
+			return nil, fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, err)
+		}
+		return nil, err
 	}
 	event, err := r.read()
 	if cerr := closeRead(r.f); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read the event at position %d of stream %d in segment %s: %w", pos, id, r.path, err)
+		err = fmt.Errorf("read the event at position %d of stream %d in segment %s: %w", pos, id, r.path, err)
+		if !errors.Is(err, ErrNotFound) {
+			s.mu.Lock()
+			err = s.failLocked(err)
+			s.mu.Unlock()
+		}
+		return nil, err
 	}
 	return event, nil
 }
@@ -86,7 +96,7 @@ func (s *Store) locate(id uint64, lsn logentry.LSN, pos uint64) (located, error)
 		if st.deleted.Contains(pos) {
 			return located{}, ErrNotFound
 		}
-		return located{}, diskerr.Corrupted(fmt.Errorf("no segment holds the position, and it is not deleted"))
+		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(fmt.Errorf("no segment holds the position, and it is not deleted"))))
 	}
 	seg := st.segments[i]
 	file := seg.file
@@ -100,11 +110,11 @@ func (s *Store) locate(id uint64, lsn logentry.LSN, pos uint64) (located, error)
 		if st.deleted.Contains(pos) {
 			return located{}, ErrNotFound
 		}
-		return located{}, diskerr.Corrupted(fmt.Errorf("the file %s of the segment does not hold the position, and it is not deleted", file.path))
+		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(fmt.Errorf("the file %s of the segment does not hold the position, and it is not deleted", file.path))))
 	}
 	f, err := s.fs.Open(file.path)
 	if err != nil {
-		return located{}, diskerr.Corrupted(err)
+		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(err)))
 	}
 	return located{f: f, path: file.path, size: file.size, m: file.marks[j], first: seg.first, pos: pos, dense: file.gen == 0}, nil
 }

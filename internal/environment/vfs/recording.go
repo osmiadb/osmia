@@ -46,10 +46,8 @@ type Recording struct {
 
 // NewRecording returns a Recording that starts from a copy of the disk start.
 func NewRecording(start *Mem) *Recording {
-	start.mu.Lock()
-	base := start.clone()
-	start.mu.Unlock()
-	r := &Recording{Mem: base.clone(), start: base}
+	base := start.Clone()
+	r := &Recording{Mem: base.Clone(), start: base}
 	r.record = func(op Op) { r.ops = append(r.ops, op) }
 	return r
 }
@@ -109,7 +107,7 @@ func crashed(start *Mem, ops []Op, nextID uint64, c Crash) (*Mem, error) {
 			b.lastSync[op.node] = i
 		}
 	}
-	disk := start.clone()
+	disk := start.Clone()
 	disk.nextID = nextID
 	b.index(disk.root)
 	for i, op := range ops {
@@ -257,26 +255,4 @@ func checkFate(i int, op Op, fate Fate) error {
 		return fmt.Errorf("the crash tears operation %d, %v, at byte %d; a torn write keeps 1 to %d bytes", i, op, fate.Torn, len(op.Data)-1)
 	}
 	return nil
-}
-
-// clone returns a copy of the tree of m, with the same node numbers. The copy
-// has no locks and records nothing. The caller holds m.mu.
-func (m *Mem) clone() *Mem {
-	copies := map[*node]*node{}
-	var cp func(n *node) *node
-	cp = func(n *node) *node {
-		if c, ok := copies[n]; ok {
-			return c
-		}
-		c := &node{id: n.id, dir: n.dir, data: slices.Clone(n.data)}
-		copies[n] = c
-		if n.dir {
-			c.entries = make(map[string]*node, len(n.entries))
-			for name, child := range n.entries {
-				c.entries[name] = cp(child)
-			}
-		}
-		return c
-	}
-	return &Mem{root: cp(m.root), nextID: m.nextID, locked: map[*node]bool{}}
 }

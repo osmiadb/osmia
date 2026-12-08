@@ -114,31 +114,50 @@ func TestAFailedWriteBreaksTheStore(t *testing.T) {
 	}
 }
 
-// TestAFailedReadIsCorruptedData makes the reads of the disk fail. Scan
-// fails, and so does an Open that reads the segments, with the mark of
-// corrupted data.
+// TestAFailedReadIsCorruptedData makes the reads of the disk fail. Scan,
+// ReadPosition, and Open fail with the mark of corrupted data, and Scan and
+// ReadPosition break the Store.
 func TestAFailedReadIsCorruptedData(t *testing.T) {
-	var failing atomic.Bool
-	fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, _ string) error {
-		if failing.Load() && class == vfs.ClassRead {
-			return errDisk
-		}
-		return nil
-	})
-	s := open(t, fsys, small, nil)
-	mustAppend(t, s, 1, 0, "e0", "e1", "e2")
-	failing.Store(true)
 	corrupted := func(what string, err error) {
 		t.Helper()
 		if !errors.Is(err, errDisk) || !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, diskerr.ErrWriteFailed) {
 			t.Errorf("%s returned %v, want %v with the mark of corrupted data", what, err, errDisk)
 		}
 	}
+
+	var failing atomic.Bool
+	mem := vfs.NewMem()
+	fsys := vfs.NewFault(mem, func(class vfs.Class, _ string) error {
+		if failing.Load() && class == vfs.ClassRead {
+			return errDisk
+		}
+		return nil
+	})
+	s, err := stream.Open(fsys, "streams", nil, small)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	mustAppend(t, s, 1, 0, "e0", "e1", "e2")
+	if err := s.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	roots := rootsOf(s)
+
+	failing.Store(true)
 	corrupted("Scan", s.Scan(1, func(uint64, []byte) error { return nil }))
-	_, err := s.ReadPosition(1, now, 1)
+	failing.Store(false)
+	corrupted("Close after Scan break", s.Close())
+
+	s2, err := stream.Open(fsys, "streams", roots, small)
+	if err != nil {
+		t.Fatalf("Open for ReadPosition: %v", err)
+	}
+	failing.Store(true)
+	_, err = s2.ReadPosition(1, now, 1)
 	corrupted("ReadPosition", err)
 	failing.Store(false)
-	roots := closeStore(t, s)
+	corrupted("Close after ReadPosition break", s2.Close())
+
 	failing.Store(true)
 	reopened, err := stream.Open(fsys, "streams", roots, small)
 	if err == nil {

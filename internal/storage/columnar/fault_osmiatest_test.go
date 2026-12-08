@@ -133,3 +133,48 @@ func TestARemovalThatFailsBreaksTheStoreAndCallsOnBroken(t *testing.T) {
 	}
 	_ = e.s.Close()
 }
+
+// TestBreakHookFiresOnceAndStopsDiskMutations checks that SetBreakHook runs
+// once with the first breaking error and no disk mutation follows the hook.
+func TestBreakHookFiresOnceAndStopsDiskMutations(t *testing.T) {
+	var armed, broke atomic.Bool
+	var afterBreak []string
+	fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, path string) error {
+		if broke.Load() && class != vfs.ClassRead && strings.HasPrefix(path, "cols") {
+			afterBreak = append(afterBreak, string(class)+" "+path)
+		}
+		if armed.Load() && class == vfs.ClassWrite && strings.HasPrefix(path, "cols") {
+			armed.Store(false)
+			return errInjected
+		}
+		return nil
+	})
+
+	var hookErrs []error
+	SetBreakHook(func(err error) {
+		broke.Store(true)
+		hookErrs = append(hookErrs, err)
+	})
+	defer SetBreakHook(nil)
+
+	e := newEnv(t, fsys)
+	e.s.lim = smallLimits()
+	e.mustApply(appendOf(1, "a", 1, testRow{time: micros(20000, 1)}))
+	armed.Store(true)
+	txn := e.s.Begin(e.lsn, e.at, false)
+	err := txn.Finish(true)
+	if !errors.Is(err, diskerr.ErrWriteFailed) || !errors.Is(err, errInjected) {
+		t.Fatalf("Finish = %v, want injected write failure", err)
+	}
+	if serr := e.s.Sync(); !errors.Is(serr, errInjected) {
+		t.Errorf("Sync after break = %v, want %v", serr, errInjected)
+	}
+	e.s.AfterFlush(1 << 40)
+	if len(hookErrs) != 1 || !errors.Is(hookErrs[0], errInjected) {
+		t.Errorf("break hook got %v, want 1 error with %v", hookErrs, errInjected)
+	}
+	if len(afterBreak) != 0 {
+		t.Errorf("disk mutations after break hook: %v", afterBreak)
+	}
+	_ = e.s.Close()
+}

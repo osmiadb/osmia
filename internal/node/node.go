@@ -111,6 +111,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -273,6 +274,7 @@ func Open(o Options) (*Node, error) {
 			MemoryBudget: o.MemoryBudget,
 			Pool:         pool,
 		},
+		Streams:  stream.Options{OnBroken: stop},
 		Columnar: columnar.Options{Pool: colPool, OnBroken: stop, OnChange: func() { signal(colWake) }},
 	}
 

@@ -47,6 +47,12 @@ var stateItems = []stateItem{
 		change: func(_ *testing.T, m *Machine, _ vfs.FS) { m.leaderTime = m.leaderTime.Add(time.Nanosecond) },
 	},
 	{
+		name:   "the catalog version",
+		field:  "catalog",
+		read:   func(_ *testing.T, m *Machine) any { return m.catalog },
+		change: func(_ *testing.T, m *Machine, _ vfs.FS) { m.catalog++ },
+	},
+	{
 		name:   "a key of the Table / State layer",
 		field:  "tables",
 		read:   readTables,
@@ -101,11 +107,9 @@ var stateItems = []stateItem{
 // notState holds each field of Machine that is not a part of the state, and
 // why.
 var notState = map[string]string{
-	"views":  "the Views read the Table / State layer, which is an item of the state",
-	"failed": "a Machine with a failed write has no digest",
-	"closed": "a closed Machine has no state to read",
-	"catalog": "the catalog version only names the catalog, which the keys of the Table / State layer hold: " +
-		"a start from a record of an older build, which has no catalog version, names the same catalog 0",
+	"views":      "the Views read the Table / State layer, which is an item of the state",
+	"failed":     "a Machine with a failed write has no digest",
+	"closed":     "a closed Machine has no state to read",
 	"colPool":    "the pool only bounds the memory of the Columnar Stores of a node and caches their chunks",
 	"kvLSN":      "the LSN of the Table / State layer at the open only names the entries that the Machine applies to the Columnar Store alone",
 	"colFlushed": "the columnar flushed LSN only names where a start replays the MemParts, which the rows of the Columnar Store hold",
@@ -168,7 +172,8 @@ func fullState(t *testing.T) (*Machine, vfs.FS) {
 	fsys := vfs.NewMem()
 	m := openState(t, fsys)
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: time.Date(2026, 12, 1, 9, 0, 0, 5, time.UTC),
+		LeaderTime:     time.Date(2026, 12, 1, 9, 0, 0, 5, time.UTC),
+		CatalogVersion: 1,
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
 			logentry.StreamAppend{Stream: 3, Position: 0, Events: [][]byte{[]byte("e0"), []byte("e1")}},

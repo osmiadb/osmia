@@ -72,6 +72,7 @@ import (
 	"math"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -121,6 +122,28 @@ const (
 	columnarDir = "columnar"
 )
 
+// CommitStage identifies a deterministic point between sub-store operations
+// during Apply, CommitColumnarStep, and stream reclamation.
+type CommitStage int
+
+const (
+	// StageAfterStreamMutate runs after stream mutations are applied to the
+	// Stream layer and before the KV batch is written.
+	StageAfterStreamMutate CommitStage = iota + 1
+	// StageAfterPublishBefore runs after Columnar PublishBefore and before
+	// writing the KV batch.
+	StageAfterPublishBefore
+	// StageAfterTablesWrite runs after writing the KV batch and before
+	// Columnar PublishAfter and Views publication.
+	StageAfterTablesWrite
+	// StageAfterStepWrite runs after writing a Columnar background step batch
+	// to KV and before Columnar AfterCommit.
+	StageAfterStepWrite
+	// StageBeforeStreamReclaim runs in Views.reclaim after snapshotting the
+	// open-view pin LSN and before calling stream.Store.Reclaim.
+	StageBeforeStreamReclaim
+)
+
 // Options are the options of Open.
 type Options struct {
 	// Tables are the options of the Table / State layer. Open sets their
@@ -128,28 +151,22 @@ type Options struct {
 	// clock of the storage engine and of the timers on which its goroutine
 	// waits. The Machine does not read it. It must not be nil.
 	//
-	// Their OnBroken is the function that the layer calls when it breaks,
-	// with the error that broke it. The layer writes its data to the disk in
-	// its own goroutine, so it can break while no method of the Machine
-	// runs. That goroutine calls OnBroken, once, with no lock of the layer
-	// held. The Machine does not call it. Each later method of the Machine
-	// that uses the layer returns the error, also an Apply or a Checkpoint
-	// that waits for the layer when the layer breaks. A server passes a
-	// function that stops the process. OnBroken must not call the Machine.
-	// The layer does not call it for a failure while the layer opens: Open
-	// returns that error. The Machine calls it, once, when the Stream layer
-	// breaks while it removes the files that a flush of the layer let go,
-	// which also happens outside a method of the Machine. OnBroken can be
-	// nil.
+	// Their OnBroken is the function called at most once when any of the three
+	// layers breaks, unless that layer sets its own OnBroken. A server passes a
+	// function that stops the process. OnBroken must not call the Machine. It
+	// is not called for a failure while Open runs: Open returns that error.
+	// OnBroken can be nil.
 	Tables kv.Options
+	// Streams are the options of the Stream layer. When SegmentSize is 0,
+	// StreamSegmentSize is used. When OnBroken is nil, Tables.OnBroken is used.
+	Streams stream.Options
 	// StreamSegmentSize is the size in bytes at which a segment of the
-	// Stream layer ends. 0 means the size of the build.
+	// Stream layer ends when Streams.SegmentSize is 0. 0 means the size of the
+	// build.
 	StreamSegmentSize int64
-	// Columnar are the options of the Columnar Store. Their OnBroken is
-	// called, as OnBroken of Tables, when the Columnar Store breaks outside
-	// a method of the Machine: a removal of a part that fails, or a part
-	// that a reader finds corrupted. When their Pool is nil, the Machine
-	// makes a Pool of its own on the clock of Tables.
+	// Columnar are the options of the Columnar Store. When OnBroken is nil,
+	// Tables.OnBroken is used. When Pool is nil, the Machine makes a Pool of
+	// its own on the clock of Tables.
 	Columnar columnar.Options
 }
 
@@ -182,11 +199,30 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if err := makeDir(fsys, dir); err != nil {
 		return nil, err
 	}
-	m := &Machine{colPool: o.Columnar.Pool, views: &Views{onBroken: o.Tables.OnBroken}}
+	tablesOnBroken := o.Tables.OnBroken
+	var brokenOnce sync.Once
+	wrapBroken := func(primary func(error)) func(error) {
+		cb := primary
+		if cb == nil {
+			cb = tablesOnBroken
+		}
+		if cb == nil {
+			return nil
+		}
+		return func(err error) {
+			brokenOnce.Do(func() { cb(err) })
+		}
+	}
+	reportTables := wrapBroken(tablesOnBroken)
+	reportColumnar := wrapBroken(o.Columnar.OnBroken)
+	reportStreams := wrapBroken(o.Streams.OnBroken)
+
+	m := &Machine{colPool: o.Columnar.Pool, views: &Views{onBroken: reportStreams}}
 	if m.colPool == nil {
 		m.colPool = columnar.NewPool(columnar.PoolOptions{Clock: o.Tables.Clock})
 	}
 	o.Tables.Group, o.Tables.BeforeFlush, o.Tables.AfterFlush = keyspace.Group, m.beforeFlush, m.afterFlush
+	o.Tables.OnBroken = reportTables
 	tables, err := kv.Open(fsys, filepath.Join(dir, tablesDir), o.Tables)
 	if err != nil {
 		return nil, err
@@ -198,11 +234,17 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if err := stream.Cut(fsys, filepath.Join(dir, streamsDir), r.streams, r.lsn); err != nil {
 		return nil, errors.Join(err, tables.Close())
 	}
-	streams, err := stream.Open(fsys, filepath.Join(dir, streamsDir), r.streams, stream.Options{SegmentSize: o.StreamSegmentSize})
+	streamOpts := o.Streams
+	if streamOpts.SegmentSize == 0 {
+		streamOpts.SegmentSize = o.StreamSegmentSize
+	}
+	streamOpts.OnBroken = reportStreams
+	streams, err := stream.Open(fsys, filepath.Join(dir, streamsDir), r.streams, streamOpts)
 	if err != nil {
 		return nil, errors.Join(err, tables.Close())
 	}
 	o.Columnar.Pool = m.colPool
+	o.Columnar.OnBroken = reportColumnar
 	cols, err := columnar.Open(fsys, filepath.Join(dir, columnarDir), tables, o.Columnar)
 	if err != nil {
 		return nil, errors.Join(err, tables.Close(), streams.Close())
@@ -478,6 +520,9 @@ func (m *Machine) write(e logentry.Entry, r record, apps []*columnar.Append) err
 			b.Delete(streamEndKey(id))
 		}
 	}
+	if len(changed) > 0 {
+		commitStage(StageAfterStreamMutate)
+	}
 	txn := m.cols.Load().Begin(uint64(r.lsn), e.LeaderTime, false)
 	if !dropTables {
 		applyColumnar(txn, e, apps)
@@ -506,10 +551,12 @@ func (m *Machine) commit(b *kv.Batch, r record, txn *columnar.Txn) error {
 	b.SetApplied(data)
 	if txn.Changed() {
 		m.views.locked(txn.PublishBefore)
+		commitStage(StageAfterPublishBefore)
 	}
 	if err := m.tables.Write(b); err != nil {
 		return err
 	}
+	commitStage(StageAfterTablesWrite)
 	batch, _ := m.tables.Batches()
 	// The fields change before the publication, which wakes the goroutines
 	// that wait for the LSN.
@@ -773,6 +820,7 @@ func (m *Machine) CommitColumnarStep(st *columnar.Step) error {
 		m.fail(fmt.Errorf("commit a step of the columnar store: %w", err))
 		return m.failed
 	}
+	commitStage(StageAfterStepWrite)
 	batch, _ := m.tables.Batches()
 	m.views.locked(func() { cols.AfterCommit(st, batch) })
 	if err := m.tables.Freeze(); err != nil {

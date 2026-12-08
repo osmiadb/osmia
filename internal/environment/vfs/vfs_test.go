@@ -2,6 +2,7 @@ package vfs_test
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // disk is an implementation of vfs.FS that the tests of every implementation
@@ -345,5 +347,167 @@ func TestMemStartsRelativePathsAtTheRoot(t *testing.T) {
 	must(t, err)
 	if s.Used != 4 {
 		t.Errorf("used space = %d, want 4", s.Used)
+	}
+}
+
+func TestMemCloneIsolatesMutations(t *testing.T) {
+	src := vfs.NewMem()
+	must(t, vfs.MkdirAll(src, "/dir/sub"))
+	writeFile(t, src, "/dir/a", "abcdef", false)
+	writeFile(t, src, "/dir/empty", "", false)
+	writeFile(t, src, "/dir/sub/b", "0123456789", false)
+	must(t, src.Link("/dir/a", "/dir/a_link"))
+	l, err := src.Lock("/LOCK")
+	must(t, err)
+	defer closeFile(t, l)
+
+	// Hold an open writer on src across Clone to ensure open handles unshare.
+	openWriter, err := src.OpenReadWrite("/dir/sub/b")
+	must(t, err)
+	defer closeFile(t, openWriter)
+
+	c1 := src.Clone()
+	c2 := c1.Clone()
+
+	// Locks are not carried over to the clone.
+	cl, err := c1.Lock("/LOCK")
+	must(t, err)
+	closeFile(t, cl)
+
+	// Mutate src via open handle, rename, and remove.
+	_, err = openWriter.WriteAt([]byte("XX"), 2)
+	must(t, err)
+	must(t, openWriter.Truncate(6))
+	must(t, src.Rename("/dir/a", "/dir/a_moved"))
+	must(t, src.Remove("/dir/empty"))
+	writeFile(t, src, "/dir/new_in_src", "src", false)
+
+	// Mutate c1 via WriteAt, Truncate (shrink & grow), and hard-link write.
+	f1, err := c1.OpenReadWrite("/dir/a_link")
+	must(t, err)
+	_, err = f1.WriteAt([]byte("ZZ"), 1)
+	must(t, err)
+	closeFile(t, f1)
+	f1b, err := c1.OpenReadWrite("/dir/sub/b")
+	must(t, err)
+	must(t, f1b.Truncate(3))
+	must(t, f1b.Truncate(5))
+	closeFile(t, f1b)
+	must(t, c1.Remove("/dir/sub/b"))
+	writeFile(t, c1, "/dir/sub/b", "replaced", false)
+
+	// Mutate c2 via Write appending past initial length and empty file write.
+	f2, err := c2.OpenReadWrite("/dir/sub/b")
+	must(t, err)
+	_, err = f2.WriteAt([]byte("TAIL"), 10)
+	must(t, err)
+	closeFile(t, f2)
+	f2e, err := c2.OpenReadWrite("/dir/empty")
+	must(t, err)
+	_, err = f2e.Write([]byte("filled"))
+	must(t, err)
+	closeFile(t, f2e)
+
+	// Check src.
+	if got := readFile(t, src, "/dir/sub/b"); got != "01XX45" {
+		t.Errorf("src /dir/sub/b = %q, want %q", got, "01XX45")
+	}
+	if got := readFile(t, src, "/dir/a_moved"); got != "abcdef" {
+		t.Errorf("src /dir/a_moved = %q, want %q", got, "abcdef")
+	}
+	if got := readFile(t, src, "/dir/a_link"); got != "abcdef" {
+		t.Errorf("src /dir/a_link = %q, want %q", got, "abcdef")
+	}
+	if exists(t, src, "/dir/a") || exists(t, src, "/dir/empty") {
+		t.Error("src did not reflect rename/remove")
+	}
+
+	// Check c1: hard-link write updated both names in c1 only.
+	if got := readFile(t, c1, "/dir/a"); got != "aZZdef" {
+		t.Errorf("c1 /dir/a = %q, want %q", got, "aZZdef")
+	}
+	if got := readFile(t, c1, "/dir/a_link"); got != "aZZdef" {
+		t.Errorf("c1 /dir/a_link = %q, want %q", got, "aZZdef")
+	}
+	if got := readFile(t, c1, "/dir/sub/b"); got != "replaced" {
+		t.Errorf("c1 /dir/sub/b = %q, want %q", got, "replaced")
+	}
+	if got := readFile(t, c1, "/dir/empty"); got != "" {
+		t.Errorf("c1 /dir/empty = %q, want empty", got)
+	}
+	if exists(t, c1, "/dir/new_in_src") {
+		t.Error("c1 saw file created in src after Clone")
+	}
+
+	// Check c2: completely unaffected by src and c1 mutations.
+	if got := readFile(t, c2, "/dir/a"); got != "abcdef" {
+		t.Errorf("c2 /dir/a = %q, want %q", got, "abcdef")
+	}
+	if got := readFile(t, c2, "/dir/a_link"); got != "abcdef" {
+		t.Errorf("c2 /dir/a_link = %q, want %q", got, "abcdef")
+	}
+	if got := readFile(t, c2, "/dir/sub/b"); got != "0123456789TAIL" {
+		t.Errorf("c2 /dir/sub/b = %q, want %q", got, "0123456789TAIL")
+	}
+	if got := readFile(t, c2, "/dir/empty"); got != "filled" {
+		t.Errorf("c2 /dir/empty = %q, want %q", got, "filled")
+	}
+}
+
+func TestMemCloneConcurrentIsolation(t *testing.T) {
+	base := vfs.NewMem()
+	must(t, base.Mkdir("/d"))
+	writeFile(t, base, "/d/shared", "initial-payload-0123456789", false)
+
+	// Concurrently clone and mutate both the source and clones.
+	const n = 8
+	clones := make([]*vfs.Mem, n)
+	for i := range n {
+		clones[i] = base.Clone()
+	}
+	err := testworkers.Start(n+1, func(i int) error {
+		if i == n {
+			// Concurrent chained clones and reads on base.
+			for range 20 {
+				c := base.Clone()
+				b, err := vfs.ReadFile(c, "/d/shared")
+				if err != nil {
+					return err
+				}
+				if string(b) != "initial-payload-0123456789" {
+					return fmt.Errorf("base clone saw %q", b)
+				}
+			}
+			return nil
+		}
+		m := clones[i]
+		f, err := m.OpenReadWrite("/d/shared")
+		if err != nil {
+			return err
+		}
+		tag := fmt.Sprintf("worker-%02d", i)
+		if _, err := f.WriteAt([]byte(tag), 0); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Truncate(int64(len(tag))); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		got, err := vfs.ReadFile(m, "/d/shared")
+		if err != nil {
+			return err
+		}
+		if string(got) != tag {
+			return fmt.Errorf("clone %d saw %q, want %q", i, got, tag)
+		}
+		return nil
+	}).Wait()
+	must(t, err)
+	if got := readFile(t, base, "/d/shared"); got != "initial-payload-0123456789" {
+		t.Errorf("base /d/shared = %q, want %q", got, "initial-payload-0123456789")
 	}
 }

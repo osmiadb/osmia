@@ -325,8 +325,15 @@ func (s *Store) fail(err error) error {
 func (s *Store) failLocked(err error) error {
 	if s.broken == nil {
 		s.broken = err
+		breakRuns(err)
 	}
 	return s.broken
+}
+
+func (s *Store) isBroken() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.broken != nil
 }
 
 // report calls OnBroken with the error that broke the Store, once. The

@@ -181,11 +181,6 @@ func (Builder) Truncation(old, def *catalog.Table) error {
 // addsLink reports whether def has a link that points to the table that old
 // does not have.
 func addsLink(old, def *catalog.Table) bool {
-	for _, l := range def.IncomingLinks {
-		if !slices.ContainsFunc(old.IncomingLinks, func(o catalog.IncomingLink) bool { return o.Table == l.Table && o.Column == l.Column }) {
-			return true
-		}
-	}
 	for _, l := range def.IncomingTableLinks {
 		if !slices.ContainsFunc(old.IncomingTableLinks, func(o catalog.IncomingTableLink) bool { return o.Table == l.Table && o.Link == l.Link }) {
 			return true

@@ -36,7 +36,7 @@ func TestAlterTableOfAnAppendOnlyTable(t *testing.T) {
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO order_facts (occurred_at, order_id, amount) VALUES (?, 1, 10), (?, 2, 20)", epochAt(now), epochAt(now+daySeconds)))
 			for _, sql := range []string{
 				"ALTER TABLE order_facts ADD COLUMN n INT64 AUTO_INCREMENT",
-				"ALTER TABLE order_facts ADD COLUMN p Nullable(REF(products))",
+				"ALTER TABLE order_facts ADD LINK p_link (order_id) TO products",
 				"ALTER TABLE order_facts ADD COLUMN x Nullable(STRING) TTL occurred_at + INTERVAL '1 day' SET NULL",
 				"ALTER TABLE order_facts ADD COLUMN u UUID DEFAULT uuidv7()",
 				"ALTER TABLE order_facts ADD COLUMN g Nullable(INT64) AS (amount * 2) STORED",
@@ -44,7 +44,7 @@ func TestAlterTableOfAnAppendOnlyTable(t *testing.T) {
 				"ALTER TABLE order_facts DROP COLUMN occurred_at",
 				"ALTER TABLE order_facts DROP COLUMN tenant_id",
 				"ALTER TABLE order_facts ALTER COLUMN occurred_at SET DATA TYPE TIMESTAMP('Asia/Tokyo')",
-				"ALTER TABLE order_facts ALTER COLUMN order_id SET DATA TYPE REF(products)",
+				"ALTER TABLE order_facts DROP LINK p_link",
 				"ALTER TABLE order_facts ALTER COLUMN note SET DATA TYPE STRING",
 				"ALTER TABLE order_facts ALTER COLUMN note DROP EXPRESSION",
 				"ALTER TABLE order_facts ALTER COLUMN note SET TTL occurred_at + INTERVAL '1 day' SET NULL",

@@ -694,7 +694,7 @@ func TestBuildAgainFillsAnAddedColumnByWhetherTheRowWasInserted(t *testing.T) {
 // points to it.
 func linked(def *catalog.Table) *catalog.Table {
 	d := def.Clone()
-	d.AddIncomingLink(catalog.IncomingLink{Table: 16, Column: 2, TableName: "public.orders"})
+	d.AddIncomingTableLink(catalog.IncomingTableLink{Table: 16, Link: 1, TableName: "public.orders", LinkName: "item"})
 	return d
 }
 
@@ -732,7 +732,7 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 func TestTruncationFailsOnALinkThatTheTruncationDidNotCheck(t *testing.T) {
 	def := items(t).Def
 	fewer := linked(def)
-	fewer.IncomingLinks = nil
+	fewer.IncomingTableLinks = nil
 	for _, c := range []struct {
 		name     string
 		old, def *catalog.Table

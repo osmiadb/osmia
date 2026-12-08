@@ -220,7 +220,6 @@ func TestTheConflictOfAReadByTheTimeIndexNamesTheTimeIndex(t *testing.T) {
 		{read(access.KeyTypeTimeIndex, ""), "the read of the table public.f by its TIME INDEX"},
 		{read(access.KeyTypePrimaryKey, ""), "the read of the table public.f by its primary key"},
 		{read(access.KeyTypeIndex, "at"), "the read of the table public.f by the index at"},
-		{read(access.KeyTypeRef, "at"), "the read of the table public.f by the key of the REF column at"},
 	} {
 		if got := conflictRead(c.read); got != c.want {
 			t.Errorf("the read by %s is named %q, want %q", c.read.Name.KeyType, got, c.want)

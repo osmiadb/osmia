@@ -74,8 +74,6 @@ func TestTypeNamesAreTheNamesOfSQL(t *testing.T) {
 		{typestest.Nullable(structOf(field("id", int64Type), field("name", typestest.Nullable(stringType)))), "Nullable(Struct(id INT64, name Nullable(STRING)))"},
 		{structOf(field("order", types.Of(types.Date)), field("map", jsonType)), `Struct("order" DATE, "map" JSON)`},
 		{types.Type{}, "NULL"},
-		{types.RefOf(types.RefTarget{ID: 7, Name: "public.customers"}, types.Of(types.UUID)), "REF(public.customers)"},
-		{typestest.Nullable(types.RefOf(types.RefTarget{ID: 7, Name: "sales.orders"}, int64Type)), "Nullable(REF(sales.orders))"},
 	} {
 		if got := c.typ.String(); got != c.want {
 			t.Errorf("the name of the type %s is %q, want %q", c.want, got, c.want)
@@ -247,8 +245,6 @@ func TestTypesAreIdenticalWithTheirZonesAndTheIDsOfTheirFields(t *testing.T) {
 		{structOf(withID("a", 1, int64Type)), structOf(withID("b", 1, int64Type)), false},
 		{structOf(withID("a", 1, int64Type)), structOf(withID("a", 1, int64Type), withID("b", 2, typestest.Nullable(int64Type))), false},
 		{arrayOf(structOf(withID("a", 1, tokyo))), arrayOf(structOf(withID("a", 1, types.Of(types.Timestamp)))), false},
-		{types.RefOf(types.RefTarget{ID: 7, Name: "public.customers"}, int64Type), types.RefOf(types.RefTarget{ID: 7, Name: "public.clients"}, int64Type), true},
-		{types.RefOf(types.RefTarget{ID: 7, Name: "public.customers"}, int64Type), types.RefOf(types.RefTarget{ID: 8, Name: "public.customers"}, int64Type), false},
 	} {
 		if got := c.a.Identical(c.b); got != c.want || c.b.Identical(c.a) != c.want {
 			t.Errorf("%s and %s are identical: %v, want %v", c.a, c.b, got, c.want)
@@ -750,122 +746,6 @@ func TestTheLengthOfAValue(t *testing.T) {
 	}
 }
 
-// A REF is the type of the table that it names: two REFs of one table are
-// one type whatever the names in them, and a REF is no type of its key and
-// no REF of another table. Its values are values of its key: Check, the
-// encodings, and a key take the type of the key, with the Nullable of the
-// REF. A REF has no order, and a key holds it.
-func TestARefIsTheTypeOfItsTable(t *testing.T) {
-	customers := types.RefOf(types.RefTarget{ID: 7, Name: "public.customers"}, int64Type)
-	renamed := types.RefOf(types.RefTarget{ID: 7, Name: "public.clients"}, int64Type)
-	users := types.RefOf(types.RefTarget{ID: 8, Name: "public.users"}, int64Type)
-	if !customers.Equal(renamed) || !customers.Accepts(renamed) {
-		t.Error("two REFs of one table are not one type")
-	}
-	if customers.Equal(users) || customers.Accepts(users) || customers.Accepts(int64Type) || int64Type.Accepts(customers) {
-		t.Error("a REF takes a REF of another table or a value of its key")
-	}
-	if customers.Kind().Ordered() || !customers.Keyable() || !customers.Complete() {
-		t.Errorf("REF: Ordered %v, Keyable %v, Complete %v; want false, true, true", customers.Kind().Ordered(), customers.Keyable(), customers.Complete())
-	}
-	null := typestest.Nullable(customers)
-	if vt := null.ValueType(); !vt.Equal(typestest.Nullable(int64Type)) {
-		t.Errorf("the type of the values of %s is %s, want Nullable(INT64)", null, vt)
-	}
-	if err := null.Check(types.Int64Value(1)); err != nil {
-		t.Errorf("Check of an INT64 value in %s: %v", null, err)
-	}
-	if err := customers.Check(types.Null()); err == nil {
-		t.Errorf("Check of NULL in %s: no error", customers)
-	}
-	unknown := types.RefOf(types.RefTarget{Name: "public.customers"}, types.Type{})
-	if !unknown.Complete() || unknown.KeyType().Kind() != 0 || unknown.String() != "REF(public.customers)" {
-		t.Errorf("a REF without the type of its key: Complete %v, key %s, name %s", unknown.Complete(), unknown.KeyType(), unknown)
-	}
-}
-
-// A value that names a row can hold the tenant ID of its row. Two such
-// values with the same key are equal, and = is TRUE, unless both have a
-// tenant ID and the IDs differ: a value without one names the key in any
-// tenant. Identical also tells a value without a tenant ID from a value
-// with one. The order, the hash, the length, and the kind of a value do not
-// depend on its tenant ID, and a value inside an Array or a Struct keeps
-// these rules.
-func TestAValueThatNamesARowComparesItsTenant(t *testing.T) {
-	seed := maphash.MakeSeed()
-	hash := func(v types.Value) uint64 {
-		var h maphash.Hash
-		h.SetSeed(seed)
-		types.WriteHash(&h, v)
-		return h.Sum64()
-	}
-	key := types.Int64Value(5)
-	a, b, other := key.InTenant("t1"), key.InTenant("t2"), types.Int64Value(6).InTenant("t1")
-	if id, ok := a.Tenant(); !ok || id != "t1" {
-		t.Errorf("Tenant of a value in t1 = %q, %v; want t1, true", id, ok)
-	}
-	if _, ok := key.Tenant(); ok {
-		t.Error("a value without InTenant has a tenant ID")
-	}
-	for _, c := range []struct {
-		name             string
-		x, y             types.Value
-		equal, identical bool
-	}{
-		{"one key of one tenant", a, key.InTenant("t1"), true, true},
-		{"one key of two tenants", a, b, false, false},
-		{"a key of a tenant and the key alone", a, key, true, false},
-		{"two keys of one tenant", a, other, false, false},
-		{"Structs of one key of two tenants", types.StructValue([]types.Value{a}), types.StructValue([]types.Value{b}), false, false},
-		{"Arrays of a key of a tenant and of the key alone", types.ArrayValue([]types.Value{a}), types.ArrayValue([]types.Value{key}), true, false},
-	} {
-		for _, pair := range [][2]types.Value{{c.x, c.y}, {c.y, c.x}} {
-			if got := types.Equal(pair[0], pair[1]); got != c.equal {
-				t.Errorf("Equal of %s = %v, want %v", c.name, got, c.equal)
-			}
-			if got := types.Identical(pair[0], pair[1]); got != c.identical {
-				t.Errorf("Identical of %s = %v, want %v", c.name, got, c.identical)
-			}
-			want := types.False
-			if c.equal {
-				want = types.True
-			}
-			if got := types.Eq(pair[0], pair[1]); got != want {
-				t.Errorf("Eq of %s = %v, want %v", c.name, got, want)
-			}
-		}
-	}
-	if types.Compare(a, b) != 0 || types.Compare(a, other) >= 0 {
-		t.Error("the tenant ID of a value changes its order")
-	}
-	if hash(a) != hash(b) || hash(a) != hash(key) {
-		t.Error("the tenant ID of a value changes its hash")
-	}
-	s := types.StringValue("abc")
-	if s.InTenant("t1").Len() != s.Len() || a.Len() != 0 || a.Kind() != types.Int64 || a.AsInt64() != 5 {
-		t.Error("the tenant ID of a value changes its length, its kind, or its value")
-	}
-}
-
-// WithoutTenant removes the tenant IDs of a value and of the values inside
-// it, and keeps the value.
-func TestAValueWithoutItsTenant(t *testing.T) {
-	key := types.Int64Value(5)
-	for _, v := range []types.Value{
-		key.InTenant("t1"),
-		types.ArrayValue([]types.Value{key.InTenant("t1"), key.InTenant("t2")}),
-		types.StructValue([]types.Value{types.Null(), types.ArrayValue([]types.Value{key.InTenant("t1")})}),
-	} {
-		w := v.WithoutTenant()
-		if !types.Identical(w, v.WithoutTenant()) || types.Identical(w, v) || !types.Equal(w, v) {
-			t.Errorf("WithoutTenant of a value with tenant IDs keeps one, or changes the value")
-		}
-	}
-	if _, ok := key.InTenant("t1").WithoutTenant().Tenant(); ok {
-		t.Error("WithoutTenant keeps the tenant ID of a key")
-	}
-}
-
 func TestNominalType(t *testing.T) {
 	tokyo := zone(t, "Asia/Tokyo")
 	orderedBases := []types.Type{
@@ -1003,7 +883,6 @@ func TestNominalType(t *testing.T) {
 		arrayOf(int64Type),
 		structOf(field("a", int64Type)),
 		mapOf(stringType, int64Type),
-		types.RefOf(types.RefTarget{ID: 1, Name: "public.t"}, int64Type),
 		taskID,
 	}
 	for _, bad := range invalidBases {

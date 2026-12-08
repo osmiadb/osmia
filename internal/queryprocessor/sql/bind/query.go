@@ -148,7 +148,7 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	lastDesc := out.Order[len(out.Order)-1].Desc
 	if seqSlot >= 0 {
 		out.Order = append(out.Order, SortKey{
-			Value:      column(seqSlot, 0, "", types.Of(types.Uint64), 0),
+			Value:      column(seqSlot, 0, "", types.Of(types.Uint64)),
 			Desc:       lastDesc,
 			NullsFirst: lastDesc,
 		})

@@ -123,11 +123,11 @@ func TestAStatementReadsEachScanAndPathThroughOneCursor(t *testing.T) {
 	ordersAndLines(t, l)
 	batch(t, l,
 		step("CREATE TABLE c (id INT64, name STRING, PRIMARY KEY (id))"),
-		step("CREATE TABLE inv (id INT64, customer REF(c), PRIMARY KEY (id))"),
+		step("CREATE TABLE inv (id INT64, customer_id INT64, PRIMARY KEY (id), LINK customer (customer_id) TO c)"),
 	)
 	batch(t, l,
 		step("INSERT INTO c (id, name) VALUES (1, 'ann'), (2, 'bob')"),
-		step("INSERT INTO inv (id, customer) VALUES (10, 1), (11, 2), (12, 1)"),
+		step("INSERT INTO inv (id, customer_id) VALUES (10, 1), (11, 2), (12, 1)"),
 	)
 	count := countCursors(l)
 	for _, c := range []struct {

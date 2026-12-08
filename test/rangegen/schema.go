@@ -26,18 +26,20 @@ func (m Mode) String() string {
 
 // ColumnDef describes one column of a generated TableDef.
 type ColumnDef struct {
-	Name      string
-	Kind      Kind
-	Nullable  bool
-	IsTenant  bool
-	RefTarget string // non-empty for REF(<target>) columns
+	Name        string
+	Kind        Kind
+	Nullable    bool
+	IsTenant    bool
+	NominalType string // non-empty for nominal types (e.g. "p_id")
+	RefTarget   string // non-empty for LINK constituent columns
+	LinkName    string // LINK name on the table when RefTarget != ""
 }
 
 // SQLType returns the DDL type declaration of c.
 func (c ColumnDef) SQLType() string {
 	base := c.Kind.TypeName()
-	if c.RefTarget != "" {
-		base = "REF(" + c.RefTarget + ")"
+	if c.NominalType != "" {
+		base = c.NominalType
 	}
 	if c.Nullable {
 		return "Nullable(" + base + ")"
@@ -169,7 +171,7 @@ func (t *TableDef) KeyColumns(keyType, keyName string) ([]string, bool) {
 			out[i] = t.Columns[c].Name
 		}
 		return out, true
-	case "INDEX", "REF":
+	case "INDEX":
 		for _, ix := range t.Indexes {
 			if ix.KeyType == keyType && ix.Name == keyName {
 				return []string{t.Columns[ix.Col].Name}, true
@@ -207,8 +209,13 @@ func (t *TableDef) CreateSQL() string {
 		b.WriteString(", CONSTRAINT " + u.Name + " UNIQUE (" + strings.Join(uNames, ", ") + ")")
 	}
 	for _, ix := range t.Indexes {
-		if ix.KeyType == "INDEX" {
+		if ix.KeyType == "INDEX" && t.Columns[ix.Col].RefTarget == "" {
 			b.WriteString(", INDEX (" + t.Columns[ix.Col].Name + ")")
+		}
+	}
+	for _, c := range t.Columns {
+		if c.RefTarget != "" {
+			b.WriteString(", LINK " + c.LinkName + " (" + c.Name + ") TO " + c.RefTarget)
 		}
 	}
 	b.WriteString(")")
@@ -284,10 +291,10 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 		return append([]ColumnDef{{Name: "tn", Kind: String, IsTenant: true}}, cols...), 0
 	}
 
-	// 1. Parent + Self-REF table p.
+	// 1. Parent + Self-LINK table p.
 	pCols, pTen := addTenant([]ColumnDef{
-		{Name: "id", Kind: Int64},
-		{Name: "mgr", Kind: Int64, Nullable: true, RefTarget: "p"},
+		{Name: "id", Kind: Int64, NominalType: "p_id"},
+		{Name: "mgr", Kind: Int64, Nullable: true, NominalType: "p_id", RefTarget: "p", LinkName: "mgr_lnk"},
 		{Name: "x", Kind: kX, Nullable: true},
 		{Name: "y", Kind: kY, Nullable: true},
 		{Name: "z", Kind: kZ, Nullable: true},
@@ -316,7 +323,7 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 			{Name: "y", KeyType: "INDEX", Col: off + 3},
 			{Name: "z", KeyType: "INDEX", Col: off + 4},
 			{Name: "tags", KeyType: "INDEX", Col: off + 7, IsArray: true},
-			{Name: "mgr", KeyType: "REF", Col: off + 1},
+			{Name: "mgr", KeyType: "INDEX", Col: off + 1},
 		},
 		ExtraScalars: []int{off + 2, off + 3, off + 4},
 		TagsCol:      off + 7,
@@ -324,11 +331,11 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 		PadCol:       off + 9,
 	}
 
-	// 2. Non-leading REF child table c_ref.
+	// 2. Non-leading LINK child table c_ref.
 	cRefCols, cRefTen := addTenant([]ColumnDef{
 		{Name: "k0", Kind: cK0},
 		{Name: "k1", Kind: cK1},
-		{Name: "parent", Kind: Int64, Nullable: true, RefTarget: "p"},
+		{Name: "parent", Kind: Int64, Nullable: true, NominalType: "p_id", RefTarget: "p", LinkName: "parent_lnk"},
 		{Name: "x", Kind: kY, Nullable: true},
 		{Name: "y", Kind: kZ, Nullable: true},
 		{Name: "u1", Kind: kX, Nullable: true},
@@ -340,7 +347,7 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 		{Name: "x", KeyType: "INDEX", Col: off + 3},
 		{Name: "y", KeyType: "INDEX", Col: off + 4},
 		{Name: "tags", KeyType: "INDEX", Col: off + 6, IsArray: true},
-		{Name: "parent", KeyType: "REF", Col: off + 2},
+		{Name: "parent", KeyType: "INDEX", Col: off + 2},
 	}
 	if r.IntN(2) == 0 {
 		cRefIndexes = append(cRefIndexes, IndexDef{Name: "k1", KeyType: "INDEX", Col: off + 1})
@@ -361,9 +368,9 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 		PadCol:       off + 8,
 	}
 
-	// 3. PK-leading REF child table c_lead (KeyLeads == true -> no RefKey).
+	// 3. PK-leading LINK child table c_lead (KeyLeads == true -> no auto-index).
 	cLeadCols, cLeadTen := addTenant([]ColumnDef{
-		{Name: "parent", Kind: Int64, RefTarget: "p"},
+		{Name: "parent", Kind: Int64, NominalType: "p_id", RefTarget: "p", LinkName: "parent_lnk"},
 		{Name: "seq", Kind: Int64},
 		{Name: "x", Kind: kX, Nullable: true},
 		{Name: "v", Kind: Int64},
@@ -419,21 +426,24 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 	}
 }
 
-// CreateDDL returns the CREATE TABLE statements in dependency order.
+// CreateDDL returns the CREATE TYPE and CREATE TABLE statements in dependency order.
 func (c *Cluster) CreateDDL() []string {
-	out := make([]string, len(c.TableOrder))
-	for i, name := range c.TableOrder {
-		out[i] = c.Tables[name].CreateSQL()
+	out := make([]string, 0, len(c.TableOrder)+1)
+	out = append(out, "CREATE TYPE p_id AS INT64")
+	for _, name := range c.TableOrder {
+		out = append(out, c.Tables[name].CreateSQL())
 	}
 	return out
 }
 
-// DropDDL returns the DROP TABLE IF EXISTS statements in reverse dependency order.
+// DropDDL returns the DROP TABLE IF EXISTS and DROP TYPE IF EXISTS statements
+// in reverse dependency order.
 func (c *Cluster) DropDDL() []string {
-	out := make([]string, 0, len(c.TableOrder))
+	out := make([]string, 0, len(c.TableOrder)+1)
 	for i := len(c.TableOrder) - 1; i >= 0; i-- {
 		out = append(out, "DROP TABLE IF EXISTS "+c.TableOrder[i])
 	}
+	out = append(out, "DROP TYPE IF EXISTS p_id")
 	return out
 }
 

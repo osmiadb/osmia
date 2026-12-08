@@ -45,8 +45,7 @@
 //     namespace system in FROM.
 //   - subquery.go: the subqueries, how an expression runs one, ARRAY(<query>),
 //     and IN (<query>).
-//   - path.go: the paths, which follow links with '.'. ref.go: the values
-//     of a REF, and the tenant of a value that names a row.
+//   - path.go: LINK path traversal and multi-field projections .(...).
 //   - returning.go: RETURNING, and the query of INSERT ... SELECT.
 //   - stream.go: the Streams in FROM, the DDL of the Streams, TRUNCATE
 //     STREAM, and EMIT, whose parts are the items of a query.
@@ -338,10 +337,13 @@ type binder struct {
 	// inTargets maps a subquery level of X IN (<query>) to the static type
 	// of X when X was compiled before the subquery.
 	inTargets map[*level]types.Type
-	// subqueries holds the subqueries of the statement so far, and paths
-	// its paths.
+	// subqueries holds the subqueries of the statement so far, paths its
+	// paths, usedTypes the nominal types referenced directly (CAST, unnest),
+	// and usedLinks the table-level LINKs traversed by the statement.
 	subqueries []*Subquery
 	paths      []*Path
+	usedTypes  []UsedType
+	usedLinks  []UsedLink
 	// volatile is the number of the calls of volatile functions that the
 	// binder checked so far.
 	volatile int
@@ -382,16 +384,46 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 }
 
 // statement binds the statement s with the function of its kind, and gives
-// it the subqueries and the paths of the statement.
+// it the subqueries, paths, used nominal types, and used links of the statement.
 func (b *binder) statement(s syntax.Statement) (Statement, error) {
 	st, err := binders.Of(s.Kind())(b, s)
 	if err != nil {
 		return nil, err
 	}
-	if n, ok := st.(interface{ nest([]*Subquery, []*Path) }); ok {
-		n.nest(b.subqueries, b.paths)
+	if n, ok := st.(interface {
+		nest([]*Subquery, []*Path, []UsedType, []UsedLink)
+	}); ok {
+		n.nest(b.subqueries, b.paths, b.usedTypes, b.usedLinks)
 	}
 	return st, nil
+}
+
+// recordUsedType records a nominal type referenced directly by the statement
+// so execution marks it via tx.UseType for concurrent DROP TYPE conflict checks.
+func (b *binder) recordUsedType(id catalog.ObjectID, schema, name string) {
+	if id == 0 {
+		return
+	}
+	for _, ut := range b.usedTypes {
+		if ut.ID == id {
+			return
+		}
+	}
+	b.usedTypes = append(b.usedTypes, UsedType{ID: id, Schema: schema, Name: name})
+}
+
+// recordUsedLink records a table-level LINK traversed by the statement so
+// execution marks it via tx.UseLink for concurrent DROP LINK conflict checks.
+func (b *binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID, tableObject, linkName string) {
+	if tableID == 0 || linkID == 0 {
+		return
+	}
+	for _, ul := range b.usedLinks {
+		if ul.TableID == tableID && ul.LinkID == linkID {
+			return
+		}
+	}
+	b.usedLinks = append(b.usedLinks, UsedLink{TableID: tableID, LinkID: linkID, TableObject: tableObject, LinkName: linkName})
 }
 
 // defectIgnoresTenant is the defect of the test-only build that gives the

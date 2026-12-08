@@ -34,19 +34,6 @@ import (
 //     that an entry deletes holds the counter. The rules of AUTO_INCREMENT
 //     promise this, and no invariant names it.
 
-// refTarget returns the name of the target of a link of the type st of a
-// statement, and whether the link allows NULL. ok is false for a type that
-// is not a link.
-func refTarget(st *syntax.Type) (target string, nullable, ok bool) {
-	if st.Kind == syntax.TypeNullable {
-		nullable, st = true, st.Elem
-	}
-	if st.Kind != syntax.TypeRef || st.Target == nil {
-		return "", false, false
-	}
-	return st.Target.Name.Name, nullable, true
-}
-
 // sameRules returns an error when the table t does not have the rules of the
 // statement s, which creates it.
 func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
@@ -103,6 +90,9 @@ func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 		want = append(want, ix.Column.Name)
 	}
 	for _, ix := range t.Indexes {
+		if !ix.Explicit {
+			continue
+		}
 		name := fmt.Sprintf("column %d", ix.Column)
 		if i, ok := t.ColumnIndex(ix.Column); ok {
 			name = t.Columns[i].Name
@@ -111,6 +101,15 @@ func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 	}
 	if !slices.Equal(got, want) {
 		return fmt.Errorf("the indexes are %q in the descriptor, and %q in the statement", got, want)
+	}
+	if len(t.Links) != len(s.Links) {
+		return fmt.Errorf("the descriptor has %d links, and the statement %d", len(t.Links), len(s.Links))
+	}
+	for i, sl := range s.Links {
+		gl := t.Links[i]
+		if gl.Name != sl.Name.Name || gl.TargetName != sl.Target.Name.Name {
+			return fmt.Errorf("link %d is %s -> %s in the descriptor, and %s -> %s in the statement", i, gl.Name, gl.TargetName, sl.Name.Name, sl.Target.Name.Name)
+		}
 	}
 	return nil
 }

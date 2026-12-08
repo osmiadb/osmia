@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // BitmapTxn extends ReverseTxn with internal row ID allocation and forward
@@ -33,13 +32,12 @@ type BitmapTxn interface {
 var _ BitmapTxn = (*txn.Tx)(nil)
 
 // HasBitmapIndexes reports whether def maintains internal row IDs and
-// single-column bitmap indexes (explicit INDEX (<col>) or automatic RefKey).
+// single-column bitmap indexes (explicit INDEX (<col>) or automatic LINK indexes).
 func HasBitmapIndexes(def *catalog.Table) bool {
-	return len(def.Indexes) > 0 || len(def.RefKeys) > 0
+	return len(def.Indexes) > 0
 }
 
-// bitmapIndexSpec describes one single-column bitmap index on a table (either
-// an explicit INDEX (<col>) or an automatic REF column key).
+// bitmapIndexSpec describes one single-column bitmap index on a table.
 type bitmapIndexSpec struct {
 	id      uint64
 	what    string
@@ -50,7 +48,7 @@ type bitmapIndexSpec struct {
 
 // bitmapIndexSpecs builds the bitmap index descriptors for def.
 func bitmapIndexSpecs(def *catalog.Table) ([]bitmapIndexSpec, error) {
-	n := len(def.Indexes) + len(def.RefKeys)
+	n := len(def.Indexes)
 	if n == 0 {
 		return nil, nil
 	}
@@ -69,25 +67,11 @@ func bitmapIndexSpecs(def *catalog.Table) ([]bitmapIndexSpec, error) {
 			isArray: col.Type.Kind() == types.Array,
 		})
 	}
-	for _, rk := range def.RefKeys {
-		pos, found := def.ColumnIndex(rk.Column)
-		if !found {
-			return nil, fmt.Errorf("ref key %d of the table %d references missing column ID %d", rk.ID, def.ID, rk.Column)
-		}
-		col := def.Columns[pos]
-		specs = append(specs, bitmapIndexSpec{
-			id:      uint64(rk.ID),
-			what:    "the key of the REF column " + col.Name,
-			colPos:  pos,
-			colType: col.Type,
-			isArray: false,
-		})
-	}
 	return specs, nil
 }
 
 // bitmapIndexByID finds a single-column bitmap index specification on def by
-// its index or ref-key ID.
+// its index ID.
 func bitmapIndexByID(def *catalog.Table, indexID uint32) (bitmapIndexSpec, error) {
 	specs, err := bitmapIndexSpecs(def)
 	if err != nil {
@@ -102,7 +86,7 @@ func bitmapIndexByID(def *catalog.Table, indexID uint32) (bitmapIndexSpec, error
 }
 
 // uniqueEntrySets builds entrySet descriptors for the UNIQUE constraints of def
-// alone (excluding Indexes and RefKeys, which use single-column bitmaps).
+// alone (excluding Indexes, which use single-column bitmaps).
 func uniqueEntrySets(def *catalog.Table) ([]entrySet, error) {
 	if len(def.Uniques) == 0 {
 		return nil, nil
@@ -297,39 +281,13 @@ func ApplyBitmap(tx BitmapTxn, acct *account.Statement, t *Table, of string, cha
 	return Apply(tx, acct, t, of, changes...)
 }
 
-// ApplyBitmap writes changes to t as ApplyBitmap does, deferring REF link
-// checks until FinishBitmap.
+// ApplyBitmap writes changes to t as Apply does, deferring LINK checks until
+// FinishBitmap.
 func (c *Checks) ApplyBitmap(tx BitmapTxn, acct *account.Statement, t *Table, of string, changes ...Change) error {
 	return c.Apply(tx, acct, t, of, changes...)
 }
 
-// FinishBitmap runs deferred REF link checks using single-column bitmap 0x00
-// scans for incoming RefKeys and table_row prefix scans when the primary key
-// leads with the REF column.
+// FinishBitmap runs deferred LINK checks.
 func (c *Checks) FinishBitmap(tx BitmapTxn, acct *account.Statement) error {
 	return c.Finish(tx, acct)
-}
-
-func bitmapLinkSpan(in Incoming, id tenant.ID, v types.Value) (keyspace.Span, error) {
-	def := in.Def
-	col := def.Columns[in.Column]
-	kt := keyspace.NoTenant()
-	if def.HasTenant() {
-		var err error
-		if kt, err = keyTenant(def, id); err != nil {
-			return keyspace.Span{}, err
-		}
-	}
-	kv, err := keyValue(col.Type, v)
-	if err != nil {
-		return keyspace.Span{}, fmt.Errorf("the value of the link %q of the table %d: %w", col.Name, def.ID, err)
-	}
-	if def.KeyLeads(col.ID) {
-		return keyspace.TableRowValuesSpan(uint64(def.ID), kt, []keyspace.Value{kv})
-	}
-	k, found := def.RefKeyOf(col.ID)
-	if !found {
-		return keyspace.Span{}, fmt.Errorf("the link %q of the table %d has no key", col.Name, def.ID)
-	}
-	return keyspace.BitmapForwardValueSpan(uint64(def.ID), uint64(k.ID), kt, keyspace.BitmapOf(kv))
 }

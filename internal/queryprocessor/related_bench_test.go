@@ -25,8 +25,8 @@ const relatedParents = 2000
 func relatedFill(b *testing.B, e *env, l *Processor, n int) {
 	b.Helper()
 	batch(b, l, step("CREATE TABLE p (id INT64, s STRING, PRIMARY KEY (id))"),
-		step("CREATE TABLE c (parent REF(p), seq INT64, s STRING, PRIMARY KEY (parent, seq))"),
-		step("CREATE TABLE o (id INT64, customer REF(p), PRIMARY KEY (id))"))
+		step("CREATE TABLE c (parent_id INT64, seq INT64, s STRING, PRIMARY KEY (parent_id, seq), LINK parent (parent_id) TO p)"),
+		step("CREATE TABLE o (id INT64, customer_id INT64, PRIMARY KEY (id), LINK customer (customer_id) TO p)"))
 	pad := strings.Repeat("x", 90)
 	insert := func(head string, rows int, row func(sql *strings.Builder, r int)) {
 		for first := 0; first < rows; first += 500 {
@@ -44,10 +44,10 @@ func relatedFill(b *testing.B, e *env, l *Processor, n int) {
 	insert("INSERT INTO p (id, s) VALUES ", relatedParents, func(sql *strings.Builder, r int) {
 		fmt.Fprintf(sql, "(%d, '%s%08d')", r, pad, r)
 	})
-	insert("INSERT INTO c (parent, seq, s) VALUES ", relatedParents*n, func(sql *strings.Builder, r int) {
+	insert("INSERT INTO c (parent_id, seq, s) VALUES ", relatedParents*n, func(sql *strings.Builder, r int) {
 		fmt.Fprintf(sql, "(%d, %d, '%s%08d')", r/n, r%n, pad, r)
 	})
-	insert("INSERT INTO o (id, customer) VALUES ", relatedParents, func(sql *strings.Builder, r int) {
+	insert("INSERT INTO o (id, customer_id) VALUES ", relatedParents, func(sql *strings.Builder, r int) {
 		fmt.Fprintf(sql, "(%d, %d)", r, r*7919%relatedParents)
 	})
 	tables, _ := e.machine.Layers()

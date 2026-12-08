@@ -47,7 +47,7 @@ const (
 // BitmapExpr is a node in a 3-valued single-column bitmap predicate tree.
 type BitmapExpr struct {
 	Kind BitmapExprKind
-	// IndexID is the catalog IndexID or RefKeyID for leaf predicates.
+	// IndexID is the catalog IndexID for leaf predicates.
 	IndexID uint32
 	// Source names the read for OCC conflict attribution.
 	Source txn.Source

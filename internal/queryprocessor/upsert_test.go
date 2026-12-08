@@ -143,7 +143,7 @@ func TestAnUpsertFollowsTheLinksOfBothRows(t *testing.T) {
 	l := startLeader(t, e)
 	batch(t, l,
 		step("CREATE TABLE shelves (tenant_id STRING, id INT64, name STRING, TENANT KEY (tenant_id), PRIMARY KEY (id))"),
-		step("CREATE TABLE stock (tenant_id STRING, id INT64, shelf REF(shelves), label Nullable(STRING), TENANT KEY (tenant_id), PRIMARY KEY (id))"),
+		step("CREATE TABLE stock (tenant_id STRING, id INT64, shelf_id INT64, label Nullable(STRING), TENANT KEY (tenant_id), PRIMARY KEY (id), LINK shelf (shelf_id) TO shelves)"),
 	)
 	for _, name := range []string{"a", "b"} {
 		tn, err := tenant.Parse(name, "the tenant of the test")
@@ -152,12 +152,12 @@ func TestAnUpsertFollowsTheLinksOfBothRows(t *testing.T) {
 		}
 		if _, err := l.ExecuteTx(t.Context(), tn, []Step{
 			step("INSERT INTO shelves (id, name) VALUES (1, ?), (2, ?)", str(name+"1"), str(name+"2")),
-			step("INSERT INTO stock (id, shelf, label) VALUES (1, 1, NULL)"),
+			step("INSERT INTO stock (id, shelf_id, label) VALUES (1, 1, NULL)"),
 		}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		res, err := l.ExecuteTx(t.Context(), tn, []Step{
-			step("INSERT INTO stock (id, shelf, label) VALUES (1, 2, NULL) ON CONFLICT (id) DO UPDATE SET label = stock.shelf.name || '>' || excluded.shelf.name, shelf = excluded.shelf RETURNING tenant_id, label, shelf.name"),
+			step("INSERT INTO stock (id, shelf_id, label) VALUES (1, 2, NULL) ON CONFLICT (id) DO UPDATE SET label = stock.shelf.name || '>' || excluded.shelf.name, shelf_id = excluded.shelf_id RETURNING tenant_id, label, shelf.name"),
 		}, nil, nil)
 		if err != nil {
 			t.Fatal(err)

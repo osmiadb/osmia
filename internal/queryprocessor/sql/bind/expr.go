@@ -100,18 +100,9 @@ type Expr struct {
 	Args []*Expr
 	// Query is the subquery of the form FormInQuery, and nil otherwise.
 	Query *Subquery
-	// name is the name of the column, when the expression is a column
-	// alone.
+	// name is the default output column name of the expression (for a column,
+	// a simple '.' chain, or a multi-field projection a.b.(...)), or "".
 	name string
-	// keyOf is the object ID of the table whose primary key of one column
-	// the expression reads as it is, from a row of the table, or 0. outside
-	// is true for a parameter and a literal. They decide whether the
-	// expression can take the place of a REF.
-	keyOf   uint64
-	outside bool
-	// from is where the value of a REF comes from, when a path can begin
-	// there, or nil.
-	from *origin
 	eval evalFunc
 	// call is the call of a scalar function that the expression is, and
 	// negates the condition whose negation it is, or nil.
@@ -244,32 +235,7 @@ func (b *binder) compilePlace(e syntax.Expr, sc *scope, want expect) (*Expr, err
 	if x := sc.group.key(e); x != nil {
 		return x, nil
 	}
-	if outsideValue(e) {
-		return b.compileOutside(e, sc, want)
-	}
 	return b.compileForm(e, sc, want)
-}
-
-// compileOutside checks a parameter or a literal e, as compileForm does,
-// and marks it as a value from outside. Where its place expects a REF, it
-// expects the type of the key of the REF, and takes the REF when that type
-// takes it.
-func (b *binder) compileOutside(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
-	ref, isRef := refOf(want.t)
-	if isRef {
-		want.t = ref.KeyType()
-	}
-	x, err := b.compileForm(e, sc, want)
-	if err != nil {
-		return nil, err
-	}
-	x.outside = true
-	if isRef {
-		if y := asRef(ref, x); y != nil {
-			return y, nil
-		}
-	}
-	return x, nil
 }
 
 // compileForm checks the expression e by its form.
@@ -349,26 +315,23 @@ func constant(v types.Value) *Expr {
 
 // column returns the expression that reads the column name of the type t at
 // the slot slot of the row of its query level. item is the index of the item
-// of FROM that has the column. keyOf is the table whose primary key the
-// column is, or 0.
-func column(slot, item int, name string, t types.Type, keyOf uint64) *Expr {
+// of FROM that has the column.
+func column(slot, item int, name string, t types.Type) *Expr {
 	return &Expr{
-		typ:   t,
-		eval:  func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil },
-		Slot:  slot,
-		Deps:  Deps{Items: item + 1},
-		name:  name,
-		keyOf: keyOf,
+		typ:  t,
+		eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil },
+		Slot: slot,
+		Deps: Deps{Items: item + 1},
+		name: name,
 	}
 }
 
 // outerColumn returns the expression that reads the column name of the type
 // t at the slot slot of the row of the query level that is level levels out
 // from the level of the expression: 1 is the level that encloses it.
-func outerColumn(level, slot int, name string, t types.Type, keyOf uint64) *Expr {
+func outerColumn(level, slot int, name string, t types.Type) *Expr {
 	return &Expr{
-		typ:   t,
-		keyOf: keyOf,
+		typ: t,
 		eval: func(_ []types.Value, env *Env) (types.Value, error) {
 			f := env.Outer
 			for range level - 1 {
@@ -433,7 +396,6 @@ func (b *binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	l, rt = pairRefs(l, rt)
 	if err := comparable(e, name, l.typ, rt.typ); err != nil {
 		return nil, err
 	}
@@ -604,8 +566,6 @@ func alike(a, b types.Type) bool {
 	// The other kinds have no part.
 	//exhaustive:ignore
 	switch a.Kind() {
-	case types.Ref:
-		return a.Target().ID == b.Target().ID
 	case types.Nominal:
 		return a.NonNull().Equal(b.NonNull())
 	case types.Array:
@@ -726,11 +686,6 @@ func (b *binder) assigned(e syntax.Expr, col catalog.Column, sc *scope) (*Expr, 
 	x, err := b.compileAs(e, sc, expect{t: col.Type})
 	if err != nil {
 		return nil, err
-	}
-	if ref, ok := refOf(col.Type); ok {
-		if y := asRef(ref, x); y != nil {
-			x = y
-		}
 	}
 	if !col.Type.Accepts(x.typ) {
 		return nil, mismatch(e.Pos(), fmt.Sprintf("the expression has the type %s, and the column %s has the type %s", x.typ, col.Name, col.Type))

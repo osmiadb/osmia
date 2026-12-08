@@ -104,16 +104,9 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 		if err := checkColumnName(c.Name.Name); err != nil {
 			return nil, err
 		}
-		typ, err := b.bindColumnType(c.Type, b.linkTarget(s, full))
+		typ, err := b.bindColumnType(c.Type)
 		if err != nil {
 			return nil, err
-		}
-		if err := checkLinkType(typ, c.Name.Name, full); err != nil {
-			return nil, err
-		}
-		if s.AppendOnly && holdsRef(typ) {
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the Append-Only table %s is a REF; an Append-Only table has no REF column, and keeps the ID of a row in a column of the type of the key", c.Name.Name, full))
 		}
 		if _, dup := t.ColumnIndexByName(c.Name.Name); dup {
 			column := short + "." + c.Name.Name
@@ -144,9 +137,6 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 	if pk == nil {
 		//msgcheck:allow the name of a table is allowed in an error
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has no primary key; a table has one", full))
-	}
-	if err := selfLinks(t, pk, full); err != nil {
-		return nil, err
 	}
 	pkName, err := constraintName(t, pk.Name, defaultPrimaryKeyName, short, full)
 	if err != nil {
@@ -353,18 +343,17 @@ func (b *binder) tableSteps() []tableStep {
 	return []tableStep{b.links, b.columnExpressions, b.autoIncrementColumns, b.uniqueConstraints, b.indexes, b.checkConstraints}
 }
 
-// maxEntrySets is the limit of the indexes, the unique constraints, and the
-// keys of the REF columns of a table, counted together: each has an entry
-// for each row, so a write of a row writes one entry for each. The primary
-// key is the key of the row, and is not counted.
+// maxEntrySets is the limit of the indexes and unique constraints of a table,
+// counted together: each has an entry for each row, so a write of a row writes
+// one entry for each. The primary key is the key of the row, and is not
+// counted.
 const maxEntrySets = 64
 
 // checkEntrySets fails with INVALID_VALUE when the table t, whose name with
-// its namespace is full, has more indexes, unique constraints, and keys of
-// REF columns together than maxEntrySets. A statement that adds an index,
-// a unique constraint, or a REF column checks the table that it makes.
+// its namespace is full, has more indexes and unique constraints together than
+// maxEntrySets.
 func checkEntrySets(t *catalog.Table, full string) error {
-	if n := len(t.Indexes) + len(t.Uniques) + len(t.RefKeys); n > maxEntrySets {
+	if n := len(t.Indexes) + len(t.Uniques); n > maxEntrySets {
 		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d indexes and unique constraints, more than the limit of %d of a table", full, n, maxEntrySets))
 	}

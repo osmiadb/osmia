@@ -35,8 +35,8 @@ func newSchema(t *testing.T, ddl ...string) *schema {
 	return s
 }
 
-// create binds the CREATE TABLE sql in s, and adds the table, with the
-// links of its REF columns in the definitions of their targets.
+// create binds the CREATE TABLE sql in s, and adds the table, with its
+// table-level LINKs recorded in the definitions of their targets.
 func (s *schema) create(sql string) *catalog.Table {
 	s.t.Helper()
 	st, err := bindIn(s.t, sql, s.tabs, s.tabs)
@@ -46,10 +46,10 @@ func (s *schema) create(sql string) *catalog.Table {
 	c := st.(*CreateTable)
 	c.Def.SetID(s.next)
 	s.next++
-	for _, col := range c.Def.Columns {
-		if col.IsLink() && catalog.ObjectID(col.Type.Target().ID) != c.Def.ID {
-			target := s.byID(catalog.ObjectID(col.Type.Target().ID))
-			target.AddIncomingLink(catalog.IncomingLink{Table: c.Def.ID, Column: col.ID, TableName: c.Full})
+	for _, lnk := range c.Def.Links {
+		if lnk.TargetTable != c.Def.ID {
+			target := s.byID(lnk.TargetTable)
+			target.AddIncomingTableLink(catalog.IncomingTableLink{Table: c.Def.ID, Link: lnk.ID, TableName: c.Full, LinkName: lnk.Name})
 		}
 	}
 	s.tabs[c.Name] = c.Def
@@ -201,9 +201,6 @@ func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 		{"ALTER TABLE items ADD COLUMN note INT64 DEFAULT qty", s.tabs, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN note Nullable(INT64) IN BACKGROUND", s.tabs, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN n STRING AUTO_INCREMENT", none, reasons.InvalidRequest, nil},
-		{"ALTER TABLE items ADD COLUMN r Nullable(REF(nowhere))", none, reasons.ObjectNotFound, nil},
-		{"ALTER TABLE items ADD COLUMN r Array(REF(items))", none, reasons.InvalidRequest, nil},
-		{"ALTER TABLE items ADD COLUMN r Nullable(REF(items)) AS (id) STORED", none, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN g INT64 AS (qty + uuidv7()) STORED", none, reasons.InvalidRequest, nil},
 	} {
 		_, err := s.alterIn(c.sql, c.snapshot)
@@ -222,7 +219,6 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnlyOnANewTable(t *testing.T) {
 		"ALTER TABLE items ADD COLUMN n INT64 AUTO_INCREMENT",
 		"ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7()",
 		"ALTER TABLE items ADD COLUMN u Nullable(UUID) DEFAULT uuidv4()",
-		"ALTER TABLE items ADD COLUMN tag Nullable(REF(tags))",
 	} {
 		_, err := s.alter(sql)
 		wantError(t, sql, err, reasons.InvalidRequest, nil)
@@ -247,64 +243,52 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnlyOnANewTable(t *testing.T) {
 	if err != nil || !a.Def.Columns[3].AutoIncrement {
 		t.Errorf("the AUTO_INCREMENT column is %+v (%v), want AUTO_INCREMENT", a, err)
 	}
-	a, err = s.alterIn("ALTER TABLE items ADD COLUMN tag Nullable(REF(tags))", new)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tags := peer(a, s.tabs["tags"].ID)
-	tag := a.Def.Columns[3]
-	if _, has := a.Def.RefKeyOf(tag.ID); !has || tags == nil || !slices.Equal(tags.IncomingLinks, []catalog.IncomingLink{{Table: a.Def.ID, Column: tag.ID, TableName: "public.items"}}) {
-		t.Errorf("the link gives the key %v and the target %+v, want a key and the link in the target", a.Def.RefKeys, tags)
-	}
-	if len(s.tabs["tags"].IncomingLinks) != 0 {
-		t.Errorf("ADD COLUMN of a link changed the definition of the target that the catalog keeps")
-	}
 }
 
-// A link that does not allow NULL closes no cycle of such links: to its own
-// table, or back through other tables. A link that allows NULL can.
-func TestAddColumnOfALinkClosesNoCycleOfLinksThatDoNotAllowNull(t *testing.T) {
+// A LINK that does not allow NULL closes no cycle of such links: to its own
+// table, or back through other tables. A LINK with a Nullable column can.
+func TestAddLinkClosesNoCycleOfLinksThatDoNotAllowNull(t *testing.T) {
 	s := newSchema(t,
-		"CREATE TABLE a (id INT64, PRIMARY KEY (id))",
-		"CREATE TABLE b (id INT64, a REF(a), PRIMARY KEY (id))",
-		"CREATE TABLE c (id INT64, b REF(b), PRIMARY KEY (id))")
+		"CREATE TABLE a (id INT64, c_id INT64, c_opt Nullable(INT64), self_id INT64, self_opt Nullable(INT64), PRIMARY KEY (id))",
+		"CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a (a_id) TO a)",
+		"CREATE TABLE c (id INT64, b_id INT64, a_id INT64, PRIMARY KEY (id), LINK b (b_id) TO b)")
 	none := tables{}
 	for _, c := range []struct {
 		sql  string
 		want reasons.Error
 	}{
-		{"ALTER TABLE a ADD COLUMN c REF(c) DEFAULT 1", reasons.InvalidRequest},
-		{"ALTER TABLE a ADD COLUMN self REF(a) DEFAULT 1", reasons.InvalidRequest},
-		{"ALTER TABLE a ADD COLUMN c Nullable(REF(c))", reasons.Error{}},
-		{"ALTER TABLE a ADD COLUMN self Nullable(REF(a))", reasons.Error{}},
-		{"ALTER TABLE c ADD COLUMN a REF(a) DEFAULT 1", reasons.Error{}},
+		{"ALTER TABLE a ADD LINK c (c_id) TO c", reasons.InvalidRequest},
+		{"ALTER TABLE a ADD LINK self (self_id) TO a", reasons.InvalidRequest},
+		{"ALTER TABLE a ADD LINK c (c_opt) TO c", reasons.Error{}},
+		{"ALTER TABLE a ADD LINK self (self_opt) TO a", reasons.Error{}},
+		{"ALTER TABLE c ADD LINK a (a_id) TO a", reasons.Error{}},
 	} {
 		_, err := s.alterIn(c.sql, none)
 		if got := reasonOf(err); got != c.want {
 			t.Errorf("%s: %v, want the reason %v", c.sql, err, c.want)
 		}
 	}
-	a, err := s.alterIn("ALTER TABLE a ADD COLUMN self Nullable(REF(a))", none)
+	a, err := s.alterIn("ALTER TABLE a ADD LINK self (self_opt) TO a", none)
 	if err != nil {
 		t.Fatal(err)
 	}
-	self := a.Def.Columns[1]
-	if len(a.Peers) != 0 || !slices.Contains(a.Def.IncomingLinks, catalog.IncomingLink{Table: a.Def.ID, Column: self.ID, TableName: "public.a"}) {
-		t.Errorf("a link to its own table gives the peers %v and the links %v, want the link in the table itself", a.Peers, a.Def.IncomingLinks)
+	lnk, ok := a.Def.LinkByName("self")
+	if !ok || len(a.Peers) != 0 || !slices.Contains(a.Def.IncomingTableLinks, catalog.IncomingTableLink{Table: a.Def.ID, Link: lnk.ID, TableName: "public.a", LinkName: "self"}) {
+		t.Errorf("a link to its own table gives the peers %v and the links %v, want the link in the table itself", a.Peers, a.Def.IncomingTableLinks)
 	}
 }
 
-// DROP COLUMN takes the column away with its index and the key of its link,
-// and the target of the link loses the link. The columns of the keys stay,
-// and so does a column that a constraint or another expression reads, with
-// DEPENDENTS_EXIST and the object that reads it.
+// DROP COLUMN takes the column away with its index, while a column referenced
+// by a constraint, generated column, or LINK fails with DEPENDENTS_EXIST.
+// DROP LINK removes the link, its auto-index, and the target's incoming entry.
 func TestDropColumnTakesItsIndexAndLinkAndKeepsWhatOthersRead(t *testing.T) {
 	s := newSchema(t,
 		"CREATE TABLE tags (id INT64, org STRING, TENANT KEY (org), PRIMARY KEY (id))",
 		`CREATE TABLE items (
 			id INT64, org STRING, name STRING, qty INT64, code STRING, total INT64 AS (qty * 2) STORED,
-			tag Nullable(REF(tags)), note STRING, label STRING, parent Nullable(REF(items)),
+			tag_id Nullable(INT64), note STRING, label STRING, parent_id Nullable(INT64),
 			TENANT KEY (org), PRIMARY KEY (id), INDEX (note),
+			LINK tag (tag_id) TO tags, LINK parent (parent_id) TO items,
 			CONSTRAINT code_key UNIQUE (code), CONSTRAINT name_ok CHECK (items.name <> ''))`)
 	items := s.tabs["items"]
 	for _, c := range []struct {
@@ -318,6 +302,7 @@ func TestDropColumnTakesItsIndexAndLinkAndKeepsWhatOthersRead(t *testing.T) {
 		{"ALTER TABLE items DROP COLUMN code", reasons.DependentsExist, map[string]string{"objectType": "constraint", "objectName": "items.code_key"}},
 		{"ALTER TABLE items DROP COLUMN name", reasons.DependentsExist, map[string]string{"objectType": "constraint", "objectName": "items.name_ok"}},
 		{"ALTER TABLE items DROP COLUMN qty", reasons.DependentsExist, map[string]string{"objectType": "column", "objectName": "items.total"}},
+		{"ALTER TABLE items DROP COLUMN tag_id", reasons.DependentsExist, map[string]string{"objectType": "link", "objectName": "items.tag"}},
 	} {
 		_, err := s.alter(c.sql)
 		wantError(t, c.sql, err, c.want, c.meta)
@@ -328,24 +313,21 @@ func TestDropColumnTakesItsIndexAndLinkAndKeepsWhatOthersRead(t *testing.T) {
 	}
 	note := columnNamed(t, items, "note")
 	a = s.must("ALTER TABLE items DROP COLUMN note")
-	if len(a.Def.Indexes) != 0 || len(items.Indexes) != 1 {
-		t.Errorf("DROP COLUMN of an indexed column gives the indexes %v, want none (the catalog keeps %v)", a.Def.Indexes, items.Indexes)
-	}
 	if _, ok := a.Def.IndexOf(note.ID); ok {
 		t.Errorf("the index of the dropped column stays")
 	}
-	tag := columnNamed(t, items, "tag")
-	a = s.must("ALTER TABLE items DROP COLUMN tag")
-	if _, has := a.Def.RefKeyOf(tag.ID); has {
-		t.Errorf("DROP COLUMN of a link keeps its key %v", a.Def.RefKeys)
+	tagID := columnNamed(t, items, "tag_id")
+	a = s.must("ALTER TABLE items DROP LINK tag")
+	if _, has := a.Def.IndexOf(tagID.ID); has {
+		t.Errorf("DROP LINK keeps its auto-index %v", a.Def.Indexes)
 	}
-	if tags := peer(a, s.tabs["tags"].ID); tags == nil || len(tags.IncomingLinks) != 0 || len(s.tabs["tags"].IncomingLinks) != 1 {
-		t.Errorf("DROP COLUMN of a link gives the target %+v, want it without the link", tags)
+	if tags := peer(a, s.tabs["tags"].ID); tags == nil || len(tags.IncomingTableLinks) != 0 || len(s.tabs["tags"].IncomingTableLinks) != 1 {
+		t.Errorf("DROP LINK gives the target %+v, want it without the link", tags)
 	}
-	parent := columnNamed(t, items, "parent")
-	a = s.must("ALTER TABLE items DROP COLUMN parent")
-	if len(a.Peers) != 0 || slices.ContainsFunc(a.Def.IncomingLinks, func(l catalog.IncomingLink) bool { return l.Column == parent.ID }) {
-		t.Errorf("DROP COLUMN of a link to its own table gives the peers %v and the links %v, want neither", a.Peers, a.Def.IncomingLinks)
+	parentLnk, _ := items.LinkByName("parent")
+	a = s.must("ALTER TABLE items DROP LINK parent")
+	if len(a.Peers) != 0 || slices.ContainsFunc(a.Def.IncomingTableLinks, func(l catalog.IncomingTableLink) bool { return l.Link == parentLnk.ID }) {
+		t.Errorf("DROP LINK to its own table gives the peers %v and the links %v, want neither", a.Peers, a.Def.IncomingTableLinks)
 	}
 }
 
@@ -355,9 +337,10 @@ func TestDropColumnTakesItsIndexAndLinkAndKeepsWhatOthersRead(t *testing.T) {
 func TestRenameTableMovesTheNameAndTheNamesOfTheLinks(t *testing.T) {
 	s := newSchema(t,
 		"CREATE TABLE tags (id INT64, PRIMARY KEY (id))",
-		`CREATE TABLE items (id INT64, qty INT64, tag Nullable(REF(tags)), parent Nullable(REF(items)), PRIMARY KEY (id),
+		`CREATE TABLE items (id INT64, qty INT64, tag_id Nullable(INT64), parent_id Nullable(INT64), PRIMARY KEY (id),
+			LINK tag (tag_id) TO tags, LINK parent (parent_id) TO items,
 			CONSTRAINT qty_ok CHECK (items.qty > 0 AND public.items.qty < 10 AND 'items' <> ''))`,
-		"CREATE TABLE lines (id INT64, item REF(items), PRIMARY KEY (id))")
+		"CREATE TABLE lines (id INT64, item_id INT64, PRIMARY KEY (id), LINK item (item_id) TO items)")
 	for _, c := range []struct {
 		sql  string
 		want reasons.Error
@@ -381,18 +364,20 @@ func TestRenameTableMovesTheNameAndTheNamesOfTheLinks(t *testing.T) {
 	if items.Checks[0].Condition.SQL == a.Def.Checks[0].Condition.SQL {
 		t.Errorf("RENAME TO changed the definition that the catalog keeps")
 	}
-	if got := columnNamed(t, a.Def, "parent").Type.Target().Name; got != "public.goods" {
-		t.Errorf("the link to its own table names %s, want public.goods", got)
+	parentLnk, ok := a.Def.LinkByName("parent")
+	if !ok || parentLnk.TargetName != "goods" {
+		t.Errorf("the link to its own table names %+v, want target goods", parentLnk)
 	}
 	tags := peer(a, s.tabs["tags"].ID)
-	if tags == nil || tags.IncomingLinks[0].TableName != "public.goods" {
+	if tags == nil || tags.IncomingTableLinks[0].TableName != "public.goods" {
 		t.Errorf("the target of a link of the table is %+v, want its link with the name public.goods", tags)
 	}
 	lines := peer(a, s.tabs["lines"].ID)
-	if lines == nil || columnNamed(t, lines, "item").Type.Target().Name != "public.goods" {
-		t.Errorf("the table of a link to the table is %+v, want its link to public.goods", lines)
+	itemLnk, ok := lines.LinkByName("item")
+	if lines == nil || !ok || itemLnk.TargetName != "goods" {
+		t.Errorf("the table of a link to the table is %+v, want its link to goods", lines)
 	}
-	for _, l := range a.Def.IncomingLinks {
+	for _, l := range a.Def.IncomingTableLinks {
 		if want := map[catalog.ObjectID]string{a.Def.ID: "public.goods", s.tabs["lines"].ID: "public.lines"}[l.Table]; l.TableName != want {
 			t.Errorf("the link %+v that points to the table has the name %s, want %s", l, l.TableName, want)
 		}
@@ -401,15 +386,12 @@ func TestRenameTableMovesTheNameAndTheNamesOfTheLinks(t *testing.T) {
 
 // RENAME COLUMN takes any column, and writes the new name into each
 // expression that reads the column: in the table, by the name alone or
-// after the name of the table, and after the name of a link to the table
-// when the column is its primary key, also in the other tables. Other text
-// that only looks the same stays.
+// after the name of the table. Other text that only looks the same stays.
 func TestRenameColumnWritesTheNewNameIntoTheExpressions(t *testing.T) {
 	s := newSchema(t,
-		`CREATE TABLE items (id INT64, qty INT64, total INT64 AS (qty * "qty" + 1) STORED, parent Nullable(REF(items)),
-			s Struct(qty INT64), up INT64 AS (s.qty + parent.id) STORED, PRIMARY KEY (id),
-			CONSTRAINT qty_ok CHECK (items.qty > 0 AND 'qty' <> '' AND public.items.qty < 10))`,
-		"CREATE TABLE lines (id INT64, item REF(items), key INT64 AS (item.id * 10) STORED, PRIMARY KEY (id), CONSTRAINT item_ok CHECK (item.id > 0))")
+		`CREATE TABLE items (id INT64, qty INT64, total INT64 AS (qty * "qty" + 1) STORED,
+			s Struct(qty INT64), up INT64 AS (s.qty + id) STORED, PRIMARY KEY (id),
+			CONSTRAINT qty_ok CHECK (items.qty > 0 AND 'qty' <> '' AND public.items.qty < 10))`)
 	for _, c := range []struct {
 		sql  string
 		want reasons.Error
@@ -425,7 +407,7 @@ func TestRenameColumnWritesTheNewNameIntoTheExpressions(t *testing.T) {
 	a := s.must("ALTER TABLE items RENAME COLUMN qty TO amount")
 	for _, c := range []struct{ got, want string }{
 		{columnNamed(t, a.Def, "total").Generated.SQL, "amount * amount + 1"},
-		{columnNamed(t, a.Def, "up").Generated.SQL, "s.qty + parent.id"},
+		{columnNamed(t, a.Def, "up").Generated.SQL, "s.qty + id"},
 		{a.Def.Checks[0].Condition.SQL, "items.amount > 0 AND 'qty' <> '' AND public.items.amount < 10"},
 	} {
 		if c.got != c.want {
@@ -436,24 +418,11 @@ func TestRenameColumnWritesTheNewNameIntoTheExpressions(t *testing.T) {
 		t.Errorf("RENAME COLUMN of a column outside the primary key changes the tables %v", a.Peers)
 	}
 	a = s.must(`ALTER TABLE items RENAME COLUMN id TO "select"`)
-	if got, want := columnNamed(t, a.Def, "up").Generated.SQL, `s.qty + parent."select"`; got != want {
+	if got, want := columnNamed(t, a.Def, "up").Generated.SQL, `s.qty + "select"`; got != want {
 		t.Errorf("after RENAME COLUMN of the primary key, the expression of the table is %q, want %q", got, want)
 	}
-	lines := peer(a, s.tabs["lines"].ID)
-	if lines == nil {
-		t.Fatalf("RENAME COLUMN of the primary key changes the tables %v, want lines", a.Peers)
-	}
-	if got, want := columnNamed(t, lines, "key").Generated.SQL, `item."select" * 10`; got != want {
-		t.Errorf("the generated column of the table of the link is %q, want %q", got, want)
-	}
-	if got, want := lines.Checks[0].Condition.SQL, `item."select" > 0`; got != want {
-		t.Errorf("the CHECK constraint of the table of the link is %q, want %q", got, want)
-	}
-	if columnNamed(t, s.tabs["lines"], "key").Generated.SQL != "item.id * 10" {
-		t.Errorf("RENAME COLUMN changed the definition of the table of the link that the catalog keeps")
-	}
 	a = s.must("ALTER TABLE items RENAME COLUMN s TO t")
-	if got, want := columnNamed(t, a.Def, "up").Generated.SQL, "t.qty + parent.id"; got != want {
+	if got, want := columnNamed(t, a.Def, "up").Generated.SQL, "t.qty + id"; got != want {
 		t.Errorf("after RENAME COLUMN of a Struct, the expression is %q, want %q", got, want)
 	}
 }
@@ -504,14 +473,14 @@ func TestSetAndDropDefaultKeepTheValueOfTheRowsBeforeTheColumn(t *testing.T) {
 func TestDropIndexAndConstraintTakeAwayWhatTheyName(t *testing.T) {
 	s := newSchema(t,
 		"CREATE TABLE tags (id INT64, PRIMARY KEY (id))",
-		"CREATE TABLE items (id INT64, name STRING, code STRING, tag REF(tags), PRIMARY KEY (id), INDEX (name), CONSTRAINT code_key UNIQUE (code), CONSTRAINT name_ok CHECK (name <> ''))")
+		"CREATE TABLE items (id INT64, name STRING, code STRING, tag_id INT64, PRIMARY KEY (id), INDEX (name), LINK tag (tag_id) TO tags, CONSTRAINT code_key UNIQUE (code), CONSTRAINT name_ok CHECK (name <> ''))")
 	for _, c := range []struct {
 		sql  string
 		want reasons.Error
 		meta map[string]string
 	}{
 		{"ALTER TABLE items DROP INDEX (code)", reasons.ObjectNotFound, map[string]string{"objectType": "index", "objectName": "items.code"}},
-		{"ALTER TABLE items DROP INDEX (tag)", reasons.ObjectNotFound, map[string]string{"objectType": "index", "objectName": "items.tag"}},
+		{"ALTER TABLE items DROP INDEX (tag_id)", reasons.ObjectNotFound, map[string]string{"objectType": "index", "objectName": "items.tag_id"}},
 		{"ALTER TABLE items DROP INDEX (nope)", reasons.ObjectNotFound, map[string]string{"objectType": "index", "objectName": "items.nope"}},
 		{"ALTER TABLE items DROP CONSTRAINT nope", reasons.ObjectNotFound, map[string]string{"objectType": "constraint", "objectName": "items.nope"}},
 		{"ALTER TABLE items DROP CONSTRAINT _pkey", reasons.InvalidRequest, nil},
@@ -519,8 +488,8 @@ func TestDropIndexAndConstraintTakeAwayWhatTheyName(t *testing.T) {
 		_, err := s.alter(c.sql)
 		wantError(t, c.sql, err, c.want, c.meta)
 	}
-	if a := s.must("ALTER TABLE items DROP INDEX (name)"); len(a.Def.Indexes) != 0 || len(a.Def.RefKeys) != 1 {
-		t.Errorf("DROP INDEX gives the indexes %v and the keys %v, want no index and the key of the link", a.Def.Indexes, a.Def.RefKeys)
+	if a := s.must("ALTER TABLE items DROP INDEX (name)"); len(a.Def.Indexes) != 1 || !a.Def.IsLinkAutoIndex(a.Def.Indexes[0].Column) {
+		t.Errorf("DROP INDEX gives the indexes %v, want only the auto-index of the link", a.Def.Indexes)
 	}
 	if a := s.must("ALTER TABLE items DROP CONSTRAINT code_key"); len(a.Def.Uniques) != 0 || len(a.Def.Checks) != 1 {
 		t.Errorf("DROP CONSTRAINT of a unique constraint gives %v and %v", a.Def.Uniques, a.Def.Checks)
@@ -528,7 +497,7 @@ func TestDropIndexAndConstraintTakeAwayWhatTheyName(t *testing.T) {
 	if a := s.must("ALTER TABLE items DROP CONSTRAINT name_ok"); len(a.Def.Checks) != 0 || len(a.Def.Uniques) != 1 {
 		t.Errorf("DROP CONSTRAINT of a CHECK constraint gives %v and %v", a.Def.Uniques, a.Def.Checks)
 	}
-	if len(s.tabs["items"].Indexes) != 1 || len(s.tabs["items"].Uniques) != 1 || len(s.tabs["items"].Checks) != 1 {
+	if len(s.tabs["items"].Indexes) != 2 || len(s.tabs["items"].Uniques) != 1 || len(s.tabs["items"].Checks) != 1 {
 		t.Errorf("the drops changed the definition that the catalog keeps")
 	}
 }

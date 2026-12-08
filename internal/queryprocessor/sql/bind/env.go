@@ -83,15 +83,14 @@ type QueryRunner interface {
 	// ends. When build fails, Keep keeps nothing, the statement holds none
 	// of the rows that build held, and the next call calls build again.
 	Keep(q *Subquery, build func(hold func(size int) error) (any, error)) (any, error)
-	// Follow returns the row that the value v of a REF names in the target
+	// Follow returns the row that the primary key values key name in the target
 	// of the path p: a value for each column of the target. found is false
-	// when the target has no such row. v has the tenant ID of the row that
-	// it names when the statement reads the target of every tenant, and the
-	// read takes the row of that tenant. The read of the row is a read of
-	// the transaction. Follow keeps the last row of each path, and a call
-	// with the same value returns it without a read, until the statement
-	// writes.
-	Follow(p *Path, v types.Value) (row []types.Value, found bool, err error)
+	// when the target has no such row. tenantID is the tenant ID of the origin
+	// row when the statement reads a TENANT KEY target across tenants, and ""
+	// otherwise. The read of the row is a read of the transaction. Follow keeps
+	// the last row of each path, and a call with the same key and tenant
+	// returns it without a read, until the statement writes.
+	Follow(p *Path, key []types.Value, tenantID string) (row []types.Value, found bool, err error)
 }
 
 // IDs gives new UUIDs. Its methods are safe for concurrent use.

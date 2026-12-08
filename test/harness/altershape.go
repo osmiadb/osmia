@@ -30,17 +30,32 @@ type tableShape struct {
 	tenant     catalog.ColumnID
 	timeIndex  catalog.ColumnID
 	appendOnly bool
-	// indexes are the indexed columns, uniques the names and the columns of
-	// the unique constraints, and checks the names and the conditions of the
-	// CHECK constraints, in the order of their IDs.
-	indexes []catalog.ColumnID
+	// indexes are the indexes, uniques the names and the columns of
+	// the unique constraints, checks the names and the conditions of the
+	// CHECK constraints, and links the outgoing links, in the order of their IDs.
+	indexes []shapeIndex
 	uniques []string
 	checks  []string
+	links   []shapeLink
 	// ttl is the TTL of an Append-Only table in microseconds, or 0.
 	ttl int64
-	// incoming are the links that point to the table, as "table.column" of
+	// incoming are the links that point to the table, as "table.link" of
 	// their IDs, in their order.
 	incoming []string
+}
+
+// shapeIndex is the shape of an index.
+type shapeIndex struct {
+	col      catalog.ColumnID
+	explicit bool
+}
+
+// shapeLink is the shape of a table-level LINK.
+type shapeLink struct {
+	id     catalog.LinkID
+	name   string
+	cols   []catalog.ColumnID
+	target catalog.ObjectID
 }
 
 // shapeColumn is the shape of a column.
@@ -183,7 +198,7 @@ func shapeOf(t *catalog.Table) (*tableShape, error) {
 		s.columns = append(s.columns, sc)
 	}
 	for _, ix := range t.Indexes {
-		s.indexes = append(s.indexes, ix.Column)
+		s.indexes = append(s.indexes, shapeIndex{col: ix.Column, explicit: ix.Explicit})
 	}
 	for _, u := range t.Uniques {
 		s.uniques = append(s.uniques, fmt.Sprintf("%s%v", u.Name, u.Columns))
@@ -191,17 +206,20 @@ func shapeOf(t *catalog.Table) (*tableShape, error) {
 	for _, ck := range t.Checks {
 		s.checks = append(s.checks, ck.Name+": "+ck.Condition.SQL)
 	}
-	for _, l := range t.IncomingLinks {
+	for _, l := range t.Links {
+		s.links = append(s.links, shapeLink{id: l.ID, name: l.Name, cols: slices.Clone(l.Columns), target: l.TargetTable})
+	}
+	for _, l := range t.IncomingTableLinks {
 		s.incoming = append(s.incoming, linkName(l))
 	}
 	return s, nil
 }
 
 // linkName returns the text of the link l in tableShape.incoming.
-func linkName(l catalog.IncomingLink) string { return fmt.Sprintf("%d.%d", l.Table, l.Column) }
+func linkName(l catalog.IncomingTableLink) string { return fmt.Sprintf("%d.%d", l.Table, l.Link) }
 
 // unlink takes the links unlinked out of the links that point to s.
-func (s *tableShape) unlink(unlinked []catalog.IncomingLink) {
+func (s *tableShape) unlink(unlinked []catalog.IncomingTableLink) {
 	for _, l := range unlinked {
 		s.incoming = slices.DeleteFunc(s.incoming, func(x string) bool { return x == linkName(l) })
 	}
@@ -219,6 +237,10 @@ func (s *tableShape) clone() *tableShape {
 	out.indexes = slices.Clone(s.indexes)
 	out.uniques = slices.Clone(s.uniques)
 	out.checks = slices.Clone(s.checks)
+	out.links = nil
+	for _, l := range s.links {
+		out.links = append(out.links, shapeLink{id: l.id, name: l.name, cols: slices.Clone(l.cols), target: l.target})
+	}
 	out.incoming = slices.Clone(s.incoming)
 	return &out
 }
@@ -229,7 +251,15 @@ func (s *tableShape) lines() []string {
 	for _, c := range s.columns {
 		out = append(out, fmt.Sprintf("column %d %s %s, highest field ID %d, DEFAULT %q, AS %q, AUTO_INCREMENT %t, value from before it %q", c.id, c.name, c.typ, c.maxField, c.def, c.gen, c.autoinc, c.origin))
 	}
-	out = append(out, fmt.Sprintf("indexes on the columns %v", s.indexes), fmt.Sprintf("unique constraints %q", s.uniques), fmt.Sprintf("CHECK constraints %q", s.checks), fmt.Sprintf("links to the table %v", s.incoming))
+	var ixDesc []string
+	for _, ix := range s.indexes {
+		ixDesc = append(ixDesc, fmt.Sprintf("%d(explicit=%t)", ix.col, ix.explicit))
+	}
+	var linkDesc []string
+	for _, l := range s.links {
+		linkDesc = append(linkDesc, fmt.Sprintf("%s%v->%d", l.name, l.cols, l.target))
+	}
+	out = append(out, fmt.Sprintf("indexes on the columns %v", ixDesc), fmt.Sprintf("unique constraints %q", s.uniques), fmt.Sprintf("CHECK constraints %q", s.checks), fmt.Sprintf("links %v", linkDesc), fmt.Sprintf("links to the table %v", s.incoming))
 	return out
 }
 
@@ -295,7 +325,7 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		}
 		id := sh.columns[i].id
 		sh.columns = slices.Delete(sh.columns, i, i+1)
-		sh.indexes = slices.DeleteFunc(sh.indexes, func(c catalog.ColumnID) bool { return c == id })
+		sh.indexes = slices.DeleteFunc(sh.indexes, func(ix shapeIndex) bool { return ix.col == id })
 		return nil
 	case syntax.AlterRenameColumn:
 		i, err := sh.column(s.Column.Name)
@@ -347,10 +377,31 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 			return err
 		}
 		id := sh.columns[i].id
-		if !slices.Contains(sh.indexes, id) {
+		pos := slices.IndexFunc(sh.indexes, func(ix shapeIndex) bool { return ix.explicit && ix.col == id })
+		if pos < 0 {
 			return fmt.Errorf("the column %s has no index", s.Column.Name)
 		}
-		sh.indexes = slices.DeleteFunc(sh.indexes, func(c catalog.ColumnID) bool { return c == id })
+		if slices.ContainsFunc(sh.links, func(l shapeLink) bool { return len(l.cols) > 0 && l.cols[0] == id }) {
+			sh.indexes[pos].explicit = false
+		} else {
+			sh.indexes = slices.Delete(sh.indexes, pos, pos+1)
+		}
+		return nil
+	case syntax.AlterDropLink:
+		name := s.LinkName.Name
+		pos := slices.IndexFunc(sh.links, func(l shapeLink) bool { return l.name == name })
+		if pos < 0 {
+			return fmt.Errorf("the table has no link %s", name)
+		}
+		dropped := sh.links[pos]
+		sh.links = slices.Delete(sh.links, pos, pos+1)
+		if len(dropped.cols) > 0 {
+			first := dropped.cols[0]
+			shared := slices.ContainsFunc(sh.links, func(l shapeLink) bool { return len(l.cols) > 0 && l.cols[0] == first })
+			if !shared {
+				sh.indexes = slices.DeleteFunc(sh.indexes, func(ix shapeIndex) bool { return !ix.explicit && ix.col == first })
+			}
+		}
 		return nil
 	case syntax.AlterDropConstraint:
 		name := s.ConstraintName.Name

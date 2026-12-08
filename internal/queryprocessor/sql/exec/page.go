@@ -358,7 +358,7 @@ func scanKeyColumnPositions(def *catalog.Table, k access.Key) []int {
 				break
 			}
 		}
-	case access.IndexKey, access.RefKey, access.TimeIndexKey:
+	case access.IndexKey, access.TimeIndexKey:
 	}
 	out := make([]int, len(ids))
 	for i, id := range ids {
@@ -519,7 +519,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok
 }
 
 // runBitmapKeyOrderPage executes key-order pagination over a single-column
-// scalar/REF bitmap index via access.ScanBitmapPage, extracting direct WHERE
+// scalar bitmap index via access.ScanBitmapPage, extracting direct WHERE
 // bounds on the ORDER BY column so OCC spans stay page-scoped.
 func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	bp := pp.Scan.Bitmap

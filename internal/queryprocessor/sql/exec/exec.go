@@ -361,6 +361,12 @@ func useTables(tx Txn, p plan.Plan) {
 		tx.UseColumns(path.Target.Def, path.Target.Schema, path.Target.Object, txn.ColumnUse{Read: read})
 		useColumnNominalTypes(tx, path.Target.Def, read)
 	}
+	for _, ut := range plan.UsedTypes(p) {
+		tx.UseType(ut.ID, ut.Schema, ut.Name)
+	}
+	for _, ul := range plan.UsedLinks(p) {
+		tx.UseLink(ul.TableID, ul.LinkID, ul.TableObject, ul.LinkName)
+	}
 	switch p := p.(type) {
 	case *plan.Insert:
 		def := p.Table.Def

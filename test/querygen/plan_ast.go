@@ -70,7 +70,7 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 
 	pathExpr := func(rep Rep, tbl, target *worldTable, alias string) string {
 		if rep == RepIndexed {
-			return alias + ".org.name"
+			return alias + ".org_link.name"
 		}
 		if tbl.tenanted {
 			return fmt.Sprintf("(SELECT o.name FROM %s AS o WHERE o.tn = %s.tn AND o.id = %s.org)", target.name(rep), alias, alias)

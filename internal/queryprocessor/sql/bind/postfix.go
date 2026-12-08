@@ -1,6 +1,10 @@
 package bind
 
 import (
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -18,8 +22,7 @@ func isPostfix(op syntax.BinaryOp) bool {
 
 // postfixRuleOf returns the rule of the postfix operator op. The rules of [i]
 // and .name are in composite.go, and the rules of ->'k' and ->>'k' are in
-// json.go. It fails with UNIMPLEMENTED for an operator that this server does
-// not run.
+// json.go.
 func postfixRuleOf(op syntax.BinaryOp) (postfixRule, error) {
 	if op == syntax.OpIndex {
 		return indexRule()
@@ -28,43 +31,130 @@ func postfixRuleOf(op syntax.BinaryOp) (postfixRule, error) {
 		return fieldRule, nil
 	}
 	if op == syntax.OpProject {
-		return nil, notBuilt("this server does not run multi-field projections")
+		return projectRule, nil
 	}
 	return jsonRule(op)
 }
 
-// compilePostfix checks a chain of postfix operators, such as m['k'][1].a or
-// doc->'a'->>'b'. Each step applies the rule of its operator to the value
-// so far. The step .name after a REF is a step of a path, as dot says.
-func (b *binder) compilePostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
-	// The last step is the outermost operator of the chain, so its error
-	// comes first.
-	rules := make([]postfixRule, len(e.Steps))
-	for i := len(e.Steps) - 1; i >= 0; i-- {
-		rule, err := postfixRuleOf(e.Steps[i].Op)
-		if err != nil {
-			return nil, err
-		}
-		rules[i] = rule
-	}
-	first, err := b.compile(e.First, sc)
+// projectRule is the postfixRule for OpProject used when evaluating a
+// non-LINK postfix chain (such as after JSON operators).
+func projectRule(_ *binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
+	outType, fn, err := compileStructProject(t, s.Project, s.At)
 	if err != nil {
-		return nil, err
+		return foldStep{}, types.Type{}, err
 	}
-	typ, from := first.typ, first.from
-	steps := make([]foldStep, len(e.Steps))
-	for i, s := range e.Steps {
-		if s.Op == syntax.OpField {
-			steps[i], typ, from, err = b.dot(typ, from, s, e.Depth, sc)
-		} else {
-			steps[i], typ, err = rules[i](b, typ, s, sc)
-			from = nil
+	return foldStep{apply: func(v, _ types.Value, env *Env) (types.Value, error) {
+		return fn(v, env)
+	}}, outType, nil
+}
+
+// compilePostfix checks a chain of postfix operators, such as m['k'][1].a,
+// doc->'a'->>'b', or t.project.(id, name).
+func (b *binder) compilePostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
+	var (
+		x   *Expr
+		h   *linkHandle
+		err error
+	)
+	if ref, ok := e.First.(*syntax.ColumnRef); ok {
+		if len(e.Steps) > 0 && e.Steps[0].Op == syntax.OpProject {
+			for s := sc; s != nil; s = s.parent {
+				if s.matchesQualifier(ref.Parts) {
+					//msgcheck:allow the name is a table or alias in SQL and the offset is a number
+					return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a multi-field projection .(...) cannot be applied to the table or alias %s at the offset %d; write it after a LINK path or a Struct expression", joinParts(ref.Parts), e.Steps[0].At))
+				}
+				if _, _, found, ferr := s.find(ref.Parts); ferr != nil || found {
+					break
+				}
+			}
 		}
+		x, h, err = b.resolveRef(ref, sc)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		x, err = b.compile(e.First, sc)
 		if err != nil {
 			return nil, err
 		}
 	}
-	x := folded(typ, first, steps)
-	x.from = from
+
+	var (
+		typ   types.Type
+		steps []foldStep
+	)
+	if x != nil {
+		typ = x.typ
+	}
+	for _, s := range e.Steps {
+		if h != nil {
+			//exhaustive:ignore
+			switch s.Op {
+			case syntax.OpField:
+				x, h, err = b.followLinkStep(h, s.Name, e.Depth, sc)
+				if err != nil {
+					return nil, err
+				}
+				if x != nil {
+					typ = x.typ
+				}
+			case syntax.OpProject:
+				x, err = b.projectLink(h, s.Project, s.At, e.Depth, sc)
+				if err != nil {
+					return nil, err
+				}
+				h = nil
+				typ = x.typ
+			default:
+				return nil, bareLinkError(h)
+			}
+			continue
+		}
+		rule, err := postfixRuleOf(s.Op)
+		if err != nil {
+			return nil, err
+		}
+		var step foldStep
+		step, typ, err = rule(b, typ, s, sc)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, step)
+	}
+	if h != nil {
+		return nil, bareLinkError(h)
+	}
+	if len(steps) > 0 {
+		x = folded(typ, x, steps)
+	}
+	x.name = postfixDefaultName(e)
 	return x, nil
+}
+
+// postfixDefaultName returns the default output column name for a simple '.'
+// chain or a multi-field projection a.b.(...), or "" for any other postfix
+// expression.
+func postfixDefaultName(e *syntax.Fold) string {
+	ref, ok := e.First.(*syntax.ColumnRef)
+	if !ok || len(e.Steps) == 0 {
+		return ""
+	}
+	last := len(e.Steps) - 1
+	for i := range last {
+		if e.Steps[i].Op != syntax.OpField {
+			return ""
+		}
+	}
+	//exhaustive:ignore
+	switch e.Steps[last].Op {
+	case syntax.OpField:
+		return e.Steps[last].Name.Name
+	case syntax.OpProject:
+		if last == 0 {
+			return ref.Parts[len(ref.Parts)-1].Name
+		}
+		return e.Steps[last-1].Name.Name
+	default:
+		return ""
+	}
 }

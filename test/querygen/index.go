@@ -436,16 +436,19 @@ func (g *IndexGen) Create() []Twin {
 			defs = append(defs, both(def))
 		}
 		for _, l := range tb.links {
-			typ := pair{"REF(" + g.tableName(l.target)[0] + ")", "INT64"}
+			typ := "INT64"
 			if l.null {
-				typ = cat(both("Nullable("), typ, both(")"))
+				typ = "Nullable(INT64)"
 			}
-			defs = append(defs, cat(both(l.name+" "), typ))
+			defs = append(defs, both(l.name+" "+typ))
 		}
 		if tb.keyLink != "" {
 			defs = append(defs, pair{"PRIMARY KEY (" + tb.keyLink + ", id)", "PRIMARY KEY (id)"})
 		} else {
 			defs = append(defs, both("PRIMARY KEY (id)"))
+		}
+		for _, l := range tb.links {
+			defs = append(defs, pair{"LINK " + l.name + "_lnk (" + l.name + ") TO " + g.tableName(l.target)[0], ""})
 		}
 		for _, u := range tb.uniques {
 			defs = append(defs, pair{"CONSTRAINT " + keyName() + " UNIQUE (" + u + ")", ""})
@@ -873,9 +876,9 @@ func (g *IndexGen) upsert(i int) (Twin, bool) {
 		// (always true) and RETURNING to verify fresh post-write path reads.
 		zW := g.alias()
 		zR := g.alias()
-		whereIdx := " WHERE " + name[0] + ".up IS NULL OR " + name[0] + ".up.a >= -100"
+		whereIdx := " WHERE " + name[0] + ".up IS NULL OR " + name[0] + ".up_lnk.a >= -100"
 		wherePlain := " WHERE " + name[1] + ".up IS NULL OR (SELECT " + zW + ".a FROM " + name[1] + " AS " + zW + " WHERE " + zW + ".id = " + name[1] + ".up) >= -100"
-		retIdx := " RETURNING id, a, b, g, up.a"
+		retIdx := " RETURNING id, a, b, g, up_lnk.a"
 		retPlain := " RETURNING id, a, b, g, (SELECT " + zR + ".a FROM " + name[1] + " AS " + zR + " WHERE " + zR + ".id = " + name[1] + ".up)"
 		clause := " ON CONFLICT (id) DO UPDATE SET " + strings.Join(sets, ", ")
 		return Twin{
@@ -979,6 +982,8 @@ type source struct {
 // end of a path from it.
 type operand struct {
 	text pair
+	// linkText is the LINK path expression on the Indexed side when link != nil.
+	linkText string
 	// tenantQual is the alias whose tenant_id scopes links followed from this
 	// operand in a cross-tenant query on TENANT KEY tables.
 	tenantQual string
@@ -1009,7 +1014,7 @@ func (g *IndexGen) own(src source) []operand {
 		out = append(out, operand{text: cat(src.q, both("."+c.name)), tenantQual: tq, col: c, keyOf: src.table})
 	}
 	for _, l := range g.tables[src.table].links {
-		out = append(out, operand{text: cat(src.q, both("."+l.name)), tenantQual: tq, col: icol{name: l.name, kind: intKind, null: l.null}, link: &l, keyOf: l.target})
+		out = append(out, operand{text: cat(src.q, both("."+l.name)), linkText: src.q[0] + "." + l.name + "_lnk", tenantQual: tq, col: icol{name: l.name, kind: intKind, null: l.null}, link: &l, keyOf: l.target})
 	}
 	return out
 }
@@ -1025,7 +1030,7 @@ func (g *IndexGen) follow(op operand, c icol) operand {
 		tenantCond = " AND " + z + ".tenant_id = " + op.tenantQual + ".tenant_id"
 	}
 	out := operand{
-		text:       pair{op.text[0] + "." + c.name, "(SELECT " + z + "." + c.name + " FROM " + target[1] + " AS " + z + " WHERE " + z + ".id = " + op.text[1] + tenantCond + ")"},
+		text:       pair{op.linkText + "." + c.name, "(SELECT " + z + "." + c.name + " FROM " + target[1] + " AS " + z + " WHERE " + z + ".id = " + op.text[1] + tenantCond + ")"},
 		tenantQual: op.tenantQual,
 		col:        c,
 		keyOf:      op.link.target,
@@ -1071,6 +1076,7 @@ func (g *IndexGen) operand(src source) operand {
 		}
 		for _, l := range target.links {
 			n := g.follow(op, icol{name: l.name, kind: intKind, null: l.null || op.nullPath || op.link.null})
+			n.linkText = op.linkText + "." + l.name + "_lnk"
 			n.link = &l
 			n.keyOf = l.target
 			next = append(next, n)
@@ -1085,7 +1091,7 @@ func (g *IndexGen) operand(src source) operand {
 // INT64 column itself in the other set. A link has no order, and the key
 // has one.
 func keyStep(op operand) operand {
-	op.text[0] += ".id"
+	op.text[0] = op.linkText + ".id"
 	op.col.name = "id"
 	op.link = nil
 	return op
@@ -1251,7 +1257,7 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 		sub := source{q: both(z), table: op.link.target, crossTenant: src.crossTenant}
 		subWhere := g.where(sub, depth)
 		if src.crossTenant {
-			subWhere = cat(subWhere, pair{"", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
+			subWhere = cat(subWhere, pair{" AND " + z + ".tenant_id = " + src.q[0] + ".tenant_id", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
 		}
 		return cat(op.text, both(" IN (SELECT "+z+".id FROM "), g.tableName(op.link.target), both(" AS "+z+" WHERE "), subWhere, both(")")), true
 	case 1:
@@ -1279,7 +1285,7 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 	sub := source{q: both(z), table: child.table, crossTenant: src.crossTenant}
 	cond := cat(both(z+"."+child.link+" = "), src.q, both(".id"))
 	if src.crossTenant {
-		cond = cat(cond, pair{"", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
+		cond = cat(cond, pair{" AND " + z + ".tenant_id = " + src.q[0] + ".tenant_id", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
 	}
 	if g.r.IntN(2) == 0 {
 		cond = cat(cond, both(" AND "), g.where(sub, depth))
@@ -1320,7 +1326,7 @@ func (g *IndexGen) item(src source) pair {
 		sub := source{q: both(z), table: child.table, crossTenant: src.crossTenant}
 		cond := cat(both(z+"."+child.link+" = "), src.q, both(".id"))
 		if src.crossTenant {
-			cond = cat(cond, pair{"", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
+			cond = cat(cond, pair{" AND " + z + ".tenant_id = " + src.q[0] + ".tenant_id", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
 		}
 		if g.r.IntN(2) == 0 {
 			return cat(both("ARRAY(SELECT "+z+".id FROM "), g.tableName(child.table), both(" AS "+z+" WHERE "), cond, both(" ORDER BY "+z+".id)"))
@@ -1452,7 +1458,7 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 		{both("t.u64"), "u64"},
 	}
 	for _, l := range tb.links {
-		candidates = append(candidates, orderCol{pair{"t." + l.name + ".id", "t." + l.name}, l.name})
+		candidates = append(candidates, orderCol{pair{"t." + l.name + "_lnk.id", "t." + l.name}, l.name})
 	}
 
 	numKeys := 1
@@ -1502,7 +1508,7 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 		// (not a bare column slot), bind auto-completes t.o (ordered by its INT64
 		// target key) and t.id unless already present by slot.
 		if !seen[tb.keyLink] {
-			refIdx += ", t." + tb.keyLink + ".id" + pkDir
+			refIdx += ", t." + tb.keyLink + pkDir
 		}
 		if !seen["id"] {
 			refIdx += ", t.id" + pkDir

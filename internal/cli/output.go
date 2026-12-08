@@ -228,10 +228,10 @@ func valueOf(v *osmiav1.Value, t types.Type) (types.Value, error) {
 	return types.Value{}, errors.New("it has no kind that osmia sql knows")
 }
 
-// refValueType returns the type of the value v of the type t: for a REF or
-// unresolved Nominal type, whose type in a result has no underlying base type,
-// the type that v gives, and t for the other types.
-func refValueType(v types.Value, t types.Type) types.Type {
+// valueType returns the type of the value v of the type t: for an unresolved
+// Nominal type, whose type in a result has no underlying base type, the type
+// that v gives, and t for the other types.
+func valueType(v types.Value, t types.Type) types.Type {
 	if t.Kind() == types.Nominal {
 		if base, ok := t.BaseType(); ok {
 			return base
@@ -242,17 +242,10 @@ func refValueType(v types.Value, t types.Type) types.Type {
 		}
 		return vt
 	}
-	if t.Kind() != types.Ref {
-		return t
-	}
-	vt, err := types.TypeOf(v)
-	if err != nil {
-		return t
-	}
-	return vt
+	return t
 }
 
-// ofKind fails when the type t does not have the kind k of a value. A REF or
+// ofKind fails when the type t does not have the kind k of a value. An
 // unresolved Nominal type takes a value of any ordered scalar kind.
 func ofKind(k types.Kind, t types.Type) error {
 	if t.Kind() == types.Nominal {
@@ -261,9 +254,6 @@ func ofKind(k types.Kind, t types.Type) error {
 		} else if k.Ordered() {
 			return nil
 		}
-	}
-	if t.Kind() == types.Ref && k.Ordered() {
-		return nil
 	}
 	if t.Kind() != k {
 		return fmt.Errorf("it is a value of %s", k)
@@ -349,7 +339,7 @@ func (j *jsonWriter) row(values []*osmiav1.Value) error {
 			return fmt.Errorf("the name of the column %d is not valid UTF-8", i+1)
 		}
 		b = append(b, ':')
-		b = cast.AppendJSON(b, vs[i], refValueType(vs[i], c.typ))
+		b = cast.AppendJSON(b, vs[i], valueType(vs[i], c.typ))
 	}
 	b = append(b, "}\n"...)
 	_, err = j.w.Write(b)
@@ -372,7 +362,7 @@ func text(v types.Value, t types.Type) string {
 	if v.IsNull() {
 		return "NULL"
 	}
-	t = refValueType(v, t)
+	t = valueType(v, t)
 	// The other kinds have a text form.
 	//exhaustive:ignore
 	switch v.Kind() {

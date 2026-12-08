@@ -18,22 +18,22 @@ import (
 // primary key, a payment its invoice, and an employee its manager.
 var createPathTables = []string{
 	"CREATE TABLE orgs (id INT64, name STRING, sites Array(STRING), PRIMARY KEY (id))",
-	"CREATE TABLE customers (id INT64, name STRING, address Struct(city STRING), org Nullable(REF(orgs)), PRIMARY KEY (id))",
-	"CREATE TABLE invoices (id INT64, customer REF(customers), note Nullable(STRING), PRIMARY KEY (id))",
-	"CREATE TABLE invoice_lines (invoice REF(invoices), line_no INT64, sku STRING, amount INT64, PRIMARY KEY (invoice, line_no))",
-	"CREATE TABLE payments (id INT64, invoice REF(invoices), amount INT64, PRIMARY KEY (id))",
-	"CREATE TABLE employees (id INT64, name STRING, manager Nullable(REF(employees)), PRIMARY KEY (id))",
+	"CREATE TABLE customers (id INT64, name STRING, address Struct(city STRING), org_id Nullable(INT64), PRIMARY KEY (id), LINK org (org_id) TO orgs)",
+	"CREATE TABLE invoices (id INT64, customer_id INT64, note Nullable(STRING), PRIMARY KEY (id), LINK customer (customer_id) TO customers)",
+	"CREATE TABLE invoice_lines (invoice_id INT64, line_no INT64, sku STRING, amount INT64, PRIMARY KEY (invoice_id, line_no), LINK invoice (invoice_id) TO invoices)",
+	"CREATE TABLE payments (id INT64, invoice_id INT64, amount INT64, PRIMARY KEY (id), LINK invoice (invoice_id) TO invoices)",
+	"CREATE TABLE employees (id INT64, name STRING, manager_id Nullable(INT64), PRIMARY KEY (id), LINK manager (manager_id) TO employees)",
 	"CREATE TABLE log (id INT64, PRIMARY KEY (id))",
 }
 
 // pathRows are the rows of the tables of createPathTables.
 var pathRows = []string{
 	"INSERT INTO orgs (id, name, sites) VALUES (100, 'acme', ARRAY['kyoto', 'nara'])",
-	"INSERT INTO customers (id, name, address, org) VALUES (1, 'ann', STRUCT('kyoto'), 100), (2, 'bob', STRUCT('osaka'), NULL)",
-	"INSERT INTO invoices (id, customer, note) VALUES (10, 1, NULL), (11, 2, NULL), (12, 1, 'paid')",
-	"INSERT INTO invoice_lines (invoice, line_no, sku, amount) VALUES (10, 1, 'pen', 3), (10, 2, 'ink', 5), (11, 1, 'cap', 7)",
-	"INSERT INTO payments (id, invoice, amount) VALUES (1, 10, 8), (2, 11, 7)",
-	"INSERT INTO employees (id, name, manager) VALUES (1, 'kay', NULL), (2, 'lee', 1), (3, 'max', 2)",
+	"INSERT INTO customers (id, name, address, org_id) VALUES (1, 'ann', STRUCT('kyoto'), 100), (2, 'bob', STRUCT('osaka'), NULL)",
+	"INSERT INTO invoices (id, customer_id, note) VALUES (10, 1, NULL), (11, 2, NULL), (12, 1, 'paid')",
+	"INSERT INTO invoice_lines (invoice_id, line_no, sku, amount) VALUES (10, 1, 'pen', 3), (10, 2, 'ink', 5), (11, 1, 'cap', 7)",
+	"INSERT INTO payments (id, invoice_id, amount) VALUES (1, 10, 8), (2, 11, 7)",
+	"INSERT INTO employees (id, name, manager_id) VALUES (1, 'kay', NULL), (2, 'lee', 1), (3, 'max', 2)",
 }
 
 // pathTables starts the server of the combination c with the tables of
@@ -93,27 +93,26 @@ func TestAPathReadsTheRowThatALinkNames(t *testing.T) {
 				{"SELECT customer.name AS name FROM invoices WHERE id = 10", cols("name", "STRING"), []*osmiav1.Row{values(s("ann"))}},
 				{"SELECT invoices.customer.name AS name FROM invoices WHERE id = 10", cols("name", "STRING"), []*osmiav1.Row{values(s("ann"))}},
 				{"SELECT public.invoices.customer.name AS name FROM invoices WHERE id = 10", cols("name", "STRING"), []*osmiav1.Row{values(s("ann"))}},
-				{"SELECT (i.customer).name AS name FROM invoices AS i WHERE i.id = 10", cols("name", "STRING"), []*osmiav1.Row{values(s("ann"))}},
 				{"SELECT i.id FROM invoices AS i WHERE i.customer.name = 'ann' AND i.customer.org.name = 'acme'", cols("id", "INT64"), int64Rows(10, 12)},
 				{
-					"SELECT i.customer.name AS name, count(*) AS n FROM invoices AS i GROUP BY i.customer HAVING i.customer.name <> 'zed'",
+					"SELECT i.customer.name AS name, count(*) AS n FROM invoices AS i GROUP BY i.customer_id HAVING i.customer.name <> 'zed'",
 					cols("name", "STRING", "n", "INT64"),
 					[]*osmiav1.Row{values(s("ann"), i(2)), values(s("bob"), i(1))},
 				},
 				{
-					"SELECT i.customer.org.name AS org, count(*) AS n FROM invoices AS i GROUP BY i.customer.org",
+					"SELECT i.customer.org.name AS org, count(*) AS n FROM invoices AS i GROUP BY i.customer.org.name",
 					cols("org", "Nullable(STRING)", "n", "INT64"),
 					[]*osmiav1.Row{values(s("acme"), i(2)), values(null, i(1))},
 				},
 				{
-					"SELECT i.id, (SELECT count(*) FROM invoice_lines AS l WHERE l.invoice = i.id AND i.customer.name = 'ann') AS n FROM invoices AS i",
-					cols("id", "INT64", "n", "Nullable(INT64)"),
-					[]*osmiav1.Row{values(i(10), i(2)), values(i(11), i(0)), values(i(12), i(0))},
+					"SELECT i.customer.org.name AS org, count(*) AS n FROM invoices AS i GROUP BY i.customer_id",
+					cols("org", "Nullable(STRING)", "n", "INT64"),
+					[]*osmiav1.Row{values(s("acme"), i(2)), values(null, i(1))},
 				},
 				{
-					"WITH w AS (SELECT i.id, i.customer FROM invoices AS i WHERE i.id > 10) SELECT w.id, w.customer.name AS name FROM w",
-					cols("id", "INT64", "name", "STRING"),
-					[]*osmiav1.Row{values(i(11), s("bob")), values(i(12), s("ann"))},
+					"SELECT i.id, (SELECT count(*) FROM invoice_lines AS l WHERE l.invoice_id = i.id AND i.customer.name = 'ann') AS n FROM invoices AS i",
+					cols("id", "INT64", "n", "Nullable(INT64)"),
+					[]*osmiav1.Row{values(i(10), i(2)), values(i(11), i(0)), values(i(12), i(0))},
 				},
 			} {
 				cl.checkBoth(t, q.sql, nil, q.columns, q.want, false)
@@ -123,9 +122,9 @@ func TestAPathReadsTheRowThatALinkNames(t *testing.T) {
 
 			res := cl.batch(t,
 				sqlStep("UPDATE invoices SET note = customer.name WHERE customer.org.name = 'acme' RETURNING id, note"),
-				sqlStep("INSERT INTO payments (id, invoice, amount) SELECT i.id + 10, i.id, i.customer.id FROM invoices AS i WHERE i.customer.name = 'bob'"),
+				sqlStep("INSERT INTO payments (id, invoice_id, amount) SELECT i.id + 10, i.id, i.customer.id FROM invoices AS i WHERE i.customer.name = 'bob'"),
 				sqlStep("DELETE FROM payments WHERE invoice.customer.name = 'bob' RETURNING id, invoice.customer.name AS name"),
-				sqlStep("INSERT INTO invoices (id, customer, note) VALUES (13, 2, NULL) RETURNING id, customer.name AS name"),
+				sqlStep("INSERT INTO invoices (id, customer_id, note) VALUES (13, 2, NULL) RETURNING id, customer.name AS name"),
 			)
 			checkResult(t, "UPDATE with paths", res[0], cols("id", "INT64", "note", "Nullable(STRING)"), []*osmiav1.Row{values(i(10), s("ann")), values(i(12), s("ann"))}, false)
 			if res[1].GetCount() != 1 {
@@ -159,13 +158,14 @@ func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 				want failure
 			}{
 				{"SELECT i.customer.nope AS x FROM invoices AS i", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "customers.nope"}}},
-				{"SELECT COALESCE(i.customer, i.customer).name AS x FROM invoices AS i", failure{code: connect.CodeUnimplemented}},
-				{"SELECT (SELECT i.customer FROM invoices AS i WHERE i.id = 10).name AS x", failure{code: connect.CodeUnimplemented}},
-				{"CREATE TABLE x (id INT64, c REF(customers), CHECK (c.name <> ''), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (id INT64, c REF(customers), n STRING AS (c.name) STORED, PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE y (id INT64, n STRING, p Nullable(REF(y)), CHECK (p.n <> ''), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE y (id INT64, n STRING, p Nullable(REF(y)), m Nullable(STRING) AS (p.n) STORED, PRIMARY KEY (id))", invalid},
-				{"DELETE FROM employees WHERE id IN (2, 3) RETURNING id, manager.name AS m", failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"table": "public.employees", "column": "manager"}}},
+				{"SELECT i.customer AS x FROM invoices AS i", invalid},
+				{"SELECT i.customer.org AS x FROM invoices AS i", invalid},
+				{"CREATE TABLE x (id INT64, c_id INT64, PRIMARY KEY (id), LINK c (c_id) TO customers, CHECK (c.name <> ''))", invalid},
+				{"CREATE TABLE x (id INT64, c_id INT64, n STRING AS (c.name) STORED, PRIMARY KEY (id), LINK c (c_id) TO customers)", invalid},
+				{"CREATE TABLE x (id INT64, c_id INT64, PRIMARY KEY (id), LINK c (c_id) TO customers, CHECK (c.id > 0))", invalid},
+				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), PRIMARY KEY (id), LINK p (p_id) TO y, CHECK (p.n <> ''))", invalid},
+				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), m Nullable(STRING) AS (p.n) STORED, PRIMARY KEY (id), LINK p (p_id) TO y)", invalid},
+				{"DELETE FROM employees WHERE id IN (2, 3) RETURNING id, manager.name AS m", failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"table": "public.employees", "link": "manager"}}},
 			} {
 				if strings.HasPrefix(q.sql, "CREATE ") {
 					cl.execDDLFails(t, q.want, sqlStep(q.sql))
@@ -173,11 +173,6 @@ func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 				}
 				cl.fails(t, q.want, sqlStep(q.sql))
 			}
-			cl.execDDL(t, sqlStep("CREATE TABLE x (id INT64, c REF(customers), CHECK (c.id > 0), PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO x (id, c) VALUES (1, 2)"))
-			cl.execDDL(t, sqlStep("CREATE TABLE y (id INT64, p Nullable(REF(y)), up Nullable(INT64) AS (p.id) STORED, CHECK (p.id <> id), PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO y (id, p) VALUES (1, NULL)"), sqlStep("INSERT INTO y (id, p) VALUES (2, 1)"))
-			cl.checkBoth(t, "SELECT id, up FROM y ORDER BY id", nil, cols("id", "INT64", "up", "Nullable(INT64)"), []*osmiav1.Row{values(int64Value(1), nullValue()), values(int64Value(2), int64Value(1))}, false)
 			cl.checkBoth(t, "SELECT e.id, e.manager.name AS m FROM employees AS e WHERE e.id = 3", nil, cols("id", "INT64", "m", "Nullable(STRING)"), []*osmiav1.Row{values(int64Value(3), stringValue("lee"))}, false)
 		},
 	})
@@ -245,21 +240,17 @@ func TestExplainShowsEachPath(t *testing.T) {
 					want: rows(readAs("e", "employees", "id"), readAs("e.manager", "employees", "id"), readAs("e.manager.manager", "employees", "id")),
 				},
 				{
-					sql:    "EXPLAIN SELECT e.name, e.manager.name AS manager_name, ARRAY(SELECT r.name FROM employees AS r WHERE r.manager = e.id) AS reports FROM employees AS e WHERE e.id = ?",
+					sql:    "EXPLAIN SELECT e.name, e.manager.name AS manager_name, ARRAY(SELECT r.name FROM employees AS r WHERE r.manager_id = e.id) AS reports FROM employees AS e WHERE e.id = ?",
 					params: []*osmiav1.Value{int64Value(2)},
-					want:   rows(keyReadAs("r", "employees", "REF", "manager", "manager"), readAs("e", "employees", "id"), readAs("e.manager", "employees", "id")),
+					want:   rows(keyReadAs("r", "employees", "INDEX", "manager_id", "manager_id"), readAs("e", "employees", "id"), readAs("e.manager", "employees", "id")),
 				},
 				{
-					sql:  "EXPLAIN SELECT c.name, ARRAY(SELECT i.id FROM invoices AS i WHERE i.customer = c.id AND c.org.name = 'acme') AS ids FROM customers AS c",
-					want: rows(keyReadAs("i", "invoices", "REF", "customer", "customer"), readAs("c", "customers"), readAs("c.org", "orgs", "id")),
+					sql:  "EXPLAIN SELECT c.name, ARRAY(SELECT i.id FROM invoices AS i WHERE i.customer_id = c.id AND c.org.name = 'acme') AS ids FROM customers AS c",
+					want: rows(keyReadAs("i", "invoices", "INDEX", "customer_id", "customer_id"), readAs("c", "customers"), readAs("c.org", "orgs", "id")),
 				},
 				{
-					sql:  "EXPLAIN SELECT i.customer.name, count(*) AS n FROM invoices AS i GROUP BY i.customer",
+					sql:  "EXPLAIN SELECT i.customer.name, count(*) AS n FROM invoices AS i GROUP BY i.customer_id",
 					want: rows(readAs("i", "invoices"), readAs("i.customer", "customers", "id")),
-				},
-				{
-					sql:  "EXPLAIN WITH w AS (SELECT i.id, i.customer FROM invoices AS i WHERE i.id > 10) SELECT w.id, w.customer.name FROM w",
-					want: rows(readAs("i", "invoices", "id"), readAs("w.customer", "customers", "id")),
 				},
 				{sql: "EXPLAIN SELECT i.customer.id FROM invoices AS i", want: rows(readAs("i", "invoices"))},
 				{
@@ -267,7 +258,7 @@ func TestExplainShowsEachPath(t *testing.T) {
 					want: rows(readOf("invoices"), readAs("invoices.customer", "customers", "id"), readAs("invoices.customer.org", "orgs", "id")),
 				},
 				{
-					sql:  "EXPLAIN INSERT INTO invoices (id, customer, note) VALUES (13, 2, NULL) RETURNING customer.name",
+					sql:  "EXPLAIN INSERT INTO invoices (id, customer_id, note) VALUES (13, 2, NULL) RETURNING customer.name",
 					want: rows(readAs("invoices.customer", "customers", "id"), check("customers", "id")),
 				},
 			} {
@@ -299,14 +290,14 @@ func TestThePathsAndTheQueriesOfAStatementReadWhatItShows(t *testing.T) {
 		}{
 			{"a path, and a change of the row that it reads", "SELECT i.customer.name FROM invoices AS i WHERE i.id = 10", "UPDATE customers SET name = 'amy' WHERE id = 1", true},
 			{"a path, and a change of another row of its target", "SELECT i.customer.name FROM invoices AS i WHERE i.id = 10", "UPDATE customers SET name = 'ben' WHERE id = 2", false},
-			{"a condition on a path, and an insert of a row where the path begins", "SELECT i.id FROM invoices AS i WHERE i.customer.name = 'ben'", "INSERT INTO invoices (id, customer, note) VALUES (20, 1, NULL)", true},
-			{"IN (<query>), and an insert of another value", "SELECT l.line_no FROM invoice_lines AS l WHERE l.invoice IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", "INSERT INTO invoice_lines (invoice, line_no, sku, amount) VALUES (11, 5, 'nib', 1)", false},
-			{"IN (<query>), and an insert of one of its values", "SELECT l.line_no FROM invoice_lines AS l WHERE l.invoice IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", "INSERT INTO invoice_lines (invoice, line_no, sku, amount) VALUES (12, 5, 'nib', 1)", true},
-			{"IN (<query>), and a change of a row that its query read", "SELECT l.line_no FROM invoice_lines AS l WHERE l.invoice IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", "UPDATE invoices SET note = 'due' WHERE id = 11", true},
+			{"a condition on a path, and an insert of a row where the path begins", "SELECT i.id FROM invoices AS i WHERE i.customer.name = 'ben'", "INSERT INTO invoices (id, customer_id, note) VALUES (20, 1, NULL)", true},
+			{"IN (<query>), and an insert of another value", "SELECT l.line_no FROM invoice_lines AS l WHERE l.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", "INSERT INTO invoice_lines (invoice_id, line_no, sku, amount) VALUES (11, 5, 'nib', 1)", false},
+			{"IN (<query>), and an insert of one of its values", "SELECT l.line_no FROM invoice_lines AS l WHERE l.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", "INSERT INTO invoice_lines (invoice_id, line_no, sku, amount) VALUES (12, 5, 'nib', 1)", true},
+			{"IN (<query>), and a change of a row that its query read", "SELECT l.line_no FROM invoice_lines AS l WHERE l.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", "UPDATE invoices SET note = 'due' WHERE id = 11", true},
 			{"a path of a row after LIMIT, and a change of the row of another row", "SELECT i.id, i.customer.name FROM invoices AS i ORDER BY i.id LIMIT 1", "UPDATE customers SET name = 'cal' WHERE id = 2", false},
 			{"a path of a row after LIMIT, and a change of its row", "SELECT i.id, i.customer.name FROM invoices AS i ORDER BY i.id LIMIT 1", "UPDATE customers SET name = 'cid' WHERE id = 1", true},
-			{"a child list of a row after LIMIT, and an insert of a child of another row", "SELECT i.id, ARRAY(SELECT l.sku FROM invoice_lines AS l WHERE l.invoice = i.id) AS skus FROM invoices AS i ORDER BY i.id LIMIT 1", "INSERT INTO invoice_lines (invoice, line_no, sku, amount) VALUES (11, 6, 'mug', 1)", false},
-			{"a child list of a row after LIMIT, and an insert of its child", "SELECT i.id, ARRAY(SELECT l.sku FROM invoice_lines AS l WHERE l.invoice = i.id) AS skus FROM invoices AS i ORDER BY i.id LIMIT 1", "INSERT INTO invoice_lines (invoice, line_no, sku, amount) VALUES (10, 6, 'mug', 1)", true},
+			{"a child list of a row after LIMIT, and an insert of a child of another row", "SELECT i.id, ARRAY(SELECT l.sku FROM invoice_lines AS l WHERE l.invoice_id = i.id) AS skus FROM invoices AS i ORDER BY i.id LIMIT 1", "INSERT INTO invoice_lines (invoice_id, line_no, sku, amount) VALUES (11, 6, 'mug', 1)", false},
+			{"a child list of a row after LIMIT, and an insert of its child", "SELECT i.id, ARRAY(SELECT l.sku FROM invoice_lines AS l WHERE l.invoice_id = i.id) AS skus FROM invoices AS i ORDER BY i.id LIMIT 1", "INSERT INTO invoice_lines (invoice_id, line_no, sku, amount) VALUES (10, 6, 'mug', 1)", true},
 		} {
 			// A writes a row of its own, so that its commit checks its
 			// reads.
@@ -344,18 +335,18 @@ func TestInAQueryNarrowsARead(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE TABLE keys (id INT64, v Nullable(INT64), PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO keys (id, v) VALUES (1, 10), (2, NULL), (3, 12), (4, 12)"))
 			rows := func(rs ...*osmiav1.Row) []*osmiav1.Row { return rs }
-			const narrowed = "SELECT l.line_no FROM invoice_lines AS l WHERE l.invoice IN (SELECT i.id FROM invoices AS i WHERE i.note IS NULL)"
+			const narrowed = "SELECT l.line_no FROM invoice_lines AS l WHERE l.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.note IS NULL)"
 			for _, q := range []struct {
 				sql  string
 				want []*osmiav1.Row
 			}{
-				{"EXPLAIN " + narrowed, rows(readAs("l", "invoice_lines", "invoice"), readAs("i", "invoices"))},
-				{"EXPLAIN SELECT p.id FROM payments AS p WHERE p.invoice IN (SELECT i.id FROM invoices AS i WHERE i.id > 10)", rows(keyReadAs("p", "payments", "REF", "invoice", "invoice"), readAs("i", "invoices", "id"))},
+				{"EXPLAIN " + narrowed, rows(readAs("l", "invoice_lines", "invoice_id"), readAs("i", "invoices"))},
+				{"EXPLAIN SELECT p.id FROM payments AS p WHERE p.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.id > 10)", rows(keyReadAs("p", "payments", "INDEX", "invoice_id", "invoice_id"), readAs("i", "invoices", "id"))},
 				{"EXPLAIN SELECT i.id FROM invoices AS i WHERE i.id IN (SELECT k.v FROM keys AS k) AND i.note IS NULL", rows(readAs("i", "invoices", "id"), readAs("k", "keys"))},
-				{"EXPLAIN SELECT p.id FROM payments AS p WHERE p.invoice IN (SELECT i.id FROM invoices AS i WHERE i.id = p.id + 9)", rows(readAs("p", "payments"), readAs("i", "invoices", "id"))},
+				{"EXPLAIN SELECT p.id FROM payments AS p WHERE p.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.id = p.id + 9)", rows(readAs("p", "payments"), readAs("i", "invoices", "id"))},
 				{"EXPLAIN SELECT i.id FROM invoices AS i WHERE i.id IN (SELECT k.v FROM keys AS k WHERE uuidv7() IS NOT NULL)", rows(readAs("i", "invoices"), readAs("k", "keys"))},
 				{"EXPLAIN SELECT i.id FROM invoices AS i WHERE i.id NOT IN (SELECT k.v FROM keys AS k)", rows(readAs("i", "invoices"), readAs("k", "keys"))},
-				{"EXPLAIN DELETE FROM payments WHERE invoice IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", rows(keyRead("payments", "REF", "invoice", "invoice"), readAs("i", "invoices"))},
+				{"EXPLAIN DELETE FROM payments WHERE invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", rows(keyRead("payments", "INDEX", "invoice_id", "invoice_id"), readAs("i", "invoices"))},
 			} {
 				cl.checkBoth(t, q.sql, nil, explainColumns, q.want, true)
 			}
@@ -402,29 +393,29 @@ func TestAnArrayOfAQuery(t *testing.T) {
 				want    []*osmiav1.Row
 			}{
 				{
-					"SELECT i.id, ARRAY(SELECT l.line_no, l.sku FROM invoice_lines AS l WHERE l.invoice = i.id ORDER BY l.line_no DESC) AS lines FROM invoices AS i",
+					"SELECT i.id, ARRAY(SELECT l.line_no, l.sku FROM invoice_lines AS l WHERE l.invoice_id = i.id ORDER BY l.line_no DESC) AS lines FROM invoices AS i",
 					cols("id", "INT64", "lines", "Array(Struct(line_no INT64, sku STRING))"),
 					[]*osmiav1.Row{values(i(10), arr(st(i(2), s("ink")), st(i(1), s("pen")))), values(i(11), arr(st(i(1), s("cap")))), values(i(12), arr())},
 				},
 				{
-					"SELECT i.id, ARRAY(SELECT p.amount FROM payments AS p WHERE p.invoice = i.id ORDER BY p.amount) AS paid FROM invoices AS i",
+					"SELECT i.id, ARRAY(SELECT p.amount FROM payments AS p WHERE p.invoice_id = i.id ORDER BY p.amount) AS paid FROM invoices AS i",
 					cols("id", "INT64", "paid", "Array(INT64)"),
 					[]*osmiav1.Row{values(i(10), arr(i(8))), values(i(11), arr(i(7))), values(i(12), arr())},
 				},
 				{
-					"SELECT ARRAY(SELECT l.sku AS s, l.amount * 2 AS a FROM invoice_lines AS l WHERE l.invoice = 10 ORDER BY l.line_no) AS x",
+					"SELECT ARRAY(SELECT l.sku AS s, l.amount * 2 AS a FROM invoice_lines AS l WHERE l.invoice_id = 10 ORDER BY l.line_no) AS x",
 					cols("x", "Array(Struct(s STRING, a INT64))"),
 					[]*osmiav1.Row{values(arr(st(s("pen"), i(6)), st(s("ink"), i(10))))},
 				},
-				{"SELECT ARRAY(SELECT i.customer FROM invoices AS i ORDER BY i.id) AS cs", cols("cs", "Array(REF(public.customers))"), []*osmiav1.Row{values(arr(i(1), i(2), i(1)))}},
+				{"SELECT ARRAY(SELECT i.customer_id FROM invoices AS i ORDER BY i.id) AS cs", cols("cs", "Array(INT64)"), []*osmiav1.Row{values(arr(i(1), i(2), i(1)))}},
 				{"SELECT ARRAY(SELECT i.customer.name FROM invoices AS i ORDER BY i.id) AS names", cols("names", "Array(STRING)"), []*osmiav1.Row{values(arr(s("ann"), s("bob"), s("ann")))}},
-				{"SELECT (ARRAY(SELECT l.line_no, l.sku FROM invoice_lines AS l WHERE l.invoice = 10 ORDER BY l.line_no))[2].sku AS sku", cols("sku", "STRING"), []*osmiav1.Row{values(s("ink"))}},
+				{"SELECT (ARRAY(SELECT l.line_no, l.sku FROM invoice_lines AS l WHERE l.invoice_id = 10 ORDER BY l.line_no))[2].sku AS sku", cols("sku", "STRING"), []*osmiav1.Row{values(s("ink"))}},
 				{"SELECT ARRAY(SELECT l.sku FROM invoice_lines AS l WHERE l.amount > 100) AS none", cols("none", "Array(STRING)"), []*osmiav1.Row{values(arr())}},
 			} {
 				cl.checkBoth(t, q.sql, nil, q.columns, q.want, false)
 			}
-			cl.checkBoth(t, "EXPLAIN SELECT i.id, ARRAY(SELECT l.sku FROM invoice_lines AS l WHERE l.invoice = i.id) AS lines, ARRAY(SELECT p.amount FROM payments AS p WHERE p.invoice = i.id) AS paid FROM invoices AS i", nil, explainColumns,
-				[]*osmiav1.Row{readAs("l", "invoice_lines", "invoice"), keyReadAs("p", "payments", "REF", "invoice", "invoice"), readAs("i", "invoices")}, true)
+			cl.checkBoth(t, "EXPLAIN SELECT i.id, ARRAY(SELECT l.sku FROM invoice_lines AS l WHERE l.invoice_id = i.id) AS lines, ARRAY(SELECT p.amount FROM payments AS p WHERE p.invoice_id = i.id) AS paid FROM invoices AS i", nil, explainColumns,
+				[]*osmiav1.Row{readAs("l", "invoice_lines", "invoice_id"), keyReadAs("p", "payments", "INDEX", "invoice_id", "invoice_id"), readAs("i", "invoices")}, true)
 			mismatch := failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH"}
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			for _, q := range []struct {
@@ -507,7 +498,7 @@ func TestTheItemsOfASelectRunForTheRowsAfterLimit(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			cl := pathTables(t, c)
 			// The subquery of invoice 10 returns two rows, and fails.
-			const lines = "(SELECT l.sku FROM invoice_lines AS l WHERE l.invoice = i.id)"
+			const lines = "(SELECT l.sku FROM invoice_lines AS l WHERE l.invoice_id = i.id)"
 			cl.checkBoth(t, "SELECT i.id, "+lines+" AS sku FROM invoices AS i ORDER BY i.id DESC LIMIT 2", nil, cols("id", "INT64", "sku", "Nullable(STRING)"),
 				[]*osmiav1.Row{values(int64Value(12), nullValue()), values(int64Value(11), stringValue("cap"))}, true)
 			cl.checkBoth(t, "SELECT i.id, "+lines+" AS sku FROM invoices AS i WHERE i.id > 10 ORDER BY i.id LIMIT 1", nil, cols("id", "INT64", "sku", "Nullable(STRING)"),
@@ -521,15 +512,9 @@ func TestTheItemsOfASelectRunForTheRowsAfterLimit(t *testing.T) {
 	})
 }
 
-// In a request without a tenant ID, a value of a link, and a value of the
-// primary key of a row, name the row of the tenant of their row: two
-// tenants can have rows with equal keys. = and IS NOT DISTINCT FROM compare
-// the tenants of two such values, so a correlated subquery, a child list,
-// IN (<query>), and EXISTS match the rows of one tenant, and GROUP BY,
-// DISTINCT, and count(DISTINCT) keep the rows of two tenants apart. A path
-// reads the row of the tenant of its row. A parameter and a literal equal
-// the key of each tenant, and so does a key that a statement copies into a
-// row. A request with a tenant ID reads one tenant.
+// In a request without a tenant ID, following a LINK from a row of a TENANT KEY
+// table always reads the target row in the source row's tenant without crossing
+// tenants. A request with a tenant ID reads one tenant.
 func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -541,18 +526,18 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE customers (tenant_id STRING, id INT64, name STRING, TENANT KEY (tenant_id), PRIMARY KEY (id))",
-				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer REF(customers), TENANT KEY (tenant_id), PRIMARY KEY (id))",
-				"CREATE TABLE lines (tenant_id STRING, invoice REF(invoices), n INT64, TENANT KEY (tenant_id), PRIMARY KEY (invoice, n))",
+				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer_id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id), LINK customer (customer_id) TO customers)",
+				"CREATE TABLE lines (tenant_id STRING, invoice_id INT64, n INT64, TENANT KEY (tenant_id), PRIMARY KEY (invoice_id, n), LINK invoice (invoice_id) TO invoices)",
 			)...)
 			cl.batchIn(t, "t1", linkSteps(
 				"INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 1, 'a1')",
-				"INSERT INTO invoices (tenant_id, id, customer) VALUES ('t1', 10, 1)",
-				"INSERT INTO lines (tenant_id, invoice, n) VALUES ('t1', 10, 1), ('t1', 10, 2)",
+				"INSERT INTO invoices (tenant_id, id, customer_id) VALUES ('t1', 10, 1)",
+				"INSERT INTO lines (tenant_id, invoice_id, n) VALUES ('t1', 10, 1), ('t1', 10, 2)",
 			)...)
 			cl.batchIn(t, "t2", linkSteps(
 				"INSERT INTO customers (tenant_id, id, name) VALUES ('t2', 1, 'a2'), ('t2', 2, 'b2')",
-				"INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 10, 2), ('t2', 11, 1)",
-				"INSERT INTO lines (tenant_id, invoice, n) VALUES ('t2', 10, 1), ('t2', 11, 1)",
+				"INSERT INTO invoices (tenant_id, id, customer_id) VALUES ('t2', 10, 2), ('t2', 11, 1)",
+				"INSERT INTO lines (tenant_id, invoice_id, n) VALUES ('t2', 10, 1), ('t2', 11, 1)",
 			)...)
 			i, s1 := int64Value, stringValue
 			for _, q := range []struct {
@@ -567,54 +552,36 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 					want:    []*osmiav1.Row{values(s1("t1"), i(10), s1("a1")), values(s1("t2"), i(10), s1("b2")), values(s1("t2"), i(11), s1("a2"))},
 				},
 				{
-					sql:     "SELECT i.tenant_id, i.id, (SELECT count(*) FROM lines AS l WHERE l.invoice = i.id) AS n FROM invoices AS i",
+					sql:     "SELECT i.tenant_id, i.id, (SELECT count(*) FROM lines AS l WHERE l.invoice_id = i.id AND l.tenant_id = i.tenant_id) AS n FROM invoices AS i",
 					columns: cols("tenant_id", "STRING", "id", "INT64", "n", "Nullable(INT64)"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10), i(2)), values(s1("t2"), i(10), i(1)), values(s1("t2"), i(11), i(1))},
 				},
 				{
-					sql:     "SELECT i.tenant_id, i.id, ARRAY(SELECT l.n FROM lines AS l WHERE l.invoice = i.id ORDER BY l.n) AS ns FROM invoices AS i",
+					sql:     "SELECT i.tenant_id, i.id, ARRAY(SELECT l.n FROM lines AS l WHERE l.invoice_id = i.id AND l.tenant_id = i.tenant_id ORDER BY l.n) AS ns FROM invoices AS i",
 					columns: cols("tenant_id", "STRING", "id", "INT64", "ns", "Array(INT64)"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10), arrayValue(i(1), i(2))), values(s1("t2"), i(10), arrayValue(i(1))), values(s1("t2"), i(11), arrayValue(i(1)))},
 				},
 				{
-					sql:     "SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.customer IN (SELECT c.id FROM customers AS c WHERE c.name = 'a1')",
-					columns: cols("tenant_id", "STRING", "id", "INT64"),
-					want:    []*osmiav1.Row{values(s1("t1"), i(10))},
+					sql:     "SELECT i.tenant_id, i.customer.name AS name, count(*) AS n FROM invoices AS i GROUP BY i.tenant_id, i.customer_id",
+					columns: cols("tenant_id", "STRING", "name", "STRING", "n", "INT64"),
+					want:    []*osmiav1.Row{values(s1("t1"), s1("a1"), i(1)), values(s1("t2"), s1("a2"), i(1)), values(s1("t2"), s1("b2"), i(1))},
 				},
 				{
-					sql:     "SELECT c.tenant_id, c.id FROM customers AS c WHERE EXISTS (SELECT d.id FROM customers AS d WHERE d.id = c.id AND d.name <> c.name)",
-					columns: cols("tenant_id", "STRING", "id", "INT64"),
-				},
-				{
-					sql:     "SELECT i.customer, count(*) AS n FROM invoices AS i GROUP BY i.customer",
-					columns: cols("customer", "REF(public.customers)", "n", "INT64"),
-					want:    []*osmiav1.Row{values(i(1), i(1)), values(i(1), i(1)), values(i(2), i(1))},
-				},
-				{
-					sql:     "SELECT i.customer.name AS name, count(*) AS n FROM invoices AS i GROUP BY i.customer",
-					columns: cols("name", "STRING", "n", "INT64"),
-					want:    []*osmiav1.Row{values(s1("a1"), i(1)), values(s1("a2"), i(1)), values(s1("b2"), i(1))},
-				},
-				{sql: "SELECT DISTINCT i.id FROM invoices AS i", columns: cols("id", "INT64"), want: int64Rows(10, 10, 11)},
-				{sql: "SELECT count(DISTINCT i.customer) AS n FROM invoices AS i", columns: cols("n", "INT64"), want: int64Rows(3)},
-				{
-					sql:     "SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.customer = ?",
+					sql:     "SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.customer_id = ?",
 					params:  []*osmiav1.Value{i(1)},
 					columns: cols("tenant_id", "STRING", "id", "INT64"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10)), values(s1("t2"), i(11))},
 				},
 				{
-					sql:     "SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.customer IS NOT DISTINCT FROM 1",
+					sql:     "SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.customer_id IS NOT DISTINCT FROM 1",
 					columns: cols("tenant_id", "STRING", "id", "INT64"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10)), values(s1("t2"), i(11))},
 				},
 			} {
 				cl.checkQueryParamsIn(t, "", q.sql, q.params, q.columns, q.want, false)
 			}
-			cl.checkIn(t, "t2", "SELECT i.id, i.customer.name AS name, (SELECT count(*) FROM lines AS l WHERE l.invoice = i.id) AS n FROM invoices AS i",
+			cl.checkIn(t, "t2", "SELECT i.id, i.customer.name AS name, (SELECT count(*) FROM lines AS l WHERE l.invoice_id = i.id) AS n FROM invoices AS i",
 				cols("id", "INT64", "name", "STRING", "n", "Nullable(INT64)"), []*osmiav1.Row{values(i(10), s1("b2"), i(1)), values(i(11), s1("a2"), i(1))}, false)
-			// A key of one tenant equals the key of another tenant: last_insert_value
-			// returns the row of its own tenant alone.
 			res := cl.batchIn(t, "t1",
 				sqlStep("INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 2, 'b1')"),
 				sqlStep("SELECT c.tenant_id, c.name FROM customers AS c WHERE c.id = last_insert_value(customers.id)"),
@@ -622,4 +589,182 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 			checkResult(t, "a SELECT of the key of the last insert", res[1], cols("tenant_id", "STRING", "name", "STRING"), []*osmiav1.Row{values(s1("t1"), s1("b1"))}, false)
 		},
 	})
+}
+
+// Composite LINK traversal, target primary-key shortcuts (including partial-NULL
+// short-circuiting), multi-field projections x.(...) on LINK and Struct values,
+// default trailing output column names, and GROUP BY all constituent columns
+// work end-to-end and report exact EXPLAIN rows.
+func TestCompositeLinkPathsAndMultiFieldProjections(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, linkSteps(
+				"CREATE TYPE project_id AS INT64",
+				"CREATE TYPE task_id AS INT64",
+				"CREATE TABLE projects (id project_id, name STRING, PRIMARY KEY (id))",
+				"CREATE TABLE milestones (project_id project_id, milestone_no INT64, title STRING, tags Array(STRING), PRIMARY KEY (project_id, milestone_no), LINK project (project_id) TO projects)",
+				"CREATE TABLE tasks (id task_id, project_id project_id, milestone_no Nullable(INT64), meta Nullable(Struct(city STRING, addr Struct(zip STRING))), PRIMARY KEY (id), LINK project (project_id) TO projects, LINK milestone (project_id, milestone_no) TO milestones)",
+			)...)
+			cl.batch(t, linkSteps(
+				"INSERT INTO projects (id, name) VALUES (10, 'Alpha'), (20, 'Beta')",
+				"INSERT INTO milestones (project_id, milestone_no, title, tags) VALUES (10, 1, 'M1', ARRAY['x']), (20, 2, 'M2', ARRAY['y'])",
+				"INSERT INTO tasks (id, project_id, milestone_no, meta) VALUES (1, 10, 1, STRUCT('kyoto', STRUCT('600'))), (2, 10, NULL, NULL), (3, 20, 2, STRUCT('osaka', STRUCT('530')))",
+			)...)
+			i, sv, null, st, arr := int64Value, stringValue, nullValue(), structValue, arrayValue
+
+			// 1. Target PK shortcut on composite Nullable LINK: EXPLAIN shows no milestones read,
+			//    and partial-NULL (project_id=10, milestone_no=NULL) short-circuits to NULL.
+			cl.checkBoth(t, "EXPLAIN SELECT t.milestone.project_id, t.milestone.(project_id, milestone_no) FROM tasks AS t", nil, explainColumns,
+				[]*osmiav1.Row{readAs("t", "tasks")}, true)
+			cl.checkBoth(t, "SELECT t.id, t.milestone.project_id, t.milestone.(project_id, milestone_no) FROM tasks AS t ORDER BY t.id", nil,
+				cols("id", "public.task_id", "project_id", "Nullable(public.project_id)", "milestone", "Nullable(Struct(project_id public.project_id, milestone_no INT64))"),
+				[]*osmiav1.Row{
+					values(i(1), i(10), st(i(10), i(1))),
+					values(i(2), null, null),
+					values(i(3), i(20), st(i(20), i(2))),
+				}, true)
+
+			// 2. Non-PK composite LINK traversal and multi-field projections on LINK and Nullable(Struct):
+			//    deduplicated EXPLAIN rows, partial-NULL short-circuit to NULL / empty Array, and default trailing column names.
+			cl.checkBoth(t, "EXPLAIN SELECT t.milestone.title, t.milestone.(title AS lbl, project.(id, name)) FROM tasks AS t", nil, explainColumns,
+				[]*osmiav1.Row{
+					readAs("t", "tasks"),
+					readAs("t.milestone", "milestones", "project_id", "milestone_no"),
+					readAs("t.milestone.project", "projects", "id"),
+				}, true)
+			cl.checkBoth(t, "SELECT t.id, t.milestone.title, t.milestone.tags, t.milestone.(title AS lbl, project.(id, name)), t.meta.(city, addr.(zip)) FROM tasks AS t ORDER BY t.id", nil,
+				cols(
+					"id", "public.task_id",
+					"title", "Nullable(STRING)",
+					"tags", "Array(STRING)",
+					"milestone", "Nullable(Struct(lbl STRING, project Struct(id public.project_id, name STRING)))",
+					"meta", "Nullable(Struct(city STRING, addr Struct(zip STRING)))",
+				),
+				[]*osmiav1.Row{
+					values(i(1), sv("M1"), arr(sv("x")), st(sv("M1"), st(i(10), sv("Alpha"))), st(sv("kyoto"), st(sv("600")))),
+					values(i(2), null, arr(), null, null),
+					values(i(3), sv("M2"), arr(sv("y")), st(sv("M2"), st(i(20), sv("Beta"))), st(sv("osaka"), st(sv("530")))),
+				}, true)
+
+			// 3. Default trailing names inside 2+-column scalar subquery, ARRAY(<query>), and RETURNING.
+			cl.checkBoth(t,
+				"SELECT t.id, (SELECT t2.project.name, t2.milestone.(title) FROM tasks AS t2 WHERE t2.id = t.id) AS detail, "+
+					"ARRAY(SELECT t2.project.name, t2.milestone.(title) FROM tasks AS t2 WHERE t2.project_id = t.project_id ORDER BY t2.id) AS group_items "+
+					"FROM tasks AS t WHERE t.id = 1",
+				nil,
+				cols(
+					"id", "public.task_id",
+					"detail", "Nullable(Struct(name STRING, milestone Nullable(Struct(title STRING))))",
+					"group_items", "Array(Struct(name STRING, milestone Nullable(Struct(title STRING))))",
+				),
+				[]*osmiav1.Row{
+					values(i(1), st(sv("Alpha"), st(sv("M1"))), arr(st(sv("Alpha"), st(sv("M1"))), st(sv("Alpha"), null))),
+				}, false)
+
+			ret := cl.batch(t, sqlStep("INSERT INTO tasks (id, project_id, milestone_no, meta) VALUES (4, 10, 1, NULL) RETURNING project.name, milestone.(title)"))
+			checkResult(t, "RETURNING default dot column names", ret[0],
+				cols("name", "STRING", "milestone", "Nullable(Struct(title STRING))"),
+				[]*osmiav1.Row{values(sv("Alpha"), st(sv("M1")))}, false)
+			cl.batch(t, sqlStep("DELETE FROM tasks WHERE id = 4"))
+
+			// 4. GROUP BY all constituent columns of a composite LINK allows paths and .(...) in SELECT/HAVING/ORDER BY.
+			cl.checkBoth(t,
+				"SELECT t.milestone.title, t.milestone.(title AS lbl), count(*) AS n FROM tasks AS t GROUP BY t.project_id, t.milestone_no HAVING t.milestone.title IS NOT NULL ORDER BY t.milestone.title",
+				nil,
+				cols("title", "Nullable(STRING)", "milestone", "Nullable(Struct(lbl STRING))", "n", "INT64"),
+				[]*osmiav1.Row{
+					values(sv("M1"), st(sv("M1")), i(1)),
+					values(sv("M2"), st(sv("M2")), i(1)),
+				}, true)
+
+			// 5. Invalid forms: bare table .(...), duplicate projection fields, bare link, and incomplete GROUP BY constituent columns.
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			for _, bad := range []string{
+				"SELECT t.(id, project_id) FROM tasks AS t",
+				"SELECT tasks.(id, project_id) FROM tasks",
+				"SELECT t.project.(id, name AS id) FROM tasks AS t",
+				"SELECT t.meta.(city, addr.zip AS city) FROM tasks AS t",
+				"SELECT t.milestone FROM tasks AS t",
+				"SELECT t.milestone.title FROM tasks AS t GROUP BY t.project_id",
+				"SELECT t.milestone.(title) FROM tasks AS t GROUP BY t.project_id",
+			} {
+				cl.fails(t, invalid, sqlStep(bad))
+			}
+		},
+	})
+}
+
+// Tenanted queries may traverse LINKs between SHARED tables, must reject
+// traversing from a SHARED table into a non-SHARED non-tenant table, and
+// interactive transactions that traverse a LINK or use a nominal type in
+// CAST/unnest conflict when concurrent DDL drops that LINK or TYPE.
+func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, linkSteps(
+			"CREATE TYPE cast_id AS INT64",
+			"CREATE TYPE unnest_id AS INT64",
+			"CREATE TABLE shared_base (id INT64, label STRING, SHARED, PRIMARY KEY (id))",
+			"CREATE TABLE private_cfg (id INT64, secret STRING, PRIMARY KEY (id))",
+			"CREATE TABLE shared_mid (id INT64, base_id INT64, cfg_id INT64, SHARED, PRIMARY KEY (id), LINK base (base_id) TO shared_base, LINK cfg (cfg_id) TO private_cfg)",
+			"CREATE TABLE parents (id INT64, name STRING, PRIMARY KEY (id))",
+			"CREATE TABLE kids (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO parents)",
+			"CREATE TABLE log (id INT64, PRIMARY KEY (id))",
+		)...)
+		cl.batch(t, linkSteps(
+			"INSERT INTO shared_base (id, label) VALUES (1, 'ok')",
+			"INSERT INTO private_cfg (id, secret) VALUES (1, 'hidden')",
+			"INSERT INTO shared_mid (id, base_id, cfg_id) VALUES (1, 1, 1)",
+			"INSERT INTO parents (id, name) VALUES (1, 'p1')",
+			"INSERT INTO kids (id, parent_id) VALUES (1, 1)",
+		)...)
+
+		// SHARED -> SHARED allowed in tenanted Query; SHARED -> non-SHARED rejected in tenanted Query, allowed without tenant.
+		cl.checkQueryIn(t, "t1", "SELECT m.base.label, m.base.(id, label) FROM shared_mid AS m",
+			cols("label", "STRING", "base", "Struct(id INT64, label STRING)"),
+			[]*osmiav1.Row{values(stringValue("ok"), structValue(int64Value(1), stringValue("ok")))}, false)
+		cl.checkQueryIn(t, "", "SELECT m.cfg.secret FROM shared_mid AS m",
+			cols("secret", "STRING"), []*osmiav1.Row{values(stringValue("hidden"))}, false)
+		invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+		for _, bad := range []string{
+			"SELECT m.cfg.secret FROM shared_mid AS m",
+			"SELECT m.cfg.id FROM shared_mid AS m",
+			"SELECT m.cfg.(id, secret) FROM shared_mid AS m",
+		} {
+			got, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: "t1", Sql: bad})
+			checkFailure(t, "tenanted SHARED->non-SHARED "+bad, got, invalid)
+		}
+
+		// In-flight DROP LINK conflicts with an interactive tx that traversed the LINK (even via PK shortcut) and wrote.
+		txLink := cl.begin(t, &osmiav1.BeginTx{})
+		txLink.run(t, sqlStep("SELECT k.parent.id FROM kids AS k WHERE k.id = 1"))
+		txLink.run(t, sqlStep("INSERT INTO log (id) VALUES (1)"))
+		cl.execDDL(t, sqlStep("ALTER TABLE kids DROP LINK parent"))
+		wantError(t, "interactive tx across DROP LINK", txLink.commit(t),
+			connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "link", "objectName": "kids.parent"})
+
+		// In-flight DROP TYPE conflicts with an interactive tx that used CAST(? AS cast_id) and wrote.
+		txCast := cl.begin(t, &osmiav1.BeginTx{})
+		txCast.run(t, sqlStep("SELECT CAST(? AS cast_id) AS c", int64Value(7)))
+		txCast.run(t, sqlStep("INSERT INTO log (id) VALUES (2)"))
+		cl.execDDL(t, sqlStep("DROP TYPE cast_id"))
+		wantError(t, "interactive tx across DROP TYPE (CAST)", txCast.commit(t),
+			connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "type", "objectName": "public.cast_id"})
+
+		// In-flight DROP TYPE conflicts with an interactive tx that used FROM unnest(?) AS u(id unnest_id) and wrote.
+		txUnnest := cl.begin(t, &osmiav1.BeginTx{})
+		txUnnest.run(t, sqlStep("SELECT u.id FROM unnest(?) AS u(id unnest_id)", arrayValue(int64Value(1))))
+		txUnnest.run(t, sqlStep("INSERT INTO log (id) VALUES (3)"))
+		cl.execDDL(t, sqlStep("DROP TYPE unnest_id"))
+		wantError(t, "interactive tx across DROP TYPE (unnest)", txUnnest.commit(t),
+			connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "type", "objectName": "public.unnest_id"})
+	}))
 }

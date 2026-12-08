@@ -55,16 +55,16 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE parents (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE t (id INT64, name STRING, d DECIMAL(5, 2), at TIMESTAMP('Asia/Tokyo'), p REF(parents), PRIMARY KEY (id), INDEX (name))"))
+				sqlStep("CREATE TABLE t (id INT64, name STRING, d DECIMAL(5, 2), at TIMESTAMP('Asia/Tokyo'), p INT64, PRIMARY KEY (id), INDEX (name), LINK p_link (p) TO parents)"))
 			cl.batch(t, sqlStep("INSERT INTO parents (id) VALUES (1)"),
 				sqlStep("INSERT INTO t (id, name, d, at, p) VALUES (1, 'a', 123.45, '2026-01-15T09:00:00', 1)"))
-			cl.fails(t, wantLinked("t.p"), sqlStep("DELETE FROM parents WHERE id = 1"))
+			cl.fails(t, wantLinked("t.p_link"), sqlStep("DELETE FROM parents WHERE id = 1"))
 
 			cl.execDDL(t,
 				sqlStep("ALTER TABLE t ALTER COLUMN name SET DATA TYPE Nullable(STRING)"),
 				sqlStep("ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(10, 2)"),
 				sqlStep("ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP"),
-				sqlStep("ALTER TABLE t ALTER COLUMN p SET DATA TYPE INT64"))
+				sqlStep("ALTER TABLE t DROP LINK p_link"))
 			cl.batch(t, sqlStep("INSERT INTO t (id, name, d, at, p) VALUES (2, NULL, 12345678.12, '2026-01-15T00:00:00Z', 99)"),
 				sqlStep("DELETE FROM parents WHERE id = 1"))
 			check := func(cl *client) {
@@ -96,8 +96,8 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 				{"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2) IN BACKGROUND", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING IN BACKGROUND", unimplemented},
-				{"ALTER TABLE t ALTER COLUMN p SET DATA TYPE REF(parents)", invalidRequest},
-				{"ALTER TABLE t ALTER COLUMN p SET DATA TYPE REF(parents) IN BACKGROUND", unimplemented},
+				{"ALTER TABLE t ADD LINK p_link (p) TO parents", invalidRequest},
+				{"ALTER TABLE t ADD LINK p_link (p) TO parents IN BACKGROUND", unimplemented},
 				{"ALTER TABLE t SET TTL NOW()", unimplemented},
 				{"ALTER TABLE t DROP TTL", unimplemented},
 			} {
@@ -123,13 +123,13 @@ func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE parents (id DECIMAL(5, 2), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE kids (id INT64, parent REF(parents), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE heirs (id REF(parents), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE wills (id INT64, heir REF(heirs), PRIMARY KEY (id))"))
-			cl.execDDLFails(t, wantDependent("column", "kids.parent"), sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
-			cl.execDDLFails(t, wantDependent("column", "wills.heir"), sqlStep("ALTER TABLE heirs ALTER COLUMN id SET DATA TYPE DECIMAL(5, 2)"))
+				sqlStep("CREATE TABLE kids (id INT64, parent DECIMAL(5, 2), PRIMARY KEY (id), LINK parent_link (parent) TO parents)"),
+				sqlStep("CREATE TABLE heirs (id DECIMAL(5, 2), PRIMARY KEY (id), LINK parent_link (id) TO parents)"),
+				sqlStep("CREATE TABLE wills (id INT64, heir DECIMAL(5, 2), PRIMARY KEY (id), LINK heir_link (heir) TO heirs)"))
+			cl.execDDLFails(t, wantDependent("link", "kids.parent_link"), sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
+			cl.execDDLFails(t, wantDependent("link", "wills.heir_link"), sqlStep("ALTER TABLE heirs ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
 			cl.execDDL(t, sqlStep("DROP TABLE wills"), sqlStep("DROP TABLE heirs"))
-			cl.execDDL(t, sqlStep("ALTER TABLE kids ALTER COLUMN parent SET DATA TYPE DECIMAL(5, 2)"),
+			cl.execDDL(t, sqlStep("ALTER TABLE kids DROP LINK parent_link"),
 				sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
 			cl.checkTypes(t, "parents", "id", "DECIMAL(10, 2)")
 		},
@@ -293,8 +293,8 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE a (id INT64, b_id Nullable(INT64), n Nullable(INT64), k INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE b (id INT64, a_id REF(a), PRIMARY KEY (id))"),
-				sqlStep("ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE Nullable(REF(b))"),
+				sqlStep("CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a_link (a_id) TO a)"),
+				sqlStep("ALTER TABLE a ADD LINK b_link (b_id) TO b"),
 				sqlStep("ALTER TABLE a ALTER COLUMN n SET DATA TYPE INT64"),
 				sqlStep("ALTER TABLE a ADD INDEX (n)"),
 				sqlStep("ALTER TABLE a ADD CONSTRAINT k_key UNIQUE (k)"),
@@ -304,10 +304,10 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 			for _, sql := range []string{
 				"ALTER TABLE x ADD INDEX (k) IN BACKGROUND",
 				"ALTER TABLE x ALTER COLUMN n SET DATA TYPE INT64 IN BACKGROUND",
-				"ALTER TABLE x ALTER COLUMN b_id SET DATA TYPE REF(y)",
+				"ALTER TABLE x ADD LINK y_link (k) TO y",
 			} {
 				cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE x (id INT64, b_id Nullable(INT64), n Nullable(INT64), k INT64, PRIMARY KEY (id))"),
-					sqlStep("CREATE TABLE y (id INT64, x_id REF(x), PRIMARY KEY (id))"), sqlStep(sql))
+					sqlStep("CREATE TABLE y (id INT64, x_id INT64, PRIMARY KEY (id), LINK x_link (x_id) TO x)"), sqlStep(sql))
 			}
 			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER TABLE a ADD INDEX (k)"))
 			cl.execDDLFails(t, unimplemented, sqlStep("ALTER TABLE a ADD INDEX (k) IN BACKGROUND"))
@@ -315,10 +315,14 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 				s = s.restart(t)
 				cl = newClient(t, s, c.entryPoint)
 			}
-			cl.checkTypes(t, "a", "id", "INT64", "b_id", "Nullable(REF(public.b))", "n", "INT64", "k", "INT64")
+			cl.checkTypes(t, "a", "id", "INT64", "b_id", "Nullable(INT64)", "n", "INT64", "k", "INT64")
 			cl.checkBoth(t, "SELECT table_name, column_name, key_encoding_version FROM system.indexes", nil,
 				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "column_name", Type: "STRING"}, {Name: "key_encoding_version", Type: "Nullable(UINT64)"}},
-				[]*osmiav1.Row{values(stringValue("a"), stringValue("n"), uint64Value(1))}, false)
+				[]*osmiav1.Row{
+					values(stringValue("a"), stringValue("b_id"), uint64Value(1)),
+					values(stringValue("a"), stringValue("n"), uint64Value(1)),
+					values(stringValue("b"), stringValue("a_id"), uint64Value(1)),
+				}, true)
 			cl.checkBoth(t, "SELECT constraint_name, constraint_type, definition FROM system.constraints WHERE table_name = 'a'", nil,
 				[]*osmiav1.Column{{Name: "constraint_name", Type: "STRING"}, {Name: "constraint_type", Type: "STRING"}, {Name: "definition", Type: "STRING"}},
 				[]*osmiav1.Row{
@@ -331,8 +335,8 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 			cl.fails(t, wantUniqueViolation("public.a", "k_key"), sqlStep("INSERT INTO a (id, n, k) VALUES (2, 2, 1)"))
 			cl.fails(t, wantCheckViolation("public.a", "_k_check"), sqlStep("INSERT INTO a (id, n, k) VALUES (2, 2, 0)"))
 			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"table": "public.a", "column": "n"}}, sqlStep("INSERT INTO a (id, k) VALUES (2, 2)"))
-			cl.fails(t, wantReferenceViolation("public.a", "b_id"), sqlStep("INSERT INTO a (id, b_id, n, k) VALUES (2, 9, 2, 2)"))
-			cl.fails(t, wantLinked("a.b_id"), sqlStep("DELETE FROM b WHERE id = 1"))
+			cl.fails(t, wantReferenceViolation("public.a", "b_link"), sqlStep("INSERT INTO a (id, b_id, n, k) VALUES (2, 9, 2, 2)"))
+			cl.fails(t, wantLinked("a.b_link"), sqlStep("DELETE FROM b WHERE id = 1"))
 			cl.checkBoth(t, "SELECT id FROM a WHERE n = 1", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(1))}, false)
 		},
 	})
@@ -357,7 +361,7 @@ func TestTheImmediateTypeChangesKeepTheKeysOfTheRows(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
 				sqlStep(`CREATE TABLE d (k DECIMAL(5, 2), u DECIMAL(5, 2), x DECIMAL(5, 2), at TIMESTAMP('Asia/Tokyo'), ua TIMESTAMP('Asia/Tokyo'),
-					s STRING, q INT64, r REF(p), PRIMARY KEY (k), CONSTRAINT u_key UNIQUE (u), CONSTRAINT ua_key UNIQUE (ua), CONSTRAINT s_key UNIQUE (s), INDEX (x), INDEX (at), INDEX (q))`))
+					s STRING, q INT64, r INT64, PRIMARY KEY (k), CONSTRAINT u_key UNIQUE (u), CONSTRAINT ua_key UNIQUE (ua), CONSTRAINT s_key UNIQUE (s), INDEX (x), INDEX (at), INDEX (q), LINK r_link (r) TO p)`))
 			cl.batch(t, sqlStep("INSERT INTO p (id) VALUES (1), (2)"),
 				sqlStep("INSERT INTO d (k, u, x, at, ua, s, q, r) VALUES (1.10, 2.20, 3.30, '2026-01-15T09:00:00', '2026-01-15T10:00:00', 'a', 7, 1), (-4.56, -7.89, -1.23, '2026-01-16T09:00:00', '2026-01-16T10:00:00', 'b', 8, 2)"))
 			cl.execDDL(t,
@@ -368,6 +372,7 @@ func TestTheImmediateTypeChangesKeepTheKeysOfTheRows(t *testing.T) {
 				sqlStep("ALTER TABLE d ALTER COLUMN ua SET DATA TYPE TIMESTAMP('America/New_York')"),
 				sqlStep("ALTER TABLE d ALTER COLUMN s SET DATA TYPE Nullable(STRING)"),
 				sqlStep("ALTER TABLE d ALTER COLUMN q SET DATA TYPE Nullable(INT64)"),
+				sqlStep("ALTER TABLE d DROP LINK r_link"),
 				sqlStep("ALTER TABLE d ALTER COLUMN r SET DATA TYPE Nullable(INT64)"))
 			check := func(cl *client) {
 				t.Helper()
@@ -437,7 +442,7 @@ func TestATimeZoneChangeFailsWhileHasOrAJSONOfAnArrayReadsTheZone(t *testing.T) 
 // closes no cycle of links that do not allow NULL: to its own table, or
 // through another table back to its table. Each fails with
 // INVALID_REQUEST, and the transaction leaves no table.
-func TestARefThatStopsAllowingNullClosesNoCycle(t *testing.T) {
+func TestALinkThatStopsAllowingNullClosesNoCycle(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
@@ -448,31 +453,30 @@ func TestARefThatStopsAllowingNullClosesNoCycle(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDLFails(t, invalidRequest,
 				sqlStep("CREATE TABLE a (id INT64, b_id Nullable(INT64), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE b (id INT64, a_id REF(a), PRIMARY KEY (id))"),
-				sqlStep("ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE Nullable(REF(b))"),
-				sqlStep("ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE REF(b)"))
+				sqlStep("CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a_link (a_id) TO a)"),
+				sqlStep("ALTER TABLE a ADD LINK b_link (b_id) TO b"),
+				sqlStep("ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE INT64"))
 			cl.execDDLFails(t, invalidRequest,
-				sqlStep("CREATE TABLE self (id INT64, up Nullable(REF(self)), PRIMARY KEY (id))"),
-				sqlStep("ALTER TABLE self ALTER COLUMN up SET DATA TYPE REF(self)"))
+				sqlStep("CREATE TABLE self (id INT64, up Nullable(INT64), PRIMARY KEY (id), LINK up_link (up) TO self)"),
+				sqlStep("ALTER TABLE self ALTER COLUMN up SET DATA TYPE INT64"))
 			cl.checkBoth(t, "SELECT table_name FROM system.tables", nil, []*osmiav1.Column{{Name: "table_name", Type: "STRING"}}, nil, false)
 		},
 	})
 }
 
 // Rows written under the definitions before RENAME FIELD and DROP FIELD of
-// a Struct in an Array and in a Map, a wider DECIMAL, and a REF that turns
-// into the type of its key take the fields of the definitions after the
-// changes, the index finds the rows by the wider values, and the old REF no
-// longer checks the rows, also after a restart. A transaction that wrote
-// the changed columns before the changes conflicts at its commit, and
-// writes nothing.
+// a Struct in an Array and in a Map, a wider DECIMAL, and a dropped LINK
+// take the fields of the definitions after the changes, the index finds the
+// rows by the wider values, and the dropped LINK no longer checks the rows,
+// also after a restart. A transaction that wrote the changed columns before
+// the changes conflicts at its commit, and writes nothing.
 func TestRowsTakeTheFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
-			sqlStep("CREATE TABLE t (id INT64, xs Array(STRUCT(a INT64, b STRING)), m Map(STRING, STRUCT(y INT64, w STRING)), d DECIMAL(5, 2), r REF(p), PRIMARY KEY (id), INDEX (d))"))
+			sqlStep("CREATE TABLE t (id INT64, xs Array(STRUCT(a INT64, b STRING)), m Map(STRING, STRUCT(y INT64, w STRING)), d DECIMAL(5, 2), r INT64, PRIMARY KEY (id), INDEX (d), LINK r_link (r) TO p)"))
 		cl.batch(t, sqlStep("INSERT INTO p (id) VALUES (1), (2)"),
 			sqlStep("INSERT INTO t (id, xs, m, d, r) VALUES (1, ARRAY[STRUCT(2 AS a, 'y' AS b), STRUCT(3 AS a, 'z' AS b)], MAP['k' => STRUCT(2 AS y, 'v' AS w)], 999.99, 1)"),
 			sqlStep("INSERT INTO t (id, xs, m, d, r) VALUES (2, ARRAY[STRUCT(4 AS a, 'q' AS b)], MAP['j' => STRUCT(5 AS y, 'u' AS w)], -999.99, 2)"))
@@ -485,7 +489,7 @@ func TestRowsTakeTheFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 			sqlStep("ALTER TABLE t ALTER COLUMN m DROP FIELD w"),
 			sqlStep("ALTER TABLE t ALTER COLUMN m ADD FIELD w Nullable(STRING)"),
 			sqlStep("ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(10, 2)"),
-			sqlStep("ALTER TABLE t ALTER COLUMN r SET DATA TYPE INT64"))
+			sqlStep("ALTER TABLE t DROP LINK r_link"))
 		checkFailure(t, "CommitTx after the type changes", tx.commit(t), failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.t"}})
 		cl.batch(t, sqlStep("DELETE FROM p WHERE id = 2"))
 		check := func(cl *client) {

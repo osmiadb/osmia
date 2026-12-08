@@ -156,22 +156,22 @@ func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE shelves (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE stock (id INT64, shelf REF(shelves), price INT64, qty INT64, total INT64 AS (price * qty) STORED, PRIMARY KEY (id), CONSTRAINT qty_min CHECK (qty >= 0))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE shelves (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE stock (id INT64, shelf INT64, price INT64, qty INT64, total INT64 AS (price * qty) STORED, PRIMARY KEY (id), CONSTRAINT qty_min CHECK (qty >= 0), LINK shelf_link (shelf) TO shelves)"))
 			cl.batch(t, sqlStep("INSERT INTO shelves (id) VALUES (1), (2)"), sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 1, 10, 5)"))
 			columns := []*osmiav1.Column{{Name: "qty", Type: "INT64"}, {Name: "total", Type: "INT64"}, {Name: "price", Type: "INT64"}}
 			res := cl.batch(t, sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 2, 20, 3) ON CONFLICT (id) DO UPDATE SET qty = stock.qty - excluded.qty, shelf = excluded.shelf WHERE excluded.total = 60 RETURNING qty, total, price"))
 			checkResult(t, "the upsert that takes 3 from the stock", res[0], columns, []*osmiav1.Row{values(int64Value(2), int64Value(20), int64Value(10))}, true)
 
 			cl.fails(t, wantCheckViolation("public.stock", "qty_min"), sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 2, 20, 3) ON CONFLICT (id) DO UPDATE SET qty = stock.qty - excluded.qty"))
-			cl.fails(t, wantReferenceViolation("public.stock", "shelf"), sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 9, 20, 3) ON CONFLICT (id) DO UPDATE SET shelf = excluded.shelf"))
-			cl.fails(t, wantReferenceViolation("public.stock", "shelf"), sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (2, 9, 20, 3) ON CONFLICT (id) DO NOTHING"))
+			cl.fails(t, wantReferenceViolation("public.stock", "shelf_link"), sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 9, 20, 3) ON CONFLICT (id) DO UPDATE SET shelf = excluded.shelf"))
+			cl.fails(t, wantReferenceViolation("public.stock", "shelf_link"), sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (2, 9, 20, 3) ON CONFLICT (id) DO NOTHING"))
 			cl.batch(t, sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 9, 20, 3) ON CONFLICT (id) DO UPDATE SET qty = 7"))
 
-			cl.fails(t, wantLinked("stock.shelf"), sqlStep("INSERT INTO shelves (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET id = 3"))
+			cl.fails(t, wantLinked("stock.shelf_link"), sqlStep("INSERT INTO shelves (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET id = 3"))
 			cl.batch(t, sqlStep("INSERT INTO shelves (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 3"))
 
 			want := []*osmiav1.Row{values(int64Value(1), int64Value(2), int64Value(7), int64Value(70))}
-			cl.checkBoth(t, "SELECT id, shelf, qty, total FROM stock", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "shelf", Type: "REF(public.shelves)"}, {Name: "qty", Type: "INT64"}, {Name: "total", Type: "INT64"}}, want, false)
+			cl.checkBoth(t, "SELECT id, shelf, qty, total FROM stock", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "shelf", Type: "INT64"}, {Name: "qty", Type: "INT64"}, {Name: "total", Type: "INT64"}}, want, false)
 			cl.checkBoth(t, "SELECT id FROM shelves", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(2, 3), false)
 
 			check := func(table, keyType, name, col string) *osmiav1.Row {
@@ -186,7 +186,7 @@ func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 			}{
 				{"EXPLAIN INSERT INTO stock (id, shelf, price, qty) VALUES (1, 2, 20, 3) ON CONFLICT (id) DO NOTHING", []*osmiav1.Row{target}},
 				{"EXPLAIN INSERT INTO stock (id, shelf, price, qty) VALUES (1, 2, 20, 3) ON CONFLICT (id) DO UPDATE SET qty = 1", []*osmiav1.Row{target}},
-				{"EXPLAIN INSERT INTO shelves (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET id = 3", []*osmiav1.Row{check("stock", "REF", "shelf", "shelf")}},
+				{"EXPLAIN INSERT INTO shelves (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET id = 3", []*osmiav1.Row{check("stock", "INDEX", "shelf", "shelf")}},
 			} {
 				cl.checkBoth(t, q.sql, nil, explainColumns, q.want, true)
 			}

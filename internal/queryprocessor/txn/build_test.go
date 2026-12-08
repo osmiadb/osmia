@@ -78,7 +78,7 @@ func (b shapes) Counter(def *catalog.Table, _ []byte) (bool, error) { return def
 // Truncation fails with ErrNewRule when def has more links that point to
 // the table than old.
 func (shapes) Truncation(old, def *catalog.Table) error {
-	if len(def.IncomingLinks) > len(old.IncomingLinks) {
+	if len(def.IncomingTableLinks) > len(old.IncomingTableLinks) {
 		return ErrNewRule
 	}
 	return nil

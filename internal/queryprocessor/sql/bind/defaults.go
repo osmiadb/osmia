@@ -68,9 +68,21 @@ func (b *binder) kept(r *exprRule, name string, check func(sc *scope) (*Expr, er
 // of each column that the expressions of the scope read, as the reads of a
 // table that a statement reads do.
 func rowScope(t *catalog.Table, name string, reads *ColumnSet) *scope {
-	r := &relation{name: name, columns: make([]Column, len(t.Columns)), reads: reads}
+	r := &relation{
+		name:    name,
+		columns: make([]Column, len(t.Columns)),
+		reads:   reads,
+		table:   t,
+		object:  name,
+	}
 	for i, c := range t.Columns {
 		r.columns[i] = Column{Name: c.Name, Type: c.Type}
+	}
+	if len(t.Links) > 0 {
+		r.links = make(map[string]*catalog.Link, len(t.Links))
+		for i := range t.Links {
+			r.links[t.Links[i].Name] = &t.Links[i]
+		}
 	}
 	s := newScope(nil)
 	s.put(r)

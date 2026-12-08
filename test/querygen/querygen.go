@@ -52,7 +52,7 @@ type Schema struct {
 }
 
 // table is a generated table: the primary key id, INT64, columns of other
-// types, and at times the link l, Nullable(REF(t0)), which a query
+// types, and at times the link column l, Nullable(INT64) with LINK l_lnk (l) TO t0, which a query
 // follows with a path: l.<column of t0>.
 type table struct {
 	name string
@@ -128,9 +128,13 @@ func (s *Schema) Create() []string {
 			defs = append(defs, c.name+" "+c.t.String())
 		}
 		if tb.link != nil {
-			defs = append(defs, "l Nullable(REF("+tb.link.name+"))")
+			defs = append(defs, "l_id Nullable(INT64)")
 		}
-		out = append(out, "CREATE TABLE "+tb.name+" ("+strings.Join(defs, ", ")+", PRIMARY KEY (id))")
+		tail := ", PRIMARY KEY (id)"
+		if tb.link != nil {
+			tail += ", LINK l (l_id) TO " + tb.link.name
+		}
+		out = append(out, "CREATE TABLE "+tb.name+" ("+strings.Join(defs, ", ")+tail+")")
 	}
 	return out
 }
@@ -147,7 +151,7 @@ func (s *Schema) Insert() []string {
 			names = append(names, c.name)
 		}
 		if tb.link != nil {
-			names = append(names, "l")
+			names = append(names, "l_id")
 		}
 		rows := make([]string, len(tb.rows))
 		for i, row := range tb.rows {

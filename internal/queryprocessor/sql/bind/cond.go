@@ -362,7 +362,6 @@ func (b *binder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	xs = groupRefs(xs)
 	name := "the operator IN"
 	if e.Not {
 		name = "the operator NOT IN"

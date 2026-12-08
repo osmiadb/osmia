@@ -192,13 +192,6 @@ func tenantKeySpans(t *catalog.Table, kt keyspace.Tenant) ([]keyspace.Span, erro
 		}
 		spans = append(spans, s)
 	}
-	for _, k := range t.RefKeys {
-		s, err := keyspace.IndexEntrySpan(uint64(t.ID), uint64(k.ID), kt.Scope())
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, s)
-	}
 	rowIDMap, err := keyspace.RowIdMapSpan(uint64(t.ID), kt.Scope())
 	if err != nil {
 		return nil, err
@@ -790,8 +783,6 @@ func sizedPayloadSize(t types.Type, v types.Value) int {
 // is not NULL and fits t.
 func appendPayload(dst []byte, t types.Type, v types.Value) []byte {
 	switch t.Kind() {
-	case types.Ref:
-		return appendPayload(dst, t.KeyType(), v)
 	case types.Nominal:
 		return appendPayload(dst, t.ValueType(), v)
 	case types.Bool:
@@ -1028,8 +1019,6 @@ func decodeField(c catalog.Column, null bool, payload []byte) (types.Value, erro
 // the payload that appendPayload appends for a value of t.
 func decodePayload(t types.Type, maxField types.FieldID, b []byte) (types.Value, error) {
 	switch t.Kind() {
-	case types.Ref:
-		return decodePayload(t.KeyType(), maxField, b)
 	case types.Nominal:
 		return decodePayload(t.ValueType(), maxField, b)
 	case types.Bool:

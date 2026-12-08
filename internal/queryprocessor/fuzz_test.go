@@ -90,25 +90,27 @@ func newFuzzHarness(tb testing.TB) *fuzzHarness {
 			"tags Array(STRING), " +
 			"meta Struct(city STRING, rank Nullable(INT64)), " +
 			"attrs Map(STRING, STRING), " +
-			"org Nullable(REF(orgs)), " +
+			"org_id Nullable(INT64), " +
 			"city STRING AS (meta.city) STORED, " +
 			"TENANT KEY (tn), " +
 			"PRIMARY KEY (id), " +
 			"UNIQUE (code), " +
 			"CHECK (score >= 0), " +
 			"INDEX (city), " +
-			"INDEX (tags))"),
+			"INDEX (tags), " +
+			"LINK org (org_id) TO orgs)"),
 		step("CREATE TABLE ledger (" +
 			"tn STRING, " +
 			"id INT64, " +
 			"amt DECIMAL(12, 2), " +
 			"ratio FLOAT64, " +
 			"span INTERVAL, " +
-			"org Nullable(REF(orgs)), " +
+			"org_id Nullable(INT64), " +
 			"TENANT KEY (tn), " +
 			"PRIMARY KEY (id), " +
 			"INDEX (amt), " +
-			"INDEX (ratio))"),
+			"INDEX (ratio), " +
+			"LINK org (org_id) TO orgs)"),
 		step("CREATE APPEND ONLY TABLE events_log (" +
 			"tn STRING, " +
 			"at TIMESTAMP, " +
@@ -139,11 +141,11 @@ func newFuzzHarness(tb testing.TB) *fuzzHarness {
 
 	if _, err := proc.ExecuteTx(ctx, t1, []Step{
 		step("INSERT INTO orgs (tn, id, name) VALUES ('t1', 1, 'acme')"),
-		step("INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org) VALUES " +
+		step("INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES " +
 			"('t1', 1, 'c1', 10, '{\"a\":1,\"b\":\"hi\",\"arr\":[10,20]}', ARRAY['x','y'], STRUCT('Tokyo', 1), MAP['k' => 'v'], 1), " +
 			"('t1', 2, 'c2', 20, '{\"a\":2,\"nested\":{\"flag\":true}}', ARRAY['y','z'], STRUCT('Osaka', NULL), MAP[], NULL), " +
 			"('t1', 5, 'c5', 10, '{\"a\":5,\"b\":\"bye\"}', ARRAY['x'], STRUCT('Tokyo', 2), MAP['k' => 'w'], 1)"),
-		step("INSERT INTO ledger (tn, id, amt, ratio, span, org) VALUES " +
+		step("INSERT INTO ledger (tn, id, amt, ratio, span, org_id) VALUES " +
 			"('t1', 1, -12.50, -0.0e0, INTERVAL '-1 hour', 1), " +
 			"('t1', 2, 0.00, 0.0e0, INTERVAL '0 seconds', NULL), " +
 			"('t1', 3, 12.50, 1.5e0, INTERVAL '30 minutes', 1)"),
@@ -162,9 +164,9 @@ func newFuzzHarness(tb testing.TB) *fuzzHarness {
 
 	if _, err := proc.ExecuteTx(ctx, t2, []Step{
 		step("INSERT INTO orgs (tn, id, name) VALUES ('t2', 2, 'beta')"),
-		step("INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org) VALUES " +
+		step("INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES " +
 			"('t2', 10, 'c10', 30, '{\"a\":3}', ARRAY['z'], STRUCT('Kyoto', 3), MAP['role' => 'admin'], 2)"),
-		step("INSERT INTO ledger (tn, id, amt, ratio, span, org) VALUES " +
+		step("INSERT INTO ledger (tn, id, amt, ratio, span, org_id) VALUES " +
 			"('t2', 10, 42.00, 2.5e0, INTERVAL '10 minutes', 2)"),
 		step("INSERT INTO events_log (tn, at, level, amount) VALUES " +
 			"('t2', TIMESTAMP '2026-12-01T09:02:00Z', 'error', 25)"),
@@ -790,9 +792,9 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"SELECT last_insert_value(items.id)", "t1", nil, 0, ""},
 
 		// DML and DDL: INSERT, UPSERT (ON CONFLICT), UPDATE, DELETE, EMIT, ALTER TABLE, TRUNCATE, PURGE.
-		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org) VALUES ('t1', 3, 'c3', 50, '{}', ARRAY['a'], STRUCT('Nagoya', 2), MAP['m' => 'n'], 1) RETURNING id, city", "t1", nil, 0, ""},
-		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org) VALUES ('t1', 1, 'c1', 99, '{}', ARRAY[], STRUCT('Sapporo', NULL), MAP[], NULL) ON CONFLICT (id) DO UPDATE SET score = excluded.score", "t1", nil, 0, ""},
-		{"INSERT INTO ledger (tn, id, amt, ratio, span, org) VALUES ('t1', 1, 99.95, -0.0e0, INTERVAL '5 minutes', 1) ON CONFLICT (id) DO UPDATE SET amt = excluded.amt, ratio = excluded.ratio RETURNING id, amt, org.name", "t1", nil, 0, ""},
+		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES ('t1', 3, 'c3', 50, '{}', ARRAY['a'], STRUCT('Nagoya', 2), MAP['m' => 'n'], 1) RETURNING id, city", "t1", nil, 0, ""},
+		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES ('t1', 1, 'c1', 99, '{}', ARRAY[], STRUCT('Sapporo', NULL), MAP[], NULL) ON CONFLICT (id) DO UPDATE SET score = excluded.score", "t1", nil, 0, ""},
+		{"INSERT INTO ledger (tn, id, amt, ratio, span, org_id) VALUES ('t1', 1, 99.95, -0.0e0, INTERVAL '5 minutes', 1) ON CONFLICT (id) DO UPDATE SET amt = excluded.amt, ratio = excluded.ratio RETURNING id, amt, org.name", "t1", nil, 0, ""},
 		{"UPDATE items SET score = score + 1, meta = STRUCT('Kobe', 5) WHERE id = 1 RETURNING id, city", "t1", nil, 0, ""},
 		{"DELETE FROM items WHERE id = 2 RETURNING id", "t1", nil, 0, ""},
 		{"INSERT INTO events_log (tn, at, level, amount) VALUES ('t1', TIMESTAMP '2026-12-01T10:00:00Z', 'info', 99)", "t1", nil, 0, ""},
@@ -810,7 +812,7 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"SELECT id FROM items ORDER BY id", "t1", nil, 0, "token-without-page-size"},
 		{"SELECT * FROM no_such_table", "t1", nil, 0, ""},
 		{"SELECT ? + ?", "t1", []byte{2, 0, 0, 0, 0, 0, 0, 0, 1, 6, 1, 'x'}, 0, ""},
-		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org) VALUES ('t1', 4, 'c4', -1, '{}', ARRAY[], STRUCT('Tokyo', NULL), MAP[], NULL)", "t1", nil, 0, ""},
+		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES ('t1', 4, 'c4', -1, '{}', ARRAY[], STRUCT('Tokyo', NULL), MAP[], NULL)", "t1", nil, 0, ""},
 		{"UPDATE events_log SET amount = 1", "t1", nil, 0, ""},
 		{"DELETE FROM events_log", "t1", nil, 0, ""},
 		{"SELECT id FROM items WHERE id = ?", "bad tenant!", []byte{2, 0, 0, 0, 0, 0, 0, 0, 1}, 0, ""},
@@ -1158,9 +1160,9 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	// Seed 3-Store schema across meta, all shards, and ref.
 	if err := cluster.ddl(tb,
 		step("CREATE TABLE f_orgs (id INT64, name STRING, tier INT64, PRIMARY KEY (id), INDEX (tier))"),
-		step("CREATE TABLE f_items (id INT64, code Nullable(STRING), score Nullable(INT64), amt Nullable(DECIMAL(10, 2)), city Nullable(STRING), tags Array(STRING), g Nullable(INT64) AS (CASE WHEN score IS NULL THEN NULL ELSE score * 2 END) STORED, org Nullable(REF(f_orgs)), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city), INDEX (tags))"),
+		step("CREATE TABLE f_items (id INT64, code Nullable(STRING), score Nullable(INT64), amt Nullable(DECIMAL(10, 2)), city Nullable(STRING), tags Array(STRING), g Nullable(INT64) AS (CASE WHEN score IS NULL THEN NULL ELSE score * 2 END) STORED, org_id Nullable(INT64), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city), INDEX (tags), LINK org (org_id) TO f_orgs)"),
 		step("CREATE TABLE f_t_orgs (tn STRING, id INT64, name STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
-		step("CREATE TABLE f_t_items (tn STRING, id INT64, code Nullable(STRING), score Nullable(INT64), city Nullable(STRING), org Nullable(REF(f_t_orgs)), TENANT KEY (tn), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city))"),
+		step("CREATE TABLE f_t_items (tn STRING, id INT64, code Nullable(STRING), score Nullable(INT64), city Nullable(STRING), org_id Nullable(INT64), TENANT KEY (tn), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city), LINK org (org_id) TO f_t_orgs)"),
 		step("CREATE APPEND ONLY TABLE f_ao (at TIMESTAMP, k INT64, s Nullable(STRING), TIME INDEX (at), INDEX (k), INDEX (s))"),
 		step("CREATE APPEND ONLY TABLE f_t_ao (tn STRING, at TIMESTAMP, k INT64, s Nullable(STRING), TENANT KEY (tn), TIME INDEX (at), INDEX (k), INDEX (s))"),
 		step("CREATE STREAM f_stream"),
@@ -1170,7 +1172,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	}
 	if err := cluster.execShared(tb,
 		step("INSERT INTO f_orgs (id, name, tier) VALUES (1, 'alpha', 1), (2, 'beta', 2)"),
-		step("INSERT INTO f_items (id, code, score, amt, city, tags, org) VALUES (1, 'c1', 10, 1.50, 'Tokyo', ARRAY['x','y'], 1), (2, 'c2', 20, -0.50, 'Osaka', ARRAY['y'], 2), (3, NULL, NULL, NULL, NULL, ARRAY[], NULL)"),
+		step("INSERT INTO f_items (id, code, score, amt, city, tags, org_id) VALUES (1, 'c1', 10, 1.50, 'Tokyo', ARRAY['x','y'], 1), (2, 'c2', 20, -0.50, 'Osaka', ARRAY['y'], 2), (3, NULL, NULL, NULL, NULL, ARRAY[], NULL)"),
 		step("INSERT INTO f_ao (at, k, s) VALUES (TIMESTAMP '2026-03-01T00:00:00Z', 1, 'a'), (TIMESTAMP '2026-03-01T00:00:00Z', 2, 'b'), (TIMESTAMP '2026-03-02T00:00:00Z', 3, NULL)"),
 		step("EMIT INTO f_stream TYPE 's_now' PAYLOAD X'01'"),
 		step("EMIT INTO f_stream TYPE 's_sched' PAYLOAD X'02' VISIBLE AFTER INTERVAL '1 hour' NAMED 'f_sh_1'"),
@@ -1180,7 +1182,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	for i, tn := range tenants[:4] {
 		if err := cluster.execTenant(tb, tn,
 			step(fmt.Sprintf("INSERT INTO f_t_orgs (tn, id, name) VALUES ('%s', 1, 'o_%d')", tn, i+1)),
-			step(fmt.Sprintf("INSERT INTO f_t_items (tn, id, code, score, city, org) VALUES ('%s', 1, 'tc1', %d, 'Tokyo', 1), ('%s', 2, 'tc2', %d, 'Osaka', NULL)", tn, (i+1)*10, tn, (i+1)*10+5)),
+			step(fmt.Sprintf("INSERT INTO f_t_items (tn, id, code, score, city, org_id) VALUES ('%s', 1, 'tc1', %d, 'Tokyo', 1), ('%s', 2, 'tc2', %d, 'Osaka', NULL)", tn, (i+1)*10, tn, (i+1)*10+5)),
 			step(fmt.Sprintf("INSERT INTO f_t_ao (tn, at, k, s) VALUES ('%s', TIMESTAMP '2026-03-01T00:00:00Z', %d, 'v%d')", tn, i+1, i+1)),
 			step(fmt.Sprintf("EMIT INTO f_stream TYPE 'tn_ev_%d' PAYLOAD X'03'", i+1)),
 		); err != nil {
@@ -1548,25 +1550,25 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 			case 2: // Shared KV upsert ON CONFLICT (id) or (code).
 				if arg&1 == 0 {
 					_ = cluster.execShared(t, step(fmt.Sprintf(
-						"INSERT INTO f_items (id, code, score, amt, city, tags, org) VALUES (%d, 'fc_%d', %d, 2.25, %s, ARRAY['x'], 1) ON CONFLICT (id) DO UPDATE SET score = excluded.score, city = excluded.city",
+						"INSERT INTO f_items (id, code, score, amt, city, tags, org_id) VALUES (%d, 'fc_%d', %d, 2.25, %s, ARRAY['x'], 1) ON CONFLICT (id) DO UPDATE SET score = excluded.score, city = excluded.city",
 						idVal, idVal, scoreVal, cityVal,
 					)))
 				} else {
 					_ = cluster.execShared(t, step(fmt.Sprintf(
-						"INSERT INTO f_items (id, code, score, amt, city, tags, org) VALUES (%d, 'c1', %d, 1.00, %s, ARRAY['z'], 2) ON CONFLICT (code) DO UPDATE SET score = excluded.score",
+						"INSERT INTO f_items (id, code, score, amt, city, tags, org_id) VALUES (%d, 'c1', %d, 1.00, %s, ARRAY['z'], 2) ON CONFLICT (code) DO UPDATE SET score = excluded.score",
 						idVal+100, scoreVal, cityVal,
 					)))
 				}
 			case 3: // Shared KV PK-moving UPDATE chain inside one Tx.
 				_ = cluster.execShared(t,
-					step(fmt.Sprintf("INSERT INTO f_items (id, code, score, amt, city, tags, org) VALUES (%d, 'mv_%d', %d, 0.00, %s, ARRAY['m'], 1) ON CONFLICT (id) DO NOTHING", idVal+200, idVal, scoreVal, cityVal)),
+					step(fmt.Sprintf("INSERT INTO f_items (id, code, score, amt, city, tags, org_id) VALUES (%d, 'mv_%d', %d, 0.00, %s, ARRAY['m'], 1) ON CONFLICT (id) DO NOTHING", idVal+200, idVal, scoreVal, cityVal)),
 					step(fmt.Sprintf("UPDATE f_items SET id = %d, score = %d WHERE id = %d", idVal+300, scoreVal+5, idVal+200)),
 				)
-			case 4: // Tenant KV INSERT / UPDATE / DELETE (including REF delete attempt).
+			case 4: // Tenant KV INSERT / UPDATE / DELETE (including LINK delete attempt).
 				if arg&1 == 0 {
 					_ = cluster.execTenant(t, tn,
 						step(fmt.Sprintf("INSERT INTO f_t_orgs (tn, id, name) VALUES ('%s', 1, 'org_1') ON CONFLICT (id) DO NOTHING", tn)),
-						step(fmt.Sprintf("INSERT INTO f_t_items (tn, id, code, score, city, org) VALUES ('%s', %d, 'tc_%d', %d, %s, 1) ON CONFLICT (id) DO UPDATE SET score = excluded.score", tn, idVal, idVal, scoreVal, cityVal)),
+						step(fmt.Sprintf("INSERT INTO f_t_items (tn, id, code, score, city, org_id) VALUES ('%s', %d, 'tc_%d', %d, %s, 1) ON CONFLICT (id) DO UPDATE SET score = excluded.score", tn, idVal, idVal, scoreVal, cityVal)),
 					)
 				} else {
 					_ = cluster.execTenant(t, tn, step("DELETE FROM f_t_orgs WHERE id = 1"))

@@ -218,7 +218,9 @@ func (r *oneScan) Keep(_ *Subquery, build func(hold func(size int) error) (any, 
 }
 
 // Follow finds no row: the tests of oneScan follow no path.
-func (r *oneScan) Follow(*Path, types.Value) ([]types.Value, bool, error) { return nil, false, nil }
+func (r *oneScan) Follow(*Path, []types.Value, string) ([]types.Value, bool, error) {
+	return nil, false, nil
+}
 
 // A subquery reads the row of the query level that encloses it by the
 // names of that level, after the names of its own FROM, and the rows of
@@ -418,10 +420,12 @@ func TestOrderByReadsTheRowsOfTheResultWhenAStepSaysSo(t *testing.T) {
 		}
 		return r
 	}
-	if _, _, err := second.resolve(ref("t", "id")); reasonOf(err) != reasons.ObjectNotFound {
+	if _, _, _, _, err := second.resolveMember(ref("t", "id")); reasonOf(err) != reasons.ObjectNotFound {
 		t.Errorf("the sibling scope resolves t.id: %v, want OBJECT_NOT_FOUND", err)
 	}
-	if x, _, err := second.resolve(ref("o", "name")); err != nil || !x.Deps.Outer || first.level.outer != (Deps{Items: 1}) {
+	if defScope, lvl, m, _, err := second.resolveMember(ref("o", "name")); err != nil {
+		t.Errorf("the sibling scope resolves o.name: %v", err)
+	} else if x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, 0); err != nil || !x.Deps.Outer || first.level.outer != (Deps{Items: 1}) {
 		t.Errorf("the sibling scope resolves o.name to %+v, %v, and the level reads %+v; want a column of the level outside, and its first item", x, err, first.level.outer)
 	}
 }

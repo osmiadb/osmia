@@ -142,7 +142,7 @@ func TestCreateAppendOnlyTableChecksItsDeclarations(t *testing.T) {
 				{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, id INT64, TIME INDEX (at), PRIMARY KEY (id))", invalidRequest},
 				{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, id INT64, TIME INDEX (at), UNIQUE (id))", invalidRequest},
 				{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, n INT64 AUTO_INCREMENT, TIME INDEX (at))", invalidRequest},
-				{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, p REF(products), TIME INDEX (at))", invalidRequest},
+				{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, p INT64, TIME INDEX (at), LINK p_link (p) TO products)", invalidRequest},
 				{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, memo STRING TTL at + INTERVAL '30 days' SET '', TIME INDEX (at))", invalidRequest},
 				{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, b BOOL, TIME INDEX (at), INDEX (b))", invalidRequest},
 				{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, tags Array(STRING), TIME INDEX (at), INDEX (tags))", invalidRequest},
@@ -160,7 +160,7 @@ func TestCreateAppendOnlyTableChecksItsDeclarations(t *testing.T) {
 				cl.execDDLFails(t, tc.want, sqlStep(tc.sql))
 			}
 			cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE facts (at TIMESTAMP, n INT64, TIME INDEX (at)) TTL at + INTERVAL '1 day'"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE refs (id INT64, f REF(facts), PRIMARY KEY (id))"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE refs (id INT64, f TIMESTAMP, PRIMARY KEY (id), LINK f_link (f) TO facts)"))
 			cl.checkBoth(t, "SELECT table_name, table_kind, time_index_column, ttl_interval FROM system.tables ORDER BY table_name", nil,
 				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "table_kind", Type: "STRING"}, {Name: "time_index_column", Type: "Nullable(STRING)"}, {Name: "ttl_interval", Type: "Nullable(INTERVAL)"}},
 				[]*osmiav1.Row{

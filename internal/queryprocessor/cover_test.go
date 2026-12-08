@@ -117,7 +117,7 @@ func TestACoveringReadOfATenantIDThatNoValueHasReadsNoRow(t *testing.T) {
 	}
 }
 
-// A read by the automatic index of a REF column gives the values of the REF
+// A read by the automatic index of a LINK gives the values of the LINK
 // column, and of the primary key, from the keys of the index, without the
 // rows: it reads no key of a row, and returns the values of a read that
 // returns whole rows.
@@ -125,17 +125,17 @@ func TestAReadByTheIndexOfALinkGivesItsValuesWithoutTheRows(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l,
 		step("CREATE TABLE customers (id INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE orders (id INT64, customer REF(customers), total INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE orders (id INT64, customer_id INT64, total INT64, PRIMARY KEY (id), LINK customer (customer_id) TO customers)"),
 	)
 	batch(t, l,
 		step("INSERT INTO customers (id) VALUES (1), (2), (3)"),
-		step("INSERT INTO orders (id, customer, total) VALUES (10, 1, 5), (11, 2, 6), (12, 1, 7), (13, 3, 8), (14, 2, 9)"),
+		step("INSERT INTO orders (id, customer_id, total) VALUES (10, 1, 5), (11, 2, 6), (12, 1, 7), (13, 3, 8), (14, 2, 9)"),
 	)
 	tab := tableOf(t, l, "orders")
 	for _, c := range []struct{ covered, whole string }{
-		{"SELECT customer FROM orders WHERE customer = 1", "SELECT customer, total FROM orders WHERE customer = 1"},
-		{"SELECT id, customer FROM orders WHERE customer IN (1, 3)", "SELECT id, customer, total FROM orders WHERE customer IN (1, 3)"},
-		{"SELECT count(*) FROM orders WHERE customer IN (2, 3)", "SELECT count(*), max(total) FROM orders WHERE customer IN (2, 3)"},
+		{"SELECT customer_id FROM orders WHERE customer_id = 1", "SELECT customer_id, total FROM orders WHERE customer_id = 1"},
+		{"SELECT id, customer_id FROM orders WHERE customer_id IN (1, 3)", "SELECT id, customer_id, total FROM orders WHERE customer_id IN (1, 3)"},
+		{"SELECT count(*) FROM orders WHERE customer_id IN (2, 3)", "SELECT count(*), max(total) FROM orders WHERE customer_id IN (2, 3)"},
 	} {
 		tx := begin(t, l)
 		covered := runIn(t, tx, step(c.covered))[0].Rows

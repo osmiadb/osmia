@@ -727,14 +727,14 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 			t.Fatalf("Branch 4a batch retry def_col = %v, want 555", got4a.Rows)
 		}
 
-		// Branch 4b: ErrNewRule (concurrent CREATE TABLE with REF(kv_ba) adds a new
+		// Branch 4b: ErrNewRule (concurrent CREATE TABLE with LINK to kv_ba adds a new
 		// link rule onto kv_ba while interactive tx deletes a row from kv_ba ->
 		// BuildAgain returns ErrNewRule -> DefinitionChanged -> TX_CONFLICT).
 		err = p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(step("DELETE FROM kv_ba WHERE id = 1")); err != nil {
 				return Rollback, err
 			}
-			batch(t, p, step("CREATE TABLE kv_ba_child (id INT64, parent REF(kv_ba), PRIMARY KEY (id))"))
+			batch(t, p, step("CREATE TABLE kv_ba_child (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO kv_ba)"))
 			return Commit, nil
 		})
 		if errorReason(err) != reasons.TxConflict {

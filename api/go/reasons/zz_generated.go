@@ -228,7 +228,7 @@ var errorTable = [...]errorEntry{
 		reason:   "REFERENCE_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
 		retry:    RetryNever,
-		metadata: []MetadataField{MetadataTable, MetadataColumn, MetadataLink},
+		metadata: []MetadataField{MetadataTable, MetadataLink},
 	},
 	{
 		reason:   "DEPENDENTS_EXIST",
@@ -400,7 +400,7 @@ var fieldTable = [...]fieldEntry{
 	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "definition", "catalog", "writes", "read_record", "transactions_in_progress"}},
 	{name: "jobId"},
 	{name: "sqlOffset"},
-	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "REF", "TIME_INDEX", "EVENT_NAME"}},
+	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "TIME_INDEX", "EVENT_NAME"}},
 	{name: "keyName"},
 	{name: "rangeColumns"},
 	{name: "path"},

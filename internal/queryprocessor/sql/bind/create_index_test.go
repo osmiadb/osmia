@@ -62,15 +62,16 @@ func TestCreateTableInlineIndexes(t *testing.T) {
 		}
 	}
 
-	// Valid: REF column leading a composite PK has no automatic RefKey, so INDEX is allowed.
+	// Valid: LINK column leading a composite PK has no automatic index, so INDEX is allowed.
 	if _, err := bindSQL(`CREATE TABLE lines (
-		item REF(t),
+		item_id INT64,
 		line_no INT64,
-		PRIMARY KEY (item, line_no),
-		INDEX (item),
+		PRIMARY KEY (item_id, line_no),
+		LINK item (item_id) TO t,
+		INDEX (item_id),
 		INDEX (line_no)
 	)`); err != nil {
-		t.Fatalf("bind composite PK starting with REF and INDEX: %v", err)
+		t.Fatalf("bind composite PK starting with LINK and INDEX: %v", err)
 	}
 
 	// Missing column gives OBJECT_NOT_FOUND with objectType=column.
@@ -99,15 +100,14 @@ func TestCreateTableInlineIndexes(t *testing.T) {
 		{"Array(Map) column", `CREATE TABLE bad (id INT64, am Array(Map(STRING, INT64)), PRIMARY KEY (id), INDEX (am))`},
 		{"duplicate INDEX on same column", `CREATE TABLE bad (id INT64, s STRING, PRIMARY KEY (id), INDEX (s), INDEX (s))`},
 		{"sole column of single-column PRIMARY KEY", `CREATE TABLE bad (id INT64, PRIMARY KEY (id), INDEX (id))`},
-		{"REF column owning automatic RefKey", `CREATE TABLE bad (id INT64, item REF(t), PRIMARY KEY (id), INDEX (item))`},
 	} {
 		if _, err := bindSQL(tc.sql); reasonOf(err) != reasons.InvalidRequest {
 			t.Errorf("%s: err = %v, want INVALID_REQUEST", tc.name, err)
 		}
 	}
 
-	// Exact 64-index+unique+refkey limit: 64 passes, 65 fails with INVALID_VALUE.
-	buildLimitSQL := func(nIndexes, nUniques, nRefs int) string {
+	// Exact 64-index+unique limit (including LINK auto-indexes): 64 passes, 65 fails with INVALID_VALUE.
+	buildLimitSQL := func(nIndexes, nUniques, nLinks int) string {
 		var parts []string
 		parts = append(parts, "id INT64")
 		for i := range nIndexes {
@@ -116,8 +116,8 @@ func TestCreateTableInlineIndexes(t *testing.T) {
 		for i := range nUniques {
 			parts = append(parts, fmt.Sprintf("u%d INT64", i))
 		}
-		for i := range nRefs {
-			parts = append(parts, fmt.Sprintf("r%d REF(t)", i))
+		for i := range nLinks {
+			parts = append(parts, fmt.Sprintf("r%d INT64", i))
 		}
 		parts = append(parts, "PRIMARY KEY (id)")
 		for i := range nIndexes {
@@ -126,13 +126,16 @@ func TestCreateTableInlineIndexes(t *testing.T) {
 		for i := range nUniques {
 			parts = append(parts, fmt.Sprintf("UNIQUE (u%d)", i))
 		}
+		for i := range nLinks {
+			parts = append(parts, fmt.Sprintf("LINK lk%d (r%d) TO t", i, i))
+		}
 		return "CREATE TABLE lim (" + strings.Join(parts, ", ") + ")"
 	}
 	if _, err := bindSQL(buildLimitSQL(60, 2, 2)); err != nil {
-		t.Fatalf("64 entry sets (60 INDEX + 2 UNIQUE + 2 REF) failed: %v", err)
+		t.Fatalf("64 entry sets (60 INDEX + 2 UNIQUE + 2 LINK auto-index) failed: %v", err)
 	}
 	if _, err := bindSQL(buildLimitSQL(61, 2, 2)); reasonOf(err) != reasons.InvalidValue {
-		t.Errorf("65 entry sets (61 INDEX + 2 UNIQUE + 2 REF) = %v, want INVALID_VALUE", err)
+		t.Errorf("65 entry sets (61 INDEX + 2 UNIQUE + 2 LINK auto-index) = %v, want INVALID_VALUE", err)
 	}
 }
 

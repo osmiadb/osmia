@@ -104,9 +104,6 @@ func (r *run) appendRow(p *plan.Insert, values []types.Value, env *bind.Env) (ac
 	if err != nil {
 		return access.AppendRow{}, err
 	}
-	for i, v := range row {
-		row[i] = v.WithoutTenant()
-	}
 	for _, g := range p.Generated {
 		v, err := g.Value.Eval(row, env)
 		if err != nil {

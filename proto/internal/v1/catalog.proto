@@ -10,10 +10,10 @@ package internal.v1;
 // Descriptor is the value of a descriptor key: the definition of one object.
 // The key holds the ID of the object, so the value does not. The name of the
 // object is in a name key. A descriptor holds the names of other objects
-// only where a link between two tables is: the type of a REF column has the
-// name of the table that it points to, and the table that it points to has
-// the name of the table of the column. A Consumer has the name of its Stream,
-// and a Stream has the names of its Consumers.
+// only where a link between two tables is: a table-level LINK holds the
+// target table name, and the target table holds the incoming table links.
+// A Consumer has the name of its Stream, and a Stream has the names of its
+// Consumers.
 //
 // A build that finds a kind that it does not know refuses the value.
 message Descriptor {
@@ -86,18 +86,10 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   repeated CheckDescriptor checks = 10;
-  // The keys of the REF columns whose values the primary key does not
-  // begin with, in the order of their IDs. Each has an entry for each row.
-  //
-  // Skip: as tenant_column_id.
-  repeated RefKeyDescriptor ref_keys = 11;
-  // The REF columns of the tables that point to this table, in the order of
-  // the IDs of their tables, and then of their columns.
-  //
-  // Skip: as tenant_column_id.
-  repeated IncomingLink incoming_links = 12;
+  reserved 11, 12;
+  reserved "ref_keys", "incoming_links";
   // Whether the table is an Append-Only table. Its rows are in the Columnar
-  // Store. It has no primary key, no unique constraint, no REF column, and
+  // Store. It has no primary key, no unique constraint, no LINK, and
   // no AUTO_INCREMENT column, and nothing points to it.
   //
   // Skip: as tenant_column_id.
@@ -263,31 +255,6 @@ enum StreamOnFull {
   STREAM_ON_FULL_DROP_OLDEST = 2;
 }
 
-// RefKeyDescriptor is the key of a REF column: the entries of the values of
-// the column. Its entries are entries of the kind of the entries of an
-// index, with the ID of the key in the place of the ID of an index, so the
-// key takes its ID from the IDs of the indexes of its table.
-message RefKeyDescriptor {
-  // The ID of the key in its table. It is 1 or more.
-  uint32 index_id = 1;
-  uint32 column_id = 2;
-  // The version of the encoding of the keys of the entries. A build that
-  // does not know the version refuses the descriptor.
-  uint32 key_version = 3;
-}
-
-// IncomingLink is a REF column of a table that points to the table of the
-// descriptor.
-message IncomingLink {
-  // The object ID of the table of the column. It is the ID of the table of
-  // the descriptor for a column that points to its own table.
-  uint64 table_id = 1;
-  uint32 column_id = 2;
-  // The name of the table of the column, with its namespace, such as
-  // "public.invoices".
-  string table_name = 3;
-}
-
 // ColumnDescriptor is the definition of one column of a table.
 message ColumnDescriptor {
   // The ID of the column in its table. It is 1 or more.
@@ -410,14 +377,8 @@ message ColumnType {
   //
   // Skip: as precision.
   repeated StructField fields = 8;
-  // The object ID of the table that a REF points to, and its name with its
-  // namespace, such as "public.customers". element is the type of the
-  // primary key of that table.
-  //
-  // Skip: as precision.
-  uint64 ref_table_id = 9;
-  // Skip: as precision.
-  string ref_table_name = 10;
+  reserved 9, 10;
+  reserved "ref_table_id", "ref_table_name";
   // The object ID, namespace name, and type name of a nominal scalar type.
   // element holds the underlying ordered scalar ColumnType.
   //
@@ -456,7 +417,8 @@ enum TypeKind {
   TYPE_KIND_ARRAY = 13;
   TYPE_KIND_STRUCT = 14;
   TYPE_KIND_MAP = 15;
-  TYPE_KIND_REF = 16;
+  reserved 16;
+  reserved "TYPE_KIND_REF";
   TYPE_KIND_NOMINAL = 17;
 }
 

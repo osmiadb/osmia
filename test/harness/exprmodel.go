@@ -3,6 +3,7 @@ package harness
 import (
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -128,25 +129,9 @@ type rowScope struct {
 	row  []Value
 }
 
-// value returns the value of the column at pos of the row of r. In a
-// statement that reads the rows of every tenant, everyTenant is true, and a
-// value that names a row of a tenant has the tenant ID of the row: the
-// value of the primary key of one column, or of a link, of a row of a table
-// with a tenant column.
-func (r *rowScope) value(pos int, everyTenant bool) Value {
-	v := r.row[pos]
-	if !everyTenant || !r.t.HasTenant() || v.isNull() {
-		return v
-	}
-	c := r.t.Columns[pos]
-	key := len(r.t.PrimaryKey.Columns) == 1 && r.t.PrimaryKey.Columns[0] == c.ID
-	if !c.IsLink() && !key {
-		return v
-	}
-	if at, ok := r.t.ColumnIndex(r.t.TenantColumn); ok {
-		v.tenant, _ = tenantOf(r.row[at])
-	}
-	return v
+// value returns the value of the column at pos of the row of r.
+func (r *rowScope) value(pos int, _ bool) Value {
+	return r.row[pos]
 }
 
 // volatile gives the values of NOW() and uuidv7(), which the checks cannot
@@ -466,63 +451,114 @@ func typedLiteral(kind syntax.TypeKind, text string) (outcome, error) {
 
 // column returns the value of the column reference e: a column of a FROM
 // item of the innermost level that has one with the name, a field of a
-// Struct of that column, or the end of a path that begins at a link of the
-// column. In a statement that reads the rows of every tenant, a value that
-// names a row of a tenant has the tenant ID of its row, as rowScope.value
-// gives it.
+// Struct of that column, or the end of a path that begins at a LINK of the
+// table.
 //
-// A step of a path from a link reads the row of the target of the link that
-// the value names, in the tenant of the row of the link, and gives its
-// column of the name. The last step to the column of the primary key of the
-// target reads no row, and gives the value of the link. After a NULL link,
-// each step gives NULL. A link that names no row fails with
-// REFERENCE_VIOLATION.
+// A step of a path from a LINK reads the row of the target of the link that
+// the constituent column values name, in the tenant of the row of the link,
+// and gives its column or next link of the name. The last step to a primary
+// key column of the target reads no row, and gives the value of the
+// corresponding constituent column (or NULL if any constituent column is NULL).
+// After an unset (NULL) link, each step gives NULL. A link that names no row
+// fails with REFERENCE_VIOLATION.
 func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 	if ev.frame == nil {
 		return outcome{}, notRunForm("a column reference without a table")
 	}
-	r, pos, names, err := ev.frame.lookup(e)
+	r, pos, lnk, names, err := ev.frame.lookup(e)
 	if err != nil {
 		return outcome{}, err
 	}
-	o := give(r.value(pos, ev.everyTenant), r.t.Columns[pos].Type.ValueType())
+	if lnk == nil {
+		o := give(r.value(pos, ev.everyTenant), r.t.Columns[pos].Type.ValueType())
+		for _, name := range names {
+			if o, err = field(o, name); err != nil {
+				return outcome{}, err
+			}
+		}
+		return o, nil
+	}
+	if len(names) == 0 {
+		return outcome{}, notRunForm("bare link %s without a target column", lnk.Name)
+	}
+	if ev.queries == nil {
+		return outcome{}, notRunForm("a path outside a statement on a state")
+	}
 	nullable := false
+	cur := r
+	var o outcome
 	for k, name := range names {
-		if r == nil || !r.t.Columns[pos].IsLink() {
-			// The fields of a Struct, which a NULL Struct gives as NULL.
-			r = nil
+		if lnk == nil {
 			if o, err = field(o, name); err != nil {
 				return outcome{}, err
 			}
 			continue
 		}
-		link := r.t.Columns[pos]
-		if ev.queries == nil {
-			return outcome{}, notRunForm("a path outside a statement on a state")
+		vals := make([]Value, len(lnk.Columns))
+		anyNull := false
+		for i, colID := range lnk.Columns {
+			colIdx, ok := cur.t.ColumnIndex(colID)
+			if !ok {
+				return outcome{}, notRunForm("link %s column %d not found", lnk.Name, colID)
+			}
+			col := cur.t.Columns[colIdx]
+			nullable = nullable || col.Type.Nullable()
+			vals[i] = cur.value(colIdx, ev.everyTenant)
+			if vals[i].isNull() {
+				anyNull = true
+			}
 		}
-		target, err := ev.queries.table(strings.TrimPrefix(link.Type.Target().Name, catalog.PublicName+"."))
+		target, err := ev.queries.table(strings.TrimPrefix(lnk.TargetName, catalog.PublicName+"."))
 		if err != nil {
 			return outcome{}, err
 		}
+		if nextLnk, isNextLink := target.t.LinkByName(name); isNextLink {
+			if k == len(names)-1 {
+				return outcome{}, notRunForm("bare link %s without a target column", name)
+			}
+			if anyNull {
+				t, err := ev.resolvePathType(target.t, &nextLnk, names[k+1:], nullable)
+				if err != nil {
+					return outcome{}, err
+				}
+				return give(nullOf(t), t), nil
+			}
+			tn, _ := rowTenant(cur.t, cur.row)
+			key, err := refKey(target.t, tn, vals)
+			if err != nil {
+				return outcome{}, err
+			}
+			row, found := target.rowOf(key)
+			if !found {
+				t, err := ev.resolvePathType(target.t, &nextLnk, names[k+1:], nullable)
+				if err != nil {
+					return outcome{}, err
+				}
+				return fail(t, failReference), nil
+			}
+			cur = &rowScope{t: target.t, row: row}
+			nl := nextLnk
+			lnk = &nl
+			continue
+		}
 		at, ok := target.t.ColumnIndexByName(name)
 		if !ok {
-			return outcome{}, notRunForm("the path to %s, which is no column of the table %s", name, link.Type.Target().Name)
+			return outcome{}, notRunForm("the path to %s, which is no column of the table %s", name, lnk.TargetName)
 		}
-		nullable = nullable || link.Type.Nullable()
 		t := target.t.Columns[at].Type.ValueType()
 		if nullable {
 			t = orNull(t)
 		}
-		switch {
-		case !o.ok:
-			return withType(o, t), nil
-		case o.v.isNull():
-			return give(nullOf(t), t), nil
-		case k == len(names)-1 && len(target.t.PrimaryKey.Columns) == 1 && target.t.PrimaryKey.Columns[0] == target.t.Columns[at].ID:
-			return withType(o, t), nil
+		if anyNull {
+			o = give(nullOf(t), t)
+			lnk = nil
+			continue
 		}
-		tn, _ := rowTenant(r.t, r.row)
-		key, err := refKey(target.t, tn, o.v)
+		if pkPos := slices.Index(target.t.PrimaryKey.Columns, target.t.Columns[at].ID); k == len(names)-1 && pkPos >= 0 && pkPos < len(vals) {
+			return give(vals[pkPos], t), nil
+		}
+		tn, _ := rowTenant(cur.t, cur.row)
+		key, err := refKey(target.t, tn, vals)
 		if err != nil {
 			return outcome{}, err
 		}
@@ -530,18 +566,71 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 		if !found {
 			return fail(t, failReference), nil
 		}
-		r, pos = &rowScope{t: target.t, row: row}, at
-		o = give(r.value(at, ev.everyTenant), t)
+		cur = &rowScope{t: target.t, row: row}
+		o = give(cur.value(at, ev.everyTenant), t)
+		lnk = nil
 	}
 	return o, nil
+}
+
+// resolvePathType resolves the final result type of a path starting at lnk on
+// table src and continuing through names, given whether any earlier hop was nullable.
+func (ev *evaluator) resolvePathType(src *catalog.Table, lnk *catalog.Link, names []string, nullable bool) (types.Type, error) {
+	cur := src
+	curLink := lnk
+	var t types.Type
+	for k, name := range names {
+		if curLink == nil {
+			if t.Kind() != types.Struct {
+				return types.Type{}, notRunForm("field %s on non-Struct %s", name, t)
+			}
+			idx := slices.IndexFunc(t.Fields(), func(f types.Field) bool { return f.Name == name })
+			if idx < 0 {
+				return types.Type{}, notRunForm("Struct %s has no field %s", t, name)
+			}
+			t = t.Fields()[idx].Type.ValueType()
+			if nullable {
+				t = orNull(t)
+			}
+			continue
+		}
+		for _, colID := range curLink.Columns {
+			if colIdx, ok := cur.ColumnIndex(colID); ok && cur.Columns[colIdx].Type.Nullable() {
+				nullable = true
+			}
+		}
+		target, err := ev.queries.table(strings.TrimPrefix(curLink.TargetName, catalog.PublicName+"."))
+		if err != nil {
+			return types.Type{}, err
+		}
+		if nextLnk, ok := target.t.LinkByName(name); ok {
+			if k == len(names)-1 {
+				return types.Type{}, notRunForm("bare link %s without a target column", name)
+			}
+			cur = target.t
+			nl := nextLnk
+			curLink = &nl
+			continue
+		}
+		at, ok := target.t.ColumnIndexByName(name)
+		if !ok {
+			return types.Type{}, notRunForm("the path to %s, which is no column of the table %s", name, curLink.TargetName)
+		}
+		t = target.t.Columns[at].Type.ValueType()
+		if nullable {
+			t = orNull(t)
+		}
+		curLink = nil
+	}
+	return t, nil
 }
 
 // resolveColumn returns the position in the table t of the column of the
 // column reference e, and the names of the fields after it, in a statement
 // that names t name, as rowScope.match finds them.
 func resolveColumn(t *catalog.Table, name string, e *syntax.ColumnRef) (int, []string, error) {
-	i, fields, ok, err := (&rowScope{t: t, name: name}).match(e)
-	if err == nil && !ok {
+	i, lnk, fields, ok, err := (&rowScope{t: t, name: name}).match(e)
+	if err == nil && (!ok || lnk != nil) {
 		err = fmt.Errorf("%w %s", errNoColumn, refText(e))
 	}
 	return i, fields, err

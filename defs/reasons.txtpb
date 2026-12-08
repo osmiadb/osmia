@@ -64,7 +64,7 @@ errors {
 errors {
   name: "REFERENCE_VIOLATION"
   code: FAILED_PRECONDITION
-  situation: "A value of a `REF` column names a row that does not exist"
+  situation: "A `LINK` names a row that does not exist"
   retry: RETRY_NEVER
 }
 errors {
@@ -297,7 +297,6 @@ metadata_fields {
   name: "column"
   description: "The name of the column"
   reasons: "NOT_NULL_VIOLATION"
-  reasons: "REFERENCE_VIOLATION"
 }
 metadata_fields {
   name: "link"
@@ -340,13 +339,12 @@ metadata_fields {
   values: "PRIMARY_KEY"
   values: "UNIQUE"
   values: "INDEX"
-  values: "REF"
   values: "TIME_INDEX"
   values: "EVENT_NAME"
 }
 metadata_fields {
   name: "keyName"
-  description: "The name of the unique constraint, the index, or the `REF` column whose key the read that conflicted used, as the column `key_name` of `EXPLAIN` shows it"
+  description: "The name of the unique constraint or the index whose key the read that conflicted used, as the column `key_name` of `EXPLAIN` shows it"
   reasons: "TX_CONFLICT"
 }
 metadata_fields {

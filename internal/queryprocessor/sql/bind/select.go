@@ -83,11 +83,6 @@ func (b *binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []
 func (b *binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target bool, deferred *syntax.Param, err error) {
 	if sc.level != nil && col < len(sc.level.targets) {
 		x, err = b.compileAs(e, sc, expect{t: sc.level.targets[col]})
-		if ref, ok := refOf(sc.level.targets[col]); ok && err == nil {
-			if y := asRef(ref, x); y != nil {
-				x = y
-			}
-		}
 		return x, true, nil, err
 	}
 	if p, ok := e.(*syntax.Param); ok {

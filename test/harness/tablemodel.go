@@ -64,13 +64,18 @@ type tableRules struct {
 	checks []checkRule
 	// uniques holds the positions of the columns of each unique constraint.
 	uniques [][]int
-	// links are the positions of the links.
-	links []int
+	// links are the table-level LINKs and their constituent column positions.
+	links []linkRule
 	// auto are the positions of the AUTO_INCREMENT columns.
 	auto []int
-	// entries says that the table has entries: an index, a unique
-	// constraint, or a key of a link.
+	// entries says that the table has entries: an index or a unique constraint.
 	entries bool
+}
+
+// linkRule is a table-level LINK with the positions of its constituent columns.
+type linkRule struct {
+	link catalog.Link
+	pos  []int
 }
 
 // checkRule is a CHECK constraint: its name and its condition.
@@ -85,7 +90,7 @@ func (m *txModel) rulesOf(t *catalog.Table) (*tableRules, error) {
 	if r, ok := m.rules[t]; ok {
 		return r, nil
 	}
-	r := &tableRules{t: t, generated: map[int]syntax.Expr{}, defaults: map[int]syntax.Expr{}, entries: len(t.Indexes)+len(t.Uniques)+len(t.RefKeys) > 0}
+	r := &tableRules{t: t, generated: map[int]syntax.Expr{}, defaults: map[int]syntax.Expr{}, entries: len(t.Indexes)+len(t.Uniques) > 0}
 	for i, c := range t.Columns {
 		if c.Generated != nil {
 			e, err := syntax.ParseExpression(c.Generated.SQL)
@@ -104,9 +109,17 @@ func (m *txModel) rulesOf(t *catalog.Table) (*tableRules, error) {
 		if c.AutoIncrement {
 			r.auto = append(r.auto, i)
 		}
-		if c.IsLink() {
-			r.links = append(r.links, i)
+	}
+	for _, lnk := range t.Links {
+		var pos []int
+		for _, id := range lnk.Columns {
+			i, ok := t.ColumnIndex(id)
+			if !ok {
+				return nil, fmt.Errorf("the link %s of the table %d has the column ID %d, which the table does not have", lnk.Name, t.ID, id)
+			}
+			pos = append(pos, i)
 		}
+		r.links = append(r.links, linkRule{link: lnk, pos: pos})
 	}
 	for _, ck := range t.Checks {
 		e, err := syntax.ParseExpression(ck.Condition.SQL)
@@ -349,12 +362,23 @@ func (b *batchRun) applyRules(t *catalog.Table, changes []rowChange) (failures, 
 	}
 	for _, ch := range changes {
 		if ch.new != nil {
-			for _, pos := range r.links {
-				v := ch.new[pos]
-				if v.isNull() || ch.old != nil && sameValue(ch.old[pos], v) {
+			for _, lr := range r.links {
+				anyNull := false
+				unchanged := ch.old != nil
+				for _, pos := range lr.pos {
+					v := ch.new[pos]
+					if v.isNull() {
+						anyNull = true
+						break
+					}
+					if unchanged && !sameValue(ch.old[pos], v) {
+						unchanged = false
+					}
+				}
+				if anyNull || unchanged {
 					continue
 				}
-				found, err := b.named(t, pos, ch.new)
+				found, err := b.named(t, lr, ch.new)
 				if err != nil {
 					return 0, err
 				}
@@ -424,22 +448,25 @@ func (b *batchRun) uniqueFails(t *catalog.Table, r *tableRules) (failures, error
 	return 0, nil
 }
 
-// targetOf returns the target of the link at pos of t on the state of the
-// batch.
-func (b *batchRun) targetOf(t *catalog.Table, pos int) (*catalog.Table, error) {
-	name := strings.TrimPrefix(t.Columns[pos].Type.Target().Name, catalog.PublicName+".")
+// targetOf returns the target of the link lr on the state of the batch.
+func (b *batchRun) targetOf(lnk catalog.Link) (*catalog.Table, error) {
+	name := strings.TrimPrefix(lnk.TargetName, catalog.PublicName+".")
 	return b.table(name)
 }
 
-// named reports whether the link at pos of the row row of t names a row of
+// named reports whether the link lr of the row row of t names a row of
 // its target, in the tenant of the row, on the state of the batch.
-func (b *batchRun) named(t *catalog.Table, pos int, row []Value) (bool, error) {
-	target, err := b.targetOf(t, pos)
+func (b *batchRun) named(t *catalog.Table, lr linkRule, row []Value) (bool, error) {
+	target, err := b.targetOf(lr.link)
 	if err != nil {
 		return false, err
 	}
 	tn, _ := rowTenant(t, row)
-	key, err := refKey(target, tn, row[pos])
+	vals := make([]Value, len(lr.pos))
+	for i, pos := range lr.pos {
+		vals[i] = row[pos]
+	}
+	key, err := refKey(target, tn, vals)
 	if err != nil {
 		return false, err
 	}
@@ -447,13 +474,12 @@ func (b *batchRun) named(t *catalog.Table, pos int, row []Value) (bool, error) {
 }
 
 // refKey returns the text of the key, as rowKey returns it, of the row of
-// target that the value v of a link names in the tenant tn.
-func refKey(target *catalog.Table, tn string, v Value) (string, error) {
-	if len(target.PrimaryKey.Columns) != 1 {
-		return "", fmt.Errorf("the target %d of a link has a primary key of %d columns", target.ID, len(target.PrimaryKey.Columns))
+// target that the values vs of a link name in the tenant tn.
+func refKey(target *catalog.Table, tn string, vs []Value) (string, error) {
+	if len(target.PrimaryKey.Columns) != len(vs) {
+		return "", fmt.Errorf("the target %d of a link has a primary key of %d columns, got %d", target.ID, len(target.PrimaryKey.Columns), len(vs))
 	}
-	v.tenant = ""
-	key := []Value{v}
+	key := make([]Value, 0, len(vs)+1)
 	if target.HasTenant() {
 		pos, ok := target.ColumnIndex(target.TenantColumn)
 		if !ok {
@@ -463,7 +489,11 @@ func refKey(target *catalog.Table, tn string, v Value) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		key = []Value{tv, v}
+		key = append(key, tv)
+	}
+	for _, v := range vs {
+		v.tenant = ""
+		key = append(key, v)
 	}
 	text, err := json.Marshal(key)
 	return string(text), err
@@ -483,20 +513,41 @@ func (b *batchRun) dependents(t *catalog.Table, old []Value) (failures, error) {
 		if b.dropped(child) {
 			continue
 		}
-		for pos, c := range child.Columns {
-			if !c.IsLink() || catalog.ObjectID(c.Type.Target().ID) != t.ID {
+		for _, lnk := range child.Links {
+			if lnk.TargetTable != t.ID {
+				continue
+			}
+			positions := make([]int, len(lnk.Columns))
+			ok := true
+			for i, colID := range lnk.Columns {
+				p, found := child.ColumnIndex(colID)
+				if !found {
+					ok = false
+					break
+				}
+				positions[i] = p
+			}
+			if !ok {
 				continue
 			}
 			for _, kr := range b.rowsOf(child, "") {
-				v := kr.row[pos]
-				if v.isNull() {
+				vals := make([]Value, len(positions))
+				anyNull := false
+				for i, p := range positions {
+					if kr.row[p].isNull() {
+						anyNull = true
+						break
+					}
+					vals[i] = kr.row[p]
+				}
+				if anyNull {
 					continue
 				}
 				ctn, _ := rowTenant(child, kr.row)
 				if t.HasTenant() && ctn != tn {
 					continue
 				}
-				named, err := refKey(t, ctn, v)
+				named, err := refKey(t, ctn, vals)
 				if err != nil {
 					return 0, err
 				}
@@ -881,11 +932,29 @@ func selfLinked(t *catalog.Table, rows [][]Value) bool {
 	}
 	for _, row := range rows {
 		tn, _ := rowTenant(t, row)
-		for pos, c := range t.Columns {
-			if !c.IsLink() || catalog.ObjectID(c.Type.Target().ID) != t.ID || row[pos].isNull() {
+		for _, lnk := range t.Links {
+			if lnk.TargetTable != t.ID {
 				continue
 			}
-			if key, err := refKey(t, tn, row[pos]); err == nil && keys[key] {
+			vals := make([]Value, len(lnk.Columns))
+			anyNull := false
+			missing := false
+			for i, colID := range lnk.Columns {
+				pos, ok := t.ColumnIndex(colID)
+				if !ok {
+					missing = true
+					break
+				}
+				if row[pos].isNull() {
+					anyNull = true
+					break
+				}
+				vals[i] = row[pos]
+			}
+			if anyNull || missing {
+				continue
+			}
+			if key, err := refKey(t, tn, vals); err == nil && keys[key] {
 				if own, _ := rowKey(t, row); own != key {
 					return true
 				}

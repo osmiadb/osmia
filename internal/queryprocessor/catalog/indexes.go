@@ -185,8 +185,6 @@ func (t *Table) Clone() *Table {
 	c.Indexes = slices.Clone(t.Indexes)
 	c.Uniques = slices.Clone(t.Uniques)
 	c.Checks = slices.Clone(t.Checks)
-	c.RefKeys = slices.Clone(t.RefKeys)
-	c.IncomingLinks = slices.Clone(t.IncomingLinks)
 	c.Links = slices.Clone(t.Links)
 	c.IncomingTableLinks = slices.Clone(t.IncomingTableLinks)
 	return &c
@@ -241,11 +239,10 @@ func inKeyOf(t *Table, id ColumnID) bool {
 
 // validateIndexes checks the single-column secondary indexes of t: each ID is
 // from 1 to t.MaxIndexID and unique, the key version is known, each column
-// exists in t at most once among Indexes, has an indexable type, is not the
-// sole column of a single-column primary key, and is not a REF column that
-// owns an automatic RefKey. An index of an Append-Only table has the key
-// version 0, and its column is a scalar of a type with an order other than
-// BOOL, and is not the TIME INDEX column.
+// exists in t at most once among Indexes, has an indexable type, and is not
+// the sole column of a single-column primary key. An index of an Append-Only
+// table has the key version 0, and its column is a scalar of a type with an
+// order other than BOOL, and is not the TIME INDEX column.
 func (t *Table) validateIndexes() error {
 	keyVersion, takes := KeyVersion1, func(c Column) bool {
 		if c.Type.Kind() == types.Array {
@@ -282,9 +279,6 @@ func (t *Table) validateIndexes() error {
 		}
 		if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == ix.Column {
 			return fmt.Errorf("%s indexes the sole column %d of the single-column primary key", what, ix.Column)
-		}
-		if _, hasRefKey := t.RefKeyOf(ix.Column); hasRefKey {
-			return fmt.Errorf("%s indexes the REF column %d that already owns an automatic key", what, ix.Column)
 		}
 	}
 	return nil

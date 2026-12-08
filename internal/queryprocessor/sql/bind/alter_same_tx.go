@@ -6,7 +6,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -78,34 +77,4 @@ func rebuildConstraint(s *syntax.AlterTable, a *AlterTable) error {
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the constraint %s of the table %s is the primary key or a CHECK constraint; REBUILD CONSTRAINT rebuilds the entries of a unique constraint", name, a.Full))
 	}
 	return notFound("constraint", s.Name.Name.Name+"."+name)
-}
-
-// link gives the column col of the table of a, whose type turned into a
-// REF, what a new link gets (addLink), after the rules of the column
-// itself: it is not generated, not the tenant column, and not an
-// AUTO_INCREMENT column, which fail with INVALID_REQUEST, and it has no
-// index when it gets its own key, which fails with DEPENDENTS_EXIST.
-func (b *binder) link(a *AlterTable, col catalog.Column) error {
-	t := a.Def
-	var what string
-	switch {
-	case col.Generated != nil:
-		what = "a generated column"
-	case col.ID == t.TenantColumn:
-		what = "the column of TENANT KEY"
-	case col.AutoIncrement:
-		what = "an AUTO_INCREMENT column"
-	}
-	if what != "" {
-		//msgcheck:allow the message holds the names of a column and a table, which the rule allows; what is a constant
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE gives a REF type to the column %s of the table %s, and it is %s, which does not have one", col.Name, a.Full, what))
-	}
-	if _, indexed := t.IndexOf(col.ID); indexed && !t.KeyLeads(col.ID) {
-		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
-		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE gives a REF type to the column %s of the table %s, which has an index; a REF column has its own key, so drop the index first", col.Name, a.Full),
-			dberr.Field(reasons.MetadataObjectType, "index"),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, access.LinkName(a.Full, col.Name)))
-	}
-	return b.addLink(a, col)
 }

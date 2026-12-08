@@ -96,7 +96,9 @@ func (r *listed) Run(_ *Subquery, _ []types.Value, _ *Env, fn func(row []types.V
 }
 
 // Follow finds no row: the tests of listed follow no path.
-func (r *listed) Follow(*Path, types.Value) ([]types.Value, bool, error) { return nil, false, nil }
+func (r *listed) Follow(*Path, []types.Value, string) ([]types.Value, bool, error) {
+	return nil, false, nil
+}
 
 func (r *listed) Keep(q *Subquery, build func(hold func(size int) error) (any, error)) (any, error) {
 	if v, ok := r.kept[q.Index]; ok {

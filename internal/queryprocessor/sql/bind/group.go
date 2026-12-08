@@ -98,9 +98,7 @@ func (g *grouping) key(e syntax.Expr) *Expr {
 	}
 	for i, k := range g.keys {
 		if key := g.query.Keys[i]; key.Slot < 0 && sameSyntax(reflect.ValueOf(k), reflect.ValueOf(e)) {
-			x := column(i, 0, "", key.typ, key.keyOf)
-			x.from = key.from
-			return x
+			return column(i, 0, key.name, key.typ)
 		}
 	}
 	return nil
@@ -131,11 +129,10 @@ func (g *grouping) column(c columnRef, level, at int) (*Expr, error) {
 	col := c.rel.columns[c.pos]
 	for i, k := range g.query.Keys {
 		if k.Slot == c.rel.offset+c.pos {
-			x := column(i, 0, col.Name, k.typ, k.keyOf)
+			x := column(i, 0, col.Name, k.typ)
 			if level > 0 {
-				x = outerColumn(level, i, col.Name, k.typ, k.keyOf)
+				x = outerColumn(level, i, col.Name, k.typ)
 			}
-			x.from = k.from
 			return x, nil
 		}
 	}

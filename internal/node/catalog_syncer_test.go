@@ -84,7 +84,7 @@ func TestANewLinkMakesTheCommitOfARemovalOfItsTargetConflict(t *testing.T) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "DELETE FROM a WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		if err := runSQL(t, lead, "CREATE TABLE b (id INT64, a REF(a), PRIMARY KEY (id))"); err != nil {
+		if err := runSQL(t, lead, "CREATE TABLE b (id INT64, a INT64, PRIMARY KEY (id), LINK a_link (a) TO a)"); err != nil {
 			return queryprocessor.Rollback, err
 		}
 		if err := runSQL(t, lead, "INSERT INTO b (id, a) VALUES (1, 1)"); err != nil {
@@ -114,7 +114,7 @@ func TestANewLinkMakesTheCommitOfATruncationConflict(t *testing.T) {
 		stmts []string
 	}{
 		{"TRUNCATE TABLE", nil, []string{"TRUNCATE TABLE a"}},
-		{"TRUNCATE TABLE after the tables of its links", []string{"CREATE TABLE c (id INT64, a REF(a), PRIMARY KEY (id))"}, []string{"TRUNCATE TABLE c", "TRUNCATE TABLE a"}},
+		{"TRUNCATE TABLE after the tables of its links", []string{"CREATE TABLE c (id INT64, a INT64, PRIMARY KEY (id), LINK a_link (a) TO a)"}, []string{"TRUNCATE TABLE c", "TRUNCATE TABLE a"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, lead := openLead(t)
@@ -175,7 +175,7 @@ func TestABatchThatTruncatesATableOfANewLinkRunsAgain(t *testing.T) {
 // the row 1 of a.
 func linkTo(t *testing.T, lead *queryprocessor.Processor) error {
 	t.Helper()
-	if err := runSQL(t, lead, "CREATE TABLE b (id INT64, a REF(a), PRIMARY KEY (id))"); err != nil {
+	if err := runSQL(t, lead, "CREATE TABLE b (id INT64, a INT64, PRIMARY KEY (id), LINK a_link (a) TO a)"); err != nil {
 		return err
 	}
 	return runSQL(t, lead, "INSERT INTO b (id, a) VALUES (1, 1)")
@@ -199,7 +199,7 @@ func checkLinked(t *testing.T, lead *queryprocessor.Processor) {
 // builds its writes again with the new definition, and commits.
 func TestAChangeOfADefinitionWithNoNewRuleDoesNotConflict(t *testing.T) {
 	_, lead := openLead(t)
-	if err := runSQL(t, lead, "CREATE TABLE a (id INT64, PRIMARY KEY (id))", "CREATE TABLE b (id INT64, a REF(a), PRIMARY KEY (id))"); err != nil {
+	if err := runSQL(t, lead, "CREATE TABLE a (id INT64, PRIMARY KEY (id))", "CREATE TABLE b (id INT64, a INT64, PRIMARY KEY (id), LINK a_link (a) TO a)"); err != nil {
 		t.Fatal(err)
 	}
 	if err := runSQL(t, lead, "INSERT INTO a (id) VALUES (1)"); err != nil {

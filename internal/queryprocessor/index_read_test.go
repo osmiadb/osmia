@@ -319,7 +319,7 @@ func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 		t.Errorf("EXPLAIN in the tenant x = %v, want a read by the index s", got)
 	}
 	everyTenant := query(t, l, sql)
-	if want := [][]types.Value{row(i64(1).InTenant("x")), row(i64(2).InTenant("y")), row(i64(4).InTenant("x"))}; !reflect.DeepEqual(everyTenant.Rows, want) {
+	if want := [][]types.Value{row(i64(1)), row(i64(2)), row(i64(4))}; !reflect.DeepEqual(everyTenant.Rows, want) {
 		t.Errorf("the rows of every tenant with s = 'a' = %v, want %v", everyTenant.Rows, want)
 	}
 	explainedAll := query(t, l, "EXPLAIN "+sql)

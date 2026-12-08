@@ -283,14 +283,14 @@ func TestParseTypeReadsNominalTypes(t *testing.T) {
 	}
 }
 
-func TestUnimplementedNominalAndNonNullStubs(t *testing.T) {
+func TestCastAndNonNullWithNominalTypes(t *testing.T) {
 	var n int
 	cat := oneTable{t: items(t), reads: &n}
 	for _, tc := range []struct {
 		sql  string
 		want reasons.Error
 	}{
-		{"SELECT CAST(1 AS public.task_id)", reasons.Unimplemented},
+		{"SELECT CAST(1 AS public.task_id)", reasons.ObjectNotFound},
 		{"SELECT non_null(CAST(1 AS Nullable(INT64)))", reasons.Error{}},
 		{"SELECT non_null(1)", reasons.TypeMismatch},
 	} {

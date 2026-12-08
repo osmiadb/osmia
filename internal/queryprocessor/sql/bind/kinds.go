@@ -42,8 +42,6 @@ func sqlType(k types.Kind) sqltypes.Type {
 		return sqltypes.Struct
 	case types.Map:
 		return sqltypes.Map
-	case types.Ref:
-		return sqltypes.Ref
 	case types.Nominal:
 		return sqltypes.Type{}
 	}

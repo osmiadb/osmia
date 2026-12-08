@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -51,17 +52,41 @@ type Subquery struct {
 	KeepsRows bool
 }
 
-// Nested holds the subqueries and the paths of a statement.
+// UsedType is a nominal type referenced directly by a statement (such as in
+// CAST or FROM unnest).
+type UsedType struct {
+	ID     catalog.ObjectID
+	Schema string
+	Name   string
+}
+
+// UsedLink is a table-level LINK traversed by a statement.
+type UsedLink struct {
+	TableID     catalog.ObjectID
+	LinkID      catalog.LinkID
+	TableObject string
+	LinkName    string
+}
+
+// Nested holds the subqueries, paths, used nominal types, and used links of a
+// statement.
 type Nested struct {
 	// Subqueries are the subqueries of the statement, at every depth. A
 	// subquery comes before the subqueries inside it.
 	Subqueries []*Subquery
 	// Paths are the paths of the statement, at every depth, by their Index.
 	Paths []*Path
+	// Types are the nominal types referenced directly by expressions or unnest.
+	Types []UsedType
+	// Links are the table-level LINKs traversed by expressions in the statement.
+	Links []UsedLink
 }
 
-// nest keeps the subqueries qs and the paths ps of the statement.
-func (n *Nested) nest(qs []*Subquery, ps []*Path) { n.Subqueries, n.Paths = qs, ps }
+// nest keeps the subqueries, paths, used nominal types, and used links of the
+// statement.
+func (n *Nested) nest(qs []*Subquery, ps []*Path, ts []UsedType, ls []UsedLink) {
+	n.Subqueries, n.Paths, n.Types, n.Links = qs, ps, ts, ls
+}
 
 // subquery binds the query q inside an expression of the scope sc, and adds
 // it to the subqueries of the statement. The query reads the columns of sc
@@ -236,9 +261,6 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 			return v, err
 		})
 	})
-	if one {
-		x.keyOf = queryKeys(q.Query)[0]
-	}
 	return x, nil
 }
 
@@ -282,11 +304,7 @@ func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 			return nil, err
 		}
 	}
-	colType := col.Type
-	if y, c := pairRefs(x, &Expr{typ: col.Type, keyOf: queryKeys(q.Query)[0]}); y != x || c.typ.Kind() != col.Type.Kind() {
-		x, colType = y, c.typ
-	}
-	if !alike(x.typ, colType) {
+	if !alike(x.typ, col.Type) {
 		return nil, mismatch(e.Query.At, fmt.Sprintf("%s compares values of the types %s and %s", name, x.typ, col.Type))
 	}
 	q.KeepsRows = q.Fixed()

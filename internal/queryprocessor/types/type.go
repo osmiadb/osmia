@@ -56,20 +56,9 @@ type Type struct {
 	elem, key *Type
 	// fields are the fields of a Struct, in their order.
 	fields []Field
-	// target is the table that a REF names. elem is then the type of the
-	// primary key of that table.
-	target *RefTarget
 	// nominal identifies a Nominal type. elem holds its underlying built-in
 	// ordered scalar type, or is nil when parsed without a catalog.
 	nominal *NominalTarget
-}
-
-// RefTarget is the table whose rows a REF names: its object ID, and its
-// name with its namespace, such as "public.customers". A REF is the same
-// type as another REF of the same ID.
-type RefTarget struct {
-	ID   uint64
-	Name string
 }
 
 // NominalTarget identifies a nominal scalar type: its object ID, namespace
@@ -94,7 +83,7 @@ func (n NominalTarget) FullName() string {
 // BYTES, UUID, TIMESTAMP without a time zone, DATE, INTERVAL, or JSON. It
 // panics for a kind that has arguments.
 func Of(k Kind) Type {
-	if !k.Valid() || k == Decimal || k == Ref || k == Nominal || k.Composite() {
+	if !k.Valid() || k == Decimal || k == Nominal || k.Composite() {
 		panic(fmt.Sprintf("types: Of the kind %s, which has arguments or is no kind", k))
 	}
 	return Type{kind: k}
@@ -239,19 +228,6 @@ func StructOf(fields []Field) (Type, error) {
 	return nested(Type{kind: Struct, fields: append([]Field{}, fields...)}, depth)
 }
 
-// RefOf returns REF(<target>), whose values are values of the primary key
-// of the table target, of the type key. key does not allow NULL, and has an
-// order, as the column of a primary key, or is the zero Type when the type
-// of the key is not known, as in the name of a type that a result gives:
-// RefOf panics otherwise. A REF has no level of nesting: its value is a
-// value of key.
-func RefOf(target RefTarget, key Type) Type {
-	if key.kind != 0 && (key.nullable || !key.kind.Ordered()) {
-		panic(fmt.Sprintf("types: a REF has the key type %s, which a primary key does not have", key))
-	}
-	return Type{kind: Ref, elem: &key, target: &target}
-}
-
 // NominalOf returns a nominal scalar type for target wrapping base. base must
 // be one of the 11 built-in ordered scalar types (neither Nullable nor
 // Nominal), or the zero Type when parsed without a catalog. NominalOf panics
@@ -333,20 +309,6 @@ func (t Type) Fields() []Field {
 	return t.fields
 }
 
-// Target returns the table whose rows a REF names. It panics when t is not
-// a REF.
-func (t Type) Target() RefTarget {
-	t.must(Ref)
-	return *t.target
-}
-
-// KeyType returns the type of the primary key of the table whose rows a REF
-// names: the type of the values of the REF. It panics when t is not a REF.
-func (t Type) KeyType() Type {
-	t.must(Ref)
-	return *t.elem
-}
-
 // NominalTarget returns the identity of a Nominal type. It panics when t is
 // not a Nominal type.
 func (t Type) NominalTarget() NominalTarget {
@@ -367,17 +329,10 @@ func (t Type) BaseType() (Type, bool) {
 }
 
 // ValueType returns the type whose values the values of t are: the underlying
-// built-in scalar type for REF or Nominal (Nullable when t is), and t itself
+// built-in scalar type for Nominal (Nullable when t is), and t itself
 // for the other kinds. The encodings of the values of a column take this type.
 func (t Type) ValueType() Type {
-	// The other kinds represent their own values directly.
-	//exhaustive:ignore
-	switch t.kind {
-	case Ref:
-		v := t.elem.ValueType()
-		v.nullable = t.nullable
-		return v
-	case Nominal:
+	if t.kind == Nominal {
 		if t.elem == nil {
 			return Type{nullable: t.nullable}
 		}
@@ -389,8 +344,7 @@ func (t Type) ValueType() Type {
 }
 
 // Keyable reports whether a primary key, a unique constraint, and an index
-// can hold a column of the type t as it is: its values have an order of
-// their own, or it is a REF, whose values are values of a primary key.
+// can hold a column of the type t as it is: its values have an order.
 func (t Type) Keyable() bool { return t.ValueType().kind.Ordered() }
 
 // must panics when t is not of the kind k.
@@ -401,9 +355,7 @@ func (t Type) must(k Kind) {
 }
 
 // Complete reports whether every part of t has a type: whether t has no
-// part of the zero Kind, and every field of a Struct in t has a name. A REF
-// is complete without the type of its key, which the name of a type does not
-// give.
+// part of the zero Kind, and every field of a Struct in t has a name.
 func (t Type) Complete() bool {
 	// The other kinds have no part.
 	//exhaustive:ignore
@@ -425,8 +377,8 @@ func (t Type) Complete() bool {
 }
 
 // Equal reports whether t and u are the same type: the same kind, the same
-// Nullable, the same precision and scale of DECIMAL, the same table of a
-// REF, and the same types in their parts, with the same names of the fields
+// Nullable, the same precision and scale of DECIMAL, the same nominal type,
+// and the same types in their parts, with the same names of the fields
 // in the same order. The time zone of TIMESTAMP and the IDs of the fields do
 // not count.
 func (t Type) Equal(u Type) bool {
@@ -440,8 +392,6 @@ func (t Type) Equal(u Type) bool {
 		return t.elem.Equal(*u.elem)
 	case Map:
 		return t.key.Equal(*u.key) && t.elem.Equal(*u.elem)
-	case Ref:
-		return t.target.ID == u.target.ID
 	case Nominal:
 		return nominalEqual(*t.nominal, *u.nominal)
 	case Struct:
@@ -459,8 +409,7 @@ func (t Type) Equal(u Type) bool {
 
 // Identical reports whether t and u are the same type, as Equal says, with
 // the same time zone in each TIMESTAMP and the same ID in each field of a
-// Struct: a value means the same in both. A REF is identical to a REF of
-// the same table, as in Equal: the name of the table does not count.
+// Struct: a value means the same in both.
 func (t Type) Identical(u Type) bool {
 	if t.kind != u.kind || t.nullable != u.nullable || t.precision != u.precision || t.scale != u.scale || t.zone != u.zone {
 		return false
@@ -472,8 +421,6 @@ func (t Type) Identical(u Type) bool {
 		return t.elem.Identical(*u.elem)
 	case Map:
 		return t.key.Identical(*u.key) && t.elem.Identical(*u.elem)
-	case Ref:
-		return t.target.ID == u.target.ID
 	case Nominal:
 		if !nominalEqual(*t.nominal, *u.nominal) {
 			return false
@@ -503,8 +450,7 @@ func (t Type) Identical(u Type) bool {
 // many fields as the Struct of t. A Struct of p whose fields have names,
 // the Struct of a type that is not from TypeOf, is the same type as the
 // Struct of t, as Equal says: a Struct takes no value of another Struct
-// type. A REF takes only a REF of the same table: a value of the key of the
-// table is not a REF without the rules of bind.
+// type.
 func (t Type) Accepts(p Type) bool {
 	if p.kind == 0 {
 		return true
@@ -519,8 +465,6 @@ func (t Type) Accepts(p Type) bool {
 		return t.elem.Accepts(*p.elem)
 	case Map:
 		return t.key.Accepts(*p.key) && t.elem.Accepts(*p.elem)
-	case Ref:
-		return t.target.ID == p.target.ID
 	case Nominal:
 		return nominalEqual(*t.nominal, *p.nominal)
 	case Struct:
@@ -576,7 +520,7 @@ func (t Type) GiveFieldIDs(last FieldID) (Type, FieldID, error) {
 }
 
 // String returns the name of t in SQL, such as "DECIMAL(12, 2)",
-// "TIMESTAMP('Asia/Tokyo')", "REF(public.customers)", or "Struct(id INT64,
+// "TIMESTAMP('Asia/Tokyo')", "public.task_id", or "Struct(id INT64,
 // name Nullable(STRING))".
 // A statement can write the type with this name. A part without a type is
 // "NULL", and a field without a name has only its type.
@@ -616,8 +560,6 @@ func (t Type) write(b *strings.Builder) {
 		b.WriteString(", ")
 		t.elem.write(b)
 		b.WriteByte(')')
-	case Ref:
-		b.WriteString("REF(" + t.target.Name + ")")
 	case Nominal:
 		if t.nominal.Schema != "" {
 			b.WriteString(fieldName(t.nominal.Schema))

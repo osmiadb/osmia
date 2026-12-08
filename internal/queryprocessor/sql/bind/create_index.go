@@ -67,10 +67,6 @@ func (*binder) indexes(t *catalog.Table, s *syntax.CreateTable, full string) err
 			//msgcheck:allow the names of a column and a table are allowed in an error
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is the sole column of the primary key and needs no INDEX", col.Name, full))
 		}
-		if _, hasRef := t.RefKeyOf(col.ID); hasRef {
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the REF column %s of the table %s already owns an automatic index", col.Name, full))
-		}
 		if _, err := t.AddIndex(col.ID); err != nil {
 			return err
 		}

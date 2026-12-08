@@ -256,8 +256,7 @@ func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
 	cols = append(cols, catalog.Column{ID: tagsCol, Name: "tags", Type: arrType})
 	nextID++
 	parentCol := nextID
-	refType := typestest.Nullable(types.RefOf(types.RefTarget{ID: 100, Name: "public.parents"}, int64Type))
-	cols = append(cols, catalog.Column{ID: parentCol, Name: "parent", Type: refType})
+	cols = append(cols, catalog.Column{ID: parentCol, Name: "parent", Type: typestest.Nullable(int64Type)})
 	nextID++
 	noteCol := nextID
 	cols = append(cols, catalog.Column{ID: noteCol, Name: "note", Type: nullString})
@@ -268,15 +267,17 @@ func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
 		Columns:      cols,
 		PrimaryKey:   catalog.PrimaryKey{Name: "items_pkey", Columns: []catalog.ColumnID{idCol}},
 		Indexes: []catalog.Index{
-			{ID: 1, Column: statusCol, KeyVersion: catalog.KeyVersion1},
-			{ID: 2, Column: scoreCol, KeyVersion: catalog.KeyVersion1},
-			{ID: 3, Column: tagsCol, KeyVersion: catalog.KeyVersion1},
+			{ID: 1, Column: statusCol, KeyVersion: catalog.KeyVersion1, Explicit: true},
+			{ID: 2, Column: scoreCol, KeyVersion: catalog.KeyVersion1, Explicit: true},
+			{ID: 3, Column: tagsCol, KeyVersion: catalog.KeyVersion1, Explicit: true},
+			{ID: 4, Column: parentCol, KeyVersion: catalog.KeyVersion1, Explicit: false},
 		},
-		RefKeys: []catalog.RefKey{
-			{ID: 4, Column: parentCol},
+		Links: []catalog.Link{
+			{ID: 1, Name: "parent_link", Columns: []catalog.ColumnID{parentCol}, TargetTable: 100, TargetSchema: "public", TargetName: "parents"},
 		},
 		MaxColumnID: noteCol,
 		MaxIndexID:  4,
+		MaxLinkID:   1,
 		KeyVersion:  1,
 	}
 	tbl := Table{Def: def, Name: "public.items"}
@@ -480,7 +481,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		t.Fatalf("row_id_map = %x, want %x", m.keys[string(map1Key)], wantPK)
 	}
 
-	// 4. Incoming REF link check rejects parent delete while r1Moved points to parent 500.
+	// 4. Incoming LINK check rejects parent delete while r1Moved points to parent 500.
 	parentTbl := Table{
 		Def: &catalog.Table{
 			ID:           100,
@@ -496,7 +497,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		Name:   "public.parents",
 		Tenant: tenantID(t, "t1"),
 		Links: &Links{
-			Incoming: []Incoming{{Def: tbl.Def, Name: tbl.Name, Column: 5}},
+			TableIncoming: []TableIncoming{{Def: tbl.Def, Name: tbl.Name, Link: tbl.Def.Links[0], Columns: []int{5}}},
 		},
 	}
 	pRow := encoded(t, parentTbl, []types.Value{types.StringValue("t1"), types.Int64Value(500)})
@@ -504,7 +505,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = ApplyBitmap(m, statement(t), &parentTbl, "DELETE", Change{Old: pRow})
-	wantReason(t, "parent DELETE with active RefKey bitmap", err, reasons.DependentsExist)
+	wantReason(t, "parent DELETE with active LINK auto-index bitmap", err, reasons.DependentsExist)
 
 	// 5. DELETE removes table_row, row_id_map, 0x01, clears 0x00, and allows parent delete.
 	if err := ApplyBitmap(m, statement(t), &tbl, "DELETE", Change{Old: r1Moved}); err != nil {

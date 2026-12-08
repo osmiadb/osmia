@@ -539,13 +539,6 @@ func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 		}
 		spans = append(spans, s)
 	}
-	for _, k := range t.RefKeys {
-		s, err := keyspace.IndexEntrySpan(uint64(t.ID), uint64(k.ID), scope)
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, s)
-	}
 	rowIDMap, err := keyspace.RowIdMapSpan(uint64(t.ID), scope)
 	if err != nil {
 		return nil, err

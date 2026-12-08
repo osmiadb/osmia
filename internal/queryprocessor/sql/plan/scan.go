@@ -24,7 +24,7 @@ import (
 //     without bitmap indexes (tie-break: primary key, then UNIQUE name in byte
 //     order).
 //  2. Otherwise, all narrowing sub-trees over columns with single-column
-//     bitmap indexes (INDEX (<column>) or automatic REF keys) are extracted
+//     bitmap indexes (INDEX (<column>)) are extracted
 //     across AND, OR, and NOT (an OR with any non-narrowable branch stays
 //     residual). If at least one bitmap index narrows WHERE, those indexes are
 //     combined in a BitmapPlan, optionally ordering candidate row IDs via
@@ -143,10 +143,10 @@ type BitmapPlan struct {
 	// Where is the extracted 3-valued bitmap predicate, or nil when the bitmap
 	// plan is used solely for Priority 3 ORDER BY scanning.
 	Where *BitmapExpr
-	// OrderBy lists scalar/REF single-column bitmap indexes used to order
+	// OrderBy lists scalar single-column bitmap indexes used to order
 	// candidate rows. For Priority 3 ORDER BY and paginated key-order scans it
 	// has length 1; for Priority 2 0x01 pre-sort it holds the maximal leading
-	// prefix of ORDER BY columns that have scalar/REF bitmap indexes.
+	// prefix of ORDER BY columns that have scalar bitmap indexes.
 	OrderBy []BitmapOrderCol
 	// OrderByPK is true when paginated SELECT orders by a single-column primary
 	// key and intersects the primary key scan with Where.
@@ -163,7 +163,7 @@ type BitmapPlan struct {
 	PKSource *ScanRead
 }
 
-// BitmapOrderCol is one scalar/REF single-column bitmap index used for ORDER BY.
+// BitmapOrderCol is one scalar single-column bitmap index used for ORDER BY.
 type BitmapOrderCol struct {
 	Key        access.Key
 	Pos        int
@@ -279,8 +279,7 @@ func pkAndUniqueKeyDefs(def *catalog.Table) []keyDef {
 	return append(keys, uniques...)
 }
 
-// bitmapCol describes a single-column bitmap index (INDEX or RefKey) on a
-// table column.
+// bitmapCol describes a single-column bitmap index on a table column.
 type bitmapCol struct {
 	key     access.Key
 	pos     int
@@ -289,12 +288,12 @@ type bitmapCol struct {
 }
 
 // bitmapColumns returns a map from column position in def to its single-column
-// bitmap index (explicit INDEX or automatic RefKey).
+// bitmap index.
 func bitmapColumns(def *catalog.Table) map[int]bitmapCol {
-	if len(def.Indexes) == 0 && len(def.RefKeys) == 0 {
+	if len(def.Indexes) == 0 {
 		return nil
 	}
-	cols := make(map[int]bitmapCol, len(def.Indexes)+len(def.RefKeys))
+	cols := make(map[int]bitmapCol, len(def.Indexes))
 	for _, ix := range def.Indexes {
 		pos, ok := def.ColumnIndex(ix.Column)
 		if !ok {
@@ -306,18 +305,6 @@ func bitmapColumns(def *catalog.Table) map[int]bitmapCol {
 			pos:     pos,
 			name:    c.Name,
 			isArray: c.Type.Kind() == types.Array,
-		}
-	}
-	for _, rk := range def.RefKeys {
-		pos, ok := def.ColumnIndex(rk.Column)
-		if !ok {
-			continue
-		}
-		c := def.Columns[pos]
-		cols[pos] = bitmapCol{
-			key:  access.Key{Kind: access.RefKey, ID: uint32(rk.ID)},
-			pos:  pos,
-			name: c.Name,
 		}
 	}
 	return cols
@@ -555,7 +542,7 @@ func buildBitmapPlan(t *bind.Table, where *BitmapExpr, order []bind.SortKey, pag
 
 	if len(order) > 0 {
 		if paginated {
-			// Paginated key-order subcase A: ORDER BY <indexed scalar/REF>, <remaining PK...>.
+			// Paginated key-order subcase A: ORDER BY <indexed scalar>, <remaining PK...>.
 			if pos, ok := colPos(order[0].Value, t, at); ok {
 				if bm, ok := bmCols[pos]; ok && !bm.isArray {
 					if pkDesc, ok := matchesRemainingPK(order[1:], t.Def, pos, at, true); ok {
@@ -581,7 +568,7 @@ func buildBitmapPlan(t *bind.Table, where *BitmapExpr, order []bind.SortKey, pag
 		}
 		if !bp.KeyOrdered {
 			// Non-key-order: collect maximal leading prefix of ORDER BY columns
-			// that have scalar/REF bitmap indexes for 0x01 pre-sort.
+			// that have scalar bitmap indexes for 0x01 pre-sort.
 			for _, k := range order {
 				pos, ok := colPos(k.Value, t, at)
 				if !ok {

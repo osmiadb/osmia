@@ -165,9 +165,6 @@ func init() {
 // convert returns the conversion from the type from to the type to,
 // neither of them Nullable.
 func convert(from, to types.Type) (Func, error) {
-	if from.Kind() == types.Ref || to.Kind() == types.Ref {
-		return nil, mismatch(from, to, "; a REF has no CAST, and <REF>.<column of the primary key> reads its key")
-	}
 	if from.Kind() == types.Nominal || to.Kind() == types.Nominal {
 		return convertNominal(from, to)
 	}

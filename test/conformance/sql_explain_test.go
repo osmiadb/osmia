@@ -743,7 +743,7 @@ func kindFromTypeName(t *testing.T, typeName string) rangegen.Kind {
 		s = s[len("Nullable(") : len(s)-1]
 	}
 	switch {
-	case s == "INT64" || strings.HasPrefix(s, "REF("):
+	case s == "INT64" || s == "p_id" || s == "public.p_id":
 		return rangegen.Int64
 	case s == "STRING":
 		return rangegen.String

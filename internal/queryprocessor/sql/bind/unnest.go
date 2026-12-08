@@ -191,9 +191,7 @@ func (b *binder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc *sc
 	if f.Columns[0].Type != nil {
 		colTypes = make([]types.Type, len(f.Columns))
 		for i, c := range f.Columns {
-			t, err := bindType(c.Type, func(st *syntax.Type) (types.Type, error) {
-				return types.Type{}, mismatch(st.At, "unnest does not take a REF type")
-			})
+			t, err := bindType(c.Type, b.nominalType(b.catalog.Uses))
 			if err != nil {
 				return nil, err
 			}

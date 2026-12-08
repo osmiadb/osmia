@@ -32,7 +32,6 @@ var indexKeyKinds = []string{
 	"UNIQUE",
 	"INDEX",
 	"multi-valued INDEX",
-	"REF",
 	"PRIMARY KEY of a link",
 	"multi-index bitmap",
 	"ORDER BY INDEX",
@@ -553,7 +552,7 @@ func countKeys(t *testing.T, cl *client, sql string, keys map[string]int) {
 		kind := vs[3].GetStringValue()
 		cols := vs[5].GetArrayValue().GetValues()
 		path := vs[7].GetStringValue()
-		if kind == "INDEX" || kind == "REF" {
+		if kind == "INDEX" {
 			byPath[path]++
 		}
 		switch {

@@ -86,8 +86,6 @@ func Value(r *rand.Rand, t types.Type) types.Value {
 		return types.Null()
 	}
 	switch t.Kind() {
-	case types.Ref:
-		return Value(r, t.KeyType())
 	case types.Nominal:
 		base, ok := t.BaseType()
 		if !ok {

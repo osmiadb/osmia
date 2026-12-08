@@ -334,10 +334,11 @@ jobs:
   # conformance runs the conformance tests in each build. They have jobs of
   # their own, apart from the other tests of the build, because they are the
   # longest package: beside the other tests of the build, they took 510 to
-  # 550 seconds on a runner, and a slow runner takes about 1.6 times as long
-  # as a fast one. -timeout 20m keeps them well under it, and leaves room
-  # inside timeout-minutes: 25 for setup. It also makes go test print
-  # goroutine stacks on timeout.
+  # 550 seconds on a runner. In a job of their own, they took 330 and 470
+  # seconds, and a slow runner takes about 1.6 times as long as a fast one.
+  # -timeout 20m keeps them well under it, and leaves room inside
+  # timeout-minutes: 25 for setup. It also makes go test print goroutine
+  # stacks on timeout.
   conformance:
     name: conformance (${{ matrix.build }})
     needs: [changes]

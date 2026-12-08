@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -495,7 +496,15 @@ func (p *serverProcess) run(started chan<- error) {
 	if err != nil {
 		return
 	}
+	t0 := time.Now()
 	p.waitErr = p.cmd.Wait()
+	what := ""
+	for _, e := range p.cmd.Env {
+		if strings.HasPrefix(e, serverEnv+"=") {
+			what = e
+		}
+	}
+	logLifeTime("server", what, time.Since(t0))
 	p.out.close()
 	close(p.exited)
 	p.endLife()
@@ -606,4 +615,20 @@ func (s *startedLines) text() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.String()
+}
+
+func logLifeTime(kind, what string, d time.Duration) {
+	if d >= 10*time.Second {
+		fmt.Fprintf(os.Stderr, "MEASURE988 life %s %.2fs %s\n", kind, d.Seconds(), what)
+	}
+	path := os.Getenv("LIFE_TIMES")
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s %.2f %s\n", kind, d.Seconds(), what)
 }

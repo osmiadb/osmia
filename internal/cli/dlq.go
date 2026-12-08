@@ -208,6 +208,12 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 			return dlqArgs{}, usagef("--where is not one SQL expression: %v", perr)
 		}
 	}
+	if hasWhere {
+		// The run binds no parameter of --where.
+		if parsed, perr := syntax.Parse(r.summarySQL()); perr != nil || parsed.Params != 0 {
+			return dlqArgs{}, usagef("--where has a parameter (?), and osmia %s has no value to bind to it", action.cmd.Name())
+		}
+	}
 	if hasLimit {
 		n, perr := strconv.ParseUint(limit, 10, 64)
 		if perr != nil || n == 0 {
@@ -246,15 +252,25 @@ func (r *dlqRun) cond(cutoff bool) string {
 // dead_letter_reason with one Query, with the tenant of --tenant, or across
 // the tenants without it. The CLI holds one entry for each of them.
 func (r *dlqRun) summary(ctx context.Context) (dlqPlan, error) {
+	stream, err := r.db.Query(ctx, &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: r.opts.tenant, Tag: r.opts.tag})
+	if err != nil {
+		return dlqPlan{}, fmt.Errorf("read the summary of the DLQ: %w", rpcError("", err))
+	}
+	return r.readSummary(stream)
+}
+
+// summarySQL returns the Query of the summary of the run.
+func (r *dlqRun) summarySQL() string {
 	sql := "SELECT tenant, dead_letter_reason, count(*), max(dead_lettered_at) FROM dead_letters(" + r.consumer + "\n)"
 	if r.hasWhere {
 		sql += " WHERE " + r.cond(false)
 	}
-	sql += " GROUP BY tenant, dead_letter_reason ORDER BY tenant IS NOT NULL, tenant, dead_letter_reason"
-	stream, err := r.db.Query(ctx, &osmiav1.QueryRequest{Sql: sql, Tenant: r.opts.tenant, Tag: r.opts.tag})
-	if err != nil {
-		return dlqPlan{}, fmt.Errorf("read the summary of the DLQ: %w", rpcError("", err))
-	}
+	return sql + " GROUP BY tenant, dead_letter_reason ORDER BY tenant IS NOT NULL, tenant, dead_letter_reason"
+}
+
+// readSummary reads the rows of the summary from stream, and plans the
+// count of the events of each tenant.
+func (r *dlqRun) readSummary(stream osmiav1connect.DatabaseServiceQueryClientStream) (dlqPlan, error) {
 	var plan dlqPlan
 	for {
 		resp, rerr := stream.Receive()
@@ -376,7 +392,7 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 				if ctx.Err() != nil {
 					return processed, interrupted(processed)
 				}
-				if reasonOf(err) == reasons.TxTooLarge.Reason() && chunk > 1 {
+				if reasonOf(err) == reasons.TxTooLarge.Reason() && n > 1 {
 					chunk = n / 2
 					continue
 				}

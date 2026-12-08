@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -174,6 +175,8 @@ func TestDLQRefusesWrongArgumentsBeforeItSends(t *testing.T) {
 		{"dlq", "redrive", "w", "--yes", "--where", "type = 'a'; DELETE FROM t"},
 		{"dlq", "redrive", "w", "--yes", "--where", "type = 'a') OR (true"},
 		{"dlq", "redrive", "w", "--yes", "--where", ""},
+		{"dlq", "redrive", "w", "--yes", "--where", "type = ?"},
+		{"dlq", "delete", "w", "--dry-run", "--where", "type IN (SELECT ?)"},
 		{"dlq", "delete", "w", "--yes", "--limit", "0"},
 		{"dlq", "delete", "w", "--yes", "--limit", "-1"},
 		{"dlq", "delete", "w", "--yes", "--limit", "x"},
@@ -342,6 +345,27 @@ func TestDLQHalvesAChunkThatIsTooLarge(t *testing.T) {
 	}
 	if !strings.Contains(r.stderr, "TX_TOO_LARGE") || !strings.Contains(r.stderr, "the 3 events") {
 		t.Errorf("the error does not report TX_TOO_LARGE and 3 events done: %s", r.stderr)
+	}
+}
+
+// A chunk of one event that the server refuses with TX_TOO_LARGE fails the
+// run: osmia does not halve it to a chunk of no events.
+func TestDLQFailsWhenOneEventIsTooLarge(t *testing.T) {
+	f := &fakeDLQ{rows: []*osmiav1.Row{summaryRow("", "TERM", 1, 10)}}
+	f.exec = func(_ context.Context, n int, limit uint64) (uint64, error) {
+		if n > 5 {
+			return 0, errors.New("the fake stops the loop")
+		}
+		if limit == 0 { // as the real server: LIMIT 0 takes nothing
+			return 0, nil
+		}
+		return 0, txTooLarge()
+	}
+	addr := startFakeDLQ(t, f)
+	r := runDLQCommand(t.Context(), []string{"dlq", "redrive", "w", "--yes", "--addr", addr}, "", false, nil)
+	r.want(t, clidefs.ExitCode1)
+	if got := f.execCalls(t); len(got) != 1 {
+		t.Fatalf("the chunks are %v, want one chunk of LIMIT 1 and then a failure", got)
 	}
 }
 

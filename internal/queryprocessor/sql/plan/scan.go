@@ -752,7 +752,7 @@ func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, p
 		if !ok || bm.isArray {
 			return false
 		}
-		pkDesc, matchesPK := matchesRemainingPK(order[1:], t.Def, localPos, at, paginated)
+		pkDesc, matchesPK := matchesRemainingPK(order[1:], t.Def, -1, at, paginated)
 		keyOrdered := matchesPK
 		if !paginated && len(order) == 1 {
 			keyOrdered = true

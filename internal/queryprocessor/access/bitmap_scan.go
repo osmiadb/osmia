@@ -863,8 +863,8 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 
 			groupCharged := false
 			for _, tie := range ties {
+				var probeBytes int64
 				if len(lazyProbes) > 0 {
-					var probeBytes int64
 					matched := true
 					for _, p := range lazyProbes {
 						ok, err := p.probeRowID(tx, acct, tie.rowID, nil, &probeBytes)
@@ -888,21 +888,28 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 							}
 							continue
 						}
-						rowKey := make([]byte, len(rowPrefix)+len(tie.pkBytes))
-						copy(rowKey, rowPrefix)
-						copy(rowKey[len(rowPrefix):], tie.pkBytes)
-						rowVal, found, err := tx.Lookup(rowKey)
-						if err != nil {
-							return err
+						var rowKey, rowVal []byte
+						var rowSize int
+						if scanLimit > 0 {
+							rowKey = make([]byte, len(rowPrefix)+len(tie.pkBytes))
+							copy(rowKey, rowPrefix)
+							copy(rowKey[len(rowPrefix):], tie.pkBytes)
+							var found bool
+							rowVal, found, err = tx.Lookup(rowKey)
+							if err != nil {
+								return err
+							}
+							if !found {
+								return fmt.Errorf("bitmap page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
+							}
+							rowSize = len(rowKey) + len(rowVal)
 						}
-						if !found {
-							return fmt.Errorf("bitmap page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
-						}
-						entryBytes := tie.mapBytes + probeBytes + int64(len(rowKey)+len(rowVal))
+						passBytes := tie.mapBytes + int64(rowSize)
 						if !groupCharged {
-							entryBytes += g.groupBytes + skippedMapBytes
+							passBytes += g.groupBytes + skippedMapBytes
 						}
-						if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
+						scanBytes := passBytes + probeBytes
+						if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+scanBytes > scanLimit {
 							if groupCharged {
 								if err := markGroupOCC(g.encVal); err != nil {
 									return err
@@ -923,20 +930,25 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 						}
 						groupCharged = true
 						processedUnits++
-						res.ScannedBytes += entryBytes
-						if err := acct.Pass(int(entryBytes)); err != nil {
-							return err
+						res.ScannedBytes += scanBytes
+						if passBytes > 0 {
+							if err := acct.Pass(int(passBytes)); err != nil {
+								return err
+							}
 						}
-						values, _, err := t.DecodeRowWithID(rowKey, rowVal)
-						if err != nil {
-							return err
+						if scanLimit > 0 {
+							values, _, err := t.DecodeRowWithID(rowKey, rowVal)
+							if err != nil {
+								return err
+							}
+							res.LastScannedRow = values
+						} else {
+							res.LastScannedRow = nil
 						}
-						res.LastScannedRow = values
 						res.LastScannedOrderValue = g.orderVal
 						res.HasLastOrderValue = true
 						continue
 					}
-					res.ScannedBytes += probeBytes
 				}
 				if mode == PageLookahead {
 					if err := markGroupOCC(g.encVal); err != nil {
@@ -972,11 +984,12 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 					rowSize = len(rowKey) + len(rowVal)
 				}
 
-				entryBytes := tie.mapBytes + int64(rowSize)
+				passBytes := tie.mapBytes + int64(rowSize)
 				if !groupCharged {
-					entryBytes += g.groupBytes + skippedMapBytes
+					passBytes += g.groupBytes + skippedMapBytes
 				}
-				if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
+				scanBytes := passBytes + probeBytes
+				if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+scanBytes > scanLimit {
 					if groupCharged {
 						if err := markGroupOCC(g.encVal); err != nil {
 							return err
@@ -1003,9 +1016,11 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 				}
 				groupCharged = true
 				processedUnits++
-				res.ScannedBytes += entryBytes
-				if err := acct.Pass(int(entryBytes)); err != nil {
-					return err
+				res.ScannedBytes += scanBytes
+				if passBytes > 0 {
+					if err := acct.Pass(int(passBytes)); err != nil {
+						return err
+					}
 				}
 				if cover == nil {
 					values, rid, err := t.DecodeRowWithID(rowKey, rowVal)
@@ -1016,7 +1031,7 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 				}
 				values := row.Values
 				var cursor []types.Value
-				if !types.Equal(values[spec.colPos], g.orderVal) {
+				if (opts.ExtraNullWhere == nil || !phase.isNull) && !types.Equal(values[spec.colPos], g.orderVal) {
 					cursor = slices.Clone(values)
 					cursor[spec.colPos] = g.orderVal
 				}
@@ -2432,21 +2447,23 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 
 		// collectOriginTies converts target chunks in g (plus unset-link rows of S
 		// when phase.isNull) into PK-sorted tieEntry items on S.
-		collectOriginTies := func(g *valueGroup, groupScope *account.Statement) (ties []tieEntry, extraBytes int64, err error) {
+		// extraScanBytes is group-level scan bytes to charge to res.ScannedBytes;
+		// extraPassBytes is the subset of extraScanBytes not yet charged to acct.Pass.
+		collectOriginTies := func(g *valueGroup, groupScope *account.Statement) (ties []tieEntry, extraScanBytes, extraPassBytes int64, err error) {
 			targetBM := newTrackedBitmap(groupScope)
 			defer targetBM.release()
 			for _, gc := range g.chunks {
 				if err := targetBM.bm.AddChunk(gc.chunkID, gc.data); err != nil {
-					return nil, 0, err
+					return nil, 0, 0, err
 				}
 			}
 			if err := targetBM.sync(); err != nil {
-				return nil, 0, err
+				return nil, 0, 0, err
 			}
 			var pullBytes int64
 			targetPKs, err := extractPKsFromBitmap(tx, acct, groupScope, target, opts.Hop.TargetPKSource, targetBM.bm, &pullBytes)
 			if err != nil {
-				return nil, 0, err
+				return nil, 0, 0, err
 			}
 			targetBM.release()
 
@@ -2468,7 +2485,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 					}
 					sp, err := t.keySpan(pkVals)
 					if err != nil {
-						return nil, 0, err
+						return nil, 0, 0, err
 					}
 					spans = append(spans, sp)
 				}
@@ -2477,7 +2494,6 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 				for _, sp := range spans {
 					err := tx.Scan(opts.Hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
 						n := len(key) + len(value)
-						pullBytes += int64(n)
 						if err := acct.Pass(n); err != nil {
 							return err
 						}
@@ -2486,6 +2502,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 							return err
 						}
 						if needPKFilter && !pkPassesBoundary(pkBytes) {
+							pullBytes += int64(n)
 							return nil
 						}
 						if err := groupScope.Hold(BitmapOrderEntryOverhead + len(key) + len(value)); err != nil {
@@ -2499,7 +2516,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 						return nil
 					})
 					if err != nil {
-						return nil, 0, err
+						return nil, 0, 0, err
 					}
 				}
 				slices.SortFunc(ties, func(a, b tieEntry) int {
@@ -2509,27 +2526,27 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 					}
 					return c
 				})
-				return ties, pullBytes, nil
+				return ties, pullBytes, 0, nil
 			}
 
 			originBM, err := pullBackHop(tx, acct, groupScope, opts.Hop, targetPKs, &pullBytes)
 			if err != nil {
-				return nil, 0, err
+				return nil, 0, 0, err
 			}
 			defer originBM.release()
 			if phase.isNull && opts.Hop.Nullable {
 				if err := unionUnsetLinkRows(tx, acct, opts.Hop, originBM, &pullBytes); err != nil {
-					return nil, 0, err
+					return nil, 0, 0, err
 				}
 			}
 			if whereBM != nil {
 				originBM.bm.And(whereBM)
 				if err := originBM.sync(); err != nil {
-					return nil, 0, err
+					return nil, 0, 0, err
 				}
 			}
 			if originBM.bm.IsEmpty() {
-				return nil, pullBytes, nil
+				return nil, pullBytes, 0, nil
 			}
 
 			var skippedMapBytes int64
@@ -2571,7 +2588,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 				return true
 			})
 			if gatherErr != nil {
-				return nil, 0, gatherErr
+				return nil, 0, 0, gatherErr
 			}
 			slices.SortFunc(ties, func(a, b tieEntry) int {
 				c := bytes.Compare(a.pkBytes, b.pkBytes)
@@ -2580,7 +2597,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 				}
 				return c
 			})
-			return ties, pullBytes + skippedMapBytes, nil
+			return ties, pullBytes + skippedMapBytes, skippedMapBytes, nil
 		}
 
 		processGroup := func(g *valueGroup) error {
@@ -2588,7 +2605,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 			if mode == PageLookahead {
 				groupScope := acct.Scope()
 				defer groupScope.Release()
-				ties, _, err := collectOriginTies(g, groupScope)
+				ties, _, _, err := collectOriginTies(g, groupScope)
 				if err != nil {
 					return err
 				}
@@ -2662,7 +2679,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 			groupScope := acct.Scope()
 			defer groupScope.Release()
 
-			ties, extraBytes, err := collectOriginTies(g, groupScope)
+			ties, extraScanBytes, extraPassBytes, err := collectOriginTies(g, groupScope)
 			if err != nil {
 				return err
 			}
@@ -2670,13 +2687,15 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 				if err := markGroupOCC(g.encVal); err != nil {
 					return err
 				}
-				total := g.groupBytes + extraBytes
-				res.ScannedBytes += total
+				res.ScannedBytes += g.groupBytes + extraScanBytes
 				processedUnits++
 				res.LastScannedRow = nil
 				res.LastScannedOrderValue = g.orderVal
 				res.HasLastOrderValue = true
-				return acct.Pass(int(total))
+				if pass := g.groupBytes + extraPassBytes; pass > 0 {
+					return acct.Pass(int(pass))
+				}
+				return nil
 			}
 
 			groupCharged := false
@@ -2729,28 +2748,33 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 							}
 							continue
 						}
+						var rowScanBytes, rowPassBytes int64
 						if originHasBitmaps {
-							rowKey = make([]byte, len(originRowPrefix)+len(tie.pkBytes))
-							copy(rowKey, originRowPrefix)
-							copy(rowKey[len(originRowPrefix):], tie.pkBytes)
-							var found bool
-							rowVal, found, err = tx.Lookup(rowKey)
-							if err != nil {
-								return err
+							if scanLimit > 0 {
+								rowKey = make([]byte, len(originRowPrefix)+len(tie.pkBytes))
+								copy(rowKey, originRowPrefix)
+								copy(rowKey[len(originRowPrefix):], tie.pkBytes)
+								var found bool
+								rowVal, found, err = tx.Lookup(rowKey)
+								if err != nil {
+									return err
+								}
+								if !found {
+									return fmt.Errorf("cross-link page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
+								}
+								rowScanBytes = int64(len(rowKey) + len(rowVal))
+								rowPassBytes = rowScanBytes
 							}
-							if !found {
-								return fmt.Errorf("cross-link page scan on table %d: row ID %d points to missing table_row %x", t.Def.ID, tie.rowID, rowKey)
-							}
-							decodedValues, _, err = t.DecodeRowWithID(rowKey, rowVal)
-							if err != nil {
-								return err
-							}
+						} else {
+							rowScanBytes = int64(len(rowKey) + len(rowVal))
 						}
-						entryBytes := tie.mapBytes + probeBytes + int64(len(rowKey)+len(rowVal))
+						scanBytes := tie.mapBytes + rowScanBytes + probeBytes
+						passBytes := tie.mapBytes + rowPassBytes
 						if !groupCharged {
-							entryBytes += g.groupBytes + extraBytes
+							scanBytes += g.groupBytes + extraScanBytes
+							passBytes += g.groupBytes + extraPassBytes
 						}
-						if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
+						if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+scanBytes > scanLimit {
 							if groupCharged {
 								if err := markGroupOCC(g.encVal); err != nil {
 									return err
@@ -2771,16 +2795,27 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 						}
 						groupCharged = true
 						processedUnits++
-						res.ScannedBytes += entryBytes
-						if err := acct.Pass(int(entryBytes)); err != nil {
-							return err
+						res.ScannedBytes += scanBytes
+						if passBytes > 0 {
+							if err := acct.Pass(int(passBytes)); err != nil {
+								return err
+							}
 						}
-						res.LastScannedRow = decodedValues
+						if scanLimit > 0 {
+							if originHasBitmaps {
+								decodedValues, _, err = t.DecodeRowWithID(rowKey, rowVal)
+								if err != nil {
+									return err
+								}
+							}
+							res.LastScannedRow = decodedValues
+						} else {
+							res.LastScannedRow = nil
+						}
 						res.LastScannedOrderValue = g.orderVal
 						res.HasLastOrderValue = true
 						continue
 					}
-					res.ScannedBytes += probeBytes
 				}
 				if mode == PageLookahead {
 					if err := markGroupOCC(g.encVal); err != nil {
@@ -2812,11 +2847,16 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 					rowKey, rowVal = tie.rowKey, tie.rowVal
 				}
 				rowSize := len(rowKey) + len(rowVal)
-				entryBytes := tie.mapBytes + int64(rowSize)
-				if !groupCharged {
-					entryBytes += g.groupBytes + extraBytes
+				scanBytes := tie.mapBytes + int64(rowSize) + probeBytes
+				passBytes := tie.mapBytes
+				if originHasBitmaps {
+					passBytes += int64(rowSize)
 				}
-				if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+entryBytes > scanLimit {
+				if !groupCharged {
+					scanBytes += g.groupBytes + extraScanBytes
+					passBytes += g.groupBytes + extraPassBytes
+				}
+				if scanLimit > 0 && processedUnits > 0 && res.ScannedBytes+scanBytes > scanLimit {
 					if groupCharged {
 						if err := markGroupOCC(g.encVal); err != nil {
 							return err
@@ -2843,9 +2883,11 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 				}
 				groupCharged = true
 				processedUnits++
-				res.ScannedBytes += entryBytes
-				if err := acct.Pass(int(entryBytes)); err != nil {
-					return err
+				res.ScannedBytes += scanBytes
+				if passBytes > 0 {
+					if err := acct.Pass(int(passBytes)); err != nil {
+						return err
+					}
 				}
 				values, rid := decodedValues, decodedRID
 				if values == nil {

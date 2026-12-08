@@ -1922,3 +1922,115 @@ func TestFailingFixedExprOnTargetUniqueDoesNotMisattributeOCC(t *testing.T) {
 		}
 	})
 }
+
+// For a nullable composite PK-shortcut ORDER BY (ExtraNullWhere != nil) where
+// the link's leading column also leads S's primary key, rows with different
+// leading PK values land together in the merged NULL group:
+//   - non-paginated ORDER BY s.ms.p_id ASC NULLS FIRST, s.id ASC must keep Sort
+//     so merged NULL rows sort by s.id ASC rather than by (s.p_id, s.id);
+//   - paginated ORDER BY s.ms.p_id ASC appends full PK (p_id, id) and activates
+//     key-order pagination.
+func TestNullableCompositePKShortcutFullPKTieBreak(t *testing.T) {
+	mustNull := func(typ types.Type) types.Type {
+		nt, err := types.NullableOf(typ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return nt
+	}
+	i64 := types.Of(types.Int64)
+	ni64 := mustNull(i64)
+
+	ms := catalog.NewTable(491)
+	for _, c := range []catalog.Column{{Name: "p_id", Type: i64}, {Name: "m_id", Type: i64}} {
+		if _, err := ms.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ms.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	items := catalog.NewTable(492)
+	for _, c := range []catalog.Column{
+		{Name: "p_id", Type: i64},
+		{Name: "id", Type: i64},
+		{Name: "m_id", Type: ni64},
+	} {
+		if _, err := items.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := items.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := items.AddIndex(1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := items.AddIndex(3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := items.AddLink("ms", []catalog.ColumnID{1, 3}, ms.ID, "public", "ms"); err != nil {
+		t.Fatal(err)
+	}
+
+	cat := newMultiCatalog(namedTable{"ms", ms}, namedTable{"items", items})
+	tx := newPageTestTxn(cat)
+	execSQL(t, tx, cat, "INSERT INTO ms (p_id, m_id) VALUES (1, 10), (2, 10)")
+	execSQL(t, tx, cat, "INSERT INTO items (p_id, id, m_id) VALUES (1, 2, NULL), (2, 1, NULL), (1, 3, 10), (2, 4, 10)")
+
+	t.Run("NonPaginatedSecondaryOrderNeedsSort", func(t *testing.T) {
+		const sql = "SELECT i.p_id, i.id FROM items AS i ORDER BY i.ms.p_id ASC NULLS FIRST, i.id ASC"
+		res := execSQL(t, tx, cat, sql)
+		var got []int64
+		for _, row := range res.Rows {
+			got = append(got, row[0].AsInt64()*10+row[1].AsInt64())
+		}
+		// Merged NULL rows (p_id=2,id=1) and (p_id=1,id=2) must sort by id ASC: (2,1) before (1,2).
+		want := []int64{21, 12, 13, 24}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("PaginatedActivatesKeyOrder", func(t *testing.T) {
+		const sql = "SELECT i.p_id, i.id FROM items AS i ORDER BY i.ms.p_id ASC"
+		parsed, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		bound, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Paginated: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel := plan.Build(bound.Statement).(*plan.Select)
+		if sel.Page == nil || sel.Page.KeyOrder != plan.ForwardKeyOrder {
+			t.Fatalf("KeyOrder = %v, want ForwardKeyOrder", sel.Page.KeyOrder)
+		}
+		if sel.Page.Scan.Bitmap == nil || sel.Page.Scan.Bitmap.ExtraNullWhere == nil {
+			t.Fatalf("expected Bitmap plan with ExtraNullWhere != nil, got %+v", sel.Page.Scan.Bitmap)
+		}
+		fp := QueryFingerprint(sql, parsed, nil, tenant.ID{})
+		var got []int64
+		tok := ""
+		for step := 0; step < 10; step++ {
+			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
+			if err != nil {
+				t.Fatalf("page %d: %v", step, err)
+			}
+			for _, row := range pr.Rows {
+				got = append(got, row[0].AsInt64()*10+row[1].AsInt64())
+			}
+			if pr.NextPageToken == "" {
+				break
+			}
+			tok = pr.NextPageToken
+		}
+		// Non-NULL (1,3), (2,4), then merged NULL group tie-broken by full PK (p_id, id) ASC: (1,2), (2,1).
+		want := []int64{13, 24, 12, 21}
+		if !slices.Equal(got, want) {
+			t.Fatalf("paginated got %v, want %v", got, want)
+		}
+	})
+}

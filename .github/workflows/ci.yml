@@ -404,7 +404,7 @@ jobs:
     # on 4 CPUs, with the runs on a disk: harness-a about 580 seconds, and
     # the parts 0, 1, and 2 of TestShortRun 546, 459, and 414. The runners
     # of CI took up to 1.4 times as long for harness-a (779 seconds), and up
-    # to 2.3 times as long for the parts of TestShortRun (up to 1020
+    # to 2.3 times as long for the parts of TestShortRun (up to 1110
     # seconds), which start many server processes. A life of the harness
     # that hangs adds the limit of a life (childLimit in test/harness) to
     # its shard. Move tests or seeds between the shards by those times when

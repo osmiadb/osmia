@@ -1,0 +1,7 @@
+//go:build !osmiatest
+
+package stream
+
+func breakRuns(error) {}
+
+func stepStarts(string, string) {}

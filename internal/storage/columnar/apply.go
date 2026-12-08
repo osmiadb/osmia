@@ -616,8 +616,15 @@ func (t *Txn) PublishAfter(batch uint64) {
 		delete(s.live, p.Name())
 		s.addPendingLocked(p.Name(), v.id, batch)
 	}
+	unreserved := s.unreserveLocked(t.added)
+	var err error
+	if (len(t.dropped) > 0 || unreserved) && len(s.pending) > 0 {
+		err = s.unlinkLocked()
+	}
 	s.mu.Unlock()
-	s.unreserve(t.added)
+	if err != nil {
+		s.report()
+	}
 	s.pool.add(t.memDelta)
 	s.expired.Add(uint64(t.expired))
 	if t.changed {

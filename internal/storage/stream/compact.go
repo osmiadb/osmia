@@ -29,7 +29,8 @@ import (
 // segments, and to open, create, and rename the files of a compaction; a
 // compaction reads and writes the records without it. One Reclaim runs at a
 // time.
-func (s *Store) Reclaim(durableLSN, minOpenViewLSN logentry.LSN) error {
+func (s *Store) Reclaim(durableLSN, minOpenViewLSN logentry.LSN) (err error) {
+	defer func() { s.reportIfBroken(err) }()
 	s.reclaiming.Lock()
 	defer s.reclaiming.Unlock()
 	ready := func(lsn logentry.LSN) bool { return lsn <= durableLSN && lsn < minOpenViewLSN }
@@ -81,7 +82,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 			continue
 		}
 		if err := s.removeStream(st); err != nil {
-			return nil, s.fail(fmt.Errorf("remove the dropped stream %d: %w", st.id, diskerr.WriteFailed(err)))
+			return nil, s.failLocked(fmt.Errorf("remove the dropped stream %d: %w", st.id, diskerr.WriteFailed(err)))
 		}
 		removed = true
 	}
@@ -98,7 +99,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 					s.mayReclaim(seg.retired)
 				} else {
 					if err := s.removeSegment(st, seg); err != nil {
-						return nil, s.fail(fmt.Errorf("remove the retired segment %s of stream %d: %w", seg.file.path, id, diskerr.WriteFailed(err)))
+						return nil, s.failLocked(fmt.Errorf("remove the retired segment %s of stream %d: %w", seg.file.path, id, diskerr.WriteFailed(err)))
 					}
 					removed = true
 					continue
@@ -111,7 +112,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 					continue
 				}
 				if err := s.fs.Remove(seg.prev.path); err != nil {
-					return nil, s.fail(fmt.Errorf("remove the file %s before the compaction of a segment of stream %d: %w", seg.prev.path, id, diskerr.WriteFailed(err)))
+					return nil, s.failLocked(fmt.Errorf("remove the file %s before the compaction of a segment of stream %d: %w", seg.prev.path, id, diskerr.WriteFailed(err)))
 				}
 				seg.prev = nil
 				st.dirDirty, removed = true, true
@@ -135,7 +136,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 	}
 	if removed {
 		if err := s.sync(); err != nil {
-			return nil, s.fail(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(err)))
+			return nil, s.failLocked(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(err)))
 		}
 	}
 	return jobs, nil
@@ -200,6 +201,11 @@ func (s *Store) compact(job compaction) error {
 		return err
 	}
 	err = s.copyLive(job, r, w, next)
+	if err != nil {
+		s.mu.Lock()
+		err = s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
+		s.mu.Unlock()
+	}
 	if err == nil {
 		err = diskerr.WriteFailed(w.Sync())
 	}
@@ -227,10 +233,12 @@ func (s *Store) openCompaction(job compaction, next *segFile) (r, w vfs.File, er
 	}
 	next.path = filepath.Join(job.dir, segmentName(job.first, next.gen))
 	if r, err = s.fs.Open(job.file.path); err != nil {
-		return nil, nil, s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, diskerr.Corrupted(err)))
+		return nil, nil, s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, diskerr.Corrupted(err)))
 	}
-	if w, err = s.fs.Create(next.path + tmpSuffix); err != nil {
-		return nil, nil, s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), closeRead(r))))
+	tmp := next.path + tmpSuffix
+	stepStarts(tmp, "compact")
+	if w, err = s.fs.Create(tmp); err != nil {
+		return nil, nil, s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), closeRead(r))))
 	}
 	return r, w, nil
 }
@@ -292,7 +300,7 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 		err = diskerr.WriteFailed(syncDir(s.fs, job.dir))
 	}
 	if err != nil {
-		return s.fail(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
+		return s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
 	}
 	testport.Scene(sceneSegmentCompacted)
 	seg := job.seg

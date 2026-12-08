@@ -386,3 +386,36 @@ func TestViewsCatalogVersionIsPublishedBeforeWaitCloses(t *testing.T) {
 		t.Fatalf("reopened Views().CatalogVersion() = %d, Machine.CatalogVersion() = %d, want 9", got, want)
 	}
 }
+
+// TestCatalogVersionOnlyEntryChangesDigest checks that a Data-Shard-style
+// entry carrying CatalogVersion > 0 with empty KV mutations changes both
+// Machine.Digest() and View.Digest().
+func TestCatalogVersionOnlyEntryChangesDigest(t *testing.T) {
+	m1 := openMachine(t, vfs.NewMem(), smallSegments)
+	m2 := openMachine(t, vfs.NewMem(), smallSegments)
+
+	e1 := mustEncode(t, logentry.Entry{LeaderTime: t0})
+	e2 := mustEncode(t, logentry.Entry{LeaderTime: t0, CatalogVersion: 42})
+	if err := m1.Apply(1, e1); err != nil {
+		t.Fatalf("m1.Apply: %v", err)
+	}
+	if err := m2.Apply(1, e2); err != nil {
+		t.Fatalf("m2.Apply: %v", err)
+	}
+	d1, d2 := digest(t, m1), digest(t, m2)
+	if d1 == d2 {
+		t.Fatalf("catalog-version-only entry did not change Machine.Digest(): %s", d1)
+	}
+	v2 := view(t, m2)
+	defer closeView(t, v2)
+	vd2, err := v2.Digest()
+	if err != nil {
+		t.Fatalf("v2.Digest: %v", err)
+	}
+	if vd2 != d2 {
+		t.Errorf("v2.Digest = %s, want %s", vd2, d2)
+	}
+	if !v2.LeaderTime().Equal(t0) {
+		t.Errorf("v2.LeaderTime = %v, want %v", v2.LeaderTime(), t0)
+	}
+}

@@ -143,6 +143,10 @@ type Options struct {
 	// segment starts. An event is never split, so a segment that holds one
 	// event can be larger. 0 means DefaultSegmentSize. It is at most 2 GiB.
 	SegmentSize int64
+	// OnBroken is called once, with no lock of the Store held, when the Store
+	// breaks because a write, sync, removal, compaction, or read sees a disk
+	// error or corrupted data. It must not call the Store.
+	OnBroken func(err error)
 }
 
 // StreamRoot is what the root of the durable state of the owner names of
@@ -175,13 +179,14 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 // compaction in Reclaim, which run without the lock. So a Sync can run on
 // another goroutine than the Appends.
 //
-// When a write, a sync, or a removal fails, the Store breaks, because the
-// files can then hold a part of the change. Every later method returns the
-// error that broke it.
+// When a write, a sync, a removal, a compaction, or a read fails with a disk
+// error or corrupted data, the Store breaks and calls OnBroken once. Every
+// later method returns the error that broke it.
 type Store struct {
 	fs          vfs.FS
 	dir         string
 	segmentSize int64
+	onBroken    func(error)
 
 	// reclaiming lets one Reclaim run at a time, and makes Close wait for
 	// the compaction that a Reclaim runs without mu. A method that holds it
@@ -205,6 +210,7 @@ type Store struct {
 	nextReclaim logentry.LSN
 	closed      bool
 	broken      error
+	reported    bool
 }
 
 // noReclaim is the nextReclaim of a Store with nothing to remove.
@@ -325,7 +331,7 @@ func (st *stream) segmentOf(pos uint64) int {
 // left behind, or when a position before the end of a stream that roots
 // does not name as deleted is in no segment file.
 func Open(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, opts Options) (*Store, error) {
-	s := &Store{fs: fsys, dir: dir, segmentSize: opts.SegmentSize, streams: map[uint64]*stream{}, nextReclaim: noReclaim}
+	s := &Store{fs: fsys, dir: dir, segmentSize: opts.SegmentSize, onBroken: opts.OnBroken, streams: map[uint64]*stream{}, nextReclaim: noReclaim}
 	if s.segmentSize <= 0 {
 		s.segmentSize = testport.Threshold(DefaultSegmentSize, smallSegmentSize)
 	}
@@ -536,10 +542,31 @@ func (s *Store) check() error {
 	return s.broken
 }
 
-// fail breaks the store with err, and returns err.
-func (s *Store) fail(err error) error {
-	s.broken = err
-	return err
+// failLocked breaks the store with err, unless it broke before, and returns
+// the error that broke it. The caller holds mu.
+func (s *Store) failLocked(err error) error {
+	if s.broken == nil {
+		s.broken = err
+		breakRuns(err)
+	}
+	return s.broken
+}
+
+// reportIfBroken calls OnBroken with the error that broke the Store, once,
+// when err is non-nil and the Store is broken. The caller holds no lock.
+func (s *Store) reportIfBroken(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	berr, call := s.broken, s.broken != nil && !s.reported && s.onBroken != nil
+	if call {
+		s.reported = true
+	}
+	s.mu.Unlock()
+	if call {
+		s.onBroken(berr)
+	}
 }
 
 // Append adds events to the end of the stream id. position is the end of
@@ -547,7 +574,8 @@ func (s *Store) fail(err error) error {
 // fixed position, and fails when the stream has another end. A stream that
 // Delete dropped ends at 0. Append fails, and changes nothing, for an event
 // of more than 4 GiB.
-func (s *Store) Append(id, position uint64, events [][]byte) error {
+func (s *Store) Append(id, position uint64, events [][]byte) (err error) {
+	defer func() { s.reportIfBroken(err) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
@@ -565,7 +593,7 @@ func (s *Store) Append(id, position uint64, events [][]byte) error {
 		}
 		st = &stream{id: id, dir: filepath.Join(s.dir, formatNumber(id))}
 		if err := s.moveDropped(st.dir); err != nil {
-			return s.fail(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, position, diskerr.WriteFailed(err)))
+			return s.failLocked(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, position, diskerr.WriteFailed(err)))
 		}
 		s.streams[id] = st
 	}
@@ -578,7 +606,7 @@ func (s *Store) Append(id, position uint64, events [][]byte) error {
 	for len(events) > 0 {
 		seg, err := s.appendable(st, recordSize(events[0]))
 		if err != nil {
-			return s.fail(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, st.end, diskerr.WriteFailed(err)))
+			return s.failLocked(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, st.end, diskerr.WriteFailed(err)))
 		}
 		n, size := 0, seg.file.size
 		for n < len(events) && (n == 0 || size+recordSize(events[n]) <= s.segmentSize) {
@@ -590,7 +618,7 @@ func (s *Store) Append(id, position uint64, events [][]byte) error {
 			buf = appendRecord(buf, st.end+uint64(i), ev)
 		}
 		if _, err := seg.w.WriteAt(buf, seg.file.size); err != nil {
-			return s.fail(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, st.end, diskerr.WriteFailed(err)))
+			return s.failLocked(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, st.end, diskerr.WriteFailed(err)))
 		}
 		off := seg.file.size
 		for i, ev := range events[:n] {
@@ -772,7 +800,8 @@ func (s *Store) deleteRange(st *stream, r logentry.StreamPosRange, lsn logentry.
 // event after it returns, and must not call the Store. Scan stops at the
 // first error of fn, and returns it. Scan fails when a segment does not hold
 // what the Store wrote to it. A dropped stream has no event.
-func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) error {
+func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) (err error) {
+	defer func() { s.reportIfBroken(err) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
@@ -788,19 +817,27 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) error {
 		}
 		f, err := s.fs.Open(seg.file.path)
 		if err != nil {
-			return diskerr.Corrupted(err)
+			return s.failLocked(diskerr.Corrupted(err))
 		}
+		fromFn := false
 		err = read(seg.first, seg.end, seg.file, f, false, func(pos uint64, event []byte) error {
 			if st.deleted.Contains(pos) {
 				return nil
 			}
-			return fn(pos, event)
+			if e := fn(pos, event); e != nil {
+				fromFn = true
+				return e
+			}
+			return nil
 		})
 		if cerr := closeRead(f); err == nil {
 			err = cerr
 		}
 		if err != nil {
-			return err
+			if fromFn {
+				return err
+			}
+			return s.failLocked(err)
 		}
 	}
 	return nil
@@ -808,14 +845,15 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) error {
 
 // Sync makes every write before it durable: the events, the new segments and
 // streams, and the removed ones.
-func (s *Store) Sync() error {
+func (s *Store) Sync() (err error) {
+	defer func() { s.reportIfBroken(err) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
 		return err
 	}
 	if err := s.sync(); err != nil {
-		return s.fail(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(err)))
+		return s.failLocked(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(err)))
 	}
 	return nil
 }
@@ -872,7 +910,8 @@ func (s *Store) all() []*stream {
 // Reclaim runs. After Close, every method that returns an error returns
 // ErrClosed. When the Store is broken, Close closes the files, and returns
 // the error that broke it.
-func (s *Store) Close() error {
+func (s *Store) Close() (err error) {
+	defer func() { s.reportIfBroken(err) }()
 	s.reclaiming.Lock()
 	defer s.reclaiming.Unlock()
 	s.mu.Lock()
@@ -880,10 +919,10 @@ func (s *Store) Close() error {
 	if s.closed {
 		return ErrClosed
 	}
-	err := s.broken
+	err = s.broken
 	if err == nil {
 		if serr := s.sync(); serr != nil {
-			err = s.fail(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(serr)))
+			err = s.failLocked(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(serr)))
 		}
 	}
 	s.closed = true

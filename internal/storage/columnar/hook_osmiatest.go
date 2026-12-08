@@ -28,3 +28,27 @@ func writerStarts(path, kind string) {
 		(*fn)(path, kind)
 	}
 }
+
+// breakHook, when it holds a function, gets the first error of each break of
+// a Store.
+var breakHook atomic.Pointer[func(error)]
+
+// SetBreakHook sets the function that gets the first error of each break of a
+// Store of the process, on the goroutine that breaks it, after the break: no
+// operation of that Store changes the disk after the function starts. The
+// goroutine can hold a lock of the Store, so the function must not call the
+// Store. A nil fn removes it. Only the test-only build has it.
+func SetBreakHook(fn func(err error)) {
+	if fn == nil {
+		breakHook.Store(nil)
+		return
+	}
+	breakHook.Store(&fn)
+}
+
+// breakRuns gives err, the first error of a break, to the hook of the breaks.
+func breakRuns(err error) {
+	if fn := breakHook.Load(); fn != nil {
+		(*fn)(err)
+	}
+}

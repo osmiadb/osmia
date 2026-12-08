@@ -954,3 +954,79 @@ func TestTheSameEntriesGiveTheSamePartsAcrossChangesOfTheColumns(t *testing.T) {
 		t.Fatalf("the operations leave no part, so the check shows nothing")
 	}
 }
+
+// TestPublishAfterUnlinksWhenAfterFlushArrivesFirst forces AfterFlush(batch) to
+// run before PublishAfter(batch) and checks that dropped part files do not leak
+// on disk when the Store becomes idle.
+func TestPublishAfterUnlinksWhenAfterFlushArrivesFirst(t *testing.T) {
+	e := newSmallEnv(t)
+	defer e.close()
+	e.mustApply(appendOf(2, "", 1, testRow{time: micros(20000, 1)}))
+	e.checkpoint()
+	if got := partFiles(e.files()); len(got) != 1 {
+		t.Fatalf("part files before delete = %v, want 1", got)
+	}
+
+	e.lsn++
+	e.at = e.at.Add(time.Second)
+	txn := e.s.Begin(e.lsn, e.at, false)
+	txn.Delete(logentry.ColumnarDelete{TableID: 2})
+	if err := txn.Finish(false); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	txn.PublishBefore()
+	txn.Write(e.kv)
+	e.batch++
+
+	// Simulate an automatic KV flush completing before PublishAfter runs.
+	e.flushKV()
+
+	txn.PublishAfter(e.batch)
+
+	if got := partFiles(e.files()); len(got) != 0 {
+		t.Errorf("part files left on disk after PublishAfter = %v, want none", got)
+	}
+	e.s.mu.Lock()
+	pending := len(e.s.pending)
+	e.s.mu.Unlock()
+	if pending != 0 {
+		t.Errorf("pending removals left after PublishAfter = %d, want 0", pending)
+	}
+}
+
+// TestUnreserveUnlinksPendingPartWhenLastReservationEnds checks that releasing
+// the final reservation on a pending dropped part unlinks it immediately when
+// durable already covers its batch.
+func TestUnreserveUnlinksPendingPartWhenLastReservationEnds(t *testing.T) {
+	e := newSmallEnv(t)
+	defer e.close()
+	e.mustApply(appendOf(2, "", 1, testRow{time: micros(20000, 1)}))
+	e.checkpoint()
+	parts := e.s.head.parts[dayKey{2, 20000}]
+	if len(parts) != 1 {
+		t.Fatalf("live parts = %d, want 1", len(parts))
+	}
+	p := parts[0]
+
+	// Hold a reservation while the part is dropped and flushed.
+	e.s.mu.Lock()
+	e.s.reserved[p.Name()]++
+	e.s.mu.Unlock()
+
+	e.mustApply(logentry.ColumnarDelete{TableID: 2})
+	e.flushKV()
+	if got := partFiles(e.files()); len(got) != 1 {
+		t.Fatalf("part files while reserved = %v, want 1", got)
+	}
+
+	e.s.unreserve([]PartInfo{p})
+	if got := partFiles(e.files()); len(got) != 0 {
+		t.Errorf("part files left on disk after unreserve = %v, want none", got)
+	}
+	e.s.mu.Lock()
+	pending := len(e.s.pending)
+	e.s.mu.Unlock()
+	if pending != 0 {
+		t.Errorf("pending removals left after unreserve = %d, want 0", pending)
+	}
+}

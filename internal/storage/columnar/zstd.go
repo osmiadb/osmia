@@ -16,43 +16,97 @@ import (
 // goroutines of its node share. An encoder and a decoder hold channels of
 // their own, so the codecs of one node stay apart from those of another,
 // also in a test that runs each node in a bubble of testing/synctest.
+//
+// The codecs keep the idle encoders and decoders in lists of their own, not
+// in a sync.Pool. The runtime keeps the items of a sync.Pool for two
+// collections after the last reference to the Pool goes, so a process that
+// opens many short-lived Pools, such as a test that opens a node for each
+// point of a crash, holds their encoders long after the nodes closed. Each
+// list holds at most codecsIdleMax items. A call that finds its list empty
+// makes a new item, and an item returned to a full list is left to the
+// garbage collector.
 type codecs struct {
-	encoders, decoders sync.Pool
+	mu       sync.Mutex
+	encoders []*zstd.Encoder
+	decoders []*zstd.Decoder
 }
 
 // newCodecs returns empty codecs.
 func newCodecs() *codecs {
-	c := &codecs{}
-	c.encoders.New = func() any {
-		e, err := zstd.NewWriter(nil,
-			zstd.WithEncoderLevel(zstd.SpeedDefault),
-			zstd.WithEncoderConcurrency(1),
-			zstd.WithEncoderCRC(false),
-			zstd.WithZeroFrames(true),
-			zstd.WithLowerEncoderMem(true))
-		if err != nil {
-			panic(fmt.Sprintf("columnar: make a zstd encoder: %v", err))
-		}
+	return &codecs{}
+}
+
+// codecsIdleMax is the most idle encoders, and the most idle decoders, that
+// codecs keep. An idle encoder takes tens of KiB.
+const codecsIdleMax = 16
+
+// encoder returns an idle encoder, or a new one.
+func (c *codecs) encoder() *zstd.Encoder {
+	c.mu.Lock()
+	if n := len(c.encoders); n > 0 {
+		e := c.encoders[n-1]
+		c.encoders[n-1] = nil
+		c.encoders = c.encoders[:n-1]
+		c.mu.Unlock()
 		return e
 	}
-	c.decoders.New = func() any {
-		d, err := zstd.NewReader(nil,
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxMemory(chunkRawMax),
-			zstd.WithDecodeAllCapLimit(true),
-			zstd.WithDecoderLowmem(true))
-		if err != nil {
-			panic(fmt.Sprintf("columnar: make a zstd decoder: %v", err))
-		}
+	c.mu.Unlock()
+	e, err := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithEncoderCRC(false),
+		zstd.WithZeroFrames(true),
+		zstd.WithLowerEncoderMem(true))
+	if err != nil {
+		panic(fmt.Sprintf("columnar: make a zstd encoder: %v", err))
+	}
+	return e
+}
+
+// releaseEncoder keeps e for a later call, while the list has room.
+func (c *codecs) releaseEncoder(e *zstd.Encoder) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.encoders) < codecsIdleMax {
+		c.encoders = append(c.encoders, e)
+	}
+}
+
+// decoder returns an idle decoder, or a new one.
+func (c *codecs) decoder() *zstd.Decoder {
+	c.mu.Lock()
+	if n := len(c.decoders); n > 0 {
+		d := c.decoders[n-1]
+		c.decoders[n-1] = nil
+		c.decoders = c.decoders[:n-1]
+		c.mu.Unlock()
 		return d
 	}
-	return c
+	c.mu.Unlock()
+	d, err := zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxMemory(chunkRawMax),
+		zstd.WithDecodeAllCapLimit(true),
+		zstd.WithDecoderLowmem(true))
+	if err != nil {
+		panic(fmt.Sprintf("columnar: make a zstd decoder: %v", err))
+	}
+	return d
+}
+
+// releaseDecoder keeps d for a later call, while the list has room.
+func (c *codecs) releaseDecoder(d *zstd.Decoder) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.decoders) < codecsIdleMax {
+		c.decoders = append(c.decoders, d)
+	}
 }
 
 // compress appends the zstd frame of raw to b.
 func (c *codecs) compress(b, raw []byte) []byte {
-	e := c.encoders.Get().(*zstd.Encoder)
-	defer c.encoders.Put(e)
+	e := c.encoder()
+	defer c.releaseEncoder(e)
 	return e.EncodeAll(raw, b)
 }
 
@@ -113,8 +167,8 @@ func (c *codecs) decompress(src []byte, n int) ([]byte, error) {
 	if len(rem) != wantTrail || maxOut < uint64(n) {
 		return nil, fmt.Errorf("a column chunk of %d bytes does not hold %d raw bytes", n, n)
 	}
-	d := c.decoders.Get().(*zstd.Decoder)
-	defer c.decoders.Put(d)
+	d := c.decoder()
+	defer c.releaseDecoder(d)
 	out, err := d.DecodeAll(src, make([]byte, 0, n))
 	if err != nil {
 		return nil, fmt.Errorf("decompress a column chunk of %d bytes: %w", n, err)

@@ -1,58 +1,40 @@
 package harness
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // The checks of the idempotency keys run on the history and the committed
-// entries of a run on a server, as a part of CheckTransactions. The requests
-// of one key of one tenant are the sends of one transaction: they have the
-// same statements, and so the same marker. The marker of a committed entry
-// names the key, and the entry belongs to one send of the key: the send that
-// ran and committed. The other sends got the first response replayed, got
-// an error, ran before that send and did not commit, or have an unknown
-// outcome.
+// entries of a run on a server, as a part of CheckTransactions. Requests of
+// one (tenant, key) that share a marker are sends of one logical transaction;
+// after a TTL expiry or PURGE TENANT, the same (tenant, key) may be reused
+// with a fresh marker in a later commit epoch. Intentional reuse probes
+// (Request.isKeyReuseProbe) reuse an active (tenant, key) with different SQL,
+// TTL, or method expecting IDEMPOTENCY_KEY_REUSED and zero marker commit.
 //
-// TX-6 says that the requests of the key take effect at most once while the
+// TX-6 says that the requests of a key take effect at most once while the
 // record of the key is valid, and that a resend gets the first response.
-// The record of a key that a commit at the leader time T wrote is valid
-// while the leader time is before T plus the TTL, and until a PURGE TENANT
-// of its tenant removes it. The leader time is the
-// same at the leader and in the entries, and it does not go back (TX-7), so
-// the leader times of the entries bound the leader time at which a send
-// read the record: not before the leader time of the latest commit of a
-// transaction that succeeded before the send started, and not after the
-// leader time of a commit of a transaction that started after the send
-// ended. The checks of TX-6:
-//
-//   - The marker of a key is committed at most once.
-//   - A send that started after a transaction that succeeded and whose
-//     commit is at the LSN of the commit of the key or later, and that read
-//     the record before its expiry, gets the first response replayed: it
-//     does not run again.
-//   - A send that read the record after its expiry, or after a purge of its
-//     tenant, does not get it replayed.
-//   - The replayed responses of the batches of a key are the first
-//     response: the response of the send that ran and committed, when its
-//     client got it, and otherwise the same response for each.
-//   - A send that got the first response replayed has its marker committed.
-//   - No send gets IDEMPOTENCY_KEY_REUSED: the load sends no other request
-//     with a key that it used in a tenant.
-//
-// The committed entry of a send with a key writes the record of the key,
-// and no other record (TX-2). An entry without a marker can only delete
-// records, as the removal of the expired records does.
+// The record of a key that a commit at leader time T on shard S wrote is
+// valid while shard S's leader time is before T plus the TTL, and until a
+// PURGE TENANT of its tenant removes it or a later epoch overwrites it.
+// Leader time on each shard is monotonic (TX-7), so shard-local causal
+// windows bound the leader time at which a send read the record without
+// mixing clocks across shards.
 
-// keyGroup is the sends of one idempotency key of one tenant, in the order
-// of their starts.
+// keyGroup is the sends of one idempotency key of one tenant that belong to
+// one logical request (marker), in the order of their starts.
 type keyGroup struct {
 	tenant, key string
 	ttl         time.Duration
@@ -61,32 +43,74 @@ type keyGroup struct {
 	marker      int64
 }
 
-// groupKeys puts each operation with an idempotency key in the group of its
-// key and tenant, and gives each send of a group the marker of the group.
-// It fails when the sends of a group have different methods, TTLs, or
-// markers, or when two groups have one marker: the load does not send such
-// requests.
+// keyEpoch is one committed record epoch of a (tenant, key) on its target
+// shard.
+type keyEpoch struct {
+	commitLSN  logentry.LSN
+	commitTime time.Time
+	ttl        time.Duration
+	expiry     time.Time
+	purgeLSN   logentry.LSN
+	nextLSN    logentry.LSN
+	commitOp   int
+	assigned   bool
+	method     string
+	first      *Response
+	groupIdx   int
+}
+
+// groupKeys puts each non-probe operation with an idempotency key in the group
+// of its (tenant, key, marker), and registers unique fresh markers of
+// KeyReuseProbe operations in byMarker without adding them to any keyGroup.
 func (c *txChecker) groupKeys() error {
 	c.group = make([]int, len(c.ops))
-	index := map[[2]string]int{}
-	for i, op := range c.ops {
+	for i := range c.ops {
 		c.group[i] = -1
+	}
+	// byKey tracks all groups created for a (tenant, key) pair, in start order.
+	byKey := map[[2]string][]int{}
+	// Pass 1: group non-probe keyed operations.
+	for i, op := range c.ops {
 		req := op.Request
-		if req.Key == "" {
+		if req.Key == "" || req.isKeyReuseProbe() {
 			continue
 		}
 		id := [2]string{req.Tenant, req.Key}
-		g, ok := index[id]
-		if !ok {
+		m := c.marker[i]
+		g := -1
+		for _, cand := range byKey[id] {
+			kg := &c.groups[cand]
+			if m != 0 {
+				if kg.marker == m {
+					g = cand
+					break
+				}
+				if kg.marker == 0 && kg.method == req.Method && kg.ttl == req.ttl() {
+					g = cand
+					break
+				}
+			} else if kg.method == req.Method && kg.ttl == req.ttl() {
+				// An unmarked send (such as a replayed MethodTransaction) joins
+				// the latest compatible group for (tenant, key) started so far.
+				g = cand
+			}
+		}
+		if g < 0 {
+			// If a group already exists for (tenant, key) with the same marker
+			// (or unmarked) but incompatible method/TTL, report a load error.
+			if m == 0 && len(byKey[id]) > 0 {
+				firstOp := c.groups[byKey[id][0]].ops[0]
+				return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL or method than operation %d", op.ID, req.Key, req.Tenant, c.ops[firstOp].ID)
+			}
 			g = len(c.groups)
-			index[id] = g
-			c.groups = append(c.groups, keyGroup{tenant: req.Tenant, key: req.Key, ttl: req.ttl(), method: req.Method})
+			byKey[id] = append(byKey[id], g)
+			c.groups = append(c.groups, keyGroup{tenant: req.Tenant, key: req.Key, ttl: req.ttl(), method: req.Method, marker: m})
 		}
 		kg := &c.groups[g]
 		if req.ttl() != kg.ttl || req.Method != kg.method {
 			return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL or method than operation %d", op.ID, req.Key, req.Tenant, c.ops[kg.ops[0]].ID)
 		}
-		if m := c.marker[i]; m != 0 {
+		if m != 0 {
 			if kg.marker != 0 && kg.marker != m {
 				return fmt.Errorf("operation %d sends the key %q of the tenant %q with the marker %d, and operation %d with the marker %d", op.ID, req.Key, req.Tenant, m, c.ops[kg.ops[0]].ID, kg.marker)
 			}
@@ -107,14 +131,44 @@ func (c *txChecker) groupKeys() error {
 		}
 		c.byMarker[kg.marker] = c.representative(g)
 	}
+	// Pass 2: register fresh markers belonging exclusively to KeyReuseProbe
+	// operations so any commit of a reuse probe is attributed to all of its
+	// resends (preferring an OK send as the representative in byMarker).
+	for i, op := range c.ops {
+		req := op.Request
+		if req.Key == "" || !req.isKeyReuseProbe() {
+			continue
+		}
+		m := c.marker[i]
+		if m == 0 {
+			continue
+		}
+		if prev, ok := c.byMarker[m]; !ok {
+			c.byMarker[m] = i
+		} else if c.ops[prev].Request.isKeyReuseProbe() && c.ops[prev].Outcome != OK && op.Outcome == OK {
+			c.byMarker[m] = i
+		}
+	}
 	return nil
 }
 
 // sends returns the operations whose marker is the marker of operation i:
-// the sends of its key, or i alone.
+// the sends of its key group, all resends of a fresh-marker KeyReuseProbe,
+// or i alone.
 func (c *txChecker) sends(i int) []int {
 	if g := c.group[i]; g >= 0 {
 		return c.groups[g].ops
+	}
+	if op := c.ops[i]; op.Request != nil && op.Request.isKeyReuseProbe() && c.marker[i] != 0 {
+		var out []int
+		for j, o := range c.ops {
+			if o.Request != nil && o.Request.isKeyReuseProbe() && o.Request.Tenant == op.Request.Tenant && o.Request.Key == op.Request.Key && c.marker[j] == c.marker[i] {
+				out = append(out, j)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
 	}
 	return []int{i}
 }
@@ -128,6 +182,9 @@ func (c *txChecker) sentMarker(i int) bool {
 			return true
 		}
 	}
+	if i >= len(c.statements) {
+		return false
+	}
 	for j, s := range c.ops[i].Request.Steps {
 		if m, ok, err := markerOf(c.statements[i][j], s.Params); err == nil && ok && m == c.marker[i] {
 			return true
@@ -139,7 +196,7 @@ func (c *txChecker) sentMarker(i int) bool {
 // representative returns the send of the group g whose statements the
 // checks of its commit run: the send that ran and committed, when it is
 // known, and otherwise the first send that sent the marker. The sends of a
-// key send the same statements.
+// key group send the same statements.
 func (c *txChecker) representative(g int) int {
 	if e := c.executor(g); e >= 0 {
 		return e
@@ -284,60 +341,444 @@ func ranAgain(op Op) bool {
 	return op.Request.Method == MethodTransaction && len(op.Request.Steps) > 0
 }
 
-// checkKeys checks TX-6 on the groups of the idempotency keys, and counts
-// the scenes of the keys. done is what c.done returns.
+// onShard reports whether lsn belongs to shard (or all commits in single-shard
+// runs).
+func (c *txChecker) onShard(lsn logentry.LSN, shard string) bool {
+	return !c.multiShard || c.shardOf[lsn] == shard
+}
+
+// commitStart returns the earliest history index at which the transaction that
+// committed lsn can have started, and false when lsn has no history operation.
+func (c *txChecker) commitStart(lsn logentry.LSN) (int, bool) {
+	j, ok := c.commitOp[lsn]
+	if !ok {
+		return 0, false
+	}
+	if c.multiAssigned[lsn] {
+		return c.ops[j].Invoked, true
+	}
+	return c.started(j), true
+}
+
+// isDDLStatement reports whether s is a catalog DDL statement routed to Meta.
+func isDDLStatement(s syntax.Statement) bool {
+	switch s.(type) {
+	case *syntax.CreateTable, *syntax.DropTable, *syntax.AlterTable,
+		*syntax.CreateSchema, *syntax.DropSchema,
+		*syntax.CreateStream, *syntax.DropStream, *syntax.AlterStream,
+		*syntax.CreateConsumer, *syntax.DropConsumer, *syntax.AlterConsumer:
+		return true
+	}
+	return false
+}
+
+// targetShardOfKey returns the shard that owns the idempotency record for
+// (tenant, key) in multi-shard mode, or "" in single-shard mode.
+func (c *txChecker) targetShardOfKey(tenant, key string, ops []int, epochs []keyEpoch) string {
+	if !c.multiShard {
+		return ""
+	}
+	for _, e := range epochs {
+		if s := c.shardOf[e.commitLSN]; s != "" {
+			return s
+		}
+	}
+	if tenant != "" {
+		return shardmap.Default().ShardForTenant(tenant)
+	}
+	if _, ok := parseDDLMarker(key); ok {
+		return shardmap.MetaID
+	}
+	for _, i := range ops {
+		if i < len(c.statements) && len(c.statements[i]) > 0 && isDDLStatement(c.statements[i][0]) {
+			return shardmap.MetaID
+		}
+	}
+	return shardmap.GlobalID
+}
+
+// keyShardWindow returns the shard-local causal window [lower, upper] on shard
+// for operation i: lower is the latest commit on shard of an operation that
+// succeeded before operation i started, and upper is the latest LSN on shard
+// before the first commit on shard whose operation started after operation i
+// ended (or before i's own confirmed commit).
+func (c *txChecker) keyShardWindow(i int, shard string, done []int) (lower, upper logentry.LSN) {
+	invoked := c.ops[i].Invoked
+	for _, d := range done {
+		if c.ops[d].Ended > invoked {
+			break
+		}
+		if at := c.committed[d][0]; c.onShard(at, shard) && at > lower {
+			lower = at
+		}
+	}
+	for lsn, ok := range c.multiAssigned {
+		if !ok || !c.onShard(lsn, shard) || lsn <= lower {
+			continue
+		}
+		d := c.commitOp[lsn]
+		if op := c.ops[d]; op.Outcome == OK && op.Ended >= 0 && op.Ended <= invoked {
+			lower = lsn
+		}
+	}
+	// If operation i is the confirmed executor of a commit on shard, it read
+	// strictly before its own commit.
+	var ownLSN logentry.LSN
+	if at := c.committed[i]; len(at) == 1 && (c.group[i] < 0 || c.executor(c.group[i]) == i) && c.onShard(at[0], shard) {
+		ownLSN = at[0]
+	} else if len(at) > 1 {
+		for _, lsn := range at {
+			if c.multiAssigned[lsn] && c.commitOp[lsn] == i && c.onShard(lsn, shard) {
+				ownLSN = lsn
+				break
+			}
+		}
+	}
+	if ownLSN > 0 {
+		for _, lsn := range c.lsns {
+			if !c.onShard(lsn, shard) {
+				continue
+			}
+			if lsn >= ownLSN {
+				break
+			}
+			upper = lsn
+		}
+		return lower, max(upper, lower)
+	}
+	end := c.ops[i].Ended
+	for _, lsn := range c.lsns {
+		if !c.onShard(lsn, shard) {
+			continue
+		}
+		if start, ok := c.commitStart(lsn); ok && end >= 0 && start > end {
+			break
+		}
+		upper = lsn
+	}
+	return lower, max(upper, lower)
+}
+
+// buildKeyEpochs builds the sorted list of committed record epochs for
+// (tenant, key) across groupIdxs and any committed reuse probes.
+func (c *txChecker) buildKeyEpochs(tenant, key string, groupIdxs, probeOps []int) []keyEpoch {
+	type rawCommit struct {
+		lsn      logentry.LSN
+		groupIdx int
+		probeOp  int
+	}
+	seen := map[logentry.LSN]bool{}
+	var raw []rawCommit
+	for _, g := range groupIdxs {
+		kg := c.groups[g]
+		if len(kg.ops) == 0 {
+			continue
+		}
+		for _, lsn := range c.committed[kg.ops[0]] {
+			if !seen[lsn] {
+				seen[lsn] = true
+				raw = append(raw, rawCommit{lsn: lsn, groupIdx: g, probeOp: -1})
+			}
+		}
+	}
+	for _, p := range probeOps {
+		for _, lsn := range c.committed[p] {
+			if !seen[lsn] {
+				seen[lsn] = true
+				raw = append(raw, rawCommit{lsn: lsn, groupIdx: -1, probeOp: p})
+			}
+		}
+	}
+	slices.SortFunc(raw, func(a, b rawCommit) int { return cmp.Compare(a.lsn, b.lsn) })
+	epochs := make([]keyEpoch, len(raw))
+	for k, item := range raw {
+		lsn := item.lsn
+		commitTime := c.leaderTime[lsn]
+		var (
+			ttl      time.Duration
+			method   string
+			commitOp = -1
+			assigned bool
+			first    *Response
+		)
+		if item.groupIdx >= 0 {
+			kg := c.groups[item.groupIdx]
+			ttl, method = kg.ttl, kg.method
+			if len(c.committed[kg.ops[0]]) == 1 {
+				if e := c.executor(item.groupIdx); e >= 0 {
+					commitOp, assigned = e, true
+					if c.ops[e].Outcome == OK {
+						first = c.ops[e].Response
+					}
+				}
+			} else if c.multiAssigned[lsn] {
+				e := c.commitOp[lsn]
+				commitOp, assigned = e, true
+				if c.ops[e].Outcome == OK && !replayed(c.ops[e]) {
+					first = c.ops[e].Response
+				}
+			}
+		} else {
+			execOp := item.probeOp
+			if co, ok := c.commitOp[lsn]; ok {
+				execOp = co
+			}
+			op := c.ops[execOp]
+			ttl, method = op.Request.ttl(), op.Request.Method
+			commitOp, assigned = execOp, true
+			if op.Outcome == OK && !replayed(op) {
+				first = op.Response
+			}
+		}
+		var nextLSN logentry.LSN
+		if k+1 < len(raw) {
+			nextLSN = raw[k+1].lsn
+		}
+		purgeLSN := c.purgeAfter(tenant, lsn)
+		if nextLSN > 0 && purgeLSN >= nextLSN {
+			purgeLSN = 0
+		}
+		epochs[k] = keyEpoch{
+			commitLSN:  lsn,
+			commitTime: commitTime,
+			ttl:        ttl,
+			expiry:     commitTime.Add(ttl),
+			purgeLSN:   purgeLSN,
+			nextLSN:    nextLSN,
+			commitOp:   commitOp,
+			assigned:   assigned,
+			method:     method,
+			first:      first,
+			groupIdx:   item.groupIdx,
+		}
+	}
+	return epochs
+}
+
+// canReadRecord reports whether operation i with shard-local window
+// [lower, upper] can have read the valid idempotency record of epoch e.
+func (c *txChecker) canReadRecord(i int, e keyEpoch, lower, upper logentry.LSN) bool {
+	if e.commitLSN > upper {
+		return false
+	}
+	if e.assigned && e.commitOp == i {
+		return false
+	}
+	if e.nextLSN > 0 && lower >= e.nextLSN {
+		return false
+	}
+	if e.purgeLSN > 0 && lower >= e.purgeLSN {
+		return false
+	}
+	if lower > 0 && !c.leaderTime[lower].Before(e.expiry) {
+		return false
+	}
+	return true
+}
+
+// mustReadRecord reports whether operation i with shard-local window
+// [lower, upper] on shard must have read the valid idempotency record of
+// epoch e.
+func (c *txChecker) mustReadRecord(i int, e keyEpoch, shard string, lower, upper logentry.LSN) bool {
+	if e.assigned && e.commitOp == i {
+		return false
+	}
+	if e.commitLSN > lower {
+		return false
+	}
+	if e.nextLSN > 0 && upper >= e.nextLSN {
+		return false
+	}
+	if e.purgeLSN > 0 && upper >= e.purgeLSN {
+		return false
+	}
+	return c.beforeExpiryOnShard(i, shard, e.expiry, e.ttl)
+}
+
+// diffReplay compares a replayed response got against the first response want
+// for method: full diffResponses (Results, AppendCounts, Emits) for ExecuteTx,
+// and exact Emits comparison for Transaction (which returns no step Results on
+// replay).
+func diffReplay(method string, want, got *Response) string {
+	if method == MethodTransaction {
+		if len(got.Results) != 0 {
+			return fmt.Sprintf("returns %d step results on a replayed Transaction, want 0", len(got.Results))
+		}
+		return diffResponses(&Response{Emits: want.Emits}, &Response{Emits: got.Emits}, nil)
+	}
+	return diffResponses(want, got, nil)
+}
+
+// checkKeys checks TX-6 on all idempotency keys (across all epochs and reuse
+// probes) using shard-local causal windows, and counts the scenes of the keys.
 func (c *txChecker) checkKeys(done []int) {
 	if c.scenes == nil {
 		c.scenes = Scenes{}
 	}
-	c.scenes.Add(Scenes{SceneResendUnknown: 0, SceneSameKeyAtOnce: 0, SceneResendAfterTTL: 0, SceneBeginWaitsForKey: 0, SceneSameKeyOtherTenant: 0})
-	tenants := map[string]int{}
+	c.scenes.Add(Scenes{
+		SceneResendUnknown: 0, SceneSameKeyAtOnce: 0, SceneResendAfterTTL: 0,
+		SceneBeginWaitsForKey: 0, SceneSameKeyOtherTenant: 0, SceneIdempotencyKeyReused: 0,
+	})
+	type keyBundle struct {
+		tenant, key string
+		groups      []int
+		probes      []int
+	}
+	bundles := map[[2]string]*keyBundle{}
+	var order [][2]string
+	getBundle := func(tenant, key string) *keyBundle {
+		id := [2]string{tenant, key}
+		b, ok := bundles[id]
+		if !ok {
+			b = &keyBundle{tenant: tenant, key: key}
+			bundles[id] = b
+			order = append(order, id)
+		}
+		return b
+	}
 	for g, kg := range c.groups {
-		for _, i := range kg.ops {
-			if op := c.ops[i]; op.Reason == reasons.IdempotencyKeyReused.Reason() {
-				c.add("TX-6", "operation %d got IDEMPOTENCY_KEY_REUSED for the key %q of the tenant %q, and each request of the key in the tenant is the same", op.ID, kg.key, kg.tenant)
-			}
-		}
-		if slices.ContainsFunc(kg.ops, func(i int) bool { return c.ops[i].Outcome != Unknown }) {
-			tenants[kg.key]++
-		}
-		c.countKeyScenes(kg)
-		at := c.committed[kg.ops[0]]
-		if len(at) != 1 {
+		b := getBundle(kg.tenant, kg.key)
+		b.groups = append(b.groups, g)
+	}
+	for i, op := range c.ops {
+		if op.Request == nil || op.Request.Key == "" || !op.Request.isKeyReuseProbe() {
 			continue
 		}
-		lsn := at[0]
-		expiry := c.leaderTime[lsn].Add(kg.ttl)
-		purged := c.purgeAfter(kg.tenant, lsn)
-		var first *Response
-		if e := c.executor(g); e >= 0 && c.ops[e].Outcome == OK {
-			first = c.ops[e].Response
+		b := getBundle(op.Request.Tenant, op.Request.Key)
+		b.probes = append(b.probes, i)
+	}
+
+	tenants := map[string]int{}
+	for _, id := range order {
+		b := bundles[id]
+		var normalOps []int
+		for _, g := range b.groups {
+			normalOps = append(normalOps, c.groups[g].ops...)
+			c.countKeyScenes(c.groups[g])
 		}
-		for _, i := range kg.ops {
+		slices.Sort(normalOps)
+		if slices.ContainsFunc(normalOps, func(i int) bool { return c.ops[i].Outcome != Unknown }) {
+			tenants[b.key]++
+		}
+		epochs := c.buildKeyEpochs(b.tenant, b.key, b.groups, b.probes)
+		shard := c.targetShardOfKey(b.tenant, b.key, slices.Concat(normalOps, b.probes), epochs)
+
+		// Verify that consecutive epochs belonging to different groups (such as
+		// fresh-marker reuse) are separated by TTL expiry or PURGE TENANT.
+		for k := range len(epochs) - 1 {
+			if epochs[k].groupIdx == epochs[k+1].groupIdx && epochs[k].groupIdx >= 0 {
+				continue
+			}
+			purged := epochs[k].purgeLSN > 0 && epochs[k].purgeLSN < epochs[k+1].commitLSN
+			expired := epochs[k].ttl > 0 && !epochs[k+1].commitTime.Before(epochs[k].expiry)
+			if !purged && !expired {
+				c.add("TX-6", "the key %q of the tenant %q committed at LSN %d and again at LSN %d before its record expired or was purged", b.key, b.tenant, epochs[k].commitLSN, epochs[k+1].commitLSN)
+			}
+		}
+
+		// Check every normal send of (tenant, key).
+		for _, i := range normalOps {
 			op := c.ops[i]
-			lower, upper, _ := c.window(i, done)
-			after := lower > 0 && !c.leaderTime[lower].Before(expiry)
-			if after {
-				c.scenes[SceneResendAfterTTL]++
+			g := c.group[i]
+			lower, upper := c.keyShardWindow(i, shard, done)
+			if op.Reason == reasons.IdempotencyKeyReused.Reason() {
+				otherValid := false
+				for _, e := range epochs {
+					if e.groupIdx != g && c.canReadRecord(i, e, lower, upper) {
+						otherValid = true
+						break
+					}
+				}
+				if !otherValid {
+					c.add("TX-6", "operation %d got IDEMPOTENCY_KEY_REUSED for the key %q of the tenant %q, and each request of the key in the tenant is the same", op.ID, b.key, b.tenant)
+				}
+			}
+			if len(epochs) == 0 {
+				if replayed(op) && (c.marker[i] == 0 || op.Outcome != OK) {
+					c.add("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed, and no commit of the key exists", op.ID, b.key, b.tenant)
+				}
+				continue
+			}
+			// Count SceneResendAfterTTL accurately across all epochs.
+			for _, e := range epochs {
+				if lower > 0 && e.commitLSN <= lower && (e.nextLSN == 0 || lower < e.nextLSN) && (e.purgeLSN == 0 || lower < e.purgeLSN) && !c.leaderTime[lower].Before(e.expiry) {
+					c.scenes[SceneResendAfterTTL]++
+					break
+				}
+			}
+			var cands []int
+			for k, e := range epochs {
+				if c.canReadRecord(i, e, lower, upper) {
+					cands = append(cands, k)
+				}
 			}
 			switch {
-			case replayed(op) && after:
-				c.add("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed, and it started after the commit at LSN %d with the leader time %s, after the expiry %s of the record of the key", op.ID, kg.key, kg.tenant, lower, c.leaderTime[lower].UTC().Format(time.RFC3339Nano), expiry.UTC().Format(time.RFC3339Nano))
-			case replayed(op) && purged > 0 && purged <= lower:
-				c.add("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed, and it started after PURGE TENANT of the tenant at LSN %d removed the record of the key", op.ID, kg.key, kg.tenant, purged)
-			case purged > 0 && purged <= upper:
-				// The send can have read the state after the purge, which
-				// removed the record, and run again.
-			case replayed(op) && op.Request.Method == MethodExecuteTx:
-				if first == nil {
-					first = op.Response
+			case replayed(op):
+				if len(cands) == 0 {
+					c.reportDeadZoneReplay(op, b.tenant, b.key, epochs, lower, upper)
+					continue
 				}
-				if d := diffResponses(first, op.Response, nil); d != "" {
-					c.add("TX-6", "operation %d got a replayed response of the key %q of the tenant %q that is not the first response: it %s", op.ID, kg.key, kg.tenant, d)
+				if op.Request.Method == MethodTransaction && len(op.Request.Steps) > 0 {
+					c.add("TX-6", "operation %d got a replayed Transaction response of the key %q of the tenant %q after sending %d statements", op.ID, b.key, b.tenant, len(op.Request.Steps))
+					continue
 				}
-			case lsn <= lower && c.beforeExpiry(i, expiry, kg.ttl) && ranAgain(op):
-				c.add("TX-6", "operation %d of the key %q of the tenant %q started after the commit of the key at LSN %d was visible, within the TTL, and the server ran it again: it ended with %s", op.ID, kg.key, kg.tenant, lsn, describeRun(op))
+				// An ExecuteTx send can only replay an ExecuteTx epoch of its own group.
+				if op.Request.Method == MethodExecuteTx {
+					cands = slices.DeleteFunc(cands, func(k int) bool {
+						return epochs[k].method != MethodExecuteTx || epochs[k].groupIdx != g
+					})
+					if len(cands) == 0 {
+						c.add("TX-6", "operation %d got a replayed ExecuteTx response of the key %q of the tenant %q with no compatible ExecuteTx epoch in window LSN [%d, %d]", op.ID, b.key, b.tenant, lower, upper)
+						continue
+					}
+				}
+				if len(cands) == 1 {
+					e := &epochs[cands[0]]
+					if e.first == nil {
+						e.first = op.Response
+					} else if d := diffReplay(op.Request.Method, e.first, op.Response); d != "" {
+						c.add("TX-6", "operation %d got a replayed response of the key %q of the tenant %q that is not the first response: it %s", op.ID, b.key, b.tenant, d)
+					}
+				} else {
+					matched := false
+					var firstDiff string
+					for _, k := range cands {
+						e := &epochs[k]
+						if e.first == nil {
+							matched = true
+							break
+						}
+						d := diffReplay(op.Request.Method, e.first, op.Response)
+						if d == "" {
+							matched = true
+							break
+						}
+						if firstDiff == "" {
+							firstDiff = d
+						}
+					}
+					if !matched {
+						c.add("TX-6", "operation %d got a replayed response of the key %q of the tenant %q that is not the first response of any candidate epoch: it %s", op.ID, b.key, b.tenant, firstDiff)
+					}
+				}
+			case ranAgain(op):
+				for _, e := range epochs {
+					if !c.mustReadRecord(i, e, shard, lower, upper) {
+						continue
+					}
+					if e.groupIdx == g {
+						c.add("TX-6", "operation %d of the key %q of the tenant %q started after the commit of the key at LSN %d was visible, within the TTL, and the server ran it again: it ended with %s", op.ID, b.key, b.tenant, e.commitLSN, describeRun(op))
+					} else if op.Reason != reasons.IdempotencyKeyReused.Reason() {
+						c.add("TX-6", "operation %d of the key %q of the tenant %q ran with different content while the record from LSN %d was valid: it ended with %s", op.ID, b.key, b.tenant, e.commitLSN, describeRun(op))
+					}
+					break
+				}
 			}
+		}
+
+		// Check every intentional KeyReuseProbe of (tenant, key).
+		for _, p := range b.probes {
+			c.checkReuseProbe(p, b.tenant, b.key, shard, epochs, done)
 		}
 	}
 	for _, n := range tenants {
@@ -347,24 +788,168 @@ func (c *txChecker) checkKeys(done []int) {
 	}
 }
 
+// reportDeadZoneReplay reports a TX-6 violation when a replayed operation op
+// has zero candidate epochs in its shard-local causal window [lower, upper].
+func (c *txChecker) reportDeadZoneReplay(op Op, tenant, key string, epochs []keyEpoch, lower, upper logentry.LSN) {
+	for k := len(epochs) - 1; k >= 0; k-- {
+		e := epochs[k]
+		if e.commitLSN > lower {
+			continue
+		}
+		if e.purgeLSN > 0 && e.purgeLSN <= lower {
+			c.add("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed, and it started after PURGE TENANT of the tenant at LSN %d removed the record of the key", op.ID, key, tenant, e.purgeLSN)
+			return
+		}
+		if lower > 0 && !c.leaderTime[lower].Before(e.expiry) {
+			c.add("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed, and it started after the commit at LSN %d with the leader time %s, after the expiry %s of the record of the key", op.ID, key, tenant, lower, c.leaderTime[lower].UTC().Format(time.RFC3339Nano), e.expiry.UTC().Format(time.RFC3339Nano))
+			return
+		}
+	}
+	c.add("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed in a dead zone with no valid record (window LSN [%d, %d])", op.ID, key, tenant, lower, upper)
+}
+
+// probeOwnCommitted reports whether reuse probe p's own fresh marker was
+// committed.
+func (c *txChecker) probeOwnCommitted(p int) bool {
+	if len(c.committed[p]) > 0 {
+		return true
+	}
+	if m := c.marker[p]; m != 0 {
+		if owner, ok := c.byMarker[m]; ok && owner != p && c.ops[owner].Request.isKeyReuseProbe() && len(c.committed[owner]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// checkReuseProbe verifies TX-6 on an intentional KeyReuseProbe operation p:
+// while an earlier epoch of (tenant, key) is active, the probe must reject
+// with IDEMPOTENCY_KEY_REUSED and commit zero markers.
+func (c *txChecker) checkReuseProbe(p int, tenant, key, shard string, epochs []keyEpoch, done []int) {
+	op := c.ops[p]
+	lower, upper := c.keyShardWindow(p, shard, done)
+	ownCommitted := c.probeOwnCommitted(p)
+
+	var canReadOther bool
+	var mustOther *keyEpoch
+	for k := range epochs {
+		e := &epochs[k]
+		if e.groupIdx < 0 && e.commitOp == p {
+			continue
+		}
+		if c.canReadRecord(p, *e, lower, upper) {
+			canReadOther = true
+		}
+		if mustOther == nil && c.mustReadRecord(p, *e, shard, lower, upper) {
+			mustOther = e
+		}
+	}
+
+	if op.Reason == reasons.IdempotencyKeyReused.Reason() {
+		switch {
+		case ownCommitted:
+			c.add("TX-6", "reuse probe operation %d got IDEMPOTENCY_KEY_REUSED for the key %q of the tenant %q, and its marker %d was committed", op.ID, key, tenant, c.marker[p])
+		case !canReadOther:
+			c.add("TX-6", "reuse probe operation %d got IDEMPOTENCY_KEY_REUSED for the key %q of the tenant %q with no valid record in window LSN [%d, %d]", op.ID, key, tenant, lower, upper)
+		default:
+			c.scenes[SceneIdempotencyKeyReused]++
+		}
+		return
+	}
+	if replayed(op) && !ownCommitted {
+		c.add("TX-6", "reuse probe operation %d got a replayed response for the key %q of the tenant %q instead of IDEMPOTENCY_KEY_REUSED", op.ID, key, tenant)
+		return
+	}
+	if mustOther != nil {
+		switch {
+		case ownCommitted:
+			c.add("TX-6", "reuse probe operation %d committed its marker %d for the key %q of the tenant %q while the record from LSN %d was valid", op.ID, c.marker[p], key, tenant, mustOther.commitLSN)
+		case op.Outcome == OK:
+			c.add("TX-6", "reuse probe operation %d succeeded for the key %q of the tenant %q while the record from LSN %d was valid, want IDEMPOTENCY_KEY_REUSED", op.ID, key, tenant, mustOther.commitLSN)
+		case op.Outcome == Fail && op.Reason != "" && op.Reason != reasons.LeaderUnavailable.Reason():
+			c.add("TX-6", "reuse probe operation %d failed with %s for the key %q of the tenant %q while the record from LSN %d was valid, want IDEMPOTENCY_KEY_REUSED", op.ID, op.Reason, key, tenant, mustOther.commitLSN)
+		}
+	}
+}
+
+// emitCommitCandidates returns the candidate commit LSNs that operation i can
+// correspond to when checking stream emit results and returned receipts,
+// covering single-commit operations as well as multi-epoch (M >= 2) keyed
+// operations and replays.
+func (c *txChecker) emitCommitCandidates(i int, done []int) []logentry.LSN {
+	op := c.ops[i]
+	at := c.committed[i]
+	if len(at) == 1 {
+		return at
+	}
+	if op.Request == nil || op.Request.Key == "" {
+		return nil
+	}
+	if !replayed(op) && len(at) > 1 {
+		for _, lsn := range at {
+			if c.multiAssigned[lsn] && c.commitOp[lsn] == i {
+				return []logentry.LSN{lsn}
+			}
+		}
+		var out []logentry.LSN
+		for _, lsn := range at {
+			if sends := c.sendsOf[lsn]; len(sends) == 0 || slices.Contains(sends, i) {
+				out = append(out, lsn)
+			}
+		}
+		return out
+	}
+	if replayed(op) {
+		var groupIdxs, probeOps []int
+		for g, kg := range c.groups {
+			if kg.tenant == op.Request.Tenant && kg.key == op.Request.Key {
+				groupIdxs = append(groupIdxs, g)
+			}
+		}
+		for j, o := range c.ops {
+			if o.Request != nil && o.Request.Tenant == op.Request.Tenant && o.Request.Key == op.Request.Key && o.Request.isKeyReuseProbe() {
+				probeOps = append(probeOps, j)
+			}
+		}
+		epochs := c.buildKeyEpochs(op.Request.Tenant, op.Request.Key, groupIdxs, probeOps)
+		shard := c.targetShardOfKey(op.Request.Tenant, op.Request.Key, []int{i}, epochs)
+		lower, upper := c.keyShardWindow(i, shard, done)
+		var out []logentry.LSN
+		for _, e := range epochs {
+			if !c.canReadRecord(i, e, lower, upper) {
+				continue
+			}
+			if op.Request.Method == MethodExecuteTx && (e.method != MethodExecuteTx || e.groupIdx != c.group[i]) {
+				continue
+			}
+			out = append(out, e.commitLSN)
+		}
+		return out
+	}
+	return nil
+}
+
 // purgeAfter returns the LSN of the first committed PURGE TENANT of the
 // tenant tn after the LSN lsn, or 0 when tn is "" or no such purge
 // committed. A purge removes the records of the keys of its tenant.
 func (c *txChecker) purgeAfter(tn string, lsn logentry.LSN) logentry.LSN {
+	if tn == "" {
+		return 0
+	}
 	var first logentry.LSN
 	for _, p := range c.purges() {
-		if tn != "" && p.tenant == tn && p.lsn > lsn && (first == 0 || p.lsn < first) {
+		if p.tenant == tn && p.lsn > lsn && (first == 0 || p.lsn < first) {
 			first = p.lsn
 		}
 	}
 	return first
 }
 
-// beforeExpiry reports whether operation i surely read the record of its
-// key before the expiry: when the TTL ttl outlasts the run, or when a
-// transaction that started after operation i ended committed before the
+// beforeExpiryOnShard reports whether operation i surely read the record of
+// its key on shard before expiry: when ttl outlasts the run, or when a
+// transaction on shard that started after operation i ended committed before
 // expiry.
-func (c *txChecker) beforeExpiry(i int, expiry time.Time, ttl time.Duration) bool {
+func (c *txChecker) beforeExpiryOnShard(i int, shard string, expiry time.Time, ttl time.Duration) bool {
 	if ttl >= longTTL {
 		return true
 	}
@@ -373,7 +958,10 @@ func (c *txChecker) beforeExpiry(i int, expiry time.Time, ttl time.Duration) boo
 		return false
 	}
 	for _, lsn := range c.lsns {
-		if j, ok := c.commitOp[lsn]; ok && c.started(j) > end && c.leaderTime[lsn].Before(expiry) {
+		if !c.onShard(lsn, shard) {
+			continue
+		}
+		if start, ok := c.commitStart(lsn); ok && start > end && c.leaderTime[lsn].Before(expiry) {
 			return true
 		}
 	}
@@ -391,7 +979,7 @@ func describeRun(op Op) string {
 	return fmt.Sprintf("begun, and %d statements", len(op.Request.Steps))
 }
 
-// countKeyScenes counts the scenes of the sends of the key kg.
+// countKeyScenes counts the scenes of the sends of the key group kg.
 func (c *txChecker) countKeyScenes(kg keyGroup) {
 	end := func(i int) int {
 		if e := c.ops[i].Ended; e >= 0 {
@@ -418,4 +1006,13 @@ func (c *txChecker) countKeyScenes(kg keyGroup) {
 			c.scenes[SceneBeginWaitsForKey]++
 		}
 	}
+}
+
+// formatCandidateLSNs formats candidate LSNs for violation messages.
+func formatCandidateLSNs(lsns []logentry.LSN) string {
+	parts := make([]string, len(lsns))
+	for i, l := range lsns {
+		parts[i] = fmt.Sprintf("%d", l)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
 }

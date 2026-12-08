@@ -263,7 +263,7 @@ func (st straddleRun) expect() string {
 	switch st.tx.Request.Straddle {
 	case StraddleWriteDropped:
 		return reasons.ObjectNotFound.Reason()
-	case StraddleReadDroppedWrite, StraddleUsedPartWrite:
+	case StraddleReadDroppedWrite, StraddleUsedPartWrite, StraddleIndexScannedWrite:
 		return reasons.TxConflict.Reason()
 	}
 	return committed

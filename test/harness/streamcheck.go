@@ -802,68 +802,104 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 
 // checkEmitResults checks EV-1 on the answers of the requests that emitted
 // events and succeeded: each event ID and sequence number that the answer
-// gives is that of the event of the commit of the request. The answer of a
-// batch gives its EmitMutations, and the answer of a Transaction each of its
-// events, in the order of its statements.
+// gives is that of the event of the commit of the request (resolving multi-
+// epoch commits via emitCommitCandidates). The answer of a batch gives its
+// EmitMutations, and the answer of a Transaction each of its events, in the
+// order of its statements.
 func (c *txChecker) checkEmitResults() error {
-	sc := c.streams
+	done := c.done()
 	for i, op := range c.ops {
 		if op.Outcome != OK || op.Response == nil || len(op.Response.Emits) == 0 {
 			continue
 		}
-		at := c.committed[i]
-		if len(at) != 1 {
+		cands := c.emitCommitCandidates(i, done)
+		if len(cands) == 0 {
 			continue
 		}
-		// A replayed Transaction sent no statements: the send of its key that
-		// committed sent them.
-		want, _, err := c.batchEvents(c.commitOp[at[0]])
-		if err != nil {
-			return err
-		}
-		if op.Request.Method == MethodExecuteTx {
-			want = slices.DeleteFunc(want, func(w wantEvent) bool { return w.step >= 0 })
-		}
-		if len(want) != len(op.Response.Emits) {
-			c.add("EV-1", "operation %d emitted %d events, and its answer gives %d", op.ID, len(want), len(op.Response.Emits))
+		if len(cands) == 1 {
+			if err := c.checkEmitResultsAt(i, cands[0], c.add); err != nil {
+				return err
+			}
 			continue
 		}
-		for k, w := range want {
-			got := op.Response.Emits[k]
-			idx := slices.IndexFunc(sc.appended[at[0]], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
-			switch {
-			case idx < 0:
-				// The check of the entry reports a missing event that is not
-				// ignored.
-				continue
-			case got.Ignored:
-				c.add("TX-2", "the answer of operation %d says that ON CONFLICT IGNORE emitted no event %s, and the committed entry at LSN %d appends it", op.ID, payloadTag([]byte(w.payload)), at[0])
-				continue
+		matched := false
+		var firstMismatch string
+		for _, lsn := range cands {
+			var errs []string
+			err := c.checkEmitResultsAt(i, lsn, func(_ string, format string, args ...any) {
+				errs = append(errs, fmt.Sprintf(format, args...))
+			})
+			if err != nil {
+				return err
 			}
-			ce := sc.appended[at[0]][idx]
-			if id := eventIDText(ce.event.EventID); got.EventID != id || got.Seq != ce.event.Seq {
-				c.add("EV-1", "the answer of operation %d gives its event %s the event ID %s and the sequence number %d, and the committed entry at LSN %d gives it %s and %d", op.ID, ce.tag(), got.EventID, got.Seq, at[0], id, ce.event.Seq)
+			if len(errs) == 0 {
+				matched = true
+				break
 			}
-			c.checkGivenReceipt(i, ce, w, got.Receipt)
+			if firstMismatch == "" {
+				firstMismatch = errs[0]
+			}
+		}
+		if !matched {
+			c.add("EV-1", "the emit results of operation %d match none of its candidate commits %s: %s", op.ID, formatCandidateLSNs(cands), firstMismatch)
 		}
 	}
-	c.checkReturnedReceipts()
+	c.checkReturnedReceipts(done)
 	return nil
 }
 
-// checkGivenReceipt checks EV-5 on the receipt that the answer of operation
+// checkEmitResultsAt checks operation i's Response.Emits against the single
+// candidate commit at lsn, reporting any violation through add.
+func (c *txChecker) checkEmitResultsAt(i int, lsn logentry.LSN, add func(invariant, format string, args ...any)) error {
+	sc := c.streams
+	op := c.ops[i]
+	// A replayed Transaction sent no statements: the send of its key that
+	// committed sent them.
+	want, _, err := c.batchEvents(c.commitOp[lsn])
+	if err != nil {
+		return err
+	}
+	if op.Request.Method == MethodExecuteTx {
+		want = slices.DeleteFunc(want, func(w wantEvent) bool { return w.step >= 0 })
+	}
+	if len(want) != len(op.Response.Emits) {
+		add("EV-1", "operation %d emitted %d events, and its answer gives %d", op.ID, len(want), len(op.Response.Emits))
+		return nil
+	}
+	for k, w := range want {
+		got := op.Response.Emits[k]
+		idx := slices.IndexFunc(sc.appended[lsn], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
+		switch {
+		case idx < 0:
+			// The check of the entry reports a missing event that is not
+			// ignored.
+			continue
+		case got.Ignored:
+			add("TX-2", "the answer of operation %d says that ON CONFLICT IGNORE emitted no event %s, and the committed entry at LSN %d appends it", op.ID, payloadTag([]byte(w.payload)), lsn)
+			continue
+		}
+		ce := sc.appended[lsn][idx]
+		if id := eventIDText(ce.event.EventID); got.EventID != id || got.Seq != ce.event.Seq {
+			add("EV-1", "the answer of operation %d gives its event %s the event ID %s and the sequence number %d, and the committed entry at LSN %d gives it %s and %d", op.ID, ce.tag(), got.EventID, got.Seq, lsn, id, ce.event.Seq)
+		}
+		c.checkGivenReceiptTo(i, ce, w, got.Receipt, add)
+	}
+	return nil
+}
+
+// checkGivenReceiptTo checks EV-5 on the receipt that the answer of operation
 // i gave its event ce, which its batch emitted as w: an event with VISIBLE
 // AT or VISIBLE AFTER gets a receipt that names it, and another event none.
-func (c *txChecker) checkGivenReceipt(i int, ce *committedEvent, w wantEvent, receipt string) {
+func (c *txChecker) checkGivenReceiptTo(i int, ce *committedEvent, w wantEvent, receipt string, add func(invariant, format string, args ...any)) {
 	op := c.ops[i]
 	switch {
 	case !w.vis.given() && receipt != "":
-		c.add("EV-5", "the answer of operation %d gives its event %s a receipt, and the event has no VISIBLE AT or VISIBLE AFTER", op.ID, ce.tag())
+		add("EV-5", "the answer of operation %d gives its event %s a receipt, and the event has no VISIBLE AT or VISIBLE AFTER", op.ID, ce.tag())
 	case w.vis.given() && receipt == "":
-		c.add("EV-5", "the answer of operation %d gives its event %s with VISIBLE AT or VISIBLE AFTER no receipt", op.ID, ce.tag())
+		add("EV-5", "the answer of operation %d gives its event %s with VISIBLE AT or VISIBLE AFTER no receipt", op.ID, ce.tag())
 	case w.vis.given():
 		if d := receiptNames(receipt, ce); d != "" {
-			c.add("EV-5", "the answer of operation %d gives its event %s a receipt that %s", op.ID, ce.tag(), d)
+			add("EV-5", "the answer of operation %d gives its event %s a receipt that %s", op.ID, ce.tag(), d)
 		}
 	}
 }
@@ -872,38 +908,69 @@ func (c *txChecker) checkGivenReceipt(i int, ce *committedEvent, w wantEvent, re
 // with RETURNING receipt of the batches that succeeded returned: a row with
 // the receipt of the event of the statement, or no row for an event that ON
 // CONFLICT IGNORE did not emit.
-func (c *txChecker) checkReturnedReceipts() {
-	sc := c.streams
+func (c *txChecker) checkReturnedReceipts(done []int) {
 	for i, op := range c.ops {
-		at := c.committed[i]
 		res := results(op)
-		if op.Outcome != OK || len(at) != 1 || len(res) != len(c.statements[i]) {
+		if op.Outcome != OK || len(res) != len(c.statements[i]) {
 			continue
 		}
-		for j, s := range c.statements[i] {
-			e, ok := s.(*syntax.Emit)
-			if !ok || len(e.Returning) == 0 {
-				continue
+		cands := c.emitCommitCandidates(i, done)
+		if len(cands) == 0 {
+			continue
+		}
+		if len(cands) == 1 {
+			c.checkReturnedReceiptsAt(i, cands[0], res, c.add)
+			continue
+		}
+		matched := false
+		var firstMismatch string
+		for _, lsn := range cands {
+			var errs []string
+			c.checkReturnedReceiptsAt(i, lsn, res, func(_ string, format string, args ...any) {
+				errs = append(errs, fmt.Sprintf(format, args...))
+			})
+			if len(errs) == 0 {
+				matched = true
+				break
 			}
-			w, err := emitOf(e, op.Request.Steps[j].Params)
-			if err != nil {
-				continue
+			if firstMismatch == "" {
+				firstMismatch = errs[0]
 			}
-			idx := slices.IndexFunc(sc.appended[at[0]], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
-			rows := res[j].Rows
-			switch {
-			case idx < 0 && len(rows) == 0:
-			case idx < 0:
-				c.add("TX-2", "statement %d of operation %d returns %d rows, and the committed entry at LSN %d appends no event %s", j, op.ID, len(rows), at[0], payloadTag([]byte(w.payload)))
-			case len(rows) != 1 || len(rows[0]) != 1 || !rows[0][0].isNull() && rows[0][0].String == nil:
-				c.add("EV-5", "statement %d of operation %d returns no receipt of its event %s", j, op.ID, sc.appended[at[0]][idx].tag())
-			default:
-				var receipt string
-				if v := rows[0][0].String; v != nil {
-					receipt = *v
-				}
-				c.checkGivenReceipt(i, sc.appended[at[0]][idx], w, receipt)
+		}
+		if !matched {
+			c.add("EV-5", "the returned receipts of operation %d match none of its candidate commits %s: %s", op.ID, formatCandidateLSNs(cands), firstMismatch)
+		}
+	}
+}
+
+// checkReturnedReceiptsAt checks operation i's RETURNING receipts against the
+// single candidate commit at lsn, reporting any violation through add.
+func (c *txChecker) checkReturnedReceiptsAt(i int, lsn logentry.LSN, res []StepResult, add func(invariant, format string, args ...any)) {
+	sc := c.streams
+	op := c.ops[i]
+	for j, s := range c.statements[i] {
+		e, ok := s.(*syntax.Emit)
+		if !ok || len(e.Returning) == 0 {
+			continue
+		}
+		w, err := emitOf(e, op.Request.Steps[j].Params)
+		if err != nil {
+			continue
+		}
+		idx := slices.IndexFunc(sc.appended[lsn], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
+		rows := res[j].Rows
+		switch {
+		case idx < 0 && len(rows) == 0:
+		case idx < 0:
+			add("TX-2", "statement %d of operation %d returns %d rows, and the committed entry at LSN %d appends no event %s", j, op.ID, len(rows), lsn, payloadTag([]byte(w.payload)))
+		case len(rows) != 1 || len(rows[0]) != 1 || !rows[0][0].isNull() && rows[0][0].String == nil:
+			add("EV-5", "statement %d of operation %d returns no receipt of its event %s", j, op.ID, sc.appended[lsn][idx].tag())
+		default:
+			var receipt string
+			if v := rows[0][0].String; v != nil {
+				receipt = *v
 			}
+			c.checkGivenReceiptTo(i, sc.appended[lsn][idx], w, receipt, add)
 		}
 	}
 }

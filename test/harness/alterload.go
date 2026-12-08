@@ -98,6 +98,8 @@ const (
 	altGen          = "altq"
 	altTenantA      = tenantTablePrefix + "_alta"
 	altTenantAppend = tenantTablePrefix + "_alto"
+	altTenantTypes  = "d_alty"
+	altTenantBitmap = tenantTablePrefix + "_altb"
 	// altOwnTenant is a dedicated tenant for alterPlan's tenanted straddles
 	// and paginated walks so concurrent PURGE TENANT ops on p.tenants never
 	// race with planned straddle assertions.
@@ -114,8 +116,10 @@ const (
 	createAltP       = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
 	createAltR       = "CREATE TABLE " + altChild + " (k INT64, p Nullable(REF(" + altParent + ")), q Nullable(REF(" + altParent + ")), PRIMARY KEY (k))"
 	createAltQ       = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t Nullable(TIMESTAMP('Asia/Tokyo')), u Nullable(STRING), PRIMARY KEY (k))"
-	createAltTenantA = "CREATE TABLE " + altTenantA + " (g STRING, k INT64, w STRING, n INT64, u Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k), INDEX (n), CONSTRAINT tn_alta_ck CHECK (n > -1000000000), CONSTRAINT tn_alta_u UNIQUE (u))"
-	createAltTenantC = "CREATE APPEND ONLY TABLE " + altTenantAppend + " (g STRING, at TIMESTAMP, w STRING, n INT64, TENANT KEY (g), TIME INDEX (at), INDEX (n))"
+	createAltTenantA      = "CREATE TABLE " + altTenantA + " (g STRING, k INT64, w STRING, n INT64, u Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k), INDEX (n), CONSTRAINT tn_alta_ck CHECK (n > -1000000000), CONSTRAINT tn_alta_u UNIQUE (u))"
+	createAltTenantC      = "CREATE APPEND ONLY TABLE " + altTenantAppend + " (g STRING, at TIMESTAMP, w STRING, n INT64, TENANT KEY (g), TIME INDEX (at), INDEX (n))"
+	createAltTenantTypes  = "CREATE TABLE " + altTenantTypes + " (g STRING, k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), gen Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k), CONSTRAINT d_alty_ck CHECK (k >= 0))"
+	createAltTenantBitmap = "CREATE TABLE " + altTenantBitmap + " (g STRING, k INT64, w STRING, u Nullable(STRING), b1 INT64, b2 STRING, b3 INT64, b4 STRING, TENANT KEY (g), PRIMARY KEY (k), INDEX (b1), INDEX (b2), INDEX (b3), INDEX (b4))"
 )
 
 // altLocalTime is a time without an offset, which a write of the TIMESTAMP
@@ -143,10 +147,13 @@ const (
 	StraddleDisjointWrite    = "disjoint_write"
 	StraddleWriteDropped     = "write_dropped"
 	StraddleReadDroppedWrite = "read_dropped_write"
-	// StraddleIndexDisjointWrite reads its row by its key, which scans no
-	// index, and writes another column of the row, across the drop of an
-	// index of the table.
+	// StraddleIndexDisjointWrite reads its row by its key (or scans only
+	// unaffected indexes), and writes another column of the row, across the
+	// drop of a disjoint index of the table.
 	StraddleIndexDisjointWrite = "index_disjoint_write"
+	// StraddleIndexScannedWrite scans a bitmap index and writes a column of
+	// the table across DROP INDEX of the scanned index, expecting TX_CONFLICT.
+	StraddleIndexScannedWrite = "index_scanned_write"
 	// StraddleUsedPartWrite uses a part of the definition of a column that
 	// the change changes, and writes: the DEFAULT of a column that an
 	// INSERT leaves out, the expression of a generated column of a row that
@@ -197,13 +204,13 @@ func alterCreateSteps() []Step {
 	return []Step{
 		{SQL: createAltA}, {SQL: createAltB}, {SQL: createAltC},
 		{SQL: createAltP}, {SQL: createAltR}, {SQL: createAltQ},
-		{SQL: createAltTenantA}, {SQL: createAltTenantC},
+		{SQL: createAltTenantA}, {SQL: createAltTenantC}, {SQL: createAltTenantTypes}, {SQL: createAltTenantBitmap},
 	}
 }
 
 // alterTenantSetupSteps returns the statements of the setup that insert the
-// initial rows of the tenanted online-DDL tables (altTenantA and
-// altTenantAppend) for one tenant.
+// initial rows of the tenanted online-DDL tables (altTenantA, altTenantAppend,
+// altTenantTypes, and altTenantBitmap) for one tenant.
 func (p *planner) alterTenantSetupSteps(rng *rand.Rand) []Step {
 	var tuples []string
 	var params []Value
@@ -214,6 +221,8 @@ func (p *planner) alterTenantSetupSteps(rng *rand.Rand) []Step {
 	return []Step{
 		{SQL: "INSERT INTO " + altTenantA + " (k, w, n) VALUES " + strings.Join(tuples, ", "), Params: params},
 		p.altCInsertIn(rng, altTenantAppend),
+		p.altTenantTypesInsert(rng, []int64{0, 1}, altStructStart),
+		p.altTenantBitmapInsert([]int64{0, 1}, 1, "hot", 1, "tag"),
 	}
 }
 
@@ -280,6 +289,48 @@ func (p *planner) altTypesInsert(rng *rand.Rand, keys []int64, shape int, with .
 		}
 	}
 	return Step{SQL: "INSERT INTO " + altTypes + " (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
+}
+
+// altTenantTypesInsert returns an INSERT of rows at keys into altTenantTypes
+// (d_alty) with Struct shape shape. The insert leaves out g (filled from tenant
+// ID), gen (STORED generated), and v unless named in with.
+func (p *planner) altTenantTypesInsert(rng *rand.Rand, keys []int64, shape int, with ...string) Step {
+	cols := append([]string{"k", "w", "p", "s", "u"}, with...)
+	var tuples []string
+	var params []Value
+	for _, k := range keys {
+		tuples = append(tuples, "("+strings.TrimSuffix(strings.Repeat("?, ", len(cols)), ", ")+")")
+		a, b, c := Int64Value(int64(rng.IntN(100))), StringValue(fmt.Sprintf("ts%d", k)), Int64Value(int64(rng.IntN(100)))
+		s := StructValue(a, b)
+		switch shape {
+		case altStructAdded:
+			s = StructValue(a, b, c)
+		case altStructDropped:
+			s = StructValue(b, c)
+		}
+		params = append(params,
+			Int64Value(k), p.writer(), DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(1000), rng.IntN(100))),
+			s, StringValue(fmt.Sprintf("tu%d", k)),
+		)
+		for _, col := range with {
+			if col == "v" {
+				params = append(params, StringValue(fmt.Sprintf("tv%d", k)))
+			}
+		}
+	}
+	return Step{SQL: "INSERT INTO " + altTenantTypes + " (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
+}
+
+// altTenantBitmapInsert returns an INSERT of rows at keys into altTenantBitmap
+// (tn_altb) with bitmap-indexed values (b1, b2, b3, b4).
+func (p *planner) altTenantBitmapInsert(keys []int64, b1 int64, b2 string, b3 int64, b4 string) Step {
+	var tuples []string
+	var params []Value
+	for _, k := range keys {
+		tuples = append(tuples, "(?, ?, ?, ?, ?, ?, ?)")
+		params = append(params, Int64Value(k), p.writer(), StringValue(fmt.Sprintf("bu%d", k)), Int64Value(b1), StringValue(b2), Int64Value(b3), StringValue(b4))
+	}
+	return Step{SQL: "INSERT INTO " + altTenantBitmap + " (k, w, u, b1, b2, b3, b4) VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // altGenInsert returns an INSERT of rows at the keys of altGen, with a
@@ -659,6 +710,80 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ddl("ALTER TABLE " + altTenantAppend + " DROP INDEX (n)")
 	ddl("ALTER TABLE " + altTenantAppend + " DROP TTL")
 	ddl("ALTER TABLE " + altTenantAppend + " DROP COLUMN cd")
+	// Tenanted altTenantBitmap (tn_altb) and altTenantTypes (d_alty): Data-Shard
+	// bitmap index pagination DROP INDEX straddles, interactive multi-bitmap Tx
+	// straddles (disjoint-index commit via BuildAgain, scanned-index read-only
+	// commit, scanned-index write TX_CONFLICT), and async CatalogSyncer
+	// tenantPartStraddle.
+	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+		p.altTenantBitmapInsert([]int64{0, 1, 2, 3, 4, 5}, 1, "hot", 1, "tag"),
+		p.altTenantBitmapInsert([]int64{6, 7}, 2, "cold", 2, "other"),
+		p.altTenantBitmapInsert([]int64{altUsedKey, altUnusedKey}, 0, "part", 0, "part"),
+		p.altTenantTypesInsert(rng, []int64{0, 1, altUsedKey, altUnusedKey}, altStructStart),
+	})})
+	ops = append(ops, p.bitmapIndexPageStraddle(tn))
+	ops = append(ops, p.bitmapIndexDisjointTxStraddle(tn))
+	ops = append(ops, p.bitmapIndexScannedTxStraddle(tn))
+	ddl("ALTER TABLE " + altTenantBitmap + " DROP INDEX (b3)")
+	ddl("ALTER TABLE " + altTenantTypes + " ADD COLUMN bn Nullable(INT64) DEFAULT 5")
+	tnInsertKey := int64(altTypesInserts)
+	tnInsert := func(shape int, with ...string) Step {
+		st := p.altTenantTypesInsert(rng, []int64{tnInsertKey}, shape, with...)
+		tnInsertKey++
+		return st
+	}
+	tnSetU := Step{SQL: "UPDATE " + altTenantTypes + " SET u = ? WHERE k = ?", Params: []Value{StringValue("tsu"), unused}}
+	tnReadS := Step{SQL: "SELECT k, s FROM " + altTenantTypes + " WHERE k = ?", Params: []Value{used}}
+	ops = append(ops, p.tenantPartStraddle(tn,
+		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN p SET DATA TYPE DECIMAL(12, 2)", "ALTER TABLE " + altTenantTypes + " ALTER COLUMN w SET DATA TYPE Nullable(STRING)"},
+		[]Step{{SQL: "UPDATE " + altTenantTypes + " SET p = p + 1 WHERE k = ?", Params: []Value{used}}},
+		[]Step{tnSetU},
+	))
+	ops = append(ops, p.tenantPartStraddle(tn,
+		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN s ADD FIELD c Nullable(INT64)"},
+		[]Step{tnReadS},
+		[]Step{tnSetU},
+	))
+	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+		p.altTenantTypesInsert(rng, []int64{8}, altStructAdded),
+		{SQL: "UPDATE " + altTenantTypes + " SET w = NULL, p = p + 1 WHERE k = ?", Params: []Value{Int64Value(0)}},
+	})})
+	ops = append(ops, p.tenantPartStraddle(tn,
+		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN s RENAME FIELD b TO bb"},
+		[]Step{tnReadS},
+		[]Step{tnSetU},
+	))
+	ops = append(ops, p.tenantPartStraddle(tn,
+		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN s DROP FIELD a"},
+		[]Step{tnReadS},
+		[]Step{tnSetU},
+	))
+	ops = append(ops, p.tenantPartStraddle(tn,
+		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN gen DROP EXPRESSION"},
+		[]Step{{SQL: "UPDATE " + altTenantTypes + " SET u = ? WHERE k = ?", Params: []Value{StringValue("tg"), used}}},
+		[]Step{{SQL: "SELECT k, gen FROM " + altTenantTypes + " WHERE k = ?", Params: []Value{unused}}},
+	))
+	ops = append(ops, p.tenantPartStraddle(tn,
+		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN v SET DEFAULT 'y'"},
+		[]Step{tnInsert(altStructDropped)},
+		[]Step{tnInsert(altStructDropped, "v")},
+	))
+	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+		p.altTenantTypesInsert(rng, []int64{9}, altStructDropped),
+	})})
+	ops = append(ops, p.tenantPartStraddle(tn,
+		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN v DROP DEFAULT", "ALTER TABLE " + altTenantTypes + " DROP CONSTRAINT d_alty_ck"},
+		[]Step{tnInsert(altStructDropped)},
+		[]Step{tnSetU},
+	))
+	ops = append(ops, p.tenantPartStraddle(tn,
+		[]string{"ALTER TABLE " + altTenantTypes + " DROP COLUMN bn"},
+		nil,
+		[]Step{tnInsert(altStructDropped)},
+	))
+	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+		p.altTenantTypesInsert(rng, []int64{10}, altStructDropped),
+	})})
 	return ops
 }
 
@@ -801,8 +926,146 @@ func (p *planner) indexStraddle(b string) []txOp {
 // after the load.
 func altFinalReads() []txOp {
 	var ops []txOp
-	for _, name := range []string{altNames[0], altNames[1], altTypes, altAppend, altParent, altChild, altGen, altTenantA, altTenantAppend} {
+	for _, name := range []string{altNames[0], altNames[1], altTypes, altAppend, altParent, altChild, altGen, altTenantA, altTenantAppend, altTenantTypes, altTenantBitmap} {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
 	}
 	return ops
+}
+
+// catalogSyncBarrier wraps a Meta DDL op inside a tenanted interactive
+// Transaction whose CommitTx forces CatalogSyncer to propagate the committed
+// DDL delta to tn's Data Shard before the surrounding straddle resumes.
+func (p *planner) catalogSyncBarrier(tn string, ddl *txOp) txOp {
+	rest := p.markedIn(tn, nil)
+	return txOp{
+		method:           MethodTransaction,
+		tenant:           tn,
+		planned:          true,
+		minLatestCatalog: true,
+		steps:            []Step{{SQL: "SELECT 1"}},
+		between:          ddl,
+		decide:           func([]StepResult) ([]Step, bool) { return rest, false },
+	}
+}
+
+// tenantPartStraddle mirrors partStraddle for tenanted table d_alty on tn's
+// Data Shard across asynchronous CatalogSyncer propagation: StraddleUsedPartWrite
+// aborts with TX_CONFLICT while StraddleUnusedPartWrite commits cleanly via
+// BuildAgain.
+func (p *planner) tenantPartStraddle(tn string, change []string, used, unused []Step) txOp {
+	var steps []Step
+	for _, sql := range change {
+		steps = append(steps, Step{SQL: sql})
+	}
+	ch := p.ddlOp(steps)
+	ch.planned = true
+	tx := func(kind string, steps []Step, between *txOp) txOp {
+		rest := p.markedIn(tn, nil)
+		return txOp{
+			method:           MethodTransaction,
+			tenant:           tn,
+			planned:          true,
+			minLatestCatalog: true,
+			straddle:         kind,
+			steps:            steps,
+			between:          between,
+			decide:           func([]StepResult) ([]Step, bool) { return rest, false },
+		}
+	}
+	inner := tx(StraddleUnusedPartWrite, unused, &ch)
+	if len(used) == 0 {
+		return inner
+	}
+	return tx(StraddleUsedPartWrite, used, &inner)
+}
+
+// bitmapIndexPageStraddle runs a forward/backward Query pagination walk across
+// WHERE b1 = 1 AND b2 = 'hot' ORDER BY k ASC while ALTER TABLE tn_altb DROP
+// INDEX (b1) commits mid-walk, verifying fallback to b2 + filter with exact
+// row parity.
+func (p *planner) bitmapIndexPageStraddle(tn string) txOp {
+	return p.pageStraddle(
+		tn,
+		"SELECT k, w, b1, b2 FROM "+altTenantBitmap+" WHERE b1 = 1 AND b2 = 'hot' ORDER BY k ASC",
+		2,
+		"ALTER TABLE "+altTenantBitmap+" DROP INDEX (b1)",
+	)
+}
+
+// bitmapIndexDisjointTxStraddle runs an interactive Transaction on tn's Data
+// Shard reading Page 0 via b2 ∩ b3, straddling ALTER TABLE tn_altb DROP INDEX
+// (b4) synced to the Data Shard, reading Page 1 on the pinned MVCC snapshot,
+// updating u on a disjoint row, and committing cleanly via BuildAgain.
+func (p *planner) bitmapIndexDisjointTxStraddle(tn string) txOp {
+	q := "SELECT k, w, b2, b3 FROM " + altTenantBitmap + " WHERE b2 = 'hot' AND b3 = 1 ORDER BY k ASC"
+	drop := p.ddlOp([]Step{{SQL: "ALTER TABLE " + altTenantBitmap + " DROP INDEX (b4)"}})
+	drop.planned = true
+	barrier := p.catalogSyncBarrier(tn, &drop)
+	mark := p.markedIn(tn, nil)
+	return txOp{
+		method:           MethodTransaction,
+		tenant:           tn,
+		planned:          true,
+		minLatestCatalog: true,
+		straddle:         StraddleIndexDisjointWrite,
+		steps:            []Step{{SQL: q, PageSize: 2, PageDir: PageForward}},
+		between:          &barrier,
+		decide: func(res []StepResult) ([]Step, bool) {
+			var more []Step
+			if len(res) > 0 && res[0].NextPageToken != "" {
+				more = append(more, Step{SQL: q, PageSize: 2, PageToken: res[0].NextPageToken, PageDir: PageForward})
+			}
+			more = append(more, Step{SQL: "UPDATE " + altTenantBitmap + " SET u = ? WHERE k = ?", Params: []Value{StringValue("bm_disjoint"), Int64Value(altUnusedKey)}})
+			more = append(more, mark...)
+			return more, false
+		},
+	}
+}
+
+// bitmapIndexScannedTxStraddle opens two interactive Transactions on tn's Data
+// Shard that both read Page 0 via b2 ∩ b3, straddle ALTER TABLE tn_altb DROP
+// INDEX (b2) synced to the Data Shard, and read Page 1 cleanly on their pinned
+// MVCC snapshots: the read-only Transaction commits cleanly (StraddleReadOnly)
+// while the writing Transaction aborts with TX_CONFLICT
+// (StraddleIndexScannedWrite) because its b2 bitmap read overlaps DROP INDEX
+// (b2)'s TableDeleteRange.
+func (p *planner) bitmapIndexScannedTxStraddle(tn string) txOp {
+	q := "SELECT k, w, b2, b3 FROM " + altTenantBitmap + " WHERE b2 = 'hot' AND b3 = 1 ORDER BY k ASC"
+	drop := p.ddlOp([]Step{{SQL: "ALTER TABLE " + altTenantBitmap + " DROP INDEX (b2)"}})
+	drop.planned = true
+	barrier := p.catalogSyncBarrier(tn, &drop)
+	readOnly := txOp{
+		method:           MethodTransaction,
+		tenant:           tn,
+		planned:          true,
+		minLatestCatalog: true,
+		straddle:         StraddleReadOnly,
+		steps:            []Step{{SQL: q, PageSize: 2, PageDir: PageForward}},
+		between:          &barrier,
+		decide: func(res []StepResult) ([]Step, bool) {
+			if len(res) > 0 && res[0].NextPageToken != "" {
+				return []Step{{SQL: q, PageSize: 2, PageToken: res[0].NextPageToken, PageDir: PageForward}}, false
+			}
+			return nil, false
+		},
+	}
+	mark := p.markedIn(tn, nil)
+	return txOp{
+		method:           MethodTransaction,
+		tenant:           tn,
+		planned:          true,
+		minLatestCatalog: true,
+		straddle:         StraddleIndexScannedWrite,
+		steps:            []Step{{SQL: q, PageSize: 2, PageDir: PageForward}},
+		between:          &readOnly,
+		decide: func(res []StepResult) ([]Step, bool) {
+			var more []Step
+			if len(res) > 0 && res[0].NextPageToken != "" {
+				more = append(more, Step{SQL: q, PageSize: 2, PageToken: res[0].NextPageToken, PageDir: PageForward})
+			}
+			more = append(more, Step{SQL: "UPDATE " + altTenantBitmap + " SET u = ? WHERE k = ?", Params: []Value{StringValue("bm_conflict"), Int64Value(altUsedKey)}})
+			more = append(more, mark...)
+			return more, false
+		},
+	}
 }

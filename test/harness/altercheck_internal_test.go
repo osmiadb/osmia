@@ -534,3 +534,90 @@ func TestCrashTxLoadCoversThreeStoreAndOnlineDDL(t *testing.T) {
 		}
 	}
 }
+
+func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
+	l := newTxLoad(Seed(1))
+	var (
+		hasCreateDAlty         bool
+		hasBitmapPageStraddle  bool
+		hasDisjointIndexTx     bool
+		hasScannedIndexTx      bool
+		hasTenantUsedPartTx    bool
+		hasTenantUnusedPartTx  bool
+		hasStraddleKeyReplay   bool
+	)
+	for _, op := range l.setup {
+		for _, st := range op.steps {
+			if strings.Contains(st.SQL, "CREATE TABLE "+altTenantTypes+" ") {
+				hasCreateDAlty = true
+			}
+		}
+	}
+	var visit func(op txOp)
+	visit = func(op txOp) {
+		if op.tenant == altOwnTenant && op.method == MethodQuery && op.pageWalk != nil && op.pageWalk.between != nil {
+			for _, st := range op.pageWalk.between.steps {
+				if st.SQL == "ALTER TABLE "+altTenantBitmap+" DROP INDEX (b1)" {
+					hasBitmapPageStraddle = true
+				}
+			}
+		}
+		if op.tenant == altOwnTenant && op.method == MethodTransaction {
+			switch op.straddle {
+			case StraddleIndexDisjointWrite:
+				hasDisjointIndexTx = true
+				if op.key != "" {
+					hasStraddleKeyReplay = true
+				}
+			case StraddleIndexScannedWrite:
+				hasScannedIndexTx = true
+			case StraddleUsedPartWrite:
+				hasTenantUsedPartTx = true
+			case StraddleUnusedPartWrite:
+				hasTenantUnusedPartTx = true
+			}
+		}
+		if op.between != nil {
+			visit(*op.between)
+		}
+		if op.pageWalk != nil && op.pageWalk.between != nil {
+			visit(*op.pageWalk.between)
+		}
+	}
+	for _, w := range l.workers {
+		for _, op := range w.ops {
+			visit(op)
+		}
+	}
+	for name, ok := range map[string]bool{
+		"CREATE TABLE d_alty":             hasCreateDAlty,
+		"bitmapIndexPageStraddle":         hasBitmapPageStraddle,
+		"bitmapIndexDisjointTxStraddle":   hasDisjointIndexTx,
+		"bitmapIndexScannedTxStraddle":    hasScannedIndexTx,
+		"tenantPartStraddle used":         hasTenantUsedPartTx,
+		"tenantPartStraddle unused":       hasTenantUnusedPartTx,
+		"idempotency replay on straddle":  hasStraddleKeyReplay,
+	} {
+		if !ok {
+			t.Errorf("newTxLoad(Seed(1)) missing %s coverage", name)
+		}
+	}
+
+	// Verify CheckOnlineChanges enforces TX_CONFLICT on StraddleIndexScannedWrite.
+	dropOp := Op{
+		ID: 1, Worker: 0, Invoked: 1, Ended: 2, Outcome: OK,
+		Request: &Request{Method: MethodExecuteTx, Steps: []Step{{SQL: "ALTER TABLE " + altTenantTypes + " DROP INDEX (b2)"}}},
+	}
+	badCommit := []Op{
+		{ID: 0, Worker: 0, Invoked: 0, Ended: 3, Outcome: OK, Request: &Request{Method: MethodTransaction, Tenant: altOwnTenant, Straddle: StraddleIndexScannedWrite}},
+		dropOp,
+	}
+	onlineReports(t, CheckOnlineChanges(nil, badCommit), "TX-3", "index_scanned_write", "committed", "TX_CONFLICT")
+	goodConflict := []Op{
+		{ID: 0, Worker: 0, Invoked: 0, Ended: 3, Outcome: Fail, Reason: reasons.TxConflict.Reason(), Request: &Request{Method: MethodTransaction, Tenant: altOwnTenant, Straddle: StraddleIndexScannedWrite}},
+		dropOp,
+	}
+	if vs := CheckOnlineChanges(nil, goodConflict); len(vs) > 0 {
+		t.Errorf("CheckOnlineChanges on TX_CONFLICT StraddleIndexScannedWrite = %v, want none", vs)
+	}
+}

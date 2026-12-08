@@ -7,6 +7,7 @@ import (
 	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -39,9 +40,12 @@ type Request struct {
 	Tenant string `json:"tenant,omitempty"`
 	// Key is the idempotency key of a batch or of a Transaction, or "" for
 	// none, and TTLSeconds its idempotency_ttl in seconds, or 0 when the
-	// request leaves it out.
-	Key        string `json:"key,omitempty"`
-	TTLSeconds int64  `json:"ttl_seconds,omitzero"`
+	// request leaves it out. KeyReuseProbe says that the request intentionally
+	// reuses an idempotency key with different content, TTL, or method
+	// expecting IDEMPOTENCY_KEY_REUSED.
+	Key           string `json:"key,omitempty"`
+	TTLSeconds    int64  `json:"ttl_seconds,omitzero"`
+	KeyReuseProbe bool   `json:"key_reuse_probe,omitempty"`
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
 	// header, or "" when the request omits it.
 	MinCatalogVersion string `json:"min_catalog_version,omitempty"`
@@ -265,6 +269,12 @@ func (r *Request) ttl() time.Duration {
 		return defaultTTL
 	}
 	return time.Duration(r.TTLSeconds) * time.Second
+}
+
+// isKeyReuseProbe reports whether r intentionally reuses an idempotency key
+// with different content, TTL, or method expecting IDEMPOTENCY_KEY_REUSED.
+func (r *Request) isKeyReuseProbe() bool {
+	return r != nil && (r.KeyReuseProbe || (!r.Planned && r.FailsWith == reasons.IdempotencyKeyReused.Reason()))
 }
 
 // StepResult is the result of one statement.

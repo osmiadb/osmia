@@ -983,3 +983,68 @@ func TestConsumeTakesTheMinimumCatalogVersion(t *testing.T) {
 		}
 	}))
 }
+
+// Dropping a Consumer (directly with DROP CONSUMER or transitively with
+// DROP STREAM ... CASCADE) ends active Consume streams subscribed to it with
+// OBJECT_NOT_FOUND and consumer metadata. Recreating the Consumer with the
+// same name delivers new events cleanly to newly connected streams.
+func TestDropConsumerAndDropStreamCascadeEndActiveConsumeStreams(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("Consume requires bidirectional streaming over gRPC"),
+		config: AllConfigs(),
+		send:   BatchOnly("DDL runs in a batch"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			admin := newClient(t, s, c.entryPoint)
+			worker := newClient(t, s, c.entryPoint)
+
+			// 1. DROP CONSUMER ends an active waiting Consume stream with OBJECT_NOT_FOUND.
+			admin.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+			cs1 := worker.consume(t, "w")
+			cs1.credit(t, 2)
+			admin.batch(t, sqlStep("EMIT INTO jobs TYPE 'e1' PAYLOAD X'01'"))
+			m1 := cs1.next(t)
+			if m1.GetType() != "e1" || string(m1.GetPayload()) != "\x01" {
+				t.Fatalf("first delivery = %v, want e1", m1)
+			}
+			worker.settleOK(t, ackAction(m1.GetReceipt()))
+
+			admin.execDDL(t, sqlStep("DROP CONSUMER w"))
+			wantError(t, "Consume stream after DROP CONSUMER", outcomeOf(t, "Consume stream after DROP CONSUMER", nil, cs1.end(t)),
+				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "consumer", "objectName": "public.w"})
+
+			// Recreate Consumer with the same name and verify clean delivery.
+			admin.execDDL(t, sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE CONSUMER w2 ON jobs"))
+			cs2 := worker.consume(t, "w")
+			cs2.credit(t, 2)
+			cs3 := worker.consume(t, "w2")
+			cs3.credit(t, 2)
+			admin.batch(t, sqlStep("EMIT INTO jobs TYPE 'e2' PAYLOAD X'02'"))
+			m2 := cs2.next(t)
+			m2b := cs3.next(t)
+			if m2.GetType() != "e2" || m2b.GetType() != "e2" {
+				t.Fatalf("deliveries after recreate = %v, %v, want e2", m2, m2b)
+			}
+			worker.settleOK(t, ackAction(m2.GetReceipt()), ackAction(m2b.GetReceipt()))
+
+			// 2. DROP STREAM ... CASCADE ends all active waiting Consume streams on that Stream.
+			admin.execDDL(t, sqlStep("DROP STREAM jobs CASCADE"))
+			wantError(t, "Consume stream w after DROP STREAM CASCADE", outcomeOf(t, "Consume stream w after DROP STREAM CASCADE", nil, cs2.end(t)),
+				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "consumer", "objectName": "public.w"})
+			wantError(t, "Consume stream w2 after DROP STREAM CASCADE", outcomeOf(t, "Consume stream w2 after DROP STREAM CASCADE", nil, cs3.end(t)),
+				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "consumer", "objectName": "public.w2"})
+
+			// Recreate Stream and Consumer with the same names and verify clean delivery.
+			admin.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+			cs4 := worker.consume(t, "w")
+			cs4.credit(t, 1)
+			admin.batch(t, sqlStep("EMIT INTO jobs TYPE 'e3' PAYLOAD X'03'"))
+			m3 := cs4.next(t)
+			if m3.GetType() != "e3" || string(m3.GetPayload()) != "\x03" {
+				t.Fatalf("delivery after DROP STREAM CASCADE recreate = %v, want e3", m3)
+			}
+			worker.settleOK(t, ackAction(m3.GetReceipt()))
+		},
+	})
+}

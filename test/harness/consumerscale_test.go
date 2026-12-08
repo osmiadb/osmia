@@ -13,6 +13,16 @@ import (
 // the same work on two nodes differ by up to about 120 KiB from run to run.
 const scaleHeapError = 256 << 10
 
+// skipScaleWithRace skips a test of the scale with the race detector, which
+// changes the memory and the time that it measures. The test runs in the
+// build without it.
+func skipScaleWithRace(t *testing.T) {
+	t.Helper()
+	if raceDetector {
+		t.Skip("the race detector changes the memory and the time of a measure of the scale")
+	}
+}
+
 // TestScaleTheMemoryOfTheConsumersDoesNotGrowWithIdleTenants measures the
 // live heap of a node that restarted after the same work with ten times as
 // many tenants whose events were all ACKed: it stays within the error of
@@ -20,6 +30,7 @@ const scaleHeapError = 256 << 10
 // ordering key of its own, is at most ten times as much with ten times as
 // many tenants, plus the error.
 func TestScaleTheMemoryOfTheConsumersDoesNotGrowWithIdleTenants(t *testing.T) {
+	skipScaleWithRace(t)
 	m, err := harness.MeasureConsumerMemory(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +51,7 @@ func TestScaleTheMemoryOfTheConsumersDoesNotGrowWithIdleTenants(t *testing.T) {
 // first half, and the Stream layer compacts segments that the ACKs left
 // partly deleted.
 func TestScaleTheDiskOfTheConsumersStaysBoundedWithOutOfOrderAcks(t *testing.T) {
+	skipScaleWithRace(t)
 	d, err := harness.MeasureConsumerDisk(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)

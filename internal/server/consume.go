@@ -80,7 +80,12 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			}
 			return err
 		}
-		if err := stream.Send(&osmiav1.ConsumeResponse{Message: deliveredMessage(d)}); err != nil {
+		if !s.conns.beginConsumeSend(ctx) {
+			return errStopsConsume
+		}
+		err = stream.Send(&osmiav1.ConsumeResponse{Message: deliveredMessage(d)})
+		s.conns.endConsumeSend(ctx)
+		if err != nil {
 			if isClosed(stopped) {
 				return errStopsConsume
 			}

@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -197,9 +198,9 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 			t.Fatalf("client read only %d bytes, expected >= 64 KiB to saturate HTTP/2 window", br)
 		}
 
-		stopStart := time.Now()
+		stopStart := clock.Real{}.Now()
 		err = env.stop()
-		elapsed := time.Since(stopStart)
+		elapsed := clock.Real{}.Now().Sub(stopStart)
 		if err != nil {
 			t.Fatalf("SIGTERM stop returned %v, want nil", err)
 		}
@@ -355,7 +356,7 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 		}
 
 		// T = +3s: Complete txComplete cleanly, then arm WAL Sync stall and commit txStalled.
-		time.Sleep(3 * time.Second)
+		sleepBubble(3 * time.Second)
 		synctest.Wait()
 		if err := txComplete.Send(&osmiav1.TransactionRequest{
 			Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}},
@@ -381,7 +382,7 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 		<-entered
 
 		// T = +25s: Advance remaining 22s so stopWait() expires and StopWaiting() fires.
-		time.Sleep(22 * time.Second)
+		sleepBubble(22 * time.Second)
 		synctest.Wait()
 
 		// txStalled must receive COMMIT_RESULT_UNKNOWN once StopWaiting() runs.
@@ -468,6 +469,96 @@ func TestFlowStallConnPauseResume(t *testing.T) {
 		}
 		if b := <-got; string(b) != "hello" {
 			t.Fatalf("Read = %q, want %q", b, "hello")
+		}
+	})
+}
+
+// TestSIGTERMEndsPreInitAndIdleConsumeWithLeaderUnavailable verifies that
+// Consume streams not currently inside stream.Send — both a pre-SubscribeInit
+// stream (headers flushed, no message sent) and an idle subscribed stream
+// waiting in Worker.Next — end cleanly with LEADER_UNAVAILABLE on SIGTERM
+// (their write deadlines are not expired prematurely).
+func TestSIGTERMEndsPreInitAndIdleConsumeWithLeaderUnavailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := startTestServer(t, nil)
+		defer func() {
+			if err := env.stop(); err != nil {
+				t.Errorf("stop server: %v", err)
+			}
+		}()
+
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
+			Statements: []*osmiav1.SqlStep{
+				{Sql: "CREATE STREAM s"},
+				{Sql: "CREATE CONSUMER c ON s (filter = '#')"},
+			},
+		})
+
+		// (a) Pre-SubscribeInit Consume stream: headers flushed, no message sent.
+		preInit, err := env.client.Consume(t.Context())
+		if err != nil {
+			t.Fatalf("open pre-init Consume: %v", err)
+		}
+		defer func() { _ = preInit.Close() }()
+		if err := preInit.SendHeaders(); err != nil {
+			t.Fatalf("pre-init SendHeaders: %v", err)
+		}
+		preInitErrCh := make(chan error, 1)
+		go func() {
+			_, rerr := preInit.Receive()
+			preInitErrCh <- rerr
+		}()
+
+		// (b) Idle subscribed Consume stream waiting in Worker.Next with credit.
+		idle, err := env.client.Consume(t.Context())
+		if err != nil {
+			t.Fatalf("open idle Consume: %v", err)
+		}
+		defer func() { _ = idle.Close() }()
+		if err := idle.Send(&osmiav1.ConsumeRequest{
+			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "c"}},
+		}); err != nil {
+			t.Fatalf("idle SubscribeInit: %v", err)
+		}
+		if err := idle.Send(&osmiav1.ConsumeRequest{
+			Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}},
+		}); err != nil {
+			t.Fatalf("idle PullCredit: %v", err)
+		}
+		idleErrCh := make(chan error, 1)
+		go func() {
+			_, rerr := idle.Receive()
+			idleErrCh <- rerr
+		}()
+
+		synctest.Wait()
+
+		clk := clock.Real{}
+		stopStart := clk.Now()
+		if err := env.stop(); err != nil {
+			t.Fatalf("SIGTERM stop: %v", err)
+		}
+		if elapsed := clk.Now().Sub(stopStart); elapsed >= 100*time.Millisecond {
+			t.Fatalf("SIGTERM drain took %v virtual time, want immediate unblock (<100ms)", elapsed)
+		}
+
+		preInitErr := <-preInitErrCh
+		if ce, ok := errors.AsType[*connect.Error](preInitErr); !ok || ce.Code() != connect.CodeUnavailable {
+			t.Fatalf("pre-init Consume after SIGTERM = %v, want unavailable", preInitErr)
+		}
+		if got := connectErrorReason(t, preInitErr); got != reasons.LeaderUnavailable.Reason() {
+			t.Fatalf("pre-init Consume reason = %q, want %q", got, reasons.LeaderUnavailable.Reason())
+		}
+
+		idleErr := <-idleErrCh
+		if ce, ok := errors.AsType[*connect.Error](idleErr); !ok || ce.Code() != connect.CodeUnavailable {
+			t.Fatalf("idle Consume after SIGTERM = %v, want unavailable", idleErr)
+		}
+		if got := connectErrorReason(t, idleErr); got != reasons.LeaderUnavailable.Reason() {
+			t.Fatalf("idle Consume reason = %q, want %q", got, reasons.LeaderUnavailable.Reason())
+		}
+		if len(*env.codes) != 0 {
+			t.Fatalf("unexpected Halter exit codes: %v", *env.codes)
 		}
 	})
 }

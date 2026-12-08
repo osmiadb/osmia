@@ -27,6 +27,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
+// sleepBubble advances virtual time inside a testing/synctest bubble by d.
+func sleepBubble(d time.Duration) {
+	tm := clock.NewTimer(clock.Real{}, d)
+	defer tm.Stop()
+	<-tm.C()
+}
+
 func openMemNode(t *testing.T, mem vfs.FS) (*Node, *queryprocessor.Processor, *[]int, *bytes.Buffer) {
 	t.Helper()
 	var buf bytes.Buffer
@@ -201,11 +208,12 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 
 		// DROP CONSUMER must wake both idle workers immediately with OBJECT_NOT_FOUND
 		// and remove the subscription cleanly.
-		beforeDrop := time.Now()
+		clk := clock.Real{}
+		beforeDrop := clk.Now()
 		execSQLTenant(t, lead, "", "DROP CONSUMER c")
 		wantObjectNotFound(t, "w1 after DROP CONSUMER", <-err1Ch, "consumer", "public.c")
 		wantObjectNotFound(t, "w2 after DROP CONSUMER", <-err2Ch, "consumer", "public.c")
-		if elapsed := time.Since(beforeDrop); elapsed != 0 {
+		if elapsed := clk.Now().Sub(beforeDrop); elapsed != 0 {
 			t.Fatalf("DROP CONSUMER took %v virtual time to wake workers, want 0", elapsed)
 		}
 		synctest.Wait()
@@ -373,8 +381,8 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		}()
 
 		// Advance to ack_wait - 1ns: zero redeliveries.
-		time.Sleep(ackWait - time.Nanosecond)
-		if err := n.AdvanceTransitions(t.Context(), time.Now()); err != nil {
+		sleepBubble(ackWait - time.Nanosecond)
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -383,8 +391,8 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		}
 
 		// Advance the final 1ns to exact ack_wait: both events must redeliver with DeliverCount == 2.
-		time.Sleep(time.Nanosecond)
-		if err := n.AdvanceTransitions(t.Context(), time.Now()); err != nil {
+		sleepBubble(time.Nanosecond)
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -541,7 +549,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 
 		// Run transitions once: this must load inflight deadlines (Loaded == true, HasNextDue == true)
 		// and enforce c2's dead_letter_max_size immediately.
-		if err := n2.AdvanceTransitions(t.Context(), time.Now()); err != nil {
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
 		stAfter, err := n2.global.adj.ConsumerState(t.Context(), cid1)
@@ -592,16 +600,16 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			}
 		}()
 
-		time.Sleep(ackWait - time.Nanosecond)
-		if err := n2.AdvanceTransitions(t.Context(), time.Now()); err != nil {
+		sleepBubble(ackWait - time.Nanosecond)
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
 		if len(delCh) != 0 {
 			t.Fatal("c1 redelivered inflight event before ack_wait after cold restart")
 		}
-		time.Sleep(time.Nanosecond)
-		if err := n2.AdvanceTransitions(t.Context(), time.Now()); err != nil {
+		sleepBubble(time.Nanosecond)
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -614,8 +622,8 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		}
 
 		// Advance past dead_letter_max_age (30s total since TERM) and verify c1's DLQ item is evicted.
-		time.Sleep(dlqMaxAge - ackWait)
-		if err := n2.AdvanceTransitions(t.Context(), time.Now()); err != nil {
+		sleepBubble(dlqMaxAge - ackWait)
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if m1 := readMeta(cid1); m1.ShardDLQCount != 0 || m1.ShardDLQBytes != 0 {
@@ -690,7 +698,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		synctest.Wait()
 
 		// Also trigger transitions pass to verify Halter.Stop still fires exit code 1 exactly once.
-		_ = n.AdvanceTransitions(t.Context(), time.Now())
+		_ = n.AdvanceTransitions(t.Context(), clock.Real{}.Now())
 
 		if got := reasonOf(<-err1Ch); got != reasons.LeaderUnavailable {
 			t.Fatalf("w1 after corruption = %v, want LEADER_UNAVAILABLE", got)

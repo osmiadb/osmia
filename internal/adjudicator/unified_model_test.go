@@ -659,19 +659,23 @@ func TestUnifiedAdjudicator5CacheModel(t *testing.T) {
 				if err != nil {
 					t.Fatalf("seed %d step %d bitmap commit: %v", seed, step, err)
 				}
-				if ans.Kind == Committed {
+				switch ans.Kind {
+				case Committed:
 					m.a.Release(ans.LSN)
 					m.applyModelBitmapEdits(req.BitmapEdits, nil)
 					m.recordHistory(ans.LSN, []Range{Point(k)})
 					if m.a.bitmaps.floor > 0 {
 						seenBitmapEvict++
 					}
-				} else if ans.Kind == Aborted {
-					if ans.Reason == HistoryLimit {
+				case Aborted:
+					switch ans.Reason {
+					case HistoryLimit:
 						seenHistoryLimit++
-					} else if ans.Reason == Conflict {
+					case Conflict:
 						seenConflict++
+					case BeforeFloor:
 					}
+				case BuildAgain, Unknown:
 				}
 
 			case 2:

@@ -230,6 +230,13 @@ func (e *testServerEnv) stop() error {
 	return err
 }
 
+// sleepBubble advances virtual time inside a testing/synctest bubble by d.
+func sleepBubble(d time.Duration) {
+	tm := clock.NewTimer(clock.Real{}, d)
+	defer tm.Stop()
+	<-tm.C()
+}
+
 func connectErrorReason(t *testing.T, err error) string {
 	t.Helper()
 	if err == nil {
@@ -711,12 +718,12 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 				waitErr <- err
 			}()
 			synctest.Wait()
-			time.Sleep(5*time.Minute - time.Nanosecond)
+			sleepBubble(5*time.Minute - time.Nanosecond)
 			synctest.Wait()
 			if len(waitErr) != 0 {
 				t.Fatalf("outcome 5: waiting BeginTx ended before 5m limit: %v", <-waitErr)
 			}
-			time.Sleep(time.Nanosecond)
+			sleepBubble(time.Nanosecond)
 			synctest.Wait()
 			if got := connectErrorReason(t, <-waitErr); got != reasons.TxConflict.Reason() {
 				t.Fatalf("outcome 5: waiting BeginTx reason = %q, want %q", got, reasons.TxConflict.Reason())

@@ -46,10 +46,12 @@ type request struct {
 	// cancel ends the context of the request.
 	cancel context.CancelFunc
 	rc     *http.ResponseController
-	// refused is true when the request came after stop, and consume is true
-	// for a stream of Consume, which the stop does not wait for.
+	// refused is true when the request came after stop, consume is true
+	// for a stream of Consume, which the stop does not wait for, and
+	// sending is true while a stream of Consume is inside stream.Send.
 	refused bool
 	consume bool
+	sending bool
 }
 
 // The keys of the values that conns puts in the contexts of a connection
@@ -157,13 +159,45 @@ func (cs *conns) consume(ctx context.Context) <-chan struct{} {
 		if cs.accepted == 0 && cs.ended != nil {
 			close(cs.ended)
 		}
+		if cs.consumesDone {
+			_ = req.rc.SetReadDeadline(past)
+		}
 	}
 	return cs.consumes
 }
 
+// beginConsumeSend records that the stream of Consume of ctx is entering
+// stream.Send. It returns false when endConsumes has already ended the
+// streams of Consume, so the caller returns LEADER_UNAVAILABLE without
+// starting a write or expiring the write deadline of the stream.
+func (cs *conns) beginConsumeSend(ctx context.Context) bool {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.consumesDone {
+		return false
+	}
+	if req, ok := ctx.Value(requestKey{}).(*request); ok && req.consume {
+		req.sending = true
+	}
+	return true
+}
+
+// endConsumeSend clears the sending state set by beginConsumeSend. Do not
+// reset SetWriteDeadline here: if endConsumes expired the write deadline
+// while stream.Send was blocked in HTTP/2 flow control, keeping it expired
+// prevents handlerDone from stalling on buffered DATA bytes.
+func (cs *conns) endConsumeSend(ctx context.Context) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if req, ok := ctx.Value(requestKey{}).(*request); ok {
+		req.sending = false
+	}
+}
+
 // endConsumes ends the streams of Consume: it closes the channel of consume,
-// and ends the reads and writes of each stream so a stream blocked in
-// stream.Receive or in HTTP/2 flow control unblocks immediately.
+// ends the reads of each stream, and ends the writes only of streams currently
+// inside stream.Send so streams blocked in HTTP/2 flow control unblock without
+// breaking LEADER_UNAVAILABLE trailers on idle or pre-SubscribeInit streams.
 func (cs *conns) endConsumes() error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
@@ -177,8 +211,10 @@ func (cs *conns) endConsumes() error {
 		if err := req.rc.SetReadDeadline(past); err != nil {
 			errs = append(errs, fmt.Errorf("end the reads of a stream of Consume: %w", err))
 		}
-		if err := req.rc.SetWriteDeadline(past); err != nil {
-			errs = append(errs, fmt.Errorf("end the writes of a stream of Consume: %w", err))
+		if req.sending {
+			if err := req.rc.SetWriteDeadline(past); err != nil {
+				errs = append(errs, fmt.Errorf("end the writes of a stream of Consume: %w", err))
+			}
 		}
 	}
 	return errors.Join(errs...)

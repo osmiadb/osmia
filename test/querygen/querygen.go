@@ -41,6 +41,9 @@ type Gen struct {
 	// noSub is true while the generator makes the argument of unnest after
 	// a comma, which has no subquery.
 	noSub bool
+	// hasLink is true when the current query traverses any table LINK path or
+	// LINK projection, preventing table-in-WITH rewrites (CTEs have no LINKs).
+	hasLink bool
 }
 
 // New returns a Gen that takes its choices from r.
@@ -51,16 +54,25 @@ type Schema struct {
 	tables []*table
 }
 
-// table is a generated table: the primary key id, INT64, columns of other
-// types, and at times the link column l, Nullable(INT64) with LINK l_lnk (l) TO t0, which a query
-// follows with a path: l.<column of t0>.
+// tableLink is a LINK declared on a generated table.
+type tableLink struct {
+	name   string
+	cols   []string
+	target *table
+	null   bool
+}
+
+// table is a generated table: its primary key columns (all INT64), data
+// columns of every built-in and nominal type, optional non-PK link columns,
+// and declared LINKs.
 type table struct {
-	name string
-	cols []column
-	rows [][]string
-	// link is the table t0 when the table has the link l, or nil. The
-	// last value of each row is the value of l.
-	link *table
+	name   string
+	shared bool
+	pk     []string
+	cols   []column
+	extra  []column
+	links  []tableLink
+	rows   [][]string
 }
 
 // column is a column of a table: its name and its type.
@@ -69,16 +81,37 @@ type column struct {
 	t    *typ
 }
 
-// Schema returns the tables t0 to t3 and their rows. Each type of the
-// columns is in a table, and each table has some types again, so that the
-// columns of two tables compare. A table has 2 to 7 rows, and no row at
-// times. Each of t1 to t3 has the link l to t0 at times, whose value is the
-// id of a row of t0, or NULL.
+// Schema returns the tables t0 to t3 and their rows:
+//   - t0: SHARED, PRIMARY KEY (id)
+//   - t1: PRIMARY KEY (p_id, id), LINK p (p_id) TO t0 (PK-prefix 0-auto-index)
+//   - t2: PRIMARY KEY (id), LINK l (l_id) TO t0, LINK ml (l_id, m_id) TO t1
+//     (column-sharing composite Nullable LINK with partial-NULL rows)
+//   - t3: PRIMARY KEY (id), LINK l (l_id) TO t0
+//
+// All built-in types and nominal scalar/Nullable/Array/Struct/Map types appear
+// across the tables.
 func (g *Gen) Schema() *Schema {
-	s := &Schema{tables: make([]*table, 4)}
-	for i := range s.tables {
-		s.tables[i] = &table{name: "t" + strconv.Itoa(i)}
+	t0 := &table{name: "t0", shared: true, pk: []string{"id"}}
+	t1 := &table{name: "t1", pk: []string{"p_id", "id"}}
+	t1.links = []tableLink{{name: "p", cols: []string{"p_id"}, target: t0}}
+	t2 := &table{
+		name:  "t2",
+		pk:    []string{"id"},
+		extra: []column{{name: "l_id", t: nullable(int64Type)}, {name: "m_id", t: nullable(int64Type)}},
 	}
+	t2.links = []tableLink{
+		{name: "l", cols: []string{"l_id"}, target: t0, null: true},
+		{name: "ml", cols: []string{"l_id", "m_id"}, target: t1, null: true},
+	}
+	t3 := &table{
+		name:  "t3",
+		pk:    []string{"id"},
+		extra: []column{{name: "l_id", t: nullable(int64Type)}},
+	}
+	t3.links = []tableLink{
+		{name: "l", cols: []string{"l_id"}, target: t0, null: true},
+	}
+	s := &Schema{tables: []*table{t0, t1, t2, t3}}
 	add := func(tb *table, t *typ) {
 		tb.cols = append(tb.cols, column{name: "c" + strconv.Itoa(len(tb.cols)+1), t: t})
 	}
@@ -86,55 +119,113 @@ func (g *Gen) Schema() *Schema {
 		add(s.tables[g.r.IntN(len(s.tables))], t)
 	}
 	for _, tb := range s.tables {
-		for range 3 {
+		for range 2 {
 			add(tb, pick(g, columnTypes))
 		}
 		g.r.Shuffle(len(tb.cols), func(i, j int) { tb.cols[i], tb.cols[j] = tb.cols[j], tb.cols[i] })
 		for i := range tb.cols {
 			tb.cols[i].name = "c" + strconv.Itoa(i+1)
 		}
-		n := 2 + g.r.IntN(6)
-		if g.r.IntN(20) == 0 {
-			n = 0
-		}
-		if tb != s.tables[0] && g.r.IntN(2) == 0 {
-			tb.link = s.tables[0]
-		}
-		for id := 1; id <= n; id++ {
-			row := []string{strconv.Itoa(id)}
-			for _, c := range tb.cols {
-				row = append(row, g.rowValue(c.t))
-			}
-			if tb.link != nil {
-				l := "NULL"
-				if len(tb.link.rows) > 0 && g.r.IntN(4) > 0 {
-					l = pick(g, tb.link.rows)[0]
-				}
-				row = append(row, l)
-			}
-			tb.rows = append(tb.rows, row)
-		}
 	}
+
+	// Populate t0 (always at least 3 rows so t1 and t2 links can target it).
+	n0 := 3 + g.r.IntN(4)
+	for id := 1; id <= n0; id++ {
+		row := []string{strconv.Itoa(id)}
+		for _, c := range t0.cols {
+			row = append(row, g.rowValue(c.t))
+		}
+		t0.rows = append(t0.rows, row)
+	}
+
+	// Populate t1 with composite PK (p_id, id) and PK-prefix LINK p (p_id) TO t0.
+	n1 := 3 + g.r.IntN(4)
+	for id := 1; id <= n1; id++ {
+		pID := pick(g, t0.rows)[0]
+		row := []string{pID, strconv.Itoa(id)}
+		for _, c := range t1.cols {
+			row = append(row, g.rowValue(c.t))
+		}
+		t1.rows = append(t1.rows, row)
+	}
+
+	// Populate t2 with full non-NULL, both partial-NULL shapes, and full-NULL
+	// rows for column-sharing LINK l (l_id) TO t0 and LINK ml (l_id, m_id) TO t1.
+	n2 := 4 + g.r.IntN(4)
+	for idx := range n2 {
+		id := idx + 1
+		row := []string{strconv.Itoa(id)}
+		for _, c := range t2.cols {
+			row = append(row, g.rowValue(c.t))
+		}
+		mode := idx
+		if mode >= 4 {
+			mode = g.r.IntN(4)
+		}
+		var lID, mID string
+		switch mode {
+		case 0:
+			target := pick(g, t1.rows)
+			lID, mID = target[0], target[1]
+		case 1:
+			lID, mID = pick(g, t0.rows)[0], "NULL"
+		case 2:
+			lID, mID = "NULL", "999"
+		default:
+			lID, mID = "NULL", "NULL"
+		}
+		row = append(row, lID, mID)
+		t2.rows = append(t2.rows, row)
+	}
+
+	// Populate t3 (occasionally empty to exercise empty-table queries).
+	n3 := 2 + g.r.IntN(5)
+	if g.r.IntN(20) == 0 {
+		n3 = 0
+	}
+	for id := 1; id <= n3; id++ {
+		row := []string{strconv.Itoa(id)}
+		for _, c := range t3.cols {
+			row = append(row, g.rowValue(c.t))
+		}
+		l := "NULL"
+		if g.r.IntN(4) > 0 {
+			l = pick(g, t0.rows)[0]
+		}
+		row = append(row, l)
+		t3.rows = append(t3.rows, row)
+	}
+
 	g.s = s
 	return s
 }
 
-// Create returns the DDL statements that create the tables of s.
+// Create returns the DDL statements that create the nominal types and tables
+// of s.
 func (s *Schema) Create() []string {
 	var out []string
+	for _, nt := range nominalTypes {
+		out = append(out, "CREATE TYPE IF NOT EXISTS "+nt.nominal+" AS "+nt.scalarBase())
+	}
 	for _, tb := range s.tables {
-		defs := []string{"id INT64"}
+		var defs []string
+		for _, pk := range tb.pk {
+			defs = append(defs, pk+" INT64")
+		}
 		for _, c := range tb.cols {
 			defs = append(defs, c.name+" "+c.t.String())
 		}
-		if tb.link != nil {
-			defs = append(defs, "l_id Nullable(INT64)")
+		for _, c := range tb.extra {
+			defs = append(defs, c.name+" "+c.t.String())
 		}
-		tail := ", PRIMARY KEY (id)"
-		if tb.link != nil {
-			tail += ", LINK l (l_id) TO " + tb.link.name
+		if tb.shared {
+			defs = append(defs, "SHARED")
 		}
-		out = append(out, "CREATE TABLE "+tb.name+" ("+strings.Join(defs, ", ")+tail+")")
+		defs = append(defs, "PRIMARY KEY ("+strings.Join(tb.pk, ", ")+")")
+		for _, l := range tb.links {
+			defs = append(defs, "LINK "+l.name+" ("+strings.Join(l.cols, ", ")+") TO "+l.target.name)
+		}
+		out = append(out, "CREATE TABLE "+tb.name+" ("+strings.Join(defs, ", ")+")")
 	}
 	return out
 }
@@ -146,12 +237,12 @@ func (s *Schema) Insert() []string {
 		if len(tb.rows) == 0 {
 			continue
 		}
-		names := []string{"id"}
+		names := append([]string(nil), tb.pk...)
 		for _, c := range tb.cols {
 			names = append(names, c.name)
 		}
-		if tb.link != nil {
-			names = append(names, "l_id")
+		for _, c := range tb.extra {
+			names = append(names, c.name)
 		}
 		rows := make([]string, len(tb.rows))
 		for i, row := range tb.rows {

@@ -198,8 +198,8 @@ func (g *Gen) with() Case {
 	// the form evaluates the conditions on the rows that the range leaves
 	// out.
 	// A CTE does not carry a base table's LINK definitions, so wrap tables in
-	// WITH only when the query does not traverse a LINK path.
-	if !strings.Contains(c.Query, ".l.") {
+	// WITH only when the query does not traverse any LINK path or projection.
+	if !g.hasLink {
 		tables := map[string]bool{}
 		for _, m := range tableItem.FindAllStringSubmatch(c.Query, -1) {
 			tables[m[1]] = true

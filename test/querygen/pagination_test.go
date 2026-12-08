@@ -240,9 +240,47 @@ func recordQueryFeatures(sql string, features map[string]int) {
 		" AND ", " OR ", "NOT (", " IN (SELECT ", " IS NULL", " IS NOT NULL",
 		"has(", "has_any(", "has_all(", "ARRAY[]",
 		" ASC", " DESC", " NULLS FIRST", " NULLS LAST", " BETWEEN ",
+		"non_null(", ".rec.(a, b AS bb)", "ig_i64", "ig_str", "ntags",
+		"cm_lnk", "cpk_lnk",
 	} {
 		if strings.Contains(sql, tok) {
 			features[tok]++
+		}
+	}
+	if strings.Contains(sql, "_lnk.(id)") || strings.Contains(sql, "_lnk.(k1, id)") {
+		features["link_proj_pk_only"]++
+	}
+	if strings.Contains(sql, " AS fa, s AS fs)") {
+		features["link_proj_alias"]++
+	}
+	if strings.Contains(sql, "_lnk.(") && (strings.Contains(sql, "k1_lnk.(") || strings.Contains(sql, "p_lnk.(") || strings.Contains(sql, "up_lnk.(")) {
+		features["link_proj_nested"]++
+	}
+	if strings.Contains(sql, " AS fa, ") && strings.Contains(sql, " AS fns FROM ") && strings.Contains(sql, " LIMIT 1)") {
+		features["multi_col_scalar_subquery"]++
+	}
+	if strings.Contains(sql, "t.id IN (SELECT ") || strings.Contains(sql, "t.k1 IN (SELECT ") || strings.Contains(sql, "t.ck1 IN (SELECT ") {
+		features["pk_in_subquery"]++
+	}
+	if strings.Contains(sql, "t.k1 = ") || strings.Contains(sql, "t.ck1 = ") {
+		features["composite_pk_prefix"]++
+	}
+	if idx := strings.Index(sql, " WHERE "); idx >= 0 {
+		w := sql[idx:]
+		if ord := strings.Index(w, " ORDER BY "); ord >= 0 {
+			w = w[:ord]
+		}
+		if strings.Contains(w, "_lnk.") {
+			features["cross_link_where"]++
+		}
+	}
+	if idx := strings.Index(sql, " ORDER BY "); idx >= 0 {
+		o := sql[idx:]
+		if strings.Contains(o, "_lnk.") {
+			features["cross_link_order_by"]++
+		}
+		if strings.Contains(o, "_lnk.id") || strings.Contains(o, "_lnk.k1") {
+			features["cross_link_order_by_pk"]++
 		}
 	}
 }
@@ -251,23 +289,43 @@ func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string
 	t.Helper()
 	rows := runUnpaginated(t, p, "EXPLAIN "+sql)
 	byPath := map[string]int{}
+	pkWithRange := map[string]bool{}
 	for _, r := range rows {
 		keyType := r[3].AsString()
 		path := r[7].AsString()
 		rangeCols := r[5].Elems()
 		switch keyType {
+		case "PRIMARY_KEY":
+			if len(rangeCols) > 0 {
+				pkWithRange[path] = true
+				lead := rangeCols[0].AsString()
+				if lead == querygen.KeyLink || lead == "k1" || lead == "ck1" {
+					features["explain_pk_prefix_link"]++
+				}
+			}
+		case "UNIQUE":
+			features["explain_unique"]++
 		case "INDEX":
 			if len(rangeCols) == 0 {
 				features["explain_order_only_index"]++
+				if strings.Contains(path, ".") {
+					features["explain_cross_link_order"]++
+				}
 			} else {
 				features["explain_index"]++
+				if strings.Contains(path, ".") {
+					features["explain_cross_link_hop"]++
+				}
 			}
 			byPath[path]++
 		}
 	}
-	for _, n := range byPath {
+	for path, n := range byPath {
 		if n >= 2 {
 			features["explain_multi_index"]++
+		}
+		if n >= 1 && pkWithRange[path] {
+			features["explain_bitmap_pk"]++
 		}
 	}
 }
@@ -324,20 +382,13 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 
 	pageSizes := []uint32{1, 2, 3, 5, 100}
 	features := map[string]int{}
+	var prev *querygen.IndexGen
 	for seed := range uint64(5) {
-		if seed > 0 {
-			mustExec(
-				"DROP TABLE IF EXISTS i_t3",
-				"DROP TABLE IF EXISTS i_t2",
-				"DROP TABLE IF EXISTS i_t1",
-				"DROP TABLE IF EXISTS i_t0",
-				"DROP TABLE IF EXISTS p_t3",
-				"DROP TABLE IF EXISTS p_t2",
-				"DROP TABLE IF EXISTS p_t1",
-				"DROP TABLE IF EXISTS p_t0",
-			)
+		if prev != nil {
+			mustExec(prev.Drop()...)
 		}
 		g := querygen.NewIndexGen(rand.New(rand.NewPCG(seed+11, seed+2026)))
+		prev = g
 		var creates []string
 		for _, tw := range g.Create() {
 			creates = append(creates, tw.Indexed, tw.Plain)
@@ -421,7 +472,14 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 		" AND ", " OR ", "NOT (", " IN (SELECT ", " IS NULL", " IS NOT NULL",
 		"has(", "has_any(", "has_all(", "ARRAY[]",
 		" ASC", " DESC", " NULLS FIRST", " NULLS LAST", " BETWEEN ",
+		"non_null(", ".rec.(a, b AS bb)", "ig_i64", "ig_str", "ntags",
+		"cm_lnk", "cpk_lnk",
+		"link_proj_pk_only", "link_proj_alias", "link_proj_nested",
+		"multi_col_scalar_subquery", "pk_in_subquery", "composite_pk_prefix",
+		"cross_link_where", "cross_link_order_by", "cross_link_order_by_pk",
 		"explain_index", "explain_multi_index", "explain_order_only_index",
+		"explain_bitmap_pk", "explain_cross_link_hop", "explain_cross_link_order",
+		"explain_pk_prefix_link", "explain_unique",
 	} {
 		if features[req] == 0 {
 			t.Errorf("generated queries did not exercise required feature %q (counts=%v)", req, features)
@@ -442,7 +500,9 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 		t.Helper()
 		steps := make([]queryprocessor.Step, 0, len(sqls))
 		for _, s := range sqls {
-			steps = append(steps, queryprocessor.Step{SQL: s})
+			if s != "" {
+				steps = append(steps, queryprocessor.Step{SQL: s})
+			}
 		}
 		if _, err := p.ExecuteTx(t.Context(), tn, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx(tenant=%v) %v: %v", tn, sqls, err)
@@ -637,6 +697,112 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 			assertRowMultisetsEqual(t, q.Indexed+" vs "+q.Plain, gotIdx, gotPlain)
 		}
 	}
+
+	// SHARED tables referenced from tenanted queries (subqueries + SHARED->SHARED LINK
+	// cross-link WHERE and forward/backward cursor pagination), both committed and
+	// inside uncommitted tenanted interactive transactions.
+	var sharedCreates []string
+	for _, tw := range gTen1.CreateShared() {
+		sharedCreates = append(sharedCreates, tw.Indexed, tw.Plain)
+	}
+	execIn(tenant.ID{}, sharedCreates...)
+	var sharedInserts []string
+	for _, tw := range gTen1.InsertShared(6) {
+		sharedInserts = append(sharedInserts, tw.Indexed, tw.Plain)
+	}
+	execIn(tenant.ID{}, sharedInserts...)
+
+	sharedFeatures := map[string]int{}
+	for _, pair := range []struct {
+		g  *querygen.IndexGen
+		tn tenant.ID
+	}{
+		{gTen1, t1},
+		{gTen2, t2},
+	} {
+		for range 15 {
+			q := pair.g.TenantedSharedQuery()
+			if strings.Contains(q.Indexed, "i_sh_plans") {
+				sharedFeatures["shared_subquery"]++
+			}
+			if strings.Contains(q.Indexed, "plan_lnk.") {
+				sharedFeatures["shared_cross_link"]++
+			}
+			if strings.Contains(q.Indexed, "plan_lnk.(") {
+				sharedFeatures["shared_link_proj"]++
+			}
+			gotIdx := runUnpaginatedIn(t, p, pair.tn, q.Indexed)
+			gotPlain := runUnpaginatedIn(t, p, pair.tn, q.Plain)
+			assertRowsEqual(t, q.Indexed+" vs "+q.Plain, gotIdx, gotPlain)
+		}
+		for pIdx := range 8 {
+			pq := pair.g.TenantedSharedPaginatedQuery()
+			if strings.Contains(pq.Indexed, "ORDER BY i.plan_lnk.") {
+				sharedFeatures["shared_cross_link_order"]++
+			} else {
+				sharedFeatures["shared_tenanted_paginated"]++
+			}
+			refIdx := runUnpaginatedIn(t, p, pair.tn, pq.RefIndexed)
+			refPlain := runUnpaginatedIn(t, p, pair.tn, pq.RefPlain)
+			assertRowsEqual(t, pq.RefIndexed+" vs "+pq.RefPlain, refIdx, refPlain)
+			ps := uint32(1 + pIdx%3)
+			walkForwardAndBackwardIn(t, p, pair.tn, pq.Indexed, ps, refIdx)
+			walkForwardAndBackwardIn(t, p, pair.tn, pq.Plain, ps, refPlain)
+		}
+		// Uncommitted tenanted transaction mutating tenanted tables while reading SHARED tables.
+		for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
+			snap := pair.g.Snapshot()
+			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: pair.tn}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+				tw := pair.g.InsertOne(0, 1)
+				if _, err := itx.Execute(queryprocessor.Step{SQL: tw.Indexed}); err != nil {
+					return queryprocessor.Rollback, err
+				}
+				if _, err := itx.Execute(queryprocessor.Step{SQL: tw.Plain}); err != nil {
+					return queryprocessor.Rollback, err
+				}
+				for range 6 {
+					q := pair.g.TenantedSharedQuery()
+					rI, err := itx.Execute(queryprocessor.Step{SQL: q.Indexed})
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					rP, err := itx.Execute(queryprocessor.Step{SQL: q.Plain})
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					assertRowsEqual(t, q.Indexed+" [tx shared]", rI.Rows, rP.Rows)
+				}
+				pq := pair.g.TenantedSharedPaginatedQuery()
+				rI, err := itx.Execute(queryprocessor.Step{SQL: pq.RefIndexed})
+				if err != nil {
+					return queryprocessor.Rollback, err
+				}
+				rP, err := itx.Execute(queryprocessor.Step{SQL: pq.RefPlain})
+				if err != nil {
+					return queryprocessor.Rollback, err
+				}
+				assertRowsEqual(t, pq.RefIndexed+" [tx shared ref]", rI.Rows, rP.Rows)
+				walkInteractiveForwardAndBackward(t, itx, pq.Indexed, 2, rI.Rows)
+				walkInteractiveForwardAndBackward(t, itx, pq.Plain, 2, rP.Rows)
+				sharedFeatures["shared_uncommitted_tx"]++
+				return end, nil
+			})
+			if err != nil {
+				t.Fatalf("tenanted shared tx (commit=%v): %v", end, err)
+			}
+			if end == queryprocessor.Rollback {
+				pair.g.Restore(snap)
+			}
+		}
+	}
+	for _, req := range []string{
+		"shared_subquery", "shared_cross_link", "shared_link_proj",
+		"shared_cross_link_order", "shared_tenanted_paginated", "shared_uncommitted_tx",
+	} {
+		if sharedFeatures[req] == 0 {
+			t.Errorf("tenanted SHARED suite did not exercise %q (counts=%v)", req, sharedFeatures)
+		}
+	}
 }
 
 // TestRoaringMultiChunkIndexEquivalence exercises single-column bitmap indexes
@@ -733,8 +899,54 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		t.Fatal(err)
 	}
 	execBatch(p,
-		"CREATE TABLE i_mc (id INT64, a INT64, b Nullable(INT64), s Nullable(STRING), d Nullable(DECIMAL(10, 2)), tags Array(INT64), g Nullable(INT64) AS (CASE WHEN b IS NULL THEN NULL ELSE a * 10 + b END) STORED, PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (s), INDEX (d), INDEX (tags), INDEX (g))",
-		"CREATE TABLE p_mc (id INT64, a INT64, b Nullable(INT64), s Nullable(STRING), d Nullable(DECIMAL(10, 2)), tags Array(INT64), g Nullable(INT64) AS (CASE WHEN b IS NULL THEN NULL ELSE a * 10 + b END) STORED, PRIMARY KEY (id))",
+		"CREATE TYPE IF NOT EXISTS mc_pid AS INT64",
+		"CREATE TYPE IF NOT EXISTS mc_tier AS STRING",
+		"CREATE TABLE i_mc_parent (id mc_pid, tier Nullable(mc_tier), flag INT64, PRIMARY KEY (id), INDEX (tier), INDEX (flag))",
+		"CREATE TABLE p_mc_parent (id mc_pid, tier Nullable(mc_tier), flag INT64, PRIMARY KEY (id))",
+		"CREATE TABLE i_mc_ms (p_id mc_pid, m_id INT64, status Nullable(STRING), PRIMARY KEY (p_id, m_id), INDEX (status))",
+		"CREATE TABLE p_mc_ms (p_id mc_pid, m_id INT64, status Nullable(STRING), PRIMARY KEY (p_id, m_id))",
+		"CREATE TABLE i_mc (id INT64, a INT64, b Nullable(INT64), s Nullable(STRING), d Nullable(DECIMAL(10, 2)), tags Array(INT64), parent_id Nullable(mc_pid), ms_m Nullable(INT64), g Nullable(INT64) AS (CASE WHEN b IS NULL THEN NULL ELSE a * 10 + b END) STORED, PRIMARY KEY (id), LINK parent (parent_id) TO i_mc_parent, LINK ms (parent_id, ms_m) TO i_mc_ms, INDEX (a), INDEX (b), INDEX (s), INDEX (d), INDEX (tags), INDEX (g))",
+		"CREATE TABLE p_mc (id INT64, a INT64, b Nullable(INT64), s Nullable(STRING), d Nullable(DECIMAL(10, 2)), tags Array(INT64), parent_id Nullable(mc_pid), ms_m Nullable(INT64), g Nullable(INT64) AS (CASE WHEN b IS NULL THEN NULL ELSE a * 10 + b END) STORED, PRIMARY KEY (id))",
+	)
+
+	// Populate 4,096+ parent rows (> 4,096 -> bitset container on flag = 1) with
+	// rare 'gold' tier rows and NULL tier rows, plus composite milestones.
+	var pInit []string
+	for id := 1; id <= 16; id++ {
+		tier := "CAST('std' AS mc_tier)"
+		switch {
+		case id <= 3:
+			tier = "CAST('gold' AS mc_tier)"
+		case id%4 == 0:
+			tier = "NULL"
+		}
+		pInit = append(pInit, fmt.Sprintf("(CAST(%d AS mc_pid), %s, 1)", id, tier))
+	}
+	execBatch(p,
+		"INSERT INTO i_mc_parent (id, tier, flag) VALUES "+strings.Join(pInit, ", "),
+		"INSERT INTO p_mc_parent (id, tier, flag) VALUES "+strings.Join(pInit, ", "),
+		"INSERT INTO i_mc_ms (p_id, m_id, status) VALUES (CAST(1 AS mc_pid), 10, 'open'), (CAST(2 AS mc_pid), 20, 'open'), (CAST(1 AS mc_pid), 20, 'closed'), (CAST(2 AS mc_pid), 10, NULL), (CAST(3 AS mc_pid), 10, 'closed')",
+		"INSERT INTO p_mc_ms (p_id, m_id, status) VALUES (CAST(1 AS mc_pid), 10, 'open'), (CAST(2 AS mc_pid), 20, 'open'), (CAST(1 AS mc_pid), 20, 'closed'), (CAST(2 AS mc_pid), 10, NULL), (CAST(3 AS mc_pid), 10, 'closed')",
+	)
+	for size := 16; size < 4096; size *= 2 {
+		dupP := func(tbl string) string {
+			return fmt.Sprintf(
+				"INSERT INTO %s (id, tier, flag) SELECT CAST(CAST(id AS INT64) + %d AS mc_pid), "+
+					"CASE WHEN (CAST(id AS INT64) + %d) %% 2048 = 5 THEN CAST('gold' AS mc_tier) WHEN (CAST(id AS INT64) + %d) %% 4 = 0 THEN NULL ELSE CAST('std' AS mc_tier) END, "+
+					"CASE WHEN (CAST(id AS INT64) + %d) = 4096 THEN 0 ELSE 1 END FROM %s",
+				tbl, size, size, size, size, tbl,
+			)
+		}
+		execBatch(p, dupP("i_mc_parent"), dupP("p_mc_parent"))
+	}
+	// Insert 100 extra parents so |B_target(flag=1)| > 4,096 strictly.
+	var extraP []string
+	for id := 4097; id <= 4200; id++ {
+		extraP = append(extraP, fmt.Sprintf("(CAST(%d AS mc_pid), CAST('std' AS mc_tier), 1)", id))
+	}
+	execBatch(p,
+		"INSERT INTO i_mc_parent (id, tier, flag) VALUES "+strings.Join(extraP, ", "),
+		"INSERT INTO p_mc_parent (id, tier, flag) VALUES "+strings.Join(extraP, ", "),
 	)
 
 	// Seed 16 rows then double via INSERT ... SELECT to reach 8,192 rows fast.
@@ -749,24 +961,42 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		if id%3 == 0 {
 			dVal = "2.50"
 		}
-		initVals = append(initVals, fmt.Sprintf("(%d, %d, %s, %s, %s, ARRAY[%d, %d])", id, id%2, bVal, sVal, dVal, id%4, (id+1)%4))
+		pidVal := fmt.Sprintf("CAST(%d AS mc_pid)", id)
+		msMVal := "NULL"
+		switch id {
+		case 1:
+			msMVal = "10"
+		case 2:
+			msMVal = "20"
+		case 3:
+			msMVal = "10"
+		case 4:
+			pidVal = "NULL"
+			msMVal = "999"
+		case 5:
+			pidVal = "NULL"
+			msMVal = "NULL"
+		}
+		initVals = append(initVals, fmt.Sprintf("(%d, %d, %s, %s, %s, ARRAY[%d, %d], %s, %s)", id, id%2, bVal, sVal, dVal, id%4, (id+1)%4, pidVal, msMVal))
 	}
 	execBatch(p,
-		"INSERT INTO i_mc (id, a, b, s, d, tags) VALUES "+strings.Join(initVals, ", "),
-		"INSERT INTO p_mc (id, a, b, s, d, tags) VALUES "+strings.Join(initVals, ", "),
+		"INSERT INTO i_mc (id, a, b, s, d, tags, parent_id, ms_m) VALUES "+strings.Join(initVals, ", "),
+		"INSERT INTO p_mc (id, a, b, s, d, tags, parent_id, ms_m) VALUES "+strings.Join(initVals, ", "),
 	)
 	for size := 16; size < 8192; size *= 2 {
 		// Keep b = 1 on rows 1..300 (contiguous runContainer), NULL on id%5 == 0,
 		// and s = 'rare' on sparse rows (arrayContainer).
 		insertSel := func(tbl string) string {
 			return fmt.Sprintf(
-				"INSERT INTO %s (id, a, b, s, d, tags) SELECT id + %d, (id + %d) %% 2, "+
+				"INSERT INTO %s (id, a, b, s, d, tags, parent_id, ms_m) SELECT id + %d, (id + %d) %% 2, "+
 					"CASE WHEN id + %d <= 300 THEN 1 WHEN (id + %d) %% 5 = 0 THEN NULL ELSE 2 END, "+
 					"CASE WHEN (id + %d) %% 1024 = 7 THEN 'rare' ELSE 'bulk' END, "+
 					"CASE WHEN (id + %d) %% 3 = 0 THEN 2.50 ELSE 1.0 END, "+
-					"CASE WHEN (id + %d) %% 7 = 0 THEN CAST(ARRAY[] AS Array(INT64)) ELSE ARRAY[(id + %d) %% 4] END "+
+					"CASE WHEN (id + %d) %% 7 = 0 THEN CAST(ARRAY[] AS Array(INT64)) ELSE ARRAY[(id + %d) %% 4] END, "+
+					"CASE WHEN (id + %d) %% 17 = 0 THEN NULL ELSE CAST(((id + %d) %% 4096) + 1 AS mc_pid) END, "+
+					"CAST(NULL AS INT64) "+
 					"FROM %s",
-				tbl, size, size, size, size, size, size, size, size, tbl,
+				tbl, size, size, size, size, size, size, size, size, size, size, tbl,
 			)
 		}
 		execBatch(p, insertSel("i_mc"), insertSel("p_mc"))
@@ -804,11 +1034,27 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 			if k%6 == 0 {
 				tagsVal = "CAST(ARRAY[] AS Array(INT64))"
 			}
-			rows = append(rows, fmt.Sprintf("(%d, %d, %s, %s, %s, %s)", id, aVal, bVal, sVal, dVal, tagsVal))
+			pidVal := fmt.Sprintf("CAST(%d AS mc_pid)", (k%4)+1)
+			msMVal := "NULL"
+			switch k % 6 {
+			case 0:
+				pidVal, msMVal = "CAST(1 AS mc_pid)", "10"
+			case 1:
+				pidVal, msMVal = "CAST(2 AS mc_pid)", "20"
+			case 2:
+				pidVal, msMVal = "CAST(1 AS mc_pid)", "20"
+			case 3:
+				pidVal, msMVal = "CAST(2 AS mc_pid)", "10"
+			case 4:
+				pidVal, msMVal = "NULL", "999"
+			case 5:
+				pidVal, msMVal = "CAST(1 AS mc_pid)", "NULL"
+			}
+			rows = append(rows, fmt.Sprintf("(%d, %d, %s, %s, %s, %s, %s, %s)", id, aVal, bVal, sVal, dVal, tagsVal, pidVal, msMVal))
 		}
 		execBatch(p,
-			"INSERT INTO i_mc (id, a, b, s, d, tags) VALUES "+strings.Join(rows, ", "),
-			"INSERT INTO p_mc (id, a, b, s, d, tags) VALUES "+strings.Join(rows, ", "),
+			"INSERT INTO i_mc (id, a, b, s, d, tags, parent_id, ms_m) VALUES "+strings.Join(rows, ", "),
+			"INSERT INTO p_mc (id, a, b, s, d, tags, parent_id, ms_m) VALUES "+strings.Join(rows, ", "),
 		)
 	}
 	insertChunkRows(100001)
@@ -882,24 +1128,104 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		}
 	}
 
-	// Committed AND / OR / NOT + Array + STORED + ORDER BY + forward/backward pagination.
-	queries := []string{
-		"SELECT id, a, b, s, g FROM %s WHERE (a = 1 AND b = 1) OR s = 'rare' ORDER BY id ASC",
-		"SELECT id, a, b, s, g FROM %s WHERE a = 0 AND NOT (b = 2) AND s = 'rare' ORDER BY g DESC NULLS FIRST, id DESC",
-		"SELECT id, a, b, s, g FROM %s WHERE (has(tags, 9) OR s = 'rare') AND d = 1.000 ORDER BY d ASC NULLS LAST, id ASC",
-		"SELECT id, a, b, s, g FROM %s WHERE NOT (s = 'bulk') AND (b IS NULL OR g = 11) ORDER BY b ASC NULLS FIRST, id ASC",
-		"SELECT id, a, b, s, g FROM %s WHERE id >= 100000 AND (has_any(tags, ARRAY[0, 9]) OR has_all(tags, CAST(ARRAY[] AS Array(INT64)))) ORDER BY s DESC NULLS LAST, id DESC",
+	// Committed AND / OR / NOT + Array + STORED + BitmapPK + adaptive cross-link
+	// WHERE (|B_local| << |B_target| and |B_local| >> |B_target|) + partial-NULL
+	// composite link + ORDER BY parent.tier forward/backward pagination.
+	type mcPair struct {
+		idx      string
+		plain    string
+		refIdx   string
+		refPlain string
+		paginate bool
 	}
-	for qi, tmpl := range queries {
-		idxSQL := fmt.Sprintf(tmpl, "i_mc")
-		plainSQL := fmt.Sprintf(tmpl, "p_mc")
-		want := runUnpaginated(t, p, plainSQL)
-		got := runUnpaginated(t, p, idxSQL)
-		assertRowsEqual(t, idxSQL+" vs "+plainSQL, got, want)
-		// Walk pages on selective multi-chunk queries (covering rows across high16 = 0, 1, 2).
-		if qi >= 1 {
-			walkForwardAndBackward(t, p, idxSQL, 7, want)
-			walkForwardAndBackward(t, p, plainSQL, 7, want)
+	queries := []mcPair{
+		{
+			idx:   "SELECT id, a, b, s, g FROM i_mc WHERE (a = 1 AND b = 1) OR s = 'rare' ORDER BY id ASC",
+			plain: "SELECT id, a, b, s, g FROM p_mc WHERE (a = 1 AND b = 1) OR s = 'rare' ORDER BY id ASC",
+		},
+		{
+			idx:      "SELECT id, a, b, s, g FROM i_mc WHERE a = 0 AND NOT (b = 2) AND s = 'rare' ORDER BY g DESC NULLS FIRST, id DESC",
+			plain:    "SELECT id, a, b, s, g FROM p_mc WHERE a = 0 AND NOT (b = 2) AND s = 'rare' ORDER BY g DESC NULLS FIRST, id DESC",
+			paginate: true,
+		},
+		{
+			idx:      "SELECT id, a, b, s, g FROM i_mc WHERE (has(tags, 9) OR s = 'rare') AND d = 1.000 ORDER BY d ASC NULLS LAST, id ASC",
+			plain:    "SELECT id, a, b, s, g FROM p_mc WHERE (has(tags, 9) OR s = 'rare') AND d = 1.000 ORDER BY d ASC NULLS LAST, id ASC",
+			paginate: true,
+		},
+		{
+			idx:      "SELECT id, a, b, s, g FROM i_mc WHERE NOT (s = 'bulk') AND (b IS NULL OR g = 11) ORDER BY b ASC NULLS FIRST, id ASC",
+			plain:    "SELECT id, a, b, s, g FROM p_mc WHERE NOT (s = 'bulk') AND (b IS NULL OR g = 11) ORDER BY b ASC NULLS FIRST, id ASC",
+			paginate: true,
+		},
+		{
+			idx:      "SELECT id, a, b, s, g FROM i_mc WHERE id >= 100000 AND (has_any(tags, ARRAY[0, 9]) OR has_all(tags, CAST(ARRAY[] AS Array(INT64)))) ORDER BY s DESC NULLS LAST, id DESC",
+			plain:    "SELECT id, a, b, s, g FROM p_mc WHERE id >= 100000 AND (has_any(tags, ARRAY[0, 9]) OR has_all(tags, CAST(ARRAY[] AS Array(INT64)))) ORDER BY s DESC NULLS LAST, id DESC",
+			paginate: true,
+		},
+		// Multi-chunk BitmapPK: id IN (<query>) intersected with bitmap index across > 4,096 row_ids.
+		{
+			idx:      "SELECT id, a, s FROM i_mc WHERE id IN (SELECT id FROM i_mc WHERE s = 'rare') AND a = 1 ORDER BY id ASC",
+			plain:    "SELECT id, a, s FROM p_mc WHERE id IN (SELECT id FROM p_mc WHERE s = 'rare') AND a = 1 ORDER BY id ASC",
+			paginate: true,
+		},
+		// Multi-chunk |B_local| << |B_target| (> 4,096 matching parent rows vs ~20 rare local rows).
+		{
+			idx:      "SELECT t.id, t.parent.(id, tier AS tr) FROM i_mc AS t WHERE t.s = 'rare' AND t.parent.flag = 1 ORDER BY t.id ASC",
+			plain:    "SELECT t.id, (SELECT z.id, z.tier AS tr FROM p_mc_parent AS z WHERE z.id = t.parent_id) FROM p_mc AS t WHERE t.s = 'rare' AND (SELECT z2.flag FROM p_mc_parent AS z2 WHERE z2.id = t.parent_id) = 1 ORDER BY t.id ASC",
+			paginate: true,
+		},
+		// Multi-chunk |B_local| >> |B_target| (> 4,096 matching local rows a = 1 vs ~5 gold parent rows).
+		{
+			idx:      "SELECT t.id, t.parent.(id, tier AS tr) FROM i_mc AS t WHERE t.a = 1 AND t.parent.tier = CAST('gold' AS mc_tier) ORDER BY t.id ASC",
+			plain:    "SELECT t.id, (SELECT z.id, z.tier AS tr FROM p_mc_parent AS z WHERE z.id = t.parent_id) FROM p_mc AS t WHERE t.a = 1 AND (SELECT z2.tier FROM p_mc_parent AS z2 WHERE z2.id = t.parent_id) = CAST('gold' AS mc_tier) ORDER BY t.id ASC",
+			paginate: true,
+		},
+		// Multi-chunk partial-NULL composite link NOT and IS NULL across high16 = 0, 1, 2.
+		{
+			idx:      "SELECT t.id, t.ms.(p_id, m_id) FROM i_mc AS t WHERE t.id >= 100000 AND NOT (t.ms.status = 'open') ORDER BY t.id ASC",
+			plain:    "SELECT t.id, (SELECT z.p_id, z.m_id FROM p_mc_ms AS z WHERE z.p_id = t.parent_id AND z.m_id = t.ms_m) FROM p_mc AS t WHERE t.id >= 100000 AND NOT ((SELECT z2.status FROM p_mc_ms AS z2 WHERE z2.p_id = t.parent_id AND z2.m_id = t.ms_m) = 'open') ORDER BY t.id ASC",
+			paginate: true,
+		},
+		{
+			idx:      "SELECT t.id, t.ms.status FROM i_mc AS t WHERE t.id >= 100000 AND t.ms.status IS NULL ORDER BY t.id ASC",
+			plain:    "SELECT t.id, (SELECT z.status FROM p_mc_ms AS z WHERE z.p_id = t.parent_id AND z.m_id = t.ms_m) FROM p_mc AS t WHERE t.id >= 100000 AND (SELECT z2.status FROM p_mc_ms AS z2 WHERE z2.p_id = t.parent_id AND z2.m_id = t.ms_m) IS NULL ORDER BY t.id ASC",
+			paginate: true,
+		},
+		// Multi-chunk ORDER BY s.<link>.<indexed_col> across dual NULL groups and high16 = 0, 1, 2.
+		{
+			idx:      "SELECT t.id, t.parent.tier FROM i_mc AS t WHERE t.id >= 100000 ORDER BY t.parent.tier ASC NULLS FIRST",
+			plain:    "SELECT t.id, (SELECT z.tier FROM p_mc_parent AS z WHERE z.id = t.parent_id) FROM p_mc AS t WHERE t.id >= 100000 ORDER BY (SELECT z2.tier FROM p_mc_parent AS z2 WHERE z2.id = t.parent_id) ASC NULLS FIRST",
+			refIdx:   "SELECT t.id, t.parent.tier FROM i_mc AS t WHERE t.id >= 100000 ORDER BY t.parent.tier ASC NULLS FIRST, t.id ASC",
+			refPlain: "SELECT t.id, (SELECT z.tier FROM p_mc_parent AS z WHERE z.id = t.parent_id) FROM p_mc AS t WHERE t.id >= 100000 ORDER BY (SELECT z2.tier FROM p_mc_parent AS z2 WHERE z2.id = t.parent_id) ASC NULLS FIRST, t.id ASC",
+			paginate: true,
+		},
+		{
+			idx:      "SELECT t.id, t.parent.tier FROM i_mc AS t WHERE t.id >= 100000 ORDER BY t.parent.tier DESC NULLS LAST",
+			plain:    "SELECT t.id, (SELECT z.tier FROM p_mc_parent AS z WHERE z.id = t.parent_id) FROM p_mc AS t WHERE t.id >= 100000 ORDER BY (SELECT z2.tier FROM p_mc_parent AS z2 WHERE z2.id = t.parent_id) DESC NULLS LAST",
+			refIdx:   "SELECT t.id, t.parent.tier FROM i_mc AS t WHERE t.id >= 100000 ORDER BY t.parent.tier DESC NULLS LAST, t.id DESC",
+			refPlain: "SELECT t.id, (SELECT z.tier FROM p_mc_parent AS z WHERE z.id = t.parent_id) FROM p_mc AS t WHERE t.id >= 100000 ORDER BY (SELECT z2.tier FROM p_mc_parent AS z2 WHERE z2.id = t.parent_id) DESC NULLS LAST, t.id DESC",
+			paginate: true,
+		},
+	}
+	mcExplain := map[string]int{}
+	for _, q := range queries {
+		recordExplainFeatures(t, p, q.idx, mcExplain)
+		rIdx, rPln := q.idx, q.plain
+		if q.refIdx != "" {
+			rIdx, rPln = q.refIdx, q.refPlain
+		}
+		want := runUnpaginated(t, p, rPln)
+		got := runUnpaginated(t, p, rIdx)
+		assertRowsEqual(t, rIdx+" vs "+rPln, got, want)
+		if q.paginate {
+			walkForwardAndBackward(t, p, q.idx, 7, want)
+			walkForwardAndBackward(t, p, q.plain, 7, want)
+		}
+	}
+	for _, req := range []string{"explain_bitmap_pk", "explain_cross_link_hop", "explain_cross_link_order"} {
+		if mcExplain[req] == 0 {
+			t.Errorf("multi-chunk EXPLAIN did not confirm %q (counts=%v)", req, mcExplain)
 		}
 	}
 
@@ -910,13 +1236,13 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		err := p.Transaction(t.Context(), queryprocessor.Begin{}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			dmls := []string{
 				// Mutate boundary rows at 65535 (id=100005), 65536 (id=100006), 131071 (id=200003), 131072 (id=200004).
-				"UPDATE %s SET a = 1, b = NULL, s = 'rare', tags = ARRAY[9, 1] WHERE id IN (100005, 100006, 200003)",
-				"UPDATE %s SET a = 0, b = 1, s = 'rare', d = 1.00, tags = ARRAY[9] WHERE id = 200004",
+				"UPDATE %s SET a = 1, b = NULL, s = 'rare', tags = ARRAY[9, 1], parent_id = CAST(1 AS mc_pid), ms_m = 10 WHERE id IN (100005, 100006, 200003)",
+				"UPDATE %s SET a = 0, b = 1, s = 'rare', d = 1.00, tags = ARRAY[9], parent_id = NULL, ms_m = 999 WHERE id = 200004",
 				// Delete + re-insert at 65536 boundary (allocates fresh row_id in high16 = 2).
 				"DELETE FROM %s WHERE id = 100006",
-				"INSERT INTO %s (id, a, b, s, d, tags) VALUES (100006, 1, 1, 'rare', 1.0, ARRAY[9])",
+				"INSERT INTO %s (id, a, b, s, d, tags, parent_id, ms_m) VALUES (100006, 1, 1, 'rare', 1.0, ARRAY[9], CAST(2 AS mc_pid), 20)",
 				// Fresh insert in high16 = 2.
-				"INSERT INTO %s (id, a, b, s, d, tags) VALUES (300001, 1, 1, 'rare', 1.00, ARRAY[9])",
+				"INSERT INTO %s (id, a, b, s, d, tags, parent_id, ms_m) VALUES (300001, 1, 1, 'rare', 1.00, ARRAY[9], CAST(1 AS mc_pid), NULL)",
 			}
 			for _, tmpl := range dmls {
 				rI, err := itx.Execute(queryprocessor.Step{SQL: fmt.Sprintf(tmpl, "i_mc")})
@@ -931,30 +1257,380 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 					t.Fatalf("tx dml count %d vs %d on %s", rI.Count, rP.Count, tmpl)
 				}
 			}
-			for _, tmpl := range queries[1:] {
-				idxSQL := fmt.Sprintf(tmpl, "i_mc")
-				plainSQL := fmt.Sprintf(tmpl, "p_mc")
-				refI, err := itx.Execute(queryprocessor.Step{SQL: idxSQL})
-				if err != nil {
-					t.Fatalf("tx ref %s: %v", idxSQL, err)
+			for _, q := range queries {
+				if !q.paginate {
+					continue
 				}
-				refP, err := itx.Execute(queryprocessor.Step{SQL: plainSQL})
-				if err != nil {
-					t.Fatalf("tx ref %s: %v", plainSQL, err)
+				rIdx, rPln := q.idx, q.plain
+				if q.refIdx != "" {
+					rIdx, rPln = q.refIdx, q.refPlain
 				}
-				assertRowsEqual(t, idxSQL+" vs "+plainSQL+" [uncommitted]", refI.Rows, refP.Rows)
-				walkInteractiveForwardAndBackward(t, itx, idxSQL, 5, refP.Rows)
-				walkInteractiveForwardAndBackward(t, itx, plainSQL, 5, refP.Rows)
+				refI, err := itx.Execute(queryprocessor.Step{SQL: rIdx})
+				if err != nil {
+					t.Fatalf("tx ref %s: %v", rIdx, err)
+				}
+				refP, err := itx.Execute(queryprocessor.Step{SQL: rPln})
+				if err != nil {
+					t.Fatalf("tx ref %s: %v", rPln, err)
+				}
+				assertRowsEqual(t, rIdx+" vs "+rPln+" [uncommitted]", refI.Rows, refP.Rows)
+				walkInteractiveForwardAndBackward(t, itx, q.idx, 5, refP.Rows)
+				walkInteractiveForwardAndBackward(t, itx, q.plain, 5, refP.Rows)
 			}
 			return end, nil
 		})
 		if err != nil {
 			t.Fatalf("multi-chunk interactive tx(commit=%v): %v", end, err)
 		}
-		for _, tmpl := range queries[1:] {
-			idxSQL := fmt.Sprintf(tmpl, "i_mc")
-			plainSQL := fmt.Sprintf(tmpl, "p_mc")
-			assertRowsEqual(t, idxSQL+" post-tx", runUnpaginated(t, p, idxSQL), runUnpaginated(t, p, plainSQL))
+		for _, q := range queries {
+			if !q.paginate {
+				continue
+			}
+			rIdx, rPln := q.idx, q.plain
+			if q.refIdx != "" {
+				rIdx, rPln = q.refIdx, q.refPlain
+			}
+			assertRowsEqual(t, rIdx+" post-tx", runUnpaginated(t, p, rIdx), runUnpaginated(t, p, rPln))
+		}
+	}
+}
+
+// TestAdaptiveCrossLinkCardinalityEquivalence verifies both adaptive
+// cross-link WHERE execution branches (|B_local| << |B_target| lazy-probe and
+// |B_local| >> |B_target| pull-back) across single-hop, multi-hop (including a
+// 0-bitmap-index UNIQUE target), column-sharing partial-NULL composite links
+// with cross-product elimination, nominal scalar types, BitmapPK, AND/OR/NOT/
+// IS NULL, ORDER BY s.<link>.<indexed_col> and leading-PK forward/backward
+// cursor pagination across duplicate parents and dual NULL groups, and
+// uncommitted interactive transaction overlays.
+func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
+	p := openInMemoryProcessor(t)
+	mustExec := func(sqls ...string) {
+		t.Helper()
+		steps := make([]queryprocessor.Step, len(sqls))
+		for i, s := range sqls {
+			steps[i] = queryprocessor.Step{SQL: s}
+		}
+		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+			t.Fatalf("ExecuteTx: %v", err)
+		}
+	}
+
+	mustExec(
+		"CREATE TYPE IF NOT EXISTS ac_org_id AS INT64",
+		"CREATE TYPE IF NOT EXISTS ac_proj_id AS INT64",
+		"CREATE TYPE IF NOT EXISTS ac_status AS STRING",
+		// 0-bitmap-index target table with UNIQUE constraint (tests UNIQUE pullback/probe).
+		"CREATE TABLE i_ac_orgs (id ac_org_id, code STRING, region STRING, PRIMARY KEY (id), UNIQUE (code))",
+		"CREATE TABLE p_ac_orgs (id ac_org_id, code STRING, region STRING, PRIMARY KEY (id))",
+		// Bitmap-indexed target table with nominal PK, nominal indexed status, and link to orgs.
+		"CREATE TABLE i_ac_projs (id ac_proj_id, org_id Nullable(ac_org_id), status Nullable(ac_status), rank INT64, PRIMARY KEY (id), LINK org (org_id) TO i_ac_orgs, INDEX (status), INDEX (rank))",
+		"CREATE TABLE p_ac_projs (id ac_proj_id, org_id Nullable(ac_org_id), status Nullable(ac_status), rank INT64, PRIMARY KEY (id))",
+		// Composite-PK target table for column-sharing partial-NULL composite link.
+		"CREATE TABLE i_ac_ms (proj_id ac_proj_id, seq INT64, label Nullable(STRING), PRIMARY KEY (proj_id, seq), INDEX (label))",
+		"CREATE TABLE p_ac_ms (proj_id ac_proj_id, seq INT64, label Nullable(STRING), PRIMARY KEY (proj_id, seq))",
+		// Child table with column-sharing links (project shares proj_id with ms), local bitmap indexes, and PK.
+		"CREATE TABLE i_ac_tasks (id INT64, proj_id Nullable(ac_proj_id), ms_seq Nullable(INT64), bucket STRING, prio INT64, PRIMARY KEY (id), LINK project (proj_id) TO i_ac_projs, LINK ms (proj_id, ms_seq) TO i_ac_ms, INDEX (bucket), INDEX (prio))",
+		"CREATE TABLE p_ac_tasks (id INT64, proj_id Nullable(ac_proj_id), ms_seq Nullable(INT64), bucket STRING, prio INT64, PRIMARY KEY (id))",
+	)
+
+	// Populate orgs (1..4) and 2,048 projects:
+	// - 4 rare projects (status='rare'), 4 NULL-status projects, 2,040 bulk projects (status='bulk').
+	mustExec(
+		"INSERT INTO i_ac_orgs (id, code, region) VALUES (CAST(1 AS ac_org_id), 'acme', 'us'), (CAST(2 AS ac_org_id), 'globex', 'eu'), (CAST(3 AS ac_org_id), 'initech', 'ap'), (CAST(4 AS ac_org_id), 'umbrella', 'us')",
+		"INSERT INTO p_ac_orgs (id, code, region) VALUES (CAST(1 AS ac_org_id), 'acme', 'us'), (CAST(2 AS ac_org_id), 'globex', 'eu'), (CAST(3 AS ac_org_id), 'initech', 'ap'), (CAST(4 AS ac_org_id), 'umbrella', 'us')",
+	)
+	var projSeed []string
+	for id := 1; id <= 16; id++ {
+		org := fmt.Sprintf("CAST(%d AS ac_org_id)", (id%4)+1)
+		st := "CAST('bulk' AS ac_status)"
+		switch {
+		case id <= 4:
+			st = "CAST('rare' AS ac_status)"
+		case id <= 8:
+			st = "NULL"
+		case id == 9:
+			org = "NULL"
+		}
+		projSeed = append(projSeed, fmt.Sprintf("(CAST(%d AS ac_proj_id), %s, %s, %d)", id, org, st, id%5))
+	}
+	mustExec(
+		"INSERT INTO i_ac_projs (id, org_id, status, rank) VALUES "+strings.Join(projSeed, ", "),
+		"INSERT INTO p_ac_projs (id, org_id, status, rank) VALUES "+strings.Join(projSeed, ", "),
+	)
+	for size := 16; size < 2048; size *= 2 {
+		dup := func(tbl string) string {
+			return fmt.Sprintf(
+				"INSERT INTO %s (id, org_id, status, rank) SELECT CAST(CAST(id AS INT64) + %d AS ac_proj_id), CAST(((CAST(id AS INT64) + %d) %% 3) + 2 AS ac_org_id), CAST('bulk' AS ac_status), (CAST(id AS INT64) + %d) %% 5 FROM %s",
+				tbl, size, size, size, tbl,
+			)
+		}
+		mustExec(dup("i_ac_projs"), dup("p_ac_projs"))
+	}
+
+	// Composite milestones with cross-product pairs (1,10)/(2,20)='active' and (1,20)/(2,10)='closed'/NULL.
+	mustExec(
+		"INSERT INTO i_ac_ms (proj_id, seq, label) VALUES (CAST(1 AS ac_proj_id), 10, 'active'), (CAST(2 AS ac_proj_id), 20, 'active'), (CAST(1 AS ac_proj_id), 20, 'closed'), (CAST(2 AS ac_proj_id), 10, NULL), (CAST(3 AS ac_proj_id), 10, 'active')",
+		"INSERT INTO p_ac_ms (proj_id, seq, label) VALUES (CAST(1 AS ac_proj_id), 10, 'active'), (CAST(2 AS ac_proj_id), 20, 'active'), (CAST(1 AS ac_proj_id), 20, 'closed'), (CAST(2 AS ac_proj_id), 10, NULL), (CAST(3 AS ac_proj_id), 10, 'active')",
+	)
+
+	// Populate 2,048 tasks:
+	// - First 16 cover all partial-NULL / full-NULL / cross-product / rare-bucket shapes.
+	// - Remaining 2,032 rows have bucket='bulk' so |B_local(bucket='bulk')| >> |B_target(status='rare')|
+	//   while |B_local(bucket='rare')| << |B_target(status='bulk')|.
+	var taskSeed []string
+	seedSpecs := []struct {
+		pid, ms, bucket string
+		prio            int
+	}{
+		{"CAST(1 AS ac_proj_id)", "10", "'rare'", 1},
+		{"CAST(2 AS ac_proj_id)", "20", "'rare'", 2},
+		{"CAST(1 AS ac_proj_id)", "20", "'rare'", 1},
+		{"CAST(2 AS ac_proj_id)", "10", "'rare'", 2},
+		{"CAST(1 AS ac_proj_id)", "NULL", "'rare'", 3},
+		{"NULL", "999", "'rare'", 1},
+		{"NULL", "NULL", "'rare'", 2},
+		{"CAST(5 AS ac_proj_id)", "NULL", "'rare'", 1},
+		{"CAST(6 AS ac_proj_id)", "NULL", "'mid'", 2},
+		{"CAST(9 AS ac_proj_id)", "NULL", "'mid'", 3},
+		{"CAST(10 AS ac_proj_id)", "NULL", "'rare'", 1},
+		{"CAST(11 AS ac_proj_id)", "NULL", "'rare'", 2},
+		{"CAST(3 AS ac_proj_id)", "10", "'mid'", 1},
+		{"CAST(4 AS ac_proj_id)", "NULL", "'mid'", 2},
+		{"CAST(12 AS ac_proj_id)", "NULL", "'bulk'", 1},
+		{"CAST(13 AS ac_proj_id)", "NULL", "'bulk'", 2},
+	}
+	for idx, sp := range seedSpecs {
+		taskSeed = append(taskSeed, fmt.Sprintf("(%d, %s, %s, %s, %d)", idx+1, sp.pid, sp.ms, sp.bucket, sp.prio))
+	}
+	mustExec(
+		"INSERT INTO i_ac_tasks (id, proj_id, ms_seq, bucket, prio) VALUES "+strings.Join(taskSeed, ", "),
+		"INSERT INTO p_ac_tasks (id, proj_id, ms_seq, bucket, prio) VALUES "+strings.Join(taskSeed, ", "),
+	)
+	for size := 16; size < 2048; size *= 2 {
+		dupT := func(tbl string) string {
+			return fmt.Sprintf(
+				"INSERT INTO %s (id, proj_id, ms_seq, bucket, prio) SELECT id + %d, CAST(((id + %d) %% 2000) + 15 AS ac_proj_id), CAST(NULL AS INT64), 'bulk', (id + %d) %% 3 + 1 FROM %s",
+				tbl, size, size, size, tbl,
+			)
+		}
+		mustExec(dupT("i_ac_tasks"), dupT("p_ac_tasks"))
+	}
+
+	features := map[string]int{}
+	type acCase struct {
+		tag      string
+		idx      string
+		plain    string
+		paginate bool
+		refIdx   string
+		refPlain string
+	}
+	cases := []acCase{
+		// Regime A: |B_local| << |B_target| (lazy-probe: 10 rare tasks vs 2,040 bulk projects).
+		{
+			tag:   "regime_local_lt_target",
+			idx:   "SELECT t.id, t.project.(id, status AS st, org.(id, code AS cd)) FROM i_ac_tasks AS t WHERE t.bucket = 'rare' AND t.project.status = CAST('bulk' AS ac_status) ORDER BY t.id",
+			plain: "SELECT t.id, (SELECT z.id, z.status AS st, (SELECT z2.id, z2.code AS cd FROM p_ac_orgs AS z2 WHERE z2.id = z.org_id) AS org FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.bucket = 'rare' AND (SELECT z3.status FROM p_ac_projs AS z3 WHERE z3.id = t.proj_id) = CAST('bulk' AS ac_status) ORDER BY t.id",
+		},
+		// Regime A with localBM == nil + LIMIT early stop.
+		{
+			tag:   "regime_local_lt_target_limit",
+			idx:   "SELECT t.id FROM i_ac_tasks AS t WHERE t.project.status = CAST('bulk' AS ac_status) ORDER BY t.id LIMIT 5",
+			plain: "SELECT t.id FROM p_ac_tasks AS t WHERE (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) = CAST('bulk' AS ac_status) ORDER BY t.id LIMIT 5",
+		},
+		// Regime B: |B_local| >> |B_target| (pull-back: 2,034 bulk tasks vs 4 rare projects).
+		{
+			tag:   "regime_local_gt_target",
+			idx:   "SELECT t.id, t.project.(id, status AS st) FROM i_ac_tasks AS t WHERE t.bucket = 'bulk' AND t.project.status = CAST('rare' AS ac_status) ORDER BY t.id",
+			plain: "SELECT t.id, (SELECT z.id, z.status AS st FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.bucket = 'bulk' AND (SELECT z2.status FROM p_ac_projs AS z2 WHERE z2.id = t.proj_id) = CAST('rare' AS ac_status) ORDER BY t.id",
+		},
+		// Multi-hop through 0-bitmap-index UNIQUE target (tasks -> projects -> orgs).
+		{
+			tag:   "multi_hop_unique",
+			idx:   "SELECT t.id, t.project.org.code FROM i_ac_tasks AS t WHERE t.project.org.code = 'acme' AND t.prio <= 2 ORDER BY t.id",
+			plain: "SELECT t.id, (SELECT z2.code FROM p_ac_orgs AS z2 WHERE z2.id = (SELECT z1.org_id FROM p_ac_projs AS z1 WHERE z1.id = t.proj_id)) FROM p_ac_tasks AS t WHERE (SELECT z4.code FROM p_ac_orgs AS z4 WHERE z4.id = (SELECT z3.org_id FROM p_ac_projs AS z3 WHERE z3.id = t.proj_id)) = 'acme' AND t.prio <= 2 ORDER BY t.id",
+		},
+		// Composite partial-NULL cross-link with cross-product elimination ((1,10),(2,20) vs (1,20),(2,10)).
+		{
+			tag:   "composite_partial_null",
+			idx:   "SELECT t.id, t.ms.(proj_id, seq) FROM i_ac_tasks AS t WHERE t.ms.label = 'active' ORDER BY t.id",
+			plain: "SELECT t.id, (SELECT z.proj_id, z.seq FROM p_ac_ms AS z WHERE z.proj_id = t.proj_id AND z.seq = t.ms_seq) FROM p_ac_tasks AS t WHERE (SELECT z2.label FROM p_ac_ms AS z2 WHERE z2.proj_id = t.proj_id AND z2.seq = t.ms_seq) = 'active' ORDER BY t.id",
+		},
+		// 3-valued NOT across nullable single-col and partial-NULL composite links.
+		{
+			tag:   "cross_link_not",
+			idx:   "SELECT t.id FROM i_ac_tasks AS t WHERE t.bucket = 'rare' AND NOT (t.ms.label = 'active') ORDER BY t.id",
+			plain: "SELECT t.id FROM p_ac_tasks AS t WHERE t.bucket = 'rare' AND NOT ((SELECT z.label FROM p_ac_ms AS z WHERE z.proj_id = t.proj_id AND z.seq = t.ms_seq) = 'active') ORDER BY t.id",
+		},
+		// 3-valued IS NULL across partial-NULL composite link (both label IS NULL and PK shortcut proj_id IS NULL).
+		{
+			tag:   "cross_link_is_null",
+			idx:   "SELECT t.id FROM i_ac_tasks AS t WHERE t.bucket = 'rare' AND (t.ms.label IS NULL OR t.ms.proj_id IS NULL) ORDER BY t.id",
+			plain: "SELECT t.id FROM p_ac_tasks AS t WHERE t.bucket = 'rare' AND ((SELECT z.label FROM p_ac_ms AS z WHERE z.proj_id = t.proj_id AND z.seq = t.ms_seq) IS NULL OR (SELECT z2.proj_id FROM p_ac_ms AS z2 WHERE z2.proj_id = t.proj_id AND z2.seq = t.ms_seq) IS NULL) ORDER BY t.id",
+		},
+		// OR combining cross-link and BitmapPK pk IN (<query>).
+		{
+			tag:   "cross_link_or_bitmap_pk",
+			idx:   "SELECT t.id FROM i_ac_tasks AS t WHERE t.id IN (SELECT id FROM i_ac_tasks WHERE bucket = 'mid') OR t.project.status = CAST('rare' AS ac_status) ORDER BY t.id",
+			plain: "SELECT t.id FROM p_ac_tasks AS t WHERE t.id IN (SELECT id FROM p_ac_tasks WHERE bucket = 'mid') OR (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) = CAST('rare' AS ac_status) ORDER BY t.id",
+		},
+		// ORDER BY s.<link>.<indexed_col> across all 4 sort/NULL combinations with duplicate parents and dual NULLs.
+		{
+			tag:      "cross_link_order_asc_nulls_last",
+			idx:      "SELECT t.id, t.project.status FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.project.status ASC NULLS LAST",
+			plain:    "SELECT t.id, (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.status FROM p_ac_projs AS z2 WHERE z2.id = t.proj_id) ASC NULLS LAST",
+			refIdx:   "SELECT t.id, t.project.status FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.project.status ASC NULLS LAST, t.id ASC",
+			refPlain: "SELECT t.id, (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.status FROM p_ac_projs AS z2 WHERE z2.id = t.proj_id) ASC NULLS LAST, t.id ASC",
+			paginate: true,
+		},
+		{
+			tag:      "cross_link_order_asc_nulls_first",
+			idx:      "SELECT t.id, t.project.status FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.project.status ASC NULLS FIRST",
+			plain:    "SELECT t.id, (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.status FROM p_ac_projs AS z2 WHERE z2.id = t.proj_id) ASC NULLS FIRST",
+			refIdx:   "SELECT t.id, t.project.status FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.project.status ASC NULLS FIRST, t.id ASC",
+			refPlain: "SELECT t.id, (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.status FROM p_ac_projs AS z2 WHERE z2.id = t.proj_id) ASC NULLS FIRST, t.id ASC",
+			paginate: true,
+		},
+		{
+			tag:      "cross_link_order_desc_nulls_first",
+			idx:      "SELECT t.id, t.project.status FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.project.status DESC NULLS FIRST",
+			plain:    "SELECT t.id, (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.status FROM p_ac_projs AS z2 WHERE z2.id = t.proj_id) DESC NULLS FIRST",
+			refIdx:   "SELECT t.id, t.project.status FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.project.status DESC NULLS FIRST, t.id DESC",
+			refPlain: "SELECT t.id, (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.status FROM p_ac_projs AS z2 WHERE z2.id = t.proj_id) DESC NULLS FIRST, t.id DESC",
+			paginate: true,
+		},
+		{
+			tag:      "cross_link_order_desc_nulls_last",
+			idx:      "SELECT t.id, t.project.status FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.project.status DESC NULLS LAST",
+			plain:    "SELECT t.id, (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.status FROM p_ac_projs AS z2 WHERE z2.id = t.proj_id) DESC NULLS LAST",
+			refIdx:   "SELECT t.id, t.project.status FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.project.status DESC NULLS LAST, t.id DESC",
+			refPlain: "SELECT t.id, (SELECT z.status FROM p_ac_projs AS z WHERE z.id = t.proj_id) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.status FROM p_ac_projs AS z2 WHERE z2.id = t.proj_id) DESC NULLS LAST, t.id DESC",
+			paginate: true,
+		},
+		// ORDER BY s.<composite_link>.<leading_pk_col> with partial-NULL dual-NULL merge.
+		{
+			tag:      "cross_link_order_composite_pk",
+			idx:      "SELECT t.id, t.ms.proj_id FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.ms.proj_id DESC NULLS LAST",
+			plain:    "SELECT t.id, (SELECT z.proj_id FROM p_ac_ms AS z WHERE z.proj_id = t.proj_id AND z.seq = t.ms_seq) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.proj_id FROM p_ac_ms AS z2 WHERE z2.proj_id = t.proj_id AND z2.seq = t.ms_seq) DESC NULLS LAST",
+			refIdx:   "SELECT t.id, t.ms.proj_id FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.ms.proj_id DESC NULLS LAST, t.id DESC",
+			refPlain: "SELECT t.id, (SELECT z.proj_id FROM p_ac_ms AS z WHERE z.proj_id = t.proj_id AND z.seq = t.ms_seq) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.proj_id FROM p_ac_ms AS z2 WHERE z2.proj_id = t.proj_id AND z2.seq = t.ms_seq) DESC NULLS LAST, t.id DESC",
+			paginate: true,
+		},
+		// ORDER BY s.<composite_link>.<indexed_col> with partial-NULL dual-NULL merge.
+		{
+			tag:      "cross_link_order_composite_indexed",
+			idx:      "SELECT t.id, t.ms.label FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.ms.label ASC NULLS FIRST",
+			plain:    "SELECT t.id, (SELECT z.label FROM p_ac_ms AS z WHERE z.proj_id = t.proj_id AND z.seq = t.ms_seq) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.label FROM p_ac_ms AS z2 WHERE z2.proj_id = t.proj_id AND z2.seq = t.ms_seq) ASC NULLS FIRST",
+			refIdx:   "SELECT t.id, t.ms.label FROM i_ac_tasks AS t WHERE t.id <= 16 ORDER BY t.ms.label ASC NULLS FIRST, t.id ASC",
+			refPlain: "SELECT t.id, (SELECT z.label FROM p_ac_ms AS z WHERE z.proj_id = t.proj_id AND z.seq = t.ms_seq) FROM p_ac_tasks AS t WHERE t.id <= 16 ORDER BY (SELECT z2.label FROM p_ac_ms AS z2 WHERE z2.proj_id = t.proj_id AND z2.seq = t.ms_seq) ASC NULLS FIRST, t.id ASC",
+			paginate: true,
+		},
+	}
+
+	for _, tc := range cases {
+		features[tc.tag]++
+		recordExplainFeatures(t, p, tc.idx, features)
+		if tc.paginate {
+			want := runUnpaginated(t, p, tc.refPlain)
+			got := runUnpaginated(t, p, tc.refIdx)
+			assertRowsEqual(t, tc.tag+" [ref]", got, want)
+			for _, ps := range []uint32{2, 3, 5} {
+				walkForwardAndBackward(t, p, tc.idx, ps, want)
+				walkForwardAndBackward(t, p, tc.plain, ps, want)
+			}
+			continue
+		}
+		want := runUnpaginated(t, p, tc.plain)
+		got := runUnpaginated(t, p, tc.idx)
+		assertRowsEqual(t, tc.tag, got, want)
+	}
+
+	// Uncommitted interactive overlay mutating parent statuses and partial-NULL composite links.
+	for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
+		err := p.Transaction(t.Context(), queryprocessor.Begin{}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+			dmls := []struct{ iSQL, pSQL string }{
+				{
+					"UPDATE i_ac_projs SET status = CAST('rare' AS ac_status) WHERE id = CAST(12 AS ac_proj_id)",
+					"UPDATE p_ac_projs SET status = CAST('rare' AS ac_status) WHERE id = CAST(12 AS ac_proj_id)",
+				},
+				{
+					"UPDATE i_ac_tasks SET proj_id = CAST(1 AS ac_proj_id), ms_seq = 10 WHERE id = 6",
+					"UPDATE p_ac_tasks SET proj_id = CAST(1 AS ac_proj_id), ms_seq = 10 WHERE id = 6",
+				},
+				{
+					"UPDATE i_ac_tasks SET ms_seq = NULL WHERE id = 1",
+					"UPDATE p_ac_tasks SET ms_seq = NULL WHERE id = 1",
+				},
+				{
+					"INSERT INTO i_ac_tasks (id, proj_id, ms_seq, bucket, prio) VALUES (9999, CAST(2 AS ac_proj_id), 20, 'rare', 1)",
+					"INSERT INTO p_ac_tasks (id, proj_id, ms_seq, bucket, prio) VALUES (9999, CAST(2 AS ac_proj_id), 20, 'rare', 1)",
+				},
+			}
+			for _, d := range dmls {
+				if _, err := itx.Execute(queryprocessor.Step{SQL: d.iSQL}); err != nil {
+					return queryprocessor.Rollback, err
+				}
+				if _, err := itx.Execute(queryprocessor.Step{SQL: d.pSQL}); err != nil {
+					return queryprocessor.Rollback, err
+				}
+			}
+			for _, tc := range cases {
+				if tc.paginate {
+					rI, err := itx.Execute(queryprocessor.Step{SQL: tc.refIdx})
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					rP, err := itx.Execute(queryprocessor.Step{SQL: tc.refPlain})
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					assertRowsEqual(t, tc.tag+" [tx ref]", rI.Rows, rP.Rows)
+					walkInteractiveForwardAndBackward(t, itx, tc.idx, 3, rP.Rows)
+					walkInteractiveForwardAndBackward(t, itx, tc.plain, 3, rP.Rows)
+				} else {
+					rI, err := itx.Execute(queryprocessor.Step{SQL: tc.idx})
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					rP, err := itx.Execute(queryprocessor.Step{SQL: tc.plain})
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					assertRowsEqual(t, tc.tag+" [tx]", rI.Rows, rP.Rows)
+				}
+			}
+			features["uncommitted_overlay"]++
+			return end, nil
+		})
+		if err != nil {
+			t.Fatalf("adaptive cross-link interactive tx (commit=%v): %v", end, err)
+		}
+	}
+
+	for _, req := range []string{
+		"regime_local_lt_target",
+		"regime_local_lt_target_limit",
+		"regime_local_gt_target",
+		"multi_hop_unique",
+		"composite_partial_null",
+		"cross_link_not",
+		"cross_link_is_null",
+		"cross_link_or_bitmap_pk",
+		"cross_link_order_asc_nulls_last",
+		"cross_link_order_asc_nulls_first",
+		"cross_link_order_desc_nulls_first",
+		"cross_link_order_desc_nulls_last",
+		"cross_link_order_composite_pk",
+		"cross_link_order_composite_indexed",
+		"uncommitted_overlay",
+		"explain_bitmap_pk",
+		"explain_cross_link_hop",
+		"explain_cross_link_order",
+		"explain_unique",
+	} {
+		if features[req] == 0 {
+			t.Errorf("adaptive cross-link test did not exercise %q (counts=%v)", req, features)
 		}
 	}
 }

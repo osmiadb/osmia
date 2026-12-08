@@ -21,7 +21,7 @@ func (g *Gen) aggregateItem(sc *scope, alias string) (it item, combine string) {
 			return item{text: "count(*)", alias: alias, t: int64Type}, "coalesce(sum(" + alias + "), 0)"
 		case n == 1:
 			return item{text: "count(" + g.expr(sc, t, 2) + ")", alias: alias, t: int64Type}, "coalesce(sum(" + alias + "), 0)"
-		case n == 2 && (t.kind == kindInt64 || t.kind == kindUint64 || t.kind == kindDecimal):
+		case n == 2 && t.nominal == "" && (t.kind == kindInt64 || t.kind == kindUint64 || t.kind == kindDecimal):
 			return item{text: "sum(" + g.expr(sc, t, 2) + ")", alias: alias, t: nullable(t)}, "sum(" + alias + ")"
 		case n > 2 && t.ordered():
 			f := g.one("min", "max")

@@ -521,27 +521,11 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 			commits = append(commits, lsn)
 		}
 	}
-	commits = c.reorderSharedCommits(commits)
-	posAfter := func(lsn logentry.LSN) int {
-		if len(c.sharedLinearize) == 0 {
-			return sort.Search(len(commits), func(k int) bool { return commits[k] > lsn })
-		}
-		if lsn == 0 {
-			return 0
-		}
-		for k, clsn := range commits {
-			if clsn == lsn {
-				return k + 1
-			}
-		}
-		p := 0
-		for k, clsn := range commits {
-			if clsn <= lsn {
-				p = k + 1
-			}
-		}
-		return p
+	reordered, ok := c.reorderSharedCommits(commits)
+	if !ok {
+		return nil, errSharedOrderCycle
 	}
+	commits = reordered
 	// reads[p] holds the steps of the batches that only read, which the
 	// serial run sends after the batches of the first p commits.
 	reads := make([][]SerialStep, len(commits)+1)
@@ -557,14 +541,24 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 		if len(obs) != len(op.Request.Steps) {
 			return nil, fmt.Errorf("operation %d is a transaction without a marker that does not only read", op.ID)
 		}
+		if len(c.sharedLinearize) > 0 {
+			for _, p := range c.reorderedReadSlots(i, obs, commits) {
+				var stateLSN logentry.LSN
+				if p > 0 {
+					stateLSN = commits[p-1]
+				}
+				reads[p] = append(reads[p], SerialStep{Op: op.ID, State: stateLSN})
+			}
+			continue
+		}
 		lower, upper, _ := c.window(i, done)
-		seenPos := map[int]bool{}
+		last := -1
 		for _, lsn := range c.model.changes(obs, lower, upper) {
-			p := posAfter(lsn)
-			if seenPos[p] {
+			p := sort.Search(len(commits), func(k int) bool { return commits[k] > lsn })
+			if p == last {
 				continue
 			}
-			seenPos[p] = true
+			last = p
 			reads[p] = append(reads[p], SerialStep{Op: op.ID, State: lsn})
 		}
 	}
@@ -598,6 +592,9 @@ const (
 // defect in the harness or in its environment.
 func checkSerial(ctx context.Context, dir string, c *txChecker, state Model) ([]Violation, error) {
 	steps, err := c.serialSteps()
+	if errors.Is(err, errSharedOrderCycle) {
+		return []Violation{serialViolation("%v", err)}, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("plan the serial run: %w", err)
 	}

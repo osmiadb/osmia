@@ -1,8 +1,10 @@
 package harness
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -10,6 +12,18 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
+
+// errSharedOrderCycle reports that cross-shard SHARED linearization edges form
+// a cycle with per-shard commit order or Meta catalog epoch boundaries.
+var errSharedOrderCycle = errors.New("committed cross-shard SHARED dependencies form a cycle")
+
+// sharedSnap identifies a matched cross-shard snapshot for a tenanted read
+// that touched a SHARED table.
+type sharedSnap struct {
+	meta   logentry.LSN
+	tenant logentry.LSN
+	shard0 logentry.LSN
+}
 
 // lowerShard0Before returns the highest Shard 0 commit LSN seen so far whose
 // operation succeeded before operation opIdx started.
@@ -187,10 +201,70 @@ func (c *txChecker) obsReadsShared(obs []observation) bool {
 	return false
 }
 
+// nextMetaLSN returns the first Meta commit LSN strictly greater than mLSN, or
+// math.MaxUint64 if mLSN is at or after the last Meta commit.
+func (c *txChecker) nextMetaLSN(mLSN logentry.LSN) logentry.LSN {
+	for _, ml := range c.metaLSNs {
+		if ml > mLSN {
+			return ml
+		}
+	}
+	return logentry.LSN(math.MaxUint64)
+}
+
+// lastShardLSNBefore returns the highest commit LSN on shardID strictly less
+// than limit, or 0 if none exists.
+func (c *txChecker) lastShardLSNBefore(shardID string, limit logentry.LSN) logentry.LSN {
+	var best logentry.LSN
+	for _, lsn := range c.lsns {
+		if lsn >= limit {
+			break
+		}
+		if c.shardOf[lsn] == shardID {
+			best = lsn
+		}
+	}
+	return best
+}
+
+// tenantCausalFloor returns the highest commit LSN on sid that causally
+// preceded Shard 0 commit s0LSN (i.e. succeeded before s0LSN or any earlier
+// Shard 0 commit started).
+func (c *txChecker) tenantCausalFloor(sid string, s0LSN logentry.LSN) logentry.LSN {
+	if s0LSN == 0 {
+		return 0
+	}
+	var floor logentry.LSN
+	for _, gLSN := range c.shard0LSNs {
+		if gLSN > s0LSN {
+			break
+		}
+		gOp, ok := c.commitOp[gLSN]
+		if !ok {
+			continue
+		}
+		gStart := c.started(gOp)
+		for _, tLSN := range c.lsns {
+			if c.shardOf[tLSN] != sid {
+				continue
+			}
+			tOp, ok := c.commitOp[tLSN]
+			if !ok {
+				continue
+			}
+			if c.ops[tOp].Outcome == OK && c.ops[tOp].Ended >= 0 && c.ops[tOp].Ended <= gStart {
+				floor = max(floor, tLSN)
+			}
+		}
+	}
+	return floor
+}
+
 // matchTenantSharedIn checks whether a tenanted read that touches a SHARED
-// table matches a same-epoch pair of snapshots (tenantShardLSN, shard0LSN)
-// within each shard's real-time window, preserving TX-4 on both shards.
-func (c *txChecker) matchTenantSharedIn(i int, obs []observation, done []int) (bool, error) {
+// table matches a same-epoch, causally consistent pair of snapshots
+// (tenantShardLSN, shard0LSN) within each shard's real-time window, preserving
+// TX-3 causality and TX-4 read-after-write visibility on both shards.
+func (c *txChecker) matchTenantSharedIn(i int, obs []observation, done []int) (sharedSnap, bool, error) {
 	const maxPairs = 4096
 	sm := shardmap.Default()
 	tn := c.ops[i].Request.Tenant
@@ -208,10 +282,18 @@ func (c *txChecker) matchTenantSharedIn(i int, obs []observation, done []int) (b
 	candsFor := func(shardID string) []logentry.LSN {
 		lo, hi := c.shardWindow(i, done, shardID)
 		set := map[logentry.LSN]bool{lo: true}
-		for _, name := range touchedNames {
-			for _, v := range c.model.versions[name] {
-				if v.lsn > lo && v.lsn <= hi && c.shardOf[v.lsn] == shardID {
-					set[v.lsn] = true
+		if shardID == shardmap.MetaID {
+			for _, ml := range c.metaLSNs {
+				if ml > lo && ml <= hi {
+					set[ml] = true
+				}
+			}
+		} else {
+			for _, name := range touchedNames {
+				for _, v := range c.model.versions[name] {
+					if v.lsn > lo && v.lsn <= hi && c.shardOf[v.lsn] == shardID {
+						set[v.lsn] = true
+					}
 				}
 			}
 		}
@@ -226,22 +308,38 @@ func (c *txChecker) matchTenantSharedIn(i int, obs []observation, done []int) (b
 
 	evals := 0
 	for _, mLSN := range metaCands {
+		nextM := c.nextMetaLSN(mLSN)
+		floorT := c.lastShardLSNBefore(sid, mLSN)
+		floor0 := c.lastShardLSNBefore(shardmap.GlobalID, mLSN)
 		for _, tLSN := range tCands {
+			if tLSN < floorT || tLSN >= nextM {
+				continue
+			}
+			minS0 := max(floor0, c.shardCausalFloor[tLSN])
 			for _, s0LSN := range s0Cands {
+				if s0LSN < minS0 || s0LSN >= nextM {
+					continue
+				}
+				if tLSN < c.tenantCausalFloor(sid, s0LSN) {
+					continue
+				}
 				if evals >= maxPairs {
-					return false, nil
+					return sharedSnap{}, false, nil
 				}
 				evals++
 				ok, err := c.model.matchesWithSource(obs, func(reqTn string) source {
 					return c.model.tenantSharedSource(mLSN, tLSN, s0LSN, reqTn)
 				}, 0, c.tokenBounds)
-				if err != nil || ok {
-					return ok, err
+				if err != nil {
+					return sharedSnap{}, false, err
+				}
+				if ok {
+					return sharedSnap{meta: mLSN, tenant: tLSN, shard0: s0LSN}, true, nil
 				}
 			}
 		}
 	}
-	return false, nil
+	return sharedSnap{}, false, nil
 }
 
 // tenantSharedSource returns a table source serving SHARED tables from s0LSN
@@ -250,12 +348,7 @@ func (m *txModel) tenantSharedSource(mLSN, tLSN, s0LSN logentry.LSN, tn string) 
 	return func(name string) (*catalog.Table, []keyedRow, error) {
 		mv := m.version(name, mLSN)
 		if mv.table == nil {
-			// Fall back to the data shard's version if Meta's window starts at 0.
-			dv := m.version(name, max(tLSN, s0LSN))
-			if dv.table == nil {
-				return nil, nil, fmt.Errorf("%w %s", errNoTable, name)
-			}
-			mv = dv
+			return nil, nil, fmt.Errorf("%w %s", errNoTable, name)
 		}
 		if mv.table.Shared {
 			gv := m.version(name, s0LSN)
@@ -328,10 +421,11 @@ func (c *txChecker) checkSharedIsolation() {
 // reorderSharedCommits topologically reorders commits so that any Data Shard
 // commit lsn with c.sharedLinearize[lsn] = s0 runs after s0 and before the
 // first Shard 0 commit after s0, while preserving per-shard commit order,
-// Meta catalog epoch boundaries, and c.sharedSeen dependencies.
-func (c *txChecker) reorderSharedCommits(commits []logentry.LSN) []logentry.LSN {
+// Meta catalog epoch boundaries, and c.sharedSeen dependencies. It returns
+// ok = false if the constraints contain a cycle.
+func (c *txChecker) reorderSharedCommits(commits []logentry.LSN) ([]logentry.LSN, bool) {
 	if len(c.sharedLinearize) == 0 || len(commits) <= 1 {
-		return commits
+		return commits, true
 	}
 	n := len(commits)
 	idxOf := make(map[logentry.LSN]int, n)
@@ -408,8 +502,7 @@ func (c *txChecker) reorderSharedCommits(commits []logentry.LSN) []logentry.LSN 
 			}
 		}
 		if pick < 0 {
-			// Fallback to original order if an unexpected cycle occurs.
-			return commits
+			return nil, false
 		}
 		done[pick] = true
 		out = append(out, commits[pick])
@@ -417,5 +510,53 @@ func (c *txChecker) reorderSharedCommits(commits []logentry.LSN) []logentry.LSN 
 			indeg[v]--
 		}
 	}
-	return out
+	return out, true
+}
+
+// reorderedReadSlots computes candidate replay slot indices p in [0, len(commits)]
+// directly on the reordered commits timeline for read-only operation opIdx,
+// preserving pre-commit replay slots even when a concurrent Data Shard commit
+// was reordered before an earlier Shard 0 commit that opIdx does not depend on.
+func (c *txChecker) reorderedReadSlots(opIdx int, obs []observation, commits []logentry.LSN) []int {
+	op := c.ops[opIdx]
+	changedLSNs := map[logentry.LSN]bool{}
+	for _, o := range obs {
+		for _, name := range c.model.linked(o.spec.tables) {
+			for _, v := range c.model.versions[name] {
+				changedLSNs[v.lsn] = true
+			}
+		}
+	}
+	minPos := 0
+	maxPos := len(commits)
+	for k, clsn := range commits {
+		j, ok := c.commitOp[clsn]
+		if !ok {
+			continue
+		}
+		isMeta := c.shardOf[clsn] == shardmap.MetaID
+		if c.ops[j].Outcome == OK && c.ops[j].Ended >= 0 && c.ops[j].Ended <= op.Invoked {
+			if changedLSNs[clsn] || isMeta {
+				minPos = max(minPos, k+1)
+			}
+		}
+		if op.Ended >= 0 && c.started(j) > op.Ended && (changedLSNs[clsn] || isMeta) {
+			maxPos = min(maxPos, k)
+			break
+		}
+	}
+	if maxPos < minPos {
+		return nil
+	}
+	slots := []int{minPos}
+	for k := minPos; k < maxPos; k++ {
+		clsn := commits[k]
+		if j, ok := c.commitOp[clsn]; ok && op.Ended >= 0 && c.started(j) > op.Ended {
+			continue
+		}
+		if changedLSNs[clsn] || c.shardOf[clsn] == shardmap.MetaID {
+			slots = append(slots, k+1)
+		}
+	}
+	return slots
 }

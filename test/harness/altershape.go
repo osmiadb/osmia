@@ -317,9 +317,16 @@ func isPKPrefix(pk, cols []catalog.ColumnID) bool {
 	return true
 }
 
-// needsAutoIndex reports whether any link in sh requires an auto-maintained
-// bitmap index on colID (i.e. a non-PK-prefix link containing colID).
+// needsAutoIndex reports whether colID requires an auto-maintained bitmap index
+// on sh because it participates in at least one non-PK-prefix link and is not
+// on an Append-Only table or the sole column of a 1-column primary key.
 func (sh *tableShape) needsAutoIndex(colID catalog.ColumnID) bool {
+	if sh.appendOnly {
+		return false
+	}
+	if len(sh.pk) == 1 && sh.pk[0] == colID {
+		return false
+	}
 	return slices.ContainsFunc(sh.links, func(l shapeLink) bool {
 		return len(l.cols) > 0 && slices.Contains(l.cols, colID) && !isPKPrefix(sh.pk, l.cols)
 	})
@@ -438,11 +445,9 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		}
 		sh.maxLink++
 		sh.links = append(sh.links, shapeLink{id: sh.maxLink, name: s.Link.Name.Name, cols: cols, target: target.ID})
-		if len(cols) > 0 && !isPKPrefix(sh.pk, cols) {
-			for _, cid := range cols {
-				if !slices.ContainsFunc(sh.indexes, func(ix shapeIndex) bool { return ix.col == cid }) {
-					sh.indexes = append(sh.indexes, shapeIndex{col: cid, explicit: false})
-				}
+		for _, cid := range cols {
+			if sh.needsAutoIndex(cid) && !slices.ContainsFunc(sh.indexes, func(ix shapeIndex) bool { return ix.col == cid }) {
+				sh.indexes = append(sh.indexes, shapeIndex{col: cid, explicit: false})
 			}
 		}
 		return nil

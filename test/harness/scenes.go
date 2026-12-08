@@ -392,9 +392,9 @@ func countTxScenes(ops []Op, events int) Scenes {
 		purged []string
 	}
 	type tableWrite struct {
-		worker, life, invoked, end int
-		tenant, table              string
-		ins, upd, anyUpd, del      bool
+		worker, life, invoked, end    int
+		tenant, table                 string
+		ins, upd, anyUpd, del, failed bool
 	}
 	type pageChainSpan struct {
 		worker, life, start, end int
@@ -460,7 +460,7 @@ func countTxScenes(ops []Op, events int) Scenes {
 				tableWrites = append(tableWrites, tableWrite{
 					worker: op.Worker, life: op.Request.Life, invoked: op.Invoked, end: end,
 					tenant: op.Request.Tenant, table: tbl,
-					ins: kinds.ins, upd: kinds.upd, anyUpd: kinds.anyUpd, del: kinds.del,
+					ins: kinds.ins, upd: kinds.upd, anyUpd: kinds.anyUpd, del: kinds.del, failed: op.Outcome == Fail,
 				})
 			}
 			if op.Request.Tenant != "" && op.Reason == reasons.TxConflict.Reason() && len(writes) > 0 && opReadsTable(op, shCfgTable) {
@@ -574,7 +574,7 @@ func countTxScenes(ops []Op, events int) Scenes {
 	}
 	for _, sc := range sharedConflicts {
 		for _, w := range tableWrites {
-			if w.life == sc.life && w.table == shCfgTable && w.tenant == "" && sc.invoked <= w.end && w.invoked <= sc.end {
+			if w.life == sc.life && w.table == shCfgTable && w.tenant == "" && !w.failed && w.anyUpd && sc.invoked <= w.end && w.invoked <= sc.end {
 				s[SceneSharedUpdateVsTenantWriteConflict]++
 				break
 			}

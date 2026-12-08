@@ -4,7 +4,6 @@ package harness
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -188,7 +187,7 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 // and zero violations.
 func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 	buildScript := func() []txOp {
-		i, s, null := Int64Value, StringValue, NullValue()
+		i, s := Int64Value, StringValue
 		step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
 
 		// Concurrent child INSERT into cc referencing composite parent (1, 2)
@@ -212,7 +211,6 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 				return []Step{markerStepIn("ta", 4)}, false
 			},
 		}
-		_ = null
 
 		return []txOp{
 			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
@@ -270,6 +268,5 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 		if !slices.ContainsFunc(stateVs, func(v Violation) bool { return v.Invariant == "TX-5" }) {
 			t.Fatalf("expected TX-5 dangling composite LINK violation in CheckState, got %v", stateVs)
 		}
-		_ = fmt.Sprint(stateVs)
 	})
 }

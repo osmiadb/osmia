@@ -593,6 +593,8 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ddl("ALTER TABLE " + altAppend + " SET TTL at + INTERVAL '36500 days'")
 	altCApp := p.altCAppend(rng)
 	dml(txOp{method: MethodExecuteTx, steps: p.marked(nil), appends: []AppendBatch{altCApp}})
+	ddl("ALTER TABLE " + altAppend + " DROP TTL")
+	ddl("ALTER TABLE " + altAppend + " SET TTL at + INTERVAL '36500 days'")
 	ddl("ALTER TABLE " + altAppend + " ADD COLUMN ce INT64 DEFAULT 6")
 	ddl("ALTER TABLE " + altAppend + " DROP INDEX (n)")
 	ddl("ALTER TABLE " + altAppend + " DROP TTL")

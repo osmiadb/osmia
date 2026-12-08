@@ -230,6 +230,7 @@ func ruleViolations(m Model) []Violation {
 			}
 		}
 	}
+	expectedNomUsers := map[catalog.ObjectID]map[[2]uint64]bool{}
 	for _, id := range slices.Sorted(maps.Keys(tables)) {
 		t := tables[id]
 		if t.Shared && t.HasTenant() {
@@ -238,12 +239,16 @@ func ruleViolations(m Model) []Violation {
 		if t.Shared && t.AppendOnly {
 			vs = append(vs, stateViolation("the Append-Only table %d declares SHARED", id))
 		}
-		var checkNominal func(col string, tp types.Type)
-		checkNominal = func(col string, tp types.Type) {
+		var checkNominal func(colID catalog.ColumnID, col string, tp types.Type)
+		checkNominal = func(colID catalog.ColumnID, col string, tp types.Type) {
 			//exhaustive:ignore
 			switch tp.Kind() {
 			case types.Nominal:
 				ntID := catalog.ObjectID(tp.NominalTarget().ID)
+				if expectedNomUsers[ntID] == nil {
+					expectedNomUsers[ntID] = map[[2]uint64]bool{}
+				}
+				expectedNomUsers[ntID][[2]uint64{uint64(id), uint64(colID)}] = true
 				nt := nomTypes[ntID]
 				if nt == nil {
 					vs = append(vs, stateViolation("the column %s of the table %d references nominal type %d, which has no descriptor", col, id, ntID))
@@ -251,18 +256,18 @@ func ruleViolations(m Model) []Violation {
 					vs = append(vs, stateViolation("the column %s of the table %d has base type %s for nominal type %d, want %s", col, id, tp.ValueType().NonNull(), ntID, nt.Base))
 				}
 			case types.Array:
-				checkNominal(col, tp.Elem())
+				checkNominal(colID, col, tp.Elem())
 			case types.Map:
-				checkNominal(col, tp.Key())
-				checkNominal(col, tp.Value())
+				checkNominal(colID, col, tp.Key())
+				checkNominal(colID, col, tp.Value())
 			case types.Struct:
 				for _, f := range tp.Fields() {
-					checkNominal(col, f.Type)
+					checkNominal(colID, col, f.Type)
 				}
 			}
 		}
 		for _, c := range t.Columns {
-			checkNominal(c.Name, c.Type)
+			checkNominal(c.ID, c.Name, c.Type)
 		}
 		rules, err := newTxModel().rulesOf(t)
 		if err != nil {
@@ -405,6 +410,7 @@ func ruleViolations(m Model) []Violation {
 	}
 	for _, id := range slices.Sorted(maps.Keys(nomTypes)) {
 		nt := nomTypes[id]
+		listed := map[[2]uint64]bool{}
 		for _, u := range nt.Users {
 			t := tables[u.Table]
 			if t == nil {
@@ -413,6 +419,33 @@ func ruleViolations(m Model) []Violation {
 			}
 			if _, ok := t.ColumnIndex(u.Column); !ok {
 				vs = append(vs, stateViolation("the nominal type %d lists user column %d of table %d, which does not exist", id, u.Column, u.Table))
+				continue
+			}
+			pair := [2]uint64{uint64(u.Table), uint64(u.Column)}
+			listed[pair] = true
+			if !expectedNomUsers[id][pair] {
+				vs = append(vs, stateViolation("the nominal type %d lists stale user column %d of table %d, whose type does not reference it", id, u.Column, u.Table))
+			}
+		}
+		expected := slices.Collect(maps.Keys(expectedNomUsers[id]))
+		slices.SortFunc(expected, func(a, b [2]uint64) int {
+			if a[0] != b[0] {
+				if a[0] < b[0] {
+					return -1
+				}
+				return 1
+			}
+			if a[1] < b[1] {
+				return -1
+			}
+			if a[1] > b[1] {
+				return 1
+			}
+			return 0
+		})
+		for _, pair := range expected {
+			if !listed[pair] {
+				vs = append(vs, stateViolation("the column %d of table %d references nominal type %d, which does not list it in Users", pair[1], pair[0], id))
 			}
 		}
 	}

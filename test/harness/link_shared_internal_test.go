@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -9,10 +10,14 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"google.golang.org/protobuf/proto"
 )
 
 // runMultiScript executes reqs on a real server, returning the ops, ordered
@@ -101,9 +106,15 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 
 	var reqs []txOp
 	var want []Outcome
-	add := func(op txOp, out Outcome) {
+	var wantReason []string
+	add := func(op txOp, out Outcome, reason ...string) {
 		reqs = append(reqs, op)
 		want = append(want, out)
+		r := ""
+		if len(reason) > 0 {
+			r = reason[0]
+		}
+		wantReason = append(wantReason, r)
 	}
 
 	// 1. Setup marker tables, nominal types, composite LINK tables, and SHARED table.
@@ -138,7 +149,7 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 		step("SELECT c.id, c.p.(id, label) FROM nom_c AS c ORDER BY c.id"),
 	}}, OK)
 	// DROP TYPE while referenced fails with DEPENDENTS_EXIST.
-	add(ddl(4, "DROP TYPE nom_id"), Fail)
+	add(ddl(4, "DROP TYPE nom_id"), Fail, reasons.DependentsExist.Reason())
 	// Migrate back and drop type.
 	add(ddl(5,
 		"ALTER TABLE nom_p ALTER COLUMN id SET DATA TYPE INT64",
@@ -159,7 +170,7 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 	), OK)
 	badAdd := ddl(9, "ALTER TABLE cl_c ADD LINK cl2 (a, b) TO cl_p")
 	badAdd.probe = true
-	add(badAdd, Fail)
+	add(badAdd, Fail, reasons.InvalidRequest.Reason())
 	add(ddl(10, "ALTER TABLE cl_c DROP LINK cl"), OK)
 	add(batch("", step("DELETE FROM cl_p WHERE a = 1 AND b = 2"), markerStep(11)), OK)
 
@@ -183,7 +194,7 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 		step("SELECT s.id, non_null(s.a) AS a_nn, s.l1.rank FROM cc AS s WHERE s.a IS NOT NULL AND non_null(s.a) >= 0"),
 	}}, OK)
 	// Unguarded non_null on NULL row fails with NOT_NULL_VIOLATION.
-	add(batch("ta", step("UPDATE cc SET w = 'x' WHERE non_null(a) >= 0"), markerStepIn("ta", 13)), Fail)
+	add(batch("ta", step("UPDATE cc SET w = 'x' WHERE non_null(a) >= 0"), markerStepIn("ta", 13)), Fail, reasons.NotNullViolation.Reason())
 
 	// 5. SHARED table updates on Shard 0 + tenanted reads/writes + SH-1 rejections.
 	add(txOp{method: MethodQuery, tenant: "ta", steps: []Step{
@@ -200,10 +211,10 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 	), OK)
 	add(txOp{method: MethodExecuteTx, tenant: "ta", probe: true, steps: []Step{
 		step("UPDATE sh_cfg SET v = 99 WHERE k = 0"),
-	}}, Fail)
+	}}, Fail, reasons.InvalidRequest.Reason())
 	add(txOp{method: MethodQuery, tenant: "ta", probe: true, steps: []Step{
 		step("SELECT id, c FROM np WHERE id = 1"),
-	}}, Fail)
+	}}, Fail, reasons.InvalidRequest.Reason())
 
 	// 6. Cross-link ORDER BY s.l1.rank pagination (duplicate ranks + dual-NULLs, forward + backward).
 	// Placed last because pageWalk emits multiple Query ops in the history.
@@ -219,6 +230,11 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 	})
 
 	ops, commits, shardOf, layers, byShard, commitsByShard := runMultiScript(t, reqs, want)
+	for k, r := range wantReason {
+		if r != "" && ops[k].Reason != r {
+			t.Fatalf("operation %d failed with reason %q (err=%q), want %q", k, ops[k].Reason, ops[k].Error, r)
+		}
+	}
 	c, err := checkTransactionsMulti(ops, commits, shardOf)
 	if err != nil {
 		t.Fatalf("checkTransactionsMulti: %v", err)
@@ -245,7 +261,7 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 // reports TX-4 when a tenanted Query after a Shard 0 SHARED table update
 // returns the stale pre-update row.
 func TestCheckTransactionsDetectsStaleSharedRead(t *testing.T) {
-	i, s := Int64Value, StringValue
+	i := Int64Value
 	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
@@ -280,7 +296,6 @@ func TestCheckTransactionsDetectsStaleSharedRead(t *testing.T) {
 	if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-4" }) {
 		t.Fatalf("expected TX-4 violation for stale SHARED read, got %v", c.violations)
 	}
-	_ = s
 }
 
 // TestCheckSharedIsolationDetectsAcceptedTenantWriteAndNonSharedRead verifies
@@ -330,7 +345,8 @@ func TestCheckSharedIsolationDetectsAcceptedTenantWriteAndNonSharedRead(t *testi
 
 // TestCheckStateDetectsNominalTypeAndSharedSchemaViolations verifies that
 // CheckState reports TX-5 for missing nominal type descriptors, mismatched
-// nominal base types, SHARED+TENANT KEY tables, and dangling composite LINKs.
+// nominal base types, missing/stale/dangling nominal Users, SHARED+TENANT KEY,
+// SHARED+APPEND ONLY, and dangling composite LINKs.
 func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
@@ -340,6 +356,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			{SQL: "CREATE TABLE nom_tbl (id nom_x, PRIMARY KEY (id))"},
 			{SQL: "CREATE TABLE cp (g STRING, a INT64, b INT64, TENANT KEY (g), PRIMARY KEY (a, b))"},
 			{SQL: "CREATE TABLE cc (g STRING, id INT64, a Nullable(INT64), b Nullable(INT64), TENANT KEY (g), PRIMARY KEY (id), LINK l1 (a, b) TO cp)"},
+			{SQL: "CREATE APPEND ONLY TABLE ao_tbl (at TIMESTAMP, k INT64, TIME INDEX (at))"},
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
 			{SQL: "INSERT INTO cp (a, b) VALUES (1, 2)"},
@@ -357,9 +374,11 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		return out
 	}
 
-	// Find descriptor keys for nom_x and cp.
-	var nomTypeKey, cpTableKey string
+	// Find descriptor keys for nom_x, nom_tbl, cp, and ao_tbl.
+	var nomTypeKey, cpTableKey, aoTableKey string
 	var nomTypeID, cpTableID catalog.ObjectID
+	var origNT *catalog.NominalType
+	var cpColID catalog.ColumnID
 	for k, v := range layers.Tables {
 		if !bytes.HasPrefix([]byte(k), keys.Descriptor.Tag()) {
 			continue
@@ -374,15 +393,18 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		}
 		switch d := d.(type) {
 		case *catalog.NominalType:
-			nomTypeKey, nomTypeID = k, id
+			nomTypeKey, nomTypeID, origNT = k, id, d
 		case *catalog.Table:
 			if len(d.PrimaryKey.Columns) == 2 && d.HasTenant() {
-				cpTableKey, cpTableID = k, id
+				cpTableKey, cpTableID, cpColID = k, id, d.Columns[0].ID
+			}
+			if d.AppendOnly {
+				aoTableKey = k
 			}
 		}
 	}
-	if nomTypeKey == "" || cpTableKey == "" {
-		t.Fatalf("failed to find descriptors (nomTypeKey=%q cpTableKey=%q)", nomTypeKey, cpTableKey)
+	if nomTypeKey == "" || cpTableKey == "" || aoTableKey == "" || origNT == nil {
+		t.Fatalf("failed to find descriptors (nomTypeKey=%q cpTableKey=%q aoTableKey=%q)", nomTypeKey, cpTableKey, aoTableKey)
 	}
 
 	t.Run("missing_nominal_descriptor", func(t *testing.T) {
@@ -412,6 +434,40 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		}
 	})
 
+	t.Run("missing_nominal_type_user", func(t *testing.T) {
+		m := cloneModel(layers)
+		badNT := &catalog.NominalType{ID: nomTypeID, Base: types.Of(types.Int64)}
+		enc, err := catalog.EncodeDescriptor(badNT)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[nomTypeKey] = string(enc)
+		vs := CheckState(m)
+		if !slices.ContainsFunc(vs, func(v Violation) bool {
+			return v.Invariant == "TX-5" && strings.Contains(v.Message, "does not list it in Users")
+		}) {
+			t.Fatalf("expected TX-5 missing nominal user violation, got %v", vs)
+		}
+	})
+
+	t.Run("stale_nominal_type_user", func(t *testing.T) {
+		m := cloneModel(layers)
+		users := slices.Clone(origNT.Users)
+		users = append(users, catalog.TypeUser{Table: cpTableID, Column: cpColID, TableName: "public.cp"})
+		badNT := &catalog.NominalType{ID: nomTypeID, Base: types.Of(types.Int64), Users: users}
+		enc, err := catalog.EncodeDescriptor(badNT)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[nomTypeKey] = string(enc)
+		vs := CheckState(m)
+		if !slices.ContainsFunc(vs, func(v Violation) bool {
+			return v.Invariant == "TX-5" && strings.Contains(v.Message, "lists stale user column")
+		}) {
+			t.Fatalf("expected TX-5 stale nominal user violation, got %v", vs)
+		}
+	})
+
 	t.Run("dangling_nominal_type_user", func(t *testing.T) {
 		m := cloneModel(layers)
 		badNT := &catalog.NominalType{
@@ -429,6 +485,46 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			return v.Invariant == "TX-5" && strings.Contains(v.Message, "lists user table 99999")
 		}) {
 			t.Fatalf("expected TX-5 dangling nominal user violation, got %v", vs)
+		}
+	})
+
+	t.Run("shared_with_tenant_key", func(t *testing.T) {
+		m := cloneModel(layers)
+		var msg internalv1.Descriptor
+		if err := proto.Unmarshal([]byte(m.Tables[cpTableKey]), &msg); err != nil {
+			t.Fatal(err)
+		}
+		msg.GetTable().IsShared = true
+		enc, err := proto.Marshal(&msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[cpTableKey] = string(enc)
+		vs := CheckState(m)
+		if !slices.ContainsFunc(vs, func(v Violation) bool {
+			return v.Invariant == "TX-5" && strings.Contains(v.Message, "declares both TENANT KEY and SHARED")
+		}) {
+			t.Fatalf("expected TX-5 SHARED+TENANT KEY violation, got %v", vs)
+		}
+	})
+
+	t.Run("shared_with_append_only", func(t *testing.T) {
+		m := cloneModel(layers)
+		var msg internalv1.Descriptor
+		if err := proto.Unmarshal([]byte(m.Tables[aoTableKey]), &msg); err != nil {
+			t.Fatal(err)
+		}
+		msg.GetTable().IsShared = true
+		enc, err := proto.Marshal(&msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[aoTableKey] = string(enc)
+		vs := CheckState(m)
+		if !slices.ContainsFunc(vs, func(v Violation) bool {
+			return v.Invariant == "TX-5" && strings.Contains(v.Message, "declares SHARED")
+		}) {
+			t.Fatalf("expected TX-5 SHARED+APPEND ONLY violation, got %v", vs)
 		}
 	})
 
@@ -524,5 +620,341 @@ func TestCountLinkSharedScenes(t *testing.T) {
 		if sc[name] == 0 {
 			t.Errorf("scene %q count = 0, want > 0 (all=%v)", name, sc)
 		}
+	}
+
+	// A failed Shard 0 write overlapping a conflicted tenanted Transaction must
+	// not trip SceneSharedUpdateVsTenantWriteConflict.
+	failedShard0 := slices.Clone(ops)
+	failedShard0[3].Outcome = Fail
+	failedShard0[3].Reason = reasons.TxConflict.Reason()
+	scFailed := countTxScenes(failedShard0, 40)
+	if scFailed[SceneSharedUpdateVsTenantWriteConflict] != 0 {
+		t.Errorf("failed Shard 0 write tripped %s: count = %d, want 0", SceneSharedUpdateVsTenantWriteConflict, scFailed[SceneSharedUpdateVsTenantWriteConflict])
+	}
+}
+
+// TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle verifies that
+// matchTenantSharedIn rejects cross-shard reads that pair snapshots from
+// different catalog epochs or that violate cross-shard causal ordering
+// (G1 -> T1 -> Q -> G1).
+func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
+	i := Int64Value
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+
+	t.Run("skewed_catalog_epoch", func(t *testing.T) {
+		reqs := []txOp{
+			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+				{SQL: createMarkerTable},
+				{SQL: createTenantMarkerTable},
+				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+				{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+			}},
+			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+				step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+				markerStep(2),
+			}},
+			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+				step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(10)),
+				markerStepIn("ta", 3),
+			}},
+			{method: MethodExecuteTx, key: ddlMarkerKey(4), steps: []Step{
+				{SQL: "CREATE TABLE ep2_marker (id INT64, PRIMARY KEY (id))"},
+			}},
+			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+				step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(20), i(0)),
+				markerStep(5),
+			}},
+			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+				step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
+				step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+			}},
+		}
+		ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK, OK})
+		// Sanity: unmodified history passes.
+		c0, err := checkTransactionsMulti(ops, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c0.violations) > 0 {
+			t.Fatalf("clean history violations: %v", c0.violations)
+		}
+		// Stretch T1 (op 2, epoch 1) so its end overlaps G2 (op 4, epoch 2),
+		// neutralizing timestamp causality between T1 and G2, and widen Q (op 5)
+		// to overlap T1, M2, and G2 while returning epoch-2 sh_cfg (v=20)
+		// paired with epoch-1 pre-T1 tn_sh_out (empty). Only the same-epoch
+		// constraint rejects this skewed-epoch pair.
+		badOps := slices.Clone(ops)
+		badOps[2].Ended = badOps[4].Ended
+		q := badOps[5]
+		q.Invoked = badOps[1].Ended
+		q.Response = &Response{Results: []StepResult{
+			q.Response.Results[0],
+			{Columns: q.Response.Results[1].Columns, Rows: nil},
+		}}
+		badOps[5] = q
+		c, err := checkTransactionsMulti(badOps, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-4" }) {
+			t.Fatalf("expected TX-4 violation for skewed-epoch cross-shard read, got %v", c.violations)
+		}
+	})
+
+	t.Run("causal_cycle", func(t *testing.T) {
+		reqs := []txOp{
+			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+				{SQL: createMarkerTable},
+				{SQL: createTenantMarkerTable},
+				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+				{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+			}},
+			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+				step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+				markerStep(2),
+			}},
+			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+				step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(20), i(0)),
+				markerStep(3),
+			}},
+			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+				step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(20)),
+				markerStepIn("ta", 4),
+			}},
+			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+				step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
+				step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+			}},
+		}
+		ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
+		// T1 (op 3) started strictly after G1 (op 2) ended: G1 -> T1.
+		// Widen Q (op 4) to overlap G1 and T1, and mutate Q to observe T1 (k=1)
+		// alongside pre-G1 sh_cfg (v=10), forming cycle G1 -> T1 -> Q -> G1.
+		badOps := slices.Clone(ops)
+		q := badOps[4]
+		q.Invoked = badOps[1].Ended
+		q.Response = &Response{Results: []StepResult{
+			{Columns: q.Response.Results[0].Columns, Rows: [][]Value{{i(0), i(10)}}},
+			q.Response.Results[1],
+		}}
+		badOps[4] = q
+		c, err := checkTransactionsMulti(badOps, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-4" }) {
+			t.Fatalf("expected TX-4 violation for cross-shard causal cycle G1->T1->Q->G1, got %v", c.violations)
+		}
+	})
+}
+
+// TestExprCheckDetectsSpuriousNotNullFailure verifies that checkErrors catches
+// a guarded non_null query that erroneously fails with NOT_NULL_VIOLATION.
+func TestExprCheckDetectsSpuriousNotNullFailure(t *testing.T) {
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE cc (g STRING, id INT64, a Nullable(INT64), TENANT KEY (g), PRIMARY KEY (id))"},
+		}},
+		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			{SQL: "INSERT INTO cc (id, a) VALUES (1, 0), (2, NULL)"},
+			markerStepIn("ta", 2),
+		}},
+		{method: MethodQuery, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			{SQL: "SELECT id, non_null(a) FROM cc WHERE a IS NOT NULL AND non_null(a) >= 0"},
+		}},
+	}
+	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK})
+	badOps := slices.Clone(ops)
+	badOps[2].Outcome = Fail
+	badOps[2].Reason = reasons.NotNullViolation.Reason()
+	badOps[2].Response = nil
+	c, err := checkTransactionsMulti(badOps, commits, shardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-4" }) {
+		t.Fatalf("expected TX-4 violation for spurious NOT_NULL_VIOLATION on guarded non_null, got %v", c.violations)
+	}
+}
+
+// TestSerialStepsPreservesPreCommitSlotOnSharedReorder verifies that when
+// reorderSharedCommits moves a Data Shard commit D1 before an earlier Shard 0
+// commit G1, a read-only tenanted batch R starting after G1 ended and ending
+// during D1 retains a replay slot before D1.
+func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
+	parseStmt := func(sql string) syntax.Statement {
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Statement
+	}
+	sm := shardmap.Default()
+	s1 := sm.ShardForTenant("ta")
+	const (
+		lsnM  logentry.LSN = 1
+		lsnG1 logentry.LSN = 2
+		lsnD1 logentry.LSN = 3
+	)
+	m := newTxModel()
+	m.versions["sh_cfg"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnG1}}
+	m.versions["tn_sh_out"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnD1}}
+
+	ops := []Op{
+		{ID: 1, Invoked: 1, Ended: 2, Outcome: OK, Request: &Request{Method: MethodExecuteTx}},
+		{ID: 2, Invoked: 3, Ended: 5, Outcome: OK, Request: &Request{Method: MethodExecuteTx}},
+		{ID: 3, Invoked: 4, Ended: 10, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "ta"}},
+		{
+			ID: 4, Invoked: 6, Ended: 8, Outcome: OK,
+			Request: &Request{
+				Method: MethodExecuteTx, Tenant: "ta",
+				Steps: []Step{{SQL: "SELECT k FROM tn_sh_out"}},
+			},
+			Response: &Response{Results: []StepResult{{Rows: nil}}},
+		},
+	}
+	c := &txChecker{
+		ops:             ops,
+		lsns:            []logentry.LSN{lsnM, lsnG1, lsnD1},
+		commitOp:        map[logentry.LSN]int{lsnM: 0, lsnG1: 1, lsnD1: 2},
+		committed:       map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnD1}},
+		group:           []int{-1, -1, -1, -1},
+		marker:          []int64{1, 2, 3, 0},
+		statements:      [][]syntax.Statement{nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
+		model:           m,
+		multiShard:      true,
+		shardOf:         map[logentry.LSN]string{lsnM: shardmap.MetaID, lsnG1: shardmap.GlobalID, lsnD1: s1},
+		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
+		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
+		skipSerial:      map[logentry.LSN]bool{},
+		sendsOf:         map[logentry.LSN][]int{},
+	}
+
+	steps, err := c.serialSteps()
+	if err != nil {
+		t.Fatalf("serialSteps: %v", err)
+	}
+	// Commits reorder to [M, D1, G1]. Read-only op 4 must appear both before D1
+	// (State == lsnM) and after D1 (State == lsnD1).
+	var preD1, postD1 bool
+	d1Idx := -1
+	for idx, st := range steps {
+		if st.Commit == lsnD1 {
+			d1Idx = idx
+			break
+		}
+	}
+	if d1Idx < 0 {
+		t.Fatalf("D1 commit missing from serialSteps: %+v", steps)
+	}
+	for idx, st := range steps {
+		if st.Op != 4 || st.Commit != 0 {
+			continue
+		}
+		if idx < d1Idx && st.State == lsnM {
+			preD1 = true
+		}
+		if idx > d1Idx && st.State == lsnD1 {
+			postD1 = true
+		}
+	}
+	if !preD1 || !postD1 {
+		t.Fatalf("expected op 4 replay slots both before D1 (State=%d) and after D1 (State=%d), got steps=%+v", lsnM, lsnD1, steps)
+	}
+}
+
+// TestReorderSharedCommitsDetectsCycle verifies that cyclic cross-shard SHARED
+// dependencies fail reorderSharedCommits, return errSharedOrderCycle from
+// serialSteps, and report TX-3 from checkSerial.
+func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
+	sm := shardmap.Default()
+	s1 := sm.ShardForTenant("ta")
+	const (
+		lsnM  logentry.LSN = 1
+		lsnG1 logentry.LSN = 2
+		lsnG2 logentry.LSN = 3
+		lsnD1 logentry.LSN = 4
+		lsnD2 logentry.LSN = 5
+	)
+	// Cycle: D1 -> D2 (same Data Shard s1), D2 -> G2 (sharedLinearize[D2] = G1,
+	// so D2 precedes G2), G2 -> D1 (sharedSeen[D1] = G2).
+	ops := make([]Op, 5)
+	for idx := range ops {
+		ops[idx] = Op{ID: idx + 1, Invoked: idx*2 + 1, Ended: idx*2 + 2, Outcome: OK, Request: &Request{Method: MethodExecuteTx}}
+	}
+	c := &txChecker{
+		ops:             ops,
+		lsns:            []logentry.LSN{lsnM, lsnG1, lsnG2, lsnD1, lsnD2},
+		commitOp:        map[logentry.LSN]int{lsnM: 0, lsnG1: 1, lsnG2: 2, lsnD1: 3, lsnD2: 4},
+		committed:       map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnD1}},
+		group:           []int{-1, -1, -1, -1, -1},
+		marker:          []int64{1, 2, 3, 4, 5},
+		statements:      make([][]syntax.Statement, 5),
+		model:           newTxModel(),
+		multiShard:      true,
+		shardOf:         map[logentry.LSN]string{lsnM: shardmap.MetaID, lsnG1: shardmap.GlobalID, lsnG2: shardmap.GlobalID, lsnD1: s1, lsnD2: s1},
+		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG2},
+		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD2: lsnG1},
+		skipSerial:      map[logentry.LSN]bool{},
+		sendsOf:         map[logentry.LSN][]int{},
+	}
+	if _, ok := c.reorderSharedCommits(c.lsns); ok {
+		t.Fatalf("reorderSharedCommits accepted cyclic dependencies")
+	}
+	if _, err := c.serialSteps(); !errors.Is(err, errSharedOrderCycle) {
+		t.Fatalf("serialSteps err = %v, want %v", err, errSharedOrderCycle)
+	}
+	vs, err := checkSerial(t.Context(), filepath.Join(t.TempDir(), "serial"), c, Model{})
+	if err != nil {
+		t.Fatalf("checkSerial returned unexpected error: %v", err)
+	}
+	if !slices.ContainsFunc(vs, func(v Violation) bool { return v.Invariant == "TX-3" }) {
+		t.Fatalf("expected TX-3 violation from checkSerial on cycle, got %v", vs)
+	}
+}
+
+// TestTableShapeNeedsAutoIndexExclusions verifies that tableShape.needsAutoIndex
+// and AlterAddLink match catalog.Table.IsLinkAutoIndex by excluding Append-Only
+// tables and the sole column of a 1-column primary key.
+func TestTableShapeNeedsAutoIndexExclusions(t *testing.T) {
+	shNormal := &tableShape{
+		columns: []shapeColumn{{id: 1, name: "id"}, {id: 2, name: "a"}, {id: 3, name: "b"}},
+		pk:      []catalog.ColumnID{1},
+	}
+	target := &catalog.Table{ID: 42}
+	parseAlter := func(sql string) *syntax.AlterTable {
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Statement.(*syntax.AlterTable)
+	}
+	resolveTarget := func(string) (*catalog.Table, error) { return target, nil }
+
+	// Link (id, a) is not a PK prefix, but id is the sole column of a 1-col PK
+	// so only column a (id=2) receives an auto-index.
+	if err := shNormal.alter(parseAlter("ALTER TABLE child ADD LINK l1 (id, a) TO parent"), nil, nil, resolveTarget); err != nil {
+		t.Fatal(err)
+	}
+	if shNormal.needsAutoIndex(1) {
+		t.Errorf("sole 1-column PK col 1 must not need auto-index")
+	}
+	if !shNormal.needsAutoIndex(2) {
+		t.Errorf("non-PK col 2 in non-PK-prefix link must need auto-index")
+	}
+	if len(shNormal.indexes) != 1 || shNormal.indexes[0].col != 2 || shNormal.indexes[0].explicit {
+		t.Errorf("unexpected indexes after AlterAddLink: %+v, want only auto-index on col 2", shNormal.indexes)
+	}
+
+	// Append-Only table never needs an auto-index.
+	shAO := &tableShape{
+		columns:    []shapeColumn{{id: 1, name: "at"}, {id: 2, name: "a"}},
+		appendOnly: true,
+		links:      []shapeLink{{id: 1, name: "l1", cols: []catalog.ColumnID{2}, target: 42}},
+	}
+	if shAO.needsAutoIndex(2) {
+		t.Errorf("Append-Only table must not need auto-index")
 	}
 }

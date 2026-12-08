@@ -271,7 +271,8 @@ func (p *planner) ruleTenantSetup(_ string) []Step {
 	cp2.add(Int64Value(1), Int64Value(0), StringValue("l10"))
 	cp2.add(Int64Value(1), Int64Value(1), StringValue("l11"))
 	// Six composite-link children covering full links, duplicate parent ranks,
-	// target-NULL rank, partial-NULL (a=0, b=NULL, c=0), partial-NULL (a=NULL, b=1, c=NULL), and all-NULL.
+	// target-NULL rank with partial-NULL l2 (a=1, b=1, c=NULL),
+	// partial-NULL l1 with valid l2 (a=0, b=NULL, c=0), and all-NULL.
 	cc.add(Int64Value(0), Int64Value(0), Int64Value(0), Int64Value(0), p.writer())
 	cc.add(Int64Value(1), Int64Value(0), Int64Value(1), Int64Value(1), p.writer())
 	cc.add(Int64Value(2), Int64Value(1), Int64Value(0), Int64Value(0), p.writer())

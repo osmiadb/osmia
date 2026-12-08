@@ -99,7 +99,9 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
 		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), consumes: consumes,
 		boundSteps: map[logentry.LSN][]Step{}, nowOrigins: map[logentry.LSN][]Value{},
-		maxSharedLSN: map[string]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{}, sharedSeen: map[logentry.LSN]logentry.LSN{},
+		maxSharedLSN: map[string]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{},
+		sharedSeen: map[logentry.LSN]logentry.LSN{}, shardCausalFloor: map[logentry.LSN]logentry.LSN{},
+		matchedSharedSnap: map[int]sharedSnap{},
 	}
 	if err := c.readRequests(); err != nil {
 		return nil, err
@@ -108,6 +110,17 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 	for _, cm := range commits {
 		if err := c.apply(cm); err != nil {
 			return nil, err
+		}
+	}
+	if len(c.sharedLinearize) > 0 {
+		var committed []logentry.LSN
+		for _, lsn := range c.lsns {
+			if _, ok := c.commitOp[lsn]; ok && !c.skipSerial[lsn] {
+				committed = append(committed, lsn)
+			}
+		}
+		if _, ok := c.reorderSharedCommits(committed); !ok {
+			c.add("TX-3", "%v", errSharedOrderCycle)
 		}
 	}
 	c.assignMultiCommitOps()
@@ -217,17 +230,23 @@ type txChecker struct {
 	boundSteps map[logentry.LSN][]Step
 	nowOrigins map[logentry.LSN][]Value
 	// Cross-shard SHARED linearizability tracking: lastMetaLSN is the latest
-	// catalog epoch commit on Meta, shard0LSNs lists Shard 0 commits in order,
-	// maxSharedLSN tracks the lower bound of Shard 0 state seen per Data Shard,
-	// sharedLinearize records Data Shard commits that linearized against an
-	// earlier same-epoch Shard 0 state before a concurrent Shard 0 commit, and
-	// sharedSeen records the Shard 0 state observed by each SHARED-reading Data
-	// Shard commit.
-	lastMetaLSN     logentry.LSN
-	shard0LSNs      []logentry.LSN
-	maxSharedLSN    map[string]logentry.LSN
-	sharedLinearize map[logentry.LSN]logentry.LSN
-	sharedSeen      map[logentry.LSN]logentry.LSN
+	// catalog epoch commit on Meta, metaLSNs and shard0LSNs list Meta and
+	// Shard 0 commits in order, maxSharedLSN tracks the lower bound of Shard 0
+	// state seen per Data Shard, shardCausalFloor records the Shard 0 causal
+	// floor at each Data Shard commit LSN, sharedLinearize records Data Shard
+	// commits that linearized against an earlier same-epoch Shard 0 state
+	// before a concurrent Shard 0 commit, sharedSeen records the Shard 0 state
+	// observed by each SHARED-reading Data Shard commit, and matchedSharedSnap
+	// records the matched (meta, tenant, shard0) snapshot for tenanted reads
+	// that matched via matchTenantSharedIn.
+	lastMetaLSN       logentry.LSN
+	metaLSNs          []logentry.LSN
+	shard0LSNs        []logentry.LSN
+	maxSharedLSN      map[string]logentry.LSN
+	shardCausalFloor  map[logentry.LSN]logentry.LSN
+	sharedLinearize   map[logentry.LSN]logentry.LSN
+	sharedSeen        map[logentry.LSN]logentry.LSN
+	matchedSharedSnap map[int]sharedSnap
 }
 
 func (c *txChecker) add(invariant, format string, args ...any) {
@@ -368,6 +387,7 @@ func (c *txChecker) apply(cm Commit) error {
 			switch sid := c.shardOf[cm.LSN]; sid {
 			case shardmap.MetaID:
 				c.lastMetaLSN = cm.LSN
+				c.metaLSNs = append(c.metaLSNs, cm.LSN)
 			case shardmap.GlobalID:
 				c.shard0LSNs = append(c.shard0LSNs, cm.LSN)
 			default:
@@ -385,6 +405,11 @@ func (c *txChecker) apply(cm Commit) error {
 		} else {
 			if err := c.checkEntry(cm.LSN, i, ch); err != nil {
 				return err
+			}
+		}
+		if c.multiShard {
+			if sid := c.shardOf[cm.LSN]; sid != "" && sid != shardmap.MetaID && sid != shardmap.GlobalID {
+				c.shardCausalFloor[cm.LSN] = c.maxSharedLSN[sid]
 			}
 		}
 		c.checkTenantWrites(cm.LSN, i, ch)
@@ -1555,20 +1580,29 @@ func (c *txChecker) checkReads() error {
 		if err != nil {
 			return fmt.Errorf("operation %d: %w", op.ID, err)
 		}
+		singleMatch := found
 		if !found && c.multiShard && op.Request.Tenant == "" && op.Request.Method == MethodQuery {
 			found, err = c.matchCrossTenantIn(i, obs, done)
 			if err != nil {
 				return fmt.Errorf("operation %d: %w", op.ID, err)
 			}
 		}
+		var matchedShared sharedSnap
+		var sharedMatch bool
 		if !found && c.multiShard && op.Request.Tenant != "" && c.obsReadsShared(obs) {
-			found, err = c.matchTenantSharedIn(i, obs, done)
+			matchedShared, sharedMatch, err = c.matchTenantSharedIn(i, obs, done)
 			if err != nil {
 				return fmt.Errorf("operation %d: %w", op.ID, err)
 			}
+			found = sharedMatch
 		}
 		if found {
-			c.matchedLSN[i] = matched
+			switch {
+			case singleMatch:
+				c.matchedLSN[i] = matched
+			case sharedMatch:
+				c.matchedSharedSnap[i] = matchedShared
+			}
 			continue
 		}
 		invariant := "TX-4"

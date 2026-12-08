@@ -639,15 +639,19 @@ func (c *txChecker) checkSingleSnapshotPagination() error {
 		if len(pageSteps) < 2 {
 			continue
 		}
-		// Determine the snapshot LSN for this single-snapshot transaction.
+		// Determine the snapshot for this single-snapshot transaction.
 		snapLSN, hasSnap := c.matchedLSN[i]
-		if !hasSnap {
+		snapShared, hasSharedSnap := c.matchedSharedSnap[i]
+		if !hasSnap && !hasSharedSnap {
 			if at := c.committed[i]; len(at) == 1 && (c.group[i] < 0 || c.executor(c.group[i]) == i) {
 				snapLSN, hasSnap = c.prevLSN(at[0]), true
 			}
 		}
-		if !hasSnap {
+		if !hasSnap && !hasSharedSnap {
 			continue
+		}
+		if !hasSnap {
+			snapLSN = snapShared.tenant
 		}
 		firstIdx := pageSteps[0]
 		firstStep := op.Request.Steps[firstIdx]
@@ -731,7 +735,11 @@ func (c *txChecker) checkSingleSnapshotPagination() error {
 		// Verify forward concatenation and backward walk against the unpaginated
 		// model result with PK tie-breaking at snapLSN.
 		if fwdComplete && fwdChained {
-			qr := newQueryRun(c.model.source(snapLSN, op.Request.Tenant), evaluator{params: firstStep.Params, ids: anyVolatile{}, everyTenant: op.Request.Tenant == ""})
+			src := c.model.source(snapLSN, op.Request.Tenant)
+			if !hasSnap && hasSharedSnap {
+				src = c.model.tenantSharedSource(snapShared.meta, snapShared.tenant, snapShared.shard0, op.Request.Tenant)
+			}
+			qr := newQueryRun(src, evaluator{params: firstStep.Params, ids: anyVolatile{}, everyTenant: op.Request.Tenant == ""})
 			ps, err := evalPaged(qr, q, spec)
 			if err != nil && !missingName(err) {
 				return fmt.Errorf("operation %d: %w", op.ID, err)

@@ -256,7 +256,7 @@ jobs:
     needs: [changes]
     if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -273,18 +273,21 @@ jobs:
             kind: test-osmiatest
     env:
       # The tests of test/harness run in three jobs, so that each go test
-      # stays well under its default timeout of 10 minutes on a runner. The
+      # stays well under its timeout of 15 minutes (-timeout 15m) on a
+      # slow runner, which takes about 1.6 times as long as a fast one. The
+      # timeout leaves room inside timeout-minutes: 20 for setup. The
       # names of the runs with a defect switch match
       # OSMIATEST_HARNESS_DEFECTS, and the job other runs every other test.
       # The job defects-a runs the runs with a defect switch whose names
       # match OSMIATEST_HARNESS_DEFECTS_A, and the job defects-b runs the rest
       # of them. So each test runs in one job. A test with a defect switch
       # ends at its first run that finds the defect, so its time depends on
-      # where that run is. The tests of defects-a take about 40 percent of the
-      # time of all the runs with a defect switch: about 80 of 190 seconds on
-      # 4 CPUs, and a runner takes 1.5 to 2 times as long. Move a test from
-      # one of the two jobs to the other by those times when a job nears the
-      # timeout.
+      # where that run is. The tests of defects-a take about a third of the
+      # time of all the runs with a defect switch: about 50 of 145 seconds on
+      # 4 CPUs, and a runner takes 1.5 to 2.5 times as long. The job other
+      # takes about 140 seconds on 4 CPUs, and up to 480 on a slow runner.
+      # Move a test from one of the jobs to another by those times when a job
+      # nears the timeout.
       OSMIATEST_HARNESS_DEFECTS: ^TestRunFaults
       OSMIATEST_HARNESS_DEFECTS_A: ^TestRunFaultsReports(ANowThatGoesBack|AReadThatSkipsChecksums|ACommitWithoutAConflictCheck|AUUIDv7ThatGoesBack|ANullInAColumnThatDoesNotAllowNull|AStatementThatRecordsItsFirstTableOnly|ADiskThatKeepsNoFailure)$
     steps:
@@ -298,16 +301,17 @@ jobs:
         run: |
           case "${{ matrix.build }}" in
             release)
-              go test -count=1 -shuffle=on ./... ./api/go/... ./sdk/go/... ;;
+              packages=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$')
+              go test -count=1 -shuffle=on $packages ;;
             osmiatest-rest)
-              packages=$(go list -tags osmiatest ./cmd/... ./internal/... ./test/... | grep -v -e '/test/harness$')
+              packages=$(go list -tags osmiatest ./cmd/... ./internal/... ./test/... | grep -v -e '/test/conformance$' -e '/test/harness$')
               go test -count=1 -shuffle=on -tags osmiatest $packages ;;
             osmiatest-harness-defects-a)
-              go test -count=1 -shuffle=on -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
+              go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
             osmiatest-harness-defects-b)
-              go test -count=1 -shuffle=on -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS" -skip "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
+              go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS" -skip "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
             osmiatest-harness-other)
-              go test -count=1 -shuffle=on -tags osmiatest -skip "$OSMIATEST_HARNESS_DEFECTS" ./test/harness ;;
+              go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -skip "$OSMIATEST_HARNESS_DEFECTS" ./test/harness ;;
           esac
         env:
           CGO_ENABLED: "0"
@@ -330,6 +334,41 @@ jobs:
           path: ${{ runner.temp }}/recovery
           if-no-files-found: ignore
 
+  # conformance runs the conformance tests in each build. They have jobs of
+  # their own, apart from the other tests of the build, because they are the
+  # longest package: beside the other tests of the build, they took 510 to
+  # 550 seconds on a runner. In a job of their own, they took 330 and 470
+  # seconds, and a slow runner takes about 1.6 times as long as a fast one.
+  # -timeout 20m keeps them well under it, and leaves room inside
+  # timeout-minutes: 25 for setup. It also makes go test print goroutine
+  # stacks on timeout.
+  conformance:
+    name: conformance (${{ matrix.build }})
+    needs: [changes]
+    if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: release
+            kind: test-release
+            tags: ""
+          - build: osmiatest
+            kind: test-osmiatest
+            tags: osmiatest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/go
+        with:
+          kind: ${{ matrix.kind }}
+      - name: Run the conformance tests of the build
+        run: go test -count=1 -shuffle=on -timeout 20m -tags "$TAGS" ./test/conformance
+        env:
+          CGO_ENABLED: "0"
+          TAGS: ${{ matrix.tags }}
+
   # race runs the tests of the test-only build with the race detector, in
   # three shards. It leaves out the tools, which are no part of the database,
   # and the conformance tests: they build osmia without the race detector, so
@@ -340,7 +379,7 @@ jobs:
     needs: [changes]
     if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -356,7 +395,8 @@ jobs:
           - shard: rest
             kind: race-rest
     # The tests of the harness run in four shards, so that each go test
-    # stays well under its timeout of 20 minutes. With the race detector,
+    # stays well under its timeout of 25 minutes on a slow runner. With the
+    # race detector,
     # TestShortRun takes about two thirds of the time of the harness. The
     # shard harness-a runs every other test of the harness. The shards
     # harness-b, harness-c, and harness-d run TestShortRun, each on a third
@@ -364,34 +404,34 @@ jobs:
     # modulo 3. So each test and each fixed seed runs in one shard. The
     # checks of the scenes of TestShortRun need every fixed seed, and the
     # job osmiatest-harness-other runs them. Measured with the race detector
-    # on 4 CPUs: harness-a about 315 seconds, and the parts of TestShortRun
-    # 230, 185, and 190. A runner took 1.3 times as long for harness-a, and
-    # 2 times as long or more for TestShortRun, which starts many server
-    # processes. Move tests or seeds between the shards by those times when
-    # a shard nears the timeout. The runs with a defect switch skip
-    # themselves with the race detector.
+    # on 4 CPUs: harness-a about 470 seconds, and part 0 of TestShortRun
+    # 360. A slow runner took up to 1.6 times as long for harness-a (770
+    # seconds), and 2 times as long for TestShortRun, which starts many
+    # server processes. Move tests or seeds between the shards by those
+    # times when a shard nears the timeout. The runs with a defect switch,
+    # and the measures of the scale, skip themselves with the race detector.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go
         with:
           kind: ${{ matrix.kind }}
-      # -timeout 20m leaves room inside timeout-minutes: 25 for setup and
+      # -timeout 25m leaves room inside timeout-minutes: 30 for setup and
       # artifact upload. It also makes go test print goroutine stacks on
       # timeout.
       - name: Run the tests with the race detector
         run: |
           case "${{ matrix.shard }}" in
             harness-a)
-              go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest -skip '^TestShortRun$' ./test/harness ;;
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -skip '^TestShortRun$' ./test/harness ;;
             harness-b)
-              go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=0/3 ;;
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=0/3 ;;
             harness-c)
-              go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=1/3 ;;
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=1/3 ;;
             harness-d)
-              go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=2/3 ;;
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=2/3 ;;
             rest)
               packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$')
-              go test -race -count=1 -shuffle=on -timeout 20m -tags osmiatest $packages ;;
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest $packages ;;
           esac
         env:
           OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
@@ -416,26 +456,29 @@ jobs:
   # not run, too: a job that is skipped counts as passed for a pull request.
   milestone:
     if: ${{ always() }}
-    needs: [changes, static, test, race]
+    needs: [changes, static, test, conformance, race]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check that every job of the change passed
         run: |
-          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, static: $STATIC, test: $TEST, race: $RACE"
+          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, static: $STATIC, test: $TEST, conformance: $CONFORMANCE, race: $RACE"
           [ "$CHANGES" = "success" ]
           if [ "$ALREADY_VERIFIED" = "true" ]; then
             [ "$EVENT_NAME" = "merge_group" ]
             [ "$STATIC" = "skipped" ] || [ "$STATIC" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
+            [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
             [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
           elif [ "$DOCS_ONLY" = "true" ]; then
             [ "$STATIC" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
+            [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
             [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
           else
             [ "$STATIC" = "success" ]
             [ "$TEST" = "success" ]
+            [ "$CONFORMANCE" = "success" ]
             [ "$RACE" = "success" ]
           fi
         env:
@@ -445,6 +488,7 @@ jobs:
           ALREADY_VERIFIED: ${{ needs.changes.outputs.already_verified }}
           STATIC: ${{ needs.static.result }}
           TEST: ${{ needs.test.result }}
+          CONFORMANCE: ${{ needs.conformance.result }}
           RACE: ${{ needs.race.result }}
       # Record the verified base and tree in the step name so a merge_group
       # run for the exact same merge result can skip repeating static, test,

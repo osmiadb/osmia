@@ -124,11 +124,12 @@ func streamSpecOf(name string) (streamSpec, bool) {
 	if name == crashStream {
 		return crashStreamSpec, true
 	}
-	i := slices.IndexFunc(loadStreams, func(s streamSpec) bool { return s.name == name })
+	all := slices.Concat(loadStreams, consumerStreams)
+	i := slices.IndexFunc(all, func(s streamSpec) bool { return s.name == name })
 	if i < 0 {
 		return streamSpec{}, false
 	}
-	return loadStreams[i], true
+	return all[i], true
 }
 
 // createStreamSteps returns the statements that create the Streams of the

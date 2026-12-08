@@ -62,9 +62,13 @@ jobs:
             kind: test-release
           - part: conformance-osmiatest
             kind: test-osmiatest
-          - part: conformance-race-release
+          - part: conformance-race-release-a
             kind: race-rest
-          - part: conformance-race-osmiatest
+          - part: conformance-race-release-b
+            kind: race-rest
+          - part: conformance-race-osmiatest-a
+            kind: race-rest
+          - part: conformance-race-osmiatest-b
             kind: race-rest
           - part: early-connection
             kind: test-release
@@ -72,6 +76,12 @@ jobs:
       # One part runs the tests of the harness whose names match the pattern,
       # and the other skips them, so each test runs in one of the two.
       HARNESS_A: ^Test([A-R]|St|T)
+      # In the same way, the parts of the conformance tests with the race
+      # detector whose names end in -a run the tests whose names match the
+      # pattern, and the parts that end in -b skip them. Both run
+      # TestOutputCheckOfEveryTest, which reports the output check of the
+      # other tests of its part.
+      CONFORMANCE_A: ^Test[A-D]
       # The one conformance test that connects before the line of
       # server_started.
       EARLY_CONNECTION: TestEndpointsCountLogLinesThatCannotBeWritten
@@ -116,14 +126,25 @@ jobs:
             conformance-osmiatest)
               stress 12m 25m -count=2 -tags osmiatest ./test/conformance ;;
             # With the race detector in the tests, the conformance tests build
-            # osmia with the race detector too. So these two parts check the
+            # osmia with the race detector too. So these parts check the
             # server process, which no job of ci.yml does. A server with the
             # race detector is slow, so a pass runs the tests 2 times, and
-            # these parts have a later deadline than the others.
-            conformance-race-release)
-              stress 12m 35m -race -count=1 ./test/conformance ;;
-            conformance-race-osmiatest)
-              stress 12m 35m -race -count=1 -tags osmiatest ./test/conformance ;;
+            # these parts have a later deadline than the others. A pass of
+            # all the conformance tests took 27 to 35 minutes on a runner,
+            # so it did not fit in the deadline. So each build runs in two
+            # parts: the tests that match CONFORMANCE_A take about half of
+            # the time of all of them with the race detector (2,200 of
+            # 4,345 seconds of tests, measured on 8 CPUs with -cpu 4). Move
+            # tests between the parts by that share when a part nears the
+            # deadline.
+            conformance-race-release-a)
+              stress 12m 35m -race -count=1 -run "$CONFORMANCE_A|^TestOutputCheckOfEveryTest\$" ./test/conformance ;;
+            conformance-race-release-b)
+              stress 12m 35m -race -count=1 -skip "$CONFORMANCE_A" ./test/conformance ;;
+            conformance-race-osmiatest-a)
+              stress 12m 35m -race -count=1 -tags osmiatest -run "$CONFORMANCE_A|^TestOutputCheckOfEveryTest\$" ./test/conformance ;;
+            conformance-race-osmiatest-b)
+              stress 12m 35m -race -count=1 -tags osmiatest -skip "$CONFORMANCE_A" ./test/conformance ;;
             early-connection)
               # Every other conformance test waits for the line of
               # server_started before it connects, so it cannot see a server

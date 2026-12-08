@@ -273,19 +273,24 @@ func callsChangingFunction(sql string) (bool, error) {
 }
 
 // readsAgingStream reports whether the statement sql reads events that time
-// changes: the events of a Stream of the load with max_age, or of the
+// changes: the events of the Consumers, whose deliveries expire and whose
+// DLQs delete their old events, of a Stream of the Consumers, which has
+// scheduled events, of a Stream of the load with max_age, or of the
 // Stream of the scheduled events, whose events become visible.
 func readsAgingStream(sql string) bool {
 	p, err := syntax.Parse(sql)
 	if err != nil {
 		return false
 	}
+	if _, ok := consumerRead(p.Statement); ok {
+		return true
+	}
 	name, _, ok := streamRead(p.Statement)
 	if !ok {
 		return false
 	}
 	spec, ok := streamSpecOf(name)
-	return ok && (spec.maxAge > 0 || name == schedStream)
+	return ok && (spec.maxAge > 0 || name == schedStream || isConsumerStreamName(name))
 }
 
 // queryKey is a Query of a life: its tenant ID, or "" for none, and its

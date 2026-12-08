@@ -14,17 +14,32 @@ import (
 // pageTokenMarker, markerReceipt, and markerEventName, with which each name
 // of an event of the load begins.
 func CheckOutputLeaks(ops []Op, lines []LogLine) []Violation {
+	return checkOutputLeaks(ops, nil, lines)
+}
+
+// checkOutputLeaks checks EL-1 as CheckOutputLeaks does, also on the errors
+// of the Settles of the record of the Consumers consumes, with the receipts
+// of its deliveries.
+func checkOutputLeaks(ops []Op, consumes []ConsumeRecord, lines []LogLine) []Violation {
 	values := map[string]string{pageTokenMarker: "a page_token", markerReceipt: "a receipt", markerEventName: "a name of an event"}
 	keep := func(v, what string) {
 		if v != "" {
 			values[v] = what
 		}
 	}
+	for _, rc := range consumes {
+		if rc.Delivery != nil {
+			keep(rc.Delivery.Receipt, "a receipt")
+		}
+	}
 	for _, op := range ops {
 		if op.Request != nil {
+			for _, s := range op.Request.Settlements {
+				keep(s.Receipt, "a receipt")
+			}
 			for _, st := range op.Request.Steps {
 				keep(st.PageToken, "a page_token")
-				if strings.HasPrefix(st.SQL, "CANCEL ") {
+				if strings.HasPrefix(st.SQL, "CANCEL ") || strings.HasPrefix(st.SQL, "ACK ") || strings.HasPrefix(st.SQL, "NAK ") || strings.HasPrefix(st.SQL, "TERM ") {
 					for _, v := range st.Params {
 						if v.String != nil {
 							keep(*v.String, "a receipt")
@@ -66,6 +81,14 @@ func CheckOutputLeaks(ops []Op, lines []LogLine) []Violation {
 		}
 		if what, ok := leak(op.Error); ok {
 			vs = append(vs, Violation{Check: CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("the error of operation %d holds %s", op.ID, what)})
+		}
+	}
+	for _, rc := range consumes {
+		if rc.Settle == nil || rc.Settle.Error == "" {
+			continue
+		}
+		if what, ok := leak(rc.Settle.Error); ok {
+			vs = append(vs, Violation{Check: CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("the error of the Settle of record %d of the Consumers holds %s", rc.Index, what)})
 		}
 	}
 	for idx, l := range lines {

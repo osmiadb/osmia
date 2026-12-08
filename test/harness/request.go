@@ -73,6 +73,10 @@ type Request struct {
 	// Emits are the structured EmitMutations of a batch, which the batch
 	// emits after the events of its statements.
 	Emits []Emit `json:"emits,omitempty"`
+	// Settlements are the structured Settlements of a batch, which settle
+	// deliveries of the Consumers with the writes of the batch
+	// (consumerload.go).
+	Settlements []Settlement `json:"settlements,omitempty"`
 	// Straddle is the kind of a Transaction of the load that runs across a
 	// change of a definition, which its client sends after its first
 	// statements, or "" for another request (alterload.go).
@@ -101,6 +105,76 @@ type Emit struct {
 	VisibleAfter   *int64            `json:"visible_after_micros,omitempty"`
 	Name           string            `json:"name,omitempty"`
 	IgnoreConflict bool              `json:"ignore_conflict,omitempty"`
+}
+
+// The actions of a settlement of a delivery, of a structured Settlement and
+// of an action of Settle.
+const (
+	SettleAck    = "ack"
+	SettleNak    = "nak"
+	SettleTerm   = "term"
+	SettleExtend = "extend"
+)
+
+// Settlement is a structured Settlement of a batch, or an action of Settle:
+// the action Action on the delivery of the receipt Receipt. DelayMicros is
+// the DELAY of a NAK in microseconds, or nil for none.
+type Settlement struct {
+	Receipt     string `json:"receipt"`
+	Action      string `json:"action"`
+	DelayMicros *int64 `json:"delay_micros,omitempty"`
+}
+
+// protoSettlements returns the structured Settlements of settlements. Only
+// an ACK, a NAK, and a TERM go in a batch.
+func protoSettlements(settlements []Settlement) ([]*osmiav1.Settlement, error) {
+	out := make([]*osmiav1.Settlement, len(settlements))
+	for i, s := range settlements {
+		m := &osmiav1.Settlement{Receipt: s.Receipt}
+		switch s.Action {
+		case SettleAck:
+			m.Action = &osmiav1.Settlement_Ack{Ack: &osmiav1.Ack{}}
+		case SettleNak:
+			m.Action = &osmiav1.Settlement_Nak{Nak: &osmiav1.Nak{Delay: protoDelay(s.DelayMicros)}}
+		case SettleTerm:
+			m.Action = &osmiav1.Settlement_Term{Term: &osmiav1.Term{}}
+		default:
+			return nil, fmt.Errorf("a structured Settlement has the action %q, which a batch does not take", s.Action)
+		}
+		out[i] = m
+	}
+	return out, nil
+}
+
+// protoSettleActions returns the actions of Settle of actions.
+func protoSettleActions(actions []Settlement) ([]*osmiav1.SettleAction, error) {
+	out := make([]*osmiav1.SettleAction, len(actions))
+	for i, s := range actions {
+		m := &osmiav1.SettleAction{Receipt: s.Receipt}
+		switch s.Action {
+		case SettleAck:
+			m.Action = &osmiav1.SettleAction_Ack{Ack: &osmiav1.Ack{}}
+		case SettleNak:
+			m.Action = &osmiav1.SettleAction_Nak{Nak: &osmiav1.Nak{Delay: protoDelay(s.DelayMicros)}}
+		case SettleTerm:
+			m.Action = &osmiav1.SettleAction_Term{Term: &osmiav1.Term{}}
+		case SettleExtend:
+			m.Action = &osmiav1.SettleAction_Extend{Extend: &osmiav1.Extend{}}
+		default:
+			return nil, fmt.Errorf("an action of Settle has the action %q, which the harness does not send", s.Action)
+		}
+		out[i] = m
+	}
+	return out, nil
+}
+
+// protoDelay returns the DELAY of a NAK of micros microseconds, or nil for
+// none.
+func protoDelay(micros *int64) *durationpb.Duration {
+	if micros == nil {
+		return nil
+	}
+	return durationpb.New(time.Duration(*micros) * time.Microsecond)
 }
 
 // EmitResult is what the server answered for an event that a request

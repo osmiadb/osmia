@@ -79,6 +79,8 @@ type Result struct {
 	Seed     Seed
 	LogLayer string
 	History  []Event
+	// Consumes is the record of the Consumers of a run on a server.
+	Consumes []ConsumeRecord
 	// Commits are the committed entries in LSN order, as the data directory
 	// holds them after the load.
 	Commits []Commit

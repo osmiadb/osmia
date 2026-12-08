@@ -3,6 +3,8 @@
 package harness
 
 import (
+	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -127,6 +129,74 @@ func TestClockJumpsOfAServer(t *testing.T) {
 		t.Errorf("the run counted no scene %s", SceneClockBack)
 	}
 	wantServerRecovered(t, res)
+}
+
+// TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries runs the
+// life of a run of the jumps of the clock of a server that holds the steps
+// of the storage engine, and commits entries in it before a read, as the
+// loops of the leader do by themselves: the removal of the expired records
+// of the idempotency keys, the expiries of the deliveries of consumers, and
+// the transitions of the Streams. The entries pass the checkpoint amount of
+// the small thresholds several times. A checkpoint waits for a flush step,
+// which the hold keeps until SIGTERM. The life serves the read of the
+// entries, and stops at SIGTERM.
+func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.T) {
+	const rows = 8
+	life := planServerClock(5)[1]
+	if !life.holdSteps {
+		t.Fatalf("the second life of the run of the jumps of the clock is %+v, want a life that holds the steps", life)
+	}
+	dir := t.TempDir()
+	spec := serverSpec{Args: serverArgs(filepath.Join(dir, "data")), SmallThresholds: life.small, HoldSteps: life.holdSteps}
+	p, err := startServer(t.Context(), dir, "life-0.spec.json", spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := []txOp{{method: MethodExecuteTx, steps: []Step{{SQL: "CREATE TABLE wide (k INT64, w STRING, PRIMARY KEY (k))"}}}}
+	for k := range rows {
+		ops = append(ops, txOp{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO wide (k, w) VALUES (?, ?)", Params: []Value{Int64Value(int64(k)), StringValue(strings.Repeat("w", 4<<10))}}}})
+	}
+	ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT k FROM wide"}}})
+	rec := &recorder{}
+	var loadErr error
+	if p.addr != "" {
+		loadErr = sendAll(t.Context(), p.addr, EntryGRPC, 0, 0, ops, rec)
+	}
+	stop, _, err := endServer(p, dir, 0, syscall.SIGTERM)
+	if err := errors.Join(loadErr, err); err != nil {
+		t.Fatal(err)
+	}
+	if p.addr == "" || stop.Stopped || stop.Killed {
+		t.Fatalf("the server ended with %+v, want a server that served and stopped at SIGTERM", stop)
+	}
+	done, err := Ops(rec.history())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range done {
+		if op.Outcome != OK {
+			t.Fatalf("the request %+v ended with %s: %s", op.Request, op.Outcome, op.Error)
+		}
+	}
+	if read := done[len(done)-1].Response.Results[0]; len(read.Rows) != rows {
+		t.Fatalf("the read returned %d rows, want %d", len(read.Rows), rows)
+	}
+}
+
+// TestAServerProcessDoesNotHoldTheStepsWithTheSmallThresholds starts a
+// server process that would hold the steps of the storage engine with the
+// small thresholds. The process does not run the server.
+func TestAServerProcessDoesNotHoldTheStepsWithTheSmallThresholds(t *testing.T) {
+	dir := t.TempDir()
+	spec := serverSpec{Args: serverArgs(filepath.Join(dir, "data")), SmallThresholds: true, HoldSteps: true}
+	p, err := startServer(t.Context(), dir, "life-0.spec.json", spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = endServer(p, dir, 0, syscall.SIGTERM)
+	if p.addr != "" || err == nil || !strings.Contains(err.Error(), "release thresholds") {
+		t.Fatalf("the server process served on %q, and ended with %v, want a process that refuses the hold of the steps with the small thresholds", p.addr, err)
+	}
 }
 
 // TestClockJumpBackInTheSetupOfAServerWithADefect makes the clock of a

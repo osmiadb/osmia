@@ -151,10 +151,12 @@ func (r *run) groupColumns(n *plan.Group, s *plan.Scan, all *groups, env *bind.E
 		return true, err
 	}
 	scratch := make([]types.Value, len(keys))
-	err = access.ScanTimeBatches(r.tx, s.Table.Table, ts, func(b *access.ColBatch) (bool, error) {
+	err = access.ScanTimeBatchesAccounted(r.tx, r.acct, s.Table.Table, ts, func(b *access.ColBatch) (bool, error) {
+		vecScope := r.acct.Scope()
+		defer vecScope.Release()
 		keyVals := make([][]types.Value, len(keys))
 		for i, k := range keys {
-			if keyVals[i], err = k.values(b, b.Sel, env); err != nil {
+			if keyVals[i], err = k.values(b, b.Sel, env, vecScope); err != nil {
 				return false, err
 			}
 		}
@@ -163,7 +165,7 @@ func (r *run) groupColumns(n *plan.Group, s *plan.Scan, all *groups, env *bind.E
 			if a == nil {
 				continue
 			}
-			if argVals[i], err = a.values(b, b.Sel, env); err != nil {
+			if argVals[i], err = a.values(b, b.Sel, env, vecScope); err != nil {
 				return false, err
 			}
 		}

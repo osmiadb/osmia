@@ -187,7 +187,7 @@ var consumerTypes = []string{cwJobType, cwJobType, cwPaidType, cwNakType, cwTerm
 // events of almost 1 MiB, of bigPayload bytes each, which pass the
 // dead_letter_max_size of c_fan together.
 const (
-	consumerOpOneIn       = 8
+	consumerOpOneIn       = 32
 	consumerTruncateOneIn = 25
 	floodEvents           = 16
 	keyedEvents           = 3

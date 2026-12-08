@@ -126,7 +126,7 @@
 * `osmia_build_info` のラベルは、[`osmia version`](cli.ja.md#osmia-version) の同じ名前の項目と同じ値である。障害の報告で、どのビルドかを、動いているサーバーから答えられるようにするためである。
 * `kind` の値は、[`system.queries`](system-views.ja.md#systemqueries-と-kill-query) の `kind` と同じである。ジョブの塊のトランザクションは、`'JOB'` とする。
 * `method` の値は、RPC の名前である（`ExecuteTx` など）。
-* `state`、`action`、`dead_letter_reason` の値は、システムビューと SQL での書き方と同じである。
+* `state`、`action`、`dead_letter_reason` の値は、システムビューと SQL での書き方と同じである（`DEFER` による決着と `Settle` の失敗は `action = 'DEFER'`、`max_defer` による DLQ 移行は `dead_letter_reason = 'MAX_DEFER'` となり、`osmia_consumer_delivered_events_total` は先送り後の再配信も含めて数える。実装する変更で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に反映する）。
 * `osmia_disk_space_low` の見込みの立て方は、[ディスクの空きと書き込みの失敗](#ディスクの空きと書き込みの失敗)にある。
 * `osmia_schedule_skipped_total` が数える、出さなかった回は、[出す規則](schedules.ja.md#出す規則)にある。`osmia_schedule_overdue_seconds` は、書けずに待っている予定の時刻からの経過秒数を示す。どちらもラベルは `schema_name` と `schedule_name` である。
 * 通常テーブルの行の `TTL` と列の `TTL` の進み具合とスキップ件数は、`osmia_table_ttl_deleted_rows_total`（ラベル：`schema_name`、`table_name`）、`osmia_table_ttl_cleared_columns_total`（ラベル：`schema_name`、`table_name`、`column_name`）、`osmia_table_ttl_skipped_rows_total`（ラベル：`schema_name`、`table_name`、`reason`）、および `osmia_table_ttl_oldest_overdue_seconds`（ラベル：`schema_name`、`table_name`）で示す（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)）。
@@ -142,7 +142,7 @@
 ## ディスクの空きと書き込みの失敗
 
 * 空き容量が「ストレージエンジンが最悪の場合に一時的に使う量（コンパクションの作業領域など）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値はストレージエンジンで決まる。本当に満杯になってからでは、コンパクションや WAL の書き込みが途中で失敗し復旧が難しくなるためである。
-* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、通常テーブルと Append-Only テーブルの行の `TTL` による削除）と、`ACK` / `NAK` / `TERM` は受け付ける。読み取りも止めない。
+* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、通常テーブルと Append-Only テーブルの行の `TTL` による削除）と、`ACK` / `NAK` / `DEFER` / `TERM` は受け付ける。読み取りも止めない。
   * 消したデータの空きが戻るまでの上限は、[消したデータが残る時間](#消したデータが残る時間)にある。
 * 空き容量が戻ったら、自動で書き込みを再開する。
 * 高可用性構成での判定は、[ディスクの空き](high-availability.ja.md#ディスクの空き)にある。

@@ -115,7 +115,7 @@ Consumer ごとに 1 行を返す。
 
 * `state` の `'PAUSED'` は、[一時停止](consumers.ja.md#一時停止)にある。
 
-* 設定項目の意味は、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)にある。`start_at` は、作成のときにだけ働くので、列を持たない。
+* 設定項目の意味は、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)にある（`max_defer` は `UINT64` で返し、実装する変更で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。`start_at` は、作成のときにだけ働くので、列を持たない。
 
 ### `system.consumer_tenants`
 
@@ -125,6 +125,8 @@ Consumer とテナントの組ごとに 1 行を返す。テナントなしの�
 ### `system.inflight`
 
 処理中のイベントごとに 1 行を返す（[イベントの状態](consumers.ja.md#イベントの状態)）。
+
+* `deliver_count` は先送り後の再配信を除いた配信回数を、`defer_count`（`UINT64`）は `DEFER` で先送りした回数を返し、`state` は先送り待ちのイベントについて `'DEFERRED'` を返す（`ack_deadline_at` は次に配信される時刻を示す。実装する変更で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 ### `system.schedules`
 

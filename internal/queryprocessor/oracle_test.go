@@ -510,7 +510,10 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				e.execTenant(tn, twinStepsQP(w.EpochInsert(tn)...)...)
 			}
 
-			// Verify OriginDefault preservation right after ADD COLUMN ... DEFAULT.
+			// Verify OriginDefault preservation right after ADD COLUMN ... DEFAULT,
+			// and confirm a nullable default-bearing Append-Only column preserves
+			// OriginDefault on pre-ADD COLUMN rows while keeping post-ADD COLUMN
+			// explicit NULL rows as NULL across both MultiCluster and Ref.
 			if ev.Name == "ADD_COLUMN_DEFAULT_OriginDefault" {
 				// Pre-existing row id=1 must carry OriginDefault 42; explicitly inserted rows have >= 100.
 				res, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT id, extra_gen FROM %s WHERE id = 1", w.TableName("items", querygen.RepIndexed)))
@@ -526,6 +529,43 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				}
 				if len(aoRes.Rows) != 1 || aoRes.Rows[0][0].AsInt64() != 99 {
 					t.Fatalf("OriginDefault on pre-existing Append-Only rows = %v, want 99", aoRes.Rows)
+				}
+
+				aoI := w.TableName("ao_shared", querygen.RepIndexed)
+				aoP := w.TableName("ao_shared", querygen.RepPlain)
+				e.ddl(
+					step(fmt.Sprintf("ALTER TABLE %s ADD COLUMN opt_gen Nullable(INT64) DEFAULT 55", aoI)),
+					step(fmt.Sprintf("ALTER TABLE %s ADD COLUMN opt_gen Nullable(INT64) DEFAULT 55", aoP)),
+				)
+				// Append both a row taking the default (55) and a row passing explicit NULL.
+				e.execShared(
+					step(fmt.Sprintf("INSERT INTO %s (at, k, s) VALUES (TIMESTAMP '2026-03-08T00:00:00Z', 1, 'ao_def_row')", aoI)),
+					step(fmt.Sprintf("INSERT INTO %s (at, k, s) VALUES (TIMESTAMP '2026-03-08T00:00:00Z', 1, 'ao_def_row')", aoP)),
+					step(fmt.Sprintf("INSERT INTO %s (at, k, s, opt_gen) VALUES (TIMESTAMP '2026-03-08T00:01:00Z', 2, 'ao_null_row', NULL)", aoI)),
+					step(fmt.Sprintf("INSERT INTO %s (at, k, s, opt_gen) VALUES (TIMESTAMP '2026-03-08T00:01:00Z', 2, 'ao_null_row', NULL)", aoP)),
+				)
+				for _, tbl := range []string{aoI, aoP} {
+					preRes, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT count(*), min(opt_gen), max(opt_gen) FROM %s WHERE at < TIMESTAMP '2026-03-08T00:00:00Z'", tbl))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(preRes.Rows) != 1 || preRes.Rows[0][0].AsInt64() == 0 || preRes.Rows[0][1].AsInt64() != 55 || preRes.Rows[0][2].AsInt64() != 55 {
+						t.Fatalf("%s pre-ADD COLUMN opt_gen = %v, want OriginDefault 55", tbl, preRes.Rows)
+					}
+					defRes, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT opt_gen FROM %s WHERE s = 'ao_def_row'", tbl))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(defRes.Rows) != 1 || defRes.Rows[0][0].IsNull() || defRes.Rows[0][0].AsInt64() != 55 {
+						t.Fatalf("%s post-ADD COLUMN default row opt_gen = %v, want 55", tbl, defRes.Rows)
+					}
+					nullRes, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT opt_gen FROM %s WHERE s = 'ao_null_row'", tbl))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(nullRes.Rows) != 1 || !nullRes.Rows[0][0].IsNull() {
+						t.Fatalf("%s post-ADD COLUMN explicit NULL row opt_gen = %v, want NULL", tbl, nullRes.Rows)
+					}
 				}
 			}
 
@@ -570,6 +610,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 	t.Run("DeterministicFitBuildAgain4Branches", func(t *testing.T) {
 		e := newEnv(t, true)
 		p := e.start(t, &fixedClock{t0})
+		p.adj = &columnarAlterAdjudicator{Adjudicator: p.adj, views: e.machine.Views()}
 		batch(t, p,
 			step("CREATE TABLE kv_ba (id INT64, v INT64, drop_me Nullable(INT64), def_col INT64 DEFAULT 10, PRIMARY KEY (id), INDEX (v))"),
 			step("CREATE APPEND ONLY TABLE ao_ba (at TIMESTAMP, k INT64, TIME INDEX (at), INDEX (k))"),

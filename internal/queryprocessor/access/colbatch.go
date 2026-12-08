@@ -185,38 +185,13 @@ func (d *colDecoder) decodeAccounted(b txn.ColumnarBatch, scope *account.Stateme
 		if !w {
 			continue
 		}
-		c := t.Columns[pos]
-		kind := c.Type.Kind()
+		kind := t.Columns[pos].Type.Kind()
 		v := &Vector{Kind: kind, Null: make([]bool, n), Values: make([]types.Value, n)}
 		if intKinds[kind] {
 			v.Ints = make([]int64, n)
 		}
-		initNull, initVal := true, types.Null()
-		var initInt int64
-		if c.HasOriginDefault {
-			orig, err := originDefault(c)
-			if err != nil {
-				return nil, fmt.Errorf("decode a row of the Append-Only table %d: the column %q origin default: %w", t.ID, c.Name, err)
-			}
-			if !orig.IsNull() {
-				initNull, initVal = false, orig
-				if v.Ints != nil {
-					initInt = IntOf(orig)
-				}
-				if scope != nil && n > 0 {
-					if extra := ValueMemorySize(orig) - ValueSlotBytes; extra > 0 {
-						if err := scope.Hold(n * extra); err != nil {
-							return nil, err
-						}
-					}
-				}
-			}
-		}
 		for i := range n {
-			v.Null[i], v.Values[i] = initNull, initVal
-			if v.Ints != nil && !initNull {
-				v.Ints[i] = initInt
-			}
+			v.Null[i], v.Values[i] = true, types.Null()
 		}
 		cb.Cols[pos] = v
 	}
@@ -272,17 +247,10 @@ func (d *colDecoder) row(cb *ColBatch, i int, value []byte, scope *account.State
 		}
 		vec := cb.Cols[pos]
 		if scope != nil {
-			oldExtra := 0
-			if !vec.Null[i] {
-				oldExtra = ValueMemorySize(vec.Values[i]) - ValueSlotBytes
-			}
-			newExtra := ValueMemorySize(v) - ValueSlotBytes
-			if delta := newExtra - oldExtra; delta > 0 {
-				if err := scope.Hold(delta); err != nil {
+			if extra := ValueMemorySize(v) - ValueSlotBytes; extra > 0 {
+				if err := scope.Hold(extra); err != nil {
 					return err
 				}
-			} else if delta < 0 {
-				scope.ReleaseBytes(-delta)
 			}
 		}
 		vec.Null[i], vec.Values[i] = false, v

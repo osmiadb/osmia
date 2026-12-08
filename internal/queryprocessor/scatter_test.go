@@ -1,8 +1,10 @@
 package queryprocessor
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"reflect"
@@ -22,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
@@ -304,6 +307,114 @@ func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, cata
 	return sh
 }
 
+// testColumnarAlters computes the logentry.ColumnarAlterTable mutations for any
+// existing Append-Only table altered by descriptor TablePuts in mutations,
+// matching internal/node/columnar.go so standalone queryprocessor harnesses
+// update the Columnar Store's per-part OriginDefault and dropped-column layouts.
+func testColumnarAlters(views *statemachine.Views, mutations []logentry.Mutation) ([]logentry.Mutation, error) {
+	var v *statemachine.View
+	defer func() {
+		if v != nil {
+			_ = v.Close()
+		}
+	}()
+	var out []logentry.Mutation
+	for _, m := range mutations {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
+			continue
+		}
+		id, err := catalog.DecodeDescriptorKey(put.Key)
+		if err != nil {
+			return nil, err
+		}
+		d, err := catalog.DecodeDescriptor(id, put.Value)
+		if err != nil {
+			return nil, err
+		}
+		def, ok := d.(*catalog.Table)
+		if !ok || !def.AppendOnly {
+			continue
+		}
+		if v == nil {
+			if v, err = views.View(); err != nil {
+				return nil, err
+			}
+		}
+		value, found, err := v.Get(put.Key)
+		if err != nil || !found {
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		before, err := catalog.DecodeDescriptor(id, value)
+		if err != nil {
+			return nil, err
+		}
+		old, ok := before.(*catalog.Table)
+		if !ok {
+			continue
+		}
+		a, err := testColumnarAlter(old, def)
+		if err != nil {
+			return nil, err
+		}
+		was, err := testColumnarAlter(old, old)
+		if err != nil {
+			return nil, err
+		}
+		if len(a.DroppedColumnIDs) == 0 && reflect.DeepEqual(a.Columns, was.Columns) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+func testColumnarAlter(old, def *catalog.Table) (logentry.ColumnarAlterTable, error) {
+	a := logentry.ColumnarAlterTable{TableID: uint64(def.ID)}
+	for _, c := range txn.ColumnarColumns(def) {
+		col := logentry.ColumnarAlterColumn{ColumnID: c.ColumnID, Kind: c.Kind, Scale: c.Scale, Indexed: c.Indexed}
+		pos, _ := def.ColumnIndex(catalog.ColumnID(c.ColumnID))
+		if b := def.Columns[pos].OriginDefault; len(b) > 0 {
+			header, n := binary.Uvarint(b)
+			if n <= 0 || header == 0 || header-1 != uint64(len(b)-n) {
+				return logentry.ColumnarAlterTable{}, fmt.Errorf("invalid origin default payload for column %d of table %d", c.ColumnID, def.ID)
+			}
+			col.HasOriginDefault, col.OriginDefault = true, b[n:]
+		}
+		a.Columns = append(a.Columns, col)
+	}
+	for _, c := range old.Columns {
+		if _, found := def.ColumnIndex(c.ID); !found {
+			a.DroppedColumnIDs = append(a.DroppedColumnIDs, uint32(c.ID))
+		}
+	}
+	slices.Sort(a.DroppedColumnIDs)
+	return a, nil
+}
+
+// columnarAlterAdjudicator attaches logentry.ColumnarAlterTable mutations when
+// a single-shard test Processor commits catalog changes on Append-Only tables.
+type columnarAlterAdjudicator struct {
+	Adjudicator
+	views *statemachine.Views
+}
+
+func (a *columnarAlterAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if req.ChangesCatalog && a.views != nil {
+		alters, err := testColumnarAlters(a.views, req.Mutations)
+		if err != nil {
+			return commitrequest.Answer{}, err
+		}
+		if len(alters) > 0 {
+			req.Mutations = slices.Concat(req.Mutations, alters)
+		}
+	}
+	return a.Adjudicator.Commit(ctx, req)
+}
+
 func newMultiEnv(t testing.TB) *multiEnv {
 	t.Helper()
 	clk := &fixedClock{t0}
@@ -339,6 +450,7 @@ func newMultiEnv(t testing.TB) *multiEnv {
 	if err != nil {
 		t.Fatalf("start ref: %v", err)
 	}
+	ref.adj = &columnarAlterAdjudicator{Adjudicator: ref.adj, views: refEnv.machine.Views()}
 
 	// Build a query Processor wired to Meta + multiRouter + shared Catalogs.
 	qProc, err := Start(t.Context(), Config{
@@ -397,10 +509,14 @@ func (e *multiEnv) ddl(steps ...Step) {
 	}
 	for _, s := range e.shards[1:] {
 		<-s.machine.Views().Wait(s.log.CommittedLSN())
+		alters, err := testColumnarAlters(s.machine.Views(), ent.Mutations)
+		if err != nil {
+			e.t.Fatalf("shard %s columnar alters for DDL %d: %v", s.id, metaLSN, err)
+		}
 		ans, err := s.adj.Commit(e.t.Context(), commitrequest.Request{
 			Snapshot:       s.log.CommittedLSN(),
 			Writes:         writes,
-			Mutations:      ent.Mutations,
+			Mutations:      slices.Concat(ent.Mutations, alters),
 			Catalog:        s.machine.CatalogVersion(),
 			ChangesCatalog: true,
 			CatalogVersion: metaLSN,

@@ -1055,7 +1055,7 @@ func openCowShardNode(tb testing.TB, id, dir string, memFS *vfs.Mem, baseLSN log
 	proc, err := Start(ctx, Config{
 		Storage:     state,
 		Journal:     log,
-		Adjudicator: &testAdjudicator{Adjudicator: adj},
+		Adjudicator: &columnarAlterAdjudicator{Adjudicator: &testAdjudicator{Adjudicator: adj}, views: views},
 		Clock:       clk,
 		Catalogs:    catalogs,
 	})
@@ -1305,10 +1305,14 @@ func (c *cowMultiFuzzCluster) ddl(tb testing.TB, steps ...Step) error {
 	for _, n := range c.nodes[1:] {
 		s := n.inst
 		<-s.machine.Views().Wait(s.log.CommittedLSN())
+		alters, err := testColumnarAlters(s.machine.Views(), ent.Mutations)
+		if err != nil {
+			tb.Fatalf("cow shard %s columnar alters for DDL %d: %v", s.id, metaLSN, err)
+		}
 		ans, err := s.adj.Commit(context.Background(), commitrequest.Request{
 			Snapshot:       s.log.CommittedLSN(),
 			Writes:         writes,
-			Mutations:      ent.Mutations,
+			Mutations:      slices.Concat(ent.Mutations, alters),
 			Catalog:        s.machine.CatalogVersion(),
 			ChangesCatalog: true,
 			CatalogVersion: metaLSN,

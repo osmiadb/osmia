@@ -119,7 +119,7 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 func TestReadConsumerTotalsSumsTheShards(t *testing.T) {
 	s := &consumerViewState{t: t, keys: map[string][]byte{}}
 	key := keyspace.ConsumerShardMetaKey(5)
-	s.keys[string(key)] = keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInflightCount: 3, ShardDLQCount: 2, ShardDLQBytes: 20, DroppedUnconsumedCount: 4, DLQDroppedCount: 5})
+	s.keys[string(key)] = keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInflightCount: 3, ShardDLQCount: 2, ShardDLQBytes: 20, DroppedUnconsumedCount: 4, DLQDroppedCount: 5, RedrivenCount: 6})
 	twice := func(lower, upper []byte, fn func(key, value []byte) error) error {
 		if err := s.look(lower, upper, fn); err != nil {
 			return err
@@ -130,7 +130,7 @@ func TestReadConsumerTotalsSumsTheShards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (ConsumerTotals{InflightCount: 6, DLQCount: 4, DLQBytes: 40, DroppedUnconsumedCount: 8, DLQDroppedCount: 10}); got != want {
+	if want := (ConsumerTotals{InflightCount: 6, DLQCount: 4, DLQBytes: 40, DroppedUnconsumedCount: 8, DLQDroppedCount: 10, RedrivenCount: 12}); got != want {
 		t.Errorf("the totals of two shards = %+v, want %+v", got, want)
 	}
 }

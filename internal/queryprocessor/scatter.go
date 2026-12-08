@@ -669,6 +669,10 @@ func (b *metaBindView) Settle(commitrequest.ConsumerSettle, bool) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
 }
+func (b *metaBindView) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
+	b.mv.wroteOnce()
+	return nil, b.mv.wrote()
+}
 func (b *metaBindView) Emits() int                                            { return 0 }
 func (b *metaBindView) TruncateStream(catalog.ObjectID, string, bool, string) { b.mv.wroteOnce() }
 func (b *metaBindView) PurgeStreams(string)                                   { b.mv.wroteOnce() }
@@ -1918,6 +1922,10 @@ func (mv *MultiView) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, stri
 func (mv *MultiView) Settle(commitrequest.ConsumerSettle, bool) error {
 	mv.wroteOnce()
 	return mv.wrote()
+}
+func (mv *MultiView) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
+	mv.wroteOnce()
+	return nil, mv.wrote()
 }
 func (mv *MultiView) Emits() int                                            { return 0 }
 func (mv *MultiView) TruncateStream(catalog.ObjectID, string, bool, string) { mv.wroteOnce() }

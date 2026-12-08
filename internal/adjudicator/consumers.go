@@ -1232,7 +1232,7 @@ func (r *streamRun) putMeta(c *runConsumer) {
 func (r *streamRun) putCStats(c *runConsumer, t *runCTenant) {
 	c.touched[string(t.part)] = true
 	st := t.stats
-	if st.LagCount == 0 && st.InflightCount == 0 && st.DLQCount == 0 {
+	if st.LagCount == 0 && st.InflightCount == 0 && st.DLQCount == 0 && st.HeldCount == 0 {
 		t.has, t.stats = false, keyspace.ConsumerTenantStats{}
 		r.cdel(t.statsKey)
 		return
@@ -1280,14 +1280,25 @@ func consumerEvent(key []byte, v keyspace.StreamByVisibleAtValue) (keyspace.Cons
 	}, nil
 }
 
-// addPending makes the event ev of t, a tenant of c, wait for a delivery.
+// addPending makes the event ev of t, a tenant of c, that became visible
+// wait for a delivery, at its place by visible_at and seq.
 func (r *streamRun) addPending(c *runConsumer, t *runCTenant, id [16]byte, ev keyspace.ConsumerEvent) bool {
-	key, err := keyspace.ConsumerPendingKey(c.id, t.tenant, ev.VisibleAt, ev.Seq, id)
+	pos := keyspace.VisibleQueuePos(ev)
+	if pos.QueuedAt > t.stats.LastQueuedAt {
+		t.stats.LastQueuedAt, t.stats.LastQueueGen = pos.QueuedAt, 0
+	}
+	return r.queue(c, t, id, pos, keyspace.ConsumerPending{Event: ev})
+}
+
+// queue makes the event id of t, a tenant of c, with the record p wait for
+// a delivery at the place pos.
+func (r *streamRun) queue(c *runConsumer, t *runCTenant, id [16]byte, pos keyspace.ConsumerQueuePos, p keyspace.ConsumerPending) bool {
+	key, err := keyspace.ConsumerPendingKey(c.id, t.tenant, pos, id)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	value := keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev})
+	value := keyspace.EncodeConsumerPending(p)
 	r.cput(key, value)
 	t.pending.insert(key, value)
 	part := string(t.part)
@@ -1298,8 +1309,8 @@ func (r *streamRun) addPending(c *runConsumer, t *runCTenant, id [16]byte, ev ke
 		c.skips[part] = nil
 	}
 	c.unparkInPlan(part)
-	if t.stats.LagCount == 0 || ev.VisibleAt < t.stats.OldestPendingAt {
-		t.stats.OldestPendingAt = ev.VisibleAt
+	if t.stats.LagCount == 0 || pos.QueuedAt < t.stats.OldestPendingAt {
+		t.stats.OldestPendingAt = pos.QueuedAt
 	}
 	t.stats.LagCount++
 	r.putCStats(c, t)
@@ -1308,8 +1319,8 @@ func (r *streamRun) addPending(c *runConsumer, t *runCTenant, id [16]byte, ev ke
 }
 
 // removePending deletes the key key of an event of t, a tenant of c, that
-// waits for a delivery and became visible at visibleAt.
-func (r *streamRun) removePending(c *runConsumer, t *runCTenant, key []byte, visibleAt int64) bool {
+// waits for a delivery and joined the queue at queuedAt.
+func (r *streamRun) removePending(c *runConsumer, t *runCTenant, key []byte, queuedAt int64) bool {
 	if t.stats.LagCount == 0 {
 		r.err = fmt.Errorf("consumer %d deletes an event that waits for a delivery of a tenant with none", c.id)
 		return false
@@ -1319,7 +1330,7 @@ func (r *streamRun) removePending(c *runConsumer, t *runCTenant, key []byte, vis
 	t.stats.LagCount--
 	if t.stats.LagCount == 0 {
 		t.stats.OldestPendingAt = 0
-	} else if visibleAt == t.stats.OldestPendingAt {
+	} else if queuedAt == t.stats.OldestPendingAt {
 		kv, found, ok := r.first(t.pending)
 		if !ok {
 			return false
@@ -1328,12 +1339,12 @@ func (r *streamRun) removePending(c *runConsumer, t *runCTenant, key []byte, vis
 			r.err = fmt.Errorf("consumer %d has a tenant with %d events that wait for a delivery and no such key", c.id, t.stats.LagCount)
 			return false
 		}
-		_, _, at, _, _, err := keyspace.DecodeConsumerPendingKey(kv.Key)
+		_, _, pos, _, err := keyspace.DecodeConsumerPendingKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return false
 		}
-		t.stats.OldestPendingAt = at
+		t.stats.OldestPendingAt = pos.QueuedAt
 	}
 	r.putCStats(c, t)
 	return true
@@ -1643,11 +1654,18 @@ func (r *streamRun) purgeConsumers(s *runStream, t *runTenant, key []byte, v key
 }
 
 // dropEventState deletes the state of the event ev with the ID id of t, a
-// tenant of c, that is not in the DLQ: the event waits for a delivery, or is
-// in delivery or waiting for a redelivery. dropped is true when it had such
-// state, and held is true when the DLQ of c holds the position of the event.
+// tenant of c, that is not in the DLQ and did not come back from it: the
+// event waits for a delivery, or is in delivery or waiting for a
+// redelivery. dropped is true when it had such state, and held is true when
+// an event of c in the DLQ, or that came back from it, holds the position of
+// the event. An event that came back from the DLQ keeps its state.
+//
+// The key of an event that became visible and waits for a delivery is the
+// key of its place by visible_at and seq, so the event alone gives it. An
+// event that came back from the DLQ has a place whose queue_gen is not 0, so
+// its key is not that key.
 func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, ev keyspace.ConsumerEvent) (dropped, held, ok bool) {
-	pkey, err := keyspace.ConsumerPendingKey(c.id, t.tenant, ev.VisibleAt, ev.Seq, id)
+	pkey, err := keyspace.ConsumerPendingKey(c.id, t.tenant, keyspace.VisibleQueuePos(ev), id)
 	if err != nil {
 		r.err = err
 		return false, false, false
@@ -1666,14 +1684,14 @@ func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, e
 		if !ok {
 			return false, false, false
 		}
-		if found {
+		if found && !f.FromRedrive {
 			if !r.removeInflight(c, t, id, f) {
 				return false, false, false
 			}
 			dropped = true
 		}
 	}
-	if t.stats.DLQCount > 0 {
+	if t.stats.HeldCount > 0 {
 		hkey, err := keyspace.ConsumerHeldPosKey(c.id, t.tenant, ev.Pos)
 		if err != nil {
 			r.err = err
@@ -1737,6 +1755,8 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 			}
 			r.cdel(age)
 			c.dlqAge.remove(age)
+		}
+		if st.HeldCount > 0 {
 			r.cdel(keyspace.StreamShardMinPosKey(uint64(c.s.id), st.MinHeldPos, keyspace.StreamOwnerConsumer(c.id)))
 		}
 	}
@@ -1758,8 +1778,8 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 	return true
 }
 
-// hold records that the DLQ of c holds the position pos for the tenant t.
-// The caller counts the event in the DLQ after it.
+// hold records that one more event of c in the DLQ, or that came back from
+// it, holds the position pos for the tenant t.
 func (r *streamRun) hold(c *runConsumer, t *runCTenant, pos uint64) bool {
 	key, err := keyspace.ConsumerHeldPosKey(c.id, t.tenant, pos)
 	if err != nil {
@@ -1781,12 +1801,14 @@ func (r *streamRun) hold(c *runConsumer, t *runCTenant, pos uint64) bool {
 	value := keyspace.EncodeConsumerHeldCount(n + 1)
 	r.cput(key, value)
 	t.held.insert(key, value)
+	first := t.stats.HeldCount == 0
+	t.stats.HeldCount++
 	if found {
 		return true
 	}
 	owner := keyspace.StreamOwnerConsumer(c.id)
 	switch {
-	case t.stats.DLQCount == 0:
+	case first:
 	case pos < t.stats.MinHeldPos:
 		r.del(nil, keyspace.StreamShardMinPosKey(uint64(c.s.id), t.stats.MinHeldPos, owner))
 	default:
@@ -1797,9 +1819,9 @@ func (r *streamRun) hold(c *runConsumer, t *runCTenant, pos uint64) bool {
 	return true
 }
 
-// release records that the DLQ of c holds the position pos for the tenant t
-// for one event less. The caller counted the event out of the DLQ before.
-// free is true when no event of the DLQ of c holds pos any longer.
+// release records that one event less of c holds the position pos for the
+// tenant t, as hold counts them. free is true when no event of c holds pos
+// any longer.
 func (r *streamRun) release(c *runConsumer, t *runCTenant, pos uint64) (free, ok bool) {
 	key, err := keyspace.ConsumerHeldPosKey(c.id, t.tenant, pos)
 	if err != nil {
@@ -1810,8 +1832,8 @@ func (r *streamRun) release(c *runConsumer, t *runCTenant, pos uint64) (free, ok
 	if !ok {
 		return false, false
 	}
-	if !found {
-		r.err = fmt.Errorf("consumer %d releases a position that its DLQ does not hold", c.id)
+	if !found || t.stats.HeldCount == 0 {
+		r.err = fmt.Errorf("consumer %d releases a position that no event of it holds", c.id)
 		return false, false
 	}
 	n, err := keyspace.DecodeConsumerHeldCount(v)
@@ -1819,6 +1841,7 @@ func (r *streamRun) release(c *runConsumer, t *runCTenant, pos uint64) (free, ok
 		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 		return false, false
 	}
+	t.stats.HeldCount--
 	t.held.remove(key)
 	if n > 1 {
 		value := keyspace.EncodeConsumerHeldCount(n - 1)
@@ -1833,7 +1856,7 @@ func (r *streamRun) release(c *runConsumer, t *runCTenant, pos uint64) (free, ok
 	owner := keyspace.StreamOwnerConsumer(c.id)
 	r.del(nil, keyspace.StreamShardMinPosKey(uint64(c.s.id), pos, owner))
 	t.stats.MinHeldPos = 0
-	if t.stats.DLQCount == 0 {
+	if t.stats.HeldCount == 0 {
 		return true, true
 	}
 	kv, found, ok := r.first(t.held)
@@ -1841,7 +1864,7 @@ func (r *streamRun) release(c *runConsumer, t *runCTenant, pos uint64) (free, ok
 		return false, false
 	}
 	if !found {
-		r.err = fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no held position", c.id, t.stats.DLQCount)
+		r.err = fmt.Errorf("consumer %d has a tenant with %d events that hold positions and no held position", c.id, t.stats.HeldCount)
 		return false, false
 	}
 	_, _, next, err := keyspace.DecodeConsumerHeldPosKey(kv.Key)
@@ -1855,8 +1878,9 @@ func (r *streamRun) release(c *runConsumer, t *runCTenant, pos uint64) (free, ok
 }
 
 // freePos deletes the position of the event ev of t, a tenant of c, from the
-// Stream layer when the DLQ of c no longer holds it, and nothing else does:
-// no visible event of the Stream, and no DLQ of another Consumer.
+// Stream layer when no event of c holds it any longer, and nothing else
+// does: no visible event of the Stream, and no event of another Consumer
+// that holds positions.
 func (r *streamRun) freePos(c *runConsumer, t *runCTenant, ev keyspace.ConsumerEvent) bool {
 	s := c.s
 	if !c.workQueue {
@@ -1902,8 +1926,10 @@ func (r *streamRun) freePos(c *runConsumer, t *runCTenant, ev keyspace.ConsumerE
 }
 
 // toDLQ moves the event id of t, a tenant of c, in delivery or waiting for a
-// redelivery with the record f, to the DLQ of c. The DLQ holds its position.
-// An event of a 'WORKQUEUE' Stream leaves the Stream.
+// redelivery with the record f, to the DLQ of c. The DLQ holds its position:
+// an event that came back from the DLQ holds it already. An event of a
+// 'WORKQUEUE' Stream leaves the Stream, which an event that came back from
+// the DLQ left before.
 func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, id [16]byte, f keyspace.ConsumerInflight, reason keyspace.DeadLetterReason) bool {
 	if !r.removeInflight(c, t, id, f) {
 		return false
@@ -1926,7 +1952,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, id [16]byte, f keyspace
 	r.cput(key, value)
 	t.dlq.insert(key, value)
 	r.cput(byID, keyspace.EncodeConsumerTimeValue(at))
-	if !r.hold(c, t, f.Event.Pos) {
+	if !f.FromRedrive && !r.hold(c, t, f.Event.Pos) {
 		return false
 	}
 	if t.stats.DLQCount == 0 {
@@ -1946,7 +1972,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, id [16]byte, f keyspace
 	c.meta.ShardDLQBytes += size
 	r.putMeta(c)
 	r.putCStats(c, t)
-	if c.workQueue {
+	if c.workQueue && !f.FromRedrive {
 		st, ok := r.tenant(c.s, t.tenant)
 		if !ok || !r.removeVisible(c.s, st, f.Event, false) {
 			return false
@@ -1961,7 +1987,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, id [16]byte, f keyspace
 }
 
 // evictDLQ deletes the oldest event of the DLQ of c, of all its tenants on
-// the shard. found is false when the DLQ is empty.
+// the shard, for a limit of the DLQ. found is false when the DLQ is empty.
 func (r *streamRun) evictDLQ(c *runConsumer) (deadAt int64, found, ok bool) {
 	kv, found, ok := r.first(c.dlqAge)
 	if !ok || !found {
@@ -1984,32 +2010,39 @@ func (r *streamRun) evictDLQ(c *runConsumer) (deadAt int64, found, ok bool) {
 		r.err = fmt.Errorf("consumer %d has an oldest event in the DLQ of a tenant that the counts of the tenant do not name", c.id)
 		return 0, false, false
 	}
-	return at, true, r.dropDLQ(c, t, first, true)
+	if !r.dropDLQ(c, t, first) {
+		return 0, false, false
+	}
+	c.meta.DLQDroppedCount++
+	r.putMeta(c)
+	r.putCStats(c, t)
+	return at, true, true
 }
 
-// dropDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
-// the value of kv, which is the oldest of t. dropped says that a limit of the
-// DLQ deleted it.
-func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue, dropped bool) bool {
+// leaveDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
+// the value of kv, and returns its record. It moves the key of the oldest
+// event of the DLQ of t when the event was the oldest. The caller writes the
+// counts of c and of t.
+func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) (d keyspace.ConsumerDeadLetter, ok bool) {
 	_, _, at, id, err := keyspace.DecodeConsumerDLQKey(kv.Key)
 	if err != nil {
 		r.err = err
-		return false
+		return d, false
 	}
-	d, err := keyspace.DecodeConsumerDeadLetter(kv.Value)
+	d, err = keyspace.DecodeConsumerDeadLetter(kv.Value)
 	if err != nil {
 		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-		return false
+		return d, false
 	}
 	byID, err := keyspace.ConsumerDLQByIDKey(c.id, t.tenant, id)
 	if err != nil {
 		r.err = err
-		return false
+		return d, false
 	}
 	size := uint64(d.Event.Size)
 	if t.stats.DLQCount == 0 || t.stats.DLQBytes < size || c.meta.ShardDLQCount == 0 || c.meta.ShardDLQBytes < size {
 		r.err = fmt.Errorf("consumer %d deletes an event of %d bytes from its DLQ, and its counts do not hold it", c.id, size)
-		return false
+		return d, false
 	}
 	r.cdel(kv.Key)
 	t.dlq.remove(kv.Key)
@@ -2018,52 +2051,58 @@ func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyV
 	t.stats.DLQBytes -= size
 	c.meta.ShardDLQCount--
 	c.meta.ShardDLQBytes -= size
-	if dropped {
-		c.meta.DLQDroppedCount++
+	if at != t.stats.OldestDLQAt {
+		return d, true
 	}
-	if at == t.stats.OldestDLQAt {
-		age, err := keyspace.ConsumerDLQAgeKey(c.id, at, t.tenant)
-		if err != nil {
-			r.err = err
-			return false
-		}
-		r.cdel(age)
-		c.dlqAge.remove(age)
-		t.stats.OldestDLQAt = 0
-		if t.stats.DLQCount > 0 {
-			next, found, ok := r.first(t.dlq)
-			if !ok {
-				return false
-			}
-			if !found {
-				r.err = fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no such key", c.id, t.stats.DLQCount)
-				return false
-			}
-			_, _, nat, _, err := keyspace.DecodeConsumerDLQKey(next.Key)
-			if err != nil {
-				r.err = err
-				return false
-			}
-			t.stats.OldestDLQAt = nat
-			nage, err := keyspace.ConsumerDLQAgeKey(c.id, nat, t.tenant)
-			if err != nil {
-				r.err = err
-				return false
-			}
-			r.cput(nage, []byte{})
-			c.dlqAge.insert(nage, []byte{})
-		}
+	age, err := keyspace.ConsumerDLQAgeKey(c.id, at, t.tenant)
+	if err != nil {
+		r.err = err
+		return d, false
+	}
+	r.cdel(age)
+	c.dlqAge.remove(age)
+	t.stats.OldestDLQAt = 0
+	if t.stats.DLQCount == 0 {
+		return d, true
+	}
+	next, found, ok := r.first(t.dlq)
+	if !ok {
+		return d, false
+	}
+	if !found {
+		r.err = fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no such key", c.id, t.stats.DLQCount)
+		return d, false
+	}
+	_, _, nat, _, err := keyspace.DecodeConsumerDLQKey(next.Key)
+	if err != nil {
+		r.err = err
+		return d, false
+	}
+	t.stats.OldestDLQAt = nat
+	nage, err := keyspace.ConsumerDLQAgeKey(c.id, nat, t.tenant)
+	if err != nil {
+		r.err = err
+		return d, false
+	}
+	r.cput(nage, []byte{})
+	c.dlqAge.insert(nage, []byte{})
+	return d, true
+}
+
+// dropDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
+// the value of kv, as leaveDLQ does, and the position of the event in the
+// Stream layer when nothing holds it any longer. The caller writes the
+// counts of c and of t.
+func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) bool {
+	d, ok := r.leaveDLQ(c, t, kv)
+	if !ok {
+		return false
 	}
 	free, ok := r.release(c, t, d.Event.Pos)
 	if !ok {
 		return false
 	}
-	r.putMeta(c)
-	r.putCStats(c, t)
-	if free {
-		return r.freePos(c, t, d.Event)
-	}
-	return true
+	return !free || r.freePos(c, t, d.Event)
 }
 
 // enforceDLQSize deletes the oldest events of the DLQ of c until it fits its
@@ -2204,7 +2243,17 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 		if !r.removeInflight(c, t, op.EventID, f) {
 			return nil
 		}
-		if c.workQueue {
+		switch {
+		case f.FromRedrive:
+			free, ok := r.release(c, t, f.Event.Pos)
+			if !ok {
+				return nil
+			}
+			r.putCStats(c, t)
+			if free && !r.freePos(c, t, f.Event) {
+				return nil
+			}
+		case c.workQueue:
 			st, ok := r.tenant(c.s, t.tenant)
 			if !ok {
 				return nil
@@ -2237,6 +2286,151 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 		return fmt.Errorf("a settlement has the action %d, which has no meaning", op.Action)
 	}
 	return nil
+}
+
+// dlqTenant returns the Consumer id of the Stream stream, with its state for
+// the tenant of has and tenant, for an operation on its DLQ. The request
+// was built in the catalog of the run, where the Consumer is. ok is false
+// when the run does not have what it needs, or the Consumer is not there.
+func (r *streamRun) dlqTenant(id uint64, stream logentry.StreamID, has bool, tenant string) (*runConsumer, *runCTenant, bool) {
+	c, ok := r.consumerOf(id, stream)
+	if !ok {
+		return nil, nil, false
+	}
+	if c == nil || c.sched.dropping {
+		r.err = fmt.Errorf("an operation on the DLQ of the consumer %d of the stream %d, which the catalog of the request does not have", id, stream)
+		return nil, nil, false
+	}
+	t, ok := r.ctenant(c, tenantOf(has, tenant))
+	return c, t, ok
+}
+
+// deadLetters returns the key and the value of each event items names in
+// the DLQ of t, a tenant of c, in the order of items, or an empty KeyValue
+// for an event that is not there. It reads every key before it returns, so
+// that a run that misses keys reads them all at once. ok is false when the
+// run does not have them.
+func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitrequest.DeadLetter) (kvs []commitrequest.KeyValue, ok bool) {
+	kvs = make([]commitrequest.KeyValue, len(items))
+	missing := false
+	for i, it := range items {
+		key, err := keyspace.ConsumerDLQKey(c.id, t.tenant, it.DeadLetteredAt, it.EventID)
+		if err != nil {
+			r.err = err
+			return nil, false
+		}
+		v, found, ok := r.lookup(key)
+		switch {
+		case !ok:
+			missing = true
+		case found:
+			kvs[i] = commitrequest.KeyValue{Key: key, Value: v}
+		}
+	}
+	return kvs, !missing
+}
+
+// redrive moves the events of op from the DLQ back to the events that wait
+// for a delivery, as one REDRIVE does. The events of op take one place after
+// every event of the tenant that waits for a delivery, in the order of seq
+// within it: the commit time at the queue_gen 1 when it is after the last
+// place of the tenant, and else the last place at the next queue_gen. So a
+// redriven event never has a queue_gen of 0, the queue_gen of the place of
+// an event that became visible. An event keeps holding its position and the
+// last reason of a NAK or a TERM, and its deliveries start again from 0.
+func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) {
+	c, t, ok := r.dlqTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
+	if !ok {
+		return
+	}
+	kvs, ok := r.deadLetters(c, t, op.Items)
+	if !ok {
+		return
+	}
+	pos := keyspace.ConsumerQueuePos{QueuedAt: r.now, Gen: 1}
+	if r.now <= t.stats.LastQueuedAt {
+		pos = keyspace.ConsumerQueuePos{QueuedAt: t.stats.LastQueuedAt, Gen: t.stats.LastQueueGen + 1}
+	}
+	t.stats.LastQueuedAt, t.stats.LastQueueGen = pos.QueuedAt, pos.Gen
+	for i, kv := range kvs {
+		if kv.Key == nil {
+			continue
+		}
+		d, ok := r.leaveDLQ(c, t, kv)
+		if !ok {
+			return
+		}
+		pos.Seq = d.Event.Seq
+		p := keyspace.ConsumerPending{
+			Event: d.Event, RedriveCount: d.RedriveCount + 1, FromRedrive: true, HasLastError: d.HasLastError, LastError: d.LastError,
+		}
+		if !r.queue(c, t, op.Items[i].EventID, pos, p) {
+			return
+		}
+		c.meta.RedrivenCount++
+	}
+	r.putMeta(c)
+	r.putCStats(c, t)
+}
+
+// deleteDLQ deletes the events of op from the DLQ, as one DELETE FROM
+// dead_letters() does, with the position of each event in the Stream layer
+// that nothing holds any longer.
+func (r *streamRun) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) {
+	c, t, ok := r.dlqTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
+	if !ok {
+		return
+	}
+	kvs, ok := r.deadLetters(c, t, op.Items)
+	if !ok || !r.prefetchFree(c, t, kvs) {
+		return
+	}
+	for _, kv := range kvs {
+		if kv.Key != nil && !r.dropDLQ(c, t, kv) {
+			return
+		}
+	}
+	r.putMeta(c)
+	r.putCStats(c, t)
+}
+
+// prefetchFree reads the keys that release and freePos read for the events
+// of the DLQ of t, a tenant of c, with the keys and the values of kvs: the
+// count of each position, and whether the Stream or another Consumer holds
+// it. It reads every key before it returns, as deadLetters does.
+func (r *streamRun) prefetchFree(c *runConsumer, t *runCTenant, kvs []commitrequest.KeyValue) bool {
+	missing := false
+	look := func(key []byte, err error) {
+		if err != nil {
+			r.err = err
+			return
+		}
+		if _, _, ok := r.lookup(key); !ok {
+			missing = true
+		}
+	}
+	for _, kv := range kvs {
+		if kv.Key == nil {
+			continue
+		}
+		d, err := keyspace.DecodeConsumerDeadLetter(kv.Value)
+		if err != nil {
+			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
+			return false
+		}
+		look(keyspace.ConsumerHeldPosKey(c.id, t.tenant, d.Event.Pos))
+		if c.workQueue {
+			continue
+		}
+		look(keyspace.StreamBySeqKey(uint64(c.s.id), t.tenant, d.Event.Seq))
+		for _, id := range r.set.Match(c.s.id, d.Event.Type) {
+			if id != c.id {
+				look(keyspace.ConsumerShardMetaKey(id), nil)
+				look(keyspace.ConsumerHeldPosKey(id, t.tenant, d.Event.Pos))
+			}
+		}
+	}
+	return r.err == nil && !missing
 }
 
 // unparkInPlan prevents an earlier decision in the same run from parking
@@ -2290,7 +2484,7 @@ func (c *runConsumer) hasUnusedDue() bool {
 // deliverPending delivers the event of t, a tenant of c, that waits for a
 // delivery with the key and the value of kv.
 func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) bool {
-	_, _, visibleAt, _, id, err := keyspace.DecodeConsumerPendingKey(kv.Key)
+	_, _, pos, id, err := keyspace.DecodeConsumerPendingKey(kv.Key)
 	if err != nil {
 		r.err = err
 		return false
@@ -2300,12 +2494,13 @@ func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, kv commitreque
 		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 		return false
 	}
-	if !r.removePending(c, t, kv.Key, visibleAt) {
+	if !r.removePending(c, t, kv.Key, pos.QueuedAt) {
 		return false
 	}
 	f := keyspace.ConsumerInflight{
 		Event: p.Event, DueAt: r.now + c.def.AckWaitMicros, AckWaitMicros: c.def.AckWaitMicros, DeliveredAt: r.now,
 		Token: randomUint64(), DeliverCount: 1, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive,
+		HasLastError: p.HasLastError, LastError: p.LastError,
 	}
 	if f.Event.HasOrderingKey {
 		lock, err := keyspace.ConsumerOrderingKey(c.id, t.tenant, f.Event.OrderingKey)
@@ -2373,16 +2568,21 @@ func (c *runConsumer) skipOf(part string) []byte {
 	return nil
 }
 
+// pendingAfterTimer reports whether the event that waits for a delivery
+// with the key key comes after the event of the retry timer tm, whose place
+// is its place by visible_at and seq.
 func pendingAfterTimer(key []byte, tm *timer) (bool, error) {
-	_, _, visAt, seq, id, err := keyspace.DecodeConsumerPendingKey(key)
+	_, _, pos, id, err := keyspace.DecodeConsumerPendingKey(key)
 	if err != nil {
 		return false, err
 	}
-	if visAt != tm.visibleAt {
-		return visAt > tm.visibleAt, nil
-	}
-	if seq != tm.seq {
-		return seq > tm.seq, nil
+	switch {
+	case pos.QueuedAt != tm.visibleAt:
+		return pos.QueuedAt > tm.visibleAt, nil
+	case pos.Gen != 0:
+		return true, nil
+	case pos.Seq != tm.seq:
+		return pos.Seq > tm.seq, nil
 	}
 	return bytes.Compare(id[:], tm.id[:]) > 0, nil
 }
@@ -2535,9 +2735,9 @@ const (
 )
 
 // pick delivers at most one event of tenant of c: the candidate with the
-// smallest (visible_at, seq) among its due redeliveries and, when both
-// in-process caps have room for a first delivery, its oldest pending event
-// whose ordering key is free.
+// smallest place among its due redeliveries and, when both in-process caps
+// have room for a first delivery, its first pending event whose ordering key
+// is free. A redelivery has the place of its event by visible_at and seq.
 func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byte) (res pickResult, nextSkip []byte, ok bool) {
 	t, ok := r.ctenant(c, tenant)
 	if !ok {
@@ -3478,7 +3678,7 @@ func (r *streamRun) backfillEntries(c *runConsumer, s *runStream, t *runTenant, 
 			missing = true
 			continue
 		}
-		pkey, err := keyspace.ConsumerPendingKey(c.id, ct.tenant, visibleAt, seq, v.EventID)
+		pkey, err := keyspace.ConsumerPendingKey(c.id, ct.tenant, keyspace.VisibleQueuePos(ev), v.EventID)
 		if err != nil {
 			r.err = err
 			return 0, nil, false
@@ -3583,7 +3783,9 @@ func (r *streamRun) detach(id uint64) (done bool) {
 
 // unclaim gives the events of t, a tenant of c, that wait for a delivery or
 // are in delivery or waiting for a redelivery back to the events of the
-// 'WORKQUEUE' Stream that no Consumer took, at most limit of them.
+// 'WORKQUEUE' Stream that no Consumer took, at most limit of them. An event
+// that came back from the DLQ left the Stream before: it releases its
+// position instead.
 func (r *streamRun) unclaim(c *runConsumer, t *runCTenant, limit int) (n int, ok bool) {
 	st, ok := r.tenant(c.s, t.tenant)
 	if !ok {
@@ -3599,8 +3801,9 @@ func (r *streamRun) unclaim(c *runConsumer, t *runCTenant, limit int) (n int, ok
 				break
 			}
 			var ev keyspace.ConsumerEvent
+			var redriven bool
 			if w == t.pending {
-				_, _, at, _, _, err := keyspace.DecodeConsumerPendingKey(kv.Key)
+				_, _, pos, _, err := keyspace.DecodeConsumerPendingKey(kv.Key)
 				if err != nil {
 					r.err = err
 					return 0, false
@@ -3610,8 +3813,8 @@ func (r *streamRun) unclaim(c *runConsumer, t *runCTenant, limit int) (n int, ok
 					r.err = err
 					return 0, false
 				}
-				ev = p.Event
-				if !r.removePending(c, t, kv.Key, at) {
+				ev, redriven = p.Event, p.FromRedrive
+				if !r.removePending(c, t, kv.Key, pos.QueuedAt) {
 					return 0, false
 				}
 			} else {
@@ -3625,12 +3828,21 @@ func (r *streamRun) unclaim(c *runConsumer, t *runCTenant, limit int) (n int, ok
 					r.err = err
 					return 0, false
 				}
-				ev = f.Event
+				ev, redriven = f.Event, f.FromRedrive
 				if !r.removeInflight(c, t, id, f) {
 					return 0, false
 				}
 			}
-			if !r.addUnmatched(c.s, st, ev.VisibleAt, ev.Seq) {
+			if redriven {
+				free, ok := r.release(c, t, ev.Pos)
+				if !ok {
+					return 0, false
+				}
+				r.putCStats(c, t)
+				if free && !r.freePos(c, t, ev) {
+					return 0, false
+				}
+			} else if !r.addUnmatched(c.s, st, ev.VisibleAt, ev.Seq) {
 				return 0, false
 			}
 			n++

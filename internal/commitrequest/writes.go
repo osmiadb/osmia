@@ -16,7 +16,8 @@ const (
 )
 
 // A transaction counts in its writes what the entry of its commit writes for
-// each of its CANCELs and settlements: the key and the value of each put,
+// each of its CANCELs, settlements, REDRIVEs, and deletions from a DLQ: the
+// key and the value of each put,
 // the key of each delete, and, for the positions that the Stream layer
 // deletes, StreamDeleteBytes. The Adjudicator decides what such an operation
 // writes on the state of the commit, which the transaction does not know, so
@@ -48,6 +49,7 @@ var (
 	maxDeadLetterBytes = len(keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{
 		Event: largestEvent, Reason: keyspace.DeadLetterTerm, HasLastError: true, LastError: longestReason,
 	}))
+	maxPendingBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent, FromRedrive: true, HasLastError: true, LastError: longestReason}))
 	consumerMetaBytes  = len(keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{}))
 	consumerStatsBytes = len(keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{}))
 	consumerTimeBytes  = len(keyspace.EncodeConsumerTimeValue(0))
@@ -208,5 +210,70 @@ func (c StreamCancel) MaxWrites() (int, error) {
 	b.add(lowest, nil)
 	b.n += part
 	b.n += StreamDeleteBytes
+	return b.n, b.err
+}
+
+// dlqBound returns the bound of what the entry of a request writes for the
+// removal of the events items from the DLQ of the Consumer c, of the tenant
+// with the ID id, or with no tenant when has is false, for the caller to add
+// to: for each event, the deletion of its key, of its key by event ID, and
+// of the key of the oldest event of the DLQ of the tenant, which the next
+// event replaces; and once, the key of the oldest event that remains, the
+// counts of the tenant, and the state of the Consumer on the shard. It
+// returns the tenant too, and part, the size of the tenant in a key.
+func dlqBound(c uint64, has bool, id string, items []DeadLetter) (b writeBound, tenant keyspace.Tenant, part int) {
+	tenant, part, err := tenantPart(has, id)
+	if err != nil {
+		return writeBound{err: err}, tenant, 0
+	}
+	for _, it := range items {
+		b.add(keyspace.ConsumerDLQKey(c, tenant, it.DeadLetteredAt, it.EventID))
+		b.add(keyspace.ConsumerDLQByIDKey(c, tenant, it.EventID))
+		b.add(keyspace.ConsumerDLQAgeKey(c, it.DeadLetteredAt, tenant))
+	}
+	b.add(keyspace.ConsumerDLQAgeKey(c, 0, tenant))
+	b.add(keyspace.ConsumerTenantStatsKey(c, tenant))
+	b.n += consumerStatsBytes
+	b.add(keyspace.ConsumerShardMetaKey(c), nil)
+	b.n += consumerMetaBytes
+	return b, tenant, part
+}
+
+// MaxWrites returns the most bytes that the entry of a request writes for
+// the REDRIVE r, as a transaction counts its writes. It fails when a key
+// cannot hold the tenant of r. Each event leaves the DLQ, as dlqBound
+// counts, and waits for a delivery: the entry puts its key and its record,
+// which counts the largest event and the longest reason. The event keeps
+// the position that it holds in the Stream layer, so the REDRIVE writes no
+// key of the held positions.
+func (r ConsumerRedrive) MaxWrites() (int, error) {
+	b, tenant, _ := dlqBound(r.Consumer, r.HasTenant, r.Tenant, r.Items)
+	for _, it := range r.Items {
+		b.add(keyspace.ConsumerPendingKey(r.Consumer, tenant, keyspace.ConsumerQueuePos{}, it.EventID))
+		b.n += maxPendingBytes
+	}
+	return b.n, b.err
+}
+
+// MaxWrites returns the most bytes that the entry of a request writes for
+// the deletion d of events from a DLQ, as a transaction counts its writes.
+// It fails when a key cannot hold the tenant of d. Each event leaves the
+// DLQ, as dlqBound counts, and the DLQ holds its position for one event
+// less: the entry writes the count of the position, and deletes the key of
+// the lowest held position of the tenant, which the next position replaces
+// once at the end, with the tenant as its value. The Stream layer deletes
+// the position when nothing else holds it, and the positions of the events
+// count as one range each.
+func (d ConsumerDeleteDLQ) MaxWrites() (int, error) {
+	b, tenant, part := dlqBound(d.Consumer, d.HasTenant, d.Tenant, d.Items)
+	held := keyspace.StreamShardMinPosKey(uint64(d.Stream), 0, keyspace.StreamOwnerConsumer(d.Consumer))
+	for range d.Items {
+		b.add(keyspace.ConsumerHeldPosKey(d.Consumer, tenant, 0))
+		b.n += consumerHeldBytes
+		b.add(held, nil)
+		b.n += StreamDeleteBytes
+	}
+	b.add(held, nil)
+	b.n += part
 	return b.n, b.err
 }

@@ -2,6 +2,7 @@ package plan
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -121,5 +122,112 @@ func TestAQueryOfDeadLettersWithoutATenantPinsOne(t *testing.T) {
 	}
 	if len(Reads(Build(s.Statement))) != 0 {
 		t.Errorf("%s has the reads %v, want none, as EXPLAIN shows none", sql, Reads(Build(s.Statement)))
+	}
+}
+
+// dlqWriteOf binds the statement sql of a transaction with the tenant ID tn
+// on the DLQ of w, and returns its plan.
+func dlqWriteOf(t *testing.T, tn tenant.ID, sql string) (Plan, error) {
+	t.Helper()
+	p, perr := syntax.Parse(sql)
+	if perr != nil {
+		t.Fatalf("parse %q: %v", sql, perr)
+	}
+	c := oneConsumer{oneStream{catalog.NewStream(40)}, &catalog.Consumer{ID: 41, Stream: 40, Filter: "#"}}
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn})
+	if err != nil {
+		return nil, err
+	}
+	return Build(s.Statement), nil
+}
+
+// A REDRIVE and a DELETE FROM dead_letters() read the DLQ of the tenant of
+// the transaction in the order of its keys, from the bounds that the terms of
+// WHERE give dead_lettered_at with a value fixed for the statement. Their
+// subqueries are subqueries of the statement, whose reads EXPLAIN shows,
+// and the DLQ itself has no read there.
+func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
+	tn, err := tenant.Of(types.StringValue("acme"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		sql             string
+		lower, upper    int
+		subqueries      int
+		reads, redrive  bool
+		limit, returned bool
+	}{
+		{sql: "REDRIVE CONSUMER w", redrive: true},
+		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at >= ? AND dead_lettered_at < ? LIMIT 5", lower: 1, upper: 1, redrive: true, limit: true},
+		{sql: "REDRIVE CONSUMER public.w WHERE dead_lettered_at BETWEEN ? AND ? AND type = 'x'", lower: 1, upper: 1, redrive: true},
+		{sql: "REDRIVE CONSUMER w WHERE ? = dead_lettered_at", lower: 1, upper: 1, redrive: true},
+		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at > emitted_at OR dead_lettered_at < ?", redrive: true},
+		{sql: "REDRIVE CONSUMER w WHERE type IN (SELECT type FROM ev WHERE seq = 1)", subqueries: 1, reads: true, redrive: true},
+		{sql: "DELETE FROM dead_letters(w) WHERE dead_lettered_at <= ? LIMIT ? RETURNING type", upper: 1, limit: true, returned: true},
+		{sql: "DELETE FROM dead_letters(w) WHERE EXISTS (SELECT 1 FROM ev WHERE ev.seq = dead_letters.seq)", subqueries: 1, reads: true},
+	} {
+		p, err := dlqWriteOf(t, tn, c.sql)
+		if err != nil {
+			t.Errorf("%s: %v", c.sql, err)
+			continue
+		}
+		var m DeadLetterMatch
+		returned := false
+		switch p := p.(type) {
+		case *RedriveConsumer:
+			m = p.DeadLetterMatch
+		case *DeleteDeadLetters:
+			m, returned = p.DeadLetterMatch, p.Items != nil
+		}
+		_, redrive := p.(*RedriveConsumer)
+		if redrive != c.redrive || len(m.Lower) != c.lower || len(m.Upper) != c.upper || (m.Limit != nil) != c.limit || returned != c.returned {
+			t.Errorf("%s: the plan %T has %d lower and %d upper bounds, the LIMIT %v, and RETURNING %v", c.sql, p, len(m.Lower), len(m.Upper), m.Limit, returned)
+		}
+		if id, has := m.Source.Tenant.Get(); !has || id != "acme" || m.Source.Every || m.Source.Consumer.ID != 41 {
+			t.Errorf("%s: the plan reads the DLQ %+v, want the DLQ of w for the tenant acme", c.sql, m.Source)
+		}
+		if got := len(Subqueries(p)); got != c.subqueries {
+			t.Errorf("%s: the plan has %d subqueries, want %d", c.sql, got, c.subqueries)
+		}
+		if reads := Reads(p); (len(reads) > 0) != c.reads {
+			t.Errorf("%s: EXPLAIN shows the reads %v", c.sql, reads)
+		}
+	}
+}
+
+// The argument of DELETE FROM dead_letters() is the name of a Consumer, with
+// or without its namespace: an expression fails with TYPE_MISMATCH. WHERE
+// takes BOOL, and LIMIT takes INT64. RETURNING names its columns as the
+// items of a SELECT do.
+func TestAWriteOfTheDLQRefusesPartsOfAnotherKind(t *testing.T) {
+	for _, c := range []struct {
+		sql    string
+		reason reasons.Error
+	}{
+		{"DELETE FROM dead_letters(1)", reasons.TypeMismatch},
+		{"DELETE FROM dead_letters(a.b.c)", reasons.TypeMismatch},
+		{"DELETE FROM dead_letters(lower('w'))", reasons.TypeMismatch},
+		{"REDRIVE CONSUMER w WHERE type", reasons.TypeMismatch},
+		{"REDRIVE CONSUMER w LIMIT 'x'", reasons.TypeMismatch},
+		{"DELETE FROM dead_letters(w) LIMIT TRUE", reasons.TypeMismatch},
+		{"REDRIVE CONSUMER ev", reasons.ObjectNotFound},
+		{"DELETE FROM dead_letters(other.w)", reasons.ObjectNotFound},
+	} {
+		_, err := dlqWriteOf(t, tenant.ID{}, c.sql)
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != c.reason {
+			t.Errorf("%s: %v, want %s", c.sql, err, c.reason.Reason())
+		}
+	}
+	p, err := dlqWriteOf(t, tenant.ID{}, "DELETE FROM dead_letters(w) RETURNING type, dead_lettered_at AS at, redrive_count + 1 AS n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, col := range p.(*DeleteDeadLetters).Columns {
+		names = append(names, col.Name+" "+col.Type.String())
+	}
+	if want := []string{"type STRING", "at TIMESTAMP", "n UINT64"}; !slices.Equal(names, want) {
+		t.Errorf("the columns of RETURNING are %q, want %q", names, want)
 	}
 }

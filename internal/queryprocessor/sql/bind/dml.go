@@ -219,9 +219,6 @@ func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]in
 
 // bindDelete binds DELETE FROM <table> [WHERE <condition>].
 func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
-	if s.DeadLetters != nil {
-		return nil, notBuilt("this server does not run DELETE FROM dead_letters(...)")
-	}
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err

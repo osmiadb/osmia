@@ -86,10 +86,8 @@ func (b *binder) bindUpdateAccess(s *syntax.Update) (Statement, error) {
 }
 
 func (b *binder) bindDeleteAccess(s *syntax.Delete) (Statement, error) {
-	if s.DeadLetters == nil {
-		if err := b.checkTableWriteTarget(s.Table); err != nil {
-			return nil, err
-		}
+	if err := b.checkTableWriteTarget(s.Table); err != nil {
+		return nil, err
 	}
 	return b.bindDelete(s)
 }

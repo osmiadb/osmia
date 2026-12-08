@@ -29,8 +29,9 @@ type ConsumerTotals struct {
 	// of their sizes.
 	DLQCount, DLQBytes uint64
 	// DroppedUnconsumedCount and DLQDroppedCount count the events that the
-	// limits of the Stream and of the DLQ removed.
-	DroppedUnconsumedCount, DLQDroppedCount uint64
+	// limits of the Stream and of the DLQ removed, and RedrivenCount the
+	// events that REDRIVE moved back from the DLQ.
+	DroppedUnconsumedCount, DLQDroppedCount, RedrivenCount uint64
 }
 
 // ReadConsumerTotals reads with look the counts of the Consumer id on the
@@ -53,6 +54,7 @@ func ReadConsumerTotals(look Look, acct *account.Statement, id catalog.ObjectID)
 		t.DLQBytes += m.ShardDLQBytes
 		t.DroppedUnconsumedCount += m.DroppedUnconsumedCount
 		t.DLQDroppedCount += m.DLQDroppedCount
+		t.RedrivenCount += m.RedrivenCount
 		return nil
 	})
 	return t, err

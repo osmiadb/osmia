@@ -371,6 +371,10 @@ func opStream(op commitrequest.StreamOp) logentry.StreamID {
 		return op.Stream
 	case commitrequest.ConsumerBackfill:
 		return op.Stream
+	case commitrequest.ConsumerRedrive:
+		return op.Stream
+	case commitrequest.ConsumerDeleteDLQ:
+		return op.Stream
 	}
 	return 0
 }
@@ -474,8 +478,12 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 				return fmt.Errorf("stream operation %d of %d settles with a delay that a NAK cannot have", i, len(req.StreamOps))
 			}
 		case commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill:
+		case commitrequest.ConsumerRedrive:
+			tenant = tenantOf(op.HasTenant, op.Tenant)
+		case commitrequest.ConsumerDeleteDLQ:
+			tenant = tenantOf(op.HasTenant, op.Tenant)
 		default:
-			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, and ConsumerBackfill", i, len(req.StreamOps), op)
+			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, and ConsumerDeleteDLQ", i, len(req.StreamOps), op)
 		}
 		if _, alone := consumerOp(op); alone && (len(req.StreamOps) > 1 || len(req.Mutations) > 0 || len(req.Marks) > 0) {
 			return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", i, len(req.StreamOps), op)
@@ -587,9 +595,28 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 			if id, ok := consumerOp(op); ok {
 				l.wantPoint(keyspace.ConsumerShardMetaKey(id))
 			}
+		case commitrequest.ConsumerRedrive:
+			wantDLQ(l, op.Consumer, tenantOf(op.HasTenant, op.Tenant), op.Items)
+		case commitrequest.ConsumerDeleteDLQ:
+			wantDLQ(l, op.Consumer, tenantOf(op.HasTenant, op.Tenant), op.Items)
 		}
 	}
 	return l
+}
+
+// wantDLQ adds to l what an operation on the events items of the DLQ of the
+// Consumer c for the tenant reads first: the state of the Consumer on the
+// shard, the counts of the tenant, and the key of each event.
+func wantDLQ(l *streamLoads, c uint64, tenant keyspace.Tenant, items []commitrequest.DeadLetter) {
+	l.wantPoint(keyspace.ConsumerShardMetaKey(c))
+	if key, err := keyspace.ConsumerTenantStatsKey(c, tenant); err == nil {
+		l.wantPoint(key)
+	}
+	for _, it := range items {
+		if key, err := keyspace.ConsumerDLQKey(c, tenant, it.DeadLetteredAt, it.EventID); err == nil {
+			l.wantPoint(key)
+		}
+	}
 }
 
 // droppedConsumers returns the Consumers whose state on the shard the
@@ -2156,6 +2183,10 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 			r.expireConsumer(op)
 		case commitrequest.ConsumerBackfill:
 			r.backfill(op)
+		case commitrequest.ConsumerRedrive:
+			r.redrive(op)
+		case commitrequest.ConsumerDeleteDLQ:
+			r.deleteDLQ(op)
 		}
 		if err != nil {
 			return nil, err

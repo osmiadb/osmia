@@ -56,3 +56,93 @@ func (b *binder) bindSettle(s *syntax.Settle) (Statement, error) {
 	}
 	return out, nil
 }
+
+// DeadLetterMatch is what a REDRIVE and a DELETE FROM dead_letters() take
+// from the DLQ of a Consumer: the events of the tenant of the transaction,
+// or the events with no tenant, for which Where holds, in the order of
+// dead_lettered_at and then of event_id, and at most Limit of them. Where
+// reads the columns of access.DeadLetterColumns.
+type DeadLetterMatch struct {
+	Source DeadLetters
+	// Where is the condition of WHERE, and Limit the expression of LIMIT,
+	// of the type INT64. Each is nil when the statement does not have it.
+	Where *Expr
+	Limit *Expr
+}
+
+// RedriveConsumer is a REDRIVE CONSUMER, which moves the events that it
+// matches back to the events that wait for a delivery at the commit.
+type RedriveConsumer struct {
+	Nested
+	DeadLetterMatch
+}
+
+// DeleteDeadLetters is a DELETE FROM dead_letters(), which deletes the
+// events that it matches from the DLQ at the commit. Returning reads the
+// columns of each event.
+type DeleteDeadLetters struct {
+	Nested
+	DeadLetterMatch
+	Returning
+}
+
+func (*RedriveConsumer) bound()   {}
+func (*DeleteDeadLetters) bound() {}
+
+// bindRedrive binds REDRIVE CONSUMER <consumer> [WHERE <condition>] [LIMIT
+// <n>].
+func (b *binder) bindRedrive(s *syntax.RedriveConsumer) (Statement, error) {
+	m, _, err := b.deadLetterMatch(s.Consumer, s.Consumer.Pos(), s.Where, s.Limit)
+	if err != nil {
+		return nil, err
+	}
+	return &RedriveConsumer{DeadLetterMatch: m}, nil
+}
+
+// bindDeleteDeadLetters binds DELETE FROM dead_letters(<consumer>) [WHERE
+// <condition>] [LIMIT <n>] [RETURNING <item>, ...]. The argument is the name
+// of a Consumer, as in the dead_letters() of FROM: an expression fails with
+// TYPE_MISMATCH.
+func (b *binder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) {
+	ref, ok := s.DeadLetters.(*syntax.ColumnRef)
+	if !ok || len(ref.Parts) > 2 {
+		return nil, mismatch(s.DeadLetters.Pos(), "DELETE FROM dead_letters() takes the name of a consumer, not an expression")
+	}
+	name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
+	if len(ref.Parts) == 2 {
+		name.Schema = ref.Parts[0]
+	}
+	m, sc, err := b.deadLetterMatch(name, s.DeadLetters.Pos(), s.Where, s.Limit)
+	if err != nil {
+		return nil, err
+	}
+	ret, err := b.returningIn(s.Returning, sc)
+	if err != nil {
+		return nil, err
+	}
+	return &DeleteDeadLetters{DeadLetterMatch: m, Returning: ret}, nil
+}
+
+// deadLetterMatch binds the DLQ of the Consumer name, written at the offset
+// pos, with the WHERE where and the LIMIT limit of a statement that writes
+// it, and returns the scope of its events.
+func (b *binder) deadLetterMatch(name *syntax.ObjectName, pos int, where, limit syntax.Expr) (DeadLetterMatch, *scope, error) {
+	src, err := b.deadLetters(name, pos)
+	if err != nil {
+		return DeadLetterMatch{}, nil, err
+	}
+	sc := newScope(nil)
+	if err := sc.add(deadLetterRelation("dead_letters", pos), pos); err != nil {
+		return DeadLetterMatch{}, nil, err
+	}
+	m := DeadLetterMatch{Source: *src}
+	if where != nil {
+		if m.Where, err = b.condition(where, sc, "WHERE"); err != nil {
+			return DeadLetterMatch{}, nil, err
+		}
+	}
+	if m.Limit, err = b.count(limit); err != nil {
+		return DeadLetterMatch{}, nil, err
+	}
+	return m, sc, nil
+}

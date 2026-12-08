@@ -213,6 +213,7 @@ type tenantState struct {
 	stats    keyspace.ConsumerTenantStats
 	hasStats bool
 	pending  map[[16]byte]keyspace.ConsumerPending
+	places   map[[16]byte]keyspace.ConsumerQueuePos
 	inflight map[[16]byte]keyspace.ConsumerInflight
 	timers   map[[16]byte]int64
 	locks    map[string][16]byte
@@ -225,7 +226,7 @@ type tenantState struct {
 func (s *consumerState) tenant(part []byte) *tenantState {
 	t, ok := s.tenants[string(part)]
 	if !ok {
-		t = &tenantState{pending: map[[16]byte]keyspace.ConsumerPending{}, inflight: map[[16]byte]keyspace.ConsumerInflight{}, timers: map[[16]byte]int64{},
+		t = &tenantState{pending: map[[16]byte]keyspace.ConsumerPending{}, places: map[[16]byte]keyspace.ConsumerQueuePos{}, inflight: map[[16]byte]keyspace.ConsumerInflight{}, timers: map[[16]byte]int64{},
 			locks: map[string][16]byte{}, dlq: map[[16]byte]keyspace.ConsumerDeadLetter{}, dlqByID: map[[16]byte]int64{}, dlqAt: map[[16]byte]int64{}, held: map[uint64]uint64{}}
 		s.tenants[string(part)] = t
 	}
@@ -274,8 +275,9 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 			ts.stats, err = keyspace.DecodeConsumerTenantStats(v)
 			ts.hasStats = true
 		case 0x02:
-			_, _, _, _, id, derr := keyspace.DecodeConsumerPendingKey(key)
+			_, _, pos, id, derr := keyspace.DecodeConsumerPendingKey(key)
 			must(derr)
+			st.tenant(part).places[id] = pos
 			st.tenant(part).pending[id], err = keyspace.DecodeConsumerPending(v)
 		case 0x03:
 			_, _, id, derr := keyspace.DecodeConsumerInflightKey(key)
@@ -320,8 +322,12 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 // checkConsumer checks the rules of the state of the Consumer c: the counts
 // of each tenant and of the shard are the numbers of its keys, each event
 // in process has one deadline and holds its ordering key, no ordering key
-// has two events in process, and the keys of the oldest events of the DLQ
-// and of the lowest held positions name the tenants with a DLQ.
+// has two events in process, the events in the DLQ and the events that came
+// back from it hold their positions, an event that waits for a delivery has
+// its place by visible_at and seq when it did not come back from the DLQ
+// and a queue_gen above 0 when it did, no place is after the last place of the
+// tenant, and the keys of the oldest events of the DLQ and of the lowest
+// held positions name the tenants with a DLQ or a held position.
 func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 	t.Helper()
 	st := e.readConsumer(t, c)
@@ -339,9 +345,25 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			t.Fatalf("consumer %d part %x: the counts %+v of a tenant do not count its %d pending, %d in process, %d locks, and %d in the DLQ", c.ID, part, stats, len(ts.pending), len(ts.inflight), len(ts.locks), len(ts.dlq))
 		}
 		oldest := int64(0)
-		for _, p := range ts.pending {
-			if oldest == 0 || p.Event.VisibleAt < oldest {
-				oldest = p.Event.VisibleAt
+		heldWant := map[uint64]uint64{}
+		for id, p := range ts.pending {
+			pos := ts.places[id]
+			if oldest == 0 || pos.QueuedAt < oldest {
+				oldest = pos.QueuedAt
+			}
+			if pos.Seq != p.Event.Seq || (pos.Gen != 0) != p.FromRedrive || (!p.FromRedrive && pos != keyspace.VisibleQueuePos(p.Event)) {
+				t.Fatalf("consumer %d: an event that waits for a delivery, from the DLQ %v, has the place %+v and visible_at %d", c.ID, p.FromRedrive, pos, p.Event.VisibleAt)
+			}
+			if pos.QueuedAt > stats.LastQueuedAt || (pos.QueuedAt == stats.LastQueuedAt && pos.Gen > stats.LastQueueGen) {
+				t.Fatalf("consumer %d: an event that waits for a delivery has the place %+v, after the last place %d, %d", c.ID, pos, stats.LastQueuedAt, stats.LastQueueGen)
+			}
+			if p.FromRedrive {
+				heldWant[p.Event.Pos]++
+			}
+		}
+		for _, f := range ts.inflight {
+			if f.FromRedrive {
+				heldWant[f.Event.Pos]++
 			}
 		}
 		if stats.OldestPendingAt != oldest {
@@ -372,7 +394,6 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			t.Fatalf("consumer %d: %d ordering keys are held by %d events in process", c.ID, len(ts.locks), len(keysHeld))
 		}
 		var bytesOf uint64
-		heldWant := map[uint64]uint64{}
 		oldestDLQ := int64(0)
 		for id, d := range ts.dlq {
 			bytesOf += uint64(d.Event.Size)
@@ -384,8 +405,12 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 				oldestDLQ = ts.dlqAt[id]
 			}
 		}
-		if stats.DLQBytes != bytesOf || !maps.Equal(heldWant, ts.held) || len(ts.dlqByID) != len(ts.dlq) {
-			t.Fatalf("consumer %d: the DLQ of a tenant has %d bytes and the positions %v, and the state says %d bytes and %v", c.ID, bytesOf, heldWant, stats.DLQBytes, ts.held)
+		heldCount := uint64(0)
+		for _, n := range heldWant {
+			heldCount += n
+		}
+		if stats.DLQBytes != bytesOf || !maps.Equal(heldWant, ts.held) || stats.HeldCount != heldCount || len(ts.dlqByID) != len(ts.dlq) {
+			t.Fatalf("consumer %d: the DLQ of a tenant has %d bytes and its events hold the positions %v, and the state says %d bytes, %v, and %d events", c.ID, bytesOf, heldWant, stats.DLQBytes, ts.held, stats.HeldCount)
 		}
 		if stats.OldestDLQAt != oldestDLQ {
 			t.Fatalf("consumer %d: the oldest event of the DLQ of a tenant is at %d, and the counts say %d", c.ID, oldestDLQ, stats.OldestDLQAt)
@@ -1389,7 +1414,7 @@ func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, now int64, op c
 		tn = keyspace.ForTenant(op.Event.Tenant)
 	}
 	visAt := em.VisibleAt.UnixMicro()
-	pkey, err := keyspace.ConsumerPendingKey(consumerID, tn, visAt, em.Seq, op.Event.EventID)
+	pkey, err := keyspace.ConsumerPendingKey(consumerID, tn, keyspace.ConsumerQueuePos{QueuedAt: visAt, Seq: em.Seq}, op.Event.EventID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1990,5 +2015,307 @@ func TestTheSchedulerModelInvariantsHold(t *testing.T) {
 		t.Run(fmt.Sprint(tc.seed), func(t *testing.T) {
 			runSchedulerModel(t, tc)
 		})
+	}
+}
+
+// dlqItems returns the items of the events ds in the DLQ of the Consumer c,
+// as the state holds them. Each event is of the tenant of ds[0].
+func (e *consumerEnv) dlqItems(t *testing.T, c Consumer, ds ...commitrequest.Delivery) []commitrequest.DeadLetter {
+	t.Helper()
+	part, err := keyspace.EncodeStreamTenantPart(tenantOf(ds[0].HasTenant, ds[0].Tenant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := e.readConsumer(t, c).tenants[string(part)]
+	var out []commitrequest.DeadLetter
+	for _, d := range ds {
+		at, ok := ts.dlqAt[d.EventID]
+		if !ok {
+			t.Fatalf("consumer %d: the event %x is not in the DLQ", c.ID, d.EventID)
+		}
+		out = append(out, commitrequest.DeadLetter{DeadLetteredAt: at, EventID: d.EventID})
+	}
+	return out
+}
+
+// redriveOf returns the REDRIVE of the events ds from the DLQ of c.
+func (e *consumerEnv) redriveOf(t *testing.T, c Consumer, ds ...commitrequest.Delivery) commitrequest.ConsumerRedrive {
+	t.Helper()
+	return commitrequest.ConsumerRedrive{Stream: c.Stream, Consumer: c.ID, HasTenant: ds[0].HasTenant, Tenant: ds[0].Tenant, Items: e.dlqItems(t, c, ds...)}
+}
+
+// deleteOf returns the deletion of the events ds from the DLQ of c.
+func (e *consumerEnv) deleteOf(t *testing.T, c Consumer, ds ...commitrequest.Delivery) commitrequest.ConsumerDeleteDLQ {
+	t.Helper()
+	return commitrequest.ConsumerDeleteDLQ{Stream: c.Stream, Consumer: c.ID, HasTenant: ds[0].HasTenant, Tenant: ds[0].Tenant, Items: e.dlqItems(t, c, ds...)}
+}
+
+// settleAll settles each delivery of ds with the action, in their order.
+func (e *consumerEnv) settleAll(t *testing.T, c Consumer, action commitrequest.SettleAction, ds ...commitrequest.Delivery) {
+	t.Helper()
+	for _, d := range ds {
+		if err := e.settle(t, c, d, action, 0, action == commitrequest.SettleNak); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// deletedPositions returns the positions of the Stream that the Stream
+// layer deleted.
+func (e *consumerEnv) deletedPositions(stream logentry.StreamID) map[uint64]bool {
+	e.cs.mu.Lock()
+	defer e.cs.mu.Unlock()
+	e.cs.applyLocked()
+	return maps.Clone(e.cs.streams[stream].deleted)
+}
+
+// The events of a REDRIVE wait after every event that waited before it, in
+// the order of their sequence numbers within one REDRIVE, and the REDRIVEs
+// of one request in their order: with a stopped clock, where they share the
+// microsecond of the events before them, and with a clock that moves. A
+// redriven event starts its deliveries again from 1, and counts its
+// redrives.
+func TestARedriveQueuesItsEventsAfterTheWaitingEvents(t *testing.T) {
+	for _, stopped := range []bool{true, false} {
+		c := testConsumer(10, 1)
+		e := newConsumerEnv(newTestSet().add(c, "#"))
+		tick := func() {
+			if !stopped {
+				e.clk.add(time.Second)
+			}
+		}
+		first := []commitrequest.StreamOp{e.event(1, "a", "e", ""), e.event(1, "a", "e", ""), e.event(1, "a", "e", "")}
+		e.mustCommit(t, first...)
+		ds := e.deliver(t, c, 3)
+		if len(ds) != 3 {
+			t.Fatalf("got %d deliveries, want 3", len(ds))
+		}
+		tick()
+		e.settleAll(t, c, commitrequest.SettleTerm, ds...)
+		tick()
+		later := []commitrequest.StreamEmit{e.event(1, "a", "e", ""), e.event(1, "a", "e", "")}
+		e.mustCommit(t, later[0], later[1])
+		tick()
+		e.mustCommit(t, e.redriveOf(t, c, ds[2]), e.redriveOf(t, c, ds[1], ds[0]))
+		st := e.checkConsumer(t, c)
+		if st.meta.RedrivenCount != 3 || st.meta.ShardDLQCount != 0 {
+			t.Fatalf("stopped %v: after the REDRIVEs the counts are %+v, want 3 redriven and an empty DLQ", stopped, st.meta)
+		}
+		got := e.deliver(t, c, 10)
+		want := [][16]byte{later[0].Event.EventID, later[1].Event.EventID, ds[2].EventID, ds[0].EventID, ds[1].EventID}
+		if len(got) != len(want) {
+			t.Fatalf("stopped %v: got %d deliveries, want %d", stopped, len(got), len(want))
+		}
+		for i, d := range got {
+			redriven := i >= 2
+			if d.EventID != want[i] || d.DeliverCount != 1 || (d.RedriveCount == 1) != redriven {
+				t.Fatalf("stopped %v: delivery %d is %x with %d deliveries and %d redrives, want %x", stopped, i, d.EventID, d.DeliverCount, d.RedriveCount, want[i])
+			}
+		}
+		e.settleAll(t, c, commitrequest.SettleAck, got...)
+		if st := e.checkConsumer(t, c); len(st.tenants) != 0 || len(st.owners) != 0 {
+			t.Fatalf("stopped %v: after the ACKs the state has %d tenants and %d owner keys, want none", stopped, len(st.tenants), len(st.owners))
+		}
+	}
+}
+
+// A redriven event holds its position until it is settled: the deletion of
+// the event by max_age keeps its state and its position, whether it waits
+// for a delivery or is in delivery, a move to the DLQ and back keeps one
+// hold, and its ACK deletes the position.
+func TestARedrivenEventHoldsItsPositionUntilItIsSettled(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.AckWaitMicros = (2 * time.Hour).Microseconds()
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", "k"), e.event(1, "a", "e", ""))
+	ds := e.deliver(t, c, 2)
+	e.settleAll(t, c, commitrequest.SettleTerm, ds...)
+	e.mustCommit(t, e.redriveOf(t, c, ds...))
+	e.checkConsumer(t, c)
+	inflight := e.deliver(t, c, 1)
+	if len(inflight) != 1 || inflight[0].EventID != ds[0].EventID {
+		t.Fatalf("the delivery after the REDRIVE = %+v, want the first event", inflight)
+	}
+	e.clk.add(time.Hour)
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	st := e.checkConsumer(t, c)
+	if deleted := e.deletedPositions(1); st.meta.DroppedUnconsumedCount != 0 || deleted[ds[0].Pos] || deleted[ds[1].Pos] {
+		t.Fatalf("max_age dropped the redriven events: counts %+v, deleted %v", st.meta, deleted)
+	}
+	e.settleAll(t, c, commitrequest.SettleAck, inflight[0])
+	if !e.deletedPositions(1)[ds[0].Pos] {
+		t.Fatal("the ACK of the redriven event in delivery kept its position")
+	}
+	again := e.deliver(t, c, 1)
+	if len(again) != 1 || again[0].Pos != ds[1].Pos || again[0].RedriveCount != 1 {
+		t.Fatalf("the delivery after max_age = %+v, want the redriven event that waited", again)
+	}
+	e.settleAll(t, c, commitrequest.SettleNak, again[0])
+	retry := e.deliver(t, c, 1)
+	if len(retry) != 1 || retry[0].DeliverCount != 2 {
+		t.Fatalf("the redelivery = %+v, want the second delivery", retry)
+	}
+	e.settleAll(t, c, commitrequest.SettleTerm, retry[0])
+	e.checkConsumer(t, c)
+	e.mustCommit(t, e.redriveOf(t, c, retry[0]))
+	last := e.deliver(t, c, 1)
+	if len(last) != 1 || last[0].RedriveCount != 2 || last[0].DeliverCount != 1 {
+		t.Fatalf("the delivery after the second REDRIVE = %+v, want 2 redrives and 1 delivery", last)
+	}
+	e.settleAll(t, c, commitrequest.SettleAck, last[0])
+	if !e.deletedPositions(1)[ds[1].Pos] {
+		t.Fatal("the ACK of the redriven event kept its position")
+	}
+	if st := e.checkConsumer(t, c); len(st.tenants) != 0 {
+		t.Fatalf("after the ACKs the state has %d tenants, want none", len(st.tenants))
+	}
+}
+
+// On a 'WORKQUEUE' Stream, a redriven event left the Stream at its first move
+// to the DLQ: an ACK deletes its position, a second TERM moves it to the DLQ
+// again, and the drop of the Consumer deletes its position instead of
+// giving it back to the events that no Consumer took.
+func TestARedrivenEventOfAWorkQueueIsNotInTheStream(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.Start = ConsumerStartEarliest
+	set := newTestSet()
+	set.workQueue[1] = true
+	e := newConsumerEnv(set.add(c, "#"))
+	e.mustCommit(t, e.event(1, "", "e", ""), e.event(1, "", "e", ""))
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	ds := e.deliver(t, c, 2)
+	e.settleAll(t, c, commitrequest.SettleTerm, ds...)
+	e.mustCommit(t, e.redriveOf(t, c, ds...))
+	again := e.deliver(t, c, 2)
+	if len(again) != 2 {
+		t.Fatalf("got %d deliveries after the REDRIVE, want 2", len(again))
+	}
+	e.settleAll(t, c, commitrequest.SettleAck, again[0])
+	e.settleAll(t, c, commitrequest.SettleTerm, again[1])
+	if deleted := e.deletedPositions(1); !deleted[again[0].Pos] || deleted[again[1].Pos] {
+		t.Fatalf("the deleted positions are %v, want the position of the ACK alone", deleted)
+	}
+	e.checkConsumer(t, c)
+	e.mustCommit(t, e.redriveOf(t, c, again[1]))
+	span := keyspace.ConsumerStateGroupSpan(c.ID)
+	dropped := newTestSet()
+	dropped.workQueue[1], dropped.byStream[1] = true, nil
+	e.changeCatalog(t, dropped, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
+	e.cs.mu.Lock()
+	e.cs.applyLocked()
+	stats, err := keyspace.DecodeStreamShardStats(e.cs.chunks[string(keyspace.StreamShardStatsKey(1))])
+	e.cs.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.UnmatchedCount != 0 || !e.deletedPositions(1)[again[1].Pos] {
+		t.Fatalf("after the drop the Stream has %d events that no Consumer took, and the deleted positions are %v, want none and the redriven one", stats.UnmatchedCount, e.deletedPositions(1))
+	}
+}
+
+// A deletion from a DLQ deletes the position of an event only when nothing
+// else holds it: the Stream, or the DLQ of another Consumer.
+func TestADeletionFromTheDLQDeletesThePositionsThatNothingHolds(t *testing.T) {
+	c1, c2 := testConsumer(10, 1), testConsumer(11, 1)
+	c1.MaxDeliver, c2.MaxDeliver = 1, 1
+	e := newConsumerEnv(newTestSet().add(c1, "#").add(c2, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", ""), e.event(1, "a", "e", ""), e.event(1, "a", "e", ""))
+	byConsumer := map[uint64][]commitrequest.Delivery{}
+	for _, c := range []Consumer{c1, c2} {
+		ds := e.deliver(t, c, 3)
+		e.settleAll(t, c, commitrequest.SettleTerm, ds...)
+		byConsumer[c.ID] = ds
+	}
+	d1, d2 := byConsumer[c1.ID], byConsumer[c2.ID]
+	e.mustCommit(t, e.deleteOf(t, c1, d1[0], d1[1]))
+	if deleted := e.deletedPositions(1); len(deleted) != 0 {
+		t.Fatalf("a deletion of events that the Stream holds deleted the positions %v", deleted)
+	}
+	e.clk.add(time.Hour)
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, e.deleteOf(t, c2, d2[0]), e.deleteOf(t, c1, d1[2]))
+	if deleted := e.deletedPositions(1); !deleted[d1[0].Pos] || deleted[d1[1].Pos] || deleted[d1[2].Pos] {
+		t.Fatalf("the deleted positions are %v, want the position that no DLQ holds alone", deleted)
+	}
+	for _, c := range []Consumer{c1, c2} {
+		st := e.checkConsumer(t, c)
+		if st.meta.DLQDroppedCount != 0 {
+			t.Fatalf("consumer %d counts %d events that a limit of its DLQ deleted, want none", c.ID, st.meta.DLQDroppedCount)
+		}
+	}
+}
+
+// An event that an earlier operation of the same request removed from the
+// DLQ, as dead_letter_max_size does after a TERM, is not in the DLQ for a
+// REDRIVE or a deletion after it, which skip it.
+func TestARedriveSkipsAnEventThatTheRequestRemovedFromTheDLQ(t *testing.T) {
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", ""), e.event(1, "a", "e", ""))
+	ds := e.deliver(t, c, 2)
+	e.settleAll(t, c, commitrequest.SettleTerm, ds[0])
+	c.HasDeadLetterMaxSize, c.DeadLetterMaxSize = true, e.checkConsumer(t, c).meta.ShardDLQBytes
+	e.alter(t, c)
+	r, err := keyspace.DecodeReceipt(ds[1].Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	term := commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, HasTenant: true, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleTerm}
+	e.mustCommit(t, term, e.redriveOf(t, c, ds[0]), e.deleteOf(t, c, ds[0]))
+	st := e.checkConsumer(t, c)
+	if st.meta.ShardDLQCount != 1 || st.meta.DLQDroppedCount != 1 || st.meta.RedrivenCount != 0 {
+		t.Fatalf("the counts are %+v, want the event of the TERM in the DLQ and the older one dropped", st.meta)
+	}
+}
+
+// TRUNCATE STREAM deletes the state of a tenant whose events came back from
+// the DLQ with the key of its lowest held position, also when its DLQ is
+// empty.
+func TestTruncateDeletesTheHoldOfARedrivenEvent(t *testing.T) {
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", ""))
+	ds := e.deliver(t, c, 1)
+	e.settleAll(t, c, commitrequest.SettleTerm, ds...)
+	e.mustCommit(t, e.redriveOf(t, c, ds...))
+	if st := e.checkConsumer(t, c); len(st.owners) != 1 || st.meta.ShardDLQCount != 0 {
+		t.Fatalf("after the REDRIVE the state has %d owner keys and the counts %+v, want 1 owner key and an empty DLQ", len(st.owners), st.meta)
+	}
+	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, Tenant: "a"})
+	if st := e.checkConsumer(t, c); len(st.tenants) != 0 || len(st.owners) != 0 {
+		t.Fatalf("after the TRUNCATE the state has %d tenants and %d owner keys, want none", len(st.tenants), len(st.owners))
+	}
+}
+
+// A REDRIVE keeps the last reason of a NAK or a TERM: a later NAK with no
+// reason leaves it, as for an event that never left the queue.
+func TestARedriveKeepsTheLastError(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.MaxDeliver = 1
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", ""))
+	ds := e.deliver(t, c, 1)
+	r, err := keyspace.DecodeReceipt(ds[0].Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, HasTenant: true, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+		Action: commitrequest.SettleTerm, HasReason: true, Reason: "boom"})
+	lastError := func() (bool, string) {
+		part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant("a"))
+		for _, d := range e.readConsumer(t, c).tenants[string(part)].dlq {
+			return d.HasLastError, d.LastError
+		}
+		t.Fatal("the DLQ is empty")
+		return false, ""
+	}
+	if has, le := lastError(); !has || le != "boom" {
+		t.Fatalf("after the first TERM the last_error is %v %q, want boom", has, le)
+	}
+	e.mustCommit(t, e.redriveOf(t, c, ds[0]))
+	again := e.deliver(t, c, 1)
+	e.settleAll(t, c, commitrequest.SettleNak, again...)
+	if has, le := lastError(); !has || le != "boom" {
+		t.Fatalf("after a REDRIVE and a NAK with no reason the last_error is %v %q, want boom", has, le)
 	}
 }

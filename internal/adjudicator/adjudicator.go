@@ -152,9 +152,10 @@
 // from an in-memory cursor, and holds the deadline of each event in delivery
 // or waiting for a redelivery. At each tenant, the candidates are its due
 // redeliveries and, when max_inflight_per_tenant and MaxShardInflight allow a
-// first delivery, its oldest event that waits and whose ordering key no event
-// in process holds; a decision delivers the candidate with the smallest
-// visible_at and seq. Because max_inflight_per_tenant and MaxShardInflight
+// first delivery, its first event that waits and whose ordering key no event
+// in process holds; a decision delivers the candidate with the smallest place
+// in the queue, where a redelivery has the place of its event by visible_at
+// and seq. Because max_inflight_per_tenant and MaxShardInflight
 // gate only a first delivery, due redeliveries still go out when either cap
 // blocks first deliveries, and at MaxShardInflight a decision visits directly
 // the tenants that have due redeliveries in cyclic key order from the cursor.
@@ -196,7 +197,7 @@
 // 'WORKQUEUE' Stream deletes an event that is completed or in the DLQ. The
 // DLQ holds the position of each of its events, under the lowest positions
 // of the live events of the Stream, so the Stream layer deletes a position
-// only when neither the Stream nor a DLQ holds it. A ConsumerExpire ends the
+// only when neither the Stream nor a Consumer holds it. A ConsumerExpire ends the
 // deliveries whose deadlines passed and deletes the oldest events of the DLQ
 // past dead_letter_max_age or dead_letter_max_size, in bounded entries.
 // A delivery records its leader time, which the views of the events in
@@ -205,9 +206,39 @@
 // the Adjudicator reports the counts to its Metrics after it appended the
 // entry: a decision that reads more and decides again reports nothing.
 //
+// A ConsumerRedrive moves events from the DLQ back to the queue of the
+// events that wait for a delivery, and a ConsumerDeleteDLQ deletes events
+// from the DLQ. An event that came back from the DLQ (FromRedrive) keeps
+// holding its position until it is completed or deleted: the counts of the
+// tenant count the events that hold positions (HeldCount), the events in the
+// DLQ and those that came back from it, and the key of the lowest held
+// position stays while any does. A move to the DLQ of such an event keeps
+// its hold, and its ACK releases it, and deletes the position when nothing
+// else holds it. On a 'WORKQUEUE' Stream, such an event left the Stream at
+// its first move to the DLQ, so neither of them deletes it from the Stream,
+// and the drop of the Consumer releases it instead of giving it back to the
+// events that no Consumer took.
+//
+// The queue of the events of a tenant that wait for a delivery is in the
+// order of their places (keyspace.ConsumerQueuePos). An event that becomes
+// visible has its place by visible_at and seq, at queue_gen 0, which the
+// event alone gives. The events of one REDRIVE take one place after every
+// event that waits before the commit, in the order of seq within it: the
+// commit time at queue_gen 1 when it is after the last place of the tenant,
+// and else the last place with the next queue_gen, which a stopped clock
+// needs. So the events of a REDRIVE come after the events that waited
+// before it, and the REDRIVEs of one transaction in the order of their
+// statements. An event that becomes visible in the same microsecond as a
+// REDRIVE, after it, comes before the events of that REDRIVE: both became
+// visible in that microsecond, an order that no promise gives. A redriven
+// event never has the queue_gen 0, so the place of an event that became
+// visible is its place by visible_at and seq, whatever came before it: the
+// deletion by the limits of a Stream and a backfill find the key of the
+// event from the event alone, with no index by event ID.
+//
 // The deletion of the oldest events by the limits of a Stream deletes the
-// state of each Consumer for the event that is not in its DLQ, which ends a
-// delivery and releases its ordering key. TRUNCATE STREAM and PURGE TENANT
+// state of each Consumer for the event that is not in its DLQ and did not
+// come back from it, which ends a delivery and releases its ordering key. TRUNCATE STREAM and PURGE TENANT
 // delete the state of each Consumer for the tenant with one range, and the
 // keys under the keys of the shard and of the Stream that name the tenant,
 // which the counts of the tenant name. The drop of a Consumer deletes its

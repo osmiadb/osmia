@@ -757,6 +757,12 @@ func (q *queryRead) Settle(commitrequest.ConsumerSettle, bool) error {
 	return q.wrote()
 }
 
+// TakeDeadLetters takes no event of a DLQ, because a query writes nothing.
+func (q *queryRead) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
+	q.wroteOnce()
+	return nil, q.wrote()
+}
+
 // Emits returns 0, because a query emits no event.
 func (q *queryRead) Emits() int { return 0 }
 

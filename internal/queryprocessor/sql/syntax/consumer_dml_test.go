@@ -83,3 +83,51 @@ func TestSettlePositions(t *testing.T) {
 		t.Errorf("%q: the kind %s and the offsets %d, %d, %d, %d, want NAK and 2, 6, 14, 23", nak, s.Kind(), s.Pos(), s.Receipt.Pos(), s.Delay.Pos(), s.Reason.Pos())
 	}
 }
+
+func TestRedriveConsumerStatements(t *testing.T) {
+	for _, tt := range []struct {
+		sql, want string
+	}{
+		{"REDRIVE CONSUMER w", "(redrive-consumer w)"},
+		{"redrive consumer billing.w;", "(redrive-consumer billing.w)"},
+		{"REDRIVE CONSUMER w WHERE type = 'x' AND dead_lettered_at > ? LIMIT 10", "(redrive-consumer w (where (and (= type 'x') (> dead_lettered_at ?0))) (limit 10))"},
+		{"REDRIVE CONSUMER w LIMIT ?", "(redrive-consumer w (limit ?0))"},
+		{"REDRIVE CONSUMER w WHERE ordering_key IN (SELECT k FROM t)", "(redrive-consumer w (where (in ordering_key (query (select [k] (from t))))))"},
+		{"EXPLAIN REDRIVE CONSUMER w WHERE redrive_count = 0", "(explain (redrive-consumer w (where (= redrive_count 0))))"},
+		// REDRIVE is not reserved: it is a name where the grammar does not
+		// expect a statement.
+		{"SELECT redrive FROM redrive", "(query (select [redrive] (from redrive)))"},
+		{"REDRIVE CONSUMER redrive WHERE consumer", "(redrive-consumer redrive (where consumer))"},
+	} {
+		parsed, err := Parse(tt.sql)
+		if err != nil {
+			t.Errorf("Parse(%q): %v", tt.sql, err)
+			continue
+		}
+		if got := dump(parsed.Statement); got != tt.want {
+			t.Errorf("%s:\n got %s\nwant %s", tt.sql, got, tt.want)
+		}
+	}
+}
+
+// REDRIVE takes WHERE before LIMIT, and neither RETURNING nor IN
+// BACKGROUND. A DELETE FROM dead_letters() takes no IN BACKGROUND either.
+func TestRedriveConsumerStatementErrors(t *testing.T) {
+	for _, tt := range []struct {
+		sql, at, message string
+	}{
+		{"REDRIVE CONSUMER", "", "expected the name of a consumer, found the end of the statement"},
+		{"REDRIVE CONSUMER w LIMIT 1 WHERE a", "WHERE", "expected the end of the statement, found a reserved word"},
+		{"REDRIVE CONSUMER w RETURNING type", "RETURNING", "expected the end of the statement, found a reserved word"},
+		{"REDRIVE CONSUMER w IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+		{"REDRIVE CONSUMER w LIMIT", "", "expected an expression, found the end of the statement"},
+		{"DELETE FROM dead_letters(w) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+		{"DELETE FROM dead_letters(w) WHERE a RETURNING b IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+	} {
+		off := len(tt.sql)
+		if tt.at != "" {
+			off = strings.LastIndex(tt.sql, tt.at)
+		}
+		checkError(t, tt.sql, "SQL_SYNTAX", off, tt.message)
+	}
+}

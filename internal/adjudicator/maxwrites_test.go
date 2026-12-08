@@ -122,3 +122,62 @@ func TestTheEntryOfACancelWritesAtMostItsBound(t *testing.T) {
 		t.Errorf("the CANCEL writes %d bytes, over its bound of %d", got, bound)
 	}
 }
+
+// The entry of a REDRIVE and of a deletion from a DLQ writes at most what
+// MaxWrites counts for it, with the largest events, the longest reason, and
+// the longest tenant ID: a REDRIVE of the oldest events of the DLQ, which
+// keeps their reasons and moves the key of the oldest event of the tenant,
+// and a deletion of the rest, which moves the lowest held position and
+// deletes positions that nothing else holds. On a 'LIMITS' Stream, max_age
+// deleted the events from the Stream before.
+func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
+	for _, workQueue := range []bool{false, true} {
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		set := newTestSet()
+		set.workQueue[1] = workQueue
+		e := newConsumerEnv(set.add(c, "#"))
+		var ops []commitrequest.StreamOp
+		for i := range 6 {
+			ops = append(ops, e.event(1, longTenant, longType, longKey(byte('a'+i))))
+		}
+		e.mustCommit(t, ops...)
+		e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+		ds := e.deliver(t, c, 6)
+		if len(ds) != 6 {
+			t.Fatalf("got %d deliveries, want 6", len(ds))
+		}
+		for _, d := range ds {
+			e.clk.add(time.Second)
+			r, err := keyspace.DecodeReceipt(d.Receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.mustCommit(t, commitrequest.ConsumerSettle{
+				Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+				Action: commitrequest.SettleTerm, HasReason: true, Reason: longReason,
+			})
+		}
+		if !workQueue {
+			e.clk.add(time.Hour)
+			e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+		}
+		check := func(name string, op interface{ MaxWrites() (int, error) }) {
+			t.Helper()
+			bound, err := op.MaxWrites()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ans := e.mustCommit(t, op.(commitrequest.StreamOp))
+			if got := entryWrites(t, e.j, ans.LSN); got > bound {
+				t.Errorf("workQueue %t: %s writes %d bytes, over its bound of %d", workQueue, name, got, bound)
+			}
+		}
+		check("a REDRIVE of the two oldest events", e.redriveOf(t, c, ds[0], ds[1]))
+		check("a deletion of the other events", e.deleteOf(t, c, ds[2], ds[3], ds[4], ds[5]))
+		st := e.checkConsumer(t, c)
+		if st.meta.ShardDLQCount != 0 || st.meta.RedrivenCount != 2 {
+			t.Fatalf("workQueue %t: the counts are %+v, want an empty DLQ and 2 redriven", workQueue, st.meta)
+		}
+	}
+}

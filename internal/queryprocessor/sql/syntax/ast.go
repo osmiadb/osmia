@@ -676,7 +676,8 @@ type Delete struct {
 	DeadLetters Expr
 	Where       Expr
 	// Limit is the LIMIT of a delete from dead_letters(), or nil when the
-	// statement has no LIMIT. A delete from a table has no LIMIT.
+	// statement has no LIMIT. A delete from a table has no LIMIT, and a
+	// delete from dead_letters() has no IN BACKGROUND.
 	Limit        Expr
 	Returning    []*SelectItem
 	InBackground bool

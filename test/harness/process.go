@@ -189,8 +189,15 @@ const childEnv = "OSMIA_HARNESS_CHILD"
 // process writes why to its stderr.
 const childFailed = 3
 
-// childLimit is the longest time that a life runs.
-const childLimit = 2 * time.Minute
+// childLimit is the longest time that a life runs. It ends a child process
+// or a server process that hangs, so it is well above the longest life that
+// does not hang: the life with the load of a run on a server, with the race
+// detector on a slow runner. Measured with the race detector on 4 CPUs, with
+// the runs on a disk: the longest life of the race jobs of the harness took
+// 49 seconds. On the runners of CI the longest took 99 seconds, and one life
+// took about 128 seconds, so a limit of 2 minutes ended it while it served.
+// The limit is more than twice that.
+const childLimit = 5 * time.Minute
 
 // childSpec is what a child process runs. The parent writes it to a file.
 type childSpec struct {

@@ -243,8 +243,9 @@ type consumerEngine struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	// asked, when it is not nil, runs in a dispatcher after each request of
-	// deliveries returns. Only tests set it.
-	asked func(sh *shardUnit)
+	// deliveries to sh returns with ans, before the dispatcher gives the
+	// deliveries to the workers. Only tests set it.
+	asked func(sh *shardUnit, ans commitrequest.Answer)
 }
 
 func newConsumerEngine(n *Node) *consumerEngine {
@@ -586,9 +587,6 @@ func (sub *subscription) dispatch() {
 			}
 		}
 		more, err := sub.deliver(sh, limit)
-		if e.asked != nil {
-			e.asked(sh)
-		}
 		if err != nil {
 			if e.ctx.Err() != nil {
 				sub.detachAll()
@@ -633,6 +631,9 @@ func (sub *subscription) detachAll() {
 func (sub *subscription) deliver(sh *shardUnit, limit int) (more bool, err error) {
 	ctx := sub.e.ctx
 	ans, err := sub.e.n.consumerCommit(ctx, sh, commitrequest.ConsumerDeliver{Stream: sub.stream, Consumer: sub.id, Max: limit})
+	if sub.e.asked != nil {
+		sub.e.asked(sh, ans)
+	}
 	if err != nil {
 		return false, err
 	}

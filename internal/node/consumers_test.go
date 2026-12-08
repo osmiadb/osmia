@@ -290,7 +290,7 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
 		var hookErr error
 		emitted := false
-		n.consumers.asked = func(sh *shardUnit) {
+		n.consumers.asked = func(sh *shardUnit, _ commitrequest.Answer) {
 			if sh != n.global || emitted {
 				return
 			}

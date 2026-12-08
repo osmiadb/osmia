@@ -112,6 +112,7 @@
 Stream ごとに 1 行を返す。
 
 
+* `event_count` と `size_bytes` には、[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)も含める。`on_full = 'REJECT'` の Stream で DLQ 移行イベントにより保持容量が `max_size`（[`system.stream_tenants`](#systemstream_tenants) では `max_size_per_tenant`）を超えた場合、`utilization_pct` は `100` を超える値を返す。
 * `scheduled_event_count` は、その Stream に保持している、まだ見えていない時刻指定イベントの件数である。`next_scheduled_at` は、そのうち最も早く見えるようになる時刻であり、予約がなければ `NULL` とする（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)）。
 
 ### `system.stream_tenants`
@@ -272,7 +273,7 @@ GROUP BY fingerprint, statement, reason;
   * `execution_time_us`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）の実行時間の合計（マイクロ秒）。
   * `scan_bytes`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）が走査したバイト数の合計（バイト）。
   * `write_bytes`（`UINT64`）：コミットしたトランザクション（コミットした DML のジョブの塊を含む）が書き込んだバイト数の合計（バイト）。
-  * `emitted_event_count`（`UINT64`）：コミットで確定した `EMIT` イベント（Schedule の自動発火を含む）の件数。
+  * `emitted_event_count`（`UINT64`）：コミットで確定した `EMIT` イベント（構造化 `Emit`、`TRIGGER SCHEDULE`、および Schedule の自動発火を含み、[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)は含めない）の件数。
   * `delivered_event_count`（`UINT64`）：Consumer が配信したイベント（再配信を含む）の件数。
   * `settled_event_count`（`UINT64`）：コミットしたトランザクションと `Settle` で適用した決着（`ACK`、`NAK`、`TERM`）の件数。
 

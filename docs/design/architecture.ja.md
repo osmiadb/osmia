@@ -250,6 +250,7 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 * 公平配信により時系列とは異なる順序で `ACK` が返るため、先頭ポインタ単体ではなく、セグメント単位の **Roaring Bitmap**（65,536 件ごとのチャンクを Run・Array・Bitmap の 3 表現で自動切替する完全厳密・決定論的なビットマップ）と未完了カウントで回収を管理する。連続して `ACK` された区間は Run 表現、一部の遅いテナントや `NAK` 再配信待ちで疎に残ったイベントは Array 表現に収まるため、メモリと永続領域を抑えつつ、`SEEK` や `PURGE TENANT` に伴う集合演算を正確に行える。
 * 未完了数が 0 になったセグメントは順不同で $O(1)$ に `unlink` する。`max_age` を超過したセグメントは未完了数にかかわらず削除する。
 * `.seg` の位置のうち、生きているイベントの最小の位置より前のものは、回収できる。最小の位置は、`stream_meta` の、位置を持つ者ごとの目印の最初のキーで決まる。位置を持つ者は、今はテナントのイベント（見えているものと、まだ見えていないもの）であり、Consumer の配信と DLQ の状態は、位置を持つ者の別の種類として、同じ目印に加える。まだ見えていないイベントは、後から `EMIT` した見えているイベントより前の位置にありうる。そのため、最も古い見えているイベントの位置は、回収の境界にならない。
+* DLQ 移行イベント（[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)）は、元のイベントのペイロード（最大 1 MiB）を `.seg` に書き直さず、新しい密な位置 `pos` に軽量な封筒レコード（新しい `event_id`・`seq`・`type`、元の `.seg` レコード位置 `body_pos`、および `_dlq_*` 予約ヘッダ）だけを追記する。これにより、Adjudicator が `.seg` を読まずに KV 上のメタデータだけで発行を確定でき、1 トランザクション内の複数決着でも書き込み増幅を起こさない。`body_pos` が指す元の `.seg` 位置は、元のイベントとそれを参照するすべての DLQ 移行イベント（およびそれらの DLQ）が消えるまで `stream_meta` の目印で保持する。
 * `'WORKQUEUE'` で歯抜け残存が長期化した場合は、生きているイベントが 50% 未満になったセグメントだけをブロック単位コンパクションで回収する。50% を閾値とすることで、Stream が使用するディスク容量を保持イベント量の最大およそ 2 倍以内に抑えつつ、詰め直しの書き込み負荷を抑制する。
 
 ## バックアップ・復旧・チェックポイント統一
@@ -285,8 +286,9 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | EV-6 | 1 つの Consumer で、同じ順序キーのイベントが、同時に 2 件以上、処理中にならない。待機にある同じ順序キーのイベントは、見えるようになった順（再投入したイベントは末尾）に配信する | [順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信) |
 | EV-7 | テナントごとの処理中のイベントの数は、`max_inflight_per_tenant` を超えない（`ALTER CONSUMER` で引き下げた後は、それを下回るまで新たな待機のイベントを配信しない） | [配信と順序](consumers.ja.md#配信と順序) |
 | EV-8 | 同じ Data Shard に属し、Fence されておらず、配信できるイベントを持ち続けている 2 つのテナントについて、その間に配信した件数の差は、1 を超えない | [配信と順序](consumers.ja.md#配信と順序) |
-| EV-9 | 各シャードの Stream が保持する容量は `max_size` を、テナントごとの容量は `max_size_per_tenant` を、各シャードの DLQ の容量は `dead_letter_max_size` を超えない | [`CREATE STREAM`](streams.ja.md#create-stream) |
+| EV-9 | 各シャードの Stream が保持する容量は `max_size` を、テナントごとの容量は `max_size_per_tenant` を、各シャードの DLQ の容量は `dead_letter_max_size` を超えない。ただし、`on_full = 'REJECT'` の Stream で DLQ 移行イベントが発行された場合だけは `max_size` と `max_size_per_tenant` をその分だけ超えうるが、上限以上である間は新しい `EMIT`、`Schedule` の発火、および新たな DLQ 移行イベントを生みうる `REDRIVE` と `SEEK`（`TO LATEST` を除く）は成功しない | [`CREATE STREAM`](streams.ja.md#create-stream)、[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント) |
 | EV-10 | `PAUSE CONSUMER` が成功を返した後、`RESUME CONSUMER` まで、その Consumer は配信しない | [一時停止](consumers.ja.md#一時停止) |
+| EV-11 | `TYPE` が `_` で始まらないイベントが配信から DLQ へ移るとき、同じ Stream にその `'_dlq.<名前空間>.<名前>'` を受け取る Consumer があれば、同じ確定エントリで DLQ 移行イベントがちょうど 1 件発行され、なければ発行されない。`TYPE` が `_` で始まるイベントが DLQ へ移るときと、構造化 `DeadLetterMutation` による直接格納では、DLQ 移行イベントを発行しない | [DLQ 移行イベント](consumers.ja.md#dlq-移行イベント) |
 | CR-1 | Schedule が自動で出したイベントの `emitted_at` は、`_scheduled_at` 以後である。`_scheduled_at` は、出した時点の `cron` と `time_zone` が表す予定の時刻である | [出す規則](schedules.ja.md#出す規則) |
 | CR-2 | 1 つの Schedule で、自動で出したイベントの `_scheduled_at` は、出した順に増える。同じ予定の時刻の自動発火は、再起動、リーダーの交代、復元をまたいでも、2 件出ない | [出す規則](schedules.ja.md#出す規則) |
 | CR-3 | Schedule が一時停止でない間に過ぎた予定の時刻は、自動発火になったか、出さなかった回に数えたか、出せずに待っているかの、どれか 1 つである | [出す規則](schedules.ja.md#出す規則) |

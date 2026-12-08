@@ -45,7 +45,7 @@ Table（通常テーブル・Append-Only テーブル）と Stream は、デー�
 | **テナント隔離** | `TENANT KEY (<列>)` で宣言する（共有マスタは `SHARED` で宣言する） | `TENANT KEY (<列>)` で宣言する | 各イベントが属性としてテナント ID を持つ |
 | **仕様** | [テーブル](tables.ja.md) | [Append-Only テーブル](tables.ja.md#append-only-テーブル)、[列指向ストレージ](columnar-storage.ja.md) | [Stream](streams.ja.md)、[Consumer](consumers.ja.md) |
 
-同一テナントの通常テーブル・Append-Only テーブル・Stream はすべて同じ Data Shard に配置され、1 つのトランザクションで原子的に更新・追記・`EMIT` できる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。イベントは、業務の意図として、状態を更新するトランザクションの中で明示的に `EMIT` する。Table への書き込みを自動でイベントに変換する仕組み（CDC やトリガー）は持たない。DB が自分でイベントを出すのは、Schedule の自動発火だけである（[Schedule](schedules.ja.md)）。
+同一テナントの通常テーブル・Append-Only テーブル・Stream はすべて同じ Data Shard に配置され、1 つのトランザクションで原子的に更新・追記・`EMIT` できる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。イベントは、業務の意図として、状態を更新するトランザクションの中で明示的に `EMIT` する。Table への書き込みを自動でイベントに変換する仕組み（CDC やトリガー）は持たない。DB が自分でイベントを出すのは、Schedule の自動発火（[Schedule](schedules.ja.md)）と、イベントの DLQ 移行に伴うシステムイベント（[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)）だけである。
 
 ## Stream と Consumer
 
@@ -55,7 +55,7 @@ Stream はイベントを保持する不変のログであり、Consumer はそ�
 * **Consumer：** 1 つの Stream に結び付き、配信位置・処理中の状態・再配信を管理する。1 つの Stream に複数の Consumer を作れる。`LIMITS` では各 Consumer が独立してイベントを受け取り、`WORKQUEUE` ではフィルタが重ならないように役割を分ける（[Consumer](consumers.ja.md)）。
 * **ワーカー：** アプリのプロセスが gRPC の `Consume` で Consumer に接続したものである。1 つの Consumer に複数のワーカーをつなぐと、配信を分け合って並行に処理する。
 * **Schedule：** 1 つの Stream に結び付き、cron 式が表す時刻ごとにテナントなしのイベントを 1 件発行する（[Schedule](schedules.ja.md)）。
-* **DLQ（Dead Letter Queue）：** Consumer ごとに自動で用意される退避先である。再配信の上限を超えたイベントや `TERM` されたイベントが移される。
+* **DLQ（Dead Letter Queue）：** Consumer ごとに自動で用意される退避先である。再配信・先送りの上限を超えたイベントや `TERM` されたイベントが移される。予約 `TYPE` を購読する Consumer を同じ Stream に置けば、移行と同じ確定エントリで補償用のシステムイベントを受け取れる（[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)）。
 
 イベントは、`EMIT` で Stream に入り、Consumer からワーカーへ配信され、`ACK` で完了するか、再配信・先送り（`NAK`、`DEFER`、または期限切れ）や `TERM` を経て DLQ へ移ることで、処理を終える。
 

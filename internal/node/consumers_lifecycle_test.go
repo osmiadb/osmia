@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -296,7 +295,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		cid := uint64(def.ID)
 
 		// Emit 2 events:
-		//  - Event 1 disconnects inside afterApply (after ConsumerDeliver WAL commit, before sub.give).
+		//  - Event 1 disconnects in the dispatcher hook (after ConsumerDeliver commits, before sub.give).
 		//  - Event 2 disconnects after sub.give queues it, before client reads Next, giving us a real stale receipt.
 		execSQLTenant(t, lead, "", "EMIT INTO s TYPE 'e1' PAYLOAD X'01'")
 
@@ -304,21 +303,22 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var closeOnce sync.Once
-		detached := make(chan struct{})
-		hook := func(logentry.LSN) {
-			closeOnce.Do(func() {
-				w1.Close()
-				close(detached)
-			})
+		detached := false
+		n.consumers.asked = func(sh *shardUnit, ans commitrequest.Answer) {
+			if sh != n.global || len(ans.Deliveries) == 0 || detached {
+				return
+			}
+			detached = true
+			w1.Close()
 		}
-		n.afterApply.Store(&hook)
 		if err := w1.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
-		<-detached
-		n.afterApply.Store(nil)
 		synctest.Wait()
+		n.consumers.asked = nil
+		if !detached {
+			t.Fatal("the dispatcher got no delivery of the event")
+		}
 
 		// Verify w1 received nothing in its queue yet the delivery committed as inflight.
 		n.consumers.mu.Lock()

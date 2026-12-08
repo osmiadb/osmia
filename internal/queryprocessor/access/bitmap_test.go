@@ -769,6 +769,8 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				}
 			}
 			return trTrue
+		case BitmapPK, BitmapLink:
+			panic("unexpected kind in single-column bitmap oracle")
 		default:
 			panic("unknown kind")
 		}
@@ -1508,4 +1510,361 @@ func (l *accessTestLeader) RaiseCounter(_ context.Context, m commitrequest.Mark,
 		l.counters[string(m.Key)] = n
 	}
 	return nil
+}
+
+// Multi-hop pull-back through a 0-bitmap intermediate table whose link matches
+// its PK prefix decodes intermediate PKs directly from table_row keys without
+// querying row_id_map.
+func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
+	i64 := types.Of(types.Int64)
+	str := types.Of(types.String)
+
+	// projects(id PK, status, INDEX(status))
+	projectsDef := catalog.NewTable(501)
+	for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "status", Type: str}} {
+		if _, err := projectsDef.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := projectsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	statusIdx, err := projectsDef.AddIndex(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// milestones(project_id, milestone_no, PK(project_id, milestone_no)) -- 0 bitmap indexes!
+	milestonesDef := catalog.NewTable(502)
+	for _, c := range []catalog.Column{{Name: "project_id", Type: i64}, {Name: "milestone_no", Type: i64}} {
+		if _, err := milestonesDef.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := milestonesDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	// tasks(id PK, project_id, milestone_no, INDEX(project_id), INDEX(milestone_no))
+	tasksDef := catalog.NewTable(503)
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: i64},
+		{Name: "project_id", Type: i64},
+		{Name: "milestone_no", Type: i64},
+	} {
+		if _, err := tasksDef.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tasksDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	projIdx, err := tasksDef.AddIndex(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msIdx, err := tasksDef.AddIndex(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projects := Table{Def: projectsDef}
+	milestones := Table{Def: milestonesDef}
+	tasks := Table{Def: tasksDef}
+
+	tx := newBitmapMemTxn()
+	acct := statement(t)
+	for _, r := range [][]types.Value{
+		{types.Int64Value(10), types.StringValue("ACTIVE")},
+		{types.Int64Value(20), types.StringValue("CLOSED")},
+	} {
+		if err := ApplyBitmap(tx, acct, &projects, "VALUES", Change{New: encoded(t, projects, r)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range [][]types.Value{
+		{types.Int64Value(10), types.Int64Value(1)},
+		{types.Int64Value(10), types.Int64Value(2)},
+		{types.Int64Value(20), types.Int64Value(1)},
+	} {
+		if err := Apply(tx, acct, &milestones, "VALUES", Change{New: encoded(t, milestones, r)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range [][]types.Value{
+		{types.Int64Value(1), types.Int64Value(10), types.Int64Value(1)},
+		{types.Int64Value(2), types.Int64Value(10), types.Int64Value(2)},
+		{types.Int64Value(3), types.Int64Value(20), types.Int64Value(1)},
+	} {
+		if err := ApplyBitmap(tx, acct, &tasks, "VALUES", Change{New: encoded(t, tasks, r)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	linkPred := BitmapLinkExpr{
+		Hops: []BitmapLinkHop{
+			{
+				Origin: tasks,
+				Target: milestones,
+				Cols: []LinkColumnAccess{
+					{ColPos: 1, IndexID: uint32(projIdx)},
+					{ColPos: 2, IndexID: uint32(msIdx)},
+				},
+			},
+			{
+				Origin:   milestones,
+				Target:   projects,
+				PKPrefix: true,
+				Cols:     []LinkColumnAccess{{ColPos: 0}},
+			},
+		},
+		TargetExpr: &BitmapExpr{
+			Kind:    BitmapEq,
+			IndexID: uint32(statusIdx),
+			Value:   types.StringValue("ACTIVE"),
+		},
+	}
+
+	// 1. Direct EvalBitmap (evalLink pull-back path).
+	res, err := EvalBitmap(tx, acct, tasks, &BitmapExpr{Kind: BitmapLink, Link: &linkPred})
+	if err != nil {
+		t.Fatalf("EvalBitmap: %v", err)
+	}
+	defer res.Release()
+	if got := res.Rows.Cardinality(); got != 2 {
+		t.Fatalf("EvalBitmap cardinality = %d, want 2", got)
+	}
+
+	// 2. ScanBitmap with adaptive LazyLinks (pullBackChainFromTarget path).
+	var gotIDs []int64
+	err = ScanBitmap(tx, acct, tasks, BitmapScanOptions{
+		LazyLinks: []AdaptiveLinkPred{{Link: linkPred}},
+	}, func(row Row, _ int) (bool, error) {
+		gotIDs = append(gotIDs, row.Values[0].AsInt64())
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ScanBitmap: %v", err)
+	}
+	slices.Sort(gotIDs)
+	if want := []int64{1, 2}; !slices.Equal(gotIDs, want) {
+		t.Fatalf("ScanBitmap ids = %v, want %v", gotIDs, want)
+	}
+}
+
+// Verifies exact per-page byte accounting without double-counting 0-bitmap
+// table_row bytes, without charging lookahead probeBytes into ScannedBytes,
+// and without looking up table_row on rejected lazyProbes rows when
+// ScanLimit <= 0.
+func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
+	i64 := types.Of(types.Int64)
+	str := types.Of(types.String)
+
+	t.Run("ZeroBitmapCrossLinkNoDoubleCount", func(t *testing.T) {
+		projectsDef := catalog.NewTable(511)
+		for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "name", Type: str}} {
+			if _, err := projectsDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := projectsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		nameIdx, err := projectsDef.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 0-bitmap table with large payload rows (~1020 bytes each).
+		milestonesDef := catalog.NewTable(512)
+		for _, c := range []catalog.Column{
+			{Name: "project_id", Type: i64},
+			{Name: "milestone_no", Type: i64},
+			{Name: "payload", Type: str},
+		} {
+			if _, err := milestonesDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := milestonesDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+			t.Fatal(err)
+		}
+
+		projects := Table{Def: projectsDef}
+		milestones := Table{Def: milestonesDef}
+		tx := newBitmapMemTxn()
+		acct := statement(t)
+
+		if err := ApplyBitmap(tx, acct, &projects, "VALUES", Change{New: encoded(t, projects, []types.Value{types.Int64Value(1), types.StringValue("Alpha")})}); err != nil {
+			t.Fatal(err)
+		}
+		payload := strings.Repeat("x", 1000)
+		for _, no := range []int64{1, 2} {
+			if err := Apply(tx, acct, &milestones, "VALUES", Change{New: encoded(t, milestones, []types.Value{types.Int64Value(1), types.Int64Value(no), types.StringValue(payload)})}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		opts := CrossLinkPageOptions{
+			Hop: BitmapLinkHop{
+				Origin:   milestones,
+				Target:   projects,
+				PKPrefix: true,
+				Cols:     []LinkColumnAccess{{ColPos: 0}},
+			},
+			OrderIndexID: uint32(nameIdx),
+			ScanLimit:    2600,
+		}
+		var emitted int
+		res, err := ScanCrossLinkPage(tx, acct, milestones, opts, func(_ Row, _ types.Value, _ int) (PageAction, error) {
+			emitted++
+			return PageContinue, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanCrossLinkPage: %v", err)
+		}
+		// Two ~1020-byte rows must fit comfortably inside ScanLimit=2600 (~2100 B total, NOT ~4100 B).
+		if emitted != 2 || res.CutOff {
+			t.Fatalf("emitted=%d CutOff=%v ScannedBytes=%d, want emitted=2 CutOff=false (<2600 B)", emitted, res.CutOff, res.ScannedBytes)
+		}
+		if res.ScannedBytes >= 2600 {
+			t.Fatalf("ScannedBytes=%d, expected < 2600 (no double-counting)", res.ScannedBytes)
+		}
+	})
+
+	t.Run("LazyProbesLookaheadAndNoLimitSkipLookup", func(t *testing.T) {
+		targetsDef := catalog.NewTable(513)
+		for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "flag", Type: i64}} {
+			if _, err := targetsDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := targetsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		flagIdx, err := targetsDef.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		itemsDef := catalog.NewTable(514)
+		for _, c := range []catalog.Column{
+			{Name: "id", Type: i64},
+			{Name: "target_id", Type: i64},
+			{Name: "grp", Type: i64},
+		} {
+			if _, err := itemsDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := itemsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		tidIdx, err := itemsDef.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grpIdx, err := itemsDef.AddIndex(3)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		targets := Table{Def: targetsDef}
+		items := Table{Def: itemsDef}
+		tx := newBitmapMemTxn()
+		acct := statement(t)
+
+		// Seed 1030 matching targets (flag=1) so lazyProbes triggers (|B_target| > 1024),
+		// plus 1 non-matching target (2000, flag=0).
+		for i := int64(1); i <= 1030; i++ {
+			if err := ApplyBitmap(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := ApplyBitmap(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
+			t.Fatal(err)
+		}
+		// grp=1 has 3 rejected items (target 2000) and 2 matched items (targets 1, 2).
+		for _, r := range [][]types.Value{
+			{types.Int64Value(1), types.Int64Value(2000), types.Int64Value(1)},
+			{types.Int64Value(2), types.Int64Value(2000), types.Int64Value(1)},
+			{types.Int64Value(3), types.Int64Value(2000), types.Int64Value(1)},
+			{types.Int64Value(4), types.Int64Value(1), types.Int64Value(1)},
+			{types.Int64Value(5), types.Int64Value(2), types.Int64Value(1)},
+		} {
+			if err := ApplyBitmap(tx, acct, &items, "VALUES", Change{New: encoded(t, items, r)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		lazy := []AdaptiveLinkPred{{
+			Link: BitmapLinkExpr{
+				Hops: []BitmapLinkHop{{
+					Origin: items,
+					Target: targets,
+					Cols:   []LinkColumnAccess{{ColPos: 1, IndexID: uint32(tidIdx)}},
+				}},
+				TargetExpr: &BitmapExpr{
+					Kind:    BitmapEq,
+					IndexID: uint32(flagIdx),
+					Value:   types.Int64Value(1),
+				},
+			},
+		}}
+
+		// Non-paginated (ScanLimit = PageScanNoLimit): rejected items must not trigger table_row lookups.
+		tx.resetCounters()
+		var gotIDs []int64
+		_, err = ScanBitmapPage(tx, acct, items, BitmapPageOptions{
+			OrderIndexID: uint32(grpIdx),
+			LazyLinks:    lazy,
+			ScanLimit:    PageScanNoLimit,
+		}, func(row Row, _ int) (PageAction, error) {
+			gotIDs = append(gotIDs, row.Values[0].AsInt64())
+			return PageContinue, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanBitmapPage no-limit: %v", err)
+		}
+		if want := []int64{4, 5}; !slices.Equal(gotIDs, want) {
+			t.Fatalf("gotIDs = %v, want %v", gotIDs, want)
+		}
+		tableRowLookups := 0
+		for k, cnt := range tx.lookupCounts {
+			if kind, ok := keys.KindOf([]byte(k)); ok && kind == keys.TableRow {
+				tableRowLookups += cnt
+			}
+		}
+		if tableRowLookups != 2 {
+			t.Fatalf("table_row lookups = %d, want 2 (only matched items, not rejected items)", tableRowLookups)
+		}
+
+		// Paginated lookahead: probeBytes from the lookahead row must not be charged into ScannedBytes.
+		res1, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
+			OrderIndexID: uint32(grpIdx),
+			LazyLinks:    lazy,
+			ScanLimit:    64 << 20,
+		}, func(_ Row, _ int) (PageAction, error) {
+			return PageLookahead, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanBitmapPage lookahead: %v", err)
+		}
+		resStop, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
+			OrderIndexID: uint32(grpIdx),
+			LazyLinks:    lazy,
+			ScanLimit:    64 << 20,
+		}, func(_ Row, _ int) (PageAction, error) {
+			return PageStop, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanBitmapPage stop: %v", err)
+		}
+		if !res1.HasMore {
+			t.Fatalf("expected HasMore=true on lookahead")
+		}
+		if res1.ScannedBytes != resStop.ScannedBytes {
+			t.Fatalf("lookahead ScannedBytes=%d != stop ScannedBytes=%d (lookahead probeBytes leaked into ScannedBytes)", res1.ScannedBytes, resStop.ScannedBytes)
+		}
+	})
 }

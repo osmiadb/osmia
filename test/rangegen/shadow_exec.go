@@ -437,6 +437,27 @@ func bmReadSource(sp *ScanPlan, r BMReadInfo) ReadSource {
 	}
 }
 
+func bmPKSource(sp *ScanPlan) ReadSource {
+	rcols := make([]string, len(sp.BMPKRangeCols))
+	for i, col := range sp.BMPKRangeCols {
+		rcols[i] = sp.Table.Columns[col].Name
+	}
+	return ReadSource{
+		Schema:       "public",
+		Object:       sp.Table.Name,
+		KeyType:      "PRIMARY_KEY",
+		RangeColumns: rcols,
+		Path:         sp.Path,
+	}
+}
+
+func bmRowSource(sp *ScanPlan) ReadSource {
+	if len(sp.BMReads) > 0 {
+		return bmReadSource(sp, sp.BMReads[0])
+	}
+	return bmPKSource(sp)
+}
+
 func bmIndexSource(sp *ScanPlan, indexName string) ReadSource {
 	for _, r := range sp.BMReads {
 		if r.Index.Name == indexName {
@@ -787,6 +808,106 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 			src := bmReadSource(sp, sp.BMReads[0])
 			return execOrderOnlyBitmapScan(db, ten, sp, oc, ok, src, where, outerRow, dynSets, limit, rec, filterResidual)
 		}
+		// Priority 2 OrderByPK: ScanPage over table_row intersected with remaining bitmap WHERE.
+		if sp.OrderByPK {
+			src := bmPKSource(sp)
+			var pkNode *BMNode
+			var remNodes []*BMNode
+			var cs []*BMNode
+			if sp.BMWhere.Kind == ExprAnd {
+				cs = sp.BMWhere.Children
+			} else {
+				cs = []*BMNode{sp.BMWhere}
+			}
+			for _, ch := range cs {
+				if ch.IsPK && pkNode == nil {
+					pkNode = ch
+				} else {
+					remNodes = append(remNodes, ch)
+				}
+			}
+			var baseSpans []ReadSpan
+			if pkNode != nil {
+				var pkWhere *Expr
+				if len(pkNode.PKTerms) == 1 {
+					pkWhere = pkNode.PKTerms[0]
+				} else {
+					pkWhere = &Expr{Kind: ExprAnd, Children: pkNode.PKTerms}
+				}
+				pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.PKRangeCols}
+				var ok bool
+				baseSpans, ok = buildKeyRangeSpans(pkPlan, pkWhere, outerRow, dynSets, ten, src)
+				if !ok {
+					return nil, nil
+				}
+			} else {
+				baseSpans = []ReadSpan{{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange}}
+			}
+			var remWhere *BMNode
+			if len(remNodes) == 1 {
+				remWhere = remNodes[0]
+			} else if len(remNodes) > 1 {
+				remWhere = &BMNode{Kind: ExprAnd, Children: remNodes}
+			}
+			var whereSet map[uint64]bool
+			if remWhere != nil {
+				ids := evalShadowBitmap(db, ten, sp, remWhere, outerRow, dynSets, rec)
+				if len(ids) == 0 {
+					return nil, nil
+				}
+				whereSet = map[uint64]bool{}
+				for _, id := range ids {
+					whereSet[id] = true
+				}
+			}
+			if sp.OrderPKDesc {
+				slices.Reverse(baseSpans)
+			}
+			allRows := slices.Clone(ts.Rows)
+			if sp.OrderPKDesc {
+				slices.Reverse(allRows)
+			}
+			var out []ShadowRow
+			stopped := false
+			for _, s := range baseSpans {
+				var lastTouchedPK []Value
+				for _, r := range allRows {
+					pk := ExtractPK(t, r.Values)
+					if !s.MatchesWriteKey(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRow, PK: pk}) {
+						continue
+					}
+					lastTouchedPK = pk
+					if whereSet != nil && !whereSet[r.RowID] {
+						continue
+					}
+					if filterResidual && where != nil && where.Eval(r.Values, outerRow, dynSets) != TruthTrue {
+						continue
+					}
+					out = append(out, r.Clone())
+					if limit > 0 && len(out) >= limit {
+						stopped = true
+						break
+					}
+				}
+				if rec != nil {
+					if !stopped {
+						rec.add(s)
+					} else if lastTouchedPK != nil {
+						clipped := s
+						if sp.OrderPKDesc {
+							clipped.LoPK, clipped.LoIncl = lastTouchedPK, true
+						} else {
+							clipped.HiPK, clipped.HiIncl = lastTouchedPK, true
+						}
+						rec.add(clipped)
+					}
+				}
+				if stopped {
+					break
+				}
+			}
+			return out, nil
+		}
 		// Priority 2: EvalBitmap -> optional 0x01 OrderBy sort -> fetchAndEmit.
 		candIDs := evalShadowBitmap(db, ten, sp, sp.BMWhere, outerRow, dynSets, rec)
 		if len(candIDs) == 0 {
@@ -825,7 +946,7 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 			})
 		}
 
-		rowSrc := bmReadSource(sp, sp.BMReads[0])
+		rowSrc := bmRowSource(sp)
 		var out []ShadowRow
 		for _, rid := range candIDs {
 			r := rowByID[rid]
@@ -1129,6 +1250,134 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				}
 			}
 			return tAcc, fAcc
+		}
+
+		if n.IsPK {
+			src := bmPKSource(sp)
+			var pkWhere *Expr
+			if len(n.PKTerms) == 1 {
+				pkWhere = n.PKTerms[0]
+			} else {
+				pkWhere = &Expr{Kind: ExprAnd, Children: n.PKTerms}
+			}
+			// Check 3VL unknown / empty on PK terms.
+			pkUnknown := false
+			pkEmpty := false
+			for _, term := range n.PKTerms {
+				//exhaustive:ignore
+				switch term.Kind {
+				case ExprEq:
+					if term.Op.Eval(outerRow).Null {
+						pkUnknown = true
+						pkEmpty = true
+					}
+				case ExprIn:
+					if len(term.Ops) == 0 {
+						pkEmpty = true
+					} else {
+						nonNull := 0
+						for _, o := range term.Ops {
+							if o.Eval(outerRow).Null {
+								pkUnknown = true
+							} else {
+								nonNull++
+							}
+						}
+						if nonNull == 0 {
+							pkEmpty = true
+						}
+					}
+				case ExprInQuery:
+					dyn := dynSets[term]
+					if dyn == nil || len(dyn.Vals) == 0 {
+						pkEmpty = true
+					}
+					if dyn != nil && dyn.HasNull {
+						pkUnknown = true
+					}
+				case ExprIsNull:
+					pkEmpty = true
+				case ExprRange, ExprBetween:
+					for _, b := range term.Bounds {
+						if b.Op.Eval(outerRow).Null {
+							pkUnknown = true
+							pkEmpty = true
+						}
+					}
+				}
+			}
+			if pkEmpty {
+				var fs map[uint64]bool
+				if needFalse {
+					if pkUnknown {
+						fs = map[uint64]bool{}
+					} else {
+						if rec != nil {
+							rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange})
+						}
+						fs = allLive(src)
+					}
+				}
+				return map[uint64]bool{}, fs
+			}
+			pkPlan := &ScanPlan{
+				Table:     t,
+				Path:      sp.Path,
+				Kind:      PlanPK,
+				KeyCols:   t.PK,
+				RangeCols: n.PKRangeCols,
+			}
+			spans, ok := buildKeyRangeSpans(pkPlan, pkWhere, outerRow, dynSets, ten, src)
+			if !ok {
+				spans = nil
+			}
+			tSet := map[uint64]bool{}
+			for _, s := range spans {
+				if rec != nil {
+					rec.add(s)
+				}
+				for _, r := range ts.Rows {
+					pk := ExtractPK(t, r.Values)
+					if s.MatchesWriteKey(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRow, PK: pk}) {
+						tSet[r.RowID] = true
+					}
+				}
+			}
+			var fSet map[uint64]bool
+			if needFalse {
+				if pkUnknown {
+					fSet = map[uint64]bool{}
+				} else {
+					if rec != nil {
+						if len(spans) == 0 {
+							rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange})
+						} else {
+							first := spans[0]
+							if len(first.LoPK) > 0 {
+								rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange, HiPK: first.LoPK, HiIncl: !first.LoIncl})
+							}
+							for i := 0; i+1 < len(spans); i++ {
+								a, b := spans[i], spans[i+1]
+								if len(a.HiPK) > 0 && len(b.LoPK) > 0 {
+									rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange, LoPK: a.HiPK, LoIncl: !a.HiIncl, HiPK: b.LoPK, HiIncl: !b.LoIncl})
+								}
+							}
+							last := spans[len(spans)-1]
+							if len(last.HiPK) > 0 {
+								rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange, LoPK: last.HiPK, LoIncl: !last.HiIncl})
+							}
+						}
+					}
+					live := allLive(src)
+					fSet = map[uint64]bool{}
+					for id := range live {
+						if !tSet[id] {
+							fSet[id] = true
+						}
+					}
+				}
+			}
+			return tSet, fSet
 		}
 
 		ix := n.Index
@@ -1784,16 +2033,56 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 	isUnique := sp.Kind == PlanUnique
 
 	if sp.Kind == PlanBitmap && sp.OrderByPK {
-		ids := evalShadowBitmap(db, ten, sp, sp.BMWhere, nil, dynSets, rec)
-		if len(ids) == 0 {
-			return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByPK: true, KeyOrder: sp.KeyOrder}}, nil
+		src = bmPKSource(sp)
+		var pkNode *BMNode
+		var remNodes []*BMNode
+		if sp.BMWhere != nil {
+			var cs []*BMNode
+			if sp.BMWhere.Kind == ExprAnd {
+				cs = sp.BMWhere.Children
+			} else {
+				cs = []*BMNode{sp.BMWhere}
+			}
+			for _, ch := range cs {
+				if ch.IsPK && pkNode == nil {
+					pkNode = ch
+				} else {
+					remNodes = append(remNodes, ch)
+				}
+			}
 		}
-		whereSet = map[uint64]bool{}
-		for _, id := range ids {
-			whereSet[id] = true
+		if pkNode != nil {
+			var pkWhere *Expr
+			if len(pkNode.PKTerms) == 1 {
+				pkWhere = pkNode.PKTerms[0]
+			} else {
+				pkWhere = &Expr{Kind: ExprAnd, Children: pkNode.PKTerms}
+			}
+			pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.PKRangeCols}
+			var ok bool
+			baseSpans, ok = buildKeyRangeSpans(pkPlan, pkWhere, nil, dynSets, ten, src)
+			if !ok {
+				return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByPK: true, KeyOrder: sp.KeyOrder}}, nil
+			}
+		} else {
+			baseSpans = []ReadSpan{{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange}}
 		}
-		src = ReadSource{Schema: "public", Object: t.Name, KeyType: "PRIMARY_KEY", Path: sp.Path}
-		baseSpans = []ReadSpan{{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange}}
+		var remWhere *BMNode
+		if len(remNodes) == 1 {
+			remWhere = remNodes[0]
+		} else if len(remNodes) > 1 {
+			remWhere = &BMNode{Kind: ExprAnd, Children: remNodes}
+		}
+		if remWhere != nil {
+			ids := evalShadowBitmap(db, ten, sp, remWhere, nil, dynSets, rec)
+			if len(ids) == 0 {
+				return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByPK: true, KeyOrder: sp.KeyOrder}}, nil
+			}
+			whereSet = map[uint64]bool{}
+			for _, id := range ids {
+				whereSet[id] = true
+			}
+		}
 	} else {
 		src = scanReadSource(sp)
 		var ok bool

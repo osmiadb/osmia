@@ -97,13 +97,17 @@ func TestKeySelectionPriorities(t *testing.T) {
 		{"SELECT * FROM t WHERE b = 'x'", nil, "TABLE public.t PRIMARY_KEY ()"},
 		{"SELECT * FROM t WHERE g = 1", nil, "TABLE public.t PRIMARY_KEY ()"},
 
-		// Priority 1: PK and UNIQUE full equality bypasses bitmap indexes.
+		// Priority 1a: single '=' on all PK columns bypasses bitmap indexes.
 		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND d = 2 AND f = 1", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
-		{"SELECT * FROM t WHERE c = 1 AND d = 2 AND f = 1", nil, "TABLE public.t UNIQUE uq_c (c)"},
-		{"SELECT * FROM t WHERE a = 1 AND d = 2", nil, "TABLE public.t UNIQUE uq_a (a)"},
-		// Priority 1 tie-break: PRIMARY KEY beats UNIQUE; UNIQUE tie-breaks by name byte order (uq_a < uq_c).
+		// Priority 2 beats UNIQUE when bitmap indexes participate in WHERE.
+		{"SELECT * FROM t WHERE c = 1 AND d = 2 AND f = 1", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
+		{"SELECT * FROM t WHERE a = 1 AND d = 2", nil, "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX d (d)"},
+		// Priority 1b: full equality (= / IN) on PK or UNIQUE when no bitmap index participates.
 		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND c = 1", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
 		{"SELECT * FROM t WHERE a = 1 AND c = 1", nil, "TABLE public.t UNIQUE uq_a (a)"},
+		{"SELECT * FROM t WHERE a IN (1, 2) AND b = 'x' AND d = 2", nil, "TABLE public.t PRIMARY_KEY (a, b); TABLE public.t INDEX d (d)"},
+		{"SELECT * FROM t WHERE a = 1 AND b = 'x' ORDER BY d", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
+		{"SELECT * FROM t WHERE c = 1 ORDER BY d", nil, "TABLE public.t UNIQUE uq_c (c)"},
 
 		// Priority 2: single-column bitmap combination.
 		{"SELECT * FROM t WHERE d = 2", nil, "TABLE public.t INDEX d (d)"},
@@ -187,10 +191,11 @@ func TestPriority3PrefixWithoutSingleColumnUnique(t *testing.T) {
 		{"SELECT * FROM t WHERE a = 1 AND b > 'x'", "TABLE public.t PRIMARY_KEY (a, b)"},
 		{"SELECT * FROM t WHERE c = 1", "TABLE public.t UNIQUE uq_cd (c)"},
 		{"SELECT * FROM t WHERE a = 1 AND c > 2", "TABLE public.t PRIMARY_KEY (a)"},
-		// Priority 2 beats Priority 3a when indexed column d narrows WHERE.
-		{"SELECT * FROM t WHERE a = 1 AND d = 2", "TABLE public.t INDEX d (d)"},
-		// Priority 1 (full equality on uq_cd) beats Priority 2.
-		{"SELECT * FROM t WHERE c = 1 AND d = 2", "TABLE public.t UNIQUE uq_cd (c, d)"},
+		// Priority 2 combines BitmapPK with indexed column d.
+		{"SELECT * FROM t WHERE a = 1 AND d = 2", "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX d (d)"},
+		{"SELECT * FROM t WHERE a = 1 AND b > 'x' AND d = 2", "TABLE public.t PRIMARY_KEY (a, b); TABLE public.t INDEX d (d)"},
+		// Priority 2 wins over UNIQUE when indexed column d participates in WHERE.
+		{"SELECT * FROM t WHERE c = 1 AND d = 2", "TABLE public.t INDEX d (d)"},
 	} {
 		p := planOf(t, tbl, c.sql, nil)
 		if got := formatReads(Reads(p)); got != c.want {
@@ -290,7 +295,11 @@ func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 		{"f = 1", "d DESC, f ASC", false},
 		// Priority 2 with unindexed trailing ORDER BY column needs Sort.
 		{"f = 1", "d, g", true},
-		{"f = 1", "a, b", true},
+		// Priority 2 with PK-prefix ORDER BY streams table_row in PK order.
+		{"f = 1", "a, b", false},
+		{"f = 1", "a DESC, b DESC", false},
+		{"f = 1", "a DESC", false},
+		{"f = 1", "a ASC, b DESC", true},
 		// Priority 3 ORDER BY-only bitmap scan skips Sort for <col> or <col>, <pk...>.
 		{"TRUE", "d", false},
 		{"TRUE", "d DESC NULLS LAST", false},
@@ -406,6 +415,66 @@ func TestPaginatedKeyOrderDetection(t *testing.T) {
 		pp := pagePlanOf(c.tbl, c.sql)
 		if pp.KeyOrder != c.want {
 			t.Errorf("KeyOrder(%q) = %v, want %v", c.sql, pp.KeyOrder, c.want)
+		}
+	}
+}
+
+// When a composite PK range covers non-leading PK columns that also carry
+// bitmap indexes, folding the PK range drops those covered bitmap leaves so
+// Priority 1b / 3a stays on PRIMARY_KEY without a redundant bitmap index read.
+func TestFoldCompositePKDropsNonLeadingPKLeaves(t *testing.T) {
+	tbl := catalog.NewTable(20)
+	for _, name := range []string{"task_id", "tag_id"} {
+		if _, err := tbl.AddColumn(name, types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"SELECT * FROM t WHERE task_id IN (1, 2) AND tag_id = 3",
+		"SELECT * FROM t WHERE task_id = 1 AND tag_id > 5",
+	} {
+		p := planOf(t, tbl, sql, nil)
+		scans := Scans(p)
+		if len(scans) != 1 {
+			t.Fatalf("%q: got %d scans, want 1", sql, len(scans))
+		}
+		if scans[0].Bitmap != nil {
+			t.Errorf("%q: planned bitmap scan %+v, want pure PRIMARY_KEY scan", sql, scans[0].Bitmap)
+		}
+		if got, want := formatReads(Reads(p)), "TABLE public.t PRIMARY_KEY (task_id, tag_id)"; got != want {
+			t.Errorf("%q: reads = %q, want %q", sql, got, want)
+		}
+	}
+}
+
+// Non-paginated bitmap queries ordered by a PK prefix stream table_row in PK
+// order (OrderByPK) without a Sort node.
+func TestNonPaginatedOrderByPKPlan(t *testing.T) {
+	tbl := keyed(t)
+	for _, c := range []struct {
+		sql      string
+		wantDesc bool
+	}{
+		{"SELECT * FROM t WHERE f = 1 ORDER BY a, b LIMIT 2", false},
+		{"SELECT * FROM t WHERE f = 1 ORDER BY a DESC, b DESC LIMIT 2", true},
+		{"SELECT * FROM t WHERE f = 1 ORDER BY a DESC LIMIT 2", true},
+	} {
+		p := planOf(t, tbl, c.sql, nil)
+		if sorts(p) {
+			t.Errorf("%q: unexpected Sort node", c.sql)
+		}
+		scans := Scans(p)
+		if len(scans) != 1 || scans[0].Bitmap == nil {
+			t.Fatalf("%q: expected bitmap scan, got %+v", c.sql, scans)
+		}
+		if !scans[0].Bitmap.OrderByPK || scans[0].Bitmap.OrderPKDesc != c.wantDesc {
+			t.Errorf("%q: OrderByPK=%v OrderPKDesc=%v, want true/%v", c.sql, scans[0].Bitmap.OrderByPK, scans[0].Bitmap.OrderPKDesc, c.wantDesc)
 		}
 	}
 }

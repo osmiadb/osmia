@@ -493,6 +493,9 @@ type BMNode struct {
 	Index        IndexDef
 	Leaf         *Expr
 	MergedBounds []RangeBound // non-nil when sibling ranges on Col merged outside NOT
+	IsPK         bool         // true for BitmapPK leaves
+	PKRangeCols  []int        // narrowed leading PK column positions for BitmapPK
+	PKTerms      []*Expr      // direct PK terms folded into BitmapPK
 	Children     []*BMNode
 }
 
@@ -510,6 +513,8 @@ type ScanPlan struct {
 	BMOrderKeys    []SortKey
 	OrderByPK      bool
 	OrderPKDesc    bool
+	HasBMPK        bool  // true when PlanBitmap emits a PRIMARY_KEY row (OrderByPK or BitmapPK)
+	BMPKRangeCols  []int // narrowed PK prefix columns for PlanBitmap's PRIMARY_KEY row
 	KeyOrdered     bool
 	BMReads        []BMReadInfo // sorted strictly by KeyName byte order
 	KeyOrder       KeyOrderKind
@@ -684,15 +689,19 @@ func buildShadowExplain(ps *PlannedStmt) []ExplainRow {
 			})
 			return
 		}
-		// Bitmap plan: OrderByPK row precedes BMReads if present.
-		if sc.OrderByPK {
+		// Bitmap plan: PRIMARY_KEY row (OrderByPK or BitmapPK) precedes BMReads if present.
+		if sc.HasBMPK {
+			rcols := make([]string, len(sc.BMPKRangeCols))
+			for i, col := range sc.BMPKRangeCols {
+				rcols[i] = sc.Table.Columns[col].Name
+			}
 			rows = append(rows, ExplainRow{
 				ObjectType:    "TABLE",
 				SchemaName:    "public",
 				ObjectName:    sc.Table.Name,
 				KeyType:       "PRIMARY_KEY",
 				KeyName:       "",
-				RangeColumns:  []string{},
+				RangeColumns:  rcols,
 				FilterIndexes: []string{},
 				Path:          sc.Path,
 			})
@@ -905,8 +914,51 @@ func planTableScan(t *TableDef, path string, where *Expr, order []SortKey, pagin
 		return rangeCols, eqCount
 	}
 
-	// Priority 1: full equality on every column of PK or UNIQUE in top-level AND.
-	if len(terms) > 0 {
+	allSingleEqPK := func() bool {
+		if len(t.PK) == 0 {
+			return false
+		}
+		for _, col := range t.PK {
+			found := false
+			for _, term := range terms {
+				if term.Col == col && term.Kind == ExprEq {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Priority 1a: single '=' on every column of PRIMARY KEY in top-level AND.
+	if len(terms) > 0 && allSingleEqPK() {
+		rc, eq := rangeMatch(keys[0])
+		return &ScanPlan{
+			Table:       t,
+			Path:        path,
+			Kind:        PlanPK,
+			KeyName:     "",
+			KeyCols:     t.PK,
+			RangeCols:   rc,
+			EqPrefixLen: eq,
+		}
+	}
+
+	var bm *BMNode
+	if where != nil && len(t.Indexes) > 0 {
+		bm = extractBMTree(t, where, false)
+	}
+	hasOrderBM := len(order) > 0 && order[0].Col >= 0
+	if hasOrderBM {
+		ix, ok := t.BitmapIndexOn(order[0].Col)
+		hasOrderBM = ok && !ix.IsArray
+	}
+
+	// Priority 1b: full equality (= / IN) on PK or UNIQUE when no bitmap index participates.
+	if len(terms) > 0 && !hasNonPKBMLeaf(bm) && !hasOrderBM {
 		for _, k := range keys {
 			rc, eq := rangeMatch(k)
 			if eq == len(k.cols) {
@@ -923,11 +975,9 @@ func planTableScan(t *TableDef, path string, where *Expr, order []SortKey, pagin
 		}
 	}
 
-	// Priority 2: single-column bitmap combination across AND, OR, NOT.
-	if where != nil && len(t.Indexes) > 0 {
-		if bm := extractBMTree(t, where, false); bm != nil {
-			return assembleBitmapPlan(t, path, bm, order, paginated)
-		}
+	// Priority 2: single-column bitmap combination and BitmapPK across AND, OR, NOT.
+	if bm != nil && (hasNonPKBMLeaf(bm) || hasOrderBM || isCompoundShadowPK(bm)) {
+		return assembleBitmapPlan(t, path, bm, order, paginated)
 	}
 
 	// Priority 3a: longest matching prefix of PK or UNIQUE (tie-break: eqCount, PK, UNIQUE byte order).
@@ -1003,6 +1053,9 @@ func extractBMTree(t *TableDef, e *Expr, exact bool) *BMNode {
 			}
 			chs = append(chs, b)
 		}
+		if !exact && len(t.Indexes) > 0 && len(t.PK) > 0 {
+			chs = foldShadowCompositePK(t, chs, e.Children)
+		}
 		if len(chs) == 0 {
 			return nil
 		}
@@ -1039,34 +1092,141 @@ func extractBMTree(t *TableDef, e *Expr, exact bool) *BMNode {
 		if !e.IsNarrowingLeaf() {
 			return nil
 		}
-		ix, ok := t.BitmapIndexOn(e.Col)
-		if !ok {
-			return nil
-		}
 		isArrayOp := e.Kind == ExprHas || e.Kind == ExprHasAny || e.Kind == ExprHasAll
-		if isArrayOp != ix.IsArray {
-			return nil
+		if ix, ok := t.BitmapIndexOn(e.Col); ok {
+			if isArrayOp != ix.IsArray {
+				return nil
+			}
+			if e.Kind == ExprBetween && exact {
+				loLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[:1]}
+				hiLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[1:2]}
+				return &BMNode{
+					Kind: ExprAnd,
+					Children: []*BMNode{
+						{Kind: ExprRange, Col: e.Col, Index: ix, Leaf: loLeaf},
+						{Kind: ExprRange, Col: e.Col, Index: ix, Leaf: hiLeaf},
+					},
+				}
+			}
+			return &BMNode{Kind: e.Kind, Col: e.Col, Index: ix, Leaf: e}
 		}
-		if e.Kind == ExprBetween && exact {
-			loLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[:1]}
-			hiLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[1:2]}
-			return &BMNode{
-				Kind: ExprAnd,
-				Children: []*BMNode{
-					{Kind: ExprRange, Col: e.Col, Index: ix, Leaf: loLeaf},
-					{Kind: ExprRange, Col: e.Col, Index: ix, Leaf: hiLeaf},
-				},
+		if !isArrayOp && len(t.Indexes) > 0 && len(t.PK) > 0 && e.Col == t.PK[0] {
+			if e.Kind == ExprBetween && exact {
+				loLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[:1]}
+				hiLeaf := &Expr{Kind: ExprRange, Col: e.Col, Bounds: e.Bounds[1:2]}
+				return &BMNode{
+					Kind: ExprAnd,
+					Children: []*BMNode{
+						{Kind: ExprRange, Col: e.Col, IsPK: true, PKRangeCols: []int{e.Col}, PKTerms: []*Expr{loLeaf}, Leaf: loLeaf},
+						{Kind: ExprRange, Col: e.Col, IsPK: true, PKRangeCols: []int{e.Col}, PKTerms: []*Expr{hiLeaf}, Leaf: hiLeaf},
+					},
+				}
+			}
+			return &BMNode{Kind: e.Kind, Col: e.Col, IsPK: true, PKRangeCols: []int{e.Col}, PKTerms: []*Expr{e}, Leaf: e}
+		}
+		return nil
+	}
+}
+
+func hasNonPKBMLeaf(n *BMNode) bool {
+	if n == nil {
+		return false
+	}
+	//exhaustive:ignore
+	switch n.Kind {
+	case ExprAnd, ExprOr, ExprNot:
+		return slices.ContainsFunc(n.Children, hasNonPKBMLeaf)
+	default:
+		return !n.IsPK
+	}
+}
+
+func isCompoundShadowPK(n *BMNode) bool {
+	if n == nil {
+		return false
+	}
+	//exhaustive:ignore
+	switch n.Kind {
+	case ExprOr, ExprNot:
+		return true
+	case ExprAnd:
+		return slices.ContainsFunc(n.Children, isCompoundShadowPK)
+	default:
+		return false
+	}
+}
+
+func foldShadowCompositePK(t *TableDef, chs []*BMNode, directTerms []*Expr) []*BMNode {
+	var pkCols []int
+	var pkTerms []*Expr
+	for _, col := range t.PK {
+		hasEq, hasBound := false, false
+		var colTerms []*Expr
+		for _, term := range directTerms {
+			if term.Col != col {
+				continue
+			}
+			//exhaustive:ignore
+			switch term.Kind {
+			case ExprEq, ExprIn, ExprInQuery, ExprIsNull:
+				hasEq = true
+				colTerms = append(colTerms, term)
+			case ExprRange, ExprBetween:
+				hasBound = true
+				colTerms = append(colTerms, term)
 			}
 		}
-		return &BMNode{Kind: e.Kind, Col: e.Col, Index: ix, Leaf: e}
+		if hasEq {
+			pkCols = append(pkCols, col)
+			pkTerms = append(pkTerms, colTerms...)
+		} else if hasBound {
+			pkCols = append(pkCols, col)
+			pkTerms = append(pkTerms, colTerms...)
+			break
+		} else {
+			break
+		}
 	}
+	if len(pkCols) == 0 {
+		return chs
+	}
+	if len(pkCols) == 1 {
+		pkCount := 0
+		for _, ch := range chs {
+			if ch.IsPK {
+				pkCount++
+			}
+		}
+		if pkCount <= 1 {
+			return chs
+		}
+	}
+	pk0 := t.PK[0]
+	out := make([]*BMNode, 0, len(chs)+1)
+	for _, ch := range chs {
+		if ch.IsPK {
+			continue
+		}
+		if len(pkCols) > 1 && slices.Contains(pkCols, ch.Col) && ch.Kind != ExprAnd && ch.Kind != ExprOr && ch.Kind != ExprNot {
+			continue
+		}
+		out = append(out, ch)
+	}
+	out = append(out, &BMNode{
+		Kind:        ExprRange,
+		Col:         pk0,
+		IsPK:        true,
+		PKRangeCols: pkCols,
+		PKTerms:     pkTerms,
+	})
+	return out
 }
 
 func mergeSiblingBMRanges(chs []*BMNode) []*BMNode {
 	var out []*BMNode
 	byCol := map[int]*BMNode{}
 	for _, ch := range chs {
-		if ch.Kind != ExprRange && ch.Kind != ExprBetween {
+		if ch.IsPK || (ch.Kind != ExprRange && ch.Kind != ExprBetween) {
 			out = append(out, ch)
 			continue
 		}
@@ -1103,8 +1263,12 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 					sp.OrderPKDesc = pkDesc
 					sp.KeyOrdered = true
 				}
-			} else if len(t.PK) == 1 && len(order) == 1 && order[0].Col == t.PK[0] {
+			}
+		}
+		if !sp.KeyOrdered {
+			if pkDesc, ok := matchesShadowPKPrefix(t, order, paginated); ok {
 				sp.OrderByPK = true
+				sp.OrderPKDesc = pkDesc
 				sp.KeyOrdered = true
 			}
 		}
@@ -1136,6 +1300,9 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 		}
 		byName[ix.Name] = &BMReadInfo{Index: ix, Narrows: narrows}
 	}
+	if sp.OrderByPK {
+		sp.HasBMPK = true
+	}
 	var walk func(n *BMNode)
 	walk = func(n *BMNode) {
 		//exhaustive:ignore
@@ -1145,6 +1312,13 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 				walk(ch)
 			}
 		default:
+			if n.IsPK {
+				sp.HasBMPK = true
+				if len(n.PKRangeCols) > len(sp.BMPKRangeCols) {
+					sp.BMPKRangeCols = slices.Clone(n.PKRangeCols)
+				}
+				return
+			}
 			addRead(n.Index, true)
 		}
 	}
@@ -1159,6 +1333,30 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 	slices.SortFunc(reads, func(a, b BMReadInfo) int { return cmp.Compare(a.Index.Name, b.Index.Name) })
 	sp.BMReads = reads
 	return sp
+}
+
+func matchesShadowPKPrefix(t *TableDef, order []SortKey, exactLen bool) (pkDesc bool, ok bool) {
+	if len(t.PK) == 0 || len(order) == 0 {
+		return false, false
+	}
+	if exactLen {
+		if len(order) != len(t.PK) {
+			return false, false
+		}
+	} else if len(order) > len(t.PK) {
+		return false, false
+	}
+	for i, k := range order {
+		if k.Col != t.PK[i] {
+			return false, false
+		}
+		if i == 0 {
+			pkDesc = k.Desc
+		} else if k.Desc != pkDesc {
+			return false, false
+		}
+	}
+	return pkDesc, true
 }
 
 func matchesRemPK(t *TableDef, rest []SortKey, firstCol int, exactLen bool) (pkDesc bool, ok bool) {
@@ -1369,6 +1567,10 @@ func predictCoverForCols(t *TableDef, sp *ScanPlan, cols map[int]bool, eligible 
 		return CoverInfo{Eligible: true, Covered: true, UniqueCovered: true}
 
 	case PlanBitmap:
+		if sp.OrderByPK {
+			// OrderByPK scans table_row directly via ScanPage.
+			return CoverInfo{Eligible: true, Covered: false}
+		}
 		// Mirror access/cover.go:newBitmapCover.
 		fixed := map[int]bool{}
 		var walkFixed func(n *BMNode)
@@ -1385,8 +1587,38 @@ func predictCoverForCols(t *TableDef, sp *ScanPlan, cols map[int]bool, eligible 
 			case ExprIsNull:
 				fixed[n.Col] = true
 			case ExprEq:
-				if !n.Index.IsArray {
+				if n.IsPK {
+					for _, col := range n.PKRangeCols {
+						hasSingleEq := false
+						for _, term := range n.PKTerms {
+							if term.Col == col && term.Kind == ExprEq {
+								hasSingleEq = true
+								break
+							}
+						}
+						if !hasSingleEq {
+							break
+						}
+						fixed[col] = true
+					}
+				} else if !n.Index.IsArray {
 					fixed[n.Col] = true
+				}
+			default:
+				if n.IsPK {
+					for _, col := range n.PKRangeCols {
+						hasSingleEq := false
+						for _, term := range n.PKTerms {
+							if term.Col == col && term.Kind == ExprEq {
+								hasSingleEq = true
+								break
+							}
+						}
+						if !hasSingleEq {
+							break
+						}
+						fixed[col] = true
+					}
 				}
 			}
 		}

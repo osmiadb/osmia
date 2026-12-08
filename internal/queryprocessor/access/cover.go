@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -77,7 +78,7 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where *BitmapExpr, 
 	if err != nil {
 		return nil, err
 	}
-	fixed := fixedColumns(specs, where)
+	fixed := fixedColumns(t.Def, specs, where)
 	rowPrefix, err := keyspace.TableRowPrefix(uint64(t.Def.ID), kt)
 	if err != nil {
 		return nil, err
@@ -124,7 +125,7 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where *BitmapExpr, 
 // outermost AND of where gives every row of the scan, by the position of its
 // column. A leaf '=' of a NULL, or of a value that no key holds, gives the
 // scan no row.
-func fixedColumns(specs []bitmapIndexSpec, where *BitmapExpr) map[int]types.Value {
+func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where *BitmapExpr) map[int]types.Value {
 	out := map[int]types.Value{}
 	var walk func(e *BitmapExpr)
 	walk = func(e *BitmapExpr) {
@@ -142,6 +143,21 @@ func fixedColumns(specs []bitmapIndexSpec, where *BitmapExpr) map[int]types.Valu
 		case BitmapEq:
 			if spec, ok := specByID(specs, e.IndexID); ok && !spec.isArray {
 				out[spec.colPos] = e.Value
+			}
+		case BitmapPK:
+			if !e.PKEmpty {
+				for i, col := range e.PKRange.Columns {
+					if i >= len(def.PrimaryKey.Columns) {
+						break
+					}
+					v, ok := col.one()
+					if !ok {
+						break
+					}
+					if pos, found := def.ColumnIndex(def.PrimaryKey.Columns[i]); found {
+						out[pos] = v
+					}
+				}
 			}
 		}
 	}

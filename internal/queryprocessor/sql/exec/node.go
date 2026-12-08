@@ -140,19 +140,76 @@ func count(x *bind.Expr, env *bind.Env) (int64, error) {
 	return v.AsInt64(), nil
 }
 
+const (
+	projectBatchMaxRows  = 1024
+	projectBatchMaxBytes = 4 << 20
+)
+
 // project runs the Project n: for each row of its input, it passes the row
 // of the values of its items, with at least the size of its values so that
 // synthetic or expanded rows count in working memory if held downstream.
+// When n.Batch is true and items contain unconditional link paths or
+// correlated subqueries, finalized rows are buffered in bounded chunks and
+// evaluated after ascending multi-seek prefetching.
 func (r *run) project(n *plan.Project, env *bind.Env, left []types.Value, out emit) error {
-	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
-		values := make([]types.Value, len(n.Items))
-		for j, x := range n.Items {
-			v, err := x.Eval(row, env)
-			if err != nil {
-				return false, err
+	if !n.Batch || !needsItemsBatch(n.Items, nil) {
+		return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
+			values := make([]types.Value, len(n.Items))
+			for j, x := range n.Items {
+				v, err := x.Eval(row, env)
+				if err != nil {
+					return false, err
+				}
+				values[j] = v
 			}
-			values[j] = v
+			return out(values, access.RowMemorySize(size, values))
+		})
+	}
+	bufScope := r.acct.Scope()
+	defer bufScope.Release()
+	var (
+		bufRows  [][]types.Value
+		bufSizes []int
+		bufHeld  []int
+		bufBytes int
+		stopped  bool
+	)
+	flush := func() (bool, error) {
+		if len(bufRows) == 0 {
+			return true, nil
 		}
-		return out(values, access.RowMemorySize(size, values))
+		more, err := r.projectBatch(bufRows, bufSizes, nil, n.Items, nil, env, func(i int, vals []types.Value, sz int) (bool, error) {
+			bufScope.ReleaseBytes(bufHeld[i])
+			bufHeld[i] = 0
+			return out(vals, sz)
+		})
+		bufScope.Release()
+		bufRows = bufRows[:0]
+		bufSizes = bufSizes[:0]
+		bufHeld = bufHeld[:0]
+		bufBytes = 0
+		if !more {
+			stopped = true
+		}
+		return more, err
+	}
+	err := r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
+		held := access.RowMemorySize(size, row)
+		if err := bufScope.Hold(held); err != nil {
+			return false, err
+		}
+		bufRows = append(bufRows, row)
+		bufSizes = append(bufSizes, size)
+		bufHeld = append(bufHeld, held)
+		bufBytes += held
+		if len(bufRows) >= projectBatchMaxRows || bufBytes >= projectBatchMaxBytes {
+			return flush()
+		}
+		return true, nil
 	})
+	if err != nil || stopped {
+		return err
+	}
+	_, err = flush()
+	return err
 }

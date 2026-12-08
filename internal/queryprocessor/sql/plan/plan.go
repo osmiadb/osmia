@@ -122,7 +122,13 @@ func UsedLinks(p Plan) []bind.UsedLink {
 func nested(n bind.Nested) Subplans {
 	s := Subplans{Paths: n.Paths, Types: n.Types, Links: n.Links}
 	for _, q := range n.Subqueries {
-		s.Subqueries = append(s.Subqueries, query(q.Query))
+		root := query(q.Query)
+		if q.Holds {
+			if proj, ok := root.(*Project); ok {
+				proj.Batch = true
+			}
+		}
+		s.Subqueries = append(s.Subqueries, root)
 		s.keepsRows = append(s.keepsRows, q.KeepsRows)
 	}
 	return s
@@ -228,13 +234,22 @@ func build(s bind.Statement) Plan {
 		if s.Paginated {
 			return paginatedSelect(s)
 		}
-		return &Select{Subplans: nested(s.Nested), Columns: s.Columns, Root: query(&s.Query)}
+		root := query(&s.Query)
+		if s.Limit != nil {
+			if proj, ok := root.(*Project); ok {
+				proj.Batch = true
+			}
+		}
+		return &Select{Subplans: nested(s.Nested), Columns: s.Columns, Root: root}
 	case *bind.Explain:
 		return &Explain{Of: Build(s.Statement)}
 	case *bind.Insert:
 		p := &Insert{Subplans: nested(s.Nested), Insert: *s}
 		if s.Query != nil {
 			p.Source = query(s.Query)
+			if proj, ok := p.Source.(*Project); ok {
+				proj.Batch = true
+			}
 		}
 		return p
 	case *bind.Update:
@@ -335,9 +350,22 @@ func Reads(p Plan) []Read {
 		at, path, hop int
 	}
 	var all []placed
+	hopByPath := map[int][]Read{}
 	for _, s := range Scans(p) {
 		for _, r := range s.reads() {
 			all = append(all, placed{read: r, at: s.At, path: -1})
+		}
+		if s.Bitmap != nil {
+			for _, hg := range s.Bitmap.HopReads {
+				if hg.Path == nil {
+					continue
+				}
+				reads := make([]Read, len(hg.Reads))
+				for i, sr := range hg.Reads {
+					reads[i] = Read{ObjectType: "TABLE", ReadName: sr.ReadName()}
+				}
+				hopByPath[hg.Path.Index] = reads
+			}
 		}
 	}
 	for _, s := range StreamScans(p) {
@@ -347,6 +375,12 @@ func Reads(p Plan) []Read {
 		all = append(all, placed{read: Read{ObjectType: "STREAM", ReadName: s.ReadName()}, at: s.At, path: -1})
 	}
 	for _, path := range Paths(p) {
+		if hrs, ok := hopByPath[path.Index]; ok {
+			for _, r := range hrs {
+				all = append(all, placed{read: r, at: path.At, path: path.First, hop: path.Hops})
+			}
+			continue
+		}
 		all = append(all, placed{read: pathRead(path), at: path.At, path: path.First, hop: path.Hops})
 	}
 	slices.SortStableFunc(all, func(a, b placed) int {

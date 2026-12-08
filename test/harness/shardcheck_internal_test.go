@@ -286,6 +286,11 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	consShardMetaKey := keyspace.ConsumerShardMetaKey(99)
+	consDLQAgeKey, err := keyspace.ConsumerDLQAgeKey(99, 1000, keyspace.ForTenant(tn))
+	if err != nil {
+		t.Fatal(err)
+	}
 	streamEndKey := keyspace.StreamEndKey(uint64(keepID))
 	streamMetaKey := keyspace.StreamShardStatsKey(uint64(keepID))
 
@@ -324,6 +329,9 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 	honest[shardmap.GlobalID].Tables[string(sharedSeqKey)] = "\x08\x01"
 	honest[rightTenantShard].Tables[string(tenantSeqKey)] = "\x08\x01"
 	honest[rightTenantShard].Tables[string(tenantConsKey)] = "x"
+	honest[shardmap.GlobalID].Tables[string(consShardMetaKey)] = "x"
+	honest["shard_1"].Tables[string(consShardMetaKey)] = "x"
+	honest[rightTenantShard].Tables[string(consDLQAgeKey)] = "x"
 	honest[shardmap.GlobalID].Tables[string(streamEndKey)] = "x"
 	honest[shardmap.GlobalID].Tables[string(streamMetaKey)] = "x"
 	honest[shardmap.GlobalID].Columnar[uint64(aoTbl.ID)] = []columnar.Row{{Seq: 1, Time: 100}}
@@ -366,6 +374,18 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 		l2 := baseLayers()
 		l2[shardmap.MetaID].Tables[string(tenantConsKey)] = "x"
 		assertSH1(t, CheckShardPlacement(l2, nil), "consumer_state")
+
+		l3 := baseLayers()
+		l3[shardmap.MetaID].Tables[string(consShardMetaKey)] = "x"
+		assertSH1(t, CheckShardPlacement(l3, nil), "consumer_state shard meta")
+
+		l4 := baseLayers()
+		l4[wrongTenantShard].Tables[string(consDLQAgeKey)] = "x"
+		assertSH1(t, CheckShardPlacement(l4, nil), "consumer_state DLQ age")
+
+		l5 := baseLayers()
+		l5[shardmap.MetaID].Tables[string(consDLQAgeKey)] = "x"
+		assertSH1(t, CheckShardPlacement(l5, nil), "consumer_state DLQ age")
 	})
 
 	t.Run("stream_end and stream_meta on meta", func(t *testing.T) {
@@ -453,6 +473,18 @@ func TestMergeShardLayersReportsColumnarAndStreamSH1Violations(t *testing.T) {
 		})
 		if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "columnar table 7 row") {
 			t.Fatalf("mergeShardLayers collision reported %v, want 1 SH-1 violation for columnar row", vs)
+		}
+	})
+
+	t.Run("per-shard ConsumerShardMetaKey allowed on multiple shards", func(t *testing.T) {
+		metaKey := string(keyspace.ConsumerShardMetaKey(99))
+		_, vs := mergeShardLayers(map[string]Model{
+			shardmap.MetaID:   {Tables: map[string]string{}},
+			shardmap.GlobalID: {Tables: map[string]string{metaKey: "a"}},
+			"shard_1":         {Tables: map[string]string{metaKey: "b"}},
+		})
+		if len(vs) != 0 {
+			t.Fatalf("mergeShardLayers with ConsumerShardMetaKey on shard_0 and shard_1 reported %v, want none", vs)
 		}
 	})
 }

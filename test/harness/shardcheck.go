@@ -44,11 +44,17 @@ func isCatalogKey(key []byte) bool {
 	return false
 }
 
-// isShardStreamKey reports whether key is a key of the end or of the counts
-// of a Stream. Each shard that has events of a Stream keeps them under the
-// same keys.
+// isShardStreamKey reports whether key is a per-shard metadata key of a Stream
+// or Consumer. Each shard that holds events or consumer state keeps these
+// under the same keys.
 func isShardStreamKey(key []byte) bool {
-	return bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag())
+	if bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag()) {
+		return true
+	}
+	if _, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
+		return true
+	}
+	return false
 }
 
 // mergeShardLayers combines the KV, Stream, and Columnar layers across all
@@ -557,6 +563,23 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				vs = append(vs, shardViolation("SH-1", "table %d columnar_seq key for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.ConsumerState.Tag()):
+			if _, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
+				if shardID == shardmap.MetaID {
+					vs = append(vs, shardViolation("SH-1", "consumer_state shard meta key %x placed on %q (%s)", key, shardID, where))
+				}
+				return
+			}
+			if _, _, dlqTn, err := keyspace.DecodeConsumerDLQAgeKey(key); err == nil {
+				want := shardmap.GlobalID
+				tenantID, hasTenant := dlqTn.ID()
+				if hasTenant {
+					want = sm.ShardForTenant(tenantID)
+				}
+				if shardID != want {
+					vs = append(vs, shardViolation("SH-1", "consumer_state DLQ age key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
+				}
+				return
+			}
 			_, tn, _, derr := keyspace.DecodeConsumerStatePrefix(key)
 			if derr != nil {
 				vs = append(vs, shardViolation("SH-1", "shard %q (%s) has consumer_state key %x, which does not decode: %v", shardID, where, key, derr))

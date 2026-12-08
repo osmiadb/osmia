@@ -99,7 +99,7 @@ Consumer は、受け取る対象のイベントごとに、次の状態のど�
   * イベントが削除された。
   * Consumer が削除された。
 * 無効な `receipt` を使った決着と `EXTEND` は、`RECEIPT_INVALID` で失敗する。配信の `receipt` を [`CANCEL`](streams.ja.md#cancel) に渡した場合と、未可視イベントの `receipt`（[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend)）を `ACK`、`NAK`、`DEFER`、`TERM` に渡した場合も、`RECEIPT_INVALID` とする。
-* `EXTEND` は、期限を、受け付けた時点から `ack_wait` 後に延ばす。延長の回数に上限はない。`receipt` は変わらない。
+* `EXTEND` は、期限を、受け付けた時点から `ack_wait` 後に延ばす。延長の回数に上限はない。`receipt` と、[`system.inflight`](system-views.ja.md#systeminflight) の `delivered_at` は変わらない。
 * 1 回の配信の `ack_wait` は、配信した時点の設定値で決まる。配信のメッセージは、この値を運ぶ（[API](api.ja.md#grpc-サービス定義)）。`EXTEND` で延ばす長さも、この値である。
 * `ALTER CONSUMER` で `ack_wait` を変えても、すでに配信したイベントの期限は変わらない。変えた値は、変更の後の配信から使う。
 
@@ -158,7 +158,7 @@ TERM ? REASON 'invalid order';
 * 決着はコミットしたときにだけ効く。トランザクションがアボートした場合、イベントは処理中のまま残り、`ack_wait` を過ぎると再配信される。
 * コミットのときに `receipt` が有効であることを確かめる（[`receipt`](#receipt)）。無効な場合は、トランザクション全体をアボートする（`RECEIPT_INVALID`）。
 * 1 つのトランザクションに同じ `receipt` を 2 回書いた場合（[`CANCEL`](streams.ja.md#cancel) や構造化 `Settlement` との重複を含む）はエラー（`INVALID_REQUEST`）とする。
-* `EXTEND` はトランザクションに含めない（`Settle` RPC で送る）。公式 SDK はハンドラの実行中に自動で `EXTEND` を送り続ける。
+* `EXTEND` はトランザクションに含めない（`Settle` RPC で送る）。公式 SDK の自動延長とハンドラ実行時間の上限は、[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)にある。
 
 ## DLQ
 

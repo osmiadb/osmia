@@ -105,7 +105,7 @@
 * `DISK_FULL` の間も、`/readyz` は `200` を返す。読み取りと、空きを作る削除は続けられる。ロードバランサから外すと、書き込みのクライアントは、理由の分かる `DISK_FULL` の代わりに、接続の失敗を受けることになるためである。
 * シェルや `curl` を持たない最小コンテナイメージ（distroless など）の内部から準備完了を確かめるヘルスチェック（Docker Compose の `healthcheck` など）には、`/readyz` を呼び出す [`osmia ready`](cli.ja.md#osmia-ready) を使う。公式コンテナイメージには固定の `HEALTHCHECK` を埋め込まない。待ち受けアドレスや TLS の変更、および長い WAL の再生中に、固定の検査が失敗してコンテナが異常と判定されたり再起動されたりするのを防ぐためである。
 * `/metrics` はオブジェクト名や稼働量を含むため、認証有効時は `monitor` または `admin` ロールのトークンを必須とする（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
-* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標は `system.table_tenants`、`system.stream_tenants`、`system.consumer_tenants` で参照する（[システムビュー](system-views.ja.md)）。
+* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標と稼働量は `system.table_tenants`、`system.stream_tenants`、`system.consumer_tenants`、`system.tenant_stats` で参照する（[システムビュー](system-views.ja.md)）。
 
 ## 監視指標
 

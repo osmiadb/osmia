@@ -55,7 +55,7 @@ CREATE TABLE plans (
   * **共有マスタテーブル（`SHARED` を宣言した通常テーブル）：** 料金プラン、機能フラグ、国・通貨コードなど全テナント共通のマスタデータ向けに、`CREATE TABLE` で `SHARED` を明示した通常テーブルだけは、**テナント ID を指定した `Query` およびトランザクションからも `SELECT`（サブクエリを含む読み取り）ができる**。`SHARED` テーブルへの書き込み（`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE TABLE`）は、従来どおりテナント ID を指定していないトランザクション（Shard 0）からのみ行え、テナント ID を指定したトランザクションからは行えない（`INVALID_REQUEST`）。`SHARED` はテーブル作成時にだけ宣言でき、後から変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。
 * テナントなしのイベントは、テナント ID を指定したトランザクションからは見えない（[Stream を読む](streams.ja.md#stream-を読む)）。
 
-テナントごとの上限（`max_size_per_tenant`、`max_inflight_per_tenant`）と `PURGE TENANT` は、テナント ID を持つデータとイベントにだけ適用する。テナントなしのデータには適用しない。テナント別のシステムビューは、テナントなしのイベントも、1 つの行として返す。
+テナントごとの上限（`max_size_per_tenant`、`max_inflight_per_tenant`）と `PURGE TENANT` は、テナント ID を持つデータとイベントにだけ適用する。テナントなしのデータには適用しない。イベントのテナント別のシステムビューと[`system.tenant_stats`](system-views.ja.md#systemtenant_stats)は、テナントなしの分も 1 つの行（`tenant IS NULL`）として返す。
 
 ### 大元のテナントテーブルの設計指針
 
@@ -208,7 +208,7 @@ PURGE TENANT 'tenant_42';
   * `TENANT KEY` を宣言した全テーブルの行
   * 全 Stream のイベント。まだ見えていないイベントと、DLQ に移されたイベントを含む
   * テナントごとの採番のカウンタ（`AUTO_INCREMENT` と Append-Only テーブルの内部連番）
-  * テナントごとの監視指標と、Consumer の配信状態
+  * テナントごとの監視指標（[`system.tenant_stats`](system-views.ja.md#systemtenant_stats) のそのテナントの過去の区切りと進行中の集計を含む。`PURGE TENANT` をコミットしたトランザクション自身と、それより前のスナップショットで開始した操作も記録しない）と、Consumer の配信状態
   * そのテナントの冪等キー
   * そのテナント ID を指定して登録したジョブ（強制終了して、記録を消す）と、全テナント横断の DML のジョブがそのシャードに持つそのテナントの途中の進捗位置（横断ジョブ自体は止めない。[処理のしかた](jobs.ja.md#処理のしかた)）
 * 削除したイベントは、Seek や Replay でも、再投入でも現れない。処理中のイベントおよびまだ見えていないイベントの `receipt` は無効になり、決着と `CANCEL` は拒否される（`RECEIPT_INVALID`）。
@@ -236,4 +236,5 @@ PURGE TENANT 'tenant_42';
 | JWT によるテナント ID の固定 | [外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt) |
 | テナントに対する権限 | [権限](security.ja.md#権限) |
 | システムビューに見えるテナント | [システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲) |
+| テナントごとの稼働量と負荷の統計 | [テナントの統計](system-views.ja.md#テナントの統計) |
 | テナント ID をテーブルの後に置くキーの配置 | [キーの種類](architecture.ja.md#キーの種類) |

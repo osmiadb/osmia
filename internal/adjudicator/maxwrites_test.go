@@ -124,11 +124,12 @@ func TestTheEntryOfACancelWritesAtMostItsBound(t *testing.T) {
 }
 
 // The entry of a REDRIVE and of a deletion from a DLQ writes at most what
-// MaxWrites counts for it, with the largest events and the longest tenant
-// ID: a REDRIVE of the oldest events of the DLQ, which moves the key of the
-// oldest event of the tenant, and a deletion of the rest, which moves the
-// lowest held position and deletes positions that nothing else holds. On a
-// 'LIMITS' Stream, max_age deleted the events from the Stream before.
+// MaxWrites counts for it, with the largest events, the longest reason, and
+// the longest tenant ID: a REDRIVE of the oldest events of the DLQ, which
+// keeps their reasons and moves the key of the oldest event of the tenant,
+// and a deletion of the rest, which moves the lowest held position and
+// deletes positions that nothing else holds. On a 'LIMITS' Stream, max_age
+// deleted the events from the Stream before.
 func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 	for _, workQueue := range []bool{false, true} {
 		c := testConsumer(10, 1)
@@ -148,7 +149,14 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 		}
 		for _, d := range ds {
 			e.clk.add(time.Second)
-			e.settleAll(t, c, commitrequest.SettleTerm, d)
+			r, err := keyspace.DecodeReceipt(d.Receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.mustCommit(t, commitrequest.ConsumerSettle{
+				Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+				Action: commitrequest.SettleTerm, HasReason: true, Reason: longReason,
+			})
 		}
 		if !workQueue {
 			e.clk.add(time.Hour)

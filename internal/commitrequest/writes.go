@@ -49,7 +49,7 @@ var (
 	maxDeadLetterBytes = len(keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{
 		Event: largestEvent, Reason: keyspace.DeadLetterTerm, HasLastError: true, LastError: longestReason,
 	}))
-	maxPendingBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent, FromRedrive: true}))
+	maxPendingBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent, FromRedrive: true, HasLastError: true, LastError: longestReason}))
 	consumerMetaBytes  = len(keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{}))
 	consumerStatsBytes = len(keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{}))
 	consumerTimeBytes  = len(keyspace.EncodeConsumerTimeValue(0))
@@ -243,9 +243,9 @@ func dlqBound(c uint64, has bool, id string, items []DeadLetter) (b writeBound, 
 // the REDRIVE r, as a transaction counts its writes. It fails when a key
 // cannot hold the tenant of r. Each event leaves the DLQ, as dlqBound
 // counts, and waits for a delivery: the entry puts its key and its record,
-// which counts the largest event. The event keeps the position that it
-// holds in the Stream layer, so the REDRIVE writes no key of the held
-// positions.
+// which counts the largest event and the longest reason. The event keeps
+// the position that it holds in the Stream layer, so the REDRIVE writes no
+// key of the held positions.
 func (r ConsumerRedrive) MaxWrites() (int, error) {
 	b, tenant, _ := dlqBound(r.Consumer, r.HasTenant, r.Tenant, r.Items)
 	for _, it := range r.Items {

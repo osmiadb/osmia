@@ -2286,3 +2286,36 @@ func TestTruncateDeletesTheHoldOfARedrivenEvent(t *testing.T) {
 		t.Fatalf("after the TRUNCATE the state has %d tenants and %d owner keys, want none", len(st.tenants), len(st.owners))
 	}
 }
+
+// A REDRIVE keeps the last reason of a NAK or a TERM: a later NAK with no
+// reason leaves it, as for an event that never left the queue.
+func TestARedriveKeepsTheLastError(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.MaxDeliver = 1
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", ""))
+	ds := e.deliver(t, c, 1)
+	r, err := keyspace.DecodeReceipt(ds[0].Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, HasTenant: true, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+		Action: commitrequest.SettleTerm, HasReason: true, Reason: "boom"})
+	lastError := func() (bool, string) {
+		part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant("a"))
+		for _, d := range e.readConsumer(t, c).tenants[string(part)].dlq {
+			return d.HasLastError, d.LastError
+		}
+		t.Fatal("the DLQ is empty")
+		return false, ""
+	}
+	if has, le := lastError(); !has || le != "boom" {
+		t.Fatalf("after the first TERM the last_error is %v %q, want boom", has, le)
+	}
+	e.mustCommit(t, e.redriveOf(t, c, ds[0]))
+	again := e.deliver(t, c, 1)
+	e.settleAll(t, c, commitrequest.SettleNak, again...)
+	if has, le := lastError(); !has || le != "boom" {
+		t.Fatalf("after a REDRIVE and a NAK with no reason the last_error is %v %q, want boom", has, le)
+	}
+}

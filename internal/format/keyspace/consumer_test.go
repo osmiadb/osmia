@@ -260,14 +260,14 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 	}{{false, ""}, {true, ""}, {true, strings.Repeat("k\x00", 200)}} {
 		ev := keyspace.ConsumerEvent{StreamEventRef: ref, Seq: math.MaxUint64, EmittedAt: math.MinInt64, VisibleAt: math.MaxInt64, Type: "invoice.paid", HasOrderingKey: ok.has, OrderingKey: ok.key}
 		for _, redrive := range []bool{false, true} {
-			p := keyspace.ConsumerPending{Event: ev, RedriveCount: math.MaxUint64, FromRedrive: redrive}
-			if got, err := keyspace.DecodeConsumerPending(keyspace.EncodeConsumerPending(p)); err != nil || got != p {
-				t.Errorf("pending: %+v, %v, want %+v", got, err, p)
-			}
 			for _, lastErr := range []struct {
 				has bool
 				s   string
 			}{{false, ""}, {true, ""}, {true, "payment API timeout"}} {
+				p := keyspace.ConsumerPending{Event: ev, RedriveCount: math.MaxUint64, FromRedrive: redrive, HasLastError: lastErr.has, LastError: lastErr.s}
+				if got, err := keyspace.DecodeConsumerPending(keyspace.EncodeConsumerPending(p)); err != nil || got != p {
+					t.Errorf("pending: %+v, %v, want %+v", got, err, p)
+				}
 				f := keyspace.ConsumerInflight{
 					Event: ev, DueAt: -5, RetryWaiting: !redrive, AckWaitMicros: math.MaxInt64, DeliveredAt: math.MinInt64 + 1, Token: math.MaxUint64, DeliverCount: 7,
 					RedriveCount: 8, HasLastError: lastErr.has, LastError: lastErr.s, FromRedrive: redrive,

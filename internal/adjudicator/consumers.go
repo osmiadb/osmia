@@ -2336,8 +2336,8 @@ func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitreq
 // within it: the commit time at the queue_gen 1 when it is after the last
 // place of the tenant, and else the last place at the next queue_gen. So a
 // redriven event never has a queue_gen of 0, the queue_gen of the place of
-// an event that became visible. An event keeps holding its position, and its
-// deliveries start again from 0.
+// an event that became visible. An event keeps holding its position and the
+// last reason of a NAK or a TERM, and its deliveries start again from 0.
 func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) {
 	c, t, ok := r.dlqTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
 	if !ok {
@@ -2361,7 +2361,9 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) {
 			return
 		}
 		pos.Seq = d.Event.Seq
-		p := keyspace.ConsumerPending{Event: d.Event, RedriveCount: d.RedriveCount + 1, FromRedrive: true}
+		p := keyspace.ConsumerPending{
+			Event: d.Event, RedriveCount: d.RedriveCount + 1, FromRedrive: true, HasLastError: d.HasLastError, LastError: d.LastError,
+		}
 		if !r.queue(c, t, op.Items[i].EventID, pos, p) {
 			return
 		}
@@ -2498,6 +2500,7 @@ func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, kv commitreque
 	f := keyspace.ConsumerInflight{
 		Event: p.Event, DueAt: r.now + c.def.AckWaitMicros, AckWaitMicros: c.def.AckWaitMicros, DeliveredAt: r.now,
 		Token: randomUint64(), DeliverCount: 1, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive,
+		HasLastError: p.HasLastError, LastError: p.LastError,
 	}
 	if f.Event.HasOrderingKey {
 		lock, err := keyspace.ConsumerOrderingKey(c.id, t.tenant, f.Event.OrderingKey)

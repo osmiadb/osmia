@@ -648,6 +648,10 @@ type ConsumerPending struct {
 	// the DLQ, so that it holds its position.
 	RedriveCount uint64
 	FromRedrive  bool
+	// HasLastError says whether a NAK or a TERM gave a reason before the
+	// event came back from the DLQ, and LastError is the last such reason.
+	HasLastError bool
+	LastError    string
 }
 
 // The bits of the flags of the values of the state of a Consumer.
@@ -665,7 +669,7 @@ func EncodeConsumerPending(p ConsumerPending) []byte {
 	if p.FromRedrive {
 		flags |= consumerFromRedriveFlag
 	}
-	return append(v, flags)
+	return appendOptional(append(v, flags), p.HasLastError, p.LastError)
 }
 
 // DecodeConsumerPending reads a value that EncodeConsumerPending made.
@@ -674,6 +678,7 @@ func DecodeConsumerPending(value []byte) (ConsumerPending, error) {
 	p := ConsumerPending{Event: r.consumerEvent()}
 	p.RedriveCount = binary.BigEndian.Uint64(r.fixed(8))
 	p.FromRedrive = r.flags(consumerFromRedriveFlag)&consumerFromRedriveFlag != 0
+	p.HasLastError, p.LastError = r.optional()
 	if err := r.end(); err != nil {
 		return ConsumerPending{}, err
 	}

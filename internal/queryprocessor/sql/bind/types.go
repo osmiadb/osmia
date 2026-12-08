@@ -110,6 +110,7 @@ func bindType(st *syntax.Type, ref refType) (types.Type, error) {
 		}
 		return types.StructOf(fields)
 	case syntax.TypeDecimal:
+		//msgcheck:allow precision and scale are SQL DECIMAL type parameters, not row data
 		return types.DecimalOf(typeArgument(st.Precision), typeArgument(st.Scale))
 	case syntax.TypeRef:
 		return ref(st)

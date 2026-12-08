@@ -25,7 +25,7 @@ const prefix = "table "
 
 type size int64
 
-func errorsOfTheServer(name string, n int, err error) {
+func errorsOfTheServer(name string, n int, err error) { // want errorsOfTheServer:"p0:constMsg|safeArg|safeCause p1:safeArg|safeCause p2:safeCause"
 	_ = dberr.New(1, "the table does not exist")
 	_ = dberr.New(1, prefix+"does not exist")
 	_ = dberr.New(1, fmt.Sprintf("the value has %d bytes, and the limit is %d", n, size(n)))
@@ -49,7 +49,7 @@ func errorsOfTheServer(name string, n int, err error) {
 	_ = e.Within(name)                              //msgcheck:allow the name of a table is what errors may hold
 }
 
-func dataValues(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav1.Value) {
+func dataValues(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav1.Value) { // want dataValues:"p2:safeCause p3:safeCause"
 	_ = dberr.New(1, fmt.Sprintf("the value is NULL: %t, of the kind %d, with %d bytes, len %d, entries %d", v.IsNull(), v.Kind(), len(v.AsString()), v.Len(), v.Entries()))
 	_ = dberr.New(1, fmt.Sprintf("the value %d", v.AsInt64()))             // want `is not the data of a value`
 	_ = dberr.New(1, fmt.Sprintf("the value %t", (v.AsBool())))            // want `is not the data of a value`
@@ -68,7 +68,7 @@ type box struct {
 	bad  int64
 }
 
-func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav1.Value) {
+func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *osmiav1.Value) { // want localTaintFlows:"p2:safeCause p3:safeCause"
 	n := v.AsInt64()
 	_ = dberr.New(1, fmt.Sprintf("bound %d", n)) // want `is not the data of a value`
 
@@ -152,7 +152,7 @@ func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *o
 	_ = dberr.Internal(fmt.Errorf("defect on %d", n)) // want `is not the data of a value`
 }
 
-func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv timeval.Interval, lit *syntax.Literal, r keyspace.Receipt, sched commitrequest.Schedule, em *osmiav1.EmitMutation, st *osmiav1.Settlement) {
+func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv timeval.Interval, lit *syntax.Literal, r keyspace.Receipt, sched commitrequest.Schedule, em *osmiav1.EmitMutation, st *osmiav1.Settlement) { // want otherDataTypes:"p0:safeCause p1:safeCause p2:safeCause p3:safeCause"
 	_ = dberr.New(1, fmt.Sprintf("scale %d digits %d at %d obj %d", d.Scale(), d.IntegerDigits(), lit.At, r.ObjectID))
 	_ = dberr.New(1, fmt.Sprintf("sign %d", d.Sign())) // want `is not the data of a value`
 	hi, lo, _ := d.Unscaled(2)
@@ -170,7 +170,7 @@ func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv
 	_ = dberr.New(1, fmt.Sprintf("receipt %d", st.GetReceipt()[0])) // want `is not the data of a value`
 }
 
-func logLines(ctx context.Context, l *logging.Logger, name string, n uint64, d time.Duration, attrs []slog.Attr) {
+func logLines(ctx context.Context, l *logging.Logger, name string, n uint64, d time.Duration, attrs []slog.Attr) { // want logLines:"p2:constMsg|safeArg p3:safeArg|safeCause p4:safeArg"
 	l.Debug(ctx, "request ended", slog.Int("n", int(n)), slog.Duration("took", d), slog.Bool("ok", true), slog.String("kind", "read"))
 	l.Debug(ctx, name)                           // want `the message of an error or a log line is a constant`
 	l.Debug(ctx, "x", slog.String("name", name)) // want `an argument of an error or a log line is a constant`
@@ -185,7 +185,7 @@ func logLines(ctx context.Context, l *logging.Logger, name string, n uint64, d t
 	_ = events.DiskSpaceLow(n, 1).Event()
 }
 
-func marks(name string) {
+func marks(name string) { // want marks:"p0:constMsg"
 	// want +1 `needs the reason after it`
 	//msgcheck:allow
 	_ = dberr.New(1, name)

@@ -1,9 +1,10 @@
 package bitmap
 
 import (
+	"os"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 )
 
-func TestMain(m *testing.M) { leakcheck.Run(m) }
+func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }

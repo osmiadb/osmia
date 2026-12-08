@@ -125,7 +125,7 @@ jobs:
             # rest. A pass of units took 13m45s on a runner. Move a package
             # between units and units-storage when a part nears the deadline.
             units)
-              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/tools/' -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$')
+              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$')
               stress 13m 25m -race -count=5 -tags osmiatest $packages ;;
             # A pass of units-storage with -count=5 took 20m31s on a runner,
             # and internal/storage/kv/internal/engine alone took 1,197

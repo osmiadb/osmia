@@ -534,7 +534,6 @@ func inLiteral(err error, what string, at int) error {
 	if !errors.As(err, &e) {
 		return fmt.Errorf("the %s at the offset %d: %w", what, at, err)
 	}
-	//msgcheck:allow what is a constant of the callers, and the offset is a number
 	return e.Within(fmt.Sprintf("the %s at the offset %d", what, at))
 }
 

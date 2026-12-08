@@ -87,6 +87,11 @@ names {
   description: "The UUIDs of uuidv7() take the millisecond of the clock under the leader and a random counter, so they go back with that clock"
 }
 names {
+  name: "now_goes_back"
+  port: PORT_DEFECT
+  description: "NOW() takes the time of the clock of the operating system, as the server reads it, when its statement starts, in place of the transaction time, so it goes back with that clock"
+}
+names {
   name: "commit_without_fsync"
   port: PORT_DEFECT
   description: "The WAL commits each group after the write of its frame, without the sync of the segment"

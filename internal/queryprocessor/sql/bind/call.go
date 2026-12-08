@@ -604,6 +604,7 @@ func resultType(r sqltypes.Result, ts []types.Type, c *call) (types.Type, error)
 		if err != nil {
 			return types.Type{}, err
 		}
+		//msgcheck:allow s is a validated ROUND scale in 0..38, not row data
 		typ = decimalType(s)
 	case sqltypes.ResultRuleKeys:
 		// NULL alone gives NULL alone, as for the rule of the argument.

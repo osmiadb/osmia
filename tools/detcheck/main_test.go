@@ -12,5 +12,10 @@ func TestAnalyzerReportsWhatChangesFromRunToRun(t *testing.T) {
 		"github.com/osmiadb/osmia/internal/storage/dep",
 		"github.com/osmiadb/osmia/internal/storage/dep2",
 		"github.com/osmiadb/osmia/internal/storage/initbad",
+		"github.com/osmiadb/osmia/internal/adjudicator",
+		"github.com/osmiadb/osmia/internal/storage/ifacepkg",
+		"github.com/osmiadb/osmia/internal/storage/consumerpkg",
+		"github.com/osmiadb/osmia/internal/storage/implpkg",
+		"github.com/osmiadb/osmia/internal/storage/wirepkg",
 	)
 }

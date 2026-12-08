@@ -2243,11 +2243,7 @@ func (r *streamRun) mutations() []logentry.Mutation {
 	for _, span := range r.truncated {
 		out = append(out, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
 	}
-	written := make([]string, 0, len(r.diff))
-	for k := range r.diff {
-		written = append(written, k)
-	}
-	slices.Sort(written)
+	written := slices.Sorted(maps.Keys(r.diff))
 	for _, k := range written {
 		if d := r.diff[k]; d.del {
 			out = append(out, logentry.TableDelete{Key: []byte(k)})
@@ -2329,11 +2325,7 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 		ranges = append(ranges, commitrequest.Range{Lower: span.Start, Upper: span.End})
 	}
 	c.invalidateLocked(lsn, ranges)
-	written := make([]string, 0, len(r.diff))
-	for k := range r.diff {
-		written = append(written, k)
-	}
-	slices.Sort(written)
+	written := slices.Sorted(maps.Keys(r.diff))
 	c.dropLooseLocked(lsn, written, ranges)
 	for _, k := range written {
 		var v []byte

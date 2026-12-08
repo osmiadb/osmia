@@ -380,7 +380,6 @@ func (r *run) namedTenant(x *bind.Expr, clause string, env *bind.Env) (tenant.ID
 		return tenant.ID{}, err
 	}
 	if v.IsNull() {
-		//msgcheck:allow the clause is a constant of the callers
 		return tenant.ID{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the tenant ID of %s is NULL, and a NULL names no tenant", clause))
 	}
 	id, err := tenant.Of(v, "the tenant ID of "+clause)
@@ -389,7 +388,6 @@ func (r *run) namedTenant(x *bind.Expr, clause string, env *bind.Env) (tenant.ID
 	}
 	if tx, ok := r.tx.Tenant().Get(); ok {
 		if s, _ := id.Get(); s != tx {
-			//msgcheck:allow the clause is a constant of the callers
 			return tenant.ID{}, dberr.New(reasons.TenantMismatch, fmt.Sprintf("%s names another tenant ID than the transaction; a transaction with a tenant ID works only on its tenant", clause))
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,9 +20,9 @@ import (
 // or transitively across internal dependencies.
 var Analyzer = &analysis.Analyzer{
 	Name:      "detcheck",
-	Doc:       "report goroutines, select, map-order iteration, non-deterministic protobuf marshaling, and randomness directly or transitively reachable",
+	Doc:       "report goroutines, select, map-order iteration, non-deterministic protobuf marshaling, randomness, and non-deterministic interface bindings directly or transitively reachable",
 	Requires:  []*analysis.Analyzer{inspect.Analyzer},
-	FactTypes: []analysis.Fact{(*nonDetFact)(nil), (*pkgNonDetFact)(nil)},
+	FactTypes: []analysis.Fact{(*nonDetFact)(nil), (*pkgNonDetFact)(nil), (*detRequiredFact)(nil), (*paramDetReqFact)(nil)},
 	Run:       run,
 }
 
@@ -42,6 +43,30 @@ type pkgNonDetFact struct {
 
 func (*pkgNonDetFact) AFact()           {}
 func (f *pkgNonDetFact) String() string { return f.Cause }
+
+// detRequiredFact marks an interface method invoked from deterministic code,
+// requiring any concrete method bound to that interface to be deterministic.
+type detRequiredFact struct {
+	Caller string
+}
+
+func (*detRequiredFact) AFact()           {}
+func (f *detRequiredFact) String() string { return "required deterministic by " + f.Caller }
+
+// paramDetReqFact records interface methods from other tracked packages
+// invoked on interface-typed parameters of a function or method.
+type paramDetReqFact struct {
+	Methods map[int][]string
+}
+
+func (*paramDetReqFact) AFact() {}
+func (f *paramDetReqFact) String() string {
+	parts := make([]string, 0, len(f.Methods))
+	for _, idx := range slices.Sorted(maps.Keys(f.Methods)) {
+		parts = append(parts, fmt.Sprintf("param %d:%s", idx, strings.Join(f.Methods[idx], ",")))
+	}
+	return "requires deterministic " + strings.Join(parts, ";")
+}
 
 // moduleInternal is the prefix of internal packages checked for transitive
 // determinism.
@@ -109,6 +134,18 @@ func strictNoAllow(pkgPath string) bool {
 		rel == "format" || strings.HasPrefix(rel, "format/")
 }
 
+// allowLeaderCryptoRand reports whether pkgPath is the leader-side adjudicator
+// package, which may annotate explicit crypto/rand calls (UUIDv7 random bits,
+// delivery tokens, retry jitter) with //detcheck:allow while still forbidding
+// map iteration, non-deterministic protobuf marshaling, and math/rand.
+func allowLeaderCryptoRand(pkgPath string) bool {
+	rel, ok := strings.CutPrefix(pkgPath, moduleInternal)
+	if !ok {
+		return false
+	}
+	return rel == "adjudicator" || strings.HasPrefix(rel, "adjudicator/")
+}
+
 func run(pass *analysis.Pass) (any, error) {
 	if !isTrackedPkg(pass.Pkg.Path()) {
 		return nil, nil
@@ -120,6 +157,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 
 	forbidAllow := strictNoAllow(pass.Pkg.Path())
+	leaderRand := allowLeaderCryptoRand(pass.Pkg.Path())
 
 	type finding struct {
 		pos token.Pos
@@ -127,6 +165,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 	directByFunc := map[*types.Func]finding{}
 	var directInit finding
+	localDetRequired := map[*types.Func]string{}
 
 	funcDecls := map[*types.Func]*ast.FuncDecl{}
 	var initDecls []*ast.FuncDecl
@@ -268,7 +307,8 @@ func run(pass *analysis.Pass) (any, error) {
 			case id != nil:
 				if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok && fn.Pkg() != nil {
 					if slices.Contains(randPkgs, fn.Pkg().Path()) {
-						checkAndRecord(n.Pos(), fmt.Sprintf("the state machine calls no %s.%s, because its result changes from run to run", fn.Pkg().Path(), fn.Name()), false)
+						allowRand := leaderRand && fn.Pkg().Path() == "crypto/rand"
+						checkAndRecord(n.Pos(), fmt.Sprintf("the state machine calls no %s.%s, because its result changes from run to run", fn.Pkg().Path(), fn.Name()), allowRand)
 					}
 					if fn.Pkg().Path() == "uuid" && strings.HasPrefix(fn.Name(), "New") {
 						checkAndRecord(n.Pos(), fmt.Sprintf("the state machine calls no uuid.%s, because the leader generates UUIDs", fn.Name()), false)
@@ -278,6 +318,17 @@ func run(pass *analysis.Pass) (any, error) {
 		case *ast.Ident:
 			if isFunc(pass, n, "maps", mapIterators) && !sorted[n] {
 				checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses maps.%s only as slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp), or slices.Sorted(maps.Values(m)), because the order of a map changes from run to run", n.Name), false)
+			}
+			if im, ok := pass.TypesInfo.Uses[n].(*types.Func); ok && isTrackedIfaceMethod(im) {
+				if _, exists := localDetRequired[im]; !exists {
+					caller := pass.Pkg.Name()
+					if curFunc != nil {
+						caller = curFunc.FullName()
+					} else if inInit {
+						caller = pass.Pkg.Path() + ".init"
+					}
+					localDetRequired[im] = caller
+				}
 			}
 		}
 		return true
@@ -387,40 +438,95 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 	}
 
-	// Fixed-point intra-package propagation so exported wrappers inherit
-	// nonDetFact from internal callees or referenced callbacks.
-	for {
-		changed := false
-		for fn, refs := range refsByFunc {
-			if _, exists := causes[fn]; exists {
+	propagateCauses := func() {
+		for {
+			changed := false
+			for fn, refs := range refsByFunc {
+				if _, exists := causes[fn]; exists {
+					continue
+				}
+				for _, r := range refs {
+					if r.target.Pkg() == pass.Pkg {
+						if c, ok := causes[r.target]; ok {
+							causes[fn] = fmt.Sprintf("uses %s -> %s", r.target.Name(), c)
+							changed = true
+							break
+						}
+					}
+				}
+			}
+			if pkgInitCause == "" {
+				for _, r := range initRefs {
+					if r.target.Pkg() == pass.Pkg {
+						if c, ok := causes[r.target]; ok {
+							pkgInitCause = fmt.Sprintf("uses %s -> %s", r.target.Name(), c)
+							changed = true
+							break
+						}
+					}
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+	}
+	propagateCauses()
+
+	// Build paramDetReqFact for functions/methods in pass.Pkg that take
+	// interface parameters from other tracked packages whose methods are
+	// invoked in pass.Pkg.
+	localParamReq := map[*types.Func]*paramDetReqFact{}
+	for fn := range funcDecls {
+		sig := fn.Signature()
+		params := sig.Params()
+		var methods map[int][]string
+		for i := range params.Len() {
+			pt := params.At(i).Type()
+			if sig.Variadic() && i == params.Len()-1 {
+				if sl, ok := pt.Underlying().(*types.Slice); ok {
+					pt = sl.Elem()
+				}
+			}
+			iface, ok := pt.Underlying().(*types.Interface)
+			if !ok || iface.NumMethods() == 0 {
 				continue
 			}
-			for _, r := range refs {
-				if r.target.Pkg() == pass.Pkg {
-					if c, ok := causes[r.target]; ok {
-						causes[fn] = fmt.Sprintf("uses %s -> %s", r.target.Name(), c)
-						changed = true
-						break
+			var names []string
+			for m := range iface.NumMethods() {
+				im := iface.Method(m)
+				if im.Pkg() != nil && im.Pkg() != pass.Pkg && isTrackedPkg(im.Pkg().Path()) {
+					if _, invoked := localDetRequired[im]; invoked {
+						names = append(names, im.Name())
 					}
 				}
 			}
-		}
-		if pkgInitCause == "" {
-			for _, r := range initRefs {
-				if r.target.Pkg() == pass.Pkg {
-					if c, ok := causes[r.target]; ok {
-						pkgInitCause = fmt.Sprintf("uses %s -> %s", r.target.Name(), c)
-						changed = true
-						break
-					}
+			if len(names) > 0 {
+				slices.Sort(names)
+				if methods == nil {
+					methods = map[int][]string{}
 				}
+				methods[i] = names
 			}
 		}
-		if !changed {
-			break
+		if len(methods) > 0 {
+			localParamReq[fn] = &paramDetReqFact{Methods: methods}
 		}
 	}
 
+	// Check concrete-to-interface wiring sites across assignments, specs,
+	// conversions, call arguments, returns, composite literals, and sends.
+	checkWiringSites(pass, insp, causes, &pkgInitCause, localDetRequired, localParamReq)
+	propagateCauses()
+
+	for im, caller := range localDetRequired {
+		if im.Pkg() == pass.Pkg {
+			pass.ExportObjectFact(im, &detRequiredFact{Caller: caller})
+		}
+	}
+	for fn, pf := range localParamReq {
+		pass.ExportObjectFact(fn, pf)
+	}
 	for fn, cause := range causes {
 		pass.ExportObjectFact(fn, &nonDetFact{Cause: cause})
 	}
@@ -432,12 +538,370 @@ func run(pass *analysis.Pass) (any, error) {
 		if !a.used {
 			if forbidAllow {
 				pass.Reportf(a.pos, "%s is not allowed in %s", directive, pass.Pkg.Path())
+			} else if leaderRand {
+				pass.Reportf(a.pos, "%s allows nothing here: no goroutine, select, or crypto/rand call begins on this line or on the next line", directive)
 			} else {
 				pass.Reportf(a.pos, "%s allows nothing here: no goroutine or select begins on this line or on the next line", directive)
 			}
 		}
 	}
 	return nil, nil
+}
+
+// isTrackedIfaceMethod reports whether fn is an interface method belonging to
+// a tracked internal package.
+func isTrackedIfaceMethod(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || fn.Signature().Recv() == nil {
+		return false
+	}
+	if !isTrackedPkg(fn.Pkg().Path()) {
+		return false
+	}
+	_, ok := fn.Signature().Recv().Type().Underlying().(*types.Interface)
+	return ok
+}
+
+// checkWiringSites inspects all non-test expressions that bind a concrete
+// value to an interface type, reporting when a required deterministic
+// interface method is satisfied by a concrete method carrying nonDetFact.
+func checkWiringSites(
+	pass *analysis.Pass,
+	insp *inspector.Inspector,
+	causes map[*types.Func]string,
+	pkgInitCause *string,
+	localDetRequired map[*types.Func]string,
+	localParamReq map[*types.Func]*paramDetReqFact,
+) {
+	lookupNonDet := func(cm *types.Func) (string, bool) {
+		orig := cm.Origin()
+		if orig.Pkg() == pass.Pkg {
+			c, ok := causes[orig]
+			return c, ok
+		}
+		if orig.Pkg() == nil {
+			return "", false
+		}
+		var nd nonDetFact
+		if pass.ImportObjectFact(orig, &nd) {
+			return nd.Cause, true
+		}
+		return "", false
+	}
+
+	lookupDetRequired := func(im *types.Func) (string, bool) {
+		if caller, ok := localDetRequired[im]; ok {
+			return caller, true
+		}
+		if im.Pkg() == nil || im.Pkg() == pass.Pkg {
+			return "", false
+		}
+		var rf detRequiredFact
+		if pass.ImportObjectFact(im, &rf) {
+			return rf.Caller, true
+		}
+		return "", false
+	}
+
+	var funcStack []*types.Func
+	var sigStack []*types.Signature
+	var inInit bool
+
+	recordViolation := func(pos token.Pos, msg string) {
+		pass.Reportf(pos, "%s", msg)
+		if len(funcStack) > 0 {
+			cur := funcStack[len(funcStack)-1]
+			if cur != nil {
+				if _, exists := causes[cur]; !exists {
+					causes[cur] = msg
+				}
+				return
+			}
+		}
+		if inInit || len(funcStack) == 0 {
+			if *pkgInitCause == "" {
+				*pkgInitCause = msg
+			}
+		}
+	}
+
+	checkBinding := func(pos token.Pos, dst, src types.Type, extraMethods []string, callerLabel string) {
+		if dst == nil || src == nil {
+			return
+		}
+		if basic, ok := src.Underlying().(*types.Basic); ok && basic.Kind() == types.UntypedNil {
+			return
+		}
+		iface, ok := dst.Underlying().(*types.Interface)
+		if !ok || iface.NumMethods() == 0 {
+			return
+		}
+		if _, srcIsIface := src.Underlying().(*types.Interface); srcIsIface {
+			return
+		}
+		reported := map[string]bool{}
+		for i := range iface.NumMethods() {
+			im := iface.Method(i)
+			reqCaller, req := lookupDetRequired(im)
+			if !req && slices.Contains(extraMethods, im.Name()) {
+				req = true
+				reqCaller = callerLabel
+			}
+			if !req {
+				continue
+			}
+			obj, _, _ := types.LookupFieldOrMethod(src, true, im.Pkg(), im.Name())
+			cm, ok := obj.(*types.Func)
+			if !ok {
+				continue
+			}
+			if ndCause, bad := lookupNonDet(cm); bad {
+				if reported[im.Name()] {
+					continue
+				}
+				reported[im.Name()] = true
+				recordViolation(pos, fmt.Sprintf("binds %s.%s to deterministic interface method %s (required by %s), but %s %s",
+					types.TypeString(src, types.RelativeTo(pass.Pkg)), cm.Name(), im.Name(), reqCaller, cm.Origin().FullName(), ndCause))
+			}
+		}
+	}
+
+	filter := []ast.Node{
+		(*ast.FuncDecl)(nil),
+		(*ast.FuncLit)(nil),
+		(*ast.AssignStmt)(nil),
+		(*ast.ValueSpec)(nil),
+		(*ast.CallExpr)(nil),
+		(*ast.ReturnStmt)(nil),
+		(*ast.CompositeLit)(nil),
+		(*ast.SendStmt)(nil),
+	}
+
+	insp.Nodes(filter, func(n ast.Node, push bool) bool {
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			if push {
+				if isTestFile(pass, node.Pos()) {
+					return false
+				}
+				if node.Recv == nil && node.Name.Name == "init" {
+					inInit = true
+					funcStack = append(funcStack, nil)
+					sigStack = append(sigStack, nil)
+				} else {
+					fn, _ := pass.TypesInfo.Defs[node.Name].(*types.Func)
+					funcStack = append(funcStack, fn)
+					var sig *types.Signature
+					if fn != nil {
+						sig = fn.Signature()
+					}
+					sigStack = append(sigStack, sig)
+				}
+			} else {
+				inInit = false
+				funcStack = funcStack[:len(funcStack)-1]
+				sigStack = sigStack[:len(sigStack)-1]
+			}
+			return true
+		case *ast.FuncLit:
+			if push {
+				if isTestFile(pass, node.Pos()) {
+					return false
+				}
+				var cur *types.Func
+				if len(funcStack) > 0 {
+					cur = funcStack[len(funcStack)-1]
+				}
+				funcStack = append(funcStack, cur)
+				sig, _ := pass.TypesInfo.TypeOf(node).(*types.Signature)
+				sigStack = append(sigStack, sig)
+			} else {
+				funcStack = funcStack[:len(funcStack)-1]
+				sigStack = sigStack[:len(sigStack)-1]
+			}
+			return true
+		}
+
+		if !push || isTestFile(pass, n.Pos()) {
+			return false
+		}
+
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			if node.Tok != token.ASSIGN {
+				return true
+			}
+			if len(node.Lhs) == len(node.Rhs) {
+				for i, rhs := range node.Rhs {
+					checkBinding(rhs.Pos(), pass.TypesInfo.TypeOf(node.Lhs[i]), pass.TypesInfo.TypeOf(rhs), nil, "")
+				}
+			} else if len(node.Rhs) == 1 {
+				if tup, ok := pass.TypesInfo.TypeOf(node.Rhs[0]).(*types.Tuple); ok {
+					for i := 0; i < len(node.Lhs) && i < tup.Len(); i++ {
+						checkBinding(node.Rhs[0].Pos(), pass.TypesInfo.TypeOf(node.Lhs[i]), tup.At(i).Type(), nil, "")
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if node.Type == nil {
+				return true
+			}
+			dst := pass.TypesInfo.TypeOf(node.Type)
+			if len(node.Names) == len(node.Values) {
+				for _, val := range node.Values {
+					checkBinding(val.Pos(), dst, pass.TypesInfo.TypeOf(val), nil, "")
+				}
+			} else if len(node.Values) == 1 {
+				if tup, ok := pass.TypesInfo.TypeOf(node.Values[0]).(*types.Tuple); ok {
+					for i := 0; i < len(node.Names) && i < tup.Len(); i++ {
+						checkBinding(node.Values[0].Pos(), dst, tup.At(i).Type(), nil, "")
+					}
+				}
+			}
+		case *ast.CallExpr:
+			if tv, ok := pass.TypesInfo.Types[node.Fun]; ok && tv.IsType() {
+				if len(node.Args) == 1 {
+					checkBinding(node.Args[0].Pos(), tv.Type, pass.TypesInfo.TypeOf(node.Args[0]), nil, "")
+				}
+				return true
+			}
+			ft := pass.TypesInfo.TypeOf(node.Fun)
+			if ft == nil {
+				return true
+			}
+			sig, ok := ft.Underlying().(*types.Signature)
+			if !ok {
+				return true
+			}
+			var pf *paramDetReqFact
+			var calleeName string
+			if id := funcIdent(node.Fun); id != nil {
+				if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok {
+					orig := fn.Origin()
+					calleeName = orig.FullName()
+					if orig.Pkg() == pass.Pkg {
+						pf = localParamReq[orig]
+					} else if orig.Pkg() != nil {
+						var imported paramDetReqFact
+						if pass.ImportObjectFact(orig, &imported) {
+							pf = &imported
+						}
+					}
+				}
+			}
+			params := sig.Params()
+			if len(node.Args) == 1 && params.Len() > 1 {
+				if tup, ok := pass.TypesInfo.TypeOf(node.Args[0]).(*types.Tuple); ok {
+					for i := 0; i < tup.Len(); i++ {
+						pt, pIdx := paramTypeAt(sig, i, false)
+						var extra []string
+						if pf != nil {
+							extra = pf.Methods[pIdx]
+						}
+						checkBinding(node.Args[0].Pos(), pt, tup.At(i).Type(), extra, calleeName)
+					}
+					return true
+				}
+			}
+			for i, arg := range node.Args {
+				pt, pIdx := paramTypeAt(sig, i, node.Ellipsis.IsValid())
+				var extra []string
+				if pf != nil {
+					extra = pf.Methods[pIdx]
+				}
+				checkBinding(arg.Pos(), pt, pass.TypesInfo.TypeOf(arg), extra, calleeName)
+			}
+		case *ast.ReturnStmt:
+			if len(sigStack) == 0 {
+				return true
+			}
+			sig := sigStack[len(sigStack)-1]
+			if sig == nil || sig.Results().Len() == 0 {
+				return true
+			}
+			results := sig.Results()
+			if len(node.Results) == results.Len() {
+				for i, res := range node.Results {
+					checkBinding(res.Pos(), results.At(i).Type(), pass.TypesInfo.TypeOf(res), nil, "")
+				}
+			} else if len(node.Results) == 1 && results.Len() > 1 {
+				if tup, ok := pass.TypesInfo.TypeOf(node.Results[0]).(*types.Tuple); ok {
+					for i := 0; i < results.Len() && i < tup.Len(); i++ {
+						checkBinding(node.Results[0].Pos(), results.At(i).Type(), tup.At(i).Type(), nil, "")
+					}
+				}
+			}
+		case *ast.CompositeLit:
+			ct := pass.TypesInfo.TypeOf(node)
+			if ct == nil {
+				return true
+			}
+			switch u := ct.Underlying().(type) {
+			case *types.Struct:
+				for i, elt := range node.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if id, ok := kv.Key.(*ast.Ident); ok {
+							if fld, ok := pass.TypesInfo.Uses[id].(*types.Var); ok {
+								checkBinding(kv.Value.Pos(), fld.Type(), pass.TypesInfo.TypeOf(kv.Value), nil, "")
+							}
+						}
+					} else if i < u.NumFields() {
+						checkBinding(elt.Pos(), u.Field(i).Type(), pass.TypesInfo.TypeOf(elt), nil, "")
+					}
+				}
+			case *types.Slice:
+				for _, elt := range node.Elts {
+					val := elt
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						val = kv.Value
+					}
+					checkBinding(val.Pos(), u.Elem(), pass.TypesInfo.TypeOf(val), nil, "")
+				}
+			case *types.Array:
+				for _, elt := range node.Elts {
+					val := elt
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						val = kv.Value
+					}
+					checkBinding(val.Pos(), u.Elem(), pass.TypesInfo.TypeOf(val), nil, "")
+				}
+			case *types.Map:
+				for _, elt := range node.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						checkBinding(kv.Key.Pos(), u.Key(), pass.TypesInfo.TypeOf(kv.Key), nil, "")
+						checkBinding(kv.Value.Pos(), u.Elem(), pass.TypesInfo.TypeOf(kv.Value), nil, "")
+					}
+				}
+			}
+		case *ast.SendStmt:
+			if ct := pass.TypesInfo.TypeOf(node.Chan); ct != nil {
+				if ch, ok := ct.Underlying().(*types.Chan); ok {
+					checkBinding(node.Value.Pos(), ch.Elem(), pass.TypesInfo.TypeOf(node.Value), nil, "")
+				}
+			}
+		}
+		return true
+	})
+}
+
+func paramTypeAt(sig *types.Signature, argIdx int, ellipsis bool) (types.Type, int) {
+	params := sig.Params()
+	if params.Len() == 0 {
+		return nil, -1
+	}
+	if sig.Variadic() && argIdx >= params.Len()-1 {
+		lastIdx := params.Len() - 1
+		pt := params.At(lastIdx).Type()
+		if !ellipsis {
+			if sl, ok := pt.Underlying().(*types.Slice); ok {
+				return sl.Elem(), lastIdx
+			}
+		}
+		return pt, lastIdx
+	}
+	if argIdx >= params.Len() {
+		return nil, -1
+	}
+	return params.At(argIdx).Type(), argIdx
 }
 
 func shortReason(msg string) string {

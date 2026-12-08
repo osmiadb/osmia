@@ -5,13 +5,19 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 func wait(a, b chan int) {
 	go func() {}() // want `starts no goroutine`
 	var wg sync.WaitGroup
 	wg.Go(func() {}) // want `starts no goroutine`
-	select {         // want `no select with two or more channel cases`
+	var eg errgroup.Group
+	eg.Go(func() error { return nil })    // want `starts no goroutine`
+	eg.TryGo(func() error { return nil }) // want `starts no goroutine`
+	time.Sleep(time.Millisecond)          // want `waits on no real time`
+	select {                              // want `no select with two or more channel cases`
 	case <-a:
 	case <-b:
 	}

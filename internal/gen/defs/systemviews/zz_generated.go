@@ -761,7 +761,7 @@ type viewEntry struct {
 var viewTable = [...]viewEntry{
 	{},
 	{name: "server", access: AccessAuthenticated, columns: []Column{
-		{name: "version", typeName: "STRING", typ: sqltypes.String, description: "The version of the server (for example `'26.2'`)"},
+		{name: "version", typeName: "STRING", typ: sqltypes.String, description: "The version of the server (for example `'1.2.0'`)"},
 		{name: "format_version", typeName: "UINT64", typ: sqltypes.Uint64, description: "The version of the disk format that the server writes now"},
 		{name: "feature_level", typeName: "UINT64", typ: sqltypes.Uint64, description: "The finalized feature level"},
 		{name: "finalized", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the server has switched to the format of the current binary"},

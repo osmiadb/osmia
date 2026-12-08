@@ -24,7 +24,7 @@ accesses {
 views {
   name: "server"
   access: "authenticated"
-  columns { name: "version" type: "STRING" description: "The version of the server (for example `'26.2'`)" }
+  columns { name: "version" type: "STRING" description: "The version of the server (for example `'1.2.0'`)" }
   columns { name: "format_version" type: "UINT64" description: "The version of the disk format that the server writes now" }
   columns { name: "feature_level" type: "UINT64" description: "The finalized feature level" }
   columns { name: "finalized" type: "BOOL" description: "Whether the server has switched to the format of the current binary" }

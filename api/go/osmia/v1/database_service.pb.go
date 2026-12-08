@@ -109,7 +109,7 @@ func (*GetServerInfoRequest) Descriptor() ([]byte, []int) {
 
 type GetServerInfoResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Version       string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`                                // For example, "26.2".
+	Version       string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`                                // For example, "1.2.0".
 	FeatureLevel  uint32                 `protobuf:"varint,2,opt,name=feature_level,json=featureLevel,proto3" json:"feature_level,omitempty"` // The level of the finalized features. In compatibility mode, it stays at the old level.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

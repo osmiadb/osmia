@@ -169,11 +169,23 @@ jobs:
           GOFLAGS: -tags=osmiatest
       - name: Check workflow action pinning, permissions, and script safety
         run: go run ./tools/pincheck
+      # modrelease checks that workspace go.mod and go.sum files are in
+      # consistent development state (with local replace) or release state (no
+      # replace, matching h1 digests). On a release pull request before tags
+      # exist on proxy.golang.org, it writes the exact release module zips to
+      # $RUNNER_TEMP/modproxy so GOWORK=off govulncheck resolves them locally.
+      - name: Check workspace Go module release and replace invariants
+        run: go run ./tools/modrelease -proxy "$RUNNER_TEMP/modproxy"
       # govulncheck reads the versions of the dependencies from the go.mod of
       # each module of the workspace, without the workspace: a user of a
       # module builds it with those versions.
       - name: Check the dependencies of each module for known vulnerabilities
         run: |
+          proxy="$RUNNER_TEMP/modproxy"
+          if [ -d "$proxy" ] && [ -n "$(ls -A "$proxy")" ]; then
+            export GOPROXY="file://$proxy,$(go env GOPROXY)"
+            export GONOSUMDB="github.com/osmiadb/osmia,github.com/osmiadb/osmia/*"
+          fi
           status=0
           for module in $(go list -m -f '{{.Dir}}'); do
             echo "module $module"
@@ -196,17 +208,19 @@ jobs:
           exit "$status"
         env:
           BASE: ${{ needs.changes.outputs.base_sha || github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
-      # Within v1, the API only gets additions. The step compares osmia.v1
-      # with the latest release, which is the tag with the highest version.
+      # Within v1, the API only gets additions from the first stable release
+      # (v1.0.0). The step compares osmia.v1 with the latest stable release,
+      # which is the root v1+ tag with the highest version. Submodule tags
+      # (api/go/v*, sdk/go/v*) and pre-stable v0.* tags do not match.
       # The rules of PACKAGE fail on a deletion, a rename, and a change of a
       # type or of a JSON name. They allow a definition to move to another
       # file of the package. The config of the step replaces buf.yaml, which
       # holds the rules of the internal encoding.
-      - name: Check that osmia.v1 only adds to the latest release
+      - name: Check that osmia.v1 only adds to the latest stable release
         run: |
-          release=$(git -c versionsort.suffix=- ls-remote --tags --refs --sort=-version:refname origin 'refs/tags/v[0-9]*' | sed -n '1s|.*refs/tags/||p')
+          release=$(git -c versionsort.suffix=- ls-remote --tags --refs --sort=-version:refname origin 'refs/tags/v[1-9]*' | sed -n '1s|.*refs/tags/||p')
           if [ -z "$release" ]; then
-            echo "no tag matches v[0-9]*, so there is no release to compare osmia.v1 with"
+            echo "no tag matches v[1-9]*, so there is no stable release to compare osmia.v1 with"
             exit 0
           fi
           echo "compare osmia.v1 with the release $release"

@@ -290,7 +290,7 @@ func TestNoLineFollowsTheLineOfTheStop(t *testing.T) {
 			e := &exits{}
 			h := halt.New(logger, func(code int) {
 				e.exit(code)
-				logger.Log(t.Context(), events.ServerStarted("0.0", "127.0.0.1:1", nil))
+				logger.Log(t.Context(), events.ServerStarted("0.0.0", "127.0.0.1:1", nil))
 			})
 			_ = h.Stop(t.Context(), cause)
 			if got := e.got(); len(got) != 1 || got[0] != c.code {

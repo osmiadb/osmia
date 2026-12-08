@@ -68,6 +68,9 @@ var tableKernels = functions.TableKernels[tableKernel](tableFunctions{})
 // sc. A name that no table function has fails with SQL_SYNTAX, as for a
 // function in an expression.
 func (b *binder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
+	if len(f.Columns) > 0 {
+		return nil, notBuilt("this server does not run unnest with a column list")
+	}
 	name := lowerASCII(f.Name.Name)
 	fn, ok := functions.Lookup(name)
 	if !ok || fn.Kind() != functions.KindTable {

@@ -236,7 +236,7 @@ func (p *parser) rangeOp(x Expr) Expr {
 	return in
 }
 
-// postfix parses [i], .name, ->'k', or ->>'k' after an operand.
+// postfix parses [i], .name, .(...), ->'k', or ->>'k' after an operand.
 func (p *parser) postfix() Step {
 	t := p.advance()
 	// The other kinds take the path after the switch.
@@ -249,6 +249,9 @@ func (p *parser) postfix() Step {
 		p.expect(tRBracket)
 		return Step{At: t.pos, Op: OpIndex, Y: i}
 	case tDot:
+		if p.peek().kind == tLParen {
+			return Step{At: t.pos, Op: OpProject, Project: p.projectItems()}
+		}
 		return Step{At: t.pos, Op: OpField, Name: p.ident("the name of a field")}
 	case tArrow, tArrowText:
 		k := p.expect(tString)
@@ -259,6 +262,38 @@ func (p *parser) postfix() Step {
 		return Step{At: t.pos, Op: op, Y: &Literal{At: k.pos, Kind: LiteralString, Text: k.text}}
 	}
 	panic("postfix: not a postfix operator")
+}
+
+// projectItems parses (<item>, ...) after '.', where each item is a relative
+// path of names with an optional nested .(...) and an optional AS.
+func (p *parser) projectItems() []*ProjectItem {
+	p.expect(tLParen)
+	p.enter()
+	if p.peek().kind == tRParen {
+		fail(p.peek().pos, "a projection .(...) has at least one item")
+	}
+	var items []*ProjectItem
+	for {
+		it := &ProjectItem{Parts: []*Ident{p.ident("the name of a field")}}
+		for p.peek().kind == tDot {
+			if p.peekAt(1).kind == tLParen {
+				p.advance()
+				it.Items = p.projectItems()
+				break
+			}
+			p.advance()
+			it.Parts = append(it.Parts, p.ident("the name of a field"))
+		}
+		it.Alias = p.alias()
+		items = append(items, it)
+		if p.peek().kind != tComma {
+			break
+		}
+		p.advance()
+	}
+	p.leave()
+	p.expect(tRParen)
+	return items
 }
 
 // exprList parses <expression>, ... with at least one expression.
@@ -366,7 +401,7 @@ func (p *parser) primary() Expr {
 // joined by '.'.
 func (p *parser) columnRef() Expr {
 	ref := &ColumnRef{Parts: []*Ident{p.ident("a name")}, Depth: p.depth}
-	for p.peek().kind == tDot {
+	for p.peek().kind == tDot && p.peekAt(1).kind != tLParen {
 		p.advance()
 		ref.Parts = append(ref.Parts, p.ident("a name"))
 	}
@@ -521,12 +556,20 @@ func (p *parser) mapLit() Expr {
 // typ parses a type.
 func (p *parser) typ() *Type {
 	t := p.peek()
-	if t.kind != tIdent && !isKeyword(t, "ARRAY") && !isKeyword(t, "MAP") {
+	if !isName(t) && !isKeyword(t, "ARRAY") && !isKeyword(t, "MAP") {
 		p.unexpected("a type")
 	}
-	kind, ok := typeNames[upperASCII(t.text)]
+	var kind TypeKind
+	var ok bool
+	if t.kind != tQuotedIdent && p.peekAt(1).kind != tDot {
+		kind, ok = typeNames[upperASCII(t.text)]
+	}
 	if !ok {
-		fail(t.pos, "expected a type, found a name that is not a type")
+		name := p.objectName("the name of a type")
+		if p.peek().kind == tLParen {
+			fail(t.pos, "expected a type, found a name that is not a type")
+		}
+		return &Type{At: t.pos, Kind: TypeNamed, Name: name}
 	}
 	if t.kind == tIdent {
 		p.markFold(t.pos)

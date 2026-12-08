@@ -36,13 +36,13 @@
 
 | 文書 | 内容 |
 | --- | --- |
-| [オブジェクトと名前空間](design/objects.ja.md) | インスタンス、名前空間とテナント、Table・Stream・Consumer・Schedule、名前の一意性 |
-| [テーブル](design/tables.ja.md) | `CREATE TABLE`、主キー、制約、テーブルの間のリンク（`REF`）、索引、生成列、自動採番、行と列の `TTL`、Append-Only テーブル（`TIME INDEX`、`TTL`） |
+| [オブジェクトと名前空間](design/objects.ja.md) | インスタンス、名前空間とテナント、名目型・Table・Stream・Consumer・Schedule、名前の一意性 |
+| [テーブル](design/tables.ja.md) | `CREATE TABLE`、`SHARED` テーブル、主キー、制約、テーブルの間のリンク（`LINK`）、索引、生成列、自動採番、行と列の `TTL`、Append-Only テーブル（`TIME INDEX`、`TTL`） |
 | [Stream](design/streams.ja.md) | `CREATE STREAM`、イベントの構造、`EMIT`、時刻指定イベント、`CANCEL`、Stream を読む |
 | [Consumer](design/consumers.ja.md) | `CREATE CONSUMER`、フィルタ、イベントの状態と `receipt`、配信と順序、`ACK` / `NAK` / `TERM`、DLQ、再投入と削除、`SEEK`、一時停止 |
 | [Schedule](design/schedules.ja.md) | `CREATE SCHEDULE`、定期的なイベント発行、`TRIGGER SCHEDULE`、一時停止、cron 式、使い分けの指針 |
-| [型](design/types.ja.md) | 型の体系、`NULL`、リテラル、`CAST`、各型の規則 |
-| [式と関数](design/expressions.ja.md) | 演算子、リンクをたどる式、条件式、入れ子の結果、評価の順、組み込みのスカラー関数・集計関数・テーブル値関数 |
+| [型](design/types.ja.md) | 型の体系、`NULL`、リテラル、`CAST`、各型の規則、名目型（`CREATE TYPE`） |
+| [式と関数](design/expressions.ja.md) | 演算子、リンクをたどる式と複数項目射影、条件式、入れ子の結果、パラメータと型推論、評価の順、組み込みのスカラー関数・集計関数・テーブル値関数 |
 | [SQL](design/sql.ja.md) | 構文の記法、字句規則、SQL 文の一覧（独自拡張を含む）と送り方、SQL のスコープ、実行規則、`EXPLAIN`、文の結果と `assert`、upsert |
 | [トランザクション](design/transactions.ja.md) | Serializable、一括と対話型、競合、結果、トランザクションの時刻、冪等キー |
 | [テナント](design/tenants.ja.md) | テナントキーとテナント ID、テナントなしのデータ、トランザクションおよび認証情報との関係、`TRUNCATE` と `PURGE` |

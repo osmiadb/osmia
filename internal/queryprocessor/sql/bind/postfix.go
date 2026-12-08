@@ -10,10 +10,10 @@ import (
 // scope sc, and returns the step, and the type of the value after it.
 type postfixRule func(b *binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error)
 
-// isPostfix reports whether op is a postfix operator: [i], .name, ->'k', or
-// ->>'k'.
+// isPostfix reports whether op is a postfix operator: [i], .name, .(...),
+// ->'k', or ->>'k'.
 func isPostfix(op syntax.BinaryOp) bool {
-	return op == syntax.OpIndex || op == syntax.OpField || op == syntax.OpJSON || op == syntax.OpJSONText
+	return op == syntax.OpIndex || op == syntax.OpField || op == syntax.OpProject || op == syntax.OpJSON || op == syntax.OpJSONText
 }
 
 // postfixRuleOf returns the rule of the postfix operator op. The rules of [i]
@@ -26,6 +26,9 @@ func postfixRuleOf(op syntax.BinaryOp) (postfixRule, error) {
 	}
 	if op == syntax.OpField {
 		return fieldRule, nil
+	}
+	if op == syntax.OpProject {
+		return nil, notBuilt("this server does not run multi-field projections")
 	}
 	return jsonRule(op)
 }

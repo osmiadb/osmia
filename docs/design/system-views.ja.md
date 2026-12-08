@@ -47,10 +47,17 @@
 名前空間ごとに 1 行を返す。`public` と `system` も含む。
 
 
+### `system.types`
+
+名目型ごとに 1 行を返す（[名目型](types.ja.md#名目型)）。
+
+* 列は、`schema_name`（`STRING`）、`type_name`（`STRING`）、`base_type`（`STRING`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
 ### `system.tables`
 
 テーブルごとに 1 行を返す。
 
+* `SHARED` を宣言した通常テーブルかどうかは、`is_shared`（`BOOL`）で返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 * 通常テーブルの行の `TTL` の式は、`ttl_expr`（`Nullable(STRING)`）で返す（設定がなければ `NULL`）。Append-Only テーブルの `TTL` 期間は `ttl_interval` で返す。
 
 ### `system.table_tenants`
@@ -62,14 +69,22 @@
 
 テーブルの列ごとに 1 行を返す。
 
+* 名目型を使う列の `data_type` は、`<schema>.<type>`（および `Nullable(<schema>.<type>)`、`Array(<schema>.<type>)` など）の形で返す（[名目型](types.ja.md#名目型)）。
 * 列の `TTL` を宣言している列では、期限の式を `ttl_expr`（`Nullable(STRING)`）、置換値の式を `ttl_set_expr`（`Nullable(STRING)`）で返す（設定がなければどちらも `NULL`）。
 
 
 ### `system.indexes`
 
-テーブルに宣言された単一列のセカンダリ索引ごとに 1 行を返す。索引は名前を持たず、`(schema_name, table_name, column_name)` で一意に識別する。
+テーブルが保持する単一列のセカンダリ索引ごとに 1 行を返す。索引は名前を持たず、`(schema_name, table_name, column_name)` で一意に識別する。
 
-* `column_name` は索引が張られた列の名前、`multi_valued` は `Array(T)` の列に対する索引かどうか、`key_encoding_version`（`Nullable(UINT64)`、Append-Only テーブルでは `NULL`）は[キーの符号化の版](architecture.ja.md#キーの符号化の版)を返す。`REF` 列の自動索引は `system.columns` で識別し、このビューには含めない。
+* `column_name` は索引が張られた列の名前、`multi_valued` は `Array(T)` の列に対する索引かどうか、`key_encoding_version`（`Nullable(UINT64)`、Append-Only テーブルでは `NULL`）は[キーの符号化の版](architecture.ja.md#キーの符号化の版)を返す。
+* 明示の `INDEX (<列>)` だけでなく、リンク全体が主キーの先頭と一致しない `LINK` が自動維持する単一列ビットマップ索引（および両者で共有される 1 本の索引）も含める（[リンクの自動索引](tables.ja.md#リンクの自動索引)）。明示の宣言によるかどうかを `is_explicit`（`BOOL`）で、`LINK` により維持されているかどうかを `is_link_auto`（`BOOL`）で返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
+### `system.links`
+
+テーブルに宣言されたリンクごとに 1 行を返す（[リンク](tables.ja.md#リンク)）。
+
+* 列は、`schema_name`（`STRING`）、`table_name`（`STRING`）、`link_name`（`STRING`）、`column_names`（`Array(STRING)`）、`target_schema`（`STRING`）、`target_name`（`STRING`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.constraints`
 
@@ -197,7 +212,7 @@ GROUP BY fingerprint, statement, reason;
 
 * リテラルを `?` に置き換える。型付きリテラル（`DATE '...'` など）は、全体を `?` に置き換える。`TRUE`、`FALSE`、`NULL` は置き換えない。
 * 要素がリテラルとパラメータだけのリスト（`IN (...)`、`ARRAY[...]`）は、要素の数にかかわらず `?, ...` と書く。`VALUES` に同じ形の行が続く場合は、2 行目からを `...` と書く。
-* キーワード、組み込み関数の名前、型の名前を、大文字にそろえる。
+* キーワード、組み込み関数の名前、組み込みの型の名前を、大文字にそろえる。
 * コメントと、文の終わりの `;` を除く。字句の間の空白を 1 つにする。
 
 正規化した文は、次のように列に入れる。

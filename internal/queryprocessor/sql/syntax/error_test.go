@@ -62,7 +62,7 @@ func TestMessagesHoldNoText(t *testing.T) {
 		"SELECT 123456789 123456789",
 		`SELECT "secret_value" "secret_value"`,
 		"SELECT X'5ec7e7' X'5ec7e7'",
-		"CREATE TABLE t (a secret_value)",
+		"CREATE TABLE t (a secret_value(1))",
 		"secret_value",
 	} {
 		_, err := Parse(sql)

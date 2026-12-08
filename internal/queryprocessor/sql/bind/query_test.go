@@ -491,3 +491,35 @@ func TestAStatementCountsTheColumnsThatItReads(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckPageShapeRejectsStandaloneUnnest(t *testing.T) {
+	c := twoTables(t)
+	for _, sql := range []string{
+		"SELECT x FROM unnest(ARRAY[1]) AS x ORDER BY x",
+		"SELECT x FROM UNNEST(ARRAY[1]) AS x ORDER BY x",
+		"SELECT u.id FROM unnest(?) AS u(id INT64) ORDER BY u.id",
+	} {
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
+		}
+		if err := CheckPageShape(p.Statement.(*syntax.Query)); reasonOf(err) != reasons.InvalidRequest {
+			t.Errorf("CheckPageShape(%q) = %v, want INVALID_REQUEST", sql, err)
+		}
+		if _, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{Query: true, Paginated: true}); reasonOf(err) != reasons.InvalidRequest {
+			t.Errorf("paginated Bind(%q) = %v, want INVALID_REQUEST", sql, err)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT seq FROM scheduled_events(s) ORDER BY seq",
+		"SELECT event_id FROM dead_letters(w) ORDER BY event_id",
+	} {
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
+		}
+		if err := CheckPageShape(p.Statement.(*syntax.Query)); err != nil {
+			t.Errorf("CheckPageShape(%q) = %v, want nil", sql, err)
+		}
+	}
+}

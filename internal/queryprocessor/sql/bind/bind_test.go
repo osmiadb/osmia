@@ -323,3 +323,28 @@ func TestOnlyTheNamesOfColumnsReserveTheUnderscorePrefix(t *testing.T) {
 		}
 	}
 }
+
+// Nominal types, SHARED tables, LINK definitions, multi-field projections, and
+// unnest column lists bind to UNIMPLEMENTED where this server does not build
+// them.
+func TestBindRefusesUnbuiltTypeLinkSharedAndUnnestForms(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for _, sql := range []string{
+		"CREATE TABLE u (id task_id, PRIMARY KEY (id))",
+		"CREATE TABLE u (id INT64, SHARED, PRIMARY KEY (id))",
+		"CREATE TABLE u (id INT64, PRIMARY KEY (id), LINK parent (id) TO t)",
+		"ALTER TABLE t ADD LINK parent (id) TO t",
+		"ALTER TABLE t DROP LINK parent",
+		"SELECT t.name.(a, b) FROM t",
+		"SELECT (STRUCT(1 AS a, 2 AS b)).(a, b) FROM t",
+		"SELECT CAST(id AS task_id) FROM t",
+		"SELECT u.id FROM unnest(ARRAY[1]) AS u(id INT64)",
+		"INSERT INTO t (id, name) SELECT u.id, u.name FROM unnest(ARRAY[]) AS u(id, name)",
+	} {
+		_, err := bindIn(t, sql, c, c)
+		if got := reasonOf(err); got != reasons.Unimplemented {
+			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)
+		}
+	}
+}

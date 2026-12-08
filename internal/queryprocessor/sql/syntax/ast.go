@@ -146,6 +146,9 @@ const (
 	OpIndex
 	// OpField is x.name, a field of a struct.
 	OpField
+	// OpProject is x.(<item>, ...), a multi-field projection of a link or a
+	// struct.
+	OpProject
 )
 
 // Binary applies a comparison or IS [NOT] DISTINCT FROM. These operators do
@@ -175,10 +178,11 @@ type Chain struct {
 
 // Fold applies left-associative operators of one level from left to right:
 // it starts from First, and applies each step to the value so far. The
-// levels are '+' and '-'; '*', '/', and '%'; and '[]', '.name', '->', and
-// '->>'. The parser keeps a chain of one level as one node, so that a long
-// chain does not build a deep tree: a + b - c is one Fold with the steps + b
-// and - c, and x[1].a->'k' is one Fold with the steps [1], .a, and ->'k'.
+// levels are '+' and '-'; '*', '/', and '%'; and '[]', '.name', '.(...)',
+// '->', and '->>'. The parser keeps a chain of one level as one node, so
+// that a long chain does not build a deep tree: a + b - c is one Fold with
+// the steps + b and - c, and x[1].a->'k' is one Fold with the steps [1], .a,
+// and ->'k'.
 type Fold struct {
 	First Expr
 	Steps []Step
@@ -190,12 +194,23 @@ type Fold struct {
 // Step is one operator of a Fold and its right operand. At is the offset of
 // the operator. For OpIndex, At is the offset of '[', and Y is the
 // subscript. For OpField, At is the offset of '.', Name is the name of the
-// field, and Y is nil.
+// field, and Y is nil. For OpProject, At is the offset of '.', Project has
+// the projected items, and Y and Name are nil.
 type Step struct {
-	At   int
-	Op   BinaryOp
-	Y    Expr
-	Name *Ident
+	At      int
+	Op      BinaryOp
+	Y       Expr
+	Name    *Ident
+	Project []*ProjectItem
+}
+
+// ProjectItem is one item of x.(<item>, ...): a relative path Parts of one
+// or more names from x, an optional nested projection Items after the path,
+// and an optional alias with AS.
+type ProjectItem struct {
+	Parts []*Ident
+	Items []*ProjectItem
+	Alias *Ident
 }
 
 // IsNull is X IS [NOT] NULL. At is the offset of IS.
@@ -420,6 +435,7 @@ const (
 	TypeStruct
 	TypeMap
 	TypeRef
+	TypeNamed
 )
 
 // typeNames are the names of the types, in upper case. The name of a type
@@ -464,6 +480,8 @@ type Type struct {
 	Fields []*TypeField
 	// Target is the table of REF(<table>).
 	Target *ObjectName
+	// Name is the name of a named type, [<namespace>.]<name>.
+	Name *ObjectName
 }
 
 // TypeField is a field of a Struct type: its name and its type.
@@ -570,9 +588,17 @@ type TableName struct {
 
 // TableFunc is a function in FROM, such as unnest(arr).
 type TableFunc struct {
-	Name  *Ident
-	Args  []Expr
-	Alias *Ident
+	Name    *Ident
+	Args    []Expr
+	Alias   *Ident
+	Columns []*TableFuncColumn
+}
+
+// TableFuncColumn is one column in AS <alias>(<name> [<type>], ...) of
+// unnest in FROM. Type is nil when the statement omits the type.
+type TableFuncColumn struct {
+	Name *Ident
+	Type *Type
 }
 
 // Pos returns the offset of the name.
@@ -670,6 +696,9 @@ type CreateTable struct {
 	Columns     []*ColumnDef
 	Constraints []*Constraint
 	Indexes     []*IndexDef
+	Links       []*LinkDef
+	// Shares holds the byte offsets of SHARED declarations in CREATE TABLE.
+	Shares []int
 	// TenantKeys are the columns of the TENANT KEY declarations, and
 	// TimeIndexes the columns of the TIME INDEX declarations, in their
 	// order. A valid statement has at most one TENANT KEY, and an
@@ -680,6 +709,14 @@ type CreateTable struct {
 	// statement has none. TTLAt is the offset of the word TTL.
 	TTL   Expr
 	TTLAt int
+}
+
+// LinkDef defines a link of a table: LINK <name> (<column>, ...) TO <table>.
+type LinkDef struct {
+	At      int
+	Name    *Ident
+	Columns []*Ident
+	Target  *ObjectName
 }
 
 // IndexDef defines a single-column inline index inside CREATE TABLE:

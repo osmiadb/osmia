@@ -129,6 +129,8 @@ func TestExpressions(t *testing.T) {
 		{"m['k'].a->'j'", "(-> (. (index m 'k') a) 'j')"},
 		{"-(s).a", "(neg (. s a))"},
 		{"(s).a * 2", "(* (. s a) 2)"},
+		{"t.project.(id, name AS title, owner.(id, name))", "(project t.project (id (as name title) owner.(id name)))"},
+		{"(s).(a.b, c.(d, e) AS ce).ce", "(. (project s (a.b (as c.(d e) ce))) ce)"},
 
 		// Conditional expressions, casts, and calls.
 		{"CASE WHEN x = 0 THEN 0 ELSE 10 / x END", "(case nil (= x 0) 0 (/ 10 x))"},
@@ -145,6 +147,8 @@ func TestExpressions(t *testing.T) {
 		{"CAST(a AS Nullable(Nullable(INT64)))", "(cast a (NULLABLE (NULLABLE INT64)))"},
 		{"CAST(a AS REF(customers))", "(cast a (REF customers))"},
 		{"CAST(a AS Nullable(ref(billing.\"order\")))", "(cast a (NULLABLE (REF billing.\"order\")))"},
+		{"CAST(a AS workspace_id)", "(cast a (named workspace_id))"},
+		{"CAST(a AS Nullable(app.workspace_id))", "(cast a (NULLABLE (named app.workspace_id)))"},
 		{"now()", "(call now)"},
 		{"count(*)", "(call count *)"},
 		{"count(DISTINCT a)", "(call count distinct a)"},
@@ -192,7 +196,9 @@ func TestExpressionErrors(t *testing.T) {
 		{"SELECT a.b.", 11, "expected a name, found the end of the statement"},
 		{"SELECT CASE END", 12, "expected an expression, found a reserved word"},
 		{"SELECT CASE WHEN a THEN b", 25, "expected END, found the end of the statement"},
-		{"SELECT CAST(a AS VARCHAR)", 17, "expected a type, found a name that is not a type"},
+		{"SELECT CAST(a AS VARCHAR(255))", 17, "expected a type, found a name that is not a type"},
+		{"SELECT t.project.()", 18, "a projection .(...) has at least one item"},
+		{"SELECT t.project.(1)", 18, "expected the name of a field, found an integer literal"},
 		{"SELECT CAST(a AS DECIMAL)", 24, "expected '(', found ')'"},
 		{"SELECT CAST(a AS DECIMAL(12))", 27, "expected ',', found ')'"},
 		{"SELECT CAST(a AS 1)", 17, "expected a type, found an integer literal"},

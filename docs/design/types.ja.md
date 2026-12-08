@@ -68,7 +68,7 @@
 
 ### 明示的な型変換（`CAST`）
 
-`CAST(<式> AS <型>)` で明示的に型を変換する。`NULL` を `CAST` した結果は、変換先の型の `NULL` とする。変換先が `Array(T)` か `Map(K, V)` の場合は、`NULL` を持たない型なので、空の値とする。結果の型は、`NULL` になりうる場合に `Nullable` とする。同じ型への `CAST` は、`REF` を除くすべての型で、値をそのまま返す。それ以外で下表にない組み合わせはエラー（`TYPE_MISMATCH`）とする。`REF` の `CAST` は、[`REF`](#ref) にある。
+`CAST(<式> AS <型>)` で明示的に型を変換する。`NULL` を `CAST` した結果は、変換先の型の `NULL` とする。変換先が `Array(T)` か `Map(K, V)` の場合は、`NULL` を持たない型なので、空の値とする。結果の型は、`NULL` になりうる場合に `Nullable` とする。同じ型への `CAST` は、値をそのまま返す。それ以外で下表および[名目型](#名目型)にない組み合わせはエラー（`TYPE_MISMATCH`）とする。名目型が関わる `CAST` の規則は、[名目型](#名目型)にある。
 
 | 変換元 | 変換先 | 規則・エラー条件 |
 | --- | --- | --- |
@@ -287,7 +287,7 @@
 ### `Map`
 
 * `Map(K, V)` は、キーから値への対応である。1 つのキーは、多くても 1 つの値を持つ。
-* キーの型 `K` は、`<` で比べられるスカラー型である。`BOOL`、`INT64`、`UINT64`、`DECIMAL(p, s)`、`FLOAT64`、`STRING`、`BYTES`、`UUID`、`TIMESTAMP`、`DATE`、`INTERVAL` を使える。キーは `NULL` にならない。
+* キーの型 `K` は、`<` で比べられるスカラー型である。`BOOL`、`INT64`、`UINT64`、`DECIMAL(p, s)`、`FLOAT64`、`STRING`、`BYTES`、`UUID`、`TIMESTAMP`、`DATE`、`INTERVAL`、およびそれらを基底とする[名目型](#名目型)を使える。キーは `NULL` にならない。
 * 値の型 `V` には、`Nullable` 以外のすべての型を使える。キーがないことと、値が `NULL` であることを、2 つの「ない」にしないためである。
 * キーまたは値の型がこの規則に合わない `Map` は作れない。その型を書いた文は、エラー（`SQL_SYNTAX`）とする（[`NULL`](#null) と同じ理由である）。
 * 値がないことは、空の `Map` で表す（`Nullable(Map(K, V))` は作れない）。`Array(T)` と同じ規則である。
@@ -304,21 +304,43 @@
 
 **等しさ。** 2 つの `Map` は、キーの集合が同じで、同じキーの値がすべて等しいとき、等しい。並びはキーで決まるので、書いた順に関係しない。
 
-### `REF`
+### 名目型
 
-* `REF(<テーブル>)` の値は、対象のテーブルの 1 行を、その主キーの値で指す。対象のテーブルは、1 つの列の主キーを持つ。対象は、その列を持つテーブル自身でもよい。
-* 列の型にすると、その列はリンクになる。DB は、リンクが指す行があることを確かめ続ける。リンクの列の規則は、[リンク](tables.ja.md#リンク)にある。テナントの規則は、[リンクとテナント](tenants.ja.md#リンクとテナント)にある。
-* `REF` は、対象のテーブルで区別する。`REF(customers)` と `REF(users)` は、別の型である。`REF(customers)` は、`customers` の主キーの型とも、別の型である。
-* `REF(T)` と比べる値（`=`、`!=`、`IN`、`IS [NOT] DISTINCT FROM`）と、`REF(T)` に代入する値は、次のどれかでなければならない。それ以外の値は、エラー（`TYPE_MISMATCH`）とする。
-  * 別の `REF(T)` か `Nullable(REF(T))`。
-  * `T` の行の主キーの列。サブクエリや `WITH` のクエリが、その列をそのまま返した列も含む。
-  * `last_insert_value(T.<主キーの列>)`。
-  * `T` の主キーの型の、パラメータかリテラル。
-  * 理由：別のテーブルの ID を入れる誤りを、型の検査で止めるためである（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。DB の外から来たキーは、パラメータかリテラルでだけ入り、書き込みの検査が、指す行があることを確かめる。
-* `<`、`<=`、`>`、`>=`、`BETWEEN`、`min`、`max` には、`REF` を使えない。`REF` は行を指し、行は、それ自身の順を持たないためである。キーの順に並べるには、`ORDER BY i.customer.id` のように、主キーの列までたどる（[リンクをたどる](expressions.ja.md#リンクをたどる)）。
-* `REF` への `CAST` と、`REF` からの `CAST` は、同じ型への `CAST` も含めて、持たない。書いた場合は、エラー（`TYPE_MISMATCH`）とする。
-  * 理由：`CAST` は、どの値からも `REF` を作れる。そのような `REF` は、どの行も指さないことがある。たどる規則に、指す行のない `REF` の場合が要ることになる。キーの値は、`r.<主キーの列>` で取り出せる。
-* 列の型に `REF` を書けるのは、型の一番外側だけである。`REF(T)` か `Nullable(REF(T))` と書く。`Array(REF(T))` の列と、`Struct` か `Map` の中に `REF` を持つ列は、作れない。
-  * 理由：多対多の関係は、2 つの `REF` の列を持つテーブルで表す。配列の要素や `Struct` のフィールドがリンクになると、そのそれぞれに、検査と、逆向きのキーのエントリが要る。
-* クエリが計算する値は、`Array` と `Struct` の中に `REF` を持てる。例は、`ARRAY(SELECT it.tag FROM item_tags AS it WHERE ...)` の結果である（[入れ子の結果](expressions.ja.md#入れ子の結果)）。
-* 型の名前は、対象のテーブルを名前空間付きで書く。例：`REF(public.customers)`。結果の `Column.type`（[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)）と、`system.columns` の `data_type` が、この形になる。クライアントが、既定の名前空間の規則を知らずに、対象のテーブルを知れるようにするためである。
+```sql
+CREATE TYPE [IF NOT EXISTS] <型名> AS <基底スカラー型>;
+DROP TYPE [IF EXISTS] <型名>;
+```
+
+```sql
+CREATE TYPE workspace_id AS UUID;
+CREATE TYPE project_id   AS UUID;
+CREATE TYPE task_id      AS UUID;
+CREATE TYPE plan_id      AS STRING;
+```
+
+* `CREATE TYPE` は、基底スカラー型と同じ値域・順序・物理表現を持ちながら、型検査の上では他の型と区別される**名目型**（nominal type）を名前空間の中に定義する。
+* 通常テーブルの主キー、[`LINK`](tables.ja.md#リンク)の構成列、`TENANT KEY`、[Append-Only テーブル](tables.ja.md#append-only-テーブル)の列、`Array(T)`・`Struct`・`Map(K, V)` の要素、`SHARED` 共有テーブルのキー、DB 外の外部 ID まで、同じ対象を表す ID やドメイン値をすべて同じ 1 つの名目型で統一できる。
+* **基底に指定できる型：** `<` で順序を比較できるスカラー 11 型（`BOOL`、`INT64`、`UINT64`、`DECIMAL(p, s)`、`FLOAT64`、`STRING`、`BYTES`、`UUID`、`TIMESTAMP` / `TIMESTAMP('<tz>')`、`DATE`、`INTERVAL`）に限る。
+  * 別の名目型を基底にする入れ子の定義（`CREATE TYPE b AS a`）、および `JSON`・`Nullable`・`Array`・`Struct`・`Map` を基底にする定義はできない（`INVALID_REQUEST`）。
+  * 型自体に `CHECK` 制約を持たせる構文（ドメイン制約）は持たない。値の範囲や書式の制約はテーブルの `CHECK` 制約に書く（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+* **型の能力：** 名目型は、基底スカラー型の能力をそのまま引き継ぐ。
+  * 等値比較（`=`、`!=`、`[NOT] IN`、`IS [NOT] DISTINCT FROM`）、順序比較（`<`、`<=`、`>`、`>=`、`[NOT] BETWEEN`、`ORDER BY`、`min`、`max`）、`GROUP BY`、`DISTINCT` に使える。
+  * 主キー、`UNIQUE` 制約、単一列索引（`INDEX`）、`Nullable(T)`、`Array(T)`（multi-valued index を含む）、`Struct` のフィールド、`Map(K, V)` のキーと値に使える。
+  * 基底型が `STRING`、`UUID`、`INT64`、`UINT64` の名目型は `TENANT KEY` に使える（[宣言](tenants.ja.md#宣言)）。
+  * 基底型が `INT64` または `UINT64` の名目型は `AUTO_INCREMENT` と `last_insert_value()` に使える（[自動採番](tables.ja.md#自動採番)）。
+  * Append-Only テーブルでは、基底型が `TIMESTAMP` の名目型を `TIME INDEX` に、`BOOL` 以外の名目型を `INDEX` に使える（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。
+  * `TIMESTAMP` を基底とする名目型と `INTERVAL` の加減算（`<名目型> + <INTERVAL>`、`<INTERVAL> + <名目型>`、`<名目型> - <INTERVAL>`）は、同じ名目型を返す。それ以外の算術演算・文字列結合・パターン一致（`+`、`-`、`*`、`/`、`%`、`||`、`LIKE`）や基底型固有の組み込み関数には直接渡せない（`TYPE_MISMATCH`）。演算が必要な場合は `CAST(<式> AS <基底スカラー型>)` で明示的に剥がす。
+* **型の区別と代入・比較の規則：**
+  * 異なる名目型どうし（例：`project_id` と `task_id`、または `plan_id` と `project_id`）は別の型であり、比較・代入はエラー（`TYPE_MISMATCH`）とする（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+  * 名目型 `M` の列や式と、その基底スカラー型 `B` の列や式も別の型であり、そのままの比較・代入はエラー（`TYPE_MISMATCH`）とする。
+  * 一方、文脈から期待される型が名目型 `M`（基底型 `B`）に定まっている位置（列への代入、`M` の列や式との比較・`IN`・`BETWEEN`、`CASE` / `COALESCE` / `NULLIF`、`Array(M)` 等）では、次の値を変換なしでそのまま `M` として受け付ける。
+    * `B` として有効な定数リテラル（[定数リテラルの型](#定数リテラルの型)の数値・文字列リテラル規則、および `UUID '...'`・`TIMESTAMP '...'`・`DATE '...'`・`INTERVAL '...'` の型付きリテラル）。
+    * パラメータ `?`（[パラメータと型推論](expressions.ja.md#パラメータと型推論)）。
+    * `B` が `UUID` のときの `uuidv7()` と `uuidv4()`、`B` が `TIMESTAMP` のときの `NOW()`（`DEFAULT`、`INSERT`、`UPDATE`、比較式のすべてを含む）。
+* **明示的な `CAST` とオンライン型変更：**
+  * 名目型 `M`（基底スカラー型 `B`）に対して直接許可する `CAST` は、`CAST(<式> AS B)`、`CAST(<B の式> AS M)`、同じ名目型への `CAST(<M の式> AS M)`、および `JSON` との相互 `CAST`（`Array`・`Struct`・`Map` の要素やフィールドに名目型を含む場合を含む。基底スカラー型 `B` の JSON 変換規則に従う）に限る。
+  * 異なる名目型どうしの直接変換 `CAST(<M1 の式> AS M2)`（`M1 != M2`）、および `B` でも `JSON` でもない他の組み込み型 `T` との直接変換（`CAST(<M の式> AS T)`、`CAST(<T の式> AS M)`）は、**`B` や `T` が `STRING` であっても許可せず、エラー（`TYPE_MISMATCH`）とする**（[明示的な型変換（`CAST`）](#明示的な型変換cast)の `STRING` 変換表の例外）。別の型へ変換する場合は、`CAST(CAST(x AS B) AS STRING)` や `CAST(CAST(x AS B) AS M2)`（基底型が異なる名目型間では `CAST(CAST(CAST(x AS B1) AS B2) AS M2)`）のように基底型を経由して意図を明示する。
+  * 既存の列の型を名目型 `M` とその基底スカラー型 `B` の間で切り替える `ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE` は、物理表現が同一であるため行や索引の書き換えなしで即座に完了する（[変更できるもの](schema-changes.ja.md#変更できるもの)）。
+* **表現と削除：**
+  * Protobuf と HTTP/JSON の `Value` は、基底スカラー型のフィールドをそのまま使う。結果セットの `Column.type`（[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)）と `system.columns.data_type` は、`<名前空間>.<型名>`（例：`public.task_id`、`Nullable(public.user_id)`、`Array(public.tag_id)`）の形で名目型名を返す。これにより、クライアントや静的コード生成器は既定の名前空間に依存せず各言語の Newtype / Branded Type へ 1 対 1 に対応付けられる。
+  * テーブルの列（`Nullable`・`Array`・`Struct`・`Map` の内部を含む）で使用されている名目型の `DROP TYPE` は、エラー（`DEPENDENTS_EXIST`）とする（[削除](schema-changes.ja.md#削除)）。

@@ -151,13 +151,17 @@ func (p *parser) selectItem() *SelectItem {
 // isName says whether the token t is a name.
 func isName(t token) bool { return t.kind == tIdent || t.kind == tQuotedIdent }
 
-// from parses the items of FROM: one item, and after a comma unnest(...).
-// The argument of that unnest reads the row of the first item, so it has no
-// subquery: with one, the item would read any table for each row, as a
-// join does. JOIN and a second item of another kind are not in the
-// grammar, so the parse stops at them.
+// from parses the items of FROM: one item, and after a comma unnest(...) when
+// the first item is not unnest(...) AS <alias>(<column>, ...). The argument of
+// that second unnest reads the row of the first item, so it has no subquery:
+// with one, the item would read any table for each row, as a join does. JOIN
+// and a second item of another kind are not in the grammar, so the parse stops
+// at them.
 func (p *parser) from() *From {
-	f := &From{First: p.tableRef()}
+	f := &From{First: p.firstTableRef()}
+	if tf, ok := f.First.(*TableFunc); ok && len(tf.Columns) > 0 {
+		return f
+	}
 	t := p.peek()
 	if t.kind != tComma {
 		return f
@@ -173,6 +177,43 @@ func (p *parser) from() *From {
 		fail(n.pos, "unnest after a comma in FROM takes no subquery")
 	}
 	return f
+}
+
+// firstTableRef parses the first item of FROM, allowing a column list after
+// AS <alias> when the item is unnest(...).
+func (p *parser) firstTableRef() TableRef {
+	ref := p.tableRef()
+	if f, ok := ref.(*TableFunc); ok && f.Alias != nil && strings.EqualFold(f.Name.Name, "unnest") && p.peek().kind == tLParen {
+		f.Columns = p.tableFuncColumns()
+	}
+	return ref
+}
+
+// tableFuncColumns parses (<column> [<type>], ...) after AS <alias> of
+// standalone unnest in FROM. Either every column names its type, or none
+// does.
+func (p *parser) tableFuncColumns() []*TableFuncColumn {
+	p.expect(tLParen)
+	p.enter()
+	var cols []*TableFuncColumn
+	for {
+		col := &TableFuncColumn{Name: p.ident("the name of a column")}
+		at := p.peek().pos
+		if p.peek().kind != tComma && p.peek().kind != tRParen {
+			col.Type = p.typ()
+		}
+		if len(cols) > 0 && (col.Type == nil) != (cols[0].Type == nil) {
+			fail(at, "the columns of unnest have types, all of them or none")
+		}
+		cols = append(cols, col)
+		if p.peek().kind != tComma {
+			break
+		}
+		p.advance()
+	}
+	p.leave()
+	p.expect(tRParen)
+	return cols
 }
 
 // tableRef parses a table by its name, or a function that returns a table,

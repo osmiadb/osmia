@@ -80,9 +80,9 @@ func TestASyntaxErrorHasTheOffsetInTheStatement(t *testing.T) {
 					t.Errorf("Query of %s = %v, want INVALID_ARGUMENT with SQL_SYNTAX and sqlOffset=%d", e.what, got, e.at)
 				}
 			}
-			const unknownType = "CREATE TABLE prices (id INT64, price FLOAT32, PRIMARY KEY (id))"
-			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: unknownType}}}); !isSyntaxError(got, strings.Index(unknownType, "FLOAT32")) {
-				t.Errorf("ExecuteTx of a type that the specification does not have = %v, want INVALID_ARGUMENT with SQL_SYNTAX and sqlOffset=%d", got, strings.Index(unknownType, "FLOAT32"))
+			const unknownType = "CREATE TABLE prices (id INT64, price VARCHAR(255), PRIMARY KEY (id))"
+			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: unknownType}}}); !isSyntaxError(got, strings.Index(unknownType, "VARCHAR")) {
+				t.Errorf("ExecuteTx of a type that the specification does not have = %v, want INVALID_ARGUMENT with SQL_SYNTAX and sqlOffset=%d", got, strings.Index(unknownType, "VARCHAR"))
 			}
 			got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts"})
 			if got.code != 0 || len(res.GetRows()) != 0 {

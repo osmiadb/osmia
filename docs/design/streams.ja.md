@@ -111,7 +111,7 @@ EMIT INTO <stream>
 | `TYPE` | 必須 | 出来事の種類 |
 | `ORDERING KEY` | 任意 | 順序キー |
 | `HEADERS` | 任意 | ヘッダ（[ヘッダ](#ヘッダ)）。`Map(STRING, STRING)` の式 |
-| `PAYLOAD` | 任意 | イベントの本体。`BYTES` の式。`STRING` や `JSON` を渡す場合は `CAST(... AS BYTES)` で明示的に変換する。省略すると空の `BYTES`（`X''`）とする |
+| `PAYLOAD` | 任意 | イベントの本体。`BYTES` の式。`STRING` や `JSON` の式を渡す場合は `CAST(<式> AS BYTES)` で明示的に変換する。省略すると空の `BYTES`（`X''`）とする |
 | `VISIBLE AT` | 任意 | イベントが見えるようになる時刻（`TIMESTAMP` の式） |
 | `VISIBLE AFTER` | 任意 | コミット時刻からイベントが見えるようになるまでの期間（`INTERVAL` の式） |
 | `NAMED` | 任意 | イベントの名前。`VISIBLE AT` または `VISIBLE AFTER` と一緒にだけ書ける |

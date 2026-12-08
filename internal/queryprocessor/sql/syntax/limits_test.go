@@ -62,6 +62,9 @@ var nestings = map[string]func(n int) string{
 	"indexes": func(n int) string {
 		return "SELECT " + strings.Repeat("a[", n) + "1" + strings.Repeat("]", n)
 	},
+	"projections": func(n int) string {
+		return "SELECT a" + strings.Repeat(".(b", n) + strings.Repeat(")", n)
+	},
 	"WITH": func(n int) string {
 		return strings.Repeat("WITH a AS (", n) + "SELECT 1" + strings.Repeat(") SELECT 1", n)
 	},
@@ -233,7 +236,7 @@ func TestChainsDoNotNest(t *testing.T) {
 			t.Errorf("the chain of %q has %d terms, want %d", op, len(chain.Terms), terms)
 		}
 	}
-	for _, step := range []string{" + a", " - a", " * a", " / a", " % a", "[1]", "->'k'", "->>'k'"} {
+	for _, step := range []string{" + a", " - a", " * a", " / a", " % a", "[1]", ".(b)", "->'k'", "->>'k'"} {
 		sql := "SELECT a" + strings.Repeat(step, terms)
 		parsed, err := Parse(sql)
 		if err != nil {
@@ -283,6 +286,30 @@ func TestStackOfAChainAtTheStatementLimit(t *testing.T) {
 		if !ok || len(fold.Steps) != n {
 			t.Errorf("the chain of %q is not one node with %d steps", step, n)
 		}
+	}
+}
+
+// TestColumnNamedLinkWithLargeStructType checks that startsLink does not
+// buffer the fields of a large Struct type in p.ahead when a column is named
+// "link".
+func TestColumnNamedLinkWithLargeStructType(t *testing.T) {
+	const fields = 50_000
+	var b strings.Builder
+	b.WriteString("CREATE TABLE t (id INT64, link Struct(")
+	for i := range fields {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "f%d INT64", i)
+	}
+	b.WriteString("), PRIMARY KEY (id))")
+	parsed, err := Parse(b.String())
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	ct := parsed.Statement.(*CreateTable)
+	if len(ct.Columns) != 2 || len(ct.Columns[1].Type.Fields) != fields {
+		t.Fatalf("got %d columns and %d fields, want 2 and %d", len(ct.Columns), len(ct.Columns[1].Type.Fields), fields)
 	}
 }
 

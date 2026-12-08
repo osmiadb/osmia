@@ -183,7 +183,7 @@ func TestKillsOfAServer(t *testing.T) {
 		{name: "at an event of the history, with the exit seen late", kill: serverKill{Events: 40}, lateExit: true},
 		{name: "at the sync of a WAL frame", kill: serverKill{FrameSync: 8}, scene: SceneKillInGroupCommit},
 		{name: "at the sync of a WAL frame, with the exit seen late", kill: serverKill{FrameSync: 8}, scene: SceneKillInGroupCommit, lateExit: true},
-		{name: "at the sync of a WAL frame after the load", kill: serverKill{FrameSync: 1000}, scene: SceneKillInGroupCommit, fillers: true},
+		{name: "at the sync of a WAL frame after the load", kill: serverKill{FrameSync: 2000}, scene: SceneKillInGroupCommit, fillers: true},
 	})
 }
 

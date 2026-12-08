@@ -87,9 +87,9 @@ func TestCreateTableInlineIndexesSurviveDMLAndRestart(t *testing.T) {
 
 // Inline INDEX (<column>) checks syntax and column rules: CONSTRAINT <name>
 // INDEX, multi-column, and ASC/DESC fail with SQL_SYNTAX; missing columns fail
-// with OBJECT_NOT_FOUND; non-indexable types, duplicates, single-column PK,
-// and REF columns owning an automatic RefKey fail with INVALID_REQUEST; 2nd+
-// column of a composite PK succeeds.
+// with OBJECT_NOT_FOUND; non-indexable types, duplicates, and single-column PK
+// fail with INVALID_REQUEST; 2nd+ column of a composite PK and LINK columns
+// succeed.
 func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -102,7 +102,7 @@ func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE TABLE parent (id INT64, PRIMARY KEY (id))"))
 
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
-			const prefix = "CREATE TABLE every (id INT64, j JSON, nj Nullable(JSON), st Struct(a INT64), m Map(STRING, INT64), sa Array(Struct(a INT64)), am Array(Map(STRING, INT64)), a1 Array(INT64), n Nullable(DECIMAL(12, 2)), p REF(parent), PRIMARY KEY (id), "
+			const prefix = "CREATE TABLE every (id INT64, j JSON, nj Nullable(JSON), st Struct(a INT64), m Map(STRING, INT64), sa Array(Struct(a INT64)), am Array(Map(STRING, INT64)), a1 Array(INT64), n Nullable(DECIMAL(12, 2)), p INT64, PRIMARY KEY (id), LINK p_link (p) TO parent, "
 			for _, suffix := range []string{
 				"CONSTRAINT c INDEX (n))",
 				"INDEX (n, id))",
@@ -125,14 +125,13 @@ func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 				{"INDEX (am))", invalid},
 				{"INDEX (n), INDEX (n))", invalid},
 				{"INDEX (id))", invalid},
-				{"INDEX (p))", invalid},
 				{"INDEX (nope))", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "every.nope"}}},
 			} {
 				cl.execDDLFails(t, tc.want, sqlStep(prefix+tc.suffix))
 			}
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM every"})
 			checkFailure(t, "Query of a table that failed DDL", got, missingTable("every"))
-			cl.execDDL(t, sqlStep(prefix+"INDEX (a1), INDEX (n))"))
+			cl.execDDL(t, sqlStep(prefix+"INDEX (a1), INDEX (n), INDEX (p))"))
 			// 2nd and 3rd columns of a composite PRIMARY KEY accept inline INDEX (<column>).
 			cl.execDDL(t, sqlStep("CREATE TABLE comp (k1 INT64, k2 INT64, k3 STRING, v INT64, PRIMARY KEY (k1, k2, k3), INDEX (k2), INDEX (k3))"))
 			cl.batch(t, sqlStep("INSERT INTO comp (k1, k2, k3, v) VALUES (1, 20, 'a', 100), (2, 20, 'b', 200)"))
@@ -264,10 +263,10 @@ func TestTheWritesOfIndexesCountInTheLimitOfATransaction(t *testing.T) {
 	})
 }
 
-// A table has at most 64 indexes, unique constraints, and non-leading REF
+// A table has at most 64 indexes, unique constraints, and non-leading LINK
 // automatic indexes together: 64 succeed and 65 fail with INVALID_VALUE across
-// pure INDEX clauses and mixed INDEX + UNIQUE + REF declarations. A leading
-// REF column in the PRIMARY KEY does not count toward the 64 limit.
+// pure INDEX clauses and mixed INDEX + UNIQUE + LINK declarations. A leading
+// LINK column in the PRIMARY KEY does not count toward the 64 limit.
 func TestATableHasAtMost64Indexes(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -280,11 +279,11 @@ func TestATableHasAtMost64Indexes(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE TABLE parent (id INT64, PRIMARY KEY (id))"))
 			invalidVal := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
 
-			createMixed := func(name string, nIdx, nUniq, nRef int, leadingRef bool) string {
+			createMixed := func(name string, nIdx, nUniq, nLink int, leadingLink bool) string {
 				var b strings.Builder
 				fmt.Fprintf(&b, "CREATE TABLE %s (id INT64", name)
-				if leadingRef {
-					b.WriteString(", lead_p REF(parent)")
+				if leadingLink {
+					b.WriteString(", lead_p INT64")
 				}
 				for i := range nIdx {
 					fmt.Fprintf(&b, ", i%d Nullable(INT64)", i)
@@ -292,11 +291,11 @@ func TestATableHasAtMost64Indexes(t *testing.T) {
 				for i := range nUniq {
 					fmt.Fprintf(&b, ", u%d Nullable(INT64)", i)
 				}
-				for i := range nRef {
-					fmt.Fprintf(&b, ", r%d Nullable(REF(parent))", i)
+				for i := range nLink {
+					fmt.Fprintf(&b, ", r%d Nullable(INT64)", i)
 				}
-				if leadingRef {
-					b.WriteString(", PRIMARY KEY (lead_p, id)")
+				if leadingLink {
+					b.WriteString(", PRIMARY KEY (lead_p, id), LINK lead_lnk (lead_p) TO parent")
 				} else {
 					b.WriteString(", PRIMARY KEY (id)")
 				}
@@ -305,6 +304,9 @@ func TestATableHasAtMost64Indexes(t *testing.T) {
 				}
 				for i := range nUniq {
 					fmt.Fprintf(&b, ", UNIQUE (u%d)", i)
+				}
+				for i := range nLink {
+					fmt.Fprintf(&b, ", LINK r%d_lnk (r%d) TO parent", i, i)
 				}
 				b.WriteString(")")
 				return b.String()

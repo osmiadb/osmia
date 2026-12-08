@@ -34,38 +34,40 @@ func TestAStoredCheckThatDoesNotBindIsADefect(t *testing.T) {
 	}
 }
 
-// A CHECK constraint and a generated column of a table with a link to its
-// own table read the key that the link holds, which reads no other row, in
-// CREATE TABLE as in ALTER TABLE. A step to another column of the target
-// reads another row, and fails with INVALID_REQUEST in both.
-func TestAnExpressionOfATableReadsTheKeyOfALinkToItsOwnTable(t *testing.T) {
-	const table = "CREATE TABLE nodes (id INT64, name STRING, parent Nullable(REF(nodes)), %s, PRIMARY KEY (id)%s)"
+// CHECK constraints, generated columns, and DEFAULT expressions forbid LINK
+// traversal (even to a target primary key column or via multi-field projection)
+// with INVALID_REQUEST, while reading the constituent column directly succeeds.
+func TestAnExpressionOfATableForbidsLinkTraversal(t *testing.T) {
+	const table = "CREATE TABLE nodes (id INT64, name STRING, parent_id Nullable(INT64), %s, PRIMARY KEY (id), LINK parent (parent_id) TO nodes%s)"
 	for _, c := range []struct {
 		column, constraint string
 		alter              string
 		want               reasons.Error
 	}{
-		{"up INT64 AS (parent.id) STORED", "", "ADD COLUMN up INT64 AS (parent.id) STORED", reasons.Error{}},
-		{"up INT64 AS (parent.id + 1) STORED", "", "ADD COLUMN up INT64 AS (parent.id + 1) STORED", reasons.Error{}},
-		{"x INT64", ", CHECK (parent.id <> id)", "ADD CHECK (parent.id <> id)", reasons.Error{}},
-		{"up STRING AS (parent.name) STORED", "", "ADD COLUMN up STRING AS (parent.name) STORED", reasons.InvalidRequest},
+		{"up Nullable(INT64) AS (parent_id) STORED", "", "ADD COLUMN up Nullable(INT64) AS (parent_id) STORED", reasons.Error{}},
+		{"x INT64", ", CHECK (parent_id <> id)", "ADD CHECK (parent_id <> id)", reasons.Error{}},
+		{"up Nullable(INT64) AS (parent.id) STORED", "", "ADD COLUMN up Nullable(INT64) AS (parent.id) STORED", reasons.InvalidRequest},
+		{"x INT64", ", CHECK (parent.id <> id)", "ADD CHECK (parent.id <> id)", reasons.InvalidRequest},
+		{"up Nullable(STRING) AS (parent.name) STORED", "", "ADD COLUMN up Nullable(STRING) AS (parent.name) STORED", reasons.InvalidRequest},
 		{"x INT64", ", CHECK (parent.name <> name)", "ADD CHECK (parent.name <> name)", reasons.InvalidRequest},
 		{"x INT64", ", CHECK (parent.parent.id <> id)", "ADD CHECK (parent.parent.id <> id)", reasons.InvalidRequest},
+		{"x INT64", ", CHECK (parent.(id) IS NOT NULL)", "ADD CHECK (parent.(id) IS NOT NULL)", reasons.InvalidRequest},
+		{"x Nullable(INT64) DEFAULT parent.id", "", "ADD COLUMN x Nullable(INT64) DEFAULT parent.id", reasons.InvalidRequest},
 	} {
 		create := fmt.Sprintf(table, c.column, c.constraint)
 		_, err := bindIn(t, create, tables{}, tables{})
 		if got := reasonOf(err); got != c.want || (err != nil && c.want == (reasons.Error{})) {
 			t.Errorf("%s: %v, want the reason %v", create, err, c.want)
 		}
-		s := newSchema(t, "CREATE TABLE nodes (id INT64, name STRING, parent Nullable(REF(nodes)), PRIMARY KEY (id))")
+		s := newSchema(t, "CREATE TABLE nodes (id INT64, name STRING, parent_id Nullable(INT64), PRIMARY KEY (id), LINK parent (parent_id) TO nodes)")
 		alter := "ALTER TABLE nodes " + c.alter
 		_, err = s.alterIn(alter, tables{})
 		if got := reasonOf(err); got != c.want || (err != nil && c.want == (reasons.Error{})) {
 			t.Errorf("%s: %v, want the reason %v", alter, err, c.want)
 		}
 	}
-	s := newSchema(t, "CREATE TABLE nodes (id INT64, parent Nullable(REF(nodes)), up INT64 AS (parent.id) STORED, PRIMARY KEY (id), CHECK (parent.id <> id))")
-	if _, err := bindIn(t, "INSERT INTO nodes (id, parent) VALUES (2, 1)", s.tabs, s.tabs); err != nil {
+	s := newSchema(t, "CREATE TABLE nodes (id INT64, parent_id Nullable(INT64), up Nullable(INT64) AS (parent_id) STORED, PRIMARY KEY (id), LINK parent (parent_id) TO nodes, CHECK (parent_id <> id))")
+	if _, err := bindIn(t, "INSERT INTO nodes (id, parent_id) VALUES (2, 1)", s.tabs, s.tabs); err != nil {
 		t.Errorf("an INSERT into the table that CREATE TABLE made: %v", err)
 	}
 }

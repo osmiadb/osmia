@@ -691,7 +691,7 @@ func unifyNonNull(a, b types.Type) (types.Type, bool) {
 	// The other kinds have no argument and no part.
 	//exhaustive:ignore
 	switch a.Kind() {
-	case types.Nominal, types.Ref:
+	case types.Nominal:
 		if !a.Equal(b) {
 			return types.Type{}, false
 		}
@@ -751,9 +751,7 @@ func unifyNonNull(a, b types.Type) (types.Type, bool) {
 // fails with TYPE_MISMATCH. The result has the type that cast.Compile
 // gives.
 func (b *binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
-	to, err := bindType(e.Type, func(st *syntax.Type) (types.Type, error) {
-		return types.Type{}, mismatch(st.At, "CAST has no conversion to a REF type; a statement writes the key of a row where a REF takes it")
-	})
+	to, err := bindType(e.Type, b.nominalType(b.catalog.Uses))
 	if err != nil {
 		return nil, err
 	}

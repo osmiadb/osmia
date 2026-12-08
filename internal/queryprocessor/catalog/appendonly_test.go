@@ -104,18 +104,12 @@ var invalidAppendOnly = []struct {
 		mustAdd(t, func() error { _, err := tbl.AddUnique("_order_id_key", []ColumnID{3}); return err })
 	}, "has 1 unique constraints"},
 	{"a link that points to it", func(_ testing.TB, tbl *Table) {
-		tbl.IncomingLinks = []IncomingLink{{Table: 20, Column: 2, TableName: "public.other"}}
-	}, "1 links that point to it"},
-	{"a key of a REF column", func(_ testing.TB, tbl *Table) {
-		tbl.MaxIndexID++
-		tbl.RefKeys = []RefKey{{ID: tbl.MaxIndexID, Column: 3, KeyVersion: KeyVersion1}}
-	}, "has 1 keys of REF columns"},
-	{"a REF column", func(t testing.TB, tbl *Table) {
-		mustAdd(t, func() error {
-			_, err := tbl.AddColumn("customer", types.RefOf(types.RefTarget{ID: 20, Name: "public.customers"}, int64Type))
-			return err
-		})
-	}, `has the REF column "customer"`},
+		tbl.IncomingTableLinks = []IncomingTableLink{{Table: 20, Link: 1, TableName: "public.other", LinkName: "fact"}}
+	}, "1 incoming links"},
+	{"a table-level link", func(_ testing.TB, tbl *Table) {
+		tbl.MaxLinkID = 1
+		tbl.Links = []Link{{ID: 1, Name: "parent", Columns: []ColumnID{3}, TargetTable: 20, TargetSchema: "public", TargetName: "parents"}}
+	}, "has 1 links"},
 	{"an AUTO_INCREMENT column", func(t testing.TB, tbl *Table) {
 		mustAdd(t, func() error { _, err := tbl.AddColumn("n", int64Type); return err })
 		tbl.Columns[len(tbl.Columns)-1].AutoIncrement = true

@@ -19,8 +19,7 @@ import (
 // its entry. Its reads are the ranges of the entries, and the key of each row.
 // A scan that reads only columns that the entries hold reads no row: its reads
 // are the ranges of the entries alone (cover.go).
-// Single-column secondary indexes and REF column keys are scanned through
-// ScanBitmap and ScanBitmapPage.
+// Single-column secondary indexes are scanned through ScanBitmap and ScanBitmapPage.
 
 // KeyKind is the kind of a key of a table that a scan reads with.
 type KeyKind uint8
@@ -33,17 +32,14 @@ const (
 	UniqueKey
 	// IndexKey is an index of the table.
 	IndexKey
-	// RefKey is the key of a REF column of the table, whose values the
-	// primary key does not begin with.
-	RefKey
 	// TimeIndexKey is the TIME INDEX of an Append-Only table: the range of
 	// the time index values of its rows.
 	TimeIndexKey
 )
 
 // Key is a key of a table that a scan reads the rows with. ID is the ID of
-// the unique constraint, of the index, or of the key of the REF column, and
-// 0 for the primary key. The zero Key is the primary key.
+// the unique constraint or of the index, and 0 for the primary key. The zero
+// Key is the primary key.
 type Key struct {
 	Kind KeyKind
 	ID   uint32

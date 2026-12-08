@@ -19,7 +19,7 @@ const (
 	createMarks = "CREATE TABLE marks (id INT64, b STRING, c Nullable(INT64), PRIMARY KEY (id))"
 	createSeen  = "CREATE TABLE seen (id INT64, PRIMARY KEY (id))"
 	// createPins is a table with a link to marks, and a path that reads c.
-	createPins = "CREATE TABLE pins (id INT64, mark REF(marks), PRIMARY KEY (id))"
+	createPins = "CREATE TABLE pins (id INT64, mark INT64, PRIMARY KEY (id), LINK mark_link (mark) TO marks)"
 )
 
 // marksSetUp creates the tables of the tests, with the row 1 of marks, the
@@ -104,7 +104,7 @@ func TestADropOfAColumnConflictsWithTheBatchesThatReadItAndWrote(t *testing.T) {
 			for _, read := range []string{
 				"SELECT c FROM marks",
 				"SELECT id FROM marks WHERE c > 0",
-				"SELECT p.mark.c AS c FROM pins AS p",
+				"SELECT p.mark_link.c AS c FROM pins AS p",
 			} {
 				marksSetUp(t, cl)
 				before := batchTxCounts(t, s)
@@ -192,7 +192,7 @@ func TestADropOfAColumnDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) 
 			{"read and wrote", []string{"SELECT c FROM marks", "INSERT INTO seen (id) VALUES (1)"}, conflict},
 			{"read through * and wrote", []string{"SELECT * FROM marks", "INSERT INTO seen (id) VALUES (1)"}, conflict},
 			{"returned through * and wrote", []string{"UPDATE marks SET b = 'x' WHERE id = 1 RETURNING *"}, conflict},
-			{"read through a path and wrote", []string{"SELECT p.mark.c AS c FROM pins AS p", "INSERT INTO seen (id) VALUES (1)"}, conflict},
+			{"read through a path and wrote", []string{"SELECT p.mark_link.c AS c FROM pins AS p", "INSERT INTO seen (id) VALUES (1)"}, conflict},
 			{"wrote", []string{"UPDATE marks SET c = 11 WHERE id = 1"}, droppedColumn},
 			{"only read", []string{"SELECT c FROM marks"}, failure{}},
 			{"neither read nor wrote", []string{"SELECT b FROM marks", "INSERT INTO marks (id, b) VALUES (2, 'b')", "INSERT INTO seen (id) VALUES (1)"}, failure{}},
@@ -283,7 +283,7 @@ func TestARenameLetsATransactionInProgressCommit(t *testing.T) {
 			if got.code != 0 {
 				t.Fatalf("a batch across RENAME = %v, want its results", got)
 			}
-			cl.checkBoth(t, "SELECT p.id, p.mark.cc AS cc FROM pins AS p ORDER BY p.id", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "cc", Type: "Nullable(INT64)"}},
+			cl.checkBoth(t, "SELECT p.id, p.mark_link.cc AS cc FROM pins AS p ORDER BY p.id", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "cc", Type: "Nullable(INT64)"}},
 				[]*osmiav1.Row{values(int64Value(1), int64Value(10)), values(int64Value(2), int64Value(20))}, true)
 			if after := batchTxCounts(t, s); after.conflicts != before.conflicts {
 				t.Errorf("the server counted %v conflicts, want none", after.conflicts-before.conflicts)
@@ -336,7 +336,7 @@ func TestARenameLetsAnInteractiveTransactionInProgressCommit(t *testing.T) {
 		if got := tx.commit(t); got.code != 0 {
 			t.Fatalf("CommitTx across RENAME = %v, want committed", got)
 		}
-		cl.checkBoth(t, "SELECT p.id, p.mark.cc AS cc FROM pins AS p ORDER BY p.id", nil,
+		cl.checkBoth(t, "SELECT p.id, p.mark_link.cc AS cc FROM pins AS p ORDER BY p.id", nil,
 			[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "cc", Type: "Nullable(INT64)"}},
 			[]*osmiav1.Row{values(int64Value(1), int64Value(10)), values(int64Value(2), int64Value(20))}, true)
 	}))

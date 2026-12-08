@@ -22,15 +22,13 @@ const (
 	KeyTypePrimaryKey = "PRIMARY_KEY"
 	KeyTypeUnique     = "UNIQUE"
 	KeyTypeIndex      = "INDEX"
-	KeyTypeRef        = "REF"
 	KeyTypeTimeIndex  = "TIME_INDEX"
 )
 
 // KeyName returns the kind of the key k of the table def, as EXPLAIN shows
 // it, the name of the key, and the names of its first n columns, or of all
-// its columns when n is negative. The name of the primary key is empty, and
-// the name of the key of a REF column is the name of the column. It returns
-// no kind when def has no such key.
+// its columns when n is negative. The name of the primary key is empty. It
+// returns no kind when def has no such key.
 func KeyName(def *catalog.Table, k Key, n int) (kind, name string, columns []string) {
 	var ids []catalog.ColumnID
 	switch k.Kind {
@@ -47,13 +45,6 @@ func KeyName(def *catalog.Table, k Key, n int) (kind, name string, columns []str
 			if uint32(ix.ID) == k.ID {
 				kind, ids = KeyTypeIndex, []catalog.ColumnID{ix.Column}
 				name = columnName(def, ix.Column)
-			}
-		}
-	case RefKey:
-		for _, r := range def.RefKeys {
-			if uint32(r.ID) == k.ID {
-				kind, ids = KeyTypeRef, []catalog.ColumnID{r.Column}
-				name = columnName(def, r.Column)
 			}
 		}
 	case TimeIndexKey:
@@ -117,31 +108,6 @@ func (r keyRead) ReadName() txn.ReadName {
 	n := txn.ReadName{}
 	n.Schema, n.Object = SplitName(r.name)
 	n.KeyType, n.KeyName, n.RangeColumns = KeyName(r.def, r.key, -1)
-	return n
-}
-
-// ReadName returns the name of the read of the check of the target of a
-// link: the key of the row that a value of the link names.
-func (t *Target) ReadName() txn.ReadName {
-	n := txn.ReadName{KeyType: KeyTypePrimaryKey}
-	n.Schema, n.Object = SplitName(t.Name)
-	if len(t.Def.PrimaryKey.Columns) > 0 {
-		n.RangeColumns = []string{columnName(t.Def, t.Def.PrimaryKey.Columns[0])}
-	}
-	return n
-}
-
-// ReadName returns the name of the read of the check of a link that points
-// to a table: the range of the rows whose value of the link names a row
-// that the statement took away. The rows of a table whose primary key
-// begins with the link are a range of its primary key.
-func (in *Incoming) ReadName() txn.ReadName {
-	col := in.Def.Columns[in.Column]
-	n := txn.ReadName{KeyType: KeyTypeRef, KeyName: col.Name, RangeColumns: []string{col.Name}}
-	if in.Def.KeyLeads(col.ID) {
-		n.KeyType, n.KeyName = KeyTypePrimaryKey, ""
-	}
-	n.Schema, n.Object = SplitName(in.Name)
 	return n
 }
 

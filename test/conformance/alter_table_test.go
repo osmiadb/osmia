@@ -167,8 +167,8 @@ func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 				{"ALTER TABLE items ADD COLUMN n INT64 AUTO_INCREMENT IN BACKGROUND", unbuilt},
 				{"ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7()", invalidRequest},
 				{"ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7() IN BACKGROUND", unbuilt},
-				{"ALTER TABLE items ADD COLUMN tag Nullable(REF(tags))", invalidRequest},
-				{"ALTER TABLE items ADD COLUMN tag Nullable(REF(tags)) IN BACKGROUND", unbuilt},
+				{"ALTER TABLE items ADD LINK tag_link (name) TO tags", invalidRequest},
+				{"ALTER TABLE items ADD LINK tag_link (name) TO tags IN BACKGROUND", unbuilt},
 				{"ALTER TABLE nowhere ADD COLUMN note Nullable(STRING)", notFoundOf("table", "public.nowhere")},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
@@ -254,16 +254,17 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnANewTable(t *testing.T) {
 				sqlStep("ALTER TABLE logs ADD COLUMN twice INT64 AS (a * 2) STORED"),
 				sqlStep("ALTER TABLE logs ADD COLUMN n INT64 AUTO_INCREMENT"),
 				sqlStep("ALTER TABLE logs ADD COLUMN u UUID DEFAULT uuidv7()"),
-				sqlStep("ALTER TABLE logs ADD COLUMN tag Nullable(REF(tags))"))
+				sqlStep("ALTER TABLE logs ADD COLUMN tag Nullable(STRING)"),
+				sqlStep("ALTER TABLE logs ADD LINK tag_link (tag) TO tags"))
 			cl.batch(t, sqlStep("INSERT INTO logs (id, a, tag) VALUES (1, 3, 'x'), (2, 4, NULL)"))
 			cl.failsAs(t, violation("REFERENCE_VIOLATION"), "INSERT INTO logs (id, a, tag) VALUES (3, 5, 'y')")
 			cl.checkBoth(t, "SELECT id, twice, n, u IS NOT NULL AS u, tag FROM logs ORDER BY id", nil,
-				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "twice", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "u", Type: "BOOL"}, {Name: "tag", Type: "Nullable(REF(public.tags))"}},
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "twice", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "u", Type: "BOOL"}, {Name: "tag", Type: "Nullable(STRING)"}},
 				[]*osmiav1.Row{
 					values(int64Value(1), int64Value(6), int64Value(1), boolValue(true), stringValue("x")),
 					values(int64Value(2), int64Value(8), int64Value(2), boolValue(true), nullValue()),
 				}, true)
-			cl.execDDLFails(t, dependents("column", "logs.tag"), sqlStep("DROP TABLE tags"))
+			cl.execDDLFails(t, dependents("link", "logs.tag_link"), sqlStep("DROP TABLE tags"))
 		},
 	})
 }
@@ -284,8 +285,8 @@ func TestDropColumnTakesTheColumnAwayAndKeepsWhatOthersRead(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createTags), sqlStep(`CREATE TABLE docs (id INT64, title STRING, body Nullable(STRING), code STRING, total INT64,
-				twice INT64 AS (total * 2) STORED, tag Nullable(REF(tags)), PRIMARY KEY (id), INDEX (body),
-				CONSTRAINT code_key UNIQUE (code), CONSTRAINT title_ok CHECK (docs.title <> ''))`),
+				twice INT64 AS (total * 2) STORED, tag Nullable(STRING), PRIMARY KEY (id), INDEX (body),
+				CONSTRAINT code_key UNIQUE (code), CONSTRAINT title_ok CHECK (docs.title <> ''), LINK tag_link (tag) TO tags)`),
 				sqlStep("CREATE TABLE notes (org STRING, id INT64, body STRING, TENANT KEY (org), PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO tags (name) VALUES ('x')"), sqlStep("INSERT INTO docs (id, title, body, code, total, tag) VALUES (1, 'a', 'b', 'c', 2, 'x')"))
 			for _, f := range []struct {
@@ -298,11 +299,12 @@ func TestDropColumnTakesTheColumnAwayAndKeepsWhatOthersRead(t *testing.T) {
 				{"ALTER TABLE docs DROP COLUMN code", dependents("constraint", "docs.code_key")},
 				{"ALTER TABLE docs DROP COLUMN title", dependents("constraint", "docs.title_ok")},
 				{"ALTER TABLE docs DROP COLUMN total", dependents("column", "docs.twice")},
-				{"DROP TABLE tags", dependents("column", "docs.tag")},
+				{"ALTER TABLE docs DROP COLUMN tag", dependents("link", "docs.tag_link")},
+				{"DROP TABLE tags", dependents("link", "docs.tag_link")},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
-			cl.execDDL(t, sqlStep("ALTER TABLE docs DROP COLUMN body"), sqlStep("ALTER TABLE docs DROP COLUMN tag"),
+			cl.execDDL(t, sqlStep("ALTER TABLE docs DROP COLUMN body"), sqlStep("ALTER TABLE docs DROP LINK tag_link"), sqlStep("ALTER TABLE docs DROP COLUMN tag"),
 				sqlStep("ALTER TABLE docs DROP CONSTRAINT code_key"), sqlStep("ALTER TABLE docs DROP COLUMN code"),
 				sqlStep("ALTER TABLE docs DROP COLUMN twice"), sqlStep("ALTER TABLE docs DROP COLUMN total"))
 			cl.execDDL(t, sqlStep("DROP TABLE tags"))
@@ -337,7 +339,7 @@ func TestRenameTableMovesTheTableToTheNewName(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createItems), sqlStep(createTags),
-				sqlStep("CREATE TABLE lines (id INT64, item REF(items), tag Nullable(REF(tags)), PRIMARY KEY (id), CONSTRAINT id_ok CHECK (lines.id > 0 AND public.lines.id < 100))"),
+				sqlStep("CREATE TABLE lines (id INT64, item INT64, tag Nullable(STRING), PRIMARY KEY (id), CONSTRAINT id_ok CHECK (lines.id > 0 AND public.lines.id < 100), LINK item_link (item) TO items, LINK tag_link (tag) TO tags)"),
 				sqlStep("CREATE SCHEMA shop"), sqlStep("CREATE TABLE shop.carts (id INT64, PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO items (id, name) VALUES (1, 'a')"), sqlStep("INSERT INTO lines (id, item) VALUES (1, 1)"))
 			for _, f := range []struct {
@@ -357,11 +359,11 @@ func TestRenameTableMovesTheTableToTheNewName(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO entries (id, item) VALUES (2, 1)"), sqlStep("INSERT INTO shop.baskets (id) VALUES (1)"))
 			cl.failsAs(t, violation("CHECK_VIOLATION"), "INSERT INTO entries (id, item) VALUES (100, 1)")
 			cl.failsAs(t, violation("REFERENCE_VIOLATION"), "INSERT INTO entries (id, item) VALUES (3, 2)")
-			cl.failsAs(t, dependents("column", "entries.item"), "DELETE FROM goods WHERE id = 1")
-			cl.execDDLFails(t, dependents("column", "entries.item"), sqlStep("DROP TABLE goods"))
-			cl.execDDLFails(t, dependents("column", "entries.tag"), sqlStep("DROP TABLE tags"))
-			cl.checkBoth(t, "SELECT id, item, item.name AS name FROM entries ORDER BY id", nil,
-				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "item", Type: "REF(public.goods)"}, {Name: "name", Type: "STRING"}},
+			cl.failsAs(t, dependents("link", "entries.item_link"), "DELETE FROM goods WHERE id = 1")
+			cl.execDDLFails(t, dependents("link", "entries.item_link"), sqlStep("DROP TABLE goods"))
+			cl.execDDLFails(t, dependents("link", "entries.tag_link"), sqlStep("DROP TABLE tags"))
+			cl.checkBoth(t, "SELECT id, item, item_link.name AS name FROM entries ORDER BY id", nil,
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "item", Type: "INT64"}, {Name: "name", Type: "STRING"}},
 				[]*osmiav1.Row{values(int64Value(1), int64Value(1), stringValue("a")), values(int64Value(2), int64Value(1), stringValue("a"))}, true)
 			cl.checkBoth(t, "SELECT schema_name, table_name FROM system.tables ORDER BY schema_name, table_name", nil,
 				[]*osmiav1.Column{{Name: "schema_name", Type: "STRING"}, {Name: "table_name", Type: "STRING"}},
@@ -373,7 +375,7 @@ func TestRenameTableMovesTheTableToTheNewName(t *testing.T) {
 				}, true)
 			cl.checkBoth(t, "SELECT definition FROM system.constraints WHERE constraint_type = 'CHECK'", nil,
 				[]*osmiav1.Column{{Name: "definition", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("entries.id > 0 AND public.entries.id < 100"))}, false)
-			cl.execDDL(t, sqlStep("ALTER TABLE entries DROP COLUMN tag"), sqlStep("DROP TABLE tags"))
+			cl.execDDL(t, sqlStep("ALTER TABLE entries DROP LINK tag_link"), sqlStep("ALTER TABLE entries DROP COLUMN tag"), sqlStep("DROP TABLE tags"))
 		},
 	})
 }
@@ -393,8 +395,8 @@ func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createItems),
-				sqlStep(`CREATE TABLE stock (id INT64, item REF(items), amount INT64, twice INT64 AS (amount * 2) STORED,
-					key INT64 AS (item.id * 100) STORED, PRIMARY KEY (id), CONSTRAINT amount_ok CHECK (stock.amount >= 0))`),
+				sqlStep(`CREATE TABLE stock (id INT64, item INT64, amount INT64, twice INT64 AS (amount * 2) STORED,
+					PRIMARY KEY (id), CONSTRAINT amount_ok CHECK (stock.amount >= 0), LINK item_link (item) TO items)`),
 				sqlStep("CREATE TABLE notes (org STRING, id INT64, body STRING, TENANT KEY (org), PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO items (id, name) VALUES (1, 'a')"), sqlStep("INSERT INTO stock (id, item, amount) VALUES (1, 1, 3)"))
 			for _, f := range []struct {
@@ -413,11 +415,11 @@ func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO items (item_id, name) VALUES (2, 'b')"), sqlStep("INSERT INTO stock (id, item, units) VALUES (2, 2, 5)"))
 			cl.failsAs(t, violation("CHECK_VIOLATION"), "INSERT INTO stock (id, item, units) VALUES (3, 1, -1)")
 			cl.batchIn(t, "a", sqlStep("INSERT INTO notes (id, body) VALUES (1, 'x')"))
-			cl.checkBoth(t, "SELECT * FROM stock ORDER BY id", nil,
-				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "item", Type: "REF(public.items)"}, {Name: "units", Type: "INT64"}, {Name: "twice", Type: "INT64"}, {Name: "key", Type: "INT64"}},
+			cl.checkBoth(t, "SELECT id, item, item_link.item_id AS item_id, units, twice FROM stock ORDER BY id", nil,
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "item", Type: "INT64"}, {Name: "item_id", Type: "INT64"}, {Name: "units", Type: "INT64"}, {Name: "twice", Type: "INT64"}},
 				[]*osmiav1.Row{
-					values(int64Value(1), int64Value(1), int64Value(3), int64Value(6), int64Value(100)),
-					values(int64Value(2), int64Value(2), int64Value(5), int64Value(10), int64Value(200)),
+					values(int64Value(1), int64Value(1), int64Value(1), int64Value(3), int64Value(6)),
+					values(int64Value(2), int64Value(2), int64Value(2), int64Value(5), int64Value(10)),
 				}, true)
 			checkResult(t, "SELECT of the renamed column of TENANT KEY", cl.batchIn(t, "a", sqlStep("SELECT team, id, body FROM notes"))[0],
 				[]*osmiav1.Column{{Name: "team", Type: "STRING"}, {Name: "id", Type: "INT64"}, {Name: "body", Type: "STRING"}},
@@ -427,10 +429,9 @@ func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 			query, cols := tableColumns("stock")
 			cl.checkBoth(t, query, nil, cols, []*osmiav1.Row{
 				columnRow("id", 1, "INT64", nil, nil),
-				columnRow("item", 2, "REF(public.items)", nil, nil),
+				columnRow("item", 2, "INT64", nil, nil),
 				columnRow("units", 3, "INT64", nil, nil),
 				columnRow("twice", 4, "INT64", nil, str("units * 2")),
-				columnRow("key", 5, "INT64", nil, str("item.item_id * 100")),
 			}, true)
 			cl.checkBoth(t, "SELECT definition FROM system.constraints WHERE constraint_name = 'amount_ok'", nil,
 				[]*osmiav1.Column{{Name: "definition", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("stock.units >= 0"))}, false)

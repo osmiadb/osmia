@@ -51,16 +51,10 @@ func (b *binder) appendOnlyAction(s *syntax.AlterTable, a *AlterTable) error {
 			return refuse("an Append-Only table has no AUTO_INCREMENT column")
 		case c.TTL != nil:
 			return refuse("an Append-Only table updates no value, and has the TTL of the table alone")
-		case namesRef(c.Type):
-			return refuse("an Append-Only table has no REF column, and keeps the ID of a row in a column of the type of the key")
 		}
 	case syntax.AlterDropColumn:
 		if pos, ok := a.Old.ColumnIndexByName(s.Column.Name); ok && a.Old.Columns[pos].ID == a.Old.TimeIndexColumn {
 			return refuse("the column " + s.Column.Name + " is the column of TIME INDEX, which orders the rows and does not change")
-		}
-	case syntax.AlterSetDataType:
-		if namesRef(s.Type) {
-			return refuse("an Append-Only table has no REF column, and keeps the ID of a row in a column of the type of the key")
 		}
 	case syntax.AlterAddConstraint:
 		if s.Constraint.Kind == syntax.ConstraintUnique {
@@ -88,21 +82,4 @@ func (b *binder) appendOnlyAction(s *syntax.AlterTable, a *AlterTable) error {
 // transaction that created it.
 func appendOnlyJob(s *syntax.AlterTable) bool {
 	return s.Action == syntax.AlterAddIndex || s.Action == syntax.AlterAddConstraint
-}
-
-// namesRef reports whether the type t, as the statement writes it, holds a
-// REF.
-func namesRef(t *syntax.Type) bool {
-	if t == nil {
-		return false
-	}
-	if t.Target != nil || namesRef(t.Elem) || namesRef(t.Key) {
-		return true
-	}
-	for _, f := range t.Fields {
-		if namesRef(f.Type) {
-			return true
-		}
-	}
-	return false
 }

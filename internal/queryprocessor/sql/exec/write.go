@@ -197,13 +197,8 @@ func (r *run) number(t access.Table, auto []bind.AutoColumn, row []types.Value) 
 // encodeRow sets each generated column of generated in the row row of the
 // table t to the value of its expression for row, and returns the row as
 // access.Encode does. The expression of a generated column reads no
-// generated column, so the order of generated does not matter. The row
-// keeps no tenant ID of a value that names a row: a key that a row holds
-// names a row of the tenant of that row, as the row stores it.
+// generated column, so the order of generated does not matter.
 func encodeRow(t access.Table, row []types.Value, generated []bind.ColumnExpr, env *bind.Env) (access.Row, error) {
-	for i, v := range row {
-		row[i] = v.WithoutTenant()
-	}
 	for _, g := range generated {
 		v, err := g.Value.Eval(row, env)
 		if err != nil {

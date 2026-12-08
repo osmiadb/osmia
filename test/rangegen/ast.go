@@ -763,7 +763,7 @@ func planPathHops(cluster *Cluster, origin *TableDef, originPath string, chains 
 				// Terminal single-column PK elision: reads NO target row!
 				break
 			}
-			curPath = curPath + "." + hopColName
+			curPath = curPath + "." + curTable.Columns[pos].LinkName
 			linkCols = append(slices.Clone(linkCols), pos)
 			if !seen[curPath] {
 				seen[curPath] = true
@@ -826,7 +826,7 @@ func planCheckReads(cluster *Cluster, stmt *StmtSpec) []CheckReadPlan {
 	}
 	if removes {
 		for _, in := range t.Incoming {
-			kt, kn := "REF", in.ColName
+			kt, kn := "INDEX", in.ColName
 			if in.KeyLeads {
 				kt, kn = "PRIMARY_KEY", ""
 			}
@@ -1507,7 +1507,11 @@ func RenderSelectSQL(cluster *Cluster, s *StmtSpec) string {
 			items = append(items, qual(t.Columns[c].Name))
 		}
 		for _, ch := range s.Paths {
-			items = append(items, qual(strings.Join(ch.Hops, ".")+"."+ch.FinalCol))
+			hops := make([]string, len(ch.Hops))
+			for i, h := range ch.Hops {
+				hops[i] = h + "_lnk"
+			}
+			items = append(items, qual(strings.Join(hops, ".")+"."+ch.FinalCol))
 		}
 		selectList = strings.Join(items, ", ")
 	default:

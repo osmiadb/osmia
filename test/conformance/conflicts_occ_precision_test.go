@@ -670,27 +670,27 @@ func TestArrayBitmapPredicateOCCPrecision(t *testing.T) {
 	}))
 }
 
-// Multi-hop nullable REF navigation records target PK reads only for hops that
+// Multi-hop nullable LINK navigation records target PK reads only for hops that
 // are actually traversed. When hop 1 is NULL, zero locks are recorded on the
 // downstream tables; when hop 2 is NULL, zero locks are recorded on the third
 // table; when populated, only the followed target rows conflict with exact
 // path metadata; and reading only the target PK (.id) records no read on the
 // target table.
-func TestMultiHopNullableRefPathOCCPrecision(t *testing.T) {
+func TestMultiHopNullableLinkPathOCCPrecision(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
 			sqlStep("CREATE TABLE c (id INT64, name STRING, PRIMARY KEY (id))"),
-			sqlStep("CREATE TABLE b (id INT64, c Nullable(REF(c)), name STRING, PRIMARY KEY (id))"),
-			sqlStep("CREATE TABLE a (id INT64, b Nullable(REF(b)), PRIMARY KEY (id))"),
+			sqlStep("CREATE TABLE b (id INT64, c_id Nullable(INT64), name STRING, PRIMARY KEY (id), LINK c (c_id) TO c)"),
+			sqlStep("CREATE TABLE a (id INT64, b_id Nullable(INT64), PRIMARY KEY (id), LINK b (b_id) TO b)"),
 			sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
 		)
 		cl.batch(t,
 			sqlStep("INSERT INTO c (id, name) VALUES (20, 'c20'), (21, 'c21')"),
-			sqlStep("INSERT INTO b (id, c, name) VALUES (10, 20, 'b10'), (11, NULL, 'b11')"),
-			sqlStep("INSERT INTO a (id, b) VALUES (1, NULL), (2, 10), (3, 11)"),
+			sqlStep("INSERT INTO b (id, c_id, name) VALUES (10, 20, 'b10'), (11, NULL, 'b11')"),
+			sqlStep("INSERT INTO a (id, b_id) VALUES (1, NULL), (2, 10), (3, 11)"),
 		)
 
 		// Verify EXPLAIN for full 2-hop read vs PK-only terminal step.
@@ -732,7 +732,7 @@ func TestMultiHopNullableRefPathOCCPrecision(t *testing.T) {
 			}, nil)
 		runCase("NULL hop 1 still conflicts on a(1)",
 			"SELECT a.b.c.name FROM a WHERE a.id = 1",
-			[]string{"UPDATE a SET b = NULL WHERE id = 1"},
+			[]string{"UPDATE a SET b_id = NULL WHERE id = 1"},
 			readMetadata("public.a", "PRIMARY_KEY", "", "id", "a"))
 
 		// 2. Hop 2 is NULL (a.id = 3 -> b(11) -> NULL): zero locks on c, b(10) free, b(11) conflicts.

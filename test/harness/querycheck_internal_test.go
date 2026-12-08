@@ -358,15 +358,20 @@ func tenantQueryRequests() []txOp {
 	return []txOp{
 		{
 			method: MethodExecuteTx,
-			steps:  []Step{step(createMarkerTable), step(createTenantMarkerTable), step(createData("tn0", false)), step(createData("tn1", false))},
-			key:    ddlMarkerKey(1),
+			steps: []Step{
+				step(createMarkerTable),
+				step(createTenantMarkerTable),
+				step(createData("tn1", false)),
+				step("CREATE TABLE tn0 (g STRING, k INT64, p INT64, TENANT KEY (g), PRIMARY KEY (k), LINK pl (p) TO tn1)"),
+			},
+			key: ddlMarkerKey(1),
 		},
 		{
 			method: MethodExecuteTx,
 			tenant: "ta",
 			steps: []Step{
-				step("INSERT INTO tn0 (k, w, b, n) VALUES (1, 'a', NULL, 1)"),
 				step("INSERT INTO tn1 (k, w, b, n) VALUES (1, 'x', NULL, 3)"),
+				step("INSERT INTO tn0 (k, p) VALUES (1, 1)"),
 				markerStepIn("ta", 2),
 			},
 		},
@@ -374,20 +379,20 @@ func tenantQueryRequests() []txOp {
 			method: MethodExecuteTx,
 			tenant: "tb",
 			steps: []Step{
-				step("INSERT INTO tn0 (k, w, b, n) VALUES (1, 'b', NULL, 2)"),
-				step("INSERT INTO tn1 (k, w, b, n) VALUES (2, 'y', NULL, 4)"),
+				step("INSERT INTO tn1 (k, w, b, n) VALUES (1, 'y', NULL, 4)"),
+				step("INSERT INTO tn0 (k, p) VALUES (1, 1)"),
 				markerStepIn("tb", 3),
 			},
 		},
-		query("SELECT x.g, x.k AS xk, (SELECT y.n FROM tn1 AS y WHERE y.k = x.k) AS yn FROM tn0 AS x WHERE EXISTS (SELECT 1 FROM tn1 AS y WHERE y.k = x.k)"),
-		query("SELECT x.g, x.k FROM tn0 AS x WHERE x.k IN (SELECT y.k FROM tn1 AS y)"),
+		query("SELECT x.g, x.k AS xk, x.pl.n AS yn FROM tn0 AS x"),
+		query("SELECT x.g, x.k FROM tn0 AS x WHERE EXISTS (SELECT 1 FROM tn1 AS y WHERE y.g = x.g AND y.k = x.k AND y.n = 3)"),
 		query("SELECT x.k FROM tn0 AS x UNION SELECT y.k FROM tn1 AS y"),
 	}
 }
 
-// A query without a tenant ID compares the keys of two rows with their
-// tenants: the server returns the rows that the model gives, and the checks
-// report a subquery that matches the rows of two tenants.
+// A query without a tenant ID follows LINK paths within the tenant of the
+// source row: the server returns the rows that the model gives, and the checks
+// report a result that crosses tenants.
 func TestTheChecksCompareTheKeysOfTwoTenants(t *testing.T) {
 	reqs := tenantQueryRequests()
 	want := make([]Outcome, len(reqs))
@@ -400,9 +405,9 @@ func TestTheChecksCompareTheKeysOfTwoTenants(t *testing.T) {
 		op   int
 		want [][]Value
 	}{
-		{3, [][]Value{rowOf(s("ta"), i(1), i(3))}},
+		{3, [][]Value{rowOf(s("ta"), i(1), i(3)), rowOf(s("tb"), i(1), i(4))}},
 		{4, [][]Value{rowOf(s("ta"), i(1))}},
-		{5, [][]Value{rowOf(i(1)), rowOf(i(1)), rowOf(i(2))}},
+		{5, [][]Value{rowOf(i(1))}},
 	} {
 		if got, want := rowSet(ops[tc.op].Response.Results[0].Rows), rowSet(tc.want); !slices.Equal(got, want) {
 			t.Errorf("operation %d returned %v, want %v", tc.op, got, want)

@@ -12,9 +12,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// The definitions of the tables keep the links between them: the type of a
-// REF column names its target, and the target lists the column in its
-// IncomingLinks. A statement that creates or drops a table writes both
+// The definitions of the tables keep the links between them: a table-level
+// LINK names its target, and the target lists the link in its
+// IncomingTableLinks. A statement that creates or drops a table writes both
 // sides. The statements that remove the rows of a table as a whole check
 // the links that point to it, from the definition: a link of another table
 // that points to the table makes DROP TABLE, DROP SCHEMA, and TRUNCATE
@@ -27,16 +27,6 @@ import (
 // definition of t.
 func linkTargets(tx Txn, t *catalog.Table, name string) error {
 	targets := linkedTargets{}
-	for _, c := range t.Columns {
-		if !c.IsLink() || catalog.ObjectID(c.Type.Target().ID) == t.ID {
-			continue
-		}
-		target, err := targets.get(tx, catalog.ObjectID(c.Type.Target().ID), c.Type.Target().Name)
-		if err != nil {
-			return err
-		}
-		target.AddIncomingLink(catalog.IncomingLink{Table: t.ID, Column: c.ID, TableName: name})
-	}
 	for _, l := range t.Links {
 		if l.TargetTable == t.ID {
 			continue
@@ -113,11 +103,6 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 		return slices.ContainsFunc(tables, func(d droppedTable) bool { return d.def.ID == id })
 	}
 	for _, d := range tables {
-		for _, l := range d.def.IncomingLinks {
-			if !dropped(l.Table) {
-				return linkedTable(tx, d.full, l, what)
-			}
-		}
 		for _, l := range d.def.IncomingTableLinks {
 			if !dropped(l.Table) {
 				return tableLinkedTable(d.full, l, what)
@@ -126,16 +111,6 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 	}
 	targets := linkedTargets{}
 	for _, d := range tables {
-		for _, c := range d.def.Columns {
-			if !c.IsLink() || dropped(catalog.ObjectID(c.Type.Target().ID)) {
-				continue
-			}
-			target, err := targets.get(tx, catalog.ObjectID(c.Type.Target().ID), c.Type.Target().Name)
-			if err != nil {
-				return err
-			}
-			target.RemoveIncomingLinks(d.def.ID)
-		}
 		for _, l := range d.def.Links {
 			if dropped(l.TargetTable) {
 				continue
@@ -168,11 +143,6 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 // that the link can hold, and wrote no row of it since. Then it records the
 // truncation in the transaction.
 func checkTruncate(tx Txn, t *catalog.Table, name string, ten tenant.ID) error {
-	for _, l := range t.IncomingLinks {
-		if l.Table != t.ID && !tx.HasTruncated(l.Table, ten) {
-			return linkedTable(tx, name, l, truncateTable)
-		}
-	}
 	for _, l := range t.IncomingTableLinks {
 		if l.Table != t.ID && !tx.HasTruncated(l.Table, ten) {
 			return tableLinkedTable(name, l, truncateTable)
@@ -198,30 +168,6 @@ func tableLinkedTable(name string, l catalog.IncomingTableLink, what string) err
 
 // truncateTable is the name of the statement TRUNCATE TABLE in the errors.
 const truncateTable = "TRUNCATE TABLE"
-
-// linkedTable returns the DEPENDENTS_EXIST error of the statement what,
-// which removes the rows of the table name as a whole, while the link l
-// points to it.
-func linkedTable(tx Txn, name string, l catalog.IncomingLink, what string) error {
-	hint := "drop that table first, or in the same statement"
-	if what == truncateTable {
-		hint = "truncate that table first in the same transaction"
-	}
-	def, err := tableDef(tx, l.Table)
-	if err != nil {
-		return err
-	}
-	pos, found := def.ColumnIndex(l.Column)
-	if !found {
-		return fmt.Errorf("the link %d of the table %d, which points to the table %s, is no column of the table", l.Column, l.Table, name)
-	}
-	column := def.Columns[pos].Name
-	//msgcheck:allow the message and the metadata hold the names of tables and of a column, which the rule allows; what is a constant of the callers
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the table %s, which the column %s of the table %s points to; %s", what, name, column, l.TableName, hint),
-		dberr.Field(reasons.MetadataObjectType, "column"),
-		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, LinkName(l.TableName, column)))
-}
 
 // droppedType is a nominal type that a statement drops.
 type droppedType struct {

@@ -624,7 +624,7 @@ func execSelect(db *ShadowDB, ten string, ps *PlannedStmt, pageReq *ShadowPageRe
 				// Terminal single-col PK elision: returns refVal directly, NO read!
 				return refVal, nil
 			}
-			curPath = curPath + "." + hopName
+			curPath = curPath + "." + curTable.Columns[pos].LinkName
 			var targetRow *ShadowRow
 			if prev, ok := pathCache[curPath]; ok && pathCacheKey[curPath].Equal(refVal) {
 				targetRow = prev
@@ -2721,7 +2721,7 @@ func recordIncomingNoLinkReads(t *TableDef, ten string, removedKeyVal Value, rec
 				Source: ReadSource{
 					Schema:       "public",
 					Object:       in.Table,
-					KeyType:      "REF",
+					KeyType:      "INDEX",
 					KeyName:      in.ColName,
 					RangeColumns: []string{in.ColName},
 				},

@@ -379,34 +379,36 @@ func (f *frame) one(t *catalog.Table, name string, row []Value) *frame {
 }
 
 // lookup returns the row of the FROM item of the innermost level that has a
-// column that the column reference e names, the position of the column, and
-// the names after it: the fields of a Struct, or the steps of a path.
-func (f *frame) lookup(e *syntax.ColumnRef) (*rowScope, int, []string, error) {
+// column or link that the column reference e names, the position of the column
+// (or -1 when matching a link), the matched link if any, and the names after it:
+// the fields of a Struct, or the steps of a path.
+func (f *frame) lookup(e *syntax.ColumnRef) (*rowScope, int, *catalog.Link, []string, error) {
 	for l := f; l != nil; l = l.outer {
 		if l.wall {
-			return nil, 0, nil, errReadsOuter
+			return nil, 0, nil, nil, errReadsOuter
 		}
 		var found *rowScope
 		var pos int
+		var lnk *catalog.Link
 		var fields []string
 		for k := range l.items {
-			i, rest, ok, err := l.items[k].match(e)
+			i, lk, rest, ok, err := l.items[k].match(e)
 			if err != nil {
-				return nil, 0, nil, err
+				return nil, 0, nil, nil, err
 			}
 			if !ok {
 				continue
 			}
 			if found != nil {
-				return nil, 0, nil, notRunForm("the column reference %s, which names a column of two FROM items", refText(e))
+				return nil, 0, nil, nil, notRunForm("the column reference %s, which names a column of two FROM items", refText(e))
 			}
-			found, pos, fields = &l.items[k], i, rest
+			found, pos, lnk, fields = &l.items[k], i, lk, rest
 		}
 		if found != nil {
-			return found, pos, fields, nil
+			return found, pos, lnk, fields, nil
 		}
 	}
-	return nil, 0, nil, fmt.Errorf("%w %s", errNoColumn, refText(e))
+	return nil, 0, nil, nil, fmt.Errorf("%w %s", errNoColumn, refText(e))
 }
 
 // refText returns the text of the column reference e.
@@ -1116,31 +1118,36 @@ func (ev *evaluator) inQuery(e *syntax.In) (outcome, error) {
 	return out, nil
 }
 
-// match returns the position in the row r of the column that e names, and
-// the names of the fields after it. ok is false when e names no column of
-// r. The first name is the column when the table has a column of the name.
+// match returns the position in the row r of the column that e names (or -1
+// and the link when e starts with a table-level LINK), and the names of the
+// fields or path steps after it. ok is false when e names no column or link of
+// r. The first name is the column or link when the table has one of that name.
 // Otherwise it is the table, by the name by which the statement names it,
 // or the namespace public before that name.
-func (r *rowScope) match(e *syntax.ColumnRef) (pos int, fields []string, ok bool, err error) {
+func (r *rowScope) match(e *syntax.ColumnRef) (pos int, lnk *catalog.Link, fields []string, ok bool, err error) {
 	names := make([]string, len(e.Parts))
 	for i, p := range e.Parts {
 		names[i] = p.Name
 	}
 	_, isColumn := r.t.ColumnIndexByName(names[0])
+	_, isLink := r.t.LinkByName(names[0])
+	isMember := isColumn || isLink
 	switch {
-	case isColumn && len(names) > 1 && names[0] == r.name:
-		return 0, nil, false, notRunForm("the name %s, which names the table and a column", names[0])
-	case isColumn:
+	case isMember && len(names) > 1 && names[0] == r.name:
+		return 0, nil, nil, false, notRunForm("the name %s, which names the table and a column", names[0])
+	case isMember:
 	case len(names) > 1 && names[0] == r.name:
 		names = names[1:]
 	case len(names) > 2 && names[0] == catalog.PublicName && names[1] == r.name:
 		names = names[2:]
 	default:
-		return 0, nil, false, nil
+		return 0, nil, nil, false, nil
 	}
-	i, found := r.t.ColumnIndexByName(names[0])
-	if !found {
-		return 0, nil, false, notRunForm("the table %s has no column %s", r.name, names[0])
+	if i, found := r.t.ColumnIndexByName(names[0]); found {
+		return i, nil, names[1:], true, nil
 	}
-	return i, names[1:], true, nil
+	if l, found := r.t.LinkByName(names[0]); found {
+		return -1, &l, names[1:], true, nil
+	}
+	return 0, nil, nil, false, notRunForm("the table %s has no column %s", r.name, names[0])
 }

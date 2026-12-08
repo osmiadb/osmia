@@ -158,7 +158,7 @@ func (b *binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope
 	}
 	slot := len(g.query.Keys) + len(g.query.Aggregates)
 	g.query.Aggregates = append(g.query.Aggregates, a)
-	return column(slot, 0, "", typ, 0), nil
+	return column(slot, 0, "", typ), nil
 }
 
 // The kernels of the aggregate functions.

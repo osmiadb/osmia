@@ -150,7 +150,7 @@ func conflictRead(r txn.Conflicted) string {
 	case access.KeyTypeTimeIndex:
 		return "the read of " + table + " by its TIME INDEX"
 	}
-	return "the read of " + table + " by the key of the REF column " + n.KeyName
+	return "the read of " + table
 }
 
 func (e conflictError) Error() string { return e.Unwrap().Error() }

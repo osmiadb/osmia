@@ -46,17 +46,11 @@ func (b *binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 	if err := types.CheckName("type", name); err != nil {
 		return nil, err
 	}
-	base, err := bindTypeWith(s.Base,
-		func(st *syntax.Type) (types.Type, error) {
-			//msgcheck:allow the name of a type is allowed in an error
-			return types.Type{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("CREATE TYPE %s cannot use REF as its base type; the base type must be a built-in ordered scalar type", full))
-		},
-		b.nominalType(b.catalog.Reads),
-	)
+	base, err := bindType(s.Base, b.nominalType(b.catalog.Reads))
 	if err != nil {
 		return nil, err
 	}
-	if base.Nullable() || base.Kind() == types.Nominal || base.Kind() == types.Ref || !base.Kind().Ordered() {
+	if base.Nullable() || base.Kind() == types.Nominal || !base.Kind().Ordered() {
 		//msgcheck:allow the message holds the name of a type and a type name, which the rule allows
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("CREATE TYPE %s cannot use %s as its base type; the base type must be one of the 11 built-in ordered scalar types", full, base))
 	}
@@ -133,7 +127,9 @@ func nominalTypeDesc(name *syntax.ObjectName, c catalog.Reader) (*catalog.Nomina
 	return nt, ns, nsName, nil
 }
 
-// nominalType returns a namedType resolver that looks up nominal types in c.
+// nominalType returns a namedType resolver that looks up nominal types in c
+// and records each resolved nominal type in b.usedTypes so the executor calls
+// UseType on the transaction.
 func (b *binder) nominalType(c catalog.Reader) namedType {
 	return func(st *syntax.Type) (types.Type, error) {
 		nt, _, nsName, err := nominalTypeDesc(st.Name, c)
@@ -145,6 +141,7 @@ func (b *binder) nominalType(c catalog.Reader) namedType {
 			Schema: nsName,
 			Name:   st.Name.Name.Name,
 		}
+		b.recordUsedType(nt.ID, nsName, st.Name.Name.Name)
 		return types.NominalOf(target, nt.Base), nil
 	}
 }
@@ -152,6 +149,6 @@ func (b *binder) nominalType(c catalog.Reader) namedType {
 // bindColumnType binds st as the type of a table column or Struct field,
 // resolving nominal types through Reads so DDL conflicts with concurrent DROP
 // TYPE.
-func (b *binder) bindColumnType(st *syntax.Type, ref refType) (types.Type, error) {
-	return bindTypeWith(st, ref, b.nominalType(b.catalog.Reads))
+func (b *binder) bindColumnType(st *syntax.Type) (types.Type, error) {
+	return bindType(st, b.nominalType(b.catalog.Reads))
 }

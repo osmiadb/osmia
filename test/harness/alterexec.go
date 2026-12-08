@@ -173,21 +173,21 @@ func (c *txChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 // unlinked returns the links to the table id that the ALTER TABLE
 // statements of b take away: each link of a table that they change, which
 // the definition of that table in the entry with the changes ch no longer
-// has as a link, because a statement dropped the column or changed its type.
-func (b *batchRun) unlinked(id catalog.ObjectID, ch *entryChanges) []catalog.IncomingLink {
-	var out []catalog.IncomingLink
+// has, because a statement dropped the link.
+func (b *batchRun) unlinked(id catalog.ObjectID, ch *entryChanges) []catalog.IncomingTableLink {
+	var out []catalog.IncomingTableLink
 	for _, aid := range slices.Sorted(maps.Keys(b.altered)) {
 		after := ch.tables[aid]
-		for _, c := range b.altered[aid].before.Columns {
-			if !c.IsLink() || catalog.ObjectID(c.Type.Target().ID) != id {
+		for _, l := range b.altered[aid].before.Links {
+			if l.TargetTable != id {
 				continue
 			}
 			if after != nil {
-				if pos, ok := after.ColumnIndex(c.ID); ok && after.Columns[pos].IsLink() {
+				if _, ok := after.LinkByID(l.ID); ok {
 					continue
 				}
 			}
-			out = append(out, catalog.IncomingLink{Table: aid, Column: c.ID})
+			out = append(out, catalog.IncomingTableLink{Table: aid, Link: l.ID})
 		}
 	}
 	return out
@@ -197,7 +197,7 @@ func (b *batchRun) unlinked(id catalog.ObjectID, ch *entryChanges) []catalog.Inc
 // because the statements of its batch took the links unlinked to the table
 // away: it is the definition before, without those links. add adds a
 // violation about the entry.
-func checkUnlinked(before, after *catalog.Table, unlinked []catalog.IncomingLink, add func(invariant, format string, args ...any)) {
+func checkUnlinked(before, after *catalog.Table, unlinked []catalog.IncomingTableLink, add func(invariant, format string, args ...any)) {
 	if before == nil {
 		add("TX-2", "writes the definition of the table %d, whose links the statements of the batch take away, and which the state before the entry does not have", after.ID)
 		return

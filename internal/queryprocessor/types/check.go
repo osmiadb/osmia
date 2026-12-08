@@ -48,11 +48,6 @@ func equal(a, b Value, strict bool) bool {
 		}
 		return true
 	}
-	ta, oka := a.Tenant()
-	tb, okb := b.Tenant()
-	if oka && okb && ta != tb || strict && oka != okb {
-		return false
-	}
 	// Each scalar value has one representation: a DECIMAL has no zeros at
 	// the end of its coefficient, and a FLOAT64 is not -0.0.
 	return a.scale == b.scale && a.i == b.i && a.j == b.j && a.s == b.s
@@ -60,7 +55,7 @@ func equal(a, b Value, strict bool) bool {
 
 // WriteHash writes v to h, so that two values that Equal finds equal write
 // the same bytes, and a lookup can compare a value only with the values of
-// its hash. The tenant ID of a value writes nothing. A JSON value writes its content as jsonvalue.WriteHash does:
+// its hash. A JSON value writes its content as jsonvalue.WriteHash does:
 // two equal JSON values can have different texts, such as 1 and 1.0.
 func WriteHash(h *maphash.Hash, v Value) {
 	_ = h.WriteByte(byte(v.kind))
@@ -281,9 +276,6 @@ func join(a, b Type) (Type, bool) {
 // a reason, a defect, when a part of v has another kind than t, a Struct
 // has another number of fields, or a STRING is not valid UTF-8.
 func (t Type) Check(v Value) error {
-	if t.kind == Ref {
-		return t.ValueType().Check(v)
-	}
 	if t.kind == Nominal {
 		if t.elem == nil {
 			if v.IsNull() {

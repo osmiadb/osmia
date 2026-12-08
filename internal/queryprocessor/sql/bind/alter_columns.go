@@ -80,11 +80,8 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable, short string) er
 	if c.TTL != nil {
 		return notBuilt("this server does not build the TTL of a standard table and of its columns")
 	}
-	typ, err := b.bindColumnType(c.Type, b.existingTarget)
+	typ, err := b.bindColumnType(c.Type)
 	if err != nil {
-		return err
-	}
-	if err := checkLinkType(typ, name, full); err != nil {
 		return err
 	}
 	if _, err := def.AddColumn(name, typ); err != nil {
@@ -105,9 +102,6 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable, short string) er
 		}
 		a.Origin = &ColumnExpr{Pos: pos, Value: x}
 	case c.Generated != nil:
-		if def.Columns[pos].IsLink() {
-			return generatedLink(name, full)
-		}
 		def.Columns[pos].Generated = &catalog.Expression{SQL: c.GeneratedText}
 		if _, err := b.generatedValue(def, short, def.Columns[pos], c.Generated); err != nil {
 			return err
@@ -122,66 +116,7 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable, short string) er
 		//msgcheck:allow the names of a column and a table are allowed in an error
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ADD COLUMN %s of the table %s gives no value to the rows of the table: the column does not allow NULL, and has no DEFAULT; add the column with a DEFAULT, and run DROP DEFAULT after it to keep no DEFAULT", name, full))
 	}
-	if def.Columns[pos].IsLink() {
-		if err := b.addLink(a, def.Columns[pos]); err != nil {
-			return err
-		}
-		class = background
-	}
 	return b.checkAlterClass(s, a, class)
-}
-
-// addLink gives the table of a the key of its new link col, unless its
-// primary key begins with col, and the target of col the link, by the
-// rules of the links of CREATE TABLE. A link that does not allow NULL
-// closes no cycle of such links (checkNotNullLink).
-func (b *binder) addLink(a *AlterTable, col catalog.Column) error {
-	def, full := a.Def, a.Full
-	target := col.Type.Target()
-	id := catalog.ObjectID(target.ID)
-	if id != def.ID {
-		if err := b.checkLinkTenant(def, col, full); err != nil {
-			return err
-		}
-	}
-	if !col.Type.Nullable() {
-		if err := b.checkNotNullLink(a, col); err != nil {
-			return err
-		}
-	}
-	if err := checkLinksTo(target, b.linksTo(target.ID)+1); err != nil {
-		return err
-	}
-	if !def.KeyLeads(col.ID) {
-		if err := def.AddRefKey(col.ID); err != nil {
-			return err
-		}
-	}
-	t, err := b.peer(a, id, target.Name)
-	if err != nil {
-		return err
-	}
-	t.AddIncomingLink(catalog.IncomingLink{Table: def.ID, Column: col.ID, TableName: full})
-	return checkEntrySets(def, full)
-}
-
-// checkNotNullLink fails with INVALID_REQUEST when col, a link of the table
-// of a that does not allow NULL, closes a cycle of such links: the first
-// row of a table of the cycle could not be written. A new link and a link
-// that stops allowing NULL check it.
-func (b *binder) checkNotNullLink(a *AlterTable, col catalog.Column) error {
-	def, full := a.Def, a.Full
-	target := col.Type.Target()
-	id := catalog.ObjectID(target.ID)
-	closes, err := b.reaches(id, def.ID)
-	switch {
-	case err != nil || !closes:
-		return err
-	case id == def.ID:
-		return selfCycle(col.Name, full)
-	}
-	//msgcheck:allow the message holds the names of a column and tables, which the rule allows
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is a REF to the table %s that does not allow NULL, and REF columns that do not allow NULL lead from %s back to %s, so no row of them could be the first; give the column the type Nullable(REF(...))", col.Name, full, target.Name, target.Name, full))
 }
 
 // reaches reports whether the table from is the table to, or links that do
@@ -202,11 +137,6 @@ func (b *binder) reaches(from, to catalog.ObjectID) (bool, error) {
 		def, err := b.readTable(id)
 		if err != nil {
 			return false, err
-		}
-		for _, c := range def.Columns {
-			if c.IsLink() && !c.Type.Nullable() {
-				next = append(next, catalog.ObjectID(c.Type.Target().ID))
-			}
 		}
 		for _, l := range def.Links {
 			if isMandatoryLink(def, l) {
@@ -334,15 +264,6 @@ func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable, short string) e
 		return err
 	}
 	def.Indexes = slices.DeleteFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == col.ID })
-	if col.IsLink() {
-		def.RefKeys = slices.DeleteFunc(def.RefKeys, func(k catalog.RefKey) bool { return k.Column == col.ID })
-		target := col.Type.Target()
-		t, err := b.peer(a, catalog.ObjectID(target.ID), target.Name)
-		if err != nil {
-			return err
-		}
-		t.RemoveIncomingLink(def.ID, col.ID)
-	}
 	def.Columns = slices.Delete(def.Columns, pos, pos+1)
 	return nil
 }
@@ -376,32 +297,6 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 	}
 	a.Rename = &Rename{Namespace: ns, From: s.Name.Name.Name, To: to}
 	def := a.Def
-	for _, c := range a.Old.Columns {
-		if !c.IsLink() {
-			continue
-		}
-		target := c.Type.Target()
-		t, err := b.peer(a, catalog.ObjectID(target.ID), target.Name)
-		if err != nil {
-			return err
-		}
-		for i, l := range t.IncomingLinks {
-			if l.Table == def.ID {
-				t.IncomingLinks[i].TableName = full
-			}
-		}
-	}
-	for _, l := range a.Old.IncomingLinks {
-		t, err := b.peer(a, l.Table, l.TableName)
-		if err != nil {
-			return err
-		}
-		pos, found := t.ColumnIndex(l.Column)
-		if !found {
-			return fmt.Errorf("the link %d of the table %d, which points to the table %d, is no column of the table", l.Column, l.Table, def.ID)
-		}
-		t.Columns[pos].Type = renamedTarget(t.Columns[pos].Type, full)
-	}
 	for _, l := range a.Old.Links {
 		t, err := b.peer(a, l.TargetTable, l.TargetSchema+"."+l.TargetName)
 		if err != nil {
@@ -435,16 +330,6 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 		return err
 	}
 	return b.checkKept(a, full)
-}
-
-// renamedTarget returns the type typ of a link, with the name name of its
-// target.
-func renamedTarget(typ types.Type, name string) types.Type {
-	ref := types.RefOf(types.RefTarget{ID: typ.Target().ID, Name: name}, typ.KeyType())
-	if typ.Nullable() {
-		ref, _ = types.NullableOf(ref)
-	}
-	return ref
 }
 
 // renameColumn binds RENAME COLUMN <column> TO <name> into a. Any column
@@ -492,21 +377,6 @@ func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable, short string)
 	}
 	if err := b.keptNames(a.Old, full, rename(a.Old, def)); err != nil {
 		return err
-	}
-	if len(def.PrimaryKey.Columns) == 1 && def.PrimaryKey.Columns[0] == use.column {
-		for _, l := range a.Old.IncomingLinks {
-			if l.Table == def.ID || slices.ContainsFunc(a.Peers, func(p access.Definition) bool { return p.Def.ID == l.Table }) {
-				continue
-			}
-			t, err := b.peer(a, l.Table, l.TableName)
-			if err != nil {
-				return err
-			}
-			old := t.Clone()
-			if err := b.keptNames(old, l.TableName, rename(old, t)); err != nil {
-				return err
-			}
-		}
 	}
 	return b.checkKept(a, full)
 }

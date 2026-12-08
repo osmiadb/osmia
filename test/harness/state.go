@@ -489,26 +489,41 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 func (s *tableState) links(key string, row []Value, typed []types.Value, ten tenant.ID) []Violation {
 	var vs []Violation
 	t := s.t
-	for i, c := range t.Columns {
-		if !c.IsLink() || row[i].isNull() {
+	for _, lnk := range t.Links {
+		keyVals := make([]types.Value, len(lnk.Columns))
+		anyNull := false
+		missing := false
+		for i, colID := range lnk.Columns {
+			pos, ok := t.ColumnIndex(colID)
+			if !ok {
+				missing = true
+				break
+			}
+			if row[pos].isNull() {
+				anyNull = true
+				break
+			}
+			keyVals[i] = typed[pos]
+		}
+		if anyNull || missing {
 			continue
 		}
-		target := s.tables[catalog.ObjectID(c.Type.Target().ID)]
+		target := s.tables[lnk.TargetTable]
 		if target == nil {
-			vs = append(vs, stateViolation("the column %s of the row %x of the table %d names a row of the table %d, which has no descriptor", c.Name, key, t.ID, c.Type.Target().ID))
+			vs = append(vs, stateViolation("the link %s of the row %x of the table %d names a row of the table %d, which has no descriptor", lnk.Name, key, t.ID, lnk.TargetTable))
 			continue
 		}
 		of := ten
 		if !target.HasTenant() {
 			of = tenant.ID{}
 		}
-		named, err := access.Table{Def: target, Tenant: of}.RowKey([]types.Value{typed[i]})
+		named, err := access.Table{Def: target, Tenant: of}.RowKey(keyVals)
 		if err != nil {
-			vs = append(vs, stateViolation("the column %s of the row %x of the table %d holds no key of the table %d: %v", c.Name, key, t.ID, target.ID, err))
+			vs = append(vs, stateViolation("the link %s of the row %x of the table %d holds no key of the table %d: %v", lnk.Name, key, t.ID, target.ID, err))
 			continue
 		}
 		if _, found := s.m.Tables[string(named)]; !found {
-			vs = append(vs, stateViolation("the column %s of the row %x of the table %d names the row %x of the table %d, which does not exist", c.Name, key, t.ID, named, target.ID))
+			vs = append(vs, stateViolation("the link %s of the row %x of the table %d names the row %x of the table %d, which does not exist", lnk.Name, key, t.ID, named, target.ID))
 		}
 	}
 	return vs

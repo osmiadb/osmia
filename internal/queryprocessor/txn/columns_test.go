@@ -449,7 +449,7 @@ func TestBuildAgainKeepsTheMarksOfTheCountersThatTheCatalogKeeps(t *testing.T) {
 func withLink(t *testing.T, id catalog.ObjectID, n int) []string {
 	t.Helper()
 	d := tableOf(t, id, n).Clone()
-	d.AddIncomingLink(catalog.IncomingLink{Table: 8, Column: 1, TableName: "public.u"})
+	d.AddIncomingTableLink(catalog.IncomingTableLink{Table: 8, Link: 1, TableName: "public.u", LinkName: "t"})
 	value, err := catalog.EncodeDescriptor(d)
 	if err != nil {
 		t.Fatal(err)

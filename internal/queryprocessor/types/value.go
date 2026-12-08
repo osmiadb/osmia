@@ -32,9 +32,7 @@ type Value struct {
 	s string
 	// elems holds the elements of an Array, the values of the fields of a
 	// Struct, and the keys and the values of a Map: the key of each entry,
-	// and then its value, with the keys in their order. For a value of
-	// another kind, it holds the tenant ID that InTenant gives, as one
-	// STRING value, or nothing.
+	// and then its value, with the keys in their order.
 	elems []Value
 }
 
@@ -291,69 +289,6 @@ func (v Value) Len() int {
 		return len(v.elems)
 	}
 	return len(v.s)
-}
-
-// A value of a REF names a row, and so does the value of the primary key of
-// one column of a row. In a table with a tenant column, the row is a row of
-// one tenant, and two tenants can have rows with the same key. A statement
-// that reads the rows of every tenant gives such a value the tenant ID of
-// its row with InTenant. Equal and Eq then compare the tenant IDs of two
-// values that both have one, so that the keys of two tenants are not equal.
-// A value without a tenant ID, such as a parameter, is the key of a row of
-// any tenant, and equals the value of the same key of each tenant.
-// Identical tells the two apart. The tenant ID is no part of the value
-// elsewhere: Compare, WriteHash, Len, the encodings of the value, and the
-// results of a statement ignore it.
-
-// InTenant returns v with the tenant ID id of the row that v names. v is a
-// value of a kind without parts, and not NULL: InTenant panics otherwise.
-func (v Value) InTenant(id string) Value {
-	if v.kind == 0 || v.kind.Composite() {
-		panic(fmt.Sprintf("types: a value of the kind %s names no row of a tenant", v.kindName()))
-	}
-	v.elems = []Value{StringValue(id)}
-	return v
-}
-
-// WithoutTenant returns v without the tenant IDs that InTenant gave it and
-// the values inside it. A row keeps the keys of the values that it holds,
-// which name the rows of its own tenant.
-func (v Value) WithoutTenant() Value {
-	if !tenanted(v) {
-		return v
-	}
-	if !v.kind.Composite() {
-		v.elems = nil
-		return v
-	}
-	elems := make([]Value, len(v.elems))
-	for i, e := range v.elems {
-		elems[i] = e.WithoutTenant()
-	}
-	v.elems = elems
-	return v
-}
-
-// tenanted reports whether v, or a value inside it, has a tenant ID.
-func tenanted(v Value) bool {
-	if !v.kind.Composite() {
-		return len(v.elems) > 0
-	}
-	for _, e := range v.elems {
-		if tenanted(e) {
-			return true
-		}
-	}
-	return false
-}
-
-// Tenant returns the tenant ID that InTenant gave v, and true, or false
-// when v has none.
-func (v Value) Tenant() (string, bool) {
-	if v.kind.Composite() || len(v.elems) == 0 {
-		return "", false
-	}
-	return v.elems[0].s, true
 }
 
 // must panics when v does not have the kind k.

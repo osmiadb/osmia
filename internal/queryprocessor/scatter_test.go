@@ -608,8 +608,8 @@ func TestMultiViewEquivalence(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
 		step("CREATE TABLE plans (id INT64, name STRING, tier INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE plan_notes (id INT64, plan_id REF(plans), note STRING, PRIMARY KEY (id))"),
-		step("CREATE TABLE users (tn STRING, id INT64, name STRING, plan_id INT64, mgr Nullable(REF(users)), score INT64, TENANT KEY (tn), PRIMARY KEY (id), INDEX (score))"),
+		step("CREATE TABLE plan_notes (id INT64, plan_id INT64, note STRING, PRIMARY KEY (id), LINK plan (plan_id) TO plans)"),
+		step("CREATE TABLE users (tn STRING, id INT64, name STRING, plan_id INT64, mgr_id Nullable(INT64), score INT64, TENANT KEY (tn), PRIMARY KEY (id), INDEX (score), LINK mgr (mgr_id) TO users)"),
 	)
 
 	e.execShared(
@@ -633,7 +633,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 		id3 := int64((i+1)*10 + 3)
 		planID := int64((i % 3) + 1)
 		e.execTenant(tn,
-			step(fmt.Sprintf("INSERT INTO users (id, name, plan_id, mgr, score) VALUES (%d, 'u_%d_1', %d, NULL, %d), (%d, 'u_%d_2', %d, %d, %d), (%d, 'u_%d_3', %d, %d, %d)",
+			step(fmt.Sprintf("INSERT INTO users (id, name, plan_id, mgr_id, score) VALUES (%d, 'u_%d_1', %d, NULL, %d), (%d, 'u_%d_2', %d, %d, %d), (%d, 'u_%d_3', %d, %d, %d)",
 				id1, i, planID, (i%5)+1,
 				id2, i, ((i+1)%3)+1, id1, (i%5)+2,
 				id3, i, ((i+2)%3)+1, id2, (i%5)+3)),
@@ -672,7 +672,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 		"SELECT u.tn, u.id, (SELECT p.name FROM plans AS p WHERE p.id = u.plan_id) AS plan_name, (SELECT p.tier FROM plans AS p WHERE p.id = u.plan_id) AS tier FROM users AS u ORDER BY u.tn, u.id",
 		"SELECT p.id, p.name, (SELECT COUNT(*) FROM users AS u WHERE u.plan_id = p.id) AS user_count FROM plans AS p ORDER BY p.id",
 		"SELECT u.tn, u.id FROM users AS u WHERE EXISTS (SELECT 1 FROM plans AS p WHERE p.id = u.plan_id AND p.tier >= 10) ORDER BY u.tn, u.id",
-		"SELECT pn.id, pn.plan_id.name, pn.note FROM plan_notes AS pn ORDER BY pn.id",
+		"SELECT pn.id, pn.plan.name, pn.note FROM plan_notes AS pn ORDER BY pn.id",
 		"SELECT score, COUNT(*), SUM(id) FROM users GROUP BY score HAVING COUNT(*) > 1 ORDER BY score",
 		"SELECT DISTINCT score FROM users ORDER BY score DESC",
 		"SELECT tn, id, score FROM users ORDER BY score DESC, id ASC LIMIT 5",

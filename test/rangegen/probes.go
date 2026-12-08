@@ -465,7 +465,7 @@ func generateRandomScenario(cluster *Cluster, db *ShadowDB, r *rand.Rand, idx in
 				if col.IsTenant || col.Kind == StringArray || col.RefTarget != "" {
 					continue
 				}
-				if aTbl.Columns[ac].Kind == col.Kind {
+				if aTbl.Columns[ac].Kind == col.Kind && aTbl.Columns[ac].NominalType == col.NominalType {
 					aCol, bCol = ac, bc
 					break
 				}
@@ -637,7 +637,7 @@ func genScalarLeaf(t *TableDef, alias string, stmt *StmtSpec, r *rand.Rand, oute
 		if outerTbl != nil && r.IntN(3) == 0 {
 			var match []int
 			for oc, c := range outerTbl.Columns {
-				if !c.IsTenant && c.Kind == k && oc != outerTbl.PadCol && c.RefTarget == "" {
+				if !c.IsTenant && c.Kind == k && oc != outerTbl.PadCol && c.RefTarget == "" && c.NominalType == t.Columns[col].NominalType {
 					match = append(match, oc)
 				}
 			}

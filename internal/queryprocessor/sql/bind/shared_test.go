@@ -25,11 +25,12 @@ func sharedCatalog(t *testing.T) multiTable {
 	_, _ = secrets.AddColumn("val", types.Of(types.String))
 	_ = secrets.SetPrimaryKey("_pkey", []catalog.ColumnID{sid})
 
-	// Shared table with REF to secrets: public.shared_ref (id INT64, sec REF(public.secrets), SHARED)
+	// Shared table with LINK to secrets: public.shared_ref (id INT64, sec_id INT64, LINK sec (sec_id) REFERENCES secrets, SHARED)
 	sharedRef := catalog.NewTable(22)
 	rid, _ := sharedRef.AddColumn("id", types.Of(types.Int64))
-	_, _ = sharedRef.AddColumn("sec", types.RefOf(types.RefTarget{ID: uint64(secrets.ID), Name: "public.secrets"}, types.Of(types.Int64)))
+	secCol, _ := sharedRef.AddColumn("sec_id", types.Of(types.Int64))
 	_ = sharedRef.SetPrimaryKey("_pkey", []catalog.ColumnID{rid})
+	_, _ = sharedRef.AddLink("sec", []catalog.ColumnID{secCol}, secrets.ID, catalog.PublicName, "secrets")
 	sharedRef.Shared = true
 
 	// Tenant table: public.invoices (tn STRING, id INT64, plan_id INT64, TENANT KEY (tn))
@@ -163,7 +164,7 @@ func TestBindSharedTableTenantedAccessRules(t *testing.T) {
 		}
 	}
 
-	// Tenanted reads, writes, and REF path hops into non-SHARED non-tenant tables fail with INVALID_REQUEST.
+	// Tenanted reads, writes, and LINK path hops into non-SHARED non-tenant tables fail with INVALID_REQUEST.
 	for _, tc := range []struct {
 		sql   string
 		query bool
@@ -176,6 +177,8 @@ func TestBindSharedTableTenantedAccessRules(t *testing.T) {
 		{"TRUNCATE TABLE secrets", false},
 		{"SELECT r.sec.val FROM shared_ref AS r", true},
 		{"SELECT r.sec.val FROM shared_ref AS r", false},
+		{"SELECT r.sec.id FROM shared_ref AS r", true},
+		{"SELECT r.sec.(id, val) FROM shared_ref AS r", true},
 	} {
 		if err := bindReq(tc.sql, tc.query, false); reasonOf(err) != reasons.InvalidRequest {
 			t.Errorf("tenanted non-SHARED %q (query=%v) = %v, want INVALID_REQUEST", tc.sql, tc.query, err)

@@ -270,7 +270,7 @@ func (w *World) CreateDDL() []Twin {
 		}
 		idxDefs = append(idxDefs, common...)
 		plnDefs = append(plnDefs, common...)
-		idxDefs = append(idxDefs, fmt.Sprintf("org Nullable(REF(%s))", tb.refName(RepIndexed)))
+		idxDefs = append(idxDefs, "org Nullable(INT64)")
 		plnDefs = append(plnDefs, "org Nullable(INT64)")
 		if tb.tenanted {
 			idxDefs = append(idxDefs, "TENANT KEY (tn)")
@@ -283,6 +283,7 @@ func (w *World) CreateDDL() []Twin {
 			"INDEX (city)",
 			"INDEX (tags)",
 			"INDEX (g)",
+			fmt.Sprintf("LINK org_link (org) TO %s", tb.refName(RepIndexed)),
 		)
 		plnDefs = append(plnDefs, "PRIMARY KEY (id)")
 		return Twin{

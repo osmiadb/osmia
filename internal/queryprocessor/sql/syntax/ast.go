@@ -434,7 +434,6 @@ const (
 	TypeNullable
 	TypeStruct
 	TypeMap
-	TypeRef
 	TypeNamed
 )
 
@@ -457,7 +456,6 @@ var typeNames = map[string]TypeKind{
 	"NULLABLE":  TypeNullable,
 	"STRUCT":    TypeStruct,
 	"MAP":       TypeMap,
-	"REF":       TypeRef,
 }
 
 // Type is a type that a statement writes. The parser checks the grammar of
@@ -478,8 +476,6 @@ type Type struct {
 	// Fields are the fields of Struct(<name> T, ...), in their order. A
 	// Struct has at least one.
 	Fields []*TypeField
-	// Target is the table of REF(<table>).
-	Target *ObjectName
 	// Name is the name of a named type, [<namespace>.]<name>.
 	Name *ObjectName
 }

@@ -61,14 +61,19 @@ type Select struct {
 	Page *PagePlan
 }
 
-// Subplans holds the plans of the subqueries of a statement, and its paths.
+// Subplans holds the plans of the subqueries of a statement, its paths, and
+// the nominal types and LINKs referenced directly by the statement.
 type Subplans struct {
 	// Subqueries holds the node of the rows of the result of each subquery
 	// of the statement, at the Index of its bind.Subquery.
 	Subqueries []Node
 	// Paths holds the paths of the statement, at their Index. Each reads
-	// the row that a REF names by the primary key of its target.
+	// the row that a LINK names by the primary key of its target.
 	Paths []*bind.Path
+	// Types holds nominal types referenced directly by expressions or unnest.
+	Types []bind.UsedType
+	// Links holds table-level LINKs traversed by expressions in the statement.
+	Links []bind.UsedLink
 	// keepsRows holds, at the Index of each subquery, whether the statement
 	// keeps values of its rows by the size of the rows (cover.go).
 	keepsRows []bool
@@ -94,10 +99,27 @@ func Paths(p Plan) []*bind.Path {
 	return nil
 }
 
-// nested returns the plans of the subqueries of n, the subqueries and the
-// paths of a statement, and its paths.
+// UsedTypes returns the nominal types referenced directly by expressions or
+// unnest in the plan p.
+func UsedTypes(p Plan) []bind.UsedType {
+	if s, ok := p.(interface{ subplans() *Subplans }); ok {
+		return s.subplans().Types
+	}
+	return nil
+}
+
+// UsedLinks returns the table-level LINKs traversed by expressions in the plan p.
+func UsedLinks(p Plan) []bind.UsedLink {
+	if s, ok := p.(interface{ subplans() *Subplans }); ok {
+		return s.subplans().Links
+	}
+	return nil
+}
+
+// nested returns the plans of the subqueries of n, its paths, and its used
+// nominal types and links.
 func nested(n bind.Nested) Subplans {
-	s := Subplans{Paths: n.Paths}
+	s := Subplans{Paths: n.Paths, Types: n.Types, Links: n.Links}
 	for _, q := range n.Subqueries {
 		s.Subqueries = append(s.Subqueries, query(q.Query))
 		s.keepsRows = append(s.keepsRows, q.KeepsRows)
@@ -348,7 +370,7 @@ type pathSource bind.Path
 // ReadName returns the name of the read of the path, as EXPLAIN shows it.
 func (p *pathSource) ReadName() txn.ReadName {
 	n := txn.ReadName{Schema: p.Target.Schema, Object: p.Target.Object, Path: p.Name}
-	n.KeyType, n.KeyName, n.RangeColumns = access.KeyName(p.Target.Def, access.Key{Kind: access.PrimaryKey}, 1)
+	n.KeyType, n.KeyName, n.RangeColumns = access.KeyName(p.Target.Def, access.Key{Kind: access.PrimaryKey}, len(p.Target.Def.PrimaryKey.Columns))
 	return n
 }
 

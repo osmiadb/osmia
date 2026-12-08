@@ -23,10 +23,7 @@ import (
 // and no other text that only looks the same:
 //
 //   - a column of the table, whose name can follow the name of the table
-//     in a CHECK constraint, as in t.a or public.t.a;
-//   - the column of the primary key of the target of a link, after the
-//     name of the link, as in r.id: the value of the link gives it, and the
-//     expression reads no other row.
+//     in a CHECK constraint, as in t.a or public.t.a.
 //
 // The DEFAULT of a column reads no column, so it has no name to change.
 
@@ -35,13 +32,6 @@ import (
 type nameUse struct {
 	table  catalog.ObjectID
 	column catalog.ColumnID
-}
-
-// named passes the name n, which names use, to the names of r.
-func (r *exprRule) named(n *syntax.Ident, use nameUse) {
-	if r != nil && r.names != nil {
-		r.names(n, use)
-	}
 }
 
 // columnNames passes the names parts to the names of r: the last one names

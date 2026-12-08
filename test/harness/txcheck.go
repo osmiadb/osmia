@@ -918,10 +918,10 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		// the target, which lists the links that name it.
 		createdChild := slices.ContainsFunc(slices.Collect(maps.Values(ch.names)), func(child catalog.ObjectID) bool {
 			ct := ch.tables[child]
-			return ct != nil && slices.ContainsFunc(ct.Columns, func(c catalog.Column) bool { return c.IsLink() && catalog.ObjectID(c.Type.Target().ID) == t.ID })
+			return ct != nil && slices.ContainsFunc(ct.Links, func(l catalog.Link) bool { return l.TargetTable == t.ID })
 		})
 		droppedChild := slices.ContainsFunc(slices.Collect(maps.Values(c.model.tables)), func(ct *catalog.Table) bool {
-			return b.dropped(ct) && slices.ContainsFunc(ct.Columns, func(c catalog.Column) bool { return c.IsLink() && catalog.ObjectID(c.Type.Target().ID) == t.ID })
+			return b.dropped(ct) && slices.ContainsFunc(ct.Links, func(l catalog.Link) bool { return l.TargetTable == t.ID })
 		})
 		if !createdChild && !droppedChild {
 			add("TX-2", "writes the descriptor of the object %d, which has no name of the entry", id)
@@ -1298,12 +1298,6 @@ func sameDefinition(s *syntax.CreateTable, t *catalog.Table) error {
 	}
 	for i, col := range s.Columns {
 		got := t.Columns[i]
-		if target, nullable, ok := refTarget(col.Type); ok {
-			if got.Name != col.Name.Name || !got.IsLink() || got.Type.Target().Name != catalog.PublicName+"."+target || got.Type.Nullable() != nullable {
-				return fmt.Errorf("column %d is %s %s in the descriptor, and %s, a link to %s, in the statement", i, got.Name, got.Type, col.Name.Name, target)
-			}
-			continue
-		}
 		typ, err := typeOf(col.Type)
 		if err != nil {
 			return err
@@ -2127,14 +2121,11 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 			tableChanged(id)
 		}
 		m.tables[id] = t
-		for _, c := range t.Columns {
-			if !c.IsLink() {
-				continue
-			}
+		for _, l := range t.Links {
 			if m.linkedTo[id] == nil {
 				m.linkedTo[id] = map[catalog.ObjectID]bool{}
 			}
-			m.linkedTo[id][catalog.ObjectID(c.Type.Target().ID)] = true
+			m.linkedTo[id][l.TargetTable] = true
 		}
 	}
 	for name, id := range ch.names {

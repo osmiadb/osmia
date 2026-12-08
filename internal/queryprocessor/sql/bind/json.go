@@ -94,22 +94,15 @@ func (b *binder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, erro
 	if err != nil {
 		return nil, err
 	}
-	typ, from := first.typ, first.from
+	typ := first.typ
 	steps := make([]foldStep, len(e.Steps))
 	for i, s := range e.Steps {
-		if s.Op == syntax.OpField {
-			steps[i], typ, from, err = b.dot(typ, from, s, e.Depth, sc)
-		} else {
-			steps[i], typ, err = rules[i](b, typ, s, sc)
-			from = nil
-		}
+		steps[i], typ, err = rules[i](b, typ, s, sc)
 		if err != nil {
 			return nil, err
 		}
 	}
-	x := folded(typ, first, steps)
-	x.from = from
-	return x, nil
+	return folded(typ, first, steps), nil
 }
 
 // noJSON says why a value of the type t has no value of JSON, or returns

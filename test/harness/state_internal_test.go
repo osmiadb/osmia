@@ -164,19 +164,22 @@ func linkedState(t *testing.T) (Model, *catalog.Table) {
 	if err := customers.SetPrimaryKey("_pkey", []catalog.ColumnID{id}); err != nil {
 		t.Fatal(err)
 	}
-	customers.AddIncomingLink(catalog.IncomingLink{Table: 3, Column: 2, TableName: "public.invoices"})
+	customers.AddIncomingTableLink(catalog.IncomingTableLink{Table: 3, Link: 1, TableName: "public.invoices", LinkName: "customer_link"})
 	invoices := catalog.NewTable(3)
 	if id, err = invoices.AddColumn("id", types.Of(types.Int64)); err != nil {
 		t.Fatal(err)
 	}
-	link, err := invoices.AddColumn("customer", types.RefOf(types.RefTarget{ID: 2, Name: "public.customers"}, types.Of(types.Int64)))
+	linkCol, err := invoices.AddColumn("customer", types.Of(types.Int64))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := invoices.SetPrimaryKey("_pkey", []catalog.ColumnID{id}); err != nil {
 		t.Fatal(err)
 	}
-	if err := invoices.AddRefKey(link); err != nil {
+	if _, err := invoices.AddLinkAutoIndex(linkCol); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invoices.AddLink("customer_link", []catalog.ColumnID{linkCol}, 2, catalog.PublicName, "public.customers"); err != nil {
 		t.Fatal(err)
 	}
 	put("customers", customers)
@@ -386,7 +389,7 @@ func TestCheckStateReportsALinkToNoRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(m.Tables, string(key))
-	stateReports(t, CheckState(m), "the column customer of the row", "of the table 3 names the row", "which does not exist")
+	stateReports(t, CheckState(m), "the link customer_link of the row", "of the table 3 names the row", "which does not exist")
 }
 
 // bitmapArrayState returns a clean Model containing an unindexed table "plain"

@@ -113,13 +113,6 @@ func DroppedSpans(old, def *catalog.Table) ([]keyspace.Span, error) {
 			}
 		}
 	}
-	for _, k := range old.RefKeys {
-		if !slices.ContainsFunc(def.RefKeys, func(n catalog.RefKey) bool { return n.ID == k.ID }) {
-			if err := add(keyspace.IndexEntrySpan(id, uint64(k.ID), all)); err != nil {
-				return nil, err
-			}
-		}
-	}
 	for _, u := range old.Uniques {
 		if !slices.ContainsFunc(def.Uniques, func(n catalog.Unique) bool { return n.ID == u.ID }) {
 			if err := add(keyspace.UniqueEntrySpan(id, uint64(u.ID), all)); err != nil {

@@ -66,15 +66,15 @@ const (
 // links name it.
 var createRuleTables = []string{
 	"CREATE TABLE " + npTable + " (id INT64, u Nullable(INT64), c INT64, w STRING, PRIMARY KEY (id), UNIQUE (u), INDEX (c))",
-	"CREATE TABLE " + ncTable + " (id INT64, p REF(" + npTable + "), w STRING, PRIMARY KEY (id))",
+	"CREATE TABLE " + ncTable + " (id INT64, p INT64, w STRING, PRIMARY KEY (id), LINK pl (p) TO " + npTable + ")",
 	"CREATE TABLE " + apTable + " (g STRING, id INT64 AUTO_INCREMENT, n INT64, d INT64 AS (n * 2) STORED, w STRING, " +
 		"TENANT KEY (g), PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + "), INDEX (d))",
-	"CREATE TABLE " + acTable + " (g STRING, p REF(" + apTable + "), k INT64, w STRING, TENANT KEY (g), PRIMARY KEY (p, k))",
-	"CREATE TABLE " + emTable + " (g STRING, id INT64, m Nullable(REF(" + emTable + ")), w STRING, TENANT KEY (g), PRIMARY KEY (id))",
-	"CREATE TABLE " + bmTable + " (id INT64, cat INT64, flag Nullable(BOOL), tags Array(STRING), p Nullable(REF(" + npTable + ")), w STRING, " +
-		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags))",
-	"CREATE TABLE " + tbmTable + " (g STRING, id INT64, cat INT64, flag Nullable(BOOL), tags Array(INT64), p Nullable(REF(" + apTable + ")), w STRING, " +
-		"TENANT KEY (g), PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags))",
+	"CREATE TABLE " + acTable + " (g STRING, p INT64, k INT64, w STRING, TENANT KEY (g), PRIMARY KEY (p, k), LINK pl (p) TO " + apTable + ")",
+	"CREATE TABLE " + emTable + " (g STRING, id INT64, m Nullable(INT64), w STRING, TENANT KEY (g), PRIMARY KEY (id), LINK ml (m) TO " + emTable + ")",
+	"CREATE TABLE " + bmTable + " (id INT64, cat INT64, flag Nullable(BOOL), tags Array(STRING), p Nullable(INT64), w STRING, " +
+		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + npTable + ")",
+	"CREATE TABLE " + tbmTable + " (g STRING, id INT64, cat INT64, flag Nullable(BOOL), tags Array(INT64), p Nullable(INT64), w STRING, " +
+		"TENANT KEY (g), PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + apTable + ")",
 }
 
 // ruleTables are the names of the tables of the load of the rules of the
@@ -109,7 +109,7 @@ const tableOpOneIn = 3
 // The forms of the reads of the tables of the rules whose scenes the
 // harness counts. pathsAndChildren follows a link two steps and reads the
 // children of each row with ARRAY(<query>).
-const pathsAndChildren = "SELECT e.id, e.m, e.m.w, e.m.m.id, ARRAY(SELECT r.id FROM " + emTable + " AS r WHERE r.m = e.id ORDER BY id) AS rs FROM " + emTable + " AS e"
+const pathsAndChildren = "SELECT e.id, e.m, e.ml.w, e.ml.ml.id, ARRAY(SELECT r.id FROM " + emTable + " AS r WHERE r.m = e.id AND r.g = e.g ORDER BY id) AS rs FROM " + emTable + " AS e"
 
 // ruleLoad holds the shape of the load of the rules of the tables.
 type ruleLoad struct {
@@ -530,7 +530,7 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 	}
 	switch choice {
 	case 0:
-		g.w("SELECT c.id, c.p, c.p.u, c.p.c FROM ", ncTable, " AS c")
+		g.w("SELECT c.id, c.p, c.pl.u, c.pl.c FROM ", ncTable, " AS c")
 		where("c.p = ", p.npHot(rng))
 	case 1:
 		g.w("SELECT x.id, x.c, ARRAY(SELECT c.id FROM ", ncTable, " AS c WHERE c.p = x.id ORDER BY id) AS cs FROM ", npTable, " AS x")
@@ -572,8 +572,8 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 		g.v(StringValue([]string{"c", "d"}[rng.IntN(2)]))
 		g.w("])")
 	case 6:
-		// Shared REF + has_all() OR combination.
-		g.w("SELECT x.id, x.cat, x.p, x.p.c, x.tags FROM ", bmTable, " AS x WHERE x.p = ")
+		// Shared LINK + has_all() OR combination.
+		g.w("SELECT x.id, x.cat, x.p, x.pl.c, x.tags FROM ", bmTable, " AS x WHERE x.p = ")
 		g.v(p.npHot(rng))
 		g.w(" OR has_all(x.tags, ARRAY[")
 		g.v(StringValue("a"))
@@ -587,11 +587,11 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 		g.w(" AND x.d < ")
 		g.v(Int64Value(lo + int64(2+rng.IntN(60))))
 	case 8:
-		g.w("SELECT x.id, x.n, x.d, ARRAY(SELECT c.k FROM ", acTable, " AS c WHERE c.p = x.id ORDER BY k) AS ks, ",
-			"(SELECT count(*) FROM ", acTable, " AS c WHERE c.p = x.id) AS cn FROM ", apTable, " AS x")
+		g.w("SELECT x.id, x.n, x.d, ARRAY(SELECT c.k FROM ", acTable, " AS c WHERE c.p = x.id AND c.g = x.g ORDER BY k) AS ks, ",
+			"(SELECT count(*) FROM ", acTable, " AS c WHERE c.p = x.id AND c.g = x.g) AS cn FROM ", apTable, " AS x")
 		where("x.id = ", p.apHot(rng))
 	case 9:
-		g.w("SELECT c.p, c.k, c.p.n, c.p.d FROM ", acTable, " AS c")
+		g.w("SELECT c.p, c.k, c.pl.n, c.pl.d FROM ", acTable, " AS c")
 		where("c.p = ", p.apHot(rng))
 	case 10:
 		g.w(pathsAndChildren)
@@ -618,8 +618,8 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 		g.v(Int64Value(int64(3 + rng.IntN(2))))
 		g.w("])")
 	case 14:
-		// Tenanted REF + has_all() OR combination.
-		g.w("SELECT x.g, x.id, x.cat, x.p, x.p.d, x.tags FROM ", tbmTable, " AS x WHERE x.p = ")
+		// Tenanted LINK + has_all() OR combination.
+		g.w("SELECT x.g, x.id, x.cat, x.p, x.pl.d, x.tags FROM ", tbmTable, " AS x WHERE x.p = ")
 		g.v(p.apHot(rng))
 		g.w(" OR has_all(x.tags, ARRAY[")
 		g.v(Int64Value(1))

@@ -610,10 +610,6 @@ func (p *parser) typ() *Type {
 		typ.Elem = p.typ()
 		p.leave()
 		p.expect(tRParen)
-	case TypeRef:
-		p.expect(tLParen)
-		typ.Target = p.objectName("the name of a table")
-		p.expect(tRParen)
 	case TypeStruct:
 		p.expect(tLParen)
 		p.enter()

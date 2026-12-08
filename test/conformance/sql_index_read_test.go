@@ -268,11 +268,12 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 				sqlStep("CREATE TABLE items ("+
 					"k1 INT64, k2 INT64, u1 INT64, u2 INT64, "+
 					"s Nullable(STRING), n INT64, ord Nullable(INT64), "+
-					"tags Array(STRING), parent Nullable(REF(parents)), unindexed INT64, "+
+					"tags Array(STRING), parent Nullable(INT64), unindexed INT64, "+
 					"PRIMARY KEY (k1, k2), "+
 					"CONSTRAINT z_u UNIQUE (u1, u2), "+
 					"CONSTRAINT a_u UNIQUE (u1, u2), "+
-					"INDEX (s), INDEX (n), INDEX (ord), INDEX (tags))"),
+					"INDEX (s), INDEX (n), INDEX (ord), INDEX (tags), "+
+					"LINK parent_link (parent) TO parents)"),
 				sqlStep("CREATE TABLE items_plain ("+
 					"k1 INT64, k2 INT64, u1 INT64, u2 INT64, "+
 					"s Nullable(STRING), n INT64, ord Nullable(INT64), "+
@@ -312,15 +313,15 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1",
 					want: rows(keyRead("items", "UNIQUE", "a_u", "u1", "u2")),
 				},
-				// Priority 2: multi-index AND across INDEX (n, s, tags) and REF (parent) in byte order.
+				// Priority 2: multi-index AND across INDEX (n, s, tags) and LINK auto-index (parent) in byte order.
 				{
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'a' AND parent = 1 AND has(tags, 'x') AND n >= 1",
-					want: rows(keyRead("items", "INDEX", "n", "n"), keyRead("items", "REF", "parent", "parent"), keyRead("items", "INDEX", "s", "s"), keyRead("items", "INDEX", "tags", "tags")),
+					want: rows(keyRead("items", "INDEX", "n", "n"), keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s"), keyRead("items", "INDEX", "tags", "tags")),
 				},
-				// Priority 2: multi-index OR across INDEX, REF, and Array(T).
+				// Priority 2: multi-index OR across INDEX, LINK auto-index, and Array(T).
 				{
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'c' OR parent = 2 OR has(tags, 'y')",
-					want: rows(keyRead("items", "REF", "parent", "parent"), keyRead("items", "INDEX", "s", "s"), keyRead("items", "INDEX", "tags", "tags")),
+					want: rows(keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s"), keyRead("items", "INDEX", "tags", "tags")),
 				},
 				// Priority 2: multi-index NOT over compound indexed predicate.
 				{
@@ -335,7 +336,7 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 				// Priority 2 + 0x01 ORDER BY on separate indexed column (range_columns = []).
 				{
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'a' AND parent = 1 ORDER BY ord DESC",
-					want: rows(keyRead("items", "INDEX", "ord"), keyRead("items", "REF", "parent", "parent"), keyRead("items", "INDEX", "s", "s")),
+					want: rows(keyRead("items", "INDEX", "ord"), keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s")),
 				},
 				// Priority 3a: PK prefix (when no bitmap index narrows WHERE).
 				{
@@ -492,9 +493,9 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			t1, t2 := tenants[0], tenants[1]
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
+				sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp)"),
 				sqlStep("CREATE TABLE sp (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE sc (id INT64, parent REF(sp), s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
+				sqlStep("CREATE TABLE sc (id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO sp)"),
 			)
 			cl.batchIn(t, t1,
 				sqlStep("INSERT INTO tp (id) VALUES (1), (2)"),
@@ -513,7 +514,7 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			// With request tenant set: EXPLAIN uses bitmap indexes (ord, parent, s, tags) in byte order.
 			cl.checkIn(t, t1, "EXPLAIN "+tenSQL, explainColumns, []*osmiav1.Row{
 				keyRead("tc", "INDEX", "ord"),
-				keyRead("tc", "REF", "parent", "parent"),
+				keyRead("tc", "INDEX", "parent", "parent"),
 				keyRead("tc", "INDEX", "s", "s"),
 				keyRead("tc", "INDEX", "tags", "tags"),
 			}, true)
@@ -528,7 +529,7 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			const shSQL = "SELECT id FROM sc WHERE s = 'a' AND parent = 1 AND has(tags, 'x') ORDER BY ord ASC"
 			cl.checkBoth(t, "EXPLAIN "+shSQL, nil, explainColumns, []*osmiav1.Row{
 				keyRead("sc", "INDEX", "ord"),
-				keyRead("sc", "REF", "parent", "parent"),
+				keyRead("sc", "INDEX", "parent", "parent"),
 				keyRead("sc", "INDEX", "s", "s"),
 				keyRead("sc", "INDEX", "tags", "tags"),
 			}, true)
@@ -564,7 +565,7 @@ func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
 		t1, t2 := tenants[0], tenants[1]
 		cl.execDDL(t,
 			sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
-			sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent REF(tp), s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord))"),
+			sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp)"),
 			sqlStep("CREATE TABLE tlog (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
 		)
 		cl.batchIn(t, t1,

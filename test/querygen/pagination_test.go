@@ -222,7 +222,7 @@ func assertRowMultisetsEqual(t *testing.T, label string, got, want [][]types.Val
 		for i, r := range rows {
 			parts := make([]string, len(r))
 			for j, v := range r {
-				parts[j] = fmt.Sprintf("%#v", v.WithoutTenant())
+				parts[j] = fmt.Sprintf("%#v", v)
 			}
 			out[i] = strings.Join(parts, "\x00")
 		}
@@ -262,9 +262,6 @@ func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string
 			} else {
 				features["explain_index"]++
 			}
-			byPath[path]++
-		case "REF":
-			features["explain_ref"]++
 			byPath[path]++
 		}
 	}
@@ -424,7 +421,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 		" AND ", " OR ", "NOT (", " IN (SELECT ", " IS NULL", " IS NOT NULL",
 		"has(", "has_any(", "has_all(", "ARRAY[]",
 		" ASC", " DESC", " NULLS FIRST", " NULLS LAST", " BETWEEN ",
-		"explain_index", "explain_ref", "explain_multi_index", "explain_order_only_index",
+		"explain_index", "explain_multi_index", "explain_order_only_index",
 	} {
 		if features[req] == 0 {
 			t.Errorf("generated queries did not exercise required feature %q (counts=%v)", req, features)
@@ -455,15 +452,15 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 	// Deterministic regression check for self-referencing REF path reads across
 	// WHERE and RETURNING inside INSERT ... ON CONFLICT DO UPDATE.
 	execIn(tenant.ID{},
-		"CREATE TABLE i_upref (id INT64, a INT64, up Nullable(REF(i_upref)), PRIMARY KEY (id), INDEX (a))",
+		"CREATE TABLE i_upref (id INT64, a INT64, up_id Nullable(INT64), PRIMARY KEY (id), INDEX (a), LINK up (up_id) TO i_upref)",
 		"CREATE TABLE p_upref (id INT64, a INT64, up Nullable(INT64), PRIMARY KEY (id))",
 	)
 	execIn(tenant.ID{},
-		"INSERT INTO i_upref (id, a, up) VALUES (1, 10, 1), (2, 20, 1)",
+		"INSERT INTO i_upref (id, a, up_id) VALUES (1, 10, 1), (2, 20, 1)",
 		"INSERT INTO p_upref (id, a, up) VALUES (1, 10, 1), (2, 20, 1)",
 	)
 	upRes, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
-		{SQL: "INSERT INTO i_upref (id, a, up) VALUES (1, 99, 1), (2, 30, 1) ON CONFLICT (id) DO UPDATE SET a = i_upref.up.a + excluded.a WHERE i_upref.up.a >= 0 RETURNING id, a, up.a"},
+		{SQL: "INSERT INTO i_upref (id, a, up_id) VALUES (1, 99, 1), (2, 30, 1) ON CONFLICT (id) DO UPDATE SET a = i_upref.up.a + excluded.a WHERE i_upref.up.a >= 0 RETURNING id, a, up.a"},
 		{SQL: "INSERT INTO p_upref (id, a, up) VALUES (1, 99, 1), (2, 30, 1) ON CONFLICT (id) DO UPDATE SET a = (SELECT z.a FROM p_upref AS z WHERE z.id = p_upref.up) + excluded.a WHERE (SELECT z.a FROM p_upref AS z WHERE z.id = p_upref.up) >= 0 RETURNING id, a, (SELECT z.a FROM p_upref AS z WHERE z.id = p_upref.up)"},
 	}, nil, nil)
 	if err != nil {

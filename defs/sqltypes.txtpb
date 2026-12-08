@@ -180,15 +180,4 @@ types {
   value_field: "map_value"
   value_note: "`repeated MapEntry`. A `MapEntry` has the `Value`s `key` and `value`"
 }
-types {
-  name: "REF"
-  forms: "REF(<table>)"
-  description: "A row of the table, named by the value of its primary key of one column. A literal of the type of the key names a row"
-  equality: true
-  equality_note: "with a `REF` of the same table, or with a key of the table"
-  key: true
-  index: true
-  nullable: true
-  literals: "42"
-  value_note: "The field of the type of the primary key of the table"
-}
+retired: "REF"

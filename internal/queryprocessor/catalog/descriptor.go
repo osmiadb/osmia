@@ -103,15 +103,9 @@ type Table struct {
 	Indexes []Index
 	Uniques []Unique
 	Checks  []Check
-	// RefKeys are the keys of the REF columns whose values the primary key
-	// does not begin with, in the order of their IDs: one for each such
-	// column. IncomingLinks are the REF columns of the tables that point to
-	// t, in the order of their tables and their columns.
-	RefKeys       []RefKey
-	IncomingLinks []IncomingLink
 	// AppendOnly is true for an Append-Only table. Its rows are in the
-	// Columnar Store, so it has no primary key, no unique constraint, no REF
-	// column, and no AUTO_INCREMENT column, and no table points to it. Its
+	// Columnar Store, so it has no primary key, no unique constraint, no
+	// LINK, and no AUTO_INCREMENT column, and no table points to it. Its
 	// indexes have no entries in the KV Store, so they have the key version
 	// 0.
 	AppendOnly bool
@@ -354,29 +348,24 @@ func (t *Table) validatePrimaryKey() error {
 }
 
 // validateAppendOnly checks the rules of t, an Append-Only table: it has no
-// primary key, no unique constraint, no REF column and no key of one, no
-// AUTO_INCREMENT column, and no table points to it. Its TIME INDEX is a
-// TIMESTAMP column of t that does not allow NULL and is not generated, and
-// its TTL, when it has one, is at least AppendOnlyTTLMinMicros.
+// primary key, no unique constraint, no LINK, no AUTO_INCREMENT column, and no
+// table points to it. Its TIME INDEX is a TIMESTAMP column of t that does not
+// allow NULL and is not generated, and its TTL, when it has one, is at least
+// AppendOnlyTTLMinMicros.
 func (t *Table) validateAppendOnly() error {
 	switch {
 	case t.PrimaryKey.ID != 0 || t.PrimaryKey.Name != "" || len(t.PrimaryKey.Columns) > 0:
 		return fmt.Errorf("the Append-Only table %d has a primary key", t.ID)
 	case len(t.Uniques) > 0:
 		return fmt.Errorf("the Append-Only table %d has %d unique constraints", t.ID, len(t.Uniques))
-	case len(t.RefKeys) > 0 || len(t.IncomingLinks) > 0:
-		return fmt.Errorf("the Append-Only table %d has %d keys of REF columns and %d links that point to it", t.ID, len(t.RefKeys), len(t.IncomingLinks))
 	case t.Shared:
 		return fmt.Errorf("the Append-Only table %d declares SHARED", t.ID)
 	case len(t.Links) > 0 || len(t.IncomingTableLinks) > 0:
 		return fmt.Errorf("the Append-Only table %d has %d links and %d incoming links", t.ID, len(t.Links), len(t.IncomingTableLinks))
 	}
 	for _, c := range t.Columns {
-		switch {
-		case c.AutoIncrement:
+		if c.AutoIncrement {
 			return fmt.Errorf("the Append-Only table %d has the AUTO_INCREMENT column %q", t.ID, c.Name)
-		case c.IsLink():
-			return fmt.Errorf("the Append-Only table %d has the REF column %q", t.ID, c.Name)
 		}
 	}
 	i, found := t.ColumnIndex(t.TimeIndexColumn)
@@ -507,12 +496,6 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 	for _, c := range t.Checks {
 		msg.Checks = append(msg.Checks, &internalv1.CheckDescriptor{ConstraintId: uint32(c.ID), Name: c.Name, Condition: expressionMessage(&c.Condition)})
 	}
-	for _, k := range t.RefKeys {
-		msg.RefKeys = append(msg.RefKeys, &internalv1.RefKeyDescriptor{IndexId: uint32(k.ID), ColumnId: uint32(k.Column), KeyVersion: uint32(k.KeyVersion)})
-	}
-	for _, l := range t.IncomingLinks {
-		msg.IncomingLinks = append(msg.IncomingLinks, &internalv1.IncomingLink{TableId: uint64(l.Table), ColumnId: uint32(l.Column), TableName: l.TableName})
-	}
 	for _, l := range t.Links {
 		msg.Links = append(msg.Links, &internalv1.LinkDescriptor{
 			Id:            uint32(l.ID),
@@ -591,7 +574,6 @@ var typeKinds = map[types.Kind]internalv1.TypeKind{
 	types.Array:     internalv1.TypeKind_TYPE_KIND_ARRAY,
 	types.Struct:    internalv1.TypeKind_TYPE_KIND_STRUCT,
 	types.Map:       internalv1.TypeKind_TYPE_KIND_MAP,
-	types.Ref:       internalv1.TypeKind_TYPE_KIND_REF,
 	types.Nominal:   internalv1.TypeKind_TYPE_KIND_NOMINAL,
 }
 
@@ -626,9 +608,6 @@ func typeMessage(t types.Type) *internalv1.ColumnType {
 		for _, f := range t.Fields() {
 			msg.Fields = append(msg.Fields, &internalv1.StructField{Id: uint32(f.ID), Name: f.Name, Type: typeMessage(f.Type)})
 		}
-	case types.Ref:
-		target := t.Target()
-		msg.RefTableId, msg.RefTableName, msg.Element = target.ID, target.Name, typeMessage(t.KeyType())
 	case types.Nominal:
 		target := t.NominalTarget()
 		base, ok := t.BaseType()
@@ -688,8 +667,6 @@ func columnType(msg *internalv1.ColumnType) (types.Type, error) {
 			}
 		}
 		t, err = types.StructOf(fields)
-	case types.Ref:
-		t, err = refType(msg)
 	case types.Nominal:
 		t, err = nominalColumnType(msg)
 	default:
@@ -723,23 +700,6 @@ func nominalColumnType(msg *internalv1.ColumnType) (types.Type, error) {
 		return types.Type{}, fmt.Errorf("the nominal type %s has the base type %s, which is not a built-in ordered scalar type", target.FullName(), base)
 	}
 	return types.NominalOf(target, base), nil
-}
-
-// refType returns the REF of the message msg. It fails when the REF has no
-// table, or a key of a type that a primary key does not have.
-func refType(msg *internalv1.ColumnType) (types.Type, error) {
-	target := types.RefTarget{ID: msg.GetRefTableId(), Name: msg.GetRefTableName()}
-	if target.ID == 0 || target.Name == "" {
-		return types.Type{}, fmt.Errorf("the REF has no table")
-	}
-	key, err := part(msg.GetElement(), "the keys of a REF")
-	if err != nil {
-		return types.Type{}, err
-	}
-	if key.Nullable() || !key.Kind().Ordered() {
-		return types.Type{}, fmt.Errorf("the REF to %s has the key type %s, which a primary key does not have", target.Name, key)
-	}
-	return types.RefOf(target, key), nil
 }
 
 // part returns the type of the message msg of a part of a type, which what
@@ -878,12 +838,6 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 			c.Condition = *x
 		}
 		t.Checks = append(t.Checks, c)
-	}
-	for _, m := range msg.GetRefKeys() {
-		t.RefKeys = append(t.RefKeys, RefKey{ID: IndexID(m.GetIndexId()), Column: ColumnID(m.GetColumnId()), KeyVersion: KeyVersion(m.GetKeyVersion())})
-	}
-	for _, m := range msg.GetIncomingLinks() {
-		t.IncomingLinks = append(t.IncomingLinks, IncomingLink{Table: ObjectID(m.GetTableId()), Column: ColumnID(m.GetColumnId()), TableName: m.GetTableName()})
 	}
 	return t, nil
 }

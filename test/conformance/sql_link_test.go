@@ -9,17 +9,20 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 )
 
-// The tests in this file declare links, columns of the type REF(<table>),
+// The tests in this file declare nominal types and table-level LINK clauses,
 // and write and remove the rows that they name.
 
 // The tables of the tests of this file without TENANT KEY: an invoice names
 // its customer, a line names its invoice with the first column of its
 // primary key, and an employee names its manager in its own table.
 var createLinkTables = []string{
-	"CREATE TABLE customers (id INT64, name STRING, PRIMARY KEY (id))",
-	"CREATE TABLE invoices (id INT64, customer REF(customers), note Nullable(STRING), PRIMARY KEY (id))",
-	"CREATE TABLE invoice_lines (invoice REF(invoices), line_no INT64, PRIMARY KEY (invoice, line_no))",
-	"CREATE TABLE employees (id INT64, manager Nullable(REF(employees)), PRIMARY KEY (id))",
+	"CREATE TYPE customer_id AS INT64",
+	"CREATE TYPE invoice_id AS INT64",
+	"CREATE TYPE employee_id AS INT64",
+	"CREATE TABLE customers (id customer_id, name STRING, PRIMARY KEY (id))",
+	"CREATE TABLE invoices (id invoice_id, customer customer_id, note Nullable(STRING), PRIMARY KEY (id), LINK customer_link (customer) TO customers)",
+	"CREATE TABLE invoice_lines (invoice invoice_id, line_no INT64, PRIMARY KEY (invoice, line_no), LINK invoice_link (invoice) TO invoices)",
+	"CREATE TABLE employees (id employee_id, manager Nullable(employee_id), PRIMARY KEY (id), LINK manager_link (manager) TO employees)",
 }
 
 // linkSteps returns a step for each statement of sqls.
@@ -32,15 +35,15 @@ func linkSteps(sqls ...string) []*osmiav1.SqlStep {
 }
 
 // wantReferenceViolation is the failure of a statement that writes a value
-// of the link column of the table table that names no row.
-func wantReferenceViolation(table, column string) failure {
-	return failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"table": table, "column": column}}
+// of the link of the table table that names no row.
+func wantReferenceViolation(table, link string) failure {
+	return failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"table": table, "link": link}}
 }
 
 // wantLinked is the failure of a statement that removes a row, or a table,
-// that the link column, <table>.<column>, still points to.
-func wantLinked(column string) failure {
-	return failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "column", "objectName": column}}
+// that the link, <table>.<link>, still points to.
+func wantLinked(link string) failure {
+	return failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "link", "objectName": link}}
 }
 
 // A write of a value of a link that names no row fails with
@@ -51,8 +54,8 @@ func wantLinked(column string) failure {
 // the link as <table>.<column>. The checks see the state at the end of the
 // statement: one INSERT can write a row and a row that names it in either
 // order, and one DELETE can remove a manager and the employees that name
-// it. The results show a REF with its type REF(<namespace>.<table>) and the
-// value of its key, and the links hold after a restart.
+// it. The results show nominal column types as <namespace>.<type> and the
+// values of their keys, and the links hold after a restart.
 func TestALinkNamesARowThatExists(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -68,7 +71,7 @@ func TestALinkNamesARowThatExists(t *testing.T) {
 				"INSERT INTO invoices (id, customer, note) VALUES (10, 1, NULL), (11, 1, NULL)",
 				"INSERT INTO invoice_lines (invoice, line_no) VALUES (10, 1), (10, 2)",
 			)...)
-			missingCustomer := wantReferenceViolation("public.invoices", "customer")
+			missingCustomer := wantReferenceViolation("public.invoices", "customer_link")
 			for _, tc := range []struct {
 				sql  string
 				want failure
@@ -76,11 +79,11 @@ func TestALinkNamesARowThatExists(t *testing.T) {
 				{"INSERT INTO invoices (id, customer, note) VALUES (12, 3, NULL)", missingCustomer},
 				{"INSERT INTO invoices (id, customer, note) VALUES (12, 2, NULL), (13, 3, NULL)", missingCustomer},
 				{"UPDATE invoices SET customer = 3 WHERE id = 10", missingCustomer},
-				{"INSERT INTO invoices (id, customer, note) SELECT id + 100, id + 2, NULL FROM customers", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH"}},
-				{"INSERT INTO invoice_lines (invoice, line_no) VALUES (12, 1)", wantReferenceViolation("public.invoice_lines", "invoice")},
-				{"DELETE FROM customers WHERE id = 1", wantLinked("invoices.customer")},
-				{"UPDATE customers SET id = 3 WHERE id = 1", wantLinked("invoices.customer")},
-				{"DELETE FROM invoices WHERE id = 10", wantLinked("invoice_lines.invoice")},
+				{"INSERT INTO invoices (id, customer, note) SELECT id, id, NULL FROM customers", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH"}},
+				{"INSERT INTO invoice_lines (invoice, line_no) VALUES (12, 1)", wantReferenceViolation("public.invoice_lines", "invoice_link")},
+				{"DELETE FROM customers WHERE id = 1", wantLinked("invoices.customer_link")},
+				{"UPDATE customers SET id = 3 WHERE id = 1", wantLinked("invoices.customer_link")},
+				{"DELETE FROM invoices WHERE id = 10", wantLinked("invoice_lines.invoice_link")},
 			} {
 				want := tc.want
 				if want.reason == "TYPE_MISMATCH" {
@@ -94,16 +97,16 @@ func TestALinkNamesARowThatExists(t *testing.T) {
 			}
 			cl.batch(t, linkSteps(
 				"UPDATE invoices SET note = 'kept' WHERE id = 10",
-				"INSERT INTO invoices (id, customer, note) SELECT id + 100, id, NULL FROM customers",
+				"INSERT INTO invoices (id, customer, note) SELECT CAST(CAST(id AS INT64) + 100 AS invoice_id), id, NULL FROM customers",
 				"DELETE FROM invoices WHERE id = 102",
 				"UPDATE customers SET id = 3 WHERE id = 2",
 				"INSERT INTO employees (id, manager) VALUES (2, 1), (1, NULL), (3, 2)",
 				"DELETE FROM employees WHERE id IN (2, 3)",
 			)...)
-			cl.fails(t, wantLinked("employees.manager"), sqlStep("INSERT INTO employees (id, manager) VALUES (2, 1)"), sqlStep("DELETE FROM employees WHERE id = 1"))
+			cl.fails(t, wantLinked("employees.manager_link"), sqlStep("INSERT INTO employees (id, manager) VALUES (2, 1)"), sqlStep("DELETE FROM employees WHERE id = 1"))
 			cl.batch(t, linkSteps("INSERT INTO employees (id, manager) VALUES (2, 1)", "DELETE FROM employees")...)
 
-			invoices := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "customer", Type: "REF(public.customers)"}, {Name: "note", Type: "Nullable(STRING)"}}
+			invoices := []*osmiav1.Column{{Name: "id", Type: "public.invoice_id"}, {Name: "customer", Type: "public.customer_id"}, {Name: "note", Type: "Nullable(STRING)"}}
 			want := []*osmiav1.Row{
 				values(int64Value(10), int64Value(1), stringValue("kept")),
 				values(int64Value(11), int64Value(1), nullValue()),
@@ -115,20 +118,15 @@ func TestALinkNamesARowThatExists(t *testing.T) {
 				cl = newClient(t, s, c.entryPoint)
 				cl.checkBoth(t, "SELECT * FROM invoices", nil, invoices, want, false)
 			}
-			cl.fails(t, wantLinked("invoices.customer"), sqlStep("DELETE FROM customers"))
+			cl.fails(t, wantLinked("invoices.customer_link"), sqlStep("DELETE FROM customers"))
 			cl.batch(t, linkSteps("DELETE FROM invoice_lines", "DELETE FROM invoices", "DELETE FROM customers")...)
 		},
 	})
 }
 
-// A REF is its own type. It compares with =, !=, IN, and IS DISTINCT FROM,
-// and takes a value, only from a REF of the same table, from the column of
-// the primary key of that table as a query reads it, also through a
-// subquery, and from a parameter or a literal of the type of the key. Any
-// other value, an order, a CAST, and arithmetic fail with TYPE_MISMATCH.
-// r.<column of the key> reads the key, of the type of the key. GROUP BY,
-// DISTINCT, and count take a REF.
-func TestARefIsAType(t *testing.T) {
+// Nominal types keep distinct ID domains apart, support explicit CAST and
+// parameter inference, and REF(...) is rejected with SQL_SYNTAX.
+func TestNominalTypesAndRetiredRefSyntax(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
@@ -144,27 +142,29 @@ func TestARefIsAType(t *testing.T) {
 				"INSERT INTO notes (id, n) VALUES (1, 1)",
 				"INSERT INTO invoices (id, customer, note) VALUES (10, 1, NULL), (11, 2, NULL), (12, 1, NULL)",
 			)...)
+			for _, retired := range []string{
+				"CREATE TABLE bad_ref (id INT64, c REF(customers), PRIMARY KEY (id))",
+				"SELECT CAST(1 AS REF(customers)) AS c",
+			} {
+				got := cl.executeTx(t, sqlBatch(retired))
+				if got.code != connect.CodeInvalidArgument || got.reason != "SQL_SYNTAX" {
+					t.Errorf("ExecuteTx of retired %s = %v, want SQL_SYNTAX", retired, got)
+				}
+			}
 			mismatch := failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH"}
 			for _, sql := range []string{
 				"SELECT id FROM invoices WHERE customer = id",
 				"SELECT i.id FROM invoices AS i WHERE i.customer IN (SELECT o.id FROM notes AS o)",
-				"SELECT id FROM invoices WHERE customer < 2",
-				"SELECT id FROM invoices WHERE customer BETWEEN 1 AND 2",
 				"SELECT customer + 1 AS c FROM invoices",
-				"SELECT CAST(customer AS INT64) AS c FROM invoices",
-				"SELECT CAST(1 AS REF(customers)) AS c",
-				"SELECT max(customer) AS c FROM invoices",
-				"SELECT id FROM invoices WHERE customer = id + 0",
 				"UPDATE invoices SET customer = id",
-				"INSERT INTO invoices (id, customer, note) SELECT id + 100, n, NULL FROM notes",
-				"SELECT id FROM invoices ORDER BY customer",
+				"INSERT INTO invoices (id, customer, note) SELECT id, n, NULL FROM notes",
 			} {
 				got := cl.executeTx(t, sqlBatch(sql))
 				if got.code != mismatch.code || got.reason != mismatch.reason {
 					t.Errorf("ExecuteTx of %s = %v, want TYPE_MISMATCH", sql, got)
 				}
 			}
-			ids := []*osmiav1.Column{{Name: "id", Type: "INT64"}}
+			ids := []*osmiav1.Column{{Name: "id", Type: "public.invoice_id"}}
 			for _, sql := range []string{
 				"SELECT id FROM invoices WHERE customer = 1",
 				"SELECT id FROM invoices WHERE 1 = customer",
@@ -173,19 +173,23 @@ func TestARefIsAType(t *testing.T) {
 				"SELECT i.id FROM invoices AS i WHERE i.customer IN (SELECT c.id FROM customers AS c WHERE c.name = 'a')",
 				"WITH a AS (SELECT c.id FROM customers AS c WHERE c.name = 'a') SELECT i.id FROM invoices AS i WHERE i.customer IN (SELECT a.id FROM a)",
 				"SELECT i.id FROM invoices AS i WHERE i.customer = (SELECT c.id FROM customers AS c WHERE c.name = 'a')",
-				"SELECT id FROM invoices WHERE customer.id = 1",
+				"SELECT id FROM invoices WHERE customer_link.id = 1",
 			} {
 				cl.checkBoth(t, sql, nil, ids, int64Rows(10, 12), false)
 			}
 			cl.checkBoth(t, "SELECT id FROM invoices WHERE customer = ?", []*osmiav1.Value{int64Value(2)}, ids, int64Rows(11), false)
-			cl.checkBoth(t, "SELECT i.customer.id AS c FROM invoices AS i WHERE i.id = 10", nil, []*osmiav1.Column{{Name: "c", Type: "INT64"}}, int64Rows(1), false)
+			cl.checkBoth(t, "SELECT i.customer_link.id AS c FROM invoices AS i WHERE i.id = 10", nil, []*osmiav1.Column{{Name: "c", Type: "public.customer_id"}}, int64Rows(1), false)
+			cl.checkBoth(t, "SELECT CAST(1 AS customer_id) AS c", nil, []*osmiav1.Column{{Name: "c", Type: "public.customer_id"}}, int64Rows(1), false)
+			cl.checkBoth(t, "SELECT CAST(? AS customer_id) AS c", []*osmiav1.Value{int64Value(2)}, []*osmiav1.Column{{Name: "c", Type: "public.customer_id"}}, int64Rows(2), false)
+			cl.checkBoth(t, "SELECT CAST(? AS Nullable(customer_id)) AS c", []*osmiav1.Value{nullValue()}, []*osmiav1.Column{{Name: "c", Type: "Nullable(public.customer_id)"}}, []*osmiav1.Row{values(nullValue())}, false)
+			cl.checkBoth(t, "SELECT u.cid FROM unnest(?) AS u(cid customer_id)", []*osmiav1.Value{arrayValue(int64Value(1), int64Value(2))}, []*osmiav1.Column{{Name: "cid", Type: "public.customer_id"}}, int64Rows(1, 2), true)
 			cl.checkBoth(t, "SELECT customer, count(*) AS n FROM invoices GROUP BY customer", nil,
-				[]*osmiav1.Column{{Name: "customer", Type: "REF(public.customers)"}, {Name: "n", Type: "INT64"}},
+				[]*osmiav1.Column{{Name: "customer", Type: "public.customer_id"}, {Name: "n", Type: "INT64"}},
 				[]*osmiav1.Row{values(int64Value(1), int64Value(2)), values(int64Value(2), int64Value(1))}, false)
-			cl.checkBoth(t, "SELECT DISTINCT customer FROM invoices", nil, []*osmiav1.Column{{Name: "customer", Type: "REF(public.customers)"}}, int64Rows(1, 2), false)
+			cl.checkBoth(t, "SELECT DISTINCT customer FROM invoices", nil, []*osmiav1.Column{{Name: "customer", Type: "public.customer_id"}}, int64Rows(1, 2), false)
 			cl.batch(t,
 				sqlStep("UPDATE invoices SET customer = ? WHERE id = 10", int64Value(2)),
-				sqlStep("INSERT INTO invoices (id, customer, note) SELECT c.id + 100, c.id, NULL FROM customers AS c"),
+				sqlStep("INSERT INTO invoices (id, customer, note) SELECT CAST(CAST(c.id AS INT64) + 100 AS invoice_id), c.id, NULL FROM customers AS c"),
 				sqlStep("UPDATE invoices SET customer = (SELECT c.id FROM customers AS c WHERE c.name = 'b') WHERE id = 12"),
 			)
 			cl.checkBoth(t, "SELECT id FROM invoices WHERE customer = 2", nil, ids, int64Rows(10, 11, 12, 102), false)
@@ -194,13 +198,13 @@ func TestARefIsAType(t *testing.T) {
 }
 
 // CREATE TABLE checks the target of each link: a table that does not exist
-// gives OBJECT_NOT_FOUND, and a target with a primary key of two columns,
-// a link of a table with TENANT KEY to a table without it and the other way,
-// a link to its own table that does not allow NULL, a REF inside another
-// type, and a generated REF column give INVALID_REQUEST. At most 64 link
-// columns point to one table, and the key of a link counts among the 64
-// indexes and unique constraints of its table: one more of either gives
-// INVALID_VALUE. A failed batch creates nothing.
+// gives OBJECT_NOT_FOUND, and a link whose column count or types do not match
+// the target primary key, a link of a table with TENANT KEY to a table without
+// it and the other way, and a link to its own table that does not allow NULL
+// give INVALID_REQUEST. At most 64 links point to one table, and the
+// auto-index of a link counts among the 64 indexes and unique constraints of
+// its table: one more of either gives INVALID_VALUE. A failed batch creates
+// nothing.
 func TestCreateTableChecksItsLinks(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -221,51 +225,54 @@ func TestCreateTableChecksItsLinks(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"CREATE TABLE x (id INT64, c REF(nope), PRIMARY KEY (id))", missingTable("nope")},
-				{"CREATE TABLE x (id INT64, c REF(billing.customers), PRIMARY KEY (id))", schemaFailure(connect.CodeNotFound, "OBJECT_NOT_FOUND", "billing")},
-				{"CREATE TABLE x (id INT64, c REF(pairs), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (id INT64, c REF(accounts), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (tenant_id STRING, id INT64, c REF(customers), TENANT KEY (tenant_id), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (id INT64, parent REF(x), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (id REF(x), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (a INT64, b INT64, parent Nullable(REF(x)), PRIMARY KEY (a, b))", invalid},
-				{"CREATE TABLE x (id INT64, cs Array(REF(customers)), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (id INT64, st Struct(c REF(customers)), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (id INT64, c REF(customers) AS (id) STORED, PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (id INT64, c REF(system.tables), PRIMARY KEY (id))", invalid},
-				{"CREATE TABLE x (id INT64, c REF(customers) DEFAULT 1 + 1, PRIMARY KEY (id))", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "51"}}},
-				{"CREATE TABLE x (id INT64" + refColumns(65, "customers") + ", PRIMARY KEY (id))", invalidValue},
-				{"CREATE TABLE x (id INT64" + refColumns(64, "customers") + ", n INT64, PRIMARY KEY (id), UNIQUE (n))", invalidValue},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO nope)", missingTable("nope")},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO billing.customers)", schemaFailure(connect.CodeNotFound, "OBJECT_NOT_FOUND", "billing")},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO pairs)", invalid},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO accounts)", invalid},
+				{"CREATE TABLE x (tenant_id STRING, id INT64, c INT64, TENANT KEY (tenant_id), PRIMARY KEY (id), LINK c_link (c) TO customers)", invalid},
+				{"CREATE TABLE x (id INT64, parent INT64, PRIMARY KEY (id), LINK p_link (parent) TO x)", invalid},
+				{"CREATE TABLE x (id INT64, PRIMARY KEY (id), LINK p_link (id) TO x)", invalid},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO system.tables)", invalid},
+				{"CREATE TABLE x (id INT64" + linkColumns(65, "customers") + ", PRIMARY KEY (id)" + linkDecls(65, "customers") + ")", invalidValue},
+				{"CREATE TABLE x (id INT64" + linkColumns(64, "customers") + ", n INT64, PRIMARY KEY (id), UNIQUE (n)" + linkDecls(64, "customers") + ")", invalidValue},
 			} {
 				cl.execDDLFails(t, tc.want, sqlStep(tc.sql))
 			}
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM x"})
 			checkFailure(t, "Query of a table that the failed batches created", got, missingTable("x"))
 
-			cl.execDDL(t, sqlStep("CREATE TABLE x (id INT64"+refColumns(64, "customers")+", PRIMARY KEY (id))"))
-			cl.execDDLFails(t, invalidValue, sqlStep("CREATE TABLE y (id INT64, c REF(customers), PRIMARY KEY (id))"))
-			cl.execDDL(t, sqlStep("DROP TABLE x"), sqlStep("CREATE TABLE y (id INT64, c REF(customers), PRIMARY KEY (id))"))
-			cl.execDDL(t, sqlStep("CREATE TABLE z (id INT64, parent Nullable(REF(z)), c REF(public.customers), PRIMARY KEY (id))"))
-			cl.execDDL(t, sqlStep("CREATE TABLE d (id INT64, c REF(customers) DEFAULT 1, PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE x (id INT64"+linkColumns(64, "customers")+", PRIMARY KEY (id)"+linkDecls(64, "customers")+")"))
+			cl.execDDLFails(t, invalidValue, sqlStep("CREATE TABLE y (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO customers)"))
+			cl.execDDL(t, sqlStep("DROP TABLE x"), sqlStep("CREATE TABLE y (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO customers)"))
+			cl.execDDL(t, sqlStep("CREATE TABLE z (id INT64, parent Nullable(INT64), c INT64, PRIMARY KEY (id), LINK p_link (parent) TO z, LINK c_link (c) TO public.customers)"))
+			cl.execDDL(t, sqlStep("CREATE TABLE d (id INT64, c INT64 DEFAULT 1, PRIMARY KEY (id), LINK c_link (c) TO customers)"))
 			cl.batch(t, sqlStep("INSERT INTO customers (id, name) VALUES (1, 'a')"), sqlStep("INSERT INTO d (id) VALUES (1)"))
-			cl.fails(t, wantReferenceViolation("public.d", "c"), sqlStep("DELETE FROM d"), sqlStep("DELETE FROM customers"), sqlStep("INSERT INTO d (id) VALUES (2)"))
+			cl.fails(t, wantReferenceViolation("public.d", "c_link"), sqlStep("DELETE FROM d"), sqlStep("DELETE FROM customers"), sqlStep("INSERT INTO d (id) VALUES (2)"))
 			cl.checkBoth(t, "SELECT column_name, data_type FROM system.columns WHERE table_name = 'z'", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}, {Name: "data_type", Type: "STRING"}},
 				[]*osmiav1.Row{
 					values(stringValue("id"), stringValue("INT64")),
-					values(stringValue("parent"), stringValue("Nullable(REF(public.z))")),
-					values(stringValue("c"), stringValue("REF(public.customers)")),
+					values(stringValue("parent"), stringValue("Nullable(INT64)")),
+					values(stringValue("c"), stringValue("INT64")),
 				}, false)
 		},
 	})
 }
 
-// refColumns returns n columns of the type REF(<target>), each with a comma
-// in front.
-func refColumns(n int, target string) string {
+// linkColumns returns n INT64 column declarations, each with a comma in front.
+func linkColumns(n int, _ string) string {
 	var b strings.Builder
 	for i := range n {
-		fmt.Fprintf(&b, ", c%d REF(%s)", i, target)
+		fmt.Fprintf(&b, ", c%d INT64", i)
+	}
+	return b.String()
+}
+
+// linkDecls returns n LINK declarations to target, each with a comma in front.
+func linkDecls(n int, target string) string {
+	var b strings.Builder
+	for i := range n {
+		fmt.Fprintf(&b, ", LINK l%d (c%d) TO %s", i, i, target)
 	}
 	return b.String()
 }
@@ -286,21 +293,21 @@ func TestTheLinksOfATenantStayInIt(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE customers (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))",
-				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer REF(customers), TENANT KEY (tenant_id), PRIMARY KEY (id))",
+				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer INT64, TENANT KEY (tenant_id), PRIMARY KEY (id), LINK customer_link (customer) TO customers)",
 			)...)
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t2', 2)"), sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t2', 1)"))
-			missing := wantReferenceViolation("public.invoices", "customer")
+			missing := wantReferenceViolation("public.invoices", "customer_link")
 			cl.failsIn(t, "t1", missing, sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t1', 10, 2)"))
 			cl.failsIn(t, "t2", missing, sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 10, 3)"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t1', 10, 1)"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 10, 1)"), sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 11, 2)"))
-			cl.failsIn(t, "t1", wantLinked("invoices.customer"), sqlStep("DELETE FROM customers"))
+			cl.failsIn(t, "t1", wantLinked("invoices.customer_link"), sqlStep("DELETE FROM customers"))
 			cl.batchIn(t, "t2", sqlStep("DELETE FROM invoices WHERE id = 10"), sqlStep("DELETE FROM customers WHERE id = 1"))
-			cl.failsIn(t, "t1", wantLinked("invoices.customer"), sqlStep("DELETE FROM customers WHERE id = 1"))
+			cl.failsIn(t, "t1", wantLinked("invoices.customer_link"), sqlStep("DELETE FROM customers WHERE id = 1"))
 			cl.batchIn(t, "t1", sqlStep("PURGE TENANT 't1'"))
 			cl.checkQueryIn(t, "", "SELECT id, customer FROM invoices",
-				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "customer", Type: "REF(public.customers)"}},
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "customer", Type: "INT64"}},
 				[]*osmiav1.Row{values(int64Value(11), int64Value(2))}, false)
 			cl.checkQueryIn(t, "", "SELECT id FROM customers", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(2), false)
 		},
@@ -326,14 +333,14 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 			cl.execDDL(t, linkSteps(createLinkTables...)...)
 			cl.execDDL(t,
 				sqlStep("CREATE SCHEMA billing"),
-				sqlStep("CREATE TABLE billing.payments (id INT64, invoice REF(public.invoices), PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE billing.payments (id INT64, invoice invoice_id, PRIMARY KEY (id), LINK invoice_link (invoice) TO public.invoices)"),
 			)
 			cl.batch(t, linkSteps(
 				"INSERT INTO customers (id, name) VALUES (1, 'a')",
 				"INSERT INTO invoices (id, customer, note) VALUES (10, 1, NULL)",
 				"INSERT INTO employees (id, manager) VALUES (1, NULL), (2, 1)",
 			)...)
-			customers := wantLinked("invoices.customer")
+			customers := wantLinked("invoices.customer_link")
 			for _, sql := range []string{"DROP TABLE customers", "TRUNCATE TABLE customers", "DROP SCHEMA public CASCADE"} {
 				if sql == "DROP SCHEMA public CASCADE" {
 					cl.execDDLFails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep(sql))
@@ -345,7 +352,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 				}
 				cl.fails(t, customers, sqlStep(sql))
 			}
-			cl.execDDLFails(t, wantLinked("payments.invoice"), sqlStep("DROP TABLE invoice_lines"), sqlStep("DROP TABLE invoices"))
+			cl.execDDLFails(t, wantLinked("payments.invoice_link"), sqlStep("DROP TABLE invoice_lines"), sqlStep("DROP TABLE invoices"))
 			cl.fails(t, customers, linkSteps(
 				"TRUNCATE TABLE billing.payments",
 				"TRUNCATE TABLE invoice_lines",
@@ -353,7 +360,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 				"INSERT INTO invoices (id, customer, note) VALUES (11, 1, NULL)",
 				"TRUNCATE TABLE customers",
 			)...)
-			cl.fails(t, wantLinked("payments.invoice"), sqlStep("TRUNCATE TABLE invoice_lines"), sqlStep("TRUNCATE TABLE invoices"))
+			cl.fails(t, wantLinked("payments.invoice_link"), sqlStep("TRUNCATE TABLE invoice_lines"), sqlStep("TRUNCATE TABLE invoices"))
 			cl.batch(t, linkSteps(
 				"TRUNCATE TABLE employees",
 				"TRUNCATE TABLE billing.payments",
@@ -366,15 +373,15 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 			cl.execDDL(t, linkSteps(
 				"CREATE SCHEMA sales",
 				"CREATE TABLE sales.customers (id INT64, PRIMARY KEY (id))",
-				"CREATE TABLE sales.orders (id INT64, customer REF(sales.customers), PRIMARY KEY (id))",
-				"CREATE TABLE outside (id INT64, customer REF(sales.customers), PRIMARY KEY (id))",
+				"CREATE TABLE sales.orders (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO sales.customers)",
+				"CREATE TABLE outside (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO sales.customers)",
 			)...)
-			cl.execDDLFails(t, wantLinked("outside.customer"), sqlStep("DROP SCHEMA sales CASCADE"))
+			cl.execDDLFails(t, wantLinked("outside.customer_link"), sqlStep("DROP SCHEMA sales CASCADE"))
 			cl.execDDL(t, sqlStep("DROP TABLE outside"), sqlStep("DROP SCHEMA sales CASCADE"))
 
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE customers (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))",
-				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer REF(customers), TENANT KEY (tenant_id), PRIMARY KEY (id))",
+				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer INT64, TENANT KEY (tenant_id), PRIMARY KEY (id), LINK customer_link (customer) TO customers)",
 			)...)
 			cl.batchIn(t, "t1",
 				sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"),
@@ -385,7 +392,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 				sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 10, 1)"),
 			)
 			cl.batchIn(t, "t1", sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
-			cl.failsIn(t, "t2", wantLinked("invoices.customer"), sqlStep("TRUNCATE TABLE customers"))
+			cl.failsIn(t, "t2", wantLinked("invoices.customer_link"), sqlStep("TRUNCATE TABLE customers"))
 			cl.batchIn(t, "t2", sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"), sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t1', 10, 1)"),
 				sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
@@ -419,15 +426,15 @@ func TestExplainShowsTheKeysAndTheChecksOfLinks(t *testing.T) {
 				sql  string
 				want []*osmiav1.Row
 			}{
-				{"EXPLAIN SELECT * FROM invoices WHERE customer = 1", rows(keyRead("invoices", "REF", "customer", "customer"))},
+				{"EXPLAIN SELECT * FROM invoices WHERE customer = 1", rows(keyRead("invoices", "INDEX", "customer", "customer"))},
 				{"EXPLAIN SELECT * FROM invoice_lines WHERE invoice = 1", rows(readOf("invoice_lines", "invoice"))},
-				{"EXPLAIN SELECT * FROM employees WHERE manager = 1", rows(keyRead("employees", "REF", "manager", "manager"))},
+				{"EXPLAIN SELECT * FROM employees WHERE manager = 1", rows(keyRead("employees", "INDEX", "manager", "manager"))},
 				{"EXPLAIN INSERT INTO invoices (id, customer, note) VALUES (1, 1, NULL)", rows(check("customers", "PRIMARY_KEY", "", "id"))},
 				{"EXPLAIN UPDATE invoices SET note = 'n' WHERE id = 1", rows(readOf("invoices", "id"))},
 				{"EXPLAIN UPDATE invoices SET customer = 2 WHERE id = 1", rows(readOf("invoices", "id"), check("customers", "PRIMARY_KEY", "", "id"))},
-				{"EXPLAIN DELETE FROM customers WHERE id = 1", rows(readOf("customers", "id"), check("invoices", "REF", "customer", "customer"))},
+				{"EXPLAIN DELETE FROM customers WHERE id = 1", rows(readOf("customers", "id"), check("invoices", "INDEX", "customer", "customer"))},
 				{"EXPLAIN DELETE FROM invoices", rows(readOf("invoices"), check("invoice_lines", "PRIMARY_KEY", "", "invoice"))},
-				{"EXPLAIN UPDATE employees SET id = 3 WHERE id = 1", rows(readOf("employees", "id"), check("employees", "REF", "manager", "manager"))},
+				{"EXPLAIN UPDATE employees SET id = 3 WHERE id = 1", rows(readOf("employees", "id"), check("employees", "INDEX", "manager", "manager"))},
 			} {
 				cl.checkBoth(t, q.sql, nil, explainColumns, q.want, true)
 			}
@@ -473,7 +480,7 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 				}
 				cl.execDDL(t,
 					sqlStep("CREATE TABLE "+customers+" ("+tc.create+"id INT64, "+tenantKey+"PRIMARY KEY (id))"),
-					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer REF("+customers+"), "+tenantKey+"PRIMARY KEY (id))"),
+					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer INT64, "+tenantKey+"PRIMARY KEY (id), LINK customer_link (customer) TO "+customers+")"),
 				)
 				in := func(sqls ...string) *osmiav1.ExecuteTxRequest {
 					req := sqlBatch(sqls...)
@@ -492,7 +499,7 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 				got, _ := heldBatch(t, cl, control, in("DELETE FROM "+customers+" WHERE id = 1"), func() {
 					run("INSERT INTO " + invoices + cols("id, customer") + " VALUES (" + row("10, 1") + ")")
 				})
-				want := wantLinked(invoices + ".customer")
+				want := wantLinked(invoices + ".customer_link")
 				want.metadata["stepIndex"] = "0"
 				checkFailure(t, "a removal of a parent after an insert of its child", got, want)
 				if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {
@@ -503,7 +510,7 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 				got, _ = heldBatch(t, cl, control, in("INSERT INTO "+invoices+cols("id, customer")+" VALUES ("+row("11, 2")+")"), func() {
 					run("DELETE FROM " + customers + " WHERE id = 2")
 				})
-				want = wantReferenceViolation("public."+invoices, "customer")
+				want = wantReferenceViolation("public."+invoices, "customer_link")
 				want.metadata["stepIndex"] = "0"
 				checkFailure(t, "an insert of a child after a removal of its parent", got, want)
 				if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {
@@ -520,11 +527,11 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 				}
 				if tc.tenant != "" {
 					cl.checkIn(t, tc.tenant, "SELECT id, customer FROM "+invoices,
-						[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "customer", Type: "REF(public." + customers + ")"}},
+						[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "customer", Type: "INT64"}},
 						[]*osmiav1.Row{values(int64Value(10), int64Value(1)), values(int64Value(12), int64Value(1))}, false)
 				} else {
 					cl.checkBoth(t, "SELECT id, customer FROM "+invoices, nil,
-						[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "customer", Type: "REF(public." + customers + ")"}},
+						[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "customer", Type: "INT64"}},
 						[]*osmiav1.Row{values(int64Value(10), int64Value(1)), values(int64Value(12), int64Value(1))}, false)
 				}
 			}
@@ -549,10 +556,10 @@ func TestANewLinkChecksARemovalOnTheOldDefinition(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO customers (id) VALUES (1), (2)"))
 			before := batchTxCounts(t, s)
 			got, _ := heldBatch(t, cl, control, sqlBatch("DELETE FROM customers WHERE id = 1"), func() {
-				cl.execDDL(t, sqlStep("CREATE TABLE notes (id INT64, customer REF(customers), PRIMARY KEY (id))"))
+				cl.execDDL(t, sqlStep("CREATE TABLE notes (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers)"))
 				cl.batch(t, sqlStep("INSERT INTO notes (id, customer) VALUES (1, 1)"))
 			})
-			want := wantLinked("notes.customer")
+			want := wantLinked("notes.customer_link")
 			want.metadata["stepIndex"] = "0"
 			checkFailure(t, "a removal on the definition from before the new link", got, want)
 			if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {

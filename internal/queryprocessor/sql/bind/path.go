@@ -2,7 +2,7 @@ package bind
 
 import (
 	"fmt"
-	"strings"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -14,79 +14,52 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// The step .<column> after a value of a REF reads the row that the value
-// names, and returns its column. A chain of such steps from a link column
-// of a read of the statement is a path: e.manager.manager reads the
-// manager of the row of e, and then the manager of that row. Each prefix
-// of a chain that ends at a link is a Path of the statement, and the
-// statement has one Path for each name of a path and each read where it
-// begins, wherever the text writes it. The step to the column of the
-// primary key reads no row: the value of the REF is the key.
-//
-// A path begins at a link column of a relation: a table of FROM, a query of
-// WITH in FROM, or the table of an INSERT, an UPDATE, or a DELETE. A key of
-// GROUP BY that is such a column, or a path, begins it too, from the row of
-// a group. A REF that an expression computes, such as a subquery or
-// COALESCE, begins no path.
-//
-// A Path reads its rows through Env.Queries.Follow, which keeps the last
-// row of each Path: the expressions of one row that follow one Path read
-// its row once. In a statement that reads the rows of every tenant, the
-// value of the REF has the tenant ID of its row, and the read takes the row
-// of that tenant.
-
-// Path is a path of a statement: the read of the rows that the last link
-// of a chain of links names, from the rows of one read of the statement.
+// Path is a table-reading hop of a LINK path in a statement: the read of the
+// target row by primary key for one (origin relation, path name) pair.
 type Path struct {
 	// Index is the index of the path in the paths of its statement.
 	Index int
-	// Name is the path as EXPLAIN shows it: the name of the read where it
-	// begins, and the names of the links, such as e.manager.manager.
+	// Name is the path as EXPLAIN and TX_CONFLICT show it: the name/alias of
+	// the origin read followed by the LINK names, such as e.manager.manager.
 	Name string
-	// At is the offset of the read where the path begins: of its item of
-	// FROM, or 0 for the table of an INSERT, an UPDATE, or a DELETE. First
-	// is the offset of the first name in the text whose step reads the
-	// rows of the path.
+	// At is the offset of the origin read in the text of the statement: of its
+	// item of FROM, or 0 for the table of an INSERT, an UPDATE, or a DELETE.
+	// First is the offset of the first name in the text whose step reads the
+	// target table of this path.
 	At, First int
-	// Hops is the number of the links that the path follows.
+	// Hops is the number of table-reading hops up to and including this path.
 	Hops int
-	// Target is the table that the last link names, with the tenant ID of
-	// the transaction.
+	// Target is the table that the last LINK names, with the tenant ID of the
+	// transaction.
 	Target Table
-	// Link and Column are the name of the table, with its namespace, and
-	// the name of the column of the last link: the names of a
-	// REFERENCE_VIOLATION when the target has no row of the value.
-	Link, Column string
+	// OriginTable is the qualified name of the table owning the last LINK, and
+	// LinkName is the name of that LINK (used for REFERENCE_VIOLATION metadata).
+	OriginTable, LinkName string
 }
 
-// origin is where the value of an expression of a REF comes from, when a
-// path can begin there: a link column of a relation, or the end of a path
-// from one. A path that follows the value has the name name, and is
-// hops+1 links long. The offset at of the relation is the read where the
-// path begins.
-type origin struct {
-	rel  *relation
-	name string
-	hops int
-	// link and column name the link column of the value, as in Path.
-	link, column string
+// linkHandle represents a resolved LINK step in a path or projection, before a
+// target column, further LINK, or multi-field projection .(...) is chosen.
+// A linkHandle is not a value expression by itself.
+type linkHandle struct {
+	rel          *relation
+	relScope     *scope
+	relLevel     int
+	originTable  string
+	link         *catalog.Link
+	targetDef    *catalog.Table
+	targetSchema string
+	targetObject string
+	pathName     string
+	hops         int
+	keys         []*Expr
+	nullable     bool
+	tenantExpr   *Expr
+	at           int
 }
 
-// originOf returns the origin of the value of the column at pos of r, or
-// nil when no path begins there: the column is not a link, or r is no
-// table or query of WITH.
-func (r *relation) originOf(pos int) *origin {
-	c := r.columns[pos]
-	if _, ok := refOf(c.Type); !ok || r.link == "" {
-		return nil
-	}
-	return &origin{rel: r, name: r.name + "." + c.Name, link: r.link, column: c.Name}
-}
-
-// nesting returns the number of the levels of nesting around a step of a
-// path in the scope s, whose name is at the level of nesting depth: depth,
-// and the items of FROM of the query of each level, which are levels
-// around everything that the query holds.
+// nesting returns the number of levels of nesting around a step of a path in
+// the scope s, whose name is at the level of nesting depth: depth, plus the
+// items of FROM of the query of each enclosing level.
 func (s *scope) nesting(depth int) int {
 	for sc := s; sc != nil && sc.level != nil; sc = sc.parent {
 		depth += sc.level.items
@@ -94,131 +67,768 @@ func (s *scope) nesting(depth int) int {
 	return depth
 }
 
-// dot checks the step .name s after a value of the type t, whose origin is
-// from: the field of a Struct, or a step of a path through a REF. depth is
-// the level of nesting of the name. It returns the step, the type of the
-// value after it, and the origin of that value.
-func (b *binder) dot(t types.Type, from *origin, s syntax.Step, depth int, sc *scope) (foldStep, types.Type, *origin, error) {
-	if _, ok := refOf(t); !ok {
-		step, typ, err := fieldRule(b, t, s, sc)
-		return step, typ, nil, err
-	}
-	return b.follow(t, from, s, depth, sc)
+// bareLinkError returns INVALID_REQUEST when a LINK is used directly as a value
+// without following a column, further LINK, or multi-field projection .(...).
+func bareLinkError(h *linkHandle) error {
+	//msgcheck:allow the path name is made of table/alias and link names and the offset is a number
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s at the offset %d is not a value; follow it with .<column>, .<link>, or .(...)", h.pathName, h.at))
 }
 
-// follow checks the step .name s after a value of the REF type t, whose
-// origin is from. The column of the primary key of the target gives the
-// key, and reads no row. Another column of the target reads the row that
-// the value names, through a Path, and gives the value of the column. The
-// type of the column is the type of the result, or, after a Nullable REF,
-// the type that orNone gives, with the value that has nothing for NULL: a
-// NULL REF names no row. A name that is no column of the target fails
-// with OBJECT_NOT_FOUND. A path longer than the limit of the nesting fails
-// with INVALID_VALUE, as a statement that nests deeper does: a step counts
-// as a level, as an item of FROM does. The expressions that a table keeps
-// read no other row, so a step that reads a row fails there with
-// INVALID_REQUEST.
-func (b *binder) follow(t types.Type, from *origin, s syntax.Step, depth int, sc *scope) (foldStep, types.Type, *origin, error) {
-	r, _ := refOf(t)
-	def, schema, object, err := b.refTarget(r)
+// startLink resolves a table-level LINK lnk on relation rel (at scope defScope,
+// nesting level lvl) into a linkHandle. It enforces kept-expression rules,
+// table access checks, constituent column resolution (including GROUP BY), and
+// records UseLink.
+func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.Link, at int) (*linkHandle, error) {
+	if err := b.rule.path(at); err != nil {
+		return nil, err
+	}
+	targetDef, targetSchema, targetObject, err := b.linkTarget(lnk)
 	if err != nil {
-		return foldStep{}, types.Type{}, nil, err
+		return nil, err
 	}
+	targetFull := targetSchema + "." + targetObject
 	if b.rule == nil {
-		if err := b.checkTableAccess(def, schema+"."+object); err != nil {
-			return foldStep{}, types.Type{}, nil, err
+		if err := b.checkTableAccess(targetDef, targetFull); err != nil {
+			return nil, err
 		}
 	}
-	key, _ := def.ColumnIndex(def.PrimaryKey.Columns[0])
-	if def.Columns[key].Name == s.Name.Name {
-		b.rule.named(s.Name, nameUse{table: def.ID, column: def.Columns[key].ID})
-		typ := r.KeyType()
-		if t.Nullable() {
-			typ, _ = types.NullableOf(typ)
+	if rel.table != nil {
+		b.recordUsedLink(rel.table.ID, lnk.ID, rel.object, lnk.Name)
+	}
+	keys := make([]*Expr, len(lnk.Columns))
+	nullable := false
+	for i, colID := range lnk.Columns {
+		pos, ok := rel.table.ColumnIndex(colID)
+		if !ok {
+			return nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", lnk.Name, rel.table.ID, colID))
 		}
-		return foldStep{apply: func(v, _ types.Value, _ *Env) (types.Value, error) { return v, nil }}, typ, nil, nil
+		x, err := defScope.read(columnRef{rel: rel, pos: pos}, lvl, at)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = x
+		if rel.columns[pos].Type.Nullable() {
+			nullable = true
+		}
 	}
-	pos, found := def.ColumnIndexByName(s.Name.Name)
-	if !found {
-		return foldStep{}, types.Type{}, nil, notFound("column", object+"."+s.Name.Name)
+	originTable := rel.object
+	if rel.schema != "" {
+		originTable = rel.schema + "." + rel.object
 	}
-	if err := b.rule.path(s.At); err != nil {
-		return foldStep{}, types.Type{}, nil, err
+	return &linkHandle{
+		rel:          rel,
+		relScope:     defScope,
+		relLevel:     lvl,
+		originTable:  originTable,
+		link:         lnk,
+		targetDef:    targetDef,
+		targetSchema: targetSchema,
+		targetObject: targetObject,
+		pathName:     rel.name + "." + lnk.Name,
+		hops:         0,
+		keys:         keys,
+		nullable:     nullable,
+		at:           at,
+	}, nil
+}
+
+// resolveTenant returns the expression reading the origin row's tenant column
+// when a cross-tenant query traverses into a TENANT KEY target table, or nil
+// otherwise.
+func (b *binder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, error) {
+	if !target.EveryTenant() {
+		return nil, nil
 	}
-	if from == nil {
-		return foldStep{}, types.Type{}, nil, notBuilt("this server follows a link only from a link column of a table or of a query of WITH, such as t.<link column>.<column>, and from a key of GROUP BY that is such a column or a path")
+	if h.tenantExpr != nil {
+		return h.tenantExpr, nil
 	}
-	if sc.nesting(depth)+from.hops+1 > syntax.MaxDepth {
-		return foldStep{}, types.Type{}, nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
+	if h.rel.tenant <= 0 {
+		return nil, dberr.Internal(fmt.Errorf("the path %s reads the TENANT KEY table %s across tenants from a relation without a tenant column", h.pathName, target.Name))
 	}
-	p := b.path(from, b.pathTable(def, schema, object), s.At)
-	col := def.Columns[pos]
+	txExpr, err := h.relScope.read(columnRef{rel: h.rel, pos: h.rel.tenant - 1}, h.relLevel, at)
+	if err != nil {
+		return nil, err
+	}
+	h.tenantExpr = txExpr
+	return txExpr, nil
+}
+
+// followLinkStep advances a linkHandle h by one name: either a column on the
+// target table (returning an *Expr) or a further LINK on the target table
+// (returning the next *linkHandle).
+func (b *binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc *scope) (*Expr, *linkHandle, error) {
+	if pos, ok := h.targetDef.ColumnIndexByName(name.Name); ok {
+		x, err := b.linkColumn(h, pos, name.At, depth, sc)
+		return x, nil, err
+	}
+	if nextLnk, ok := h.targetDef.LinkByName(name.Name); ok {
+		nextH, err := b.stepLink(h, &nextLnk, name.At, depth, sc)
+		return nil, nextH, err
+	}
+	return nil, nil, notFound("column", h.targetObject+"."+name.Name)
+}
+
+// linkColumn resolves column pos of h.targetDef from linkHandle h.
+// Target primary key columns take the PK shortcut without reading the target
+// table, while still checking all constituent columns of a nullable link and
+// short-circuiting to NULL if any constituent column is NULL.
+func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr, error) {
+	col := h.targetDef.Columns[pos]
 	typ := col.Type
-	if t.Nullable() {
+	if h.nullable {
 		typ = orNone(typ)
 	}
-	var next *origin
-	if _, link := refOf(col.Type); link {
-		next = &origin{rel: from.rel, name: from.name + "." + col.Name, hops: from.hops + 1, link: schema + "." + object, column: col.Name}
-	}
-	// A link of the row names a row of the tenant of the row, which is the
-	// tenant of the value of the REF.
-	tagged := next != nil && p.Target.EveryTenant()
-	return foldStep{queries: true, apply: func(v, _ types.Value, env *Env) (types.Value, error) {
-		if v.IsNull() {
-			return types.NullOf(typ), nil
+	if pkIdx := slices.Index(h.targetDef.PrimaryKey.Columns, col.ID); pkIdx >= 0 {
+		keys := h.keys
+		if !h.nullable {
+			keyExpr := keys[pkIdx]
+			return newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
+				return keyExpr.eval(row, env)
+			}, keyExpr), nil
 		}
-		row, found, err := env.Queries.Follow(p, v)
+		return newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
+			var out types.Value
+			for i, k := range keys {
+				v, err := k.eval(row, env)
+				if err != nil {
+					return types.Value{}, err
+				}
+				if v.IsNull() {
+					return types.NullOf(typ), nil
+				}
+				if i == pkIdx {
+					out = v
+				}
+			}
+			return out, nil
+		}, keys...), nil
+	}
+	if sc.nesting(depth)+h.hops+1 > syntax.MaxDepth {
+		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
+	}
+	p := b.path(h, at)
+	tenantExpr, err := b.resolveTenant(h, p.Target, at)
+	if err != nil {
+		return nil, err
+	}
+	deps := slices.Clone(h.keys)
+	if tenantExpr != nil {
+		deps = append(deps, tenantExpr)
+	}
+	keys := h.keys
+	relName := h.rel.name
+	x := newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
+		keyVals := make([]types.Value, len(keys))
+		for i, k := range keys {
+			v, err := k.eval(row, env)
+			if err != nil {
+				return types.Value{}, err
+			}
+			if v.IsNull() {
+				return types.NullOf(typ), nil
+			}
+			keyVals[i] = v
+		}
+		tenantID, err := evalTenantID(tenantExpr, relName, row, env)
+		if err != nil {
+			return types.Value{}, err
+		}
+		targetRow, found, err := env.Queries.Follow(p, keyVals, tenantID)
 		switch {
 		case err != nil:
 			return types.Value{}, err
 		case !found:
 			return types.Value{}, missingTarget(p)
 		}
-		out := row[pos]
-		if id, ok := v.Tenant(); tagged && ok && !out.IsNull() {
-			out = out.InTenant(id)
+		return targetRow[pos], nil
+	}, deps...)
+	x.Queries = true
+	return x, nil
+}
+
+// stepLink advances linkHandle h through a further LINK nextLnk defined on
+// h.targetDef.
+func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc *scope) (*linkHandle, error) {
+	if err := b.rule.path(at); err != nil {
+		return nil, err
+	}
+	nextTargetDef, nextSchema, nextObject, err := b.linkTarget(nextLnk)
+	if err != nil {
+		return nil, err
+	}
+	nextFull := nextSchema + "." + nextObject
+	if b.rule == nil {
+		if err := b.checkTableAccess(nextTargetDef, nextFull); err != nil {
+			return nil, err
+		}
+	}
+	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetObject, nextLnk.Name)
+	nextKeys := make([]*Expr, len(nextLnk.Columns))
+	nextNullable := h.nullable
+	readH := false
+	for i, colID := range nextLnk.Columns {
+		pos, ok := h.targetDef.ColumnIndex(colID)
+		if !ok {
+			return nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", nextLnk.Name, h.targetDef.ID, colID))
+		}
+		if slices.Index(h.targetDef.PrimaryKey.Columns, colID) < 0 {
+			readH = true
+		}
+		x, err := b.linkColumn(h, pos, at, depth, sc)
+		if err != nil {
+			return nil, err
+		}
+		nextKeys[i] = x
+		if h.targetDef.Columns[pos].Type.Nullable() {
+			nextNullable = true
+		}
+	}
+	nextHops := h.hops
+	if readH {
+		nextHops++
+	}
+	return &linkHandle{
+		rel:          h.rel,
+		relScope:     h.relScope,
+		relLevel:     h.relLevel,
+		originTable:  h.targetSchema + "." + h.targetObject,
+		link:         nextLnk,
+		targetDef:    nextTargetDef,
+		targetSchema: nextSchema,
+		targetObject: nextObject,
+		pathName:     h.pathName + "." + nextLnk.Name,
+		hops:         nextHops,
+		keys:         nextKeys,
+		nullable:     nextNullable,
+		tenantExpr:   h.tenantExpr,
+		at:           at,
+	}, nil
+}
+
+// evalTenantID evaluates tenantExpr (when non-nil) and validates it as a
+// tenant ID string.
+func evalTenantID(tenantExpr *Expr, relName string, row []types.Value, env *Env) (string, error) {
+	if tenantExpr == nil {
+		return "", nil
+	}
+	tv, err := tenantExpr.eval(row, env)
+	if err != nil {
+		return "", err
+	}
+	id, err := tenant.Of(tv, "the tenant column of a row of "+relName)
+	if err != nil {
+		return "", err
+	}
+	s, _ := id.Get()
+	return s, nil
+}
+
+// projectLink compiles a multi-field projection h.(...) starting from a
+// linkHandle h. When h is nullable, an unset/NULL link short-circuits the whole
+// Struct to NULL without reading the target table. When all projected items
+// touch only target primary key columns, no target table read or Path is added.
+func (b *binder) projectLink(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (*Expr, error) {
+	compiled, err := b.compileLinkProject(h, items, at, depth, sc)
+	if err != nil {
+		return nil, err
+	}
+	deps := slices.Clone(h.keys)
+	if compiled.tenantExpr != nil {
+		deps = append(deps, compiled.tenantExpr)
+	}
+	keys := h.keys
+	x := newExpr(compiled.typ, func(row []types.Value, env *Env) (types.Value, error) {
+		keyVals := make([]types.Value, len(keys))
+		for i, k := range keys {
+			v, err := k.eval(row, env)
+			if err != nil {
+				return types.Value{}, err
+			}
+			if v.IsNull() {
+				return types.Null(), nil
+			}
+			keyVals[i] = v
+		}
+		return compiled.eval(keyVals, row, env)
+	}, deps...)
+	x.Queries = x.Queries || compiled.queries
+	return x, nil
+}
+
+// compiledLinkProject holds the compiled result of projecting a linkHandle
+// given its already-evaluated non-NULL key values.
+type compiledLinkProject struct {
+	typ        types.Type
+	eval       func(keyVals, row []types.Value, env *Env) (types.Value, error)
+	tenantExpr *Expr
+	queries    bool
+}
+
+// linkItemEval evaluates one field of a link projection given the link's
+// non-NULL keyVals and (if the projection reads the target table) its targetRow.
+type linkItemEval func(keyVals, targetRow, row []types.Value, env *Env) (types.Value, error)
+
+// compileLinkProject compiles items against linkHandle h. The returned eval
+// function expects keyVals to be non-NULL values matching h.keys.
+func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (compiledLinkProject, error) {
+	if len(items) > types.MaxFields {
+		return compiledLinkProject{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("a Struct has %d fields, more than the limit of %d", len(items), types.MaxFields))
+	}
+	fields := make([]types.Field, len(items))
+	evals := make([]linkItemEval, len(items))
+	seen := make(map[string]bool, len(items))
+	needsRow := false
+	firstReadAt := 0
+	anyQueries := false
+	var tenantExpr *Expr
+
+	recordRowRead := func(readAt int) {
+		if !needsRow {
+			needsRow = true
+			firstReadAt = readAt
+		} else {
+			firstReadAt = min(firstReadAt, readAt)
+		}
+	}
+
+	for i, item := range items {
+		fieldName := item.Parts[len(item.Parts)-1].Name
+		if item.Alias != nil {
+			fieldName = item.Alias.Name
+		}
+		if seen[fieldName] {
+			//msgcheck:allow the field name is a name in SQL and the offset is a number
+			return compiledLinkProject{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("two fields of the projection .(...) at the offset %d have the name %s; give one of them another name with AS", item.Parts[0].At, fieldName))
+		}
+		seen[fieldName] = true
+
+		ft, fn, itemNeedsRow, itemReadAt, itemQueries, itemTenant, err := b.compileLinkProjectItem(h, item, depth, sc)
+		if err != nil {
+			return compiledLinkProject{}, err
+		}
+		fields[i] = types.Field{Name: fieldName, Type: ft}
+		evals[i] = fn
+		if itemNeedsRow {
+			recordRowRead(itemReadAt)
+		}
+		anyQueries = anyQueries || itemQueries
+		if tenantExpr == nil && itemTenant != nil {
+			tenantExpr = itemTenant
+		}
+	}
+
+	st, err := types.StructOf(fields)
+	if err != nil {
+		return compiledLinkProject{}, err
+	}
+	outType := st
+	if h.nullable {
+		outType, err = types.NullableOf(st)
+		if err != nil {
+			return compiledLinkProject{}, err
+		}
+	}
+
+	var p *Path
+	if needsRow {
+		if sc.nesting(depth)+h.hops+1 > syntax.MaxDepth {
+			return compiledLinkProject{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
+		}
+		p = b.path(h, firstReadAt)
+		anyQueries = true
+		if tenantExpr == nil {
+			tenantExpr, err = b.resolveTenant(h, p.Target, firstReadAt)
+			if err != nil {
+				return compiledLinkProject{}, err
+			}
+		}
+	}
+
+	relName := h.rel.name
+	return compiledLinkProject{
+		typ:        outType,
+		tenantExpr: tenantExpr,
+		queries:    anyQueries,
+		eval: func(keyVals, row []types.Value, env *Env) (types.Value, error) {
+			var targetRow []types.Value
+			if p != nil {
+				tenantID, err := evalTenantID(tenantExpr, relName, row, env)
+				if err != nil {
+					return types.Value{}, err
+				}
+				var found bool
+				targetRow, found, err = env.Queries.Follow(p, keyVals, tenantID)
+				switch {
+				case err != nil:
+					return types.Value{}, err
+				case !found:
+					return types.Value{}, missingTarget(p)
+				}
+			}
+			vals := make([]types.Value, len(evals))
+			for i, fn := range evals {
+				v, err := fn(keyVals, targetRow, row, env)
+				if err != nil {
+					return types.Value{}, err
+				}
+				vals[i] = v
+			}
+			if err := env.Step(len(vals)); err != nil {
+				return types.Value{}, err
+			}
+			v := types.StructValue(vals)
+			if err := checkComputed(access.ValueMemorySize(v), "the projection .(...)", at); err != nil {
+				return types.Value{}, err
+			}
+			return v, nil
+		},
+	}, nil
+}
+
+// compileLinkProjectItem compiles one item inside h.(...), starting from the
+// guaranteed-non-NULL target table of h.
+func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, depth int, sc *scope) (
+	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, err error,
+) {
+	first := item.Parts[0]
+	if pos, ok := h.targetDef.ColumnIndexByName(first.Name); ok {
+		col := h.targetDef.Columns[pos]
+		colType := col.Type
+		var baseEval linkItemEval
+		if pkIdx := slices.Index(h.targetDef.PrimaryKey.Columns, col.ID); pkIdx >= 0 {
+			baseEval = func(keyVals, _, _ []types.Value, _ *Env) (types.Value, error) {
+				return keyVals[pkIdx], nil
+			}
+		} else {
+			needsRow, readAt = true, first.At
+			baseEval = func(_, targetRow, _ []types.Value, _ *Env) (types.Value, error) {
+				return targetRow[pos], nil
+			}
+		}
+		typ, fn, err = b.finishStructItem(colType, baseEval, item.Parts[1:], item.Items, item.Parts[len(item.Parts)-1].At)
+		return typ, fn, needsRow, readAt, false, nil, err
+	}
+	nextLnk, ok := h.targetDef.LinkByName(first.Name)
+	if !ok {
+		return types.Type{}, nil, false, 0, false, nil, notFound("column", h.targetObject+"."+first.Name)
+	}
+	// Resolve a nested link step inside h.(...), where h is guaranteed non-NULL.
+	return b.compileNestedLinkProjectItem(h, &nextLnk, item, depth, sc)
+}
+
+// compileNestedLinkProjectItem resolves a relative item inside h.(...) whose
+// first part names a LINK on h.targetDef.
+func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Link, item *syntax.ProjectItem, depth int, sc *scope) (
+	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, err error,
+) {
+	if err := b.rule.path(item.Parts[0].At); err != nil {
+		return types.Type{}, nil, false, 0, false, nil, err
+	}
+	nextTargetDef, nextSchema, nextObject, err := b.linkTarget(nextLnk)
+	if err != nil {
+		return types.Type{}, nil, false, 0, false, nil, err
+	}
+	if b.rule == nil {
+		if err := b.checkTableAccess(nextTargetDef, nextSchema+"."+nextObject); err != nil {
+			return types.Type{}, nil, false, 0, false, nil, err
+		}
+	}
+	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetObject, nextLnk.Name)
+
+	// Extract constituent columns of nextLnk from h's keyVals / targetRow.
+	keyGetters := make([]linkItemEval, len(nextLnk.Columns))
+	nextNullable := false
+	for i, colID := range nextLnk.Columns {
+		pos, ok := h.targetDef.ColumnIndex(colID)
+		if !ok {
+			return types.Type{}, nil, false, 0, false, nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", nextLnk.Name, h.targetDef.ID, colID))
+		}
+		if pkIdx := slices.Index(h.targetDef.PrimaryKey.Columns, colID); pkIdx >= 0 {
+			keyGetters[i] = func(keyVals, _, _ []types.Value, _ *Env) (types.Value, error) {
+				return keyVals[pkIdx], nil
+			}
+		} else {
+			if !needsRow {
+				needsRow, readAt = true, item.Parts[0].At
+			}
+			keyGetters[i] = func(_, targetRow, _ []types.Value, _ *Env) (types.Value, error) {
+				return targetRow[pos], nil
+			}
+		}
+		if h.targetDef.Columns[pos].Type.Nullable() {
+			nextNullable = true
+		}
+	}
+	nextHops := h.hops
+	if needsRow {
+		nextHops++
+	}
+	// Construct a child linkHandle whose keys are placeholders (never evaluated directly;
+	// keyVals come from keyGetters at runtime).
+	child := &linkHandle{
+		rel:          h.rel,
+		relScope:     h.relScope,
+		relLevel:     h.relLevel,
+		originTable:  h.targetSchema + "." + h.targetObject,
+		link:         nextLnk,
+		targetDef:    nextTargetDef,
+		targetSchema: nextSchema,
+		targetObject: nextObject,
+		pathName:     h.pathName + "." + nextLnk.Name,
+		hops:         nextHops,
+		nullable:     nextNullable,
+		tenantExpr:   h.tenantExpr,
+		at:           item.Parts[0].At,
+	}
+
+	restParts := item.Parts[1:]
+	if len(restParts) == 0 {
+		if len(item.Items) == 0 {
+			return types.Type{}, nil, false, 0, false, nil, bareLinkError(child)
+		}
+		compiled, err := b.compileLinkProject(child, item.Items, item.Parts[0].At, depth, sc)
+		if err != nil {
+			return types.Type{}, nil, false, 0, false, nil, err
+		}
+		return compiled.typ, func(keyVals, targetRow, row []types.Value, env *Env) (types.Value, error) {
+			nextKeyVals := make([]types.Value, len(keyGetters))
+			for i, g := range keyGetters {
+				v, err := g(keyVals, targetRow, row, env)
+				if err != nil {
+					return types.Value{}, err
+				}
+				if v.IsNull() {
+					return types.Null(), nil
+				}
+				nextKeyVals[i] = v
+			}
+			return compiled.eval(nextKeyVals, row, env)
+		}, needsRow, readAt, compiled.queries, compiled.tenantExpr, nil
+	}
+
+	// Continue traversing restParts (and optional item.Items) from child.
+	subItem := &syntax.ProjectItem{
+		Parts: restParts,
+		Items: item.Items,
+	}
+	ft, subEval, childNeedsRow, childReadAt, childQueries, childTenant, err := b.compileLinkProjectItem(child, subItem, depth, sc)
+	if err != nil {
+		return types.Type{}, nil, false, 0, false, nil, err
+	}
+	if child.nullable {
+		ft = orNone(ft)
+	}
+	var childPath *Path
+	if childNeedsRow {
+		if sc.nesting(depth)+child.hops+1 > syntax.MaxDepth {
+			return types.Type{}, nil, false, 0, false, nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
+		}
+		childPath = b.path(child, childReadAt)
+		childQueries = true
+		if childTenant == nil {
+			childTenant, err = b.resolveTenant(child, childPath.Target, childReadAt)
+			if err != nil {
+				return types.Type{}, nil, false, 0, false, nil, err
+			}
+		}
+	}
+	relName := child.rel.name
+	return ft, func(keyVals, targetRow, row []types.Value, env *Env) (types.Value, error) {
+		nextKeyVals := make([]types.Value, len(keyGetters))
+		for i, g := range keyGetters {
+			v, err := g(keyVals, targetRow, row, env)
+			if err != nil {
+				return types.Value{}, err
+			}
+			if v.IsNull() {
+				return types.NullOf(ft), nil
+			}
+			nextKeyVals[i] = v
+		}
+		var childRow []types.Value
+		if childPath != nil {
+			tenantID, err := evalTenantID(childTenant, relName, row, env)
+			if err != nil {
+				return types.Value{}, err
+			}
+			var found bool
+			childRow, found, err = env.Queries.Follow(childPath, nextKeyVals, tenantID)
+			switch {
+			case err != nil:
+				return types.Value{}, err
+			case !found:
+				return types.Value{}, missingTarget(childPath)
+			}
+		}
+		return subEval(nextKeyVals, childRow, row, env)
+	}, needsRow, readAt, childQueries, childTenant, nil
+}
+
+// finishStructItem applies remaining .field parts and an optional nested .(...)
+// projection to a value produced by baseEval of type baseType.
+func (b *binder) finishStructItem(baseType types.Type, baseEval linkItemEval, rest []*syntax.Ident, nested []*syntax.ProjectItem, nestedAt int) (types.Type, linkItemEval, error) {
+	typ := baseType
+	var getters []func(types.Value) types.Value
+	for _, name := range rest {
+		g, nextType, err := field(typ, name)
+		if err != nil {
+			return types.Type{}, nil, err
+		}
+		getters = append(getters, g)
+		typ = nextType
+	}
+	var projFn func(types.Value, *Env) (types.Value, error)
+	if len(nested) > 0 {
+		var err error
+		typ, projFn, err = compileStructProject(typ, nested, nestedAt)
+		if err != nil {
+			return types.Type{}, nil, err
+		}
+	}
+	if len(getters) == 0 && projFn == nil {
+		return typ, baseEval, nil
+	}
+	return typ, func(keyVals, targetRow, row []types.Value, env *Env) (types.Value, error) {
+		v, err := baseEval(keyVals, targetRow, row, env)
+		if err != nil {
+			return types.Value{}, err
+		}
+		for _, g := range getters {
+			v = g(v)
+		}
+		if projFn != nil {
+			return projFn(v, env)
+		}
+		return v, nil
+	}, nil
+}
+
+// compileStructProject compiles items against a Struct or Nullable(Struct) type t.
+// If t is Nullable(Struct(...)), a NULL input short-circuits to NULL and the
+// result type is Nullable(Struct(...)).
+func compileStructProject(t types.Type, items []*syntax.ProjectItem, at int) (types.Type, func(types.Value, *Env) (types.Value, error), error) {
+	if t.Kind() != types.Struct {
+		return types.Type{}, nil, mismatch(at, fmt.Sprintf("the projection .(...) takes a LINK path or a Struct, and its operand has the type %s", t))
+	}
+	if len(items) > types.MaxFields {
+		return types.Type{}, nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("a Struct has %d fields, more than the limit of %d", len(items), types.MaxFields))
+	}
+	nullable := t.Nullable()
+	base := t.NonNull()
+
+	fields := make([]types.Field, len(items))
+	evals := make([]func(types.Value, *Env) (types.Value, error), len(items))
+	seen := make(map[string]bool, len(items))
+	for i, item := range items {
+		fieldName := item.Parts[len(item.Parts)-1].Name
+		if item.Alias != nil {
+			fieldName = item.Alias.Name
+		}
+		if seen[fieldName] {
+			//msgcheck:allow the field name is a name in SQL and the offset is a number
+			return types.Type{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("two fields of the projection .(...) at the offset %d have the name %s; give one of them another name with AS", item.Parts[0].At, fieldName))
+		}
+		seen[fieldName] = true
+
+		ft, fn, err := compileStructProjectItem(base, item)
+		if err != nil {
+			return types.Type{}, nil, err
+		}
+		fields[i] = types.Field{Name: fieldName, Type: ft}
+		evals[i] = fn
+	}
+	st, err := types.StructOf(fields)
+	if err != nil {
+		return types.Type{}, nil, err
+	}
+	outType := st
+	if nullable {
+		outType, err = types.NullableOf(st)
+		if err != nil {
+			return types.Type{}, nil, err
+		}
+	}
+	return outType, func(v types.Value, env *Env) (types.Value, error) {
+		if v.IsNull() {
+			return types.Null(), nil
+		}
+		vals := make([]types.Value, len(evals))
+		for i, fn := range evals {
+			fv, err := fn(v, env)
+			if err != nil {
+				return types.Value{}, err
+			}
+			vals[i] = fv
+		}
+		if err := env.Step(len(vals)); err != nil {
+			return types.Value{}, err
+		}
+		out := types.StructValue(vals)
+		if err := checkComputed(access.ValueMemorySize(out), "the projection .(...)", at); err != nil {
+			return types.Value{}, err
 		}
 		return out, nil
-	}}, typ, next, nil
+	}, nil
+}
+
+// compileStructProjectItem compiles one item inside a non-NULL Struct projection.
+func compileStructProjectItem(base types.Type, item *syntax.ProjectItem) (types.Type, func(types.Value, *Env) (types.Value, error), error) {
+	typ := base
+	getters := make([]func(types.Value) types.Value, len(item.Parts))
+	for i, name := range item.Parts {
+		g, nextType, err := field(typ, name)
+		if err != nil {
+			return types.Type{}, nil, err
+		}
+		getters[i] = g
+		typ = nextType
+	}
+	var projFn func(types.Value, *Env) (types.Value, error)
+	if len(item.Items) > 0 {
+		var err error
+		typ, projFn, err = compileStructProject(typ, item.Items, item.Parts[len(item.Parts)-1].At)
+		if err != nil {
+			return types.Type{}, nil, err
+		}
+	}
+	return typ, func(v types.Value, env *Env) (types.Value, error) {
+		for _, g := range getters {
+			v = g(v)
+		}
+		if projFn != nil {
+			return projFn(v, env)
+		}
+		return v, nil
+	}, nil
 }
 
 // missingTarget returns the REFERENCE_VIOLATION error of the path p, whose
-// target has no row of the value of its last link. The checks of a
-// statement keep each link to a row that exists at the end of the
-// statement, so a path finds no row only in a statement that writes: in
-// RETURNING, after the statement removed the row, and in an INSERT ...
-// VALUES, before a later row of VALUES inserts it.
+// target has no row of the value of its last LINK.
 func missingTarget(p *Path) error {
-	//msgcheck:allow the message and the metadata hold the names of a path, of tables, and of a column, which the rule allows
-	return dberr.New(reasons.ReferenceViolation, fmt.Sprintf("the path %s reads the row of the table %s that the column %s of the table %s names, and the statement has no such row at this point: it removed the row, or did not write it yet", p.Name, p.Target.Name, p.Column, p.Link),
+	//msgcheck:allow the message and the metadata hold the names of a path, of tables, and of a link, which the rule allows
+	return dberr.New(reasons.ReferenceViolation, fmt.Sprintf("the path %s reads the row of the table %s that the link %s of the table %s names, and the statement has no such row at this point: it removed the row, or did not write it yet", p.Name, p.Target.Name, p.LinkName, p.OriginTable),
 		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataTable, p.Link),
-		//msgcheck:allow the name of a column is allowed in an error
-		dberr.Field(reasons.MetadataColumn, p.Column))
+		dberr.Field(reasons.MetadataTable, p.OriginTable),
+		//msgcheck:allow the name of a link is allowed in an error
+		dberr.Field(reasons.MetadataLink, p.LinkName))
 }
 
-// refTarget returns the definition of the target of the REF type r, and the
-// names of its namespace and of the table. In an expression that a table
-// keeps, a link to the table itself names the definition of the rule: the
-// table that CREATE TABLE makes has no ID yet and is in no catalog, and
-// its links to itself name the ID 0, as the definition does.
-func (b *binder) refTarget(r types.Type) (*catalog.Table, string, string, error) {
-	target := r.Target()
-	def, err := b.refDefinition(catalog.ObjectID(target.ID))
+// linkTarget returns the definition of the target table of lnk, and the names
+// of its namespace and of the table.
+func (b *binder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, string, error) {
+	def, err := b.linkDefinition(lnk.TargetTable)
 	if err != nil {
 		return nil, "", "", err
 	}
-	schema, object := catalog.PublicName, target.Name
-	if i := strings.LastIndexByte(target.Name, '.'); i >= 0 {
-		schema, object = target.Name[:i], target.Name[i+1:]
+	schema := lnk.TargetSchema
+	if schema == "" {
+		schema = catalog.PublicName
 	}
-	return def, schema, object, nil
+	return def, schema, lnk.TargetName, nil
 }
 
-// refDefinition returns the definition of the table id, the target of a
-// REF.
-func (b *binder) refDefinition(id catalog.ObjectID) (*catalog.Table, error) {
+// linkDefinition returns the definition of the target table id of a LINK.
+func (b *binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 	if b.rule != nil && b.rule.table.ID == id {
 		return b.rule.table, nil
 	}
@@ -228,7 +838,7 @@ func (b *binder) refDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 	}
 	def, ok := d.(*catalog.Table)
 	if !found || !ok {
-		return nil, fmt.Errorf("the table %d, which a REF names, has no definition", id)
+		return nil, dberr.Internal(fmt.Errorf("the table %d, which a LINK names, has no definition", id))
 	}
 	return def, nil
 }
@@ -243,20 +853,25 @@ func (b *binder) pathTable(def *catalog.Table, schema, object string) Table {
 	return Table{Table: access.Table{Def: def, Name: schema + "." + object, Tenant: tn}.Prepare(), Schema: schema, Object: object, As: object}
 }
 
-// path returns the Path of the statement that follows the value of the
-// origin from, and reads the table target. at is the offset of the name
-// that follows it. A path of the same name from the same read is the same
-// Path: the clauses of an INSERT, an UPDATE, or a DELETE, such as WHERE and
-// RETURNING, read its table through scopes of their own, and the read is
-// one.
-func (b *binder) path(from *origin, target Table, at int) *Path {
+// path returns the deduplicated Path of the statement for linkHandle h,
+// updating First to the earliest SQL offset that reads h's target table.
+func (b *binder) path(h *linkHandle, at int) *Path {
 	for _, p := range b.paths {
-		if p.At == from.rel.at && p.Name == from.name {
+		if p.At == h.rel.at && p.Name == h.pathName {
 			p.First = min(p.First, at)
 			return p
 		}
 	}
-	p := &Path{Index: len(b.paths), Name: from.name, At: from.rel.at, First: at, Hops: from.hops + 1, Target: target, Link: from.link, Column: from.column}
+	p := &Path{
+		Index:       len(b.paths),
+		Name:        h.pathName,
+		At:          h.rel.at,
+		First:       at,
+		Hops:        h.hops + 1,
+		Target:      b.pathTable(h.targetDef, h.targetSchema, h.targetObject),
+		OriginTable: h.originTable,
+		LinkName:    h.link.Name,
+	}
 	b.paths = append(b.paths, p)
 	return p
 }

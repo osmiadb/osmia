@@ -49,13 +49,6 @@ func checkReads(p Plan) []Read {
 	})
 	var reads []Read
 	if writes {
-		for i := range t.Links.Targets {
-			target := &t.Links.Targets[i]
-			if updateTargets != nil && !setsTenant && !slices.Contains(updateTargets, target.Column) {
-				continue
-			}
-			reads = append(reads, Read{ObjectType: "TABLE", ReadName: target.ReadName(), Check: true})
-		}
 		for i := range t.Links.TableTargets {
 			target := &t.Links.TableTargets[i]
 			if updateTargets != nil && !setsTenant && !slices.ContainsFunc(target.Columns, func(pos int) bool { return slices.Contains(updateTargets, pos) }) {
@@ -65,9 +58,6 @@ func checkReads(p Plan) []Read {
 		}
 	}
 	if removes {
-		for i := range t.Links.Incoming {
-			reads = append(reads, Read{ObjectType: "TABLE", ReadName: t.Links.Incoming[i].ReadName(), Check: true})
-		}
 		for i := range t.Links.TableIncoming {
 			for _, rn := range t.Links.TableIncoming[i].ReadNames() {
 				reads = append(reads, Read{ObjectType: "TABLE", ReadName: rn, Check: true})

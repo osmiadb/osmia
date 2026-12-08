@@ -51,10 +51,10 @@ func (c *ddlCatalog) create(t *testing.T, sql string) {
 	ct := st.(*CreateTable)
 	c.next++
 	ct.Def.SetID(c.next)
-	for _, col := range ct.Def.Columns {
-		if col.IsLink() && col.Type.Target().ID != uint64(c.next) {
-			target := c.byID(catalog.ObjectID(col.Type.Target().ID))
-			target.AddIncomingLink(catalog.IncomingLink{Table: c.next, Column: col.ID, TableName: ct.Full})
+	for _, lnk := range ct.Def.Links {
+		if lnk.TargetTable != c.next {
+			target := c.byID(lnk.TargetTable)
+			target.AddIncomingTableLink(catalog.IncomingTableLink{Table: c.next, Link: lnk.ID, TableName: ct.Full, LinkName: lnk.Name})
 		}
 	}
 	c.tables[ct.Name] = ct.Def
@@ -146,13 +146,12 @@ func failsWith(t *testing.T, what string, err error, want reasons.Error, meta ma
 
 // SET DATA TYPE ends at once for each change that keeps the stored bytes:
 // NULL allowed, more digits of a DECIMAL with its scale, another time zone,
-// a REF to the type of its key, and a change of several of them. A change
-// that allows NULL keeps the IDs of the fields. Each other change fails with
-// INVALID_REQUEST, and so does IN BACKGROUND.
+// and a change of several of them. A change that allows NULL keeps the IDs of
+// the fields. Each other change fails with INVALID_REQUEST, and so does IN
+// BACKGROUND.
 func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 	c := newDDL(t,
-		"CREATE TABLE parents (id INT64, PRIMARY KEY (id))",
-		"CREATE TABLE t (id INT64, d DECIMAL(12, 2), at TIMESTAMP('Asia/Tokyo'), s STRUCT(a INT64, b STRING), p REF(parents), q Nullable(REF(parents)), PRIMARY KEY (id))")
+		"CREATE TABLE t (id INT64, d DECIMAL(12, 2), at TIMESTAMP('Asia/Tokyo'), s STRUCT(a INT64, b STRING), PRIMARY KEY (id))")
 	for _, tc := range []struct {
 		sql, column, want string
 	}{
@@ -163,9 +162,6 @@ func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 		{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP", "at", "TIMESTAMP"},
 		{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP('Europe/Paris'))", "at", "Nullable(TIMESTAMP('Europe/Paris'))"},
 		{"ALTER TABLE t ALTER COLUMN s SET DATA TYPE Nullable(STRUCT(a INT64, b STRING))", "s", "Nullable(Struct(a INT64, b STRING))"},
-		{"ALTER TABLE t ALTER COLUMN p SET DATA TYPE INT64", "p", "INT64"},
-		{"ALTER TABLE t ALTER COLUMN p SET DATA TYPE Nullable(INT64)", "p", "Nullable(INT64)"},
-		{"ALTER TABLE t ALTER COLUMN q SET DATA TYPE Nullable(INT64)", "q", "Nullable(INT64)"},
 	} {
 		a, err := c.alter(t, tc.sql)
 		if err != nil {
@@ -192,11 +188,8 @@ func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 		"ALTER TABLE t ALTER COLUMN id SET DATA TYPE UINT64",
 		"ALTER TABLE t ALTER COLUMN s SET DATA TYPE STRUCT(a INT64, b STRING, c STRING)",
 		"ALTER TABLE t ALTER COLUMN s SET DATA TYPE STRUCT(a INT64, b Nullable(STRING))",
-		"ALTER TABLE t ALTER COLUMN p SET DATA TYPE STRING",
-		"ALTER TABLE t ALTER COLUMN p SET DATA TYPE REF(t)",
 		"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(18, 2) IN BACKGROUND",
 		"ALTER TABLE t ALTER COLUMN id SET DATA TYPE Nullable(INT64)",
-		"ALTER TABLE t ALTER COLUMN s SET DATA TYPE Array(REF(parents))",
 	} {
 		_, err := c.alter(t, sql)
 		failsWith(t, sql, err, reasons.InvalidRequest, nil)
@@ -232,63 +225,31 @@ func TestSetDataTypeKeepsTheColumnsThatHoldNoNull(t *testing.T) {
 	}
 }
 
-// A REF that turns into the type of its key loses its key, and its target
-// no longer lists it; the other link of the same table to that target
-// stays. A REF of a table to itself leaves its own list.
-func TestSetDataTypeRemovesTheLinkOfARef(t *testing.T) {
-	c := newDDL(t,
-		"CREATE TABLE parents (id INT64, PRIMARY KEY (id))",
-		"CREATE TABLE t (id INT64, p REF(parents), q Nullable(REF(parents)), up Nullable(REF(t)), PRIMARY KEY (id))")
-	p, q := c.column(t, "t", "p"), c.column(t, "t", "q")
-	a := c.apply(t, "ALTER TABLE t ALTER COLUMN p SET DATA TYPE INT64")
-	if _, has := a.Def.RefKeyOf(p.ID); has || len(a.Def.RefKeys) != 2 {
-		t.Errorf("the keys of the REF columns are %+v, want those of q and up", a.Def.RefKeys)
-	}
-	if len(a.Peers) != 1 || a.Peers[0].Name != "public.parents" {
-		t.Fatalf("the statement writes %+v, want the definition of parents", a.Peers)
-	}
-	if got, want := c.tables["parents"].IncomingLinks, []catalog.IncomingLink{{Table: a.Def.ID, Column: q.ID, TableName: "public.t"}}; !slices.Equal(got, want) {
-		t.Errorf("the links to parents are %+v, want %+v", got, want)
-	}
-	a = c.apply(t, "ALTER TABLE t ALTER COLUMN up SET DATA TYPE Nullable(INT64)")
-	if len(a.Peers) != 0 || len(a.Def.IncomingLinks) != 0 {
-		t.Errorf("the links to t are %+v with the peers %+v, want none", a.Def.IncomingLinks, a.Peers)
-	}
-}
-
-// The column of the primary key that a REF points to keeps its type: a
-// change fails with DEPENDENTS_EXIST that names the REF, also when the key
-// is a REF that turns into the type of its own key.
-func TestSetDataTypeKeepsTheKeyThatARefPointsTo(t *testing.T) {
+// The column of the primary key that a LINK points to keeps its type: a
+// change fails with DEPENDENTS_EXIST that names the LINK.
+func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 	c := newDDL(t,
 		"CREATE TABLE parents (id DECIMAL(12, 2), at TIMESTAMP, PRIMARY KEY (id))",
-		"CREATE TABLE kids (id INT64, parent REF(parents), PRIMARY KEY (id))",
-		"CREATE TABLE heirs (id REF(parents), PRIMARY KEY (id))",
-		"CREATE TABLE wills (id INT64, heir REF(heirs), PRIMARY KEY (id))")
-	meta := map[string]string{"objectType": "column", "objectName": "kids.parent"}
+		"CREATE TABLE kids (id INT64, parent_id DECIMAL(12, 2), PRIMARY KEY (id), LINK parent (parent_id) TO parents)")
+	meta := map[string]string{"objectType": "link", "objectName": "kids.parent"}
 	_, err := c.alter(t, "ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(18, 2)")
 	failsWith(t, "a wider key", err, reasons.DependentsExist, meta)
-	_, err = c.alter(t, "ALTER TABLE heirs ALTER COLUMN id SET DATA TYPE DECIMAL(12, 2)")
-	failsWith(t, "a key REF that turns into the type of its key", err, reasons.DependentsExist, map[string]string{"objectType": "column", "objectName": "wills.heir"})
 	if _, err := c.alter(t, "ALTER TABLE parents ALTER COLUMN at SET DATA TYPE TIMESTAMP('Asia/Tokyo')"); err != nil {
 		t.Errorf("another column of the table: %v", err)
 	}
 }
 
 // After a change, each DEFAULT, generated column, and CHECK constraint
-// binds again, and each index takes the new type: the first that does not
-// fails with DEPENDENTS_EXIST that names it.
+// binds again: the first that does not fails with DEPENDENTS_EXIST that names it.
 func TestSetDataTypeFailsWhenADependentBreaks(t *testing.T) {
-	c := newDDL(t, "CREATE TABLE parents (id INT64, PRIMARY KEY (id))")
-	c.create(t, "CREATE TABLE t (id INT64, n Nullable(INT64) DEFAULT NULL, k INT64, g INT64 AS (k * 2) STORED, at TIMESTAMP('Asia/Tokyo'), j INT64, PRIMARY KEY (id), INDEX (j), CHECK (at > '2026-01-01T00:00:00'))")
+	c := newDDL(t)
+	c.create(t, "CREATE TABLE t (id INT64, n Nullable(INT64) DEFAULT NULL, at TIMESTAMP('Asia/Tokyo'), PRIMARY KEY (id), CHECK (at > '2026-01-01T00:00:00'))")
 	for _, tc := range []struct {
 		sql  string
 		meta map[string]string
 	}{
 		{"ALTER TABLE t ALTER COLUMN n SET DATA TYPE INT64", map[string]string{"objectType": "column", "objectName": "t.n"}},
-		{"ALTER TABLE t ALTER COLUMN k SET DATA TYPE REF(parents)", map[string]string{"objectType": "column", "objectName": "t.g"}},
 		{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP", map[string]string{"objectType": "constraint", "objectName": "t._at_check"}},
-		{"ALTER TABLE t ALTER COLUMN j SET DATA TYPE REF(parents)", map[string]string{"objectType": "index", "objectName": "t.j"}},
 	} {
 		_, err := c.alter(t, tc.sql)
 		failsWith(t, tc.sql, err, reasons.DependentsExist, tc.meta)
@@ -473,7 +434,6 @@ func TestTheFieldActionsKeepTheRulesOfTheFields(t *testing.T) {
 		{"ALTER TABLE t ALTER COLUMN s ADD FIELD \"Bad Name\" Nullable(INT64)", reasons.InvalidValue},
 		{"ALTER TABLE t ALTER COLUMN s ADD FIELD nope.b Nullable(INT64)", reasons.InvalidRequest},
 		{"ALTER TABLE t ALTER COLUMN n ADD FIELD b Nullable(INT64)", reasons.InvalidRequest},
-		{"ALTER TABLE t ALTER COLUMN s ADD FIELD r Nullable(REF(t))", reasons.InvalidRequest},
 		{"ALTER TABLE t ALTER COLUMN full ADD FIELD more Nullable(INT64)", reasons.InvalidValue},
 		{"ALTER TABLE t ALTER COLUMN deep ADD FIELD " + inner + " Nullable(STRUCT(x INT64))", reasons.InvalidValue},
 		{"ALTER TABLE t ALTER COLUMN s DROP FIELD a", reasons.InvalidRequest},
@@ -563,7 +523,7 @@ func TestTheFieldActionsFailWhenADependentBreaks(t *testing.T) {
 
 // On a table that the transaction created, the actions that run in the
 // background on a table that exists end at once in place: ADD INDEX, ADD
-// UNIQUE, ADD CHECK, REBUILD INDEX, REBUILD CONSTRAINT, NOT NULL, and REF.
+// UNIQUE, ADD CHECK, REBUILD INDEX, REBUILD CONSTRAINT, NOT NULL, and ADD LINK.
 // On a table that exists they need IN BACKGROUND, which this server does
 // not run. IN BACKGROUND on a table that the transaction created fails with
 // INVALID_REQUEST.
@@ -586,9 +546,10 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 		{"REBUILD INDEX (n)", func(def *catalog.Table) bool { return def.Indexes[0].KeyVersion == catalog.NewEntryKeyVersion }},
 		{"REBUILD CONSTRAINT u", func(def *catalog.Table) bool { return def.Uniques[0].KeyVersion == catalog.NewEntryKeyVersion }},
 		{"ALTER COLUMN n SET DATA TYPE INT64", func(def *catalog.Table) bool { return !def.Columns[1].Type.Nullable() }},
-		{"ALTER COLUMN k SET DATA TYPE REF(parents)", func(def *catalog.Table) bool {
-			k, ok := def.RefKeyOf(3)
-			return def.Columns[2].IsLink() && ok && k.ID == def.MaxIndexID
+		{"ADD LINK parent (k) TO parents", func(def *catalog.Table) bool {
+			_, hasLnk := def.LinkByName("parent")
+			ix, hasIdx := def.IndexOf(3)
+			return hasLnk && hasIdx && ix.ID == def.MaxIndexID
 		}},
 	} {
 		a, err := c.alter(t, "ALTER TABLE t "+tc.action)
@@ -619,9 +580,9 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 		{"REBUILD CONSTRAINT nope", reasons.ObjectNotFound, map[string]string{"objectType": "constraint", "objectName": "t.nope"}},
 		{"REBUILD CONSTRAINT positive", reasons.InvalidRequest, nil},
 		{"REBUILD CONSTRAINT _pkey", reasons.InvalidRequest, nil},
-		{"ALTER COLUMN id SET DATA TYPE REF(parents)", reasons.Error{}, nil},
-		{"ALTER COLUMN k SET DATA TYPE REF(nowhere)", reasons.ObjectNotFound, nil},
-		{"ALTER COLUMN k SET DATA TYPE REF(t)", reasons.InvalidRequest, nil},
+		{"ADD LINK pk_parent (id) TO parents", reasons.Error{}, nil},
+		{"ADD LINK bad (k) TO nowhere", reasons.ObjectNotFound, nil},
+		{"ADD LINK self (k) TO t", reasons.InvalidRequest, nil},
 	} {
 		_, err := c.alter(t, "ALTER TABLE t "+tc.action)
 		if tc.want == (reasons.Error{}) {
@@ -666,65 +627,66 @@ func TestTheAddActionsKeepTheLimitsOfATable(t *testing.T) {
 	}
 }
 
-// A REF that the transaction gives to a column of a table that it created
-// follows the rules of the links of CREATE TABLE. Two tables of one
-// transaction can point to each other, when one of the links allows NULL. A
-// cycle of links that do not allow NULL fails with INVALID_REQUEST, from a
-// new REF and from a REF that stops allowing NULL, and so does a link
-// between a table with TENANT KEY and a table without it.
-func TestARefOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
+// A LINK that the transaction adds to a table that it created follows the
+// rules of the links of CREATE TABLE. Two tables of one transaction can point
+// to each other, when one of the links allows NULL. A cycle of non-nullable
+// links fails with INVALID_REQUEST, from a new LINK and from a constituent
+// column that stops allowing NULL, and so does a link between a table with
+// TENANT KEY and a non-SHARED table without it.
+func TestALinkOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	c := newDDL(t)
 	c.create(t, "CREATE TABLE a (id INT64, b_id Nullable(INT64), b_must INT64, PRIMARY KEY (id))")
-	c.create(t, "CREATE TABLE b (id INT64, a_id REF(a), PRIMARY KEY (id))")
+	c.create(t, "CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a (a_id) TO a)")
 	c.create(t, "CREATE TABLE tenanted (tenant STRING, id INT64, x INT64, TENANT KEY (tenant), PRIMARY KEY (id))")
 	c.create(t, "CREATE TABLE gen (id INT64, n INT64, g INT64 AS (n) STORED, PRIMARY KEY (id))")
 	c.create(t, "CREATE TABLE owners (tenant STRING, id STRING, TENANT KEY (tenant), PRIMARY KEY (id))")
 	c.create(t, "CREATE TABLE owned (tenant STRING, id INT64, TENANT KEY (tenant), PRIMARY KEY (id))")
 	c.create(t, "CREATE TABLE counted (id INT64, n INT64 AUTO_INCREMENT, PRIMARY KEY (id))")
-	refs := make([]string, maxLinksTo)
-	for i := range refs {
-		refs[i] = fmt.Sprintf("r%d REF(hub)", i)
+	cols := make([]string, maxLinksTo)
+	lnks := make([]string, maxLinksTo)
+	for i := range cols {
+		cols[i] = fmt.Sprintf("r%d INT64", i)
+		lnks[i] = fmt.Sprintf("LINK lk%d (r%d) TO hub", i, i)
 	}
 	c.create(t, "CREATE TABLE hub (id INT64, PRIMARY KEY (id))")
-	c.create(t, "CREATE TABLE many (id INT64, "+strings.Join(refs, ", ")+", x INT64, PRIMARY KEY (id))")
-	a := c.apply(t, "ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE Nullable(REF(b))")
+	c.create(t, "CREATE TABLE many (id INT64, "+strings.Join(cols, ", ")+", x INT64, PRIMARY KEY (id), "+strings.Join(lnks, ", ")+")")
+	a := c.apply(t, "ALTER TABLE a ADD LINK b (b_id) TO b")
+	lnkB, _ := a.Def.LinkByName("b")
 	b := c.tables["b"]
-	if !slices.Contains(b.IncomingLinks, catalog.IncomingLink{Table: a.Def.ID, Column: 2, TableName: "public.a"}) {
-		t.Errorf("the links to b are %+v, want the column b_id of a", b.IncomingLinks)
+	if !slices.Contains(b.IncomingTableLinks, catalog.IncomingTableLink{Table: a.Def.ID, Link: lnkB.ID, TableName: "public.a", LinkName: "b"}) {
+		t.Errorf("the links to b are %+v, want link b of a", b.IncomingTableLinks)
 	}
-	c.apply(t, "ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE Nullable(INT64)")
-	if len(c.tables["b"].IncomingLinks) != 0 {
-		t.Errorf("the links to b are %+v after the REF is gone, want none", c.tables["b"].IncomingLinks)
+	c.apply(t, "ALTER TABLE a DROP LINK b")
+	if len(c.tables["b"].IncomingTableLinks) != 0 {
+		t.Errorf("the links to b are %+v after DROP LINK, want none", c.tables["b"].IncomingTableLinks)
 	}
-	c.create(t, "CREATE TABLE self (id INT64, up Nullable(REF(self)), PRIMARY KEY (id))")
-	c.create(t, "CREATE TABLE leaf (id INT64, up Nullable(REF(gen)), PRIMARY KEY (id))")
-	if a := c.apply(t, "ALTER TABLE leaf ALTER COLUMN up SET DATA TYPE REF(gen)"); a.Def.Columns[1].Type.Nullable() {
-		t.Errorf("the column up of leaf has the type %s, want REF(gen)", a.Def.Columns[1].Type)
+	c.create(t, "CREATE TABLE self (id INT64, up_id Nullable(INT64), PRIMARY KEY (id), LINK up (up_id) TO self)")
+	c.create(t, "CREATE TABLE leaf (id INT64, up_id Nullable(INT64), PRIMARY KEY (id), LINK up (up_id) TO gen)")
+	if a := c.apply(t, "ALTER TABLE leaf ALTER COLUMN up_id SET DATA TYPE INT64"); a.Def.Columns[1].Type.Nullable() {
+		t.Errorf("the column up_id of leaf has the type %s, want INT64", a.Def.Columns[1].Type)
 	}
-	c.apply(t, "ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE Nullable(REF(b))")
+	c.apply(t, "ALTER TABLE a ADD LINK b (b_id) TO b")
 	for _, sql := range []string{
-		"ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE REF(b)",
-		"ALTER TABLE self ALTER COLUMN up SET DATA TYPE REF(self)",
+		"ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE INT64",
+		"ALTER TABLE self ALTER COLUMN up_id SET DATA TYPE INT64",
 	} {
 		_, err := c.alter(t, sql)
-		failsWith(t, sql+", a REF that stops allowing NULL", err, reasons.InvalidRequest, nil)
+		failsWith(t, sql+", a LINK that stops allowing NULL", err, reasons.InvalidRequest, nil)
 	}
-	c.apply(t, "ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE Nullable(INT64)")
+	c.apply(t, "ALTER TABLE a DROP LINK b")
 	for _, sql := range []string{
-		"ALTER TABLE a ALTER COLUMN b_must SET DATA TYPE REF(b)",
-		"ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE REF(b)",
-		"ALTER TABLE tenanted ALTER COLUMN x SET DATA TYPE REF(a)",
-		"ALTER TABLE gen ALTER COLUMN g SET DATA TYPE REF(a)",
-		"ALTER TABLE owned ALTER COLUMN tenant SET DATA TYPE REF(owners)",
-		"ALTER TABLE counted ALTER COLUMN n SET DATA TYPE REF(a)",
+		"ALTER TABLE a ADD LINK b (b_must) TO b",
+		"ALTER TABLE tenanted ADD LINK a (x) TO a",
+		"ALTER TABLE gen ADD LINK a (g) TO a",
 	} {
 		_, err := c.alter(t, sql)
 		failsWith(t, sql, err, reasons.InvalidRequest, nil)
 	}
-	_, err := c.alter(t, "ALTER TABLE many ALTER COLUMN x SET DATA TYPE REF(hub)")
-	failsWith(t, "a REF over the limit of the links that point to a table", err, reasons.InvalidValue, nil)
-	self := c.apply(t, "ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE Nullable(REF(a))")
-	if want := (catalog.IncomingLink{Table: self.Def.ID, Column: 2, TableName: "public.a"}); !slices.Contains(self.Def.IncomingLinks, want) || len(self.Peers) != 0 {
-		t.Errorf("the links to a are %+v with the peers %+v, want its own column b_id", self.Def.IncomingLinks, self.Peers)
+	_, err := c.alter(t, "ALTER TABLE many ADD LINK extra (x) TO hub")
+	failsWith(t, "a LINK over the limit of the links that point to a table", err, reasons.InvalidValue, nil)
+	self := c.apply(t, "ALTER TABLE a ADD LINK self (b_id) TO a")
+	selfLnk, _ := self.Def.LinkByName("self")
+	if want := (catalog.IncomingTableLink{Table: self.Def.ID, Link: selfLnk.ID, TableName: "public.a", LinkName: "self"}); !slices.Contains(self.Def.IncomingTableLinks, want) || len(self.Peers) != 0 {
+		t.Errorf("the links to a are %+v with the peers %+v, want its own link self", self.Def.IncomingTableLinks, self.Peers)
 	}
 }

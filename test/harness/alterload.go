@@ -114,7 +114,7 @@ const (
 	createAltB       = "CREATE TABLE " + altTypes + " (k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), g Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT alty_ck CHECK (k >= 0))"
 	createAltC       = "CREATE APPEND ONLY TABLE " + altAppend + " (at TIMESTAMP, w STRING, n INT64, TIME INDEX (at), INDEX (n))"
 	createAltP       = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
-	createAltR       = "CREATE TABLE " + altChild + " (k INT64, p Nullable(REF(" + altParent + ")), q Nullable(REF(" + altParent + ")), PRIMARY KEY (k))"
+	createAltR       = "CREATE TABLE " + altChild + " (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO " + altParent + ", LINK ql (q) TO " + altParent + ")"
 	createAltQ       = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t Nullable(TIMESTAMP('Asia/Tokyo')), u Nullable(STRING), PRIMARY KEY (k))"
 	createAltTenantA      = "CREATE TABLE " + altTenantA + " (g STRING, k INT64, w STRING, n INT64, u Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k), INDEX (n), CONSTRAINT tn_alta_ck CHECK (n > -1000000000), CONSTRAINT tn_alta_u UNIQUE (u))"
 	createAltTenantC      = "CREATE APPEND ONLY TABLE " + altTenantAppend + " (g STRING, at TIMESTAMP, w STRING, n INT64, TENANT KEY (g), TIME INDEX (at), INDEX (n))"
@@ -649,11 +649,11 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altTypes + " DROP COLUMN bn"}, nil, []Step{insert(altStructDropped)}))
 	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altTypesInsert(rng, []int64{5}, altStructDropped)})})
 	// altChild: the links that a change takes away.
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altChild + " ALTER COLUMN p SET DATA TYPE Nullable(INT64)"},
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altChild + " DROP LINK pl"},
 		[]Step{{SQL: "UPDATE " + altChild + " SET p = 2 WHERE k = ?", Params: []Value{used}}},
 		[]Step{{SQL: "UPDATE " + altChild + " SET q = 2 WHERE k = ?", Params: []Value{unused}}}))
 	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "INSERT INTO " + altChild + " (k, p, q) VALUES (2, 99, 2)"}})})
-	ddl("ALTER TABLE " + altChild + " DROP COLUMN q")
+	ddl("ALTER TABLE " + altChild + " DROP LINK ql", "ALTER TABLE " + altChild + " DROP COLUMN q")
 	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "DELETE FROM " + altParent + " WHERE k = 1"}})})
 	// altGen: the type of the Struct that the generated column reads, and the
 	// time zone of the TIMESTAMP.

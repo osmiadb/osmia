@@ -73,9 +73,6 @@ type typeChange struct {
 	// allowsNull is true when the change makes the column allow NULL, and
 	// refusesNull when it makes the column stop allowing it.
 	allowsNull, refusesNull bool
-	// fromRef is true when a REF turns into the type of its key, and toRef
-	// when the type of a key turns into a REF.
-	fromRef, toRef bool
 	// nominalSwitch is true when switching between a nominal type M and its
 	// exact base scalar type B without changing Nullable.
 	nominalSwitch bool
@@ -86,7 +83,7 @@ type typeChange struct {
 // class returns the class of the change: a change that needs the rows
 // checked runs in the background.
 func (c typeChange) class() alterClass {
-	if c.refusesNull || c.toRef {
+	if c.refusesNull {
 		return background
 	}
 	return immediate
@@ -111,10 +108,6 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 		base = t
 	case f.Kind() == types.Timestamp && t.Kind() == types.Timestamp:
 		base, c.zone = t, true
-	case f.Kind() == types.Ref && t.Kind() != types.Ref && sameType(f.KeyType(), t):
-		base, c.fromRef = t, true
-	case t.Kind() == types.Ref && f.Kind() != types.Ref && sameType(f, t.KeyType()):
-		base, c.toRef = t, true
 	case f.Kind() == types.Nominal && t.Kind() != types.Nominal && sameType(f.ValueType(), t):
 		if from.Nullable() != to.Nullable() {
 			//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
@@ -190,11 +183,8 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 		return err
 	}
 	col := a.Def.Columns[pos]
-	to, err := b.bindColumnType(s.Type, b.alterRefType)
+	to, err := b.bindColumnType(s.Type)
 	if err != nil {
-		return err
-	}
-	if err := checkLinkType(to, col.Name, a.Full); err != nil {
 		return err
 	}
 	c, err := changeOf(col, to, a.Full)
@@ -221,20 +211,7 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 		a.CheckLinks = true
 	}
 	a.Def.Columns[pos].Type = c.to
-	switch {
-	case c.fromRef:
-		if err := b.unlink(a, col); err != nil {
-			return err
-		}
-	case c.toRef:
-		if err := b.link(a, a.Def.Columns[pos]); err != nil {
-			return err
-		}
-	case c.refusesNull && c.to.Kind() == types.Ref:
-		if err := b.checkNotNullLink(a, a.Def.Columns[pos]); err != nil {
-			return err
-		}
-	case c.refusesNull:
+	if c.refusesNull {
 		if err := b.checkNotNullTableLinks(a, col.ID); err != nil {
 			return err
 		}
@@ -271,31 +248,11 @@ func keepsNotNull(t *catalog.Table, col catalog.Column, full string) error {
 }
 
 // checkLinkedKey fails with DEPENDENTS_EXIST when SET DATA TYPE changes the
-// type of a column referenced by a REF or a table-level LINK. For nominal-to-
-// base switches (nominalSwitch == true), table-level LINK agreement is checked
-// at the end of the DDL ExecuteTx instead of immediately.
+// type of a column referenced by a table-level LINK. For nominal-to-base
+// switches (nominalSwitch == true), table-level LINK agreement is checked at
+// the end of the DDL ExecuteTx instead of immediately.
 func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.Type, nominalSwitch bool, short string) error {
 	isPK := slices.Contains(t.PrimaryKey.Columns, col.ID)
-	if len(t.IncomingLinks) > 0 && isPK && !sameType(col.Type, to) {
-		l := t.IncomingLinks[0]
-		from := t
-		if l.Table != t.ID {
-			var err error
-			if from, err = b.readTable(l.Table); err != nil {
-				return err
-			}
-		}
-		pos, found := from.ColumnIndex(l.Column)
-		if !found {
-			return fmt.Errorf("the link %d of the table %d, which points to the table %d, is no column of the table", l.Column, l.Table, t.ID)
-		}
-		column := from.Columns[pos].Name
-		//msgcheck:allow the message and the metadata hold the names of tables and of columns, which the rule allows
-		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the primary key column %s, and the column %s of the table %s points to its rows; drop that column or change its type first", col.Name, column, l.TableName),
-			dberr.Field(reasons.MetadataObjectType, "column"),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, access.LinkName(l.TableName, column)))
-	}
 	if nominalSwitch || sameType(col.Type.NonNull(), to.NonNull()) {
 		return nil
 	}
@@ -341,36 +298,6 @@ func (b *binder) checkNotNullTableLinks(a *AlterTable, colID catalog.ColumnID) e
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s to %s closes a cycle of non-Nullable links, so no row could be inserted first; keep at least one constituent column Nullable", l.Name, full, targetFull))
 		}
 	}
-	return nil
-}
-
-// alterRefType returns the type REF(<table>) that st writes in ALTER TABLE:
-// a table that exists, or that the transaction created, whose name and
-// definition it reads through Reads, as a REF of CREATE TABLE does.
-func (b *binder) alterRefType(st *syntax.Type) (types.Type, error) {
-	def, nsName, err := table(st.Target, b.catalog.Reads)
-	if err != nil {
-		return types.Type{}, err
-	}
-	name := nsName + "." + st.Target.Name.Name
-	key, err := linkKey(def, name)
-	if err != nil {
-		return types.Type{}, err
-	}
-	return types.RefOf(types.RefTarget{ID: uint64(def.ID), Name: name}, key), nil
-}
-
-// unlink removes the link of the column col, a REF that turns into the type
-// of its key: its key, and its place among the links that point to its
-// target.
-func (b *binder) unlink(a *AlterTable, col catalog.Column) error {
-	a.Def.RefKeys = slices.DeleteFunc(a.Def.RefKeys, func(k catalog.RefKey) bool { return k.Column == col.ID })
-	target := col.Type.Target()
-	def, err := b.peer(a, catalog.ObjectID(target.ID), target.Name)
-	if err != nil {
-		return err
-	}
-	def.RemoveIncomingLink(a.Def.ID, col.ID)
 	return nil
 }
 
@@ -480,15 +407,12 @@ func (b *binder) alterField(s *syntax.AlterTable, a *AlterTable) error {
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddField:
-		typ, err := b.bindColumnType(s.Type, b.alterRefType)
+		typ, err := b.bindColumnType(s.Type)
 		if err != nil {
 			return err
 		}
 		to, last, err := col.Type.AddStructField(path, typ, col.MaxFieldID)
 		if err != nil {
-			return err
-		}
-		if err := checkLinkType(to, col.Name, a.Full); err != nil {
 			return err
 		}
 		col.Type, col.MaxFieldID = to, last

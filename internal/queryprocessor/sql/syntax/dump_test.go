@@ -170,8 +170,6 @@ func dumpTo(b *strings.Builder, n any) {
 			list(typeName(n.Kind), n.Elem)
 		case TypeMap:
 			list(typeName(n.Kind), n.Key, n.Elem)
-		case TypeRef:
-			list(typeName(n.Kind), n.Target)
 		case TypeNamed:
 			list("named", n.Name)
 		case TypeStruct:

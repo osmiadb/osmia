@@ -326,22 +326,20 @@ func TestOnlyTheNamesOfColumnsReserveTheUnderscorePrefix(t *testing.T) {
 	}
 }
 
-// Multi-field projections bind to UNIMPLEMENTED where this server does not
-// build them, and unnest column lists bind cleanly.
-func TestBindRefusesUnbuiltTypeLinkSharedAndUnnestForms(t *testing.T) {
+// Multi-field projections on Struct expressions and unnest column lists bind
+// cleanly, while projecting a non-Struct fails with TYPE_MISMATCH and an
+// unknown nominal type in CAST fails with OBJECT_NOT_FOUND.
+func TestBindProjectionsCastAndUnnestForms(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
-	for _, sql := range []string{
-		"SELECT t.name.(a, b) FROM t",
-		"SELECT (STRUCT(1 AS a, 2 AS b)).(a, b) FROM t",
-		"SELECT CAST(id AS task_id) FROM t",
-	} {
-		_, err := bindIn(t, sql, c, c)
-		if got := reasonOf(err); got != reasons.Unimplemented {
-			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)
-		}
+	if _, err := bindIn(t, "SELECT t.name.(a, b) FROM t", c, c); reasonOf(err) != reasons.TypeMismatch {
+		t.Errorf("bind projection on STRING: %v, want TYPE_MISMATCH", err)
+	}
+	if _, err := bindIn(t, "SELECT CAST(id AS task_id) FROM t", c, c); reasonOf(err) != reasons.ObjectNotFound {
+		t.Errorf("bind CAST to unknown nominal type: %v, want OBJECT_NOT_FOUND", err)
 	}
 	for _, sql := range []string{
+		"SELECT (STRUCT(1 AS a, 2 AS b)).(a, b) FROM t",
 		"SELECT u.id FROM unnest(ARRAY[1]) AS u(id INT64)",
 		"INSERT INTO t (id, name) SELECT u.id, u.name FROM unnest(ARRAY[]) AS u(id, name)",
 	} {

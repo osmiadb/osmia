@@ -35,7 +35,7 @@ func alterScriptRequests() []txOp {
 	renames := ddl(7, "ALTER TABLE t RENAME COLUMN n TO m", "ALTER TABLE t RENAME TO u")
 	return []txOp{
 		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, n INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))", "CREATE TABLE x (k INT64, n INT64, PRIMARY KEY (k), INDEX (n))",
-			"CREATE TABLE y (k INT64, p Nullable(REF(x)), q Nullable(REF(x)), PRIMARY KEY (k))"),
+			"CREATE TABLE y (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x, LINK ql (q) TO x)"),
 		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, n, s) VALUES (1, 10, ?)", Params: []Value{StructValue(Int64Value(1), StringValue("x"))}}, {SQL: "INSERT INTO x (k, n) VALUES (1, 10)"}, {SQL: "INSERT INTO y (k, p, q) VALUES (1, 1, 1)"}, markerStep(2)}},
 		ddl(3, "ALTER TABLE t ADD COLUMN c INT64 DEFAULT 5"),
 		ddl(4, "ALTER TABLE t ALTER COLUMN s DROP FIELD a", "ALTER TABLE t ALTER COLUMN s ADD FIELD a Nullable(INT64)"),
@@ -45,7 +45,7 @@ func alterScriptRequests() []txOp {
 		}},
 		ddl(8, "ALTER TABLE x DROP INDEX (n)"),
 		{method: MethodExecuteTx, steps: []Step{{SQL: "UPDATE x SET n = 11 WHERE k = 1"}, markerStep(9)}},
-		ddl(10, "ALTER TABLE y ALTER COLUMN p SET DATA TYPE Nullable(INT64)", "ALTER TABLE y DROP COLUMN q"),
+		ddl(10, "ALTER TABLE y DROP LINK pl", "ALTER TABLE y DROP LINK ql", "ALTER TABLE y DROP COLUMN q"),
 		{method: MethodExecuteTx, steps: []Step{{SQL: "DELETE FROM x WHERE k = 1"}, markerStep(11)}},
 		{method: MethodQuery, steps: []Step{selectAll("u")}},
 	}
@@ -157,8 +157,8 @@ func TestCheckTransactionsReportsAnAlterThatDoesNotFollowItsStatement(t *testing
 		unlink := commitOf(t, commits, 10)
 		edited := slices.Clone(commits)
 		edited[unlink] = editTable(t, commits[unlink], func(def *catalog.Table) {
-			if len(def.IncomingLinks) == 0 {
-				def.IncomingLinks = append(def.IncomingLinks, catalog.IncomingLink{Table: def.ID, Column: 1, TableName: "public.x"})
+			if len(def.IncomingTableLinks) == 0 {
+				def.IncomingTableLinks = append(def.IncomingTableLinks, catalog.IncomingTableLink{Table: def.ID, Link: 1, TableName: "public.x", LinkName: "pl"})
 			}
 		})
 		checkReports(t, ops, edited, "TX-2", "whose links the statements of the batch take away", "links to the table")
@@ -446,10 +446,10 @@ func TestCheckTransactionsFollowsALinkThatALaterChangeTakesAway(t *testing.T) {
 		return op
 	}
 	ops, commits, _ := runScript(t, []txOp{
-		ddl(1, createMarkerTable, "CREATE TABLE x (k INT64, PRIMARY KEY (k))", "CREATE TABLE y (k INT64, p Nullable(REF(x)), PRIMARY KEY (k))", "CREATE TABLE z (k INT64, PRIMARY KEY (k))"),
+		ddl(1, createMarkerTable, "CREATE TABLE x (k INT64, PRIMARY KEY (k))", "CREATE TABLE y (k INT64, p Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x)", "CREATE TABLE z (k INT64, PRIMARY KEY (k))"),
 		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO x (k) VALUES (0), (1)"}, {SQL: "INSERT INTO y (k, p) VALUES (0, 0)"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, markerStep(2)}},
 		{method: MethodExecuteTx, steps: []Step{{SQL: "UPDATE y SET p = 1 WHERE k = 0"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, markerStep(3)}},
-		ddl(4, "ALTER TABLE y ALTER COLUMN p SET DATA TYPE Nullable(INT64)"),
+		ddl(4, "ALTER TABLE y DROP LINK pl"),
 	}, []Outcome{OK, OK, Fail, OK})
 	if got := ops[2].Reason; got != reasons.UniqueViolation.Reason() {
 		t.Fatalf("the batch with a row of z that is there failed with %q, want UNIQUE_VIOLATION", got)

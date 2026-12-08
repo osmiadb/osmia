@@ -13,8 +13,12 @@ import (
 )
 
 // maxBitmapCacheBytes is the per-shard memory budget for the deterministic
-// Adjudicator bitmap chunk LRU cache (32 MiB).
-const maxBitmapCacheBytes = 32 << 20
+// Adjudicator bitmap chunk LRU cache (32 MiB), and smallBitmapCacheBytes is
+// the budget with the small thresholds of the test-only build.
+const (
+	maxBitmapCacheBytes   = 32 << 20
+	smallBitmapCacheBytes = 2 << 10
+)
 
 var (
 	sizeOfBitmapCacheEntry = int64(unsafe.Sizeof(bitmapCacheEntry{}))

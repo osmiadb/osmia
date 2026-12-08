@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -455,5 +456,81 @@ func TestCheckTransactionsFollowsALinkThatALaterChangeTakesAway(t *testing.T) {
 	}
 	if vs, err := CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
 		t.Fatalf("CheckTransactions = %v, %v, want no violation", vs, err)
+	}
+}
+
+func TestCrashTxLoadCoversThreeStoreAndOnlineDDL(t *testing.T) {
+	l := newCrashTxLoad(Seed(1))
+	var (
+		hasAlterSharedAO bool
+		hasAlterTenant   bool
+		hasAlterTenantAO bool
+		hasStraddle      bool
+		hasPurge         bool
+		hasDropStream    bool
+		hasThreeStore    bool
+	)
+	var visit func(op txOp)
+	visit = func(op txOp) {
+		if op.straddle != "" {
+			hasStraddle = true
+		}
+		var kvStep, aoStep, stStep bool
+		if len(op.appends) > 0 {
+			aoStep = true
+		}
+		if len(op.emits) > 0 {
+			stStep = true
+		}
+		for _, s := range op.steps {
+			sql := s.SQL
+			switch {
+			case strings.HasPrefix(sql, "ALTER TABLE "+altAppend+" "):
+				hasAlterSharedAO = true
+			case strings.HasPrefix(sql, "ALTER TABLE "+altTenantA+" "):
+				hasAlterTenant = true
+			case strings.HasPrefix(sql, "ALTER TABLE "+altTenantAppend+" "):
+				hasAlterTenantAO = true
+			case strings.HasPrefix(sql, "PURGE TENANT "):
+				hasPurge = true
+			case strings.HasPrefix(sql, "DROP STREAM "):
+				hasDropStream = true
+			case strings.HasPrefix(sql, "EMIT INTO "):
+				stStep = true
+			case strings.HasPrefix(sql, "INSERT INTO "+aoTable+" "), strings.HasPrefix(sql, "INSERT INTO "+tnaoTable+" "):
+				aoStep = true
+			case strings.HasPrefix(sql, "INSERT INTO "), strings.HasPrefix(sql, "UPDATE "), strings.HasPrefix(sql, "DELETE "):
+				if !strings.Contains(sql, markerTable) && !strings.Contains(sql, tenantMarkerTable) {
+					kvStep = true
+				}
+			}
+		}
+		if kvStep && aoStep && stStep {
+			hasThreeStore = true
+		}
+		if op.between != nil {
+			visit(*op.between)
+		}
+		if op.pageWalk != nil && op.pageWalk.between != nil {
+			visit(*op.pageWalk.between)
+		}
+	}
+	for _, w := range l.workers {
+		for _, op := range w.ops {
+			visit(op)
+		}
+	}
+	for name, ok := range map[string]bool{
+		"shared Append-Only ALTER TABLE":   hasAlterSharedAO,
+		"tenanted standard ALTER TABLE":    hasAlterTenant,
+		"tenanted Append-Only ALTER TABLE": hasAlterTenantAO,
+		"DROP COLUMN straddle":             hasStraddle,
+		"PURGE TENANT":                     hasPurge,
+		"DROP STREAM":                      hasDropStream,
+		"atomic 3-store transaction":       hasThreeStore,
+	} {
+		if !ok {
+			t.Errorf("newCrashTxLoad(Seed(1)) missing %s coverage", name)
+		}
 	}
 }

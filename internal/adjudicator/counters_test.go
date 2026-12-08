@@ -428,3 +428,138 @@ func TestATakeOfASnapshotBeforeTheDeletesThatTheAdjudicatorKeepsFails(t *testing
 		t.Fatalf("a take of a snapshot at the first delete that the Adjudicator dropped = %d, %v, want 4", n, err)
 	}
 }
+
+// Flushing candidate marks that were already flushed and evicted before flush
+// takes the serial token appends no empty entry to the journal.
+func TestFlushDoesNotAppendAnEmptyEntryWhenAllMarksWereAlreadyEvicted(t *testing.T) {
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	s := &state{values: map[string]uint64{}}
+	take(t, a, s, "c", 100)
+	if err := a.lock(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// First flush persists "c".
+	if err := a.flush(t.Context(), []Mark{counterMark("c")}); err != nil {
+		a.unlock()
+		t.Fatal(err)
+	}
+	// Evict "c" from held as a concurrent caller's room() would.
+	a.counters.mu.Lock()
+	delete(a.counters.held, "c")
+	a.counters.mu.Unlock()
+	before := j.last
+	// Second flush for the same already-evicted mark must be a no-op and
+	// append no empty entry.
+	if err := a.flush(t.Context(), []Mark{counterMark("c")}); err != nil {
+		a.unlock()
+		t.Fatal(err)
+	}
+	a.unlock()
+	if j.last != before {
+		t.Fatalf("flush of evicted marks appended entry at LSN %d (before=%d), want no append", j.last, before)
+	}
+}
+
+// When a batch both deletes a counter key (such as PURGE TENANT) and carries a
+// Counter mark for it (such as a subsequent INSERT in the same batch), and the
+// counter was flushed and evicted between TakeNumber and Commit, Commit restores
+// the flushed counter value after the delete so the counter is not lost on disk.
+func TestCommitRestoresAnEvictedCounterDeletedByTheSameBatch(t *testing.T) {
+	j := newJournal(0)
+	kv := map[string][]byte{}
+	var applied logentry.LSN
+	applyAll := func() {
+		for next := applied + 1; ; next++ {
+			raw, ok := j.entries[next]
+			if !ok {
+				break
+			}
+			e, err := logentry.DecodeEntry(next, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range e.Mutations {
+				switch m := m.(type) {
+				case logentry.TablePut:
+					kv[string(m.Key)] = slices.Clone(m.Value)
+				case logentry.TableDelete:
+					delete(kv, string(m.Key))
+				case logentry.TableDeleteRange:
+					for k := range kv {
+						if k >= string(m.Lower) && k < string(m.Upper) {
+							delete(kv, k)
+						}
+					}
+				}
+			}
+			applied = next
+		}
+	}
+	readChunk := func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+		applyAll()
+		return slices.Clone(kv[string(key)]), max(applied, from), nil
+	}
+	readCounter := func(key string) commitrequest.ReadCounter {
+		return func(from logentry.LSN) (uint64, logentry.LSN, error) {
+			applyAll()
+			raw := kv[key]
+			if len(raw) == 0 {
+				return 0, max(applied, from), nil
+			}
+			v, _ := binary.Uvarint(raw[1:])
+			return v, max(applied, from), nil
+		}
+	}
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: readChunk})
+	a.counters.max = 2
+	a.counters.flush = 1
+
+	// Allocate 1, 2 from counter "c".
+	if n, err := a.TakeNumber(t.Context(), counterMark("c"), 100, fresh, readCounter("c")); err != nil || n != 1 {
+		t.Fatalf("first TakeNumber(c) = %d, %v, want 1", n, err)
+	}
+	if n, err := a.TakeNumber(t.Context(), counterMark("c"), 100, fresh, readCounter("c")); err != nil || n != 2 {
+		t.Fatalf("second TakeNumber(c) = %d, %v, want 2", n, err)
+	}
+	// Trigger flush + eviction of "c" by taking from other counters.
+	for _, k := range []string{"d", "e", "f"} {
+		if _, err := a.TakeNumber(t.Context(), counterMark(k), 100, fresh, readCounter(k)); err != nil {
+			t.Fatalf("TakeNumber(%s): %v", k, err)
+		}
+	}
+	// Ensure "c" is flushed and evicted from held.
+	if err := a.lock(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.flush(t.Context(), []Mark{counterMark("c")}); err != nil {
+		a.unlock()
+		t.Fatal(err)
+	}
+	a.counters.mu.Lock()
+	if h, ok := a.counters.held["c"]; ok && h.high() == h.written {
+		delete(a.counters.held, "c")
+		a.counters.floor = max(a.counters.floor, h.at)
+	}
+	a.counters.mu.Unlock()
+	a.unlock()
+
+	// Now commit a batch that BOTH deletes "c" via TableDeleteRange AND has
+	// counterMark("c") (as PURGE TENANT + INSERT in the same batch does).
+	ans := commit(t, a, Request{
+		Mutations: []logentry.Mutation{
+			logentry.TableDeleteRange{Lower: []byte("b"), Upper: []byte("d")},
+			logentry.TablePut{Key: []byte("row"), Value: []byte("v")},
+		},
+		Marks: []Mark{counterMark("c")},
+	})
+	n, ok := written(t, j, ans.LSN, "c")
+	if !ok || n != 2 {
+		t.Fatalf("commit entry at LSN %d wrote counter c = %d (%v), want 2 restored after TableDeleteRange", ans.LSN, n, ok)
+	}
+	applyAll()
+	// A subsequent TakeNumber must resume at 3, never resetting to 1.
+	if next, err := a.TakeNumber(t.Context(), counterMark("c"), 100, ans.LSN, readCounter("c")); err != nil || next != 3 {
+		t.Fatalf("TakeNumber(c) after purge+insert commit = %d, %v, want 3", next, err)
+	}
+}

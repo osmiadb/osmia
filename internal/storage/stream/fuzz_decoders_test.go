@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // withHeaderCRC returns a copy of b with a valid trailing header CRC-32C when

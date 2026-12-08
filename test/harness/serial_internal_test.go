@@ -1,14 +1,17 @@
 package harness
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
 // opReadOnly is the operation of serialRequests that only reads.
@@ -217,4 +220,50 @@ func TestCheckSerialStateReportsAKeyThatTheSerialRunDoesNotWrite(t *testing.T) {
 	state.Tables = maps.Clone(state.Tables)
 	state.Tables["\xff"] = "x"
 	serialReports(t, ops, commits, state, "the state of the run has the key ff, and the state after the serial run does not")
+}
+
+func TestCheckSerialStateReportsColumnarAndStreamDivergence(t *testing.T) {
+	ts := TimestampValue(1_700_000_000, 0)
+	aoSteps := createAppendOnlySteps()
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: createMarkerTable},
+			aoSteps[0], // ao
+			{SQL: "CREATE STREAM " + keepStream + " (" + loadStreams[3].settings + ")"},
+		}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "INSERT INTO " + aoTable + " (at, k, x, w, note) VALUES (?, ?, ?, ?, ?)", Params: []Value{ts, Int64Value(1), Float64Value(1.5), StringValue("w1"), NullValue()}},
+			{SQL: "EMIT INTO " + keepStream + " TYPE ? PAYLOAD ?", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
+			{SQL: "INSERT INTO " + markerTable + " (id) VALUES (?)", Params: []Value{Int64Value(2)}},
+		}},
+	}
+	ops, commits, state := runScript(t, reqs, []Outcome{OK, OK})
+	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
+		t.Fatalf("runSerialCheck on clean 3-store script reported %v, want none", vs)
+	}
+	aoTbl := tableOf(t, state, aoTable)
+	keepTarget, err := catalog.DecodeNameTarget([]byte(state.Tables[string(catalog.NameKey(catalog.PublicID, keepStream))]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepID := logentry.StreamID(keepTarget.ID)
+
+	t.Run("missing columnar row", func(t *testing.T) {
+		m := Model{
+			Tables:   maps.Clone(state.Tables),
+			Columnar: map[uint64][]columnar.Row{},
+			Streams:  state.Streams,
+		}
+		serialReports(t, ops, commits, m, "the Append-Only table "+aoTable+" has other columnar rows")
+	})
+
+	t.Run("missing stream event", func(t *testing.T) {
+		m := Model{
+			Tables:   maps.Clone(state.Tables),
+			Columnar: state.Columnar,
+			Streams:  map[logentry.StreamID][]StreamEvent{keepID: nil},
+		}
+		serialReports(t, ops, commits, m, "the Stream "+keepStream+" has other events")
+	})
+	_ = aoTbl
 }

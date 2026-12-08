@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
 // CheckNameShards is the name of the shard topology, catalog synchronization,
@@ -43,23 +44,30 @@ func isCatalogKey(key []byte) bool {
 	return false
 }
 
-// isShardStreamKey reports whether key is a key of the end or of the counts
-// of a Stream. Each shard that has events of a Stream keeps them under the
-// same keys.
+// isShardStreamKey reports whether key is a per-shard metadata key of a Stream
+// or Consumer. Each shard that holds events or consumer state keeps these
+// under the same keys.
 func isShardStreamKey(key []byte) bool {
-	return bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag())
+	if bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag()) {
+		return true
+	}
+	if _, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
+		return true
+	}
+	return false
 }
 
-// mergeShardLayers combines the KV and Stream layers across all shards into a
-// single unified Model for state-wide validation (catalog and ShardMap from
-// meta, data and streams from Data Shards), reporting any cross-shard data key
-// collision as an SH-1 violation. The merged Model leaves out the keys of the
-// end and of the counts of each Stream, which each shard keeps under the
-// same keys.
+// mergeShardLayers combines the KV, Stream, and Columnar layers across all
+// shards into a single unified Model for state-wide validation (catalog and
+// ShardMap from meta, data, streams, and columnar rows from Data Shards),
+// reporting any cross-shard data collision as an SH-1 violation. The merged
+// Model leaves out the keys of the end and of the counts of each Stream,
+// which each shard keeps under the same keys.
 func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 	out := Model{
-		Tables:  map[string]string{},
-		Streams: map[logentry.StreamID][]StreamEvent{},
+		Tables:   map[string]string{},
+		Streams:  map[logentry.StreamID][]StreamEvent{},
+		Columnar: map[uint64][]columnar.Row{},
 	}
 	var vs []Violation
 	meta, hasMeta := byShard[shardmap.MetaID]
@@ -71,10 +79,25 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 			}
 		}
 		for sid, evs := range meta.Streams {
+			if len(evs) > 0 {
+				vs = append(vs, shardViolation("SH-1", "stream %d has %d events on %q", sid, len(evs), shardmap.MetaID))
+			}
 			out.Streams[sid] = slices.Clone(evs)
 		}
+		for tid, rows := range meta.Columnar {
+			if len(rows) > 0 {
+				vs = append(vs, shardViolation("SH-1", "columnar table %d has %d rows on %q", tid, len(rows), shardmap.MetaID))
+			}
+		}
+	}
+	type colRowKey struct {
+		table  uint64
+		tenant string
+		at     int64
+		seq    uint64
 	}
 	dataOwner := make(map[string]string)
+	colOwner := make(map[colRowKey]string)
 	for _, shardID := range node.AllShardIDs() {
 		if shardID == shardmap.MetaID {
 			continue
@@ -84,12 +107,14 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 			continue
 		}
 		// Under asynchronous catalog sync, a Data Shard may still hold rows
-		// for a table whose drop committed on meta before syncing to that
-		// shard, or entries of an index, of a unique constraint, or of a
-		// counter that an ALTER TABLE on meta dropped; skip those pending-drop
-		// spans in merged state validation while still surfacing genuine
-		// orphan rows missing from both meta and the Data Shard.
+		// for a table or stream whose drop committed on meta before syncing
+		// to that shard, or entries of an index, of a unique constraint, or
+		// of a counter that an ALTER TABLE on meta dropped; skip those
+		// pending-drop spans in merged state validation while still surfacing
+		// genuine orphan rows missing from both meta and the Data Shard.
 		var pendingDropSpans []keyspace.Span
+		pendingDropTables := map[uint64]bool{}
+		pendingDropStreams := map[uint64]bool{}
 		if hasMeta {
 			for k, v := range m.Tables {
 				kb := []byte(k)
@@ -103,6 +128,13 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 				onMeta, ok := meta.Tables[k]
 				if !ok {
 					pendingDropSpans = append(pendingDropSpans, access.TableSpans(id)...)
+					pendingDropSpans = append(pendingDropSpans,
+						keyspace.ColumnarSeqGroupSpan(uint64(id)),
+						keyspace.StreamEventGroupSpan(uint64(id)),
+						keyspace.StreamMetaGroupSpan(uint64(id)),
+					)
+					pendingDropTables[uint64(id)] = true
+					pendingDropStreams[uint64(id)] = true
 					continue
 				}
 				if onMeta != v {
@@ -126,10 +158,34 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 			out.Tables[k] = v
 		}
 		for sid, evs := range m.Streams {
+			if pendingDropStreams[uint64(sid)] {
+				continue
+			}
 			if len(evs) > 0 {
 				out.Streams[sid] = append(out.Streams[sid], evs...)
 			}
 		}
+		for tid, rows := range m.Columnar {
+			if pendingDropTables[tid] {
+				continue
+			}
+			for _, r := range rows {
+				rk := colRowKey{table: tid, tenant: r.Tenant, at: r.Time, seq: r.Seq}
+				if prev, dup := colOwner[rk]; dup {
+					vs = append(vs, shardViolation("SH-1", "columnar table %d row (tenant=%q, time=%d, seq=%d) appears on both %q and %q", tid, r.Tenant, r.Time, r.Seq, prev, shardID))
+					continue
+				}
+				colOwner[rk] = shardID
+				out.Columnar[tid] = append(out.Columnar[tid], r)
+			}
+		}
+	}
+	for tid, rows := range out.Columnar {
+		if len(rows) == 0 {
+			delete(out.Columnar, tid)
+			continue
+		}
+		slices.SortFunc(rows, scanOrder)
 	}
 	return out, vs
 }
@@ -473,6 +529,122 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d auto-increment key for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
+		case bytes.HasPrefix(key, keys.ColumnarSeq.Tag()):
+			id, derr := decodeColumnarSeqTableID(key)
+			if derr != nil {
+				return
+			}
+			tbl, ok := tables[id]
+			if !ok {
+				return
+			}
+			if !tbl.HasTenant() {
+				if _, _, derr := keyspace.DecodeColumnarSeqKey(key, false); derr != nil {
+					vs = append(vs, shardViolation("SH-1", "shared table %d columnar_seq key on shard %q (%s) failed decode: %v", id, shardID, where, derr))
+					return
+				}
+				if shardID != shardmap.GlobalID {
+					vs = append(vs, shardViolation("SH-1", "shared table %d columnar_seq key placed on shard %q (%s), want %q", id, shardID, where, shardmap.GlobalID))
+				}
+				return
+			}
+			_, tn, derr := keyspace.DecodeColumnarSeqKey(key, true)
+			if derr != nil {
+				vs = append(vs, shardViolation("SH-1", "tenanted table %d columnar_seq key on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
+				return
+			}
+			tenantID, hasTenant := tn.ID()
+			if !hasTenant {
+				vs = append(vs, shardViolation("SH-1", "tenanted table %d columnar_seq key on shard %q (%s) has no tenant", id, shardID, where))
+				return
+			}
+			want := sm.ShardForTenant(tenantID)
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "table %d columnar_seq key for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.ConsumerState.Tag()):
+			if _, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
+				if shardID == shardmap.MetaID {
+					vs = append(vs, shardViolation("SH-1", "consumer_state shard meta key %x placed on %q (%s)", key, shardID, where))
+				}
+				return
+			}
+			if _, _, dlqTn, err := keyspace.DecodeConsumerDLQAgeKey(key); err == nil {
+				want := shardmap.GlobalID
+				tenantID, hasTenant := dlqTn.ID()
+				if hasTenant {
+					want = sm.ShardForTenant(tenantID)
+				}
+				if shardID != want {
+					vs = append(vs, shardViolation("SH-1", "consumer_state DLQ age key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
+				}
+				return
+			}
+			_, tn, _, derr := keyspace.DecodeConsumerStatePrefix(key)
+			if derr != nil {
+				vs = append(vs, shardViolation("SH-1", "shard %q (%s) has consumer_state key %x, which does not decode: %v", shardID, where, key, derr))
+				return
+			}
+			want := shardmap.GlobalID
+			tenantID, hasTenant := tn.ID()
+			if hasTenant {
+				want = sm.ShardForTenant(tenantID)
+			}
+			if shardID != want {
+				vs = append(vs, shardViolation("SH-1", "consumer_state key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
+			}
+		case bytes.HasPrefix(key, keys.StreamEnd.Tag()), bytes.HasPrefix(key, keys.StreamMeta.Tag()):
+			if shardID == shardmap.MetaID {
+				vs = append(vs, shardViolation("SH-1", "stream metadata key %x placed on %q (%s)", key, shardID, where))
+			}
+		}
+	}
+
+	checkColumnarScope := func(shardID string, tableID uint64, hasTenant bool, tenantID, where string) {
+		if shardID == shardmap.MetaID {
+			vs = append(vs, shardViolation("SH-1", "columnar table %d data placed on %q (%s)", tableID, shardID, where))
+			return
+		}
+		if tbl, ok := tables[catalog.ObjectID(tableID)]; ok {
+			if !tbl.HasTenant() {
+				if hasTenant || tenantID != "" {
+					vs = append(vs, shardViolation("SH-1", "shared columnar table %d carries tenant %q on shard %q (%s)", tableID, tenantID, shardID, where))
+				}
+				if shardID != shardmap.GlobalID {
+					vs = append(vs, shardViolation("SH-1", "shared columnar table %d placed on shard %q (%s), want %q", tableID, shardID, where, shardmap.GlobalID))
+				}
+				return
+			}
+			if !hasTenant || tenantID == "" {
+				vs = append(vs, shardViolation("SH-1", "tenanted columnar table %d has no tenant on shard %q (%s)", tableID, shardID, where))
+				return
+			}
+		}
+		want := shardmap.GlobalID
+		if hasTenant {
+			want = sm.ShardForTenant(tenantID)
+		}
+		if shardID != want {
+			vs = append(vs, shardViolation("SH-1", "columnar table %d %s placed on shard %q (%s), want %q", tableID, describeTenant(hasTenant, tenantID), shardID, where, want))
+		}
+	}
+
+	checkStreamEventBytes := func(shardID string, streamID logentry.StreamID, raw []byte, where string) {
+		if shardID == shardmap.MetaID {
+			vs = append(vs, shardViolation("SH-1", "stream %d event placed on %q (%s)", streamID, shardID, where))
+			return
+		}
+		ev, derr := logentry.DecodeStreamEvent(raw)
+		if derr != nil {
+			vs = append(vs, shardViolation("SH-1", "stream %d event on shard %q (%s) failed to decode: %v", streamID, shardID, where, derr))
+			return
+		}
+		want := shardmap.GlobalID
+		if ev.HasTenant {
+			want = sm.ShardForTenant(ev.Tenant)
+		}
+		if shardID != want {
+			vs = append(vs, shardViolation("SH-1", "stream %d event %s placed on shard %q (%s), want %q", streamID, describeTenant(ev.HasTenant, ev.Tenant), shardID, where, want))
 		}
 	}
 
@@ -481,18 +653,44 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			for k := range m.Tables {
 				checkKey(sid, []byte(k), "state")
 			}
+			for _, tid := range slices.Sorted(maps.Keys(m.Columnar)) {
+				for _, r := range m.Columnar[tid] {
+					checkColumnarScope(sid, tid, r.Tenant != "", r.Tenant, "state")
+				}
+			}
+			for _, streamID := range slices.Sorted(maps.Keys(m.Streams)) {
+				for _, se := range m.Streams[streamID] {
+					checkStreamEventBytes(sid, streamID, []byte(se.Data), "state")
+				}
+			}
 		}
 		for _, cm := range commitsByShard[sid] {
 			e, derr := logentry.DecodeEntry(cm.LSN, cm.Data)
 			if derr != nil {
 				continue
 			}
+			where := fmt.Sprintf("commit LSN %d", cm.LSN)
 			for _, mut := range e.Mutations {
 				switch mut := mut.(type) {
 				case logentry.TablePut:
-					checkKey(sid, mut.Key, fmt.Sprintf("commit LSN %d", cm.LSN))
+					checkKey(sid, mut.Key, where)
 				case logentry.TableDelete:
-					checkKey(sid, mut.Key, fmt.Sprintf("commit LSN %d", cm.LSN))
+					checkKey(sid, mut.Key, where)
+				case logentry.ColumnarAppend:
+					checkColumnarScope(sid, mut.TableID, mut.HasTenant, mut.Tenant, where)
+				case logentry.ColumnarDelete:
+					if sid == shardmap.MetaID {
+						vs = append(vs, shardViolation("SH-1", "columnar delete of table %d placed on %q (%s)", mut.TableID, sid, where))
+					} else if mut.HasTenant {
+						want := sm.ShardForTenant(mut.Tenant)
+						if sid != want {
+							vs = append(vs, shardViolation("SH-1", "columnar delete of table %d for tenant %q placed on shard %q (%s), want %q", mut.TableID, mut.Tenant, sid, where, want))
+						}
+					}
+				case logentry.StreamAppend:
+					for _, raw := range mut.Events {
+						checkStreamEventBytes(sid, mut.Stream, raw, where)
+					}
 				}
 			}
 		}

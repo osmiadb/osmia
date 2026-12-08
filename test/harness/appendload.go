@@ -252,6 +252,8 @@ func (p *planner) appendOp(rng *rand.Rand, modes *rand.Rand) txOp {
 		tn, name = p.appendTenant(rng), tnaoTable
 	}
 	switch k := rng.IntN(100); {
+	case k < 18:
+		return p.threeStoreOp(rng, modes, tn, name)
 	case k < 35:
 		steps := p.writes(rng, tn)
 		insert := rng.IntN(3) > 0
@@ -279,9 +281,45 @@ func (p *planner) appendOp(rng *rand.Rand, modes *rand.Rand) txOp {
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tn)}}})}
 }
 
-// badAppend returns a batch with a marker and one to three AppendBatch
-// elements of the Append-Only table name, one of whose rows breaks CHECK,
-// or has a STRING in the column k of INT64.
+// threeStoreOp returns a single transaction that atomically writes across all
+// three stores (KV DML + Columnar append + Stream EMIT/EmitMutation) on one
+// shard. When it has no structured AppendBatch or EmitMutation, it also runs
+// as an interactive Transaction (including rollbacks) via sendMode.
+func (p *planner) threeStoreOp(rng *rand.Rand, modes *rand.Rand, tn, aoName string) txOp {
+	steps := p.writes(rng, tn)
+	insert := rng.IntN(3) > 0
+	if insert {
+		steps = append(steps, p.appendInsert(rng, aoName))
+	}
+	var appends []AppendBatch
+	if !insert || rng.IntN(3) == 0 {
+		appends = append(appends, p.appendBatch(rng, aoName))
+	}
+	events := p.events(rng, tn, 1, false)
+	events[0].stream = keepStream
+	if len(appends) == 0 && rng.IntN(2) == 0 {
+		events[0].structured = false
+	}
+	emitSQL, emits := p.emitSteps(tn, events)
+	steps = append(steps, emitSQL...)
+	op := txOp{
+		method:  MethodExecuteTx,
+		tenant:  tn,
+		steps:   p.markedIn(tn, steps),
+		appends: appends,
+		emits:   emits,
+	}
+	if len(appends) == 0 && len(emits) == 0 {
+		return p.sendMode(modes, op)
+	}
+	return op
+}
+
+// badAppend returns a batch with a marker, a valid KV update, a valid Stream
+// EMIT, and one to three AppendBatch elements of the Append-Only table name,
+// one of whose rows breaks CHECK or has a STRING in the column k of INT64.
+// The batch must abort atomically so neither the KV update nor the Stream
+// EMIT takes effect.
 func (p *planner) badAppend(rng *rand.Rand, tn, name string) txOp {
 	var appends []AppendBatch
 	for range 1 + rng.IntN(3) {
@@ -299,7 +337,18 @@ func (p *planner) badAppend(rng *rand.Rand, tn, name string) txOp {
 	} else {
 		row[1], bad.Reason = StringValue("k"), reasons.TypeMismatch.Reason()
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, nil), appends: appends, badRow: bad}
+	kvTable := p.tables[0]
+	if tn != "" {
+		kvTable = p.tenantTables[0]
+	}
+	events := p.events(rng, tn, 1, false)
+	events[0].stream, events[0].structured = keepStream, false
+	emitSQL, _ := p.emitSteps(tn, events)
+	steps := append([]Step{{
+		SQL:    "UPDATE " + kvTable + " SET n = n + 1 WHERE k = 0",
+		Params: nil,
+	}}, emitSQL...)
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), appends: appends, badRow: bad}
 }
 
 // appendRead returns a statement that reads the Append-Only table name.

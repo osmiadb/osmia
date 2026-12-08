@@ -91,23 +91,31 @@ import (
 // The tables of the changes of the definitions. altNames are the names of
 // altA, which RENAME TO gives it in turn.
 const (
-	altTypes  = "alty"
-	altAppend = "alto"
-	altParent = "altp"
-	altChild  = "altr"
-	altGen    = "altq"
+	altTypes        = "alty"
+	altAppend       = "alto"
+	altParent       = "altp"
+	altChild        = "altr"
+	altGen          = "altq"
+	altTenantA      = tenantTablePrefix + "_alta"
+	altTenantAppend = tenantTablePrefix + "_alto"
+	// altOwnTenant is a dedicated tenant for alterPlan's tenanted straddles
+	// and paginated walks so concurrent PURGE TENANT ops on p.tenants never
+	// race with planned straddle assertions.
+	altOwnTenant = "alt-tenant-0"
 )
 
 var altNames = [2]string{"alta", "altb"}
 
 // The statements that create the tables of the changes.
 const (
-	createAltA = "CREATE TABLE alta (k INT64, w STRING, n INT64, u Nullable(STRING), PRIMARY KEY (k), INDEX (n), CONSTRAINT alta_ck CHECK (n > -1000000000), CONSTRAINT alta_u UNIQUE (u))"
-	createAltB = "CREATE TABLE " + altTypes + " (k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), g Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT alty_ck CHECK (k >= 0))"
-	createAltC = "CREATE APPEND ONLY TABLE " + altAppend + " (at TIMESTAMP, w STRING, n INT64, TIME INDEX (at), INDEX (n))"
-	createAltP = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
-	createAltR = "CREATE TABLE " + altChild + " (k INT64, p Nullable(REF(" + altParent + ")), q Nullable(REF(" + altParent + ")), PRIMARY KEY (k))"
-	createAltQ = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t Nullable(TIMESTAMP('Asia/Tokyo')), u Nullable(STRING), PRIMARY KEY (k))"
+	createAltA       = "CREATE TABLE alta (k INT64, w STRING, n INT64, u Nullable(STRING), PRIMARY KEY (k), INDEX (n), CONSTRAINT alta_ck CHECK (n > -1000000000), CONSTRAINT alta_u UNIQUE (u))"
+	createAltB       = "CREATE TABLE " + altTypes + " (k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), g Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT alty_ck CHECK (k >= 0))"
+	createAltC       = "CREATE APPEND ONLY TABLE " + altAppend + " (at TIMESTAMP, w STRING, n INT64, TIME INDEX (at), INDEX (n))"
+	createAltP       = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
+	createAltR       = "CREATE TABLE " + altChild + " (k INT64, p Nullable(REF(" + altParent + ")), q Nullable(REF(" + altParent + ")), PRIMARY KEY (k))"
+	createAltQ       = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t Nullable(TIMESTAMP('Asia/Tokyo')), u Nullable(STRING), PRIMARY KEY (k))"
+	createAltTenantA = "CREATE TABLE " + altTenantA + " (g STRING, k INT64, w STRING, n INT64, u Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k), INDEX (n), CONSTRAINT tn_alta_ck CHECK (n > -1000000000), CONSTRAINT tn_alta_u UNIQUE (u))"
+	createAltTenantC = "CREATE APPEND ONLY TABLE " + altTenantAppend + " (g STRING, at TIMESTAMP, w STRING, n INT64, TENANT KEY (g), TIME INDEX (at), INDEX (n))"
 )
 
 // altLocalTime is a time without an offset, which a write of the TIMESTAMP
@@ -186,7 +194,27 @@ var altDays = []time.Time{
 // alterCreateSteps returns the statements of the setup that create the
 // tables of the changes.
 func alterCreateSteps() []Step {
-	return []Step{{SQL: createAltA}, {SQL: createAltB}, {SQL: createAltC}, {SQL: createAltP}, {SQL: createAltR}, {SQL: createAltQ}}
+	return []Step{
+		{SQL: createAltA}, {SQL: createAltB}, {SQL: createAltC},
+		{SQL: createAltP}, {SQL: createAltR}, {SQL: createAltQ},
+		{SQL: createAltTenantA}, {SQL: createAltTenantC},
+	}
+}
+
+// alterTenantSetupSteps returns the statements of the setup that insert the
+// initial rows of the tenanted online-DDL tables (altTenantA and
+// altTenantAppend) for one tenant.
+func (p *planner) alterTenantSetupSteps(rng *rand.Rand) []Step {
+	var tuples []string
+	var params []Value
+	for k := range altHot {
+		tuples = append(tuples, "(?, ?, ?)")
+		params = append(params, Int64Value(int64(k)), p.writer(), Int64Value(startAmount))
+	}
+	return []Step{
+		{SQL: "INSERT INTO " + altTenantA + " (k, w, n) VALUES " + strings.Join(tuples, ", "), Params: params},
+		p.altCInsertIn(rng, altTenantAppend),
+	}
 }
 
 // alterSetupSteps returns the statements of the setup that insert the rows
@@ -282,18 +310,30 @@ func (p *planner) altCRow(rng *rand.Rand) []Value {
 
 // altCInsert returns an INSERT of one or two rows into altAppend.
 func (p *planner) altCInsert(rng *rand.Rand) Step {
+	return p.altCInsertIn(rng, altAppend)
+}
+
+// altCInsertIn returns an INSERT of one or two rows into table (altAppend or
+// altTenantAppend).
+func (p *planner) altCInsertIn(rng *rand.Rand, table string) Step {
 	var tuples []string
 	var params []Value
 	for range 1 + rng.IntN(2) {
 		tuples = append(tuples, "(?, ?, ?)")
 		params = append(params, p.altCRow(rng)...)
 	}
-	return Step{SQL: "INSERT INTO " + altAppend + " (at, w, n) VALUES " + strings.Join(tuples, ", "), Params: params}
+	return Step{SQL: "INSERT INTO " + table + " (at, w, n) VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // altCAppend returns an AppendBatch of one or two rows of altAppend.
 func (p *planner) altCAppend(rng *rand.Rand) AppendBatch {
-	a := AppendBatch{Table: altAppend, Columns: []string{"at", "w", "n"}}
+	return p.altCAppendIn(rng, altAppend)
+}
+
+// altCAppendIn returns an AppendBatch of one or two rows of table (altAppend
+// or altTenantAppend).
+func (p *planner) altCAppendIn(rng *rand.Rand, table string) AppendBatch {
+	a := AppendBatch{Table: table, Columns: []string{"at", "w", "n"}}
 	for range 1 + rng.IntN(2) {
 		a.Rows = append(a.Rows, p.altCRow(rng))
 	}
@@ -310,6 +350,8 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 		return p.altChildOp(rng)
 	case 3:
 		return p.altGenOp(rng)
+	case 4, 5:
+		return p.altTenantOp(rng)
 	}
 	name := altNames[rng.IntN(len(altNames))]
 	hot := func() Value { return Int64Value(int64(rng.IntN(altHot))) }
@@ -336,10 +378,12 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 	case k < 42:
 		steps = []Step{{SQL: "INSERT INTO " + name + " (k, w, n, " + altDefault + ") VALUES (?, ?, ?, ?)", Params: []Value{Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), p.writer(), Int64Value(startAmount), Int64Value(int64(rng.IntN(100)))}}}
 	case k < 66:
-		op := txOp{method: MethodExecuteTx, steps: p.marked(nil), appends: []AppendBatch{p.altCAppend(rng)}}
+		var op txOp
 		if rng.IntN(2) == 0 {
-			op.steps = p.marked([]Step{p.altCInsert(rng)})
-			op.appends = nil
+			op = txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altCInsert(rng)})}
+		} else {
+			app := p.altCAppend(rng)
+			op = txOp{method: MethodExecuteTx, steps: p.marked(nil), appends: []AppendBatch{app}}
 		}
 		return p.altMode(rng, op)
 	case k < 74:
@@ -357,9 +401,54 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 }
 
 // altPartsOpOneIn says how often a request of a worker on the tables of
-// the changes writes altTypes, two in altPartsOpOneIn, and altChild and
-// altGen, one in altPartsOpOneIn each.
-const altPartsOpOneIn = 7
+// the changes writes altTypes (2), altChild (1), altGen (1), and tenanted
+// alter tables (2), out of altPartsOpOneIn.
+const altPartsOpOneIn = 9
+
+// altTenantOp returns a concurrent tenanted write/read or a CROSS TENANT
+// scatter-gather Query read on altTenantA and altTenantAppend while online DDL
+// runs on them.
+func (p *planner) altTenantOp(rng *rand.Rand) txOp {
+	tn := p.tenants[rng.IntN(len(p.tenants))]
+	hot := func() Value { return Int64Value(int64(rng.IntN(altHot))) }
+	switch k := rng.IntN(100); {
+	case k < 14:
+		steps := []Step{{SQL: "INSERT INTO " + altTenantA + " (k, w, n) VALUES (?, ?, ?)", Params: []Value{Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), p.writer(), Int64Value(startAmount)}}}
+		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+	case k < 28:
+		steps := []Step{{SQL: "UPDATE " + altTenantA + " SET n = n + ?, w = ? WHERE k = ?", Params: []Value{Int64Value(int64(rng.IntN(11) - 5)), p.writer(), hot()}}}
+		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+	case k < 36:
+		col := altAdded
+		if rng.IntN(2) == 0 {
+			col = altRenamed
+		}
+		steps := []Step{{SQL: "UPDATE " + altTenantA + " SET " + col + " = ?, w = ? WHERE k = ?", Params: []Value{Int64Value(int64(rng.IntN(100))), p.writer(), hot()}}}
+		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+	case k < 42:
+		steps := []Step{{SQL: "DELETE FROM " + altTenantA + " WHERE k = ?", Params: []Value{hot()}}}
+		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+	case k < 64:
+		var op txOp
+		if rng.IntN(2) == 0 {
+			op = txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{p.altCInsertIn(rng, altTenantAppend)})}
+		} else {
+			app := p.altCAppendIn(rng, altTenantAppend)
+			op = txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, nil), appends: []AppendBatch{app}}
+		}
+		return p.altMode(rng, op)
+	case k < 72:
+		return txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT k, w, n FROM " + altTenantA + " WHERE n >= ? ORDER BY k", Params: []Value{Int64Value(startAmount - 20)}}}}
+	case k < 80:
+		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT g, k, w, n FROM " + altTenantA + " WHERE n >= ? ORDER BY g, k", Params: []Value{Int64Value(startAmount - 20)}}}}
+	case k < 88:
+		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT g, count(*) AS c, sum(n) AS s FROM " + altTenantA + " GROUP BY g ORDER BY g"}}}
+	case k < 94:
+		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT g, count(*) AS c, sum(n) AS s FROM " + altTenantAppend + " WHERE n = ? GROUP BY g ORDER BY g", Params: []Value{Int64Value(int64(rng.IntN(8)))}}}}
+	default:
+		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT g, at, w, n FROM " + altTenantAppend + " ORDER BY g, at"}}}
+	}
+}
 
 // altTypesOp returns a request of a worker that writes altTypes, which
 // reads its random numbers from rng: an insert of a row at a key of the
@@ -451,7 +540,8 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	// append rows.
 	ddl("ALTER TABLE " + altAppend + " ADD COLUMN cd Nullable(INT64) DEFAULT 4")
 	ddl("ALTER TABLE " + altAppend + " SET TTL at + INTERVAL '36500 days'")
-	dml(txOp{method: MethodExecuteTx, steps: p.marked(nil), appends: []AppendBatch{p.altCAppend(rng)}})
+	altCApp := p.altCAppend(rng)
+	dml(txOp{method: MethodExecuteTx, steps: p.marked(nil), appends: []AppendBatch{altCApp}})
 	ddl("ALTER TABLE " + altAppend + " ADD COLUMN ce INT64 DEFAULT 6")
 	ddl("ALTER TABLE " + altAppend + " DROP INDEX (n)")
 	ddl("ALTER TABLE " + altAppend + " DROP TTL")
@@ -535,7 +625,98 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ddl("ALTER TABLE " + b + " DROP COLUMN " + altDefault)
 	ddl("ALTER TABLE " + b + " RENAME TO " + a)
 	ddl("ALTER TABLE " + a + " DROP COLUMN " + altRenamed)
+	// Shared page_token walk straddling a non-conflicting ALTER TABLE ADD COLUMN.
+	ops = append(ops, p.pageStraddle("", "SELECT k, w, n FROM "+a+" ORDER BY k ASC", 2, "ALTER TABLE "+a+" ADD COLUMN apg Nullable(INT64) DEFAULT 1"))
+	ddl("ALTER TABLE " + a + " DROP COLUMN apg")
+	// Tenanted standard table (altTenantA) and tenanted Append-Only table
+	// (altTenantAppend) online DDL, straddling page_token walks, and tenanted
+	// DROP COLUMN straddle on a dedicated tenant across a Data Shard.
+	tn := altOwnTenant
+	var tnTuples []string
+	var tnParams []Value
+	for k := range altHot {
+		tnTuples = append(tnTuples, "(?, ?, ?)")
+		tnParams = append(tnParams, Int64Value(int64(k)), p.writer(), Int64Value(startAmount))
+	}
+	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+		{SQL: "INSERT INTO " + altTenantA + " (k, w, n) VALUES " + strings.Join(tnTuples, ", "), Params: tnParams},
+		p.altCInsertIn(rng, altTenantAppend),
+		p.altCInsertIn(rng, altTenantAppend),
+	})})
+	ddl("ALTER TABLE " + altTenantA + " ADD COLUMN " + altAdded + " Nullable(INT64) DEFAULT 3")
+	ops = append(ops, p.pageStraddle(tn, "SELECT k, w, n FROM "+altTenantA+" ORDER BY k ASC", 2, "ALTER TABLE "+altTenantA+" ADD COLUMN "+altDefault+" INT64 DEFAULT 7"))
+	ddl("ALTER TABLE " + altTenantA + " RENAME COLUMN " + altAdded + " TO " + altRenamed)
+	ops = append(ops, p.tenantStraddle(tn)...)
+	ddl("ALTER TABLE " + altTenantA + " DROP INDEX (n)")
+	ddl("ALTER TABLE " + altTenantA + " DROP CONSTRAINT tn_alta_ck")
+	ddl("ALTER TABLE " + altTenantA + " DROP CONSTRAINT tn_alta_u")
+	ddl("ALTER TABLE " + altTenantA + " DROP COLUMN " + altDefault)
+	ddl("ALTER TABLE " + altTenantA + " DROP COLUMN " + altRenamed)
+	ops = append(ops, p.pageStraddle(tn, "SELECT at, w, n FROM "+altTenantAppend+" ORDER BY at ASC", 1, "ALTER TABLE "+altTenantAppend+" ADD COLUMN cd Nullable(INT64) DEFAULT 4"))
+	ddl("ALTER TABLE " + altTenantAppend + " SET TTL at + INTERVAL '36500 days'")
+	tnAltCApp := p.altCAppendIn(rng, altTenantAppend)
+	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, nil), appends: []AppendBatch{tnAltCApp}})
+	ddl("ALTER TABLE " + altTenantAppend + " DROP INDEX (n)")
+	ddl("ALTER TABLE " + altTenantAppend + " DROP TTL")
+	ddl("ALTER TABLE " + altTenantAppend + " DROP COLUMN cd")
 	return ops
+}
+
+// pageStraddle returns a planned Query pagination walk (forward + backward)
+// whose ALTER TABLE alterSQL runs after page 0 and before page 1 resumes with
+// page_token.
+func (p *planner) pageStraddle(tn, sql string, pageSize uint32, alterSQL string) txOp {
+	p.pageChains++
+	ch := p.ddlOp([]Step{{SQL: alterSQL}})
+	ch.planned = true
+	return txOp{
+		method:           MethodQuery,
+		tenant:           tn,
+		planned:          true,
+		minLatestCatalog: true,
+		steps:            []Step{{SQL: sql, PageSize: pageSize}},
+		pageWalk: &pageWalk{
+			chainID:  p.pageChains,
+			backward: true,
+			maxPages: 6,
+			between:  &ch,
+		},
+	}
+}
+
+// tenantStraddle runs an interactive Transaction (StraddleDisjointWrite) on
+// altTenantA for tenant tn across ALTER TABLE altTenantA DROP COLUMN tdk0.
+func (p *planner) tenantStraddle(tn string) []txOp {
+	const col = "tdk0"
+	key := Int64Value(altOwnKeys)
+	add := p.ddlOp([]Step{{SQL: "ALTER TABLE " + altTenantA + " ADD COLUMN " + col + " Nullable(INT64)"}})
+	add.planned = true
+	row := txOp{method: MethodExecuteTx, tenant: tn, planned: true, minLatestCatalog: true, steps: p.markedIn(tn, []Step{
+		{SQL: "INSERT INTO " + altTenantA + " (k, w, n, " + col + ") VALUES (?, ?, ?, ?)", Params: []Value{key, p.writer(), Int64Value(startAmount), Int64Value(1)}},
+	})}
+	drop := p.ddlOp([]Step{{SQL: "ALTER TABLE " + altTenantA + " DROP COLUMN " + col}})
+	drop.planned = true
+	first := []Step{{SQL: "SELECT k, w FROM " + altTenantA + " WHERE k = ?", Params: []Value{key}}}
+	rest := p.markedIn(tn, []Step{{SQL: "UPDATE " + altTenantA + " SET w = ? WHERE k = ?", Params: []Value{p.writer(), key}}})
+	tx := txOp{method: MethodTransaction, tenant: tn, planned: true, minLatestCatalog: true, straddle: StraddleDisjointWrite, steps: first, between: &drop, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
+	return []txOp{add, row, tx}
+}
+
+// crashAlterPlan returns a compact online-DDL worker sequence for crashTxLoad
+// covering shared Append-Only DDL, tenanted standard and Append-Only DDL, and
+// a DROP COLUMN interactive straddle within a short VFS recording budget.
+func (p *planner) crashAlterPlan() []txOp {
+	ddl := func(sql string) txOp {
+		op := p.ddlOp([]Step{{SQL: sql}})
+		op.planned = true
+		return op
+	}
+	ops := []txOp{
+		ddl("ALTER TABLE " + altAppend + " ADD COLUMN crash_c Nullable(INT64) DEFAULT 4"),
+		ddl("ALTER TABLE " + altTenantA + " ADD COLUMN crash_t Nullable(INT64) DEFAULT 3"),
+		ddl("ALTER TABLE " + altTenantAppend + " SET TTL at + INTERVAL '36500 days'"),
+	}
+	return append(ops, p.straddle(altNames[0], 1)...)
 }
 
 // straddle returns the requests of the worker of the changes for the
@@ -620,7 +801,7 @@ func (p *planner) indexStraddle(b string) []txOp {
 // after the load.
 func altFinalReads() []txOp {
 	var ops []txOp
-	for _, name := range []string{altNames[0], altNames[1], altTypes, altAppend, altParent, altChild, altGen} {
+	for _, name := range []string{altNames[0], altNames[1], altTypes, altAppend, altParent, altChild, altGen, altTenantA, altTenantAppend} {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
 	}
 	return ops

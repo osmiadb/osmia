@@ -46,15 +46,13 @@ func checkJSONItems(t *testing.T, cl *client, from string, params []*osmiav1.Val
 // document as it is. A NULL document or path gives NULL.
 func TestJSONReadsTheValueAtAPath(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createJSONDocs))
-			cl.batch(t, sqlStep("INSERT INTO jdocs (id, doc, p) VALUES (1, ?, '$.a.b[1].c'), (2, NULL, NULL)", jsonValue(jsonDoc)))
 			yes, no, null := boolValue(true), boolValue(false), nullValue()
 			const (
 				nJSON   = "Nullable(JSON)"
@@ -143,6 +141,9 @@ func TestJSONReadsTheValueAtAPath(t *testing.T) {
 			// A path that is not valid fails only where it is evaluated.
 			cl.checkBoth(t, "SELECT id FROM jdocs WHERE id = 3 AND json_exists(doc, '$[*]')", nil, ids, nil, true)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createJSONDocs))
+		admin.batch(t, sqlStep("INSERT INTO jdocs (id, doc, p) VALUES (1, ?, '$.a.b[1].c'), (2, NULL, NULL)", jsonValue(jsonDoc)))
 	})
 }
 
@@ -153,9 +154,9 @@ func TestJSONReadsTheValueAtAPath(t *testing.T) {
 func TestJSONBuildsAndChangesDocuments(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -236,16 +237,14 @@ func TestJSONBuildsAndChangesDocuments(t *testing.T) {
 // statement fails its batch, which writes nothing.
 func TestJSONErrors(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createJSONDocs))
-			cl.batch(t, sqlStep(`INSERT INTO jdocs (id, doc, p) VALUES (1, '{"a":[1]}', NULL)`))
 			update := sqlStep("UPDATE jdocs SET p = 'changed'")
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
 			for _, path := range []string{
@@ -322,5 +321,8 @@ func TestJSONErrors(t *testing.T) {
 			}
 			cl.checkBoth(t, "SELECT p FROM jdocs", nil, []*osmiav1.Column{{Name: "p", Type: "Nullable(STRING)"}}, []*osmiav1.Row{values(nullValue())}, true)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createJSONDocs))
+		admin.batch(t, sqlStep(`INSERT INTO jdocs (id, doc, p) VALUES (1, '{"a":[1]}', NULL)`))
 	})
 }

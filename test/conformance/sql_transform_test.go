@@ -85,9 +85,9 @@ func (tl *transformTally) skipped() int { return tl.wider + tl.narrower + tl.ord
 func TestTransformedFormsOfGeneratedQueriesGiveTheSameRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it sends one batch to create its tables, and runs its queries with Query, whose rows do not depend on the send mode"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it sends one batch to create its tables, and runs its queries with Query, whose rows do not depend on the send mode"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

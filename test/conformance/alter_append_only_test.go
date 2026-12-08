@@ -25,9 +25,9 @@ import (
 func TestAlterTableOfAnAppendOnlyTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("DDL runs in a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("DDL runs in a batch"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -244,15 +244,12 @@ func TestDropColumnErasesTheBytesOfTheColumnFromTheFiles(t *testing.T) {
 func TestSetTTLAndDropTTLChangeTheExpiryOfAnAppendOnlyTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:         entryPoints,
-		configurations:      []configuration{configInMemory},
-		configurationReason: "AdvanceClock moves the virtual clock of a server with --in-memory, and runs the changes that the time makes",
-		sends:               batchOnly("the test moves the clock between batches"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test moves the clock between batches"),
 		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
+			cl, now, advanceAndSweep := startAppendOnlyClockIn(t, c)
 			cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE metrics (at TIMESTAMP, n INT64, TIME INDEX (at))"))
-			now := advance(t, cl, time.Second).Unix()
 			cl.batch(t,
 				sqlStep("INSERT INTO metrics (at, n) VALUES (?, 1), (?, 2)", epochAt(now), epochAt(now)),
 				sqlStep("INSERT INTO metrics (at, n) VALUES (?, 9)", epochAt(now+5*daySeconds)))
@@ -261,16 +258,17 @@ func TestSetTTLAndDropTTLChangeTheExpiryOfAnAppendOnlyTable(t *testing.T) {
 				t.Helper()
 				cl.checkBoth(t, "SELECT ttl_interval FROM system.tables WHERE table_name = 'metrics'", nil, []*osmiav1.Column{{Name: "ttl_interval", Type: "Nullable(INTERVAL)"}}, []*osmiav1.Row{values(want)}, false)
 			}
-			advance(t, cl, 3*24*time.Hour)
+			advanceAndSweep(3 * 24 * time.Hour)
 			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, int64Rows(1, 2, 9), false)
 			cl.execDDL(t, sqlStep("ALTER TABLE metrics SET TTL at + INTERVAL '2 days'"))
 			ttl(intervalValue(2*daySeconds, 0))
-			advance(t, cl, time.Hour)
+			advanceAndSweep(time.Hour)
+			awaitRows(t, cl, "SELECT n FROM metrics", int64Rows(9))
 			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, int64Rows(9), false)
 			cl.execDDL(t, sqlStep("ALTER TABLE metrics DROP TTL"))
 			ttl(nullValue())
 			cl.batch(t, sqlStep("INSERT INTO metrics (at, n) VALUES (?, 3)", epochAt(now)))
-			advance(t, cl, 3*24*time.Hour)
+			advanceAndSweep(3 * 24 * time.Hour)
 			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, int64Rows(3, 9), false)
 		},
 	})
@@ -285,9 +283,9 @@ func TestSetTTLAndDropTTLChangeTheExpiryOfAnAppendOnlyTable(t *testing.T) {
 func TestAnAppendCommitsAcrossAChangeOfItsAppendOnlyTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

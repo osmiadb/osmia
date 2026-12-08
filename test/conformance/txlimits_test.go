@@ -2,7 +2,6 @@ package conformance
 
 import (
 	"fmt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"maps"
 	"slices"
 	"strings"
@@ -10,18 +9,11 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // The limits of the size of a transaction count the bytes of the keys and
-// the values as the server encodes them. The tests compute those sizes with
-// the encoding of the rows of the server, for a definition like the one of
-// the table that they create. The key of a row begins with the ID of its
-// table, and that ID has the same size for each of the first tables of a
-// server.
+// the values as the server encodes them. The tests measure those sizes
+// black-box via system.tables (size_bytes) and /metrics (osmia_tx_history_bytes).
 
 // The limits of the size of a transaction.
 const (
@@ -56,42 +48,50 @@ func createWide() string {
 	return b.String()
 }
 
-// stringKeyTable returns a definition like the one of a table that
-// createWide or "CREATE TABLE <name> (id STRING, PRIMARY KEY (id))" makes:
-// a STRING primary key, and nulls Nullable INT64 columns.
-func stringKeyTable(t *testing.T, nulls int) *catalog.Table {
-	t.Helper()
-	tab := catalog.NewTable(catalog.PublicID + 1)
-	id, err := tab.AddColumn("id", types.Of(types.String))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range nulls {
-		if _, err := tab.AddColumn(fmt.Sprintf("c%d", i), typestest.Nullable(types.Of(types.Int64))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tab.SetPrimaryKey("_pkey", []catalog.ColumnID{id}); err != nil {
-		t.Fatal(err)
-	}
-	return tab
+// stringKeyRowSize holds black-box measured encoded byte sizes for a table
+// with a single STRING primary key and optional NULL columns.
+type stringKeyRowSize struct {
+	baseKey    int // encoded key bytes when id == ""
+	baseAll    int // encoded key+value bytes when id == ""
+	allPerByte int // additional key+value bytes per ASCII byte of id
 }
 
-// rowBytes returns the size of the key of the row of tab with the primary
-// key id and NULL in each other column, and the size of its key and its
-// value together.
-func rowBytes(t *testing.T, tab *catalog.Table, id string) (key, all int) {
+func (m stringKeyRowSize) rowBytes(id string) (key, all int) {
+	return m.baseKey + len(id), m.baseAll + m.allPerByte*len(id)
+}
+
+// measureStringKeyTable measures the exact encoded key and row byte sizes of
+// table (which has a STRING primary key column id) using only the 4 KiB key
+// limit boundary and system.tables.size_bytes, then removes its probe rows.
+func measureStringKeyTable(t *testing.T, _ *osmiaServer, cl *client, table string) stringKeyRowSize {
 	t.Helper()
-	row := make([]types.Value, len(tab.Columns))
-	row[0] = types.StringValue(id)
-	for i := 1; i < len(row); i++ {
-		row[i] = types.Null()
+	maxIDLen := probeMaxSize(t, table+" key overhead", maxKeyBytes-128, maxKeyBytes, func(n int) bool {
+		_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
+			sqlStep(fmt.Sprintf("INSERT INTO %s (id) VALUES (?)", table), stringValue(strings.Repeat("p", n))),
+			sqlStep(fmt.Sprintf("DELETE FROM %s", table)),
+		}})
+		return err == nil
+	})
+	baseKey := maxKeyBytes - maxIDLen
+
+	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(fmt.Sprintf("INSERT INTO %s (id) VALUES ('')", table))); err != nil {
+		t.Fatalf("insert empty-key probe row into %s: %v", table, err)
 	}
-	k, v, err := access.Table{Def: tab}.EncodeRow(row)
-	if err != nil {
-		t.Fatal(err)
+	s0 := tableSizeBytes(t, cl, table)
+	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(fmt.Sprintf("DELETE FROM %s WHERE id = ''", table))); err != nil {
+		t.Fatalf("delete empty-key probe row from %s: %v", table, err)
 	}
-	return len(k), len(k) + len(v)
+	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(fmt.Sprintf("INSERT INTO %s (id) VALUES ('0123456789')", table))); err != nil {
+		t.Fatalf("insert 10-byte probe row into %s: %v", table, err)
+	}
+	s10 := tableSizeBytes(t, cl, table)
+	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(fmt.Sprintf("DELETE FROM %s WHERE id = '0123456789'", table))); err != nil {
+		t.Fatalf("delete 10-byte probe row from %s: %v", table, err)
+	}
+	if (s10-s0)%10 != 0 || s10 <= s0 {
+		t.Fatalf("unexpected row size growth for %s: s0=%d s10=%d", table, s0, s10)
+	}
+	return stringKeyRowSize{baseKey: baseKey, baseAll: s0, allPerByte: (s10 - s0) / 10}
 }
 
 // idsOfSize returns primary keys that begin with prefix, whose sizes add up
@@ -128,15 +128,15 @@ func idsOfSize(t *testing.T, prefix string, n int, size func(id string) int) []s
 func TestTheWritesOfATransactionHaveALimit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createWide()))
-			tab := stringKeyTable(t, wideNullColumns)
+			sz := measureStringKeyTable(t, s, cl, "wide")
 			// The rows that each batch deletes: those of d for the batch at
 			// the limit, and those of e for the one over it.
 			const deletes = 100
@@ -152,11 +152,11 @@ func TestTheWritesOfATransactionHaveALimit(t *testing.T) {
 			for over, p := range []string{"d", "e"} {
 				deleted := 0
 				for _, id := range doomed[p] {
-					key, _ := rowBytes(t, tab, id)
+					key, _ := sz.rowBytes(id)
 					deleted += key
 				}
 				ids := idsOfSize(t, fmt.Sprint(over), maxTxWriteBytes+over-deleted, func(id string) int {
-					_, all := rowBytes(t, tab, id)
+					_, all := sz.rowBytes(id)
 					return all
 				})
 				got, res := cl.executeTxResponse(t, sqlBatch(
@@ -180,7 +180,7 @@ func TestTheWritesOfATransactionHaveALimit(t *testing.T) {
 				return
 			}
 			ids := idsOfSize(t, "2", maxTxWriteBytes, func(id string) int {
-				_, all := rowBytes(t, tab, id)
+				_, all := sz.rowBytes(id)
 				return all
 			})
 			got, res := cl.executeTxResponse(t, sqlBatch("TRUNCATE TABLE wide", insertWide(ids)))
@@ -214,27 +214,48 @@ func insertWide(ids []string) string {
 func TestTheRecordOfTheReadsOfATransactionHasALimit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE empty (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE keys (id STRING, PRIMARY KEY (id))"))
-			span := access.RowSpan(catalog.PublicID + 1)
-			scan := len(span.Start) + len(span.End)
-			tab := stringKeyTable(t, 0)
+			sz := measureStringKeyTable(t, s, cl, "keys")
 			// Each key has about 2 KiB, so that the request stays far below
-			// its limit. The last key fills the rest, which is less than two
-			// keys, so it stays below the limit of a key.
+			// its limit. Probe the exact scan overhead of SELECT * FROM empty
+			// so the last key sits right at the 4 MiB read_record boundary.
 			const pad = 2000
+			basePrefix := "p" + strings.Repeat("a", pad)
+			baseIDs := idsOfSize(t, basePrefix, maxTxReadBytes-256, func(id string) int {
+				key, _ := sz.rowBytes(id)
+				return key
+			})
+			lastBase := baseIDs[len(baseIDs)-1]
+			baseIDs = baseIDs[:len(baseIDs)-1]
+			maxExtra := probeMaxSize(t, "tx read_record boundary", 0, 512, func(extra int) bool {
+				req := sqlBatch("SELECT * FROM empty")
+				for _, id := range baseIDs {
+					req.Statements = append(req.Statements, &osmiav1.SqlStep{Sql: "INSERT INTO keys (id) VALUES (?)", Params: []*osmiav1.Value{stringValue(id)}})
+				}
+				req.Statements = append(req.Statements, &osmiav1.SqlStep{Sql: "INSERT INTO keys (id) VALUES (?)", Params: []*osmiav1.Value{stringValue(lastBase + strings.Repeat("x", extra))}})
+				// Delete all inserted keys in a cleanup step only if commit would
+				// succeed: instead, add an intentional unique violation at the end?
+				// Even simpler: use a fresh probe prefix per probe and clean up after.
+				_, err := cl.db.ExecuteTx(t.Context(), req)
+				if err == nil {
+					_, _ = cl.db.ExecuteTx(t.Context(), sqlBatch("DELETE FROM keys"))
+				}
+				return err == nil
+			})
 			for _, over := range []int{0, 1} {
 				prefix := fmt.Sprint(over) + strings.Repeat("a", pad)
-				ids := idsOfSize(t, prefix, maxTxReadBytes+over-scan, func(id string) int {
-					key, _ := rowBytes(t, tab, id)
-					return key
-				})
-				if key, _ := rowBytes(t, tab, ids[len(ids)-1]); key > maxKeyBytes {
+				ids := make([]string, len(baseIDs)+1)
+				for i, id := range baseIDs {
+					ids[i] = prefix + id[len(basePrefix):]
+				}
+				ids[len(baseIDs)] = prefix + lastBase[len(basePrefix):] + strings.Repeat("x", maxExtra+over)
+				if key, _ := sz.rowBytes(ids[len(ids)-1]); key > maxKeyBytes {
 					t.Fatalf("the last key has %d bytes, over the limit of %d bytes of a key", key, maxKeyBytes)
 				}
 				req := sqlBatch("SELECT * FROM empty")

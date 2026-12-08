@@ -99,9 +99,9 @@ const (
 func TestATableHasAtMost1000Columns(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -122,10 +122,10 @@ func TestATableHasAtMost1000Columns(t *testing.T) {
 func TestADefinitionHasAtMost1MiB(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("CREATE TABLE DDL statements run in ExecuteTx batches"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -159,11 +159,10 @@ func TestADefinitionHasAtMost1MiB(t *testing.T) {
 func TestTheCatalogHasAtMost64MiB(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		// The size of the catalog does not depend on the entry point.
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the tables of the test fill the catalog in batches of many statements, which an interactive transaction counts the same way"),
-		large:          true,
+		entry:  GRPCOnly("the 64 MiB catalog size limit does not depend on entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("the tables of the test fill the catalog in batches of many statements, which an interactive transaction counts the same way"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

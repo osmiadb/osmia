@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"context"
 	"debug/buildinfo"
 	"io"
 	"maps"
@@ -30,12 +31,17 @@ type endpointsResponse struct {
 // endpointsGet sends GET to the path p of the server s without a token.
 func endpointsGet(t *testing.T, s *osmiaServer, p string) endpointsResponse {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.baseURL()+p, nil)
+	return endpointsGetCtx(t, t.Context(), s, p)
+}
+
+func endpointsGetCtx(t *testing.T, ctx context.Context, s *osmiaServer, p string) endpointsResponse {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.baseURL()+p, nil)
 	if err != nil {
 		t.Fatalf("make the request GET %s: %v", p, err)
 	}
 	tr := &http.Transport{}
-	t.Cleanup(tr.CloseIdleConnections)
+	defer tr.CloseIdleConnections()
 	res, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
 		t.Fatalf("GET %s: %v", p, err)
@@ -55,7 +61,12 @@ func endpointsGet(t *testing.T, s *osmiaServer, p string) endpointsResponse {
 // Prometheus.
 func endpointsScrape(t *testing.T, s *osmiaServer) map[string]*dto.MetricFamily {
 	t.Helper()
-	res := endpointsGet(t, s, "/metrics")
+	return endpointsScrapeCtx(t, t.Context(), s)
+}
+
+func endpointsScrapeCtx(t *testing.T, ctx context.Context, s *osmiaServer) map[string]*dto.MetricFamily {
+	t.Helper()
+	res := endpointsGetCtx(t, ctx, s, "/metrics")
 	if res.status != http.StatusOK {
 		t.Fatalf("GET /metrics = %d, want 200", res.status)
 	}
@@ -82,9 +93,11 @@ func endpointsLabels(m *dto.Metric) map[string]string {
 func TestEndpointsServeEverythingOnTheListenPort(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo and HTTP endpoints only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t)
+			s := startIn(t, c.configuration)
 			got := newClient(t, s, c.entryPoint).getServerInfo(t)
 			if got.code != 0 && got.code != connect.CodeUnimplemented {
 				t.Errorf("GetServerInfo on %s = %+v, want an answer of the RPC", s.addr, got)
@@ -112,9 +125,11 @@ func TestEndpointsHealthzAndReadyzAnswerWithOnlyTheStatus(t *testing.T) {
 func TestEndpointsMetricsIsPrometheusText(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo and scrapes /metrics only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t)
+			s := startIn(t, c.configuration)
 			rpc := newClient(t, s, c.entryPoint).getServerInfo(t)
 			families := endpointsScrape(t, s)
 

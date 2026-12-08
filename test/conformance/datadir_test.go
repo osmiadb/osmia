@@ -17,6 +17,7 @@ import (
 // awaitServer.
 func startDiskServer(t *testing.T, args, env []string) *osmiaServer {
 	t.Helper()
+	recordServerConfig(t, configSingleNode)
 	return awaitServer(t, startOsmia(t, append([]string{"--listen", listenAnyPort}, args...), env))
 }
 
@@ -107,7 +108,9 @@ func TestDataDirRefusesAFile(t *testing.T) {
 func TestTestServiceRefusesAServerWithoutInMemory(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: DiskOnly("TestService.AdvanceClock is refused only on a server without --in-memory"),
+		send:   NoTransactions("calls AdvanceClock only"),
 		run: func(t *testing.T, c combination) {
 			s := startDiskServer(t, []string{"--data-dir", t.TempDir()}, nil)
 			cl := newClient(t, s, c.entryPoint)

@@ -117,9 +117,9 @@ func withNullable(types []*sqlType) []*sqlType {
 func TestAValueOfEachTypeComesBackFromItsParameter(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -142,40 +142,41 @@ func TestAValueOfEachTypeComesBackFromItsParameter(t *testing.T) {
 // whose keys are not STRING have no text form.
 func TestAValueOfEachTypeReadsBackFromItsText(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	g := newGenerator(t)
+	var types []*sqlType
+	for _, typ := range withNullable(g.scalarTypes()) {
+		if typ.hasText() {
+			types = append(types, typ)
+		}
+	}
+	types = append(types, g.compositeTypes(40, true)...)
+	tt := newTypeTable(g, "texts", types)
+	items := []string{"id"}
+	for i, typ := range types {
+		expr := "CAST(" + column(i) + " AS STRING)"
+		if typ.composite() {
+			expr = "CAST(CAST(CAST(" + column(i) + " AS JSON) AS STRING) AS JSON)"
+		}
+		items = append(items, "CAST("+expr+" AS "+typ.nonNull().String()+") AS "+column(i))
+	}
+	columns, rows := tt.result(func(typ *sqlType, v genValue) *osmiav1.Value {
+		if typ.composite() {
+			return readBack(typ, v.want)
+		}
+		return v.want
+	})
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			g := newGenerator(t)
-			var types []*sqlType
-			for _, typ := range withNullable(g.scalarTypes()) {
-				if typ.hasText() {
-					types = append(types, typ)
-				}
-			}
-			types = append(types, g.compositeTypes(40, true)...)
-			tt := newTypeTable(g, "texts", types)
-			cl.execDDL(t, tt.create())
-			cl.batch(t, tt.insert())
-			items := []string{"id"}
-			for i, typ := range types {
-				expr := "CAST(" + column(i) + " AS STRING)"
-				if typ.composite() {
-					expr = "CAST(CAST(CAST(" + column(i) + " AS JSON) AS STRING) AS JSON)"
-				}
-				items = append(items, "CAST("+expr+" AS "+typ.nonNull().String()+") AS "+column(i))
-			}
-			columns, rows := tt.result(func(typ *sqlType, v genValue) *osmiav1.Value {
-				if typ.composite() {
-					return readBack(typ, v.want)
-				}
-				return v.want
-			})
 			cl.checkValues(t, "SELECT "+strings.Join(items, ", ")+" FROM texts ORDER BY id", nil, columns, rows)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, tt.create())
+		admin.batch(t, tt.insert())
 	})
 }
 
@@ -229,9 +230,9 @@ const keyValues = 32
 func TestTheComparisonsOfEachTypeAgreeWithTheOrderOfAPrimaryKey(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

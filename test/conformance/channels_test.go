@@ -76,9 +76,11 @@ const channelsFailures = 3
 func TestChannelsFailedRequestGetsAnErrorAndACountButNoLogLine(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t)
+			s := startIn(t, c.configuration)
 			bad := malformedClient(t, s, c.entryPoint, nil)
 			for range channelsFailures {
 				res, err := bad.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
@@ -120,9 +122,11 @@ func TestChannelsFailedRequestGetsAnErrorAndACountButNoLogLine(t *testing.T) {
 func TestChannelsServerEventsAreLogLinesWithNoPeriodicLine(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo and AdvanceClock only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t)
+			s := startIn(t, c.configuration)
 			awaitLogLines(t, s.p, 1, eventLine("server_started"))
 			before := len(channelsInfoLines(s.p.logLines()))
 
@@ -142,11 +146,13 @@ func TestChannelsServerEventsAreLogLinesWithNoPeriodicLine(t *testing.T) {
 			// the operating system, on the virtual clock when it serves one,
 			// and while it answers requests.
 			pause(t, time.Second)
-			res, err := cl.test.AdvanceClock(t.Context(), &osmiav1.AdvanceClockRequest{Delta: durationpb.New(idleHours * time.Hour)})
-			// The time in the response depends on when the call ran, so the runner
-			// does not compare it over the entry points.
-			if a := outcomeOf(t, "AdvanceClock", res, err); a.code != 0 && a.code != connect.CodeUnimplemented {
-				t.Errorf("AdvanceClock = %v, want a response or UNIMPLEMENTED", a)
+			if c.configuration == configInMemory {
+				res, err := cl.test.AdvanceClock(t.Context(), &osmiav1.AdvanceClockRequest{Delta: durationpb.New(idleHours * time.Hour)})
+				// The time in the response depends on when the call ran, so the runner
+				// does not compare it over the entry points.
+				if a := outcomeOf(t, "AdvanceClock", res, err); a.code != 0 && a.code != connect.CodeUnimplemented {
+					t.Errorf("AdvanceClock = %v, want a response or UNIMPLEMENTED", a)
+				}
 			}
 			for range scaleRequests {
 				cl.getServerInfo(t)
@@ -174,9 +180,11 @@ var channelsInternals = []string{"\n", "goroutine ", ".go:", "github.com/", "run
 func TestChannelsInternalErrorIsAlsoAnErrorLogLine(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
-			s, _ := startServerWithDefect(t, internalErrorDefect)
+			s, _ := startInWithDefect(t, c.configuration, internalErrorDefect)
 			res, err := newClient(t, s, c.entryPoint).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 			o := record(t, "GetServerInfo", res, err)
 			if o.code != connect.CodeInternal {
@@ -224,9 +232,11 @@ func TestChannelsInternalErrorIsAlsoAnErrorLogLine(t *testing.T) {
 func TestChannelsSuccessHasNoWarning(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo and AdvanceClock only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t)
+			s := startIn(t, c.configuration)
 			awaitLogLines(t, s.p, 1, eventLine("server_started"))
 			warnings := func() int {
 				n := 0
@@ -240,11 +250,13 @@ func TestChannelsSuccessHasNoWarning(t *testing.T) {
 			before := warnings()
 			cl := newClient(t, s, c.entryPoint)
 			calls := []outcome{cl.getServerInfo(t)}
-			res, err := cl.test.AdvanceClock(t.Context(), &osmiav1.AdvanceClockRequest{Delta: durationpb.New(time.Hour)})
-			// The time in the response depends on when the call ran, so the runner
-			// does not compare it over the entry points.
-			if a := outcomeOf(t, "AdvanceClock", res, err); a.code != connect.CodeUnimplemented {
-				calls = append(calls, a)
+			if c.configuration == configInMemory {
+				res, err := cl.test.AdvanceClock(t.Context(), &osmiav1.AdvanceClockRequest{Delta: durationpb.New(time.Hour)})
+				// The time in the response depends on when the call ran, so the runner
+				// does not compare it over the entry points.
+				if a := outcomeOf(t, "AdvanceClock", res, err); a.code != connect.CodeUnimplemented {
+					calls = append(calls, a)
+				}
 			}
 			want := map[string][]string{"GetServerInfo": {"version"}, "AdvanceClock": {"now"}}
 			for _, o := range calls {
@@ -278,6 +290,7 @@ func TestChannelsSuccessHasNoWarning(t *testing.T) {
 // the response is not 200.
 func channelsPostHeader(t *testing.T, s *osmiaServer, method string) http.Header {
 	t.Helper()
+	recordEntryPointTraffic(t, entryHTTPJSON, "/osmia.v1.DatabaseService/"+method)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
 		s.baseURL()+"/osmia.v1.DatabaseService/"+method, strings.NewReader("{}"))
 	if err != nil {

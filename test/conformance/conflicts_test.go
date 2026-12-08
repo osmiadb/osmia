@@ -36,6 +36,7 @@ func startControlledIn(t *testing.T, cf configuration) (*osmiaServer, func(req s
 // the response.
 func startAskedIn(t *testing.T, cf configuration) (*osmiaServer, func(req string) map[string]any) {
 	t.Helper()
+	recordServerConfig(t, cf)
 	args := []string{"--listen", listenAnyPort}
 	switch cf {
 	case configInMemory:
@@ -52,9 +53,17 @@ func startAskedIn(t *testing.T, cf configuration) (*osmiaServer, func(req string
 
 // heldBatch runs batch a, holds it at the hold point, runs the function
 // between, and then lets a go on to its commit. It returns the outcome and
-// the response of a. It sends a as a batch in each send mode, because the
-// hold point is on the path of a batch.
+// the response of a. It fails if cl.mode is not sendBatch; scenarios that run
+// in both batch and interactive modes must use heldTx instead.
 func heldBatch(t *testing.T, cl *client, control func(string), a *osmiav1.ExecuteTxRequest, between func()) (outcome, *osmiav1.ExecuteTxResponse) {
+	t.Helper()
+	if cl.mode != sendBatch {
+		t.Fatalf("heldBatch requires sendBatch, got %q; use heldTx or BatchOnly", cl.mode)
+	}
+	return heldBatchRun(t, cl, control, a, between, true)
+}
+
+func heldBatchRun(t *testing.T, cl *client, control func(string), a *osmiav1.ExecuteTxRequest, between func(), recordOutcome bool) (outcome, *osmiav1.ExecuteTxResponse) {
 	t.Helper()
 	control(`{"op":"fault","kind":"disk","name":"` + faultBatchHold + `","on":true}`)
 	var (
@@ -71,7 +80,42 @@ func heldBatch(t *testing.T, cl *client, control func(string), a *osmiav1.Execut
 	if werr := calls.Wait(); werr != nil {
 		t.Fatalf("the call of batch A: %v", werr)
 	}
-	return record(t, "ExecuteTx", res, err), res
+	if recordOutcome {
+		return record(t, "ExecuteTx", res, err), res
+	}
+	return outcomeOf(t, "ExecuteTx", res, err), res
+}
+
+// heldTx runs transaction a in cl.mode, holds it after its statements execute
+// and before commit, runs between, and then lets a commit. In sendBatch mode
+// it uses faultBatchHold; in sendInteractive mode it opens a genuine
+// Transaction stream, sends BeginTx and every SqlStep, runs between while the
+// interactive transaction holds its snapshot, and then sends CommitTx.
+func heldTx(t *testing.T, cl *client, control func(string), a *osmiav1.ExecuteTxRequest, between func()) (outcome, *osmiav1.ExecuteTxResponse) {
+	t.Helper()
+	return heldTxRun(t, cl, control, a, between, true)
+}
+
+// heldTxUnrecorded is like heldTx without recording the outcome in comparison
+// (for cases where batch retry and interactive TX_CONFLICT intentionally differ).
+func heldTxUnrecorded(t *testing.T, cl *client, control func(string), a *osmiav1.ExecuteTxRequest, between func()) (outcome, *osmiav1.ExecuteTxResponse) {
+	t.Helper()
+	return heldTxRun(t, cl, control, a, between, false)
+}
+
+func heldTxRun(t *testing.T, cl *client, control func(string), a *osmiav1.ExecuteTxRequest, between func(), recordOutcome bool) (outcome, *osmiav1.ExecuteTxResponse) {
+	t.Helper()
+	if cl.mode == sendBatch {
+		return heldBatchRun(t, cl, control, a, between, recordOutcome)
+	}
+	if cl.mode != sendInteractive {
+		t.Fatalf("heldTx requires sendBatch or sendInteractive, got %q", cl.mode)
+	}
+	res, err := cl.sendInteractiveHeld(t.Context(), a, between)
+	if recordOutcome {
+		return record(t, "ExecuteTx", res, err), res
+	}
+	return outcomeOf(t, "ExecuteTx", res, err), res
 }
 
 // txCounts are the values of the metrics of the transactions of the kind
@@ -181,9 +225,9 @@ func wantReasonOf(code connect.Code, reason string) func(t *testing.T, got outco
 func TestABatchConflictsWhenALaterCommitWroteIntoARangeThatItRead(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -354,9 +398,9 @@ func TestABatchConflictsWhenALaterCommitWroteIntoARangeThatItRead(t *testing.T) 
 func TestAQueryDoesNotWaitForABatchAndReadsTheLastCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

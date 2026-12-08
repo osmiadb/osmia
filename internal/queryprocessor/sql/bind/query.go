@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -167,6 +168,30 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	return &Select{Query: *out, Paginated: true}, nil
 }
 
+// pageShapeTables classifies each table function as eligible for pagination.
+// Using functions.TableKernels ensures any new table function in the
+// definition file fails compilation until classified here.
+type pageShapeTables struct{}
+
+func (pageShapeTables) Unnest(functions.Signature) bool          { return false }
+func (pageShapeTables) ScheduledEvents(functions.Signature) bool { return true }
+func (pageShapeTables) DeadLetters(functions.Signature) bool     { return true }
+
+var pageShapeTableAllowed = functions.TableKernels[bool](pageShapeTables{})
+
+// tableFuncPaginatable reports whether any signature of the table function fn
+// produces rows that a paginated SELECT can paginate.
+func tableFuncPaginatable(fn functions.Function) bool {
+	for _, form := range fn.Forms() {
+		for _, sig := range form.Signatures() {
+			if pageShapeTableAllowed.Of(sig) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // CheckPageShape fails with INVALID_REQUEST when the shape of the query q
 // takes no pagination with any ORDER BY: it has LIMIT, UNION, DISTINCT,
 // GROUP BY, HAVING, or an item that calls an aggregate function, it has no
@@ -191,17 +216,28 @@ func CheckPageShape(q *syntax.Query) error {
 	case sel.From.Unnest != nil:
 		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have unnest in FROM")
 	}
-	name, ok := sel.From.First.(*syntax.TableName)
-	if !ok {
+	switch first := sel.From.First.(type) {
+	case *syntax.TableFunc:
+		fn, ok := functions.Lookup(lowerASCII(first.Name.Name))
+		if !ok || fn.Kind() != functions.KindTable {
+			return nil
+		}
+		if !tableFuncPaginatable(fn) {
+			//msgcheck:allow fn.Name() is a constant function name from the definition file
+			return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot have "+fn.Name()+" in FROM")
+		}
+		return nil
+	case *syntax.TableName:
+		if s := first.Name.Schema; s != nil && s.Name == catalog.SystemName {
+			return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read a system view")
+		}
+		if first.Name.Schema == nil && slices.ContainsFunc(q.With, func(c *syntax.CTE) bool { return c.Name.Name == first.Name.Name.Name }) {
+			return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read a query of WITH in FROM")
+		}
+		return nil
+	default:
 		return nil
 	}
-	if s := name.Name.Schema; s != nil && s.Name == catalog.SystemName {
-		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read a system view")
-	}
-	if name.Name.Schema == nil && slices.ContainsFunc(q.With, func(c *syntax.CTE) bool { return c.Name.Name == name.Name.Name.Name }) {
-		return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read a query of WITH in FROM")
-	}
-	return nil
 }
 
 // everyTenantPage returns the error of a paginated SELECT that reads the

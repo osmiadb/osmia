@@ -36,7 +36,9 @@ func errorSize(w wireError) int {
 func TestErrorsSizeLimitAtItsBoundary(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
 			for _, tc := range []struct {
 				defect string
@@ -54,7 +56,7 @@ func TestErrorsSizeLimitAtItsBoundary(t *testing.T) {
 				}},
 			} {
 				t.Run(tc.defect, func(t *testing.T) {
-					s, _ := startServerWithDefect(t, tc.defect)
+					s, _ := startInWithDefect(t, c.configuration, tc.defect)
 					_, err := newClient(t, s, c.entryPoint).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 					w := decodeError(t, err)
 					checkListed(t, w, reasons.ObjectNotFound)

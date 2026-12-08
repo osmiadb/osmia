@@ -89,9 +89,9 @@ func str(s string) *string { return &s }
 func TestAddColumnGivesTheRowsThatAreThereTheValueOfItsDefault(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -143,9 +143,9 @@ func TestAddColumnGivesTheRowsThatAreThereTheValueOfItsDefault(t *testing.T) {
 func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the statements are DDL, which only a batch sends"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the statements are DDL, which only a batch sends"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -191,9 +191,9 @@ func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 func TestAlterTableRunsOnlyInABatchOfDDL(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the test sends each RPC itself"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test sends each RPC itself"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -219,7 +219,7 @@ func TestAlterTableRunsOnlyInABatchOfDDL(t *testing.T) {
 // changes nothing.
 func TestAlterTableRunsInNoInteractiveTransaction(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createItems))
@@ -239,9 +239,9 @@ func TestAlterTableRunsInNoInteractiveTransaction(t *testing.T) {
 func TestAddColumnOfAValueForEachRowAppliesAtOnceOnANewTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -277,9 +277,9 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnANewTable(t *testing.T) {
 func TestDropColumnTakesTheColumnAwayAndKeepsWhatOthersRead(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -330,9 +330,9 @@ func TestDropColumnTakesTheColumnAwayAndKeepsWhatOthersRead(t *testing.T) {
 func TestRenameTableMovesTheTableToTheNewName(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -386,9 +386,9 @@ func TestRenameTableMovesTheTableToTheNewName(t *testing.T) {
 func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -443,9 +443,9 @@ func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 func TestSetAndDropDefaultTakeNoComputedColumn(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the statements are DDL, which only a batch sends"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the statements are DDL, which only a batch sends"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -474,9 +474,9 @@ func TestSetAndDropDefaultTakeNoComputedColumn(t *testing.T) {
 func TestDropIndexAndConstraintTakeAwayTheirRules(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -512,10 +512,10 @@ func TestDropIndexAndConstraintTakeAwayTheirRules(t *testing.T) {
 func TestAddColumnKeepsTheLimitsOfADefinition(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the statements are DDL, which only a batch sends"),
-		large:          true,
+		entry:  GRPCOnly("filling wide/large DDL definitions to 64 MiB does not depend on entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("the statements are DDL, which only a batch sends"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -552,10 +552,10 @@ func TestAddColumnKeepsTheLimitsOfADefinition(t *testing.T) {
 func TestAlterTableKeepsTheLimitOfTheCatalog(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the tables of the test fill the catalog in batches of many statements"),
-		large:          true,
+		entry:  GRPCOnly("filling the 64 MiB catalog limit does not depend on entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("the tables of the test fill the catalog in batches of many statements"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

@@ -77,7 +77,14 @@ func holdLargeValues(t *testing.T) {
 // when it sends or receives a message larger than largeMessageBytes, and t
 // or a test that t is a subtest of does not hold a place of largeValues.
 func newConnectClient(t *testing.T, transport connect.Transport) *connect.Client {
-	return connect.NewClient(transport, func(next connect.ClientFunc) connect.ClientFunc {
+	return newConnectClientWith(t, transport)
+}
+
+// newConnectClientWith returns a client of transport with the size-checking
+// interceptor and any extra interceptors.
+func newConnectClientWith(t *testing.T, transport connect.Transport, extra ...connect.ClientInterceptor) *connect.Client {
+	interceptors := make([]connect.ClientInterceptor, 0, 1+len(extra))
+	interceptors = append(interceptors, func(next connect.ClientFunc) connect.ClientFunc {
 		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
 			stream, err := next(ctx, spec)
 			if err != nil {
@@ -86,6 +93,8 @@ func newConnectClient(t *testing.T, transport connect.Transport) *connect.Client
 			return &sizeCheckedStream{ClientStream: stream, t: t, procedure: spec.Procedure}, nil
 		}
 	})
+	interceptors = append(interceptors, extra...)
+	return connect.NewClient(transport, interceptors...)
 }
 
 // sizeCheckedStream is a ClientStream that checks the size of each message
@@ -193,10 +202,11 @@ func TestRunnerLargeScenarios(t *testing.T) {
 	parallel(t)
 	if runsAsChild(t) {
 		runScenario(t, scenario{
-			entryPoints:    entryPoints,
-			configurations: []configuration{configInMemory, configSingleNode},
-			sends:          eachSendMode,
-			large:          true,
+			entry:     AllEntryPoints(),
+			config:    AllConfigs(),
+			send:      EachSendMode(),
+			large:     true,
+			skipAudit: true,
 			run: func(t *testing.T, c combination) {
 				if _, held := largeHolders.nearest(t); !held {
 					t.Errorf("the combination %s holds no place for large values", c.name())

@@ -48,9 +48,9 @@ var unimplemented = failure{code: connect.CodeUnimplemented}
 func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -116,9 +116,9 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the test runs DDL alone, which runs only over ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test runs DDL alone, which runs only over ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -146,9 +146,9 @@ func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 func TestATimeZoneChangeFailsWhileAnExpressionReadsTheZone(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -186,9 +186,9 @@ func TestATimeZoneChangeFailsWhileAnExpressionReadsTheZone(t *testing.T) {
 func TestDropExpressionKeepsTheStoredValues(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -221,9 +221,9 @@ func TestDropExpressionKeepsTheStoredValues(t *testing.T) {
 func TestTheFieldActionsChangeTheStructsOfTheRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -285,9 +285,9 @@ func TestTheFieldActionsChangeTheStructsOfTheRows(t *testing.T) {
 func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -349,9 +349,9 @@ var decimalKey = []*osmiav1.Column{{Name: "k", Type: "DECIMAL(10, 2)"}}
 func TestTheImmediateTypeChangesKeepTheKeysOfTheRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -414,9 +414,9 @@ func TestTheImmediateTypeChangesKeepTheKeysOfTheRows(t *testing.T) {
 func TestATimeZoneChangeFailsWhileHasOrAJSONOfAnArrayReadsTheZone(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -440,9 +440,9 @@ func TestATimeZoneChangeFailsWhileHasOrAJSONOfAnArrayReadsTheZone(t *testing.T) 
 func TestARefThatStopsAllowingNullClosesNoCycle(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the test runs DDL alone, which runs only over ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test runs DDL alone, which runs only over ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -468,7 +468,7 @@ func TestARefThatStopsAllowingNullClosesNoCycle(t *testing.T) {
 // writes nothing.
 func TestRowsTakeTheFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
@@ -516,7 +516,7 @@ func TestRowsTakeTheFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 // renamed fields read them under the new names.
 func TestNestedFieldPathsChangeTheRowsAndTheExpressions(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, s STRUCT(a INT64, b STRUCT(c STRING, e Array(STRUCT(f INT64, g STRING)))), h INT64 AS (s.b.e[1].f) STORED, PRIMARY KEY (id), CONSTRAINT ck CHECK (s.b.c <> ''))"))

@@ -49,9 +49,9 @@ func checkValues(t *testing.T, cl *client, cases []valueCase) {
 func TestDateTruncAndDatePartReadTheClockOfTheZone(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -116,9 +116,9 @@ func TestDateTruncAndDatePartReadTheClockOfTheZone(t *testing.T) {
 func TestTimeBucketRoundsDownToTheStartOfItsBucket(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -144,9 +144,9 @@ func TestTimeBucketRoundsDownToTheStartOfItsBucket(t *testing.T) {
 func TestTheFunctionsOfTimeReadTheRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -202,9 +202,9 @@ func percentileCont(vs []float64, p float64) float64 {
 func TestPercentileInterpolatesBetweenTheValues(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -260,9 +260,9 @@ func TestPercentileInterpolatesBetweenTheValues(t *testing.T) {
 func TestTheFunctionsOfTimeSeriesRejectBadArguments(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -319,10 +319,10 @@ func TestTheFunctionsOfTimeSeriesRejectBadArguments(t *testing.T) {
 func TestAPercentileOverTheWorkingMemoryLimitFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			// Four rows of 2,200,000 values: 8,800,000 values in all, which
 			// take more than 64 MiB at 8 bytes or more each, and two rows,

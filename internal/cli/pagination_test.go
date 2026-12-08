@@ -511,7 +511,7 @@ func TestSQLNonInteractiveZeroRowCutoffFormatting(t *testing.T) {
 		{
 			name: "0-row scan cutoff page followed by matching row",
 			pages: map[string]pagedPage{
-				"":     {cols: idCols(), rows: nil, next: "after_cutoff"},
+				"":             {cols: idCols(), rows: nil, next: "after_cutoff"},
 				"after_cutoff": {cols: idCols(), rows: []*osmiav1.Row{idRow(5)}, next: ""},
 			},
 			wantJSON:  "{\"id\":5}\n",
@@ -520,8 +520,8 @@ func TestSQLNonInteractiveZeroRowCutoffFormatting(t *testing.T) {
 		{
 			name: "0-row scan cutoff followed by empty final page",
 			pages: map[string]pagedPage{
-				"":     {cols: idCols(), rows: nil, next: "p2"},
-				"p2":   {cols: idCols(), rows: nil, next: ""},
+				"":   {cols: idCols(), rows: nil, next: "p2"},
+				"p2": {cols: idCols(), rows: nil, next: ""},
 			},
 			wantJSON:  "",
 			wantTable: "id\n--\n(0 rows)\n",
@@ -745,10 +745,10 @@ func TestSQLInteractivePagerNavigationAndImmediateStreamClose(t *testing.T) {
 		`{"id":5}`,             // page 3
 		`{"id":3}`, `{"id":4}`, // back to page 2
 		`{"id":1}`, `{"id":2}`, // back to page 1
-		`{"count":1}`,          // INSERT
-		`{"id":10}`,            // tx page 1
-		`{"id":20}`,            // tx page 2
-		`{"id":10}`,            // tx back to page 1
+		`{"count":1}`, // INSERT
+		`{"id":10}`,   // tx page 1
+		`{"id":20}`,   // tx page 2
+		`{"id":10}`,   // tx back to page 1
 	}, "\n") + "\n"
 	if stdout.String() != wantOut {
 		t.Errorf("stdout =\n%s\nwant:\n%s", stdout.String(), wantOut)
@@ -826,6 +826,10 @@ func TestSQLPageSizeRunsAnUnpageableShapeWithoutPagination(t *testing.T) {
 		"SELECT id FROM t UNION ALL SELECT id FROM t ORDER BY id":           0,
 		"SELECT 1 ORDER BY 1":                                               0,
 		"SELECT x FROM t, unnest(t.tags) AS x ORDER BY x":                   0,
+		"SELECT x FROM unnest(ARRAY[1, 2]) AS x ORDER BY x":                 0,
+		"SELECT x FROM UNNEST(ARRAY[1, 2]) AS x ORDER BY x":                 0,
+		"SELECT seq FROM scheduled_events(s) ORDER BY seq":                  2,
+		"SELECT event_id FROM dead_letters(c) ORDER BY event_id":            2,
 		"SELECT name FROM system.tables ORDER BY name":                      0,
 		"WITH w AS (SELECT id FROM t) SELECT id FROM w ORDER BY id":         0,
 		"EXPLAIN SELECT name FROM system.tables ORDER BY name":              0,

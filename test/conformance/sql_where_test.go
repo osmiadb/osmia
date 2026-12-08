@@ -17,15 +17,13 @@ import (
 // writes nothing.
 func TestATermOfWhereFailsOnlyWhereTheOrderOfAndReachesIt(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createItems))
-			cl.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', NULL), (2, 'b', 5)"))
 			const overflow = "9223372036854775807 + 1"
 			minInt64 := int64Value(math.MinInt64)
 			for _, q := range []struct {
@@ -57,5 +55,8 @@ func TestATermOfWhereFailsOnlyWhereTheOrderOfAndReachesIt(t *testing.T) {
 			}
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, []*osmiav1.Row{item(1, "a", nil), item(2, "b", ptr(5))}, false)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createItems))
+		admin.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', NULL), (2, 'b', 5)"))
 	})
 }

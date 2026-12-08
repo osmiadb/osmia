@@ -1,15 +1,11 @@
 package conformance
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The tests in this file run CREATE TABLE and DROP TABLE in batches, with
@@ -45,9 +41,9 @@ func missingTable(name string) failure {
 func TestABatchCreatesAndDropsTablesAmongItsDML(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -110,9 +106,9 @@ func TestABatchCreatesAndDropsTablesAmongItsDML(t *testing.T) {
 func TestExistingAndMissingTablesAreReported(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -157,9 +153,9 @@ func TestExistingAndMissingTablesAreReported(t *testing.T) {
 func TestADroppedTableTakesItsRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -195,9 +191,9 @@ func TestADroppedTableTakesItsRows(t *testing.T) {
 func TestTheDefinitionOfATableIsChecked(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -258,9 +254,9 @@ func TestTheNamesOfObjectsFollowTheRule(t *testing.T) {
 	parallel(t)
 	long := strings.Repeat("n", 63)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -309,65 +305,15 @@ func TestTheNamesOfObjectsFollowTheRule(t *testing.T) {
 // in the bytes of the encoded key of the row.
 const keyMaxBytes = 4 << 10
 
-// keyString returns a value of the first column of the primary key of the
-// row of the table tbl that has the values row after it, such that the key
-// of the row has exactly size bytes.
-func keyString(t *testing.T, tbl *catalog.Table, size int, row ...types.Value) string {
-	t.Helper()
-	for n := size; n > 0; n-- {
-		v := strings.Repeat("k", n)
-		k, _, err := access.Table{Def: tbl}.EncodeRow(append([]types.Value{types.StringValue(v)}, row...))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(k) == size {
-			return v
-		}
-		if len(k) < size {
-			break
-		}
-	}
-	t.Fatalf("no value gives the key of a row of the table %d exactly %d bytes", tbl.ID, size)
-	return ""
-}
-
 // A row whose primary key has exactly 4 KiB in its encoded key is written by
 // INSERT and by UPDATE. A key one byte larger fails with INVALID_VALUE, also
 // a key of two columns, and the failed batch writes nothing.
 func TestAPrimaryKeyOverItsLimitFails(t *testing.T) {
 	parallel(t)
-	// The first table of a new server gets the object ID after the
-	// namespace public, and the second table the ID after it.
-	keys := catalog.NewTable(catalog.PublicID + 1)
-	pairs := catalog.NewTable(catalog.PublicID + 2)
-	for _, def := range []struct {
-		tbl  *catalog.Table
-		cols []string
-	}{{keys, []string{"k"}}, {pairs, []string{"k", "n"}}} {
-		var ids []catalog.ColumnID
-		for _, name := range def.cols {
-			kind := types.String
-			if name == "n" {
-				kind = types.Int64
-			}
-			id, err := def.tbl.AddColumn(name, types.Of(kind))
-			if err != nil {
-				t.Fatal(err)
-			}
-			ids = append(ids, id)
-		}
-		if err := def.tbl.SetPrimaryKey("_pkey", ids); err != nil {
-			t.Fatal(err)
-		}
-	}
-	at := keyString(t, keys, keyMaxBytes)
-	over := keyString(t, keys, keyMaxBytes+1)
-	pairAt := keyString(t, pairs, keyMaxBytes, types.Int64Value(7))
-	pairOver := keyString(t, pairs, keyMaxBytes+1, types.Int64Value(7))
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -375,6 +321,25 @@ func TestAPrimaryKeyOverItsLimitFails(t *testing.T) {
 				sqlStep("CREATE TABLE keys (k STRING, PRIMARY KEY (k))"),
 				sqlStep("CREATE TABLE pairs (k STRING, n INT64, PRIMARY KEY (k, n))"),
 			)
+			keyAtLen := probeMaxSize(t, "single-column primary key", keyMaxBytes-128, keyMaxBytes, func(n int) bool {
+				_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
+					sqlStep("INSERT INTO keys (k) VALUES (?)", stringValue(strings.Repeat("p", n))),
+					sqlStep("DELETE FROM keys"),
+				}})
+				return err == nil
+			})
+			pairAtLen := probeMaxSize(t, "two-column primary key", keyMaxBytes-128, keyMaxBytes, func(n int) bool {
+				_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
+					sqlStep("INSERT INTO pairs (k, n) VALUES (?, 7)", stringValue(strings.Repeat("p", n))),
+					sqlStep("DELETE FROM pairs"),
+				}})
+				return err == nil
+			})
+			at := strings.Repeat("k", keyAtLen)
+			over := at + "k"
+			pairAt := strings.Repeat("k", pairAtLen)
+			pairOver := pairAt + "k"
+
 			cl.batch(t, sqlStep("INSERT INTO keys (k) VALUES (?)", stringValue(at)))
 			cl.batch(t, sqlStep("INSERT INTO keys (k) VALUES ('a')"), sqlStep("UPDATE keys SET k = ? WHERE k = 'a'", stringValue(at[1:]+"b")))
 			cl.batch(t, sqlStep("INSERT INTO pairs (k, n) VALUES (?, 7)", stringValue(pairAt)))

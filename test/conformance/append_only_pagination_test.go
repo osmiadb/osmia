@@ -91,9 +91,9 @@ var (
 func TestAPaginatedSelectOfAnAppendOnlyTableOrdersTheRowsOfOneTimeByTheirAppends(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -135,9 +135,9 @@ func TestAPaginatedSelectOfAnAppendOnlyTableOrdersTheRowsOfOneTimeByTheirAppends
 func TestAPaginatedQueryOfAnAppendOnlyTableSeesTheAppendsAfterItsBoundary(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -172,7 +172,7 @@ func TestAPaginatedQueryOfAnAppendOnlyTableSeesTheAppendsAfterItsBoundary(t *tes
 // time, in the order of their appends, forward and back.
 func TestThePagesOfATransactionReadItsSnapshotAndItsOwnAppends(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createEvents))
@@ -210,7 +210,7 @@ func TestThePagesOfATransactionReadItsSnapshotAndItsOwnAppends(t *testing.T) {
 // A page in another order reads every row.
 func TestAPageOfAnAppendOnlyTableConflictsOnlyWithAppendsInItsRange(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createEvents), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
@@ -256,9 +256,9 @@ func TestAPageOfAnAppendOnlyTableConflictsOnlyWithAppendsInItsRange(t *testing.T
 func TestALimitInTheOrderOfTheTimeIndexGivesTheFirstOrTheLastRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -301,20 +301,20 @@ func TestALimitInTheOrderOfTheTimeIndexGivesTheFirstOrTheLastRows(t *testing.T) 
 func TestAPageOfAnAppendOnlyTableStopsAt64MiBOfTheColumnsItReads(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("pages the rows of an Append-Only table with 70 MiB of values"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE big (at TIMESTAMP, n INT64, pad STRING, TIME INDEX (at))"))
-			pad := strings.Repeat("p", 1_000_000)
+			padSQL := "INSERT INTO big (at, n, pad) VALUES (TIMESTAMP '1970-01-01T00:00:00Z' + INTERVAL '1 second' * ?, ?, (" + sqlRepeatQuery('p', 1_000_000) + "))"
 			const rows = 70
 			for at := int64(1); at <= rows; at += 7 {
 				var steps []*osmiav1.SqlStep
 				for n := at; n < at+7; n++ {
-					steps = append(steps, sqlStep("INSERT INTO big (at, n, pad) VALUES (TIMESTAMP '1970-01-01T00:00:00Z' + INTERVAL '1 second' * ?, ?, ?)", int64Value(n), int64Value(n), stringValue(pad)))
+					steps = append(steps, sqlStep(padSQL, int64Value(n), int64Value(n)))
 				}
 				cl.batch(t, steps...)
 			}
@@ -350,9 +350,9 @@ func TestAPageOfAnAppendOnlyTableStopsAt64MiBOfTheColumnsItReads(t *testing.T) {
 func TestAPaginatedSelectOfAnAppendOnlyTableRefusesWhatItCannotPage(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -389,9 +389,9 @@ func TestAPaginatedSelectOfAnAppendOnlyTableRefusesWhatItCannotPage(t *testing.T
 func TestAGroupedQueryOfAnAppendOnlyTableGivesTheRowsOfTheGeneralWay(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

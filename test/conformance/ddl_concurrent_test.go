@@ -22,9 +22,9 @@ import (
 func TestADefinitionChangesForOthersAtItsCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the held request contains DDL, which runs only over ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the held request contains DDL, which runs only over ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -54,30 +54,36 @@ func TestADefinitionChangesForOthersAtItsCommit(t *testing.T) {
 func TestADropFailsTheBatchesThatWroteTheTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createNotes), sqlStep(createTags))
 			cl.batch(t, sqlStep("INSERT INTO notes (id, body) VALUES (1, 'a')"))
-			before := batchTxCounts(t, s)
+			conflictsOf := func() float64 {
+				if c.sendMode == sendInteractive {
+					return interactiveCount(t, s, "osmia_tx_conflicts_total")
+				}
+				return batchTxCounts(t, s).conflicts
+			}
+			before := conflictsOf()
 			for _, a := range []*osmiav1.ExecuteTxRequest{
 				sqlBatch("INSERT INTO notes (id, body) VALUES (2, 'b')"),
 				sqlBatch("UPDATE notes SET body = 'c' WHERE id = 1"),
 				sqlBatch("SELECT * FROM tags", "DELETE FROM notes WHERE id = 1"),
 				sqlBatch("TRUNCATE TABLE notes"),
 			} {
-				got, _ := heldBatch(t, cl, control, a, func() {
+				got, _ := heldTx(t, cl, control, a, func() {
 					cl.execDDL(t, sqlStep("DROP TABLE notes"), sqlStep(createNotes))
 				})
-				checkFailure(t, "a batch that wrote rows of a table that another batch dropped", got, missingTable("notes"))
+				checkFailure(t, "a transaction that wrote rows of a table that another batch dropped", got, missingTable("notes"))
 				cl.checkBoth(t, "SELECT * FROM notes", nil, notesColumns, nil, false)
 				cl.batch(t, sqlStep("INSERT INTO notes (id, body) VALUES (1, 'a')"))
 			}
-			if after := batchTxCounts(t, s); after.conflicts != before.conflicts {
-				t.Errorf("the server counted %v conflicts, want none", after.conflicts-before.conflicts)
+			if after := conflictsOf(); after != before {
+				t.Errorf("the server counted %v conflicts, want none", after-before)
 			}
 		},
 	})
@@ -97,13 +103,19 @@ func TestADropFailsTheBatchesThatWroteTheTable(t *testing.T) {
 func TestADropConflictsWithTheBatchesThatReadTheTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createTags))
+			conflictsOf := func() float64 {
+				if c.sendMode == sendInteractive {
+					return interactiveCount(t, s, "osmia_tx_conflicts_total")
+				}
+				return batchTxCounts(t, s).conflicts
+			}
 			for i, read := range []string{
 				"SELECT * FROM notes",
 				"UPDATE notes SET body = 'c' WHERE id = 9",
@@ -111,43 +123,58 @@ func TestADropConflictsWithTheBatchesThatReadTheTable(t *testing.T) {
 			} {
 				cl.execDDL(t, sqlStep(createNotes))
 				cl.batch(t, sqlStep("INSERT INTO notes (id, body) VALUES (1, 'a')"))
-				before := batchTxCounts(t, s)
+				before := conflictsOf()
 				a := sqlBatch(read, fmt.Sprintf("INSERT INTO tags (name) VALUES ('r%d')", i))
-				got, _ := heldBatch(t, cl, control, a, func() {
+				got, _ := heldTxUnrecorded(t, cl, control, a, func() {
 					cl.execDDL(t, sqlStep("DROP TABLE notes"))
 				})
-				want := missingTable("notes")
-				want.metadata["stepIndex"] = "0"
-				checkFailure(t, "a batch that read a table that another batch dropped, and wrote another table: "+read, got, want)
+				if c.sendMode == sendBatch {
+					want := missingTable("notes")
+					want.metadata["stepIndex"] = "0"
+					checkFailure(t, "a batch that read a table that another batch dropped, and wrote another table: "+read, got, want)
+				} else if got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" {
+					t.Errorf("an interactive transaction that read a dropped table (%s) = %v, want ABORTED with TX_CONFLICT", read, got)
+				}
 				cl.checkBoth(t, "SELECT * FROM tags", nil, tagsColumns, nil, false)
-				if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {
-					t.Errorf("%s: the server counted %v conflicts, want 1", read, after.conflicts-before.conflicts)
+				if after := conflictsOf(); after != before+1 {
+					t.Errorf("%s: the server counted %v conflicts, want 1", read, after-before)
 				}
 			}
 
 			cl.execDDL(t, sqlStep(createNotes))
 			cl.batch(t, sqlStep("INSERT INTO notes (id, body) VALUES (1, 'a')"))
 			a := sqlBatch("SELECT * FROM notes", "INSERT INTO tags (name) VALUES ('s')")
-			got, res := heldBatch(t, cl, control, a, func() {
+			got, res := heldTxUnrecorded(t, cl, control, a, func() {
 				cl.execDDL(t, sqlStep("DROP TABLE notes"), sqlStep(createNotes))
 				cl.batch(t, sqlStep("INSERT INTO notes (id, body) VALUES (2, 'b')"))
 			})
-			if got.code != 0 || len(res.GetResults()) != 2 {
-				t.Fatalf("a batch that read a table that another batch dropped and created again = %v, want its results", got)
+			if c.sendMode == sendBatch {
+				if got.code != 0 || len(res.GetResults()) != 2 {
+					t.Fatalf("a batch that read a table that another batch dropped and created again = %v, want its results", got)
+				}
+				checkResult(t, "the SELECT of the batch that ran again", res.GetResults()[0], notesColumns, []*osmiav1.Row{note(2, "b")}, false)
+				// Query without recording so batch (which retried and inserted 's')
+				// and interactive (which aborted with TX_CONFLICT) stay aligned in
+				// combination comparison.
+				qres := cl.sendNotRecorded(t, sqlBatch("SELECT * FROM tags"))
+				checkResult(t, "SELECT * FROM tags after batch retry", qres.GetResults()[0], tagsColumns, []*osmiav1.Row{values(stringValue("s"))}, false)
+			} else if got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" {
+				t.Fatalf("an interactive transaction that read a dropped and recreated table = %v, want ABORTED with TX_CONFLICT", got)
+			} else {
+				qres := cl.sendNotRecorded(t, sqlBatch("SELECT * FROM tags"))
+				checkResult(t, "SELECT * FROM tags after interactive conflict", qres.GetResults()[0], tagsColumns, nil, false)
 			}
-			checkResult(t, "the SELECT of the batch that ran again", res.GetResults()[0], notesColumns, []*osmiav1.Row{note(2, "b")}, false)
-			cl.checkBoth(t, "SELECT * FROM tags", nil, tagsColumns, []*osmiav1.Row{values(stringValue("s"))}, false)
 
-			before := batchTxCounts(t, s)
-			got, res = heldBatch(t, cl, control, sqlBatch("SELECT * FROM notes", "DELETE FROM tags WHERE name = 'none'"), func() {
+			before := conflictsOf()
+			got, res = heldTx(t, cl, control, sqlBatch("SELECT * FROM notes", "DELETE FROM tags WHERE name = 'none'"), func() {
 				cl.execDDL(t, sqlStep("DROP TABLE notes"))
 			})
 			if got.code != 0 || len(res.GetResults()) != 2 {
-				t.Fatalf("a batch that read a table that another batch dropped, and wrote nothing, = %v, want its results", got)
+				t.Fatalf("a transaction that read a table that another batch dropped, and wrote nothing, = %v, want its results", got)
 			}
-			checkResult(t, "the SELECT of the batch that wrote nothing", res.GetResults()[0], notesColumns, []*osmiav1.Row{note(2, "b")}, false)
-			if after := batchTxCounts(t, s); after.conflicts != before.conflicts {
-				t.Errorf("the batch that wrote nothing: the server counted %v conflicts, want none", after.conflicts-before.conflicts)
+			checkResult(t, "the SELECT of the transaction that wrote nothing", res.GetResults()[0], notesColumns, []*osmiav1.Row{note(2, "b")}, false)
+			if after := conflictsOf(); after != before {
+				t.Errorf("the transaction that wrote nothing: the server counted %v conflicts, want none", after-before)
 			}
 		},
 	})
@@ -161,9 +188,9 @@ func TestADropConflictsWithTheBatchesThatReadTheTable(t *testing.T) {
 func TestBatchesCreateTablesAtTheSameTime(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -199,11 +226,6 @@ func TestBatchesCreateTablesAtTheSameTime(t *testing.T) {
 // the bytes of each key.
 func TestADropDoesNotCountTheRowsThatItDeletes(t *testing.T) {
 	parallel(t)
-	tab := stringKeyTable(t, wideNullColumns)
-	over := idsOfSize(t, "o", maxTxWriteBytes+1, func(id string) int {
-		_, all := rowBytes(t, tab, id)
-		return all
-	})
 	// Each batch inserts keysPerBatch rows whose keys have about 4 KB, so
 	// that the record of its reads stays under its limit. The keys of all
 	// the batches have more bytes than the limit of the writes.
@@ -225,14 +247,19 @@ func TestADropDoesNotCountTheRowsThatItDeletes(t *testing.T) {
 		requests = append(requests, req)
 	}
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createWide()))
+			sz := measureStringKeyTable(t, s, cl, "wide")
+			over := idsOfSize(t, "o", maxTxWriteBytes+1, func(id string) int {
+				_, all := sz.rowBytes(id)
+				return all
+			})
 			got := cl.executeTx(t, sqlBatch(insertWide(over)))
 			if got.code != connect.CodeResourceExhausted || got.reason != "TX_TOO_LARGE" || !maps.Equal(got.metadata, map[string]string{"stepIndex": "0", "limit": "writes"}) {
 				t.Fatalf("a batch that writes more than the limit = %v, want RESOURCE_EXHAUSTED with TX_TOO_LARGE and limit=writes at the step 0", got)

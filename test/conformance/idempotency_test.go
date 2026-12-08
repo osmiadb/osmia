@@ -79,9 +79,9 @@ func startCounter(t *testing.T, s *osmiaServer, e entryPoint) *client {
 func TestAResendWithARecordedKeyGetsTheFirstResponse(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("a resend of an interactive transaction gets only the first commit, and the server does not compare its statements"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a resend of an interactive transaction gets only the first commit, and the server does not compare its statements"),
 		run: func(t *testing.T, c combination) {
 			cl := startCounter(t, startIn(t, c.configuration), c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE tenant_counter (tenant_id STRING, id INT64, n INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"))
@@ -130,10 +130,11 @@ func TestAResendWithARecordedKeyGetsTheFirstResponse(t *testing.T) {
 func TestTheKeyAndTheTTLFollowTheirRules(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
-		sends:       eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
-			cl := startCounter(t, startServer(t), c.entryPoint)
+			cl := startCounter(t, startIn(t, c.configuration), c.entryPoint)
 			for _, tc := range []struct {
 				name   string
 				key    string
@@ -168,9 +169,9 @@ func TestTheKeyAndTheTTLFollowTheirRules(t *testing.T) {
 func TestTwoRequestsWithOneKeyAtTheSameTimeRunOnce(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := startCounter(t, s, c.entryPoint)
@@ -180,9 +181,9 @@ func TestTwoRequestsWithOneKeyAtTheSameTimeRunOnce(t *testing.T) {
 				err    error
 				calls  *testworkers.Calls
 			)
-			got, first := heldBatch(t, cl, control, keyedAdd("k", 0), func() {
+			got, first := heldTx(t, cl, control, keyedAdd("k", 0), func() {
 				calls = testworkers.Start(1, func(int) error {
-					second, err = cl.db.ExecuteTx(t.Context(), keyedAdd("k", 0))
+					second, err = cl.send(t.Context(), keyedAdd("k", 0))
 					return nil
 				})
 				control(`{"op":"stalled","kind":"disk","name":"` + faultKeyWait + `"}`)
@@ -192,7 +193,12 @@ func TestTwoRequestsWithOneKeyAtTheSameTimeRunOnce(t *testing.T) {
 			if werr := calls.Wait(); werr != nil {
 				t.Fatal(werr)
 			}
-			counterIs(t, "the second request", record(t, "ExecuteTx", second, err), second, 1, true)
+			secondOut := outcomeOf(t, "ExecuteTx", second, err)
+			if c.sendMode == sendBatch {
+				counterIs(t, "the second request", secondOut, second, 1, true)
+			} else if secondOut.code != 0 || !second.GetReplayed() {
+				t.Fatalf("the second interactive request = %v (replayed=%v), want committed with replayed", secondOut, second.GetReplayed())
+			}
 			if got := cl.batch(t, sqlStep(readCounter)); got[0].GetRows().GetRows()[0].GetValues()[0].GetInt64Value() != 1 {
 				t.Errorf("the counter is %v, want 1", got[0].GetRows())
 			}
@@ -206,15 +212,17 @@ func TestTwoRequestsWithOneKeyAtTheSameTimeRunOnce(t *testing.T) {
 func TestAResendAfterTheTTLRunsAgain(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
-		sends:       batchOnly("a resend of an interactive transaction gets only the first commit, and the server does not compare its statements"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a resend of an interactive transaction gets only the first commit, and the server does not compare its statements"),
 		run: func(t *testing.T, c combination) {
-			cl := startCounter(t, startServer(t), c.entryPoint)
+			s, _, adv := startClockControlledIn(t, c.configuration)
+			cl := startCounter(t, s, c.entryPoint)
 			got, res := cl.executeTxResponse(t, keyedAdd("k", time.Second))
 			counterIs(t, "the first request", got, res, 1, false)
 			got, res = cl.executeTxResponse(t, keyedAdd("k", time.Second))
 			counterIs(t, "the resend within the TTL", got, res, 1, true)
-			advance(t, cl, time.Second)
+			adv(time.Second)
 			got, res = cl.executeTxResponse(t, keyedAdd("k", time.Second))
 			counterIs(t, "the resend after the TTL", got, res, 2, false)
 			got, res = cl.executeTxResponse(t, keyedAdd("k", time.Second))
@@ -231,10 +239,22 @@ func TestAResendAfterTheTTLRunsAgain(t *testing.T) {
 func TestTheRemovalOfTheExpiredRecordsShowsInTheMetrics(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
-		sends:       batchOnly("a resend of an interactive transaction gets only the first commit, and the server does not compare its statements"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a resend of an interactive transaction gets only the first commit, and the server does not compare its statements"),
 		run: func(t *testing.T, c combination) {
-			p, control := startControlled(t, []string{"--listen", listenAnyPort, "--in-memory"})
+			recordServerConfig(t, c.configuration)
+			args := []string{"--listen", listenAnyPort}
+			switch c.configuration {
+			case configInMemory:
+				args = append(args, "--in-memory")
+			case configSingleNode:
+				args = append(args, "--data-dir", t.TempDir())
+			case configHighAvailability:
+				t.Fatalf("unsupported configuration %q", c.configuration)
+			}
+			p, control := startControlled(t, args)
+			control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
 			control(`{"op":"fault","kind":"clock","name":"` + faultRemovalTurn + `","on":true}`)
 			control(`{"op":"resume"}`)
 			s := awaitServer(t, p)
@@ -255,7 +275,11 @@ func TestTheRemovalOfTheExpiredRecordsShowsInTheMetrics(t *testing.T) {
 				t.Fatalf("after two keyed batches, %s = %v and %s = %v, want 2 records of some bytes", records, n, bytes, both)
 			}
 
-			advance(t, cl, time.Second)
+			if c.configuration == configInMemory {
+				advance(t, cl, time.Second)
+			} else {
+				control(`{"op":"clock","name":"` + faultOSClock + `","advance":"1s"}`)
+			}
 			control(`{"op":"pass","kind":"clock","name":"` + faultRemovalTurn + `"}`)
 			control(`{"op":"stalled","kind":"clock","name":"` + faultRemovalTurn + `"}`)
 			if n, b := gauge(t, s, records), gauge(t, s, bytes); n != 1 || b <= 0 || b >= both {
@@ -275,10 +299,10 @@ func TestTheRemovalOfTheExpiredRecordsShowsInTheMetrics(t *testing.T) {
 func TestTheRecordOfTheKeyCountsTowardTheWriteLimit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the record of a key of a batch holds the results of its statements, and the record of an interactive transaction holds only its commit"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the record of a key of a batch holds the results of its statements, and the record of an interactive transaction holds only its commit"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -333,7 +357,7 @@ func counter(t *testing.T, cl *client) int64 {
 // transaction that rolls back records nothing.
 func TestABeginWithARecordedKeyEndsWithTheFirstCommit(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		cl := startCounter(t, startIn(t, c.configuration), c.entryPoint)
 		tx := cl.begin(t, keyedBegin("k"))
 		tx.run(t, sqlStep(addToCounter))
@@ -376,7 +400,7 @@ func TestABeginWithARecordedKeyEndsWithTheFirstCommit(t *testing.T) {
 // replayed.
 func TestABeginWaitsForATransactionWithItsKeyInProgress(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s, control := startControlledIn(t, c.configuration)
 		cl := startCounter(t, s, c.entryPoint)
 		first := cl.begin(t, keyedBegin("k"))
@@ -407,4 +431,68 @@ func TestABeginWaitsForATransactionWithItsKeyInProgress(t *testing.T) {
 			t.Fatalf("the counter is %d, want 1", n)
 		}
 	}))
+}
+
+// A DDL batch with an idempotency key replays its recorded response instead of
+// failing with OBJECT_ALREADY_EXISTS, rejects a different DDL statement or TTL
+// with IDEMPOTENCY_KEY_REUSED, and keeps its Meta idempotency record isolated
+// from Shard-0 DML transactions using the same key.
+func TestDDLIdempotencyReplayReuseAndShard0Isolation(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("DDL statements run in ExecuteTx batches"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+
+			createReq := func(sql string, ttl time.Duration) *osmiav1.ExecuteTxRequest {
+				req := sqlBatch(sql)
+				req.IdempotencyKey = "ddl-k1"
+				if ttl > 0 {
+					req.IdempotencyTtl = durationpb.New(ttl)
+				}
+				return req
+			}
+
+			const createT1 = "CREATE TABLE ddl_t1 (id INT64, PRIMARY KEY (id))"
+			got, res := cl.executeTxResponse(t, createReq(createT1, time.Hour))
+			if got.code != 0 || res.GetReplayed() {
+				t.Fatalf("initial keyed DDL = %v (replayed=%v), want ok and not replayed", got, res.GetReplayed())
+			}
+
+			// Exact replay returns the recorded response without OBJECT_ALREADY_EXISTS.
+			got, res = cl.executeTxResponse(t, createReq(createT1, time.Hour))
+			if got.code != 0 || !res.GetReplayed() {
+				t.Fatalf("replayed keyed DDL = %v (replayed=%v), want ok and replayed", got, res.GetReplayed())
+			}
+
+			// Reusing the key for a different DDL statement fails with IDEMPOTENCY_KEY_REUSED.
+			wantError(t, "different DDL with same key",
+				cl.executeTx(t, createReq("CREATE TABLE ddl_t2 (id INT64, PRIMARY KEY (id))", time.Hour)),
+				connect.CodeFailedPrecondition, "IDEMPOTENCY_KEY_REUSED", nil)
+
+			// Reusing the key with a different TTL fails with IDEMPOTENCY_KEY_REUSED.
+			wantError(t, "same DDL with different TTL",
+				cl.executeTx(t, createReq(createT1, 2*time.Hour)),
+				connect.CodeFailedPrecondition, "IDEMPOTENCY_KEY_REUSED", nil)
+
+			// A Shard-0 DML batch using the exact same idempotency key is isolated
+			// from the Meta DDL record: first run executes, second replays.
+			dmlReq := createReq("INSERT INTO ddl_t1 (id) VALUES (1)", time.Hour)
+			got, res = cl.executeTxResponse(t, dmlReq)
+			if got.code != 0 || res.GetReplayed() {
+				t.Fatalf("first Shard-0 DML with DDL key = %v (replayed=%v), want ok and not replayed", got, res.GetReplayed())
+			}
+			got, res = cl.executeTxResponse(t, dmlReq)
+			if got.code != 0 || !res.GetReplayed() {
+				t.Fatalf("replayed Shard-0 DML with DDL key = %v (replayed=%v), want ok and replayed", got, res.GetReplayed())
+			}
+			gotQ, resQ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT count(*) FROM ddl_t1"})
+			if gotQ.code != 0 || len(resQ.GetRows()) != 1 || resQ.GetRows()[0].GetValues()[0].GetInt64Value() != 1 {
+				t.Fatalf("row count in ddl_t1 = %v (%v), want 1", gotQ, resQ.GetRows())
+			}
+		},
+	})
 }

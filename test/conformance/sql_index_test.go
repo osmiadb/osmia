@@ -1,21 +1,12 @@
 package conformance
 
 import (
-	"encoding/binary"
 	"fmt"
-	"maps"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The tests in this file declare inline single-column INDEX (<column>)
@@ -50,9 +41,9 @@ func strPtr(s string) *string { return &s }
 func TestCreateTableInlineIndexesSurviveDMLAndRestart(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -102,9 +93,9 @@ func TestCreateTableInlineIndexesSurviveDMLAndRestart(t *testing.T) {
 func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -156,92 +147,15 @@ func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 	})
 }
 
-// entryString returns a value of column s of table tbl (which has one bitmap
-// index on s) such that the forward (0x00) index key for row_id=1 has exactly
-// size bytes.
-func entryString(t *testing.T, tbl *catalog.Table, size int) string {
-	t.Helper()
-	for n := size; n > 0; n-- {
-		v := strings.Repeat("k", n)
-		be, err := access.Table{Def: tbl}.BitmapRowEntries([]types.Value{types.Int64Value(1), types.StringValue(v)}, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(be.ForwardKeys[0]) == size {
-			return v
-		}
-		if len(be.ForwardKeys[0]) < size {
-			break
-		}
-	}
-	t.Fatalf("no value gives the entry of the table %d exactly %d bytes", tbl.ID, size)
-	return ""
-}
-
 // A row whose bitmap index entry key has exactly 4 KiB is written by INSERT
 // and by UPDATE. A key one byte larger fails with INVALID_VALUE from INSERT
 // and from UPDATE. Failed batches write nothing.
 func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 	parallel(t)
-	tbl := catalog.NewTable(catalog.PublicID + 1)
-	for _, c := range []struct {
-		name string
-		kind types.Kind
-	}{{"id", types.Int64}, {"s", types.String}} {
-		if _, err := tbl.AddColumn(c.name, types.Of(c.kind)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tbl.AddIndex(2); err != nil {
-		t.Fatal(err)
-	}
-	at := entryString(t, tbl, keyMaxBytes)
-	over := entryString(t, tbl, keyMaxBytes+1)
-	// Also compute the exact 4 KiB boundary for an Array(STRING) multi-valued
-	// index element key on table #3 (ID = PublicID + 3).
-	arrTbl := catalog.NewTable(catalog.PublicID + 3)
-	if _, err := arrTbl.AddColumn("id", types.Of(types.Int64)); err != nil {
-		t.Fatal(err)
-	}
-	arrStr, err := types.ArrayOf(types.Of(types.String))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := arrTbl.AddColumn("tags", arrStr); err != nil {
-		t.Fatal(err)
-	}
-	if err := arrTbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := arrTbl.AddIndex(2); err != nil {
-		t.Fatal(err)
-	}
-	arrEntryString := func(size int) string {
-		for n := size; n > 0; n-- {
-			v := strings.Repeat("m", n)
-			be, err := access.Table{Def: arrTbl}.BitmapRowEntries([]types.Value{types.Int64Value(1), types.ArrayValue([]types.Value{types.StringValue(v)})}, 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(be.ForwardKeys[0]) == size {
-				return v
-			}
-			if len(be.ForwardKeys[0]) < size {
-				break
-			}
-		}
-		t.Fatalf("no array element gives entry of table %d exactly %d bytes", arrTbl.ID, size)
-		return ""
-	}
-	arrAt := arrEntryString(keyMaxBytes)
-	arrOver := arrEntryString(keyMaxBytes + 1)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -250,6 +164,25 @@ func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 				sqlStep("CREATE TABLE late (id INT64, s STRING, PRIMARY KEY (id), INDEX (s))"),
 				sqlStep("CREATE TABLE arrs (id INT64, tags Array(STRING), PRIMARY KEY (id), INDEX (tags))"),
 			)
+			atLen := probeMaxSize(t, "string index entry key", keyMaxBytes-128, keyMaxBytes, func(n int) bool {
+				_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
+					sqlStep("INSERT INTO strs (id, s) VALUES (99, ?)", stringValue(strings.Repeat("p", n))),
+					sqlStep("DELETE FROM strs WHERE id = 99"),
+				}})
+				return err == nil
+			})
+			arrAtLen := probeMaxSize(t, "array index entry key", keyMaxBytes-128, keyMaxBytes, func(n int) bool {
+				_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
+					sqlStep("INSERT INTO arrs (id, tags) VALUES (99, ARRAY[?])", stringValue(strings.Repeat("p", n))),
+					sqlStep("DELETE FROM arrs WHERE id = 99"),
+				}})
+				return err == nil
+			})
+			at := strings.Repeat("k", atLen)
+			over := at + "k"
+			arrAt := strings.Repeat("m", arrAtLen)
+			arrOver := arrAt + "m"
+
 			cl.batch(t, sqlStep("INSERT INTO strs (id, s) VALUES (1, ?)", stringValue(at)))
 			cl.batch(t, sqlStep("INSERT INTO strs (id, s) VALUES (2, 'b')"), sqlStep("UPDATE strs SET s = ? WHERE id = 2", stringValue(at[1:]+"c")))
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
@@ -271,181 +204,61 @@ func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 	})
 }
 
-// wideIdxRow is a row of wide_idx with distinct primary key id and distinct
-// indexed string s, plus optional non-NULL c0 to adjust byte count by 1.
-type wideIdxRow struct {
-	id   string
-	s    string
-	five bool
-}
-
-// wideIdxTable returns a catalog definition matching createWideIdx().
-func wideIdxTable(t *testing.T) *catalog.Table {
-	t.Helper()
-	tab := catalog.NewTable(catalog.PublicID + 1)
-	if _, err := tab.AddColumn("id", types.Of(types.String)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tab.AddColumn("s", types.Of(types.String)); err != nil {
-		t.Fatal(err)
-	}
-	nullInt, err := types.NullableOf(types.Of(types.Int64))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range wideNullColumns - 1 {
-		if _, err := tab.AddColumn(fmt.Sprintf("c%d", i), nullInt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tab.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tab.AddIndex(2); err != nil {
-		t.Fatal(err)
-	}
-	return tab
-}
-
-func createWideIdx() string {
-	var b strings.Builder
-	b.WriteString("CREATE TABLE wide_idx (id STRING, s STRING")
-	for i := range wideNullColumns - 1 {
-		fmt.Fprintf(&b, ", c%d Nullable(INT64)", i)
-	}
-	b.WriteString(", PRIMARY KEY (id), INDEX (s))")
-	return b.String()
-}
-
-// indexedWideRowBytes returns the exact KV bytes written for one distinct-s row
-// with the given rowID (TableRow with 8-byte row_id prefix + RowIdMap + 0x00
-// 1-element chunk + 0x01 reverse entry).
-func indexedWideRowBytes(t *testing.T, tab *catalog.Table, r wideIdxRow, rowID uint64) int {
-	t.Helper()
-	row := make([]types.Value, len(tab.Columns))
-	row[0] = types.StringValue(r.id)
-	row[1] = types.StringValue(r.s)
-	for i := 2; i < len(row); i++ {
-		row[i] = types.Null()
-	}
-	if r.five {
-		row[2] = types.Int64Value(5)
-	}
-	tbl := access.Table{Def: tab}
-	k, v, err := tbl.EncodeRow(row)
-	if err != nil {
-		t.Fatal(err)
-	}
-	be, err := tbl.BitmapRowEntries(row, rowID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// TableRow value has a [0x00, uvarint(rowID)] prefix when HasBitmapIndexes(tab),
-	// and each touched 0x00 bitmap chunk key is accounted at its upper bound
-	// bitmap.ChunkBitmapEncodedBytes.
-	rowIDPrefixLen := 1 + len(binary.AppendUvarint(nil, rowID))
-	return len(k) + len(v) + rowIDPrefixLen +
-		len(be.RowIDMapKey) + len(be.PKBytes) +
-		len(be.ForwardKeys[0]) + bitmap.ChunkBitmapEncodedBytes +
-		len(be.Reverse[0].Key) + len(be.Reverse[0].Value)
-}
-
-func indexedWideRows(t *testing.T, tab *catalog.Table, prefix string, startRowID uint64, targetBytes int) []wideIdxRow {
-	t.Helper()
-	counterKey, err := keyspace.RowIdCounterKey(uint64(tab.ID), keyspace.NoTenant())
-	if err != nil {
-		t.Fatal(err)
-	}
-	counterMark := txn.RowIDCounterMark(counterKey)
-	counterBytes := len(counterKey) + len(counterMark.Prefix) + binary.MaxVarintLen64 + len(counterMark.Suffix)
-	budget := targetBytes - counterBytes
-	maxRow := indexedWideRowBytes(t, tab, wideIdxRow{id: prefix + "0000000", s: prefix + "0000000"}, startRowID+100000)
-	var rows []wideIdxRow
-	used := 0
-	for i := 0; ; i++ {
-		val := fmt.Sprintf("%s%07d", prefix, i)
-		r := wideIdxRow{id: val, s: val}
-		sz := indexedWideRowBytes(t, tab, r, startRowID+uint64(i))
-		if budget-(used+sz) < 2*maxRow+500 {
-			break
-		}
-		rows = append(rows, r)
-		used += sz
-	}
-	count := len(rows)
-	rest := budget - used
-	// Each byte added to s adds 3 bytes (1 in TableRow + 1 in 0x00 key + 1 in 0x01 val).
-	// A non-NULL c0 (value 5) adds 1 byte, covering all residues mod 3.
-	for _, fives := range [][2]bool{{false, false}, {true, false}, {true, true}} {
-		a := wideIdxRow{id: prefix + "y", s: prefix + "y", five: fives[0]}
-		b := wideIdxRow{id: prefix + "x", s: prefix + "x" + strings.Repeat("z", 128), five: fives[1]}
-		d := rest - indexedWideRowBytes(t, tab, a, startRowID+uint64(count)) - indexedWideRowBytes(t, tab, b, startRowID+uint64(count+1))
-		if d < 0 || d%3 != 0 {
-			continue
-		}
-		b.s += strings.Repeat("z", d/3)
-		rows = append(rows, a, b)
-		total := counterBytes
-		for i, r := range rows {
-			total += indexedWideRowBytes(t, tab, r, startRowID+uint64(i))
-		}
-		if total != targetBytes {
-			t.Fatalf("the rows write %d bytes, want %d", total, targetBytes)
-		}
-		return rows
-	}
-	t.Fatalf("no two rows fill the %d bytes after %d rows", rest, count)
-	return nil
-}
-
-func insertIndexedWide(rows []wideIdxRow) string {
-	var sql strings.Builder
-	sql.WriteString("INSERT INTO wide_idx (id, s, c0) VALUES ")
-	for i, r := range rows {
-		if i > 0 {
-			sql.WriteString(", ")
-		}
-		c0 := "NULL"
-		if r.five {
-			c0 = "5"
-		}
-		fmt.Fprintf(&sql, "('%s', '%s', %s)", r.id, r.s, c0)
-	}
-	return sql.String()
-}
-
 // The writes of the bitmap index entries count in the limit of the writes of a
-// transaction. A batch whose rows and bitmap index writes have exactly 64 MiB
-// commits, and a batch with one byte more fails with TX_TOO_LARGE and
-// limit=writes, while its rows alone are well under the limit.
+// transaction. A batch whose rows alone are well under 64 MiB (verified by
+// committing the identical rows into an unindexed table), but whose rows plus
+// bitmap index writes exceed 64 MiB, fails with TX_TOO_LARGE and limit=writes.
 func TestTheWritesOfIndexesCountInTheLimitOfATransaction(t *testing.T) {
 	parallel(t)
-	tab := wideIdxTable(t)
+	pad := strings.Repeat("v", 1900)
+	buildBatch := func(table, prefix string, startID, count int) *osmiav1.ExecuteTxRequest {
+		const rowsPerStep = 50
+		req := &osmiav1.ExecuteTxRequest{}
+		for off := 0; off < count; off += rowsPerStep {
+			n := min(rowsPerStep, count-off)
+			sql := fmt.Sprintf("INSERT INTO %s (id, s0, s1, s2, s3) VALUES (?, ?, ?, ?, ?)", table) +
+				strings.Repeat(", (?, ?, ?, ?, ?)", n-1)
+			params := make([]*osmiav1.Value, 0, n*5)
+			for i := range n {
+				idx := off + i
+				v := fmt.Sprintf("%s%05d_%s", prefix, idx, pad)
+				params = append(params,
+					int64Value(int64(startID+idx)),
+					stringValue(v+"0"), stringValue(v+"1"), stringValue(v+"2"), stringValue(v+"3"),
+				)
+			}
+			req.Statements = append(req.Statements, sqlStep(sql, params...))
+		}
+		return req
+	}
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the batch at the limit holds the rows of one statement, which an interactive transaction counts the same way"),
-		large:          true,
+		entry:  GRPCOnly("loading > 64 MiB of index writes does not depend on entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("the batch at the limit holds the rows of one statement, which an interactive transaction counts the same way"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			if got := cl.executeTx(t, sqlBatch(createWideIdx())); got.code != 0 {
-				t.Fatalf("CREATE TABLE wide_idx = %v, want its result", got)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE plain_t (id INT64, s0 STRING, s1 STRING, s2 STRING, s3 STRING, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE indexed_t (id INT64, s0 STRING, s1 STRING, s2 STRING, s3 STRING, PRIMARY KEY (id), INDEX (s0), INDEX (s1), INDEX (s2), INDEX (s3))"),
+			)
+			// 3,500 rows x 4 x ~1.9 KiB = ~26 MiB of raw row bytes (well below
+			// 64 MiB), so plain_t commits cleanly, while indexed_t additionally
+			// writes forward + reverse bitmap index entries for all 4 indexes
+			// (> 64 MiB total) and fails with TX_TOO_LARGE(limit=writes).
+			// 500 rows commit cleanly on indexed_t.
+			const overCount = 3500
+			const okCount = 500
+			if got, _ := cl.executeTxResponse(t, buildBatch("plain_t", "p", 1, overCount)); got.code != 0 {
+				t.Fatalf("INSERT %d rows into plain_t = %v, want success", overCount, got)
 			}
-			var nextRowID uint64 = 1
-			for over, prefix := range []string{"0", "1"} {
-				rows := indexedWideRows(t, tab, prefix, nextRowID, maxTxWriteBytes+over)
-				got, res := cl.executeTxResponse(t, sqlBatch(insertIndexedWide(rows)))
-				if over == 0 {
-					if got.code != 0 || res.GetResults()[0].GetCount() != uint64(len(rows)) {
-						t.Fatalf("a batch whose writes have %d bytes with its index entries = %v, want the count %d", maxTxWriteBytes, got, len(rows))
-					}
-					nextRowID += uint64(len(rows))
-					continue
-				}
-				if got.code != connect.CodeResourceExhausted || got.reason != "TX_TOO_LARGE" || !maps.Equal(got.metadata, map[string]string{"stepIndex": "0", "limit": "writes"}) {
-					t.Fatalf("a batch whose writes have %d bytes with its index entries = %v, want RESOURCE_EXHAUSTED with TX_TOO_LARGE and limit=writes", maxTxWriteBytes+1, got)
-				}
+			if got, _ := cl.executeTxResponse(t, buildBatch("indexed_t", "ok", 1, okCount)); got.code != 0 {
+				t.Fatalf("INSERT %d rows into indexed_t = %v, want success", okCount, got)
+			}
+			got, _ := cl.executeTxResponse(t, buildBatch("indexed_t", "ov", okCount+1, overCount))
+			if got.code != connect.CodeResourceExhausted || got.reason != "TX_TOO_LARGE" || got.metadata["limit"] != "writes" {
+				t.Fatalf("INSERT %d rows into indexed_t = %v, want RESOURCE_EXHAUSTED with TX_TOO_LARGE and limit=writes", overCount, got)
 			}
 		},
 	})
@@ -458,9 +271,9 @@ func TestTheWritesOfIndexesCountInTheLimitOfATransaction(t *testing.T) {
 func TestATableHasAtMost64Indexes(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

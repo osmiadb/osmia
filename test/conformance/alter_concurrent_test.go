@@ -54,9 +54,9 @@ var droppedColumn = notFoundOf("column", "marks.c")
 func TestADropOfAColumnFailsTheBatchesThatWroteIt(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -91,9 +91,9 @@ func TestADropOfAColumnFailsTheBatchesThatWroteIt(t *testing.T) {
 func TestADropOfAColumnConflictsWithTheBatchesThatReadItAndWrote(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -140,9 +140,9 @@ func TestADropOfAColumnConflictsWithTheBatchesThatReadItAndWrote(t *testing.T) {
 func TestADropOfAColumnLetsTheOtherBatchesCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -180,7 +180,7 @@ func TestADropOfAColumnLetsTheOtherBatchesCommit(t *testing.T) {
 // read nor wrote it, commit.
 func TestADropOfAColumnDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.marks"}}
@@ -215,9 +215,9 @@ func TestADropOfAColumnDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) 
 func TestAnAddedColumnFillsTheRowsOfABatchInProgress(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -247,7 +247,7 @@ func TestAnAddedColumnFillsTheRowsOfABatchInProgress(t *testing.T) {
 // batch does.
 func TestAnAddedColumnFillsTheRowsOfAnInteractiveTransaction(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		marksSetUp(t, cl)
@@ -269,9 +269,9 @@ func TestAnAddedColumnFillsTheRowsOfAnInteractiveTransaction(t *testing.T) {
 func TestARenameLetsATransactionInProgressCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -299,9 +299,9 @@ func TestARenameLetsATransactionInProgressCommit(t *testing.T) {
 func TestADropOfAnIndexOrAConstraintLetsABatchInProgressCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -324,7 +324,7 @@ func TestADropOfAnIndexOrAConstraintLetsABatchInProgressCommit(t *testing.T) {
 // rows under the new names.
 func TestARenameLetsAnInteractiveTransactionInProgressCommit(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		marksSetUp(t, cl)
@@ -347,7 +347,7 @@ func TestARenameLetsAnInteractiveTransactionInProgressCommit(t *testing.T) {
 // dropped index or constraint rule behind.
 func TestADropOfAnIndexOrAConstraintLetsAnInteractiveTransactionCommit(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE codes (id INT64, name STRING, code STRING, PRIMARY KEY (id), INDEX (name), CONSTRAINT code_key UNIQUE (code), CONSTRAINT name_ok CHECK (name <> ''))"))
@@ -385,7 +385,7 @@ func TestADropOfAnIndexOrAConstraintLetsAnInteractiveTransactionCommit(t *testin
 // nor wrote the column commits.
 func TestAnInteractiveTransactionAcrossChangesOfAnAppendOnlyTable(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,

@@ -101,6 +101,7 @@ func TestStopWaitClosesTheRequestsInProgressAfterTheLimit(t *testing.T) {
 // that sends a request on the control connection.
 func startStopTest(t *testing.T, cf configuration) (*osmiaServer, func(req string)) {
 	t.Helper()
+	recordServerConfig(t, cf)
 	args := []string{"--listen", listenAnyPort}
 	dir := ""
 	switch cf {
@@ -184,15 +185,15 @@ func wantRowsAfterRestart(t *testing.T, s *osmiaServer, e entryPoint, ids ...int
 func TestStopWaitLetsABatchInProgressCommitAndRefusesNewRequests(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startStopTest(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
 			later := connectedClient(t, s, c.entryPoint)
-			got, res := heldBatch(t, cl, control, sqlBatch("INSERT INTO t (id) VALUES (1)", "SELECT * FROM t"), func() {
+			got, res := heldTx(t, cl, control, sqlBatch("INSERT INTO t (id) VALUES (1)", "SELECT * FROM t"), func() {
 				sigterm(t, s)
 				refused := later.executeTx(t, sqlBatch("INSERT INTO t (id) VALUES (2)"))
 				if refused.code != connect.CodeUnavailable || refused.reason != "LEADER_UNAVAILABLE" {
@@ -238,10 +239,9 @@ const faultStall = "stall"
 func TestStopWaitAnswersCommitResultUnknownToACommitAtTheLimit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:         entryPoints,
-		configurations:      []configuration{configSingleNode},
-		configurationReason: "with --in-memory, the Journal commits each entry when it takes it, so no commit waits for it",
-		sends:               eachSendMode,
+		entry:  AllEntryPoints(),
+		config: DiskOnly("with --in-memory, the Journal commits each entry when it takes it, so no commit waits for it"),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startStopTest(t, c.configuration)
 			control(`{"op":"fault","kind":"clock","name":"stop_wait","on":true}`)

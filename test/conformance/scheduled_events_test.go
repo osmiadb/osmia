@@ -54,9 +54,9 @@ func scheduledFact(seq uint64, typ, orderingKey, name string, headers *osmiav1.V
 func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -107,9 +107,9 @@ func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 func TestScheduledEventsReadsTheTenantsOfItsRequest(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -172,9 +172,9 @@ func TestScheduledEventsReadsTheTenantsOfItsRequest(t *testing.T) {
 func TestExplainShowsNoReadOfScheduledEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -199,7 +199,7 @@ func TestExplainShowsNoReadOfScheduledEvents(t *testing.T) {
 // move of an event to the visible events, which the clock makes.
 func TestScheduledEventsReadsTheSnapshotOfItsTransaction(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s, control := startControlledIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM ev"))
@@ -239,9 +239,9 @@ func TestScheduledEventsReadsTheSnapshotOfItsTransaction(t *testing.T) {
 func TestScheduledEventsPagination(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -299,23 +299,27 @@ func TestScheduledEventsPagination(t *testing.T) {
 func TestScheduledEventsPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the test emits 66 MiB of events, and the bound of a page does not depend on the send mode"),
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM big"))
 			const headerBytes = 16 << 10
-			header := stringValue(strings.Repeat("v", headerBytes-1))
-			payload := bytesValue(make([]byte, 1<<20-headerBytes)...)
-			for i := 1; i <= 66; i++ {
-				typ := "skip"
-				if i == 64 || i == 65 {
-					typ = "k" + strings.Repeat("x", i-63)
+			hdrExpr := "(" + sqlRepeatQuery('v', headerBytes-1) + ")"
+			payExpr := "CAST((" + sqlRepeatQuery('p', 1<<20-headerBytes) + ") AS BYTES)"
+			for i := 1; i <= 66; i += 11 {
+				var steps []*osmiav1.SqlStep
+				for j := i; j < i+11 && j <= 66; j++ {
+					typ := "skip"
+					if j == 64 || j == 65 {
+						typ = "k" + strings.Repeat("x", j-63)
+					}
+					steps = append(steps, sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS MAP['h' => "+hdrExpr+"] PAYLOAD "+payExpr+visibleAtFar(0)))
 				}
-				cl.emitIn(t, "", sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS MAP['h' => ?] PAYLOAD ?"+visibleAtFar(0), header, payload))
+				cl.emitIn(t, "", steps...)
 			}
 			for _, q := range []struct {
 				what string
@@ -365,7 +369,7 @@ func TestScheduledEventsPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 // and names the Stream.
 func TestScheduledEventsPaginationConflictsOnlyInItsPage(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
@@ -442,9 +446,9 @@ func TestScheduledEventsPaginationConflictsOnlyInItsPage(t *testing.T) {
 func TestScheduledEventsConflictOfABatchHasTheStatementAlone(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
 		run: func(t *testing.T, c combination) {
 			r := startRetryServer(t, c)
 			r.cl.execDDL(t, sqlStep("CREATE STREAM ev"))

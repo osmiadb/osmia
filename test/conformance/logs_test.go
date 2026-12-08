@@ -192,9 +192,11 @@ func TestLogLinesHaveTheShapeOfTheEventsDefinition(t *testing.T) {
 	parallel(t)
 	defined := definedEvents(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t, "--log-level", "debug")
+			s := startIn(t, c.configuration, "--log-level", "debug")
 			cl := newClient(t, s, c.entryPoint)
 			cl.getServerInfo(t)
 			cl.getServerInfo(t)
@@ -277,9 +279,11 @@ func TestLogHasNoDebugLinesByDefault(t *testing.T) {
 	parallel(t)
 	debugLine := func(l outputLine) bool { return l.fields["level"] == "debug" }
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
-			quiet := startServer(t)
+			quiet := startIn(t, c.configuration)
 			newClient(t, quiet, c.entryPoint).getServerInfo(t)
 			if code := quiet.stop(t); code != 0 {
 				t.Fatalf("osmia exited with %d after SIGTERM, want 0", code)
@@ -288,7 +292,7 @@ func TestLogHasNoDebugLinesByDefault(t *testing.T) {
 				t.Errorf("osmia wrote debug lines with the default level: %q", got)
 			}
 
-			verbose := startServer(t, "--log-level", "debug")
+			verbose := startIn(t, c.configuration, "--log-level", "debug")
 			newClient(t, verbose, c.entryPoint).getServerInfo(t)
 			awaitLogLines(t, verbose.p, 1, debugLine)
 		},

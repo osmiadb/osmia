@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -78,7 +79,7 @@ func malformedClient(t *testing.T, s *osmiaServer, e entryPoint, header http.Hea
 	tr := &http.Transport{Protocols: &protocols}
 	t.Cleanup(tr.CloseIdleConnections)
 	hc := &http.Client{Transport: headerTransport{base: tr, header: header}}
-	return osmiav1connect.NewDatabaseServiceClient(newConnectClient(t, connecthttp.NewTransport(hc, s.baseURL(), opts...)))
+	return osmiav1connect.NewDatabaseServiceClient(newConnectClientWith(t, connecthttp.NewTransport(hc, s.baseURL(), opts...), auditInterceptor(t, e, true)))
 }
 
 // wireError is an error as the client got it.
@@ -152,9 +153,11 @@ func checkListed(t *testing.T, w wireError, want reasons.Error) {
 func TestErrorsUndecodableRequestIsInvalidRequest(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("sends malformed GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t)
+			s := startIn(t, c.configuration)
 			_, err := malformedClient(t, s, c.entryPoint, nil).GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 			checkListed(t, decodeError(t, err), reasons.InvalidRequest)
 		},
@@ -164,9 +167,11 @@ func TestErrorsUndecodableRequestIsInvalidRequest(t *testing.T) {
 func TestErrorsDefectFailsTheRequestWithInternal(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
-			s, control := startServerWithDefect(t, internalErrorDefect)
+			s, control := startInWithDefect(t, c.configuration, internalErrorDefect)
 			cl := newClient(t, s, c.entryPoint)
 			_, err := cl.db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 			got := decodeError(t, err)
@@ -227,6 +232,7 @@ var connectHTTPStatus = map[string]int{
 // and returns the HTTP status and the code in the error of the response.
 func postJSON(t *testing.T, s *osmiaServer, method, body string) (status int, code string) {
 	t.Helper()
+	recordEntryPointTraffic(t, entryHTTPJSON, "/osmia.v1.DatabaseService/"+method)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
 		s.baseURL()+"/osmia.v1.DatabaseService/"+method, strings.NewReader(body))
 	if err != nil {
@@ -274,7 +280,9 @@ func TestErrorsHTTPStatusFollowsTheConnectTable(t *testing.T) {
 func TestErrorsMessageDoesNotDependOnTheLanguage(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("sends malformed GetServerInfo only"),
 		run: func(t *testing.T, c combination) {
 			messages := make([]string, 2)
 			for i, lang := range []string{"", "ja_JP.UTF-8"} {
@@ -284,7 +292,7 @@ func TestErrorsMessageDoesNotDependOnTheLanguage(t *testing.T) {
 					env = []string{"LANG=" + lang, "LC_ALL=" + lang, "LC_MESSAGES=" + lang}
 					header.Set("Accept-Language", "ja")
 				}
-				s := startServerWithEnv(t, env)
+				s := startInWithEnv(t, c.configuration, env)
 				_, err := malformedClient(t, s, c.entryPoint, header).GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 				messages[i] = decodeError(t, err).message
 			}
@@ -305,7 +313,26 @@ func TestErrorsMessageDoesNotDependOnTheLanguage(t *testing.T) {
 // environment env.
 func startServerWithEnv(t *testing.T, env []string) *osmiaServer {
 	t.Helper()
+	recordStartServerCall(t)
 	return awaitServer(t, startOsmia(t, []string{"--in-memory", "--listen", listenAnyPort}, env))
+}
+
+// startInWithEnv starts the osmia binary for configuration cf with environment env.
+func startInWithEnv(t *testing.T, cf configuration, env []string, args ...string) *osmiaServer {
+	t.Helper()
+	recordServerConfig(t, cf)
+	switch cf {
+	case configInMemory:
+		return awaitServer(t, startOsmia(t, append([]string{"--in-memory", "--listen", listenAnyPort}, args...), env))
+	case configSingleNode:
+		dir := t.TempDir()
+		s := startDiskServer(t, append([]string{"--data-dir", dir}, args...), env)
+		s.dataDir, s.args = dir, args
+		return s
+	case configHighAvailability:
+	}
+	t.Fatalf("startInWithEnv has no server for the configuration %q", cf)
+	return nil
 }
 
 // startServerWithDefect starts the test-only osmia binary as startServer
@@ -314,7 +341,28 @@ func startServerWithEnv(t *testing.T, env []string) *osmiaServer {
 // fails the test when the request fails.
 func startServerWithDefect(t *testing.T, defect string) (*osmiaServer, func(req string)) {
 	t.Helper()
+	recordStartServerCall(t)
 	p, control := startControlled(t, []string{"--in-memory", "--listen", listenAnyPort})
+	control(`{"op":"defect","name":"` + defect + `","on":true}`)
+	control(`{"op":"resume"}`)
+	return awaitServer(t, p), control
+}
+
+// startInWithDefect starts the test-only osmia binary for configuration cf with
+// the defect switch defect on.
+func startInWithDefect(t *testing.T, cf configuration, defect string) (*osmiaServer, func(req string)) {
+	t.Helper()
+	recordServerConfig(t, cf)
+	args := []string{"--listen", listenAnyPort}
+	switch cf {
+	case configInMemory:
+		args = append(args, "--in-memory")
+	case configSingleNode:
+		args = append(args, "--data-dir", t.TempDir())
+	case configHighAvailability:
+		t.Fatalf("startInWithDefect has no server for the configuration %q", cf)
+	}
+	p, control := startControlled(t, args)
 	control(`{"op":"defect","name":"` + defect + `","on":true}`)
 	control(`{"op":"resume"}`)
 	return awaitServer(t, p), control
@@ -337,6 +385,11 @@ func startControlled(t *testing.T, args []string) (*process, func(req string)) {
 // function also returns the response to the request.
 func startAsked(t *testing.T, args []string) (*process, func(req string) map[string]any) {
 	t.Helper()
+	if slices.Contains(args, "--in-memory") {
+		recordServerConfig(t, configInMemory)
+	} else if slices.Contains(args, "--data-dir") {
+		recordServerConfig(t, configSingleNode)
+	}
 	ln, path := listenControl(t)
 	p := startOsmiaTest(t, args, []string{controlEnv + "=" + path})
 	conn := acceptFrom(t, ln, p)

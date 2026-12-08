@@ -20,10 +20,11 @@ import (
 func TestSameFailureOnEveryEntryPoint(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
-		sends:       batchOnly("a batch with no statement is invalid, and an interactive transaction with no statement commits"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a batch with no statement is invalid, and an interactive transaction with no statement commits"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t)
+			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			// None of these requests names a transaction, a receipt, or a
 			// command, so each of them fails. The runner compares the
@@ -81,14 +82,20 @@ func TestRunnerMatrixComparesEntryPointsAndSendModes(t *testing.T) {
 		for name, give := range cases {
 			t.Run(name, func(t *testing.T) {
 				runScenario(t, scenario{
-					entryPoints: entryPoints,
-					run:         func(t *testing.T, c combination) { feed(t, give(c)) },
+					entry:     AllEntryPoints(),
+					config:    NoConfig("synthetic comparison test"),
+					send:      NoTransactions("synthetic comparison test"),
+					skipAudit: true,
+					run:       func(t *testing.T, c combination) { feed(t, give(c)) },
 				})
 			})
 		}
 		t.Run("different number of calls", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints: entryPoints,
+				entry:     AllEntryPoints(),
+				config:    NoConfig("synthetic comparison test"),
+				send:      NoTransactions("synthetic comparison test"),
+				skipAudit: true,
 				run: func(t *testing.T, c combination) {
 					feed(t, cases["same success"](c))
 					if c.entryPoint == entryHTTPJSON {
@@ -99,7 +106,10 @@ func TestRunnerMatrixComparesEntryPointsAndSendModes(t *testing.T) {
 		})
 		t.Run("different in a subtest", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints: entryPoints,
+				entry:     AllEntryPoints(),
+				config:    NoConfig("synthetic comparison test"),
+				send:      NoTransactions("synthetic comparison test"),
+				skipAudit: true,
 				run: func(t *testing.T, c combination) {
 					t.Run("step", func(t *testing.T) { feed(t, cases["different code"](c)) })
 				},
@@ -107,7 +117,10 @@ func TestRunnerMatrixComparesEntryPointsAndSendModes(t *testing.T) {
 		})
 		t.Run("different but skipped", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints: entryPoints,
+				entry:     AllEntryPoints(),
+				config:    NoConfig("synthetic comparison test"),
+				send:      NoTransactions("synthetic comparison test"),
+				skipAudit: true,
 				run: func(t *testing.T, c combination) {
 					feed(t, cases["different code"](c))
 					if c.entryPoint == entryHTTPJSON {
@@ -118,8 +131,10 @@ func TestRunnerMatrixComparesEntryPointsAndSendModes(t *testing.T) {
 		})
 		t.Run("different configurations", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints:    entryPoints,
-				configurations: []configuration{configInMemory, configSingleNode},
+				entry:     AllEntryPoints(),
+				config:    AllConfigs(),
+				send:      NoTransactions("synthetic comparison test"),
+				skipAudit: true,
 				run: func(t *testing.T, c combination) {
 					feed(t, outcome{method: string(c.configuration)})
 				},
@@ -127,15 +142,19 @@ func TestRunnerMatrixComparesEntryPointsAndSendModes(t *testing.T) {
 		})
 		t.Run("same in each send mode", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints: entryPoints,
-				sends:       eachSendMode,
-				run:         func(t *testing.T, c combination) { feed(t, cases["same failure"](c)) },
+				entry:     AllEntryPoints(),
+				config:    NoConfig("synthetic comparison test"),
+				send:      EachSendMode(),
+				skipAudit: true,
+				run:       func(t *testing.T, c combination) { feed(t, cases["same failure"](c)) },
 			})
 		})
 		t.Run("different send modes", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints: []entryPoint{entryGRPC},
-				sends:       eachSendMode,
+				entry:     GRPCOnly("synthetic comparison test"),
+				config:    NoConfig("synthetic comparison test"),
+				send:      EachSendMode(),
+				skipAudit: true,
 				run: func(t *testing.T, c combination) {
 					feed(t, outcome{method: method, response: string(c.sendMode)})
 				},
@@ -143,8 +162,11 @@ func TestRunnerMatrixComparesEntryPointsAndSendModes(t *testing.T) {
 		})
 		t.Run("one entry point", func(t *testing.T) {
 			runScenario(t, scenario{
-				entryPoints: []entryPoint{entryGRPC},
-				run:         func(t *testing.T, c combination) { feed(t, cases["same success"](c)) },
+				entry:     GRPCOnly("synthetic comparison test"),
+				config:    NoConfig("synthetic comparison test"),
+				send:      NoTransactions("synthetic comparison test"),
+				skipAudit: true,
+				run:       func(t *testing.T, c combination) { feed(t, cases["same success"](c)) },
 			})
 		})
 		return

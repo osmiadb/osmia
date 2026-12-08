@@ -29,8 +29,9 @@ type patternSchema struct {
 // The first line of the comment is the text, and the lines after it, which
 // can be none, say what the value means.
 type enumText struct {
-	name   string // the name of the value in the schema
-	short  string // the name without the prefix of the enum, in lower case
+	enum   protoreflect.FullName // the enum that has the value
+	name   string                // the name of the value in the schema
+	short  string                // the name without the prefix of the enum, in lower case
 	number int32
 	text   string
 	doc    []string
@@ -95,7 +96,7 @@ func readEnumTexts(ed protoreflect.EnumDescriptor) ([]*enumText, error) {
 		if linkRE.MatchString(lines[0]) {
 			return nil, fmt.Errorf("the text of the value %s has a Markdown link, but the text of a definition file must not link to the specification", v.FullName())
 		}
-		out = append(out, &enumText{name: string(v.Name()), short: shortName(v), number: int32(v.Number()), text: lines[0], doc: lines[1:], ident: enumConst(v)})
+		out = append(out, &enumText{enum: ed.FullName(), name: string(v.Name()), short: shortName(v), number: int32(v.Number()), text: lines[0], doc: lines[1:], ident: enumConst(v)})
 	}
 	return out, nil
 }

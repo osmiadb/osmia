@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
@@ -37,6 +38,155 @@ func TestContextualKeywordsAreSortedAndUnique(t *testing.T) {
 		if contextualSQLKeywords[i] == contextualSQLKeywords[i-1] {
 			t.Errorf("contextualSQLKeywords contains duplicate %q", contextualSQLKeywords[i])
 		}
+	}
+}
+
+func TestDialectKeywordsAreSortedAndUnique(t *testing.T) {
+	t.Parallel()
+	if !slices.IsSorted(dialectSQLKeywords) {
+		t.Errorf("dialectSQLKeywords is not sorted")
+	}
+	for i := 1; i < len(dialectSQLKeywords); i++ {
+		if dialectSQLKeywords[i] == dialectSQLKeywords[i-1] {
+			t.Errorf("dialectSQLKeywords contains duplicate %q", dialectSQLKeywords[i])
+		}
+	}
+}
+
+func TestTakeDialectKeywordsRejectsAWordThatIsNotAKeyword(t *testing.T) {
+	t.Parallel()
+	keywords := map[string]bool{"EMIT": true, "SELECT": true}
+	got, err := takeDialectKeywords(keywords, []string{"EMIT"})
+	if err != nil {
+		t.Fatalf("takeDialectKeywords: %v", err)
+	}
+	if !slices.Equal(got, []string{"EMIT"}) || keywords["EMIT"] || !keywords["SELECT"] {
+		t.Errorf("got %v and keywords %v, want [EMIT] and only SELECT left", got, keywords)
+	}
+	if _, err := takeDialectKeywords(map[string]bool{"SELECT": true}, []string{"EMITT"}); err == nil || !strings.Contains(err.Error(), "EMITT") {
+		t.Errorf("takeDialectKeywords with an unknown word: err = %v, want an error that names EMITT", err)
+	}
+}
+
+// grammarAlternatives returns the words or phrases of the first pattern of a
+// repository item, with each \s+ written as one space.
+func grammarAlternatives(t *testing.T, g *tmGrammar, key string) map[string]bool {
+	t.Helper()
+	item, ok := g.Repository[key]
+	if !ok || len(item.Patterns) == 0 {
+		t.Fatalf("repository[%q] is missing or empty", key)
+	}
+	m := item.Patterns[0].Match
+	start, end := strings.Index(m, "(?:"), strings.LastIndex(m, ")")
+	if start < 0 || end < start {
+		t.Fatalf("repository[%q] has no alternation: %q", key, m)
+	}
+	out := map[string]bool{}
+	for alt := range strings.SplitSeq(m[start+len("(?:"):end], "|") {
+		out[strings.ReplaceAll(alt, `\s+`, " ")] = true
+	}
+	return out
+}
+
+func TestExportGrammarGivesTheDialectScopeOnlyToOsmiaWords(t *testing.T) {
+	t.Parallel()
+	var g tmGrammar
+	if err := json.Unmarshal(exportRepoOutputs(t)[tmLanguageFile], &g); err != nil {
+		t.Fatalf("unmarshal %s: %v", tmLanguageFile, err)
+	}
+	if name := g.Repository["dialect_keywords"].Patterns[0].Name; name != "keyword.other.osmia.sql" {
+		t.Errorf("dialect_keywords scope = %q, want keyword.other.osmia.sql", name)
+	}
+	dialect := grammarAlternatives(t, &g, "dialect_keywords")
+	phrases := grammarAlternatives(t, &g, "dialect_phrases")
+	plain := grammarAlternatives(t, &g, "keywords")
+	for _, w := range dialectSQLKeywords {
+		if !dialect[w] {
+			t.Errorf("%s does not have the dialect scope", w)
+		}
+		if plain[w] {
+			t.Errorf("%s is also a plain keyword", w)
+		}
+	}
+	for _, p := range []string{"PRIMARY KEY", "ON CONFLICT", "DO NOTHING", "DO UPDATE"} {
+		if phrases[p] {
+			t.Errorf("the standard clause %q has the dialect scope", p)
+		}
+		for w := range strings.SplitSeq(p, " ") {
+			if !plain[w] {
+				t.Errorf("%s of the standard clause %q is not a plain keyword", w, p)
+			}
+		}
+	}
+}
+
+func TestExportSpecJSONIncludesTheEnumsOfTheLists(t *testing.T) {
+	t.Parallel()
+	var spec specExport
+	if err := json.Unmarshal(exportRepoOutputs(t)[specJSONFile], &spec); err != nil {
+		t.Fatalf("unmarshal %s: %v", specJSONFile, err)
+	}
+	lists, err := readLists(os.DirFS(repoDir), func() (*protoregistry.Files, error) {
+		return repoSchemas, nil
+	})
+	if err != nil {
+		t.Fatalf("readLists: %v", err)
+	}
+	values := map[string]map[string]enumValueExport{}
+	for _, e := range spec.Enums {
+		if !strings.HasPrefix(e.FullName, "osmia.defs.v1.") {
+			t.Errorf("the enum %s is not an enum of the lists", e.FullName)
+		}
+		values[e.FullName] = map[string]enumValueExport{}
+		for _, v := range e.Values {
+			if v.Number == 0 || v.Text == "" {
+				t.Errorf("the value %s of %s has the number %d and the text %q, want a value with a text that is not the zero value", v.Name, e.FullName, v.Number, v.Text)
+			}
+			values[e.FullName][v.Name] = v
+		}
+	}
+
+	// An enum whose schema says that the comment is the text of the tables
+	// has the text and the description that defgen reads from the comment.
+	r := lists["defs/reasons.txtpb"].(*reasons)
+	argRules := lists["defs/sqltypes.txtpb"].(*sqlTypeList).patterns.argRules
+	want := r.enumTexts()
+	want = append(want, argRules...)
+	for _, w := range want {
+		got, ok := values[string(w.enum)][w.name]
+		if !ok {
+			t.Errorf("%s.%s is missing from %s", w.enum, w.name, specJSONFile)
+			continue
+		}
+		if got.Text != w.text || got.Description != strings.Join(w.doc, "\n") {
+			t.Errorf("%s.%s = (%q, %q), want (%q, %q)", w.enum, w.name, got.Text, got.Description, w.text, strings.Join(w.doc, "\n"))
+		}
+	}
+
+	// Any other enum has the short name as the text, and the whole comment as
+	// the description.
+	d, err := repoSchemas.FindDescriptorByName("osmia.defs.v1.MetricType")
+	if err != nil {
+		t.Fatalf("find MetricType: %v", err)
+	}
+	ed := d.(protoreflect.EnumDescriptor)
+	for _, v := range enumValues(ed) {
+		got := values[string(ed.FullName())][string(v.Name())]
+		if got.Text != shortName(v) || got.Description != descriptorComment(ed.ParentFile(), v) {
+			t.Errorf("%s = (%q, %q), want (%q, %q)", v.FullName(), got.Text, got.Description, shortName(v), descriptorComment(ed.ParentFile(), v))
+		}
+	}
+}
+
+func TestExportListEnumRejectsAValueWithoutText(t *testing.T) {
+	t.Parallel()
+	d, err := repoSchemas.FindDescriptorByName("osmia.defs.v1.Retry")
+	if err != nil {
+		t.Fatalf("find Retry: %v", err)
+	}
+	texts := map[string]*enumText{"RETRY_ALWAYS": {name: "RETRY_ALWAYS", text: "Retries automatically"}}
+	if _, err := exportListEnum(d.(protoreflect.EnumDescriptor), texts); err == nil || !strings.Contains(err.Error(), "has no text") {
+		t.Errorf("exportListEnum with a missing text: err = %v, want an error that says a value has no text", err)
 	}
 }
 
@@ -163,7 +313,7 @@ func grammarCoveredUpperWords(t *testing.T, g *tmGrammar) map[string]bool {
 		"NULL":  true,
 	}
 	wordRE := regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]*`)
-	for _, key := range []string{"types", "functions", "keywords"} {
+	for _, key := range []string{"types", "functions", "dialect_keywords", "keywords"} {
 		repo, ok := g.Repository[key]
 		if !ok || len(repo.Patterns) == 0 {
 			t.Fatalf("repository[%q] is missing or empty", key)

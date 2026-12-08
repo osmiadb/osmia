@@ -1,0 +1,738 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
+	"connectrpc.com/connect/v2/connectproto"
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/process/config"
+	"github.com/osmiadb/osmia/internal/process/halt"
+)
+
+// syncGateFS wraps a vfs.FS and optionally pauses Sync() calls on WAL files
+// until released. Tests use it to deterministically pause a committing RPC
+// while it holds an idempotency key or waits for Journal commit durability.
+type syncGateFS struct {
+	vfs.FS
+	mu      sync.Mutex
+	armed   bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newSyncGateFS(base vfs.FS) *syncGateFS {
+	return &syncGateFS{FS: base}
+}
+
+// arm arms the gate so the next WAL Sync blocks until release is closed.
+// It returns (entered, release).
+func (g *syncGateFS) arm() (entered <-chan struct{}, release chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ent := make(chan struct{})
+	rel := make(chan struct{})
+	g.armed = true
+	g.entered = ent
+	g.release = rel
+	return ent, rel
+}
+
+func (g *syncGateFS) takeGate() (chan struct{}, chan struct{}, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.armed {
+		return nil, nil, false
+	}
+	g.armed = false
+	return g.entered, g.release, true
+}
+
+func (g *syncGateFS) Create(name string) (vfs.File, error) {
+	f, err := g.FS.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(name, ".wal") {
+		return &syncGateFile{File: f, gate: g}, nil
+	}
+	return f, nil
+}
+
+func (g *syncGateFS) OpenReadWrite(name string) (vfs.File, error) {
+	f, err := g.FS.OpenReadWrite(name)
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(name, ".wal") {
+		return &syncGateFile{File: f, gate: g}, nil
+	}
+	return f, nil
+}
+
+type syncGateFile struct {
+	vfs.File
+	gate *syncGateFS
+}
+
+func (f *syncGateFile) Sync() error {
+	if entered, release, ok := f.gate.takeGate(); ok {
+		close(entered)
+		<-release
+	}
+	return f.File.Sync()
+}
+
+// testServerEnv runs a full OsmiaDB server (HTTP/2 over in-memory pipes +
+// Node + Adjudicators + QueryProcessors + background loops) inside a synctest
+// bubble.
+type testServerEnv struct {
+	t      *testing.T
+	fs     *syncGateFS
+	ln     *pipeListener
+	st     *state
+	hs     *http.Server
+	node   *node.Node
+	tr     *http.Transport
+	client osmiav1connect.DatabaseServiceClient
+	cancel context.CancelFunc
+	done   chan error
+	codes  *[]int
+	logBuf *bytes.Buffer
+	closed bool
+}
+
+func startTestServer(t *testing.T, baseFS vfs.FS) *testServerEnv {
+	t.Helper()
+	if baseFS == nil {
+		baseFS = vfs.NewMem()
+	}
+	gate := newSyncGateFS(baseFS)
+	var logBuf bytes.Buffer
+	logger := logging.New(&logBuf, slog.LevelInfo)
+	var codes []int
+	h := halt.New(logger, func(code int) { codes = append(codes, code) })
+	d := Deps{
+		Config: config.Config{Listen: "pipe", DataDir: "data"},
+		Logger: logger,
+		Clock:  clock.Real{},
+		Halt:   h,
+		Disk:   gate,
+	}
+	reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
+	if err != nil {
+		t.Fatalf("metrics.NewRegistry: %v", err)
+	}
+	st := newState(d)
+	ln := newPipeListener()
+	db := newDatabaseService(d, st.conns)
+	ts := newTestService(d)
+	hs := newHTTPServer(d, reg, st, db, ts)
+	served := make(chan error, 1)
+	//testcheck:allow startTestServer runs only inside a testing/synctest bubble
+	go func() { served <- hs.Serve(ln) }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	n, err := openNode(ctx, d, gate, reg)
+	if err != nil {
+		cancel()
+		_ = closeHTTP(hs, served, "pipe")
+		t.Fatalf("openNode: %v", err)
+	}
+	lead, err := n.Lead(ctx)
+	if err != nil {
+		cancel()
+		_ = n.Close(context.WithoutCancel(ctx), false)
+		_ = closeHTTP(hs, served, "pipe")
+		t.Fatalf("node.Lead: %v", err)
+	}
+	var trs transitioner = n
+	ts.transitions.Store(&trs)
+	db.node.Store(n)
+	db.leader.Store(lead)
+
+	done := make(chan error, 1)
+	//testcheck:allow startTestServer runs only inside a testing/synctest bubble
+	go func() {
+		err := serve(ctx, d, st, hs, ln, served, n.Failed(), lead.StopWaiting)
+		if cerr := n.Close(context.WithoutCancel(ctx), err == nil); cerr != nil {
+			if err != nil {
+				err = errors.Join(err, cerr)
+			} else {
+				err = cerr
+			}
+		}
+		if err == nil {
+			st.stopped(context.WithoutCancel(ctx))
+		}
+		done <- err
+	}()
+	<-st.started
+
+	var h2 http.Protocols
+	h2.SetUnencryptedHTTP2(true)
+	tr := &http.Transport{
+		Protocols: &h2,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return ln.dial(), nil
+		},
+	}
+	client := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+		&http.Client{Transport: tr},
+		"http://pipe",
+		connecthttp.WithGRPC(),
+	)))
+	return &testServerEnv{
+		t:      t,
+		fs:     gate,
+		ln:     ln,
+		st:     st,
+		hs:     hs,
+		node:   n,
+		tr:     tr,
+		client: client,
+		cancel: cancel,
+		done:   done,
+		codes:  &codes,
+		logBuf: &logBuf,
+	}
+}
+
+func (e *testServerEnv) stop() error {
+	if e.closed {
+		return nil
+	}
+	e.closed = true
+	e.cancel()
+	err := <-e.done
+	e.tr.CloseIdleConnections()
+	return err
+}
+
+// sleepBubble advances virtual time inside a testing/synctest bubble by d.
+func sleepBubble(d time.Duration) {
+	tm := clock.NewTimer(clock.Real{}, d)
+	defer tm.Stop()
+	<-tm.C()
+}
+
+func connectErrorReason(t *testing.T, err error) string {
+	t.Helper()
+	if err == nil {
+		return ""
+	}
+	ce, ok := errors.AsType[*connect.Error](err)
+	if !ok {
+		t.Fatalf("error %v is not a *connect.Error", err)
+	}
+	for _, det := range ce.Details() {
+		msg, uerr := connectproto.UnmarshalErrorDetail(det)
+		if uerr != nil {
+			continue
+		}
+		if info, ok := msg.(*errdetails.ErrorInfo); ok {
+			return info.GetReason()
+		}
+	}
+	t.Fatalf("connect error %v has no ErrorInfo reason", ce)
+	return ""
+}
+
+func mustExecTx(t *testing.T, client osmiav1connect.DatabaseServiceClient, req *osmiav1.ExecuteTxRequest) *osmiav1.ExecuteTxResponse {
+	t.Helper()
+	res, err := client.ExecuteTx(t.Context(), req)
+	if err != nil {
+		t.Fatalf("ExecuteTx(%v): %v", req, err)
+	}
+	return res
+}
+
+func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := startTestServer(t, nil)
+		defer func() {
+			if err := env.stop(); err != nil {
+				t.Fatalf("stop server: %v", err)
+			}
+		}()
+
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
+			Statements: []*osmiav1.SqlStep{
+				{Sql: "CREATE TABLE shared_t (id INT64, PRIMARY KEY (id))"},
+				{Sql: "CREATE TABLE tenant_t (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"},
+			},
+		})
+
+		const key = "shared-key"
+		ttl := durationpb.New(time.Hour)
+
+		// Scope 1: Meta DDL (tenant="").
+		ddlReq := &osmiav1.ExecuteTxRequest{
+			IdempotencyKey: key,
+			IdempotencyTtl: ttl,
+			Statements:     []*osmiav1.SqlStep{{Sql: "CREATE TABLE ddl_scoped (id INT64, PRIMARY KEY (id))"}},
+		}
+		ddlRes := mustExecTx(t, env.client, ddlReq)
+		if ddlRes.GetReplayed() {
+			t.Fatal("first Meta DDL request unexpectedly replayed")
+		}
+
+		// Scope 2: Shard 0 shared DML (tenant="").
+		sharedReq := &osmiav1.ExecuteTxRequest{
+			IdempotencyKey: key,
+			IdempotencyTtl: ttl,
+			Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO shared_t (id) VALUES (1)"}},
+		}
+		sharedRes := mustExecTx(t, env.client, sharedReq)
+		if sharedRes.GetReplayed() {
+			t.Fatal("first Shard 0 shared DML request unexpectedly replayed")
+		}
+
+		// Scope 3: Tenant A.
+		tenantAReq := &osmiav1.ExecuteTxRequest{
+			Tenant:         "a",
+			IdempotencyKey: key,
+			IdempotencyTtl: ttl,
+			Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO tenant_t (id) VALUES (1)"}},
+		}
+		tenantARes := mustExecTx(t, env.client, tenantAReq)
+		if tenantARes.GetReplayed() {
+			t.Fatal("first Tenant A request unexpectedly replayed")
+		}
+
+		// Scope 4: Tenant B.
+		tenantBReq := &osmiav1.ExecuteTxRequest{
+			Tenant:         "b",
+			IdempotencyKey: key,
+			IdempotencyTtl: ttl,
+			Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO tenant_t (id) VALUES (1)"}},
+		}
+		tenantBRes := mustExecTx(t, env.client, tenantBReq)
+		if tenantBRes.GetReplayed() {
+			t.Fatal("first Tenant B request unexpectedly replayed")
+		}
+
+		// Resending the identical key in every scope replays its own record.
+		for _, tc := range []struct {
+			name string
+			req  *osmiav1.ExecuteTxRequest
+		}{
+			{"Meta DDL", ddlReq},
+			{"Shard 0 shared DML", sharedReq},
+			{"Tenant A", tenantAReq},
+			{"Tenant B", tenantBReq},
+		} {
+			res := mustExecTx(t, env.client, tc.req)
+			if !res.GetReplayed() {
+				t.Fatalf("%s resend did not replay", tc.name)
+			}
+		}
+
+		// PURGE TENANT 'a' clears Tenant A's data and idempotency record only.
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
+			Tenant:     "a",
+			Statements: []*osmiav1.SqlStep{{Sql: "PURGE TENANT 'a'"}},
+		})
+
+		// Tenant A now executes freshly (re-inserts row 1 without replay).
+		afterPurgeA := mustExecTx(t, env.client, tenantAReq)
+		if afterPurgeA.GetReplayed() {
+			t.Fatal("Tenant A request after PURGE TENANT unexpectedly replayed")
+		}
+		// Meta DDL, Shard 0 shared DML, and Tenant B still replay untouched.
+		for _, tc := range []struct {
+			name string
+			req  *osmiav1.ExecuteTxRequest
+		}{
+			{"Meta DDL", ddlReq},
+			{"Shard 0 shared DML", sharedReq},
+			{"Tenant B", tenantBReq},
+		} {
+			res := mustExecTx(t, env.client, tc.req)
+			if !res.GetReplayed() {
+				t.Fatalf("%s resend after PURGE TENANT 'a' lost its replay record", tc.name)
+			}
+		}
+	})
+}
+
+func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := startTestServer(t, nil)
+		defer func() {
+			if err := env.stop(); err != nil {
+				t.Fatalf("stop server: %v", err)
+			}
+		}()
+
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
+			Statements: []*osmiav1.SqlStep{
+				{Sql: "CREATE TABLE t (id INT64, PRIMARY KEY (id))"},
+				{Sql: "CREATE STREAM s"},
+			},
+		})
+		// Sync shard_0 catalog before arming WAL Sync gate.
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
+			Statements: []*osmiav1.SqlStep{{Sql: "SELECT id FROM t"}},
+		})
+
+		// Outcome 1: Batch commit holds key in WAL Sync; concurrent ExecuteTx
+		// (same hash + different hash) and Transaction wait and observe the
+		// committed record.
+		{
+			entered, release := env.fs.arm()
+			batchReq := &osmiav1.ExecuteTxRequest{
+				IdempotencyKey: "k-batch",
+				Emits:          []*osmiav1.EmitMutation{{Stream: "s", Type: "ev.batch", Payload: []byte("p1")}},
+			}
+			type batchRes struct {
+				res *osmiav1.ExecuteTxResponse
+				err error
+			}
+			type txRes struct {
+				msg *osmiav1.TransactionResponse
+				err error
+			}
+			leaderCh := make(chan batchRes, 1)
+			go func() {
+				res, err := env.client.ExecuteTx(t.Context(), batchReq)
+				leaderCh <- batchRes{res, err}
+			}()
+			<-entered
+
+			sameCh := make(chan batchRes, 1)
+			go func() {
+				res, err := env.client.ExecuteTx(t.Context(), batchReq)
+				sameCh <- batchRes{res, err}
+			}()
+			diffCh := make(chan batchRes, 1)
+			go func() {
+				res, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+					IdempotencyKey: "k-batch",
+					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (99)"}},
+				})
+				diffCh <- batchRes{res, err}
+			}()
+			interCh := make(chan txRes, 1)
+			go func() {
+				stream, err := env.client.Transaction(t.Context())
+				if err != nil {
+					interCh <- txRes{nil, err}
+					return
+				}
+				if err := stream.Send(&osmiav1.TransactionRequest{
+					Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{IdempotencyKey: "k-batch"}},
+				}); err != nil {
+					interCh <- txRes{nil, err}
+					return
+				}
+				msg, err := stream.Receive()
+				_ = stream.Close()
+				interCh <- txRes{msg, err}
+			}()
+			synctest.Wait()
+			if len(sameCh) != 0 || len(diffCh) != 0 || len(interCh) != 0 {
+				t.Fatal("outcome 1: waiter completed while leader batch held key")
+			}
+
+			close(release)
+			leader := <-leaderCh
+			if leader.err != nil || leader.res.GetReplayed() || len(leader.res.GetEmits()) != 1 {
+				t.Fatalf("outcome 1: leader = %+v, %v", leader.res, leader.err)
+			}
+			same := <-sameCh
+			if same.err != nil || !same.res.GetReplayed() || len(same.res.GetEmits()) != 1 || same.res.GetEmits()[0].GetSeq() != leader.res.GetEmits()[0].GetSeq() {
+				t.Fatalf("outcome 1: same-hash waiter = %+v, %v", same.res, same.err)
+			}
+			diff := <-diffCh
+			if got := connectErrorReason(t, diff.err); got != reasons.IdempotencyKeyReused.Reason() {
+				t.Fatalf("outcome 1: different-hash waiter reason = %q, want %q", got, reasons.IdempotencyKeyReused.Reason())
+			}
+			inter := <-interCh
+			if inter.err != nil || !inter.msg.GetCommitted().GetReplayed() || len(inter.msg.GetCommitted().GetEmits()) != 1 ||
+				inter.msg.GetCommitted().GetEmits()[0].GetSeq() != leader.res.GetEmits()[0].GetSeq() {
+				t.Fatalf("outcome 1: interactive waiter = %+v, %v", inter.msg, inter.err)
+			}
+		}
+
+		// Outcome 2: Interactive commit holds key; concurrent Transaction replays
+		// CommitTxResult and concurrent ExecuteTx gets IDEMPOTENCY_KEY_REUSED.
+		{
+			holder, err := env.client.Transaction(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{IdempotencyKey: "k-inter"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if msg, err := holder.Receive(); err != nil || msg.GetBegun() == nil {
+				t.Fatalf("outcome 2: begin = %v, %v", msg, err)
+			}
+			if err := holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "EMIT INTO s TYPE 'ev.inter' PAYLOAD X'02'"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := holder.Receive(); err != nil {
+				t.Fatalf("outcome 2: execute emit = %v", err)
+			}
+
+			waitTxCh := make(chan *osmiav1.TransactionResponse, 1)
+			waitTxErr := make(chan error, 1)
+			go func() {
+				st, err := env.client.Transaction(t.Context())
+				if err != nil {
+					waitTxErr <- err
+					return
+				}
+				if err := st.Send(&osmiav1.TransactionRequest{
+					Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{IdempotencyKey: "k-inter"}},
+				}); err != nil {
+					waitTxErr <- err
+					return
+				}
+				msg, err := st.Receive()
+				_ = st.Close()
+				waitTxCh <- msg
+				waitTxErr <- err
+			}()
+			waitBatchErr := make(chan error, 1)
+			go func() {
+				_, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+					IdempotencyKey: "k-inter",
+					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (10)"}},
+				})
+				waitBatchErr <- err
+			}()
+			synctest.Wait()
+			if len(waitTxErr) != 0 || len(waitBatchErr) != 0 {
+				t.Fatal("outcome 2: waiter completed before interactive commit")
+			}
+
+			if err := holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			committed, err := holder.Receive()
+			if err != nil || committed.GetCommitted() == nil || committed.GetCommitted().GetReplayed() || len(committed.GetCommitted().GetEmits()) != 1 {
+				t.Fatalf("outcome 2: holder commit = %v, %v", committed, err)
+			}
+			_ = holder.Close()
+
+			if err := <-waitTxErr; err != nil {
+				t.Fatalf("outcome 2: waiting Transaction err = %v", err)
+			}
+			replayed := <-waitTxCh
+			if !replayed.GetCommitted().GetReplayed() || len(replayed.GetCommitted().GetEmits()) != 1 ||
+				replayed.GetCommitted().GetEmits()[0].GetSeq() != committed.GetCommitted().GetEmits()[0].GetSeq() {
+				t.Fatalf("outcome 2: waiting Transaction = %v, want replayed emit", replayed)
+			}
+			if got := connectErrorReason(t, <-waitBatchErr); got != reasons.IdempotencyKeyReused.Reason() {
+				t.Fatalf("outcome 2: waiting ExecuteTx reason = %q, want %q", got, reasons.IdempotencyKeyReused.Reason())
+			}
+		}
+
+		// Outcome 3a: RollbackTx releases key so waiting ExecuteTx runs & commits.
+		{
+			holder, err := env.client.Transaction(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{IdempotencyKey: "k-rollback"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if msg, err := holder.Receive(); err != nil || msg.GetBegun() == nil {
+				t.Fatalf("outcome 3a: begin = %v, %v", msg, err)
+			}
+			waitCh := make(chan *osmiav1.ExecuteTxResponse, 1)
+			waitErr := make(chan error, 1)
+			go func() {
+				res, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+					IdempotencyKey: "k-rollback",
+					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (31)"}},
+				})
+				waitCh <- res
+				waitErr <- err
+			}()
+			synctest.Wait()
+			if len(waitErr) != 0 {
+				t.Fatal("outcome 3a: waiter finished before RollbackTx")
+			}
+			if err := holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = holder.Receive()
+			_ = holder.Close()
+			if err := <-waitErr; err != nil {
+				t.Fatalf("outcome 3a: waiter after rollback = %v", err)
+			}
+			if (<-waitCh).GetReplayed() {
+				t.Fatal("outcome 3a: waiter after rollback unexpectedly replayed")
+			}
+		}
+
+		// Outcome 3b: SQL error in interactive leader releases key so waiting ExecuteTx runs.
+		{
+			holder, err := env.client.Transaction(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{IdempotencyKey: "k-sqlerr"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if msg, err := holder.Receive(); err != nil || msg.GetBegun() == nil {
+				t.Fatalf("outcome 3b: begin = %v, %v", msg, err)
+			}
+			waitCh := make(chan *osmiav1.ExecuteTxResponse, 1)
+			waitErr := make(chan error, 1)
+			go func() {
+				res, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+					IdempotencyKey: "k-sqlerr",
+					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (32)"}},
+				})
+				waitCh <- res
+				waitErr <- err
+			}()
+			synctest.Wait()
+			if len(waitErr) != 0 {
+				t.Fatal("outcome 3b: waiter finished before SQL error")
+			}
+			// Trigger UNIQUE_VIOLATION (row 31 already exists).
+			if err := holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (31)"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, err = holder.Receive()
+			if got := connectErrorReason(t, err); got != reasons.UniqueViolation.Reason() {
+				t.Fatalf("outcome 3b: holder SQL error reason = %q, want %q", got, reasons.UniqueViolation.Reason())
+			}
+			_ = holder.Close()
+			if err := <-waitErr; err != nil {
+				t.Fatalf("outcome 3b: waiter after SQL error = %v", err)
+			}
+			if (<-waitCh).GetReplayed() {
+				t.Fatal("outcome 3b: waiter after SQL error unexpectedly replayed")
+			}
+		}
+
+		// Outcome 4: Sudden stream disconnect releases key so waiting ExecuteTx runs.
+		{
+			holderCtx, cancelHolder := context.WithCancel(t.Context())
+			holder, err := env.client.Transaction(holderCtx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{IdempotencyKey: "k-disconnect"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if msg, err := holder.Receive(); err != nil || msg.GetBegun() == nil {
+				t.Fatalf("outcome 4: begin = %v, %v", msg, err)
+			}
+			waitCh := make(chan *osmiav1.ExecuteTxResponse, 1)
+			waitErr := make(chan error, 1)
+			go func() {
+				res, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+					IdempotencyKey: "k-disconnect",
+					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (41)"}},
+				})
+				waitCh <- res
+				waitErr <- err
+			}()
+			synctest.Wait()
+			if len(waitErr) != 0 {
+				t.Fatal("outcome 4: waiter finished before disconnect")
+			}
+			cancelHolder()
+			_ = holder.Close()
+			if err := <-waitErr; err != nil {
+				t.Fatalf("outcome 4: waiter after disconnect = %v", err)
+			}
+			if (<-waitCh).GetReplayed() {
+				t.Fatal("outcome 4: waiter after disconnect unexpectedly replayed")
+			}
+		}
+
+		// Outcome 5: 5-minute snapshotHoldMax wait expiry fails waiting BeginTx
+		// with TX_CONFLICT at exact 5m boundary (still waiting at 5m-1ns).
+		{
+			holder, err := env.client.Transaction(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{IdempotencyKey: "k-timeout"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if msg, err := holder.Receive(); err != nil || msg.GetBegun() == nil {
+				t.Fatalf("outcome 5: begin = %v, %v", msg, err)
+			}
+			waitErr := make(chan error, 1)
+			go func() {
+				st, err := env.client.Transaction(t.Context())
+				if err != nil {
+					waitErr <- err
+					return
+				}
+				if err := st.Send(&osmiav1.TransactionRequest{
+					Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{IdempotencyKey: "k-timeout"}},
+				}); err != nil {
+					waitErr <- err
+					return
+				}
+				_, err = st.Receive()
+				_ = st.Close()
+				waitErr <- err
+			}()
+			synctest.Wait()
+			sleepBubble(5*time.Minute - time.Nanosecond)
+			synctest.Wait()
+			if len(waitErr) != 0 {
+				t.Fatalf("outcome 5: waiting BeginTx ended before 5m limit: %v", <-waitErr)
+			}
+			sleepBubble(time.Nanosecond)
+			synctest.Wait()
+			if got := connectErrorReason(t, <-waitErr); got != reasons.TxConflict.Reason() {
+				t.Fatalf("outcome 5: waiting BeginTx reason = %q, want %q", got, reasons.TxConflict.Reason())
+			}
+			_ = holder.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}},
+			})
+			_, _ = holder.Receive()
+			_ = holder.Close()
+		}
+	})
+}

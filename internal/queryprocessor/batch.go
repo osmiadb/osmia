@@ -537,7 +537,12 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := tx.Record(recordMark(b.key.record, recordOfBatch, b.key.Hash, b.key.TTL, response), b.key.Response); err != nil {
+		txAcct := tx.Statement(-1).Transaction()
+		accounted := len(response)
+		completed := func() ([]byte, error) {
+			return finalizeRecordResponse(txAcct, b.key.record, &accounted, &b.key.size, b.key.Response)
+		}
+		if err := tx.Record(recordMark(b.key.record, recordOfBatch, b.key.Hash, b.key.TTL, response), completed); err != nil {
 			return nil, err
 		}
 		b.key.size = recordSize(b.key.record, response)

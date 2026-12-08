@@ -261,6 +261,7 @@ type subscription struct {
 	e      *consumerEngine
 	id     uint64
 	stream logentry.StreamID
+	name   string
 	// The fields below are under the mutex of the engine. ready holds the
 	// shards that can have events to deliver, signals counts the signals of
 	// each shard that it can, and next is the index of the shard to ask
@@ -278,10 +279,11 @@ type subscription struct {
 type Worker struct {
 	sub *subscription
 	// The fields below are under the mutex of the engine.
-	credits uint64
-	queue   []Delivered
-	closed  bool
-	signal  chan struct{}
+	credits  uint64
+	queue    []Delivered
+	closed   bool
+	closeErr error
+	signal   chan struct{}
 }
 
 // Delivered is a delivery of an event to a worker.
@@ -319,61 +321,89 @@ func (n *Node) Subscribe(ctx context.Context, name string, minCatalog logentry.L
 	if err := n.router.CatchUpCatalog(ctx, minCatalog, ids...); err != nil {
 		return nil, err
 	}
-	def, err := n.consumerNamed(name)
+	def, qualifiedName, metaVer, err := n.consumerNamed(name)
 	if err != nil {
 		return nil, err
 	}
-	return n.consumers.attach(uint64(def.ID), logentry.StreamID(def.Stream)), nil
+	w := n.consumers.attach(uint64(def.ID), logentry.StreamID(def.Stream), qualifiedName)
+	if n.meta.catalogVersion() > metaVer {
+		exists, err := n.consumerExists(def.ID)
+		if err != nil {
+			w.Close()
+			return nil, err
+		}
+		if !exists {
+			w.Close()
+			return nil, catalog.NotFound("consumer", qualifiedName)
+		}
+	}
+	return w, nil
+}
+
+// consumerExists reports whether the Consumer descriptor id exists in Meta.
+func (n *Node) consumerExists(id catalog.ObjectID) (bool, error) {
+	v, err := n.meta.machine.Views().View()
+	if err != nil {
+		return false, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
+	}
+	defer func() { _ = v.Close() }()
+	d, found, err := catalog.Get(v.Get).Descriptor(id)
+	if err != nil || !found {
+		return false, err
+	}
+	_, ok := d.(*catalog.Consumer)
+	return ok, nil
 }
 
 // consumerNamed returns the definition of the Consumer name in the catalog
-// of Meta.
-func (n *Node) consumerNamed(name string) (*catalog.Consumer, error) {
+// of Meta, its qualified name, and Meta's catalog version at the read.
+func (n *Node) consumerNamed(name string) (*catalog.Consumer, string, logentry.LSN, error) {
 	schema, object, ok := strings.Cut(name, ".")
 	if !ok {
 		schema, object = catalog.PublicName, name
 	}
+	qualified := schema + "." + object
 	v, err := n.meta.machine.Views().View()
 	if err != nil {
-		return nil, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
+		return nil, "", 0, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
 	}
 	defer func() { _ = v.Close() }()
 	get := catalog.Get(v.Get)
-	notFound := catalog.NotFound("consumer", schema+"."+object)
+	notFound := catalog.NotFound("consumer", qualified)
 	ns, found, err := get.Name(catalog.NoNamespace, schema)
 	if err != nil {
-		return nil, err
+		return nil, "", 0, err
 	}
 	if !found || ns.Kind != catalog.KindNamespace {
-		return nil, notFound
+		return nil, "", 0, notFound
 	}
 	target, found, err := get.Name(ns.ID, object)
 	if err != nil {
-		return nil, err
+		return nil, "", 0, err
 	}
 	if !found || target.Kind != catalog.KindConsumer {
-		return nil, notFound
+		return nil, "", 0, notFound
 	}
 	d, found, err := get.Descriptor(target.ID)
 	if err != nil {
-		return nil, err
+		return nil, "", 0, err
 	}
 	c, ok := d.(*catalog.Consumer)
 	if !found || !ok {
-		return nil, fmt.Errorf("the name of the consumer %d names no definition of a consumer", target.ID)
+		return nil, "", 0, fmt.Errorf("the name of the consumer %d names no definition of a consumer", target.ID)
 	}
-	return c, nil
+	return c, qualified, v.CatalogVersion(), nil
 }
 
 // attach adds a worker to the subscription of the Consumer id of the Stream
 // stream, and starts its dispatcher when it has none. Every shard can then
 // have events to deliver.
-func (e *consumerEngine) attach(id uint64, stream logentry.StreamID) *Worker {
+func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string) *Worker {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	sub, ok := e.subs[id]
 	if !ok {
-		sub = &subscription{e: e, id: id, stream: stream, ready: map[*shardUnit]bool{}, signals: map[*shardUnit]uint64{}, wake: make(chan struct{}, 1)}
+		sub = &subscription{e: e, id: id, stream: stream, name: name, ready: map[*shardUnit]bool{}, signals: map[*shardUnit]uint64{}, wake: make(chan struct{}, 1)}
 		e.subs[id] = sub
 		e.wg.Add(1)
 		go sub.dispatch()
@@ -386,6 +416,28 @@ func (e *consumerEngine) attach(id uint64, stream logentry.StreamID) *Worker {
 	}
 	signal(sub.wake)
 	return w
+}
+
+// drop removes the subscription of a dropped Consumer id and fails all
+// attached workers immediately with OBJECT_NOT_FOUND so idle workers wake
+// and the dispatcher exits cleanly.
+func (e *consumerEngine) drop(id uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	sub, ok := e.subs[id]
+	if !ok {
+		return
+	}
+	err := catalog.NotFound("consumer", sub.name)
+	for _, w := range sub.workers {
+		w.closed = true
+		w.closeErr = err
+		w.queue = nil
+		signal(w.signal)
+	}
+	sub.workers = nil
+	delete(e.subs, id)
+	signal(sub.wake)
 }
 
 // ready records that the Consumers ids can have events to deliver on sh.
@@ -430,8 +482,12 @@ func (w *Worker) Next(ctx context.Context) (Delivered, error) {
 			return d, nil
 		}
 		closed := w.closed
+		closeErr := w.closeErr
 		e.mu.Unlock()
 		if closed {
+			if closeErr != nil {
+				return Delivered{}, closeErr
+			}
 			return Delivered{}, dberr.New(reasons.LeaderUnavailable, "the server stops, so it delivers no more events; connect again")
 		}
 		select {
@@ -501,7 +557,9 @@ func (sub *subscription) dispatch() {
 	for {
 		e.mu.Lock()
 		if len(sub.workers) == 0 {
-			delete(e.subs, sub.id)
+			if e.subs[sub.id] == sub {
+				delete(e.subs, sub.id)
+			}
 			e.mu.Unlock()
 			return
 		}
@@ -562,7 +620,9 @@ func (sub *subscription) detachAll() {
 		signal(w.signal)
 	}
 	sub.workers = nil
-	delete(e.subs, sub.id)
+	if e.subs[sub.id] == sub {
+		delete(e.subs, sub.id)
+	}
 }
 
 // deliver asks sh for at most limit deliveries of sub, and gives them to the

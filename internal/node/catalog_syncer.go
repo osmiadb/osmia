@@ -60,10 +60,24 @@ func newCatalogSyncer(n *Node, baseVersion logentry.LSN) *CatalogSyncer {
 // definition of a Stream or of a Consumer, which the state of Meta before
 // the entry holds, gets the mutations that delete it from a Data Shard.
 func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) error {
+	dropped, err := s.recordDelta(version, mutations)
+	if err != nil {
+		return err
+	}
+	for _, id := range dropped {
+		s.node.consumers.drop(id)
+	}
+	return nil
+}
+
+// recordDelta records the catalog delta of mutations at version and returns
+// the IDs of any Consumers whose definitions were deleted by the entry.
+func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.Mutation) ([]uint64, error) {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
-		return nil
+		return nil, nil
 	}
 	var kept []logentry.Mutation
+	var droppedConsumers []uint64
 	for _, m := range mutations {
 		switch m := m.(type) {
 		case logentry.TablePut:
@@ -76,9 +90,12 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 		case logentry.TableDelete:
 			if logentry.ChangesCatalog(m) {
 				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
-				drop, err := s.droppedObject(m.Key)
+				drop, consumerID, err := s.droppedObject(m.Key)
 				if err != nil {
-					return err
+					return nil, err
+				}
+				if consumerID != 0 {
+					droppedConsumers = append(droppedConsumers, consumerID)
 				}
 				kept = append(kept, drop...)
 			}
@@ -94,32 +111,36 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 	if len(s.deltas) == 0 || s.deltas[len(s.deltas)-1].version < version {
 		s.deltas = append(s.deltas, catalogDelta{version: version, mutations: kept})
 	}
-	return nil
+	return droppedConsumers, nil
 }
 
 // droppedObject returns the mutations that delete a Stream or a Consumer
 // from a Data Shard when key is the descriptor key of one in the state of
-// Meta, or none.
-func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, error) {
+// Meta, plus the Consumer's object ID when key is a Consumer descriptor.
+func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, uint64, error) {
 	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	id, err := catalog.DecodeDescriptorKey(key)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	v, err := s.node.meta.machine.Views().View()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	d, found, err := catalog.Get(v.Get).Descriptor(id)
 	if cerr := v.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil || !found {
-		return nil, err
+		return nil, 0, err
 	}
-	return dropMutations(d), nil
+	var consumerID uint64
+	if c, ok := d.(*catalog.Consumer); ok {
+		consumerID = uint64(c.ID)
+	}
+	return dropMutations(d), consumerID, nil
 }
 
 // dropMutations returns the mutations that delete the keys of the Stream or
@@ -716,11 +737,11 @@ func (m *metaAdjudicator) syncPrevVersion(ctx context.Context) error {
 	return m.syncer.SyncAllTo(ctx, v)
 }
 
-func (m *metaAdjudicator) Release(lsn logentry.LSN)         { m.adj.Release(lsn) }
-func (m *metaAdjudicator) StopWaiting() []context.Context     { return m.adj.StopWaiting() }
-func (m *metaAdjudicator) Stopped() <-chan struct{}           { return m.adj.Stopped() }
-func (m *metaAdjudicator) LeaderTime() time.Time              { return m.adj.LeaderTime() }
-func (m *metaAdjudicator) NewV7() uuid.UUID                   { return m.adj.NewV7() }
+func (m *metaAdjudicator) Release(lsn logentry.LSN)       { m.adj.Release(lsn) }
+func (m *metaAdjudicator) StopWaiting() []context.Context { return m.adj.StopWaiting() }
+func (m *metaAdjudicator) Stopped() <-chan struct{}       { return m.adj.Stopped() }
+func (m *metaAdjudicator) LeaderTime() time.Time          { return m.adj.LeaderTime() }
+func (m *metaAdjudicator) NewV7() uuid.UUID               { return m.adj.NewV7() }
 
 type metaAlone struct {
 	alone   *adjudicator.Alone

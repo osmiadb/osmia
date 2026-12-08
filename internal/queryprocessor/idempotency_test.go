@@ -712,3 +712,214 @@ func (v snapshotsAtReadsView) Get(key []byte) ([]byte, bool, error) {
 	v.s.live += v.s.l.Snapshots().Len()
 	return v.View.Get(key)
 }
+
+// When a transaction emits events, the final serialized response of its
+// idempotency record is larger than the pre-commit placeholder. Both
+// Interactive and Batch charge that final response against account.WritesMax:
+// one byte over fails with TX_TOO_LARGE (limit="writes") and commits nothing,
+// while the exact limit commits.
+func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	batch(t, l, step("CREATE STREAM s"))
+
+	// Interactive + EMIT at exact WritesMax and WritesMax+1.
+	keyBytes, err := recordKey(tenant.ID{}, "it-emit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runInteractive := func(over int) error {
+		var emitWrites int64
+		k := &InteractiveKey{
+			Key: "it-emit",
+			TTL: time.Hour,
+			Response: func(emits []EmitResult) ([]byte, error) {
+				if len(emits) == 0 {
+					return nil, nil
+				}
+				fits := account.WritesMax - int(emitWrites) - len(keyBytes) - recordHeader
+				return bytes.Repeat([]byte("a"), fits+over), nil
+			},
+			Replay: func(bool, []byte) error { return nil },
+		}
+		return l.Transaction(t.Context(), Begin{Key: k}, func(it *Interactive) (End, error) {
+			if _, err := it.Execute(step("EMIT INTO s TYPE 'e' PAYLOAD X'00'")); err != nil {
+				return Rollback, err
+			}
+			emitWrites = it.tx.Statement(-1).Transaction().Writes()
+			return Commit, nil
+		})
+	}
+	wantLimit(t, "interactive EMIT with finalized record 1 byte over WritesMax", runInteractive(1), reasons.TxTooLarge, "writes")
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 0 {
+		t.Fatalf("stream has %d events after TX_TOO_LARGE interactive commit, want 0", n)
+	}
+	if _, ok := readRecord(t, e, "it-emit"); ok {
+		t.Fatal("failed interactive commit wrote an idempotency record")
+	}
+	if err := runInteractive(0); err != nil {
+		t.Fatalf("interactive EMIT at exact WritesMax failed: %v", err)
+	}
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
+		t.Fatalf("stream has %d events after exact-limit interactive commit, want 1", n)
+	}
+
+	// Batch + structured Emit at exact WritesMax and WritesMax+1.
+	batchKeyBytes, err := recordKey(tenant.ID{}, "batch-emit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Measure the exact write charge of the structured Emit once.
+	var batchEmitWrites int64
+	if err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		if _, err := it.Execute(step("EMIT INTO s TYPE 'e' PAYLOAD X'00'")); err != nil {
+			return Rollback, err
+		}
+		batchEmitWrites = it.tx.Statement(-1).Transaction().Writes()
+		return Rollback, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runBatch := func(over int) error {
+		var finalized bool
+		_, _, err := l.ExecuteBatch(t.Context(), Batch{
+			Emits: []Emit{{Stream: "s", Type: "e", Payload: []byte{0}}},
+			Fit: func(r BatchResult) error {
+				if len(r.Emits) == 1 && r.Emits[0].Seq > 0 {
+					finalized = true
+				}
+				return nil
+			},
+			Key: &Idempotency{
+				Key:  "batch-emit",
+				TTL:  time.Hour,
+				Hash: [sha256.Size]byte{1},
+				Response: func() ([]byte, error) {
+					if !finalized {
+						return []byte("small"), nil
+					}
+					fits := account.WritesMax - int(batchEmitWrites) - len(batchKeyBytes) - recordHeader
+					return bytes.Repeat([]byte("b"), fits+over), nil
+				},
+				Replay: func([]byte) error { return nil },
+			},
+		})
+		return err
+	}
+	wantLimit(t, "batch EMIT with finalized record 1 byte over WritesMax", runBatch(1), reasons.TxTooLarge, "writes")
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
+		t.Fatalf("stream has %d events after TX_TOO_LARGE batch commit, want 1", n)
+	}
+	if _, ok := readRecord(t, e, "batch-emit"); ok {
+		t.Fatal("failed batch commit wrote an idempotency record")
+	}
+	if err := runBatch(0); err != nil {
+		t.Fatalf("batch EMIT at exact WritesMax failed: %v", err)
+	}
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 2 {
+		t.Fatalf("stream has %d events after exact-limit batch commit, want 2", n)
+	}
+}
+
+// When Interactive or Batch transactions emit events, the recorded metric
+// osmia_idempotency_record_bytes matches the exact KV key+value length of the
+// finalized record, so expired-key replacement and TTL removal return the
+// metric to 0 with zero drift.
+func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
+	metrics := newRecordedMetrics()
+	e := newEnv(t, true)
+	c := &setClock{now: t0}
+	l, err := startOn(t.Context(), e.log, e.machine.Views(), c, metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch(t, l, step("CREATE STREAM s"))
+
+	kvRecordBytes := func(name string) int64 {
+		t.Helper()
+		key, err := recordKey(tenant.ID{}, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		val, found, err := lastState(t, e).Get(key)
+		if err != nil || !found {
+			t.Fatalf("record %q not found: found=%v err=%v", name, found, err)
+		}
+		return int64(len(key) + len(val))
+	}
+
+	// 1. Interactive + EMIT where pre-commit response is empty and post-emit is 256 bytes.
+	itKey := &InteractiveKey{
+		Key: "it-metric",
+		TTL: time.Second,
+		Response: func(emits []EmitResult) ([]byte, error) {
+			if len(emits) == 0 {
+				return nil, nil
+			}
+			return bytes.Repeat([]byte("i"), 256), nil
+		},
+		Replay: func(bool, []byte) error { return nil },
+	}
+	if err := commitWith(t, l, itKey, step("EMIT INTO s TYPE 'e' PAYLOAD X'01'")); err != nil {
+		t.Fatal(err)
+	}
+	itKV := kvRecordBytes("it-metric")
+	wantRecords(t, metrics, 1, itKV)
+
+	// 2. Batch + Emit where pre-commit response is 8 bytes and post-emit is 384 bytes.
+	var batchFinalized bool
+	if _, _, err := l.ExecuteBatch(t.Context(), Batch{
+		Emits: []Emit{{Stream: "s", Type: "e", Payload: []byte{2}}},
+		Fit: func(r BatchResult) error {
+			if len(r.Emits) == 1 && r.Emits[0].Seq > 0 {
+				batchFinalized = true
+			}
+			return nil
+		},
+		Key: &Idempotency{
+			Key:  "batch-metric",
+			TTL:  time.Second,
+			Hash: [sha256.Size]byte{3},
+			Response: func() ([]byte, error) {
+				if !batchFinalized {
+					return []byte("pre-emit"), nil
+				}
+				return bytes.Repeat([]byte("b"), 384), nil
+			},
+			Replay: func([]byte) error { return nil },
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	batchKV := kvRecordBytes("batch-metric")
+	wantRecords(t, metrics, 2, itKV+batchKV)
+
+	// 3. Expire both records. Overwrite "it-metric" (without RemoveExpiredRecords)
+	// and verify exact zero-drift replacement, then remove both via removeRecords
+	// and verify the byte metric returns to exact 0.
+	c.set(t0.Add(2 * time.Second))
+	replaceKey, _ := interactiveKey("it-metric", "x")
+	replaceKey.TTL = time.Second
+	if err := commitWith(t, l, replaceKey, step("SELECT 1")); err != nil {
+		t.Fatal(err)
+	}
+	replacedKV := kvRecordBytes("it-metric")
+	wantRecords(t, metrics, 2, replacedKV+batchKV)
+
+	// Delete the expired batch-metric via removeRecords (tests delta path directly).
+	batchKey, err := recordKey(tenant.ID{}, "batch-metric")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.removeRecords(t.Context(), [][]byte{batchKey}, c.Now()); err != nil {
+		t.Fatal(err)
+	}
+	wantRecords(t, metrics, 1, replacedKV)
+
+	// Expire the replacement and run full removeExpired.
+	c.set(t0.Add(5 * time.Second))
+	if err := l.removeExpired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wantRecords(t, metrics, 0, 0)
+}

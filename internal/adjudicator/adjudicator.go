@@ -316,6 +316,17 @@ type Config struct {
 	// redelivery became due, or a settlement made room. The Adjudicator calls
 	// it while it decides no other request, so it does not block.
 	ConsumersReady func(ids []uint64)
+
+	// Optional cache budget overrides; zero uses the default (or small-threshold)
+	// budget for each cache.
+	MaxHistoryBytes       int64
+	MaxCounterDeleteBytes int64
+	MaxHeldCounters       int
+	FlushCounters         int
+	MaxBitmapCacheBytes   int64
+	MaxSeqCounters        int
+	MaxStreamCacheBytes   int64
+	MaxConsumerSchedBytes int64
 }
 
 // Adjudicator decides the commit requests of one term. Its methods are safe
@@ -364,6 +375,11 @@ type Adjudicator struct {
 	// beforeStop, when it is not nil, runs in StopWaiting before it ends the
 	// waits and takes the contexts of the commits. Only tests set it.
 	beforeStop func()
+	// afterPreload and afterRetry, when non-nil, run in Commit after preload
+	// before taking serial (Window W1) and after decide returns retry=true
+	// (Window W2). Only tests set them.
+	afterPreload func(context.Context)
+	afterRetry   func(context.Context)
 }
 
 // Start starts the Adjudicator of a term on c.
@@ -371,6 +387,34 @@ func Start(c Config) *Adjudicator {
 	lc := c.LeaderClock
 	if lc == nil {
 		lc = NewLeaderClock(c.Clock, c.LeaderTime)
+	}
+	histMax := int64(maxHistoryBytes)
+	if c.MaxHistoryBytes > 0 {
+		histMax = c.MaxHistoryBytes
+	}
+	delBudget := int64(maxDeleteBytes)
+	if c.MaxCounterDeleteBytes > 0 {
+		delBudget = c.MaxCounterDeleteBytes
+	}
+	heldMax := int(testport.Threshold(maxHeldCounters, smallHeldCounters))
+	if c.MaxHeldCounters > 0 {
+		heldMax = c.MaxHeldCounters
+	}
+	flushMax := int(testport.Threshold(flushCounters, smallFlushCounters))
+	if c.FlushCounters > 0 {
+		flushMax = c.FlushCounters
+	}
+	bmMax := testport.Threshold(int64(maxBitmapCacheBytes), int64(smallBitmapCacheBytes))
+	if c.MaxBitmapCacheBytes > 0 {
+		bmMax = c.MaxBitmapCacheBytes
+	}
+	seqMax := int(testport.Threshold(maxSeqCounters, smallSeqCounters))
+	if c.MaxSeqCounters > 0 {
+		seqMax = c.MaxSeqCounters
+	}
+	streamMax := testport.Threshold(maxStreamCacheBytes, smallStreamCacheBytes)
+	if c.MaxStreamCacheBytes > 0 {
+		streamMax = c.MaxStreamCacheBytes
 	}
 	a := &Adjudicator{
 		journal:   c.Journal,
@@ -380,17 +424,20 @@ func Start(c Config) *Adjudicator {
 		serial:    make(chan struct{}, 1),
 		appended:  c.Floor,
 		catalog:   c.CatalogVersion,
-		history:   history{floor: c.Floor, max: maxHistoryBytes},
+		history:   history{floor: c.Floor, max: histMax},
 		ids:       objectIDs{highest: c.ObjectIDs},
-		counters:  counters{held: map[string]*counter{}, max: int(testport.Threshold(maxHeldCounters, smallHeldCounters)), flush: int(testport.Threshold(flushCounters, smallFlushCounters)), floor: c.Floor, deleteBudget: maxDeleteBytes, deletesFrom: c.Floor},
-		bitmaps:   newBitmapCache(c.Floor, testport.Threshold(int64(maxBitmapCacheBytes), int64(smallBitmapCacheBytes))),
-		seqs:      newSeqCache(c.Floor, int(testport.Threshold(maxSeqCounters, smallSeqCounters))),
-		streams:   newStreamCache(c.Floor, testport.Threshold(maxStreamCacheBytes, smallStreamCacheBytes)),
+		counters:  counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
+		bitmaps:   newBitmapCache(c.Floor, bmMax),
+		seqs:      newSeqCache(c.Floor, seqMax),
+		streams:   newStreamCache(c.Floor, streamMax),
 		readChunk: c.ReadChunk,
 		readRange: c.ReadRange,
 		waits:     newWaits(),
 	}
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
+	if c.MaxConsumerSchedBytes > 0 {
+		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes
+	}
 	if c.CatalogVersion > 0 {
 		a.catalogLSN.Store(uint64(c.Floor))
 	}
@@ -476,6 +523,9 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 		if err := a.preload(ctx, req, &pre); err != nil {
 			return commitrequest.Answer{}, err
 		}
+		if a.afterPreload != nil {
+			a.afterPreload(ctx)
+		}
 		if err := a.lock(ctx); err != nil {
 			return commitrequest.Answer{}, err
 		}
@@ -485,6 +535,9 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 			return commitrequest.Answer{}, err
 		}
 		if retry {
+			if a.afterRetry != nil {
+				a.afterRetry(ctx)
+			}
 			continue
 		}
 		return a.await(ctx, ans), nil

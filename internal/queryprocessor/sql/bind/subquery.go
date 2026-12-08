@@ -261,6 +261,7 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 			return v, err
 		})
 	})
+	x.Query = q
 	return x, nil
 }
 
@@ -400,7 +401,7 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 	}
 	q.Holds = !q.Fixed()
 	one := len(cols) == 1
-	return q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
+	x := q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		return keep(q, env, func(hold func(int) error) (types.Value, error) {
 			var elems []types.Value
 			size := access.ValueSlotBytes
@@ -429,7 +430,9 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 			v := types.ArrayValue(elems)
 			return v, checkComputed(access.ValueMemorySize(v), "ARRAY(<query>)", e.At)
 		})
-	}), nil
+	})
+	x.Query = q
+	return x, nil
 }
 
 // inRows runs the subquery q for the row row in env, and returns a IN the

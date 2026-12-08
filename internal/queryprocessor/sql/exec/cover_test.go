@@ -241,7 +241,7 @@ func TestACoveringScanGivesTheResultOfAScanOfWholeRows(t *testing.T) {
 		{"SELECT e FROM t WHERE e > ? ORDER BY e", []func() types.Value{entry}, true, false, 0},
 		{"SELECT id FROM t WHERE has(tags, ?)", []func() types.Value{str}, false, false, 0},
 		{"SELECT e, u FROM t WHERE e = ?", []func() types.Value{entry}, false, false, 0},
-		{"SELECT id, s FROM t WHERE s = ? ORDER BY id DESC", []func() types.Value{str}, false, false, 0},
+		{"SELECT id, s FROM t WHERE s = ? ORDER BY id + 0 DESC", []func() types.Value{str}, false, false, 0},
 	} {
 		fetched := 0
 		for range 8 {

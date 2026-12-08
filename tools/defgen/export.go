@@ -27,7 +27,10 @@ const (
 
 type specExport struct {
 	Lists map[string]any `json:"lists"`
-	API   apiExport      `json:"api"`
+	// Enums are the enums that the fields of the lists use. A list holds the
+	// names of their values, and a table shows the text of each value.
+	Enums []enumExport `json:"enums"`
+	API   apiExport    `json:"api"`
 }
 
 type apiExport struct {
@@ -85,9 +88,44 @@ type enumExport struct {
 }
 
 type enumValueExport struct {
-	Name        string `json:"name"`
-	Number      int32  `json:"number"`
+	Name   string `json:"name"`
+	Number int32  `json:"number"`
+	// Text is what a table shows for a value of an enum of the lists. It is
+	// empty for an enum of the public API.
+	Text        string `json:"text,omitempty"`
 	Description string `json:"description,omitempty"`
+}
+
+// textEnumSource is a list with enums whose schema says that the comment of
+// each value is the text of the tables. It returns the values of those enums.
+// A table shows the value of any other enum by its short name.
+type textEnumSource interface {
+	enumTexts() []*enumText
+}
+
+func (l *functionList) enumTexts() []*enumText {
+	return l.empties
+}
+
+func (l *operatorList) enumTexts() []*enumText {
+	return l.assocs
+}
+
+// enumTexts returns the RPCs, whose text is their name in the messages.
+func (l *statementList) enumTexts() []*enumText {
+	return l.rpcs
+}
+
+func (l *sqlTypeList) enumTexts() []*enumText {
+	return slices.Concat(l.patterns.argRules, l.patterns.resultRules)
+}
+
+func (r *reasons) enumTexts() []*enumText {
+	out := make([]*enumText, 0, len(r.retries))
+	for _, v := range r.retries {
+		out = append(out, &enumText{enum: r.retryEnum, name: v.name, number: v.number, text: v.text, ident: v.ident})
+	}
+	return out
 }
 
 // writeExport validates all sources in the current repository directory and
@@ -152,14 +190,25 @@ func exportFromValidated(root fs.FS, lists map[string]source, files *protoregist
 
 func buildSpecJSON(root fs.FS, lists map[string]source, files *protoregistry.Files) ([]byte, error) {
 	exportedLists := map[string]any{}
+	enums := map[protoreflect.FullName]protoreflect.EnumDescriptor{}
+	texts := map[protoreflect.FullName]map[string]*enumText{}
 	for _, p := range slices.Sorted(maps.Keys(lists)) {
 		if p == testPortsPath {
 			continue
+		}
+		if s, ok := lists[p].(textEnumSource); ok {
+			for _, v := range s.enumTexts() {
+				if texts[v.enum] == nil {
+					texts[v.enum] = map[string]*enumText{}
+				}
+				texts[v.enum][v.name] = v
+			}
 		}
 		data, md, err := readSource(root, p, files)
 		if err != nil {
 			return nil, err
 		}
+		collectListEnums(md, md.ParentFile().Package(), enums, map[protoreflect.FullName]bool{})
 		msg, err := unmarshal(p, md, data)
 		if err != nil {
 			return nil, err
@@ -184,14 +233,73 @@ func buildSpecJSON(root fs.FS, lists map[string]source, files *protoregistry.Fil
 		return nil, err
 	}
 
+	exportedEnums := make([]enumExport, 0, len(enums))
+	for _, name := range slices.Sorted(maps.Keys(enums)) {
+		e, err := exportListEnum(enums[name], texts[name])
+		if err != nil {
+			return nil, err
+		}
+		exportedEnums = append(exportedEnums, e)
+	}
+
 	out, err := json.MarshalIndent(specExport{
 		Lists: exportedLists,
+		Enums: exportedEnums,
 		API:   api,
 	}, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	return append(out, '\n'), nil
+}
+
+// collectListEnums adds to out the enums of pkg that the fields of md and of
+// its messages in pkg use. An enum of another package, such as
+// google.rpc.Code, is not added: a list holds its names, which need no text.
+func collectListEnums(md protoreflect.MessageDescriptor, pkg protoreflect.FullName, out map[protoreflect.FullName]protoreflect.EnumDescriptor, seen map[protoreflect.FullName]bool) {
+	if seen[md.FullName()] {
+		return
+	}
+	seen[md.FullName()] = true
+	fields := md.Fields()
+	for i := range fields.Len() {
+		f := fields.Get(i)
+		if e := f.Enum(); e != nil && e.ParentFile().Package() == pkg {
+			out[e.FullName()] = e
+		}
+		if m := f.Message(); m != nil && m.ParentFile().Package() == pkg {
+			collectListEnums(m, pkg, out, seen)
+		}
+	}
+}
+
+// exportListEnum exports an enum of the lists without its zero value, which
+// is the value of no item. When texts has the values of the enum, a value has
+// the text of its comment, and the lines after the text as its description.
+// Otherwise, a value has its short name as its text, and its whole comment as
+// its description.
+func exportListEnum(ed protoreflect.EnumDescriptor, texts map[string]*enumText) (enumExport, error) {
+	fd := ed.ParentFile()
+	values := enumValues(ed)
+	out := make([]enumValueExport, 0, len(values))
+	for _, v := range values {
+		e := enumValueExport{Name: string(v.Name()), Number: int32(v.Number())}
+		switch t, ok := texts[e.Name]; {
+		case ok:
+			e.Text, e.Description = t.text, strings.Join(t.doc, "\n")
+		case texts != nil:
+			return enumExport{}, fmt.Errorf("the value %s has no text, but the other values of its enum have one", v.FullName())
+		default:
+			e.Text, e.Description = shortName(v), descriptorComment(fd, v)
+		}
+		out = append(out, e)
+	}
+	return enumExport{
+		Name:        string(ed.Name()),
+		FullName:    string(ed.FullName()),
+		Description: descriptorComment(fd, ed),
+		Values:      out,
+	}, nil
 }
 
 func extractPublicAPI(files *protoregistry.Files) (apiExport, error) {

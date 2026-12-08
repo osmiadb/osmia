@@ -1,0 +1,94 @@
+package conformance
+
+import (
+	"slices"
+	"testing"
+)
+
+// The tests in this file run osmia dlq redrive and osmia dlq delete against
+// a server whose DLQ holds events with no tenant and with two tenants. They
+// check what the commands change, and their exit codes.
+
+// dlqCLIScenario is a scenario of osmia dlq. The CLI sends its own requests
+// on the gRPC entry point.
+func dlqCLIScenario(run func(t *testing.T, c combination)) scenario {
+	return scenario{
+		entry:  GRPCOnly("osmia dlq sends its requests on the gRPC entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("osmia dlq sends each chunk as one ExecuteTx"),
+		run:    run,
+	}
+}
+
+// dlqCLIServer starts a server for c with the Stream jobs and the Consumer w,
+// and moves the events e1, e2 with no tenant, a1, a2 of the tenant acme, and
+// b1 of the tenant beta to the DLQ of w, one second apart, in the order e1,
+// a1, b1, e2, a2. It returns the server, a client on the gRPC entry point,
+// and the stream that consumes from w.
+func dlqCLIServer(t *testing.T, c combination) (*osmiaServer, *client, *consumeStream) {
+	t.Helper()
+	s, _, g, advance := dlqOpsServer(t, c)
+	g.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+	g.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'e1' PAYLOAD X'01'"), sqlStep("EMIT INTO jobs TYPE 'e2' PAYLOAD X'02'"))
+	g.emitIn(t, "acme", sqlStep("EMIT INTO jobs TYPE 'a1' PAYLOAD X'03'"), sqlStep("EMIT INTO jobs TYPE 'a2' PAYLOAD X'04'"))
+	g.emitIn(t, "beta", sqlStep("EMIT INTO jobs TYPE 'b1' PAYLOAD X'05'"))
+	cs := g.consume(t, "w")
+	termInOrder(t, g, advance, deliverByType(t, cs, 5), "e1", "a1", "b1", "e2", "a2")
+	return s, g, cs
+}
+
+// dlqCLI runs osmia dlq with args against the server s, with an empty
+// standard input that is not a terminal.
+func dlqCLI(t *testing.T, s *osmiaServer, args ...string) cliRun {
+	t.Helper()
+	return runCLI(t, append(append([]string{"dlq"}, args...), "--addr", s.addr), nil, "")
+}
+
+// checkDLQ checks the types of the events of the DLQ of w, of every tenant.
+func checkDLQ(t *testing.T, g *client, types ...string) {
+	t.Helper()
+	g.checkQueryIn(t, "", "SELECT type FROM dead_letters(w) ORDER BY type", typeColumn, typeRows(types...), true)
+}
+
+// osmia dlq redrive and osmia dlq delete take the events of the DLQ for
+// which --where holds, across the tenants, or of the tenant of --tenant.
+// --limit takes the events with no tenant first, then the tenants in
+// order, and in each the oldest first. A second run takes the events that
+// the first one left. --dry-run and a run on a standard input that is not
+// a terminal without --yes change nothing, and the second fails with the
+// exit code 3. Redriven events are delivered again.
+func TestDLQCLIRedrivesAndDeletesAcrossTenants(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqCLIScenario(func(t *testing.T, c combination) {
+		s, g, cs := dlqCLIServer(t, c)
+		all := []string{"a1", "a2", "b1", "e1", "e2"}
+
+		for _, cmd := range []string{"redrive", "delete"} {
+			r := dlqCLI(t, s, cmd, "w", "--dry-run")
+			r.wantExit(t, 0)
+			recs := r.jsonRecords(t)
+			if len(recs) != 1 || recs[0]["total"] != 5.0 {
+				t.Errorf("osmia dlq %s --dry-run shows %v, want a total of 5", cmd, recs)
+			}
+			dlqCLI(t, s, cmd, "w").wantExit(t, 3)
+		}
+		checkDLQ(t, g, all...)
+
+		dlqCLI(t, s, "redrive", "w", "--yes", "--where", "type <> 'b1'", "--limit", "3").wantExit(t, 0)
+		checkDLQ(t, g, "a2", "b1")
+		cs.credit(t, 3)
+		redriven := eventTypes(cs.take(t, 3))
+		slices.Sort(redriven)
+		if !slices.Equal(redriven, []string{"a1", "e1", "e2"}) {
+			t.Errorf("the deliveries after the redrive are %v, want a1, e1, and e2", redriven)
+		}
+
+		dlqCLI(t, s, "redrive", "public.w", "--yes", "--where", "type <> 'b1'").wantExit(t, 0)
+		checkDLQ(t, g, "b1")
+
+		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "acme").wantExit(t, 0)
+		checkDLQ(t, g, "b1")
+		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "beta", "--format", "table").wantExit(t, 0)
+		checkDLQ(t, g)
+	}))
+}

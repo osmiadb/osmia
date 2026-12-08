@@ -105,7 +105,7 @@
 * `DISK_FULL` の間も、`/readyz` は `200` を返す。読み取りと、空きを作る削除は続けられる。ロードバランサから外すと、書き込みのクライアントは、理由の分かる `DISK_FULL` の代わりに、接続の失敗を受けることになるためである。
 * シェルや `curl` を持たない最小コンテナイメージ（distroless など）の内部から準備完了を確かめるヘルスチェック（Docker Compose の `healthcheck` など）には、`/readyz` を呼び出す [`osmia ready`](cli.ja.md#osmia-ready) を使う。公式コンテナイメージには固定の `HEALTHCHECK` を埋め込まない。待ち受けアドレスや TLS の変更、および長い WAL の再生中に、固定の検査が失敗してコンテナが異常と判定されたり再起動されたりするのを防ぐためである。
 * `/metrics` はオブジェクト名や稼働量を含むため、認証有効時は `monitor` または `admin` ロールのトークンを必須とする（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
-* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標は `system.table_tenants`、`system.stream_tenants`、`system.consumer_tenants` で参照する（[システムビュー](system-views.ja.md)）。
+* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標と稼働量は `system.table_tenants`、`system.stream_tenants`、`system.consumer_tenants`、`system.tenant_stats` で参照する（[システムビュー](system-views.ja.md)）。
 
 ## 監視指標
 
@@ -126,12 +126,14 @@
 * `osmia_build_info` のラベルは、[`osmia version`](cli.ja.md#osmia-version) の同じ名前の項目と同じ値である。障害の報告で、どのビルドかを、動いているサーバーから答えられるようにするためである。
 * `kind` の値は、[`system.queries`](system-views.ja.md#systemqueries-と-kill-query) の `kind` と同じである。ジョブの塊のトランザクションは、`'JOB'` とする。
 * `method` の値は、RPC の名前である（`ExecuteTx` など）。
-* `state`、`action`、`dead_letter_reason` の値は、システムビューと SQL での書き方と同じである。
+* `state`、`action`、`dead_letter_reason` の値は、システムビューと SQL での書き方と同じである（`DEFER` による決着と `Settle` の失敗は `action = 'DEFER'`、`max_defer` による DLQ 移行は `dead_letter_reason = 'MAX_DEFER'` となり、`osmia_consumer_delivered_events_total` は先送り後の再配信も含めて数える。実装する変更で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に反映する）。
 * `osmia_disk_space_low` の見込みの立て方は、[ディスクの空きと書き込みの失敗](#ディスクの空きと書き込みの失敗)にある。
+* `osmia_stream_events` と `osmia_stream_size_bytes` には[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)も含め、`osmia_stream_emitted_events_total` は利用者の `EMIT`（構造化 `Emit` を含む）と `Schedule`（自動発火および `TRIGGER SCHEDULE`）が発行したイベントを数えて DLQ 移行イベントは含めない（DLQ への移動件数は `osmia_consumer_dead_lettered_events_total` で数える）。
 * `osmia_schedule_skipped_total` が数える、出さなかった回は、[出す規則](schedules.ja.md#出す規則)にある。`osmia_schedule_overdue_seconds` は、書けずに待っている予定の時刻からの経過秒数を示す。どちらもラベルは `schema_name` と `schedule_name` である。
 * 通常テーブルの行の `TTL` と列の `TTL` の進み具合とスキップ件数は、`osmia_table_ttl_deleted_rows_total`（ラベル：`schema_name`、`table_name`）、`osmia_table_ttl_cleared_columns_total`（ラベル：`schema_name`、`table_name`、`column_name`）、`osmia_table_ttl_skipped_rows_total`（ラベル：`schema_name`、`table_name`、`reason`）、および `osmia_table_ttl_oldest_overdue_seconds`（ラベル：`schema_name`、`table_name`）で示す（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)）。
 * 削除されたテーブルに書き込んだトランザクションのコミットの失敗（[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)）は、`osmia_tx_conflicts_total` に数えない。スキーマの変更による失敗は、競合ではないためである。
 * 一括トランザクションは、競合をクライアントに見せない。そのため、conflict history の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）が競合を起こしていることは、`osmia_tx_history_limit_conflicts_total` だけが示す。
+* [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断中のテナント数は、`osmia_fenced_tenants`（シャードのリーダーが返すゲージ。実装する PR で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）で示す。
 
 ## ログ
 
@@ -142,7 +144,7 @@
 ## ディスクの空きと書き込みの失敗
 
 * 空き容量が「ストレージエンジンが最悪の場合に一時的に使う量（コンパクションの作業領域など）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値はストレージエンジンで決まる。本当に満杯になってからでは、コンパクションや WAL の書き込みが途中で失敗し復旧が難しくなるためである。
-* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、通常テーブルと Append-Only テーブルの行の `TTL` による削除）と、`ACK` / `NAK` / `TERM` は受け付ける。読み取りも止めない。
+* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、通常テーブルと Append-Only テーブルの行の `TTL` による削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`（および `ack_wait` の期限切れと、それらに伴う[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)の発行）は受け付ける。読み取りも止めない。
   * 消したデータの空きが戻るまでの上限は、[消したデータが残る時間](#消したデータが残る時間)にある。
 * 空き容量が戻ったら、自動で書き込みを再開する。
 * 高可用性構成での判定は、[ディスクの空き](high-availability.ja.md#ディスクの空き)にある。

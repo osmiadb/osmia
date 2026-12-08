@@ -41,36 +41,51 @@ type remoteOptions struct {
 }
 
 // commandFlag is a flag that one command takes, besides the common options.
-// It has no environment variable.
+// It has no environment variable. A boolean flag takes no value after it: it
+// is "true" alone, and takes another value only after "=".
 type commandFlag struct {
-	name  string // with the leading "-" or "--"
-	value *string
-	set   *bool
+	name    string // with the leading "-" or "--"
+	value   *string
+	set     *bool
+	boolean bool
 }
 
 // errHelp is returned by parseRemote when the arguments ask for help.
 var errHelp = errors.New("help")
 
-// parseRemote reads the arguments of a remote command: its own flags, and
-// the common options of the command, from the flags and then from the
-// environment. It takes no argument that is not a flag. stdoutTerminal
-// decides the default of --format.
-func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEnv func(string) (string, bool), stdoutTerminal bool) (remoteOptions, error) {
+// parseRemote reads the arguments of a remote command: its own flags, the
+// common options of the command, from the flags and then from the
+// environment, and the arguments that are not flags. The command takes
+// exactly the arguments that are not flags that its definition names, in
+// their order. stdoutTerminal decides the default of --format.
+func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEnv func(string) (string, bool), stdoutTerminal bool) (remoteOptions, []string, error) {
 	options := cmd.Options()
 	given := map[string]string{}
+	var positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--help" || arg == "-h" {
-			return remoteOptions{}, errHelp
+			return remoteOptions{}, nil, errHelp
+		}
+		if !strings.HasPrefix(arg, "-") {
+			positional = append(positional, arg)
+			continue
 		}
 		name, value, hasValue := strings.Cut(arg, "=")
 		if f := findFlag(own, name); f != nil {
 			if *f.set {
-				return remoteOptions{}, usagef("the flag %s is given more than once", f.name)
+				return remoteOptions{}, nil, usagef("the flag %s is given more than once", f.name)
 			}
-			if !hasValue {
+			switch {
+			case f.boolean && !hasValue:
+				value = "true"
+			case f.boolean:
+				if err := checkBool(f.name, value); err != nil {
+					return remoteOptions{}, nil, usagef("the flag %s: %v", f.name, err)
+				}
+			case !hasValue:
 				if i+1 >= len(args) {
-					return remoteOptions{}, usagef("the flag %s needs a value", f.name)
+					return remoteOptions{}, nil, usagef("the flag %s needs a value", f.name)
 				}
 				i++
 				value = args[i]
@@ -80,20 +95,17 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 		}
 		o, ok := findOption(options, name)
 		if !ok {
-			if strings.HasPrefix(arg, "-") {
-				return remoteOptions{}, usagef("osmia %s has no flag %s", cmd.Name(), name)
-			}
-			return remoteOptions{}, usagef("osmia %s takes no argument that is not a flag, but got %q", cmd.Name(), arg)
+			return remoteOptions{}, nil, usagef("osmia %s has no flag %s", cmd.Name(), name)
 		}
 		if _, dup := given[o.Name()]; dup {
-			return remoteOptions{}, usagef("the flag %s is given more than once", o.Name())
+			return remoteOptions{}, nil, usagef("the flag %s is given more than once", o.Name())
 		}
 		switch {
 		case o.Kind() == clidefs.OptionKindBool && !hasValue:
 			value = "true"
 		case !hasValue:
 			if i+1 >= len(args) {
-				return remoteOptions{}, usagef("the flag %s needs a value", o.Name())
+				return remoteOptions{}, nil, usagef("the flag %s needs a value", o.Name())
 			}
 			i++
 			value = args[i]
@@ -113,14 +125,23 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 		}
 		if !isBuilt(o) {
 			if _, flag := given[o.Name()]; flag {
-				return remoteOptions{}, usagef("the flag %s is not implemented", o.Name())
+				return remoteOptions{}, nil, usagef("the flag %s is not implemented", o.Name())
 			}
-			return remoteOptions{}, usagef("%s sets %s, which is not implemented", source, o.Name())
+			return remoteOptions{}, nil, usagef("%s sets %s, which is not implemented", source, o.Name())
 		}
 		if err := checkValue(o, v); err != nil {
-			return remoteOptions{}, usagef("%s: %v", source, err)
+			return remoteOptions{}, nil, usagef("%s: %v", source, err)
 		}
 		values[o.Name()] = v
+	}
+	if want := cmd.Arguments(); len(positional) != len(want) {
+		if len(want) == 0 {
+			return remoteOptions{}, nil, usagef("osmia %s takes no argument that is not a flag, but got %q", cmd.Name(), positional[0])
+		}
+		if len(positional) < len(want) {
+			return remoteOptions{}, nil, usagef("osmia %s needs the argument %s", cmd.Name(), want[len(positional)])
+		}
+		return remoteOptions{}, nil, usagef("osmia %s takes %d arguments that are not flags, but got %d", cmd.Name(), len(want), len(positional))
 	}
 	opts := remoteOptions{
 		addr:   valueOr(values, clidefs.OptionAddr),
@@ -134,7 +155,7 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 			opts.format = formatTable
 		}
 	}
-	return opts, nil
+	return opts, positional, nil
 }
 
 // findFlag returns the flag of own with the name, or nil.
@@ -185,9 +206,15 @@ func checkValue(o clidefs.Option, v string) error {
 			return fmt.Errorf("the format %q is not %q or %q", v, formatTable, formatJSON)
 		}
 	case o.Kind() == clidefs.OptionKindBool:
-		if _, err := strconv.ParseBool(v); err != nil || (v != "true" && v != "false") {
-			return fmt.Errorf("%s takes \"true\" or \"false\"", o.Name())
-		}
+		return checkBool(o.Name(), v)
+	}
+	return nil
+}
+
+// checkBool checks a value of the boolean flag name.
+func checkBool(name, v string) error {
+	if v != "true" && v != "false" {
+		return fmt.Errorf("%s takes \"true\" or \"false\"", name)
 	}
 	return nil
 }
@@ -210,4 +237,25 @@ func checkAddr(v string) error {
 		return errors.New("the address " + strconv.Quote(v) + " is not localhost or a loopback address, and a connection to another address needs TLS, which is not implemented")
 	}
 	return nil
+}
+
+// writeCommonOptions writes the common options of cmd for its help.
+func writeCommonOptions(b *strings.Builder, cmd clidefs.Command) {
+	b.WriteString("\nCommon options:\n")
+	for _, o := range cmd.Options() {
+		fmt.Fprintf(b, "  %-21s %s", o.Name(), o.Description())
+		var meta []string
+		if env := o.Env(); env != "" {
+			meta = append(meta, "env: "+env)
+		}
+		if def, ok := o.Default(); ok {
+			meta = append(meta, "default: "+def)
+		} else if defText := o.DefaultText(); defText != "" {
+			meta = append(meta, "default: "+defText)
+		}
+		if len(meta) > 0 {
+			fmt.Fprintf(b, " (%s)", strings.Join(meta, ", "))
+		}
+		b.WriteByte('\n')
+	}
 }

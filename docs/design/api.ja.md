@@ -5,9 +5,9 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 ## 設計方針
 
 1. **1 つのトランザクションモデルに対する 2 つの RPC（[トランザクション](transactions.ja.md)）：**
-   一括トランザクションは `ExecuteTx`（単一 RPC）で、対話型トランザクションは `Transaction`（gRPC 双方向ストリーム）で提供する。`ExecuteTx` は 1 回の RPC にテナント ID、条件ガード付き SQL 文、構造化 `AppendBatch`、構造化 `Emit`、決着（`Settlement`）、冪等キーをまとめて送れるため、HTTP/JSON からもそのまま利用できる。公式 SDK は、対話型トランザクションを関数として受け取り、競合時に自動でやり直す API（例：`db.Transaction(ctx, func(tx) error)`）を主な入り口とする。
+   一括トランザクションは `ExecuteTx`（単一 RPC）で、対話型トランザクションは `Transaction`（gRPC 双方向ストリーム）で提供する。`ExecuteTx` は 1 回の RPC にテナント ID、`fence_token`（[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)）、条件ガード付き SQL 文、構造化 `AppendBatch`、構造化 `Emit`、DLQ 直接投入用の構造化 `DeadLetterMutation`（[DLQ](consumers.ja.md#dlq)）、決着（`Settlement`）、冪等キーをまとめて送れるため、HTTP/JSON からもそのまま利用できる（`QueryRequest` と `BeginTx` も同様に任意の `fence_token` を持つ。実装する PR で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。公式 SDK は、対話型トランザクションを関数として受け取り、競合時に自動でやり直す API（例：`db.Transaction(ctx, func(tx) error)`）を主な入り口とする。
 2. **SQL 文と構造化フィールドの併用：**
-   `EMIT`、`CANCEL`、`ACK` / `NAK` / `TERM`、および Append-Only テーブルへの追記（`AppendBatch`）は、SQL 文としてだけでなく、`ExecuteTx` の Protobuf 構造化フィールドとしても渡せる。
+   `EMIT`、`CANCEL`、`ACK` / `NAK` / `DEFER` / `TERM`、および Append-Only テーブルへの追記（`AppendBatch`）は、SQL 文としてだけでなく、`ExecuteTx` の Protobuf 構造化フィールドとしても渡せる。
    * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** SQL では `EMIT ... FROM`、`INSERT ... SELECT`、`RETURNING`、対話型トランザクション、CLI で自然に書け、構造化フィールドではバイナリペイロード、大量行のバッチ追記を SQL 文字列の組み立てやエスケープなしに型安全かつ高スループットに扱えるためである。
      * HTTP/JSON の補助口の利用者には、公式 SDK がない。構造化フィールドがあれば、イベントと追記する行を JSON の値として送れ、SQL 文字列を組み立てずに済む。
      * `ExecuteTxRequest.settlements` は、`Settle` RPC の `SettleAction` と同じ形で、受け取った配信の決着を書き込みと同じトランザクションで確定する。一度に決着する `receipt` の数は実行時まで決まらないため、`receipt` ごとに SQL 文を作らずに済むようにする。
@@ -15,7 +15,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
    * 構造化 `AppendBatch` は、Append-Only テーブルへの複数行の一括追記に対応する（通常テーブルを指定した場合はエラー `INVALID_REQUEST`）。省略された列には `DEFAULT`（およびテナント付きトランザクションの `TENANT KEY` 列にはトランザクションのテナント ID、生成列は自動計算）を適用し、権限・型・`NOT NULL`・`CHECK` 制約・テナント一致・大きさの上限は SQL の `INSERT` と同じ規則で検証する。
      * `columns` に重複した列名や生成列を指定した場合、または各 `Row` の値の数が `columns` の数と一致しない場合はエラー（`INVALID_REQUEST`）とする。
      * `rows` が空の場合も、テーブルの存在・権限・`columns` の妥当性を検証したうえで `count = 0` を返す。
-   * 複数を併用した場合は、`statements`（記述順）→ `appends`（記述順）→ `emits`（記述順）→ `settlements`（記述順）の順に処理する。
+   * 複数を併用した場合は、`statements`（記述順）→ `appends`（記述順）→ `emits`（記述順）→ `dead_letters`（記述順）→ `settlements`（記述順）の順に処理する。
      * そのため、SQL 文は、同じトランザクションの構造化フィールドが書いた行とイベントを読めない。書いた後に読む場合は、書き込みも SQL 文で送る。
      * 構造化 `Settlement` の `Cancel` は、構造化 `Emit` の後に処理される。同じ名前のイベントを取り消してから発行する場合は、`CANCEL` と `EMIT` を SQL 文でこの順に送る。
 3. **Consumer の購読専用ストリーム：**
@@ -31,6 +31,8 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 ## gRPC サービス定義
 
 サービスの定義は [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) にある。
+
+* `Settlement` と `SettleAction` は `defer`（`Defer`：`delay` は必須の `google.protobuf.Duration`、`reason` は任意の `string`）を持ち、`DeliveredMessage` は `defer_count`（`uint64`：先送りした回数）を持ち、`deliver_count` は先送り後の再配信を除いた配信回数を運ぶ（実装する変更で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 
 ## `Query` の結果
 
@@ -119,11 +121,12 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 * `TX_CONFLICT`：[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)
 * `QUERY_KILLED`：[`KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)
 * `ASSERTION_FAILED`：[`assert`](sql.ja.md#assert)
-* `RECEIPT_INVALID`：[`ACK` / `NAK` / `TERM`](consumers.ja.md#ack--nak--term)
+* `RECEIPT_INVALID`：[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)
 * `IDEMPOTENCY_KEY_REUSED`：[冪等キー](transactions.ja.md#冪等キーidempotency_key)
 * `REFERENCE_VIOLATION`：[リンクの検査](tables.ja.md#リンクの検査)、[リンクとテナント](tenants.ja.md#リンクとテナント)
 * `DEPENDENTS_EXIST`：[削除](schema-changes.ja.md#削除)、[参照されている列](schema-changes.ja.md#参照されている列)、[リンクの検査](tables.ja.md#リンクの検査)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[認証情報の管理](security.ja.md#認証情報の管理)
 * `JOB_IN_PROGRESS`：[枠](jobs.ja.md#枠)
+* `TENANT_FENCED`：[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)（`FAILED_PRECONDITION`、公式 SDK は自動でやり直さない。実装する PR で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に加える）
 * `NAMED_EVENT_EXISTS`：[時刻指定のイベント](streams.ja.md#時刻指定のイベント)
 * `TYPE_MISMATCH`：[暗黙の型変換の禁止](types.ja.md#暗黙の型変換の禁止)
 * `TENANT_MISMATCH`：[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)
@@ -147,7 +150,7 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 * `TX_CONFLICT` の `metadata` は、競合した読み取りを名指しする。サーバーと公式 SDK がやり直すため、競合は時間としてしか見えず、開発者はどの読み取りを直せばよいか分からないためである。
 * 読み取りは、[`EXPLAIN`](sql.ja.md#explain) の行と同じ項目で名指しする。対象（`objectType`、`objectName`）、使ったキー（`keyType`、`keyName`）、範囲を狭めた列（`rangeColumns`）、パス（`path`）である。開発者が、エラーの項目と、その文の `EXPLAIN` の行を、同じ名前で突き合わせられるようにするためである。キーの値は書かない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。
 * 競合した読み取りが 2 つ以上ある場合は、そのうち最初の文の読み取りを 1 つだけ名指しする。文の順は、トランザクションが文を実行した順である。一括トランザクションの構造化フィールドは、[処理する順](#設計方針)で、すべての文の後に数える。すべてを書くと、エラーの大きさの上限を超えることがあるためである。その文を直した後も競合すれば、次の読み取りが分かる。
-* 一括トランザクションでは、`stepIndex` で、競合した読み取りの文を示す。読み取りが構造化 `AppendBatch` のものであれば `appendIndex` を、構造化 `Emit` のものであれば `emitIndex` を、`stepIndex` の代わりに付ける。リクエストのどの要素を直せばよいかが分かる。対話型トランザクションの `TX_CONFLICT` には、他のエラーと同じく `stepIndex` を付けない。アプリは途中の結果を見て次の文を選ぶので、文の番号からは、コードのどの文かが分からないためである。読み取りの項目で、文が分かる。
+* 一括トランザクションでは、`stepIndex` で、競合した読み取りの文を示す。読み取りが構造化 `AppendBatch` のものであれば `appendIndex` を、構造化 `Emit` のものであれば `emitIndex` を、`stepIndex` の代わりに付ける（構造化 `DeadLetterMutation` の検証・実行エラーには `deadLetterIndex` を付ける。実装する PR で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に加える）。リクエストのどの要素を直せばよいかが分かる。対話型トランザクションの `TX_CONFLICT` には、他のエラーと同じく `stepIndex` を付けない。アプリは途中の結果を見て次の文を選ぶので、文の番号からは、コードのどの文かが分からないためである。読み取りの項目で、文が分かる。
 * `EXPLAIN` が行を返す読み取り（走査、パス、リンクの検査）では、項目の値は、その行の値と同じである。`EXPLAIN` が `NULL` を返す項目は、付けない。
 * 文が書く行のキーの読み取りは、`EXPLAIN` が行を返さないが、名指しする。`INSERT` が、キーがまだないことを読んだとみなす読み取り（[競合の条件](transactions.ja.md#競合の条件)）などである。`keyType` は `PRIMARY_KEY` か `UNIQUE` で、`rangeColumns` はキーのすべての列である。`path` は付けない。同じキーの行を、2 つのトランザクションが同時に書いたことが分かる。
 * イベントの名前の読み取りも、`EXPLAIN` が行を返さないが、名指しする。`NAMED` を付けた `EMIT`（SQL と構造化 `Emit`）と、名前を指定した `CANCEL` が、その名前のまだ見えていないイベントを読んだとみなす読み取り（[競合の条件](transactions.ja.md#競合の条件)）である。`objectType` は `stream`、`objectName` はその Stream、`keyType` は `EVENT_NAME` である。`keyName`、`rangeColumns`、`path` は付けない。同じ名前のイベントを、2 つのトランザクションが同時に出したか取り消したことが分かる。

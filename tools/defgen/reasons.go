@@ -36,6 +36,8 @@ type reasons struct {
 	errors  []errorDef
 	fields  []fieldDef
 	retries []retryDef // the values of the enum Retry, without the zero value
+	// retryEnum is the full name of the enum Retry.
+	retryEnum protoreflect.FullName
 	// fallbacks give the retry of a gRPC code whose pair with a reason is not
 	// in the list. A code that they do not name has fallbackOther.
 	fallbacks     []fallbackDef
@@ -225,6 +227,7 @@ func reasonsShape(md protoreflect.MessageDescriptor) (reasonsSchema, error) {
 // zero value has a leading comment of one line, which is the text of the
 // table.
 func (r *reasons) readRetries(ed protoreflect.EnumDescriptor) error {
+	r.retryEnum = ed.FullName()
 	values := ed.Values()
 	locs := ed.ParentFile().SourceLocations()
 	for i := range values.Len() {

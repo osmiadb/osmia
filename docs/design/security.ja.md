@@ -163,16 +163,16 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 | 対象 | 権限 |
 | --- | --- |
-| インスタンス | `CREATE SCHEMA`（名前空間を作る）、`PURGE TENANT`（テナントに関するすべてを消す） |
+| インスタンス | `CREATE SCHEMA`（名前空間を作る）、`PURGE TENANT`（テナントに関するすべてを消す、および `FENCE TENANT` / `UNFENCE TENANT` でテナントを遮断・解除する） |
 | 名前空間 | `CREATE`（その中に名目型、テーブル、Stream、Consumer、Schedule を作る）、`ALTER`（その中のオブジェクトを変更する。リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限） |
-| テーブル | `SELECT`、`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE` |
+| テーブル | `SELECT`、`INSERT`（`SET AUTO_INCREMENT` を含む）、`UPDATE`、`DELETE`、`TRUNCATE` |
 | Stream | `EMIT`（イベントの `EMIT`、まだ見えていないイベントの `CANCEL` および `EXTEND`、およびその Stream への Schedule の作成。名前空間の `CREATE` も必要）、`CONSUME`（その Stream に Consumer を作れる。名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>`、`scheduled_events()` で読む）、`TRUNCATE` |
-| Consumer | `CONSUME`（購読し、配信されたイベントの `ACK` / `NAK` / `TERM` / `EXTEND` を行う。トランザクションの中での `ACK` などもこの権限で判断する）、`SEEK`、`SELECT`（`dead_letters()` で DLQ を読む）、`REDRIVE`（`REDRIVE` で DLQ のイベントを再投入する。`WHERE` で戻す対象を選ぶために DLQ を読むことも、この権限で判断する）、`DELETE`（`DELETE FROM dead_letters()` で DLQ のイベントを消す。`WHERE` で消す対象を選ぶために DLQ を読むことも、この権限で判断する）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
+| Consumer | `CONSUME`（購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクションの中での決着と、それに伴う[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)の発行もこの権限で判断し、Stream の `EMIT` 権限は要らない）、`SEEK`、`SELECT`（`dead_letters()` で DLQ を読む）、`REDRIVE`（`REDRIVE` で DLQ のイベントを再投入する。`WHERE` で戻す対象を選ぶために DLQ を読むことも、この権限で判断する）、`DELETE`（`DELETE FROM dead_letters()` で DLQ のイベントを消す。`WHERE` で消す対象を選ぶために DLQ を読むことも、この権限で判断する。構造化 `DeadLetterMutation` による DLQ への直接投入には `REDRIVE` と `DELETE` の両方を要する）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
 | Schedule | `TRIGGER`（`TRIGGER SCHEDULE` で手動発火する）、`PAUSE`（`PAUSE SCHEDULE` と `RESUME SCHEDULE` で自動発火を止め、再開する） |
 
 | テナントに対する権限 | 意味 |
 | --- | --- |
-| `ANY TENANT` | 任意のテナント ID を指定して、トランザクションや `Query` を実行できる。テナント ID を持つイベントを、購読して決着できる |
+| `ANY TENANT` | 任意のテナント ID を指定して、トランザクションや `Query` を実行できる。テナント ID を指定せずに、全テナント横断の DML のジョブを登録できる。テナント ID を持つイベントを、購読して決着できる |
 | `CROSS TENANT SELECT` | テナント ID を指定せずに、読み取り専用の `Query` でテナントを横断して読める |
 
 * テナントに対する権限が、どの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナント ID を指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
@@ -227,5 +227,5 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 ## 監査
 
-* ロール、トークン、権限の変更と、DDL と、運用制御の文（[文の送り方](sql.ja.md#文の送り方)）は、実行した認証情報と一緒に、サーバーのログへ監査イベントとして出力する（[監査](errors-and-logs.ja.md#監査)）。
+* ロール、トークン、権限の変更と、DDL と、`FENCE TENANT`・`UNFENCE TENANT` と、運用制御の文（[文の送り方](sql.ja.md#文の送り方)）は、実行した認証情報と一緒に、サーバーのログへ監査イベントとして出力する（[監査](errors-and-logs.ja.md#監査)）。
 * それ以上の監査の機能（監査ログの専用のテーブルなど）は持たない。

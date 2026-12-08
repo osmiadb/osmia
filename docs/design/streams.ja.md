@@ -42,6 +42,7 @@ CREATE STREAM async_jobs (
 * `on_full` の既定値は `'REJECT'` とする。コミットしたイベントを既定で失わないためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。古いイベントが消えてもよい Stream では、利用者が明示的に `'DROP_OLDEST'` を選ぶ。
 * 1 つのテナントが `max_size_per_tenant` に達した場合は、そのテナントの `EMIT` だけが `on_full` の対象になる。
 * まだ見えていない時刻指定のイベントも容量の上限に数える。`'DROP_OLDEST'` は見えるようになった順に古いものから削除し、まだ見えていないイベントは最後まで削除しない。
+* [DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)の発行は `on_full = 'REJECT'` でも拒否せず、その容量も `max_size` と `max_size_per_tenant` に数える。上限に達している間の `REDRIVE` と `SEEK` の扱いは、[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)にある。
 * `'WORKQUEUE'` の Stream では、どの Consumer のフィルタにも一致しないイベントも保持し、一致する Consumer が作られるまで待つ。後から作った Consumer は、一致する既存のイベントを受け取る。期間と容量の上限は、このイベントにも適用する。
 * `ALTER STREAM` で変更できるのは `max_age`、`max_size`、`max_size_per_tenant`、`on_full` とする。`retention` は作成後に変更できない。
 * cron 式で定期的に Stream へイベントを発行したい場合は、独立したオブジェクトである [Schedule](schedules.ja.md) を使う。
@@ -61,7 +62,7 @@ CREATE STREAM async_jobs (
 
 * 各イベントは、出来事の種類を表す `TYPE` を持つ。
 * `TYPE` は `invoice.paid` のように `.` で区切った階層で表し、Consumer のフィルタに使う（[フィルタ](consumers.ja.md#フィルタ)）。
-* `_` で始まる `TYPE` は、DB が予約する。利用者が `_` で始まる `TYPE` を `EMIT` しようとした場合はエラー（`INVALID_VALUE`）とする。Consumer のフィルタには、書ける。
+* `_` で始まる `TYPE` は、DB が予約する（[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)）。利用者が `_` で始まる `TYPE` を `EMIT` しようとした場合はエラー（`INVALID_VALUE`）とする。Consumer のフィルタには書け、ワイルドカードとの一致規則は[フィルタ](consumers.ja.md#フィルタ)にある。
 
 ### ヘッダ
 
@@ -185,7 +186,7 @@ CANCEL FROM payment_timers NAMED 'order:123:expire';
 * 名前を指定した場合に、その名前のまだ見えていないイベントがなければ、エラーとせず、何も取り消さない。件数は 0 になる。予約したイベントが見えるようになることと、その取り消しが前後することは、普通に起こるためである。1 件を取り消したことを求める場合は、[`assert`](sql.ja.md#assert) を使う。
 * 名前を指定した場合は、文を実行した時点で対象を決める。その後コミットまでに、その名前のイベントが変わった場合（見えるようになった場合を含む）は、トランザクションが競合する（[競合の条件](transactions.ja.md#競合の条件)）。
 * `receipt` を指定した場合は、コミットのときに、その `receipt` がまだ見えていないイベントの有効な `receipt` であることを確かめる（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。無効な場合（コミットまでに見えるようになった場合や、Consumer の配信の `receipt` を渡した場合を含む）は、トランザクション全体をアボートする（`RECEIPT_INVALID`）。
-* 1 つのトランザクションに同じ `receipt` を 2 回書いた場合は、エラー（`INVALID_REQUEST`）とする（[`ACK` / `NAK` / `TERM`](consumers.ja.md#ack--nak--term)）。
+* 1 つのトランザクションに同じ `receipt` を 2 回書いた場合は、エラー（`INVALID_REQUEST`）とする（[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)）。
 * 要る権限とテナントの規則は、[権限](security.ja.md#権限)および[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
 * 発行時に返った `receipt` を業務テーブルに保存していない場合でも、[`scheduled_events()`](#stream-を読む) の `receipt` 列から対象の `receipt` を取得して `CANCEL` できる。`NAMED` で名前を付けたイベントは、名前を指定して取り消せる。
 
@@ -212,7 +213,7 @@ ORDER BY e.seq;
 | --- | --- | --- |
 | `event_id` | `UUID` | イベントの ID（[識別子](#識別子)） |
 | `seq` | `UINT64` | Stream の中の番号（[識別子](#識別子)） |
-| `emitted_at` | `TIMESTAMP` | `EMIT` または `TRIGGER SCHEDULE` したトランザクションのコミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。Schedule の自動発火では、イベントを出した時刻（[発行するイベントの中身](schedules.ja.md#発行するイベントの中身)） |
+| `emitted_at` | `TIMESTAMP` | `EMIT` または `TRIGGER SCHEDULE` したトランザクションのコミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。Schedule の自動発火ではイベントを出した時刻（[発行するイベントの中身](schedules.ja.md#発行するイベントの中身)）、DLQ 移行イベントでは `dead_lettered_at`（[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)） |
 | `visible_at` | `TIMESTAMP` | 見えるようになる時刻。`VISIBLE AT` の時刻（`VISIBLE AFTER` ではコミット時刻にその期間を足した時刻）とコミット時刻の、遅いほう。どちらもなければコミット時刻 |
 | `type` | `STRING` | [`TYPE`](#type) |
 | `tenant` | `Nullable(STRING)` | テナントなしのイベントなら `NULL` |

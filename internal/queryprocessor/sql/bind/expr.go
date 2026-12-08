@@ -81,6 +81,17 @@ type Expr struct {
 	// reads, when the expression is a column of that level alone. It is -1
 	// otherwise: also for a column of a level that encloses its own.
 	Slot int
+	// OuterSlot is the slot of the row of the immediately enclosing query
+	// level (level == 1) when the expression is a direct reference to a column
+	// of that level, or -1 otherwise.
+	OuterSlot int
+	// LinkCol describes a target column reached via one or more LINK hops from
+	// a base table in the current query level, or nil otherwise.
+	LinkCol *LinkColumn
+	// Prefetches lists unconditional LINK path reads made when evaluating this
+	// expression, ordered from shallowest hop to deepest hop for finalized-page
+	// ascending multi-seek batching.
+	Prefetches []PathPrefetch
 	// Deps says which rows the expression reads.
 	Deps Deps
 	// Volatile is true when the expression can have another value at each
@@ -193,7 +204,7 @@ func (x *Expr) Eval(row []types.Value, env *Env) (types.Value, error) { return x
 // in its rows gives it to the parts above it this way, so that they do not
 // evaluate x again.
 func (x *Expr) Stored(slot int) *Expr {
-	return &Expr{typ: x.typ, Slot: slot, Deps: x.Deps, Queries: x.Queries, name: x.name, eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil }}
+	return &Expr{typ: x.typ, Slot: slot, OuterSlot: -1, Deps: x.Deps, Queries: x.Queries, name: x.name, eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil }}
 }
 
 // newExpr returns the expression of the type typ that eval evaluates from
@@ -201,7 +212,7 @@ func (x *Expr) Stored(slot int) *Expr {
 // Volatile when an operand is. Every expression that is not a column alone
 // comes from newExpr, so that it has the properties of its operands.
 func newExpr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
-	x := &Expr{typ: typ, eval: eval, Slot: -1}
+	x := &Expr{typ: typ, eval: eval, Slot: -1, OuterSlot: -1}
 	for _, y := range xs {
 		x.Deps = x.Deps.and(y.Deps)
 		x.Volatile = x.Volatile || y.Volatile
@@ -318,11 +329,12 @@ func constant(v types.Value) *Expr {
 // of FROM that has the column.
 func column(slot, item int, name string, t types.Type) *Expr {
 	return &Expr{
-		typ:  t,
-		eval: func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil },
-		Slot: slot,
-		Deps: Deps{Items: item + 1},
-		name: name,
+		typ:       t,
+		eval:      func(row []types.Value, _ *Env) (types.Value, error) { return row[slot], nil },
+		Slot:      slot,
+		OuterSlot: -1,
+		Deps:      Deps{Items: item + 1},
+		name:      name,
 	}
 }
 
@@ -330,6 +342,10 @@ func column(slot, item int, name string, t types.Type) *Expr {
 // t at the slot slot of the row of the query level that is level levels out
 // from the level of the expression: 1 is the level that encloses it.
 func outerColumn(level, slot int, name string, t types.Type) *Expr {
+	outerSlot := -1
+	if level == 1 {
+		outerSlot = slot
+	}
 	return &Expr{
 		typ: t,
 		eval: func(_ []types.Value, env *Env) (types.Value, error) {
@@ -339,9 +355,10 @@ func outerColumn(level, slot int, name string, t types.Type) *Expr {
 			}
 			return f.Row[slot], nil
 		},
-		Slot: -1,
-		Deps: Deps{Outer: true},
-		name: name,
+		Slot:      -1,
+		OuterSlot: outerSlot,
+		Deps:      Deps{Outer: true},
+		name:      name,
 	}
 }
 

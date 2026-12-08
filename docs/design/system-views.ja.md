@@ -64,6 +64,12 @@
 
 `TENANT KEY` を宣言したテーブルとテナントの組ごとに 1 行を返す。
 
+### `system.tenant_fences`
+
+[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断されているテナントごとに 1 行を返す。`fence_token` の値自体は表示しない。
+
+* 列は、`tenant`（`STRING`）、`fenced_at`（`TIMESTAMP`）、`token_name`（`Nullable(STRING)`）、`token_issuer_name`（`Nullable(STRING)`）、`subject`（`Nullable(STRING)`）であり、閲覧範囲は `tenant`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
 
 ### `system.columns`
 
@@ -71,6 +77,12 @@
 
 * 名目型を使う列の `data_type` は、`<schema>.<type>`（および `Nullable(<schema>.<type>)`、`Array(<schema>.<type>)` など）の形で返す（[名目型](types.ja.md#名目型)）。
 * 列の `TTL` を宣言している列では、期限の式を `ttl_expr`（`Nullable(STRING)`）、置換値の式を `ttl_set_expr`（`Nullable(STRING)`）で返す（設定がなければどちらも `NULL`）。
+
+### `system.auto_increments`
+
+[自動採番](tables.ja.md#自動採番)（`AUTO_INCREMENT`）を宣言した列について、カウンタが `1` 以上に進んでいる組ごとに 1 行を返す（非テナントテーブルでは `tenant` は `NULL` となり、まだ一度も採番していない組の行は返さない）。
+
+* 列は、`schema_name`（`STRING`）、`table_name`（`STRING`）、`column_name`（`STRING`）、`tenant`（`Nullable(STRING)`）、`last_value`（`UINT64`）であり、閲覧範囲は `tenant`（`tenant IS NULL` の行は対象テーブルの `SELECT` 権限、`monitor`、または `admin` を持つテナント非束縛の認証情報に表示。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 
 ### `system.indexes`
@@ -100,6 +112,7 @@
 Stream ごとに 1 行を返す。
 
 
+* `event_count` と `size_bytes` には、[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)も含める。`on_full = 'REJECT'` の Stream で DLQ 移行イベントにより保持容量が `max_size`（[`system.stream_tenants`](#systemstream_tenants) では `max_size_per_tenant`）を超えた場合、`utilization_pct` は `100` を超える値を返す。
 * `scheduled_event_count` は、その Stream に保持している、まだ見えていない時刻指定イベントの件数である。`next_scheduled_at` は、そのうち最も早く見えるようになる時刻であり、予約がなければ `NULL` とする（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)）。
 
 ### `system.stream_tenants`
@@ -115,7 +128,7 @@ Consumer ごとに 1 行を返す。
 
 * `state` の `'PAUSED'` は、[一時停止](consumers.ja.md#一時停止)にある。
 
-* 設定項目の意味は、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)にある。`start_at` は、作成のときにだけ働くので、列を持たない。
+* 設定項目の意味は、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)にある（`max_defer` は `UINT64` で返し、実装する変更で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。`start_at` は、作成のときにだけ働くので、列を持たない。
 
 ### `system.consumer_tenants`
 
@@ -125,6 +138,8 @@ Consumer とテナントの組ごとに 1 行を返す。テナントなしの�
 ### `system.inflight`
 
 処理中のイベントごとに 1 行を返す（[イベントの状態](consumers.ja.md#イベントの状態)）。
+
+* `deliver_count` は先送り後の再配信を除いた配信回数を、`defer_count`（`UINT64`）は `DEFER` で先送りした回数を返し、`state` は先送り待ちのイベントについて `'DEFERRED'` を返す（`ack_deadline_at` は次に配信される時刻を示す。実装する変更で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 ### `system.schedules`
 
@@ -140,8 +155,10 @@ Schedule ごとに 1 行を返す（[Schedule](schedules.ja.md)）。
 
 ジョブごとに 1 行を返す（[ジョブ](jobs.ja.md)）。
 
-
+* 高可用性構成では、入口ノードが Meta Raft（DDL のジョブと全テナント横断の DML のジョブ）、Shard 0（非テナントの DML のジョブ）、および各 Data Shard（単一テナントの DML のジョブ）へ並列に問い合わせて集約して返す。
 * DML のジョブの `statement` の形は、[文の形](#文の形)にある。
+* `tenant` は、登録したトランザクションに指定されたテナント ID である。DDL のジョブ、非テナントの DML のジョブ、および全テナント横断の DML のジョブでは `NULL` となる。
+* `failed_tenant`（`Nullable(STRING)`）は、DML のジョブがテナントごとの塊の実行中にエラーで `FAILED` になったときの、その塊のテナント ID である。`state` が `'FAILED'` でないとき、DDL のジョブ、非テナントの DML のジョブ、およびテナントの塊に入る前のエラー（テーブルや列の削除、権限の取り消し、ディスクの空き不足）では `NULL` となる（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.queries` と `KILL QUERY`
 
@@ -200,7 +217,7 @@ GROUP BY fingerprint, statement, reason;
 
 ### 数え方
 
-* 対象は、`Query`、一括トランザクション、対話型トランザクションで実行した SQL 文である。構造化 `EmitMutation` と `Settlement` は、文ではないので数えない。`Control` で送った文も、数えない。
+* 対象は、`Query`、一括トランザクション、対話型トランザクションで実行した SQL 文である。構造化 `AppendBatch`、`EmitMutation`、`DeadLetterMutation`、`Settlement` は、文ではないので数えない。`Control` で送った文も、数えない。
 * 一括トランザクションをサーバーが自動でやり直した場合は、やり直した実行も数える（[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)）。競合の多い文が、回数と時間に表れるようにするためである。
 * 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では、結果を返し終えるまでを含む。
 * 失敗として数えるのは、文の実行で起きた失敗だけである。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。
@@ -232,6 +249,76 @@ GROUP BY fingerprint, statement, reason;
 * 集計は、各シャードのリーダー（フォロワー／Learner での `Query` を含む場合は担当シャードのリーダーへ集計）が 1 分ごとに確定エントリとして保存する（[責務と、その境界](architecture.ja.md#責務とその境界)）。読み取り時は入口ノードが各シャードの統計を集約して返す。再起動のあとも、リーダーが替わったあとも残る。
 * リーダーのプロセスが突然止まった場合は、保存していない最大 1 分ぶんが失われる。
 * `DISK_FULL` で書き込みを断っている間は、保存しない（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。その間に終わった区切りは残らない。進行中の区切りは、ビューで見える。
+
+## テナントの統計
+
+### `system.tenant_stats`
+
+テナントごとの稼働量と負荷を、10 分の区切りごとに集計して返す。専用シャードへ切り出す高負荷テナント（[`ALTER CLUSTER PIN TENANT`](high-availability.ja.md#メンバー変更とリーダー移譲)）の特定と、テナント別の利用量の取得に使う。
+
+このビューは、`admin` と `monitor` ロールだけが閲覧できる（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。上限を超えた分を「その他」の行にまとめるため、テナントに縛られたトークンから自分の行の有無で同じシャードの他テナントの規模が推測されたり、自分の負荷が黙って少なく見えたりするのを防ぐためである。
+
+* `(period_start, is_other, tenant)` の組ごとに 1 行を返す。リクエストに `tenant` を指定した場合や、トランザクションの中から読んだ場合でも、Shard 0 とすべての Data Shard を合わせたすべての行を返す。並べ替えや集約を付けない読み取りは、行を溜めずに返すため、保持量が上限に達していても文の作業メモリの上限を超えない。
+* その区切りの中で該当する操作が 1 件もないテナント（および操作がないテナントなしと「その他」）は、行を持たない。
+* テナントなしの操作（Shard 0、およびテナント ID を指定しない横断 `Query`）は、`tenant` が `NULL`、`is_other` が `FALSE` の 1 行にまとめる。
+* Data Shard で区切りの上限を超えたテナントの操作は、`tenant` が `NULL`、`is_other` が `TRUE` の「その他」の行にまとめる。Shard 0 はテナントなしの操作だけを扱うため、Shard 0 から `is_other` が `TRUE` の行が生じることはない。
+* 列は次のとおりである（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加え、`operator` の `title` にも反映する）。
+  * `period_start`（`TIMESTAMP`）：区切りの開始時刻。
+  * `tenant`（`Nullable(STRING)`）：テナント ID。テナントなしの行と、「その他」の行（`is_other` が `TRUE`）では `NULL`。
+  * `is_other`（`BOOL`）：1 シャードの 1 区切りの上限を超えたテナントをまとめた「その他」の行かどうか。個別のテナントの行とテナントなしの行では `FALSE`。
+  * `query_count`（`UINT64`）：区切りの中で終わった読み取り専用 `Query` の数。
+  * `tx_commit_count`（`UINT64`）：区切りの中でコミットしたトランザクションの数（コミットした DML のジョブの塊を含む）。
+  * `tx_abort_count`（`UINT64`）：区切りの中でコミットせずに終わったトランザクションの数（失敗または中断した DML のジョブの塊を含む）。
+  * `tx_conflict_count`（`UINT64`）：区切りの中で検出した競合の数（サーバーが自動でやり直した一括トランザクションと DML のジョブの塊の競合を含む）。
+  * `execution_time_us`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）の実行時間の合計（マイクロ秒）。
+  * `scan_bytes`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）が走査したバイト数の合計（バイト）。
+  * `write_bytes`（`UINT64`）：コミットしたトランザクション（コミットした DML のジョブの塊を含む）が書き込んだバイト数の合計（バイト）。
+  * `emitted_event_count`（`UINT64`）：コミットで確定した `EMIT` イベント（構造化 `Emit`、`TRIGGER SCHEDULE`、および Schedule の自動発火を含み、[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)は含めない）の件数。
+  * `delivered_event_count`（`UINT64`）：Consumer が配信したイベント（再配信を含む）の件数。
+  * `settled_event_count`（`UINT64`）：コミットしたトランザクションと `Settle` で適用した決着（`ACK`、`NAK`、`TERM`）の件数。
+
+```sql
+-- 直近 10 分の区切りで、実行時間の合計が大きいテナント
+SELECT tenant,
+       sum(execution_time_us),
+       sum(scan_bytes),
+       sum(write_bytes),
+       sum(tx_conflict_count)
+FROM system.tenant_stats
+WHERE NOT is_other AND tenant IS NOT NULL AND period_start >= NOW() - INTERVAL '10 minutes'
+GROUP BY tenant
+ORDER BY sum(execution_time_us) DESC
+LIMIT 20;
+```
+
+### テナントの統計の数え方
+
+* 対象は、Shard 0 と各 Data Shard で実行した読み取り専用 `Query`、一括トランザクション（構造化 `AppendBatch`・`Emit`・`DeadLetterMutation`・`Settlement` を含む）、対話型トランザクション、DML のジョブの塊、Schedule の自動発火、Consumer の配信、および `Settle` である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントテーブルの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
+* Meta Raft で実行する DDL・認証・権限のトランザクションと全テナント横断の DML のジョブの登録・進行管理、`Control` で送った文、および通常テーブル・Append-Only テーブル・Stream・DLQ のバックグラウンドの期限切れ削除は、数えない。休止しているテナントがバックグラウンドの期限切れ削除だけで行を持たないようにするためである。
+* 認証の失敗、リクエスト開始時の権限不足（`PERMISSION_DENIED`）、スナップショットを取る前の `SERVER_BUSY`、`LEADER_UNAVAILABLE`、`TENANT_FENCED`、リクエストの形式やテナント ID の規則違反、および冪等キーの記録済みの応答を返した再生（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）は、数えない。権限のない呼び出しが偽のテナント ID を送って区切りの記録枠を埋めるのを防ぐためである。
+* `PURGE TENANT` をコミットしたトランザクション自身と、そのコミットより前のスナップショットで開始していたそのテナントの操作は、コミットの後に終わっても数えない。消したテナントの行が、進行中だった操作の完了で再び現れないようにするためである。
+* どの区切り（`period_start`）に数えるかは、担当シャードのリーダーの時刻で決める。コミットしたトランザクション（DML のジョブの塊を含む）、Schedule の自動発火、Consumer の配信、および `Settle` の決着は、確定エントリのコミット時刻が属する区切りに一括で数える。読み取り専用 `Query`（スナップショットを取った後に途中で失敗したものを含む）とコミットせずに終わったトランザクションは、取得したスナップショットのリーダー時刻に実行の経過時間を足した完了時刻が属する区切りに一括で数える。
+* 一括トランザクション（および DML のジョブの塊）をサーバーが自動でやり直した場合は、途中の競合を `tx_conflict_count` に数え、やり直した試行の実行時間と走査量も `execution_time_us` と `scan_bytes` に足し合わせる。`tx_commit_count` と `tx_abort_count` は最終結果で 1 回だけ数え、`write_bytes`、`emitted_event_count`、`settled_event_count` はコミットした最終試行の分だけを数える。
+* `execution_time_us` は、サーバーが `Query`、一括トランザクションの各試行、対話型トランザクションの各ステップ、DML のジョブの各塊を実行していた時間の合計である。対話型トランザクションでクライアントの次の要求を待つ時間、Consumer がイベントを待つ時間、およびコミットの確定を待つ時間は含まない。
+* `scan_bytes` は、ページングの有無にかかわらず、`Query` とトランザクションの文がストレージから読んだ量を、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)の走査量と同じ対象と単位で足し合わせた値である。テナント ID を指定したリクエストが `SHARED` テーブルを読んだ分もそのテナントに数え、システムビューの読み取りは `0` とする。
+* `write_bytes` は、コミットしたトランザクション（DML のジョブの塊を含む）について、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)のトランザクションの書き込みと同じ数え方で数える（`TRUNCATE` と `PURGE TENANT` が消す量は含めない）。`Settle` はトランザクションではないため `write_bytes` には含めず、適用した `ACK`・`NAK`・`TERM` の件数を `receipt` が属するテナント（テナントなしのイベントは `tenant` が `NULL`、`is_other` が `FALSE`）の `settled_event_count` に数える。
+* Schedule の自動発火は、`tenant` が `NULL`、`is_other` が `FALSE` の行の `emitted_event_count` にだけ数える（`TRIGGER SCHEDULE` は Shard 0 のトランザクションとして数える）。Consumer の配信は、配信したイベントが属するテナント（テナントなしのイベントは `tenant` が `NULL`、`is_other` が `FALSE`）の `delivered_event_count` に数える。
+* テナント ID を指定しない横断 `Query` は、Shard 0 の `tenant` が `NULL`、`is_other` が `FALSE` の行に、`query_count` をリクエスト全体で 1 回、`execution_time_us` と `scan_bytes` を実行したすべてのシャードの合計で数える。システムビューを読むために入口ノードが他のノードへ送る内部の転送は、`query_count` に数えない。
+
+### テナントの統計の区切りと上限
+
+* 区切りは 10 分で、UTC の時刻に合わせる。進行中の区切りも返す。最も新しい区切りの開始時刻より保持期間（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超えて古い区切りは返さず、消す。
+* 1 つの Data Shard が 1 つの区切りで個別に記録するテナントの数には、上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。上限に達した後にそのシャードのその区切りで初めて現れたテナントの操作は、「その他」の行（`tenant` が `NULL`、`is_other` が `TRUE`）にまとめる。すでにその区切りで記録されているテナントの操作は、引き続きそのテナントの行に足し合わせる。
+* 保持する期間と、1 シャードあたりの容量には、上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。容量の上限を超えたシャードでは、期間に満たなくても、古い区切りからその区切りのすべての行をまとめて消す。
+* 上限の判定と容量による古い区切りの消去はシャードごとに行う。そのため、区切りの途中でシャードの分割や `UNPIN TENANT` が起きた場合は同じテナントのその区切りの一部が「その他」の行と個別の行に分かれることがあり、一部のシャードだけが容量の上限に達した場合は古い区切りに他のシャードの行だけが残ることがある。
+
+### テナントの統計の保存と消去
+
+* 集計は、Shard 0 と各 Data Shard のリーダーが 1 分ごとに確定エントリとして保存する。フォロワーまたは Read-only Learner で実行した単一シャード `Query` の集計は、実行したノードだけが数えて担当シャードのリーダーへ送って合算する（プロキシとして転送しただけの入口ノードは数えない）。
+* シャードの分割や `PIN TENANT`・`UNPIN TENANT` でテナントが別のシャードへ移るときは、移動元のリーダーが未保存の集計を保存してから切り替え、保存済みのそのテナントの統計行も一緒に移動先シャードへ移し、切替後に移動元シャードから範囲の削除で消す（分割前のシャードの「その他」の行は、分割後の下位バケット区間のシャードだけが引き継ぐ）。読み取り時は、入口ノードが 1 つの `ShardMap` の `epoch` に基づき、Shard 0 のテナントなしの行、各 Data Shard がその `epoch` で担当するテナントの行（保存済みとリーダーの未保存分）、および全 Data Shard の「その他」の行を区切りごとに足し合わせた行を返す。そのため、移動元の範囲の削除が完了する前でも二重に数えられず、専用シャードを `UNPIN TENANT` で廃止しても Shard 0 に記録した横断 `Query` の統計は失われない。
+* リーダーのプロセス、または `Query` を実行したフォロワー／Read-only Learner がリーダーへ送る前に突然止まった場合（リーダーへ届かない間にリーダーが替わった場合を含む）は、まだ保存していない最大 1 分ぶんが失われる。
+* `DISK_FULL` で書き込みを断っている間の振る舞いは、[保存](#保存)と同じである。
+* `PURGE TENANT` は、そのテナントの保存済みのすべての区切りの行と、進行中の未保存の集計を、そのコミットで範囲の削除により消す（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。消した行は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)の上限の対象になる。過去に「その他」の行へ合算されていた数値は、テナント ID を持たないため変わらない。
 
 ## ノードの指標の履歴
 

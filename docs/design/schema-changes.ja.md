@@ -233,11 +233,11 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | CONSUMER | SCHEDULE } [IF EXISTS] <名�
 | `DROP SCHEDULE` | Schedule と、その状態を削除する。すでに Stream へ発行したイベントは削除しない | 既定と同じ |
 | `DROP SCHEMA` | 中に名目型、テーブル、Stream、Consumer、Schedule が残っていればエラーとする。空であれば削除する | 中の名目型、テーブル、Stream、Consumer、Schedule のすべてを削除する |
 
-* Consumer を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その Consumer を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`）で終了する。
+* Consumer を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その Consumer を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`）で終了する。別の Consumer の `filter` が `'_dlq.<名前空間>.<名前>'` を指していても、`DROP CONSUMER` は `DEPENDENTS_EXIST` とせず削除する（[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)）。
 * 既定の名前空間 `public` と予約名前空間 `system` は削除できない。
 * 他のテーブルのリンクが指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、行の削除と同じく、指しているリンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つテーブルを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は他のテーブルのリンクを勝手に削除しない。他の名前空間のテーブルの列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
   * 理由：オブジェクトを削除する文が、削除対象の外にある別のテーブルの参照整合性の制約や列の定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指しているリンク（`ALTER TABLE ... DROP LINK`）またはそのテーブルを先に削除すれば、同じトランザクションで削除できる。
-* Meta Raft 上に未完了の **DDL ジョブ**（[枠](jobs.ja.md#枠)）があるテーブルや名前空間に対する `DROP` は既定でエラー（`JOB_IN_PROGRESS`）とする。`CASCADE` を付けた場合は、その未完了の DDL ジョブを強制終了してから削除する。各 Data Shard 上で動いている DML ジョブは `DROP` の検査対象とせず、テーブル削除後に次の塊で `OBJECT_NOT_FOUND` により自然に失敗する（[状態と操作](jobs.ja.md#状態と操作)）。
+* Meta Raft 上に未完了の **DDL ジョブまたは全テナント横断の DML ジョブ**（[枠](jobs.ja.md#枠)）があるテーブル（`INSERT ... SELECT` の読む元と入れる先の両方を含む）や名前空間に対する `DROP` は既定でエラー（`JOB_IN_PROGRESS`）とする。`CASCADE` を付けた場合は、その未完了のジョブを強制終了してから削除する。各 Data Shard（および Shard 0）上で動いている単一テナント・非テナントの DML ジョブは `DROP` の検査対象とせず、テーブル削除後に次の塊で `OBJECT_NOT_FOUND` により自然に失敗する（[状態と操作](jobs.ja.md#状態と操作)）。
 * 削除したものを取り消す仕組みは持たない。
 
 ### 領域の回収

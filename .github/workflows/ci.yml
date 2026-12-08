@@ -425,7 +425,7 @@ jobs:
           TAGS: ${{ matrix.tags }}
 
   # race runs the tests of the test-only build with the race detector, in
-  # five shards. It leaves out the conformance tests: they build osmia without
+  # seven shards. It leaves out the conformance tests: they build osmia without
   # the race detector, so the race detector would see only the tests. Each
   # test binary runs its tests in a random order, and writes "-test.shuffle"
   # with the seed.
@@ -447,27 +447,25 @@ jobs:
             kind: race-harness
           - shard: harness-d
             kind: race-harness
+          - shard: harness-e
+            kind: race-harness
+          - shard: harness-f
+            kind: race-harness
           - shard: rest
             kind: race-rest
-    # The tests of the harness run in four shards, so that each go test
+    # The tests of the harness run in six shards, so that each go test
     # stays well under its timeout of 25 minutes on a slow runner. With the
-    # race detector,
-    # TestShortRun takes about two thirds of the time of the harness. The
+    # race detector, TestShortRun dominates the runtime of the harness. The
     # shard harness-a runs every other test of the harness. The shards
-    # harness-b, harness-c, and harness-d run TestShortRun, each on a third
-    # of the fixed seeds: -short-part=k/3 takes the seeds whose index is k
-    # modulo 3. So each test and each fixed seed runs in one shard. The
-    # checks of the scenes of TestShortRun need every fixed seed, and the
-    # job scenes runs them. Measured with the race detector
-    # on 4 CPUs, with the runs on a disk: harness-a about 580 seconds, and
-    # the parts 0, 1, and 2 of TestShortRun 546, 459, and 414. The runners
-    # of CI took up to 1.4 times as long for harness-a (779 seconds), and up
-    # to 2.3 times as long for the parts of TestShortRun (up to 1110
-    # seconds), which start many server processes. A life of the harness
-    # that hangs adds the limit of a life (childLimit in test/harness) to
-    # its shard. Move tests or seeds between the shards by those times when
-    # a shard nears the timeout. The runs with a defect switch,
-    # and the measures of the scale, skip themselves with the race detector.
+    # harness-b through harness-f run TestShortRun, each on a fifth of the
+    # fixed seeds: -short-part=k/5 takes the seeds whose index is k modulo 5
+    # (two fixed seeds per shard). So each test and each fixed seed runs in
+    # one shard. The checks of the scenes of TestShortRun need every fixed
+    # seed, and the job scenes runs them. A life of the harness that hangs
+    # adds the limit of a life (childLimit in test/harness) to its shard.
+    # Move tests or seeds between the shards by those times when a shard
+    # nears the timeout. The runs with a defect switch, and the measures of
+    # the scale, skip themselves with the race detector.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go
@@ -482,11 +480,15 @@ jobs:
             harness-a)
               go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -skip '^TestShortRun$' ./test/harness ;;
             harness-b)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=0/3 ;;
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=0/5 ;;
             harness-c)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=1/3 ;;
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=1/5 ;;
             harness-d)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=2/3 ;;
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=2/5 ;;
+            harness-e)
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=3/5 ;;
+            harness-f)
+              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=4/5 ;;
             rest)
               packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
               go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest $packages ;;

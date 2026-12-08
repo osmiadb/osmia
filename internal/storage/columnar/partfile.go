@@ -39,8 +39,12 @@ func (s *Store) newPartWriter(h header, kind int) (*partWriter, error) {
 		return nil, err
 	}
 	writerStarts(tmp, StepKindNames[kind])
-	f, err := s.fs.Create(tmp)
-	if err != nil {
+	var f vfs.File
+	if err := s.gate.run(func() error {
+		var cerr error
+		f, cerr = s.fs.Create(tmp)
+		return cerr
+	}); err != nil {
 		return nil, s.fail(diskerr.WriteFailed(fmt.Errorf("make a part in %s: %w", s.dir, err)))
 	}
 	w := &partWriter{s: s, h: h, f: f, tmp: tmp, sum: newHash()}
@@ -55,7 +59,10 @@ func (s *Store) newPartWriter(h header, kind int) (*partWriter, error) {
 
 // write writes b at the end of the file.
 func (w *partWriter) write(b []byte) error {
-	if _, err := w.f.Write(b); err != nil {
+	if err := w.s.gate.run(func() error {
+		_, werr := w.f.Write(b)
+		return werr
+	}); err != nil {
 		return w.s.fail(diskerr.WriteFailed(fmt.Errorf("write a part in %s: %w", w.s.dir, err)))
 	}
 	w.sum.Write(b)
@@ -124,7 +131,7 @@ func (w *partWriter) finish(sync bool) (PartInfo, error) {
 	copy(w.info.Hash[:], w.sum.Sum(nil))
 	w.info.Size = int64(w.off)
 	if sync {
-		if err := w.f.Sync(); err != nil {
+		if err := w.s.gate.run(w.f.Sync); err != nil {
 			err = w.s.fail(diskerr.WriteFailed(fmt.Errorf("sync a part in %s: %w", w.s.dir, err)))
 			w.abort()
 			return PartInfo{}, err
@@ -140,9 +147,7 @@ func (w *partWriter) finish(sync bool) (PartInfo, error) {
 // is not broken.
 func (w *partWriter) abort() {
 	_ = w.f.Close()
-	if !w.s.isBroken() {
-		_ = w.s.fs.Remove(w.tmp)
-	}
+	_ = w.s.gate.run(func() error { return w.s.fs.Remove(w.tmp) })
 }
 
 // install renames the file of w to its name, and reserves the name until
@@ -162,12 +167,12 @@ func (s *Store) install(w *partWriter, sync bool) error {
 	s.reserved[name]++
 	if _, pending := s.pending[name]; s.live[name] || pending {
 		_ = w.f.Close()
-		if err := s.fs.Remove(w.tmp); err != nil {
+		if err := s.gate.run(func() error { return s.fs.Remove(w.tmp) }); err != nil {
 			return s.failLocked(diskerr.WriteFailed(fmt.Errorf("remove a part in %s that another file holds: %w", s.dir, err)))
 		}
 		return nil
 	}
-	if err := s.fs.Rename(w.tmp, filepath.Join(s.dir, name)); err != nil {
+	if err := s.gate.run(func() error { return s.fs.Rename(w.tmp, filepath.Join(s.dir, name)) }); err != nil {
 		_ = w.f.Close()
 		return s.failLocked(diskerr.WriteFailed(fmt.Errorf("name the part %s: %w", name, err)))
 	}
@@ -179,7 +184,7 @@ func (s *Store) install(w *partWriter, sync bool) error {
 	if err := w.f.Close(); err != nil {
 		return s.failLocked(diskerr.WriteFailed(fmt.Errorf("close the part %s: %w", name, err)))
 	}
-	if err := syncDir(s.fs, s.dir); err != nil {
+	if err := s.gate.run(func() error { return syncDir(s.fs, s.dir) }); err != nil {
 		return s.failLocked(err)
 	}
 	return nil

@@ -14,9 +14,17 @@ import (
 )
 
 // The faults of the Columnar Store on a server: a kill and a failed write or
-// sync while a flush of the MemParts writes a part, a changed bit of a part,
-// and a clock that stands past the TTL of an Append-Only table at the start
-// of a server. They need the test-only build.
+// sync while a flush of the MemParts, a merge, or a rewrite writes a part, a
+// changed bit of a part, and a clock that stands past the TTL of an
+// Append-Only table at the start of a server. They need the test-only build.
+
+// The scenes of background Columnar Store merge and rewrite faults.
+const (
+	SceneKillInColumnarMerge          = "kill_in_columnar_merge"
+	SceneKillInColumnarRewrite        = "kill_in_columnar_rewrite"
+	SceneStopOnColumnarMergeFailure   = "stop_on_columnar_merge_failure"
+	SceneStopOnColumnarRewriteFailure = "stop_on_columnar_rewrite_failure"
+)
 
 // flipColumnar changes one bit of a part of the Columnar Store of any shard
 // under shardsDir, as f picks it, and returns the change. A part is
@@ -96,6 +104,54 @@ func planServerColumnarFlip(s Seed) []serverLife {
 		{load: true, small: true, partRows: true},
 		{small: true},
 		{small: true, columnarFlip: &Flip{Seed: r.Uint64()}, restore: true},
+		{small: true},
+	}
+}
+
+// planServerColumnarMergeKill returns the lives of a run that kills the server
+// mid-merge on a Columnar Store part file.
+func planServerColumnarMergeKill(s Seed) []serverLife {
+	r := s.Rand(StreamFaults)
+	return []serverLife{
+		{load: true, small: true, compactLoad: true, disk: []DiskFault{{Op: DiskWrite, Step: StepColumnarMerge, After: r.IntN(4), Kill: true}}},
+		{small: true},
+	}
+}
+
+// planServerColumnarMergeWrite returns the lives of a run with a write or sync
+// EIO fault while a Columnar Store merge writes a part file.
+func planServerColumnarMergeWrite(s Seed) []serverLife {
+	r := s.Rand(StreamFaults)
+	f := DiskFault{Op: DiskWrite, Step: StepColumnarMerge, After: r.IntN(4), Errno: syscall.EIO}
+	if r.IntN(2) == 0 {
+		f.Op, f.After = DiskSync, 0
+	}
+	return []serverLife{
+		{load: true, small: true, compactLoad: true, disk: []DiskFault{f}, want: events.WriteFailed("").Event()},
+		{small: true},
+	}
+}
+
+// planServerColumnarRewriteKill returns the lives of a run that kills the
+// server mid-rewrite on a mixed-tenant Columnar Store part file.
+func planServerColumnarRewriteKill(s Seed) []serverLife {
+	r := s.Rand(StreamFaults)
+	return []serverLife{
+		{load: true, small: true, compactLoad: true, disk: []DiskFault{{Op: DiskWrite, Step: StepColumnarRewrite, After: r.IntN(4), Kill: true}}},
+		{small: true},
+	}
+}
+
+// planServerColumnarRewriteWrite returns the lives of a run with a write or
+// sync EIO fault while a Columnar Store tombstone rewrite writes a part file.
+func planServerColumnarRewriteWrite(s Seed) []serverLife {
+	r := s.Rand(StreamFaults)
+	f := DiskFault{Op: DiskWrite, Step: StepColumnarRewrite, After: r.IntN(4), Errno: syscall.EIO}
+	if r.IntN(2) == 0 {
+		f.Op, f.After = DiskSync, 0
+	}
+	return []serverLife{
+		{load: true, small: true, compactLoad: true, disk: []DiskFault{f}, want: events.WriteFailed("").Event()},
 		{small: true},
 	}
 }

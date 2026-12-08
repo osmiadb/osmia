@@ -2115,6 +2115,11 @@ func newBlobsEnv(t *testing.T) *multiEnv {
 			e.execTenant(tn, step("INSERT INTO blobs (id, body) VALUES (?, ?)", i64(int64(r+1)), types.StringValue(payload)))
 		}
 	}
+	for _, sh := range e.shards {
+		if err := sh.machine.Checkpoint(); err != nil {
+			t.Fatalf("checkpoint %s before baseline: %v", sh.id, err)
+		}
+	}
 	return e
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 // diskFaultsBuilt says whether this build can inject the faults of the disk.
@@ -36,7 +37,10 @@ func faultDisk(disk vfs.FS, faults []DiskFault, injected func(), after func(what
 		return nil, err
 	}
 	kv.SetBreakHook(in.broke)
+	columnar.SetBreakHook(in.broke)
+	stream.SetBreakHook(in.broke)
 	columnar.SetWriterHook(watchWriter)
+	stream.SetStepHook(watchStreamStep)
 	return vfs.NewFault(disk, in.inject), nil
 }
 
@@ -50,9 +54,9 @@ func newInjector(faults []DiskFault, injected func(), after func(what string)) (
 			return nil, fmt.Errorf("a fault of the disk has the class %q; the classes are %s, %s, and %s", f.Op, DiskWrite, DiskSync, DiskRead)
 		}
 		switch f.Step {
-		case "", StepFlush, StepMerge, StepColumnarFlush:
+		case "", StepFlush, StepMerge, StepColumnarFlush, StepColumnarMerge, StepColumnarRewrite, StepStreamCompact:
 		default:
-			return nil, fmt.Errorf("a fault of the disk waits for the step %q; the steps are %s, %s, and %s", f.Step, StepFlush, StepMerge, StepColumnarFlush)
+			return nil, fmt.Errorf("a fault of the disk waits for the step %q; the steps are %s, %s, %s, %s, %s, and %s", f.Step, StepFlush, StepMerge, StepColumnarFlush, StepColumnarMerge, StepColumnarRewrite, StepStreamCompact)
 		}
 		in.classes = append(in.classes, c)
 	}
@@ -129,19 +133,35 @@ func (e *faultError) Unwrap() error { return e.errno }
 func (in *injector) inject(class vfs.Class, path string) error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	root, isEngine := engineRoot(path)
-	changes := class != vfs.ClassRead && isEngine
+	root, kind, isStore := storeRoot(path)
+	isEngine := isStore && kind == engineDir
+	changes := class != vfs.ClassRead && isStore
 	for i, f := range in.faults {
 		if class != in.classes[i] || !strings.Contains(filepath.Base(path), f.File) {
 			continue
 		}
-		switch {
-		case f.Step == StepColumnarFlush:
+		switch f.Step {
+		case StepColumnarFlush:
 			if writerKind(path) != "flush" {
 				continue
 			}
-		case f.Step != "" && (!isEngine || !stepIs(f.Step, stepNow())):
-			continue
+		case StepColumnarMerge:
+			if writerKind(path) != "merge" {
+				continue
+			}
+		case StepColumnarRewrite:
+			if writerKind(path) != "rewrite" {
+				continue
+			}
+		case StepStreamCompact:
+			if streamStepKind(path) != "compact" {
+				continue
+			}
+		case "":
+		default:
+			if !isEngine || !stepIs(f.Step, stepNow()) {
+				continue
+			}
 		}
 		if f.Served && !served.Load() {
 			continue
@@ -242,6 +262,23 @@ func writerKind(path string) string {
 	return ""
 }
 
+// streamSteps holds the kind of the step of each temporary file that the
+// Stream Store of this process started to write, by its path.
+var streamSteps sync.Map
+
+// watchStreamStep keeps the kind of the step of the temporary file at path.
+// It is the hook of the steps of the Stream Store of the process.
+func watchStreamStep(path, kind string) { streamSteps.Store(path, kind) }
+
+// streamStepKind returns the kind of the step that writes the file at path,
+// or "" for another file.
+func streamStepKind(path string) string {
+	if k, ok := streamSteps.Load(path); ok {
+		return k.(string)
+	}
+	return ""
+}
+
 // stepNow returns the kind of the step of the storage engine that runs now,
 // or "".
 func stepNow() string {
@@ -261,17 +298,4 @@ func stepIs(want, kind string) bool {
 		return kind == "level0_merge" || kind == "push_down"
 	}
 	return false
-}
-
-// engineRoot returns the root directory of the storage engine store containing
-// path (up through the engineDir segment), and false if path is not inside
-// a storage engine directory.
-func engineRoot(path string) (string, bool) {
-	sep := string(filepath.Separator)
-	mark := sep + engineDir + sep
-	i := strings.LastIndex(path, mark)
-	if i < 0 {
-		return "", false
-	}
-	return path[:i+len(sep)+len(engineDir)], true
 }

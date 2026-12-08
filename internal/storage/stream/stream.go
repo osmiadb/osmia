@@ -193,6 +193,11 @@ type Store struct {
 	// takes mu after it.
 	reclaiming sync.Mutex
 
+	// gate drains in-flight disk mutations before a break fires breakRuns and
+	// prevents any disk-changing VFS call from reaching disk after a break.
+	// Lock hierarchy: Store.mu -> gate.mu (never the reverse).
+	gate diskGate
+
 	// mu guards the fields below.
 	mu sync.Mutex
 	// streams holds the streams that have a position and that Delete did
@@ -379,6 +384,7 @@ func Open(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, opts Options) (*
 		}
 		s.streams[id] = &stream{id: id, dir: filepath.Join(dir, formatNumber(id)), end: root.End, deleted: *root.Deleted.Clone()}
 	}
+	s.gate.init()
 	return s, nil
 }
 
@@ -542,12 +548,79 @@ func (s *Store) check() error {
 	return s.broken
 }
 
+// diskGate gates post-Open disk-mutating VFS operations and drains in-flight
+// operations before firing breakRuns on the first store failure. Callers must
+// never acquire Store.mu or call failLocked while inside begin/end.
+type diskGate struct {
+	mu       sync.Mutex
+	cond     sync.Cond
+	err      error
+	changes  int
+	breaking bool
+}
+
+func (g *diskGate) init() {
+	g.cond.L = &g.mu
+}
+
+func (g *diskGate) begin() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for g.breaking {
+		g.cond.Wait()
+	}
+	if g.err != nil {
+		return g.err
+	}
+	g.changes++
+	return nil
+}
+
+func (g *diskGate) end() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.changes--
+	if g.changes == 0 {
+		g.cond.Broadcast()
+	}
+}
+
+func (g *diskGate) run(fn func() error) error {
+	if err := g.begin(); err != nil {
+		return err
+	}
+	err := fn()
+	g.end()
+	return err
+}
+
+func (g *diskGate) fail(err error) error {
+	g.mu.Lock()
+	for g.breaking {
+		g.cond.Wait()
+	}
+	if g.err != nil {
+		first := g.err
+		g.mu.Unlock()
+		return first
+	}
+	g.breaking = true
+	for g.changes > 0 {
+		g.cond.Wait()
+	}
+	g.err, g.breaking = err, false
+	g.cond.Broadcast()
+	g.mu.Unlock()
+	breakRuns(err)
+	return err
+}
+
 // failLocked breaks the store with err, unless it broke before, and returns
 // the error that broke it. The caller holds mu.
 func (s *Store) failLocked(err error) error {
+	first := s.gate.fail(err)
 	if s.broken == nil {
-		s.broken = err
-		breakRuns(err)
+		s.broken = first
 	}
 	return s.broken
 }
@@ -617,7 +690,10 @@ func (s *Store) Append(id, position uint64, events [][]byte) (err error) {
 		for i, ev := range events[:n] {
 			buf = appendRecord(buf, st.end+uint64(i), ev)
 		}
-		if _, err := seg.w.WriteAt(buf, seg.file.size); err != nil {
+		if err := s.gate.run(func() error {
+			_, werr := seg.w.WriteAt(buf, seg.file.size)
+			return werr
+		}); err != nil {
 			return s.failLocked(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, st.end, diskerr.WriteFailed(err)))
 		}
 		off := seg.file.size
@@ -645,7 +721,7 @@ func (s *Store) moveDropped(dir string) error {
 			continue
 		}
 		moved := dir + "." + formatNumber(uint64(d.dropLSN))
-		if err := s.fs.Rename(dir, moved); err != nil {
+		if err := s.gate.run(func() error { return s.fs.Rename(dir, moved) }); err != nil {
 			return err
 		}
 		d.dir = moved
@@ -656,7 +732,7 @@ func (s *Store) moveDropped(dir string) error {
 				}
 			}
 		}
-		return syncDir(s.fs, s.dir)
+		return s.gate.run(func() error { return syncDir(s.fs, s.dir) })
 	}
 	return nil
 }
@@ -698,21 +774,28 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 		}
 	}
 	if !st.dirExists {
-		if err := s.fs.Mkdir(st.dir); err != nil {
+		if err := s.gate.run(func() error { return s.fs.Mkdir(st.dir) }); err != nil {
 			return nil, err
 		}
 		st.dirExists = true
 		s.rootDirty = true
 	}
 	seg := &segment{first: st.end, end: st.end, file: &segFile{path: filepath.Join(st.dir, segmentName(st.end, 0))}}
-	f, err := s.fs.Create(seg.file.path)
-	if err != nil {
+	var f vfs.File
+	if err := s.gate.run(func() error {
+		var cerr error
+		f, cerr = s.fs.Create(seg.file.path)
+		return cerr
+	}); err != nil {
 		return nil, err
 	}
 	seg.w = f
 	st.segments = append(st.segments, seg)
 	st.dirDirty = true
-	if _, err := f.WriteAt(appendSegmentHeader(nil, segmentHeader{}), 0); err != nil {
+	if err := s.gate.run(func() error {
+		_, werr := f.WriteAt(appendSegmentHeader(nil, segmentHeader{}), 0)
+		return werr
+	}); err != nil {
 		return nil, err
 	}
 	seg.file.size = segmentHeaderSize
@@ -866,7 +949,7 @@ func (s *Store) sync() error {
 	for _, st := range all {
 		for i, seg := range st.segments {
 			if seg.dirty {
-				if err := seg.w.Sync(); err != nil {
+				if err := s.gate.run(seg.w.Sync); err != nil {
 					return err
 				}
 				seg.dirty = false
@@ -881,14 +964,14 @@ func (s *Store) sync() error {
 	}
 	for _, st := range all {
 		if st.dirDirty {
-			if err := syncDir(s.fs, st.dir); err != nil {
+			if err := s.gate.run(func() error { return syncDir(s.fs, st.dir) }); err != nil {
 				return err
 			}
 			st.dirDirty = false
 		}
 	}
 	if s.rootDirty {
-		if err := syncDir(s.fs, s.dir); err != nil {
+		if err := s.gate.run(func() error { return syncDir(s.fs, s.dir) }); err != nil {
 			return err
 		}
 		s.rootDirty = false

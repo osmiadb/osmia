@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -119,6 +120,20 @@ type serverLife struct {
 	// the life starts, as engineFlip changes a file of the storage engine.
 	// It needs restore.
 	columnarFlip *Flip
+	// streamFlip changes one bit of a segment file of the Stream Store before
+	// the life starts. streamReadFlip changes one ASCII payload bit of a live
+	// event in keepStream after the server starts, exercising ReadPosition
+	// checksum verification. Both need restore.
+	streamFlip     *Flip
+	streamReadFlip *Flip
+	// compactLoad uses newCrashTxLoad instead of the full txLoad so store
+	// fault lives stay fast and deterministic. compactStream drives the c_work
+	// consumer to ACK 2 of 3 deliveries on segment 0 and trigger <50%
+	// compaction. streamSeed emits a unique payload event into keepStream
+	// after the workers finish.
+	compactLoad   bool
+	compactStream bool
+	streamSeed    bool
 	// partRows makes a life with load send the batch txLoad.partRows after
 	// the workers, so that its stop leaves rows of an Append-Only table in a
 	// part of the Columnar Store.
@@ -241,7 +256,7 @@ func runServerFault(ctx context.Context, root string, run serverRun) (*Result, i
 		return nil, 0, fmt.Errorf("run the seed %s on a server, kept in %s: %w", run.seed, dir, err)
 	}
 	injected := res.Killed + jumps
-	for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError, SceneEngineByteChanged, SceneColumnarByteChanged, SceneCutInRequest, SceneCutAfterCommit} {
+	for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError, SceneEngineByteChanged, SceneColumnarByteChanged, SceneStreamByteChanged, SceneCutInRequest, SceneCutAfterCommit} {
 		injected += int(res.Scenes[name])
 	}
 	if len(res.Violations) == 0 {
@@ -282,6 +297,8 @@ type serverLives struct {
 	logLines []LogLine
 	// killed says that a kill ended the life before.
 	killed bool
+	// liveChanged holds an in-life file bit-flip applied after server_started.
+	liveChanged *engineChange
 }
 
 // reads returns the reads of the life life after the load. After a kill, a
@@ -301,8 +318,12 @@ func (l *serverLives) driver() int { return len(l.plan.workers) }
 
 // newServerLives returns the lives of run in the directory dir.
 func newServerLives(run serverRun, dir string) (*serverLives, error) {
+	plan := newTxLoad(run.seed)
+	if len(run.lives) > 0 && run.lives[0].compactLoad {
+		plan = newCrashTxLoad(run.seed)
+	}
 	l := &serverLives{
-		run: run, dir: dir, dataDir: filepath.Join(dir, "data"), plan: newTxLoad(run.seed), rec: &recorder{},
+		run: run, dir: dir, dataDir: filepath.Join(dir, "data"), plan: plan, rec: &recorder{},
 		long:   testport.Enabled && run.seed.Rand(streamLongBatches).IntN(longBatchesOneIn) == 0,
 		scenes: Scenes{},
 	}
@@ -366,10 +387,23 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			changed, flipped = &c, &c.change
 			res.Scenes[SceneColumnarByteChanged]++
 		}
+		if life.streamFlip != nil {
+			c, err := flipStream(filepath.Join(l.dataDir, serverShardsDir), *life.streamFlip)
+			if err != nil {
+				return 0, fmt.Errorf("change a bit of a segment of the stream store before life %d: %w", i, err)
+			}
+			changed, flipped = &c, &c.change
+			res.Scenes[SceneStreamByteChanged]++
+		}
+		l.liveChanged = nil
 		stop, trace, made, err := l.life(ctx, i, life)
 		res.History, res.Consumes = l.rec.history(), l.rec.consumeHistory()
 		if err != nil {
 			return 0, fmt.Errorf("life %d: %w", i, err)
+		}
+		if l.liveChanged != nil {
+			changed, flipped = l.liveChanged, &l.liveChanged.change
+			res.Scenes[SceneStreamByteChanged]++
 		}
 		l.logLines = append(l.logLines, stop.Lines...)
 		jumps += made
@@ -388,6 +422,9 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		res.Violations = append(res.Violations, sv...)
 		if len(sv) == 0 && stop.Stopped {
 			for _, name := range stopScenes(Life{Want: want, Disk: life.disk, Flip: life.flip}) {
+				res.Scenes[name]++
+			}
+			for _, name := range storeStopScenes(want, life.disk) {
 				res.Scenes[name]++
 			}
 		}
@@ -430,6 +467,9 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 				case f.Kill && f.Step == StepColumnarFlush:
 					res.Scenes[SceneKillInMemPartFlush]++
 				}
+			}
+			for _, name := range storeKillScenes(life.disk) {
+				res.Scenes[name]++
 			}
 		}
 		if i == 0 {
@@ -528,8 +568,18 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 			jumps, loadErr = l.load(ctx, p, life, injected)
 		}
 	case life.want == "":
-		loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.reads(i), l.rec)
-		if loadErr == nil && (life.engineFlip != nil || life.columnarFlip != nil) {
+		if life.streamReadFlip != nil {
+			c, ferr := flipStreamValue(filepath.Join(l.dataDir, serverShardsDir), *life.streamReadFlip)
+			if ferr != nil {
+				loadErr = fmt.Errorf("change a bit of an event payload in a stream segment during life %d: %w", i, ferr)
+			} else {
+				l.liveChanged = &c
+			}
+		}
+		if loadErr == nil {
+			loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.reads(i), l.rec)
+		}
+		if loadErr == nil && (life.engineFlip != nil || life.columnarFlip != nil || life.streamFlip != nil || life.streamReadFlip != nil) {
 			// A changed bit that no request of the life read can land in the
 			// stop that SIGTERM begins: the checkpoint of that stop writes
 			// each shard that an entry of the life changed, and a step after
@@ -741,14 +791,35 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 	if life.cut != cutNone {
 		workers = l.plan.withCuts(l.run.seed, life.cut)
 	}
-	if err := runLoadWorkers(ctx, p.addr, 0, workers, l.run.seed, l.rec, forward); err != nil {
-		return 0, err
+	if life.compactLoad {
+		if err := runTxWorkers(ctx, p.addr, 0, workers, l.rec); err != nil {
+			return 0, err
+		}
+	} else {
+		if err := runLoadWorkers(ctx, p.addr, 0, workers, l.run.seed, l.rec, forward); err != nil {
+			return 0, err
+		}
 	}
 	if life.cut != cutNone && !cutLanded(l.rec.history(), life.cut) {
 		if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{cutFiller(l.fillers, life.cut)}, l.rec); err != nil {
 			return 0, err
 		}
 		l.fillers++
+	}
+	if life.streamSeed && !l.exited(p) {
+		if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{streamSeedOp()}, l.rec); err != nil {
+			return 0, err
+		}
+	}
+	if life.compactStream && !l.exited(p) {
+		if err := driveCompactStreamConsumer(ctx, p.addr, 0, l.driver()+1, l.rec); err != nil {
+			return 0, err
+		}
+		if !l.exited(p) {
+			if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{streamCompactCheckpointOp(0)}, l.rec); err != nil {
+				return 0, err
+			}
+		}
 	}
 	if life.partRows {
 		if err := l.sendPartRows(ctx, p); err != nil {
@@ -758,7 +829,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 	if !fault {
 		return 0, nil
 	}
-	return 0, l.fill(ctx, p, injected)
+	return 0, l.fill(ctx, p, life, injected)
 }
 
 // sendPartRows sends the batch txLoad.partRows to the server process p,
@@ -788,7 +859,7 @@ func (l *serverLives) sendPartRows(ctx context.Context, p *serverProcess) error 
 // the kill. So fill learns of a kill from the harness or from the file,
 // which come before the kill, and sends no batch to a process that a kill
 // ended.
-func (l *serverLives) fill(ctx context.Context, p *serverProcess, injected string) error {
+func (l *serverLives) fill(ctx context.Context, p *serverProcess, life serverLife, injected string) error {
 	c, err := newServerClient(p.addr, EntryGRPC)
 	if err != nil {
 		return err
@@ -810,11 +881,100 @@ func (l *serverLives) fill(ctx context.Context, p *serverProcess, injected strin
 		if i == fillerLimit {
 			return fmt.Errorf("the fault of the life did not land after %d batches after the workers of the load", fillerLimit)
 		}
-		if _, _, _, err := c.sendOp(ctx, 0, l.driver(), fillerOp(l.fillers), l.rec); err != nil {
+		if _, _, _, err := c.sendOp(ctx, 0, l.driver(), l.fillerOpFor(life, l.fillers), l.rec); err != nil {
 			return err
 		}
 		l.fillers++
 	}
+}
+
+// fillerOpFor returns a targeted filler batch for store-specific disk faults
+// so background merges, rewrites, and stream writes/compactions always land
+// quickly without hitting fillerLimit.
+func (l *serverLives) fillerOpFor(life serverLife, i int) txOp {
+	for _, f := range life.disk {
+		switch f.Step {
+		case StepColumnarMerge:
+			at := aoDays[0].Add(time.Duration(i+1) * time.Millisecond)
+			return txOp{
+				method: MethodExecuteTx,
+				steps: []Step{
+					{
+						SQL:    "INSERT INTO " + aoTable + " (at, k, x, w, note) VALUES (?, ?, 1.0, ?, NULL)",
+						Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(i)), StringValue(strings.Repeat("m", 2400))},
+					},
+					markerStep(fillerMarkers + int64(i)),
+				},
+			}
+		case StepColumnarRewrite:
+			tn0 := l.plan.tenants[0]
+			ao := newAppendLoad(l.plan.tenants)
+			at := tnaoTimes[0].Add(time.Duration(i+1) * time.Millisecond)
+			switch i % 4 {
+			case 0:
+				return txOp{
+					method: MethodExecuteTx,
+					tenant: ao.tenants[0],
+					steps: []Step{
+						{
+							SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.0, ?, NULL)",
+							Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(i)), StringValue(strings.Repeat("r", 1500))},
+						},
+						markerStepIn(ao.tenants[0], fillerMarkers+int64(i)),
+					},
+				}
+			case 1:
+				return txOp{
+					method: MethodExecuteTx,
+					tenant: ao.tenants[1],
+					steps: []Step{
+						{
+							SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.0, ?, NULL)",
+							Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(i)), StringValue(strings.Repeat("r", 1500))},
+						},
+						markerStepIn(ao.tenants[1], fillerMarkers+int64(i)),
+					},
+				}
+			case 2:
+				return txOp{
+					method: MethodExecuteTx,
+					tenant: tn0,
+					steps: []Step{
+						{
+							SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.0, ?, NULL)",
+							Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(i)), StringValue(strings.Repeat("r", 1500))},
+						},
+						markerStepIn(tn0, fillerMarkers+int64(i)),
+					},
+				}
+			default:
+				return txOp{
+					method: MethodExecuteTx,
+					tenant: ao.tenants[0],
+					steps: []Step{
+						{SQL: "PURGE TENANT ?", Params: []Value{StringValue(ao.tenants[0])}},
+						markerStepIn(ao.tenants[0], fillerMarkers+int64(i)),
+					},
+				}
+			}
+		case StepStreamCompact:
+			return streamCompactCheckpointOp(i + 1)
+		}
+		if f.Step == "" && f.File == ".seg" {
+			m := fillerMarkers + int64(i)
+			return txOp{
+				method: MethodExecuteTx,
+				steps: []Step{
+					{
+						SQL:    "EMIT INTO " + keepStream + " TYPE ? PAYLOAD ?",
+						Params: []Value{StringValue(eventTypes[0]), BytesValue([]byte(eventTag(m, 0) + strings.Repeat("s", 1600)))},
+					},
+					markerStep(m),
+				},
+			}
+		}
+	}
+	return fillerOp(i)
 }
 
 // exited reports whether the life sees that the server process p exited.

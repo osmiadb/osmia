@@ -565,3 +565,30 @@ func TestRunFaultsReportsADLQOverItsMaxSize(t *testing.T) {
 func TestRunFaultsReportsAPurgeThatKeepsTheStateOfTheConsumers(t *testing.T) {
 	runDefectOf(t, "purge_keeps_consumer_state", ofInvariant("TN-2"), harness.Size{ClockJumps: 6}, serverClockJumps)
 }
+
+// TestRunFaultsReportsStreamReadSkipsChecksums flips one bit inside an event
+// payload in a segment file of the Stream Store after startup while the defect
+// skips CRC-32C verification on ReadPosition. The read then succeeds with the
+// corrupted payload instead of stopping with data_corrupted, and the check of
+// the changed engine reports SE-6.
+func TestRunFaultsReportsStreamReadSkipsChecksums(t *testing.T) {
+	runDefectOf(t, "stream_read_skips_checksums", ofInvariant("SE-6"), harness.Size{Corruptions: 2}, "event payload in a segment of the Stream Store")
+}
+
+// TestRunFaultsReportsSyncFromDiffSkipsDroppedSpans runs server crash points
+// with a defect of CatalogSyncer.syncFromDiff that skips deleting dropped
+// table, column, index, stream, and consumer spans. At a Meta-ahead checkpoint
+// boundary (cur < baseVersion), post-restart Probe 1 detects the leftover
+// dropped stream state on shard_0 and reports SH-3.
+func TestRunFaultsReportsSyncFromDiffSkipsDroppedSpans(t *testing.T) {
+	runDefectOf(t, "sync_from_diff_skips_dropped_spans", ofInvariant("SH-3"), harness.Size{CrashPoints: 1}, "batches on a server")
+}
+
+// TestRunFaultsReportsConsumerColdStartIgnoresInflight runs server crash points
+// with a defect of consumerTransitions that ignores cold-start in-flight
+// deliveries (!st.Loaded && ShardInflightCount > 0). At crash boundaries where
+// c_work holds an unacked delivery, post-restart Probe 4 detects that advancing
+// the clock fails to expire and redeliver the delivery and reports EV-2.
+func TestRunFaultsReportsConsumerColdStartIgnoresInflight(t *testing.T) {
+	runDefectOf(t, "consumer_cold_start_ignores_inflight", ofInvariant("EV-2"), harness.Size{CrashPoints: 1}, "batches on a server")
+}

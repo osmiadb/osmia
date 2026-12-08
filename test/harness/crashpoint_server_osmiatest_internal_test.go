@@ -148,16 +148,22 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	uncached := &serverScenario{
 		disk:              sc.disk,
 		rec:               sc.rec,
+		consumeMarks:      sc.consumeMarks,
+		tenants:           sc.tenants,
 		commits:           sc.commits,
 		commitsByShard:    sc.commitsByShard,
 		frames:            sc.frames,
 		shardIDs:          sc.shardIDs,
 		replaysByShard:    sc.replaysByShard,
 		leaderTimeByShard: sc.leaderTimeByShard,
+		maxLeaderByShard:  sc.maxLeaderByShard,
 		histCache:         make(map[histMemoKey]*histMemoEntry),
 		stateCache:        make(map[crashLSNs]*stateMemoEntry),
 		noShardCache:      true,
+		noUniqueCache:     true,
+		skipProbes:        true,
 	}
+	sc.skipProbes = true
 
 	totalPoints := len(sc.disk.Ops()) + 1
 	var sampled []int
@@ -251,6 +257,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	sh4Cached := &serverScenario{
 		disk:              sc.disk,
 		rec:               sc.rec,
+		consumeMarks:      sc.consumeMarks,
 		commits:           sc.commits,
 		commitsByShard:    badCommitsByShard,
 		frames:            sc.frames,
@@ -260,10 +267,12 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		histCache:         make(map[histMemoKey]*histMemoEntry),
 		stateCache:        make(map[crashLSNs]*stateMemoEntry),
 		shardCache:        make(map[shardCrashKey]*shardCrashEntry),
+		skipProbes:        true,
 	}
 	sh4Uncached := &serverScenario{
 		disk:              sc.disk,
 		rec:               sc.rec,
+		consumeMarks:      sc.consumeMarks,
 		commits:           sc.commits,
 		commitsByShard:    badCommitsByShard,
 		frames:            sc.frames,
@@ -273,6 +282,8 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		histCache:         make(map[histMemoKey]*histMemoEntry),
 		stateCache:        make(map[crashLSNs]*stateMemoEntry),
 		noShardCache:      true,
+		noUniqueCache:     true,
+		skipProbes:        true,
 	}
 	gotSH4Vs, gotSH4Scenes, err := checkServerCrash(t.Context(), sh4Cached, lastB, keepFate)
 	if err != nil {
@@ -379,5 +390,120 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	}
 	if !slices.Equal(postSH4Vs, wantSH4Vs) {
 		t.Fatalf("cached violations mutated after parallel workers:\ngot:  %v\nwant: %v", postSH4Vs, wantSH4Vs)
+	}
+}
+
+func TestHashNodeDiskAndCriticalFates(t *testing.T) {
+	shardIDs := node.AllShardIDs()
+	a := vfs.NewMem()
+	b := vfs.NewMem()
+	for _, m := range []*vfs.Mem{a, b} {
+		if err := vfs.MkdirAll(m, filepath.Join(crashDataDir, serverWALDir)); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeMem(m, filepath.Join(crashDataDir, serverWALDir, "000001.wal"), []byte("wal-bytes")); err != nil {
+			t.Fatal(err)
+		}
+		s0 := node.ShardDir(crashDataDir, shardIDs[1])
+		if err := vfs.MkdirAll(m, s0); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeMem(m, filepath.Join(s0, "state"), []byte("s0")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	da, _, _, okA := hashNodeDisk(a, shardIDs)
+	db, _, _, okB := hashNodeDisk(b, shardIDs)
+	if !okA || !okB || da != db {
+		t.Fatalf("identical disks differed: ok=(%v,%v) da=%x db=%x", okA, okB, da, db)
+	}
+	// Mutating WAL or any shard dir must change the digest.
+	if err := writeMem(b, filepath.Join(crashDataDir, serverWALDir, "000002.wal"), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	db2, _, _, okB2 := hashNodeDisk(b, shardIDs)
+	if !okB2 || db2 == da {
+		t.Fatalf("WAL change did not change nodeDiskDigest: %x", db2)
+	}
+
+	// Verify critical boundary detection and 4-fate expansion.
+	criticalOps := []vfs.Op{
+		{Kind: vfs.OpWrite, Path: "/data/shards/meta/tables/0001.manifest.tmp"},
+		{Kind: vfs.OpWrite, Path: "/data/shards/shard_0/streams/1/000000.seg.tmp"},
+		{Kind: vfs.OpWrite, Path: "/data/shards/shard_1/columnar/p1.cpart.tmp"},
+		{Kind: vfs.OpRename, Path: "/a", NewPath: "/b"},
+		{Kind: vfs.OpRemove, Path: "/data/wal/000001.wal"},
+	}
+	for i, op := range criticalOps {
+		if !isCriticalCrashOp(op) {
+			t.Errorf("criticalOps[%d] (%v) not marked critical", i, op)
+		}
+		if got := fatesAt(Seed(1), criticalOps, i+1); len(got) != 4 {
+			t.Errorf("fatesAt(critical %d) returned %d fates, want 4", i, len(got))
+		}
+	}
+	normalOps := []vfs.Op{
+		{Kind: vfs.OpWrite, Path: "/data/wal/000001.wal"},
+		{Kind: vfs.OpSync, Path: "/data/wal/000001.wal"},
+	}
+	for i, op := range normalOps {
+		if isCriticalCrashOp(op) {
+			t.Errorf("normalOps[%d] (%v) unexpectedly marked critical", i, op)
+		}
+		if got := fatesAt(Seed(1), normalOps, i+1); len(got) != 1 {
+			t.Errorf("fatesAt(normal %d) returned %d fates, want 1", i, len(got))
+		}
+	}
+}
+
+func TestNodeResumptionProbesExerciseAllFiveProbes(t *testing.T) {
+	sc, stopped, err := recordServerScenario(t.Context(), t.TempDir(), Seed(4), nil)
+	if err != nil || len(stopped) > 0 {
+		t.Fatalf("recordServerScenario: stopped=%v err=%v", stopped, err)
+	}
+	ops := sc.disk.Ops()
+	keepFate := crashFate{name: "keep", crash: func() vfs.Crash { return vfs.KeepUnsynced }}
+	loseFate := crashFate{name: "lose", crash: func() vfs.Crash { return vfs.LoseUnsynced }}
+
+	// Scan key boundaries across the scenario to check all 5 probes.
+	var totalStats probeStats
+	checked := 0
+	for b := 0; b <= len(ops); b++ {
+		if b != 0 && b != len(ops) && (b == 0 || !isCriticalCrashOp(ops[b-1])) {
+			continue
+		}
+		for _, f := range []crashFate{loseFate, keepFate} {
+			vs, _, cerr := checkServerCrash(t.Context(), sc, b, f)
+			if cerr != nil {
+				t.Fatalf("checkServerCrash(%d, %s): %v", b, f.name, cerr)
+			}
+			for _, v := range vs {
+				t.Errorf("boundary %d (%s): %v", b, f.name, v)
+			}
+			checked++
+		}
+	}
+	sc.uniqueMu.Lock()
+	uniqueCount := len(sc.uniqueCache)
+	for _, u := range sc.uniqueCache {
+		totalStats.runs += u.stats.runs
+		totalStats.metaAheadRuns += u.stats.metaAheadRuns
+		totalStats.scheduledPromoted += u.stats.scheduledPromoted
+		totalStats.consumerRedeliver += u.stats.consumerRedeliver
+		totalStats.threeStoreRechkpts += u.stats.threeStoreRechkpts
+	}
+	sc.uniqueMu.Unlock()
+	t.Logf("ops=%d checked=%d unique=%d stats=%+v", len(ops), checked, uniqueCount, totalStats)
+	if totalStats.metaAheadRuns == 0 {
+		t.Errorf("expected at least one Meta-ahead checkpoint boundary (cur < baseVersion), got 0")
+	}
+	if totalStats.scheduledPromoted == 0 {
+		t.Errorf("expected at least one scheduled event promotion in Probe 4, got 0")
+	}
+	if totalStats.consumerRedeliver == 0 {
+		t.Errorf("expected at least one consumer cold-start redelivery (DeliverCount >= 2) in Probe 4, got 0")
+	}
+	if totalStats.threeStoreRechkpts == 0 {
+		t.Errorf("expected at least one 3-store atomic Tx + re-checkpoint in Probe 5, got 0")
 	}
 }

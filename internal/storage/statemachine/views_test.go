@@ -623,132 +623,130 @@ func TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream(t *testing.T) {
 // steps and unlinks, and Stream <50% compactions and stream drops, including
 // under concurrent Apply.
 func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.T) {
-	fsys := vfs.NewMem()
-	m := openMachine(t, fsys, 120)
+	synctest.Test(t, func(t *testing.T) {
+		fsys := vfs.NewMem()
+		m := openMachine(t, fsys, 120)
 
-	// Build initial state with KV, multiple Stream segments, and Columnar rows.
-	t1 := t0.Add(time.Second)
-	t2 := t0.Add(2 * time.Second)
-	t3 := t0.Add(3 * time.Second)
-	applyAll(t, m,
-		entry{at: t0, mutations: []logentry.Mutation{
-			put("k/1", "v1"),
-			put("k/2", "v2"),
-			put("k/3", "v3"),
-			emit(1, 0, "a0", "a1", "a2", "a3", "a4", "a5"),
-			emit(2, 0, "b0", "b1"),
-			emit(3, 0, "c0", "c1"),
-			appendRows(7, "t1", 1, 1),
-			appendRows(7, "t2", 1, 2),
-		}},
-		entry{at: t1, mutations: []logentry.Mutation{
-			deleteEvents(1, 0, 3), // leaves 1 of 4 live in seg 0 -> <50% compactable at LSN 2
-			deleteEvents(2, 0, 2), // all positions deleted, stream not dropped
-			appendRows(7, "t1", 2, 3),
-		}},
-	)
-	want1 := digest(t, m)
-	v1 := view(t, m)
+		// Build initial state with KV, multiple Stream segments, and Columnar rows.
+		t1 := t0.Add(time.Second)
+		t2 := t0.Add(2 * time.Second)
+		t3 := t0.Add(3 * time.Second)
+		applyAll(t, m,
+			entry{at: t0, mutations: []logentry.Mutation{
+				put("k/1", "v1"),
+				put("k/2", "v2"),
+				put("k/3", "v3"),
+				emit(1, 0, "a0", "a1", "a2", "a3", "a4", "a5"),
+				emit(2, 0, "b0", "b1"),
+				emit(3, 0, "c0", "c1"),
+				appendRows(7, "t1", 1, 1),
+				appendRows(7, "t2", 1, 2),
+			}},
+			entry{at: t1, mutations: []logentry.Mutation{
+				deleteEvents(1, 0, 3), // leaves 1 of 4 live in seg 0 -> <50% compactable at LSN 2
+				deleteEvents(2, 0, 2), // all positions deleted, stream not dropped
+				appendRows(7, "t1", 2, 3),
+			}},
+		)
+		want1 := digest(t, m)
+		v1 := view(t, m)
 
-	if !v1.LeaderTime().Equal(t1) {
-		t.Fatalf("v1.LeaderTime() = %v, want %v", v1.LeaderTime(), t1)
-	}
-	got1, err := v1.Digest()
-	if err != nil {
-		t.Fatalf("v1.Digest before later mutations: %v", err)
-	}
-	if got1 != want1 {
-		t.Fatalf("v1.Digest = %s, want %s", got1, want1)
-	}
-
-	// Apply entry 3 (so v2 is at LSN 3 > compactLSN 2), pin v2, then mutate all
-	// 3 stores heavily: KV range delete, Columnar tenant delete + rewrite step +
-	// unlink, and Stream drop.
-	applyAll(t, m, entry{at: t2, mutations: []logentry.Mutation{
-		put("k/4", "v4"),
-		appendRows(7, "t2", 2, 4),
-	}})
-	want2 := digest(t, m)
-	v2 := view(t, m)
-	defer closeView(t, v2)
-
-	applyAll(t, m, entry{at: t3, mutations: []logentry.Mutation{
-		delRange("k/", "k/\xff"),
-		dropStream(3),
-		logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "t1"},
-		appendRows(7, "t2", 3, 5),
-	}})
-	if err := m.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint 1: %v", err)
-	}
-	for {
-		st, err := m.PlanColumnarStep()
+		if !v1.LeaderTime().Equal(t1) {
+			t.Fatalf("v1.LeaderTime() = %v, want %v", v1.LeaderTime(), t1)
+		}
+		got1, err := v1.Digest()
 		if err != nil {
-			t.Fatalf("PlanColumnarStep: %v", err)
+			t.Fatalf("v1.Digest before later mutations: %v", err)
 		}
-		if st == nil {
-			break
+		if got1 != want1 {
+			t.Fatalf("v1.Digest = %s, want %s", got1, want1)
 		}
-		if err := st.Run(); err != nil {
+
+		// Apply entry 3 (so v2 is at LSN 3 > compactLSN 2), pin v2, then mutate all
+		// 3 stores heavily: KV range delete, Columnar tenant delete + rewrite step +
+		// unlink, and Stream drop.
+		applyAll(t, m, entry{at: t2, mutations: []logentry.Mutation{
+			put("k/4", "v4"),
+			appendRows(7, "t2", 2, 4),
+		}})
+		want2 := digest(t, m)
+		v2 := view(t, m)
+		defer closeView(t, v2)
+
+		applyAll(t, m, entry{at: t3, mutations: []logentry.Mutation{
+			delRange("k/", "k/\xff"),
+			dropStream(3),
+			logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "t1"},
+			appendRows(7, "t2", 3, 5),
+		}})
+		checkpointAndWait(t, m)
+		for {
+			st, err := m.PlanColumnarStep()
+			if err != nil {
+				t.Fatalf("PlanColumnarStep: %v", err)
+			}
+			if st == nil {
+				break
+			}
+			if err := st.Run(); err != nil {
+				st.Release()
+				t.Fatalf("Step.Run: %v", err)
+			}
+			if err := m.CommitColumnarStep(st); err != nil {
+				st.Release()
+				t.Fatalf("CommitColumnarStep: %v", err)
+			}
 			st.Release()
-			t.Fatalf("Step.Run: %v", err)
 		}
-		if err := m.CommitColumnarStep(st); err != nil {
-			st.Release()
-			t.Fatalf("CommitColumnarStep: %v", err)
+		checkpointAndWait(t, m)
+
+		// Verify v1 still matches want1 before closing v1.
+		if d1, err := v1.Digest(); err != nil || d1 != want1 {
+			t.Fatalf("v1.Digest after mutations = %s, %v, want %s", d1, err, want1)
 		}
-		st.Release()
-	}
-	if err := m.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint 2: %v", err)
-	}
 
-	// Verify v1 still matches want1 before closing v1.
-	if d1, err := v1.Digest(); err != nil || d1 != want1 {
-		t.Fatalf("v1.Digest after mutations = %s, %v, want %s", d1, err, want1)
-	}
+		// Closing v1 raises minOpenViewLSN from 2 to 3 (> compactLSN 2), triggering
+		// actual <50% compaction of stream 1 seg 0 while v2 remains pinned!
+		closeView(t, v1)
+		segFiles, err := fsys.List("state/streams/00000000000000000001")
+		if err != nil {
+			t.Fatalf("List stream 1 dir: %v", err)
+		}
+		if !slices.Contains(segFiles, "00000000000000000000-00000001.seg") {
+			t.Fatalf("stream 1 segments = %v, want compacted generation 1 segment", segFiles)
+		}
 
-	// Closing v1 raises minOpenViewLSN from 2 to 3 (> compactLSN 2), triggering
-	// actual <50% compaction of stream 1 seg 0 while v2 remains pinned!
-	closeView(t, v1)
-	segFiles, err := fsys.List("state/streams/00000000000000000001")
-	if err != nil {
-		t.Fatalf("List stream 1 dir: %v", err)
-	}
-	if !slices.Contains(segFiles, "00000000000000000000-00000001.seg") {
-		t.Fatalf("stream 1 segments = %v, want compacted generation 1 segment", segFiles)
-	}
-
-	// v2 must still match want2 concurrently while later entries are applied.
-	err = testworkers.Start(3, func(i int) error {
-		if i == 0 {
-			for n := range 10 {
-				lsn := m.AppliedLSN() + 1
-				data, err := logentry.EncodeEntry(logentry.Entry{
-					LeaderTime: t3.Add(time.Duration(n+1) * time.Millisecond),
-					Mutations:  []logentry.Mutation{put("later/"+strconv.Itoa(n), "x")},
-				})
-				if err != nil {
-					return err
+		// v2 must still match want2 concurrently while later entries are applied.
+		err = testworkers.Start(3, func(i int) error {
+			if i == 0 {
+				for n := range 10 {
+					lsn := m.AppliedLSN() + 1
+					data, err := logentry.EncodeEntry(logentry.Entry{
+						LeaderTime: t3.Add(time.Duration(n+1) * time.Millisecond),
+						Mutations:  []logentry.Mutation{put("later/"+strconv.Itoa(n), "x")},
+					})
+					if err != nil {
+						return err
+					}
+					if err := m.Apply(lsn, data); err != nil {
+						return err
+					}
 				}
-				if err := m.Apply(lsn, data); err != nil {
-					return err
+				return nil
+			}
+			for range 5 {
+				d2, err := v2.Digest()
+				if err != nil {
+					return fmt.Errorf("v2.Digest: %w", err)
+				}
+				if d2 != want2 {
+					return fmt.Errorf("v2.Digest = %s, want %s", d2, want2)
 				}
 			}
 			return nil
+		}).Wait()
+		if err != nil {
+			t.Fatal(err)
 		}
-		for range 5 {
-			d2, err := v2.Digest()
-			if err != nil {
-				return fmt.Errorf("v2.Digest: %w", err)
-			}
-			if d2 != want2 {
-				return fmt.Errorf("v2.Digest = %s, want %s", d2, want2)
-			}
-		}
-		return nil
-	}).Wait()
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 }

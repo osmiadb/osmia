@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
@@ -278,64 +279,62 @@ func TestViewCloseStreamReclaimFailureCallsOnBroken(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var failing atomic.Bool
-			fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, path string) error {
-				if failing.Load() && class == vfs.ClassWrite && strings.HasPrefix(path, "state/streams/") && strings.HasSuffix(path, tc.suffix) {
-					return errDisk
+			synctest.Test(t, func(t *testing.T) {
+				var failing atomic.Bool
+				fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, path string) error {
+					if failing.Load() && class == vfs.ClassWrite && strings.HasPrefix(path, "state/streams/") && strings.HasSuffix(path, tc.suffix) {
+						return errDisk
+					}
+					return nil
+				})
+				var mu sync.Mutex
+				var broken []error
+				onBroken := func(err error) {
+					mu.Lock()
+					broken = append(broken, err)
+					mu.Unlock()
 				}
-				return nil
-			})
-			var mu sync.Mutex
-			var broken []error
-			onBroken := func(err error) {
+				// SegmentSize 120 holds 4 events of 2 bytes (32 + 4*18 = 104 <= 120),
+				// so 6 events span 2 segments; deleting 3 of 4 in seg 0 triggers <50%
+				// compaction, and deleting all 4 retires seg 0.
+				segSize := int64(120)
+				if tc.name == "retired segment unlink" {
+					segSize = smallSegments
+				}
+				m, err := statemachine.Open(fsys, "state", statemachine.Options{
+					Tables:            kv.Options{Clock: clock.Real{}, OnBroken: onBroken},
+					StreamSegmentSize: segSize,
+				})
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				defer func() { _ = m.Close() }()
+
+				if tc.name == "retired segment unlink" {
+					applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3")}})
+				} else {
+					applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3", "e4", "e5")}})
+				}
+				checkpointAndWait(t, m)
+
+				// Pin a View before the delete so Checkpoint 2 cannot reclaim seg 0.
+				v := view(t, m)
+				applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{tc.delete}})
+				checkpointAndWait(t, m)
+
+				// Arm the disk fault, then close the View to trigger Views.reclaim().
+				failing.Store(true)
+				closeErr := v.Close()
+				if !errors.Is(closeErr, errDisk) || !errors.Is(closeErr, diskerr.ErrWriteFailed) {
+					t.Fatalf("View.Close returned %v, want %v with ErrWriteFailed", closeErr, errDisk)
+				}
 				mu.Lock()
-				broken = append(broken, err)
+				got := append([]error(nil), broken...)
 				mu.Unlock()
-			}
-			// SegmentSize 120 holds 4 events of 2 bytes (32 + 4*18 = 104 <= 120),
-			// so 6 events span 2 segments; deleting 3 of 4 in seg 0 triggers <50%
-			// compaction, and deleting all 4 retires seg 0.
-			segSize := int64(120)
-			if tc.name == "retired segment unlink" {
-				segSize = smallSegments
-			}
-			m, err := statemachine.Open(fsys, "state", statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, OnBroken: onBroken},
-				StreamSegmentSize: segSize,
+				if len(got) != 1 || !errors.Is(got[0], errDisk) {
+					t.Fatalf("OnBroken calls = %v, want 1 call with %v", got, errDisk)
+				}
 			})
-			if err != nil {
-				t.Fatalf("Open: %v", err)
-			}
-			defer func() { _ = m.Close() }()
-
-			if tc.name == "retired segment unlink" {
-				applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3")}})
-			} else {
-				applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3", "e4", "e5")}})
-			}
-			if err := m.Checkpoint(); err != nil {
-				t.Fatalf("Checkpoint 1: %v", err)
-			}
-
-			// Pin a View before the delete so Checkpoint 2 cannot reclaim seg 0.
-			v := view(t, m)
-			applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{tc.delete}})
-			if err := m.Checkpoint(); err != nil {
-				t.Fatalf("Checkpoint 2: %v", err)
-			}
-
-			// Arm the disk fault, then close the View to trigger Views.reclaim().
-			failing.Store(true)
-			closeErr := v.Close()
-			if !errors.Is(closeErr, errDisk) || !errors.Is(closeErr, diskerr.ErrWriteFailed) {
-				t.Fatalf("View.Close returned %v, want %v with ErrWriteFailed", closeErr, errDisk)
-			}
-			mu.Lock()
-			got := append([]error(nil), broken...)
-			mu.Unlock()
-			if len(got) != 1 || !errors.Is(got[0], errDisk) {
-				t.Fatalf("OnBroken calls = %v, want 1 call with %v", got, errDisk)
-			}
 		})
 	}
 }

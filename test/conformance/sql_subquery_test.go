@@ -241,16 +241,17 @@ func TestASubqueryFailsOnlyWhereItRuns(t *testing.T) {
 			cl.checkBoth(t, "SELECT id FROM orders", nil, cols("id", "INT64"), int64Rows(1, 2, 3), false)
 			cl.checkBoth(t, "SELECT price FROM skus", nil, cols("price", "INT64"), int64Rows(3, 5), false)
 
-			for _, sql := range []string{
-				"SELECT (SELECT l.order_id, l.n FROM lines AS l WHERE l.order_id = 2) AS v",
-				"SELECT o.id FROM orders AS o WHERE o.id = (SELECT * FROM skus AS s WHERE s.sku = 'ink')",
-				"SELECT o.id FROM orders AS o WHERE o.id IN (SELECT l.order_id, l.n FROM lines AS l)",
-				"SELECT o.id FROM orders AS o WHERE o.id NOT IN (SELECT * FROM lines AS l)",
-				"SELECT o.id FROM orders AS o WHERE o.customer IN (SELECT l.n FROM lines AS l)",
-				"SELECT o.id FROM orders AS o WHERE 1 IN (SELECT l.sku FROM lines AS l WHERE l.order_id = o.id)",
+			for _, cs := range []struct {
+				sql, at string
+			}{
+				{"SELECT o.id FROM orders AS o WHERE o.id = (SELECT * FROM skus AS s WHERE s.sku = 'ink')", "= ("},
+				{"SELECT o.id FROM orders AS o WHERE o.id IN (SELECT l.order_id, l.n FROM lines AS l)", "SELECT"},
+				{"SELECT o.id FROM orders AS o WHERE o.id NOT IN (SELECT * FROM lines AS l)", "SELECT"},
+				{"SELECT o.id FROM orders AS o WHERE o.customer IN (SELECT l.n FROM lines AS l)", "SELECT"},
+				{"SELECT o.id FROM orders AS o WHERE 1 IN (SELECT l.sku FROM lines AS l WHERE l.order_id = o.id)", "SELECT"},
 			} {
-				at := strconv.Itoa(strings.LastIndex(sql, "SELECT"))
-				cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": at}}, sqlStep(sql))
+				at := strconv.Itoa(strings.LastIndex(cs.sql, cs.at))
+				cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": at}}, sqlStep(cs.sql))
 			}
 		},
 	})

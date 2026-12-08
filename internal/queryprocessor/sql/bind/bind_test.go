@@ -56,14 +56,22 @@ func (c oneTable) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, err
 }
 
 // bindIn binds sql with the catalog uses for the names that the statement
-// only uses, and reads for the others, and with the types of parameters.
-func bindIn(t *testing.T, sql string, uses, reads catalog.Reader, params ...types.Type) (Statement, error) {
+// only uses, and reads for the others.
+func bindIn(t *testing.T, sql string, uses, reads catalog.Reader) (Statement, error) {
+	t.Helper()
+	b, err := bindInBound(t, sql, uses, reads)
+	return b.Statement, err
+}
+
+// bindInBound binds sql and returns the full Bound result including inferred
+// parameter specs.
+func bindInBound(t *testing.T, sql string, uses, reads catalog.Reader) (Bound, error) {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	return Bind(p, Catalog{Uses: uses, Reads: reads}, Request{Params: params})
+	return Bind(p, Catalog{Uses: uses, Reads: reads}, Request{})
 }
 
 // reasonOf returns the reason of err, or the empty reason when err is no
@@ -75,24 +83,19 @@ func reasonOf(err error) reasons.Error {
 	return reasons.Error{}
 }
 
-// Bind takes the type of a parameter from the type that the request gives:
-// the same statement binds or fails by the type alone.
-func TestBindTakesTheTypesOfTheParametersFromTheRequest(t *testing.T) {
+// Bind infers parameter types strictly from static SQL and schema context.
+func TestBindInfersParameterTypesStatically(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
-	const sql = "SELECT id FROM t WHERE name = ?"
-	for _, c2 := range []struct {
-		typ  types.Type
-		want reasons.Error
-	}{
-		{typ: types.Of(types.String)},
-		{typ: types.Type{}},
-		{typ: types.Of(types.Int64), want: reasons.TypeMismatch},
-	} {
-		_, err := bindIn(t, sql, c, c, c2.typ)
-		if got := reasonOf(err); got != c2.want || (err == nil) != (c2.want == reasons.Error{}) {
-			t.Errorf("bind of %q with a parameter of the type %v: %v, want the reason %v", sql, c2.typ, err, c2.want)
-		}
+	b, err := bindInBound(t, "SELECT id FROM t WHERE name = ?", c, c)
+	if err != nil {
+		t.Fatalf("bind WHERE name = ?: %v", err)
+	}
+	if len(b.Params) != 1 || b.Params[0].Type.String() != "Nullable(STRING)" || b.Params[0].Exact {
+		t.Errorf("inferred params = %+v, want [Nullable(STRING) exact=false]", b.Params)
+	}
+	if _, err := bindIn(t, "SELECT ?", c, c); reasonOf(err) != reasons.TypeMismatch {
+		t.Errorf("bind SELECT ?: %v, want TYPE_MISMATCH", err)
 	}
 }
 
@@ -174,15 +177,14 @@ func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
 	}
 	var n int
 	for _, c := range []struct {
-		sql    string
-		table  *catalog.Table
-		tn     tenant.ID
-		params []types.Type
-		want   reasons.Error
+		sql   string
+		table *catalog.Table
+		tn    tenant.ID
+		want  reasons.Error
 	}{
 		{sql: "PURGE TENANT 'tenant_42'", table: items(t), tn: tn},
 		{sql: "PURGE TENANT 7", table: items(t), tn: tn},
-		{sql: "PURGE TENANT ?", table: items(t), tn: tn, params: []types.Type{types.Of(types.String)}},
+		{sql: "PURGE TENANT ?", table: items(t), tn: tn},
 		{sql: "PURGE TENANT FALSE", table: items(t), tn: tn, want: reasons.TypeMismatch},
 		{sql: "PURGE TENANT 'tenant_42'", table: items(t), want: reasons.InvalidRequest},
 	} {
@@ -191,7 +193,7 @@ func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
 		if perr != nil {
 			t.Fatalf("parse %q: %v", c.sql, perr)
 		}
-		s, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Params: c.params, Tenant: c.tn})
+		b, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Tenant: c.tn})
 		if reasonOf(err) != c.want || (err == nil) != (c.want == reasons.Error{}) {
 			t.Errorf("bind %q (tenant %q): %v, want the reason %v", c.sql, c.tn, err, c.want)
 			continue
@@ -199,7 +201,7 @@ func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if s.(*PurgeTenant).Tenant == nil {
+		if b.Statement.(*PurgeTenant).Tenant == nil {
 			t.Errorf("bind %q has no tenant ID", c.sql)
 		}
 	}
@@ -324,9 +326,8 @@ func TestOnlyTheNamesOfColumnsReserveTheUnderscorePrefix(t *testing.T) {
 	}
 }
 
-// Nominal types, SHARED tables, LINK definitions, multi-field projections, and
-// unnest column lists bind to UNIMPLEMENTED where this server does not build
-// them.
+// Nominal types, SHARED tables, LINK definitions, and multi-field projections
+// bind to UNIMPLEMENTED where this server does not build them.
 func TestBindRefusesUnbuiltTypeLinkSharedAndUnnestForms(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
@@ -339,12 +340,18 @@ func TestBindRefusesUnbuiltTypeLinkSharedAndUnnestForms(t *testing.T) {
 		"SELECT t.name.(a, b) FROM t",
 		"SELECT (STRUCT(1 AS a, 2 AS b)).(a, b) FROM t",
 		"SELECT CAST(id AS task_id) FROM t",
-		"SELECT u.id FROM unnest(ARRAY[1]) AS u(id INT64)",
-		"INSERT INTO t (id, name) SELECT u.id, u.name FROM unnest(ARRAY[]) AS u(id, name)",
 	} {
 		_, err := bindIn(t, sql, c, c)
 		if got := reasonOf(err); got != reasons.Unimplemented {
 			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT u.id FROM unnest(ARRAY[1]) AS u(id INT64)",
+		"INSERT INTO t (id, name) SELECT u.id, u.name FROM unnest(ARRAY[]) AS u(id, name)",
+	} {
+		if _, err := bindIn(t, sql, c, c); err != nil {
+			t.Errorf("bind %q: %v, want success", sql, err)
 		}
 	}
 }

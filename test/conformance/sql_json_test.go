@@ -275,9 +275,9 @@ func TestJSONErrors(t *testing.T) {
 				// json_remove of $ alone.
 				"SELECT json_remove(doc, '$') AS v FROM jdocs",
 				// The nesting of a built value.
-				"SELECT json_array(?) AS v",
-				"SELECT json_object('k', ?) AS v",
-				"SELECT json_set(JSON '{}', '$.a.b', ?) AS v",
+				"SELECT json_array(CAST(? AS JSON)) AS v",
+				"SELECT json_object('k', CAST(? AS JSON)) AS v",
+				"SELECT json_set(JSON '{}', '$.a.b', CAST(? AS JSON)) AS v",
 			} {
 				deep := jsonValue(strings.Repeat("[", 100) + strings.Repeat("]", 100))
 				var params []*osmiav1.Value
@@ -290,9 +290,9 @@ func TestJSONErrors(t *testing.T) {
 			big := stringValue(strings.Repeat("x", 11<<20))
 			sizeLimit := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "computed_value"}}
 			for _, sql := range []string{
-				"SELECT json_array(?, ?, ?) AS v",
-				"SELECT json_object('a', ?, 'b', ?, 'c', ?) AS v",
-				"SELECT json_set(json_object('a', ?, 'b', ?), '$.c', ?) AS v",
+				"SELECT json_array(CAST(? AS STRING), CAST(? AS STRING), CAST(? AS STRING)) AS v",
+				"SELECT json_object('a', CAST(? AS STRING), 'b', CAST(? AS STRING), 'c', CAST(? AS STRING)) AS v",
+				"SELECT json_set(json_object('a', CAST(? AS STRING), 'b', CAST(? AS STRING)), '$.c', CAST(? AS STRING)) AS v",
 			} {
 				cl.fails(t, sizeLimit, update, sqlStep(sql, big, big, big))
 			}

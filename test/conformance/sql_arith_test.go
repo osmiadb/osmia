@@ -215,7 +215,7 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE TABLE nums (id INT64, i Nullable(INT64), u Nullable(UINT64), d Nullable(DECIMAL(12, 2)), f Nullable(FLOAT64), "+
 				"ts Nullable(TIMESTAMP('Asia/Tokyo')), dt Nullable(DATE), iv Nullable(INTERVAL), PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO nums (id, i, u, d, f, ts, dt, iv) VALUES (1, 7, 7, 10.25, 2.5, '2026-01-15T09:00:00', '2026-01-15', '1 day'), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
-			const selectNums = "SELECT id, -i AS a, i * ? AS b, 2 * u AS c, d * 1.08 AS e, d * ? AS p, -d AS g, f / 2 AS h, ts + iv AS k, dt - iv AS m, iv * i AS n, abs(i - 10) AS o FROM nums ORDER BY id"
+			const selectNums = "SELECT id, -i AS a, i * CAST(? AS INT64) AS b, 2 * u AS c, d * 1.08 AS e, d * CAST(? AS DECIMAL(12, 1)) AS p, -d AS g, f / 2 AS h, ts + iv AS k, dt - iv AS m, iv * i AS n, abs(i - 10) AS o FROM nums ORDER BY id"
 			numsColumns := []*osmiav1.Column{
 				{Name: "id", Type: int64Type}, {Name: "a", Type: "Nullable(INT64)"}, {Name: "b", Type: "Nullable(INT64)"}, {Name: "c", Type: "Nullable(UINT64)"},
 				{Name: "e", Type: "Nullable(DECIMAL(38, 4))"}, {Name: "p", Type: "Nullable(DECIMAL(38, 3))"}, {Name: "g", Type: "Nullable(DECIMAL(12, 2))"},
@@ -366,7 +366,7 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				{"SELECT qty + CAST(1 AS UINT64) AS n FROM items", "+", nil},
 				{"SELECT 1.5 + 2 AS n", "+", nil},
 				{"SELECT qty * CAST(1 AS FLOAT64) AS n FROM items", "*", nil},
-				{"SELECT qty + ? AS n FROM items", "+", []*osmiav1.Value{decimalValue("1.5")}},
+				{"SELECT qty + ? AS n FROM items", "?", []*osmiav1.Value{decimalValue("1.5")}},
 				{"SELECT 1.5 % 1.0 AS n", "%", nil},
 				{"SELECT 1e0 % 2e0 AS n", "%", nil},
 				{"SELECT 'a' * 2 AS n", "*", nil},

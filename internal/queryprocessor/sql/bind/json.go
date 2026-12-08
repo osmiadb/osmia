@@ -79,6 +79,39 @@ func queryResult(found string, ok bool) readResult {
 	return r
 }
 
+// compileJSONParamPostfix compiles a postfix chain whose first operand is '?'
+// followed by '->' or '->>', inferring JSON for '?'.
+func (b *binder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
+	rules := make([]postfixRule, len(e.Steps))
+	for i := len(e.Steps) - 1; i >= 0; i-- {
+		rule, err := postfixRuleOf(e.Steps[i].Op)
+		if err != nil {
+			return nil, err
+		}
+		rules[i] = rule
+	}
+	first, err := b.compileAs(e.First, sc, expect{t: types.Of(types.JSON)})
+	if err != nil {
+		return nil, err
+	}
+	typ, from := first.typ, first.from
+	steps := make([]foldStep, len(e.Steps))
+	for i, s := range e.Steps {
+		if s.Op == syntax.OpField {
+			steps[i], typ, from, err = b.dot(typ, from, s, e.Depth, sc)
+		} else {
+			steps[i], typ, err = rules[i](b, typ, s, sc)
+			from = nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	x := folded(typ, first, steps)
+	x.from = from
+	return x, nil
+}
+
 // noJSON says why a value of the type t has no value of JSON, or returns
 // "" when it has one. A part without a type, such as the elements of
 // ARRAY[], has no value, so it needs none.
@@ -89,7 +122,7 @@ func noJSON(t types.Type) string {
 	case types.Array:
 		return noJSON(t.Elem())
 	case types.Map:
-		if k := t.Key().Kind(); k != 0 && k != types.String {
+		if k := t.Key().ValueType().Kind(); k != 0 && k != types.String {
 			return "only a Map with STRING keys has a value of JSON, an object"
 		}
 		return noJSON(t.Value())

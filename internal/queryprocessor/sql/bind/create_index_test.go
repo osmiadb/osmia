@@ -30,7 +30,8 @@ func TestCreateTableInlineIndexes(t *testing.T) {
 		if perr != nil {
 			t.Fatalf("parse %q: %v", sql, perr)
 		}
-		return Bind(p, cat, Request{})
+		b, err := Bind(p, cat, Request{})
+		return b.Statement, err
 	}
 
 	// Valid: scalar, Nullable, Array(STRING), generated column, and 2nd+ column of composite PK.
@@ -148,11 +149,11 @@ func TestFormOrAndFormNot(t *testing.T) {
 	if perr != nil {
 		t.Fatal(perr)
 	}
-	st, err := Bind(p, cat, Request{})
+	bound, err := Bind(p, cat, Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := st.(*Select).Where
+	w := bound.Statement.(*Select).Where
 	if w.Form != FormNot || len(w.Args) != 1 {
 		t.Fatalf("WHERE Form = %v (args %d), want FormNot(1)", w.Form, len(w.Args))
 	}

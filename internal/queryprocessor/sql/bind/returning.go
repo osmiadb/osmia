@@ -28,6 +28,9 @@ func (b *binder) bindReturning(items []*syntax.SelectItem, t Table) (Returning, 
 	if items == nil {
 		return Returning{}, nil
 	}
+	prevReturning := b.returning
+	b.returning = true
+	defer func() { b.returning = prevReturning }()
 	cols, xs, _, err := b.selectItems(items, tableScope(t, nil))
 	if err != nil {
 		return Returning{}, err
@@ -46,6 +49,9 @@ func (b *binder) bindInsertQuery(q *syntax.Query, t Table, targets []int) (*Quer
 	for i, pos := range targets {
 		sc.level.targets[i] = t.Def.Columns[pos].Type
 	}
+	prevLevel, prevSelects := b.insertLevel, b.insertSelects
+	b.insertLevel, b.insertSelects = sc.level, q.Selects
+	defer func() { b.insertLevel, b.insertSelects = prevLevel, prevSelects }()
 	out, err := b.bindQuery(q, sc)
 	if err != nil {
 		return nil, err

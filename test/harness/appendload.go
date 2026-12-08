@@ -385,7 +385,7 @@ func (p *planner) appendRead(rng *rand.Rand, name string) Step {
 // It sends about 33 KiB, and returns no rows.
 func percentileProbeOp() txOp {
 	const sql = "WITH " +
-		"b0 AS (SELECT ? AS s), " +
+		"b0 AS (SELECT CAST(? AS STRING) AS s), " +
 		"b1 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b0), " +
 		"b2 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b1), " +
 		"b3 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b2), " +

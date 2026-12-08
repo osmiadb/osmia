@@ -78,7 +78,8 @@ func (c *ddlCatalog) bind(t *testing.T, sql string) (Statement, error) {
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	return Bind(p, Catalog{Uses: c.tables, Reads: c.tables, Snapshot: c.old}, Request{})
+	b, err := Bind(p, Catalog{Uses: c.tables, Reads: c.tables, Snapshot: c.old}, Request{})
+	return b.Statement, err
 }
 
 // alter binds the ALTER TABLE sql. Each definition that it writes encodes.

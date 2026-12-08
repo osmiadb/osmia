@@ -160,8 +160,8 @@ func TestAColumnOfEachTypeReturnsTheValuesOfItsParameters(t *testing.T) {
 			want[1].Values[15] = structValue(decimalValue("0.5"), mapValue())
 			cl.checkBoth(t, "SELECT * FROM every WHERE id = ?", []*osmiav1.Value{int64Value(2)}, everyColumns, want[1:], true)
 
-			// A parameter alone has the type that its value gives.
-			cl.checkBoth(t, "SELECT ? AS d, ? AS a, ? AS u", []*osmiav1.Value{decimalValue("1.50"), arrayValue(uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")), uint64Value(7)},
+			// CAST(? AS T) gives a standalone parameter its static type.
+			cl.checkBoth(t, "SELECT CAST(? AS DECIMAL(38, 1)) AS d, CAST(? AS Array(UUID)) AS a, CAST(? AS UINT64) AS u", []*osmiav1.Value{decimalValue("1.50"), arrayValue(uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")), uint64Value(7)},
 				[]*osmiav1.Column{{Name: "d", Type: "DECIMAL(38, 1)"}, {Name: "a", Type: "Array(UUID)"}, {Name: "u", Type: "UINT64"}},
 				[]*osmiav1.Row{values(decimalValue("1.5"), arrayValue(uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")), uint64Value(7))}, true)
 

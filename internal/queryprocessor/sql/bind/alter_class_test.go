@@ -17,7 +17,8 @@ func bindAlter(t *testing.T, sql string, uses, reads, snapshot catalog.Reader) (
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	return Bind(p, Catalog{Uses: uses, Reads: reads, Snapshot: snapshot}, Request{})
+	b, err := Bind(p, Catalog{Uses: uses, Reads: reads, Snapshot: snapshot}, Request{})
+	return b.Statement, err
 }
 
 // The class of an action and IN BACKGROUND decide whether it binds, by

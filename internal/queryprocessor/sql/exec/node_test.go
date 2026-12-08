@@ -217,7 +217,7 @@ func failing(t *testing.T) *bind.Expr {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s.(*bind.Select).Where
+	return s.Statement.(*bind.Select).Where
 }
 
 // pairs returns a probe of rows of two values: for each pair of vs, an
@@ -374,7 +374,7 @@ func TestANodeStopsItsInputsWhenItsReceiverTakesNoMoreRow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return s.(*bind.Select).Limit
+		return s.Statement.(*bind.Select).Limit
 	}
 	for _, c := range []struct {
 		limit  int64
@@ -405,7 +405,7 @@ func TestANodeStopsItsInputsWhenItsReceiverTakesNoMoreRow(t *testing.T) {
 			t.Fatal(err)
 		}
 		in := fixed(1, 2)
-		err = newRunOf(t).rows(&plan.Limit{Input: in, Limit: s.(*bind.Select).Limit}, &bind.Env{}, nil, func([]types.Value, int) (bool, error) { return true, nil })
+		err = newRunOf(t).rows(&plan.Limit{Input: in, Limit: s.Statement.(*bind.Select).Limit}, &bind.Env{}, nil, func([]types.Value, int) (bool, error) { return true, nil })
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue || in.passed != 0 {
 			t.Errorf("%s = %v after %d rows, want INVALID_VALUE after 0 rows", sql, err, in.passed)
 		}

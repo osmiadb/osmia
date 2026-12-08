@@ -2,6 +2,7 @@ package bind
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -67,6 +68,10 @@ func (n *Nested) nest(qs []*Subquery, ps []*Path) { n.Subqueries, n.Paths = qs, 
 // and of the levels that enclose it by their names, after the columns of
 // its own FROM.
 func (b *binder) subquery(q *syntax.Query, sc *scope) (*Subquery, error) {
+	return b.subqueryWithInTarget(q, sc, types.Type{})
+}
+
+func (b *binder) subqueryWithInTarget(q *syntax.Query, sc *scope, inTarget types.Type) (*Subquery, error) {
 	if err := b.rule.subquery(q.At); err != nil {
 		return nil, err
 	}
@@ -74,6 +79,13 @@ func (b *binder) subquery(q *syntax.Query, sc *scope) (*Subquery, error) {
 	b.subqueries = append(b.subqueries, sq)
 	volatile := b.volatile
 	inner := newScope(sc)
+	if inTarget.NonNull().Complete() {
+		if b.inTargets == nil {
+			b.inTargets = map[*level]types.Type{}
+		}
+		b.inTargets[inner.level] = inTarget
+		defer delete(b.inTargets, inner.level)
+	}
 	bound, err := b.bindQuery(q, inner)
 	if err != nil {
 		return nil, err
@@ -149,26 +161,58 @@ func (b *binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 	}), nil
 }
 
-// compileScalarQuery checks a subquery that gives one value, in the scope
-// sc. The query has one column, and its value is the value of that column
-// in the row of the query. A query with no row gives the value that has
-// nothing: NULL, or the empty Array or Map for a column that has no NULL.
-// So the type is the type of the column, Nullable when Nullable can hold
-// it, as orNone says. A query with a second row fails with
-// VALUE_OUT_OF_RANGE when the expression is evaluated, after that row: one
-// value cannot hold the result.
+// columnsStruct constructs Struct(<col> <T>, ...) from a multi-column query's
+// output columns, requiring non-empty unique column names (INVALID_REQUEST)
+// and enforcing MaxFields and MaxDepth via types.StructOf (INVALID_VALUE).
+func columnsStruct(cols []Column, what string, at int) (types.Type, error) {
+	fields := make([]types.Field, len(cols))
+	names := make(map[string]bool, len(cols))
+	for i, c := range cols {
+		switch {
+		case c.Name == "":
+			//msgcheck:allow what is a constant phrase and column index/offset are numbers
+			return types.Type{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %d of the query of %s at the offset %d has no name, and a query of two or more columns builds a Struct whose fields are its columns; give the column a name with AS", i+1, what, at))
+		case names[c.Name]:
+			//msgcheck:allow what is a constant phrase, c.Name is a column name, and at is an offset
+			return types.Type{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("two columns of the query of %s at the offset %d have the name %s, and they are fields of one Struct; give one of them another name with AS", what, at, c.Name))
+		}
+		names[c.Name] = true
+		fields[i] = types.Field{Name: c.Name, Type: c.Type}
+	}
+	return types.StructOf(fields)
+}
+
+// compileScalarQuery checks a subquery that gives one value, in the scope sc.
+// A 1-column query of type T returns orNone(T) (NULL, or empty Array/Map, on 0
+// rows; the value on 1 row). A 2+-column query returns Nullable(Struct(...))
+// (NULL on 0 rows; a Struct of all columns on 1 row, charged against
+// computed_value and statement_memory). A second row fails with
+// VALUE_OUT_OF_RANGE.
 func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, err
 	}
-	col, err := oneColumn(q, "a subquery that gives one value", e.Query.At)
-	if err != nil {
-		return nil, err
+	cols := q.Query.Columns
+	one := len(cols) == 1
+	var typ types.Type
+	if one {
+		typ = orNone(cols[0].Type)
+	} else {
+		st, err := columnsStruct(cols, "a scalar subquery", e.At)
+		if err != nil {
+			return nil, err
+		}
+		typ, err = types.NullableOf(st)
+		if err != nil {
+			return nil, err
+		}
 	}
-	typ := orNone(col.Type)
 	none := types.NullOf(typ)
 	q.KeepsRows = q.Fixed()
+	if !one {
+		q.Holds = !q.Fixed()
+	}
 	x := q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		return keep(q, env, func(hold func(int) error) (types.Value, error) {
 			v, rows := none, 0
@@ -176,7 +220,14 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 				if rows++; rows > 1 {
 					return false, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the subquery at the offset %d returns more than one row, and a subquery that gives one value returns at most one", e.Query.At))
 				}
-				v = r[0]
+				if one {
+					v = r[0]
+					return true, nil
+				}
+				v = types.StructValue(slices.Clone(r))
+				if err := checkComputed(access.ValueMemorySize(v), "a scalar subquery", e.Query.At); err != nil {
+					return false, err
+				}
 				return true, nil
 			})
 			if err == nil && rows == 1 {
@@ -185,7 +236,9 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 			return v, err
 		})
 	})
-	x.keyOf = queryKeys(q.Query)[0]
+	if one {
+		x.keyOf = queryKeys(q.Query)[0]
+	}
 	return x, nil
 }
 
@@ -212,7 +265,11 @@ func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 			return nil, err
 		}
 	}
-	q, err := b.subquery(e.Query, sc)
+	var inTarget types.Type
+	if x != nil {
+		inTarget = x.typ
+	}
+	q, err := b.subqueryWithInTarget(e.Query, sc, inTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -315,20 +372,7 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 			return nil, mismatch(e.Query.At, fmt.Sprintf("ARRAY(<query>) of one column is an Array of the values of the column, and an Array has no element of the type %s", elem))
 		}
 	} else {
-		fields := make([]types.Field, len(cols))
-		names := make(map[string]bool, len(cols))
-		for i, c := range cols {
-			switch {
-			case c.Name == "":
-				return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %d of the query of ARRAY(<query>) at the offset %d has no name, and the query of two or more columns gives an Array of Structs whose fields are its columns; give the column a name with AS", i+1, e.At))
-			case names[c.Name]:
-				//msgcheck:allow the name is a name in the text of the statement, which the rule allows, and the offset is a number
-				return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("two columns of the query of ARRAY(<query>) at the offset %d have the name %s, and they are fields of one Struct; give one of them another name with AS", e.At, c.Name))
-			}
-			names[c.Name] = true
-			fields[i] = types.Field{Name: c.Name, Type: c.Type}
-		}
-		if elem, err = types.StructOf(fields); err != nil {
+		if elem, err = columnsStruct(cols, "ARRAY(<query>)", e.At); err != nil {
 			return nil, err
 		}
 	}

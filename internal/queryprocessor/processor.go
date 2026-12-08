@@ -588,22 +588,25 @@ func (r *reader) waitApplied(ctx context.Context, lsn logentry.LSN) error {
 }
 
 // preparePage binds the parsed statement in the catalog of tx with pagination
-// eligibility enabled when paginated is true, and returns its plan.
+// eligibility enabled when paginated is true, validates params against the
+// inferred parameter specifications, and returns its plan.
 func preparePage(tx statementTx, parsed *syntax.Parsed, params []types.Value, query, paginated bool) (plan.Plan, error) {
 	if !paginated {
 		return prepare(tx, parsed, params, query)
 	}
-	typs, err := paramTypes(params)
-	if err != nil {
+	if err := checkParamCount(len(params), parsed.Params); err != nil {
 		return nil, err
 	}
 	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-	s, err := bind.Bind(parsed, c, bind.Request{Params: typs, Tenant: tx.Tenant(), Query: query, Paginated: true})
+	bound, err := bind.Bind(parsed, c, bind.Request{Tenant: tx.Tenant(), Query: query, Paginated: true})
 	if err != nil {
 		return nil, err
 	}
-	return plan.Build(s), nil
+	if err := validateParams(params, bound.Params); err != nil {
+		return nil, err
+	}
+	return plan.Build(bound.Statement), nil
 }
 
 // buildPageRequest validates request-level pagination parameters and computes

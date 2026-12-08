@@ -148,7 +148,7 @@ func TestTheWhereOfAnAppendOnlyTableAloneIsInItsScan(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pp := Build(st).(*Select).Page
+		pp := Build(st.Statement).(*Select).Page
 		if pp.KeyOrder != c.want || pp.Where == nil || !pp.Scan.Time.Seq || pp.Scan.Width() != len(tbl.Columns)+1 {
 			t.Errorf("ORDER BY %s: the page has the key order %v, the WHERE %v, Seq %v, and the width %d; want %v, a WHERE, true, and %d", c.order, pp.KeyOrder, pp.Where != nil, pp.Scan.Time.Seq, pp.Scan.Width(), c.want, len(tbl.Columns)+1)
 		}

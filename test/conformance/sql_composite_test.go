@@ -120,7 +120,7 @@ func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 				{"has_all(tags, CAST(ARRAY[] AS Array(STRING)))", "BOOL", yes},
 			})
 			checkItems(" FROM docs WHERE id = 1", []*osmiav1.Value{int64Value(2), stringValue("color"), nullValue()}, []item{
-				{"tags[?]", "STRING", stringValue("b")},
+				{"tags[?]", "Nullable(STRING)", stringValue("b")},
 				{"attrs[?]", "Nullable(STRING)", stringValue("red")},
 				{"tags[?]", "Nullable(STRING)", null},
 			})
@@ -224,7 +224,7 @@ func TestMapFunctionsReadTheKeys(t *testing.T) {
 			yes, no, null := boolValue(true), boolValue(false), nullValue()
 			cl.checkBoth(t, "SELECT id, length(attrs) AS n, map_contains_key(attrs, 'color') AS c, map_contains_key(lists, ?) AS k, map_keys(alt.extra) AS e, map_keys(attrs) AS a FROM docs ORDER BY id",
 				[]*osmiav1.Value{stringValue("k")},
-				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "c", Type: "BOOL"}, {Name: "k", Type: "BOOL"}, {Name: "e", Type: "Array(STRING)"}, {Name: "a", Type: "Array(STRING)"}},
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "c", Type: "BOOL"}, {Name: "k", Type: "Nullable(BOOL)"}, {Name: "e", Type: "Array(STRING)"}, {Name: "a", Type: "Array(STRING)"}},
 				[]*osmiav1.Row{
 					values(int64Value(1), int64Value(1), yes, yes, arrayValue(stringValue("q")), arrayValue(stringValue("color"))),
 					values(int64Value(2), int64Value(0), no, no, arrayValue(), arrayValue()),

@@ -53,17 +53,17 @@ func joined(t *testing.T) tables {
 }
 
 // selectOf returns the SELECT sql after bind in the catalog c.
-func selectOf(t *testing.T, c catalog.Reader, sql string, params ...types.Type) *bind.Select {
+func selectOf(t *testing.T, c catalog.Reader, sql string) *bind.Select {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Params: params})
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{})
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
-	return s.(*bind.Select)
+	return s.Statement.(*bind.Select)
 }
 
 // shape returns the kinds of the node n and of the nodes under it.
@@ -107,7 +107,7 @@ func TestTheRangeOfTheFirstItemFollowsWhere(t *testing.T) {
 		{"SELECT * FROM t, unnest(ARRAY[t.c]) AS x WHERE t.a = 1 AND t.b > 'x' AND x = 2", []string{"TABLE public.t PRIMARY_KEY (a, b)"}},
 		{"SELECT * FROM t, unnest(ARRAY[t.c]) AS x WHERE t.a = x OR t.a = 1", []string{"TABLE public.t PRIMARY_KEY ()"}},
 	} {
-		p := Build(selectOf(t, c, q.sql, types.Of(types.Int64)))
+		p := Build(selectOf(t, c, q.sql))
 		if got := readsOf(p); !slices.Equal(got, q.want) {
 			t.Errorf("the reads of %q = %q, want %q", q.sql, got, q.want)
 		}

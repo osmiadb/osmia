@@ -107,7 +107,7 @@ func TestOperatorsGiveTheirValues(t *testing.T) {
 			cl.checkBoth(t, "SELECT id FROM logic WHERE NOT (a OR b)", nil, idColumn, []*osmiav1.Row{values(int64Value(5))}, false)
 			cl.checkBoth(t, "SELECT id FROM logic WHERE a = ? AND b != ?", []*osmiav1.Value{boolValue(false), boolValue(false)}, idColumn, []*osmiav1.Row{values(int64Value(4))}, false)
 			cl.checkBoth(t, "SELECT id + ? AS n FROM logic WHERE id - 1 > 7", []*osmiav1.Value{int64Value(-9)},
-				[]*osmiav1.Column{{Name: "n", Type: int64Type}}, []*osmiav1.Row{values(int64Value(0))}, false)
+				[]*osmiav1.Column{{Name: "n", Type: "Nullable(INT64)"}}, []*osmiav1.Row{values(int64Value(0))}, false)
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep("CREATE TABLE logic (id INT64, a Nullable(BOOL), b Nullable(BOOL), PRIMARY KEY (id))"))
@@ -179,7 +179,7 @@ func TestAnIntegerOutOfRangeFails(t *testing.T) {
 				sqlStep("SELECT 9223372036854775807 + 1 AS n"),
 				sqlStep("SELECT -9223372036854775808 - 1 AS n"),
 				sqlStep("SELECT -(-9223372036854775808) AS n"),
-				sqlStep("SELECT -? AS n", int64Value(-9223372036854775808)),
+				sqlStep("SELECT -CAST(? AS INT64) AS n", int64Value(-9223372036854775808)),
 				sqlStep("SELECT qty + 1 AS n FROM items"),
 				sqlStep("UPDATE items SET qty = qty + ?", int64Value(1)),
 				sqlStep("INSERT INTO items (id, name, qty) VALUES (3, 'c', ? - 1)", int64Value(-9223372036854775808)),
@@ -223,7 +223,7 @@ func TestAValueOfAnotherTypeIsATypeMismatch(t *testing.T) {
 				{"SELECT NOT 1 AS n", "NOT", nil},
 				{"SELECT id FROM items WHERE name", "name", nil},
 				{"SELECT id FROM items WHERE TRUE AND qty", "qty", nil},
-				{"SELECT id FROM items WHERE name < ?", "<", []*osmiav1.Value{int64Value(1)}},
+				{"SELECT id FROM items WHERE name < ?", "?", []*osmiav1.Value{int64Value(1)}},
 				{"SELECT id FROM items LIMIT 'a'", "'a'", nil},
 				{"INSERT INTO items (id, name, qty) VALUES ('1', 'a', NULL)", "'1'", nil},
 				{"INSERT INTO items (id, name, qty) VALUES (?, 'a', NULL)", "?", []*osmiav1.Value{stringValue(markerParameter)}},

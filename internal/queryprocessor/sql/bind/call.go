@@ -42,7 +42,7 @@ func lowerASCII(s string) string {
 // have. A table function gives rows, which FROM reads: this server does not
 // run a call of it in an expression, which fails with UNIMPLEMENTED. The
 // call of a volatile function is Volatile.
-func (b *binder) compileCall(e *syntax.Call, sc *scope) (*Expr, error) {
+func (b *binder) compileCall(e *syntax.Call, sc *scope, want expect) (*Expr, error) {
 	name := lowerASCII(e.Name.Name)
 	if compile, ok := testCalls[name]; ok {
 		return compile(b, e, sc)
@@ -57,7 +57,7 @@ func (b *binder) compileCall(e *syntax.Call, sc *scope) (*Expr, error) {
 		case e.Star || e.Distinct:
 			return nil, shapeError(name, e)
 		}
-		return compile(b, e, sc)
+		return compile(b, e, sc, want)
 	}
 	if err := b.rule.call(f, e.Pos()); err != nil {
 		return nil, err
@@ -81,6 +81,20 @@ func (b *binder) compileCall(e *syntax.Call, sc *scope) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
+	if w := want.t.NonNull(); w.Kind() == types.Nominal {
+		if base, ok := w.BaseType(); ok {
+			switch name {
+			case "uuidv7", "uuidv4":
+				if base.Kind() == types.UUID {
+					x.typ = w
+				}
+			case "now":
+				if base.Kind() == types.Timestamp {
+					x.typ = w
+				}
+			}
+		}
+	}
 	if f.Dependence() == functions.DependenceCall {
 		x.Volatile = true
 		b.volatile++
@@ -97,8 +111,22 @@ type scalars struct{}
 
 var scalarKernels = functions.ScalarKernels[scalarKernel](scalars{})
 
+// NonNull is the kernel of non_null(x): it unwraps Nullable(T) to non-Nullable
+// T, failing with NOT_NULL_VIOLATION (without table or column metadata) if x
+// evaluates to NULL.
 func (scalars) NonNull(functions.Signature) scalarKernel {
-	return func(*call) (*Expr, error) { return nil, notBuilt("this server does not run non_null") }
+	return func(c *call) (*Expr, error) {
+		if isNull(c.args[0].typ) {
+			return nil, mismatch(c.written[0].Pos(), "the function non_null takes a Nullable value with a known type; write CAST(NULL AS Nullable(<type>))")
+		}
+		at := c.at
+		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			if vs[0].IsNull() {
+				return types.Value{}, dberr.New(reasons.NotNullViolation, fmt.Sprintf("non_null at the offset %d evaluated to NULL", at))
+			}
+			return vs[0], nil
+		})
+	}
 }
 
 // callForm returns the form of the function f with the * and the DISTINCT
@@ -283,7 +311,7 @@ func (b *binder) compilePair(c *call, t0, t1 argType, sc *scope) error {
 		return err
 	}
 	var want expect
-	if rank(e0) != takesAll {
+	if rank(e0) < takesAll || rank(e1) == paramOnly {
 		want = t1.expects(c.args[0].typ)
 	}
 	c.args[1], err = t1.read(b, e1, sc, want)
@@ -465,13 +493,17 @@ func argTypeOf(a sqltypes.Arg) argType {
 		return argType{}
 	case sqltypes.ArgRuleEquality:
 		return argType{
-			check: func(x *Expr, _ types.Type) bool { return sqlType(x.typ.Kind()).Equality() },
-			text:  "a value of a type that = compares",
+			check: func(x *Expr, _ types.Type) bool {
+				return x.typ.Kind() == types.Nominal || sqlType(x.typ.Kind()).Equality()
+			},
+			text: "a value of a type that = compares",
 		}
 	case sqltypes.ArgRuleOrder:
 		return argType{
-			check: func(x *Expr, _ types.Type) bool { return sqlType(x.typ.Kind()).Order() },
-			text:  "a value of a type with an order",
+			check: func(x *Expr, _ types.Type) bool {
+				return x.typ.Kind() == types.Nominal || sqlType(x.typ.Kind()).Order()
+			},
+			text: "a value of a type with an order",
 		}
 	case sqltypes.ArgRuleIntegerLiteral:
 		// The INT64 constant of an integer literal with an optional sign -.
@@ -551,7 +583,12 @@ func argTypeOf(a sqltypes.Arg) argType {
 	case sqltypes.ArgRuleSameArray:
 		return argType{
 			want: func(first types.Type) expect { return expect{t: first, compare: true} },
-			lead: func(t types.Type) expect { return expect{t: t, compare: true} },
+			lead: func(t types.Type) expect {
+				if t.Kind() == types.Array {
+					return expect{t: t, compare: true}
+				}
+				return expect{}
+			},
 			check: func(x *Expr, first types.Type) bool {
 				return x.typ.Kind() == types.Array && alike(first, x.typ)
 			},

@@ -128,7 +128,7 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 		{"a NAK with a DELAY of 24 hours", tenant.ID{}, step("NAK ? DELAY ?", str(none), iv(day)), reasons.ReceiptInvalid, false},
 		{"a NAK with a NULL DELAY and REASON", tenant.ID{}, step("NAK ? DELAY NULL REASON NULL", str(none)), reasons.ReceiptInvalid, false},
 		{"a TERM with a REASON of 1024 bytes", tenant.ID{}, step("TERM ? REASON ?", str(none), str(strings.Repeat("r", 1024))), reasons.ReceiptInvalid, false},
-		{"an ACK of a subquery", tenant.ID{}, step("ACK (SELECT ?)", str(none)), reasons.ReceiptInvalid, false},
+		{"an ACK of a subquery", tenant.ID{}, step("ACK (SELECT CAST(? AS STRING))", str(none)), reasons.ReceiptInvalid, false},
 	} {
 		write := step("INSERT INTO rows (id) VALUES (1)")
 		if _, ok := c.tn.Get(); ok {

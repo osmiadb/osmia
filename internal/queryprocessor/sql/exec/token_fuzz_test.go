@@ -60,7 +60,7 @@ func buildFuzzOrder(tb testing.TB, ts []types.Type) []bind.SortKey {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	return bound.(*bind.Select).Order
+	return bound.Statement.(*bind.Select).Order
 }
 
 func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
@@ -132,7 +132,7 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 		if err != nil {
 			tb.Fatalf("bind %q: %v", sql, err)
 		}
-		p := plan.Build(bound)
+		p := plan.Build(bound.Statement)
 		sel := p.(*plan.Select)
 		return fuzzPagePlan{
 			plan:  p,

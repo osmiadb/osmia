@@ -47,7 +47,7 @@ func deadLetterPageOf(t *testing.T, tn tenant.ID, sql string) (*PagePlan, error)
 	if err != nil {
 		return nil, err
 	}
-	return Build(s).(*Select).Page, nil
+	return Build(s.Statement).(*Select).Page, nil
 }
 
 // A paginated SELECT of dead_letters() reads the DLQ in the order of its
@@ -119,7 +119,7 @@ func TestAQueryOfDeadLettersWithoutATenantPinsOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(Reads(Build(s))) != 0 {
-		t.Errorf("%s has the reads %v, want none, as EXPLAIN shows none", sql, Reads(Build(s)))
+	if len(Reads(Build(s.Statement))) != 0 {
+		t.Errorf("%s has the reads %v, want none, as EXPLAIN shows none", sql, Reads(Build(s.Statement)))
 	}
 }

@@ -294,27 +294,27 @@ func (b *binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, erro
 		if e.Op == syntax.OpNot {
 			return b.compileNot(e, sc)
 		}
-		return b.compileNeg(e, sc)
+		return b.compileNeg(e, sc, want)
 	case *syntax.Cast:
 		return b.compileCast(e, sc)
 	case *syntax.Param:
-		if err := b.rule.param(e.Pos()); err != nil {
-			return nil, err
-		}
-		return b.param(e.Index), nil
+		return b.compileParam(e, want)
 	case *syntax.ColumnRef:
 		return b.compileColumnRef(e, sc)
 	case *syntax.Binary:
 		return b.compileBinary(e, sc)
 	case *syntax.Chain:
 		if e.Op == syntax.OpConcat {
-			return b.compileConcat(e, sc)
+			return b.compileConcat(e, sc, want)
 		}
 		return b.compileLogic(e, sc)
 	case *syntax.Fold:
+		if len(e.Steps) > 0 && (e.Steps[0].Op == syntax.OpJSON || e.Steps[0].Op == syntax.OpJSONText) && rank(e.First) == paramOnly {
+			return b.compileJSONParamPostfix(e, sc)
+		}
 		return b.compileFold(e, sc)
 	case *syntax.Call:
-		return b.compileCall(e, sc)
+		return b.compileCall(e, sc, want)
 	case *syntax.IsNull:
 		return b.compileIsNull(e, sc)
 	case *syntax.Between:
@@ -324,7 +324,7 @@ func (b *binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, erro
 	case *syntax.Like:
 		return b.compileLike(e, sc)
 	case *syntax.Case:
-		return b.compileCase(e, sc)
+		return b.compileCase(e, sc, want)
 	case *syntax.Exists:
 		return b.compileExists(e, sc)
 	case *syntax.Subquery:
@@ -382,15 +382,10 @@ func outerColumn(level, slot int, name string, t types.Type, keyOf uint64) *Expr
 	}
 }
 
-// param returns the expression of the parameter at the index i.
-func (b *binder) param(i int) *Expr {
-	return newExpr(b.params[i], func(_ []types.Value, env *Env) (types.Value, error) { return env.Params[i], nil })
-}
-
 // compileNot checks NOT. Its operand is a BOOL, and NOT of UNKNOWN is
 // UNKNOWN.
 func (b *binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
-	x, err := b.compile(e.X, sc)
+	x, err := b.compileAs(e.X, sc, expect{t: types.Of(types.Bool)})
 	if err != nil {
 		return nil, err
 	}
@@ -480,7 +475,7 @@ func (b *binder) ordered(first, second syntax.Expr, sc *scope) (*Expr, *Expr, er
 		return nil, nil, err
 	}
 	var want expect
-	if rank(first) != takesAll {
+	if rank(first) < takesAll || rank(second) == paramOnly {
 		want = expect{t: x.typ, compare: true}
 	}
 	y, err := b.compileAs(second, sc, want)
@@ -611,6 +606,8 @@ func alike(a, b types.Type) bool {
 	switch a.Kind() {
 	case types.Ref:
 		return a.Target().ID == b.Target().ID
+	case types.Nominal:
+		return a.NonNull().Equal(b.NonNull())
 	case types.Array:
 		return alike(a.Elem(), b.Elem())
 	case types.Map:
@@ -672,7 +669,7 @@ func (b *binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 	terms := make([]*Expr, 0, len(e.Terms))
 	nullable := false
 	for i, t := range e.Terms {
-		x, err := b.compile(t, sc)
+		x, err := b.compileAs(t, sc, expect{t: types.Of(types.Bool)})
 		if err != nil {
 			return nil, err
 		}
@@ -713,7 +710,7 @@ func (b *binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 // condition checks the expression e of the clause clause, WHERE or ON, in
 // the scope sc. Its type is BOOL.
 func (b *binder) condition(e syntax.Expr, sc *scope, clause string) (*Expr, error) {
-	x, err := b.compile(e, sc)
+	x, err := b.compileAs(e, sc, expect{t: types.Of(types.Bool)})
 	if err != nil {
 		return nil, err
 	}

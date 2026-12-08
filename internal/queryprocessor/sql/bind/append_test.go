@@ -17,7 +17,8 @@ func bindCreate(t *testing.T, c *catalog.Table, sql string) (Statement, error) {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
 	cat := oneTable{t: c, reads: new(int)}
-	return Bind(p, Catalog{Uses: cat, Reads: cat, Snapshot: cat}, Request{})
+	b, err := Bind(p, Catalog{Uses: cat, Reads: cat, Snapshot: cat}, Request{})
+	return b.Statement, err
 }
 
 // CREATE APPEND ONLY TABLE gives a definition of an Append-Only table: no

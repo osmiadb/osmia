@@ -59,7 +59,7 @@ func rangeOf(t *testing.T, where string) plan.Range {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return plan.Scans(plan.Build(s))[0].Range
+	return plan.Scans(plan.Build(s.Statement))[0].Range
 }
 
 // The values of the list of an IN that narrows a scan count in the working
@@ -134,7 +134,7 @@ func uniqueRangeOf(t *testing.T, where string) plan.Range {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return plan.Scans(plan.Build(s))[0].Range
+	return plan.Scans(plan.Build(s.Statement))[0].Range
 }
 
 // bitmapPlanOf returns the BitmapPlan of the scan of t (a INT64, n INT64,
@@ -178,7 +178,7 @@ func bitmapPlanOf(t *testing.T, where string) *plan.BitmapPlan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bp := plan.Scans(plan.Build(s))[0].Bitmap
+	bp := plan.Scans(plan.Build(s.Statement))[0].Bitmap
 	if bp == nil {
 		t.Fatalf("expected BitmapPlan for WHERE %s", where)
 	}

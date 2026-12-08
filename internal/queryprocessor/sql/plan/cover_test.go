@@ -94,7 +94,7 @@ func TestAScanGivesTheColumnsThatTheStatementReadsUnlessASortHoldsItsRows(t *tes
 			t.Fatalf("bind %q: %v", c.sql, err)
 		}
 		var got [][]int
-		for _, scan := range Scans(Build(s)) {
+		for _, scan := range Scans(Build(s.Statement)) {
 			got = append(got, scan.Columns)
 		}
 		if !reflect.DeepEqual(got, c.want) {

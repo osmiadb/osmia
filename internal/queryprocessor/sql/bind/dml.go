@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -30,6 +31,9 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 		return nil, appendOnlyRefuses(t, "INSERT ... IN BACKGROUND")
 	}
 	if s.InBackground {
+		if hasStandaloneUnnest(s.Query) {
+			return nil, dberr.New(reasons.InvalidRequest, "INSERT ... SELECT IN BACKGROUND cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
+		}
 		return nil, notBuilt("this server does not run IN BACKGROUND")
 	}
 	if t.Checks, err = b.rowChecks(t); err != nil {
@@ -104,12 +108,12 @@ func (b *binder) fillTenant(t Table, targets []int) ([]int, *Expr, error) {
 		return targets, nil, nil
 	}
 	col := t.Def.Columns[pos]
-	v, ok := b.tenant.Value(col.Type.Kind())
+	v, ok := b.tenant.Value(col.Type.ValueType().Kind())
 	if !ok {
 		//msgcheck:allow the message holds the names of a column, a type, and a table, which the rule allows
 		return nil, nil, dberr.New(reasons.TenantMismatch, fmt.Sprintf("no value of the tenant column %s of the type %s of the table %s has the tenant ID of the transaction, so the statement cannot fill the column", col.Name, col.Type, t.Name))
 	}
-	return append(slices.Clip(targets), pos), constant(v), nil
+	return append(slices.Clip(targets), pos), constantOf(v, col.Type), nil
 }
 
 // insertColumns returns the position in the columns of the table t of each
@@ -266,12 +270,29 @@ func (b *binder) bindPurgeTenant(s *syntax.PurgeTenant) (Statement, error) {
 // clause of a statement. It reads no column, and has the type STRING, UUID,
 // INT64, or UINT64, as a tenant column does. A NULL fails when the statement runs.
 func (b *binder) tenantID(e syntax.Expr, clause string) (*Expr, error) {
-	x, err := b.compile(e, &scope{})
+	x, err := b.compileForParam(e, &scope{}, types.Of(types.String))
 	if err != nil {
 		return nil, err
 	}
-	if !isNull(x.typ) && !tenant.ColumnKind(x.typ.Kind()) {
+	if !isNull(x.typ) && !tenant.ColumnKind(x.typ.ValueType().Kind()) {
 		return nil, mismatch(e.Pos(), fmt.Sprintf("%s takes a tenant ID of the type STRING, UUID, INT64, or UINT64, and the expression has the type %s", clause, x.typ))
 	}
 	return x, nil
+}
+
+// hasStandaloneUnnest reports whether any SELECT part of q reads a standalone
+// 1-item FROM unnest(...).
+func hasStandaloneUnnest(q *syntax.Query) bool {
+	if q == nil {
+		return false
+	}
+	for _, s := range q.Selects {
+		if s.From == nil || s.From.Unnest != nil {
+			continue
+		}
+		if tf, ok := s.From.First.(*syntax.TableFunc); ok && lowerASCII(tf.Name.Name) == "unnest" {
+			return true
+		}
+	}
+	return false
 }

@@ -60,24 +60,36 @@ type expect struct {
 // operand takes from the other. The operand of the lower rank is checked
 // first, and the other expects its type.
 const (
-	// ownType is an operand with a type of its own: a column, a parameter,
-	// an expression, or a typed literal other than TIMESTAMP.
+	// ownType is an operand with a type of its own: a column or a general
+	// expression.
 	ownType = iota
-	// zoneOnly is a TIMESTAMP literal, which takes only the time zone that
-	// reads a text without an offset.
+	// zoneOnly is a typed literal (which adopts a matching nominal type and,
+	// for TIMESTAMP, the time zone for texts without an offset) or a
+	// zero-argument generator call (uuidv7, uuidv4, NOW) that adopts a
+	// matching nominal type.
 	zoneOnly
 	// takesAll is a literal that takes its type from its place.
 	takesAll
+	// paramOnly is a '?' parameter placeholder, which always takes its type
+	// from its static context.
+	paramOnly
 )
 
 // rank returns the rank of the operand e of a comparison.
 func rank(e syntax.Expr) int {
 	switch e := e.(type) {
+	case *syntax.Param:
+		return paramOnly
 	case *syntax.Literal, *syntax.ArrayLit, *syntax.StructLit, *syntax.MapLit:
 		return takesAll
 	case *syntax.TypedLiteral:
-		if e.Type == syntax.TypeTimestamp {
-			return zoneOnly
+		return zoneOnly
+	case *syntax.Call:
+		if !e.Star && !e.Distinct && len(e.Args) == 0 {
+			switch lowerASCII(e.Name.Name) {
+			case "uuidv7", "uuidv4", "now":
+				return zoneOnly
+			}
 		}
 	case *syntax.Unary:
 		if _, ok := negativeNumber(e); ok {
@@ -115,7 +127,13 @@ func literal(l *syntax.Literal, negative bool, want expect) (*Expr, error) {
 	case syntax.LiteralNull:
 		return constant(types.Null()), nil
 	case syntax.LiteralBool:
-		return constantOf(types.BoolValue(l.Text == "TRUE"), types.Of(types.Bool)), nil
+		t := types.Of(types.Bool)
+		if w := want.t.NonNull(); w.Kind() == types.Nominal {
+			if base, ok := w.BaseType(); ok && base.Kind() == types.Bool {
+				t = w
+			}
+		}
+		return constantOf(types.BoolValue(l.Text == "TRUE"), t), nil
 	case syntax.LiteralString:
 		return textLiteral(l.At, l.Text, types.String, want)
 	case syntax.LiteralBytes:
@@ -123,7 +141,13 @@ func literal(l *syntax.Literal, negative bool, want expect) (*Expr, error) {
 		if err != nil {
 			return nil, badBytes(l)
 		}
-		return constantOf(types.BytesValue(string(b)), types.Of(types.Bytes)), nil
+		t := types.Of(types.Bytes)
+		if w := want.t.NonNull(); w.Kind() == types.Nominal {
+			if base, ok := w.BaseType(); ok && base.Kind() == types.Bytes {
+				t = w
+			}
+		}
+		return constantOf(types.BytesValue(string(b)), t), nil
 	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
 		return numberLiteral(l, negative, want)
 	}
@@ -167,11 +191,21 @@ var textTypes = map[types.Kind]bool{
 // time zone that want expects. The type of the literal has no time zone.
 func textLiteral(at int, text string, kind types.Kind, want expect) (*Expr, error) {
 	w := want.t.NonNull()
+	var nom types.Type
+	if w.Kind() == types.Nominal {
+		if base, ok := w.BaseType(); ok {
+			nom, w = w, base
+		}
+	}
 	if kind == types.String && textTypes[w.Kind()] {
 		kind = w.Kind()
 	}
 	if kind == types.String {
-		return constantOf(types.StringValue(text), types.Of(types.String)), nil
+		resType := types.Of(types.String)
+		if nom.Kind() == types.Nominal && w.Kind() == types.String {
+			resType = nom
+		}
+		return constantOf(types.StringValue(text), resType), nil
 	}
 	read := types.Of(kind)
 	if kind == types.Timestamp && w.Kind() == types.Timestamp {
@@ -181,7 +215,11 @@ func textLiteral(at int, text string, kind types.Kind, want expect) (*Expr, erro
 	if err != nil {
 		return nil, literalError(err, at)
 	}
-	return constantOf(v, types.Of(kind)), nil
+	resType := types.Of(kind)
+	if nom.Kind() == types.Nominal && w.Kind() == kind {
+		resType = nom
+	}
+	return constantOf(v, resType), nil
 }
 
 // literalError returns err, the failure of the value of the literal at the
@@ -207,28 +245,40 @@ func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error)
 		return nil, fmt.Errorf("read the numeric literal at the offset %d: %w", l.At, err)
 	}
 	w := want.t.NonNull()
+	var nom types.Type
+	if w.Kind() == types.Nominal {
+		if base, ok := w.BaseType(); ok {
+			nom, w = w, base
+		}
+	}
+	wrapNominal := func(x *Expr, err error) (*Expr, error) {
+		if err == nil && nom.Kind() == types.Nominal {
+			x.typ = nom
+		}
+		return x, err
+	}
 	// The other kinds take no number: the literal keeps the type of its form.
 	//exhaustive:ignore
 	switch w.Kind() {
 	case types.Int64:
-		return int64Literal(n, l.At)
+		return wrapNominal(int64Literal(n, l.At))
 	case types.Uint64:
 		u, err := n.Uint64()
 		if err != nil {
 			return nil, literalError(numberError(err), l.At)
 		}
-		return constantOf(types.Uint64Value(u), types.Of(types.Uint64)), nil
+		return wrapNominal(constantOf(types.Uint64Value(u), types.Of(types.Uint64)), nil)
 	case types.Float64:
-		return float64Literal(n, l.At)
+		return wrapNominal(float64Literal(n, l.At))
 	case types.Decimal:
 		if want.compare {
 			if l.Kind == syntax.LiteralDecimal {
-				return decimalLiteral(text, l.At)
+				return wrapNominal(decimalLiteral(text, l.At))
 			}
 			integer, scale := n.Digits()
-			return decimalOf(n, max(integer+scale, 1), scale, l.At)
+			return wrapNominal(decimalOf(n, max(integer+scale, 1), scale, l.At))
 		}
-		return decimalOf(n, int64(w.Precision()), int64(w.Scale()), l.At)
+		return wrapNominal(decimalOf(n, int64(w.Precision()), int64(w.Scale()), l.At))
 	}
 	switch l.Kind {
 	case syntax.LiteralDecimal:
@@ -305,17 +355,23 @@ func decimalLiteral(text string, at int) (*Expr, error) {
 // compileArray checks ARRAY[...], where its place expects want.
 func (b *binder) compileArray(e *syntax.ArrayLit, sc *scope, want expect) (*Expr, error) {
 	w := want.t.NonNull()
-	var elemWant expect
-	if w.Kind() == types.Array {
-		elemWant = expect{t: w.Elem(), compare: want.compare}
-	}
-	elems := make([]*Expr, len(e.Elems))
-	for i, el := range e.Elems {
-		x, err := b.compileAs(el, sc, elemWant)
+	var elems []*Expr
+	var err error
+	if w.Kind() == types.Array && w.Complete() {
+		elemWant := expect{t: w.Elem(), compare: want.compare}
+		elems = make([]*Expr, len(e.Elems))
+		for i, el := range e.Elems {
+			x, err := b.compileAs(el, sc, elemWant)
+			if err != nil {
+				return nil, err
+			}
+			elems[i] = x
+		}
+	} else {
+		elems, err = b.compileRanked(e.Elems, sc, want.compare)
 		if err != nil {
 			return nil, err
 		}
-		elems[i] = x
 	}
 	typ, check, err := literalType(w, types.Array, want, func(w types.Type) bool {
 		for _, x := range elems {
@@ -359,22 +415,32 @@ func (b *binder) compileArray(e *syntax.ArrayLit, sc *scope, want expect) (*Expr
 // compileMap checks MAP[...], where its place expects want.
 func (b *binder) compileMap(e *syntax.MapLit, sc *scope, want expect) (*Expr, error) {
 	w := want.t.NonNull()
-	var keyWant, valueWant expect
-	if w.Kind() == types.Map {
-		keyWant = expect{t: w.Key(), compare: want.compare}
-		valueWant = expect{t: w.Value(), compare: want.compare}
-	}
-	keys, values := make([]*Expr, len(e.Keys)), make([]*Expr, len(e.Values))
-	for i := range e.Keys {
-		k, err := b.compileAs(e.Keys[i], sc, keyWant)
+	var keys, values []*Expr
+	var err error
+	if w.Kind() == types.Map && w.Complete() {
+		keyWant := expect{t: w.Key(), compare: want.compare}
+		valueWant := expect{t: w.Value(), compare: want.compare}
+		keys, values = make([]*Expr, len(e.Keys)), make([]*Expr, len(e.Values))
+		for i := range e.Keys {
+			k, err := b.compileAs(e.Keys[i], sc, keyWant)
+			if err != nil {
+				return nil, err
+			}
+			v, err := b.compileAs(e.Values[i], sc, valueWant)
+			if err != nil {
+				return nil, err
+			}
+			keys[i], values[i] = k, v
+		}
+	} else {
+		keys, err = b.compileRanked(e.Keys, sc, want.compare)
 		if err != nil {
 			return nil, err
 		}
-		v, err := b.compileAs(e.Values[i], sc, valueWant)
+		values, err = b.compileRanked(e.Values, sc, want.compare)
 		if err != nil {
 			return nil, err
 		}
-		keys[i], values[i] = k, v
 	}
 	typ, check, err := literalType(w, types.Map, want, func(w types.Type) bool {
 		for i := range keys {
@@ -537,6 +603,40 @@ func inLiteral(err error, what string, at int) error {
 	return e.Within(fmt.Sprintf("the %s at the offset %d", what, at))
 }
 
+// compileRanked compiles es in rank order (ownType, zoneOnly, takesAll,
+// paramOnly), propagating the unified non-null type to lower-priority ranks.
+// Non-parameter literals keep compare: true so DECIMAL literals retain their
+// own digits for unification, while '?' uses paramCompare.
+func (b *binder) compileRanked(es []syntax.Expr, sc *scope, paramCompare bool) ([]*Expr, error) {
+	xs := make([]*Expr, len(es))
+	var want types.Type
+	for _, r := range []int{ownType, zoneOnly, takesAll, paramOnly} {
+		cmp := true
+		if r == paramOnly {
+			cmp = paramCompare
+		}
+		for i, e := range es {
+			if rank(e) != r {
+				continue
+			}
+			x, err := b.compileAs(e, sc, expect{t: want, compare: cmp})
+			if err != nil {
+				return nil, err
+			}
+			xs[i] = x
+		}
+		for _, x := range xs {
+			if x == nil {
+				continue
+			}
+			if u, ok := unify(want, x.typ.NonNull()); ok {
+				want = u
+			}
+		}
+	}
+	return xs, nil
+}
+
 // unifyAll returns the type of the values of the expressions xs together,
 // without Nullable: the parts of an ARRAY[...] or a MAP[...], which es
 // write. It fails with TYPE_MISMATCH, whose message is the format msg with
@@ -591,6 +691,11 @@ func unifyNonNull(a, b types.Type) (types.Type, bool) {
 	// The other kinds have no argument and no part.
 	//exhaustive:ignore
 	switch a.Kind() {
+	case types.Nominal, types.Ref:
+		if !a.Equal(b) {
+			return types.Type{}, false
+		}
+		return a, true
 	case types.Decimal:
 		scale := max(a.Scale(), b.Scale())
 		t, err := types.DecimalOf(max(a.Precision()-a.Scale(), b.Precision()-b.Scale())+scale, scale)
@@ -651,6 +756,9 @@ func (b *binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if p, ok := e.X.(*syntax.Param); ok {
+		return b.compileExactParam(p, to)
 	}
 	var want expect
 	switch e.X.(type) {

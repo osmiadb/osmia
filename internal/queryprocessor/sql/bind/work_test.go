@@ -39,17 +39,9 @@ func (w *stopAt) Pass(size int) error {
 // evaluates expr in an Env whose account is w.
 func evalWith(t *testing.T, expr string, params []types.Value, w Work) (types.Value, error) {
 	t.Helper()
-	typs := make([]types.Type, len(params))
-	for i, v := range params {
-		typ, err := types.TypeOf(v)
-		if err != nil {
-			t.Fatalf("the parameter %d of %s: %v", i+1, expr, err)
-		}
-		typs[i] = typ
-	}
 	var n int
 	cat := oneTable{t: items(t), reads: &n}
-	s, err := bindIn(t, "SELECT "+expr+" AS v", cat, cat, typs...)
+	s, err := bindIn(t, "SELECT "+expr+" AS v", cat, cat)
 	if err != nil {
 		t.Fatalf("bind %s: %v", expr, err)
 	}
@@ -73,21 +65,21 @@ func TestEachStepCountsTheSizeOfItsValues(t *testing.T) {
 		expr   string
 		params []types.Value
 	}{
-		{"? = ?", []types.Value{long, long}},
+		{"CAST(? AS STRING) = ?", []types.Value{long, long}},
 		{"? IN ('b', ?)", []types.Value{long, long}},
-		{"CASE ? WHEN ? THEN 1 END", []types.Value{long, long}},
-		{"nullif(?, ?)", []types.Value{long, long}},
-		{"? BETWEEN ? AND ?", []types.Value{long, long, long}},
+		{"CASE CAST(? AS STRING) WHEN ? THEN 1 END", []types.Value{long, long}},
+		{"nullif(CAST(? AS STRING), ?)", []types.Value{long, long}},
+		{"CAST(? AS STRING) BETWEEN ? AND ?", []types.Value{long, long, long}},
 		{"? LIKE ?", []types.Value{long, str("%")}},
-		{"? || ?", []types.Value{long, long}},
+		{"CAST(? AS STRING) || ?", []types.Value{long, long}},
 		{"lower(?)", []types.Value{long}},
 		{"upper(?)", []types.Value{long}},
 		{"char_length(?)", []types.Value{long}},
 		{"trim(?)", []types.Value{long}},
 		{"trim(?, ?)", []types.Value{long, long}},
 		{"substring(?, 2)", []types.Value{long}},
-		{"CAST(? AS JSON)", []types.Value{str(longJSON.AsJSON())}},
-		{"? = ?", []types.Value{longJSON, longJSON}},
+		{"CAST(CAST(? AS STRING) AS JSON)", []types.Value{str(longJSON.AsJSON())}},
+		{"CAST(? AS JSON) = ?", []types.Value{longJSON, longJSON}},
 		{"?->'a'", []types.Value{longJSON}},
 		{"?->>'a'", []types.Value{longJSON}},
 		{"json_value(?, '$[0]')", []types.Value{longJSON}},
@@ -96,12 +88,12 @@ func TestEachStepCountsTheSizeOfItsValues(t *testing.T) {
 		{"json_contains(?, ?)", []types.Value{longJSON, longJSON}},
 		{"json_set(?, '$[0]', 2)", []types.Value{longJSON}},
 		{"json_remove(?, '$[0]')", []types.Value{longJSON}},
-		{"json_array(?)", []types.Value{long}},
-		{"json_object('k', ?)", []types.Value{longJSON}},
+		{"json_array(CAST(? AS STRING))", []types.Value{long}},
+		{"json_object('k', CAST(? AS JSON))", []types.Value{longJSON}},
 		{"has(?, 'b')", []types.Value{longArray}},
-		{"has_any(?, ?)", []types.Value{longArray, longArray}},
-		{"has_all(?, ?)", []types.Value{longArray, longArray}},
-		{"? = ?", []types.Value{longArray, longArray}},
+		{"has_any(CAST(? AS Array(STRING)), ?)", []types.Value{longArray, longArray}},
+		{"has_all(CAST(? AS Array(STRING)), ?)", []types.Value{longArray, longArray}},
+		{"CAST(? AS Array(STRING)) = ?", []types.Value{longArray, longArray}},
 	} {
 		want := 0
 		for _, v := range c.params {
@@ -119,7 +111,7 @@ func TestEachStepCountsTheSizeOfItsValues(t *testing.T) {
 		}
 	}
 	short := types.StringValue(strings.Repeat("a", smallStep-1))
-	if _, err := evalWith(t, "? = ?", []types.Value{short, types.StringValue("")}, &stopAt{at: 1}); err != nil {
+	if _, err := evalWith(t, "CAST(? AS STRING) = ?", []types.Value{short, types.StringValue("")}, &stopAt{at: 1}); err != nil {
 		t.Errorf("a comparison of values of %d bytes in an account that stops at once = %v, want no count", smallStep-1, err)
 	}
 }
@@ -156,7 +148,7 @@ func TestALongLoopStopsWithTheAccount(t *testing.T) {
 	}{
 		{"? LIKE ?", []types.Value{types.StringValue(strings.Repeat("a", 4<<10)), types.StringValue("%b")}},
 		{"json_contains(?, ?)", []types.Value{objects(100, false), objects(100, true)}},
-		{"has_all(?, ?)", []types.Value{structs(100, false), structs(100, true)}},
+		{"has_all(CAST(? AS Array(Struct(j JSON))), ?)", []types.Value{structs(100, false), structs(100, true)}},
 	} {
 		counted := &stopAt{at: math.MaxInt}
 		if _, err := evalWith(t, c.expr, c.params, counted); err != nil {

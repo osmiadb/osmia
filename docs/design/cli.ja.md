@@ -125,7 +125,7 @@ osmia ui --listen 127.0.0.1:0 --format json
   * **クラスタ・サーバー：** バージョンとアップグレード（`finalized`）の状態、バックアップの遅延、外部 JWT 発行元の鍵取得状態（[`system.server`](system-views.ja.md#systemserver)、[`system.token_issuers`](system-views.ja.md#systemtoken_issuers)）、ノードごとの死活・資源・ディスク空き（[`system.cluster`](system-views.ja.md#systemcluster)）、シャードごとのリーダー・レプリカ・分割・ピン留めの状態（[`system.shards`](system-views.ja.md#systemshards)）。
   * **クエリ：** 実行中のクエリとトランザクション（[`system.queries`](system-views.ja.md#systemqueries-と-kill-query)）、および期間内の文の統計（[`system.statement_stats`](system-views.ja.md#systemstatement_stats)）。
   * **イベント・定期実行：** Schedule の状態・前回と次回の予定時刻・スキップ数・送り先 Stream と一致する Consumer（[`system.schedules`](system-views.ja.md#systemschedules)）、Consumer の接続ワーカー数・未処理数・最古の待ち時間・順序キー待ち・DLQ 件数と大きさ（[`system.consumers`](system-views.ja.md#systemconsumers)）、Stream の使用率・時刻指定の予約イベント・どの Consumer にも一致しないイベント（[`system.streams`](system-views.ja.md#systemstreams)）。
-  * **データ・テナント・ジョブ：** テーブルごとの行数・大きさ・`TTL` 設定（[`system.tables`](system-views.ja.md#systemtables)）、テナントごとのテーブル容量と Consumer の待ち・DLQ（[`system.table_tenants`](system-views.ja.md#systemtable_tenants)、[`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants)）、バックグラウンドのジョブの進捗（[`system.jobs`](system-views.ja.md#systemjobs)）。
+  * **データ・テナント・ジョブ：** テーブルごとの行数・大きさ・`TTL` 設定（[`system.tables`](system-views.ja.md#systemtables)）、テナントごとのテーブル容量・Consumer の待ちと DLQ・稼働量と負荷の統計（[`system.table_tenants`](system-views.ja.md#systemtable_tenants)、[`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants)、[`system.tenant_stats`](system-views.ja.md#systemtenant_stats)）、バックグラウンドのジョブの進捗（[`system.jobs`](system-views.ja.md#systemjobs)）。
 
 ## `osmia export` と `osmia import`
 
@@ -154,7 +154,7 @@ osmia import --addr 127.0.0.1:17600 -f seed.jsonl
   * トークン、トークンの発行元
   * 組み込みのロール、`system` の名前空間
   * Consumer の `start_at`
-  * Stream のイベント（まだ見えていない時刻指定イベントと DLQ のイベントを含む）、Consumer の配信状態、Schedule の最後に数えた予定の時刻、冪等キー、ジョブの記録、文の統計、ノードの指標の履歴
+  * Stream のイベント（まだ見えていない時刻指定イベントと DLQ のイベントを含む）、Consumer の配信状態、Schedule の最後に数えた予定の時刻、冪等キー、ジョブの記録、文の統計、テナントの統計、ノードの指標の履歴
   * 削除された行によって最大の行の値より先へ進んでいた分の[自動採番](tables.ja.md#自動採番)のカウンタ（投入先のカウンタは、投入した行の最大値まで進む）
 
 ### `osmia export`

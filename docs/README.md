@@ -54,7 +54,7 @@ The specification is what a user or an operator can depend on. It exists because
 | [Authentication and authorization](design/security.ja.md) | Tokens and JWTs, privileges, built-in roles, system view visibility, and auditing |
 | [Operations](design/operations.ja.md) | Startup and configuration, endpoints, metrics, logging, disks, backups, how long deleted data stays, upgrades, and testing |
 | [CLI](design/cli.ja.md) | Subcommands, shared options and environment variables, `osmia sql`, `osmia ui`, `osmia export` and `osmia import`, `osmia ready`, `osmia fmt` and `osmia lint`, and safety rules |
-| [System views](design/system-views.ja.md) | Read-only views in the `system` namespace, `KILL QUERY`, statement statistics, and node metric history |
+| [System views](design/system-views.ja.md) | Read-only views in the `system` namespace, `KILL QUERY`, statement statistics, tenant statistics, and node metric history |
 | [High availability](design/high-availability.ja.md) | Tenant-Sharded Multi-Raft, shards and tenant placement, fault tolerance, client routing, follower reads, shard move and split, and recovery |
 | [Limits and naming rules](design/limits.ja.md) | Size and time limits, error codes, ranges of setting values, type limits, and the characters allowed in names |
 | [Errors and logs](design/errors-and-logs.ja.md) | Channels for each kind of information, kinds of failure, when the process stops and how to recover, rules for errors, log lines and the list of events, audit lines, and what errors and logs must not contain |

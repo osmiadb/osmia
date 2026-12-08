@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/maphash"
 	"math"
 	"slices"
@@ -11,14 +12,19 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -355,7 +361,7 @@ func (s *fuzzRowsSink) Row(values []types.Value) error {
 	return nil
 }
 
-func assertNoInternalError(t *testing.T, op, sql string, err error) {
+func assertNoInternalError(t testing.TB, op, sql string, err error) {
 	t.Helper()
 	if err == nil {
 		return
@@ -961,6 +967,667 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		if mutated {
 			h.close(t)
 			h = newFuzzHarness(t)
+		}
+	})
+}
+
+// cowShardSnap holds the cleanly closed CoW *vfs.Mem image and committed LSN
+// of one shard (or the 1-shard reference node) after seeding. Cloning a full
+// 10-shard + ref cluster takes microseconds via (*vfs.Mem).Clone() without
+// re-running DDL or seed transactions.
+type cowShardSnap struct {
+	id  string
+	dir string
+	fs  *vfs.Mem
+	lsn logentry.LSN
+}
+
+type cowMultiFuzzBase struct {
+	shards    []cowShardSnap
+	ref       cowShardSnap
+	tenants   []string
+	placement shardmap.Map
+}
+
+type cowShardNode struct {
+	inst   *instrumentedShard
+	cancel context.CancelFunc
+}
+
+type cowMultiFuzzCluster struct {
+	clk      *fixedClock
+	router   *multiRouter
+	query    *Processor
+	ref      *cowShardNode
+	nodes    []*cowShardNode
+	catalogs *catalog.Versions
+	tenants  []string
+	mutated  bool
+}
+
+func openCowShardNode(tb testing.TB, id, dir string, memFS *vfs.Mem, baseLSN logentry.LSN, clk clock.Clock, catalogs *catalog.Versions) *cowShardNode {
+	tb.Helper()
+	machine, err := statemachine.Open(memFS, dir, statemachine.Options{
+		Tables: kv.Options{Clock: clock.Real{}},
+	})
+	if err != nil {
+		tb.Fatalf("open state machine %s: %v", id, err)
+	}
+	log := &recordingLog{Log: mem.New()}
+	if baseLSN > 0 {
+		// Fast-forward mem.Log's checkpointed LSN to match the already-applied
+		// CoW state machine image so Run does not replay old entries.
+		for range baseLSN {
+			if _, err := log.Log.Append(context.Background(), nil); err != nil {
+				_ = machine.Close()
+				_ = log.Close()
+				tb.Fatalf("fast-forward log %s: %v", id, err)
+			}
+		}
+		if err := log.Checkpointed(baseLSN); err != nil {
+			_ = machine.Close()
+			_ = log.Close()
+			tb.Fatalf("checkpoint log %s at %d: %v", id, baseLSN, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	run := journaltest.Start(ctx, log, machine)
+	views := machine.Views()
+	state := stateViews{views}
+	highest, err := HighestObjectID(state)
+	if err != nil {
+		cancel()
+		_ = run.Stop()
+		_ = machine.Close()
+		_ = log.Close()
+		tb.Fatalf("HighestObjectID %s: %v", id, err)
+	}
+	adj := adjudicator.Start(adjudicator.Config{
+		Journal:    log,
+		Closed:     journal.ErrClosed,
+		Clock:      clk,
+		LeaderTime: views.LeaderTime(),
+		Floor:      log.CommittedLSN(),
+		ObjectIDs:  highest,
+		ReadChunk:  ReadChunk(state),
+		ReadRange:  readRange(state),
+	})
+	proc, err := Start(ctx, Config{
+		Storage:     state,
+		Journal:     log,
+		Adjudicator: &columnarAlterAdjudicator{Adjudicator: &testAdjudicator{Adjudicator: adj}, views: views},
+		Clock:       clk,
+		Catalogs:    catalogs,
+	})
+	if err != nil {
+		cancel()
+		_ = run.Stop()
+		_ = machine.Close()
+		_ = log.Close()
+		tb.Fatalf("Start %s: %v", id, err)
+	}
+	sh := &instrumentedShard{
+		id:      id,
+		log:     log,
+		machine: machine,
+		run:     run,
+		adj:     adj,
+		proc:    proc,
+		clock:   clk,
+	}
+	sh.inFlightMax.Store(maxInProgress)
+	return &cowShardNode{inst: sh, cancel: cancel}
+}
+
+func (n *cowShardNode) close(tb testing.TB) {
+	tb.Helper()
+	n.cancel()
+	if err := n.inst.run.Stop(); !errors.Is(err, context.Canceled) {
+		tb.Errorf("stop cow shard %s: %v", n.inst.id, err)
+	}
+	if err := n.inst.machine.Close(); err != nil {
+		tb.Errorf("close cow shard %s machine: %v", n.inst.id, err)
+	}
+	if err := n.inst.log.Close(); err != nil {
+		tb.Errorf("close cow shard %s log: %v", n.inst.id, err)
+	}
+}
+
+func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
+	tb.Helper()
+	clk := &fixedClock{t0}
+	placement := shardmap.Default()
+	byShard := tenantsAcrossAllDataShards(placement, 1)
+	sids := shardmap.DefaultDataShardIDs()
+	tenants := make([]string, len(sids))
+	for i, sid := range sids {
+		tenants[i] = byShard[sid][0]
+	}
+
+	allIDs := append([]string{shardmap.MetaID, shardmap.GlobalID}, sids...)
+	fsByID := make(map[string]*vfs.Mem, len(allIDs))
+	nodes := make([]*cowShardNode, len(allIDs))
+	byID := make(map[string]*instrumentedShard, len(allIDs))
+	catalogs := catalog.NewVersions()
+	for i, id := range allIDs {
+		memFS := vfs.NewMem()
+		fsByID[id] = memFS
+		var cat *catalog.Versions
+		if id == shardmap.MetaID {
+			cat = catalogs
+		}
+		n := openCowShardNode(tb, id, "state_"+id, memFS, 0, clk, cat)
+		nodes[i] = n
+		byID[id] = n.inst
+	}
+	refFS := vfs.NewMem()
+	refNode := openCowShardNode(tb, "ref", "state_ref", refFS, 0, clk, nil)
+
+	dataShards := make([]*instrumentedShard, len(sids))
+	for i, id := range sids {
+		dataShards[i] = byID[id]
+	}
+	router := &multiRouter{
+		meta:       byID[shardmap.MetaID],
+		global:     byID[shardmap.GlobalID],
+		dataShards: dataShards,
+		byID:       byID,
+		placement:  placement,
+	}
+	qProc, err := Start(context.Background(), Config{
+		Storage:     instrumentedStorage{byID[shardmap.MetaID]},
+		Journal:     byID[shardmap.MetaID].log,
+		Adjudicator: &testAdjudicator{Adjudicator: byID[shardmap.MetaID].adj},
+		Clock:       clk,
+		Router:      router,
+		Catalogs:    catalogs,
+	})
+	if err != nil {
+		tb.Fatalf("start cow multi query processor: %v", err)
+	}
+	cluster := &cowMultiFuzzCluster{
+		clk:      clk,
+		router:   router,
+		query:    qProc,
+		ref:      refNode,
+		nodes:    nodes,
+		catalogs: catalogs,
+		tenants:  tenants,
+	}
+
+	// Seed 3-Store schema across meta, all shards, and ref.
+	if err := cluster.ddl(tb,
+		step("CREATE TABLE f_orgs (id INT64, name STRING, tier INT64, PRIMARY KEY (id), INDEX (tier))"),
+		step("CREATE TABLE f_items (id INT64, code Nullable(STRING), score Nullable(INT64), amt Nullable(DECIMAL(10, 2)), city Nullable(STRING), tags Array(STRING), g Nullable(INT64) AS (CASE WHEN score IS NULL THEN NULL ELSE score * 2 END) STORED, org Nullable(REF(f_orgs)), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city), INDEX (tags))"),
+		step("CREATE TABLE f_t_orgs (tn STRING, id INT64, name STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
+		step("CREATE TABLE f_t_items (tn STRING, id INT64, code Nullable(STRING), score Nullable(INT64), city Nullable(STRING), org Nullable(REF(f_t_orgs)), TENANT KEY (tn), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city))"),
+		step("CREATE APPEND ONLY TABLE f_ao (at TIMESTAMP, k INT64, s Nullable(STRING), TIME INDEX (at), INDEX (k), INDEX (s))"),
+		step("CREATE APPEND ONLY TABLE f_t_ao (tn STRING, at TIMESTAMP, k INT64, s Nullable(STRING), TENANT KEY (tn), TIME INDEX (at), INDEX (k), INDEX (s))"),
+		step("CREATE STREAM f_stream"),
+		step("CREATE CONSUMER f_worker ON f_stream"),
+	); err != nil {
+		tb.Fatalf("seed cow multi DDL: %v", err)
+	}
+	if err := cluster.execShared(tb,
+		step("INSERT INTO f_orgs (id, name, tier) VALUES (1, 'alpha', 1), (2, 'beta', 2)"),
+		step("INSERT INTO f_items (id, code, score, amt, city, tags, org) VALUES (1, 'c1', 10, 1.50, 'Tokyo', ARRAY['x','y'], 1), (2, 'c2', 20, -0.50, 'Osaka', ARRAY['y'], 2), (3, NULL, NULL, NULL, NULL, ARRAY[], NULL)"),
+		step("INSERT INTO f_ao (at, k, s) VALUES (TIMESTAMP '2026-03-01T00:00:00Z', 1, 'a'), (TIMESTAMP '2026-03-01T00:00:00Z', 2, 'b'), (TIMESTAMP '2026-03-02T00:00:00Z', 3, NULL)"),
+		step("EMIT INTO f_stream TYPE 's_now' PAYLOAD X'01'"),
+		step("EMIT INTO f_stream TYPE 's_sched' PAYLOAD X'02' VISIBLE AFTER INTERVAL '1 hour' NAMED 'f_sh_1'"),
+	); err != nil {
+		tb.Fatalf("seed cow multi shared data: %v", err)
+	}
+	for i, tn := range tenants[:4] {
+		if err := cluster.execTenant(tb, tn,
+			step(fmt.Sprintf("INSERT INTO f_t_orgs (tn, id, name) VALUES ('%s', 1, 'o_%d')", tn, i+1)),
+			step(fmt.Sprintf("INSERT INTO f_t_items (tn, id, code, score, city, org) VALUES ('%s', 1, 'tc1', %d, 'Tokyo', 1), ('%s', 2, 'tc2', %d, 'Osaka', NULL)", tn, (i+1)*10, tn, (i+1)*10+5)),
+			step(fmt.Sprintf("INSERT INTO f_t_ao (tn, at, k, s) VALUES ('%s', TIMESTAMP '2026-03-01T00:00:00Z', %d, 'v%d')", tn, i+1, i+1)),
+			step(fmt.Sprintf("EMIT INTO f_stream TYPE 'tn_ev_%d' PAYLOAD X'03'", i+1)),
+		); err != nil {
+			tb.Fatalf("seed cow multi tenant %s: %v", tn, err)
+		}
+	}
+
+	// Capture clean post-close CoW *vfs.Mem snapshots and LSNs.
+	snaps := make([]cowShardSnap, len(nodes))
+	for i, n := range nodes {
+		lsn := n.inst.log.CommittedLSN()
+		<-n.inst.machine.Views().Wait(lsn)
+		snaps[i] = cowShardSnap{
+			id:  n.inst.id,
+			dir: "state_" + n.inst.id,
+			fs:  fsByID[n.inst.id],
+			lsn: lsn,
+		}
+	}
+	refLSN := refNode.inst.log.CommittedLSN()
+	<-refNode.inst.machine.Views().Wait(refLSN)
+	refSnap := cowShardSnap{id: "ref", dir: "state_ref", fs: refFS, lsn: refLSN}
+
+	cluster.close(tb)
+	return &cowMultiFuzzBase{
+		shards:    snaps,
+		ref:       refSnap,
+		tenants:   tenants,
+		placement: placement,
+	}
+}
+
+func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
+	tb.Helper()
+	clk := &fixedClock{t0}
+	catalogs := catalog.NewVersions()
+	nodes := make([]*cowShardNode, len(b.shards))
+	byID := make(map[string]*instrumentedShard, len(b.shards))
+	for i, sn := range b.shards {
+		var cat *catalog.Versions
+		if sn.id == shardmap.MetaID {
+			cat = catalogs
+		}
+		n := openCowShardNode(tb, sn.id, sn.dir, sn.fs.Clone(), sn.lsn, clk, cat)
+		nodes[i] = n
+		byID[sn.id] = n.inst
+	}
+	refNode := openCowShardNode(tb, b.ref.id, b.ref.dir, b.ref.fs.Clone(), b.ref.lsn, clk, nil)
+	sids := shardmap.DefaultDataShardIDs()
+	dataShards := make([]*instrumentedShard, len(sids))
+	for i, id := range sids {
+		dataShards[i] = byID[id]
+	}
+	router := &multiRouter{
+		meta:       byID[shardmap.MetaID],
+		global:     byID[shardmap.GlobalID],
+		dataShards: dataShards,
+		byID:       byID,
+		placement:  b.placement,
+	}
+	qProc, err := Start(context.Background(), Config{
+		Storage:     instrumentedStorage{byID[shardmap.MetaID]},
+		Journal:     byID[shardmap.MetaID].log,
+		Adjudicator: &testAdjudicator{Adjudicator: byID[shardmap.MetaID].adj},
+		Clock:       clk,
+		Router:      router,
+		Catalogs:    catalogs,
+	})
+	if err != nil {
+		tb.Fatalf("start cloned cow multi query processor: %v", err)
+	}
+	return &cowMultiFuzzCluster{
+		clk:      clk,
+		router:   router,
+		query:    qProc,
+		ref:      refNode,
+		nodes:    nodes,
+		catalogs: catalogs,
+		tenants:  b.tenants,
+	}
+}
+
+func (c *cowMultiFuzzCluster) close(tb testing.TB) {
+	tb.Helper()
+	for _, n := range c.nodes {
+		n.close(tb)
+	}
+	c.ref.close(tb)
+}
+
+func (c *cowMultiFuzzCluster) ddl(tb testing.TB, steps ...Step) error {
+	tb.Helper()
+	_, mErr := c.query.ExecuteTx(context.Background(), tenant.ID{}, steps, nil, nil)
+	assertNoInternalError(tb, "multi DDL", steps[0].SQL, mErr)
+	_, rErr := c.ref.inst.proc.ExecuteTx(context.Background(), tenant.ID{}, steps, nil, nil)
+	assertNoInternalError(tb, "ref DDL", steps[0].SQL, rErr)
+	if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
+		tb.Fatalf("DDL %q parity mismatch: multi=%v ref=%v", steps[0].SQL, mErr, rErr)
+	}
+	if mErr != nil {
+		return mErr
+	}
+	c.mutated = true
+	meta := c.router.meta
+	metaLSN := meta.log.CommittedLSN()
+	<-meta.machine.Views().Wait(metaLSN)
+	ent, err := logentry.DecodeEntry(metaLSN, meta.log.entries[len(meta.log.entries)-1])
+	if err != nil {
+		tb.Fatalf("decode meta DDL entry %d: %v", metaLSN, err)
+	}
+	var writes []commitrequest.Range
+	for _, m := range ent.Mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDelete:
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDeleteRange:
+			writes = append(writes, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+		}
+	}
+	for _, n := range c.nodes[1:] {
+		s := n.inst
+		<-s.machine.Views().Wait(s.log.CommittedLSN())
+		alters, err := testColumnarAlters(s.machine.Views(), ent.Mutations)
+		if err != nil {
+			tb.Fatalf("cow shard %s columnar alters for DDL %d: %v", s.id, metaLSN, err)
+		}
+		ans, err := s.adj.Commit(context.Background(), commitrequest.Request{
+			Snapshot:       s.log.CommittedLSN(),
+			Writes:         writes,
+			Mutations:      slices.Concat(ent.Mutations, alters),
+			Catalog:        s.machine.CatalogVersion(),
+			ChangesCatalog: true,
+			CatalogVersion: metaLSN,
+		})
+		if err != nil || ans.Kind != commitrequest.Committed {
+			tb.Fatalf("cow shard %s sync DDL %d = (%+v, %v)", s.id, metaLSN, ans, err)
+		}
+		<-s.machine.Views().Wait(ans.LSN)
+		s.adj.Release(ans.LSN)
+	}
+	return nil
+}
+
+func (c *cowMultiFuzzCluster) execShared(tb testing.TB, steps ...Step) error {
+	tb.Helper()
+	mRes, mErr := c.router.global.proc.ExecuteTx(context.Background(), tenant.ID{}, steps, nil, nil)
+	assertNoInternalError(tb, "multi shared ExecuteTx", steps[0].SQL, mErr)
+	rRes, rErr := c.ref.inst.proc.ExecuteTx(context.Background(), tenant.ID{}, steps, nil, nil)
+	assertNoInternalError(tb, "ref shared ExecuteTx", steps[0].SQL, rErr)
+	if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
+		tb.Fatalf("shared ExecuteTx %q parity mismatch: multi=%v ref=%v", steps[0].SQL, mErr, rErr)
+	}
+	if mErr != nil {
+		return mErr
+	}
+	c.mutated = true
+	if len(mRes) != len(rRes) {
+		tb.Fatalf("shared ExecuteTx %q step counts %d != %d", steps[0].SQL, len(mRes), len(rRes))
+	}
+	for i := range mRes {
+		if mRes[i].Count != rRes[i].Count {
+			tb.Fatalf("shared ExecuteTx %q step %d count %d != %d", steps[i].SQL, i, mRes[i].Count, rRes[i].Count)
+		}
+	}
+	return nil
+}
+
+func (c *cowMultiFuzzCluster) execTenant(tb testing.TB, tnStr string, steps ...Step) error {
+	tb.Helper()
+	tn, err := tenant.Parse(tnStr, "fuzz tenant")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	sh, err := c.router.ShardForTenant(tnStr)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	inst := sh.(*instrumentedShard)
+	mRes, mErr := inst.proc.ExecuteTx(context.Background(), tn, steps, nil, nil)
+	assertNoInternalError(tb, "multi tenant ExecuteTx", steps[0].SQL, mErr)
+	rRes, rErr := c.ref.inst.proc.ExecuteTx(context.Background(), tn, steps, nil, nil)
+	assertNoInternalError(tb, "ref tenant ExecuteTx", steps[0].SQL, rErr)
+	if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
+		tb.Fatalf("tenant(%s) ExecuteTx %q parity mismatch: multi=%v ref=%v", tnStr, steps[0].SQL, mErr, rErr)
+	}
+	if mErr != nil {
+		return mErr
+	}
+	c.mutated = true
+	if len(mRes) != len(rRes) {
+		tb.Fatalf("tenant(%s) ExecuteTx %q step counts %d != %d", tnStr, steps[0].SQL, len(mRes), len(rRes))
+	}
+	for i := range mRes {
+		if mRes[i].Count != rRes[i].Count {
+			tb.Fatalf("tenant(%s) ExecuteTx %q step %d count %d != %d", tnStr, steps[i].SQL, i, mRes[i].Count, rRes[i].Count)
+		}
+	}
+	return nil
+}
+
+func (c *cowMultiFuzzCluster) checkQuery(t *testing.T, tnStr, sql string, pageSize uint32) {
+	t.Helper()
+	var tn tenant.ID
+	if tnStr != "" {
+		var err error
+		tn, err = tenant.Parse(tnStr, "fuzz query tenant")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pageSize == 0 {
+		var mSink, rSink fuzzRowsSink
+		mErr := c.query.Query(t.Context(), tn, sql, nil, &mSink)
+		assertNoInternalError(t, "multi Query", sql, mErr)
+		rErr := c.ref.inst.proc.Query(t.Context(), tn, sql, nil, &rSink)
+		assertNoInternalError(t, "ref Query", sql, rErr)
+		if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
+			t.Fatalf("Query(%q, tn=%q) parity mismatch: multi=%v ref=%v", sql, tnStr, mErr, rErr)
+		}
+		if mErr != nil {
+			return
+		}
+		if !columnsEqual(mSink.columns, rSink.columns) || !rowsEqual(mSink.rows, rSink.rows) {
+			t.Fatalf("Query(%q, tn=%q) multi rows (%d) != ref rows (%d)", sql, tnStr, len(mSink.rows), len(rSink.rows))
+		}
+		return
+	}
+
+	walk := func(p *Processor, label string) ([][]types.Value, error) {
+		var fwd, lastPage [][]types.Value
+		var tok, lastPrev string
+		for page := 0; page < 32; page++ {
+			var sink fuzzRowsSink
+			toks, err := p.QueryPage(t.Context(), tn, sql, nil, pageSize, tok, &sink)
+			assertNoInternalError(t, label+" QueryPage(fwd)", sql, err)
+			if err != nil {
+				return nil, err
+			}
+			fwd = append(fwd, sink.rows...)
+			lastPage = sink.rows
+			lastPrev = toks.Prev
+			if toks.Next == "" {
+				break
+			}
+			tok = toks.Next
+		}
+		if lastPrev != "" {
+			revPages := [][][]types.Value{lastPage}
+			for prev, bPage := lastPrev, 0; prev != "" && bPage < 32; bPage++ {
+				var sink fuzzRowsSink
+				toks, err := p.QueryPage(t.Context(), tn, sql, nil, pageSize, prev, &sink)
+				assertNoInternalError(t, label+" QueryPage(bwd)", sql, err)
+				if err != nil {
+					t.Fatalf("%s backward QueryPage(%q) failed after forward succeeded: %v", label, sql, err)
+				}
+				revPages = append(revPages, sink.rows)
+				prev = toks.Prev
+			}
+			var bwd [][]types.Value
+			for i := len(revPages) - 1; i >= 0; i-- {
+				bwd = append(bwd, revPages[i]...)
+			}
+			if !rowsEqual(fwd, bwd) {
+				t.Fatalf("%s QueryPage(%q, pageSize=%d) backward (%d) != forward (%d)", label, sql, pageSize, len(bwd), len(fwd))
+			}
+		}
+		return fwd, nil
+	}
+
+	mRows, mErr := walk(c.query, "multi")
+	rRows, rErr := walk(c.ref.inst.proc, "ref")
+	if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
+		t.Fatalf("QueryPage(%q, tn=%q, size=%d) parity mismatch: multi=%v ref=%v", sql, tnStr, pageSize, mErr, rErr)
+	}
+	if mErr == nil && !rowsEqual(mRows, rRows) {
+		t.Fatalf("QueryPage(%q, tn=%q, size=%d) multi (%d) != ref (%d)", sql, tnStr, pageSize, len(mRows), len(rRows))
+	}
+}
+
+// FuzzMultiShardStatefulSQL decodes raw tape bytes into multi-step stateful
+// programs (online ALTER TABLE DDL + 3-Store DML/Tx overlays + cross-tenant /
+// paginated QueryPage) across a 10-node MultiCluster vs 1-shard Ref, resetting
+// mutated state in microseconds via CoW (*vfs.Mem).Clone().
+func FuzzMultiShardStatefulSQL(f *testing.F) {
+	testport.SetSmallThresholds(true)
+	f.Cleanup(func() { testport.SetSmallThresholds(false) })
+
+	// Seed corpus exercising every opcode category (DDL, 3-store DML, overlays,
+	// cross-store queries, and paginated forward/backward walks).
+	seeds := [][]byte{
+		{0, 1, 2, 3, 12, 13, 14, 15},
+		{4, 1, 5, 2, 6, 3, 12, 14},
+		{7, 0, 8, 1, 9, 2, 10, 3, 13, 15},
+		{1, 1, 6, 0, 11, 2, 12, 13},
+		{2, 0, 3, 1, 4, 2, 14, 15},
+		{5, 0, 7, 1, 10, 0, 12, 13, 14},
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+
+	base := newCowMultiFuzzBase(f)
+	cluster := base.clone(f)
+	f.Cleanup(func() {
+		if cluster != nil {
+			cluster.close(f)
+			cluster = nil
+		}
+	})
+
+	f.Fuzz(func(t *testing.T, tape []byte) {
+		if len(tape) == 0 {
+			return
+		}
+		var (
+			addedSharedCols []string
+			addedAOCols     []string
+			stepCount       int
+		)
+		const maxSteps = 8
+		for pos := 0; pos < len(tape) && stepCount < maxSteps; stepCount++ {
+			op := tape[pos] % 16
+			pos++
+			arg := byte(0)
+			if pos < len(tape) {
+				arg = tape[pos]
+				pos++
+			}
+			tnIdx := int(arg) % len(cluster.tenants)
+			tn := cluster.tenants[tnIdx]
+			idVal := 10 + int(arg%12)
+			scoreVal := int(arg%7) - 1
+			cities := []string{"'Tokyo'", "'Osaka'", "'Kyoto'", "NULL"}
+			cityVal := cities[int(arg/4)%len(cities)]
+
+			switch op {
+			case 0: // Online DDL: ADD COLUMN ... DEFAULT on shared KV or AO.
+				col := fmt.Sprintf("fc_%d", stepCount)
+				if arg&1 == 0 {
+					if err := cluster.ddl(t, step(fmt.Sprintf("ALTER TABLE f_items ADD COLUMN %s INT64 DEFAULT %d", col, int(arg%50)))); err == nil {
+						addedSharedCols = append(addedSharedCols, col)
+					}
+				} else {
+					if err := cluster.ddl(t, step(fmt.Sprintf("ALTER TABLE f_ao ADD COLUMN %s INT64 DEFAULT %d", col, int(arg%50)))); err == nil {
+						addedAOCols = append(addedAOCols, col)
+					}
+				}
+			case 1: // Online DDL: DROP previously added column or widen DECIMAL / DROP EXPRESSION.
+				switch {
+				case len(addedSharedCols) > 0 && arg&1 == 0:
+					col := addedSharedCols[len(addedSharedCols)-1]
+					addedSharedCols = addedSharedCols[:len(addedSharedCols)-1]
+					_ = cluster.ddl(t, step("ALTER TABLE f_items DROP COLUMN "+col))
+				case len(addedAOCols) > 0:
+					col := addedAOCols[len(addedAOCols)-1]
+					addedAOCols = addedAOCols[:len(addedAOCols)-1]
+					_ = cluster.ddl(t, step("ALTER TABLE f_ao DROP COLUMN "+col))
+				case arg&2 == 0:
+					_ = cluster.ddl(t, step("ALTER TABLE f_items ALTER COLUMN amt SET DATA TYPE Nullable(DECIMAL(18, 2))"))
+				default:
+					_ = cluster.ddl(t, step("ALTER TABLE f_items ALTER COLUMN g DROP EXPRESSION"))
+				}
+			case 2: // Shared KV upsert ON CONFLICT (id) or (code).
+				if arg&1 == 0 {
+					_ = cluster.execShared(t, step(fmt.Sprintf(
+						"INSERT INTO f_items (id, code, score, amt, city, tags, org) VALUES (%d, 'fc_%d', %d, 2.25, %s, ARRAY['x'], 1) ON CONFLICT (id) DO UPDATE SET score = excluded.score, city = excluded.city",
+						idVal, idVal, scoreVal, cityVal,
+					)))
+				} else {
+					_ = cluster.execShared(t, step(fmt.Sprintf(
+						"INSERT INTO f_items (id, code, score, amt, city, tags, org) VALUES (%d, 'c1', %d, 1.00, %s, ARRAY['z'], 2) ON CONFLICT (code) DO UPDATE SET score = excluded.score",
+						idVal+100, scoreVal, cityVal,
+					)))
+				}
+			case 3: // Shared KV PK-moving UPDATE chain inside one Tx.
+				_ = cluster.execShared(t,
+					step(fmt.Sprintf("INSERT INTO f_items (id, code, score, amt, city, tags, org) VALUES (%d, 'mv_%d', %d, 0.00, %s, ARRAY['m'], 1) ON CONFLICT (id) DO NOTHING", idVal+200, idVal, scoreVal, cityVal)),
+					step(fmt.Sprintf("UPDATE f_items SET id = %d, score = %d WHERE id = %d", idVal+300, scoreVal+5, idVal+200)),
+				)
+			case 4: // Tenant KV INSERT / UPDATE / DELETE (including REF delete attempt).
+				if arg&1 == 0 {
+					_ = cluster.execTenant(t, tn,
+						step(fmt.Sprintf("INSERT INTO f_t_orgs (tn, id, name) VALUES ('%s', 1, 'org_1') ON CONFLICT (id) DO NOTHING", tn)),
+						step(fmt.Sprintf("INSERT INTO f_t_items (tn, id, code, score, city, org) VALUES ('%s', %d, 'tc_%d', %d, %s, 1) ON CONFLICT (id) DO UPDATE SET score = excluded.score", tn, idVal, idVal, scoreVal, cityVal)),
+					)
+				} else {
+					_ = cluster.execTenant(t, tn, step("DELETE FROM f_t_orgs WHERE id = 1"))
+				}
+			case 5: // Shared Append-Only INSERT (same-timestamp cluster + ZoneMap 64B boundary).
+				sLit := fmt.Sprintf("'%s%c'", strings.Repeat("p", 64), 'a'+byte(arg%4))
+				_ = cluster.execShared(t, step(fmt.Sprintf(
+					"INSERT INTO f_ao (at, k, s) VALUES (TIMESTAMP '2026-03-01T00:00:00Z', %d, %s), (TIMESTAMP '2026-03-01T00:00:00Z', %d, 'short')",
+					scoreVal, sLit, scoreVal+1,
+				)))
+			case 6: // Tenant Append-Only INSERT.
+				_ = cluster.execTenant(t, tn, step(fmt.Sprintf(
+					"INSERT INTO f_t_ao (tn, at, k, s) VALUES ('%s', TIMESTAMP '2026-03-01T06:00:00Z', %d, %s)",
+					tn, scoreVal, cityVal,
+				)))
+			case 7: // Stream EMIT + NAMED + ON CONFLICT IGNORE + CANCEL overlay.
+				nm := fmt.Sprintf("fn_%d", arg%4)
+				if arg&1 == 0 {
+					_ = cluster.execShared(t,
+						step(fmt.Sprintf("EMIT INTO f_stream TYPE 'e_%d' PAYLOAD X'aa' VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' ON CONFLICT IGNORE", arg, nm)),
+						step(fmt.Sprintf("CANCEL FROM f_stream NAMED '%s'", nm)),
+					)
+				} else {
+					_ = cluster.execTenant(t, tn,
+						step(fmt.Sprintf("EMIT INTO f_stream TYPE 'te_%d' PAYLOAD X'bb' VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' ON CONFLICT IGNORE", arg, nm)),
+					)
+				}
+			case 8: // TRUNCATE + re-insert on shared AO or KV.
+				if arg&1 == 0 {
+					_ = cluster.execShared(t,
+						step("TRUNCATE TABLE f_ao"),
+						step("INSERT INTO f_ao (at, k, s) VALUES (TIMESTAMP '2026-03-03T00:00:00Z', 9, 'post_tr')"),
+					)
+				} else {
+					_ = cluster.execTenant(t, tn, step(fmt.Sprintf("PURGE TENANT '%s'", tn)))
+				}
+			case 9: // Cross-tenant KV + REF path differential query.
+				cluster.checkQuery(t, "", "SELECT tn, id, score, city, org.name FROM f_t_items WHERE score IS NOT NULL OR city = 'Tokyo' ORDER BY tn, id", 0)
+			case 10: // Cross-store WITH + UNION ALL + GROUP BY differential query.
+				cluster.checkQuery(t, "", "WITH u AS (SELECT 'kv' AS s, count(*) AS c FROM f_t_items UNION ALL SELECT 'ao' AS s, count(*) AS c FROM f_t_ao UNION ALL SELECT 'st' AS s, count(*) AS c FROM f_stream) SELECT s, sum(c) FROM u GROUP BY s ORDER BY s", 0)
+			case 11: // Shared Append-Only vectorized GROUP BY + TLP check.
+				cluster.checkQuery(t, "", "SELECT k, count(*), min(s) FROM f_ao WHERE k >= -1 GROUP BY k ORDER BY k", 0)
+			case 12: // Paginated single-tenant KV forward & backward walk.
+				cluster.checkQuery(t, tn, "SELECT id, score, city FROM f_t_items ORDER BY score DESC NULLS LAST, id ASC", uint32(1+(arg%3)))
+			case 13: // Paginated shared KV with path forward & backward walk.
+				cluster.checkQuery(t, "", "SELECT id, city, org.name FROM f_items ORDER BY city NULLS FIRST, id ASC", uint32(1+(arg%3)))
+			case 14: // Paginated single-tenant Append-Only DESC forward & backward walk.
+				cluster.checkQuery(t, tn, "SELECT at, k, s FROM f_t_ao ORDER BY at DESC", uint32(1+(arg%2)))
+			case 15: // Paginated scheduled_events NoTenant DESC forward & backward walk.
+				cluster.checkQuery(t, "", "SELECT type, visible_at FROM scheduled_events(f_stream) WHERE tenant IS NULL ORDER BY visible_at DESC", 1)
+			}
+		}
+
+		// Always run a final cross-store parity check across MultiCluster vs Ref.
+		cluster.checkQuery(t, "", "SELECT id, score, city FROM f_items ORDER BY id", 0)
+		cluster.checkQuery(t, "", "SELECT tn, id, score FROM f_t_items ORDER BY tn, id", 0)
+
+		// Reset mutated state in microseconds via CoW (*vfs.Mem).Clone().
+		if cluster.mutated {
+			cluster.close(t)
+			cluster = base.clone(t)
 		}
 	})
 }

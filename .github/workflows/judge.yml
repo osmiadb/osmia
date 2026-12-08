@@ -89,12 +89,21 @@ jobs:
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # The completion run runs in 16 parts. Each part has the same share of
+    # the runs of each variant of each fault. The runs of a part keep the
+    # four CPUs of the runner busy, so the time of a part depends on the
+    # speed of the runner. Measured in 12 parts, in three runs of CI with
+    # two seeds, a part took from 275 to 925 seconds, and the median was
+    # 515 seconds. The slowest runner took 3.4 times as long as the
+    # fastest. In 16 parts, a part has three quarters of that work, so the
+    # slowest part takes about 12 minutes, well under -timeout 20m. When a
+    # part nears the timeout, add parts.
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     env:
-      SHARDS: "8"
+      SHARDS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -144,9 +144,13 @@ func EachColumnarRow(fn func(ColumnarRow) error) func(ColumnarBatch) error {
 	}
 }
 
-// columnarBatchRows is the most rows of a batch that ScanColumnar of a Tx
-// builds of the rows of the snapshot and of its own appends.
-const columnarBatchRows = 2048
+// columnarBatchRows and columnarBatchBytes bound each batch that ScanColumnar
+// of a Tx builds of the rows of the snapshot and of its own appends. A batch
+// always holds at least one row.
+const (
+	columnarBatchRows  = 2048
+	columnarBatchBytes = 1 << 20
+)
 
 // Appended is a row that a statement appends to an Append-Only table.
 type Appended struct {
@@ -504,8 +508,14 @@ func (t *Tx) ownRows(def *catalog.Table, o ColumnarScan, oneTenant bool) ([]ownR
 		return rows, nil
 	}
 	var kept []ownRow
-	for at := 0; at < len(rows); at += columnarBatchRows {
-		part := rows[at:min(at+columnarBatchRows, len(rows))]
+	for at := 0; at < len(rows); {
+		end := at + 1
+		batchBytes := len(rows[at].value)
+		for end < len(rows) && end-at < columnarBatchRows && batchBytes+len(rows[end].value) <= columnarBatchBytes {
+			batchBytes += len(rows[end].value)
+			end++
+		}
+		part := rows[at:end]
 		var b ColumnarBatch
 		for _, r := range part {
 			b = appendBatchRow(b, r)
@@ -522,6 +532,7 @@ func (t *Tx) ownRows(def *catalog.Table, o ColumnarScan, oneTenant bool) ([]ownR
 			last = i
 			kept = append(kept, part[i])
 		}
+		at = end
 	}
 	return kept, nil
 }
@@ -597,6 +608,7 @@ type ownMerge struct {
 	ordered bool
 	fn      func(ColumnarBatch) error
 	out     ColumnarBatch
+	bytes   int
 }
 
 // before reports whether the own row r comes before the row of the
@@ -609,11 +621,17 @@ func (m *ownMerge) before(r ownRow, time int64) bool {
 	return r.time < time
 }
 
-// add adds the row r to the batch, and passes the batch on when it is
-// full.
+// add adds the row r to the batch, and passes the batch on when it reaches
+// columnarBatchRows or columnarBatchBytes.
 func (m *ownMerge) add(r ownRow) error {
+	if len(m.out.Times) > 0 && m.bytes+len(r.value) > columnarBatchBytes {
+		if err := m.flush(); err != nil {
+			return err
+		}
+	}
 	m.out = appendBatchRow(m.out, r)
-	if len(m.out.Times) == columnarBatchRows {
+	m.bytes += len(r.value)
+	if len(m.out.Times) == columnarBatchRows || m.bytes >= columnarBatchBytes {
 		return m.flush()
 	}
 	return nil
@@ -626,6 +644,7 @@ func (m *ownMerge) flush() error {
 	}
 	b := m.out
 	m.out = ColumnarBatch{}
+	m.bytes = 0
 	return m.fn(b)
 }
 

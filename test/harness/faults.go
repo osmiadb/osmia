@@ -401,8 +401,16 @@ func faultSeed(s Seed, f, i int) Seed {
 }
 
 // planFaultRuns returns the non-crash-point runs of cfg, filtered to cfg.Part.
+//
+// Some variants take much longer than others, and the variants of a fault
+// take turns in its runs. So the parts take the runs of each variant in turn,
+// and each part has the same share of each variant, give or take one run.
+// The turn of the parts goes on from one variant to the next, so each part
+// also has the same share of all the runs, give or take one run.
 func planFaultRuns(cfg FaultConfig) []faultRun {
+	part := cfg.Part.normalized()
 	var runs []faultRun
+	dealt := 0
 	add := func(f int, n int) {
 		vs := faultVariants(FaultNames[f])
 		var take []int
@@ -414,7 +422,17 @@ func planFaultRuns(cfg FaultConfig) []faultRun {
 		if len(take) == 0 {
 			return
 		}
+		partOf := make([]int, n)
+		for j := range take {
+			for i := j; i < n; i += len(take) {
+				partOf[i] = dealt % part.Total
+				dealt++
+			}
+		}
 		for i := range n {
+			if partOf[i] != part.Index {
+				continue
+			}
 			v := take[i%len(take)]
 			runs = append(runs, faultRun{fault: FaultNames[f], variant: v, seed: faultSeed(cfg.Seed, f, i), name: vs[v].name})
 		}
@@ -424,16 +442,6 @@ func planFaultRuns(cfg FaultConfig) []faultRun {
 	add(3, cfg.Size.Corruptions)
 	add(4, cfg.Size.ClockJumps)
 	add(5, cfg.Size.Disconnects)
-	part := cfg.Part.normalized()
-	if part.Total > 1 {
-		var partRuns []faultRun
-		for i, fr := range runs {
-			if i%part.Total == part.Index {
-				partRuns = append(partRuns, fr)
-			}
-		}
-		runs = partRuns
-	}
 	return runs
 }
 

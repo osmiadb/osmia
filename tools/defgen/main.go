@@ -3,12 +3,14 @@
 //
 // Usage:
 //
-//	go run ./tools/defgen [-check]
+//	go run ./tools/defgen [-check] [-export <dir>]
 //
-// Without -check, defgen writes every output that differs from a fresh
-// generation, and removes the generated Go files that no source generates.
-// With -check, defgen writes nothing, and fails when any output differs from
-// a fresh generation.
+// Without -check or -export, defgen writes every output that differs from a
+// fresh generation, and removes the generated Go files that no source
+// generates. With -check, defgen writes nothing, and fails when any output
+// differs from a fresh generation or when the release export fails. With
+// -export, defgen validates every source and writes osmia-sql.tmLanguage.json
+// and osmia-spec.json into <dir>.
 //
 // defgen makes these outputs:
 //
@@ -68,12 +70,24 @@ func run(args []string, out *strings.Builder) int {
 	flags := flag.NewFlagSet("defgen", flag.ContinueOnError)
 	flags.SetOutput(out)
 	check := flags.Bool("check", false, "write nothing, and fail when any output differs from a fresh generation")
+	exportDir := flags.String("export", "", "write osmia-sql.tmLanguage.json and osmia-spec.json into the directory")
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
 	if flags.NArg() != 0 {
 		fmt.Fprintf(out, "defgen: unexpected argument %q\n", flags.Arg(0))
 		return exitUsage
+	}
+	if *check && *exportDir != "" {
+		fmt.Fprintf(out, "defgen: -check and -export cannot be used together\n")
+		return exitUsage
+	}
+	if *exportDir != "" {
+		if err := writeExport(*exportDir, out); err != nil {
+			fmt.Fprintf(out, "defgen: %v\n", err)
+			return exitFailure
+		}
+		return 0
 	}
 	cs, err := generateChanges()
 	if err == nil && *check {
@@ -118,8 +132,22 @@ func generate(root fs.FS) (_ outputs, err error) {
 		}
 	}()
 
-	want, err := listOutputs(root, func() (*protoregistry.Files, error) { return buildSchemas(tmp) })
+	var cached *protoregistry.Files
+	schemas := func() (*protoregistry.Files, error) {
+		if cached == nil {
+			var serr error
+			cached, serr = buildSchemas(tmp)
+			if serr != nil {
+				return nil, serr
+			}
+		}
+		return cached, nil
+	}
+	want, err := listOutputs(root, schemas)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := exportOutputs(root, schemas); err != nil {
 		return nil, err
 	}
 	if err := bufGenerate(tmp, want); err != nil {

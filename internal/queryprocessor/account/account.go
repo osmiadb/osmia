@@ -300,6 +300,14 @@ type Statement struct {
 	// memory is the count of the working memory: of the statement with its
 	// scopes, or of the rows that a scope holds itself.
 	memory int64
+	// peak is the highest working memory held by the statement at one time,
+	// maintained on the root Statement (whole == nil).
+	peak int64
+	// activeScopes is the number of currently active child scopes on the root
+	// Statement (whole == nil).
+	activeScopes int
+	// active is true while a child scope is counted in whole.activeScopes.
+	active bool
 }
 
 // Transaction returns the account of the transaction of s.
@@ -309,6 +317,26 @@ func (s *Statement) Transaction() *Transaction { return s.tx }
 // a scope, it is the count of the rows that the scope holds itself.
 func (s *Statement) Memory() int64 { return s.memory }
 
+// PeakMemory returns the highest working memory in bytes that the statement
+// of s held at any point so far.
+func (s *Statement) PeakMemory() int64 {
+	whole := s
+	if s.whole != nil {
+		whole = s.whole
+	}
+	return whole.peak
+}
+
+// ActiveScopes returns the number of child scopes of the statement of s that
+// have not been released.
+func (s *Statement) ActiveScopes() int {
+	whole := s
+	if s.whole != nil {
+		whole = s.whole
+	}
+	return whole.activeScopes
+}
+
 // Scope returns the account of one run of a part of the statement of s.
 // The rows that the run holds count in the working memory of the statement
 // until Release.
@@ -317,15 +345,21 @@ func (s *Statement) Scope() *Statement {
 	if s.whole != nil {
 		whole = s.whole
 	}
-	return &Statement{tx: s.tx, whole: whole}
+	whole.activeScopes++
+	return &Statement{tx: s.tx, whole: whole, active: true}
 }
 
 // Release ends the scope s: the statement holds the rows of s no more, and
 // its working memory does not count them. A scope inside s is released
-// before s.
+// before s. Releasing an already released scope is a no-op.
 func (s *Statement) Release() {
+	if s.whole == nil || !s.active {
+		return
+	}
+	s.active = false
 	s.whole.memory -= s.memory
 	s.memory = 0
+	s.whole.activeScopes--
 }
 
 // ReleaseBytes frees n bytes that s previously held, reducing the working
@@ -358,7 +392,14 @@ func (s *Statement) Hold(size int) error {
 			dberr.Field(reasons.MetadataLimit, "statement_memory"))
 	}
 	whole.memory = n
+	if n > whole.peak {
+		whole.peak = n
+	}
 	if s.whole != nil {
+		if !s.active {
+			s.active = true
+			whole.activeScopes++
+		}
 		s.memory += int64(size)
 	}
 	return nil

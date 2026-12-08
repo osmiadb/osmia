@@ -6,11 +6,13 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -18,8 +20,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // memTable creates a single-table catalog with columns (id INT64 PRIMARY KEY,
@@ -563,6 +567,9 @@ func TestWorkingMemoryZeroLeakOnMidStreamAbortAndError(t *testing.T) {
 			t.Errorf("%s: acct.Memory() = %d after abort, want baseline %d (leaked %d bytes)",
 				label, acct.Memory(), baseline, acct.Memory()-baseline)
 		}
+		if acct.ActiveScopes() != 0 {
+			t.Errorf("%s: acct.ActiveScopes() = %d after abort, want 0", label, acct.ActiveScopes())
+		}
 	}
 
 	// 1. runHeapPage aborted by mid-scan division by zero in ORDER BY.
@@ -900,3 +907,178 @@ func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
 	err = Stream(mapTx, newMemAcct(t, nil), planSQL(t, mapTx, mapKeysOverSQL, nil, false), nil, &pageTestLeader{}, &sinkRows{})
 	wantComputedValueLimit(t, "map_keys at 10000 entries over 32 MiB", err)
 }
+
+// Layer 2 MidScanProbe for Columnar ColBatch decoding, txn.ownMerge batching,
+// and vectorized groupColumns / vecCall.values evaluation against
+// statement_memory (64 MiB), plus Layer 1 ScopeAudit (ActiveScopes == 0).
+func TestColumnarBatchAndVectorGroupMidScanProbe(t *testing.T) {
+	ts0, ok := timeval.TimestampFromMicros(1_700_000_000_000_000)
+	if !ok {
+		t.Fatal("invalid timestamp")
+	}
+
+	// 1. MidScanProbe inside ScanTimeBatches: even when storage delivers 64
+	//    large 512 KiB rows (32 MiB) in one ColumnarBatch, ScanTimeBatches must
+	//    slice and decode bounded sub-batches (<= 2 MiB each) so a single live
+	//    ColBatch cannot amplify heap by tens/hundreds of MiB.
+	t.Run("ColBatch/bounded-decode-footprint", func(t *testing.T) {
+		def := colTable(t)
+		const (
+			rowCount = 64
+			padBytes = 512 << 10
+		)
+		bigPad := types.StringValue(strings.Repeat("x", padBytes))
+		rows := make([][]types.Value, rowCount)
+		for i := range rows {
+			ts, _ := timeval.TimestampFromMicros(ts0.Micros() + int64(i)*1000)
+			rows[i] = []types.Value{types.TimestampValue(ts), types.Int64Value(int64(i)), types.StringValue("k"), bigPad}
+		}
+		ctx := newColTxn(def, 2048, rows...)
+		var (
+			maxBatchBytes int
+			batches       int
+			totalRows     int
+		)
+		err := access.ScanTimeBatches(ctx, access.Table{Def: def}, access.FullTimeScan, func(b *access.ColBatch) (bool, error) {
+			batches++
+			var rawBytes int
+			for _, i := range b.Sel {
+				rawBytes += b.Bytes[i]
+				totalRows++
+			}
+			if rawBytes > maxBatchBytes {
+				maxBatchBytes = rawBytes
+			}
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanTimeBatches failed: %v", err)
+		}
+		if totalRows != rowCount {
+			t.Fatalf("totalRows = %d, want %d", totalRows, rowCount)
+		}
+		const maxAllowed = 2 << 20
+		t.Logf("ColBatch MidScanProbe: batches=%d maxBatchRawBytes=%d KiB (bound=%d KiB)", batches, maxBatchBytes>>10, maxAllowed>>10)
+		if maxBatchBytes > maxAllowed {
+			t.Fatalf("ColBatch MidScanProbe: single batch decoded %d MiB (> %d MiB bound; unbounded ColBatch decoding)", maxBatchBytes>>20, maxAllowed>>20)
+		}
+	})
+
+	// 2. Vectorized groupColumns + vecCall.values expansion over tiny rows:
+	//    128 rows x substring(1 MiB param, 1, n) = 128 MiB > 64 MiB
+	//    statement_memory must fail with SIZE_LIMIT_EXCEEDED(statement_memory)
+	//    and release all scopes.
+	t.Run("groupColumns/vecCall-over-statement-memory", func(t *testing.T) {
+		def := colTable(t)
+		const nRows = 128
+		rows := make([][]types.Value, nRows)
+		for i := range rows {
+			ts, _ := timeval.TimestampFromMicros(ts0.Micros() + int64(i)*1000)
+			rows[i] = []types.Value{types.TimestampValue(ts), types.Int64Value(1 << 20), types.StringValue(fmt.Sprintf("g%d", i%4)), types.Null()}
+		}
+		ctx := newColTxn(def, 2048, rows...)
+		oneMiB := types.StringValue(strings.Repeat("v", 1<<20))
+		params := []types.Value{oneMiB}
+		p := planSQL(t, ctx.pageTestTxn, "SELECT s, count(substring(?, 1, n)) AS c FROM t GROUP BY s", params, false)
+
+		acct := newMemAcct(t, nil)
+		err := Stream(ctx, acct, p, params, &pageTestLeader{}, &sinkRows{})
+		wantStatementMemoryLimit(t, "groupColumns vecCall 128 MiB expansion", err)
+		if acct.Memory() != 0 || acct.ActiveScopes() != 0 {
+			t.Fatalf("after groupColumns SIZE_LIMIT_EXCEEDED: memory=%d activeScopes=%d, want 0, 0", acct.Memory(), acct.ActiveScopes())
+		}
+	})
+
+	// 3. Vectorized groupColumns under-limit: 32 rows x substring(1 MiB param, 1, n)
+	//    = 32 MiB <= 64 MiB succeeds, charges PeakMemory >= 32 MiB, and releases
+	//    all scopes cleanly.
+	t.Run("groupColumns/vecCall-under-limit-accounts-and-releases", func(t *testing.T) {
+		def := colTable(t)
+		const nRows = 32
+		rows := make([][]types.Value, nRows)
+		for i := range rows {
+			ts, _ := timeval.TimestampFromMicros(ts0.Micros() + int64(i)*1000)
+			rows[i] = []types.Value{types.TimestampValue(ts), types.Int64Value(1 << 20), types.StringValue(fmt.Sprintf("g%d", i%4)), types.Null()}
+		}
+		ctx := newColTxn(def, 2048, rows...)
+		oneMiB := types.StringValue(strings.Repeat("v", 1<<20))
+		params := []types.Value{oneMiB}
+		p := planSQL(t, ctx.pageTestTxn, "SELECT s, count(substring(?, 1, n)) AS c FROM t GROUP BY s", params, false)
+
+		acct := newMemAcct(t, nil)
+		sink := &sinkRows{}
+		if err := Stream(ctx, acct, p, params, &pageTestLeader{}, sink); err != nil {
+			t.Fatalf("groupColumns 32 MiB failed: %v", err)
+		}
+		if sink.count != 4 {
+			t.Fatalf("groupColumns rows = %d, want 4", sink.count)
+		}
+		if acct.PeakMemory() < 32<<20 {
+			t.Fatalf("groupColumns PeakMemory = %d, want >= %d", acct.PeakMemory(), 32<<20)
+		}
+		if acct.Memory() != 0 || acct.ActiveScopes() != 0 {
+			t.Fatalf("after groupColumns success: memory=%d activeScopes=%d, want 0, 0", acct.Memory(), acct.ActiveScopes())
+		}
+	})
+
+	// 4. txn.Tx.ScanColumnar ownMerge MidScanProbe: 32 appended rows x 512 KiB
+	//    (16 MiB) must flush in bounded byte batches (<= 2 MiB per batch) instead
+	//    of buffering all 16 MiB into one ColumnarBatch.
+	t.Run("txn.ownMerge/bounded-batch-bytes", func(t *testing.T) {
+		def := colTable(t)
+		req := account.NewRequest(t.Context(), tenant.ID{}, account.User)
+		tx := txn.New(emptySnap{cat: catalog.NewVersions().Take(0)}, nil, req)
+		const (
+			rowCount = 32
+			padBytes = 512 << 10
+		)
+		bigVal := canonical(def, []types.Value{types.TimestampValue(ts0), types.Int64Value(1), types.StringValue("a"), types.StringValue(strings.Repeat("z", padBytes))})
+		appends := make([]txn.Appended, rowCount)
+		for i := range appends {
+			appends[i] = txn.Appended{Time: ts0.Micros() + int64(i)*1000, Value: bigVal}
+		}
+		if err := tx.Append(def, appends); err != nil {
+			t.Fatalf("tx.Append: %v", err)
+		}
+		var maxBatchBytes, batches, total int
+		err := tx.ScanColumnar(def, txn.ColumnarScan{TimeMin: ts0.Micros(), TimeMax: ts0.Micros() + 1_000_000}, func(b txn.ColumnarBatch) error {
+			batches++
+			var sz int
+			for _, v := range b.Values {
+				sz += len(v)
+				total++
+			}
+			if sz > maxBatchBytes {
+				maxBatchBytes = sz
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("tx.ScanColumnar: %v", err)
+		}
+		if total != rowCount {
+			t.Fatalf("total = %d, want %d", total, rowCount)
+		}
+		const maxAllowed = 2 << 20
+		t.Logf("txn.ownMerge MidScanProbe: batches=%d maxBatchBytes=%d KiB (bound=%d KiB)", batches, maxBatchBytes>>10, maxAllowed>>10)
+		if maxBatchBytes > maxAllowed {
+			t.Fatalf("txn.ownMerge emitted %d MiB in one batch (> %d MiB bound)", maxBatchBytes>>20, maxAllowed>>20)
+		}
+	})
+}
+
+type emptySnap struct {
+	cat *catalog.Version
+}
+
+func (emptySnap) LSN() logentry.LSN                                                  { return 0 }
+func (emptySnap) Taken() time.Time                                                   { return time.Time{} }
+func (s emptySnap) Catalog() *catalog.Version                                        { return s.cat }
+func (emptySnap) Check() error                                                       { return nil }
+func (emptySnap) Close() error                                                       { return nil }
+func (emptySnap) Get([]byte) ([]byte, bool, error)                                   { return nil, false, nil }
+func (emptySnap) Scan(_, _ []byte, _ func(key, value []byte) error) error            { return nil }
+func (emptySnap) ScanReverse(_, _ []byte, _ func(key, value []byte) error) error     { return nil }
+func (emptySnap) Cursor() (txn.Cursor, error)                                        { return nil, nil }
+func (emptySnap) StreamEvent(logentry.StreamID, uint64) ([]byte, error)              { return nil, nil }
+func (emptySnap) ScanColumnar(txn.ColumnarRead, func(txn.ColumnarBatch) error) error { return nil }

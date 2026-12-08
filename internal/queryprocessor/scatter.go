@@ -102,10 +102,10 @@ type singleShardRouter struct {
 	shard singleShard
 }
 
-func (r singleShardRouter) Meta() Shard                            { return r.shard }
-func (r singleShardRouter) Global() Shard                          { return r.shard }
-func (r singleShardRouter) DataShards() []Shard                    { return []Shard{r.shard} }
-func (r singleShardRouter) ShardForTenant(string) (Shard, error)   { return r.shard, nil }
+func (r singleShardRouter) Meta() Shard                          { return r.shard }
+func (r singleShardRouter) Global() Shard                        { return r.shard }
+func (r singleShardRouter) DataShards() []Shard                  { return []Shard{r.shard} }
+func (r singleShardRouter) ShardForTenant(string) (Shard, error) { return r.shard, nil }
 
 func (r singleShardRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
 	if err := r.shard.reader.waitApplied(ctx, r.shard.reader.journal.CommittedLSN()); err != nil {
@@ -594,10 +594,10 @@ func (b *metaBindView) Get(_ txn.Source, key []byte) ([]byte, bool, error) {
 	return b.mv.metaGet(key)
 }
 func (b *metaBindView) Lookup(key []byte) ([]byte, bool, error) { return b.mv.metaGet(key) }
-func (b *metaBindView) Catalog() catalog.Reader                { return b.mv.Catalog() }
-func (b *metaBindView) SnapshotCatalog() catalog.Reader        { return b.mv.Catalog() }
-func (b *metaBindView) Tenant() tenant.ID                      { return b.mv.Tenant() }
-func (b *metaBindView) Time() time.Time                        { return b.mv.Time() }
+func (b *metaBindView) Catalog() catalog.Reader                 { return b.mv.Catalog() }
+func (b *metaBindView) SnapshotCatalog() catalog.Reader         { return b.mv.Catalog() }
+func (b *metaBindView) Tenant() tenant.ID                       { return b.mv.Tenant() }
+func (b *metaBindView) Time() time.Time                         { return b.mv.Time() }
 func (b *metaBindView) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
 	return b.mv.scanSingle(b.mv.meta, lower, upper, fn)
 }
@@ -612,22 +612,31 @@ func (b *metaBindView) LookupRangeReverse(lower, upper []byte, fn func(key, valu
 }
 func (b *metaBindView) RecordReadRange(txn.Source, []byte, []byte) error { return nil }
 func (b *metaBindView) RecordReadKey(txn.Source, []byte) error           { return nil }
-func (b *metaBindView) Cursor() (txn.ReadCursor, error)                       { return b.mv.Cursor() }
-func (b *metaBindView) Put([]byte, []byte)                                    { b.mv.wroteOnce() }
-func (b *metaBindView) Delete([]byte)                                         { b.mv.wroteOnce() }
-func (b *metaBindView) PutRow([]byte, []byte, txn.Rows)                       { b.mv.wroteOnce() }
-func (b *metaBindView) DeleteRow([]byte, txn.Rows)                            { b.mv.wroteOnce() }
-func (b *metaBindView) DeleteRange([]byte, []byte)                            { b.mv.wroteOnce() }
-func (b *metaBindView) DeleteRanges(txn.Ranges) error                         { b.mv.wroteOnce(); return b.mv.wrote() }
-func (b *metaBindView) Wrote([]byte) bool                                     { return false }
-func (b *metaBindView) Require(txn.Precondition)                              { b.mv.wroteOnce() }
-func (b *metaBindView) Truncated(*catalog.Table, tenant.ID)                   { b.mv.wroteOnce() }
-func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.ID) bool         { return false }
-func (b *metaBindView) CatalogBytes() (int64, error)                          { b.mv.wroteOnce(); return 0, b.mv.wrote() }
-func (b *metaBindView) NewObjectID() (catalog.ObjectID, error)                { b.mv.wroteOnce(); return 0, b.mv.wrote() }
-func (b *metaBindView) TakeNumber(commitrequest.Mark, uint64) (uint64, error) { b.mv.wroteOnce(); return 0, b.mv.wrote() }
-func (b *metaBindView) RaiseCounter(commitrequest.Mark, uint64, uint64) error { b.mv.wroteOnce(); return b.mv.wrote() }
-func (b *metaBindView) Inserted(*catalog.Table, []types.Value)                { b.mv.wroteOnce() }
+func (b *metaBindView) Cursor() (txn.ReadCursor, error)                  { return b.mv.Cursor() }
+func (b *metaBindView) Put([]byte, []byte)                               { b.mv.wroteOnce() }
+func (b *metaBindView) Delete([]byte)                                    { b.mv.wroteOnce() }
+func (b *metaBindView) PutRow([]byte, []byte, txn.Rows)                  { b.mv.wroteOnce() }
+func (b *metaBindView) DeleteRow([]byte, txn.Rows)                       { b.mv.wroteOnce() }
+func (b *metaBindView) DeleteRange([]byte, []byte)                       { b.mv.wroteOnce() }
+func (b *metaBindView) DeleteRanges(txn.Ranges) error                    { b.mv.wroteOnce(); return b.mv.wrote() }
+func (b *metaBindView) Wrote([]byte) bool                                { return false }
+func (b *metaBindView) Require(txn.Precondition)                         { b.mv.wroteOnce() }
+func (b *metaBindView) Truncated(*catalog.Table, tenant.ID)              { b.mv.wroteOnce() }
+func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.ID) bool    { return false }
+func (b *metaBindView) CatalogBytes() (int64, error)                     { b.mv.wroteOnce(); return 0, b.mv.wrote() }
+func (b *metaBindView) NewObjectID() (catalog.ObjectID, error) {
+	b.mv.wroteOnce()
+	return 0, b.mv.wrote()
+}
+func (b *metaBindView) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
+	b.mv.wroteOnce()
+	return 0, b.mv.wrote()
+}
+func (b *metaBindView) RaiseCounter(commitrequest.Mark, uint64, uint64) error {
+	b.mv.wroteOnce()
+	return b.mv.wrote()
+}
+func (b *metaBindView) Inserted(*catalog.Table, []types.Value) { b.mv.wroteOnce() }
 func (b *metaBindView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
 	return nil, nil, false
 }
@@ -657,9 +666,9 @@ func (b *metaBindView) Settle(commitrequest.ConsumerSettle, bool) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
 }
-func (b *metaBindView) Emits() int                                             { return 0 }
+func (b *metaBindView) Emits() int                                            { return 0 }
 func (b *metaBindView) TruncateStream(catalog.ObjectID, string, bool, string) { b.mv.wroteOnce() }
-func (b *metaBindView) PurgeStreams(string)                                    { b.mv.wroteOnce() }
+func (b *metaBindView) PurgeStreams(string)                                   { b.mv.wroteOnce() }
 func (b *metaBindView) Append(*catalog.Table, []txn.Appended) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
@@ -891,13 +900,29 @@ func noTenantStreamRange(lower, upper []byte) bool {
 	return err == nil && bytes.Compare(upper, span.End) <= 0
 }
 
+// noTenantConsumerRange reports whether [lower, upper) falls within the span
+// of the per-tenant Consumer state keys (marks 0x01..0x08, excluding
+// shard-wide shard metadata 0x00 and DLQ age 0x09) of one Consumer with no
+// tenant, which live exclusively on Shard 0.
+func noTenantConsumerRange(lower, upper []byte) bool {
+	if upper == nil {
+		return false
+	}
+	consumerID, kt, _, err := keyspace.DecodeConsumerStatePrefix(lower)
+	if err != nil || kt.HasTenant() {
+		return false
+	}
+	span, err := keyspace.ConsumerTenantStateSpan(consumerID, kt)
+	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
+}
+
 // streamShards returns the shards that hold the keys of the kind k of a
 // Stream in [lower, upper): the Data Shard of one tenant when the range is
 // in the span of that tenant, Shard 0 when it is in the span of the events
-// with no tenant, and Shard 0 and every Data Shard otherwise. A range of
-// the keys of the state of a Consumer with no tenant is on every shard too,
-// because each shard has the keys of the state of the Consumer on the shard
-// under that prefix. Each shard is once in the result.
+// with no tenant or in the per-tenant state submarks (0x01..0x08) of a
+// Consumer with no tenant, and Shard 0 and every Data Shard otherwise
+// (including shard-wide Consumer marks 0x00 and 0x09). Each shard is once
+// in the result.
 func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
 	if k == keys.StreamEvent || k == keys.ConsumerState {
 		if tid, single := singleTenantRange(k, lower, upper); single {
@@ -912,6 +937,9 @@ func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSna
 		return nil, fmt.Errorf("shard %q snapshot was not opened for the events with no tenant", mv.router.Global().ID())
 	}
 	if k == keys.StreamEvent && noTenantStreamRange(lower, upper) {
+		return []*shardSnap{mv.global}, nil
+	}
+	if k == keys.ConsumerState && noTenantConsumerRange(lower, upper) {
 		return []*shardSnap{mv.global}, nil
 	}
 	shards := []*shardSnap{mv.global}
@@ -1240,7 +1268,7 @@ func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper [
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if len(chunk.ends) > 0 && (len(chunk.ends) == 2*queryChunkKeys || len(chunk.buf) >= queryChunkBytes) {
+			if len(chunk.ends) > 0 && (len(chunk.ends) == 2*queryChunkKeys || len(chunk.buf)+len(key)+len(value) > queryChunkBytes) {
 				more = true
 				return errChunkFull
 			}
@@ -1269,7 +1297,7 @@ func emitChunks(ctx context.Context, check func() error, sn *shardSnap, lower, u
 				return err
 			}
 		}
-		chunk, err := scanChunkFromSnap(ctx, sn, lower, upper, getScanner)
+		chunk, err := scanChunkFromSnap(ctx, sn, lower, upper, false, getScanner)
 		if err != nil {
 			return err
 		}
@@ -1293,10 +1321,16 @@ type scanChunk struct {
 	buf  []byte
 	ends []int
 	next []byte
+	lazy bool
 	err  error
 }
 
-func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (scanner, error)) (scanChunk, error) {
+// scanChunkFromSnap reads up to queryChunkKeys keys and queryChunkBytes bytes
+// from sn in [lower, upper). When deferLarge is true and the first key+value
+// exceeds queryChunkBytes, only the key is buffered (chunk.lazy = true) so
+// multi-shard merge heaps do not retain multiple large values simultaneously;
+// the value is loaded on demand when that key reaches the head of the merge.
+func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, deferLarge bool, getScanner func(*shardSnap) (scanner, error)) (scanChunk, error) {
 	var chunk scanChunk
 	err := sn.read(func(View) error {
 		if err := ctx.Err(); err != nil {
@@ -1310,9 +1344,15 @@ func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if len(chunk.ends) > 0 && (len(chunk.ends) == 2*queryChunkKeys || len(chunk.buf) >= queryChunkBytes) {
+			if len(chunk.ends) > 0 && (len(chunk.ends) == 2*queryChunkKeys || chunk.lazy || len(chunk.buf)+len(key)+len(value) > queryChunkBytes) {
 				chunk.next = append([]byte(nil), key...)
 				return errChunkFull
+			}
+			if deferLarge && len(key)+len(value) > queryChunkBytes {
+				chunk.buf = append(chunk.buf, key...)
+				chunk.ends = append(chunk.ends, len(chunk.buf), len(chunk.buf))
+				chunk.lazy = true
+				return nil
 			}
 			chunk.buf = append(chunk.buf, key...)
 			chunk.ends = append(chunk.ends, len(chunk.buf))
@@ -1330,7 +1370,7 @@ func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, 
 
 // shardStream is one shard's cursor in the k-way key-ordered merge heap.
 type shardStream struct {
-	ch    <-chan scanChunk
+	sn    *shardSnap
 	chunk scanChunk
 	idx   int
 	start int
@@ -1344,42 +1384,29 @@ func (s *shardStream) value() []byte {
 	return s.chunk.buf[s.chunk.ends[s.idx]:s.chunk.ends[s.idx+1]:s.chunk.ends[s.idx+1]]
 }
 
-func (s *shardStream) nextChunk(ctx context.Context) (bool, error) {
-	for {
-		var chunk scanChunk
-		var ok bool
-		select {
-		case chunk, ok = <-s.ch:
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
-		if !ok {
-			return false, nil
-		}
-		if chunk.err != nil {
-			return false, chunk.err
-		}
-		if len(chunk.ends) == 0 {
-			if chunk.next == nil {
-				return false, nil
-			}
-			continue
-		}
-		s.chunk, s.idx, s.start = chunk, 0, 0
-		return true, nil
-	}
-}
-
-func (s *shardStream) advance(ctx context.Context) (bool, error) {
+func (s *shardStream) advance(ctx context.Context, upper []byte, getScanner func(*shardSnap) (scanner, error)) (bool, error) {
 	s.start = s.chunk.ends[s.idx+1]
 	s.idx += 2
 	if s.idx < len(s.chunk.ends) {
 		return true, nil
 	}
-	if s.chunk.next == nil {
+	next := s.chunk.next
+	s.chunk = scanChunk{}
+	if next == nil {
 		return false, nil
 	}
-	return s.nextChunk(ctx)
+	for next != nil {
+		chunk, err := scanChunkFromSnap(ctx, s.sn, next, upper, true, getScanner)
+		if err != nil {
+			return false, err
+		}
+		if len(chunk.ends) > 0 {
+			s.chunk, s.idx, s.start = chunk, 0, 0
+			return true, nil
+		}
+		next = chunk.next
+	}
+	return false, nil
 }
 
 func siftDown(h []*shardStream, i int) {
@@ -1400,8 +1427,10 @@ func siftDown(h []*shardStream, i int) {
 	}
 }
 
-// scanMerged fans out bounded chunk scans in parallel across shards and merges
-// results in exact key order via a binary min-heap in O(N log S).
+// scanMerged fetches the initial bounded chunk from each shard in parallel and
+// merges results in exact key order via a binary min-heap in O(N log S),
+// refilling each shard on demand so at most one chunk per shard is live and
+// large values (> queryChunkBytes) are materialized only at the merge head.
 func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	if len(shards) == 0 {
 		return nil
@@ -1411,64 +1440,39 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 	}
 
 	scanCtx, cancelScan := context.WithCancel(mv.ctx)
-	var wg sync.WaitGroup
-	defer func() {
-		cancelScan()
-		wg.Wait()
-	}()
+	defer cancelScan()
 
-	chs := make([]chan scanChunk, len(shards))
+	initChunks := make([]scanChunk, len(shards))
+	var wg sync.WaitGroup
 	for i, sn := range shards {
-		ch := make(chan scanChunk)
-		chs[i] = ch
 		wg.Add(1)
-		go func(s *shardSnap, out chan<- scanChunk) {
+		go func(idx int, s *shardSnap) {
 			defer wg.Done()
-			defer close(out)
-			curLower := lower
-			for {
-				if scanCtx.Err() != nil {
-					return
-				}
-				chunk, err := scanChunkFromSnap(scanCtx, s, curLower, upper, getScanner)
-				if err != nil {
-					select {
-					case out <- scanChunk{err: err}:
-					case <-scanCtx.Done():
-					}
-					return
-				}
-				if len(chunk.ends) > 0 || chunk.next == nil {
-					select {
-					case out <- chunk:
-					case <-scanCtx.Done():
-						return
-					}
-				}
-				if chunk.next == nil {
-					return
-				}
-				curLower = chunk.next
+			chunk, err := scanChunkFromSnap(scanCtx, s, lower, upper, true, getScanner)
+			if err != nil {
+				chunk.err = err
+				cancelScan()
 			}
-		}(sn, ch)
+			initChunks[idx] = chunk
+		}(i, sn)
 	}
+	wg.Wait()
 
 	heap := make([]*shardStream, 0, len(shards))
-	for _, ch := range chs {
+	for i, chunk := range initChunks {
 		if err := mv.acct.Check(); err != nil {
 			return err
 		}
-		st := &shardStream{ch: ch}
-		ok, err := st.nextChunk(scanCtx)
-		if err != nil {
+		if chunk.err != nil {
 			if aerr := mv.acct.Check(); aerr != nil {
 				return aerr
 			}
-			return err
+			return chunk.err
 		}
-		if ok {
-			heap = append(heap, st)
+		if len(chunk.ends) == 0 {
+			continue
 		}
+		heap = append(heap, &shardStream{sn: shards[i], chunk: chunk})
 	}
 	for i := len(heap)/2 - 1; i >= 0; i-- {
 		siftDown(heap, i)
@@ -1479,13 +1483,33 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 			return err
 		}
 		top := heap[0]
-		if err := fn(top.key(), top.value()); err != nil {
+		key := top.key()
+		var val []byte
+		if top.chunk.lazy {
+			var found bool
+			var gerr error
+			if err := top.sn.read(func(v View) error {
+				val, found, gerr = v.Get(key)
+				return gerr
+			}); err != nil {
+				if aerr := mv.acct.Check(); aerr != nil {
+					return aerr
+				}
+				return err
+			}
+			if !found {
+				return fmt.Errorf("merged scan key disappeared from snapshot of shard %q", top.sn.shard.ID())
+			}
+		} else {
+			val = top.value()
+		}
+		if err := fn(key, val); err != nil {
 			if aerr := mv.acct.Check(); aerr != nil {
 				return aerr
 			}
 			return err
 		}
-		ok, err := top.advance(scanCtx)
+		ok, err := top.advance(scanCtx, upper, getScanner)
 		if err != nil {
 			if aerr := mv.acct.Check(); aerr != nil {
 				return aerr
@@ -1798,22 +1822,28 @@ func (p *Processor) systemLookup(ctx context.Context, tn tenant.ID, localLook ca
 	}
 }
 
-func (mv *MultiView) Put([]byte, []byte)                                    { mv.wroteOnce() }
-func (mv *MultiView) Delete([]byte)                                         { mv.wroteOnce() }
-func (mv *MultiView) PutRow([]byte, []byte, txn.Rows)                       { mv.wroteOnce() }
-func (mv *MultiView) DeleteRow([]byte, txn.Rows)                            { mv.wroteOnce() }
-func (mv *MultiView) DeleteRange([]byte, []byte)                            { mv.wroteOnce() }
-func (mv *MultiView) DeleteRanges(txn.Ranges) error                         { mv.wroteOnce(); return mv.wrote() }
-func (mv *MultiView) CatalogBytes() (int64, error)                          { mv.wroteOnce(); return 0, mv.wrote() }
-func (mv *MultiView) Wrote([]byte) bool                                     { return false }
-func (mv *MultiView) NewObjectID() (catalog.ObjectID, error)                { mv.wroteOnce(); return 0, mv.wrote() }
-func (mv *MultiView) TakeNumber(commitrequest.Mark, uint64) (uint64, error) { mv.wroteOnce(); return 0, mv.wrote() }
-func (mv *MultiView) RaiseCounter(commitrequest.Mark, uint64, uint64) error { mv.wroteOnce(); return mv.wrote() }
-func (mv *MultiView) Inserted(*catalog.Table, []types.Value)                { mv.wroteOnce() }
+func (mv *MultiView) Put([]byte, []byte)                     { mv.wroteOnce() }
+func (mv *MultiView) Delete([]byte)                          { mv.wroteOnce() }
+func (mv *MultiView) PutRow([]byte, []byte, txn.Rows)        { mv.wroteOnce() }
+func (mv *MultiView) DeleteRow([]byte, txn.Rows)             { mv.wroteOnce() }
+func (mv *MultiView) DeleteRange([]byte, []byte)             { mv.wroteOnce() }
+func (mv *MultiView) DeleteRanges(txn.Ranges) error          { mv.wroteOnce(); return mv.wrote() }
+func (mv *MultiView) CatalogBytes() (int64, error)           { mv.wroteOnce(); return 0, mv.wrote() }
+func (mv *MultiView) Wrote([]byte) bool                      { return false }
+func (mv *MultiView) NewObjectID() (catalog.ObjectID, error) { mv.wroteOnce(); return 0, mv.wrote() }
+func (mv *MultiView) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
+	mv.wroteOnce()
+	return 0, mv.wrote()
+}
+func (mv *MultiView) RaiseCounter(commitrequest.Mark, uint64, uint64) error {
+	mv.wroteOnce()
+	return mv.wrote()
+}
+func (mv *MultiView) Inserted(*catalog.Table, []types.Value) { mv.wroteOnce() }
 func (mv *MultiView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
 	return nil, nil, false
 }
-func (mv *MultiView) Require(txn.Precondition)              { mv.wroteOnce() }
+func (mv *MultiView) Require(txn.Precondition)            { mv.wroteOnce() }
 func (mv *MultiView) Truncated(*catalog.Table, tenant.ID) { mv.wroteOnce() }
 func (mv *MultiView) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
@@ -1859,8 +1889,8 @@ func (mv *MultiView) ScanColumnar(def *catalog.Table, o txn.ColumnarScan, fn fun
 	return nil
 }
 
-func (mv *MultiView) Tenant() tenant.ID                     { return mv.acct.Request().Tenant() }
-func (mv *MultiView) Time() time.Time                       { return mv.meta.taken }
+func (mv *MultiView) Tenant() tenant.ID                         { return mv.acct.Request().Tenant() }
+func (mv *MultiView) Time() time.Time                           { return mv.meta.taken }
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string) {}
 
 // UseColumns records nothing: a query does not commit.
@@ -1883,9 +1913,9 @@ func (mv *MultiView) Settle(commitrequest.ConsumerSettle, bool) error {
 	mv.wroteOnce()
 	return mv.wrote()
 }
-func (mv *MultiView) Emits() int                                             { return 0 }
+func (mv *MultiView) Emits() int                                            { return 0 }
 func (mv *MultiView) TruncateStream(catalog.ObjectID, string, bool, string) { mv.wroteOnce() }
-func (mv *MultiView) PurgeStreams(string)                                    { mv.wroteOnce() }
+func (mv *MultiView) PurgeStreams(string)                                   { mv.wroteOnce() }
 
 // StreamEvent returns the bytes of the event at the position pos of the
 // Stream of key, a key of an index of the Stream, from the snapshot of the

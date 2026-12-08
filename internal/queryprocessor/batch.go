@@ -331,6 +331,9 @@ type batchRun struct {
 	// catalogVersion holds Meta's committed catalog version observed or
 	// produced by the batch run.
 	catalogVersion logentry.LSN
+	// usesShared is true when a run detected that a statement in the batch
+	// references a SHARED table.
+	usesShared bool
 }
 
 // appendStep returns the position of the structured AppendBatch i of b in
@@ -372,8 +375,20 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	if err != nil {
 		return nil, err
 	}
+	var shared *snapshot
+	if p.isTenantShard() {
+		s, shared, err = p.alignSharedSnapshot(ctx, s, b.seen, func(sn *snapshot) (bool, error) {
+			return batchReferencesShared(b, sn)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if shared != nil {
+			b.usesShared = true
+		}
+	}
 	snapCatalog := s.Catalog().Version()
-	tx := p.newTx(s, b.req)
+	tx := p.newTxWithShared(s, shared, b.req)
 	if done, err := p.recorded(tx, *b); done || err != nil {
 		if done && err == nil {
 			b.catalogVersion = snapCatalog
@@ -435,45 +450,94 @@ func (p *Processor) runAlone(ctx context.Context, b batchRun) ([]exec.Result, er
 }
 
 func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Result, error) {
-	if p.multiShard && p.shardID != "" && p.shardID != shardmap.MetaID {
-		if err := p.catchUpCatalog(ctx, p.shardID); err != nil {
+	for {
+		if p.isTenantShard() && b.usesShared {
+			if err := p.catchUpCatalog(ctx, p.shardID, shardmap.GlobalID); err != nil {
+				return nil, err
+			}
+		} else if p.multiShard && p.shardID != "" && p.shardID != shardmap.MetaID {
+			if err := p.catchUpCatalog(ctx, p.shardID); err != nil {
+				return nil, err
+			}
+		}
+		alone, err := p.adj.Alone(ctx)
+		if err != nil {
 			return nil, err
 		}
-	}
-	alone, err := p.adj.Alone(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer alone.End()
-	s, err := p.snapshot(ctx, alone.LSN(), true)
-	if err != nil {
-		return nil, err
-	}
-	snapCatalog := s.Catalog().Version()
-	tx := txn.New(s, leader{p: p, alone: alone}, b.req)
-	if done, err := p.recorded(tx, *b); done || err != nil {
-		if done && err == nil {
+		s, err := p.snapshot(ctx, alone.LSN(), true)
+		if err != nil {
+			alone.End()
+			return nil, err
+		}
+		var shared *snapshot
+		if p.isTenantShard() {
+			need, nerr := batchReferencesShared(b, s)
+			if nerr != nil {
+				alone.End()
+				return nil, errors.Join(nerr, s.Close())
+			}
+			if need {
+				b.usesShared = true
+				shared, err = p.openShard0Snapshot(ctx)
+				if err != nil {
+					alone.End()
+					return nil, errors.Join(err, s.Close())
+				}
+				if shared.CatalogVersion() != s.CatalogVersion() {
+					target := max(s.CatalogVersion(), shared.CatalogVersion())
+					cerr := errors.Join(s.Close(), shared.Close())
+					alone.End()
+					if cerr != nil {
+						return nil, cerr
+					}
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					if err := p.router.CatchUpCatalog(ctx, target, p.shardID, shardmap.GlobalID); err != nil {
+						return nil, err
+					}
+					continue
+				}
+			}
+		}
+		defer alone.End()
+		snapCatalog := s.Catalog().Version()
+		var tx *txn.Tx
+		if shared != nil {
+			tx = txn.NewWithShared(s, shared, leader{p: p, alone: alone}, b.req)
+		} else {
+			tx = txn.New(s, leader{p: p, alone: alone}, b.req)
+		}
+		if done, err := p.recorded(tx, *b); done || err != nil {
+			if done && err == nil {
+				b.catalogVersion = snapCatalog
+			}
+			return nil, abort(tx, err)
+		}
+		if err := p.again(s, *b); err != nil {
+			return nil, abort(tx, err)
+		}
+		results, err := run(tx, b, p.lead)
+		if err != nil {
+			return nil, abort(tx, err)
+		}
+		ver, committed, err := p.commitCatalog(ctx, tx, alone.Commit)
+		if err != nil {
+			if c, ok := errors.AsType[conflictError](err); ok {
+				b.conflicted = tx.Preconditions()
+				b.limited = errors.Is(err, errHistoryLimit)
+				b.seen = c.last
+				b.read = c.read
+			}
+			return nil, err
+		}
+		if committed {
+			b.catalogVersion = ver
+		} else {
 			b.catalogVersion = snapCatalog
 		}
-		return nil, abort(tx, err)
+		return results, nil
 	}
-	if err := p.again(s, *b); err != nil {
-		return nil, abort(tx, err)
-	}
-	results, err := run(tx, b, p.lead)
-	if err != nil {
-		return nil, abort(tx, err)
-	}
-	ver, committed, err := p.commitCatalog(ctx, tx, alone.Commit)
-	if err != nil {
-		return nil, err
-	}
-	if committed {
-		b.catalogVersion = ver
-	} else {
-		b.catalogVersion = snapCatalog
-	}
-	return results, nil
 }
 
 // run runs the steps of the batch b in tx, with the leader lead, and

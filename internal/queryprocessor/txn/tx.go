@@ -128,6 +128,12 @@ type Cursor = interface {
 // not safe for concurrent use.
 type Tx struct {
 	snapshot Snapshot
+	// sharedSnapshot is the pinned Shard 0 snapshot for reading SHARED tables
+	// in a tenanted transaction, or nil when unused.
+	sharedSnapshot Snapshot
+	// sharedTables caches whether a table ID in the snapshot's catalog is
+	// declared SHARED.
+	sharedTables map[catalog.ObjectID]bool
 	// acct is the account of the transaction. It keeps the first failure
 	// of the transaction: a write or a read over its limit, the end of the
 	// snapshot, or the cancellation of the request. After it, each read
@@ -209,8 +215,24 @@ type Tx struct {
 // account ends it when it holds s past the limit that s.Check checks. The
 // caller closes it.
 func New(s Snapshot, lead Leader, req *account.Request) *Tx {
-	acct := req.Transaction(s.Check)
-	return &Tx{snapshot: s, acct: acct, writes: newBuffer(acct), reads: readSet{acct: acct}, lead: lead, step: -1}
+	return NewWithShared(s, nil, lead, req)
+}
+
+// NewWithShared returns a transaction that reads Data Shard keys from s and
+// SHARED-table keys from shared (when non-nil), enforcing snapshot expiry on
+// both snapshots and charging all reads to one transaction read_record budget.
+func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
+	check := s.Check
+	if shared != nil {
+		check = func() error {
+			if err := s.Check(); err != nil {
+				return err
+			}
+			return shared.Check()
+		}
+	}
+	acct := req.Transaction(check)
+	return &Tx{snapshot: s, sharedSnapshot: shared, acct: acct, writes: newBuffer(acct), reads: readSet{acct: acct}, lead: lead, step: -1}
 }
 
 // Tenant returns the tenant ID of the request of t, or the zero ID when it
@@ -219,6 +241,41 @@ func (t *Tx) Tenant() tenant.ID { return t.acct.Request().Tenant() }
 
 // Snapshot returns the snapshot that t reads.
 func (t *Tx) Snapshot() Snapshot { return t.snapshot }
+
+// SharedSnapshot returns the pinned Shard 0 snapshot that t reads SHARED
+// tables from, or nil when t has none.
+func (t *Tx) SharedSnapshot() Snapshot { return t.sharedSnapshot }
+
+// isSharedKey reports whether key belongs to table data of a SHARED table
+// when t has a pinned Shard 0 snapshot.
+func (t *Tx) isSharedKey(key []byte) (bool, error) {
+	if t.sharedSnapshot == nil {
+		return false, nil
+	}
+	kind, id := readObject(key)
+	if !tableData(kind) || id == 0 {
+		return false, nil
+	}
+	tid := catalog.ObjectID(id)
+	if shared, ok := t.sharedTables[tid]; ok {
+		return shared, nil
+	}
+	d, found, err := t.SnapshotCatalog().Descriptor(tid)
+	if err != nil {
+		return false, err
+	}
+	shared := false
+	if found {
+		if def, ok := d.(*catalog.Table); ok && def.Shared {
+			shared = true
+		}
+	}
+	if t.sharedTables == nil {
+		t.sharedTables = map[catalog.ObjectID]bool{}
+	}
+	t.sharedTables[tid] = shared
+	return shared, nil
+}
 
 // Time returns the transaction time of t: the leader time at which the
 // leader took the snapshot that t reads.
@@ -309,6 +366,19 @@ func (t *Tx) Failed() error { return t.acct.Check() }
 // Get returns the value at key, and records the read of key through the
 // source src, or with no source for nil.
 func (t *Tx) Get(src Source, key []byte) ([]byte, bool, error) {
+	shared, err := t.isSharedKey(key)
+	if err != nil {
+		return nil, false, err
+	}
+	if shared {
+		if err := t.reads.keyShared(t.step, src, key); err != nil {
+			return nil, false, err
+		}
+		if err := t.acct.Err(); err != nil {
+			return nil, false, err
+		}
+		return t.sharedSnapshot.Get(key)
+	}
 	if err := t.reads.key(t.step, src, key); err != nil {
 		return nil, false, err
 	}
@@ -320,6 +390,13 @@ func (t *Tx) Get(src Source, key []byte) ([]byte, bool, error) {
 func (t *Tx) Lookup(key []byte) ([]byte, bool, error) {
 	if err := t.acct.Err(); err != nil {
 		return nil, false, err
+	}
+	shared, err := t.isSharedKey(key)
+	if err != nil {
+		return nil, false, err
+	}
+	if shared {
+		return t.sharedSnapshot.Get(key)
 	}
 	return writesOver{t: t, state: t.snapshot}.Get(key)
 }
@@ -412,6 +489,16 @@ func (t *Tx) Scan(src Source, lower, upper []byte, fn func(key, value []byte) er
 	if err := t.Failed(); err != nil {
 		return err
 	}
+	shared, err := t.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	if shared {
+		if err := t.reads.spanShared(t.step, src, lower, upper); err != nil {
+			return err
+		}
+		return t.sharedSnapshot.Scan(lower, upper, fn)
+	}
 	if err := t.reads.span(t.step, src, lower, upper); err != nil {
 		return err
 	}
@@ -425,6 +512,16 @@ func (t *Tx) ScanReverse(src Source, lower, upper []byte, fn func(key, value []b
 	if err := t.Failed(); err != nil {
 		return err
 	}
+	shared, err := t.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	if shared {
+		if err := t.reads.spanShared(t.step, src, lower, upper); err != nil {
+			return err
+		}
+		return t.sharedSnapshot.ScanReverse(lower, upper, fn)
+	}
 	if err := t.reads.span(t.step, src, lower, upper); err != nil {
 		return err
 	}
@@ -437,6 +534,13 @@ func (t *Tx) RecordReadRange(src Source, lower, upper []byte) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
+	shared, err := t.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	if shared {
+		return t.reads.spanShared(t.step, src, lower, upper)
+	}
 	return t.reads.span(t.step, src, lower, upper)
 }
 
@@ -445,6 +549,13 @@ func (t *Tx) RecordReadRange(src Source, lower, upper []byte) error {
 func (t *Tx) RecordReadKey(src Source, key []byte) error {
 	if err := t.Failed(); err != nil {
 		return err
+	}
+	shared, err := t.isSharedKey(key)
+	if err != nil {
+		return err
+	}
+	if shared {
+		return t.reads.keyShared(t.step, src, key)
 	}
 	return t.reads.key(t.step, src, key)
 }
@@ -473,14 +584,40 @@ func (t *Tx) Cursor() (ReadCursor, error) {
 
 // txCursor is the Cursor of a Tx.
 type txCursor struct {
-	t     *Tx
-	state cursorState
+	t      *Tx
+	state  cursorState
+	shared Cursor
+}
+
+func (c *txCursor) sharedCursor() (Cursor, error) {
+	if c.shared == nil {
+		sc, err := c.t.sharedSnapshot.Cursor()
+		if err != nil {
+			return nil, err
+		}
+		c.shared = sc
+	}
+	return c.shared, nil
 }
 
 func (c *txCursor) Scan(src Source, lower, upper []byte, fn func(key, value []byte) error) error {
 	t := c.t
 	if err := t.Failed(); err != nil {
 		return err
+	}
+	shared, err := t.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	if shared {
+		if err := t.reads.spanShared(t.step, src, lower, upper); err != nil {
+			return err
+		}
+		sc, err := c.sharedCursor()
+		if err != nil {
+			return err
+		}
+		return sc.Scan(lower, upper, fn)
 	}
 	if err := t.reads.span(t.step, src, lower, upper); err != nil {
 		return err
@@ -493,13 +630,33 @@ func (c *txCursor) ScanReverse(src Source, lower, upper []byte, fn func(key, val
 	if err := t.Failed(); err != nil {
 		return err
 	}
+	shared, err := t.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	if shared {
+		if err := t.reads.spanShared(t.step, src, lower, upper); err != nil {
+			return err
+		}
+		sc, err := c.sharedCursor()
+		if err != nil {
+			return err
+		}
+		return sc.ScanReverse(lower, upper, fn)
+	}
 	if err := t.reads.span(t.step, src, lower, upper); err != nil {
 		return err
 	}
 	return writesOver{t: t, state: c.state}.ScanReverse(c.state, lower, upper, fn)
 }
 
-func (c *txCursor) Close() error { return c.state.c.Close() }
+func (c *txCursor) Close() error {
+	err := c.state.c.Close()
+	if c.shared != nil {
+		err = errors.Join(err, c.shared.Close())
+	}
+	return err
+}
 
 // cursorState is the state State that scans through the Cursor c.
 type cursorState struct {
@@ -522,6 +679,13 @@ func (t *Tx) LookupRange(lower, upper []byte, fn func(key, value []byte) error) 
 	if err := t.Failed(); err != nil {
 		return err
 	}
+	shared, err := t.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	if shared {
+		return t.sharedSnapshot.Scan(lower, upper, fn)
+	}
 	return writesOver{t: t, state: t.snapshot}.Scan(lower, upper, fn)
 }
 
@@ -531,6 +695,13 @@ func (t *Tx) LookupRange(lower, upper []byte, fn func(key, value []byte) error) 
 func (t *Tx) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	if err := t.Failed(); err != nil {
 		return err
+	}
+	shared, err := t.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	if shared {
+		return t.sharedSnapshot.ScanReverse(lower, upper, fn)
 	}
 	return writesOver{t: t, state: t.snapshot}.ScanReverse(t.snapshot, lower, upper, fn)
 }
@@ -878,13 +1049,18 @@ func (t *Tx) NewObjectID() (catalog.ObjectID, error) {
 	return catalog.ObjectID(id), nil
 }
 
-// Close ends the snapshot of t. A second call does nothing.
+// Close ends the snapshot of t (and its pinned Shard 0 snapshot when present).
+// A second call does nothing.
 func (t *Tx) Close() error {
 	if t.closed {
 		return nil
 	}
 	t.closed = true
-	return t.snapshot.Close()
+	err := t.snapshot.Close()
+	if t.sharedSnapshot != nil {
+		err = errors.Join(err, t.sharedSnapshot.Close())
+	}
+	return err
 }
 
 // Recount counts the writes and the record of the reads of t again from

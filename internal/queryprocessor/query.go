@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -91,7 +92,20 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, pa
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return exec.PageTokens{}, err
 	}
-	return p.queryPage(ctx, req, parsed, params, page, out)
+	s, err := p.snapshot(ctx, p.journal.CommittedLSN(), false)
+	if err != nil {
+		return exec.PageTokens{}, err
+	}
+	var shared *snapshot
+	if p.isTenantShard() {
+		s, shared, err = p.alignSharedSnapshot(ctx, s, 0, func(sn *snapshot) (bool, error) {
+			return stmtReferencesShared(parsed.Statement, sn)
+		})
+		if err != nil {
+			return exec.PageTokens{}, err
+		}
+	}
+	return p.queryPageOn(s, shared, req, parsed, params, page, out)
 }
 
 // query runs the parsed query without pagination, delegating to queryPage.
@@ -108,9 +122,28 @@ func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *sy
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
-	q := &queryRead{snapshot: s, view: s.View}
-	q.acct = req.Transaction(func() error { return r.snapshots.check(s.entry, holderQuery) })
+	return r.queryPageOn(s, nil, req, parsed, params, page, out)
+}
+
+func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *syntax.Parsed, params []types.Value, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+	q := &queryRead{snapshot: s, sharedSnapshot: shared, view: s.View}
+	if shared != nil {
+		q.sharedView = shared.View
+	}
+	check := func() error { return r.snapshots.check(s.entry, holderQuery) }
+	if shared != nil {
+		check = func() error {
+			if err := r.snapshots.check(s.entry, holderQuery); err != nil {
+				return err
+			}
+			return shared.snapshots.check(shared.entry, holderQuery)
+		}
+	}
+	q.acct = req.Transaction(check)
 	r.snapshots.watch(s.entry, holderQuery, q.expire)
+	if shared != nil {
+		shared.snapshots.watch(shared.entry, holderQuery, q.expire)
+	}
 	p, err := preparePage(q, parsed, params, true, page.Size > 0)
 	var tokens exec.PageTokens
 	if err == nil {
@@ -145,16 +178,22 @@ var errChunkFull = errors.New("the chunk of the scan is full")
 // of a query that passed its limit meanwhile.
 type queryRead struct {
 	// snapshot is the snapshot of the query. Its view is in view while it
-	// is open.
-	snapshot *snapshot
+	// is open. sharedSnapshot is the optional pinned Shard 0 snapshot for
+	// reading SHARED tables in a tenanted Query.
+	snapshot       *snapshot
+	sharedSnapshot *snapshot
 	// acct is the account of the read of the query. Only the goroutine of
 	// the query uses it.
 	acct *account.Transaction
+	// sharedTables caches whether a table ID in snapshot.catalog is SHARED.
+	// Only the goroutine of the query uses it.
+	sharedTables map[catalog.ObjectID]bool
 
 	// mu guards the fields below. A read holds it while it reads the view.
 	mu sync.Mutex
-	// view is nil after the view closed.
-	view View
+	// view and sharedView are nil after the views closed.
+	view       View
+	sharedView View
 	// err is the error of each read after the view closed:
 	// SNAPSHOT_EXPIRED, or errQueryEnded.
 	err error
@@ -171,11 +210,47 @@ type queryRead struct {
 
 var _ exec.Txn = (*queryRead)(nil)
 
-// read calls fn with the view, after its account checked that the query
-// was not canceled, and has not held its snapshot past the limit. When the
-// check fails, read closes the view, and fails with the error of the check,
-// such as SNAPSHOT_EXPIRED.
+// isSharedKey reports whether key targets table data of a SHARED table when
+// q holds a pinned Shard 0 snapshot. Called outside q.mu.
+func (q *queryRead) isSharedKey(key []byte) (bool, error) {
+	if q.sharedSnapshot == nil {
+		return false, nil
+	}
+	kind, id, ok := keyspace.GroupID(key)
+	if !ok || id == 0 {
+		return false, nil
+	}
+	if kind != keys.TableRow && kind != keys.IndexEntry && kind != keys.UniqueEntry && kind != keys.RowIdMap {
+		return false, nil
+	}
+	tid := catalog.ObjectID(id)
+	if shared, cached := q.sharedTables[tid]; cached {
+		return shared, nil
+	}
+	d, found, err := q.Catalog().Descriptor(tid)
+	if err != nil {
+		return false, err
+	}
+	shared := false
+	if found {
+		if def, isTable := d.(*catalog.Table); isTable && def.Shared {
+			shared = true
+		}
+	}
+	if q.sharedTables == nil {
+		q.sharedTables = map[catalog.ObjectID]bool{}
+	}
+	q.sharedTables[tid] = shared
+	return shared, nil
+}
+
+// read calls fn with the Data Shard view, after its account checked that the
+// query was not canceled, and has not held its snapshot past the limit.
 func (q *queryRead) read(fn func(v View) error) error {
+	return q.readView(false, fn)
+}
+
+func (q *queryRead) readView(shared bool, fn func(v View) error) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.view == nil {
@@ -184,6 +259,9 @@ func (q *queryRead) read(fn func(v View) error) error {
 	if err := q.acct.Check(); err != nil {
 		q.closeView(err)
 		return err
+	}
+	if shared {
+		return fn(q.sharedView)
 	}
 	return fn(q.view)
 }
@@ -194,7 +272,11 @@ func (q *queryRead) Get(_ txn.Source, key []byte) ([]byte, bool, error) { return
 
 // get returns the value at key.
 func (q *queryRead) get(key []byte) (value []byte, found bool, err error) {
-	err = q.read(func(v View) error {
+	shared, err := q.isSharedKey(key)
+	if err != nil {
+		return nil, false, err
+	}
+	err = q.readView(shared, func(v View) error {
 		value, found, err = v.Get(key)
 		return err
 	})
@@ -233,13 +315,21 @@ func (q *queryRead) RecordReadKey(txn.Source, []byte) error { return nil }
 // read the chunk. A query records no read, so it has no use for the source
 // of the read.
 func (q *queryRead) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
-	return q.chunks(lower, upper, fn, func(v View) scanner { return v })
+	shared, err := q.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	return q.chunks(shared, lower, upper, fn, func(v View) (scanner, error) { return v, nil })
 }
 
 // ScanReverse calls fn with each key from lower up to upper and its value, in
 // reverse key order, chunked by queryChunkKeys and queryChunkBytes.
 func (q *queryRead) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
-	return q.chunksReverse(lower, upper, fn, func(v View) reverseScanner { return v })
+	shared, err := q.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	return q.chunksReverse(shared, lower, upper, fn, func(v View) (reverseScanner, error) { return v, nil })
 }
 
 // scanner scans the keys of a range.
@@ -255,7 +345,7 @@ type reverseScanner interface {
 // chunks calls fn with each key from lower up to upper and its value, as
 // Scan does, and reads each chunk through the scanner that by gives for
 // the view.
-func (q *queryRead) chunks(lower, upper []byte, fn func(key, value []byte) error, by func(v View) scanner) error {
+func (q *queryRead) chunks(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v View) (scanner, error)) error {
 	for {
 		var (
 			// buf holds the keys and the values of the chunk, and ends
@@ -264,8 +354,12 @@ func (q *queryRead) chunks(lower, upper []byte, fn func(key, value []byte) error
 			ends []int
 			next []byte
 		)
-		err := q.read(func(v View) error {
-			err := by(v).Scan(lower, upper, func(key, value []byte) error {
+		err := q.readView(shared, func(v View) error {
+			sc, err := by(v)
+			if err != nil {
+				return err
+			}
+			err = sc.Scan(lower, upper, func(key, value []byte) error {
 				if len(ends) > 0 && (len(ends) == 2*queryChunkKeys || len(buf) >= queryChunkBytes) {
 					next = append([]byte(nil), key...)
 					return errChunkFull
@@ -301,15 +395,19 @@ func (q *queryRead) chunks(lower, upper []byte, fn func(key, value []byte) error
 
 // chunksReverse calls fn with each key from lower up to upper and its value,
 // in reverse key order, updating upper = lastKey between chunks.
-func (q *queryRead) chunksReverse(lower, upper []byte, fn func(key, value []byte) error, by func(v View) reverseScanner) error {
+func (q *queryRead) chunksReverse(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v View) (reverseScanner, error)) error {
 	for {
 		var (
 			buf  []byte
 			ends []int
 			more bool
 		)
-		err := q.read(func(v View) error {
-			err := by(v).ScanReverse(lower, upper, func(key, value []byte) error {
+		err := q.readView(shared, func(v View) error {
+			sc, err := by(v)
+			if err != nil {
+				return err
+			}
+			err = sc.ScanReverse(lower, upper, func(key, value []byte) error {
 				if len(ends) > 0 && (len(ends) == 2*queryChunkKeys || len(buf) >= queryChunkBytes) {
 					more = true
 					return errChunkFull
@@ -368,21 +466,44 @@ func (q *queryRead) Cursor() (txn.ReadCursor, error) {
 // queryCursor is a cursor of a query.
 type queryCursor struct {
 	q *queryRead
-	// c is the cursor of the view, or nil after it closed. The mutex of q
-	// guards it.
-	c txn.Cursor
+	// c and sharedC are the cursors of the views, or nil after they closed.
+	// The mutex of q guards them.
+	c       txn.Cursor
+	sharedC txn.Cursor
+}
+
+func (c *queryCursor) cursorFor(shared bool, v View) (txn.Cursor, error) {
+	if !shared {
+		return c.c, nil
+	}
+	if c.sharedC == nil {
+		sc, err := v.Cursor()
+		if err != nil {
+			return nil, err
+		}
+		c.sharedC = sc
+	}
+	return c.sharedC, nil
 }
 
 // Scan calls fn with each key from lower up to upper and its value, as
 // queryRead.Scan does.
 func (c *queryCursor) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
-	return c.q.chunks(lower, upper, fn, func(View) scanner { return c.c })
+	shared, err := c.q.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	return c.q.chunks(shared, lower, upper, fn, func(v View) (scanner, error) { return c.cursorFor(shared, v) })
 }
 
 // ScanReverse calls fn with each key from lower up to upper and its value, in
 // reverse key order, as queryRead.ScanReverse does.
 func (c *queryCursor) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
-	return c.q.chunksReverse(lower, upper, fn, func(View) reverseScanner { return c.c })
+	shared, err := c.q.isSharedKey(lower)
+	if err != nil {
+		return err
+	}
+	return c.q.chunksReverse(shared, lower, upper, fn, func(v View) (reverseScanner, error) { return c.cursorFor(shared, v) })
 }
 
 // Close closes the cursor of the view, unless the close of the view closed
@@ -391,11 +512,18 @@ func (c *queryCursor) Close() error {
 	q := c.q
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if c.c == nil {
+	if c.c == nil && c.sharedC == nil {
 		return nil
 	}
-	err := c.c.Close()
-	c.c = nil
+	var err error
+	if c.c != nil {
+		err = c.c.Close()
+		c.c = nil
+	}
+	if c.sharedC != nil {
+		err = errors.Join(err, c.sharedC.Close())
+		c.sharedC = nil
+	}
 	q.cursors = slices.DeleteFunc(q.cursors, func(o *queryCursor) bool { return o == c })
 	return err
 }
@@ -679,10 +807,20 @@ var errQueryEnded = errors.New("the query read its view after its end")
 func (q *queryRead) closeView(err error) {
 	var errs []error
 	for _, c := range q.cursors {
-		errs = append(errs, c.c.Close())
-		c.c = nil
+		if c.c != nil {
+			errs = append(errs, c.c.Close())
+			c.c = nil
+		}
+		if c.sharedC != nil {
+			errs = append(errs, c.sharedC.Close())
+			c.sharedC = nil
+		}
 	}
 	q.cursors = nil
-	q.closeErr = errors.Join(append(errs, q.snapshot.Close())...)
-	q.view, q.err = nil, err
+	errs = append(errs, q.snapshot.Close())
+	if q.sharedSnapshot != nil {
+		errs = append(errs, q.sharedSnapshot.Close())
+	}
+	q.closeErr = errors.Join(errs...)
+	q.view, q.sharedView, q.err = nil, nil, err
 }

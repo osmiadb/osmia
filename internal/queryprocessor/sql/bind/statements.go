@@ -29,10 +29,10 @@ func unbuilt(_ *binder, s syntax.Statement) (Statement, error) {
 
 func (kindBinders) Select(statements.Kind) bindFunc                { return typed((*binder).bindSelect) }
 func (kindBinders) Explain(statements.Kind) bindFunc               { return typed((*binder).bindExplain) }
-func (kindBinders) Insert(statements.Kind) bindFunc                { return typed((*binder).bindInsert) }
-func (kindBinders) Update(statements.Kind) bindFunc                { return typed((*binder).bindUpdate) }
-func (kindBinders) Delete(statements.Kind) bindFunc                { return typed((*binder).bindDelete) }
-func (kindBinders) TruncateTable(statements.Kind) bindFunc         { return typed((*binder).bindTruncateTable) }
+func (kindBinders) Insert(statements.Kind) bindFunc        { return typed((*binder).bindInsertAccess) }
+func (kindBinders) Update(statements.Kind) bindFunc        { return typed((*binder).bindUpdateAccess) }
+func (kindBinders) Delete(statements.Kind) bindFunc        { return typed((*binder).bindDeleteAccess) }
+func (kindBinders) TruncateTable(statements.Kind) bindFunc { return typed((*binder).bindTruncateTableAccess) }
 func (kindBinders) Emit(statements.Kind) bindFunc                  { return typed((*binder).bindEmit) }
 func (kindBinders) Cancel(statements.Kind) bindFunc                { return typed((*binder).bindCancel) }
 func (kindBinders) Ack(statements.Kind) bindFunc                   { return typed((*binder).bindSettle) }

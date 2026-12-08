@@ -1,0 +1,303 @@
+package queryprocessor
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+// sharedConflictAdjudicator wraps a real Adjudicator and injects a Shard 0
+// SharedHistory conflict on the first failTimes calls to Commit/Alone.Commit
+// (even during runAloneBatch), returning Data Shard's LSN and SharedConflict=true.
+type sharedConflictAdjudicator struct {
+	*adjudicator.Adjudicator
+	remaining atomic.Int32
+	reason    commitrequest.Reason
+	calls     atomic.Int32
+}
+
+func (a *sharedConflictAdjudicator) maybeConflict(req commitrequest.Request) (commitrequest.Answer, bool) {
+	if len(req.SharedReads) == 0 {
+		return commitrequest.Answer{}, false
+	}
+	a.calls.Add(1)
+	if a.remaining.Add(-1) < 0 {
+		return commitrequest.Answer{}, false
+	}
+	idx := 0
+	for i, r := range req.SharedReads {
+		if r.Upper == nil || len(r.Lower) != len(r.Upper) || string(r.Lower) != string(r.Upper) {
+			idx = i
+			break
+		}
+	}
+	return commitrequest.Answer{
+		Kind:           commitrequest.Aborted,
+		Reason:         a.reason,
+		LSN:            a.AppendedLSN(),
+		Read:           idx,
+		SharedConflict: true,
+	}, true
+}
+
+func (a *sharedConflictAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if ans, ok := a.maybeConflict(req); ok {
+		return ans, nil
+	}
+	return a.Adjudicator.Commit(ctx, req)
+}
+
+func (a *sharedConflictAdjudicator) Alone(ctx context.Context) (Alone, error) {
+	r, err := a.Adjudicator.Alone(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &sharedConflictAlone{Alone: r, parent: a}, nil
+}
+
+type sharedConflictAlone struct {
+	*adjudicator.Alone
+	parent *sharedConflictAdjudicator
+}
+
+func (a *sharedConflictAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if ans, ok := a.parent.maybeConflict(req); ok {
+		a.End()
+		return ans, nil
+	}
+	return a.Alone.Commit(ctx, req)
+}
+
+type twoShardRouter struct {
+	global  twoShardEntry
+	tenant  twoShardEntry
+	catchUp func(ctx context.Context, minVer logentry.LSN, ids ...string) error
+}
+
+type twoShardEntry struct {
+	id   string
+	proc *Processor
+}
+
+func (e twoShardEntry) ID() string                     { return e.id }
+func (e twoShardEntry) Storage() Storage               { return e.proc.storage }
+func (e twoShardEntry) Journal() Journal               { return e.proc.journal }
+func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.adj.LeaderTime() }
+func (e twoShardEntry) Processor() *Processor          { return e.proc }
+func (e twoShardEntry) BeginInFlight() (func(), error) { return e.proc.BeginSlot() }
+
+func (r *twoShardRouter) Meta() Shard                         { return r.global }
+func (r *twoShardRouter) Global() Shard                       { return r.global }
+func (r *twoShardRouter) DataShards() []Shard                 { return []Shard{r.tenant} }
+func (r *twoShardRouter) ShardForTenant(string) (Shard, error) { return r.tenant, nil }
+func (r *twoShardRouter) MetaCatalogVersion(context.Context) (logentry.LSN, error) {
+	v, err := r.global.proc.storage.View()
+	if err != nil {
+		return 0, err
+	}
+	ver := v.CatalogVersion()
+	_ = v.Close()
+	return ver, nil
+}
+func (r *twoShardRouter) CatchUpCatalog(ctx context.Context, minVer logentry.LSN, ids ...string) error {
+	if r.catchUp != nil {
+		return r.catchUp(ctx, minVer, ids...)
+	}
+	return nil
+}
+
+func execLocalDDL(t *testing.T, p *Processor, steps ...Step) {
+	t.Helper()
+	prev := p.multiShard
+	p.multiShard = false
+	defer func() { p.multiShard = prev }()
+	if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		t.Fatalf("local DDL on %s: %v", p.shardID, err)
+	}
+}
+
+func startTwoShardHarness(t *testing.T, wrapTenantAdj func(*adjudicator.Adjudicator) Adjudicator) (*Processor, *Processor, *twoShardRouter) {
+	t.Helper()
+	clk := clock.NewVirtual(&fixedClock{t0})
+	router := &twoShardRouter{}
+
+	makeShard := func(id string, wrap func(*adjudicator.Adjudicator) Adjudicator) *Processor {
+		e := newEnv(t, true)
+		state := stateViews{e.machine.Views()}
+		highest, err := HighestObjectID(state)
+		if err != nil {
+			t.Fatalf("HighestObjectID(%s): %v", id, err)
+		}
+		rawAdj := adjudicator.Start(adjudicator.Config{
+			Journal:    e.log,
+			Closed:     journal.ErrClosed,
+			Clock:      clk,
+			LeaderTime: e.machine.Views().LeaderTime(),
+			Floor:      e.log.CommittedLSN(),
+			ObjectIDs:  highest,
+			ReadChunk:  ReadChunk(state),
+			ReadRange:  readRange(state),
+		})
+		var adj Adjudicator = &testAdjudicator{Adjudicator: rawAdj}
+		if wrap != nil {
+			adj = wrap(rawAdj)
+		}
+		proc, err := Start(t.Context(), Config{
+			Storage:     state,
+			Journal:     e.log,
+			Adjudicator: adj,
+			Clock:       clk,
+			Router:      router,
+			Catalogs:    catalog.NewVersions(),
+			ShardID:     id,
+		})
+		if err != nil {
+			t.Fatalf("Start(%s): %v", id, err)
+		}
+		return proc
+	}
+
+	gProc := makeShard(shardmap.GlobalID, nil)
+	tProc := makeShard("shard_1", wrapTenantAdj)
+	router.global = twoShardEntry{id: shardmap.GlobalID, proc: gProc}
+	router.tenant = twoShardEntry{id: "shard_1", proc: tProc}
+
+	ddl := []Step{
+		{SQL: "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))"},
+		{SQL: "CREATE TABLE items (tn STRING, id INT64, v INT64, TENANT KEY (tn), PRIMARY KEY (id))"},
+	}
+	execLocalDDL(t, gProc, ddl...)
+	execLocalDDL(t, tProc, ddl...)
+	if _, err := gProc.ExecuteTx(t.Context(), tenant.ID{}, []Step{
+		{SQL: "INSERT INTO plans (id, lim) VALUES (1, 42)"},
+	}, nil, nil); err != nil {
+		t.Fatalf("INSERT plans: %v", err)
+	}
+	return gProc, tProc, router
+}
+
+func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *testing.T) {
+	tn, err := tenant.Parse("acme", "test")
+	if err != nil {
+		t.Fatalf("tenant.Parse: %v", err)
+	}
+
+	// Case 1: Fail all 3 concurrent runs + 1 runAloneBatch run -> 2nd runAloneBatch succeeds!
+	var wrapper *sharedConflictAdjudicator
+	_, tProc, _ := startTwoShardHarness(t, func(a *adjudicator.Adjudicator) Adjudicator {
+		wrapper = &sharedConflictAdjudicator{Adjudicator: a, reason: commitrequest.Conflict}
+		wrapper.remaining.Store(concurrentRuns + 1)
+		return wrapper
+	})
+	res, err := tProc.ExecuteTx(t.Context(), tn, []Step{
+		{SQL: "SELECT lim FROM plans WHERE id = 1"},
+		{SQL: "INSERT INTO items (id, v) VALUES (1, 10)"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTx after 1 runAloneBatch shared conflict = %v, want success", err)
+	}
+	if len(res) != 2 || len(res[0].Rows) != 1 || res[0].Rows[0][0].AsInt64() != 42 {
+		t.Fatalf("unexpected ExecuteTx result: %v", res)
+	}
+	if got := wrapper.calls.Load(); got != concurrentRuns+2 {
+		t.Fatalf("Commit attempts = %d, want %d", got, concurrentRuns+2)
+	}
+
+	// Case 2: Fail all 3 concurrent runs + all 3 runAloneBatch runs -> returns
+	// proper TX_CONFLICT with read metadata (never leaks raw conflictError/INTERNAL).
+	wrapper.calls.Store(0)
+	wrapper.remaining.Store(concurrentRuns + aloneSharedRetries + 5)
+	_, err = tProc.ExecuteTx(t.Context(), tn, []Step{
+		{SQL: "SELECT lim FROM plans WHERE id = 1"},
+		{SQL: "INSERT INTO items (id, v) VALUES (2, 20)"},
+	}, nil, nil)
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.TxConflict {
+		t.Fatalf("persistent runAloneBatch shared conflict = %v, want *dberr.Error(TX_CONFLICT)", err)
+	}
+	meta := metadataOf(t, de)
+	if meta["objectName"] != "public.plans" || meta["stepIndex"] != "0" {
+		t.Fatalf("persistent runAloneBatch TX_CONFLICT metadata = %v, want objectName=public.plans stepIndex=0", meta)
+	}
+
+	// Case 3: Persistent HistoryLimit during runAloneBatch -> TX_CONFLICT with NO read metadata.
+	wrapper.reason = commitrequest.HistoryLimit
+	wrapper.remaining.Store(concurrentRuns + aloneSharedRetries + 5)
+	_, err = tProc.ExecuteTx(t.Context(), tn, []Step{
+		{SQL: "SELECT lim FROM plans WHERE id = 1"},
+		{SQL: "INSERT INTO items (id, v) VALUES (3, 30)"},
+	}, nil, nil)
+	de, ok = errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.TxConflict {
+		t.Fatalf("persistent runAloneBatch HistoryLimit = %v, want TX_CONFLICT", err)
+	}
+	if meta := metadataOf(t, de); len(meta) != 0 {
+		t.Fatalf("HistoryLimit TX_CONFLICT metadata = %v, want empty", meta)
+	}
+}
+
+func TestAlignSharedSnapshotRetriesOnCatalogVersionSkew(t *testing.T) {
+	tn, err := tenant.Parse("acme", "test")
+	if err != nil {
+		t.Fatalf("tenant.Parse: %v", err)
+	}
+	gProc, tProc, router := startTwoShardHarness(t, nil)
+
+	// Give shard_1 a data entry at LSN 3 so both shards produce identical
+	// catalog version LSN 4 when ALTER TABLE runs locally in this 2-shard harness.
+	if _, err := tProc.ExecuteTx(t.Context(), tn, []Step{
+		{SQL: "INSERT INTO items (id, v) VALUES (99, 1)"},
+	}, nil, nil); err != nil {
+		t.Fatalf("seed shard_1 LSN 3: %v", err)
+	}
+
+	// Advance catalog ONLY on shard_0 so shard_0.CatalogVersion() > shard_1.CatalogVersion().
+	execLocalDDL(t, gProc, Step{SQL: "ALTER TABLE plans ADD COLUMN extra INT64 DEFAULT 7"})
+	gs, err := gProc.snapshot(t.Context(), 0, false)
+	if err != nil {
+		t.Fatalf("gProc.snapshot: %v", err)
+	}
+	gVer := gs.CatalogVersion()
+	if err := gs.Close(); err != nil {
+		t.Fatalf("close gProc snapshot: %v", err)
+	}
+
+	var syncedShard1 atomic.Int32
+	router.catchUp = func(ctx context.Context, minVer logentry.LSN, ids ...string) error {
+		if minVer < gVer {
+			return nil
+		}
+		for _, id := range ids {
+			if id == "shard_1" && syncedShard1.Add(1) == 1 {
+				execLocalDDL(t, tProc, Step{SQL: "ALTER TABLE plans ADD COLUMN extra INT64 DEFAULT 7"})
+			}
+		}
+		return nil
+	}
+
+	res, err := tProc.ExecuteTx(t.Context(), tn, []Step{
+		{SQL: "SELECT id, lim, extra FROM plans WHERE id = 1"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTx across skew: %v", err)
+	}
+	if len(res) != 1 || len(res[0].Rows) != 1 || res[0].Rows[0][2].AsInt64() != 7 {
+		t.Fatalf("rows = %v, want [[1 42 7]]", res[0].Rows)
+	}
+	if syncedShard1.Load() == 0 {
+		t.Fatal("expected alignSharedSnapshot to call CatchUpCatalog on lagging shard_1")
+	}
+}

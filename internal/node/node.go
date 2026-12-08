@@ -80,6 +80,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -202,10 +203,11 @@ type Node struct {
 	meta       *shardUnit
 	global     *shardUnit
 	dataShards []*shardUnit // shard_0 and shard_1..shard_8
-	router     *nodeRouter
-	syncer     *CatalogSyncer
-	metaAdj    *metaAdjudicator
-	metricsAgg *nodeMetricsAgg
+	router        *nodeRouter
+	syncer        *CatalogSyncer
+	metaAdj       *metaAdjudicator
+	shard0History *adjudicator.CommitHistory
+	metricsAgg    *nodeMetricsAgg
 	// consumers holds the workers of the Consumers.
 	consumers *consumerEngine
 
@@ -424,14 +426,15 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		}
 	}
 	n := &Node{
-		commitLog:  cl,
-		pool:       pool,
-		catalogs:   catalog.NewVersions(),
-		shards:     shards,
-		byID:       byID,
-		meta:       byID[shardmap.MetaID],
-		global:     byID[shardmap.GlobalID],
-		dataShards: dataShards,
+		commitLog:     cl,
+		pool:          pool,
+		catalogs:      catalog.NewVersions(),
+		shards:        shards,
+		byID:          byID,
+		meta:          byID[shardmap.MetaID],
+		global:        byID[shardmap.GlobalID],
+		shard0History: adjudicator.NewCommitHistory(byID[shardmap.GlobalID].machine.AppliedLSN()),
+		dataShards:    dataShards,
 		durable:    durable,
 		amount:     o.CheckpointAmount,
 		stopRun:    stopRun,
@@ -582,6 +585,10 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		if sm := n.metricsAgg.forShard(sh.id); sm != nil {
 			adjM = sm
 		}
+		var sharedHist *adjudicator.CommitHistory
+		if sh.id != shardmap.GlobalID {
+			sharedHist = n.shard0History
+		}
 		sh.adj = adjudicator.Start(adjudicator.Config{
 			Journal:        sh.log,
 			Closed:         journal.ErrClosed,
@@ -596,6 +603,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			ReadRange:      readRange(views),
 			Consumers:      n.consumerSource(sh),
 			ConsumersReady: n.consumersReady(sh),
+			SharedHistory:  sharedHist,
 		})
 	}
 
@@ -889,13 +897,20 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
 	n := a.n
 	var droppedConsumers []uint64
-	if sh.id == shardmap.MetaID {
+	switch sh.id {
+	case shardmap.MetaID:
 		e, err := logentry.DecodeEntry(lsn, data)
 		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 			var rerr error
 			droppedConsumers, rerr = n.syncer.recordDelta(lsn, e.Mutations)
 			if rerr != nil {
 				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
+			}
+		}
+	case shardmap.GlobalID:
+		if e, err := logentry.DecodeEntry(lsn, data); err == nil {
+			if writes := shard0Writes(e.Mutations); len(writes) > 0 {
+				n.shard0History.Add(lsn, writes)
 			}
 		}
 	}
@@ -917,6 +932,32 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 		return nil
 	}
 	return n.checkpoint()
+}
+
+// shard0Writes extracts non-catalog KV write ranges from a Shard 0 entry for
+// recording into Node.shard0History before Views() publishes the LSN.
+func shard0Writes(mutations []logentry.Mutation) []commitrequest.Range {
+	var writes []commitrequest.Range
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			if logentry.ChangesCatalog(m) {
+				continue
+			}
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDelete:
+			if logentry.ChangesCatalog(m) {
+				continue
+			}
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDeleteRange:
+			if logentry.ChangesCatalog(m) {
+				continue
+			}
+			writes = append(writes, commitrequest.Range{Lower: bytes.Clone(m.Lower), Upper: bytes.Clone(m.Upper)})
+		}
+	}
+	return writes
 }
 
 func (n *Node) setDue() {

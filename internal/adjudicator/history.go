@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"slices"
 	"sort"
+	"sync"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -190,6 +191,77 @@ func (h *history) check(snapshot logentry.LSN, reads []commitrequest.Range) (com
 		}
 	}
 	return 0, 0, false
+}
+
+// CommitHistory is a thread-safe bounded conflict history over the
+// maxLSN-augmented Interval B-Tree. Shard 0 maintains one from its State
+// Machine apply stream so Data Shard Adjudicators validate SHARED-table reads
+// locally without 2PC.
+type CommitHistory struct {
+	mu sync.RWMutex
+	h  history
+}
+
+// NewCommitHistory returns an empty CommitHistory whose continuous-apply
+// floor is floor, bounded at the 128 MiB per-shard history budget.
+func NewCommitHistory(floor logentry.LSN) *CommitHistory {
+	return NewCommitHistoryWithBudget(floor, maxHistoryBytes)
+}
+
+// NewCommitHistoryWithBudget returns an empty CommitHistory with floor and
+// byte budget maxBytes (defaulting to maxHistoryBytes when maxBytes <= 0).
+func NewCommitHistoryWithBudget(floor logentry.LSN, maxBytes int64) *CommitHistory {
+	if maxBytes <= 0 {
+		maxBytes = maxHistoryBytes
+	}
+	return &CommitHistory{h: history{floor: floor, max: maxBytes}}
+}
+
+// Add records the non-empty write ranges of the entry at lsn, evicting the
+// oldest entries when the history exceeds its byte budget.
+func (c *CommitHistory) Add(lsn logentry.LSN, writes []commitrequest.Range) {
+	if len(writes) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if lsn <= c.h.floor {
+		return
+	}
+	c.h.add(lsn, writes)
+}
+
+// ResetFloor clears the history and sets its continuous-apply floor to floor.
+// Snapshots taken before floor abort with BeforeFloor.
+func (c *CommitHistory) ResetFloor(floor logentry.LSN) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.h.clear()
+	c.h.floor = floor
+	c.h.limited = 0
+}
+
+// Check checks reads taken at snapshot against committed writes after
+// snapshot. It returns the abort reason, the index in reads of the earliest
+// conflicting read for Conflict, and true when the request must abort.
+func (c *CommitHistory) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.h.check(snapshot, reads)
+}
+
+// Size returns the current tracked bytes in c.
+func (c *CommitHistory) Size() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.h.size
+}
+
+// Floor returns the current continuous-apply floor LSN of c.
+func (c *CommitHistory) Floor() logentry.LSN {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.h.floor
 }
 
 // point reports whether r is the range of the key Lower alone.

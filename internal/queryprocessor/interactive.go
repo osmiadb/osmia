@@ -129,13 +129,26 @@ func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard s
 		p.end(kindInteractive)
 		return err
 	}
-	it := &Interactive{p: p, ctx: ctx, tx: p.newTx(s, newRequest(ctx, b.Tenant)), key: key, fit: b.Fit}
+	var shared *snapshot
+	if p.isTenantShard() {
+		s, shared, err = p.alignSharedSnapshot(ctx, s, 0, func(sn *snapshot) (bool, error) {
+			return sn.Catalog().HasSharedTables(sn.Scan)
+		})
+		if err != nil {
+			p.end(kindInteractive)
+			return err
+		}
+	}
+	it := &Interactive{p: p, ctx: ctx, tx: p.newTxWithShared(s, shared, newRequest(ctx, b.Tenant)), key: key, fit: b.Fit}
 	if key != nil {
 		if done, err := it.recorded(); done || err != nil {
 			return err
 		}
 	}
 	p.snapshots.watch(s.entry, holderTransaction, it.expire)
+	if shared != nil {
+		shared.snapshots.watch(shared.entry, holderTransaction, it.expire)
+	}
 	stop := context.AfterFunc(ctx, func() { it.abort(ctx.Err()) })
 	defer stop()
 	end, err := run(it)

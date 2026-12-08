@@ -68,7 +68,16 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		return commitrequest.Request{}, nil, err
 	}
 	t.checked, t.onlyRecord = checks, false
-	req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: t.conflictReads(), Catalog: t.snapshot.Catalog().Version()}
+	reads, sharedReads := t.conflictReads()
+	req = commitrequest.Request{
+		Snapshot:    t.snapshot.LSN(),
+		Reads:       reads,
+		SharedReads: sharedReads,
+		Catalog:     t.snapshot.Catalog().Version(),
+	}
+	if len(sharedReads) > 0 && t.sharedSnapshot != nil {
+		req.SharedSnapshot = t.sharedSnapshot.LSN()
+	}
 	if failure != nil {
 		return req, failure, nil
 	}
@@ -244,21 +253,41 @@ func (t *Tx) addRecord(req *commitrequest.Request) {
 	}
 }
 
+// emptyRange is a non-nil empty range used to preserve unified statement-order
+// read indices across req.Reads and req.SharedReads when SHARED tables are read.
+var emptyRange = commitrequest.Range{Lower: []byte{}, Upper: []byte{}}
+
 // conflictReads returns the ranges that decide the conflicts of t, in the
-// order of requested. The defect defectNoConflictCheck gives an empty range
-// in place of a read of the rows of a table, so that each read keeps its
-// index in the reads of the request.
-func (t *Tx) conflictReads() []commitrequest.Range {
-	ranges := make([]commitrequest.Range, 0, len(t.reads.reads)+len(t.definitions)+len(t.checked))
+// order of requested. When t read any SHARED table, reads and sharedReads share
+// the unified index space of requested with emptyRange placeholders so the
+// Adjudicator can pick the earliest conflicting read across both shards. The
+// defect defectNoConflictCheck gives an empty range in place of a read of the
+// rows of a table, so that each read keeps its index in the reads of the request.
+func (t *Tx) conflictReads() (reads, sharedReads []commitrequest.Range) {
+	n := len(t.reads.reads) + len(t.definitions) + len(t.checked)
+	reads = make([]commitrequest.Range, 0, n)
+	if t.reads.hasShared {
+		sharedReads = make([]commitrequest.Range, 0, n)
+	}
 	noRows := testport.Enabled && testport.Defect(defectNoConflictCheck)
 	for r := range t.requested() {
+		rng := commitrequest.Range{Lower: r.Lower, Upper: r.Upper}
 		if noRows && tableData(r.Kind) {
-			ranges = append(ranges, commitrequest.Range{Lower: r.Lower, Upper: r.Lower})
+			rng = commitrequest.Range{Lower: r.Lower, Upper: r.Lower}
+		}
+		if !t.reads.hasShared {
+			reads = append(reads, rng)
 			continue
 		}
-		ranges = append(ranges, commitrequest.Range{Lower: r.Lower, Upper: r.Upper})
+		if r.shared {
+			reads = append(reads, emptyRange)
+			sharedReads = append(sharedReads, rng)
+		} else {
+			reads = append(reads, rng)
+			sharedReads = append(sharedReads, emptyRange)
+		}
 	}
-	return ranges
+	return reads, sharedReads
 }
 
 // requested returns the reads that decide the conflicts of t, in the order

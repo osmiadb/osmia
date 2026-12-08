@@ -97,6 +97,9 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 	if err := checkTableKind(s, full); err != nil {
 		return nil, err
 	}
+	if err := bindSharedTable(t, s, full); err != nil {
+		return nil, err
+	}
 	for _, c := range s.Columns {
 		if err := checkColumnName(c.Name.Name); err != nil {
 			return nil, err
@@ -204,9 +207,6 @@ func tenantKey(t *catalog.Table, s *syntax.CreateTable, full string) error {
 // table has no TTL of a column, which replaces a value that the table never
 // updates, and no AUTO_INCREMENT column, which fail with INVALID_REQUEST.
 func checkTableKind(s *syntax.CreateTable, full string) error {
-	if len(s.Shares) > 0 {
-		return notBuilt("this server does not build SHARED tables")
-	}
 	if len(s.Links) > 0 {
 		return notBuilt("this server does not build LINK definitions")
 	}

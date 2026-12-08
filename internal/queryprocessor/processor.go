@@ -97,6 +97,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -432,6 +433,423 @@ func (p *Processor) CatalogBytes() (int64, error) {
 // newTx returns the transaction of the request req that reads s.
 func (p *Processor) newTx(s *snapshot, req *account.Request) *txn.Tx {
 	return txn.New(s, leader{p: p}, req)
+}
+
+// newTxWithShared returns the transaction of the request req that reads Data
+// Shard keys from s and SHARED-table keys from shared (when non-nil).
+func (p *Processor) newTxWithShared(s, shared *snapshot, req *account.Request) *txn.Tx {
+	if shared == nil {
+		return txn.New(s, leader{p: p}, req)
+	}
+	return txn.NewWithShared(s, shared, leader{p: p}, req)
+}
+
+// isTenantShard reports whether p is a multi-shard tenant Data Shard (neither
+// Meta nor Shard 0) that needs a separate Shard 0 snapshot to read SHARED tables.
+func (p *Processor) isTenantShard() bool {
+	return p.multiShard && p.shardID != "" && p.shardID != shardmap.GlobalID && p.shardID != shardmap.MetaID
+}
+
+// openShard0Snapshot opens a linearizable snapshot on Shard 0, tracking it in
+// Shard 0's live snapshot registry for SNAPSHOT_EXPIRED and MVCC GC when Shard 0
+// owns a Processor.
+func (p *Processor) openShard0Snapshot(ctx context.Context) (*snapshot, error) {
+	global := p.router.Global()
+	if sp, ok := global.(ShardProcessor); ok && sp.Processor() != nil && sp.Processor() != p {
+		gp := sp.Processor()
+		return gp.snapshot(ctx, gp.journal.CommittedLSN(), false)
+	}
+	lsn := global.Journal().CommittedLSN()
+	select {
+	case <-global.Storage().Wait(lsn):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if _, err := global.Storage().Applied(); err != nil {
+		return nil, stateStopped()
+	}
+	view, err := global.Storage().View()
+	if err != nil {
+		return nil, stateStopped()
+	}
+	return &snapshot{
+		View:      view,
+		entry:     p.snapshots.add(view.LSN(), global.LeaderTime()),
+		snapshots: p.snapshots,
+		catalog:   p.catalogs.Take(view.CatalogVersion()),
+		catalogs:  p.catalogs,
+	}, nil
+}
+
+// alignSharedSnapshot pins a Shard 0 snapshot whose catalog_version matches s
+// when need(s) returns true, respecting min_catalog_version and catching up
+// whichever shard lags. When need(s) returns false, Shard 0 is never touched.
+// On error, s is closed.
+func (p *Processor) alignSharedSnapshot(ctx context.Context, s *snapshot, minLSN logentry.LSN, need func(*snapshot) (bool, error)) (*snapshot, *snapshot, error) {
+	if !p.isTenantShard() {
+		return s, nil, nil
+	}
+	for {
+		ok, err := need(s)
+		if err != nil {
+			return nil, nil, errors.Join(err, s.Close())
+		}
+		if !ok {
+			return s, nil, nil
+		}
+		sVer := s.CatalogVersion()
+		minVer, _ := minCatalogVersion(ctx)
+		targetVer := max(minVer, sVer)
+		if err := p.router.CatchUpCatalog(ctx, targetVer, shardmap.GlobalID); err != nil {
+			return nil, nil, errors.Join(err, s.Close())
+		}
+		shared, err := p.openShard0Snapshot(ctx)
+		if err != nil {
+			return nil, nil, errors.Join(err, s.Close())
+		}
+		gVer := shared.CatalogVersion()
+		if gVer == sVer {
+			return s, shared, nil
+		}
+		target := max(targetVer, max(sVer, gVer))
+		if cerr := errors.Join(s.Close(), shared.Close()); cerr != nil {
+			return nil, nil, cerr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if err := p.router.CatchUpCatalog(ctx, target, p.shardID, shardmap.GlobalID); err != nil {
+			return nil, nil, err
+		}
+		s, err = p.snapshot(ctx, max(p.journal.CommittedLSN(), minLSN), false)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+}
+
+// stmtReferencesShared reports whether stmt references any SHARED table in s's
+// catalog. It short-circuits via catalog.Version.HasSharedTables so requests in
+// schemas without SHARED tables avoid walking the AST.
+func stmtReferencesShared(stmt syntax.Statement, s *snapshot) (bool, error) {
+	has, err := s.Catalog().HasSharedTables(s.Scan)
+	if err != nil || !has {
+		return false, err
+	}
+	return walkStmtForShared(stmt, s.Catalog().Reader(s.Get))
+}
+
+// batchReferencesShared reports whether any statement in b references a SHARED
+// table in s's catalog.
+func batchReferencesShared(b *batchRun, s *snapshot) (bool, error) {
+	if len(b.parsed) == 0 {
+		return false, nil
+	}
+	has, err := s.Catalog().HasSharedTables(s.Scan)
+	if err != nil || !has {
+		return false, err
+	}
+	cat := s.Catalog().Reader(s.Get)
+	for _, ps := range b.parsed {
+		ok, err := walkStmtForShared(ps.Statement, cat)
+		if err != nil || ok {
+			return ok, err
+		}
+	}
+	return false, nil
+}
+
+func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) {
+	switch s := stmt.(type) {
+	case *syntax.Explain:
+		return false, nil
+	case *syntax.Query:
+		return walkQueryForShared(s, cat)
+	case *syntax.Insert:
+		for _, row := range s.Values {
+			for _, e := range row {
+				if ok, err := walkExprForShared(e, cat); err != nil || ok {
+					return ok, err
+				}
+			}
+		}
+		if s.Query != nil {
+			if ok, err := walkQueryForShared(s.Query, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		if s.OnConflict != nil {
+			for _, a := range s.OnConflict.Set {
+				if ok, err := walkExprForShared(a.Value, cat); err != nil || ok {
+					return ok, err
+				}
+			}
+			if ok, err := walkExprForShared(s.OnConflict.Where, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		return walkSelectItemsForShared(s.Returning, cat)
+	case *syntax.Update:
+		for _, a := range s.Set {
+			if ok, err := walkExprForShared(a.Value, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		if ok, err := walkExprForShared(s.Where, cat); err != nil || ok {
+			return ok, err
+		}
+		return walkSelectItemsForShared(s.Returning, cat)
+	case *syntax.Delete:
+		if ok, err := walkExprForShared(s.DeadLetters, cat); err != nil || ok {
+			return ok, err
+		}
+		if ok, err := walkExprForShared(s.Where, cat); err != nil || ok {
+			return ok, err
+		}
+		if ok, err := walkExprForShared(s.Limit, cat); err != nil || ok {
+			return ok, err
+		}
+		return walkSelectItemsForShared(s.Returning, cat)
+	case *syntax.Emit:
+		for _, e := range []syntax.Expr{s.Type, s.OrderingKey, s.Headers, s.Payload, s.Where} {
+			if ok, err := walkExprForShared(e, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		if s.Visibility != nil {
+			for _, e := range []syntax.Expr{s.Visibility.Time, s.Visibility.Named} {
+				if ok, err := walkExprForShared(e, cat); err != nil || ok {
+					return ok, err
+				}
+			}
+		}
+		if ok, err := walkFromForShared(s.From, cat); err != nil || ok {
+			return ok, err
+		}
+		for _, o := range s.OrderBy {
+			if ok, err := walkExprForShared(o.Expr, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		return walkSelectItemsForShared(s.Returning, cat)
+	case *syntax.Cancel:
+		if ok, err := walkExprForShared(s.Receipt, cat); err != nil || ok {
+			return ok, err
+		}
+		return walkExprForShared(s.Name, cat)
+	case *syntax.Settle:
+		for _, e := range []syntax.Expr{s.Receipt, s.Delay, s.Reason} {
+			if ok, err := walkExprForShared(e, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	case *syntax.PurgeTenant:
+		return walkExprForShared(s.Tenant, cat)
+	}
+	return false, nil
+}
+
+func walkQueryForShared(q *syntax.Query, cat catalog.Reader) (bool, error) {
+	if q == nil {
+		return false, nil
+	}
+	for _, cte := range q.With {
+		if ok, err := walkQueryForShared(cte.Query, cat); err != nil || ok {
+			return ok, err
+		}
+	}
+	for _, sel := range q.Selects {
+		if ok, err := walkFromForShared(sel.From, cat); err != nil || ok {
+			return ok, err
+		}
+		if ok, err := walkSelectItemsForShared(sel.Items, cat); err != nil || ok {
+			return ok, err
+		}
+		if ok, err := walkExprForShared(sel.Where, cat); err != nil || ok {
+			return ok, err
+		}
+		for _, g := range sel.GroupBy {
+			if ok, err := walkExprForShared(g, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		if ok, err := walkExprForShared(sel.Having, cat); err != nil || ok {
+			return ok, err
+		}
+	}
+	for _, o := range q.OrderBy {
+		if ok, err := walkExprForShared(o.Expr, cat); err != nil || ok {
+			return ok, err
+		}
+	}
+	return walkExprForShared(q.Limit, cat)
+}
+
+func walkSelectItemsForShared(items []*syntax.SelectItem, cat catalog.Reader) (bool, error) {
+	for _, it := range items {
+		if ok, err := walkExprForShared(it.Expr, cat); err != nil || ok {
+			return ok, err
+		}
+	}
+	return false, nil
+}
+
+func walkFromForShared(f *syntax.From, cat catalog.Reader) (bool, error) {
+	if f == nil {
+		return false, nil
+	}
+	switch ref := f.First.(type) {
+	case *syntax.TableName:
+		if ok, err := isSharedTableName(ref.Name, cat); err != nil || ok {
+			return ok, err
+		}
+	case *syntax.TableFunc:
+		for _, a := range ref.Args {
+			if ok, err := walkExprForShared(a, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	}
+	if f.Unnest != nil {
+		for _, a := range f.Unnest.Args {
+			if ok, err := walkExprForShared(a, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	}
+	return false, nil
+}
+
+func walkExprForShared(expr syntax.Expr, cat catalog.Reader) (bool, error) {
+	if expr == nil {
+		return false, nil
+	}
+	switch e := expr.(type) {
+	case *syntax.Unary:
+		return walkExprForShared(e.X, cat)
+	case *syntax.Binary:
+		if ok, err := walkExprForShared(e.L, cat); err != nil || ok {
+			return ok, err
+		}
+		return walkExprForShared(e.R, cat)
+	case *syntax.Chain:
+		for _, t := range e.Terms {
+			if ok, err := walkExprForShared(t, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	case *syntax.Fold:
+		if ok, err := walkExprForShared(e.First, cat); err != nil || ok {
+			return ok, err
+		}
+		for _, st := range e.Steps {
+			if ok, err := walkExprForShared(st.Y, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	case *syntax.IsNull:
+		return walkExprForShared(e.X, cat)
+	case *syntax.Between:
+		for _, x := range []syntax.Expr{e.X, e.Low, e.High} {
+			if ok, err := walkExprForShared(x, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	case *syntax.In:
+		if ok, err := walkExprForShared(e.X, cat); err != nil || ok {
+			return ok, err
+		}
+		for _, x := range e.List {
+			if ok, err := walkExprForShared(x, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		return walkQueryForShared(e.Query, cat)
+	case *syntax.Like:
+		for _, x := range []syntax.Expr{e.X, e.Pattern, e.Escape} {
+			if ok, err := walkExprForShared(x, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	case *syntax.Case:
+		if ok, err := walkExprForShared(e.Operand, cat); err != nil || ok {
+			return ok, err
+		}
+		for _, w := range e.Whens {
+			if ok, err := walkExprForShared(w.Cond, cat); err != nil || ok {
+				return ok, err
+			}
+			if ok, err := walkExprForShared(w.Then, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		return walkExprForShared(e.Else, cat)
+	case *syntax.Cast:
+		return walkExprForShared(e.X, cat)
+	case *syntax.Call:
+		for _, a := range e.Args {
+			if ok, err := walkExprForShared(a, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	case *syntax.Exists:
+		return walkQueryForShared(e.Query, cat)
+	case *syntax.Subquery:
+		return walkQueryForShared(e.Query, cat)
+	case *syntax.ArrayLit:
+		for _, el := range e.Elems {
+			if ok, err := walkExprForShared(el, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	case *syntax.ArrayQuery:
+		return walkQueryForShared(e.Query, cat)
+	case *syntax.StructLit:
+		for _, f := range e.Fields {
+			if ok, err := walkExprForShared(f.X, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	case *syntax.MapLit:
+		for _, k := range e.Keys {
+			if ok, err := walkExprForShared(k, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		for _, v := range e.Values {
+			if ok, err := walkExprForShared(v, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+	}
+	return false, nil
+}
+
+func isSharedTableName(name *syntax.ObjectName, cat catalog.Reader) (bool, error) {
+	if name == nil || name.Name == nil {
+		return false, nil
+	}
+	schema := catalog.PublicName
+	if name.Schema != nil {
+		schema = name.Schema.Name
+	}
+	if schema == catalog.SystemName {
+		return false, nil
+	}
+	ns, found, err := cat.Name(catalog.NoNamespace, schema)
+	if err != nil || !found || ns.Kind != catalog.KindNamespace {
+		return false, err
+	}
+	target, found, err := cat.Name(ns.ID, name.Name.Name)
+	if err != nil || !found || target.Kind != catalog.KindTable {
+		return false, err
+	}
+	desc, found, err := cat.Descriptor(target.ID)
+	if err != nil || !found {
+		return false, err
+	}
+	t, ok := desc.(*catalog.Table)
+	return ok && t.Shared, nil
 }
 
 // newRequest returns the account of a request of a client with the tenant

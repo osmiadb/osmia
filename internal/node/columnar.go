@@ -115,9 +115,25 @@ type shardAdjudicator struct {
 	sh *shardUnit
 }
 
+// waitShard0Applied waits until Shard 0 has applied every entry committed or
+// appended to Shard 0 up to now, ensuring shard0History holds all prior Shard 0
+// writes before a Data Shard write commit validates SharedReads.
+func (n *Node) waitShard0Applied(ctx context.Context) error {
+	target := n.global.log.CommittedLSN()
+	if n.global.adj != nil {
+		target = max(target, n.global.adj.AppendedLSN())
+	}
+	return waitShardAppliedLSN(ctx, n.global, target)
+}
+
 func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	if len(req.ColumnarAppends) > 0 {
 		if err := a.n.admitAppends(ctx, a.sh); err != nil {
+			return commitrequest.Answer{}, err
+		}
+	}
+	if len(req.SharedReads) > 0 && a.sh != a.n.global {
+		if err := a.n.waitShard0Applied(ctx); err != nil {
 			return commitrequest.Answer{}, err
 		}
 	}
@@ -142,6 +158,11 @@ type shardAlone struct {
 func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	if len(req.ColumnarAppends) > 0 {
 		if err := r.a.n.admitAppends(ctx, r.a.sh); err != nil {
+			return commitrequest.Answer{}, err
+		}
+	}
+	if len(req.SharedReads) > 0 && r.a.sh != r.a.n.global {
+		if err := r.a.n.waitShard0Applied(ctx); err != nil {
 			return commitrequest.Answer{}, err
 		}
 	}

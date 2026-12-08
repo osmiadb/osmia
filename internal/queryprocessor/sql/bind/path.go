@@ -124,6 +124,11 @@ func (b *binder) follow(t types.Type, from *origin, s syntax.Step, depth int, sc
 	if err != nil {
 		return foldStep{}, types.Type{}, nil, err
 	}
+	if b.rule == nil {
+		if err := b.checkTableAccess(def, schema+"."+object); err != nil {
+			return foldStep{}, types.Type{}, nil, err
+		}
+	}
 	key, _ := def.ColumnIndex(def.PrimaryKey.Columns[0])
 	if def.Columns[key].Name == s.Name.Name {
 		b.rule.named(s.Name, nameUse{table: def.ID, column: def.Columns[key].ID})

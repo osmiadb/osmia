@@ -301,9 +301,10 @@ jobs:
       # takes about three quarters of the time of the other tests, and the
       # job other-a runs it on half of the fixed seeds (-short-part=0/2). The
       # job other-b runs the other half, and every other test. Measured on 4
-      # CPUs: other-a 67 seconds, and other-b 110. Before the split, one job
-      # ran all of them in 180 to 480 seconds on a runner, and a slow runner
-      # passed 900 seconds; other-b takes about 60 percent of that. Move seeds
+      # CPUs: other-a 67 seconds, and other-b 110. On a runner: other-a 169
+      # seconds, and other-b 277. Before the split, one job ran all of them
+      # in 180 to 480 seconds on a runner, and a slow runner passed 900
+      # seconds; other-b takes about 60 percent of that. Move seeds
       # or tests between the jobs by those times when a job nears the
       # timeout. Each of the two jobs writes the scenes of its part, and the
       # job scenes checks them.

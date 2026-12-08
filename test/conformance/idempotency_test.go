@@ -250,7 +250,7 @@ func TestTheRemovalOfTheExpiredRecordsShowsInTheMetrics(t *testing.T) {
 				args = append(args, "--in-memory")
 			case configSingleNode:
 				args = append(args, "--data-dir", t.TempDir())
-			default:
+			case configHighAvailability:
 				t.Fatalf("unsupported configuration %q", c.configuration)
 			}
 			p, control := startControlled(t, args)

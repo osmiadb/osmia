@@ -14,16 +14,13 @@ import (
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
 )
-
-// realClock reads wall-clock time from the operating system.
-type realClock struct{}
-
-func (realClock) Now() time.Time { return time.Now() }
 
 // osClock is the clock of the operating system. The tests compare the
 // virtual clock of the server with it.
-var osClock realClock
+var osClock = clock.Real{}
 
 // quickLifetime is the time in which a server with --in-memory starts and
 // stops.
@@ -33,12 +30,12 @@ const quickLifetime = 5 * time.Second
 // warn line, which says that it does not persist data, and it writes no file.
 func TestInMemoryStartsQuicklyWarnsAndWritesNoFiles(t *testing.T) {
 	parallel(t)
-	start := time.Now()
+	start := osClock.Now()
 	s := startServer(t)
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("osmia exited with %d after SIGTERM, want 0", code)
 	}
-	if took := time.Since(start); took > quickLifetime {
+	if took := osClock.Now().Sub(start); took > quickLifetime {
 		t.Errorf("osmia took %s to start and stop, want at most %s", took, quickLifetime)
 	}
 
@@ -117,9 +114,9 @@ func advance(t *testing.T, c *client, delta time.Duration) time.Time {
 // gives the time of the operating system plus total. total includes delta.
 func checkClock(t *testing.T, c *client, delta, total time.Duration) time.Time {
 	t.Helper()
-	before := time.Now()
+	before := osClock.Now()
 	now := advance(t, c, delta)
-	after := time.Now()
+	after := osClock.Now()
 	if now.Before(before.Add(total)) || now.After(after.Add(total)) {
 		t.Errorf("AdvanceClock(%s).now = %s, want between %s and %s", delta, now, before.Add(total), after.Add(total))
 	}

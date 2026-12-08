@@ -325,7 +325,7 @@ func check(layers map[string]Layer, pkgs []Package) []string {
 					}
 					seen[to] = true
 					if !conformanceAllowedInternal(to) {
-						findings = append(findings, fmt.Sprintf("%s imports internal/%s; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...", pkgName, to))
+						findings = append(findings, fmt.Sprintf("%s imports internal/%s; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...", pkgName, to))
 					}
 				}
 			}
@@ -410,6 +410,7 @@ func isConformance(importPath string) bool {
 func conformanceAllowedInternal(to string) bool {
 	return to == "testkit/leakcheck" ||
 		to == "testkit/testworkers" ||
+		to == "environment/clock" ||
 		to == "gen/defs" ||
 		strings.HasPrefix(to, "gen/defs/")
 }

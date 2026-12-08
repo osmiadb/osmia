@@ -12,14 +12,9 @@ import (
 // The tests in this file check the limits of the size of a row and of the
 // working memory of a statement at their boundary values.
 
-const (
-	// rowMaxBytes is the limit of the size of a row, counted in the bytes
-	// of the encoded value of the row.
-	rowMaxBytes = 32 << 20
-	// statementMemoryMaxBytes is the limit of the working memory of one
-	// statement.
-	statementMemoryMaxBytes = 64 << 20
-)
+// rowMaxBytes is the limit of the size of a row, counted in the bytes
+// of the encoded value of the row.
+const rowMaxBytes = 32 << 20
 
 // The table of the tests of this file.
 const createBlobs = "CREATE TABLE blobs (id INT64, body STRING, PRIMARY KEY (id))"

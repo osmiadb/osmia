@@ -313,3 +313,108 @@ func TestABatchAtTheLimitOfTheWritesMakesACheckpoint(t *testing.T) {
 		},
 	})
 }
+
+// On SIGTERM, a disk server makes a checkpoint of its state across tables,
+// Append-Only tables, and streams, leaving no extra snapshot files in
+// shards/<id> and only LOCK and WAL segments in wal. Across two SIGTERM
+// restart cycles, osmia_checkpoint_pending_wal_bytes is 0 right after restart
+// and every committed row and event reads back identically.
+func TestShutdownMakesACheckpoint(t *testing.T) {
+	parallel(t)
+	dir := t.TempDir()
+	const pendingMetric = "osmia_checkpoint_pending_wal_bytes"
+
+	checkDataDir := func() {
+		t.Helper()
+		_ = walSegments(t, dir)
+		shards, err := os.ReadDir(filepath.Join(dir, shardsDir))
+		if err != nil {
+			t.Fatalf("list %s: %v", shardsDir, err)
+		}
+		if len(shards) == 0 {
+			t.Fatalf("%s has no shard directories", shardsDir)
+		}
+		for _, sh := range shards {
+			if !sh.IsDir() {
+				t.Errorf("%s contains non-directory %s", shardsDir, sh.Name())
+				continue
+			}
+			entries, err := os.ReadDir(filepath.Join(dir, shardsDir, sh.Name()))
+			if err != nil {
+				t.Fatalf("list shard %s: %v", sh.Name(), err)
+			}
+			for _, e := range entries {
+				switch e.Name() {
+				case "kv", "streams", "columnar":
+				default:
+					t.Errorf("shards/%s contains unexpected entry %s", sh.Name(), e.Name())
+				}
+			}
+		}
+	}
+
+	notesCols := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "body", Type: "STRING"}}
+	aoCols := []*osmiav1.Column{{Name: "n", Type: "INT64"}}
+	streamCols := []*osmiav1.Column{{Name: "type", Type: "STRING"}, {Name: "payload", Type: "BYTES"}}
+
+	// Initial boot: create Table, Append-Only Table, and Stream and commit
+	// writes below the periodic checkpoint threshold so pending WAL > 0.
+	s := startDiskServer(t, []string{"--data-dir", dir}, nil)
+	cl := newClient(t, s, entryGRPC)
+	cl.execDDL(t,
+		sqlStep("CREATE TABLE notes (id INT64, body STRING, PRIMARY KEY (id))"),
+		sqlStep("CREATE APPEND ONLY TABLE metrics (at TIMESTAMP, n INT64, TIME INDEX (at))"),
+		sqlStep("CREATE STREAM jobs"),
+	)
+	cl.batch(t,
+		sqlStep("INSERT INTO notes (id, body) VALUES (1, 'one'), (2, 'two')"),
+		sqlStep("INSERT INTO metrics (at, n) VALUES (TIMESTAMP '2026-01-15T00:00:00Z', 10), (TIMESTAMP '2026-01-15T00:01:00Z', 20)"),
+	)
+	cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'e1' PAYLOAD X'0102'"))
+	if pending := gauge(t, s, pendingMetric); pending <= 0 {
+		t.Fatalf("before first SIGTERM, %s = %v, want > 0", pendingMetric, pending)
+	}
+	stopDiskServer(t, s)
+	checkDataDir()
+
+	// Cycle 1 restart: pending WAL must be 0 immediately after restart and all
+	// committed rows/events must read back identically.
+	s = startDiskServer(t, []string{"--data-dir", dir}, nil)
+	if pending := gauge(t, s, pendingMetric); pending != 0 {
+		t.Errorf("after first SIGTERM restart, %s = %v, want 0", pendingMetric, pending)
+	}
+	cl = newClient(t, s, entryGRPC)
+	cl.checkQueryIn(t, "", "SELECT id, body FROM notes ORDER BY id", notesCols,
+		[]*osmiav1.Row{values(int64Value(1), stringValue("one")), values(int64Value(2), stringValue("two"))}, true)
+	cl.checkQueryIn(t, "", "SELECT n FROM metrics ORDER BY n", aoCols,
+		[]*osmiav1.Row{values(int64Value(10)), values(int64Value(20))}, true)
+	cl.checkQueryIn(t, "", "SELECT type, payload FROM jobs ORDER BY seq", streamCols,
+		[]*osmiav1.Row{values(stringValue("e1"), bytesValue(0x01, 0x02))}, true)
+
+	// Commit a second round of writes across all three domains and SIGTERM again.
+	cl.batch(t,
+		sqlStep("INSERT INTO notes (id, body) VALUES (3, 'three')"),
+		sqlStep("INSERT INTO metrics (at, n) VALUES (TIMESTAMP '2026-01-15T00:02:00Z', 30)"),
+	)
+	cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'e2' PAYLOAD X'0304'"))
+	if pending := gauge(t, s, pendingMetric); pending <= 0 {
+		t.Fatalf("before second SIGTERM, %s = %v, want > 0", pendingMetric, pending)
+	}
+	stopDiskServer(t, s)
+	checkDataDir()
+
+	// Cycle 2 restart: pending WAL must be 0 again and all rows/events from
+	// both cycles must read back identically.
+	s = startDiskServer(t, []string{"--data-dir", dir}, nil)
+	if pending := gauge(t, s, pendingMetric); pending != 0 {
+		t.Errorf("after second SIGTERM restart, %s = %v, want 0", pendingMetric, pending)
+	}
+	cl = newClient(t, s, entryGRPC)
+	cl.checkQueryIn(t, "", "SELECT id, body FROM notes ORDER BY id", notesCols,
+		[]*osmiav1.Row{values(int64Value(1), stringValue("one")), values(int64Value(2), stringValue("two")), values(int64Value(3), stringValue("three"))}, true)
+	cl.checkQueryIn(t, "", "SELECT n FROM metrics ORDER BY n", aoCols,
+		[]*osmiav1.Row{values(int64Value(10)), values(int64Value(20)), values(int64Value(30))}, true)
+	cl.checkQueryIn(t, "", "SELECT type, payload FROM jobs ORDER BY seq", streamCols,
+		[]*osmiav1.Row{values(stringValue("e1"), bytesValue(0x01, 0x02)), values(stringValue("e2"), bytesValue(0x03, 0x04))}, true)
+	stopDiskServer(t, s)
+}

@@ -234,6 +234,7 @@ func TestCheckIsolatesConformanceAndCmd(t *testing.T) {
 			Imports: []string{
 				prefix + "testkit/leakcheck",
 				prefix + "testkit/testworkers",
+				prefix + "environment/clock",
 				prefix + "gen/defs/reasons",
 				prefix + "queryprocessor/catalog",
 			},
@@ -242,7 +243,6 @@ func TestCheckIsolatesConformanceAndCmd(t *testing.T) {
 				prefix + "node",
 				prefix + "format/shardmap",
 				prefix + "journal/commitlog",
-				prefix + "environment/clock",
 				prefix + "tzdata/tzdatatest",
 				prefix + "version",
 			},
@@ -253,15 +253,14 @@ func TestCheckIsolatesConformanceAndCmd(t *testing.T) {
 	}
 	want := []string{
 		"cmd/osmia imports internal/testkit/testworkers, which only test files use",
-		"test/conformance imports internal/queryprocessor/catalog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
-		"test/conformance imports internal/storage/statemachine; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
-		"test/conformance imports internal/node; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
-		"test/conformance imports internal/format/shardmap; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
-		"test/conformance imports internal/journal/commitlog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
-		"test/conformance imports internal/environment/clock; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
-		"test/conformance imports internal/tzdata/tzdatatest; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
-		"test/conformance imports internal/version; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
-		"test/conformance imports internal/queryprocessor/access; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
+		"test/conformance imports internal/queryprocessor/catalog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+		"test/conformance imports internal/storage/statemachine; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+		"test/conformance imports internal/node; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+		"test/conformance imports internal/format/shardmap; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+		"test/conformance imports internal/journal/commitlog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+		"test/conformance imports internal/tzdata/tzdatatest; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+		"test/conformance imports internal/version; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+		"test/conformance imports internal/queryprocessor/access; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
 	}
 	if got := check(layers, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)

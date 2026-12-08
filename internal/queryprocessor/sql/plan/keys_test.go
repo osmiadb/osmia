@@ -97,13 +97,17 @@ func TestKeySelectionPriorities(t *testing.T) {
 		{"SELECT * FROM t WHERE b = 'x'", nil, "TABLE public.t PRIMARY_KEY ()"},
 		{"SELECT * FROM t WHERE g = 1", nil, "TABLE public.t PRIMARY_KEY ()"},
 
-		// Priority 1: PK and UNIQUE full equality bypasses bitmap indexes.
+		// Priority 1a: single '=' on all PK columns bypasses bitmap indexes.
 		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND d = 2 AND f = 1", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
-		{"SELECT * FROM t WHERE c = 1 AND d = 2 AND f = 1", nil, "TABLE public.t UNIQUE uq_c (c)"},
-		{"SELECT * FROM t WHERE a = 1 AND d = 2", nil, "TABLE public.t UNIQUE uq_a (a)"},
-		// Priority 1 tie-break: PRIMARY KEY beats UNIQUE; UNIQUE tie-breaks by name byte order (uq_a < uq_c).
+		// Priority 2 beats UNIQUE when bitmap indexes participate in WHERE.
+		{"SELECT * FROM t WHERE c = 1 AND d = 2 AND f = 1", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
+		{"SELECT * FROM t WHERE a = 1 AND d = 2", nil, "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX d (d)"},
+		// Priority 1b: full equality (= / IN) on PK or UNIQUE when no bitmap index participates.
 		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND c = 1", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
 		{"SELECT * FROM t WHERE a = 1 AND c = 1", nil, "TABLE public.t UNIQUE uq_a (a)"},
+		{"SELECT * FROM t WHERE a IN (1, 2) AND b = 'x' AND d = 2", nil, "TABLE public.t PRIMARY_KEY (a, b); TABLE public.t INDEX d (d)"},
+		{"SELECT * FROM t WHERE a = 1 AND b = 'x' ORDER BY d", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
+		{"SELECT * FROM t WHERE c = 1 ORDER BY d", nil, "TABLE public.t UNIQUE uq_c (c)"},
 
 		// Priority 2: single-column bitmap combination.
 		{"SELECT * FROM t WHERE d = 2", nil, "TABLE public.t INDEX d (d)"},
@@ -187,10 +191,11 @@ func TestPriority3PrefixWithoutSingleColumnUnique(t *testing.T) {
 		{"SELECT * FROM t WHERE a = 1 AND b > 'x'", "TABLE public.t PRIMARY_KEY (a, b)"},
 		{"SELECT * FROM t WHERE c = 1", "TABLE public.t UNIQUE uq_cd (c)"},
 		{"SELECT * FROM t WHERE a = 1 AND c > 2", "TABLE public.t PRIMARY_KEY (a)"},
-		// Priority 2 beats Priority 3a when indexed column d narrows WHERE.
-		{"SELECT * FROM t WHERE a = 1 AND d = 2", "TABLE public.t INDEX d (d)"},
-		// Priority 1 (full equality on uq_cd) beats Priority 2.
-		{"SELECT * FROM t WHERE c = 1 AND d = 2", "TABLE public.t UNIQUE uq_cd (c, d)"},
+		// Priority 2 combines BitmapPK with indexed column d.
+		{"SELECT * FROM t WHERE a = 1 AND d = 2", "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX d (d)"},
+		{"SELECT * FROM t WHERE a = 1 AND b > 'x' AND d = 2", "TABLE public.t PRIMARY_KEY (a, b); TABLE public.t INDEX d (d)"},
+		// Priority 2 wins over UNIQUE when indexed column d participates in WHERE.
+		{"SELECT * FROM t WHERE c = 1 AND d = 2", "TABLE public.t INDEX d (d)"},
 	} {
 		p := planOf(t, tbl, c.sql, nil)
 		if got := formatReads(Reads(p)); got != c.want {

@@ -37,6 +37,57 @@ type Path struct {
 	OriginTable, LinkName string
 }
 
+// LinkHop describes one LINK traversal step from an origin table to a target
+// table.
+type LinkHop struct {
+	Link      *catalog.Link
+	OriginDef *catalog.Table
+	Target    Table
+	// ColPos holds the positions of Link.Columns in OriginDef.
+	ColPos []int
+	// Nullable is true when any constituent column of Link in OriginDef is
+	// Nullable.
+	Nullable bool
+	// Path is the deduplicated table-reading Path for this hop, or nil when
+	// this hop takes the primary-key shortcut and does not read Target.
+	Path *Path
+}
+
+// LinkColumn describes a column of a target table reached by traversing one or
+// more LINK hops from a base table in the current query level.
+type LinkColumn struct {
+	// RelOffset is the starting slot offset of the origin relation in the
+	// current query level's row.
+	RelOffset int
+	// RelAt is the SQL byte offset of the origin relation.
+	RelAt int
+	// Hops are the LINK hops from the origin table to the target table.
+	Hops []LinkHop
+	// ColPos is the column position in the final hop's Target.Def.
+	ColPos int
+	// PKShortcut is true when ColPos is a primary-key column of the final
+	// hop's Target.Def (so the final hop does not read Target.Def).
+	PKShortcut bool
+	// PKIdx is the index of ColPos in the final hop's Target.Def.PrimaryKey.Columns
+	// when PKShortcut is true, or -1 otherwise.
+	PKIdx int
+}
+
+// PathPrefetch describes an unconditional LINK path read made when evaluating
+// an expression, used by the executor to batch-prefetch distinct target keys
+// in ascending KV key order for finalized output rows.
+type PathPrefetch struct {
+	Path  *Path
+	KeyFn func(row []types.Value, env *Env) (keyVals []types.Value, tenantID string, ok bool, err error)
+}
+
+// relPrefetch is a PathPrefetch relative to an already-evaluated parent link
+// handle's non-NULL keyVals.
+type relPrefetch struct {
+	path  *Path
+	keyFn func(keyVals, row []types.Value, env *Env) (targetKeys []types.Value, tenantID string, ok bool, err error)
+}
+
 // linkHandle represents a resolved LINK step in a path or projection, before a
 // target column, further LINK, or multi-field projection .(...) is chosen.
 // A linkHandle is not a value expression by itself.
@@ -55,6 +106,8 @@ type linkHandle struct {
 	nullable     bool
 	tenantExpr   *Expr
 	at           int
+	chain        []LinkHop
+	prefetches   []PathPrefetch
 }
 
 // nesting returns the number of levels of nesting around a step of a path in
@@ -96,6 +149,7 @@ func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog
 		b.recordUsedLink(rel.table.ID, lnk.ID, rel.object, lnk.Name)
 	}
 	keys := make([]*Expr, len(lnk.Columns))
+	colPos := make([]int, len(lnk.Columns))
 	nullable := false
 	for i, colID := range lnk.Columns {
 		pos, ok := rel.table.ColumnIndex(colID)
@@ -107,6 +161,7 @@ func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog
 			return nil, err
 		}
 		keys[i] = x
+		colPos[i] = pos
 		if rel.columns[pos].Type.Nullable() {
 			nullable = true
 		}
@@ -129,6 +184,13 @@ func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog
 		keys:         keys,
 		nullable:     nullable,
 		at:           at,
+		chain: []LinkHop{{
+			Link:      lnk,
+			OriginDef: rel.table,
+			Target:    b.pathTable(targetDef, targetSchema, targetObject),
+			ColPos:    colPos,
+			Nullable:  nullable,
+		}},
 	}, nil
 }
 
@@ -178,30 +240,52 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 	if h.nullable {
 		typ = orNone(typ)
 	}
+	makeLinkCol := func(p *Path, pkIdx int) *LinkColumn {
+		if h.relLevel != 0 || h.rel.table == nil {
+			return nil
+		}
+		hops := slices.Clone(h.chain)
+		if p != nil && len(hops) > 0 {
+			hops[len(hops)-1].Path = p
+		}
+		return &LinkColumn{
+			RelOffset:  h.rel.offset,
+			RelAt:      h.rel.at,
+			Hops:       hops,
+			ColPos:     pos,
+			PKShortcut: pkIdx >= 0,
+			PKIdx:      pkIdx,
+		}
+	}
 	if pkIdx := slices.Index(h.targetDef.PrimaryKey.Columns, col.ID); pkIdx >= 0 {
 		keys := h.keys
+		var x *Expr
 		if !h.nullable {
 			keyExpr := keys[pkIdx]
-			return newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
+			x = newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 				return keyExpr.eval(row, env)
-			}, keyExpr), nil
+			}, keyExpr)
+		} else {
+			x = newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
+				var out types.Value
+				for i, k := range keys {
+					v, err := k.eval(row, env)
+					if err != nil {
+						return types.Value{}, err
+					}
+					if v.IsNull() {
+						return types.NullOf(typ), nil
+					}
+					if i == pkIdx {
+						out = v
+					}
+				}
+				return out, nil
+			}, keys...)
 		}
-		return newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
-			var out types.Value
-			for i, k := range keys {
-				v, err := k.eval(row, env)
-				if err != nil {
-					return types.Value{}, err
-				}
-				if v.IsNull() {
-					return types.NullOf(typ), nil
-				}
-				if i == pkIdx {
-					out = v
-				}
-			}
-			return out, nil
-		}, keys...), nil
+		x.LinkCol = makeLinkCol(nil, pkIdx)
+		x.Prefetches = slices.Clone(h.prefetches)
+		return x, nil
 	}
 	if sc.nesting(depth)+h.hops+1 > syntax.MaxDepth {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
@@ -243,6 +327,28 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 		return targetRow[pos], nil
 	}, deps...)
 	x.Queries = true
+	x.LinkCol = makeLinkCol(p, -1)
+	x.Prefetches = appendPrefetch(slices.Clone(h.prefetches), PathPrefetch{
+		Path: p,
+		KeyFn: func(row []types.Value, env *Env) ([]types.Value, string, bool, error) {
+			keyVals := make([]types.Value, len(keys))
+			for i, k := range keys {
+				v, err := k.eval(row, env)
+				if err != nil {
+					return nil, "", false, err
+				}
+				if v.IsNull() {
+					return nil, "", false, nil
+				}
+				keyVals[i] = v
+			}
+			tid, err := evalTenantID(tenantExpr, relName, row, env)
+			if err != nil {
+				return nil, "", false, err
+			}
+			return keyVals, tid, true, nil
+		},
+	})
 	return x, nil
 }
 
@@ -264,8 +370,13 @@ func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, s
 	}
 	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetObject, nextLnk.Name)
 	nextKeys := make([]*Expr, len(nextLnk.Columns))
+	nextColPos := make([]int, len(nextLnk.Columns))
 	nextNullable := h.nullable
+	nextLinkNullable := false
 	readH := false
+	var nextPrefetches []PathPrefetch
+	nextPrefetches = append(nextPrefetches, h.prefetches...)
+	var prevPath *Path
 	for i, colID := range nextLnk.Columns {
 		pos, ok := h.targetDef.ColumnIndex(colID)
 		if !ok {
@@ -279,14 +390,33 @@ func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, s
 			return nil, err
 		}
 		nextKeys[i] = x
+		nextColPos[i] = pos
+		for _, pf := range x.Prefetches {
+			nextPrefetches = appendPrefetch(nextPrefetches, pf)
+		}
+		if x.LinkCol != nil && len(x.LinkCol.Hops) > 0 && x.LinkCol.Hops[len(x.LinkCol.Hops)-1].Path != nil {
+			prevPath = x.LinkCol.Hops[len(x.LinkCol.Hops)-1].Path
+		}
 		if h.targetDef.Columns[pos].Type.Nullable() {
 			nextNullable = true
+			nextLinkNullable = true
 		}
 	}
 	nextHops := h.hops
 	if readH {
 		nextHops++
 	}
+	nextChain := slices.Clone(h.chain)
+	if readH && prevPath != nil && len(nextChain) > 0 {
+		nextChain[len(nextChain)-1].Path = prevPath
+	}
+	nextChain = append(nextChain, LinkHop{
+		Link:      nextLnk,
+		OriginDef: h.targetDef,
+		Target:    b.pathTable(nextTargetDef, nextSchema, nextObject),
+		ColPos:    nextColPos,
+		Nullable:  nextLinkNullable,
+	})
 	return &linkHandle{
 		rel:          h.rel,
 		relScope:     h.relScope,
@@ -302,6 +432,8 @@ func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, s
 		nullable:     nextNullable,
 		tenantExpr:   h.tenantExpr,
 		at:           at,
+		chain:        nextChain,
+		prefetches:   nextPrefetches,
 	}, nil
 }
 
@@ -352,7 +484,49 @@ func (b *binder) projectLink(h *linkHandle, items []*syntax.ProjectItem, at, dep
 		return compiled.eval(keyVals, row, env)
 	}, deps...)
 	x.Queries = x.Queries || compiled.queries
+	pfs := slices.Clone(h.prefetches)
+	for _, rp := range compiled.prefetches {
+		rp := rp
+		pfs = appendPrefetch(pfs, PathPrefetch{
+			Path: rp.path,
+			KeyFn: func(row []types.Value, env *Env) ([]types.Value, string, bool, error) {
+				keyVals := make([]types.Value, len(keys))
+				for i, k := range keys {
+					v, err := k.eval(row, env)
+					if err != nil {
+						return nil, "", false, err
+					}
+					if v.IsNull() {
+						return nil, "", false, nil
+					}
+					keyVals[i] = v
+				}
+				return rp.keyFn(keyVals, row, env)
+			},
+		})
+	}
+	x.Prefetches = pfs
 	return x, nil
+}
+
+// appendPrefetch appends pf to dst if no entry with the same Path.Index is
+// already present.
+func appendPrefetch(dst []PathPrefetch, pf PathPrefetch) []PathPrefetch {
+	for _, existing := range dst {
+		if existing.Path.Index == pf.Path.Index {
+			return dst
+		}
+	}
+	return append(dst, pf)
+}
+
+func appendRelPrefetch(dst []relPrefetch, pf relPrefetch) []relPrefetch {
+	for _, existing := range dst {
+		if existing.path.Index == pf.path.Index {
+			return dst
+		}
+	}
+	return append(dst, pf)
 }
 
 // compiledLinkProject holds the compiled result of projecting a linkHandle
@@ -362,6 +536,7 @@ type compiledLinkProject struct {
 	eval       func(keyVals, row []types.Value, env *Env) (types.Value, error)
 	tenantExpr *Expr
 	queries    bool
+	prefetches []relPrefetch
 }
 
 // linkItemEval evaluates one field of a link projection given the link's
@@ -391,6 +566,8 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 		}
 	}
 
+	var nestedRelPfs []itemPrefetch
+
 	for i, item := range items {
 		fieldName := item.Parts[len(item.Parts)-1].Name
 		if item.Alias != nil {
@@ -402,7 +579,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 		}
 		seen[fieldName] = true
 
-		ft, fn, itemNeedsRow, itemReadAt, itemQueries, itemTenant, err := b.compileLinkProjectItem(h, item, depth, sc)
+		ft, fn, itemNeedsRow, itemReadAt, itemQueries, itemTenant, itemPfs, err := b.compileLinkProjectItem(h, item, depth, sc)
 		if err != nil {
 			return compiledLinkProject{}, err
 		}
@@ -415,6 +592,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 		if tenantExpr == nil && itemTenant != nil {
 			tenantExpr = itemTenant
 		}
+		nestedRelPfs = append(nestedRelPfs, itemPfs...)
 	}
 
 	st, err := types.StructOf(fields)
@@ -445,10 +623,49 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 	}
 
 	relName := h.rel.name
+	var relPfs []relPrefetch
+	if p != nil {
+		relPfs = appendRelPrefetch(relPfs, relPrefetch{
+			path: p,
+			keyFn: func(keyVals, row []types.Value, env *Env) ([]types.Value, string, bool, error) {
+				tid, err := evalTenantID(tenantExpr, relName, row, env)
+				if err != nil {
+					return nil, "", false, err
+				}
+				return keyVals, tid, true, nil
+			},
+		})
+	}
+	for _, np := range nestedRelPfs {
+		np := np
+		relPfs = appendRelPrefetch(relPfs, relPrefetch{
+			path: np.path,
+			keyFn: func(keyVals, row []types.Value, env *Env) ([]types.Value, string, bool, error) {
+				var targetRow []types.Value
+				if p != nil {
+					tid, err := evalTenantID(tenantExpr, relName, row, env)
+					if err != nil {
+						return nil, "", false, err
+					}
+					var found bool
+					targetRow, found, err = env.Queries.Follow(p, keyVals, tid)
+					switch {
+					case err != nil:
+						return nil, "", false, err
+					case !found:
+						return nil, "", false, missingTarget(p)
+					}
+				}
+				return np.keyFn(keyVals, targetRow, row, env)
+			},
+		})
+	}
+
 	return compiledLinkProject{
 		typ:        outType,
 		tenantExpr: tenantExpr,
 		queries:    anyQueries,
+		prefetches: relPfs,
 		eval: func(keyVals, row []types.Value, env *Env) (types.Value, error) {
 			var targetRow []types.Value
 			if p != nil {
@@ -485,10 +702,15 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 	}, nil
 }
 
+type itemPrefetch struct {
+	path  *Path
+	keyFn func(keyVals, targetRow, row []types.Value, env *Env) ([]types.Value, string, bool, error)
+}
+
 // compileLinkProjectItem compiles one item inside h.(...), starting from the
 // guaranteed-non-NULL target table of h.
 func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, depth int, sc *scope) (
-	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, err error,
+	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
 	first := item.Parts[0]
 	if pos, ok := h.targetDef.ColumnIndexByName(first.Name); ok {
@@ -506,11 +728,11 @@ func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem,
 			}
 		}
 		typ, fn, err = b.finishStructItem(colType, baseEval, item.Parts[1:], item.Items, item.Parts[len(item.Parts)-1].At)
-		return typ, fn, needsRow, readAt, false, nil, err
+		return typ, fn, needsRow, readAt, false, nil, nil, err
 	}
 	nextLnk, ok := h.targetDef.LinkByName(first.Name)
 	if !ok {
-		return types.Type{}, nil, false, 0, false, nil, notFound("column", h.targetObject+"."+first.Name)
+		return types.Type{}, nil, false, 0, false, nil, nil, notFound("column", h.targetObject+"."+first.Name)
 	}
 	// Resolve a nested link step inside h.(...), where h is guaranteed non-NULL.
 	return b.compileNestedLinkProjectItem(h, &nextLnk, item, depth, sc)
@@ -519,18 +741,18 @@ func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem,
 // compileNestedLinkProjectItem resolves a relative item inside h.(...) whose
 // first part names a LINK on h.targetDef.
 func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Link, item *syntax.ProjectItem, depth int, sc *scope) (
-	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, err error,
+	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
 	if err := b.rule.path(item.Parts[0].At); err != nil {
-		return types.Type{}, nil, false, 0, false, nil, err
+		return types.Type{}, nil, false, 0, false, nil, nil, err
 	}
 	nextTargetDef, nextSchema, nextObject, err := b.linkTarget(nextLnk)
 	if err != nil {
-		return types.Type{}, nil, false, 0, false, nil, err
+		return types.Type{}, nil, false, 0, false, nil, nil, err
 	}
 	if b.rule == nil {
 		if err := b.checkTableAccess(nextTargetDef, nextSchema+"."+nextObject); err != nil {
-			return types.Type{}, nil, false, 0, false, nil, err
+			return types.Type{}, nil, false, 0, false, nil, nil, err
 		}
 	}
 	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetObject, nextLnk.Name)
@@ -541,7 +763,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 	for i, colID := range nextLnk.Columns {
 		pos, ok := h.targetDef.ColumnIndex(colID)
 		if !ok {
-			return types.Type{}, nil, false, 0, false, nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", nextLnk.Name, h.targetDef.ID, colID))
+			return types.Type{}, nil, false, 0, false, nil, nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", nextLnk.Name, h.targetDef.ID, colID))
 		}
 		if pkIdx := slices.Index(h.targetDef.PrimaryKey.Columns, colID); pkIdx >= 0 {
 			keyGetters[i] = func(keyVals, _, _ []types.Value, _ *Env) (types.Value, error) {
@@ -581,29 +803,54 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 		at:           item.Parts[0].At,
 	}
 
+	evalNextKeys := func(keyVals, targetRow, row []types.Value, env *Env) ([]types.Value, bool, error) {
+		nextKeyVals := make([]types.Value, len(keyGetters))
+		for i, g := range keyGetters {
+			v, err := g(keyVals, targetRow, row, env)
+			if err != nil {
+				return nil, false, err
+			}
+			if v.IsNull() {
+				return nil, false, nil
+			}
+			nextKeyVals[i] = v
+		}
+		return nextKeyVals, true, nil
+	}
+
 	restParts := item.Parts[1:]
 	if len(restParts) == 0 {
 		if len(item.Items) == 0 {
-			return types.Type{}, nil, false, 0, false, nil, bareLinkError(child)
+			return types.Type{}, nil, false, 0, false, nil, nil, bareLinkError(child)
 		}
 		compiled, err := b.compileLinkProject(child, item.Items, item.Parts[0].At, depth, sc)
 		if err != nil {
-			return types.Type{}, nil, false, 0, false, nil, err
+			return types.Type{}, nil, false, 0, false, nil, nil, err
+		}
+		outPfs := make([]itemPrefetch, 0, len(compiled.prefetches))
+		for _, cp := range compiled.prefetches {
+			cp := cp
+			outPfs = append(outPfs, itemPrefetch{
+				path: cp.path,
+				keyFn: func(keyVals, targetRow, row []types.Value, env *Env) ([]types.Value, string, bool, error) {
+					nkv, ok, err := evalNextKeys(keyVals, targetRow, row, env)
+					if err != nil || !ok {
+						return nil, "", ok, err
+					}
+					return cp.keyFn(nkv, row, env)
+				},
+			})
 		}
 		return compiled.typ, func(keyVals, targetRow, row []types.Value, env *Env) (types.Value, error) {
-			nextKeyVals := make([]types.Value, len(keyGetters))
-			for i, g := range keyGetters {
-				v, err := g(keyVals, targetRow, row, env)
-				if err != nil {
-					return types.Value{}, err
-				}
-				if v.IsNull() {
-					return types.Null(), nil
-				}
-				nextKeyVals[i] = v
+			nextKeyVals, ok, err := evalNextKeys(keyVals, targetRow, row, env)
+			if err != nil {
+				return types.Value{}, err
+			}
+			if !ok {
+				return types.Null(), nil
 			}
 			return compiled.eval(nextKeyVals, row, env)
-		}, needsRow, readAt, compiled.queries, compiled.tenantExpr, nil
+		}, needsRow, readAt, compiled.queries, compiled.tenantExpr, outPfs, nil
 	}
 
 	// Continue traversing restParts (and optional item.Items) from child.
@@ -611,9 +858,9 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 		Parts: restParts,
 		Items: item.Items,
 	}
-	ft, subEval, childNeedsRow, childReadAt, childQueries, childTenant, err := b.compileLinkProjectItem(child, subItem, depth, sc)
+	ft, subEval, childNeedsRow, childReadAt, childQueries, childTenant, childPfs, err := b.compileLinkProjectItem(child, subItem, depth, sc)
 	if err != nil {
-		return types.Type{}, nil, false, 0, false, nil, err
+		return types.Type{}, nil, false, 0, false, nil, nil, err
 	}
 	if child.nullable {
 		ft = orNone(ft)
@@ -621,29 +868,70 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 	var childPath *Path
 	if childNeedsRow {
 		if sc.nesting(depth)+child.hops+1 > syntax.MaxDepth {
-			return types.Type{}, nil, false, 0, false, nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
+			return types.Type{}, nil, false, 0, false, nil, nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
 		}
 		childPath = b.path(child, childReadAt)
 		childQueries = true
 		if childTenant == nil {
 			childTenant, err = b.resolveTenant(child, childPath.Target, childReadAt)
 			if err != nil {
-				return types.Type{}, nil, false, 0, false, nil, err
+				return types.Type{}, nil, false, 0, false, nil, nil, err
 			}
 		}
 	}
 	relName := child.rel.name
+	var outPfs []itemPrefetch
+	if childPath != nil {
+		outPfs = append(outPfs, itemPrefetch{
+			path: childPath,
+			keyFn: func(keyVals, targetRow, row []types.Value, env *Env) ([]types.Value, string, bool, error) {
+				nkv, ok, err := evalNextKeys(keyVals, targetRow, row, env)
+				if err != nil || !ok {
+					return nil, "", ok, err
+				}
+				tid, err := evalTenantID(childTenant, relName, row, env)
+				if err != nil {
+					return nil, "", false, err
+				}
+				return nkv, tid, true, nil
+			},
+		})
+	}
+	for _, cp := range childPfs {
+		cp := cp
+		outPfs = append(outPfs, itemPrefetch{
+			path: cp.path,
+			keyFn: func(keyVals, targetRow, row []types.Value, env *Env) ([]types.Value, string, bool, error) {
+				nkv, ok, err := evalNextKeys(keyVals, targetRow, row, env)
+				if err != nil || !ok {
+					return nil, "", ok, err
+				}
+				var childRow []types.Value
+				if childPath != nil {
+					tid, err := evalTenantID(childTenant, relName, row, env)
+					if err != nil {
+						return nil, "", false, err
+					}
+					var found bool
+					childRow, found, err = env.Queries.Follow(childPath, nkv, tid)
+					switch {
+					case err != nil:
+						return nil, "", false, err
+					case !found:
+						return nil, "", false, missingTarget(childPath)
+					}
+				}
+				return cp.keyFn(nkv, childRow, row, env)
+			},
+		})
+	}
 	return ft, func(keyVals, targetRow, row []types.Value, env *Env) (types.Value, error) {
-		nextKeyVals := make([]types.Value, len(keyGetters))
-		for i, g := range keyGetters {
-			v, err := g(keyVals, targetRow, row, env)
-			if err != nil {
-				return types.Value{}, err
-			}
-			if v.IsNull() {
-				return types.NullOf(ft), nil
-			}
-			nextKeyVals[i] = v
+		nextKeyVals, ok, err := evalNextKeys(keyVals, targetRow, row, env)
+		if err != nil {
+			return types.Value{}, err
+		}
+		if !ok {
+			return types.NullOf(ft), nil
 		}
 		var childRow []types.Value
 		if childPath != nil {
@@ -661,7 +949,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 			}
 		}
 		return subEval(nextKeyVals, childRow, row, env)
-	}, needsRow, readAt, childQueries, childTenant, nil
+	}, needsRow, readAt, childQueries, childTenant, outPfs, nil
 }
 
 // finishStructItem applies remaining .field parts and an optional nested .(...)

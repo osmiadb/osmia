@@ -47,10 +47,13 @@ type Limit struct {
 }
 
 // Project gives, for each row of Input, the row of the values of Items for
-// it.
+// it. Batch is true when every row emitted by Input is a finalized output row,
+// allowing ascending multi-seek batching of SELECT-list link paths and
+// correlated subqueries.
 type Project struct {
 	Input Node
 	Items []*bind.Expr
+	Batch bool
 }
 
 // Inputs returns no node.

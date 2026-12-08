@@ -769,6 +769,8 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				}
 			}
 			return trTrue
+		case BitmapPK, BitmapLink:
+			panic("unexpected kind in single-column bitmap oracle")
 		default:
 			panic("unknown kind")
 		}

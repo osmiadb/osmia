@@ -1,6 +1,8 @@
 package exec
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
 	"slices"
 
@@ -11,6 +13,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
+
+// batchFollowed holds one prefetched target row in a finalized-page ascending
+// multi-seek batch.
+type batchFollowed struct {
+	row   []types.Value
+	found bool
+}
 
 // followed is the last row that a path of a statement read: the primary key
 // values and tenant ID that named it, the row, and whether the target had it.
@@ -37,6 +46,21 @@ func sameKey(a, b []types.Value) bool {
 	return true
 }
 
+func resolvePathTarget(p *bind.Path, tenantID string) (access.Table, error) {
+	t := p.Target.Table
+	if t.EveryTenant() {
+		if tenantID == "" {
+			return access.Table{}, fmt.Errorf("the path %s reads the table %s of every tenant with no tenant ID", p.Name, t.Name)
+		}
+		id, err := tenant.Parse(tenantID, "the tenant of a row that the path "+p.Name+" reads")
+		if err != nil {
+			return access.Table{}, err
+		}
+		t.Tenant = id
+	}
+	return t, nil
+}
+
 // Follow returns the row that the primary key values key name in the target of
 // the path p, as bind.QueryRunner says. It reads the row by the primary key of
 // the target: a read of one key, which the transaction records, in the tenant
@@ -46,20 +70,22 @@ func sameKey(a, b []types.Value) bool {
 // it once, and a later row with the same key reads nothing. The kept row
 // counts in the working memory of the statement.
 func (r *run) Follow(p *bind.Path, key []types.Value, tenantID string) ([]types.Value, bool, error) {
+	if batch := r.pathBatch[p.Index]; batch != nil {
+		if t, err := resolvePathTarget(p, tenantID); err == nil {
+			if rk, err := t.RowKey(key); err == nil {
+				if bf, ok := batch[string(rk)]; ok {
+					return bf.row, bf.found, nil
+				}
+			}
+		}
+	}
 	last := r.followed[p.Index]
 	if last != nil && last.tenant == tenantID && sameKey(last.key, key) {
 		return last.row, last.found, nil
 	}
-	t := p.Target.Table
-	if t.EveryTenant() {
-		if tenantID == "" {
-			return nil, false, fmt.Errorf("the path %s reads the table %s of every tenant with no tenant ID", p.Name, t.Name)
-		}
-		id, err := tenant.Parse(tenantID, "the tenant of a row that the path "+p.Name+" reads")
-		if err != nil {
-			return nil, false, err
-		}
-		t.Tenant = id
+	t, err := resolvePathTarget(p, tenantID)
+	if err != nil {
+		return nil, false, err
 	}
 	cols := make([]access.Column, len(key))
 	for i, v := range key {
@@ -104,4 +130,332 @@ func (r *run) forget() {
 		last.held.Release()
 		delete(r.followed, i)
 	}
+	r.pathBatch = nil
+}
+
+func isBatchableCorrelatedSubquery(x *bind.Expr) bool {
+	return x != nil && x.Query != nil && !x.Query.Fixed() && !x.Volatile
+}
+
+func needsItemsBatch(items []*bind.Expr, storedItem []int) bool {
+	for j, x := range items {
+		if storedItem != nil && storedItem[j] >= 0 {
+			continue
+		}
+		if len(x.Prefetches) > 0 || isBatchableCorrelatedSubquery(x) {
+			return true
+		}
+	}
+	return false
+}
+
+// prefetchPaths collects unconditional link-path targets across finalized rows,
+// groups by hop depth (shallow to deep), deduplicates and sorts distinct target
+// KV keys in ascending byte order, and reads each path in one forward cursor
+// multi-seek pass into r.pathBatch.
+func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem []int, env *bind.Env, batchScope *account.Statement) (map[int]map[string]batchFollowed, error) {
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	seenPath := map[int]bool{}
+	var pfs []bind.PathPrefetch
+	for j, x := range items {
+		if storedItem != nil && storedItem[j] >= 0 {
+			continue
+		}
+		for _, pf := range x.Prefetches {
+			if pf.Path == nil || seenPath[pf.Path.Index] {
+				continue
+			}
+			seenPath[pf.Path.Index] = true
+			pfs = append(pfs, pf)
+		}
+	}
+	if len(pfs) == 0 {
+		return nil, nil
+	}
+	slices.SortFunc(pfs, func(a, b bind.PathPrefetch) int {
+		if c := cmp.Compare(a.Path.Hops, b.Path.Hops); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path.Index, b.Path.Index)
+	})
+
+	prevBatch := r.pathBatch
+	batch := make(map[int]map[string]batchFollowed, len(pfs))
+	for k, v := range prevBatch {
+		batch[k] = v
+	}
+	r.pathBatch = batch
+
+	type targetSeek struct {
+		rk   []byte
+		t    access.Table
+		vals []types.Value
+	}
+
+	for _, pf := range pfs {
+		p := pf.Path
+		seenKey := map[string]struct{}{}
+		seeks := make([]targetSeek, 0, len(rows))
+		for _, row := range rows {
+			keyVals, tenantID, ok, err := pf.KeyFn(row, env)
+			if err != nil || !ok {
+				continue
+			}
+			t, err := resolvePathTarget(p, tenantID)
+			if err != nil {
+				continue
+			}
+			rk, err := t.RowKey(keyVals)
+			if err != nil {
+				continue
+			}
+			ks := string(rk)
+			if _, dup := seenKey[ks]; dup {
+				continue
+			}
+			seenKey[ks] = struct{}{}
+			seeks = append(seeks, targetSeek{rk: rk, t: t, vals: keyVals})
+		}
+		if len(seeks) == 0 {
+			continue
+		}
+		slices.SortFunc(seeks, func(a, b targetSeek) int {
+			return bytes.Compare(a.rk, b.rk)
+		})
+		pathMap := make(map[string]batchFollowed, len(seeks))
+		c := r.claim(pathCursor(p.Index))
+		tx, err := r.reader(c)
+		if err != nil {
+			c.release()
+			r.pathBatch = prevBatch
+			return nil, err
+		}
+		src := plan.PathSource(p)
+		for _, sk := range seeks {
+			cols := make([]access.Column, len(sk.vals))
+			for i, v := range sk.vals {
+				cols[i] = access.Column{Equal: [][]types.Value{{v}}}
+			}
+			rng := access.Range{Key: access.Key{Kind: access.PrimaryKey}, Columns: cols}
+			var targetRow []types.Value
+			size, found := 0, false
+			err = access.Scan(tx, r.acct, sk.t, rng, nil, src, func(read access.Row, n int) (bool, error) {
+				targetRow, size, found = read.Values, n, true
+				return false, nil
+			})
+			if err != nil {
+				c.release()
+				r.pathBatch = prevBatch
+				return nil, err
+			}
+			if err := r.acct.Pass(size); err != nil {
+				c.release()
+				r.pathBatch = prevBatch
+				return nil, err
+			}
+			charge := access.HashEntryOverhead + len(sk.rk) + access.RowMemorySize(size, targetRow)
+			if err := batchScope.Hold(charge); err != nil {
+				c.release()
+				r.pathBatch = prevBatch
+				return nil, err
+			}
+			pathMap[string(sk.rk)] = batchFollowed{row: targetRow, found: found}
+		}
+		c.release()
+		batch[p.Index] = pathMap
+	}
+	return prevBatch, nil
+}
+
+type batchSubResult struct {
+	val types.Value
+	err error
+}
+
+// firstPlanScan returns the first Scan reachable in node, used to identify
+// outer correlation slots of a correlated SELECT-list subquery.
+func firstPlanScan(n plan.Node) *plan.Scan {
+	if n == nil {
+		return nil
+	}
+	if s, ok := n.(*plan.Scan); ok {
+		return s
+	}
+	for _, in := range n.Inputs() {
+		if s := firstPlanScan(in); s != nil {
+			return s
+		}
+	}
+	return nil
+}
+
+func outerCorrelationSlots(s *plan.Scan) []int {
+	if s == nil {
+		return nil
+	}
+	var slots []int
+	addSlot := func(x *bind.Expr) {
+		if x != nil && x.OuterSlot >= 0 && !slices.Contains(slots, x.OuterSlot) {
+			slots = append(slots, x.OuterSlot)
+		}
+	}
+	for _, col := range s.Range.Columns {
+		for _, eq := range col.Equal {
+			if len(eq) == 1 {
+				addSlot(eq[0])
+			}
+		}
+	}
+	if s.Bitmap != nil && s.Bitmap.Where != nil {
+		var walk func(e *plan.BitmapExpr)
+		walk = func(e *plan.BitmapExpr) {
+			if e == nil {
+				return
+			}
+			switch e.Kind {
+			case plan.BitmapAnd:
+				for _, ch := range e.Children {
+					walk(ch)
+				}
+			case plan.BitmapEq:
+				addSlot(e.Value)
+			case plan.BitmapPK:
+				for _, col := range e.PKRange.Columns {
+					for _, eq := range col.Equal {
+						if len(eq) == 1 {
+							addSlot(eq[0])
+						}
+					}
+				}
+			case plan.BitmapOr, plan.BitmapNot, plan.BitmapIn, plan.BitmapInQuery,
+				plan.BitmapRange, plan.BitmapIsNull, plan.BitmapHas, plan.BitmapHasAny,
+				plan.BitmapHasAll, plan.BitmapLink:
+			}
+		}
+		walk(s.Bitmap.Where)
+	}
+	return slots
+}
+
+func (r *run) evalCorrelatedSubqueryBatch(item *bind.Expr, rows [][]types.Value, env *bind.Env, batchScope *account.Statement) ([]batchSubResult, error) {
+	n := len(rows)
+	results := make([]batchSubResult, n)
+	if n == 0 {
+		return results, nil
+	}
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	if item.Query.Index < len(r.subqueries) {
+		slots := outerCorrelationSlots(firstPlanScan(r.subqueries[item.Query.Index]))
+		if len(slots) > 0 {
+			slices.SortFunc(order, func(a, b int) int {
+				ra, rb := rows[a], rows[b]
+				for _, sl := range slots {
+					if sl >= len(ra) || sl >= len(rb) {
+						continue
+					}
+					va, vb := ra[sl], rb[sl]
+					if va.IsNull() != vb.IsNull() {
+						if va.IsNull() {
+							return -1
+						}
+						return 1
+					}
+					if !va.IsNull() {
+						if c := types.Compare(va, vb); c != 0 {
+							return c
+						}
+					}
+				}
+				return cmp.Compare(a, b)
+			})
+		}
+	}
+	for _, idx := range order {
+		v, err := item.Eval(rows[idx], env)
+		if err != nil {
+			if perr := r.acct.Pass(0); perr != nil {
+				return nil, perr
+			}
+			results[idx] = batchSubResult{err: err}
+			continue
+		}
+		if err := batchScope.Hold(access.ValueMemorySize(v)); err != nil {
+			return nil, err
+		}
+		results[idx] = batchSubResult{val: v}
+	}
+	return results, nil
+}
+
+// projectBatch evaluates items over a finalized slice of input rows after
+// prefetching all unconditional link paths and correlated subqueries in
+// ascending key order, calling emitRow for each projected row in original order.
+func (r *run) projectBatch(rows [][]types.Value, sizes []int, orderVals [][]types.Value, items []*bind.Expr, storedItem []int, env *bind.Env, emitRow func(i int, vals []types.Value, size int) (bool, error)) (bool, error) {
+	if len(rows) == 0 {
+		return true, nil
+	}
+	batchScope := r.acct.Scope()
+	defer batchScope.Release()
+
+	prevBatch, err := r.prefetchPaths(rows, items, storedItem, env, batchScope)
+	if err != nil {
+		return false, err
+	}
+	if prevBatch != nil || r.pathBatch != nil {
+		defer func() { r.pathBatch = prevBatch }()
+	}
+
+	var subResults map[int][]batchSubResult
+	for j, x := range items {
+		if storedItem != nil && storedItem[j] >= 0 {
+			continue
+		}
+		if !isBatchableCorrelatedSubquery(x) {
+			continue
+		}
+		res, err := r.evalCorrelatedSubqueryBatch(x, rows, env, batchScope)
+		if err != nil {
+			return false, err
+		}
+		if subResults == nil {
+			subResults = map[int][]batchSubResult{}
+		}
+		subResults[j] = res
+	}
+
+	for i, row := range rows {
+		vals := make([]types.Value, len(items))
+		for j, x := range items {
+			if storedItem != nil && storedItem[j] >= 0 && orderVals != nil {
+				vals[j] = orderVals[i][storedItem[j]]
+				continue
+			}
+			if sr := subResults[j]; sr != nil {
+				if sr[i].err != nil {
+					return false, sr[i].err
+				}
+				vals[j] = sr[i].val
+				continue
+			}
+			v, err := x.Eval(row, env)
+			if err != nil {
+				return false, err
+			}
+			vals[j] = v
+		}
+		sz := 0
+		if sizes != nil {
+			sz = access.RowMemorySize(sizes[i], vals)
+		}
+		more, err := emitRow(i, vals, sz)
+		if err != nil || !more {
+			return false, err
+		}
+	}
+	return true, nil
 }

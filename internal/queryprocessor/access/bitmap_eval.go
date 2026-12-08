@@ -2,12 +2,15 @@ package access
 
 import (
 	"bytes"
+	"cmp"
+	"encoding/binary"
 	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -42,7 +45,64 @@ const (
 	// when evaluating a fixed bound expression fails at runtime, deferring
 	// short-circuit error semantics to per-row WHERE evaluation.
 	BitmapAllRows
+	// BitmapPK evaluates a PRIMARY_KEY equality, IN, range, or composite PK
+	// prefix condition into a row_id bitmap by scanning matching table_row
+	// spans and reading only the [0x00, uvarint(row_id)] prefix.
+	BitmapPK
+	// BitmapLink evaluates a single- or multi-hop cross-link predicate into a
+	// row_id bitmap on the origin table with 3-valued logic on Nullable links.
+	BitmapLink
 )
+
+// LinkColumnAccess describes one constituent column of a LINK on a table:
+// either a single-column bitmap index (IndexID > 0) or the sole column of a
+// 1-column PRIMARY KEY (IsSolePK == true).
+type LinkColumnAccess struct {
+	ColPos   int
+	IndexID  uint32
+	Source   txn.Source
+	IsSolePK bool
+	Nullable bool
+}
+
+// BitmapLinkHop describes one LINK hop from Origin to Target for cross-link
+// WHERE evaluation, adaptive lazy probing, and key-ordered pagination.
+type BitmapLinkHop struct {
+	Link           catalog.Link
+	Origin         Table
+	Target         Table
+	PKPrefix       bool
+	PKSource       txn.Source
+	Cols           []LinkColumnAccess
+	TargetPKSource txn.Source
+	Nullable       bool
+}
+
+// UniqueTargetPred evaluates a predicate on a 0-bitmap-index target table using
+// a UNIQUE constraint, yielding exact matching target PK tuples directly.
+type UniqueTargetPred struct {
+	Range   Range
+	Source  txn.Source
+	Empty   bool
+	Unknown bool
+	IsNull  bool
+}
+
+// BitmapLinkExpr describes a cross-link predicate along a chain of one or more
+// LINK hops (Hops[0]: S -> T1, ..., Hops[k-1]: T_{k-1} -> Tk).
+type BitmapLinkExpr struct {
+	Hops         []BitmapLinkHop
+	TargetExpr   *BitmapExpr
+	TargetUnique *UniqueTargetPred
+	IsNull       bool
+}
+
+// AdaptiveLinkPred is a top-level AND cross-link conjunct (possibly negated
+// with Not=true) evaluated adaptively by comparing |B_local| vs |B_target|.
+type AdaptiveLinkPred struct {
+	Link BitmapLinkExpr
+	Not  bool
+}
 
 // BitmapExpr is a node in a 3-valued single-column bitmap predicate tree.
 type BitmapExpr struct {
@@ -61,6 +121,12 @@ type BitmapExpr struct {
 	NullOperand bool
 	// Lower and Upper hold range bounds for BitmapRange.
 	Lower, Upper []Bound
+	// PKRange, PKEmpty, and PKUnknown configure BitmapPK leaves.
+	PKRange   Range
+	PKEmpty   bool
+	PKUnknown bool
+	// Link configures BitmapLink leaves.
+	Link *BitmapLinkExpr
 	// Children holds child expressions for BitmapAnd, BitmapOr, and BitmapNot.
 	Children []*BitmapExpr
 }
@@ -445,6 +511,12 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 			}
 		}
 		return pair, nil
+
+	case BitmapPK:
+		return ev.evalPK(e, needTrue, needFalse)
+
+	case BitmapLink:
+		return ev.evalLink(e.Link, needTrue, needFalse)
 
 	default:
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression: unknown kind %d", e.Kind)
@@ -1006,4 +1078,1368 @@ func (ev *bitmapEvaluator) evalHasAll(e *BitmapExpr, needTrue, needFalse bool) (
 		trueBM = nil
 	}
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
+}
+
+// evalPK evaluates a BitmapPK leaf into a 3-valued (trueBM, falseBM) pair by
+// scanning matching table_row spans and reading only [0x00, uvarint(row_id)].
+func (ev *bitmapEvaluator) evalPK(e *BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
+	if e.PKEmpty {
+		var p bitmapEvalPair
+		if needTrue {
+			p.trueBM = newTrackedBitmap(ev.scope)
+		}
+		if needFalse {
+			if e.PKUnknown {
+				p.falseBM = newTrackedBitmap(ev.scope)
+			} else {
+				fullSpan, err := keyspace.TableRowSpan(uint64(ev.t.Def.ID), ev.kt.Scope())
+				if err != nil {
+					p.trueBM.release()
+					return bitmapEvalPair{}, err
+				}
+				if err := ev.tx.RecordReadRange(e.Source, fullSpan.Start, fullSpan.End); err != nil {
+					p.trueBM.release()
+					return bitmapEvalPair{}, err
+				}
+				live, err := ev.getLiveRows(e.Source)
+				if err != nil {
+					p.trueBM.release()
+					return bitmapEvalPair{}, err
+				}
+				p.falseBM, err = live.cloneInto(ev.scope)
+				if err != nil {
+					p.trueBM.release()
+					return bitmapEvalPair{}, err
+				}
+			}
+		}
+		return p, nil
+	}
+
+	trueBM := newTrackedBitmap(ev.scope)
+	var covered []keyspace.Span
+	err := e.PKRange.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
+		if needFalse && !e.PKUnknown {
+			covered = append(covered, span)
+		}
+		return ev.tx.Scan(e.Source, span.Start, span.End, func(key, value []byte) error {
+			n := len(key) + len(value)
+			ev.scannedBytes += int64(n)
+			if err := ev.acct.Pass(n); err != nil {
+				return err
+			}
+			rowID, _, err := decodeRowIDPrefix(ev.t.Def.ID, value)
+			if err != nil {
+				return err
+			}
+			if rowID == 0 {
+				return fmt.Errorf("BitmapPK on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
+			}
+			trueBM.bm.Add(rowID)
+			return trueBM.sync()
+		})
+	})
+	if err != nil {
+		trueBM.release()
+		return bitmapEvalPair{}, err
+	}
+
+	var falseBM *trackedBitmap
+	if needFalse {
+		if e.PKUnknown {
+			falseBM = newTrackedBitmap(ev.scope)
+		} else {
+			if err := ev.recordComplementaryTableRowSpans(e.Source, covered); err != nil {
+				trueBM.release()
+				return bitmapEvalPair{}, err
+			}
+			live, err := ev.getLiveRows(e.Source)
+			if err != nil {
+				trueBM.release()
+				return bitmapEvalPair{}, err
+			}
+			falseBM, err = live.cloneInto(ev.scope)
+			if err != nil {
+				trueBM.release()
+				return bitmapEvalPair{}, err
+			}
+			if !trueBM.bm.IsEmpty() {
+				falseBM.bm.AndNot(trueBM.bm)
+				if err := falseBM.sync(); err != nil {
+					trueBM.release()
+					falseBM.release()
+					return bitmapEvalPair{}, err
+				}
+			}
+		}
+	}
+	if !needTrue {
+		trueBM.release()
+		trueBM = nil
+	}
+	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
+}
+
+func (ev *bitmapEvaluator) recordComplementaryTableRowSpans(src txn.Source, covered []keyspace.Span) error {
+	full, err := keyspace.TableRowSpan(uint64(ev.t.Def.ID), ev.kt.Scope())
+	if err != nil {
+		return err
+	}
+	cur := full.Start
+	for _, cs := range covered {
+		if bytes.Compare(cur, cs.Start) < 0 {
+			if err := ev.tx.RecordReadRange(src, cur, cs.Start); err != nil {
+				return err
+			}
+		}
+		if bytes.Compare(cs.End, cur) > 0 {
+			cur = cs.End
+		}
+	}
+	if bytes.Compare(cur, full.End) < 0 {
+		if err := ev.tx.RecordReadRange(src, cur, full.End); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// evalBitmapPairOnTable evaluates expr on target table t returning (trueBM, falseBM)
+// tracked in scope and updating *scannedBytes.
+func evalBitmapPairOnTable(tx ReverseTxn, acct, scope *account.Statement, t Table, expr *BitmapExpr, needTrue, needFalse bool, scannedBytes *int64) (bitmapEvalPair, error) {
+	if expr == nil {
+		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression on table %d: expression is nil", t.Def.ID)
+	}
+	if t.EveryTenant() {
+		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression on table %d: tenanted table requires a tenant ID", t.Def.ID)
+	}
+	kt, err := keyTenant(t.Def, t.Tenant)
+	if err != nil {
+		return bitmapEvalPair{}, err
+	}
+	specList, err := bitmapIndexSpecs(t.Def)
+	if err != nil {
+		return bitmapEvalPair{}, err
+	}
+	specs := make(map[uint32]bitmapIndexSpec, len(specList))
+	for _, s := range specList {
+		specs[uint32(s.id)] = s
+	}
+	sub := &bitmapEvaluator{
+		tx:       tx,
+		acct:     acct,
+		scope:    scope,
+		t:        t,
+		kt:       kt,
+		specs:    specs,
+		nullRows: map[uint32]*trackedBitmap{},
+	}
+	pair, err := sub.eval(expr, needTrue, needFalse)
+	if scannedBytes != nil {
+		*scannedBytes += sub.scannedBytes
+	}
+	return pair, err
+}
+
+// evalLink evaluates a single- or multi-hop BitmapLinkExpr into a 3-valued
+// (trueBM, falseBM) pair on ev.t using pull-back from the final target table.
+func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
+	if le == nil || len(le.Hops) == 0 {
+		return bitmapEvalPair{}, fmt.Errorf("evaluate BitmapLink on table %d: empty hop chain", ev.t.Def.ID)
+	}
+	lastHop := le.Hops[len(le.Hops)-1]
+	target := lastHop.Target
+
+	var truePKs, falsePKs [][]types.Value
+	var err error
+	if le.TargetUnique != nil {
+		truePKs, falsePKs, err = evalUniqueTargetPKs(ev.tx, ev.acct, ev.scope, target, le.TargetUnique, needTrue, needFalse, &ev.scannedBytes)
+		if err != nil {
+			return bitmapEvalPair{}, err
+		}
+	} else {
+		pair, err := evalBitmapPairOnTable(ev.tx, ev.acct, ev.scope, target, le.TargetExpr, needTrue, needFalse, &ev.scannedBytes)
+		if err != nil {
+			return bitmapEvalPair{}, err
+		}
+		if needTrue && pair.trueBM != nil {
+			truePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.trueBM.bm, &ev.scannedBytes)
+			pair.trueBM.release()
+			if err != nil {
+				pair.falseBM.release()
+				return bitmapEvalPair{}, err
+			}
+		} else {
+			pair.trueBM.release()
+		}
+		if needFalse && pair.falseBM != nil {
+			falsePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.falseBM.bm, &ev.scannedBytes)
+			pair.falseBM.release()
+			if err != nil {
+				return bitmapEvalPair{}, err
+			}
+		} else {
+			pair.falseBM.release()
+		}
+	}
+
+	// Pull back hop by hop from len(Hops)-1 down to 0.
+	for i := len(le.Hops) - 1; i >= 0; i-- {
+		hop := le.Hops[i]
+		hopScope := ev.scope
+		if i > 0 {
+			hopScope = ev.acct.Scope()
+		}
+		var hopTrue, hopFalse *trackedBitmap
+		if needTrue {
+			hopTrue, err = pullBackHop(ev.tx, ev.acct, hopScope, hop, truePKs, &ev.scannedBytes)
+			if err != nil {
+				if i > 0 {
+					hopScope.Release()
+				}
+				return bitmapEvalPair{}, err
+			}
+			if le.IsNull && hop.Nullable {
+				if err := unionUnsetLinkRows(ev.tx, ev.acct, hop, hopTrue, &ev.scannedBytes); err != nil {
+					hopTrue.release()
+					if i > 0 {
+						hopScope.Release()
+					}
+					return bitmapEvalPair{}, err
+				}
+			}
+		}
+		if needFalse {
+			hopFalse, err = pullBackHop(ev.tx, ev.acct, hopScope, hop, falsePKs, &ev.scannedBytes)
+			if err != nil {
+				hopTrue.release()
+				if i > 0 {
+					hopScope.Release()
+				}
+				return bitmapEvalPair{}, err
+			}
+		}
+		if i == 0 {
+			return bitmapEvalPair{trueBM: hopTrue, falseBM: hopFalse}, nil
+		}
+		prevTargetPKSource := le.Hops[i-1].TargetPKSource
+		truePKs, falsePKs = nil, nil
+		if needTrue && hopTrue != nil {
+			truePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, hop.Origin, prevTargetPKSource, hopTrue.bm, &ev.scannedBytes)
+			hopTrue.release()
+			if err != nil {
+				hopFalse.release()
+				hopScope.Release()
+				return bitmapEvalPair{}, err
+			}
+		}
+		if needFalse && hopFalse != nil {
+			falsePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, hop.Origin, prevTargetPKSource, hopFalse.bm, &ev.scannedBytes)
+			hopFalse.release()
+			if err != nil {
+				hopScope.Release()
+				return bitmapEvalPair{}, err
+			}
+		}
+		hopScope.Release()
+	}
+	return bitmapEvalPair{}, nil
+}
+
+// extractPKsFromBitmap converts each row_id in bm on table t into its decoded
+// primary-key value tuple via row_id_map, charging held tuples against scope.
+func extractPKsFromBitmap(tx ReverseTxn, acct, scope *account.Statement, t Table, pkSrc txn.Source, bm *bitmap.RoaringBitmap, scannedBytes *int64) ([][]types.Value, error) {
+	if bm == nil || bm.IsEmpty() {
+		return nil, nil
+	}
+	kt, err := keyTenant(t.Def, t.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	tableID := uint64(t.Def.ID)
+	rowPrefix, err := keyspace.TableRowPrefix(tableID, kt)
+	if err != nil {
+		return nil, err
+	}
+	dec := t.rowDecoder()
+	if dec.err != nil {
+		return nil, dec.err
+	}
+	pkPositions := make([]int, len(t.Def.PrimaryKey.Columns))
+	for i, id := range t.Def.PrimaryKey.Columns {
+		pos, _ := t.Def.ColumnIndex(id)
+		pkPositions[i] = pos
+	}
+
+	out := make([][]types.Value, 0, min(bm.Cardinality(), 1024))
+	var loopErr error
+	bm.ForEach(func(rowID uint64) bool {
+		mapKey, err := keyspace.RowIdMapKey(tableID, kt, rowID)
+		if err != nil {
+			loopErr = err
+			return false
+		}
+		pkBytes, found, err := tx.Get(pkSrc, mapKey)
+		if err != nil {
+			loopErr = err
+			return false
+		}
+		if !found {
+			loopErr = fmt.Errorf("cross-link pull-back on table %d: row ID %d missing from row_id_map", t.Def.ID, rowID)
+			return false
+		}
+		n := len(mapKey) + len(pkBytes)
+		if scannedBytes != nil {
+			*scannedBytes += int64(n)
+		}
+		if err := acct.Pass(n); err != nil {
+			loopErr = err
+			return false
+		}
+		rowKey := make([]byte, len(rowPrefix)+len(pkBytes))
+		copy(rowKey, rowPrefix)
+		copy(rowKey[len(rowPrefix):], pkBytes)
+		fullRow, err := dec.decodeKey(t.Def, rowKey)
+		if err != nil {
+			loopErr = err
+			return false
+		}
+		pkVals := make([]types.Value, len(pkPositions))
+		for i, pos := range pkPositions {
+			pkVals[i] = fullRow[pos]
+		}
+		if err := scope.Hold(ValuesMemorySize(pkVals)); err != nil {
+			loopErr = err
+			return false
+		}
+		out = append(out, pkVals)
+		return true
+	})
+	if loopErr != nil {
+		return nil, loopErr
+	}
+	return out, nil
+}
+
+// evalUniqueTargetPKs scans a 0-bitmap-index target table's UNIQUE constraint
+// to produce exact matching (truePKs, falsePKs) primary-key tuples directly.
+func evalUniqueTargetPKs(tx ReverseTxn, acct, scope *account.Statement, target Table, pred *UniqueTargetPred, needTrue, needFalse bool, scannedBytes *int64) (truePKs, falsePKs [][]types.Value, err error) {
+	e, err := target.entryKeysOf(pred.Range.Key)
+	if err != nil {
+		return nil, nil, err
+	}
+	dec := target.rowDecoder()
+	if dec.err != nil {
+		return nil, nil, dec.err
+	}
+	pkPositions := make([]int, len(target.Def.PrimaryKey.Columns))
+	for i, id := range target.Def.PrimaryKey.Columns {
+		pos, _ := target.Def.ColumnIndex(id)
+		pkPositions[i] = pos
+	}
+	scanSpanPKs := func(span keyspace.Span, seen map[string]struct{}, dst *[][]types.Value) error {
+		return tx.Scan(pred.Source, span.Start, span.End, func(key, value []byte) error {
+			n := len(key) + len(value)
+			if scannedBytes != nil {
+				*scannedBytes += int64(n)
+			}
+			if err := acct.Pass(n); err != nil {
+				return err
+			}
+			rowKey, _, err := e.decodeEntry(key)
+			if err != nil {
+				return err
+			}
+			if _, dup := seen[string(rowKey)]; dup {
+				return nil
+			}
+			fullRow, err := dec.decodeKey(target.Def, rowKey)
+			if err != nil {
+				return err
+			}
+			pkVals := make([]types.Value, len(pkPositions))
+			for i, pos := range pkPositions {
+				pkVals[i] = fullRow[pos]
+			}
+			if err := scope.Hold(HashEntryOverhead + len(rowKey) + ValuesMemorySize(pkVals)); err != nil {
+				return err
+			}
+			seen[string(rowKey)] = struct{}{}
+			*dst = append(*dst, pkVals)
+			return nil
+		})
+	}
+
+	var covered []keyspace.Span
+	if !pred.Empty {
+		trueSeen := map[string]struct{}{}
+		err = pred.Range.ranges(target, acct, func(span keyspace.Span) error {
+			if needFalse && !pred.Unknown && !pred.IsNull {
+				covered = append(covered, span)
+			}
+			if needTrue {
+				return scanSpanPKs(span, trueSeen, &truePKs)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if needFalse && !pred.Unknown {
+		nonNull, err := e.between(nil, nil, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		falseSeen := map[string]struct{}{}
+		if pred.IsNull || pred.Empty {
+			if err := scanSpanPKs(nonNull, falseSeen, &falsePKs); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			cur := nonNull.Start
+			for _, cs := range covered {
+				if bytes.Compare(cur, cs.Start) < 0 {
+					if err := scanSpanPKs(keyspace.Span{Start: cur, End: cs.Start}, falseSeen, &falsePKs); err != nil {
+						return nil, nil, err
+					}
+				}
+				if bytes.Compare(cs.End, cur) > 0 {
+					cur = cs.End
+				}
+			}
+			if bytes.Compare(cur, nonNull.End) < 0 {
+				if err := scanSpanPKs(keyspace.Span{Start: cur, End: nonNull.End}, falseSeen, &falsePKs); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+	}
+	return truePKs, falsePKs, nil
+}
+
+// encodeLinkTupleKey encodes a slice of already-encoded bitmap scalar values
+// into a length-prefixed canonical key for exact composite tuple matching.
+func encodeLinkTupleKey(encVals [][]byte) string {
+	total := 0
+	for _, b := range encVals {
+		total += binary.MaxVarintLen64 + len(b)
+	}
+	buf := make([]byte, 0, total)
+	for _, b := range encVals {
+		buf = binary.AppendUvarint(buf, uint64(len(b)))
+		buf = append(buf, b...)
+	}
+	return string(buf)
+}
+
+// encodeValuesAsBitmapScalars encodes a PK tuple using the same scalar bitmap
+// representation stored in 0x01 reverse entries.
+func encodeValuesAsBitmapScalars(hop BitmapLinkHop, vals []types.Value) ([][]byte, bool, error) {
+	enc := make([][]byte, len(hop.Cols))
+	for i, col := range hop.Cols {
+		colType := hop.Origin.Def.Columns[col.ColPos].Type
+		v := vals[i]
+		if v.IsNull() || !keyHolds(colType, v) {
+			return nil, false, nil
+		}
+		kv, err := keyValue(colType, v)
+		if err != nil {
+			return nil, false, err
+		}
+		b, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
+		if err != nil {
+			return nil, false, err
+		}
+		enc[i] = b
+	}
+	return enc, true, nil
+}
+
+// pullBackHop maps a slice of non-NULL target PK tuples back across hop into a
+// row_id bitmap on hop.Origin (which must have HasBitmapIndexes(hop.Origin.Def)).
+// When hop is a non-PK-prefix composite link and len(targetPKs) > 1, exact
+// composite tuple equality is verified against targetPKs to eliminate
+// cross-product false positives across constituent columns.
+func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHop, targetPKs [][]types.Value, scannedBytes *int64) (*trackedBitmap, error) {
+	out := newTrackedBitmap(scope)
+	if len(targetPKs) == 0 {
+		return out, nil
+	}
+	origin := hop.Origin
+	kt, err := keyTenant(origin.Def, origin.Tenant)
+	if err != nil {
+		out.release()
+		return nil, err
+	}
+	tableID := uint64(origin.Def.ID)
+
+	if hop.PKPrefix {
+		spans := make([]keyspace.Span, 0, len(targetPKs))
+		for _, pkVals := range targetPKs {
+			fits := true
+			for i, col := range hop.Cols {
+				if pkVals[i].IsNull() || !keyHolds(origin.Def.Columns[col.ColPos].Type, pkVals[i]) {
+					fits = false
+					break
+				}
+			}
+			if !fits {
+				continue
+			}
+			sp, err := origin.keySpan(pkVals)
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+			spans = append(spans, sp)
+		}
+		slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
+		spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
+		for _, sp := range spans {
+			err := tx.Scan(hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
+				n := len(key) + len(value)
+				if scannedBytes != nil {
+					*scannedBytes += int64(n)
+				}
+				if err := acct.Pass(n); err != nil {
+					return err
+				}
+				rowID, _, err := decodeRowIDPrefix(origin.Def.ID, value)
+				if err != nil {
+					return err
+				}
+				out.bm.Add(rowID)
+				return out.sync()
+			})
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+
+	// Non-PK-prefix link: check whether any constituent column is the sole
+	// column of a 1-column PK on Origin.
+	solePKIdx := -1
+	for i, col := range hop.Cols {
+		if col.IsSolePK {
+			solePKIdx = i
+			break
+		}
+	}
+	if solePKIdx >= 0 {
+		type pkProbe struct {
+			rowKey []byte
+			vals   []types.Value
+		}
+		tupleScope := acct.Scope()
+		defer tupleScope.Release()
+		targetSet := map[string]struct{}{}
+		probes := make([]pkProbe, 0, len(targetPKs))
+		seenKey := map[string]struct{}{}
+		for _, pkVals := range targetPKs {
+			enc, ok, err := encodeValuesAsBitmapScalars(hop, pkVals)
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			tk := encodeLinkTupleKey(enc)
+			if _, exists := targetSet[tk]; !exists {
+				if err := tupleScope.Hold(HashEntryOverhead + len(tk)); err != nil {
+					out.release()
+					return nil, err
+				}
+				targetSet[tk] = struct{}{}
+			}
+			rk, err := rowKey(origin.Def, kt, []types.Value{pkVals[solePKIdx]})
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+			if _, dup := seenKey[string(rk)]; dup {
+				continue
+			}
+			seenKey[string(rk)] = struct{}{}
+			probes = append(probes, pkProbe{rowKey: rk, vals: pkVals})
+		}
+		slices.SortFunc(probes, func(a, b pkProbe) int { return bytes.Compare(a.rowKey, b.rowKey) })
+		for _, pr := range probes {
+			val, found, err := tx.Get(hop.PKSource, pr.rowKey)
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+			n := len(pr.rowKey) + len(val)
+			if scannedBytes != nil {
+				*scannedBytes += int64(n)
+			}
+			if err := acct.Pass(n); err != nil {
+				out.release()
+				return nil, err
+			}
+			if !found {
+				continue
+			}
+			rowVals, rowID, err := origin.DecodeRowWithID(pr.rowKey, val)
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+			rowColVals := make([]types.Value, len(hop.Cols))
+			hasNull := false
+			for j, col := range hop.Cols {
+				if rowVals[col.ColPos].IsNull() {
+					hasNull = true
+					break
+				}
+				rowColVals[j] = rowVals[col.ColPos]
+			}
+			if hasNull {
+				continue
+			}
+			enc, ok, err := encodeValuesAsBitmapScalars(hop, rowColVals)
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			if _, match := targetSet[encodeLinkTupleKey(enc)]; match {
+				out.bm.Add(rowID)
+				if err := out.sync(); err != nil {
+					out.release()
+					return nil, err
+				}
+			}
+		}
+		return out, nil
+	}
+
+	// All constituent columns have single-column bitmap indexes.
+	workScope := acct.Scope()
+	defer workScope.Release()
+
+	var acc *trackedBitmap
+	defer func() { acc.release() }()
+
+	for j, col := range hop.Cols {
+		colType := origin.Def.Columns[col.ColPos].Type
+		valKind, ok := keyKinds[colType.ValueType().Kind()]
+		if !ok {
+			out.release()
+			return nil, fmt.Errorf("cross-link pull-back on table %d: unsupported column type %s", origin.Def.ID, colType)
+		}
+		spans := make([]keyspace.Span, 0, len(targetPKs))
+		for _, pkVals := range targetPKs {
+			v := pkVals[j]
+			if v.IsNull() || !keyHolds(colType, v) {
+				continue
+			}
+			kv, err := keyValue(colType, v)
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+			sp, err := keyspace.BitmapForwardValueSpan(tableID, uint64(col.IndexID), kt, keyspace.BitmapOf(kv))
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+			spans = append(spans, sp)
+		}
+		slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
+		spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
+		if len(spans) == 0 {
+			return out, nil
+		}
+		cur := newTrackedBitmap(workScope)
+		for _, sp := range spans {
+			err := tx.Scan(col.Source, sp.Start, sp.End, func(key, value []byte) error {
+				n := len(key) + len(value)
+				if scannedBytes != nil {
+					*scannedBytes += int64(n)
+				}
+				if err := acct.Pass(n); err != nil {
+					return err
+				}
+				_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, origin.Def.HasTenant(), valKind)
+				if err != nil {
+					return err
+				}
+				if err := cur.bm.AddChunk(chunkID, value); err != nil {
+					return err
+				}
+				return cur.sync()
+			})
+			if err != nil {
+				cur.release()
+				out.release()
+				return nil, err
+			}
+		}
+		if j == 0 {
+			acc = cur
+		} else {
+			acc.bm.And(cur.bm)
+			cur.release()
+			if err := acc.sync(); err != nil {
+				out.release()
+				return nil, err
+			}
+		}
+		if acc.bm.IsEmpty() {
+			return out, nil
+		}
+	}
+
+	// Verify exact composite tuple equality when len(Cols) > 1 and len(targetPKs) > 1
+	// so cross-product false positives across separate single-column bitmaps are eliminated.
+	if len(hop.Cols) > 1 && len(targetPKs) > 1 {
+		targetSet := make(map[string]struct{}, len(targetPKs))
+		for _, pkVals := range targetPKs {
+			enc, ok, err := encodeValuesAsBitmapScalars(hop, pkVals)
+			if err != nil {
+				out.release()
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			tk := encodeLinkTupleKey(enc)
+			if _, exists := targetSet[tk]; !exists {
+				if err := workScope.Hold(HashEntryOverhead + len(tk)); err != nil {
+					out.release()
+					return nil, err
+				}
+				targetSet[tk] = struct{}{}
+			}
+		}
+		encVals := make([][]byte, len(hop.Cols))
+		var verifyErr error
+		acc.bm.ForEach(func(rowID uint64) bool {
+			for j, col := range hop.Cols {
+				revKey, err := keyspace.BitmapReverseKey(tableID, uint64(col.IndexID), kt, rowID)
+				if err != nil {
+					verifyErr = err
+					return false
+				}
+				val, found, err := tx.Get(col.Source, revKey)
+				if err != nil {
+					verifyErr = err
+					return false
+				}
+				if !found {
+					verifyErr = fmt.Errorf("cross-link composite verify on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, rowID, col.IndexID)
+					return false
+				}
+				n := len(revKey) + len(val)
+				if scannedBytes != nil {
+					*scannedBytes += int64(n)
+				}
+				if err := acct.Pass(n); err != nil {
+					verifyErr = err
+					return false
+				}
+				if len(val) == 1 && val[0] == 0x01 {
+					return true
+				}
+				encVals[j] = val
+			}
+			if _, match := targetSet[encodeLinkTupleKey(encVals)]; match {
+				out.bm.Add(rowID)
+				if err := out.sync(); err != nil {
+					verifyErr = err
+					return false
+				}
+			}
+			return true
+		})
+		if verifyErr != nil {
+			out.release()
+			return nil, verifyErr
+		}
+		return out, nil
+	}
+
+	out.bm.Or(acc.bm)
+	if err := out.sync(); err != nil {
+		out.release()
+		return nil, err
+	}
+	return out, nil
+}
+
+// unionUnsetLinkRows adds every row_id of hop.Origin where at least one
+// nullable constituent column of hop is NULL into dst.
+func unionUnsetLinkRows(tx ReverseTxn, acct *account.Statement, hop BitmapLinkHop, dst *trackedBitmap, scannedBytes *int64) error {
+	if !hop.Nullable || hop.PKPrefix {
+		return nil
+	}
+	origin := hop.Origin
+	kt, err := keyTenant(origin.Def, origin.Tenant)
+	if err != nil {
+		return err
+	}
+	tableID := uint64(origin.Def.ID)
+	for _, col := range hop.Cols {
+		if !col.Nullable || col.IndexID == 0 {
+			continue
+		}
+		colType := origin.Def.Columns[col.ColPos].Type
+		valKind, ok := keyKinds[colType.ValueType().Kind()]
+		if !ok {
+			return fmt.Errorf("unset link rows on table %d: unsupported column type %s", origin.Def.ID, colType)
+		}
+		span, err := keyspace.BitmapForwardValueSpan(tableID, uint64(col.IndexID), kt, keyspace.BitmapNull())
+		if err != nil {
+			return err
+		}
+		err = tx.Scan(col.Source, span.Start, span.End, func(key, value []byte) error {
+			n := len(key) + len(value)
+			if scannedBytes != nil {
+				*scannedBytes += int64(n)
+			}
+			if err := acct.Pass(n); err != nil {
+				return err
+			}
+			_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, origin.Def.HasTenant(), valKind)
+			if err != nil {
+				return err
+			}
+			if err := dst.bm.AddChunk(chunkID, value); err != nil {
+				return err
+			}
+			return dst.sync()
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// crossLinkNoLocalPullLimit bounds the target cardinality pulled back eagerly
+// when the source table has no local bitmap filter, keeping OCC read_record
+// well below 4 MiB and allowing LIMIT / page_size early stop on large targets.
+const crossLinkNoLocalPullLimit uint64 = 1024
+
+// lazyLinkProbe evaluates a cross-link predicate lazily for candidate origin
+// rows using memoized PeekRowID lookups against the pre-evaluated target bitmap.
+type lazyLinkProbe struct {
+	hops      []BitmapLinkHop
+	targetBM  *trackedBitmap
+	isNull    bool
+	not       bool
+	scope     *account.Statement
+	originKT  keyspace.Tenant
+	targetKTs []keyspace.Tenant
+	colSpecs  []bitmapIndexSpec
+	midMemo   []map[string][]types.Value
+	finalMemo map[string]bool
+}
+
+func newLazyLinkProbe(scope *account.Statement, hops []BitmapLinkHop, targetBM *trackedBitmap, isNull, not bool) (*lazyLinkProbe, error) {
+	origin := hops[0].Origin
+	originKT, err := keyTenant(origin.Def, origin.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	targetKTs := make([]keyspace.Tenant, len(hops))
+	for i, h := range hops {
+		kt, err := keyTenant(h.Target.Def, h.Target.Tenant)
+		if err != nil {
+			return nil, err
+		}
+		targetKTs[i] = kt
+	}
+	colSpecs := make([]bitmapIndexSpec, len(hops[0].Cols))
+	for i, col := range hops[0].Cols {
+		if col.IndexID > 0 {
+			spec, err := bitmapIndexByID(origin.Def, col.IndexID)
+			if err != nil {
+				return nil, err
+			}
+			colSpecs[i] = spec
+		}
+	}
+	var midMemo []map[string][]types.Value
+	if len(hops) > 1 {
+		midMemo = make([]map[string][]types.Value, len(hops)-1)
+		for i := range midMemo {
+			midMemo[i] = map[string][]types.Value{}
+		}
+	}
+	return &lazyLinkProbe{
+		hops:      hops,
+		targetBM:  targetBM,
+		isNull:    isNull,
+		not:       not,
+		scope:     scope,
+		originKT:  originKT,
+		targetKTs: targetKTs,
+		colSpecs:  colSpecs,
+		midMemo:   midMemo,
+		finalMemo: map[string]bool{},
+	}, nil
+}
+
+func (p *lazyLinkProbe) release() {
+	if p == nil {
+		return
+	}
+	p.targetBM.release()
+	p.targetBM = nil
+}
+
+// probeRowID tests whether originRowID satisfies p, optionally reusing
+// knownFirstVal when streaming hop 0's leading constituent column forward index.
+func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, originRowID uint64, knownFirstVal *types.Value, scannedBytes *int64) (bool, error) {
+	hop0 := p.hops[0]
+	origin := hop0.Origin
+	tableID := uint64(origin.Def.ID)
+	vals := make([]types.Value, len(hop0.Cols))
+
+	if hop0.PKPrefix {
+		mapKey, err := keyspace.RowIdMapKey(tableID, p.originKT, originRowID)
+		if err != nil {
+			return false, err
+		}
+		pkBytes, found, err := tx.Get(hop0.PKSource, mapKey)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, fmt.Errorf("lazy cross-link probe on table %d: row ID %d missing from row_id_map", origin.Def.ID, originRowID)
+		}
+		n := len(mapKey) + len(pkBytes)
+		if scannedBytes != nil {
+			*scannedBytes += int64(n)
+		}
+		if err := acct.Pass(n); err != nil {
+			return false, err
+		}
+		rowPrefix, err := keyspace.TableRowPrefix(tableID, p.originKT)
+		if err != nil {
+			return false, err
+		}
+		rk := make([]byte, len(rowPrefix)+len(pkBytes))
+		copy(rk, rowPrefix)
+		copy(rk[len(rowPrefix):], pkBytes)
+		fullRow, err := origin.rowDecoder().decodeKey(origin.Def, rk)
+		if err != nil {
+			return false, err
+		}
+		for i, col := range hop0.Cols {
+			vals[i] = fullRow[col.ColPos]
+		}
+		return p.probeFirstHopVals(tx, acct, vals, scannedBytes)
+	}
+
+	for i, col := range hop0.Cols {
+		if i == 0 && knownFirstVal != nil {
+			vals[0] = *knownFirstVal
+			if vals[0].IsNull() {
+				return p.isNull && !p.not, nil
+			}
+			continue
+		}
+		if col.IsSolePK {
+			mapKey, err := keyspace.RowIdMapKey(tableID, p.originKT, originRowID)
+			if err != nil {
+				return false, err
+			}
+			pkBytes, found, err := tx.Get(hop0.PKSource, mapKey)
+			if err != nil {
+				return false, err
+			}
+			if !found {
+				return false, fmt.Errorf("lazy cross-link probe on table %d: row ID %d missing from row_id_map", origin.Def.ID, originRowID)
+			}
+			n := len(mapKey) + len(pkBytes)
+			if scannedBytes != nil {
+				*scannedBytes += int64(n)
+			}
+			if err := acct.Pass(n); err != nil {
+				return false, err
+			}
+			rowPrefix, err := keyspace.TableRowPrefix(tableID, p.originKT)
+			if err != nil {
+				return false, err
+			}
+			rk := make([]byte, len(rowPrefix)+len(pkBytes))
+			copy(rk, rowPrefix)
+			copy(rk[len(rowPrefix):], pkBytes)
+			fullRow, err := origin.rowDecoder().decodeKey(origin.Def, rk)
+			if err != nil {
+				return false, err
+			}
+			vals[i] = fullRow[col.ColPos]
+			continue
+		}
+		revKey, err := keyspace.BitmapReverseKey(tableID, uint64(col.IndexID), p.originKT, originRowID)
+		if err != nil {
+			return false, err
+		}
+		enc, found, err := tx.Get(col.Source, revKey)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, fmt.Errorf("lazy cross-link probe on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, originRowID, col.IndexID)
+		}
+		n := len(revKey) + len(enc)
+		if scannedBytes != nil {
+			*scannedBytes += int64(n)
+		}
+		if err := acct.Pass(n); err != nil {
+			return false, err
+		}
+		v, err := reverseValue(p.colSpecs[i], enc)
+		if err != nil {
+			return false, err
+		}
+		if v.IsNull() {
+			return p.isNull && !p.not, nil
+		}
+		vals[i] = v
+	}
+	return p.probeFirstHopVals(tx, acct, vals, scannedBytes)
+}
+
+// probeRowValues tests whether an already-decoded origin row satisfies p.
+func (p *lazyLinkProbe) probeRowValues(tx ReverseTxn, acct *account.Statement, rowVals []types.Value, scannedBytes *int64) (bool, error) {
+	hop0 := p.hops[0]
+	vals := make([]types.Value, len(hop0.Cols))
+	for i, col := range hop0.Cols {
+		v := rowVals[col.ColPos]
+		if v.IsNull() {
+			return p.isNull && !p.not, nil
+		}
+		vals[i] = v
+	}
+	return p.probeFirstHopVals(tx, acct, vals, scannedBytes)
+}
+
+func (p *lazyLinkProbe) probeFirstHopVals(tx ReverseTxn, acct *account.Statement, curVals []types.Value, scannedBytes *int64) (bool, error) {
+	for _, v := range curVals {
+		if v.IsNull() {
+			return p.isNull && !p.not, nil
+		}
+	}
+	// Follow intermediate hops 0..len(hops)-2 via memoized target row reads.
+	for i := 0; i < len(p.hops)-1; i++ {
+		hop := p.hops[i]
+		nextHop := p.hops[i+1]
+		tKey, err := rowKey(hop.Target.Def, p.targetKTs[i], curVals)
+		if err != nil {
+			return false, err
+		}
+		nextVals, cached := p.midMemo[i][string(tKey)]
+		if !cached {
+			rawVal, found, err := tx.Get(hop.TargetPKSource, tKey)
+			if err != nil {
+				return false, err
+			}
+			n := len(tKey) + len(rawVal)
+			if scannedBytes != nil {
+				*scannedBytes += int64(n)
+			}
+			if err := acct.Pass(n); err != nil {
+				return false, err
+			}
+			if !found {
+				return false, nil
+			}
+			decoded, err := hop.Target.DecodeRow(tKey, rawVal)
+			if err != nil {
+				return false, err
+			}
+			nextVals = make([]types.Value, len(nextHop.Cols))
+			for j, col := range nextHop.Cols {
+				nextVals[j] = decoded[col.ColPos]
+			}
+			if err := p.scope.Hold(HashEntryOverhead + len(tKey) + ValuesMemorySize(nextVals)); err != nil {
+				return false, err
+			}
+			p.midMemo[i][string(tKey)] = nextVals
+		}
+		for _, v := range nextVals {
+			if v.IsNull() {
+				return p.isNull && !p.not, nil
+			}
+		}
+		curVals = nextVals
+	}
+
+	// Final hop: memoized PeekRowID ∈ targetBM.
+	lastIdx := len(p.hops) - 1
+	lastHop := p.hops[lastIdx]
+	tKey, err := rowKey(lastHop.Target.Def, p.targetKTs[lastIdx], curVals)
+	if err != nil {
+		return false, err
+	}
+	if hit, cached := p.finalMemo[string(tKey)]; cached {
+		return hit, nil
+	}
+	rawVal, found, err := tx.Get(lastHop.TargetPKSource, tKey)
+	if err != nil {
+		return false, err
+	}
+	n := len(tKey) + len(rawVal)
+	if scannedBytes != nil {
+		*scannedBytes += int64(n)
+	}
+	if err := acct.Pass(n); err != nil {
+		return false, err
+	}
+	hit := false
+	if found {
+		rowID, _, err := decodeRowIDPrefix(lastHop.Target.Def.ID, rawVal)
+		if err != nil {
+			return false, err
+		}
+		hit = p.targetBM.bm.Contains(rowID)
+	}
+	if err := p.scope.Hold(HashEntryOverhead + len(tKey) + 1); err != nil {
+		return false, err
+	}
+	p.finalMemo[string(tKey)] = hit
+	return hit, nil
+}
+
+// adaptiveLinkState holds the result of evaluating local WHERE and adaptive
+// cross-link predicates on table t:
+//   - empty is true when the conjunction is statically/dynamically empty.
+//   - localBM is non-nil when a candidate row_id bitmap on t was built (from
+//     local WHERE and/or pulled-back cross-links); nil when t has no local
+//     filter and every cross-link chose the lazy-probe branch.
+//   - probes lists the cross-link predicates whose |B_target| exceeded |B_local|
+//     (or crossLinkNoLocalPullLimit when localBM == nil) and will be evaluated
+//     lazily with memoized PeekRowID as candidates stream.
+type adaptiveLinkState struct {
+	empty        bool
+	localBM      *trackedBitmap
+	probes       []*lazyLinkProbe
+	scannedBytes int64
+}
+
+func (s *adaptiveLinkState) release() {
+	if s == nil {
+		return
+	}
+	s.localBM.release()
+	s.localBM = nil
+	for _, p := range s.probes {
+		p.release()
+	}
+	s.probes = nil
+}
+
+// prepareAdaptiveLinks evaluates whereExpr (when non-nil) and lazyLinks on
+// table t (which has HasBitmapIndexes(t.Def) == true), comparing exact
+// RoaringBitmap cardinalities |B_local| vs |B_target| to decide per predicate
+// between pull-back and lazy memoized probing.
+func prepareAdaptiveLinks(tx ReverseTxn, acct, scope *account.Statement, t Table, whereExpr *BitmapExpr, lazyLinks []AdaptiveLinkPred) (*adaptiveLinkState, error) {
+	st := &adaptiveLinkState{}
+	if whereExpr != nil {
+		pair, err := evalBitmapPairOnTable(tx, acct, scope, t, whereExpr, true, false, &st.scannedBytes)
+		if err != nil {
+			return nil, err
+		}
+		st.localBM = pair.trueBM
+		if st.localBM == nil || st.localBM.bm.IsEmpty() {
+			st.release()
+			st.empty = true
+			return st, nil
+		}
+	}
+	if len(lazyLinks) == 0 {
+		return st, nil
+	}
+
+	type evaluatedLink struct {
+		pred      AdaptiveLinkPred
+		targetBM  *trackedBitmap
+		uniquePKs [][]types.Value
+		card      uint64
+		isUnique  bool
+	}
+	evals := make([]evaluatedLink, 0, len(lazyLinks))
+	cleanupEvals := func() {
+		for _, el := range evals {
+			el.targetBM.release()
+		}
+	}
+
+	for _, pred := range lazyLinks {
+		lastHop := pred.Link.Hops[len(pred.Link.Hops)-1]
+		target := lastHop.Target
+		if pred.Link.TargetUnique != nil {
+			truePKs, falsePKs, err := evalUniqueTargetPKs(tx, acct, scope, target, pred.Link.TargetUnique, !pred.Not, pred.Not, &st.scannedBytes)
+			if err != nil {
+				cleanupEvals()
+				st.release()
+				return nil, err
+			}
+			pks := truePKs
+			if pred.Not {
+				pks = falsePKs
+			}
+			if len(pks) == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+				cleanupEvals()
+				st.release()
+				st.empty = true
+				return st, nil
+			}
+			evals = append(evals, evaluatedLink{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true})
+			continue
+		}
+		pair, err := evalBitmapPairOnTable(tx, acct, scope, target, pred.Link.TargetExpr, !pred.Not, pred.Not, &st.scannedBytes)
+		if err != nil {
+			cleanupEvals()
+			st.release()
+			return nil, err
+		}
+		bm := pair.trueBM
+		if pred.Not {
+			bm = pair.falseBM
+		}
+		card := uint64(0)
+		if bm != nil {
+			card = bm.bm.Cardinality()
+		}
+		if card == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+			bm.release()
+			cleanupEvals()
+			st.release()
+			st.empty = true
+			return st, nil
+		}
+		evals = append(evals, evaluatedLink{pred: pred, targetBM: bm, card: card})
+	}
+
+	// Process smallest |B_target| (and 0-bitmap-index unique targets) first so
+	// pulling back a selective target shrinks |B_local| before evaluating larger ones.
+	slices.SortStableFunc(evals, func(a, b evaluatedLink) int {
+		if a.isUnique != b.isUnique {
+			if a.isUnique {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.card, b.card)
+	})
+
+	for idx, el := range evals {
+		pullBack := el.isUnique
+		if !pullBack {
+			if st.localBM != nil {
+				pullBack = el.card <= st.localBM.bm.Cardinality()
+			} else {
+				pullBack = el.card <= crossLinkNoLocalPullLimit
+			}
+		}
+		if pullBack {
+			pulled, err := pullBackChainFromTarget(tx, acct, scope, el.pred.Link.Hops, el.targetBM, el.uniquePKs, el.pred.Link.IsNull && !el.pred.Not, &st.scannedBytes)
+			el.targetBM.release()
+			evals[idx].targetBM = nil
+			if err != nil {
+				cleanupEvals()
+				st.release()
+				return nil, err
+			}
+			if st.localBM == nil {
+				st.localBM = pulled
+			} else {
+				st.localBM.bm.And(pulled.bm)
+				pulled.release()
+				if err := st.localBM.sync(); err != nil {
+					cleanupEvals()
+					st.release()
+					return nil, err
+				}
+			}
+			if st.localBM.bm.IsEmpty() {
+				cleanupEvals()
+				st.release()
+				st.empty = true
+				return st, nil
+			}
+			continue
+		}
+
+		// |B_local| < |B_target| (or no local filter and |B_target| > pull limit):
+		// keep targetBM as a lazy memoized probe.
+		probe, err := newLazyLinkProbe(scope, el.pred.Link.Hops, el.targetBM, el.pred.Link.IsNull, el.pred.Not)
+		evals[idx].targetBM = nil
+		if err != nil {
+			el.targetBM.release()
+			cleanupEvals()
+			st.release()
+			return nil, err
+		}
+		st.probes = append(st.probes, probe)
+	}
+	return st, nil
+}
+
+func anyHopNullable(hops []BitmapLinkHop) bool {
+	for _, h := range hops {
+		if h.Nullable {
+			return true
+		}
+	}
+	return false
+}
+
+func pullBackChainFromTarget(tx ReverseTxn, acct, scope *account.Statement, hops []BitmapLinkHop, targetBM *trackedBitmap, uniquePKs [][]types.Value, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
+	lastHop := hops[len(hops)-1]
+	pks := uniquePKs
+	var err error
+	if targetBM != nil {
+		pks, err = extractPKsFromBitmap(tx, acct, scope, lastHop.Target, lastHop.TargetPKSource, targetBM.bm, scannedBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop := hops[i]
+		hopScope := scope
+		if i > 0 {
+			hopScope = acct.Scope()
+		}
+		cur, err := pullBackHop(tx, acct, hopScope, hop, pks, scannedBytes)
+		if err != nil {
+			if i > 0 {
+				hopScope.Release()
+			}
+			return nil, err
+		}
+		if includeUnset && hop.Nullable {
+			if err := unionUnsetLinkRows(tx, acct, hop, cur, scannedBytes); err != nil {
+				cur.release()
+				if i > 0 {
+					hopScope.Release()
+				}
+				return nil, err
+			}
+		}
+		if i == 0 {
+			return cur, nil
+		}
+		pks, err = extractPKsFromBitmap(tx, acct, scope, hop.Origin, hops[i-1].TargetPKSource, cur.bm, scannedBytes)
+		cur.release()
+		hopScope.Release()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return newTrackedBitmap(scope), nil
 }

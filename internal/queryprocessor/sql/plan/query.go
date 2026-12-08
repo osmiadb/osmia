@@ -197,7 +197,7 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 	}
 	if s.Bitmap != nil {
 		if s.Bitmap.KeyOrdered {
-			if s.Bitmap.OrderByPK && len(order) > 0 && order[0].Desc {
+			if paginated && s.Bitmap.OrderByPK && s.Bitmap.OrderPKDesc {
 				return ReverseKeyOrder
 			}
 			return ForwardKeyOrder

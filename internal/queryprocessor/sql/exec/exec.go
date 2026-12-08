@@ -277,8 +277,9 @@ type statement struct {
 	// kept holds what the statement keeps of its subqueries, by the Index
 	// of their bind.Subquery, and followed the last row of each of its
 	// paths, by the Index of their bind.Path.
-	kept     map[int]any
-	followed map[int]*followed
+	kept      map[int]any
+	followed  map[int]*followed
+	pathBatch map[int]map[string]batchFollowed
 	// cursors holds the cursor of each scan, by its node, and of each path,
 	// by the pathCursor of its Index.
 	cursors map[any]*cursor

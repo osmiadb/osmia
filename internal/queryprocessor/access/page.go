@@ -41,7 +41,12 @@ type PageScanOptions struct {
 	Boundary *PageBoundary
 	// Where optionally filters PrimaryKey scans by a 3-valued bitmap predicate.
 	Where *BitmapExpr
-	// ScanLimit overrides PageScanMaxBytes when positive (used by unit tests).
+	// LazyLinks optionally adds adaptive cross-link predicates evaluated
+	// alongside Where (pull-back when |B_target| <= |B_local|, lazy memoized
+	// probe otherwise).
+	LazyLinks []AdaptiveLinkPred
+	// ScanLimit overrides PageScanMaxBytes when positive; PageScanNoLimit
+	// disables the scanned-byte cutoff.
 	ScanLimit int64
 }
 
@@ -193,7 +198,7 @@ func boundarySpan(t Table, k Key, b *PageBoundary) (keyspace.Span, error) {
 // range and fetched base row point reads in tx under src.
 func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.Source, opts PageScanOptions, fn func(row Row, size int) (PageAction, error)) (PageScanResult, error) {
 	scanLimit := opts.ScanLimit
-	if scanLimit <= 0 {
+	if scanLimit == 0 {
 		scanLimit = PageScanMaxBytes
 	}
 	var clipLower, clipUpper []byte
@@ -232,18 +237,24 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 		scannedEntries int
 		spanCount      int
 		whereBM        *bitmap.RoaringBitmap
+		lazyProbes     []*lazyLinkProbe
 	)
-	if opts.Where != nil {
-		whereRes, err := EvalBitmap(tx, acct, t, opts.Where)
+	if opts.Where != nil || len(opts.LazyLinks) > 0 {
+		adaptScope := acct.Scope()
+		defer adaptScope.Release()
+		st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
 		if err != nil {
 			return PageScanResult{}, err
 		}
-		defer whereRes.Release()
-		res.ScannedBytes += whereRes.ScannedBytes
-		if whereRes.Rows.IsEmpty() {
+		defer st.release()
+		res.ScannedBytes += st.scannedBytes
+		if st.empty {
 			return res, nil
 		}
-		whereBM = whereRes.Rows
+		if st.localBM != nil {
+			whereBM = st.localBM.bm
+		}
+		lazyProbes = st.probes
 	}
 
 	err := r.rangesOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {
@@ -278,13 +289,32 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 		)
 		visit := func(key, value []byte) error {
 			if mode == PageLookahead {
-				if entries == nil && whereBM != nil {
-					rowID, _, err := decodeRowIDPrefix(t.Def.ID, value)
-					if err != nil {
-						return err
+				if entries == nil && (whereBM != nil || len(lazyProbes) > 0) {
+					var rowID uint64
+					if whereBM != nil {
+						var err error
+						rowID, _, err = decodeRowIDPrefix(t.Def.ID, value)
+						if err != nil {
+							return err
+						}
+						if !whereBM.Contains(rowID) {
+							return nil
+						}
 					}
-					if !whereBM.Contains(rowID) {
-						return nil
+					if len(lazyProbes) > 0 {
+						values, _, err := t.DecodeRowWithID(key, value)
+						if err != nil {
+							return err
+						}
+						for _, p := range lazyProbes {
+							ok, err := p.probeRowValues(tx, acct, values, nil)
+							if err != nil {
+								return err
+							}
+							if !ok {
+								return nil
+							}
+						}
 					}
 				}
 				res.HasMore = true
@@ -294,7 +324,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 			}
 			if entries == nil {
 				entrySize := int64(len(key) + len(value))
-				if scannedEntries > 0 && res.ScannedBytes+entrySize > scanLimit {
+				if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+entrySize > scanLimit {
 					res.HasMore = true
 					res.CutOff = true
 					stopped = true
@@ -325,6 +355,15 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 					return err
 				}
 				res.LastScannedRow = values
+				for _, p := range lazyProbes {
+					ok, err := p.probeRowValues(tx, acct, values, &res.ScannedBytes)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						return nil
+					}
+				}
 				mode, err = fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, int(entrySize))
 				if err != nil {
 					return err
@@ -337,7 +376,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 			}
 
 			// Secondary / unique / REF index entry.
-			if scannedEntries > 0 && res.ScannedBytes+int64(len(key)) > scanLimit {
+			if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+int64(len(key)) > scanLimit {
 				res.HasMore = true
 				res.CutOff = true
 				stopped = true
@@ -355,7 +394,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 				return fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
 			}
 			entrySize := int64(len(key) + len(rowKey) + len(rowVal))
-			if scannedEntries > 0 && res.ScannedBytes+entrySize > scanLimit {
+			if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+entrySize > scanLimit {
 				res.HasMore = true
 				res.CutOff = true
 				stopped = true

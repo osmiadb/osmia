@@ -212,11 +212,11 @@ func TestASeekKeepsTheDLQ(t *testing.T) {
 
 // A SEEK of more events than one entry gives goes on after the commit, and
 // gives each event once, in order. An event that becomes visible after the
-// SEEK comes after them.
+// SEEK, in its transaction or in a later one, comes after them.
 func TestASeekOfManyEventsGivesEachEventOnce(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
-		_, cl, g, _ := dlqOpsServer(t, c)
+		_, cl, g, advance := dlqOpsServer(t, c)
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 1000)"))
 		const events = 600
 		var types []string
@@ -231,8 +231,10 @@ func TestASeekOfManyEventsGivesEachEventOnce(t *testing.T) {
 		}
 		w := newSeekWorker(t, g, "w")
 		w.ack(t, types...)
-		cl.emitIn(t, "", sqlStep("SEEK CONSUMER w TO EARLIEST"), emitStep("later"))
-		w.ack(t, append(slices.Clone(types), "later")...)
+		cl.emitIn(t, "", sqlStep("SEEK CONSUMER w TO EARLIEST"), emitStep("same"))
+		advance(time.Second)
+		cl.emitIn(t, "", emitStep("later"))
+		w.ack(t, append(slices.Clone(types), "same", "later")...)
 	}))
 }
 

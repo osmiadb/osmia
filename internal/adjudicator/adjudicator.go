@@ -244,7 +244,13 @@
 // ConsumerBackfills of the Consumer, from a cursor in the counts of the
 // tenant up to the events that were visible at the commit of the SEEK. An
 // event that becomes visible ahead of the cursor waits for the backfill, so
-// no event waits twice. An event that leaves the DLQ ahead of the cursor
+// no event waits twice. While the backfill goes on, the tenant delivers only
+// the events that wait at the place of the cursor or before it: an event
+// that became visible later, or that a REDRIVE moved back after the SEEK,
+// has a later place and waits until the backfill ends, so the tenant and
+// each ordering key deliver in the order of the places. A redelivery does
+// not wait. Each step of the backfill says that the Consumer can deliver
+// more. An event that leaves the DLQ ahead of the cursor
 // (REDRIVE, deletion, or a limit of the DLQ) leaves a key that the backfill
 // skips, so that the backfill does not give an event that was in the DLQ
 // at the SEEK. The counts of the tenant keep the place of the SEEK: the

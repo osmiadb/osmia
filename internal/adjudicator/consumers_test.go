@@ -2935,3 +2935,206 @@ func consumerOfReceipt(t *testing.T, d commitrequest.Delivery) uint64 {
 	}
 	return r.ObjectID
 }
+
+// After a SEEK TO EARLIEST of more events than its entry gives, the events
+// of one ordering key are delivered again in the order in which they became
+// visible: an event of the key that becomes visible after the SEEK comes
+// after every event that the SEEK gives.
+func TestASeekKeepsTheOrderOfAnOrderingKey(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 5000
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	n := commitrequest.MaxSeekEvents + 10
+	var ops []commitrequest.StreamOp
+	for range n {
+		ops = append(ops, e.event(1, "a", "e", "k"))
+	}
+	e.commitMany(t, ops)
+	for range n {
+		e.settleAll(t, c, commitrequest.SettleAck, e.deliver(t, c, 1)...)
+	}
+	e.clk.add(time.Second)
+	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
+	e.clk.add(time.Second)
+	newer := e.event(1, "a", "e", "k")
+	e.mustCommit(t, newer)
+	// A worker takes and settles the deliveries as they come, and the
+	// ConsumerBackfill of the transitions runs later.
+	var order [][16]byte
+	take := func() {
+		for {
+			ds := e.deliver(t, c, 10)
+			if len(ds) == 0 {
+				return
+			}
+			order = append(order, ids(ds)...)
+			e.settleAll(t, c, commitrequest.SettleAck, ds...)
+		}
+	}
+	take()
+	e.backfillAll(t, c)
+	take()
+	if want := append(emitIDs(ops...), newer.Event.EventID); !slices.Equal(order, want) {
+		t.Fatalf("after the SEEK the ordering key gives %d deliveries, the newer event at %d, want %d in the order of the events", len(order), slices.Index(order, newer.Event.EventID), len(want))
+	}
+	e.checkConsumer(t, c)
+}
+
+// After a SEEK TO EARLIEST, the tenant delivers in the order of visible_at
+// and seq: an event that becomes visible after the SEEK, and an event that
+// a REDRIVE after the SEEK moves back, wait for the events that the SEEK
+// gives in later entries. A redelivery of an event that the SEEK gave does
+// not wait. The tenant delivers again once a step of the backfill gives it
+// more events.
+func TestASeekKeepsTheOrderOfItsTenant(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 5000
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	n := commitrequest.MaxSeekEvents + 10
+	var ops []commitrequest.StreamOp
+	for range n {
+		ops = append(ops, e.event(1, "a", "e", ""))
+	}
+	e.commitMany(t, ops)
+	ds := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
+	e.settleAll(t, c, commitrequest.SettleAck, ds[:n-1]...)
+	e.settleAll(t, c, commitrequest.SettleTerm, ds[n-1])
+	e.clk.add(time.Second)
+	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
+	e.clk.add(time.Second)
+	newer := e.event(1, "a", "e", "")
+	e.mustCommit(t, newer, e.redriveOf(t, c, ds[n-1]))
+	first := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
+	if want := emitIDs(ops[:commitrequest.MaxSeekEvents]...); !slices.Equal(ids(first), want) {
+		t.Fatalf("before the backfill the tenant gave %d deliveries, want the %d events of the entry of the SEEK in order", len(first), len(want))
+	}
+	e.settleAll(t, c, commitrequest.SettleNak, first[0])
+	if again := e.deliver(t, c, 10); len(again) != 1 || again[0].EventID != first[0].EventID {
+		t.Fatalf("the redelivery after a NAK = %x, want the event of the NAK alone", ids(again))
+	}
+	ready := e.ready[c.ID]
+	e.backfillAll(t, c)
+	if e.ready[c.ID] == ready {
+		t.Fatal("the backfill of the SEEK did not say that the Consumer can deliver more")
+	}
+	rest := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
+	want := append(emitIDs(ops[commitrequest.MaxSeekEvents:n-1]...), newer.Event.EventID, ds[n-1].EventID)
+	if !slices.Equal(ids(rest), want) {
+		t.Fatalf("after the backfill the tenant gave %d deliveries, want the rest of the SEEK, the newer event, and the redriven event: %d", len(rest), len(want))
+	}
+	e.checkConsumer(t, c)
+}
+
+// A new leader in the middle of the backfill of a SEEK reads the keys of the
+// events that left the DLQ ahead of the cursor, and does not give them.
+func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 5000
+	c.AckWaitMicros = (2 * time.Hour).Microseconds()
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	n := commitrequest.MaxSeekEvents + 20
+	var ops []commitrequest.StreamOp
+	for range n {
+		ops = append(ops, e.event(1, "a", "e", ""))
+	}
+	e.commitMany(t, ops)
+	ds := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
+	e.settleAll(t, c, commitrequest.SettleAck, ds[:n-3]...)
+	e.settleAll(t, c, commitrequest.SettleTerm, ds[n-3:]...)
+	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
+	e.mustCommit(t, e.redriveOf(t, c, ds[n-1]), e.deleteOf(t, c, ds[n-2]))
+	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := e.checkConsumer(t, c); len(st.tenants[string(part)].skips) != 2 {
+		t.Fatalf("the REDRIVE and the deletion ahead of the backfill left %d keys of the events that it skips, want 2", len(st.tenants[string(part)].skips))
+	}
+	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
+		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }})
+	e.backfillAll(t, c)
+	got := map[[16]byte]int{}
+	for _, d := range e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents) {
+		got[d.EventID]++
+	}
+	want := map[[16]byte]int{ds[n-1].EventID: 1}
+	for _, d := range ds[:n-3] {
+		want[d.EventID] = 1
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("after the new leader the deliveries give %d events, want %d once each, with no event of the DLQ at the SEEK but the redriven one", len(got), len(want))
+	}
+	e.checkConsumer(t, c)
+}
+
+// A REDRIVE after a SEEK puts its event at the end of the queue of the
+// tenant, after the events that the SEEK gives in later entries.
+func TestARedriveAfterASeekGoesToTheEndOfTheQueue(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 5000
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	n := commitrequest.MaxSeekEvents + 10
+	var ops []commitrequest.StreamOp
+	for range n {
+		ops = append(ops, e.event(1, "a", "e", ""))
+	}
+	e.commitMany(t, ops)
+	ds := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
+	e.settleAll(t, c, commitrequest.SettleAck, ds[:n-1]...)
+	e.settleAll(t, c, commitrequest.SettleTerm, ds[n-1])
+	e.clk.add(time.Second)
+	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
+	e.clk.add(time.Second)
+	e.mustCommit(t, e.redriveOf(t, c, ds[n-1]))
+	var order [][16]byte
+	for _, d := range e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents) {
+		order = append(order, d.EventID)
+	}
+	e.backfillAll(t, c)
+	order = append(order, ids(e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents))...)
+	if want := append(emitIDs(ops[:n-1]...), ds[n-1].EventID); !slices.Equal(order, want) {
+		t.Fatalf("after the SEEK and the REDRIVE the tenant gave %d deliveries, the redriven event at %d, want %d with the redriven event last", len(order), slices.Index(order, ds[n-1].EventID), len(want))
+	}
+}
+
+// A step of the backfill of a SEEK that gives no event and ends it, because
+// the filter of the Consumer no longer matches the rest of the events, says
+// that the Consumer can deliver more: an event that waited after the cursor
+// can be delivered now.
+func TestTheEndOfTheBackfillOfASeekWakesTheConsumer(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.MaxInflightPerTenant = 5000
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	var ops []commitrequest.StreamOp
+	for i := range commitrequest.MaxSeekEvents + 5 {
+		typ := "e"
+		if i >= commitrequest.MaxSeekEvents {
+			typ = "x"
+		}
+		ops = append(ops, e.event(1, "a", typ, ""))
+	}
+	e.commitMany(t, ops)
+	e.settleAll(t, c, commitrequest.SettleAck, e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)...)
+	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
+	if st := e.checkConsumer(t, c); len(st.seeking) != 1 {
+		t.Fatal("the SEEK gave every event in its entry, and the test needs a backfill")
+	}
+	set := newTestSet().add(c, "e")
+	set.catalog = e.set.catalog
+	e.changeCatalog(t, set)
+	e.clk.add(time.Second)
+	newer := e.event(1, "a", "e", "")
+	e.mustCommit(t, newer)
+	if got := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents); !slices.Equal(ids(got), emitIDs(ops[:commitrequest.MaxSeekEvents]...)) {
+		t.Fatalf("before the end of the backfill the tenant gave %d deliveries, want the %d events of the entry of the SEEK", len(got), commitrequest.MaxSeekEvents)
+	}
+	ready := e.ready[c.ID]
+	e.backfillAll(t, c)
+	if e.ready[c.ID] == ready {
+		t.Fatal("the end of the backfill did not say that the Consumer can deliver more")
+	}
+	if got := e.deliver(t, c, 10); !slices.Equal(ids(got), emitIDs(newer)) {
+		t.Fatalf("after the end of the backfill the deliveries are %x, want the newer event", ids(got))
+	}
+	e.checkConsumer(t, c)
+}

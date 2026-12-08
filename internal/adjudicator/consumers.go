@@ -2864,6 +2864,9 @@ func (r *streamRun) seekBackfill(c *runConsumer) {
 	if !ok {
 		return
 	}
+	// The cursor moved, or the backfill ended: events that waited after the
+	// cursor can be delivered now.
+	c.notify = true
 	if done {
 		skip, err := keyspace.ConsumerSeekSkipSpan(c.id, t.tenant)
 		if err != nil {
@@ -3035,11 +3038,18 @@ func pendingAfterTimer(key []byte, tm *timer) (bool, error) {
 // unlockedHead returns the oldest event of t, a tenant of c, that waits for a
 // delivery and whose ordering key no event in process holds, scanning from
 // start and stopping early if before is non-nil and every remaining pending
-// event is newer than before. nextSkip is the cursor past the held events
-// scanned so far.
+// event is newer than before. While the SEEK of t gives events in later
+// entries, an event after the cursor of its backfill waits for them: the
+// scan stops there too (seekGate). nextSkip is the cursor past the held
+// events scanned so far.
 func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, before *timer) (kv commitrequest.KeyValue, nextSkip []byte, res scanResult, ok bool) {
 	pos := start
 	newest := consumerDefect(defectOutOfOrder)
+	gate, err := seekGate(c, t)
+	if err != nil {
+		r.err = err
+		return kv, nil, 0, false
+	}
 	for {
 		entries, next, ok := r.pendingFrom(t, pos)
 		if !ok {
@@ -3047,6 +3057,12 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, be
 		}
 		var found *commitrequest.KeyValue
 		for _, e := range entries {
+			if gate != nil && bytes.Compare(e.Key, gate) > 0 {
+				if found != nil {
+					return *found, append(bytes.Clone(found.Key), 0), scanFound, true
+				}
+				return kv, pos, scanNone, true
+			}
 			if before != nil {
 				after, err := pendingAfterTimer(e.Key, before)
 				if err != nil {
@@ -3097,6 +3113,21 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, be
 		}
 		pos = next
 	}
+}
+
+// seekGate returns the last key of the events of t, a tenant of c, that wait
+// for a delivery and that a delivery can take while the SEEK of t gives
+// events in later entries: the events at the place of the cursor of its
+// backfill or before it. The events after it, which became visible or came
+// back from the DLQ after the SEEK, have later places, and wait until the
+// backfill ends, so that the tenant and each ordering key deliver in the
+// order of the places. It returns nil when t has no such backfill.
+func seekGate(c *runConsumer, t *runCTenant) ([]byte, error) {
+	if !t.stats.HasSeekBackfill {
+		return nil, nil
+	}
+	pos := keyspace.ConsumerQueuePos{QueuedAt: t.stats.SeekBackfillAt, Seq: t.stats.SeekBackfillSeq}
+	return keyspace.ConsumerPendingKey(c.id, t.tenant, pos, [16]byte(bytes.Repeat([]byte{0xff}, 16)))
 }
 
 // pendingFrom returns the events of t that wait for a delivery from the key

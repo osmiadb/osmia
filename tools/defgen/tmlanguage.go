@@ -96,9 +96,40 @@ var contextualSQLKeywords = []string{
 	"VISIBLE",
 }
 
+// dialectSQLKeywords are the single words of the data model and the event
+// model of OsmiaDB SQL: tenants, shared tables, links, TTL, Streams,
+// Consumers, Schedules, and the statements and clauses that act on events.
+// They receive the same sub-scope as dialectSQLPhrases. Each must be a
+// keyword of OsmiaDB SQL.
+var dialectSQLKeywords = []string{
+	"ACK",
+	"CANCEL",
+	"CONSUMER",
+	"DELAY",
+	"EARLIEST",
+	"EMIT",
+	"HEADERS",
+	"LATEST",
+	"LINK",
+	"NAK",
+	"NAMED",
+	"PAYLOAD",
+	"REASON",
+	"REDRIVE",
+	"SCHEDULE",
+	"SEEK",
+	"SEQ",
+	"SHARED",
+	"STREAM",
+	"TENANT",
+	"TERM",
+	"TTL",
+}
+
 // dialectSQLPhrases are multi-word OsmiaDB SQL clauses that receive a
 // dedicated sub-scope under keyword.other so a theme can highlight dialect
 // constructs while standard TextMate themes still color them as keywords.
+// Clauses that standard SQL also has, such as PRIMARY KEY, are not here.
 var dialectSQLPhrases = [][]string{
 	{"ADD", "LEARNER"},
 	{"ADD", "NODE"},
@@ -113,8 +144,6 @@ var dialectSQLPhrases = [][]string{
 	{"CREATE", "TOKEN"},
 	{"CREATE", "TYPE"},
 	{"CROSS", "TENANT"},
-	{"DO", "NOTHING"},
-	{"DO", "UPDATE"},
 	{"DROP", "CONSUMER"},
 	{"DROP", "SCHEDULE"},
 	{"DROP", "STREAM"},
@@ -126,12 +155,10 @@ var dialectSQLPhrases = [][]string{
 	{"IN", "BACKGROUND"},
 	{"KILL", "JOB"},
 	{"KILL", "QUERY"},
-	{"ON", "CONFLICT"},
 	{"ORDERING", "KEY"},
 	{"PAUSE", "CONSUMER"},
 	{"PAUSE", "JOB"},
 	{"PIN", "TENANT"},
-	{"PRIMARY", "KEY"},
 	{"PURGE", "TENANT"},
 	{"REDRIVE", "CONSUMER"},
 	{"REMOVE", "LEARNER"},
@@ -265,6 +292,10 @@ func buildTextMateGrammar(lists map[string]source) ([]byte, error) {
 			}
 		}
 	}
+	dialectWords, err := takeDialectKeywords(kwSet, dialectSQLKeywords)
+	if err != nil {
+		return nil, err
+	}
 	keywords := make([]string, 0, len(kwSet))
 	for w := range kwSet {
 		keywords = append(keywords, regexp.QuoteMeta(w))
@@ -316,6 +347,7 @@ func buildTextMateGrammar(lists map[string]source) ([]byte, error) {
 			{Include: "#constructors"},
 			{Include: "#types"},
 			{Include: "#dialect_phrases"},
+			{Include: "#dialect_keywords"},
 			{Include: "#keywords"},
 			{Include: "#operators"},
 			{Include: "#punctuation"},
@@ -449,6 +481,14 @@ func buildTextMateGrammar(lists map[string]source) ([]byte, error) {
 					},
 				},
 			},
+			"dialect_keywords": {
+				Patterns: []tmPattern{
+					{
+						Name:  "keyword.other.osmia.sql",
+						Match: `(?i)(?<!\.)\b(?:` + strings.Join(dialectWords, "|") + `)\b`,
+					},
+				},
+			},
 			"keywords": {
 				Patterns: []tmPattern{
 					{
@@ -481,6 +521,23 @@ func buildTextMateGrammar(lists map[string]source) ([]byte, error) {
 		return nil, err
 	}
 	return append(out, '\n'), nil
+}
+
+// takeDialectKeywords removes words from keywords, and returns them quoted for
+// a regular expression, longest first. It fails when a word is not in
+// keywords, because the grammar would then give the dialect scope to a word
+// that OsmiaDB SQL does not have.
+func takeDialectKeywords(keywords map[string]bool, words []string) ([]string, error) {
+	out := make([]string, 0, len(words))
+	for _, w := range words {
+		if !keywords[w] {
+			return nil, fmt.Errorf("the dialect keyword %s is not a keyword of OsmiaDB SQL", w)
+		}
+		delete(keywords, w)
+		out = append(out, regexp.QuoteMeta(w))
+	}
+	sortLongestFirst(out)
+	return out, nil
 }
 
 func sortLongestFirst(items []string) {

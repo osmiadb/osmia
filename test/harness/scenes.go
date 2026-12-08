@@ -165,7 +165,27 @@ const (
 	// failing with SIZE_LIMIT_EXCEEDED (limit=statement_memory) while
 	// concurrent requests on other workers continue cleanly.
 	SceneBitmapWorkingMemoryLimitExceeded = "bitmap_working_memory_limit_exceeded"
+	// SceneCompositeLinkParentDeleteChildInsert is a DELETE on a composite-LINK
+	// parent table that overlaps an INSERT on a child table referencing that
+	// parent table on another worker in the same tenant and life.
+	SceneCompositeLinkParentDeleteChildInsert = "composite_link_parent_delete_and_child_insert_overlap"
+	// SceneSharedUpdateVsTenantWriteConflict is a tenanted write transaction
+	// reading a SHARED table and writing a tenanted table that overlaps a
+	// Shard 0 update to that SHARED table and fails with TX_CONFLICT.
+	SceneSharedUpdateVsTenantWriteConflict = "shared_update_vs_tenant_write_conflict"
+	// SceneCrossLinkOrderPagination is a multi-page paginated read with
+	// ORDER BY across a LINK path (s.<link>.<col>) that overlaps concurrent
+	// writes to the source or target table in the same tenant and life.
+	SceneCrossLinkOrderPagination = "cross_link_order_pagination_overlaps_writes"
 )
+
+// LinkSharedSceneNames are the scenes of composite LINK races, cross-shard
+// SHARED OCC conflicts, and cross-link ORDER BY pagination.
+var LinkSharedSceneNames = []string{
+	SceneCompositeLinkParentDeleteChildInsert,
+	SceneSharedUpdateVsTenantWriteConflict,
+	SceneCrossLinkOrderPagination,
+}
 
 // The scenes of the storage engine of the Table / State layer. The harness
 // counts the kills and the failures from what it injects, with the kind of
@@ -255,6 +275,7 @@ var TxSceneNames = []string{
 	SceneResendAfterTTL, SceneBeginWaitsForKey, SceneSameKeyOtherTenant, SceneIdempotencyKeyReused, SceneCrossTenantMultiShardQuery,
 	ScenePaginatedQueryOverlapsWrites, SceneInteractiveSameSnapshotPagination, SceneSQLCLIPaginationPastSnapshotLimit,
 	SceneBitmapIndexConcurrentWrites, SceneBitmapPaginatedMultiFilterOverlapsWrites, SceneBitmapWorkingMemoryLimitExceeded,
+	SceneCompositeLinkParentDeleteChildInsert, SceneSharedUpdateVsTenantWriteConflict, SceneCrossLinkOrderPagination,
 }
 
 // SceneNames are the names of the scenes that CountScenes counts.
@@ -360,6 +381,7 @@ func countTxScenes(ops []Op, events int) Scenes {
 		SceneInteractiveConflict: 0, SceneCutInRequest: 0, SceneCutAfterCommit: 0, SceneCrossTenantMultiShardQuery: 0,
 		ScenePaginatedQueryOverlapsWrites: 0,
 		SceneBitmapIndexConcurrentWrites: 0, SceneBitmapPaginatedMultiFilterOverlapsWrites: 0, SceneBitmapWorkingMemoryLimitExceeded: 0,
+		SceneCompositeLinkParentDeleteChildInsert: 0, SceneSharedUpdateVsTenantWriteConflict: 0, SceneCrossLinkOrderPagination: 0,
 	}
 	type batch struct {
 		op        Op
@@ -370,21 +392,26 @@ func countTxScenes(ops []Op, events int) Scenes {
 		purged []string
 	}
 	type tableWrite struct {
-		worker, life, invoked, end int
-		tenant, table              string
-		ins, upd, del              bool
+		worker, life, invoked, end    int
+		tenant, table                 string
+		ins, upd, anyUpd, del, failed bool
 	}
 	type pageChainSpan struct {
 		worker, life, start, end int
 		tenant, table            string
 		pages                    int
 		multiBitmapFilter        bool
+		crossLinkOrder           bool
+	}
+	type sharedConflictSpan struct {
+		life, invoked, end int
 	}
 	type chainIDKey struct {
 		life, worker, chain int
 	}
 	var batches []batch
 	var tableWrites []tableWrite
+	var sharedConflicts []sharedConflictSpan
 	pageChains := map[chainIDKey]*pageChainSpan{}
 	for _, op := range ops {
 		if op.Request == nil {
@@ -414,24 +441,30 @@ func countTxScenes(ops []Op, events int) Scenes {
 				ck := chainIDKey{life: op.Request.Life, worker: op.Worker, chain: op.Request.PageChain}
 				sp := pageChains[ck]
 				mbf := hasMultiBitmapFilter(op.Request.Steps[0].SQL, tbl)
+				clo := hasCrossLinkOrder(op.Request.Steps[0].SQL)
 				if sp == nil {
-					sp = &pageChainSpan{worker: op.Worker, life: op.Request.Life, start: op.Invoked, end: end, tenant: op.Request.Tenant, table: tbl, multiBitmapFilter: mbf}
+					sp = &pageChainSpan{worker: op.Worker, life: op.Request.Life, start: op.Invoked, end: end, tenant: op.Request.Tenant, table: tbl, multiBitmapFilter: mbf, crossLinkOrder: clo}
 					pageChains[ck] = sp
 				} else {
 					sp.start = min(sp.start, op.Invoked)
 					sp.end = max(sp.end, end)
 					sp.multiBitmapFilter = sp.multiBitmapFilter || mbf
+					sp.crossLinkOrder = sp.crossLinkOrder || clo
 				}
 				sp.pages++
 			}
 		}
 		if op.Request.Method == MethodExecuteTx || op.Request.Method == MethodTransaction {
-			for tbl, kinds := range writeKindsByTable(op.Request.Steps) {
+			writes := writeKindsByTable(op.Request.Steps)
+			for tbl, kinds := range writes {
 				tableWrites = append(tableWrites, tableWrite{
 					worker: op.Worker, life: op.Request.Life, invoked: op.Invoked, end: end,
 					tenant: op.Request.Tenant, table: tbl,
-					ins: kinds.ins, upd: kinds.upd, del: kinds.del,
+					ins: kinds.ins, upd: kinds.upd, anyUpd: kinds.anyUpd, del: kinds.del, failed: op.Outcome == Fail,
 				})
+			}
+			if op.Request.Tenant != "" && op.Reason == reasons.TxConflict.Reason() && len(writes) > 0 && opReadsTable(op, shCfgTable) {
+				sharedConflicts = append(sharedConflicts, sharedConflictSpan{life: op.Request.Life, invoked: op.Invoked, end: end})
 			}
 		}
 		if op.Request.BitmapMemProbe && op.Outcome == Fail && op.Reason == reasons.SizeLimitExceeded.Reason() && op.ErrorLimit == "statement_memory" {
@@ -510,6 +543,17 @@ func countTxScenes(ops []Op, events int) Scenes {
 		}
 	}
 	for i, a := range tableWrites {
+		if a.del && a.table == cpTable {
+			for j, b := range tableWrites {
+				if i == j || a.worker == b.worker || a.life != b.life || a.invoked > b.end || b.invoked > a.end {
+					continue
+				}
+				if b.ins && (b.table == ccTable || b.table == ccPKTable) && (a.tenant == b.tenant || a.tenant == "" || b.tenant == "") {
+					s[SceneCompositeLinkParentDeleteChildInsert]++
+					break
+				}
+			}
+		}
 		if !isMultiBitmapTable(a.table) {
 			continue
 		}
@@ -528,17 +572,31 @@ func countTxScenes(ops []Op, events int) Scenes {
 			s[SceneBitmapIndexConcurrentWrites]++
 		}
 	}
+	for _, sc := range sharedConflicts {
+		for _, w := range tableWrites {
+			if w.life == sc.life && w.table == shCfgTable && w.tenant == "" && !w.failed && w.anyUpd && sc.invoked <= w.end && w.invoked <= sc.end {
+				s[SceneSharedUpdateVsTenantWriteConflict]++
+				break
+			}
+		}
+	}
 	for _, sp := range pageChains {
 		if sp.pages < 2 {
 			continue
 		}
-		var hasIns, hasDel bool
+		var hasIns, hasDel, hasCrossWrite bool
+		target := crossLinkOrderTarget(sp.table)
 		for _, w := range tableWrites {
-			if w.worker == sp.worker || w.life != sp.life || w.tenant != sp.tenant || w.table != sp.table || sp.start > w.end || w.invoked > sp.end {
+			if w.worker == sp.worker || w.life != sp.life || (w.tenant != sp.tenant && w.tenant != "") || sp.start > w.end || w.invoked > sp.end {
 				continue
 			}
-			hasIns = hasIns || w.ins
-			hasDel = hasDel || w.del
+			if w.table == sp.table {
+				hasIns = hasIns || w.ins
+				hasDel = hasDel || w.del
+				hasCrossWrite = true
+			} else if target != "" && w.table == target {
+				hasCrossWrite = true
+			}
 		}
 		if hasIns || hasDel {
 			s[ScenePaginatedQueryOverlapsWrites]++
@@ -546,16 +604,71 @@ func countTxScenes(ops []Op, events int) Scenes {
 		if sp.multiBitmapFilter && hasIns && hasDel {
 			s[SceneBitmapPaginatedMultiFilterOverlapsWrites]++
 		}
+		if sp.crossLinkOrder && hasCrossWrite {
+			s[SceneCrossLinkOrderPagination]++
+		}
 	}
 	return s
 }
 
+// hasCrossLinkOrder reports whether sql is a SELECT with an ORDER BY item
+// traversing a LINK path (such as s.l1.rank).
+func hasCrossLinkOrder(sql string) bool {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return false
+	}
+	q, ok := p.Statement.(*syntax.Query)
+	if !ok {
+		return false
+	}
+	for _, o := range q.OrderBy {
+		if ref, ok := o.Expr.(*syntax.ColumnRef); ok && len(ref.Parts) >= 3 {
+			return true
+		}
+	}
+	return false
+}
+
+// crossLinkOrderTarget returns the LINK target table for a cross-link ORDER BY
+// source table, or "".
+func crossLinkOrderTarget(table string) string {
+	if table == ccTable || table == ccPKTable {
+		return cpTable
+	}
+	return ""
+}
+
+// opReadsTable reports whether any step of op reads table.
+func opReadsTable(op Op, table string) bool {
+	if op.Request == nil {
+		return false
+	}
+	found := false
+	for _, st := range op.Request.Steps {
+		p, err := syntax.Parse(st.SQL)
+		if err != nil {
+			continue
+		}
+		stmtReadTables(p.Statement, func(name string) {
+			if name == table {
+				found = true
+			}
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
 type writeKindFlags struct {
-	ins, upd, del bool
+	ins, upd, anyUpd, del bool
 }
 
 // writeKindsByTable returns the non-marker target tables written by INSERT,
-// indexed-column UPDATE, or DELETE statements in steps.
+// UPDATE (with upd marking multi-bitmap indexed-column updates and anyUpd
+// marking any UPDATE), or DELETE statements in steps.
 func writeKindsByTable(steps []Step) map[string]writeKindFlags {
 	var out map[string]writeKindFlags
 	for _, step := range steps {
@@ -564,12 +677,12 @@ func writeKindsByTable(steps []Step) map[string]writeKindFlags {
 			continue
 		}
 		var name string
-		var ins, upd, del bool
+		var ins, upd, anyUpd, del bool
 		switch st := p.Statement.(type) {
 		case *syntax.Insert:
 			name, ins = st.Table.Name.Name, true
 		case *syntax.Update:
-			name = st.Table.Name.Name
+			name, anyUpd = st.Table.Name.Name, true
 			idxCols := multiBitmapIndexedColumns(name)
 			for _, a := range st.Set {
 				if slices.Contains(idxCols, a.Column.Name) {
@@ -582,7 +695,7 @@ func writeKindsByTable(steps []Step) map[string]writeKindFlags {
 				name, del = st.Table.Name.Name, true
 			}
 		}
-		if name == "" || name == markerTable || name == tenantMarkerTable || (!ins && !upd && !del) {
+		if name == "" || name == markerTable || name == tenantMarkerTable || (!ins && !upd && !anyUpd && !del) {
 			continue
 		}
 		if out == nil {
@@ -591,6 +704,7 @@ func writeKindsByTable(steps []Step) map[string]writeKindFlags {
 		f := out[name]
 		f.ins = f.ins || ins
 		f.upd = f.upd || upd
+		f.anyUpd = f.anyUpd || anyUpd
 		f.del = f.del || del
 		out[name] = f
 	}

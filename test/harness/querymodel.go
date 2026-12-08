@@ -67,9 +67,11 @@ type readSpec struct {
 }
 
 // sortColumn is a column of ORDER BY: the name of a column of the result,
-// whether it sorts in the descending order, and whether NULL comes first.
+// its column/path expression, whether it sorts in the descending order, and
+// whether NULL comes first.
 type sortColumn struct {
 	name       string
+	ref        *syntax.ColumnRef
 	desc       bool
 	nullsFirst bool
 }
@@ -89,8 +91,8 @@ func readOf(q *syntax.Query) (readSpec, error) {
 	}
 	for _, o := range q.OrderBy {
 		ref, ok := o.Expr.(*syntax.ColumnRef)
-		if !ok || len(ref.Parts) != 1 {
-			return readSpec{}, notRunForm("an item of ORDER BY that is not the name of a column of the result")
+		if !ok || len(ref.Parts) == 0 {
+			return readSpec{}, notRunForm("an item of ORDER BY that is not the name of a column or path of the result")
 		}
 		nullsFirst := o.Desc
 		switch o.Nulls {
@@ -99,12 +101,19 @@ func readOf(q *syntax.Query) (readSpec, error) {
 		case syntax.NullsLast:
 			nullsFirst = false
 		}
-		spec.order = append(spec.order, sortColumn{name: ref.Parts[0].Name, desc: o.Desc, nullsFirst: nullsFirst})
+		spec.order = append(spec.order, sortColumn{
+			name:       ref.Parts[len(ref.Parts)-1].Name,
+			ref:        ref,
+			desc:       o.Desc,
+			nullsFirst: nullsFirst,
+		})
 	}
 	s := q.Selects[0]
 	if len(q.Selects) == 1 && len(q.With) == 0 && q.Limit == nil && s.From != nil && s.From.Unnest == nil &&
-		s.Where == nil && !s.Distinct && len(s.GroupBy) == 0 && s.Having == nil && len(s.Items) == 1 && s.Items[0].Star && s.Items[0].Table == nil {
-		spec.whole = spec.tables[0]
+		len(spec.tables) == 1 && s.Where == nil && !s.Distinct && len(s.GroupBy) == 0 && s.Having == nil && len(s.Items) == 1 && s.Items[0].Star && s.Items[0].Table == nil {
+		if _, ok := s.From.First.(*syntax.TableName); ok {
+			spec.whole = spec.tables[0]
+		}
 	}
 	return spec, nil
 }
@@ -163,12 +172,19 @@ func queryTables(q *syntax.Query, with []string, add func(string)) error {
 			if s.From.Unnest != nil {
 				return notRunForm("unnest after a comma in FROM")
 			}
-			name, _, err := fromName(s.From.First)
-			if err != nil {
-				return err
-			}
-			if !slices.Contains(with, name) {
-				add(name)
+			if tf, ok := s.From.First.(*syntax.TableFunc); ok {
+				if !strings.EqualFold(tf.Name.Name, "unnest") || len(tf.Args) != 1 {
+					return notRunForm("the FROM table function %s", tf.Name.Name)
+				}
+				exprs = append(exprs, tf.Args[0])
+			} else {
+				name, _, err := fromName(s.From.First)
+				if err != nil {
+					return err
+				}
+				if !slices.Contains(with, name) {
+					add(name)
+				}
 			}
 		}
 		for _, it := range s.Items {
@@ -495,6 +511,11 @@ func (d *tableData) at(k int64) []keyedRow {
 type queryRun struct {
 	src source
 	ev  evaluator
+	// resolveType optionally resolves nominal type names in FROM unnest(...) AS u(...).
+	resolveType typeResolver
+	// unnestTypes optionally holds the target column types of an enclosing
+	// INSERT ... SELECT ... FROM unnest(?) AS u(...) when column types are omitted.
+	unnestTypes []types.Type
 	// tables holds the tables that the statement read, by their names.
 	tables map[string]*tableData
 	// kept holds the rows of each subquery that reads no row of a level
@@ -660,6 +681,9 @@ func (qr *queryRun) fromItems(from *syntax.From, with *withScope, out *relation)
 	if from.Unnest != nil {
 		return nil, notRunForm("unnest after a comma in FROM")
 	}
+	if tf, ok := from.First.(*syntax.TableFunc); ok {
+		return qr.unnestItem(tf, out)
+	}
 	name, as, err := fromName(from.First)
 	if err != nil {
 		return nil, err
@@ -672,6 +696,72 @@ func (qr *queryRun) fromItems(from *syntax.From, with *withScope, out *relation)
 	}
 	it.data, err = qr.table(name)
 	return []fromItem{it}, err
+}
+
+// unnestItem evaluates a standalone FROM unnest(arg) AS alias(cols...) item.
+func (qr *queryRun) unnestItem(tf *syntax.TableFunc, out *relation) ([]fromItem, error) {
+	if !strings.EqualFold(tf.Name.Name, "unnest") || len(tf.Args) != 1 || tf.Alias == nil || len(tf.Columns) == 0 {
+		return nil, notRunForm("the FROM table function %s", tf.Name.Name)
+	}
+	cols := make([]catalog.Column, len(tf.Columns))
+	for i, c := range tf.Columns {
+		var tp types.Type
+		if c.Type != nil {
+			var err error
+			if tp, err = typeOfWith(c.Type, qr.resolveType); err != nil {
+				return nil, err
+			}
+		} else if i < len(qr.unnestTypes) {
+			tp = qr.unnestTypes[i]
+		}
+		cols[i] = catalog.Column{ID: catalog.ColumnID(i + 1), Name: c.Name.Name, Type: tp}
+	}
+	ev := qr.evaluator(nil)
+	arr, err := ev.eval(tf.Args[0], types.Type{})
+	if err != nil {
+		return nil, err
+	}
+	out.fails |= arr.fails
+	if !arr.ok {
+		out.ok = false
+		return []fromItem{{name: tf.Alias.Name, data: newTableData(&catalog.Table{Columns: cols}, nil)}}, nil
+	}
+	if arr.v.isNull() || arr.v.Array == nil {
+		out.ok = false
+		out.fails |= failType
+		return []fromItem{{name: tf.Alias.Name, data: newTableData(&catalog.Table{Columns: cols}, nil)}}, nil
+	}
+	rows := make([]keyedRow, 0, len(*arr.v.Array))
+	for _, el := range *arr.v.Array {
+		var vals []Value
+		switch {
+		case el.Struct != nil && len(*el.Struct) == len(cols):
+			vals = slices.Clone(*el.Struct)
+		case len(cols) == 1 && el.Struct == nil:
+			vals = []Value{el}
+		default:
+			return nil, notRunForm("unnest element does not match %d columns", len(cols))
+		}
+		for i := range cols {
+			if cols[i].Type.Kind() != 0 {
+				sv, serr := storeValue(vals[i], cols[i].Type)
+				if serr != nil {
+					var se *storeError
+					if errors.As(serr, &se) {
+						out.ok = false
+						out.fails |= se.fail
+						continue
+					}
+					return nil, serr
+				}
+				vals[i] = sv
+			} else if !vals[i].isNull() {
+				cols[i].Type = typeOfValue(vals[i])
+			}
+		}
+		rows = append(rows, keyedRow{row: vals})
+	}
+	return []fromItem{{name: tf.Alias.Name, data: newTableData(&catalog.Table{Columns: cols}, rows)}}, nil
 }
 
 // columnNames returns the columns of the result of the items of a SELECT
@@ -693,8 +783,19 @@ func columnNames(list []*syntax.SelectItem, items []fromItem) []catalog.Column {
 			cols = append(cols, catalog.Column{Name: it.Alias.Name})
 		default:
 			name := ""
-			if ref, ok := it.Expr.(*syntax.ColumnRef); ok {
-				name = ref.Parts[len(ref.Parts)-1].Name
+			switch ex := it.Expr.(type) {
+			case *syntax.ColumnRef:
+				name = ex.Parts[len(ex.Parts)-1].Name
+			case *syntax.Fold:
+				if len(ex.Steps) > 0 && ex.Steps[len(ex.Steps)-1].Op == syntax.OpProject {
+					if len(ex.Steps) == 1 {
+						if ref, ok := ex.First.(*syntax.ColumnRef); ok {
+							name = ref.Parts[len(ref.Parts)-1].Name
+						}
+					} else if prev := ex.Steps[len(ex.Steps)-2]; prev.Op == syntax.OpField && prev.Name != nil {
+						name = prev.Name.Name
+					}
+				}
 			}
 			cols = append(cols, catalog.Column{Name: name})
 		}
@@ -878,12 +979,13 @@ func sorted(q *syntax.Query, rel relation) ([][]Value, func(a, b []Value) int, e
 	keys := make([]key, len(q.OrderBy))
 	for k, o := range q.OrderBy {
 		ref, ok := o.Expr.(*syntax.ColumnRef)
-		if !ok || len(ref.Parts) != 1 {
-			return nil, nil, notRunForm("an item of ORDER BY that is not the name of a column of the result")
+		if !ok || len(ref.Parts) == 0 {
+			return nil, nil, notRunForm("an item of ORDER BY that is not the name of a column or path of the result")
 		}
+		targetName := ref.Parts[len(ref.Parts)-1].Name
 		pos := -1
 		for i, c := range rel.cols {
-			if c.Name != ref.Parts[0].Name {
+			if c.Name != targetName {
 				continue
 			}
 			if pos >= 0 {
@@ -892,7 +994,7 @@ func sorted(q *syntax.Query, rel relation) ([][]Value, func(a, b []Value) int, e
 			pos = i
 		}
 		if pos < 0 {
-			return nil, nil, notRunForm("ORDER BY of %s, which is no column of the result", ref.Parts[0].Name)
+			return nil, nil, notRunForm("ORDER BY of %s, which is no column of the result", targetName)
 		}
 		nullsFirst := o.Desc
 		switch o.Nulls {
@@ -1002,24 +1104,55 @@ func (ev *evaluator) exists(q *syntax.Query) (outcome, error) {
 }
 
 // scalar returns the outcome of the subquery q that gives one value: the
-// value of its one row, nothing of its type when it has no row, and an
-// error with VALUE_OUT_OF_RANGE when it has more than one.
+// value of its one row (or a Struct of its columns when len(r.cols) >= 2),
+// nothing of its type when it has no row, and an error with VALUE_OUT_OF_RANGE
+// when it has more than one.
 func (ev *evaluator) scalar(q *syntax.Query) (outcome, error) {
 	r, err := ev.subqueryOf(q)
 	if err != nil {
 		return outcome{}, err
 	}
-	if len(r.cols) != 1 || r.limit >= 0 {
+	if len(r.cols) == 0 || r.limit >= 0 {
 		return outcome{}, notRunForm("a subquery of one value with %d columns, or with LIMIT and without ORDER BY", len(r.cols))
 	}
-	t := orNull(r.cols[0].Type)
+	if len(r.cols) == 1 {
+		t := orNull(r.cols[0].Type)
+		out := outcome{t: t, fails: r.fails}
+		switch {
+		case !r.ok:
+		case len(r.rows) == 0:
+			out.v, out.ok = nullOf(t), true
+		case len(r.rows) == 1:
+			out.v, out.ok = r.rows[0][0], true
+		default:
+			out.fails |= failRange
+		}
+		return out, nil
+	}
+	var t types.Type
+	allTyped := true
+	fields := make([]types.Field, len(r.cols))
+	for i, c := range r.cols {
+		if c.Type.Kind() == 0 {
+			allTyped = false
+			break
+		}
+		fields[i] = types.Field{Name: c.Name, Type: c.Type}
+	}
+	if allTyped {
+		st, err := types.StructOf(fields)
+		if err != nil {
+			return outcome{}, notRunForm("a multi-column scalar subquery struct: %v", err)
+		}
+		t = orNull(st)
+	}
 	out := outcome{t: t, fails: r.fails}
 	switch {
 	case !r.ok:
 	case len(r.rows) == 0:
-		out.v, out.ok = nullOf(t), true
+		out.v, out.ok = NullValue(), true
 	case len(r.rows) == 1:
-		out.v, out.ok = r.rows[0][0], true
+		out.v, out.ok = StructValue(r.rows[0]...), true
 	default:
 		out.fails |= failRange
 	}

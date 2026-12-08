@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // CheckNameOutput is the name of the check of EL-1 output and log leakage.
@@ -50,6 +51,20 @@ type pagedRelation struct {
 	fails     failures
 }
 
+// isDirectOrderColumn reports whether sc names a direct column of table t
+// (either unqualified `col` or table-qualified `alias.col`), rather than a
+// cross-link path such as `s.l1.rank` or `l1.rank`.
+func isDirectOrderColumn(t *catalog.Table, sc sortColumn) bool {
+	if sc.ref == nil || len(sc.ref.Parts) <= 1 {
+		return true
+	}
+	if len(sc.ref.Parts) == 2 {
+		_, isLink := t.LinkByName(sc.ref.Parts[0].Name)
+		return !isLink
+	}
+	return false
+}
+
 // completedOrder returns the explicit ORDER BY items followed by any remaining
 // primary-key columns of t in the direction of the last explicit ORDER BY item.
 func completedOrder(t *catalog.Table, order []sortColumn) []sortColumn {
@@ -60,7 +75,9 @@ func completedOrder(t *catalog.Table, order []sortColumn) []sortColumn {
 	lastDesc := out[len(out)-1].desc
 	seen := make(map[string]bool, len(out))
 	for _, sc := range out {
-		seen[sc.name] = true
+		if isDirectOrderColumn(t, sc) {
+			seen[sc.name] = true
+		}
 	}
 	for _, id := range t.PrimaryKey.Columns {
 		pos, ok := t.ColumnIndex(id)
@@ -113,6 +130,10 @@ func evalPaged(qr *queryRun, q *syntax.Query, spec readSpec) (pagedRelation, err
 	completed := completedOrder(t, spec.order)
 	orderPos := make([]int, len(completed))
 	for i, sc := range completed {
+		if !isDirectOrderColumn(t, sc) && sc.ref != nil {
+			orderPos[i] = -1
+			continue
+		}
 		pos, ok := t.ColumnIndexByName(sc.name)
 		if !ok {
 			return pagedRelation{}, notRunForm("paginated ORDER BY column %s is not a column of %s", sc.name, tableName)
@@ -129,12 +150,26 @@ func evalPaged(qr *queryRun, q *syntax.Query, spec readSpec) (pagedRelation, err
 		return pagedRelation{table: t, completed: completed, ok: false, fails: fails}, nil
 	}
 
-	extractKey := func(row []Value) []Value {
+	extractKey := func(row []Value) ([]Value, bool, failures, error) {
 		k := make([]Value, len(orderPos))
+		var kFails failures
 		for i, pos := range orderPos {
-			k[i] = resultValue(row[pos])
+			if pos >= 0 {
+				k[i] = resultValue(row[pos])
+				continue
+			}
+			ev := qr.evaluator(base.one(t, alias, row))
+			o, err := ev.eval(completed[i].ref, types.Type{})
+			if err != nil {
+				return nil, false, 0, err
+			}
+			kFails |= o.fails
+			if !o.ok {
+				return nil, false, kFails, nil
+			}
+			k[i] = resultValue(o.v)
 		}
-		return k
+		return k, true, kFails, nil
 	}
 
 	out := pagedRelation{
@@ -156,9 +191,18 @@ func evalPaged(qr *queryRun, q *syntax.Query, spec readSpec) (pagedRelation, err
 			out.ok = false
 			continue
 		}
+		k, kok, kf, err := extractKey(r.row)
+		if err != nil {
+			return pagedRelation{}, err
+		}
+		out.fails |= kf
+		if !kok {
+			out.ok = false
+			continue
+		}
 		proj := rel.rows[0]
 		out.rows = append(out.rows, pagedRow{
-			orderKey: extractKey(r.row),
+			orderKey: k,
 			proj:     proj,
 			projText: rowText(proj),
 		})
@@ -192,7 +236,13 @@ func evalPaged(qr *queryRun, q *syntax.Query, spec readSpec) (pagedRelation, err
 				}
 			}
 			if inside {
-				out.rangeKeys = append(out.rangeKeys, extractKey(r.row))
+				k, kok, _, err := extractKey(r.row)
+				if err != nil {
+					return pagedRelation{}, err
+				}
+				if kok {
+					out.rangeKeys = append(out.rangeKeys, k)
+				}
 			}
 		}
 		slices.SortStableFunc(out.rangeKeys, func(a, b []Value) int {
@@ -589,15 +639,19 @@ func (c *txChecker) checkSingleSnapshotPagination() error {
 		if len(pageSteps) < 2 {
 			continue
 		}
-		// Determine the snapshot LSN for this single-snapshot transaction.
+		// Determine the snapshot for this single-snapshot transaction.
 		snapLSN, hasSnap := c.matchedLSN[i]
-		if !hasSnap {
+		snapShared, hasSharedSnap := c.matchedSharedSnap[i]
+		if !hasSnap && !hasSharedSnap {
 			if at := c.committed[i]; len(at) == 1 && (c.group[i] < 0 || c.executor(c.group[i]) == i) {
 				snapLSN, hasSnap = c.prevLSN(at[0]), true
 			}
 		}
-		if !hasSnap {
+		if !hasSnap && !hasSharedSnap {
 			continue
+		}
+		if !hasSnap {
+			snapLSN = snapShared.tenant
 		}
 		firstIdx := pageSteps[0]
 		firstStep := op.Request.Steps[firstIdx]
@@ -681,7 +735,11 @@ func (c *txChecker) checkSingleSnapshotPagination() error {
 		// Verify forward concatenation and backward walk against the unpaginated
 		// model result with PK tie-breaking at snapLSN.
 		if fwdComplete && fwdChained {
-			qr := newQueryRun(c.model.source(snapLSN, op.Request.Tenant), evaluator{params: firstStep.Params, ids: anyVolatile{}, everyTenant: op.Request.Tenant == ""})
+			src := c.model.source(snapLSN, op.Request.Tenant)
+			if !hasSnap && hasSharedSnap {
+				src = c.model.tenantSharedSource(snapShared.meta, snapShared.tenant, snapShared.shard0, op.Request.Tenant)
+			}
+			qr := newQueryRun(src, evaluator{params: firstStep.Params, ids: anyVolatile{}, everyTenant: op.Request.Tenant == ""})
 			ps, err := evalPaged(qr, q, spec)
 			if err != nil && !missingName(err) {
 				return fmt.Errorf("operation %d: %w", op.ID, err)

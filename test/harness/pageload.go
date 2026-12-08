@@ -252,8 +252,9 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 	}
 
 	// Tenant tables: tn_bm (multi-index including Array(INT64) + REF), tn0..tn{setupTenantTables-1}
-	// (tn0 unindexed, tn1+ indexed on b and n), ap (indexed on d), and em (7 setup rows).
-	switch rng.IntN(7) {
+	// (tn0 unindexed, tn1+ indexed on b and n), ap (indexed on d), em (7 setup rows),
+	// and cc (composite LINK to cp with ORDER BY s.l1.rank).
+	switch rng.IntN(9) {
 	case 0, 1:
 		switch rng.IntN(4) {
 		case 0:
@@ -320,6 +321,38 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 			altSQL:     "SELECT g, id, m, w FROM " + emTable + " ORDER BY id DESC",
 			tenantOnly: true,
 		}
+	case 4, 5:
+		switch rng.IntN(4) {
+		case 0:
+			return pageQuerySpec{
+				table:      ccTable,
+				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank ASC NULLS LAST",
+				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank DESC NULLS FIRST",
+				tenantOnly: true,
+			}
+		case 1:
+			return pageQuerySpec{
+				table:      ccTable,
+				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank DESC NULLS FIRST",
+				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank ASC NULLS LAST",
+				tenantOnly: true,
+			}
+		case 2:
+			return pageQuerySpec{
+				table:      ccTable,
+				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank ASC NULLS FIRST",
+				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank DESC NULLS LAST",
+				tenantOnly: true,
+			}
+		default:
+			return pageQuerySpec{
+				table:      ccTable,
+				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE s.l1.rank >= ? ORDER BY s.l1.rank ASC NULLS LAST",
+				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE s.l1.rank >= ? ORDER BY s.l1.rank DESC NULLS FIRST",
+				params:     []Value{Int64Value(10)},
+				tenantOnly: true,
+			}
+		}
 	default:
 		tbl := p.tenantTables[0]
 		if setupTenantTables > 1 && rng.IntN(2) == 0 {
@@ -373,7 +406,7 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 // table in the same tenant scope) executed after a paginated read inside an
 // ExecuteTx or Transaction.
 func (p *planner) pageTrailingWrite(rng *rand.Rand, tn, table string) []Step {
-	if table == npTable || table == apTable || table == emTable || table == bmTable || table == tbmTable {
+	if table == npTable || table == apTable || table == emTable || table == bmTable || table == tbmTable || table == ccTable {
 		// Keep trailing writes on the primary data tables of the scope so they
 		// never fail with CHECK/UNIQUE/REF errors unnecessarily, while still
 		// exercising OCC commit conflict checks on the paginated read range.

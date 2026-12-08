@@ -26,6 +26,7 @@ func init() {
 		"round_half_even": roundFunc(true),
 		"coalesce":        coalesceFunc,
 		"nullif":          nullifFunc,
+		"non_null":        nonNullFunc,
 		"has":             hasFunc,
 		"has_any":         hasSetFunc(false),
 		"has_all":         hasSetFunc(true),
@@ -199,6 +200,24 @@ func nullifFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 		return a.then(b.then(give(NullValue(), t))), nil
 	}
 	return conform(a.then(b.then(give(a.v, t))), t)
+}
+
+// nonNullFunc is non_null(x): removes Nullable from x, failing with
+// NOT_NULL_VIOLATION when x is NULL.
+func nonNullFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
+	xs, err := ev.evalArgs(args, 1)
+	if err != nil {
+		return outcome{}, err
+	}
+	x := xs[0]
+	nt := x.t.NonNull()
+	if !x.ok {
+		return outcome{t: nt, fails: x.fails}, nil
+	}
+	if x.v.isNull() {
+		return fail(nt, x.fails|failNotNull), nil
+	}
+	return x.then(give(x.v, nt)), nil
 }
 
 // hasFunc is has(arr, x): whether an element of arr is x, as IS NOT

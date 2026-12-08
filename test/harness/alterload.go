@@ -593,6 +593,8 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ddl("ALTER TABLE " + altAppend + " SET TTL at + INTERVAL '36500 days'")
 	altCApp := p.altCAppend(rng)
 	dml(txOp{method: MethodExecuteTx, steps: p.marked(nil), appends: []AppendBatch{altCApp}})
+	ddl("ALTER TABLE " + altAppend + " DROP TTL")
+	ddl("ALTER TABLE " + altAppend + " SET TTL at + INTERVAL '36500 days'")
 	ddl("ALTER TABLE " + altAppend + " ADD COLUMN ce INT64 DEFAULT 6")
 	ddl("ALTER TABLE " + altAppend + " DROP INDEX (n)")
 	ddl("ALTER TABLE " + altAppend + " DROP TTL")
@@ -784,6 +786,106 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
 		p.altTenantTypesInsert(rng, []int64{10}, altStructDropped),
 	})})
+	// Nominal types: CREATE TYPE, zero-rewrite multi-table LINK SET DATA TYPE
+	// migration in one DDL ExecuteTx, DML + x.(...) reads, DEPENDENTS_EXIST on
+	// DROP TYPE while referenced, reverse migration back to INT64, and DROP TYPE.
+	ddl(
+		"CREATE TYPE alt_nom AS INT64",
+		"CREATE TABLE alt_nom_p (id INT64, label STRING, PRIMARY KEY (id))",
+		"CREATE TABLE alt_nom_c (id INT64, pid Nullable(INT64), note STRING, PRIMARY KEY (id), LINK p (pid) TO alt_nom_p)",
+	)
+	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
+		{SQL: "INSERT INTO alt_nom_p (id, label) VALUES (1, 'one'), (2, 'two')"},
+		{SQL: "INSERT INTO alt_nom_c (id, pid, note) VALUES (1, 1, 'a'), (2, NULL, 'b')"},
+	})})
+	ddl(
+		"ALTER TABLE alt_nom_p ALTER COLUMN id SET DATA TYPE alt_nom",
+		"ALTER TABLE alt_nom_c ALTER COLUMN pid SET DATA TYPE Nullable(alt_nom)",
+	)
+	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
+		{SQL: "SELECT c.id, c.p.(id, label) FROM alt_nom_c AS c ORDER BY c.id"},
+		{SQL: "INSERT INTO alt_nom_p (id, label) VALUES (3, 'three')"},
+		{SQL: "INSERT INTO alt_nom_c (id, pid, note) VALUES (3, 3, 'c')"},
+	})})
+	dropInUse := p.ddlOp([]Step{{SQL: "DROP TYPE alt_nom"}})
+	dropInUse.planned, dropInUse.failsWith = true, reasons.DependentsExist.Reason()
+	ops = append(ops, dropInUse)
+	ddl(
+		"ALTER TABLE alt_nom_p ALTER COLUMN id SET DATA TYPE INT64",
+		"ALTER TABLE alt_nom_c ALTER COLUMN pid SET DATA TYPE Nullable(INT64)",
+	)
+	ddl("DROP TYPE alt_nom")
+	ddl("DROP TABLE alt_nom_c", "DROP TABLE alt_nom_p")
+
+	// Composite LINK lifecycle: same-DDL-tx CREATE TABLE + ADD LINK, partial-NULL
+	// rows, separate-tx immediate ADD LINK rejection, DROP LINK, and parent delete.
+	ddl(
+		"CREATE TABLE alt_cp_p (a INT64, b INT64, w STRING, PRIMARY KEY (a, b))",
+		"CREATE TABLE alt_cp_c (id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id))",
+		"ALTER TABLE alt_cp_c ADD LINK cl (a, b) TO alt_cp_p",
+	)
+	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
+		{SQL: "INSERT INTO alt_cp_p (a, b, w) VALUES (10, 20, ?)", Params: []Value{p.writer()}},
+		{SQL: "INSERT INTO alt_cp_c (id, a, b, w) VALUES (1, 10, NULL, ?), (2, 10, 20, ?)", Params: []Value{p.writer(), p.writer()}},
+	})})
+	badAddLink := p.ddlOp([]Step{{SQL: "ALTER TABLE alt_cp_c ADD LINK cl2 (a, b) TO alt_cp_p"}})
+	badAddLink.planned, badAddLink.probe, badAddLink.failsWith = true, true, reasons.InvalidRequest.Reason()
+	ops = append(ops, badAddLink)
+	ddl("ALTER TABLE alt_cp_c DROP LINK cl")
+	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
+		{SQL: "DELETE FROM alt_cp_p WHERE a = 10 AND b = 20"},
+	})})
+	ddl("DROP TABLE alt_cp_c", "DROP TABLE alt_cp_p")
+
+	// Planned Shard 0 SHARED OCC straddle: tenanted interactive Transaction
+	// reads sh_cfg (k = shCfgStraddleKey), Shard 0 updates sh_cfg mid-transaction,
+	// tenanted write hits TX_CONFLICT, followed by retry and TX-4 Query check.
+	updShared := txOp{
+		method:           MethodExecuteTx,
+		planned:          true,
+		minLatestCatalog: true,
+		steps: p.marked([]Step{{
+			SQL:    "UPDATE " + shCfgTable + " SET v = v + 1, tag = ?, w = ? WHERE k = ?",
+			Params: []Value{StringValue("straddle"), p.writer(), Int64Value(shCfgStraddleKey)},
+		}}),
+	}
+	conflictOutKey := p.newKey(0)
+	conflictRest := p.markedIn(tn, []Step{{
+		SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) VALUES (?, ?, ?, ?)",
+		Params: []Value{conflictOutKey, Int64Value(shCfgStraddleKey), Int64Value(100), p.writer()},
+	}})
+	ops = append(ops, txOp{
+		method:           MethodTransaction,
+		tenant:           tn,
+		planned:          true,
+		minLatestCatalog: true,
+		failsWith:        reasons.TxConflict.Reason(),
+		steps:            []Step{{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = ?", Params: []Value{Int64Value(shCfgStraddleKey)}}},
+		between:          &updShared,
+		decide: func(res []StepResult) ([]Step, bool) {
+			seenV := Int64Value(100)
+			if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
+				seenV = Int64Value(*res[0].Rows[0][1].Int64)
+			}
+			steps := append([]Step(nil), conflictRest...)
+			steps[0].Params = []Value{conflictOutKey, Int64Value(shCfgStraddleKey), seenV, steps[0].Params[3]}
+			return steps, false
+		},
+	})
+	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+		{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = ?", Params: []Value{Int64Value(shCfgStraddleKey)}},
+		{
+			SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) SELECT ?, k, v, ? FROM " + shCfgTable + " WHERE k = ?",
+			Params: []Value{p.newKey(0), p.writer(), Int64Value(shCfgStraddleKey)},
+		},
+	})})
+	ops = append(ops, txOp{
+		method:           MethodQuery,
+		tenant:           tn,
+		planned:          true,
+		minLatestCatalog: true,
+		steps:            []Step{{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = ?", Params: []Value{Int64Value(shCfgStraddleKey)}}},
+	})
 	return ops
 }
 

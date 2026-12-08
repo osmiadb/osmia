@@ -15,14 +15,14 @@ import (
 // typeFailures those of a value of another type than its place, which
 // checkErrors checks.
 const (
-	errorFailures = failRange | failZero | failInvalid
+	errorFailures = failRange | failZero | failInvalid | failNotNull
 	ruleFailures  = failUnique | failCheck | failReference | failDependents
 	typeFailures  = failType
 )
 
 // checkErrors checks the error of each request that failed with the reason
-// of an error of an expression: VALUE_OUT_OF_RANGE, DIVISION_BY_ZERO, or
-// INVALID_VALUE, of a rule of the tables: UNIQUE_VIOLATION,
+// of an error of an expression: VALUE_OUT_OF_RANGE, DIVISION_BY_ZERO,
+// INVALID_VALUE, or NOT_NULL_VIOLATION, of a rule of the tables: UNIQUE_VIOLATION,
 // CHECK_VIOLATION, REFERENCE_VIOLATION, or DEPENDENTS_EXIST, or of a value
 // of another type than the column that it goes into: TYPE_MISMATCH, which
 // a write of a Struct whose fields a change changed gets. The statements

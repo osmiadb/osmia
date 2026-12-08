@@ -83,6 +83,7 @@ func decodeColumnarSeqTableID(key []byte) (catalog.ObjectID, error) {
 func ruleViolations(m Model) []Violation {
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	streams := map[catalog.ObjectID]*catalog.Stream{}
+	nomTypes := map[catalog.ObjectID]*catalog.NominalType{}
 	for key, value := range m.Tables {
 		if !bytes.HasPrefix([]byte(key), keys.Descriptor.Tag()) {
 			continue
@@ -97,6 +98,8 @@ func ruleViolations(m Model) []Violation {
 				tables[id] = d
 			case *catalog.Stream:
 				streams[id] = d
+			case *catalog.NominalType:
+				nomTypes[id] = d
 			}
 		}
 	}
@@ -227,8 +230,45 @@ func ruleViolations(m Model) []Violation {
 			}
 		}
 	}
+	expectedNomUsers := map[catalog.ObjectID]map[[2]uint64]bool{}
 	for _, id := range slices.Sorted(maps.Keys(tables)) {
 		t := tables[id]
+		if t.Shared && t.HasTenant() {
+			vs = append(vs, stateViolation("the table %d declares both SHARED and TENANT KEY", id))
+		}
+		if t.Shared && t.AppendOnly {
+			vs = append(vs, stateViolation("the Append-Only table %d declares SHARED", id))
+		}
+		var checkNominal func(colID catalog.ColumnID, col string, tp types.Type)
+		checkNominal = func(colID catalog.ColumnID, col string, tp types.Type) {
+			//exhaustive:ignore
+			switch tp.Kind() {
+			case types.Nominal:
+				ntID := catalog.ObjectID(tp.NominalTarget().ID)
+				if expectedNomUsers[ntID] == nil {
+					expectedNomUsers[ntID] = map[[2]uint64]bool{}
+				}
+				expectedNomUsers[ntID][[2]uint64{uint64(id), uint64(colID)}] = true
+				nt := nomTypes[ntID]
+				if nt == nil {
+					vs = append(vs, stateViolation("the column %s of the table %d references nominal type %d, which has no descriptor", col, id, ntID))
+				} else if !sameType(tp.ValueType().NonNull(), nt.Base) {
+					vs = append(vs, stateViolation("the column %s of the table %d has base type %s for nominal type %d, want %s", col, id, tp.ValueType().NonNull(), ntID, nt.Base))
+				}
+			case types.Array:
+				checkNominal(colID, col, tp.Elem())
+			case types.Map:
+				checkNominal(colID, col, tp.Key())
+				checkNominal(colID, col, tp.Value())
+			case types.Struct:
+				for _, f := range tp.Fields() {
+					checkNominal(colID, col, f.Type)
+				}
+			}
+		}
+		for _, c := range t.Columns {
+			checkNominal(c.ID, c.Name, c.Type)
+		}
 		rules, err := newTxModel().rulesOf(t)
 		if err != nil {
 			vs = append(vs, stateViolation("the rules of the table %d do not parse: %v", id, err))
@@ -365,6 +405,47 @@ func ruleViolations(m Model) []Violation {
 			}
 			if !bytes.Equal([]byte(val), state.revEntries[key]) {
 				vs = append(vs, stateViolation("the table %d reverse bitmap entry %x holds %x, want %x", id, key, val, state.revEntries[key]))
+			}
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(nomTypes)) {
+		nt := nomTypes[id]
+		listed := map[[2]uint64]bool{}
+		for _, u := range nt.Users {
+			t := tables[u.Table]
+			if t == nil {
+				vs = append(vs, stateViolation("the nominal type %d lists user table %d, which has no descriptor", id, u.Table))
+				continue
+			}
+			if _, ok := t.ColumnIndex(u.Column); !ok {
+				vs = append(vs, stateViolation("the nominal type %d lists user column %d of table %d, which does not exist", id, u.Column, u.Table))
+				continue
+			}
+			pair := [2]uint64{uint64(u.Table), uint64(u.Column)}
+			listed[pair] = true
+			if !expectedNomUsers[id][pair] {
+				vs = append(vs, stateViolation("the nominal type %d lists stale user column %d of table %d, whose type does not reference it", id, u.Column, u.Table))
+			}
+		}
+		expected := slices.Collect(maps.Keys(expectedNomUsers[id]))
+		slices.SortFunc(expected, func(a, b [2]uint64) int {
+			if a[0] != b[0] {
+				if a[0] < b[0] {
+					return -1
+				}
+				return 1
+			}
+			if a[1] < b[1] {
+				return -1
+			}
+			if a[1] > b[1] {
+				return 1
+			}
+			return 0
+		})
+		for _, pair := range expected {
+			if !listed[pair] {
+				vs = append(vs, stateViolation("the column %d of table %d references nominal type %d, which does not list it in Users", pair[1], pair[0], id))
 			}
 		}
 	}
@@ -538,10 +619,12 @@ func stateViolation(format string, args ...any) Violation {
 // decodedState is the content of the Table / State, Columnar, and Stream
 // layers, with the tables and Streams of the namespace public decoded.
 type decodedState struct {
-	// tables holds each table of the namespace public by its name, and
+	// tables holds each table of the namespace public by its name, types the
+	// descriptor of each nominal type of the namespace public by its name, and
 	// streams the value of the descriptor of each Stream of the namespace
 	// public, which does not hold the object ID of the Stream, by its name.
 	tables       map[string]decodedTable
+	types        map[string]string
 	streams      map[string]string
 	streamEvents map[string][]string
 	// other holds each key that is not a descriptor, a name, or a row of
@@ -565,6 +648,7 @@ type decodedTable struct {
 func decodeState(m Model) (decodedState, []Violation) {
 	s := decodedState{
 		tables:       map[string]decodedTable{},
+		types:        map[string]string{},
 		streams:      map[string]string{},
 		streamEvents: map[string][]string{},
 		other:        map[string]string{},
@@ -572,6 +656,8 @@ func decodeState(m Model) (decodedState, []Violation) {
 	var vs []Violation
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	names := map[catalog.ObjectID]string{}
+	nomTypes := map[catalog.ObjectID]string{}
+	typeNames := map[catalog.ObjectID]string{}
 	streams := map[catalog.ObjectID]string{}
 	streamNames := map[catalog.ObjectID]string{}
 	rowKeys := map[catalog.ObjectID][]string{}
@@ -593,6 +679,10 @@ func decodeState(m Model) (decodedState, []Violation) {
 				tables[id] = t
 				continue
 			}
+			if _, ok := d.(*catalog.NominalType); ok {
+				nomTypes[id] = value
+				continue
+			}
 			if _, ok := d.(*catalog.Stream); ok {
 				streams[id] = value
 				continue
@@ -610,6 +700,10 @@ func decodeState(m Model) (decodedState, []Violation) {
 			}
 			if ns == catalog.PublicID && target.Kind == catalog.KindTable {
 				names[target.ID] = name
+				continue
+			}
+			if ns == catalog.PublicID && target.Kind == catalog.KindType {
+				typeNames[target.ID] = name
 				continue
 			}
 			if ns == catalog.PublicID && target.Kind == catalog.KindStream {
@@ -641,6 +735,14 @@ func decodeState(m Model) (decodedState, []Violation) {
 			continue
 		}
 		s.other[key] = value
+	}
+	for _, id := range slices.Sorted(maps.Keys(typeNames)) {
+		d, ok := nomTypes[id]
+		if !ok {
+			vs = append(vs, stateViolation("the name %s names the nominal type %d, which has no descriptor", typeNames[id], id))
+			continue
+		}
+		s.types[typeNames[id]] = d
 	}
 	for _, id := range slices.Sorted(maps.Keys(streamNames)) {
 		d, ok := streams[id]

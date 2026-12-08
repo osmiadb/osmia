@@ -455,6 +455,18 @@ func CheckSerialState(state, serial Model) []Violation {
 			vs = append(vs, serialViolation("the Append-Only table %s has other columnar rows in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", ta.columnarRows, "the serial run", tb.columnarRows)))
 		}
 	}
+	for _, name := range unionKeys(a.types, b.types) {
+		da, inRun := a.types[name]
+		db, inSerial := b.types[name]
+		switch {
+		case !inSerial:
+			vs = append(vs, serialViolation("the state of the run has the nominal type %s, and the state after the serial run does not", name))
+		case !inRun:
+			vs = append(vs, serialViolation("the state after the serial run has the nominal type %s, and the state of the run does not", name))
+		case da != db:
+			vs = append(vs, serialViolation("the nominal type %s has another definition in the state of the run than in the state after the serial run", name))
+		}
+	}
 	for _, name := range unionKeys(a.streams, b.streams) {
 		da, inRun := a.streams[name]
 		db, inSerial := b.streams[name]
@@ -509,6 +521,11 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 			commits = append(commits, lsn)
 		}
 	}
+	reordered, ok := c.reorderSharedCommits(commits)
+	if !ok {
+		return nil, errSharedOrderCycle
+	}
+	commits = reordered
 	// reads[p] holds the steps of the batches that only read, which the
 	// serial run sends after the batches of the first p commits.
 	reads := make([][]SerialStep, len(commits)+1)
@@ -523,6 +540,16 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 		}
 		if len(obs) != len(op.Request.Steps) {
 			return nil, fmt.Errorf("operation %d is a transaction without a marker that does not only read", op.ID)
+		}
+		if len(c.sharedLinearize) > 0 {
+			for _, p := range c.reorderedReadSlots(i, obs, commits, done) {
+				var stateLSN logentry.LSN
+				if p > 0 {
+					stateLSN = commits[p-1]
+				}
+				reads[p] = append(reads[p], SerialStep{Op: op.ID, State: stateLSN})
+			}
+			continue
 		}
 		lower, upper, _ := c.window(i, done)
 		last := -1
@@ -565,6 +592,9 @@ const (
 // defect in the harness or in its environment.
 func checkSerial(ctx context.Context, dir string, c *txChecker, state Model) ([]Violation, error) {
 	steps, err := c.serialSteps()
+	if errors.Is(err, errSharedOrderCycle) {
+		return []Violation{serialViolation("%v", err)}, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("plan the serial run: %w", err)
 	}

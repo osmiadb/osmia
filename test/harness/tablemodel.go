@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 )
 
 // The checks run the rules of the tables on the writes of the statements, as
@@ -906,6 +907,12 @@ func typedValue(v Value, t types.Type) (types.Value, error) {
 		return types.Uint64Value(*v.Uint64), nil
 	case types.String:
 		return types.StringValue(*v.String), nil
+	case types.UUID:
+		u, err := uuidvalue.Parse(*v.UUID)
+		if err != nil {
+			return types.Value{}, err
+		}
+		return types.UUIDValue(u), nil
 	case types.Array:
 		elems := make([]types.Value, len(*v.Array))
 		elemType := t.Elem().ValueType()

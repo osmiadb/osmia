@@ -278,9 +278,10 @@ type txOp struct {
 	// change of a definition, and between is the request that its client
 	// sends after the first statements of the Transaction and before the
 	// statements that it decides: the change, or another such Transaction.
-	planned  bool
-	straddle string
-	between  *txOp
+	planned     bool
+	straddle    string
+	between     *txOp
+	betweenMore []txOp
 	// failsWith is the reason of the error with which a planned request
 	// fails by its plan, as the batch whose second ALTER TABLE names a
 	// column that the table does not have, or "".
@@ -503,6 +504,62 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		}
 		l.workers = append(l.workers, tw)
 	}
+	if len(l.workers) >= 2 && len(p.tenants) > 0 {
+		// Pair concurrent composite-LINK parent delete vs child insert and
+		// cross-link ORDER BY pagination vs concurrent mutations across workers
+		// 0 and 1 on the same tenant after connection warm-up so both races
+		// overlap reliably across seeds.
+		hotTn := p.tenants[0]
+		makeCCWalk := func() txOp {
+			p.pageChains++
+			return txOp{
+				method: MethodQuery,
+				tenant: hotTn,
+				steps: []Step{{
+					SQL:      "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank ASC NULLS LAST",
+					PageSize: 1,
+					PageDir:  PageForward,
+				}},
+				pageWalk: &pageWalk{
+					chainID:  p.pageChains,
+					backward: true,
+					maxPages: 10,
+					yield:    true,
+				},
+			}
+		}
+		makeDelCP := func(b int64) txOp {
+			return txOp{
+				method: MethodExecuteTx,
+				tenant: hotTn,
+				steps:  p.markedIn(hotTn, []Step{{SQL: "DELETE FROM " + cpTable + " WHERE a = ? AND b = ?", Params: []Value{Int64Value(0), Int64Value(b)}}}),
+			}
+		}
+		makeInsCC := func(b int64) txOp {
+			return txOp{
+				method: MethodExecuteTx,
+				tenant: hotTn,
+				steps: p.markedIn(hotTn, []Step{{
+					SQL:    "INSERT INTO " + ccTable + " (id, a, b, c, w) VALUES (?, ?, ?, ?, ?)",
+					Params: []Value{p.newKey(0), Int64Value(0), Int64Value(b), Int64Value(b), p.writer()},
+				}}),
+			}
+		}
+		makeUpdCP := func(rank int64) txOp {
+			return txOp{
+				method: MethodExecuteTx,
+				tenant: hotTn,
+				steps: p.markedIn(hotTn, []Step{
+					{SQL: "UPDATE " + cpTable + " SET rank = ?, w = ? WHERE a = ? AND b = ?", Params: []Value{Int64Value(rank), p.writer(), Int64Value(0), Int64Value(0)}},
+					{SQL: "INSERT INTO " + ccPKTable + " (a, b, seq, w) VALUES (?, ?, ?, ?)", Params: []Value{Int64Value(0), Int64Value(1), p.newKey(0), p.writer()}},
+				}),
+			}
+		}
+		at0 := min(2, len(l.workers[0].ops))
+		at1 := min(2, len(l.workers[1].ops))
+		l.workers[0].ops = slices.Insert(l.workers[0].ops, at0, makeDelCP(1), makeDelCP(0), makeCCWalk(), makeDelCP(1))
+		l.workers[1].ops = slices.Insert(l.workers[1].ops, at1, makeInsCC(1), makeUpdCP(15), makeInsCC(0), makeUpdCP(25), makeInsCC(1))
+	}
 	if len(l.workers) >= 2 && seed.Rand(streamPercentileProbe).IntN(percentileProbeOneIn) == 0 {
 		// The probe of the working memory of percentile goes in the middle
 		// of the requests of worker 1, so that it overlaps the requests of
@@ -603,6 +660,10 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	wqSteps, _ := p.emitSteps("", wqEvents)
 	w0.ops = append(w0.ops,
 		p.threeStoreOp(rng, modes, "", aoTable),
+		txOp{method: MethodExecuteTx, steps: p.marked([]Step{
+			{SQL: "UPDATE " + shCfgTable + " SET v = v + 1, tag = ?, w = ? WHERE k = ?", Params: []Value{StringValue("crash"), p.writer(), Int64Value(0)}},
+			{SQL: "INSERT INTO " + nomTable + " (id, code, uid, w) VALUES (?, ?, ?, ?)", Params: []Value{p.newKey(0), StringValue("crash"), UUIDValue("01900000-0000-7000-8000-00000000c0de"), p.writer()}},
+		})},
 		txOp{method: MethodExecuteTx, steps: p.marked(wqSteps)},
 		p.ddlOp([]Step{{SQL: "CREATE STREAM " + crashStream + " (" + crashStreamSpec.settings + ")"}}),
 		txOp{
@@ -629,7 +690,13 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	tn := p.tenants[0]
 	purgeTn := p.ao.tenants[0]
 	mixTenants := []string{purgeTn, p.ao.tenants[1], tn}
-	w1.ops = append(w1.ops, p.threeStoreOp(rng, modes, tn, tnaoTable))
+	w1.ops = append(w1.ops,
+		p.threeStoreOp(rng, modes, tn, tnaoTable),
+		txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+			{SQL: "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) SELECT ?, k, v, ? FROM " + shCfgTable + " WHERE k = ?", Params: []Value{p.newKey(0), p.writer(), Int64Value(0)}},
+			{SQL: "INSERT INTO " + ccTable + " (id, a, b, c, w) VALUES (?, 0, NULL, 0, ?)", Params: []Value{p.newKey(1), p.writer()}},
+		})},
+	)
 	for round := range 2 {
 		for ti, mtn := range mixTenants {
 			p.ao.rows++
@@ -1553,13 +1620,18 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		between := func() error { return nil }
 		if p.between != nil {
 			between = func() error {
-				b := *p.between
-				if b.minLatestCatalog {
-					b.minCatalogVersion = p.minCatalogVersion
+				seq := append([]txOp{*p.between}, p.betweenMore...)
+				for _, b := range seq {
+					if b.minLatestCatalog {
+						b.minCatalogVersion = p.minCatalogVersion
+					}
+					var err error
+					_, ver, _, err = c.sendOp(ctx, life, w, b, rec)
+					if err != nil {
+						return err
+					}
 				}
-				var err error
-				_, ver, _, err = c.sendOp(ctx, life, w, b, rec)
-				return err
+				return nil
 			}
 		}
 		end, err = c.sendTransaction(ctx, op, w, p, rec, between)

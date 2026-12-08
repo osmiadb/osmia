@@ -110,6 +110,18 @@ func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 		if gl.Name != sl.Name.Name || gl.TargetName != sl.Target.Name.Name {
 			return fmt.Errorf("link %d is %s -> %s in the descriptor, and %s -> %s in the statement", i, gl.Name, gl.TargetName, sl.Name.Name, sl.Target.Name.Name)
 		}
+		var gotCols, wantCols []string
+		for _, cid := range gl.Columns {
+			if idx, ok := t.ColumnIndex(cid); ok {
+				gotCols = append(gotCols, t.Columns[idx].Name)
+			}
+		}
+		for _, ci := range sl.Columns {
+			wantCols = append(wantCols, ci.Name)
+		}
+		if !slices.Equal(gotCols, wantCols) {
+			return fmt.Errorf("link %s has columns %v in the descriptor, and %v in the statement", gl.Name, gotCols, wantCols)
+		}
 	}
 	return nil
 }

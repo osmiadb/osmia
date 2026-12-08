@@ -386,8 +386,10 @@ func (c *txChecker) apply(cm Commit) error {
 		if c.multiShard {
 			switch sid := c.shardOf[cm.LSN]; sid {
 			case shardmap.MetaID:
-				c.lastMetaLSN = cm.LSN
-				c.metaLSNs = append(c.metaLSNs, cm.LSN)
+				if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
+					c.lastMetaLSN = cm.LSN
+					c.metaLSNs = append(c.metaLSNs, cm.LSN)
+				}
 			case shardmap.GlobalID:
 				c.shard0LSNs = append(c.shard0LSNs, cm.LSN)
 			default:

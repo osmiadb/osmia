@@ -825,6 +825,7 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 		statements:      [][]syntax.Statement{nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
 		model:           m,
 		multiShard:      true,
+		metaLSNs:        []logentry.LSN{lsnM},
 		shardOf:         map[logentry.LSN]string{lsnM: shardmap.MetaID, lsnG1: shardmap.GlobalID, lsnD1: s1},
 		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
 		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
@@ -888,12 +889,13 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 		ops:             ops,
 		lsns:            []logentry.LSN{lsnM, lsnG1, lsnG2, lsnD1, lsnD2},
 		commitOp:        map[logentry.LSN]int{lsnM: 0, lsnG1: 1, lsnG2: 2, lsnD1: 3, lsnD2: 4},
-		committed:       map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnD1}},
+		committed:       map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnG2}, 3: {lsnD1}, 4: {lsnD2}},
 		group:           []int{-1, -1, -1, -1, -1},
 		marker:          []int64{1, 2, 3, 4, 5},
 		statements:      make([][]syntax.Statement, 5),
 		model:           newTxModel(),
 		multiShard:      true,
+		metaLSNs:        []logentry.LSN{lsnM},
 		shardOf:         map[logentry.LSN]string{lsnM: shardmap.MetaID, lsnG1: shardmap.GlobalID, lsnG2: shardmap.GlobalID, lsnD1: s1, lsnD2: s1},
 		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG2},
 		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD2: lsnG1},
@@ -956,5 +958,232 @@ func TestTableShapeNeedsAutoIndexExclusions(t *testing.T) {
 	}
 	if shAO.needsAutoIndex(2) {
 		t.Errorf("Append-Only table must not need auto-index")
+	}
+}
+
+// TestMatchTenantSharedInAllowsIntermediateUnrelatedShard0Commit verifies that
+// matchTenantSharedIn accepts a valid linearizable cross-shard read when an
+// unrelated Shard 0 commit (on table np) advances shardCausalFloor[T1] past
+// the last sh_cfg write G1, before a subsequent sh_cfg update G3.
+func TestMatchTenantSharedInAllowsIntermediateUnrelatedShard0Commit(t *testing.T) {
+	i := Int64Value
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE np (id INT64, c INT64, PRIMARY KEY (id))"},
+			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+			markerStep(2),
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO np (id, c) VALUES (?, ?)", i(1), i(99)),
+			markerStep(3),
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(20), i(0)),
+			markerStep(4),
+		}},
+		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(10)),
+			markerStepIn("ta", 5),
+		}},
+		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+		}},
+	}
+	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK, OK})
+
+	// Construct the valid concurrent schedule:
+	// G1 (sh_cfg=10) -> G2 (np=99) -> T1 (started after G2 ended, before G3 ended,
+	// so shardCausalFloor[T1] = G2) and Q reading sh_cfg=(0,10) at G2 alongside
+	// tn_sh_out=(1,10) at T1, overlapping G3 (sh_cfg=20).
+	validOps := slices.Clone(ops)
+	validOps[4].Invoked = validOps[2].Ended
+	q := validOps[5]
+	q.Invoked = validOps[1].Ended
+	q.Response = &Response{Results: []StepResult{
+		{Columns: q.Response.Results[0].Columns, Rows: [][]Value{{i(0), i(10)}}},
+		q.Response.Results[1],
+	}}
+	validOps[5] = q
+
+	c, err := checkTransactionsMulti(validOps, commits, shardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.violations) > 0 {
+		t.Fatalf("valid cross-shard read at intermediate unrelated Shard 0 commit falsely rejected: %v", c.violations)
+	}
+	g2LSN := c.committed[2][0]
+	t1LSN := c.committed[4][0]
+	if got := c.shardCausalFloor[t1LSN]; got != g2LSN {
+		t.Fatalf("shardCausalFloor[T1=%d] = %d, want G2=%d", t1LSN, got, g2LSN)
+	}
+	if snap, ok := c.matchedSharedSnap[5]; !ok || snap.shard0 != g2LSN || snap.tenant != t1LSN {
+		t.Fatalf("matchedSharedSnap[Q] = (%+v, %t), want shard0=%d tenant=%d", snap, ok, g2LSN, t1LSN)
+	}
+}
+
+// TestNoOpMetaDDLNotTreatedAsEpochBoundary verifies that a no-op conditional
+// Meta DDL commit (CREATE TABLE IF NOT EXISTS) is not recorded in c.metaLSNs
+// as a catalog epoch boundary.
+func TestNoOpMetaDDLNotTreatedAsEpochBoundary(t *testing.T) {
+	i := Int64Value
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+			markerStep(2),
+		}},
+		{method: MethodExecuteTx, key: ddlMarkerKey(3), steps: []Step{
+			{SQL: "CREATE TABLE IF NOT EXISTS sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+		}},
+		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(10)),
+			markerStepIn("ta", 4),
+		}},
+		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+		}},
+	}
+	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
+	c, err := checkTransactionsMulti(ops, commits, shardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.violations) > 0 {
+		t.Fatalf("unexpected violations: %v", c.violations)
+	}
+	if len(c.metaLSNs) != 1 {
+		t.Fatalf("len(c.metaLSNs) = %d (%v), want 1 (no-op CREATE TABLE IF NOT EXISTS must not start a new epoch)", len(c.metaLSNs), c.metaLSNs)
+	}
+}
+
+// TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit verifies that
+// reorderedReadSlots does not prematurely cap maxPos when a non-Meta commit on
+// another shard with started > op.Ended precedes op's own shard commit, and
+// uses c.done() to recognize retried key-group commits.
+func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
+	parseStmt := func(sql string) syntax.Statement {
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Statement
+	}
+	sm := shardmap.Default()
+	s1 := sm.ShardForTenant("ta")
+	// Find a tenant on a different Data Shard than s1.
+	var otherTn, s2 string
+	for k := range 64 {
+		cand := "t_" + string(rune('a'+(k%26))) + string(rune('0'+(k/26)))
+		if sh := sm.ShardForTenant(cand); sh != s1 {
+			otherTn, s2 = cand, sh
+			break
+		}
+	}
+	if s2 == "" {
+		t.Fatalf("failed to find a second distinct Data Shard besides %s", s1)
+	}
+
+	const (
+		lsnM    logentry.LSN = 1
+		lsnDs2  logentry.LSN = 2
+		lsnDs1  logentry.LSN = 3
+		lsnG1   logentry.LSN = 4
+	)
+	m := newTxModel()
+	m.versions["sh_cfg"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnG1}}
+	m.versions["tn_sh_out"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnDs2}, {lsn: lsnDs1}}
+
+	// Op 0 (M) ended Unknown at first send, while retry send Op 1 succeeded OK at
+	// Ended=2, sharing commit lsnM via key group 0.
+	// Op 2 (D_s2 on shard s2) started at 20 > R.Ended (8).
+	// Op 3 (D_s1 on shard s1) overlapped R (Invoked=4, Ended=10), linearized at M.
+	// Op 4 (G1 on Shard 0) ran at 3..5.
+	// Op 5 (R, read-only on tenant ta) ran at 6..8.
+	ops := []Op{
+		{ID: 1, Invoked: 1, Ended: -1, Outcome: Unknown, Request: &Request{Method: MethodExecuteTx, Key: "k-meta"}},
+		{ID: 2, Invoked: 1, Ended: 2, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Key: "k-meta"}},
+		{ID: 3, Invoked: 20, Ended: 22, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: otherTn}},
+		{ID: 4, Invoked: 4, Ended: 10, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "ta"}},
+		{ID: 5, Invoked: 3, Ended: 5, Outcome: OK, Request: &Request{Method: MethodExecuteTx}},
+		{
+			ID: 6, Invoked: 6, Ended: 8, Outcome: OK,
+			Request: &Request{
+				Method: MethodExecuteTx, Tenant: "ta",
+				Steps: []Step{{SQL: "SELECT k FROM tn_sh_out"}},
+			},
+			Response: &Response{Results: []StepResult{{Rows: nil}}},
+		},
+	}
+	c := &txChecker{
+		ops:             ops,
+		lsns:            []logentry.LSN{lsnM, lsnDs2, lsnDs1, lsnG1},
+		commitOp:        map[logentry.LSN]int{lsnM: 0, lsnDs2: 2, lsnDs1: 3, lsnG1: 4},
+		committed:       map[int][]logentry.LSN{0: {lsnM}, 1: {lsnM}, 2: {lsnDs2}, 3: {lsnDs1}, 4: {lsnG1}},
+		group:           []int{0, 0, -1, -1, -1, -1},
+		groups:          []keyGroup{{ops: []int{0, 1}}},
+		marker:          []int64{1, 1, 2, 3, 4, 0},
+		statements:      [][]syntax.Statement{nil, nil, nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
+		model:           m,
+		multiShard:      true,
+		metaLSNs:        []logentry.LSN{lsnM},
+		shardOf:         map[logentry.LSN]string{lsnM: shardmap.MetaID, lsnDs2: s2, lsnDs1: s1, lsnG1: shardmap.GlobalID},
+		sharedLinearize: map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
+		sharedSeen:      map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
+		skipSerial:      map[logentry.LSN]bool{},
+		sendsOf:         map[logentry.LSN][]int{},
+	}
+
+	steps, err := c.serialSteps()
+	if err != nil {
+		t.Fatalf("serialSteps: %v", err)
+	}
+	// Commits stay [M, D_s2, D_s1, G1]. Op 6 (R) must have minPos after M (via
+	// retry send Op 1 in c.done(), so no slot before M), skip D_s2, and retain a
+	// replay slot after D_s1 (State == lsnDs1).
+	var preM, preDs1, postDs1 bool
+	mIdx, ds1Idx := -1, -1
+	for idx, st := range steps {
+		if st.Commit == lsnM {
+			mIdx = idx
+		}
+		if st.Commit == lsnDs1 {
+			ds1Idx = idx
+		}
+	}
+	for idx, st := range steps {
+		if st.Op != 6 || st.Commit != 0 {
+			continue
+		}
+		if idx < mIdx {
+			preM = true
+		}
+		if idx > mIdx && idx < ds1Idx && st.State == lsnM {
+			preDs1 = true
+		}
+		if idx > ds1Idx && st.State == lsnDs1 {
+			postDs1 = true
+		}
+	}
+	if preM {
+		t.Fatalf("op 6 was placed before retried commit M despite retry send finishing before op 6: %+v", steps)
+	}
+	if !preDs1 || !postDs1 {
+		t.Fatalf("expected op 6 replay slots both before D_s1 (State=%d) and after D_s1 (State=%d) despite intervening D_s2, got steps=%+v", lsnM, lsnDs1, steps)
 	}
 }

@@ -542,7 +542,7 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 			return nil, fmt.Errorf("operation %d is a transaction without a marker that does not only read", op.ID)
 		}
 		if len(c.sharedLinearize) > 0 {
-			for _, p := range c.reorderedReadSlots(i, obs, commits) {
+			for _, p := range c.reorderedReadSlots(i, obs, commits, done) {
 				var stateLSN logentry.LSN
 				if p > 0 {
 					stateLSN = commits[p-1]

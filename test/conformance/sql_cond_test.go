@@ -152,8 +152,8 @@ func TestPredicatesAndConcatenationGiveTheirValues(t *testing.T) {
 			cl.checkItems(t, " FROM preds ORDER BY id", []*osmiav1.Value{int64Value(3), stringValue("x"), stringValue("\\")}, []selectCase{
 				{"n BETWEEN 1 AND ?", nullableBool, []*osmiav1.Value{b(true), nullValue(), b(true)}},
 				{"n IN (2, 3)", nullableBool, []*osmiav1.Value{b(false), nullValue(), b(true)}},
-				{"s LIKE ? || '%'", boolType, []*osmiav1.Value{b(true), b(false), b(true)}},
-				{"s LIKE '_\\%_' ESCAPE ?", boolType, []*osmiav1.Value{b(false), b(true), b(true)}},
+				{"s LIKE ? || '%'", nullableBool, []*osmiav1.Value{b(true), b(false), b(true)}},
+				{"s LIKE '_\\%_' ESCAPE ?", nullableBool, []*osmiav1.Value{b(false), b(true), b(true)}},
 				{"s || '!'", "STRING", []*osmiav1.Value{stringValue("x_1!"), stringValue("y%2!"), stringValue("x%3!")}},
 			})
 			idColumn := []*osmiav1.Column{{Name: "id", Type: "INT64"}}

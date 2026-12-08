@@ -588,7 +588,7 @@ const bitmapMemProbeOneIn = 4
 // sending ~33 KiB over the wire and returning no rows.
 func bitmapMemProbeOp() txOp {
 	const sql = "WITH " +
-		"b0 AS (SELECT ? AS s), " +
+		"b0 AS (SELECT CAST(? AS STRING) AS s), " +
 		"b1 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b0), " +
 		"b2 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b1), " +
 		"b3 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b2), " +

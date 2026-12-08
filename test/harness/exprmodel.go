@@ -206,6 +206,11 @@ func (ev *evaluator) typeOf(e syntax.Expr, want types.Type) (types.Type, error) 
 // place of e expects, which a literal takes, or the zero type for none.
 func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 	switch e := e.(type) {
+	case *syntax.Cast:
+		if _, ok := e.X.(*syntax.Param); ok {
+			return ev.eval(e.X, want)
+		}
+		return outcome{}, notRunForm("the expression %T", e)
 	case *syntax.Param:
 		if e.Index >= len(ev.params) {
 			return outcome{}, fmt.Errorf("the statement has %d parameters, and no parameter %d", len(ev.params), e.Index+1)

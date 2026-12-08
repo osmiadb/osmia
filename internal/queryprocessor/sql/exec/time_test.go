@@ -33,7 +33,7 @@ func timeOf(t *testing.T, where string) *plan.Column {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return plan.Scans(plan.Build(s))[0].Time.Time
+	return plan.Scans(plan.Build(s.Statement))[0].Time.Time
 }
 
 // The range of a read by the TIME INDEX holds each time index value for

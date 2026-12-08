@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -199,56 +198,41 @@ func stretch(t *testing.T) *catalog.Table {
 	return tbl
 }
 
-// A parameter takes the place of a column when every part of the type that
-// its value gives has the kind of the column. A comparison takes values of
-// one kind with an order, and ORDER BY a value of a kind with an order. An
-// item of a SELECT has a whole type.
+// Static parameter inference determines '?' types solely from SQL and schema
+// context, rejecting bare '?' without static context.
 func TestAParameterTakesTheTypeOfTheColumnThatItTakesThePlaceOf(t *testing.T) {
 	var n int
 	cat := oneTable{t: stretch(t), reads: &n}
-	partial := func(v types.Value) types.Type {
-		typ, err := types.TypeOf(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return typ
-	}
-	d, err := decimal.Parse("1.23456")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dec := partial(types.DecimalValue(d))
-	emptyArray := partial(types.ArrayValue(nil))
-	rowValue := partial(types.ArrayValue([]types.Value{types.StructValue([]types.Value{types.Int64Value(1), types.Null()})}))
-	shortRow := partial(types.ArrayValue([]types.Value{types.StructValue([]types.Value{types.Int64Value(1)})}))
 	for _, c := range []struct {
-		sql    string
-		params []types.Type
-		want   reasons.Error
+		sql      string
+		wantType string
+		wantErr  reasons.Error
 	}{
-		{"INSERT INTO t (id, d) VALUES (1, ?)", []types.Type{dec}, reasons.Error{}},
-		{"INSERT INTO t (id, d) VALUES (1, ?)", []types.Type{types.Of(types.Float64)}, reasons.TypeMismatch},
-		{"INSERT INTO t (id, a) VALUES (1, ?)", []types.Type{emptyArray}, reasons.Error{}},
-		{"INSERT INTO t (id, a) VALUES (1, ?)", []types.Type{rowValue}, reasons.Error{}},
-		{"INSERT INTO t (id, a) VALUES (1, ?)", []types.Type{shortRow}, reasons.TypeMismatch},
-		{"UPDATE t SET m = ? WHERE id = 1", []types.Type{partial(types.ArrayValue(nil))}, reasons.TypeMismatch},
-		{"SELECT id FROM t WHERE d > ?", []types.Type{dec}, reasons.Error{}},
-		{"SELECT id FROM t WHERE d > ?", []types.Type{types.Of(types.Int64)}, reasons.TypeMismatch},
-		{"SELECT id FROM t WHERE a = ?", []types.Type{emptyArray}, reasons.Error{}},
-		{"SELECT id FROM t WHERE a = ?", []types.Type{shortRow}, reasons.TypeMismatch},
-		{"SELECT id FROM t WHERE a != ?", []types.Type{rowValue}, reasons.Error{}},
-		{"SELECT id FROM t WHERE m IS NOT DISTINCT FROM ?", []types.Type{partial(types.ArrayValue(nil))}, reasons.TypeMismatch},
-		{"SELECT id FROM t WHERE j < ?", []types.Type{types.Of(types.JSON)}, reasons.TypeMismatch},
-		{"SELECT id FROM t ORDER BY m", nil, reasons.TypeMismatch},
-		{"SELECT id FROM t ORDER BY d DESC", nil, reasons.Error{}},
-		{"SELECT ?", []types.Type{emptyArray}, reasons.TypeMismatch},
-		{"SELECT ?", []types.Type{partial(types.StructValue([]types.Value{types.Int64Value(1)}))}, reasons.TypeMismatch},
-		{"SELECT ?", []types.Type{dec}, reasons.Error{}},
-		{"SELECT a, m, j FROM t", nil, reasons.Error{}},
+		{"INSERT INTO t (id, d) VALUES (1, ?)", "Nullable(DECIMAL(5, 2))", reasons.Error{}},
+		{"INSERT INTO t (id, d) VALUES (1, CAST(? AS FLOAT64))", "", reasons.TypeMismatch},
+		{"INSERT INTO t (id, a) VALUES (1, ?)", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
+		{"UPDATE t SET m = ? WHERE id = 1", "Map(STRING, INT64)", reasons.Error{}},
+		{"SELECT id FROM t WHERE d > ?", "Nullable(DECIMAL(5, 2))", reasons.Error{}},
+		{"SELECT id FROM t WHERE d > CAST(? AS INT64)", "", reasons.TypeMismatch},
+		{"SELECT id FROM t WHERE a = ?", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
+		{"SELECT id FROM t WHERE a != ?", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
+		{"SELECT id FROM t WHERE m IS NOT DISTINCT FROM ?", "Map(STRING, INT64)", reasons.Error{}},
+		{"SELECT id FROM t WHERE j < ?", "", reasons.TypeMismatch},
+		{"SELECT id FROM t ORDER BY m", "", reasons.TypeMismatch},
+		{"SELECT id FROM t ORDER BY d DESC", "", reasons.Error{}},
+		{"SELECT ?", "", reasons.TypeMismatch},
+		{"SELECT CAST(? AS DECIMAL(5, 2))", "DECIMAL(5, 2)", reasons.Error{}},
+		{"SELECT a, m, j FROM t", "", reasons.Error{}},
 	} {
-		_, err := bindIn(t, c.sql, cat, cat, c.params...)
-		if got := reasonOf(err); got != c.want || (err == nil) != (c.want == reasons.Error{}) {
-			t.Errorf("bind %q with %v: %v, want the reason %v", c.sql, c.params, err, c.want)
+		b, err := bindInBound(t, c.sql, cat, cat)
+		if got := reasonOf(err); got != c.wantErr || (err == nil) != (c.wantErr == reasons.Error{}) {
+			t.Errorf("bind %q: %v, want the reason %v", c.sql, err, c.wantErr)
+			continue
+		}
+		if err == nil && c.wantType != "" {
+			if len(b.Params) != 1 || b.Params[0].Type.String() != c.wantType {
+				t.Errorf("bind %q: inferred params %+v, want %s", c.sql, b.Params, c.wantType)
+			}
 		}
 	}
 }
@@ -309,7 +293,7 @@ func TestUnimplementedNominalAndNonNullStubs(t *testing.T) {
 		{"CREATE TYPE task_id AS UUID", reasons.Unimplemented},
 		{"DROP TYPE task_id", reasons.Unimplemented},
 		{"SELECT CAST(1 AS public.task_id)", reasons.Unimplemented},
-		{"SELECT non_null(CAST(1 AS Nullable(INT64)))", reasons.Unimplemented},
+		{"SELECT non_null(CAST(1 AS Nullable(INT64)))", reasons.Error{}},
 		{"SELECT non_null(1)", reasons.TypeMismatch},
 	} {
 		if _, err := bindIn(t, tc.sql, cat, cat); reasonOf(err) != tc.want {

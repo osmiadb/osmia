@@ -232,7 +232,7 @@ func TestEveryTenantTableScansPrimaryKeyUnnarrowed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bind %q: %v", sql, err)
 		}
-		p := Build(bound)
+		p := Build(bound.Statement)
 		if got := formatReads(Reads(p)); got != "TABLE public.t PRIMARY_KEY ()" {
 			t.Errorf("EveryTenant Reads(%q) = %q, want PRIMARY_KEY ()", sql, got)
 		}
@@ -364,7 +364,7 @@ func TestPaginatedKeyOrderDetection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bind %q: %v", sql, err)
 		}
-		sel := Build(bound).(*Select)
+		sel := Build(bound.Statement).(*Select)
 		if sel.Page == nil {
 			t.Fatalf("plan %q has nil Page", sql)
 		}

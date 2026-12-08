@@ -45,7 +45,7 @@ func groupOf(t *testing.T, sql string, rows ...[]types.Value) *plan.Group {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := plan.Build(s).(*plan.Select).Root
+	n := plan.Build(s.Statement).(*plan.Select).Root
 	for {
 		if g, ok := n.(*plan.Group); ok {
 			g.Input = &probe{rows: func([]types.Value) [][]types.Value { return rows }, width: 4, size: 10}

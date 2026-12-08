@@ -384,24 +384,25 @@ func TestALiteralTakesTheTypeOfTheOtherOperandOfAComparison(t *testing.T) {
 	}
 }
 
-// A parameter keeps the type that its value gives: it takes no other type
-// from its place, as a literal does.
-func TestAParameterTakesNoTypeFromALiteral(t *testing.T) {
+// A parameter takes its type from its context statically at bind time.
+func TestAParameterTakesItsTypeFromContext(t *testing.T) {
 	var n int
 	cat := oneTable{t: wide(t), reads: &n}
 	for _, c := range []struct {
-		sql   string
-		param types.Type
-		want  reasons.Error
+		sql  string
+		want types.Kind
 	}{
-		{"SELECT id FROM t WHERE u = ?", types.Of(types.Int64), reasons.TypeMismatch},
-		{"SELECT id FROM t WHERE uu = ?", types.Of(types.String), reasons.TypeMismatch},
-		{"SELECT id FROM t WHERE ? = 1", types.Of(types.Uint64), reasons.Error{}},
-		{"INSERT INTO t (id, dt) VALUES (1, ?)", types.Of(types.String), reasons.TypeMismatch},
+		{"SELECT id FROM t WHERE u = ?", types.Uint64},
+		{"SELECT id FROM t WHERE uu = ?", types.UUID},
+		{"SELECT id FROM t WHERE ? = 1", types.Int64},
+		{"INSERT INTO t (id, dt) VALUES (1, ?)", types.Date},
 	} {
-		_, err := bindIn(t, c.sql, cat, cat, c.param)
-		if got := reasonOf(err); got != c.want || (err == nil) != (c.want == reasons.Error{}) {
-			t.Errorf("bind %q with a parameter of %s: %v, want the reason %v", c.sql, c.param, err, c.want)
+		b, err := bindInBound(t, c.sql, cat, cat)
+		if err != nil {
+			t.Fatalf("bind %q: %v", c.sql, err)
+		}
+		if len(b.Params) != 1 || b.Params[0].Type.NonNull().Kind() != c.want {
+			t.Errorf("bind %q inferred %v, want %s", c.sql, b.Params, c.want)
 		}
 	}
 }

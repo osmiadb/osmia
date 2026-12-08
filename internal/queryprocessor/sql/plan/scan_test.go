@@ -54,27 +54,19 @@ func planOf(t *testing.T, tbl *catalog.Table, sql string, params []types.Value) 
 	return Build(boundOf(t, tbl, sql, params))
 }
 
-// boundOf returns the statement sql on the table public.t after bind, with
-// the kinds of the values params.
-func boundOf(t *testing.T, tbl *catalog.Table, sql string, params []types.Value) bind.Statement {
+// boundOf returns the statement sql on the table public.t after bind.
+func boundOf(t *testing.T, tbl *catalog.Table, sql string, _ []types.Value) bind.Statement {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	typs := make([]types.Type, len(params))
-	for i, v := range params {
-		var err error
-		if typs[i], err = types.TypeOf(v); err != nil {
-			t.Fatalf("the type of the parameter %d: %v", i+1, err)
-		}
-	}
 	c := oneTable{t: tbl}
-	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Params: typs})
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{})
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
-	return s
+	return s.Statement
 }
 
 // unlimited is the account of the evaluations of the tests, which never

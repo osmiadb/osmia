@@ -132,7 +132,7 @@ func TestUnnestAfterACommaGivesEachRowWithEachElement(t *testing.T) {
 					ordered: true,
 				},
 				{
-					sql:     "SELECT o.id, x FROM orders AS o, unnest(?) AS x WHERE x = o.id",
+					sql:     "SELECT o.id, x FROM orders AS o, unnest(CAST(? AS Array(INT64))) AS x WHERE x = o.id",
 					params:  []*osmiav1.Value{arrayValue(i(2), i(3), i(4))},
 					columns: cols("id", "INT64", "x", "INT64"),
 					want:    []*osmiav1.Row{values(i(2), i(2)), values(i(3), i(3))},

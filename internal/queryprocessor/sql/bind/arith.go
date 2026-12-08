@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/operators"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -455,6 +456,50 @@ func arithExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
 	return expect{}
 }
 
+// arithParamExpect returns what a '?' parameter operand of op expects when the
+// other operand has the type known (before '?' when knownFirst is true). It
+// returns a type only when the operator uniquely determines the complete type
+// of '?': DECIMAL arithmetic (whose result scale depends on the unknown scale
+// of '?') and ambiguous multi-form operators (such as TIMESTAMP - ? or
+// INT64 * ?) return an empty expect so bind rejects '?' with TYPE_MISMATCH.
+func arithParamExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
+	t := known.NonNull()
+	if t.Kind() == 0 || t.Kind() == types.Decimal {
+		return expect{}
+	}
+	if t.Kind() == types.Nominal {
+		if knownFirst && (op == syntax.OpAdd || op == syntax.OpSub) {
+			if base, ok := t.BaseType(); ok && base.Kind() == types.Timestamp {
+				return expect{t: types.Of(types.Interval)}
+			}
+		}
+		return expect{}
+	}
+	k := sqlType(t.Kind())
+	var match sqltypes.Type
+	count := 0
+	for _, f := range arithOperators[op].Forms() {
+		ts := f.Operands()
+		var cand sqltypes.Type
+		switch {
+		case knownFirst && ts[0] == k:
+			cand = ts[1]
+		case !knownFirst && ts[1] == k:
+			cand = ts[0]
+		default:
+			continue
+		}
+		if count == 0 || cand != match {
+			match = cand
+			count++
+		}
+	}
+	if count == 1 {
+		return expect{t: typeOf(match)}
+	}
+	return expect{}
+}
+
 // compileArith checks a chain of the arithmetic operators of one level,
 // such as a + b - c.
 func (b *binder) compileArith(e *syntax.Fold, sc *scope) (*Expr, error) {
@@ -467,11 +512,16 @@ func (b *binder) compileArith(e *syntax.Fold, sc *scope) (*Expr, error) {
 	for i, s := range e.Steps {
 		y := y0
 		if i > 0 || y == nil {
-			want := arithExpect(s.Op, typ, true)
-			if i == 0 && rank(e.First) == takesAll {
-				// Two literals keep the types of their forms, as the
-				// operands of a comparison do.
-				want = expect{}
+			var want expect
+			if rank(s.Y) == paramOnly {
+				want = arithParamExpect(s.Op, typ, true)
+			} else {
+				want = arithExpect(s.Op, typ, true)
+				if i == 0 && rank(e.First) == takesAll {
+					// Two literals keep the types of their forms, as the
+					// operands of a comparison do.
+					want = expect{}
+				}
 			}
 			if y, err = b.compileAs(s.Y, sc, want); err != nil {
 				return nil, err
@@ -485,19 +535,29 @@ func (b *binder) compileArith(e *syntax.Fold, sc *scope) (*Expr, error) {
 }
 
 // arithFirst checks the first operand of the chain e. When it is a literal
-// and the operand of the first step is not, as in 2 * qty, it checks that
-// operand first, returns it as y, and the literal expects its type.
+// or '?' and the operand of the first step has a lower rank (as in 2 * qty
+// or ? + 1), it checks that operand first, returns it as y, and the first
+// operand expects its inferred type.
 func (b *binder) arithFirst(e *syntax.Fold, sc *scope) (first, y *Expr, err error) {
 	s := e.Steps[0]
-	if rank(e.First) != takesAll || rank(s.Y) == takesAll {
+	r0, r1 := rank(e.First), rank(s.Y)
+	switch {
+	case r0 == paramOnly && r1 < paramOnly:
+		if y, err = b.compile(s.Y, sc); err != nil {
+			return nil, nil, err
+		}
+		first, err = b.compileAs(e.First, sc, arithParamExpect(s.Op, y.typ, false))
+		return first, y, err
+	case r0 == takesAll && r1 < takesAll:
+		if y, err = b.compile(s.Y, sc); err != nil {
+			return nil, nil, err
+		}
+		first, err = b.compileAs(e.First, sc, arithExpect(s.Op, y.typ, false))
+		return first, y, err
+	default:
 		first, err = b.compile(e.First, sc)
 		return first, nil, err
 	}
-	if y, err = b.compile(s.Y, sc); err != nil {
-		return nil, nil, err
-	}
-	first, err = b.compileAs(e.First, sc, arithExpect(s.Op, y.typ, false))
-	return first, y, err
 }
 
 // arithStep checks the step s of a chain, whose operand is y, where the
@@ -510,6 +570,37 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 		return foldStep{y: y, apply: func(types.Value, types.Value, *Env) (types.Value, error) { return types.Null(), nil }}, types.Type{}, nil
 	}
 	nullable := isNull(x) || isNull(y.typ) || x.Nullable() || y.typ.Nullable()
+	if x.Kind() == types.Nominal {
+		if (s.Op == syntax.OpAdd || s.Op == syntax.OpSub) && (isNull(y.typ) || y.typ.Kind() == types.Interval) {
+			if base, ok := x.BaseType(); ok && base.Kind() == types.Timestamp {
+				t := x.NonNull()
+				where := site{what: "the operator " + name, at: s.At, typ: t}
+				resType := t
+				if nullable {
+					resType, _ = types.NullableOf(t)
+				}
+				sign := int64(1)
+				if s.Op == syntax.OpSub {
+					sign = -1
+				}
+				kernel := moveTimestamp(sign)
+				return foldStep{y: y, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
+					if v.IsNull() || w.IsNull() {
+						return types.Null(), nil
+					}
+					r, f := kernel(v, w, where.typ)
+					if f != noFault {
+						return types.Value{}, where.err(f)
+					}
+					return r, nil
+				}}, resType, nil
+			}
+		}
+		return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y.typ))
+	}
+	if y.typ.Kind() == types.Nominal {
+		return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y.typ))
+	}
 	xt, yt, err := operandTypes(s, op, name, x, y.typ)
 	if err != nil {
 		return foldStep{}, types.Type{}, err
@@ -586,8 +677,14 @@ func operandTypes(s syntax.Step, op operators.Operator, name string, x, y types.
 // compileNeg checks the unary '-' of an expression other than a numeric
 // literal. It takes the operands of the forms of the operator, and is NULL
 // for NULL.
-func (b *binder) compileNeg(e *syntax.Unary, sc *scope) (*Expr, error) {
-	x, err := b.compile(e.X, sc)
+func (b *binder) compileNeg(e *syntax.Unary, sc *scope, want expect) (*Expr, error) {
+	var argWant expect
+	if rank(e.X) == paramOnly {
+		if w := want.t.NonNull(); w.Kind() == types.Int64 || w.Kind() == types.Float64 || w.Kind() == types.Interval {
+			argWant = expect{t: w}
+		}
+	}
+	x, err := b.compileAs(e.X, sc, argWant)
 	if err != nil {
 		return nil, err
 	}

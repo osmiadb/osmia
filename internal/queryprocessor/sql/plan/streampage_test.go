@@ -46,7 +46,7 @@ func streamPageOf(t *testing.T, tn tenant.ID, sql string) (*PagePlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Build(s).(*Select).Page, nil
+	return Build(s.Statement).(*Select).Page, nil
 }
 
 // A paginated SELECT of the events of a Stream reads them in the order of
@@ -208,7 +208,7 @@ func TestAReadOfScheduledEventsIsNotARowOfExplain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
-		pl := Build(s)
+		pl := Build(s.Statement)
 		var scheduled *StreamScan
 		for _, scan := range StreamScans(pl) {
 			if scan.Scheduled {

@@ -407,11 +407,11 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			}
 
 			// Different parameter type with same numeric value (INT64 vs UINT64) must mismatch.
-			outPT, resPT := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT id, ? FROM shared ORDER BY id", Params: []*osmiav1.Value{int64Value(10)}, PageSize: 1})
+			outPT, resPT := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT id, CAST(? AS INT64) FROM shared ORDER BY id", Params: []*osmiav1.Value{int64Value(10)}, PageSize: 1})
 			if outPT.code != 0 || resPT.GetNextPageToken() == "" {
 				t.Fatalf("param type query page 1 failed: %+v", outPT)
 			}
-			outPTBad, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT id, ? FROM shared ORDER BY id", Params: []*osmiav1.Value{uint64Value(10)}, PageSize: 1, PageToken: resPT.GetNextPageToken()})
+			outPTBad, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT id, CAST(? AS UINT64) FROM shared ORDER BY id", Params: []*osmiav1.Value{uint64Value(10)}, PageSize: 1, PageToken: resPT.GetNextPageToken()})
 			if outPTBad.reason != "INVALID_VALUE" {
 				t.Errorf("different param type: got %+v, want INVALID_VALUE", outPTBad)
 			}

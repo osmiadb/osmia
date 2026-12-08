@@ -560,23 +560,15 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten string, steps []rangegen.Pla
 			t.Fatalf("direct parse %q: %v", st.Spec.SQL, parseErr)
 		}
 		params := toTypesValues(t, st.Spec.Params)
-		typs := make([]types.Type, len(params))
-		for j, v := range params {
-			ty, err := types.TypeOf(v)
-			if err != nil {
-				t.Fatalf("TypeOf(%v): %v", v, err)
-			}
-			typs[j] = ty
-		}
 		isLast := i == len(steps)-1
 		paginated := isLast && pageReq != nil && pageReq.PageSize > 0
 		reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 		cat := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-		bound, err := bind.Bind(parsed, cat, bind.Request{Params: typs, Tenant: tx.Tenant(), Paginated: paginated})
+		bound, err := bind.Bind(parsed, cat, bind.Request{Tenant: tx.Tenant(), Paginated: paginated})
 		if err != nil {
 			t.Fatalf("direct bind %q: %v", st.Spec.SQL, err)
 		}
-		p := plan.Build(bound)
+		p := plan.Build(bound.Statement)
 		var pr exec.PageRequest
 		if paginated {
 			pr = exec.PageRequest{
@@ -613,7 +605,7 @@ func (e *testNodeEnv) checkDirectConflict(t *testing.T, ten string, txA *txn.Tx,
 		if err != nil {
 			t.Fatalf("direct TxB bind %q: %v", sql, err)
 		}
-		if _, err := exec.Execute(txB, acct, plan.Build(bound), nil, directExecLeader{}); err != nil {
+		if _, err := exec.Execute(txB, acct, plan.Build(bound.Statement), nil, directExecLeader{}); err != nil {
 			t.Fatalf("direct TxB exec %q: %v", sql, err)
 		}
 	}

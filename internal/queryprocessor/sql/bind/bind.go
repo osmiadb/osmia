@@ -10,9 +10,9 @@
 // access limits the rows of a table with a tenant column to that tenant.
 //
 // The result holds no value of a parameter. It depends on the text of the
-// statement, the catalog, the tenant ID of the transaction, and the types
-// that the values of the parameters give, so the same statement with other
-// values of the same types binds to the same result.
+// statement, the catalog, and the tenant ID of the transaction, and infers
+// the complete static type of every '?' parameter solely from SQL and schema
+// context.
 //
 // An expression after bind evaluates for a row in an Env: the values of the
 // parameters, the transaction time, and the source of the UUIDs of one run
@@ -110,15 +110,6 @@ type Catalog struct {
 
 // Request is what the request of a statement gives to bind.
 type Request struct {
-	// Params holds the type that the value of each parameter gives, from
-	// types.TypeOf, in the order of the parameters. The zero Type is the
-	// type of NULL. Where a parameter takes the place of a column, the
-	// column takes it when each part of its type that the value gives has
-	// the kind of the column: the parts that the value does not give, and
-	// the arguments of DECIMAL and TIMESTAMP, come from the column, and the
-	// write checks the value against the type of the column. Where no
-	// column is, as an item of a SELECT, the value gives the whole type.
-	Params []types.Type
 	// Tenant is the tenant ID of the transaction, or the zero ID when it
 	// has none.
 	Tenant tenant.ID
@@ -329,11 +320,24 @@ func (*Nothing) bound()       {}
 
 // binder binds one statement.
 type binder struct {
-	catalog Catalog
-	params  []types.Type
+	catalog   Catalog
+	params    []ParamSpec
 	tenant    tenant.ID
 	query     bool
 	paginated bool
+	// returning is true while binding a RETURNING list, which has no UNION.
+	returning bool
+	// deferred holds bare '?' SELECT items keyed by query level until
+	// bindUnion resolves or rejects them.
+	deferred map[*level][]deferredParam
+	// insertLevel and insertSelects record the top-level INSERT ... SELECT
+	// query so standalone FROM unnest(...) with omitted column types can
+	// reverse-infer column types from target columns.
+	insertLevel   *level
+	insertSelects []*syntax.Select
+	// inTargets maps a subquery level of X IN (<query>) to the static type
+	// of X when X was compiled before the subquery.
+	inTargets map[*level]types.Type
 	// subqueries holds the subqueries of the statement so far, and paths
 	// its paths.
 	subqueries []*Subquery
@@ -349,21 +353,32 @@ type binder struct {
 	observe func(e syntax.Expr, x *Expr)
 }
 
-// Bind binds the statement p in the catalog c, with the request req. req
-// gives a type for each parameter of p. A statement of a kind that this
-// server does not run fails with UNIMPLEMENTED.
-func Bind(p *syntax.Parsed, c Catalog, req Request) (Statement, error) {
+// Bind binds the statement p in the catalog c, with the request req, and
+// returns the bound statement together with the statically inferred parameter
+// specifications. A statement of a kind that this server does not run fails
+// with UNIMPLEMENTED.
+func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 	if req.Paginated {
 		inner := p.Statement
 		if ex, ok := inner.(*syntax.Explain); ok {
 			inner = ex.Statement
 		}
 		if _, ok := inner.(*syntax.Query); !ok {
-			return nil, dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
+			return Bound{}, dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
 		}
 	}
-	b := &binder{catalog: c, params: req.Params, tenant: req.Tenant, query: req.Query, paginated: req.Paginated}
-	return b.statement(p.Statement)
+	b := &binder{
+		catalog:   c,
+		params:    make([]ParamSpec, p.Params),
+		tenant:    req.Tenant,
+		query:     req.Query,
+		paginated: req.Paginated,
+	}
+	st, err := b.statement(p.Statement)
+	if err != nil {
+		return Bound{}, err
+	}
+	return Bound{Statement: st, Params: b.params}, nil
 }
 
 // statement binds the statement s with the function of its kind, and gives

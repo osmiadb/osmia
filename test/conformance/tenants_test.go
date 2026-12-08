@@ -418,7 +418,7 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 				t.Errorf("the UPDATE of the tenant %s has the count %d, want 2", a, res[0].GetCount())
 			}
 
-			cl.batchIn(t, b, sqlStep("PURGE TENANT ?", uuidValue(b)))
+			cl.batchIn(t, b, sqlStep("PURGE TENANT CAST(? AS UUID)", uuidValue(b)))
 			cl.checkQueryIn(t, "", "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)
 			cl.batchIn(t, upperA, sqlStep("PURGE TENANT '"+upperA+"'"))
 			cl.checkQueryIn(t, "", "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)

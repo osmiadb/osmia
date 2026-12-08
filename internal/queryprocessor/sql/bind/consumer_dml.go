@@ -45,7 +45,7 @@ func (b *binder) bindSettle(s *syntax.Settle) (Statement, error) {
 		if p.expr == nil {
 			continue
 		}
-		x, err := b.compile(p.expr, &scope{})
+		x, err := b.compileForParam(p.expr, &scope{}, types.Of(p.kind))
 		if err != nil {
 			return nil, err
 		}

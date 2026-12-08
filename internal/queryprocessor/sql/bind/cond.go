@@ -29,7 +29,7 @@ import (
 // conditional returns the check of the conditional expression that SQL
 // writes as a call of the function name: COALESCE or NULLIF. It returns nil
 // for another name.
-func conditional(name string) func(b *binder, e *syntax.Call, sc *scope) (*Expr, error) {
+func conditional(name string) func(b *binder, e *syntax.Call, sc *scope, want expect) (*Expr, error) {
 	switch name {
 	case "coalesce":
 		return compileCoalesce
@@ -40,20 +40,32 @@ func conditional(name string) func(b *binder, e *syntax.Call, sc *scope) (*Expr,
 }
 
 // compileAlike checks the expressions es in the scope sc: a group of values
-// of one type. It checks first the members with a type of their own, then
-// the TIMESTAMP literals, and then the other literals, which expect the type
-// of the members before them, as the operand of a comparison of the lower
-// rank expects the type of the other. A number for a DECIMAL keeps its own
-// digits. The expressions keep the order of es.
+// of one type in a comparison context (BETWEEN, IN, CASE operand).
 func (b *binder) compileAlike(es []syntax.Expr, sc *scope) ([]*Expr, error) {
+	return b.compileAlikeWith(es, sc, true, expect{})
+}
+
+// compileAlikeWith checks es in rank order (ownType, zoneOnly, takesAll,
+// paramOnly). Non-parameter literals keep compare: true so DECIMAL literals
+// retain their own digits; '?' parameters use paramCompare, falling back to
+// fallback when no other member fixes a type.
+func (b *binder) compileAlikeWith(es []syntax.Expr, sc *scope, paramCompare bool, fallback expect) ([]*Expr, error) {
 	xs := make([]*Expr, len(es))
 	var want types.Type
-	for _, r := range []int{ownType, zoneOnly, takesAll} {
+	for _, r := range []int{ownType, zoneOnly, takesAll, paramOnly} {
+		w := expect{t: want, compare: true}
+		if r == paramOnly {
+			if isNull(want) && fallback.t.NonNull().Complete() {
+				w = fallback
+			} else {
+				w = expect{t: want, compare: paramCompare}
+			}
+		}
 		for i, e := range es {
 			if rank(e) != r {
 				continue
 			}
-			x, err := b.compileAs(e, sc, expect{t: want, compare: true})
+			x, err := b.compileAs(e, sc, w)
 			if err != nil {
 				return nil, err
 			}
@@ -118,12 +130,12 @@ func isNullable(t types.Type) bool { return t.Nullable() || isNull(t) }
 // then each WHEN in order up to the first that matches, and then only the
 // value of that branch, or of ELSE when none matches. Without ELSE, the
 // value is then NULL.
-func (b *binder) compileCase(e *syntax.Case, sc *scope) (*Expr, error) {
+func (b *binder) compileCase(e *syntax.Case, sc *scope, want expect) (*Expr, error) {
 	var operand *Expr
 	whens := make([]*Expr, len(e.Whens))
 	if e.Operand == nil {
 		for i, w := range e.Whens {
-			x, err := b.compile(w.Cond, sc)
+			x, err := b.compileAs(w.Cond, sc, expect{t: types.Of(types.Bool)})
 			if err != nil {
 				return nil, err
 			}
@@ -153,7 +165,7 @@ func (b *binder) compileCase(e *syntax.Case, sc *scope) (*Expr, error) {
 	if e.Else != nil {
 		es = append(es, e.Else)
 	}
-	values, err := b.compileAlike(es, sc)
+	values, err := b.compileAlikeWith(es, sc, want.compare, want)
 	if err != nil {
 		return nil, err
 	}
@@ -208,11 +220,11 @@ func (b *binder) compileCase(e *syntax.Case, sc *scope) (*Expr, error) {
 // arguments. It evaluates them from the left, and returns the first that is
 // not NULL, or NULL when each is. Its value is NULL only when each argument
 // can be.
-func compileCoalesce(b *binder, e *syntax.Call, sc *scope) (*Expr, error) {
+func compileCoalesce(b *binder, e *syntax.Call, sc *scope, want expect) (*Expr, error) {
 	if len(e.Args) == 0 {
 		return nil, countError("coalesce", 0, "1 or more", e.Pos())
 	}
-	xs, err := b.compileAlike(e.Args, sc)
+	xs, err := b.compileAlikeWith(e.Args, sc, want.compare, want)
 	if err != nil {
 		return nil, err
 	}
@@ -240,13 +252,24 @@ func compileCoalesce(b *binder, e *syntax.Call, sc *scope) (*Expr, error) {
 
 // compileNullif checks NULLIF(a, b). It evaluates a and b, and returns NULL
 // when a = b is TRUE, and a otherwise. a and b compare as the operands of =.
-func compileNullif(b *binder, e *syntax.Call, sc *scope) (*Expr, error) {
+func compileNullif(b *binder, e *syntax.Call, sc *scope, want expect) (*Expr, error) {
 	if len(e.Args) != 2 {
 		return nil, countError("nullif", len(e.Args), "2", e.Pos())
 	}
-	x, y, err := b.operands(e.Args[0], e.Args[1], sc)
-	if err != nil {
-		return nil, err
+	var x, y *Expr
+	var err error
+	if rank(e.Args[0]) == paramOnly && rank(e.Args[1]) == paramOnly && want.t.NonNull().Complete() {
+		if x, err = b.compileAs(e.Args[0], sc, want); err != nil {
+			return nil, err
+		}
+		if y, err = b.compileAs(e.Args[1], sc, expect{t: want.t, compare: true}); err != nil {
+			return nil, err
+		}
+	} else {
+		x, y, err = b.operands(e.Args[0], e.Args[1], sc)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := checkAlike([]*Expr{x, y}, e.Args, "nullif", false); err != nil {
 		return nil, err
@@ -406,7 +429,7 @@ func (b *binder) compileLike(e *syntax.Like, sc *scope) (*Expr, error) {
 	xs := make([]*Expr, len(es))
 	nullable := false
 	for i, s := range es {
-		x, err := b.compile(s, sc)
+		x, err := b.compileAs(s, sc, expect{t: types.Of(types.String)})
 		if err != nil {
 			return nil, err
 		}
@@ -457,26 +480,43 @@ func (b *binder) compileLike(e *syntax.Like, sc *scope) (*Expr, error) {
 // joins them from the left. Each value that it joins is a value that the
 // expression computes, and fails with SIZE_LIMIT_EXCEEDED over the limit,
 // before the chain builds it.
-func (b *binder) compileConcat(e *syntax.Chain, sc *scope) (*Expr, error) {
+func (b *binder) compileConcat(e *syntax.Chain, sc *scope, want expect) (*Expr, error) {
 	terms := make([]*Expr, len(e.Terms))
 	var typ types.Type
+	for _, r := range []int{ownType, zoneOnly, takesAll, paramOnly} {
+		w := expect{}
+		if r == paramOnly {
+			t := typ
+			if isNull(t) {
+				if wt := want.t.NonNull(); wt.Kind() == types.String || wt.Kind() == types.Bytes {
+					t = wt
+				}
+			}
+			w = expect{t: t}
+		}
+		for i, t := range e.Terms {
+			if rank(t) != r {
+				continue
+			}
+			x, err := b.compileAs(t, sc, w)
+			if err != nil {
+				return nil, err
+			}
+			switch k := x.typ.Kind(); {
+			case isNull(x.typ):
+			case k != types.String && k != types.Bytes:
+				return nil, mismatch(t.Pos(), fmt.Sprintf("the operator || takes STRING or BYTES, and its operand %d has the type %s", i+1, x.typ))
+			case isNull(typ):
+				typ = types.Of(k)
+			case k != typ.Kind():
+				return nil, mismatch(t.Pos(), fmt.Sprintf("the operator || takes operands of one type, and its operands have the types %s and %s", typ, x.typ))
+			}
+			terms[i] = x
+		}
+	}
 	nullable := false
-	for i, t := range e.Terms {
-		x, err := b.compile(t, sc)
-		if err != nil {
-			return nil, err
-		}
-		switch k := x.typ.Kind(); {
-		case isNull(x.typ):
-		case k != types.String && k != types.Bytes:
-			return nil, mismatch(t.Pos(), fmt.Sprintf("the operator || takes STRING or BYTES, and its operand %d has the type %s", i+1, x.typ))
-		case isNull(typ):
-			typ = types.Of(k)
-		case k != typ.Kind():
-			return nil, mismatch(t.Pos(), fmt.Sprintf("the operator || takes operands of one type, and its operands have the types %s and %s", typ, x.typ))
-		}
+	for _, x := range terms {
 		nullable = nullable || isNullable(x.typ)
-		terms[i] = x
 	}
 	if !isNull(typ) {
 		typ = scalar(typ.Kind(), nullable)

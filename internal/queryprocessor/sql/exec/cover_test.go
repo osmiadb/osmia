@@ -84,26 +84,19 @@ type coverRun struct {
 	tbl *catalog.Table
 }
 
-// plan returns the plan of sql with the kinds of the values params.
-func (c coverRun) plan(sql string, params []types.Value) plan.Plan {
+// plan returns the plan of sql.
+func (c coverRun) plan(sql string, _ []types.Value) plan.Plan {
 	c.t.Helper()
 	parsed, perr := syntax.Parse(sql)
 	if perr != nil {
 		c.t.Fatalf("parse %q: %v", sql, perr)
 	}
-	typs := make([]types.Type, len(params))
-	for i, v := range params {
-		var err error
-		if typs[i], err = types.TypeOf(v); err != nil {
-			c.t.Fatalf("the type of the parameter %d of %q: %v", i+1, sql, err)
-		}
-	}
 	cat := oneTable{t: c.tbl}
-	s, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Params: typs, Tenant: c.tx.tenant})
+	s, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Tenant: c.tx.tenant})
 	if err != nil {
 		c.t.Fatalf("bind %q: %v", sql, err)
 	}
-	return plan.Build(s)
+	return plan.Build(s.Statement)
 }
 
 // run runs the plan p with the values params, and returns its result and the

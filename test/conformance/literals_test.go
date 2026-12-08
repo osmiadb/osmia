@@ -187,7 +187,7 @@ func TestTheRangeOfIntervalHoldsBothEnds(t *testing.T) {
 				values(intervalValue(-315576000000, 0)), values(intervalValue(-315575913600, 0)),
 				values(intervalValue(315575913600, 0)), values(intervalValue(315576000000, 0)),
 			}, true)
-			cl.checkBoth(t, "SELECT INTERVAL '3652500 days' AS a, CAST('-315576000000 seconds' AS INTERVAL) AS b, ? AS c", []*osmiav1.Value{intervalValue(-315575999999, -999999000)},
+			cl.checkBoth(t, "SELECT INTERVAL '3652500 days' AS a, CAST('-315576000000 seconds' AS INTERVAL) AS b, CAST(? AS INTERVAL) AS c", []*osmiav1.Value{intervalValue(-315575999999, -999999000)},
 				[]*osmiav1.Column{{Name: "a", Type: "INTERVAL"}, {Name: "b", Type: "INTERVAL"}, {Name: "c", Type: "INTERVAL"}},
 				[]*osmiav1.Row{values(intervalValue(315576000000, 0), intervalValue(-315576000000, 0), intervalValue(-315575999999, -999999000))}, true)
 			outOfRange := failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}

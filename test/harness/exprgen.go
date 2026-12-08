@@ -426,6 +426,21 @@ var paramColumns = map[gkind]string{
 	gInt: "i", gUint: "u", gFloat: "f", gStr: "s", gBytes: "y", gTs: "ts", gDate: "dt", gIv: "iv", gJSON: "j",
 }
 
+// paramSQLTypes maps each generated parameter kind to its explicit SQL type
+// for CAST(? AS <type>), so random expressions remain statically typed.
+var paramSQLTypes = map[gkind]string{
+	gBool:  "BOOL",
+	gInt:   "INT64",
+	gUint:  "UINT64",
+	gFloat: "FLOAT64",
+	gStr:   "STRING",
+	gBytes: "BYTES",
+	gTs:    "TIMESTAMP",
+	gDate:  "DATE",
+	gIv:    "INTERVAL",
+	gJSON:  "JSON",
+}
+
 // param returns a parameter of the kind k, which is not NULL, and adds its
 // value to the parameters.
 func (g *exprGen) param(k gkind) string {
@@ -445,7 +460,7 @@ func (g *exprGen) param(k gkind) string {
 		}
 	}
 	g.params = append(g.params, v)
-	return "?"
+	return "CAST(? AS " + paramSQLTypes[k] + ")"
 }
 
 // column returns an expression for the column c of exTable in an INSERT or

@@ -192,8 +192,8 @@ func TestCastWritesFloat64InTheTextOfRFC8785(t *testing.T) {
 			// back adds the CAST of f to STRING, whose value is text, and
 			// the CAST of that text back to FLOAT64.
 			back := func(sel *selection, f float64, text string) {
-				sel.add("CAST(? AS STRING)", "STRING", stringValue(text), float64Value(f))
-				sel.add("CAST(CAST(? AS STRING) AS FLOAT64)", "FLOAT64", float64Value(f+0), float64Value(f))
+				sel.add("CAST(CAST(? AS FLOAT64) AS STRING)", "STRING", stringValue(text), float64Value(f))
+				sel.add("CAST(CAST(CAST(? AS FLOAT64) AS STRING) AS FLOAT64)", "FLOAT64", float64Value(f+0), float64Value(f))
 			}
 			var samples selection
 			var notNumbers []float64
@@ -207,7 +207,7 @@ func TestCastWritesFloat64InTheTextOfRFC8785(t *testing.T) {
 			}
 			samples.check(t, cl)
 			for _, f := range notNumbers {
-				cl.fails(t, outOfRange, sqlStep("SELECT CAST(? AS STRING) AS v", float64Value(f)))
+				cl.fails(t, outOfRange, sqlStep("SELECT CAST(CAST(? AS FLOAT64) AS STRING) AS v", float64Value(f)))
 			}
 
 			// The first lines of the ES6 number test set: each line is the
@@ -222,7 +222,7 @@ func TestCastWritesFloat64InTheTextOfRFC8785(t *testing.T) {
 			}
 			var es6 selection
 			for _, f := range doubles {
-				es6.items = append(es6.items, "CAST(? AS STRING) AS v"+strconv.Itoa(len(es6.items)))
+				es6.items = append(es6.items, "CAST(CAST(? AS FLOAT64) AS STRING) AS v"+strconv.Itoa(len(es6.items)))
 				es6.params = append(es6.params, float64Value(f))
 			}
 			res := cl.batch(t, sqlStep("SELECT "+strings.Join(es6.items, ", "), es6.params...))
@@ -232,7 +232,7 @@ func TestCastWritesFloat64InTheTextOfRFC8785(t *testing.T) {
 			for i, f := range doubles {
 				text := texts[i].GetStringValue()
 				h.Write([]byte(strconv.FormatUint(math.Float64bits(f), 16) + "," + text + "\n"))
-				check.add("CAST(? AS FLOAT64)", "FLOAT64", float64Value(f+0), stringValue(text))
+				check.add("CAST(CAST(? AS STRING) AS FLOAT64)", "FLOAT64", float64Value(f+0), stringValue(text))
 			}
 			want := ""
 			for _, line := range vectorLines(t, append(dir, "es6-sha256.txt")...) {
@@ -271,8 +271,8 @@ func TestCastWritesBytesInJSONInTheBase64OfRFC4648(t *testing.T) {
 					t.Fatalf("the bytes of %q: %v", line, err)
 				}
 				doc := `{"b":"` + fields[2] + `"}`
-				sel.add("CAST(STRUCT(? AS b) AS JSON)", "JSON", jsonValue(doc), bytesValue(b...))
-				sel.add("CAST(CAST(? AS JSON) AS Struct(b BYTES))", "Struct(b BYTES)", structValue(bytesValue(b...)), stringValue(doc))
+				sel.add("CAST(STRUCT(CAST(? AS BYTES) AS b) AS JSON)", "JSON", jsonValue(doc), bytesValue(b...))
+				sel.add("CAST(CAST(CAST(? AS STRING) AS JSON) AS Struct(b BYTES))", "Struct(b BYTES)", structValue(bytesValue(b...)), stringValue(doc))
 				if url := strings.NewReplacer("+", "-", "/", "_").Replace(fields[2]); url != fields[2] {
 					refused = append(refused, url)
 				}
@@ -285,7 +285,7 @@ func TestCastWritesBytesInJSONInTheBase64OfRFC4648(t *testing.T) {
 			}
 			sel.check(t, cl)
 			for _, text := range refused {
-				cl.fails(t, invalidValue, sqlStep("SELECT CAST(CAST(? AS JSON) AS Struct(b BYTES)) AS v", stringValue(`{"b":"`+text+`"}`)))
+				cl.fails(t, invalidValue, sqlStep("SELECT CAST(CAST(CAST(? AS STRING) AS JSON) AS Struct(b BYTES)) AS v", stringValue(`{"b":"`+text+`"}`)))
 			}
 		},
 	}, nil)
@@ -331,14 +331,14 @@ func TestCastToJSONFollowsJSONTestSuite(t *testing.T) {
 					refused = append(refused, doc)
 					continue
 				}
-				accepted.add("CAST(CAST(? AS JSON) AS STRING)", "STRING", stringValue(textForm(t, name, doc)), bytesValue(doc...))
+				accepted.add("CAST(CAST(CAST(? AS BYTES) AS JSON) AS STRING)", "STRING", stringValue(textForm(t, name, doc)), bytesValue(doc...))
 			}
 			if len(accepted.items)+len(refused) < 300 {
 				t.Fatalf("%s has %d files, want the whole suite", dir, len(accepted.items)+len(refused))
 			}
 			accepted.check(t, cl)
 			for _, doc := range refused {
-				cl.fails(t, invalidValue, sqlStep("SELECT CAST(? AS JSON) AS v", bytesValue(doc...)))
+				cl.fails(t, invalidValue, sqlStep("SELECT CAST(CAST(? AS BYTES) AS JSON) AS v", bytesValue(doc...)))
 			}
 		},
 	}, nil)

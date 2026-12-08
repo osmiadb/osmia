@@ -173,25 +173,18 @@ func randomColRows(r *rand.Rand, n int, span int64) [][]types.Value {
 
 // bindPlan returns the plan of the statement sql over the table tbl, with
 // the parameters params.
-func bindPlan(t *testing.T, tbl *catalog.Table, sql string, params ...types.Value) plan.Plan {
+func bindPlan(t *testing.T, tbl *catalog.Table, sql string, _ ...types.Value) plan.Plan {
 	t.Helper()
 	parsed, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	typs := make([]types.Type, len(params))
-	for i, v := range params {
-		var err error
-		if typs[i], err = types.TypeOf(v); err != nil {
-			t.Fatal(err)
-		}
-	}
 	c := oneTable{t: tbl}
-	s, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Params: typs})
+	s, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{})
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
-	return plan.Build(s)
+	return plan.Build(s.Statement)
 }
 
 // statementAcct returns the account of a statement of a test.

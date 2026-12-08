@@ -281,19 +281,12 @@ func compilePaginated(t *testing.T, tbl *catalog.Table, sql string, params []typ
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	typs := make([]types.Type, len(params))
-	for i, v := range params {
-		var err error
-		if typs[i], err = types.TypeOf(v); err != nil {
-			t.Fatalf("param type %d: %v", i, err)
-		}
-	}
 	c := oneTable{t: tbl}
-	bound, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Params: typs, Paginated: true})
+	bound, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Paginated: true})
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
-	p := plan.Build(bound)
+	p := plan.Build(bound.Statement)
 	fp := QueryFingerprint(sql, parsed, params, tenant.ID{})
 	return p, fp
 }
@@ -322,7 +315,7 @@ func makeAllTypesOrder(t *testing.T, ts []types.Type) []bind.SortKey {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return bound.(*bind.Select).Order
+	return bound.Statement.(*bind.Select).Order
 }
 
 func TestPageTokenRoundTripAllOrderedTypes(t *testing.T) {

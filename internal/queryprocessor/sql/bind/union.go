@@ -36,25 +36,103 @@ type Union struct {
 // value converts to the type of another part. A literal in a part after the
 // first is the literal of the type of the column of the first part, as a
 // literal is where the clause expects a type.
+func (b *binder) takeDeferred(lv *level) []deferredParam {
+	if b.deferred == nil || lv == nil {
+		return nil
+	}
+	ds := b.deferred[lv]
+	delete(b.deferred, lv)
+	return ds
+}
+
 func (b *binder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) error {
+	firstDeferred := b.takeDeferred(sc.level)
 	if len(q.Selects) == 1 {
+		if len(firstDeferred) > 0 {
+			return mismatch(firstDeferred[0].param.Pos(), "the parameter ? has no type from its static context; write CAST(? AS <type>)")
+		}
 		return nil
 	}
 	first := sel.query
 	cols := first.Columns
-	nullable := make([]bool, len(cols))
-	for j, c := range cols {
-		nullable[j] = c.Type.Nullable()
-	}
+	parts := make([]selectPart, len(q.Selects))
+	parts[0] = *sel
+	partDeferred := make([][]deferredParam, len(q.Selects))
+	partDeferred[0] = firstDeferred
 	for i, s := range q.Selects[1:] {
 		part, err := b.bindSelectPart(s, sc.sibling())
 		if err != nil {
 			return err
 		}
+		partDeferred[i+1] = b.takeDeferred(sc.level)
 		p := part.query
 		if len(p.Columns) != len(cols) {
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the SELECT after the UNION at the offset %d has %d columns, and the first SELECT has %d; each SELECT of a UNION gives the same number of columns", q.Unions[i].At, len(p.Columns), len(cols)))
 		}
+		parts[i+1] = part
+	}
+	// Resolve any deferred bare '?' items across all UNION parts bidirectionally.
+	for j := range cols {
+		var colType types.Type
+		for k := range parts {
+			if t := parts[k].query.Columns[j].Type; !isNull(t) {
+				colType = t
+				break
+			}
+		}
+		for k, ds := range partDeferred {
+			for _, dp := range ds {
+				if dp.col != j {
+					continue
+				}
+				if isNull(colType) {
+					return mismatch(dp.param.Pos(), "the parameter ? has no type from its static context; write CAST(? AS <type>)")
+				}
+				x, err := b.compileParam(dp.param, expect{t: colType})
+				if err != nil {
+					return err
+				}
+				parts[k].query.Items[j] = x
+				parts[k].query.Columns[j].Type = x.typ
+			}
+		}
+	}
+	// If column j of part 0 is a literal or generator (such as uuidv7()/NOW())
+	// and a later part gives a non-literal nominal or specific type, retype
+	// part 0's item to that type so UNION is bidirectional for literals too.
+	for j := range cols {
+		expr0 := selectItemExpr(q.Selects[0], j)
+		if expr0 == nil || !isLiteral(expr0) {
+			continue
+		}
+		for k := 1; k < len(parts); k++ {
+			t := parts[k].query.Columns[j].Type
+			if isNull(t) {
+				continue
+			}
+			if exprK := selectItemExpr(q.Selects[k], j); exprK != nil && isLiteral(exprK) {
+				continue
+			}
+			if !cols[j].Type.NonNull().Equal(t.NonNull()) {
+				x, err := b.compileAs(expr0, parts[0].sc, expect{t: t.NonNull()})
+				if err != nil {
+					return err
+				}
+				if x.typ.NonNull().Equal(t.NonNull()) {
+					first.Items[j] = x
+					cols[j].Type = x.typ
+				}
+			}
+			break
+		}
+	}
+	nullable := make([]bool, len(cols))
+	for j, c := range cols {
+		nullable[j] = c.Type.Nullable()
+	}
+	for i, s := range q.Selects[1:] {
+		part := parts[i+1]
+		p := part.query
 		for j := range cols {
 			if err := b.unionColumn(s, part, j, cols[j].Type); err != nil {
 				return err
@@ -75,6 +153,20 @@ func (b *binder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) error {
 	return nil
 }
 
+// selectItemExpr returns the syntax expression for column j of s when no '*'
+// precedes it, or nil otherwise.
+func selectItemExpr(s *syntax.Select, j int) syntax.Expr {
+	for k := 0; k <= j && k < len(s.Items); k++ {
+		if s.Items[k].Star {
+			return nil
+		}
+		if k == j {
+			return s.Items[k].Expr
+		}
+	}
+	return nil
+}
+
 // unionColumn checks the column j of the SELECT part part, whose syntax is
 // s, against the type t of the column of the first part. A literal of
 // another type becomes a literal of t.
@@ -84,17 +176,7 @@ func (b *binder) unionColumn(s *syntax.Select, part selectPart, j int, t types.T
 	if got.NonNull().Equal(t.NonNull()) {
 		return nil
 	}
-	// Each item that is no '*' gives one column, so the item of the column
-	// is at j while no '*' comes before it.
-	var expr syntax.Expr
-	for k := 0; k <= j && k < len(s.Items); k++ {
-		if s.Items[k].Star {
-			break
-		}
-		if k == j {
-			expr = s.Items[k].Expr
-		}
-	}
+	expr := selectItemExpr(s, j)
 	if expr != nil && isLiteral(expr) {
 		x, err := b.compileAs(expr, part.sc, expect{t: t.NonNull()})
 		if err != nil {
@@ -112,12 +194,19 @@ func (b *binder) unionColumn(s *syntax.Select, part selectPart, j int, t types.T
 	return mismatch(at, fmt.Sprintf("UNION joins the column %d of the type %s to a column of the type %s; write CAST to give the columns one type", j+1, got, t))
 }
 
-// isLiteral reports whether e is a literal: a constant, a typed literal,
-// or a negative number.
+// isLiteral reports whether e is a literal or a zero-argument generator
+// (uuidv7, uuidv4, NOW) that adopts a contextual type.
 func isLiteral(e syntax.Expr) bool {
 	switch e := e.(type) {
 	case *syntax.Literal, *syntax.TypedLiteral:
 		return true
+	case *syntax.Call:
+		if !e.Star && !e.Distinct && len(e.Args) == 0 {
+			switch lowerASCII(e.Name.Name) {
+			case "uuidv7", "uuidv4", "now":
+				return true
+			}
+		}
 	case *syntax.Unary:
 		_, ok := negativeNumber(e)
 		return ok

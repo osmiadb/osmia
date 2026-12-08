@@ -72,8 +72,8 @@ func TestStringAndByteFunctions(t *testing.T) {
 				{"substring(n, 1)", "Nullable(STRING)", null},
 			})
 			check("", []*osmiav1.Value{stringValue("日本語"), int64Value(2), null}, []item{
-				{"char_length(?)", "INT64", int64Value(3)},
-				{"substring('日本語', ?)", "STRING", stringValue("本語")},
+				{"char_length(?)", "Nullable(INT64)", int64Value(3)},
+				{"substring('日本語', ?)", "Nullable(STRING)", stringValue("本語")},
 				{"substring('abc', 1, ?)", "Nullable(STRING)", null},
 			})
 			check("", nil, []item{
@@ -163,7 +163,7 @@ func TestACaseMappingOverTheComputedValueLimitFails(t *testing.T) {
 			pad := maxStr - 3*k
 			lowerArg := strings.Repeat("\u023a", k) + strings.Repeat("A", pad)
 			upperArg := strings.Repeat("\u0250", k) + strings.Repeat("a", pad)
-			size := []*osmiav1.Column{{Name: "n", Type: "INT64"}}
+			size := []*osmiav1.Column{{Name: "n", Type: "Nullable(INT64)"}}
 			want := []*osmiav1.Row{values(int64Value(int64(3*k + pad)))}
 			cl.checkBoth(t, "SELECT byte_length(lower(?)) AS n", []*osmiav1.Value{stringValue(lowerArg)}, size, want, true)
 			cl.checkBoth(t, "SELECT byte_length(upper(?)) AS n", []*osmiav1.Value{stringValue(upperArg)}, size, want, true)

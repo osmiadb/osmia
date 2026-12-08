@@ -109,18 +109,13 @@ func (r *listed) Keep(q *Subquery, build func(hold func(size int) error) (any, e
 	return v, err
 }
 
-// inWith evaluates the item of the SELECT sql, which has one parameter of
-// the type of x, with the value x, and with the rows rows for each
-// subquery, in an Env whose account is w. It returns the value, and the
-// runner.
+// inWith evaluates the item of the SELECT sql, which has one parameter
+// with the value x, and with the rows rows for each subquery, in an Env
+// whose account is w. It returns the value, and the runner.
 func inWith(t *testing.T, sql string, x types.Value, rows [][]types.Value, w Work) (types.Value, *listed, error) {
 	t.Helper()
-	typ, err := types.TypeOf(x)
-	if err != nil {
-		t.Fatal(err)
-	}
 	c := twoTables(t)
-	s, err := bindIn(t, sql, c, c, typ)
+	s, err := bindIn(t, sql, c, c)
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}

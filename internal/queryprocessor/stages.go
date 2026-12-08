@@ -24,23 +24,24 @@ type statementTx interface {
 	SnapshotCatalog() catalog.Reader
 }
 
-// prepare binds the parsed statement in the catalog of tx, with the tenant
-// ID of tx and the types that the values params give, and returns its plan.
-// query is true when running via Query RPC, false for ExecuteTx and
-// Transaction. It fails with TYPE_MISMATCH when the elements of an Array or the
-// entries of a Map in a value have different types.
+// prepare binds the parsed statement in the catalog of tx using only static
+// SQL and schema context, validates params against the inferred parameter
+// specifications, and returns its plan. query is true when running via Query
+// RPC, false for ExecuteTx and Transaction.
 func prepare(tx statementTx, parsed *syntax.Parsed, params []types.Value, query bool) (plan.Plan, error) {
-	typs, err := paramTypes(params)
-	if err != nil {
+	if err := checkParamCount(len(params), parsed.Params); err != nil {
 		return nil, err
 	}
 	// The statements that change the definitions read the catalog through
 	// the transaction, and those reads have no source.
 	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-	s, err := bind.Bind(parsed, c, bind.Request{Params: typs, Tenant: tx.Tenant(), Query: query})
+	bound, err := bind.Bind(parsed, c, bind.Request{Tenant: tx.Tenant(), Query: query})
 	if err != nil {
 		return nil, err
 	}
-	return plan.Build(s), nil
+	if err := validateParams(params, bound.Params); err != nil {
+		return nil, err
+	}
+	return plan.Build(bound.Statement), nil
 }

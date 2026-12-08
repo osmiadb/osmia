@@ -49,7 +49,8 @@ func bindScheduled(t *testing.T, sql string, tn tenant.ID, query bool) (Statemen
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
 	c := streamAndTable{s: catalog.NewStream(40), t: items(t)}
-	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Tenant: tn, Query: query})
+	b, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{Tenant: tn, Query: query})
+	return b.Statement, err
 }
 
 // scheduled_events takes the name of a Stream, with or without its

@@ -506,7 +506,7 @@ func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error
 // Stream: the receipt names it when the statement runs.
 func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
 	if s.Stream == nil {
-		x, err := b.compile(s.Receipt, &scope{})
+		x, err := b.compileForParam(s.Receipt, &scope{}, types.Of(types.String))
 		if err != nil {
 			return nil, err
 		}
@@ -520,7 +520,7 @@ func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
 		return nil, err
 	}
 	st.Every = false
-	x, err := b.compile(s.Name, &scope{})
+	x, err := b.compileForParam(s.Name, &scope{}, types.Of(types.String))
 	if err != nil {
 		return nil, err
 	}
@@ -565,6 +565,9 @@ func (b *binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Return
 	cols := append(streamColumns(), Column{Name: receiptColumn, Type: nullableString})
 	sc := newScope(nil)
 	sc.put(streamRelation(s, cols, nil))
+	prevReturning := b.returning
+	b.returning = true
+	defer func() { b.returning = prevReturning }()
 	var out Returning
 	var deferred []bool
 	for _, item := range items {

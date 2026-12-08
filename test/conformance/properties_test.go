@@ -293,7 +293,7 @@ func checkKeyOrder(t *testing.T, cl *client, table string, typ *sqlType, keys []
 		for _, op := range []string{"<", "=", ">"} {
 			name := map[string]string{"<": "lt", "=": "eq", ">": "gt"}[op] + strconv.Itoa(j)
 			items = append(items, "k "+op+" ? AS "+name)
-			columns = append(columns, &osmiav1.Column{Name: name, Type: "BOOL"})
+			columns = append(columns, &osmiav1.Column{Name: name, Type: "Nullable(BOOL)"})
 			params = append(params, v.sent)
 		}
 	}

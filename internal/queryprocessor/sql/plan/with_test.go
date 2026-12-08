@@ -3,8 +3,6 @@ package plan
 import (
 	"slices"
 	"testing"
-
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // EXPLAIN shows each table that a query of WITH reads once, at its place
@@ -25,7 +23,7 @@ func TestTheReadsOfWithUnionAndUnnestAreInTheOrderOfTheText(t *testing.T) {
 		{"SELECT a FROM t WHERE a = ? UNION SELECT id FROM u UNION ALL SELECT x FROM unnest(ARRAY[1]) AS x", []string{"TABLE public.t PRIMARY_KEY (a)", "TABLE public.u PRIMARY_KEY ()"}},
 		{"SELECT u.id FROM u, unnest(ARRAY[u.a]) AS x WHERE EXISTS (SELECT 1 FROM t WHERE t.a = x)", []string{"TABLE public.u PRIMARY_KEY ()", "TABLE public.t PRIMARY_KEY (a)"}},
 	} {
-		p := Build(selectOf(t, c, q.sql, types.Of(types.Int64)))
+		p := Build(selectOf(t, c, q.sql))
 		if got := readsOf(p); !slices.Equal(got, q.want) {
 			t.Errorf("the reads of %q = %q, want %q", q.sql, got, q.want)
 		}

@@ -11,16 +11,15 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// bindSettleSQL binds sql, with parameters of the types params, on a
-// catalog with the Stream ev and the table t.
-func bindSettleSQL(t *testing.T, sql string, params ...types.Type) (Statement, error) {
+// bindSettleSQL binds sql on a catalog with the Stream ev and the table t.
+func bindSettleSQL(t *testing.T, sql string) (Bound, error) {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
 	c := streamAndTable{s: catalog.NewStream(40), t: items(t)}
-	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Params: params})
+	return Bind(p, Catalog{Uses: c, Reads: c}, Request{})
 }
 
 // ACK, NAK, and TERM bind their receipt and REASON as STRING, and DELAY as
@@ -45,17 +44,26 @@ func TestSettleBindsItsParts(t *testing.T) {
 		{sql: "TERM 'r' REASON 'invalid order'", action: statements.Term, reason: true},
 		{sql: "TERM 'r' REASON 'a' || 'b'", action: statements.Term, reason: true},
 	} {
-		st, err := bindSettleSQL(t, c.sql, c.params...)
+		b, err := bindSettleSQL(t, c.sql)
 		if err != nil {
 			t.Errorf("%s: %v", c.sql, err)
 			continue
 		}
-		s, ok := st.(*Settle)
+		s, ok := b.Statement.(*Settle)
 		switch {
 		case !ok:
-			t.Errorf("%s bound to %T, want *Settle", c.sql, st)
+			t.Errorf("%s bound to %T, want *Settle", c.sql, b.Statement)
 		case s.Action != c.action || s.Receipt == nil || (s.Delay != nil) != c.delay || (s.Reason != nil) != c.reason || len(s.Subqueries) != c.subqueries:
 			t.Errorf("%s bound to the action %s, the receipt %v, the delay %v, the reason %v, and %d subqueries", c.sql, s.Action, s.Receipt, s.Delay, s.Reason, len(s.Subqueries))
+		}
+		if len(b.Params) != len(c.params) {
+			t.Errorf("%s inferred %d params, want %d", c.sql, len(b.Params), len(c.params))
+			continue
+		}
+		for i, want := range c.params {
+			if !b.Params[i].Type.NonNull().Equal(want) {
+				t.Errorf("%s param %d inferred %s, want base %s", c.sql, i, b.Params[i].Type, want)
+			}
 		}
 	}
 }
@@ -66,21 +74,20 @@ func TestSettleBindsItsParts(t *testing.T) {
 func TestSettleRefusesAPartOfAnotherType(t *testing.T) {
 	for _, c := range []struct {
 		sql    string
-		params []types.Type
 		offset int
 	}{
 		{sql: "ACK 1", offset: 4},
-		{sql: "ACK ?", params: []types.Type{types.Of(types.Bytes)}, offset: 4},
+		{sql: "ACK CAST(? AS BYTES)", offset: 4},
 		{sql: "NAK X'00'", offset: 4},
 		{sql: "NAK 'r' DELAY 5", offset: 14},
 		{sql: "NAK 'r' DELAY '10 minutes'", offset: 14},
-		{sql: "NAK 'r' DELAY ?", params: []types.Type{types.Of(types.Int64)}, offset: 14},
+		{sql: "NAK 'r' DELAY CAST(? AS INT64)", offset: 14},
 		{sql: "NAK 'r' REASON 1", offset: 15},
 		{sql: "NAK 'r' DELAY INTERVAL '1 second' REASON TRUE", offset: 41},
 		{sql: "TERM 'r' REASON X'00'", offset: 16},
 		{sql: "TERM CAST(1 AS INT64) REASON 'x'", offset: 5},
 	} {
-		_, err := bindSettleSQL(t, c.sql, c.params...)
+		_, err := bindSettleSQL(t, c.sql)
 		want := failure{reason: reasons.TypeMismatch, offset: strconv.Itoa(c.offset)}
 		if got := failureOf(t, err); got != want {
 			t.Errorf("%s: %v, want TYPE_MISMATCH at %d", c.sql, err, c.offset)

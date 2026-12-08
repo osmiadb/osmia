@@ -386,7 +386,7 @@ func TestTheQuantileOfPercentileIsALiteral(t *testing.T) {
 		"c": reasons.TypeMismatch, "?": reasons.TypeMismatch, "'0.5'": reasons.TypeMismatch, "NULL": reasons.TypeMismatch,
 		"0.5 + 0": reasons.TypeMismatch, "CAST(0.5 AS FLOAT64)": reasons.TypeMismatch,
 	} {
-		_, err := bindIn(t, "SELECT percentile(c, "+p+") AS v FROM t", cat, cat, types.Of(types.Float64))
+		_, err := bindIn(t, "SELECT percentile(c, "+p+") AS v FROM t", cat, cat)
 		if got := reasonOf(err); got != want {
 			t.Errorf("percentile(c, %s) fails with %v, want %v", p, got, want)
 		}

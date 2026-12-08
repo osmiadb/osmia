@@ -56,26 +56,18 @@ func memTable(t *testing.T, cols []catalog.Column, rows [][]types.Value) (*catal
 }
 
 // planSQL parses, binds, and plans sql against tx's catalog.
-func planSQL(t *testing.T, tx *pageTestTxn, sql string, params []types.Value, paginated bool) plan.Plan {
+func planSQL(t *testing.T, tx *pageTestTxn, sql string, _ []types.Value, paginated bool) plan.Plan {
 	t.Helper()
 	parsed, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	typs := make([]types.Type, len(params))
-	for i, v := range params {
-		typ, err := types.TypeOf(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		typs[i] = typ
-	}
 	c := bind.Catalog{Uses: tx.cat, Reads: tx.cat}
-	bound, err := bind.Bind(parsed, c, bind.Request{Params: typs, Query: !paginated, Paginated: paginated})
+	bound, err := bind.Bind(parsed, c, bind.Request{Query: !paginated, Paginated: paginated})
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
-	return plan.Build(bound)
+	return plan.Build(bound.Statement)
 }
 
 func newMemAcct(t *testing.T, expired func() error) *account.Statement {
@@ -138,7 +130,7 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 
 	// 1. OneRow -> Project -> UNION ALL doubling (8 x 10 MiB = 80 MiB > 64 MiB) -> ORDER BY.
 	const oneRowOver = "WITH " +
-		"a AS (SELECT ? AS s), " +
+		"a AS (SELECT CAST(? AS STRING) AS s), " +
 		"b AS (SELECT s FROM a UNION ALL SELECT s FROM a), " +
 		"c AS (SELECT s FROM b UNION ALL SELECT s FROM b), " +
 		"d AS (SELECT s FROM c UNION ALL SELECT s FROM c) " +
@@ -149,7 +141,7 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 
 	// 4 x 10 MiB = 40 MiB <= 64 MiB succeeds and charges >= 40 MiB.
 	const oneRowUnder = "WITH " +
-		"a AS (SELECT ? AS s), " +
+		"a AS (SELECT CAST(? AS STRING) AS s), " +
 		"b AS (SELECT s FROM a UNION ALL SELECT s FROM a), " +
 		"c AS (SELECT s FROM b UNION ALL SELECT s FROM b) " +
 		"SELECT s FROM c ORDER BY s"
@@ -170,7 +162,7 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 
 	// 3. IN (<query>) over OneRow/UNION ALL producing 8 distinct 10 MiB values.
 	const inOver = "WITH " +
-		"a AS (SELECT ? AS s), " +
+		"a AS (SELECT CAST(? AS STRING) AS s), " +
 		"b AS (SELECT s || '1' AS s FROM a UNION ALL SELECT s || '2' AS s FROM a), " +
 		"c AS (SELECT s || '3' AS s FROM b UNION ALL SELECT s || '4' AS s FROM b), " +
 		"d AS (SELECT s || '5' AS s FROM c UNION ALL SELECT s || '6' AS s FROM c) " +
@@ -831,7 +823,7 @@ func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
 		}
 		fmt.Fprintf(&fieldDefs, "f%d Nullable(INT64)", i)
 	}
-	castStructSQL := fmt.Sprintf("SELECT length(CAST(? AS Array(Struct(%s)))) AS n", fieldDefs.String())
+	castStructSQL := fmt.Sprintf("SELECT length(CAST(CAST(? AS JSON) AS Array(Struct(%s)))) AS n", fieldDefs.String())
 
 	makeEmptyObjJSON := func(n int) types.Value {
 		var b strings.Builder
@@ -861,7 +853,7 @@ func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
 	wantComputedValueLimit(t, "CAST JSON to 256-NULL Structs over 32 MiB", err)
 
 	// 2. CAST(ARRAY[STRING] AS JSON) expanding '\x00' -> '\u0000' (6x expansion).
-	const castJSONSQL = "SELECT CAST(ARRAY[?] AS JSON) IS NOT NULL AS ok"
+	const castJSONSQL = "SELECT CAST(ARRAY[CAST(? AS STRING)] AS JSON) IS NOT NULL AS ok"
 	atNul := []types.Value{types.StringValue(strings.Repeat("\x00", 5<<20))}
 	sink = &sinkRows{}
 	if err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castJSONSQL, atNul, false), atNul, &pageTestLeader{}, sink); err != nil {

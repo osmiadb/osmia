@@ -475,11 +475,11 @@ func TestAStatementCountsTheColumnsThatItReads(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		st, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{})
+		bound, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{})
 		if err != nil {
 			t.Fatalf("bind %q: %v", c.sql, err)
 		}
-		sel := st.(*Select)
+		sel := bound.Statement.(*Select)
 		if got := sel.From[0].Source.(*Table).Reads.Positions(); !slices.Equal(got, c.outer) {
 			t.Errorf("%s: the statement reads the columns %v of t, want %v", c.sql, got, c.outer)
 		}

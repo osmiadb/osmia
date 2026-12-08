@@ -44,17 +44,24 @@ func (b *binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []
 			}
 			continue
 		}
-		x, target, err := b.selectItem(item.Expr, sc, len(cols))
+		x, target, deferred, err := b.selectItem(item.Expr, sc, len(cols))
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		switch {
-		case target:
-			// The column gives the type, and the statement checks it.
-		case isNull(x.typ):
-			return nil, nil, nil, mismatch(item.Expr.Pos(), "the item of the SELECT is NULL alone, which has no type; write CAST(NULL AS <type>)")
-		case !x.typ.Complete():
-			return nil, nil, nil, mismatch(item.Expr.Pos(), "the value of the parameter does not give its whole type: an empty Array or Map, or a Struct, whose fields have no names, takes its type from a column, and the item of the SELECT has none")
+		if deferred != nil {
+			if b.deferred == nil {
+				b.deferred = map[*level][]deferredParam{}
+			}
+			b.deferred[sc.level] = append(b.deferred[sc.level], deferredParam{col: len(cols), param: deferred})
+		} else {
+			switch {
+			case target:
+				// The column gives the type, and the statement checks it.
+			case isNull(x.typ):
+				return nil, nil, nil, mismatch(item.Expr.Pos(), "the item of the SELECT is NULL alone, which has no type; write CAST(NULL AS <type>)")
+			case !x.typ.Complete():
+				return nil, nil, nil, mismatch(item.Expr.Pos(), "the value of the parameter does not give its whole type: an empty Array or Map, or a Struct, whose fields have no names, takes its type from a column, and the item of the SELECT has none")
+			}
 		}
 		name := x.name
 		if item.Alias != nil {
@@ -73,7 +80,7 @@ func (b *binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []
 // the column at the index col of the result, in the scope sc. An item that
 // is written to a column of a table takes the type of that column, as a
 // value of VALUES does: target is then true.
-func (b *binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target bool, err error) {
+func (b *binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target bool, deferred *syntax.Param, err error) {
 	if sc.level != nil && col < len(sc.level.targets) {
 		x, err = b.compileAs(e, sc, expect{t: sc.level.targets[col]})
 		if ref, ok := refOf(sc.level.targets[col]); ok && err == nil {
@@ -81,10 +88,26 @@ func (b *binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target 
 				x = y
 			}
 		}
-		return x, true, err
+		return x, true, nil, err
+	}
+	if p, ok := e.(*syntax.Param); ok {
+		if err := b.rule.param(p.Pos()); err != nil {
+			return nil, false, nil, err
+		}
+		if sc.level != nil && col == 0 {
+			if inT, ok := b.inTargets[sc.level]; ok && inT.NonNull().Complete() {
+				x, err = b.compileParam(p, expect{t: inT, compare: true})
+				return x, false, nil, err
+			}
+		}
+		if !b.returning && !b.paginated && sc.level != nil {
+			// Defer resolution until bindUnion sees every SELECT part of the
+			// query; a single-part SELECT rejects it there with TYPE_MISMATCH.
+			return &Expr{Slot: -1}, false, p, nil
+		}
 	}
 	x, err = b.compile(e, sc)
-	return x, false, err
+	return x, false, nil, err
 }
 
 // objectParts returns the names of n, with the namespace first.

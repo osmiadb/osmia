@@ -4,8 +4,11 @@ package stream_test
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -13,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func TestOnBrokenAndBreakHookBlockMutations(t *testing.T) {
@@ -153,5 +157,97 @@ func TestStepHookRunsBeforeCompactionTempCreate(t *testing.T) {
 	}
 	if len(eventsLog) < 2 || eventsLog[0] != "hook:"+hookedPath || eventsLog[1] != "write:"+hookedPath {
 		t.Fatalf("event order = %v, want hook before create/write of %q", eventsLog, hookedPath)
+	}
+}
+
+// TestConcurrentCompactionStopsBeforeDiskAfterBreak forces Reclaim compaction
+// to create its .seg.tmp file and pause on reading the source segment while a
+// concurrent Append hits an injected write failure and breaks the Store. Once
+// SetBreakHook runs, no ClassWrite or ClassSync from compaction may reach the
+// underlying vfs.FS.
+func TestConcurrentCompactionStopsBeforeDiskAfterBreak(t *testing.T) {
+	var (
+		compactCreated atomic.Bool
+		pausedOnce     atomic.Bool
+		failAppend     atomic.Bool
+		broke          atomic.Bool
+		breakCount     atomic.Int32
+		mu             sync.Mutex
+		afterBreak     []string
+	)
+	compactPaused := make(chan struct{})
+	releaseCompact := make(chan struct{})
+	brokeCh := make(chan struct{})
+
+	mem := vfs.NewMem()
+	fsys := vfs.NewFault(mem, func(class vfs.Class, path string) error {
+		if broke.Load() && (class == vfs.ClassWrite || class == vfs.ClassSync) {
+			mu.Lock()
+			afterBreak = append(afterBreak, string(class)+" "+path)
+			mu.Unlock()
+		}
+		if class == vfs.ClassWrite && strings.HasSuffix(path, ".tmp") {
+			compactCreated.Store(true)
+		}
+		if compactCreated.Load() && class == vfs.ClassRead && strings.HasSuffix(path, ".seg") {
+			if pausedOnce.CompareAndSwap(false, true) {
+				close(compactPaused)
+				<-releaseCompact
+			}
+		}
+		if failAppend.Load() && class == vfs.ClassWrite && strings.HasSuffix(path, ".seg") {
+			failAppend.Store(false)
+			return errDisk
+		}
+		return nil
+	})
+
+	stream.SetBreakHook(func(error) {
+		broke.Store(true)
+		if breakCount.Add(1) == 1 {
+			close(brokeCh)
+		}
+	})
+	defer stream.SetBreakHook(nil)
+
+	s := open(t, fsys, ten, nil)
+	defer func() { _ = s.Close() }()
+
+	mustAppend(t, s, 1, 0, evs(0, 12)...)
+	del(t, s, 1, 4, logentry.StreamPosRange{Start: 0, End: 7})
+	if err := s.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	calls := testworkers.Start(2, func(i int) error {
+		if i == 0 {
+			err := s.Reclaim(4, noView)
+			if !errors.Is(err, diskerr.ErrWriteFailed) {
+				return fmt.Errorf("Reclaim = %w, want ErrWriteFailed", err)
+			}
+			return nil
+		}
+		<-compactPaused
+		failAppend.Store(true)
+		err := s.Append(1, s.Len(1), events("break"))
+		if !errors.Is(err, diskerr.ErrWriteFailed) || !errors.Is(err, errDisk) {
+			close(releaseCompact)
+			return fmt.Errorf("Append = %w, want injected ErrWriteFailed", err)
+		}
+		<-brokeCh
+		close(releaseCompact)
+		return nil
+	})
+	if err := calls.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := breakCount.Load(); got != 1 {
+		t.Errorf("SetBreakHook fired %d times, want 1", got)
+	}
+	mu.Lock()
+	leaked := slices.Clone(afterBreak)
+	mu.Unlock()
+	if len(leaked) != 0 {
+		t.Errorf("disk mutations reached vfs.FS after SetBreakHook: %v", leaked)
 	}
 }

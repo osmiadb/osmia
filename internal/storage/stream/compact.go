@@ -111,7 +111,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 					s.mayReclaim(seg.file.compacted)
 					continue
 				}
-				if err := s.fs.Remove(seg.prev.path); err != nil {
+				if err := s.gate.run(func() error { return s.fs.Remove(seg.prev.path) }); err != nil {
 					return nil, s.failLocked(fmt.Errorf("remove the file %s before the compaction of a segment of stream %d: %w", seg.prev.path, id, diskerr.WriteFailed(err)))
 				}
 				seg.prev = nil
@@ -154,7 +154,7 @@ func (s *Store) removeSegment(st *stream, seg *segment) error {
 		if f == nil {
 			continue
 		}
-		if err := s.fs.Remove(f.path); err != nil {
+		if err := s.gate.run(func() error { return s.fs.Remove(f.path) }); err != nil {
 			return err
 		}
 	}
@@ -175,7 +175,7 @@ func (s *Store) removeStream(st *stream) error {
 	if !st.dirExists {
 		return nil
 	}
-	if err := vfs.RemoveAll(s.fs, st.dir); err != nil {
+	if err := s.gate.run(func() error { return vfs.RemoveAll(s.fs, st.dir) }); err != nil {
 		return err
 	}
 	s.rootDirty = true
@@ -207,7 +207,7 @@ func (s *Store) compact(job compaction) error {
 		s.mu.Unlock()
 	}
 	if err == nil {
-		err = diskerr.WriteFailed(w.Sync())
+		err = diskerr.WriteFailed(s.gate.run(w.Sync))
 	}
 	if cerr := w.Close(); err == nil {
 		err = diskerr.WriteFailed(cerr)
@@ -237,7 +237,11 @@ func (s *Store) openCompaction(job compaction, next *segFile) (r, w vfs.File, er
 	}
 	tmp := next.path + tmpSuffix
 	stepStarts(tmp, "compact")
-	if w, err = s.fs.Create(tmp); err != nil {
+	if err = s.gate.run(func() error {
+		var cerr error
+		w, cerr = s.fs.Create(tmp)
+		return cerr
+	}); err != nil {
 		return nil, nil, s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), closeRead(r))))
 	}
 	return r, w, nil
@@ -250,7 +254,10 @@ func (s *Store) copyLive(job compaction, r, w vfs.File, next *segFile) error {
 	buf := appendSegmentHeader(make([]byte, 0, readBufferSize), segmentHeader{end: job.end, compacted: job.compacted})
 	next.size = 0
 	flush := func() error {
-		if _, err := w.WriteAt(buf, next.size); err != nil {
+		if err := s.gate.run(func() error {
+			_, werr := w.WriteAt(buf, next.size)
+			return werr
+		}); err != nil {
 			return diskerr.WriteFailed(err)
 		}
 		next.size += int64(len(buf))
@@ -294,10 +301,10 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 		return nil
 	}
 	if err == nil {
-		err = diskerr.WriteFailed(s.fs.Rename(next.path+tmpSuffix, next.path))
+		err = diskerr.WriteFailed(s.gate.run(func() error { return s.fs.Rename(next.path+tmpSuffix, next.path) }))
 	}
 	if err == nil {
-		err = diskerr.WriteFailed(syncDir(s.fs, job.dir))
+		err = diskerr.WriteFailed(s.gate.run(func() error { return syncDir(s.fs, job.dir) }))
 	}
 	if err != nil {
 		return s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))

@@ -49,7 +49,10 @@ func (c *Cursor) Scan(r base.Range, fn func(key, value []byte) error) error {
 	}
 	defer c.s.e.readEnds(c.s.e.readStarts())
 	c.w.fn = fn
-	defer func() { c.w.fn = nil }()
+	defer func() {
+		c.w.fn = nil
+		c.w.buf = nil
+	}()
 	c.m.rev = false
 	c.m.h = c.m.h[:0]
 	for i, src := range c.m.srcs {
@@ -94,7 +97,10 @@ func (c *Cursor) ScanReverse(r base.Range, fn func(key, value []byte) error) err
 	}
 	defer c.s.e.readEnds(c.s.e.readStarts())
 	c.w.fn = fn
-	defer func() { c.w.fn = nil }()
+	defer func() {
+		c.w.fn = nil
+		c.w.buf = nil
+	}()
 	c.m.rev = true
 	c.m.h = c.m.h[:0]
 	u, hasUpper := r.Upper.Key()
@@ -145,5 +151,6 @@ func (c *Cursor) Close() error {
 		}
 	}
 	c.err = ErrClosed
+	c.w.buf = nil
 	return err
 }

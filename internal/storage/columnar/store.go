@@ -63,6 +63,11 @@ type Store struct {
 	// head is the state that the owner changes. Only the owner reads it.
 	head head
 
+	// gate drains in-flight disk mutations before a break fires breakRuns and
+	// prevents any disk-changing VFS call from reaching disk after a break.
+	// Lock hierarchy: Store.mu -> gate.mu (never the reverse).
+	gate diskGate
+
 	mu sync.Mutex
 	// cur is the last version that the owner published.
 	cur *version
@@ -169,6 +174,7 @@ func Open(fsys vfs.FS, dir string, tables KVReader, o Options) (*Store, error) {
 	if err := s.open(tables); err != nil {
 		return nil, fmt.Errorf("open the columnar store in %s: %w", dir, err)
 	}
+	s.gate.init()
 	s.cur = &version{id: 1, mem: map[dayKey]memView{}}
 	s.refreshStats(true)
 	return s, nil
@@ -287,10 +293,10 @@ func (s *Store) makeDirLocked() error {
 	if s.dirMade {
 		return nil
 	}
-	if err := vfs.MkdirAll(s.fs, s.dir); err != nil {
+	if err := s.gate.run(func() error { return vfs.MkdirAll(s.fs, s.dir) }); err != nil {
 		return s.failLocked(diskerr.WriteFailed(fmt.Errorf("make the directory %s: %w", s.dir, err)))
 	}
-	if err := syncDir(s.fs, filepath.Dir(s.dir)); err != nil {
+	if err := s.gate.run(func() error { return syncDir(s.fs, filepath.Dir(s.dir)) }); err != nil {
 		return s.failLocked(err)
 	}
 	s.dirMade = true
@@ -314,6 +320,73 @@ func syncDir(fsys vfs.FS, dir string) error {
 	return nil
 }
 
+// diskGate gates post-Open disk-mutating VFS operations and drains in-flight
+// operations before firing breakRuns on the first store failure. Callers must
+// never acquire Store.mu or call fail/failLocked while inside begin/end.
+type diskGate struct {
+	mu       sync.Mutex
+	cond     sync.Cond
+	err      error
+	changes  int
+	breaking bool
+}
+
+func (g *diskGate) init() {
+	g.cond.L = &g.mu
+}
+
+func (g *diskGate) begin() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for g.breaking {
+		g.cond.Wait()
+	}
+	if g.err != nil {
+		return g.err
+	}
+	g.changes++
+	return nil
+}
+
+func (g *diskGate) end() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.changes--
+	if g.changes == 0 {
+		g.cond.Broadcast()
+	}
+}
+
+func (g *diskGate) run(fn func() error) error {
+	if err := g.begin(); err != nil {
+		return err
+	}
+	err := fn()
+	g.end()
+	return err
+}
+
+func (g *diskGate) fail(err error) error {
+	g.mu.Lock()
+	for g.breaking {
+		g.cond.Wait()
+	}
+	if g.err != nil {
+		first := g.err
+		g.mu.Unlock()
+		return first
+	}
+	g.breaking = true
+	for g.changes > 0 {
+		g.cond.Wait()
+	}
+	g.err, g.breaking = err, false
+	g.cond.Broadcast()
+	g.mu.Unlock()
+	breakRuns(err)
+	return err
+}
+
 // fail breaks the Store with err, unless it broke before, and returns the
 // error that broke it.
 func (s *Store) fail(err error) error {
@@ -323,17 +396,11 @@ func (s *Store) fail(err error) error {
 }
 
 func (s *Store) failLocked(err error) error {
+	first := s.gate.fail(err)
 	if s.broken == nil {
-		s.broken = err
-		breakRuns(err)
+		s.broken = first
 	}
 	return s.broken
-}
-
-func (s *Store) isBroken() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.broken != nil
 }
 
 // report calls OnBroken with the error that broke the Store, once. The
@@ -373,7 +440,7 @@ func (s *Store) Sync() error {
 	}
 	for len(s.unsynced) > 0 {
 		f := s.unsynced[0]
-		err := f.Sync()
+		err := s.gate.run(f.Sync)
 		cerr := f.Close()
 		s.unsynced = s.unsynced[1:]
 		if err == nil {
@@ -384,7 +451,7 @@ func (s *Store) Sync() error {
 		}
 	}
 	if s.dirDirty {
-		if err := syncDir(s.fs, s.dir); err != nil {
+		if err := s.gate.run(func() error { return syncDir(s.fs, s.dir) }); err != nil {
 			return s.failLocked(err)
 		}
 		s.dirDirty = false
@@ -424,7 +491,7 @@ func (s *Store) unlinkLocked() error {
 		case s.reserved[name] > 0 || p.batch > s.durable || (minPin != 0 && minPin < p.version):
 		case defectOn(defectPartsStayOnDisk):
 		default:
-			if err := s.fs.Remove(filepath.Join(s.dir, name)); err != nil {
+			if err := s.gate.run(func() error { return s.fs.Remove(filepath.Join(s.dir, name)) }); err != nil {
 				return s.failLocked(diskerr.WriteFailed(fmt.Errorf("remove the part %s: %w", name, err)))
 			}
 			delete(s.pending, name)

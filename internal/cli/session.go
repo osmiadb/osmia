@@ -10,8 +10,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
-	"connectrpc.com/connect/v2/connectproto"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
@@ -546,14 +544,7 @@ func rpcError(word string, err error) error {
 	if !ok {
 		return fmt.Errorf("%s%w", prefix, err)
 	}
-	reason := ""
-	for _, d := range ce.Details() {
-		if m, derr := connectproto.UnmarshalErrorDetail(d); derr == nil {
-			if info, ok := m.(*errdetails.ErrorInfo); ok {
-				reason = info.GetReason()
-			}
-		}
-	}
+	reason := reasonOf(err)
 	if reason == "" {
 		return fmt.Errorf("%s%s: %s", prefix, ce.Code(), ce.Message())
 	}

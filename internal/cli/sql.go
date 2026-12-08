@@ -36,7 +36,7 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		{name: "--page-size", value: &pageSizeRaw, set: &hasPageSize},
 		{name: "--page-token", value: &pageToken, set: &hasPageToken},
 	}
-	opts, err := parseRemote(clidefs.CommandSql, args, own, sys.LookupEnv, sys.StdoutTerminal)
+	opts, _, err := parseRemote(clidefs.CommandSql, args, own, sys.LookupEnv, sys.StdoutTerminal)
 	if errors.Is(err, errHelp) {
 		if werr := writeSQLHelp(sys.Stdout); werr != nil {
 			return fail(sys, sqlName, werr)
@@ -135,23 +135,7 @@ func writeSQLHelp(w io.Writer) error {
 	b.WriteString("  --page-size <n>       Paginate SELECT and EXPLAIN SELECT with at most n rows per page\n")
 	b.WriteString("  --page-token <token>  Start a single non-interactive statement at the given page token (requires --page-size)\n")
 	b.WriteString("  --help, -h            Show this help message\n")
-	b.WriteString("\nCommon options:\n")
-	for _, o := range clidefs.CommandSql.Options() {
-		fmt.Fprintf(&b, "  %-21s %s", o.Name(), o.Description())
-		var meta []string
-		if env := o.Env(); env != "" {
-			meta = append(meta, "env: "+env)
-		}
-		if def, ok := o.Default(); ok {
-			meta = append(meta, "default: "+def)
-		} else if defText := o.DefaultText(); defText != "" {
-			meta = append(meta, "default: "+defText)
-		}
-		if len(meta) > 0 {
-			fmt.Fprintf(&b, " (%s)", strings.Join(meta, ", "))
-		}
-		b.WriteByte('\n')
-	}
+	writeCommonOptions(&b, clidefs.CommandSql)
 	_, err := io.WriteString(w, b.String())
 	return err
 }

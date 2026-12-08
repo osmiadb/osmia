@@ -26,6 +26,11 @@ type IO struct {
 	StdoutTerminal bool
 	LookupEnv      func(string) (string, bool)
 	ReadFile       func(string) ([]byte, error)
+	// NotifyInterrupt returns a context that ends when the process gets an
+	// interrupt, and the function that stops the watch. A command that
+	// writes in parts watches for an interrupt while it writes, to stop
+	// between two parts. Without it, an interrupt ends the process.
+	NotifyInterrupt func(context.Context) (context.Context, context.CancelFunc)
 }
 
 // IsCommand says whether args, the arguments of the process without its
@@ -41,11 +46,15 @@ func Run(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	if !ok {
 		return fail(sys, "osmia", usagef("%q is not a command", strings.Join(args[:1], " ")))
 	}
-	name := "osmia " + cmd.Name()
-	if cmd.Name() != clidefs.CommandSql.Name() {
-		return fail(sys, name, usagef("this command is not implemented"))
+	switch cmd.Name() {
+	case clidefs.CommandSql.Name():
+		return runSQL(ctx, rest, sys)
+	case clidefs.CommandDlqRedrive.Name():
+		return runDLQ(ctx, dlqRedrive, rest, sys)
+	case clidefs.CommandDlqDelete.Name():
+		return runDLQ(ctx, dlqDelete, rest, sys)
 	}
-	return runSQL(ctx, rest, sys)
+	return fail(sys, "osmia "+cmd.Name(), usagef("this command is not implemented"))
 }
 
 // find returns the command whose words begin args, with the most words, and

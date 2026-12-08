@@ -162,7 +162,8 @@ func (cs *conns) consume(ctx context.Context) <-chan struct{} {
 }
 
 // endConsumes ends the streams of Consume: it closes the channel of consume,
-// and ends the reads of each stream.
+// and ends the reads and writes of each stream so a stream blocked in
+// stream.Receive or in HTTP/2 flow control unblocks immediately.
 func (cs *conns) endConsumes() error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
@@ -175,6 +176,9 @@ func (cs *conns) endConsumes() error {
 	for req := range cs.consumeReqs {
 		if err := req.rc.SetReadDeadline(past); err != nil {
 			errs = append(errs, fmt.Errorf("end the reads of a stream of Consume: %w", err))
+		}
+		if err := req.rc.SetWriteDeadline(past); err != nil {
+			errs = append(errs, fmt.Errorf("end the writes of a stream of Consume: %w", err))
 		}
 	}
 	return errors.Join(errs...)

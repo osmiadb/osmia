@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -602,6 +603,26 @@ func (it *Interactive) recorded() (bool, error) {
 	return true, it.err
 }
 
+// finalizeRecordResponse computes the final response bytes of an idempotency
+// record after stream emits receive their commit-assigned fields, charges any
+// byte delta against txAcct, and records the exact KV byte length in size.
+func finalizeRecordResponse(txAcct *account.Transaction, key []byte, accounted *int, size *int64, next func() ([]byte, error)) ([]byte, error) {
+	final, err := next()
+	if err != nil {
+		return nil, err
+	}
+	if delta := len(final) - *accounted; delta > 0 {
+		if err := txAcct.WriteOfSize(nil, delta); err != nil {
+			return nil, err
+		}
+	} else if delta < 0 {
+		txAcct.UnwriteOfSize(nil, -delta)
+	}
+	*accounted = len(final)
+	*size = recordSize(key, final)
+	return final, nil
+}
+
 // writeRecord makes the commit of it write the record of its key, with the
 // response of Response, when it has a key. When the transaction emits
 // events, the record holds the response with the values that the commit
@@ -615,7 +636,13 @@ func (it *Interactive) writeRecord() error {
 	if err != nil {
 		return err
 	}
-	completed := func() ([]byte, error) { return k.Response(it.emitted) }
+	txAcct := it.tx.Statement(-1).Transaction()
+	accounted := len(response)
+	completed := func() ([]byte, error) {
+		return finalizeRecordResponse(txAcct, k.record, &accounted, &k.size, func() ([]byte, error) {
+			return k.Response(it.emitted)
+		})
+	}
 	if err := it.tx.Record(recordMark(k.record, recordOfInteractive, [sha256.Size]byte{}, k.TTL, response), completed); err != nil {
 		return err
 	}

@@ -334,12 +334,14 @@ jobs:
     if: ${{ github.event.schedule == '47 19 * * *' || inputs.completion == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # The parts are the same as the parts of the shards of judge.yml. The
+    # comment there gives their measured times.
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     env:
-      SHARDS: "8"
+      SHARDS: "12"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go

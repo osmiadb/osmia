@@ -27,7 +27,7 @@ func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
 	wantSorted := slices.Clone(whole)
 	slices.SortFunc(wantSorted, order)
 
-	for _, total := range []int{1, 2, 3, 7, 8, 16} {
+	for _, total := range []int{1, 2, 3, 7, 8, 12, 16} {
 		var combined []faultRun
 		crashSum := 0
 		for idx := range total {
@@ -43,6 +43,43 @@ func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
 		slices.SortFunc(combined, order)
 		if !slices.Equal(combined, wantSorted) {
 			t.Errorf("total=%d: combined part runs (%d) did not match whole plan (%d)", total, len(combined), len(wantSorted))
+		}
+	}
+}
+
+// TestPlanFaultRunsGivesEachPartAnEqualShareOfEachVariant checks that the
+// parts of a run of the faults have the same mix of runs. The variants of a
+// fault take very different times, so a part with more runs of the slow
+// variants takes much longer than the others.
+func TestPlanFaultRunsGivesEachPartAnEqualShareOfEachVariant(t *testing.T) {
+	type key struct {
+		fault   string
+		variant int
+	}
+	base := FaultConfig{Seed: 424242, Size: CompletionSize}
+	for _, total := range []int{2, 3, 7, 8, 12, 16} {
+		shares := map[key][]int{}
+		var sizes []int
+		for idx := range total {
+			cfg := base
+			cfg.Part = FaultPart{Index: idx, Total: total}
+			runs := planFaultRuns(cfg)
+			sizes = append(sizes, len(runs))
+			for _, fr := range runs {
+				k := key{fr.fault, fr.variant}
+				if shares[k] == nil {
+					shares[k] = make([]int, total)
+				}
+				shares[k][idx]++
+			}
+		}
+		if lo, hi := slices.Min(sizes), slices.Max(sizes); hi-lo > 1 {
+			t.Errorf("total=%d: the parts have from %d to %d runs, want a difference of at most 1", total, lo, hi)
+		}
+		for k, counts := range shares {
+			if lo, hi := slices.Min(counts), slices.Max(counts); hi-lo > 1 {
+				t.Errorf("total=%d: the parts have from %d to %d runs of the %s variant %d, want a difference of at most 1", total, lo, hi, k.fault, k.variant)
+			}
 		}
 	}
 }

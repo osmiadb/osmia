@@ -1,6 +1,8 @@
 package querygen
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -85,6 +87,20 @@ type selectCore struct {
 	limit   string
 	// sc is the scope of the WHERE and the items.
 	sc *scope
+	// Per-clause structured AST features kept with each clause so discarding
+	// or replacing a clause drops its features cleanly.
+	fromFeats  map[string]bool
+	whereFeats map[string]bool
+	itemFeats  []map[string]bool
+}
+
+// collectFeatures copies all kept clause features of s into dst.
+func (s *selectCore) collectFeatures(dst map[string]bool) {
+	maps.Copy(dst, s.fromFeats)
+	maps.Copy(dst, s.whereFeats)
+	for _, f := range s.itemFeats {
+		maps.Copy(dst, f)
+	}
 }
 
 // String returns the text of s.
@@ -169,6 +185,16 @@ func (q *query) String() string {
 	return withText(q.with) + q.body()
 }
 
+// featureList returns the sorted structured AST features across all kept
+// clauses of q's SELECT parts.
+func (q *query) featureList() []string {
+	feats := map[string]bool{}
+	for _, p := range q.parts {
+		p.collectFeatures(feats)
+	}
+	return slices.Sorted(maps.Keys(feats))
+}
+
 // body returns the text of q without its WITH.
 func (q *query) body() string {
 	var b strings.Builder
@@ -225,6 +251,10 @@ func (g *Gen) alias(p string) string {
 // core returns a SELECT of the shape sh at the level below outer, or at
 // the level 0 when outer is nil.
 func (g *Gen) core(outer *scope, sh shape) *selectCore {
+	prevWhere := g.inWhere
+	g.inWhere = false
+	defer func() { g.inWhere = prevWhere }()
+
 	sc := &scope{outer: outer}
 	if outer != nil {
 		sc.level = outer.level + 1
@@ -242,20 +272,21 @@ func (g *Gen) core(outer *scope, sh shape) *selectCore {
 	// in the outermost level, or alone in a subquery of the level 1, so that
 	// the work of a query stays small.
 	with := !sh.tables && !sh.one && (sc.level == 0 || sc.level == 1 && n == 1)
-	for i := range n {
-		s.from = append(s.from, g.fromItem(sc, i, sh.tables || sh.one, with))
-	}
+	s.fromFeats = g.captureFeatures(func() {
+		for i := range n {
+			s.from = append(s.from, g.fromItem(sc, i, sh.tables || sh.one, with))
+		}
+	})
 	if outer != nil && g.r.IntN(3) > 0 || outer == nil && g.r.IntN(2) == 0 {
-		prevWhere := g.inWhere
-		if outer == nil {
-			g.inWhere = true
-		}
-		s.where = g.pred(sc, 2)
-		// A condition on a key narrows the range of a read.
-		if k, ok := g.keyCond(sc); ok && g.r.IntN(2) == 0 {
-			s.where = and(k, s.where)
-		}
-		g.inWhere = prevWhere
+		s.whereFeats = g.captureFeatures(func() {
+			g.inWhere = outer == nil
+			s.where = g.pred(sc, 2)
+			// A condition on a key narrows the range of a read.
+			if k, ok := g.keyCond(sc); ok && g.r.IntN(2) == 0 {
+				s.where = and(k, s.where)
+			}
+			g.inWhere = false
+		})
 	}
 	types := sh.types
 	if types == nil {
@@ -264,19 +295,22 @@ func (g *Gen) core(outer *scope, sh shape) *selectCore {
 		}
 	}
 	for i, t := range types {
-		if sh.types == nil && i == 0 && len(sc.links) > 0 && g.r.IntN(3) == 0 {
-			if proj, pt, ok := g.linkProjection(sc); ok {
-				s.items = append(s.items, item{text: proj, alias: "c" + strconv.Itoa(i), t: pt})
-				continue
+		itFeats := g.captureFeatures(func() {
+			if sh.types == nil && i == 0 && len(sc.links) > 0 && g.r.IntN(3) == 0 {
+				if proj, pt, ok := g.linkProjection(sc); ok {
+					s.items = append(s.items, item{text: proj, alias: "c" + strconv.Itoa(i), t: pt})
+					return
+				}
 			}
-		}
-		if sh.types == nil && i == 0 && g.r.IntN(5) == 0 {
-			if proj, pt, ok := g.structProjection(sc); ok {
-				s.items = append(s.items, item{text: proj, alias: "c" + strconv.Itoa(i), t: pt})
-				continue
+			if sh.types == nil && i == 0 && g.r.IntN(5) == 0 {
+				if proj, pt, ok := g.structProjection(sc); ok {
+					s.items = append(s.items, item{text: proj, alias: "c" + strconv.Itoa(i), t: pt})
+					return
+				}
 			}
-		}
-		s.items = append(s.items, item{text: g.expr(sc, t, 2), alias: "c" + strconv.Itoa(i), t: t})
+			s.items = append(s.items, item{text: g.expr(sc, t, 2), alias: "c" + strconv.Itoa(i), t: t})
+		})
+		s.itemFeats = append(s.itemFeats, itFeats)
 	}
 	switch {
 	case sh.one:
@@ -485,13 +519,20 @@ func (g *Gen) fromItem(sc *scope, i int, tables, with bool) fromItem {
 // subquery returns a SELECT of the shape sh in sc. When lifting, it
 // records the SELECT if it reads no column of a level around it.
 func (g *Gen) subquery(sc *scope, sh shape) string {
+	prevWhere := g.inWhere
+	g.inWhere = false
+	defer func() { g.inWhere = prevWhere }()
+
 	saved, level := g.lowest, sc.level+1
 	g.lowest = level
 	sh.items = [2]int{1, maxLevel - sc.level}
 	first := g.core(sc, sh)
+	g.mergeSelectCore(first)
 	s := first.String()
 	if !sh.one && first.limit == "" && g.r.IntN(5) == 0 {
-		s += " UNION " + g.one("", "ALL ") + g.core(sc, shape{items: sh.items, types: first.types()}).String()
+		second := g.core(sc, shape{items: sh.items, types: first.types()})
+		g.mergeSelectCore(second)
+		s += " UNION " + g.one("", "ALL ") + second.String()
 	}
 	if g.lowest >= level && g.lifting {
 		g.lifts = append(g.lifts, s)

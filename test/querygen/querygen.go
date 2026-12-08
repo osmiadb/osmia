@@ -16,9 +16,7 @@
 package querygen
 
 import (
-	"maps"
 	"math/rand/v2"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -65,9 +63,26 @@ func (g *Gen) mark(feat string) {
 	g.features[feat] = true
 }
 
-// featureList returns the sorted structured features recorded for the last query.
-func (g *Gen) featureList() []string {
-	return slices.Sorted(maps.Keys(g.features))
+// captureFeatures runs fn while recording marked features into a fresh set
+// rather than g.features, returning the captured set.
+func (g *Gen) captureFeatures(fn func()) map[string]bool {
+	prev := g.features
+	captured := map[string]bool{}
+	g.features = captured
+	fn()
+	g.features = prev
+	return captured
+}
+
+// mergeSelectCore copies all kept clause features of s into g.features.
+func (g *Gen) mergeSelectCore(s *selectCore) {
+	if g.inWith || s == nil {
+		return
+	}
+	if g.features == nil {
+		g.features = map[string]bool{}
+	}
+	s.collectFeatures(g.features)
 }
 
 // New returns a Gen that takes its choices from r.

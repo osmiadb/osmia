@@ -243,7 +243,7 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 		return sink.cols, sink.rows, err
 	}
 
-	for seed := range uint64(2) {
+	for seed := range uint64(6) {
 		if seed > 0 {
 			execStmts(
 				"DROP TABLE IF EXISTS t3",

@@ -194,19 +194,28 @@ func (g *Gen) multiColScalarSubquery(sc *scope, st *typ) (string, bool) {
 	if sc.level >= maxLevel || g.noSub || st.kind != kindStruct || len(st.fields) < 2 {
 		return "", false
 	}
+	prevWhere := g.inWhere
+	g.inWhere = false
+	defer func() { g.inWhere = prevWhere }()
+
 	saved, level := g.lowest, sc.level+1
 	g.lowest = level
 	sub := g.core(sc, shape{items: [2]int{1, 1}, tables: true, one: true, types: []*typ{int64Type}})
 	sub.items = nil
+	sub.itemFeats = nil
 	for _, f := range st.fields {
-		e := g.expr(sub.sc, f.t, 1)
-		if f.t.null && f.t.holdsNull() {
-			e = "CASE WHEN TRUE THEN " + e + " ELSE CAST(NULL AS " + f.t.base() + ") END"
-		} else if f.t.holdsNull() {
-			e = "COALESCE(" + e + ", " + g.value(f.t) + ")"
-		}
-		sub.items = append(sub.items, item{text: e, alias: f.name, t: f.t})
+		itFeats := g.captureFeatures(func() {
+			e := g.expr(sub.sc, f.t, 1)
+			if f.t.null && f.t.holdsNull() {
+				e = "CASE WHEN TRUE THEN " + e + " ELSE CAST(NULL AS " + f.t.base() + ") END"
+			} else if f.t.holdsNull() {
+				e = "COALESCE(" + e + ", " + g.value(f.t) + ")"
+			}
+			sub.items = append(sub.items, item{text: e, alias: f.name, t: f.t})
+		})
+		sub.itemFeats = append(sub.itemFeats, itFeats)
 	}
+	g.mergeSelectCore(sub)
 	s := sub.String()
 	if g.lowest >= level && g.lifting {
 		g.lifts = append(g.lifts, s)

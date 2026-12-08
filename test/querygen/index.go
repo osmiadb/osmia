@@ -1727,6 +1727,16 @@ func (g *IndexGen) leafTerm(src source) pair {
 	return cat(x, both(" BETWEEN "+lo+" AND "+hi))
 }
 
+// subWhere builds a subquery WHERE predicate with inOuterWhere cleared so
+// nested predicates do not mark outer-query WHERE features.
+func (g *IndexGen) subWhere(sub source, depth int) pair {
+	prevOuter := g.inOuterWhere
+	g.inOuterWhere = false
+	out := g.where(sub, depth)
+	g.inOuterWhere = prevOuter
+	return out
+}
+
 // queryTerm returns a term of src with a subquery: pk IN (<query>), a link
 // or column IN (<query>), or EXISTS of child rows whose link names src.
 func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
@@ -1742,10 +1752,7 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 		z := g.alias()
 		other := g.r.IntN(len(g.tables))
 		sub := source{q: both(z), table: other, crossTenant: src.crossTenant}
-		prevOuter := g.inOuterWhere
-		g.inOuterWhere = false
-		subWhere := g.where(sub, depth)
-		g.inOuterWhere = prevOuter
+		subWhere := g.subWhere(sub, depth)
 		if src.crossTenant {
 			subWhere = cat(subWhere, pair{" AND " + z + ".tenant_id = " + src.q[0] + ".tenant_id", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
 		}
@@ -1763,7 +1770,7 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 		op := pick(g.gen(), links)
 		z := g.alias()
 		sub := source{q: both(z), table: op.link.target, crossTenant: src.crossTenant}
-		subWhere := g.where(sub, depth)
+		subWhere := g.subWhere(sub, depth)
 		if src.crossTenant {
 			subWhere = cat(subWhere, pair{" AND " + z + ".tenant_id = " + src.q[0] + ".tenant_id", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
 		}
@@ -1783,7 +1790,7 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 		if op.col.kind == intKind {
 			col = g.gen().one("a", "b", "u", "g")
 		}
-		return cat(op.text, both(" IN (SELECT "+z+"."+col+" FROM "), g.tableName(other), both(" AS "+z+" WHERE "), g.where(sub, depth), both(")")), true
+		return cat(op.text, both(" IN (SELECT "+z+"."+col+" FROM "), g.tableName(other), both(" AS "+z+" WHERE "), g.subWhere(sub, depth), both(")")), true
 	}
 	child, ok := g.child(src)
 	if !ok {
@@ -1801,7 +1808,7 @@ func (g *IndexGen) queryTerm(src source, depth int) (pair, bool) {
 	}
 	cond := joined(" AND ", conds)
 	if g.r.IntN(2) == 0 {
-		cond = cat(cond, both(" AND "), g.where(sub, depth))
+		cond = cat(cond, both(" AND "), g.subWhere(sub, depth))
 	}
 	return cat(both("EXISTS (SELECT 1 FROM "), g.tableName(child.table), both(" AS "+z+" WHERE "), cond, both(")")), true
 }
@@ -1938,7 +1945,7 @@ func (g *IndexGen) item(src source) pair {
 		z := g.alias()
 		other := g.r.IntN(len(g.tables))
 		sub := source{q: both(z), table: other, crossTenant: src.crossTenant}
-		subWhere := g.where(sub, 0)
+		subWhere := g.subWhere(sub, 0)
 		if src.crossTenant {
 			subWhere = cat(subWhere, pair{" AND " + z + ".tenant_id = " + src.q[0] + ".tenant_id", " AND " + z + ".tenant_id = " + src.q[1] + ".tenant_id"})
 		}
@@ -1974,7 +1981,7 @@ func (g *IndexGen) item(src source) pair {
 			if g.r.IntN(2) == 0 {
 				return cat(both("ARRAY(SELECT "+z+".id FROM "), g.tableName(child.table), both(" AS "+z+" WHERE "), cond, both(" ORDER BY "+z+".id)"))
 			}
-			return cat(both("(SELECT count(*) FROM "), g.tableName(child.table), both(" AS "+z+" WHERE "), cond, both(" AND "), g.where(sub, 0), both(")"))
+			return cat(both("(SELECT count(*) FROM "), g.tableName(child.table), both(" AS "+z+" WHERE "), cond, both(" AND "), g.subWhere(sub, 0), both(")"))
 		}
 	}
 	return g.operand(src).text

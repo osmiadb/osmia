@@ -88,7 +88,6 @@ func (g *Gen) Cases(n int) []Case {
 		for _, tr := range transformations {
 			c := tr.make(g)
 			c.Transformation = tr.name
-			c.Features = g.featureList()
 			out = append(out, c)
 		}
 	}
@@ -140,7 +139,7 @@ func (g *Gen) where() Case {
 		part.where = and(s.where, c)
 		parts = append(parts, part)
 	}
-	return Case{Query: q.String(), Forms: split(q, parts)}
+	return Case{Query: q.String(), Forms: split(q, parts), Features: q.featureList()}
 }
 
 // in returns a query whose WHERE has x IN (S) in its outermost AND, and
@@ -154,14 +153,19 @@ func (g *Gen) in() Case {
 	s := q.parts[0]
 	// Every table has a key of INT64.
 	t := g.one2(g.exprType(s.sc), int64Type)
-	x := paren(g.operand(s.sc, t, 1))
+	var x string
+	xFeats := g.captureFeatures(func() {
+		x = paren(g.operand(s.sc, t, 1))
+	})
 	sub := g.core(s.sc, shape{items: [2]int{1, 2}, types: []*typ{t}})
 	// Fewer conditions, so that more rows pass.
 	if g.r.IntN(2) == 0 {
 		s.where = ""
+		s.whereFeats = nil
 	}
 	if g.r.IntN(2) == 0 {
 		sub.where = ""
+		sub.whereFeats = nil
 	}
 	// A column of S, most often, so that rows of S are equal to x.
 	var same []ref
@@ -171,15 +175,26 @@ func (g *Gen) in() Case {
 		}
 	}
 	if len(same) > 0 && g.r.IntN(4) > 0 {
-		sub.items[0].text = pick(g, same).text
+		chosen := pick(g, same)
+		sub.items[0].text = chosen.text
+		if chosen.t.nominal != "" {
+			sub.itemFeats[0] = map[string]bool{"query_nominal_type": true}
+		} else {
+			sub.itemFeats[0] = nil
+		}
 	}
+	if s.whereFeats == nil {
+		s.whereFeats = map[string]bool{}
+	}
+	maps.Copy(s.whereFeats, xFeats)
+	sub.collectFeatures(s.whereFeats)
 	ex := sub.clone()
 	ex.where = and(sub.where, paren(sub.items[0].text)+" = "+x)
 	form := s.clone()
 	s.where = and(s.where, x+" IN ("+sub.String()+")")
 	form.where = and(form.where, "EXISTS ("+ex.String()+")")
 	f := &query{with: q.with, parts: []*selectCore{form}}
-	return Case{Query: q.String(), Forms: []Form{{Name: "EXISTS", Statements: []string{f.String()}, Wider: true, Narrower: true}}}
+	return Case{Query: q.String(), Forms: []Form{{Name: "EXISTS", Statements: []string{f.String()}, Wider: true, Narrower: true}}, Features: q.featureList()}
 }
 
 // tableItem finds the name of a table that a FROM item reads, and its
@@ -195,7 +210,7 @@ var tableItem = regexp.MustCompile(`\bt([0-9]+) AS `)
 // of FROM names it, as the subquery runs where the query evaluates it.
 func (g *Gen) with() Case {
 	q := g.top(shape{items: [2]int{1, 3}})
-	c := Case{Query: q.String()}
+	c := Case{Query: q.String(), Features: q.featureList()}
 	whole := append(slices.Clone(q.with), &withQuery{name: "z", text: q.body()})
 	c.Forms = append(c.Forms, Form{Name: "the query in WITH", Statements: []string{withText(whole) + "SELECT * FROM z"}})
 
@@ -263,7 +278,7 @@ func (g *Gen) union() Case {
 			dedup = i + 2
 		}
 	}
-	c := Case{Query: q.String()}
+	c := Case{Query: q.String(), Features: q.featureList()}
 	each := make([]string, len(q.parts))
 	for i, p := range q.parts {
 		each[i] = (&query{with: q.with, parts: []*selectCore{p}}).String()
@@ -297,5 +312,5 @@ func (g *Gen) limit() Case {
 		n = 0
 	}
 	s.limit = strconv.Itoa(n)
-	return Case{Query: q.String(), Forms: []Form{{Name: "without LIMIT", Statements: []string{full}, Rows: Rows{Ordered: true, Limit: n}, Wider: true}}}
+	return Case{Query: q.String(), Forms: []Form{{Name: "without LIMIT", Statements: []string{full}, Rows: Rows{Ordered: true, Limit: n}, Wider: true}}, Features: q.featureList()}
 }

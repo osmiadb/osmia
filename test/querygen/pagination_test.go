@@ -257,15 +257,12 @@ func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string
 	byPath := map[string]int{}
 	pkWithRange := map[string]bool{}
 	basePKPrefix := map[string]bool{}
-	hasLinkHop := false
+	hopBases := map[string]bool{}
 	for _, r := range rows {
 		keyType := r[3].AsString()
 		path := r[7].AsString()
 		rangeCols := r[5].Elems()
-		isHop := strings.Contains(path, ".")
-		if isHop {
-			hasLinkHop = true
-		}
+		hopBase, _, isHop := strings.Cut(path, ".")
 		switch keyType {
 		case "PRIMARY_KEY":
 			if len(rangeCols) > 0 {
@@ -279,6 +276,9 @@ func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string
 			}
 		case "UNIQUE":
 			features["explain_unique"]++
+			if isHop {
+				hopBases[hopBase] = true
+			}
 		case "INDEX":
 			if len(rangeCols) == 0 {
 				features["explain_order_only_index"]++
@@ -291,11 +291,16 @@ func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string
 					features["explain_cross_link_hop"]++
 				}
 			}
+			if isHop {
+				hopBases[hopBase] = true
+			}
 			byPath[path]++
 		}
 	}
-	if hasLinkHop && len(basePKPrefix) > 0 {
-		features["explain_pk_prefix_link"]++
+	for hopBase := range hopBases {
+		if basePKPrefix[hopBase] {
+			features["explain_pk_prefix_link"]++
+		}
 	}
 	for path, n := range byPath {
 		if n >= 2 {

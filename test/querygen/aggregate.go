@@ -45,18 +45,25 @@ func (g *Gen) groupKey(sc *scope) string {
 // one to three calls of aggregate functions that compose. It returns the
 // call that combines each item over the parts of a split of the rows: the
 // key itself for a key.
-func (g *Gen) grouped(s *selectCore, keys []string) []string {
+func (g *Gen) grouped(s *selectCore, keys []string, keyFeats []map[string]bool) []string {
 	s.groupBy = keys
 	s.items = nil
+	s.itemFeats = nil
 	var combine []string
 	for i, k := range keys {
 		alias := "c" + strconv.Itoa(i)
 		s.items = append(s.items, item{text: k, alias: alias})
+		s.itemFeats = append(s.itemFeats, keyFeats[i])
 		combine = append(combine, alias)
 	}
 	for range 1 + g.r.IntN(3) {
-		it, c := g.aggregateItem(s.sc, "c"+strconv.Itoa(len(s.items)))
+		var it item
+		var c string
+		itFeats := g.captureFeatures(func() {
+			it, c = g.aggregateItem(s.sc, "c"+strconv.Itoa(len(s.items)))
+		})
 		s.items = append(s.items, it)
+		s.itemFeats = append(s.itemFeats, itFeats)
 		combine = append(combine, c)
 	}
 	return combine
@@ -95,11 +102,11 @@ func combined(q *query, s *selectCore, combine []string, p string) Form {
 func (g *Gen) aggregate() Case {
 	q := g.top(shape{items: [2]int{1, 3}})
 	s := q.parts[0]
-	combine := g.grouped(s, nil)
+	combine := g.grouped(s, nil, nil)
 	g.inWith = true
 	p := g.pred(s.sc, 2)
 	g.inWith = false
-	return Case{Query: q.String(), Forms: []Form{combined(q, s, combine, p)}}
+	return Case{Query: q.String(), Forms: []Form{combined(q, s, combine, p)}, Features: q.featureList()}
 }
 
 // group returns a query with GROUP BY of one or two keys, whose items are
@@ -109,15 +116,25 @@ func (g *Gen) aggregate() Case {
 func (g *Gen) group() Case {
 	q := g.top(shape{items: [2]int{1, 3}})
 	s := q.parts[0]
-	keys := []string{g.groupKey(s.sc)}
-	if g.r.IntN(2) == 0 {
-		keys = append(keys, g.groupKey(s.sc))
+	var keys []string
+	var keyFeats []map[string]bool
+	addKey := func() {
+		var k string
+		f := g.captureFeatures(func() {
+			k = g.groupKey(s.sc)
+		})
+		keys = append(keys, k)
+		keyFeats = append(keyFeats, f)
 	}
-	combine := g.grouped(s, keys)
+	addKey()
+	if g.r.IntN(2) == 0 {
+		addKey()
+	}
+	combine := g.grouped(s, keys, keyFeats)
 	g.inWith = true
 	p := g.pred(s.sc, 2)
 	g.inWith = false
-	return Case{Query: q.String(), Forms: []Form{combined(q, s, combine, p)}}
+	return Case{Query: q.String(), Forms: []Form{combined(q, s, combine, p)}, Features: q.featureList()}
 }
 
 // distinct returns a query with DISTINCT, and its forms: the query without
@@ -126,7 +143,7 @@ func (g *Gen) group() Case {
 func (g *Gen) distinct() Case {
 	q := g.top(shape{items: [2]int{1, 3}})
 	s := q.parts[0]
-	c := Case{Forms: []Form{{Name: "without DISTINCT, once each", Statements: []string{q.String()}, Rows: Rows{Dedup: 1}}}}
+	c := Case{Forms: []Form{{Name: "without DISTINCT, once each", Statements: []string{q.String()}, Rows: Rows{Dedup: 1}}}, Features: q.featureList()}
 	var keys []string
 	for _, it := range s.items {
 		if _, err := strconv.Atoi(it.text); err == nil {

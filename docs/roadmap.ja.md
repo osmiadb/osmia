@@ -1279,6 +1279,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * マイグレーションのすべて（[マイグレーション](design/migrations.ja.md)）。
 * メモリだけで動かす、バイナリの中のエンジン（[全体の形](design/migrations.ja.md#全体の形)）。
 * `osmia export` と `osmia import`（[`osmia export` と `osmia import`](design/cli.ja.md#osmia-export-と-osmia-import)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
+* `osmia fmt` と `osmia lint`（[`osmia fmt`](design/cli.ja.md#osmia-fmt)、[`osmia lint`](design/cli.ja.md#osmia-lint)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
 
 **後に回すもの**
 
@@ -1289,6 +1290,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 定義の組を、機械的に作る。`diff` が書いたファイルを適用すると、定義が宣言と同じになる。
 * `osmia schema inspect` の出力を宣言にすると、`diff` は、差がないと報告する。
 * すべての種類のオブジェクト（名目型と `SHARED` テーブルを含む）、循環する `Nullable` の単一・複合 `LINK`、Append-Only テーブル、一時停止した Consumer と Schedule、および記録の表を持つ DB を `osmia export` で書き出して空の `--in-memory` サーバーへ `osmia import` し、定義と行（`--tenant` 指定時の絞り込みを含む）が一致すること、その後に新しいマイグレーションだけを `osmia migrate up` で適用できること、および空でない DB や途中で切れたストリームを拒否することを確かめる。
+* `osmia fmt` がコメントを保って SQL を整形し、再実行しても出力が変わらないこと、`osmia migrate diff` と `osmia schema inspect` の出力が `osmia fmt --check` を通ること、および `osmia lint`（`--declaration` なしと指定ありの両方、標準入力と `--format json` を含む）が構文・名前・型の誤りを検出し、エラーの文面にデータの値を含めないことを確かめる。
 * 途中で何か起きたときの表（[`osmia migrate up`](design/migrations.ja.md#osmia-migrate-up)）のすべての行を、障害を注入して確かめる。
 * `--format json` の出力と、終了コードを確かめる。
 

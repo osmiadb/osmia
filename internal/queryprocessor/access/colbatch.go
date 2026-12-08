@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -25,9 +26,12 @@ import (
 // scan reads, without the IDs of the columns: what the row holds of the
 // table as the table stores it.
 
-// ColBatchRows is the most rows of a ColBatch, and of a slice of rows that
-// a Select gets.
-const ColBatchRows = 2048
+// ColBatchRows is the most rows of a ColBatch, and ColBatchBytes bounds the
+// raw row bytes decoded into a single ColBatch (always at least one row).
+const (
+	ColBatchRows  = 2048
+	ColBatchBytes = 1 << 20
+)
 
 // ColBatch holds rows of an Append-Only table by column.
 type ColBatch struct {
@@ -127,33 +131,97 @@ func (d *colDecoder) ids(all bool) []uint32 {
 	return out
 }
 
+// MemorySize returns the working-memory footprint in bytes of b: its per-row
+// metadata slices and every decoded column vector.
+func (b *ColBatch) MemorySize() int {
+	// Per-row metadata: Sel (2 B) + Times (8 B) + Seqs (8 B) + Bytes (8 B) = 26 B.
+	n := b.Len * 26
+	for _, v := range b.Cols {
+		if v == nil {
+			continue
+		}
+		n += len(v.Null)
+		if v.Ints != nil {
+			n += len(v.Ints) * 8
+		}
+		n += ValuesMemorySize(v.Values)
+	}
+	return n
+}
+
 // decode returns the ColBatch of the rows of b, with every row in its
 // selection. A value can hold the fields of other columns too, which it
 // skips. It fails when a field is not valid, and when a column that does
 // not allow NULL has no field.
 func (d *colDecoder) decode(b txn.ColumnarBatch) (*ColBatch, error) {
+	return d.decodeAccounted(b, nil)
+}
+
+// decodeAccounted is decode, charging the decoded ColBatch's working memory
+// to scope as vectors and values are populated when scope is not nil.
+func (d *colDecoder) decodeAccounted(b txn.ColumnarBatch, scope *account.Statement) (*ColBatch, error) {
 	t := d.def
 	n := len(b.Times)
 	if n > ColBatchRows {
 		return nil, fmt.Errorf("a batch of the Append-Only table %d has %d rows, more than %d", t.ID, n, ColBatchRows)
+	}
+	if scope != nil && n > 0 {
+		base := n * 26
+		for pos, w := range d.want {
+			if !w {
+				continue
+			}
+			base += n * (1 + ValueSlotBytes)
+			if intKinds[t.Columns[pos].Type.Kind()] {
+				base += n * 8
+			}
+		}
+		if err := scope.Hold(base); err != nil {
+			return nil, err
+		}
 	}
 	cb := &ColBatch{Len: n, Sel: selectAll(n), Times: b.Times, Seqs: b.Seqs, Bytes: make([]int, n), Cols: make([]*Vector, len(t.Columns))}
 	for pos, w := range d.want {
 		if !w {
 			continue
 		}
-		kind := t.Columns[pos].Type.Kind()
+		c := t.Columns[pos]
+		kind := c.Type.Kind()
 		v := &Vector{Kind: kind, Null: make([]bool, n), Values: make([]types.Value, n)}
 		if intKinds[kind] {
 			v.Ints = make([]int64, n)
 		}
+		initNull, initVal := true, types.Null()
+		var initInt int64
+		if c.HasOriginDefault {
+			orig, err := originDefault(c)
+			if err != nil {
+				return nil, fmt.Errorf("decode a row of the Append-Only table %d: the column %q origin default: %w", t.ID, c.Name, err)
+			}
+			if !orig.IsNull() {
+				initNull, initVal = false, orig
+				if v.Ints != nil {
+					initInt = IntOf(orig)
+				}
+				if scope != nil && n > 0 {
+					if extra := ValueMemorySize(orig) - ValueSlotBytes; extra > 0 {
+						if err := scope.Hold(n * extra); err != nil {
+							return nil, err
+						}
+					}
+				}
+			}
+		}
 		for i := range n {
-			v.Null[i], v.Values[i] = true, types.Null()
+			v.Null[i], v.Values[i] = initNull, initVal
+			if v.Ints != nil && !initNull {
+				v.Ints[i] = initInt
+			}
 		}
 		cb.Cols[pos] = v
 	}
 	for i, value := range b.Values {
-		if err := d.row(cb, i, value); err != nil {
+		if err := d.row(cb, i, value, scope); err != nil {
 			return nil, err
 		}
 	}
@@ -168,8 +236,9 @@ func (d *colDecoder) decode(b txn.ColumnarBatch) (*ColBatch, error) {
 	return cb, nil
 }
 
-// row decodes the canonical value value of the row at i into cb.
-func (d *colDecoder) row(cb *ColBatch, i int, value []byte) error {
+// row decodes the canonical value value of the row at i into cb, charging
+// each non-NULL value's extra memory above ValueSlotBytes to scope when non-nil.
+func (d *colDecoder) row(cb *ColBatch, i int, value []byte, scope *account.Statement) error {
 	t := d.def
 	next := 0
 	var last uint64
@@ -202,6 +271,20 @@ func (d *colDecoder) row(cb *ColBatch, i int, value []byte) error {
 			return fmt.Errorf("decode a row of the Append-Only table %d: the column %q: %w", t.ID, c.Name, err)
 		}
 		vec := cb.Cols[pos]
+		if scope != nil {
+			oldExtra := 0
+			if !vec.Null[i] {
+				oldExtra = ValueMemorySize(vec.Values[i]) - ValueSlotBytes
+			}
+			newExtra := ValueMemorySize(v) - ValueSlotBytes
+			if delta := newExtra - oldExtra; delta > 0 {
+				if err := scope.Hold(delta); err != nil {
+					return err
+				}
+			} else if delta < 0 {
+				scope.ReleaseBytes(-delta)
+			}
+		}
 		vec.Null[i], vec.Values[i] = false, v
 		if vec.Ints != nil {
 			vec.Ints[i] = IntOf(v)
@@ -241,6 +324,38 @@ func RecordTimeRead(tx ReverseTxn, t Table, lo, hi int64, src txn.Source) error 
 	return tx.RecordReadRange(src, lower, upper)
 }
 
+// sliceColumnarBatch returns the sub-batch of rows [lo, hi) of b without
+// copying underlying slice data.
+func sliceColumnarBatch(b txn.ColumnarBatch, lo, hi int) txn.ColumnarBatch {
+	var out txn.ColumnarBatch
+	if b.Tenants != nil {
+		out.Tenants = b.Tenants[lo:hi]
+	}
+	out.Times = b.Times[lo:hi]
+	out.Seqs = b.Seqs[lo:hi]
+	out.Values = b.Values[lo:hi]
+	return out
+}
+
+// forEachBoundedSubBatch slices b into contiguous sub-batches each bounded by
+// ColBatchRows and ColBatchBytes (always at least one row) and calls fn with
+// the starting offset and sub-batch.
+func forEachBoundedSubBatch(b txn.ColumnarBatch, fn func(lo int, sub txn.ColumnarBatch) error) error {
+	for lo := 0; lo < len(b.Times); {
+		hi := lo + 1
+		rawBytes := len(b.Values[lo])
+		for hi < len(b.Times) && hi-lo < ColBatchRows && rawBytes+len(b.Values[hi]) <= ColBatchBytes {
+			rawBytes += len(b.Values[hi])
+			hi++
+		}
+		if err := fn(lo, sliceColumnarBatch(b, lo, hi)); err != nil {
+			return err
+		}
+		lo = hi
+	}
+	return nil
+}
+
 // ScanTimeBatches reads the rows of the Append-Only table t in the range s
 // through tx, and calls fn with each ColBatch, in the order of
 // txn.ColumnarRead. fn returns false to stop the scan. In a table with a
@@ -248,6 +363,12 @@ func RecordTimeRead(tx ReverseTxn, t Table, lo, hi int64, src txn.Source) error 
 // every tenant for the zero ID. ScanTimeBatches records no read: the
 // caller records the range that it reads with RecordTimeRead.
 func ScanTimeBatches(tx ColumnarTxn, t Table, s TimeScan, fn func(b *ColBatch) (bool, error)) error {
+	return ScanTimeBatchesAccounted(tx, nil, t, s, fn)
+}
+
+// ScanTimeBatchesAccounted is ScanTimeBatches with working-memory accounting
+// for each live decoded ColBatch in a child scope of acct when acct is not nil.
+func ScanTimeBatchesAccounted(tx ColumnarTxn, acct *account.Statement, t Table, s TimeScan, fn func(b *ColBatch) (bool, error)) error {
 	if s.Lo > s.Hi {
 		return nil
 	}
@@ -265,30 +386,48 @@ func ScanTimeBatches(tx ColumnarTxn, t Table, s TimeScan, fn func(b *ColBatch) (
 		fd := newColDecoder(def, s.Filter)
 		o.Filter = fd.ids(false)
 		o.Select = func(b txn.ColumnarBatch) ([]int, error) {
-			cb, err := fd.decode(b)
+			var out []int
+			err := forEachBoundedSubBatch(b, func(lo int, sub txn.ColumnarBatch) error {
+				var scope *account.Statement
+				if acct != nil {
+					scope = acct.Scope()
+					defer scope.Release()
+				}
+				cb, err := fd.decodeAccounted(sub, scope)
+				if err != nil {
+					return err
+				}
+				if err := s.Select(cb); err != nil {
+					return err
+				}
+				for _, i := range cb.Sel {
+					out = append(out, lo+int(i))
+				}
+				return nil
+			})
 			if err != nil {
 				return nil, err
-			}
-			if err := s.Select(cb); err != nil {
-				return nil, err
-			}
-			out := make([]int, len(cb.Sel))
-			for k, i := range cb.Sel {
-				out[k] = int(i)
 			}
 			return out, nil
 		}
 	}
 	err := tx.ScanColumnar(def, o, func(b txn.ColumnarBatch) error {
-		cb, err := d.decode(b)
-		if err != nil {
+		return forEachBoundedSubBatch(b, func(_ int, sub txn.ColumnarBatch) error {
+			var scope *account.Statement
+			if acct != nil {
+				scope = acct.Scope()
+				defer scope.Release()
+			}
+			cb, err := d.decodeAccounted(sub, scope)
+			if err != nil {
+				return err
+			}
+			more, err := fn(cb)
+			if err == nil && !more {
+				return errTimeScanStop
+			}
 			return err
-		}
-		more, err := fn(cb)
-		if err == nil && !more {
-			return errTimeScanStop
-		}
-		return err
+		})
 	})
 	if errors.Is(err, errTimeScanStop) {
 		return nil

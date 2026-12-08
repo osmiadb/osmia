@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -239,6 +240,7 @@ type multiEnv struct {
 	router   *multiRouter
 	query    *Processor
 	ref      *Processor
+	refEnv   *env
 	shards   []*instrumentedShard
 }
 
@@ -360,6 +362,7 @@ func newMultiEnv(t testing.TB) *multiEnv {
 		router:   router,
 		query:    qProc,
 		ref:      ref,
+		refEnv:   refEnv,
 		shards:   allShards,
 	}
 }
@@ -1666,3 +1669,389 @@ func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 		t.Errorf("the page of every tenant = %v, want INVALID_REQUEST", err)
 	}
 }
+
+// seedDLQEvents writes StreamEvent payloads and ConsumerDLQ/ConsumerDLQAge keys
+// directly to the owning shard and to ref so dead_letters(c) queries exercise
+// both NoTenant (shard_0) and tenanted (shard_1..8) DLQ entries identically.
+func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, count int) {
+	e.t.Helper()
+	catVer := e.catalogs.Take(e.router.meta.machine.CatalogVersion())
+	defer e.catalogs.Release(catVer)
+	v, err := e.router.meta.machine.Views().View()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	reader := catVer.Reader(v.Get)
+	streamID, found, err := reader.Name(catalog.PublicID, streamName)
+	if err != nil || !found {
+		e.t.Fatalf("lookup stream %q: found=%v err=%v", streamName, found, err)
+	}
+	consumerID, found, err := reader.Name(catalog.PublicID, consumerName)
+	if err != nil || !found {
+		e.t.Fatalf("lookup consumer %q: found=%v err=%v", consumerName, found, err)
+	}
+	// Resolve the corresponding IDs on ref (identical DDL order, but look up directly).
+	refV, err := e.refEnv.machine.Views().View()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer func() { _ = refV.Close() }()
+	refCat := catalog.NewVersions().Take(refV.CatalogVersion())
+	refReader := refCat.Reader(refV.Get)
+	refStreamID, found, err := refReader.Name(catalog.PublicID, streamName)
+	if err != nil || !found {
+		e.t.Fatalf("lookup ref stream %q: found=%v err=%v", streamName, found, err)
+	}
+	refConsumerID, found, err := refReader.Name(catalog.PublicID, consumerName)
+	if err != nil || !found {
+		e.t.Fatalf("lookup ref consumer %q: found=%v err=%v", consumerName, found, err)
+	}
+
+	kt := keyspace.NoTenant()
+	targetShard := e.router.global
+	if tnStr != "" {
+		kt = keyspace.ForTenant(tnStr)
+		sh, err := e.router.ShardForTenant(tnStr)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		targetShard = sh.(*instrumentedShard)
+	}
+
+	commitDLQ := func(proc *Processor, log *recordingLog, m *statemachine.Machine, sID, cID catalog.ObjectID) {
+		var tn tenant.ID
+		if tnStr != "" {
+			var err error
+			tn, err = tenant.Parse(tnStr, "dlq tenant")
+			if err != nil {
+				e.t.Fatal(err)
+			}
+		}
+		// Emit real events via ExecuteTx so Adjudicator and State Machine stay in sync.
+		var emitSteps []Step
+		for i := range count {
+			emitSteps = append(emitSteps, step(fmt.Sprintf("EMIT INTO %s TYPE 'dlq_%s_%d' PAYLOAD X'70%02x'", streamName, tnStr, i+1, i+1)))
+		}
+		if _, err := proc.ExecuteTx(e.t.Context(), tn, emitSteps, nil, nil); err != nil {
+			e.t.Fatalf("emit DLQ backing events on %q: %v", tnStr, err)
+		}
+
+		<-m.Views().Wait(log.CommittedLSN())
+		sv, err := m.Views().View()
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		seqSpan, err := keyspace.StreamBySeqSpan(uint64(sID), kt)
+		if err != nil {
+			_ = sv.Close()
+			e.t.Fatal(err)
+		}
+		type emittedRef struct {
+			ref     keyspace.StreamEventRef
+			eventID [16]byte
+		}
+		var refs []emittedRef
+		err = sv.Scan(seqSpan.Start, seqSpan.End, func(_, val []byte) error {
+			bySeq, decErr := keyspace.DecodeStreamBySeqValue(val)
+			if decErr != nil {
+				return decErr
+			}
+			rawEv, evErr := sv.StreamEvent(logentry.StreamID(sID), bySeq.Pos)
+			if evErr != nil {
+				return evErr
+			}
+			ev, decErr := logentry.DecodeStreamEvent(rawEv)
+			if decErr != nil {
+				return decErr
+			}
+			refs = append(refs, emittedRef{ref: bySeq.StreamEventRef, eventID: ev.EventID})
+			return nil
+		})
+		_ = sv.Close()
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if len(refs) < count {
+			e.t.Fatalf("expected at least %d emitted stream events for %q, got %d", count, tnStr, len(refs))
+		}
+		refs = refs[len(refs)-count:]
+
+		var muts []logentry.Mutation
+		var writes []commitrequest.Range
+		var oldestAt int64
+		for i := range count {
+			seq := uint64(i + 1)
+			evID := refs[i].eventID
+			at := t0.UnixMicro() + int64(i+1)*1000
+			if i == 0 || at < oldestAt {
+				oldestAt = at
+			}
+			dl := keyspace.ConsumerDeadLetter{
+				Event: keyspace.ConsumerEvent{
+					StreamEventRef: refs[i].ref,
+					Seq:            seq,
+					EmittedAt:      at - 500,
+					VisibleAt:      at - 500,
+					Type:           fmt.Sprintf("dlq_%s_%d", tnStr, i+1),
+				},
+				Reason:       keyspace.DeadLetterTerm,
+				DeliverCount: 1,
+			}
+			dlqKey, err := keyspace.ConsumerDLQKey(uint64(cID), kt, at, evID)
+			if err != nil {
+				e.t.Fatal(err)
+			}
+			muts = append(muts, logentry.TablePut{Key: dlqKey, Value: keyspace.EncodeConsumerDeadLetter(dl)})
+			writes = append(writes, commitrequest.Point(dlqKey))
+		}
+		ageKey, err := keyspace.ConsumerDLQAgeKey(uint64(cID), oldestAt, kt)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		muts = append(muts, logentry.TablePut{Key: ageKey, Value: []byte{}})
+		writes = append(writes, commitrequest.Point(ageKey))
+
+		ans, err := proc.adj.Commit(e.t.Context(), commitrequest.Request{
+			Snapshot:  log.CommittedLSN(),
+			Writes:    writes,
+			Mutations: muts,
+			Catalog:   m.CatalogVersion(),
+		})
+		if err != nil || ans.Kind != commitrequest.Committed {
+			e.t.Fatalf("commit DLQ keys: ans=%+v err=%v", ans, err)
+		}
+		<-m.Views().Wait(ans.LSN)
+		proc.adj.Release(ans.LSN)
+	}
+
+	commitDLQ(targetShard.proc, targetShard.log, targetShard.machine, streamID.ID, consumerID.ID)
+	commitDLQ(e.ref, e.refEnv.log, e.refEnv.machine, refStreamID.ID, refConsumerID.ID)
+}
+
+// NoTenant ConsumerState per-tenant subranges (marks 0x01..0x08, including
+// ConsumerDLQSpan 0x06) live exclusively on shard_0. Reverse scans
+// (ORDER BY dead_lettered_at DESC and prev_page_token) when dataShards are
+// open must route exclusively to shard_0 instead of failing with INTERNAL,
+// and forward scans must not touch shard_1..8.
+func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(
+		step("CREATE STREAM ev"),
+		step("CREATE CONSUMER worker ON ev"),
+		step("CREATE TABLE items (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
+	)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	sids := shardmap.DefaultDataShardIDs()
+	t1 := byShard[sids[0]][0]
+	e.execTenant(t1, step("INSERT INTO items (id) VALUES (1)"))
+	e.execShared(step("EMIT INTO ev TYPE 'ping' PAYLOAD X''"))
+	e.seedDLQEvents("ev", "worker", "", 4)
+	e.seedDLQEvents("ev", "worker", t1, 2)
+
+	// 1. Reverse ORDER BY dead_lettered_at DESC with dataShards open via
+	//    EXISTS over a Stream (pinnedStreamPage=true opens shard_0 and shard_1..8).
+	const descSQL = "SELECT type, dead_lettered_at FROM dead_letters(worker) WHERE tenant IS NULL AND EXISTS (SELECT 1 FROM ev) ORDER BY dead_lettered_at DESC"
+	descRef := &queryRows{}
+	refTok1, err := e.ref.QueryPage(t.Context(), tenant.ID{}, descSQL, nil, 2, "", descRef)
+	if err != nil {
+		t.Fatalf("ref QueryPage DESC failed: %v", err)
+	}
+	e.resetCounters()
+	descGot := &queryRows{}
+	gotTok1, err := e.query.QueryPage(t.Context(), tenant.ID{}, descSQL, nil, 2, "", descGot)
+	if err != nil {
+		t.Fatalf("multi QueryPage DESC (NoTenant dead_letters with dataShards open) failed: %v", err)
+	}
+	if !reflect.DeepEqual(descGot.Rows, descRef.Rows) {
+		t.Fatalf("DESC page 1 rows = %v, want %v", descGot.Rows, descRef.Rows)
+	}
+	if gotTok1.Next == "" || refTok1.Next == "" {
+		t.Fatalf("DESC page 1 next token empty: got=%q ref=%q", gotTok1.Next, refTok1.Next)
+	}
+
+	// 2. Forward paginated walk + prev_page_token backward walk (which triggers
+	//    ScanReverse on ConsumerDLQSpan(NoTenant)) with dataShards open.
+	const ascSQL = "SELECT type, dead_lettered_at FROM dead_letters(worker) WHERE tenant IS NULL AND EXISTS (SELECT 1 FROM ev) ORDER BY dead_lettered_at ASC"
+	p1 := &queryRows{}
+	tok1, err := e.query.QueryPage(t.Context(), tenant.ID{}, ascSQL, nil, 2, "", p1)
+	if err != nil {
+		t.Fatalf("multi QueryPage ASC page 1 failed: %v", err)
+	}
+	p2 := &queryRows{}
+	tok2, err := e.query.QueryPage(t.Context(), tenant.ID{}, ascSQL, nil, 2, tok1.Next, p2)
+	if err != nil {
+		t.Fatalf("multi QueryPage ASC page 2 failed: %v", err)
+	}
+	if tok2.Prev == "" {
+		t.Fatal("ASC page 2 returned empty prev_page_token")
+	}
+	pBack := &queryRows{}
+	if _, err := e.query.QueryPage(t.Context(), tenant.ID{}, ascSQL, nil, 2, tok2.Prev, pBack); err != nil {
+		t.Fatalf("multi QueryPage prev_page_token (NoTenant dead_letters reverse scan) failed: %v", err)
+	}
+	if !reflect.DeepEqual(pBack.Rows, p1.Rows) {
+		t.Fatalf("prev_page_token rows = %v, want page 1 rows %v", pBack.Rows, p1.Rows)
+	}
+
+	// 3. Direct MultiView routing: forward and reverse scans of NoTenant
+	//    ConsumerState per-tenant submarks (0x01..0x08) must hit ONLY shard_0
+	//    (0 scans on shard_1..8), while shard-wide marks (0x00, 0x09) still
+	//    fan out across shard_0 and shard_1..8.
+	r := newRouting(t)
+	global := r.e.router.global
+	const consumerID = 77
+	none := keyspace.NoTenant()
+	dlqSpan, err := keyspace.ConsumerDLQSpan(consumerID, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantSpan, err := keyspace.ConsumerTenantStateSpan(consumerID, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlqKey, err := keyspace.ConsumerDLQKey(consumerID, none, 1000, [16]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ageKey, err := keyspace.ConsumerDLQAgeKey(consumerID, 1000, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.put(t, global, dlqKey, []byte("g"))
+	r.put(t, global, ageKey, []byte("ga"))
+	r.put(t, r.shA, ageKey, []byte("aa"))
+
+	mv := r.multiView(t)
+	for _, tc := range []struct {
+		name string
+		span keyspace.Span
+	}{
+		{"ConsumerDLQSpan(NoTenant)", dlqSpan},
+		{"ConsumerTenantStateSpan(NoTenant)", tenantSpan},
+	} {
+		r.e.resetCounters()
+		var got int
+		if err := mv.Scan(nil, tc.span.Start, tc.span.End, func(_, _ []byte) error {
+			got++
+			return nil
+		}); err != nil {
+			t.Fatalf("forward Scan %s: %v", tc.name, err)
+		}
+		if got != 1 {
+			t.Fatalf("forward Scan %s got %d keys, want 1", tc.name, got)
+		}
+		if global.scansCalled.Load() != 1 {
+			t.Fatalf("forward Scan %s: shard_0 scansCalled = %d, want 1", tc.name, global.scansCalled.Load())
+		}
+		for _, sh := range r.e.router.dataShards {
+			if n := sh.scansCalled.Load(); n != 0 {
+				t.Fatalf("forward Scan %s: %s scansCalled = %d, want 0", tc.name, sh.id, n)
+			}
+		}
+
+		r.e.resetCounters()
+		got = 0
+		if err := mv.ScanReverse(nil, tc.span.Start, tc.span.End, func(_, _ []byte) error {
+			got++
+			return nil
+		}); err != nil {
+			t.Fatalf("ScanReverse %s: %v", tc.name, err)
+		}
+		if got != 1 {
+			t.Fatalf("ScanReverse %s got %d keys, want 1", tc.name, got)
+		}
+	}
+
+	// Shard-wide ConsumerDLQAgeSpan (0x09) and ConsumerShardMeta (0x00) still fan out.
+	ageSpan := keyspace.ConsumerDLQAgeSpan(consumerID)
+	r.e.resetCounters()
+	var ageCount int
+	if err := mv.Scan(nil, ageSpan.Start, ageSpan.End, func(_, _ []byte) error {
+		ageCount++
+		return nil
+	}); err != nil {
+		t.Fatalf("Scan ConsumerDLQAgeSpan: %v", err)
+	}
+	if ageCount != 2 || global.scansCalled.Load() == 0 || r.shA.scansCalled.Load() == 0 {
+		t.Fatalf("Scan ConsumerDLQAgeSpan: count=%d global=%d shA=%d, want 2 and scans on both", ageCount, global.scansCalled.Load(), r.shA.scansCalled.Load())
+	}
+}
+
+// Layer 2 MidScanProbe for MultiView.scanMerged: streaming large rows across
+// all 8 Data Shards must not amplify live heap via eager multi-shard chunk
+// prefetching or buffering all 8 large values simultaneously in the merge heap.
+func TestMultiViewScanMergedMidScanProbeBoundedHeap(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(step("CREATE TABLE blobs (tn STRING, id INT64, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
+
+	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	sids := shardmap.DefaultDataShardIDs()
+
+	// 8 shards x 2 rows x 10 MiB = 160 MiB total across the 8 Data Shards.
+	// Without lazy large-value loading and pull-on-demand chunking, scanMerged
+	// buffers 8 merge-head chunks + 8 prefetched chunks (~160 MiB live heap)
+	// while the streaming callback is invoked.
+	const (
+		rowBytes  = 10 << 20
+		rowsPerSh = 2
+	)
+	for i, sid := range sids {
+		tn := byShard[sid][0]
+		for r := range rowsPerSh {
+			// Give each row distinct bytes so compression/dedup cannot hide heap usage.
+			payload := strings.Repeat(string(byte('a'+i)), rowBytes)
+			e.execTenant(tn, step("INSERT INTO blobs (id, body) VALUES (?, ?)", i64(int64(r+1)), types.StringValue(payload)))
+		}
+	}
+
+	readLiveHeap := func() uint64 {
+		runtime.GC()
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return ms.HeapAlloc
+	}
+
+	baseline := readLiveHeap()
+	var (
+		peakDelta uint64
+		seenRows  int
+	)
+	probe := &callbackRows{
+		onRow: func(row []types.Value) error {
+			seenRows++
+			if seenRows == 1 || seenRows == 4 || seenRows == 8 {
+				if cur := readLiveHeap(); cur > baseline {
+					if d := cur - baseline; d > peakDelta {
+						peakDelta = d
+					}
+				}
+			}
+			// Keep row alive across measurement of the current row only.
+			runtime.KeepAlive(row)
+			return nil
+		},
+	}
+	if err := e.query.Query(t.Context(), tenant.ID{}, "SELECT tn, id, body FROM blobs", nil, probe); err != nil {
+		t.Fatalf("streaming Query over 8x2x10MiB blobs failed: %v", err)
+	}
+	if seenRows != len(sids)*rowsPerSh {
+		t.Fatalf("seenRows = %d, want %d", seenRows, len(sids)*rowsPerSh)
+	}
+	// With bounded chunks + lazy large-value loading, only 1 large row (~10 MiB)
+	// plus its decoded copy (~20-45 MiB with GC headroom) are live at once;
+	// well under 65 MiB (vs ~180 MiB when all 8 shards buffer and prefetch).
+	const maxMidScanDelta = 65 << 20
+	t.Logf("MultiView.scanMerged MidScanProbe: rows=%d peakLiveHeapDelta=%d MiB (bound=%d MiB)", seenRows, peakDelta>>20, maxMidScanDelta>>20)
+	if peakDelta > maxMidScanDelta {
+		t.Fatalf("MultiView.scanMerged MidScanProbe live heap delta = %d MiB, exceeds bound %d MiB (unbounded multi-shard chunk buffering/prefetch)", peakDelta>>20, maxMidScanDelta>>20)
+	}
+}
+
+type callbackRows struct {
+	onRow func([]types.Value) error
+}
+
+func (c *callbackRows) Columns([]exec.Column) error { return nil }
+func (c *callbackRows) Row(v []types.Value) error   { return c.onRow(v) }

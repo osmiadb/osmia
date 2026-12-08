@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -69,8 +70,9 @@ type vecPred interface {
 
 // vecValue is an expression that the scan evaluates by column.
 type vecValue interface {
-	// values returns the value of the expression for each row of sel of b.
-	values(b *access.ColBatch, sel []uint16, env *bind.Env) ([]types.Value, error)
+	// values returns the value of the expression for each row of sel of b,
+	// charging its live output slice memory to acct when acct is not nil.
+	values(b *access.ColBatch, sel []uint16, env *bind.Env, acct *account.Statement) ([]types.Value, error)
 }
 
 // vecCompiler compiles the expressions of a scan of the table of width
@@ -484,7 +486,12 @@ func (p *vecNot) eval(b *access.ColBatch, sel []uint16, env *bind.Env, out []typ
 // vecConst is an operand as a vecValue.
 type vecConst vecOperand
 
-func (o vecConst) values(b *access.ColBatch, sel []uint16, _ *bind.Env) ([]types.Value, error) {
+func (o vecConst) values(b *access.ColBatch, sel []uint16, _ *bind.Env, acct *account.Statement) ([]types.Value, error) {
+	if acct != nil && len(sel) > 0 {
+		if err := acct.Hold(len(sel) * access.ValueSlotBytes); err != nil {
+			return nil, err
+		}
+	}
 	out := make([]types.Value, len(sel))
 	for k, i := range sel {
 		out[k] = vecOperand(o).at(b, i)
@@ -498,10 +505,15 @@ type vecCall struct {
 	apply func(vs []types.Value, env *bind.Env) (types.Value, error)
 }
 
-func (c *vecCall) values(b *access.ColBatch, sel []uint16, env *bind.Env) ([]types.Value, error) {
+func (c *vecCall) values(b *access.ColBatch, sel []uint16, env *bind.Env, acct *account.Statement) ([]types.Value, error) {
+	var argScope *account.Statement
+	if acct != nil {
+		argScope = acct.Scope()
+		defer argScope.Release()
+	}
 	cols := make([][]types.Value, len(c.args))
 	for j, a := range c.args {
-		vs, err := a.values(b, sel, env)
+		vs, err := a.values(b, sel, env, argScope)
 		if err != nil {
 			return nil, err
 		}
@@ -516,6 +528,11 @@ func (c *vecCall) values(b *access.ColBatch, sel []uint16, env *bind.Env) ([]typ
 		v, err := c.apply(vs, env)
 		if err != nil {
 			return nil, err
+		}
+		if acct != nil {
+			if err := acct.Hold(access.ValueMemorySize(v)); err != nil {
+				return nil, err
+			}
 		}
 		out[k] = v
 	}

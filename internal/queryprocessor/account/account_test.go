@@ -314,3 +314,44 @@ func TestStatementReleaseBytesFreesMemory(t *testing.T) {
 		t.Fatalf("root st.Memory() = %d, want 120", st.Memory())
 	}
 }
+
+// ActiveScopes and PeakMemory track open child scopes and peak statement
+// working memory across nested scopes, double releases, and reused scopes.
+func TestStatementScopeAuditAndPeakMemory(t *testing.T) {
+	st := newTransaction(t).Statement()
+	if st.ActiveScopes() != 0 || st.PeakMemory() != 0 {
+		t.Fatalf("initial ActiveScopes=%d PeakMemory=%d, want 0, 0", st.ActiveScopes(), st.PeakMemory())
+	}
+	s1 := st.Scope()
+	s2 := s1.Scope()
+	if st.ActiveScopes() != 2 || s1.ActiveScopes() != 2 || s2.ActiveScopes() != 2 {
+		t.Fatalf("after 2 Scope(): ActiveScopes = (%d, %d, %d), want (2, 2, 2)", st.ActiveScopes(), s1.ActiveScopes(), s2.ActiveScopes())
+	}
+	if err := s1.Hold(1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Hold(2500); err != nil {
+		t.Fatal(err)
+	}
+	if st.PeakMemory() != 3500 || s2.PeakMemory() != 3500 {
+		t.Fatalf("PeakMemory = (%d, %d), want 3500", st.PeakMemory(), s2.PeakMemory())
+	}
+	s2.Release()
+	// Double release must be a no-op and not underflow ActiveScopes.
+	s2.Release()
+	if st.ActiveScopes() != 1 || st.Memory() != 1000 || st.PeakMemory() != 3500 {
+		t.Fatalf("after s2.Release() x2: scopes=%d mem=%d peak=%d, want 1, 1000, 3500", st.ActiveScopes(), st.Memory(), st.PeakMemory())
+	}
+	// Reusing a released scope via Hold reactivates it cleanly.
+	if err := s2.Hold(500); err != nil {
+		t.Fatal(err)
+	}
+	if st.ActiveScopes() != 2 || st.Memory() != 1500 {
+		t.Fatalf("after s2 reuse: scopes=%d mem=%d, want 2, 1500", st.ActiveScopes(), st.Memory())
+	}
+	s2.Release()
+	s1.Release()
+	if st.ActiveScopes() != 0 || st.Memory() != 0 || st.PeakMemory() != 3500 {
+		t.Fatalf("after all released: scopes=%d mem=%d peak=%d, want 0, 0, 3500", st.ActiveScopes(), st.Memory(), st.PeakMemory())
+	}
+}

@@ -146,6 +146,9 @@ func (m *pageTestTxn) Settle(commitrequest.ConsumerSettle, bool) error { return 
 func (m *pageTestTxn) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
 	return nil, errors.New("the transaction of the test takes no event of a DLQ")
 }
+func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string) error {
+	return errors.New("the transaction of the test moves no consumer")
+}
 func (m *pageTestTxn) Emits() int                                                         { return 0 }
 func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, bool, string)              {}
 func (m *pageTestTxn) PurgeStreams(string)                                                {}

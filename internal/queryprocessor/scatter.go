@@ -673,6 +673,10 @@ func (b *metaBindView) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, strin
 	b.mv.wroteOnce()
 	return nil, b.mv.wrote()
 }
+func (b *metaBindView) Seek(commitrequest.ConsumerSeek, string) error {
+	b.mv.wroteOnce()
+	return b.mv.wrote()
+}
 func (b *metaBindView) Emits() int                                            { return 0 }
 func (b *metaBindView) TruncateStream(catalog.ObjectID, string, bool, string) { b.mv.wroteOnce() }
 func (b *metaBindView) PurgeStreams(string)                                   { b.mv.wroteOnce() }
@@ -908,8 +912,8 @@ func noTenantStreamRange(lower, upper []byte) bool {
 }
 
 // noTenantConsumerRange reports whether [lower, upper) falls within the span
-// of the per-tenant Consumer state keys (marks 0x01..0x08, excluding
-// shard-wide shard metadata 0x00 and DLQ age 0x09) of one Consumer with no
+// of the per-tenant Consumer state keys (keyspace.ConsumerTenantStateSpan,
+// without the keys of the state of the shard) of one Consumer with no
 // tenant, which live exclusively on Shard 0.
 func noTenantConsumerRange(lower, upper []byte) bool {
 	if upper == nil {
@@ -926,10 +930,9 @@ func noTenantConsumerRange(lower, upper []byte) bool {
 // streamShards returns the shards that hold the keys of the kind k of a
 // Stream in [lower, upper): the Data Shard of one tenant when the range is
 // in the span of that tenant, Shard 0 when it is in the span of the events
-// with no tenant or in the per-tenant state submarks (0x01..0x08) of a
-// Consumer with no tenant, and Shard 0 and every Data Shard otherwise
-// (including shard-wide Consumer marks 0x00 and 0x09). Each shard is once
-// in the result.
+// with no tenant or in the per-tenant state of a Consumer with no tenant,
+// and Shard 0 and every Data Shard otherwise (including the keys of the
+// state of the shard of a Consumer). Each shard is once in the result.
 func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
 	if k == keys.StreamEvent || k == keys.ConsumerState {
 		if tid, single := singleTenantRange(k, lower, upper); single {
@@ -1926,6 +1929,10 @@ func (mv *MultiView) Settle(commitrequest.ConsumerSettle, bool) error {
 func (mv *MultiView) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
 	mv.wroteOnce()
 	return nil, mv.wrote()
+}
+func (mv *MultiView) Seek(commitrequest.ConsumerSeek, string) error {
+	mv.wroteOnce()
+	return mv.wrote()
 }
 func (mv *MultiView) Emits() int                                            { return 0 }
 func (mv *MultiView) TruncateStream(catalog.ObjectID, string, bool, string) { mv.wroteOnce() }

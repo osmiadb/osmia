@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -230,4 +231,45 @@ func deadLetterRange(m *plan.DeadLetterMatch, env *bind.Env) (rng access.DeadLet
 		}
 	}
 	return rng, true
+}
+
+// seek runs the plan p of a SEEK CONSUMER: it evaluates the place, and
+// gives the transaction the SEEK, which takes effect at the commit for the
+// tenant of the transaction. A NULL place fails with INVALID_VALUE, and a
+// negative SEQ with VALUE_OUT_OF_RANGE.
+func (r *run) seek(p *plan.SeekConsumer, env *bind.Env) error {
+	tn, has := r.tx.Tenant().Get()
+	op := commitrequest.ConsumerSeek{Stream: logentry.StreamID(p.Consumer.Stream), Consumer: uint64(p.Consumer.ID), HasTenant: has, Tenant: tn}
+	switch p.To {
+	case syntax.SeekEarliest:
+		op.To = commitrequest.SeekEarliest
+	case syntax.SeekLatest:
+		op.To = commitrequest.SeekLatest
+	case syntax.SeekTimestamp, syntax.SeekSeq:
+		v, err := p.Value.Eval(nil, env)
+		if err != nil {
+			return err
+		}
+		if p.To == syntax.SeekTimestamp {
+			if v.IsNull() {
+				return dberr.New(reasons.InvalidValue, "the time of SEEK CONSUMER TO TIMESTAMP is NULL; write a TIMESTAMP")
+			}
+			op.To, op.TimeMicros = commitrequest.SeekTime, v.AsTimestamp().Micros()
+			break
+		}
+		op.To = commitrequest.SeekSeq
+		switch {
+		case v.IsNull():
+			return dberr.New(reasons.InvalidValue, "the sequence number of SEEK CONSUMER TO SEQ is NULL; write a sequence number")
+		case v.Kind() == types.Int64 && v.AsInt64() < 0:
+			return dberr.New(reasons.ValueOutOfRange, "the sequence number of SEEK CONSUMER TO SEQ is negative; a sequence number is 0 or more")
+		case v.Kind() == types.Int64:
+			op.Seq = uint64(v.AsInt64())
+		default:
+			op.Seq = v.AsUint64()
+		}
+	default:
+		return fmt.Errorf("a SEEK CONSUMER has the place %d, which has no meaning", p.To)
+	}
+	return r.tx.Seek(op, p.Schema+"."+p.Object)
 }

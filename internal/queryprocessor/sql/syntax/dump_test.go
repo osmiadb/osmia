@@ -494,6 +494,19 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "(limit "+dump(n.Limit)+")")
 		}
 		list("redrive-consumer", items...)
+	case *SeekConsumer:
+		var to string
+		switch n.To {
+		case SeekEarliest:
+			to = "earliest"
+		case SeekLatest:
+			to = "latest"
+		case SeekTimestamp:
+			to = "(timestamp " + dump(n.Value) + ")"
+		case SeekSeq:
+			to = "(seq " + dump(n.Value) + ")"
+		}
+		list("seek-consumer", n.Consumer, to)
 	case *Explain:
 		list("explain", n.Statement)
 	case *Unparsed:

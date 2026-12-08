@@ -586,11 +586,11 @@ func tenantStartCursor(id uint64, part string) []byte {
 // of the Consumer id, still within ConsumerStateGroupSpan(id).
 func tenantAfterCursor(id uint64, part string) []byte {
 	if part == noTenantPart {
-		return keyspace.ConsumerDLQAgeSpan(id).End
+		return keyspace.ConsumerShardTailSpan(id).End
 	}
 	start := keyspace.ConsumerStateGroupSpan(id).Start
 	out := make([]byte, 0, len(start)+len(part)+1)
-	return append(append(append(out, start...), part...), 0x09)
+	return append(append(append(out, start...), part...), keyspace.ConsumerTenantEndMark)
 }
 
 // ringTurn returns the lower bound on schedTenant.part for the next turn of
@@ -607,7 +607,7 @@ func ringTurn(id uint64, cursor []byte) string {
 	if err != nil {
 		return ""
 	}
-	if len(rest) > 0 && rest[0] >= 0x09 {
+	if len(rest) > 0 && rest[0] >= keyspace.ConsumerTenantEndMark {
 		return string(part) + "\x00"
 	}
 	return string(part)
@@ -1076,7 +1076,10 @@ type runCTenant struct {
 	inflight *runWindow
 	timers   *runWindow
 	dlq      *runWindow
-	held     *runWindow
+	// dlqHeld and redriveHeld are the positions that the events in the DLQ
+	// and the events that came back from it hold.
+	dlqHeld     *runWindow
+	redriveHeld *runWindow
 	// scan is the window of the events that wait for a delivery from the
 	// cursor of the scan of the tenant, when the window of the oldest does
 	// not hold it.
@@ -1175,6 +1178,11 @@ func (r *streamRun) ctenant(c *runConsumer, tenant keyspace.Tenant) (*runCTenant
 		r.err = err
 		return nil, false
 	}
+	heldBy := func(h keyspace.ConsumerHolder) func(uint64, keyspace.Tenant) (keyspace.Span, error) {
+		return func(c uint64, tenant keyspace.Tenant) (keyspace.Span, error) {
+			return keyspace.ConsumerHeldPosSpan(c, tenant, h)
+		}
+	}
 	for _, w := range []struct {
 		to   **runWindow
 		span func(uint64, keyspace.Tenant) (keyspace.Span, error)
@@ -1183,7 +1191,8 @@ func (r *streamRun) ctenant(c *runConsumer, tenant keyspace.Tenant) (*runCTenant
 		{&t.inflight, keyspace.ConsumerInflightSpan},
 		{&t.timers, keyspace.ConsumerTimerSpan},
 		{&t.dlq, keyspace.ConsumerDLQSpan},
-		{&t.held, keyspace.ConsumerHeldPosSpan},
+		{&t.dlqHeld, heldBy(keyspace.HeldByDLQ)},
+		{&t.redriveHeld, heldBy(keyspace.HeldByRedrive)},
 	} {
 		span, err := w.span(c.id, tenant)
 		if err != nil {
@@ -1228,11 +1237,12 @@ func (r *streamRun) putMeta(c *runConsumer) {
 }
 
 // putCStats writes the counts of t, a tenant of c, or deletes them when t
-// has no state left.
+// has no state left. The counts of a tenant that had a SEEK stay: they
+// keep the number of its SEEKs, which the receipts name, and its place.
 func (r *streamRun) putCStats(c *runConsumer, t *runCTenant) {
 	c.touched[string(t.part)] = true
 	st := t.stats
-	if st.LagCount == 0 && st.InflightCount == 0 && st.DLQCount == 0 && st.HeldCount == 0 {
+	if st.LagCount == 0 && st.InflightCount == 0 && st.DLQCount == 0 && st.HeldCount == 0 && st.SeekEpoch == 0 {
 		t.has, t.stats = false, keyspace.ConsumerTenantStats{}
 		r.cdel(t.statsKey)
 		return
@@ -1561,9 +1571,9 @@ func (r *streamRun) removeUnmatched(s *runStream, t *runTenant, visibleAt int64,
 }
 
 // routeVisible gives the event that became visible, of t, a tenant of s, to
-// each Consumer of s that takes it: it waits for a delivery by each. An
-// event of a 'WORKQUEUE' Stream that no Consumer takes is recorded as such.
-// The event has the key key by visible_at and the value v.
+// each Consumer of s that takes it (takesVisible): it waits for a delivery
+// by each. An event of a 'WORKQUEUE' Stream that no Consumer takes is
+// recorded as such. The event has the key key by visible_at and the value v.
 func (r *streamRun) routeVisible(s *runStream, t *runTenant, key []byte, v keyspace.StreamByVisibleAtValue) bool {
 	workQueue, _, found := r.set.Stream(s.id)
 	if !found {
@@ -1585,11 +1595,11 @@ func (r *streamRun) routeVisible(s *runStream, t *runTenant, key []byte, v keysp
 		}
 		took = true
 		r.ensureMeta(c)
-		if !c.takes(ev.VisibleAt) {
-			continue
-		}
 		ct, ok := r.ctenant(c, t.tenant)
-		if !ok || !r.addPending(c, ct, v.EventID, ev) {
+		if !ok {
+			return false
+		}
+		if c.takesVisible(ct, ev) && !r.addPending(c, ct, v.EventID, ev) {
 			return false
 		}
 	}
@@ -1692,18 +1702,30 @@ func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, e
 		}
 	}
 	if t.stats.HeldCount > 0 {
-		hkey, err := keyspace.ConsumerHeldPosKey(c.id, t.tenant, ev.Pos)
-		if err != nil {
-			r.err = err
-			return false, false, false
-		}
-		_, found, ok := r.lookup(hkey)
+		h, ok := r.holds(c.id, t.tenant, ev.Pos)
 		if !ok {
 			return false, false, false
 		}
-		held = found
+		held = h
 	}
 	return dropped, held, true
+}
+
+// holds reports whether an event of the Consumer id of the tenant, in the
+// DLQ or that came back from it, holds the position pos. ok is false when
+// the run does not have the keys.
+func (r *streamRun) holds(id uint64, tenant keyspace.Tenant, pos uint64) (held, ok bool) {
+	ok = true
+	for _, h := range []keyspace.ConsumerHolder{keyspace.HeldByDLQ, keyspace.HeldByRedrive} {
+		key, err := keyspace.ConsumerHeldPosKey(id, tenant, h, pos)
+		if err != nil {
+			r.err = err
+			return false, false
+		}
+		_, found, got := r.lookup(key)
+		held, ok = held || found, ok && got
+	}
+	return held, ok
 }
 
 // truncateConsumers deletes the state of each Consumer of s for the tenant
@@ -1759,15 +1781,19 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 		if st.HeldCount > 0 {
 			r.cdel(keyspace.StreamShardMinPosKey(uint64(c.s.id), st.MinHeldPos, keyspace.StreamOwnerConsumer(c.id)))
 		}
+		if st.HasSeekBackfill && !r.delSeekKey(c, t) {
+			return false
+		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(r.diff)) {
 		if t.span.Contains([]byte(k)) {
 			delete(r.diff, k)
 		}
 	}
-	for _, w := range []*runWindow{t.pending, t.inflight, t.timers, t.dlq, t.held} {
+	for _, w := range []*runWindow{t.pending, t.inflight, t.timers, t.dlq, t.dlqHeld, t.redriveHeld} {
 		w.truncate()
 	}
+	t.scan = nil
 	t.has, t.stats = false, keyspace.ConsumerTenantStats{}
 	r.truncated = append(r.truncated, t.span)
 	r.writes = append(r.writes, commitrequest.Range{Lower: t.span.Start, Upper: t.span.End})
@@ -1778,34 +1804,60 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 	return true
 }
 
-// hold records that one more event of c in the DLQ, or that came back from
-// it, holds the position pos for the tenant t.
-func (r *streamRun) hold(c *runConsumer, t *runCTenant, pos uint64) bool {
-	key, err := keyspace.ConsumerHeldPosKey(c.id, t.tenant, pos)
+// heldWindow returns the window of the positions that h holds for t.
+func (t *runCTenant) heldWindow(h keyspace.ConsumerHolder) *runWindow {
+	if h == keyspace.HeldByDLQ {
+		return t.dlqHeld
+	}
+	return t.redriveHeld
+}
+
+// heldCount returns the key of the position pos that h holds for t, a
+// tenant of c, with the number of its events that hold it there, 0 when
+// none does. ok is false when the run does not have it.
+func (r *streamRun) heldCount(c *runConsumer, t *runCTenant, h keyspace.ConsumerHolder, pos uint64) (key []byte, n uint64, ok bool) {
+	key, err := keyspace.ConsumerHeldPosKey(c.id, t.tenant, h, pos)
 	if err != nil {
 		r.err = err
-		return false
+		return nil, 0, false
 	}
 	v, found, ok := r.lookup(key)
+	if !ok || !found {
+		return key, 0, ok
+	}
+	if n, err = keyspace.DecodeConsumerHeldCount(v); err != nil {
+		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
+		return nil, 0, false
+	}
+	return key, n, true
+}
+
+// setHeld writes n, the number of the events that hold the position of key
+// for h, or deletes the key for 0, and changes the window of h.
+func (r *streamRun) setHeld(t *runCTenant, h keyspace.ConsumerHolder, key []byte, old, n uint64) {
+	w := t.heldWindow(h)
+	if old > 0 {
+		w.remove(key)
+	}
+	if n == 0 {
+		r.cdel(key)
+		return
+	}
+	value := keyspace.EncodeConsumerHeldCount(n)
+	r.cput(key, value)
+	w.insert(key, value)
+}
+
+// hold records that one more event of c, which h names, holds the position
+// pos for the tenant t.
+func (r *streamRun) hold(c *runConsumer, t *runCTenant, h keyspace.ConsumerHolder, pos uint64) bool {
+	key, n, ok := r.heldCount(c, t, h, pos)
 	if !ok {
 		return false
 	}
-	n := uint64(0)
-	if found {
-		if n, err = keyspace.DecodeConsumerHeldCount(v); err != nil {
-			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-			return false
-		}
-		t.held.remove(key)
-	}
-	value := keyspace.EncodeConsumerHeldCount(n + 1)
-	r.cput(key, value)
-	t.held.insert(key, value)
+	r.setHeld(t, h, key, n, n+1)
 	first := t.stats.HeldCount == 0
 	t.stats.HeldCount++
-	if found {
-		return true
-	}
 	owner := keyspace.StreamOwnerConsumer(c.id)
 	switch {
 	case first:
@@ -1819,62 +1871,82 @@ func (r *streamRun) hold(c *runConsumer, t *runCTenant, pos uint64) bool {
 	return true
 }
 
-// release records that one event less of c holds the position pos for the
-// tenant t, as hold counts them. free is true when no event of c holds pos
-// any longer.
-func (r *streamRun) release(c *runConsumer, t *runCTenant, pos uint64) (free, ok bool) {
-	key, err := keyspace.ConsumerHeldPosKey(c.id, t.tenant, pos)
-	if err != nil {
-		r.err = err
-		return false, false
+// moveHold records that the event of c that holds the position pos for the
+// tenant t now holds it as to names, and no longer as from names: the
+// position stays held, so the lowest held position does not move.
+func (r *streamRun) moveHold(c *runConsumer, t *runCTenant, from, to keyspace.ConsumerHolder, pos uint64) bool {
+	fromKey, n, ok := r.heldCount(c, t, from, pos)
+	if !ok {
+		return false
 	}
-	v, found, ok := r.lookup(key)
+	toKey, m, ok := r.heldCount(c, t, to, pos)
+	if !ok {
+		return false
+	}
+	if n == 0 || t.stats.HeldCount == 0 {
+		r.err = fmt.Errorf("consumer %d moves the hold of a position that no event of it holds", c.id)
+		return false
+	}
+	r.setHeld(t, from, fromKey, n, n-1)
+	r.setHeld(t, to, toKey, m, m+1)
+	return true
+}
+
+// release records that one event less of c, which h names, holds the
+// position pos for the tenant t. free is true when no event of c holds pos
+// any longer.
+func (r *streamRun) release(c *runConsumer, t *runCTenant, h keyspace.ConsumerHolder, pos uint64) (free, ok bool) {
+	key, n, ok := r.heldCount(c, t, h, pos)
 	if !ok {
 		return false, false
 	}
-	if !found || t.stats.HeldCount == 0 {
+	if n == 0 || t.stats.HeldCount == 0 {
 		r.err = fmt.Errorf("consumer %d releases a position that no event of it holds", c.id)
 		return false, false
 	}
-	n, err := keyspace.DecodeConsumerHeldCount(v)
-	if err != nil {
-		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-		return false, false
-	}
 	t.stats.HeldCount--
-	t.held.remove(key)
+	r.setHeld(t, h, key, n, n-1)
 	if n > 1 {
-		value := keyspace.EncodeConsumerHeldCount(n - 1)
-		r.cput(key, value)
-		t.held.insert(key, value)
 		return false, true
 	}
-	r.cdel(key)
 	if pos != t.stats.MinHeldPos {
 		return true, true
 	}
-	owner := keyspace.StreamOwnerConsumer(c.id)
-	r.del(nil, keyspace.StreamShardMinPosKey(uint64(c.s.id), pos, owner))
+	r.del(nil, keyspace.StreamShardMinPosKey(uint64(c.s.id), pos, keyspace.StreamOwnerConsumer(c.id)))
+	return true, r.moveMinHeld(c, t)
+}
+
+// moveMinHeld gives t, a tenant of c whose key of the lowest held position
+// the run deleted, the lowest position that its events hold now, and its
+// key, when they hold any.
+func (r *streamRun) moveMinHeld(c *runConsumer, t *runCTenant) bool {
 	t.stats.MinHeldPos = 0
 	if t.stats.HeldCount == 0 {
-		return true, true
+		return true
 	}
-	kv, found, ok := r.first(t.held)
-	if !ok {
-		return false, false
+	next, found := uint64(math.MaxUint64), false
+	for _, h := range []keyspace.ConsumerHolder{keyspace.HeldByDLQ, keyspace.HeldByRedrive} {
+		kv, got, ok := r.first(t.heldWindow(h))
+		if !ok {
+			return false
+		}
+		if !got {
+			continue
+		}
+		_, _, _, pos, err := keyspace.DecodeConsumerHeldPosKey(kv.Key)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		next, found = min(next, pos), true
 	}
 	if !found {
 		r.err = fmt.Errorf("consumer %d has a tenant with %d events that hold positions and no held position", c.id, t.stats.HeldCount)
-		return false, false
-	}
-	_, _, next, err := keyspace.DecodeConsumerHeldPosKey(kv.Key)
-	if err != nil {
-		r.err = err
-		return false, false
+		return false
 	}
 	t.stats.MinHeldPos = next
-	r.put(nil, keyspace.StreamShardMinPosKey(uint64(c.s.id), next, owner), t.part, false)
-	return true, true
+	r.put(nil, keyspace.StreamShardMinPosKey(uint64(c.s.id), next, keyspace.StreamOwnerConsumer(c.id)), t.part, false)
+	return true
 }
 
 // freePos deletes the position of the event ev of t, a tenant of c, from the
@@ -1907,16 +1979,11 @@ func (r *streamRun) freePos(c *runConsumer, t *runCTenant, ev keyspace.ConsumerE
 			if o == nil || !o.metaHas {
 				continue
 			}
-			key, err := keyspace.ConsumerHeldPosKey(o.id, t.tenant, ev.Pos)
-			if err != nil {
-				r.err = err
-				return false
-			}
-			_, found, ok := r.lookup(key)
+			held, ok := r.holds(o.id, t.tenant, ev.Pos)
 			if !ok {
 				return false
 			}
-			if found {
+			if held {
 				return true
 			}
 		}
@@ -1952,7 +2019,11 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, id [16]byte, f keyspace
 	r.cput(key, value)
 	t.dlq.insert(key, value)
 	r.cput(byID, keyspace.EncodeConsumerTimeValue(at))
-	if !f.FromRedrive && !r.hold(c, t, f.Event.Pos) {
+	if f.FromRedrive {
+		if !r.moveHold(c, t, keyspace.HeldByRedrive, keyspace.HeldByDLQ, f.Event.Pos) {
+			return false
+		}
+	} else if !r.hold(c, t, keyspace.HeldByDLQ, f.Event.Pos) {
 		return false
 	}
 	if t.stats.DLQCount == 0 {
@@ -2021,8 +2092,10 @@ func (r *streamRun) evictDLQ(c *runConsumer) (deadAt int64, found, ok bool) {
 
 // leaveDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
 // the value of kv, and returns its record. It moves the key of the oldest
-// event of the DLQ of t when the event was the oldest. The caller writes the
-// counts of c and of t.
+// event of the DLQ of t when the event was the oldest. The last SEEK of t
+// left the event in the DLQ, so when that SEEK gives the event in a later
+// entry, it records that the event is not to be given. The caller writes
+// the counts of c and of t.
 func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) (d keyspace.ConsumerDeadLetter, ok bool) {
 	_, _, at, id, err := keyspace.DecodeConsumerDLQKey(kv.Key)
 	if err != nil {
@@ -2047,6 +2120,14 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 	r.cdel(kv.Key)
 	t.dlq.remove(kv.Key)
 	r.cdel(byID)
+	if seekAhead(t.stats, d.Event.VisibleAt, d.Event.Seq) {
+		skip, err := keyspace.ConsumerSeekSkipKey(c.id, t.tenant, d.Event.VisibleAt, d.Event.Seq)
+		if err != nil {
+			r.err = err
+			return d, false
+		}
+		r.cput(skip, []byte{})
+	}
 	t.stats.DLQCount--
 	t.stats.DLQBytes -= size
 	c.meta.ShardDLQCount--
@@ -2098,7 +2179,7 @@ func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyV
 	if !ok {
 		return false
 	}
-	free, ok := r.release(c, t, d.Event.Pos)
+	free, ok := r.release(c, t, keyspace.HeldByDLQ, d.Event.Pos)
 	if !ok {
 		return false
 	}
@@ -2198,7 +2279,7 @@ func randomUint64() uint64 {
 // receiptInvalid is the failure of a settlement whose receipt names no
 // delivery in progress.
 func receiptInvalid() error {
-	return dberr.New(reasons.ReceiptInvalid, "the receipt names no delivery in progress: the delivery was settled, its ack_wait passed, its event or its Consumer was deleted, or the receipt is not a receipt of a delivery")
+	return dberr.New(reasons.ReceiptInvalid, "the receipt names no delivery in progress: the delivery was settled, its ack_wait passed, a SEEK of its tenant came after it, its event or its Consumer was deleted, or the receipt is not a receipt of a delivery")
 }
 
 // settle settles the delivery that op names. It fails with RECEIPT_INVALID
@@ -2245,7 +2326,7 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 		}
 		switch {
 		case f.FromRedrive:
-			free, ok := r.release(c, t, f.Event.Pos)
+			free, ok := r.release(c, t, keyspace.HeldByRedrive, f.Event.Pos)
 			if !ok {
 				return nil
 			}
@@ -2288,17 +2369,18 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 	return nil
 }
 
-// dlqTenant returns the Consumer id of the Stream stream, with its state for
-// the tenant of has and tenant, for an operation on its DLQ. The request
-// was built in the catalog of the run, where the Consumer is. ok is false
-// when the run does not have what it needs, or the Consumer is not there.
-func (r *streamRun) dlqTenant(id uint64, stream logentry.StreamID, has bool, tenant string) (*runConsumer, *runCTenant, bool) {
+// opTenant returns the Consumer id of the Stream stream, with its state for
+// the tenant of has and tenant, for an operation of a transaction on its
+// DLQ or its place. The request was built in the catalog of the run, where
+// the Consumer is. ok is false when the run does not have what it needs, or
+// the Consumer is not there.
+func (r *streamRun) opTenant(id uint64, stream logentry.StreamID, has bool, tenant string) (*runConsumer, *runCTenant, bool) {
 	c, ok := r.consumerOf(id, stream)
 	if !ok {
 		return nil, nil, false
 	}
 	if c == nil || c.sched.dropping {
-		r.err = fmt.Errorf("an operation on the DLQ of the consumer %d of the stream %d, which the catalog of the request does not have", id, stream)
+		r.err = fmt.Errorf("an operation on the consumer %d of the stream %d, which the catalog of the request does not have", id, stream)
 		return nil, nil, false
 	}
 	t, ok := r.ctenant(c, tenantOf(has, tenant))
@@ -2336,15 +2418,16 @@ func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitreq
 // within it: the commit time at the queue_gen 1 when it is after the last
 // place of the tenant, and else the last place at the next queue_gen. So a
 // redriven event never has a queue_gen of 0, the queue_gen of the place of
-// an event that became visible. An event keeps holding its position and the
-// last reason of a NAK or a TERM, and its deliveries start again from 0.
+// an event that became visible. An event keeps holding its position, now as
+// an event that came back from the DLQ, and the last reason of a NAK or a
+// TERM, and its deliveries start again from 0.
 func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) {
-	c, t, ok := r.dlqTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
 	if !ok {
 		return
 	}
 	kvs, ok := r.deadLetters(c, t, op.Items)
-	if !ok {
+	if !ok || !r.prefetchHolds(c, t, kvs, false) {
 		return
 	}
 	pos := keyspace.ConsumerQueuePos{QueuedAt: r.now, Gen: 1}
@@ -2357,7 +2440,7 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) {
 			continue
 		}
 		d, ok := r.leaveDLQ(c, t, kv)
-		if !ok {
+		if !ok || !r.moveHold(c, t, keyspace.HeldByDLQ, keyspace.HeldByRedrive, d.Event.Pos) {
 			return
 		}
 		pos.Seq = d.Event.Seq
@@ -2377,12 +2460,12 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) {
 // dead_letters() does, with the position of each event in the Stream layer
 // that nothing holds any longer.
 func (r *streamRun) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) {
-	c, t, ok := r.dlqTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
 	if !ok {
 		return
 	}
 	kvs, ok := r.deadLetters(c, t, op.Items)
-	if !ok || !r.prefetchFree(c, t, kvs) {
+	if !ok || !r.prefetchHolds(c, t, kvs, true) {
 		return
 	}
 	for _, kv := range kvs {
@@ -2394,11 +2477,12 @@ func (r *streamRun) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) {
 	r.putCStats(c, t)
 }
 
-// prefetchFree reads the keys that release and freePos read for the events
-// of the DLQ of t, a tenant of c, with the keys and the values of kvs: the
-// count of each position, and whether the Stream or another Consumer holds
-// it. It reads every key before it returns, as deadLetters does.
-func (r *streamRun) prefetchFree(c *runConsumer, t *runCTenant, kvs []commitrequest.KeyValue) bool {
+// prefetchHolds reads the keys that moveHold or release read for the
+// events of the DLQ of t, a tenant of c, with the keys and the values of
+// kvs: the counts of each position, and, when free is true, the keys that
+// freePos reads, whether the Stream or another Consumer holds it. It reads
+// every key before it returns, as deadLetters does.
+func (r *streamRun) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitrequest.KeyValue, free bool) bool {
 	missing := false
 	look := func(key []byte, err error) {
 		if err != nil {
@@ -2418,19 +2502,380 @@ func (r *streamRun) prefetchFree(c *runConsumer, t *runCTenant, kvs []commitrequ
 			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
 			return false
 		}
-		look(keyspace.ConsumerHeldPosKey(c.id, t.tenant, d.Event.Pos))
-		if c.workQueue {
+		look(keyspace.ConsumerHeldPosKey(c.id, t.tenant, keyspace.HeldByDLQ, d.Event.Pos))
+		look(keyspace.ConsumerHeldPosKey(c.id, t.tenant, keyspace.HeldByRedrive, d.Event.Pos))
+		if !free || c.workQueue {
 			continue
 		}
 		look(keyspace.StreamBySeqKey(uint64(c.s.id), t.tenant, d.Event.Seq))
 		for _, id := range r.set.Match(c.s.id, d.Event.Type) {
 			if id != c.id {
 				look(keyspace.ConsumerShardMetaKey(id), nil)
-				look(keyspace.ConsumerHeldPosKey(id, t.tenant, d.Event.Pos))
+				look(keyspace.ConsumerHeldPosKey(id, t.tenant, keyspace.HeldByDLQ, d.Event.Pos))
+				look(keyspace.ConsumerHeldPosKey(id, t.tenant, keyspace.HeldByRedrive, d.Event.Pos))
 			}
 		}
 	}
 	return r.err == nil && !missing
+}
+
+// seekAhead reports whether the last SEEK of a tenant with the counts st
+// gives in a later entry the visible event with the visible_at at and the
+// sequence number seq: an event after the cursor of its backfill, and with
+// a visible_at at or before the commit time of the SEEK.
+func seekAhead(st keyspace.ConsumerTenantStats, at int64, seq uint64) bool {
+	if !st.HasSeekBackfill || at > st.SeekBackfillUntil {
+		return false
+	}
+	return at > st.SeekBackfillAt || (at == st.SeekBackfillAt && seq > st.SeekBackfillSeq)
+}
+
+// seekTakes reports whether the last SEEK of a tenant with the counts st
+// takes the event with the visible_at at and the sequence number seq: an
+// event at the place of the SEEK or after it.
+func seekTakes(st keyspace.ConsumerTenantStats, at int64, seq uint64) bool {
+	switch st.SeekFloor {
+	case keyspace.SeekFloorTime:
+		return at >= st.SeekFloorAt
+	case keyspace.SeekFloorSeq:
+		return seq >= st.SeekFloorSeq
+	case keyspace.SeekFloorNone:
+	}
+	return true
+}
+
+// takesVisible reports whether c takes for t, one of its tenants, the event
+// ev that becomes visible: from the place of the last SEEK of t when t had
+// one, and else from the start_at of c. An event that the SEEK gives in a
+// later entry waits for that entry instead.
+func (c *runConsumer) takesVisible(t *runCTenant, ev keyspace.ConsumerEvent) bool {
+	if t.stats.SeekEpoch == 0 {
+		return c.takes(ev.VisibleAt)
+	}
+	return seekTakes(t.stats, ev.VisibleAt, ev.Seq) && !seekAhead(t.stats, ev.VisibleAt, ev.Seq)
+}
+
+// seek moves the Consumer of op for its tenant to the place of op, as one
+// SEEK CONSUMER does. It fails with INVALID_REQUEST on a Consumer of a
+// 'WORKQUEUE' Stream.
+//
+// The SEEK forgets the state of the tenant that it replaces (forget), and
+// counts one more SEEK in the counts of the tenant, which the receipts name.
+// It keeps its place in the counts: the visible_at or the sequence number
+// below which no event that becomes visible later waits for a delivery, and
+// the cursor of its backfill, which gives the visible events of the tenant
+// from the place up to the events of the commit time, in the order of
+// visible_at and seq, at most commitrequest.MaxSeekEvents of them in the
+// entry of the SEEK. A ConsumerBackfill gives the rest, and an event that
+// becomes visible before the cursor passes it waits for the backfill (see
+// takesVisible). The key of the tenant among the tenants whose SEEK goes on
+// stays while the backfill does.
+func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
+	if !ok {
+		return nil
+	}
+	if c.workQueue {
+		return dberr.New(reasons.InvalidRequest, "SEEK CONSUMER takes a consumer of a 'LIMITS' stream, and the stream of the consumer has the retention 'WORKQUEUE'")
+	}
+	r.ensureMeta(c)
+	was := t.stats.HasSeekBackfill
+	if !r.forget(c, t) {
+		return nil
+	}
+	st := &t.stats
+	st.SeekEpoch++
+	st.SeekFloor, st.SeekFloorAt, st.SeekFloorSeq = keyspace.SeekFloorNone, 0, 0
+	st.HasSeekBackfill, st.SeekBackfillAt, st.SeekBackfillSeq, st.SeekBackfillUntil = true, math.MinInt64, 0, r.now
+	switch op.To {
+	case commitrequest.SeekEarliest:
+	case commitrequest.SeekLatest:
+		st.HasSeekBackfill, st.SeekBackfillAt, st.SeekBackfillUntil = false, 0, 0
+	case commitrequest.SeekTime:
+		st.SeekFloor, st.SeekFloorAt, st.SeekBackfillAt = keyspace.SeekFloorTime, op.TimeMicros, op.TimeMicros
+	case commitrequest.SeekSeq:
+		st.SeekFloor, st.SeekFloorSeq = keyspace.SeekFloorSeq, op.Seq
+	}
+	if st.HasSeekBackfill {
+		done, ok := r.seekFill(c, t, commitrequest.MaxSeekEvents)
+		if !ok {
+			return nil
+		}
+		if done {
+			endSeekBackfill(st)
+		}
+	}
+	switch {
+	case st.HasSeekBackfill && !was:
+		key, err := keyspace.ConsumerSeekKey(c.id, t.tenant)
+		if err != nil {
+			return err
+		}
+		r.cput(key, []byte{})
+	case !st.HasSeekBackfill && was && !r.delSeekKey(c, t):
+		return nil
+	}
+	r.putMeta(c)
+	r.putCStats(c, t)
+	return nil
+}
+
+// endSeekBackfill clears the cursor of the backfill of a SEEK in st.
+func endSeekBackfill(st *keyspace.ConsumerTenantStats) {
+	st.HasSeekBackfill, st.SeekBackfillAt, st.SeekBackfillSeq, st.SeekBackfillUntil = false, 0, 0, 0
+}
+
+// delSeekKey deletes the key of t, a tenant of c, among the tenants whose
+// SEEK goes on.
+func (r *streamRun) delSeekKey(c *runConsumer, t *runCTenant) bool {
+	key, err := keyspace.ConsumerSeekKey(c.id, t.tenant)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	r.cdel(key)
+	return true
+}
+
+// forget deletes the state of c for t, one of its tenants, that a SEEK
+// replaces, with one range (keyspace.ConsumerTransientSpan): the events that
+// wait for a delivery, the events in process with their deadlines and the
+// ordering keys that they hold, the positions that the events that came
+// back from the DLQ hold, and the events that the last SEEK does not give.
+// The receipts of the deliveries are no longer valid, and the events in
+// process leave the count of the shard. The DLQ stays, with the positions
+// that it holds, and the lowest held position moves to the lowest of them.
+// A position that only an event that came back from the DLQ held, and that
+// the Stream no longer holds, is not deleted here: it is below the lowest
+// positions that hold it, and leaves with the other dead positions.
+func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
+	span, err := keyspace.ConsumerTransientSpan(c.id, t.tenant)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	st := t.stats
+	if c.meta.ShardInflightCount < st.InflightCount || st.HeldCount < st.DLQCount {
+		r.err = fmt.Errorf("consumer %d has counts of a tenant that the counts of the shard or of its DLQ do not hold", c.id)
+		return false
+	}
+	c.meta.ShardInflightCount -= st.InflightCount
+	for _, k := range slices.Sorted(maps.Keys(r.diff)) {
+		if span.Contains([]byte(k)) {
+			delete(r.diff, k)
+		}
+	}
+	for _, w := range []*runWindow{t.pending, t.inflight, t.timers, t.redriveHeld} {
+		w.truncate()
+	}
+	t.scan = nil
+	r.truncated = append(r.truncated, span)
+	r.writes = append(r.writes, commitrequest.Range{Lower: span.Start, Upper: span.End})
+	t.stats.LagCount, t.stats.InflightCount, t.stats.BlockedKeyCount, t.stats.OldestPendingAt = 0, 0, 0, 0
+	if st.HeldCount > st.DLQCount {
+		r.del(nil, keyspace.StreamShardMinPosKey(uint64(c.s.id), st.MinHeldPos, keyspace.StreamOwnerConsumer(c.id)))
+		t.stats.HeldCount = st.DLQCount
+		if !r.moveMinHeld(c, t) {
+			return false
+		}
+	}
+	part := string(t.part)
+	c.truncated[part], c.skips[part], c.touched[part], c.notify = true, nil, true, true
+	c.timers = slices.DeleteFunc(c.timers, func(op timerOp) bool { return op.t != nil && op.t.part == part })
+	return true
+}
+
+// seekFill gives t, a tenant of c, the next events of the backfill of its
+// last SEEK, at most limit of them: the visible events of the tenant after
+// the cursor of the backfill, up to the events whose visible_at is the
+// commit time of the SEEK, that match the filter of c, are at the place of
+// the SEEK or after it, are not in its DLQ, and did not leave its DLQ after
+// the SEEK. It moves the cursor past the events that it read, and stops
+// when it read maxScan keys in the run. done is true when the backfill
+// reached its end. The caller writes the counts of t.
+func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok bool) {
+	s := c.s
+	st, ok := r.tenant(s, t.tenant)
+	if !ok {
+		return false, false
+	}
+	if !st.has || st.stats.VisibleCount == 0 {
+		return true, true
+	}
+	added := 0
+	for {
+		cursor, err := keyspace.StreamByVisibleAtKey(uint64(s.id), t.tenant, t.stats.SeekBackfillAt, t.stats.SeekBackfillSeq)
+		if err != nil {
+			r.err = err
+			return false, false
+		}
+		entries, next, ok := r.visibleFrom(st, append(cursor, 0))
+		if !ok {
+			return false, false
+		}
+		type candidate struct {
+			at   int64
+			seq  uint64
+			take bool
+			ev   keyspace.ConsumerEvent
+			id   [16]byte
+		}
+		var cands []candidate
+		end, missing := next == nil, false
+		for _, e := range entries {
+			if next != nil && bytes.Compare(e.Key, next) >= 0 {
+				break
+			}
+			_, _, at, seq, err := keyspace.DecodeStreamByVisibleAtKey(e.Key)
+			if err != nil {
+				r.err = err
+				return false, false
+			}
+			if at > t.stats.SeekBackfillUntil {
+				end = true
+				break
+			}
+			x := candidate{at: at, seq: seq}
+			v, err := keyspace.DecodeStreamByVisibleAtValue(e.Value)
+			if err != nil {
+				r.err = fmt.Errorf("stream %d: %w", s.id, err)
+				return false, false
+			}
+			if seekTakes(t.stats, at, seq) && slices.Contains(r.set.Match(s.id, v.Type), c.id) {
+				if x.ev, err = consumerEvent(e.Key, v); err != nil {
+					r.err = err
+					return false, false
+				}
+				x.id = v.EventID
+				dlq, err := keyspace.ConsumerDLQByIDKey(c.id, t.tenant, v.EventID)
+				if err != nil {
+					r.err = err
+					return false, false
+				}
+				skip, err := keyspace.ConsumerSeekSkipKey(c.id, t.tenant, at, seq)
+				if err != nil {
+					r.err = err
+					return false, false
+				}
+				_, inDLQ, ok1 := r.lookup(dlq)
+				_, skipped, ok2 := r.lookup(skip)
+				missing = missing || !ok1 || !ok2
+				x.take = !inDLQ && !skipped
+			}
+			cands = append(cands, x)
+		}
+		if missing {
+			r.missing = true
+			return false, false
+		}
+		for _, x := range cands {
+			if r.scanned >= maxScan || (x.take && added == limit) {
+				return false, true
+			}
+			r.scanned++
+			if x.take {
+				if !r.addPending(c, t, x.id, x.ev) {
+					return false, false
+				}
+				added++
+			}
+			t.stats.SeekBackfillAt, t.stats.SeekBackfillSeq = x.at, x.seq
+		}
+		if end {
+			return true, true
+		}
+		// The keys up to the last key that the window read are done, also
+		// when the run deleted them.
+		_, _, at, seq, err := keyspace.DecodeStreamByVisibleAtKey(next[:len(next)-1])
+		if err != nil {
+			r.err = err
+			return false, false
+		}
+		t.stats.SeekBackfillAt, t.stats.SeekBackfillSeq = at, seq
+	}
+}
+
+// visibleFrom returns the visible events of t, a tenant of a Stream, from
+// the key pos of the index by visible_at, as the run changed them, and the
+// key from which the events go on after them, or nil when they end there.
+func (r *streamRun) visibleFrom(t *runTenant, pos []byte) (entries []commitrequest.KeyValue, next []byte, ok bool) {
+	if !r.load(t.byVisible) {
+		return nil, nil, false
+	}
+	if from, next, holds := windowFrom(t.byVisible, pos, len(t.byVisible.base)+len(t.byVisible.ins)); holds {
+		return from, next, true
+	}
+	w := newRunWindow(keyspace.Span{Start: pos, End: t.byVisible.span.End})
+	r.loads.wantLoose(w.span, walkWindow)
+	if !r.load(w) {
+		return nil, nil, false
+	}
+	from, next, holds := windowFrom(w, pos, walkWindow)
+	if !holds {
+		r.err = fmt.Errorf("a window of the visible events from a key holds no key from it")
+		return nil, nil, false
+	}
+	for _, e := range from {
+		if d, in := r.diff[string(e.Key)]; !in || !d.del {
+			entries = append(entries, e)
+		}
+	}
+	for _, ins := range t.byVisible.ins {
+		if bytes.Compare(ins.Key, pos) >= 0 && (next == nil || bytes.Compare(ins.Key, next) < 0) {
+			i, found := slices.BinarySearchFunc(entries, ins.Key, compareEntry)
+			if found {
+				entries[i] = ins
+			} else {
+				entries = slices.Insert(entries, i, ins)
+			}
+		}
+	}
+	return entries, next, true
+}
+
+// seekBackfill takes a step of the backfills of the SEEKs of c: it gives the
+// first tenant among the tenants whose SEEK goes on its next events, at
+// most commitrequest.MaxBackfilledEvents of them, and ends the backfill of
+// the tenant when it reaches its end: it deletes the key of the tenant
+// among them, and the keys of the events that left the DLQ, which the
+// backfill no longer reads. The run has More while a tenant had a backfill.
+func (r *streamRun) seekBackfill(c *runConsumer) {
+	w := newRunWindow(keyspace.ConsumerSeekSpan(c.id))
+	r.loads.wantLoose(w.span, 1)
+	kv, found, ok := r.first(w)
+	if !ok || !found {
+		return
+	}
+	_, tenant, err := keyspace.DecodeConsumerSeekKey(kv.Key)
+	if err != nil {
+		r.err = err
+		return
+	}
+	t, ok := r.ctenant(c, tenant)
+	if !ok {
+		return
+	}
+	if !t.stats.HasSeekBackfill {
+		r.err = fmt.Errorf("consumer %d has a tenant among the tenants whose SEEK goes on, and its counts have no backfill", c.id)
+		return
+	}
+	r.more = true
+	done, ok := r.seekFill(c, t, commitrequest.MaxBackfilledEvents)
+	if !ok {
+		return
+	}
+	if done {
+		skip, err := keyspace.ConsumerSeekSkipSpan(c.id, t.tenant)
+		if err != nil {
+			r.err = err
+			return
+		}
+		r.truncated = append(r.truncated, skip)
+		r.writes = append(r.writes, commitrequest.Range{Lower: skip.Start, Upper: skip.End})
+		endSeekBackfill(&t.stats)
+		r.cdel(kv.Key)
+	}
+	r.putCStats(c, t)
 }
 
 // unparkInPlan prevents an earlier decision in the same run from parking
@@ -3342,12 +3787,12 @@ func walkStep(id uint64, entries []commitrequest.KeyValue, pos []byte, more bool
 		if len(rest) == 0 {
 			return nil, nil, fmt.Errorf("consumer %d has a key of its state with no mark", id)
 		}
-		if !tenant.HasTenant() && rest[0] == 0x00 {
-			next = append(bytes.Clone(e.Key), 0)
+		if tail := keyspace.ConsumerShardTailSpan(id); tail.Contains(e.Key) {
+			next = tail.End
 			continue
 		}
-		if !tenant.HasTenant() && rest[0] == 0x09 {
-			next = keyspace.ConsumerDLQAgeSpan(id).End
+		if !tenant.HasTenant() && rest[0] == 0x00 {
+			next = append(bytes.Clone(e.Key), 0)
 			continue
 		}
 		if rest[0] != 0x01 {
@@ -3533,8 +3978,11 @@ func (r *streamRun) expireConsumer(op commitrequest.ConsumerExpire) {
 // Stream, those are the events from its start_at: the Consumer delivers
 // nothing before its backfill ends, so each event that it took still waits
 // for a delivery, and a backfill that a new leader runs again from the start
-// adds no event twice. On a 'WORKQUEUE' Stream, those are the events that no
-// Consumer took, which leave that index when the Consumer takes them.
+// adds no event twice. A tenant that had a SEEK takes its events from the
+// SEEK instead, so the backfill skips it. On a 'WORKQUEUE' Stream, those are
+// the events that no Consumer took, which leave that index when the
+// Consumer takes them. After that backfill ends, a step goes on with the
+// backfills of the SEEKs (seekBackfill).
 func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 	c, ok := r.consumerOf(op.Consumer, op.Stream)
 	if !ok || c == nil || c.sched.dropping {
@@ -3542,6 +3990,7 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 	}
 	r.ensureMeta(c)
 	if c.meta.BackfillDone {
+		r.seekBackfill(c)
 		return
 	}
 	s := c.s
@@ -3580,11 +4029,15 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 		if !ok {
 			return
 		}
+		ct, ok := r.ctenant(c, tenant)
+		if !ok {
+			return
+		}
 		index := t.byVisible.span
 		if c.workQueue {
 			index = t.unmatched.span
 		}
-		if bytes.Compare(pos, index.End) >= 0 || (c.workQueue && t.stats.UnmatchedCount == 0) || (!c.workQueue && t.stats.VisibleCount == 0) {
+		if bytes.Compare(pos, index.End) >= 0 || (c.workQueue && t.stats.UnmatchedCount == 0) || (!c.workQueue && t.stats.VisibleCount == 0) || ct.stats.SeekEpoch > 0 {
 			pos = scope.End
 			continue
 		}
@@ -3616,6 +4069,10 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 	r.putMeta(c)
 	c.backfill, c.backfilled = nil, true
 	c.notify = true
+	w := newRunWindow(keyspace.ConsumerSeekSpan(c.id))
+	r.loads.wantLoose(w.span, 1)
+	_, found, ok := r.first(w)
+	r.more = r.more || (ok && found)
 }
 
 // backfillEntries gives c the events of entries, keys of t, a tenant of s,
@@ -3834,7 +4291,7 @@ func (r *streamRun) unclaim(c *runConsumer, t *runCTenant, limit int) (n int, ok
 				}
 			}
 			if redriven {
-				free, ok := r.release(c, t, ev.Pos)
+				free, ok := r.release(c, t, keyspace.HeldByRedrive, ev.Pos)
 				if !ok {
 					return 0, false
 				}

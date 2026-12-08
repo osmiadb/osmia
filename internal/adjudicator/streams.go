@@ -375,6 +375,8 @@ func opStream(op commitrequest.StreamOp) logentry.StreamID {
 		return op.Stream
 	case commitrequest.ConsumerDeleteDLQ:
 		return op.Stream
+	case commitrequest.ConsumerSeek:
+		return op.Stream
 	}
 	return 0
 }
@@ -482,8 +484,13 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 			tenant = tenantOf(op.HasTenant, op.Tenant)
 		case commitrequest.ConsumerDeleteDLQ:
 			tenant = tenantOf(op.HasTenant, op.Tenant)
+		case commitrequest.ConsumerSeek:
+			tenant = tenantOf(op.HasTenant, op.Tenant)
+			if op.To < commitrequest.SeekEarliest || op.To > commitrequest.SeekSeq {
+				return fmt.Errorf("stream operation %d of %d seeks to the place %d, which has no meaning", i, len(req.StreamOps), op.To)
+			}
 		default:
-			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, and ConsumerDeleteDLQ", i, len(req.StreamOps), op)
+			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, ConsumerDeleteDLQ, and ConsumerSeek", i, len(req.StreamOps), op)
 		}
 		if _, alone := consumerOp(op); alone && (len(req.StreamOps) > 1 || len(req.Mutations) > 0 || len(req.Marks) > 0) {
 			return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", i, len(req.StreamOps), op)
@@ -599,6 +606,10 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 			wantDLQ(l, op.Consumer, tenantOf(op.HasTenant, op.Tenant), op.Items)
 		case commitrequest.ConsumerDeleteDLQ:
 			wantDLQ(l, op.Consumer, tenantOf(op.HasTenant, op.Tenant), op.Items)
+		case commitrequest.ConsumerSeek:
+			tenant := tenantOf(op.HasTenant, op.Tenant)
+			wantTenant(uint64(op.Stream), tenant)
+			wantDLQ(l, op.Consumer, tenant, nil)
 		}
 	}
 	return l
@@ -2187,6 +2198,8 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 			r.redrive(op)
 		case commitrequest.ConsumerDeleteDLQ:
 			r.deleteDLQ(op)
+		case commitrequest.ConsumerSeek:
+			err = r.seek(op)
 		}
 		if err != nil {
 			return nil, err
@@ -2394,7 +2407,7 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 	}
 	for _, rc := range r.consList {
 		for _, t := range rc.tenants {
-			for _, w := range []*runWindow{t.pending, t.inflight, t.timers, t.dlq, t.held} {
+			for _, w := range []*runWindow{t.pending, t.inflight, t.timers, t.dlq, t.dlqHeld, t.redriveHeld} {
 				c.replayLocked(w, lsn)
 			}
 		}

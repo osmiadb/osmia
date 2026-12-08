@@ -89,14 +89,15 @@ const (
 	opPurge
 	opRedrive
 	opDeleteDLQ
+	opSeek
 )
 
 // streamOp is an operation of a transaction on a Stream.
 type streamOp struct {
 	kind streamOpKind
 	// stream is the Stream of an EMIT and of a TRUNCATE STREAM, and name its
-	// name with its namespace, or the name of the Consumer of a REDRIVE and
-	// of a DELETE FROM dead_letters().
+	// name with its namespace, or the name of the Consumer of a REDRIVE, of
+	// a DELETE FROM dead_letters(), and of a SEEK.
 	stream catalog.ObjectID
 	name   string
 	// event is the event of an EMIT, and schedule when it becomes visible.
@@ -106,10 +107,11 @@ type streamOp struct {
 	// settlement of an ACK, a NAK, or a TERM.
 	cancel commitrequest.StreamCancel
 	settle commitrequest.ConsumerSettle
-	// redrive is the REDRIVE of a REDRIVE CONSUMER, and deleteDLQ the
-	// deletion of a DELETE FROM dead_letters().
+	// redrive is the REDRIVE of a REDRIVE CONSUMER, deleteDLQ the deletion
+	// of a DELETE FROM dead_letters(), and seek the SEEK of a SEEK CONSUMER.
 	redrive   commitrequest.ConsumerRedrive
 	deleteDLQ commitrequest.ConsumerDeleteDLQ
+	seek      commitrequest.ConsumerSeek
 	// hasTenant and tenant are the tenant of a TRUNCATE STREAM, and tenant
 	// the tenant of a PURGE TENANT.
 	hasTenant bool
@@ -459,6 +461,11 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 				return nil, err
 			}
 			ops = append(ops, op.deleteDLQ)
+		case opSeek:
+			if err := consumerDef(c, catalog.ObjectID(op.seek.Consumer), op.name); err != nil {
+				return nil, err
+			}
+			ops = append(ops, op.seek)
 		case opTruncate:
 			if _, err := streamDef(c, op.stream, op.name); err != nil {
 				return nil, err

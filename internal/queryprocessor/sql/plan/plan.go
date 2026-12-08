@@ -44,7 +44,8 @@ import (
 // *Delete, *TruncateTable, *PurgeTenant, *CreateSchema, *DropSchema,
 // *CreateTable, *AlterTable, *DropTable, *CreateStream, *AlterStream,
 // *DropStream, *TruncateStream, *Emit, *Cancel, *Settle, *RedriveConsumer,
-// *DeleteDeadLetters, *CreateConsumer, *AlterConsumer, *DropConsumer, or
+// *DeleteDeadLetters, *SeekConsumer, *CreateConsumer, *AlterConsumer,
+// *DropConsumer, or
 // *Nothing.
 type Plan interface {
 	planned()
@@ -277,6 +278,8 @@ func build(s bind.Statement) Plan {
 		return &RedriveConsumer{Subplans: nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch)}
 	case *bind.DeleteDeadLetters:
 		return &DeleteDeadLetters{Subplans: nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: s.Returning}
+	case *bind.SeekConsumer:
+		return &SeekConsumer{Subplans: nested(s.Nested), SeekConsumer: *s}
 	case *bind.CreateConsumer:
 		return &CreateConsumer{*s}
 	case *bind.AlterConsumer:

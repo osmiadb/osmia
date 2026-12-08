@@ -911,7 +911,8 @@ func (n *Node) consumerStream(sh *shardUnit, id uint64) (logentry.StreamID, bool
 
 // consumerTransitions runs the changes over time of the Consumers of sh, as
 // the state v shows them: the backfill of a Consumer that takes the events
-// from before it was on the shard, the expiry of the deliveries whose
+// from before it was on the shard, the backfills of the SEEKs that give
+// their events in later entries, the expiry of the deliveries whose
 // ack_wait passed, and the limits of the DLQs. A Consumer whose redelivery
 // became due can deliver again. It returns the earliest time of a change of
 // the Consumers that is not due yet, or noTransition.
@@ -929,7 +930,11 @@ func (n *Node) consumerTransitions(ctx context.Context, sh *shardUnit, v *statem
 		if err != nil {
 			return 0, err
 		}
-		if (workQueue || c.Start != adjudicator.ConsumerStartLatest) && (!found || !meta.BackfillDone) {
+		_, _, seeking, err := firstKey(v, keyspace.ConsumerSeekSpan(id))
+		if err != nil {
+			return 0, err
+		}
+		if seeking || ((workQueue || c.Start != adjudicator.ConsumerStartLatest) && (!found || !meta.BackfillDone)) {
 			if err := n.repeatConsumerOp(ctx, sh, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}); err != nil {
 				return 0, err
 			}

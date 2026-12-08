@@ -146,6 +146,9 @@ type Txn interface {
 	// redrive is true, and a DELETE FROM dead_letters() otherwise. The
 	// commit moves or deletes the events that it takes.
 	TakeDeadLetters(stream, consumer catalog.ObjectID, name string, redrive bool) (*txn.DeadLetterTake, error)
+	// Seek moves the Consumer of s, whose name with its namespace is name,
+	// for the tenant of the transaction, as s says, at the commit.
+	Seek(s commitrequest.ConsumerSeek, name string) error
 	// TruncateStream deletes the events of the tenant tenant of the Stream
 	// id at the commit, or its events with no tenant when hasTenant is
 	// false.
@@ -623,6 +626,8 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 			return Result{}, err
 		}
 		return r.returned(p.Returning, n, rows, env)
+	case *plan.SeekConsumer:
+		return Result{}, r.seek(p, env)
 	case *plan.CreateConsumer:
 		return r.createConsumer(p)
 	case *plan.AlterConsumer:

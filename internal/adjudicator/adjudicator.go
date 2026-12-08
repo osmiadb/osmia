@@ -212,12 +212,44 @@
 // holding its position until it is completed or deleted: the counts of the
 // tenant count the events that hold positions (HeldCount), the events in the
 // DLQ and those that came back from it, and the key of the lowest held
-// position stays while any does. A move to the DLQ of such an event keeps
-// its hold, and its ACK releases it, and deletes the position when nothing
-// else holds it. On a 'WORKQUEUE' Stream, such an event left the Stream at
-// its first move to the DLQ, so neither of them deletes it from the Stream,
-// and the drop of the Consumer releases it instead of giving it back to the
-// events that no Consumer took.
+// position stays while any does. After every decision, HeldCount is the
+// number of the events in the DLQ and of the records of the events that came
+// back from it and wait for a delivery or are in process. The DLQ holds its
+// positions under one mark of the keys, and the events that came back from
+// it under another (keyspace.HeldByDLQ and keyspace.HeldByRedrive): a
+// REDRIVE moves the hold of each event from the first to the second, and a
+// move to the DLQ of such an event moves it back. Its ACK releases it, and
+// deletes the position when nothing else holds it. On a 'WORKQUEUE' Stream,
+// such an event left the Stream at its first move to the DLQ, so neither of
+// them deletes it from the Stream, and the drop of the Consumer releases it
+// instead of giving it back to the events that no Consumer took.
+//
+// A ConsumerSeek moves a Consumer for one tenant. It deletes with one range
+// the state of the tenant that it replaces (keyspace.ConsumerTransientSpan):
+// the events that wait for a delivery, the events in process with their
+// deadlines and ordering keys, and the positions that the events that came
+// back from the DLQ hold. It counts one more SEEK of the tenant (SeekEpoch),
+// which each receipt names, so a settlement of a receipt from before it
+// fails, and HeldCount becomes the number of the events in the DLQ, whose
+// positions and records stay. So the entry of a SEEK writes a bounded
+// number of keys, whatever the state of the tenant. A position that only an
+// event that came back from the DLQ held, and that the Stream no longer
+// holds because it deleted the event, is not deleted by the SEEK: no key
+// holds it any longer, so it is below the lowest positions of the live
+// events of the Stream once the positions before it die, and leaves with
+// the dead positions, as after TRUNCATE STREAM. Then the visible events of
+// the tenant from the place of the SEEK, of the filter of the Consumer, and
+// not in its DLQ, wait for a delivery: at most commitrequest.MaxSeekEvents
+// in the entry of the SEEK, and the rest in the entries of the
+// ConsumerBackfills of the Consumer, from a cursor in the counts of the
+// tenant up to the events that were visible at the commit of the SEEK. An
+// event that becomes visible ahead of the cursor waits for the backfill, so
+// no event waits twice. An event that leaves the DLQ ahead of the cursor
+// (REDRIVE, deletion, or a limit of the DLQ) leaves a key that the backfill
+// skips, so that the backfill does not give an event that was in the DLQ
+// at the SEEK. The counts of the tenant keep the place of the SEEK: the
+// events that become visible later wait only from it, and the backfill of
+// the start_at of the Consumer skips a tenant that had a SEEK.
 //
 // The queue of the events of a tenant that wait for a delivery is in the
 // order of their places (keyspace.ConsumerQueuePos). An event that becomes

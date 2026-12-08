@@ -25,9 +25,9 @@ func schemaFailure(code connect.Code, reason, name string) failure {
 func TestCreateSchemaMakesANamespace(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -78,9 +78,9 @@ func TestCreateSchemaMakesANamespace(t *testing.T) {
 func TestDropSchemaDropsAnEmptyNamespaceOrUsesCascade(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -128,9 +128,9 @@ func TestDropSchemaDropsAnEmptyNamespaceOrUsesCascade(t *testing.T) {
 func TestBuiltInNamespacesStay(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -167,9 +167,9 @@ func TestBuiltInNamespacesStay(t *testing.T) {
 func TestADropOfANamespaceConflictsWithTheTablesCreatedInIt(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch with DDL at the commit hold point"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch with DDL at the commit hold point"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

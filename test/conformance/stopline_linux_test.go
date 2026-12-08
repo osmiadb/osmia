@@ -46,7 +46,7 @@ func fullPipe(t *testing.T) (r, w *os.File, size int) {
 func TestStopExitsWith4WhenTheLineOfTheStopBlocks(t *testing.T) {
 	parallel(t)
 	dir := t.TempDir()
-	writeWAL(t, dir, checkpointEntries(t, 30))
+	seedDiskWAL(t, dir, 30)
 	flipCommittedByte(t, dir)
 	r, w, size := fullPipe(t)
 

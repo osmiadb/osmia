@@ -17,7 +17,6 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 )
 
 // The tests in this file send interactive transactions: one stream of
@@ -162,12 +161,12 @@ func wantIDs(t *testing.T, what string, cl *client, ids ...int64) {
 // The test opens its streams itself, and its client sends batches to set up
 // the tables, so that the batches do not change the metrics of the
 // interactive transactions.
-func interactive(cfs []configuration, run func(t *testing.T, c combination)) scenario {
+func interactive(cfg ConfigAxis, run func(t *testing.T, c combination)) scenario {
 	return scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: cfs,
-		sends:          batchOnly("the test opens its own streams of Transaction, and sends batches only to set up its tables"),
-		run:            run,
+		entry:  GRPCOnly("interactive transactions require bidirectional streaming over gRPC"),
+		config: cfg,
+		send:   BatchOnly("the test opens its own streams of Transaction, and sends batches only to set up its tables"),
+		run:    run,
 	}
 }
 
@@ -178,7 +177,7 @@ func interactive(cfs []configuration, run func(t *testing.T, c combination)) sce
 // count the commit of the kind INTERACTIVE_TX.
 func TestAnInteractiveTransactionReadsItsOwnWritesAndCommits(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, name STRING, PRIMARY KEY (id))"))
@@ -228,7 +227,7 @@ func TestAnInteractiveTransactionReadsItsOwnWritesAndCommits(t *testing.T) {
 // that the transaction cannot send fails in the same way.
 func TestAFailedStatementAbortsTheInteractiveTransaction(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
@@ -268,7 +267,7 @@ func TestAFailedStatementAbortsTheInteractiveTransaction(t *testing.T) {
 // transaction dropped fails with OBJECT_NOT_FOUND, which is not a conflict.
 func TestAConflictAbortsAnInteractiveTransactionWithTxConflict(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))
@@ -314,7 +313,7 @@ func TestAConflictAbortsAnInteractiveTransactionWithTxConflict(t *testing.T) {
 // fail with UNIMPLEMENTED.
 func TestTheMessagesOfAStreamOfTransactionComeInOrder(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
@@ -422,7 +421,7 @@ func awaitNoInteractive(t *testing.T, s *osmiaServer) {
 // in progress, and has no effect.
 func TestAnInteractiveTransactionAbortsWhenTheClientLeaves(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
@@ -463,7 +462,7 @@ const streamDeadline = 2 * time.Second
 // stream, and its own context has none, so only the server ends the stream.
 func TestAnInteractiveTransactionAbortsAtTheDeadlineOfItsStream(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
@@ -473,7 +472,7 @@ func TestAnInteractiveTransactionAbortsAtTheDeadlineOfItsStream(t *testing.T) {
 		tr := &http.Transport{Protocols: &protocols}
 		t.Cleanup(tr.CloseIdleConnections)
 		hc := &http.Client{Transport: headerTransport{base: tr, header: header}}
-		late := &client{db: osmiav1connect.NewDatabaseServiceClient(newConnectClient(t, connecthttp.NewTransport(hc, s.baseURL(), connecthttp.WithGRPC())))}
+		late := &client{db: osmiav1connect.NewDatabaseServiceClient(newConnectClientWith(t, connecthttp.NewTransport(hc, s.baseURL(), connecthttp.WithGRPC()), auditInterceptor(t, entryGRPC, true))), srv: s, mode: modeOf(t)}
 
 		tx := late.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
@@ -494,7 +493,7 @@ func TestAnInteractiveTransactionAbortsAtTheDeadlineOfItsStream(t *testing.T) {
 // SNAPSHOT_EXPIRED also when no other commit came.
 func TestAnIdleInteractiveTransactionGetsSnapshotExpiredPastTheLimit(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s, control := startControlledIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
@@ -537,7 +536,7 @@ func TestAnIdleInteractiveTransactionGetsSnapshotExpiredPastTheLimit(t *testing.
 // ends, a new one begins.
 func TestInteractiveTransactionsCountInTheLimitOfTransactionsInProgress(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
@@ -573,7 +572,7 @@ func TestInteractiveTransactionsCountInTheLimitOfTransactionsInProgress(t *testi
 // the server exits with 0, and a restart of the disk server finds the row.
 func TestStopWaitLetsAnInteractiveTransactionInProgressCommit(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s, _ := startStopTest(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
@@ -609,20 +608,20 @@ func TestStopWaitLetsAnInteractiveTransactionInProgressCommit(t *testing.T) {
 // SIZE_LIMIT_EXCEEDED and limit=response, and aborts the transaction.
 func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 	parallel(t)
-	sc := interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	sc := interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		// Four copies of quarter in one collected row take exactly 64 MiB of
-		// working memory (CollectedRowOverhead + 4*(ValueSlotBytes + len)),
-		// while 100-byte column aliases push the protobuf response past 64 MiB.
-		quarter := strings.Repeat("q", responseMaxBytes/4-access.CollectedRowOverhead/4-access.ValueSlotBytes)
+		// Four copies of quarter in one collected row stay below 64 MiB of
+		// working memory, while 200-byte column aliases push the protobuf
+		// response past the 64 MiB response limit.
+		const quarterLen = responseMaxBytes/4 - 128
 		aliases := make([]string, 4)
 		for i := range aliases {
-			aliases[i] = "c" + strconv.Itoa(i+1) + "_" + strings.Repeat("a", 97)
+			aliases[i] = "c" + strconv.Itoa(i+1) + "_" + strings.Repeat("a", 197)
 		}
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, v STRING, PRIMARY KEY (id))"))
 		for id := int64(1); id <= 4; id++ {
-			cl.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (?, ?)", int64Value(id), stringValue(quarter)))
+			cl.batch(t, sqlStep(sqlRepeatInsert("t", "id", "v", id, 'q', quarterLen)))
 		}
 		var each []*osmiav1.SqlStep
 		for id := int64(1); id <= 4; id++ {

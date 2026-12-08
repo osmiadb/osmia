@@ -34,7 +34,9 @@ var infoLevels = map[any]bool{"info": true, "warn": true, "error": true}
 func TestScaleLogLinesDoNotGrowWithRequests(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls GetServerInfo and AdvanceClock only"),
 		run: func(t *testing.T, c combination) {
 			small := eventCounts(t, logLinesAfterRequests(t, c, scaleRequests))
 			large := eventCounts(t, logLinesAfterRequests(t, c, scaleRequests*scaleFactor))
@@ -50,7 +52,7 @@ func TestScaleLogLinesDoNotGrowWithRequests(t *testing.T) {
 			}
 			// The server stays in memory for the whole run, so the line of
 			// that state comes once, and does not repeat under load.
-			if large["in_memory_mode"] != 1 {
+			if c.configuration == configInMemory && large["in_memory_mode"] != 1 {
 				t.Errorf("%d rounds of requests gave %d lines of in_memory_mode, want 1", scaleRequests*scaleFactor, large["in_memory_mode"])
 			}
 		},
@@ -63,7 +65,7 @@ func TestScaleLogLinesDoNotGrowWithRequests(t *testing.T) {
 // reject, so that the check covers both paths.
 func logLinesAfterRequests(t *testing.T, c combination, n int) []outputLine {
 	t.Helper()
-	s := startServer(t)
+	s := startIn(t, c.configuration)
 	cl := newClient(t, s, c.entryPoint)
 	for range n {
 		if got := cl.getServerInfo(t); got.code != 0 && got.code != connect.CodeUnimplemented {
@@ -140,10 +142,10 @@ func TestScaleIdleServerDoesNotRepeatLogLines(t *testing.T) {
 func TestScaleKeyOrderPaginationDoesNotScanPrefix(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it loads rows in batches and measures Query pagination scaling, which does not depend on send mode"),
-		large:          true,
+		entry:  GRPCOnly("loading 80-100 MiB scaling tables does not depend on entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("it loads rows in batches and measures Query pagination scaling, which does not depend on send mode"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			run := func(t *testing.T, totalRows, targetPos int, startProbeSize uint32, expectStartCutoff bool, wantForward, wantBackward []int64) {
 				t.Helper()
@@ -252,10 +254,10 @@ func TestScaleKeyOrderPaginationDoesNotScanPrefix(t *testing.T) {
 func TestScaleNonKeyOrderPaginationWorkingMemoryStaysBounded(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it loads rows in batches and measures Query pagination scaling, which does not depend on send mode"),
-		large:          true,
+		entry:  GRPCOnly("loading 80-100 MiB scaling tables does not depend on entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("it loads rows in batches and measures Query pagination scaling, which does not depend on send mode"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			run := func(t *testing.T, totalRows int, expectUnpaginatedOverflow bool) {
 				t.Helper()
@@ -328,10 +330,10 @@ func TestScaleNonKeyOrderPaginationWorkingMemoryStaysBounded(t *testing.T) {
 func TestScaleBitmapKeyOrderPaginationDoesNotScanPrefix(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it loads rows in batches and measures Query pagination scaling, which does not depend on send mode"),
-		large:          true,
+		entry:  GRPCOnly("loading 80-100 MiB scaling tables does not depend on entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("it loads rows in batches and measures Query pagination scaling, which does not depend on send mode"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			run := func(t *testing.T, totalRows, targetPos int, startProbeSize uint32, expectStartCutoff bool, wantForward, wantBackward []int64) {
 				t.Helper()

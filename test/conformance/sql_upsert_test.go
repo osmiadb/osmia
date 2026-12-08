@@ -46,9 +46,9 @@ func counterRow(name string, value int64) *osmiav1.Row {
 func TestAnUpsertInsertsARowOrChangesTheRowOfItsKey(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -101,9 +101,9 @@ func TestAnUpsertInsertsARowOrChangesTheRowOfItsKey(t *testing.T) {
 func TestAnUpsertFindsTheRowOfAUniqueConstraint(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -150,9 +150,9 @@ func TestAnUpsertFindsTheRowOfAUniqueConstraint(t *testing.T) {
 func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -202,9 +202,9 @@ func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 func TestAnUpsertChecksItsConflictTargetAndItsSet(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -251,9 +251,9 @@ func TestAnUpsertChecksItsConflictTargetAndItsSet(t *testing.T) {
 func TestConcurrentUpsertsOfOneKeyChangeTheRowOfTheOther(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -289,7 +289,7 @@ func TestConcurrentUpsertsOfOneKeyChangeTheRowOfTheOther(t *testing.T) {
 // transaction changes the row of the first.
 func TestConcurrentInteractiveUpsertsOfOneKeyConflict(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE hits (page STRING, n INT64, PRIMARY KEY (page))"))

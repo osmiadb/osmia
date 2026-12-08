@@ -70,7 +70,7 @@ func readMetadata(object, keyType, keyName, rangeColumns, path string) map[strin
 // a key.
 func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		var ddlSteps, dmlSteps []*osmiav1.SqlStep
@@ -129,9 +129,9 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 func TestTxConflictOfABatchNamesTheReadAndItsStatement(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
 		run: func(t *testing.T, c combination) {
 			r := startRetryServer(t, c)
 			r.control(`{"op":"fault","kind":"clock","name":"` + faultShortBatchLimit + `","on":true}`)
@@ -155,9 +155,9 @@ func TestTxConflictOfABatchNamesTheReadAndItsStatement(t *testing.T) {
 func TestTxConflictOfABatchNamesTheStructuredFieldOfTheRead(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("structured fields are fields of ExecuteTx"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("structured fields are fields of ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			r := startRetryServer(t, c)
 			r.cl.execDDL(t,
@@ -202,9 +202,9 @@ func TestTxConflictOfABatchNamesTheStructuredFieldOfTheRead(t *testing.T) {
 func TestABatchWhoseReadByAnIndexConflictsCommitsWhenItRunsAgain(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
 		run: func(t *testing.T, c combination) {
 			r := startRetryServer(t, c)
 			r.cl.execDDL(t, sqlStep("CREATE TABLE x (id INT64, k INT64, n INT64, PRIMARY KEY (id), INDEX (k))"))

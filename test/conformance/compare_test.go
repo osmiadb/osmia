@@ -17,10 +17,10 @@ import (
 // Map fails with TYPE_MISMATCH, and so does a comparison of two types.
 func TestComparisonsOfEveryType(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -103,7 +103,7 @@ func TestComparisonsOfEveryType(t *testing.T) {
 					sqlStep(prefix+cs.expr+" AS v"))
 			}
 		},
-	})
+	}, nil)
 }
 
 // IS [NOT] NULL looks at the value as a whole: a Struct whose fields are
@@ -113,15 +113,13 @@ func TestComparisonsOfEveryType(t *testing.T) {
 // for which its condition is TRUE.
 func TestIsNullAndIsDistinctFromSeeNullAsAValue(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE pairs (id INT64, p Nullable(Struct(a Nullable(INT64), b STRING)), q Array(Struct(a Nullable(INT64))), PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO pairs (id, p, q) VALUES (1, STRUCT(NULL, 'x'), ARRAY[STRUCT(NULL)]), (2, NULL, ARRAY[]), (3, STRUCT(1, 'x'), ARRAY[STRUCT(1)])"))
 			ids := []*osmiav1.Column{{Name: "id", Type: "INT64"}}
 			rows := func(ids ...int64) []*osmiav1.Row {
 				var out []*osmiav1.Row
@@ -163,6 +161,9 @@ func TestIsNullAndIsDistinctFromSeeNullAsAValue(t *testing.T) {
 					values(boolValue(false), boolValue(true), nullValue()),
 				}, true)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep("CREATE TABLE pairs (id INT64, p Nullable(Struct(a Nullable(INT64), b STRING)), q Array(Struct(a Nullable(INT64))), PRIMARY KEY (id))"))
+		admin.batch(t, sqlStep("INSERT INTO pairs (id, p, q) VALUES (1, STRUCT(NULL, 'x'), ARRAY[STRUCT(NULL)]), (2, NULL, ARRAY[]), (3, STRUCT(1, 'x'), ARRAY[STRUCT(1)])"))
 	})
 }
 
@@ -172,10 +173,10 @@ func TestIsNullAndIsDistinctFromSeeNullAsAValue(t *testing.T) {
 // put NULL where they say, in each direction.
 func TestOrderByOfEachTypeIsTheOrderOfAPrimaryKey(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -185,23 +186,6 @@ func TestOrderByOfEachTypeIsTheOrderOfAPrimaryKey(t *testing.T) {
 				if returned == nil {
 					returned = kc.sent
 				}
-				ddlSteps := []*osmiav1.SqlStep{
-					sqlStep("CREATE TABLE " + keyed + " (k " + kc.typ + ", PRIMARY KEY (k))"),
-					sqlStep("CREATE TABLE " + sorted + " (id INT64, v Nullable(" + kc.typ + "), PRIMARY KEY (id))"),
-				}
-				dmlSteps := []*osmiav1.SqlStep{
-					sqlStep("INSERT INTO "+sorted+" (id, v) VALUES (?, NULL)", int64Value(int64(len(kc.sent)))),
-				}
-				// The rows go in from the middle out, so that neither the order
-				// of the inserts nor the order of the IDs is the order of the
-				// values.
-				for n, j := range outOfOrder(len(kc.sent)) {
-					dmlSteps = append(dmlSteps,
-						sqlStep("INSERT INTO "+keyed+" (k) VALUES (?)", kc.sent[j]),
-						sqlStep("INSERT INTO "+sorted+" (id, v) VALUES (?, ?)", int64Value(int64(n)), kc.sent[j]))
-				}
-				cl.execDDL(t, ddlSteps...)
-				cl.batch(t, dmlSteps...)
 				keyColumn := []*osmiav1.Column{{Name: "k", Type: kc.typ}}
 				var inKeyOrder []*osmiav1.Row
 				for _, v := range returned {
@@ -235,5 +219,23 @@ func TestOrderByOfEachTypeIsTheOrderOfAPrimaryKey(t *testing.T) {
 				}
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		for i, kc := range keyCases {
+			keyed, sorted := "k"+strconv.Itoa(i), "o"+strconv.Itoa(i)
+			ddlSteps := []*osmiav1.SqlStep{
+				sqlStep("CREATE TABLE " + keyed + " (k " + kc.typ + ", PRIMARY KEY (k))"),
+				sqlStep("CREATE TABLE " + sorted + " (id INT64, v Nullable(" + kc.typ + "), PRIMARY KEY (id))"),
+			}
+			dmlSteps := []*osmiav1.SqlStep{
+				sqlStep("INSERT INTO "+sorted+" (id, v) VALUES (?, NULL)", int64Value(int64(len(kc.sent)))),
+			}
+			for n, j := range outOfOrder(len(kc.sent)) {
+				dmlSteps = append(dmlSteps,
+					sqlStep("INSERT INTO "+keyed+" (k) VALUES (?)", kc.sent[j]),
+					sqlStep("INSERT INTO "+sorted+" (id, v) VALUES (?, ?)", int64Value(int64(n)), kc.sent[j]))
+			}
+			admin.execDDL(t, ddlSteps...)
+			admin.batch(t, dmlSteps...)
+		}
 	})
 }

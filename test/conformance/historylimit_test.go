@@ -6,8 +6,6 @@ import (
 	"testing"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // maxHistoryBytes is the limit of the history of the committed writes, for
@@ -19,13 +17,13 @@ const maxHistoryBytes = 128 << 20
 // keys of one batch stay under the limit of the record of the reads, 4 MiB.
 const historyRowsPerBatch = 1000
 
-// keysOfSize returns primary keys of the table that tab defines, whose
-// encoded keys add up to n bytes. Each key has at most maxKeyBytes, so few
-// rows make n. Each key has 7 digits and then the letter y.
-func keysOfSize(t *testing.T, tab *catalog.Table, n int) []string {
+// keysOfSize returns primary keys of a STRING-key table whose encoded keys
+// add up to n bytes. Each key has at most maxKeyBytes, so few rows make n.
+// Each key has 7 digits and then the letter y.
+func keysOfSize(t *testing.T, sz stringKeyRowSize, n int) []string {
 	t.Helper()
 	size := func(id string) int {
-		key, _ := rowBytes(t, tab, id)
+		key, _ := sz.rowBytes(id)
 		return key
 	}
 	// The size of a key grows by one byte for each byte of its id.
@@ -81,18 +79,23 @@ func historyCounts(t *testing.T, s *osmiaServer) (size, limited float64) {
 func TestTheHistoryOfTheCommittedWritesHasALimit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and the server runs that batch again after a conflict"),
-		large:          true,
+		entry:  GRPCOnly("loading 64 MiB of conflict history does not depend on entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and the server runs that batch again after a conflict"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
-			tab := stringKeyTable(t, 0)
+			// Measure exact encoded key size for table y on a probe server so
+			// the test servers start with an empty conflict history.
+			probeSrv := startIn(t, configInMemory)
+			probeCl := newClient(t, probeSrv, c.entryPoint)
+			probeCl.execDDL(t, sqlStep("CREATE TABLE y (id STRING, PRIMARY KEY (id))"))
+			sz := measureStringKeyTable(t, probeSrv, probeCl, "y")
 			for over := range 2 {
 				s, control := startControlledIn(t, c.configuration)
 				cl := newClient(t, s, c.entryPoint)
 				cl.execDDL(t, sqlStep("CREATE TABLE y (id STRING, PRIMARY KEY (id))"), sqlStep("CREATE TABLE x (id INT64, PRIMARY KEY (id))"))
-				ids := keysOfSize(t, tab, maxHistoryBytes+over)
-				first, _ := rowBytes(t, tab, ids[0])
+				ids := keysOfSize(t, sz, maxHistoryBytes+over)
+				first, _ := sz.rowBytes(ids[0])
 				dropped := first * min(historyRowsPerBatch, len(ids))
 				got, _ := heldBatch(t, cl, control, sqlBatch("INSERT INTO x (id) VALUES (1)"), func() {
 					for start := 0; start < len(ids); start += historyRowsPerBatch {

@@ -48,9 +48,9 @@ const (
 func TestAppendOnlyIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it appends its rows in batches, and runs its queries with Query, whose rows do not depend on the send mode"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it appends its rows in batches, and runs its queries with Query, whose rows do not depend on the send mode"),
 		run: func(t *testing.T, c combination) {
 			s, _ := startSmallIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -309,7 +309,7 @@ const (
 // every append.
 func TestAnIndexDoesNotChangeTheConflictsOfAnAppendOnlyTable(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s, _ := startSmallIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		g := querygen.NewAppendOnlyGen(newGenerator(t).r)
@@ -373,9 +373,9 @@ const appendPaginatedQueries = 15
 func TestThePagesOfAnAppendOnlyTableGiveTheRowsOfOneQuery(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it appends its rows in batches, and pages through its queries with Query"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it appends its rows in batches, and pages through its queries with Query"),
 		run: func(t *testing.T, c combination) {
 			s, _ := startSmallIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

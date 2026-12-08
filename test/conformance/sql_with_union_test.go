@@ -1,14 +1,11 @@
 package conformance
 
 import (
-	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The table of values of the tests of UNION, besides the tables of the
@@ -26,14 +23,13 @@ const (
 // of WITH.
 func TestAQueryOfWithIsReadAsATable(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			i, str := int64Value, stringValue
 			for _, q := range []struct {
 				sql     string
@@ -106,7 +102,7 @@ func TestAQueryOfWithIsReadAsATable(t *testing.T) {
 				cl.checkBoth(t, q.sql, q.params, q.columns, q.want, q.ordered)
 			}
 		},
-	})
+	}, orderTables)
 }
 
 // WITH RECURSIVE is no statement, and fails with SQL_SYNTAX. Two queries of
@@ -115,14 +111,13 @@ func TestAQueryOfWithIsReadAsATable(t *testing.T) {
 // not there. A query of WITH that no item names is still checked.
 func TestAWithThatIsNoStatementFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			missing := func(kind, name string) failure {
 				return failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": kind, "objectName": name}}
 			}
@@ -143,7 +138,7 @@ func TestAWithThatIsNoStatementFails(t *testing.T) {
 				cl.fails(t, q.want, sqlStep(q.sql))
 			}
 		},
-	})
+	}, orderTables)
 }
 
 // A query of WITH reads its tables in the ranges that its conditions
@@ -152,9 +147,9 @@ func TestAWithThatIsNoStatementFails(t *testing.T) {
 func TestAWithConflictsOnTheRangesThatItReads(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -225,9 +220,9 @@ func TestAWithConflictsOnTheRangesThatItReads(t *testing.T) {
 func TestUnionJoinsTheRowsOfItsSelects(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -291,16 +286,13 @@ func TestUnionJoinsTheRowsOfItsSelects(t *testing.T) {
 // another name fails with OBJECT_NOT_FOUND.
 func TestAUnionThatIsNoStatementFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
-			cl.execDDL(t, sqlStep(createVals))
-			cl.batch(t, sqlStep(insertVals))
 			mismatch := func(sql, mark string) failure {
 				return failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: offsetOf(t, sql, mark)}
 			}
@@ -327,6 +319,10 @@ func TestAUnionThatIsNoStatementFails(t *testing.T) {
 				cl.fails(t, q.want, sqlStep(q.sql))
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		orderTables(t, admin)
+		admin.execDDL(t, sqlStep(createVals))
+		admin.batch(t, sqlStep(insertVals))
 	})
 }
 
@@ -340,44 +336,37 @@ func TestAUnionThatIsNoStatementFails(t *testing.T) {
 // same rows holds few bytes, and runs.
 func TestAUnionOverTheWorkingMemoryLimitFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
-			// Each of the first two has 30 MiB, and the third fills the
-			// working memory alongside the outer count(*) group.
-			first, second := strings.Repeat("a", 30<<20), strings.Repeat("b", 30<<20)
-			groupBytes := access.GroupMemorySize(nil, 1, 0)
-			rest := statementMemoryMaxBytes - groupBytes -
-				access.HashEntrySize([]types.Value{types.StringValue(first)}) -
-				access.HashEntrySize([]types.Value{types.StringValue(second)})
-			n := rest - access.HashEntryOverhead - access.ValueSlotBytes
-			if access.HashEntrySize([]types.Value{types.StringValue(strings.Repeat("c", n))}) != rest {
-				t.Fatalf("no body has the hash entry size %d", rest)
-			}
-			third := strings.Repeat("c", n)
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createBlobs))
-			for id, body := range []string{first, second, third} {
-				cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (?, ?)", int64Value(int64(id+1)), stringValue(body)))
-			}
-
-			const deduped = "WITH u AS (SELECT body FROM blobs UNION SELECT body FROM blobs WHERE id = 0) SELECT count(*) AS n FROM u"
+			const dedupedUnder = "WITH u AS (SELECT body FROM blobs WHERE id <= 3 UNION SELECT body FROM blobs WHERE id = 0) SELECT count(*) AS n FROM u"
+			const dedupedOver = "WITH u AS (SELECT body FROM blobs UNION SELECT body FROM blobs WHERE id = 0) SELECT count(*) AS n FROM u"
 			countColumn := cols("n", "INT64")
-			cl.checkBoth(t, deduped, nil, countColumn, []*osmiav1.Row{values(int64Value(3))}, false)
+			cl.checkBoth(t, dedupedUnder, nil, countColumn, []*osmiav1.Row{values(int64Value(3))}, false)
 
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (4, 'dddd')"))
 			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "statement_memory"}}
-			cl.fails(t, want, sqlStep(deduped))
-			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: deduped})
-			checkFailure(t, "Query of "+deduped, got, want)
+			cl.fails(t, want, sqlStep(dedupedOver))
+			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: dedupedOver})
+			checkFailure(t, "Query of "+dedupedOver, got, want)
 			cl.checkBoth(t, "WITH u AS (SELECT body FROM blobs UNION ALL SELECT body FROM blobs WHERE id = 0) SELECT count(*) AS n FROM u", nil, countColumn, []*osmiav1.Row{values(int64Value(4))}, false)
 			four := []*osmiav1.Row{values(int64Value(1)), values(int64Value(2)), values(int64Value(3)), values(int64Value(4))}
 			cl.checkBoth(t, "SELECT id FROM blobs UNION SELECT id FROM blobs WHERE id = 0", nil, cols("id", "INT64"), four, false)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createBlobs))
+		// Three distinct bodies summing to 62 MiB fit inside 64 MiB
+		// working memory; including the 4 MiB fourth distinct body crosses 64 MiB.
+		admin.batch(t,
+			sqlStep(sqlRepeatInsert("blobs", "id", "body", 1, 'a', 30<<20)),
+			sqlStep(sqlRepeatInsert("blobs", "id", "body", 2, 'b', 30<<20)),
+			sqlStep(sqlRepeatInsert("blobs", "id", "body", 3, 'c', 2<<20)),
+		)
+		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 4, 'd', 4<<20)))
 	})
 }
 
@@ -388,14 +377,13 @@ func TestAUnionOverTheWorkingMemoryLimitFails(t *testing.T) {
 // column, and an empty Array gives no row.
 func TestUnnestGivesARowForEachElement(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			i, str := int64Value, stringValue
 			for _, q := range []struct {
 				sql     string
@@ -425,7 +413,7 @@ func TestUnnestGivesARowForEachElement(t *testing.T) {
 				cl.checkBoth(t, q.sql, q.params, q.columns, q.want, q.ordered)
 			}
 		},
-	})
+	}, orderTables)
 }
 
 // unnest takes one Array, and another argument fails with TYPE_MISMATCH, as
@@ -436,14 +424,13 @@ func TestUnnestGivesARowForEachElement(t *testing.T) {
 // TYPE_MISMATCH.
 func TestAnUnnestThatIsNoStatementFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			at := func(reason, sql, mark string) failure {
 				return failure{code: connect.CodeInvalidArgument, reason: reason, metadata: offsetOf(t, sql, mark)}
 			}
@@ -472,5 +459,5 @@ func TestAnUnnestThatIsNoStatementFails(t *testing.T) {
 				cl.fails(t, q.want, sqlStep(q.sql))
 			}
 		},
-	})
+	}, orderTables)
 }

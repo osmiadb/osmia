@@ -60,14 +60,13 @@ func isSyntaxError(got outcome, at int) bool {
 // offset, and not its text: the output check finds no marker in the errors.
 func TestASyntaxErrorHasTheOffsetInTheStatement(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createAccounts))
 			for _, e := range syntaxErrors() {
 				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
 					{Sql: "INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)"},
@@ -90,6 +89,8 @@ func TestASyntaxErrorHasTheOffsetInTheStatement(t *testing.T) {
 				t.Errorf("Query after the batches with a syntax error = %v, want no row", got)
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createAccounts))
 	})
 }
 
@@ -102,10 +103,10 @@ func TestASyntaxErrorHasTheOffsetInTheStatement(t *testing.T) {
 // statements.
 func TestANestedTypeThatTheDBDoesNotHaveIsASyntaxError(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("CREATE TABLE DDL statements run in ExecuteTx batches"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -138,7 +139,7 @@ func TestANestedTypeThatTheDBDoesNotHaveIsASyntaxError(t *testing.T) {
 				checkFailure(t, "Query of "+table+" after the batches with a nested type", got, missingTable(table))
 			}
 		},
-	})
+	}, nil)
 }
 
 // paddedSelect returns a statement of n bytes that reads the table accounts:
@@ -153,14 +154,13 @@ func paddedSelect(n int) string {
 // request.
 func TestAStatementOverTheSizeLimitFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createAccounts))
 			at, over := paddedSelect(statementMaxBytes), paddedSelect(statementMaxBytes+1)
 			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: at}}})
 			if got.code != 0 || len(res.GetResults()) != 1 {
@@ -180,6 +180,8 @@ func TestAStatementOverTheSizeLimitFails(t *testing.T) {
 				t.Errorf("GetServerInfo after the large statements = %v, want a response", got)
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createAccounts))
 	})
 }
 
@@ -223,9 +225,9 @@ func mixedWhere(n int) string {
 func TestAStatementOverTheNestingLimitFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

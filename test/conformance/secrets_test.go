@@ -97,8 +97,8 @@ func secretsClient(t *testing.T, s *osmiaServer, e entryPoint, header http.Heade
 	tr := &http.Transport{Protocols: &protocols}
 	t.Cleanup(tr.CloseIdleConnections)
 	hc := &http.Client{Transport: headerTransport{base: tr, header: header}}
-	cc := newConnectClient(t, connecthttp.NewTransport(hc, s.baseURL(), opts...))
-	return &client{db: osmiav1connect.NewDatabaseServiceClient(cc), test: osmiav1connect.NewTestServiceClient(cc)}
+	cc := newConnectClientWith(t, connecthttp.NewTransport(hc, s.baseURL(), opts...), auditInterceptor(t, e, true))
+	return &client{db: osmiav1connect.NewDatabaseServiceClient(cc), test: osmiav1connect.NewTestServiceClient(cc), srv: s, mode: modeOf(t)}
 }
 
 // secretsCall records the outcome of a call of method, and fails the test
@@ -138,11 +138,13 @@ var secretsMalformedBodies = map[entryPoint][]byte{
 func TestSecretsAndDataValuesStayOutOfErrorsAndLogs(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("sends a crafted raw ExecuteTx request carrying secret markers across all batch fields"),
 		run: func(t *testing.T, c combination) {
 			// At the level debug, the server writes a line for each request.
 			// The rule covers every level.
-			s := startServer(t, "--log-level", "debug")
+			s := startIn(t, c.configuration, "--log-level", "debug")
 			header := http.Header{"Authorization": {"Bearer " + markerAuthorization}}
 			cl := secretsClient(t, s, c.entryPoint, header, nil)
 			sql := "INSERT INTO public.users (email) VALUES ('" + markerSQLLiteral + "')"

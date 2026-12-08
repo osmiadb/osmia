@@ -80,7 +80,7 @@ func newConsumerFixture(t *testing.T, c combination) *consumerFixture {
 // tenant.
 func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 	parallel(t)
-	runScenario(t, dlqScenario(eachSendMode, func(t *testing.T, c combination) {
+	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		f := newConsumerFixture(t, c)
 		cl := f.cl
 		consumers := []string{
@@ -130,7 +130,7 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 // 'LIMITS' Stream has none.
 func TestTheStreamViewsCountTheEventsThatMatchNoConsumer(t *testing.T) {
 	parallel(t)
-	runScenario(t, dlqScenario(eachSendMode, func(t *testing.T, c combination) {
+	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		f := newConsumerFixture(t, c)
 		names := []string{"stream_name", "unmatched_count", "oldest_unmatched_age"}
 		want := []*osmiav1.Row{
@@ -190,7 +190,7 @@ func mapKeys(m map[string]string) func(func(string) bool) {
 // events of a 'WORKQUEUE' Stream are those that match no Consumer.
 func TestMetricsOfConsumers(t *testing.T) {
 	parallel(t)
-	runScenario(t, dlqScenario(batchOnly("the metrics do not depend on the send mode"), func(t *testing.T, c combination) {
+	runScenario(t, dlqScenario(BatchOnly("the metrics do not depend on the send mode"), func(t *testing.T, c combination) {
 		f := newConsumerFixture(t, c)
 		if got := f.g.settleReasons(t, ackAction(f.n1.GetReceipt()+"x"), termAction(f.a1.GetReceipt()+"x", "")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
 			t.Fatalf("Settle of receipts of no delivery = %v, want RECEIPT_INVALID", got)
@@ -273,7 +273,7 @@ func mapsEqual(a, b map[string]float64) bool {
 // before the Consumer finished them, and /metrics counts them too.
 func TestTheConsumersCountTheEventsThatTheStreamDropped(t *testing.T) {
 	parallel(t)
-	runScenario(t, dlqScenario(batchOnly("the test checks the counts of the Consumers, which do not depend on the send mode"), func(t *testing.T, c combination) {
+	runScenario(t, dlqScenario(BatchOnly("the test checks the counts of the Consumers, which do not depend on the send mode"), func(t *testing.T, c combination) {
 		s, control := startControlledIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM old (max_age = '1 minute')"), sqlStep("CREATE CONSUMER o ON old"))

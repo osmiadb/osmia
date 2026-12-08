@@ -52,6 +52,7 @@ type storageServer struct {
 // clock of the operating system, as the server reads it, at clockStart.
 func startStorageServer(t *testing.T, dir string, defects ...string) *storageServer {
 	t.Helper()
+	recordServerConfig(t, configSingleNode)
 	p, control := startControlled(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
 	control(`{"op":"threshold","on":true}`)
 	for _, d := range defects {

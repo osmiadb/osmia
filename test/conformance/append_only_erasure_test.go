@@ -3,7 +3,6 @@ package conformance
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io/fs"
 	"math/rand/v2"
 	"os"
@@ -13,8 +12,6 @@ import (
 	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-
-	"github.com/osmiadb/osmia/internal/format/shardmap"
 )
 
 // The tests in this file check that the bytes of the rows that PURGE
@@ -292,24 +289,6 @@ func (e *erasureServer) rewriteBytes(t *testing.T) float64 {
 // erasureDay is a day of the rows of the tests.
 var erasureDay = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 
-// sameShardTenants returns n tenant IDs that the default shard map puts on
-// one Data Shard, so that their rows can share a .cpart file.
-func sameShardTenants(t *testing.T, n int) []string {
-	t.Helper()
-	sm := shardmap.Default()
-	byShard := map[string][]string{}
-	for i := range 500 {
-		cand := fmt.Sprintf("erasure-tenant-%03d", i)
-		sid := sm.ShardForTenant(cand)
-		byShard[sid] = append(byShard[sid], cand)
-		if len(byShard[sid]) == n {
-			return byShard[sid]
-		}
-	}
-	t.Fatalf("found no %d tenants on one Data Shard", n)
-	return nil
-}
-
 // PURGE TENANT removes the bytes of the rows of the tenant from the files of
 // the data directory. A .cpart file that holds the rows of the tenant alone
 // leaves the disk with no rewrite, also after a batch that held a snapshot
@@ -319,8 +298,8 @@ func sameShardTenants(t *testing.T, n int) []string {
 func TestPurgeTenantErasesTheBytesOfTheTenantFromTheFiles(t *testing.T) {
 	parallel(t)
 	e := startErasureServer(t)
+	tenants := probeSameShardTenants(t, e.s, e.cl, 3)
 	e.cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE logs (tenant_id STRING, at TIMESTAMP, body BYTES, note STRING, TENANT KEY (tenant_id), TIME INDEX (at))"))
-	tenants := sameShardTenants(t, 3)
 	soloID, keptID, mixedID := tenants[0], tenants[1], tenants[2]
 	solo := e.appendRows(t, "logs", soloID, erasureDay, erasureFlushRows)
 	kept := e.appendRows(t, "logs", keptID, erasureDay.Add(24*time.Hour), erasureFlushRows/3)

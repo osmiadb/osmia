@@ -58,9 +58,9 @@ var indexKeyKinds = []string{
 func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it writes its rows in batches, and runs its queries with Query, whose rows do not depend on the send mode"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it writes its rows in batches, and runs its queries with Query, whose rows do not depend on the send mode"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -116,9 +116,9 @@ func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 func TestIndexesMatchPlainInsideTransactions(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -226,7 +226,7 @@ func TestIndexesMatchPlainInsideTransactions(t *testing.T) {
 // pre-transaction state intact identically on indexed and plain twins.
 func TestIndexesMatchPlainInInteractiveTransactions(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		rng := newGenerator(t).r

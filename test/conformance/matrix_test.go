@@ -50,6 +50,83 @@ var (
 	sendModes      = []sendMode{sendBatch, sendInteractive}
 )
 
+// EntryAxis is the sealed declaration of which entry points a scenario covers.
+// Construct only through AllEntryPoints, GRPCOnly, HTTPJSONOnly, or NoEntryPoint.
+type EntryAxis struct {
+	values     []entryPoint
+	restricted bool
+	reason     string
+	declared   bool
+}
+
+func AllEntryPoints() EntryAxis {
+	return EntryAxis{values: entryPoints, declared: true}
+}
+
+func GRPCOnly(reason string) EntryAxis {
+	return EntryAxis{values: []entryPoint{entryGRPC}, restricted: true, reason: reason, declared: true}
+}
+
+func HTTPJSONOnly(reason string) EntryAxis {
+	return EntryAxis{values: []entryPoint{entryHTTPJSON}, restricted: true, reason: reason, declared: true}
+}
+
+func NoEntryPoint(reason string) EntryAxis {
+	return EntryAxis{restricted: true, reason: reason, declared: true}
+}
+
+// ConfigAxis is the sealed declaration of which server configurations a
+// scenario covers. Construct only through AllConfigs, DiskOnly, InMemoryOnly,
+// or NoConfig.
+type ConfigAxis struct {
+	values     []configuration
+	restricted bool
+	reason     string
+	declared   bool
+}
+
+func AllConfigs() ConfigAxis {
+	return ConfigAxis{values: []configuration{configInMemory, configSingleNode}, declared: true}
+}
+
+func DiskOnly(reason string) ConfigAxis {
+	return ConfigAxis{values: []configuration{configSingleNode}, restricted: true, reason: reason, declared: true}
+}
+
+func InMemoryOnly(reason string) ConfigAxis {
+	return ConfigAxis{values: []configuration{configInMemory}, restricted: true, reason: reason, declared: true}
+}
+
+func NoConfig(reason string) ConfigAxis {
+	return ConfigAxis{restricted: true, reason: reason, declared: true}
+}
+
+// SendAxis is the sealed declaration of which transaction send modes a
+// scenario covers. Construct only through EachSendMode, BatchOnly,
+// InteractiveOnly, or NoTransactions.
+type SendAxis struct {
+	values     []sendMode
+	restricted bool
+	reason     string
+	declared   bool
+}
+
+func EachSendMode() SendAxis {
+	return SendAxis{values: sendModes, declared: true}
+}
+
+func BatchOnly(reason string) SendAxis {
+	return SendAxis{values: []sendMode{sendBatch}, restricted: true, reason: reason, declared: true}
+}
+
+func InteractiveOnly(reason string) SendAxis {
+	return SendAxis{values: []sendMode{sendInteractive}, restricted: true, reason: reason, declared: true}
+}
+
+func NoTransactions(reason string) SendAxis {
+	return SendAxis{restricted: true, reason: reason, declared: true}
+}
+
 // combination is one value on each axis. A field is empty when its axis does
 // not apply to the scenario.
 type combination struct {
@@ -76,59 +153,40 @@ func (c combination) possible() bool {
 	return c.entryPoint != entryHTTPJSON || c.sendMode != sendInteractive
 }
 
-// scenario is the steps of one test, and the values on each axis that the
-// steps support. An axis with no values does not apply to the scenario.
+// scenario is the steps of one test, and the sealed axis declarations of the
+// values on each axis that the steps support.
 type scenario struct {
-	entryPoints         []entryPoint
-	configurations      []configuration
-	configurationReason string
-	// sends is the send modes of the transactions of the scenario. Its zero
-	// value says that the scenario sends no transaction: its client then
-	// fails the test when the scenario sends one.
-	sends sends
+	entry  EntryAxis
+	config ConfigAxis
+	send   SendAxis
 	// large says that the scenario sends, receives, or makes the server
 	// hold values near a limit of a size. Each of its combinations holds a
 	// place among the tests of large values while it runs, and with the
 	// race detector only one of its combinations runs: see
 	// holdLargeValues and raceCombination.
 	large bool
-	run   func(t *testing.T, c combination)
-}
-
-// sends is the send modes that a scenario runs in, and the reason when it
-// does not run in each of them.
-type sends struct {
-	modes  []sendMode
-	reason string
-}
-
-// eachSendMode is the declaration of a scenario that sends transactions,
-// and runs in each send mode.
-var eachSendMode = sends{modes: sendModes}
-
-// batchOnly is the declaration of a scenario that sends transactions, and
-// runs only in the batch mode, for reason. The runner reports each
-// combination in the interactive mode as skipped, with the reason.
-func batchOnly(reason string) sends {
-	return sends{modes: []sendMode{sendBatch}, reason: reason}
+	// skipAudit disables combinationAudit for synthetic runner self-tests that
+	// exercise the matrix machinery without starting servers or sending RPCs.
+	skipAudit bool
+	run       func(t *testing.T, c combination)
 }
 
 // combinations returns every possible combination of the values that the
 // scenario supports, in the order of the subtests.
 func (s scenario) combinations() []combination {
-	return possible(s.entryPoints, s.configurations, s.sends.modes)
+	return possible(s.entry.values, s.config.values, s.send.values)
 }
 
 // excluded returns every possible combination in a send mode that the
 // scenario does not run in, in the order of the subtests. It returns none
 // when the scenario sends no transaction.
 func (s scenario) excluded() []combination {
-	if len(s.sends.modes) == 0 {
+	if len(s.send.values) == 0 {
 		return nil
 	}
 	var cs []combination
-	for _, c := range possible(s.entryPoints, s.configurations, sendModes) {
-		if !slices.Contains(s.sends.modes, c.sendMode) {
+	for _, c := range possible(s.entry.values, s.config.values, sendModes) {
+		if !slices.Contains(s.send.values, c.sendMode) {
 			cs = append(cs, c)
 		}
 	}
@@ -168,30 +226,46 @@ func supported[V comparable](all, declared []V) []V {
 	return vs
 }
 
+// validateScenario fails t if any sealed axis of s was omitted or restricted
+// with an empty reason.
+func validateScenario(t *testing.T, s scenario) {
+	t.Helper()
+	if !s.entry.declared {
+		t.Fatal("scenario must declare entry via AllEntryPoints, GRPCOnly, HTTPJSONOnly, or NoEntryPoint")
+	}
+	if s.entry.restricted && strings.TrimSpace(s.entry.reason) == "" {
+		t.Fatal("scenario restricts entry axis with an empty reason")
+	}
+	if !s.config.declared {
+		t.Fatal("scenario must declare config via AllConfigs, DiskOnly, InMemoryOnly, or NoConfig")
+	}
+	if s.config.restricted && strings.TrimSpace(s.config.reason) == "" {
+		t.Fatal("scenario restricts config axis with an empty reason")
+	}
+	if !s.send.declared {
+		t.Fatal("scenario must declare send via EachSendMode, BatchOnly, InteractiveOnly, or NoTransactions")
+	}
+	if s.send.restricted && strings.TrimSpace(s.send.reason) == "" {
+		t.Fatal("scenario restricts send axis with an empty reason")
+	}
+}
+
 // runScenario runs the scenario once for each of its combinations, each in a
 // parallel subtest with the name of the combination. It does not run, and
 // does not report, the combinations that the scenario does not support,
 // except a send mode that the scenario names a reason for: it reports each
 // such combination as a subtest that it skips with the reason. When no axis
-// applies, it runs the scenario once in t. It fails t when the scenario has
-// no combination to run, or runs in one send mode with no reason. It also
-// fails t when two combinations that differ only in the entry point or the
-// send mode give different outcomes.
-//
-// The subtests start after the function of t returns, so that function
-// checks nothing after runScenario. The combinations run at the same time,
-// so they share no server and no other state.
+// applies, it runs the scenario once in t. It fails t when any axis is
+// undeclared, restricted with an empty reason, or has no combination to run.
+// It also attaches a combinationAudit to every combination and fails t when
+// two combinations that differ only in the entry point or the send mode give
+// different outcomes.
 func runScenario(t *testing.T, s scenario) {
 	t.Helper()
+	validateScenario(t, s)
 	cs := s.combinations()
 	if len(cs) == 0 {
 		t.Fatal("the scenario supports no combination that can run")
-	}
-	if slices.Contains(s.configurations, configInMemory) != slices.Contains(s.configurations, configSingleNode) && s.configurationReason == "" {
-		t.Fatalf("the scenario runs in the configurations %v and not in both %s and %s, and names no reason", s.configurations, configInMemory, configSingleNode)
-	}
-	if !slices.Equal(s.sends.modes, sendModes) && len(s.sends.modes) > 0 && s.sends.reason == "" {
-		t.Fatalf("the scenario runs in the send modes %v and not in each of %v, and names no reason", s.sends.modes, sendModes)
 	}
 	cc := compareCombinations(t)
 	run := s.run
@@ -208,19 +282,25 @@ func runScenario(t *testing.T, s scenario) {
 	for _, c := range cs {
 		if c.name() == "" {
 			clientModes.set(t, c.sendMode)
+			if !s.skipAudit {
+				startCombinationAudit(t, c)
+			}
 			run(t, c)
 			continue
 		}
 		t.Run(c.name(), func(t *testing.T) {
 			t.Parallel()
 			clientModes.set(t, c.sendMode)
+			if !s.skipAudit {
+				startCombinationAudit(t, c)
+			}
 			cc.track(t, c)
 			run(t, c)
 		})
 	}
 	for _, c := range s.excluded() {
 		t.Run(c.name(), func(t *testing.T) {
-			t.Skip("the scenario runs only in the send modes " + fmt.Sprint(s.sends.modes) + ": " + s.sends.reason)
+			t.Skip("the scenario runs only in the send modes " + fmt.Sprint(s.send.values) + ": " + s.send.reason)
 		})
 	}
 }

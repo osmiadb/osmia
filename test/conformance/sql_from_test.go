@@ -56,14 +56,13 @@ func nest(n int, x string) string { return strings.Repeat("(", n) + x + strings.
 // no Array with TYPE_MISMATCH.
 func TestJoinAndASecondItemOfFromFail(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			// at returns the failure of sql with the reason at the offset of
 			// the first token, after the first n bytes of sql.
 			at := func(reason, sql, token string, from int) failure {
@@ -95,7 +94,7 @@ func TestJoinAndASecondItemOfFromFail(t *testing.T) {
 			missing := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "o.nothing"}}
 			cl.fails(t, missing, sqlStep("SELECT o.id FROM orders AS o, unnest(o.nothing) AS n"))
 		},
-	})
+	}, orderTables)
 }
 
 // unnest after a comma gives each row of the first item of FROM with each
@@ -105,14 +104,13 @@ func TestJoinAndASecondItemOfFromFail(t *testing.T) {
 // order of FROM.
 func TestUnnestAfterACommaGivesEachRowWithEachElement(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			i, str := int64Value, stringValue
 			for _, q := range []struct {
 				sql     string
@@ -155,7 +153,7 @@ func TestUnnestAfterACommaGivesEachRowWithEachElement(t *testing.T) {
 				cl.checkBoth(t, q.sql, q.params, q.columns, q.want, q.ordered)
 			}
 		},
-	})
+	}, orderTables)
 }
 
 // nestedOrders returns a query of n levels of nesting: subqueries inside
@@ -178,14 +176,13 @@ func nestedOrders(n int) string {
 // fails with INVALID_VALUE.
 func TestAnItemOfFromIsALevelOfTheNestingOfAStatement(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			orderTables(t, cl)
 			const limit = statementMaxDepth
 			const items = " FROM orders AS o, unnest(ARRAY[1]) AS x"
 			one := cols("v", "INT64")
@@ -227,7 +224,7 @@ func TestAnItemOfFromIsALevelOfTheNestingOfAStatement(t *testing.T) {
 				}
 			}
 		},
-	})
+	}, orderTables)
 }
 
 // A query of the lines of the orders that a subquery gives reads the lines
@@ -238,9 +235,9 @@ func TestAnItemOfFromIsALevelOfTheNestingOfAStatement(t *testing.T) {
 func TestAReadNarrowedByASubqueryConflictsOnItsRanges(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

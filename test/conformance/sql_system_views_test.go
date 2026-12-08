@@ -7,8 +7,6 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
-	"github.com/osmiadb/osmia/internal/tzdata"
-	"github.com/osmiadb/osmia/internal/version"
 )
 
 // The tests in this file read the views of the namespace system that list
@@ -45,9 +43,9 @@ const (
 func TestSystemViewsListTheDefinitions(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -102,9 +100,9 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 func TestSystemTableTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -137,9 +135,9 @@ func TestSystemTableTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 func TestSystemViewsReadTheDefinitionsOfTheTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -167,9 +165,9 @@ func TestSystemViewsReadTheDefinitionsOfTheTransaction(t *testing.T) {
 func TestSystemViewsAreReadOnly(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -235,18 +233,22 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 func TestSystemServerShowsTheServer(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			env := []string{"GOMEMLIMIT=100MiB"}
-			var s *osmiaServer
-			if c.configuration == configInMemory {
-				s = startServerWithEnv(t, env)
-			} else {
-				s = startDiskServer(t, []string{"--data-dir", t.TempDir()}, env)
-			}
+			s := startInWithEnv(t, c.configuration, env)
 			cl := newClient(t, s, c.entryPoint)
+			info, err := cl.db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
+			if err != nil {
+				t.Fatalf("GetServerInfo: %v", err)
+			}
+			tzSrc, err := loadTZRef()
+			if err != nil {
+				t.Fatalf("load tzdata reference: %v", err)
+			}
+			ucdVer := ucdVersionFromTestdata(t)
 			inMemory := c.configuration == configInMemory
 			const sql = "SELECT version, format_version, feature_level, finalized, min_downgrade_version, tzdata_version, unicode_version, " +
 				"disk_free_bytes > 0, disk_write_stop_bytes, disk_space_low, backup_pending_wal_bytes, backup_lag, in_memory, memory_limit_bytes FROM system.server"
@@ -257,8 +259,8 @@ func TestSystemServerShowsTheServer(t *testing.T) {
 				free = nullValue()
 			}
 			cl.checkBoth(t, sql, nil, columns, []*osmiav1.Row{values(
-				stringValue(version.String()), uint64Value(version.FormatVersion()), uint64Value(uint64(version.FeatureLevel())), boolValue(true),
-				stringValue(version.String()), stringValue(tzdata.Version()), stringValue(version.UnicodeVersion()),
+				stringValue(info.GetVersion()), uint64Value(1), uint64Value(uint64(info.GetFeatureLevel())), boolValue(true),
+				stringValue(info.GetVersion()), stringValue(tzSrc.Version), stringValue(ucdVer),
 				free, uint64Value(0), boolValue(false), uint64Value(0), nullValue(), boolValue(inMemory), uint64Value(100<<20),
 			)}, false)
 		},
@@ -271,7 +273,7 @@ func TestSystemServerShowsTheServer(t *testing.T) {
 // that the views list after its snapshot. EXPLAIN shows no row for a view.
 func TestAReadOfASystemViewDecidesNoConflict(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createViewDocs), sqlStep(createViewPlans))
@@ -302,9 +304,9 @@ func TestAReadOfASystemViewDecidesNoConflict(t *testing.T) {
 func TestSystemIndexesOrderingAndExcludesRefKeys(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

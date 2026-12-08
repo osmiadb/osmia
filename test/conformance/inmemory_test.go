@@ -14,13 +14,16 @@ import (
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"google.golang.org/protobuf/types/known/durationpb"
-
-	"github.com/osmiadb/osmia/internal/environment/clock"
 )
+
+// realClock reads wall-clock time from the operating system.
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
 
 // osClock is the clock of the operating system. The tests compare the
 // virtual clock of the server with it.
-var osClock clock.Real
+var osClock realClock
 
 // quickLifetime is the time in which a server with --in-memory starts and
 // stops.
@@ -30,12 +33,12 @@ const quickLifetime = 5 * time.Second
 // warn line, which says that it does not persist data, and it writes no file.
 func TestInMemoryStartsQuicklyWarnsAndWritesNoFiles(t *testing.T) {
 	parallel(t)
-	start := osClock.Now()
+	start := time.Now()
 	s := startServer(t)
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("osmia exited with %d after SIGTERM, want 0", code)
 	}
-	if took := osClock.Now().Sub(start); took > quickLifetime {
+	if took := time.Since(start); took > quickLifetime {
 		t.Errorf("osmia took %s to start and stop, want at most %s", took, quickLifetime)
 	}
 
@@ -114,9 +117,9 @@ func advance(t *testing.T, c *client, delta time.Duration) time.Time {
 // gives the time of the operating system plus total. total includes delta.
 func checkClock(t *testing.T, c *client, delta, total time.Duration) time.Time {
 	t.Helper()
-	before := osClock.Now()
+	before := time.Now()
 	now := advance(t, c, delta)
-	after := osClock.Now()
+	after := time.Now()
 	if now.Before(before.Add(total)) || now.After(after.Add(total)) {
 		t.Errorf("AdvanceClock(%s).now = %s, want between %s and %s", delta, now, before.Add(total), after.Add(total))
 	}
@@ -140,9 +143,11 @@ func pause(t *testing.T, d time.Duration) {
 func TestAdvanceClockMovesTheVirtualClock(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: InMemoryOnly("TestService.AdvanceClock is served only with --in-memory"),
+		send:   NoTransactions("calls AdvanceClock only"),
 		run: func(t *testing.T, c combination) {
-			cl := newClient(t, startServer(t), c.entryPoint)
+			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
 			first := checkClock(t, cl, time.Nanosecond, time.Nanosecond)
 			const wait = 100 * time.Millisecond
 			pause(t, wait)
@@ -162,9 +167,9 @@ const years200 = 200 * 365 * 24 * time.Hour
 // refuseDeltas starts a server, advances its clock by years200, and checks
 // that AdvanceClock fails with INVALID_VALUE for each request of refused.
 // Then it checks that the clock did not move.
-func refuseDeltas(t *testing.T, e entryPoint, refused map[string]*osmiav1.AdvanceClockRequest) {
+func refuseDeltas(t *testing.T, c combination, refused map[string]*osmiav1.AdvanceClockRequest) {
 	t.Helper()
-	cl := newClient(t, startServer(t), e)
+	cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
 	checkClock(t, cl, years200, years200)
 	for _, name := range slices.Sorted(maps.Keys(refused)) {
 		res, err := cl.test.AdvanceClock(t.Context(), refused[name])
@@ -182,9 +187,11 @@ func refuseDeltas(t *testing.T, e entryPoint, refused map[string]*osmiav1.Advanc
 func TestAdvanceClockRefusesDeltasThatAreNotPositive(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: InMemoryOnly("TestService.AdvanceClock is served only with --in-memory"),
+		send:   NoTransactions("calls AdvanceClock only"),
 		run: func(t *testing.T, c combination) {
-			refuseDeltas(t, c.entryPoint, map[string]*osmiav1.AdvanceClockRequest{
+			refuseDeltas(t, c, map[string]*osmiav1.AdvanceClockRequest{
 				"no delta":                    {},
 				"zero":                        {Delta: durationpb.New(0)},
 				"negative":                    {Delta: durationpb.New(-time.Hour)},
@@ -202,9 +209,11 @@ func TestAdvanceClockRefusesDeltasThatAreNotPositive(t *testing.T) {
 func TestAdvanceClockRefusesDeltasThatAreNotDurations(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: []entryPoint{entryGRPC},
+		entry:  GRPCOnly("Protobuf JSON cannot encode invalid Duration values"),
+		config: InMemoryOnly("TestService.AdvanceClock is served only with --in-memory"),
+		send:   NoTransactions("calls AdvanceClock only"),
 		run: func(t *testing.T, c combination) {
-			refuseDeltas(t, c.entryPoint, map[string]*osmiav1.AdvanceClockRequest{
+			refuseDeltas(t, c, map[string]*osmiav1.AdvanceClockRequest{
 				"mixed signs":         {Delta: &durationpb.Duration{Seconds: 1, Nanos: -1}},
 				"nanos out of range":  {Delta: &durationpb.Duration{Seconds: 1, Nanos: 1_000_000_000}},
 				"seconds over 10000y": {Delta: &durationpb.Duration{Seconds: 315_576_000_001}},

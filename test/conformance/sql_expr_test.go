@@ -17,10 +17,10 @@ import (
 // and OR do not evaluate the operands after the one that decides the result.
 func TestOperatorsGiveTheirValues(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -91,17 +91,13 @@ func TestOperatorsGiveTheirValues(t *testing.T) {
 			// The same operators on the values of columns and parameters.
 			tri := []*osmiav1.Value{yes, no, null}
 			var rows []*osmiav1.Row
-			cl.execDDL(t, sqlStep("CREATE TABLE logic (id INT64, a Nullable(BOOL), b Nullable(BOOL), PRIMARY KEY (id))"))
-			var steps []*osmiav1.SqlStep
 			id := int64(0)
 			for _, a := range tri {
 				for _, b := range tri {
 					id++
-					steps = append(steps, sqlStep("INSERT INTO logic (id, a, b) VALUES (?, ?, ?)", int64Value(id), a, b))
 					rows = append(rows, values(int64Value(id), and(a, b), or(a, b), not(a)))
 				}
 			}
-			cl.batch(t, steps...)
 			cl.checkBoth(t, "SELECT id, a AND b AS x, a OR b AS y, NOT a AS z FROM logic ORDER BY id", nil,
 				[]*osmiav1.Column{{Name: "id", Type: int64Type}, {Name: "x", Type: nullableBool}, {Name: "y", Type: nullableBool}, {Name: "z", Type: nullableBool}},
 				rows, true)
@@ -113,6 +109,18 @@ func TestOperatorsGiveTheirValues(t *testing.T) {
 			cl.checkBoth(t, "SELECT id + ? AS n FROM logic WHERE id - 1 > 7", []*osmiav1.Value{int64Value(-9)},
 				[]*osmiav1.Column{{Name: "n", Type: int64Type}}, []*osmiav1.Row{values(int64Value(0))}, false)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep("CREATE TABLE logic (id INT64, a Nullable(BOOL), b Nullable(BOOL), PRIMARY KEY (id))"))
+		tri := []*osmiav1.Value{boolValue(true), boolValue(false), nullValue()}
+		var steps []*osmiav1.SqlStep
+		id := int64(0)
+		for _, a := range tri {
+			for _, b := range tri {
+				id++
+				steps = append(steps, sqlStep("INSERT INTO logic (id, a, b) VALUES (?, ?, ?)", int64Value(id), a, b))
+			}
+		}
+		admin.batch(t, steps...)
 	})
 }
 
@@ -158,15 +166,13 @@ func isFalse(v *osmiav1.Value) bool { return !isNull(v) && !v.GetBoolValue() }
 // fail. The failed batch writes nothing.
 func TestAnIntegerOutOfRangeFails(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createItems))
-			cl.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', 9223372036854775807), (2, 'b', 0)"))
 			want := failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}
 			for _, step := range []*osmiav1.SqlStep{
 				sqlStep("SELECT 9223372036854775808 AS n"),
@@ -185,6 +191,9 @@ func TestAnIntegerOutOfRangeFails(t *testing.T) {
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns,
 				[]*osmiav1.Row{item(1, "a", ptr(9223372036854775807)), item(2, "b", ptr(0))}, false)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createItems))
+		admin.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', 9223372036854775807), (2, 'b', 0)"))
 	})
 }
 
@@ -194,14 +203,13 @@ func TestAnIntegerOutOfRangeFails(t *testing.T) {
 // before the statement reads a row, so it fails on an empty table too.
 func TestAValueOfAnotherTypeIsATypeMismatch(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createItems))
 			for _, cs := range []struct {
 				sql string
 				// at is the text at sqlOffset: its first occurrence in the
@@ -226,6 +234,8 @@ func TestAValueOfAnotherTypeIsATypeMismatch(t *testing.T) {
 				cl.fails(t, want, sqlStep(cs.sql, cs.params...))
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createItems))
 	})
 }
 
@@ -236,15 +246,13 @@ func TestAValueOfAnotherTypeIsATypeMismatch(t *testing.T) {
 // nothing.
 func TestConstraintsRefuseTheirViolations(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createItems), sqlStep("CREATE TABLE named (k STRING, CONSTRAINT named_key PRIMARY KEY (k))"))
-			cl.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', NULL), (2, 'b', 1)"), sqlStep("INSERT INTO named (k) VALUES ('x')"))
 			notNull := failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"table": "public.items", "column": "name"}}
 			for _, step := range []*osmiav1.SqlStep{
 				sqlStep("INSERT INTO items (id) VALUES (3)"),
@@ -267,6 +275,9 @@ func TestConstraintsRefuseTheirViolations(t *testing.T) {
 				sqlStep("INSERT INTO named (k) VALUES ('x')"))
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, []*osmiav1.Row{item(1, "a", nil), item(2, "b", ptr(1))}, false)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createItems), sqlStep("CREATE TABLE named (k STRING, CONSTRAINT named_key PRIMARY KEY (k))"))
+		admin.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', NULL), (2, 'b', 1)"), sqlStep("INSERT INTO named (k) VALUES ('x')"))
 	})
 }
 
@@ -274,14 +285,13 @@ func TestConstraintsRefuseTheirViolations(t *testing.T) {
 // fails with UNIMPLEMENTED.
 func TestAnUnbuiltFormOfAStatementIsUnimplemented(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createItems))
 			want := failure{code: connect.CodeUnimplemented}
 			for _, sql := range []string{
 				"SELECT id FROM items ORDER BY 1",
@@ -290,5 +300,7 @@ func TestAnUnbuiltFormOfAStatementIsUnimplemented(t *testing.T) {
 				cl.fails(t, want, sqlStep(sql))
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createItems))
 	})
 }

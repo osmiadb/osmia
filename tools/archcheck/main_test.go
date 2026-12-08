@@ -185,6 +185,7 @@ func TestCheckReportsTheDependenciesAgainstTheLayers(t *testing.T) {
 		"internal/process/config imports internal/storage/statemachine; only internal/journal use internal/storage/statemachine",
 		"internal/unknown/sub has no layer: add it, or a package that holds it, to the table of layers",
 		"internal/environment has no layer: add it, or a package that holds it, to the table of layers",
+		"cmd/osmia imports internal/testkit/testworkers, which only test files use",
 	}
 	if got := check(layers, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)
@@ -211,6 +212,56 @@ func TestCheckRanksTheRowsOfThePackagesUnderAPackage(t *testing.T) {
 	want := []string{
 		"internal/qp/txn in layer 3 imports internal/qp/sql/syntax in layer 2; a package uses only the layers with a larger number",
 		"internal/qp/txn in layer 3 imports internal/qp/other in layer 1; a package uses only the layers with a larger number",
+	}
+	if got := check(layers, pkgs); !slices.Equal(got, want) {
+		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestCheckIsolatesConformanceAndCmd(t *testing.T) {
+	layers, err := parseLayers([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkgs := []Package{
+		{
+			ImportPath:  module + "/cmd/osmia",
+			Imports:     []string{prefix + "server", prefix + "testkit/testworkers"},
+			TestImports: []string{prefix + "testkit/testworkers"},
+		},
+		{
+			ImportPath: module + "/test/conformance",
+			Imports: []string{
+				prefix + "testkit/leakcheck",
+				prefix + "testkit/testworkers",
+				prefix + "gen/defs/reasons",
+				prefix + "queryprocessor/catalog",
+			},
+			TestImports: []string{
+				prefix + "storage/statemachine",
+				prefix + "node",
+				prefix + "format/shardmap",
+				prefix + "journal/commitlog",
+				prefix + "environment/clock",
+				prefix + "tzdata/tzdatatest",
+				prefix + "version",
+			},
+			XTestImports: []string{
+				prefix + "queryprocessor/access",
+			},
+		},
+	}
+	want := []string{
+		"cmd/osmia imports internal/testkit/testworkers, which only test files use",
+		"test/conformance imports internal/queryprocessor/catalog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
+		"test/conformance imports internal/storage/statemachine; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
+		"test/conformance imports internal/node; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
+		"test/conformance imports internal/format/shardmap; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
+		"test/conformance imports internal/journal/commitlog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
+		"test/conformance imports internal/environment/clock; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
+		"test/conformance imports internal/tzdata/tzdatatest; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
+		"test/conformance imports internal/version; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
+		"test/conformance imports internal/queryprocessor/access; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...",
 	}
 	if got := check(layers, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)

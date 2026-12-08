@@ -13,9 +13,11 @@ import (
 func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints: entryPoints,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("calls Control only"),
 		run: func(t *testing.T, c combination) {
-			s := startServer(t)
+			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			for _, got := range []outcome{
 				cl.control(t, &osmiav1.ControlRequest{}),

@@ -19,9 +19,9 @@ import (
 func TestTruncateTableRemovesEveryRowOfTheTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -89,9 +89,9 @@ func plan(id int64, name string) *osmiav1.Row { return values(int64Value(id), st
 func TestTruncateTableInATenantRemovesTheRowsOfThatTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -155,9 +155,9 @@ func TestTruncateTableInATenantRemovesTheRowsOfThatTenant(t *testing.T) {
 func TestPurgeTenantRemovesTheRowsOfTheTenantInEveryTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -212,17 +212,23 @@ func TestPurgeTenantRemovesTheRowsOfTheTenantInEveryTable(t *testing.T) {
 func TestPurgeTenantReachesATableCreatedAfterItsSnapshot(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createPlans))
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic')"))
-			before := batchTxCounts(t, s)
+			conflictsOf := func() float64 {
+				if c.sendMode == sendInteractive {
+					return interactiveCount(t, s, "osmia_tx_conflicts_total")
+				}
+				return batchTxCounts(t, s).conflicts
+			}
+			before := conflictsOf()
 			for _, table := range []string{"invoices", "late"} {
-				got, _ := heldBatch(t, cl, control, inTenant("a", sqlStep("PURGE TENANT 'a'")), func() {
+				got, _ := heldTx(t, cl, control, inTenant("a", sqlStep("PURGE TENANT 'a'")), func() {
 					cl.execDDL(t, sqlStep("CREATE TABLE "+table+" (tenant_id STRING, id INT64, amount INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"))
 					cl.batchIn(t, "a", sqlStep("INSERT INTO "+table+" (id, amount) VALUES (1, 10)"))
 					cl.batchIn(t, "b", sqlStep("INSERT INTO "+table+" (id, amount) VALUES (1, 10)"))
@@ -234,8 +240,8 @@ func TestPurgeTenantReachesATableCreatedAfterItsSnapshot(t *testing.T) {
 				cl.checkIn(t, "a", "SELECT * FROM "+table, invoicesColumns, nil, false)
 			}
 			cl.checkIn(t, "", "SELECT * FROM plans", plansColumns, []*osmiav1.Row{plan(1, "basic")}, false)
-			if after := batchTxCounts(t, s); after.conflicts != before.conflicts {
-				t.Errorf("the server counted %v conflicts, want none", after.conflicts-before.conflicts)
+			if after := conflictsOf(); after != before {
+				t.Errorf("the server counted %v conflicts, want none", after-before)
 			}
 		},
 	})

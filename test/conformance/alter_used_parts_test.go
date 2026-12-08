@@ -90,9 +90,9 @@ func checkFailureAt(t *testing.T, what string, got outcome, want failure, step i
 func TestAChangeOfAPartOfAColumnThatABatchUsedRunsItAgain(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -148,9 +148,9 @@ var partsChanges = []*osmiav1.SqlStep{
 func TestAChangeOfAPartLetsTheBatchesThatDidNotUseItCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -201,7 +201,7 @@ func TestAChangeOfAPartLetsTheBatchesThatDidNotUseItCommit(t *testing.T) {
 // the change changed, commit.
 func TestAChangeOfAPartDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.parts"}}
@@ -270,9 +270,9 @@ var structJSONColumns = []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v
 func TestAFieldActionRunsAgainABatchThatComputedAGeneratedColumnFromTheStruct(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the hold point is on the path of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the hold point is on the path of a batch"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -301,7 +301,7 @@ func TestAFieldActionRunsAgainABatchThatComputedAGeneratedColumnFromTheStruct(t 
 // with TX_CONFLICT, and writes nothing.
 func TestAFieldActionConflictsWithATransactionThatComputedAGeneratedColumnFromTheStruct(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.gj"}}

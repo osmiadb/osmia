@@ -177,9 +177,9 @@ const streamsQuery = "SELECT schema_name, stream_name, retention, max_age, max_s
 func TestCreateAlterAndDropStream(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("DDL runs in a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("DDL runs in a batch"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -253,9 +253,9 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 func TestAStructuredEmitAndAnEmitMakeTheSameEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("a structured emit is a field of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a structured emit is a field of a batch"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -297,9 +297,9 @@ func TestAStructuredEmitAndAnEmitMakeTheSameEvent(t *testing.T) {
 func TestABatchReturnsTheValuesThatTheCommitGaveItsEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("an interactive transaction does not return seq, emitted_at, and visible_at before its commit"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("an interactive transaction does not return seq, emitted_at, and visible_at before its commit"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -349,7 +349,7 @@ func TestABatchReturnsTheValuesThatTheCommitGaveItsEvents(t *testing.T) {
 // commit gave it, in the order of the events.
 func TestAnInteractiveTransactionGetsItsEventsInTheAnswerToCommit(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM ev"))
@@ -401,9 +401,9 @@ func TestAnInteractiveTransactionGetsItsEventsInTheAnswerToCommit(t *testing.T) 
 func TestTheOperationsOnAStreamShowInNoReadOfTheirTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -440,9 +440,9 @@ func TestTheOperationsOnAStreamShowInNoReadOfTheirTransaction(t *testing.T) {
 func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the batch has structured emits, and the test sends its interactive transactions itself"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the batch has structured emits, and the test sends its interactive transactions itself"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -513,9 +513,9 @@ func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -582,10 +582,10 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 func TestAnEventHasAtMostOneMebibyte(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -605,9 +605,9 @@ func TestAnEventHasAtMostOneMebibyte(t *testing.T) {
 func TestAStructuredEmitChecksItsEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("a structured emit is a field of a batch"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("a structured emit is a field of a batch"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -658,10 +658,10 @@ func withField(m map[string]string, name, value string) map[string]string {
 func TestTheSizeLimitsOfAStream(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -731,9 +731,9 @@ func TestTheSizeLimitsOfAStream(t *testing.T) {
 func TestMaxAgeDeletesTheEventsThatAreTooOld(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("the test moves the clock between its transactions, and reads the events with Query"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test moves the clock between its transactions, and reads the events with Query"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -794,9 +794,9 @@ func awaitRows(t *testing.T, cl *client, sql string, want []*osmiav1.Row) {
 func TestReadTheEventsOfAStream(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -898,9 +898,9 @@ func streamRead(path, name string, cols ...string) *osmiav1.Row {
 func TestExplainShowsTheReadsOfAStream(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -951,7 +951,7 @@ func TestExplainShowsTheReadsOfAStream(t *testing.T) {
 // conflicts too, and names the Stream alone.
 func TestTxConflictNamesTheReadOfAStream(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM gone"), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
@@ -997,9 +997,9 @@ func TestTxConflictNamesTheReadOfAStream(t *testing.T) {
 func TestTruncateStreamDeletesTheEventsOfOneTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -1026,9 +1026,9 @@ func TestTruncateStreamDeletesTheEventsOfOneTenant(t *testing.T) {
 func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -1063,9 +1063,9 @@ func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -1093,9 +1093,9 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 func TestMetricsOfStreams(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

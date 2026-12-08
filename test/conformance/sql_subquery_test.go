@@ -9,8 +9,6 @@ import (
 	"connectrpc.com/connect/v2"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The tests in this file run subqueries in the tables of the joins: the
@@ -29,9 +27,9 @@ import (
 func TestASubqueryGivesTheValuesOfItsQueryForEachRow(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -215,9 +213,9 @@ func TestASubqueryGivesTheValuesOfItsQueryForEachRow(t *testing.T) {
 func TestASubqueryFailsOnlyWhereItRuns(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -266,9 +264,9 @@ func TestASubqueryFailsOnlyWhereItRuns(t *testing.T) {
 func TestASubqueryConflictsOnTheRangesThatTheRowsAroundItNarrow(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -369,37 +367,24 @@ func TestASubqueryConflictsOnTheRangesThatTheRowsAroundItNarrow(t *testing.T) {
 // batch and in a Query.
 func TestTheValuesThatAStatementKeepsOfASubqueryCountInTheWorkingMemory(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
-			tbl := blobsTable(t)
-			first := blobBody(t, tbl, 1, "a", rowMaxBytes, false)
-			firstVal := access.ValueMemorySize(types.StringValue(first))
-			// IN holds HashEntryOverhead + ValueMemorySize per distinct value;
-			// a scalar subquery holds ValueMemorySize of its kept value.
-			inSecondLen := statementMemoryMaxBytes - (access.HashEntryOverhead + firstVal) - access.HashEntryOverhead - access.ValueSlotBytes
-			scalarSecondLen := statementMemoryMaxBytes - firstVal - access.ValueSlotBytes
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createBlobs))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, ?)", stringValue(first)))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (2, ?)", stringValue(strings.Repeat("b", inSecondLen))))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (3, ?)", stringValue(strings.Repeat("c", inSecondLen+1))))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (4, ?)", stringValue(strings.Repeat("d", scalarSecondLen))))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (5, ?)", stringValue(strings.Repeat("e", scalarSecondLen+1))))
 			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "statement_memory"}}
 			idColumn := cols("id", "INT64")
 			for _, q := range []struct{ at, over string }{
 				{
 					"SELECT id FROM blobs WHERE id = 1 AND 'none' IN (SELECT body FROM blobs WHERE id <= 2)",
-					"SELECT id FROM blobs WHERE id = 1 AND 'none' IN (SELECT body FROM blobs WHERE id <= 3 AND id <> 2)",
+					"SELECT id FROM blobs WHERE id = 1 AND 'none' IN (SELECT body FROM blobs WHERE id <= 3)",
 				},
 				{
-					"SELECT id FROM blobs WHERE id = 1 AND (SELECT body FROM blobs WHERE id = 1) = (SELECT body FROM blobs WHERE id = 4)",
-					"SELECT id FROM blobs WHERE id = 1 AND (SELECT body FROM blobs WHERE id = 1) = (SELECT body FROM blobs WHERE id = 5)",
+					"SELECT id FROM blobs WHERE id = 1 AND (SELECT body FROM blobs WHERE id = 1) = (SELECT body FROM blobs WHERE id = 2)",
+					"SELECT id FROM blobs WHERE id = 1 AND (SELECT body FROM blobs WHERE id = 1) <> (SELECT body FROM blobs WHERE id = 2) AND (SELECT body FROM blobs WHERE id = 3) = ''",
 				},
 			} {
 				cl.checkBoth(t, q.at, nil, idColumn, nil, false)
@@ -408,5 +393,13 @@ func TestTheValuesThatAStatementKeepsOfASubqueryCountInTheWorkingMemory(t *testi
 				checkFailure(t, "Query of "+q.over, got, want)
 			}
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createBlobs))
+		// Populate ~30 MiB and ~6 MiB rows server-side: two 30 MiB values fit
+		// inside 64 MiB working memory, while adding a third 6 MiB value pushes
+		// IN (<query>) and scalar subqueries past statement_memory.
+		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 1, 'a', 30<<20)))
+		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 2, 'b', 30<<20)))
+		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 3, 'c', 6<<20)))
 	})
 }

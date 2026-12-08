@@ -17,7 +17,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-	"github.com/osmiadb/osmia/internal/tzdata/tzdatatest"
 )
 
 // The tests in this file run CAST through the server on the test vectors of
@@ -100,10 +99,10 @@ var (
 // and refuses a leap second with INVALID_VALUE.
 func TestCastReadsTheTimestampsOfRFC3339(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -125,7 +124,7 @@ func TestCastReadsTheTimestampsOfRFC3339(t *testing.T) {
 				cl.fails(t, invalidValue, sqlStep("SELECT CAST('"+text+"' AS TIMESTAMP) AS v"))
 			}
 		},
-	})
+	}, nil)
 }
 
 // CAST reads each UUID of RFC 9562 in the lowercase standard form, and
@@ -133,10 +132,10 @@ func TestCastReadsTheTimestampsOfRFC3339(t *testing.T) {
 // writes for some of them, with INVALID_VALUE.
 func TestCastReadsTheUUIDsOfRFC9562(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -159,7 +158,7 @@ func TestCastReadsTheUUIDsOfRFC9562(t *testing.T) {
 				cl.fails(t, invalidValue, sqlStep("SELECT CAST('"+text+"' AS UUID) AS v"))
 			}
 		},
-	})
+	}, nil)
 }
 
 // es6Lines is the number of the lines of the ES6 number test set that the
@@ -175,10 +174,10 @@ const es6Lines = 1000
 // have and FLOAT64 does not, fails with VALUE_OUT_OF_RANGE.
 func TestCastWritesFloat64InTheTextOfRFC8785(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -246,7 +245,7 @@ func TestCastWritesFloat64InTheTextOfRFC8785(t *testing.T) {
 			}
 			check.check(t, cl)
 		},
-	})
+	}, nil)
 }
 
 // A BYTES in JSON is its Base64 text, with the standard alphabet and the
@@ -256,10 +255,10 @@ func TestCastWritesFloat64InTheTextOfRFC8785(t *testing.T) {
 // its padding, fails with INVALID_VALUE.
 func TestCastWritesBytesInJSONInTheBase64OfRFC4648(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -289,7 +288,7 @@ func TestCastWritesBytesInJSONInTheBase64OfRFC4648(t *testing.T) {
 				cl.fails(t, invalidValue, sqlStep("SELECT CAST(CAST(? AS JSON) AS Struct(b BYTES)) AS v", stringValue(`{"b":"`+text+`"}`)))
 			}
 		},
-	})
+	}, nil)
 }
 
 // CAST of BYTES to JSON accepts each file of JSONTestSuite that a parser
@@ -299,10 +298,10 @@ func TestCastWritesBytesInJSONInTheBase64OfRFC4648(t *testing.T) {
 // each accepted file is written in the text form.
 func TestCastToJSONFollowsJSONTestSuite(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -342,7 +341,7 @@ func TestCastToJSONFollowsJSONTestSuite(t *testing.T) {
 				cl.fails(t, invalidValue, sqlStep("SELECT CAST(? AS JSON) AS v", bytesValue(doc...)))
 			}
 		},
-	})
+	}, nil)
 }
 
 // textForm returns the text form of the document doc of the file name, as
@@ -408,15 +407,15 @@ const zoneRefusals = 40
 // of a zone can be 0 or 10000, and the text reads back.
 func TestCastFollowsTheTimeZoneDatabase(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			g := newGenerator(t)
-			src, err := tzdatatest.Load()
+			src, err := loadTZRef()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -517,7 +516,7 @@ func TestCastFollowsTheTimeZoneDatabase(t *testing.T) {
 			ends.check(t, cl)
 			cl.fails(t, outOfRange, sqlStep("SELECT CAST('10000-01-01T09:00:00.000000+09:00' AS TIMESTAMP) AS v"))
 		},
-	})
+	}, nil)
 }
 
 // day is a date of the calendar.

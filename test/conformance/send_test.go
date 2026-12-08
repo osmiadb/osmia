@@ -44,9 +44,16 @@ func (c *client) send(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmi
 // statement, because the client knows which statement it sent. An
 // interactive transaction has no appends, no emits, and no settlements of
 // the request, so sendInteractive refuses a request that has them.
-func (c *client) sendInteractive(ctx context.Context, req *osmiav1.ExecuteTxRequest) (res *osmiav1.ExecuteTxResponse, err error) {
+func (c *client) sendInteractive(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
+	return c.sendInteractiveHeld(ctx, req, nil)
+}
+
+// sendInteractiveHeld sends req as an interactive transaction and, when
+// between is non-nil, calls between after all statements have executed and
+// before sending CommitTx.
+func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTxRequest, between func()) (res *osmiav1.ExecuteTxResponse, err error) {
 	if len(req.GetAppends()) > 0 || len(req.GetEmits()) > 0 || len(req.GetSettlements()) > 0 {
-		return nil, errors.New("an interactive transaction cannot send the appends, the emits, and the settlements of a batch: declare the scenario batchOnly with the reason")
+		return nil, errors.New("an interactive transaction cannot send the appends, the emits, and the settlements of a batch: declare the scenario BatchOnly with the reason")
 	}
 	stream, err := c.db.Transaction(ctx)
 	if err != nil {
@@ -83,6 +90,9 @@ func (c *client) sendInteractive(ctx context.Context, req *osmiav1.ExecuteTxRequ
 		if res.Results[i] = answer.GetStep(); res.Results[i] == nil {
 			return nil, fmt.Errorf("the answer to the statement %d is %v, want its result", i, answer)
 		}
+	}
+	if between != nil {
+		between()
 	}
 	answer, err = exchange(stream, commitMessage)
 	if err != nil {
@@ -165,9 +175,9 @@ func atStep(step int, err error) error {
 func TestTheClientSendsATransactionInItsSendMode(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    []entryPoint{entryGRPC},
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  GRPCOnly("interactive send mode requires bidirectional streaming over gRPC"),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

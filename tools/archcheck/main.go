@@ -262,17 +262,19 @@ func under(path string, paths []string) bool {
 	return false
 }
 
-// Package is a package of the module, with the packages that its files other
-// than the test files import.
+// Package is a package of the module, with the packages that its files and
+// test files import.
 type Package struct {
-	ImportPath string
-	Imports    []string
+	ImportPath   string
+	Imports      []string
+	TestImports  []string
+	XTestImports []string
 }
 
 // list returns the packages of the module, and the packages that they
 // depend on, with the build tag tag.
 func list(tag string) ([]Package, error) {
-	cmd := exec.Command("go", "list", "-deps", "-json=ImportPath,Imports", "-tags", tag, "./...")
+	cmd := exec.Command("go", "list", "-deps", "-json=ImportPath,Imports,TestImports,XTestImports", "-tags", tag, "./...")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -293,10 +295,42 @@ func list(tag string) ([]Package, error) {
 }
 
 // check returns a finding for each package under internal/ that has no layer,
-// and for each import that does not follow the layers.
+// for each import that does not follow the layers, for each non-test import of
+// a test-only package from cmd/..., and for each forbidden internal/ import
+// from test/conformance.
 func check(layers map[string]Layer, pkgs []Package) []string {
 	var findings []string
 	for _, p := range pkgs {
+		if isCmd(p.ImportPath) {
+			pkgName := strings.TrimPrefix(p.ImportPath, module+"/")
+			for _, imp := range p.Imports {
+				to, ok := strings.CutPrefix(imp, prefix)
+				if !ok {
+					continue
+				}
+				if toRow, ok := row(layers, to); ok && layers[toRow].Test {
+					findings = append(findings, fmt.Sprintf("%s imports internal/%s, which only test files use", pkgName, to))
+				}
+			}
+			continue
+		}
+		if isConformance(p.ImportPath) {
+			pkgName := strings.TrimPrefix(p.ImportPath, module+"/")
+			seen := map[string]bool{}
+			for _, list := range [][]string{p.Imports, p.TestImports, p.XTestImports} {
+				for _, imp := range list {
+					to, ok := strings.CutPrefix(imp, prefix)
+					if !ok || seen[to] {
+						continue
+					}
+					seen[to] = true
+					if !conformanceAllowedInternal(to) {
+						findings = append(findings, fmt.Sprintf("%s imports internal/%s; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, and internal/gen/defs/...", pkgName, to))
+					}
+				}
+			}
+			continue
+		}
 		from, ok := strings.CutPrefix(p.ImportPath, prefix)
 		if !ok {
 			continue
@@ -358,6 +392,26 @@ func row(layers map[string]Layer, path string) (string, bool) {
 		}
 		p = p[:i]
 	}
+}
+
+// isCmd reports whether importPath is under cmd/.
+func isCmd(importPath string) bool {
+	return importPath == module+"/cmd" || strings.HasPrefix(importPath, module+"/cmd/")
+}
+
+// isConformance reports whether importPath is test/conformance or under it.
+func isConformance(importPath string) bool {
+	return importPath == module+"/test/conformance" || strings.HasPrefix(importPath, module+"/test/conformance/")
+}
+
+// conformanceAllowedInternal reports whether test/conformance may import
+// internal/<to>. Only test-runner plumbing and generated spec definitions are
+// permitted so conformance tests stay strictly black-box.
+func conformanceAllowedInternal(to string) bool {
+	return to == "testkit/leakcheck" ||
+		to == "testkit/testworkers" ||
+		to == "gen/defs" ||
+		strings.HasPrefix(to, "gen/defs/")
 }
 
 // internalPaths joins the paths of packages under internal/ for a message.

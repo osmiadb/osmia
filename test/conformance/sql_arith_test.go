@@ -58,9 +58,9 @@ const (
 func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -266,15 +266,13 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 // arguments fails with SQL_SYNTAX. A failed batch writes nothing.
 func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 	parallel(t)
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createItems))
-			cl.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', 0)"))
 			write := sqlStep("UPDATE items SET name = 'changed'")
 			outOfRange := failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}
 			for _, sql := range []string{
@@ -404,6 +402,9 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 			cl.checkBoth(t, "SELECT 1 / qty AS n FROM items WHERE qty <> 0", nil, []*osmiav1.Column{{Name: "n", Type: "Nullable(INT64)"}}, nil, false)
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, []*osmiav1.Row{item(1, "a", ptr(0))}, false)
 		},
+	}, func(t *testing.T, admin *client) {
+		admin.execDDL(t, sqlStep(createItems))
+		admin.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', 0)"))
 	})
 }
 
@@ -551,10 +552,10 @@ func TestDecimalArithmeticAgreesWithMathBig(t *testing.T) {
 	if len(fit) < len(results)/2 || len(out) < 10 {
 		t.Fatalf("the generator gave %d results that fit and %d that do not; the test wants both", len(fit), len(out))
 	}
-	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+	startReadOnlyIn(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -569,5 +570,5 @@ func TestDecimalArithmeticAgreesWithMathBig(t *testing.T) {
 				cl.fails(t, failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}, sqlStep("SELECT "+res.expr+" AS n"))
 			}
 		},
-	})
+	}, nil)
 }

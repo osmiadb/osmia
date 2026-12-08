@@ -17,9 +17,9 @@ import (
 func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          batchOnly("this test calls ExecuteTx and Query directly"),
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("this test calls ExecuteTx and Query directly"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -69,7 +69,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			}
 		},
 	})
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createAccounts), sqlStep("CREATE STREAM orders"))

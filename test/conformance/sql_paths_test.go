@@ -63,9 +63,9 @@ func pathTables(t *testing.T, c combination) *client {
 func TestAPathReadsTheRowThatALinkNames(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			cl := pathTables(t, c)
 			i, s, null := int64Value, stringValue, nullValue()
@@ -148,9 +148,9 @@ func TestAPathReadsTheRowThatALinkNames(t *testing.T) {
 func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			cl := pathTables(t, c)
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
@@ -190,9 +190,9 @@ func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 func TestAPathCountsInTheNestingOfItsStatement(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			cl := pathTables(t, c)
 			// 997 levels of parentheses, and the item of FROM, are 998
@@ -220,9 +220,9 @@ func TestAPathCountsInTheNestingOfItsStatement(t *testing.T) {
 func TestExplainShowsEachPath(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			cl := pathTables(t, c)
 			rows := func(rs ...*osmiav1.Row) []*osmiav1.Row { return rs }
@@ -290,7 +290,7 @@ func TestExplainShowsEachPath(t *testing.T) {
 // the other rows.
 func TestThePathsAndTheQueriesOfAStatementReadWhatItShows(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive([]configuration{configInMemory, configSingleNode}, func(t *testing.T, c combination) {
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		cl := pathTables(t, c)
 		log := int64(0)
 		for _, tc := range []struct {
@@ -336,9 +336,9 @@ func TestThePathsAndTheQueriesOfAStatementReadWhatItShows(t *testing.T) {
 func TestInAQueryNarrowsARead(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			cl := pathTables(t, c)
 			cl.execDDL(t, sqlStep("CREATE TABLE keys (id INT64, v Nullable(INT64), PRIMARY KEY (id))"))
@@ -390,9 +390,9 @@ func TestInAQueryNarrowsARead(t *testing.T) {
 func TestAnArrayOfAQuery(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			cl := pathTables(t, c)
 			i, s, arr, st := int64Value, stringValue, arrayValue, structValue
@@ -455,10 +455,10 @@ func TestAnArrayOfAQuery(t *testing.T) {
 func TestAnArrayOfAQueryCountsInTheLimitsOfItsStatement(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
-		large:          true,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			// Two bodies of 30 MiB: one fits in an Array, and two do not.
 			s := startIn(t, c.configuration)
@@ -501,9 +501,9 @@ func TestAnArrayOfAQueryCountsInTheLimitsOfItsStatement(t *testing.T) {
 func TestTheItemsOfASelectRunForTheRowsAfterLimit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			cl := pathTables(t, c)
 			// The subquery of invoice 10 returns two rows, and fails.
@@ -533,9 +533,9 @@ func TestTheItemsOfASelectRunForTheRowsAfterLimit(t *testing.T) {
 func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entryPoints:    entryPoints,
-		configurations: []configuration{configInMemory, configSingleNode},
-		sends:          eachSendMode,
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

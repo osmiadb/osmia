@@ -17,7 +17,6 @@ import (
 	"unicode/utf8"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-	"github.com/osmiadb/osmia/internal/tzdata/tzdatatest"
 )
 
 // The generator of the property tests: types of the DB, and values of them
@@ -243,7 +242,7 @@ const (
 // of each time zone of zones change up to the year 2100, from the source
 // files of the IANA release.
 var zoneChanges = sync.OnceValues(func() (map[string][]int64, error) {
-	src, err := tzdatatest.Load()
+	src, err := loadTZRef()
 	if err != nil {
 		return nil, err
 	}

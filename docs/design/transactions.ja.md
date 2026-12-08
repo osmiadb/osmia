@@ -106,7 +106,7 @@
 
 * 文が一つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
 * コミットのときに決まる列は、途中の `EMIT ... RETURNING` では返せない（[`EMIT`](streams.ja.md#emit)）。それらの値は、コミットの応答の `emits` で返す。`event_id` と `receipt` は途中でも返せる。
-* コミットの応答の `emits` には、そのトランザクションで出したイベントをすべて、出した順に並べる。各要素は `event_id`（および時刻指定があれば `receipt`）を持つ。途中の `RETURNING event_id` で受け取った値と照らせば、どの `EMIT` で出したイベントかが分かる。
+* コミットの応答の `emits` には、そのトランザクションの `EMIT`、`TRIGGER SCHEDULE`、および構造化 `Emit` で出したイベントをすべて、出した順に並べる（決着に伴って DB が発行した[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)は含めない）。各要素は `event_id`（および時刻指定があれば `receipt`）を持つ。途中の `RETURNING event_id` で受け取った値と照らせば、どの `EMIT` で出したイベントかが分かる。
 
 ## 冪等キー（`idempotency_key`）
 

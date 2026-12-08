@@ -53,7 +53,7 @@ CREATE SCHEDULE billing.nightly_cleanup ON billing.jobs (
 | `emitted_at`、`visible_at` | イベントを出した時刻 |
 
 * `ordering_key` を `<名前空間>.<名前>` とすることで、同じ Schedule のイベント（自動発火と手動発火を含む）は 1 つの Consumer で同時に 2 件処理されず、同じ Stream へ発行する別の Schedule のイベントとは互いに止め合わない（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)、[順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信)）。
-* `_scheduled_at`、`_schedule`、`_trigger` を持つイベントは、Schedule が発行したイベントだけである。`_` で始まるヘッダは DB が予約するため、利用者の `EMIT` とは重ならない（[ヘッダ](streams.ja.md#ヘッダ)）。
+* `_scheduled_at`、`_schedule`、`_trigger` を持つイベントは、Schedule が発行したイベント（およびそのイベントが DLQ に移ったときの[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)）だけである。`_` で始まるヘッダは DB が予約するため、利用者の `EMIT` とは重ならない（[ヘッダ](streams.ja.md#ヘッダ)）。
 * Schedule が発行するイベントは常にテナントなし（`tenant = NULL`）とする。DDL のスキーマ定義はどのテナントにも属さず、特定のテナント ID を埋め込まないためである（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
 
 ## 出す規則

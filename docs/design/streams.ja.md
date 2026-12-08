@@ -42,6 +42,7 @@ CREATE STREAM async_jobs (
 * `on_full` の既定値は `'REJECT'` とする。コミットしたイベントを既定で失わないためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。古いイベントが消えてもよい Stream では、利用者が明示的に `'DROP_OLDEST'` を選ぶ。
 * 1 つのテナントが `max_size_per_tenant` に達した場合は、そのテナントの `EMIT` だけが `on_full` の対象になる。
 * まだ見えていない時刻指定のイベントも容量の上限に数える。`'DROP_OLDEST'` は見えるようになった順に古いものから削除し、まだ見えていないイベントは最後まで削除しない。
+* [DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)の発行は `on_full = 'REJECT'` でも拒否せず、その容量も `max_size` と `max_size_per_tenant` に数える。上限に達している間の `REDRIVE` と `SEEK` の扱いは、[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)にある。
 * `'WORKQUEUE'` の Stream では、どの Consumer のフィルタにも一致しないイベントも保持し、一致する Consumer が作られるまで待つ。後から作った Consumer は、一致する既存のイベントを受け取る。期間と容量の上限は、このイベントにも適用する。
 * `ALTER STREAM` で変更できるのは `max_age`、`max_size`、`max_size_per_tenant`、`on_full` とする。`retention` は作成後に変更できない。
 * cron 式で定期的に Stream へイベントを発行したい場合は、独立したオブジェクトである [Schedule](schedules.ja.md) を使う。
@@ -61,7 +62,7 @@ CREATE STREAM async_jobs (
 
 * 各イベントは、出来事の種類を表す `TYPE` を持つ。
 * `TYPE` は `invoice.paid` のように `.` で区切った階層で表し、Consumer のフィルタに使う（[フィルタ](consumers.ja.md#フィルタ)）。
-* `_` で始まる `TYPE` は、DB が予約する。利用者が `_` で始まる `TYPE` を `EMIT` しようとした場合はエラー（`INVALID_VALUE`）とする。Consumer のフィルタには、書ける。
+* `_` で始まる `TYPE` は、DB が予約する（[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)）。利用者が `_` で始まる `TYPE` を `EMIT` しようとした場合はエラー（`INVALID_VALUE`）とする。Consumer のフィルタには書け、ワイルドカードとの一致規則は[フィルタ](consumers.ja.md#フィルタ)にある。
 
 ### ヘッダ
 
@@ -212,7 +213,7 @@ ORDER BY e.seq;
 | --- | --- | --- |
 | `event_id` | `UUID` | イベントの ID（[識別子](#識別子)） |
 | `seq` | `UINT64` | Stream の中の番号（[識別子](#識別子)） |
-| `emitted_at` | `TIMESTAMP` | `EMIT` または `TRIGGER SCHEDULE` したトランザクションのコミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。Schedule の自動発火では、イベントを出した時刻（[発行するイベントの中身](schedules.ja.md#発行するイベントの中身)） |
+| `emitted_at` | `TIMESTAMP` | `EMIT` または `TRIGGER SCHEDULE` したトランザクションのコミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。Schedule の自動発火ではイベントを出した時刻（[発行するイベントの中身](schedules.ja.md#発行するイベントの中身)）、DLQ 移行イベントでは `dead_lettered_at`（[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)） |
 | `visible_at` | `TIMESTAMP` | 見えるようになる時刻。`VISIBLE AT` の時刻（`VISIBLE AFTER` ではコミット時刻にその期間を足した時刻）とコミット時刻の、遅いほう。どちらもなければコミット時刻 |
 | `type` | `STRING` | [`TYPE`](#type) |
 | `tenant` | `Nullable(STRING)` | テナントなしのイベントなら `NULL` |

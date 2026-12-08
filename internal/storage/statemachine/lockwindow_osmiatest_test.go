@@ -109,15 +109,21 @@ func TestLockWindowStreamMutate(t *testing.T) {
 			}
 			if _, err := v.StreamEvent(1, 2); !errors.Is(err, statemachine.ErrNoEvent) {
 				close(gate.release)
-				return fmt.Errorf("StreamEvent(1, 2) = %v, want ErrNoEvent", err)
+				return fmt.Errorf("StreamEvent(1, 2) = %w, want ErrNoEvent", err)
 			}
-			if ev, err := v.StreamEvent(2, 0); err != nil || string(ev) != "b0" {
+			if ev, err := v.StreamEvent(2, 0); err != nil {
 				close(gate.release)
-				return fmt.Errorf("StreamEvent(2, 0) = (%q, %v), want b0", ev, err)
+				return fmt.Errorf("StreamEvent(2, 0): %w", err)
+			} else if string(ev) != "b0" {
+				close(gate.release)
+				return fmt.Errorf("StreamEvent(2, 0) = %q, want b0", ev)
 			}
-			if d, err := v.Digest(); err != nil || d != refBefore {
+			if d, err := v.Digest(); err != nil {
 				close(gate.release)
-				return fmt.Errorf("View.Digest = (%s, %v), want %s", d, err, refBefore)
+				return fmt.Errorf("View.Digest: %w", err)
+			} else if d != refBefore {
+				close(gate.release)
+				return fmt.Errorf("View.Digest = %s, want %s", d, refBefore)
 			}
 			close(gate.release)
 			return nil
@@ -259,9 +265,12 @@ func TestLockWindowW1PublishBefore(t *testing.T) {
 						close(gate.release)
 						return fmt.Errorf("W1 View.LSN() = %d, want %d", v.LSN(), prevLSN)
 					}
-					if d, err := v.Digest(); err != nil || d != refPrev {
+					if d, err := v.Digest(); err != nil {
 						close(gate.release)
-						return fmt.Errorf("W1 View.Digest = (%s, %v), want %s", d, err, refPrev)
+						return fmt.Errorf("W1 View.Digest: %w", err)
+					} else if d != refPrev {
+						close(gate.release)
+						return fmt.Errorf("W1 View.Digest = %s, want %s", d, refPrev)
 					}
 					close(gate.release)
 					return nil
@@ -396,9 +405,13 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 				return fmt.Errorf("DurableApplied at W2: %w", err)
 			}
 			var rec internalv1.AppliedRecord
-			if err := protoUnmarshal(dur, &rec); err != nil || rec.GetLsn() != 2 {
+			if err := protoUnmarshal(dur, &rec); err != nil {
 				close(gate.release)
-				return fmt.Errorf("expected automatic KV flush to reach LSN 2 at W2, got LSN %d (%v)", rec.GetLsn(), err)
+				return fmt.Errorf("decode DurableApplied at W2: %w", err)
+			}
+			if rec.GetLsn() != 2 {
+				close(gate.release)
+				return fmt.Errorf("expected automatic KV flush to reach LSN 2 at W2, got LSN %d", rec.GetLsn())
 			}
 
 			// Concurrent View at W2 (after KV flush + afterFlush, before PublishAfter/publishLocked).
@@ -412,9 +425,12 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 				close(gate.release)
 				return fmt.Errorf("W2 View.LSN() = %d, want 2", v.LSN())
 			}
-			if d, err := v.Digest(); err != nil || d != refL2 {
+			if d, err := v.Digest(); err != nil {
 				close(gate.release)
-				return fmt.Errorf("W2 View.Digest = (%s, %v), want %s", d, err, refL2)
+				return fmt.Errorf("W2 View.Digest: %w", err)
+			} else if d != refL2 {
+				close(gate.release)
+				return fmt.Errorf("W2 View.Digest = %s, want %s", d, refL2)
 			}
 			close(gate.release)
 			return nil
@@ -508,9 +524,12 @@ func TestLockWindowW3StepWrite(t *testing.T) {
 				close(gate.release)
 				return fmt.Errorf("W3 View.LSN() = %d, want 2", v.LSN())
 			}
-			if d, err := v.Digest(); err != nil || d != refL {
+			if d, err := v.Digest(); err != nil {
 				close(gate.release)
-				return fmt.Errorf("W3 View.Digest = (%s, %v), want %s", d, err, refL)
+				return fmt.Errorf("W3 View.Digest: %w", err)
+			} else if d != refL {
+				close(gate.release)
+				return fmt.Errorf("W3 View.Digest = %s, want %s", d, refL)
 			}
 			close(gate.release)
 			return nil
@@ -602,10 +621,14 @@ func TestLockWindowW4StreamReclaim(t *testing.T) {
 					close(gate.release)
 					return fmt.Errorf("concurrent View at W4: %w", err)
 				}
-				if d, err := vConc.Digest(); err != nil || d != ref3 {
+				if d, err := vConc.Digest(); err != nil {
 					_ = vConc.Close()
 					close(gate.release)
-					return fmt.Errorf("W4 paused View.Digest = (%s, %v), want %s", d, err, ref3)
+					return fmt.Errorf("W4 paused View.Digest: %w", err)
+				} else if d != ref3 {
+					_ = vConc.Close()
+					close(gate.release)
+					return fmt.Errorf("W4 paused View.Digest = %s, want %s", d, ref3)
 				}
 				// Release vOld.Close so streams.Reclaim runs concurrently with our reads.
 				close(gate.release)
@@ -613,14 +636,21 @@ func TestLockWindowW4StreamReclaim(t *testing.T) {
 					for pos := uint64(5); pos < 10; pos++ {
 						ev, err := vConc.StreamEvent(1, pos)
 						want := fmt.Sprintf("e%03d", pos)
-						if err != nil || string(ev) != want {
+						if err != nil {
 							_ = vConc.Close()
-							return fmt.Errorf("concurrent StreamEvent(1, %d) = (%q, %v), want %q", pos, ev, err, want)
+							return fmt.Errorf("concurrent StreamEvent(1, %d): %w", pos, err)
+						}
+						if string(ev) != want {
+							_ = vConc.Close()
+							return fmt.Errorf("concurrent StreamEvent(1, %d) = %q, want %q", pos, ev, want)
 						}
 					}
-					if d, err := vConc.Digest(); err != nil || d != ref3 {
+					if d, err := vConc.Digest(); err != nil {
 						_ = vConc.Close()
-						return fmt.Errorf("concurrent View.Digest during reclaim = (%s, %v), want %s", d, err, ref3)
+						return fmt.Errorf("concurrent View.Digest during reclaim: %w", err)
+					} else if d != ref3 {
+						_ = vConc.Close()
+						return fmt.Errorf("concurrent View.Digest during reclaim = %s, want %s", d, ref3)
 					}
 				}
 				return vConc.Close()
@@ -632,9 +662,13 @@ func TestLockWindowW4StreamReclaim(t *testing.T) {
 						return fmt.Errorf("worker 2 View: %w", err)
 					}
 					ev, err := vTmp.StreamEvent(1, 7)
-					if err != nil || string(ev) != "e007" {
+					if err != nil {
 						_ = vTmp.Close()
-						return fmt.Errorf("worker 2 StreamEvent(1, 7) = (%q, %v), want e007", ev, err)
+						return fmt.Errorf("worker 2 StreamEvent(1, 7): %w", err)
+					}
+					if string(ev) != "e007" {
+						_ = vTmp.Close()
+						return fmt.Errorf("worker 2 StreamEvent(1, 7) = %q, want e007", ev)
 					}
 					if err := vTmp.Close(); err != nil {
 						return fmt.Errorf("worker 2 View.Close: %w", err)

@@ -677,7 +677,7 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 		}
 		if !wantFound {
 			if _, err := v.StreamEvent(logentry.StreamID(id), 0); !errors.Is(err, statemachine.ErrNoEvent) {
-				return fmt.Errorf("View.StreamEvent(%d, 0) on absent stream = %v, want ErrNoEvent", id, err)
+				return fmt.Errorf("View.StreamEvent(%d, 0) on absent stream = %w, want ErrNoEvent", id, err)
 			}
 			continue
 		}
@@ -691,16 +691,19 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 			ev, err := v.StreamEvent(logentry.StreamID(id), pos)
 			if st.deleted.Contains(pos) {
 				if !errors.Is(err, statemachine.ErrNoEvent) {
-					return fmt.Errorf("View.StreamEvent(%d, %d) deleted = (%x, %v), want ErrNoEvent", id, pos, ev, err)
+					return fmt.Errorf("View.StreamEvent(%d, %d) deleted = (%x, %w), want ErrNoEvent", id, pos, ev, err)
 				}
 			} else {
-				if err != nil || !bytes.Equal(ev, st.events[pos]) {
-					return fmt.Errorf("View.StreamEvent(%d, %d) = (%x, %v), want %x", id, pos, ev, err, st.events[pos])
+				if err != nil {
+					return fmt.Errorf("View.StreamEvent(%d, %d): %w", id, pos, err)
+				}
+				if !bytes.Equal(ev, st.events[pos]) {
+					return fmt.Errorf("View.StreamEvent(%d, %d) = %x, want %x", id, pos, ev, st.events[pos])
 				}
 			}
 		}
 		if _, err := v.StreamEvent(logentry.StreamID(id), gotRoot.End); !errors.Is(err, statemachine.ErrNoEvent) {
-			return fmt.Errorf("View.StreamEvent(%d, end=%d) = %v, want ErrNoEvent", id, gotRoot.End, err)
+			return fmt.Errorf("View.StreamEvent(%d, end=%d) = %w, want ErrNoEvent", id, gotRoot.End, err)
 		}
 	}
 
@@ -1307,7 +1310,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		}
 		applyEntry(logentry.Entry{Mutations: largeDels})
 		checkpointAndWait(t, m)
-		time.Sleep(time.Second)
+		<-clock.NewTimer(clock.Real{}, time.Second).C()
 		synctest.Wait()
 		if tables, _ := m.Layers(); tables != nil {
 			if st, err := tables.Stats(); err == nil && st.StepBytes[4] > 0 {
@@ -1613,7 +1616,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					pinCurrentView(true)
 				}
 			case 14: // Virtual clock advance (minor step during active workload)
-				time.Sleep(time.Minute)
+				<-clock.NewTimer(clock.Real{}, time.Minute).C()
 				synctest.Wait()
 			}
 
@@ -1721,11 +1724,11 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			checkpointAndWait(t, m)
 
 			// Advance virtual clock past RewriteStartAge (12h), RewriteUrgentAge (20h), and +24h quiescence.
-			time.Sleep(storagefixed.RewriteStartAge + time.Second)
+			<-clock.NewTimer(clock.Real{}, storagefixed.RewriteStartAge+time.Second).C()
 			synctest.Wait()
-			time.Sleep(storagefixed.RewriteUrgentAge - storagefixed.RewriteStartAge + time.Second)
+			<-clock.NewTimer(clock.Real{}, storagefixed.RewriteUrgentAge-storagefixed.RewriteStartAge+time.Second).C()
 			synctest.Wait()
-			time.Sleep(24*time.Hour - storagefixed.RewriteUrgentAge)
+			<-clock.NewTimer(clock.Real{}, 24*time.Hour-storagefixed.RewriteUrgentAge).C()
 			synctest.Wait()
 			runSteps(t, m)
 			checkpointAndWait(t, m)
@@ -1779,9 +1782,10 @@ func protoUnmarshal(data []byte, msg *internalv1.AppliedRecord) error {
 				return errors.New("bad varint")
 			}
 			data = data[m:]
-			if fieldNum == 1 {
+			switch fieldNum {
+			case 1:
 				msg.Lsn = v
-			} else if fieldNum == 4 {
+			case 4:
 				msg.ColumnarFlushedLsn = v
 			}
 		case 2: // length-delimited
@@ -2029,11 +2033,14 @@ func TestVerifyAllCrossSections(t *testing.T) {
 				if _, err := m.Digest(); err == nil {
 					return fmt.Errorf("cross-section %d (%s): Digest succeeded during split recovery at %d/%d", i, cs.label, m.AppliedLSN(), K)
 				}
-				if st, err := m.PlanColumnarStep(); err != nil || st != nil {
+				if st, err := m.PlanColumnarStep(); err != nil {
 					if st != nil {
 						st.Release()
 					}
-					return fmt.Errorf("cross-section %d (%s): PlanColumnarStep = (%v, %v) during split recovery, want (nil, nil)", i, cs.label, st, err)
+					return fmt.Errorf("cross-section %d (%s): PlanColumnarStep during split recovery: %w", i, cs.label, err)
+				} else if st != nil {
+					st.Release()
+					return fmt.Errorf("cross-section %d (%s): PlanColumnarStep returned non-nil step during split recovery", i, cs.label)
 				}
 				next := m.AppliedLSN() + 1
 				if err := m.Apply(next, res.entries[next-1]); err != nil {

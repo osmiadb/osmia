@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -280,6 +281,90 @@ func TestTheProcessResumesOnlyAfterTheAnswerToResume(t *testing.T) {
 			t.Errorf("serve returned %v after the test closed the connection, want %v", err, errClosed)
 		}
 	})
+}
+
+// TestStallsGoOnOnlyAfterTheAnswer gives serve a pipe, as
+// TestTheProcessResumesOnlyAfterTheAnswerToResume does. So serve waits in
+// the write of its answer to the fault request and to the pass request until
+// the test reads it, and the test sees whether a stall has gone on at that
+// moment. A stall that goes on before the answer can let the process end at
+// once and close the connection, and the test that drives it then gets no
+// answer.
+func TestStallsGoOnOnlyAfterTheAnswer(t *testing.T) {
+	keepState(t)
+	useNames(t, map[string]testports.Port{"open": testports.PortDiskFault})
+	for _, req := range []string{
+		`{"op":"fault","kind":"disk","name":"open","on":false}`,
+		`{"op":"pass","kind":"disk","name":"open"}`,
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			test, port := net.Pipe()
+			// When the test fails, the close ends the write in which serve
+			// waits.
+			defer func() {
+				if err := test.Close(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+					t.Errorf("close the connection: %v", err)
+				}
+			}()
+			resumed := make(chan struct{})
+			ended := make(chan error, 1)
+			go func() { ended <- serve(port, resumed) }()
+			r := bufio.NewReader(test)
+			send := func(req string) {
+				t.Helper()
+				if _, err := test.Write([]byte(req + "\n")); err != nil {
+					t.Fatalf("send %s: %v", req, err)
+				}
+			}
+			read := func(req string) string {
+				t.Helper()
+				answer, err := r.ReadString('\n')
+				if err != nil {
+					t.Fatalf("read the answer to %s: %v", req, err)
+				}
+				return answer
+			}
+
+			on := `{"op":"fault","kind":"disk","name":"open","on":true}`
+			send(on)
+			if a := read(on); a != "{}\n" {
+				t.Fatalf("the answer to %s is %q, want {}", on, a)
+			}
+			done := make(chan struct{})
+			go func() {
+				Stall(Disk, "open")
+				close(done)
+			}()
+			synctest.Wait()
+
+			send(req)
+			// Every other goroutine of the bubble waits now: serve waits in
+			// the write of the answer.
+			synctest.Wait()
+			select {
+			case <-done:
+				t.Fatalf("the stall went on before the test read the answer to %s", req)
+			default:
+			}
+			if a := read(req); a == "" || strings.Contains(a, "error") {
+				t.Fatalf("the answer to %s is %q", req, a)
+			}
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Errorf("the stall did not go on after the answer to %s", req)
+			}
+
+			if err := test.Close(); err != nil {
+				t.Fatalf("close the connection: %v", err)
+			}
+			if err := <-ended; !errors.Is(err, errClosed) {
+				t.Errorf("serve returned %v after the test closed the connection, want %v", err, errClosed)
+			}
+			<-done
+		})
+	}
 }
 
 func TestBadRequestsGetAnError(t *testing.T) {

@@ -97,6 +97,12 @@ var (
 	// waits, because the test can no longer turn a fault off. A process has
 	// one control connection, so serve sets it to false when it starts.
 	released bool
+	// answering is true while serve writes the answer to a request that
+	// lets stalls go on: a fault request or a pass request. The stalls go on
+	// only after the answer, because a stall that goes on can let the
+	// process end at once and close the connection, and the test then gets
+	// no answer.
+	answering bool
 	// changed wakes the stalls when a fault changes, or when the control
 	// connection ends. It also wakes the stalled requests when a stall
 	// begins.
@@ -224,7 +230,7 @@ func Stall(kind FaultKind, name string) {
 	stalled[p]++
 	changed.Broadcast()
 	pass := passes[p]
-	for faults[p] && !released && passes[p] == pass {
+	for !released && (answering || faults[p] && passes[p] == pass) {
 		changed.Wait()
 	}
 	// The pass request took the goroutines that it let go off the count.
@@ -343,6 +349,7 @@ func serve(conn io.ReadWriteCloser, resumed chan<- struct{}) (err error) {
 		if _, err := conn.Write(append(b, '\n')); err != nil {
 			return fmt.Errorf("write a response: %w", err)
 		}
+		answered()
 		// The process resumes only after the response is written, because a
 		// resumed process can stop at once and close conn.
 		if resume {
@@ -355,11 +362,22 @@ func serve(conn io.ReadWriteCloser, resumed chan<- struct{}) (err error) {
 	return errClosed
 }
 
+// answered lets the stalls go on after the answer to a request.
+func answered() {
+	mu.Lock()
+	defer mu.Unlock()
+	if answering {
+		answering = false
+		changed.Broadcast()
+	}
+}
+
 // setReleased sets released, and wakes the stalls.
 func setReleased(r bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	released = r
+	answering = false
 	changed.Broadcast()
 }
 
@@ -412,7 +430,7 @@ func handle(b []byte, resume func()) response {
 		mu.Lock()
 		defer mu.Unlock()
 		faults[faultPoint{req.Kind, req.Name}] = req.On
-		changed.Broadcast()
+		answering = true
 		return response{}
 	case "defect":
 		if req.Name == "" {
@@ -468,7 +486,7 @@ func handle(b []byte, resume func()) response {
 		}
 		stalled[p] = 0
 		passes[p]++
-		changed.Broadcast()
+		answering = true
 		return response{Count: &n}
 	case "scene":
 		if req.Name == "" {

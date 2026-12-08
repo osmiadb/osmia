@@ -50,6 +50,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -64,6 +65,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Txn is the transaction in which a statement runs. The statement reads and
@@ -305,7 +307,22 @@ type run struct {
 func newRun(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, lead Leader) (*run, *bind.Env) {
 	useTables(tx, p)
 	r := &run{statement: newStatement(tx, lead, plan.Subqueries(p)), acct: acct}
-	return r, &bind.Env{Params: params, Now: tx.Time().Truncate(time.Microsecond), IDs: lead, Work: acct, Queries: r, Inserts: tx}
+	return r, &bind.Env{Params: params, Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r, Inserts: tx}
+}
+
+// defectNowGoesBack is the defect switch that makes NOW() take the time of
+// the clock of the operating system, as the server reads it, when its
+// statement starts, in place of the transaction time. NOW() then goes back
+// with that clock, while the leader time does not.
+const defectNowGoesBack = "now_goes_back"
+
+// transactionTime returns the transaction time of tx, to the microsecond
+// of a TIMESTAMP.
+func transactionTime(tx Txn) time.Time {
+	if testport.Enabled && testport.Defect(defectNowGoesBack) {
+		return clock.Real{}.Now().Truncate(time.Microsecond)
+	}
+	return tx.Time().Truncate(time.Microsecond)
 }
 
 // useTables records that the statement of the plan p uses the definition of

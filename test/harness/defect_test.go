@@ -178,21 +178,27 @@ func TestRunFaultsReportsALeaderTimeThatGoesBack(t *testing.T) {
 	runDefect(t, "leader_time_goes_back", "TX-7", harness.Size{ClockJumps: 10})
 }
 
-// TestRunFaultsReportsANowThatGoesBack runs clock jumps with the defect of
-// the leader clock of TestRunFaultsReportsALeaderTimeThatGoesBack. NOW() is
-// the leader time of the start of a transaction, so a request that starts
-// after a jump back gets a NOW() before the NOW() and the commit time of a
-// request that ended before it. The history check reports it as a violation
-// of TX-7. The server stops at the first entry after the jump back, so only
-// the requests with NOW() that start between the jump and that entry meet
-// the defect: about one run in twenty of the clock jumps of a server. The
-// other variants of the clock jumps cannot meet it: a run in the process
-// sends no request with NOW(), and the clock of the TTL does not go back.
-// So the test runs only the clock jumps of a server, up to 140 of them.
+// TestRunFaultsReportsANowThatGoesBack runs clock jumps with a defect of
+// NOW(): NOW() takes the time of the clock of the operating system, as the
+// server reads it, and not the transaction time. After a jump back of that
+// clock, the leader time stays where it was, so the server goes on, and
+// NOW() goes back. A request that starts after a request with NOW() ended
+// then gets a NOW() before the NOW() or the commit time of that request, and
+// the history check reports it as a violation of TX-7. A run misses the
+// defect only when few requests with NOW() follow the first jump back: 129
+// or 130 of the 140 runs of the first fixed seed found it in each of three
+// runs of the test, and so did each of the first seven runs. So ten runs are
+// enough, and the test ends at the first run that finds the defect. The
+// defect of the leader clock does not show NOW() going back in this way: the
+// server stops at the first entry after the jump back, and the load commits
+// an entry before almost every request with NOW() that starts after the
+// jump. The other variants of the clock jumps cannot meet the defect: a run
+// in the process sends no request with NOW(), and the clock of the TTL does
+// not go back. So the test runs only the clock jumps of a server.
 func TestRunFaultsReportsANowThatGoesBack(t *testing.T) {
-	runDefectOf(t, "leader_time_goes_back", violationKind{name: "TX-7 of NOW()", is: func(v harness.Violation) bool {
-		return v.Check == harness.CheckNameHistory && v.Invariant == "TX-7" && strings.Contains(v.Message, "NOW()")
-	}}, harness.Size{ClockJumps: 140}, serverClockJumps)
+	runDefectOf(t, "now_goes_back", violationKind{name: "TX-7 of NOW() going back", is: func(v harness.Violation) bool {
+		return v.Check == harness.CheckNameHistory && v.Invariant == "TX-7" && strings.Contains(v.Message, "NOW()") && strings.Contains(v.Message, "does not go back")
+	}}, harness.Size{ClockJumps: 10}, serverClockJumps)
 }
 
 // TestRunFaultsReportsAUUIDv7ThatGoesBack runs clock jumps with a defect of

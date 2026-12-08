@@ -30,7 +30,10 @@ import (
 //     TTL of shortTTLSeconds, waits lateWait, sends a clock-advance probe to
 //     the same target shard (tenanted Data Shard, Meta DDL, or shard_0), and
 //     then either resends the same request or reuses the expired key with a
-//     fresh marker and a duplicate resend (M == 2);
+//     fresh marker, the long TTL, and a duplicate resend (M == 2). The two
+//     requests of the key have other TTLs, so that the checks put a send of
+//     a Transaction that ends before the insert of its marker in the request
+//     of its TTL (groupKeys);
 //   - each load includes intentional KeyReuseProbe pairs covering different
 //     SQL, different TTLSeconds, ExecuteTx against an interactive-recorded
 //     key, and Meta DDL reuse, expecting IDEMPOTENCY_KEY_REUSED and zero

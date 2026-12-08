@@ -59,62 +59,76 @@ type keyEpoch struct {
 	groupIdx   int
 }
 
+// keyRequest is the tenant, the key, the method, and the TTL of a send with
+// an idempotency key.
+type keyRequest struct {
+	tenant, key, method string
+	ttl                 time.Duration
+}
+
 // groupKeys puts each non-probe operation with an idempotency key in the group
 // of its (tenant, key, marker), and registers unique fresh markers of
 // KeyReuseProbe operations in byMarker without adding them to any keyGroup.
+//
+// A send has no marker when it is a Transaction that ended before it sent
+// the insert of its marker, or that got the first response replayed. Such
+// a send can be the first send of its logical request, so its group does not
+// depend on the order of the starts: it joins the one group of its (tenant,
+// key) whose sends have its method and its TTL and sent a marker, or else
+// the group of the sends of that (tenant, key, method, TTL) that sent none.
+// The logical requests of one (tenant, key) in the load differ in method or
+// TTL (addKeys), so that this group is the group of its logical request.
 func (c *txChecker) groupKeys() error {
 	c.group = make([]int, len(c.ops))
 	for i := range c.ops {
 		c.group[i] = -1
 	}
-	// byKey tracks all groups created for a (tenant, key) pair, in start order.
-	byKey := map[[2]string][]int{}
-	// Pass 1: group non-probe keyed operations.
+	keyed := func(req *Request) bool { return req.Key != "" && !req.isKeyReuseProbe() }
+	requestOf := func(req *Request) keyRequest {
+		return keyRequest{tenant: req.Tenant, key: req.Key, method: req.Method, ttl: req.ttl()}
+	}
+	// markers holds the markers that the sends of each keyRequest sent.
+	markers := map[keyRequest][]int64{}
+	for i, op := range c.ops {
+		if m := c.marker[i]; m != 0 && keyed(op.Request) {
+			if r := requestOf(op.Request); !slices.Contains(markers[r], m) {
+				markers[r] = append(markers[r], m)
+			}
+		}
+	}
+	// A group is a marker of a (tenant, key), or a keyRequest whose sends
+	// sent no marker.
+	type groupID struct {
+		keyRequest
+		marker int64
+	}
+	index := map[groupID]int{}
 	for i, op := range c.ops {
 		req := op.Request
-		if req.Key == "" || req.isKeyReuseProbe() {
+		if !keyed(req) {
 			continue
 		}
-		id := [2]string{req.Tenant, req.Key}
-		m := c.marker[i]
-		g := -1
-		for _, cand := range byKey[id] {
-			kg := &c.groups[cand]
-			if m != 0 {
-				if kg.marker == m {
-					g = cand
-					break
-				}
-				if kg.marker == 0 && kg.method == req.Method && kg.ttl == req.ttl() {
-					g = cand
-					break
-				}
-			} else if kg.method == req.Method && kg.ttl == req.ttl() {
-				// An unmarked send (such as a replayed MethodTransaction) joins
-				// the latest compatible group for (tenant, key) started so far.
-				g = cand
+		r := requestOf(req)
+		id := groupID{keyRequest: keyRequest{tenant: req.Tenant, key: req.Key}, marker: c.marker[i]}
+		if id.marker == 0 {
+			switch ms := markers[r]; len(ms) {
+			case 0:
+				id.keyRequest = r
+			case 1:
+				id.marker = ms[0]
+			default:
+				return fmt.Errorf("operation %d sends the key %q of the tenant %q without a marker, and the sends of the key with its TTL and method sent the markers %d and %d", op.ID, req.Key, req.Tenant, ms[0], ms[1])
 			}
 		}
-		if g < 0 {
-			// If a group already exists for (tenant, key) with the same marker
-			// (or unmarked) but incompatible method/TTL, report a load error.
-			if m == 0 && len(byKey[id]) > 0 {
-				firstOp := c.groups[byKey[id][0]].ops[0]
-				return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL or method than operation %d", op.ID, req.Key, req.Tenant, c.ops[firstOp].ID)
-			}
+		g, ok := index[id]
+		if !ok {
 			g = len(c.groups)
-			byKey[id] = append(byKey[id], g)
-			c.groups = append(c.groups, keyGroup{tenant: req.Tenant, key: req.Key, ttl: req.ttl(), method: req.Method, marker: m})
+			index[id] = g
+			c.groups = append(c.groups, keyGroup{tenant: req.Tenant, key: req.Key, ttl: req.ttl(), method: req.Method, marker: id.marker})
 		}
 		kg := &c.groups[g]
 		if req.ttl() != kg.ttl || req.Method != kg.method {
 			return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL or method than operation %d", op.ID, req.Key, req.Tenant, c.ops[kg.ops[0]].ID)
-		}
-		if m != 0 {
-			if kg.marker != 0 && kg.marker != m {
-				return fmt.Errorf("operation %d sends the key %q of the tenant %q with the marker %d, and operation %d with the marker %d", op.ID, req.Key, req.Tenant, m, c.ops[kg.ops[0]].ID, kg.marker)
-			}
-			kg.marker = m
 		}
 		kg.ops = append(kg.ops, i)
 		c.group[i] = g
@@ -131,7 +145,7 @@ func (c *txChecker) groupKeys() error {
 		}
 		c.byMarker[kg.marker] = c.representative(g)
 	}
-	// Pass 2: register fresh markers belonging exclusively to KeyReuseProbe
+	// Register the fresh markers belonging exclusively to KeyReuseProbe
 	// operations so any commit of a reuse probe is attributed to all of its
 	// resends (preferring an OK send as the representative in byMarker).
 	for i, op := range c.ops {

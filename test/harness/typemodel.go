@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -472,29 +473,39 @@ var simpleKinds = map[syntax.TypeKind]types.Kind{
 	syntax.TypeJSON: types.JSON,
 }
 
+// typeResolver resolves a nominal type name in the namespace public to its
+// descriptor.
+type typeResolver func(name string) (*catalog.NominalType, bool)
+
 // typeOf returns the type that a statement writes as st.
 func typeOf(st *syntax.Type) (types.Type, error) {
+	return typeOfWith(st, nil)
+}
+
+// typeOfWith returns the type that a statement writes as st, resolving nominal
+// types with resolve when non-nil.
+func typeOfWith(st *syntax.Type, resolve typeResolver) (types.Type, error) {
 	// The other kinds have no argument and no part: simpleKinds has them.
 	//exhaustive:ignore
 	switch st.Kind {
 	case syntax.TypeNullable:
-		inner, err := typeOf(st.Elem)
+		inner, err := typeOfWith(st.Elem, resolve)
 		if err != nil {
 			return types.Type{}, err
 		}
 		return types.NullableOf(inner)
 	case syntax.TypeArray:
-		elem, err := typeOf(st.Elem)
+		elem, err := typeOfWith(st.Elem, resolve)
 		if err != nil {
 			return types.Type{}, err
 		}
 		return types.ArrayOf(elem)
 	case syntax.TypeMap:
-		key, err := typeOf(st.Key)
+		key, err := typeOfWith(st.Key, resolve)
 		if err != nil {
 			return types.Type{}, err
 		}
-		value, err := typeOf(st.Elem)
+		value, err := typeOfWith(st.Elem, resolve)
 		if err != nil {
 			return types.Type{}, err
 		}
@@ -502,7 +513,7 @@ func typeOf(st *syntax.Type) (types.Type, error) {
 	case syntax.TypeStruct:
 		fields := make([]types.Field, len(st.Fields))
 		for i, f := range st.Fields {
-			t, err := typeOf(f.Type)
+			t, err := typeOfWith(f.Type, resolve)
 			if err != nil {
 				return types.Type{}, err
 			}
@@ -527,6 +538,22 @@ func typeOf(st *syntax.Type) (types.Type, error) {
 			return types.Type{}, err
 		}
 		return types.TimestampIn(z), nil
+	case syntax.TypeNamed:
+		if st.Name == nil || st.Name.Name == nil {
+			return types.Type{}, errors.New("a named type has no name")
+		}
+		if st.Name.Schema != nil && st.Name.Schema.Name != catalog.PublicName {
+			return types.Type{}, fmt.Errorf("named type in namespace %s", st.Name.Schema.Name)
+		}
+		name := st.Name.Name.Name
+		if resolve == nil {
+			return types.Type{}, fmt.Errorf("named type %s without a type resolver", name)
+		}
+		nt, ok := resolve(name)
+		if !ok || nt == nil {
+			return types.Type{}, fmt.Errorf("no nominal type has the name %s", name)
+		}
+		return types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: catalog.PublicName, Name: name}, nt.Base), nil
 	}
 	k, ok := simpleKinds[st.Kind]
 	if !ok {
@@ -536,5 +563,5 @@ func typeOf(st *syntax.Type) (types.Type, error) {
 }
 
 // sameType reports whether a and b are the same type, with the same time
-// zones.
+// zones and nominal type identity.
 func sameType(a, b types.Type) bool { return a.Equal(b) && a.String() == b.String() }

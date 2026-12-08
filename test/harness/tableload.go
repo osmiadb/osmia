@@ -52,13 +52,23 @@ import (
 
 // The tables of the load of the rules of the tables.
 const (
-	npTable  = "np"
-	ncTable  = "nc"
-	apTable  = "ap"
-	acTable  = "ac"
-	emTable  = "em"
-	bmTable  = "bm"
-	tbmTable = "tn_bm"
+	npTable      = "np"
+	ncTable      = "nc"
+	apTable      = "ap"
+	acTable      = "ac"
+	emTable      = "em"
+	bmTable      = "bm"
+	tbmTable     = "tn_bm"
+	nomIDType    = "nom_id"
+	nomCodeType  = "nom_code"
+	nomUIDType   = "nom_uid"
+	nomTable     = "nom_t"
+	cpTable      = "cp"
+	cp2Table     = "cp2"
+	ccTable      = "cc"
+	ccPKTable    = "cc_pk"
+	shCfgTable   = "sh_cfg"
+	tnShOutTable = "tn_sh_out"
 )
 
 // The statements that create the tables of the load of the rules of the
@@ -75,13 +85,34 @@ var createRuleTables = []string{
 		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + npTable + ")",
 	"CREATE TABLE " + tbmTable + " (g STRING, id INT64, cat INT64, flag Nullable(BOOL), tags Array(INT64), p Nullable(INT64), w STRING, " +
 		"TENANT KEY (g), PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + apTable + ")",
+	"CREATE TYPE " + nomIDType + " AS INT64",
+	"CREATE TYPE " + nomCodeType + " AS STRING",
+	"CREATE TYPE " + nomUIDType + " AS UUID",
+	"CREATE TABLE " + nomTable + " (id " + nomIDType + ", code " + nomCodeType + ", uid Nullable(" + nomUIDType + "), w STRING, PRIMARY KEY (id), INDEX (code))",
+	"CREATE TABLE " + cpTable + " (g STRING, a INT64, b INT64, rank Nullable(INT64), w STRING, TENANT KEY (g), PRIMARY KEY (a, b), INDEX (rank))",
+	"CREATE TABLE " + cp2Table + " (g STRING, a INT64, c INT64, label STRING, TENANT KEY (g), PRIMARY KEY (a, c))",
+	"CREATE TABLE " + ccTable + " (g STRING, id INT64, a Nullable(INT64), b Nullable(INT64), c Nullable(INT64), w STRING, " +
+		"TENANT KEY (g), PRIMARY KEY (id), INDEX (a), LINK l1 (a, b) TO " + cpTable + ", LINK l2 (a, c) TO " + cp2Table + ")",
+	"CREATE TABLE " + ccPKTable + " (g STRING, a INT64, b INT64, seq INT64, w STRING, TENANT KEY (g), PRIMARY KEY (a, b, seq), LINK lp (a, b) TO " + cpTable + ")",
+	"CREATE TABLE " + shCfgTable + " (k INT64, v INT64, tag STRING, w STRING, SHARED, PRIMARY KEY (k), INDEX (v))",
+	"CREATE TABLE " + tnShOutTable + " (g STRING, k INT64, cfg_k INT64, seen_v INT64, w STRING, TENANT KEY (g), PRIMARY KEY (k))",
 }
 
 // ruleTables are the names of the tables of the load of the rules of the
 // tables, and ruleTenantTables those of them with the tenant column g.
 var (
-	ruleTables       = []string{npTable, ncTable, apTable, acTable, emTable, bmTable, tbmTable}
-	ruleTenantTables = []string{apTable, acTable, emTable, tbmTable}
+	ruleTables       = []string{npTable, ncTable, apTable, acTable, emTable, bmTable, tbmTable, nomTable, cpTable, cp2Table, ccTable, ccPKTable, shCfgTable, tnShOutTable}
+	ruleTenantTables = []string{apTable, acTable, emTable, tbmTable, cpTable, cp2Table, ccTable, ccPKTable, tnShOutTable}
+)
+
+// shCfgHotKeys is the number of hot keys (0..shCfgHotKeys-1) in sh_cfg updated
+// concurrently by Shard 0 workers; shCfgStraddleKey is reserved for the planned
+// Shard 0 SHARED OCC straddle.
+const (
+	shCfgHotKeys     = 3
+	shCfgStraddleKey = 10
+	cpHotDim         = 2
+	ccSetupRows      = 6
 )
 
 // bmSetupRows is the number of hot rows populated in bmTable and per tenant in
@@ -172,10 +203,20 @@ func (p *planner) ruleSharedSetup() []Step {
 		}
 		bm.add(Int64Value(int64(i)), Int64Value(int64(i%3)), flag, initStrTags[i], ref, p.writer())
 	}
+	var nom, shCfg tuples
+	for i := range 3 {
+		nom.add(Int64Value(int64(i)), StringValue(fmt.Sprintf("c%d", i)), NullValue(), p.writer())
+	}
+	for i := range shCfgHotKeys {
+		shCfg.add(Int64Value(int64(i)), Int64Value(int64(10*(i+1))), StringValue("init"), p.writer())
+	}
+	shCfg.add(Int64Value(shCfgStraddleKey), Int64Value(100), StringValue("straddle_init"), p.writer())
 	return []Step{
 		np.step("INSERT INTO " + npTable + " (id, u, c, w)"),
 		nc.step("INSERT INTO " + ncTable + " (id, p, w)"),
 		bm.step("INSERT INTO " + bmTable + " (id, cat, flag, tags, p, w)"),
+		nom.step("INSERT INTO " + nomTable + " (id, code, uid, w)"),
+		shCfg.step("INSERT INTO " + shCfgTable + " (k, v, tag, w)"),
 	}
 }
 
@@ -219,11 +260,37 @@ func (p *planner) ruleTenantSetup(_ string) []Step {
 		}
 		tbm.add(Int64Value(int64(i)), Int64Value(int64(i%3)), flag, initIntTags[i], ref, p.writer())
 	}
+	var cp, cp2, cc, ccPK, shOut tuples
+	// Four composite parents: duplicate rank 10 on (0,0) and (1,0), rank 20 on (0,1), NULL rank on (1,1).
+	cp.add(Int64Value(0), Int64Value(0), Int64Value(10), p.writer())
+	cp.add(Int64Value(0), Int64Value(1), Int64Value(20), p.writer())
+	cp.add(Int64Value(1), Int64Value(0), Int64Value(10), p.writer())
+	cp.add(Int64Value(1), Int64Value(1), NullValue(), p.writer())
+	cp2.add(Int64Value(0), Int64Value(0), StringValue("l00"))
+	cp2.add(Int64Value(0), Int64Value(1), StringValue("l01"))
+	cp2.add(Int64Value(1), Int64Value(0), StringValue("l10"))
+	cp2.add(Int64Value(1), Int64Value(1), StringValue("l11"))
+	// Six composite-link children covering full links, duplicate parent ranks,
+	// target-NULL rank, partial-NULL (a=0, b=NULL, c=0), partial-NULL (a=NULL, b=1, c=NULL), and all-NULL.
+	cc.add(Int64Value(0), Int64Value(0), Int64Value(0), Int64Value(0), p.writer())
+	cc.add(Int64Value(1), Int64Value(0), Int64Value(1), Int64Value(1), p.writer())
+	cc.add(Int64Value(2), Int64Value(1), Int64Value(0), Int64Value(0), p.writer())
+	cc.add(Int64Value(3), Int64Value(1), Int64Value(1), NullValue(), p.writer())
+	cc.add(Int64Value(4), Int64Value(0), NullValue(), Int64Value(0), p.writer())
+	cc.add(Int64Value(5), NullValue(), NullValue(), NullValue(), p.writer())
+	ccPK.add(Int64Value(0), Int64Value(0), Int64Value(0), p.writer())
+	ccPK.add(Int64Value(1), Int64Value(0), Int64Value(0), p.writer())
+	shOut.add(Int64Value(0), Int64Value(0), Int64Value(10), p.writer())
 	return []Step{
 		ap.step("INSERT INTO " + apTable + " (n, w)"),
 		ac.step("INSERT INTO " + acTable + " (p, k, w)"),
 		em.step("INSERT INTO " + emTable + " (id, m, w)"),
 		tbm.step("INSERT INTO " + tbmTable + " (id, cat, flag, tags, p, w)"),
+		cp.step("INSERT INTO " + cpTable + " (a, b, rank, w)"),
+		cp2.step("INSERT INTO " + cp2Table + " (a, c, label)"),
+		cc.step("INSERT INTO " + ccTable + " (id, a, b, c, w)"),
+		ccPK.step("INSERT INTO " + ccPKTable + " (a, b, seq, w)"),
+		shOut.step("INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w)"),
 	}
 }
 
@@ -255,9 +322,48 @@ func (p *planner) ruleOp(rng *rand.Rand) txOp {
 	}
 	var op txOp
 	switch k := rng.IntN(100); {
-	case k < 25:
+	case k < 24:
 		return txOp{method: MethodQuery, tenant: tn, steps: []Step{p.ruleRead(rng, tn, tn == "")}}
-	case k < 35:
+	case tn != "" && k < 28:
+		// SH-1 negative probe: tenanted write to SHARED table or tenanted read of non-SHARED non-tenant table.
+		if rng.IntN(2) == 0 {
+			return txOp{
+				method: MethodExecuteTx,
+				tenant: tn,
+				probe:  true,
+				steps:  []Step{{SQL: "UPDATE " + shCfgTable + " SET v = ?, w = ? WHERE k = ?", Params: []Value{Int64Value(99), p.writer(), Int64Value(0)}}},
+			}
+		}
+		return txOp{
+			method: MethodQuery,
+			tenant: tn,
+			probe:  true,
+			steps:  []Step{{SQL: "SELECT id, c FROM " + npTable + " WHERE id = ?", Params: []Value{Int64Value(0)}}},
+		}
+	case tn != "" && k < 35:
+		// Interactive Transaction reading SHARED table on Shard 0 and writing tenanted table on Data Shard.
+		cfgK := Int64Value(int64(rng.IntN(shCfgHotKeys)))
+		outK := p.newKey(0)
+		w := p.writer()
+		rest := p.markedIn(tn, []Step{{
+			SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) VALUES (?, ?, ?, ?)",
+			Params: []Value{outK, cfgK, Int64Value(0), w},
+		}})
+		return txOp{
+			method: MethodTransaction,
+			tenant: tn,
+			steps:  []Step{{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = ?", Params: []Value{cfgK}}},
+			decide: func(res []StepResult) ([]Step, bool) {
+				seenV := Int64Value(0)
+				if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
+					seenV = Int64Value(*res[0].Rows[0][1].Int64)
+				}
+				steps := slices.Clone(rest)
+				steps[0].Params = []Value{outK, cfgK, seenV, w}
+				return steps, false
+			},
+		}
+	case k < 42:
 		steps := []Step{p.ruleRead(rng, tn, false)}
 		if rng.IntN(2) == 0 {
 			steps = append(steps, p.ruleRead(rng, tn, false))
@@ -370,10 +476,25 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		}
 		return ts.step("INSERT INTO " + name + " (" + columns + ")")
 	}
-	choice := rng.IntN(72)
+	choice := rng.IntN(92)
 	if tn != "" {
-		choice = 72 + rng.IntN(82)
+		choice = 92 + rng.IntN(124)
 	}
+	cpCoord := func() Value { return Int64Value(int64(rng.IntN(cpHotDim))) }
+	cpRank := func() Value {
+		switch rng.IntN(4) {
+		case 0:
+			return Int64Value(10)
+		case 1:
+			return Int64Value(20)
+		case 2:
+			return Int64Value(30)
+		default:
+			return NullValue()
+		}
+	}
+	ccKey := func() Value { return Int64Value(int64(rng.IntN(ccSetupRows))) }
+	shCfgKey := func() Value { return Int64Value(int64(rng.IntN(shCfgHotKeys))) }
 	switch k := choice; {
 	case k < 14:
 		id := p.newKey(row)
@@ -428,32 +549,52 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 	case k < 72:
 		// DELETE hot non-sentinel row from bm.
 		return []Step{{SQL: "DELETE FROM " + bmTable + " WHERE id = ?", Params: []Value{bmKey(rng)}}}, 0
-	case k < 83:
+	case k < 82:
+		// UPDATE SHARED table sh_cfg on Shard 0 concurrently with tenanted readers/writers.
+		return []Step{{
+			SQL:    "UPDATE " + shCfgTable + " SET v = v + 1, tag = ?, w = ? WHERE k = ?",
+			Params: []Value{StringValue(fmt.Sprintf("t%d", rng.IntN(5))), w, shCfgKey()},
+		}}, 0
+	case k < 87:
+		// INSERT into nominal-typed table nom_t using deterministic UUID and typed parameters.
+		id := p.newKey(row)
+		uid := UUIDValue(fmt.Sprintf("01900000-0000-7000-8000-%012x", uint64(*id.Int64)&0xffffffffffff))
+		return []Step{{
+			SQL:    "INSERT INTO " + nomTable + " (id, code, uid, w) VALUES (?, ?, ?, ?)",
+			Params: []Value{id, StringValue(fmt.Sprintf("c%d", rng.IntN(4))), uid, w},
+		}}, 1
+	case k < 92:
+		// UPDATE nominal-typed table nom_t.
+		return []Step{{
+			SQL:    "UPDATE " + nomTable + " SET code = ?, w = ? WHERE id = ?",
+			Params: []Value{StringValue(fmt.Sprintf("c%d", rng.IntN(4))), w, Int64Value(int64(rng.IntN(3)))},
+		}}, 0
+	case k < 103:
 		s := insert(apTable, "n, w", 1+rng.IntN(2), func(int) []Value { return []Value{Int64Value(startAmount), w} })
 		if rng.IntN(2) == 0 {
 			s.SQL += " RETURNING id, n, d"
 		}
 		return []Step{s}, 0
-	case k < 94:
+	case k < 114:
 		s := Step{SQL: "UPDATE " + apTable + " SET n = n + ?, w = ? WHERE id = ?", Params: []Value{Int64Value(int64(rng.IntN(121) - 60)), w, p.apHot(rng)}}
 		if rng.IntN(3) == 0 {
 			s.SQL += " RETURNING id, n, d"
 		}
 		return []Step{s}, 0
-	case k < 103:
+	case k < 123:
 		n := 1 + rng.IntN(2)
 		return []Step{insert(acTable, "p, k, w", n, func(j int) []Value { return []Value{p.apHot(rng), p.newKey(row + j), w} })}, n
-	case k < 108:
+	case k < 128:
 		id := p.apHot(rng)
 		del := Step{SQL: "DELETE FROM " + apTable + " WHERE id = ?", Params: []Value{id}}
 		if rng.IntN(2) == 0 {
 			return []Step{{SQL: "DELETE FROM " + acTable + " WHERE p = ?", Params: []Value{id}}, del}, 0
 		}
 		return []Step{del}, 0
-	case k < 114:
+	case k < 134:
 		id := emKey(rng)
 		return []Step{{SQL: "DELETE FROM " + emTable + " WHERE id = ? OR m = ?", Params: []Value{id, id}}}, 0
-	case k < 120:
+	case k < 140:
 		id, n := emKey(rng), 0
 		if rng.IntN(2) == 0 {
 			id, n = p.newKey(row), 1
@@ -463,13 +604,13 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 			m = emKey(rng)
 		}
 		return []Step{insert(emTable, "id, m, w", 1, func(int) []Value { return []Value{id, m, w} })}, n
-	case k < 126:
+	case k < 146:
 		m := NullValue()
 		if rng.IntN(4) > 0 {
 			m = emKey(rng)
 		}
 		return []Step{{SQL: "UPDATE " + emTable + " SET m = ?, w = ? WHERE id = ?", Params: []Value{m, w, emKey(rng)}}}, 0
-	case k < 135:
+	case k < 155:
 		// INSERT into tenanted multi-index bitmap table tn_bm.
 		n := 1 + rng.IntN(2)
 		return []Step{insert(tbmTable, "id, cat, flag, tags, p, w", n, func(j int) []Value {
@@ -483,28 +624,100 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 			}
 			return []Value{id, Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), ref, w}
 		})}, n
-	case k < 143:
+	case k < 163:
 		// UPDATE multiple single-column bitmap indexes on tn_bm.
 		return []Step{{
 			SQL:    "UPDATE " + tbmTable + " SET cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
 			Params: []Value{Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), w, bmKey(rng)},
 		}}, 0
-	case k < 146:
+	case k < 166:
 		// PK-moving UPDATE on tn_bm preserving internal row_id.
 		return []Step{{
 			SQL:    "UPDATE " + tbmTable + " SET id = ?, cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
 			Params: []Value{p.newKey(row), Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), w, bmKey(rng)},
 		}}, 1
-	case k < 152:
+	case k < 172:
 		// DELETE hot row from tn_bm.
 		return []Step{{SQL: "DELETE FROM " + tbmTable + " WHERE id = ?", Params: []Value{bmKey(rng)}}}, 0
-	default:
+	case k < 174:
 		// TRUNCATE tn_bm + re-insert verifying row_id non-reuse.
 		trunc := Step{SQL: "TRUNCATE TABLE " + tbmTable}
 		ins := insert(tbmTable, "id, cat, flag, tags, p, w", 2, func(j int) []Value {
 			return []Value{Int64Value(int64(j)), Int64Value(int64(j % 3)), bmFlag(rng), bmIntTags(rng), NullValue(), w}
 		})
 		return []Step{trunc, ins}, 0
+	case k < 182:
+		// DELETE composite-LINK parent cp (sometimes clearing children first, sometimes racing directly).
+		a, b := cpCoord(), cpCoord()
+		del := Step{SQL: "DELETE FROM " + cpTable + " WHERE a = ? AND b = ?", Params: []Value{a, b}}
+		if rng.IntN(2) == 0 {
+			return []Step{
+				{SQL: "DELETE FROM " + ccTable + " WHERE a = ? AND b = ?", Params: []Value{a, b}},
+				{SQL: "DELETE FROM " + ccPKTable + " WHERE a = ? AND b = ?", Params: []Value{a, b}},
+				del,
+			}, 0
+		}
+		return []Step{del}, 0
+	case k < 187:
+		// INSERT or UPDATE composite-LINK parent cp (including duplicate ranks and NULL ranks).
+		a, b := cpCoord(), cpCoord()
+		if rng.IntN(2) == 0 {
+			return []Step{insert(cpTable, "a, b, rank, w", 1, func(int) []Value { return []Value{a, b, cpRank(), w} })}, 0
+		}
+		return []Step{{SQL: "UPDATE " + cpTable + " SET rank = ?, w = ? WHERE a = ? AND b = ?", Params: []Value{cpRank(), w, a, b}}}, 0
+	case k < 195:
+		// INSERT into composite-LINK child cc (full link, partial-NULL, or all-NULL) racing with DELETE FROM cp.
+		n := 1 + rng.IntN(2)
+		return []Step{insert(ccTable, "id, a, b, c, w", n, func(j int) []Value {
+			id := p.newKey(row + j)
+			switch rng.IntN(4) {
+			case 0:
+				return []Value{id, cpCoord(), NullValue(), cpCoord(), w}
+			case 1:
+				return []Value{id, NullValue(), cpCoord(), NullValue(), w}
+			default:
+				return []Value{id, cpCoord(), cpCoord(), cpCoord(), w}
+			}
+		})}, n
+	case k < 201:
+		// Standalone FROM unnest(?) AS u(...) batch INSERT into cc (including partial-NULL and empty arrays).
+		if rng.IntN(6) == 0 {
+			return []Step{{
+				SQL:    "INSERT INTO " + ccTable + " (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest(?) AS u(id, a, b, c, w)",
+				Params: []Value{ArrayValue()},
+			}}, 0
+		}
+		r1 := StructValue(p.newKey(row), cpCoord(), cpCoord(), cpCoord(), w)
+		r2 := StructValue(p.newKey(row+1), cpCoord(), NullValue(), cpCoord(), w)
+		return []Step{{
+			SQL:    "INSERT INTO " + ccTable + " (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest(?) AS u(id, a, b, c, w)",
+			Params: []Value{ArrayValue(r1, r2)},
+		}}, 2
+	case k < 206:
+		// INSERT into PK-prefix composite-LINK child cc_pk racing with DELETE FROM cp.
+		return []Step{insert(ccPKTable, "a, b, seq, w", 1, func(int) []Value {
+			return []Value{cpCoord(), cpCoord(), p.newKey(row), w}
+		})}, 1
+	case k < 210:
+		// UPDATE or DELETE composite-LINK child cc (or exercise non_null NOT_NULL_VIOLATION on NULL a).
+		switch rng.IntN(3) {
+		case 0:
+			return []Step{{SQL: "DELETE FROM " + ccTable + " WHERE id = ?", Params: []Value{ccKey()}}}, 0
+		case 1:
+			return []Step{{SQL: "UPDATE " + ccTable + " SET a = ?, b = ?, w = ? WHERE id = ?", Params: []Value{cpCoord(), cpCoord(), w, ccKey()}}}, 0
+		default:
+			return []Step{{SQL: "UPDATE " + ccTable + " SET w = ? WHERE non_null(a) >= 0", Params: []Value{w}}}, 0
+		}
+	default:
+		// Tenanted ExecuteTx reading SHARED table sh_cfg and writing tenanted table tn_sh_out.
+		cfgK := shCfgKey()
+		return []Step{
+			{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = ?", Params: []Value{cfgK}},
+			{
+				SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) SELECT ?, k, v, ? FROM " + shCfgTable + " WHERE k = ?",
+				Params: []Value{p.newKey(row), w, cfgK},
+			},
+		}, 1
 	}
 }
 
@@ -521,12 +734,12 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 			g.v(v)
 		}
 	}
-	choice := rng.IntN(16)
+	choice := rng.IntN(22)
 	switch {
 	case tn != "":
-		choice = 7 + rng.IntN(9)
+		choice = 9 + rng.IntN(13)
 	case !queryOnly:
-		choice = rng.IntN(7)
+		choice = rng.IntN(9)
 	}
 	switch choice {
 	case 0:
@@ -581,26 +794,33 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 		g.v(StringValue([]string{"b", "c"}[rng.IntN(2)]))
 		g.w("])")
 	case 7:
+		// Nominal-typed table read with short-circuit non_null().
+		g.w("SELECT x.id, x.code, non_null(x.uid) AS uid_nn FROM ", nomTable, " AS x WHERE x.uid IS NOT NULL")
+	case 8:
+		// SHARED table read on Shard 0.
+		g.w("SELECT k, v, tag FROM ", shCfgTable, " WHERE k = ")
+		g.v(Int64Value(int64(rng.IntN(shCfgHotKeys))))
+	case 9:
 		lo := int64(2 * (startAmount - 60 + rng.IntN(121)))
 		g.w("SELECT x.id, x.n, x.d FROM ", apTable, " AS x WHERE x.d >= ")
 		g.v(Int64Value(lo))
 		g.w(" AND x.d < ")
 		g.v(Int64Value(lo + int64(2+rng.IntN(60))))
-	case 8:
+	case 10:
 		g.w("SELECT x.id, x.n, x.d, ARRAY(SELECT c.k FROM ", acTable, " AS c WHERE c.p = x.id AND c.g = x.g ORDER BY k) AS ks, ",
 			"(SELECT count(*) FROM ", acTable, " AS c WHERE c.p = x.id AND c.g = x.g) AS cn FROM ", apTable, " AS x")
 		where("x.id = ", p.apHot(rng))
-	case 9:
+	case 11:
 		g.w("SELECT c.p, c.k, c.pl.n, c.pl.d FROM ", acTable, " AS c")
 		where("c.p = ", p.apHot(rng))
-	case 10:
+	case 12:
 		g.w(pathsAndChildren)
 		where("e.id = ", emKey(rng))
-	case 11:
+	case 13:
 		g.w("SELECT c.k, c.w FROM ", acTable, " AS c WHERE c.p IN (SELECT x.id FROM ", apTable, " AS x WHERE x.d >= ")
 		g.v(Int64Value(int64(2 * startAmount)))
 		g.w(")")
-	case 12:
+	case 14:
 		// Tenanted multi-index range + IS NULL / has() OR combination.
 		lo := int64(rng.IntN(3))
 		g.w("SELECT x.g, x.id, x.cat, x.flag, x.tags FROM ", tbmTable, " AS x WHERE x.cat >= ")
@@ -610,14 +830,14 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 		g.w(" AND (x.flag IS NULL OR has(x.tags, ")
 		g.v(Int64Value(int64(1 + rng.IntN(3))))
 		g.w("))")
-	case 13:
+	case 15:
 		// Tenanted multi-index NOT + has_any().
 		g.w("SELECT x.g, x.id, x.cat, x.flag, x.tags FROM ", tbmTable, " AS x WHERE NOT (x.flag = false) AND has_any(x.tags, ARRAY[")
 		g.v(Int64Value(int64(1 + rng.IntN(2))))
 		g.w(", ")
 		g.v(Int64Value(int64(3 + rng.IntN(2))))
 		g.w("])")
-	case 14:
+	case 16:
 		// Tenanted LINK + has_all() OR combination.
 		g.w("SELECT x.g, x.id, x.cat, x.p, x.pl.d, x.tags FROM ", tbmTable, " AS x WHERE x.p = ")
 		g.v(p.apHot(rng))
@@ -626,6 +846,20 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 		g.w(", ")
 		g.v(Int64Value(int64(2 + rng.IntN(2))))
 		g.w("])")
+	case 17:
+		// Composite LINK multi-field projection x.(...) on column-sharing partial-NULL links.
+		g.w("SELECT s.id, s.l1.(a, rank AS r, w), s.l2.(label) FROM ", ccTable, " AS s")
+		where("s.a = ", Int64Value(int64(rng.IntN(cpHotDim))))
+	case 18:
+		// 2-column correlated scalar subquery returning Nullable(Struct(id, w)).
+		g.w("SELECT p.a, p.b, (SELECT ch.id, ch.w FROM ", ccTable, " AS ch WHERE ch.a = p.a AND ch.b = p.b AND ch.g = p.g ORDER BY id LIMIT 1) AS first_c FROM ", cpTable, " AS p")
+	case 19:
+		// Short-circuit guarded non_null() on nullable composite LINK column.
+		g.w("SELECT s.id, non_null(s.a) AS a_nn, s.l1.rank FROM ", ccTable, " AS s WHERE s.a IS NOT NULL AND non_null(s.a) >= ")
+		g.v(Int64Value(0))
+	case 20:
+		// Tenanted Query reading SHARED table sh_cfg (verifying TX-4 read-after-write visibility).
+		g.w("SELECT k, v, tag FROM ", shCfgTable, " ORDER BY k")
 	default:
 		g.w("SELECT x.id, x.g, x.n FROM ", apTable, " AS x WHERE x.id = ")
 		g.v(p.apHot(rng))

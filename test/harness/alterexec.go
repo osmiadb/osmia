@@ -52,6 +52,10 @@ func (b *batchRun) alterTable(s *syntax.AlterTable) error {
 		return err
 	}
 	if _, ok := b.created[name]; ok {
+		if s.Action == syntax.AlterAddLink {
+			b.createdAlters[name] = append(b.createdAlters[name], s)
+			return nil
+		}
 		return notRunForm("ALTER TABLE of a table that the batch creates")
 	}
 	a := b.altered[t.ID]
@@ -64,7 +68,7 @@ func (b *batchRun) alterTable(s *syntax.AlterTable) error {
 		b.altered[t.ID] = a
 	}
 	next := a.shape.clone()
-	if err := next.alter(s, alterOrigin); err != nil {
+	if err := next.alter(s, alterOrigin, b.resolveType, b.table); err != nil {
 		return err
 	}
 	a.shape = next
@@ -134,6 +138,7 @@ func (c *txChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 		}
 		want := a.shape.clone()
 		want.unlink(b.unlinked(id, ch))
+		want.link(b.addedLinks(id, ch))
 		for k := range want.columns {
 			w := &want.columns[k]
 			if w.origin != originNow {
@@ -193,13 +198,54 @@ func (b *batchRun) unlinked(id catalog.ObjectID, ch *entryChanges) []catalog.Inc
 	return out
 }
 
+// addedLinks returns the links to the table id that the ALTER TABLE ADD LINK
+// or CREATE TABLE statements of b added.
+func (b *batchRun) addedLinks(id catalog.ObjectID, ch *entryChanges) []catalog.IncomingTableLink {
+	var out []catalog.IncomingTableLink
+	for _, aid := range slices.Sorted(maps.Keys(b.altered)) {
+		after := ch.tables[aid]
+		if after == nil {
+			continue
+		}
+		before := b.altered[aid].before
+		for _, l := range after.Links {
+			if l.TargetTable != id {
+				continue
+			}
+			if _, existed := before.LinkByID(l.ID); existed {
+				continue
+			}
+			out = append(out, catalog.IncomingTableLink{Table: aid, Link: l.ID})
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(b.created)) {
+		cid, ok := ch.names[name]
+		if !ok {
+			continue
+		}
+		after := ch.tables[cid]
+		if after == nil {
+			continue
+		}
+		for _, l := range after.Links {
+			if l.TargetTable == id {
+				out = append(out, catalog.IncomingTableLink{Table: cid, Link: l.ID})
+			}
+		}
+	}
+	return out
+}
+
 // checkUnlinked checks the definition after of a table that the entry writes
 // because the statements of its batch took the links unlinked to the table
-// away: it is the definition before, without those links. add adds a
-// violation about the entry.
-func checkUnlinked(before, after *catalog.Table, unlinked []catalog.IncomingTableLink, add func(invariant, format string, args ...any)) {
+// away or added links to it. add adds a violation about the entry.
+func checkUnlinked(before, after *catalog.Table, unlinked, added []catalog.IncomingTableLink, add func(invariant, format string, args ...any)) {
+	verb := "take away"
+	if len(added) > 0 {
+		verb = "change"
+	}
 	if before == nil {
-		add("TX-2", "writes the definition of the table %d, whose links the statements of the batch take away, and which the state before the entry does not have", after.ID)
+		add("TX-2", "writes the definition of the table %d, whose links the statements of the batch %s, and which the state before the entry does not have", after.ID, verb)
 		return
 	}
 	want, err := shapeOf(before)
@@ -213,8 +259,9 @@ func checkUnlinked(before, after *catalog.Table, unlinked []catalog.IncomingTabl
 		return
 	}
 	want.unlink(unlinked)
+	want.link(added)
 	if d := diffShapes(want, got); d != "" {
-		add("TX-2", "writes a definition of the table %d, whose links the statements of the batch take away, that they do not give: %s", after.ID, d)
+		add("TX-2", "writes a definition of the table %d, whose links the statements of the batch %s, that they do not give: %s", after.ID, verb, d)
 	}
 }
 

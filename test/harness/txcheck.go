@@ -99,6 +99,7 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
 		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), consumes: consumes,
 		boundSteps: map[logentry.LSN][]Step{}, nowOrigins: map[logentry.LSN][]Value{},
+		maxSharedLSN: map[string]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{}, sharedSeen: map[logentry.LSN]logentry.LSN{},
 	}
 	if err := c.readRequests(); err != nil {
 		return nil, err
@@ -126,6 +127,7 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 		return nil, err
 	}
 	c.checkTenantReads()
+	c.checkSharedIsolation()
 	c.checkPurgedReads()
 	c.checkIDs()
 	c.checkBadRows()
@@ -214,6 +216,18 @@ type txChecker struct {
 	// commit added with the DEFAULT NOW(), in their order (alterexec.go).
 	boundSteps map[logentry.LSN][]Step
 	nowOrigins map[logentry.LSN][]Value
+	// Cross-shard SHARED linearizability tracking: lastMetaLSN is the latest
+	// catalog epoch commit on Meta, shard0LSNs lists Shard 0 commits in order,
+	// maxSharedLSN tracks the lower bound of Shard 0 state seen per Data Shard,
+	// sharedLinearize records Data Shard commits that linearized against an
+	// earlier same-epoch Shard 0 state before a concurrent Shard 0 commit, and
+	// sharedSeen records the Shard 0 state observed by each SHARED-reading Data
+	// Shard commit.
+	lastMetaLSN     logentry.LSN
+	shard0LSNs      []logentry.LSN
+	maxSharedLSN    map[string]logentry.LSN
+	sharedLinearize map[logentry.LSN]logentry.LSN
+	sharedSeen      map[logentry.LSN]logentry.LSN
 }
 
 func (c *txChecker) add(invariant, format string, args ...any) {
@@ -350,6 +364,18 @@ func (c *txChecker) apply(cm Commit) error {
 		}
 		c.commitOp[cm.LSN] = i
 		batch = i
+		if c.multiShard {
+			switch sid := c.shardOf[cm.LSN]; sid {
+			case shardmap.MetaID:
+				c.lastMetaLSN = cm.LSN
+			case shardmap.GlobalID:
+				c.shard0LSNs = append(c.shard0LSNs, cm.LSN)
+			default:
+				if sid != "" {
+					c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], c.lowerShard0Before(i))
+				}
+			}
+		}
 		_, isDDL := parseDDLMarker(c.ops[i].Request.Key)
 		if isDDL && ch.noDataOrCatalogEffects() && canBeNoOpDDL(c.statements[i]) {
 			// A conditional DDL batch that finds its precondition already met writes
@@ -480,6 +506,14 @@ func canBeNoOpDDL(stmts []syntax.Statement) bool {
 			if !s.IfExists {
 				return false
 			}
+		case *syntax.CreateType:
+			if !s.IfNotExists {
+				return false
+			}
+		case *syntax.DropType:
+			if !s.IfExists {
+				return false
+			}
 		case *syntax.CreateStream:
 			if !s.IfNotExists {
 				return false
@@ -498,7 +532,7 @@ func canBeNoOpDDL(stmts []syntax.Statement) bool {
 // noDataOrCatalogEffects reports whether ch made no catalog or data mutations
 // (at most idempotency record writes).
 func (ch *entryChanges) noDataOrCatalogEffects() bool {
-	return len(ch.names) == 0 && len(ch.tables) == 0 && !ch.counter && !ch.system &&
+	return len(ch.names) == 0 && len(ch.tables) == 0 && len(ch.types) == 0 && len(ch.typeNames) == 0 && !ch.counter && !ch.system &&
 		len(ch.puts) == 0 && len(ch.orphans) == 0 && len(ch.deletes) == 0 &&
 		len(ch.ranges) == 0 && len(ch.entries) == 0 &&
 		len(ch.counters) == 0 && len(ch.rowIDCounters) == 0 && len(ch.other) == 0 &&
@@ -788,8 +822,26 @@ func (c *txChecker) checkEntryReads() {
 // checks do not run.
 func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error {
 	before := c.markChecks()
-	if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps); err != nil || c.clean(before) {
+	if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, 0); err != nil {
 		return err
+	}
+	if c.clean(before) && c.entryReadsMatch(before, i) {
+		c.recordSharedSeen(lsn, i, 0)
+		return nil
+	}
+	if c.multiShard {
+		if sid := c.shardOf[lsn]; sid != "" && sid != shardmap.MetaID && sid != shardmap.GlobalID && c.opReadsShared(i) {
+			for _, s0 := range c.sharedCommitCandidates(sid, lsn) {
+				c.resetChecks(before, lsn)
+				if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, s0); err != nil {
+					return err
+				}
+				if c.clean(before) && c.entryReadsMatch(before, i) {
+					c.recordSharedSeen(lsn, i, s0)
+					return nil
+				}
+			}
+		}
 	}
 	for _, names := range c.renameCandidates(i, lsn) {
 		steps := renameSteps(c.ops[i].Request.Steps, names)
@@ -802,16 +854,17 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			stmts[j] = p.Statement
 		}
 		c.resetChecks(before, lsn)
-		if err := c.checkEntryAs(lsn, i, ch, stmts, steps); err != nil {
+		if err := c.checkEntryAs(lsn, i, ch, stmts, steps, 0); err != nil {
 			return err
 		}
-		if c.clean(before) {
+		if c.clean(before) && c.entryReadsMatch(before, i) {
 			c.boundSteps[lsn] = steps
+			c.recordSharedSeen(lsn, i, 0)
 			return nil
 		}
 	}
 	c.resetChecks(before, lsn)
-	return c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps)
+	return c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, 0)
 }
 
 // checkMark is how far the checks went: the numbers of the violations and
@@ -836,13 +889,15 @@ func (c *txChecker) resetChecks(m checkMark, lsn logentry.LSN) {
 }
 
 // checkEntryAs is checkEntry with the statements stmts, whose steps are
-// steps, in place of the statements of operation i.
-func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmts []syntax.Statement, steps []Step) error {
+// steps, in place of the statements of operation i. When sharedLSN is non-zero,
+// reads of SHARED tables use their Shard 0 state at sharedLSN.
+func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmts []syntax.Statement, steps []Step, sharedLSN logentry.LSN) error {
 	op := c.ops[i]
 	add := func(invariant, format string, args ...any) {
 		c.add(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
 	}
 	b := newBatchRun(c.model, ch, op.Request.Tenant)
+	b.sharedLSN = sharedLSN
 	b.ids = &recorded{rows: c.genRows[lsn], calls: map[types.Kind]int{}}
 	b.numbers = maps.Clone(c.numbers[lsn])
 	for j, s := range stmts {
@@ -899,8 +954,32 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "changes the name of the table %s, which no statement of the batch creates", name)
 			continue
 		}
-		if err := sameDefinition(s, ch.tables[id]); err != nil {
+		if err := sameDefinitionWith(s, b.createdAlters[name], ch.tables[id], b.resolveType); err != nil {
 			add("TX-2", "creates the table %s with another definition than its statement: %v", name, err)
+		}
+	}
+	for name, id := range ch.typeNames {
+		s, ok := b.createdTypes[name]
+		if !ok {
+			add("TX-2", "changes the name of the nominal type %s, which no statement of the batch creates", name)
+			continue
+		}
+		if err := sameNominalType(s, ch.types[id]); err != nil {
+			add("TX-2", "creates the nominal type %s with another definition than its statement: %v", name, err)
+		}
+	}
+	for id, nt := range ch.types {
+		if slices.Contains(slices.Collect(maps.Values(ch.typeNames)), id) {
+			continue
+		}
+		// Creating, altering, or dropping a table that references a nominal
+		// type updates that nominal type's Users list.
+		if len(b.created) == 0 && len(b.altered) == 0 && len(b.keyDeletes) == 0 {
+			add("TX-2", "writes the descriptor of the nominal type %d, which no statement of the batch creates or updates", id)
+			continue
+		}
+		if old := c.model.types[id]; old != nil && !sameType(old.Base, nt.Base) {
+			add("TX-2", "changes the base type of the nominal type %d from %s to %s", id, old.Base, nt.Base)
 		}
 	}
 	c.checkEntryWrites(b, ch, add)
@@ -908,10 +987,11 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		if _, altered := b.altered[id]; altered || slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
 			continue
 		}
-		// An ALTER TABLE that drops a link, or changes its type, writes the
-		// definition of the target, which lists the links that name it.
-		if unlinked := b.unlinked(id, ch); len(unlinked) > 0 {
-			checkUnlinked(c.model.tables[id], t, unlinked, add)
+		// An ALTER TABLE that drops or adds a link writes the definition of the
+		// target, which lists the links that name it.
+		unlinked, added := b.unlinked(id, ch), b.addedLinks(id, ch)
+		if len(unlinked) > 0 || len(added) > 0 {
+			checkUnlinked(c.model.tables[id], t, unlinked, added, add)
 			continue
 		}
 		// The create or drop of a table with a link writes the definition of
@@ -943,8 +1023,8 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
-	if ch.counter && len(b.created)+len(b.createdStreams)+len(b.createdConsumers) == 0 {
-		add("TX-2", "writes the id_counter, and no statement of the batch creates a table or a Stream")
+	if ch.counter && len(b.created)+len(b.createdTypes)+len(b.createdStreams)+len(b.createdConsumers) == 0 {
+		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, or a Stream")
 	}
 	if ch.system {
 		add("TX-2", "writes the catalog of a namespace, which no statement of the batch writes")
@@ -1076,7 +1156,7 @@ type insertRow struct {
 // It returns the error of a query that fails, or that the checks do not
 // run.
 func (b *batchRun) insertRows(t *catalog.Table, s *syntax.Insert, ev evaluator) ([]insertRow, error) {
-	tuples, err := insertTuples(s, ev)
+	tuples, err := insertTuples(t, s, ev)
 	if err != nil {
 		return nil, err
 	}
@@ -1203,7 +1283,7 @@ func (b *batchRun) rowsOfTuples(t *catalog.Table, columns []*syntax.Ident, tuple
 // expressions of VALUES, which ev evaluates, or the values of the rows of
 // the query of INSERT ... SELECT, which ev runs on its state. It returns a
 // failError when the query fails.
-func insertTuples(s *syntax.Insert, ev evaluator) ([][]func(types.Type) (outcome, error), error) {
+func insertTuples(t *catalog.Table, s *syntax.Insert, ev evaluator) ([][]func(types.Type) (outcome, error), error) {
 	var out [][]func(types.Type) (outcome, error)
 	if s.Query == nil {
 		for _, tuple := range s.Values {
@@ -1221,6 +1301,23 @@ func insertTuples(s *syntax.Insert, ev evaluator) ([][]func(types.Type) (outcome
 	}
 	if ev.queries == nil {
 		return nil, notRunForm("INSERT ... SELECT outside a statement on a state")
+	}
+	if t != nil {
+		if len(s.Columns) > 0 {
+			typesByPos := make([]types.Type, len(s.Columns))
+			for i, col := range s.Columns {
+				if idx, ok := t.ColumnIndexByName(col.Name); ok {
+					typesByPos[i] = t.Columns[idx].Type
+				}
+			}
+			ev.queries.unnestTypes = typesByPos
+		} else {
+			typesByPos := make([]types.Type, len(t.Columns))
+			for i, col := range t.Columns {
+				typesByPos[i] = col.Type
+			}
+			ev.queries.unnestTypes = typesByPos
+		}
 	}
 	res, err := spec.run(ev.queries)
 	if err != nil {
@@ -1286,19 +1383,42 @@ func tenantValue(c catalog.Column, tn string) (Value, error) {
 	return valueOf(v, c.Type)
 }
 
-// sameDefinition returns an error when the table t does not have the
-// columns, the primary key, the tenant column, and the rules of the
-// statement s.
+// sameNominalType returns an error when nt does not match CREATE TYPE s.
+func sameNominalType(s *syntax.CreateType, nt *catalog.NominalType) error {
+	if nt == nil {
+		return errors.New("the entry has no descriptor of the nominal type")
+	}
+	want, err := typeOf(s.Base)
+	if err != nil {
+		return err
+	}
+	if !sameType(nt.Base, want) {
+		return fmt.Errorf("the nominal type has base %s in the descriptor, and %s in the statement", nt.Base, want)
+	}
+	return nil
+}
+
+// sameDefinition returns an error when the table t does not match s.
 func sameDefinition(s *syntax.CreateTable, t *catalog.Table) error {
+	return sameDefinitionWith(s, nil, t, nil)
+}
+
+// sameDefinitionWith returns an error when the table t does not match s (plus
+// any same-batch ALTER TABLE ADD LINK statements alters), resolving nominal
+// types with resolveType.
+func sameDefinitionWith(s *syntax.CreateTable, alters []*syntax.AlterTable, t *catalog.Table, resolveType typeResolver) error {
 	if t == nil {
 		return errors.New("the entry has no descriptor of the table")
+	}
+	if t.Shared != (len(s.Shares) > 0) {
+		return fmt.Errorf("the descriptor is SHARED %t, and the statement %t", t.Shared, len(s.Shares) > 0)
 	}
 	if len(t.Columns) != len(s.Columns) {
 		return fmt.Errorf("the descriptor has %d columns, and the statement %d", len(t.Columns), len(s.Columns))
 	}
 	for i, col := range s.Columns {
 		got := t.Columns[i]
-		typ, err := typeOf(col.Type)
+		typ, err := typeOfWith(col.Type, resolveType)
 		if err != nil {
 			return err
 		}
@@ -1306,7 +1426,18 @@ func sameDefinition(s *syntax.CreateTable, t *catalog.Table) error {
 			return fmt.Errorf("column %d is %s %s in the descriptor, and %s %s in the statement", i, got.Name, got.Type, col.Name.Name, typ)
 		}
 	}
-	if err := sameRules(s, t); err != nil {
+	eff := s
+	if len(alters) > 0 {
+		cp := *s
+		cp.Links = slices.Clone(s.Links)
+		for _, a := range alters {
+			if a.Action == syntax.AlterAddLink && a.Link != nil {
+				cp.Links = append(cp.Links, a.Link)
+			}
+		}
+		eff = &cp
+	}
+	if err := sameRules(eff, t); err != nil {
 		return err
 	}
 	if err := sameAppendOnly(s, t); err != nil {
@@ -1426,6 +1557,12 @@ func (c *txChecker) checkReads() error {
 		}
 		if !found && c.multiShard && op.Request.Tenant == "" && op.Request.Method == MethodQuery {
 			found, err = c.matchCrossTenantIn(i, obs, done)
+			if err != nil {
+				return fmt.Errorf("operation %d: %w", op.ID, err)
+			}
+		}
+		if !found && c.multiShard && op.Request.Tenant != "" && c.obsReadsShared(obs) {
+			found, err = c.matchTenantSharedIn(i, obs, done)
 			if err != nil {
 				return fmt.Errorf("operation %d: %w", op.ID, err)
 			}
@@ -1640,9 +1777,12 @@ func describeObservations(obs []observation) string {
 // entries build it, at each LSN.
 type txModel struct {
 	// tables holds the definition of each table, and names the ID of the
-	// table of each name of the namespace public.
-	tables map[catalog.ObjectID]*catalog.Table
-	names  map[string]catalog.ObjectID
+	// table of each name of the namespace public. types and typeNames hold the
+	// nominal types of the namespace public.
+	tables    map[catalog.ObjectID]*catalog.Table
+	names     map[string]catalog.ObjectID
+	types     map[catalog.ObjectID]*catalog.NominalType
+	typeNames map[string]catalog.ObjectID
 	// rows holds the rows of each table, by their keys in the Table / State
 	// layer, and keys holds the key of each row of a table by the text of
 	// the key of the row.
@@ -1704,7 +1844,9 @@ func (v *tableVersion) allRows() []string {
 
 func newTxModel() *txModel {
 	return &txModel{
-		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{}, rows: map[catalog.ObjectID]map[string]storedRow{},
+		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{},
+		types: map[catalog.ObjectID]*catalog.NominalType{}, typeNames: map[string]catalog.ObjectID{},
+		rows: map[catalog.ObjectID]map[string]storedRow{},
 		keys: map[catalog.ObjectID]map[string]string{}, versions: map[string][]*tableVersion{}, rules: map[*catalog.Table]*tableRules{},
 		fwdChunks: map[string][]byte{}, seqs: map[string]uint64{}, streams: map[string]catalog.ObjectID{},
 		linkedTo: map[catalog.ObjectID]map[catalog.ObjectID]bool{},
@@ -1736,8 +1878,11 @@ func (m *txModel) putRow(id catalog.ObjectID, key string, r storedRow) {
 type entryChanges struct {
 	// names holds the tables of the names of the namespace public that the
 	// entry writes, and tables the definitions of the tables that it writes.
-	names  map[string]catalog.ObjectID
-	tables map[catalog.ObjectID]*catalog.Table
+	// typeNames and types hold the nominal types that it writes.
+	names     map[string]catalog.ObjectID
+	tables    map[catalog.ObjectID]*catalog.Table
+	typeNames map[string]catalog.ObjectID
+	types     map[catalog.ObjectID]*catalog.NominalType
 	// counter says that the entry writes the id_counter.
 	counter bool
 	// puts holds the value of each row that the entry writes, by its key,
@@ -1807,7 +1952,9 @@ type entryChanges struct {
 // decode returns the changes of the entry e on the state of m.
 func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 	ch := &entryChanges{
-		names: map[string]catalog.ObjectID{}, tables: map[catalog.ObjectID]*catalog.Table{}, puts: map[string][]byte{}, rowTables: map[string]*catalog.Table{},
+		names: map[string]catalog.ObjectID{}, tables: map[catalog.ObjectID]*catalog.Table{},
+		typeNames: map[string]catalog.ObjectID{}, types: map[catalog.ObjectID]*catalog.NominalType{},
+		puts: map[string][]byte{}, rowTables: map[string]*catalog.Table{},
 		stored: map[string]storedRow{}, broken: map[string]error{}, deletedRows: map[string]rowRef{}, records: map[string][]byte{},
 		entries: map[string]bool{}, entryValues: map[string][]byte{}, counters: map[string][]byte{}, rowIDCounters: map[string][]byte{},
 		seqs:    map[string][]byte{},
@@ -1831,6 +1978,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				switch d := d.(type) {
 				case *catalog.Table:
 					ch.tables[id] = d
+				case *catalog.NominalType:
+					ch.types[id] = d
 				case *catalog.Stream:
 					ch.streams[id] = d
 				case *catalog.Consumer:
@@ -1846,6 +1995,10 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				target, err := catalog.DecodeNameTarget(eff.Value)
 				if err != nil {
 					return nil, err
+				}
+				if ns == catalog.PublicID && target.Kind == catalog.KindType {
+					ch.typeNames[name] = target.ID
+					continue
 				}
 				if ns == catalog.PublicID && target.Kind == catalog.KindStream {
 					ch.streamNames[name] = target.ID
@@ -2098,6 +2251,7 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 			}
 			if ns == catalog.PublicID {
 				delete(m.streams, name)
+				delete(m.typeNames, name)
 			}
 		case bytes.HasPrefix(key, keys.Descriptor.Tag()):
 			id, err := catalog.DecodeDescriptorKey(key)
@@ -2105,7 +2259,14 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 				return err
 			}
 			delete(m.tables, id)
+			delete(m.types, id)
 		}
+	}
+	for id, nt := range ch.types {
+		m.types[id] = nt
+	}
+	for name, id := range ch.typeNames {
+		m.typeNames[name] = id
 	}
 	for id, t := range ch.tables {
 		if old := m.tables[id]; old != nil {
@@ -2243,10 +2404,14 @@ func appendName(names []string, m *txModel, id catalog.ObjectID) []string {
 // lsn: whether the read can succeed on that state, and return the rows of
 // the observation.
 func (m *txModel) matches(obs []observation, lsn logentry.LSN, tokenBounds map[string]pageBoundary) (bool, error) {
+	return m.matchesWithSource(obs, func(tn string) source { return m.source(lsn, tn) }, lsn, tokenBounds)
+}
+
+func (m *txModel) matchesWithSource(obs []observation, srcOf func(tn string) source, wholeLSN logentry.LSN, tokenBounds map[string]pageBoundary) (bool, error) {
 	stepBounds := map[string]pageBoundary{}
 	for _, o := range obs {
 		if o.step.PageSize > 0 {
-			qr := newQueryRun(m.source(lsn, o.tenant), evaluator{params: o.params, ids: anyVolatile{}, everyTenant: o.tenant == ""})
+			qr := newQueryRun(srcOf(o.tenant), evaluator{params: o.params, ids: anyVolatile{}, everyTenant: o.tenant == ""})
 			ps, err := evalPaged(qr, o.spec.q, o.spec)
 			if missingName(err) {
 				if o.exists {
@@ -2279,17 +2444,17 @@ func (m *txModel) matches(obs []observation, lsn logentry.LSN, tokenBounds map[s
 			}
 			continue
 		}
-		if o.spec.whole != "" && o.exists {
+		if wholeLSN != 0 && o.spec.whole != "" && o.exists {
 			// The rows of a read of a whole table without a tenant ID are
 			// all the rows of the table.
-			if v := m.version(o.spec.whole, lsn); v.table != nil && (o.tenant == "" || !v.table.HasTenant()) {
+			if v := m.version(o.spec.whole, wholeLSN); v.table != nil && (o.tenant == "" || !v.table.HasTenant()) {
 				if !slices.Equal(v.allRows(), o.rows) {
 					return false, nil
 				}
 				continue
 			}
 		}
-		res, err := o.spec.run(newQueryRun(m.source(lsn, o.tenant), evaluator{params: o.params, ids: anyVolatile{}, everyTenant: o.tenant == ""}))
+		res, err := o.spec.run(newQueryRun(srcOf(o.tenant), evaluator{params: o.params, ids: anyVolatile{}, everyTenant: o.tenant == ""}))
 		if missingName(err) {
 			if o.exists {
 				return false, nil

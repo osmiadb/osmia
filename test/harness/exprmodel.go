@@ -330,6 +330,7 @@ func isNumber(k syntax.LiteralKind) bool {
 // literal returns the value of the literal e in a place that expects the
 // type want. neg says that a '-' comes before a number.
 func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
+	want = want.ValueType()
 	switch e.Kind {
 	case syntax.LiteralNull:
 		return give(NullValue(), want), nil
@@ -798,13 +799,29 @@ func strict(t types.Type, null Value, args []outcome, f func([]Value) outcome) o
 }
 
 // fold returns the outcome of a chain of operators of one level: of '+' and
-// '-', of '*', '/', and '%', or of '[]', '.name', '->', and '->>'.
+// '-', of '*', '/', and '%', or of '[]', '.name', '.(...)', '->', and '->>'.
 func (ev *evaluator) fold(e *syntax.Fold) (outcome, error) {
 	var cur outcome
 	for k, s := range e.Steps {
 		var x, y outcome
 		var err error
 		switch {
+		case s.Op == syntax.OpProject:
+			if k == 0 {
+				if ref, ok := e.First.(*syntax.ColumnRef); ok && ev.frame != nil {
+					if cur, err = ev.projectFromRef(ref, s.Project); err != nil {
+						return outcome{}, err
+					}
+					continue
+				}
+				if cur, err = ev.eval(e.First, types.Type{}); err != nil {
+					return outcome{}, err
+				}
+			}
+			if cur, err = projectStruct(cur, s.Project); err != nil {
+				return outcome{}, err
+			}
+			continue
 		case s.Op == syntax.OpField || s.Op == syntax.OpJSON || s.Op == syntax.OpJSONText:
 			if k == 0 {
 				if cur, err = ev.eval(e.First, types.Type{}); err != nil {
@@ -1277,6 +1294,417 @@ func field(o outcome, name string) (outcome, error) {
 		return o.then(give(nullOf(ft), ft)), nil
 	}
 	return o.then(give((*o.v.Struct)[i], ft)), nil
+}
+
+// projectFromRef evaluates ref.(items...) where ref names either a LINK path
+// or a Struct column/field in ev.frame.
+func (ev *evaluator) projectFromRef(ref *syntax.ColumnRef, items []*syntax.ProjectItem) (outcome, error) {
+	r, _, lnk, names, err := ev.frame.lookup(ref)
+	if err != nil {
+		return outcome{}, err
+	}
+	if lnk == nil {
+		o, err := ev.column(ref)
+		if err != nil {
+			return outcome{}, err
+		}
+		return projectStruct(o, items)
+	}
+	if ev.queries == nil {
+		return outcome{}, notRunForm("a projection path outside a statement on a state")
+	}
+	return ev.projectLinkPath(r, lnk, names, items)
+}
+
+// projectLinkPath follows lnk and any intermediate path steps in names from r,
+// then evaluates the multi-field projection items on the resulting target row
+// or Struct field.
+func (ev *evaluator) projectLinkPath(r *rowScope, lnk *catalog.Link, names []string, items []*syntax.ProjectItem) (outcome, error) {
+	nullable := false
+	cur := r
+	var o outcome
+	for k, name := range names {
+		if lnk == nil {
+			var err error
+			if o, err = field(o, name); err != nil {
+				return outcome{}, err
+			}
+			continue
+		}
+		vals, anyNull, linkNull, err := ev.linkValues(cur, lnk)
+		if err != nil {
+			return outcome{}, err
+		}
+		nullable = nullable || linkNull
+		target, err := ev.queries.table(strings.TrimPrefix(lnk.TargetName, catalog.PublicName+"."))
+		if err != nil {
+			return outcome{}, err
+		}
+		if nextLnk, isNextLink := target.t.LinkByName(name); isNextLink {
+			if anyNull {
+				st, err := ev.projectLinkPathType(target.t, &nextLnk, names[k+1:], items, true)
+				if err != nil {
+					return outcome{}, err
+				}
+				return give(NullValue(), st), nil
+			}
+			tn, _ := rowTenant(cur.t, cur.row)
+			key, err := refKey(target.t, tn, vals)
+			if err != nil {
+				return outcome{}, err
+			}
+			row, found := target.rowOf(key)
+			if !found {
+				st, err := ev.projectLinkPathType(target.t, &nextLnk, names[k+1:], items, nullable)
+				if err != nil {
+					return outcome{}, err
+				}
+				return fail(st, failReference), nil
+			}
+			cur = &rowScope{t: target.t, row: row}
+			nl := nextLnk
+			lnk = &nl
+			continue
+		}
+		at, ok := target.t.ColumnIndexByName(name)
+		if !ok {
+			return outcome{}, notRunForm("the path to %s, which is no column of the table %s", name, lnk.TargetName)
+		}
+		t := target.t.Columns[at].Type.ValueType()
+		if nullable {
+			t = orNull(t)
+		}
+		if anyNull {
+			o = give(nullOf(t), t)
+			lnk = nil
+			continue
+		}
+		tn, _ := rowTenant(cur.t, cur.row)
+		key, err := refKey(target.t, tn, vals)
+		if err != nil {
+			return outcome{}, err
+		}
+		row, found := target.rowOf(key)
+		if !found {
+			return fail(t, failReference), nil
+		}
+		cur = &rowScope{t: target.t, row: row}
+		o = give(cur.value(at, ev.everyTenant), t)
+		lnk = nil
+	}
+	if lnk == nil {
+		return projectStruct(o, items)
+	}
+	return ev.projectLink(cur, lnk, items, nullable)
+}
+
+// linkValues extracts the constituent column values of lnk from cur, reporting
+// whether any value is NULL and whether any constituent column type is Nullable.
+func (ev *evaluator) linkValues(cur *rowScope, lnk *catalog.Link) (vals []Value, anyNull, nullable bool, err error) {
+	vals = make([]Value, len(lnk.Columns))
+	for i, colID := range lnk.Columns {
+		colIdx, ok := cur.t.ColumnIndex(colID)
+		if !ok {
+			return nil, false, false, notRunForm("link %s column %d not found", lnk.Name, colID)
+		}
+		col := cur.t.Columns[colIdx]
+		nullable = nullable || col.Type.Nullable()
+		vals[i] = cur.value(colIdx, ev.everyTenant)
+		if vals[i].isNull() {
+			anyNull = true
+		}
+	}
+	return vals, anyNull, nullable, nil
+}
+
+// projectLink evaluates items on the target row named by lnk on cur.
+func (ev *evaluator) projectLink(cur *rowScope, lnk *catalog.Link, items []*syntax.ProjectItem, nullable bool) (outcome, error) {
+	vals, anyNull, linkNull, err := ev.linkValues(cur, lnk)
+	if err != nil {
+		return outcome{}, err
+	}
+	nullable = nullable || linkNull
+	target, err := ev.queries.table(strings.TrimPrefix(lnk.TargetName, catalog.PublicName+"."))
+	if err != nil {
+		return outcome{}, err
+	}
+	if anyNull {
+		st, err := ev.projectTableItemsType(target.t, items)
+		if err != nil {
+			return outcome{}, err
+		}
+		return give(NullValue(), orNull(st)), nil
+	}
+	tn, _ := rowTenant(cur.t, cur.row)
+	key, err := refKey(target.t, tn, vals)
+	if err != nil {
+		return outcome{}, err
+	}
+	row, found := target.rowOf(key)
+	if !found {
+		st, err := ev.projectTableItemsType(target.t, items)
+		if err != nil {
+			return outcome{}, err
+		}
+		if nullable {
+			st = orNull(st)
+		}
+		return fail(st, failReference), nil
+	}
+	nextScope := rowScope{t: target.t, row: row}
+	cev := *ev
+	cev.frame = &frame{items: []rowScope{nextScope}}
+	fields := make([]types.Field, len(items))
+	fvals := make([]Value, len(items))
+	allOK := true
+	var fails failures
+	for i, item := range items {
+		name := projectItemName(item)
+		ref := &syntax.ColumnRef{Parts: item.Parts}
+		var fo outcome
+		if len(item.Items) == 0 {
+			fo, err = cev.column(ref)
+		} else {
+			fo, err = cev.projectFromRef(ref, item.Items)
+		}
+		if err != nil {
+			return outcome{}, err
+		}
+		fails |= fo.fails
+		allOK = allOK && fo.ok
+		fields[i] = types.Field{Name: name, Type: fo.t}
+		fvals[i] = fo.v
+	}
+	st, err := types.StructOf(fields)
+	if err != nil {
+		return outcome{}, notRunForm("projection struct: %v", err)
+	}
+	if nullable {
+		st = orNull(st)
+	}
+	if !allOK {
+		return fail(st, fails), nil
+	}
+	return outcome{v: StructValue(fvals...), t: st, ok: true, fails: fails}, nil
+}
+
+// projectLinkPathType resolves the output Struct type of a link projection path
+// when an earlier hop is NULL or missing.
+func (ev *evaluator) projectLinkPathType(src *catalog.Table, lnk *catalog.Link, names []string, items []*syntax.ProjectItem, nullable bool) (types.Type, error) {
+	cur := src
+	curLink := lnk
+	var t types.Type
+	for _, name := range names {
+		if curLink == nil {
+			if t.Kind() != types.Struct {
+				return types.Type{}, notRunForm("field %s on non-Struct %s", name, t)
+			}
+			idx := slices.IndexFunc(t.Fields(), func(f types.Field) bool { return f.Name == name })
+			if idx < 0 {
+				return types.Type{}, notRunForm("Struct %s has no field %s", t, name)
+			}
+			t = t.Fields()[idx].Type.ValueType()
+			if nullable {
+				t = orNull(t)
+			}
+			continue
+		}
+		for _, colID := range curLink.Columns {
+			if colIdx, ok := cur.ColumnIndex(colID); ok && cur.Columns[colIdx].Type.Nullable() {
+				nullable = true
+			}
+		}
+		target, err := ev.queries.table(strings.TrimPrefix(curLink.TargetName, catalog.PublicName+"."))
+		if err != nil {
+			return types.Type{}, err
+		}
+		if nextLnk, ok := target.t.LinkByName(name); ok {
+			cur = target.t
+			nl := nextLnk
+			curLink = &nl
+			continue
+		}
+		at, ok := target.t.ColumnIndexByName(name)
+		if !ok {
+			return types.Type{}, notRunForm("the path to %s, which is no column of the table %s", name, curLink.TargetName)
+		}
+		t = target.t.Columns[at].Type.ValueType()
+		if nullable {
+			t = orNull(t)
+		}
+		curLink = nil
+	}
+	if curLink == nil {
+		st, err := projectStructType(t, items)
+		if err != nil {
+			return types.Type{}, err
+		}
+		if nullable || t.Nullable() {
+			st = orNull(st)
+		}
+		return st, nil
+	}
+	for _, colID := range curLink.Columns {
+		if colIdx, ok := cur.ColumnIndex(colID); ok && cur.Columns[colIdx].Type.Nullable() {
+			nullable = true
+		}
+	}
+	target, err := ev.queries.table(strings.TrimPrefix(curLink.TargetName, catalog.PublicName+"."))
+	if err != nil {
+		return types.Type{}, err
+	}
+	st, err := ev.projectTableItemsType(target.t, items)
+	if err != nil {
+		return types.Type{}, err
+	}
+	if nullable {
+		st = orNull(st)
+	}
+	return st, nil
+}
+
+// projectTableItemsType resolves the non-Nullable Struct type of items
+// projected from table t.
+func (ev *evaluator) projectTableItemsType(t *catalog.Table, items []*syntax.ProjectItem) (types.Type, error) {
+	fields := make([]types.Field, len(items))
+	for i, item := range items {
+		name := projectItemName(item)
+		parts := make([]string, len(item.Parts))
+		for k, p := range item.Parts {
+			parts[k] = p.Name
+		}
+		var ft types.Type
+		var err error
+		if lnk, ok := t.LinkByName(parts[0]); ok {
+			if len(item.Items) == 0 {
+				ft, err = ev.resolvePathType(t, &lnk, parts[1:], false)
+			} else {
+				ft, err = ev.projectLinkPathType(t, &lnk, parts[1:], item.Items, false)
+			}
+		} else if at, ok := t.ColumnIndexByName(parts[0]); ok {
+			ft = t.Columns[at].Type.ValueType()
+			for _, fn := range parts[1:] {
+				if ft.Kind() != types.Struct {
+					return types.Type{}, notRunForm("field %s on non-Struct %s", fn, ft)
+				}
+				idx := slices.IndexFunc(ft.Fields(), func(f types.Field) bool { return f.Name == fn })
+				if idx < 0 {
+					return types.Type{}, notRunForm("Struct %s has no field %s", ft, fn)
+				}
+				null := ft.Nullable()
+				ft = ft.Fields()[idx].Type.ValueType()
+				if null {
+					ft = orNull(ft)
+				}
+			}
+			if len(item.Items) > 0 {
+				null := ft.Nullable()
+				ft, err = projectStructType(ft, item.Items)
+				if err == nil && null {
+					ft = orNull(ft)
+				}
+			}
+		} else {
+			return types.Type{}, notRunForm("the table %d has no column or link %s", t.ID, parts[0])
+		}
+		if err != nil {
+			return types.Type{}, err
+		}
+		fields[i] = types.Field{Name: name, Type: ft}
+	}
+	return types.StructOf(fields)
+}
+
+// projectStruct evaluates o.(items...) on a Struct (or Nullable(Struct)) value.
+func projectStruct(o outcome, items []*syntax.ProjectItem) (outcome, error) {
+	if o.t.Kind() != types.Struct {
+		return outcome{}, notRunForm("projection on %s", o.t)
+	}
+	st, err := projectStructType(o.t, items)
+	if err != nil {
+		return outcome{}, err
+	}
+	if o.t.Nullable() {
+		st = orNull(st)
+	}
+	if !o.ok {
+		return fail(st, o.fails), nil
+	}
+	if o.v.isNull() {
+		return o.then(give(NullValue(), st)), nil
+	}
+	nonNull := outcome{v: o.v, t: o.t.NonNull(), ok: true}
+	vals := make([]Value, len(items))
+	allOK := true
+	fails := o.fails
+	for i, item := range items {
+		cur := nonNull
+		for _, p := range item.Parts {
+			cur, err = field(cur, p.Name)
+			if err != nil {
+				return outcome{}, err
+			}
+		}
+		if len(item.Items) > 0 {
+			cur, err = projectStruct(cur, item.Items)
+			if err != nil {
+				return outcome{}, err
+			}
+		}
+		fails |= cur.fails
+		allOK = allOK && cur.ok
+		vals[i] = cur.v
+	}
+	if !allOK {
+		return fail(st, fails), nil
+	}
+	return outcome{v: StructValue(vals...), t: st, ok: true, fails: fails}, nil
+}
+
+// projectStructType resolves the non-Nullable Struct type of items projected
+// from a Struct type st.
+func projectStructType(st types.Type, items []*syntax.ProjectItem) (types.Type, error) {
+	if st.Kind() != types.Struct {
+		return types.Type{}, notRunForm("projection on %s", st)
+	}
+	fields := make([]types.Field, len(items))
+	for i, item := range items {
+		ft := st.NonNull()
+		for _, p := range item.Parts {
+			if ft.Kind() != types.Struct {
+				return types.Type{}, notRunForm("field %s on non-Struct %s", p.Name, ft)
+			}
+			idx := slices.IndexFunc(ft.Fields(), func(f types.Field) bool { return f.Name == p.Name })
+			if idx < 0 {
+				return types.Type{}, notRunForm("Struct %s has no field %s", ft, p.Name)
+			}
+			null := ft.Nullable()
+			ft = ft.Fields()[idx].Type.ValueType()
+			if null {
+				ft = orNull(ft)
+			}
+		}
+		if len(item.Items) > 0 {
+			null := ft.Nullable()
+			var err error
+			ft, err = projectStructType(ft, item.Items)
+			if err != nil {
+				return types.Type{}, err
+			}
+			if null {
+				ft = orNull(ft)
+			}
+		}
+		fields[i] = types.Field{Name: projectItemName(item), Type: ft}
+	}
+	return types.StructOf(fields)
+}
+
+func projectItemName(item *syntax.ProjectItem) string {
+	if item.Alias != nil {
+		return item.Alias.Name
+	}
+	return item.Parts[len(item.Parts)-1].Name
 }
 
 // index returns the outcome of x[y]: the element y of an Array, from 1, or

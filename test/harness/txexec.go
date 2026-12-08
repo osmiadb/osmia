@@ -183,10 +183,17 @@ type batchRun struct {
 	// so stateAt (whose row map keys are JSON key texts) also sees removals.
 	ranges      []logentry.TableDeleteRange
 	rangeCovers []func(ref rowRef, row []Value) bool
-	// created holds the statements that create a table, and createdStreams
-	// those that create a Stream.
-	created        map[string]*syntax.CreateTable
-	createdStreams map[string]*syntax.CreateStream
+	// created holds the statements that create a table, createdAlters holds
+	// same-batch ALTER TABLE ADD LINK statements on newly created tables,
+	// createdTypes holds CREATE TYPE statements, droppedTypes holds dropped
+	// nominal type names, batchTypes holds nominal types created or dropped in
+	// this batch, and createdStreams holds CREATE STREAM statements.
+	created          map[string]*syntax.CreateTable
+	createdAlters    map[string][]*syntax.AlterTable
+	createdTypes     map[string]*syntax.CreateType
+	droppedTypes     map[string]bool
+	batchTypes       map[string]*catalog.NominalType
+	createdStreams   map[string]*syntax.CreateStream
 	// createdConsumers holds the statements that create a Consumer, and
 	// alteredConsumers the ALTER CONSUMER statements, in their order.
 	createdConsumers map[string]*syntax.CreateConsumer
@@ -242,6 +249,10 @@ type batchRun struct {
 	// that RENAME TO gives (alterexec.go).
 	altered map[catalog.ObjectID]*alteredTable
 	renamed map[string]catalog.ObjectID
+	// sharedLSN, when non-zero, pins reads of SHARED tables to their committed
+	// Shard 0 state at sharedLSN while keeping Data Shard tables at live state.
+	sharedLSN    logentry.LSN
+	sharedTables map[catalog.ObjectID]*tableVersion
 }
 
 type transientKey struct {
@@ -290,7 +301,8 @@ func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
 func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 	return &batchRun{
 		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, writes: map[rowRef]batchWrite{}, keyDeletes: map[string]bool{},
-		created: map[string]*syntax.CreateTable{}, createdStreams: map[string]*syntax.CreateStream{}, droppedStreams: map[string]bool{}, createdConsumers: map[string]*syntax.CreateConsumer{}, ids: anyVolatile{},
+		created: map[string]*syntax.CreateTable{}, createdAlters: map[string][]*syntax.AlterTable{}, createdTypes: map[string]*syntax.CreateType{}, droppedTypes: map[string]bool{}, batchTypes: map[string]*catalog.NominalType{},
+		createdStreams: map[string]*syntax.CreateStream{}, droppedStreams: map[string]bool{}, createdConsumers: map[string]*syntax.CreateConsumer{}, ids: anyVolatile{},
 		numbers: map[string][]Value{}, counters: map[string]bool{}, entries: map[string]bool{},
 		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
 		expectedRowIDs: map[string]uint64{},
@@ -300,17 +312,91 @@ func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 	}
 }
 
+// resolveType resolves a nominal type name in the namespace public on the state
+// of the batch (including types created or dropped by earlier statements of b).
+func (b *batchRun) resolveType(name string) (*catalog.NominalType, bool) {
+	if nt, ok := b.batchTypes[name]; ok {
+		return nt, nt != nil
+	}
+	if b.droppedTypes[name] {
+		return nil, false
+	}
+	if id, ok := b.m.typeNames[name]; ok {
+		nt := b.m.types[id]
+		return nt, nt != nil
+	}
+	return nil, false
+}
+
+// hasTypeDependents reports whether any live table in b still references the
+// nominal type id in any column (directly or inside Nullable/Array/Struct/Map).
+func (b *batchRun) hasTypeDependents(id catalog.ObjectID) bool {
+	var uses func(t types.Type) bool
+	uses = func(t types.Type) bool {
+		//exhaustive:ignore
+		switch t.Kind() {
+		case types.Nominal:
+			return catalog.ObjectID(t.NominalTarget().ID) == id
+		case types.Array:
+			return uses(t.Elem())
+		case types.Map:
+			return uses(t.Key()) || uses(t.Value())
+		case types.Struct:
+			for _, f := range t.Fields() {
+				if uses(f.Type) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	checkTable := func(t *catalog.Table) bool {
+		for _, c := range t.Columns {
+			if uses(c.Type) {
+				return true
+			}
+		}
+		return false
+	}
+	for tid, t := range b.m.tables {
+		if b.dropped(t) {
+			continue
+		}
+		if a, altered := b.altered[tid]; altered {
+			if chTbl := b.ch.tables[tid]; chTbl != nil {
+				if checkTable(chTbl) {
+					return true
+				}
+				continue
+			}
+			// Fall back to shape if not in ch.tables.
+			_ = a
+		}
+		if checkTable(t) {
+			return true
+		}
+	}
+	for _, ct := range b.names {
+		if ct != nil && checkTable(ct) {
+			return true
+		}
+	}
+	return false
+}
+
 // queries returns the runner of the queries of a statement of the batch
 // with the parameters params, on the state of the batch before the
 // statement.
 func (b *batchRun) queries(params []Value) *queryRun {
-	return newQueryRun(func(name string) (*catalog.Table, []keyedRow, error) {
+	qr := newQueryRun(func(name string) (*catalog.Table, []keyedRow, error) {
 		t, err := b.table(name)
 		if err != nil {
 			return nil, nil, err
 		}
 		return t, b.rows(t), nil
 	}, evaluator{params: params, ids: b.ids, everyTenant: b.tenant == ""})
+	qr.resolveType = b.resolveType
+	return qr
 }
 
 // stream returns the Stream of the name on the state of the batch.
@@ -343,6 +429,15 @@ func (b *batchRun) table(name string) (*catalog.Table, error) {
 		}
 		return t, nil
 	}
+	if b.sharedLSN != 0 {
+		if v := b.m.version(name, b.sharedLSN); v.table != nil && v.table.Shared {
+			if b.sharedTables == nil {
+				b.sharedTables = map[catalog.ObjectID]*tableVersion{}
+			}
+			b.sharedTables[v.table.ID] = v
+			return v.table, nil
+		}
+	}
 	if id, ok := b.m.names[name]; ok {
 		if t := b.m.tables[id]; t != nil {
 			return t, nil
@@ -366,6 +461,9 @@ func (b *batchRun) rows(t *catalog.Table) []keyedRow { return b.rowsOf(t, b.tena
 // rowsOf returns the rows of t on the state of the batch that a statement
 // with the tenant ID tn sees, or with none when tn is "", as rows does.
 func (b *batchRun) rowsOf(t *catalog.Table, tn string) []keyedRow {
+	if v := b.sharedTables[t.ID]; v != nil {
+		return v.keyed("")
+	}
 	all := map[string][]Value{}
 	stored := b.m.rows[t.ID]
 	for _, key := range slices.Sorted(maps.Keys(stored)) {
@@ -643,6 +741,49 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			return nil, nil
 		}
 		return b.read(s, params)
+	case *syntax.CreateType:
+		name := s.Name.Name.Name
+		if _, ok := b.resolveType(name); ok {
+			if s.IfNotExists {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("a nominal type has the name %s", name)
+		}
+		if _, err := b.table(name); err == nil {
+			if s.IfNotExists {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("a table has the name %s", name)
+		}
+		id, ok := b.ch.typeNames[name]
+		if !ok || b.ch.types[id] == nil {
+			b.wrong = append(b.wrong, fmt.Sprintf("does not create the nominal type %s of its statement", name))
+			return nil, nil
+		}
+		b.batchTypes[name], b.createdTypes[name] = b.ch.types[id], s
+		delete(b.droppedTypes, name)
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
+		return nil, nil
+	case *syntax.DropType:
+		name := s.Name.Name.Name
+		nt, ok := b.resolveType(name)
+		switch {
+		case !ok && s.IfExists:
+			return nil, nil
+		case !ok:
+			return nil, fmt.Errorf("no nominal type has the name %s", name)
+		}
+		if _, created := b.createdTypes[name]; created {
+			return nil, fmt.Errorf("%w: a DROP TYPE of a type that the batch creates", errNotRun)
+		}
+		if b.hasTypeDependents(nt.ID) {
+			return nil, &failError{fails: failDependents, what: "the DROP TYPE of " + name}
+		}
+		b.droppedTypes[name] = true
+		b.batchTypes[name] = nil
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
+		b.keyDeletes[string(catalog.DescriptorKey(nt.ID))] = true
+		return nil, nil
 	case *syntax.CreateTable:
 		name := s.Name.Name.Name
 		if _, err := b.table(name); err == nil {
@@ -776,7 +917,7 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			if len(s.Returning) > 0 {
 				return nil, notRunForm("INSERT into an Append-Only table with RETURNING")
 			}
-			tuples, err := insertTuples(s, qr.ev)
+			tuples, err := insertTuples(t, s, qr.ev)
 			if err != nil {
 				return nil, err
 			}

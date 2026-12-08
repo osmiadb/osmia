@@ -26,10 +26,12 @@ import (
 type tableShape struct {
 	columns    []shapeColumn
 	maxColumn  catalog.ColumnID
+	maxLink    catalog.LinkID
 	pk         []catalog.ColumnID
 	tenant     catalog.ColumnID
 	timeIndex  catalog.ColumnID
 	appendOnly bool
+	shared     bool
 	// indexes are the indexes, uniques the names and the columns of
 	// the unique constraints, checks the names and the conditions of the
 	// CHECK constraints, and links the outgoing links, in the order of their IDs.
@@ -179,7 +181,7 @@ func (s *sigType) structAt(path []string) (*sigType, error) {
 
 // shapeOf returns the shape of the definition t.
 func shapeOf(t *catalog.Table) (*tableShape, error) {
-	s := &tableShape{maxColumn: t.MaxColumnID, pk: slices.Clone(t.PrimaryKey.Columns), tenant: t.TenantColumn, timeIndex: t.TimeIndexColumn, appendOnly: t.AppendOnly, ttl: t.TTLInterval.Micros()}
+	s := &tableShape{maxColumn: t.MaxColumnID, maxLink: t.MaxLinkID, pk: slices.Clone(t.PrimaryKey.Columns), tenant: t.TenantColumn, timeIndex: t.TimeIndexColumn, appendOnly: t.AppendOnly, shared: t.Shared, ttl: t.TTLInterval.Micros()}
 	for _, c := range t.Columns {
 		sc := shapeColumn{id: c.ID, name: c.Name, typ: sigOf(c.Type), maxField: c.MaxFieldID, autoinc: c.AutoIncrement}
 		if c.Default != nil {
@@ -225,6 +227,16 @@ func (s *tableShape) unlink(unlinked []catalog.IncomingTableLink) {
 	}
 }
 
+// link adds the links added to the links that point to s, keeping their order.
+func (s *tableShape) link(added []catalog.IncomingTableLink) {
+	for _, l := range added {
+		name := linkName(l)
+		if !slices.Contains(s.incoming, name) {
+			s.incoming = append(s.incoming, name)
+		}
+	}
+}
+
 // clone returns a copy of s that shares nothing with it.
 func (s *tableShape) clone() *tableShape {
 	out := *s
@@ -247,7 +259,7 @@ func (s *tableShape) clone() *tableShape {
 
 // lines returns the text of s, a line for each part.
 func (s *tableShape) lines() []string {
-	out := []string{fmt.Sprintf("append-only %t, primary key %v, tenant column %d, time index %d, TTL %d, highest column ID %d", s.appendOnly, s.pk, s.tenant, s.timeIndex, s.ttl, s.maxColumn)}
+	out := []string{fmt.Sprintf("append-only %t, shared %t, primary key %v, tenant column %d, time index %d, TTL %d, highest column ID %d, highest link ID %d", s.appendOnly, s.shared, s.pk, s.tenant, s.timeIndex, s.ttl, s.maxColumn, s.maxLink)}
 	for _, c := range s.columns {
 		out = append(out, fmt.Sprintf("column %d %s %s, highest field ID %d, DEFAULT %q, AS %q, AUTO_INCREMENT %t, value from before it %q", c.id, c.name, c.typ, c.maxField, c.def, c.gen, c.autoinc, c.origin))
 	}
@@ -292,18 +304,39 @@ func (s *tableShape) column(name string) (int, error) {
 // NOW(): the time of the DDL, which the checks cannot compute.
 const originNow = "NOW()"
 
+// isPKPrefix reports whether cols is a prefix of pk.
+func isPKPrefix(pk, cols []catalog.ColumnID) bool {
+	if len(cols) == 0 || len(cols) > len(pk) {
+		return false
+	}
+	for i, id := range cols {
+		if pk[i] != id {
+			return false
+		}
+	}
+	return true
+}
+
+// needsAutoIndex reports whether any link in sh requires an auto-maintained
+// bitmap index on colID (i.e. a non-PK-prefix link containing colID).
+func (sh *tableShape) needsAutoIndex(colID catalog.ColumnID) bool {
+	return slices.ContainsFunc(sh.links, func(l shapeLink) bool {
+		return len(l.cols) > 0 && slices.Contains(l.cols, colID) && !isPKPrefix(sh.pk, l.cols)
+	})
+}
+
 // alter applies the action of the ALTER TABLE statement s to s, as the rules
 // of the actions say. origin gives the text of the value of the rows from
 // before a column that ADD COLUMN adds with its definition and type, or
 // originNow. An action that the load does not send fails with errNotRun.
-func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef, types.Type) (string, error)) error {
+func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef, types.Type) (string, error), resolveType typeResolver, resolveTable func(string) (*catalog.Table, error)) error {
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterRenameTable:
 		return nil
 	case syntax.AlterAddColumn:
 		d := s.ColumnDef
-		typ, err := typeOf(d.Type)
+		typ, err := typeOfWith(d.Type, resolveType)
 		if err != nil {
 			return err
 		}
@@ -360,7 +393,7 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		if err != nil {
 			return err
 		}
-		typ, err := typeOf(s.Type)
+		typ, err := typeOfWith(s.Type, resolveType)
 		if err != nil {
 			return err
 		}
@@ -370,7 +403,7 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		sh.columns[i].typ = sigOf(typ)
 		return nil
 	case syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField:
-		return sh.alterField(s)
+		return sh.alterField(s, resolveType)
 	case syntax.AlterDropIndex:
 		i, err := sh.column(s.Column.Name)
 		if err != nil {
@@ -381,10 +414,36 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		if pos < 0 {
 			return fmt.Errorf("the column %s has no index", s.Column.Name)
 		}
-		if slices.ContainsFunc(sh.links, func(l shapeLink) bool { return len(l.cols) > 0 && l.cols[0] == id }) {
+		if sh.needsAutoIndex(id) {
 			sh.indexes[pos].explicit = false
 		} else {
 			sh.indexes = slices.Delete(sh.indexes, pos, pos+1)
+		}
+		return nil
+	case syntax.AlterAddLink:
+		if s.Link == nil || resolveTable == nil {
+			return notRunForm("ALTER TABLE ... ADD LINK without link definition")
+		}
+		target, err := resolveTable(s.Link.Target.Name.Name)
+		if err != nil {
+			return err
+		}
+		cols := make([]catalog.ColumnID, len(s.Link.Columns))
+		for k, colIdent := range s.Link.Columns {
+			i, err := sh.column(colIdent.Name)
+			if err != nil {
+				return err
+			}
+			cols[k] = sh.columns[i].id
+		}
+		sh.maxLink++
+		sh.links = append(sh.links, shapeLink{id: sh.maxLink, name: s.Link.Name.Name, cols: cols, target: target.ID})
+		if len(cols) > 0 && !isPKPrefix(sh.pk, cols) {
+			for _, cid := range cols {
+				if !slices.ContainsFunc(sh.indexes, func(ix shapeIndex) bool { return ix.col == cid }) {
+					sh.indexes = append(sh.indexes, shapeIndex{col: cid, explicit: false})
+				}
+			}
 		}
 		return nil
 	case syntax.AlterDropLink:
@@ -395,11 +454,9 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		}
 		dropped := sh.links[pos]
 		sh.links = slices.Delete(sh.links, pos, pos+1)
-		if len(dropped.cols) > 0 {
-			first := dropped.cols[0]
-			shared := slices.ContainsFunc(sh.links, func(l shapeLink) bool { return len(l.cols) > 0 && l.cols[0] == first })
-			if !shared {
-				sh.indexes = slices.DeleteFunc(sh.indexes, func(ix shapeIndex) bool { return !ix.explicit && ix.col == first })
+		for _, cid := range dropped.cols {
+			if !sh.needsAutoIndex(cid) {
+				sh.indexes = slices.DeleteFunc(sh.indexes, func(ix shapeIndex) bool { return !ix.explicit && ix.col == cid })
 			}
 		}
 		return nil
@@ -433,7 +490,7 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 // alterField applies ADD FIELD, RENAME FIELD, or DROP FIELD of s to the
 // type of its column. A field that ADD FIELD adds takes the ID after the
 // highest field ID of the column, which only grows.
-func (sh *tableShape) alterField(s *syntax.AlterTable) error {
+func (sh *tableShape) alterField(s *syntax.AlterTable, resolveType typeResolver) error {
 	i, err := sh.column(s.Column.Name)
 	if err != nil {
 		return err
@@ -458,7 +515,7 @@ func (sh *tableShape) alterField(s *syntax.AlterTable) error {
 		if at >= 0 {
 			return fmt.Errorf("the Struct has a field %s", last)
 		}
-		typ, err := typeOf(s.Type)
+		typ, err := typeOfWith(s.Type, resolveType)
 		if err != nil {
 			return err
 		}

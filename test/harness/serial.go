@@ -455,6 +455,18 @@ func CheckSerialState(state, serial Model) []Violation {
 			vs = append(vs, serialViolation("the Append-Only table %s has other columnar rows in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", ta.columnarRows, "the serial run", tb.columnarRows)))
 		}
 	}
+	for _, name := range unionKeys(a.types, b.types) {
+		da, inRun := a.types[name]
+		db, inSerial := b.types[name]
+		switch {
+		case !inSerial:
+			vs = append(vs, serialViolation("the state of the run has the nominal type %s, and the state after the serial run does not", name))
+		case !inRun:
+			vs = append(vs, serialViolation("the state after the serial run has the nominal type %s, and the state of the run does not", name))
+		case da != db:
+			vs = append(vs, serialViolation("the nominal type %s has another definition in the state of the run than in the state after the serial run", name))
+		}
+	}
 	for _, name := range unionKeys(a.streams, b.streams) {
 		da, inRun := a.streams[name]
 		db, inSerial := b.streams[name]
@@ -509,6 +521,27 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 			commits = append(commits, lsn)
 		}
 	}
+	commits = c.reorderSharedCommits(commits)
+	posAfter := func(lsn logentry.LSN) int {
+		if len(c.sharedLinearize) == 0 {
+			return sort.Search(len(commits), func(k int) bool { return commits[k] > lsn })
+		}
+		if lsn == 0 {
+			return 0
+		}
+		for k, clsn := range commits {
+			if clsn == lsn {
+				return k + 1
+			}
+		}
+		p := 0
+		for k, clsn := range commits {
+			if clsn <= lsn {
+				p = k + 1
+			}
+		}
+		return p
+	}
 	// reads[p] holds the steps of the batches that only read, which the
 	// serial run sends after the batches of the first p commits.
 	reads := make([][]SerialStep, len(commits)+1)
@@ -525,13 +558,13 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 			return nil, fmt.Errorf("operation %d is a transaction without a marker that does not only read", op.ID)
 		}
 		lower, upper, _ := c.window(i, done)
-		last := -1
+		seenPos := map[int]bool{}
 		for _, lsn := range c.model.changes(obs, lower, upper) {
-			p := sort.Search(len(commits), func(k int) bool { return commits[k] > lsn })
-			if p == last {
+			p := posAfter(lsn)
+			if seenPos[p] {
 				continue
 			}
-			last = p
+			seenPos[p] = true
 			reads[p] = append(reads[p], SerialStep{Op: op.ID, State: lsn})
 		}
 	}

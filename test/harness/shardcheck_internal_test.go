@@ -90,6 +90,87 @@ func TestCheckCatalogSyncAllowsUnknownDropCommittedAfterCreate(t *testing.T) {
 	})
 }
 
+func TestCheckCatalogSyncHandlesReplayedKeyedCreateTable(t *testing.T) {
+	const (
+		createSQL = "CREATE TABLE d0 (k INT64, PRIMARY KEY (k))"
+		dropSQL   = "DROP TABLE d0"
+		selectSQL = "SELECT * FROM d0"
+		key       = "ddl-10"
+	)
+
+	makeKeyedDDL := func(id int, sql, k string, outcome Outcome, replayedResp bool, invoked, ended int) Op {
+		var res *Response
+		if outcome == OK {
+			res = &Response{Replayed: replayedResp}
+		}
+		return Op{
+			ID: id,
+			Request: &Request{
+				Method: MethodExecuteTx,
+				Life:   0,
+				Key:    k,
+				Steps:  []Step{{SQL: sql}},
+			},
+			Outcome:  outcome,
+			Response: res,
+			Invoked:  invoked,
+			Ended:    ended,
+		}
+	}
+
+	makeNotFoundSelect := func(id, invoked, ended int) Op {
+		return Op{
+			ID: id,
+			Request: &Request{
+				Method: MethodQuery,
+				Life:   0,
+				Steps:  []Step{{SQL: selectSQL}},
+			},
+			Outcome: Fail,
+			Reason:  reasons.ObjectNotFound.Reason(),
+			Error:   "the table d0 does not exist",
+			Invoked: invoked,
+			Ended:   ended,
+		}
+	}
+
+	t.Run("ok create then drop then replayed create allows OBJECT_NOT_FOUND", func(t *testing.T) {
+		ops := []Op{
+			makeKeyedDDL(0, createSQL, key, OK, false, 0, 1),
+			makeKeyedDDL(1, dropSQL, "", OK, false, 2, 3),
+			makeKeyedDDL(2, createSQL, key, OK, true, 4, 5),
+			makeNotFoundSelect(3, 6, 7),
+		}
+		if vs := CheckCatalogSync(nil, ops); len(vs) != 0 {
+			t.Fatalf("got %d violations %v, want 0", len(vs), vs)
+		}
+	})
+
+	t.Run("unknown create then drop then replayed create allows OBJECT_NOT_FOUND", func(t *testing.T) {
+		ops := []Op{
+			makeKeyedDDL(0, createSQL, key, Unknown, false, 0, 1),
+			makeKeyedDDL(1, dropSQL, "", OK, false, 2, 3),
+			makeKeyedDDL(2, createSQL, key, OK, true, 4, 5),
+			makeNotFoundSelect(3, 6, 7),
+		}
+		if vs := CheckCatalogSync(nil, ops); len(vs) != 0 {
+			t.Fatalf("got %d violations %v, want 0", len(vs), vs)
+		}
+	})
+
+	t.Run("unknown create confirmed by replay without drop reports SH-3", func(t *testing.T) {
+		ops := []Op{
+			makeKeyedDDL(0, createSQL, key, Unknown, false, 0, 1),
+			makeKeyedDDL(1, createSQL, key, OK, true, 2, 3),
+			makeNotFoundSelect(2, 4, 5),
+		}
+		vs := CheckCatalogSync(nil, ops)
+		if len(vs) != 1 || vs[0].Invariant != "SH-3" {
+			t.Fatalf("got violations %v, want 1 SH-3 violation", vs)
+		}
+	})
+}
+
 func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{

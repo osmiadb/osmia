@@ -778,6 +778,54 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 	}
 
 	// Visibility check against client request history.
+	type ddlKeyID struct {
+		life        int
+		tenant, key string
+	}
+	hasDirectOK := map[ddlKeyID]bool{}
+	earliestInvoked := map[ddlKeyID]int{}
+	replayEnds := map[ddlKeyID][]int{}
+	for _, op := range ops {
+		if op.Request == nil || op.Request.Method != MethodExecuteTx || op.Request.Key == "" || op.Request.isKeyReuseProbe() {
+			continue
+		}
+		k := ddlKeyID{life: op.Request.Life, tenant: op.Request.Tenant, key: op.Request.Key}
+		if replayed(op) {
+			if op.Outcome == OK && op.Ended >= 0 {
+				replayEnds[k] = append(replayEnds[k], op.Ended)
+			}
+			continue
+		}
+		if prev, ok := earliestInvoked[k]; !ok || op.Invoked < prev {
+			earliestInvoked[k] = op.Invoked
+		}
+		if op.Outcome == OK {
+			hasDirectOK[k] = true
+		}
+	}
+	confirmedCreateSpan := func(op Op) (invoked, ended int, ok bool) {
+		if op.Outcome == OK {
+			return op.Invoked, op.Ended, true
+		}
+		if op.Outcome != Unknown || op.Request.Key == "" || op.Request.isKeyReuseProbe() {
+			return op.Invoked, op.Ended, false
+		}
+		k := ddlKeyID{life: op.Request.Life, tenant: op.Request.Tenant, key: op.Request.Key}
+		if hasDirectOK[k] {
+			return op.Invoked, op.Ended, false
+		}
+		start := earliestInvoked[k]
+		bestEnd := -1
+		for _, repEnd := range replayEnds[k] {
+			if repEnd >= start && (bestEnd < 0 || repEnd < bestEnd) {
+				bestEnd = repEnd
+			}
+		}
+		if bestEnd < 0 {
+			return op.Invoked, op.Ended, false
+		}
+		return start, bestEnd, true
+	}
 	type ddlEvent struct {
 		table   string
 		life    int
@@ -789,7 +837,7 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 	}
 	var ddls []ddlEvent
 	for _, op := range ops {
-		if op.Request == nil || op.Request.Method != MethodExecuteTx {
+		if op.Request == nil || op.Request.Method != MethodExecuteTx || replayed(op) {
 			continue
 		}
 		for _, st := range op.Request.Steps {
@@ -800,12 +848,13 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 			switch s := p.Statement.(type) {
 			case *syntax.CreateTable:
 				if s.Name != nil && s.Name.Name != nil {
+					invoked, ended, ok := confirmedCreateSpan(op)
 					ddls = append(ddls, ddlEvent{
 						table:   s.Name.Name.Name,
 						life:    op.Request.Life,
-						invoked: op.Invoked,
-						ended:   op.Ended,
-						ok:      op.Outcome == OK,
+						invoked: invoked,
+						ended:   ended,
+						ok:      ok,
 					})
 				}
 			case *syntax.DropTable:
@@ -824,6 +873,7 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 				// RENAME TO takes the old name away, as a drop does, and
 				// gives the table the new name, as a create does.
 				if s.Action == syntax.AlterRenameTable && s.Name != nil && s.Name.Name != nil && s.NewName != nil {
+					invoked, ended, ok := confirmedCreateSpan(op)
 					ddls = append(ddls, ddlEvent{
 						table:   s.Name.Name.Name,
 						life:    op.Request.Life,
@@ -835,9 +885,9 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 					}, ddlEvent{
 						table:   s.NewName.Name,
 						life:    op.Request.Life,
-						invoked: op.Invoked,
-						ended:   op.Ended,
-						ok:      op.Outcome == OK,
+						invoked: invoked,
+						ended:   ended,
+						ok:      ok,
 					})
 				}
 			}

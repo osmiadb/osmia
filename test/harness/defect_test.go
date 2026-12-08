@@ -584,6 +584,48 @@ func TestRunFaultsReportsSyncFromDiffSkipsDroppedSpans(t *testing.T) {
 	runDefectOf(t, "sync_from_diff_skips_dropped_spans", ofInvariant("SH-3"), harness.Size{CrashPoints: 1}, "batches on a server")
 }
 
+// The defects of SEEK and REDRIVE run the clock jumps of a server too. Each
+// load SEEKs c_fan and REDRIVEs the DLQs of the Consumers while their workers
+// take and settle events, and one worker of c_fan REDRIVEs the DLQ of a
+// tenant whose events it TERMed (consumerload.go, consumerworker.go).
+
+// ofViolation returns the kind of the violations of the invariant whose
+// message holds part, so that a test with a defect names the check that
+// reports it.
+func ofViolation(invariant, part string) violationKind {
+	return violationKind{name: invariant + " that says " + part, is: func(v harness.Violation) bool {
+		return v.Invariant == invariant && strings.Contains(v.Message, part)
+	}}
+}
+
+// TestRunFaultsReportsASettlementOfAReceiptFromBeforeASeek runs clock jumps
+// with a defect of the Adjudicator: a SEEK keeps the events in process of its
+// tenant, and the epoch of the SEEKs that their receipts name. The workers of
+// c_fan keep some deliveries while a SEEK of their tenant commits, and
+// settle them later, and the check of the Consumers reports EV-4 for the
+// settlement of a delivery that started before the SEEK. The defect is not
+// ack_after_expiry: that settlement is before the deadline of its delivery.
+func TestRunFaultsReportsASettlementOfAReceiptFromBeforeASeek(t *testing.T) {
+	runDefectOf(t, "seek_accepts_stale_receipt", ofViolation("EV-4", "before the SEEK of its tenant at LSN"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}
+
+// TestRunFaultsReportsASeekThatGivesTheEventsOfTheDLQ runs clock jumps with a
+// defect of the Adjudicator: a SEEK gives the events in the DLQ of c_fan
+// again. The workers of c_fan TERM events of cw.term, which stay in the DLQ,
+// and the check of the Consumers reports EV-3 for an event in the DLQ that
+// waits for a delivery too.
+func TestRunFaultsReportsASeekThatGivesTheEventsOfTheDLQ(t *testing.T) {
+	runDefectOf(t, "seek_requeues_dlq_events", ofViolation("EV-3", "too, with no REDRIVE"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}
+
+// TestRunFaultsReportsARedriveThatKeepsTheRedriveCount runs clock jumps with
+// a defect of the Adjudicator: a REDRIVE moves an event back with the
+// redrive_count that it had in the DLQ. The check of the Consumers reports
+// EV-1 for the event that a committed REDRIVE moves.
+func TestRunFaultsReportsARedriveThatKeepsTheRedriveCount(t *testing.T) {
+	runDefectOf(t, "redrive_keeps_redrive_count", ofViolation("EV-1", "of a REDRIVE moves the event"), harness.Size{ClockJumps: 6}, serverClockJumps)
+}
+
 // TestRunFaultsReportsConsumerColdStartIgnoresInflight runs server crash points
 // with a defect of consumerTransitions that ignores cold-start in-flight
 // deliveries (!st.Loaded && ShardInflightCount > 0). At crash boundaries where

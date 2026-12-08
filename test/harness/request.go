@@ -68,6 +68,10 @@ type Request struct {
 	// percentile over the 64 MiB statement_memory limit, expecting
 	// SIZE_LIMIT_EXCEEDED with limit=statement_memory.
 	PercentileProbe bool `json:"percentile_probe,omitempty"`
+	// RedriveProbe says that the batch REDRIVEs the events of a DLQ after
+	// writes just under the limit of the writes of a transaction, expecting
+	// TX_TOO_LARGE with limit=writes.
+	RedriveProbe bool `json:"redrive_probe,omitempty"`
 	// Steps are the statements of a batch, the one statement of a Query, or
 	// the statements that a Transaction sent. A Transaction decides each
 	// statement after the results of the statements before it, so the start

@@ -283,7 +283,7 @@ func TestTheChecksOfTheConsumersReportADeliveryAfterItsACK(t *testing.T) {
 	h.entry(-1, h.pending("a", 1, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 	h.entry(-1, h.delInflight("a", 1))
-	h.entry(-1, h.inflight("a", 1, "", 2, 12, h.now+1e6, false))
+	h.entry(-1, h.inflight("a", 1, "", 1, 12, h.now+1e6, false))
 	expectOnly(t, h.violations(), "EV-3", "for the Consumer again")
 }
 
@@ -498,7 +498,8 @@ func TestTheChecksOfTheConsumersTakeTheEventsThatEnterTheDLQTogether(t *testing.
 		return logentry.TablePut{Key: put.Key, Value: keyspace.EncodeConsumerInflight(f)}
 	}
 	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
-	h.entry(-1, h.delPending("a", 1), big(h.inflight("a", 1, "", 3, 11, h.now+1e6, false)), h.delPending("a", 2), big(h.inflight("a", 2, "", 1, 12, h.now+5e6, false)))
+	h.entry(-1, h.delPending("a", 1), big(h.inflight("a", 1, "", 2, 10, h.now, true)))
+	h.entry(-1, big(h.inflight("a", 1, "", 3, 11, h.now+1e6, false)), h.delPending("a", 2), big(h.inflight("a", 2, "", 1, 12, h.now+5e6, false)))
 	h.now += 2e6
 	h.entry(-1, h.delInflight("a", 1), h.delInflight("a", 2), h.dlq("a", 2, 600<<10, keyspace.DeadLetterTerm))
 	if vs := h.violations(); len(vs) > 0 {
@@ -572,7 +573,7 @@ func TestTheChecksOfTheConsumersReportADeliveryAfterTheDLQDeletedTheEvent(t *tes
 		t.Fatal(err)
 	}
 	h.entry(-1, logentry.TableDelete{Key: k})
-	h.entry(-1, h.inflight("a", 2, "", 3, 31, h.now+1e6, false))
+	h.entry(-1, h.inflight("a", 2, "", 1, 31, h.now+1e6, false))
 	expectOnly(t, h.violations(), "EV-3", "went to the DLQ of the Consumer c_test")
 }
 
@@ -745,5 +746,324 @@ func TestTheScenesOfTheConsumersCountAKillWhileADeliveryIsInProcess(t *testing.T
 	h.delivered("a", 3, "", 1, 13)
 	if n := countLifeConsumerScenes(h.c, lifeEnds{killed: []int{0}})[SceneKillAfterDelivery]; n != 1 {
 		t.Errorf("the kill has %d scenes of %s, want 1", n, SceneKillAfterDelivery)
+	}
+}
+
+// The tests below check the checks of REDRIVE, of the deletes from a DLQ,
+// and of SEEK. The batches of their statements are the operations of the
+// history, in the order of their IDs.
+
+// dlqOp returns operation id: a committed batch of the tenant tn with the
+// statement sql, whose result counts count.
+func dlqOp(id int, tn, sql string, count uint64) Op {
+	return Op{
+		ID: id, Request: &Request{Method: MethodExecuteTx, Tenant: tn, Steps: []Step{{SQL: sql}}}, Outcome: OK,
+		Response: &Response{Results: []StepResult{{Count: count}}},
+	}
+}
+
+// delDLQ returns the delete of the event n of the tenant tn from the DLQ,
+// which it entered at deadAt.
+func (h *consumerHistory) delDLQ(tn string, n byte, deadAt int64) logentry.TableDelete {
+	h.t.Helper()
+	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest(tn), deadAt, consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TableDelete{Key: k}
+}
+
+// redriven returns the write of the event n of the tenant tn that a REDRIVE
+// moved back from the DLQ, at the place of the queue at, gen, with the
+// redrive_count count.
+func (h *consumerHistory) redriven(tn string, n byte, at int64, gen, count uint64) logentry.TablePut {
+	h.t.Helper()
+	ev := testEvent(n, "")
+	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), keyspace.ConsumerQueuePos{QueuedAt: at, Gen: gen, Seq: ev.Seq}, consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, RedriveCount: count, FromRedrive: true})}
+}
+
+// delRedriven returns the delete of the key of redriven.
+func (h *consumerHistory) delRedriven(tn string, n byte, at int64, gen uint64) logentry.TableDelete {
+	return logentry.TableDelete{Key: h.redriven(tn, n, at, gen, 0).Key}
+}
+
+// inflightWith returns the write of the record f of the event n of the
+// tenant tn in process, as inflight does, with f its record.
+func (h *consumerHistory) inflightWith(tn string, n byte, f keyspace.ConsumerInflight) logentry.TablePut {
+	h.t.Helper()
+	h.streamEvent(tn, n, "")
+	k, err := keyspace.ConsumerInflightKey(testConsumer, tenantOfTest(tn), consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	f.Event, f.AckWaitMicros = testEvent(n, ""), 1e6
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerInflight(f)}
+}
+
+// stats returns the write of the counts of the tenant tn with the SEEK epoch
+// epoch.
+func (h *consumerHistory) stats(tn string, epoch uint64) logentry.TablePut {
+	h.t.Helper()
+	k, err := keyspace.ConsumerTenantStatsKey(testConsumer, tenantOfTest(tn))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: epoch})}
+}
+
+// redriveRules is keepRules after which a REDRIVE (operation 0) moves the
+// event 2 back from the DLQ, and a delivery with the redrive_count 1 takes
+// it.
+func redriveRules(t *testing.T, redrive Op) *consumerHistory {
+	h := newConsumerHistory(t, redrive)
+	keep := keepRules(t)
+	h.c.consumes, h.c.consumers, h.c.streams, h.lsn, h.now = keep.c.consumes, keep.c.consumers, keep.c.streams, keep.lsn, keep.now
+	for l := logentry.LSN(1); l <= h.lsn; l++ {
+		h.c.shardOf[l], h.c.leaderTime[l] = shardA, keep.c.leaderTime[l]
+	}
+	return h
+}
+
+func TestTheChecksOfTheConsumersTakeARedriveAndTheDeliveryAfterIt(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test WHERE type = 't' LIMIT 1", 1))
+	dead := h.now
+	h.now++
+	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
+	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{DueAt: h.now + 1e6, Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
+	d := h.delivered("a", 2, "", 1, 21)
+	d.RedriveCount = 1
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for a REDRIVE and the delivery after it", vs)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportARedriveThatKeepsTheRedriveCount(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	dead := h.now
+	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 0))
+	expectOnly(t, h.violations(), "EV-1", "of a REDRIVE moves the event e2.0 back from the DLQ of the Consumer c_test with the redrive_count 0")
+}
+
+func TestTheChecksOfTheConsumersReportADeliveryThatLosesTheRedriveCount(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	dead := h.now
+	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
+	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{DueAt: h.now + 1e6, Token: 21, DeliverCount: 1, FromRedrive: true}))
+	expectOnly(t, h.violations(), "EV-1", "with the redrive_count 0, and the event had 1 while it waited")
+}
+
+func TestTheChecksOfTheConsumersReportAnEventThatLeavesTheDLQWithNoRedrive(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "SELECT 1", 0))
+	dead := h.now
+	h.entry(-1, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
+	expectOnly(t, h.violations(), "EV-3", "in the DLQ of the Consumer c_test, waiting for a delivery with no REDRIVE")
+}
+
+func TestTheChecksOfTheConsumersReportARedriveWithAnotherCount(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 2))
+	dead := h.now
+	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
+	expectOnly(t, h.violations(), "TX-3", "takes 1 events from the DLQ, and the statement returned the count 2")
+}
+
+// A REDRIVE with LIMIT 1 moves the oldest event of the DLQ that it selects.
+func TestTheChecksOfTheConsumersReportARedriveThatSkipsTheOldestEvent(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test WHERE type = 't' LIMIT 1", 1))
+	h.now++
+	h.entry(-1, h.dlq("a", 3, 100, keyspace.DeadLetterTerm))
+	newer := h.now
+	h.now++
+	h.entry(0, h.delDLQ("a", 3, newer), h.redriven("a", 3, h.now, 1, 1))
+	expectOnly(t, h.violations(), "TX-3", "leaves the event e2.0 in the DLQ, which it selects")
+}
+
+// A REDRIVE puts its events after each event that waits: an event that
+// waits before them breaks the order of the queue.
+func TestTheChecksOfTheConsumersReportARedriveBeforeAWaitingEvent(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	h.entry(-1, h.pending("a", 5, ""))
+	dead := h.now - 0
+	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, 0, 1, 1))
+	expectOnly(t, h.violations(), "EV-6", "puts the event e2.0 before the event e5.0, which waited before it")
+}
+
+// The queue orders an event that a REDRIVE moved back by the place that the
+// REDRIVE gave it, not by its visible_at: an event that became visible
+// after it, but waited before the REDRIVE, goes first.
+func TestTheChecksOfTheConsumersReportARedrivenEventDeliveredBeforeAnOlderPlace(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	h.entry(-1, h.pending("a", 5, ""))
+	dead := h.now
+	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
+	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{DueAt: h.now + 1e6, Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
+	expectOnly(t, h.violations(), "EV-5", "delivers the event e2.0 of the tenant a to the Consumer c_test first, and the older event e5.0 waits")
+}
+
+// A delete from the DLQ takes its event out of the state of the Consumer,
+// and only a SEEK of its tenant gives it again.
+func TestTheChecksOfTheConsumersTakeAnEventThatASeekGivesAfterADeleteFromTheDLQ(t *testing.T) {
+	ops := []Op{
+		dlqOp(0, "a", "DELETE FROM dead_letters(c_test) WHERE dead_letter_reason = 'TERM'", 1),
+		dlqOp(1, "a", "SEEK CONSUMER c_test TO EARLIEST", 0),
+	}
+	for _, seek := range []bool{true, false} {
+		h := redriveRules(t, ops[0])
+		h.c.ops, h.c.statements = append(h.c.ops, ops[1]), append(h.c.statements, h.c.statements[0])
+		p, err := syntax.Parse(ops[1].Request.Steps[0].SQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.c.statements[1] = []syntax.Statement{p.Statement}
+		dead := h.now
+		h.entry(0, h.delDLQ("a", 2, dead))
+		op := -1
+		if seek {
+			op = 1
+		}
+		h.entry(op, h.stats("a", 1), h.pending("a", 2, ""))
+		vs := h.violations()
+		if seek && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for an event that a SEEK gives again after a delete from the DLQ", vs)
+		}
+		if !seek {
+			expectOnly(t, vs, "EV-3", "again with no REDRIVE, and with no SEEK of its tenant after it left the DLQ")
+		}
+		h.c.countConsumerScenes()
+		if n := h.c.scenes[SceneDLQLimitDeleted]; n != 0 {
+			t.Errorf("the delete from the DLQ counts %d scenes of %s, want 0", n, SceneDLQLimitDeleted)
+		}
+	}
+}
+
+// seekHistory returns a history whose operation 0 is a SEEK of the tenant a
+// with the statement sql, after the event 1 was delivered and ACKed.
+func seekHistory(t *testing.T, sql string) *consumerHistory {
+	h := newConsumerHistory(t, dlqOp(0, "a", sql, 0))
+	h.settled(h.receiptOf("a", 1, 11), SettleAck)
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.entry(-1, h.delInflight("a", 1))
+	return h
+}
+
+func TestTheChecksOfTheConsumersTakeAnAckedEventThatASeekGivesAgain(t *testing.T) {
+	h := seekHistory(t, "SEEK CONSUMER c_test TO EARLIEST")
+	span, err := keyspace.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.entry(0, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}, h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 21, h.now+1e6, false))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for an event that a SEEK gives again after its ACK", vs)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportASeekThatGivesAnEventBeforeItsPlace(t *testing.T) {
+	h := seekHistory(t, "SEEK CONSUMER c_test TO SEQ 2")
+	h.entry(0, h.stats("a", 1), h.pending("a", 1, ""))
+	expectOnly(t, h.violations(), "EV-3", "the SEEK TO SEQ 2 of its tenant at LSN 4 does not take it")
+}
+
+func TestTheChecksOfTheConsumersReportASeekThatGivesAnEventOfTheDLQ(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
+	h.entry(0, h.stats("a", 1), h.pending("a", 2, ""))
+	expectOnly(t, h.violations(), "EV-3", "is in the DLQ of the Consumer c_test and waiting for a delivery too, with no REDRIVE")
+}
+
+// A SEEK ends the deliveries of its tenant: a settlement of a delivery from
+// before it breaks EV-4, and a settlement that fails with RECEIPT_INVALID
+// counts the scene.
+func TestTheChecksOfTheConsumersReportASettlementOfADeliveryFromBeforeASeek(t *testing.T) {
+	h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO LATEST", 0))
+	h.settled(h.receiptOf("a", 1, 11), SettleAck)
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.entry(0, h.stats("a", 1))
+	h.entry(-1, h.delInflight("a", 1))
+	expectOnly(t, h.violations(), "EV-4", "the delivery started at LSN 2, before the SEEK of its tenant at LSN 3")
+}
+
+func TestTheScenesOfTheConsumersCountASettlementThatASeekRejected(t *testing.T) {
+	h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO LATEST", 0))
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	span, err := keyspace.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.entry(0, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}, h.stats("a", 1))
+	h.c.consumes = append(h.c.consumes, ConsumeRecord{Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
+		Actions: []Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: SettleAck}}, Outcome: OK, Reasons: []string{"RECEIPT_INVALID"},
+	}})
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for a SEEK that ends a delivery", vs)
+	}
+	h.c.countConsumerScenes()
+	if n := h.c.scenes[SceneSeekStaleSettleRejected]; n != 1 {
+		t.Errorf("the record has %d scenes of %s, want 1", n, SceneSeekStaleSettleRejected)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportAReceiptOfAnotherSeekEpoch(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.entry(-1, h.pending("a", 1, ""), h.stats("a", 1))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false), h.stats("a", 1))
+	h.delivered("a", 1, "", 1, 11)
+	expectOnly(t, h.violations(), "EV-4", "whose receipt names the SEEK epoch 0 of its tenant, and the tenant had the epoch 1")
+}
+
+func TestTheChecksOfTheConsumersReportARedeliveryThatSkipsADeliverCount(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.now += 2e6
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now-1e6, true))
+	h.entry(-1, h.inflight("a", 1, "", 3, 12, h.now+1e6, false))
+	expectOnly(t, h.violations(), "EV-1", "again with the deliver_count 3 and the redrive_count 0, after the delivery 1")
+}
+
+// A REDRIVE that moves events while the Consumer has an event in delivery
+// counts the scene.
+func TestTheScenesOfTheConsumersCountARedriveWhileDelivering(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	h.entry(-1, h.pending("b", 5, ""))
+	h.entry(-1, h.delPending("b", 5), h.inflight("b", 5, "", 1, 51, h.now+1e6, false))
+	dead := h.now
+	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v", vs)
+	}
+	if n := h.c.consumers.scenes[SceneRedriveWhileDelivering]; n != 1 {
+		t.Errorf("the history has %d scenes of %s, want 1", n, SceneRedriveWhileDelivering)
+	}
+}
+
+// A probe of the REDRIVE near the limit of the writes that failed with
+// TX_TOO_LARGE counts the scene once the REDRIVEs with a LIMIT after it
+// moved events, and then none.
+func TestTheScenesOfTheConsumersCountTheRedrivesWithALimitAfterAProbe(t *testing.T) {
+	probe := dlqOp(0, "a", "REDRIVE CONSUMER c_test", 0)
+	probe.Request.RedriveProbe, probe.Outcome, probe.Reason, probe.ErrorLimit, probe.Response = true, Fail, "TX_TOO_LARGE", "writes", nil
+	for _, tc := range []struct {
+		counts []uint64
+		want   uint64
+	}{
+		{[]uint64{2, 1, 0}, 1},
+		{[]uint64{0}, 0},
+		{[]uint64{2, 2}, 0},
+	} {
+		ops := []Op{probe}
+		for k, n := range tc.counts {
+			ops = append(ops, dlqOp(k+1, "a", "REDRIVE CONSUMER c_test LIMIT 2", n))
+		}
+		h := newConsumerHistory(t, ops...)
+		if got := h.c.redriveDrains(); got != tc.want {
+			t.Errorf("the REDRIVEs with the counts %v after the probe count %d scenes, want %d", tc.counts, got, tc.want)
+		}
 	}
 }

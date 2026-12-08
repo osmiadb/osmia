@@ -69,6 +69,12 @@ const (
 //     the next decision starts at the same tenant.
 //   - defectIgnoresDLQMaxSize: the DLQ deletes no event for its
 //     dead_letter_max_size.
+//   - defectSeekKeepsReceipts: a SEEK forgets only the events of its tenant
+//     that wait for a delivery: the events in process keep their state, and
+//     the tenant keeps the epoch that their receipts name.
+//   - defectSeekRequeuesDLQ: a SEEK gives the events in the DLQ again.
+//   - defectRedriveKeepsCount: a REDRIVE moves an event back with the
+//     redrive_count that it had in the DLQ.
 const (
 	defectAckAfterExpiry      = "ack_after_expiry"
 	defectCapBlocksRedelivery = "cap_blocks_redelivery"
@@ -79,6 +85,9 @@ const (
 	defectIgnoresMaxInflight  = "consumer_ignores_max_inflight"
 	defectStarvesTenants      = "consumer_starves_other_tenants"
 	defectIgnoresDLQMaxSize   = "consumer_ignores_dlq_max_size"
+	defectSeekKeepsReceipts   = "seek_accepts_stale_receipt"
+	defectSeekRequeuesDLQ     = "seek_requeues_dlq_events"
+	defectRedriveKeepsCount   = "redrive_keeps_redrive_count"
 )
 
 // consumerDefect reports whether the defect name of the test-only build is
@@ -2447,6 +2456,9 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) {
 		p := keyspace.ConsumerPending{
 			Event: d.Event, RedriveCount: d.RedriveCount + 1, FromRedrive: true, HasLastError: d.HasLastError, LastError: d.LastError,
 		}
+		if consumerDefect(defectRedriveKeepsCount) {
+			p.RedriveCount = d.RedriveCount
+		}
 		if !r.queue(c, t, op.Items[i].EventID, pos, p) {
 			return
 		}
@@ -2584,7 +2596,9 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 		return nil
 	}
 	st := &t.stats
-	st.SeekEpoch++
+	if !consumerDefect(defectSeekKeepsReceipts) {
+		st.SeekEpoch++
+	}
 	st.SeekFloor, st.SeekFloorAt, st.SeekFloorSeq = keyspace.SeekFloorNone, 0, 0
 	st.HasSeekBackfill, st.SeekBackfillAt, st.SeekBackfillSeq, st.SeekBackfillUntil = true, math.MinInt64, 0, r.now
 	switch op.To {
@@ -2649,6 +2663,9 @@ func (r *streamRun) delSeekKey(c *runConsumer, t *runCTenant) bool {
 // the Stream no longer holds, is not deleted here: it is below the lowest
 // positions that hold it, and leaves with the other dead positions.
 func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
+	if consumerDefect(defectSeekKeepsReceipts) {
+		return r.forgetQueue(c, t)
+	}
 	span, err := keyspace.ConsumerTransientSpan(c.id, t.tenant)
 	if err != nil {
 		r.err = err
@@ -2682,6 +2699,30 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 	part := string(t.part)
 	c.truncated[part], c.skips[part], c.touched[part], c.notify = true, nil, true, true
 	c.timers = slices.DeleteFunc(c.timers, func(op timerOp) bool { return op.t != nil && op.t.part == part })
+	return true
+}
+
+// forgetQueue deletes only the events of t, a tenant of c, that wait for a
+// delivery, as a SEEK with defectSeekKeepsReceipts does: the events in
+// process keep their state and their deadlines.
+func (r *streamRun) forgetQueue(c *runConsumer, t *runCTenant) bool {
+	span, err := keyspace.ConsumerPendingSpan(c.id, t.tenant)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	for _, k := range slices.Sorted(maps.Keys(r.diff)) {
+		if span.Contains([]byte(k)) {
+			delete(r.diff, k)
+		}
+	}
+	t.pending.truncate()
+	t.scan = nil
+	r.truncated = append(r.truncated, span)
+	r.writes = append(r.writes, commitrequest.Range{Lower: span.Start, Upper: span.End})
+	t.stats.LagCount, t.stats.OldestPendingAt = 0, 0
+	part := string(t.part)
+	c.skips[part], c.touched[part], c.notify = nil, true, true
 	return true
 }
 
@@ -2760,7 +2801,18 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 				_, inDLQ, ok1 := r.lookup(dlq)
 				_, skipped, ok2 := r.lookup(skip)
 				missing = missing || !ok1 || !ok2
-				x.take = !inDLQ && !skipped
+				x.take = (!inDLQ || consumerDefect(defectSeekRequeuesDLQ)) && !skipped
+				if consumerDefect(defectSeekKeepsReceipts) {
+					// The events in process kept their state.
+					inflight, err := keyspace.ConsumerInflightKey(c.id, t.tenant, v.EventID)
+					if err != nil {
+						r.err = err
+						return false, false
+					}
+					_, held, ok3 := r.lookup(inflight)
+					missing = missing || !ok3
+					x.take = x.take && !held
+				}
 			}
 			cands = append(cands, x)
 		}

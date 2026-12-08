@@ -839,7 +839,7 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		// The checks of the Streams compare the events of the entry with
 		// these statements (streamcheck.go, schedcheck.go).
 		return nil, nil
-	case *syntax.Settle:
+	case *syntax.Settle, *syntax.RedriveConsumer, *syntax.SeekConsumer:
 		// The checks of the Consumers compare the moves of the events of the
 		// entry with these statements (consumercheck.go).
 		return nil, nil
@@ -1052,7 +1052,9 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		return b.returning(qr, s.Returning, t, name, next)
 	case *syntax.Delete:
 		if s.Table == nil {
-			break
+			// A delete from dead_letters(), which the checks of the
+			// Consumers compare with the moves of the entry.
+			return nil, nil
 		}
 		name := s.Table.Name.Name
 		t, err := b.table(name)

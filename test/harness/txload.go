@@ -261,6 +261,10 @@ type txOp struct {
 	appends         []AppendBatch
 	badRow          *BadRow
 	percentileProbe bool
+	// redriveProbe says that a batch REDRIVEs the events of a DLQ after
+	// writes just under the limit of the writes of a transaction, which the
+	// REDRIVE passes (consumerworker.go).
+	redriveProbe bool
 	// emits are the structured EmitMutations of a batch, and settlements
 	// its structured Settlements.
 	emits       []Emit
@@ -1601,6 +1605,7 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		Appends:           p.appends,
 		BadRow:            p.badRow,
 		PercentileProbe:   p.percentileProbe,
+		RedriveProbe:      p.redriveProbe,
 		Emits:             p.emits,
 		Settlements:       p.settlements,
 		Straddle:          p.straddle,
@@ -1859,7 +1864,7 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 	tenantPaged := req.Tenant != "" && hasPagedStep(req.Steps)
 	if p.cut == nil {
 		res, sendErr := c.send(opCtx, req)
-		if end, ok, err := appendProbeEnd(sendErr, false, req); ok || err != nil {
+		if end, ok, err := expectedFailureEnd(sendErr, false, req); ok || err != nil {
 			return end, err
 		}
 		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
@@ -1876,7 +1881,7 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 			return Event{}, err
 		}
 	}
-	if end, ok, err := appendProbeEnd(sendErr, cut, req); ok || err != nil {
+	if end, ok, err := expectedFailureEnd(sendErr, cut, req); ok || err != nil {
 		return end, err
 	}
 	return requestEnd(res, sendErr, cut, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)

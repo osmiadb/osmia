@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -32,7 +35,24 @@ import (
 //     deliveries, sometimes after an EXTEND, NAKs some, and keeps some
 //     without settling them, so that their ack_wait passes,
 //   - it NAKs an event of cw.nak, until the event moves to the DLQ, and
-//     TERMs an event of cw.term or cw.big, in a batch or with Settle.
+//     TERMs an event of cw.term or cw.big, in a batch or with Settle,
+//   - it processes an event that a REDRIVE moved back from a DLQ, as an
+//     event of cw.job, whatever its type: the cause of its failure was
+//     fixed before the REDRIVE.
+//
+// A worker counts its ACKs of each event for each SEEK of the tenant of the
+// event, by the epoch that the receipt names: after the SEEK, the worker
+// processes the event again.
+//
+// One worker of c_fan (consumerProbeWorker), in the first life, REDRIVEs
+// the DLQ of a tenant whose events it TERMed, once the DLQ holds at least
+// redriveProbeEvents events: first in a batch whose writes before the
+// REDRIVE are just under the limit of the writes of a transaction, which the
+// REDRIVE passes, so that the batch fails with TX_TOO_LARGE, and then with
+// REDRIVEs of redriveProbeLimit events each until one moves no event, as an
+// operator drains a DLQ. The batch near the limit deletes the rows of its
+// writes after the REDRIVE, so that it commits nothing large when the
+// REDRIVE moves no event.
 //
 // A worker ends its stream of Consume now and then while it keeps
 // deliveries that it did not settle, and opens another. It keeps its first
@@ -101,6 +121,7 @@ type DeliveryRecord struct {
 	Tenant        string `json:"tenant,omitempty"`
 	OrderingKey   string `json:"ordering_key,omitempty"`
 	DeliverCount  uint64 `json:"deliver_count"`
+	RedriveCount  uint64 `json:"redrive_count,omitempty"`
 	AckWaitMicros int64  `json:"ack_wait_micros"`
 	// Tag is the tag at the start of the payload of the event.
 	Tag string `json:"tag"`
@@ -266,10 +287,18 @@ type consumerWorker struct {
 	markers  int64
 	kept     []keptDelivery
 	// acked holds the number of the times that the worker processed each
-	// event with an ACK, so that a worker that gets an event again after its
-	// ACK processes it once more, and not without end.
+	// event with an ACK, for each SEEK of its tenant (ackKey), so that a
+	// worker that gets an event again after its ACK processes it once more,
+	// and not without end.
 	acked map[string]int
 	taken int
+	// termed holds the number of the TERMs of the worker that succeeded, by
+	// the tenant of the event, probeLooks the number of the reads of the
+	// DLQ of c_fan of the probe of the REDRIVE, and probed says that the
+	// worker sent the probe.
+	termed     map[string]int
+	probeLooks int
+	probed     bool
 }
 
 // runLoadWorkers runs the workers of the load and the workers of the
@@ -313,7 +342,7 @@ func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Se
 	defer client.close()
 	cw := &consumerWorker{
 		w: w, k: k, consumer: consumerWorkerOf[k], rng: seed.Rand(streamConsumerWorkers + uint64(k)), life: life, rec: rec, client: client,
-		markers: consumerMarkers + int64(k)*consumerMarkerSpan, acked: map[string]int{},
+		markers: consumerMarkers + int64(k)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
 	}
 	if err := cw.open(ctx); err != nil {
 		return err
@@ -330,6 +359,9 @@ func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Se
 			quiet = 0
 			redelivered = redelivered || !jumped.IsZero() && msg.GetDeliverCount() > 1
 			if err := cw.handle(ctx, msg); err != nil {
+				return errors.Join(err, cw.closeConn())
+			}
+			if err := cw.probeRedrive(ctx); err != nil {
 				return errors.Join(err, cw.closeConn())
 			}
 			cw.conn.credit(1)
@@ -451,8 +483,8 @@ func deadlineOf(msg *osmiav1.DeliveredMessage) time.Time {
 func (cw *consumerWorker) record(msg *osmiav1.DeliveredMessage) {
 	d := &DeliveryRecord{
 		Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: msg.GetType(), Tenant: msg.GetTenant(),
-		OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(),
-		Tag: payloadTag(msg.GetPayload()),
+		OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), RedriveCount: msg.GetRedriveCount(),
+		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), Tag: payloadTag(msg.GetPayload()),
 	}
 	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeDelivery, Consumer: cw.consumer, Conn: cw.conn.n, Delivery: d})
 }
@@ -469,7 +501,11 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 		return nil
 	}
 	receipt := msg.GetReceipt()
-	switch msg.GetType() {
+	typ := msg.GetType()
+	if msg.GetRedriveCount() > 0 {
+		typ = cwJobType
+	}
+	switch typ {
 	case cwBigType:
 		return cw.settle(ctx, Settlement{Receipt: receipt, Action: SettleTerm})
 	case cwTermType:
@@ -483,7 +519,7 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 		}
 		return cw.settle(ctx, cw.nak(receipt))
 	}
-	if cw.acked[msg.GetEventId()] > 1 {
+	if cw.acked[ackKey(receipt)] > 1 {
 		// The worker processed the event twice: it leaves it.
 		keep(true)
 		return nil
@@ -602,8 +638,14 @@ func (cw *consumerWorker) settle(ctx context.Context, actions ...Settlement) err
 		}
 		for i, r := range results {
 			rec.Reasons = append(rec.Reasons, r.GetErrorReason())
-			if r.GetErrorReason() == "" && actions[i].Action == SettleAck {
-				cw.acked[eventOfReceipt(actions[i].Receipt)]++
+			if r.GetErrorReason() != "" {
+				continue
+			}
+			switch actions[i].Action {
+			case SettleAck:
+				cw.acked[ackKey(actions[i].Receipt)]++
+			case SettleTerm:
+				cw.termed[tenantOfReceipt(actions[i].Receipt)]++
 			}
 		}
 	}
@@ -611,13 +653,26 @@ func (cw *consumerWorker) settle(ctx context.Context, actions ...Settlement) err
 	return nil
 }
 
-// eventOfReceipt returns the event ID of a receipt, or the receipt when it
-// does not decode, as the key of the events that a worker ACKed.
-func eventOfReceipt(receipt string) string {
-	if id, ok := receiptEventID(receipt); ok {
-		return eventIDText(id)
+// ackKey returns the event ID of a receipt with the epoch of the SEEKs of
+// its tenant that it names, or the receipt when it does not decode, as the
+// key of the events that a worker ACKed.
+func ackKey(receipt string) string {
+	r, err := keyspace.DecodeReceipt(receipt)
+	if err != nil {
+		return receipt
 	}
-	return receipt
+	return fmt.Sprintf("%s/%d", eventIDText(r.EventID), r.SeekEpoch)
+}
+
+// tenantOfReceipt returns the tenant ID of the event of a receipt, or "" for
+// an event of no tenant or a receipt that does not decode.
+func tenantOfReceipt(receipt string) string {
+	r, err := keyspace.DecodeReceipt(receipt)
+	if err != nil {
+		return ""
+	}
+	tn, _ := r.Tenant.ID()
+	return tn
 }
 
 // settleBatch settles the delivery msg in a transaction of the method
@@ -671,8 +726,133 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 	if err != nil {
 		return err
 	}
-	if o == OK && action == SettleAck && !rollback {
-		cw.acked[msg.GetEventId()]++
+	switch {
+	case o != OK || rollback:
+	case action == SettleAck:
+		cw.acked[ackKey(msg.GetReceipt())]++
+	case action == SettleTerm:
+		cw.termed[tn]++
 	}
 	return nil
+}
+
+// The probe of the REDRIVE near the limit of the writes of a transaction.
+// consumerProbeWorker is the worker of the Consumers that sends it, and
+// redriveProbeEvents the fewest events in the DLQ of the tenant with which
+// it sends it, after redriveProbeTerms TERMs of events of the tenant, and
+// after at most redriveProbeLooks reads of the DLQ. The REDRIVE counts about
+// 2 KiB in the writes of its transaction at its first event, more than
+// redriveProbeRoom, the room that the writes before the REDRIVE leave under
+// the limit. A row of cwPadTable with a value of about 1 MiB writes its
+// value, padRowBytes, and the bytes of the tenant ID. The rows have at most padRowMax bytes each,
+// under the limit of a row, and a statement inserts or deletes
+// padRowsPerInsert rows, under the limit of the working memory of a
+// statement. The REDRIVEs after the probe move redriveProbeLimit events
+// each, at most redriveProbeDrains times.
+const (
+	consumerProbeWorker = 2
+	redriveProbeEvents  = 2
+	redriveProbeTerms   = 2
+	redriveProbeLooks   = 8
+	txWritesMax         = 64 << 20
+	redriveProbeRoom    = 1 << 10
+	padRowBytes         = 17
+	padRowMax           = 1000 << 10
+	padRowsPerInsert    = 4
+	padBuiltRows        = 2
+	padRepeat           = 16
+	redriveProbeLimit   = 2
+	redriveProbeDrains  = 24
+)
+
+// probeRedrive sends the probe of the REDRIVE near the limit of the writes
+// of a transaction, and the REDRIVEs with a LIMIT after it, when the worker
+// is the worker of the probe, did not send it yet, and TERMed enough events
+// of a tenant whose DLQ in c_fan holds enough events.
+func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
+	if cw.k != consumerProbeWorker || cw.life != 0 || cw.probed || cw.probeLooks == redriveProbeLooks {
+		return nil
+	}
+	tn := ""
+	for _, t := range slices.Sorted(maps.Keys(cw.termed)) {
+		if t != "" && cw.termed[t] >= redriveProbeTerms {
+			tn = t
+			break
+		}
+	}
+	if tn == "" {
+		return nil
+	}
+	cw.probeLooks++
+	look := txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT count(*) AS n FROM dead_letters(" + cwFanName + ")"}}}
+	o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, look, cw.rec)
+	if err != nil || o != OK || len(res.Results) != 1 || len(res.Results[0].Rows) != 1 || res.Results[0].Rows[0][0].Int64 == nil {
+		return err
+	}
+	if *res.Results[0].Rows[0][0].Int64 < redriveProbeEvents {
+		cw.termed[tn] = 0
+		return nil
+	}
+	cw.probed = true
+	if _, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, cw.redriveProbeOp(tn), cw.rec); err != nil {
+		return err
+	}
+	for range redriveProbeDrains {
+		cw.markers++
+		drain := txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{
+			{SQL: fmt.Sprintf("REDRIVE CONSUMER %s LIMIT %d", cwFanName, redriveProbeLimit)}, markerStepIn(tn, cw.markers),
+		}}
+		o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, drain, cw.rec)
+		if err != nil {
+			return err
+		}
+		if o == OK && len(res.Results) > 0 && res.Results[0].Count == 0 {
+			return nil
+		}
+	}
+	return nil
+}
+
+// redriveProbeOp returns the batch of the tenant tn of the probe of the
+// REDRIVE near the limit of the writes of a transaction: the inserts of
+// rows into cwPadTable whose writes leave redriveProbeRoom bytes under the
+// limit, the REDRIVE of c_fan, the deletes of the rows, and the marker. The
+// first padBuiltRows rows get their values from an UPDATE that repeats a
+// value padRepeat times, so that the request stays under the limit of a
+// request, whose statements and parameters take more bytes than the rows
+// add to the values.
+func (cw *consumerWorker) redriveProbeOp(tn string) txOp {
+	perRow := padRowBytes + len(tn)
+	total := txWritesMax - redriveProbeRoom
+	rows := (total + padRowMax - 1) / padRowMax
+	values := make([]int, rows)
+	for j := range values {
+		values[j] = total/rows - perRow
+	}
+	for j := range padBuiltRows {
+		extra := values[j] % padRepeat
+		values[j] -= extra
+		values[rows-1] += extra
+	}
+	values[rows-1] += total - rows*(total/rows)
+	var steps, built, deletes []Step
+	for i := 0; i < rows; i += padRowsPerInsert {
+		var tuples []string
+		var params []Value
+		for j := i; j < min(rows, i+padRowsPerInsert); j++ {
+			n := values[j]
+			if j < padBuiltRows {
+				n /= padRepeat
+				built = append(built, Step{SQL: "UPDATE " + cwPadTable + " SET v = v" + strings.Repeat(" || v", padRepeat-1) + " WHERE id = ?", Params: []Value{Int64Value(int64(j))}})
+			}
+			tuples = append(tuples, "(?, ?)")
+			params = append(params, Int64Value(int64(j)), BytesValue(make([]byte, n)))
+		}
+		steps = append(steps, Step{SQL: "INSERT INTO " + cwPadTable + " (id, v) VALUES " + strings.Join(tuples, ", "), Params: params})
+		deletes = append(deletes, Step{SQL: "DELETE FROM " + cwPadTable + " WHERE id >= ? AND id < ?", Params: []Value{Int64Value(int64(i)), Int64Value(int64(i + padRowsPerInsert))}})
+	}
+	cw.markers++
+	steps = append(append(steps, built...), Step{SQL: "REDRIVE CONSUMER " + cwFanName})
+	steps = append(append(steps, deletes...), markerStepIn(tn, cw.markers))
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: steps, redriveProbe: true}
 }

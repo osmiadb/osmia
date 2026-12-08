@@ -150,8 +150,8 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 
 * カタログは、名前空間、名目型、テーブル、Stream、Consumer、Schedule の定義と、ロール、権限、トークン、トークンの発行元である。カタログのキーの種類は、[`defs/keys.txtpb`](../../defs/keys.txtpb) で `kind` が `KEY_KIND_CATALOG` のものである。どれも、テナント ID の部分を持たない。
   * 理由：カタログは、どのテナントにも属さず、Meta Raft が一元管理する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
-* 名前空間、名目型、テーブル、Stream、Consumer、Schedule の定義は、Meta Raft の KV Store の `descriptor` キーに、その ID で持つ。テーブルの定義は、列、リンク、`SHARED` の有無、索引、制約、最大の ID、キーの符号化の版を持つ。
-  * 理由：定義を Meta Raft の KV Store に置くことで、同じ定義を変える 2 つの DDL トランザクションは普通の競合の条件で競合する（[競合の条件](transactions.ja.md#競合の条件)）。Data Shard は Meta Raft からカタログの差分を非同期に同期してローカルキャッシュする。
+* 名前空間、名目型、テーブル、Stream、Consumer、Schedule の定義は、Meta Raft の KV Store の `descriptor` キーに、その ID で持つ。テーブルの定義は、列、リンク、`SHARED` の有無、索引、制約、最大の ID、キーの符号化の版を持つ。Stream の定義は、その Stream を購読する Consumer の一覧と各フィルタも持つ。
+  * 理由：定義を Meta Raft の KV Store に置くことで、同じ定義を変える 2 つの DDL トランザクション（同じ Stream 上の `CREATE CONSUMER`、`DROP CONSUMER`、`filter` を変える `ALTER CONSUMER`、`DROP STREAM` を含む）は普通の競合の条件で競合する（[競合の条件](transactions.ja.md#競合の条件)）。Data Shard は Meta Raft からカタログの差分を非同期に同期してローカルキャッシュする。
 * 名前は、`name` のキーに持つ。キーは、名前空間の ID と名前である。値は、オブジェクトの種類と ID である。名前空間の名前は、名前空間の ID の部分が空のキーに持つ。
   * 理由：名前を定義とは別のキーにすると、名前の変更は、小さな書き込み 1 つで済む。行と索引のエントリのキーは、名前ではなく ID を持つので、変わらない。名目型、テーブル、Stream、Consumer、Schedule は、1 つの名前空間の中で、名前を共有する（[名前の一意性](objects.ja.md#名前の一意性)）。そのため、名前の種類は 1 つでよい。
 * Consumer と Schedule の定義は、止めているかどうかを持つ（[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)）。
@@ -224,6 +224,7 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 
 * Consumer の購読フィルタをメモリ上の Radix Tree に保持する。
 * コミット確定時に、該当する `TYPE` で待機中の Pull Consumer をメモリ通知で即座に起床させ、ポーリング遅延をなくす。
+* Data Shard が Consumer の作成・削除や `filter` の変更を含むカタログ版を同期したときは、上限付きのエントリで待機の整理と `'WORKQUEUE'` の未一致イベントの編入を版の順に完了させてから、その Consumer の新しい配信を払い出し、該当する Pull Consumer を起床させる。処理中と DLQ のイベントの決着・期限切れ・`.seg` 位置の保持は、すべての接続 Consumer を対象にそのまま継続する。
 
 ### テナント数に依存しない公平スケジューリング
 
@@ -277,11 +278,11 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | TX-6 | 同じテナント ID（または同じシャードのテナントなし／DDL）と同じ冪等キーを持つトランザクションは、TTL の間か、そのテナントの `PURGE TENANT` までの、早いほうの間、多くても 1 回だけ効く。再送には、最初の応答を返す | [冪等キー](transactions.ja.md#冪等キーidempotency_key) |
 | TX-7 | 同じシャードのコミット時刻は、コミット順に並べたとき、戻らない | [トランザクションの時刻](transactions.ja.md#トランザクションの時刻) |
 | EV-1 | `event_id` はインスタンス全体で一意であり、変わらない。`seq` は同じ Stream かつ同じテナントのイベントの中、およびテナントなしのイベントの中で一意であり、コミット順に増える | [識別子](streams.ja.md#識別子) |
-| EV-2 | コミットしたイベントは、フィルタが一致する各 Consumer で、完了か DLQ になるまで、配信の対象であり続ける。その前になくなるのは、仕様が定めた削除のときだけである | [イベントの状態](consumers.ja.md#イベントの状態) |
+| EV-2 | コミットしたイベントは、フィルタが一致して待機または処理中に入った各 Consumer で、完了か DLQ になるまで、配信の対象であり続ける。その前になくなるのは、仕様が定めた削除、または `filter` の変更により待機から外れるときだけである | [イベントの状態](consumers.ja.md#イベントの状態)、[フィルタ](consumers.ja.md#フィルタ) |
 | EV-3 | `ACK` をコミットしたイベントは、`SEEK` をしない限り、その Consumer に再び配信しない。DLQ のイベントは、`REDRIVE` をしない限り、配信しない | [イベントの状態](consumers.ja.md#イベントの状態) |
 | EV-4 | 1 つの Consumer で、1 つのイベントの有効な `receipt` は、同時に 1 つまでである。無効な `receipt` による決着、`CANCEL`、`EXTEND` は、成功しない | [`receipt`](consumers.ja.md#receipt)、[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend) |
 | EV-5 | イベントは、`visible_at` より前に、配信されず、`FROM <stream>` に現れない。`CANCEL` をコミットしたイベントは、配信されない。まだ見えていないイベントの `receipt` は、見えるようになった後と `CANCEL` の後は無効である。同じ Stream、同じテナント、同じ名前の、まだ見えていないイベントは、1 つまでである | [時刻指定のイベント](streams.ja.md#時刻指定のイベント)、[`CANCEL`](streams.ja.md#cancel) |
-| EV-6 | 1 つの Consumer で、同じ順序キーのイベントが、同時に 2 件以上、処理中にならない。同じ順序キーのイベントは、見えるようになった順に配信する | [順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信) |
+| EV-6 | 1 つの Consumer で、同じ順序キーのイベントが、同時に 2 件以上、処理中にならない。待機にある同じ順序キーのイベントは、見えるようになった順（再投入したイベントは末尾）に配信する | [順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信) |
 | EV-7 | テナントごとの処理中のイベントの数は、`max_inflight_per_tenant` を超えない | [配信と順序](consumers.ja.md#配信と順序) |
 | EV-8 | 同じ Data Shard に属し、配信できるイベントを持ち続けている 2 つのテナントについて、その間に配信した件数の差は、1 を超えない | [配信と順序](consumers.ja.md#配信と順序) |
 | EV-9 | 各シャードの Stream が保持する容量は `max_size` を、テナントごとの容量は `max_size_per_tenant` を、各シャードの DLQ の容量は `dead_letter_max_size` を超えない | [`CREATE STREAM`](streams.ja.md#create-stream) |

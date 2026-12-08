@@ -279,25 +279,34 @@ jobs:
             kind: test-osmiatest
           - build: osmiatest-harness-defects-b
             kind: test-osmiatest
-          - build: osmiatest-harness-other
+          - build: osmiatest-harness-other-a
+            kind: test-osmiatest
+          - build: osmiatest-harness-other-b
             kind: test-osmiatest
     env:
-      # The tests of test/harness run in three jobs, so that each go test
+      # The tests of test/harness run in four jobs, so that each go test
       # stays well under its timeout of 15 minutes (-timeout 15m) on a
       # slow runner, which takes about 1.6 times as long as a fast one. The
       # timeout leaves room inside timeout-minutes: 20 for setup. The
       # names of the runs with a defect switch match
-      # OSMIATEST_HARNESS_DEFECTS, and the job other runs every other test.
+      # OSMIATEST_HARNESS_DEFECTS, and the jobs other-a and other-b run every
+      # other test.
       # The job defects-a runs the runs with a defect switch whose names
       # match OSMIATEST_HARNESS_DEFECTS_A, and the job defects-b runs the rest
       # of them. So each test runs in one job. A test with a defect switch
       # ends at its first run that finds the defect, so its time depends on
       # where that run is. The tests of defects-a take about a third of the
       # time of all the runs with a defect switch: about 50 of 145 seconds on
-      # 4 CPUs, and a runner takes 1.5 to 2.5 times as long. The job other
-      # takes about 140 seconds on 4 CPUs, and up to 480 on a slow runner.
-      # Move a test from one of the jobs to another by those times when a job
-      # nears the timeout.
+      # 4 CPUs, and a runner takes 1.5 to 2.5 times as long. TestShortRun
+      # takes about three quarters of the time of the other tests, and the
+      # job other-a runs it on half of the fixed seeds (-short-part=0/2). The
+      # job other-b runs the other half, and every other test. Measured on 4
+      # CPUs: other-a 67 seconds, and other-b 110. Before the split, one job
+      # ran all of them in 180 to 480 seconds on a runner, and a slow runner
+      # passed 900 seconds; other-b takes about 60 percent of that. Move seeds
+      # or tests between the jobs by those times when a job nears the
+      # timeout. Each of the two jobs writes the scenes of its part, and the
+      # job scenes checks them.
       OSMIATEST_HARNESS_DEFECTS: ^TestRunFaults
       OSMIATEST_HARNESS_DEFECTS_A: ^TestRunFaultsReports(ANowThatGoesBack|AReadThatSkipsChecksums|ACommitWithoutAConflictCheck|AUUIDv7ThatGoesBack|ANullInAColumnThatDoesNotAllowNull|AStatementThatRecordsItsFirstTableOnly|ADiskThatKeepsNoFailure)$
     steps:
@@ -321,13 +330,23 @@ jobs:
               go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
             osmiatest-harness-defects-b)
               go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS" -skip "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
-            osmiatest-harness-other)
-              go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -skip "$OSMIATEST_HARNESS_DEFECTS" ./test/harness ;;
+            osmiatest-harness-other-a)
+              go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=0/2 -short-report="$RUNNER_TEMP/short/part-0.json" ;;
+            osmiatest-harness-other-b)
+              go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -skip "$OSMIATEST_HARNESS_DEFECTS" ./test/harness -args -short-part=1/2 -short-report="$RUNNER_TEMP/short/part-1.json" ;;
           esac
         env:
           CGO_ENABLED: "0"
           OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
           OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
+      - name: Keep the scenes of the part of the short run
+        if: startsWith(matrix.build, 'osmiatest-harness-other-')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: short-report-${{ matrix.build }}
+          path: ${{ runner.temp }}/short
+          if-no-files-found: error
+          retention-days: 7
       - name: Keep the runs of the verification harness that found a violation
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -344,6 +363,30 @@ jobs:
           name: recovery-crashes-test-${{ matrix.build }}
           path: ${{ runner.temp }}/recovery
           if-no-files-found: ignore
+
+  # scenes checks the scenes of the short run that need every fixed seed. The
+  # jobs osmiatest-harness-other-a and -b each run a part of the fixed seeds,
+  # and write the scenes of their part.
+  scenes:
+    needs: [changes, test]
+    if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/go
+        with:
+          kind: test-osmiatest
+          save: "false"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: short-report-*
+          path: ${{ runner.temp }}/short
+          merge-multiple: true
+      - name: Merge the parts of the short run, and check its scenes
+        run: go test -count=1 -timeout 5m -tags osmiatest -run '^TestShortMerge$' ./test/harness -args -short-merge="$RUNNER_TEMP/short"
+        env:
+          CGO_ENABLED: "0"
 
   # conformance runs the conformance tests in each build. They have jobs of
   # their own, apart from the other tests of the build, because they are the
@@ -414,7 +457,7 @@ jobs:
     # of the fixed seeds: -short-part=k/3 takes the seeds whose index is k
     # modulo 3. So each test and each fixed seed runs in one shard. The
     # checks of the scenes of TestShortRun need every fixed seed, and the
-    # job osmiatest-harness-other runs them. Measured with the race detector
+    # job scenes runs them. Measured with the race detector
     # on 4 CPUs, with the runs on a disk: harness-a about 580 seconds, and
     # the parts 0, 1, and 2 of TestShortRun 546, 459, and 414. The runners
     # of CI took up to 1.4 times as long for harness-a (779 seconds), and up
@@ -470,28 +513,31 @@ jobs:
   # not run, too: a job that is skipped counts as passed for a pull request.
   milestone:
     if: ${{ always() }}
-    needs: [changes, static, test, conformance, race]
+    needs: [changes, static, test, scenes, conformance, race]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check that every job of the change passed
         run: |
-          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, static: $STATIC, test: $TEST, conformance: $CONFORMANCE, race: $RACE"
+          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, static: $STATIC, test: $TEST, scenes: $SCENES, conformance: $CONFORMANCE, race: $RACE"
           [ "$CHANGES" = "success" ]
           if [ "$ALREADY_VERIFIED" = "true" ]; then
             [ "$EVENT_NAME" = "merge_group" ]
             [ "$STATIC" = "skipped" ] || [ "$STATIC" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
+            [ "$SCENES" = "skipped" ] || [ "$SCENES" = "success" ]
             [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
             [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
           elif [ "$DOCS_ONLY" = "true" ]; then
             [ "$STATIC" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
+            [ "$SCENES" = "skipped" ] || [ "$SCENES" = "success" ]
             [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
             [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
           else
             [ "$STATIC" = "success" ]
             [ "$TEST" = "success" ]
+            [ "$SCENES" = "success" ]
             [ "$CONFORMANCE" = "success" ]
             [ "$RACE" = "success" ]
           fi
@@ -502,6 +548,7 @@ jobs:
           ALREADY_VERIFIED: ${{ needs.changes.outputs.already_verified }}
           STATIC: ${{ needs.static.result }}
           TEST: ${{ needs.test.result }}
+          SCENES: ${{ needs.scenes.result }}
           CONFORMANCE: ${{ needs.conformance.result }}
           RACE: ${{ needs.race.result }}
       # Record the verified base and tree in the step name so a merge_group

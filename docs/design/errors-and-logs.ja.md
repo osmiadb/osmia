@@ -217,7 +217,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 
 | 書かないもの | 例 |
 | --- | --- |
-| 秘密 | トークン、鍵、`Authorization` ヘッダ、`receipt` |
+| 秘密 | トークン、鍵、`Authorization` ヘッダ、`receipt`、`fence_token` |
 | データの値 | 行の値、イベントのペイロードとヘッダの値、DML と問い合わせのパラメータとリテラル、ページングのトークン |
 | 呼び出し側が読めない情報 | 他のテナントのデータ、権限のないオブジェクトの中身 |
 
@@ -231,7 +231,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
   * 位置：文の番号、パラメータの番号、SQL の中の位置
   * 大きさと件数
 * アプリが決める次の値は、データの値として扱い、書かない。`NAMED` の名前、順序キー、冪等キーである。業務の ID を含むことが多いためである。
-* `receipt` は、秘密として扱う。持っていれば、決着や `CANCEL`、`EXTEND` に使えるためである。
+* `receipt` と `fence_token` は、秘密として扱う。持っていれば、決着や `CANCEL`・`EXTEND`、または Fence 中のテナントへの操作に使えるためである。
 * DML と問い合わせの文は、ログに書かない。リテラルにデータの値が入るためである。
 * この規則は、`debug` を含むすべてのレベルに当てはめる。`debug` のログも、不具合の報告に貼られて外へ出るためである。
 * エラーとログを組み立てる呼び出しがこの規則に従うことは、CI の静的解析で確かめる（[実装言語と最初の公式 SDK](architecture.ja.md#実装言語と最初の公式-sdk)）。

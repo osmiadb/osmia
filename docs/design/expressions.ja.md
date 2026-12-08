@@ -350,7 +350,7 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
 * パラメータ `?` の型（`Array`・`Struct`・`Map` の内部要素の型、および[名目型](types.ja.md#名目型)を含む）は、実行時に送られたパラメータ値からではなく、**SQL の文の字面とスキーマの静的文脈だけから**決定する。
 * `?` の型は、置かれた位置の文脈または同じ演算・関数・構文の他の引数から、完全な型が 1 つに定まるすべての場所で双方向（左辺・右辺の順を問わない）に推論する。
   * 列への書き込み：`INSERT ... VALUES`、最上位の `INSERT ... SELECT`（選択リストの `?` が挿入先の列へそのまま対応する場合）、`UPDATE ... SET`、`ON CONFLICT DO UPDATE`、および列の `TTL ... SET` の対象列の型。
-  * 句が型を固定する位置：`LIMIT`（`INT64`）、条件の位置（`WHERE`、`HAVING`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`PURGE TENANT`、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` の各引数。
+  * 句が型を固定する位置：`LIMIT`（`INT64`）、条件の位置（`WHERE`、`HAVING`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` の各引数。
   * 演算子・述語・添字・関数：比較演算子（`=`、`!=`、`<`、`<=`、`>`、`>=`）、`[NOT] BETWEEN`、`[NOT] IN (<式>, ...)`、`[NOT] IN (<query>)`、`IS [NOT] DISTINCT FROM`、`[NOT] LIKE` / `ESCAPE`（`STRING`）、`||`、相手側の型から `?` の型が 1 つに決まる算術演算（`+`、`-`、`*`、`/`、`%`。`TIMESTAMP - ?` のように複数の型候補がある位置や桁数が定まらない `DECIMAL` は `CAST` が要る）、`arr[?]`（`INT64`）、`map[?]`・`map_contains_key(map, ?)`（キー型 `K`）、配列関数 `has(arr, elem)`・`has_any(a, b)`・`has_all(a, b)`、および引数型が 1 つに決まる組み込み関数。
   * 複数の枝や要素の型を揃える構文：`CASE`、`COALESCE`、`NULLIF`、`ARRAY[...]`、`MAP[...]`、`UNION [ALL]` で対応する他の枝・要素・列の型。
   * 明示的な型指定：`CAST(? AS <型>)`、および下記の `FROM unnest(?) AS u(col1 T1, ...)`。

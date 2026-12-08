@@ -64,6 +64,12 @@
 
 `TENANT KEY` を宣言したテーブルとテナントの組ごとに 1 行を返す。
 
+### `system.tenant_fences`
+
+[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断されているテナントごとに 1 行を返す。`fence_token` の値自体は表示しない。
+
+* 列は、`tenant`（`STRING`）、`fenced_at`（`TIMESTAMP`）、`token_name`（`Nullable(STRING)`）、`token_issuer_name`（`Nullable(STRING)`）、`subject`（`Nullable(STRING)`）であり、閲覧範囲は `tenant`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
 
 ### `system.columns`
 
@@ -71,6 +77,12 @@
 
 * 名目型を使う列の `data_type` は、`<schema>.<type>`（および `Nullable(<schema>.<type>)`、`Array(<schema>.<type>)` など）の形で返す（[名目型](types.ja.md#名目型)）。
 * 列の `TTL` を宣言している列では、期限の式を `ttl_expr`（`Nullable(STRING)`）、置換値の式を `ttl_set_expr`（`Nullable(STRING)`）で返す（設定がなければどちらも `NULL`）。
+
+### `system.auto_increments`
+
+[自動採番](tables.ja.md#自動採番)（`AUTO_INCREMENT`）を宣言した列について、カウンタが `1` 以上に進んでいる組ごとに 1 行を返す（非テナントテーブルでは `tenant` は `NULL` となり、まだ一度も採番していない組の行は返さない）。
+
+* 列は、`schema_name`（`STRING`）、`table_name`（`STRING`）、`column_name`（`STRING`）、`tenant`（`Nullable(STRING)`）、`last_value`（`UINT64`）であり、閲覧範囲は `tenant`（`tenant IS NULL` の行は対象テーブルの `SELECT` 権限、`monitor`、または `admin` を持つテナント非束縛の認証情報に表示。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 
 ### `system.indexes`
@@ -204,7 +216,7 @@ GROUP BY fingerprint, statement, reason;
 
 ### 数え方
 
-* 対象は、`Query`、一括トランザクション、対話型トランザクションで実行した SQL 文である。構造化 `EmitMutation` と `Settlement` は、文ではないので数えない。`Control` で送った文も、数えない。
+* 対象は、`Query`、一括トランザクション、対話型トランザクションで実行した SQL 文である。構造化 `AppendBatch`、`EmitMutation`、`DeadLetterMutation`、`Settlement` は、文ではないので数えない。`Control` で送った文も、数えない。
 * 一括トランザクションをサーバーが自動でやり直した場合は、やり直した実行も数える（[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)）。競合の多い文が、回数と時間に表れるようにするためである。
 * 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では、結果を返し終えるまでを含む。
 * 失敗として数えるのは、文の実行で起きた失敗だけである。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。
@@ -280,9 +292,9 @@ LIMIT 20;
 
 ### テナントの統計の数え方
 
-* 対象は、Shard 0 と各 Data Shard で実行した読み取り専用 `Query`、一括トランザクション（構造化 `AppendBatch`・`Emit`・`Settlement` を含む）、対話型トランザクション、DML のジョブの塊、Schedule の自動発火、Consumer の配信、および `Settle` である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントテーブルの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
+* 対象は、Shard 0 と各 Data Shard で実行した読み取り専用 `Query`、一括トランザクション（構造化 `AppendBatch`・`Emit`・`DeadLetterMutation`・`Settlement` を含む）、対話型トランザクション、DML のジョブの塊、Schedule の自動発火、Consumer の配信、および `Settle` である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントテーブルの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
 * Meta Raft で実行する DDL・認証・権限のトランザクションと全テナント横断の DML のジョブの登録・進行管理、`Control` で送った文、および通常テーブル・Append-Only テーブル・Stream・DLQ のバックグラウンドの期限切れ削除は、数えない。休止しているテナントがバックグラウンドの期限切れ削除だけで行を持たないようにするためである。
-* 認証の失敗、リクエスト開始時の権限不足（`PERMISSION_DENIED`）、スナップショットを取る前の `SERVER_BUSY`、`LEADER_UNAVAILABLE`、リクエストの形式やテナント ID の規則違反、および冪等キーの記録済みの応答を返した再生（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）は、数えない。権限のない呼び出しが偽のテナント ID を送って区切りの記録枠を埋めるのを防ぐためである。
+* 認証の失敗、リクエスト開始時の権限不足（`PERMISSION_DENIED`）、スナップショットを取る前の `SERVER_BUSY`、`LEADER_UNAVAILABLE`、`TENANT_FENCED`、リクエストの形式やテナント ID の規則違反、および冪等キーの記録済みの応答を返した再生（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）は、数えない。権限のない呼び出しが偽のテナント ID を送って区切りの記録枠を埋めるのを防ぐためである。
 * `PURGE TENANT` をコミットしたトランザクション自身と、そのコミットより前のスナップショットで開始していたそのテナントの操作は、コミットの後に終わっても数えない。消したテナントの行が、進行中だった操作の完了で再び現れないようにするためである。
 * どの区切り（`period_start`）に数えるかは、担当シャードのリーダーの時刻で決める。コミットしたトランザクション（DML のジョブの塊を含む）、Schedule の自動発火、Consumer の配信、および `Settle` の決着は、確定エントリのコミット時刻が属する区切りに一括で数える。読み取り専用 `Query`（スナップショットを取った後に途中で失敗したものを含む）とコミットせずに終わったトランザクションは、取得したスナップショットのリーダー時刻に実行の経過時間を足した完了時刻が属する区切りに一括で数える。
 * 一括トランザクション（および DML のジョブの塊）をサーバーが自動でやり直した場合は、途中の競合を `tx_conflict_count` に数え、やり直した試行の実行時間と走査量も `execution_time_us` と `scan_bytes` に足し合わせる。`tx_commit_count` と `tx_abort_count` は最終結果で 1 回だけ数え、`write_bytes`、`emitted_event_count`、`settled_event_count` はコミットした最終試行の分だけを数える。

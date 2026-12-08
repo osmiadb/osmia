@@ -128,7 +128,8 @@ type serverLife struct {
 	// its storage. It needs the test-only build.
 	clockAt time.Time
 	// holdSteps makes each step of the storage engine of the life wait
-	// until SIGTERM. It needs the test-only build.
+	// until SIGTERM. It needs the test-only build, and a life without the
+	// small thresholds (serverSpec.HoldSteps).
 	holdSteps bool
 	// cut is the kind of the cuts of the connections of the clients of a
 	// life with load: cutNone, cutInRequest, or cutAfterCommit.
@@ -1100,10 +1101,13 @@ func planServerCut(kind int) []serverLife {
 // planServerClock returns the lives of a run of jumps of the clock of a
 // server: a life with the load, in which the clock jumps, and a life that
 // reads every table and runs osmia sql --page-size across clock advances
-// exceeding the 5-minute SNAPSHOT_EXPIRED limit between pages.
+// exceeding the 5-minute SNAPSHOT_EXPIRED limit between pages. The second
+// life holds the steps of the storage engine, so that no write of a step is
+// in flight across an advance, where it would look stalled. So it has the
+// release thresholds.
 func planServerClock(s Seed) []serverLife {
 	return []serverLife{
 		{load: true, small: true, clock: serverClockPlan(s, newTxLoad(s))},
-		{small: true, holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true},
+		{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true},
 	}
 }

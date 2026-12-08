@@ -368,6 +368,8 @@ func CheckSerialState(state, serial Model) []Violation {
 			vs = append(vs, serialViolation("the table %s has another definition in the state of the run than in the state after the serial run", name))
 		case !slices.Equal(ta.rows, tb.rows):
 			vs = append(vs, serialViolation("the table %s has other rows in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", ta.rows, "the serial run", tb.rows)))
+		case !slices.Equal(ta.columnarRows, tb.columnarRows):
+			vs = append(vs, serialViolation("the Append-Only table %s has other columnar rows in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", ta.columnarRows, "the serial run", tb.columnarRows)))
 		}
 	}
 	for _, name := range unionKeys(a.streams, b.streams) {
@@ -380,6 +382,8 @@ func CheckSerialState(state, serial Model) []Violation {
 			vs = append(vs, serialViolation("the state after the serial run has the Stream %s, and the state of the run does not", name))
 		case da != db:
 			vs = append(vs, serialViolation("the Stream %s has another definition in the state of the run than in the state after the serial run", name))
+		case name == keepStream && !slices.Equal(a.streamEvents[name], b.streamEvents[name]):
+			vs = append(vs, serialViolation("the Stream %s has other events in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", a.streamEvents[name], "the serial run", b.streamEvents[name])))
 		}
 	}
 	for _, key := range unionKeys(a.other, b.other) {

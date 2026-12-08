@@ -126,7 +126,11 @@ func countAlterScenes(ops []Op, c *txChecker, killed []int) Scenes {
 				s[SceneWritesAcrossPartChange]++
 			}
 		}
-		if op.Outcome != OK || len(alters) != 1 || alters[0].Name.Name.Name != altAppend {
+		if op.Outcome != OK || len(alters) != 1 {
+			continue
+		}
+		target := alters[0].Name.Name.Name
+		if target != altAppend && target != altTenantAppend {
 			continue
 		}
 		var scene string
@@ -144,7 +148,7 @@ func countAlterScenes(ops []Op, c *txChecker, killed []int) Scenes {
 			continue
 		}
 		if slices.ContainsFunc(ops, func(other Op) bool {
-			return other.Request != nil && other.Request.Life == op.Request.Life && other.Outcome == OK && appendsTo(other, altAppend) &&
+			return other.Request != nil && other.Request.Life == op.Request.Life && other.Outcome == OK && appendsTo(other, target) &&
 				other.Invoked < op.Ended && op.Invoked < other.Ended
 		}) {
 			s[scene]++

@@ -297,6 +297,10 @@ type pageWalk struct {
 	trailing        []Step
 	invalidProbeSQL string
 	useMarkerToken  bool
+	// between, when non-nil, is executed once after page 0 succeeds and before
+	// page 1 resumes with NextPageToken (or right after the forward loop if
+	// page 0 returned no NextPageToken).
+	between *txOp
 }
 
 // planner makes the requests of the load. It gives each batch that writes
@@ -338,6 +342,14 @@ type planner struct {
 
 // newTxLoad returns the load that seed decides.
 func newTxLoad(seed Seed) txLoad {
+	l, _ := newTxLoadWithPlanner(seed)
+	return l
+}
+
+// newTxLoadWithPlanner builds the load that seed decides and returns the
+// planner so compact scenarios such as newCrashTxLoad can append unique
+// markers and DDL keys without colliding with existing operations.
+func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	shape := seed.Rand(streamShape)
 	tables := 2 + shape.IntN(4)
 	created := 1 + shape.IntN(tables)
@@ -396,8 +408,9 @@ func newTxLoad(seed Seed) txLoad {
 	sharedSteps = append(sharedSteps, exprInsertSteps(seed.Rand(streamExprShape))...)
 	sharedSteps = append(sharedSteps, p.ruleSharedSetup()...)
 	appendShape := seed.Rand(streamAppendShape)
+	alterShape := seed.Rand(streamAlterShape)
 	sharedSteps = append(sharedSteps, p.appendSetup(appendShape, aoTable))
-	sharedSteps = append(sharedSteps, p.alterSetupSteps(seed.Rand(streamAlterShape))...)
+	sharedSteps = append(sharedSteps, p.alterSetupSteps(alterShape)...)
 	sharedSteps, sharedEmits := p.setupEvents("", sharedSteps)
 
 	l.setup = []txOp{
@@ -411,6 +424,7 @@ func newTxLoad(seed Seed) txLoad {
 		}
 		tenantSteps = append(tenantSteps, p.ruleTenantSetup(tn)...)
 		tenantSteps = append(tenantSteps, p.appendSetup(appendShape, tnaoTable))
+		tenantSteps = append(tenantSteps, p.alterTenantSetupSteps(alterShape)...)
 		tenantSteps, tenantEmits := p.setupEvents(tn, tenantSteps)
 		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), emits: tenantEmits, minLatestCatalog: true})
 	}
@@ -508,6 +522,58 @@ func newTxLoad(seed Seed) txLoad {
 	}
 	p.addKeys(seed, &l)
 	l.partRows = txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.appendSetup(appendShape, aoTable)})}
+	return l, p
+}
+
+// newCrashTxLoad builds a compact multi-worker load for server VFS crash-point
+// sweeps. It preserves regular worker DML alongside atomic 3-store writes
+// (KV + Columnar + Stream), PURGE TENANT, CREATE/EMIT/DROP STREAM, and online
+// ALTER TABLE (shared, tenanted, Append-Only, and DROP COLUMN straddle) while
+// keeping total operations tight for CI budgets.
+func newCrashTxLoad(seed Seed) txLoad {
+	l, p := newTxLoadWithPlanner(seed)
+	rng := seed.Rand(streamAlterPlan + 1)
+	modes := seed.Rand(streamSendModes + 99)
+
+	// Regular worker 0: first 2 ops + Shard 0 atomic 3-store op + CREATE/EMIT/DROP STREAM.
+	var w0 txWorker
+	if len(l.workers) > 0 {
+		w0 = l.workers[0]
+		w0.ops = slices.Clone(w0.ops[:min(2, len(w0.ops))])
+	}
+	w0.ops = append(w0.ops,
+		p.threeStoreOp(rng, modes, "", aoTable),
+		p.ddlOp([]Step{{SQL: "CREATE STREAM " + crashStream + " (" + crashStreamSpec.settings + ")"}}),
+		txOp{
+			method:           MethodExecuteTx,
+			minLatestCatalog: true,
+			steps: p.marked([]Step{{
+				SQL:    "EMIT INTO " + crashStream + " TYPE ? PAYLOAD ?",
+				Params: []Value{StringValue("order.created"), BytesValue([]byte(eventTag(p.markers+1, 0)))},
+			}}),
+		},
+		p.ddlOp([]Step{{SQL: "DROP STREAM " + crashStream}}),
+	)
+
+	// Regular worker 1: first 2 ops + Data Shard atomic 3-store op + PURGE TENANT.
+	var w1 txWorker
+	if len(l.workers) > 1 {
+		w1 = l.workers[1]
+		w1.ops = slices.Clone(w1.ops[:min(2, len(w1.ops))])
+	}
+	tn := p.tenants[0]
+	purgeTn := p.ao.tenants[0]
+	w1.ops = append(w1.ops,
+		p.threeStoreOp(rng, modes, tn, tnaoTable),
+		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{p.appendInsert(rng, tnaoTable)})},
+		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue(purgeTn)}}})},
+	)
+
+	// Worker 2: compact online ALTER TABLE plan (shared Append-Only, tenanted
+	// standard, tenanted Append-Only, and DROP COLUMN interactive straddle).
+	w2 := txWorker{entry: EntryGRPC, ops: p.crashAlterPlan()}
+
+	l.workers = []txWorker{w0, w1, w2}
 	return l
 }
 
@@ -1295,8 +1361,12 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 			p.minCatalogVersion = lastCatalogVersion
 		}
 		if p.pageWalk != nil && p.method != MethodTransaction {
-			if err := c.sendPageWalk(ctx, life, w, p, rec); err != nil {
+			ver, err := c.sendPageWalk(ctx, life, w, p, rec)
+			if err != nil {
 				return err
+			}
+			if ver != "" {
+				lastCatalogVersion = ver
 			}
 			continue
 		}
@@ -1397,44 +1467,80 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 
 // sendPageWalk executes a multi-page Query walk or a multi-step paginated
 // ExecuteTx, recording each request in rec.
-func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, rec *recorder) error {
+func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, rec *recorder) (string, error) {
 	pw := p.pageWalk
 	base := p.steps[0]
 	maxPages := pw.maxPages
 	if maxPages <= 0 {
 		maxPages = 8
 	}
+	latestVer := p.minCatalogVersion
 	if p.method == MethodQuery {
 		step := base
 		step.PageDir = PageForward
 		var lastPrev, sampleTok string
+		betweenRan := false
+		runBetween := func() error {
+			if pw.between == nil || betweenRan {
+				return nil
+			}
+			betweenRan = true
+			bop := *pw.between
+			if bop.minLatestCatalog && latestVer != "" {
+				bop.minCatalogVersion = latestVer
+			}
+			_, bver, _, err := c.sendOp(ctx, life, w, bop, rec)
+			if err != nil {
+				return err
+			}
+			if bver != "" {
+				latestVer = bver
+			}
+			return nil
+		}
 		for page := 0; page < maxPages; page++ {
 			if page > 0 && pw.yield {
 				runtime.Gosched()
 			}
 			cur := txOp{
-				method:    MethodQuery,
-				tenant:    p.tenant,
-				steps:     []Step{step},
-				pageChain: pw.chainID,
+				method:            MethodQuery,
+				tenant:            p.tenant,
+				planned:           p.planned,
+				minCatalogVersion: latestVer,
+				steps:             []Step{step},
+				pageChain:         pw.chainID,
 			}
-			o, _, res, err := c.sendOp(ctx, life, w, cur, rec)
+			o, ver, res, err := c.sendOp(ctx, life, w, cur, rec)
 			if err != nil {
-				return err
+				return latestVer, err
+			}
+			if ver != "" {
+				latestVer = ver
 			}
 			if o != OK || res == nil || len(res.Results) != 1 {
-				return nil
+				if err := runBetween(); err != nil {
+					return latestVer, err
+				}
+				return latestVer, nil
 			}
 			sr := res.Results[0]
 			if sr.NextPageToken != "" && sampleTok == "" {
 				sampleTok = sr.NextPageToken
 			}
 			lastPrev = sr.PrevPageToken
+			if page == 0 && sr.NextPageToken != "" && pw.between != nil {
+				if err := runBetween(); err != nil {
+					return latestVer, err
+				}
+			}
 			if sr.NextPageToken == "" {
 				break
 			}
 			step.PageToken = sr.NextPageToken
 			step.PageDir = PageForward
+		}
+		if err := runBetween(); err != nil {
+			return latestVer, err
 		}
 		if pw.backward && lastPrev != "" {
 			step := base
@@ -1445,17 +1551,22 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 					runtime.Gosched()
 				}
 				cur := txOp{
-					method:    MethodQuery,
-					tenant:    p.tenant,
-					steps:     []Step{step},
-					pageChain: pw.chainID,
+					method:            MethodQuery,
+					tenant:            p.tenant,
+					planned:           p.planned,
+					minCatalogVersion: latestVer,
+					steps:             []Step{step},
+					pageChain:         pw.chainID,
 				}
-				o, _, res, err := c.sendOp(ctx, life, w, cur, rec)
+				o, ver, res, err := c.sendOp(ctx, life, w, cur, rec)
 				if err != nil {
-					return err
+					return latestVer, err
+				}
+				if ver != "" {
+					latestVer = ver
 				}
 				if o != OK || res == nil || len(res.Results) != 1 {
-					return nil
+					return latestVer, nil
 				}
 				sr := res.Results[0]
 				if sr.PrevPageToken == "" {
@@ -1474,7 +1585,7 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 				steps:     []Step{probeStep},
 				pageProbe: true,
 			}, rec); err != nil {
-				return err
+				return latestVer, err
 			}
 		} else if pw.invalidProbeSQL != "" && sampleTok != "" {
 			probeStep := Step{
@@ -1490,10 +1601,10 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 				steps:     []Step{probeStep},
 				pageProbe: true,
 			}, rec); err != nil {
-				return err
+				return latestVer, err
 			}
 		}
-		return nil
+		return latestVer, nil
 	}
 	// Multi-step paginated ExecuteTx: fetch a seed page (and optional second
 	// page for prev_page_token) via Query, then send multiple paginated SqlSteps
@@ -1502,7 +1613,7 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 	seed1.PageDir = PageForward
 	o, _, res1, err := c.sendOp(ctx, life, w, txOp{method: MethodQuery, tenant: p.tenant, steps: []Step{seed1}}, rec)
 	if err != nil {
-		return err
+		return latestVer, err
 	}
 	steps := []Step{seed1}
 	if o == OK && res1 != nil && len(res1.Results) == 1 && res1.Results[0].NextPageToken != "" {
@@ -1514,7 +1625,7 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 		if pw.backward {
 			o2, _, res2, err := c.sendOp(ctx, life, w, txOp{method: MethodQuery, tenant: p.tenant, steps: []Step{step2}}, rec)
 			if err != nil {
-				return err
+				return latestVer, err
 			}
 			if o2 == OK && res2 != nil && len(res2.Results) == 1 && res2.Results[0].PrevPageToken != "" {
 				step3 := base
@@ -1525,13 +1636,16 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 		}
 	}
 	steps = append(steps, pw.trailing...)
-	_, _, _, err = c.sendOp(ctx, life, w, txOp{
+	_, ver, _, err := c.sendOp(ctx, life, w, txOp{
 		method: MethodExecuteTx,
 		tenant: p.tenant,
 		steps:  steps,
 		cut:    p.cut,
 	}, rec)
-	return err
+	if ver != "" {
+		latestVer = ver
+	}
+	return latestVer, err
 }
 
 // hasPagedStep reports whether any step in steps has pagination enabled.

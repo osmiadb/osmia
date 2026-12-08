@@ -64,12 +64,21 @@ import (
 // go never gives a number again, and the counters that it holds never grow
 // past the limit.
 
-// maxHeldCounters is the most counters that the Adjudicator holds.
-const maxHeldCounters = 1 << 16
+// maxHeldCounters is the most counters that the Adjudicator holds, and
+// smallHeldCounters is the limit with the small thresholds of the test-only
+// build.
+const (
+	maxHeldCounters   = 1 << 16
+	smallHeldCounters = 4
+)
 
 // flushCounters is the most counters that one entry writes to make room
-// for another counter.
-const flushCounters = 1 << 12
+// for another counter, and smallFlushCounters is the limit with the small
+// thresholds of the test-only build.
+const (
+	flushCounters      = 1 << 12
+	smallFlushCounters = 2
+)
 
 // saveAhead is the number of the numbers after the number of a save that the
 // entry of the save writes to the counter.
@@ -251,7 +260,10 @@ func (r *Alone) held(ctx context.Context) flusher {
 // writes no key that a request reads, so it does not join the history.
 func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) error {
 	now := a.clock.Now()
-	mutations, filled := a.fill(nil, marks, now)
+	mutations, filled := a.fill(nil, marks, now, nil)
+	if len(mutations) == 0 {
+		return nil
+	}
 	lsn, err := a.append(ctx, now, 0, mutations)
 	if err != nil {
 		return err
@@ -326,16 +338,22 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 			return err
 		}
 		now := a.clock.Now()
-		mutations, filled := a.fill(nil, marks, now)
-		lsn, err := a.append(ctx, now, 0, mutations)
-		if err == nil {
-			a.counters.appended(lsn, filled, nil)
+		mutations, filled := a.fill(nil, marks, now, nil)
+		if len(mutations) == 0 {
+			own = false
+			wait = max(wait, a.counters.floorLSN())
+			a.unlock()
+		} else {
+			lsn, err := a.append(ctx, now, 0, mutations)
+			if err == nil {
+				a.counters.appended(lsn, filled, nil)
+			}
+			a.unlock()
+			if err != nil {
+				return err
+			}
+			wait = lsn
 		}
-		a.unlock()
-		if err != nil {
-			return err
-		}
-		wait = lsn
 	}
 	if wait == 0 {
 		return nil
@@ -435,6 +453,108 @@ func (cs *counters) value(key []byte) (*counter, uint64) {
 		return nil, 0
 	}
 	return c, c.high()
+}
+
+// floorLSN returns the current floor LSN of cs.
+func (cs *counters) floorLSN() logentry.LSN {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.floor
+}
+
+// preloadDeleted reads the persisted bytes of any Counter mark whose key is
+// deleted by mutations in the same batch and is not currently held in cs.held.
+// Without restoring the flushed value after the delete, a batch that both
+// deletes a counter (such as PURGE TENANT) and allocates from it would lose
+// the counter if a concurrent flush evicted it before Commit.
+func (cs *counters) preloadDeleted(ctx context.Context, marks []commitrequest.Mark, mutations []logentry.Mutation, read commitrequest.ReadChunk) (map[string]loadedChunk, error) {
+	if len(marks) == 0 || read == nil {
+		return nil, nil
+	}
+	deleted := deletedInBatch(mutations)
+	if deleted == nil {
+		return nil, nil
+	}
+	var out map[string]loadedChunk
+	for _, m := range marks {
+		if m.Value != commitrequest.Counter || !deleted.holds(commitrequest.Point(m.Key)) {
+			continue
+		}
+		k := string(m.Key)
+		if _, done := out[k]; done {
+			continue
+		}
+		for {
+			cs.mu.Lock()
+			if _, ok := cs.held[k]; ok {
+				cs.mu.Unlock()
+				break
+			}
+			floor := cs.floor
+			cs.mu.Unlock()
+
+			raw, at, err := read(ctx, m.Key, floor)
+			if err != nil {
+				return nil, err
+			}
+			cs.mu.Lock()
+			if _, ok := cs.held[k]; ok {
+				cs.mu.Unlock()
+				break
+			}
+			if at < cs.floor {
+				cs.mu.Unlock()
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			cs.mu.Unlock()
+			if out == nil {
+				out = make(map[string]loadedChunk)
+			}
+			out[k] = loadedChunk{data: raw, at: at}
+			break
+		}
+	}
+	return out, nil
+}
+
+// prepareDeleted checks that every Counter mark deleted by mutations in the
+// same batch is either still held in cs.held or has a fresh preloaded value at
+// or after cs.floor. It returns the raw persisted bytes to restore for evicted
+// counters, or retry=true when the caller must release serial and preload again.
+func (cs *counters) prepareDeleted(marks []commitrequest.Mark, mutations []logentry.Mutation, pre map[string]loadedChunk, hasReader bool) (map[string][]byte, bool) {
+	if len(marks) == 0 || !hasReader {
+		return nil, false
+	}
+	deleted := deletedInBatch(mutations)
+	if deleted == nil {
+		return nil, false
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	var restored map[string][]byte
+	for _, m := range marks {
+		if m.Value != commitrequest.Counter || !deleted.holds(commitrequest.Point(m.Key)) {
+			continue
+		}
+		k := string(m.Key)
+		if _, ok := cs.held[k]; ok {
+			continue
+		}
+		lc, ok := pre[k]
+		if !ok || lc.at < cs.floor {
+			return nil, true
+		}
+		if len(lc.data) > 0 {
+			if restored == nil {
+				restored = make(map[string][]byte)
+			}
+			restored[k] = lc.data
+		}
+	}
+	return restored, false
 }
 
 // appended records that the entry at lsn, which the Journal took, wrote each

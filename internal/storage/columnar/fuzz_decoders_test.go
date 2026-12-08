@@ -9,7 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // withHeaderCRC returns a copy of b with a valid trailing header CRC-32C when
@@ -318,7 +318,9 @@ func FuzzReadValues(f *testing.F) {
 	f.Fuzz(func(t *testing.T, kindIdx uint8, b []byte, rows uint16) {
 		kind := kinds[int(kindIdx)%len(kinds)]
 		n := int(rows) % (rowGroupRowsMax + 1)
-		ps, err := readValues(kind, b, n)
+		var ps [][]byte
+		var err error
+		fuzzcheck.Alloc(t, len(b)+32*n, func() { ps, err = readValues(kind, b, n) })
 		if err != nil {
 			return
 		}

@@ -55,15 +55,11 @@ const crashServerLogLayer = "server-recording"
 const crashDataDir = "/data"
 
 // crashTxLoad returns the load of a crash scenario on a server: the setup,
-// and the first requests of the first workers of the load of the seed, so
-// that the recording stays short.
+// compact regular workers covering 3-store atomic transactions, PURGE TENANT,
+// and CREATE/EMIT/DROP STREAM, plus a compact online ALTER TABLE worker, so
+// that the recording stays short while sweeping all three stores and DDL.
 func crashTxLoad(s Seed) txLoad {
-	l := newTxLoad(s)
-	l.workers = l.workers[:min(2, len(l.workers))]
-	for w := range l.workers {
-		l.workers[w].ops = l.workers[w].ops[:min(8, len(l.workers[w].ops))]
-	}
-	return l
+	return newCrashTxLoad(s)
 }
 
 // recordingDisk returns a disk in memory that records each write and each

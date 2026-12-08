@@ -93,7 +93,12 @@ type serverSpec struct {
 	Scenes string `json:"scenes,omitempty"`
 	// HoldSteps makes each step of the storage engine wait until the
 	// process gets SIGTERM, so that no step reads or writes a file of the
-	// storage engine while the server serves. It needs the test-only build.
+	// storage engine while the server serves. It needs the test-only build,
+	// and the release thresholds: a checkpoint waits for a flush step, and
+	// the node makes one when its entries pass the checkpoint amount. The
+	// small amount is a few kilobytes, which the loops of the leader can
+	// commit by themselves while the server serves. The server would then
+	// stop applying entries until SIGTERM.
 	HoldSteps bool `json:"hold_steps,omitempty"`
 	// SelfStop, when it is not "", names a data file of the storage engine.
 	// The process then stops by itself through its Halter, with
@@ -139,6 +144,9 @@ func runServer(path string) serverexitcodes.Item {
 	if spec.HoldSteps {
 		if !testport.Enabled {
 			failChild(errors.New("the hold of the steps of the storage engine needs the test-only build; run the tests with -tags osmiatest"))
+		}
+		if spec.SmallThresholds {
+			failChild(errors.New("the hold of the steps of the storage engine needs the release thresholds; with the small thresholds, a checkpoint waits for a held flush"))
 		}
 		hold = ctx.Done()
 	}

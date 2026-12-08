@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"slices"
@@ -61,6 +62,19 @@ func decodeRowIDCounterTableID(key []byte) (catalog.ObjectID, error) {
 	return catalog.ObjectID(id), nil
 }
 
+// decodeColumnarSeqTableID extracts the table ID from a columnar_seq key,
+// accepting either a shared or tenanted key layout.
+func decodeColumnarSeqTableID(key []byte) (catalog.ObjectID, error) {
+	if id, _, err := keyspace.DecodeColumnarSeqKey(key, false); err == nil {
+		return catalog.ObjectID(id), nil
+	}
+	id, _, err := keyspace.DecodeColumnarSeqKey(key, true)
+	if err != nil {
+		return 0, err
+	}
+	return catalog.ObjectID(id), nil
+}
+
 // ruleViolations returns the violations of TX-5 of the rules of the tables
 // of the state m: the unique constraints, the CHECK constraints, the links,
 // and the entries (including single-column bitmap indexes, row_id_map, and
@@ -68,6 +82,7 @@ func decodeRowIDCounterTableID(key []byte) (catalog.ObjectID, error) {
 // that decodeState reports.
 func ruleViolations(m Model) []Violation {
 	tables := map[catalog.ObjectID]*catalog.Table{}
+	streams := map[catalog.ObjectID]*catalog.Stream{}
 	for key, value := range m.Tables {
 		if !bytes.HasPrefix([]byte(key), keys.Descriptor.Tag()) {
 			continue
@@ -77,8 +92,11 @@ func ruleViolations(m Model) []Violation {
 			continue
 		}
 		if d, err := catalog.DecodeDescriptor(id, []byte(value)); err == nil {
-			if t, ok := d.(*catalog.Table); ok {
-				tables[id] = t
+			switch d := d.(type) {
+			case *catalog.Table:
+				tables[id] = d
+			case *catalog.Stream:
+				streams[id] = d
 			}
 		}
 	}
@@ -90,8 +108,8 @@ func ruleViolations(m Model) []Violation {
 		return sorted[lo:hi]
 	}
 	var vs []Violation
-	// Report orphan index_entry, unique_entry, row_id_map, and row_id_counter
-	// keys whose table has no descriptor.
+	// Report orphan index_entry, unique_entry, row_id_map, row_id_counter,
+	// columnar_seq, and stream keys whose object has no descriptor.
 	for _, key := range sorted {
 		kb := []byte(key)
 		switch {
@@ -123,6 +141,90 @@ func ruleViolations(m Model) []Violation {
 			} else if tables[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has unique_entry key %x of the table %d, which has no descriptor", kb, id))
 			}
+		case bytes.HasPrefix(kb, keys.ColumnarSeq.Tag()):
+			id, err := decodeColumnarSeqTableID(kb)
+			if err != nil {
+				vs = append(vs, stateViolation("the columnar_seq key %x does not decode: %v", kb, err))
+			} else if tables[id] == nil {
+				vs = append(vs, stateViolation("the state has columnar_seq key %x of the table %d, which has no descriptor", kb, id))
+			} else if !tables[id].AppendOnly {
+				vs = append(vs, stateViolation("the state has columnar_seq key %x of the standard table %d", kb, id))
+			}
+		case bytes.HasPrefix(kb, keys.StreamEvent.Tag()):
+			id, _, _, err := keyspace.DecodeStreamEventPrefix(kb)
+			if err != nil {
+				vs = append(vs, stateViolation("the stream_event key %x does not decode: %v", kb, err))
+			} else if streams[catalog.ObjectID(id)] == nil {
+				vs = append(vs, stateViolation("the state has stream_event key %x of the stream %d, which has no descriptor", kb, id))
+			}
+		case bytes.HasPrefix(kb, keys.StreamMeta.Tag()):
+			id, _, err := keyspace.DecodeStreamMetaPrefix(kb)
+			if err != nil {
+				vs = append(vs, stateViolation("the stream_meta key %x does not decode: %v", kb, err))
+			} else if streams[catalog.ObjectID(id)] == nil {
+				vs = append(vs, stateViolation("the state has stream_meta key %x of the stream %d, which has no descriptor", kb, id))
+			}
+		case bytes.HasPrefix(kb, keys.StreamEnd.Tag()):
+			id, err := keyspace.DecodeStreamEndKey(kb)
+			if err != nil {
+				vs = append(vs, stateViolation("the stream_end key %x does not decode: %v", kb, err))
+			} else if streams[catalog.ObjectID(id)] == nil {
+				vs = append(vs, stateViolation("the state has stream_end key %x of the stream %d, which has no descriptor", kb, id))
+			}
+		}
+	}
+	for _, tid := range slices.Sorted(maps.Keys(m.Columnar)) {
+		if len(m.Columnar[tid]) == 0 {
+			continue
+		}
+		t := tables[catalog.ObjectID(tid)]
+		if t == nil {
+			vs = append(vs, stateViolation("the columnar store has %d rows of the table %d, which has no descriptor", len(m.Columnar[tid]), tid))
+		} else if !t.AppendOnly {
+			vs = append(vs, stateViolation("the columnar store has %d rows of the standard table %d", len(m.Columnar[tid]), tid))
+		}
+	}
+	type streamSeqKey struct {
+		hasTenant bool
+		tenant    string
+		seq       uint64
+	}
+	streamHave := map[catalog.ObjectID]map[streamSeqKey]bool{}
+	for _, sid := range slices.Sorted(maps.Keys(m.Streams)) {
+		if streams[catalog.ObjectID(sid)] == nil {
+			vs = append(vs, stateViolation("the stream layer has stream %d, which has no descriptor", sid))
+			continue
+		}
+		have := map[streamSeqKey]bool{}
+		for idx, se := range m.Streams[sid] {
+			ev, err := logentry.DecodeStreamEvent([]byte(se.Data))
+			if err != nil {
+				vs = append(vs, stateViolation("the stream %d event %d at position %d does not decode: %v", sid, idx, se.Pos, err))
+				continue
+			}
+			if ev.Type == "" {
+				vs = append(vs, stateViolation("the stream %d event %d at position %d has an empty TYPE", sid, idx, se.Pos))
+			}
+			have[streamSeqKey{hasTenant: ev.HasTenant, tenant: ev.Tenant, seq: ev.Seq}] = true
+		}
+		streamHave[catalog.ObjectID(sid)] = have
+	}
+	for _, sid := range slices.Sorted(maps.Keys(streams)) {
+		have := streamHave[sid]
+		for _, key := range within(keyspace.StreamEventGroupSpan(uint64(sid))) {
+			if _, kt, seq, err := keyspace.DecodeStreamBySeqKey([]byte(key)); err == nil {
+				tid, hasTenant := kt.ID()
+				if !have[streamSeqKey{hasTenant: hasTenant, tenant: tid, seq: seq}] {
+					vs = append(vs, stateViolation("the stream %d has live stream_event key %x (seq %d), which is missing from the Stream layer", sid, key, seq))
+				}
+				continue
+			}
+			if _, kt, seq, err := keyspace.DecodeStreamSchedBySeqKey([]byte(key)); err == nil {
+				tid, hasTenant := kt.ID()
+				if !have[streamSeqKey{hasTenant: hasTenant, tenant: tid, seq: seq}] {
+					vs = append(vs, stateViolation("the stream %d has scheduled stream_event key %x (seq %d), which is missing from the Stream layer", sid, key, seq))
+				}
+			}
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(tables)) {
@@ -130,6 +232,10 @@ func ruleViolations(m Model) []Violation {
 		rules, err := newTxModel().rulesOf(t)
 		if err != nil {
 			vs = append(vs, stateViolation("the rules of the table %d do not parse: %v", id, err))
+			continue
+		}
+		if t.AppendOnly {
+			vs = append(vs, columnarRuleViolations(t, rules, m, within)...)
 			continue
 		}
 		state := tableState{
@@ -414,33 +520,40 @@ func stateViolation(format string, args ...any) Violation {
 	return Violation{Check: CheckNameState, Invariant: "TX-5", Message: fmt.Sprintf(format, args...)}
 }
 
-// decodedState is the content of the Table / State layer, with the tables of
-// the namespace public decoded.
+// decodedState is the content of the Table / State, Columnar, and Stream
+// layers, with the tables and Streams of the namespace public decoded.
 type decodedState struct {
 	// tables holds each table of the namespace public by its name, and
 	// streams the value of the descriptor of each Stream of the namespace
 	// public, which does not hold the object ID of the Stream, by its name.
-	tables  map[string]decodedTable
-	streams map[string]string
+	tables       map[string]decodedTable
+	streams      map[string]string
+	streamEvents map[string][]string
 	// other holds each key that is not a descriptor, a name, or a row of
 	// such a table, a descriptor or a name of such a Stream, a key of the
 	// events of the Streams, and not the id_counter, an entry, or a counter
-	// of an AUTO_INCREMENT column, with its value.
+	// of an AUTO_INCREMENT or columnar_seq column, with its value.
 	other map[string]string
 }
 
 // decodedTable is a table of the namespace public: the value of its
-// descriptor, which does not hold the object ID of the table, and the
-// rowSet of its rows.
+// descriptor, which does not hold the object ID of the table, the rowSet of
+// its KV rows, and the rowSet of its Columnar rows.
 type decodedTable struct {
-	descriptor string
-	rows       []string
+	descriptor   string
+	rows         []string
+	columnarRows []string
 }
 
-// decodeState decodes the content of the Table / State layer m. It returns
-// the violations of TX-5 that it finds on the way.
+// decodeState decodes the content of the Table / State, Columnar, and Stream
+// layers of m. It returns the violations of TX-5 that it finds on the way.
 func decodeState(m Model) (decodedState, []Violation) {
-	s := decodedState{tables: map[string]decodedTable{}, streams: map[string]string{}, other: map[string]string{}}
+	s := decodedState{
+		tables:       map[string]decodedTable{},
+		streams:      map[string]string{},
+		streamEvents: map[string][]string{},
+		other:        map[string]string{},
+	}
 	var vs []Violation
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	names := map[catalog.ObjectID]string{}
@@ -497,10 +610,11 @@ func decodeState(m Model) (decodedState, []Violation) {
 			continue
 		case bytes.HasPrefix(k, keys.IdCounter.Tag()), isEntryKey(k),
 			bytes.HasPrefix(k, keys.RowIdMap.Tag()), bytes.HasPrefix(k, keys.RowIdCounter.Tag()),
-			bytes.HasPrefix(k, keys.AutoIncrement.Tag()):
-			// The entries follow from the rows, which CheckState compares
-			// with them. A counter of an AUTO_INCREMENT column is at least
-			// the highest number that it gave, and can be higher.
+			bytes.HasPrefix(k, keys.AutoIncrement.Tag()), bytes.HasPrefix(k, keys.ColumnarSeq.Tag()):
+			// The entries and columnar sequence counters follow from the rows,
+			// which CheckState compares with them. A counter of an
+			// AUTO_INCREMENT column is at least the highest number that it
+			// gave, and can be higher.
 			continue
 		case bytes.HasPrefix(k, keys.TableRow.Tag()):
 			id, err := rowTable(k)
@@ -520,13 +634,35 @@ func decodeState(m Model) (decodedState, []Violation) {
 			continue
 		}
 		s.streams[streamNames[id]] = d
+		if evs, ok := m.Streams[logentry.StreamID(id)]; ok {
+			var texts []string
+			for _, se := range evs {
+				if ev, err := logentry.DecodeStreamEvent([]byte(se.Data)); err == nil && isLiveStreamEvent(m, logentry.StreamID(id), ev) {
+					texts = append(texts, canonicalStreamEvent(ev))
+				}
+			}
+			slices.Sort(texts)
+			s.streamEvents[streamNames[id]] = texts
+		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(names)) {
 		if tables[id] == nil {
 			vs = append(vs, stateViolation("the name %s names the table %d, which has no descriptor", names[id], id))
 			continue
 		}
-		s.tables[names[id]] = decodedTable{descriptor: m.Tables[string(catalog.DescriptorKey(id))]}
+		dt := decodedTable{descriptor: m.Tables[string(catalog.DescriptorKey(id))]}
+		if t := tables[id]; t.AppendOnly {
+			if crows := m.Columnar[uint64(id)]; len(crows) > 0 {
+				var rows [][]Value
+				for _, r := range crows {
+					if vals, err := decodeAppendValue(t, r.Value); err == nil {
+						rows = append(rows, vals)
+					}
+				}
+				dt.columnarRows = rowSet(rows)
+			}
+		}
+		s.tables[names[id]] = dt
 	}
 	for _, id := range slices.Sorted(maps.Keys(rowKeys)) {
 		t, ks := tables[id], rowKeys[id]
@@ -642,4 +778,147 @@ func entryRowViolations(lsn logentry.LSN, ch *entryChanges) []Violation {
 		}
 	}
 	return vs
+}
+
+// columnarRuleViolations checks TX-5 on the Columnar Store rows and
+// columnar_seq counters of the Append-Only table t.
+func columnarRuleViolations(t *catalog.Table, rules *tableRules, m Model, within func(keyspace.Span) []string) []Violation {
+	var vs []Violation
+	id := t.ID
+	for _, key := range within(keyspace.TableRowGroupSpan(uint64(id))) {
+		vs = append(vs, stateViolation("the Append-Only table %d has KV table_row key %x", id, key))
+	}
+	seqCounters := map[string]uint64{}
+	for _, key := range within(keyspace.ColumnarSeqGroupSpan(uint64(id))) {
+		if _, _, err := keyspace.DecodeColumnarSeqKey([]byte(key), t.HasTenant()); err != nil {
+			vs = append(vs, stateViolation("the Append-Only table %d columnar_seq key %x does not decode: %v", id, key, err))
+			continue
+		}
+		highest, err := seqValue([]byte(m.Tables[key]))
+		if err != nil {
+			vs = append(vs, stateViolation("the Append-Only table %d columnar_seq value %x does not decode: %v", id, key, err))
+			continue
+		}
+		seqCounters[key] = highest
+	}
+	timePos, hasTime := t.ColumnIndex(t.TimeIndexColumn)
+	tenantPos, hasTenantCol := t.ColumnIndex(t.TenantColumn)
+	type seqKey struct {
+		tenant string
+		seq    uint64
+	}
+	seenSeq := map[seqKey]bool{}
+	maxSeqs := map[string]uint64{}
+	for idx, r := range m.Columnar[uint64(id)] {
+		if r.Seq == 0 {
+			vs = append(vs, stateViolation("the columnar row %d of the Append-Only table %d has sequence number 0", idx, id))
+		} else {
+			sk := seqKey{tenant: r.Tenant, seq: r.Seq}
+			if seenSeq[sk] {
+				vs = append(vs, stateViolation("the Append-Only table %d has duplicate columnar sequence number %d for tenant %q", id, r.Seq, r.Tenant))
+			}
+			seenSeq[sk] = true
+		}
+		if t.HasTenant() {
+			if r.Tenant == "" {
+				vs = append(vs, stateViolation("the columnar row %d of the tenanted Append-Only table %d has an empty tenant", idx, id))
+			}
+		} else if r.Tenant != "" {
+			vs = append(vs, stateViolation("the columnar row %d of the shared Append-Only table %d has tenant %q", idx, id, r.Tenant))
+		}
+		kt := keyspace.NoTenant()
+		if t.HasTenant() {
+			kt = keyspace.ForTenant(r.Tenant)
+		}
+		if ctrKey, err := keyspace.ColumnarSeqKey(uint64(id), kt); err == nil {
+			ck := string(ctrKey)
+			if r.Seq > maxSeqs[ck] {
+				maxSeqs[ck] = r.Seq
+			}
+		}
+		vals, err := decodeAppendValue(t, r.Value)
+		if err != nil {
+			vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d does not decode: %v", idx, r.Seq, id, err))
+			continue
+		}
+		var nullCols []string
+		for i, c := range t.Columns {
+			if vals[i].isNull() && !c.Type.Nullable() {
+				nullCols = append(nullCols, c.Name)
+			}
+		}
+		if len(nullCols) > 0 {
+			vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d has NULL in the columns %s, which do not allow NULL", idx, r.Seq, id, strings.Join(nullCols, ", ")))
+		}
+		if hasTime {
+			if vals[timePos].Timestamp == nil {
+				vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d has NULL TIME INDEX", idx, r.Seq, id))
+			} else if at, perr := parseTimestamp(*vals[timePos].Timestamp); perr != nil || at.UnixMicro() != r.Time {
+				vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d has TIME INDEX %v, which does not match row time %d", idx, r.Seq, id, *vals[timePos].Timestamp, r.Time))
+			}
+		}
+		if t.HasTenant() && hasTenantCol {
+			if vals[tenantPos].String == nil || *vals[tenantPos].String != r.Tenant {
+				vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d has tenant column value that does not match row tenant %q", idx, r.Seq, id, r.Tenant))
+			}
+		}
+		for _, ck := range rules.checks {
+			ev := rowEvaluator(t, vals)
+			o, err := ev.eval(ck.cond, boolType)
+			switch {
+			case err != nil:
+				vs = append(vs, stateViolation("the condition of the CHECK constraint %s of the Append-Only table %d does not evaluate on columnar row %d (seq %d): %v", ck.name, id, idx, r.Seq, err))
+			case o.ok && o.v.Bool != nil && !*o.v.Bool:
+				vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d breaks the CHECK constraint %s", idx, r.Seq, id, ck.name))
+			}
+		}
+	}
+	for _, ctrKey := range slices.Sorted(maps.Keys(maxSeqs)) {
+		maxSeq := maxSeqs[ctrKey]
+		highest, ok := seqCounters[ctrKey]
+		if !ok {
+			vs = append(vs, stateViolation("the Append-Only table %d has live columnar rows up to seq %d and no columnar_seq entry %x", id, maxSeq, ctrKey))
+		} else if highest < maxSeq {
+			vs = append(vs, stateViolation("the Append-Only table %d columnar_seq entry %x has highest_seq %d, below max live seq %d", id, ctrKey, highest, maxSeq))
+		}
+	}
+	return vs
+}
+
+// isLiveStreamEvent reports whether ev still has a live visible or scheduled
+// stream_event index key in m.Tables (excluding purged or truncated positions
+// awaiting background StreamDelete retirement).
+func isLiveStreamEvent(m Model, sid logentry.StreamID, ev logentry.StreamEvent) bool {
+	kt := keyspace.NoTenant()
+	if ev.HasTenant {
+		kt = keyspace.ForTenant(ev.Tenant)
+	}
+	if k, err := keyspace.StreamBySeqKey(uint64(sid), kt, ev.Seq); err == nil {
+		if _, ok := m.Tables[string(k)]; ok {
+			return true
+		}
+	}
+	if k, err := keyspace.StreamSchedBySeqKey(uint64(sid), kt, ev.Seq); err == nil {
+		if _, ok := m.Tables[string(k)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalStreamEvent returns a deterministic non-temporal representation of
+// ev for serial-equivalence comparison (omitting event_id, seq, emitted_at,
+// and visible_at).
+func canonicalStreamEvent(ev logentry.StreamEvent) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "t=%t:%q|type=%q|ok=%t:%q|h=", ev.HasTenant, ev.Tenant, ev.Type, ev.HasOrderingKey, ev.OrderingKey)
+	for i, h := range ev.Headers {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%q=%q", h.Name, h.Value)
+	}
+	b.WriteString("|p=")
+	b.WriteString(hex.EncodeToString(ev.Payload))
+	return b.String()
 }

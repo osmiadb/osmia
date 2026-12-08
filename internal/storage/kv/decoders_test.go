@@ -271,9 +271,7 @@ func TestEachDecoderOfTheDiskHasAFuzzTarget(t *testing.T) {
 	roots := []string{
 		filepath.Join("..", "..", "format"),
 		filepath.Join("..", "..", "journal", "commitlog"),
-		filepath.Join("internal"),
-		filepath.Join("..", "internal"),
-		filepath.Join("..", "statemachine"),
+		filepath.Join(".."),
 	}
 	seen := map[string]bool{}
 	var dirs []string
@@ -303,8 +301,8 @@ func TestEachDecoderOfTheDiskHasAFuzzTarget(t *testing.T) {
 			t.Errorf("the decoders %q of %s have no allocation-guarded fuzz target", got, dir)
 		}
 	}
-	if decoders < 100 {
-		t.Errorf("found %d decoders across persistent format trees, want at least 100", decoders)
+	if decoders < 110 {
+		t.Errorf("found %d decoders across persistent format trees, want at least 110", decoders)
 	}
 }
 

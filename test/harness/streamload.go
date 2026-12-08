@@ -104,6 +104,15 @@ var loadStreams = []streamSpec{
 	},
 }
 
+// crashStream is a Stream created, emitted to, and dropped in crashTxLoad.
+const crashStream = "ev_crash"
+
+var crashStreamSpec = streamSpec{
+	name:     crashStream,
+	settings: "max_size = '1 MiB'",
+	maxSize:  1 << 20,
+}
+
 // streamPrefix begins the name of each Stream of the load.
 const streamPrefix = "ev_"
 
@@ -112,6 +121,9 @@ func isStreamName(name string) bool { return strings.HasPrefix(name, streamPrefi
 
 // streamSpecOf returns the Stream of the load with the name name.
 func streamSpecOf(name string) (streamSpec, bool) {
+	if name == crashStream {
+		return crashStreamSpec, true
+	}
 	all := slices.Concat(loadStreams, consumerStreams)
 	i := slices.IndexFunc(all, func(s streamSpec) bool { return s.name == name })
 	if i < 0 {

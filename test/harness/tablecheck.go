@@ -209,7 +209,9 @@ func (c *txChecker) checkEntryWrites(b *batchRun, ch *entryChanges, add func(inv
 	}
 	for _, key := range slices.Sorted(maps.Keys(b.counters)) {
 		if _, ok := ch.counters[key]; !ok {
-			add("TX-2", "does not write the counter %x of the AUTO_INCREMENT column whose numbers its statements take", key)
+			if _, persisted := c.autoCounters[key]; !persisted {
+				add("TX-2", "does not write the counter %x of the AUTO_INCREMENT column whose numbers its statements take", key)
+			}
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(ch.counters)) {
@@ -219,7 +221,9 @@ func (c *txChecker) checkEntryWrites(b *batchRun, ch *entryChanges, add func(inv
 	}
 	for _, key := range slices.Sorted(maps.Keys(b.rowIDCounters)) {
 		if _, ok := ch.rowIDCounters[key]; !ok {
-			add("TX-2", "does not write the row_id_counter %x for the new rows of its statements", key)
+			if _, persisted := c.rowIDCounters[key]; !persisted {
+				add("TX-2", "does not write the row_id_counter %x for the new rows of its statements", key)
+			}
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(ch.rowIDCounters)) {
@@ -467,6 +471,25 @@ func (c *txChecker) checkNumbers(lsn logentry.LSN, numbers map[string][]Value, c
 				delete(c.given, key)
 			}
 		}
+		for key := range c.autoCounters {
+			if span.Contains([]byte(key)) {
+				delete(c.autoCounters, key)
+			}
+		}
+	}
+	if c.autoCounters != nil {
+		for _, ctrKey := range slices.Sorted(maps.Keys(ch.counters)) {
+			highest, err := access.DecodeCounter(ch.counters[ctrKey])
+			if err != nil {
+				c.add("TX-2", "the committed entry at LSN %d writes undecodable auto_increment counter %x: %v", lsn, ctrKey, err)
+				continue
+			}
+			if prev, ok := c.autoCounters[ctrKey]; ok && highest < prev {
+				c.add("TX-2", "the committed entry at LSN %d lowers auto_increment counter %x from %d to %d", lsn, ctrKey, prev, highest)
+				continue
+			}
+			c.autoCounters[ctrKey] = highest
+		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(numbers)) {
 		if c.given[key] == nil {
@@ -479,8 +502,25 @@ func (c *txChecker) checkNumbers(lsn logentry.LSN, numbers map[string][]Value, c
 				continue
 			}
 			c.given[key][text] = lsn
+			if c.autoCounters != nil {
+				if num, ok := counterUint64(n); ok {
+					if highest, hasCtr := c.autoCounters[key]; !hasCtr || highest < num {
+						c.add("TX-2", "the committed entry at LSN %d writes AUTO_INCREMENT number %d exceeding counter %x (%d)", lsn, num, key, highest)
+					}
+				}
+			}
 		}
 	}
+}
+
+func counterUint64(v Value) (uint64, bool) {
+	if v.Uint64 != nil {
+		return *v.Uint64, true
+	}
+	if v.Int64 != nil && *v.Int64 >= 0 {
+		return uint64(*v.Int64), true
+	}
+	return 0, false
 }
 
 // serialNumbers returns the statements of the request req of operation i

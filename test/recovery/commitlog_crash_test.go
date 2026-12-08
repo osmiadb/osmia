@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -542,26 +543,69 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 	})
 }
 
+// entriesWithStreamDelete builds n 3-store entries (KV + Stream + Columnar)
+// via entries and appends one final entry containing a StreamDelete range
+// deletion and a TablePut so stream position retirement is exercised across
+// multi-shard crash boundaries alongside Columnar deletes and TTL expiry.
+func entriesWithStreamDelete(t testing.TB, n int) [][]byte {
+	t.Helper()
+	out := entries(t, n)
+	del, err := logentry.EncodeEntry(logentry.Entry{
+		LeaderTime: t0.Add(time.Duration(n+1) * time.Millisecond),
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: []byte("k_after_sdel"), Value: []byte("ok")},
+			logentry.StreamDelete{Stream: 2, Ranges: []logentry.StreamPosRange{{Start: 0, End: 2}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeEntry StreamDelete: %v", err)
+	}
+	return append(out, del)
+}
+
 func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
-	opts := commitlog.Options{SegmentSize: 256}
+	opts := commitlog.Options{SegmentSize: 1024}
 	shardIDs := []string{"meta", "shard_0", "shard_1"}
 	allEntries := map[string][][]byte{
 		"meta":    entries(t, 10),
-		"shard_0": entries(t, 12),
-		"shard_1": entries(t, 8),
+		"shard_0": entriesWithStreamDelete(t, 18),
+		"shard_1": entriesWithStreamDelete(t, 10),
 	}
 	digests := make(map[string][]statemachine.Digest, len(shardIDs))
 	for _, id := range shardIDs {
 		digests[id] = replayDigests(t, allEntries[id])
 	}
 
-	rec := vfs.NewRecording(vfs.NewMem())
+	// Pre-warm each shard with 2 entries so the VFS recording begins on live
+	// multi-shard group-commit writes, checkpoints, and columnar steps.
+	const warm = 2
+	startDisk := vfs.NewMem()
+	clWarm, err := commitlog.Open(startDisk, commitLogDir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range shardIDs {
+		s, err := clWarm.Shard(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := openMachine(t, startDisk, filepath.Join("shards", id))
+		appendCommitted(t, s, allEntries[id][:warm]...)
+		runTo(t, s, m, warm)
+		closeMachine(t, m)
+	}
+	if err := clWarm.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := vfs.NewRecording(startDisk)
 	cl, err := commitlog.Open(rec, commitLogDir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	handles := make(map[string]*commitlog.ShardLog, len(shardIDs))
 	machines := make(map[string]*statemachine.Machine, len(shardIDs))
+	nextIdx := make(map[string]int, len(shardIDs))
 	for _, id := range shardIDs {
 		s, err := cl.Shard(id)
 		if err != nil {
@@ -569,34 +613,77 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 		}
 		handles[id] = s
 		machines[id] = openMachine(t, rec, filepath.Join("shards", id))
+		nextIdx[id] = warm
 	}
 
 	var acks []clAck
 	var cps []clCheckpoint
-	applyPhase := func(id string, from, to int, cp bool) {
-		for _, data := range allEntries[id][from:to] {
-			lsn, err := handles[id].Append(t.Context(), data)
-			if err != nil {
-				t.Fatal(err)
+	for _, id := range shardIDs {
+		acks = append(acks, clAck{shard: id, lsn: warm, boundary: 0})
+	}
+	// groupBurst appends one entry to every shard in target still below its
+	// target index without waiting in between, exercising multi-shard group
+	// commit frames, then waits for all appended entries in that round.
+	groupBurst := func(targets map[string]int) {
+		for {
+			type pending struct {
+				id  string
+				lsn logentry.LSN
 			}
-			if err := handles[id].WaitCommitted(t.Context(), lsn); err != nil {
-				t.Fatal(err)
+			var batch []pending
+			for _, id := range shardIDs {
+				idx := nextIdx[id]
+				if idx >= targets[id] {
+					continue
+				}
+				lsn, err := handles[id].Append(t.Context(), allEntries[id][idx])
+				if err != nil {
+					t.Fatal(err)
+				}
+				nextIdx[id] = idx + 1
+				batch = append(batch, pending{id: id, lsn: lsn})
 			}
-			acks = append(acks, clAck{shard: id, lsn: lsn, boundary: len(rec.Ops())})
+			if len(batch) == 0 {
+				break
+			}
+			for _, p := range batch {
+				if err := handles[p.id].WaitCommitted(t.Context(), p.lsn); err != nil {
+					t.Fatal(err)
+				}
+				acks = append(acks, clAck{shard: p.id, lsn: p.lsn, boundary: len(rec.Ops())})
+			}
 		}
-		runTo(t, handles[id], machines[id], logentry.LSN(to))
-		if cp {
-			checkpoint(t, handles[id], machines[id])
-			cps = append(cps, clCheckpoint{shard: id, lsn: logentry.LSN(to), endBoundary: len(rec.Ops())})
+		for _, id := range shardIDs {
+			runTo(t, handles[id], machines[id], logentry.LSN(nextIdx[id]))
 		}
 	}
+	steps := 0
+	doCheckpoint := func(id string) {
+		startB := len(rec.Ops())
+		at := logentry.LSN(nextIdx[id])
+		checkpoint(t, handles[id], machines[id])
+		cps = append(cps, clCheckpoint{shard: id, lsn: at, startBoundary: startB, endBoundary: len(rec.Ops())})
+		steps += runSteps(t, machines[id])
+	}
 
-	applyPhase("shard_1", 0, 4, true)
-	applyPhase("meta", 0, 5, true)
-	applyPhase("shard_0", 0, 6, true)
-	applyPhase("meta", 5, 10, false)
-	applyPhase("shard_0", 6, 12, false)
-	applyPhase("shard_1", 4, 8, false)
+	// Phase 1: multi-shard group commit through LSN 6, then flush mixed .cpart
+	// on shard_0 and checkpoint shard_1.
+	groupBurst(map[string]int{"meta": 6, "shard_0": 6, "shard_1": 6})
+	doCheckpoint("shard_0")
+	doCheckpoint("shard_1")
+
+	// Phase 2: ColumnarDelete(a) at LSN 9 on all shards, StreamDelete at LSN 11
+	// on shard_1, staggered checkpoints and .cpart compaction steps.
+	groupBurst(map[string]int{"meta": 10, "shard_0": 12, "shard_1": len(allEntries["shard_1"])})
+	doCheckpoint("meta")
+	doCheckpoint("shard_0")
+	doCheckpoint("shard_1")
+
+	// Phase 3: ColumnarDelete(b) at LSN 15, checkpoint + .cpart removal steps,
+	// then ExpireColumnarParts (17) and StreamDelete (19) on shard_0.
+	groupBurst(map[string]int{"meta": 10, "shard_0": 16, "shard_1": len(allEntries["shard_1"])})
+	doCheckpoint("shard_0")
+	groupBurst(map[string]int{"meta": 10, "shard_0": len(allEntries["shard_0"]), "shard_1": len(allEntries["shard_1"])})
 
 	for _, id := range shardIDs {
 		closeMachine(t, machines[id])
@@ -606,12 +693,29 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	}
 
 	ops := rec.Ops()
-	// Sample every 10th boundary plus final boundaries across LoseUnsynced and KeepUnsynced
-	// to verify end-to-end StateMachine digest consistency across multi-shard CommitLog crashes.
-	for b := 0; b <= len(ops); b++ {
-		if b%10 != 0 && b != len(ops) {
-			continue
+	if steps == 0 {
+		t.Fatalf("recording ran 0 columnar steps across %d ops, want at least 1", len(ops))
+	}
+	removedSeg := false
+	for _, op := range ops {
+		if op.Kind == vfs.OpRemove && strings.HasSuffix(op.Path, ".wal") {
+			removedSeg = true
+			break
 		}
+	}
+	if !removedSeg {
+		t.Fatalf("recording did not reclaim any .wal segment (%d ops)", len(ops))
+	}
+
+	allCrashes := append([]namedCrash{}, crashes...)
+	allCrashes = append(allCrashes, namedCrash{"tear each write after 1 byte and lose names", func(int) vfs.Crash { return tearOneByteLoseNames }})
+
+	gcPercent := debug.SetGCPercent(checkGCPercent)
+	defer debug.SetGCPercent(gcPercent)
+
+	var disks atomic.Int64
+	var splits atomic.Int64
+	err = testworkers.Each(len(ops)+1, func(b int) error {
 		mustHave := make(map[string]logentry.LSN, len(shardIDs))
 		for _, a := range acks {
 			if a.boundary <= b && a.lsn > mustHave[a.shard] {
@@ -624,57 +728,105 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 				cpFloor[cp.shard] = cp.lsn
 			}
 		}
-		for _, c := range []vfs.Crash{vfs.LoseUnsynced, vfs.KeepUnsynced} {
-			disk, err := rec.Crash(b, c)
+		checked := map[string]bool{}
+		for _, c := range allCrashes {
+			var fates []decidedFate
+			decide := c.crash(b)
+			disk, err := rec.Crash(b, func(i int, op vfs.Op) vfs.Fate {
+				f := decide(i, op)
+				fates = append(fates, decidedFate{Op: i, Fate: f})
+				return f
+			})
 			if err != nil {
-				t.Fatal(err)
+				return fmt.Errorf("Crash at boundary %d: %w", b, err)
 			}
+			key := fmt.Sprintf("%+v", fates)
+			if checked[key] {
+				continue
+			}
+			checked[key] = true
+			disks.Add(1)
+
 			clRe, err := commitlog.Open(disk, commitLogDir, opts)
 			if err != nil {
-				t.Fatalf("boundary %d: commitlog.Open: %v", b, err)
+				return fmt.Errorf("boundary %d (%v) with %q: commitlog.Open: %w", b, opBefore(ops, b), c.name, err)
 			}
 			for _, id := range shardIDs {
 				s, err := clRe.Shard(id)
 				if err != nil {
-					t.Fatal(err)
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q: Shard: %w", b, id, err)
 				}
 				committed := s.CommittedLSN()
 				if committed < mustHave[id] || int(committed) >= len(digests[id]) {
-					t.Fatalf("boundary %d shard %q: CommittedLSN=%d, want [%d, %d]", b, id, committed, mustHave[id], len(digests[id])-1)
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q with %q: CommittedLSN=%d, want [%d, %d]", b, id, c.name, committed, mustHave[id], len(digests[id])-1)
 				}
 				m, err := statemachine.Open(disk, filepath.Join("shards", id), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
 				if err != nil {
-					t.Fatalf("boundary %d shard %q: statemachine.Open: %v", b, id, err)
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q with %q: statemachine.Open: %w", b, id, c.name, err)
 				}
 				start, at := m.AppliedLSN(), m.StateLSN()
 				if start < cpFloor[id] || start > at || at > committed {
-					t.Fatalf("boundary %d shard %q: AppliedLSN=%d with the table / state layer at %d, want [%d, %d]", b, id, start, at, cpFloor[id], committed)
+					_ = m.Close()
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q with %q: AppliedLSN=%d with StateLSN=%d, want [%d, %d]", b, id, c.name, start, at, cpFloor[id], committed)
+				}
+				if start < at {
+					splits.Add(1)
 				}
 				if err := tryRunTo(t.Context(), s, m, at); err != nil {
-					t.Fatalf("boundary %d shard %q: tryRunTo(%d): %v", b, id, at, err)
+					_ = m.Close()
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q with %q: tryRunTo(%d): %w", b, id, c.name, at, err)
 				}
 				got, err := m.Digest()
 				if err != nil {
-					t.Fatal(err)
+					_ = m.Close()
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q: Digest(%d): %w", b, id, at, err)
 				}
 				if got != digests[id][at] {
-					t.Fatalf("boundary %d shard %q: initial digest mismatch at LSN %d", b, id, at)
+					_ = m.Close()
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q with %q: initial digest mismatch at LSN %d", b, id, c.name, at)
 				}
 				if err := tryRunTo(t.Context(), s, m, committed); err != nil {
-					t.Fatalf("boundary %d shard %q: tryRunTo(%d): %v", b, id, committed, err)
+					_ = m.Close()
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q with %q: tryRunTo(%d): %w", b, id, c.name, committed, err)
 				}
 				got, err = m.Digest()
 				if err != nil {
-					t.Fatal(err)
+					_ = m.Close()
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q: Digest(%d): %w", b, id, committed, err)
 				}
 				if got != digests[id][committed] {
-					t.Fatalf("boundary %d shard %q: final digest mismatch at LSN %d", b, id, committed)
+					_ = m.Close()
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q with %q: final digest mismatch at LSN %d", b, id, c.name, committed)
 				}
-				closeMachine(t, m)
+				if err := m.Close(); err != nil {
+					_ = clRe.Close()
+					return fmt.Errorf("boundary %d shard %q: machine.Close: %w", b, id, err)
+				}
 			}
 			if err := clRe.Close(); err != nil {
-				t.Fatal(err)
+				return fmt.Errorf("boundary %d: commitlog.Close: %w", b, err)
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	if disks.Load() <= int64(len(ops)+1) {
+		t.Fatalf("checked only %d unique crash disks across %d boundaries, want torn/random fates to exercise distinct states", disks.Load(), len(ops)+1)
+	}
+	if splits.Load() == 0 {
+		t.Fatalf("checked %d unique crash disks with 0 split-LSN recoveries (AppliedLSN < StateLSN)", disks.Load())
+	}
+	t.Logf("checked %d unique crash disks across %d boundaries (%d columnar steps, %d split-LSN recoveries)", disks.Load(), len(ops)+1, steps, splits.Load())
 }

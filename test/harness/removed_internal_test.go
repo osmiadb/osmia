@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
 // opDropC is the operation of dropRequests that drops the table t1, which
@@ -330,4 +331,103 @@ func TestTheKeptCommitsHoldTheRangeDeletesOfADrop(t *testing.T) {
 	if ranges != 19 {
 		t.Errorf("the kept commits hold %d range deletes, want 19", ranges)
 	}
+}
+
+func TestCheckRemovedKeysColumnarAndStreamFalsification(t *testing.T) {
+	encode := func(t *testing.T, lsn logentry.LSN, muts ...logentry.Mutation) Commit {
+		t.Helper()
+		b, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: time.Unix(int64(lsn), 0), Mutations: muts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Commit{LSN: lsn, Data: b}
+	}
+	assertTX2 := func(t *testing.T, vs []Violation, word string) {
+		t.Helper()
+		for _, v := range vs {
+			if v.Invariant == "TX-2" && v.Check == CheckNameHistory && strings.Contains(v.Message, word) {
+				return
+			}
+		}
+		t.Errorf("CheckRemovedKeys reported %v, want TX-2 mentioning %q", vs, word)
+	}
+
+	const (
+		tblID    = catalog.ObjectID(20)
+		streamID = logentry.StreamID(30)
+	)
+	seqKey, err := keyspace.ColumnarSeqKey(uint64(tblID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	evKey, err := keyspace.StreamBySeqKey(uint64(streamID), keyspace.NoTenant(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("dropped Append-Only table with surviving columnar row and columnar_seq", func(t *testing.T) {
+		commits := []Commit{encode(t, 1, logentry.TableDelete{Key: catalog.DescriptorKey(tblID)})}
+		m := Model{
+			Tables:   map[string]string{string(seqKey): "\x08\x01"},
+			Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Seq: 1, Time: 100}}},
+		}
+		vs := CheckRemovedKeys(commits, State{LSN: 1}, m)
+		assertTX2(t, vs, "columnar rows of the table 20")
+		assertTX2(t, vs, "of the table 20")
+	})
+
+	t.Run("ColumnarDelete whole table and single tenant", func(t *testing.T) {
+		commits := []Commit{encode(t, 1, logentry.ColumnarDelete{TableID: uint64(tblID)})}
+		m := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Seq: 1, Time: 100}}}}
+		assertTX2(t, CheckRemovedKeys(commits, State{LSN: 1}, m), "ColumnarDelete")
+
+		commitsT := []Commit{encode(t, 1, logentry.ColumnarDelete{TableID: uint64(tblID), HasTenant: true, Tenant: "t1"})}
+		mOther := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Tenant: "t2", Seq: 1, Time: 100}}}}
+		if vs := CheckRemovedKeys(commitsT, State{LSN: 1}, mOther); len(vs) != 0 {
+			t.Fatalf("ColumnarDelete for t1 reported %v on t2 row, want none", vs)
+		}
+		mSame := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Tenant: "t1", Seq: 1, Time: 100}}}}
+		assertTX2(t, CheckRemovedKeys(commitsT, State{LSN: 1}, mSame), `tenant="t1"`)
+	})
+
+	t.Run("ExpireColumnarParts with surviving row in expired day", func(t *testing.T) {
+		const day = int32(10)
+		dayMicros := int64(day) * 86_400_000_000
+		commits := []Commit{encode(t, 1, logentry.ExpireColumnarParts{
+			TableID:    uint64(tblID),
+			Partitions: []logentry.ExpiredPartition{{PartitionDay: day, MaxTimestamp: dayMicros + 10}},
+		})}
+		mLive := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Seq: 1, Time: (int64(day) + 1) * 86_400_000_000}}}}
+		if vs := CheckRemovedKeys(commits, State{LSN: 1}, mLive); len(vs) != 0 {
+			t.Fatalf("ExpireColumnarParts reported %v on newer day, want none", vs)
+		}
+		mExpired := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Seq: 1, Time: dayMicros + 5}}}}
+		assertTX2(t, CheckRemovedKeys(commits, State{LSN: 1}, mExpired), "ExpireColumnarParts at LSN 1 expired")
+	})
+
+	t.Run("dropped Stream and StreamDelete drop/range", func(t *testing.T) {
+		commitsDrop := []Commit{encode(t, 1, logentry.TableDelete{Key: catalog.DescriptorKey(catalog.ObjectID(streamID))})}
+		mDrop := Model{
+			Tables: map[string]string{
+				string(evKey):                                     "x",
+				string(keyspace.StreamShardStatsKey(uint64(streamID))): "x",
+				string(keyspace.StreamEndKey(uint64(streamID))):        "x",
+			},
+			Streams: map[logentry.StreamID][]StreamEvent{streamID: {{Pos: 0, Data: "x"}}},
+		}
+		vs := CheckRemovedKeys(commitsDrop, State{LSN: 1}, mDrop)
+		assertTX2(t, vs, "has stream 30 in the stream layer")
+		assertTX2(t, vs, "of the stream 30")
+
+		commitsSDrop := []Commit{encode(t, 1, logentry.StreamDelete{Stream: streamID, Drop: true})}
+		assertTX2(t, CheckRemovedKeys(commitsSDrop, State{LSN: 1}, Model{Streams: map[logentry.StreamID][]StreamEvent{streamID: {{Pos: 0, Data: "x"}}}}), "StreamDelete(drop)")
+
+		commitsSRange := []Commit{encode(t, 1, logentry.StreamDelete{Stream: streamID, Ranges: []logentry.StreamPosRange{{Start: 2, End: 5}}})}
+		mKeep := Model{Streams: map[logentry.StreamID][]StreamEvent{streamID: {{Pos: 1, Data: "x"}, {Pos: 5, Data: "y"}}}}
+		if vs := CheckRemovedKeys(commitsSRange, State{LSN: 1}, mKeep); len(vs) != 0 {
+			t.Fatalf("StreamDelete [2,5) reported %v on positions 1 and 5, want none", vs)
+		}
+		mGone := Model{Streams: map[logentry.StreamID][]StreamEvent{streamID: {{Pos: 3, Data: "x"}}}}
+		assertTX2(t, CheckRemovedKeys(commitsSRange, State{LSN: 1}, mGone), "position 3")
+	})
 }

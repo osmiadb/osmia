@@ -23,8 +23,8 @@ func TestRecordOfAnEvent(t *testing.T) {
 
 func TestRecordOfEachType(t *testing.T) {
 	settings := []slog.Attr{slog.Bool("in_memory", true)}
-	r := ServerStarted("26.2", "127.0.0.1:7600", settings)
-	want := []slog.Attr{slog.String("version", "26.2"), slog.String("address", "127.0.0.1:7600"), slog.Any("settings", slog.GroupValue(settings...))}
+	r := ServerStarted("1.2.0", "127.0.0.1:7600", settings)
+	want := []slog.Attr{slog.String("version", "1.2.0"), slog.String("address", "127.0.0.1:7600"), slog.Any("settings", slog.GroupValue(settings...))}
 	if got := r.Fields(); !slices.EqualFunc(got, want, slog.Attr.Equal) {
 		t.Errorf("ServerStarted gives the fields %v, want %v", got, want)
 	}

@@ -156,7 +156,7 @@ func TestNoLineFollowsTheLastLine(t *testing.T) {
 	if !l.LogLast(t.Context(), events.DataCorrupted("read a block: checksum")) {
 		t.Fatal("LogLast did not write the last line")
 	}
-	l.Log(t.Context(), events.ServerStarted("0.0", "127.0.0.1:1", nil))
+	l.Log(t.Context(), events.ServerStarted("0.0.0", "127.0.0.1:1", nil))
 	l.Debug(t.Context(), "detail")
 	l.Log(t.Context(), events.Audit("CREATE ROLE r", nil, nil, nil, nil, "0af7651916cd43dd8448eb211c80319c"))
 	if l.LogLast(t.Context(), events.WriteFailed("sync")) {

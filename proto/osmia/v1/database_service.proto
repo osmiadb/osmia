@@ -42,7 +42,7 @@ service DatabaseService {
 message GetServerInfoRequest {}
 
 message GetServerInfoResponse {
-  string version = 1;            // For example, "26.2".
+  string version = 1;            // For example, "1.2.0".
   uint32 feature_level = 2;      // The level of the finalized features. In compatibility mode, it stays at the old level.
 }
 

@@ -22,7 +22,7 @@ func TestGetServerInfoOfABuildWithoutAVersion(t *testing.T) {
 		configurations: []configuration{configInMemory, configSingleNode},
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
-			checkServerInfo(t, s, c.entryPoint, "0.0")
+			checkServerInfo(t, s, c.entryPoint, "0.0.0")
 		},
 	})
 }
@@ -30,13 +30,26 @@ func TestGetServerInfoOfABuildWithoutAVersion(t *testing.T) {
 func TestGetServerInfoOfAReleaseBuild(t *testing.T) {
 	parallel(t)
 	path := filepath.Join(t.TempDir(), "osmia-release")
-	buildWithVersion(t, path, "26.2")
+	buildWithVersion(t, path, "1.2.0")
 	runScenario(t, scenario{
 		entryPoints:    entryPoints,
 		configurations: []configuration{configInMemory, configSingleNode},
 		run: func(t *testing.T, c combination) {
 			s := startServerAt(t, path, c.configuration)
-			checkServerInfo(t, s, c.entryPoint, "26.2")
+			checkServerInfo(t, s, c.entryPoint, "1.2.0")
+		},
+	})
+}
+
+func TestGetServerInfoOfAnInstalledReleaseModule(t *testing.T) {
+	parallel(t)
+	path := installReleaseModule(t, "1.2.0")
+	runScenario(t, scenario{
+		entryPoints:    entryPoints,
+		configurations: []configuration{configInMemory, configSingleNode},
+		run: func(t *testing.T, c combination) {
+			s := startServerAt(t, path, c.configuration)
+			checkServerInfo(t, s, c.entryPoint, "1.2.0")
 		},
 	})
 }
@@ -72,6 +85,48 @@ func buildWithVersion(t *testing.T, out, v string) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build %s with the version %s: %v\n%s", osmiaPackage, v, err, output)
 	}
+}
+
+// installReleaseModule synthesizes a release module proxy without local
+// replace directives for version v, installs cmd/osmia@v<v> offline with
+// "go install", and returns the installed binary path.
+func installReleaseModule(t *testing.T, v string) string {
+	t.Helper()
+	dependOnSources(t)
+
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatalf("resolve repository root: %v", err)
+	}
+	tag := "v" + v
+	proxyDir := filepath.Join(t.TempDir(), "proxy")
+	prep := exec.Command("go", "run", "./tools/modrelease", "-dir", repoRoot, "-proxy", proxyDir, "-version", tag)
+	prep.Dir = repoRoot
+	if output, err := prep.CombinedOutput(); err != nil {
+		t.Fatalf("build release module proxy for %s: %v\n%s", tag, err, output)
+	}
+
+	modCacheLines, err := goOutput("env", "GOMODCACHE")
+	if err != nil || len(modCacheLines) == 0 {
+		t.Fatalf("read GOMODCACHE: %v (%v)", err, modCacheLines)
+	}
+	downloadCache := filepath.Join(modCacheLines[0], "cache", "download")
+	binDir := filepath.Join(t.TempDir(), "bin")
+	cmd := exec.Command("go", "install", osmiaPackage+"@"+tag)
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(os.Environ(),
+		"GOWORK=off",
+		"CGO_ENABLED=0",
+		"GOFLAGS=-modcacherw",
+		"GOMODCACHE="+filepath.Join(t.TempDir(), "modcache"),
+		"GOPROXY=file://"+filepath.ToSlash(proxyDir)+",file://"+filepath.ToSlash(downloadCache),
+		"GONOSUMDB=*",
+		"GOBIN="+binDir,
+	)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go install %s@%s: %v\n%s", osmiaPackage, tag, err, output)
+	}
+	return filepath.Join(binDir, "osmia")
 }
 
 // startServerAt starts the osmia binary at path for the configuration cf, as

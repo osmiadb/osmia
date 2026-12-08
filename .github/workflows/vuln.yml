@@ -46,6 +46,12 @@ jobs:
         env:
           GOVULNCHECK: v1.10.0
         run: |
+          proxy="$RUNNER_TEMP/modproxy"
+          go run ./tools/modrelease -proxy "$proxy"
+          if [ -d "$proxy" ] && [ -n "$(ls -A "$proxy")" ]; then
+            export GOPROXY="file://$proxy,$(go env GOPROXY)"
+            export GONOSUMDB="github.com/osmiadb/osmia,github.com/osmiadb/osmia/*"
+          fi
           output="$RUNNER_TEMP/vuln.txt"
           failed="$RUNNER_TEMP/failed-vuln.tsv"
           : > "$output"

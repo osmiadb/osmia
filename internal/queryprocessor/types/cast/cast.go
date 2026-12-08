@@ -63,7 +63,7 @@ type Func func(types.Value) (types.Value, error)
 // to.
 func Compile(from, to types.Type) (Func, types.Type, error) {
 	typ := to
-	nullable := from.Kind() == 0 || from.Nullable() || from.Kind() == types.JSON && jsonScalars[to.Kind()]
+	nullable := from.Kind() == 0 || from.Nullable() || from.Kind() == types.JSON && (jsonScalars[to.Kind()] || to.Kind() == types.Nominal)
 	if nullable && !typ.Nullable() && types.CheckNullable(typ) == nil {
 		typ, _ = types.NullableOf(typ)
 	}
@@ -168,6 +168,9 @@ func convert(from, to types.Type) (Func, error) {
 	if from.Kind() == types.Ref || to.Kind() == types.Ref {
 		return nil, mismatch(from, to, "; a REF has no CAST, and <REF>.<column of the primary key> reads its key")
 	}
+	if from.Kind() == types.Nominal || to.Kind() == types.Nominal {
+		return convertNominal(from, to)
+	}
 	if from.Kind() == to.Kind() && from.Kind() != types.Decimal {
 		return identity(from, to)
 	}
@@ -176,6 +179,48 @@ func convert(from, to types.Type) (Func, error) {
 		return nil, mismatch(from, to, "")
 	}
 	return r(from, to)
+}
+
+// convertNominal handles CAST involving at least one Nominal type (neither
+// Nullable). Only M -> M, M <-> B (its base scalar type), and M <-> JSON are
+// allowed; all other combinations fail with TYPE_MISMATCH.
+func convertNominal(from, to types.Type) (Func, error) {
+	if from.Kind() == types.Nominal && to.Kind() == types.Nominal {
+		if from.Equal(to) {
+			return keep, nil
+		}
+		return nil, mismatch(from, to, "")
+	}
+	if from.Kind() == types.Nominal {
+		base, ok := from.BaseType()
+		if !ok {
+			return nil, mismatch(from, to, "")
+		}
+		if to.Kind() == types.JSON {
+			return compositeToJSON(from, to)
+		}
+		if to.Kind() == base.Kind() {
+			if base.Kind() == types.Decimal {
+				return decimalToDecimal(base, to)
+			}
+			return keep, nil
+		}
+		return nil, mismatch(from, to, "")
+	}
+	base, ok := to.BaseType()
+	if !ok {
+		return nil, mismatch(from, to, "")
+	}
+	if from.Kind() == types.JSON {
+		return jsonToScalar(from, base)
+	}
+	if from.Kind() == base.Kind() {
+		if base.Kind() == types.Decimal {
+			return decimalToDecimal(from, base)
+		}
+		return keep, nil
+	}
+	return nil, mismatch(from, to, "")
 }
 
 // identity returns the conversion from a type to a type of the same kind,

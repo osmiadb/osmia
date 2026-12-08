@@ -69,8 +69,8 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 				values(str("public"), str("plans"), str("name"), u64(2), str("STRING"), null(), null(), boolValue(false)),
 			}, false)
 			cl.checkBoth(t, "SELECT * FROM system.indexes", nil, viewColumns(systemviews.Indexes), []*osmiav1.Row{
-				values(str("public"), str("docs"), str("tags"), boolValue(true), u64(1)),
-				values(str("public"), str("docs"), str("total"), boolValue(false), u64(1)),
+				values(str("public"), str("docs"), str("tags"), boolValue(true), u64(1), boolValue(true), boolValue(false)),
+				values(str("public"), str("docs"), str("total"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
 			}, true)
 			cl.checkBoth(t, "SELECT * FROM system.constraints", nil, viewColumns(systemviews.Constraints), []*osmiav1.Row{
 				values(str("public"), str("docs"), str("_pkey"), str("PRIMARY_KEY"), str("id"), u64(1)),
@@ -322,11 +322,11 @@ func TestSystemIndexesOrderingAndExcludesRefKeys(t *testing.T) {
 			// Note: rows must be ordered by (schema_name, table_name, column_name)
 			// and must not include parent (automatic REF index on z_tbl, a_tbl, ref_only).
 			cl.checkBoth(t, "SELECT * FROM system.indexes", nil, viewColumns(systemviews.Indexes), []*osmiav1.Row{
-				values(str("alpha"), str("b_tbl"), str("b_col"), boolValue(false), u64(1)),
-				values(str("alpha"), str("b_tbl"), str("tags"), boolValue(true), u64(1)),
-				values(str("public"), str("a_tbl"), str("m_col"), boolValue(false), u64(1)),
-				values(str("public"), str("z_tbl"), str("a_arr"), boolValue(true), u64(1)),
-				values(str("public"), str("z_tbl"), str("z_col"), boolValue(false), u64(1)),
+				values(str("alpha"), str("b_tbl"), str("b_col"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
+				values(str("alpha"), str("b_tbl"), str("tags"), boolValue(true), u64(1), boolValue(true), boolValue(false)),
+				values(str("public"), str("a_tbl"), str("m_col"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
+				values(str("public"), str("z_tbl"), str("a_arr"), boolValue(true), u64(1), boolValue(true), boolValue(false)),
+				values(str("public"), str("z_tbl"), str("z_col"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
 			}, true)
 			// Verify EXPLAIN still uses the automatic REF index on ref_only and z_tbl.
 			cl.checkBoth(t, "EXPLAIN SELECT id FROM ref_only WHERE parent = 1", nil, explainColumns, []*osmiav1.Row{

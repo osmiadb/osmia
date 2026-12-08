@@ -593,13 +593,9 @@ func preparePage(tx statementTx, parsed *syntax.Parsed, params []types.Value, qu
 	if !paginated {
 		return prepare(tx, parsed, params, query)
 	}
-	typs := make([]types.Type, len(params))
-	for i, v := range params {
-		t, err := types.TypeOf(v)
-		if err != nil {
-			return nil, ofParameter(err, i)
-		}
-		typs[i] = t
+	typs, err := paramTypes(params)
+	if err != nil {
+		return nil, err
 	}
 	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}

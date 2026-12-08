@@ -165,3 +165,38 @@ func TestJSONGivesEachColumnItsOwnKey(t *testing.T) {
 		}
 	}
 }
+
+func TestOutputFormatsNominalColumns(t *testing.T) {
+	cols := []*osmiav1.Column{
+		{Name: "id", Type: "public.task_id"},
+		{Name: "amt", Type: "Nullable(billing.amount)"},
+		{Name: "tags", Type: "Array(public.plan_id)"},
+		{Name: "info", Type: "Struct(id public.task_id, amt Nullable(billing.amount))"},
+		{Name: "m", Type: "Map(public.plan_id, public.task_id)"},
+	}
+	row := []*osmiav1.Value{
+		int64Value(42),
+		{Kind: &osmiav1.Value_DecimalValue{DecimalValue: "12.55"}},
+		{Kind: &osmiav1.Value_ArrayValue{ArrayValue: &osmiav1.ArrayValue{Values: []*osmiav1.Value{stringValue("pro")}}}},
+		{Kind: &osmiav1.Value_StructValue{StructValue: &osmiav1.StructValue{Fields: []*osmiav1.Value{int64Value(7), nullValue()}}}},
+		{Kind: &osmiav1.Value_MapValue{MapValue: &osmiav1.MapValue{Entries: []*osmiav1.MapEntry{{Key: stringValue("a"), Value: int64Value(9)}}}}},
+	}
+	got, err := writeTable(cols, row)
+	if err != nil {
+		t.Fatalf("writeTable nominal: %v", err)
+	}
+	if !strings.Contains(got, "42") || !strings.Contains(got, "12.55") || !strings.Contains(got, `["pro"]`) || !strings.Contains(got, `{"id":7,"amt":null}`) || !strings.Contains(got, `{"a":9}`) {
+		t.Errorf("unexpected table output:\n%s", got)
+	}
+	var jb strings.Builder
+	w := newResultWriter(formatJSON, &jb)
+	if err := w.columns(cols); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.row(row); err != nil {
+		t.Fatal(err)
+	}
+	if gotJSON := strings.TrimSpace(jb.String()); gotJSON != `{"id":42,"amt":12.55,"tags":["pro"],"info":{"id":7,"amt":null},"m":{"a":9}}` {
+		t.Errorf("JSON nominal output = %s", gotJSON)
+	}
+}

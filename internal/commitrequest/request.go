@@ -26,6 +26,13 @@ type Request struct {
 	// Reads are the ranges that the transaction read. The request aborts
 	// when an entry after Snapshot wrote into one of them.
 	Reads []Range
+	// SharedSnapshot is the Shard 0 LSN of the SHARED-table state that a
+	// tenanted transaction read, when SharedReads is non-empty.
+	SharedSnapshot logentry.LSN
+	// SharedReads are the Shard 0 ranges of SHARED tables that a tenanted
+	// transaction read. The request aborts with SharedConflict when a Shard 0
+	// entry after SharedSnapshot wrote into one of them.
+	SharedReads []Range
 	// Writes are the ranges that the transaction declares as written. When
 	// the request commits, its entry joins the history with them, and a
 	// later request that read one of them conflicts with the entry.
@@ -602,8 +609,12 @@ type Answer struct {
 	// Read is, for Aborted with the reason Conflict, the index in the Reads
 	// of the request of the first read that an entry after the snapshot
 	// wrote into. Several entries can have written into reads of the
-	// request, and Read is the first read that any of them wrote into.
+	// request, and Read is the first read that any of them wrote into. When
+	// SharedConflict is true, Read indexes into SharedReads instead.
 	Read int
+	// SharedConflict is true when Aborted was caused by a Shard 0 write
+	// conflicting with SharedReads, rather than a conflict on Reads.
+	SharedConflict bool
 	// Catalog is the catalog version that BuildAgain asks for: the LSN of
 	// the last entry that changed the catalog.
 	Catalog logentry.LSN

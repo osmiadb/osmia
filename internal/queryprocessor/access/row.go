@@ -792,6 +792,8 @@ func appendPayload(dst []byte, t types.Type, v types.Value) []byte {
 	switch t.Kind() {
 	case types.Ref:
 		return appendPayload(dst, t.KeyType(), v)
+	case types.Nominal:
+		return appendPayload(dst, t.ValueType(), v)
 	case types.Bool:
 		if v.AsBool() {
 			return append(dst, 1)
@@ -1028,6 +1030,8 @@ func decodePayload(t types.Type, maxField types.FieldID, b []byte) (types.Value,
 	switch t.Kind() {
 	case types.Ref:
 		return decodePayload(t.KeyType(), maxField, b)
+	case types.Nominal:
+		return decodePayload(t.ValueType(), maxField, b)
 	case types.Bool:
 		if len(b) != 1 || b[0] > 1 {
 			return types.Value{}, fmt.Errorf("the BOOL value is not the byte 00 or 01")

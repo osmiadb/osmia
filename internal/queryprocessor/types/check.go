@@ -284,6 +284,18 @@ func (t Type) Check(v Value) error {
 	if t.kind == Ref {
 		return t.ValueType().Check(v)
 	}
+	if t.kind == Nominal {
+		if t.elem == nil {
+			if v.IsNull() {
+				if t.nullable {
+					return nil
+				}
+				return dberr.New(reasons.InvalidValue, "the value is NULL, and its type does not allow NULL")
+			}
+			return fmt.Errorf("the nominal type %s has no base type", t)
+		}
+		return t.ValueType().Check(v)
+	}
 	if v.IsNull() {
 		if t.nullable {
 			return nil

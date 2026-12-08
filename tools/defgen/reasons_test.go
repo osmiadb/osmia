@@ -99,52 +99,52 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 		{
 			name: "a metadata field with a reason that no error has",
 			edit: edit(reasonsPath, `reasons: "JOB_IN_PROGRESS"`, `reasons: "NO_SUCH_REASON"`),
-			want: "defs/reasons.txtpb: metadata field 12: the reason NO_SUCH_REASON of jobId is not the reason of an error in the list",
+			want: "defs/reasons.txtpb: metadata field 13: the reason NO_SUCH_REASON of jobId is not the reason of an error in the list",
 		},
 		{
 			name: "a metadata field with the same reason twice",
 			edit: edit(reasonsPath, `reasons: "JOB_IN_PROGRESS"`, `reasons: "JOB_IN_PROGRESS"`+"\n  reasons: \"JOB_IN_PROGRESS\""),
-			want: "defs/reasons.txtpb: metadata field 12: the reason JOB_IN_PROGRESS is in the reasons of jobId twice",
+			want: "defs/reasons.txtpb: metadata field 13: the reason JOB_IN_PROGRESS is in the reasons of jobId twice",
 		},
 		{
 			name: "a metadata field with both reasons and errors in words",
 			edit: edit(reasonsPath, `reasons: "JOB_IN_PROGRESS"`, `reasons: "JOB_IN_PROGRESS"`+"\n  errors_with_field: \"Errors of a job\""),
-			want: "defs/reasons.txtpb: metadata field 12: the field jobId must have either reasons or errors_with_field, and not both",
+			want: "defs/reasons.txtpb: metadata field 13: the field jobId must have either reasons or errors_with_field, and not both",
 		},
 		{
 			name: "a metadata field with neither reasons nor errors in words",
 			edit: edit(reasonsPath, "  reasons: \"JOB_IN_PROGRESS\"\n", ""),
-			want: "defs/reasons.txtpb: metadata field 12: the field jobId must have either reasons or errors_with_field, and not both",
+			want: "defs/reasons.txtpb: metadata field 13: the field jobId must have either reasons or errors_with_field, and not both",
 		},
 		{
 			name: "a metadata field with no description",
 			edit: edit(reasonsPath, `description: "The ID of the job that holds the slot"`, `description: ""`),
-			want: "defs/reasons.txtpb: metadata field 12: the field description of jobId is empty",
+			want: "defs/reasons.txtpb: metadata field 13: the field description of jobId is empty",
 		},
 		{
 			name: "a metadata field with a line break",
 			edit: edit(reasonsPath, "The ID of the job", `The ID\nof the job`),
-			want: "defs/reasons.txtpb: metadata field 12: a field of jobId has a line break, but an item must fit in one row of a table",
+			want: "defs/reasons.txtpb: metadata field 13: a field of jobId has a line break, but an item must fit in one row of a table",
 		},
 		{
 			name: "a metadata field with a name that is not valid",
 			edit: edit(reasonsPath, `name: "jobId"`, `name: "job id"`),
-			want: `defs/reasons.txtpb: metadata field 12: the name "job id" must be letters and digits`,
+			want: `defs/reasons.txtpb: metadata field 13: the name "job id" must be letters and digits`,
 		},
 		{
 			name: "a metadata field with a name that is not unique",
 			edit: edit(reasonsPath, `name: "jobId"`, `name: "column"`),
-			want: `defs/reasons.txtpb: metadata field 12: the name "column" is not unique; metadata field 10 has it`,
+			want: `defs/reasons.txtpb: metadata field 13: the name "column" is not unique; metadata field 10 has it`,
 		},
 		{
 			name: "a metadata field with a value that is not unique",
 			edit: edit(reasonsPath, `values: "request"`, `values: "row"`),
-			want: `defs/reasons.txtpb: metadata field 11: the value "row" of limit is not unique`,
+			want: `defs/reasons.txtpb: metadata field 12: the value "row" of limit is not unique`,
 		},
 		{
 			name: "a metadata field with a value that cannot be in a code span",
 			edit: edit(reasonsPath, `values: "request"`, "values: \"`request`\""),
-			want: "defs/reasons.txtpb: metadata field 11: the value \"`request`\" of limit must not be empty, and must have no \"`\" and no line break, because it is in a code span",
+			want: "defs/reasons.txtpb: metadata field 12: the value \"`request`\" of limit must not be empty, and must have no \"`\" and no line break, because it is in a code span",
 		},
 		{
 			name: "a metadata field that gives the identifier of another field",

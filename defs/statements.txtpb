@@ -161,6 +161,16 @@ statements {
   result {}
 }
 statements {
+  name: "CREATE TYPE"
+  class: "ddl"
+  result {}
+}
+statements {
+  name: "DROP TYPE"
+  class: "ddl"
+  result {}
+}
+statements {
   name: "CREATE TABLE"
   class: "ddl"
   result {}

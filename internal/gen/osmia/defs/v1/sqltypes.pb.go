@@ -69,6 +69,9 @@ const (
 	// `K`
 	// The type of the keys of the Map of the first argument.
 	ArgRule_ARG_RULE_KEY ArgRule = 13
+	// `Nullable(T)`
+	// A type that allows NULL.
+	ArgRule_ARG_RULE_NULLABLE ArgRule = 14
 )
 
 // Enum value maps for ArgRule.
@@ -88,6 +91,7 @@ var (
 		11: "ARG_RULE_STRING_LITERAL",
 		12: "ARG_RULE_FLOAT64_LITERAL",
 		13: "ARG_RULE_KEY",
+		14: "ARG_RULE_NULLABLE",
 	}
 	ArgRule_value = map[string]int32{
 		"ARG_RULE_UNSPECIFIED":     0,
@@ -104,6 +108,7 @@ var (
 		"ARG_RULE_STRING_LITERAL":  11,
 		"ARG_RULE_FLOAT64_LITERAL": 12,
 		"ARG_RULE_KEY":             13,
+		"ARG_RULE_NULLABLE":        14,
 	}
 )
 
@@ -176,6 +181,9 @@ const (
 	// `Array(K)`
 	// An Array of the type of the keys of the Map of the first argument.
 	ResultRule_RESULT_RULE_KEYS ResultRule = 10
+	// `T`
+	// The type of the first argument without Nullable.
+	ResultRule_RESULT_RULE_NON_NULL ResultRule = 11
 )
 
 // Enum value maps for ResultRule.
@@ -192,6 +200,7 @@ var (
 		8:  "RESULT_RULE_DECIMAL_DIVIDE",
 		9:  "RESULT_RULE_TIMESTAMP_OF_FIRST",
 		10: "RESULT_RULE_KEYS",
+		11: "RESULT_RULE_NON_NULL",
 	}
 	ResultRule_value = map[string]int32{
 		"RESULT_RULE_UNSPECIFIED":        0,
@@ -205,6 +214,7 @@ var (
 		"RESULT_RULE_DECIMAL_DIVIDE":     8,
 		"RESULT_RULE_TIMESTAMP_OF_FIRST": 9,
 		"RESULT_RULE_KEYS":               10,
+		"RESULT_RULE_NON_NULL":           11,
 	}
 )
 
@@ -690,7 +700,7 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x04type\x18\x01 \x01(\tH\x00R\x04type\x12/\n" +
 	"\x04rule\x18\x02 \x01(\x0e2\x19.osmia.defs.v1.ResultRuleH\x00R\x04rule\x12\x1a\n" +
 	"\bnullable\x18\x03 \x01(\bR\bnullableB\x04\n" +
-	"\x02of*\xd4\x02\n" +
+	"\x02of*\xeb\x02\n" +
 	"\aArgRule\x12\x18\n" +
 	"\x14ARG_RULE_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fARG_RULE_ANY\x10\x01\x12\x15\n" +
@@ -706,7 +716,8 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x12\x1b\n" +
 	"\x17ARG_RULE_STRING_LITERAL\x10\v\x12\x1c\n" +
 	"\x18ARG_RULE_FLOAT64_LITERAL\x10\f\x12\x10\n" +
-	"\fARG_RULE_KEY\x10\r*\xb5\x02\n" +
+	"\fARG_RULE_KEY\x10\r\x12\x15\n" +
+	"\x11ARG_RULE_NULLABLE\x10\x0e*\xcf\x02\n" +
 	"\n" +
 	"ResultRule\x12\x1b\n" +
 	"\x17RESULT_RULE_UNSPECIFIED\x10\x00\x12\x18\n" +
@@ -720,7 +731,8 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x1aRESULT_RULE_DECIMAL_DIVIDE\x10\b\x12\"\n" +
 	"\x1eRESULT_RULE_TIMESTAMP_OF_FIRST\x10\t\x12\x14\n" +
 	"\x10RESULT_RULE_KEYS\x10\n" +
-	"B\xb4\x01\n" +
+	"\x12\x18\n" +
+	"\x14RESULT_RULE_NON_NULL\x10\vB\xb4\x01\n" +
 	"\x11com.osmia.defs.v1B\rSqltypesProtoP\x01Z:github.com/osmiadb/osmia/internal/gen/osmia/defs/v1;defsv1\xa2\x02\x03ODX\xaa\x02\rOsmia.Defs.V1\xca\x02\rOsmia\\Defs\\V1\xe2\x02\x19Osmia\\Defs\\V1\\GPBMetadata\xea\x02\x0fOsmia::Defs::V1b\x06proto3"
 
 var (

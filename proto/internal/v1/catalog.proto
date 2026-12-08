@@ -26,7 +26,26 @@ message Descriptor {
     StreamDescriptor stream = 3;
     // Skip: as stream, for a Consumer.
     ConsumerDescriptor consumer = 4;
+    // Skip: as stream, for a nominal type.
+    TypeDescriptor nominal_type = 5;
   }
+}
+
+// TypeDescriptor is the definition of a nominal scalar type.
+message TypeDescriptor {
+  // The underlying ordered scalar type (never Nullable, never nominal).
+  ColumnType base_type = 1;
+  // The table columns that use this nominal type (including inside Nullable,
+  // Array, Struct, or Map), in the order of their table IDs and then column IDs.
+  repeated TypeUser users = 2;
+}
+
+// TypeUser is a table column that uses a nominal type.
+message TypeUser {
+  uint64 table_id = 1;
+  uint32 column_id = 2;
+  // The name of the table with its namespace, such as "public.tasks".
+  string table_name = 3;
 }
 
 // NamespaceDescriptor is the definition of a namespace.
@@ -93,6 +112,54 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   int64 ttl_interval_micros = 15;
+  // Whether the table is a SHARED standard table readable from tenanted
+  // requests on Shard 0.
+  //
+  // Skip: as tenant_column_id.
+  bool is_shared = 16;
+  // The highest ID that the table gave to a table-level LINK. It only grows.
+  // 0 is the value before the table gives the first ID.
+  //
+  // Skip: as tenant_column_id.
+  uint32 max_link_id = 17;
+  // The table-level LINK definitions of the table, in the order of their IDs.
+  //
+  // Skip: as tenant_column_id.
+  repeated LinkDescriptor links = 18;
+  // The table-level LINKs of tables that point to this table, in the order of
+  // their table IDs and then link IDs.
+  //
+  // Skip: as tenant_column_id.
+  repeated IncomingTableLink incoming_table_links = 19;
+}
+
+// LinkDescriptor is a table-level LINK definition on a standard table.
+message LinkDescriptor {
+  // The ID of the link in its table. It is 1 or more.
+  uint32 id = 1;
+  // The name of the link in its table.
+  string name = 2;
+  // The IDs of the constituent columns, in the order matching the target
+  // table's primary key.
+  repeated uint32 column_ids = 3;
+  // The target table by its object ID, namespace name, and table name.
+  uint64 target_table_id = 4;
+  string target_schema = 5;
+  string target_name = 6;
+}
+
+// IncomingTableLink is a table-level LINK of a table that points to the table
+// of the descriptor.
+message IncomingTableLink {
+  // The object ID of the child table. It is the ID of the table of the
+  // descriptor for a self-referencing link.
+  uint64 table_id = 1;
+  // The ID of the link in the child table.
+  uint32 link_id = 2;
+  // The name of the child table with its namespace, such as "public.tasks".
+  string table_name = 3;
+  // The name of the link in the child table.
+  string link_name = 4;
 }
 
 // StreamDescriptor is the definition of a Stream. A limit that the Stream
@@ -286,6 +353,10 @@ message IndexDescriptor {
   // Skip: an old binary that skips this field applies each entry as a new
   // binary does, because the State Machine never reads a descriptor.
   uint32 column_id = 5;
+  // Whether the index was declared explicitly with INDEX (<column>).
+  //
+  // Skip: as column_id.
+  bool is_explicit = 6;
 }
 
 // UniqueDescriptor is a unique constraint of a table.
@@ -347,6 +418,15 @@ message ColumnType {
   uint64 ref_table_id = 9;
   // Skip: as precision.
   string ref_table_name = 10;
+  // The object ID, namespace name, and type name of a nominal scalar type.
+  // element holds the underlying ordered scalar ColumnType.
+  //
+  // Skip: as precision.
+  uint64 nominal_type_id = 11;
+  // Skip: as precision.
+  string nominal_schema_name = 12;
+  // Skip: as precision.
+  string nominal_type_name = 13;
 }
 
 // StructField is a field of a Struct.
@@ -377,6 +457,7 @@ enum TypeKind {
   TYPE_KIND_STRUCT = 14;
   TYPE_KIND_MAP = 15;
   TYPE_KIND_REF = 16;
+  TYPE_KIND_NOMINAL = 17;
 }
 
 // PrimaryKeyDescriptor is the primary key of a table. The primary key is a
@@ -404,6 +485,7 @@ enum ObjectKind {
   OBJECT_KIND_TABLE = 2;
   OBJECT_KIND_STREAM = 3;
   OBJECT_KIND_CONSUMER = 4;
+  OBJECT_KIND_TYPE = 5;
 }
 
 // IdCounter is the value of the id_counter key.

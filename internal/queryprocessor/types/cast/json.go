@@ -47,10 +47,14 @@ func jsonable(t, from, to types.Type) error {
 	switch t.Kind() {
 	case 0:
 		return mismatch(from, to, "; the value of the parameter does not give its whole type")
+	case types.Nominal:
+		if _, ok := t.BaseType(); !ok {
+			return mismatch(from, to, "; the nominal type has no base type")
+		}
 	case types.Array:
 		return jsonable(t.Elem(), from, to)
 	case types.Map:
-		if t.Key().Kind() != types.String {
+		if t.Key().ValueType().Kind() != types.String {
 			return mismatch(from, to, "; only a Map with STRING keys has a value of JSON, an object")
 		}
 		return jsonable(t.Value(), from, to)
@@ -245,6 +249,13 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 			return types.Value{}, notTaken(k, t)
 		}
 		return types.Null(), nil
+	}
+	if t.Kind() == types.Nominal {
+		vt := t.ValueType()
+		if vt.Kind() == 0 {
+			panic(fmt.Sprintf("cast: the unresolved nominal type %s has no value of JSON", t))
+		}
+		return fromJSON(dec, vt)
 	}
 	// The other kinds have no value of JSON: jsonable refuses them.
 	//exhaustive:ignore

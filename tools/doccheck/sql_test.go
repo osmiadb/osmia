@@ -110,6 +110,8 @@ func TestParsedInFull(t *testing.T) {
 		statements.PurgeTenant:           true,
 		statements.CreateSchema:          true,
 		statements.DropSchema:            true,
+		statements.CreateType:            true,
+		statements.DropType:              true,
 		statements.CreateTable:           true,
 		statements.CreateAppendOnlyTable: true,
 		statements.AlterTable:            true,

@@ -207,3 +207,33 @@ func (p *parser) dropTable() *DropTable {
 	d.Cascade = p.acceptKeyword("CASCADE")
 	return d
 }
+
+// createType parses CREATE TYPE [IF NOT EXISTS] <name> AS <type>.
+func (p *parser) createType() *CreateType {
+	c := &CreateType{At: p.advance().pos}
+	p.advance()
+	if isWord(p.peek(), "IF") && p.isKeywordAt(1, "NOT") {
+		p.advance()
+		p.advance()
+		p.expectKeyword("EXISTS")
+		c.IfNotExists = true
+	}
+	c.Name = p.objectName("the name of a type")
+	p.expectKeyword("AS")
+	c.Base = p.typ()
+	return c
+}
+
+// dropType parses DROP TYPE [IF EXISTS] <name> [CASCADE].
+func (p *parser) dropType() *DropType {
+	d := &DropType{At: p.advance().pos}
+	p.advance()
+	if isWord(p.peek(), "IF") && isWord(p.peekAt(1), "EXISTS") {
+		p.advance()
+		p.advance()
+		d.IfExists = true
+	}
+	d.Name = p.objectName("the name of a type")
+	d.Cascade = p.acceptKeyword("CASCADE")
+	return d
+}

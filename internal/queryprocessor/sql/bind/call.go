@@ -97,6 +97,10 @@ type scalars struct{}
 
 var scalarKernels = functions.ScalarKernels[scalarKernel](scalars{})
 
+func (scalars) NonNull(functions.Signature) scalarKernel {
+	return func(*call) (*Expr, error) { return nil, notBuilt("this server does not run non_null") }
+}
+
 // callForm returns the form of the function f with the * and the DISTINCT
 // of the call e, which takes the number of its arguments. A function has one
 // form with * and one without. It fails with SQL_SYNTAX at the call.
@@ -564,6 +568,12 @@ func argTypeOf(a sqltypes.Arg) argType {
 		// The argument is a name, which the kernel of the function reads
 		// from the text of the call.
 		return argType{readWritten: func(syntax.Expr) (*Expr, error) { return nil, nil }}
+	case sqltypes.ArgRuleNullable:
+		return argType{
+			check:   func(x *Expr, _ types.Type) bool { return x.typ.Nullable() },
+			text:    "a Nullable value",
+			lenient: true,
+		}
 	}
 	panic(fmt.Sprintf("bind: the parameter has the rule %d, which is no rule of the list", rule))
 }
@@ -627,6 +637,8 @@ func resultType(r sqltypes.Result, ts []types.Type, c *call) (types.Type, error)
 		typ = decimalType(min(ts[0].Scale()+ts[1].Scale(), decimal.MaxDigits))
 	case sqltypes.ResultRuleDecimalDivide:
 		typ = decimalType(max(ts[0].Scale(), ts[1].Scale(), quotientScale))
+	case sqltypes.ResultRuleNonNull:
+		typ = ts[0].NonNull()
 	}
 	if r.Nullable() && !isNull(typ) {
 		// The results that the lists give as Nullable can be Nullable.

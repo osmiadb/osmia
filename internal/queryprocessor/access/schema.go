@@ -92,6 +92,8 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			}
 			continue
 		case catalog.KindTable:
+		case catalog.KindType:
+			return dberr.New(reasons.Unimplemented, "this server does not drop nominal types in DROP SCHEMA")
 		case catalog.KindNamespace:
 			return fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only tables, streams, and consumers", id, o.name, o.target.Kind)
 		}

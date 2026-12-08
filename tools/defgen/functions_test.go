@@ -24,8 +24,8 @@ func TestGeneratesAKernelForEachSignature(t *testing.T) {
 	src := string(want["internal/gen/defs/functions/zz_generated.go"])
 	for _, line := range []string{
 		"\t// ByteLengthUuid returns the kernel of byte_length(UUID).\n\tByteLengthUuid(s Signature) K\n",
-		"\tks.k[4] = impl.ByteLengthString(Signature{4})\n\tks.k[5] = impl.ByteLengthBytes(Signature{5})\n\tks.k[6] = impl.ByteLengthUuid(Signature{6})\n",
-		"{form: Form{4}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uuid)}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},",
+		"\tks.k[5] = impl.ByteLengthString(Signature{5})\n\tks.k[6] = impl.ByteLengthBytes(Signature{6})\n\tks.k[7] = impl.ByteLengthUuid(Signature{7})\n",
+		"{form: Form{5}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uuid)}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},",
 		// A function with one signature gives its own name. The signature of
 		// * gives "Star", and a rule gives its name.
 		"\t// Lower returns the kernel of lower(STRING).\n\tLower(s Signature) K\n",
@@ -45,27 +45,27 @@ func TestRejectsABrokenListOfFunctions(t *testing.T) {
 		{
 			name: "a name in upper case",
 			edit: edit(functionsPath, `name: "lower"`, `name: "Lower"`),
-			want: `defs/functions.txtpb: function 1: the name "Lower" must be lower case letters and digits`,
+			want: `defs/functions.txtpb: function 2: the name "Lower" must be lower case letters and digits`,
 		},
 		{
 			name: "a name that is not unique",
 			edit: edit(functionsPath, `name: "upper"`, `name: "lower"`),
-			want: `defs/functions.txtpb: function 2: the name "lower" is not unique`,
+			want: `defs/functions.txtpb: function 3: the name "lower" is not unique`,
 		},
 		{
 			name: "a function with no kind",
 			edit: edit(functionsPath, "  kind: FUNCTION_KIND_SCALAR\n", ""),
-			want: "defs/functions.txtpb: function 1: lower has no kind",
+			want: "defs/functions.txtpb: function 1: non_null has no kind",
 		},
 		{
 			name: "a function with no dependence",
 			edit: edit(functionsPath, "  dependence: DEPENDENCE_ARGUMENTS\n", ""),
-			want: "defs/functions.txtpb: function 1: lower has no dependence",
+			want: "defs/functions.txtpb: function 1: non_null has no dependence",
 		},
 		{
 			name: "a scalar function with no group",
 			edit: edit(functionsPath, "  group: FUNCTION_GROUP_STRING\n", ""),
-			want: "defs/functions.txtpb: function 1: lower is a scalar function, so it must have a group",
+			want: "defs/functions.txtpb: function 2: lower is a scalar function, so it must have a group",
 		},
 		{
 			name: "an aggregate function with a group",
@@ -75,17 +75,17 @@ func TestRejectsABrokenListOfFunctions(t *testing.T) {
 		{
 			name: "a function with no form",
 			edit: edit(functionsPath, "\nfunctions {\n  name: \"lower\"", formless),
-			want: "defs/functions.txtpb: function 1: nothing has no form",
+			want: "defs/functions.txtpb: function 2: nothing has no form",
 		},
 		{
 			name: "a scalar function with *",
 			edit: edit(functionsPath, "    params { name: \"s\" }\n", "    star: true\n"),
-			want: "defs/functions.txtpb: function 1: lower: form 1: only an aggregate function takes * and DISTINCT",
+			want: "defs/functions.txtpb: function 2: lower: form 1: only an aggregate function takes * and DISTINCT",
 		},
 		{
 			name: "a scalar function with DISTINCT",
 			edit: edit(functionsPath, "    params { name: \"s\" }\n", "    params { name: \"s\" }\n    distinct: true\n"),
-			want: "defs/functions.txtpb: function 1: lower: form 1: only an aggregate function takes * and DISTINCT",
+			want: "defs/functions.txtpb: function 2: lower: form 1: only an aggregate function takes * and DISTINCT",
 		},
 		{
 			name: "an aggregate function with no result over no rows",
@@ -95,22 +95,22 @@ func TestRejectsABrokenListOfFunctions(t *testing.T) {
 		{
 			name: "a scalar function with a result over no rows",
 			edit: edit(functionsPath, "    params { name: \"s\" }\n", "    params { name: \"s\" }\n    empty: EMPTY_RESULT_NULL\n"),
-			want: "defs/functions.txtpb: function 1: lower: form 1: only an aggregate function has the field empty",
+			want: "defs/functions.txtpb: function 2: lower: form 1: only an aggregate function has the field empty",
 		},
 		{
 			name: "a form with no description",
 			edit: edit(functionsPath, "    description: \"Converts each character to lower case by the simple case mapping of Unicode. Uses no special rule of a language\"\n", ""),
-			want: "defs/functions.txtpb: function 1: lower: form 1: the field description is empty",
+			want: "defs/functions.txtpb: function 2: lower: form 1: the field description is empty",
 		},
 		{
 			name: "a description with a link",
 			edit: edit(functionsPath, "Uses no special rule of a language", "Uses the [data](a.md)"),
-			want: "defs/functions.txtpb: function 1: lower: form 1: a text of lower has a Markdown link",
+			want: "defs/functions.txtpb: function 2: lower: form 1: a text of lower has a Markdown link",
 		},
 		{
 			name: "a parameter whose name has a comma",
 			edit: edit(functionsPath, `params { name: "s" }`, `params { name: "s, t" }`),
-			want: `defs/functions.txtpb: function 1: lower: form 1: the name "s, t" of parameter 1 must not be empty`,
+			want: `defs/functions.txtpb: function 2: lower: form 1: the name "s, t" of parameter 1 must not be empty`,
 		},
 		{
 			name: "a parameter whose name is not unique",
@@ -230,7 +230,7 @@ func TestRejectsABrokenListOfFunctions(t *testing.T) {
 		{
 			name: "a retired name",
 			edit: edit(functionsPath, "\nfunctions {", "\nretired: \"lower\"\nfunctions {"),
-			want: `defs/functions.txtpb: item 1 of functions: the name "lower" is retired`,
+			want: `defs/functions.txtpb: item 2 of functions: the name "lower" is retired`,
 		},
 		{
 			name: "a kind that defgen does not know",

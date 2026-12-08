@@ -29,18 +29,26 @@ var simpleKinds = map[syntax.TypeKind]types.Kind{
 
 // ParseType returns the type that text writes as a statement writes a type,
 // such as the type of a column of a result. It fails as a statement with that
-// type fails: with SQL_SYNTAX for a text that is not a type of the DB, and
-// with UNIMPLEMENTED for a nominal type. A REF(<table>) has the name of the
-// table as the text writes it, and no type of its key: the text does not give
-// it.
+// type fails: with SQL_SYNTAX for a text that is not a type of the DB. A
+// REF(<table>) has the name of the table as the text writes it, and no type of
+// its key. A nominal type has its schema and name as written, and no base type:
+// the text does not give it without a catalog.
 func ParseType(text string) (types.Type, error) {
 	st, err := syntax.ParseType(text)
 	if err != nil {
 		return types.Type{}, err.DBError()
 	}
-	return bindType(st, func(st *syntax.Type) (types.Type, error) {
-		return types.RefOf(types.RefTarget{Name: objectName(st.Target)}, types.Type{}), nil
-	})
+	return bindTypeWith(st,
+		func(st *syntax.Type) (types.Type, error) {
+			return types.RefOf(types.RefTarget{Name: objectName(st.Target)}, types.Type{}), nil
+		},
+		func(st *syntax.Type) (types.Type, error) {
+			if st.Name.Schema == nil {
+				return types.Type{}, at(dberr.New(reasons.SqlSyntax, "expected a type, found a name that is not a type"), st.Pos())
+			}
+			return types.NominalOf(types.NominalTarget{Schema: st.Name.Schema.Name, Name: st.Name.Name.Name}, types.Type{}), nil
+		},
+	)
 }
 
 // objectName returns the name n as the statement writes it: with its
@@ -57,17 +65,25 @@ func objectName(n *syntax.ObjectName) string {
 // CAST has no REF.
 type refType func(st *syntax.Type) (types.Type, error)
 
+// namedType returns the nominal type that st writes. When nil, nominal types
+// fail with UNIMPLEMENTED.
+type namedType func(st *syntax.Type) (types.Type, error)
+
 // bindType returns the type that a statement writes as st, with the REF
 // types that ref gives. The functions of package types check the rules of
 // the types. A type that the DB does not have fails with SQL_SYNTAX, whose
 // sqlOffset is the offset of the type inside that breaks the rule, such as
 // Nullable(INT64) in Array(Nullable(INT64)).
 func bindType(st *syntax.Type, ref refType) (types.Type, error) {
+	return bindTypeWith(st, ref, nil)
+}
+
+func bindTypeWith(st *syntax.Type, ref refType, named namedType) (types.Type, error) {
 	// The other kinds have no argument and no part: simpleKinds has them.
 	//exhaustive:ignore
 	switch st.Kind {
 	case syntax.TypeNullable:
-		inner, err := bindType(st.Elem, ref)
+		inner, err := bindTypeWith(st.Elem, ref, named)
 		if err != nil {
 			return types.Type{}, err
 		}
@@ -76,7 +92,7 @@ func bindType(st *syntax.Type, ref refType) (types.Type, error) {
 		}
 		return types.NullableOf(inner)
 	case syntax.TypeArray:
-		elem, err := bindType(st.Elem, ref)
+		elem, err := bindTypeWith(st.Elem, ref, named)
 		if err != nil {
 			return types.Type{}, err
 		}
@@ -85,14 +101,14 @@ func bindType(st *syntax.Type, ref refType) (types.Type, error) {
 		}
 		return types.ArrayOf(elem)
 	case syntax.TypeMap:
-		key, err := bindType(st.Key, ref)
+		key, err := bindTypeWith(st.Key, ref, named)
 		if err != nil {
 			return types.Type{}, err
 		}
 		if err := types.CheckMapKey(key); err != nil {
 			return types.Type{}, at(err, st.Key.At)
 		}
-		value, err := bindType(st.Elem, ref)
+		value, err := bindTypeWith(st.Elem, ref, named)
 		if err != nil {
 			return types.Type{}, err
 		}
@@ -103,7 +119,7 @@ func bindType(st *syntax.Type, ref refType) (types.Type, error) {
 	case syntax.TypeStruct:
 		fields := make([]types.Field, len(st.Fields))
 		for i, f := range st.Fields {
-			t, err := bindType(f.Type, ref)
+			t, err := bindTypeWith(f.Type, ref, named)
 			if err != nil {
 				return types.Type{}, err
 			}
@@ -116,7 +132,10 @@ func bindType(st *syntax.Type, ref refType) (types.Type, error) {
 	case syntax.TypeRef:
 		return ref(st)
 	case syntax.TypeNamed:
-		return types.Type{}, notBuilt("this server does not build nominal types")
+		if named == nil {
+			return types.Type{}, notBuilt("this server does not build nominal types")
+		}
+		return named(st)
 	case syntax.TypeTimestamp:
 		if st.TimeZone == nil {
 			return types.Of(types.Timestamp), nil

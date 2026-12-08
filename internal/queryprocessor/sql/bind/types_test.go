@@ -272,9 +272,48 @@ func TestParseTypeReadsTheNameOfEachType(t *testing.T) {
 
 // ParseType refuses a text that is not one type of the DB.
 func TestParseTypeRefusesATextThatIsNotAType(t *testing.T) {
-	for _, text := range []string{"", "VARCHAR", "INT64 INT64", "INT64;", "Array(Nullable(INT64))", "Struct(INT64)", "DECIMAL(39, 1)", "TIMESTAMP('Nowhere/Town')", "STRING\xff", strings.Repeat("Array(", 1000), strings.Repeat(" ", syntax.MaxStatementBytes+1)} {
+	for _, text := range []string{"", "VARCHAR", "task_id", "INT64 INT64", "INT64;", "Array(Nullable(INT64))", "Struct(INT64)", "DECIMAL(39, 1)", "TIMESTAMP('Nowhere/Town')", "STRING\xff", strings.Repeat("Array(", 1000), strings.Repeat(" ", syntax.MaxStatementBytes+1)} {
 		if typ, err := ParseType(text); err == nil {
 			t.Errorf("ParseType(%q) = %s, want an error", text, typ)
+		}
+	}
+}
+
+func TestParseTypeReadsNominalTypes(t *testing.T) {
+	for _, text := range []string{
+		"public.task_id",
+		"Nullable(public.task_id)",
+		"Array(public.task_id)",
+		"Map(public.plan_id, public.task_id)",
+		"Struct(id public.task_id, plan Nullable(billing.plan_id))",
+		`public."order"`,
+	} {
+		got, err := ParseType(text)
+		if err != nil {
+			t.Errorf("ParseType(%q): %v", text, err)
+			continue
+		}
+		if got.String() != text {
+			t.Errorf("ParseType(%q).String() = %q", text, got.String())
+		}
+	}
+}
+
+func TestUnimplementedNominalAndNonNullStubs(t *testing.T) {
+	var n int
+	cat := oneTable{t: items(t), reads: &n}
+	for _, tc := range []struct {
+		sql  string
+		want reasons.Error
+	}{
+		{"CREATE TYPE task_id AS UUID", reasons.Unimplemented},
+		{"DROP TYPE task_id", reasons.Unimplemented},
+		{"SELECT CAST(1 AS public.task_id)", reasons.Unimplemented},
+		{"SELECT non_null(CAST(1 AS Nullable(INT64)))", reasons.Unimplemented},
+		{"SELECT non_null(1)", reasons.TypeMismatch},
+	} {
+		if _, err := bindIn(t, tc.sql, cat, cat); reasonOf(err) != tc.want {
+			t.Errorf("bind %q: %v, want %v", tc.sql, err, tc.want)
 		}
 	}
 }

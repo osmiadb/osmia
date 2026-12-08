@@ -58,7 +58,7 @@ errors {
 errors {
   name: "NOT_NULL_VIOLATION"
   code: FAILED_PRECONDITION
-  situation: "A statement tried to put `NULL` in a column that does not allow `NULL`"
+  situation: "A statement tried to put `NULL` in a column that does not allow `NULL`, or `non_null` evaluated to `NULL`"
   retry: RETRY_NEVER
 }
 errors {
@@ -256,8 +256,10 @@ metadata_fields {
   reasons: "DEPENDENTS_EXIST"
   reasons: "TX_CONFLICT"
   values: "schema"
+  values: "type"
   values: "table"
   values: "column"
+  values: "link"
   values: "index"
   values: "constraint"
   values: "stream"
@@ -295,6 +297,11 @@ metadata_fields {
   name: "column"
   description: "The name of the column"
   reasons: "NOT_NULL_VIOLATION"
+  reasons: "REFERENCE_VIOLATION"
+}
+metadata_fields {
+  name: "link"
+  description: "The name of the link"
   reasons: "REFERENCE_VIOLATION"
 }
 metadata_fields {

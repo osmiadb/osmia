@@ -285,7 +285,11 @@ func value(v types.Value, t types.Type) *osmiav1.Value {
 	case types.Float64:
 		return &osmiav1.Value{Kind: &osmiav1.Value_Float64Value{Float64Value: v.AsFloat64()}}
 	case types.Decimal:
-		return &osmiav1.Value{Kind: &osmiav1.Value_DecimalValue{DecimalValue: v.AsDecimal().Format(t.Scale())}}
+		scale := t.Scale()
+		if t.Kind() == 0 {
+			scale = v.AsDecimal().Scale()
+		}
+		return &osmiav1.Value{Kind: &osmiav1.Value_DecimalValue{DecimalValue: v.AsDecimal().Format(scale)}}
 	case types.String:
 		return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: v.AsString()}}
 	case types.Bytes:

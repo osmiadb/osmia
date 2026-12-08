@@ -1,0 +1,117 @@
+package catalog
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// NominalType is the definition of a nominal scalar type.
+type NominalType struct {
+	// ID is the object ID of the nominal type. It is the part of the descriptor
+	// key, and not a part of the value.
+	ID ObjectID
+	// Base is the underlying built-in ordered scalar type (never Nullable,
+	// never Nominal).
+	Base types.Type
+	// Users are the table columns that use this nominal type (including inside
+	// Nullable, Array, Struct, or Map), in the order of their tables and then
+	// columns.
+	Users []TypeUser
+}
+
+// TypeUser is a table column that uses a nominal type.
+type TypeUser struct {
+	Table     ObjectID
+	Column    ColumnID
+	TableName string
+}
+
+// Object returns the kind and the ID of the nominal type.
+func (n *NominalType) Object() NameTarget { return NameTarget{Kind: KindType, ID: n.ID} }
+
+// Clone returns a copy of n whose Users slice can be modified without changing n.
+func (n *NominalType) Clone() *NominalType {
+	c := *n
+	c.Users = slices.Clone(n.Users)
+	return &c
+}
+
+// AddUser adds u to Users in sorted (Table, Column) order. If an entry with
+// the same (Table, Column) already exists, it updates TableName in place.
+func (n *NominalType) AddUser(u TypeUser) {
+	i, found := slices.BinarySearchFunc(n.Users, u, compareTypeUsers)
+	if found {
+		n.Users[i].TableName = u.TableName
+		return
+	}
+	n.Users = slices.Insert(n.Users, i, u)
+}
+
+// RemoveUser removes the column (table, col) from Users.
+func (n *NominalType) RemoveUser(table ObjectID, col ColumnID) {
+	n.Users = slices.DeleteFunc(n.Users, func(u TypeUser) bool { return u.Table == table && u.Column == col })
+}
+
+// RemoveTableUsers removes every column of table from Users.
+func (n *NominalType) RemoveTableUsers(table ObjectID) {
+	n.Users = slices.DeleteFunc(n.Users, func(u TypeUser) bool { return u.Table == table })
+}
+
+func compareTypeUsers(a, b TypeUser) int {
+	return cmp.Or(cmp.Compare(a.Table, b.Table), cmp.Compare(a.Column, b.Column))
+}
+
+func (n *NominalType) validate() error {
+	if n.ID == 0 {
+		return fmt.Errorf("the nominal type has the object ID 0")
+	}
+	if !n.Base.Complete() || n.Base.Nullable() || n.Base.Kind() == types.Nominal || !n.Base.Kind().Ordered() {
+		return fmt.Errorf("the nominal type %d has the base type %s, which is not a built-in ordered scalar type", n.ID, n.Base)
+	}
+	for i, u := range n.Users {
+		switch {
+		case u.Table == 0 || u.Column == 0 || u.TableName == "":
+			return fmt.Errorf("a user of the nominal type %d has no table, no column, or no name of its table", n.ID)
+		case i > 0 && compareTypeUsers(n.Users[i-1], u) >= 0:
+			return fmt.Errorf("the users of the nominal type %d are not in their order, or one is there twice", n.ID)
+		}
+	}
+	return nil
+}
+
+func nominalTypeMessage(n *NominalType) *internalv1.TypeDescriptor {
+	msg := &internalv1.TypeDescriptor{
+		BaseType: typeMessage(n.Base),
+	}
+	for _, u := range n.Users {
+		msg.Users = append(msg.Users, &internalv1.TypeUser{
+			TableId:   uint64(u.Table),
+			ColumnId:  uint32(u.Column),
+			TableName: u.TableName,
+		})
+	}
+	return msg
+}
+
+func nominalType(id ObjectID, msg *internalv1.TypeDescriptor) (*NominalType, error) {
+	if msg.GetBaseType() == nil {
+		return nil, fmt.Errorf("the nominal type %d has no base type", id)
+	}
+	base, err := columnType(msg.GetBaseType())
+	if err != nil {
+		return nil, fmt.Errorf("the nominal type %d: %s", id, err.Error())
+	}
+	n := &NominalType{ID: id, Base: base}
+	for _, u := range msg.GetUsers() {
+		n.Users = append(n.Users, TypeUser{
+			Table:     ObjectID(u.GetTableId()),
+			Column:    ColumnID(u.GetColumnId()),
+			TableName: u.GetTableName(),
+		})
+	}
+	return n, nil
+}

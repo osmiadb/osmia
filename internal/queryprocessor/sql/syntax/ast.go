@@ -779,6 +779,22 @@ type DropTable struct {
 	Cascade  bool
 }
 
+// CreateType is CREATE TYPE.
+type CreateType struct {
+	At          int
+	IfNotExists bool
+	Name        *ObjectName
+	Base        *Type
+}
+
+// DropType is DROP TYPE.
+type DropType struct {
+	At       int
+	IfExists bool
+	Name     *ObjectName
+	Cascade  bool
+}
+
 // TruncateTable is TRUNCATE TABLE.
 type TruncateTable struct {
 	At    int
@@ -823,6 +839,12 @@ func (n *CreateTable) Pos() int { return n.At }
 // Pos returns the offset of DROP.
 func (n *DropTable) Pos() int { return n.At }
 
+// Pos returns the offset of CREATE.
+func (n *CreateType) Pos() int { return n.At }
+
+// Pos returns the offset of DROP.
+func (n *DropType) Pos() int { return n.At }
+
 // Pos returns the offset of TRUNCATE.
 func (n *TruncateTable) Pos() int { return n.At }
 
@@ -864,6 +886,12 @@ func (n *CreateTable) Kind() statements.Kind {
 
 // Kind returns statements.DropTable.
 func (*DropTable) Kind() statements.Kind { return statements.DropTable }
+
+// Kind returns statements.CreateType.
+func (*CreateType) Kind() statements.Kind { return statements.CreateType }
+
+// Kind returns statements.DropType.
+func (*DropType) Kind() statements.Kind { return statements.DropType }
 
 // Kind returns statements.TruncateTable.
 func (*TruncateTable) Kind() statements.Kind { return statements.TruncateTable }

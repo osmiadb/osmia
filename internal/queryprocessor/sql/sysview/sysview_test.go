@@ -261,7 +261,7 @@ func literal(t *testing.T, x types.Value) string {
 // Streams, and of the Consumers, and no other view of the list.
 func TestTheServerBuildsTheViewsOfTheServerAndOfTheDefinitions(t *testing.T) {
 	built := []systemviews.View{
-		systemviews.Server, systemviews.Schemas, systemviews.Tables, systemviews.TableTenants, systemviews.Columns, systemviews.Indexes, systemviews.Constraints,
+		systemviews.Server, systemviews.Schemas, systemviews.Types, systemviews.Tables, systemviews.TableTenants, systemviews.Columns, systemviews.Indexes, systemviews.Links, systemviews.Constraints,
 		systemviews.Streams, systemviews.StreamTenants, systemviews.Consumers, systemviews.ConsumerTenants, systemviews.Inflight,
 	}
 	for _, v := range systemviews.All() {
@@ -402,8 +402,8 @@ func TestTheViewsOfTheDefinitionsListTheCatalog(t *testing.T) {
 			"'public' | 'empty' | 'id' | 1 | 'INT64' | NULL | NULL | FALSE",
 		}},
 		{systemviews.Indexes, []string{
-			"'billing' | 'invoices' | 'tags' | TRUE | 1",
-			"'billing' | 'invoices' | 'total' | FALSE | 1",
+			"'billing' | 'invoices' | 'tags' | TRUE | 1 | TRUE | FALSE",
+			"'billing' | 'invoices' | 'total' | FALSE | 1 | TRUE | FALSE",
 		}},
 		{systemviews.Constraints, []string{
 			"'billing' | 'invoices' | 'invoices_pk' | 'PRIMARY_KEY' | 'id' | 1",
@@ -427,9 +427,9 @@ func TestTheViewsOfTheDefinitionsListTheCatalog(t *testing.T) {
 		sizes[name] = size
 	}
 	want := []string{
-		fmt.Sprintf("'billing' | 'invoices' | NULL | 1 | %d | 'STANDARD' | NULL | NULL", sizes["invoices"].Bytes),
-		fmt.Sprintf("'public' | 'accounts' | 'tn' | 3 | %d | 'STANDARD' | NULL | NULL", sizes["accounts"].Bytes),
-		"'public' | 'empty' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL",
+		fmt.Sprintf("'billing' | 'invoices' | NULL | 1 | %d | 'STANDARD' | NULL | NULL | FALSE", sizes["invoices"].Bytes),
+		fmt.Sprintf("'public' | 'accounts' | 'tn' | 3 | %d | 'STANDARD' | NULL | NULL | FALSE", sizes["accounts"].Bytes),
+		"'public' | 'empty' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL | FALSE",
 	}
 	if got := read(t, systemviews.Tables, c); !slices.Equal(got, want) || sizes["invoices"].Bytes == 0 {
 		t.Errorf("system.tables has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -634,11 +634,99 @@ func TestSystemLookupAggregatesTableSizesAcrossShards(t *testing.T) {
 
 	got := read(t, systemviews.Tables, c)
 	want := []string{
-		fmt.Sprintf("'billing' | 'invoices' | NULL | %d | %d | 'STANDARD' | NULL | NULL", s0.Rows, s0.Bytes),
-		fmt.Sprintf("'public' | 'accounts' | 'tn' | %d | %d | 'STANDARD' | NULL | NULL", s1.Rows+s2.Rows, s1.Bytes+s2.Bytes),
-		"'public' | 'empty' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL",
+		fmt.Sprintf("'billing' | 'invoices' | NULL | %d | %d | 'STANDARD' | NULL | NULL | FALSE", s0.Rows, s0.Bytes),
+		fmt.Sprintf("'public' | 'accounts' | 'tn' | %d | %d | 'STANDARD' | NULL | NULL | FALSE", s1.Rows+s2.Rows, s1.Bytes+s2.Bytes),
+		"'public' | 'empty' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL | FALSE",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("system.tables with SystemLookup =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestNominalTypesLinksSharedAndAutoIndexesInSystemViews(t *testing.T) {
+	s := newState()
+	const billingID catalog.ObjectID = 2
+	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
+	s.object(t, catalog.NoNamespace, "billing", &catalog.Namespace{ID: billingID})
+
+	dec12, err := types.DecimalOf(12, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planID := &catalog.NominalType{ID: 10, Base: types.Of(types.String)}
+	taskID := &catalog.NominalType{ID: 11, Base: types.Of(types.UUID)}
+	amount := &catalog.NominalType{ID: 12, Base: dec12}
+	s.object(t, catalog.PublicID, "plan_id", planID)
+	s.object(t, catalog.PublicID, "task_id", taskID)
+	s.object(t, billingID, "amount", amount)
+
+	planType := types.NominalOf(types.NominalTarget{ID: uint64(planID.ID), Schema: "public", Name: "plan_id"}, planID.Base)
+	taskType := types.NominalOf(types.NominalTarget{ID: uint64(taskID.ID), Schema: "public", Name: "task_id"}, taskID.Base)
+	amountType := types.NominalOf(types.NominalTarget{ID: uint64(amount.ID), Schema: "billing", Name: "amount"}, amount.Base)
+
+	plans := catalog.NewTable(20)
+	plans.Shared = true
+	_, _ = plans.AddColumn("id", planType)
+	_ = plans.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	s.object(t, catalog.PublicID, "plans", plans)
+
+	orders := catalog.NewTable(21)
+	_, _ = orders.AddColumn("id", taskType)
+	_, _ = orders.AddColumn("plan", planType)
+	_, _ = orders.AddColumn("backup_plan", planType)
+	_, _ = orders.AddColumn("total", amountType)
+	_ = orders.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	// Explicit + link-auto shared index on plan (col 2), auto-only index on backup_plan (col 3), explicit-only index on total (col 4).
+	if _, err := orders.AddLink("z_backup", []catalog.ColumnID{3}, plans.ID, "public", "plans"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orders.AddLink("a_plan", []catalog.ColumnID{2}, plans.ID, "public", "plans"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orders.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orders.AddLinkAutoIndex(3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orders.AddIndex(4); err != nil {
+		t.Fatal(err)
+	}
+	s.object(t, billingID, "orders", orders)
+
+	c := s.context(t, "")
+	for _, tc := range []struct {
+		view systemviews.View
+		want []string
+	}{
+		{systemviews.Types, []string{
+			"'billing' | 'amount' | 'DECIMAL(12, 2)'",
+			"'public' | 'plan_id' | 'STRING'",
+			"'public' | 'task_id' | 'UUID'",
+		}},
+		{systemviews.Tables, []string{
+			"'billing' | 'orders' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL | FALSE",
+			"'public' | 'plans' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL | TRUE",
+		}},
+		{systemviews.Columns, []string{
+			"'billing' | 'orders' | 'id' | 1 | 'public.task_id' | NULL | NULL | FALSE",
+			"'billing' | 'orders' | 'plan' | 2 | 'public.plan_id' | NULL | NULL | FALSE",
+			"'billing' | 'orders' | 'backup_plan' | 3 | 'public.plan_id' | NULL | NULL | FALSE",
+			"'billing' | 'orders' | 'total' | 4 | 'billing.amount' | NULL | NULL | FALSE",
+			"'public' | 'plans' | 'id' | 1 | 'public.plan_id' | NULL | NULL | FALSE",
+		}},
+		{systemviews.Indexes, []string{
+			"'billing' | 'orders' | 'backup_plan' | FALSE | 1 | FALSE | TRUE",
+			"'billing' | 'orders' | 'plan' | FALSE | 1 | TRUE | TRUE",
+			"'billing' | 'orders' | 'total' | FALSE | 1 | TRUE | FALSE",
+		}},
+		{systemviews.Links, []string{
+			"'billing' | 'orders' | 'a_plan' | ['plan'] | 'public' | 'plans'",
+			"'billing' | 'orders' | 'z_backup' | ['backup_plan'] | 'public' | 'plans'",
+		}},
+	} {
+		if got := read(t, tc.view, c); !slices.Equal(got, tc.want) {
+			t.Errorf("%s =\n%s\nwant\n%s", tc.view, strings.Join(got, "\n"), strings.Join(tc.want, "\n"))
+		}
 	}
 }

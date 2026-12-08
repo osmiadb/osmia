@@ -103,7 +103,7 @@ func Lookup(name string) (View, bool) {
 
 // All returns every view, in the order of the list.
 func All() []View {
-	return []View{Server, Cluster, Shards, Settings, Schemas, Tables, TableTenants, Columns, Indexes, Constraints, Streams, StreamTenants, Consumers, ConsumerTenants, Inflight, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
+	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableTenants, Columns, Indexes, Links, Constraints, Streams, StreamTenants, Consumers, ConsumerTenants, Inflight, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
 }
 
 // The views of the list, in the order of the list.
@@ -113,23 +113,25 @@ var (
 	Shards          = View{3}  // system.shards
 	Settings        = View{4}  // system.settings
 	Schemas         = View{5}  // system.schemas
-	Tables          = View{6}  // system.tables
-	TableTenants    = View{7}  // system.table_tenants
-	Columns         = View{8}  // system.columns
-	Indexes         = View{9}  // system.indexes
-	Constraints     = View{10} // system.constraints
-	Streams         = View{11} // system.streams
-	StreamTenants   = View{12} // system.stream_tenants
-	Consumers       = View{13} // system.consumers
-	ConsumerTenants = View{14} // system.consumer_tenants
-	Inflight        = View{15} // system.inflight
-	Jobs            = View{16} // system.jobs
-	Queries         = View{17} // system.queries
-	StatementStats  = View{18} // system.statement_stats
-	Tokens          = View{19} // system.tokens
-	TokenIssuers    = View{20} // system.token_issuers
-	Roles           = View{21} // system.roles
-	Grants          = View{22} // system.grants
+	Types           = View{6}  // system.types
+	Tables          = View{7}  // system.tables
+	TableTenants    = View{8}  // system.table_tenants
+	Columns         = View{9}  // system.columns
+	Indexes         = View{10} // system.indexes
+	Links           = View{11} // system.links
+	Constraints     = View{12} // system.constraints
+	Streams         = View{13} // system.streams
+	StreamTenants   = View{14} // system.stream_tenants
+	Consumers       = View{15} // system.consumers
+	ConsumerTenants = View{16} // system.consumer_tenants
+	Inflight        = View{17} // system.inflight
+	Jobs            = View{18} // system.jobs
+	Queries         = View{19} // system.queries
+	StatementStats  = View{20} // system.statement_stats
+	Tokens          = View{21} // system.tokens
+	TokenIssuers    = View{22} // system.token_issuers
+	Roles           = View{23} // system.roles
+	Grants          = View{24} // system.grants
 )
 
 // Column is a column of a view or of the rows of a statement. Code outside
@@ -183,6 +185,8 @@ type Handlers[C, V any] interface {
 	Settings(v View) Reader[C, SettingsRow[V]]
 	// Schemas returns what reads system.schemas.
 	Schemas(v View) Reader[C, SchemasRow[V]]
+	// Types returns what reads system.types.
+	Types(v View) Reader[C, TypesRow[V]]
 	// Tables returns what reads system.tables.
 	Tables(v View) Reader[C, TablesRow[V]]
 	// TableTenants returns what reads system.table_tenants.
@@ -191,6 +195,8 @@ type Handlers[C, V any] interface {
 	Columns(v View) Reader[C, ColumnsRow[V]]
 	// Indexes returns what reads system.indexes.
 	Indexes(v View) Reader[C, IndexesRow[V]]
+	// Links returns what reads system.links.
+	Links(v View) Reader[C, LinksRow[V]]
 	// Constraints returns what reads system.constraints.
 	Constraints(v View) Reader[C, ConstraintsRow[V]]
 	// Streams returns what reads system.streams.
@@ -227,23 +233,25 @@ func NewTable[C, V any](impl Handlers[C, V]) Table[C, V] {
 	t.r[3] = values(impl.Shards(Shards))
 	t.r[4] = values(impl.Settings(Settings))
 	t.r[5] = values(impl.Schemas(Schemas))
-	t.r[6] = values(impl.Tables(Tables))
-	t.r[7] = values(impl.TableTenants(TableTenants))
-	t.r[8] = values(impl.Columns(Columns))
-	t.r[9] = values(impl.Indexes(Indexes))
-	t.r[10] = values(impl.Constraints(Constraints))
-	t.r[11] = values(impl.Streams(Streams))
-	t.r[12] = values(impl.StreamTenants(StreamTenants))
-	t.r[13] = values(impl.Consumers(Consumers))
-	t.r[14] = values(impl.ConsumerTenants(ConsumerTenants))
-	t.r[15] = values(impl.Inflight(Inflight))
-	t.r[16] = values(impl.Jobs(Jobs))
-	t.r[17] = values(impl.Queries(Queries))
-	t.r[18] = values(impl.StatementStats(StatementStats))
-	t.r[19] = values(impl.Tokens(Tokens))
-	t.r[20] = values(impl.TokenIssuers(TokenIssuers))
-	t.r[21] = values(impl.Roles(Roles))
-	t.r[22] = values(impl.Grants(Grants))
+	t.r[6] = values(impl.Types(Types))
+	t.r[7] = values(impl.Tables(Tables))
+	t.r[8] = values(impl.TableTenants(TableTenants))
+	t.r[9] = values(impl.Columns(Columns))
+	t.r[10] = values(impl.Indexes(Indexes))
+	t.r[11] = values(impl.Links(Links))
+	t.r[12] = values(impl.Constraints(Constraints))
+	t.r[13] = values(impl.Streams(Streams))
+	t.r[14] = values(impl.StreamTenants(StreamTenants))
+	t.r[15] = values(impl.Consumers(Consumers))
+	t.r[16] = values(impl.ConsumerTenants(ConsumerTenants))
+	t.r[17] = values(impl.Inflight(Inflight))
+	t.r[18] = values(impl.Jobs(Jobs))
+	t.r[19] = values(impl.Queries(Queries))
+	t.r[20] = values(impl.StatementStats(StatementStats))
+	t.r[21] = values(impl.Tokens(Tokens))
+	t.r[22] = values(impl.TokenIssuers(TokenIssuers))
+	t.r[23] = values(impl.Roles(Roles))
+	t.r[24] = values(impl.Grants(Grants))
 	return t
 }
 
@@ -362,6 +370,21 @@ func (r SchemasRow[V]) Values() []V {
 	return []V{r.SchemaName, r.BuiltIn}
 }
 
+// TypesRow is a row of system.types, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type TypesRow[V any] struct {
+	SchemaName V // schema_name STRING
+	TypeName   V // type_name STRING
+	BaseType   V // base_type STRING
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r TypesRow[V]) Values() []V {
+	return []V{r.SchemaName, r.TypeName, r.BaseType}
+}
+
 // TablesRow is a row of system.tables, with one field for each column. The linter
 // exhaustruct fails on a literal of it that does not set every field.
 //
@@ -375,11 +398,12 @@ type TablesRow[V any] struct {
 	TableKind       V // table_kind STRING
 	TimeIndexColumn V // time_index_column Nullable(STRING)
 	TtlInterval     V // ttl_interval Nullable(INTERVAL)
+	IsShared        V // is_shared BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r TablesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.TenantColumn, r.RowCount, r.SizeBytes, r.TableKind, r.TimeIndexColumn, r.TtlInterval}
+	return []V{r.SchemaName, r.TableName, r.TenantColumn, r.RowCount, r.SizeBytes, r.TableKind, r.TimeIndexColumn, r.TtlInterval, r.IsShared}
 }
 
 // TableTenantsRow is a row of system.table_tenants, with one field for each column. The linter
@@ -429,11 +453,31 @@ type IndexesRow[V any] struct {
 	ColumnName         V // column_name STRING
 	MultiValued        V // multi_valued BOOL
 	KeyEncodingVersion V // key_encoding_version Nullable(UINT64)
+	IsExplicit         V // is_explicit BOOL
+	IsLinkAuto         V // is_link_auto BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r IndexesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.ColumnName, r.MultiValued, r.KeyEncodingVersion}
+	return []V{r.SchemaName, r.TableName, r.ColumnName, r.MultiValued, r.KeyEncodingVersion, r.IsExplicit, r.IsLinkAuto}
+}
+
+// LinksRow is a row of system.links, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type LinksRow[V any] struct {
+	SchemaName   V // schema_name STRING
+	TableName    V // table_name STRING
+	LinkName     V // link_name STRING
+	ColumnNames  V // column_names Array(STRING)
+	TargetSchema V // target_schema STRING
+	TargetName   V // target_name STRING
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r LinksRow[V]) Values() []V {
+	return []V{r.SchemaName, r.TableName, r.LinkName, r.ColumnNames, r.TargetSchema, r.TargetName}
 }
 
 // ConstraintsRow is a row of system.constraints, with one field for each column. The linter
@@ -804,6 +848,11 @@ var viewTable = [...]viewEntry{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "built_in", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the namespace is built in (`public`, `system`)"},
 	}},
+	{name: "types", access: AccessAuthenticated, columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "type_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the nominal type"},
+		{name: "base_type", typeName: "STRING", typ: sqltypes.String, description: "The underlying scalar type"},
+	}},
 	{name: "tables", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
@@ -813,6 +862,7 @@ var viewTable = [...]viewEntry{
 		{name: "table_kind", typeName: "STRING", typ: sqltypes.String, description: "`'STANDARD'` (a standard table) or `'APPEND_ONLY'` (an Append-Only table)"},
 		{name: "time_index_column", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `TIME INDEX` column of an Append-Only table. `NULL` for a standard table"},
 		{name: "ttl_interval", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The period of the `TTL` of an Append-Only table. `NULL` when it has no `TTL`, and for a standard table"},
+		{name: "is_shared", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the table declares `SHARED`"},
 	}},
 	{name: "table_tenants", access: AccessTenant, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -837,6 +887,16 @@ var viewTable = [...]viewEntry{
 		{name: "column_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the indexed column"},
 		{name: "multi_valued", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether it is a multi-valued index of an `Array(T)`"},
 		{name: "key_encoding_version", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The version of the encoding of the keys of the entries of the index. `NULL` for an Append-Only table"},
+		{name: "is_explicit", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether an explicit `INDEX (<column>)` is declared"},
+		{name: "is_link_auto", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether a non-primary-key-prefix `LINK` maintains the index"},
+	}},
+	{name: "links", access: AccessAuthenticated, columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
+		{name: "link_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the link"},
+		{name: "column_names", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The constituent columns of the link, in order"},
+		{name: "target_schema", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the target table"},
+		{name: "target_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the target table"},
 	}},
 	{name: "constraints", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},

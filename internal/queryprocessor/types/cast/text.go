@@ -28,7 +28,11 @@ func Format(v types.Value, t types.Type) string {
 	case types.Uint64:
 		return numeric.FormatUint64(v.AsUint64())
 	case types.Decimal:
-		return v.AsDecimal().Format(t.Scale())
+		scale := t.Scale()
+		if t.Kind() == 0 {
+			scale = v.AsDecimal().Scale()
+		}
+		return v.AsDecimal().Format(scale)
 	case types.Float64:
 		return numeric.FormatFloat64(v.AsFloat64())
 	case types.UUID:
@@ -57,6 +61,7 @@ func Format(v types.Value, t types.Type) string {
 // It fails with INVALID_VALUE when s is not in the form of the type, and
 // with VALUE_OUT_OF_RANGE when the type does not hold the value.
 func Parse(s string, t types.Type) (types.Value, error) {
+	t = t.ValueType()
 	// The other kinds have no text form.
 	//exhaustive:ignore
 	switch t.Kind() {

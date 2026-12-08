@@ -101,7 +101,7 @@ kinds {
   tag: "08"
   parts: "object ID"
   value: "The definition of the object. The definition of a table holds its columns, indexes, constraints, highest IDs, and key encoding versions. The definition of a Consumer holds whether it is paused"
-  description: "The definition of one namespace, table, Stream, or Consumer"
+  description: "The definition of one namespace, nominal type, table, Stream, or Consumer"
   encodings: "uint"
   class: KEY_CLASS_CATALOG
 }
@@ -111,7 +111,7 @@ kinds {
   parts: "namespace ID (empty for the name of a namespace)"
   parts: "name"
   value: "The kind and the ID of the object"
-  description: "One name of a namespace, table, Stream, or Consumer"
+  description: "One name of a namespace, nominal type, table, Stream, or Consumer"
   encodings: "uint"
   encodings: "string"
   class: KEY_CLASS_CATALOG

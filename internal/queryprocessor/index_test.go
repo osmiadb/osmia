@@ -177,8 +177,8 @@ func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 	checkDocEntries(t, "after seeding docs", lastState(t, e))
 	def := definitionIn(t, lastState(t, e), "docs")
 	if want := []catalog.Index{
-		{ID: 1, Column: 2, KeyVersion: catalog.KeyVersion1},
-		{ID: 2, Column: 3, KeyVersion: catalog.KeyVersion1},
+		{ID: 1, Column: 2, KeyVersion: catalog.KeyVersion1, Explicit: true},
+		{ID: 2, Column: 3, KeyVersion: catalog.KeyVersion1, Explicit: true},
 	}; !slices.Equal(def.Indexes, want) || def.MaxIndexID != 2 {
 		t.Errorf("the definition has the indexes %+v and the highest index ID %d, want %+v and 2", def.Indexes, def.MaxIndexID, want)
 	}

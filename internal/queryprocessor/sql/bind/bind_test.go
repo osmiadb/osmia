@@ -368,6 +368,10 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"SELECT id FROM t WHERE OPTIONAL (id = ?)",
 		"UPDATE t SET OPTIONAL id = 1 WHERE id = 1",
 		"SELECT id FROM t ORDER BY SWITCH $sort WHEN 'a' THEN id ASC END",
+		"CREATE TENANT TYPE tenant_id AS STRING",
+		"EMIT ASYNC INTO s (id) VALUES (1)",
+		"PURGE TENANT tenant_id 'tenant_42'",
+		"PURGE TENANT tenant_id 'tenant_42' FORCE",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
 			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)

@@ -82,7 +82,7 @@ ALTER STREAM <stream> <操作>;
 * **Stream の変更（すべて物理書き換えなしの即時操作）：** Stream と DLQ のイベントは不変ログでありバックグラウンド書き換えジョブ（`IN BACKGROUND`）を持たないため、`ALTER STREAM` では `.seg` や DLQ の書き換えを伴わずに即座に完了する操作だけを許可する（`IN BACKGROUND` や対象外の操作を指定した場合は `INVALID_REQUEST`）。
   * `SET (max_age = ..., max_size = ..., max_size_per_tenant = ..., on_full = ...)`：`retention` 以外の保持設定を変更する（`retention` は変更不可）。
   * `ADD COLUMN <列の定義>`：既存の Stream には、`Nullable` の通常列（定数または `NOW()` の `DEFAULT` 付きも可）または定数もしくは `NOW()` を `DEFAULT` に持つ非 `Nullable` の通常列だけを追加できる（`uuidv7()` / `uuidv4()` を `DEFAULT` に持つ列と生成列 `AS (...) STORED` は既存の Stream には追加できない。ただし、同じ DDL の `ExecuteTx` 内で新規作成した空の Stream に限り制約なく追加できる）。追加前に `.seg`・未可視予約・DLQ にあったイベントは、読み取りと Consumer 配信の双方で追加時点の既定値（なければ `NULL`、`NOW()` は DDL 実行時刻）を返す。
-  * `DROP COLUMN <列>`、`RENAME TO <名前>`、`RENAME COLUMN <列> TO <名前>`、`ALTER COLUMN <列> { SET DEFAULT <式> | DROP DEFAULT }`、`ALTER COLUMN <列> SET DATA TYPE <型>`（`Nullable` 化、名目型と基底スカラー型の間の `NULL` 可否を変えない変更、`DECIMAL` の整数桁拡張、`TIMESTAMP` のタイムゾーン変更）、`ALTER COLUMN <列> DROP EXPRESSION`、`ALTER COLUMN <列> { ADD FIELD <フィールド> <Nullable の型> | RENAME FIELD <フィールド> TO <名前> | DROP FIELD <フィールド> }`、`DROP CONSTRAINT <名前>`：テーブルのすぐ終わる変更と同じ規則で即座に適用する。
+  * `DROP COLUMN <列>`（`TENANT KEY` の列を除く）、`RENAME TO <名前>`、`RENAME COLUMN <列> TO <名前>`、`ALTER COLUMN <列> { SET DEFAULT <式> | DROP DEFAULT }`（`TENANT KEY` の列への `SET DEFAULT` を除く）、`ALTER COLUMN <列> SET DATA TYPE <型>`（`TENANT KEY` の列を除く。`Nullable` 化、名目型と基底スカラー型の間の `NULL` 可否を変えない変更（ただし `STRING` または `Nullable(STRING)` から `STRING` 基底のテナント型またはその `Nullable` への変更は文字種制約が加わるため既存の Stream には行えず、同じ DDL トランザクション内で新規作成した空の Stream に限る）、`DECIMAL` の整数桁拡張、`TIMESTAMP` のタイムゾーン変更）、`ALTER COLUMN <列> DROP EXPRESSION`、`ALTER COLUMN <列> { ADD FIELD <フィールド> <Nullable の型> | RENAME FIELD <フィールド> TO <名前> | DROP FIELD <フィールド> }`、`DROP CONSTRAINT <名前>`：テーブルのすぐ終わる変更と同じ規則で即座に適用する。
   * `ADD [CONSTRAINT <名前>] CHECK (<条件>)`：次のいずれかの場合に限り即座に追加できる。(a) 同じ DDL の `ExecuteTx` 内で新規作成した空の Stream である場合、または (b) `<条件>` が**同じ DDL の `ExecuteTx` 内で `ADD COLUMN` した列だけ**を参照しており、それらの列の追加時点の既定値（`origin_default`、なければ `NULL`）に対する 1 回の評価結果が `FALSE` にならない場合（`FALSE` になる場合は `CHECK_VIOLATION`、既存の列を 1 つでも参照する場合は過去イベントの検証を伴うため `INVALID_REQUEST`）。これにより、`ADD COLUMN status STRING DEFAULT 'V1'` と `ADD CHECK (status IN ('V1', 'V2'))` を同じマイグレーションで安全に追加できる。
   * Schedule が 1 つ以上紐付いている Stream に対して、[発行先 Stream の列と制約の条件](schedules.ja.md#create-schedule)を破る変更を行う場合は、エラー（`DEPENDENTS_EXIST`）とする。
 * `<フィールド>` は、列の型の中の `Struct` のフィールドを、`address.city` のように、`.` で区切った名前の並びで指す。`Array` の要素と `Map` の値の `Struct` は、名前を書かずに通る。たとえば、`Array(Struct(...))` の列では、要素の `Struct` のフィールドを、そのフィールドの名前で指す。
@@ -95,7 +95,7 @@ ALTER STREAM <stream> <操作>;
 | --- | --- | --- |
 | すぐ終わる | `Nullable` の列の追加、定数または `NOW()` を既定値にした列の追加 | テーブルや Stream の大きさによらず、すぐ終わる。既存の行とイベントは、足した列の値として、既定値を持つ（既定値のない `Nullable` の列では `NULL`）。`NOW()` の場合は、既存のすべての行とイベントに、DDL を実行した時刻を入れる |
 | | 列の削除 | すぐに見えなくなる。行やイベントに残る値の扱いは、[領域の回収](#領域の回収)にある。参照されている列の規則は、[参照されている列](#参照されている列)にある。削除した列の ID の扱いは、[ID の規則](architecture.ja.md#id-の規則)にある |
-| | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`LINK` の構成列と対象主キー列の型の一致検査は、DDL の `ExecuteTx` の終わりで行う（[参照されている列](#参照されている列)） |
+| | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`。ただし `TENANT KEY` 列と、`STRING` ⇔ `STRING` 基底のテナント型のうち文字種制約が加わる向きを除く） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`LINK` の構成列と対象主キー列の型の一致検査は、DDL の `ExecuteTx` の終わりで行う（[参照されている列](#参照されている列)） |
 | | リンクの削除（`DROP LINK`） | 参照検査が止まる。構成列のうち、他の非主キー先頭一致の `LINK` にも明示の `INDEX (<列>)` にも使われていない列の自動ビットマップ索引を消す（[リンクの自動索引](tables.ja.md#リンクの自動索引)） |
 | | テーブル・Stream・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、テーブルと列の `TTL` の設定・変更・解除 | `TTL` の設定・変更は、既存の行をその場で書き換えず、バックグラウンドの TTL 処理に任せる |
 | | `NULL` を許すように変える（`STRING` を `Nullable(STRING)` にする） | |
@@ -104,7 +104,7 @@ ALTER STREAM <stream> <操作>;
 | | 生成列を普通の列に変える | 保存済みの値は、そのまま残る。以後の書き込みでは、式を適用しない。列に、値を直接書き込めるようになる |
 | | `Nullable` のフィールドの追加、フィールドの名前の変更、フィールドの削除 | 行とイベントを書き直さない。既存の値は、足したフィールドを `NULL` として読む。削除したフィールドと同じ名前のフィールドを、後で足せる。そのフィールドに、削除したフィールドの古い値が現れることはない |
 | バックグラウンドで処理する（テーブルのみ） | 索引の作成、ユニーク制約の追加 | 作成中も、テーブルへの読み書きは止まらない。完了した時点で、すべての行が索引に入っている。違反する行があれば取り消して、エラー（`UNIQUE_VIOLATION`）を返す |
-| | `NULL` を許さないように変える、既存列を参照する `CHECK` 制約の追加 | 既存の行を検証する。違反があれば取り消して、エラー（`NOT_NULL_VIOLATION` または `CHECK_VIOLATION`）を返す |
+| | `NULL` を許さないように変える、既存列を参照する `CHECK` 制約の追加、`STRING`（または `Nullable(STRING)`）から `STRING` 基底のテナント型（またはその `Nullable`）への変更 | 既存の行を検証する。違反があれば取り消して、エラー（`NOT_NULL_VIOLATION`、`CHECK_VIOLATION`、または `INVALID_VALUE`）を返す |
 | | `uuidv7()` か `uuidv4()` を既定値にした列の追加、生成列の追加 | 既存の行に値を埋める |
 | | リンクの追加（`ADD LINK`） | 既存のすべての行（全構成列が非 `NULL` の行）が対象の行を指しているか確かめ、リンク全体が主キーの先頭と一致しない場合は構成列ごとの単一列ビットマップ索引（未作成の列のみ）を作る（[リンク](tables.ja.md#リンク)）。ない行を指す行があれば取り消して、エラー（`REFERENCE_VIOLATION`）を返す |
 | | `AUTO_INCREMENT` の列の追加 | 既存の行に、主キーの順に番号を振る。`TENANT KEY` を宣言したテーブルでは、テナントごとに振る。ジョブの間に挿入した行の番号が、間に入ることがある |
@@ -136,7 +136,7 @@ ALTER STREAM <stream> <操作>;
 | --- | --- | --- |
 | `DROP COLUMN` | できない | エラー（`DEPENDENTS_EXIST`）とする。参照しているものを、先に削除する |
 | `RENAME COLUMN` | できる | できる。参照しているものは、名前を変えた列を参照し続ける |
-| 型の変更 | `NULL` を許すようには、変えられない | 変更の後で、索引、リンク（対象の主キー列との型の一致。名目型とその基底スカラー型の間の `NULL` 可否を変えない切替は同じ DDL トランザクションの終わりで判定する）、生成列、`CHECK` 制約、または `TTL` の式・置換値が型の規則に合わなくなる場合は、エラー（`DEPENDENTS_EXIST`）とする |
+| 型の変更 | `TENANT KEY` の列は変えられない。それ以外は `NULL` を許すようには変えられない | 変更の後で、索引、リンク（対象の主キー列との型の一致。名目型とその基底スカラー型の間の `NULL` 可否を変えない切替は同じ DDL トランザクションの終わりで判定する）、生成列、`CHECK` 制約、または `TTL` の式・置換値が型の規則に合わなくなる場合は、エラー（`DEPENDENTS_EXIST`）とする |
 
 * 列を削除するときに、その列を参照しているリンク、制約、生成列、他の列やテーブルの `TTL` を、自動では削除しない。複数の列にまたがるリンクやユニーク制約から、その列だけを外すこともしない。ただし、削除する列自身に設定された単一列索引および列の `TTL` は、列と一緒に削除する。
 * 参照しているものの削除と、列の削除は、同じトランザクションに書けば、同時に確定できる（[DDL とトランザクション](#ddl-とトランザクション)）。
@@ -170,7 +170,7 @@ ALTER TABLE accounts RENAME COLUMN balance_sen TO balance;
 
 ### 主キーと `TENANT KEY`
 
-主キー、`TENANT KEY`、`SHARED`、および Append-Only テーブルの `TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` は、テーブルを作った後には変えられない。変える操作は、持たない。
+主キー、`TENANT KEY`（テーブルおよび Stream）、`SHARED`、および Append-Only テーブルの `TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` は、オブジェクトを作った後には変えられない。変える操作は、持たない。
 
 * 主キーは行を識別し、`TENANT KEY` と `SHARED` は行が属するシャードとテナント指定リクエストからの可視性を決め、`TIME KEY` は列指向パーティションの軸を、`DEDUP KEY` と `SUBJECT KEY` は事象日重複排除と被験者消去の軸を決める。どれも、テーブルを設計するときに決める。
 * 変える操作を持たないのは、仕組みの複雑さに見合わないためである。変えるには、処理の間の書き込みを含めて、すべての行を作り直す必要がある。
@@ -178,9 +178,10 @@ ALTER TABLE accounts RENAME COLUMN balance_sen TO balance;
 
 ```sql
 -- 1. DDL トランザクションで新しいテーブルを作る
+CREATE TENANT TYPE IF NOT EXISTS workspace_id AS STRING;
 CREATE TABLE notes_new (
   id           UUID DEFAULT uuidv7(),
-  workspace_id STRING,
+  workspace_id workspace_id,
   body         STRING,
   TENANT KEY (workspace_id),
   PRIMARY KEY (id)
@@ -236,9 +237,9 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | CONSUMER | SCHEDULE } [IF EXISTS] <名�
 
 | 文 | 既定の振る舞い | `CASCADE` を付けたとき |
 | --- | --- | --- |
-| `DROP TYPE` | いずれかのテーブルまたは Stream の列（`Nullable`・`Array`・`Struct`・`Map` の内側を含む）がその名目型を使っていればエラーとする。使われていなければ削除する | 既定と同じ（他のテーブルや Stream の列を削除しない） |
+| `DROP TYPE` | いずれかのテーブルまたは Stream の列（`Nullable`・`Array`・`Struct`・`Map` の内側を含む）、トークンの発行元（`tenant_type`）、またはテナントのピン留め（`PIN TENANT`）がその型を使っていればエラーとする。使われていなければ削除し、そのテナント型に付与されていた `GRANT ... ON TENANT TYPE` も自動で削除する | 既定と同じ（他のテーブルや Stream の列を削除しない） |
 | `DROP TABLE` | テーブルと、そのテーブルのリンクおよび索引を削除する | 既定と同じ。未完了のジョブがある場合だけ異なる（下記） |
-| `DROP STREAM` | その Stream に Consumer または Schedule が残っていればエラーとする。どちらもなければ削除し、まだ見えていないイベントの `receipt` は無効になる | その Stream の Consumer（その DLQ を含む）と Schedule も削除する（別の名前空間にあっても削除する） |
+| `DROP STREAM` | その Stream に Consumer または Schedule が残っていればエラーとする。どちらもなければ削除し、まだ見えていないイベントの `receipt` は無効になる（送信元シャードの Outbox に残っていたその Stream 宛ての未配送 `EMIT ASYNC INTO` イベントは配送試行時に破棄される） | その Stream の Consumer（その DLQ を含む）と Schedule も削除する（別の名前空間にあっても削除する） |
 | `DROP CONSUMER` | Consumer と、その DLQ（および `REDRIVE` で待機に戻したイベント）を削除する。処理中のイベントの `receipt` は無効になり、`'WORKQUEUE'` の通常の待機・処理中イベントは未消費の可視イベントとして Stream に戻る（[`CREATE CONSUMER`](consumers.ja.md#create-consumer)） | 既定と同じ |
 | `DROP SCHEDULE` | Schedule と、その状態を削除する。すでに Stream へ発行したイベントは削除しない | 既定と同じ |
 | `DROP SCHEMA` | 中に名目型、テーブル、Stream、Consumer、Schedule が残っていればエラーとする。空であれば削除する | 中の名目型、テーブル、Stream、Consumer、Schedule のすべてを削除する |

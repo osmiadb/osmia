@@ -4,7 +4,7 @@
 // and a Pratt parser for the expressions. It covers the whole grammar of
 // SELECT, INSERT, UPDATE, DELETE, TRUNCATE TABLE, PURGE TENANT, CREATE TABLE,
 // CREATE APPEND ONLY TABLE, ALTER TABLE, DROP TABLE, CREATE SCHEMA, DROP
-// SCHEMA, CREATE TYPE, DROP TYPE, EMIT, CANCEL, ACK, NAK, TERM, TRUNCATE STREAM, CREATE STREAM, ALTER
+// SCHEMA, CREATE [TENANT] TYPE, DROP TYPE, EMIT [ASYNC], CANCEL, ACK, NAK, TERM, TRUNCATE STREAM, CREATE STREAM, ALTER
 // STREAM, DROP STREAM, CREATE CONSUMER, ALTER CONSUMER, DROP CONSUMER, and
 // EXPLAIN. It recognizes every other statement by its first keywords, and
 // returns it as an Unparsed statement of its kind, so that the caller can
@@ -429,7 +429,7 @@ func (p *parser) statement() Statement {
 		return p.createSchema()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "SCHEMA"):
 		return p.dropSchema()
-	case isWord(t, "CREATE") && isWord(p.peekAt(1), "TYPE"):
+	case isWord(t, "CREATE") && (isWord(p.peekAt(1), "TYPE") || isWord(p.peekAt(1), "TENANT") && isWord(p.peekAt(2), "TYPE")):
 		return p.createType()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "TYPE"):
 		return p.dropType()

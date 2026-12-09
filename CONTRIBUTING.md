@@ -117,7 +117,7 @@ Use a proposal issue for a concrete change that is neither a problem in the curr
 * When the precondition of a deferred issue spans several milestones, take it into the last of them to start. A milestone that starts earlier leaves it as it is.
 * Leave the other deferred issues as they are.
 * Review every open `accepted` proposal, spec, and bug issue without a GitHub milestone. Take it into one of those milestones, convert it to a deferred issue if it belongs to a later milestone that is not yet planned, or close it if its closing condition already holds.
-* Before you close the GitHub milestone of [Milestone 44](docs/roadmap.ja.md#milestone-44全体の検証), close or take in every deferred issue. No deferred issue is open after that.
+* Before you close the GitHub milestone of [Milestone 46](docs/roadmap.ja.md#milestone-46全体の検証), close or take in every deferred issue. No deferred issue is open after that.
 
 ### What is not an issue
 

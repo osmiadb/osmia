@@ -70,9 +70,10 @@ type TruncateStream struct {
 	Stream *ObjectName
 }
 
-// Emit is EMIT INTO.
+// Emit is EMIT [ASYNC] INTO.
 type Emit struct {
 	At     int
+	Async  bool
 	Stream *ObjectName
 	// Type is non-nil only for the legacy EMIT INTO <stream> TYPE <expr> form.
 	Type Expr
@@ -309,7 +310,7 @@ func (p *parser) cancel() *Cancel {
 	return c
 }
 
-// emit parses EMIT INTO.
+// emit parses EMIT [ASYNC] INTO.
 //
 // The items of FROM are levels of nesting around everything that the
 // statement holds, as in a query: each expression of the statement runs
@@ -319,6 +320,7 @@ func (p *parser) emit() *Emit {
 	around := p.high
 	p.high = p.depth
 	e := &Emit{At: p.advance().pos}
+	e.Async = p.acceptKeyword("ASYNC")
 	p.expectKeyword("INTO")
 	e.Stream = p.objectName("the name of a stream")
 	switch {

@@ -246,10 +246,11 @@ func (p *parser) dropTable() *DropTable {
 	return d
 }
 
-// createType parses CREATE TYPE [IF NOT EXISTS] <name> AS <type>.
+// createType parses CREATE [TENANT] TYPE [IF NOT EXISTS] <name> AS <type>.
 func (p *parser) createType() *CreateType {
 	c := &CreateType{At: p.advance().pos}
-	p.advance()
+	c.Tenant = p.acceptKeyword("TENANT")
+	p.expectKeyword("TYPE")
 	if isWord(p.peek(), "IF") && p.isKeywordAt(1, "NOT") {
 		p.advance()
 		p.advance()

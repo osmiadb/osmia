@@ -114,7 +114,7 @@ DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days' IN BACKGROU
 * `TENANT KEY` を宣言していない非テナントテーブルに対する DML のジョブは、テナント ID を指定しないトランザクション（Shard 0）で登録する。
 * `TENANT KEY` を宣言したテーブルに対する DML のジョブ（単一テナント・全テナント横断のどちらも）のサブクエリと `WITH` で読めるのは、`TENANT KEY` を宣言したテーブル（常にその塊のテナントの行だけを読む）と、`SHARED` を宣言した共有テーブルだけである。`TENANT KEY` も `SHARED` も宣言していない非テナントテーブルを読む文は、エラー（`INVALID_REQUEST`）とする。`SHARED` テーブルを読む塊の読み取り一貫性と競合検査は、通常のテナント指定トランザクションと同じ規則（[読み取りの一貫性](transactions.ja.md#読み取りの一貫性)、[競合の条件](transactions.ja.md#競合の条件)）に従う。
 * 非テナントテーブルに対する DML のジョブのサブクエリと `WITH` で読めるのは、非テナントテーブル（`SHARED` を含む）だけである。`TENANT KEY` を宣言したテーブルを読む文は、エラー（`INVALID_REQUEST`）とする。
-* 必要な権限は、`IN BACKGROUND` を付けない同じ文と同じテーブル権限に加え、全テナント横断の DML のジョブでは `ANY TENANT` 権限を要する（足りない場合は `PERMISSION_DENIED`）。登録のときと、塊ごとに確かめる。
+* 必要な権限は、`IN BACKGROUND` を付けない同じ文と同じテーブル権限に加え、全テナント横断の DML のジョブでは対象テーブルのテナント型に対する `ANY TENANT` 権限を要する（足りない場合は `PERMISSION_DENIED`）。登録のときと、塊ごとに確かめる。
 
 ## バックグラウンドの `INSERT ... SELECT`
 
@@ -182,11 +182,8 @@ IN BACKGROUND;
 
 * ジョブは、読む元のテーブルの枠と、入れる先のテーブルの枠の、両方を使う（[枠](#枠)）。どちらかが埋まっているときの登録は、エラー（`JOB_IN_PROGRESS`）とする。
   * そのため、ジョブが未完了の間は、読む元にも、入れる先にも、別の DML のジョブを登録できない。
-* 読む元と入れる先は、どちらも `TENANT KEY` を宣言したテーブル（通常テーブルまたは Append-Only テーブル）であるか、どちらも `TENANT KEY` を宣言していないテーブル（`SHARED` なしの通常テーブルまたは Append-Only テーブル）でなければならない。片方だけが `TENANT KEY` を宣言している文、および `SHARED` テーブルを入れる先にする文は、エラー（`INVALID_REQUEST`）とする（入れる先が `DEDUP KEY` を持つ Append-Only テーブルであれば `ON CONFLICT ... DO NOTHING` も書ける）。
-* `TENANT KEY` を宣言したテーブルどうしの `INSERT ... SELECT IN BACKGROUND` をテナント ID を指定しない `ExecuteTx` で全テナント横断のジョブとして登録する場合は、各行を同じテナント ID へ写すことを文の検査時点で確かめる。入れる先の `TENANT KEY` の列は、次のどちらかで書かなければならず、満たさない文はエラー（`INVALID_REQUEST`）とする。
-  * **列の一覧で省略する：** 読む元と入れる先の `TENANT KEY` の列の基底スカラー型が同じであるか、入れる先の `TENANT KEY` の列の基底スカラー型が `STRING` であるときに書ける。塊のテナント ID が自動で入る。
-  * **列の一覧に書く：** 対応する `SELECT` の式は、読む元の `TENANT KEY` の列の直接の参照（または、同じ基底スカラー型を持つ名目型と基底スカラー型の間の `CAST`、もしくは `UUID`・`INT64`・`UINT64` およびその名目型から `STRING` およびその名目型への `CAST`）でなければならない。それ以外の式（別の列、リテラル、パラメータ、他の型への `CAST`、関数、演算、サブクエリ）は書けない。
-  * **理由：** 空の DB で動かす `osmia migrate validate` でもテナントの取り違えを検出できるようにするため、および `'007'` を `UINT64` に変換して `'7'`（別のテナント・別のシャード）に変わるような変換を防ぐためである。
+* 読む元と入れる先は、どちらも**同じテナント型**を `TENANT KEY` に宣言したテーブル（通常テーブルまたは Append-Only テーブル）であるか、どちらも `TENANT KEY` を宣言していないテーブル（`SHARED` なしの通常テーブルまたは Append-Only テーブル）でなければならない。片方だけが `TENANT KEY` を宣言している文、異なるテナント型を `TENANT KEY` に宣言している文、および `SHARED` テーブルを入れる先にする文は、エラー（`INVALID_REQUEST`）とする（1 つの塊は 1 つの Data Shard の単一テナントの中で動くため、異なるテナント型のテーブルへ同じトランザクションで書き込むことはできない。入れる先が `DEDUP KEY` を持つ Append-Only テーブルであれば `ON CONFLICT ... DO NOTHING` も書ける）。
+* 同じテナント型を `TENANT KEY` に宣言したテーブルどうしの `INSERT ... SELECT IN BACKGROUND` をテナントを指定しない `ExecuteTx` で全テナント横断のジョブとして登録する場合は、各行を同じテナントへ写すことを文の検査時点で確かめる。入れる先の `TENANT KEY` の列は、列の一覧で省略する（塊のテナント ID が自動で入る）か、列の一覧に書いて対応する `SELECT` の式で読む元の `TENANT KEY` の列を直接参照するかのどちらかでなければならず、それ以外の式を書いた文はエラー（`INVALID_REQUEST`）とする。空の DB で動かす `osmia migrate validate` でもテナントの取り違えを静的に検出するためである。
 * サブクエリと `WITH` で読めるテーブルの規則と、必要な権限（全テナント横断では `ANY TENANT` を含む）は、[テナントと権限](#テナントと権限)と同じである。
 
 ## 状態と操作
@@ -223,7 +220,7 @@ KILL JOB $job_id;
 * `PAUSE JOB` と `KILL JOB` が成功を返した後は、そのジョブの塊は、確定しない。
 * DML のジョブは、塊がエラーになると、`FAILED` になる。失敗した塊は、何も適用されない。確定した塊は、そのまま残る。原因を直して `RESUME JOB` を実行すると、失敗した塊から続く。
   * エラーの例：制約の違反、権限の `REVOKE`、文が使う列の削除、対象テナントの `FENCE TENANT` による遮断（`TENANT_FENCED`）、ディスクの空きの不足。
-  * テナントごとの塊を実行している途中で失敗した DML のジョブでは、`system.jobs` の `failed_tenant` にその塊のテナント ID を記録する（[`system.jobs`](system-views.ja.md#systemjobs)）。行の主キーや列の値は記録しない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。`RESUME JOB` で再開したとき、および `KILL JOB` で強制終了したときは、`error` と `failed_tenant` は `NULL` に戻る。
+  * テナントごとの塊を実行している途中で失敗した DML のジョブでは、`system.jobs` の `failed_tenant_type` と `failed_tenant` にその塊のテナントの型と ID を記録する（[`system.jobs`](system-views.ja.md#systemjobs)）。行の主キーや列の値は記録しない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。`RESUME JOB` で再開したとき、および `KILL JOB` で強制終了したときは、`error`、`failed_tenant_type`、`failed_tenant` は `NULL` に戻る。
 * DDL のジョブが失敗または強制終了された場合は、作成途中の索引（`ADD LINK` が新規に作っていた未共有の自動索引を含む）や制約のデータを自動で破棄し、変更前のスキーマ状態を保つ。
 * ジョブの状態と、どこまで処理したかを永続化する。サーバーが再起動しても、続きから自動で再開する。高可用性構成では、リーダーが替わっても新しいリーダーで続く。
 * バックアップから復元した DB では、未完了の DML のジョブは、`PAUSED` になる。復元した DB で、行の変更が自動で進むのを防ぐためである。

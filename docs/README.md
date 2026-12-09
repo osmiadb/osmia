@@ -38,14 +38,14 @@ The specification is what a user or an operator can depend on. It exists because
 | --- | --- |
 | [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Consumer, and Schedule, and name uniqueness |
 | [Tables](design/tables.ja.md) | `CREATE TABLE`, `SHARED` tables, primary keys, constraints, links between tables (`LINK`), indexes, generated columns, auto-increment, row and column `TTL`, and Append-Only tables (`TIME KEY`, `DEDUP KEY`, `SUBJECT KEY`, `PURGE SUBJECT`, `TTL`) |
-| [Streams](design/streams.ja.md) | `CREATE STREAM`, `ALTER STREAM`, event structure, `EMIT`, scheduled events, `CANCEL`, and reading streams |
+| [Streams](design/streams.ja.md) | `CREATE STREAM` (`TENANT KEY`), `ALTER STREAM`, event structure, `EMIT` and `EMIT ASYNC INTO`, scheduled events, `CANCEL`, and reading streams |
 | [Consumers](design/consumers.ja.md) | `CREATE CONSUMER`, event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, the DLQ, `REDRIVE` and deletion, `SEEK`, and pausing |
 | [Schedules](design/schedules.ja.md) | `CREATE SCHEDULE`, periodic event emission, `TRIGGER SCHEDULE`, pausing, cron expressions, and choosing the right mechanism |
-| [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, rules for each type, and nominal types (`CREATE TYPE`) |
+| [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, rules for each type, and nominal types (`CREATE TYPE`) and tenant types (`CREATE TENANT TYPE`) |
 | [Expressions and functions](design/expressions.ja.md) | Operators, following links and multi-field projections, conditional expressions, nested results, parameter type inference, evaluation order, and built-in scalar, aggregate, and table-valued functions |
 | [SQL](design/sql.ja.md) | Syntax notation, lexical rules, list of SQL statements (including extensions) and how to send them, SQL scope, execution rules including named parameters, `OPTIONAL`, and `ORDER BY SWITCH`, `EXPLAIN`, statement results and `assert`, and upsert |
 | [Transactions](design/transactions.ja.md) | Serializable isolation, the two ways to send a transaction, conflicts, results, transaction time, and idempotency keys |
-| [Tenants](design/tenants.ja.md) | Tenant keys and tenant IDs, data with no tenant, rules for transactions and credentials, and `TRUNCATE`, `PURGE`, and `FENCE` |
+| [Tenants](design/tenants.ja.md) | Tenant types, `TENANT KEY`, and tenant IDs, design patterns for multiple tenant axes, data with no tenant, rules for transactions and credentials, and `TRUNCATE`, `PURGE`, and `FENCE` |
 | [Schema changes](design/schema-changes.ja.md) | DDL and transactions, online changes, converting column values, and drops |
 | [Jobs](design/jobs.ja.md) | Kinds of jobs, registration, background `UPDATE`, `DELETE`, and `INSERT ... SELECT`, states, and operations |
 | [Migrations](design/migrations.ja.md) | The schema declaration, migration files, rules for the difference, `osmia migrate`, and `osmia schema inspect` |

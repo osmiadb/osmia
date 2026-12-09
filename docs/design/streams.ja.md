@@ -6,7 +6,7 @@ Table と Stream の関係および Stream と Consumer の概念は[オブジ�
 
 ```sql
 CREATE STREAM [IF NOT EXISTS] <stream> [ (
-  { <列の定義> | <制約の定義> }, ...
+  { <列の定義> | TENANT KEY (<列>) | <制約の定義> }, ...
 ) ] [ WITH (<項目> = <値>, ...) ];
 ALTER STREAM <stream> SET (<項目> = <値>, ...);
 ALTER STREAM <stream> <操作>;
@@ -15,18 +15,24 @@ ALTER STREAM <stream> <操作>;
 | 要素 | 構文 |
 | --- | --- |
 | `<列の定義>` | `<列> <型> [ DEFAULT <式> \| AS (<式>) STORED ]` |
+| `TENANT KEY (<列>)` | イベントをテナントに分割するテナントキー（[宣言](tenants.ja.md#宣言)）。省略すると Shard 0 のグローバル Stream になる |
 | `<制約の定義>` | `[CONSTRAINT <名前>] CHECK (<条件>)` |
 | `WITH (<項目> = <値>, ...)` | 保持方式と期間・容量の上限（下表） |
 
 ```sql
--- 0 列かつすべての設定項目が既定値の Stream
+-- 0 列かつすべての設定項目が既定値のグローバル Stream（Shard 0）
 CREATE STREAM events;
 
--- 1 対多の型付きイベント配信用 Stream（名目型・DECIMAL・CHECK 制約、Seek / Replay 対応）
+-- テナント分割された 1 対多の型付きイベント配信用 Stream（Seek / Replay 対応）
+CREATE TENANT TYPE billing.workspace_id AS UUID;
+CREATE TYPE        billing.invoice_id   AS UUID;
+
 CREATE STREAM billing.invoice_paid (
-  invoice_id billing.invoice_id,
-  amount     DECIMAL(12, 2),
-  paid_at    TIMESTAMP DEFAULT NOW(),
+  workspace_id billing.workspace_id,
+  invoice_id   billing.invoice_id,
+  amount       DECIMAL(12, 2),
+  paid_at      TIMESTAMP DEFAULT NOW(),
+  TENANT KEY (workspace_id),
   CHECK (amount >= 0)
 ) WITH (
   retention           = 'LIMITS',
@@ -36,7 +42,7 @@ CREATE STREAM billing.invoice_paid (
   on_full             = 'REJECT'
 );
 
--- 1 対 1 の型付きジョブ実行用 Stream（消費後に破棄、最大 1 Consumer、Seek 不可）
+-- グローバルな 1 対 1 の型付きジョブ実行用 Stream（消費後に破棄、最大 1 Consumer、Seek 不可）
 CREATE STREAM email.welcome_jobs (
   user_id account.user_id,
   email   STRING
@@ -45,7 +51,7 @@ CREATE STREAM email.welcome_jobs (
   max_size  = '2 GiB'
 );
 
--- ペイロード列を持たない 0 列の Stream（Schedule の定期発火や起床シグナル用）
+-- ペイロード列を持たない 0 列のグローバル Stream（Schedule の定期発火や起床シグナル用）
 CREATE STREAM billing.daily_report_ticks WITH (
   retention = 'WORKQUEUE'
 );
@@ -56,33 +62,33 @@ CREATE STREAM billing.daily_report_ticks WITH (
 | `retention` | `'LIMITS'` | `'LIMITS'` は期間と容量の範囲で保持し、`0` 個以上の Consumer が購読でき、`SEEK` ができる。`'WORKQUEUE'` は最大 `1` 個の Consumer が購読でき、消費されたら破棄する |
 | `max_age` | `NULL`（上限なし） | 保持する期間。イベントが見えるようになった時点から数える。過ぎたイベントは未消費であっても削除する |
 | `max_size` | `NULL`（上限なし） | 1 シャードあたりの Stream の容量の上限 |
-| `max_size_per_tenant` | `NULL`（上限なし） | テナントごとの容量の上限 |
-| `on_full` | `'REJECT'` | 上限に達したときの挙動。`'REJECT'` はその `EMIT` を含むトランザクションをアボートする（`STREAM_FULL`。テナントごとの上限では `TENANT_QUOTA_EXCEEDED`）。`'DROP_OLDEST'` はそのシャード内の古いイベントから削除する |
+| `max_size_per_tenant` | `NULL`（上限なし） | テナントごとの容量の上限。`TENANT KEY` を宣言した Stream にだけ設定でき、グローバル Stream（`TENANT KEY` なし）に非 `NULL` の値を設定した場合はエラー（`INVALID_REQUEST`）とする |
+| `on_full` | `'REJECT'` | 上限に達したときの挙動。`'REJECT'` はその同期 `EMIT INTO` を含むトランザクションをアボートする（`STREAM_FULL`。テナントごとの上限では `TENANT_QUOTA_EXCEEDED`）。`'DROP_OLDEST'` はそのシャード内の古いイベントから削除する |
 
-* **列と制約：**
-  * Stream は `0` 個以上の型付き列と `CHECK` 制約を持つ。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `WITH ()` は文法外（`SQL_SYNTAX`）とする。
+* **列・テナント分割・制約：**
+  * Stream は `0` 個以上の型付き列、最大 `1` つの `TENANT KEY (<列>)`、および `CHECK` 制約を持つ。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `WITH ()` は文法外（`SQL_SYNTAX`）とする。
   * 列と制約の名前の予約（`_` で始まる名前の禁止、`INVALID_VALUE`）と一意性の範囲、ならびに列数と `CHECK` 制約数の上限は、[名前の一意性](objects.ja.md#名前の一意性)と[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
-  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、[`LINK`](tables.ja.md#リンク)、行と列の `TTL`、`TENANT KEY`、`SHARED`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
+  * `TENANT KEY (<列>)` を宣言した Stream はテナント分割された Stream となり、`<列>` の[テナント型](types.ja.md#テナント型)と値によって各イベントの所属テナントと担当 Data Shard が決まる（[宣言](tenants.ja.md#宣言)と同じく、`<列>` は非 `Nullable` のテナント型の通常列であり、`DEFAULT` や生成列は指定できない）。`TENANT KEY` を宣言しない Stream は Shard 0 に置かれる**グローバル Stream**（テナントなしイベントの Stream）となる。どちらの Stream も、暗黙の `_tenant` システム列は持たない（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、[`LINK`](tables.ja.md#リンク)、行と列の `TTL`、`SHARED`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
     * `LINK` を持たない理由は [Append-Only テーブル](tables.ja.md#宣言と制約の規則)と同じである（保持期間や DLQ に残るイベントが通常テーブルの親行の `DELETE` を止め続けないようにするため。ID の型安全は同じ名目型を使うことで保証する）。
-    * テナント分離は列宣言ではなく、各イベントがシステム属性（`_tenant`）として持つトランザクションのテナント ID で自動的に働く（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 * **保持設定と `ALTER STREAM`：**
   * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
   * 保持方式（`retention`）と、期間・容量の上限（`max_age`、`max_size`、`max_size_per_tenant`）は独立に働く。`'WORKQUEUE'` でも `on_full = 'DROP_OLDEST'` を選べる。
   * `on_full` の既定値は `'REJECT'` とする。コミットしたイベントを既定で失わないためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。古いイベントが消えてもよい Stream では、利用者が明示的に `'DROP_OLDEST'` を選ぶ。
-  * 1 つのテナントが `max_size_per_tenant` に達した場合は、そのテナントの `EMIT` だけが `on_full` の対象になる。
+  * 1 つのテナントが `max_size_per_tenant` に達した場合は、そのテナントへのイベント格納だけが `on_full` の対象になる。
   * まだ見えていない時刻指定のイベントも容量の上限に数える。`'DROP_OLDEST'` は見えるようになった順に古いものから削除し、まだ見えていないイベントは最後まで削除しない。
   * `'WORKQUEUE'` の Stream にまだ Consumer がない（または `DROP CONSUMER` で削除された）場合も、`EMIT` されたイベントは期間と容量の上限の範囲で保持し、後から Consumer が作られた時点で保持中の可視イベントをすべて配信対象に入れる（[`CREATE CONSUMER`](consumers.ja.md#create-consumer)）。
-  * `ALTER STREAM` で変更できる保持設定と、列・制約の即時オンライン変更の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。`retention` は作成後に変更できない。
-* cron 式で定期的に Stream へイベントを発行したい場合は、独立したオブジェクトである [Schedule](schedules.ja.md) を使う。
+  * `ALTER STREAM` で変更できる保持設定と、列・制約の即時オンライン変更の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。`retention` と `TENANT KEY` は作成後に変更できない。
+* cron 式で定期的にグローバル Stream へイベントを発行したい場合は、独立したオブジェクトである [Schedule](schedules.ja.md) を使う（`TENANT KEY` を宣言した Stream には Schedule を作成できない）。
 
 ## イベントの構造
 
-イベントは、DB が管理する `_` 始まりのシステム属性と、Stream に宣言された型付き列の値を持つ。イベント 1 件の大きさの上限と数え方は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)に、各属性に使える文字と長さは[名前の規則](limits.ja.md#名前の規則)にある。
+イベントは、DB が管理する `_` 始まりのシステム属性と、Stream に宣言された型付き列（`TENANT KEY` 列を含む）の値を持つ。イベント 1 件の大きさの上限と数え方は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)に、各属性に使える文字と長さは[名前の規則](limits.ja.md#名前の規則)にある。
 
 ### 識別子
 
-* `_event_id` はリーダーが生成する UUIDv7 で、インスタンス全体で一意である。
-* `_seq` は、同じ Stream かつ同じテナントのイベントの中、および同じ Stream のテナントなしのイベントの中で一意であり、コミット順に増える。異なるテナント（異なるシャード）の間で `_seq` が一意であることや、大小がコミット順を表すことは保証しない。
+* `_event_id` は送信元のリーダーが生成する UUIDv7 で、インスタンス全体で一意である。
+* `_seq` は、同じ `TENANT KEY` Stream かつ同じテナントのイベントの中、および同じグローバル Stream のイベントの中で一意であり、宛先 Stream への格納確定順に増える。異なるテナント（異なるシャード）の間で `_seq` が一意であることや、大小がコミット順を表すことは保証しない。
 * `_seq` が連番であることは保証しない。
 * DLQ に移したイベントや再投入したイベントでも、`_event_id` と `_seq` は変わらない。
 
@@ -109,15 +115,15 @@ EMIT INTO shipping.order_shipped (order_id, carrier)
   ORDERING KEY 'order:7';
 ```
 
-* 順序キーは、テナントの中で順番に処理したいイベントをまとめるための値である。たとえば、同じ注文のイベントは順番に処理し、別の注文のイベントは並行して処理したい場合に使う。
+* 順序キーは、同じパーティション（`TENANT KEY` Stream ではテナント、グローバル Stream では Stream 全体）の中で順番に処理したいイベントをまとめるための値である。たとえば、同じ注文のイベントは順番に処理し、別の注文のイベントは並行して処理したい場合に使う。
 * 順序キーの指定は任意である。順序キーのないイベントは、他のイベントを待たずに配信する。
-* 順序キーの範囲は、Stream とテナントの組の中とする。別のテナントの同じ値は、別の順序キーとして扱う。テナントなしのイベントにも付けられる。
+* 順序キーの範囲は、`TENANT KEY` Stream では Stream とテナントの組の中、グローバル Stream ではその Stream の中とする。別のテナントの同じ値は、別の順序キーとして扱う。
 * 配信時の規則は[順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信)にある。
 
 ## `EMIT`
 
 ```sql
-EMIT INTO <stream> [ (<列>, ...) VALUES (<式>, ...), ... ]
+EMIT [ASYNC] INTO <stream> [ (<列>, ...) VALUES (<式>, ...), ... ]
   [ORDERING KEY <式>]
   [HEADERS <式>]
   [{ VISIBLE AT <式> | VISIBLE AFTER <式> } [NAMED <式> [ON CONFLICT {IGNORE | REJECT}]]]
@@ -127,28 +133,32 @@ EMIT INTO <stream> [ (<列>, ...) VALUES (<式>, ...), ... ]
 
 | 句 | 必須か | 内容 |
 | --- | --- | --- |
-| `(<列>, ...) VALUES (<式>, ...), ...` | 任意 | イベントの列に書き込む値。値を書くときは、対象列の一覧 `(<列>, ...)` を必ず明示する。省略した場合は、すべての通常列が省略可能（`0` 列、またはすべての通常列が `Nullable` もしくは `DEFAULT` を持つ）であることを要し、省略できない通常列があればエラー（`INVALID_REQUEST`）とする |
+| `ASYNC` | 任意 | 指定すると送信元シャードの永続 Outbox に記録し、コミット後に宛先パーティションへ非同期に配送する（[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](#パーティションをまたぐ非同期発行emit-async-into)）。省略すると同一パーティションの Stream へその場で格納する |
+| `(<列>, ...) VALUES (<式>, ...), ...` | 任意 | イベントの列に書き込む値。値を書くときは、対象列の一覧 `(<列>, ...)` を必ず明示する。省略した場合は、自動補完される列を除くすべての通常列が省略可能（`0` 列、またはすべて `Nullable` もしくは `DEFAULT` 付き）であることを要し、省略できない通常列があればエラー（`INVALID_REQUEST`）とする |
 | `ORDERING KEY` | 任意 | 順序キー（`STRING` の式） |
 | `HEADERS` | 任意 | ヘッダ（[ヘッダ](#ヘッダ)）。`Map(STRING, STRING)` の式 |
-| `VISIBLE AT` | 任意 | イベントが見えるようになる時刻（`TIMESTAMP` の式） |
-| `VISIBLE AFTER` | 任意 | コミット時刻からイベントが見えるようになるまでの期間（`INTERVAL` の式） |
-| `NAMED` | 任意 | イベントの名前（`STRING` の式）。`VISIBLE AT` または `VISIBLE AFTER` と一緒にだけ書ける |
+| `VISIBLE AT` | 任意 | イベントが見えるようになる時刻（`TIMESTAMP` の式。同期 `EMIT INTO` のみ） |
+| `VISIBLE AFTER` | 任意 | コミット時刻からイベントが見えるようになるまでの期間（`INTERVAL` の式。同期 `EMIT INTO` のみ） |
+| `NAMED` | 任意 | イベントの名前（`STRING` の式）。同期 `EMIT INTO` で `VISIBLE AT` または `VISIBLE AFTER` と一緒にだけ書ける |
 | `ON CONFLICT` | 任意 | 同じ名前の未可視イベントがすでにある場合の挙動。`NAMED` があるときだけ書ける。`REJECT` はエラー（`NAMED_EVENT_EXISTS`）とし、`IGNORE` はそのイベントを出さない。既定値は `REJECT` |
 | `FROM` | 任意 | 指定すると、結果の行ごとに 1 件のイベントを出す。`FROM` があるときは、`VALUES` に書けるタプルは `1` 組までとする（`2` 組以上書いた場合は `INVALID_REQUEST`） |
 | `RETURNING` | 任意 | 出したイベントの列を返す（下記） |
 
-* **列と値の検証：**
+* **同一パーティションへの同期発行（`EMIT INTO`）：**
+  * 対象が `TENANT KEY (<col>)` を宣言した Stream の場合は、同じテナント型をリクエストの `tenant` に指定したトランザクションからのみ実行できる（テナント未指定または異なるテナント型のトランザクションからは `INVALID_REQUEST`）。`(<列>, ...)` で `<col>` を省略するとトランザクションの `tenant.id` が自動で設定され、明示した値が `tenant.id` と異なる場合は `TENANT_MISMATCH`（`NULL` は `NOT_NULL_VIOLATION`）とする。
+  * 対象がグローバル Stream（`TENANT KEY` なし）の場合は、テナントを指定しないトランザクション（Shard 0）からのみ実行できる（テナントを指定したトランザクションからは `INVALID_REQUEST`）。
+* **列と値の検証（同期・非同期に共通）：**
   * `(<列>, ...)` に存在しない列を書いた場合は `OBJECT_NOT_FOUND`、同じ列を重複して書いた場合・生成列を書いた場合・各 `VALUES` タプルの式の数が列の数と一致しない場合は `INVALID_REQUEST` とする（`INSERT` と同じく、列の一覧のない `VALUES` は `SQL_SYNTAX` とする。[実行規則](sql.ja.md#実行規則)）。
-  * 省略した通常列には `DEFAULT`（なければ `NULL`）を入れ、生成列を計算したうえで、非 `Nullable` 列の `NULL` 検査（違反時は `NOT_NULL_VIOLATION`）と `CHECK` 制約の検査（違反時は `CHECK_VIOLATION`）を行う。
+  * 省略した通常列（同期 `EMIT INTO` で自動設定される `TENANT KEY` 列を除く）には `DEFAULT`（なければ `NULL`）を入れ、生成列を計算したうえで、非 `Nullable` 列の `NULL` 検査（違反時は `NOT_NULL_VIOLATION`）と `CHECK` 制約の検査（違反時は `CHECK_VIOLATION`）を行う。
   * 句の値はすべて式であり、パラメータも関数も使える。`FROM` があるときは、`VALUES`、`ORDERING KEY`、`HEADERS`、`VISIBLE AT` / `VISIBLE AFTER`、`NAMED` のすべての式から `FROM` の列を参照できる。
 * 書いた `HEADERS`、`VISIBLE AT`、`VISIBLE AFTER`、`NAMED` の値に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。任意句の `ORDERING KEY` に `NULL` が渡った場合は、指定なしとして扱う。
 * `EMIT` は、出したイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。
-* `RETURNING` には、[Stream を読む](#stream-を読む)のシステム列 8 列、`_receipt`（`Nullable(STRING)`）、およびその Stream の定義列を書ける（`RETURNING *` はこの順に並べる）。出したイベントごとに 1 行を返す。`ON CONFLICT IGNORE` で出さなかったイベントの行は返さない。`_receipt` は、`VISIBLE AT` または `VISIBLE AFTER` を指定したときに発行した文字列を返し、どちらも指定しないときは `NULL` を返す。
-* `_seq`、`_emitted_at`、`_visible_at` は、コミットのときに決まる。一括トランザクションでは、`RETURNING` はコミットのときの値を返す。対話型トランザクションでは、この 3 つの列（およびそれらを含む `RETURNING *`）を `RETURNING` に書けない。値はコミットの応答で返す（[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`_event_id`、`_receipt`、および Stream の定義列は、対話型トランザクションの途中でも `RETURNING` に書ける。
+* 同期 `EMIT INTO` の `RETURNING` には、[Stream を読む](#stream-を読む)のシステム列 7 列、`_receipt`（`Nullable(STRING)`）、およびその Stream の定義列を書ける（`RETURNING *` はこの順に並べる）。出したイベントごとに 1 行を返す。`ON CONFLICT IGNORE` で出さなかったイベントの行は返さない。`_receipt` は、`VISIBLE AT` または `VISIBLE AFTER` を指定したときに発行した文字列を返し、どちらも指定しないときは `NULL` を返す。
+* 同期 `EMIT INTO` の `_seq`、`_emitted_at`、`_visible_at` は、コミットのときに決まる。一括トランザクションでは、`RETURNING` はコミットのときの値を返す。対話型トランザクションでは、この 3 つの列（およびそれらを含む `RETURNING *`）を `RETURNING` に書けない。値はコミットの応答で返す（[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`_event_id`、`_receipt`、および Stream の定義列は、対話型トランザクションの途中でも `RETURNING` に書ける。
 * `FROM` で複数のイベントを出す場合の順序は `ORDER BY` で決める。`ORDER BY` がなければ順序は不定とする。
 
 ```sql
--- テーブルの読み取りからの一括発行
+-- 同一テナント内のテーブルの読み取りからの一括発行（workspace_id は自動で補われる）
 EMIT INTO billing.invoice_overdue (invoice_id, amount)
   VALUES (i.id, i.amount)
   ORDERING KEY CAST(CAST(i.id AS UUID) AS STRING)
@@ -157,9 +167,60 @@ EMIT INTO billing.invoice_overdue (invoice_id, amount)
   ORDER BY i.due_date
   RETURNING _event_id, invoice_id;
 
--- 0 列（または全列省略可能）の Stream への発行
+-- 0 列（または全列省略可能）のグローバル Stream への発行
 EMIT INTO billing.daily_report_ticks;
 ```
+
+### パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）
+
+```sql
+-- 顧客のテナントから、カードを持つ複数の店舗のテナントへ一括で非同期発行する
+EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
+  VALUES (h.shop, h.customer, $name, $phone, $version)
+  FROM shop.card_holders AS h
+  ORDER BY h.shop
+  RETURNING _event_id, shop;
+```
+
+`EMIT ASYNC INTO`（および Protobuf の構造化 `EmitMutation` で `async = true` を指定した書き込み）は、2 相コミットを使わずに異なるテナント型・異なるテナント ID・グローバル領域（Shard 0）の間でイベントを届けるトランザクション Outbox 機構である。送信元トランザクションは自シャードの永続 Outbox にだけ書き込み、コミット後にリーダーがバックグラウンドで宛先シャードへ配送する。
+
+* **送信元と宛先の組み合わせ（経路の一貫性）：**
+  * どのトランザクション（任意のテナント指定トランザクションおよび Shard 0 のテナント未指定トランザクション）から、どの Stream（任意の `TENANT KEY` Stream およびグローバル Stream）へも発行できる。
+  * 送信元と宛先がたまたま同じテナント（または同じ Shard 0）である場合も、同期パスへ暗黙に短絡せず**常に Outbox を経由して非同期に配送**する。宛先の値によって配送タイミングの前提や `RETURNING` の規則が変わらないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
+* **宛先テナント列の指定と権限：**
+  * 対象が `TENANT KEY (<col>)` を宣言した Stream の場合、`EMIT ASYNC INTO` では `(<列>, ...)` に `<col>` を**必ず明示**しなければならない。省略した場合は、送信元トランザクションが同じテナント型であっても自動補完せずエラー（`INVALID_REQUEST`）とする。`<col>` の評価結果が `NULL` の場合は `NOT_NULL_VIOLATION` とする。対象がグローバル Stream の場合は `TENANT KEY` 列がないため通常の列指定に従う。
+  * 必要な権限は、対象 Stream の `EMIT` 権限に加え、対象が `TENANT KEY` Stream（テナント型 `T_dst`）である場合は `T_dst` に対する `ANY TENANT` 権限（`GRANT ANY TENANT ON TENANT TYPE T_dst`）である（対象がグローバル Stream の場合は `EMIT` 権限のみでよい）。テナントに縛られた JWT からの `EMIT ASYNC INTO` は、宛先にかかわらず常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)）。
+* **使えない句と `RETURNING`：**
+  * `VISIBLE AT`、`VISIBLE AFTER`、`NAMED`、`ON CONFLICT` は `EMIT ASYNC INTO` には指定できない（`INVALID_REQUEST`。構造化 `EmitMutation` で `async = true` と `visible_at` / `visible_after` / `named` を併用した場合も同じ）。配送遅延を伴う非同期転送と、宛先シャード上の未可視タイマー予約や `receipt` 取り消しを混ぜないためである（遅延実行が要る場合は、宛先 Consumer がイベントを受け取ったトランザクションの中で同期 `EMIT INTO ... VISIBLE AT / AFTER` を使う）。
+  * `_seq` と `_visible_at` は宛先シャードへの格納確定時に決まり、`_receipt` は発行されないため、`EMIT ASYNC INTO` の `RETURNING` に `_seq`、`_visible_at`、`_receipt`、およびそれらを含む `RETURNING *` は書けない（`INVALID_REQUEST`）。書けるのは `_event_id`、`_emitted_at`（一括トランザクションの `ExecuteTx` に限る。対話型トランザクションの途中ではコミット時刻が未確定のため `INVALID_REQUEST`）、`_ordering_key`、`_name`（常に `NULL`）、`_headers`、および Stream の定義列である。
+* **配送の保証：**
+  * **送信元との原子性：** 送信元トランザクションがコミットしたときにだけ Outbox に入り、アボートしたときは一切配送されない。
+  * **ちょうど 1 回の格納：** コミットした各イベントは、リーダー交代、通信断、シャードの分割・移動、`PIN TENANT` / `UNPIN TENANT` を挟んでも、送信元が採番した `_event_id` のまま宛先 Stream へ重複なくちょうど 1 回格納される（`EV-11`。[不変条件](architecture.ja.md#不変条件)）。
+  * **因果時刻（HLC）：** イベントの `_emitted_at` には送信元トランザクションのコミット時刻 $T_1$ がそのまま保存され、宛先シャードは $T_1$ 以上の Hybrid Logical Clock 時刻 $T_3$（$T_1 \le T_3$）で格納を確定し、`_visible_at = T_3` と宛先 Stream の `_seq` を付与する（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。
+  * **順序保証と非閉塞：** 同じ送信元パーティション（同一の送信元テナント、または Shard 0）から同じ宛先パーティション（同一の宛先テナント、またはグローバル Stream の Shard 0）へ発行されたイベントは、送信元のコミット順（同じトランザクション内では文の実行順、`FROM` では `ORDER BY` の順）どおりに宛先 Stream へ格納される。異なる宛先パーティションへの配送は独立して進み、特定の宛先テナントの [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) や一部シャードの一時障害が他の宛先への配送を塞ぐ（Head-of-Line ブロッキングを起こす）ことはない。
+* **送信元 Outbox の容量上限と待機：**
+  * 未配送の送信 Outbox バイト量が送信元の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える `EMIT ASYNC INTO` は、送信元テナントごとの上限（または Shard 0 の宛先別上限）では `TENANT_QUOTA_EXCEEDED`、Shard 0 全体の上限では `STREAM_FULL` で送信元トランザクションをアボートする。
+  * 宛先 Stream が `max_size` / `max_size_per_tenant` に達して `on_full = 'REJECT'` となっている間、宛先テナントが Fence されている間、または宛先シャードが `DISK_FULL` や通信断の間は、イベントを破棄せず送信元 Outbox に保持して自動再試行する（`on_full = 'DROP_OLDEST'` の宛先 Stream では同期 `EMIT INTO` と同じく宛先の古いイベントを削除して格納する）。滞留状況は [`system.outbox`](system-views.ja.md#systemoutbox) と `osmia_outbox_*`（[監視指標](operations.ja.md#監視指標)）で確認できる。
+* **宛先のスキーマ変更・削除との競合：**
+  * 送信元コミット後に宛先 Stream が `DROP STREAM` で削除された場合、または宛先 Stream に後から追加された非 `Nullable` 列・`CHECK` 制約等によって未配送イベントが恒久的に格納不能となった場合は、Outbox 全体が永久に詰まるのを防ぐため、該当イベントを破棄して `warn` ログ（`outbox_event_discarded`）と監視指標（`osmia_outbox_discarded_events_total`）に記録する（データ値はログに出さない）。
+
+#### 運用による滞留イベントの手動破棄（`DROP OUTBOX`）
+
+```sql
+DROP OUTBOX { FROM | TO } { TENANT <型名> <式> | GLOBAL };
+```
+
+```sql
+DROP OUTBOX TO TENANT shop.shop_id '019512ef-0000-7000-8000-000000000002';
+DROP OUTBOX FROM GLOBAL;
+```
+
+宛先 Stream の恒久的な満杯や、単一テナントの上書き復元（[`osmia import`](cli.ja.md#osmia-export-と-osmia-import) の `--discard-incoming-outbox`）において、未配送の Outbox イベントを運用者が明示的に破棄する。
+
+* 運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は `admin` ロール（すべての権限）とし、テナントに縛られた JWT からは実行できない（`PERMISSION_DENIED`）。実行時は監査イベントを出力し（[監査](security.ja.md#監査)）、破棄した件数を `count` と `osmia_outbox_discarded_events_total` に記録する。
+* `<型名>` は[テナント型](types.ja.md#テナント型)、`<式>` はそのテナント型の定数式またはパラメータとし、`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
+* `FROM TENANT <型名> <式>`（または `FROM GLOBAL`）は、指定した送信元テナント（または Shard 0）の担当シャードに残っている未配送の送信 Outbox イベントをすべて破棄する。
+* `TO TENANT <型名> <式>`（または `TO GLOBAL`）は、クラスタ内の全シャード（Shard 0 を含む）に対して、指定した宛先テナント（またはグローバル Stream の Shard 0）へ向かうその時点の未配送 Outbox イベントをすべて破棄してから成功を返す。応答しないシャードがある場合はエラーを返し、同じ文を再実行して冪等に完了できる。
 
 ### 時刻指定のイベント
 
@@ -172,15 +233,16 @@ EMIT INTO orders.payment_timers (order_id)
   RETURNING _receipt;
 ```
 
+* 時刻指定の句（`VISIBLE AT`、`VISIBLE AFTER`、`NAMED`、`ON CONFLICT`）は、同一パーティションへの同期 `EMIT INTO` にだけ使える。
 * 保証するのは「マイクロ秒に切り捨てた指定時刻より前には見えない」ことである。指定時刻ちょうどに見えることは保証しない。
 * `VISIBLE AFTER` を指定した場合、指定時刻はコミット時刻にその期間を足した時刻となる。計算した結果が `TIMESTAMP` の値域を超える場合は、エラー（`VALUE_OUT_OF_RANGE`）とする。
 * `VISIBLE AT` に過去の時刻や `NOW()` を指定した場合、および `VISIBLE AFTER` に 0 以下の期間を指定した場合は、コミットと同時に見える。
-* `NAMED` の名前は、Stream ごと、かつテナント ID ごとに一意とする。衝突を判定する対象は、まだ見えていないイベントだけである。
-* 「見えるようになった順」は、`_visible_at` の早い順であり、`_visible_at` が同じ場合は `_seq` の小さい順である。同じテナントのイベントは、この順で待ち行列に並ぶ。時刻指定のイベントは、`EMIT` した順ではなく、この順で並ぶ。
+* `NAMED` の名前は、`TENANT KEY` Stream では Stream とテナントの組ごとに、グローバル Stream では Stream ごとに一意とする。衝突を判定する対象は、まだ見えていないイベントだけである。
+* 「見えるようになった順」は、`_visible_at` の早い順であり、`_visible_at` が同じ場合は `_seq` の小さい順である。同じパーティションのイベントは、この順で待ち行列に並ぶ。時刻指定のイベントは、`EMIT` した順ではなく、この順で並ぶ。
 
 #### 未可視イベントの `receipt` と `EXTEND`
 
-* `VISIBLE AT` または `VISIBLE AFTER` を指定した `EMIT`（および `visible_at` または `visible_after` を指定した構造化 `EmitMutation`）は、出したイベントごとに一意な `receipt`（SQL の列名は `_receipt`）を発行する。中身に意味はなく、利用者は解釈しない。
+* `VISIBLE AT` または `VISIBLE AFTER` を指定した同期 `EMIT INTO`（および `visible_at` または `visible_after` を指定した `async = false` の構造化 `EmitMutation`）は、出したイベントごとに一意な `receipt`（SQL の列名は `_receipt`）を発行する。中身に意味はなく、利用者は解釈しない。
 * 未可視イベントの `receipt` は、そのイベントがコミットされ、まだ見えていない間だけ有効である。次のどれかが起きると、無効になる。
   * イベントが見えるようになった（コミットと同時に見えた場合を含む）。
   * `CANCEL` された。
@@ -206,7 +268,7 @@ CANCEL FROM orders.payment_timers NAMED 'order:123:expire';
 * `<receipt>` と `NAMED` の値は `STRING` の式で書く。`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
 * トランザクションの中の `CANCEL` は、コミットしたときにだけ効く。トランザクションがアボートした場合、イベントは取り消されない。
 * 取り消すイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。`receipt` を指定した場合は 1 である。名前を指定した場合は 0 または 1 である。
-* 名前を指定した場合の対象は、その Stream の、その名前の、まだ見えていないイベントのうち、トランザクションのテナント ID のイベントである。テナント ID を指定していないトランザクションでは、テナントなしのイベントである。同じトランザクションで先に `EMIT` したイベントを含め、同じトランザクションで先に `CANCEL` したイベントを含めない。
+* 名前を指定した場合の対象は、`TENANT KEY` Stream では同じテナント型を `tenant` に指定したトランザクションの `tenant.id` に属する該当名の未可視イベント、グローバル Stream ではテナント未指定のトランザクションにおける該当名の未可視イベントである（パーティション軸が合わない場合は `INVALID_REQUEST`）。同じトランザクションで先に同期 `EMIT INTO` したイベントを含め、同じトランザクションで先に `CANCEL` したイベントを含めない。
 * 名前を指定した場合に、その名前のまだ見えていないイベントがなければ、エラーとせず、何も取り消さない。件数は 0 になる。予約したイベントが見えるようになることと、その取り消しが前後することは、普通に起こるためである。1 件を取り消したことを求める場合は、[`assert`](sql.ja.md#assert) を使う。
 * 名前を指定した場合は、文を実行した時点で対象を決める。その後コミットまでに、その名前のイベントが変わった場合（見えるようになった場合を含む）は、トランザクションが競合する（[競合の条件](transactions.ja.md#競合の条件)）。
 * `receipt` を指定した場合は、コミットのときに、その `receipt` がまだ見えていないイベントの有効な `receipt` であることを確かめる（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。無効な場合（コミットまでに見えるようになった場合や、Consumer の配信の `receipt` を渡した場合を含む）は、トランザクション全体をアボートする（`RECEIPT_INVALID`）。
@@ -230,35 +292,34 @@ ORDER BY e._seq;
 | Consumer の DLQ | `FROM dead_letters(<consumer>)` |
 | まだ見えていない、時刻指定のイベント | `FROM scheduled_events(<stream>)` |
 
-すべての読み取りは、`_` で始まるシステム列の後に、対象 Stream に定義された列（定義順）を続けて返す。`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が Stream に定義する列名とは決して衝突しない。
+すべての読み取りは、`_` で始まるシステム列 7 列の後に、対象 Stream に定義された列（`TENANT KEY` の列を含む、定義順）を続けて返す。暗黙の `_tenant` システム列は持たず、`TENANT KEY` を宣言した Stream ではその定義列がそのままテナント型の列として返る。`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が Stream に定義する列名とは決して衝突しない。
 
 | システム列 | 型 | 内容 |
 | --- | --- | --- |
 | `_event_id` | `UUID` | イベントの ID（[識別子](#識別子)） |
-| `_seq` | `UINT64` | Stream の中の番号（[識別子](#識別子)） |
-| `_emitted_at` | `TIMESTAMP` | `EMIT` または `TRIGGER SCHEDULE` したトランザクションのコミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。Schedule の自動発火ではイベントを出した時刻（[発行するイベントの中身](schedules.ja.md#発行するイベントの中身)） |
-| `_visible_at` | `TIMESTAMP` | 見えるようになる時刻。`VISIBLE AT` の時刻（`VISIBLE AFTER` ではコミット時刻にその期間を足した時刻）とコミット時刻の、遅いほう。どちらもなければコミット時刻 |
-| `_tenant` | `Nullable(STRING)` | テナントなしのイベントなら `NULL` |
+| `_seq` | `UINT64` | Stream（およびテナント）の中の番号（[識別子](#識別子)） |
+| `_emitted_at` | `TIMESTAMP` | `EMIT`（`EMIT ASYNC INTO` を含む）または `TRIGGER SCHEDULE` した送信元トランザクションのコミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。Schedule の自動発火ではイベントを出した時刻（[発行するイベントの中身](schedules.ja.md#発行するイベントの中身)） |
+| `_visible_at` | `TIMESTAMP` | 見えるようになる時刻。同期 `EMIT INTO` では `VISIBLE AT` の時刻（`VISIBLE AFTER` ではコミット時刻にその期間を足した時刻）とコミット時刻の遅いほう（どちらもなければコミット時刻）。`EMIT ASYNC INTO` では宛先シャードで格納が確定した時刻（常に `_emitted_at` 以上） |
 | `_ordering_key` | `Nullable(STRING)` | 順序キー。付けていなければ `NULL` |
-| `_name` | `Nullable(STRING)` | `NAMED` で付けた名前 |
+| `_name` | `Nullable(STRING)` | `NAMED` で付けた名前（`EMIT ASYNC INTO` では常に `NULL`） |
 | `_headers` | `Map(STRING, STRING)` | [ヘッダ](#ヘッダ) |
 
 * `SELECT` は読むだけで、配信や ACK の状態には影響しない。
-* トランザクションの中の `FROM <stream>`、`dead_letters()`、`scheduled_events()` は、スナップショットの時点の状態（およびそのスナップショットのカタログ版の列定義）を読む。スナップショットの後に見えるようになったイベントは、`FROM <stream>` には現れない。
-* Stream と Consumer への操作（`EMIT`、`CANCEL`、決着、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、`TRUNCATE STREAM`、`PURGE TENANT`）の結果は、コミットのときに効く。同じトランザクションの中の読み取りには現れない。イベントの `_seq`、`_emitted_at`、`_visible_at` が、コミットのときに決まるためである。
-* ただし、`NAMED` の衝突の判定と `CANCEL` の対象には、同じトランザクションで `EMIT` したイベントを含める。
-* `dead_letters(<consumer>)` は、上のシステム列 8 列の直後（購読先 Stream の定義列の前）に DLQ 固有のシステム列を返す（[DLQ のイベントの列](consumers.ja.md#dlq-のイベントの列)）。
-* `scheduled_events(<stream>)` は、上のシステム列 8 列の直後（Stream の定義列の前）に、未可視イベントの `_receipt`（`STRING`）を返す（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。`FROM <stream>` と `dead_letters()` は `_receipt` 列を持たない。`scheduled_events()` を読むのに要る権限は Stream の `SELECT` だが、取得した `_receipt` で `CANCEL` や `EXTEND` を行うには Stream の `EMIT` 権限とテナント一致が要る（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
+* トランザクションの中の `FROM <stream>`、`dead_letters()`、`scheduled_events()` は、スナップショットの時点の状態（およびそのスナップショットのカタログ版の列定義）を読む。スナップショットの後に見えるようになったイベント（スナップショット後に Outbox から到着したイベントを含む）は、`FROM <stream>` には現れない。
+* Stream と Consumer への操作（`EMIT`、`CANCEL`、決着、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、`TRUNCATE STREAM`、`PURGE TENANT`）の結果は、コミットのときに効く。同じトランザクションの中の読み取りには現れない。イベントの `_seq`、`_emitted_at`、`_visible_at` が、コミット（または Outbox 配送確定）のときに決まるためである。
+* ただし、`NAMED` の衝突の判定と `CANCEL` の対象には、同じトランザクションで同期 `EMIT INTO` したイベントを含める。
+* `dead_letters(<consumer>)` は、上のシステム列 7 列の直後（購読先 Stream の定義列の前）に DLQ 固有のシステム列を返す（[DLQ のイベントの列](consumers.ja.md#dlq-のイベントの列)）。
+* `scheduled_events(<stream>)` は、上のシステム列 7 列の直後（Stream の定義列の前）に、未可視イベントの `_receipt`（`STRING`）を返す（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。`FROM <stream>` と `dead_letters()` は `_receipt` 列を持たない。`scheduled_events()` を読むのに要る権限は Stream の `SELECT` だが、取得した `_receipt` で `CANCEL` や `EXTEND` を行うには Stream の `EMIT` 権限とテナント一致が要る（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 
 ```sql
-SELECT _event_id, _visible_at, order_id, _tenant, _name, _receipt
+SELECT _event_id, _visible_at, workspace_id, order_id, _name, _receipt
 FROM scheduled_events(orders.payment_timers)
 ORDER BY _visible_at;
 ```
 
-* テナント ID を指定したトランザクションでは、そのテナントのイベントだけが見える。指定していない場合は、すべてのイベントが対象になる。要る権限は、[テナント ID を指定していないトランザクションの文](tenants.ja.md#テナント-id-を指定していないトランザクションの文)にある。
+* `TENANT KEY` Stream に対して同じテナント型を `tenant` に指定したトランザクションまたは `Query` では、そのテナントのイベントだけが見える。`tenant` を指定していない `Query` では、全テナントのイベントが対象になる。要る権限とパーティション軸の規則は、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)と[テナント ID を指定していないトランザクションの文](tenants.ja.md#テナント-id-を指定していないトランザクションの文)にある。
 * 並び順は、[行の順序](sql.ja.md#行の順序)に従う。順番に読むときは `ORDER BY _seq` を書く。[ページング](api.ja.md#ページング)で補う一意なキーは、`FROM <stream>` と `scheduled_events()` のどちらでも `_seq` である。キーの順に読める `ORDER BY` は、`FROM <stream>` では `_seq` だけのもの、`scheduled_events()` では `_visible_at` だけのものである。
-* `_seq`、`_emitted_at`、`_tenant` の範囲を条件に書くと、読む範囲が、その範囲に狭まる。それ以外の条件（Stream の定義列への条件を含む）だけでは、Stream の全体が読む範囲になる。読む範囲は、競合の判定にも使う（[競合の条件](transactions.ja.md#競合の条件)）。
+* `_seq`、`_emitted_at`、および `TENANT KEY` Stream における `TENANT KEY` の列の範囲を条件に書くと、読む範囲が、その範囲に狭まる。それ以外の条件（他の定義列への条件を含む）だけでは、Stream の全体が読む範囲になる。読む範囲は、競合の判定にも使う（[競合の条件](transactions.ja.md#競合の条件)）。
 * `'WORKQUEUE'` の Stream では、まだ消費されていないイベントだけが見える。
 
 ## Stream のデータを消す

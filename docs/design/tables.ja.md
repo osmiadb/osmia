@@ -18,8 +18,10 @@ CREATE TABLE [IF NOT EXISTS] <テーブル> (
 | `<索引の定義>` | `INDEX (<列>)` |
 
 ```sql
+CREATE TENANT TYPE tenant_id AS STRING;
+
 CREATE TABLE invoices (
-  tenant_id  STRING,
+  tenant_id  tenant_id,
   id         UUID DEFAULT uuidv7(),
   number     INT64 AUTO_INCREMENT,
   amount     DECIMAL(12, 2),
@@ -84,8 +86,8 @@ CREATE TABLE invoices (
 ## リンク
 
 ```sql
-CREATE TYPE workspace_id AS UUID;
-CREATE TYPE user_id      AS UUID;
+CREATE TENANT TYPE workspace_id AS UUID;
+CREATE TYPE        user_id      AS UUID;
 CREATE TYPE project_id   AS UUID;
 CREATE TYPE task_id      AS UUID;
 
@@ -190,7 +192,7 @@ CREATE TABLE employees (
 
 ```sql
 CREATE TABLE invoices (
-  tenant_id  STRING,
+  tenant_id  tenant_id,
   id         UUID DEFAULT uuidv7(),
   status     STRING DEFAULT 'OPEN',
   amount     DECIMAL(12, 2),
@@ -284,7 +286,7 @@ SET AUTO_INCREMENT ON invoices (id) = 1050;
 
 ```sql
 CREATE TABLE sessions (
-  tenant_id  STRING,
+  tenant_id  tenant_id,
   id         UUID DEFAULT uuidv7(),
   expires_at TIMESTAMP,
   ...
@@ -355,7 +357,7 @@ PURGE SUBJECT <式> FROM <テーブル>;
 
 ```sql
 CREATE APPEND ONLY TABLE order_facts (
-  tenant_id   STRING,
+  tenant_id   tenant_id,
   occurred_at TIMESTAMP DEFAULT NOW(),
   event_id    UUID,
   customer_id UUID,
@@ -381,7 +383,7 @@ TTL occurred_at + INTERVAL '180 days';
 
 * `CREATE APPEND ONLY TABLE` は、**`TIME KEY (<列>)` をちょうど 1 つ必須**とする。
   * `TIME KEY` に指定できる列は `TIMESTAMP`（または `TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)）で `Nullable` でない 1 列に限る。生成列は指定できない。
-  * `TIME KEY` は時間パーティションの分割軸、シャード内の物理ソート順 `(tenant_id, time_key, _seq)`、時間範囲プルーニング、および[ページング](api.ja.md#ページング)の基準となる。ページングで補う一意なキーは、コミット順の内部連番 `_seq` である。キーの順に読める `ORDER BY` は、`TIME KEY` の列だけのものである（[書き込み・スナップショット・併合](columnar-storage.ja.md#書き込みスナップショット併合)）。
+  * `TIME KEY` は時間パーティションの分割軸、シャード内のテナントごとの物理ソート順 `(time_key, _seq)`、時間範囲プルーニング、および[ページング](api.ja.md#ページング)の基準となる。ページングで補う一意なキーは、コミット順の内部連番 `_seq` である。キーの順に読める `ORDER BY` は、`TIME KEY` の列だけのものである（[書き込み・スナップショット・併合](columnar-storage.ja.md#書き込みスナップショット併合)）。
 * `PRIMARY KEY`、`UNIQUE` 制約、`AUTO_INCREMENT`、`SHARED` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
 * **`DEDUP KEY (<列>, ...)`（任意、最大 1 つ）：** 外部 Webhook やテレメトリの再送バッチに対する、事象日単位の重複排除キーを宣言する。
   * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の列とする（違反および重複列の指定は `INVALID_REQUEST`、列数の上限 16 の超過は `INVALID_VALUE`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。生成列も非 `Nullable` の比較可能スカラー型であれば指定できる。
@@ -413,7 +415,7 @@ TTL occurred_at + INTERVAL '180 days';
   * `<式>` は `SUBJECT KEY` の列と同じ型の式とし（[パラメータと型推論](expressions.ja.md#パラメータと型推論)）、評価結果が `NULL` の場合はエラー（`INVALID_VALUE`）とする。
   * `TENANT KEY` を宣言したテーブルではリクエストの `tenant` を指定したトランザクションからのみ実行でき、非テナントテーブルでは `tenant` を指定しないトランザクション（Shard 0）からのみ実行できる（違反は `INVALID_REQUEST`）。返す件数（`count`）は `0` とする。
   * コミット時点で、それまでに確定していた該当被験者の行および同じトランザクションで先に追記していた未コミットの該当行は読み取りから即座に除外され、同じトランザクションの後続の文（および構造化 `AppendBatch`）や後のトランザクションが追記する行は残る。物理ファイルと Tombstone のバイト列は上限時間（24 時間）以内にディスクから消去する（[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
-  * 必要な権限は対象テーブルの `PURGE` 権限（`TENANT KEY` テーブルでは `ANY TENANT` も必要）とし、テナントに縛られた JWT からの実行は常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。ノードが `DISK_FULL` の間は `DISK_FULL` で拒否し、シャードの未回収 Subject Tombstone が上限に達している間は `SERVER_BUSY` を返す（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+  * 必要な権限は対象テーブルの `PURGE` 権限（`TENANT KEY` テーブルではそのテナント型の `ANY TENANT` も必要）とし、テナントに縛られた JWT からの実行は常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。ノードが `DISK_FULL` の間は `DISK_FULL` で拒否し、シャードの未回収 Subject Tombstone が上限に達している間は `SERVER_BUSY` を返す（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **`TRUNCATE TABLE` および `PURGE TENANT`：** 通常テーブルと同じく使える。コミット時点で読み取りから即座に見えなくなり、物理ファイルは上限時間内にディスクから消去する（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
 * **競合判定（OCC）：** `DEDUP KEY` を持たないテーブルへの `INSERT` と構造化 `AppendBatch` は読んだ範囲を持たず、他の並行追記と競合しない。`DEDUP KEY` を持つテーブルへの追記、`PURGE SUBJECT`、およびトランザクション内の `SELECT` の競合範囲は [競合の条件](transactions.ja.md#競合の条件) にある。
 
@@ -421,7 +423,7 @@ TTL occurred_at + INTERVAL '180 days';
 
 ```sql
 CREATE TABLE products (
-  tenant_id STRING,
+  tenant_id tenant_id,
   id        UUID DEFAULT uuidv7(),
   name      STRING,
   category  STRING,
@@ -430,7 +432,7 @@ CREATE TABLE products (
 );
 
 CREATE APPEND ONLY TABLE sale_facts (
-  tenant_id   STRING,
+  tenant_id   tenant_id,
   occurred_at TIMESTAMP DEFAULT NOW(),
   product_id  UUID,
   amount      DECIMAL(12, 2),

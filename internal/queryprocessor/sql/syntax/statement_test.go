@@ -59,6 +59,9 @@ func TestStatements(t *testing.T) {
 		// PURGE TENANT.
 		{"PURGE TENANT 'tenant_42'", "(purge-tenant 'tenant_42')"},
 		{"purge tenant ?;", "(purge-tenant ?0)"},
+		{"PURGE TENANT shop.shop_id $shop_id", "(purge-tenant (type shop.shop_id) $shop_id)"},
+		{"purge tenant shop_id 'shop_42' force;", "(purge-tenant (type shop_id) 'shop_42' force)"},
+		{"PURGE TENANT account.customer_id UUID '019512ef-0000-7000-8000-000000000001' FORCE", "(purge-tenant (type account.customer_id) (UUID '019512ef-0000-7000-8000-000000000001') force)"},
 
 		// CREATE TABLE.
 		{"CREATE TABLE t (id INT64, PRIMARY KEY (id))", "(create-table t (column id INT64) (primary-key (id)))"},
@@ -88,6 +91,8 @@ func TestStatements(t *testing.T) {
 		{"DROP TABLE t", "(drop-table t)"},
 		{"drop table if exists s.t cascade;", "(drop-table if-exists s.t cascade)"},
 		{"DROP TABLE if", "(drop-table if)"},
+		{"CREATE TENANT TYPE IF NOT EXISTS account.customer_id AS UUID", "(create-tenant-type if-not-exists account.customer_id UUID)"},
+		{"create tenant type tenant_id as string;", "(create-tenant-type tenant_id STRING)"},
 		{"CREATE SCHEMA billing", "(create-schema billing)"},
 		{"create schema if not exists billing;", "(create-schema if-not-exists billing)"},
 		{"DROP SCHEMA billing", "(drop-schema billing)"},
@@ -307,6 +312,7 @@ func TestStatementKinds(t *testing.T) {
 		{"CREATE SCHEMA billing", statements.CreateSchema},
 		{"DROP SCHEMA billing CASCADE", statements.DropSchema},
 		{"CREATE TYPE task_id AS UUID", statements.CreateType},
+		{"CREATE TENANT TYPE shop.shop_id AS UUID", statements.CreateType},
 		{"DROP TYPE task_id", statements.DropType},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a))", statements.CreateTable},
 		{"CREATE APPEND ONLY TABLE t (a TIMESTAMP, TIME INDEX (a))", statements.CreateAppendOnlyTable},

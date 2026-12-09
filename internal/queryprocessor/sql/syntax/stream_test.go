@@ -85,6 +85,10 @@ func TestStreamStatements(t *testing.T) {
 		},
 		{"EMIT INTO billing.daily_report_ticks", "(emit billing.daily_report_ticks)"},
 		{
+			"EMIT ASYNC INTO shop.card_refresh (shop, customer, name, version) VALUES (h.shop, h.customer, $name, $version) FROM shop.card_holders AS h RETURNING _event_id",
+			"(emit async shop.card_refresh (columns shop customer name version) (values h.shop h.customer $name $version) (from (shop.card_holders as h)) (returning [_event_id]))",
+		},
+		{
 			"EMIT INTO billing.daily_report_ticks VISIBLE AFTER INTERVAL '10 minutes'",
 			"(emit billing.daily_report_ticks (visible-after (INTERVAL '10 minutes')))",
 		},

@@ -825,9 +825,10 @@ type DropTable struct {
 	Cascade  bool
 }
 
-// CreateType is CREATE TYPE.
+// CreateType is CREATE [TENANT] TYPE.
 type CreateType struct {
 	At          int
+	Tenant      bool
 	IfNotExists bool
 	Name        *ObjectName
 	Base        *Type
@@ -847,10 +848,12 @@ type TruncateTable struct {
 	Table *ObjectName
 }
 
-// PurgeTenant is PURGE TENANT.
+// PurgeTenant is PURGE TENANT [<type_name>] <expression> [FORCE].
 type PurgeTenant struct {
 	At     int
+	Type   *ObjectName
 	Tenant Expr
+	Force  bool
 }
 
 // Explain is EXPLAIN <statement>.

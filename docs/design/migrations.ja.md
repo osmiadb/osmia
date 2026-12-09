@@ -70,7 +70,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 ```
 
 * 宣言は、1 つのファイルか、`.sql` のファイルを置いたディレクトリである。
-* 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TYPE`、`CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE CONSUMER`、`CREATE SCHEDULE`、`CREATE ROLE`、`GRANT` である。
+* 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TYPE`、`CREATE TENANT TYPE`、`CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE CONSUMER`、`CREATE SCHEDULE`、`CREATE ROLE`、`GRANT` である。
 * 次のものを書いた場合は、エラーとする。
   * 上記以外の文。`ALTER`、`DROP`、DML、トークンの文、トークンの発行元の文を含む
   * `IF NOT EXISTS`、`IN BACKGROUND`、パラメータ（`$<名前>`）
@@ -109,7 +109,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
   * パラメータ（`$<名前>`）
 * この規則は、CLI が確かめる。`validate` と `up` は、何かを適用する前に、すべての未適用のファイルについて確かめる。
   * CLI が見るのは、文の区切り、文の先頭の語、文の末尾の `IN BACKGROUND`、パラメータの有無である。文法の全体は、適用する先が確かめる。
-* トランザクションには、テナント ID を指定しない。全テナント横断の DML のジョブを含むファイルを適用するには、対象テーブルの権限に加えて `ANY TENANT` 権限が要る。
+* トランザクションには、テナントを指定しない。全テナント横断の DML のジョブを含むファイルを適用するには、対象テーブルの権限に加えて、そのテーブルのテナント型に対する `ANY TENANT` 権限が要る。
 * トランザクションの上限は、他のトランザクションと同じである（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 
 ### 版の一覧
@@ -160,12 +160,12 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | --- | --- |
 | 宣言にだけある、名前空間、名目型、テーブル、Stream、Consumer、Schedule、ロール、権限 | 作る文を書く |
 | 宣言にだけある列 | `ADD COLUMN` を書く。テーブルでジョブになる種類の列は `IN BACKGROUND` を付け、既存の Stream に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
-| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更。`DECIMAL` の桁を広げる変更。`TIMESTAMP` のタイムゾーンの引数の変更。生成列を普通の列にする変更。テーブルと列の `TTL` の違い | 変える文を書く |
+| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更はテーブルでは `IN BACKGROUND` を付け、Stream では止まる）。`DECIMAL` の桁を広げる変更。`TIMESTAMP` のタイムゾーンの引数の変更。生成列を普通の列にする変更。テーブルと列の `TTL` の違い | 変える文を書く |
 | `NULL` を許さないようにする変更 | テーブルでは `IN BACKGROUND` を付けて変える文を書く。Stream では変える文がないため止まる |
 | 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | テーブルでは `ALTER TABLE ... ADD ... IN BACKGROUND` を書く。既存の Stream への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER STREAM ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
 | Stream、Consumer、Schedule の、変更できる設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値を書く |
 | ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER TABLE ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM } ... DROP CONSTRAINT <制約名>`） |
-| 名目型の基底型の違い | 古い名目型を消す文と、新しい基底型で作る文を書く（使っている列が残っていれば、検証の段階で止まる） |
+| 名目型の基底型またはテナント型かどうか（`CREATE TYPE` と `CREATE TENANT TYPE`）の違い | 古い型を消す文と、新しい定義で作る文を書く（使っている列や権限が残っていれば、検証の段階で止まる） |
 | ディレクトリの側にだけある、テーブル、列、Stream、Consumer、Schedule | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
 | 変える文がない属性の違い | 利用者の指定を求める。`--drop` で指定された場合は、消す文と、作り直す文を書く |
 | 名前が同じで、定義が違うリンク（`LINK`）または制約 | 止まる。宣言で、新しい名前を付ける |
@@ -243,7 +243,7 @@ osmia migrate diff drop_balance --drop accounts.balance    # リリース 2
 | 注意 | 対象の文 |
 | --- | --- |
 | `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP CONSUMER`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、Stream の保持を短くする変更 |
-| `data_dependent`（既存の行によって失敗する） | リンク（`LINK`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、DML のジョブ |
+| `data_dependent`（既存の行によって失敗する） | リンク（`LINK`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
 | `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、リンクと制約の追加、`REVOKE`、`DROP EXPRESSION` |
 
 * 注意は、表示するだけである。コマンドの成功と失敗を、変えない。
@@ -362,7 +362,7 @@ osmia migrate up
 | コミットの結果が分からない | 次の実行が、記録の表を読んで判断する | もう一度 `up` |
 | ジョブの途中で、道具が止まった | ジョブは続く。次の実行が、記録した `job_id` で待ちを続ける | もう一度 `up` |
 | DDL のジョブが失敗した | 定義は、変更前のままである。ジョブのエラーを表示して止まる | データを直して、もう一度 `up` |
-| DML のジョブが失敗した | 確定した塊は、そのまま残る。ジョブのエラー（`failed_tenant` がある場合はそのテナント ID も含む）を表示して止まる | 原因（該当テナントのデータなど）を直して、もう一度 `up`。同じジョブが続く |
+| DML のジョブが失敗した | 確定した塊は、そのまま残る。ジョブのエラー（`failed_tenant` がある場合は `failed_tenant_type` とそのテナント ID も含む）を表示して止まる | 原因（該当テナントのデータなど）を直して、もう一度 `up`。同じジョブが続く |
 | ジョブを一時停止した | `up` は、待たずに終わる | `RESUME JOB` の後で、もう一度 `up` |
 | ジョブを強制終了した | `up` は、その版で止まる | その版のファイルを消す。変更がまだ必要なら、新しい版として足す |
 | 2 つの `up` が、同時に動いた | 記録の表への書き込みが競合し、片方だけが適用する。もう片方は、表を読み直して続ける | — |
@@ -406,6 +406,7 @@ osmia migrate up --baseline 20261130120000
 | `applied_at` | 適用した時刻。未適用なら `null` |
 | `job_id` | ジョブの ID。なければ `null` |
 | `error` | 失敗したジョブのエラー。なければ `null` |
+| `failed_tenant_type` | 失敗した DML のジョブの `failed_tenant_type`。なければ `null` |
 | `failed_tenant` | 失敗した DML のジョブの `failed_tenant`。なければ `null` |
 | `notices` | 未適用のファイルの注意（[注意の表示](#注意の表示)）の配列。なければ空 |
 

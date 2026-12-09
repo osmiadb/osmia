@@ -168,9 +168,11 @@ func TestAStepGetsItsTurnAfterTheWatcherOfThePaceLeaves(t *testing.T) {
 }
 
 // TestTheStepsOfThePoolGetTheirTurnsInTheOrderInWhichTheyAsk runs four loops
-// of steps that are not urgent on one Pool for a minute. A loop that ends
-// its step asks for the next turn at once, and waits behind the loops that
-// asked before it, so the loops get their turns one after another.
+// of steps that are not urgent on one Pool for a minute. The test holds the
+// turn until each loop asks for its first turn, so the four loops wait in
+// the queue in some order. A loop that ends its step asks for the next turn
+// at once, and waits behind the loops that asked before it, so the loops
+// get their turns one after another, in the same order in each round.
 func TestTheStepsOfThePoolGetTheirTurnsInTheOrderInWhichTheyAsk(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := ownerFixed()
@@ -182,8 +184,15 @@ func TestTheStepsOfThePoolGetTheirTurnsInTheOrderInWhichTheyAsk(t *testing.T) {
 			}
 		})
 		ctx, cancel := context.WithCancel(t.Context())
+		hold, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
+		if err != nil {
+			t.Fatalf("Pool.Background: %v", err)
+		}
 		const loops = 4
-		var turns [loops]atomic.Int64
+		// order is the loop of each turn, in the order of the turns. One
+		// step holds the turn at a time, so the loops append to it one at a
+		// time.
+		var order []int
 		ended := make(chan struct{}, loops)
 		for i := range loops {
 			go func() {
@@ -193,22 +202,29 @@ func TestTheStepsOfThePoolGetTheirTurnsInTheOrderInWhichTheyAsk(t *testing.T) {
 					if err != nil {
 						return
 					}
-					turns[i].Add(1)
+					order = append(order, i)
 					done(64 << 10)
 				}
 			}()
 		}
+		synctest.Wait()
+		hold(0)
 		sleep(t, time.Minute)
 		cancel()
 		for range loops {
 			<-ended
 		}
-		var got [loops]int64
-		for i := range loops {
-			got[i] = turns[i].Load()
+		if len(order) < 2*loops {
+			t.Fatalf("in a minute, the loops got %d turns; want %d at least", len(order), 2*loops)
 		}
-		if lo, hi := slices.Min(got[:]), slices.Max(got[:]); lo == 0 || hi-lo > 1 {
-			t.Errorf("in a minute, the loops got %v turns; want numbers that differ by one at most", got)
+		if first := slices.Clone(order[:loops]); len(slices.Compact(slices.Sorted(slices.Values(first)))) != loops {
+			t.Errorf("the first %d turns went to the loops %v; want each loop once", loops, first)
+		}
+		for k := loops; k < len(order); k++ {
+			if order[k] != order[k-loops] {
+				t.Errorf("turn %d went to loop %d, and turn %d to loop %d; want the same loop, as the loops ask in the same order in each round", k-loops, order[k-loops], k, order[k])
+				break
+			}
 		}
 	})
 }

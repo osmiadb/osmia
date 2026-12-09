@@ -27,8 +27,11 @@ import (
 // them, so a reader holds each stream, and a test waits for the deliveries
 // on real time.
 
-// consumePatience is how long a test waits for a delivery, and consumeQuiet
-// how long it waits to see that no delivery comes.
+// consumePatience is how long a test waits for the next delivery, and
+// consumeQuiet how long it waits to see that no delivery comes. A test that
+// waits for many deliveries waits as long as they keep coming, so the time
+// it waits does not grow with their number or with the speed of the
+// machine.
 const (
 	consumePatience = 20 * time.Second
 	consumeQuiet    = 300 * time.Millisecond
@@ -123,10 +126,12 @@ func (s *consumeStream) next(t *testing.T) *osmiav1.DeliveredMessage {
 	return s.take(t, 1)[0]
 }
 
-// take waits for the next n deliveries of the stream, and returns them.
+// take waits for the next n deliveries of the stream, and returns them. It
+// fails when consumePatience passes with no new delivery.
 func (s *consumeStream) take(t *testing.T, n int) []*osmiav1.DeliveredMessage {
 	t.Helper()
 	deadline := osClock.Now().Add(consumePatience)
+	seen := 0
 	for {
 		s.mu.Lock()
 		if len(s.got) >= n {
@@ -140,8 +145,12 @@ func (s *consumeStream) take(t *testing.T, n int) []*osmiav1.DeliveredMessage {
 		if ended {
 			t.Fatalf("the stream of Consume ended with %v after %d of %d deliveries", err, got, n)
 		}
+		if got > seen {
+			seen = got
+			deadline = osClock.Now().Add(consumePatience)
+		}
 		if osClock.Now().After(deadline) {
-			t.Fatalf("the stream of Consume got %d of %d deliveries in %s", got, n, consumePatience)
+			t.Fatalf("the stream of Consume got %d of %d deliveries, and no delivery for %s", got, n, consumePatience)
 		}
 		pause(t, 5*time.Millisecond)
 	}
@@ -841,12 +850,14 @@ func TestSIGTERMEndsTheStreamsOfConsume(t *testing.T) {
 // A Consumer has at most 10,000 events of one shard in delivery or waiting
 // for a redelivery, also events with no tenant: a further event waits
 // without an error until one settles. A redelivery takes no new place, so a
-// NAK at the limit still comes again.
+// NAK at the limit still comes again. The Consumer has the longest
+// ack_wait, so no delivery of the test goes back to waiting while the
+// test takes the 10,000 deliveries, however long that takes.
 func TestAConsumerHasAtMostTenThousandEventsInProcessOnAShard(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
 		const limit = 10_000
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE TABLE ids (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '1 hour')"), sqlStep("CREATE TABLE ids (id INT64, PRIMARY KEY (id))"))
 		var sql strings.Builder
 		sql.WriteString("INSERT INTO ids (id) VALUES ")
 		for i := range limit + 1 {

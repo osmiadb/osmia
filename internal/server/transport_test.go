@@ -35,6 +35,13 @@ import (
 
 func newTestHTTPServer(t *testing.T, logOut io.Writer) (*http.Server, *state) {
 	t.Helper()
+	return newTestHTTPServerReading(t, logOut, readMaxBytes)
+}
+
+// newTestHTTPServerReading is newTestHTTPServer with the read limit readMax
+// of one request message.
+func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*http.Server, *state) {
+	t.Helper()
 	h, _, _ := testHalter()
 	d := Deps{
 		Config: config.Config{Listen: "pipe", InMemory: true},
@@ -47,7 +54,7 @@ func newTestHTTPServer(t *testing.T, logOut io.Writer) (*http.Server, *state) {
 		t.Fatalf("make the registry of the metrics: %v", err)
 	}
 	st := newState(d)
-	hs := newHTTPServer(d, reg, st, newDatabaseService(d, st.conns), newTestService(d))
+	hs := newHTTPServerReading(d, reg, st, newDatabaseService(d, st.conns), newTestService(d), readMax)
 	return hs, st
 }
 
@@ -365,12 +372,17 @@ func checkRequestSizeLimitError(t *testing.T, label string, err error) {
 }
 
 func TestGzipDecompressionBombRejected(t *testing.T) {
-	// Compress slightly more than readMaxBytes (256 MiB + 1 byte) into a small
-	// gzip stream. For HTTP/JSON, "{}" + spaces is valid JSON if unbounded; for
-	// gRPC, all-zero bytes are invalid Protobuf wire data if unbounded. Both
-	// would fail to return SIZE_LIMIT_EXCEEDED if WithReadMaxBytes were disabled.
-	jsonBomb := gzipBomb(t, readMaxBytes+1, []byte("{}"), ' ')
-	grpcCompressed := gzipBomb(t, readMaxBytes+1, nil, 0)
+	// The server reads at most readMax bytes of a request message after it
+	// decompresses the message. The server keeps the bytes that it reads in
+	// memory, so the test uses a smaller limit than readMaxBytes.
+	const readMax = 1 << 20
+	// Compress one byte more than readMax into a small gzip stream. For
+	// HTTP/JSON, "{}" + spaces is valid JSON if unbounded; for gRPC, all-zero
+	// bytes are invalid Protobuf wire data if unbounded. Both would fail to
+	// return SIZE_LIMIT_EXCEEDED if the server did not bound the decompressed
+	// message.
+	jsonBomb := gzipBomb(t, readMax+1, []byte("{}"), ' ')
+	grpcCompressed := gzipBomb(t, readMax+1, nil, 0)
 	grpcFrame := make([]byte, 5+len(grpcCompressed))
 	grpcFrame[0] = 1
 	binary.BigEndian.PutUint32(grpcFrame[1:5], uint32(len(grpcCompressed)))
@@ -378,7 +390,7 @@ func TestGzipDecompressionBombRejected(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		var logBuf bytes.Buffer
-		hs, st := newTestHTTPServer(t, &logBuf)
+		hs, st := newTestHTTPServerReading(t, &logBuf, readMax)
 		st.serving(t.Context(), "pipe")
 
 		ln := newPipeListener()

@@ -37,7 +37,7 @@ The specification is what a user or an operator can depend on. It exists because
 | Document | Contents |
 | --- | --- |
 | [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Consumer, and Schedule, and name uniqueness |
-| [Tables](design/tables.ja.md) | `CREATE TABLE`, `SHARED` tables, primary keys, constraints, links between tables (`LINK`), indexes, generated columns, auto-increment, row and column `TTL`, and Append-Only tables (`TIME INDEX`, `TTL`) |
+| [Tables](design/tables.ja.md) | `CREATE TABLE`, `SHARED` tables, primary keys, constraints, links between tables (`LINK`), indexes, generated columns, auto-increment, row and column `TTL`, and Append-Only tables (`TIME KEY`, `DEDUP KEY`, `SUBJECT KEY`, `PURGE SUBJECT`, `TTL`) |
 | [Streams](design/streams.ja.md) | `CREATE STREAM`, `ALTER STREAM`, event structure, `EMIT`, scheduled events, `CANCEL`, and reading streams |
 | [Consumers](design/consumers.ja.md) | `CREATE CONSUMER`, event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, the DLQ, `REDRIVE` and deletion, `SEEK`, and pausing |
 | [Schedules](design/schedules.ja.md) | `CREATE SCHEDULE`, periodic event emission, `TRIGGER SCHEDULE`, pausing, cron expressions, and choosing the right mechanism |
@@ -60,7 +60,7 @@ The specification is what a user or an operator can depend on. It exists because
 | [Errors and logs](design/errors-and-logs.ja.md) | Channels for each kind of information, kinds of failure, when the process stops and how to recover, rules for errors, log lines and the list of events, audit lines, and what errors and logs must not contain |
 | [Internal architecture](design/architecture.ja.md) | Responsibilities and their boundaries, storage, the delivery scheduler, snapshots, and invariants |
 | [Storage engine](design/storage-engine.ja.md) | The files of the KV Store, the state after a crash, steps, range deletion, large values, failures, limits, and metrics |
-| [Columnar storage](design/columnar-storage.ja.md) | The `.cpart` files of the Columnar Store, partitions, compression and ZoneMaps, snapshots, merges, TTL, failures, limits, and metrics |
+| [Columnar storage](design/columnar-storage.ja.md) | The `.cpart` files of the Columnar Store, multi-day tiered merges, part-local inverted bitmap indexes, event-day deduplication, subject purge, compression and ZoneMaps, snapshots, TTL, failures, limits, and metrics |
 
 ## Plans
 

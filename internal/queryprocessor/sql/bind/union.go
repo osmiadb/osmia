@@ -201,7 +201,7 @@ func isLiteral(e syntax.Expr) bool {
 	case *syntax.Literal, *syntax.TypedLiteral:
 		return true
 	case *syntax.Call:
-		if !e.Star && !e.Distinct && len(e.Args) == 0 {
+		if !e.Star && !e.Distinct && e.Filter == nil && len(e.Args) == 0 {
 			switch lowerASCII(e.Name.Name) {
 			case "uuidv7", "uuidv4", "now":
 				return true

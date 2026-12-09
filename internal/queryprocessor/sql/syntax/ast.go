@@ -281,6 +281,8 @@ type Call struct {
 	// count(DISTINCT x).
 	Distinct bool
 	Args     []Expr
+	// Filter is the condition of FILTER (WHERE <condition>), or nil.
+	Filter Expr
 }
 
 // Exists is EXISTS (subquery).
@@ -533,10 +535,21 @@ type Select struct {
 	Items    []*SelectItem
 	// From is nil when the SELECT has no FROM.
 	From *From
-	// Where and Having are nil when the SELECT does not have them.
+	// Where, Fill, and Having are nil when the SELECT does not have them.
 	Where   Expr
 	GroupBy []Expr
+	Fill    *Fill
 	Having  Expr
+}
+
+// Fill is the FILL FROM ... TO ... STEP ... [TIME ZONE ...] clause after
+// GROUP BY.
+type Fill struct {
+	At       int
+	From     Expr
+	To       Expr
+	Step     Expr
+	TimeZone Expr
 }
 
 // SelectItem is one item of the list of a SELECT or of RETURNING. It is
@@ -696,12 +709,16 @@ type CreateTable struct {
 	Links       []*LinkDef
 	// Shares holds the byte offsets of SHARED declarations in CREATE TABLE.
 	Shares []int
-	// TenantKeys are the columns of the TENANT KEY declarations, and
-	// TimeIndexes the columns of the TIME INDEX declarations, in their
-	// order. A valid statement has at most one TENANT KEY, and an
-	// Append-Only table exactly one TIME INDEX.
+	// TenantKeys are the columns of the TENANT KEY declarations, TimeIndexes
+	// the columns of the TIME INDEX declarations, TimeKeys the columns of
+	// TIME KEY declarations, DedupKeys the column lists of DEDUP KEY
+	// declarations, and SubjectKeys the columns of SUBJECT KEY declarations,
+	// in their order.
 	TenantKeys  []*Ident
 	TimeIndexes []*Ident
+	TimeKeys    []*Ident
+	DedupKeys   [][]*Ident
+	SubjectKeys []*Ident
 	// TTL is the expression of TTL after the columns, and nil when the
 	// statement has none. TTLAt is the offset of the word TTL.
 	TTL   Expr

@@ -37,7 +37,7 @@
 | 文書 | 内容 |
 | --- | --- |
 | [オブジェクトと名前空間](design/objects.ja.md) | インスタンス、名前空間とテナント、名目型・Table・Stream・Consumer・Schedule、名前の一意性 |
-| [テーブル](design/tables.ja.md) | `CREATE TABLE`、`SHARED` テーブル、主キー、制約、テーブルの間のリンク（`LINK`）、索引、生成列、自動採番、行と列の `TTL`、Append-Only テーブル（`TIME INDEX`、`TTL`） |
+| [テーブル](design/tables.ja.md) | `CREATE TABLE`、`SHARED` テーブル、主キー、制約、テーブルの間のリンク（`LINK`）、索引、生成列、自動採番、行と列の `TTL`、Append-Only テーブル（`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`PURGE SUBJECT`、`TTL`） |
 | [Stream](design/streams.ja.md) | `CREATE STREAM`、`ALTER STREAM`、イベントの構造、`EMIT`、時刻指定イベント、`CANCEL`、Stream を読む |
 | [Consumer](design/consumers.ja.md) | `CREATE CONSUMER`、イベントの状態と `receipt`、配信と順序、`ACK` / `NAK` / `DEFER` / `TERM`、DLQ、再投入と削除、`SEEK`、一時停止 |
 | [Schedule](design/schedules.ja.md) | `CREATE SCHEDULE`、定期的なイベント発行、`TRIGGER SCHEDULE`、一時停止、cron 式、使い分けの指針 |
@@ -60,7 +60,7 @@
 | [エラーとログ](design/errors-and-logs.ja.md) | 伝える手段、失敗の分け方、プロセスを止める場合と復旧、エラーの規則、ログの行と `event` の一覧、監査、書かないもの |
 | [内部アーキテクチャ](design/architecture.ja.md) | 責務とその境界、ストレージ、配信のスケジューラ、スナップショット、不変条件 |
 | [ストレージエンジン](design/storage-engine.ja.md) | KV Store のファイル、クラッシュの後の状態、ステップ、範囲の削除、大きな値、失敗の扱い、上限、監視指標 |
-| [列指向ストレージ](design/columnar-storage.ja.md) | Columnar Store の `.cpart` ファイル、パーティション、圧縮と ZoneMap、スナップショット、併合、TTL、失敗の扱い、上限、監視指標 |
+| [列指向ストレージ](design/columnar-storage.ja.md) | Columnar Store の `.cpart` ファイル、多日階層併合、パート内転置ビットマップ索引、事象日重複排除、被験者パージ、圧縮と ZoneMap、スナップショット、TTL、失敗の扱い、上限、監視指標 |
 
 ## 計画
 

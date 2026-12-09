@@ -38,9 +38,9 @@
 OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consumer・テナント・認証・運用を操作する独自の SQL 文を持つ。文は、区分に分かれる。区分は、文を送れる RPC（[文の送り方](#文の送り方)）と、`EXPLAIN` を付けられるかどうかを決める。文と区分の一覧は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
 * クエリ：`SELECT` は、テーブル、`FROM <stream>`、`dead_letters()`、`scheduled_events()`、`system.*` ビューを読む。仕様の正本は、[SQL のスコープ](#sql-のスコープ)、[`EXPLAIN`](#explain)、[Stream を読む](streams.ja.md#stream-を読む)、[システムビュー](system-views.ja.md)である。
-* テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む。`TRUNCATE TABLE` と `SET AUTO_INCREMENT` を含む。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
+* テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む。`TRUNCATE TABLE`、`PURGE SUBJECT`、`SET AUTO_INCREMENT` を含む。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
 * Stream / Consumer 操作（DML）：`TRUNCATE STREAM`、`TRIGGER SCHEDULE`、`FENCE TENANT`、`UNFENCE TENANT` を含む。仕様の正本は、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
-* DDL：`CREATE / DROP TYPE`、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、および `CREATE / ALTER / DROP STREAM`（`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` を含む）は、`TENANT KEY`、`SHARED`、`LINK`、`TIME INDEX`、`INDEX`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Raft 専用の `ExecuteTx` トランザクションとして実行し、対話型 `Transaction` やデータ DML とは混ぜられない（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
+* DDL：`CREATE / DROP TYPE`、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、および `CREATE / ALTER / DROP STREAM`（`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` を含む）は、`TENANT KEY`、`SHARED`、`LINK`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Raft 専用の `ExecuteTx` トランザクションとして実行し、対話型 `Transaction` やデータ DML とは混ぜられない（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
 * 認証・権限：仕様の正本は、[認証と権限](security.ja.md)である。
 * 運用制御：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
 * トランザクション制御：`BEGIN` は、`FOR TENANT` を含む。`osmia sql` が解釈する。サーバーに送る文には書けない。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[API](api.ja.md)である。
@@ -64,7 +64,7 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 | 機能 | 扱い |
 | --- | --- |
 | 厳格な型定義、名目型（`CREATE TYPE`）、主キー、単一列ビットマップ索引（読み取り時の集合演算結合）、ユニーク制約、`CHECK` 制約、生成列（`STORED`）、`Array(T)` の列への multi-valued index、自動採番、`SHARED` 共有テーブル | 採用（[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[テナント](tenants.ja.md#テナントなしのデータ)） |
-| Append-Only テーブル（`CREATE APPEND ONLY TABLE`、`TIME INDEX`、`TTL`）と時系列集計関数（`date_trunc`、`time_bucket`、`date_part`、`percentile`） | 採用（[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[式と関数](expressions.ja.md)） |
+| Append-Only テーブル（`CREATE APPEND ONLY TABLE`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`PURGE SUBJECT`、`TTL`）、時系列集計・ギャップ補完（`GROUP BY ... FILL`、`date_trunc`、`time_bucket`、`date_part`、`percentile`）、条件付き集計（`FILTER (WHERE ...)`）、および決定論的スケッチ集計（`approx_count_distinct`、`approx_percentile`） | 採用（[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[時系列バケットの補完（`GROUP BY ... FILL`）](#時系列バケットの補完group-by--fill)、[式と関数](expressions.ja.md)） |
 | 演算子、条件式、組み込み関数（`non_null` を含む）、集計関数、ID 生成関数、`last_insert_value()`、静的パラメータ型推論 | 採用（[式と関数](expressions.ja.md)） |
 | `SELECT` の基本（`WHERE`、`ORDER BY`、`LIMIT`、`DISTINCT`、`GROUP BY` / `HAVING`）と `FROM unnest(...)` | 採用（[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
 | `OFFSET` | 持たない。結果の分割読み取りは、リクエストのページングで行う（[行の順序](#行の順序)、[ページング](api.ja.md#ページング)） |
@@ -100,6 +100,26 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 * `INSERT ... VALUES` または `EMIT ... VALUES` の 1 つの組の値の数が、指定した列の数と違う場合は、エラー（`INVALID_REQUEST`）とする。値の数は文法では決まらず、文の形が列の数と合わないという誤りなので、パラメータの数の誤りと同じに扱う。
 * 1 つの `SqlStep` には 1 つの文だけを書ける。1 つの文字列に複数の文は書けない。
 * 句に書く値は式であり、型の規則に従う。文字列リテラルは、句が期待する型のリテラルとして扱う（[定数リテラルの型](types.ja.md#定数リテラルの型)）。
+
+### 時系列バケットの補完（`GROUP BY ... FILL`）
+
+```sql
+SELECT date_trunc('day', occurred_at, 'Asia/Tokyo') AS day,
+       count(*) AS events,
+       count(*) FILTER (WHERE status = 'ERROR') AS errors,
+       coalesce(sum(amount), 0) AS revenue
+FROM order_facts
+WHERE occurred_at >= ? AND occurred_at < ?
+GROUP BY day
+FILL FROM ? TO ? STEP '1 day' TIME ZONE 'Asia/Tokyo'
+ORDER BY day ASC;
+```
+
+* `GROUP BY` のキーが `TIMESTAMP`（または `TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)）の式 1 つだけである `SELECT` では、`GROUP BY <キー>` の直後に `FILL FROM <開始式> TO <終了式> STEP <文字列リテラル> [TIME ZONE <文字列リテラル>]` を書ける（`GROUP BY` が 2 列以上の場合や `TIMESTAMP` 以外の型の場合は `INVALID_REQUEST`）。
+* `<開始式>` と `<終了式>` はテーブルの列を参照しない `TIMESTAMP`（または `<キー>` と同じ名目型）の式とする（評価結果が `NULL`、または `<終了式> < <開始式>` の場合は `INVALID_VALUE`）。
+* `STEP` には `'<正の整数> {year|quarter|month|week|day|hour|minute|second}[s]'` の形の文字列リテラルを書き、省略可能な `TIME ZONE` には IANA Time Zone Database のタイムゾーン名の文字列リテラル（省略時は `'UTC'`）を書く（リテラル以外は `TYPE_MISMATCH`、書式不正または未知のタイムゾーンは `INVALID_VALUE`）。`GROUP BY` の `<キー>` の式自体が、同じ間隔およびタイムゾーンの `date_trunc` または `time_bucket` でなければならない（不一致は `INVALID_REQUEST`）。
+* サーバーは `<開始式>` を指定された `STEP` と `TIME ZONE` のバケット開始時刻へ切り下げた位置から `<終了式>` 未満（半開区間 `[aligned_start, end)`）までの連続バケットを生成する（生成バケット数が上限を超える場合は `SIZE_LIMIT_EXCEEDED`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。入力行が 0 行のバケットでは、各集計関数を空入力値（`count`・`approx_count_distinct` は `0`、その他は `NULL`）として選択リストの式と `HAVING` を評価する。
+* **単調時間バケットのストリーミング実行：** 単一テナント（または非テナント）の Append-Only テーブルを読むクエリで、`GROUP BY` が `TIME KEY` の列に対する `date_trunc` または `time_bucket` 1 列である場合、エンジンは `TIME KEY` の昇順に走査してバケット境界をまたぐたびに確定したバケットを順次送出する。この場合、同時に作業メモリに保持するグループ状態は進行中の 1 バケット分のみとなる（他の `GROUP BY` と同じくリクエストの `page_size` ページングの対象外とし、`Query` のストリームで返す）。
 
 ### 行の順序
 
@@ -165,7 +185,7 @@ EXPLAIN UPDATE orders SET customer_name = ? WHERE customer_id = ? IN BACKGROUND;
 * 結果の列の一覧は [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb)（`EXPLAIN`）にある。
 
 * テーブルでは、`range_columns` は、使うキーの列を、先頭から並べたものである。条件によって範囲を狭めている列までを含む。使うキーとは、`key_type` と `key_name` が示すキーである（単一列索引の `key_type` は `'INDEX'`、`key_name` は列名とし、`ORDER BY` の並べ替えだけに使う索引では `range_columns` を空とする）。
-* Append-Only テーブルでは、`range_columns` には時間範囲のプルーニングおよび競合判定に使う `TIME INDEX` 列を含める。`filter_indexes` は、Row Group の等価スキップに使う索引（[Append-Only テーブル](tables.ja.md#宣言と制約の規則)）である。
+* Append-Only テーブルでは、`key_type` は `'TIME_KEY'`（実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) を `'TIME_INDEX'` から更新する）とし、`range_columns` には時間範囲のプルーニングおよび競合判定に使う `TIME KEY` 列を含める。`filter_indexes` は、パート内転置ビットマップ索引の絞り込みに使う索引（[Append-Only テーブル](tables.ja.md#宣言と制約の規則)）である。
 * Stream では、`range_columns` は、`_seq`、`_emitted_at`、`_tenant` のうち、条件によって範囲を狭めている列である（[Stream を読む](streams.ja.md#stream-を読む)）。
 * トランザクションのテナント ID による絞り込みは、`range_columns` に含めない。その絞り込みは、常に働く（[競合の条件](transactions.ja.md#競合の条件)）。
 * `path` は、同じテーブルを 2 回読む文で、どの行がどの読み取りかを示す。
@@ -217,8 +237,8 @@ RETURNING value;
 ```
 
 * 構文は `ON CONFLICT (<列>) DO NOTHING` および `ON CONFLICT (<列>) DO UPDATE SET ... [WHERE ...]` とする。挿入しようとした値は `excluded.<列>` で参照する。
-* `ON CONFLICT (<列>)` には、主キーまたはユニーク制約で宣言した列を書く。宣言にないテナントキーの列は加えない。たとえば `TENANT KEY (id)` と `PRIMARY KEY (id)` を宣言したテーブルでは、`ON CONFLICT (id)` と書く。
-* 衝突を判定する列は、`DO NOTHING` のときだけ省略できる。省略すると、どのユニーク制約で衝突しても無視する。
+* `ON CONFLICT (<列>, ...)` には、通常テーブルでは主キーまたはユニーク制約で宣言した列を、Append-Only テーブルでは `DEDUP KEY` で宣言した列を書く（`DEDUP KEY` を持たない Append-Only テーブルへの `ON CONFLICT`、および Append-Only テーブルへの `DO UPDATE` は `INVALID_REQUEST`）。宣言にないテナントキーや `TIME KEY` の列は加えない。たとえば `TENANT KEY (id)` と `PRIMARY KEY (id)` を宣言したテーブルでは、`ON CONFLICT (id)` と書く。
+* 衝突を判定する列は、`DO NOTHING` のときだけ省略できる。省略すると、通常テーブルではどのユニーク制約で衝突しても、Append-Only テーブルでは `DEDUP KEY` で衝突しても無視する。また、Append-Only テーブルの `ON CONFLICT ... DO NOTHING` では、同じ `INSERT` 文の中で同じ事象日・同じ `DEDUP KEY` の行が複数回現れた場合も最初の 1 行だけを挿入し、2 回目以降を無視する。
 * `DO UPDATE SET` の式で、既存の行の列とも `excluded` の列とも読める列名には、テーブル名か `excluded` を付ける。付けない場合は、エラー（`INVALID_REQUEST`）とする。どちらの行を読むかを取り違えないようにするためである。
 * 挿入しようとした行は、衝突して `DO UPDATE` を実行する場合も、テーブルの行として正しくなければならない。`NULL` を許さない列をすべて与え、`CHECK` 制約を満たす。そうでなければ、文はエラーとなる。行が存在するかどうかで、文が失敗するかどうかが変わらないようにするためである。この行に[自動採番](tables.ja.md#自動採番)で与えた番号は、欠番になる。
 * 1 つの `INSERT` 文の中で同じキーの行を複数回更新しようとした場合は、エラー（`INVALID_REQUEST`）とする。

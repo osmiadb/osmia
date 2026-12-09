@@ -115,7 +115,7 @@ CREATE APPEND ONLY TABLE activity_logs (
   task_id     task_id,
   action      STRING,
   TENANT KEY (tenant_id),
-  TIME INDEX (occurred_at),
+  TIME KEY (occurred_at),
   INDEX (task_id)
 )
 TTL occurred_at + INTERVAL '180 days';

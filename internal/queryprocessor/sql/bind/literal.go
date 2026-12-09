@@ -85,7 +85,7 @@ func rank(e syntax.Expr) int {
 	case *syntax.TypedLiteral:
 		return zoneOnly
 	case *syntax.Call:
-		if !e.Star && !e.Distinct && len(e.Args) == 0 {
+		if !e.Star && !e.Distinct && e.Filter == nil && len(e.Args) == 0 {
 			switch lowerASCII(e.Name.Name) {
 			case "uuidv7", "uuidv4", "now":
 				return zoneOnly

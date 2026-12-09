@@ -215,7 +215,7 @@ CREATE TABLE invoices (
 * `Array(T)` の列に張った索引は、要素の値ごとにその要素を含む `row_id` のビットマップを持つ（multi-valued index）。`has`、`has_any`、`has_all` の絞り込みに使われ、他の列の条件ともビットマップ集合演算でそのまま結合する。
 * 式に対する索引（式索引）と、`WHERE` 句で対象行を絞る部分索引は持たない。計算結果や特定の条件を満たす行だけに索引や一意性を適用したい場合は、[生成列](#生成列)を使う（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * 通常テーブルのビットマップ索引は、1 テナント・1 テーブルあたりおおむね **100 万行程度**までの業務テーブルを主な想定規模とする。1 テナントで数千万〜1 億行を超える履歴・時系列データには、[Append-Only テーブル](#append-only-テーブル)を使う。速度自体は約束せず、1 ページの走査量上限（`64 MiB`）と `system.statement_stats.max_scan_bytes` で観測・制御する。
-* Append-Only テーブルに張る索引の規則（単一列の等価検索専用）は、[Append-Only テーブル](#宣言と制約の規則)にある。
+* Append-Only テーブルに張る索引の規則（パート内転置ビットマップ索引）は、[Append-Only テーブル](#宣言と制約の規則)にある。
 
 ## 生成列
 
@@ -340,23 +340,38 @@ Append-Only テーブルは、売上明細、課金イベント、監査ログ�
 
 ```sql
 CREATE APPEND ONLY TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | TENANT KEY (<列>) | TIME INDEX (<列>) | <CHECK 制約> | INDEX (<列>) }, ...
+  { <列の定義>
+  | TENANT KEY (<列>)
+  | TIME KEY (<列>)
+  | DEDUP KEY (<列>, ...)
+  | SUBJECT KEY (<列>)
+  | <CHECK 制約>
+  | INDEX (<列>) }, ...
 )
 [TTL <timestamp式>];
+
+PURGE SUBJECT <式> FROM <テーブル>;
 ```
 
 ```sql
 CREATE APPEND ONLY TABLE order_facts (
   tenant_id   STRING,
   occurred_at TIMESTAMP DEFAULT NOW(),
+  event_id    UUID,
+  customer_id UUID,
   order_id    UUID,
   plan        STRING,
   category    STRING,
+  tags        Array(STRING),
   amount      DECIMAL(12, 2),
   latency_ms  INT64,
   TENANT KEY (tenant_id),
-  TIME INDEX (occurred_at),
+  TIME KEY (occurred_at),
+  DEDUP KEY (event_id),
+  SUBJECT KEY (customer_id),
   INDEX (order_id),
+  INDEX (category),
+  INDEX (tags),
   CHECK (amount >= 0)
 )
 TTL occurred_at + INTERVAL '180 days';
@@ -364,30 +379,43 @@ TTL occurred_at + INTERVAL '180 days';
 
 ### 宣言と制約の規則
 
-* `CREATE APPEND ONLY TABLE` は、**`TIME INDEX (<列>)` をちょうど 1 つ必須**とする。
-  * `TIME INDEX` に指定できる列は `TIMESTAMP`（または `TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)）で `Nullable` でない 1 列に限る。生成列は指定できない。
-  * `TIME INDEX` は時間パーティションの分割軸、シャード内の物理ソート順、時間範囲プルーニング、および[ページング](api.ja.md#ページング)の基準となる。ページングで補う一意なキーは、内部連番 `_seq` である。キーの順に読める `ORDER BY` は、`TIME INDEX` の列だけのものである（[書き込み・スナップショット・併合](columnar-storage.ja.md#書き込みスナップショット併合)）。
+* `CREATE APPEND ONLY TABLE` は、**`TIME KEY (<列>)` をちょうど 1 つ必須**とする。
+  * `TIME KEY` に指定できる列は `TIMESTAMP`（または `TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)）で `Nullable` でない 1 列に限る。生成列は指定できない。
+  * `TIME KEY` は時間パーティションの分割軸、シャード内の物理ソート順 `(tenant_id, time_key, _seq)`、時間範囲プルーニング、および[ページング](api.ja.md#ページング)の基準となる。ページングで補う一意なキーは、コミット順の内部連番 `_seq` である。キーの順に読める `ORDER BY` は、`TIME KEY` の列だけのものである（[書き込み・スナップショット・併合](columnar-storage.ja.md#書き込みスナップショット併合)）。
 * `PRIMARY KEY`、`UNIQUE` 制約、`AUTO_INCREMENT`、`SHARED` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
+* **`DEDUP KEY (<列>, ...)`（任意、最大 1 つ）：** 外部 Webhook やテレメトリの再送バッチに対する、事象日単位の重複排除キーを宣言する。
+  * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の列とする（違反および重複列の指定は `INVALID_REQUEST`、列数の上限 16 の超過は `INVALID_VALUE`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。生成列も非 `Nullable` の比較可能スカラー型であれば指定できる。
+  * **事象日スコープの一意性：** 同じテナント（非テナントテーブルでは Shard 0）かつ **`TIME KEY` の列の値が属する同一 UTC 暦日（`00:00:00Z`〜`23:59:59.999999Z`）** の中で、`DEDUP KEY` のすべての列の値の組が一意であることを保証する。コミット時刻（壁時計）には依存しないため、[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import) で異なる事象日の同一キー行を一括再投入しても衝突しない。
+  * 深夜 `00:00:00Z` をまたぐ再送でも重複排除を働かせるには、`TIME KEY` の列に `DEFAULT NOW()` ではなく事象発生時の固定タイムスタンプを渡す。
+* **`SUBJECT KEY (<列>)`（任意、最大 1 つ）：** 契約テナントを維持したまま特定のエンドユーザー（個人・被験者）の事実データだけを [`PURGE SUBJECT`](#操作の規則) で消去するための対象列を宣言する。
+  * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の 1 列に限る（違反は `INVALID_REQUEST`）。
 * リンク（[`LINK`](#リンク)）は宣言できない。指定した場合はエラー（`INVALID_REQUEST`）とする。主キーを持たないので、リンクの対象にもならない。
-  * 理由：Append-Only テーブルの行は、`TTL`、`TRUNCATE`、`PURGE TENANT` でしか消えない。行がリンクを持つと、1 つの事実が、親の削除を `TTL` の間ずっと止める。事実が指す行の ID は、通常テーブルの主キーと同じ[名目型](types.ja.md#名目型)の列として持つ。
-* **索引（`INDEX (<列>)`）：** 通常テーブルと同じ `INDEX (<列>)`（既存テーブルへは `ALTER TABLE ... ADD INDEX (<列>)` / `DROP INDEX (<列>)`）で、高カーディナリティ列（例：`order_id`、`request_id`、`trace_id`）の等価検索（`=`、`IN`）を高速化するための索引を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
-  * 索引に指定できる型は、`BOOL`（および `BOOL` を基底とする名目型）を除く比較可能なスカラー型（名目型を含む）とする。`Array(T)`、`JSON`、`Struct`、`Map`、および `TIME INDEX` の列には張れない（指定した場合は `INVALID_REQUEST`）。
-  * この索引は `=` と `IN` の絞り込み（不要な Row Group のスキップ）にだけ使い、範囲比較（`<`、`<=`、`>`、`>=`）や `ORDER BY` には使われない。読み取りの結果および競合の条件（`(tenant_id, time_index の範囲)`）は変えない。
+  * 理由：Append-Only テーブルの行は、`TTL`、`TRUNCATE`、`PURGE TENANT`、`PURGE SUBJECT` でしか消えない。行がリンクを持つと、1 つの事実が、親の削除を `TTL` の間ずっと止める。また、参照先を確かめないリンクを別に設けると、リンクの型・短絡評価・`EXPLAIN` の規則がすべて 2 通りになる（[リンク](#リンク)）。事実が指す行の ID は、通常テーブルの主キーと同じ[名目型](types.ja.md#名目型)の列として持ち、属性の取得にはサブクエリ（複数列を 1 回で返す `Nullable(Struct(...))` スカラーサブクエリを含む。[入れ子の結果](expressions.ja.md#入れ子の結果)）を使う。
+* **索引（`INDEX (<列>)`）：** 通常テーブルと同じ `INDEX (<列>)`（既存テーブルへは `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND` / `DROP INDEX (<列>)`）で、`.cpart` ごとの**パート内転置ビットマップ索引**（辞書＋パート内行オフセット `0 .. total_rows - 1` の Roaring Bitmap）を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[パーティションとファイル構造](columnar-storage.ja.md#パーティションとファイル構造)）。
+  * 索引に指定できる型は、`BOOL`（および `BOOL` を基底とする名目型）を除く比較可能なスカラー型（名目型を含む）、およびそれを要素とする `Array(T)`（multi-valued index）とする。`JSON`、`Struct`、`Map`、および `TIME KEY` の列には張れない（指定した場合は `INVALID_REQUEST`）。
+  * この索引は、スカラー列への `=`・`IN (<式>, ...)`・`IN (<query>)`・`IS NULL`・範囲比較（`<`、`<=`、`>`、`>=`、`BETWEEN`）、`Array(T)` 列への `has`・`has_any`・`has_all`、および複数索引列の `AND`・`OR`・`NOT` 結合によるパート内行オフセットの絞り込み（遅延実体化）に使い、`ORDER BY` の並べ替えには使われない。読み取りの結果および競合の条件（`(tenant_id, time_key の範囲)`）は変えない。
   * 1 テーブルあたりの索引数の上限は通常テーブルと同じく 64 とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * `TENANT KEY (<列>)`、`DEFAULT <式>`、`CHECK (<条件>)`、`AS (<式>) STORED` は通常テーブルと同じ規則で宣言できる。
 * **`TTL <timestamp式>`** は省略できる（省略時は自動削除しない）。
-  * 指定できる形は `<time_index列> + <正の INTERVAL 定数>` とし、期間の下限は [設定値の範囲](limits.ja.md#設定値の範囲) に従う（最小 `1 day`）。
+  * 指定できる形は `<time_key列> + <正の INTERVAL 定数>` とし、期間の下限は [設定値の範囲](limits.ja.md#設定値の範囲) に従う（最小 `1 day`）。
   * Append-Only テーブルは追記専用で行を更新しないため、列の TTL（`TTL ... SET ...`）は持たない（指定した場合は `INVALID_REQUEST`）。
-  * 期限を過ぎた時間パーティション（UTC 暦日単位）は、バックグラウンドでファイル単位に自動削除する（[列指向ストレージ](columnar-storage.ja.md#ttl-削除と範囲の削除)）。パーティション単位の削除であるため、期限到達から最大 24 時間は行が残って読み取りからも見える。厳密に直近 N 日だけを読み取る場合は `WHERE` 条件で絞り込む。
-* `APPEND ONLY` の有無、`TENANT KEY`、および `TIME INDEX` は作成後に変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。`TTL` は `ALTER TABLE ... SET TTL` / `DROP TTL` でオンライン変更できる。
+  * 期限を過ぎたデータは UTC 暦日単位でバックグラウンド自動削除し、多日併合済みの `.cpart` で先頭日だけが期限を過ぎた場合は論理期限下限の更新と 24 時間以内の先頭日トリミング書き直しを行う（[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)）。UTC 暦日単位の削除であるため、期限到達から最大 24 時間は行が残って読み取りからも見える。厳密に直近 N 日だけを読み取る場合は `WHERE` 条件で絞り込む。
+* `APPEND ONLY` の有無、`TENANT KEY`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は作成後に変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。`TTL` は `ALTER TABLE ... SET TTL` / `DROP TTL` でオンライン変更できる。
 * Append-Only テーブルの 1 行の大きさの上限は **1 MiB** とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。添付ファイルのような大きな値は通常テーブルに保存し、その参照 ID を入れる。
 
 ### 操作の規則
 
-* **`INSERT`（`VALUES`、`INSERT ... SELECT`、`RETURNING`）および構造化 `AppendBatch`：** 通常テーブルの更新や `EMIT` と同じトランザクションで原子的に確定できる（同一シャード内）。構造化 `AppendBatch` の仕様は [設計方針](api.ja.md#設計方針)と [gRPC サービス定義](api.ja.md#grpc-サービス定義) にある。
-* **`UPDATE`、`DELETE`、`INSERT ... ON CONFLICT`、`IN BACKGROUND` DML：** 禁止する（`INVALID_REQUEST`）。
+* **`INSERT`（`VALUES`、`INSERT ... SELECT`、`ON CONFLICT DO NOTHING`、`RETURNING`）および構造化 `AppendBatch`：** 通常テーブルの更新や `EMIT` と同じトランザクションで原子的に確定できる（同一シャード内）。
+  * `DEDUP KEY` を宣言したテーブルでは、重複時に `INSERT`（`ON CONFLICT` なし）と `AppendBatch`（`on_conflict = ON_CONFLICT_ERROR`、既定）は `UNIQUE_VIOLATION` を返し、`INSERT ... ON CONFLICT [ (<dedup列>, ...) ] DO NOTHING` と `AppendBatch`（`on_conflict = ON_CONFLICT_DO_NOTHING`）は既存行および同一文・同一バッチ内の 2 回目以降の重複行をスキップして実際に追記された行数だけを返す（[upsert](sql.ja.md#upsert)、[設計方針](api.ja.md#設計方針)）。`DEDUP KEY` のない Append-Only テーブルへの `ON CONFLICT`、および Append-Only テーブルへの `ON CONFLICT ... DO UPDATE` はエラー（`INVALID_REQUEST`）とする。
+* **バックグラウンドの `INSERT ... SELECT IN BACKGROUND`：** 通常テーブルまたは別の Append-Only テーブルから Append-Only テーブルへ、または Append-Only テーブルから通常テーブルへ塊に分けて写せる（[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)）。
+* **`UPDATE`、`DELETE`（`IN BACKGROUND` を含む）：** 禁止する（`INVALID_REQUEST`）。
+* **`PURGE SUBJECT <式> FROM <テーブル>`：** `SUBJECT KEY` を宣言した Append-Only テーブルから、指定した被験者の行を消去する（未宣言または通常テーブルは `INVALID_REQUEST`）。
+  * `<式>` は `SUBJECT KEY` の列と同じ型の式とし（[パラメータと型推論](expressions.ja.md#パラメータと型推論)）、評価結果が `NULL` の場合はエラー（`INVALID_VALUE`）とする。
+  * `TENANT KEY` を宣言したテーブルではリクエストの `tenant` を指定したトランザクションからのみ実行でき、非テナントテーブルでは `tenant` を指定しないトランザクション（Shard 0）からのみ実行できる（違反は `INVALID_REQUEST`）。返す件数（`count`）は `0` とする。
+  * コミット時点で、それまでに確定していた該当被験者の行および同じトランザクションで先に追記していた未コミットの該当行は読み取りから即座に除外され、同じトランザクションの後続の文（および構造化 `AppendBatch`）や後のトランザクションが追記する行は残る。物理ファイルと Tombstone のバイト列は上限時間（24 時間）以内にディスクから消去する（[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
+  * 必要な権限は対象テーブルの `PURGE` 権限（`TENANT KEY` テーブルでは `ANY TENANT` も必要）とし、テナントに縛られた JWT からの実行は常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。ノードが `DISK_FULL` の間は `DISK_FULL` で拒否し、シャードの未回収 Subject Tombstone が上限に達している間は `SERVER_BUSY` を返す（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **`TRUNCATE TABLE` および `PURGE TENANT`：** 通常テーブルと同じく使える。コミット時点で読み取りから即座に見えなくなり、物理ファイルは上限時間内にディスクから消去する（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
-* **競合判定（OCC）：** `INSERT` と構造化 `AppendBatch` は読んだ範囲を持たず、他の並行追記と競合しない。トランザクション内の `SELECT` は読んだ `(tenant_id, time_index の範囲)` を記録し、同じ範囲への並行追記と競合する（[競合の条件](transactions.ja.md#競合の条件)）。
+* **競合判定（OCC）：** `DEDUP KEY` を持たないテーブルへの `INSERT` と構造化 `AppendBatch` は読んだ範囲を持たず、他の並行追記と競合しない。`DEDUP KEY` を持つテーブルへの追記、`PURGE SUBJECT`、およびトランザクション内の `SELECT` の競合範囲は [競合の条件](transactions.ja.md#競合の条件) にある。
 
 ### 指す行の列で集計する
 
@@ -407,7 +435,7 @@ CREATE APPEND ONLY TABLE sale_facts (
   product_id  UUID,
   amount      DECIMAL(12, 2),
   TENANT KEY (tenant_id),
-  TIME INDEX (occurred_at)
+  TIME KEY (occurred_at)
 );
 
 WITH by_product AS (
@@ -431,6 +459,7 @@ ORDER BY revenue DESC;
 * 先に商品ごとに集計するので、`products` は、商品ごとに 1 回読む。事実の行ごとには読まない。
 * `WHERE c.category IS NOT NULL` は、もう存在しない商品の事実を除く。除かなければ、それらの合計は、分類が `NULL` の 1 行になる。
 * 読む値は、文を実行した時点の分類である。事実が起きた時点の分類が要る場合は、上の `order_facts` の `category` のように、事実の行に入れる。
+* 監査ログや履歴の一覧で、個人情報を通常テーブル側に分離したまま複数の属性（氏名・メールアドレスなど）をまとめて引くには、2 列以上のスカラーサブクエリ `(SELECT u.name, u.email FROM users AS u WHERE u.id = f.actor_id)`（結果は `Nullable(Struct(...))`、対象ユーザーが削除済みなら `NULL`。[入れ子の結果](expressions.ja.md#入れ子の結果)）を選択リストに書く。`LIMIT` や 1 ページ分の出力行が確定した後に対象キーの昇順でまとめて前方マルチシークされる（[索引の選び方](sql.ja.md#索引の選び方)）。
 
 ## テーブルのデータを消す
 

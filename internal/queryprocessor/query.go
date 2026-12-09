@@ -147,7 +147,10 @@ func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *
 	p, err := preparePage(q, parsed, params, true, page.Size > 0)
 	var tokens exec.PageTokens
 	if err == nil {
-		tokens, err = exec.StreamPage(q, q.acct.Statement(), p, params, r.lead, page, out)
+		var st *account.Statement
+		if st, err = r.statement(q.acct); err == nil {
+			tokens, err = exec.StreamPage(q, st, p, params, r.lead, page, out)
+		}
 	}
 	if werr := q.wrote(); err == nil {
 		err = werr

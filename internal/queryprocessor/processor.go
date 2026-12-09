@@ -956,6 +956,23 @@ type reader struct {
 	// next snapshot, or nil. staleMu guards it.
 	staleMu sync.Mutex
 	stale   View
+	// held is the working memory in bytes that each statement of a query
+	// holds from its start. It is 0 in the server. A test of the package
+	// sets it, so that a query reaches the limit of the working memory with
+	// small rows.
+	held int
+}
+
+// statement returns the account of the statement of a query in tx, which
+// holds r.held bytes of working memory from its start.
+func (r *reader) statement(tx *account.Transaction) (*account.Statement, error) {
+	st := tx.Statement()
+	if r.held > 0 {
+		if err := st.Hold(r.held); err != nil {
+			return nil, err
+		}
+	}
+	return st, nil
 }
 
 // newReader returns the reader of the snapshots of storage at the LSNs that

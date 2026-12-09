@@ -133,6 +133,9 @@ func dumpTo(b *strings.Builder, n any) {
 		for _, a := range n.Args {
 			items = append(items, a)
 		}
+		if n.Filter != nil {
+			items = append(items, "(filter "+dump(n.Filter)+")")
+		}
 		list("call "+n.Name.Name, items...)
 	case *Exists:
 		list("exists", n.Query)
@@ -223,6 +226,13 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		if n.GroupBy != nil {
 			items = append(items, "(group-by "+dumpList(exprs(n.GroupBy))+")")
+		}
+		if f := n.Fill; f != nil {
+			fillItems := []any{f.From, f.To, f.Step}
+			if f.TimeZone != nil {
+				fillItems = append(fillItems, "(time-zone "+dump(f.TimeZone)+")")
+			}
+			items = append(items, "(fill "+dumpList(fillItems)+")")
 		}
 		if n.Having != nil {
 			items = append(items, "(having "+dump(n.Having)+")")
@@ -331,6 +341,15 @@ func dumpTo(b *strings.Builder, n any) {
 		for _, k := range n.TimeIndexes {
 			items = append(items, "(time-index "+dump(k)+")")
 		}
+		for _, k := range n.TimeKeys {
+			items = append(items, "(time-key "+dump(k)+")")
+		}
+		for _, cols := range n.DedupKeys {
+			items = append(items, "(dedup-key "+dumpList(idents(cols))+")")
+		}
+		for _, k := range n.SubjectKeys {
+			items = append(items, "(subject-key "+dump(k)+")")
+		}
 		if n.TTL != nil {
 			items = append(items, "(ttl "+dump(n.TTL)+")")
 		}
@@ -411,6 +430,15 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		for _, k := range n.TimeIndexes {
 			items = append(items, "(time-index "+dump(k)+")")
+		}
+		for _, k := range n.TimeKeys {
+			items = append(items, "(time-key "+dump(k)+")")
+		}
+		for _, cols := range n.DedupKeys {
+			items = append(items, "(dedup-key "+dumpList(idents(cols))+")")
+		}
+		for _, k := range n.SubjectKeys {
+			items = append(items, "(subject-key "+dump(k)+")")
 		}
 		if n.WithSettings {
 			items = append(items, "(with "+settings(n.Settings)+")")

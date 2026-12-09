@@ -99,7 +99,7 @@ CREATE TABLE plans (
 | テナントなしのイベント | 読み書きできない（`INVALID_REQUEST`） | 読み書きできる（Shard 0） | 読み取れる（Shard 0） |
 
 * 横断の権限とは、読み取り専用の `CROSS TENANT SELECT` である（[権限](security.ja.md#権限)）。複数テナントにまたがる書き込みトランザクションは、権限があっても実行できない（`INVALID_REQUEST`）。全テナントにまたがるデータの更新・削除・複写は、テナントごとの塊（単一テナント・単一シャードのトランザクション）に分けて実行する全テナント横断の DML のジョブとして登録する（[テナントと権限](jobs.ja.md#テナントと権限)）。
-* 単一テナントのデータやイベントを対象とするすべての書き込み操作（`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`EMIT`、`CANCEL`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、単一テナントの DML ジョブ）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Data Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
+* 単一テナントのデータやイベントを対象とするすべての書き込み操作（`PURGE TENANT`、`PURGE SUBJECT`、`FENCE TENANT`、`UNFENCE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`EMIT`、`CANCEL`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、単一テナントの DML ジョブ）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Data Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
 * 横断の権限が足りなければ、エラー（`PERMISSION_DENIED`）とする。対象を、黙って絞ることはしない。権限を後から与えたときに、動いている文の対象が、黙って広がるのを防ぐためである。
 * `TENANT KEY` の列の値は、`UPDATE` で変更できない。変更しようとした場合はエラー（`INVALID_REQUEST`）とする。
 * `PURGE TENANT` の対象となるデータはすべて 1 つの Data Shard に存在するため、シャードをまたぐ 2 相コミットなしで 1 シャード内のトランザクションとして確定する。
@@ -144,7 +144,7 @@ CREATE TABLE plans (
 * 断る場合は、`PERMISSION_DENIED` を返す。
 * `Consume` は、配信するイベントを、認証情報によって絞らない。受け取れないイベントがある間は、購読を断る。購読の途中でそうなった場合は、ストリームを切る。権限の付け忘れに、エラーで気づけるようにするためである。「未処理」の意味は、[イベントの状態](consumers.ja.md#イベントの状態)にある。
 * `Settle` は、操作を適用する前に、すべての操作について権限を確かめる（[権限](security.ja.md#権限)）。1 つでも足りなければ、RPC の全体を断り、何も適用しない。その操作に有効でない `receipt` は、権限の判定に含めない。
-* テナントに縛られた JWT では、購読できず、`Settle` も実行できない。トランザクションの中の `ACK`、`NAK`、`DEFER`、`TERM` も、エラー（`PERMISSION_DENIED`）とする（トランザクションの中の `CANCEL` は、自分のテナントのイベントに対して実行できる）。ワーカーは、アプリのプロセスだからである（[Stream と Consumer](objects.ja.md#stream-と-consumer)）。テナントに渡したトークンでは、自分のテナントのイベントを、`FROM <stream>` で読める。特定のテナントに専用の処理を割り当てるには、別の Stream と Consumer を使う（[配信と順序](consumers.ja.md#配信と順序)）。
+* テナントに縛られた JWT では、購読できず、`Settle` も実行できない。トランザクションの中の `ACK`、`NAK`、`DEFER`、`TERM`、および Append-Only テーブルの `PURGE SUBJECT` も、エラー（`PERMISSION_DENIED`）とする（トランザクションの中の `CANCEL` は、自分のテナントのイベントに対して実行できる）。ワーカーは、アプリのプロセスだからである（[Stream と Consumer](objects.ja.md#stream-と-consumer)）。テナントに渡したトークンでは、自分のテナントのイベントを、`FROM <stream>` で読める。特定のテナントに専用の処理を割り当てるには、別の Stream と Consumer を使う（[配信と順序](consumers.ja.md#配信と順序)）。
 * `Control` の文の権限は、文が名指しする対象で判断する（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。見えない対象を名指しした場合は、その対象がない場合と同じエラー（`OBJECT_NOT_FOUND`）とする。
 
 ### 対話型トランザクションでの指定
@@ -205,7 +205,7 @@ PURGE TENANT 'tenant_42';
   * 例：テストのためにデータを空にする場合は、子のテーブルを先に、親のテーブルを後に `TRUNCATE TABLE` する。
 * `TRUNCATE STREAM` は、まだ見えていないイベントと、その Stream の Consumer の DLQ にあるイベントも消す。
 * `PURGE TENANT` は、そのテナントに関するすべてを消す。対象は次のとおりである。
-  * `TENANT KEY` を宣言した全テーブルの行
+  * `TENANT KEY` を宣言した全テーブルの行（Append-Only テーブルの未回収の `PURGE SUBJECT` Tombstone を含む）
   * 全 Stream のイベント。まだ見えていないイベントと、DLQ に移されたイベントを含む
   * テナントごとの採番のカウンタ（`AUTO_INCREMENT` と Append-Only テーブルの内部連番）
   * テナントごとの監視指標（[`system.tenant_stats`](system-views.ja.md#systemtenant_stats) のそのテナントの過去の区切りと進行中の集計を含む。`PURGE TENANT` をコミットしたトランザクション自身と、それより前のスナップショットで開始した操作も記録しない）と、Consumer の配信状態

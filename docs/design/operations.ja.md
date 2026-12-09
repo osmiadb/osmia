@@ -144,7 +144,7 @@
 ## ディスクの空きと書き込みの失敗
 
 * 空き容量が「ストレージエンジンが最悪の場合に一時的に使う量（コンパクションの作業領域など）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値はストレージエンジンで決まる。本当に満杯になってからでは、コンパクションや WAL の書き込みが途中で失敗し復旧が難しくなるためである。
-* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、通常テーブルと Append-Only テーブルの行の `TTL` による削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`（および `ack_wait` の期限切れ）は受け付ける。読み取りも止めない。
+* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、通常テーブルの行の `TTL` と Append-Only テーブルの `TTL` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
   * 消したデータの空きが戻るまでの上限は、[消したデータが残る時間](#消したデータが残る時間)にある。
 * 空き容量が戻ったら、自動で書き込みを再開する。
 * 高可用性構成での判定は、[ディスクの空き](high-availability.ja.md#ディスクの空き)にある。
@@ -206,7 +206,7 @@
 | データディレクトリのすべてのファイル | 24 時間 |
 | バックアップの送り先のすべてのファイル | 保持の期間（`--backup-retention`）に、8 日を足した時間 |
 
-* 対象は、`DROP`、`TRUNCATE`、`PURGE TENANT`、Append-Only テーブルの `TTL` 期限切れ削除、および [領域の回収](schema-changes.ja.md#領域の回収)が挙げる DDL が消したデータである。消すものと、読み取りと配信から消える時点は、それぞれの文の節にある（[削除](schema-changes.ja.md#削除)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)）。
+* 対象は、`DROP`、`TRUNCATE`、`PURGE TENANT`、Append-Only テーブルの `PURGE SUBJECT`（KV Store 上の Subject Tombstone を含む）および `TTL` 期限切れ削除（多日併合 `.cpart` の先頭日期限切れトリミングを含む）、ならびに [領域の回収](schema-changes.ja.md#領域の回収)が挙げる DDL が消したデータである。消すものと、読み取りと配信から消える時点は、それぞれの文の節にある（[削除](schema-changes.ja.md#削除)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[Append-Only テーブル](tables.ja.md#操作の規則)、[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)）。
 * 上限を過ぎた後は、その場所のどのファイルも、消したデータのバイト列を持たない。
 * 時間は、その文のエントリを適用した時点から数える。高可用性構成では、ノードごとに、そのノードが適用した時点から数える。送り先では、リーダーが適用した時点から数える。
 * WAL の上限は、チェックポイントで守る。DB は、前のチェックポイントの後にエントリを適用したら、WAL の上限の時間の中で、次のチェックポイントを取る。
@@ -225,8 +225,8 @@
 * 送り先に届かない間は、送れていない WAL のセグメントがローカルに残り（[バックアップと復元](#バックアップと復元)）、送り先のファイルも消せない。WAL と送り先の上限は、届かなかった時間の分だけ延びる。
 * データディレクトリの上限が延びた場合は、送り先の上限も、同じ時間だけ延びる。
 * 次のものは、対象の外である。
-  * `DELETE` で消した行と、`UPDATE` が書き換える前の値。これらが消える時点は、決めない。
-    * 理由：これらは、範囲を持たない。上限を設けるには、1 行を消すたびに、その行を持つファイルを書き直すことになる。多くのデータを、上限のある形で消すには、`TRUNCATE` か `PURGE TENANT` を使う。
+  * `DELETE` で消した行、`UPDATE` が書き換える前の値、ならびに `DELETE FROM dead_letters()` で個別に消した DLQ イベントと `CANCEL` で取り消した時刻指定イベント。これらが消える時点は、決めない。
+    * 理由：これらは、範囲を持たない。上限を設けるには、1 行または 1 イベントを消すたびに、それを持つデータファイルや Stream の `.seg` セグメント（セグメント全体が不要になった時点、または `'WORKQUEUE'` の生存率 50% 未満コンパクションで回収される）を書き直すことになる。多くのデータを、上限のある形で消すには、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`DROP CONSUMER`（`'WORKQUEUE'` の DLQ 削除）、`PURGE SUBJECT`、または `PURGE TENANT` を使う。
   * 期限を過ぎて消えた冪等キーの記録（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。`DELETE` で消した行と同じく、ファイルから消える時点は、決めない。
     * 理由：記録は、`DELETE` で消した行と同じく、範囲を持たない。
   * 削除した列の値。その行を次に書くまで、行に残る（[領域の回収](schema-changes.ja.md#領域の回収)）。

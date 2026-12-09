@@ -603,7 +603,7 @@ func eachExpr(e syntax.Expr, fn func(syntax.Expr)) {
 	case *syntax.Cast:
 		parts = []syntax.Expr{e.X}
 	case *syntax.Call:
-		parts = e.Args
+		parts = append(slices.Clone(e.Args), e.Filter)
 	case *syntax.ArrayLit:
 		parts = e.Elems
 	case *syntax.StructLit:

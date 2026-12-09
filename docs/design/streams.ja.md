@@ -62,7 +62,7 @@ CREATE STREAM billing.daily_report_ticks WITH (
 * **列と制約：**
   * Stream は `0` 個以上の型付き列と `CHECK` 制約を持つ。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `WITH ()` は文法外（`SQL_SYNTAX`）とする。
   * 列と制約の名前の予約（`_` で始まる名前の禁止、`INVALID_VALUE`）と一意性の範囲、ならびに列数と `CHECK` 制約数の上限は、[名前の一意性](objects.ja.md#名前の一意性)と[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
-  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、[`LINK`](tables.ja.md#リンク)、行と列の `TTL`、`TENANT KEY`、`SHARED`、および `TIME INDEX` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
+  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、[`LINK`](tables.ja.md#リンク)、行と列の `TTL`、`TENANT KEY`、`SHARED`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
     * `LINK` を持たない理由は [Append-Only テーブル](tables.ja.md#宣言と制約の規則)と同じである（保持期間や DLQ に残るイベントが通常テーブルの親行の `DELETE` を止め続けないようにするため。ID の型安全は同じ名目型を使うことで保証する）。
     * テナント分離は列宣言ではなく、各イベントがシステム属性（`_tenant`）として持つトランザクションのテナント ID で自動的に働く（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 * **保持設定と `ALTER STREAM`：**

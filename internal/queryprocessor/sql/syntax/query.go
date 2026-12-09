@@ -101,11 +101,30 @@ func (p *parser) selectCore() *Select {
 	if p.acceptKeyword("GROUP") {
 		p.expectKeyword("BY")
 		s.GroupBy = p.exprList()
+		if isWord(p.peek(), "FILL") {
+			s.Fill = p.fill()
+		}
 	}
 	if p.acceptKeyword("HAVING") {
 		s.Having = p.expr()
 	}
 	return s
+}
+
+// fill parses FILL FROM <expr> TO <expr> STEP <expr> [TIME ZONE <expr>].
+func (p *parser) fill() *Fill {
+	f := &Fill{At: p.expectKeyword("FILL")}
+	p.expectKeyword("FROM")
+	f.From = p.expr()
+	p.expectKeyword("TO")
+	f.To = p.expr()
+	p.expectKeyword("STEP")
+	f.Step = p.expr()
+	if p.acceptKeyword("TIME") {
+		p.expectKeyword("ZONE")
+		f.TimeZone = p.expr()
+	}
+	return f
 }
 
 // selectItems parses the list of a SELECT or of RETURNING.

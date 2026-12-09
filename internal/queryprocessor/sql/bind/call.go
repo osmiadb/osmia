@@ -43,6 +43,9 @@ func lowerASCII(s string) string {
 // run a call of it in an expression, which fails with UNIMPLEMENTED. The
 // call of a volatile function is Volatile.
 func (b *binder) compileCall(e *syntax.Call, sc *scope, want expect) (*Expr, error) {
+	if e.Filter != nil {
+		return nil, notBuilt("this server does not build FILTER on aggregate calls")
+	}
 	name := lowerASCII(e.Name.Name)
 	if compile, ok := testCalls[name]; ok {
 		return compile(b, e, sc)

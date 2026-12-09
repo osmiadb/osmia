@@ -12,9 +12,10 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
      * HTTP/JSON の補助口の利用者には、公式 SDK がない。構造化フィールドがあれば、イベントと追記する行を JSON の値として送れ、SQL 文字列を組み立てずに済む。
      * `ExecuteTxRequest.settlements` は、`Settle` RPC の `SettleAction` と同じ形で、受け取った配信の決着を書き込みと同じトランザクションで確定する。一度に決着する `receipt` の数は実行時まで決まらないため、`receipt` ごとに SQL 文を作らずに済むようにする。
    * 構造化 `EmitMutation` は、`EMIT` 文の `FROM` 句と `RETURNING` 句以外の句に対応する（`columns` と `values` で対象 Stream の非生成列に値を渡し、`visible_at` は `VISIBLE AT` に、`visible_after` は `VISIBLE AFTER` に対応する。省略された列への `DEFAULT` 適用、生成列の自動計算、`columns` の重複・生成列指定・要素数不一致に対する `INVALID_REQUEST`、および権限・型・`NOT NULL`・`CHECK` 制約・大きさの上限の検証は SQL の `EMIT` と同じ規則に従う）。
-   * 構造化 `AppendBatch` は、Append-Only テーブルへの複数行の一括追記に対応する（通常テーブルを指定した場合はエラー `INVALID_REQUEST`）。省略された列には `DEFAULT`（およびテナント付きトランザクションの `TENANT KEY` 列にはトランザクションのテナント ID、生成列は自動計算）を適用し、権限・型・`NOT NULL`・`CHECK` 制約・テナント一致・大きさの上限は SQL の `INSERT` と同じ規則で検証する。
+   * 構造化 `AppendBatch` は、Append-Only テーブルへの複数行の一括追記に対応する（通常テーブルを指定した場合はエラー `INVALID_REQUEST`）。省略された列には `DEFAULT`（およびテナント付きトランザクションの `TENANT KEY` 列にはトランザクションのテナント ID、生成列は自動計算）を適用し、権限・型・`NOT NULL`・`CHECK` 制約・`DEDUP KEY`・テナント一致・大きさの上限は SQL の `INSERT` と同じ規則で検証する。
+     * 任意の `on_conflict`（既定の `ON_CONFLICT_ERROR`、または `DEDUP KEY` を宣言したテーブルでのみ指定できる `ON_CONFLICT_DO_NOTHING`。実装する PR で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）を持つ。`ON_CONFLICT_ERROR` で重複した行は `UNIQUE_VIOLATION`（`appendIndex` と `rowIndex` 付き）とし、`ON_CONFLICT_DO_NOTHING` では重複行をスキップして実際に追記された行数を `AppendResult.count` に返す（`DEDUP KEY` のないテーブルに `ON_CONFLICT_DO_NOTHING` を指定した場合は `INVALID_REQUEST`）。
      * `columns` に重複した列名や生成列を指定した場合、または各 `Row` の値の数が `columns` の数と一致しない場合はエラー（`INVALID_REQUEST`）とする。
-     * `rows` が空の場合も、テーブルの存在・権限・`columns` の妥当性を検証したうえで `count = 0` を返す。
+     * `rows` が空の場合も、テーブルの存在・権限・`columns`・`on_conflict` の妥当性を検証したうえで `count = 0` を返す。
    * 複数を併用した場合は、`statements`（記述順）→ `appends`（記述順）→ `emits`（記述順）→ `dead_letters`（記述順）→ `settlements`（記述順）の順に処理する。
      * そのため、SQL 文は、同じトランザクションの構造化フィールドが書いた行とイベントを読めない。書いた後に読む場合は、書き込みも SQL 文で送る。
      * 構造化 `Settlement` の `Cancel` は、構造化 `Emit` の後に処理される。同じ名前のイベントを取り消してから発行する場合は、`CANCEL` と `EMIT` を SQL 文でこの順に送る。
@@ -152,7 +153,7 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 * 競合した読み取りが 2 つ以上ある場合は、そのうち最初の文の読み取りを 1 つだけ名指しする。文の順は、トランザクションが文を実行した順である。一括トランザクションの構造化フィールドは、[処理する順](#設計方針)で、すべての文の後に数える。すべてを書くと、エラーの大きさの上限を超えることがあるためである。その文を直した後も競合すれば、次の読み取りが分かる。
 * 一括トランザクションでは、`stepIndex` で、競合した読み取りの文を示す。読み取りが構造化 `AppendBatch` のものであれば `appendIndex` を、構造化 `Emit` のものであれば `emitIndex` を、`stepIndex` の代わりに付ける（構造化 `DeadLetterMutation` の検証・実行エラーには `deadLetterIndex` を付ける。実装する PR で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に加える）。リクエストのどの要素を直せばよいかが分かる。対話型トランザクションの `TX_CONFLICT` には、他のエラーと同じく `stepIndex` を付けない。アプリは途中の結果を見て次の文を選ぶので、文の番号からは、コードのどの文かが分からないためである。読み取りの項目で、文が分かる。
 * `EXPLAIN` が行を返す読み取り（走査、パス、リンクの検査）では、項目の値は、その行の値と同じである。`EXPLAIN` が `NULL` を返す項目は、付けない。
-* 文が書く行のキーの読み取りは、`EXPLAIN` が行を返さないが、名指しする。`INSERT` が、キーがまだないことを読んだとみなす読み取り（[競合の条件](transactions.ja.md#競合の条件)）などである。`keyType` は `PRIMARY_KEY` か `UNIQUE` で、`rangeColumns` はキーのすべての列である。`path` は付けない。同じキーの行を、2 つのトランザクションが同時に書いたことが分かる。
+* 文が書く行のキーの読み取りは、`EXPLAIN` が行を返さないが、名指しする。`INSERT`（および `DEDUP KEY` を持つ Append-Only テーブルへの構造化 `AppendBatch`）が、キーがまだないこと（または重複スキップ時にすでにキーがあること）を読んだとみなす読み取り（[競合の条件](transactions.ja.md#競合の条件)）などである。`keyType` は通常テーブルでは `PRIMARY_KEY` か `UNIQUE`、Append-Only テーブルでは `DEDUP_KEY` とし、`rangeColumns` はそのキーのすべての列である。`path` は付けない。同じキーの行を、2 つのトランザクションが同時に書いたことが分かる。
 * イベントの名前の読み取りも、`EXPLAIN` が行を返さないが、名指しする。`NAMED` を付けた `EMIT`（SQL と構造化 `Emit`）と、名前を指定した `CANCEL` が、その名前のまだ見えていないイベントを読んだとみなす読み取り（[競合の条件](transactions.ja.md#競合の条件)）である。`objectType` は `stream`、`objectName` はその Stream、`keyType` は `EVENT_NAME` である。`keyName`、`rangeColumns`、`path` は付けない。同じ名前のイベントを、2 つのトランザクションが同時に出したか取り消したことが分かる。
 * 文が使った定義を、後からコミットした DDL が変えたために競合した場合は、`objectType` と `objectName` だけを付ける。キーを読んでいないためである。項目がそれだけであることで、行の取り合いではなく、スキーマの変更が原因だと分かる。
 * DDL と認証・権限の文の読み取り（[競合の条件](transactions.ja.md#競合の条件)の、変える定義と条件）と、冪等キーの記録の読み取りは、名指ししない。DDL は一括トランザクションでしか送れず、サーバーがやり直すため、`TX_CONFLICT` が届くことはまれだからである。一括トランザクションでは、`stepIndex` は付ける。

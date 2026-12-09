@@ -141,6 +141,7 @@ WHERE t.id = ?;
 | `COALESCE` | 引数を左から評価する。最初の `NULL` でない値より後ろの引数は、評価しない |
 | `AND` | 左辺を先に評価する。左辺が `FALSE` なら、右辺を評価しない |
 | `OR` | 左辺を先に評価する。左辺が `TRUE` なら、右辺を評価しない |
+| `AGG(...) FILTER (WHERE <条件>)` | `<条件>` を先に評価する。`<条件>` が `FALSE` または `NULL` なら、集計関数の引数式を評価しない |
 
 ```sql
 -- どれも、x = 0 の行で失敗しない
@@ -342,15 +343,24 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
 
 一覧と各関数の型・規則は [`defs/functions.txtpb`](../../defs/functions.txtpb)（`aggregate`）にある。
 
-* `percentile` の `p` には `0.0` 以上 `1.0` 以下の定数リテラルだけを書ける。範囲外は `VALUE_OUT_OF_RANGE`、リテラル以外は `TYPE_MISMATCH` とする。
-* `percentile` が保持する値は、1 つの文の作業メモリの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に数える。近似アルゴリズムは使わず、同じ入力から常に同じ値を返す。
+* **条件付き集計（`FILTER (WHERE <条件>)`）：**
+  * すべての集計関数呼び出し（`count(*)` および `DISTINCT` 付きを含む）の直後に `FILTER (WHERE <条件>)` を書ける。`<条件>` の型は `BOOL` または `Nullable(BOOL)` でなければならず（それ以外は `TYPE_MISMATCH`）、`<条件>` の中に集計関数は書けない（`INVALID_REQUEST`）。
+  * `<条件>` が `TRUE` になった行だけを集計器へ渡し、`FALSE` または `NULL` の行では引数式を評価しない（[評価の順](#評価の順)）。条件を満たす行が 0 行のときは、その集計関数の空入力の結果（`count` と `approx_count_distinct` は `0`、それ以外は `NULL`）を返す。
+  * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** `CASE WHEN` でも多くの条件付き集計を書けるが、`count(CASE WHEN cond THEN 1 ELSE 0 END)` のように `ELSE 0` が非 `NULL` として全行数えられてしまう誤用を防ぎ、`count(*)` や複数列の `percentile`・`approx_percentile` に対する条件絞り込みを列バッチ（`ColBatch`）の選択ビットマスクへ直接対応させるため、SQL 標準の `FILTER` 句を採用する（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+* **厳密パーセンタイル（`percentile(x, p)`）：**
+  * `p` には `0.0` 以上 `1.0` 以下の定数リテラルだけを書ける。範囲外は `VALUE_OUT_OF_RANGE`、リテラル以外は `TYPE_MISMATCH` とする。
+  * `percentile` が保持する値は、1 つの文の作業メモリの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に数える。近似アルゴリズムは使わず、同じ入力から常に同じ値を返す。
+* **決定論的スケッチ集計（`approx_count_distinct(x)`、`approx_percentile(x, p)`）：**
+  数千万〜1 億行規模の Append-Only テーブル上で作業メモリ上限（`64 MiB`）を超えずにユニーク数とパーセンタイルを算出するため、行の入力順・バッチ区切り・`CROSS TENANT` のシャード分割に一切依存しない**完全可換（結合順序不変）かつビット単位で決定論的**なスケッチ関数を提供する（実装する PR で [`defs/functions.txtpb`](../../defs/functions.txtpb) に加える）。
+  * **`approx_count_distinct(x)`（結果型 `INT64`、空入力 `0`）：** `=` 比較を持つ任意の型の式を受け取り、`NULL` を無視する。各値を型ごとの正規化バイト列（`-0.0` は `+0.0`、`DECIMAL` と `JSON` 数値は末尾ゼロを除いた正規 10 進表現、`Map` はキー昇順）に変換したうえで固定シード `xxHash64(seed = 0)` と精度 $p = 14$（$16,384$ レジスタ、標準誤差 約 0.81%）の HyperLogLog で推定値を返す（ユニークなレジスタトークンが `2,048` 個以下の間は Sparse 表現、超過時に Dense 表現へ決定論的に昇格する）。
+  * **`approx_percentile(x, p)`（結果型 `Nullable(FLOAT64)`、空入力 `NULL`）：** `x` は `INT64`・`UINT64`・`DECIMAL`・`FLOAT64`（およびそれらを基底とする名目型）、`p` は `0.0` 以上 `1.0` 以下の定数リテラルとする。`NULL` を無視し、非 `NULL` の値に `NaN` または `±Inf` が含まれた場合はエラー（`INVALID_VALUE`）とする。動的ビン折りたたみによるマージ順序依存を排除するため、`x` を最近接偶数丸めで変換した IEEE 754 `FLOAT64`（`-0.0` は `+0.0`）の `0.0` をバケット `0`、非ゼロ値の `(符号 1bit, 指数 11bit, 仮数上位 6bit)` を順序保存の整数バケット ID（`[-131071, +131071]`、相対ビン幅 $2^{-6} = 1.5625\%$）へ静的に写像して件数を加算し、あわせて厳密な `min(x)` と `max(x)` を保持する。`p = 0.0` は厳密な `min(x)`、`p = 1.0` は厳密な `max(x)` を返し、中間の `p` は対象ランクが入るバケットの幾何中点を `[min(x), max(x)]` に収めた値を返す。
 
 ## パラメータと型推論
 
 * パラメータ `?` の型（`Array`・`Struct`・`Map` の内部要素の型、および[名目型](types.ja.md#名目型)を含む）は、実行時に送られたパラメータ値からではなく、**SQL の文の字面とスキーマの静的文脈だけから**決定する。
 * `?` の型は、置かれた位置の文脈または同じ演算・関数・構文の他の引数から、完全な型が 1 つに定まるすべての場所で双方向（左辺・右辺の順を問わない）に推論する。
   * 列への書き込み：`INSERT ... VALUES`、最上位の `INSERT ... SELECT`（選択リストの `?` が挿入先の列へそのまま対応する場合）、`EMIT ... VALUES`、`UPDATE ... SET`、`ON CONFLICT DO UPDATE`、および列の `TTL ... SET` の対象列の型。
-  * 句が型を固定する位置：`LIMIT`（`INT64`）、条件の位置（`WHERE`、`HAVING`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` の各引数。
+  * 句が型を固定する位置：`LIMIT`（`INT64`）、条件の位置（`WHERE`、`FILTER (WHERE ...)`、`HAVING`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`GROUP BY ... FILL FROM <開始> TO <終了> ...`（`GROUP BY` キーと同じ `TIMESTAMP` またはその名目型）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE SUBJECT`（対象テーブルの `SUBJECT KEY` 列の型）、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` の各引数。
   * 演算子・述語・添字・関数：比較演算子（`=`、`!=`、`<`、`<=`、`>`、`>=`）、`[NOT] BETWEEN`、`[NOT] IN (<式>, ...)`、`[NOT] IN (<query>)`、`IS [NOT] DISTINCT FROM`、`[NOT] LIKE` / `ESCAPE`（`STRING`）、`||`、相手側の型から `?` の型が 1 つに決まる算術演算（`+`、`-`、`*`、`/`、`%`。`TIMESTAMP - ?` のように複数の型候補がある位置や桁数が定まらない `DECIMAL` は `CAST` が要る）、`arr[?]`（`INT64`）、`map[?]`・`map_contains_key(map, ?)`（キー型 `K`）、配列関数 `has(arr, elem)`・`has_any(a, b)`・`has_all(a, b)`、および引数型が 1 つに決まる組み込み関数。
   * 複数の枝や要素の型を揃える構文：`CASE`、`COALESCE`、`NULLIF`、`ARRAY[...]`、`MAP[...]`、`UNION [ALL]` で対応する他の枝・要素・列の型。
   * 明示的な型指定：`CAST(? AS <型>)`、および下記の `FROM unnest(?) AS u(col1 T1, ...)`。

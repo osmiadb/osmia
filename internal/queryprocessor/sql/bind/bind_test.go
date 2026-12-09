@@ -361,6 +361,9 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"ALTER STREAM s RENAME TO s2",
 		"EMIT INTO s (id) VALUES (1)",
 		"EMIT INTO s",
+		"CREATE APPEND ONLY TABLE f (at TIMESTAMP, eid UUID, uid UUID, TIME KEY (at), DEDUP KEY (eid), SUBJECT KEY (uid))",
+		"SELECT count(*) FILTER (WHERE id > 0) FROM t",
+		"SELECT date_trunc('day', created_at) AS d, count(*) FROM t GROUP BY d FILL FROM ? TO ? STEP '1 day'",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
 			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)

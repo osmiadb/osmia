@@ -59,6 +59,9 @@ type grouping struct {
 // item that calls an aggregate function is grouped: the scope of those
 // clauses reads the row of a group.
 func (b *binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, error) {
+	if s.Fill != nil {
+		return nil, notBuilt("this server does not build GROUP BY ... FILL")
+	}
 	aggregates := slices.ContainsFunc(s.Items, func(item *syntax.SelectItem) bool {
 		return item.Expr != nil && callsAggregate(item.Expr)
 	})
@@ -206,7 +209,8 @@ func sameSyntax(a, b reflect.Value) bool {
 		case *syntax.Call:
 			nb := b.Interface().(*syntax.Call)
 			return lowerASCII(na.Name.Name) == lowerASCII(nb.Name.Name) && na.Star == nb.Star && na.Distinct == nb.Distinct &&
-				sameSyntax(reflect.ValueOf(na.Args), reflect.ValueOf(nb.Args))
+				sameSyntax(reflect.ValueOf(na.Args), reflect.ValueOf(nb.Args)) &&
+				sameSyntax(reflect.ValueOf(na.Filter), reflect.ValueOf(nb.Filter))
 		}
 		return sameSyntax(a.Elem(), b.Elem())
 	case reflect.Struct:

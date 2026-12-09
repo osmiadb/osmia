@@ -44,8 +44,14 @@ func (p *parser) tableElements(c *CreateTable) {
 			c.Links = append(c.Links, p.linkDef())
 		case isWord(t, "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
 			c.TenantKeys = append(c.TenantKeys, p.tenantKey())
+		case isWord(t, "TIME") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
+			c.TimeKeys = append(c.TimeKeys, p.timeKey())
 		case isWord(t, "TIME") && isWord(p.peekAt(1), "INDEX") && p.peekAt(2).kind == tLParen:
 			c.TimeIndexes = append(c.TimeIndexes, p.timeIndex())
+		case isWord(t, "DEDUP") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
+			c.DedupKeys = append(c.DedupKeys, p.dedupKey())
+		case isWord(t, "SUBJECT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
+			c.SubjectKeys = append(c.SubjectKeys, p.subjectKey())
 		default:
 			c.Columns = append(c.Columns, p.columnDef())
 		}
@@ -189,10 +195,37 @@ func (p *parser) tenantKey() *Ident {
 	return col
 }
 
+// timeKey parses TIME KEY (<column>) and returns the column.
+func (p *parser) timeKey() *Ident {
+	p.acceptKeyword("TIME")
+	p.acceptKeyword("KEY")
+	p.expect(tLParen)
+	col := p.ident("the name of a column")
+	p.expect(tRParen)
+	return col
+}
+
 // timeIndex parses TIME INDEX (<column>) and returns the column.
 func (p *parser) timeIndex() *Ident {
 	p.acceptKeyword("TIME")
 	p.acceptKeyword("INDEX")
+	p.expect(tLParen)
+	col := p.ident("the name of a column")
+	p.expect(tRParen)
+	return col
+}
+
+// dedupKey parses DEDUP KEY (<column>, ...) and returns the columns.
+func (p *parser) dedupKey() []*Ident {
+	p.acceptKeyword("DEDUP")
+	p.acceptKeyword("KEY")
+	return p.identList("the name of a column")
+}
+
+// subjectKey parses SUBJECT KEY (<column>) and returns the column.
+func (p *parser) subjectKey() *Ident {
+	p.acceptKeyword("SUBJECT")
+	p.acceptKeyword("KEY")
 	p.expect(tLParen)
 	col := p.ident("the name of a column")
 	p.expect(tRParen)

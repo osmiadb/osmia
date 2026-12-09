@@ -197,6 +197,9 @@ func tenantKey(t *catalog.Table, s *syntax.CreateTable, full string) error {
 // LINK, no TTL of a column, which replaces a value that the table never
 // updates, and no AUTO_INCREMENT column, which fail with INVALID_REQUEST.
 func checkTableKind(s *syntax.CreateTable, full string) error {
+	if len(s.TimeKeys) > 0 || len(s.DedupKeys) > 0 || len(s.SubjectKeys) > 0 {
+		return notBuilt("this server does not build TIME KEY, DEDUP KEY, or SUBJECT KEY")
+	}
 	if !s.AppendOnly {
 		if len(s.TimeIndexes) > 0 {
 			//msgcheck:allow the name of a table is allowed in an error

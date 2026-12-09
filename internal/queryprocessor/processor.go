@@ -680,6 +680,13 @@ func walkQueryForShared(q *syntax.Query, cat catalog.Reader) (bool, error) {
 				return ok, err
 			}
 		}
+		if f := sel.Fill; f != nil {
+			for _, x := range []syntax.Expr{f.From, f.To, f.Step, f.TimeZone} {
+				if ok, err := walkExprForShared(x, cat); err != nil || ok {
+					return ok, err
+				}
+			}
+		}
 		if ok, err := walkExprForShared(sel.Having, cat); err != nil || ok {
 			return ok, err
 		}
@@ -799,6 +806,7 @@ func walkExprForShared(expr syntax.Expr, cat catalog.Reader) (bool, error) {
 				return ok, err
 			}
 		}
+		return walkExprForShared(e.Filter, cat)
 	case *syntax.Exists:
 		return walkQueryForShared(e.Query, cat)
 	case *syntax.Subquery:

@@ -58,7 +58,8 @@
 テーブルごとに 1 行を返す。
 
 * `SHARED` を宣言した通常テーブルかどうかは、`is_shared`（`BOOL`）で返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-* 通常テーブルの行の `TTL` の式は、`ttl_expr`（`Nullable(STRING)`）で返す（設定がなければ `NULL`）。Append-Only テーブルの `TTL` 期間は `ttl_interval` で返す。
+* Append-Only テーブルの `TIME KEY` 列名は `time_key_column`（`Nullable(STRING)`、通常テーブルでは `NULL`。実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) の `time_index_column` から更新する）で、`DEDUP KEY` を宣言している場合は構成列名の一覧を `dedup_key_columns`（`Array(STRING)`、未宣言または通常テーブルでは空配列）で、`SUBJECT KEY` を宣言している場合は列名を `subject_key_column`（`Nullable(STRING)`、未宣言または通常テーブルでは `NULL`）で返す。
+* 通常テーブルの行の `TTL` および Append-Only テーブルの `TTL` の式は、`ttl_expr`（`Nullable(STRING)`、設定がなければ `NULL`）で返す。Append-Only テーブルの `TTL` 期間は `ttl_interval` でも返す。
 
 ### `system.table_tenants`
 

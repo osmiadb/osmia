@@ -408,7 +408,7 @@ func (p *parser) columnRef() Expr {
 	return ref
 }
 
-// call parses a call of a function.
+// call parses a call of a function, with an optional FILTER (WHERE ...).
 func (p *parser) call() Expr {
 	name := p.ident("the name of a function")
 	if !name.Quoted {
@@ -417,7 +417,6 @@ func (p *parser) call() Expr {
 	c := &Call{Name: name}
 	p.expect(tLParen)
 	p.enter()
-	defer p.leave()
 	switch {
 	case p.peek().kind == tRParen:
 	case p.peek().kind == tStar:
@@ -427,7 +426,17 @@ func (p *parser) call() Expr {
 		c.Distinct = p.acceptKeyword("DISTINCT")
 		c.Args = p.exprList()
 	}
+	p.leave()
 	p.expect(tRParen)
+	if isWord(p.peek(), "FILTER") && p.peekAt(1).kind == tLParen {
+		p.acceptKeyword("FILTER")
+		p.expect(tLParen)
+		p.enter()
+		p.expectKeyword("WHERE")
+		c.Filter = p.expr()
+		p.leave()
+		p.expect(tRParen)
+	}
 	return c
 }
 

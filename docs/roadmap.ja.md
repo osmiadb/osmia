@@ -307,7 +307,8 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 | EV-1 | 16、18（DLQ）、19（再投入） |
 | EV-9 | 16、18（DLQ の容量） |
 | EV-5 | 17（読み取りと名前）、18（配信） |
-| EV-2、EV-3、EV-4、EV-11 | 18、19（`SEEK` と `REDRIVE`） |
+| EV-2、EV-3、EV-4 | 18、19（`SEEK` と `REDRIVE`） |
+| EV-11 | 18 |
 | EV-6、EV-7、EV-8 | 18 |
 | CR-1、CR-2、CR-3、CR-4、EV-10 | 20 |
 | OP-2 | 23 |
@@ -1008,10 +1009,11 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 **後に回すもの**
 
 * `REDRIVE`、`DELETE FROM dead_letters()`、`SEEK` の権限と監査（[Milestone 24](#milestone-24認証と権限)）。
+* DLQ 移行イベント（[DLQ 移行イベント](design/consumers.ja.md#dlq-移行イベント)）と、それに関わる EV-9、EV-11 の、これらの操作への拡張。DLQ の設計の見直しで、作る Milestone を決める。
 
 **完了の条件**
 
-* 検証ハーネスに、`SEEK`、`REDRIVE`、DLQ の削除を加える。EV-1、EV-3、EV-4、EV-9、EV-11 を、これらの操作に広げる。
+* 検証ハーネスに、`SEEK`、`REDRIVE`、DLQ の削除を加える。EV-1、EV-3、EV-4 を、これらの操作に広げる。
 * テーブルの初期化と `SEEK` を同じトランザクションで行い、ワーカーを止めずに作り直す。結果が、最初から処理した結果と一致する。
 * 巻き戻した後に届いた古い決着を、必ず拒否する（[古い処理からの保護](guarantees.ja.md#古い処理からの保護)）。
 * 場面：`SEEK` と決着の競り合い。`REDRIVE` と配信の並行。トランザクションの上限を超える `REDRIVE` の、`LIMIT` による繰り返し。`osmia dlq` の途中での中断。

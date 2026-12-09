@@ -477,7 +477,8 @@ jobs:
       # of them. The longest tests are TestCrashPointsOfAServer (145
       # seconds) in harness-a, and TestRunFaultsPartsMergeToTheWholeSize
       # (101) and TestNodeResumptionProbesExerciseAllFiveProbes (98) in
-      # harness-b.
+      # harness-b. In three runs on runners, harness-a took 10.2 to 10.8
+      # minutes, and harness-b 11.5 to 16.2 (median 13.3).
       RACE_HARNESS_A: ^Test[A-C]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -536,7 +536,7 @@ func TestCutRefusesStreamsThatLostData(t *testing.T) {
 		name   string
 		change func(t *testing.T, fsys *vfs.Mem)
 	}{
-		{"a shorter segment", func(t *testing.T, fsys *vfs.Mem) { truncate(t, fsys, seg, firstEvent) }},
+		{"a shorter segment", func(t *testing.T, fsys *vfs.Mem) { truncate(t, fsys, seg, firstRecord) }},
 		{"a missing segment", func(t *testing.T, fsys *vfs.Mem) { remove(t, fsys, seg) }},
 		{"a missing first segment", func(t *testing.T, fsys *vfs.Mem) {
 			remove(t, fsys, filepath.Join(streamDir(1), segmentName(0)))
@@ -562,6 +562,122 @@ func TestCutRefusesStreamsThatLostData(t *testing.T) {
 			c.change(t, fsys)
 			if err := stream.Cut(fsys, "streams", ends(map[uint64]uint64{1: 3}), 0); !errors.Is(err, stream.ErrMissingData) || !errors.Is(err, diskerr.ErrDataCorrupted) {
 				t.Fatalf("Cut returned %v, want an error with %v and %v", err, stream.ErrMissingData, diskerr.ErrDataCorrupted)
+			}
+		})
+	}
+}
+
+// TestCutKeepsAFileThatDoesNotHoldItsRootAsItIs changes each bit of a
+// segment file, one at a time, and cuts the file inside each of its header
+// and records. Cut reads the records of the positions before the end, and of
+// a compaction also the first record at the end or after it. A changed
+// position or length there must not make Cut take a record for a part that
+// a crash left after the end: Cut reports corrupted data that names the
+// file, and does not change the file, so that the bit can be changed back. A
+// changed bit after the records that Cut reads is in what the root does not
+// name, and Cut removes those records.
+func TestCutKeepsAFileThatDoesNotHoldItsRootAsItIs(t *testing.T) {
+	type store struct {
+		fsys  *vfs.Mem
+		roots map[uint64]stream.StreamRoot
+		lsn   logentry.LSN
+		path  string
+	}
+	cases := []struct {
+		name  string
+		build func(t *testing.T) store
+		// read is the size of the header and the records that Cut reads,
+		// and kept the size of those that it keeps. The events have two
+		// bytes, so the records have 18.
+		read, kept int64
+	}{
+		{"generation 0", func(t *testing.T) store {
+			fsys := vfs.NewMem()
+			s := open(t, fsys, small, nil)
+			mustAppend(t, s, 1, 0, "e0", "e1")
+			closeStore(t, s)
+			return store{fsys, ends(map[uint64]uint64{1: 1}), 0, filepath.Join(streamDir(1), segmentName(0))}
+		}, secondRecord, secondRecord},
+		{"a compaction", func(t *testing.T) store {
+			fsys := vfs.NewMem()
+			s := open(t, fsys, ten, nil)
+			mustAppend(t, s, 1, 0, evs(0, 7)...)
+			del(t, s, 1, 4, logentry.StreamPosRange{Start: 0, End: 6})
+			roots := rootsOf(s)
+			mustAppend(t, s, 1, 7, evs(7, 11)...)
+			if err := s.Sync(); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+			reclaim(t, s, 4, noView)
+			reclaim(t, s, 4, noView)
+			closeStore(t, s)
+			// The compaction holds the positions 6 to 9, and the root ends
+			// at 7.
+			return store{fsys, roots, 4, filepath.Join(streamDir(1), genName(0, 1))}
+		}, firstRecord + 2*18, firstRecord + 18},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			built := c.build(t)
+			orig, err := vfs.ReadFile(built.fsys, built.path)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			// cut writes data in place of the file, cuts the store, and
+			// returns the error of Cut and the file after it.
+			cut := func(t *testing.T, data []byte) ([]byte, error) {
+				t.Helper()
+				st := c.build(t)
+				if err := st.fsys.Remove(st.path); err != nil {
+					t.Fatalf("Remove: %v", err)
+				}
+				f, err := st.fsys.Create(st.path)
+				if err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+				if _, err := f.Write(data); err != nil {
+					t.Fatalf("Write: %v", err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				cerr := stream.Cut(st.fsys, "streams", st.roots, st.lsn)
+				after, err := vfs.ReadFile(st.fsys, st.path)
+				if err != nil {
+					t.Fatalf("after Cut, ReadFile: %v", err)
+				}
+				return after, cerr
+			}
+			refused := func(t *testing.T, what string, data []byte) {
+				t.Helper()
+				after, err := cut(t, data)
+				if !errors.Is(err, diskerr.ErrDataCorrupted) || !strings.Contains(fmt.Sprint(err), filepath.Base(built.path)) {
+					t.Fatalf("with %s, Cut returned %v, want corrupted data that names the file", what, err)
+				}
+				if !slices.Equal(after, data) {
+					t.Fatalf("with %s, Cut changed the file from %x to %x", what, data, after)
+				}
+			}
+			for off := range int64(len(orig)) {
+				for bit := range 8 {
+					data := slices.Clone(orig)
+					data[off] ^= 1 << bit
+					what := fmt.Sprintf("bit %d of byte %d changed", bit, off)
+					if off < c.read {
+						refused(t, what, data)
+						continue
+					}
+					if after, err := cut(t, data); err != nil || !slices.Equal(after, orig[:c.kept]) {
+						t.Fatalf("with %s, Cut returned %v and left %x, want no error and %x", what, err, after, orig[:c.kept])
+					}
+				}
+			}
+			// A file that ends between two records lost whole records:
+			// TestCutRefusesStreamsThatLostData.
+			for size := range c.read {
+				if size < firstRecord || (size-firstRecord)%18 != 0 {
+					refused(t, fmt.Sprintf("the file cut to %d bytes", size), orig[:size])
+				}
 			}
 		})
 	}

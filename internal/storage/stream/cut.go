@@ -48,11 +48,13 @@ var ErrMissingData = errors.New("a stream does not hold the events that a sync m
 //
 // Cut fails, with ErrMissingData and diskerr.ErrDataCorrupted in the chain,
 // when a position of a stream before its end that its root does not name as
-// deleted is in no segment. A failed read, and a record with a checksum
-// that does not match before the end, have diskerr.ErrDataCorrupted, and a
-// failed write, removal, or sync has diskerr.ErrWriteFailed, as in the other
-// methods. Cut leaves the names that are not streams and segments to Open,
-// which refuses them.
+// deleted is in no segment. A failed read, and a record that Cut reads and
+// that is not whole or has a checksum that does not match, have
+// diskerr.ErrDataCorrupted, and Cut then changes no byte of that file: it
+// reads the records before the end, and of a compaction also its first
+// record at the end or after it. A failed write, removal, or sync has
+// diskerr.ErrWriteFailed, as in the other methods. Cut leaves the names
+// that are not streams and segments to Open, which refuses them.
 func Cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN) error {
 	if err := cut(fsys, dir, roots, lsn); err != nil {
 		return fmt.Errorf("cut the stream store in %s back to the roots of %d streams at LSN %d: %w", dir, len(roots), lsn, err)
@@ -341,14 +343,18 @@ func cutFile(fsys vfs.FS, path string, gen uint32, first, limit uint64, gap func
 
 // wholeRecords reads the records of the segment file f at path of size bytes
 // and of the generation gen, whose first position is first, up to limit, and
-// returns the size of the header and the records that it read, and the end
-// of the segment, as cutFile returns it. It stops at the end of the file,
-// before a part of a record, and before the record of limit or of a later
-// position, whose bytes it does not check: a crash can tear the records
-// after the root, and leave zeros where a later write passed them. It fails
-// when the header is not valid, when a record before them has a checksum
-// that does not match or a position out of order, and with the error of
-// gap.
+// returns the size of the header and the records that it keeps, and the end
+// of the segment, as cutFile returns it. It checks each record that it reads
+// before it uses its position, so that a changed byte never decides what Cut
+// removes. Of a file of generation 0, it reads only the records of the
+// positions before limit, which a sync made durable, and keeps them: a crash
+// can tear the records after the root, and leave zeros where a later write
+// passed them, so the count of the records ends them, and wholeRecords does
+// not read their bytes. A compaction syncs its file before it renames it, so
+// wholeRecords reads each of its records, and keeps those before the first
+// one at limit or after it. It fails when the header is not valid, when a
+// record that it reads is not whole, has a checksum that does not match, or
+// has a position out of order, and with the error of gap.
 func wholeRecords(f vfs.File, path string, size int64, gen uint32, first, limit uint64, gap func(lo, hi uint64) error) (int64, uint64, error) {
 	h, err := readSegmentHeader(f, size, gen)
 	if err != nil {
@@ -361,27 +367,20 @@ func wholeRecords(f vfs.File, path string, size int64, gen uint32, first, limit 
 		limit = min(limit, h.end)
 	}
 	rr := newRecordReader(f, path, size)
-	// The records of a compaction are whole, as it synced them, so their
-	// positions say where they end. The records of generation 0 after the
-	// root can be torn, so the count of the records ends them.
-	rr.stop = func(pos uint64) bool { return pos >= limit }
 	keep, next := int64(segmentHeaderSize), first
-	for {
-		var rec record
-		ok := false
-		if gen > 0 || next < limit {
-			rec, ok, err = rr.next()
-		}
+	for gen > 0 || next < limit {
+		rec, ok, err := rr.next()
 		switch {
-		case errors.Is(err, errPartialRecord), err == nil && !ok:
-			if gen == 0 {
-				return keep, next, nil
-			}
-			return keep, limit, gap(next, limit)
 		case err != nil:
 			return 0, 0, err
+		case !ok && gen == 0:
+			return keep, next, nil
+		case !ok:
+			return keep, limit, gap(next, limit)
 		case rec.pos < next || (gen == 0 && rec.pos != next):
 			return 0, 0, diskerr.Corrupted(fmt.Errorf("the record at offset %d has the position %d, and the position after the record before it is %d", rec.off, rec.pos, next))
+		case rec.pos >= limit:
+			return keep, limit, gap(next, limit)
 		}
 		if gen > 0 {
 			if err := gap(next, rec.pos); err != nil {
@@ -390,4 +389,5 @@ func wholeRecords(f vfs.File, path string, size int64, gen uint32, first, limit 
 		}
 		keep, next = rr.off, rec.pos+1
 	}
+	return keep, next, nil
 }

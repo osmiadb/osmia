@@ -235,3 +235,21 @@ func TestCheckOnlineChangesReportsAnyOtherFailureOfAPlannedRequest(t *testing.T)
 	fails.Reason = reasons.InvalidState.Reason()
 	onlineReports(t, CheckOnlineChanges(nil, []Op{fails}), "OP-1", "operation 0", "failed with INVALID_STATE")
 }
+
+// TestCheckOnlineChangesExcusesAPlannedBatchThatKeptConflicting gives
+// CheckOnlineChanges a batch of the worker of the changes that failed with
+// TX_CONFLICT, as the server fails a long batch that conflicted in each of
+// its runs with the writes of the other workers to its rows: it breaks
+// nothing, and a request after it counts no more. A planned Transaction
+// that failed with TX_CONFLICT, which its plan does not give it, breaks
+// OP-1.
+func TestCheckOnlineChangesExcusesAPlannedBatchThatKeptConflicting(t *testing.T) {
+	planned := func(id int, method string, outcome Outcome, reason string) Op {
+		return Op{ID: id, Request: &Request{Method: method, Planned: true, MinCatalogVersion: "9", Steps: []Step{{SQL: "UPDATE t SET w = NULL WHERE k = 0"}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
+	}
+	conflict := reasons.TxConflict.Reason()
+	if vs := CheckOnlineChanges(nil, []Op{planned(0, MethodExecuteTx, OK, ""), planned(1, MethodExecuteTx, Fail, conflict), planned(2, MethodExecuteTx, Fail, reasons.TypeMismatch.Reason())}); len(vs) > 0 {
+		t.Fatalf("a planned batch that kept conflicting, and a request after it: got the violations %v, want none", vs)
+	}
+	onlineReports(t, CheckOnlineChanges(nil, []Op{planned(0, MethodExecuteTx, OK, ""), planned(1, MethodTransaction, Fail, conflict)}), "OP-1", "operation 1 of the worker of the changes", "failed with TX_CONFLICT")
+}

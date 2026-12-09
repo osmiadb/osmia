@@ -160,6 +160,8 @@ func (p *parser) startsPurgeTenantType() bool {
 		afterIdx, qualified = 3, true
 	}
 	after := p.peekAt(afterIdx)
+	// The other kinds take the path after the switch.
+	//exhaustive:ignore
 	switch after.kind {
 	case tString, tBytes, tInt, tDecimal, tFloat, tParam:
 		return true

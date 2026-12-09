@@ -316,6 +316,11 @@ const (
 	streamConsumerWorkers uint64 = 1<<52 + 1
 )
 
+// streamRedriveProbe decides whether a run on a server sends the probe of
+// the REDRIVE near the limit of the writes of a transaction
+// (consumerworker.go).
+const streamRedriveProbe uint64 = 1 << 53
+
 // Rand returns the stream of random numbers with the number stream.
 func (s Seed) Rand(stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(uint64(s), stream))

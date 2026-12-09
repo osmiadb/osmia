@@ -57,6 +57,21 @@ func isShardStreamKey(key []byte) bool {
 	return false
 }
 
+// consumerShardKeyTenant returns the tenant that key names after its mark,
+// when key is a key of the state of a Consumer with the prefix of no tenant
+// that belongs to a tenant: the key of the oldest event of the DLQ of the
+// tenant, or the key of the tenant among the tenants whose SEEK goes on.
+// what names the key for a message.
+func consumerShardKeyTenant(key []byte) (tn keyspace.Tenant, what string, ok bool) {
+	if _, _, tn, err := keyspace.DecodeConsumerDLQAgeKey(key); err == nil {
+		return tn, "DLQ age", true
+	}
+	if _, tn, err := keyspace.DecodeConsumerSeekKey(key); err == nil {
+		return tn, "SEEK backfill", true
+	}
+	return keyspace.Tenant{}, "", false
+}
+
 // mergeShardLayers combines the KV, Stream, and Columnar layers across all
 // shards into a single unified Model for state-wide validation (catalog and
 // ShardMap from meta, data, streams, and columnar rows from Data Shards),
@@ -569,14 +584,14 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				}
 				return
 			}
-			if _, _, dlqTn, err := keyspace.DecodeConsumerDLQAgeKey(key); err == nil {
+			if tn, what, ok := consumerShardKeyTenant(key); ok {
 				want := shardmap.GlobalID
-				tenantID, hasTenant := dlqTn.ID()
+				tenantID, hasTenant := tn.ID()
 				if hasTenant {
 					want = sm.ShardForTenant(tenantID)
 				}
 				if shardID != want {
-					vs = append(vs, shardViolation("SH-1", "consumer_state DLQ age key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
+					vs = append(vs, shardViolation("SH-1", "consumer_state %s key %x %s is on shard %q (%s), want %q", what, key, describeTenant(hasTenant, tenantID), shardID, where, want))
 				}
 				return
 			}

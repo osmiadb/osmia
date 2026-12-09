@@ -372,6 +372,10 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	consSeekKey, err := keyspace.ConsumerSeekKey(99, keyspace.ForTenant(tn))
+	if err != nil {
+		t.Fatal(err)
+	}
 	streamEndKey := keyspace.StreamEndKey(uint64(keepID))
 	streamMetaKey := keyspace.StreamShardStatsKey(uint64(keepID))
 
@@ -413,6 +417,7 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 	honest[shardmap.GlobalID].Tables[string(consShardMetaKey)] = "x"
 	honest["shard_1"].Tables[string(consShardMetaKey)] = "x"
 	honest[rightTenantShard].Tables[string(consDLQAgeKey)] = "x"
+	honest[rightTenantShard].Tables[string(consSeekKey)] = ""
 	honest[shardmap.GlobalID].Tables[string(streamEndKey)] = "x"
 	honest[shardmap.GlobalID].Tables[string(streamMetaKey)] = "x"
 	honest[shardmap.GlobalID].Columnar[uint64(aoTbl.ID)] = []columnar.Row{{Seq: 1, Time: 100}}
@@ -467,6 +472,10 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 		l5 := baseLayers()
 		l5[shardmap.MetaID].Tables[string(consDLQAgeKey)] = "x"
 		assertSH1(t, CheckShardPlacement(l5, nil), "consumer_state DLQ age")
+
+		l6 := baseLayers()
+		l6[wrongTenantShard].Tables[string(consSeekKey)] = ""
+		assertSH1(t, CheckShardPlacement(l6, nil), "consumer_state SEEK backfill")
 	})
 
 	t.Run("stream_end and stream_meta on meta", func(t *testing.T) {

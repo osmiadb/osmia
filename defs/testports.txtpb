@@ -461,4 +461,19 @@ names {
   port: PORT_DEFECT
   description: "The pass of the transitions of the Consumers skips expiring in-flight deliveries of a Consumer whose state has not been loaded after a restart"
 }
+names {
+  name: "seek_accepts_stale_receipt"
+  port: PORT_DEFECT
+  description: "`SEEK CONSUMER` keeps the events in process of its tenant and the epoch that their receipts name, so a settlement of a receipt from before the `SEEK` still takes effect"
+}
+names {
+  name: "seek_requeues_dlq_events"
+  port: PORT_DEFECT
+  description: "`SEEK CONSUMER` gives the events in the DLQ of the Consumer again, as it gives the other events of the Stream, so they wait for a delivery with no `REDRIVE`"
+}
+names {
+  name: "redrive_keeps_redrive_count"
+  port: PORT_DEFECT
+  description: "`REDRIVE CONSUMER` moves an event back from the DLQ with the `redrive_count` that it had in the DLQ, so the count misses the `REDRIVE`"
+}
 retired: "reclaim_hold"

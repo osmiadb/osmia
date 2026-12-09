@@ -3,7 +3,9 @@ package harness
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -59,6 +61,30 @@ const (
 	// SceneStreamSegmentCompacted is a rewrite of a segment of a Stream
 	// without its deleted events, which a server process counts.
 	SceneStreamSegmentCompacted = "stream_segment_compacted"
+	// SceneSeekStaleSettleRejected is a settlement that failed with
+	// RECEIPT_INVALID, of a delivery that the entry of a SEEK of its tenant
+	// ended: the SEEK committed while the worker held the delivery.
+	SceneSeekStaleSettleRejected = "consumer_seek_stale_settle_rejected"
+	// SceneRedriveWhileDelivering is a REDRIVE that moved events back from
+	// a DLQ while its Consumer had an event in delivery.
+	SceneRedriveWhileDelivering = "consumer_redrive_while_delivering"
+	// SceneRedriveRepeatedWithLimit is a REDRIVE that failed with
+	// TX_TOO_LARGE in a transaction near the limit of its writes, after
+	// which REDRIVEs with a LIMIT, one after another, moved the events of the
+	// DLQ until one moved none.
+	SceneRedriveRepeatedWithLimit = "consumer_redrive_repeated_with_limit"
+	// SceneDLQCLIInterrupted is a run of osmia dlq redrive whose summary had
+	// two tenants or more, that got an interrupt after its first chunk, which
+	// REDRIVEd events, committed, and that sent no other chunk and ended with
+	// the exit code 1, and a run of the command after it that ended with the
+	// exit code 0 (dlqcli.go).
+	SceneDLQCLIInterrupted = "consumer_dlq_cli_interrupted"
+	// SceneSeekBackfilled is a SEEK whose entry gave a part of the events
+	// that it gives, and whose backfill gave others in later entries and
+	// ended: an entry that is not a SEEK of the tenant and keeps the counts
+	// of the tenant deleted the key of the tenant among the tenants whose
+	// SEEK goes on.
+	SceneSeekBackfilled = "consumer_seek_backfilled"
 )
 
 // ConsumerSceneNames are the scenes of the Consumers. A run of many faults
@@ -67,6 +93,8 @@ var ConsumerSceneNames = []string{
 	SceneRedeliveredAfterExpiry, SceneStaleSettleRejected, SceneSettleAborted, SceneDLQMaxDeliver, SceneKillAfterDelivery,
 	SceneConsumeCut, SceneDLQLimitDeleted, SceneAlterWhileDelivering, SceneTenantFlood, SceneTenantAtMaxInflight,
 	SceneOrderingKeyBlockedByNak, SceneOrderingKeyResumedAfterDLQ, SceneTenantAndNoTenant, SceneStreamSegmentCompacted,
+	SceneSeekStaleSettleRejected, SceneRedriveWhileDelivering, SceneRedriveRepeatedWithLimit, SceneDLQCLIInterrupted,
+	SceneSeekBackfilled,
 }
 
 // floodPending is the number of the events that a tenant has waiting for
@@ -102,7 +130,7 @@ func (c *txChecker) countAlterScene(i int) {
 // countGroupScenes counts the scenes of the deliveries of the entry on the
 // shard: the deliveries delivered to each tenant, and the first deliveries
 // firsts.
-func (c *txChecker) countGroupScenes(shard string, delivered map[cgroup]int, firsts map[cgroup][]cval) {
+func (c *txChecker) countGroupScenes(shard string, delivered map[cgroup]int, firsts map[cgroup][]firstDelivery) {
 	cc := c.consumers
 	s := cc.shards[shard]
 	for g := range delivered {
@@ -117,6 +145,23 @@ func (c *txChecker) countGroupScenes(shard string, delivered map[cgroup]int, fir
 		st := s.groups[g]
 		if d := cc.def(g.consumer); g.tenant.HasTenant() && d != nil && uint64(len(st.inflight)) == d.MaxInflightPerTenant && len(st.pending) > 0 {
 			cc.scenes[SceneTenantAtMaxInflight]++
+		}
+	}
+}
+
+// countSeekBackfillScene counts SceneSeekBackfilled for each tenant of
+// seekLeft, whose key among the tenants whose SEEK goes on the entry of stmts
+// on the shard s deleted or wrote, when the entry ended the backfill of the
+// last SEEK of the tenant after that backfill gave events.
+func (c *txChecker) countSeekBackfillScene(s *cshard, stmts entryDLQStmts, seekLeft map[cgroup]bool) {
+	cc := c.consumers
+	for g := range seekLeft {
+		key, err := keyspace.ConsumerSeekKey(g.consumer, g.tenant)
+		if err != nil || s.kv[string(key)] != nil || has(stmts.seeks, g) || !s.hasStats(g) {
+			continue
+		}
+		if owed := cc.owed[g]; owed != nil && owed.later > 0 {
+			cc.scenes[SceneSeekBackfilled]++
 		}
 	}
 }
@@ -180,7 +225,7 @@ type orderingScope struct {
 func (c *txChecker) countConsumerScenes() {
 	cc := c.consumers
 	s := cc.scenes
-	for _, name := range []string{SceneStaleSettleRejected, SceneSettleAborted, SceneConsumeCut, SceneTenantAndNoTenant} {
+	for _, name := range []string{SceneStaleSettleRejected, SceneSettleAborted, SceneConsumeCut, SceneTenantAndNoTenant, SceneSeekStaleSettleRejected} {
 		s[name] += 0
 	}
 	stale := func(receipt string) bool {
@@ -191,6 +236,28 @@ func (c *txChecker) countConsumerScenes() {
 		_, ok = cc.expired[d]
 		return ok
 	}
+	seekStale := func(receipt string) bool {
+		d, ok := deliveryOf(receipt)
+		if !ok {
+			return false
+		}
+		_, ok = cc.seekEnded[d]
+		return ok
+	}
+	receiptsOf := func(op Op) []string {
+		var out []string
+		for _, st := range op.Request.Steps {
+			for _, v := range st.Params {
+				if v.String != nil {
+					out = append(out, *v.String)
+				}
+			}
+		}
+		for _, st := range op.Request.Settlements {
+			out = append(out, st.Receipt)
+		}
+		return out
+	}
 	for i, op := range c.ops {
 		acts := cc.batchActs[i]
 		if len(acts) == 0 {
@@ -198,10 +265,11 @@ func (c *txChecker) countConsumerScenes() {
 		}
 		switch {
 		case op.Outcome == Fail && isReceiptInvalid(op.Reason):
-			if slices.ContainsFunc(op.Request.Steps, func(st Step) bool {
-				return slices.ContainsFunc(st.Params, func(v Value) bool { return v.String != nil && stale(*v.String) })
-			}) || slices.ContainsFunc(op.Request.Settlements, func(st Settlement) bool { return stale(st.Receipt) }) {
+			if slices.ContainsFunc(receiptsOf(op), stale) {
 				s[SceneStaleSettleRejected]++
+			}
+			if slices.ContainsFunc(receiptsOf(op), seekStale) {
+				s[SceneSeekStaleSettleRejected]++
 			}
 		case op.Outcome == Fail, op.Finish == FinishRollback:
 			s[SceneSettleAborted]++
@@ -214,6 +282,9 @@ func (c *txChecker) countConsumerScenes() {
 			for j, a := range rc.Settle.Actions {
 				if j < len(rc.Settle.Reasons) && isReceiptInvalid(rc.Settle.Reasons[j]) && stale(a.Receipt) {
 					s[SceneStaleSettleRejected]++
+				}
+				if j < len(rc.Settle.Reasons) && isReceiptInvalid(rc.Settle.Reasons[j]) && seekStale(a.Receipt) {
+					s[SceneSeekStaleSettleRejected]++
 				}
 			}
 		case ConsumeDisconnect:
@@ -232,7 +303,44 @@ func (c *txChecker) countConsumerScenes() {
 			mixed[k] = m
 		}
 	}
+	s[SceneRedriveRepeatedWithLimit] += c.redriveDrains()
 	c.scenes.Add(s)
+}
+
+// redriveDrains returns the number of the probes of the REDRIVE near the
+// limit of the writes of a transaction (consumerworker.go) that failed with
+// TX_TOO_LARGE, after which the REDRIVEs with a LIMIT of the same worker in
+// the same life and tenant moved events until one committed with no event.
+func (c *txChecker) redriveDrains() uint64 {
+	var n uint64
+	for k, op := range c.ops {
+		if op.Request == nil || !op.Request.RedriveProbe || op.Outcome != Fail || op.Reason != reasons.TxTooLarge.Reason() || op.ErrorLimit != "writes" {
+			continue
+		}
+		moved := false
+		for j := k + 1; j < len(c.ops); j++ {
+			next := c.ops[j]
+			if next.Worker != op.Worker || next.Request == nil || next.Request.Life != op.Request.Life || next.Request.Tenant != op.Request.Tenant || len(c.statements[j]) == 0 {
+				continue
+			}
+			r, ok := c.statements[j][0].(*syntax.RedriveConsumer)
+			if !ok || r.Limit == nil {
+				break
+			}
+			if next.Outcome != OK || next.Response == nil || len(next.Response.Results) == 0 {
+				continue
+			}
+			if next.Response.Results[0].Count > 0 {
+				moved = true
+				continue
+			}
+			if moved {
+				n++
+			}
+			break
+		}
+	}
+	return n
 }
 
 // countLifeConsumerScenes counts the scenes of the Consumers that the kills

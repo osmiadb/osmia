@@ -36,7 +36,24 @@ import (
 //     the workers of c_fan TERM, so that its DLQ passes its
 //     dead_letter_max_size,
 //   - an ALTER CONSUMER in the middle of the requests of a worker, while
-//     the Consumers deliver.
+//     the Consumers deliver,
+//   - a batch of a tenant of the load that emits termBurst events of
+//     cw.term, which the workers of c_fan TERM, so that the DLQ of the tenant
+//     holds enough events for the REDRIVE near the limit of the writes of a
+//     transaction (consumerworker.go),
+//   - seekOps SEEKs of c_fan, each with the delete of the effects of c_fan
+//     of its tenant in the same transaction, as a projection is rebuilt:
+//     TO EARLIEST, TO LATEST, TO TIMESTAMP a few milliseconds before NOW(),
+//     or TO SEQ a small number,
+//   - redriveOps REDRIVEs of c_fan or c_work, some with a WHERE on the type
+//     or the reason of the events and some with a LIMIT,
+//   - dlqDeleteOps deletes from the DLQ of c_fan of the tenant of the burst,
+//     some with a LIMIT, after the burst in its worker, each followed by a
+//     SEEK TO EARLIEST or TO SEQ 1 of c_fan of the tenant, which gives the
+//     events that the delete took again.
+//
+// The SEEKs, the REDRIVEs, and the deletes from a DLQ go after the first
+// third of the requests of their workers, when the DLQs hold events.
 //
 // The workers of the Consumers (consumerworker.go) attach to the Consumers
 // with Consume while the workers of the load run, and settle what they get.
@@ -65,6 +82,9 @@ const (
 	cwIdleName    = "c_idle"
 	cwTable       = "cw_done"
 	cwTenantTable = "cw_tdone"
+	// cwPadTable is the table of the writes of the REDRIVE near the limit of
+	// the writes of a transaction, which no batch commits.
+	cwPadTable = "cw_pad"
 )
 
 // consumerSpec is a Consumer of the load: its name, its Stream, the
@@ -161,6 +181,7 @@ func consumerCreateSteps() []Step {
 	return append(out,
 		Step{SQL: "CREATE TABLE " + cwTable + " (k STRING, PRIMARY KEY (k))"},
 		Step{SQL: "CREATE TABLE " + cwTenantTable + " (g STRING, k STRING, TENANT KEY (g), PRIMARY KEY (k))"},
+		Step{SQL: "CREATE TABLE " + cwPadTable + " (g STRING, id INT64, v BYTES, TENANT KEY (g), PRIMARY KEY (id))"},
 	)
 }
 
@@ -185,7 +206,10 @@ var consumerTypes = []string{cwJobType, cwJobType, cwPaidType, cwNakType, cwTerm
 // the number of the events of the flood, keyedEvents the number of the
 // events of one ordering key of each tenant, and bigEvents the number of the
 // events of almost 1 MiB, of bigPayload bytes each, which pass the
-// dead_letter_max_size of c_fan together.
+// dead_letter_max_size of c_fan together. termBurst is the number of the
+// events of cw.term of the burst, and seekOps, redriveOps, and dlqDeleteOps
+// the numbers of the SEEKs to a random place, the REDRIVEs, and the deletes
+// from a DLQ of a load.
 const (
 	consumerOpOneIn       = 32
 	consumerTruncateOneIn = 25
@@ -193,6 +217,10 @@ const (
 	keyedEvents           = 3
 	bigEvents             = 2
 	bigPayload            = 530 << 10
+	termBurst             = 8
+	seekOps               = 2
+	redriveOps            = 2
+	dlqDeleteOps          = 1
 )
 
 // consumerOp returns a request on the Streams of the Consumers, with the
@@ -287,6 +315,114 @@ func (p *planner) addConsumerOps(rng *rand.Rand, l *txLoad) {
 	alter := consumerAlters[rng.IntN(len(consumerAlters))]
 	w = &l.workers[rng.IntN(len(l.workers))]
 	w.ops = slices.Insert(w.ops, len(w.ops)/2, p.ddlOp([]Step{{SQL: alter.sql}}))
+
+	burst := &l.workers[rng.IntN(len(l.workers))]
+	burstAt := rng.IntN(len(burst.ops)/2 + 1)
+	burstTenant := p.tenants[rng.IntN(len(p.tenants))]
+	burst.ops = slices.Insert(burst.ops, burstAt, p.eventsOf(burstTenant, cwFanStream, cwTermType, termBurst, 8, ""))
+	var dlqOps []txOp
+	for range seekOps {
+		dlqOps = append(dlqOps, p.seekOp(rng))
+	}
+	for range redriveOps {
+		dlqOps = append(dlqOps, p.redriveOp(rng))
+	}
+	for _, op := range dlqOps {
+		w = &l.workers[rng.IntN(len(l.workers))]
+		w.ops = slices.Insert(w.ops, len(w.ops)/3+rng.IntN(len(w.ops)-len(w.ops)/3+1), op)
+	}
+	for range dlqDeleteOps {
+		rest := len(burst.ops) - burstAt - 1
+		at := burstAt + 1 + rest/2 + rng.IntN(rest-rest/2+1)
+		burst.ops = slices.Insert(burst.ops, at, p.dlqDeleteOp(rng, burstTenant))
+		target := "EARLIEST"
+		if rng.IntN(2) == 0 {
+			target = "SEQ 1"
+		}
+		burst.ops = slices.Insert(burst.ops, at+1+rng.IntN(len(burst.ops)-at), p.seekOpTo(burstTenant, target))
+	}
+}
+
+// dlqTenant returns the tenant of a SEEK, a REDRIVE, or a delete from a DLQ
+// of the load, with the random numbers of rng: no tenant in about one in
+// four, and else a tenant of the load.
+func (p *planner) dlqTenant(rng *rand.Rand) string {
+	if rng.IntN(4) == 0 {
+		return ""
+	}
+	return p.tenants[rng.IntN(len(p.tenants))]
+}
+
+// seekOp returns a batch that deletes the effects of c_fan of its tenant,
+// and SEEKs c_fan for the tenant, with the random numbers of rng.
+func (p *planner) seekOp(rng *rand.Rand) txOp {
+	var target string
+	switch k := rng.IntN(8); {
+	case k < 3:
+		target = "EARLIEST"
+	case k < 4:
+		target = "LATEST"
+	case k < 6:
+		target = fmt.Sprintf("TIMESTAMP NOW() - INTERVAL '%d milliseconds'", 5+rng.IntN(60))
+	default:
+		target = fmt.Sprintf("SEQ %d", 1+rng.IntN(3))
+	}
+	return p.seekOpTo(p.dlqTenant(rng), target)
+}
+
+// seekOpTo returns a batch of the tenant tn that deletes the effects of
+// c_fan of the tenant, and SEEKs c_fan TO target.
+func (p *planner) seekOpTo(tn, target string) txOp {
+	table := cwTable
+	if tn != "" {
+		table = cwTenantTable
+	}
+	from, to := effectKeySpan(cwFanName)
+	reset := Step{SQL: "DELETE FROM " + table + " WHERE k >= ? AND k < ?", Params: []Value{StringValue(from), StringValue(to)}}
+	seek := Step{SQL: "SEEK CONSUMER " + cwFanName + " TO " + target}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{reset, seek})}
+}
+
+// redriveOp returns a batch that REDRIVEs c_fan, or c_work in about one in
+// four, with the random numbers of rng: with a WHERE on the type or the
+// reason of the events in some, and with a LIMIT in some.
+func (p *planner) redriveOp(rng *rand.Rand) txOp {
+	tn := p.dlqTenant(rng)
+	consumer := cwFanName
+	if rng.IntN(4) == 0 {
+		consumer = cwWorkName
+	}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "REDRIVE CONSUMER " + consumer + dlqSelection(rng)}})}
+}
+
+// dlqDeleteOp returns a batch of the tenant tn that deletes events from the
+// DLQ of c_fan, with no WHERE, so that it takes events of a DLQ that holds
+// some, and a LIMIT of 1 to 3 in about one in two, with the random numbers of
+// rng.
+func (p *planner) dlqDeleteOp(rng *rand.Rand, tn string) txOp {
+	sql := "DELETE FROM dead_letters(" + cwFanName + ")"
+	if rng.IntN(2) == 0 {
+		sql += fmt.Sprintf(" LIMIT %d", 1+rng.IntN(3))
+	}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: sql}})}
+}
+
+// dlqSelection returns the WHERE and the LIMIT of a REDRIVE of the load,
+// with the random numbers of rng: a condition on the type or the reason of
+// the events in about one in two, and a LIMIT of 1 to 3 in about one in two.
+// dlqSelectionOf reads them.
+func dlqSelection(rng *rand.Rand) string {
+	var out string
+	switch rng.IntN(4) {
+	case 0:
+		out = " WHERE type = '" + []string{cwTermType, cwNakType, cwJobType}[rng.IntN(3)] + "'"
+	case 1:
+		out = " WHERE dead_letter_reason = '" + []string{"TERM", "MAX_DELIVER"}[rng.IntN(2)] + "'"
+	}
+	if rng.IntN(2) == 0 {
+		out += fmt.Sprintf(" LIMIT %d", 1+rng.IntN(3))
+	}
+	return out
 }
 
 // consumerFinalReads returns the Queries that read the tables of the
@@ -321,6 +457,12 @@ func isConsumerStreamName(name string) bool {
 // number n of the event id.
 func effectKey(consumer, id string, n uint64) string {
 	return fmt.Sprintf("%s/%s/%d", consumer, id, n)
+}
+
+// effectKeySpan returns the range of the keys of the rows of the effects of
+// the Consumer consumer: from from up to to.
+func effectKeySpan(consumer string) (from, to string) {
+	return consumer + "/", consumer + "0"
 }
 
 // parseEffectKey returns the Consumer and the event ID of the key of a row

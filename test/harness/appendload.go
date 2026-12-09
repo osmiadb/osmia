@@ -453,14 +453,16 @@ func errorInfoOf(ce *connect.Error) (string, map[string]string, error) {
 	return "", nil, nil
 }
 
-// appendProbeEnd returns the end of the operation of a request that expects
-// a failure, when it ended with that failure: a batch with a bad row that
-// failed with CHECK_VIOLATION or TYPE_MISMATCH, which keeps the metadata
-// appendIndex and rowIndex, and a Query of percentile that failed with
-// SIZE_LIMIT_EXCEEDED and limit=statement_memory. ok is false for another
-// end, which the checks then compare with what the request expects.
-func appendProbeEnd(sendErr error, cut bool, req *Request) (end Event, ok bool, err error) {
-	if req.BadRow == nil && !req.PercentileProbe {
+// expectedFailureEnd returns the end of the operation of a request that
+// expects a failure, when it ended with that failure: a batch with a bad row
+// that failed with CHECK_VIOLATION or TYPE_MISMATCH, which keeps the
+// metadata appendIndex and rowIndex, a Query of percentile that failed with
+// SIZE_LIMIT_EXCEEDED and limit=statement_memory, and a batch of a REDRIVE
+// near the limit of the writes that failed with TX_TOO_LARGE and
+// limit=writes. ok is false for another end, which the checks then compare
+// with what the request expects.
+func expectedFailureEnd(sendErr error, cut bool, req *Request) (end Event, ok bool, err error) {
+	if req.BadRow == nil && !req.PercentileProbe && !req.RedriveProbe {
 		return Event{}, false, nil
 	}
 	ce, isConnect := errors.AsType[*connect.Error](sendErr)
@@ -476,7 +478,8 @@ func appendProbeEnd(sendErr error, cut bool, req *Request) (end Event, ok bool, 
 	case req.BadRow != nil && (reason == reasons.CheckViolation.Reason() || reason == reasons.TypeMismatch.Reason()):
 		end.AppendIndex, end.RowIndex = md["appendIndex"], md["rowIndex"]
 		return end, true, nil
-	case req.PercentileProbe && reason == reasons.SizeLimitExceeded.Reason() && md["limit"] == "statement_memory":
+	case req.PercentileProbe && reason == reasons.SizeLimitExceeded.Reason() && md["limit"] == "statement_memory",
+		req.RedriveProbe && reason == reasons.TxTooLarge.Reason() && md["limit"] == "writes":
 		end.ErrorLimit = md["limit"]
 		return end, true, nil
 	}

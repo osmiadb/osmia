@@ -207,6 +207,9 @@ func (b *ruleBatch) read(tn string, step Step) {
 			b.generated = b.generated || s.Table.Name.Name == apTable && a.Column.Name == "n"
 		}
 	case *syntax.Delete:
+		if s.Table == nil {
+			return
+		}
 		name := s.Table.Name.Name
 		w, ok := s.Where.(*syntax.Binary)
 		if (name != npTable && name != apTable) || !ok || w.Op != syntax.OpEq {

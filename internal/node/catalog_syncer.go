@@ -745,6 +745,9 @@ func (m *metaAdjudicator) StopWaiting() []context.Context { return m.adj.StopWai
 func (m *metaAdjudicator) Stopped() <-chan struct{}       { return m.adj.Stopped() }
 func (m *metaAdjudicator) LeaderTime() time.Time          { return m.adj.LeaderTime() }
 func (m *metaAdjudicator) NewV7() uuid.UUID               { return m.adj.NewV7() }
+func (m *metaAdjudicator) SharedProposedLSN(ctx context.Context) (logentry.LSN, error) {
+	return m.adj.SharedProposedLSN(ctx)
+}
 
 type metaAlone struct {
 	alone   *adjudicator.Alone

@@ -35,6 +35,26 @@
 // sequence numbers of the rows of the Append-Only tables, and gives the rows
 // of each append their numbers when it decides the commit.
 //
+// # SHARED tables
+//
+// The Adjudicator of a Data Shard also checks the reads of SHARED tables,
+// which a request read on a snapshot of Shard 0: the node gives it the
+// history of the writes of the entries that Shard 0 applied, and a request
+// with SharedReads aborts when an entry of Shard 0 after its snapshot of
+// Shard 0 wrote into a range that it read. So a request whose SharedReads
+// pass the check read no SHARED row before a write of Shard 0 that was in
+// the history then.
+//
+// A request that reads both SHARED tables and the Data Shard pins its
+// snapshot of Shard 0 first. Its snapshot of the Data Shard must then hold
+// each entry whose SharedReads passed the check before the write of Shard 0
+// that it reads, or it reads that write and misses an entry that came before
+// it. SharedProposedLSN gives the LSN of the last such entry: the request
+// reads the Data Shard at it or after it. A request holds the token of
+// shared from the check of its SharedReads until it appended its entry, and
+// SharedProposedLSN takes the token too, so it waits for each request whose
+// check passed before it.
+//
 // # Streams
 //
 // The Adjudicator also decides the operations on the Streams of a request:
@@ -422,6 +442,14 @@ type Adjudicator struct {
 	// sharedHistory is the local Shard 0 CommitHistory for validating
 	// req.SharedReads on Data Shard write commits, or nil on Meta/Shard 0.
 	sharedHistory *CommitHistory
+	// shared holds one token. A commit whose request has SharedReads holds
+	// it from the check of its SharedReads until it appended its entry or
+	// ended without one. SharedProposedLSN takes it to read sharedProposed.
+	shared chan struct{}
+	// sharedProposed is the LSN of the last entry that the Adjudicator
+	// appended for a request whose SharedReads passed the check, or 0 when
+	// it appended none. Only the holder of the token of shared uses it.
+	sharedProposed logentry.LSN
 	// catalog is the catalog version of the last entry of the term that
 	// changed the catalog, or 0 when none did. Only the holder of the token of
 	// serial uses it. catalogLSN is the LSN of that entry on this Adjudicator's
@@ -494,23 +522,24 @@ func Start(c Config) *Adjudicator {
 		streamMax = c.MaxStreamCacheBytes
 	}
 	a := &Adjudicator{
-		journal:   c.Journal,
-		closed:    c.Closed,
-		clock:     lc,
-		metrics:   c.Metrics,
+		journal:       c.Journal,
+		closed:        c.Closed,
+		clock:         lc,
+		metrics:       c.Metrics,
 		serial:        make(chan struct{}, 1),
 		appended:      c.Floor,
 		sharedHistory: c.SharedHistory,
+		shared:        make(chan struct{}, 1),
 		catalog:       c.CatalogVersion,
-		history:   history{floor: c.Floor, max: histMax},
-		ids:       objectIDs{highest: c.ObjectIDs},
-		counters:  counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
-		bitmaps:   newBitmapCache(c.Floor, bmMax),
-		seqs:      newSeqCache(c.Floor, seqMax),
-		streams:   newStreamCache(c.Floor, streamMax),
-		readChunk: c.ReadChunk,
-		readRange: c.ReadRange,
-		waits:     newWaits(),
+		history:       history{floor: c.Floor, max: histMax},
+		ids:           objectIDs{highest: c.ObjectIDs},
+		counters:      counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
+		bitmaps:       newBitmapCache(c.Floor, bmMax),
+		seqs:          newSeqCache(c.Floor, seqMax),
+		streams:       newStreamCache(c.Floor, streamMax),
+		readChunk:     c.ReadChunk,
+		readRange:     c.ReadRange,
+		waits:         newWaits(),
 	}
 	a.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
@@ -563,18 +592,42 @@ func (a *Adjudicator) CatalogLSN() logentry.LSN { return logentry.LSN(a.catalogL
 func (a *Adjudicator) AppendedLSN() logentry.LSN { return logentry.LSN(a.appendedAtomic.Load()) }
 
 // lock takes the token of serial. It fails when ctx ends first.
-func (a *Adjudicator) lock(ctx context.Context) error {
+func (a *Adjudicator) lock(ctx context.Context) error { return takeToken(ctx, a.serial) }
+
+// unlock gives back the token of serial.
+func (a *Adjudicator) unlock() { <-a.serial }
+
+// takeToken takes the one token of the channel token. It fails when ctx ends
+// first.
+func takeToken(ctx context.Context, token chan struct{}) error {
 	//detcheck:allow serializes concurrent callers entering the adjudicator and honors caller context cancellation
 	select {
-	case a.serial <- struct{}{}:
+	case token <- struct{}{}:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-// unlock gives back the token of serial.
-func (a *Adjudicator) unlock() { <-a.serial }
+// readsShared reports whether the Adjudicator checks SharedReads of req.
+func (a *Adjudicator) readsShared(req commitrequest.Request) bool {
+	return a.sharedHistory != nil && len(req.SharedReads) > 0
+}
+
+// SharedProposedLSN returns the LSN of the last entry that the Adjudicator
+// appended for a request whose SharedReads passed the check, or 0 when it
+// appended none. A request whose SharedReads pass the check holds the token
+// of shared until it appended its entry, so SharedProposedLSN waits for it,
+// and the LSN covers each such request whose check ended before the call.
+// It fails when ctx ends first.
+func (a *Adjudicator) SharedProposedLSN(ctx context.Context) (logentry.LSN, error) {
+	if err := takeToken(ctx, a.shared); err != nil {
+		return 0, err
+	}
+	lsn := a.sharedProposed
+	<-a.shared
+	return lsn, nil
+}
 
 // Commit decides the request req, and answers it. When the answer is
 // Committed and req has mutations, the Journal committed the entry. The
@@ -662,45 +715,50 @@ func (r *Alone) Commit(ctx context.Context, req commitrequest.Request) (commitre
 	if r.ended {
 		return commitrequest.Answer{}, errors.New("the run alone ended before its commit, so the request did not run")
 	}
+	ans, err := r.decide(ctx, req)
+	r.End()
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
+	return r.a.await(ctx, ans), nil
+}
+
+// decide decides the request req of the run alone, and appends its entry
+// when it commits.
+func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	if err := checkMarks(req.Marks); err != nil {
-		r.End()
 		return commitrequest.Answer{}, err
 	}
 	if err := checkBitmapEdits(req.BitmapEdits, r.a.readChunk); err != nil {
-		r.End()
 		return commitrequest.Answer{}, err
 	}
 	if err := checkColumnarAppends(req.ColumnarAppends, r.a.readChunk); err != nil {
-		r.End()
 		return commitrequest.Answer{}, err
 	}
 	streams := referencedStreams(req)
 	if err := checkStreamOps(req, streams, r.a.readChunk, r.a.readRange); err != nil {
-		r.End()
 		return commitrequest.Answer{}, err
+	}
+	if r.a.readsShared(req) {
+		if err := takeToken(ctx, r.a.shared); err != nil {
+			return commitrequest.Answer{}, err
+		}
+		defer func() { <-r.a.shared }()
 	}
 	// The reads of the run are checked once, against the entries before
 	// the run: each entry after them is a promotion of this commit.
 	if ans, ok := r.a.conflict(req); ok {
-		r.End()
 		return ans, nil
 	}
 	pre := preloaded{streams: initialWants(req, streams)}
 	for {
 		if err := r.a.preload(ctx, req, &pre); err != nil {
-			r.End()
 			return commitrequest.Answer{}, err
 		}
 		ans, retry, err := r.a.decide(ctx, req, &pre, true)
-		if err != nil {
-			r.End()
-			return commitrequest.Answer{}, err
+		if err != nil || !retry {
+			return ans, err
 		}
-		if retry {
-			continue
-		}
-		r.End()
-		return r.a.await(ctx, ans), nil
 	}
 }
 
@@ -762,7 +820,10 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 // references whose visible_at is at or before the leader time of req, in
 // entries of their own, as promoteDue does. Then it checks the reads of req
 // against the history, unless checked is true: a run alone checks them
-// before, as conflict does.
+// before, as conflict does. When req has SharedReads, decide holds the token
+// of shared from that check until it returns, and the caller holds it when
+// checked is true. So the entry of req is in sharedProposed before
+// SharedProposedLSN can read it.
 //
 // A request aborts when the history cannot tell what an entry after its
 // snapshot wrote, or when such an entry wrote into a range that it read. The
@@ -783,6 +844,12 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, retry, err
 	}
 	if !checked {
+		if a.readsShared(req) {
+			if err := takeToken(ctx, a.shared); err != nil {
+				return commitrequest.Answer{}, false, err
+			}
+			defer func() { <-a.shared }()
+		}
 		if ans, ok := a.conflict(req); ok {
 			return ans, false, nil
 		}
@@ -841,6 +908,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	lsn, err := a.append(ctx, now, req.CatalogVersion, mutations)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
+	}
+	if a.readsShared(req) {
+		a.sharedProposed = lsn
 	}
 	a.counters.appended(lsn, filled, req.Mutations)
 	a.bitmaps.commit(lsn, req.Mutations, updates)

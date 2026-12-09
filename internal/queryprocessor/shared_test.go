@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -131,33 +132,70 @@ func execLocalDDL(t *testing.T, p *Processor, steps ...Step) {
 
 func startTwoShardHarness(t *testing.T, wrapTenantAdj func(*adjudicator.Adjudicator) Adjudicator) (*Processor, *Processor, *twoShardRouter) {
 	t.Helper()
+	return startTwoShards(t, twoShards{wrapTenantAdj: wrapTenantAdj})
+}
+
+// twoShards is the setup of the tenant shard shard_1 of startTwoShards.
+type twoShards struct {
+	// wrapTenantAdj, when it is not nil, wraps the Adjudicator of shard_1.
+	wrapTenantAdj func(*adjudicator.Adjudicator) Adjudicator
+	// tenantLog, when it is not nil, is the Journal of shard_1: the harness
+	// puts it over the Journal in memory of shard_1, and runs the Log Layer
+	// of shard_1 through it.
+	tenantLog *holdLog
+	// tenantWait, when it is not nil, runs before each wait of the Query
+	// Processor of shard_1 for its State Machine, with the LSN of the wait.
+	tenantWait func(logentry.LSN)
+}
+
+// startTwoShards starts the Query Processors of Shard 0 and of the tenant
+// shard shard_1 with the setup c. The Adjudicator of shard_1 checks the
+// SHARED reads against a history of the writes of Shard 0 that stays empty,
+// so a SHARED read of the tests conflicts with no write of Shard 0.
+func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShardRouter) {
+	t.Helper()
 	clk := clock.NewVirtual(&fixedClock{t0})
 	router := &twoShardRouter{}
 
-	makeShard := func(id string, wrap func(*adjudicator.Adjudicator) Adjudicator) *Processor {
-		e := newEnv(t, true)
+	makeShard := func(id string, c twoShards, shared *adjudicator.CommitHistory) *Processor {
+		var e *env
+		var log journal.Log
+		if c.tenantLog != nil {
+			e = newEnv(t, false)
+			c.tenantLog.Log = e.log
+			e.run = journaltest.Start(t.Context(), c.tenantLog, e.machine)
+			log = c.tenantLog
+		} else {
+			e = newEnv(t, true)
+			log = e.log
+		}
 		state := stateViews{e.machine.Views()}
 		highest, err := HighestObjectID(state)
 		if err != nil {
 			t.Fatalf("HighestObjectID(%s): %v", id, err)
 		}
 		rawAdj := adjudicator.Start(adjudicator.Config{
-			Journal:    e.log,
-			Closed:     journal.ErrClosed,
-			Clock:      clk,
-			LeaderTime: e.machine.Views().LeaderTime(),
-			Floor:      e.log.CommittedLSN(),
-			ObjectIDs:  highest,
-			ReadChunk:  ReadChunk(state),
-			ReadRange:  readRange(state),
+			Journal:       log,
+			Closed:        journal.ErrClosed,
+			Clock:         clk,
+			LeaderTime:    e.machine.Views().LeaderTime(),
+			Floor:         log.CommittedLSN(),
+			ObjectIDs:     highest,
+			ReadChunk:     ReadChunk(state),
+			ReadRange:     readRange(state),
+			SharedHistory: shared,
 		})
 		var adj Adjudicator = &testAdjudicator{Adjudicator: rawAdj}
-		if wrap != nil {
-			adj = wrap(rawAdj)
+		if c.wrapTenantAdj != nil {
+			adj = c.wrapTenantAdj(rawAdj)
+		}
+		var storage Storage = state
+		if c.tenantWait != nil {
+			storage = waitHook{Storage: state, before: c.tenantWait}
 		}
 		proc, err := Start(t.Context(), Config{
-			Storage:     state,
-			Journal:     e.log,
+			Storage:     storage,
+			Journal:     log,
 			Adjudicator: adj,
 			Clock:       clk,
 			Router:      router,
@@ -170,8 +208,8 @@ func startTwoShardHarness(t *testing.T, wrapTenantAdj func(*adjudicator.Adjudica
 		return proc
 	}
 
-	gProc := makeShard(shardmap.GlobalID, nil)
-	tProc := makeShard("shard_1", wrapTenantAdj)
+	gProc := makeShard(shardmap.GlobalID, twoShards{}, nil)
+	tProc := makeShard("shard_1", c, adjudicator.NewCommitHistory(0))
 	router.global = twoShardEntry{id: shardmap.GlobalID, proc: gProc}
 	router.tenant = twoShardEntry{id: "shard_1", proc: tProc}
 

@@ -65,6 +65,15 @@
 // which reads a chunk under the lock of the view, and waits while the query
 // passes the rows on.
 //
+// A request of a tenant on a Data Shard reads the SHARED tables on a snapshot
+// of Shard 0. It pins that snapshot first, and then the snapshot of the Data
+// Shard: at or after the last committed entry, and the last entry whose
+// reads of SHARED tables passed the check of the Adjudicator, both as they
+// are after the snapshot of Shard 0. A tenant write that read a SHARED row
+// before a write of Shard 0 comes before that write, so a request that reads
+// the write of Shard 0 reads the tenant write too. A request that reads no
+// SHARED table pins no snapshot of Shard 0.
+//
 // A CROSS TENANT read-only Query (tenant == "") runs over MultiView, which
 // opens linearizable snapshots in parallel across only the shards needed by
 // the bound query (Meta for the catalog, Shard 0 for shared tables, and the
@@ -206,6 +215,11 @@ type Adjudicator interface {
 	// than every UUID that NewV7 returned before, and every UUID that a
 	// committed transaction of an earlier term wrote.
 	NewV7() uuid.UUID
+	// SharedProposedLSN returns the LSN of the last entry that the
+	// Adjudicator appended for a commit whose reads of SHARED tables passed
+	// the check, or 0. It covers each such commit whose check passed before
+	// the call. It fails when ctx ends first.
+	SharedProposedLSN(ctx context.Context) (logentry.LSN, error)
 }
 
 // Alone is a run alone.
@@ -481,9 +495,15 @@ func (p *Processor) openShard0Snapshot(ctx context.Context) (*snapshot, error) {
 	}, nil
 }
 
-// alignSharedSnapshot pins a Shard 0 snapshot whose catalog_version matches s
-// when need(s) returns true, respecting min_catalog_version and catching up
-// whichever shard lags. When need(s) returns false, Shard 0 is never touched.
+// alignSharedSnapshot returns the snapshots of a request on a tenant Data
+// Shard that s pinned: the snapshot of the Data Shard, and the snapshot of
+// Shard 0 when need(s) returns true. When need(s) returns false, Shard 0 is
+// never touched, and it returns s. Otherwise it pins the snapshot of Shard 0
+// first, and then the snapshot of the Data Shard with afterShared, with the
+// catalog_version of the snapshot that need decided on, respecting
+// min_catalog_version and catching up whichever shard lags. When the
+// catalog_versions differ, it pins both again, and need decides again.
+// minLSN is the LSN that the snapshot of the Data Shard must be at or after.
 // On error, s is closed.
 func (p *Processor) alignSharedSnapshot(ctx context.Context, s *snapshot, minLSN logentry.LSN, need func(*snapshot) (bool, error)) (*snapshot, *snapshot, error) {
 	if !p.isTenantShard() {
@@ -507,11 +527,16 @@ func (p *Processor) alignSharedSnapshot(ctx context.Context, s *snapshot, minLSN
 		if err != nil {
 			return nil, nil, errors.Join(err, s.Close())
 		}
-		gVer := shared.CatalogVersion()
-		if gVer == sVer {
+		s, err = p.afterShared(ctx, s, minLSN)
+		if err != nil {
+			return nil, nil, errors.Join(err, shared.Close())
+		}
+		// need decided on the catalog at sVer, which both snapshots must have.
+		gVer, dVer := shared.CatalogVersion(), s.CatalogVersion()
+		if gVer == sVer && dVer == sVer {
 			return s, shared, nil
 		}
-		target := max(targetVer, max(sVer, gVer))
+		target := max(targetVer, sVer, gVer, dVer)
 		if cerr := errors.Join(s.Close(), shared.Close()); cerr != nil {
 			return nil, nil, cerr
 		}
@@ -526,6 +551,26 @@ func (p *Processor) alignSharedSnapshot(ctx context.Context, s *snapshot, minLSN
 			return nil, nil, err
 		}
 	}
+}
+
+// afterShared returns the snapshot of the Data Shard of a request that
+// pinned its snapshot of Shard 0 before the call: at or after minLSN, the
+// last committed entry, and the SharedProposedLSN of the Adjudicator. It
+// returns s when s is at or after them, and closes s otherwise. On error, s
+// is closed.
+func (p *Processor) afterShared(ctx context.Context, s *snapshot, minLSN logentry.LSN) (*snapshot, error) {
+	proposed, err := p.adj.SharedProposedLSN(ctx)
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	lsn := max(p.journal.CommittedLSN(), proposed, minLSN)
+	if s.LSN() >= lsn {
+		return s, nil
+	}
+	if err := s.Close(); err != nil {
+		return nil, err
+	}
+	return p.snapshot(ctx, lsn, false)
 }
 
 // stmtReferencesShared reports whether stmt references any SHARED table in s's

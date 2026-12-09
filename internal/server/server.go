@@ -156,12 +156,21 @@ func stallStartup() {
 // newHTTPServer returns the server of gRPC, Connect, /metrics, /healthz,
 // and /readyz. db serves DatabaseService, and ts TestService.
 func newHTTPServer(d Deps, reg *metrics.Registry, st *state, db *databaseService, ts *testService) *http.Server {
+	return newHTTPServerReading(d, reg, st, db, ts, readMaxBytes)
+}
+
+// newHTTPServerReading is newHTTPServer that reads at most readMax bytes of
+// one request message, in place of readMaxBytes. The limit applies to the
+// message after the server decompresses it. Reaching readMaxBytes costs the
+// server more than 256 MiB of memory, so a test of the limit uses a smaller
+// readMax.
+func newHTTPServerReading(d Deps, reg *metrics.Registry, st *state, db *databaseService, ts *testService, readMax int) *http.Server {
 	// The first interceptor is the outermost one.
 	rpc := connect.NewServer(traceInterceptor(d), metricsInterceptor(d, reg), errorsInterceptor(d), phaseInterceptor(st), sizeInterceptor())
 	osmiav1connect.RegisterDatabaseServiceHandler(rpc, db)
 	osmiav1connect.RegisterTestServiceHandler(rpc, ts)
 	mux := http.NewServeMux()
-	connecthttp.Mount(mux, rpc, connecthttp.WithReadMaxBytes(readMaxBytes))
+	connecthttp.Mount(mux, rpc, connecthttp.WithReadMaxBytes(readMax))
 	mux.Handle("GET /metrics", reg.Handler())
 	mux.HandleFunc("GET /healthz", st.healthz)
 	mux.HandleFunc("GET /readyz", st.readyz)

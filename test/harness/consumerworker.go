@@ -44,9 +44,10 @@ import (
 // event, by the epoch that the receipt names: after the SEEK, the worker
 // processes the event again.
 //
-// One worker of c_fan (consumerProbeWorker), in the first life, REDRIVEs
-// the DLQ of a tenant whose events it TERMed, once the DLQ holds at least
-// redriveProbeEvents events: first in a batch whose writes before the
+// In one run on a server in redriveProbeOneIn, one worker of c_fan
+// (consumerProbeWorker), in the first life, REDRIVEs the DLQ of a tenant
+// whose events it TERMed, once the DLQ holds at least redriveProbeEvents
+// events: first in a batch whose writes before the
 // REDRIVE are just under the limit of the writes of a transaction, which the
 // REDRIVE passes, so that the batch fails with TX_TOO_LARGE, and then with
 // REDRIVEs of redriveProbeLimit events each until one moves no event, as an
@@ -293,10 +294,11 @@ type consumerWorker struct {
 	acked map[string]int
 	taken int
 	// termed holds the number of the TERMs of the worker that succeeded, by
-	// the tenant of the event, probeLooks the number of the reads of the
-	// DLQ of c_fan of the probe of the REDRIVE, and probed says that the
-	// worker sent the probe.
+	// the tenant of the event, probe says that the worker sends the probe of
+	// the REDRIVE, probeLooks is the number of its reads of the DLQ of
+	// c_fan, and probed says that the worker sent it.
 	termed     map[string]int
+	probe      bool
 	probeLooks int
 	probed     bool
 }
@@ -343,6 +345,7 @@ func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Se
 	cw := &consumerWorker{
 		w: w, k: k, consumer: consumerWorkerOf[k], rng: seed.Rand(streamConsumerWorkers + uint64(k)), life: life, rec: rec, client: client,
 		markers: consumerMarkers + int64(k)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
+		probe: k == consumerProbeWorker && life == 0 && seed.Rand(streamRedriveProbe).IntN(redriveProbeOneIn) == 0,
 	}
 	if err := cw.open(ctx); err != nil {
 		return err
@@ -737,7 +740,9 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 }
 
 // The probe of the REDRIVE near the limit of the writes of a transaction.
-// consumerProbeWorker is the worker of the Consumers that sends it, and
+// One run on a server in redriveProbeOneIn sends it: the probe takes a few
+// seconds of a server with the race detector. consumerProbeWorker is the
+// worker of the Consumers that sends it, and
 // redriveProbeEvents the fewest events in the DLQ of the tenant with which
 // it sends it, after redriveProbeTerms TERMs of events of the tenant, and
 // after at most redriveProbeLooks reads of the DLQ. The REDRIVE counts about
@@ -750,6 +755,7 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 // statement. The REDRIVEs after the probe move redriveProbeLimit events
 // each, at most redriveProbeDrains times.
 const (
+	redriveProbeOneIn   = 8
 	consumerProbeWorker = 2
 	redriveProbeEvents  = 2
 	redriveProbeTerms   = 2
@@ -767,10 +773,10 @@ const (
 
 // probeRedrive sends the probe of the REDRIVE near the limit of the writes
 // of a transaction, and the REDRIVEs with a LIMIT after it, when the worker
-// is the worker of the probe, did not send it yet, and TERMed enough events
-// of a tenant whose DLQ in c_fan holds enough events.
+// sends the probe, did not send it yet, and TERMed enough events of a tenant
+// whose DLQ in c_fan holds enough events.
 func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
-	if cw.k != consumerProbeWorker || cw.life != 0 || cw.probed || cw.probeLooks == redriveProbeLooks {
+	if !cw.probe || cw.probed || cw.probeLooks == redriveProbeLooks {
 		return nil
 	}
 	tn := ""

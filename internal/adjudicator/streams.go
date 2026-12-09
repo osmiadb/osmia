@@ -1189,8 +1189,10 @@ const (
 	// unmatchedWindow holds the visible events of a 'WORKQUEUE' Stream that
 	// no Consumer took.
 	unmatchedWindow
-	numStreamWindowKinds
 )
+
+// numStreamWindowKinds is the number of the kinds of streamWindowKind.
+const numStreamWindowKinds = int(unmatchedWindow) + 1
 
 // window returns the range k of t, and makes it when the run did not use
 // it before.

@@ -1209,8 +1209,10 @@ const (
 	// in the DLQ and the events that came back from it hold.
 	dlqHeldWindow
 	redriveHeldWindow
-	numWindowKinds
 )
+
+// numWindowKinds is the number of the kinds of windowKind.
+const numWindowKinds = int(redriveHeldWindow) + 1
 
 // window returns the range k of t, and makes it when the run did not use
 // it before.

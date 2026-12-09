@@ -45,8 +45,9 @@ import (
 //     delivery, also after a REDRIVE or a SEEK, has the deliver_count 1, and
 //     a redelivery one more than the delivery before it. The redrive_count
 //     counts the committed REDRIVEs of the event: a REDRIVE counts one more,
-//     and a delivery and a move to the DLQ keep it. A SEEK that gives an
-//     event that came back from the DLQ again leaves it open.
+//     and a delivery and a move to the DLQ keep it. An event that its Stream
+//     or a SEEK gives has the redrive_count 0, and counts the REDRIVEs after
+//     it.
 //   - EV-2: an event leaves the state of a Consumer only with an ACK of its
 //     delivery, a move to the DLQ, or a deletion: of the event, by a limit of
 //     its Stream, by TRUNCATE STREAM, by PURGE TENANT, or by a SEEK of its
@@ -294,11 +295,8 @@ type consumerChecker struct {
 	// a deletion of its tenant.
 	deadLeft map[cevent]logentry.LSN
 	// redriven holds the number of the committed REDRIVEs of each event of
-	// each Consumer. A SEEK that gives an event that came back from the DLQ
-	// again leaves its redrive_count open, and redriveOpen holds such
-	// events.
-	redriven    map[cevent]uint64
-	redriveOpen map[cevent]bool
+	// each Consumer since its Stream or the last SEEK gave it.
+	redriven map[cevent]uint64
 	// owed holds, for each tenant of each Consumer, the events that its last
 	// SEEK gives and that did not wait for a delivery or come into process
 	// since.
@@ -513,7 +511,7 @@ func newConsumerChecker() *consumerChecker {
 		lastExpired: map[cevent]bool{}, resume: map[orderingScope]bool{},
 		deliveries: map[deliveryKey]*deliveryStart{}, dead: map[cevent]logentry.LSN{}, purged: map[string][]logentry.LSN{},
 		seeks: map[cgroup][]seekAt{}, seekEnded: map[deliveryKey]logentry.LSN{}, deadLeft: map[cevent]logentry.LSN{},
-		redriven: map[cevent]uint64{}, redriveOpen: map[cevent]bool{}, owed: map[cgroup]*seekOwed{},
+		redriven: map[cevent]uint64{}, owed: map[cgroup]*seekOwed{},
 		scenes: Scenes{
 			SceneRedeliveredAfterExpiry: 0, SceneDLQMaxDeliver: 0, SceneDLQLimitDeleted: 0, SceneAlterWhileDelivering: 0, SceneTenantFlood: 0,
 			SceneTenantAtMaxInflight: 0, SceneOrderingKeyBlockedByNak: 0, SceneOrderingKeyResumedAfterDLQ: 0, SceneRedriveWhileDelivering: 0,
@@ -1320,14 +1318,14 @@ func (c *txChecker) checkSeekPlace(lsn logentry.LSN, g cgroup, ev cevent, b, a c
 // when redrive is true. A first delivery has the deliver_count 1, and a
 // redelivery one more than the delivery before it. The redrive_count counts
 // the committed REDRIVEs of the event: a REDRIVE counts one more, and a
-// delivery and a move to the DLQ keep it. A SEEK that gives an event that
-// came back from the DLQ again leaves its redrive_count open.
+// delivery and a move to the DLQ keep it. An event that its Stream or a SEEK
+// gives, waiting for a delivery or in process, starts again from 0.
 func (c *txChecker) checkCounts(lsn logentry.LSN, ev cevent, b, a cstate, redrive bool) {
 	cc := c.consumers
 	name, tag := cc.consumerName(ev.consumer), c.eventTagOf(ev.id)
 	known := func(got uint64, what string) {
-		if n := cc.redriven[ev]; !cc.redriveOpen[ev] && got != n {
-			c.add("EV-1", "the committed entry at LSN %d %s the event %s with the redrive_count %d for the Consumer %s, and %d committed REDRIVEs moved it back from its DLQ", lsn, what, tag, got, name, n)
+		if n := cc.redriven[ev]; got != n {
+			c.add("EV-1", "the committed entry at LSN %d %s the event %s with the redrive_count %d for the Consumer %s, and %d committed REDRIVEs moved it back from its DLQ since its Stream or a SEEK gave it", lsn, what, tag, got, name, n)
 		}
 	}
 	active := a.kind == ckInflight && !a.val.inflight.RetryWaiting
@@ -1339,10 +1337,12 @@ func (c *txChecker) checkCounts(lsn logentry.LSN, ev cevent, b, a cstate, redriv
 		}
 		known(a.val.pending.RedriveCount, "moves back from the DLQ")
 	case a.kind == ckPending && b.kind != ckDLQ && !a.val.pending.FromRedrive:
-		if cc.redriven[ev] > 0 {
-			cc.redriveOpen[ev] = true
-		}
+		delete(cc.redriven, ev)
+		known(a.val.pending.RedriveCount, "gives")
 	case active && (b.kind == ckPending || b.kind == ckOther):
+		if b.kind == ckOther {
+			delete(cc.redriven, ev)
+		}
 		f := a.val.inflight
 		if f.DeliverCount != 1 {
 			c.add("EV-1", "the committed entry at LSN %d delivers the event %s to the Consumer %s first, with the deliver_count %d", lsn, tag, name, f.DeliverCount)

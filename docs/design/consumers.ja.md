@@ -74,7 +74,7 @@ Consumer は、受け取る対象のイベントごとに、次の状態のど�
 | `DEFER` | 配信中から、先送り待ちになり、`defer_count` を 1 増やす。すでに `defer_count` が `max_defer` 以上であれば、`defer_count` は増やさずに DLQ になる |
 | `TERM` | 配信中から、DLQ になる |
 | `REDRIVE` | DLQ から、待機になる。`deliver_count` と `defer_count` を 0 に戻す |
-| `SEEK` | 指定した位置より前のイベントは完了に、位置以降のイベントは待機になる（待機になるイベントの `deliver_count` と `defer_count` は 0 に、`last_error` は `NULL` に戻す）。DLQ のイベントは変わらない |
+| `SEEK` | 指定した位置より前のイベントは完了に、位置以降のイベントは待機になる（待機になるイベントの `deliver_count`、`defer_count`、`redrive_count` は 0 に、`last_error` は `NULL` に戻す）。DLQ のイベントは変わらない |
 | 保持の上限による削除（`max_age`、`DROP_OLDEST`） | DLQ 以外のイベントが、状態ごとなくなる |
 | DLQ の上限による削除（`dead_letter_max_age`、`dead_letter_max_size`） | DLQ のイベントが、状態ごとなくなる |
 | `DELETE FROM dead_letters()`（[削除](#削除)） | DLQ のイベントが、状態ごとなくなる |
@@ -177,7 +177,7 @@ TERM $receipt REASON 'unexpected downstream payload';
 | `_dead_letter_reason` | `STRING` | `'MAX_DELIVER'`（`deliver_count` が `max_deliver` 以上で `NAK` または期限切れになった）、`'MAX_DEFER'`（`defer_count` が `max_defer` 以上でさらに `DEFER` された）、または `'TERM'` |
 | `_last_error` | `Nullable(STRING)` | 最後に `NAK`、`DEFER`、または `TERM` で付けた理由。一度も付いていなければ `NULL` |
 | `_deliver_count` | `UINT64` | DLQ に移るまでに配信した回数（先送り後の再配信を除く） |
-| `_redrive_count` | `UINT64` | これまでに再投入した回数 |
+| `_redrive_count` | `UINT64` | 再投入した回数。`SEEK` でイベントが待機に戻ると 0 に戻る |
 | `_defer_count` | `UINT64` | DLQ に移るまでに `DEFER` で先送りした回数 |
 
 ### 再投入

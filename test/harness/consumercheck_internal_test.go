@@ -948,6 +948,51 @@ func TestTheChecksOfTheConsumersTakeAnEventThatASeekGivesAfterADeleteFromTheDLQ(
 	}
 }
 
+// redriveSeekRules is redriveRules after which a delivery takes the event 2
+// with the redrive_count 1, and a SEEK TO SEQ 2 (operation 1) gives the
+// event 2 again with the redrive_count count.
+func redriveSeekRules(t *testing.T, count uint64) *consumerHistory {
+	t.Helper()
+	ops := []Op{
+		dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1),
+		dlqOp(1, "a", "SEEK CONSUMER c_test TO SEQ 2", 0),
+	}
+	h := redriveRules(t, ops[0])
+	h.c.ops = append(h.c.ops, ops[1])
+	p, err := syntax.Parse(ops[1].Request.Steps[0].SQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.c.statements = append(h.c.statements, []syntax.Statement{p.Statement})
+	dead := h.now
+	h.now++
+	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
+	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{DueAt: h.now + 1e6, Token: 21, DeliverCount: 1, RedriveCount: 1, FromRedrive: true}))
+	span, kerr := keyspace.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
+	if kerr != nil {
+		t.Fatal(kerr)
+	}
+	again := h.pending("a", 2, "")
+	again.Value = keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: testEvent(2, ""), RedriveCount: count})
+	h.entry(1, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}, h.stats("a", 1), again)
+	return h
+}
+
+// A SEEK gives an event that came back from the DLQ again with the
+// redrive_count 0, and the deliveries after it count the REDRIVEs from 0.
+func TestTheChecksOfTheConsumersTakeASeekThatResetsTheRedriveCount(t *testing.T) {
+	h := redriveSeekRules(t, 0)
+	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 22, h.now+1e6, false))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for a SEEK that gives a redriven event with the redrive_count 0", vs)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportASeekThatKeepsTheRedriveCount(t *testing.T) {
+	h := redriveSeekRules(t, 1)
+	expectOnly(t, h.violations(), "EV-1", "gives the event e2.0 with the redrive_count 1 for the Consumer c_test, and 0 committed REDRIVEs")
+}
+
 // seekHistory returns a history whose operation 0 is a SEEK of the tenant a
 // with the statement sql, after the event 1 was delivered and ACKed.
 func seekHistory(t *testing.T, sql string) *consumerHistory {

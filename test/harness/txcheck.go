@@ -863,7 +863,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	}
 	if c.multiShard {
 		if sid := c.shardOf[lsn]; sid != "" && sid != shardmap.MetaID && sid != shardmap.GlobalID && c.opReadsShared(i) {
-			for _, s0 := range c.sharedCommitCandidates(sid, i, lsn) {
+			for _, s0 := range c.sharedCommitCandidates(sid, lsn) {
 				c.resetChecks(before, lsn)
 				if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, s0); err != nil {
 					return err

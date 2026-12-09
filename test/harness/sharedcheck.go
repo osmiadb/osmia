@@ -35,6 +35,7 @@ type objectScope struct {
 	all         bool
 	tables      map[string]bool
 	streams     map[string]bool
+	types       map[string]bool
 	hasStream   bool
 	hasConsumer bool
 }
@@ -56,6 +57,11 @@ func scopesOverlap(commit, meta *objectScope) bool {
 			return true
 		}
 	}
+	for name := range commit.types {
+		if meta.types[name] {
+			return true
+		}
+	}
 	if commit.hasStream && (len(meta.streams) > 0 || meta.hasConsumer) {
 		return true
 	}
@@ -67,13 +73,23 @@ func scopesOverlap(commit, meta *objectScope) bool {
 
 // extractMetaScope collects the catalog objects created, altered, renamed, or
 // dropped by a catalog-changing Meta commit before ch is applied to c.model.
+// It fails closed (all = true) on any unhandled catalog mutation.
 func (c *txChecker) extractMetaScope(ch *entryChanges) *objectScope {
 	if ch.system {
 		return &objectScope{all: true}
 	}
+	if slices.ContainsFunc(ch.other, isCatalogKey) {
+		return &objectScope{all: true}
+	}
+	for _, r := range ch.ranges {
+		if logentry.ChangesCatalog(r) {
+			return &objectScope{all: true}
+		}
+	}
 	s := &objectScope{
 		tables:  map[string]bool{},
 		streams: map[string]bool{},
+		types:   map[string]bool{},
 	}
 	addTableID := func(id catalog.ObjectID) {
 		for name, tid := range c.model.names {
@@ -89,6 +105,13 @@ func (c *txChecker) extractMetaScope(ch *entryChanges) *objectScope {
 			}
 		}
 	}
+	addTypeID := func(id catalog.ObjectID) {
+		for name, tid := range c.model.typeNames {
+			if tid == id {
+				s.types[name] = true
+			}
+		}
+	}
 	for name := range ch.names {
 		s.tables[name] = true
 	}
@@ -101,6 +124,12 @@ func (c *txChecker) extractMetaScope(ch *entryChanges) *objectScope {
 	for id := range ch.streams {
 		addStreamID(id)
 	}
+	for name := range ch.typeNames {
+		s.types[name] = true
+	}
+	for id := range ch.types {
+		addTypeID(id)
+	}
 	if len(ch.consumers) > 0 || len(ch.consumerNames) > 0 {
 		s.hasConsumer = true
 		for _, d := range ch.consumers {
@@ -112,42 +141,187 @@ func (c *txChecker) extractMetaScope(ch *entryChanges) *objectScope {
 	for _, id := range ch.droppedObjects {
 		addTableID(id)
 		addStreamID(id)
+		addTypeID(id)
 	}
-	hasTypeOnly := len(ch.types) > 0 || len(ch.typeNames) > 0
 	for _, key := range ch.deletes {
-		if !bytes.HasPrefix(key, keys.Name.Tag()) {
+		if bytes.HasPrefix(key, keys.Name.Tag()) {
+			ns, name, err := catalog.DecodeNameKey(key)
+			if err != nil || ns != catalog.PublicID {
+				s.all = true
+				return s
+			}
+			switch {
+			case c.model.names[name] != 0:
+				s.tables[name] = true
+			case c.model.streams[name] != 0:
+				s.streams[name] = true
+			case c.model.typeNames[name] != 0:
+				s.types[name] = true
+			default:
+				s.hasConsumer = true
+			}
 			continue
 		}
-		ns, name, err := catalog.DecodeNameKey(key)
-		if err != nil || ns != catalog.PublicID {
+		if bytes.HasPrefix(key, keys.Descriptor.Tag()) {
+			continue
+		}
+		if isCatalogKey(key) {
 			s.all = true
 			return s
 		}
-		switch {
-		case c.model.names[name] != 0:
-			s.tables[name] = true
-		case c.model.streams[name] != 0:
-			s.streams[name] = true
-		case c.model.typeNames[name] != 0:
-			hasTypeOnly = true
-		default:
-			s.hasConsumer = true
-		}
 	}
-	if len(s.tables) == 0 && len(s.streams) == 0 && !s.hasConsumer && !hasTypeOnly {
+	if len(s.tables) == 0 && len(s.streams) == 0 && len(s.types) == 0 && !s.hasConsumer {
 		s.all = true
 	}
 	return s
 }
 
-// extractCommitScope collects the catalog objects read or written by non-Meta
-// commit operation i with changes ch before ch is applied to c.model.
-func (c *txChecker) extractCommitScope(i int, ch *entryChanges) *objectScope {
+// collectSyntaxType records all named nominal types referenced inside t. It
+// returns false if a schema-qualified type name is encountered.
+func collectSyntaxType(t *syntax.Type, add func(string)) bool {
+	if t == nil {
+		return true
+	}
+	if t.Name != nil {
+		if t.Name.Schema != nil {
+			return false
+		}
+		add(t.Name.Name.Name)
+	}
+	if !collectSyntaxType(t.Elem, add) || !collectSyntaxType(t.Key, add) {
+		return false
+	}
+	for _, f := range t.Fields {
+		if !collectSyntaxType(f.Type, add) {
+			return false
+		}
+	}
+	return true
+}
+
+// stmtReadTypes collects all named nominal types referenced in CAST and
+// FROM unnest(...) column annotations within st. It returns false if any
+// expression or type form cannot be walked completely.
+func stmtReadTypes(st syntax.Statement, add func(string)) bool {
+	ok := true
+	var walkQ func(q *syntax.Query)
+	walkE := func(e syntax.Expr) {
+		if e == nil || !ok {
+			return
+		}
+		if err := walkExpr(e, func(x syntax.Expr) error {
+			switch x := x.(type) {
+			case *syntax.Cast:
+				if !collectSyntaxType(x.Type, add) {
+					ok = false
+				}
+			case *syntax.In:
+				if x.Query != nil {
+					walkQ(x.Query)
+				}
+			case *syntax.Exists:
+				walkQ(x.Query)
+			case *syntax.Subquery:
+				walkQ(x.Query)
+			case *syntax.ArrayQuery:
+				walkQ(x.Query)
+			}
+			return nil
+		}); err != nil {
+			ok = false
+		}
+	}
+	walkTableRef := func(ref syntax.TableRef) {
+		tf, isTF := ref.(*syntax.TableFunc)
+		if !isTF {
+			return
+		}
+		for _, col := range tf.Columns {
+			if !collectSyntaxType(col.Type, add) {
+				ok = false
+			}
+		}
+		for _, arg := range tf.Args {
+			walkE(arg)
+		}
+	}
+	walkQ = func(q *syntax.Query) {
+		if q == nil || !ok {
+			return
+		}
+		for _, cte := range q.With {
+			walkQ(cte.Query)
+		}
+		for _, sel := range q.Selects {
+			if sel.From != nil {
+				walkTableRef(sel.From.First)
+				if sel.From.Unnest != nil {
+					walkTableRef(sel.From.Unnest)
+				}
+			}
+			for _, it := range sel.Items {
+				walkE(it.Expr)
+			}
+			walkE(sel.Where)
+			walkE(sel.Having)
+			for _, g := range sel.GroupBy {
+				walkE(g)
+			}
+		}
+		for _, o := range q.OrderBy {
+			walkE(o.Expr)
+		}
+		walkE(q.Limit)
+	}
+	switch s := st.(type) {
+	case *syntax.Query:
+		walkQ(s)
+	case *syntax.Insert:
+		walkQ(s.Query)
+		for _, row := range s.Values {
+			for _, e := range row {
+				walkE(e)
+			}
+		}
+		if s.OnConflict != nil {
+			for _, a := range s.OnConflict.Set {
+				walkE(a.Value)
+			}
+			walkE(s.OnConflict.Where)
+		}
+		for _, it := range s.Returning {
+			walkE(it.Expr)
+		}
+	case *syntax.Update:
+		for _, a := range s.Set {
+			walkE(a.Value)
+		}
+		walkE(s.Where)
+		for _, it := range s.Returning {
+			walkE(it.Expr)
+		}
+	case *syntax.Delete:
+		walkE(s.DeadLetters)
+		walkE(s.Where)
+		walkE(s.Limit)
+		for _, it := range s.Returning {
+			walkE(it.Expr)
+		}
+	case *syntax.TruncateTable:
+	default:
+		ok = false
+	}
+	return ok
+}
+
+// extractOpScope collects the catalog objects referenced by the statements and
+// structured request fields of operation i. It fails closed (all = true) on
+// any statement, expression, or qualified object form it cannot analyze.
+func (c *txChecker) extractOpScope(i int) *objectScope {
 	s := &objectScope{
-		tables:      map[string]bool{},
-		streams:     map[string]bool{},
-		hasStream:   len(ch.events) > 0,
-		hasConsumer: len(ch.cstate) > 0,
+		tables:  map[string]bool{},
+		streams: map[string]bool{},
+		types:   map[string]bool{},
 	}
 	addTable := func(name string) {
 		if name == "" {
@@ -157,20 +331,51 @@ func (c *txChecker) extractCommitScope(i int, ch *entryChanges) *objectScope {
 			s.tables[linked] = true
 		}
 	}
+	addTarget := func(obj *syntax.ObjectName) bool {
+		if obj == nil {
+			return true
+		}
+		if obj.Schema != nil {
+			return false
+		}
+		addTable(obj.Name.Name)
+		return true
+	}
+	addType := func(name string) {
+		if name != "" {
+			s.types[name] = true
+		}
+	}
 	for _, st := range c.statements[i] {
-		stmtReadTables(st, addTable)
+		if !stmtReadTables(st, addTable) || !stmtReadTypes(st, addType) {
+			s.all = true
+			return s
+		}
 		switch st := st.(type) {
 		case *syntax.Query:
 		case *syntax.Insert:
-			addTable(st.Table.Name.Name)
+			if !addTarget(st.Table) {
+				s.all = true
+				return s
+			}
 		case *syntax.Update:
-			addTable(st.Table.Name.Name)
+			if !addTarget(st.Table) {
+				s.all = true
+				return s
+			}
 		case *syntax.Delete:
-			if st.Table != nil {
-				addTable(st.Table.Name.Name)
+			if st.DeadLetters != nil {
+				s.hasConsumer = true
+			}
+			if !addTarget(st.Table) {
+				s.all = true
+				return s
 			}
 		case *syntax.TruncateTable:
-			addTable(st.Table.Name.Name)
+			if !addTarget(st.Table) {
+				s.all = true
+				return s
+			}
 		default:
 			// PURGE TENANT and any unexpected statements act as a full barrier.
 			s.all = true
@@ -183,6 +388,33 @@ func (c *txChecker) extractCommitScope(i int, ch *entryChanges) *objectScope {
 		}
 		for _, em := range req.Emits {
 			s.streams[em.Stream] = true
+		}
+		if len(req.Settlements) > 0 {
+			s.hasConsumer = true
+		}
+	}
+	return s
+}
+
+// extractCommitScope collects the catalog objects read or written by non-Meta
+// commit operation i with changes ch before ch is applied to c.model.
+func (c *txChecker) extractCommitScope(i int, ch *entryChanges) *objectScope {
+	s := c.extractOpScope(i)
+	if s.all {
+		return s
+	}
+	if len(ch.events) > 0 {
+		s.hasStream = true
+	}
+	if len(ch.cstate) > 0 {
+		s.hasConsumer = true
+	}
+	addTable := func(name string) {
+		if name == "" {
+			return
+		}
+		for _, linked := range c.model.linked([]string{name}) {
+			s.tables[linked] = true
 		}
 	}
 	seenID := map[catalog.ObjectID]bool{}
@@ -260,21 +492,28 @@ func (c *txChecker) entryReadsMatch(before checkMark, i int) bool {
 	return true
 }
 
-// stmtReadTables collects the table names read by s (including subqueries).
-func stmtReadTables(s syntax.Statement, add func(string)) {
+// stmtReadTables collects the table names read by s (including subqueries and
+// ON CONFLICT clauses). It returns false if any query or expression form cannot
+// be walked completely.
+func stmtReadTables(s syntax.Statement, add func(string)) bool {
+	ok := true
 	addQuery := func(q *syntax.Query) {
 		if q == nil {
 			return
 		}
-		_ = queryTables(q, nil, add)
+		if err := queryTables(q, nil, add); err != nil {
+			ok = false
+		}
 	}
 	addExpr := func(e syntax.Expr) {
 		if e == nil {
 			return
 		}
-		_ = exprQueries(e, func(sub *syntax.Query) error {
+		if err := exprQueries(e, func(sub *syntax.Query) error {
 			return queryTables(sub, nil, add)
-		})
+		}); err != nil {
+			ok = false
+		}
 	}
 	switch s := s.(type) {
 	case *syntax.Query:
@@ -285,6 +524,12 @@ func stmtReadTables(s syntax.Statement, add func(string)) {
 			for _, e := range row {
 				addExpr(e)
 			}
+		}
+		if s.OnConflict != nil {
+			for _, a := range s.OnConflict.Set {
+				addExpr(a.Value)
+			}
+			addExpr(s.OnConflict.Where)
 		}
 		for _, it := range s.Returning {
 			addExpr(it.Expr)
@@ -298,11 +543,14 @@ func stmtReadTables(s syntax.Statement, add func(string)) {
 			addExpr(it.Expr)
 		}
 	case *syntax.Delete:
+		addExpr(s.DeadLetters)
 		addExpr(s.Where)
+		addExpr(s.Limit)
 		for _, it := range s.Returning {
 			addExpr(it.Expr)
 		}
 	}
+	return ok
 }
 
 // opReadsShared reports whether any statement of operation i reads a SHARED table.
@@ -329,16 +577,19 @@ func (c *txChecker) opReadsShared(i int) bool {
 // sharedCommitCandidates returns candidate Shard 0 state LSNs strictly before
 // lsn that respect per-shard causality (c.maxSharedLSN[sid], which includes
 // lowerShard0Before(opIdx)) and every catalog-changing Meta commit before lsn
-// that either finished before opIdx started or modified a catalog object
-// touched by commit lsn. Candidates are ordered newest first.
-func (c *txChecker) sharedCommitCandidates(sid string, opIdx int, lsn logentry.LSN) []logentry.LSN {
+// that modified a catalog object touched by commit lsn. Real-time ordering
+// against unrelated Meta commits is enforced in reorderSharedCommits so a
+// transaction that began before an unrelated Meta DDL synced can still
+// linearize cleanly before a concurrent Shard 0 commit. Candidates are ordered
+// newest first.
+func (c *txChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logentry.LSN {
 	minS0 := c.maxSharedLSN[sid]
 	cs := c.commitScope[lsn]
 	for _, mLSN := range c.metaLSNs {
 		if mLSN >= lsn {
 			break
 		}
-		if c.commitEndedBefore(mLSN, opIdx) || scopesOverlap(cs, c.metaChanged[mLSN]) {
+		if scopesOverlap(cs, c.metaChanged[mLSN]) {
 			minS0 = max(minS0, mLSN)
 		}
 	}
@@ -853,7 +1104,8 @@ func (c *txChecker) reorderSharedCommits(commits []logentry.LSN) ([]logentry.LSN
 		}
 	}
 
-	// 3. Enforce sharedSeen lower bounds and sharedLinearize upper bounds.
+	// 3. Enforce per-shard causal floors, sharedSeen lower bounds, and
+	// sharedLinearize upper bounds.
 	addShard0Floor := func(s0 logentry.LSN, dst int) {
 		if u, exists := idxOf[s0]; exists {
 			addEdge(u, dst)
@@ -874,6 +1126,9 @@ func (c *txChecker) reorderSharedCommits(commits []logentry.LSN) ([]logentry.LSN
 		}
 	}
 	for i, lsn := range commits {
+		if floor, ok := c.shardCausalFloor[lsn]; ok && floor > 0 {
+			addShard0Floor(floor, i)
+		}
 		if seen, ok := c.sharedSeen[lsn]; ok {
 			addShard0Floor(seen, i)
 		}
@@ -925,16 +1180,26 @@ func (c *txChecker) reorderedReadSlots(opIdx int, obs []observation, commits []l
 			}
 		}
 	}
+	readScope := c.extractOpScope(opIdx)
+	affectsRead := func(clsn logentry.LSN) bool {
+		if changedLSNs[clsn] {
+			return true
+		}
+		if c.isMetaEpoch(clsn) {
+			return scopesOverlap(readScope, c.metaChanged[clsn])
+		}
+		return false
+	}
 	doneEnd := c.commitDoneEnd(done)
 	minPos := 0
 	maxPos := len(commits)
 	for k, clsn := range commits {
 		if ended, ok := doneEnd[clsn]; ok && ended <= op.Invoked {
-			if changedLSNs[clsn] {
+			if affectsRead(clsn) {
 				minPos = max(minPos, k+1)
 			}
 		}
-		if j, ok := c.commitOp[clsn]; ok && op.Ended >= 0 && c.started(j) > op.Ended && c.isMetaEpoch(clsn) && changedLSNs[clsn] {
+		if j, ok := c.commitOp[clsn]; ok && op.Ended >= 0 && c.started(j) > op.Ended && c.isMetaEpoch(clsn) && affectsRead(clsn) {
 			maxPos = min(maxPos, k)
 			break
 		}
@@ -948,7 +1213,7 @@ func (c *txChecker) reorderedReadSlots(opIdx int, obs []observation, commits []l
 		if j, ok := c.commitOp[clsn]; ok && op.Ended >= 0 && c.started(j) > op.Ended {
 			continue
 		}
-		if changedLSNs[clsn] {
+		if affectsRead(clsn) {
 			slots = append(slots, k+1)
 		}
 	}

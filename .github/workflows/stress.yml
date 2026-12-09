@@ -67,6 +67,10 @@ jobs:
             kind: race-harness
           - part: harness-b
             kind: race-harness
+          - part: harness-c
+            kind: race-harness
+          - part: harness-d
+            kind: race-harness
           - part: harness-short-1
             kind: race-harness
             cpu: "1"
@@ -100,22 +104,25 @@ jobs:
           - part: early-connection
             kind: test-release
     env:
-      # The tests of the harness run in four parts. harness-a runs the tests
-      # whose names match HARNESS_A. harness-short-1 runs TestShortRun with
-      # one CPU, and harness-short-4 runs it with four. harness-b runs the
-      # other tests. So each test runs in one part with each -cpu.
+      # The tests of the harness run in six parts. harness-a runs the tests
+      # whose names match HARNESS_A. harness-b runs the other tests that
+      # match HARNESS_B, and harness-c the tests that match HARNESS_C.
+      # harness-short-1 runs TestShortRun with one CPU, and harness-short-4
+      # runs it with four. harness-d runs the other tests. So each test runs
+      # in one part with each -cpu.
       #
-      # In two parts, a pass of the tests that match ^Test([A-R]|St|T) took
-      # 28 to 30 minutes on a runner, and passed its deadline of 30
-      # minutes. With the race detector on 24 busy CPUs, these tests took
-      # 2,736 seconds, and the tests that match HARNESS_A took 1,334 of them.
-      # TestCrashPointsOfAServer took 631 seconds with one CPU, and 100 with
-      # four. A pass of the other tests took 22 to 27 minutes on a runner,
-      # and the two runs of TestShortRun took most of it: on 24 busy CPUs,
-      # its layer faults took 380 to 525 seconds in each run. So a part has
-      # at most one run of TestShortRun. Move tests between harness-a and
-      # harness-b when a part nears its deadline.
-      HARNESS_A: ^TestC
+      # A part has at most one run of TestShortRun: its layer faults took
+      # 380 to 525 seconds in each run on 24 busy CPUs with the race
+      # detector. The tests other than TestShortRun took 2,800 seconds there,
+      # and a pass of them takes about 55 minutes on a runner. Of these
+      # seconds, the tests that match HARNESS_A took 775, the other tests
+      # that match HARNESS_B 559, the tests that match HARNESS_C 712, and the
+      # other tests 754. TestCrashPointsOfAServer took 631 seconds with one
+      # CPU, and 100 with four. Move tests between harness-a, harness-b,
+      # harness-c, and harness-d when a part nears its deadline.
+      HARNESS_A: ^TestCrashPoints
+      HARNESS_B: ^TestC
+      HARNESS_C: ^TestR
       # In the same way, the parts of the conformance tests without the race
       # detector whose names end in -a run the tests whose names match the
       # pattern, and the parts that end in -b skip them. Each part runs
@@ -215,7 +222,11 @@ jobs:
             harness-a)
               stress 12m 30m -race -count=1 -tags osmiatest -run "$HARNESS_A" ./test/harness -args -seed=new ;;
             harness-b)
-              stress 12m 30m -race -count=1 -tags osmiatest -skip "$HARNESS_A|^TestShortRun\$" ./test/harness -args -seed=new ;;
+              stress 12m 30m -race -count=1 -tags osmiatest -run "$HARNESS_B" -skip "$HARNESS_A" ./test/harness -args -seed=new ;;
+            harness-c)
+              stress 12m 30m -race -count=1 -tags osmiatest -run "$HARNESS_C" ./test/harness -args -seed=new ;;
+            harness-d)
+              stress 12m 30m -race -count=1 -tags osmiatest -skip "$HARNESS_B|$HARNESS_C|^TestShortRun\$" ./test/harness -args -seed=new ;;
             harness-short-1 | harness-short-4)
               stress 12m 30m -race -count=1 -tags osmiatest -run '^TestShortRun$' ./test/harness -args -seed=new ;;
             # A pass of all the conformance tests without the race detector

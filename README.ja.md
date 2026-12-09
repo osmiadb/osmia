@@ -120,16 +120,25 @@ CREATE APPEND ONLY TABLE activity_logs (
 )
 TTL occurred_at + INTERVAL '180 days';
 
--- 非同期の動作・通知：永続イベント Stream とワーカー用 Consumer
-CREATE STREAM task_events;
-CREATE STREAM notifications;
-CREATE CONSUMER task_worker ON task_events (filter = 'task.complete');
+-- 非同期の動作・通知：型付き永続イベント Stream とワーカー用 Consumer
+CREATE STREAM task_events (
+  task_id task_id,
+  action  STRING
+) WITH (retention = 'WORKQUEUE');
 
--- 定期実行の引き金：cron に従って notifications へ日次イベントを発行
-CREATE SCHEDULE daily_digest ON notifications (
+CREATE STREAM notifications (
+  task_id task_id,
+  kind    STRING
+);
+
+CREATE STREAM digest_ticks WITH (retention = 'WORKQUEUE');
+
+CREATE CONSUMER task_worker ON task_events;
+
+-- 定期実行の引き金：cron に従って digest_ticks へ日次イベントを発行
+CREATE SCHEDULE daily_digest ON digest_ticks (
   cron      = '0 9 * * *',
-  time_zone = 'Asia/Tokyo',
-  type      = 'digest.daily'
+  time_zone = 'Asia/Tokyo'
 );
 ```
 
@@ -140,8 +149,8 @@ CREATE SCHEDULE daily_digest ON notifications (
 ```sql
 BEGIN FOR TENANT 'tenant_42';
   INSERT INTO tasks (project_id, title) VALUES (?, ?);
-  EMIT INTO notifications TYPE 'task.created' PAYLOAD ?;
-  EMIT INTO notifications TYPE 'task.remind' PAYLOAD ?
+  EMIT INTO notifications (task_id, kind) VALUES (?, 'task.created');
+  EMIT INTO notifications (task_id, kind) VALUES (?, 'task.remind')
     VISIBLE AFTER INTERVAL '7 days';
 COMMIT;
 ```

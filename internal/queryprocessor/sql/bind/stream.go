@@ -254,6 +254,9 @@ func (b *binder) streamSource(name *syntax.TableName, sc *scope) (Source, error)
 // NOT EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its settings.
 func (b *binder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
+	if s.HasSchemaOrWith() {
+		return nil, notBuilt("this server does not build typed streams")
+	}
 	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -293,6 +296,9 @@ func (b *binder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
 // so the transaction reads the definition that it changes. retention does
 // not change after CREATE STREAM.
 func (b *binder) bindAlterStream(s *syntax.AlterStream) (Statement, error) {
+	if s.Alter != nil {
+		return nil, notBuilt("this server does not build column or constraint actions on ALTER STREAM")
+	}
 	old, nsName, err := stream(s.Name, b.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -387,6 +393,9 @@ const receiptColumn = "receipt"
 // takes BYTES, VISIBLE AT takes TIMESTAMP, and VISIBLE AFTER takes
 // INTERVAL. ON CONFLICT is REJECT when the statement does not write it.
 func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
+	if s.Type == nil {
+		return nil, notBuilt("this server does not build typed EMIT")
+	}
 	st, err := b.useStream(s.Stream)
 	if err != nil {
 		return nil, err

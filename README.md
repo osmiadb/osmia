@@ -120,16 +120,25 @@ CREATE APPEND ONLY TABLE activity_logs (
 )
 TTL occurred_at + INTERVAL '180 days';
 
--- Async actions: durable event streams and a consumer for background workers
-CREATE STREAM task_events;
-CREATE STREAM notifications;
-CREATE CONSUMER task_worker ON task_events (filter = 'task.complete');
+-- Async actions: durable typed event streams and a consumer for background workers
+CREATE STREAM task_events (
+  task_id task_id,
+  action  STRING
+) WITH (retention = 'WORKQUEUE');
 
--- Recurring trigger: emits a daily event into notifications on a cron schedule
-CREATE SCHEDULE daily_digest ON notifications (
+CREATE STREAM notifications (
+  task_id task_id,
+  kind    STRING
+);
+
+CREATE STREAM digest_ticks WITH (retention = 'WORKQUEUE');
+
+CREATE CONSUMER task_worker ON task_events;
+
+-- Recurring trigger: emits a daily event into digest_ticks on a cron schedule
+CREATE SCHEDULE daily_digest ON digest_ticks (
   cron      = '0 9 * * *',
-  time_zone = 'Asia/Tokyo',
-  type      = 'digest.daily'
+  time_zone = 'Asia/Tokyo'
 );
 ```
 
@@ -140,8 +149,8 @@ When your app creates a task, it saves the row, emits an event, and schedules a 
 ```sql
 BEGIN FOR TENANT 'tenant_42';
   INSERT INTO tasks (project_id, title) VALUES (?, ?);
-  EMIT INTO notifications TYPE 'task.created' PAYLOAD ?;
-  EMIT INTO notifications TYPE 'task.remind' PAYLOAD ?
+  EMIT INTO notifications (task_id, kind) VALUES (?, 'task.created');
+  EMIT INTO notifications (task_id, kind) VALUES (?, 'task.remind')
     VISIBLE AFTER INTERVAL '7 days';
 COMMIT;
 ```

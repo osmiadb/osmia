@@ -38,8 +38,8 @@ The specification is what a user or an operator can depend on. It exists because
 | --- | --- |
 | [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Consumer, and Schedule, and name uniqueness |
 | [Tables](design/tables.ja.md) | `CREATE TABLE`, `SHARED` tables, primary keys, constraints, links between tables (`LINK`), indexes, generated columns, auto-increment, row and column `TTL`, and Append-Only tables (`TIME INDEX`, `TTL`) |
-| [Streams](design/streams.ja.md) | `CREATE STREAM`, event structure, `EMIT`, scheduled events, `CANCEL`, and reading streams |
-| [Consumers](design/consumers.ja.md) | `CREATE CONSUMER`, filters, event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, the DLQ, `REDRIVE` and deletion, `SEEK`, and pausing |
+| [Streams](design/streams.ja.md) | `CREATE STREAM`, `ALTER STREAM`, event structure, `EMIT`, scheduled events, `CANCEL`, and reading streams |
+| [Consumers](design/consumers.ja.md) | `CREATE CONSUMER`, event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, the DLQ, `REDRIVE` and deletion, `SEEK`, and pausing |
 | [Schedules](design/schedules.ja.md) | `CREATE SCHEDULE`, periodic event emission, `TRIGGER SCHEDULE`, pausing, cron expressions, and choosing the right mechanism |
 | [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, rules for each type, and nominal types (`CREATE TYPE`) |
 | [Expressions and functions](design/expressions.ja.md) | Operators, following links and multi-field projections, conditional expressions, nested results, parameter type inference, evaluation order, and built-in scalar, aggregate, and table-valued functions |

@@ -12,16 +12,14 @@ ALTER SCHEDULE <schedule> SET (<項目> = <値>, ...);
 ```
 
 ```sql
-CREATE SCHEDULE billing.daily_report ON billing.jobs (
+CREATE SCHEDULE billing.daily_report ON billing.daily_report_ticks (
   cron      = '0 3 * * *',
-  time_zone = 'Asia/Tokyo',
-  type      = 'report.daily'
+  time_zone = 'Asia/Tokyo'
 );
 
-CREATE SCHEDULE billing.nightly_cleanup ON billing.jobs (
-  cron      = '0 3 * * *',
-  time_zone = 'Asia/Tokyo',
-  type      = 'cleanup.nightly'
+CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks (
+  cron      = '0 4 * * *',
+  time_zone = 'Asia/Tokyo'
 );
 ```
 
@@ -29,32 +27,33 @@ CREATE SCHEDULE billing.nightly_cleanup ON billing.jobs (
 | --- | --- | --- |
 | `cron` | 必須 | イベントを出す時刻を表す cron 式（[cron 式](#cron-式)） |
 | `time_zone` | `'UTC'` | `cron` を解釈するタイムゾーン（IANA Time Zone Database の名前） |
-| `type` | 必須 | 発行するイベントの [`TYPE`](streams.ja.md#type) |
 
 * DB がするのは、イベントを出すことまでである。処理は、そのイベントを受け取るワーカーが行う（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）。
 * 出したイベントは、普通のイベントである。保持、配信、再配信、DLQ、`SEEK` は、利用者が `EMIT` したイベントと同じに働く。
-* `cron` と `type` は必須である。書かなかった場合はエラー（`INVALID_REQUEST`）とする。どの項目にも `NULL` は書けない（`INVALID_VALUE`）。
-* `type` には、利用者が `EMIT` できる `TYPE` の規則を適用する（[`TYPE`](streams.ja.md#type)）。`_` で始まる名前は書けない（`INVALID_VALUE`）。
+* `cron` は必須である。書かなかった場合はエラー（`INVALID_REQUEST`）とする。どの項目にも `NULL` は書けない（`INVALID_VALUE`）。
 * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
 * Schedule は、発行先の Stream とは別の名前空間にも置ける（[名前の一意性](objects.ja.md#名前の一意性)）。
 * `CREATE SCHEDULE` の時点で発行先の Stream が存在しない場合は、エラー（`OBJECT_NOT_FOUND`）とする。
-* `ALTER SCHEDULE` で変更できるのは、`cron`、`time_zone`、`type` とする。発行先の Stream は作成後に変更できない。変えたい場合は Schedule を作り直す。
+* **発行先 Stream の列と制約の条件：** Schedule は列の値を指定せずにイベントを発行するため、発行先の Stream は次の 3 つの条件をすべて満たさなければならない。`CREATE SCHEDULE` の時点で満たさない場合はエラー（`INVALID_REQUEST`）とし、1 つ以上の Schedule が紐付いている Stream に対してこれらを破る `ALTER STREAM` を行う場合はエラー（`DEPENDENTS_EXIST`）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)）。これにより、自動発火の実行時に欠損・評価エラー・`CHECK` 違反が起きる状態を DDL の時点で構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+  1. すべての通常列が省略可能（`0` 列、またはすべての通常列が `Nullable` もしくは `DEFAULT` を持つ）である。
+  2. 生成列（`AS (<式>) STORED`）または `CHECK` 制約の式から参照される通常列の `DEFAULT` が、`NOW()`、`uuidv7()`、`uuidv4()` を使わない定数式である（生成列からも `CHECK` 制約からも参照されない通常列の `DEFAULT` には、`NOW()`、`uuidv7()`、`uuidv4()` を使える）。
+  3. 全列を省略した行（定数の `DEFAULT` と `NULL` を入れた行）に対して DDL 実行時に試行評価を行ったとき、すべての生成列がエラーなく計算でき、どの `CHECK` 制約も `FALSE` にならず、符号化した列の大きさがイベントの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に収まる。
+* `ALTER SCHEDULE` で変更できるのは、`cron` と `time_zone` とする。発行先の Stream は作成後に変更できない。変えたい場合は Schedule を作り直す。
 * `CREATE SCHEDULE` には、Schedule を置く名前空間の `CREATE` 権限と、発行先 Stream の `EMIT` 権限が要る（[権限](security.ja.md#権限)）。
 
 ## 発行するイベントの中身
 
-| 属性 | 値 |
+| 属性・列 | 値 |
 | --- | --- |
-| `type` | Schedule の `type` |
-| `tenant` | `NULL`（テナントなし） |
-| `ordering_key` | 発行した Schedule の `<名前空間>.<名前>` |
-| `headers` | `_scheduled_at` に予定の時刻（引数のない `TIMESTAMP` を文字列にした形。[文字列との変換](types.ja.md#文字列との変換)）、`_schedule` に発行した Schedule の `<名前空間>.<名前>`、`_trigger` に自動発火では `'cron'`・手動発火では `'manual'` を持つ |
-| `payload` | 空 |
-| `emitted_at`、`visible_at` | イベントを出した時刻 |
+| `_tenant` | `NULL`（テナントなし） |
+| `_ordering_key` | 発行した Schedule の `<名前空間>.<名前>` |
+| `_headers` | `_scheduled_at` に予定の時刻（引数のない `TIMESTAMP` を文字列にした形。[文字列との変換](types.ja.md#文字列との変換)）、`_schedule` に発行した Schedule の `<名前空間>.<名前>`、`_trigger` に自動発火では `'cron'`・手動発火では `'manual'` を持つ |
+| Stream の定義列 | 全列を省略した `EMIT` と同じ規則で各通常列の `DEFAULT`（なければ `NULL`）と生成列を評価した値 |
+| `_emitted_at`、`_visible_at` | イベントを出した時刻 |
 
-* `ordering_key` を `<名前空間>.<名前>` とすることで、同じ Schedule のイベント（自動発火と手動発火を含む）は 1 つの Consumer で同時に 2 件処理されず、同じ Stream へ発行する別の Schedule のイベントとは互いに止め合わない（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)、[順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信)）。
-* `_scheduled_at`、`_schedule`、`_trigger` を持つイベントは、Schedule が発行したイベント（およびそのイベントが DLQ に移ったときの[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)）だけである。`_` で始まるヘッダは DB が予約するため、利用者の `EMIT` とは重ならない（[ヘッダ](streams.ja.md#ヘッダ)）。
-* Schedule が発行するイベントは常にテナントなし（`tenant = NULL`）とする。DDL のスキーマ定義はどのテナントにも属さず、特定のテナント ID を埋め込まないためである（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
+* `_ordering_key` を `<名前空間>.<名前>` とすることで、同じ Schedule のイベント（自動発火と手動発火を含む）は 1 つの Consumer で同時に 2 件処理されず、同じ Stream へ発行する別の Schedule のイベントとは互いに止め合わない（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)、[順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信)）。
+* `_scheduled_at`、`_schedule`、`_trigger` を持つイベントは、Schedule が発行したイベントだけである。`_` で始まるヘッダは DB が予約するため、利用者の `EMIT` とは重ならない（[ヘッダ](streams.ja.md#ヘッダ)）。
+* Schedule が発行するイベントは常にテナントなし（`_tenant = NULL`）とする。DDL のスキーマ定義はどのテナントにも属さず、特定のテナント ID を埋め込まないためである（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
 
 ## 出す規則
 
@@ -84,7 +83,7 @@ TRIGGER SCHEDULE billing.daily_report;
 TRIGGER SCHEDULE billing.daily_report AT TIMESTAMP '2026-03-31 18:00:00Z';
 ```
 
-指定した Schedule の定義（発行先 Stream、`type`）で、テナントなしのイベントを 1 件すぐに発行する。開発中の通常 DB での動作確認、デプロイ直後の疎通確認、および停止や満杯で出さなかった回の補完に使う。
+指定した Schedule の定義（発行先 Stream）で、テナントなしのイベントを 1 件すぐに発行する。開発中の通常 DB での動作確認、デプロイ直後の疎通確認、および停止や満杯で出さなかった回の補完に使う。
 
 * `TRIGGER SCHEDULE` は、Stream / Consumer 操作（DML）の文であり、トランザクション（`ExecuteTx` および `Transaction`）で送る（[文の送り方](sql.ja.md#文の送り方)）。他の Shard 0 の操作と同じトランザクションに含められ、冪等キーによる二重発火防止も働く。テナント ID を指定したトランザクションには書けない（`INVALID_REQUEST`）。
 * `AT <式>` は、イベントの `_scheduled_at` ヘッダに入れる `TIMESTAMP` の式を指定する。省略した場合は、そのトランザクションのコミット時刻を使う。`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
@@ -92,7 +91,7 @@ TRIGGER SCHEDULE billing.daily_report AT TIMESTAMP '2026-03-31 18:00:00Z';
 * `TRIGGER SCHEDULE` は、Schedule の自動発火の状態（最後に数えた予定の時刻、次回の予定の時刻、出さなかった回数）を変えない。
 * 一時停止中（[一時停止](#一時停止)）の Schedule に対しても実行できる。
 * 発行先の Stream が満杯で `on_full = 'REJECT'` の場合は `STREAM_FULL`、ディスクの空きが足りない場合は `DISK_FULL` で失敗する。`'DROP_OLDEST'` の Stream では、`EMIT` と同じく古いイベントを削除して出す。
-* `RETURNING` には、[Stream を読む](streams.ja.md#stream-を読む)の表にある列を書ける。`EMIT` と同じく、`seq`、`emitted_at`、`visible_at` は対話型トランザクションの `RETURNING` には書けない（[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。件数は常に `1` を返す。
+* `RETURNING` には、[Stream を読む](streams.ja.md#stream-を読む)のシステム列 8 列と発行先 Stream の定義列を書ける。`EMIT` と同じく、`_seq`、`_emitted_at`、`_visible_at`（およびそれらを含む `RETURNING *`）は対話型トランザクションの `RETURNING` には書けない（[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。件数は常に `1` を返す。
 * 要る権限は、その Schedule の `TRIGGER` 権限である（[権限](security.ja.md#権限)）。
 
 ## 一時停止
@@ -150,10 +149,10 @@ Schedule の自動発火を、一時的に止める。メンテナンス中な�
 | やりたいこと | 使う仕組み | 理由 |
 | --- | --- | --- |
 | 期限切れの履歴や行の削除、特定列の消去 | テーブルの `TTL`（[テーブル](tables.ja.md)） | ワーカーを立てずに DB 側で完結できる |
-| 顧客・エンティティごとの繰り返し（契約更新日、顧客別の通知時刻など） | `EMIT ... VISIBLE AT` ＋ `NAMED` による自己再スケジュール（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)） | 処理の `ACK` と次回の予約を同一テナント・同一シャードの 1 トランザクションで原子的に確定できる。設定変更時は `scheduled_events()` の `receipt` と `CANCEL` で取り消せる |
+| 顧客・エンティティごとの繰り返し（契約更新日、顧客別の通知時刻など） | `EMIT ... VISIBLE AT` ＋ `NAMED` による自己再スケジュール（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)） | 処理の `ACK` と次回の予約を同一テナント・同一シャードの 1 トランザクションで原子的に確定できる。設定変更時は `scheduled_events()` の `_receipt` と `CANCEL` で取り消せる |
 | システム全体の一斉定期実行（日次バッチ、全テナント走査など） | `SCHEDULE` | 外部のスケジューラや分散ロックを持たずに、HA リーダーから確実に 1 回発火できる |
 
-* **テナントごとの一斉定期処理（2 段構成）：** `SCHEDULE` が出すイベントはテナントなしである。全テナントへ同じ時刻に処理を行いたい場合は、イベントを受け取ったディスパッチャ・ワーカーが `CROSS TENANT` の `Query` で条件に合う対象テナントを取得し、テナントごとのトランザクションで実処理用の Stream へ `EMIT` する（`idempotency_key` や `NAMED` を付ければ途中失敗からのやり直しでも二重発行しない）。投入されたイベントは、テナント間の公平な配信で並列に処理される。
-* **Stream と Consumer の構成：** `WORKQUEUE` の 1 本の Stream に、通常の `EMIT` と複数の `SCHEDULE` を別々の `type` で流すことも、用途ごとに Stream を分けることもできる。`LIMITS` の Stream に複数の Consumer をぶら下げる場合、Schedule が出したイベントはその `type` に一致するすべての Consumer へ届く。
-* **ワーカー停止中に溜まったイベントの扱い：** ワーカーが止まっていた間に出たイベントは Stream に残り、再開後に順で届く。古い予定を飛ばしたい処理は、ワーカー側で `_scheduled_at` ヘッダと現在時刻を比べて古すぎるイベントを即 `ACK` する。保持量は `max_age` で決めるが、`max_age` は処理中のイベントも削除するため、処理時間より長く設定する。
+* **テナントごとの一斉定期処理（2 段構成）：** `SCHEDULE` が出すイベントはテナントなしである。全テナントへ同じ時刻に処理を行いたい場合は、イベントを受け取ったディスパッチャ・ワーカーが `CROSS TENANT` の `Query` で条件に合う対象テナントを取得し、テナントごとのトランザクションで実処理用の型付き Stream へ `EMIT` する（`idempotency_key` や `NAMED` を付ければ途中失敗からのやり直しでも二重発行しない）。投入されたイベントは、テナント間の公平な配信で並列に処理される。
+* **Stream と Consumer の構成：** 定期処理の種類ごとに `0` 列（または全列省略可能）の Stream を分けて 1 対 1 に構成することも、複数の `SCHEDULE` を同じ Stream へ流してワーカー側で `_headers['_schedule']` で見分けることもできる。`LIMITS` の Stream に複数の Consumer をぶら下げる場合、Schedule が出したイベントはすべての Consumer へ届く。
+* **ワーカー停止中に溜まったイベントの扱い：** ワーカーが止まっていた間に出たイベントは Stream に残り、再開後に順で届く。古い予定を飛ばしたい処理は、ワーカー側で `_headers['_scheduled_at']` と現在時刻を比べて古すぎるイベントを即 `ACK` する。保持量は `max_age` で決めるが、`max_age` は処理中のイベントも削除するため、処理時間より長く設定する。
 * **検証の使い分け：** 開発中の通常 DB でワーカーの動作を 1 回試すときや特定日付の補完を行うときは `TRIGGER SCHEDULE` を使う。cron 式の解釈、夏時間、`VISIBLE AFTER` の遅延、`ack_wait` の期限切れといった時間経過そのものを結合テストするときは、`--in-memory` と `TestService.AdvanceClock` を使う（[開発とテスト](operations.ja.md#開発とテスト)）。

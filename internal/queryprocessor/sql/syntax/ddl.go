@@ -15,6 +15,17 @@ func (p *parser) createTable() *CreateTable {
 		c.IfNotExists = true
 	}
 	c.Name = p.objectName("the name of a table")
+	p.tableElements(c)
+	if t := p.peek(); isWord(t, "TTL") {
+		c.TTLAt = t.pos
+		p.acceptKeyword("TTL")
+		c.TTL = p.expr()
+	}
+	return c
+}
+
+// tableElements parses '(' <column or table element>, ... ')' into c.
+func (p *parser) tableElements(c *CreateTable) {
 	p.expect(tLParen)
 	for {
 		t := p.peek()
@@ -44,12 +55,6 @@ func (p *parser) createTable() *CreateTable {
 		p.advance()
 	}
 	p.expect(tRParen)
-	if t := p.peek(); isWord(t, "TTL") {
-		c.TTLAt = t.pos
-		p.acceptKeyword("TTL")
-		c.TTL = p.expr()
-	}
-	return c
 }
 
 // isKeywordAt says whether the token i places after the next token is the

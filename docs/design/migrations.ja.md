@@ -159,12 +159,12 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | 差 | `diff` がすること |
 | --- | --- |
 | 宣言にだけある、名前空間、名目型、テーブル、Stream、Consumer、Schedule、ロール、権限 | 作る文を書く |
-| 宣言にだけある列 | `ADD COLUMN` を書く。ジョブになる種類の列は、`IN BACKGROUND` を付ける |
+| 宣言にだけある列 | `ADD COLUMN` を書く。テーブルでジョブになる種類の列は `IN BACKGROUND` を付け、既存の Stream に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
 | 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更。`DECIMAL` の桁を広げる変更。`TIMESTAMP` のタイムゾーンの引数の変更。生成列を普通の列にする変更。テーブルと列の `TTL` の違い | 変える文を書く |
-| `NULL` を許さないようにする変更 | 変える文を書く。`IN BACKGROUND` を付ける |
-| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | `ALTER TABLE ... ADD ... IN BACKGROUND` を書く |
+| `NULL` を許さないようにする変更 | テーブルでは `IN BACKGROUND` を付けて変える文を書く。Stream では変える文がないため止まる |
+| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | テーブルでは `ALTER TABLE ... ADD ... IN BACKGROUND` を書く。既存の Stream への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER STREAM ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
 | Stream、Consumer、Schedule の、変更できる設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値を書く |
-| ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER TABLE ... DROP LINK <リンク名>`） |
+| ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER TABLE ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM } ... DROP CONSTRAINT <制約名>`） |
 | 名目型の基底型の違い | 古い名目型を消す文と、新しい基底型で作る文を書く（使っている列が残っていれば、検証の段階で止まる） |
 | ディレクトリの側にだけある、テーブル、列、Stream、Consumer、Schedule | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
 | 変える文がない属性の違い | 利用者の指定を求める。`--drop` で指定された場合は、消す文と、作り直す文を書く |
@@ -173,7 +173,6 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 
 * どの操作がすぐ終わり、どの操作がジョブになるかは、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。
 * 変える文がない属性とは、主キー、`TENANT KEY`、`SHARED`、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Stream の `retention`、Consumer が購読する Stream、Schedule の発行先 Stream である。
-* `'WORKQUEUE'` の Stream の Consumer について、同じファイルの中で `ALTER CONSUMER` や `CREATE CONSUMER` が複数ある場合、`diff` は途中の状態でフィルタが重ならない順に文を並べる（[フィルタ](consumers.ja.md#フィルタ)）。どの順でも重なりを避けられない場合（2 つの Consumer の間でフィルタを入れ替える場合や、ジョブより後のファイルで消す Consumer と重なる場合）は、止まる（[段階に分ける変更](#段階に分ける変更)）。
 * 名前が同じで定義が違うリンクや制約を、消して作り直す文は、書かない。作るジョブが終わるまで、リンクや制約がない状態になるためである。ジョブが失敗すると、ないまま残る。
   * 新しい名前を付けると、`diff` は、新しいものを作る文を先に、古いものを消す文を最後に書く。
 * 同じ `diff` で作るテーブルの索引とリンクは、`CREATE TABLE`（または `CREATE APPEND ONLY TABLE`）の中に直接書く（新しいテーブルどうしが互いに `LINK` で指し合う場合は、循環を切る側のリンクを同じファイルの `ALTER TABLE ... ADD LINK` で書く）。
@@ -185,13 +184,13 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 
 | 指定 | 意味 |
 | --- | --- |
-| `--rename <古い名前>=<新しい名前>` | 名前を変えた。`diff` は、名前を変える文を書く。テーブルと列に使える |
-| `--drop <名前>` | 消す。`diff` は、消す文を書く。テーブル、列、Stream、Consumer、Schedule に使える |
+| `--rename <古い名前>=<新しい名前>` | 名前を変えた。`diff` は、名前を変える文を書く。テーブル、Stream、およびテーブルと Stream の列に使える |
+| `--drop <名前>` | 消す。`diff` は、消す文を書く。テーブル、Stream、テーブルと Stream の列、Consumer、Schedule に使える |
 
 * どちらの指定もない場合、`diff` は止まる。止まるときは、そのまま実行できる形で、足りない指定を表示する。
-* 名前は、テーブル、Stream、Consumer、Schedule では `[<名前空間>.]<名前>` と書く。列では `[<名前空間>.]<テーブル>.<列>` と書く。
+* 名前は、テーブル、Stream、Consumer、Schedule では `[<名前空間>.]<名前>` と書く。列では `[<名前空間>.]<テーブルまたは Stream>.<列>` と書く。
   * 2 通りに読める場合は、エラーとする。名前空間から書く。
-  * `<新しい名前>` には、名前空間もテーブルも付けない。
+  * `<新しい名前>` には、名前空間もテーブル・Stream 名も付けない。
 * 宣言にもある名前を `--drop` で指定すると、作り直しになる。`diff` は、古いものを消す文と、宣言のとおりに作る文を書く。変える文がない属性は、この方法で変える。
   * 作り直すと、そのオブジェクトのデータは消える。Consumer では、配信の位置と DLQ が消える。
 * 差に使われなかった指定は、エラーとする。

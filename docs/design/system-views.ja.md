@@ -112,14 +112,25 @@
 Stream ごとに 1 行を返す。
 
 
-* `event_count` と `size_bytes` には、[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)も含める。`on_full = 'REJECT'` の Stream で DLQ 移行イベントにより保持容量が `max_size`（[`system.stream_tenants`](#systemstream_tenants) では `max_size_per_tenant`）を超えた場合、`utilization_pct` は `100` を超える値を返す。
-* `scheduled_event_count` は、その Stream に保持している、まだ見えていない時刻指定イベントの件数である。`next_scheduled_at` は、そのうち最も早く見えるようになる時刻であり、予約がなければ `NULL` とする（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)）。
+* `scheduled_event_count` は、その Stream に保持している、まだ見えていない時刻指定イベントの件数である。`next_scheduled_at` は、そのうち最も早く見えるようになる時刻であり、予約がなければ `NULL` とする（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)）。Consumer は常に Stream 全体を購読するため、`unmatched_count` と `oldest_unmatched_age` は持たない（実装する変更で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) から除く）。
 
 ### `system.stream_tenants`
 
 Stream とテナントの組ごとに 1 行を返す。テナントなしのイベントは `tenant IS NULL` となる。
 
 * `scheduled_event_count` と `next_scheduled_at` は、その Stream とテナントの組に属する未可視イベントの件数と、次に可視になる時刻である。
+
+### `system.stream_columns`
+
+Stream に定義された列ごとに 1 行を返す（[`CREATE STREAM`](streams.ja.md#create-stream)）。
+
+* 列は、`schema_name`（`STRING`）、`stream_name`（`STRING`）、`column_name`（`STRING`）、`ordinal_position`（`UINT64`、定義順で `1` から始まる番号）、`data_type`（`STRING`）、`is_nullable`（`BOOL`）、`default_expr`（`Nullable(STRING)`）、`generated_expr`（`Nullable(STRING)`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する変更で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
+### `system.stream_constraints`
+
+Stream の `CHECK` 制約ごとに 1 行を返す（[`CREATE STREAM`](streams.ja.md#create-stream)）。
+
+* 列は、`schema_name`（`STRING`）、`stream_name`（`STRING`）、`constraint_name`（`STRING`）、`check_expr`（`STRING`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する変更で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.consumers`
 
@@ -128,7 +139,7 @@ Consumer ごとに 1 行を返す。
 
 * `state` の `'PAUSED'` は、[一時停止](consumers.ja.md#一時停止)にある。
 
-* 設定項目の意味は、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)にある（`max_defer` は `UINT64` で返し、実装する変更で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。`start_at` は、作成のときにだけ働くので、列を持たない。
+* 設定項目の意味は、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)にある（`filter` は持たず、`max_defer` は `UINT64` で返す。実装する変更で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。`start_at` は、作成のときにだけ働くので、列を持たない。
 
 ### `system.consumer_tenants`
 
@@ -145,7 +156,7 @@ Consumer とテナントの組ごとに 1 行を返す。テナントなしの�
 
 Schedule ごとに 1 行を返す（[Schedule](schedules.ja.md)）。
 
-* 列は、`schema_name`、`schedule_name`、`stream_schema`、`stream_name`、`cron`、`time_zone`、`type`、`state`（`'ACTIVE'` または `'PAUSED'`）、`paused_at`、`next_at`、`blocked_reason`（`'STREAM_FULL'`、`'DISK_FULL'`、または `NULL`）、`last_scheduled_at`、`skipped_count` である。
+* 列は、`schema_name`、`schedule_name`、`stream_schema`、`stream_name`、`cron`、`time_zone`、`state`（`'ACTIVE'` または `'PAUSED'`）、`paused_at`、`next_at`、`blocked_reason`（`'STREAM_FULL'`、`'DISK_FULL'`、または `NULL`）、`last_scheduled_at`、`skipped_count` である。
 * `state` の `'PAUSED'` は、[一時停止](schedules.ja.md#一時停止)にある。`skipped_count` が数える、出さなかった回は、[出す規則](schedules.ja.md#出す規則)にある。
 
 
@@ -273,7 +284,7 @@ GROUP BY fingerprint, statement, reason;
   * `execution_time_us`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）の実行時間の合計（マイクロ秒）。
   * `scan_bytes`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）が走査したバイト数の合計（バイト）。
   * `write_bytes`（`UINT64`）：コミットしたトランザクション（コミットした DML のジョブの塊を含む）が書き込んだバイト数の合計（バイト）。
-  * `emitted_event_count`（`UINT64`）：コミットで確定した `EMIT` イベント（構造化 `Emit`、`TRIGGER SCHEDULE`、および Schedule の自動発火を含み、[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)は含めない）の件数。
+  * `emitted_event_count`（`UINT64`）：コミットで確定した `EMIT` イベント（構造化 `EmitMutation`、`TRIGGER SCHEDULE`、および Schedule の自動発火を含む）の件数。
   * `delivered_event_count`（`UINT64`）：Consumer が配信したイベント（再配信を含む）の件数。
   * `settled_event_count`（`UINT64`）：コミットしたトランザクションと `Settle` で適用した決着（`ACK`、`NAK`、`TERM`）の件数。
 

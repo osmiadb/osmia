@@ -348,3 +348,22 @@ func TestBindProjectionsCastAndUnnestForms(t *testing.T) {
 		}
 	}
 }
+
+// Typed CREATE STREAM, column/constraint ALTER STREAM actions, and typed EMIT
+// return UNIMPLEMENTED until their execution support is built.
+func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for _, sql := range []string{
+		"CREATE STREAM s (id INT64, CHECK (id >= 0)) WITH (retention = 'LIMITS')",
+		"CREATE STREAM s WITH (retention = 'WORKQUEUE')",
+		"ALTER STREAM s ADD COLUMN note Nullable(STRING)",
+		"ALTER STREAM s RENAME TO s2",
+		"EMIT INTO s (id) VALUES (1)",
+		"EMIT INTO s",
+	} {
+		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
+			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)
+		}
+	}
+}

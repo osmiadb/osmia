@@ -391,11 +391,41 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "if-not-exists")
 		}
 		items = append(items, n.Name)
-		if n.Settings != nil {
+		for _, c := range n.Columns {
+			items = append(items, dumpColumn(c))
+		}
+		for _, c := range n.Constraints {
+			items = append(items, dumpConstraint(c))
+		}
+		for _, ix := range n.Indexes {
+			items = append(items, "(index "+dump(ix.Column)+")")
+		}
+		for _, l := range n.Links {
+			items = append(items, dumpLink(l))
+		}
+		for range n.Shares {
+			items = append(items, "shared")
+		}
+		for _, k := range n.TenantKeys {
+			items = append(items, "(tenant-key "+dump(k)+")")
+		}
+		for _, k := range n.TimeIndexes {
+			items = append(items, "(time-index "+dump(k)+")")
+		}
+		if n.WithSettings {
+			items = append(items, "(with "+settings(n.Settings)+")")
+		} else if n.Settings != nil {
 			items = append(items, settings(n.Settings))
+		}
+		if n.TTL != nil {
+			items = append(items, "(ttl "+dump(n.TTL)+")")
 		}
 		list("create-stream", items...)
 	case *AlterStream:
+		if n.Alter != nil {
+			list("alter-stream", n.Name, dumpAlter(n.Alter))
+			break
+		}
 		list("alter-stream", n.Name, settings(n.Settings))
 	case *DropStream:
 		items := []any{}
@@ -432,7 +462,16 @@ func dumpTo(b *strings.Builder, n any) {
 	case *TruncateStream:
 		list("truncate-stream", n.Stream)
 	case *Emit:
-		items := []any{n.Stream, "(type " + dump(n.Type) + ")"}
+		items := []any{n.Stream}
+		if n.Type != nil {
+			items = append(items, "(type "+dump(n.Type)+")")
+		}
+		if n.Columns != nil {
+			items = append(items, "(columns "+dumpList(idents(n.Columns))+")")
+		}
+		for _, row := range n.Values {
+			items = append(items, "(values "+dumpList(exprs(row))+")")
+		}
 		if n.OrderingKey != nil {
 			items = append(items, "(ordering-key "+dump(n.OrderingKey)+")")
 		}

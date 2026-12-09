@@ -8,10 +8,10 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
    一括トランザクションは `ExecuteTx`（単一 RPC）で、対話型トランザクションは `Transaction`（gRPC 双方向ストリーム）で提供する。`ExecuteTx` は 1 回の RPC にテナント ID、`fence_token`（[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)）、条件ガード付き SQL 文、構造化 `AppendBatch`、構造化 `Emit`、DLQ 直接投入用の構造化 `DeadLetterMutation`（[DLQ](consumers.ja.md#dlq)）、決着（`Settlement`）、冪等キーをまとめて送れるため、HTTP/JSON からもそのまま利用できる（`QueryRequest` と `BeginTx` も同様に任意の `fence_token` を持つ。実装する PR で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。公式 SDK は、対話型トランザクションを関数として受け取り、競合時に自動でやり直す API（例：`db.Transaction(ctx, func(tx) error)`）を主な入り口とする。
 2. **SQL 文と構造化フィールドの併用：**
    `EMIT`、`CANCEL`、`ACK` / `NAK` / `DEFER` / `TERM`、および Append-Only テーブルへの追記（`AppendBatch`）は、SQL 文としてだけでなく、`ExecuteTx` の Protobuf 構造化フィールドとしても渡せる。
-   * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** SQL では `EMIT ... FROM`、`INSERT ... SELECT`、`RETURNING`、対話型トランザクション、CLI で自然に書け、構造化フィールドではバイナリペイロード、大量行のバッチ追記を SQL 文字列の組み立てやエスケープなしに型安全かつ高スループットに扱えるためである。
+   * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** SQL では `EMIT ... FROM`、`INSERT ... SELECT`、`RETURNING`、対話型トランザクション、CLI で自然に書け、構造化フィールドではバイナリ列を含むイベントや大量行のバッチ追記を SQL 文字列の組み立てやエスケープなしに型安全かつ高スループットに扱えるためである。
      * HTTP/JSON の補助口の利用者には、公式 SDK がない。構造化フィールドがあれば、イベントと追記する行を JSON の値として送れ、SQL 文字列を組み立てずに済む。
      * `ExecuteTxRequest.settlements` は、`Settle` RPC の `SettleAction` と同じ形で、受け取った配信の決着を書き込みと同じトランザクションで確定する。一度に決着する `receipt` の数は実行時まで決まらないため、`receipt` ごとに SQL 文を作らずに済むようにする。
-   * 構造化 `EmitMutation` は、`EMIT` 文の `FROM` 句と `RETURNING` 句以外の句に対応する（`visible_at` は `VISIBLE AT` に、`visible_after` は `VISIBLE AFTER` に対応する）。
+   * 構造化 `EmitMutation` は、`EMIT` 文の `FROM` 句と `RETURNING` 句以外の句に対応する（`columns` と `values` で対象 Stream の非生成列に値を渡し、`visible_at` は `VISIBLE AT` に、`visible_after` は `VISIBLE AFTER` に対応する。省略された列への `DEFAULT` 適用、生成列の自動計算、`columns` の重複・生成列指定・要素数不一致に対する `INVALID_REQUEST`、および権限・型・`NOT NULL`・`CHECK` 制約・大きさの上限の検証は SQL の `EMIT` と同じ規則に従う）。
    * 構造化 `AppendBatch` は、Append-Only テーブルへの複数行の一括追記に対応する（通常テーブルを指定した場合はエラー `INVALID_REQUEST`）。省略された列には `DEFAULT`（およびテナント付きトランザクションの `TENANT KEY` 列にはトランザクションのテナント ID、生成列は自動計算）を適用し、権限・型・`NOT NULL`・`CHECK` 制約・テナント一致・大きさの上限は SQL の `INSERT` と同じ規則で検証する。
      * `columns` に重複した列名や生成列を指定した場合、または各 `Row` の値の数が `columns` の数と一致しない場合はエラー（`INVALID_REQUEST`）とする。
      * `rows` が空の場合も、テーブルの存在・権限・`columns` の妥当性を検証したうえで `count = 0` を返す。
@@ -32,7 +32,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 
 サービスの定義は [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) にある。
 
-* `Settlement` と `SettleAction` は `defer`（`Defer`：`delay` は必須の `google.protobuf.Duration`、`reason` は任意の `string`）を持ち、`DeliveredMessage` は `defer_count`（`uint64`：先送りした回数）を持ち、`deliver_count` は先送り後の再配信を除いた配信回数を運ぶ（実装する変更で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
+* `EmitMutation` と `DeadLetterMutation` は `type`・`payload` の代わりに `columns`（`repeated string`）と `values`（`repeated Value`）を持ち、`DeliveredMessage` は `type`・`payload` の代わりに `columns`（`repeated Column`）と `values`（`repeated Value`）を持つ。また、`Settlement` と `SettleAction` は `defer`（`Defer`：`delay` は必須の `google.protobuf.Duration`、`reason` は任意の `string`）を持ち、`DeliveredMessage` は `defer_count`（`uint64`：先送りした回数）を持ち、`deliver_count` は先送り後の再配信を除いた配信回数を運ぶ（実装する変更で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 
 ## `Query` の結果
 
@@ -52,7 +52,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 * `page_size` に `1` 以上を指定できるのは、次の条件をすべて満たす `SELECT`（および、その `SELECT` に付けた [`EXPLAIN`](sql.ja.md#explain)）に限る。満たさない文は、行があるかどうかによらず、エラー（`INVALID_REQUEST`）とする。
   * 最上位に `ORDER BY` があり、最上位に `LIMIT`、`GROUP BY`、`HAVING`、集計関数、`DISTINCT`、`UNION` / `UNION ALL`、`unnest` がない。
   * `FROM` が読む対象が、1 つの通常テーブル、1 つの Append-Only テーブル、`FROM <stream>`、`dead_letters()`、`scheduled_events()` のどれかである（`WITH` のクエリを `FROM` で読む文、システムビュー、`FROM` のない `SELECT` には使えない。`WHERE` や選択リストのサブクエリおよび `WITH` は書ける）。
-  * 対象が 1 つのテナントまたはテナントなしに定まっていること。非テナントテーブル（テナント指定リクエストから読む `SHARED` テーブルを含む）、リクエストで `tenant` を指定した `TENANT KEY` テーブル、および Stream・`dead_letters()`・`scheduled_events()` のうちリクエストで `tenant` を指定したか、テナントなしのトランザクション（Shard 0）か、`WHERE` の一番外側の `AND` で `tenant = <式>` または `tenant IS NULL` により固定した読み取りが、これに当たる（複数テナントを横断する読み取りには使えない）。
+  * 対象が 1 つのテナントまたはテナントなしに定まっていること。非テナントテーブル（テナント指定リクエストから読む `SHARED` テーブルを含む）、リクエストで `tenant` を指定した `TENANT KEY` テーブル、および Stream・`dead_letters()`・`scheduled_events()` のうちリクエストで `tenant` を指定したか、テナントなしのトランザクション（Shard 0）か、`WHERE` の一番外側の `AND` で `_tenant = <式>` または `_tenant IS NULL` により固定した読み取りが、これに当たる（複数テナントを横断する読み取りには使えない）。
   * `EXPLAIN <SELECT>` に `page_size` と `page_token` を付けた場合は、対象の `<SELECT>` についてページングの検査を行い、`EXPLAIN` 自身の行はページングせずにすべて返し、`next_page_token` と `prev_page_token` は空にする。
 * **一意な順序の自動補完：** サーバーは、`ORDER BY` のキーの末尾に、対象の一意なキーを補い、全順序を確定させる。補うキーの向きは、`ORDER BY` の最後の項と同じ向きである。すでに `ORDER BY` にある列は、補わない。選択リストに `ORDER BY` の列や一意なキーを含める必要はない。
   * 一意なキーは、通常テーブルでは主キーである。他の対象の一意なキーは、[宣言と制約の規則](tables.ja.md#宣言と制約の規則)（Append-Only テーブル）、[Stream を読む](streams.ja.md#stream-を読む)（`FROM <stream>` と `scheduled_events()`）、[DLQ](consumers.ja.md#dlq)（`dead_letters()`）にある。
@@ -141,7 +141,7 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 
 `metadata` の項目の一覧は [`defs/reasons.txtpb`](../../defs/reasons.txtpb)（`metadata_fields`）にある。値はすべて文字列で、番号は 10 進数で書く。当てはまらない項目は付けない。
 
-* 列、リンク、索引、制約の `objectName` に名前空間を付けないのは、どれもテーブルの中で一意であり（索引は対象の列の名前で表す）、文の中で列やリンクを `<テーブル>.<名前>` の形で指すのと同じ形にするためである。
+* 列、リンク、索引、制約の `objectName` に名前空間を付けないのは、どれもテーブルまたは Stream の中で一意であり（索引は対象の列の名前で表す）、文の中で列やリンクを `<テーブル>.<名前>` の形で指すのと同じ形にするためである（Stream の列や制約に対する `NOT_NULL_VIOLATION`・`CHECK_VIOLATION` では `table` の代わりに `stream` に `<名前空間>.<名前>` を付ける。実装する変更で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に加える）。
 * 対話型トランザクションでは、`stepIndex` を付けない。文を 1 つずつ送るためである。
 * `stepIndex` を文の構文解析とパラメータのエラーにも付けるのは、どちらも位置が 1 つの文に決まるためである。
 * 削除されたテーブルや列に書き込んだトランザクションが、コミットで受け取る `OBJECT_NOT_FOUND`（[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)）には、`stepIndex` を付けない。このエラーは、文を実行したときではなく、すべての文を実行した後のコミットで起きるためである。そのテーブルや列に書いた文が、2 つ以上あることもある。

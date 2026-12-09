@@ -95,7 +95,7 @@
 * 結果は文ごとに、送った順に返す。文ごとの結果の内容は、[文の結果](sql.ja.md#文の結果)にある。
 * 構造化 `AppendBatch` の結果も、送った順に、送った要素ごとに挿入行数（`count`）を返す。
 * 構造化 `Emit` の結果も、送った順に、送った要素ごとに 1 つずつ返す。`ON_CONFLICT_IGNORE` により出さなかった要素は、`ignored` を付けて返し、他の項目は空にする。
-* 構造化 `DeadLetterMutation` の結果も、送った順に、送った要素ごとに `event_id` と `seq` を 1 つずつ返す。
+* 構造化 `DeadLetterMutation` の結果も、送った順に、送った要素ごとに `event_id` と `seq`（SQL の列名は `_event_id` と `_seq`）を 1 つずつ返す。
 * 途中で失敗した場合は全体を取り消し、部分的な結果は返さない。エラーだけを返す。
 * 一括の中に `SELECT` を書ける。同じ一括の中で先に書いた内容も読める。
 * 応答の大きさには上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。大量の行を読む場合は `Query` を使う。
@@ -105,8 +105,8 @@
 ## 対話型トランザクションの結果
 
 * 文が一つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
-* コミットのときに決まる列は、途中の `EMIT ... RETURNING` では返せない（[`EMIT`](streams.ja.md#emit)）。それらの値は、コミットの応答の `emits` で返す。`event_id` と `receipt` は途中でも返せる。
-* コミットの応答の `emits` には、そのトランザクションの `EMIT`、`TRIGGER SCHEDULE`、および構造化 `Emit` で出したイベントをすべて、出した順に並べる（決着に伴って DB が発行した[DLQ 移行イベント](consumers.ja.md#dlq-移行イベント)は含めない）。各要素は `event_id`（および時刻指定があれば `receipt`）を持つ。途中の `RETURNING event_id` で受け取った値と照らせば、どの `EMIT` で出したイベントかが分かる。
+* コミットのときに決まる列は、途中の `EMIT ... RETURNING` や `TRIGGER SCHEDULE ... RETURNING` では返せない（[`EMIT`](streams.ja.md#emit)）。それらの値は、コミットの応答の `emits` で返す。`_event_id`、`_receipt`、および Stream の定義列は途中でも返せる。
+* コミットの応答の `emits` には、そのトランザクションの `EMIT`、`TRIGGER SCHEDULE`、および構造化 `EmitMutation` で出したイベントをすべて、出した順に並べる。各要素は `event_id`（および時刻指定があれば `receipt`）を持つ。途中の `RETURNING _event_id` で受け取った値と照らせば、どの `EMIT` で出したイベントかが分かる。
 
 ## 冪等キー（`idempotency_key`）
 

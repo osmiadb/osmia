@@ -140,6 +140,13 @@ func (p *parser) alterTable() *AlterTable {
 	a := &AlterTable{At: p.advance().pos}
 	p.expectKeyword("TABLE")
 	a.Name = p.objectName("the name of a table")
+	p.alterAction(a, "the name of a table")
+	return a
+}
+
+// alterAction parses <action> [IN BACKGROUND] into a. renameWant describes
+// the object name expected after RENAME TO.
+func (p *parser) alterAction(a *AlterTable, renameWant string) {
 	a.ActionAt = p.peek().pos
 	switch {
 	case p.acceptKeyword("ADD"):
@@ -148,7 +155,7 @@ func (p *parser) alterTable() *AlterTable {
 		p.alterDrop(a)
 	case p.acceptKeyword("RENAME"):
 		if p.acceptKeyword("TO") {
-			a.Action, a.NewName = AlterRenameTable, p.ident("the name of a table")
+			a.Action, a.NewName = AlterRenameTable, p.ident(renameWant)
 			break
 		}
 		p.expectKeyword("COLUMN")
@@ -175,7 +182,6 @@ func (p *parser) alterTable() *AlterTable {
 		p.unexpected("ADD, DROP, RENAME, ALTER, REBUILD, or SET")
 	}
 	a.InBackground = p.inBackground()
-	return a
 }
 
 // alterAdd parses the action after ADD: COLUMN <column definition>, INDEX

@@ -17,10 +17,22 @@ func TestStreamStatements(t *testing.T) {
 		},
 		{"CREATE STREAM if", "(create-stream if)"},
 		{"CREATE STREAM s (a = ?, b = f(1))", "(create-stream s (settings a = ?0, b = (call f 1)))"},
+		{
+			"CREATE STREAM IF NOT EXISTS billing.invoice_paid (invoice_id billing.invoice_id, amount DECIMAL(12, 2), paid_at TIMESTAMP DEFAULT NOW(), CHECK (amount >= 0)) WITH (retention = 'LIMITS', max_age = '7 days')",
+			"(create-stream if-not-exists billing.invoice_paid (column invoice_id (named billing.invoice_id)) (column amount (DECIMAL 12 2)) (column paid_at TIMESTAMP (default (call NOW))) (check (>= amount 0)) (with (settings retention = 'LIMITS', max_age = '7 days')))",
+		},
+		{
+			"CREATE STREAM billing.daily_report_ticks WITH (retention = 'WORKQUEUE')",
+			"(create-stream billing.daily_report_ticks (with (settings retention = 'WORKQUEUE')))",
+		},
 
 		// ALTER STREAM.
 		{"ALTER STREAM s SET (max_age = NULL)", "(alter-stream s (settings max_age = NULL))"},
 		{"alter stream app.s set (on_full = 'DROP_OLDEST', max_size = '1.5 GiB')", "(alter-stream app.s (settings on_full = 'DROP_OLDEST', max_size = '1.5 GiB'))"},
+		{"ALTER STREAM billing.invoice_paid ADD COLUMN note Nullable(STRING)", "(alter-stream billing.invoice_paid (add-column (column note (NULLABLE STRING))))"},
+		{"ALTER STREAM billing.invoice_paid RENAME TO payments", "(alter-stream billing.invoice_paid (rename-to payments))"},
+		{"ALTER STREAM billing.invoice_paid ADD CONSTRAINT c CHECK (note IS NOT NULL)", "(alter-stream billing.invoice_paid (add (check c (not-is-null note))))"},
+		{"ALTER STREAM billing.invoice_paid DROP CONSTRAINT c", "(alter-stream billing.invoice_paid (drop-constraint c))"},
 
 		// DROP STREAM.
 		{"DROP STREAM s", "(drop-stream s)"},
@@ -63,6 +75,19 @@ func TestStreamStatements(t *testing.T) {
 			"(emit e (type 'x') (payload p) (visible-after d) (from (t as r) (func unnest r.items as i)) (order-by i))",
 		},
 		{"EXPLAIN EMIT INTO s TYPE 'a' PAYLOAD ?", "(explain (emit s (type 'a') (payload ?0)))"},
+		{
+			"EMIT INTO billing.invoice_paid (invoice_id, amount) VALUES (?, ?), (1, 2) ORDERING KEY 'k' HEADERS MAP['h' => 'v'] RETURNING _event_id, invoice_id",
+			"(emit billing.invoice_paid (columns invoice_id amount) (values ?0 ?1) (values 1 2) (ordering-key 'k') (headers (map (=> 'h' 'v'))) (returning [_event_id, invoice_id]))",
+		},
+		{
+			"EMIT INTO billing.invoice_overdue (invoice_id, amount) VALUES (i.id, i.amount) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE FROM billing.invoices AS i WHERE i.status = 'UNPAID' ORDER BY i.due_date RETURNING _event_id, _receipt",
+			"(emit billing.invoice_overdue (columns invoice_id amount) (values i.id i.amount) (visible-after (INTERVAL '1 hour') (named 'n') on-conflict-ignore) (from (billing.invoices as i)) (where (= i.status 'UNPAID')) (order-by i.due_date) (returning [_event_id, _receipt]))",
+		},
+		{"EMIT INTO billing.daily_report_ticks", "(emit billing.daily_report_ticks)"},
+		{
+			"EMIT INTO billing.daily_report_ticks VISIBLE AFTER INTERVAL '10 minutes'",
+			"(emit billing.daily_report_ticks (visible-after (INTERVAL '10 minutes')))",
+		},
 
 		// CANCEL.
 		{"CANCEL ?", "(cancel ?0)"},
@@ -121,10 +146,11 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"CREATE STREAM s ('max_age' = NULL)", "'max_age'", "expected the name of a setting, found a string literal"},
 		{"CREATE STREAM s SET (a = 1)", "SET", "expected the end of the statement, found a name"},
 		{"CREATE STREAM IF EXISTS s", "EXISTS", "expected the end of the statement, found a name"},
-		{"ALTER STREAM s (a = 1)", "(", "expected SET, found '('"},
+		{"ALTER STREAM s (a = 1)", "(", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found '('"},
 		{"ALTER STREAM s SET a = 1", "a", "expected '(', found a name"},
 		{"ALTER STREAM s SET ()", ")", "expected the name of a setting, found ')'"},
-		{"ALTER STREAM s", "", "expected SET, found the end of the statement"},
+		{"ALTER STREAM s", "", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found the end of the statement"},
+		{"CREATE STREAM s WITH ()", ")", "expected the name of a setting, found ')'"},
 		{"DROP STREAM", "", "expected the name of a stream, found the end of the statement"},
 		{"DROP STREAM s RESTRICT", "RESTRICT", "expected the end of the statement, found a name"},
 		{"TRUNCATE STREAM", "", "expected the name of a stream, found the end of the statement"},
@@ -132,8 +158,10 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"TRUNCATE STREAM s FOR NO TENANT", "FOR", "expected the end of the statement, found a reserved word"},
 		{"EMIT", "", "expected INTO, found the end of the statement"},
 		{"EMIT orders TYPE 'a' PAYLOAD p", "orders", "expected INTO, found a name"},
-		{"EMIT INTO TYPE 'a' PAYLOAD p", "'a'", "expected TYPE, found a string literal"},
-		{"EMIT INTO s PAYLOAD p", "PAYLOAD", "expected TYPE, found a name"},
+		{"EMIT INTO TYPE 'a' PAYLOAD p", "'a'", "expected the end of the statement, found a string literal"},
+		{"EMIT INTO s PAYLOAD p", "PAYLOAD", "expected the end of the statement, found a name"},
+		{"EMIT INTO s VALUES (1)", "VALUES", "expected the list of the columns that the EMIT writes, found a name; an EMIT with VALUES names its columns after the name of the stream"},
+		{"EMIT INTO s (a) VALUES (1), (2) FROM t", "FROM", "an EMIT with FROM takes at most one VALUES row"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD", "", "expected an expression, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' ORDERING k PAYLOAD p", "k", "expected KEY, found a name"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p TENANT t", "TENANT", "expected the end of the statement, found a name"},

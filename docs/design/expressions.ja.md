@@ -312,8 +312,8 @@ CREATE TABLE orders (
 
 | 呼ぶ場所 | 評価する回数 |
 | --- | --- |
-| 列の `DEFAULT` | 既定値を使う行ごとに 1 回 |
-| `INSERT ... VALUES` の値 | `VALUES` の行ごとに 1 回 |
+| 列の `DEFAULT` | 既定値を使う行またはイベントごとに 1 回 |
+| `INSERT ... VALUES`、`EMIT ... VALUES` の値 | `VALUES` の組ごとに 1 回 |
 | `SELECT` の選択リスト（`INSERT ... SELECT` を含む）、`RETURNING` | 文が出す行ごとに 1 回 |
 | `UPDATE` の `SET` | 変える行ごとに 1 回 |
 | `EMIT` の句 | 出すイベントごとに 1 回 |
@@ -349,13 +349,13 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
 
 * パラメータ `?` の型（`Array`・`Struct`・`Map` の内部要素の型、および[名目型](types.ja.md#名目型)を含む）は、実行時に送られたパラメータ値からではなく、**SQL の文の字面とスキーマの静的文脈だけから**決定する。
 * `?` の型は、置かれた位置の文脈または同じ演算・関数・構文の他の引数から、完全な型が 1 つに定まるすべての場所で双方向（左辺・右辺の順を問わない）に推論する。
-  * 列への書き込み：`INSERT ... VALUES`、最上位の `INSERT ... SELECT`（選択リストの `?` が挿入先の列へそのまま対応する場合）、`UPDATE ... SET`、`ON CONFLICT DO UPDATE`、および列の `TTL ... SET` の対象列の型。
+  * 列への書き込み：`INSERT ... VALUES`、最上位の `INSERT ... SELECT`（選択リストの `?` が挿入先の列へそのまま対応する場合）、`EMIT ... VALUES`、`UPDATE ... SET`、`ON CONFLICT DO UPDATE`、および列の `TTL ... SET` の対象列の型。
   * 句が型を固定する位置：`LIMIT`（`INT64`）、条件の位置（`WHERE`、`HAVING`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` の各引数。
   * 演算子・述語・添字・関数：比較演算子（`=`、`!=`、`<`、`<=`、`>`、`>=`）、`[NOT] BETWEEN`、`[NOT] IN (<式>, ...)`、`[NOT] IN (<query>)`、`IS [NOT] DISTINCT FROM`、`[NOT] LIKE` / `ESCAPE`（`STRING`）、`||`、相手側の型から `?` の型が 1 つに決まる算術演算（`+`、`-`、`*`、`/`、`%`。`TIMESTAMP - ?` のように複数の型候補がある位置や桁数が定まらない `DECIMAL` は `CAST` が要る）、`arr[?]`（`INT64`）、`map[?]`・`map_contains_key(map, ?)`（キー型 `K`）、配列関数 `has(arr, elem)`・`has_any(a, b)`・`has_all(a, b)`、および引数型が 1 つに決まる組み込み関数。
   * 複数の枝や要素の型を揃える構文：`CASE`、`COALESCE`、`NULLIF`、`ARRAY[...]`、`MAP[...]`、`UNION [ALL]` で対応する他の枝・要素・列の型。
   * 明示的な型指定：`CAST(? AS <型>)`、および下記の `FROM unnest(?) AS u(col1 T1, ...)`。
 * **`?` の `NULL` 許容と `CAST(? AS <型>)`：**
-  * 式の文脈から基底の型 `T` が推論された `?` は、実行時に `null_value` を渡せるよう `Nullable(T)`（`T` が `Nullable` で包めない `Array` または `Map` の場合は `T` のままとし、`null_value` は `TYPE_MISMATCH`）として扱う。列への書き込み位置（`VALUES (?)`、`SET col = ?` 等）では、`null_value` は `NULL` の書き込みとなり、非 `Nullable` 列では実行時に `NOT_NULL_VIOLATION` となる。
+  * 式の文脈から基底の型 `T` が推論された `?` は、実行時に `null_value` を渡せるよう `Nullable(T)`（`T` が `Nullable` で包めない `Array` または `Map` の場合は `T` のままとし、`null_value` は `TYPE_MISMATCH`）として扱う。列への書き込み位置（`INSERT` や `EMIT` の `VALUES (?)`、`SET col = ?` 等）では、`null_value` は `NULL` の書き込みとなり、非 `Nullable` 列では実行時に `NOT_NULL_VIOLATION` となる。
   * `CAST(? AS <型>)` は、`?` 自身の静的な型を `<型>` に直接固定する（`<型>` が `Nullable(...)` でない限り `null_value` は `TYPE_MISMATCH` となり、リクエストのパラメータ値も `<型>` に対応する `Value` フィールドで送る。たとえば `STRING` として送ったパラメータを SQL 側で `BYTES` へ変換したい場合は、`CAST(CAST(? AS STRING) AS BYTES)` と書く）。
 * **曖昧な `?` と要素型未確定の空配列クラッシュ防止：**
   * 静的文脈からも明示的な型指定からも型（`DECIMAL(p, s)` の桁数や、配列・マップ・`STRUCT(...)` の要素型を含む）が 1 つに定まらない `?` は、**実行時に非空の配列や値が渡された場合であっても、常にバインド時にエラー（`TYPE_MISMATCH`）とする**。

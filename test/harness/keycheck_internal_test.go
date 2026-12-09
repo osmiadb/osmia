@@ -581,3 +581,70 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		}
 	})
 }
+
+// A Transaction that ends before it sends the insert of its marker sends no
+// marker, and it can be the first send of its logical request: a kill of the
+// server refuses its connection. The logical requests of one key differ in
+// TTL, so such a send joins the group of its TTL, in any order of the starts.
+func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tx := func(invoked int, ttl int64, o Outcome, steps ...Step) Op {
+		op := Op{Worker: 0, Invoked: invoked, Ended: invoked + 1, Outcome: o, Request: &Request{Method: MethodTransaction, Tenant: "t1", Key: "k", TTLSeconds: ttl, Steps: steps}}
+		if o == OK {
+			op.Response = &Response{}
+		} else {
+			op.Error = "unavailable: connect: connection refused"
+		}
+		return op
+	}
+
+	t.Run("the first send of the reuse after the TTL sent no marker", func(t *testing.T) {
+		ops := []Op{
+			tx(0, shortTTLSeconds, OK, markerStepIn("t1", 1)),
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Steps: []Step{markerStepIn("t1", 99)}}, Response: &Response{}},
+			tx(4, longTTLSeconds, Fail),
+			tx(6, longTTLSeconds, OK, markerStepIn("t1", 2)),
+		}
+		c := makeSyntheticChecker(ops,
+			map[int][]logentry.LSN{0: {10}, 1: {11}, 2: {12}, 3: {12}},
+			nil,
+			[]logentry.LSN{10, 11, 12},
+			map[logentry.LSN]time.Time{10: base, 11: base.Add(2 * time.Second), 12: base.Add(2100 * time.Millisecond)},
+			nil,
+		)
+		if err := c.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		if c.group[2] != c.group[3] || c.group[2] == c.group[0] || c.marker[2] != 2 {
+			t.Fatalf("operation 2 is in the group %d with the marker %d, operation 0 in the group %d, and operation 3 in the group %d: want operation 2 in the group of operation 3, with the marker 2", c.group[2], c.marker[2], c.group[0], c.group[3])
+		}
+		c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 3}
+		c.checkKeys(c.done())
+		if len(c.violations) > 0 {
+			t.Fatalf("violations = %v, want none", c.violations)
+		}
+	})
+
+	t.Run("no send of either request sent a marker", func(t *testing.T) {
+		ops := []Op{tx(0, shortTTLSeconds, Fail), tx(2, longTTLSeconds, Fail), tx(4, longTTLSeconds, Fail)}
+		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, nil, nil, map[logentry.LSN]time.Time{}, nil)
+		if err := c.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		if want := []int{0, 1, 1}; !slices.Equal(c.group, want) {
+			t.Fatalf("groups = %v, want %v", c.group, want)
+		}
+	})
+
+	t.Run("a send without a marker whose TTL two markers of the key have is a load error", func(t *testing.T) {
+		ops := []Op{
+			tx(0, longTTLSeconds, OK, markerStepIn("t1", 1)),
+			tx(2, longTTLSeconds, OK, markerStepIn("t1", 2)),
+			tx(4, longTTLSeconds, Fail),
+		}
+		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, nil, nil, map[logentry.LSN]time.Time{}, nil)
+		if err := c.readRequests(); err == nil {
+			t.Fatalf("readRequests grouped operation 2 into the group %d, want an error", c.group[2])
+		}
+	})
+}

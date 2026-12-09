@@ -196,6 +196,11 @@ func TestMetricsOfConsumers(t *testing.T) {
 			t.Fatalf("Settle of receipts of no delivery = %v, want RECEIPT_INVALID", got)
 		}
 		w := map[string]string{"schema_name": "public", "consumer_name": "w"}
+		// A Settle answers when its entry commits, and /metrics shows the
+		// state that the shard applied, which can be behind it. A Query
+		// reads everything that committed before it starts, so after a
+		// Query of every tenant, /metrics shows the Settles of the fixture.
+		f.cl.queryNotRecorded(t, "", "SELECT dead_letter_count FROM system.consumers")
 		families := endpointsScrape(t, f.s)
 		for name, want := range map[string]map[string]float64{
 			"osmia_consumer_workers":                          {"": 1},

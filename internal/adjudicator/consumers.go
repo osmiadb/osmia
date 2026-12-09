@@ -1077,18 +1077,14 @@ type runConsumer struct {
 type runCTenant struct {
 	tenant   keyspace.Tenant
 	part     []byte
+	keys     keyspace.ConsumerTenantKeys
 	statsKey []byte
 	stats    keyspace.ConsumerTenantStats
 	has      bool
-	span     keyspace.Span
-	pending  *runWindow
-	inflight *runWindow
-	timers   *runWindow
-	dlq      *runWindow
-	// dlqHeld and redriveHeld are the positions that the events in the DLQ
-	// and the events that came back from it hold.
-	dlqHeld     *runWindow
-	redriveHeld *runWindow
+	// windows are the ranges of the state of the tenant, by windowKind. A
+	// decision reads few of them for most tenants that it touches, so each
+	// is made when the run first uses it (window), and nil before.
+	windows [numWindowKinds]*runWindow
 	// scan is the window of the events that wait for a delivery from the
 	// cursor of the scan of the tenant, when the window of the oldest does
 	// not hold it.
@@ -1178,38 +1174,12 @@ func (r *streamRun) ctenant(c *runConsumer, tenant keyspace.Tenant) (*runCTenant
 	if t, found := c.byPart[string(part)]; found {
 		return t, true
 	}
-	t := &runCTenant{tenant: tenant, part: part}
-	if t.statsKey, err = keyspace.ConsumerTenantStatsKey(c.id, tenant); err != nil {
+	keys, err := keyspace.NewConsumerTenantKeys(c.id, tenant)
+	if err != nil {
 		r.err = err
 		return nil, false
 	}
-	if t.span, err = keyspace.ConsumerTenantStateSpan(c.id, tenant); err != nil {
-		r.err = err
-		return nil, false
-	}
-	heldBy := func(h keyspace.ConsumerHolder) func(uint64, keyspace.Tenant) (keyspace.Span, error) {
-		return func(c uint64, tenant keyspace.Tenant) (keyspace.Span, error) {
-			return keyspace.ConsumerHeldPosSpan(c, tenant, h)
-		}
-	}
-	for _, w := range []struct {
-		to   **runWindow
-		span func(uint64, keyspace.Tenant) (keyspace.Span, error)
-	}{
-		{&t.pending, keyspace.ConsumerPendingSpan},
-		{&t.inflight, keyspace.ConsumerInflightSpan},
-		{&t.timers, keyspace.ConsumerTimerSpan},
-		{&t.dlq, keyspace.ConsumerDLQSpan},
-		{&t.dlqHeld, heldBy(keyspace.HeldByDLQ)},
-		{&t.redriveHeld, heldBy(keyspace.HeldByRedrive)},
-	} {
-		span, err := w.span(c.id, tenant)
-		if err != nil {
-			r.err = err
-			return nil, false
-		}
-		*w.to = newRunWindow(span)
-	}
+	t := &runCTenant{tenant: tenant, part: part, keys: keys, statsKey: keys.StatsKey()}
 	v, found, ok := r.lookup(t.statsKey)
 	if !ok {
 		return nil, false
@@ -1226,6 +1196,54 @@ func (r *streamRun) ctenant(c *runConsumer, tenant keyspace.Tenant) (*runCTenant
 	c.tenants = append(c.tenants, t)
 	return t, true
 }
+
+// windowKind names a range of the state of a Consumer for a tenant.
+type windowKind uint8
+
+const (
+	pendingWindow windowKind = iota
+	inflightWindow
+	timersWindow
+	dlqWindow
+	// dlqHeldWindow and redriveHeldWindow are the positions that the events
+	// in the DLQ and the events that came back from it hold.
+	dlqHeldWindow
+	redriveHeldWindow
+	numWindowKinds
+)
+
+// window returns the range k of t, and makes it when the run did not use
+// it before.
+func (t *runCTenant) window(k windowKind) *runWindow {
+	if w := t.windows[k]; w != nil {
+		return w
+	}
+	var span keyspace.Span
+	switch k {
+	case pendingWindow:
+		span = t.keys.PendingSpan()
+	case inflightWindow:
+		span = t.keys.InflightSpan()
+	case timersWindow:
+		span = t.keys.TimerSpan()
+	case dlqWindow:
+		span = t.keys.DLQSpan()
+	case dlqHeldWindow:
+		span = t.keys.DLQPosSpan()
+	case redriveHeldWindow:
+		span = t.keys.RedrivePosSpan()
+	}
+	w := newRunWindow(span)
+	t.windows[k] = w
+	return w
+}
+
+func (t *runCTenant) pending() *runWindow     { return t.window(pendingWindow) }
+func (t *runCTenant) inflight() *runWindow    { return t.window(inflightWindow) }
+func (t *runCTenant) timers() *runWindow      { return t.window(timersWindow) }
+func (t *runCTenant) dlq() *runWindow         { return t.window(dlqWindow) }
+func (t *runCTenant) dlqHeld() *runWindow     { return t.window(dlqHeldWindow) }
+func (t *runCTenant) redriveHeld() *runWindow { return t.window(redriveHeldWindow) }
 
 // cput and cdel write and delete a key of the state of a Consumer. Each is a
 // write of the entry that conflicts with a reader of the key.
@@ -1319,7 +1337,7 @@ func (r *streamRun) queue(c *runConsumer, t *runCTenant, id [16]byte, pos keyspa
 	}
 	value := keyspace.EncodeConsumerPending(p)
 	r.cput(key, value)
-	t.pending.insert(key, value)
+	t.pending().insert(key, value)
 	part := string(t.part)
 	if low, ok := c.inserted[part]; !ok || bytes.Compare(key, low) < 0 {
 		c.inserted[part] = key
@@ -1345,12 +1363,12 @@ func (r *streamRun) removePending(c *runConsumer, t *runCTenant, key []byte, que
 		return false
 	}
 	r.cdel(key)
-	t.pending.remove(key)
+	t.pending().remove(key)
 	t.stats.LagCount--
 	if t.stats.LagCount == 0 {
 		t.stats.OldestPendingAt = 0
 	} else if queuedAt == t.stats.OldestPendingAt {
-		kv, found, ok := r.first(t.pending)
+		kv, found, ok := r.first(t.pending())
 		if !ok {
 			return false
 		}
@@ -1405,7 +1423,7 @@ func (r *streamRun) putInflight(c *runConsumer, t *runCTenant, id [16]byte, f ke
 			return false
 		}
 		r.cdel(oldKey)
-		t.timers.remove(oldKey)
+		t.timers().remove(oldKey)
 	}
 	timerKey, err := keyspace.ConsumerTimerKey(c.id, t.tenant, f.DueAt, f.Event.Seq, id)
 	if err != nil {
@@ -1415,12 +1433,12 @@ func (r *streamRun) putInflight(c *runConsumer, t *runCTenant, id [16]byte, f ke
 	value := keyspace.EncodeConsumerInflight(f)
 	r.cput(key, value)
 	if hasOld {
-		t.inflight.remove(key)
+		t.inflight().remove(key)
 	}
-	t.inflight.insert(key, value)
+	t.inflight().insert(key, value)
 	r.cput(timerKey, []byte{})
 	if !hasOld || old != f.DueAt {
-		t.timers.insert(timerKey, []byte{})
+		t.timers().insert(timerKey, []byte{})
 	}
 	c.timers = append(c.timers, timerOp{id: id, t: &timer{
 		id: id, part: string(t.part), due: f.DueAt, visibleAt: f.Event.VisibleAt, seq: f.Event.Seq, retry: f.RetryWaiting, index: -1,
@@ -1472,8 +1490,8 @@ func (r *streamRun) removeInflight(c *runConsumer, t *runCTenant, id [16]byte, f
 	}
 	r.cdel(key)
 	r.cdel(timerKey)
-	t.inflight.remove(key)
-	t.timers.remove(timerKey)
+	t.inflight().remove(key)
+	t.timers().remove(timerKey)
 	t.stats.InflightCount--
 	c.meta.ShardInflightCount--
 	r.putMeta(c)
@@ -1509,7 +1527,7 @@ func (r *streamRun) addUnmatched(s *runStream, t *runTenant, visibleAt int64, se
 		}
 	}
 	r.putEvent(t, key, []byte{})
-	t.unmatched.insert(key, []byte{})
+	t.unmatched().insert(key, []byte{})
 	if first {
 		r.put(nil, keyspace.StreamShardUnmatchedKey(st, visibleAt, seq), t.part, false)
 	}
@@ -1523,7 +1541,7 @@ func (r *streamRun) addUnmatched(s *runStream, t *runTenant, visibleAt int64, se
 // firstUnmatched returns the visible_at and the sequence number of the
 // oldest event of t, a tenant of s, that no Consumer took.
 func (r *streamRun) firstUnmatched(s *runStream, t *runTenant) (int64, uint64, bool) {
-	kv, found, ok := r.first(t.unmatched)
+	kv, found, ok := r.first(t.unmatched())
 	if !ok {
 		return 0, 0, false
 	}
@@ -1561,7 +1579,7 @@ func (r *streamRun) removeUnmatched(s *runStream, t *runTenant, visibleAt int64,
 		return false
 	}
 	r.delEvent(t, key)
-	t.unmatched.remove(key)
+	t.unmatched().remove(key)
 	t.stats.UnmatchedCount--
 	s.shard.UnmatchedCount--
 	s.shardDirty = true
@@ -1794,18 +1812,19 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 			return false
 		}
 	}
+	span := t.keys.StateSpan()
 	for _, k := range slices.Sorted(maps.Keys(r.diff)) {
-		if t.span.Contains([]byte(k)) {
+		if span.Contains([]byte(k)) {
 			delete(r.diff, k)
 		}
 	}
-	for _, w := range []*runWindow{t.pending, t.inflight, t.timers, t.dlq, t.dlqHeld, t.redriveHeld} {
+	for _, w := range []*runWindow{t.pending(), t.inflight(), t.timers(), t.dlq(), t.dlqHeld(), t.redriveHeld()} {
 		w.truncate()
 	}
 	t.scan = nil
 	t.has, t.stats = false, keyspace.ConsumerTenantStats{}
-	r.truncated = append(r.truncated, t.span)
-	r.writes = append(r.writes, commitrequest.Range{Lower: t.span.Start, Upper: t.span.End})
+	r.truncated = append(r.truncated, span)
+	r.writes = append(r.writes, commitrequest.Range{Lower: span.Start, Upper: span.End})
 	c.truncated[string(t.part)] = true
 	c.skips[string(t.part)] = nil
 	c.touched[string(t.part)] = true
@@ -1816,9 +1835,9 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 // heldWindow returns the window of the positions that h holds for t.
 func (t *runCTenant) heldWindow(h keyspace.ConsumerHolder) *runWindow {
 	if h == keyspace.HeldByDLQ {
-		return t.dlqHeld
+		return t.dlqHeld()
 	}
-	return t.redriveHeld
+	return t.redriveHeld()
 }
 
 // heldCount returns the key of the position pos that h holds for t, a
@@ -2026,7 +2045,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, id [16]byte, f keyspace
 		DeliverCount: f.DeliverCount, RedriveCount: f.RedriveCount,
 	})
 	r.cput(key, value)
-	t.dlq.insert(key, value)
+	t.dlq().insert(key, value)
 	r.cput(byID, keyspace.EncodeConsumerTimeValue(at))
 	if f.FromRedrive {
 		if !r.moveHold(c, t, keyspace.HeldByRedrive, keyspace.HeldByDLQ, f.Event.Pos) {
@@ -2082,7 +2101,7 @@ func (r *streamRun) evictDLQ(c *runConsumer) (deadAt int64, found, ok bool) {
 	if !ok {
 		return 0, false, false
 	}
-	first, found, ok := r.first(t.dlq)
+	first, found, ok := r.first(t.dlq())
 	if !ok {
 		return 0, false, false
 	}
@@ -2127,7 +2146,7 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 		return d, false
 	}
 	r.cdel(kv.Key)
-	t.dlq.remove(kv.Key)
+	t.dlq().remove(kv.Key)
 	r.cdel(byID)
 	if seekAhead(t.stats, d.Event.VisibleAt, d.Event.Seq) {
 		skip, err := keyspace.ConsumerSeekSkipKey(c.id, t.tenant, d.Event.VisibleAt, d.Event.Seq)
@@ -2155,7 +2174,7 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 	if t.stats.DLQCount == 0 {
 		return d, true
 	}
-	next, found, ok := r.first(t.dlq)
+	next, found, ok := r.first(t.dlq())
 	if !ok {
 		return d, false
 	}
@@ -2682,7 +2701,7 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 			delete(r.diff, k)
 		}
 	}
-	for _, w := range []*runWindow{t.pending, t.inflight, t.timers, t.redriveHeld} {
+	for _, w := range []*runWindow{t.pending(), t.inflight(), t.timers(), t.redriveHeld()} {
 		w.truncate()
 	}
 	t.scan = nil
@@ -2716,7 +2735,7 @@ func (r *streamRun) forgetQueue(c *runConsumer, t *runCTenant) bool {
 			delete(r.diff, k)
 		}
 	}
-	t.pending.truncate()
+	t.pending().truncate()
 	t.scan = nil
 	r.truncated = append(r.truncated, span)
 	r.writes = append(r.writes, commitrequest.Range{Lower: span.Start, Upper: span.End})
@@ -2851,13 +2870,13 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 // the key pos of the index by visible_at, as the run changed them, and the
 // key from which the events go on after them, or nil when they end there.
 func (r *streamRun) visibleFrom(t *runTenant, pos []byte) (entries []commitrequest.KeyValue, next []byte, ok bool) {
-	if !r.load(t.byVisible) {
+	if !r.load(t.byVisible()) {
 		return nil, nil, false
 	}
-	if from, next, holds := windowFrom(t.byVisible, pos, len(t.byVisible.base)+len(t.byVisible.ins)); holds {
+	if from, next, holds := windowFrom(t.byVisible(), pos, len(t.byVisible().base)+len(t.byVisible().ins)); holds {
 		return from, next, true
 	}
-	w := newRunWindow(keyspace.Span{Start: pos, End: t.byVisible.span.End})
+	w := newRunWindow(keyspace.Span{Start: pos, End: t.byVisible().span.End})
 	r.loads.wantLoose(w.span, walkWindow)
 	if !r.load(w) {
 		return nil, nil, false
@@ -2872,7 +2891,7 @@ func (r *streamRun) visibleFrom(t *runTenant, pos []byte) (entries []commitreque
 			entries = append(entries, e)
 		}
 	}
-	for _, ins := range t.byVisible.ins {
+	for _, ins := range t.byVisible().ins {
 		if bytes.Compare(ins.Key, pos) >= 0 && (next == nil || bytes.Compare(ins.Key, next) < 0) {
 			i, found := slices.BinarySearchFunc(entries, ins.Key, compareEntry)
 			if found {
@@ -3186,14 +3205,14 @@ func seekGate(c *runConsumer, t *runCTenant) ([]byte, error) {
 // pos, or from the oldest for nil, as the run changed them, and the key from
 // which the events go on after them, or nil when they end there.
 func (r *streamRun) pendingFrom(t *runCTenant, pos []byte) (entries []commitrequest.KeyValue, next []byte, ok bool) {
-	if !r.load(t.pending) {
+	if !r.load(t.pending()) {
 		return nil, nil, false
 	}
-	if from, next, holds := windowFrom(t.pending, pos, len(t.pending.base)+len(t.pending.ins)); holds {
+	if from, next, holds := windowFrom(t.pending(), pos, len(t.pending().base)+len(t.pending().ins)); holds {
 		return from, next, true
 	}
 	if w := t.scan; w == nil || bytes.Compare(pos, w.span.Start) < 0 {
-		t.scan = newRunWindow(keyspace.Span{Start: pos, End: t.pending.span.End})
+		t.scan = newRunWindow(keyspace.Span{Start: pos, End: t.pending().span.End})
 		r.loads.wantLoose(t.scan.span, walkWindow)
 	}
 	if !r.load(t.scan) {
@@ -3209,7 +3228,7 @@ func (r *streamRun) pendingFrom(t *runCTenant, pos []byte) (entries []commitrequ
 			entries = append(entries, e)
 		}
 	}
-	for _, ins := range t.pending.ins {
+	for _, ins := range t.pending().ins {
 		if bytes.Compare(ins.Key, pos) >= 0 && (next == nil || bytes.Compare(ins.Key, next) < 0) {
 			i, found := slices.BinarySearchFunc(entries, ins.Key, compareEntry)
 			if found {
@@ -4116,9 +4135,9 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 		if !ok {
 			return
 		}
-		index := t.byVisible.span
+		index := t.byVisible().span
 		if c.workQueue {
-			index = t.unmatched.span
+			index = t.unmatched().span
 		}
 		if bytes.Compare(pos, index.End) >= 0 || (c.workQueue && t.stats.UnmatchedCount == 0) || (!c.workQueue && t.stats.VisibleCount == 0) || ct.stats.SeekEpoch > 0 {
 			pos = scope.End
@@ -4331,7 +4350,7 @@ func (r *streamRun) unclaim(c *runConsumer, t *runCTenant, limit int) (n int, ok
 	if !ok {
 		return 0, false
 	}
-	for _, w := range []*runWindow{t.pending, t.inflight} {
+	for _, w := range []*runWindow{t.pending(), t.inflight()} {
 		for n < limit {
 			kv, found, ok := r.first(w)
 			if !ok {
@@ -4342,7 +4361,7 @@ func (r *streamRun) unclaim(c *runConsumer, t *runCTenant, limit int) (n int, ok
 			}
 			var ev keyspace.ConsumerEvent
 			var redriven bool
-			if w == t.pending {
+			if w == t.pending() {
 				_, _, pos, _, err := keyspace.DecodeConsumerPendingKey(kv.Key)
 				if err != nil {
 					r.err = err

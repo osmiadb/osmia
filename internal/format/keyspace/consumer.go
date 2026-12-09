@@ -161,16 +161,78 @@ func cutShardKey(tenant Tenant, err error, what string) error {
 	return err
 }
 
+// ConsumerTenantKeys gives the keys and the ranges of the state of a
+// Consumer for one tenant. It encodes the prefix of the tenant once, so a
+// caller that needs several of them does not encode the tenant for each.
+type ConsumerTenantKeys struct {
+	prefix []byte
+}
+
+// NewConsumerTenantKeys returns the ConsumerTenantKeys of the Consumer and
+// the tenant. It fails when the tenant ID has the byte that ends a tenant ID
+// in a key.
+func NewConsumerTenantKeys(consumerID uint64, tenant Tenant) (ConsumerTenantKeys, error) {
+	prefix, err := ConsumerStatePrefix(consumerID, tenant)
+	if err != nil {
+		return ConsumerTenantKeys{}, err
+	}
+	return ConsumerTenantKeys{prefix: prefix}, nil
+}
+
+func (k ConsumerTenantKeys) key(mark byte) []byte { return markKey(k.prefix, mark) }
+func (k ConsumerTenantKeys) span(mark byte) Span  { return markSpan(k.prefix, mark, mark+1) }
+
+// StatsKey returns the key of the counts of the tenant
+// (ConsumerTenantStatsKey).
+func (k ConsumerTenantKeys) StatsKey() []byte { return k.key(consumerTenantStatsMark) }
+
+// StateSpan returns the range of the keys of the state of the tenant
+// (ConsumerTenantStateSpan).
+func (k ConsumerTenantKeys) StateSpan() Span {
+	return markSpan(k.prefix, consumerTenantStatsMark, consumerDLQAgeMark)
+}
+
+// PendingSpan returns the range of the keys of the events that wait for a
+// delivery (ConsumerPendingSpan).
+func (k ConsumerTenantKeys) PendingSpan() Span { return k.span(consumerPendingMark) }
+
+// InflightSpan returns the range of the keys of the events in delivery or
+// waiting for a redelivery (ConsumerInflightSpan).
+func (k ConsumerTenantKeys) InflightSpan() Span { return k.span(consumerInflightMark) }
+
+// TimerSpan returns the range of the keys of the times of the deliveries
+// (ConsumerTimerSpan).
+func (k ConsumerTenantKeys) TimerSpan() Span { return k.span(consumerTimerMark) }
+
+// DLQSpan returns the range of the keys of the events in the DLQ
+// (ConsumerDLQSpan).
+func (k ConsumerTenantKeys) DLQSpan() Span { return k.span(consumerDLQMark) }
+
+// DLQPosSpan and RedrivePosSpan return the ranges of the keys of the
+// positions that the events in the DLQ and the events that came back from it
+// hold (ConsumerHeldPosSpan with HeldByDLQ and HeldByRedrive).
+func (k ConsumerTenantKeys) DLQPosSpan() Span     { return k.span(consumerDLQPosMark) }
+func (k ConsumerTenantKeys) RedrivePosSpan() Span { return k.span(consumerRedrivePosMark) }
+
+// HeldPosSpan returns the range of the keys of the positions that h holds
+// (ConsumerHeldPosSpan).
+func (k ConsumerTenantKeys) HeldPosSpan(h ConsumerHolder) (Span, error) {
+	mark, err := h.mark()
+	if err != nil {
+		return Span{}, err
+	}
+	return k.span(mark), nil
+}
+
 // ConsumerTenantStateSpan returns the range of the keys of the state of the
 // Consumer for the tenant: all the keys of the tenant, without the keys of
 // the state of the shard that the prefix of no tenant also has.
 func ConsumerTenantStateSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	start, err := consumerKey(consumerID, tenant, consumerTenantStatsMark)
+	k, err := NewConsumerTenantKeys(consumerID, tenant)
 	if err != nil {
 		return Span{}, err
 	}
-	end := append(start[:len(start)-1:len(start)-1], consumerDLQAgeMark)
-	return Span{Start: start, End: end}, nil
+	return k.StateSpan(), nil
 }
 
 // ConsumerTenantEndMark is the byte after the prefix of a tenant at the end
@@ -297,7 +359,11 @@ func ConsumerSeekSpan(consumerID uint64) Span {
 // the tenant. It fails when the tenant ID has the byte that ends a tenant ID
 // in a key, as each key of the state of a tenant does.
 func ConsumerTenantStatsKey(consumerID uint64, tenant Tenant) ([]byte, error) {
-	return consumerKey(consumerID, tenant, consumerTenantStatsMark)
+	k, err := NewConsumerTenantKeys(consumerID, tenant)
+	if err != nil {
+		return nil, err
+	}
+	return k.StatsKey(), nil
 }
 
 // DecodeConsumerTenantStatsKey reads a key that ConsumerTenantStatsKey made.
@@ -354,7 +420,11 @@ func DecodeConsumerPendingKey(key []byte) (consumerID uint64, tenant Tenant, pos
 // ConsumerPendingSpan returns the range of the keys of the events of the
 // tenant that wait for a delivery by the Consumer.
 func ConsumerPendingSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	return consumerSpan(consumerID, tenant, consumerPendingMark)
+	k, err := NewConsumerTenantKeys(consumerID, tenant)
+	if err != nil {
+		return Span{}, err
+	}
+	return k.PendingSpan(), nil
 }
 
 // ConsumerInflightKey returns the key of the event eventID of the tenant
@@ -379,7 +449,11 @@ func DecodeConsumerInflightKey(key []byte) (consumerID uint64, tenant Tenant, ev
 // ConsumerInflightSpan returns the range of the keys of the events of the
 // tenant that the Consumer delivered, or that wait for a redelivery.
 func ConsumerInflightSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	return consumerSpan(consumerID, tenant, consumerInflightMark)
+	k, err := NewConsumerTenantKeys(consumerID, tenant)
+	if err != nil {
+		return Span{}, err
+	}
+	return k.InflightSpan(), nil
 }
 
 // ConsumerTimerKey returns the key of the time dueAt, in microseconds since
@@ -406,7 +480,11 @@ func DecodeConsumerTimerKey(key []byte) (consumerID uint64, tenant Tenant, dueAt
 // ConsumerTimerSpan returns the range of the keys of the times of the
 // deliveries of the events of the tenant.
 func ConsumerTimerSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	return consumerSpan(consumerID, tenant, consumerTimerMark)
+	k, err := NewConsumerTenantKeys(consumerID, tenant)
+	if err != nil {
+		return Span{}, err
+	}
+	return k.TimerSpan(), nil
 }
 
 // ConsumerOrderingKey returns the key of the ordering key orderingKey of the
@@ -466,7 +544,11 @@ func DecodeConsumerDLQKey(key []byte) (consumerID uint64, tenant Tenant, deadLet
 // ConsumerDLQSpan returns the range of the keys of the events of the tenant
 // in the DLQ of the Consumer.
 func ConsumerDLQSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	return consumerSpan(consumerID, tenant, consumerDLQMark)
+	k, err := NewConsumerTenantKeys(consumerID, tenant)
+	if err != nil {
+		return Span{}, err
+	}
+	return k.DLQSpan(), nil
 }
 
 // ConsumerDLQByIDKey returns the key of the event eventID of the tenant in
@@ -553,11 +635,11 @@ func DecodeConsumerHeldPosKey(key []byte) (consumerID uint64, tenant Tenant, h C
 // ConsumerHeldPosSpan returns the range of the keys of the positions that
 // the events of the tenant that h names hold for the Consumer.
 func ConsumerHeldPosSpan(consumerID uint64, tenant Tenant, h ConsumerHolder) (Span, error) {
-	mark, err := h.mark()
+	k, err := NewConsumerTenantKeys(consumerID, tenant)
 	if err != nil {
 		return Span{}, err
 	}
-	return consumerSpan(consumerID, tenant, mark)
+	return k.HeldPosSpan(h)
 }
 
 // ConsumerSeekSkipKey returns the key of the event of the tenant with the

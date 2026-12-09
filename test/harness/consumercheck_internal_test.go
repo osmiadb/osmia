@@ -564,14 +564,17 @@ func TestTheChecksOfTheConsumersReportADeliveryRecordAfterTheACK(t *testing.T) {
 	expectOnly(t, h.violations(), "EV-4", "no committed entry started the delivery")
 }
 
-// An event that a TERM moved to the DLQ, and that the DLQ then deleted, is
-// not delivered again.
+// An event that a TERM moved to the DLQ, and that the DLQ then deleted for
+// its dead_letter_max_age, is not delivered again.
 func TestTheChecksOfTheConsumersReportADeliveryAfterTheDLQDeletedTheEvent(t *testing.T) {
 	h := keepRules(t)
+	d := h.c.consumers.defs[testConsumer]
+	d.HasDeadLetterMaxAge, d.DeadLetterMaxAge = true, 1e6
 	k, err := keyspace.ConsumerDLQKey(testConsumer, tenantOfTest("a"), h.now, consumerEventID(2))
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.now += 1e6
 	h.entry(-1, logentry.TableDelete{Key: k})
 	h.entry(-1, h.inflight("a", 2, "", 1, 31, h.now+1e6, false))
 	expectOnly(t, h.violations(), "EV-3", "went to the DLQ of the Consumer c_test")
@@ -924,7 +927,7 @@ func TestTheChecksOfTheConsumersTakeAnEventThatASeekGivesAfterADeleteFromTheDLQ(
 		if seek {
 			op = 1
 		}
-		h.entry(op, h.stats("a", 1), h.pending("a", 2, ""))
+		h.entry(op, h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
 		vs := h.violations()
 		if seek && len(vs) > 0 {
 			t.Errorf("the checks of the Consumers report %v for an event that a SEEK gives again after a delete from the DLQ", vs)
@@ -965,13 +968,13 @@ func TestTheChecksOfTheConsumersTakeAnAckedEventThatASeekGivesAgain(t *testing.T
 
 func TestTheChecksOfTheConsumersReportASeekThatGivesAnEventBeforeItsPlace(t *testing.T) {
 	h := seekHistory(t, "SEEK CONSUMER c_test TO SEQ 2")
-	h.entry(0, h.stats("a", 1), h.pending("a", 1, ""))
+	h.entry(0, h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
 	expectOnly(t, h.violations(), "EV-3", "the SEEK TO SEQ 2 of its tenant at LSN 4 does not take it")
 }
 
 func TestTheChecksOfTheConsumersReportASeekThatGivesAnEventOfTheDLQ(t *testing.T) {
 	h := redriveRules(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
-	h.entry(0, h.stats("a", 1), h.pending("a", 2, ""))
+	h.entry(0, h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
 	expectOnly(t, h.violations(), "EV-3", "is in the DLQ of the Consumer c_test and waiting for a delivery too, with no REDRIVE")
 }
 
@@ -1065,5 +1068,79 @@ func TestTheScenesOfTheConsumersCountTheRedrivesWithALimitAfterAProbe(t *testing
 		if got := h.c.redriveDrains(); got != tc.want {
 			t.Errorf("the REDRIVEs with the counts %v after the probe count %d scenes, want %d", tc.counts, got, tc.want)
 		}
+	}
+}
+
+// transient returns the range of the state of the tenant tn that a SEEK
+// replaces.
+func (h *consumerHistory) transient(tn string) logentry.TableDeleteRange {
+	h.t.Helper()
+	span, err := keyspace.ConsumerTransientSpan(testConsumer, tenantOfTest(tn))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
+}
+
+// seekGoesOn returns the write of the key that says that the SEEK of the
+// tenant tn gives events in later entries.
+func (h *consumerHistory) seekGoesOn(tn string) logentry.TablePut {
+	h.t.Helper()
+	k, err := keyspace.ConsumerSeekKey(testConsumer, tenantOfTest(tn))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TablePut{Key: k, Value: []byte{}}
+}
+
+// A SEEK gives each event of its tenant that its Stream holds as visible and
+// that its place takes, also an event that it gives in no later entry, as a
+// SEEK TO SEQ with no backfill would leave.
+func TestTheChecksOfTheConsumersReportASeekThatDoesNotGiveAnEvent(t *testing.T) {
+	h := seekHistory(t, "SEEK CONSUMER c_test TO SEQ 1")
+	h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 2, ""))
+	expectOnly(t, h.violations(), "EV-2", "the SEEK TO SEQ 1 of the Consumer c_test of the tenant a committed at LSN 4, and the event e1.0, which its Stream held as visible then and which the SEEK takes, did not wait for a delivery after it")
+}
+
+// A SEEK whose key among the tenants whose SEEK goes on stays gives the rest
+// of its events in later entries, which the run did not reach.
+func TestTheChecksOfTheConsumersTakeASeekThatGoesOn(t *testing.T) {
+	h := seekHistory(t, "SEEK CONSUMER c_test TO EARLIEST")
+	h.entry(0, h.transient("a"), h.stats("a", 1), h.seekGoesOn("a"))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for a SEEK that gives its events in later entries", vs)
+	}
+}
+
+// An event that a delete took out of the DLQ is an event that a later SEEK
+// gives again, as an event that a SEEK keeps in the DLQ is not.
+func TestTheChecksOfTheConsumersReportASeekThatDoesNotGiveAnEventDeletedFromTheDLQ(t *testing.T) {
+	h := redriveRules(t, dlqOp(0, "a", "DELETE FROM dead_letters(c_test)", 1))
+	seek := dlqOp(1, "a", "SEEK CONSUMER c_test TO EARLIEST", 0)
+	p, err := syntax.Parse(seek.Request.Steps[0].SQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.c.ops, h.c.statements = append(h.c.ops, seek), append(h.c.statements, []syntax.Statement{p.Statement})
+	h.entry(0, h.delDLQ("a", 2, h.now))
+	h.entry(1, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""))
+	expectOnly(t, h.violations(), "EV-2", "and the event e2.0, which its Stream held as visible then and which the SEEK takes, did not wait for a delivery after it")
+}
+
+// An event leaves the DLQ only with a cause: a SEEK that deletes it, with a
+// key or with a range that keeps the counts of its tenant, breaks EV-2.
+func TestTheChecksOfTheConsumersReportADepartureFromTheDLQInASeek(t *testing.T) {
+	for _, ranged := range []bool{false, true} {
+		h := redriveRules(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
+		var del logentry.Mutation = h.delDLQ("a", 2, h.now)
+		if ranged {
+			span, err := keyspace.ConsumerDLQSpan(testConsumer, tenantOfTest("a"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			del = logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
+		}
+		h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""), del)
+		expectOnly(t, h.violations(), "EV-2", "deletes the event e2.0 from the DLQ of the Consumer c_test with no delete from the DLQ of its tenant, no deletion of the state of its tenant, and no limit of the DLQ that it passes")
 	}
 }

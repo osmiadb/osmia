@@ -152,6 +152,7 @@ const (
 	ckInflight
 	ckDLQ
 	ckLock
+	ckSeek
 )
 
 // cval is a key of the state of a Consumer, decoded.
@@ -298,6 +299,19 @@ type consumerChecker struct {
 	// events.
 	redriven    map[cevent]uint64
 	redriveOpen map[cevent]bool
+	// owed holds, for each tenant of each Consumer, the events that its last
+	// SEEK gives and that did not wait for a delivery or come into process
+	// since.
+	owed map[cgroup]*seekOwed
+}
+
+// seekOwed is the events that the SEEK seek gives, by their event IDs: the
+// events of its tenant that its Stream held as visible at its entry, that the
+// filter of the Consumer and the place of the SEEK take, and that were not in
+// the DLQ then.
+type seekOwed struct {
+	seek seekAt
+	ids  map[[16]byte]bool
 }
 
 // deliveryStart is a delivery that the committed entry at lsn started, with
@@ -497,7 +511,7 @@ func newConsumerChecker() *consumerChecker {
 		lastExpired: map[cevent]bool{}, resume: map[orderingScope]bool{},
 		deliveries: map[deliveryKey]*deliveryStart{}, dead: map[cevent]logentry.LSN{}, purged: map[string][]logentry.LSN{},
 		seeks: map[cgroup][]seekAt{}, seekEnded: map[deliveryKey]logentry.LSN{}, deadLeft: map[cevent]logentry.LSN{},
-		redriven: map[cevent]uint64{}, redriveOpen: map[cevent]bool{},
+		redriven: map[cevent]uint64{}, redriveOpen: map[cevent]bool{}, owed: map[cgroup]*seekOwed{},
 		scenes: Scenes{
 			SceneRedeliveredAfterExpiry: 0, SceneDLQMaxDeliver: 0, SceneDLQLimitDeleted: 0, SceneAlterWhileDelivering: 0, SceneTenantFlood: 0,
 			SceneTenantAtMaxInflight: 0, SceneOrderingKeyBlockedByNak: 0, SceneOrderingKeyResumedAfterDLQ: 0, SceneRedriveWhileDelivering: 0,
@@ -590,6 +604,9 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 			v.dlq, v.event = d, d.Event
 		}
 		return v, nil
+	}
+	if c, tn, err := keyspace.DecodeConsumerSeekKey(key); err == nil {
+		return cval{kind: ckSeek, group: cgroup{consumer: c, tenant: tn}}, nil
 	}
 	if c, tn, ok, err := keyspace.DecodeConsumerOrderingKey(key); err == nil {
 		v := cval{kind: ckLock, group: cgroup{consumer: c, tenant: tn}, orderingKey: ok}
@@ -758,7 +775,7 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 			delete(st.dlq, v.id)
 		case ckLock:
 			delete(st.locks, v.orderingKey)
-		case ckOther, ckMeta, ckStats:
+		case ckOther, ckMeta, ckStats, ckSeek:
 		}
 	}
 	writes := map[uint64]int{}
@@ -786,7 +803,7 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 				st.dlq[v.id] = &nv
 			case ckLock:
 				st.locks[v.orderingKey] = v.id
-			case ckOther, ckMeta, ckStats:
+			case ckOther, ckMeta, ckStats, ckSeek:
 			}
 		case logentry.TableDelete:
 			if v, err := decodeConsumerKey(m.Key, nil); err == nil {
@@ -813,7 +830,13 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		}
 	}
 	now := c.leaderTime[lsn].UnixMicro()
-	c.addSeeks(lsn, s, stmts, touched)
+	c.addSeeks(lsn, s, stmts, touched, func(g cgroup, id [16]byte) bool {
+		if b, ok := before[cevent{consumer: g.consumer, id: id}]; ok {
+			return b.kind == ckDLQ
+		}
+		st := s.groups[g]
+		return st != nil && st.dlq[id] != nil
+	})
 	// The events that leave delivery for the DLQ, or out of the state, in the
 	// entry go to the DLQ before it deletes its oldest events for its limit.
 	for ev, b := range before {
@@ -852,6 +875,9 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		}
 		if ranged[ev] {
 			shrunk[g] = true
+		}
+		if owed := cc.owed[g]; owed != nil && (a.kind == ckPending || a.kind == ckInflight) {
+			delete(owed.ids, ev.id)
 		}
 	}
 	c.checkDLQOverlap(lsn, s, before, groupOf)
@@ -1059,13 +1085,22 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 			c.add("EV-2", "the committed entry at LSN %d deletes the event %s, which waits for a delivery, from the state of the Consumer %s, and the event does not leave its Stream", lsn, tag, name)
 		}
 	case ckDLQ:
-		if a.kind == ckOther {
-			cc.deadLeft[ev] = lsn
-			if !ranged && !has(stmts.deletes, g) {
-				cc.scenes[SceneDLQLimitDeleted]++
-			}
+		if a.kind != ckOther {
+			break
 		}
-	case ckOther, ckMeta, ckStats, ckLock:
+		cc.deadLeft[ev] = lsn
+		d := cc.def(ev.consumer)
+		aged := d != nil && d.HasDeadLetterMaxAge && now-b.val.deadAt >= d.DeadLetterMaxAge
+		switch {
+		case ranged && !cc.shards[shard].hasStats(g):
+			// A deletion of the state of its tenant.
+		case !ranged && has(stmts.deletes, g):
+		case !ranged && (c.dlqOver(ev.consumer, dlqBytes) || aged):
+			cc.scenes[SceneDLQLimitDeleted]++
+		default:
+			c.add("EV-2", "the committed entry at LSN %d deletes the event %s from the DLQ of the Consumer %s with no delete from the DLQ of its tenant, no deletion of the state of its tenant, and no limit of the DLQ that it passes", lsn, tag, name)
+		}
+	case ckOther, ckMeta, ckStats, ckLock, ckSeek:
 	}
 }
 
@@ -1137,12 +1172,12 @@ func (s *cshard) seekEpoch(g cgroup) uint64 {
 // from NOW(): at most the leader time of the entry. A tenant of touched whose
 // counts the entry deleted, as TRUNCATE STREAM and PURGE TENANT do, forgets
 // its SEEKs: its events come back as with no SEEK.
-func (c *txChecker) addSeeks(lsn logentry.LSN, s *cshard, stmts entryDLQStmts, touched map[cgroup]bool) {
+func (c *txChecker) addSeeks(lsn logentry.LSN, s *cshard, stmts entryDLQStmts, touched map[cgroup]bool, inDLQ func(cgroup, [16]byte) bool) {
 	cc := c.consumers
 	for _, g := range slices.SortedFunc(maps.Keys(touched), compareCGroups) {
-		key, err := keyspace.ConsumerTenantStatsKey(g.consumer, g.tenant)
-		if err == nil && s.kv[string(key)] == nil && !has(stmts.seeks, g) {
+		if !s.hasStats(g) && !has(stmts.seeks, g) {
 			delete(cc.seeks, g)
+			delete(cc.owed, g)
 		}
 	}
 	for _, d := range stmts.seeks {
@@ -1173,6 +1208,61 @@ func (c *txChecker) addSeeks(lsn logentry.LSN, s *cshard, stmts entryDLQStmts, t
 		case syntax.SeekEarliest, syntax.SeekLatest:
 		}
 		cc.seeks[d.group] = append(cc.seeks[d.group], k)
+		cc.owed[d.group] = c.seekGives(lsn, d.group, k, inDLQ)
+	}
+}
+
+// hasStats reports whether the shard s holds the counts of the tenant g: the
+// deletion of the state of a tenant, by TRUNCATE STREAM, PURGE TENANT, or the
+// drop of its Consumer, deletes them, and a SEEK writes them.
+func (s *cshard) hasStats(g cgroup) bool {
+	key, err := keyspace.ConsumerTenantStatsKey(g.consumer, g.tenant)
+	return err == nil && s.kv[string(key)] != nil
+}
+
+// seekGives returns the events that the SEEK k of the tenant g, whose entry
+// committed at lsn, gives: the events of the tenant that the Stream of the
+// Consumer held as visible at lsn, that its filter and k take, and that
+// inDLQ does not hold in the DLQ of the tenant at the SEEK.
+func (c *txChecker) seekGives(lsn logentry.LSN, g cgroup, k seekAt, inDLQ func(cgroup, [16]byte) bool) *seekOwed {
+	owed := &seekOwed{seek: k, ids: map[[16]byte]bool{}}
+	d := c.consumers.def(g.consumer)
+	if d == nil {
+		return owed
+	}
+	tn, has := g.tenant.ID()
+	for id, ce := range c.streams.byID {
+		e := ce.event
+		if uint64(ce.stream) != uint64(d.Stream) || e.HasTenant != has || e.Tenant != tn || !ce.heldIn(lsn, lsn) {
+			continue
+		}
+		if !catalog.MatchTopic(d.Filter, e.Type) || !k.takes(keyspace.ConsumerEvent{VisibleAt: e.VisibleAt, Seq: e.Seq}, ce.heldAt) || inDLQ(g, id) {
+			continue
+		}
+		owed.ids[id] = true
+	}
+	return owed
+}
+
+// checkSeeksGave checks EV-2 on the SEEKs after every commit: each event
+// that the last SEEK of a tenant gives waited for a delivery or came into
+// process after the SEEK, or left its Stream. A tenant whose SEEK still
+// gives events in later entries, which its key among the tenants whose SEEK
+// goes on says, is not checked.
+func (c *txChecker) checkSeeksGave() {
+	cc := c.consumers
+	for _, g := range slices.SortedFunc(maps.Keys(cc.owed), compareCGroups) {
+		owed := cc.owed[g]
+		key, err := keyspace.ConsumerSeekKey(g.consumer, g.tenant)
+		if err != nil || slices.ContainsFunc(slices.Collect(maps.Values(cc.shards)), func(s *cshard) bool { return s.kv[string(key)] != nil }) {
+			continue
+		}
+		for _, id := range slices.SortedFunc(maps.Keys(owed.ids), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+			if ce := c.streams.byID[id]; ce == nil || ce.removedAt != 0 {
+				continue
+			}
+			c.add("EV-2", "the SEEK %s of the Consumer %s %s committed at LSN %d, and the event %s, which its Stream held as visible then and which the SEEK takes, did not wait for a delivery after it", owed.seek.describe(), cc.consumerName(g.consumer), describeGroupTenant(g), owed.seek.lsn, c.eventTagOf(id))
+		}
 	}
 }
 
@@ -1458,7 +1548,7 @@ func describeCState(st cstate) string {
 		return fmt.Sprintf("in delivery %d", st.val.inflight.DeliverCount)
 	case ckDLQ:
 		return "in the DLQ"
-	case ckOther, ckMeta, ckStats, ckLock:
+	case ckOther, ckMeta, ckStats, ckLock, ckSeek:
 	}
 	return "in no state"
 }
@@ -1760,6 +1850,7 @@ func (c *txChecker) checkPurge(lsn logentry.LSN, i int, shard string, writes map
 func (c *txChecker) checkConsumerEnds() {
 	cc := c.consumers
 	c.checkDeliveries()
+	c.checkSeeksGave()
 	effects := map[[2]string]int{}
 	for _, name := range []string{cwTable, cwTenantTable} {
 		id, ok := c.model.names[name]

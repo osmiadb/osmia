@@ -155,6 +155,9 @@ type serverLife struct {
 	// SNAPSHOT_EXPIRED limit between pages.
 	sqlCLIPagination   bool
 	sqlCLIClockAdvance bool
+	// dlqCLI runs osmia dlq redrive after the reads of a life without load,
+	// with an interrupt after its first chunk, and again (dlqcli.go).
+	dlqCLI bool
 	// selfStop makes the server of a life with a changed file stop by
 	// itself, through a hook of the server process, at a point that fixes
 	// the order of the stop and SIGTERM. Tests set it. It needs the
@@ -606,6 +609,17 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 					if pastLimit {
 						l.scenes[SceneSQLCLIPaginationPastSnapshotLimit]++
 					}
+				}
+			}
+		}
+		if loadErr == nil && life.dlqCLI {
+			interrupted, cliVs, cliErr := runDLQCLI(ctx, p.addr, l.rec, i)
+			if cliErr != nil {
+				loadErr = cliErr
+			} else {
+				l.cliViolations = append(l.cliViolations, cliVs...)
+				if interrupted {
+					l.scenes[SceneDLQCLIInterrupted]++
 				}
 			}
 		}
@@ -1260,14 +1274,14 @@ func planServerCut(kind int) []serverLife {
 
 // planServerClock returns the lives of a run of jumps of the clock of a
 // server: a life with the load, in which the clock jumps, and a life that
-// reads every table and runs osmia sql --page-size across clock advances
-// exceeding the 5-minute SNAPSHOT_EXPIRED limit between pages. The second
-// life holds the steps of the storage engine, so that no write of a step is
-// in flight across an advance, where it would look stalled. So it has the
-// release thresholds.
+// reads every table, runs osmia sql --page-size across clock advances
+// exceeding the 5-minute SNAPSHOT_EXPIRED limit between pages, and runs
+// osmia dlq redrive with an interrupt. The second life holds the steps of
+// the storage engine, so that no write of a step is in flight across an
+// advance, where it would look stalled. So it has the release thresholds.
 func planServerClock(s Seed) []serverLife {
 	return []serverLife{
 		{load: true, small: true, clock: serverClockPlan(s, newTxLoad(s))},
-		{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true},
+		{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true, dlqCLI: true},
 	}
 }

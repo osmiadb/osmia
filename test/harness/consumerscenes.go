@@ -72,6 +72,11 @@ const (
 	// which REDRIVEs with a LIMIT, one after another, moved the events of the
 	// DLQ until one moved none.
 	SceneRedriveRepeatedWithLimit = "consumer_redrive_repeated_with_limit"
+	// SceneDLQCLIInterrupted is a run of osmia dlq redrive that an interrupt
+	// stopped between its chunks, after a chunk that REDRIVEd events
+	// committed, and a run of the command after it that ended with the exit
+	// code 0 (dlqcli.go).
+	SceneDLQCLIInterrupted = "consumer_dlq_cli_interrupted"
 )
 
 // ConsumerSceneNames are the scenes of the Consumers. A run of many faults
@@ -80,7 +85,7 @@ var ConsumerSceneNames = []string{
 	SceneRedeliveredAfterExpiry, SceneStaleSettleRejected, SceneSettleAborted, SceneDLQMaxDeliver, SceneKillAfterDelivery,
 	SceneConsumeCut, SceneDLQLimitDeleted, SceneAlterWhileDelivering, SceneTenantFlood, SceneTenantAtMaxInflight,
 	SceneOrderingKeyBlockedByNak, SceneOrderingKeyResumedAfterDLQ, SceneTenantAndNoTenant, SceneStreamSegmentCompacted,
-	SceneSeekStaleSettleRejected, SceneRedriveWhileDelivering, SceneRedriveRepeatedWithLimit,
+	SceneSeekStaleSettleRejected, SceneRedriveWhileDelivering, SceneRedriveRepeatedWithLimit, SceneDLQCLIInterrupted,
 }
 
 // floodPending is the number of the events that a tenant has waiting for

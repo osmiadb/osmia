@@ -46,8 +46,11 @@ import (
 //     TO EARLIEST, TO LATEST, TO TIMESTAMP a few milliseconds before NOW(),
 //     or TO SEQ a small number,
 //   - redriveOps REDRIVEs of c_fan or c_work, some with a WHERE on the type
-//     or the reason of the events and some with a LIMIT, and dlqDeleteOps
-//     deletes from the DLQ of c_fan, some with a WHERE or a LIMIT.
+//     or the reason of the events and some with a LIMIT,
+//   - dlqDeleteOps deletes from the DLQ of c_fan of the tenant of the burst,
+//     some with a LIMIT, after the burst in its worker, each followed by a
+//     SEEK TO EARLIEST or TO SEQ 1 of c_fan of the tenant, which gives the
+//     events that the delete took again.
 //
 // The SEEKs, the REDRIVEs, and the deletes from a DLQ go after the first
 // third of the requests of their workers, when the DLQs hold events.
@@ -205,8 +208,8 @@ var consumerTypes = []string{cwJobType, cwJobType, cwPaidType, cwNakType, cwTerm
 // events of almost 1 MiB, of bigPayload bytes each, which pass the
 // dead_letter_max_size of c_fan together. termBurst is the number of the
 // events of cw.term of the burst, and seekOps, redriveOps, and dlqDeleteOps
-// the numbers of the SEEKs, the REDRIVEs, and the deletes from a DLQ of a
-// load.
+// the numbers of the SEEKs to a random place, the REDRIVEs, and the deletes
+// from a DLQ of a load.
 const (
 	consumerOpOneIn       = 32
 	consumerTruncateOneIn = 25
@@ -215,7 +218,7 @@ const (
 	bigEvents             = 2
 	bigPayload            = 530 << 10
 	termBurst             = 8
-	seekOps               = 3
+	seekOps               = 2
 	redriveOps            = 2
 	dlqDeleteOps          = 1
 )
@@ -313,9 +316,10 @@ func (p *planner) addConsumerOps(rng *rand.Rand, l *txLoad) {
 	w = &l.workers[rng.IntN(len(l.workers))]
 	w.ops = slices.Insert(w.ops, len(w.ops)/2, p.ddlOp([]Step{{SQL: alter.sql}}))
 
-	w = &l.workers[rng.IntN(len(l.workers))]
-	at = rng.IntN(len(w.ops)/2 + 1)
-	w.ops = slices.Insert(w.ops, at, p.eventsOf(p.tenants[rng.IntN(len(p.tenants))], cwFanStream, cwTermType, termBurst, 8, ""))
+	burst := &l.workers[rng.IntN(len(l.workers))]
+	burstAt := rng.IntN(len(burst.ops)/2 + 1)
+	burstTenant := p.tenants[rng.IntN(len(p.tenants))]
+	burst.ops = slices.Insert(burst.ops, burstAt, p.eventsOf(burstTenant, cwFanStream, cwTermType, termBurst, 8, ""))
 	var dlqOps []txOp
 	for range seekOps {
 		dlqOps = append(dlqOps, p.seekOp(rng))
@@ -323,12 +327,19 @@ func (p *planner) addConsumerOps(rng *rand.Rand, l *txLoad) {
 	for range redriveOps {
 		dlqOps = append(dlqOps, p.redriveOp(rng))
 	}
-	for range dlqDeleteOps {
-		dlqOps = append(dlqOps, p.dlqDeleteOp(rng))
-	}
 	for _, op := range dlqOps {
 		w = &l.workers[rng.IntN(len(l.workers))]
 		w.ops = slices.Insert(w.ops, len(w.ops)/3+rng.IntN(len(w.ops)-len(w.ops)/3+1), op)
+	}
+	for range dlqDeleteOps {
+		rest := len(burst.ops) - burstAt - 1
+		at := burstAt + 1 + rest/2 + rng.IntN(rest-rest/2+1)
+		burst.ops = slices.Insert(burst.ops, at, p.dlqDeleteOp(rng, burstTenant))
+		target := "EARLIEST"
+		if rng.IntN(2) == 0 {
+			target = "SEQ 1"
+		}
+		burst.ops = slices.Insert(burst.ops, at+1+rng.IntN(len(burst.ops)-at), p.seekOpTo(burstTenant, target))
 	}
 }
 
@@ -345,13 +356,6 @@ func (p *planner) dlqTenant(rng *rand.Rand) string {
 // seekOp returns a batch that deletes the effects of c_fan of its tenant,
 // and SEEKs c_fan for the tenant, with the random numbers of rng.
 func (p *planner) seekOp(rng *rand.Rand) txOp {
-	tn := p.dlqTenant(rng)
-	table := cwTable
-	if tn != "" {
-		table = cwTenantTable
-	}
-	from, to := effectKeySpan(cwFanName)
-	reset := Step{SQL: "DELETE FROM " + table + " WHERE k >= ? AND k < ?", Params: []Value{StringValue(from), StringValue(to)}}
 	var target string
 	switch k := rng.IntN(8); {
 	case k < 3:
@@ -361,8 +365,20 @@ func (p *planner) seekOp(rng *rand.Rand) txOp {
 	case k < 6:
 		target = fmt.Sprintf("TIMESTAMP NOW() - INTERVAL '%d milliseconds'", 5+rng.IntN(60))
 	default:
-		target = fmt.Sprintf("SEQ %d", 1+rng.IntN(8))
+		target = fmt.Sprintf("SEQ %d", 1+rng.IntN(3))
 	}
+	return p.seekOpTo(p.dlqTenant(rng), target)
+}
+
+// seekOpTo returns a batch of the tenant tn that deletes the effects of
+// c_fan of the tenant, and SEEKs c_fan TO target.
+func (p *planner) seekOpTo(tn, target string) txOp {
+	table := cwTable
+	if tn != "" {
+		table = cwTenantTable
+	}
+	from, to := effectKeySpan(cwFanName)
+	reset := Step{SQL: "DELETE FROM " + table + " WHERE k >= ? AND k < ?", Params: []Value{StringValue(from), StringValue(to)}}
 	seek := Step{SQL: "SEEK CONSUMER " + cwFanName + " TO " + target}
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{reset, seek})}
 }
@@ -379,17 +395,22 @@ func (p *planner) redriveOp(rng *rand.Rand) txOp {
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "REDRIVE CONSUMER " + consumer + dlqSelection(rng)}})}
 }
 
-// dlqDeleteOp returns a batch that deletes events from the DLQ of c_fan,
-// with the random numbers of rng.
-func (p *planner) dlqDeleteOp(rng *rand.Rand) txOp {
-	tn := p.dlqTenant(rng)
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "DELETE FROM dead_letters(" + cwFanName + ")" + dlqSelection(rng)}})}
+// dlqDeleteOp returns a batch of the tenant tn that deletes events from the
+// DLQ of c_fan, with no WHERE, so that it takes events of a DLQ that holds
+// some, and a LIMIT of 1 to 3 in about one in two, with the random numbers of
+// rng.
+func (p *planner) dlqDeleteOp(rng *rand.Rand, tn string) txOp {
+	sql := "DELETE FROM dead_letters(" + cwFanName + ")"
+	if rng.IntN(2) == 0 {
+		sql += fmt.Sprintf(" LIMIT %d", 1+rng.IntN(3))
+	}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: sql}})}
 }
 
-// dlqSelection returns the WHERE and the LIMIT of a REDRIVE or of a delete
-// from a DLQ of the load, with the random numbers of rng: a condition on the
-// type or the reason of the events in about one in two, and a LIMIT of 1 to
-// 3 in about one in two. dlqSelectionOf reads them.
+// dlqSelection returns the WHERE and the LIMIT of a REDRIVE of the load,
+// with the random numbers of rng: a condition on the type or the reason of
+// the events in about one in two, and a LIMIT of 1 to 3 in about one in two.
+// dlqSelectionOf reads them.
 func dlqSelection(rng *rand.Rand) string {
 	var out string
 	switch rng.IntN(4) {

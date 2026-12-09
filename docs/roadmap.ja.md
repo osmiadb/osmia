@@ -30,26 +30,28 @@ Milestone の順番は、次の考えで決める。
 * Append-Only テーブルと列指向ストレージ（[Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ)）と、すぐ終わるオンラインのスキーマ変更（[Milestone 15](#milestone-15オンラインのスキーマ変更)）をその直後に作る。通常テーブルと Append-Only テーブルの定義変更をここでまとめて仕上げる。
 * イベント（[Milestone 16](#milestone-16stream-と-emit) から [Milestone 19](#milestone-19dlq-の操作と-seek)）は、ページング（[Milestone 12](#milestone-12ページング)）の完了時点で開始でき、Append-Only テーブルやオンラインのスキーマ変更と並行して進められる。3 つ目の Store である Stream Store を永続性の運用と認証より前に完成させ、テーブルとイベントの同一トランザクションを早い段階で確かめるためである。
 * 名目型（`CREATE TYPE`）、複合リンク（`LINK`）、関係横断の読み取りと双方向適応ビットマップ実行、静的パラメータ型推論、および共有テーブル（`SHARED`）の単一ノード実行（[Milestone 21](#milestone-21名目型複合リンク共有テーブル)）は、オンラインのスキーマ変更（[Milestone 15](#milestone-15オンラインのスキーマ変更)）の完了後に作り、イベント（[Milestone 16](#milestone-16stream-と-emit) から [Milestone 19](#milestone-19dlq-の操作と-seek)）と並行して進められる。`REF` 列型を名目型とテーブル要素 `LINK` に直交分離し、物理消去・バックアップ復元・認証と権限・DDL ジョブ・通常テーブル TTL・マイグレーション・公式 SDK・Multi-Raft のすべてが最初から確定した型・リンク・共有テーブルのモデルの上で動くようにするためである。
-* 単一スキーマの型付き Stream、即時のオンライン `ALTER STREAM`、Consumer の Stream 全体購読（`TYPE` と `filter` の廃止）、および `_` 始まりイベントシステム列（[Milestone 22](#milestone-22型付き-stream-と即時-alter-stream)）は、既存の Stream・Consumer・DLQ 操作（[Milestone 19](#milestone-19dlq-の操作と-seek)）と名目型・静的パラメータ型推論（[Milestone 21](#milestone-21名目型複合リンク共有テーブル)）の完了後に作る。また、Append-Only テーブルの `TIME KEY` への改名、パート内転置 Roaring Bitmap 索引（`Array(T)` を含む）と多日階層 `.cpart` 併合、事象日 `DEDUP KEY`、`SUBJECT KEY` と `PURGE SUBJECT`、および `FILTER (WHERE ...)`・`GROUP BY ... FILL`・決定論的スケッチ集計（[Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ)）も [Milestone 21](#milestone-21名目型複合リンク共有テーブル) の完了後に [Milestone 22](#milestone-22型付き-stream-と即時-alter-stream) と並行して作る。Schedule と `Control` RPC（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)）、永続性の運用（[Milestone 25](#milestone-25ディスクの空き)、[Milestone 26](#milestone-26バックアップと復元)）、認証と権限（[Milestone 27](#milestone-27認証と権限)）、ジョブ、マイグレーション、公式 SDK、Multi-Raft のすべてが最初から確定した Columnar Store と型付き Stream Store の上で動くようにするためである。
-* 名前付きパラメータ（`$<名前>`）と 3 値状態のワイヤ仕様（未指定 / `NULL` / 値）、`OPTIONAL` 条件・代入、`<列> IS NOT DISTINCT FROM <式>` と `has(<配列式>, <列>)` の索引絞り込み、閉じたラベル分岐 `ORDER BY SWITCH`、および `EXPLAIN` の `optional`・`sort_branch`・`key_ordered` 列（[Milestone 24](#milestone-24名前付きパラメータと動的-sql)）は、名目型・型付き Stream・拡張済み Append-Only テーブル（[Milestone 21](#milestone-21名目型複合リンク共有テーブル)、[Milestone 22](#milestone-22型付き-stream-と即時-alter-stream)、[Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ)）の完了後に [Milestone 20](#milestone-20schedule-とconsumer-の一時停止) と並行して作る。文の統計、DML ジョブ、`osmia fmt` / `osmia lint`、公式 SDK、対話シェルのすべてが最初から確定した名前付きパラメータと動的 SQL の上で動くようにするためである。
-* ディスクの空きとバックアップ・復元（[Milestone 25](#milestone-25ディスクの空き)、[Milestone 26](#milestone-26バックアップと復元)）は、KV Store・拡張済み Columnar Store・型付き Stream Store の 3 つの Store、Schedule、名目型・リンク・共有テーブル、および名前付きパラメータと動的 SQL がそろった時点（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)〜[Milestone 24](#milestone-24名前付きパラメータと動的-sql) の完了後）で作る。3 つの Store を最初から 1 回で 24 時間以内の物理消去と復元の照合に載せるためである。
-* 認証と権限（[Milestone 27](#milestone-27認証と権限)）は、データ操作の文とオブジェクトおよび名前付きパラメータがすべてそろった時点（[Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)〜[Milestone 24](#milestone-24名前付きパラメータと動的-sql) の完了後）で開始でき、永続性の運用（[Milestone 25](#milestone-25ディスクの空き)、[Milestone 26](#milestone-26バックアップと復元)）と並行して進められる。名目型・テーブル（`LINK`・`SHARED` を含む）・Append-Only テーブル（`PURGE SUBJECT` を含む）・オンライン `ALTER TABLE`・型付き Stream とオンライン `ALTER STREAM`・Consumer・Schedule・`Control` のすべての権限と監査を 1 度でそろえる。外部の JWT（[Milestone 28](#milestone-28外部の-jwt)）は認証と権限だけに依存する独立した枝であり、後続の多くの Milestone と並行できる。
-* 実行中のクエリ、文の統計、およびテナントの統計（[Milestone 29](#milestone-29実行中のクエリと文の統計)）は、`Control` RPC（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)）、復元後の保持の照合（[Milestone 26](#milestone-26バックアップと復元)）、閲覧範囲の規則（[Milestone 27](#milestone-27認証と権限)）がそろった時点で開始できる。
-* ジョブとマイグレーション（[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl) から [Milestone 32](#milestone-32マイグレーション)）のうち、バックグラウンドの DDL ジョブ（[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)）はオンラインのスキーマ変更・`Control` RPC・認証と権限（[Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 27](#milestone-27認証と権限)）がそろえば永続性の運用や文の統計を待たずに開始できる。DML ジョブと通常テーブルの TTL（[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）はディスクの空きと復元とジョブ基盤に依存し、マイグレーション（[Milestone 32](#milestone-32マイグレーション)）はすべてのオブジェクトと DDL・ジョブ・権限がそろった後に作る。
-* バージョンとアップグレード（[Milestone 33](#milestone-33バージョンとアップグレード)）は、単一ノードのすべてのデータ形式が確定した時点（[Milestone 26](#milestone-26バックアップと復元)、[Milestone 28](#milestone-28外部の-jwt)、[Milestone 29](#milestone-29実行中のクエリと文の統計)、[Milestone 32](#milestone-32マイグレーション) の完了後）で作る。
-* 公式 SDK（[Milestone 34](#milestone-34公式-sdk)）は、サーバーの主要 RPC、認証、`tag`、ジョブ待機がそろった時点（[Milestone 27](#milestone-27認証と権限)、[Milestone 29](#milestone-29実行中のクエリと文の統計)、[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl) の完了後）で着手でき、DML ジョブ・マイグレーション・アップグレードと並行して進められる。それまでのサーバー検証は Protobuf の定義から生成したクライアントで行い、公式 SDK の自動のやり直しがサーバーのエラーを隠さないようにする。さらに、外部の JWT・マイグレーションの宣言ローダ・公式 SDK がそろった時点（[Milestone 28](#milestone-28外部の-jwt)、[Milestone 32](#milestone-32マイグレーション)、[Milestone 34](#milestone-34公式-sdk) の完了後）で、静的クエリ検証（`osmia query check`）・正規 JSON IR・公式 SDK 型付きコード生成（[Milestone 35](#milestone-35静的クエリ検証と型付きコード生成)）を高可用性構成の本線と並行して仕上げる。
-* Multi-Raft による複製とシャード移動・分割（[Milestone 36](#milestone-36raft-による複製)、[Milestone 37](#milestone-37メンバー変更と復旧)）は、単一ノードの機能とアップグレード・公式 SDK がそろった後に作る。シャードごとの Journal の差し替えとノード間通信の追加だけで済むようにするため、それまでは、再生の照合（[検証ハーネス](#検証ハーネス)）で、各シャードの State Machine が決定論的であることを確かめ続ける。
-* ノードの指標の履歴と WebUI（[Milestone 38](#milestone-38指標の履歴と-webui)）は、クラスタとシャードを含むすべてのシステムビューと公式 SDK がそろった後（[Milestone 37](#milestone-37メンバー変更と復旧) の完了後）で作る。`osmia ui` が読む全領域のビューがそろった状態で 1 回で仕上げるためである。
-* `osmia sql` の対話シェル（[Milestone 39](#milestone-39osmia-sql-の対話シェル)）は、認証と権限（[Milestone 27](#milestone-27認証と権限)）の完了後に着手できる独立した枝として作る。すべてのオブジェクト、`Control` RPC、`--token`・TLS、およびシステムビューの閲覧範囲がそろった時点で、権限不足時のフォールバックを含めて 1 回で仕上げ、後続の Milestone（[Milestone 25](#milestone-25ディスクの空き)・[Milestone 26](#milestone-26バックアップと復元)、[Milestone 28](#milestone-28外部の-jwt)〜[Milestone 38](#milestone-38指標の履歴と-webui)）と並行して進められる。構文ハイライトと補完の静的な候補はバイナリ内の SQL パーサと定義ファイルから引くため、後続で増える文やシステムビューにも自動で追従する。
+* Journal の約束の確定（[Milestone 22](#milestone-22journal-の約束の確定)）は、本物の Raft より前に作る。Raft の Journal の試作は、単一ノードの境界のテストを通したまま、Journal の約束を破った。約束が単一ノードの振る舞いだけを前提にしたままでは、Store と状態を足すたびに、高可用性構成で直す範囲が増える。約束と境界のテストを先に確定し、それ以後のすべての Store と状態が、最初から複数ノードの Journal の振る舞いの上で動くようにするためである。
+* 名前付きパラメータ（`$<名前>`）と 3 値状態のワイヤ仕様（未指定 / `NULL` / 値）、`OPTIONAL` 条件・代入、`<列> IS NOT DISTINCT FROM <式>` と `has(<配列式>, <列>)` の索引絞り込み、閉じたラベル分岐 `ORDER BY SWITCH`、および `EXPLAIN` の `optional`・`sort_branch`・`key_ordered` 列（[Milestone 25](#milestone-25名前付きパラメータと動的-sql)）は、名目型と静的パラメータ型推論（[Milestone 21](#milestone-21名目型複合リンク共有テーブル)）の完了後、型付き Stream と Append-Only テーブルの拡張より前に、[Milestone 22](#milestone-22journal-の約束の確定) と並行して作る。パラメータの書き方は、それ以後のすべての文、テスト、公式 SDK が使う。後に作るほど、作り終えた機能とテストを書き直す量が増えるためである。Append-Only テーブルのパート内転置 Roaring Bitmap 索引での絞り込みは、その索引を作る [Milestone 24](#milestone-24append-only-テーブルの拡張と分析クエリ) で、最初からこの形にも対応させて作る。
+* 単一スキーマの型付き Stream、即時のオンライン `ALTER STREAM`、Consumer の Stream 全体購読（`TYPE` と `filter` の廃止）、`_` 始まりイベントシステム列、`DEFER`、および構造化 `DeadLetterMutation`（[Milestone 23](#milestone-23型付き-stream-と即時-alter-stream)）は、既存の Stream・Consumer・DLQ 操作（[Milestone 19](#milestone-19dlq-の操作と-seek)）、Journal の約束（[Milestone 22](#milestone-22journal-の約束の確定)）、名前付きパラメータ（[Milestone 25](#milestone-25名前付きパラメータと動的-sql)）の完了後に作る。また、Append-Only テーブルの `TIME KEY` への改名、パート内転置 Roaring Bitmap 索引（`Array(T)` を含む）と多日階層 `.cpart` 併合、事象日 `DEDUP KEY`、`SUBJECT KEY` と `PURGE SUBJECT`、および `FILTER (WHERE ...)`・`GROUP BY ... FILL`・決定論的スケッチ集計（[Milestone 24](#milestone-24append-only-テーブルの拡張と分析クエリ)）も、[Milestone 22](#milestone-22journal-の約束の確定) と [Milestone 25](#milestone-25名前付きパラメータと動的-sql) の完了後に [Milestone 23](#milestone-23型付き-stream-と即時-alter-stream) と並行して作る。Schedule と `Control` RPC（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)）、テナントの遮断（[Milestone 26](#milestone-26テナントの遮断と自動採番の設定)）、永続性の運用（[Milestone 27](#milestone-27ディスクの空き)、[Milestone 28](#milestone-28バックアップと復元)）、認証と権限（[Milestone 29](#milestone-29認証と権限)）、ジョブ、マイグレーション、公式 SDK、Multi-Raft のすべてが最初から確定した Columnar Store と型付き Stream Store の上で動くようにするためである。
+* テナントの遮断（`FENCE TENANT`）と自動採番の設定（`SET AUTO_INCREMENT`）（[Milestone 26](#milestone-26テナントの遮断と自動採番の設定)）は、Schedule と Consumer の一時停止（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)）の後に作る。遮断は、一時停止と同じく、配信の対象からイベントを外すためである。単一テナントの置き換え、DML ジョブ、シャードの移動が遮断を前提にするため、それらより前に作る。
+* ディスクの空きとバックアップ・復元（[Milestone 27](#milestone-27ディスクの空き)、[Milestone 28](#milestone-28バックアップと復元)）は、KV Store・拡張済み Columnar Store・型付き Stream Store の 3 つの Store、Schedule、名目型・リンク・共有テーブル、名前付きパラメータと動的 SQL、およびテナントの遮断がそろった時点（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)〜[Milestone 26](#milestone-26テナントの遮断と自動採番の設定) の完了後）で作る。3 つの Store を最初から 1 回で 24 時間以内の物理消去と復元の照合に載せるためである。
+* 認証と権限（[Milestone 29](#milestone-29認証と権限)）は、データ操作の文とオブジェクトおよび名前付きパラメータがすべてそろった時点（[Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)〜[Milestone 26](#milestone-26テナントの遮断と自動採番の設定) の完了後）で開始でき、永続性の運用（[Milestone 27](#milestone-27ディスクの空き)、[Milestone 28](#milestone-28バックアップと復元)）と並行して進められる。名目型・テーブル（`LINK`・`SHARED` を含む）・Append-Only テーブル（`PURGE SUBJECT` を含む）・オンライン `ALTER TABLE`・型付き Stream とオンライン `ALTER STREAM`・Consumer（`DEFER` と `DeadLetterMutation` を含む）・Schedule・`Control`・テナントの遮断・自動採番の設定のすべての権限と監査を 1 度でそろえる。外部の JWT（[Milestone 30](#milestone-30外部の-jwt)）は認証と権限だけに依存する独立した枝であり、後続の多くの Milestone と並行できる。
+* 実行中のクエリ、文の統計、およびテナントの統計（[Milestone 31](#milestone-31実行中のクエリと文の統計)）は、`Control` RPC（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)）、復元後の保持の照合（[Milestone 28](#milestone-28バックアップと復元)）、閲覧範囲の規則（[Milestone 29](#milestone-29認証と権限)）がそろった時点で開始できる。
+* ジョブとマイグレーション（[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl) から [Milestone 34](#milestone-34マイグレーション)）のうち、バックグラウンドの DDL ジョブ（[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)）はオンラインのスキーマ変更・`Control` RPC・認証と権限（[Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 29](#milestone-29認証と権限)）がそろえば永続性の運用や文の統計を待たずに開始できる。DML ジョブと通常テーブルの TTL（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）はディスクの空きと復元とジョブ基盤に依存し、マイグレーション（[Milestone 34](#milestone-34マイグレーション)）はすべてのオブジェクトと DDL・ジョブ・権限がそろった後に作る。
+* バージョンとアップグレード（[Milestone 35](#milestone-35バージョンとアップグレード)）は、単一ノードのすべてのデータ形式が確定した時点（[Milestone 28](#milestone-28バックアップと復元)、[Milestone 30](#milestone-30外部の-jwt)、[Milestone 31](#milestone-31実行中のクエリと文の統計)、[Milestone 34](#milestone-34マイグレーション) の完了後）で作る。
+* 公式 SDK（[Milestone 36](#milestone-36公式-sdk)）は、サーバーの主要 RPC、認証、`tag`、ジョブ待機がそろった時点（[Milestone 29](#milestone-29認証と権限)、[Milestone 31](#milestone-31実行中のクエリと文の統計)、[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl) の完了後）で着手でき、DML ジョブ・マイグレーション・アップグレードと並行して進められる。それまでのサーバー検証は Protobuf の定義から生成したクライアントで行い、公式 SDK の自動のやり直しがサーバーのエラーを隠さないようにする。さらに、外部の JWT・マイグレーションの宣言ローダ・公式 SDK がそろった時点（[Milestone 30](#milestone-30外部の-jwt)、[Milestone 34](#milestone-34マイグレーション)、[Milestone 36](#milestone-36公式-sdk) の完了後）で、静的クエリ検証（`osmia query check`）・正規 JSON IR・公式 SDK 型付きコード生成（[Milestone 37](#milestone-37静的クエリ検証と型付きコード生成)）を高可用性構成の本線と並行して仕上げる。
+* Multi-Raft による複製とシャード移動・分割（[Milestone 38](#milestone-38raft-による複製)、[Milestone 39](#milestone-39メンバー変更と復旧)）は、単一ノードの機能とアップグレード・公式 SDK がそろった後に作る。Journal の約束と境界のテストは [Milestone 22](#milestone-22journal-の約束の確定) で先に確定しているため、ここではシャードごとの Journal の差し替えとノード間通信の追加だけで済む。それまでは、再生の照合（[検証ハーネス](#検証ハーネス)）で、各シャードの State Machine が決定論的であることを確かめ続ける。
+* ノードの指標の履歴と WebUI（[Milestone 40](#milestone-40指標の履歴と-webui)）は、クラスタとシャードを含むすべてのシステムビューと公式 SDK がそろった後（[Milestone 39](#milestone-39メンバー変更と復旧) の完了後）で作る。`osmia ui` が読む全領域のビューがそろった状態で 1 回で仕上げるためである。
+* `osmia sql` の対話シェル（[Milestone 41](#milestone-41osmia-sql-の対話シェル)）は、認証と権限（[Milestone 29](#milestone-29認証と権限)）の完了後に着手できる独立した枝として作る。すべてのオブジェクト、`Control` RPC、`--token`・TLS、およびシステムビューの閲覧範囲がそろった時点で、権限不足時のフォールバックを含めて 1 回で仕上げ、後続の Milestone（[Milestone 27](#milestone-27ディスクの空き)・[Milestone 28](#milestone-28バックアップと復元)、[Milestone 30](#milestone-30外部の-jwt)〜[Milestone 40](#milestone-40指標の履歴と-webui)）と並行して進められる。構文ハイライトと補完の静的な候補はバイナリ内の SQL パーサと定義ファイルから引くため、後続で増える文やシステムビューにも自動で追従する。
 * 設計文書の英語版は、最後の Milestone で作る（[文書の言語](README.ja.md#文書の言語)）。それまでは、日本語版だけを直す。
 
 次の 5 つは、4 の例外である。
 
-* 実行中のクエリの一覧、`KILL QUERY`、文の統計、テナントの統計は、[Milestone 29](#milestone-29実行中のクエリと文の統計) で作る。トランザクションとテナントの運用の面であるが、システムビュー、復元後の保持、権限による閲覧範囲を前提にするためである。
-* ノードの指標の履歴と `osmia ui` は、[Milestone 38](#milestone-38指標の履歴と-webui) で作る。各機能のシステムビューと高可用性構成の集約を前提にするためである。
-* `osmia sql` の対話シェルの強化（複数行編集、構文ハイライト、補完、履歴、`SIGINT` による中断、見やすい表表示）は、[Milestone 39](#milestone-39osmia-sql-の対話シェル) で作る。全オブジェクトと権限によるシステムビューの閲覧範囲がそろってから 1 回で仕上げるためである。
-* [Milestone 27](#milestone-27認証と権限) より前に作った文と RPC の権限と監査は、Milestone 27 で作る。
-* [Milestone 25](#milestone-25ディスクの空き) より前に作ったオブジェクトと Store の `DISK_FULL` 時の振る舞いと 24 時間以内の物理消去の規模検査は、Milestone 25 で 3 つの Store まとめて作る。同様に、[Milestone 26](#milestone-26バックアップと復元) より前に作った状態の復元照合は、Milestone 26 で 3 つの Store まとめて作る。
+* 実行中のクエリの一覧、`KILL QUERY`、文の統計、テナントの統計は、[Milestone 31](#milestone-31実行中のクエリと文の統計) で作る。トランザクションとテナントの運用の面であるが、システムビュー、復元後の保持、権限による閲覧範囲を前提にするためである。
+* ノードの指標の履歴と `osmia ui` は、[Milestone 40](#milestone-40指標の履歴と-webui) で作る。各機能のシステムビューと高可用性構成の集約を前提にするためである。
+* `osmia sql` の対話シェルの強化（複数行編集、構文ハイライト、補完、履歴、`SIGINT` による中断、見やすい表表示）は、[Milestone 41](#milestone-41osmia-sql-の対話シェル) で作る。全オブジェクトと権限によるシステムビューの閲覧範囲がそろってから 1 回で仕上げるためである。
+* [Milestone 29](#milestone-29認証と権限) より前に作った文と RPC の権限と監査は、Milestone 29 で作る。
+* [Milestone 27](#milestone-27ディスクの空き) より前に作ったオブジェクトと Store の `DISK_FULL` 時の振る舞いと 24 時間以内の物理消去の規模検査は、Milestone 27 で 3 つの Store まとめて作る。同様に、[Milestone 28](#milestone-28バックアップと復元) より前に作った状態の復元照合は、Milestone 28 で 3 つの Store まとめて作る。
 
 ## Milestone の範囲
 
@@ -71,7 +73,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 * Milestone ごとに、完了の条件をすべて実行するコマンドを、1 つ用意する。きれいな作業ツリーから、実行できる。
 * 前提とする Milestone（およびすでに完了して `main` に入っているすべての Milestone）の完了の条件は、後の Milestone でも、通り続けなければならない。
 * 完了の条件を通すために、設計書の規則を変えない。テストを緩めることも、しない。
-* 人の判断が要るのは、仕様を変えるときである。メンテナーの承認が要る（[AGENTS.md](../AGENTS.md)）。判断の結果は、リポジトリに残す。[Milestone 0](#milestone-0準備)、[Milestone 4](#milestone-4ストレージエンジン)、[Milestone 41](#milestone-41設計文書の英語版) は、設計書を変える。
+* 人の判断が要るのは、仕様を変えるときである。メンテナーの承認が要る（[AGENTS.md](../AGENTS.md)）。判断の結果は、リポジトリに残す。[Milestone 0](#milestone-0準備)、[Milestone 4](#milestone-4ストレージエンジン)、[Milestone 22](#milestone-22journal-の約束の確定)、[Milestone 43](#milestone-43設計文書の英語版) は、設計書を変える。
 
 次の条件は、すべての Milestone に共通である。それぞれの Milestone には、これに加える条件だけを書く。
 
@@ -90,9 +92,9 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 * まだ作っていない機能を使うリクエストは、gRPC の `UNIMPLEMENTED` で断る。`reason` は付けない。黙って無視しない。別の動きも、しない。
 * まだ作っていない機能の設定を渡した場合は、起動しない。既定値と同じ値を渡した場合も、渡したとする（例：`--auth=false`）。
 * ディスク上のストレージをまだ作っていない版は、`--in-memory` なしでは起動しない。終了コードは `3` である（[終了コード](design/errors-and-logs.ja.md#終了コード)）。
-* `UNIMPLEMENTED` は、途中の版だけが返す。断ることは、完了の条件にしない。[Milestone 40](#milestone-40全体の検証) で、これを返す場所が残っていないことを確かめる。
-* 認証を作る Milestone（[Milestone 27](#milestone-27認証と権限)）まで、`localhost` 以外では待ち受けない（[既定値を有用かつ安全にする](principles.ja.md#既定値を有用かつ安全にする)）。
-* 最初のリリースは、[Milestone 33](#milestone-33バージョンとアップグレード) の後に出す。ディスク上のデータの自動の移行を、最初のリリースから守るためである（[互換性](design/operations.ja.md#互換性)）。
+* `UNIMPLEMENTED` は、途中の版だけが返す。断ることは、完了の条件にしない。[Milestone 42](#milestone-42全体の検証) で、これを返す場所が残っていないことを確かめる。
+* 認証を作る Milestone（[Milestone 29](#milestone-29認証と権限)）まで、`localhost` 以外では待ち受けない（[既定値を有用かつ安全にする](principles.ja.md#既定値を有用かつ安全にする)）。
+* 最初のリリースは、[Milestone 35](#milestone-35バージョンとアップグレード) の後に出す。ディスク上のデータの自動の移行を、最初のリリースから守るためである（[互換性](design/operations.ja.md#互換性)）。
 
 ## 定義ファイルを正本にする一覧
 
@@ -132,13 +134,13 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 
 | 手段 | 確かめること | 作り始める Milestone |
 | --- | --- | --- |
-| [文書の検査](#文書の検査) | 設計書のリンクと SQL の例、生成したコード。日本語版と英語版の対応は、Milestone 41 から | 0 |
+| [文書の検査](#文書の検査) | 設計書のリンクと SQL の例、生成したコード。日本語版と英語版の対応は、Milestone 43 から | 0 |
 | [適合テスト](#適合テスト) | 仕様の約束 | 0（実行器）、1（テスト） |
 | [規模の検査](#規模の検査) | 大きさや数によらないと定めた振る舞い | 1 |
 | [境界のテスト](#境界のテスト) | Journal を差し替えられること | 2 |
 | [検証ハーネス](#検証ハーネス) | 障害と並行の実行の下で、不変条件が破れないこと | 2 |
-| [互換性の検査](#互換性の検査) | 互換性の約束 | 33 |
-| [SDK の契約テスト](#sdk-の契約テスト) | 公式 SDK の契約 | 34 |
+| [互換性の検査](#互換性の検査) | 互換性の約束 | 35 |
+| [SDK の契約テスト](#sdk-の契約テスト) | 公式 SDK の契約 | 36 |
 
 ### テスト専用のビルド
 
@@ -168,7 +170,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 * リンクの先のファイルと見出しが、ある。
 * 生成したコードが、定義ファイルから生成し直した結果と一致する（[定義ファイルを正本にする一覧](#定義ファイルを正本にする一覧)）。
 * 設計書の SQL の例が、パーサを通る。パーサが全体を解析する種類の文を、確かめる。`...` で省略した例は、除く。
-* 日本語版と英語版で、見出し、箇条書き、表の行、コードブロックの数と並びが、同じである。英語版を作る [Milestone 41](#milestone-41設計文書の英語版) から確かめる。
+* 日本語版と英語版で、見出し、箇条書き、表の行、コードブロックの数と並びが、同じである。英語版を作る [Milestone 43](#milestone-43設計文書の英語版) から確かめる。
 
 ### 適合テスト
 
@@ -198,7 +200,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 | 入り口 | gRPC と HTTP/JSON。HTTP/JSON が対応する RPC の筋書きに限る | 1 から |
 | 構成 | `--in-memory` と、ディスクに書く単一ノード | 3 から |
 | 送り方 | 一括トランザクションと対話型トランザクション。両方で書ける筋書きに限る | 6 から |
-| 構成 | 単一ノードと、高可用性構成 | 36 から |
+| 構成 | 単一ノードと、高可用性構成 | 38 から |
 
 ### 規模の検査
 
@@ -219,7 +221,8 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 
 * 確かめるのは、その節が Journal に求めることである。
 * プロセスの中で、境界に対して実行する。公開している入り口は、使わない。
-* 同じテストを、すべての Journal に流す。Raft の Journal が、このテストをそのまま通ることを、差し替えられることの確認とする。
+* 同じテストを、すべての Journal に流す。単一ノードの Journal に加えて、複数のノードを 1 つのプロセスの中で決定論的に模擬する Journal にも流す。複数のノードの筋書きは、リーダーの交代、ネットワークの分断、失われたエントリ、動いている State Machine へのスナップショット、後から加わったノードを、テストが決めた順で起こす。
+* Raft の Journal が、このテストをそのまま通ることを、差し替えられることの確認とする。
 
 ### 検証ハーネス
 
@@ -243,10 +246,10 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 | データの破損 | 確定済みのデータのバイトを書き換える。読み取りの I/O エラーを起こす | 2 から |
 | 時計の飛び | サーバーから見た OS の時計を、進める、戻す | 2 から |
 | クライアントの切断 | リクエストの途中と、コミットを送った後に、接続を切る | 6 から |
-| ディスクの空きの不足 | 空きを、書き込みを断る閾値の前後に動かす | 25 から |
-| バックアップの送り先の障害 | 届かない、遅い、送信の途中で切れる | 26 から |
-| 公開鍵の取得先の障害 | 届かない、遅い、鍵が入れ替わる | 28 から |
-| ノードの停止と、ネットワークの分断 | ノードを止める。ノードの間の通信を、切る、遅らせる。ノードごとに時計をずらす | 36 から |
+| ディスクの空きの不足 | 空きを、書き込みを断る閾値の前後に動かす | 27 から |
+| バックアップの送り先の障害 | 届かない、遅い、送信の途中で切れる | 28 から |
+| 公開鍵の取得先の障害 | 届かない、遅い、鍵が入れ替わる | 30 から |
+| ノードの停止と、ネットワークの分断 | ノードを止める。ノードの間の通信を、切る、遅らせる。ノードごとに時計をずらす | 38 から |
 
 照合の方法は、次のとおりである。
 
@@ -299,25 +302,25 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 | TX-1、TX-2 | 2（エントリの単位）、3（トランザクションの単位）。効果の種類が増える Milestone で、広げる |
 | TX-7、EL-3 | 2 |
 | TX-3、TX-4 | 3 |
-| TX-5 | 3（主キーと `NULL`）、10（ユニーク制約、`CHECK` 制約、索引）、22（Stream の列型・`NOT NULL`・`CHECK` 制約）、23（Append-Only テーブルのパート内転置ビットマップ索引と事象日 `DEDUP KEY`） |
+| TX-5 | 3（主キーと `NULL`）、10（ユニーク制約、`CHECK` 制約、索引）、23（Stream の列型・`NOT NULL`・`CHECK` 制約）、24（Append-Only テーブルのパート内転置ビットマップ索引と事象日 `DEDUP KEY`） |
 | SE-1 から SE-11 | 4 |
 | TN-1、TN-2 | 5（行）、16（イベント）、18（配信） |
 | TX-6 | 6 |
-| SH-1、SH-3、SH-4 | 11（単一ノード内の複数シャードと DDL 分離）、36（Multi-Raft 構成） |
-| CL-1 から CL-4 | 14、23（多日階層併合・転置ビットマップ索引・事象日 `DEDUP KEY`・`PURGE SUBJECT`・スケッチ集計。CL-4 の 25 時間以内の物理消去の規模検査は 25 で全 Store 共通に拡充） |
-| OP-1 | 15（テーブルのすぐ終わる変更）、22（Stream のすぐ終わる変更）、30（DDL のジョブ） |
-| EV-1 | 16、18（DLQ）、19（再投入）、22（型付きイベントと Consumer 未作成の `'WORKQUEUE'`） |
+| SH-1、SH-3、SH-4 | 11（単一ノード内の複数シャードと DDL 分離）、38（Multi-Raft 構成） |
+| CL-1 から CL-4 | 14、24（多日階層併合・転置ビットマップ索引・事象日 `DEDUP KEY`・`PURGE SUBJECT`・スケッチ集計。CL-4 の 27 時間以内の物理消去の規模検査は 27 で全 Store 共通に拡充） |
+| OP-1 | 15（テーブルのすぐ終わる変更）、23（Stream のすぐ終わる変更）、32（DDL のジョブ） |
+| EV-1 | 16、18（DLQ）、19（再投入）、23（型付きイベントと Consumer 未作成の `'WORKQUEUE'`） |
 | EV-9 | 16、18（DLQ の容量） |
 | EV-5 | 17（読み取りと名前）、18（配信） |
 | EV-2、EV-3、EV-4 | 18、19（`SEEK` と `REDRIVE`） |
 | EV-6、EV-7、EV-8 | 18 |
 | CR-1、CR-2、CR-3、CR-4、EV-10 | 20 |
-| OP-2 | 26 |
-| TN-3 | 27（行・イベント・配信）、28（テナントに縛られた JWT） |
-| JB-3 | 30（DDL のジョブ）、31（DML のジョブ） |
-| JB-1、JB-2、JB-4、JB-5 | 31 |
-| OP-3 | 36 |
-| SH-2 | 37 |
+| OP-2 | 28 |
+| TN-3 | 29（行・イベント・配信）、30（テナントに縛られた JWT） |
+| JB-3 | 32（DDL のジョブ）、33（DML のジョブ） |
+| JB-1、JB-2、JB-4、JB-5 | 33 |
+| OP-3 | 38 |
+| SH-2 | 39 |
 
 ### 互換性の検査
 
@@ -358,28 +361,30 @@ SDK の契約テストは、[公式 SDK の契約](design/sdk.ja.md)を確かめ
 | | [17：時刻指定のイベント](#milestone-17時刻指定のイベント) | 16 | 13〜15、21 | [Stream](design/streams.ja.md) |
 | | [18：Consumer の配信と決着](#milestone-18consumer-の配信と決着) | 17 | 13〜15、21 | [Consumer](design/consumers.ja.md) |
 | | [19：DLQ の操作と `SEEK`](#milestone-19dlq-の操作と-seek) | 18 | 13〜15、21 | [Consumer](design/consumers.ja.md) |
-| | [20：Schedule と、Consumer の一時停止](#milestone-20schedule-とconsumer-の一時停止) | 18、22 | 23、24 | [Schedule](design/schedules.ja.md)、[Consumer](design/consumers.ja.md)、[SQL](design/sql.ja.md) |
+| | [20：Schedule と、Consumer の一時停止](#milestone-20schedule-とconsumer-の一時停止) | 18、23、25 | 24 | [Schedule](design/schedules.ja.md)、[Consumer](design/consumers.ja.md)、[SQL](design/sql.ja.md) |
 | 2（拡張） | [21：名目型、複合リンク、共有テーブル](#milestone-21名目型複合リンク共有テーブル) | 15 | 16〜19 | [型](design/types.ja.md)、[テーブル](design/tables.ja.md)、[式と関数](design/expressions.ja.md)、[SQL](design/sql.ja.md)、[テナント](design/tenants.ja.md) |
-| 3（拡張） | [22：型付き Stream と即時 `ALTER STREAM`](#milestone-22型付き-stream-と即時-alter-stream) | 19、21 | 23 | [Stream](design/streams.ja.md)、[Consumer](design/consumers.ja.md)、[スキーマの変更](design/schema-changes.ja.md)、[API](design/api.ja.md)、[システムビュー](design/system-views.ja.md) |
-| 2（拡張 2） | [23：Append-Only テーブルの拡張と分析クエリ](#milestone-23append-only-テーブルの拡張と分析クエリ) | 21 | 20、22 | [テーブル](design/tables.ja.md)、[列指向ストレージ](design/columnar-storage.ja.md)、[式と関数](design/expressions.ja.md)、[SQL](design/sql.ja.md)、[API](design/api.ja.md) |
-| 2（拡張 3） | [24：名前付きパラメータと動的 SQL](#milestone-24名前付きパラメータと動的-sql) | 21、22、23 | 20 | [SQL](design/sql.ja.md)、[式と関数](design/expressions.ja.md)、[API](design/api.ja.md)、[トランザクション](design/transactions.ja.md) |
-| 4：永続性の運用 | [25：ディスクの空き](#milestone-25ディスクの空き) | 20〜24 | 27、28、30、39 | [運用](design/operations.ja.md) |
-| | [26：バックアップと復元](#milestone-26バックアップと復元) | 25 | 27、28、30、39 | [運用](design/operations.ja.md) |
-| 5：認証、権限、観測 | [27：認証と権限](#milestone-27認証と権限) | 15、20〜24 | 25、26 | [認証と権限](design/security.ja.md)、[CLI](design/cli.ja.md) |
-| | [28：外部の JWT](#milestone-28外部の-jwt) | 27 | 25、26、29〜32、34、39 | [認証と権限](design/security.ja.md) |
-| | [29：実行中のクエリと文の統計](#milestone-29実行中のクエリと文の統計) | 20、26、27 | 28、30〜32、39 | [システムビュー](design/system-views.ja.md) |
-| 6：ジョブとマイグレーション | [30：ジョブと、バックグラウンドの DDL](#milestone-30ジョブとバックグラウンドの-ddl) | 15、20、27 | 25、26、28、29、39 | [ジョブ](design/jobs.ja.md) |
-| | [31：DML のジョブと通常テーブルの TTL](#milestone-31dml-のジョブと通常テーブルの-ttl) | 25、26、30 | 28、29、34、39 | [ジョブ](design/jobs.ja.md)、[テーブル](design/tables.ja.md) |
-| | [32：マイグレーション](#milestone-32マイグレーション) | 31 | 28、29、34、39 | [マイグレーション](design/migrations.ja.md)、[CLI](design/cli.ja.md) |
-| 7：アップグレードと SDK | [33：バージョンとアップグレード](#milestone-33バージョンとアップグレード) | 26、28、29、32 | 34、35、39 | [運用](design/operations.ja.md) |
-| | [34：公式 SDK](#milestone-34公式-sdk) | 27、29、30 | 28、31〜33、39 | [公式 SDK の契約](design/sdk.ja.md) |
-| | [35：静的クエリ検証と型付きコード生成](#milestone-35静的クエリ検証と型付きコード生成) | 28、32、34 | 33、36〜39 | [CLI](design/cli.ja.md)、[公式 SDK の契約](design/sdk.ja.md) |
-| 8：高可用性 | [36：Raft による複製](#milestone-36raft-による複製) | 33、34 | 35、39 | [高可用性構成](design/high-availability.ja.md) |
-| | [37：メンバー変更と復旧](#milestone-37メンバー変更と復旧) | 36 | 35、39 | [高可用性構成](design/high-availability.ja.md) |
-| 9：クライアントと観測 UI | [38：指標の履歴と WebUI](#milestone-38指標の履歴と-webui) | 37 | 35、39 | [システムビュー](design/system-views.ja.md)、[CLI](design/cli.ja.md) |
-| | [39：`osmia sql` の対話シェル](#milestone-39osmia-sql-の対話シェル) | 27 | 25、26、28〜38 | [CLI](design/cli.ja.md) |
-| 10：全体の検証 | [40：全体の検証](#milestone-40全体の検証) | 35、38、39 | — | すべて |
-| 11：英語版 | [41：設計文書の英語版](#milestone-41設計文書の英語版) | 40 | — | [AGENTS.md](../AGENTS.md) |
+| 1（拡張） | [22：Journal の約束の確定](#milestone-22journal-の約束の確定) | 21 | 25 | [内部アーキテクチャ](design/architecture.ja.md) |
+| 3（拡張） | [23：型付き Stream と即時 `ALTER STREAM`](#milestone-23型付き-stream-と即時-alter-stream) | 19、22、25 | 24 | [Stream](design/streams.ja.md)、[Consumer](design/consumers.ja.md)、[スキーマの変更](design/schema-changes.ja.md)、[API](design/api.ja.md)、[システムビュー](design/system-views.ja.md) |
+| 2（拡張 2） | [24：Append-Only テーブルの拡張と分析クエリ](#milestone-24append-only-テーブルの拡張と分析クエリ) | 22、25 | 20、23、26 | [テーブル](design/tables.ja.md)、[列指向ストレージ](design/columnar-storage.ja.md)、[式と関数](design/expressions.ja.md)、[SQL](design/sql.ja.md)、[API](design/api.ja.md) |
+| 2（拡張 3） | [25：名前付きパラメータと動的 SQL](#milestone-25名前付きパラメータと動的-sql) | 21 | 22 | [SQL](design/sql.ja.md)、[式と関数](design/expressions.ja.md)、[API](design/api.ja.md)、[トランザクション](design/transactions.ja.md) |
+| 1（拡張 2） | [26：テナントの遮断と自動採番の設定](#milestone-26テナントの遮断と自動採番の設定) | 20 | 24 | [テナント](design/tenants.ja.md)、[テーブル](design/tables.ja.md)、[システムビュー](design/system-views.ja.md) |
+| 4：永続性の運用 | [27：ディスクの空き](#milestone-27ディスクの空き) | 20〜26 | 29、30、32、41 | [運用](design/operations.ja.md) |
+| | [28：バックアップと復元](#milestone-28バックアップと復元) | 27 | 29、30、32、41 | [運用](design/operations.ja.md) |
+| 5：認証、権限、観測 | [29：認証と権限](#milestone-29認証と権限) | 15、20〜26 | 27、28 | [認証と権限](design/security.ja.md)、[CLI](design/cli.ja.md) |
+| | [30：外部の JWT](#milestone-30外部の-jwt) | 29 | 27、28、31〜34、36、41 | [認証と権限](design/security.ja.md) |
+| | [31：実行中のクエリと文の統計](#milestone-31実行中のクエリと文の統計) | 20、28、29 | 30、32〜34、41 | [システムビュー](design/system-views.ja.md) |
+| 6：ジョブとマイグレーション | [32：ジョブと、バックグラウンドの DDL](#milestone-32ジョブとバックグラウンドの-ddl) | 15、20、29 | 27、28、30、31、41 | [ジョブ](design/jobs.ja.md) |
+| | [33：DML のジョブと通常テーブルの TTL](#milestone-33dml-のジョブと通常テーブルの-ttl) | 27、28、32 | 30、31、36、41 | [ジョブ](design/jobs.ja.md)、[テーブル](design/tables.ja.md) |
+| | [34：マイグレーション](#milestone-34マイグレーション) | 33 | 30、31、36、41 | [マイグレーション](design/migrations.ja.md)、[CLI](design/cli.ja.md) |
+| 7：アップグレードと SDK | [35：バージョンとアップグレード](#milestone-35バージョンとアップグレード) | 28、30、31、34 | 36、37、41 | [運用](design/operations.ja.md) |
+| | [36：公式 SDK](#milestone-36公式-sdk) | 29、31、32 | 30、33〜35、41 | [公式 SDK の契約](design/sdk.ja.md) |
+| | [37：静的クエリ検証と型付きコード生成](#milestone-37静的クエリ検証と型付きコード生成) | 30、34、36 | 35、38〜41 | [CLI](design/cli.ja.md)、[公式 SDK の契約](design/sdk.ja.md) |
+| 8：高可用性 | [38：Raft による複製](#milestone-38raft-による複製) | 35、36 | 37、41 | [高可用性構成](design/high-availability.ja.md) |
+| | [39：メンバー変更と復旧](#milestone-39メンバー変更と復旧) | 38 | 37、41 | [高可用性構成](design/high-availability.ja.md) |
+| 9：クライアントと観測 UI | [40：指標の履歴と WebUI](#milestone-40指標の履歴と-webui) | 39 | 37、41 | [システムビュー](design/system-views.ja.md)、[CLI](design/cli.ja.md) |
+| | [41：`osmia sql` の対話シェル](#milestone-41osmia-sql-の対話シェル) | 29 | 27、28、30〜40 | [CLI](design/cli.ja.md) |
+| 10：全体の検証 | [42：全体の検証](#milestone-42全体の検証) | 37、40、41 | — | すべて |
+| 11：英語版 | [43：設計文書の英語版](#milestone-43設計文書の英語版) | 42 | — | [AGENTS.md](../AGENTS.md) |
 
 ### 依存関係と並行実行
 
@@ -392,39 +397,40 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
   ├─ レーン A：M13 (ビットマップ索引) ─► M14 (Append-Only) ─► M15 (オンライン ALTER) ─► M21 (名目型 / LINK / SHARED)
   └─ レーン B：M16 (Stream) ─► M17 (時刻指定) ─► M18 (Consumer) ─► M19 (DLQ / SEEK)
 
-■ M21 が終わったら開始（M19 完了済みの Stream レーンと並行）
-  ├─ レーン A2：M23 (Append-Only 拡張 / TIME KEY / DEDUP / PURGE SUBJECT / FILL / スケッチ)
-  └─ レーン B2：M22 (型付き Stream / 即時 ALTER) ─► M20 (Schedule / Control)
+■ M21 が終わったら開始（2 つは変更先がほとんど重ならない）
+  ├─ M25 (名前付きパラメータ $name / OPTIONAL / ORDER BY SWITCH / EXPLAIN 拡張)
+  └─ M22 (Journal の約束の確定 / 複数ノードを模擬する境界のテスト)
 
-■ M21 + M22 + M23 が終わったら開始（M20 と並行可）
-  └─ M24 (名前付きパラメータ $name / OPTIONAL / ORDER BY SWITCH / EXPLAIN 拡張)
+■ M22 + M25 が終わったら開始
+  ├─ レーン A2：M24 (Append-Only 拡張 / TIME KEY / DEDUP / PURGE SUBJECT / FILL / スケッチ)
+  └─ レーン B2：M23 (型付き Stream / 即時 ALTER / DEFER) ─► M20 (Schedule / Control / Consumer の一時停止) ─► M26 (テナントの遮断 / 自動採番の設定)
 
-■ M20 + M21 + M22 + M23 + M24 が終わったら開始
-  └─ レーン C：M25 (ディスクの空き) ─► M26 (バックアップと復元)
+■ M20〜M26 がすべて終わったら開始
+  └─ レーン C：M27 (ディスクの空き) ─► M28 (バックアップと復元)
 
-■ M15 + M20 + M21 + M22 + M23 + M24 が終わったら開始（レーン C の完了を待たずに並行できる）
-  └─ レーン D：M27 (認証と権限) ─┬─► M28 (外部 JWT)              ※M33・M35 まで後続とずっと並行可
-                                  ├─► M39 (osmia sql 対話シェル)  ※M40 まで後続とずっと並行可
-                                  ├─► M30 (DDL ジョブ)            ※M25・M26 を待たずに開始可
-                                  └─► M29 (クエリ統計)            ※M26 も終わったら開始可
+■ M15 + M20〜M26 が終わったら開始（レーン C の完了を待たずに並行できる）
+  └─ レーン D：M29 (認証と権限) ─┬─► M30 (外部 JWT)              ※M35・M37 まで後続とずっと並行可
+                                  ├─► M41 (osmia sql 対話シェル)  ※M42 まで後続とずっと並行可
+                                  ├─► M32 (DDL ジョブ)            ※M27・M28 を待たずに開始可
+                                  └─► M31 (クエリ統計)            ※M28 も終わったら開始可
 
-■ M25 + M26 + M30 が終わったら開始
-  └─ M31 (DML ジョブ / 通常テーブル TTL) ─► M32 (マイグレーション / fmt / lint)
+■ M27 + M28 + M32 が終わったら開始
+  └─ M33 (DML ジョブ / 通常テーブル TTL) ─► M34 (マイグレーション / fmt / lint)
 
-■ M27 + M29 + M30 が終わったら開始（M28・M31〜M33・M39 と並行可）
-  └─ M34 (公式 SDK)
+■ M29 + M31 + M32 が終わったら開始（M30・M33〜M35・M41 と並行可）
+  └─ M36 (公式 SDK)
 
-■ M28 + M32 + M34 が終わったら開始（M33・M36〜M39 と並行可）
-  └─ M35 (osmia query check 静的検証 / 正規 JSON IR / 型付きコード生成)
+■ M30 + M34 + M36 が終わったら開始（M35・M38〜M41 と並行可）
+  └─ M37 (osmia query check 静的検証 / 正規 JSON IR / 型付きコード生成)
 
-■ M26 + M28 + M29 + M32 が終わったら開始（M34・M35・M39 と並行可）
-  └─ M33 (バージョンとアップグレード)
+■ M28 + M30 + M31 + M34 が終わったら開始（M36・M37・M41 と並行可）
+  └─ M35 (バージョンとアップグレード)
 
-■ M33 + M34 が終わったら開始（M35・M39 とは並行可、ここから本線は直列）
-  └─ M36 (Raft による複製) ─► M37 (メンバー変更と復旧) ─► M38 (指標の履歴と WebUI)
+■ M35 + M36 が終わったら開始（M37・M41 とは並行可、ここから本線は直列）
+  └─ M38 (Raft による複製) ─► M39 (メンバー変更と復旧) ─► M40 (指標の履歴と WebUI)
 
-■ M35 + M38 + M39 が終わったら開始
-  └─ M40 (全体の検証) ─► M41 (英語版)
+■ M37 + M40 + M41 が終わったら開始
+  └─ M42 (全体の検証) ─► M43 (英語版)
 ```
 
 複数の Milestone を並行して進める場合は、次の規則を守る。
@@ -432,9 +438,9 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
 * **完了の判定は `main` 上のすべての完了済み Milestone と合わせて行う。** 並行で進めた 2 つの Milestone は、後から `main` へ統合する側が、先に完了した側のテストと検証ハーネスも含めて通す。
 * **共有ハブへの結線は直列にマージする。** `defs/*.txtpb` と `internal/gen/`、`proto/osmia/v1/`、`internal/storage/statemachine/`、`internal/queryprocessor/`、`test/harness/` は複数の Milestone が共通で変更する。並行実行では、下位の独立パッケージの実装と単体テストを同時に進め、共有ハブへの結線と `defs/` の追加は 1 件ずつ `main` へ統合して競合を抑える。
 * **特に並行しやすい独立領域：**
-  * **Columnar Store と Stream Store の下位実装：** [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ) および [Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ)（`internal/storage/columnar` の `.cpart`・パート内転置 Roaring Bitmap・ALP・ZoneMap）と、[Milestone 16](#milestone-16stream-と-emit)〜[Milestone 19](#milestone-19dlq-の操作と-seek) および [Milestone 22](#milestone-22型付き-stream-と即時-alter-stream)（`internal/storage/stream` の `.seg`・Roaring Bitmap）はパッケージが完全に独立している。
-  * **永続性の運用と認証・権限：** [Milestone 25](#milestone-25ディスクの空き)・[Milestone 26](#milestone-26バックアップと復元)（`VFS` の空き容量監視、S3/`file://` の `BackupStore`、`osmia restore`）と、[Milestone 27](#milestone-27認証と権限)・[Milestone 28](#milestone-28外部の-jwt)（トークン・ロール・権限・JWKS 検証器）は責務の層が異なり、並行しやすい。
-  * **枝葉の独立 Milestone：** [Milestone 28](#milestone-28外部の-jwt)（外部 JWT）と [Milestone 29](#milestone-29実行中のクエリと文の統計)〜[Milestone 32](#milestone-32マイグレーション)、[Milestone 33](#milestone-33バージョンとアップグレード) と [Milestone 34](#milestone-34公式-sdk)（`sdk/go` と `spec/sdk-contract/` はサーバー本体と別ディレクトリ）、[Milestone 35](#milestone-35静的クエリ検証と型付きコード生成)（変更先が `internal/cli/` と `sdk/go/` に閉じ、高可用性構成の本線と並行可）、および [Milestone 39](#milestone-39osmia-sql-の対話シェル)（変更先が `internal/cli/` に閉じる）は変更先がほとんど重ならない。
+  * **Columnar Store と Stream Store の下位実装：** [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ) および [Milestone 24](#milestone-24append-only-テーブルの拡張と分析クエリ)（`internal/storage/columnar` の `.cpart`・パート内転置 Roaring Bitmap・ALP・ZoneMap）と、[Milestone 16](#milestone-16stream-と-emit)〜[Milestone 19](#milestone-19dlq-の操作と-seek) および [Milestone 23](#milestone-23型付き-stream-と即時-alter-stream)（`internal/storage/stream` の `.seg`・Roaring Bitmap）はパッケージが完全に独立している。
+  * **永続性の運用と認証・権限：** [Milestone 27](#milestone-27ディスクの空き)・[Milestone 28](#milestone-28バックアップと復元)（`VFS` の空き容量監視、S3/`file://` の `BackupStore`、`osmia restore`）と、[Milestone 29](#milestone-29認証と権限)・[Milestone 30](#milestone-30外部の-jwt)（トークン・ロール・権限・JWKS 検証器）は責務の層が異なり、並行しやすい。
+  * **枝葉の独立 Milestone：** [Milestone 30](#milestone-30外部の-jwt)（外部 JWT）と [Milestone 31](#milestone-31実行中のクエリと文の統計)〜[Milestone 34](#milestone-34マイグレーション)、[Milestone 35](#milestone-35バージョンとアップグレード) と [Milestone 36](#milestone-36公式-sdk)（`sdk/go` と `spec/sdk-contract/` はサーバー本体と別ディレクトリ）、[Milestone 37](#milestone-37静的クエリ検証と型付きコード生成)（変更先が `internal/cli/` と `sdk/go/` に閉じ、高可用性構成の本線と並行可）、および [Milestone 41](#milestone-41osmia-sql-の対話シェル)（変更先が `internal/cli/` に閉じる）は変更先がほとんど重ならない。
 
 ## 準備
 
@@ -479,7 +485,7 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
 
 **後に回すもの**
 
-* 認証と TLS（[Milestone 27](#milestone-27認証と権限)）。それまでは、`localhost` だけで待ち受ける。
+* 認証と TLS（[Milestone 29](#milestone-29認証と権限)）。それまでは、`localhost` だけで待ち受ける。
 
 **完了の条件**
 
@@ -507,8 +513,8 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
 
 **後に回すもの**
 
-* 書き込みを断る閾値（[Milestone 25](#milestone-25ディスクの空き)）。
-* フォーマットを切り替える手順（[Milestone 33](#milestone-33バージョンとアップグレード)）。
+* 書き込みを断る閾値（[Milestone 27](#milestone-27ディスクの空き)）。
+* フォーマットを切り替える手順（[Milestone 35](#milestone-35バージョンとアップグレード)）。
 
 **完了の条件**
 
@@ -579,10 +585,10 @@ KV Store のストレージエンジンを、自作のものに替える。設�
 
 **後に回すもの**
 
-* 書き込みを断る閾値（[Milestone 25](#milestone-25ディスクの空き)）。設計の節は、閾値に使う量、つまりストレージエンジンが最悪の場合に一時的に使う量を定める。
-* バックアップのベースのチェックポイント（[Milestone 26](#milestone-26バックアップと復元)）。設計の節は、永続した状態の写しが持つものを定める。
-* フォーマットを切り替える手順（[Milestone 33](#milestone-33バージョンとアップグレード)）。ストレージエンジンのファイルは、最初からフォーマットの版を持つ。
-* Raft によるチェックポイントの転送と、状態の照合の視点（[Milestone 36](#milestone-36raft-による複製)）。
+* 書き込みを断る閾値（[Milestone 27](#milestone-27ディスクの空き)）。設計の節は、閾値に使う量、つまりストレージエンジンが最悪の場合に一時的に使う量を定める。
+* バックアップのベースのチェックポイント（[Milestone 28](#milestone-28バックアップと復元)）。設計の節は、永続した状態の写しが持つものを定める。
+* フォーマットを切り替える手順（[Milestone 35](#milestone-35バージョンとアップグレード)）。ストレージエンジンのファイルは、最初からフォーマットの版を持つ。
+* Raft によるチェックポイントの転送と、状態の照合の視点（[Milestone 38](#milestone-38raft-による複製)）。
 
 **完了の条件**
 
@@ -616,7 +622,7 @@ KV Store のストレージエンジンを、自作のものに替える。設�
 **後に回すもの**
 
 * `UUID` のテナントキー（[Milestone 7](#milestone-7型)）。
-* 認証情報によって決まる規則（[Milestone 27](#milestone-27認証と権限)、[Milestone 28](#milestone-28外部の-jwt)）。それまでは、すべての接続が `admin` である。
+* 認証情報によって決まる規則（[Milestone 29](#milestone-29認証と権限)、[Milestone 30](#milestone-30外部の-jwt)）。それまでは、すべての接続が `admin` である。
 
 **完了の条件**
 
@@ -638,9 +644,9 @@ KV Store のストレージエンジンを、自作のものに替える。設�
 
 **後に回すもの**
 
-* `--token`、`--tls-ca`、`--insecure`（[Milestone 27](#milestone-27認証と権限)）。
+* `--token`、`--tls-ca`、`--insecure`（[Milestone 29](#milestone-29認証と権限)）。
 * `osmia sql` からの、運用制御の文（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)）。
-* `osmia sql` の対話モードの複数行編集・構文ハイライト・補完・履歴・`SIGINT` による中断・見やすい表表示（[Milestone 39](#milestone-39osmia-sql-の対話シェル)）。
+* `osmia sql` の対話モードの複数行編集・構文ハイライト・補完・履歴・`SIGINT` による中断・見やすい表表示（[Milestone 41](#milestone-41osmia-sql-の対話シェル)）。
 
 **完了の条件**
 
@@ -741,11 +747,11 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 **後に回すもの**
 
 * `ALTER TABLE` と、索引の削除（[Milestone 15](#milestone-15オンラインのスキーマ変更)）。
-* すでに行があるテーブルへの、索引と制約の追加（[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)）。この Milestone では、テーブルを作ったトランザクションの中でだけ、索引を作れる（[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。
-* リンクの `ALTER TABLE`（[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。すぐ終わる変更は [Milestone 15](#milestone-15オンラインのスキーマ変更) で、既存の行を確かめるジョブは [Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl) で作る。
-* パスとリンクの作成に要る権限（[リンクと権限](design/security.ja.md#リンクと権限)）。すべての文の権限と同じく、[Milestone 27](#milestone-27認証と権限) で作る。
-* `system.statement_stats` の `max_value_bytes` と `max_memory_bytes`（[`system.statement_stats`](design/system-views.ja.md#systemstatement_stats)）。文の統計と同じく、[Milestone 29](#milestone-29実行中のクエリと文の統計) で作る。
-* DML のジョブの、塊ごとのリンクの検査、および通常テーブルの行と列の `TTL`（[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）。
+* すでに行があるテーブルへの、索引と制約の追加（[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)）。この Milestone では、テーブルを作ったトランザクションの中でだけ、索引を作れる（[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。
+* リンクの `ALTER TABLE`（[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。すぐ終わる変更は [Milestone 15](#milestone-15オンラインのスキーマ変更) で、既存の行を確かめるジョブは [Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl) で作る。
+* パスとリンクの作成に要る権限（[リンクと権限](design/security.ja.md#リンクと権限)）。すべての文の権限と同じく、[Milestone 29](#milestone-29認証と権限) で作る。
+* `system.statement_stats` の `max_value_bytes` と `max_memory_bytes`（[`system.statement_stats`](design/system-views.ja.md#systemstatement_stats)）。文の統計と同じく、[Milestone 31](#milestone-31実行中のクエリと文の統計) で作る。
+* DML のジョブの、塊ごとのリンクの検査、および通常テーブルの行と列の `TTL`（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。
 
 **完了の条件**
 
@@ -772,8 +778,8 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 **後に回すもの**
 
-* 複数ノード間の Raft 複製とフォロワー読み取り（[Milestone 36](#milestone-36raft-による複製)）。
-* シャードの移動・分割・ピン留め（[Milestone 37](#milestone-37メンバー変更と復旧)）。
+* 複数ノード間の Raft 複製とフォロワー読み取り（[Milestone 38](#milestone-38raft-による複製)）。
+* シャードの移動・分割・ピン留め（[Milestone 39](#milestone-39メンバー変更と復旧)）。
 
 **完了の条件**
 
@@ -798,9 +804,9 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 **後に回すもの**
 
 * Append-Only テーブルのページング（[Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ)）。
-* `system.statement_stats` の `max_scan_bytes`（[Milestone 29](#milestone-29実行中のクエリと文の統計)）。
+* `system.statement_stats` の `max_scan_bytes`（[Milestone 31](#milestone-31実行中のクエリと文の統計)）。
 * `FROM <stream>`、`scheduled_events()`、`dead_letters()` のページング（[Milestone 16](#milestone-16stream-と-emit)、[Milestone 17](#milestone-17時刻指定のイベント)、[Milestone 18](#milestone-18consumer-の配信と決着)）。
-* 公式 SDK のページング API（[Milestone 34](#milestone-34公式-sdk)）。
+* 公式 SDK のページング API（[Milestone 36](#milestone-36公式-sdk)）。
 
 **完了の条件**
 
@@ -829,7 +835,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 **後に回すもの**
 
-* 既存テーブルへの `ALTER TABLE ... ADD / DROP / REBUILD INDEX (<列>)` と `DROP COLUMN` 時の自動削除（[Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)）。
+* 既存テーブルへの `ALTER TABLE ... ADD / DROP / REBUILD INDEX (<列>)` と `DROP COLUMN` 時の自動削除（[Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)）。
 * Append-Only テーブルの `INDEX (<列>)`（[Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ)）。
 
 **完了の条件**
@@ -851,8 +857,8 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 **作るもの**
 
-* `CREATE APPEND ONLY TABLE`、`TIME INDEX`、`TTL`、単一列等価検索用の `INDEX (<列>)`、および操作の規則（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[Table と Stream](design/objects.ja.md#table-と-stream)）（`TIME KEY` への改名、パート内転置 Roaring Bitmap 索引、`DEDUP KEY`、`SUBJECT KEY` と `PURGE SUBJECT` への拡張は [Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ) で行う）。
-* Columnar Store（`.cpart`、内部連番 `_seq` を含む `(tenant_id, time_index, _seq)` 整列、UTC 日パーティション、Row Group、ZoneMap、**Binary Fuse Filter** による索引付き列の等価スキップフィルタ、**ALP** による `FLOAT64` の完全可逆圧縮を含む決定論的列圧縮、Active MemPart、フラッシュ・併合・書き直し・TTL 期限切れ削除ステップ、KV Store マニフェスト単一根への統合、OLTP キャッシュ隔離）（[列指向ストレージ](design/columnar-storage.ja.md)）（多日階層 `.cpart` 併合・先頭日 `TTL` トリミングとパート内転置 Roaring Bitmap 索引への刷新は [Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ)）。
+* `CREATE APPEND ONLY TABLE`、`TIME INDEX`、`TTL`、単一列等価検索用の `INDEX (<列>)`、および操作の規則（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[Table と Stream](design/objects.ja.md#table-と-stream)）（`TIME KEY` への改名、パート内転置 Roaring Bitmap 索引、`DEDUP KEY`、`SUBJECT KEY` と `PURGE SUBJECT` への拡張は [Milestone 24](#milestone-24append-only-テーブルの拡張と分析クエリ) で行う）。
+* Columnar Store（`.cpart`、内部連番 `_seq` を含む `(tenant_id, time_index, _seq)` 整列、UTC 日パーティション、Row Group、ZoneMap、**Binary Fuse Filter** による索引付き列の等価スキップフィルタ、**ALP** による `FLOAT64` の完全可逆圧縮を含む決定論的列圧縮、Active MemPart、フラッシュ・併合・書き直し・TTL 期限切れ削除ステップ、KV Store マニフェスト単一根への統合、OLTP キャッシュ隔離）（[列指向ストレージ](design/columnar-storage.ja.md)）（多日階層 `.cpart` 併合・先頭日 `TTL` トリミングとパート内転置 Roaring Bitmap 索引への刷新は [Milestone 24](#milestone-24append-only-テーブルの拡張と分析クエリ)）。
 * 構造化 `AppendBatch`（`ExecuteTxRequest.appends`、`AppendResult`、`appendIndex` / `rowIndex` メタデータ）（[設計方針](design/api.ja.md#設計方針)、[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)、[エラー](design/api.ja.md#エラー)）。
 * 列バッチによるフィルタ・`GROUP BY` 集計実行器、`TIME INDEX` 走査の早期打ち切り（`ORDER BY <time_index> DESC LIMIT N`）と `ORDER BY <time_index>` のページング、および時系列集計関数（`date_trunc`、`time_bucket`、`date_part`、`percentile`）（[ページング](design/api.ja.md#ページング)、[時刻](design/expressions.ja.md#時刻)、[集計関数](design/expressions.ja.md#集計関数)）。
 * Append-Only テーブルの `EXPLAIN`（`filter_indexes` 含む）、OCC 競合規則（`INSERT` / `AppendBatch` 非競合・トランザクション内 `SELECT` 時間範囲競合）、1 行 1 MiB ほかの上限（[`EXPLAIN`](design/sql.ja.md#explain)、[競合の条件](design/transactions.ja.md#競合の条件)、[大きさと時間の上限](design/limits.ja.md#大きさと時間の上限)）。
@@ -862,10 +868,10 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 **後に回すもの**
 
 * `ALTER TABLE` による列追加・削除と `SET TTL` / `DROP TTL`（[Milestone 15](#milestone-15オンラインのスキーマ変更)）。
-* 24 時間以内の物理消去の規模検査（[Milestone 25](#milestone-25ディスクの空き)）。
-* バックアップと復元での Columnar Store の照合（[Milestone 26](#milestone-26バックアップと復元)）。
-* Append-Only テーブルの権限と監査（[Milestone 27](#milestone-27認証と権限)）。
-* すでに行がある Append-Only テーブルへのオンライン `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND`（[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)）および Append-Only テーブルを読む元または入れる先とする `INSERT ... SELECT IN BACKGROUND`（[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）。この Milestone では、テーブルを作ったときに `CREATE APPEND ONLY TABLE` 内で宣言した索引だけを扱う。
+* 24 時間以内の物理消去の規模検査（[Milestone 27](#milestone-27ディスクの空き)）。
+* バックアップと復元での Columnar Store の照合（[Milestone 28](#milestone-28バックアップと復元)）。
+* Append-Only テーブルの権限と監査（[Milestone 29](#milestone-29認証と権限)）。
+* すでに行がある Append-Only テーブルへのオンライン `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND`（[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)）および Append-Only テーブルを読む元または入れる先とする `INSERT ... SELECT IN BACKGROUND`（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。この Milestone では、テーブルを作ったときに `CREATE APPEND ONLY TABLE` 内で宣言した索引だけを扱う。
 
 **完了の条件**
 
@@ -895,9 +901,9 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 **後に回すもの**
 
-* `ALTER TABLE` の権限と監査（[Milestone 27](#milestone-27認証と権限)）。
-* バックグラウンドで処理する変更（[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)）。
-* 通常テーブルの行と列の `TTL` に関する `SET TTL` / `DROP TTL` / `ALTER COLUMN ... SET TTL` / `DROP TTL`（[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）。
+* `ALTER TABLE` の権限と監査（[Milestone 29](#milestone-29認証と権限)）。
+* バックグラウンドで処理する変更（[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)）。
+* 通常テーブルの行と列の `TTL` に関する `SET TTL` / `DROP TTL` / `ALTER COLUMN ... SET TTL` / `DROP TTL`（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。
 
 **完了の条件**
 
@@ -918,11 +924,11 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 
 **作るもの**
 
-* Stream の定義（[`CREATE STREAM`](design/streams.ja.md#create-stream)）（単一スキーマの型付き列・`CHECK` 制約・即時のオンライン `ALTER STREAM` と `system.stream_columns`・`system.stream_constraints` への刷新は [Milestone 22](#milestone-22型付き-stream-と即時-alter-stream) で行う）。
+* Stream の定義（[`CREATE STREAM`](design/streams.ja.md#create-stream)）（単一スキーマの型付き列・`CHECK` 制約・即時のオンライン `ALTER STREAM` と `system.stream_columns`・`system.stream_constraints` への刷新は [Milestone 23](#milestone-23型付き-stream-と即時-alter-stream) で行う）。
 * DDL の設定項目の書き方（[DDL の設定項目の書き方](design/schema-changes.ja.md#ddl-の設定項目の書き方)）。Stream が最初に使い、以後の Consumer、Schedule、トークンの発行元が共有する。
 * イベントの構造（[イベントの構造](design/streams.ja.md#イベントの構造)）。
-* `EMIT` 文と、構造化 `Emit`（[`EMIT`](design/streams.ja.md#emit)、[設計方針](design/api.ja.md#設計方針)）（`TYPE` / `PAYLOAD` の廃止と対象列明示 `EMIT`・構造化 `EmitMutation` への刷新は [Milestone 22](#milestone-22型付き-stream-と即時-alter-stream)）。
-* `FROM <stream>` での読み取りとページング（[Stream を読む](design/streams.ja.md#stream-を読む)、[ページング](design/api.ja.md#ページング)）（イベントのシステム列の `_` 始まりへの統一は [Milestone 22](#milestone-22型付き-stream-と即時-alter-stream)）。
+* `EMIT` 文と、構造化 `Emit`（[`EMIT`](design/streams.ja.md#emit)、[設計方針](design/api.ja.md#設計方針)）（`TYPE` / `PAYLOAD` の廃止と対象列明示 `EMIT`・構造化 `EmitMutation` への刷新は [Milestone 23](#milestone-23型付き-stream-と即時-alter-stream)）。
+* `FROM <stream>` での読み取りとページング（[Stream を読む](design/streams.ja.md#stream-を読む)、[ページング](design/api.ja.md#ページング)）（イベントのシステム列の `_` 始まりへの統一は [Milestone 23](#milestone-23型付き-stream-と即時-alter-stream)）。
 * `TRUNCATE STREAM`、Stream の削除、`PURGE TENANT` のイベントへの拡張（[`TRUNCATE` と `PURGE`](design/tenants.ja.md#truncate-と-purge)、[削除](design/schema-changes.ja.md#削除)）。
 * テナントの規則のうち、これらの文に関わるもの（[テナント ID を指定していないトランザクションの文](design/tenants.ja.md#テナント-id-を指定していないトランザクションの文)）。
 * Table と Stream の関係（[Table と Stream](design/objects.ja.md#table-と-stream)）。
@@ -930,15 +936,15 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 **後に回すもの**
 
 * `VISIBLE AT` と `VISIBLE AFTER`（[Milestone 17](#milestone-17時刻指定のイベント)）。
-* 24 時間以内の物理消去の規模検査と `DISK_FULL` 時の振る舞い（[Milestone 25](#milestone-25ディスクの空き)）。
-* バックアップと復元での Stream Store の照合（[Milestone 26](#milestone-26バックアップと復元)）。
-* Stream の権限・監査と、TN-3 のイベントへの拡張（[Milestone 27](#milestone-27認証と権限)）。
+* 24 時間以内の物理消去の規模検査と `DISK_FULL` 時の振る舞い（[Milestone 27](#milestone-27ディスクの空き)）。
+* バックアップと復元での Stream Store の照合（[Milestone 28](#milestone-28バックアップと復元)）。
+* Stream の権限・監査と、TN-3 のイベントへの拡張（[Milestone 29](#milestone-29認証と権限)）。
 
 **完了の条件**
 
 * 検証ハーネスに、テーブルの更新と `EMIT` を同じトランザクションで行う負荷を加える。行とイベントは、両方あるか、両方ないかである（TX-2）。
 * EV-1 と EV-9 の照合を始める。TN-1、TN-2 を、イベントに広げる。
-* 同じテナントの中で、`seq` の順が、コミット順と一致する（[同一テナント内での順序](guarantees.ja.md#同一テナント内での順序)）（[Milestone 22](#milestone-22型付き-stream-と即時-alter-stream) で `_seq` に改名する）。
+* 同じテナントの中で、`seq` の順が、コミット順と一致する（[同一テナント内での順序](guarantees.ja.md#同一テナント内での順序)）（[Milestone 23](#milestone-23型付き-stream-と即時-alter-stream) で `_seq` に改名する）。
 * 構造化 `Emit` と、同じ内容の `EMIT` 文が、同じイベントを作る。
 * 保持の期間は、仮想時計と、時計の注入で確かめる。
 * 場面：容量の上限に達した `EMIT` の拒否。古いイベントの削除による受け入れ。保持の期間による削除。1 つのテナントだけが上限に達する。
@@ -954,13 +960,13 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 
 * `VISIBLE AT`、`VISIBLE AFTER`、`NAMED`、`ON CONFLICT`、および未可視イベントの `receipt`（[時刻指定のイベント](design/streams.ja.md#時刻指定のイベント)）。
 * `CANCEL` 文（[`CANCEL`](design/streams.ja.md#cancel)）。
-* `scheduled_events()` の読み取り（`receipt` 列を含む）とページング（[Stream を読む](design/streams.ja.md#stream-を読む)、[ページング](design/api.ja.md#ページング)）（[Milestone 22](#milestone-22型付き-stream-と即時-alter-stream) で `_receipt` に改名する）。
+* `scheduled_events()` の読み取り（`receipt` 列を含む）とページング（[Stream を読む](design/streams.ja.md#stream-を読む)、[ページング](design/api.ja.md#ページング)）（[Milestone 23](#milestone-23型付き-stream-と即時-alter-stream) で `_receipt` に改名する）。
 * `system.streams` と `system.stream_tenants` の `scheduled_event_count` と `next_scheduled_at`（[`system.streams`](design/system-views.ja.md#systemstreams)、[`defs/systemviews.txtpb`](../defs/systemviews.txtpb) への反映を含む）。
 
 **後に回すもの**
 
 * 構造化 `Settlement` と `Settle` での `CANCEL` および `EXTEND`（[Milestone 18](#milestone-18consumer-の配信と決着)）。
-* 権限と監査（[Milestone 27](#milestone-27認証と権限)）。
+* 権限と監査（[Milestone 29](#milestone-29認証と権限)）。
 
 **完了の条件**
 
@@ -976,11 +982,11 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 
 **作るもの**
 
-* Consumer の定義と、フィルタ（[`CREATE CONSUMER`](design/consumers.ja.md#create-consumer)）（`filter` と `unmatched_*` の廃止、`'WORKQUEUE'` 最大 1 Consumer、および DLQ 保持既定値の無制限化は [Milestone 22](#milestone-22型付き-stream-と即時-alter-stream) で行う）。
+* Consumer の定義と、フィルタ（[`CREATE CONSUMER`](design/consumers.ja.md#create-consumer)）（`filter` と `unmatched_*` の廃止、`'WORKQUEUE'` 最大 1 Consumer、および DLQ 保持既定値の無制限化は [Milestone 23](#milestone-23型付き-stream-と即時-alter-stream) で行う）。
 * イベントの状態と、`receipt`（[イベントの状態](design/consumers.ja.md#イベントの状態)）。
 * `Consume` と `Settle`（[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)）。未可視イベントの `CANCEL` と `EXTEND` を含む。
 * 配信と順序（[配信と順序](design/consumers.ja.md#配信と順序)）。テナントの間の公平な配信、`max_inflight_per_tenant`、順序キーによる直列配信、再配信の待ち時間を含む。
-* `ACK`、`NAK`、`DEFER`、`TERM` の文と、構造化 `Settlement`（`CANCEL` を含む）（[`ACK` / `NAK` / `DEFER` / `TERM`](design/consumers.ja.md#ack--nak--defer--term)、[`CANCEL`](design/streams.ja.md#cancel)）。
+* `ACK`、`NAK`、`TERM` の文と、構造化 `Settlement`（`CANCEL` を含む）（[`ACK` / `NAK` / `DEFER` / `TERM`](design/consumers.ja.md#ack--nak--defer--term)、[`CANCEL`](design/streams.ja.md#cancel)）。`DEFER` と `max_defer` は、[Milestone 23](#milestone-23型付き-stream-と即時-alter-stream) で作る。
 * DLQ と、`dead_letters()` の読み取りとページング（[DLQ](design/consumers.ja.md#dlq)、[ページング](design/api.ja.md#ページング)）。
 * `Consume` と `Settle` のテナントの規則（[トランザクションの外の RPC](design/tenants.ja.md#トランザクションの外の-rpc)）。
 * Consumer の削除と、Consumer が残っている Stream の削除（[削除](design/schema-changes.ja.md#削除)）。
@@ -989,9 +995,9 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 
 **後に回すもの**
 
-* `DISK_FULL` 中の `ACK` / `NAK` / `DEFER` / `TERM` 受け入れと 24 時間以内の物理消去の規模検査（[Milestone 25](#milestone-25ディスクの空き)）。
-* バックアップと復元での配信状態・DLQ の照合（[Milestone 26](#milestone-26バックアップと復元)）。
-* Consumer および `Consume` / `Settle` の権限と監査、TN-3 の配信への拡張（[Milestone 27](#milestone-27認証と権限)）。
+* `DISK_FULL` 中の `ACK` / `NAK` / `DEFER` / `TERM` 受け入れと 24 時間以内の物理消去の規模検査（[Milestone 27](#milestone-27ディスクの空き)）。
+* バックアップと復元での配信状態・DLQ の照合（[Milestone 28](#milestone-28バックアップと復元)）。
+* Consumer および `Consume` / `Settle` の権限と監査、TN-3 の配信への拡張（[Milestone 29](#milestone-29認証と権限)）。
 
 **完了の条件**
 
@@ -1022,7 +1028,7 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 
 **後に回すもの**
 
-* `REDRIVE`、`DELETE FROM dead_letters()`、`SEEK` の権限と監査（[Milestone 27](#milestone-27認証と権限)）。
+* `REDRIVE`、`DELETE FROM dead_letters()`、`SEEK` の権限と監査（[Milestone 29](#milestone-29認証と権限)）。
 
 **完了の条件**
 
@@ -1035,8 +1041,8 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 18](#milestone-18consumer-の配信と決着) および [Milestone 22](#milestone-22型付き-stream-と即時-alter-stream) の完了（単一スキーマの型付き Stream と Consumer の定義・配信）。
-* **並行できる Milestone：** [Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ)、[Milestone 24](#milestone-24名前付きパラメータと動的-sql)（前提とする [Milestone 22](#milestone-22型付き-stream-と即時-alter-stream) の完了時点で [Milestone 13](#milestone-13単一列ビットマップ索引)〜[Milestone 19](#milestone-19dlq-の操作と-seek) と [Milestone 21](#milestone-21名目型複合リンク共有テーブル) は完了している）。
+* **開始の前提：** [Milestone 18](#milestone-18consumer-の配信と決着)、[Milestone 23](#milestone-23型付き-stream-と即時-alter-stream)、[Milestone 25](#milestone-25名前付きパラメータと動的-sql) の完了（単一スキーマの型付き Stream と Consumer の定義・配信、および `ControlRequest` の名前付きパラメータ）。
+* **並行できる Milestone：** [Milestone 24](#milestone-24append-only-テーブルの拡張と分析クエリ)（前提とする [Milestone 23](#milestone-23型付き-stream-と即時-alter-stream) の完了時点で、[Milestone 13](#milestone-13単一列ビットマップ索引)〜[Milestone 19](#milestone-19dlq-の操作と-seek)、[Milestone 21](#milestone-21名目型複合リンク共有テーブル)、[Milestone 22](#milestone-22journal-の約束の確定)、[Milestone 25](#milestone-25名前付きパラメータと動的-sql) は完了している）。
 
 **作るもの**
 
@@ -1044,12 +1050,13 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 * `Schedule` の定義（対象 Stream の全通常列省略可能検査を含む）、自動発火、`TRIGGER SCHEDULE`、`PAUSE SCHEDULE` / `RESUME SCHEDULE`、`DROP SCHEDULE`、および `DROP STREAM`・`ALTER STREAM` 時の依存検査（[Schedule](design/schedules.ja.md)、[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[削除](design/schema-changes.ja.md#削除)）。
 * 定義ファイルの更新：`defs/statements.txtpb`（`CREATE / ALTER / DROP / PAUSE / RESUME / TRIGGER SCHEDULE`）、`defs/systemviews.txtpb`（`system.streams` の旧 `cron_*` 列の削除と `system.schedules` の追加）、`defs/metrics.txtpb`（`osmia_stream_cron_*` から `osmia_schedule_*` への置き換え）、`defs/keys.txtpb`（`stream_state` から `schedule_state` への置き換え）。
 * Consumer の一時停止（[一時停止](design/consumers.ja.md#一時停止)）。
+* テスト用サービスの、仮想時計の読み取りと固定（`GetClock`、`FreezeClock`、`UnfreezeClock`）（[テスト用サービス](design/api.ja.md#テスト用サービス)、[開発とテスト](design/operations.ja.md#開発とテスト)）。cron の分の境目と夏時間の切り替えを、`--in-memory` のサーバーに対するテストで確かめるためである。
 
 **後に回すもの**
 
-* ディスクの空きの不足時に Schedule が発行を待つ場面（[Milestone 25](#milestone-25ディスクの空き)）。
-* 復元した DB での Schedule の自動発火・一時停止と Consumer の一時停止の照合（[Milestone 26](#milestone-26バックアップと復元)）。
-* `Schedule`・一時停止・`Control` の権限と監査（[Milestone 27](#milestone-27認証と権限)）。
+* ディスクの空きの不足時に Schedule が発行を待つ場面（[Milestone 27](#milestone-27ディスクの空き)）。
+* 復元した DB での Schedule の自動発火・一時停止と Consumer の一時停止の照合（[Milestone 28](#milestone-28バックアップと復元)）。
+* `Schedule`・一時停止・`Control` の権限と監査（[Milestone 29](#milestone-29認証と権限)）。
 
 **完了の条件**
 
@@ -1057,6 +1064,7 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 * cron 式の予定の時刻を、1 分ずつ調べる単純な計算と照らす。式は、機械的に作る。次の予定の時刻は、`system.schedules` で読む。
 * 夏時間の規則を、タイムゾーンの切り替えの前後に時計を合わせて確かめる。切り替えは、IANA Time Zone Database から、機械的に選ぶ。
 * `TRIGGER SCHEDULE` が自動発火の状態を変えず、一時停止中でも動作し、冪等キーで重複発火しないことを確かめる。
+* テスト用サービスの時計の読み取りと固定の規則を、適合テストで確かめる。時計を固定している間は、OS の時計が進んでも、時刻で決まる遷移が起きない。
 * 再起動した DB で、Schedule の自動発火と一時停止、および Consumer の一時停止の規則が成り立つ。ディスクに書く構成で、時計の注入を使う。
 * 場面：イベントを出した直後の、プロセスの強制終了。止まっていた間に、複数の予定の時刻が過ぎる。OS の時計が戻る。満杯の Stream で、発行を待つ。Schedule の一時停止と自動発火の競り合い。`PAUSE SCHEDULE` 中の `TRIGGER SCHEDULE`。Consumer の一時停止と、配信の競り合い。
 
@@ -1081,11 +1089,11 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 
 **後に回すもの**
 
-* `TYPE`・`LINK`・`SHARED` テーブルの権限と監査、およびテナント束縛 JWT からの `SHARED` テーブル `SELECT`（[Milestone 27](#milestone-27認証と権限)、[Milestone 28](#milestone-28外部の-jwt)）。
-* すでに行があるテーブルへの `ALTER TABLE ... ADD LINK ... IN BACKGROUND`（[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)）。
-* 通常テーブルの行 TTL ワーカーにおける `LINK` DAG の子→親順と同一チャンク内一括検査、および DML ジョブの塊ごとの `LINK` 検査（[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）。
-* `CREATE TYPE`・`LINK`・`SHARED` を含むマイグレーションと `osmia export` / `osmia import`（[Milestone 32](#milestone-32マイグレーション)）。
-* Multi-Raft 複数ノード構成での全ノード Shard 0 レプリカ（大規模時自動 Read-only Learner）と、`SHARED` 参照時および書き込みコミット判定前のバッチ `ReadIndex` 追いつき（[Milestone 36](#milestone-36raft-による複製)、[Milestone 37](#milestone-37メンバー変更と復旧)）。
+* `TYPE`・`LINK`・`SHARED` テーブルの権限と監査、およびテナント束縛 JWT からの `SHARED` テーブル `SELECT`（[Milestone 29](#milestone-29認証と権限)、[Milestone 30](#milestone-30外部の-jwt)）。
+* すでに行があるテーブルへの `ALTER TABLE ... ADD LINK ... IN BACKGROUND`（[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)）。
+* 通常テーブルの行 TTL ワーカーにおける `LINK` DAG の子→親順と同一チャンク内一括検査、および DML ジョブの塊ごとの `LINK` 検査（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。
+* `CREATE TYPE`・`LINK`・`SHARED` を含むマイグレーションと `osmia export` / `osmia import`（[Milestone 34](#milestone-34マイグレーション)）。
+* Multi-Raft 複数ノード構成での全ノード Shard 0 レプリカ（大規模時自動 Read-only Learner）と、`SHARED` 参照時および書き込みコミット判定前のバッチ `ReadIndex` 追いつき（[Milestone 38](#milestone-38raft-による複製)、[Milestone 39](#milestone-39メンバー変更と復旧)）。
 
 **完了の条件**
 
@@ -1097,32 +1105,66 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 * テナント指定の `Query`・トランザクションから `SHARED` テーブルを `SELECT` でき、`SHARED` への書き込み・シャードまたぎ `LINK`・`SHARED` を宣言していない非テナントテーブルへのアクセスが拒否される。Shard 0 の `SHARED` テーブル更新とテナント書き込みトランザクションが並行する負荷を検証ハーネスに加え、読取範囲の競合検知と直列の実行との照合（TX-3、TX-4、SH-1）およびチェックポイント再生照合が通る。
 * 場面：複合 `LINK` の親削除と子挿入の並行。`|B_target|` が数万件・`|B_local|` が数件の `LIMIT` 付き関係横断クエリが `4 MiB` 読取記録上限に達せず早期打ち切りになること。`ORDER BY s.<link>.<索引列>` の同値親と二重 `NULL` 群（リンク未設定行と参照先列 `NULL` 行）をまたぐ前後ページング。Shard 0 の `SHARED` テーブル更新と、その行を読んでテナントテーブルへ書き込むトランザクションの競合と再試行。
 
-### Milestone 22：型付き Stream と即時 `ALTER STREAM`
+### Milestone 22：Journal の約束の確定
+
+Raft の Journal を作る前に、Journal の約束を、複数のノードで動く Journal でも成り立つ形に確定する。単一ノードの Journal だけを前提にした約束の上に機能を積むと、Store と状態を足すたびに、高可用性構成で直す範囲が増えるためである。Raft の Journal とノード間通信は、[Milestone 38](#milestone-38raft-による複製) で作る。
+
+**前提と並行実行**
+
+* **開始の前提：** [Milestone 21](#milestone-21名目型複合リンク共有テーブル) の完了。
+* **並行できる Milestone：** [Milestone 25](#milestone-25名前付きパラメータと動的-sql)。変更先（Journal、Adjudicator のコミットの待ち方、State Machine の適用、境界のテスト）が、ほとんど重ならない。
+
+**作るもの**
+
+* Journal の約束（[責務と、その境界](design/architecture.ja.md#責務とその境界)）を、次の場合を含む形に改める。
+  * 確定する前のエントリは、`LSN` だけでは指せない。リーダーが替わると、別のエントリが同じ `LSN` に入ることがある。同じノードが、同じ `LSN` を 2 つのエントリに与えることもある。エントリを渡した側は、そのエントリが確定したか、失われたかを区別できる。
+  * 動いている State Machine が、途中でスナップショットを受け取る。そのスナップショットが含むエントリは、受け取らない。
+  * 新しいリーダーが、コミットの検証と読み取りを始めてよい位置を、Journal から知る。
+  * リーダーが、読み取りに答える前に、まだリーダーであることを確かめる。
+  * 後から加わったノードが、入れられるスナップショットを得る。
+* 改めた約束に合わせた、Journal の型と、それを使う Adjudicator、State Machine、3 つの Store の変更。動いている State Machine が途中でスナップショットを受け取ったときに、メモリに持つ状態を作り直すことを含む。
+* 複数のノードを 1 つのプロセスの中で決定論的に模擬する Journal と、それに流す境界のテスト（[境界のテスト](#境界のテスト)）。
+
+**後に回すもの**
+
+* Raft の Journal、ノード間通信、Multi-Raft（[Milestone 38](#milestone-38raft-による複製)）。
+* 検証ハーネスへの、ノードの停止とネットワークの分断の追加（[Milestone 38](#milestone-38raft-による複製)）。
+
+**完了の条件**
+
+* 改めた Journal の約束を、メンテナーが承認している。
+* 境界のテストが、単一ノードのすべての Journal と、複数のノードを模擬する Journal の両方で通る。「作るもの」の 5 つの場合を、それぞれ 1 つ以上の筋書きで、決めた順に起こす。
+* 仕込んだ欠陥を、境界のテストが見つける。確定する前の `LSN` だけでコミットを判定する Journal と、途中のスナップショットの後に古い状態を残す State Machine を含む。
+* 検証ハーネスの完了の実行と、再生の照合が、これまでどおり通る。
+
+### Milestone 23：型付き Stream と即時 `ALTER STREAM`
 
 Stream の文字列 `TYPE`・`BYTES` ペイロード・Consumer のワイルドカード `filter` を廃止し、「1 Stream = 1 つの型付き列定義と `CHECK` 制約・即時のオンライン `ALTER STREAM`・Consumer の Stream 全体購読・`_` 始まりイベントシステム列」へ統一する。あわせて `'WORKQUEUE'` Stream の最大 1 Consumer 規則（0 Consumer 時の保持と `DROP CONSUMER` 時の未消費復帰を含む）と DLQ 保持既定値の無制限化（`NULL`）を単一ノード構成で完成させる。
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 19](#milestone-19dlq-の操作と-seek) および [Milestone 21](#milestone-21名目型複合リンク共有テーブル) の完了（Stream Store、時刻指定イベント、Consumer の配信・決着・DLQ、`SEEK`、`REDRIVE`、`osmia dlq`、および `CREATE TYPE` 名目型と静的パラメータ型推論がそろっていること）。
-* **並行できる Milestone：** [Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ)（`internal/storage/stream` と `internal/storage/columnar` は独立しており並行できる。[Milestone 20](#milestone-20schedule-とconsumer-の一時停止) の `Schedule` は型付き Stream の省略可能列検査を前提とするため Milestone 22 の後に進める）。
+* **開始の前提：** [Milestone 19](#milestone-19dlq-の操作と-seek)、[Milestone 22](#milestone-22journal-の約束の確定)、[Milestone 25](#milestone-25名前付きパラメータと動的-sql) の完了（Stream Store、時刻指定イベント、Consumer の配信・決着・DLQ、`SEEK`、`REDRIVE`、`osmia dlq`、`CREATE TYPE` 名目型、改めた Journal の約束、および名前付きパラメータがそろっていること）。
+* **並行できる Milestone：** [Milestone 24](#milestone-24append-only-テーブルの拡張と分析クエリ)（`internal/storage/stream` と `internal/storage/columnar` は独立しており並行できる。[Milestone 20](#milestone-20schedule-とconsumer-の一時停止) の `Schedule` は型付き Stream の省略可能列検査を前提とするため Milestone 23 の後に進める）。
 
 **作るもの**
 
 * 型付き `CREATE STREAM` と名目型依存管理：`0..1,000` 個の通常列・`STORED` 生成列、`0..64` 個の `CHECK` 制約、`WITH (...)` による保持設定、`_` 始まり列名・制約名の予約（`INVALID_VALUE`）とテーブル専用要素の拒否（`INVALID_REQUEST`）、および `DROP TYPE`・異名前空間 `DROP SCHEMA ... CASCADE` における Stream 列の名目型依存検査（`DEPENDENTS_EXIST`）（[`CREATE STREAM`](design/streams.ja.md#create-stream)、[名目型](design/types.ja.md#名目型)、[削除](design/schema-changes.ja.md#削除)、[大きさと時間の上限](design/limits.ja.md#大きさと時間の上限)）。旧 `CREATE STREAM <stream> (<項目> = <値>, ...)` 構文を廃止する。
 * `.seg` 列 ID タグ付き TLV 格納と物理書き換えなしの即時オンライン `ALTER STREAM`：`SET (...)`、既存 Stream への `Nullable` 列または定数・`NOW()` の `DEFAULT` 付き非 `Nullable` 列の `ADD COLUMN`（追加前イベントへの追加時点既定値 `origin_default` 補完を含む）、`DROP COLUMN`、`RENAME TO`、`RENAME COLUMN`、`ALTER COLUMN`（`SET / DROP DEFAULT`、無書き換え `SET DATA TYPE`、`DROP EXPRESSION`、`Struct` フィールド操作）、`DROP CONSTRAINT`、同一 DDL トランザクション内追加列のみを参照する $O(1)$ 検証 `ADD CHECK`、および `system.stream_columns`・`system.stream_constraints`（[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[`system.stream_columns`](design/system-views.ja.md#systemstream_columns)、[`system.stream_constraints`](design/system-views.ja.md#systemstream_constraints)）。
-* 型付き `EMIT`・構造化 `EmitMutation` と `_` 始まりイベントシステム列：対象列名必須の `VALUES`（全通常列が省略可能な Stream での `VALUES` 省略と、単独 `FROM unnest(?) AS u(col, ...)` の列型省略を含む `FROM` 一括発行を含む）、静的 `?` パラメータ型推論（[Milestone 24](#milestone-24名前付きパラメータと動的-sql) で `$<名前>` に置き換える）、`DEFAULT`・`STORED` 適用、`NOT NULL` / `CHECK` 検査（違反時 `metadata.stream` 付与）、発行時固定の `size_bytes` 計上、および `FROM <stream>`・`scheduled_events()`・`dead_letters()`・`REDRIVE`・`DELETE FROM dead_letters()`・`EMIT ... RETURNING`・`osmia dlq` における `_` 始まりシステム列（`_event_id`、`_seq`、`_emitted_at`、`_visible_at`、`_tenant`、`_ordering_key`、`_name`、`_headers`、`_receipt`、`_dead_lettered_at`、`_dead_letter_reason`、`_last_error`、`_deliver_count`、`_redrive_count`、`_defer_count`）とページング・`EXPLAIN`・`TX_CONFLICT` の統一（[`EMIT`](design/streams.ja.md#emit)、[イベントの構造](design/streams.ja.md#イベントの構造)、[Stream を読む](design/streams.ja.md#stream-を読む)、[DLQ](design/consumers.ja.md#dlq)、[設計方針](design/api.ja.md#設計方針)、[リモート操作コマンド](design/cli.ja.md#リモート操作コマンド)）。旧 `TYPE` / `PAYLOAD` 構文を廃止する。
+* 型付き `EMIT`・構造化 `EmitMutation` と `_` 始まりイベントシステム列：対象列名必須の `VALUES`（全通常列が省略可能な Stream での `VALUES` 省略と、単独 `FROM unnest($<名前>) AS u(col, ...)` の列型省略を含む `FROM` 一括発行を含む）、名前付きパラメータ `$<名前>` の静的型推論、`DEFAULT`・`STORED` 適用、`NOT NULL` / `CHECK` 検査（違反時 `metadata.stream` 付与）、発行時固定の `size_bytes` 計上、および `FROM <stream>`・`scheduled_events()`・`dead_letters()`・`REDRIVE`・`DELETE FROM dead_letters()`・`EMIT ... RETURNING`・`osmia dlq` における `_` 始まりシステム列（`_event_id`、`_seq`、`_emitted_at`、`_visible_at`、`_tenant`、`_ordering_key`、`_name`、`_headers`、`_receipt`、`_dead_lettered_at`、`_dead_letter_reason`、`_last_error`、`_deliver_count`、`_redrive_count`、`_defer_count`）とページング・`EXPLAIN`・`TX_CONFLICT` の統一（[`EMIT`](design/streams.ja.md#emit)、[イベントの構造](design/streams.ja.md#イベントの構造)、[Stream を読む](design/streams.ja.md#stream-を読む)、[DLQ](design/consumers.ja.md#dlq)、[設計方針](design/api.ja.md#設計方針)、[リモート操作コマンド](design/cli.ja.md#リモート操作コマンド)）。旧 `TYPE` / `PAYLOAD` 構文を廃止する。
 * Consumer の Stream 全体購読と DLQ 保持既定値の無制限化：`filter` と `unmatched_*` 計上の廃止、`'WORKQUEUE'` Stream の最大 1 Consumer 制限（0 Consumer 時の可視イベント保持、後からの `CREATE CONSUMER` による配信取り込み、`DROP CONSUMER` 時の DLQ・`REDRIVE` 削除と通常待機・処理中イベントの未消費復帰）、`dead_letter_max_age`・`dead_letter_max_size` 既定値の `NULL`（無制限）化、および現行カタログに基づく型付き `DeliveredMessage`（`<schema>.<type>` 名目型名の保持を含む）（[`CREATE CONSUMER`](design/consumers.ja.md#create-consumer)、[Stream と Consumer](design/objects.ja.md#stream-と-consumer)、[削除](design/schema-changes.ja.md#削除)、[型の Protobuf 表現](design/api.ja.md#型の-protobuf-表現)）。
-* 定義ファイルと Protobuf の更新：`defs/reasons.txtpb`（`metadata_fields` への `stream` 追加）、`defs/systemviews.txtpb`（`system.stream_columns`・`system.stream_constraints` の追加、`system.streams` の `unmatched_*` と `system.consumers.filter` の退役、`EXPLAIN.range_columns` の更新）、`defs/metrics.txtpb`（`osmia_stream_unmatched_events` と `osmia_stream_oldest_unmatched_age_seconds` の退役）、`proto/osmia/v1/database_service.proto`（`EmitMutation` と `DeliveredMessage` の `columns` / `values` 化）、`proto/internal/v1/`。
+* `DEFER` と `max_defer`：`deliver_count` を進めずに再配信を待たせる `DEFER <receipt> DELAY <式> [REASON <式>]` と構造化 `Settlement.defer`・`SettleAction.defer`、`'DEFERRED'` 状態と `defer_count`、`max_defer` に達した `DEFER` による `'MAX_DEFER'` での DLQ への移動、および `REDRIVE` での `defer_count` のリセット（[`ACK` / `NAK` / `DEFER` / `TERM`](design/consumers.ja.md#ack--nak--defer--term)、[`CREATE CONSUMER`](design/consumers.ja.md#create-consumer)、[イベントの状態](design/consumers.ja.md#イベントの状態)、[DLQ](design/consumers.ja.md#dlq)）。
+* 構造化 `DeadLetterMutation`（`ExecuteTxRequest.dead_letters`）：購読先 Stream への `EMIT` と同じ規則で検証したイベントを、対象の Consumer の DLQ にだけ入れ、ほかの Consumer には配信しない（[設計方針](design/api.ja.md#設計方針)、[DLQ](design/consumers.ja.md#dlq)、[一括トランザクションの結果](design/transactions.ja.md#一括トランザクションの結果)）。
+* 定義ファイルと Protobuf の更新：`defs/reasons.txtpb`（`metadata_fields` への `stream` と `deadLetterIndex` の追加）、`defs/statements.txtpb`（`DEFER`）、`defs/systemviews.txtpb`（`system.stream_columns`・`system.stream_constraints` の追加、`system.streams` の `unmatched_*` と `system.consumers.filter` の退役、`system.consumers.max_defer` と `system.inflight.defer_count` の追加、`EXPLAIN.range_columns` の更新）、`defs/metrics.txtpb`（`osmia_stream_unmatched_events` と `osmia_stream_oldest_unmatched_age_seconds` の退役、決着の `action` への `DEFER` の追加）、`proto/osmia/v1/database_service.proto`（`EmitMutation` と `DeliveredMessage` の `columns` / `values` 化、`Settlement.defer`・`SettleAction.defer`、`DeadLetterMutation`）、`proto/internal/v1/`。
 
 **後に回すもの**
 
 * `Schedule` 作成時の対象 Stream 省略可能列検査と `ALTER STREAM` 時の `DEPENDENTS_EXIST` 検査（[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)）。
-* 型付き Stream・DLQ の 24 時間以内の物理消去の規模検査と `DISK_FULL` 時の振る舞い（[Milestone 25](#milestone-25ディスクの空き)）。
-* バックアップと復元での型付き Stream Store の照合（[Milestone 26](#milestone-26バックアップと復元)）。
-* 型付き Stream・`ALTER STREAM` の権限・監査と、`system.stream_columns`・`system.stream_constraints` の閲覧範囲（[Milestone 27](#milestone-27認証と権限)）。
-* 型付き `CREATE STREAM`・即時 `ALTER STREAM` 差分のマイグレーション（`osmia migrate`・`osmia schema inspect`）と、`osmia export` / `osmia import`（構造化 `DeadLetterMutation` を含む）（[Milestone 32](#milestone-32マイグレーション)）。
-* 公式 SDK の型付き `Consume` 復号と最終試行失敗コールバック（[Milestone 34](#milestone-34公式-sdk)）。
-* `osmia sql` 対話モードでの `system.stream_columns` からの Stream 列名補完（[Milestone 39](#milestone-39osmia-sql-の対話シェル)）。
+* 型付き Stream・DLQ の 24 時間以内の物理消去の規模検査と `DISK_FULL` 時の振る舞い（[Milestone 27](#milestone-27ディスクの空き)）。
+* バックアップと復元での型付き Stream Store の照合（[Milestone 28](#milestone-28バックアップと復元)）。
+* 型付き Stream・`ALTER STREAM`・`DeadLetterMutation` の権限・監査と、`system.stream_columns`・`system.stream_constraints` の閲覧範囲（[Milestone 29](#milestone-29認証と権限)）。
+* 型付き `CREATE STREAM`・即時 `ALTER STREAM` 差分のマイグレーション（`osmia migrate`・`osmia schema inspect`）と、`osmia export` / `osmia import`（DLQ のイベントの書き出しと `DeadLetterMutation` による取り込みを含む）（[Milestone 34](#milestone-34マイグレーション)）。
+* 公式 SDK の型付き `Consume` 復号と最終試行失敗コールバック（[Milestone 36](#milestone-36公式-sdk)）。
+* `osmia sql` 対話モードでの `system.stream_columns` からの Stream 列名補完（[Milestone 41](#milestone-41osmia-sql-の対話シェル)）。
 
 **完了の条件**
 
@@ -1130,91 +1172,128 @@ Stream の文字列 `TYPE`・`BYTES` ペイロード・Consumer のワイルド�
 * 名目型、`DECIMAL`、`Struct`、`Array`、`STORED` 生成列、`CHECK` 制約を持つ Stream と 0 列の Stream について、`EMIT`（単発・複数行・`FROM` 一括・全列省略・構造化 `EmitMutation`）、`FROM <stream>`、`scheduled_events()`、`Consume`、`dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、`osmia dlq` が同じ型システムと `_` 始まりシステム列で一貫して動作し、異種名目型の混同や `NOT NULL` / `CHECK` 違反（`metadata.stream` 付き）が拒否される（TX-5）。
 * 規模の検査：保持中・未可視・DLQ に多数のイベントがある Stream に対して、許可されたすべての `ALTER STREAM`（`ADD COLUMN`、`DROP COLUMN`、`RENAME`、`ALTER COLUMN`、`DROP CONSTRAINT`、追加列に対する `ADD CHECK`）にかかる時間がイベント件数によらない。`ADD COLUMN` 前に発行・退避されたイベントの読み取りと配信（`REDRIVE`・`SEEK` 後を含む）が追加時点の既定値（または `NULL`）を返し、`DROP COLUMN` した列が現れない。
 * Consumer のない `'WORKQUEUE'` Stream への `EMIT` が保持上限の範囲でイベントを保持し、後から作成した Consumer にすべて配信されること、および `'WORKQUEUE'` の `DROP CONSUMER` で DLQ と `REDRIVE` 済みイベントが消え通常の待機・処理中イベントが未消費の可視イベントに戻ることが確かめられる。
-* 検証ハーネスを更新し、型付き Stream（名目型・生成列・`CHECK` 制約・0 列 Stream を含む）上でのテーブル更新・`EMIT`・配信・決着・DLQ・`REDRIVE`・`SEEK` と、並行する即時の `ALTER STREAM` および `'WORKQUEUE'` Consumer の作成・削除の負荷の下で、TX-2〜TX-5、EV-1〜EV-9、TN-1、TN-2、OP-1、およびチェックポイント再生照合がすべて通る。
+* `DEFER` が `deliver_count` を進めずに再配信を待たせ、`max_defer` に達した `DEFER` がイベントを `'MAX_DEFER'` で DLQ へ移し、`REDRIVE` が `deliver_count` と `defer_count` を 0 に戻すことを確かめる。`'DEFERRED'` のイベントは、順序キーの直列配信と処理中の数の上限を保つ。
+* `DeadLetterMutation` で入れたイベントが、対象の Consumer の DLQ にだけ入り、同じ Stream のほかの Consumer に配信されず（EV-3）、`dead_letter_max_size` が適用されることを確かめる。
+* 検証ハーネスを更新し、型付き Stream（名目型・生成列・`CHECK` 制約・0 列 Stream を含む）上でのテーブル更新・`EMIT`・配信・決着（`DEFER` を含む）・DLQ（`DeadLetterMutation` を含む）・`REDRIVE`・`SEEK` と、並行する即時の `ALTER STREAM` および `'WORKQUEUE'` Consumer の作成・削除の負荷の下で、TX-2〜TX-5、EV-1〜EV-9、TN-1、TN-2、OP-1、およびチェックポイント再生照合がすべて通る。
 
-### Milestone 23：Append-Only テーブルの拡張と分析クエリ
+### Milestone 24：Append-Only テーブルの拡張と分析クエリ
 
 Append-Only テーブルの時間軸宣言を `TIME KEY` に統一し、`.cpart` の索引をパート内転置 Roaring Bitmap 索引（`Array(T)` 対応）へ刷新するとともに、多日階層 `.cpart` 併合と先頭日 `TTL` トリミング、事象日スコープの `DEDUP KEY`（`ON CONFLICT DO NOTHING`）、被験者単位の消去を行う `SUBJECT KEY` と `PURGE SUBJECT`、および `AGG(...) FILTER (WHERE ...)`・`GROUP BY ... FILL`・決定論的スケッチ集計（`approx_count_distinct`、`approx_percentile`）を単一ノード構成で完成させる。
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 21](#milestone-21名目型複合リンク共有テーブル) の完了（[Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ) と [Milestone 15](#milestone-15オンラインのスキーマ変更) の Columnar Store・オンライン `ALTER TABLE`、および `CREATE TYPE` 名目型と静的パラメータ型推論がそろっていること）。
-* **並行できる Milestone：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 22](#milestone-22型付き-stream-と即時-alter-stream)（`internal/storage/columnar` と `internal/storage/stream` は完全に独立しており、`defs/`・`statemachine`・`queryprocessor` への結線だけを直列に統合すれば並行して進められる）。
+* **開始の前提：** [Milestone 22](#milestone-22journal-の約束の確定) と [Milestone 25](#milestone-25名前付きパラメータと動的-sql) の完了（[Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ) と [Milestone 15](#milestone-15オンラインのスキーマ変更) の Columnar Store・オンライン `ALTER TABLE`、[Milestone 21](#milestone-21名目型複合リンク共有テーブル) の名目型、改めた Journal の約束、および名前付きパラメータと `OPTIONAL` がそろっていること）。
+* **並行できる Milestone：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 23](#milestone-23型付き-stream-と即時-alter-stream)、[Milestone 26](#milestone-26テナントの遮断と自動採番の設定)（`internal/storage/columnar` と `internal/storage/stream` は完全に独立しており、`defs/`・`statemachine`・`queryprocessor` への結線だけを直列に統合すれば並行して進められる）。
 
 **作るもの**
 
-* `TIME KEY` への統一とパート内転置 Roaring Bitmap 索引・多日階層 `.cpart` 併合：`TIME INDEX` を廃止して `TIME KEY (<列>)` に統一し、`.cpart` の Binary Fuse 等価スキップフィルタをソート済み辞書＋パート内行オフセット（`0 .. total_rows - 1`）の圧縮 Roaring Bitmap 索引（スカラー列の `=`・`IN`・`IS NULL`・範囲比較、`Array(T)` 列の `has`・`has_any`・`has_all`、および `AND`・`OR`・`NOT` 結合による遅延実体化）へ置き換え、過去の完了済み日次 `.cpart` の多日階層併合（`[min_day, max_day]` 上限付き）と先頭日 `TTL` 期限切れ時の論理期限下限 `expired_before_ts` 更新＋24 時間以内のトリミング書き直しを実装する（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[パーティションとファイル構造](design/columnar-storage.ja.md#パーティションとファイル構造)、[書き込み・スナップショット・併合](design/columnar-storage.ja.md#書き込みスナップショット併合)、[TTL 削除と範囲の削除](design/columnar-storage.ja.md#ttl-削除と範囲の削除)）。
+* `TIME KEY` への統一とパート内転置 Roaring Bitmap 索引・多日階層 `.cpart` 併合：`TIME INDEX` を廃止して `TIME KEY (<列>)` に統一し、`.cpart` の Binary Fuse 等価スキップフィルタをソート済み辞書＋パート内行オフセット（`0 .. total_rows - 1`）の圧縮 Roaring Bitmap 索引（スカラー列の `=`・`IN`・`IS NULL`・範囲比較・`<列> IS NOT DISTINCT FROM <式>`・`has(<配列式>, <列>)`、`Array(T)` 列の `has`・`has_any`・`has_all`、および `AND`・`OR`・`NOT` 結合による遅延実体化）へ置き換え、過去の完了済み日次 `.cpart` の多日階層併合（`[min_day, max_day]` 上限付き）と先頭日 `TTL` 期限切れ時の論理期限下限 `expired_before_ts` 更新＋24 時間以内のトリミング書き直しを実装する（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[索引の選び方](design/sql.ja.md#索引の選び方)、[パーティションとファイル構造](design/columnar-storage.ja.md#パーティションとファイル構造)、[書き込み・スナップショット・併合](design/columnar-storage.ja.md#書き込みスナップショット併合)、[TTL 削除と範囲の削除](design/columnar-storage.ja.md#ttl-削除と範囲の削除)）。
 * 事象日スコープの `DEDUP KEY` と `SUBJECT KEY` / `PURGE SUBJECT`：KV Store を汚さない `.cpart` 事象日 Dedup 索引＋Active MemPart 照合による `DEDUP KEY (<列>, ...)`（`INSERT ... ON CONFLICT DO NOTHING`・`AppendBatch.on_conflict`・24 バイト OCC 重複排除点と `keyType = 'DEDUP_KEY'`）、ならびに `.cpart` 内 `_lsn` 列・被験者 Binary Fuse Filter・`<epoch_hour>` プレフィックス付き `columnar_subject_tombstone`・6 時間窓 Coalesced Batch Rewrite・エポック単位の KV `DeleteRange` 一括消去・未回収上限 `SERVER_BUSY`（`limit = 'pending_subject_tombstones'`）による `SUBJECT KEY (<列>)` と `PURGE SUBJECT <式> FROM <テーブル>`（[宣言と制約の規則](design/tables.ja.md#宣言と制約の規則)、[操作の規則](design/tables.ja.md#操作の規則)、[設計方針](design/api.ja.md#設計方針)、[競合の条件](design/transactions.ja.md#競合の条件)、[大きさと時間の上限](design/limits.ja.md#大きさと時間の上限)）。
 * 条件付き集計・時系列バケット補完・決定論的スケッチ集計：全集計関数の `AGG(...) FILTER (WHERE <条件>)`（短絡評価を含む）、`GROUP BY <時刻バケット> FILL FROM <開始> TO <終了> STEP <間隔> [TIME ZONE <tz>]`（100,000 バケット上限と単調 `TIME KEY` バケットの `O(1)` メモリストリーミング実行）、`xxHash64(seed = 0)` Sparse-to-Dense HyperLogLog（$p = 14$）による `approx_count_distinct(x)`、および IEEE 754 静的指数・上位仮数バケット＋厳密 `min`/`max` による `approx_percentile(x, p)`（`CROSS TENANT` シャード横断部分スケッチ結合を含む）（[評価の順](design/expressions.ja.md#評価の順)、[集計関数](design/expressions.ja.md#集計関数)、[時系列バケットの補完（`GROUP BY ... FILL`）](design/sql.ja.md#時系列バケットの補完group-by--fill)）。
 * 定義ファイルと Protobuf の更新：`defs/statements.txtpb`（`PURGE SUBJECT` の追加）、`defs/functions.txtpb`（`approx_count_distinct`・`approx_percentile` の追加）、`defs/systemviews.txtpb`（`system.tables` の `time_key_column`・`dedup_key_columns`・`subject_key_column`・`ttl_expr` と `EXPLAIN.key_type = 'TIME_KEY'`）、`defs/keys.txtpb`（`columnar_subject_tombstone` の追加）、`defs/metrics.txtpb`、`proto/osmia/v1/database_service.proto`（`AppendBatch.on_conflict`）、`proto/internal/v1/`。
 
 **後に回すもの**
 
-* `PURGE SUBJECT`・多日併合 `.cpart` 先頭日 `TTL` トリミングを含む 24 時間以内の物理消去の規模検査と `DISK_FULL` 時の `PURGE SUBJECT` 拒否・Rewrite 待機（[Milestone 25](#milestone-25ディスクの空き)）。
-* バックアップと復元での拡張済み Columnar Store の照合（[Milestone 26](#milestone-26バックアップと復元)）。
-* テーブルの `PURGE` 権限と監査、およびテナント束縛 JWT からの `PURGE SUBJECT` 拒否（[Milestone 27](#milestone-27認証と権限)、[Milestone 28](#milestone-28外部の-jwt)）。
-* 既存 Append-Only テーブルへのオンライン `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND`（[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)）と、Append-Only テーブルを読む元または入れる先とする `INSERT ... SELECT IN BACKGROUND`（32 パーティション塊分割・バックプレッシャ付き）（[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）。
-* `TIME KEY`・`DEDUP KEY`・`SUBJECT KEY`・`Array(T)` 索引を含む `osmia migrate`・`osmia schema inspect` および `osmia export` / `osmia import`（[Milestone 32](#milestone-32マイグレーション)）。
-* Multi-Raft 構成でのシャード分割・`PIN TENANT`・`UNPIN TENANT` をまたぐ `columnar_subject_tombstone`・多日 `.cpart`・スケッチ決定論性の維持（[Milestone 37](#milestone-37メンバー変更と復旧)）。
+* `PURGE SUBJECT`・多日併合 `.cpart` 先頭日 `TTL` トリミングを含む 24 時間以内の物理消去の規模検査と `DISK_FULL` 時の `PURGE SUBJECT` 拒否・Rewrite 待機（[Milestone 27](#milestone-27ディスクの空き)）。
+* バックアップと復元での拡張済み Columnar Store の照合（[Milestone 28](#milestone-28バックアップと復元)）。
+* テーブルの `PURGE` 権限と監査、およびテナント束縛 JWT からの `PURGE SUBJECT` 拒否（[Milestone 29](#milestone-29認証と権限)、[Milestone 30](#milestone-30外部の-jwt)）。
+* 既存 Append-Only テーブルへのオンライン `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND`（[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)）と、Append-Only テーブルを読む元または入れる先とする `INSERT ... SELECT IN BACKGROUND`（32 パーティション塊分割・バックプレッシャ付き）（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。
+* `TIME KEY`・`DEDUP KEY`・`SUBJECT KEY`・`Array(T)` 索引を含む `osmia migrate`・`osmia schema inspect` および `osmia export` / `osmia import`（[Milestone 34](#milestone-34マイグレーション)）。
+* Multi-Raft 構成でのシャード分割・`PIN TENANT`・`UNPIN TENANT` をまたぐ `columnar_subject_tombstone`・多日 `.cpart`・スケッチ決定論性の維持（[Milestone 39](#milestone-39メンバー変更と復旧)）。
 
 **完了の条件**
 
 * 旧 `TIME INDEX` 構文が拒否され、`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の型・非 `Nullable`・変更不可規則および `ALTER TABLE` 制約が適合テストを通る。
-* 索引と多日併合の照合：スカラー列および `Array(T)` 列の転置 Roaring Bitmap 索引を持つ Append-Only テーブルと索引のないテーブルに複数 UTC 日にまたがる同じ行を入れ、フラッシュ・多日階層併合・先頭日 `TTL` トリミングの前後で、`AND` / `OR` / `NOT`、範囲比較、`IS NULL`、`has` / `has_any` / `has_all`、`ORDER BY <time_key>` ページングの結果が常に一致し、同一操作列で `.cpart` の SHA-256 ファイル名が一致する（TX-5、CL-2、CL-3）。
+* 索引と多日併合の照合：スカラー列および `Array(T)` 列の転置 Roaring Bitmap 索引を持つ Append-Only テーブルと索引のないテーブルに複数 UTC 日にまたがる同じ行を入れ、フラッシュ・多日階層併合・先頭日 `TTL` トリミングの前後で、`AND` / `OR` / `NOT`、範囲比較、`IS NULL`、`has` / `has_any` / `has_all`、`<列> IS NOT DISTINCT FROM $p`（`NULL` と非 `NULL`）、`has($arr, <列>)`（空配列と複数要素）、`OPTIONAL` 条件、`ORDER BY <time_key>` ページングの結果が常に一致し、同一操作列で `.cpart` の SHA-256 ファイル名が一致する（TX-5、CL-2、CL-3）。
 * `DEDUP KEY` を持つテーブルで、同一テナント・同一 `TIME KEY` UTC 暦日内の重複（単発・同一バッチ内重複・並行トランザクション・フラッシュおよび多日併合後）が `UNIQUE_VIOLATION` または `ON CONFLICT DO NOTHING` / `ON_CONFLICT_DO_NOTHING` で正しく処理され、異なる UTC 暦日の同一キーは両方保持される（CL-1）。
 * `PURGE SUBJECT` のコミット直後に該当被験者の確定済み行と同一トランザクション内の先行追記行が見えなくなり、同一トランザクションの後続追記行と他被験者・他テナントの行が残り、仮想時計で 6 時間窓 Coalesced Batch Rewrite と `<epoch_hour>` の KV `DeleteRange` が完了した後に `.cpart` と KV Store から該当被験者のバイト列と Tombstone が消える（CL-1、CL-4）。
 * `AGG(...) FILTER (WHERE ...)`（0 で割る引数式の短絡評価を含む）、夏時間遷移をまたぐ `GROUP BY ... FILL`（単調 `TIME KEY` バケットの定数作業メモリ実行と `100,000` バケット上限超過の `SIZE_LIMIT_EXCEEDED` を含む）、および入力順・バッチ分割・シャード分割を変えたときの `approx_count_distinct`・`approx_percentile` のビット単位完全一致が確かめられる。
 * 検証ハーネスを更新し、複数テナント・複数日にまたがる並行 `INSERT` / `AppendBatch`（`DEDUP KEY` 付きを含む）・`PURGE SUBJECT`・`TRUNCATE`・`PURGE TENANT`・多日併合・`TTL` トリミング・スケッチ集計の負荷の下で、TX-2〜TX-5、CL-1〜CL-4、TN-1、TN-2、およびチェックポイント再生照合がすべて通る。
 
-### Milestone 24：名前付きパラメータと動的 SQL
+### Milestone 25：名前付きパラメータと動的 SQL
 
 位置指定パラメータ `?`（`repeated Value`）を廃止し、未指定（Omitted）・明示 `NULL`・値の 3 状態をワイヤ上で厳密に区別する名前付きパラメータ `$<名前>`（`map<string, Value>`）へ統一する。あわせて、エンジンネイティブの `OPTIONAL` 条件・代入、`<列> IS NOT DISTINCT FROM <式>` と `has(<配列式>, <列>)` のビットマップ索引絞り込み、閉じたラベル分岐 `ORDER BY SWITCH`（分岐別の一意キー自動補完と前後カーソルページング）、および `EXPLAIN` の `optional`・`sort_branch`・`key_ordered` 列を単一ノード構成で完成させる。
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 21](#milestone-21名目型複合リンク共有テーブル)、[Milestone 22](#milestone-22型付き-stream-と即時-alter-stream)、[Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ) の完了（名目型・複合リンク・`SHARED` テーブル・静的パラメータ型推論、型付き Stream と `EMIT`、および Append-Only テーブルのパート内転置 Roaring Bitmap 索引がそろっていること）。
-* **並行できる Milestone：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)（`Schedule` と `Control` RPC。`ControlRequest.params` のマップ化だけを統合時に合わせる）。
+* **開始の前提：** [Milestone 21](#milestone-21名目型複合リンク共有テーブル) の完了（名目型・複合リンク・`SHARED` テーブル・静的パラメータ型推論がそろっていること）。
+* **並行できる Milestone：** [Milestone 22](#milestone-22journal-の約束の確定)（変更先がほとんど重ならない）。この Milestone は既存のすべてのテストを書き直すため、それ以外の Milestone は並行させない。
 
 **作るもの**
 
 * 名前付きパラメータ `$<名前>` と 3 値状態のワイヤ仕様：位置指定 `?` と `repeated Value params` を廃止し、`QueryRequest`・`SqlStep`・`ControlRequest` の `params` を `map<string, Value>` に統一する。キー不在を未指定（Omitted）、`NullValue` を明示 `NULL`、型付き `Value` を値として扱い、種類未設定の空 `Value{}`・文に現れない余分なキー・必須パラメータのキー不在を `INVALID_REQUEST`、パラメータ名の規則違反（63 バイト超過・大文字等）を `INVALID_VALUE` で断る。同一文内の同名パラメータの静的型単一化、`idempotency_key` のリクエスト比較と `page_token` のクエリ指紋における UTF-8 バイト順正規化（未指定を表す専用タグを含む）、および `osmia dlq`・`osmia sql` の追従（[実行規則](design/sql.ja.md#実行規則)、[パラメータと型推論](design/expressions.ja.md#パラメータと型推論)、[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)、[ページング](design/api.ja.md#ページング)、[冪等キー](design/transactions.ja.md#冪等キーidempotency_key)、[名前の規則](design/limits.ja.md#名前の規則)）。
-* エンジンネイティブの `OPTIONAL` 条件・代入と索引絞り込みの拡張：`WHERE` と `HAVING` の最上位 `AND` 直下に限る `OPTIONAL (<条件>)`（`OR`・`NOT`・括弧内・他の式位置は `SQL_SYNTAX`）と、`UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` の `SET OPTIONAL <列> = <式>`。制御パラメータ集合 $P_i^{\text{opt}} = P_i \setminus P_{\text{req}}$ の空集合拒否（バインド時 `INVALID_REQUEST`）と実行時 All-or-Nothing 検査、省略時の索引走査・式／サブクエリ評価・OCC 読取範囲記録の完全スキップ、全 `SET` 項目省略時の `UPDATE` 実行規則（`WHERE` 走査と OCC 読取範囲記録を行い一致件数と `RETURNING` を書き込み 0 バイトで返す）、ならびに通常テーブルの単一列ビットマップ索引／`BitmapPK`（リンク横断を含む）と Append-Only テーブルのパート内転置 Roaring Bitmap 索引の双方における `<列> IS NOT DISTINCT FROM <式>`（非 `NULL` 時は等価、`NULL` 時は `IS NULL` ビットマップ）および `has(<配列式>, <列>)`（`IN` ビットマップ、空配列は 0 件）による範囲絞り込み（[オプショナルな条件と代入（`OPTIONAL`）](design/sql.ja.md#オプショナルな条件と代入optional)、[索引の選び方](design/sql.ja.md#索引の選び方)、[宣言と制約の規則](design/tables.ja.md#宣言と制約の規則)、[競合の条件](design/transactions.ja.md#競合の条件)）。
+* エンジンネイティブの `OPTIONAL` 条件・代入と索引絞り込みの拡張：`WHERE` と `HAVING` の最上位 `AND` 直下に限る `OPTIONAL (<条件>)`（`OR`・`NOT`・括弧内・他の式位置は `SQL_SYNTAX`）と、`UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` の `SET OPTIONAL <列> = <式>`。制御パラメータ集合 $P_i^{\text{opt}} = P_i \setminus P_{\text{req}}$ の空集合拒否（バインド時 `INVALID_REQUEST`）と実行時 All-or-Nothing 検査、省略時の索引走査・式／サブクエリ評価・OCC 読取範囲記録の完全スキップ、全 `SET` 項目省略時の `UPDATE` 実行規則（`WHERE` 走査と OCC 読取範囲記録を行い一致件数と `RETURNING` を書き込み 0 バイトで返す）、ならびに通常テーブルの単一列ビットマップ索引／`BitmapPK`（リンク横断を含む）における `<列> IS NOT DISTINCT FROM <式>`（非 `NULL` 時は等価、`NULL` 時は `IS NULL` ビットマップ）および `has(<配列式>, <列>)`（`IN` ビットマップ、空配列は 0 件）による範囲絞り込み（[オプショナルな条件と代入（`OPTIONAL`）](design/sql.ja.md#オプショナルな条件と代入optional)、[索引の選び方](design/sql.ja.md#索引の選び方)、[宣言と制約の規則](design/tables.ja.md#宣言と制約の規則)、[競合の条件](design/transactions.ja.md#競合の条件)）。
 * 閉じたラベル分岐 `ORDER BY SWITCH` と `EXPLAIN` の拡張：`ORDER BY SWITCH $<パラメータ> [DEFAULT '<ラベル>'] WHEN '<ラベル>' THEN <並べ替え項目>, ... END`（`1..64` 分岐、名前の規則に従う一意ラベル、`ELSE` 禁止、未知ラベル・`NULL` は `INVALID_VALUE`、分岐ごとの末尾向き `ASC` / `DESC` に合わせた独立な一意キー自動補完と前後カーソルページング）、および `EXPLAIN` 出力への `optional`（`BOOL`）・`sort_branch`（`Nullable(STRING)`）・`key_ordered`（`Nullable(BOOL)`、`page_size > 0` 指定時の最上位走査行および `ORDER BY SWITCH` の各分岐）列の追加（[動的な並べ替え（`ORDER BY SWITCH`）](design/sql.ja.md#動的な並べ替えorder-by-switch)、[`EXPLAIN`](design/sql.ja.md#explain)、[ページング](design/api.ja.md#ページング)）。
 * 定義ファイルと Protobuf の更新：`proto/osmia/v1/database_service.proto`（`QueryRequest`・`SqlStep`・`ControlRequest` の `map<string, Value> params`）、`defs/systemviews.txtpb`（`EXPLAIN` の `optional`・`sort_branch`・`key_ordered`）。
 
 **後に回すもの**
 
-* `system.queries`・`system.statement_stats`・`system.jobs` の文の正規化における `$<名前>` の保持と `INSERT` / `EMIT` の `VALUES` 2 組目以降の折りたたみ（[Milestone 29](#milestone-29実行中のクエリと文の統計)）。
-* バックグラウンド `UPDATE ... IN BACKGROUND` での `OPTIONAL`（全 `SET` 項目省略時の登録拒否を含む）（[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）。
-* `osmia fmt`・`osmia lint`・マイグレーションでの `$<名前>`・`OPTIONAL`・`ORDER BY SWITCH` の扱い（[Milestone 32](#milestone-32マイグレーション)）。
-* 公式 SDK の 3 値名前付きパラメータ API（[Milestone 34](#milestone-34公式-sdk)）と、`osmia query check` および型付きコード生成（[Milestone 35](#milestone-35静的クエリ検証と型付きコード生成)）。
+* Append-Only テーブルのパート内転置 Roaring Bitmap 索引での `<列> IS NOT DISTINCT FROM <式>` と `has(<配列式>, <列>)` の絞り込み（[Milestone 24](#milestone-24append-only-テーブルの拡張と分析クエリ)）。
+* `system.queries`・`system.statement_stats`・`system.jobs` の文の正規化における `$<名前>` の保持と `INSERT` / `EMIT` の `VALUES` 2 組目以降の折りたたみ（[Milestone 31](#milestone-31実行中のクエリと文の統計)）。
+* バックグラウンド `UPDATE ... IN BACKGROUND` での `OPTIONAL`（全 `SET` 項目省略時の登録拒否を含む）（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。
+* `osmia fmt`・`osmia lint`・マイグレーションでの `$<名前>`・`OPTIONAL`・`ORDER BY SWITCH` の扱い（[Milestone 34](#milestone-34マイグレーション)）。
+* 公式 SDK の 3 値名前付きパラメータ API（[Milestone 36](#milestone-36公式-sdk)）と、`osmia query check` および型付きコード生成（[Milestone 37](#milestone-37静的クエリ検証と型付きコード生成)）。
 
 **完了の条件**
 
 * 旧位置指定 `?` が `SQL_SYNTAX` で拒否され、未指定（キー不在）・明示 `NULL`（`NullValue`）・値の 3 状態、未知キー・必須キー欠落・空 `Value{}` の `INVALID_REQUEST`、同名パラメータの静的型単一化（必須位置と `OPTIONAL` 位置の混在を含む）、`idempotency_key` のマップキー順非依存比較、および `page_token` 指紋（未指定と `NULL` の区別を含む）が gRPC と HTTP/JSON の双方で適合テストを通る。
 * `OPTIONAL` の省略時に索引走査・0 除算等の式評価・相関サブクエリ・OCC 読取範囲記録が一切行われず（省略した索引列を別トランザクションが並行更新しても `TX_CONFLICT` にならない）、部分指定と $P_i^{\text{opt}} = \emptyset$ が `INVALID_REQUEST` で拒否され、全 `SET` 省略時の `UPDATE` が対象行の OCC 読取範囲記録・一致件数・`RETURNING` を書き込み 0 バイトで返すことを確かめる。
-* 索引と変形の照合：通常テーブル（`LINK` 横断を含む）および Append-Only テーブル（フラッシュ・多日併合後を含む）で、`<列> IS NOT DISTINCT FROM $p`（`NULL` と非 `NULL`）、`has($arr, <列>)`（空配列と複数要素）、複数の `OPTIONAL` 条件、および `ORDER BY SWITCH`（分岐ごとに `ASC` / `DESC`・キー順走査とヒープ走査が混在する前後カーソルページングを含む）を持つクエリの結果が、索引の有無によらず基準クエリと完全に一致し、`EXPLAIN`（`page_size > 0` を含む）が `optional`・`sort_branch`・`key_ordered` を正確に返す（TX-5）。
+* 索引と変形の照合：通常テーブル（`LINK` 横断を含む）で、`<列> IS NOT DISTINCT FROM $p`（`NULL` と非 `NULL`）、`has($arr, <列>)`（空配列と複数要素）、複数の `OPTIONAL` 条件、および `ORDER BY SWITCH`（分岐ごとに `ASC` / `DESC`・キー順走査とヒープ走査が混在する前後カーソルページングを含む）を持つクエリの結果が、索引の有無によらず基準クエリと完全に一致し、`EXPLAIN`（`page_size > 0` を含む）が `optional`・`sort_branch`・`key_ordered` を正確に返す（TX-5）。
 * 既存の適合テストと検証ハーネスの全負荷を名前付きパラメータ `$<名前>` へ移行し、`OPTIONAL` 条件・部分 `UPDATE`・`ORDER BY SWITCH` を交えた並行トランザクション負荷の下で TX-1〜TX-6 およびチェックポイント再生照合がすべて通る。
 
-## 段階 4：永続性の運用
+### Milestone 26：テナントの遮断と自動採番の設定
 
-KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状態で、ディスクが足りないときと、ディスクが壊れたときに備える。この段階は [Milestone 27](#milestone-27認証と権限)（認証と権限）と並行して進められる。これ以後の Milestone は、足した状態を、復元の照合に加える。
-
-### Milestone 25：ディスクの空き
+1 つのテナントを、ほかのテナントを止めずに置き換えるための、サーバーの部品を作る。
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 21](#milestone-21名目型複合リンク共有テーブル)、[Milestone 22](#milestone-22型付き-stream-と即時-alter-stream)、[Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ)、[Milestone 24](#milestone-24名前付きパラメータと動的-sql) の完了（KV Store・拡張済み Columnar Store・型付き Stream Store の 3 系統のストレージ、`ACK`/`NAK`/`DEFER`/`TERM`、Schedule、名目型・リンク・共有テーブル、および名前付きパラメータと動的 SQL がそろっていること）。
-* **並行できる Milestone：** [Milestone 27](#milestone-27認証と権限)、[Milestone 28](#milestone-28外部の-jwt)、[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)（前提完了後）。
+* **開始の前提：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止) の完了（推移的に、型付き Stream と Consumer の配信がそろっていること）。テナントの遮断は、Consumer の一時停止と同じく、配信の対象からイベントを外すためである。
+* **並行できる Milestone：** [Milestone 24](#milestone-24append-only-テーブルの拡張と分析クエリ)。
 
 **作るもの**
 
-* 書き込みを断る閾値と、その間の振る舞い（[ディスクの空きと書き込みの失敗](design/operations.ja.md#ディスクの空きと書き込みの失敗)）。容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、Append-Only テーブルの `TTL` 削除）と `ACK` / `NAK` / `DEFER` / `TERM` の受け入れ、および Schedule の発行待ちを含む。
+* `FENCE TENANT` と `UNFENCE TENANT`、`fence_token`、`TENANT_FENCED`（[`FENCE TENANT` と `UNFENCE TENANT`](design/tenants.ja.md#fence-tenant-と-unfence-tenant)、[競合の条件](design/transactions.ja.md#競合の条件)、[配信と順序](design/consumers.ja.md#配信と順序)）。遮断したテナントへの `Query`・トランザクション・決着の拒否と、配信の停止を含む。
+* `system.tenant_fences` と `osmia_fenced_tenants`（[`system.tenant_fences`](design/system-views.ja.md#systemtenant_fences)、[監視指標](design/operations.ja.md#監視指標)）。
+* `SET AUTO_INCREMENT` と `system.auto_increments`（[自動採番](design/tables.ja.md#自動採番)、[`system.auto_increments`](design/system-views.ja.md#systemauto_increments)）。
+* 定義ファイルと Protobuf の更新：`defs/statements.txtpb`（`FENCE TENANT`、`UNFENCE TENANT`、`SET AUTO_INCREMENT`）、`defs/reasons.txtpb`（`TENANT_FENCED`）、`defs/keys.txtpb`（`tenant_fence`）、`defs/systemviews.txtpb`（`system.tenant_fences`、`system.auto_increments`）、`defs/metrics.txtpb`（`osmia_fenced_tenants`）、`proto/osmia/v1/database_service.proto`（`QueryRequest`・`BeginTx`・`ExecuteTxRequest` の `fence_token`）。
+
+**後に回すもの**
+
+* `DISK_FULL` の間に受け付ける `UNFENCE TENANT` と、`PURGE TENANT` を伴う `FENCE TENANT`（[Milestone 27](#milestone-27ディスクの空き)）。
+* `FENCE TENANT`・`UNFENCE TENANT`・`SET AUTO_INCREMENT` の権限と監査、および `system.tenant_fences`・`system.auto_increments` の閲覧範囲（[Milestone 29](#milestone-29認証と権限)）。
+* 遮断したテナントでの、通常テーブルの TTL の保留と、DML ジョブの塊の停止（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。
+* `osmia import --tenant <id> --replace`（[Milestone 34](#milestone-34マイグレーション)）。
+* シャードの移動・分割、`PIN TENANT`、`UNPIN TENANT` をまたいだ遮断の状態の維持（[Milestone 39](#milestone-39メンバー変更と復旧)）。
+
+**完了の条件**
+
+* TN-4 の照合を始める。
+* 遮断したテナントへの読み書きと決着が、有効な `fence_token` を持つリクエストと、先頭が `FENCE TENANT ... REPLACE` または `UNFENCE TENANT ... FORCE` のトランザクションを除いて、`TENANT_FENCED` になることを確かめる。そのテナントのイベントは配信されず、ほかのテナントと Shard 0 は止まらない。
+* `fence_token` の値が、WAL、KV Store、システムビュー、冪等キーのために記録した応答、エラー、ログに現れないことを確かめる（EL-1）。
+* `FENCE TENANT <id> REPLACE` と `PURGE TENANT <id>` を 1 つの一括トランザクションで送ると、遮断を保ったまま `fence_token` が替わり、そのテナントのデータとイベントが消えることを確かめる。並行する `FENCE TENANT ... REPLACE` と `UNFENCE TENANT` は競合する（TX-3）。
+* `SET AUTO_INCREMENT` が採番の値を減らさず、同じトランザクションの後の `INSERT` に効き、`system.auto_increments` に現れることを確かめる。再起動の後も残る。
+* 検証ハーネスに、テナントの遮断と解除、および遮断中の `fence_token` を持つ書き込みを加える。TN-1、TN-2、TN-4、EV-8、およびチェックポイント再生照合が通る。
+* 場面：遮断と、そのテナントの対話型トランザクションの競り合い。遮断の後の、プロセスの強制終了と再起動。
+
+## 段階 4：永続性の運用
+
+KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状態で、ディスクが足りないときと、ディスクが壊れたときに備える。この段階は [Milestone 29](#milestone-29認証と権限)（認証と権限）と並行して進められる。これ以後の Milestone は、足した状態を、復元の照合に加える。
+
+### Milestone 27：ディスクの空き
+
+**前提と並行実行**
+
+* **開始の前提：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)〜[Milestone 26](#milestone-26テナントの遮断と自動採番の設定) の完了（KV Store・拡張済み Columnar Store・型付き Stream Store の 3 系統のストレージ、`ACK`/`NAK`/`DEFER`/`TERM`、Schedule、名目型・リンク・共有テーブル、名前付きパラメータと動的 SQL、およびテナントの遮断がそろっていること）。
+* **並行できる Milestone：** [Milestone 29](#milestone-29認証と権限)、[Milestone 30](#milestone-30外部の-jwt)、[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)（前提完了後）。
+
+**作るもの**
+
+* 書き込みを断る閾値と、その間の振る舞い（[ディスクの空きと書き込みの失敗](design/operations.ja.md#ディスクの空きと書き込みの失敗)）。容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、Append-Only テーブルの `TTL` 削除）、`UNFENCE TENANT` と `PURGE TENANT` を伴う `FENCE TENANT`、および `ACK` / `NAK` / `DEFER` / `TERM` の受け入れと、Schedule の発行待ちを含む。
 * 消したデータが、WAL とデータディレクトリ（KV Store・Columnar Store・Stream Store のすべてのファイル）から消えるまでの上限（[消したデータが残る時間](design/operations.ja.md#消したデータが残る時間)）。この時点にある、データを消す文で確かめる。データを消す文が増える Milestone で、広げる。
 
 **後に回すもの**
 
-* 通常テーブルの行の `TTL`（`DISK_FULL` 中に進行）と列の `TTL`（`DISK_FULL` 中に待機）の振る舞い（[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）。
+* 通常テーブルの行の `TTL`（`DISK_FULL` 中に進行）と列の `TTL`（`DISK_FULL` 中に待機）の振る舞い（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。
 
 **完了の条件**
 
@@ -1224,12 +1303,12 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 消したデータにだけ現れるバイト列が、上限の時間の後に、WAL とデータディレクトリのどのファイル（KV・`.cpart`・`.seg`）にも現れない（SE-8、CL-4）。時計の注入で確かめる。上限の前にプロセスを止めて起動し直した場合と、書き込みのないサーバーでも確かめる。
 * 場面：負荷の途中で、閾値を下回る。断っている間の、容量を空ける操作と `ACK` / `NAK` / `DEFER` / `TERM`。ディスクの空きの不足で Schedule が発行を待つ。再開の直後の、プロセスの強制終了。
 
-### Milestone 26：バックアップと復元
+### Milestone 28：バックアップと復元
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 25](#milestone-25ディスクの空き) の完了（3 つの Store のディスク空き制御と物理消去上限）。
-* **並行できる Milestone：** [Milestone 27](#milestone-27認証と権限)、[Milestone 28](#milestone-28外部の-jwt)、[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)（前提完了後）。特に `BackupStore`（S3 / `file://`）と `osmia restore` は認証・権限層と独立しているため並行しやすい。
+* **開始の前提：** [Milestone 27](#milestone-27ディスクの空き) の完了（3 つの Store のディスク空き制御と物理消去上限）。
+* **並行できる Milestone：** [Milestone 29](#milestone-29認証と権限)、[Milestone 30](#milestone-30外部の-jwt)、[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)（前提完了後）。特に `BackupStore`（S3 / `file://`）と `osmia restore` は認証・権限層と独立しているため並行しやすい。
 
 **作るもの**
 
@@ -1239,8 +1318,8 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **後に回すもの**
 
-* 文の統計とテナントの統計が復元後も残ることの検証（[Milestone 29](#milestone-29実行中のクエリと文の統計)）。
-* 復元した DB で未完了の DML ジョブが一時停止状態で始まる規則（[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）。
+* 文の統計とテナントの統計が復元後も残ることの検証（[Milestone 31](#milestone-31実行中のクエリと文の統計)）。
+* 復元した DB で未完了の DML ジョブが一時停止状態で始まる規則（[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。
 
 **完了の条件**
 
@@ -1257,12 +1336,12 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 `localhost` の外で待ち受けられるようにし、これまでに作った全オブジェクトと文の権限・監査を 1 度でそろえる。これ以後の Milestone は、足した文とオブジェクトについて、権限の規則まで確かめる。
 
-### Milestone 27：認証と権限
+### Milestone 29：認証と権限
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 21](#milestone-21名目型複合リンク共有テーブル)、[Milestone 22](#milestone-22型付き-stream-と即時-alter-stream)、[Milestone 23](#milestone-23append-only-テーブルの拡張と分析クエリ)、[Milestone 24](#milestone-24名前付きパラメータと動的-sql) の完了（名目型・通常テーブル・`LINK`・`SHARED`・Append-Only テーブル（`PURGE SUBJECT` を含む）・オンライン `ALTER TABLE`・型付き Stream とオンライン `ALTER STREAM`・Consumer・DLQ・`SEEK`・Schedule・`Control` RPC、および名前付きパラメータと動的 SQL がそろっていること）。
-* **並行できる Milestone：** [Milestone 25](#milestone-25ディスクの空き)、[Milestone 26](#milestone-26バックアップと復元)（永続性の運用）。
+* **開始の前提：** [Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)〜[Milestone 26](#milestone-26テナントの遮断と自動採番の設定) の完了（名目型・通常テーブル・`LINK`・`SHARED`・Append-Only テーブル（`PURGE SUBJECT` を含む）・オンライン `ALTER TABLE`・型付き Stream とオンライン `ALTER STREAM`・Consumer・`DEFER`・DLQ・`DeadLetterMutation`・`SEEK`・Schedule・`Control` RPC、名前付きパラメータと動的 SQL、およびテナントの遮断と自動採番の設定がそろっていること）。
+* **並行できる Milestone：** [Milestone 27](#milestone-27ディスクの空き)、[Milestone 28](#milestone-28バックアップと復元)（永続性の運用）。
 
 **作るもの**
 
@@ -1274,13 +1353,13 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 監査（[監査](design/errors-and-logs.ja.md#監査)）。
 * リモート操作コマンドの、`--token`、`--tls-ca`、`--insecure`（[リモート操作コマンド共通](design/cli.ja.md#リモート操作コマンド共通)）。
 * `osmia ready`（[`osmia ready`](design/cli.ja.md#osmia-ready)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
-* これまでに作ったすべての文と RPC（名目型、通常テーブル、`LINK`、`SHARED` テーブル、Append-Only テーブル、オンライン `ALTER TABLE`、型付き Stream とオンライン `ALTER STREAM`、Consumer、Schedule、`Consume`、`Settle`、`Control`）の、権限と監査。
+* これまでに作ったすべての文と RPC（名目型、通常テーブル、`LINK`、`SHARED` テーブル、Append-Only テーブル、オンライン `ALTER TABLE`、型付き Stream とオンライン `ALTER STREAM`、Consumer、`DEFER`、`DeadLetterMutation`、Schedule、`FENCE TENANT`、`UNFENCE TENANT`、`SET AUTO_INCREMENT`、`Consume`、`Settle`、`Control`）の、権限と監査。
 
 **後に回すもの**
 
-* JWT と、テナントに縛られた JWT の規則（[Milestone 28](#milestone-28外部の-jwt)）。
-* `system.queries`・`KILL QUERY`・文の統計・テナントの統計の権限と閲覧範囲（[Milestone 29](#milestone-29実行中のクエリと文の統計)）。
-* ジョブの権限と `system.jobs` の閲覧範囲（[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)、[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)）。
+* JWT と、テナントに縛られた JWT の規則（[Milestone 30](#milestone-30外部の-jwt)）。
+* `system.queries`・`KILL QUERY`・文の統計・テナントの統計の権限と閲覧範囲（[Milestone 31](#milestone-31実行中のクエリと文の統計)）。
+* ジョブの権限と `system.jobs` の閲覧範囲（[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)、[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)）。
 
 **完了の条件**
 
@@ -1292,12 +1371,12 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * `localhost` 以外で待ち受けるときの起動の条件、`--insecure` と `--tls-cert`・`--tls-key`・`--raft-ca` の排他、および TLS 有効時・平文時の両方で 1 つの `--listen` ポートが gRPC（HTTP/2）と HTTP/JSON・`/metrics`・`/healthz`・`/readyz`（HTTP/1.1 と HTTP/2）を受け付けることを確かめる。
 * `osmia ready` が、起動中（`503`）と停止中のサーバーに対して終了コード `1` を返し、準備完了したサーバー（認証有効の構成と TLS 構成を含む）に対して認証なしで終了コード `0` を返すこと、`--token`（`OSMIA_TOKEN`）を指定してもリクエストにトークンの値を送らないこと、および `--tenant`（`OSMIA_TENANT`）と `--tls-ca`・`--insecure` の同時指定を終了コード `3` で断ることを確かめる。
 
-### Milestone 28：外部の JWT
+### Milestone 30：外部の JWT
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 27](#milestone-27認証と権限) の完了（認証基盤、ロール・権限、TN-3、および [Milestone 16](#milestone-16stream-と-emit) の DDL 設定項目の書き方）。
-* **並行できる Milestone：** [Milestone 25](#milestone-25ディスクの空き)、[Milestone 26](#milestone-26バックアップと復元)、[Milestone 29](#milestone-29実行中のクエリと文の統計)〜[Milestone 32](#milestone-32マイグレーション)、[Milestone 34](#milestone-34公式-sdk)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。外部 JWT / JWKS 検証は独立した枝であり、後続のほぼすべての Milestone と並行して進められる。
+* **開始の前提：** [Milestone 29](#milestone-29認証と権限) の完了（認証基盤、ロール・権限、TN-3、および [Milestone 16](#milestone-16stream-と-emit) の DDL 設定項目の書き方）。
+* **並行できる Milestone：** [Milestone 27](#milestone-27ディスクの空き)、[Milestone 28](#milestone-28バックアップと復元)、[Milestone 31](#milestone-31実行中のクエリと文の統計)〜[Milestone 34](#milestone-34マイグレーション)、[Milestone 36](#milestone-36公式-sdk)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。外部 JWT / JWKS 検証は独立した枝であり、後続のほぼすべての Milestone と並行して進められる。
 
 **作るもの**
 
@@ -1311,12 +1390,12 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 検証ハーネスに、公開鍵の取得先の障害を加える。
 * 権限の総当たりと、TN-3 の照合に、テナントに縛られた JWT を加える。
 
-### Milestone 29：実行中のクエリと文の統計
+### Milestone 31：実行中のクエリと文の統計
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)（`Control` RPC）、[Milestone 26](#milestone-26バックアップと復元)（復元後の統計保持の確認）、[Milestone 27](#milestone-27認証と権限)（システムビューと `Control` の権限・閲覧範囲）の完了。
-* **並行できる Milestone：** [Milestone 28](#milestone-28外部の-jwt)、[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)〜[Milestone 32](#milestone-32マイグレーション)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。
+* **開始の前提：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)（`Control` RPC）、[Milestone 28](#milestone-28バックアップと復元)（復元後の統計保持の確認）、[Milestone 29](#milestone-29認証と権限)（システムビューと `Control` の権限・閲覧範囲）の完了。
+* **並行できる Milestone：** [Milestone 30](#milestone-30外部の-jwt)、[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)〜[Milestone 34](#milestone-34マイグレーション)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1338,12 +1417,12 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 動いている DB の既存データを止めずに変換・削除し、スキーマ宣言から安全にマイグレーションできるようにする。
 
-### Milestone 30：ジョブと、バックグラウンドの DDL
+### Milestone 32：ジョブと、バックグラウンドの DDL
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 15](#milestone-15オンラインのスキーマ変更)（オンライン `ALTER TABLE`）、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)（`Control` RPC）、[Milestone 27](#milestone-27認証と権限)（権限と実行中 `REVOKE`、システムビューの閲覧範囲）の完了。永続性の運用（[Milestone 25](#milestone-25ディスクの空き)、[Milestone 26](#milestone-26バックアップと復元)）や [Milestone 28](#milestone-28外部の-jwt)・[Milestone 29](#milestone-29実行中のクエリと文の統計) の完了を待たずに開始できる。
-* **並行できる Milestone：** [Milestone 25](#milestone-25ディスクの空き)、[Milestone 26](#milestone-26バックアップと復元)、[Milestone 28](#milestone-28外部の-jwt)、[Milestone 29](#milestone-29実行中のクエリと文の統計)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。
+* **開始の前提：** [Milestone 15](#milestone-15オンラインのスキーマ変更)（オンライン `ALTER TABLE`）、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)（`Control` RPC）、[Milestone 29](#milestone-29認証と権限)（権限と実行中 `REVOKE`、システムビューの閲覧範囲）の完了。永続性の運用（[Milestone 27](#milestone-27ディスクの空き)、[Milestone 28](#milestone-28バックアップと復元)）や [Milestone 30](#milestone-30外部の-jwt)・[Milestone 31](#milestone-31実行中のクエリと文の統計) の完了を待たずに開始できる。
+* **並行できる Milestone：** [Milestone 27](#milestone-27ディスクの空き)、[Milestone 28](#milestone-28バックアップと復元)、[Milestone 30](#milestone-30外部の-jwt)、[Milestone 31](#milestone-31実行中のクエリと文の統計)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1361,12 +1440,12 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 見えないジョブを名指しした場合のエラーが、ない場合のエラーと同じである。
 * 場面：ジョブの途中での、プロセスの強制終了。ジョブの間の、並行の書き込み。既存の行の違反による失敗。ジョブの強制終了（`KILL JOB`）と、ジョブの完了の競り合い。一時停止と再開。ジョブを動かすロールの権限の取り消し。
 
-### Milestone 31：DML のジョブと通常テーブルの TTL
+### Milestone 33：DML のジョブと通常テーブルの TTL
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 25](#milestone-25ディスクの空き)（`DISK_FULL` 中の行 TTL 継続・列 TTL 待機）、[Milestone 26](#milestone-26バックアップと復元)（復元した DB での未完了ジョブの一時停止）、[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl)（ジョブ基盤）の完了。
-* **並行できる Milestone：** [Milestone 28](#milestone-28外部の-jwt)、[Milestone 29](#milestone-29実行中のクエリと文の統計)、[Milestone 34](#milestone-34公式-sdk)（前提完了後）、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。
+* **開始の前提：** [Milestone 27](#milestone-27ディスクの空き)（`DISK_FULL` 中の行 TTL 継続・列 TTL 待機）、[Milestone 28](#milestone-28バックアップと復元)（復元した DB での未完了ジョブの一時停止）、[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl)（ジョブ基盤）の完了。
+* **並行できる Milestone：** [Milestone 30](#milestone-30外部の-jwt)、[Milestone 31](#milestone-31実行中のクエリと文の統計)、[Milestone 36](#milestone-36公式-sdk)（前提完了後）、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1383,12 +1462,12 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 仮想時計を進めて、通常テーブルの行の TTL による削除（`LINK` DAG の子→親順削除、および同一チャンク内で同時に期限切れになった自己参照木の親子が不要なスキップ警告なしに削除されることを含む）と列の TTL による上書き（生成列の再計算、索引・ユニーク制約・リンク自動索引の更新、すでに置換値と一致する行を再書き換えしないこと、`NULL` 期限が期限切れにならないこと）を確かめる。
 * 場面：塊の途中での、プロセスの強制終了。ジョブと並行の、行の追加、削除、書き換え。塊の制約の違反による失敗と、再開。一時停止と、塊の確定の競り合い。未完了のジョブがある時点への復元。テナント ID を指定したジョブ、非テナントのジョブ、および全テナント横断のジョブ（単一テナント枠との排他、失敗時の `failed_tenant` と再開、途中の新規テナント追加と `PURGE TENANT`、`FENCE TENANT` 中のテナントでの `TENANT_FENCED` 停止と解除後の再開、`SHARED` テーブル参照の競合やり直しを含む）。`FENCE TENANT` 中のテナントの行をバックグラウンド TTL がスキップ警告なしに保留し、`UNFENCE TENANT` 後に処理すること。行の TTL がリンク（`DEPENDENTS_EXIST`）でスキップされ、リンク削除後に回収されること。列の TTL が複数列 `CHECK` または生成列 `UNIQUE` でスキップされ、指標と警告ログに出ること。`DISK_FULL` 中に行の TTL による削除が進み、列の TTL による上書きが待機すること。
 
-### Milestone 32：マイグレーション
+### Milestone 34：マイグレーション
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl) の完了（推移的に、スキーマ宣言の対象となる名目型・通常テーブル・Append-Only テーブル・Stream・Consumer・Schedule・ロール・権限・オンラインとバックグラウンドの DDL・TTL がすべてそろっていること）。
-* **並行できる Milestone：** [Milestone 28](#milestone-28外部の-jwt)、[Milestone 29](#milestone-29実行中のクエリと文の統計)、[Milestone 34](#milestone-34公式-sdk)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。
+* **開始の前提：** [Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl) の完了（推移的に、スキーマ宣言の対象となる名目型・通常テーブル・Append-Only テーブル・Stream・Consumer・Schedule・ロール・権限・オンラインとバックグラウンドの DDL・TTL がすべてそろっていること）。
+* **並行できる Milestone：** [Milestone 30](#milestone-30外部の-jwt)、[Milestone 31](#milestone-31実行中のクエリと文の統計)、[Milestone 36](#milestone-36公式-sdk)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1399,7 +1478,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **後に回すもの**
 
-* CLI の版と、サーバーの版が違う場合の規則（[Milestone 33](#milestone-33バージョンとアップグレード)）。
+* CLI の版と、サーバーの版が違う場合の規則（[Milestone 35](#milestone-35バージョンとアップグレード)）。
 
 **完了の条件**
 
@@ -1412,14 +1491,14 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 ## 段階 7：アップグレードと SDK
 
-リリースを出せるようにする。[Milestone 33](#milestone-33バージョンとアップグレード)、[Milestone 34](#milestone-34公式-sdk)、および前提完了後の [Milestone 35](#milestone-35静的クエリ検証と型付きコード生成) は並行して進められる。
+リリースを出せるようにする。[Milestone 35](#milestone-35バージョンとアップグレード)、[Milestone 36](#milestone-36公式-sdk)、および前提完了後の [Milestone 37](#milestone-37静的クエリ検証と型付きコード生成) は並行して進められる。
 
-### Milestone 33：バージョンとアップグレード
+### Milestone 35：バージョンとアップグレード
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 26](#milestone-26バックアップと復元)、[Milestone 28](#milestone-28外部の-jwt)、[Milestone 29](#milestone-29実行中のクエリと文の統計)、[Milestone 32](#milestone-32マイグレーション) の完了（単一ノードのすべてのディスク上フォーマット、カタログ、チェックポイント、マイグレーション CLI がそろっていること）。
-* **並行できる Milestone：** [Milestone 34](#milestone-34公式-sdk)、[Milestone 35](#milestone-35静的クエリ検証と型付きコード生成)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。
+* **開始の前提：** [Milestone 28](#milestone-28バックアップと復元)、[Milestone 30](#milestone-30外部の-jwt)、[Milestone 31](#milestone-31実行中のクエリと文の統計)、[Milestone 34](#milestone-34マイグレーション) の完了（単一ノードのすべてのディスク上フォーマット、カタログ、チェックポイント、マイグレーション CLI がそろっていること）。
+* **並行できる Milestone：** [Milestone 36](#milestone-36公式-sdk)、[Milestone 37](#milestone-37静的クエリ検証と型付きコード生成)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1427,6 +1506,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * アップグレードの手順（[アップグレード](design/operations.ja.md#アップグレード)）。`osmia status`、`osmia upgrade-check`、`osmia finalize` を含む。
 * 組み込みのデータの版の規則（[組み込みのデータ](design/operations.ja.md#組み込みのデータ)）。
 * [互換性の検査](#互換性の検査)。
+* 公式コンテナイメージ。固定の `HEALTHCHECK` は埋め込まない（[エンドポイントと認証](design/operations.ja.md#エンドポイントと認証)）。
 
 **完了の条件**
 
@@ -1436,31 +1516,31 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * `osmia upgrade-check` が、データを変えない。
 * 互換性の検査が、約束の対象の一覧を記録する。
 
-### Milestone 34：公式 SDK
+### Milestone 36：公式 SDK
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 27](#milestone-27認証と権限)、[Milestone 29](#milestone-29実行中のクエリと文の統計)、[Milestone 30](#milestone-30ジョブとバックグラウンドの-ddl) の完了（推移的に [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ) の `AppendBatch`、[Milestone 18](#milestone-18consumer-の配信と決着)〜[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)・[Milestone 22](#milestone-22型付き-stream-と即時-alter-stream) の型付き `Consume`/`Settle`/`Control`、認証、`tag`、ジョブ待機がそろっていること）。
-* **並行できる Milestone：** [Milestone 28](#milestone-28外部の-jwt)、[Milestone 31](#milestone-31dml-のジョブと通常テーブルの-ttl)、[Milestone 32](#milestone-32マイグレーション)、[Milestone 33](#milestone-33バージョンとアップグレード)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。`sdk/go` と `spec/sdk-contract/` はサーバー本体とディレクトリが分離しているため並行しやすい。全 CLI を含む横断の `reason` 一致は [Milestone 33](#milestone-33バージョンとアップグレード) 完了後に合流して最終確認する。
+* **開始の前提：** [Milestone 29](#milestone-29認証と権限)、[Milestone 31](#milestone-31実行中のクエリと文の統計)、[Milestone 32](#milestone-32ジョブとバックグラウンドの-ddl) の完了（推移的に [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ) の `AppendBatch`、[Milestone 18](#milestone-18consumer-の配信と決着)〜[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)・[Milestone 23](#milestone-23型付き-stream-と即時-alter-stream) の型付き `Consume`/`Settle`/`Control`、認証、`tag`、ジョブ待機がそろっていること）。
+* **並行できる Milestone：** [Milestone 30](#milestone-30外部の-jwt)、[Milestone 33](#milestone-33dml-のジョブと通常テーブルの-ttl)、[Milestone 34](#milestone-34マイグレーション)、[Milestone 35](#milestone-35バージョンとアップグレード)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。`sdk/go` と `spec/sdk-contract/` はサーバー本体とディレクトリが分離しているため並行しやすい。全 CLI を含む横断の `reason` 一致は [Milestone 35](#milestone-35バージョンとアップグレード) 完了後に合流して最終確認する。
 
 **作るもの**
 
-* 公式 SDK（[公式 SDK の契約](design/sdk.ja.md)）。3 値状態（未指定 / `NULL` / 値）の名前付きパラメータマップ、ページング API、構造化 `AppendBatch`・`EmitMutation` 送信、ジョブ完了待機ヘルパー、列名照合と未知の追加列読み飛ばしによる前方互換な型付き `Consume` 復号、Consumer 自動再接続を含む（`osmia query check` の正規 JSON IR を入力とする型付きコード生成器は [Milestone 35](#milestone-35静的クエリ検証と型付きコード生成) で作る）。高可用性構成での再接続・`min_catalog_version` 伝播は、[Milestone 36](#milestone-36raft-による複製) で確かめる。
+* 公式 SDK（[公式 SDK の契約](design/sdk.ja.md)）。3 値状態（未指定 / `NULL` / 値）の名前付きパラメータマップ、ページング API、構造化 `AppendBatch`・`EmitMutation` 送信、ジョブ完了待機ヘルパー、列名照合と未知の追加列読み飛ばしによる前方互換な型付き `Consume` 復号、Consumer 自動再接続を含む（`osmia query check` の正規 JSON IR を入力とする型付きコード生成器は [Milestone 37](#milestone-37静的クエリ検証と型付きコード生成) で作る）。高可用性構成での再接続・`min_catalog_version` 伝播は、[Milestone 38](#milestone-38raft-による複製) で確かめる。
 * [SDK の契約テスト](#sdk-の契約テスト)。
 
 **完了の条件**
 
 * SDK の契約テストが通る。やり直す場合と、やり直さない場合を、エラーの表（[エラー](design/api.ja.md#エラー)）のすべての行について確かめる。
 * 検証ハーネスに、公式 SDK を使う負荷を加える。自動のやり直しと、自動の冪等キーの下で、TX-6 が成り立つ。
-* Consumer ランタイムを使うワーカーで、[Milestone 18](#milestone-18consumer-の配信と決着) および [Milestone 22](#milestone-22型付き-stream-と即時-alter-stream) の完了の条件が成り立つ。オンラインの `ALTER STREAM ... ADD COLUMN` 後も古い型のハンドラが列名照合で未知の追加列を読み飛ばして動き続けること、ハンドラ実行時間の上限のうちに処理が続いている間は期限切れによる再配信が起きず上限を超えた処理は延長が止まって再配信されること、および最終試行の失敗コールバックを登録した Consumer で DLQ 移行直前の試行失敗と `TERM` に対してコールバックが呼ばれ補償書き込みと決着が同じトランザクションで確定することを確かめる。
+* Consumer ランタイムを使うワーカーで、[Milestone 18](#milestone-18consumer-の配信と決着) および [Milestone 23](#milestone-23型付き-stream-と即時-alter-stream) の完了の条件が成り立つ。オンラインの `ALTER STREAM ... ADD COLUMN` 後も古い型のハンドラが列名照合で未知の追加列を読み飛ばして動き続けること、ハンドラ実行時間の上限のうちに処理が続いている間は期限切れによる再配信が起きず上限を超えた処理は延長が止まって再配信されること、および最終試行の失敗コールバックを登録した Consumer で DLQ 移行直前の試行失敗と `TERM` に対してコールバックが呼ばれ補償書き込みと決着が同じトランザクションで確定することを確かめる。
 * 同じ失敗が、gRPC、HTTP/JSON、公式 SDK、CLI で、同じ `reason` に見える（[どの入り口でも同じに見せる](design/errors-and-logs.ja.md#どの入り口でも同じに見せる)）。
 
-### Milestone 35：静的クエリ検証と型付きコード生成
+### Milestone 37：静的クエリ検証と型付きコード生成
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 28](#milestone-28外部の-jwt)、[Milestone 32](#milestone-32マイグレーション)、[Milestone 34](#milestone-34公式-sdk) の完了（推移的に [Milestone 24](#milestone-24名前付きパラメータと動的-sql) の名前付きパラメータ・`OPTIONAL`・`ORDER BY SWITCH`・`EXPLAIN.key_ordered`、[Milestone 27](#milestone-27認証と権限) のロール・権限、[Milestone 29](#milestone-29実行中のクエリと文の統計) の `tag` と `system.statement_stats`、インメモリのスキーマ宣言ローダ、および公式 SDK と SDK 契約テスト基盤がそろっていること）。
-* **並行できる Milestone：** [Milestone 33](#milestone-33バージョンとアップグレード)、[Milestone 36](#milestone-36raft-による複製)〜[Milestone 38](#milestone-38指標の履歴と-webui)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。変更先が `internal/cli/` と `sdk/go/` に閉じる独立した枝であり、高可用性構成の本線を待たせずに進められる。
+* **開始の前提：** [Milestone 30](#milestone-30外部の-jwt)、[Milestone 34](#milestone-34マイグレーション)、[Milestone 36](#milestone-36公式-sdk) の完了（推移的に [Milestone 25](#milestone-25名前付きパラメータと動的-sql) の名前付きパラメータ・`OPTIONAL`・`ORDER BY SWITCH`・`EXPLAIN.key_ordered`、[Milestone 29](#milestone-29認証と権限) のロール・権限、[Milestone 31](#milestone-31実行中のクエリと文の統計) の `tag` と `system.statement_stats`、インメモリのスキーマ宣言ローダ、および公式 SDK と SDK 契約テスト基盤がそろっていること）。
+* **並行できる Milestone：** [Milestone 35](#milestone-35バージョンとアップグレード)、[Milestone 38](#milestone-38raft-による複製)〜[Milestone 40](#milestone-40指標の履歴と-webui)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。変更先が `internal/cli/` と `sdk/go/` に閉じる独立した枝であり、高可用性構成の本線を待たせずに進められる。
 
 **作るもの**
 
@@ -1477,16 +1557,16 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数ノード間でリーダー分散・フォロワー読み取り・シャード移動と分割を行えるようにする。
 
-### Milestone 36：Raft による複製
+### Milestone 38：Raft による複製
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 33](#milestone-33バージョンとアップグレード)、[Milestone 34](#milestone-34公式-sdk) の完了（単一ノードのすべての機能、アップグレード、公式 SDK がそろっていること）。
-* **並行できる Milestone：** [Milestone 35](#milestone-35静的クエリ検証と型付きコード生成)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)（本線はこれ以後直列に進める）。
+* **開始の前提：** [Milestone 35](#milestone-35バージョンとアップグレード)、[Milestone 36](#milestone-36公式-sdk) の完了（単一ノードのすべての機能、アップグレード、公式 SDK がそろっていること）。
+* **並行できる Milestone：** [Milestone 37](#milestone-37静的クエリ検証と型付きコード生成)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)（本線はこれ以後直列に進める）。
 
 **作るもの**
 
-* Meta Raft と各 Data Shard の Multi-Raft Journal、およびノード共有 CommitLog 上での複数 Raft グループ同時運用（[責務と、その境界](design/architecture.ja.md#責務とその境界)、[バックアップ・復旧・チェックポイント統一](design/architecture.ja.md#バックアップ復旧チェックポイント統一)）。
+* Meta Raft と各 Data Shard の Multi-Raft Journal（[Milestone 22](#milestone-22journal-の約束の確定) で確定した Journal の約束を守る）、およびノード共有 CommitLog 上での複数 Raft グループ同時運用（[責務と、その境界](design/architecture.ja.md#責務とその境界)、[バックアップ・復旧・チェックポイント統一](design/architecture.ja.md#バックアップ復旧チェックポイント統一)）。
 * 耐えられる障害（[耐えられる障害](design/high-availability.ja.md#耐えられる障害)）。
 * 起動と、ノードの間の通信（[起動と通信](design/high-availability.ja.md#起動と通信)）。
 * クライアントからの接続、API / Router 層による透過プロキシ、リーダーの交代（[クライアントからの接続](design/high-availability.ja.md#クライアントからの接続)、[リーダーが替わるとき](design/high-availability.ja.md#リーダーが替わるとき)）。
@@ -1504,15 +1584,15 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 * 複数ノードにシャードリーダーを分散させたとき、異なるシャード宛ての書き込みスループットがノード数とともに増える。
 * フォロワー／Read-only Learner 上の Append-Only テーブル集計 `Query` が線形化可能性（TX-4）を守りつつ実行でき、文の統計とテナントの統計が担当シャードのリーダーへ二重計上なく合算される。
 * 成功を返したコミットが、そのシャードの過半数のレプリカに残っている。リーダーでなくなったノードが古い状態を返さない（TX-4）。
-* `--raft-advertise`・`--raft-peers`（および [Milestone 37](#milestone-37メンバー変更と復旧) の `ALTER CLUSTER ADD NODE`）に DNS 名を指定してノード間通信（mTLS を含む）ができ、再接続時に変更後の IP アドレスへ解決されること、未指定アドレス（`0.0.0.0`・`::`）の告知を終了コード `3` で断ること、および空のデータディレクトリに `--raft-peers` を残して既存クラスタへ接続したノードが新クラスタを作らず終了コード `3` で止まり、既存クラスタ側も空データの同一 `--node-id` を断ることを確かめる。
+* `--raft-advertise`・`--raft-peers`（および [Milestone 39](#milestone-39メンバー変更と復旧) の `ALTER CLUSTER ADD NODE`）に DNS 名を指定してノード間通信（mTLS を含む）ができ、再接続時に変更後の IP アドレスへ解決されること、未指定アドレス（`0.0.0.0`・`::`）の告知を終了コード `3` で断ること、および空のデータディレクトリに `--raft-peers` を残して既存クラスタへ接続したノードが新クラスタを作らず終了コード `3` で止まり、既存クラスタ側も空データの同一 `--node-id` を断ることを確かめる。
 * 場面：コミット途中のシャードリーダー停止。分断で少数側に残ったリーダー。遅れたフォロワーへのチェックポイント（KV・Stream・Columnar 含む）転送。DDL 完了直後の別ノード Data Shard への `INSERT`。別ノードの Shard 0 リーダーでの `SHARED` テーブル更新、Data Shard リーダーでの `SHARED` 参照付きテナント書き込みコミット、およびフォロワー／Read-only Learner での `SHARED` と Data Shard をまたぐ `Query` が重なるときの競合検証とスナップショット順序バリア（TX-3、TX-4）。ノードごとの時計のずれ。過半数が止まり、戻る。`SIGTERM` による複数シャードのリーダー移譲。
 
-### Milestone 37：メンバー変更と復旧
+### Milestone 39：メンバー変更と復旧
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 36](#milestone-36raft-による複製) の完了。
-* **並行できる Milestone：** [Milestone 35](#milestone-35静的クエリ検証と型付きコード生成)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。
+* **開始の前提：** [Milestone 38](#milestone-38raft-による複製) の完了。
+* **並行できる Milestone：** [Milestone 37](#milestone-37静的クエリ検証と型付きコード生成)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1535,12 +1615,12 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 
 外部の時系列データベースや可視化基盤を立てない環境でも状態を閲覧できる読み取り専用の WebUI と、日常の開発・調査で快適に SQL を扱える対話シェルを仕上げる。
 
-### Milestone 38：指標の履歴と WebUI
+### Milestone 40：指標の履歴と WebUI
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 37](#milestone-37メンバー変更と復旧) の完了（クラスタとシャードを含むすべてのシステムビュー、権限、ディスク空き制御、公式 SDK がそろっていること）。
-* **並行できる Milestone：** [Milestone 35](#milestone-35静的クエリ検証と型付きコード生成)、[Milestone 39](#milestone-39osmia-sql-の対話シェル)。
+* **開始の前提：** [Milestone 39](#milestone-39メンバー変更と復旧) の完了（クラスタとシャードを含むすべてのシステムビュー、権限、ディスク空き制御、公式 SDK がそろっていること）。
+* **並行できる Milestone：** [Milestone 37](#milestone-37静的クエリ検証と型付きコード生成)、[Milestone 41](#milestone-41osmia-sql-の対話シェル)。
 
 **作るもの**
 
@@ -1556,12 +1636,12 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 * `osmia ui` を `--listen 127.0.0.1:0 --format json` で起動し、認証・権限のないトークンと `--tenant` 指定を断ること、`GET` / `HEAD` 以外のメソッドと不一致の `Host` ヘッダおよび `Sec-Fetch-Site: cross-site` を断ること、応答に `--token` の値とテーブル・Stream・DLQ のデータの値が現れないこと、サーバー再起動からの回復、および `SIGTERM` で終了コード `0` で終了することを確かめる。
 * 検証ハーネスに、負荷の実行中の `system.node_metrics` の読み取りを加える。
 
-### Milestone 39：`osmia sql` の対話シェル
+### Milestone 41：`osmia sql` の対話シェル
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 27](#milestone-27認証と権限) の完了（すべてのオブジェクト、`Control` RPC、`--token`・TLS、およびシステムビューの閲覧範囲がそろっていること）。
-* **並行できる Milestone：** [Milestone 25](#milestone-25ディスクの空き)、[Milestone 26](#milestone-26バックアップと復元)、[Milestone 28](#milestone-28外部の-jwt)〜[Milestone 38](#milestone-38指標の履歴と-webui)。変更先が `internal/cli/` に閉じる独立した枝であり、本線のクリティカルパスを延ばさずに進められる。
+* **開始の前提：** [Milestone 29](#milestone-29認証と権限) の完了（すべてのオブジェクト、`Control` RPC、`--token`・TLS、およびシステムビューの閲覧範囲がそろっていること）。
+* **並行できる Milestone：** [Milestone 27](#milestone-27ディスクの空き)、[Milestone 28](#milestone-28バックアップと復元)、[Milestone 30](#milestone-30外部の-jwt)〜[Milestone 40](#milestone-40指標の履歴と-webui)。変更先が `internal/cli/` に閉じる独立した枝であり、本線のクリティカルパスを延ばさずに進められる。
 
 **作るもの**
 
@@ -1577,13 +1657,13 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 
 ## 段階 10：全体の検証
 
-### Milestone 40：全体の検証
+### Milestone 42：全体の検証
 
 すべての機能を、同時に動かして確かめる。新しい機能は、作らない。
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 35](#milestone-35静的クエリ検証と型付きコード生成)、[Milestone 38](#milestone-38指標の履歴と-webui)、および [Milestone 39](#milestone-39osmia-sql-の対話シェル) の完了（すべての機能の完了）。
+* **開始の前提：** [Milestone 37](#milestone-37静的クエリ検証と型付きコード生成)、[Milestone 40](#milestone-40指標の履歴と-webui)、および [Milestone 41](#milestone-41osmia-sql-の対話シェル) の完了（すべての機能の完了）。
 * **並行できる Milestone：** なし。
 
 **完了の条件**
@@ -1601,13 +1681,13 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 
 ## 段階 11：英語版
 
-### Milestone 41：設計文書の英語版
+### Milestone 43：設計文書の英語版
 
 設計文書の英語版を作る。仕様の正本が、日本語版から英語版に替わる（[文書の言語](README.ja.md#文書の言語)）。
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 40](#milestone-40全体の検証) の完了。
+* **開始の前提：** [Milestone 42](#milestone-42全体の検証) の完了。
 * **並行できる Milestone：** なし。
 
 **作るもの**
@@ -1617,7 +1697,7 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 **完了の条件**
 
 * 文書の検査が、日本語版と英語版の対応について通る。
-* [Milestone 40](#milestone-40全体の検証) の完了の条件が、通り続ける。
+* [Milestone 42](#milestone-42全体の検証) の完了の条件が、通り続ける。
 * メンテナーが、英語版を承認している。訳の中身は、自動では確かめられないためである。
 
 ## 将来の検討事項

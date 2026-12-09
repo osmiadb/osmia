@@ -114,9 +114,10 @@ issue には、7 つの種類がある。種類ごとに、ラベルが 1 つあ
 
 * Milestone を始めるとき、または密接につながる連続した Milestone 群をまとめて計画するときは、開いている後に回す issue をすべて見直す。
 * 後に回す issue の前提がいずれかの対象の Milestone の範囲に入っていたら、その issue をその Milestone に取り込む。`deferred` のラベルを外す。新しい種類のラベルと、その GitHub Milestone を付ける。新しい種類が `spec` か `bug` のときは、`accepted` のラベルも付ける。
+* 後に回す issue の前提が複数の Milestone にまたがるときは、そのうち最後に始める Milestone に取り込む。先に始める Milestone は、そのまま残す。
 * それ以外の後に回す issue は、そのまま残す。
 * GitHub Milestone のない、開いている `accepted` の提案・仕様・バグの issue を、すべて見直す。対象の Milestone のいずれかに取り込むか、まだ計画していない後の Milestone の作業なら後に回す issue に変えるか、閉じる条件をすでに満たしているなら閉じる。
-* [Milestone 40](docs/roadmap.ja.md#milestone-40全体の検証) の GitHub Milestone を閉じる前に、後に回す issue をすべて閉じるか、取り込む。その後は、開いた後に回す issue は 1 つもない。
+* [Milestone 42](docs/roadmap.ja.md#milestone-42全体の検証) の GitHub Milestone を閉じる前に、後に回す issue をすべて閉じるか、取り込む。その後は、開いた後に回す issue は 1 つもない。
 
 ### issue にしないもの
 

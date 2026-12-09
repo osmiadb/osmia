@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"fmt"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -198,4 +199,89 @@ func TestAdjudicatorSharedHistoryOCCAndUnifiedOrder(t *testing.T) {
 	if ans.Kind != Aborted || ans.Reason != BeforeFloor || !ans.SharedConflict || ans.LSN != 3 {
 		t.Fatalf("shared BeforeFloor = %+v, want Aborted(BeforeFloor, SharedConflict=true, LSN=3)", ans)
 	}
+}
+
+// sharedWrite returns the request that reads the SHARED key shared on the
+// snapshot of Shard 0 at sharedSnapshot, and writes key on the state at
+// snapshot.
+func sharedWrite(snapshot, sharedSnapshot logentry.LSN, shared, key string) Request {
+	req := write(snapshot, key)
+	req.SharedSnapshot, req.SharedReads = sharedSnapshot, points(shared)
+	return req
+}
+
+// SharedProposedLSN gives the LSN of the last entry whose SHARED reads passed
+// the check. While a commit whose SHARED reads passed the check has not
+// appended its entry yet, SharedProposedLSN waits for it. A commit without
+// SHARED reads, and a commit whose SHARED reads conflict, leave the LSN.
+func TestSharedProposedLSNWaitsForACommitWhoseSharedReadsPassedTheCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		shared := NewCommitHistory(0)
+		shared.Add(10, points("\x01s"))
+		j := newJournal(4)
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 4, SharedHistory: shared})
+		proposed := func(want logentry.LSN) {
+			t.Helper()
+			if lsn, err := a.SharedProposedLSN(t.Context()); err != nil || lsn != want {
+				t.Fatalf("SharedProposedLSN = %d, %v, want %d", lsn, err, want)
+			}
+		}
+		proposed(0)
+		if ans := commit(t, a, write(4, "\x01a")); ans.Kind != Committed || ans.LSN != 5 {
+			t.Fatalf("the commit without SHARED reads got %+v, want Committed at LSN 5", ans)
+		}
+		proposed(0)
+		if ans := commit(t, a, sharedWrite(5, 9, "\x01s", "\x01b")); ans.Kind != Aborted || !ans.SharedConflict {
+			t.Fatalf("the commit that read the SHARED key before the write at LSN 10 got %+v, want Aborted with SharedConflict", ans)
+		}
+		proposed(0)
+
+		// Each commit appends its entry while Append waits, so
+		// SharedProposedLSN must wait for the append.
+		commits := []struct {
+			name   string
+			commit func(req Request) (Answer, error)
+		}{
+			{"a commit", func(req Request) (Answer, error) { return a.Commit(t.Context(), req) }},
+			{"the commit of a run alone", func(req Request) (Answer, error) {
+				alone, err := a.Alone(t.Context())
+				if err != nil {
+					return Answer{}, err
+				}
+				req.Snapshot, req.Catalog = alone.LSN(), alone.LSN()
+				return alone.Commit(t.Context(), req)
+			}},
+		}
+		for i, c := range commits {
+			want := logentry.LSN(6 + i)
+			j.hold = make(chan struct{})
+			answers := make(chan Answer, 1)
+			go func() {
+				ans, err := c.commit(sharedWrite(want-1, 10, "\x01s", fmt.Sprintf("\x01c%d", i)))
+				if err != nil {
+					ans = Answer{Kind: Unknown, Err: err}
+				}
+				if ans.Kind == Committed {
+					a.Release(ans.LSN)
+				}
+				answers <- ans
+			}()
+			synctest.Wait()
+			lsns := make(chan logentry.LSN, 1)
+			go func() {
+				lsn, _ := a.SharedProposedLSN(t.Context())
+				lsns <- lsn
+			}()
+			synctest.Wait()
+			waited := len(lsns) == 0
+			close(j.hold)
+			lsn, ans := <-lsns, <-answers
+			if !waited {
+				t.Errorf("SharedProposedLSN returned while %s whose SHARED reads passed the check had not appended its entry", c.name)
+			}
+			if lsn != want || ans.Kind != Committed || ans.LSN != want {
+				t.Fatalf("%s got %+v, and SharedProposedLSN then gave %d, want Committed at LSN %d and %d", c.name, ans, lsn, want, want)
+			}
+		}
+	})
 }

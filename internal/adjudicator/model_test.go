@@ -56,6 +56,8 @@ type journal struct {
 	appendErr, waitErr error
 	// block makes WaitCommitted wait until its context ends.
 	block bool
+	// hold, when it is not nil, makes Append wait until it closes.
+	hold chan struct{}
 }
 
 func newJournal(last logentry.LSN) *journal {
@@ -63,6 +65,9 @@ func newJournal(last logentry.LSN) *journal {
 }
 
 func (j *journal) Append(ctx context.Context, data []byte) (logentry.LSN, error) {
+	if j.hold != nil {
+		<-j.hold
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := ctx.Err(); err != nil {

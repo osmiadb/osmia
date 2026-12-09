@@ -81,14 +81,16 @@ func prefixSpan(prefix []byte) Span {
 }
 
 // Tenant says which tenant a key is for: one tenant, or no tenant. The zero
-// value is NoTenant.
+// value is NoTenant. A Tenant holds the virtual bucket of its ID, so that
+// each key of the tenant does not hash the ID again.
 type Tenant struct {
-	id  string
-	set bool
+	id     string
+	set    bool
+	bucket uint16
 }
 
 // ForTenant returns the Tenant of the tenant ID id.
-func ForTenant(id string) Tenant { return Tenant{id: id, set: true} }
+func ForTenant(id string) Tenant { return Tenant{id: id, set: true, bucket: BucketOf(id)} }
 
 // NoTenant returns the Tenant of a key with no tenant: a key of a table
 // without a tenant column, or a key of data that belongs to no tenant.
@@ -136,7 +138,22 @@ func appendTenant(dst []byte, tenant Tenant) ([]byte, error) {
 	if !tenant.set {
 		return append(dst, noBucket[0], noBucket[1]), nil
 	}
-	return appendBucketedTenant(dst, tenant.id)
+	return appendBucketedTenant(dst, tenant)
+}
+
+// markKey returns prefix with mark after it, in a new slice.
+func markKey(prefix []byte, mark byte) []byte {
+	return append(prefix[:len(prefix):len(prefix)], mark)
+}
+
+// markSpan returns the range of the keys that have prefix and then a byte
+// from first up to end, which is not in the range. With end = first+1, it is
+// the range of the keys with first after prefix, for a first below 0xff.
+func markSpan(prefix []byte, first, end byte) Span {
+	buf := make([]byte, 0, 2*len(prefix)+2)
+	start := append(append(buf, prefix...), first)
+	stop := append(append(buf[len(start):len(start)], prefix...), end)
+	return Span{Start: start, End: stop}
 }
 
 // appendTableTenant appends the encoding of tenant for a kind whose key has a
@@ -146,13 +163,14 @@ func appendTableTenant(dst []byte, tenant Tenant) ([]byte, error) {
 	if !tenant.set {
 		return dst, nil
 	}
-	return appendBucketedTenant(dst, tenant.id)
+	return appendBucketedTenant(dst, tenant)
 }
 
-// appendBucketedTenant appends [2B bucket_id][tenant_id][0x00] to dst.
-func appendBucketedTenant(dst []byte, id string) ([]byte, error) {
-	dst = binary.BigEndian.AppendUint16(dst, BucketOf(id))
-	return keyenc.AppendTenantID(dst, id)
+// appendBucketedTenant appends [2B bucket_id][tenant_id][0x00] to dst for a
+// set tenant.
+func appendBucketedTenant(dst []byte, tenant Tenant) ([]byte, error) {
+	dst = binary.BigEndian.AppendUint16(dst, tenant.bucket)
+	return keyenc.AppendTenantID(dst, tenant.id)
 }
 
 // decodeTenant decodes a tenant part that appendTenant wrote at the start of
@@ -184,7 +202,7 @@ func decodeBucketedTenant(src []byte) (tenant Tenant, rest []byte, err error) {
 	if want := BucketOf(id); bucket != want {
 		return Tenant{}, nil, fmt.Errorf("decode a tenant ID: the bucket ID %d does not match the tenant bucket %d", bucket, want)
 	}
-	return ForTenant(id), rest, nil
+	return Tenant{id: id, set: true, bucket: bucket}, rest, nil
 }
 
 // bucketSpan returns the span of keys that begin with prefix followed by a

@@ -818,7 +818,7 @@ type runStream struct {
 type runTenant struct {
 	tenant     keyspace.Tenant
 	part       []byte
-	span       keyspace.Span
+	eventKeys  keyspace.StreamTenantKeys
 	statsKey   []byte
 	stats      keyspace.StreamTenantStats
 	has        bool
@@ -827,16 +827,11 @@ type runTenant struct {
 	// minPosDirty is true when the run deleted the event at the lowest
 	// position of the tenant, and finish moves the key of that position.
 	minPosDirty bool
-	// byVisible and bySeq are the visible events by visible_at and by
-	// sequence number, and schedByTime and schedBySeq the scheduled events
-	// by visible_at and by sequence number.
-	byVisible   *runWindow
-	bySeq       *runWindow
-	schedByTime *runWindow
-	schedBySeq  *runWindow
-	// unmatched holds the visible events of a 'WORKQUEUE' Stream that no
-	// Consumer took.
-	unmatched *runWindow
+	// windows are the ranges of the events of the tenant, by
+	// streamWindowKind. A decision reads few of them for most tenants that
+	// it touches, so each is made when the run first uses it (window), and
+	// nil before.
+	windows [numStreamWindowKinds]*runWindow
 	// keys are the keys of the range of the tenant that diff holds.
 	keys []string
 }
@@ -869,7 +864,7 @@ type windowOp struct {
 }
 
 func newRunWindow(span keyspace.Span) *runWindow {
-	return &runWindow{id: windowID(span), span: span, removed: map[string]bool{}}
+	return &runWindow{id: windowID(span), span: span}
 }
 
 // point returns the value of key in the state. ok is false when the run does
@@ -1009,6 +1004,9 @@ func (w *runWindow) remove(key []byte) {
 		w.ins = slices.Delete(w.ins, i, i+1)
 		return
 	}
+	if w.removed == nil {
+		w.removed = map[string]bool{}
+	}
 	w.removed[string(key)] = true
 }
 
@@ -1020,7 +1018,7 @@ func (w *runWindow) insert(key, value []byte) {
 
 func (w *runWindow) truncate() {
 	w.log = append(w.log, windowOp{truncate: true})
-	w.truncated, w.ins, w.removed = true, nil, map[string]bool{}
+	w.truncated, w.ins, w.removed = true, nil, nil
 }
 
 func compareEntry(e commitrequest.KeyValue, key []byte) int { return bytes.Compare(e.Key, key) }
@@ -1170,32 +1168,61 @@ func (r *streamRun) tenant(s *runStream, tenant keyspace.Tenant) (*runTenant, bo
 }
 
 func newRunTenant(stream uint64, tenant keyspace.Tenant, part []byte) (*runTenant, error) {
-	statsKey, err := keyspace.StreamTenantStatsKey(stream, tenant)
+	keys, err := keyspace.NewStreamTenantKeys(stream, tenant)
 	if err != nil {
 		return nil, err
 	}
-	t := &runTenant{tenant: tenant, part: part, statsKey: statsKey}
-	if t.span, err = keyspace.StreamEventSpan(stream, tenant.Scope()); err != nil {
-		return nil, err
-	}
-	for _, w := range []struct {
-		to   **runWindow
-		span func(uint64, keyspace.Tenant) (keyspace.Span, error)
-	}{
-		{&t.byVisible, keyspace.StreamByVisibleAtSpan},
-		{&t.bySeq, keyspace.StreamBySeqSpan},
-		{&t.schedByTime, keyspace.StreamSchedByTimeSpan},
-		{&t.schedBySeq, keyspace.StreamSchedBySeqSpan},
-		{&t.unmatched, keyspace.StreamUnmatchedSpan},
-	} {
-		span, err := w.span(stream, tenant)
-		if err != nil {
-			return nil, err
-		}
-		*w.to = newRunWindow(span)
-	}
-	return t, nil
+	return &runTenant{tenant: tenant, part: part, eventKeys: keys, statsKey: keys.StatsKey()}, nil
 }
+
+// streamWindowKind names a range of the events of a tenant.
+type streamWindowKind uint8
+
+const (
+	// byVisibleWindow and bySeqWindow are the visible events by visible_at
+	// and by sequence number, and schedByTimeWindow and schedBySeqWindow the
+	// scheduled events by visible_at and by sequence number.
+	byVisibleWindow streamWindowKind = iota
+	bySeqWindow
+	schedByTimeWindow
+	schedBySeqWindow
+	// unmatchedWindow holds the visible events of a 'WORKQUEUE' Stream that
+	// no Consumer took.
+	unmatchedWindow
+)
+
+// numStreamWindowKinds is the number of the kinds of streamWindowKind.
+const numStreamWindowKinds = int(unmatchedWindow) + 1
+
+// window returns the range k of t, and makes it when the run did not use
+// it before.
+func (t *runTenant) window(k streamWindowKind) *runWindow {
+	if w := t.windows[k]; w != nil {
+		return w
+	}
+	var span keyspace.Span
+	switch k {
+	case byVisibleWindow:
+		span = t.eventKeys.ByVisibleAtSpan()
+	case bySeqWindow:
+		span = t.eventKeys.BySeqSpan()
+	case schedByTimeWindow:
+		span = t.eventKeys.SchedByTimeSpan()
+	case schedBySeqWindow:
+		span = t.eventKeys.SchedBySeqSpan()
+	case unmatchedWindow:
+		span = t.eventKeys.UnmatchedSpan()
+	}
+	w := newRunWindow(span)
+	t.windows[k] = w
+	return w
+}
+
+func (t *runTenant) byVisible() *runWindow   { return t.window(byVisibleWindow) }
+func (t *runTenant) bySeq() *runWindow       { return t.window(bySeqWindow) }
+func (t *runTenant) schedByTime() *runWindow { return t.window(schedByTimeWindow) }
+func (t *runTenant) schedBySeq() *runWindow  { return t.window(schedBySeqWindow) }
+func (t *runTenant) unmatched() *runWindow   { return t.window(unmatchedWindow) }
 
 // The keys of t, a tenant of s, among the oldest visible events, the next
 // scheduled events, and the lowest positions of the tenants of s.
@@ -1302,7 +1329,7 @@ func (r *streamRun) partTenant(s *runStream, part []byte) (*runTenant, bool) {
 // state of each Consumer of s that is not in its DLQ. It returns false when
 // the run does not have what it needs.
 func (r *streamRun) removeOldest(s *runStream, t *runTenant) bool {
-	kv, found, ok := r.first(t.byVisible)
+	kv, found, ok := r.first(t.byVisible())
 	if !ok {
 		return false
 	}
@@ -1364,8 +1391,8 @@ func (r *streamRun) removeVisible(s *runStream, t *runTenant, ev keyspace.Consum
 		r.err = err
 		return false
 	}
-	t.byVisible.remove(byVisible)
-	t.bySeq.remove(bySeq)
+	t.byVisible().remove(byVisible)
+	t.bySeq().remove(bySeq)
 	r.delEvent(t, byVisible)
 	r.delEvent(t, bySeq)
 	r.delEvent(t, byEmitted)
@@ -1385,7 +1412,7 @@ func (r *streamRun) removeVisible(s *runStream, t *runTenant, ev keyspace.Consum
 	if oldest {
 		t.stats.OldestVisibleAt, t.stats.OldestVisibleSeq = 0, 0
 		if t.stats.VisibleCount > 0 {
-			next, found, ok := r.first(t.byVisible)
+			next, found, ok := r.first(t.byVisible())
 			if !ok {
 				return false
 			}
@@ -1497,8 +1524,8 @@ func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev keysp
 	r.delEvent(t, byTime)
 	r.delEvent(t, bySeq)
 	r.delEvent(t, byEmitted)
-	t.schedByTime.remove(byTime)
-	t.schedBySeq.remove(bySeq)
+	t.schedByTime().remove(byTime)
+	t.schedBySeq().remove(bySeq)
 	s.shard.ScheduledCount--
 	s.shard.ScheduledBytes -= size
 	s.shardDirty = true
@@ -1513,7 +1540,7 @@ func (r *streamRun) unschedule(s *runStream, t *runTenant, id [16]byte, ev keysp
 	if !next || t.stats.ScheduledCount == 0 {
 		return true
 	}
-	kv, found, ok := r.first(t.schedByTime)
+	kv, found, ok := r.first(t.schedByTime())
 	if !ok {
 		return false
 	}
@@ -1583,7 +1610,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 		r.err = fmt.Errorf("stream %d has a next scheduled event of a tenant that the counts of the tenant do not name", s.id)
 		return false, false
 	}
-	first, found, ok := r.first(t.schedByTime)
+	first, found, ok := r.first(t.schedByTime())
 	if !ok {
 		return false, false
 	}
@@ -1653,7 +1680,7 @@ func (r *streamRun) prefetchPromotion(s *runStream, n int) {
 		if !found {
 			continue
 		}
-		for _, e := range t.schedByTime.peek(n) {
+		for _, e := range t.schedByTime().peek(n) {
 			_, _, eat, _, err := keyspace.DecodeStreamSchedByTimeKey(e.Key)
 			if err != nil || !r.due(eat) {
 				break
@@ -1694,8 +1721,8 @@ func (r *streamRun) addVisible(s *runStream, t *runTenant, seq uint64, visibleAt
 	r.putEvent(t, bySeq, seqValue)
 	r.putEvent(t, byEmitted, keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ev.StreamEventRef, VisibleAt: visibleAt}))
 	r.putEvent(t, byVisible, visibleValue)
-	t.bySeq.insert(bySeq, seqValue)
-	t.byVisible.insert(byVisible, visibleValue)
+	t.bySeq().insert(bySeq, seqValue)
+	t.byVisible().insert(byVisible, visibleValue)
 	size := uint64(ev.Size)
 	s.shard.VisibleCount++
 	s.shard.VisibleBytes += size
@@ -1750,8 +1777,8 @@ func (r *streamRun) addScheduled(s *runStream, t *runTenant, id [16]byte, ev key
 	r.putEvent(t, byTime, idValue)
 	r.putEvent(t, bySeq, idValue)
 	r.putEvent(t, byEmitted, idValue)
-	t.schedByTime.insert(byTime, idValue)
-	t.schedBySeq.insert(bySeq, idValue)
+	t.schedByTime().insert(byTime, idValue)
+	t.schedBySeq().insert(bySeq, idValue)
 	size := uint64(ev.Size)
 	s.shard.ScheduledCount++
 	s.shard.ScheduledBytes += size
@@ -2053,12 +2080,13 @@ func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepC
 		delete(r.diff, k)
 	}
 	t.keys = nil
-	for _, w := range []*runWindow{t.byVisible, t.bySeq, t.schedByTime, t.schedBySeq, t.unmatched} {
+	for _, w := range []*runWindow{t.byVisible(), t.bySeq(), t.schedByTime(), t.schedBySeq(), t.unmatched()} {
 		w.truncate()
 	}
 	t.has, t.minPosDirty, t.stats, t.statsDirty = false, false, keyspace.StreamTenantStats{}, true
-	r.truncated = append(r.truncated, t.span)
-	r.writes = append(r.writes, commitrequest.Range{Lower: t.span.Start, Upper: t.span.End})
+	span := t.eventKeys.Span()
+	r.truncated = append(r.truncated, span)
+	r.writes = append(r.writes, commitrequest.Range{Lower: span.Start, Upper: span.End})
 }
 
 // finish moves the key of each tenant whose event at its lowest position
@@ -2094,7 +2122,7 @@ func (r *streamRun) finish() bool {
 func (r *streamRun) lowestPos(s *runStream, t *runTenant) (uint64, bool) {
 	pos := uint64(math.MaxUint64)
 	if t.stats.VisibleCount > 0 {
-		kv, found, ok := r.first(t.bySeq)
+		kv, found, ok := r.first(t.bySeq())
 		if !ok {
 			return 0, false
 		}
@@ -2110,7 +2138,7 @@ func (r *streamRun) lowestPos(s *runStream, t *runTenant) (uint64, bool) {
 		pos = v.Pos
 	}
 	if t.stats.ScheduledCount > 0 {
-		kv, found, ok := r.first(t.schedBySeq)
+		kv, found, ok := r.first(t.schedBySeq())
 		if !ok {
 			return 0, false
 		}
@@ -2390,8 +2418,10 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 				}
 				c.putLocked(&streamItem{id: pointID(t.statsKey), key: t.statsKey, value: v, lsn: lsn})
 			}
-			for _, w := range []*runWindow{t.byVisible, t.bySeq, t.schedByTime, t.schedBySeq, t.unmatched} {
-				c.replayLocked(w, lsn)
+			for _, w := range t.windows {
+				if w != nil {
+					c.replayLocked(w, lsn)
+				}
 			}
 		}
 		if s.shardDirty {
@@ -2407,8 +2437,10 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 	}
 	for _, rc := range r.consList {
 		for _, t := range rc.tenants {
-			for _, w := range []*runWindow{t.pending, t.inflight, t.timers, t.dlq, t.dlqHeld, t.redriveHeld} {
-				c.replayLocked(w, lsn)
+			for _, w := range t.windows {
+				if w != nil {
+					c.replayLocked(w, lsn)
+				}
 			}
 		}
 		c.replayLocked(rc.dlqAge, lsn)

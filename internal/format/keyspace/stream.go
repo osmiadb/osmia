@@ -147,6 +147,44 @@ func streamEventKey(streamID uint64, tenant Tenant, mark byte) ([]byte, error) {
 	return append(prefix, mark), nil
 }
 
+// StreamTenantKeys gives the keys and the ranges of the events of a stream
+// for one tenant. It encodes the prefix of the tenant once, so a caller that
+// needs several of them does not encode the tenant for each.
+type StreamTenantKeys struct {
+	prefix []byte
+}
+
+// NewStreamTenantKeys returns the StreamTenantKeys of the stream and the
+// tenant. It fails when the tenant ID has the byte that ends a tenant ID in
+// a key.
+func NewStreamTenantKeys(streamID uint64, tenant Tenant) (StreamTenantKeys, error) {
+	prefix, err := StreamEventPrefix(streamID, tenant)
+	if err != nil {
+		return StreamTenantKeys{}, err
+	}
+	return StreamTenantKeys{prefix: prefix}, nil
+}
+
+func (k StreamTenantKeys) span(mark byte) Span { return markSpan(k.prefix, mark, mark+1) }
+
+// Span returns the range of all the keys of the tenant (StreamEventSpan of
+// the scope of the tenant).
+func (k StreamTenantKeys) Span() Span { return prefixSpan(k.prefix) }
+
+// StatsKey returns the key of the counts of the tenant
+// (StreamTenantStatsKey).
+func (k StreamTenantKeys) StatsKey() []byte { return markKey(k.prefix, streamTenantStatsMark) }
+
+// BySeqSpan, ByVisibleAtSpan, SchedByTimeSpan, SchedBySeqSpan, and
+// UnmatchedSpan return the ranges of StreamBySeqSpan,
+// StreamByVisibleAtSpan, StreamSchedByTimeSpan, StreamSchedBySeqSpan, and
+// StreamUnmatchedSpan.
+func (k StreamTenantKeys) BySeqSpan() Span       { return k.span(streamBySeqMark) }
+func (k StreamTenantKeys) ByVisibleAtSpan() Span { return k.span(streamByVisibleAtMark) }
+func (k StreamTenantKeys) SchedByTimeSpan() Span { return k.span(streamSchedByTimeMark) }
+func (k StreamTenantKeys) SchedBySeqSpan() Span  { return k.span(streamSchedBySeqMark) }
+func (k StreamTenantKeys) UnmatchedSpan() Span   { return k.span(streamUnmatchedMark) }
+
 // streamEventSpan returns the range of the keys of the kind stream_event of
 // the stream and the tenant with mark after their prefix.
 func streamEventSpan(streamID uint64, tenant Tenant, mark byte) (Span, error) {
@@ -204,7 +242,11 @@ func decodeTimeSeq(rest []byte, what string) (at int64, seq uint64, err error) {
 // stream and the tenant. It fails when the tenant ID has the byte that ends a
 // tenant ID in a key, as each key of the kind stream_event does.
 func StreamTenantStatsKey(streamID uint64, tenant Tenant) ([]byte, error) {
-	return streamEventKey(streamID, tenant, streamTenantStatsMark)
+	k, err := NewStreamTenantKeys(streamID, tenant)
+	if err != nil {
+		return nil, err
+	}
+	return k.StatsKey(), nil
 }
 
 // DecodeStreamTenantStatsKey reads a key that StreamTenantStatsKey made. It
@@ -246,7 +288,11 @@ func DecodeStreamBySeqKey(key []byte) (streamID uint64, tenant Tenant, seq uint6
 // StreamBySeqSpan returns the range of the keys of the visible events of the
 // stream and the tenant by sequence number.
 func StreamBySeqSpan(streamID uint64, tenant Tenant) (Span, error) {
-	return streamEventSpan(streamID, tenant, streamBySeqMark)
+	k, err := NewStreamTenantKeys(streamID, tenant)
+	if err != nil {
+		return Span{}, err
+	}
+	return k.BySeqSpan(), nil
 }
 
 // StreamByEmittedAtKey returns the key of the visible event of the stream and
@@ -300,7 +346,11 @@ func DecodeStreamByVisibleAtKey(key []byte) (streamID uint64, tenant Tenant, vis
 // StreamByVisibleAtSpan returns the range of the keys of the visible events
 // of the stream and the tenant by visible_at.
 func StreamByVisibleAtSpan(streamID uint64, tenant Tenant) (Span, error) {
-	return streamEventSpan(streamID, tenant, streamByVisibleAtMark)
+	k, err := NewStreamTenantKeys(streamID, tenant)
+	if err != nil {
+		return Span{}, err
+	}
+	return k.ByVisibleAtSpan(), nil
 }
 
 // StreamSchedByIDKey returns the key of the scheduled event of the stream and
@@ -349,7 +399,11 @@ func DecodeStreamSchedByTimeKey(key []byte) (streamID uint64, tenant Tenant, vis
 // StreamSchedByTimeSpan returns the range of the keys of the scheduled events
 // of the stream and the tenant by visible_at.
 func StreamSchedByTimeSpan(streamID uint64, tenant Tenant) (Span, error) {
-	return streamEventSpan(streamID, tenant, streamSchedByTimeMark)
+	k, err := NewStreamTenantKeys(streamID, tenant)
+	if err != nil {
+		return Span{}, err
+	}
+	return k.SchedByTimeSpan(), nil
 }
 
 // StreamSchedByNameKey returns the key of the scheduled event of the stream
@@ -409,7 +463,11 @@ func DecodeStreamSchedBySeqKey(key []byte) (streamID uint64, tenant Tenant, seq 
 // StreamSchedBySeqSpan returns the range of the keys of the scheduled events
 // of the stream and the tenant by sequence number.
 func StreamSchedBySeqSpan(streamID uint64, tenant Tenant) (Span, error) {
-	return streamEventSpan(streamID, tenant, streamSchedBySeqMark)
+	k, err := NewStreamTenantKeys(streamID, tenant)
+	if err != nil {
+		return Span{}, err
+	}
+	return k.SchedBySeqSpan(), nil
 }
 
 // StreamSchedByEmittedAtKey returns the key of the scheduled event of the
@@ -557,7 +615,11 @@ func DecodeStreamUnmatchedKey(key []byte) (streamID uint64, tenant Tenant, visib
 // StreamUnmatchedSpan returns the range of the keys of the visible events of
 // the stream and the tenant that no Consumer took.
 func StreamUnmatchedSpan(streamID uint64, tenant Tenant) (Span, error) {
-	return streamEventSpan(streamID, tenant, streamUnmatchedMark)
+	k, err := NewStreamTenantKeys(streamID, tenant)
+	if err != nil {
+		return Span{}, err
+	}
+	return k.UnmatchedSpan(), nil
 }
 
 // StreamShardUnmatchedKey returns the key of the oldest event that no

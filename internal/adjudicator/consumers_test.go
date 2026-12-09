@@ -1228,30 +1228,36 @@ func TestAConsumerDeliversTenThousandEventsOfAShardAtMost(t *testing.T) {
 	e.checkConsumer(t, c)
 }
 
-// At the 10,000 shard in-process limit, thousands of waiting tenants in the
-// ring ahead of a tenant with a due redelivery do not starve that redelivery
-// or make ConsumerDeliver answer More=false, including when a decision hits
-// the shard limit mid-batch.
+// At the shard in-process limit, more waiting tenants in the ring ahead of
+// a tenant with a due redelivery than a decision visits do not starve that
+// redelivery or make ConsumerDeliver answer More=false, including when a
+// decision hits the shard limit mid-batch. The test lowers the shard limit
+// and the visits of a decision: the order of the ring and the visits are the
+// same at any size.
 func TestADueRedeliveryAtTheShardInflightLimitIsNotStarvedByWaitingTenants(t *testing.T) {
+	const shardCap, visits, waiting = 40, 8, 30
 	c := testConsumer(10, 1)
 	c.AckWaitMicros = time.Hour.Microseconds()
 	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.a.streams.cons.maxShardInflight = shardCap
+	e.a.streams.cons.maxVisits = visits
 	var ops []commitrequest.StreamOp
-	for range MaxShardInflight {
+	for range shardCap {
 		ops = append(ops, e.event(1, "", "e", ""))
 	}
 	e.commitMany(t, ops)
-	all := e.deliverAll(t, c, 12, commitrequest.MaxDeliveredEvents)
-	if len(all) != MaxShardInflight {
-		t.Fatalf("delivered %d events, want %d", len(all), MaxShardInflight)
+	// A decision visits the one tenant at most visits times.
+	all := e.deliverAll(t, c, shardCap/visits+1, commitrequest.MaxDeliveredEvents)
+	if len(all) != shardCap {
+		t.Fatalf("delivered %d events, want %d", len(all), shardCap)
 	}
 	ops = nil
-	for i := range 6000 {
+	for i := range waiting {
 		ops = append(ops, e.event(1, fmt.Sprintf("a-%05d", i), "e", ""))
 	}
 	e.commitMany(t, ops)
-	if s := e.a.streams.cons.scheds[c.ID]; s.overflow || s.ring.count != 6000 {
-		t.Fatalf("scheduler overflow=%v ring=%d, want ring mode with 6000 waiting tenants", s.overflow, s.ring.count)
+	if s := e.a.streams.cons.scheds[c.ID]; s.overflow || s.ring.count != waiting {
+		t.Fatalf("scheduler overflow=%v ring=%d, want ring mode with %d waiting tenants", s.overflow, s.ring.count, waiting)
 	}
 	if err := e.settle(t, c, all[0], commitrequest.SettleNak, 0, true); err != nil {
 		t.Fatal(err)
@@ -1436,17 +1442,31 @@ type refEvent struct {
 // schedRefModel is a reference model of the delivery scheduler of one
 // Consumer on one shard.
 type schedRefModel struct {
-	events           []*refEvent
-	byID             map[[16]byte]*refEvent
-	waitingSinceLast map[string]map[string]bool
+	events []*refEvent
+	byID   map[[16]byte]*refEvent
+	// The tenants that wait since the last delivery of a tenant u are the
+	// other tenants that could deliver at that delivery, could deliver at
+	// each check since, and had no delivery since. checks counts the checks
+	// (pruneWaiting), deliverableSince holds the first check of each tenant
+	// that could deliver at every check since then, and lastDelivery the
+	// check and the number of the last delivery of each tenant.
+	checks           int
+	deliveries       int
+	deliverableSince map[string]int
+	lastDelivery     map[string]refDelivery
 	shardCap         uint64
 	maxTenantCapSeen uint64
+}
+
+type refDelivery struct {
+	check, n int
 }
 
 func newSchedRefModel(shardCap, initialTenantCap uint64) *schedRefModel {
 	return &schedRefModel{
 		byID:             map[[16]byte]*refEvent{},
-		waitingSinceLast: map[string]map[string]bool{},
+		deliverableSince: map[string]int{},
+		lastDelivery:     map[string]refDelivery{},
 		shardCap:         shardCap,
 		maxTenantCapSeen: initialTenantCap,
 	}
@@ -1497,22 +1517,48 @@ func (m *schedRefModel) truncateTenant(tn string) {
 			ev.status = refDone
 		}
 	}
-	delete(m.waitingSinceLast, tn)
-	for _, wait := range m.waitingSinceLast {
-		delete(wait, tn)
-	}
+	delete(m.lastDelivery, tn)
+	delete(m.deliverableSince, tn)
 }
 
-func (m *schedRefModel) pruneWaiting(t *testing.T, step int, c Consumer, now int64) {
+// pruneWaiting removes each tenant that has no event it may deliver at now
+// from the tenants that wait, and returns the snapshot of the model at now.
+func (m *schedRefModel) pruneWaiting(t *testing.T, step int, c Consumer, now int64) (picks map[string]*refEvent) {
 	t.Helper()
-	picks, _ := m.snapshot(t, step, c, now)
-	for _, wait := range m.waitingSinceLast {
-		for tn := range wait {
-			if picks[tn] == nil {
-				delete(wait, tn)
-			}
+	picks, _ = m.snapshot(t, step, c, now)
+	m.checks++
+	for tn := range m.deliverableSince {
+		if picks[tn] == nil {
+			delete(m.deliverableSince, tn)
 		}
 	}
+	for tn := range picks {
+		if _, in := m.deliverableSince[tn]; !in {
+			m.deliverableSince[tn] = m.checks
+		}
+	}
+	return picks
+}
+
+// firstWaiting returns the first tenant in the order of the names that
+// waits since the last delivery of the tenant u.
+func (m *schedRefModel) firstWaiting(u string) (first string, found bool) {
+	last, ok := m.lastDelivery[u]
+	if !ok {
+		return "", false
+	}
+	for tn, since := range m.deliverableSince {
+		if tn == u || since > last.check {
+			continue
+		}
+		if d, ok := m.lastDelivery[tn]; ok && d.n > last.n {
+			continue
+		}
+		if !found || tn < first {
+			first, found = tn, true
+		}
+	}
+	return first, found
 }
 
 func (m *schedRefModel) hasExpiredDelivering(now int64) bool {
@@ -1611,16 +1657,24 @@ func refVisibleBefore(a, b *refEvent) bool {
 	return bytes.Compare(a.id[:], b.id[:]) < 0
 }
 
-func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consumer, now int64, d commitrequest.Delivery) {
+// verifyAndApplyDeliveries checks the deliveries ds of one decision at now
+// against the model, in their order, and applies each to the model.
+func (m *schedRefModel) verifyAndApplyDeliveries(t *testing.T, step int, c Consumer, now int64, ds []commitrequest.Delivery) {
 	t.Helper()
-	picks, _ := m.snapshot(t, step, c, now)
-	for _, wait := range m.waitingSinceLast {
-		for tn := range wait {
-			if picks[tn] == nil {
-				delete(wait, tn)
-			}
-		}
+	if len(ds) == 0 {
+		return
 	}
+	picks := m.pruneWaiting(t, step, c, now)
+	for _, d := range ds {
+		picks = m.verifyAndApplyDelivery(t, step, c, now, d, picks)
+	}
+}
+
+// verifyAndApplyDelivery checks the delivery d at now against picks, the
+// snapshot of the model after pruneWaiting at now, applies d to the model,
+// and returns the snapshot after it.
+func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consumer, now int64, d commitrequest.Delivery, picks map[string]*refEvent) map[string]*refEvent {
+	t.Helper()
 	u := d.Tenant
 	if !d.HasTenant {
 		u = ""
@@ -1629,8 +1683,7 @@ func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consume
 	if want == nil {
 		t.Fatalf("step %d: delivered event %x for tenant %q, which had no deliverable event in the model", step, d.EventID, u)
 	}
-	if wait := m.waitingSinceLast[u]; len(wait) > 0 {
-		starved := slices.Sorted(maps.Keys(wait))[0]
+	if starved, found := m.firstWaiting(u); found {
 		t.Fatalf("step %d: round-robin fairness broken: tenant %q received a second delivery before continuously deliverable tenant %q", step, u, starved)
 	}
 	if d.EventID != want.id {
@@ -1653,21 +1706,13 @@ func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consume
 			t.Fatalf("step %d: first delivery of %x violated caps (shard=%d/%d tenant=%d/%d)", step, d.EventID, shardInflight, m.shardCap, tenantInflight, c.MaxInflightPerTenant)
 		}
 	}
-	for _, wait := range m.waitingSinceLast {
-		delete(wait, u)
-	}
-	nextWait := map[string]bool{}
-	for tn := range picks {
-		if tn != u {
-			nextWait[tn] = true
-		}
-	}
-	m.waitingSinceLast[u] = nextWait
+	m.deliveries++
+	m.lastDelivery[u] = refDelivery{check: m.checks, n: m.deliveries}
 	want.status = refDelivering
 	want.deliveries = d.DeliverCount
 	want.dueAt = now + d.AckWaitMicros
 	want.receipt = d
-	m.pruneWaiting(t, step, c, now)
+	return m.pruneWaiting(t, step, c, now)
 }
 
 // verifyNoDeliverableNow checks invariant (I1) when a decision answers More=false.
@@ -1822,9 +1867,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 				}
 				m.expireAt(now, c.MaxDeliver, e.a.streams.cons.scheds[c.ID].expired)
 			default:
-				for _, d := range ans.Deliveries {
-					m.verifyAndApplyDelivery(t, step, c, now, d)
-				}
+				m.verifyAndApplyDeliveries(t, step, c, now, ans.Deliveries)
 				if !ans.More {
 					m.verifyNoDeliverableNow(t, step, c, now)
 					return
@@ -1856,9 +1899,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 				}
 				m.expireAt(now, c.MaxDeliver, e.a.streams.cons.scheds[c.ID].expired)
 			default:
-				for _, d := range ans.Deliveries {
-					m.verifyAndApplyDelivery(t, step, c, now, d)
-				}
+				m.verifyAndApplyDeliveries(t, step, c, now, ans.Deliveries)
 				if !ans.More {
 					m.verifyNoDeliverableNow(t, step, c, now)
 					return

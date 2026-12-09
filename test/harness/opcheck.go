@@ -323,13 +323,19 @@ var oldDefinition = map[string]bool{
 }
 
 // keptConflicting reports whether op is a batch that failed with
-// TX_CONFLICT. The server runs a batch alone after it conflicted in each of
-// its runs at the same time as the other batches only when the batch is
-// short, and fails a long one with TX_CONFLICT. The server decides which
-// batches are short, and in some runs the harness makes each batch long. A
-// batch of the worker of the changes writes rows that the other workers
-// write too, such as a hot row of altTypes, so it can end so. It committed
-// nothing, which the check of the transactions checks.
+// TX_CONFLICT. A batch of the worker of the changes writes rows that the
+// other workers write too, such as a hot row of altTypes, so it can conflict
+// in each of its runs at the same time as the other batches. The server then
+// runs it alone only when it is short, and fails it with TX_CONFLICT when it
+// is long. The server decides which batches are long, by their run time: a
+// batch whose last run took the limit of the server or longer is long in
+// every life, also on a busy runner, and in a life with the clock fault
+// faultShortBatchLimit each batch is long. A batch with a tenant ID that
+// reads a SHARED table also fails with TX_CONFLICT when it conflicts in each
+// of its runs alone. The error does not say which of these happened, and its
+// message is not for programs, so a TX_CONFLICT of a batch is no violation
+// in any life. The batch committed nothing, which the check of the
+// transactions checks.
 func keptConflicting(op Op) bool {
 	return op.Request.Method == MethodExecuteTx && op.Reason == reasons.TxConflict.Reason()
 }

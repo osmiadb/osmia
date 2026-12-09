@@ -48,7 +48,8 @@ jobs:
       fail-fast: false
       matrix:
         # kind is the kind of job of ci.yml whose cache has what the part
-        # builds. The parts only read these caches.
+        # builds. The parts only read these caches. cpu, when a part has it,
+        # is the list of the flag -cpu of the part, instead of 1,4.
         include:
           - part: units
             kind: race-rest
@@ -58,12 +59,20 @@ jobs:
             kind: race-rest
           - part: units-tools
             kind: race-rest
+          - part: units-query
+            kind: race-rest
           - part: recovery
             kind: race-rest
           - part: harness-a
             kind: race-harness
           - part: harness-b
             kind: race-harness
+          - part: harness-short-1
+            kind: race-harness
+            cpu: "1"
+          - part: harness-short-4
+            kind: race-harness
+            cpu: "4"
           - part: conformance-release-a
             kind: test-release
           - part: conformance-release-b
@@ -91,9 +100,22 @@ jobs:
           - part: early-connection
             kind: test-release
     env:
-      # One part runs the tests of the harness whose names match the pattern,
-      # and the other skips them, so each test runs in one of the two.
-      HARNESS_A: ^Test([A-R]|St|T)
+      # The tests of the harness run in four parts. harness-a runs the tests
+      # whose names match HARNESS_A. harness-short-1 runs TestShortRun with
+      # one CPU, and harness-short-4 runs it with four. harness-b runs the
+      # other tests. So each test runs in one part with each -cpu.
+      #
+      # In two parts, a pass of the tests that match ^Test([A-R]|St|T) took
+      # 28 to 30 minutes on a runner, and passed its deadline of 30
+      # minutes. With the race detector on 24 busy CPUs, these tests took
+      # 2,736 seconds, and the tests that match HARNESS_A took 1,334 of them.
+      # TestCrashPointsOfAServer took 631 seconds with one CPU, and 100 with
+      # four. A pass of the other tests took 22 to 27 minutes on a runner,
+      # and the two runs of TestShortRun took most of it: on 24 busy CPUs,
+      # its layer faults took 380 to 525 seconds in each run. So a part has
+      # at most one run of TestShortRun. Move tests between harness-a and
+      # harness-b when a part nears its deadline.
+      HARNESS_A: ^TestC
       # In the same way, the parts of the conformance tests without the race
       # detector whose names end in -a run the tests whose names match the
       # pattern, and the parts that end in -b skip them. Each part runs
@@ -131,13 +153,15 @@ jobs:
           # pass ends by the deadline, the second argument, and go test stops
           # a test binary at most one minute after it. The deadlines leave
           # that minute and the setup of the job within its timeout-minutes.
+          # A part with a cpu in the matrix runs each test with that -cpu
+          # only.
           stress() {
             local budget=$1 deadline=$2
             shift 2
-            go run ./tools/stress -budget "$budget" -deadline "$deadline" -- -cpu 1,4 -shuffle=on "$@" 2>&1 | tee -a "$output"
+            go run ./tools/stress -budget "$budget" -deadline "$deadline" -- -cpu "$CPU" -shuffle=on "$@" 2>&1 | tee -a "$output"
           }
           case "${{ matrix.part }}" in
-            # The package tests run in four parts. A pass of all of them
+            # The package tests run in five parts. A pass of all of them
             # with -count=5 took more than the 40 minutes of the job: the
             # ci.yml job race (rest), which runs each package once with
             # -cpu 4, took 2,009 seconds of package time at dbe6125e, against
@@ -145,14 +169,15 @@ jobs:
             # internal/storage/columnar 301, and the other packages of
             # internal/storage 310. So units-storage runs internal/storage,
             # units-adjudicator runs internal/adjudicator, units-tools runs
-            # tools, and units runs the rest. With tools in units, a pass of
-            # units took 33m32s on a runner: tools took 1,673 seconds of
-            # package time, and beside them the other packages took 5,168
+            # tools, units-query runs internal/queryprocessor and
+            # test/querygen, and units runs the rest. With tools in units, a
+            # pass of units took 33m32s on a runner: tools took 1,673 seconds
+            # of package time, and beside them the other packages took 5,168
             # seconds, against 2,807 seconds and 13m45s without them. Move a
             # package between units and units-storage when a part nears the
             # deadline.
             units)
-              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/')
+              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/test/querygen$')
               stress 13m 25m -race -count=5 -tags osmiatest $packages ;;
             # A pass of units-storage with -count=5 took 20m31s on a runner,
             # and internal/storage/kv/internal/engine alone took 1,197
@@ -172,14 +197,27 @@ jobs:
             # in one test binary.
             units-tools)
               stress 13m 25m -race -count=5 -tags osmiatest ./tools/... ;;
+            # In units with -count=5, the test binary of
+            # internal/queryprocessor took 780 seconds on a fast runner, and
+            # passed the deadline of 25 minutes on slow runners. The test
+            # binary of test/querygen took up to 1,457 seconds. With the race
+            # detector on 24 busy CPUs, a run of internal/queryprocessor with
+            # each -cpu took 408 seconds, and three tests took 280 of them:
+            # they hold 64 MiB or more to check the limit statement_memory.
+            # So a pass runs these tests once with each -cpu, and the budget
+            # sets the number of passes.
+            units-query)
+              stress 13m 25m -race -count=1 -tags osmiatest ./internal/queryprocessor ./test/querygen ;;
             recovery)
               stress 12m 25m -race -count=5 -tags osmiatest ./test/recovery ;;
-            # With -cpu 1,4 -race and -seed=new, each pass draws fresh random
-            # seeds for TestShortRun instead of repeating the fixed seeds.
+            # With -race and -seed=new, each run of TestShortRun draws a fresh
+            # random seed instead of repeating the fixed seeds.
             harness-a)
               stress 12m 30m -race -count=1 -tags osmiatest -run "$HARNESS_A" ./test/harness -args -seed=new ;;
             harness-b)
-              stress 12m 35m -race -count=1 -tags osmiatest -skip "$HARNESS_A" ./test/harness -args -seed=new ;;
+              stress 12m 30m -race -count=1 -tags osmiatest -skip "$HARNESS_A|^TestShortRun\$" ./test/harness -args -seed=new ;;
+            harness-short-1 | harness-short-4)
+              stress 12m 30m -race -count=1 -tags osmiatest -run '^TestShortRun$' ./test/harness -args -seed=new ;;
             # A pass of all the conformance tests without the race detector
             # took 19m34s to 25m58s on a runner, so it did not always fit in
             # the deadline. So each build runs in two parts. The tests that
@@ -244,6 +282,7 @@ jobs:
               fi ;;
           esac
         env:
+          CPU: ${{ matrix.cpu || '1,4' }}
           OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
           OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
       - name: Show what failed

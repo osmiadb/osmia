@@ -1360,7 +1360,7 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 * 耐えられる障害（[耐えられる障害](design/high-availability.ja.md#耐えられる障害)）。
 * 起動と、ノードの間の通信（[起動と通信](design/high-availability.ja.md#起動と通信)）。
 * クライアントからの接続、API / Router 層による透過プロキシ、リーダーの交代（[クライアントからの接続](design/high-availability.ja.md#クライアントからの接続)、[リーダーが替わるとき](design/high-availability.ja.md#リーダーが替わるとき)）。
-* 読み取りの一貫性、フォロワー／Read-only Learner による `ReadIndex` 読み取り、全ノードの Shard 0 レプリカに対する `SHARED` テーブル参照時および書き込みコミット判定前のバッチ `ReadIndex` 追いつきとローカル `CommitHistory` 競合検査、複数シャード横断 `Consume`（[読み取りの一貫性](design/high-availability.ja.md#読み取りの一貫性)）。
+* 読み取りの一貫性、フォロワー／Read-only Learner による `ReadIndex` 読み取り、全ノードの Shard 0 レプリカに対する `SHARED` テーブル参照時の Shard 0 先行バッチ `ReadIndex` と Data Shard 側の提案済み `SHARED` 検証エントリ適用待ちバリア、書き込みコミット判定前のバッチ `ReadIndex` 追いつきとローカル `CommitHistory` 競合検査、複数シャード横断 `Consume`（[読み取りの一貫性](design/high-availability.ja.md#読み取りの一貫性)）。
 * シャードリーダーが行うバックアップ送信と、**LtHash**（Lattice Hash）を用いたシャードごとの状態の照合（KV Store・Stream Store・Columnar Store の並列物理スクラブと順不同集約、および検証ハーネスの再生の照合との統一）（[バックアップとアップグレード](design/high-availability.ja.md#バックアップとアップグレード)、[状態の照合](design/high-availability.ja.md#状態の照合)、[Raft の Journal](design/architecture.ja.md#raft-の-journal)）。
 * 公式 SDK の `min_catalog_version` 伝播（[接続・認証・機能レベル](design/sdk.ja.md#接続認証機能レベル)）。
 * クラスタとシャードの状態（[`system.cluster`](design/system-views.ja.md#systemcluster)、[`system.shards`](design/system-views.ja.md#systemshards)）。
@@ -1375,7 +1375,7 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 * フォロワー／Read-only Learner 上の Append-Only テーブル集計 `Query` が線形化可能性（TX-4）を守りつつ実行でき、文の統計とテナントの統計が担当シャードのリーダーへ二重計上なく合算される。
 * 成功を返したコミットが、そのシャードの過半数のレプリカに残っている。リーダーでなくなったノードが古い状態を返さない（TX-4）。
 * `--raft-advertise`・`--raft-peers`（および [Milestone 33](#milestone-33メンバー変更と復旧) の `ALTER CLUSTER ADD NODE`）に DNS 名を指定してノード間通信（mTLS を含む）ができ、再接続時に変更後の IP アドレスへ解決されること、未指定アドレス（`0.0.0.0`・`::`）の告知を終了コード `3` で断ること、および空のデータディレクトリに `--raft-peers` を残して既存クラスタへ接続したノードが新クラスタを作らず終了コード `3` で止まり、既存クラスタ側も空データの同一 `--node-id` を断ることを確かめる。
-* 場面：コミット途中のシャードリーダー停止。分断で少数側に残ったリーダー。遅れたフォロワーへのチェックポイント（KV・Stream・Columnar 含む）転送。DDL 完了直後の別ノード Data Shard への `INSERT`。別ノードの Shard 0 リーダーでの `SHARED` テーブル更新と Data Shard リーダーでの `SHARED` 参照付きテナント書き込みコミットの競合検証（TX-3、TX-4）。ノードごとの時計のずれ。過半数が止まり、戻る。`SIGTERM` による複数シャードのリーダー移譲。
+* 場面：コミット途中のシャードリーダー停止。分断で少数側に残ったリーダー。遅れたフォロワーへのチェックポイント（KV・Stream・Columnar 含む）転送。DDL 完了直後の別ノード Data Shard への `INSERT`。別ノードの Shard 0 リーダーでの `SHARED` テーブル更新、Data Shard リーダーでの `SHARED` 参照付きテナント書き込みコミット、およびフォロワー／Read-only Learner での `SHARED` と Data Shard をまたぐ `Query` が重なるときの競合検証とスナップショット順序バリア（TX-3、TX-4）。ノードごとの時計のずれ。過半数が止まり、戻る。`SIGTERM` による複数シャードのリーダー移譲。
 
 ### Milestone 33：メンバー変更と復旧
 
@@ -1399,7 +1399,7 @@ Meta Raft と各 Data Shard の Journal を Multi-Raft に差し替え、複数�
 * 負荷を流したまま、1 台ずつアップグレードする。公式 SDK を使うトランザクションと `Query` は、すべて成功する。
 * 高可用性構成のシャード別バックアップから復元した DB が、単一ノード構成で起動する。
 * 新しいノードを足してシャードを自動退避してから、破損で止まったノードを外す。コミットしたデータを失わない。
-* 場面：シャード移動・分割の途中でのリーダー停止。全テナント横断の DML ジョブ実行中の自動シャード分割・`PIN TENANT`・`UNPIN TENANT` による JB-1 維持。古い `epoch` 宛て内部転送の拒否と入口ノードによる自動再転送。追いつく前のノードの停止。過半数を割る削除とノード上限超過の拒否。過半数を失った後のバックアップからの復旧。
+* 場面：シャード移動・分割および `PIN TENANT` / `UNPIN TENANT` の途中（移動元永続フェンス確定後から Meta Raft `epoch` 条件付き切替前までの窓を含む）でのリーダーや調整役の停止・一時停止と Meta Raft 決定レコードからの回復（SH-2、TX-1）。全テナント横断の DML ジョブ実行中の自動シャード分割・`PIN TENANT`・`UNPIN TENANT` による JB-1 維持。古い `epoch` 宛て内部転送の拒否と入口ノードによる自動再転送。追いつく前のノードの停止。過半数を割る削除とノード上限超過の拒否。過半数を失った後のバックアップからの復旧。
 
 ## 段階 9：クライアントと観測 UI
 

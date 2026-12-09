@@ -123,8 +123,8 @@ type record struct {
 // event returns the bytes of the event of r.
 func (r record) event() []byte { return r.raw[recordHeaderSize : len(r.raw)-4] }
 
-// errPartialRecord is the error of a recordReader at a record that the file
-// does not hold whole: a crash can leave one at the end of a segment.
+// errPartialRecord is in the chain of the error of a recordReader at a
+// record that the file does not hold whole.
 var errPartialRecord = errors.New("the segment ends in a part of a record")
 
 // recordReader reads the records of a segment file one after another, with
@@ -135,10 +135,6 @@ type recordReader struct {
 	off  int64
 	size int64
 	buf  []byte
-	// stop, when it is not nil, ends the records before the record of a
-	// position for which it returns true: next reads its position, and not
-	// the rest of it.
-	stop func(pos uint64) bool
 }
 
 func newRecordReader(f vfs.File, path string, size int64) *recordReader {
@@ -150,18 +146,17 @@ func newRecordReader(f vfs.File, path string, size int64) *recordReader {
 	}
 }
 
-// next reads the next record. It returns false at the end of the file, and
-// at a record that stop ends. It
-// fails with errPartialRecord, which has no mark, at a part of a record, and
-// with the mark of corrupted data when a read fails or a checksum does not
-// match.
+// next reads the next record. It returns false at the end of the file. It
+// fails with the mark of corrupted data at a part of a record, with
+// errPartialRecord in the chain, when a read fails, and when a checksum does
+// not match.
 func (rr *recordReader) next() (record, bool, error) {
 	rest := rr.size - rr.off
 	if rest == 0 {
 		return record{}, false, nil
 	}
 	if rest < recordOverhead {
-		return record{}, false, fmt.Errorf("%w: %d bytes at offset %d of segment %s", errPartialRecord, rest, rr.off, rr.path)
+		return record{}, false, diskerr.Corrupted(fmt.Errorf("%w: %d bytes at offset %d of segment %s", errPartialRecord, rest, rr.off, rr.path))
 	}
 	if cap(rr.buf) < recordHeaderSize {
 		rr.buf = make([]byte, recordHeaderSize, 256)
@@ -170,12 +165,9 @@ func (rr *recordReader) next() (record, bool, error) {
 	if _, err := io.ReadFull(rr.r, rr.buf); err != nil {
 		return record{}, false, diskerr.Corrupted(fmt.Errorf("read segment %s at offset %d: %w", rr.path, rr.off, err))
 	}
-	if rr.stop != nil && rr.stop(binary.BigEndian.Uint64(rr.buf)) {
-		return record{}, false, nil
-	}
 	length := int64(binary.BigEndian.Uint32(rr.buf[8:]))
 	if length > rest-recordOverhead {
-		return record{}, false, fmt.Errorf("%w: a record of an event of %d bytes at offset %d of segment %s of %d bytes", errPartialRecord, length, rr.off, rr.path, rr.size)
+		return record{}, false, diskerr.Corrupted(fmt.Errorf("%w: a record of an event of %d bytes at offset %d of segment %s of %d bytes", errPartialRecord, length, rr.off, rr.path, rr.size))
 	}
 	n := int(recordOverhead + length)
 	if cap(rr.buf) < n {

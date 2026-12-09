@@ -214,8 +214,6 @@ func read(first, end uint64, file *segFile, f vfs.File, index bool, fn func(pos 
 	for {
 		rec, ok, err := rr.next()
 		switch {
-		case errors.Is(err, errPartialRecord):
-			return diskerr.Corrupted(err)
 		case err != nil:
 			return err
 		case !ok:

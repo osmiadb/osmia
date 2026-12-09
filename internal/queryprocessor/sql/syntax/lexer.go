@@ -9,8 +9,9 @@ import (
 // lexer splits a statement into tokens. It reads one token at a time, so
 // that the memory of a long statement does not hold all its tokens at once.
 type lexer struct {
-	src string
-	off int
+	src         string
+	off         int
+	namedParams bool
 }
 
 // next returns the next token, with the offset after its last byte. At the
@@ -40,6 +41,8 @@ func (l *lexer) scan() token {
 			fail(start, "a quoted name is empty")
 		}
 		return token{kind: tQuotedIdent, pos: start, text: name}
+	case c == '$':
+		return l.namedParam()
 	case (c == 'x' || c == 'X') && l.off+1 < len(l.src) && l.src[l.off+1] == '\'':
 		l.off++
 		return token{kind: tBytes, pos: start, text: l.quoted(start, '\'', "a bytes literal has no closing quote")}
@@ -191,6 +194,43 @@ func (l *lexer) ident() token {
 		return token{kind: tKeyword, pos: start, text: w}
 	}
 	return token{kind: tIdent, pos: start, text: text}
+}
+
+// namedParam reads a named parameter '$<name>'.
+func (l *lexer) namedParam() token {
+	start := l.off
+	l.off++
+	if l.off >= len(l.src) {
+		fail(start, "a parameter has no name after '$'")
+	}
+	c := l.src[l.off]
+	if c < utf8.RuneSelf {
+		if !isLetter(c) && c != '_' {
+			fail(start, "a parameter has no name after '$'")
+		}
+	} else {
+		r, _ := utf8.DecodeRuneInString(l.src[l.off:])
+		if !unicode.IsLetter(r) {
+			fail(start, "a parameter has no name after '$'")
+		}
+	}
+	for l.off < len(l.src) {
+		c := l.src[l.off]
+		if c < utf8.RuneSelf {
+			if !isLetter(c) && !isDigit(c) && c != '_' {
+				break
+			}
+			l.off++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(l.src[l.off:])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			break
+		}
+		l.off += size
+	}
+	l.namedParams = true
+	return token{kind: tParam, pos: start, text: l.src[start+1 : l.off]}
 }
 
 // operator reads a punctuation mark or an operator.

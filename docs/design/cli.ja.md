@@ -44,6 +44,7 @@
   * `osmia migrate validate`：[`osmia migrate validate`](migrations.ja.md#osmia-migrate-validate)
   * `osmia fmt`：[`osmia fmt`](#osmia-fmt)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia lint`：[`osmia lint`](#osmia-lint)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
+  * `osmia query check`：[`osmia query check`](#osmia-query-check)（静的クエリ検証を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
 
 * これらのコマンドは、リモート操作コマンド共通のオプションも、ローカル操作コマンド共通のオプションも、使わない。
 
@@ -267,7 +268,7 @@ SQL のファイルまたは標準入力を静的に検査する（実装する 
   * 対象のパス、ディレクトリ走査、`-`、および標準入力の扱いは [`osmia fmt`](#osmia-fmt) と同じとする。どの入力も書き換えない。
   * 受け付けるフラグは `--declaration <パス>` と `--format <table|json>`（環境変数 `OSMIA_FORMAT`。既定値は標準出力が端末なら `table`、それ以外は `json`）だけとする。それ以外のフラグ、`table` と `json` 以外の `--format` の値、`-` とパスの同時指定、またはパスを省略して標準入力が端末である場合は、終了コード `3` のエラーとする。設定ファイルや、`OSMIA_FORMAT` 以外の環境変数は読まない。
 * **検査の範囲：**
-  * **`--declaration` を指定しない場合：** 字句・構文の誤り、[SQL の文と入れ子の上限](limits.ja.md#大きさと時間の上限)の超過、ならびにカタログなしで決まる誤り（組み込み型の型パラメータの誤り、存在しない組み込み関数名や引数の数の不一致、文ごとの句の組み合わせの違反）を検査する。
+  * **`--declaration` を指定しない場合：** 字句・構文の誤り、[SQL の文と入れ子の上限](limits.ja.md#大きさと時間の上限)の超過、ならびにカタログなしで決まる誤り（組み込み型の型パラメータの誤り、存在しない組み込み関数名や引数の数の不一致、文ごとの句の組み合わせの違反、名前付きパラメータ `$<名前>` と [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) ラベルの名前の規則違反、制御パラメータ集合が空になる [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) 項）を検査する。
   * **`--declaration <パス>` を指定した場合：** 上の検査に加え、指定した[スキーマの宣言](migrations.ja.md#スキーマの宣言)（1 つのファイル、または `.sql` ファイルを置いたディレクトリ）をメモリ上の空のカタログへ読み込み（[1 つの定義とカタログ全体の上限](limits.ja.md#大きさと時間の上限)を含む）、各文の名前解決（名前空間、[名目型](types.ja.md#名目型)、テーブル、列、[リンク](tables.ja.md#リンク)、Stream、Consumer、Schedule、ロール、システムビュー）と、式・演算子・関数・代入・`EMIT`・制約の型の整合性（[パラメータと型推論](expressions.ja.md#パラメータと型推論)を含む）を検査する。宣言自体に SQL の誤りがある場合は、同じ出力形式で宣言の誤りを出力して終了コード `1` で終了する。
   * 複数の文を含む 1 つの入力（1 ファイルまたは標準入力）では、先頭から順に検査し、`--declaration` を指定している場合は妥当な DDL をその入力用のカタログの写しへ反映したうえで後続の文を検査する。異なるファイルの間ではカタログの変更を引き継がない。
   * リクエストの `tenant` 指定、認証情報と権限、パラメータの実行時の値、および既存の行やイベントの有無に依存するエラーは検査せず、どの有効なリクエストとしても成立しない文（[`TENANT KEY` 列の `UPDATE`](tenants.ja.md#読み書きできる範囲)、`SHARED` テーブルへの書き込みと `TENANT KEY` テーブルの混在、`TENANT KEY` も `SHARED` も宣言していないテーブルと `TENANT KEY` テーブルの同一の書き込み文での混在など）だけを誤りとする。
@@ -285,6 +286,41 @@ SQL のファイルまたは標準入力を静的に検査する（実装する 
 | `column` | 数 | その行の先頭からの 1 始まりのバイト位置 |
 | `reason` | 文字列 | 対応するエラーの [`reason`](api.ja.md#エラー) |
 | `message` | 文字列 | 誤りの説明（文面は約束しない） |
+
+## `osmia query check`
+
+```sh
+# カレントディレクトリの schema.sql と queries.toml を静的に検証する
+osmia query check
+
+# スキーマとマニフェスト群を指定し、型付き SDK 生成用の正規 JSON IR を出力する
+osmia query check --schema schema.sql --queries queries/ --format json > queries.ir.json
+```
+
+[スキーマの宣言](migrations.ja.md#スキーマの宣言)と TOML 形式のクエリマニフェストを読み込み、同じバイナリ内の SQL エンジンとカタログをメモリだけで動かして、型・競合範囲・カーソルページング・イベント購読・最小権限の 5 つを行データなしで静的に証明し、各言語の公式 SDK コード生成器が入力とする正規 JSON IR を出力する（実装する Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）。サーバーにも、データディレクトリにも、触れない。
+
+* **対象とオプション：**
+  * 受け付けるフラグは `--schema <パス>`（既定値：`./schema.sql`。1 つのファイル、または `.sql` ファイルを置いたディレクトリ）、`--queries <パス>`（既定値：`./queries.toml`。1 つの `.toml` ファイル、または `.toml` ファイルを置いたディレクトリ。ディレクトリは `.` で始まる名前とシンボリックリンクを除いて再帰的に名前の順でたどる）、および `--format <table|json>`（環境変数 `OSMIA_FORMAT`。既定値は標準出力が端末なら `table`、それ以外は `json`）だけとする。それ以外のフラグや位置引数は終了コード `3` のエラーとし、設定ファイルや他の環境変数は読まない。
+* **クエリマニフェスト（`queries.toml`）：**
+  * SQL のコメントに意味を持たせない原則（[`tag`](api.ja.md#tag)、[スキーマの宣言](migrations.ja.md#スキーマの宣言)）を守り、一括トランザクションの複数文・`assert`・構造化フィールドや `ROLE` / `TENANT` 契約まで表現できるよう、未知フィールドを拒否する厳格な TOML v1.0.0 で記述する（SQL 自体はインラインの `sql` またはマニフェストからの相対パス `sql_file` のどちらでも置けるため、`sql_file` に置いた純粋な `.sql` は [`osmia fmt`](#osmia-fmt) と [`osmia lint --declaration`](#osmia-lint) をそのまま通る。`sql` と `sql_file` の同時指定、`..` を含むパス・絶対パス・シンボリックリンク、または 2 文以上を含む `sql_file` は拒否する）。
+  * 最上位には `version = 1`、任意の `[defaults]`（`role`、`tenant`）、任意の `[schedule_policy]`（`"<名前空間>.<schedule>" = { allow_unsubscribed_emit = true }`）、および公開 RPC に対応する 4 種類の操作配列 `[[query]]`（`Query`）、`[[batch_tx]]`（`ExecuteTx`）、`[[interactive_tx]]`（`Transaction`）、`[[control]]`（`Control`）を置く。
+  * 各操作の `name` は `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`（2〜16 階層、各階層 63 バイト以内、全体 255 バイト以内）とし、エスケープなしでそのままリクエストの [`tag`](api.ja.md#tag) になる。マニフェスト全体での `name` の重複、および `_` と `.` を畳んで `PascalCase` / `camelCase` にした生成識別子の衝突（トランザクション内の `step` 名および `optional_groups` 名の衝突を含む）はエラーとする。
+  * `[[query]]` は `name`、`role`、`tenant`（`"required"`・`"bound_jwt"`・`"none"`）、`sql` / `sql_file`、共起する省略可能パラメータを 1 つの生成構造体へ束ねる任意の `optional_groups`（`{ "<グループ名>" = ["<param>", ...] }`）、`paginated`、および明示オプトイン（`allow_unindexed_page`、`allow_unindexed_page_branches`、`allow_residual_optional`、`allow_cross_tenant_scan`）を持つ（読み取り専用であるため書き込み競合のオプトイン項目は持たない）。
+  * `[[batch_tx]]` は `name`、`role`、`tenant`、任意の `idempotency_ttl`、`statements`（`step`、`sql` / `sql_file`、`optional_groups`、`assert` `{ count_eq | count_min, count_max }`、`paginated`、決着・取消文の権限検査対象を示す `target_consumer` / `target_stream`、および明示オプトイン `allow_unsubscribed_emit`・`allow_full_scan`・`allow_wide_index_conflict`・`allow_residual_optional`・`allow_unindexed_page`・`allow_unindexed_page_branches`）、ならびに構造化フィールドに対応する `appends`（`step`、`table`、`columns`、`on_conflict`）・`emits`（`step`、`stream`、`columns`、`headers`、`dynamic_headers`、`ordering_key`、`visibility`、`named`、`on_conflict`、`allow_unsubscribed_emit`）・`settlements`（`step`、`action`、`consumer` / `stream`、`has_delay`、`has_reason`）を持つ。
+  * `[[interactive_tx]]` は `name`、`role`、`tenant`、任意の `idempotency_ttl`、およびそのトランザクション内で実行を許す閉じた文集合 `steps`（項目は `[[batch_tx.statements]]` と同じ。対話型トランザクションで返せない `EMIT` / `TRIGGER SCHEDULE` の `RETURNING _seq, _emitted_at, _visible_at` および `RETURNING *` を静的に拒否する）を持つ。
+  * `[[control]]` は `name`、`role`、`sql` / `sql_file` を持つ。
+* **5 つの静的証明：**
+  1. **入出力の型と 3 値状態の解決：** [パラメータと型推論](expressions.ja.md#パラメータと型推論)および [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) の規則に従い、すべての `$<名前>` の完全な型と省略可否を静的に確定する（型が 1 つに定まらないパラメータは `AMBIGUOUS_PARAM_TYPE` で拒否する）。3 値論理の比較演算（`=`、`!=`、`<`、`<=`、`>`、`>=`、`[NOT] BETWEEN`、`[NOT] IN`）にのみ現れるパラメータは `= NULL` の誤用を防ぐため生成入力型を非 `Nullable` とし、`IS [NOT] DISTINCT FROM`・`Nullable` 列への書き込み・最終引数以外の `COALESCE` に現れるパラメータは `Nullable` を許す（必須 `T`、省略可 `Opt<T>`、省略も `NULL` 指定も可 `Opt<Nullable<T>>` の 3 状態）。`optional_groups` で束ねたパラメータが対応する `OPTIONAL` 項の制御パラメータ集合と一致し All-or-Nothing 規則を型で満たすこと、および結果列に空名や重複名がないことを確かめる。
+  2. **Serializable OCC 競合爆発半径と残余 `OPTIONAL` の双極検査：**
+     * 書き込み・発行・決着を 1 つ以上含む `[[batch_tx]]` と `[[interactive_tx]]` について、すべての `OPTIONAL` を省略した**最小極**で主キー・`UNIQUE`・ビットマップ索引・`TIME KEY`・Stream 範囲のいずれも使わない全件走査（`FULL_SCAN_IN_RW_TX`）および参照先に索引のない `LINK` 横断 `WHERE`（`PATH_PREDICATE_UNNARROWED`）を拒否する（`allow_full_scan = true` で明示許可）。続けて、すべての `OPTIONAL` を有効化した**最大極**で複数ビットマップ索引の和集合となる広い競合範囲・`NOT` / `!=` / `NOT IN` ビットマップ・単一行引きでない `LINK` 被参照テーブルの削除や主キー更新（`WIDE_BITMAP_CONFLICT_IN_RW_TX`、`allow_wide_index_conflict = true` で明示許可）、`TENANT KEY` テーブルへの `tenant = "none"` アクセス（`MISSING_TENANT_ACCESS`）、および同一一括トランザクション内の `LINK` 依存逆順の `DELETE` / `TRUNCATE` を拒否する。
+     * `[[query]]` を含むすべての通常テーブル・Append-Only テーブル読み取りについて、どの索引（主キー・`UNIQUE`・単一列ビットマップ索引・`TIME KEY`・パート内転置ビットマップ索引・双方向リンク索引）も使わず残余フィルタになる `WHERE` の `OPTIONAL` 項を `UNINDEXED_OPTIONAL_PREDICATE` で拒否する（`allow_residual_optional = true` で明示許可。単一列索引を持たない `FROM <stream>`・`dead_letters()`・`scheduled_events()`・`system.*`、および `HAVING` の `OPTIONAL` は対象外）。
+  3. **キー順カーソルページングの全分岐検査：** `paginated = true` の `SELECT` が[ページング](api.ja.md#ページング)の条件を満たし、静的な `ORDER BY` または [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) の**すべてのソート分岐**で [`EXPLAIN`](sql.ja.md#explain) の `key_ordered` が `TRUE` になることを確かめる。ヒープページング（`key_ordered = FALSE`）になる分岐がある場合は `UNINDEXED_PAGINATION` で拒否する（全分岐の許可は `allow_unindexed_page = true`、特定のソート分岐ラベルだけの局所許可は `allow_unindexed_page_branches = ["<ラベル>", ...]`）。
+  4. **未購読 `EMIT`（Dead Emit）と Stream 列整合性の検査：** SQL の `EMIT`、構造化 `emits`、および `schema.sql` 内の `CREATE SCHEDULE` について、対象 Stream を購読する `CREATE CONSUMER` が 1 つ以上宣言されていることを確かめ、0 個の場合は `DEAD_EMIT_UNSUBSCRIBED` で拒否する（`allow_unsubscribed_emit = true` または `[schedule_policy]` で明示許可。多段階の DDL ロールアウトを妨げないよう [`osmia migrate validate`](migrations.ja.md#osmia-migrate-validate) ではエラーにしない）。あわせて構造化 `emits` の列存在・省略不可通常列・予約 `_` 始まりヘッダ拒否を確かめる。
+  5. **`ROLE` / `GRANT` / `TENANT` 最小権限の検査：** ロールの継承閉包（32 段以内）と組み込みロール（`admin`、`read_all`、`monitor`）を展開し、操作の `tenant` 指定（`"required"` の `ANY TENANT` と非 `SHARED` 非テナント表遮断、`"bound_jwt"` の `ACK` / `NAK` / `DEFER` / `TERM` / `PURGE SUBJECT` 禁止とシステムビュー閲覧範囲制限、`"none"` の Shard 0 制約および横断 `Query` での `CROSS TENANT SELECT`）と、`OPTIONAL` 最大極を含む全参照オブジェクト（`LINK` たどり先の `SELECT` 権限を含む）の必要権限を満たすことを確かめる。
+* **上限、出力、終了コード：**
+  * カタログ全体は `64 MiB`、1 つの `.toml` ファイルは `16 MiB`、マニフェストと参照 SQL ファイルの合計は `64 MiB`、操作数は `10,000` 個、1 トランザクションのステップ数は `1,000` 個までとし、超過は `SIZE_LIMIT_EXCEEDED` とする。
+  * 警告は持たない（[警告を返さない](errors-and-logs.ja.md#警告を返さない)）。違反が 1 つでもあればすべての対象を検査したうえでエラー（リテラルなどのデータの値は一切含めない。[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）を出力して終了コード `1` で終了する（`--format json` では `path`・`line`・`column`・`operation`・`step`・`reason`・`check_code`・`message` を持つ JSON Lines を標準出力へ書く）。
+  * すべての証明を通過した場合は終了コード `0` で終了し、`--format json` では `name` の UTF-8 バイト順に正規化された決定論的な正規 JSON IR（`schema_version: 1`。各操作の `tag`、`tenant` モードと対象 `TENANT KEY` 列が単一の名目型に揃う場合の `tenant_type`、`fingerprint`、3 値状態の `params` と `optional_groups`、`sort_switch` 分岐一覧と分岐別 `key_ordered`、再帰的型記述子を持つ `columns`、`reads`、`subscribed_consumers`、`required_privileges`、`opt_ins`、ならびに対象テーブル・Stream の制約・リンク一覧と Stream 列スキーマを含む）を標準出力へ書き出す（[静的クエリ検証と型付きコード生成](sdk.ja.md#静的クエリ検証と型付きコード生成)、[互換性](operations.ja.md#互換性)）。
 
 ## `osmia version`
 

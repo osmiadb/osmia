@@ -43,17 +43,17 @@
 | [Schedule](design/schedules.ja.md) | `CREATE SCHEDULE`、定期的なイベント発行、`TRIGGER SCHEDULE`、一時停止、cron 式、使い分けの指針 |
 | [型](design/types.ja.md) | 型の体系、`NULL`、リテラル、`CAST`、各型の規則、名目型（`CREATE TYPE`） |
 | [式と関数](design/expressions.ja.md) | 演算子、リンクをたどる式と複数項目射影、条件式、入れ子の結果、パラメータと型推論、評価の順、組み込みのスカラー関数・集計関数・テーブル値関数 |
-| [SQL](design/sql.ja.md) | 構文の記法、字句規則、SQL 文の一覧（独自拡張を含む）と送り方、SQL のスコープ、実行規則、`EXPLAIN`、文の結果と `assert`、upsert |
+| [SQL](design/sql.ja.md) | 構文の記法、字句規則、SQL 文の一覧（独自拡張を含む）と送り方、SQL のスコープ、名前付きパラメータ・`OPTIONAL`・`ORDER BY SWITCH` を含む実行規則、`EXPLAIN`、文の結果と `assert`、upsert |
 | [トランザクション](design/transactions.ja.md) | Serializable、一括と対話型、競合、結果、トランザクションの時刻、冪等キー |
 | [テナント](design/tenants.ja.md) | テナントキーとテナント ID、テナントなしのデータ、トランザクションおよび認証情報との関係、`TRUNCATE`・`PURGE`・`FENCE` |
 | [スキーマの変更](design/schema-changes.ja.md) | DDL とトランザクション、オンラインの変更、列の値の変換、削除 |
 | [ジョブ](design/jobs.ja.md) | ジョブの種類、登録、バックグラウンドの `UPDATE`、`DELETE`、`INSERT ... SELECT`、状態と操作 |
 | [マイグレーション](design/migrations.ja.md) | スキーマの宣言、マイグレーションのファイル、差分の規則、`osmia migrate`、`osmia schema inspect` |
 | [API](design/api.ja.md) | gRPC の設計方針とサービス定義、ページング、`tag`、型の Protobuf 表現、エラー |
-| [公式 SDK の契約](design/sdk.ja.md) | 接続と認証、自動やり直し、トランザクション API、Consumer ランタイム、テスト支援 |
+| [公式 SDK の契約](design/sdk.ja.md) | 接続と認証、自動やり直し、トランザクション API、Consumer ランタイム、型付きコード生成、テスト支援 |
 | [認証と権限](design/security.ja.md) | トークンと JWT、権限、組み込みのロール、システムビューの閲覧範囲、監査 |
 | [運用](design/operations.ja.md) | 起動と設定、エンドポイント、監視指標、ログ、ディスク、バックアップ、消したデータが残る時間、アップグレード、テスト |
-| [CLI](design/cli.ja.md) | サブコマンド一覧、共通オプションと環境変数、`osmia sql`、`osmia ui`、`osmia export` と `osmia import`、`osmia ready`、`osmia fmt` と `osmia lint`、安全規則 |
+| [CLI](design/cli.ja.md) | サブコマンド一覧、共通オプションと環境変数、`osmia sql`、`osmia ui`、`osmia export` と `osmia import`、`osmia ready`、`osmia fmt`・`osmia lint`・`osmia query check`、安全規則 |
 | [システムビュー](design/system-views.ja.md) | `system` 名前空間の読み取り専用ビュー、`KILL QUERY`、文の統計、テナントの統計、ノードの指標の履歴 |
 | [高可用性構成](design/high-availability.ja.md) | Tenant-Sharded Multi-Raft、シャードとテナント配置、耐えられる障害、クライアント接続、フォロワー読み取り、シャード移動と分割、復旧 |
 | [上限と名前の規則](design/limits.ja.md) | 大きさと時間の上限、エラーコード、設定値の範囲、型の上限、名前に使える文字 |

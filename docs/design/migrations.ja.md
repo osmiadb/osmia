@@ -73,7 +73,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 * 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TYPE`、`CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE CONSUMER`、`CREATE SCHEDULE`、`CREATE ROLE`、`GRANT` である。
 * 次のものを書いた場合は、エラーとする。
   * 上記以外の文。`ALTER`、`DROP`、DML、トークンの文、トークンの発行元の文を含む
-  * `IF NOT EXISTS`、`IN BACKGROUND`、パラメータ（`?`）
+  * `IF NOT EXISTS`、`IN BACKGROUND`、パラメータ（`$<名前>`）
 * 文の順に、意味はない。道具は、名前空間、ロール、名目型、テーブル、Stream、Consumer、Schedule、権限の順に読む（テーブルどうしが `LINK` で循環参照する場合も、宣言内の `CREATE TABLE` の順によらず解釈する）。ディレクトリの中の、ファイルの分け方と名前にも、意味はない。
 * コメントは書ける。コメントは、意味を持たない。
 * トークンは、宣言に書かない。値が秘密であるためである。作る文は、マイグレーションのファイルにも書けない（[マイグレーションのファイル](#マイグレーションのファイル)）。
@@ -106,7 +106,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
   * `BEGIN`、`COMMIT`、`ROLLBACK`
   * 運用制御の文
   * `CREATE TOKEN`。トークンの値を受け取る手段が、ないためである
-  * パラメータ（`?`）
+  * パラメータ（`$<名前>`）
 * この規則は、CLI が確かめる。`validate` と `up` は、何かを適用する前に、すべての未適用のファイルについて確かめる。
   * CLI が見るのは、文の区切り、文の先頭の語、文の末尾の `IN BACKGROUND`、パラメータの有無である。文法の全体は、適用する先が確かめる。
 * トランザクションには、テナント ID を指定しない。全テナント横断の DML のジョブを含むファイルを適用するには、対象テーブルの権限に加えて `ANY TENANT` 権限が要る。

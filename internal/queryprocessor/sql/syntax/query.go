@@ -52,12 +52,55 @@ func (p *parser) clauses() *Query {
 	}
 	if p.acceptKeyword("ORDER") {
 		p.expectKeyword("BY")
-		q.OrderBy = p.orderItems()
+		if isWord(p.peek(), "SWITCH") && (p.peekAt(1).kind == tParam || isWord(p.peekAt(2), "WHEN") || isWord(p.peekAt(2), "DEFAULT")) {
+			q.OrderSwitch = p.orderSwitch()
+		} else {
+			q.OrderBy = p.orderItems()
+		}
 	}
 	if p.acceptKeyword("LIMIT") {
 		q.Limit = p.expr()
 	}
 	return q
+}
+
+// orderSwitch parses SWITCH $<param> [DEFAULT '<label>'] WHEN '<label>' THEN
+// <order_item>, ... END after ORDER BY.
+func (p *parser) orderSwitch() *OrderSwitch {
+	sw := &OrderSwitch{At: p.expectKeyword("SWITCH")}
+	pt := p.expect(tParam)
+	if pt.text == "" {
+		fail(pt.pos, "ORDER BY SWITCH requires a named parameter")
+	}
+	p.params++
+	sw.Param = &Param{At: pt.pos, Index: p.params - 1, Name: pt.text}
+	if p.acceptKeyword("DEFAULT") {
+		dt := p.expect(tString)
+		sw.Default = &Literal{At: dt.pos, Kind: LiteralString, Text: dt.text}
+	}
+	for first := true; ; first = false {
+		var whenAt int
+		if first {
+			whenAt = p.expectKeyword("WHEN")
+		} else {
+			if !p.isKeyword("WHEN") {
+				break
+			}
+			whenAt = p.advance().pos
+		}
+		lt := p.expect(tString)
+		p.expectKeyword("THEN")
+		sw.Branches = append(sw.Branches, &OrderWhen{
+			At:      whenAt,
+			Label:   &Literal{At: lt.pos, Kind: LiteralString, Text: lt.text},
+			OrderBy: p.orderItems(),
+		})
+	}
+	if p.isKeyword("ELSE") {
+		fail(p.peek().pos, "ORDER BY SWITCH does not take ELSE; use DEFAULT")
+	}
+	p.expectKeyword("END")
+	return sw
 }
 
 // orderItems parses the items of ORDER BY, after BY.
@@ -96,7 +139,7 @@ func (p *parser) selectCore() *Select {
 		s.From = p.from()
 	}
 	if p.acceptKeyword("WHERE") {
-		s.Where = p.expr()
+		s.Where = p.topCondition()
 	}
 	if p.acceptKeyword("GROUP") {
 		p.expectKeyword("BY")
@@ -106,7 +149,7 @@ func (p *parser) selectCore() *Select {
 		}
 	}
 	if p.acceptKeyword("HAVING") {
-		s.Having = p.expr()
+		s.Having = p.topCondition()
 	}
 	return s
 }

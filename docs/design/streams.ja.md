@@ -92,20 +92,20 @@ CREATE STREAM billing.daily_report_ticks WITH (
 
 ```sql
 EMIT INTO billing.invoice_paid (invoice_id, amount)
-  VALUES (?, ?)
-  HEADERS MAP['traceparent' => ?, 'source' => 'billing'];
+  VALUES ($invoice_id, $amount)
+  HEADERS MAP['traceparent' => $traceparent, 'source' => 'billing'];
 ```
 
 * ヘッダは、文字列のキーと文字列の値の組からなる平らなマップである。1 つのキーには 1 つの値だけを持つ。
 * ヘッダの型は、SQL では `Map(STRING, STRING)` である（[`Map`](types.ja.md#map)）。値が `STRING` でない場合は、`CAST` で明示的に変換する。
 * `_` で始まるヘッダの名前は、DB が予約する。利用者が `_` で始まるヘッダを `EMIT` しようとした場合はエラー（`INVALID_VALUE`）とする。
-* ヘッダの名前や数が実行時まで決まらない場合は、`HEADERS ?` に `Map(STRING, STRING)` のパラメータを渡す。
+* ヘッダの名前や数が実行時まで決まらない場合は、`HEADERS $headers` に `Map(STRING, STRING)` のパラメータを渡す。
 
 ### 順序キー
 
 ```sql
 EMIT INTO shipping.order_shipped (order_id, carrier)
-  VALUES (?, ?)
+  VALUES ($order_id, $carrier)
   ORDERING KEY 'order:7';
 ```
 
@@ -165,7 +165,7 @@ EMIT INTO billing.daily_report_ticks;
 
 ```sql
 EMIT INTO orders.payment_timers (order_id)
-  VALUES (?)
+  VALUES ($order_id)
   VISIBLE AFTER INTERVAL '30 minutes'
     NAMED 'order:123:expire'
     ON CONFLICT IGNORE
@@ -198,7 +198,7 @@ CANCEL FROM <stream> NAMED <式>;
 ```
 
 ```sql
-CANCEL ?;
+CANCEL $receipt;
 CANCEL FROM orders.payment_timers NAMED 'order:123:expire';
 ```
 

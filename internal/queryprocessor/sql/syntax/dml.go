@@ -58,18 +58,24 @@ func (p *parser) onConflict() *OnConflict {
 	p.expectKeyword("SET")
 	c.Set = p.assignments()
 	if p.acceptKeyword("WHERE") {
-		c.Where = p.expr()
+		c.Where = p.topCondition()
 	}
 	return c
 }
 
-// assignments parses <column> = <expression>, ...
+// assignments parses [OPTIONAL] <column> = <expression>, ...
 func (p *parser) assignments() []*Assignment {
 	var list []*Assignment
 	for {
+		at := p.peek().pos
+		opt := false
+		if isWord(p.peek(), "OPTIONAL") && isName(p.peekAt(1)) && p.peekAt(2).kind == tEq {
+			p.acceptKeyword("OPTIONAL")
+			opt = true
+		}
 		col := p.ident("the name of a column")
 		p.expect(tEq)
-		list = append(list, &Assignment{Column: col, Value: p.expr()})
+		list = append(list, &Assignment{At: at, Optional: opt, Column: col, Value: p.expr()})
 		if p.peek().kind != tComma {
 			return list
 		}
@@ -84,7 +90,7 @@ func (p *parser) update() *Update {
 	p.expectKeyword("SET")
 	u.Set = p.assignments()
 	if p.acceptKeyword("WHERE") {
-		u.Where = p.expr()
+		u.Where = p.topCondition()
 	}
 	u.Returning = p.returning()
 	u.InBackground = p.inBackground()
@@ -108,7 +114,7 @@ func (p *parser) delete() *Delete {
 		d.Table = p.objectName("the name of a table")
 	}
 	if p.acceptKeyword("WHERE") {
-		d.Where = p.expr()
+		d.Where = p.topCondition()
 	}
 	if d.DeadLetters != nil && p.acceptKeyword("LIMIT") {
 		d.Limit = p.expr()

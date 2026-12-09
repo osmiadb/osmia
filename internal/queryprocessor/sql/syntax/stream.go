@@ -361,7 +361,7 @@ func (p *parser) emit() *Emit {
 		}
 		e.From = p.from()
 		if p.acceptKeyword("WHERE") {
-			e.Where = p.expr()
+			e.Where = p.topCondition()
 		}
 		if p.acceptKeyword("ORDER") {
 			p.expectKeyword("BY")

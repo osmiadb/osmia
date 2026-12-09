@@ -361,6 +361,9 @@ type binder struct {
 // specifications. A statement of a kind that this server does not run fails
 // with UNIMPLEMENTED.
 func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
+	if p.NamedParams {
+		return Bound{}, notBuilt("this server does not build named parameters")
+	}
 	if req.Paginated {
 		inner := p.Statement
 		if ex, ok := inner.(*syntax.Explain); ok {

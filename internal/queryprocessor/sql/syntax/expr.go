@@ -19,8 +19,83 @@ var (
 	precPostfix = operators.LevelPostfix.Precedence()
 )
 
-// expr parses an expression.
-func (p *parser) expr() Expr { return p.exprPrec(precOr) }
+// expr parses an expression outside a top-level WHERE or HAVING clause.
+func (p *parser) expr() Expr {
+	saved := p.allowOptional
+	p.allowOptional = false
+	x := p.exprPrec(precOr)
+	p.allowOptional = saved
+	return x
+}
+
+// topCondition parses the condition of WHERE or HAVING, allowing OPTIONAL
+// (<condition>) only as the whole condition or as direct operands of top-level
+// AND.
+func (p *parser) topCondition() Expr {
+	saved := p.allowOptional
+	p.allowOptional = true
+	x := p.exprPrec(precOr)
+	p.allowOptional = saved
+	checkTopOptional(x)
+	return x
+}
+
+// checkTopOptional checks that OPTIONAL appears only as x itself or as direct
+// terms of a top-level AND chain.
+func checkTopOptional(x Expr) {
+	if _, ok := x.(*Optional); ok {
+		return
+	}
+	if ch, ok := x.(*Chain); ok && ch.Op == OpAnd {
+		for _, term := range ch.Terms {
+			if _, ok := term.(*Optional); ok {
+				continue
+			}
+			checkNoOptional(term)
+		}
+		return
+	}
+	checkNoOptional(x)
+}
+
+func checkNoOptional(x Expr) {
+	if x == nil {
+		return
+	}
+	switch e := x.(type) {
+	case *Optional:
+		fail(e.At, "OPTIONAL is allowed only as a top-level term of WHERE or HAVING")
+	case *Unary:
+		checkNoOptional(e.X)
+	case *Binary:
+		checkNoOptional(e.L)
+		checkNoOptional(e.R)
+	case *Chain:
+		for _, t := range e.Terms {
+			checkNoOptional(t)
+		}
+	case *Fold:
+		checkNoOptional(e.First)
+		for _, st := range e.Steps {
+			checkNoOptional(st.Y)
+		}
+	case *IsNull:
+		checkNoOptional(e.X)
+	case *Between:
+		checkNoOptional(e.X)
+		checkNoOptional(e.Low)
+		checkNoOptional(e.High)
+	case *In:
+		checkNoOptional(e.X)
+		for _, it := range e.List {
+			checkNoOptional(it)
+		}
+	case *Like:
+		checkNoOptional(e.X)
+		checkNoOptional(e.Pattern)
+		checkNoOptional(e.Escape)
+	}
+}
 
 // exprPrec parses an expression whose operators are at the level min or
 // tighter.
@@ -129,13 +204,19 @@ func (p *parser) prefix(min int) (Expr, int) {
 		}
 		p.advance()
 		p.enter()
+		saved := p.allowOptional
+		p.allowOptional = false
 		x := p.exprPrec(precNot)
+		p.allowOptional = saved
 		p.leave()
 		return &Unary{At: t.pos, Op: OpNot, X: x}, precNot
 	case t.kind == tMinus:
 		p.advance()
 		p.enter()
+		saved := p.allowOptional
+		p.allowOptional = false
 		x := p.exprPrec(precUnary)
+		p.allowOptional = saved
 		p.leave()
 		return &Unary{At: t.pos, Op: OpNeg, X: x}, precUnary
 	}
@@ -342,13 +423,16 @@ func (p *parser) primary() Expr {
 	case tParam:
 		p.advance()
 		p.params++
-		return &Param{At: t.pos, Index: p.params - 1}
+		return &Param{At: t.pos, Index: p.params - 1, Name: t.text}
 	case tLParen:
 		p.advance()
 		p.enter()
 		defer p.leave()
 		if p.startsQuery(0) {
+			saved := p.allowOptional
+			p.allowOptional = false
 			q := p.query()
+			p.allowOptional = saved
 			p.expect(tRParen)
 			return &Subquery{At: t.pos, Query: q}
 		}
@@ -384,6 +468,9 @@ func (p *parser) primary() Expr {
 			return &TypedLiteral{At: t.pos, Type: k, Text: next.text}
 		}
 		if next.kind == tLParen {
+			if isWord(t, "OPTIONAL") {
+				return p.optional()
+			}
 			if isWord(t, "EXISTS") && p.startsQuery(2) {
 				return p.exists()
 			}
@@ -438,6 +525,21 @@ func (p *parser) call() Expr {
 		p.expect(tRParen)
 	}
 	return c
+}
+
+// optional parses OPTIONAL (<condition>).
+func (p *parser) optional() Expr {
+	if !p.allowOptional {
+		fail(p.peek().pos, "OPTIONAL is allowed only as a top-level term of WHERE or HAVING")
+	}
+	at := p.advance().pos
+	p.markFold(at)
+	p.expect(tLParen)
+	p.enter()
+	cond := p.expr()
+	p.leave()
+	p.expect(tRParen)
+	return &Optional{At: at, Cond: cond}
 }
 
 // exists parses EXISTS (subquery).

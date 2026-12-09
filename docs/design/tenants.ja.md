@@ -158,7 +158,7 @@ ROLLBACK;
 ```sql
 BEGIN FOR TENANT 'tenant_42';
   UPDATE invoices SET status = 'PAID' WHERE id = 7;
-  EMIT INTO invoice_paid (invoice_id, amount) VALUES (7, ?);
+  EMIT INTO invoice_paid (invoice_id, amount) VALUES (7, $amount);
 COMMIT;
 ```
 

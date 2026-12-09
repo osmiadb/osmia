@@ -61,7 +61,7 @@ func (p *parser) redriveConsumer() *RedriveConsumer {
 	p.advance()
 	r.Consumer = p.objectName("the name of a consumer")
 	if p.acceptKeyword("WHERE") {
-		r.Where = p.expr()
+		r.Where = p.topCondition()
 	}
 	if p.acceptKeyword("LIMIT") {
 		r.Limit = p.expr()

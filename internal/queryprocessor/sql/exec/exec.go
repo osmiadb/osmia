@@ -228,6 +228,9 @@ func Check(p *syntax.Parsed, params int, rpc statements.Rpc, tn tenant.ID) error
 		//msgcheck:allow the names of the kind and of its class are constants of the list of the statements, such as CREATE TABLE and DDL
 		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send "+kind.Name()+", which is a statement of the class "+class.Title()+"; send it in a transaction without a tenant ID")
 	}
+	if p.NamedParams {
+		return dberr.New(reasons.Unimplemented, "this server does not build named parameters")
+	}
 	if params != p.Params {
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement has %d parameters, and the request sends %d values", p.Params, params))
 	}

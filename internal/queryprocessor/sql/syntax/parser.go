@@ -51,8 +51,11 @@ const MaxDepth = 1000
 // Parsed is a parsed statement.
 type Parsed struct {
 	Statement Statement
-	// Params is the number of parameters ('?') in the statement.
+	// Params is the number of parameter placeholders ('?' or '$<name>') in
+	// the statement.
 	Params int
+	// NamedParams reports whether the statement uses any '$<name>' parameter.
+	NamedParams bool
 }
 
 // Error is an error in a statement.
@@ -120,7 +123,7 @@ func Parse(sql string) (parsed *Parsed, err *Error) {
 	if p.peek().kind != tEOF {
 		p.unexpected("the end of the statement")
 	}
-	return &Parsed{Statement: s, Params: p.params}, nil
+	return &Parsed{Statement: s, Params: p.params, NamedParams: p.lex.namedParams}, nil
 }
 
 // ParseType parses a type as a statement writes it, such as
@@ -226,6 +229,9 @@ type parser struct {
 	last int
 	// queries counts the queries that the parser read, subqueries included.
 	queries int
+	// allowOptional is true while parsing the top-level AND terms of WHERE
+	// or HAVING, where OPTIONAL (<condition>) is permitted.
+	allowOptional bool
 	// folded, when non-nil, records the byte offsets of unquoted identifier
 	// tokens that the grammar interprets case-insensitively (contextual
 	// keywords, built-in type names, and built-in function names).

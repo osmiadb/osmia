@@ -49,6 +49,9 @@ type deferredParam struct {
 // want. It rejects any '?' whose complete type is not uniquely fixed from
 // static context with TYPE_MISMATCH at e.Pos().
 func (b *binder) compileParam(e *syntax.Param, want expect) (*Expr, error) {
+	if e.Name != "" {
+		return nil, notBuilt("this server does not build named parameters")
+	}
 	if err := b.rule.param(e.Pos()); err != nil {
 		return nil, err
 	}
@@ -66,6 +69,9 @@ func (b *binder) compileParam(e *syntax.Param, want expect) (*Expr, error) {
 // compileExactParam binds '?' directly inside CAST(? AS <type>) to to with
 // Exact: true, preserving nullability, DECIMAL digits, and TIMESTAMP zone.
 func (b *binder) compileExactParam(p *syntax.Param, to types.Type) (*Expr, error) {
+	if p.Name != "" {
+		return nil, notBuilt("this server does not build named parameters")
+	}
 	if err := b.rule.param(p.Pos()); err != nil {
 		return nil, err
 	}

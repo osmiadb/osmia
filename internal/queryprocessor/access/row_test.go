@@ -254,24 +254,25 @@ func TestDecodeRowRefusesBytesThatEncodeRowDoesNotWrite(t *testing.T) {
 }
 
 // FuzzDecodeRow decodes the bytes as a key and a value of a row of a table
-// whose columns have every column ID up to the highest. A row that it takes
-// encodes to the same bytes.
+// whose columns have every column ID up to the highest. A row that it takes,
+// with its row ID, encodes to the same bytes.
 func FuzzDecodeRow(f *testing.F) {
 	tbl := accounts(f, 5)
 	r := rand.New(rand.NewPCG(seed, 4))
 	for range 8 {
-		key, value, err := tbl.EncodeRow(randomRow(r, tbl))
+		// Half of the seeds have the row ID prefix.
+		key, value, err := tbl.EncodeRowWithID(randomRow(r, tbl), r.Uint64N(2)*(r.Uint64()>>1+1))
 		if err != nil {
-			f.Fatalf("EncodeRow: %v", err)
+			f.Fatalf("EncodeRowWithID: %v", err)
 		}
 		f.Add(key, value)
 	}
 	f.Fuzz(func(t *testing.T, key, value []byte) {
-		row, err := tbl.DecodeRow(key, value)
+		row, rowID, err := tbl.DecodeRowWithID(key, value)
 		if err != nil {
 			return
 		}
-		gotKey, gotValue, err := tbl.EncodeRow(row)
+		gotKey, gotValue, err := tbl.EncodeRowWithID(row, rowID)
 		if err != nil || !bytes.Equal(gotKey, key) || !bytes.Equal(gotValue, value) {
 			t.Errorf("the row %#v of the key %x and the value %x encodes to %x, %x, %v", row, key, value, gotKey, gotValue, err)
 		}

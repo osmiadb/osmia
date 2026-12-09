@@ -302,6 +302,8 @@ func (b *binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, erro
 		return b.compileLike(e, sc)
 	case *syntax.Case:
 		return b.compileCase(e, sc, want)
+	case *syntax.Optional:
+		return nil, notBuilt("this server does not build OPTIONAL")
 	case *syntax.Exists:
 		return b.compileExists(e, sc)
 	case *syntax.Subquery:

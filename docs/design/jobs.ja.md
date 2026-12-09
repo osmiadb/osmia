@@ -65,7 +65,7 @@ DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days' IN BACKGROU
 ### 書ける文
 
 * 対象は、1 つのテーブルである。`dead_letters()` には、付けられない。
-* `WHERE` と `SET` の中に、他のテーブルを読むサブクエリを書ける。パラメータも書ける。`WHERE` は省略できる。
+* `WHERE` と `SET` の中に、他のテーブルを読むサブクエリ、パラメータ（`$<名前>`）、および [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) を書ける（ただし `UPDATE ... IN BACKGROUND` で登録時にすべての `SET` 代入項が省略された場合は、何も書き換えないジョブを作らないため `INVALID_REQUEST` とする）。`WHERE` は省略できる。
 * 次のものは、書けない。
   * 主キーの列への代入。行が、まだ処理していない範囲へ動くと、2 回処理されるためである。
   * 対象のテーブル自身を読むサブクエリと `WITH`。結果が、塊の境目によって変わるためである。
@@ -196,10 +196,10 @@ IN BACKGROUND;
 ```
 
 ```sql
-SELECT * FROM system.jobs WHERE id = ?;
-PAUSE JOB ?;
-RESUME JOB ?;
-KILL JOB ?;
+SELECT * FROM system.jobs WHERE id = $job_id;
+PAUSE JOB $job_id;
+RESUME JOB $job_id;
+KILL JOB $job_id;
 ```
 
 * `<式>` は、ジョブの ID を表す `UUID` の式である。

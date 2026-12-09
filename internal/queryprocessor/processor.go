@@ -696,6 +696,15 @@ func walkQueryForShared(q *syntax.Query, cat catalog.Reader) (bool, error) {
 			return ok, err
 		}
 	}
+	if sw := q.OrderSwitch; sw != nil {
+		for _, br := range sw.Branches {
+			for _, o := range br.OrderBy {
+				if ok, err := walkExprForShared(o.Expr, cat); err != nil || ok {
+					return ok, err
+				}
+			}
+		}
+	}
 	return walkExprForShared(q.Limit, cat)
 }
 
@@ -807,6 +816,8 @@ func walkExprForShared(expr syntax.Expr, cat catalog.Reader) (bool, error) {
 			}
 		}
 		return walkExprForShared(e.Filter, cat)
+	case *syntax.Optional:
+		return walkExprForShared(e.Cond, cat)
 	case *syntax.Exists:
 		return walkQueryForShared(e.Query, cat)
 	case *syntax.Subquery:

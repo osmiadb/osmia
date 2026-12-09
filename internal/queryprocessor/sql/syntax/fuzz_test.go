@@ -40,6 +40,8 @@ func FuzzParse(f *testing.F) {
 		"ALTER TABLE t ADD CONSTRAINT u CHECK (a > 0)",
 		"CREATE APPEND ONLY TABLE f (at TIMESTAMP, eid UUID, uid UUID, TIME KEY (at), DEDUP KEY (eid), SUBJECT KEY (uid)) TTL at + INTERVAL '30 days'",
 		"SELECT date_trunc('hour', at) AS h, count(*) FILTER (WHERE n > 0) FROM f GROUP BY h FILL FROM ? TO ? STEP '1 hour' TIME ZONE 'UTC'",
+		"SELECT id FROM t WHERE OPTIONAL (status = $status) ORDER BY SWITCH $sort DEFAULT 'newest' WHEN 'newest' THEN id DESC END",
+		"UPDATE t SET OPTIONAL name = $name WHERE id = $id",
 		"DROP STREAM IF EXISTS e CASCADE",
 		"TRUNCATE STREAM e",
 		"EMIT INTO e TYPE ? ORDERING KEY 'k' HEADERS MAP['a' => ?, 'b' => 'c'] PAYLOAD CAST(? AS BYTES) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE RETURNING receipt",

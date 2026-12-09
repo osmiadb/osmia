@@ -861,7 +861,7 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		if parsed, perr := syntax.Parse(sql); perr == nil {
 			isQueryClass = parsed.Statement.Kind().Class().Sends(statements.RpcQuery)
 			_, isExplain = parsed.Statement.(*syntax.Explain)
-			if q, ok := parsed.Statement.(*syntax.Query); ok && len(q.OrderBy) > 0 {
+			if q, ok := parsed.Statement.(*syntax.Query); ok && (len(q.OrderBy) > 0 || q.OrderSwitch != nil) {
 				hasOrderBy = true
 			}
 		}

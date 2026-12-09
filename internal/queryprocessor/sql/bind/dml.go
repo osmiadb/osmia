@@ -193,6 +193,9 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int, []*Expr, error) {
 	targets, values := make([]int, len(set)), make([]*Expr, len(set))
 	for i, a := range set {
+		if a.Optional {
+			return nil, nil, notBuilt("this server does not build SET OPTIONAL")
+		}
 		pos, ok := t.Def.ColumnIndexByName(a.Column.Name)
 		if !ok {
 			return nil, nil, notFound("column", t.Object+"."+a.Column.Name)

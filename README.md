@@ -40,7 +40,7 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 | --- | --- |
 | Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, plus retries, ordering keys, and SQL-queryable DLQ |
 | Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, and row/column `TTL` |
-| `WHERE tenant_id = ?`, noisy-neighbor guards, and manual sharding | `TENANT KEY` isolation, built-in per-tenant fairness and quotas, and automatic sharding |
+| `WHERE tenant_id = $tenant_id`, noisy-neighbor guards, and manual sharding | `TENANT KEY` isolation, built-in per-tenant fairness and quotas, and automatic sharding |
 | Separate analytics DB for in-app dashboards and audit logs | Built-in `APPEND ONLY` columnar tables with automatic `TTL` |
 | Slow `OFFSET` queries and hand-rolled cursor pagination | Native forward and backward cursor pagination on every query |
 | Composite-index explosion, query-plan surprises, and index hints | Single-column `INDEX (<column>)` declared in `CREATE TABLE`, combined automatically at read time |
@@ -148,9 +148,9 @@ When your app creates a task, it saves the row, emits an event, and schedules a 
 
 ```sql
 BEGIN FOR TENANT 'tenant_42';
-  INSERT INTO tasks (project_id, title) VALUES (?, ?);
-  EMIT INTO notifications (task_id, kind) VALUES (?, 'task.created');
-  EMIT INTO notifications (task_id, kind) VALUES (?, 'task.remind')
+  INSERT INTO tasks (project_id, title) VALUES ($project_id, $title);
+  EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.created');
+  EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.remind')
     VISIBLE AFTER INTERVAL '7 days';
 COMMIT;
 ```
@@ -159,9 +159,9 @@ Background workers get the same guarantee when consuming events. A worker update
 
 ```sql
 BEGIN FOR TENANT 'tenant_42';
-  UPDATE tasks SET status = 'DONE' WHERE id = ?;
-  INSERT INTO activity_logs (task_id, action) VALUES (?, 'completed');
-  ACK ?;  -- marks the received event as done using its receipt
+  UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
+  INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
+  ACK $receipt;  -- marks the received event as done using its receipt
 COMMIT;
 ```
 
@@ -214,6 +214,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ### Official migrations, official SDK, and fast tests
 
 * **Declarative schema migrations.** Edit `schema.sql`, generate a migration with `osmia migrate diff`, verify it in CI with `osmia migrate validate`, and apply it with `osmia migrate up`. Diff and validation run the real engine in memory without starting a server.
+* **Static query verification and typed SDK codegen (`osmia query check`).** Write one declarative query with named `$param` parameters, `OPTIONAL` filters or `SET OPTIONAL` partial updates, and closed `ORDER BY SWITCH` branches; `osmia query check` statically proves types, OCC conflict bounds, key-ordered pagination, Stream subscriptions, and `ROLE` / `TENANT` privileges against `schema.sql` in memory and generates type-safe SDK wrappers.
 * **Official SDK (`osmiadb`).** Automatic idempotency keys, jittered retries, consumer flow control, automatic lease extension for long-running jobs, and graceful shutdown come built in.
 * **Instant tests for time-based workflows.** Start `osmia --in-memory` in integration tests and advance its virtual clock (`AdvanceClock`) to test 30-day reminders, schedules, TTLs, and retry timeouts in milliseconds.
 
@@ -253,7 +254,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42
 
 * **Clone your whole backend as easily as a frontend worktree.** Spinning up a git worktree on another port is easy for frontends, whereas duplicating Docker containers for a database, Redis, job queues, and cron on separate ports is usually a chore. With OsmiaDB, tables, rows, Streams, Consumers, Schedules, and applied migrations copy straight into a single-binary in-memory server without stopping your main dev DB, and vanish cleanly when you stop the process.
 * **Pull just one buggy tenant from staging and reproduce locally.** Pass `--tenant` to copy the schema, non-tenant tables, and only that tenant's rows into memory without downloading everyone else's data, so you or an agent can debug the exact state right away.
-* **Even if an agent forgets `WHERE tenant_id = ?`, tenants never leak.** The scariest AI-generated bugs pass unit tests and leak or corrupt data in production. `TENANT KEY` enforces isolation at the transaction boundary, while `Serializable` transactions and atomic `EMIT` / `ACK` eliminate missing locks and dual-write bugs.
+* **Even if an agent forgets `WHERE tenant_id = $tenant_id`, tenants never leak.** The scariest AI-generated bugs pass unit tests and leak or corrupt data in production. `TENANT KEY` enforces isolation at the transaction boundary, while `Serializable` transactions and atomic `EMIT` / `ACK` eliminate missing locks and dual-write bugs.
 * **One `schema.sql` and an official Agent Skill fit your whole backend in context.** Tables, history tables, Streams, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs.
 * **Zero composite-index puzzles or production-only plan regressions.** Agents declare single-column `INDEX (<column>)` definitions without guessing column order, and a query that is fast on small local data never switches to a different plan and stalls on a large tenant or skewed filter in production.
 * **Millisecond feedback loops and a non-interactive CLI that never hangs.** `osmia migrate validate` checks migrations in memory without a server, and `AdvanceClock` tests 30-day reminders and TTLs in milliseconds without `sleep`. Every operation runs through the `osmia` CLI, which defaults to JSON output in non-TTY shells. `migrate diff` never hangs on prompts or guesses a `DROP`, and errors and logs never expose row values or secrets.

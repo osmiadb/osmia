@@ -77,6 +77,10 @@ func TestStatements(t *testing.T) {
 		{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, n INT64, TIME INDEX (at), INDEX (n), CHECK (n > 0))", "(create-append-only-table f (column at TIMESTAMP) (column n INT64) (check (> n 0)) (index n) (time-index at))"},
 		{"CREATE APPEND ONLY TABLE f (at TIMESTAMP, eid UUID, uid UUID, tags Array(STRING), TIME KEY (at), DEDUP KEY (eid), SUBJECT KEY (uid), INDEX (tags))", "(create-append-only-table f (column at TIMESTAMP) (column eid UUID) (column uid UUID) (column tags (ARRAY STRING)) (index tags) (time-key at) (dedup-key eid) (subject-key uid))"},
 		{"SELECT date_trunc('day', at, 'Asia/Tokyo') AS d, count(*) FILTER (WHERE n > 0) FROM f GROUP BY d FILL FROM ? TO ? STEP '1 day' TIME ZONE 'Asia/Tokyo' ORDER BY d", "(query (select [(call date_trunc 'day' at 'Asia/Tokyo') as d, (call count * (filter (> n 0)))] (from f) (group-by d) (fill ?0 ?1 '1 day' (time-zone 'Asia/Tokyo'))) (order-by d))"},
+		{"SELECT id, title FROM tasks WHERE project_id = $project_id AND OPTIONAL (status = $status) AND OPTIONAL (assignee_id IS NOT DISTINCT FROM $assignee_id) ORDER BY SWITCH $sort DEFAULT 'newest' WHEN 'newest' THEN created_at DESC WHEN 'due_soon' THEN due_date ASC NULLS LAST, priority DESC END", "(query (select [id, title] (from tasks) (where (and (= project_id $project_id) (optional (= status $status)) (optional (not-distinct-from assignee_id $assignee_id))))) (order-by-switch $sort (default 'newest') (when 'newest' created_at desc) (when 'due_soon' due_date nulls-last, priority desc)))"},
+		{"UPDATE tasks SET OPTIONAL title = $title, OPTIONAL assignee_id = $assignee_id, updated_at = NOW() WHERE id = $id RETURNING id", "(update tasks (set (optional title = $title), (optional assignee_id = $assignee_id), updated_at = (call NOW)) (where (= id $id)) (returning [id]))"},
+		{"UPDATE t SET optional = 1 WHERE optional = 2", "(update t (set optional = 1) (where (= optional 2)))"},
+		{"SELECT optional, switch FROM t ORDER BY switch ASC", "(query (select [optional, switch] (from t)) (order-by switch))"},
 		{"create append only table if not exists s.f (time TIMESTAMP, ttl INT64, time index (time)) ttl time + INTERVAL '1 day'", "(create-append-only-table if-not-exists s.f (column time TIMESTAMP) (column ttl INT64) (time-index time) (ttl (+ time (INTERVAL '1 day'))))"},
 		{"CREATE TABLE t (id INT64, at TIMESTAMP, memo STRING TTL at + INTERVAL '30 days' SET '', PRIMARY KEY (id)) TTL at", "(create-table t (column id INT64) (column at TIMESTAMP) (column memo STRING (ttl (+ at (INTERVAL '30 days')) '')) (primary-key (id)) (ttl at))"},
 
@@ -115,8 +119,30 @@ func TestParams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parsed.Params != 4 {
-		t.Errorf("Params = %d, want 4", parsed.Params)
+	if parsed.Params != 4 || parsed.NamedParams {
+		t.Errorf("Params = %d NamedParams = %v, want 4 false", parsed.Params, parsed.NamedParams)
+	}
+
+	named, err := Parse("SELECT * FROM t WHERE a = $a AND OPTIONAL (b = $b)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if named.Params != 2 || !named.NamedParams {
+		t.Errorf("Params = %d NamedParams = %v, want 2 true", named.Params, named.NamedParams)
+	}
+
+	for _, bad := range []string{
+		"SELECT OPTIONAL (a = $a) FROM t",
+		"SELECT * FROM t WHERE NOT OPTIONAL (a = $a)",
+		"SELECT * FROM t WHERE OPTIONAL (a = $a) OR b = 1",
+		"SELECT * FROM t WHERE (OPTIONAL (a = $a))",
+		"SELECT * FROM t WHERE OPTIONAL (OPTIONAL (a = $a))",
+		"SELECT * FROM t ORDER BY SWITCH ? WHEN 'a' THEN id END",
+		"SELECT * FROM t ORDER BY SWITCH $s WHEN 'a' THEN id ELSE id DESC END",
+	} {
+		if _, err := Parse(bad); err == nil || err.Reason().Reason() != "SQL_SYNTAX" {
+			t.Errorf("Parse(%q) = %v, want SQL_SYNTAX", bad, err)
+		}
 	}
 }
 

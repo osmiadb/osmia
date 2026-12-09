@@ -24,6 +24,7 @@ OsmiaDB の公式 SDK（パッケージ名 `osmiadb`）は、対応するすべ�
 
 * **対話型トランザクション（主な入り口）：** コールバック関数を受け取る API（例：`db.Transaction(ctx, opts, func(tx) error)`）を提供する。競合（`ABORTED`）や一時的な接続断（`UNAVAILABLE`）が発生した場合は、コールバック関数ごと自動でやり直す。コールバックがエラーを返した場合やパニックした場合はロールバックする。
 * **一括トランザクション：** 複数の SQL 文、`assert`、構造化 `AppendBatch`、構造化 `EmitMutation`、`Settlement` を 1 回の `ExecuteTx` に束ねて送る API を提供する。
+* **3 値状態の名前付きパラメータ：** SQL 文のパラメータ（`Query`、`ExecuteTx`、`Transaction`、`Control`）は先頭の `$` を除いたパラメータ名のマップとして受け取り、キー不在（未指定 / [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) の省略）・明示的な `NULL`（`null_value`）・型付きの値の 3 状態を混同せずに送信できる表現を提供する（言語の `nil` / `undefined` ひとつに未指定と明示 `NULL` を潰さない。[実行規則](sql.ja.md#実行規則)）。
 * **未可視イベントのリース延長：** `VISIBLE AFTER` で発行された `receipt` について、処理の実行中に期限が切れる前に自動で `Settle`（`Extend`）を送り続けるヘルパーを提供する（[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend)）。呼び出し元のコンテキストがキャンセルされるか期限に達したとき、またはコールバックが返ったときは、ただちに延長を止める。`Extend` が `RECEIPT_INVALID` で失敗したとき、または一時的な失敗が続いてローカルの単調時計で見積もった期限（直近の起点または `Extend` 送信開始時刻に期間を足した時刻）までに延長できなかったときは、ただちに処理のコンテキストをキャンセルして延長を止める。
 * **読み取り専用クエリとページング：** `Query` ストリームをイテレータとして提供するほか、[ページング](api.ja.md#ページング)の 1 ページを取得して `rows`・`next_page_token`・`prev_page_token` を返す API（`Query` と対話型トランザクション内の両方）と、`next_page_token` が空になるまで自動で次ページをたどるイテレータを提供する。
   * 1 ページを取得する API は、`page_size` 行がそろうか、範囲の終端に達するまで、続きのリクエストを送ってから返す。返す行が `page_size` より少ないのは、終端に達したときだけである。サーバーは、走査量の上限で、`page_size` より少ない行と続きのトークンを返すことがある（[ページング](api.ja.md#ページング)）。アプリが行の数で終わりを判断しても、誤らないようにするためである。呼び出しの期限は、送るリクエストの全体に働く。
@@ -51,7 +52,18 @@ OsmiaDB の公式 SDK（パッケージ名 `osmiadb`）は、対応するすべ�
 * 各言語の標準 UUID 型は、小文字でハイフン付きの標準形式へ変換して送信する（[`UUID`](types.ja.md#uuid)）。
 * テナント ID に `UUID` や整数型が渡された場合は、[テナント ID](tenants.ja.md#テナント-id) の規則に従って正規化した文字列に変換して送信する。
 * `DECIMAL`、`TIMESTAMP`、`DATE`、`INTERVAL`、`Array(T)` などの各型は、[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)に従って暗黙の精度劣化なく受け渡す。
-* 名目型（[名目型](types.ja.md#名目型)）は、実行時のパラメータと結果の `Value`（`Consume` の `DeliveredMessage.values` を含む）では基底スカラー型と同じ規則で変換し、結果メタデータの `Column.type`（`DeliveredMessage.columns` を含む）には `<schema>.<type>` をそのまま保持する（呼び出し側や外部のコード生成ツールが、`Query` と `Consume` の両方で言語ごとの区別された型へ 1 対 1 に対応付けられるようにするため）。
+* 名目型（[名目型](types.ja.md#名目型)）は、実行時のパラメータと結果の `Value`（`Consume` の `DeliveredMessage.values` を含む）では基底スカラー型と同じ規則で変換し、結果メタデータの `Column.type`（`DeliveredMessage.columns` を含む）には `<schema>.<type>` をそのまま保持する（呼び出し側やコード生成ツールが、`Query` と `Consume` の両方で言語ごとの区別された型へ 1 対 1 に対応付けられるようにするため）。
+* **`Consume` 配信の列名照合と前方互換性：** 型付きイベントを構造体やレコードへ復号するときは、列の位置（順序）ではなく `DeliveredMessage.columns` の `Column.name` でフィールドを対応付ける。即時のオンライン `ALTER STREAM ... ADD COLUMN`（[変更できるもの](schema-changes.ja.md#変更できるもの)）を実行した直後のローリングデプロイ中に古いワーカーが新しい列を含む配信を受け取っても失敗しないよう、受け手の型に存在しない未知の列はエラーにせず読み飛ばす（[互換性](operations.ja.md#互換性)）。反対に、受け手の型が要求する列が配信メッセージに存在しない場合（`DROP COLUMN` や `RENAME COLUMN` 後など）または列の型が一致しない場合は、黙ってゼロ値で埋めずに復号エラーとし、[Consumer ランタイム](#consumer-ランタイム)の失敗規則に従う。
+
+## 静的クエリ検証と型付きコード生成
+
+* 各言語の公式型付きコード生成器（Go では `sdk/go/cmd/osmiadb-codegen-go`、他言語の公式 SDK リポジトリではそれぞれの言語の生成器）は、SQL パーサや型推論器を言語ごとに再実装せず、[`osmia query check --format json`](cli.ja.md#osmia-query-check) が出力する言語中立の正規 JSON IR（`schema_version: 1`）だけを入力とする（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+* 生成コードは、公開している公式 SDK のランタイム API の上に次の型安全な契約を構成する。
+  * **名目型と `TENANT KEY` の単一化：** `CREATE TYPE` の名目型（`<schema>.<type>`）ごとに基底スカラー型や他の名目型と混同できない独立した型を生成する。操作がアクセスする `TENANT KEY` 列が単一の名目型に揃う場合、`tenant` 引数も生の `string` ではなくその名目型を要求する。`tenant = "none"`（Shard 0 / 横断 `Query`）および `tenant = "bound_jwt"`（トークン束縛）の操作では生成関数の引数から `tenant` 自体を省き、渡し忘れや誤指定をコンパイル時に防ぐ。
+  * **3 値パラメータと共起グループ：** 正規 JSON IR の `omissible`・`nullable`・`optional_group` に従い、必須の `T`、省略可能な `Opt<T>`（未指定 / 値）、省略も明示 `NULL` 指定も可能な `Opt<Nullable<T>>`（未指定 / `NULL` / 値）、および `optional_groups` ごとの束ね構造体を生成し、ワイヤ上の `params` マップ（キー不在 vs `null_value` vs 値）へ正確に変換する。
+  * **閉じたソート分岐とページング：** [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) のラベル集合から閉じた列挙型（または文字列リテラル Union 型）を生成し、`paginated = true` の操作では `page_size`・`page_token` を受け取って型付き行スライスと `next_page_token`・`prev_page_token`（および次ページ自動反復イテレータ）を返すラッパーを生成する。
+  * **トランザクション・Stream 配信・制約エラー：** `[[batch_tx]]`（複数 SQL・`last_insert_value()`・`assert`・構造化 `AppendBatch`・`EmitMutation`・`Settlement` を束ねる 1 関数）、宣言されたステップメソッドだけを持つ専用ハンドルをコールバックへ渡して未検証の生 SQL 実行を構造で防ぐ `[[interactive_tx]]`、上の列名照合・未知追加列読み飛ばし規則に従う Stream ごとの型付き `Consume` ハンドラ登録ラッパー、およびテーブル・Stream の一意制約・`CHECK` 制約・`LINK` 名に対する型付きエラー判定ヘルパーを生成する。
+  * **`tag` の自動結線：** マニフェストの操作 `name` を定数としてすべての生成リクエストの [`tag`](api.ja.md#tag) に自動設定し、[`system.statement_stats`](system-views.ja.md#systemstatement_stats) および `TX_CONFLICT` の `metadata` と 1 対 1 で突き合わせられるようにする。
 
 ## テスト支援
 

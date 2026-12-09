@@ -86,6 +86,9 @@ func (b *binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target 
 		return x, true, nil, err
 	}
 	if p, ok := e.(*syntax.Param); ok {
+		if p.Name != "" {
+			return nil, false, nil, notBuilt("this server does not build named parameters")
+		}
 		if err := b.rule.param(p.Pos()); err != nil {
 			return nil, false, nil, err
 		}

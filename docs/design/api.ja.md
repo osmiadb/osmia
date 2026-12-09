@@ -33,6 +33,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 
 サービスの定義は [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) にある。
 
+* `QueryRequest`、`SqlStep`、`ControlRequest` の `params` は `repeated Value` ではなく `map<string, Value>`（キーは先頭の `$` を除いたパラメータ名）を持ち、キーの不在で未指定（Omitted）、`null_value` で明示的な `NULL`、各型のフィールドで値を表す（HTTP/JSON の補助口でも標準の JSON オブジェクト `"params": {"status": ...}` へそのまま変換され、種類未設定の空オブジェクト `{}`・未知キー・必須キー不在は `INVALID_REQUEST` とする。[実行規則](sql.ja.md#実行規則)。実装する変更で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 * `EmitMutation` と `DeadLetterMutation` は `type`・`payload` の代わりに `columns`（`repeated string`）と `values`（`repeated Value`）を持ち、`DeliveredMessage` は `type`・`payload` の代わりに `columns`（`repeated Column`）と `values`（`repeated Value`）を持つ。また、`Settlement` と `SettleAction` は `defer`（`Defer`：`delay` は必須の `google.protobuf.Duration`、`reason` は任意の `string`）を持ち、`DeliveredMessage` は `defer_count`（`uint64`：先送りした回数）を持ち、`deliver_count` は先送り後の再配信を除いた配信回数を運ぶ（実装する変更で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 
 ## `Query` の結果
@@ -55,11 +56,11 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
   * `FROM` が読む対象が、1 つの通常テーブル、1 つの Append-Only テーブル、`FROM <stream>`、`dead_letters()`、`scheduled_events()` のどれかである（`WITH` のクエリを `FROM` で読む文、システムビュー、`FROM` のない `SELECT` には使えない。`WHERE` や選択リストのサブクエリおよび `WITH` は書ける）。
   * 対象が 1 つのテナントまたはテナントなしに定まっていること。非テナントテーブル（テナント指定リクエストから読む `SHARED` テーブルを含む）、リクエストで `tenant` を指定した `TENANT KEY` テーブル、および Stream・`dead_letters()`・`scheduled_events()` のうちリクエストで `tenant` を指定したか、テナントなしのトランザクション（Shard 0）か、`WHERE` の一番外側の `AND` で `_tenant = <式>` または `_tenant IS NULL` により固定した読み取りが、これに当たる（複数テナントを横断する読み取りには使えない）。
   * `EXPLAIN <SELECT>` に `page_size` と `page_token` を付けた場合は、対象の `<SELECT>` についてページングの検査を行い、`EXPLAIN` 自身の行はページングせずにすべて返し、`next_page_token` と `prev_page_token` は空にする。
-* **一意な順序の自動補完：** サーバーは、`ORDER BY` のキーの末尾に、対象の一意なキーを補い、全順序を確定させる。補うキーの向きは、`ORDER BY` の最後の項と同じ向きである。すでに `ORDER BY` にある列は、補わない。選択リストに `ORDER BY` の列や一意なキーを含める必要はない。
+* **一意な順序の自動補完：** サーバーは、`ORDER BY` のキーの末尾に、対象の一意なキーを補い、全順序を確定させる。補うキーの向きは、`ORDER BY` の最後の項（[`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) では選ばれた分岐の最後の項）と同じ向きである。すでにその `ORDER BY`（または分岐）にある列は、補わない。選択リストに `ORDER BY` の列や一意なキーを含める必要はない。
   * 一意なキーは、通常テーブルでは主キーである。他の対象の一意なキーは、[宣言と制約の規則](tables.ja.md#宣言と制約の規則)（Append-Only テーブル）、[Stream を読む](streams.ja.md#stream-を読む)（`FROM <stream>` と `scheduled_events()`）、[DLQ](consumers.ja.md#dlq)（`dead_letters()`）にある。
   * 補うキーの向きを、読むのに使うキーによらずに決めるのは、索引を作ったり消したりしても、ページの行の並びが変わらないようにするためである。
 * **トークンの性質と検証：** `page_token`、`next_page_token`、`prev_page_token` は不透明な文字列であり、中身に意味はなく、利用者は解釈しない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)のデータの値として扱う）。
-  * トークンは、境界の論理的なキー値、次のページと前のページのどちらを指すか、およびクエリの指紋（コメント・末尾の `;`・字句間の空白・キーワードと組み込み関数名と組み込みの型名の大文字小文字だけを正規化し、リテラルの型と値を保った SQL 文、パラメータの値、`tenant`）を持つ。ストレージのファイル名、オフセット、カタログの内部 ID（テーブル ID や索引 ID）は含めない。コンパクション、シャードの移動・分割、索引の追加や削除、境界の行そのものの削除が起きても、有効なまま続きから再開できる。
+  * トークンは、境界の論理的なキー値、次のページと前のページのどちらを指すか、およびクエリの指紋（コメント・末尾の `;`・字句間の空白・キーワードと組み込み関数名と組み込みの型名の大文字小文字だけを正規化し、名前付きパラメータ名とリテラルの型および値を保った SQL 文、パラメータ名の UTF-8 バイト順に並べたパラメータの状態と値（未指定の省略可能パラメータは `NULL` や空文字列とは異なる専用の印で記録する）、`tenant`）を持つ。ストレージのファイル名、オフセット、カタログの内部 ID（テーブル ID や索引 ID）は含めない。コンパクション、シャードの移動・分割、索引の追加や削除、境界の行そのものの削除が起きても、有効なまま続きから再開でき、途中で `OPTIONAL` 条件の省略有無や `ORDER BY SWITCH` のソート分岐ラベルを変えた場合は指紋不一致（`INVALID_VALUE`）で確実に検出される。
   * 形式が正しくない `page_token`、またはクエリの指紋が一致しない `page_token` を渡した場合は、エラー（`INVALID_VALUE`）とする。
   * 正順の要求（`page_token` が空、または `next_page_token` を指定）では、範囲の正順の終端に達したときだけ `next_page_token` を空にする。`prev_page_token` は、`page_token` が空の初回では空とし、`next_page_token` を指定した回では返した最初の行の手前（返した行が `0` 行のときは、渡された `page_token` の境界を含む手前）を指すトークンを返す（逆方向への走査は行わない）。
   * 逆順の要求（`prev_page_token` を指定）では、境界の手前の行を、境界に近い方から最大 `page_size` 行選び、文が宣言した `ORDER BY` の順で返す（そのために持つ行は、文の作業メモリに数える。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。範囲の逆順の終端（先頭）に達したときだけ `prev_page_token` を空にし、`next_page_token` は返した最後の行の次（返した行が `0` 行のときは、渡された `prev_page_token` の境界を含む次）を指すトークンを返す。

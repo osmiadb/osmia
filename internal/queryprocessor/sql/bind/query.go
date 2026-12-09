@@ -82,6 +82,9 @@ func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 // target at the end of ORDER BY using the direction of the last explicit ORDER
 // BY item.
 func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
+	if q.OrderSwitch != nil {
+		return nil, notBuilt("this server does not build ORDER BY SWITCH")
+	}
 	if len(q.OrderBy) == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires ORDER BY")
 	}
@@ -289,6 +292,9 @@ func pinsTenant(where *Expr) bool {
 // The clauses bind in this order, each in the step of its area: WITH, the
 // first SELECT part, UNION, ORDER BY, and LIMIT.
 func (b *binder) bindQuery(q *syntax.Query, sc *scope) (*Query, error) {
+	if q.OrderSwitch != nil {
+		return nil, notBuilt("this server does not build ORDER BY SWITCH")
+	}
 	for _, s := range q.Selects {
 		if s.From != nil {
 			sc.level.items = max(sc.level.items, s.From.Items())

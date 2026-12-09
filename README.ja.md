@@ -40,7 +40,7 @@ OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデ
 | --- | --- |
 | Outbox テーブル、CDC / Debezium、別立てブローカー、DLQ 管理基盤 | 同一トランザクション内の `EMIT`・`ACK`、リトライ、順序キー、SQL で扱える DLQ |
 | 別立ての cron、遅延ジョブキュー、期限切れ削除バッチ | `SCHEDULE`（手動 `TRIGGER` 付き）、`VISIBLE AFTER`、行・列の `TTL` |
-| 全クエリへの `WHERE tenant_id = ?`、ノイジーネイバー対策、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信・上限、自動シャーディング |
+| 全クエリへの `WHERE tenant_id = $tenant_id`、ノイジーネイバー対策、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信・上限、自動シャーディング |
 | アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 自動 `TTL` 付きの `APPEND ONLY` 列指向テーブル |
 | 遅い `OFFSET` クエリと自前のカーソルページネーション | すべてのクエリで使える前後ネイティブのカーソルページネーション |
 | 複合索引の組み合わせ爆発、実行計画の劣化、索引ヒント調整 | `CREATE TABLE` 内に単一列 `INDEX (<列>)` を書くだけで、読み取り時に自動結合 |
@@ -148,9 +148,9 @@ CREATE SCHEDULE daily_digest ON digest_ticks (
 
 ```sql
 BEGIN FOR TENANT 'tenant_42';
-  INSERT INTO tasks (project_id, title) VALUES (?, ?);
-  EMIT INTO notifications (task_id, kind) VALUES (?, 'task.created');
-  EMIT INTO notifications (task_id, kind) VALUES (?, 'task.remind')
+  INSERT INTO tasks (project_id, title) VALUES ($project_id, $title);
+  EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.created');
+  EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.remind')
     VISIBLE AFTER INTERVAL '7 days';
 COMMIT;
 ```
@@ -159,9 +159,9 @@ COMMIT;
 
 ```sql
 BEGIN FOR TENANT 'tenant_42';
-  UPDATE tasks SET status = 'DONE' WHERE id = ?;
-  INSERT INTO activity_logs (task_id, action) VALUES (?, 'completed');
-  ACK ?;  -- 受け取ったイベントの受領トークンで完了にする
+  UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
+  INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
+  ACK $receipt;  -- 受け取ったイベントの受領トークンで完了にする
 COMMIT;
 ```
 
@@ -214,6 +214,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ### 公式マイグレーション、公式 SDK、速いテスト
 
 * **宣言的なスキーママイグレーション。** `schema.sql` を編集し、`osmia migrate diff` で差分ファイルを生成し、CI で `osmia migrate validate` を通し、`osmia migrate up` で適用します。差分生成と検証は本物のエンジンをメモリ内で動かすため、サーバーを起動せずに完結します。
+* **静的クエリ検証と型付き SDK コード生成（`osmia query check`）。** 名前付きパラメータ `$param`、オプショナルな絞り込みや PATCH 部分更新を表す `OPTIONAL`、閉じたソート分岐 `ORDER BY SWITCH` を 1 本の SQL で書けば、`osmia query check` が `schema.sql` と突き合わせて型・OCC 競合範囲・キー順ページング・Stream 購読・`ROLE` / `TENANT` 権限をメモリ内で静的検証し、型安全な SDK コードを生成します。
 * **公式 SDK（`osmiadb`）。** 冪等キーの自動付与、ゆらぎ付きリトライ、Consumer のフロー制御、長時間ジョブのリース自動延長、Graceful Shutdown を標準で備えます。
 * **時間依存のテストが一瞬で終わる。** 結合テストで `osmia --in-memory` を起動して仮想時計（`AdvanceClock`）を進めれば、30 日後のリマインダー、Schedule、TTL、リトライ期限切れを数ミリ秒で検証できます。
 
@@ -253,7 +254,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42
 
 * **フロントエンド感覚で、バックエンド丸ごと複製して使い捨て。** フロントエンドならワークツリーを切って別ポートで試すのは簡単ですが、バックエンドでは Docker 上の DB・Redis・キュー・cron を別ポートで複製するのが面倒になりがちです。OsmiaDB なら単一バイナリのインメモリ環境へ、テーブル・データ・Stream・Consumer・Schedule・適用済みマイグレーションまで `main` の開発 DB を止めずに丸ごと写せ、プロセスを止めれば跡形もなく消えます。
 * **ステージングで見つかったバグも、その 1 テナントだけ切り出して手元で即再現。** `--tenant` を付けるだけで、他テナントのデータを引かずにスキーマ・非テナントテーブルとそのテナントの行だけをインメモリ環境へ写せるため、そのままデバッグや修正確認に入れます。
-* **AI が `WHERE tenant_id = ?` を書き忘れても、他テナントには漏れない。** AI が書いたコードで一番怖いのは、テストを通ったまま本番で起きる漏洩やデータ破損です。`TENANT KEY` がトランザクション境界で隔離を強制し、全トランザクション `Serializable` と同一トランザクションの `EMIT` / `ACK` がロック漏れや二重書きバグも塞ぎます。
+* **AI が `WHERE tenant_id = $tenant_id` を書き忘れても、他テナントには漏れない。** AI が書いたコードで一番怖いのは、テストを通ったまま本番で起きる漏洩やデータ破損です。`TENANT KEY` がトランザクション境界で隔離を強制し、全トランザクション `Serializable` と同一トランザクションの `EMIT` / `ACK` がロック漏れや二重書きバグも塞ぎます。
 * **`schema.sql` 1 枚と公式 Skill で、バックエンド全体がコンテキストに収まる。** テーブル、履歴テーブル、Stream、Consumer、Schedule、権限が 1 つの宣言ファイルにまとまり、ORM・キュー・cron の設定ファイルを行き来せずに済みます。
 * **複合インデックスの順序パズルも、本番だけの実行計画の劣化もゼロ。** 列の並び順を悩まずに単一列の `INDEX (<列>)` を宣言でき、手元の少ないデータでは速かったクエリが、本番の大規模テナントや偏った条件で別の実行計画に切り替わって急激に遅くなることもありません。
 * **ミリ秒の検証ループと、暴走しない単一 CLI。** `osmia migrate validate` はサーバーなしでマイグレーションを検証でき、`AdvanceClock` で 30 日後のリマインダーや TTL も `sleep` なしで数ミリ秒で試せます。すべての操作が `osmia` CLI で完結し、非 TTY 実行では既定で JSON を出力します。`migrate diff` はプロンプト待ちで固まったり推測で `DROP` を書いたりせず、エラーやログが実データの値や秘密を漏らすこともありません。

@@ -65,8 +65,8 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 | --- | --- |
 | 厳格な型定義、名目型（`CREATE TYPE`）、主キー、単一列ビットマップ索引（読み取り時の集合演算結合）、ユニーク制約、`CHECK` 制約、生成列（`STORED`）、`Array(T)` の列への multi-valued index、自動採番、`SHARED` 共有テーブル | 採用（[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[テナント](tenants.ja.md#テナントなしのデータ)） |
 | Append-Only テーブル（`CREATE APPEND ONLY TABLE`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`PURGE SUBJECT`、`TTL`）、時系列集計・ギャップ補完（`GROUP BY ... FILL`、`date_trunc`、`time_bucket`、`date_part`、`percentile`）、条件付き集計（`FILTER (WHERE ...)`）、および決定論的スケッチ集計（`approx_count_distinct`、`approx_percentile`） | 採用（[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[時系列バケットの補完（`GROUP BY ... FILL`）](#時系列バケットの補完group-by--fill)、[式と関数](expressions.ja.md)） |
-| 演算子、条件式、組み込み関数（`non_null` を含む）、集計関数、ID 生成関数、`last_insert_value()`、静的パラメータ型推論 | 採用（[式と関数](expressions.ja.md)） |
-| `SELECT` の基本（`WHERE`、`ORDER BY`、`LIMIT`、`DISTINCT`、`GROUP BY` / `HAVING`）と `FROM unnest(...)` | 採用（[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
+| 演算子、条件式、組み込み関数（`non_null` を含む）、集計関数、ID 生成関数、`last_insert_value()`、名前付きパラメータ（`$<名前>`）と静的パラメータ型推論 | 採用（[式と関数](expressions.ja.md)） |
+| `SELECT` の基本（`WHERE`、`ORDER BY`、`LIMIT`、`DISTINCT`、`GROUP BY` / `HAVING`）、宣言的な動的句（`OPTIONAL`、`ORDER BY SWITCH`）、および `FROM unnest(...)` | 採用（[オプショナルな条件と代入（`OPTIONAL`）](#オプショナルな条件と代入optional)、[動的な並べ替え（`ORDER BY SWITCH`）](#動的な並べ替えorder-by-switch)、[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
 | `OFFSET` | 持たない。結果の分割読み取りは、リクエストのページングで行う（[行の順序](#行の順序)、[ページング](api.ja.md#ページング)） |
 | `JOIN`（`INNER`、`LEFT`、`CROSS`、`RIGHT`、`FULL`）と、`FROM` の複数の項目 | 持たない。宣言した関係は `LINK` でたどり、それ以外の関係はサブクエリで読む（下記）。`FROM` に 2 つの項目を書けるのは、配列の列を行に展開する `unnest` だけである（[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
 | サブクエリ（`IN`、`EXISTS`、1 列および 2 列以上のスカラーサブクエリ、`ARRAY(<query>)`。相関するものを含む） | 採用。相関を外して結合に書き換えるような最適化はしない（[入れ子の結果](expressions.ja.md#入れ子の結果)） |
@@ -91,8 +91,9 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 ## 実行規則
 
 * 使うキーと索引は、[索引の選び方](#索引の選び方)の規則で文の字面とスキーマから静的に決まる。統計情報から結合順を探索するような、コストに基づくオプティマイザは持たない。実行計画と競合の範囲を予測できるようにするためである。
-* パラメータは `?` で位置指定する。
-  * 送ったパラメータの数が、文の中の `?` の数と違う場合は、エラー（`INVALID_REQUEST`）とする。文の構文は正しく、リクエストの形が誤っているためである。
+* パラメータは `$<名前>` で名前指定する（位置指定の `?` は持たず、`SQL_SYNTAX` とする）。`<名前>` は[名前の規則](limits.ja.md#名前の規則)に従う（違反は `INVALID_VALUE`）。
+  * リクエストの `params`（`map<string, Value>`。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）におけるキー不在は**未指定（Omitted）**、`null_value` を持つ `Value` は**明示的な `NULL`**、型付きの値を持つ `Value` は**値**を表す。種類（`Value.kind`）が未設定の空の `Value`、文の中に一度も現れないパラメータ名のキー、または必須パラメータ（下記の [`OPTIONAL`](#オプショナルな条件と代入optional) および `DEFAULT` 付きの [`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) の制御対象でないパラメータ）のキー不在は、エラー（`INVALID_REQUEST`）とする。
+  * **広く定着した標準との違い（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)）：** 標準 SQL や多くの DB は `?` や `$1` の位置指定パラメータを持つ。OsmiaDB は `$<名前>` の名前付きパラメータだけを持つ（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。位置指定は引数の順番の取り違えと型付きコード生成時の引数名欠落を招き、同じ値を文の複数箇所で参照するときも重複渡しが必要になるためである（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 * `INSERT`、`INSERT ... SELECT`、および `VALUES` を伴う `EMIT` は、テーブルまたは Stream の名前の後に、書き込む列の一覧を書く。一覧のない文は、エラー（`SQL_SYNTAX`）とする（全通常列が省略可能な Stream で `VALUES` ごと省略する `EMIT` を除く。[`EMIT`](streams.ja.md#emit)）。
 * **広く定着した標準との違い（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)）：** 多くの DB は、列の一覧のない `INSERT` を受け付け、値をテーブルの列の順に割り当てる。OsmiaDB は受け付けない。
   * 列の順と数に頼る文は、列を足す（[変更できるもの](schema-changes.ja.md#変更できるもの)の `ADD COLUMN`）と、失敗するか、型が合えば値を別の列へ黙って入れる。列の一覧を書いた文では、列を足した後も、値が別の列へずれない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
@@ -100,6 +101,41 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 * `INSERT ... VALUES` または `EMIT ... VALUES` の 1 つの組の値の数が、指定した列の数と違う場合は、エラー（`INVALID_REQUEST`）とする。値の数は文法では決まらず、文の形が列の数と合わないという誤りなので、パラメータの数の誤りと同じに扱う。
 * 1 つの `SqlStep` には 1 つの文だけを書ける。1 つの文字列に複数の文は書けない。
 * 句に書く値は式であり、型の規則に従う。文字列リテラルは、句が期待する型のリテラルとして扱う（[定数リテラルの型](types.ja.md#定数リテラルの型)）。
+
+### オプショナルな条件と代入（`OPTIONAL`）
+
+```sql
+-- 検索条件のオプショナルな絞り込み（未指定の OPTIONAL 項は走査も競合範囲記録も行わない）
+SELECT id, title, status, assignee_id
+FROM tasks
+WHERE project_id = $project_id
+  AND OPTIONAL (status = $status)
+  AND OPTIONAL (assignee_id IS NOT DISTINCT FROM $assignee_id)
+  AND OPTIONAL (due_date >= $due_from AND due_date < $due_to)
+ORDER BY created_at DESC;
+
+-- PATCH 部分更新（未指定の OPTIONAL 代入項は既存の列値を保つ）
+UPDATE tasks
+SET OPTIONAL title       = $title,
+    OPTIONAL assignee_id = $assignee_id,
+    OPTIONAL due_date    = $due_date,
+    updated_at           = NOW()
+WHERE id = $id
+RETURNING id, updated_at;
+```
+
+* クライアント側で AST を刈り取って最大 $2^N$ 通りの SQL 文字列を組み立てると、[文の統計](system-views.ja.md#文の統計)の `fingerprint` が爆発し、誤って必須の `WHERE` 条件が消えて全件更新・全件削除になる事故も防げない。そのため、省略を許す条件項と代入項だけを SQL 上で `OPTIONAL`（文脈キーワード）として宣言する。
+* `OPTIONAL` を書ける場所は、次の 2 か所に限る。それ以外の場所（`OR`・`NOT`・括弧 `(...)` の内側、`OPTIONAL` の入れ子、`SELECT` の選択リスト、`FILTER (WHERE ...)`、`CHECK` 制約など）に `OPTIONAL (...)` を書いた場合は、エラー（`SQL_SYNTAX`）とする。
+  1. **条件項 `OPTIONAL (<条件>)`：** `WHERE`（`SELECT`、`UPDATE`、`DELETE`、`INSERT ... ON CONFLICT DO UPDATE`、`EMIT ... FROM`、`REDRIVE CONSUMER`）および `HAVING`（`SELECT`）の条件全体、または最上位の `AND` の直接の項。すべての項が `OPTIONAL` であり実行時にすべて省略された場合は、その `WHERE` または `HAVING` がないものとして扱う（`OPTIONAL` を付けない項は決して省略できない）。
+  2. **代入項 `OPTIONAL <列> = <式>`：** `UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` の `SET` 句の各代入項。
+* **制御パラメータ集合と All-or-Nothing 規則：**
+  * 文の中で `OPTIONAL` の外（および `DEFAULT` のない `ORDER BY SWITCH $<パラメータ>`）に現れるすべてのパラメータの集合を必須パラメータ集合 $P_{\text{req}}$ とし、$i$ 番目の `OPTIONAL` 項の中に現れるパラメータの集合を $P_i$ としたとき、その項の制御パラメータ集合を $P_i^{\text{opt}} = P_i \setminus P_{\text{req}}$ と定める。
+  * $P_i^{\text{opt}}$ が空集合となる `OPTIONAL` 項（パラメータを 1 つも含まない項や、必須パラメータだけを参照する項）は、省略の契機を持たない記述誤りであるためバインド時にエラー（`INVALID_REQUEST`）とする。
+  * 実行時、$P_i^{\text{opt}}$ に属するすべてのパラメータ名がリクエストの `params` に存在するときその項を**有効**とし、すべてが不在のとき**省略**とする。一部だけが存在し残りが不在の部分指定は、エラー（`INVALID_REQUEST`）とする（たとえば上の `OPTIONAL (due_date >= $due_from AND due_date < $due_to)` で `$due_from` だけを送って `$due_to` を省いた場合）。
+* **省略時および `NULL` 指定時の実行意味論：**
+  * 省略された `WHERE` / `HAVING` の `OPTIONAL` 項は、単一列ビットマップ索引や主キーの走査、中の式やサブクエリ（相関サブクエリや `IN (<query>)` を含む）の評価、およびトランザクションの読んだ範囲（[競合の条件](transactions.ja.md#競合の条件)）への記録を一切行わない。
+  * キーが存在し値として `null_value`（`NULL`）が渡された場合は省略とはならず、有効な項として通常の SQL 規則で評価する。これにより、`<列> IS NOT DISTINCT FROM $param`（未指定なら絞り込まず、`NULL` を渡せば `<列> IS NULL` で絞る）や `SET OPTIONAL <列> = $param`（未指定なら既存値を保ち、`NULL` を渡せば列を `NULL` にクリアする）の 3 値状態が 1 本の SQL で表現できる。
+  * `UPDATE ... SET` で実行時に有効な代入項が `0` 個になった場合（すべての `SET` 項が `OPTIONAL` で省略された場合）も、エラーとはせず `WHERE` の走査と読んだ範囲の記録を行い、一致した行の件数（[`assert`](#assert) の判定対象）と `RETURNING` の行を返す（行・生成列・索引・WAL への書き込みは行わず、書き込みバイト数は `0` とする。`INSERT ... ON CONFLICT DO UPDATE` で衝突時に有効な代入項が `0` 個になった場合も同様に、既存行を書き換えずに件数 `1` と `RETURNING` を返す）。ただし、バックグラウンドの `UPDATE ... IN BACKGROUND`（[書ける文](jobs.ja.md#書ける文)）では、登録時点で有効な代入項が `0` 個のリクエストはエラー（`INVALID_REQUEST`）とする。
 
 ### 時系列バケットの補完（`GROUP BY ... FILL`）
 
@@ -109,9 +145,9 @@ SELECT date_trunc('day', occurred_at, 'Asia/Tokyo') AS day,
        count(*) FILTER (WHERE status = 'ERROR') AS errors,
        coalesce(sum(amount), 0) AS revenue
 FROM order_facts
-WHERE occurred_at >= ? AND occurred_at < ?
+WHERE occurred_at >= $start_at AND occurred_at < $end_at
 GROUP BY day
-FILL FROM ? TO ? STEP '1 day' TIME ZONE 'Asia/Tokyo'
+FILL FROM $start_at TO $end_at STEP '1 day' TIME ZONE 'Asia/Tokyo'
 ORDER BY day ASC;
 ```
 
@@ -132,20 +168,45 @@ ORDER BY day ASC;
   * `OFFSET` は、読み飛ばす行を先頭から走査するため、ページが深くなるほど遅くなる。索引を足しても、速くならない。データが少ないテストでは見えず、データが増えた後に初めて現れ、索引では直せない性能劣化を残さない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
   * `WHERE` に再開位置の比較を自分で書く方法では、`NULL` の 3 値論理、`ASC` と `DESC` の混在、一意なキーの書き落としによる行の重複と欠落が起き、1 ページ目と 2 ページ目以降で文も分かれる。ページングをリクエストの項目に一本化することで、最初のページも続きのページも、同じ 1 つの文で読めるようにする（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 
+### 動的な並べ替え（`ORDER BY SWITCH`）
+
+```sql
+ORDER BY SWITCH $<パラメータ> [DEFAULT '<ラベル>']
+  WHEN '<ラベル>' THEN <並べ替え項目>, ...
+  [WHEN '<ラベル>' THEN <並べ替え項目>, ...]
+END
+```
+
+```sql
+SELECT id, title, due_date, priority, created_at
+FROM tasks
+WHERE project_id = $project_id
+ORDER BY SWITCH $sort DEFAULT 'newest'
+  WHEN 'newest'   THEN created_at DESC
+  WHEN 'oldest'   THEN created_at ASC
+  WHEN 'due_soon' THEN due_date ASC NULLS LAST, priority DESC
+END;
+```
+
+* 一覧画面で並べ替えの列や向きを切り替えるときに、SQL 文字列の分割や `CASE` 式による索引不能な並べ替えを起こさず、[ページング](api.ja.md#ページング)と静的な索引検査をそのまま効かせるための閉じたラベル分岐構文である。最上位の `SELECT`（`UNION` を伴うクエリを含む）の `ORDER BY` に書ける（サブクエリ・`WITH`・`EMIT ... FROM` の内側の `ORDER BY` に書いた場合は `INVALID_REQUEST`）。`SWITCH` は文脈キーワードである。
+* 分岐（`WHEN`）の数は `1` 個以上 `64` 個以下とし（超過は `INVALID_VALUE`）、各 `'<ラベル>'` は空でない文字列リテラルで、[名前の規則](limits.ja.md#名前の規則)のオブジェクト名と同じ文字種と長さ（小文字の英字・数字・`_`、先頭は英字か `_`、63 バイト以内）に従い、互いに重複してはならない（違反は `INVALID_VALUE`、文字列リテラル以外は `SQL_SYNTAX`）。`DEFAULT '<ラベル>'` を書く場合、そのラベルはいずれかの `WHEN` に定義されていなければならない（未定義は `INVALID_REQUEST`）。未知の文字列を黙って受け入れる `ELSE` は持たない（`SQL_SYNTAX`）。
+* `$<パラメータ>` の基底型は `STRING` に推論される。`DEFAULT` がない場合、`$<パラメータ>` は必須パラメータ（$P_{\text{req}}$）となり、`DEFAULT` がある場合（かつ他の必須位置に現れない場合）は `params` でキーが省略されたときに `DEFAULT` のラベルを選ぶ。実行時に渡された値が `NULL`、またはどの `WHEN` にも一致しない文字列である場合は、エラー（`INVALID_VALUE`）とする。
+* [ページング](api.ja.md#ページング)における一意なキーの自動補完は、選ばれた分岐ごとに独立に行い、**その分岐の最後の並べ替え項目と同じ向き（`ASC` または `DESC`）**で末尾に補う。ある分岐がキーの順に読める読み取りになり別の分岐がヒープ並べ替えになる文も実行でき、分岐ごとの索引利用とキー順ページング可否は [`EXPLAIN`](#explain) の `sort_branch`・`key_ordered` 列および [`osmia query check`](cli.ja.md#osmia-query-check) で静的に確かめられる。
+
 ### 索引の選び方
 
 文が通常テーブルを読むたびに、使うキーと索引を、文の字面・スキーマ・リクエストのテナント ID 指定の有無だけから、次の規則で決定論的に決める。統計情報やデータの偏りにはよらない。
 
 * 範囲を狭める条件は、`WHERE` の条件の中の次の形のものである。`<式>` は、読むテーブルの列を参照しない式である。外側のクエリの列、パラメータ、リテラルを含められる。
   * 評価するたびに値が変わりうる式（`uuidv7()`、`uuidv4()`、それらを含む式）は、`<式>` に含めない。そのような式との条件は、範囲を狭めない。これらの関数は行ごとに評価し、文で一度だけの値に置き換えないので（[ID の生成](expressions.ja.md#id-の生成)）、範囲の端が 1 つに決まらないためである。
-  * 等しい条件：`<列> = <式>`、`<列> IN (<式>, ...)`、`<列> IN (<query>)`、`<列> IS NULL`、`Array(T)` の列への `has`、`has_any`、`has_all`
+  * 等しい条件：`<列> = <式>`、`<列> IS NOT DISTINCT FROM <式>`（実行時の `<式>` の値が非 `NULL` のときは `<列> = <式>` と同じ等価範囲、`NULL` のときは `<列> IS NULL` と同じ `NULL` 範囲を読む）、`<列> IN (<式>, ...)`、`<列> IN (<query>)`、`<列> IS NULL`、スカラー列（主キー列を含む）に対する `has(<配列式>, <列>)`（`<列> IN (...)` と同じ等価範囲の和集合として読み、実行時に空配列 `[]` のときは走査せず `0` 件とする。要素集合の作業メモリ計上は `IN` に従う）、および `Array(T)` の列への `has`、`has_any`、`has_all`
   * 範囲の条件：`<列>` と `<式>` の `<`、`<=`、`>`、`>=`、`BETWEEN`
   * リンクをまたぐ条件：`<リンクパス>.<列>` に対する上の等しい条件と範囲の条件（`<リンクパス>.<列>` 側と自テーブルのリンク構成列側の双方に使える主キーまたは索引があるとき）
 * `<列> IN (<query>)` が範囲を狭めるのは、クエリが外側のクエリを参照せず、評価するたびに新しい値を返す関数（`uuidv7()`、`uuidv4()`）を呼ばない場合である。それ以外の `IN (<query>)` と、`NOT IN (<query>)` は、範囲を狭めない。
   * クエリは、1 回だけ実行する。読み取りは、クエリが返す値ごとに 1 つの範囲を読む。値の集合は、文の作業メモリに数える（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
   * 読んだ範囲には、値ごとの範囲と、クエリが読んだ範囲が入る（[競合の条件](transactions.ja.md#競合の条件)）。
-  * 例：`WHERE t.id IN (SELECT tt.task_id FROM task_tags AS tt WHERE tt.tag_id = ?)` は、`tasks` の読み取りを該当タグを持つタスクに狭め、他の単一列ビットマップ条件ともそのまま集合演算で結合する。
-* `<式> = <列>` も、`<列> = <式>` と同じに範囲を狭める。`=` の結果は両辺の順によらないので、書き方によって読む範囲が変わらないようにするためである。
+  * 例：`WHERE t.id IN (SELECT tt.task_id FROM task_tags AS tt WHERE tt.tag_id = $tag_id)` は、`tasks` の読み取りを該当タグを持つタスクに狭め、他の単一列ビットマップ条件ともそのまま集合演算で結合する。
+* `<式> = <列>` および `<式> IS NOT DISTINCT FROM <列>` も、それぞれ `<列> = <式>` および `<列> IS NOT DISTINCT FROM <式>` と同じに範囲を狭める。演算の結果は両辺の順によらないので、書き方によって読む範囲が変わらないようにするためである（リンクをまたぐ `<リンクパス>.<列> IS NOT DISTINCT FROM <式>` も、`<式>` が非 `NULL` なら等価条件、`NULL` なら `<リンクパス>.<列> IS NULL` と同じ和集合として双方向適応実行する）。
 * 使うキーと索引は、次の優先順で決める。
   1. **主キーまたは `UNIQUE` 制約による直接引き（全列の等価条件）：** 一番外側の `AND` に主キーの全列に対する単一の `=` 条件がある場合、またはそのテーブルの読み取り（`WHERE` の他の条件および `ORDER BY`）に単一列ビットマップ索引が一切関与せず主キー全列もしくはいずれかの `UNIQUE` 制約全列に対する等しい条件（`=`、`IN`）がある場合は、そのキーだけで直接読む（ビットマップ索引は使わない）。複数の候補がある場合は主キーを優先し、`UNIQUE` 制約どうしでは名前がバイト順で最も前のものを選ぶ。
   2. **単一列ビットマップ索引と主キー範囲（`BitmapPK`）の結合：** 1 に当たらない場合、`WHERE` の条件式（`AND`、`OR`、`NOT` でつながった絞り込み条件）に現れる次の条件をすべて `row_id` のビットマップに対する集合演算（`AND` は積集合、`OR` は和集合、`NOT` は 3 値論理の補集合）で結合して候補の `row_id` を絞る。`OR` の一方の枝に索引のない条件がある場合は、その `OR` 全体は索引で絞らず残余条件として評価する。
@@ -156,7 +217,7 @@ ORDER BY day ASC;
   3. **主キー・`UNIQUE` 制約の前方一致または全件走査：** 2 で使えるビットマップ索引が 1 つもない場合、一番外側の `AND` の等しい条件と範囲の条件で先頭列から最も長く一致する主キーまたは `UNIQUE` 制約（同じ長さなら主キー、次いで名前がバイト順で前の `UNIQUE` 制約）を走査する。いずれも一致しなければ主キーで全件を走査する（ただし `ORDER BY` が 2 の索引順で読める場合はその順で読む）。
 * 選んだキーまたは `ORDER BY` 用の索引の順に沿って走査し、条件に合う行が、主キーを補った `ORDER BY` の順か、その逆順に 1 回ずつ現れる読み取りを、キーの順に読める読み取りと呼ぶ。[ページング](api.ja.md#ページング)は、この読み取りを途中で打ち切り、続きから読める。
 * `ORDER BY` と `DISTINCT` が使わない選択リストのリンクパス（`x.(...)` を含む）および相関サブクエリ（スカラーサブクエリ・`ARRAY(<query>)`）は、`LIMIT` またはページングの 1 ページ分の出力行が確定した後に、対象キーの昇順でまとめて前方マルチシークして評価する（[評価の順](expressions.ja.md#評価の順)）。
-* 選ぶキーと索引（および `EXPLAIN` の出力）は、文の字面とスキーマと、リクエストがテナント ID を指定しているかどうかだけで静的に決まる。パラメータの値、行の数、実行時のビットマップ濃度の大小には、よらない。そのため、`EXPLAIN` は、同じスキーマの下で、テナント ID の指定の有無が同じどの実行とも、同じキーと範囲を示す（[競合の条件](transactions.ja.md#競合の条件)）。
+* 選ぶキーと索引の候補（および `EXPLAIN` の出力）は、文の字面とスキーマと、リクエストがテナント ID を指定しているかどうかだけで静的に決まる。パラメータの値、行の数、実行時のビットマップ濃度の大小には、よらない。[`OPTIONAL`](#オプショナルな条件と代入optional) を持つ文では各 `OPTIONAL` 項が使う索引が `optional = TRUE` として静的に列挙され（実行時に省略された項の走査と読んだ範囲への記録だけをスキップし、残った有効な項の走査計画は変えない）、[`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) を持つ文では共通の `WHERE` 読み取りに加えて分岐ごとの並べ替え索引が `sort_branch` ごとに静的に定まる（[競合の条件](transactions.ja.md#競合の条件)）。
   * テナント ID を指定していないリクエストの文は、`FROM` で `TENANT KEY` を宣言したテーブルを読むとき、範囲を狭めずに主キーで読む。どのキーも、テナントごとにまとまっているためである。パスの読み取りは、これに当たらない。パスは、パスが始まる行のテナントの中で、1 つのキーを読む（[リンクとテナント](tenants.ja.md#リンクとテナント)）。利用者は、テナント ID を送るかどうかを知っており、`EXPLAIN` がこの読み方を示す。
 * 索引やユニーク制約を作ったり消したりすると、すでにある文が使うキーや索引が変わることがある。文が返す行の集合は、変わらない（[索引](tables.ja.md#索引)）。行の順序は、変わることがある（[行の順序](#行の順序)）。
 
@@ -167,8 +228,8 @@ EXPLAIN <文>;
 ```
 
 ```sql
-EXPLAIN SELECT * FROM invoices WHERE status = ? ORDER BY id DESC;
-EXPLAIN UPDATE orders SET customer_name = ? WHERE customer_id = ? IN BACKGROUND;
+EXPLAIN SELECT * FROM invoices WHERE status = $status ORDER BY id DESC;
+EXPLAIN UPDATE orders SET customer_name = $customer_name WHERE customer_id = $customer_id IN BACKGROUND;
 ```
 
 `EXPLAIN` は、文がテーブルと Stream をどう読むかを返す。使うキーと、競合の判定に入る、読む範囲が分かる（[競合の条件](transactions.ja.md#競合の条件)）。
@@ -189,13 +250,17 @@ EXPLAIN UPDATE orders SET customer_name = ? WHERE customer_id = ? IN BACKGROUND;
 * Stream では、`range_columns` は、`_seq`、`_emitted_at`、`_tenant` のうち、条件によって範囲を狭めている列である（[Stream を読む](streams.ja.md#stream-を読む)）。
 * トランザクションのテナント ID による絞り込みは、`range_columns` に含めない。その絞り込みは、常に働く（[競合の条件](transactions.ja.md#競合の条件)）。
 * `path` は、同じテーブルを 2 回読む文で、どの行がどの読み取りかを示す。
+* `optional`（`BOOL`）、`sort_branch`（`Nullable(STRING)`）、および `key_ordered`（`Nullable(BOOL)`）は、動的 SQL とページングの静的検査のために次の値を返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+  * `optional` は、その読み取りが `WHERE` の [`OPTIONAL (<条件>)`](#オプショナルな条件と代入optional) 項だけに由来し、実行時のパラメータ省略によって走査と競合範囲記録がスキップされうるとき `TRUE`、常時実行される読み取り（同じ索引が必須条件でも使われる場合を含む）では `FALSE` とする（`EXPLAIN` 自体はパラメータ省略の有無にかかわらずすべての `OPTIONAL` 項の行を常に出力する）。
+  * `sort_branch` は、[`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) の各分岐に固有の並べ替え用索引の行、および `page_size > 0` 指定時の分岐ごとの最上位走査行にその分岐のラベル文字列を入れ、全分岐に共通の絞り込み読み取り・`ORDER BY SWITCH` を持たない文・パス・サブクエリ・リンク検査の行では `NULL` とする（分岐ごとの行は文に書かれた `WHEN` の順に並ぶ）。
+  * `key_ordered` は、`EXPLAIN <SELECT>` を `page_size > 0`（[ページング](api.ja.md#ページング)）で実行したとき、最上位の読み取り（`ORDER BY SWITCH` では各 `sort_branch` の最上位行）がキーの順に読める読み取り（1 ページ `64 MiB` で打ち切り可能）であれば `TRUE`、一致行をすべて読むヒープページングであれば `FALSE` とする。`page_size = 0` のとき、`SELECT` 以外の文の `EXPLAIN`、およびパス・サブクエリ・リンク検査の行では `NULL` とする。
 
 ```sql
 EXPLAIN SELECT e.name,
                e.manager.name AS manager_name,
                ARRAY(SELECT r.name FROM employees AS r WHERE r.manager_id = e.id) AS reports
         FROM employees AS e
-        WHERE e.id = ?;
+        WHERE e.id = $id;
 ```
 
 | `object_name` | `key_type` | `key_name` | `range_columns` | `path` |
@@ -216,7 +281,7 @@ EXPLAIN SELECT e.name,
 * `CREATE TOKEN` が返す行は、[DB が発行するトークン](security.ja.md#db-が発行するトークン)にある。
 * 結果の列のうち、`AS` がないものの列名は、列への参照、単純な `.` チェーン `a.b.c`（既定名 `c`）、および複数項目射影 `a.b.(...)`（既定名 `b`）ではその末尾の名前とし（[リンクをたどる](expressions.ja.md#リンクをたどる)）、それ以外の式では空の文字列とする。任意の演算式の字面から名前を作ると、同じ意味の文でも書き方によって名前が変わるためである。
 * `IN BACKGROUND` を付けた文は、件数を持たない。`job_id`（`UUID`）の列を持つ行を 1 つ返す（[登録](jobs.ja.md#登録)）。`IN BACKGROUND` を付けた `UPDATE`、`DELETE`、`INSERT ... SELECT` と DDL が、これに当たる。
-* `UPDATE` では、値が変わらなかった行も数える。`WHERE version = ?` のような条件で更新できたかどうかを、件数で確かめられるようにするためである。
+* `UPDATE` では、値が変わらなかった行（すべての `SET` 項目が [`OPTIONAL`](#オプショナルな条件と代入optional) で省略された場合を含む）も数える。`WHERE version = $version` のような条件で対象行が存在・一致したかどうかを、件数で確かめられるようにするためである。
 
 ### `assert`
 
@@ -231,7 +296,7 @@ EXPLAIN SELECT e.name,
 ## upsert
 
 ```sql
-INSERT INTO counters (tenant_id, name, value) VALUES (?, ?, 1)
+INSERT INTO counters (tenant_id, name, value) VALUES ($tenant_id, $name, 1)
 ON CONFLICT (name) DO UPDATE SET value = counters.value + excluded.value
 RETURNING value;
 ```

@@ -23,6 +23,8 @@ func TestLexerErrors(t *testing.T) {
 		{"SELECT a | b", 9, "a character that begins no token"},
 		{"SELECT a € b", 9, "a character that begins no token"},
 		{"SELECT 'a\xffb'", 9, "the statement has a byte that is not valid UTF-8"},
+		{"SELECT $", 7, "a parameter has no name after '$'"},
+		{"SELECT $1", 7, "a parameter has no name after '$'"},
 	}
 	for _, tt := range tests {
 		checkError(t, tt.sql, "SQL_SYNTAX", tt.offset, tt.message)

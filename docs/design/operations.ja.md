@@ -298,7 +298,7 @@
 | エラー | `reason`、gRPC コードとの対応、`metadata` の項目（[エラー](api.ja.md#エラー)） | `message` の文面 |
 | SQL | 文法と振る舞い。設定項目の名前と既定値を含む。振る舞いを変えたい場合は、既存のものを残し、新しい構文や関数を足す | — |
 | システムビュー | ビューの名前、列の名前、型、意味 | 列の並び順。概算と書いた値の精度 |
-| CLI | サブコマンド、フラグ、環境変数、終了コード、`--format json` の出力、過去のリリースの `osmia export` が出力したデータを新しいリリースの `osmia import` で読み込めること（[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import)）、スキーマの宣言に書ける文、マイグレーションのファイルの名前の規則、版の一覧の形、記録の表の形（[マイグレーション](migrations.ja.md)） | `--format table` の出力。`osmia export` の行の内部表現。確認と進み具合の表示。`osmia fmt` の整形結果の空白・改行・大文字と小文字の形。`osmia sql` の対話モードの見た目・キー操作・履歴ファイルの内部形式。`osmia ui` の画面の見た目とブラウザ向けの HTTP パス |
+| CLI | サブコマンド、フラグ、環境変数、終了コード、`--format json` の出力（[`osmia query check --format json`](cli.ja.md#osmia-query-check) が出力する正規 JSON IR を含む）、過去のリリースの `osmia export` が出力したデータを新しいリリースの `osmia import` で読み込めること（[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import)）、スキーマの宣言に書ける文、マイグレーションのファイルの名前の規則、版の一覧の形、記録の表の形（[マイグレーション](migrations.ja.md)）、クエリマニフェスト `queries.toml` の形 | `--format table` の出力。`osmia export` の行の内部表現。確認と進み具合の表示。`osmia fmt` の整形結果の空白・改行・大文字と小文字の形。`osmia sql` の対話モードの見た目・キー操作・履歴ファイルの内部形式。`osmia ui` の画面の見た目とブラウザ向けの HTTP パス |
 | サーバーの設定 | フラグ、環境変数、設定ファイルの項目の、名前、意味、既定値。終了コード（[終了コード](errors-and-logs.ja.md#終了コード)） | — |
 | HTTP のエンドポイント | `/metrics`、`/healthz`、`/readyz` のパスと、ステータスコードの意味 | — |
 | 監視指標 | 指標の名前、種類、単位、ラベル（[監視指標](#監視指標)） | ストレージエンジン内部構造に依存する指標（`osmia_storage_*`・`osmia_columnar_*` の内部詳細指標） |

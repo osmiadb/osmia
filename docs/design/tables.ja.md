@@ -146,7 +146,7 @@ CREATE TABLE employees (
 * テーブル要素 `LINK <リンク名> (<列>, ...) TO <テーブル>` は、平坦な 1 つ以上の通常列の上に、対象テーブルの主キーへの参照関係（リンク）を宣言する。指される行を親、指す行を子と呼ぶ。独立した参照用の列型やタプル列は作らず、ID 型の区別は [`CREATE TYPE`](types.ja.md#名目型) で、参照整合性とパス解決は `LINK` で直交して表す。
 * リンクはテーブルの間の関係をスキーマに宣言する。DB は指す行があることを確かめ（[リンクの検査](#リンクの検査)）、必要な単一列ビットマップ索引を自動で保つ（[リンクの自動索引](#リンクの自動索引)）。文は `<テーブル別名>.<リンク名>` を起点に `.` や複数項目射影 `.(...)` で親をたどり（[リンクをたどる](expressions.ja.md#リンクをたどる)）、子の一覧は `ARRAY(<query>)`、0..1 件の関連行はスカラーサブクエリ `(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。`SELECT *` および `<table>.*` の出力にはテーブルの列だけが含まれ、`<リンク名>` は含まれない。
 * `<リンク名>` は、同じテーブルの列名および他のリンク名と重なってはならない（[名前の一意性](objects.ja.md#名前の一意性)）。
-* 複数のリンクが同じ列を共有できる。上の `tasks` では `project` と `milestone` が `project_id` を共有しており、タスクの `project_id` とマイルストーンの `project_id` が食い違う状態を構造で防げる（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。また、子・孫の多階層集約では `PRIMARY KEY (invoice_id, line_no, tax_code)` のように平坦な複合主キーの上に `LINK line (invoice_id, line_no) TO invoice_lines` を宣言することで、同じ親の下の兄弟行が物理的に連続して並び、`WHERE invoice_id = ?` のような祖先プレフィックス検索・削除も主キー前方一致だけで実行できる。
+* 複数のリンクが同じ列を共有できる。上の `tasks` では `project` と `milestone` が `project_id` を共有しており、タスクの `project_id` とマイルストーンの `project_id` が食い違う状態を構造で防げる（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。また、子・孫の多階層集約では `PRIMARY KEY (invoice_id, line_no, tax_code)` のように平坦な複合主キーの上に `LINK line (invoice_id, line_no) TO invoice_lines` を宣言することで、同じ親の下の兄弟行が物理的に連続して並び、`WHERE invoice_id = $invoice_id` のような祖先プレフィックス検索・削除も主キー前方一致だけで実行できる。
 * テナントとシャードの規則は、[リンクとテナント](tenants.ja.md#リンクとテナント)にある。
 * `CREATE TABLE` と `ALTER TABLE` は、構成列と対象を確かめる。
   * 対象 `<テーブル>` は、すでにある通常テーブルか、その文が作る通常テーブル自身でなければならない。対象がない場合はエラー（`OBJECT_NOT_FOUND`）、Append-Only テーブルや Stream などを指した場合はエラー（`INVALID_REQUEST`）とする。
@@ -164,7 +164,7 @@ CREATE TABLE employees (
   * リンクの構成列のうち **1 つでも `NULL` があれば**、そのリンクは未設定とみなし、対象テーブルの存在検査を行わない。
   * リンクの構成列が **すべて非 `NULL` であれば**、その値の組を主キーに持つ行が対象テーブルに存在しなければならない。存在しない場合はエラー（`REFERENCE_VIOLATION`）とする。値を書く文は、`INSERT`、構成列の値を変える `UPDATE`、`ON CONFLICT DO UPDATE` である。`metadata` の `table` はリンクを持つテーブルを、`link` は `<リンク名>` を示す（[エラー](api.ja.md#エラー)）。
 * 行の `DELETE` と、行の主キーを変える `UPDATE` は、その行を指しているリンク（構成列がすべて非 `NULL` でその主キーと一致する行）がどのテーブルにも残っていないことを確かめる。残っている場合はエラー（`DEPENDENTS_EXIST`）とする。`objectType` は `link` であり、`objectName` は残っているリンクを `<テーブル>.<リンク名>` で示す。
-  * プログラムは、オブジェクトの削除と同じに扱う。指している子の行を先に消す（平坦な複合主キーを持つ多階層集約は、`WHERE root_id = ?` の主キー前方一致 `DELETE` で子の階層から順に消せる）。
+  * プログラムは、オブジェクトの削除と同じに扱う。指している子の行を先に消す（平坦な複合主キーを持つ多階層集約は、`WHERE root_id = $root_id` の主キー前方一致 `DELETE` で子の階層から順に消せる）。
 * 検査は `RESTRICT` の 1 種類だけとする。`CASCADE`、`SET NULL`、およびコミットまで遅らせる検査は持たない。
   * 理由：`CASCADE` は文が名指ししない別テーブルの行を暗黙に書き換え、書き込み量と OCC の読取範囲がスキーマ変更だけで予測不能に膨らむ（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。どのテーブルをどの順で消すかはアプリケーションのトランザクションに明示する。テーブル間の依存関係はスキーマ宣言の `LINK` にすべて表れるため、アプリケーションや外部の静的検査ツールで削除順を検証できる。
 * 検査は、[制約](#制約)と同じく、文ごとに、文が終わった時点の状態で行う。DML のジョブの塊ごとの検査と、1 つの文が複数の規則に違反する場合の規則も、制約と同じである。
@@ -393,7 +393,7 @@ TTL occurred_at + INTERVAL '180 days';
   * 理由：Append-Only テーブルの行は、`TTL`、`TRUNCATE`、`PURGE TENANT`、`PURGE SUBJECT` でしか消えない。行がリンクを持つと、1 つの事実が、親の削除を `TTL` の間ずっと止める。また、参照先を確かめないリンクを別に設けると、リンクの型・短絡評価・`EXPLAIN` の規則がすべて 2 通りになる（[リンク](#リンク)）。事実が指す行の ID は、通常テーブルの主キーと同じ[名目型](types.ja.md#名目型)の列として持ち、属性の取得にはサブクエリ（複数列を 1 回で返す `Nullable(Struct(...))` スカラーサブクエリを含む。[入れ子の結果](expressions.ja.md#入れ子の結果)）を使う。
 * **索引（`INDEX (<列>)`）：** 通常テーブルと同じ `INDEX (<列>)`（既存テーブルへは `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND` / `DROP INDEX (<列>)`）で、`.cpart` ごとの**パート内転置ビットマップ索引**（辞書＋パート内行オフセット `0 .. total_rows - 1` の Roaring Bitmap）を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[パーティションとファイル構造](columnar-storage.ja.md#パーティションとファイル構造)）。
   * 索引に指定できる型は、`BOOL`（および `BOOL` を基底とする名目型）を除く比較可能なスカラー型（名目型を含む）、およびそれを要素とする `Array(T)`（multi-valued index）とする。`JSON`、`Struct`、`Map`、および `TIME KEY` の列には張れない（指定した場合は `INVALID_REQUEST`）。
-  * この索引は、スカラー列への `=`・`IN (<式>, ...)`・`IN (<query>)`・`IS NULL`・範囲比較（`<`、`<=`、`>`、`>=`、`BETWEEN`）、`Array(T)` 列への `has`・`has_any`・`has_all`、および複数索引列の `AND`・`OR`・`NOT` 結合によるパート内行オフセットの絞り込み（遅延実体化）に使い、`ORDER BY` の並べ替えには使われない。読み取りの結果および競合の条件（`(tenant_id, time_key の範囲)`）は変えない。
+  * この索引は、スカラー列への `=`・`IS NOT DISTINCT FROM`・`IN (<式>, ...)`・`IN (<query>)`・`IS NULL`・`has(<配列式>, <列>)`・範囲比較（`<`、`<=`、`>`、`>=`、`BETWEEN`）、`Array(T)` 列への `has`・`has_any`・`has_all`、および複数索引列の `AND`・`OR`・`NOT` 結合（[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) で有効になった項を含む）によるパート内行オフセットの絞り込み（遅延実体化）に使い、`ORDER BY` の並べ替えには使われない。読み取りの結果および競合の条件（`(tenant_id, time_key の範囲)`）は変えない。
   * 1 テーブルあたりの索引数の上限は通常テーブルと同じく 64 とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * `TENANT KEY (<列>)`、`DEFAULT <式>`、`CHECK (<条件>)`、`AS (<式>) STORED` は通常テーブルと同じ規則で宣言できる。
 * **`TTL <timestamp式>`** は省略できる（省略時は自動削除しない）。
@@ -441,7 +441,7 @@ CREATE APPEND ONLY TABLE sale_facts (
 WITH by_product AS (
   SELECT f.product_id, sum(f.amount) AS amount
   FROM sale_facts AS f
-  WHERE f.occurred_at >= ?
+  WHERE f.occurred_at >= $since
   GROUP BY f.product_id
 ), by_category AS (
   SELECT (SELECT p.category FROM products AS p WHERE p.id = b.product_id) AS category,

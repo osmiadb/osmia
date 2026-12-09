@@ -81,12 +81,14 @@ type TypedLiteral struct {
 	Text string
 }
 
-// Param is a parameter, written '?'.
+// Param is a parameter, written '$<name>' (or legacy '?' with empty Name).
 type Param struct {
 	At int
 	// Index is the position of the parameter among the parameters of the
 	// statement, counted from 0.
 	Index int
+	// Name is the parameter name after '$', or empty for '?'.
+	Name string
 }
 
 // ColumnRef refers to a column, or to a field of a column: names joined by
@@ -285,6 +287,12 @@ type Call struct {
 	Filter Expr
 }
 
+// Optional is OPTIONAL (<condition>) in a top-level WHERE or HAVING clause.
+type Optional struct {
+	At   int
+	Cond Expr
+}
+
 // Exists is EXISTS (subquery).
 type Exists struct {
 	At    int
@@ -375,6 +383,9 @@ func (n *Cast) Pos() int { return n.At }
 // Pos returns the offset of the name of the function.
 func (n *Call) Pos() int { return n.Name.At }
 
+// Pos returns the offset of OPTIONAL.
+func (n *Optional) Pos() int { return n.At }
+
 // Pos returns the offset of EXISTS.
 func (n *Exists) Pos() int { return n.At }
 
@@ -408,6 +419,7 @@ func (*Like) expr()         {}
 func (*Case) expr()         {}
 func (*Cast) expr()         {}
 func (*Call) expr()         {}
+func (*Optional) expr()     {}
 func (*Exists) expr()       {}
 func (*Subquery) expr()     {}
 func (*ArrayLit) expr()     {}
@@ -507,9 +519,10 @@ type Query struct {
 	// Selects has the SELECT parts in order. Unions has one item for each
 	// SELECT after the first: Unions[i] joins Selects[i+1] to the result
 	// before it.
-	Selects []*Select
-	Unions  []Union
-	OrderBy []*OrderItem
+	Selects     []*Select
+	Unions      []Union
+	OrderBy     []*OrderItem
+	OrderSwitch *OrderSwitch
 	// Limit is nil when the query has no LIMIT.
 	Limit Expr
 }
@@ -619,6 +632,23 @@ func (n *TableFunc) Pos() int { return n.Name.At }
 func (*TableName) tableRef() {}
 func (*TableFunc) tableRef() {}
 
+// OrderSwitch is ORDER BY SWITCH $<param> [DEFAULT '<label>'] WHEN '<label>'
+// THEN <order_item>, ... END.
+type OrderSwitch struct {
+	At      int
+	Param   *Param
+	Default *Literal
+	Branches []*OrderWhen
+}
+
+// OrderWhen is one WHEN '<label>' THEN <order_item>, ... branch of ORDER BY
+// SWITCH.
+type OrderWhen struct {
+	At      int
+	Label   *Literal
+	OrderBy []*OrderItem
+}
+
 // OrderItem is one item of ORDER BY.
 type OrderItem struct {
 	Expr Expr
@@ -664,10 +694,12 @@ type OnConflict struct {
 	Where     Expr
 }
 
-// Assignment is <column> = <expression> in SET.
+// Assignment is [OPTIONAL] <column> = <expression> in SET.
 type Assignment struct {
-	Column *Ident
-	Value  Expr
+	At       int
+	Optional bool
+	Column   *Ident
+	Value    Expr
 }
 
 // Update is UPDATE.

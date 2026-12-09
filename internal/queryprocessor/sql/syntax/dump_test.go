@@ -54,7 +54,11 @@ func dumpTo(b *strings.Builder, n any) {
 	case *TypedLiteral:
 		w("(%s '%s')", typeName(n.Type), n.Text)
 	case *Param:
-		w("?%d", n.Index)
+		if n.Name != "" {
+			w("$%s", n.Name)
+		} else {
+			w("?%d", n.Index)
+		}
 	case *ColumnRef:
 		for i, part := range n.Parts {
 			if i > 0 {
@@ -137,6 +141,8 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "(filter "+dump(n.Filter)+")")
 		}
 		list("call "+n.Name.Name, items...)
+	case *Optional:
+		list("optional", n.Cond)
 	case *Exists:
 		list("exists", n.Query)
 	case *Subquery:
@@ -203,6 +209,16 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		if n.OrderBy != nil {
 			items = append(items, "(order-by "+orderItems(n.OrderBy)+")")
+		}
+		if sw := n.OrderSwitch; sw != nil {
+			swItems := []any{sw.Param}
+			if sw.Default != nil {
+				swItems = append(swItems, "(default "+dump(sw.Default)+")")
+			}
+			for _, br := range sw.Branches {
+				swItems = append(swItems, "(when "+dump(br.Label)+" "+orderItems(br.OrderBy)+")")
+			}
+			items = append(items, "(order-by-switch "+dumpList(swItems)+")")
 		}
 		if n.Limit != nil {
 			items = append(items, "(limit "+dump(n.Limit)+")")
@@ -771,7 +787,11 @@ func selectItems(list []*SelectItem) string {
 func assignments(list []*Assignment) string {
 	s := make([]string, len(list))
 	for i, a := range list {
-		s[i] = dump(a.Column) + " = " + dump(a.Value)
+		if a.Optional {
+			s[i] = "(optional " + dump(a.Column) + " = " + dump(a.Value) + ")"
+		} else {
+			s[i] = dump(a.Column) + " = " + dump(a.Value)
+		}
 	}
 	return "(set " + strings.Join(s, ", ") + ")"
 }

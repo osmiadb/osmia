@@ -112,7 +112,7 @@ SELECT t.id,
              WHERE s.task_id = t.id
              ORDER BY s.seq ASC)               AS subtasks
 FROM tasks AS t
-WHERE t.id = ?;
+WHERE t.id = $id;
 ```
 
 * **スカラーサブクエリ `(<query>)`（0..1 件）：**
@@ -328,8 +328,8 @@ CREATE TABLE orders (
 ### 直前の挿入値の取得
 
 ```sql
-INSERT INTO invoices (amount) VALUES (?);
-INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.id), ?);
+INSERT INTO invoices (amount) VALUES ($amount);
+INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.id), $item);
 ```
 
 定義は [`defs/functions.txtpb`](../../defs/functions.txtpb)（`last_insert_value`）にある。
@@ -357,18 +357,21 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
 
 ## パラメータと型推論
 
-* パラメータ `?` の型（`Array`・`Struct`・`Map` の内部要素の型、および[名目型](types.ja.md#名目型)を含む）は、実行時に送られたパラメータ値からではなく、**SQL の文の字面とスキーマの静的文脈だけから**決定する。
-* `?` の型は、置かれた位置の文脈または同じ演算・関数・構文の他の引数から、完全な型が 1 つに定まるすべての場所で双方向（左辺・右辺の順を問わない）に推論する。
-  * 列への書き込み：`INSERT ... VALUES`、最上位の `INSERT ... SELECT`（選択リストの `?` が挿入先の列へそのまま対応する場合）、`EMIT ... VALUES`、`UPDATE ... SET`、`ON CONFLICT DO UPDATE`、および列の `TTL ... SET` の対象列の型。
-  * 句が型を固定する位置：`LIMIT`（`INT64`）、条件の位置（`WHERE`、`FILTER (WHERE ...)`、`HAVING`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`GROUP BY ... FILL FROM <開始> TO <終了> ...`（`GROUP BY` キーと同じ `TIMESTAMP` またはその名目型）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE SUBJECT`（対象テーブルの `SUBJECT KEY` 列の型）、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` の各引数。
-  * 演算子・述語・添字・関数：比較演算子（`=`、`!=`、`<`、`<=`、`>`、`>=`）、`[NOT] BETWEEN`、`[NOT] IN (<式>, ...)`、`[NOT] IN (<query>)`、`IS [NOT] DISTINCT FROM`、`[NOT] LIKE` / `ESCAPE`（`STRING`）、`||`、相手側の型から `?` の型が 1 つに決まる算術演算（`+`、`-`、`*`、`/`、`%`。`TIMESTAMP - ?` のように複数の型候補がある位置や桁数が定まらない `DECIMAL` は `CAST` が要る）、`arr[?]`（`INT64`）、`map[?]`・`map_contains_key(map, ?)`（キー型 `K`）、配列関数 `has(arr, elem)`・`has_any(a, b)`・`has_all(a, b)`、および引数型が 1 つに決まる組み込み関数。
+* 名前付きパラメータ `$<名前>`（[実行規則](sql.ja.md#実行規則)）の型（`Array`・`Struct`・`Map` の内部要素の型、および[名目型](types.ja.md#名目型)を含む）は、実行時に送られたパラメータ値からではなく、**SQL の文の字面とスキーマの静的文脈だけから**決定する。
+* `$<名前>` の型は、置かれた位置の文脈または同じ演算・関数・構文の他の引数から、完全な型が 1 つに定まるすべての場所で双方向（左辺・右辺の順を問わない）に推論する。
+  * 列への書き込み：`INSERT ... VALUES`、最上位の `INSERT ... SELECT`（選択リストの `$<名前>` が挿入先の列へそのまま対応する場合）、`EMIT ... VALUES`、`UPDATE ... SET`（`SET OPTIONAL` を含む）、`ON CONFLICT DO UPDATE`、および列の `TTL ... SET` の対象列の型。
+  * 句が型を固定する位置：`LIMIT`（`INT64`）、`ORDER BY SWITCH $<名前>`（`STRING`）、条件の位置（`WHERE`、`FILTER (WHERE ...)`、`HAVING`、`OPTIONAL (<条件>)`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`GROUP BY ... FILL FROM <開始> TO <終了> ...`（`GROUP BY` キーと同じ `TIMESTAMP` またはその名目型）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE SUBJECT`（対象テーブルの `SUBJECT KEY` 列の型）、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` の各引数。
+  * 演算子・述語・添字・関数：比較演算子（`=`、`!=`、`<`、`<=`、`>`、`>=`）、`[NOT] BETWEEN`、`[NOT] IN (<式>, ...)`、`[NOT] IN (<query>)`、`IS [NOT] DISTINCT FROM`、`[NOT] LIKE` / `ESCAPE`（`STRING`）、`||`、相手側の型から `$<名前>` の型が 1 つに決まる算術演算（`+`、`-`、`*`、`/`、`%`。`TIMESTAMP - $x` のように複数の型候補がある位置や桁数が定まらない `DECIMAL` は `CAST` が要る）、`arr[$i]`（`INT64`）、`map[$k]`・`map_contains_key(map, $k)`（キー型 `K`）、配列関数 `has(arr, elem)`・`has_any(a, b)`・`has_all(a, b)`（`has($arr, col)` の逆向き推論を含む）、および引数型が 1 つに決まる組み込み関数。
   * 複数の枝や要素の型を揃える構文：`CASE`、`COALESCE`、`NULLIF`、`ARRAY[...]`、`MAP[...]`、`UNION [ALL]` で対応する他の枝・要素・列の型。
-  * 明示的な型指定：`CAST(? AS <型>)`、および下記の `FROM unnest(?) AS u(col1 T1, ...)`。
-* **`?` の `NULL` 許容と `CAST(? AS <型>)`：**
-  * 式の文脈から基底の型 `T` が推論された `?` は、実行時に `null_value` を渡せるよう `Nullable(T)`（`T` が `Nullable` で包めない `Array` または `Map` の場合は `T` のままとし、`null_value` は `TYPE_MISMATCH`）として扱う。列への書き込み位置（`INSERT` や `EMIT` の `VALUES (?)`、`SET col = ?` 等）では、`null_value` は `NULL` の書き込みとなり、非 `Nullable` 列では実行時に `NOT_NULL_VIOLATION` となる。
-  * `CAST(? AS <型>)` は、`?` 自身の静的な型を `<型>` に直接固定する（`<型>` が `Nullable(...)` でない限り `null_value` は `TYPE_MISMATCH` となり、リクエストのパラメータ値も `<型>` に対応する `Value` フィールドで送る。たとえば `STRING` として送ったパラメータを SQL 側で `BYTES` へ変換したい場合は、`CAST(CAST(? AS STRING) AS BYTES)` と書く）。
-* **曖昧な `?` と要素型未確定の空配列クラッシュ防止：**
-  * 静的文脈からも明示的な型指定からも型（`DECIMAL(p, s)` の桁数や、配列・マップ・`STRUCT(...)` の要素型を含む）が 1 つに定まらない `?` は、**実行時に非空の配列や値が渡された場合であっても、常にバインド時にエラー（`TYPE_MISMATCH`）とする**。
+  * 明示的な型指定：`CAST($<名前> AS <型>)`、および下記の `FROM unnest($<名前>) AS u(col1 T1, ...)`。
+* **同一文内の同名パラメータの単一化：**
+  * 1 つの文の中に同じ `$<名前>` が複数回現れる場合、それらは実行時に同じ 1 つの入力値を共有し、すべての出現位置から推論された基底の型は一致しなければならない（異なる名目型どうし、異なる桁数の固定 `DECIMAL` どうし、または互換でない型の間にまたがる場合はバインド時に `TYPE_MISMATCH` とする。一方の位置が比較演算で任意の `DECIMAL` 桁数を受け付け、もう一方の位置が列への代入や `CAST` で具体的な `DECIMAL(p, s)` を要求する場合は、`DECIMAL(p, s)` に単一化する）。
+  * 同じ `$<名前>` が必須位置（`OPTIONAL` の外）と `OPTIONAL` の内の両方に現れる場合、そのパラメータは必須パラメータ（$P_{\text{req}}$。[オプショナルな条件と代入（`OPTIONAL`）](sql.ja.md#オプショナルな条件と代入optional)）となり、省略はできない。
+* **`$<名前>` の `NULL` 許容と `CAST($<名前> AS <型>)`：**
+  * 式の文脈から基底の型 `T` が推論された `$<名前>` は、実行時に `null_value` を渡せるよう `Nullable(T)`（`T` が `Nullable` で包めない `Array` または `Map` の場合は `T` のままとし、`null_value` は `TYPE_MISMATCH`）として扱う。列への書き込み位置（`INSERT` や `EMIT` の `VALUES ($x)`、`SET [OPTIONAL] col = $x` 等）では、`null_value` は `NULL` の書き込みとなり、非 `Nullable` 列では実行時に `NOT_NULL_VIOLATION` となる（[`osmia query check`](cli.ja.md#osmia-query-check) が生成する型付きコードでは、3 値論理の比較での `= NULL` 事故を防ぐため比較文脈の入力型を非 `Nullable` に絞り、`IS [NOT] DISTINCT FROM` や `Nullable` 列への書き込みでのみ `Nullable` を開く）。
+  * `CAST($<名前> AS <型>)` は、`$<名前>` 自身の静的な型を `<型>` に直接固定する（1 か所でも `CAST($<名前> AS <型>)` があれば他の出現位置とも `<型>` で整合しなければならず、`<型>` が `Nullable(...)` でない限り `null_value` は `TYPE_MISMATCH` となり、リクエストのパラメータ値も `<型>` に対応する `Value` フィールドで送る。たとえば `STRING` として送ったパラメータを SQL 側で `BYTES` へ変換したい場合は、`CAST(CAST($raw AS STRING) AS BYTES)` と書く）。
+* **曖昧な `$<名前>` と要素型未確定の空配列クラッシュ防止：**
+  * 静的文脈からも明示的な型指定からも型（`DECIMAL(p, s)` の桁数や、配列・マップ・`STRUCT(...)` の要素型を含む）が 1 つに定まらない `$<名前>` は、**実行時に非空の配列や値が渡された場合であっても、常にバインド時にエラー（`TYPE_MISMATCH`）とする**。
   * 理由：実行時の要素値から型を補うと、開発時に非空配列 `[1, 2]` で通っていた文が、本番で空配列 `[]` を受け取った瞬間にだけ型不明で失敗する時限爆弾になるためである（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 
 ## テーブル値関数
@@ -387,22 +390,27 @@ GROUP BY tag
 ORDER BY n DESC
 LIMIT 20;
 
--- 構造体配列パラメータを単独で展開して一括挿入する（INSERT 直結時は列の型を省略可）
+-- 構造体配列パラメータを単独で展開して一括挿入・一括発行する（INSERT / EMIT 直結時は列の型を省略可）
 INSERT INTO task_tags (task_id, tag_id)
 SELECT u.task_id, u.tag_id
-FROM unnest(?) AS u(task_id, tag_id);
+FROM unnest($items) AS u(task_id, tag_id);
+
+EMIT INTO billing.invoice_paid (invoice_id, amount)
+  VALUES (u.invoice_id, u.amount)
+  ORDERING KEY u.ord_key
+  FROM unnest($events) AS u(invoice_id, amount, ord_key);
 
 -- 単独の SELECT で構造体配列パラメータを展開する（列の型を明示）
 SELECT u.code, u.qty
-FROM unnest(?) AS u(code STRING, qty INT64);
+FROM unnest($rows) AS u(code STRING, qty INT64);
 ```
 
 * `unnest` は、次の 2 つの形で `FROM` 句に書ける。`FROM` に 2 つの項目を書けるのは 2 つ目の形だけであり、それ以外の複数項目の `FROM` や `JOIN` は持たない（[SQL のスコープ](sql.ja.md#sql-のスコープ)）。
   1. **単独の `FROM unnest(<式>) [AS <別名>[(<列> [<型>], ...)]]`（1 項目の `FROM`）：**
-     * パラメータ `?`、配列リテラル、または相関サブクエリ内での外側のクエリの配列式を行集合へ展開する。複数行の一括 `INSERT ... SELECT` やパラメータ配列との照合に使う。列リスト `(<列> [<型>], ...)` を付けた形の後ろに 2 項目目の `, unnest(...)` は続けられない（`SQL_SYNTAX`）。
+     * パラメータ `$<名前>`、配列リテラル、または相関サブクエリ内での外側のクエリの配列式を行集合へ展開する。複数行の一括 `INSERT ... SELECT`・一括 `EMIT ... FROM` やパラメータ配列との照合に使う。列リスト `(<列> [<型>], ...)` を付けた形の後ろに 2 項目目の `, unnest(...)` は続けられない（`SQL_SYNTAX`）。
      * `AS <別名>(<列1> [<型1>], <列2> [<型2>], ...)` で **2 列以上**を宣言した場合、`<式>` の型は `Array(Struct(<列1> <型1>, <列2> <型2>, ...))` となり、各要素のフィールドが `<別名>.<列i>` として展開される。
      * **1 列**だけを宣言した場合（`AS <名前>`、または `AS <別名>(<列1> [<型1>])`）は、`<式>` がすでに 1 フィールドの `Array(Struct(<列1> <型1>))` でない限り、平坦なスカラー配列 `Array(<型1>)` として 1 列に展開する。`AS` を省略したときの列名は `unnest` とする。
-     * カッコ内の `<型i>` は、すべての列に書くか、すべての列で省略するかのどちらかとする（一部だけ省略した場合は `SQL_SYNTAX`）。`<型i>` を省略できるのは、そのクエリが `INSERT INTO <テーブル> (<対象列>, ...) SELECT ... FROM unnest(?) AS <別名>(<列>, ...)` の最上位 `SELECT` であり、各 `<別名>.<列i>` が挿入先の列へそのまま渡されて型が一意に逆推論できる場合（または `<式>` 自体の静的な型がすでに定まっている場合）に限る。それ以外で `?` の要素型が定まらない場合はエラー（`TYPE_MISMATCH`）とする（[パラメータと型推論](#パラメータと型推論)）。
+     * カッコ内の `<型i>` は、すべての列に書くか、すべての列で省略するかのどちらかとする（一部だけ省略した場合は `SQL_SYNTAX`）。`<型i>` を省略できるのは、そのクエリが `INSERT INTO <テーブル> (<対象列>, ...) SELECT ... FROM unnest($<名前>) AS <別名>(<列>, ...)` の最上位 `SELECT`、または `EMIT INTO <stream> (<対象列>, ...) VALUES (...) ... FROM unnest($<名前>) AS <別名>(<列>, ...)` の `FROM` であり、各 `<別名>.<列i>` が挿入先・発行先の列（または `EMIT` の型が固定された句）へそのまま渡されて型が一意に逆推論できる場合（または `<式>` 自体の静的な型がすでに定まっている場合）に限る。それ以外で `$<名前>` の要素型が定まらない場合はエラー（`TYPE_MISMATCH`）とする（[パラメータと型推論](#パラメータと型推論)）。
   2. **テーブルの横展開 `FROM <項目>, unnest(<式>) [AS <名前>]`（2 項目の `FROM`）：**
      * `<式>` は前の `<項目>` の列（および外側のクエリの列）を読める。サブクエリと `ARRAY(<query>)` は書けない（書いた場合は `SQL_SYNTAX`）。引数がサブクエリなら任意のテーブルを結ぶ `JOIN` と同じになるためである。
      * 結果は、前の項目の行ごとに配列の要素を 1 つずつ並べた行である。`AS` を省略したときの列名は `unnest` とする。配列が空の行は結果に現れない（その行も残すには配列のまま選択リストで読む）。

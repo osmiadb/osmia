@@ -600,6 +600,8 @@ func eachExpr(e syntax.Expr, fn func(syntax.Expr)) {
 		for _, w := range e.Whens {
 			parts = append(parts, w.Cond, w.Then)
 		}
+	case *syntax.Optional:
+		parts = []syntax.Expr{e.Cond}
 	case *syntax.Cast:
 		parts = []syntax.Expr{e.X}
 	case *syntax.Call:

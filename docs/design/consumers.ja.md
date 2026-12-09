@@ -118,7 +118,7 @@ Consumer は、受け取る対象のイベントごとに、次の状態のど�
 * 異なる順序キーのイベントは並行して配信する。`max_inflight_per_tenant` とテナント間の公平な配信はそのまま適用し、テナント内では順序キーに止められていないイベントのうち最も古いものから配信する。
 * `NAK` または `DEFER` されたイベントは、完了するか DLQ に移るまで、その順序キーだけを止める。
 * イベントが DLQ に移ったら、その順序キーの後続イベントの配信を再開する。1 件の不正なイベントでその順序キーの配信全体が止まり続けるのを防ぐためであり、後続を止める設定は持たない。
-  * 1 件を飛ばすと後続を正しく処理できない場合は、業務更新および決着と同じトランザクション内で `dead_letters()` に同じ `_ordering_key` のイベントがあるかを確認し、あれば後続も `TERM` で DLQ に移す。原因の修正後に `REDRIVE CONSUMER <consumer> WHERE _ordering_key = ?` でまとめて戻すと、元の `_seq` 順で処理し直される。
+  * 1 件を飛ばすと後続を正しく処理できない場合は、業務更新および決着と同じトランザクション内で `dead_letters()` に同じ `_ordering_key` のイベントがあるかを確認し、あれば後続も `TERM` で DLQ に移す。原因の修正後に `REDRIVE CONSUMER <consumer> WHERE _ordering_key = $ordering_key` でまとめて戻すと、元の `_seq` 順で処理し直される。
 * 時刻指定のイベントは、見えるようになった時点でその順序キーの待ち行列に並ぶ。`'WORKQUEUE'` の Stream で Consumer の削除後に新しく Consumer を作成したときは、保持中のイベントが元の `_visible_at` と `_seq` の位置に並ぶ。再投入したイベントは、その順序キーの待ち行列の最後に並ぶ。
 * `SEEK` すると、巻き戻した範囲のイベントを順序キーごとに再び順番に配信する。
 * テナントのすべてのイベントを一列に処理したい場合は、順序キーではなく `max_inflight_per_tenant = 1` を使う。
@@ -133,11 +133,11 @@ TERM <receipt> [REASON <式>];
 ```
 
 ```sql
-ACK ?;
-NAK ? DELAY INTERVAL '10 minutes';
-NAK ? REASON 'payment API timeout';
-DEFER ? DELAY INTERVAL '30 seconds' REASON 'rate limited (Retry-After: 30)';
-TERM ? REASON 'unexpected downstream payload';
+ACK $receipt;
+NAK $receipt DELAY INTERVAL '10 minutes';
+NAK $receipt REASON 'payment API timeout';
+DEFER $receipt DELAY INTERVAL '30 seconds' REASON 'rate limited (Retry-After: 30)';
+TERM $receipt REASON 'unexpected downstream payload';
 ```
 
 * 受け取ったイベントの決着を、テーブルの更新や `EMIT` と同じトランザクションで確定できる。構造化フィールド（`Settlement`）でも同じ操作を行える（[API](api.ja.md#設計方針)）。
@@ -192,13 +192,13 @@ REDRIVE CONSUMER <consumer>
 -- 型付き列と失敗理由で絞って再投入する
 REDRIVE CONSUMER email_worker
   WHERE _dead_letter_reason = 'MAX_DELIVER'
-    AND _dead_lettered_at > ?
+    AND _dead_lettered_at > $since
   LIMIT 10;
 
 -- テーブルのデータを修正してから同じトランザクションで再投入する
 BEGIN FOR TENANT 'tenant_42';
-  UPDATE customers SET email = ? WHERE id = ?;
-  REDRIVE CONSUMER email_worker WHERE user_id = ?;
+  UPDATE customers SET email = $email WHERE id = $customer_id;
+  REDRIVE CONSUMER email_worker WHERE user_id = $user_id;
 COMMIT;
 
 -- イベントの列の値自体が壊れていた場合は、修正した値で再 EMIT して DLQ から消す
@@ -208,8 +208,8 @@ BEGIN FOR TENANT 'tenant_42';
     ORDERING KEY d._ordering_key
     HEADERS d._headers
     FROM dead_letters(email_worker) AS d
-    WHERE d._event_id = ?;
-  DELETE FROM dead_letters(email_worker) WHERE _event_id = ?;
+    WHERE d._event_id = $event_id;
+  DELETE FROM dead_letters(email_worker) WHERE _event_id = $event_id;
 COMMIT;
 ```
 
@@ -229,7 +229,7 @@ DELETE FROM dead_letters(<consumer>) [WHERE <条件>] [LIMIT <n>] [RETURNING <�
 ```sql
 -- 再投入しないと決めたイベントを消す
 DELETE FROM dead_letters(email_worker)
-  WHERE _dead_letter_reason = 'TERM' AND _dead_lettered_at < ?;
+  WHERE _dead_letter_reason = 'TERM' AND _dead_lettered_at < $before;
 ```
 
 * DLQ のイベントを、その Consumer の DLQ から消す。Stream に残っているイベントと、他の Consumer には、影響しない。

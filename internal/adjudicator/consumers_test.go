@@ -954,7 +954,7 @@ func TestAWorkQueueConsumerTakesAndGivesBackTheEvents(t *testing.T) {
 	set := newTestSet()
 	set.workQueue[1], set.byStream[1] = true, nil
 	e := newConsumerEnv(set)
-	const n = 2 * commitrequest.MaxBackfilledEvents
+	const n = max(2*commitrequest.MaxBackfilledEvents, 30)
 	for i := 0; i < n; i += 500 {
 		var ops []commitrequest.StreamOp
 		for j := i; j < min(n, i+500); j++ {
@@ -2423,6 +2423,7 @@ func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleAck, byTenant["a"][0])
 	e.settleAll(t, c, commitrequest.SettleNak, byTenant["a"][1])
 	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
 	st := e.checkConsumer(t, c)
 	if st.meta.ShardInflightCount != 1 {
 		t.Fatalf("after the SEEK the shard has %d events in process, want the event of b", st.meta.ShardInflightCount)
@@ -2806,6 +2807,11 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 			return out
 		}
 		var lastSeq uint64
+		// A SEEK takes the Consumer and the tenant of the last REDRIVE in one
+		// of two steps, so that it finds events that came back from the DLQ.
+		var redriveC Consumer
+		var redriveTenant string
+		redrove := false
 		for step := range 400 {
 			if step == 50 {
 				// A burst that a SEEK gives in more than one entry.
@@ -2858,6 +2864,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 					if pick(2) == 0 {
 						seen["a REDRIVE"]++
 						e.mustCommit(t, op)
+						redriveC, redriveTenant, redrove = c, tenant, true
 					} else {
 						seen["a deletion from a DLQ"]++
 						e.mustCommit(t, commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: c.ID, HasTenant: tenant != "", Tenant: tenant, Items: items})
@@ -2865,6 +2872,9 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 				}
 			case k == 9:
 				c, tenant := consumer(), tenants[pick(3)]
+				if redrove && pick(2) == 0 && slices.ContainsFunc(live, func(l Consumer) bool { return l.ID == redriveC.ID }) {
+					c, tenant = redriveC, redriveTenant
+				}
 				part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", tenant))
 				if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.redriveHeld) > 0 {
 					seen["a SEEK of a tenant with redriven events"]++

@@ -32,11 +32,15 @@ import (
 // they check the REDRIVEs of the load.
 //
 // The command REDRIVEs the DLQ of c_fan, in one chunk for each tenant with
-// events in the DLQ. The first run gets an interrupt, through its hook of
-// the interrupts (cli.IO.NotifyInterrupt), when its second chunk reaches
-// the front server, after the first chunk committed: the front server does
-// not send that chunk. The run ends with the exit code 1. A second run of the
-// command then REDRIVEs the rest, and ends with the exit code 0.
+// events in the DLQ. When the summary of the first run, which the front
+// server passes, has two tenants or more, the first run gets an interrupt,
+// through its hook of the interrupts (cli.IO.NotifyInterrupt), in the
+// handler of its first chunk, after the chunk committed. The handler still
+// gives the result of the chunk. The interrupt comes before the command gets
+// that result, so the command sends no other chunk: the front server sends
+// each chunk that still reaches it to the server, and the harness reports
+// it. The run ends with the exit code 1. A second run of the command then
+// REDRIVEs the rest, and ends with the exit code 0.
 
 // dlqCLIWorker is the worker of the history of the chunks of the command,
 // and dlqCLIMarkers the marker of its first batch, above the markers of the
@@ -56,24 +60,32 @@ type dlqFront struct {
 	rec    *recorder
 	life   int
 	mu     sync.Mutex
-	// markers is the marker of the last chunk, chunks the number of the
-	// chunks that reached the front server, first the count of the first
-	// chunk, and err the failure of the harness while it sent a chunk.
+	// markers is the marker of the last chunk, tenants the tenants of the
+	// summary of the run, chunks the number of the chunks that reached the
+	// front server, first the count of the first chunk, late the number of
+	// the chunks that reached it after the interrupt, and err the failure of
+	// the harness while it passed the summary or sent a chunk.
 	markers int64
+	tenants map[string]bool
 	chunks  int
 	first   uint64
+	late    int
 	err     error
-	// interrupt, when it is not nil, interrupts the command at its second
-	// chunk.
-	interrupt context.CancelFunc
+	// interrupt, when it is not nil, interrupts the command after its first
+	// chunk, when the summary has two tenants or more, and interrupted says
+	// that it did.
+	interrupt   context.CancelFunc
+	interrupted bool
 }
 
-// Query passes the Query req of the command to the server.
+// Query passes the Query req of the command, its summary, to the server, and
+// records the tenants of the summary: the values of its column tenant.
 func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osmiav1connect.DatabaseServiceQueryServerStream) error {
 	in, err := f.client.db.Query(ctx, req)
 	if err != nil {
 		return err
 	}
+	col := -1
 	for {
 		res, err := in.Receive()
 		if errors.Is(err, io.EOF) {
@@ -82,22 +94,51 @@ func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osm
 		if err != nil {
 			return err
 		}
+		for i, c := range res.GetColumns() {
+			if c.GetName() == "tenant" {
+				col = i
+			}
+		}
+		if err := f.addTenants(col, res.GetRows()); err != nil {
+			return connect.NewError(connect.CodeInternal, err.Error())
+		}
 		if err := out.Send(res); err != nil {
 			return err
 		}
 	}
 }
 
+// addTenants records the values of the column col of rows among the tenants
+// of the summary.
+func (f *dlqFront) addTenants(col int, rows []*osmiav1.Row) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, row := range rows {
+		vs := row.GetValues()
+		if col < 0 || col >= len(vs) {
+			err := errors.New("the summary of osmia dlq redrive has a row with no column tenant")
+			f.err = errors.Join(f.err, err)
+			return err
+		}
+		tenant := ""
+		if s, ok := vs[col].GetKind().(*osmiav1.Value_StringValue); ok {
+			tenant = "tenant " + s.StringValue
+		}
+		f.tenants[tenant] = true
+	}
+	return nil
+}
+
 // ExecuteTx sends the chunk req of the command to the server as a batch of
-// the history, with its marker, or interrupts the command at its second
-// chunk.
+// the history, with its marker, and counts it when it came after the
+// interrupt. It interrupts the command after its first chunk committed,
+// before the command gets the result.
 func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.chunks++
-	if f.interrupt != nil && f.chunks == 2 {
-		f.interrupt()
-		return nil, connect.NewError(connect.CodeCanceled, "the harness interrupted osmia dlq before its second chunk")
+	if f.interrupted {
+		f.late++
 	}
 	steps := make([]Step, 0, len(req.GetStatements())+1)
 	for _, st := range req.GetStatements() {
@@ -124,6 +165,10 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 	}
 	if f.chunks == 1 {
 		f.first = res.Results[0].Count
+		if f.interrupt != nil && len(f.tenants) > 1 {
+			f.interrupt()
+			f.interrupted = true
+		}
 	}
 	out := &osmiav1.ExecuteTxResponse{}
 	for _, r := range res.Results[:len(steps)] {
@@ -135,16 +180,17 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 // runDLQCLI runs osmia dlq redrive of c_fan twice against the server at
 // addr in the life life, through a front server that records its chunks in
 // rec. It returns whether the first run got its interrupt after a chunk that
-// REDRIVEd events committed, and the second run ended with the exit code 0,
-// and the violations of the exit codes. It returns an error when the
-// harness failed.
+// REDRIVEd events committed, sent no chunk after it, and ended with the exit
+// code 1, and the second run ended with the exit code 0. It returns the
+// violations of the chunks after the interrupt and of the exit codes, and an
+// error when the harness failed.
 func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (interrupted bool, vs []Violation, err error) {
 	client, err := newServerClient(addr, EntryGRPC)
 	if err != nil {
 		return false, nil, err
 	}
 	defer client.close()
-	front := &dlqFront{ctx: ctx, client: client, rec: rec, life: life, markers: dlqCLIMarkers + int64(life)*dlqCLIMarkerSpan}
+	front := &dlqFront{ctx: ctx, client: client, rec: rec, life: life, markers: dlqCLIMarkers + int64(life)*dlqCLIMarkerSpan, tenants: map[string]bool{}}
 	rpc := connect.NewServer()
 	osmiav1connect.RegisterDatabaseServiceHandler(rpc, front)
 	mux := http.NewServeMux()
@@ -172,8 +218,8 @@ func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (inter
 		return c, cancel
 	})
 	front.mu.Lock()
-	cut, committed, ferr := front.chunks >= 2, front.first, front.err
-	front.interrupt, front.chunks = nil, 0
+	cut, late, committed, ferr := front.interrupted, front.late, front.first, front.err
+	front.interrupt, front.interrupted, front.tenants, front.chunks, front.late = nil, false, map[string]bool{}, 0, 0
 	front.mu.Unlock()
 	if ferr != nil {
 		return false, nil, ferr
@@ -181,11 +227,14 @@ func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (inter
 	add := func(format string, args ...any) {
 		vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-3", Message: fmt.Sprintf(format, args...)})
 	}
+	if late > 0 {
+		add("osmia dlq redrive got an interrupt after its first chunk committed, and sent %d chunks after it", late)
+	}
 	switch {
 	case cut && first != clidefs.ExitCode1:
 		add("osmia dlq redrive got an interrupt after its first chunk, and exited with the code %d, want 1 (stderr: %q)", first.Code(), firstErr)
 	case !cut && first != clidefs.ExitCode0:
-		add("osmia dlq redrive with at most one chunk exited with the code %d, want 0 (stderr: %q)", first.Code(), firstErr)
+		add("osmia dlq redrive with no interrupt exited with the code %d, want 0 (stderr: %q)", first.Code(), firstErr)
 	}
 	if !cut {
 		return false, vs, nil

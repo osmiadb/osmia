@@ -71,8 +71,14 @@ func (h *consumerHistory) settled(receipt, action string) {
 // batch for -1, with the mutations of the state of the Consumer muts.
 func (h *consumerHistory) entry(op int, muts ...logentry.Mutation) {
 	h.t.Helper()
+	h.entryOn(shardA, op, muts...)
+}
+
+// entryOn applies a committed entry as entry does, on the shard shard.
+func (h *consumerHistory) entryOn(shard string, op int, muts ...logentry.Mutation) {
+	h.t.Helper()
 	h.lsn++
-	h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = shardA, time.UnixMicro(h.now)
+	h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = shard, time.UnixMicro(h.now)
 	if op >= 0 {
 		h.c.committed[op] = append(h.c.committed[op], h.lsn)
 		h.c.commitOp[h.lsn] = op
@@ -1142,5 +1148,105 @@ func TestTheChecksOfTheConsumersReportADepartureFromTheDLQInASeek(t *testing.T) 
 		}
 		h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""), del)
 		expectOnly(t, h.violations(), "EV-2", "deletes the event e2.0 from the DLQ of the Consumer c_test with no delete from the DLQ of its tenant, no deletion of the state of its tenant, and no limit of the DLQ that it passes")
+	}
+}
+
+// A SEEK whose backfill gives its events in a later entry, and whose key
+// among the tenants whose SEEK goes on that entry deletes, counts the scene.
+// A SEEK whose entry gives each of its events, and a backfill that a later
+// SEEK of the tenant replaces, count none.
+func TestTheScenesOfTheConsumersCountASeekWhoseBackfillEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(h *consumerHistory, ended logentry.TableDelete)
+		want uint64
+	}{
+		{"backfill", func(h *consumerHistory, ended logentry.TableDelete) {
+			h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""), h.seekGoesOn("a"))
+			h.entry(-1, h.pending("a", 2, ""), ended)
+		}, 1},
+		{"one entry", func(h *consumerHistory, _ logentry.TableDelete) {
+			h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""), h.pending("a", 2, ""))
+		}, 0},
+		{"replaced", func(h *consumerHistory, ended logentry.TableDelete) {
+			h.entry(0, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""), h.seekGoesOn("a"))
+			h.entry(-1, h.pending("a", 2, ""))
+			h.entry(1, h.transient("a"), h.stats("a", 2), ended)
+		}, 0},
+	} {
+		h := seekHistory(t, "SEEK CONSUMER c_test TO EARLIEST")
+		latest := dlqOp(1, "a", "SEEK CONSUMER c_test TO LATEST", 0)
+		p, err := syntax.Parse(latest.Request.Steps[0].SQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.c.ops, h.c.statements = append(h.c.ops, latest), append(h.c.statements, []syntax.Statement{p.Statement})
+		key, kerr := keyspace.ConsumerSeekKey(testConsumer, tenantOfTest("a"))
+		if kerr != nil {
+			t.Fatal(kerr)
+		}
+		tc.run(h, logentry.TableDelete{Key: key})
+		if vs := h.violations(); len(vs) > 0 {
+			t.Fatalf("%s: the checks of the Consumers report %v", tc.name, vs)
+		}
+		h.c.countConsumerScenes()
+		if n := h.c.scenes[SceneSeekBackfilled]; n != tc.want {
+			t.Errorf("%s: the history has %d scenes of %s, want %d", tc.name, n, SceneSeekBackfilled, tc.want)
+		}
+	}
+}
+
+// The counts of a tenant are on the shard of the tenant: an entry of another
+// shard that writes the state of the Consumer there, under the prefix of no
+// tenant, keeps the SEEK of the events with no tenant, whose backfill then
+// gives an ACKed event again.
+func TestTheChecksOfTheConsumersKeepASeekOfNoTenantAcrossAnEntryOfAnotherShard(t *testing.T) {
+	h := newConsumerHistory(t, dlqOp(0, "", "SEEK CONSUMER c_test TO EARLIEST", 0))
+	h.settled(h.receiptOf("", 1, 11), SettleAck)
+	h.entry(-1, h.pending("", 1, ""), h.pending("", 2, ""))
+	h.entry(-1, h.delPending("", 1), h.inflight("", 1, "", 1, 11, h.now+1e6, false))
+	h.entry(-1, h.delInflight("", 1))
+	h.entry(0, h.transient(""), h.stats("", 1), h.pending("", 2, ""), h.seekGoesOn(""))
+	h.entryOn("shard_2", -1, logentry.TablePut{Key: keyspace.ConsumerShardMetaKey(testConsumer), Value: []byte{}})
+	key, err := keyspace.ConsumerSeekKey(testConsumer, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.entry(-1, h.pending("", 1, ""), logentry.TableDelete{Key: key})
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v", vs)
+	}
+	h.c.countConsumerScenes()
+	if n := h.c.scenes[SceneSeekBackfilled]; n != 1 {
+		t.Errorf("the history has %d scenes of %s, want 1", n, SceneSeekBackfilled)
+	}
+}
+
+// While the backfill of a SEEK of a tenant goes on, the events that wait
+// after its cursor take no delivery, so an entry that delivers to another
+// tenant only keeps EV-8. Without the backfill, the tenant could take one.
+func TestTheChecksOfTheConsumersTakeTheEventsAfterTheCursorOfABackfillForWaiting(t *testing.T) {
+	for _, backfill := range []bool{true, false} {
+		h := newConsumerHistory(t)
+		h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 3
+		k, err := keyspace.ConsumerTenantStatsKey(testConsumer, tenantOfTest("b"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats := keyspace.ConsumerTenantStats{SeekEpoch: 1, HasSeekBackfill: backfill, SeekBackfillAt: 4, SeekBackfillSeq: 4, SeekBackfillUntil: 10}
+		h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("b", 5, ""), h.pending("b", 6, ""),
+			logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerTenantStats(stats)})
+		var muts []logentry.Mutation
+		for n := byte(1); n <= 3; n++ {
+			muts = append(muts, h.delPending("a", n), h.inflight("a", n, "", 1, uint64(10+n), h.now+1e6, false))
+		}
+		h.entry(-1, muts...)
+		vs := h.violations()
+		if backfill && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for a tenant whose events wait after the cursor of a backfill", vs)
+		}
+		if !backfill {
+			expectOnly(t, vs, "EV-8", "delivers 3 events of the tenant a and 0 events of the tenant b")
+		}
 	}
 }

@@ -9,6 +9,11 @@
 // Adjudicator fills, the sequence numbers of the rows of the appends to
 // Append-Only tables, and the sequence numbers and the times of the events
 // of the Streams, which the Adjudicator gives.
+//
+// The test-only build gives fewer events in the entry of a SEEK and in a
+// step of a backfill (MaxSeekEvents, MaxBackfilledEvents), so that the
+// SEEKs and the new Consumers of its tests, which have tens of events, take
+// several entries.
 package commitrequest
 
 import (
@@ -368,9 +373,6 @@ type ConsumerBackfill struct {
 	Consumer uint64
 }
 
-// MaxBackfilledEvents is the most events that one ConsumerBackfill gives.
-const MaxBackfilledEvents = 1000
-
 // DeadLetter names an event in the DLQ of a Consumer by the key of the
 // event there: the time at which it moved to the DLQ, in microseconds since
 // the Unix epoch, and its event ID.
@@ -454,9 +456,6 @@ type ConsumerSeek struct {
 	TimeMicros int64
 	Seq        uint64
 }
-
-// MaxSeekEvents is the most events that the entry of a ConsumerSeek gives.
-const MaxSeekEvents = 256
 
 func (StreamEmit) isStreamOp()        {}
 func (StreamTruncate) isStreamOp()    {}

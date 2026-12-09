@@ -3,6 +3,7 @@ package harness
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -72,11 +73,18 @@ const (
 	// which REDRIVEs with a LIMIT, one after another, moved the events of the
 	// DLQ until one moved none.
 	SceneRedriveRepeatedWithLimit = "consumer_redrive_repeated_with_limit"
-	// SceneDLQCLIInterrupted is a run of osmia dlq redrive that an interrupt
-	// stopped between its chunks, after a chunk that REDRIVEd events
-	// committed, and a run of the command after it that ended with the exit
-	// code 0 (dlqcli.go).
+	// SceneDLQCLIInterrupted is a run of osmia dlq redrive whose summary had
+	// two tenants or more, that got an interrupt after its first chunk, which
+	// REDRIVEd events, committed, and that sent no other chunk and ended with
+	// the exit code 1, and a run of the command after it that ended with the
+	// exit code 0 (dlqcli.go).
 	SceneDLQCLIInterrupted = "consumer_dlq_cli_interrupted"
+	// SceneSeekBackfilled is a SEEK whose entry gave a part of the events
+	// that it gives, and whose backfill gave others in later entries and
+	// ended: an entry that is not a SEEK of the tenant and keeps the counts
+	// of the tenant deleted the key of the tenant among the tenants whose
+	// SEEK goes on.
+	SceneSeekBackfilled = "consumer_seek_backfilled"
 )
 
 // ConsumerSceneNames are the scenes of the Consumers. A run of many faults
@@ -86,6 +94,7 @@ var ConsumerSceneNames = []string{
 	SceneConsumeCut, SceneDLQLimitDeleted, SceneAlterWhileDelivering, SceneTenantFlood, SceneTenantAtMaxInflight,
 	SceneOrderingKeyBlockedByNak, SceneOrderingKeyResumedAfterDLQ, SceneTenantAndNoTenant, SceneStreamSegmentCompacted,
 	SceneSeekStaleSettleRejected, SceneRedriveWhileDelivering, SceneRedriveRepeatedWithLimit, SceneDLQCLIInterrupted,
+	SceneSeekBackfilled,
 }
 
 // floodPending is the number of the events that a tenant has waiting for
@@ -136,6 +145,23 @@ func (c *txChecker) countGroupScenes(shard string, delivered map[cgroup]int, fir
 		st := s.groups[g]
 		if d := cc.def(g.consumer); g.tenant.HasTenant() && d != nil && uint64(len(st.inflight)) == d.MaxInflightPerTenant && len(st.pending) > 0 {
 			cc.scenes[SceneTenantAtMaxInflight]++
+		}
+	}
+}
+
+// countSeekBackfillScene counts SceneSeekBackfilled for each tenant of
+// seekLeft, whose key among the tenants whose SEEK goes on the entry of stmts
+// on the shard s deleted or wrote, when the entry ended the backfill of the
+// last SEEK of the tenant after that backfill gave events.
+func (c *txChecker) countSeekBackfillScene(s *cshard, stmts entryDLQStmts, seekLeft map[cgroup]bool) {
+	cc := c.consumers
+	for g := range seekLeft {
+		key, err := keyspace.ConsumerSeekKey(g.consumer, g.tenant)
+		if err != nil || s.kv[string(key)] != nil || has(stmts.seeks, g) || !s.hasStats(g) {
+			continue
+		}
+		if owed := cc.owed[g]; owed != nil && owed.later > 0 {
+			cc.scenes[SceneSeekBackfilled]++
 		}
 	}
 }

@@ -308,10 +308,12 @@ type consumerChecker struct {
 // seekOwed is the events that the SEEK seek gives, by their event IDs: the
 // events of its tenant that its Stream held as visible at its entry, that the
 // filter of the Consumer and the place of the SEEK take, and that were not in
-// the DLQ then.
+// the DLQ then. later counts those that waited for a delivery or came into
+// process in an entry after the entry of the SEEK: its backfill gave them.
 type seekOwed struct {
-	seek seekAt
-	ids  map[[16]byte]bool
+	seek  seekAt
+	ids   map[[16]byte]bool
+	later int
 }
 
 // deliveryStart is a delivery that the committed entry at lsn started, with
@@ -744,6 +746,11 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		}
 	}
 	touched := map[cgroup]bool{}
+	// counted holds the tenants whose counts the entry deletes or writes, and
+	// seekLeft those whose key among the tenants whose SEEK goes on it
+	// deletes or writes.
+	counted := map[cgroup]bool{}
+	seekLeft := map[cgroup]bool{}
 	note := func(v *cval) {
 		if v.kind != ckPending && v.kind != ckInflight && v.kind != ckDLQ {
 			return
@@ -761,6 +768,13 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		}
 		note(v)
 		touched[v.group] = true
+		switch v.kind {
+		case ckStats:
+			counted[v.group] = true
+		case ckSeek:
+			seekLeft[v.group] = true
+		case ckOther, ckMeta, ckPending, ckInflight, ckDLQ, ckLock:
+		}
 		delete(s.kv, key)
 		st := s.groups[v.group]
 		if st == nil {
@@ -830,7 +844,7 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		}
 	}
 	now := c.leaderTime[lsn].UnixMicro()
-	c.addSeeks(lsn, s, stmts, touched, func(g cgroup, id [16]byte) bool {
+	c.addSeeks(lsn, s, stmts, counted, func(g cgroup, id [16]byte) bool {
 		if b, ok := before[cevent{consumer: g.consumer, id: id}]; ok {
 			return b.kind == ckDLQ
 		}
@@ -877,9 +891,13 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 			shrunk[g] = true
 		}
 		if owed := cc.owed[g]; owed != nil && (a.kind == ckPending || a.kind == ckInflight) {
+			if owed.ids[ev.id] && lsn > owed.seek.lsn {
+				owed.later++
+			}
 			delete(owed.ids, ev.id)
 		}
 	}
+	c.countSeekBackfillScene(s, stmts, seekLeft)
 	c.checkDLQOverlap(lsn, s, before, groupOf)
 	c.checkDLQStatements(lsn, i, s, stmts, fromDLQ)
 	for k := range acts {
@@ -1169,12 +1187,15 @@ func (s *cshard) seekEpoch(g cgroup) uint64 {
 // addSeeks records the SEEKs of stmts, whose entry at lsn committed on the
 // shard s. A SEEK TO TIMESTAMP takes the events from the visible_at that the
 // counts of its tenant hold after the entry, which the statement computes
-// from NOW(): at most the leader time of the entry. A tenant of touched whose
-// counts the entry deleted, as TRUNCATE STREAM and PURGE TENANT do, forgets
-// its SEEKs: its events come back as with no SEEK.
-func (c *txChecker) addSeeks(lsn logentry.LSN, s *cshard, stmts entryDLQStmts, touched map[cgroup]bool, inDLQ func(cgroup, [16]byte) bool) {
+// from NOW(): at most the leader time of the entry. A tenant of counted
+// whose counts the entry deleted, as TRUNCATE STREAM and PURGE TENANT do,
+// forgets its SEEKs: its events come back as with no SEEK. The counts of a
+// tenant are on the shard of the tenant, so an entry of another shard, which
+// writes the state of the Consumer on its own shard with the prefix of no
+// tenant, keeps the SEEKs of the events with no tenant.
+func (c *txChecker) addSeeks(lsn logentry.LSN, s *cshard, stmts entryDLQStmts, counted map[cgroup]bool, inDLQ func(cgroup, [16]byte) bool) {
 	cc := c.consumers
-	for _, g := range slices.SortedFunc(maps.Keys(touched), compareCGroups) {
+	for _, g := range slices.SortedFunc(maps.Keys(counted), compareCGroups) {
 		if !s.hasStats(g) && !has(stmts.seeks, g) {
 			delete(cc.seeks, g)
 			delete(cc.owed, g)
@@ -1683,8 +1704,9 @@ func (c *txChecker) checkDLQSizes(lsn logentry.LSN, shard string, touched map[cg
 // capacity returns the number of the deliveries that the tenant g of a
 // Consumer on the shard can take at the leader time now, with no change but
 // its deliveries: each redelivery that is due, and the first deliveries of
-// the events that wait, one for each ordering key that no event in process
-// holds, up to the max_inflight_per_tenant of the Consumer.
+// the events that wait, before the gate of the backfill of a SEEK
+// (seekGate), one for each ordering key that no event in process holds, up
+// to the max_inflight_per_tenant of the Consumer.
 func (c *txChecker) capacity(shard string, g cgroup, now int64) int {
 	st := c.consumers.shards[shard].groups[g]
 	if st == nil {
@@ -1698,8 +1720,10 @@ func (c *txChecker) capacity(shard string, g cgroup, now int64) int {
 	}
 	firsts := 0
 	keys := map[string]bool{}
+	gate, gated := c.seekGate(shard, g)
 	for id, v := range st.pending {
 		switch _, held := st.locks[v.event.OrderingKey]; {
+		case gated && compareQueuePlaces(v.placeOf(), gate) > 0:
 		case st.inflight[id] != nil:
 		case !v.event.HasOrderingKey:
 			firsts++
@@ -1717,6 +1741,29 @@ func (c *txChecker) capacity(shard string, g cgroup, now int64) int {
 		firsts = min(firsts, room)
 	}
 	return due + firsts
+}
+
+// seekGate returns the last place in the queue of the tenant g on the shard
+// that a first delivery takes while the backfill of the last SEEK of the
+// tenant goes on: the place of the cursor of the backfill. The backfill
+// still gives events up to the commit time of the SEEK, whose places come
+// before the places of the events that wait after the cursor, so a delivery
+// of such an event would break the order of the places. gated is false when
+// the tenant has no such backfill.
+func (c *txChecker) seekGate(shard string, g cgroup) (gate queuePlace, gated bool) {
+	key, err := keyspace.ConsumerTenantStatsKey(g.consumer, g.tenant)
+	if err != nil {
+		return queuePlace{}, false
+	}
+	v := c.consumers.shards[shard].kv[string(key)]
+	if v == nil || !v.stats.HasSeekBackfill {
+		return queuePlace{}, false
+	}
+	gate.pos = keyspace.ConsumerQueuePos{QueuedAt: v.stats.SeekBackfillAt, Seq: v.stats.SeekBackfillSeq}
+	for i := range gate.id {
+		gate.id[i] = 0xff
+	}
+	return gate, true
 }
 
 // deliverable reports whether the tenant g of a Consumer on the shard can

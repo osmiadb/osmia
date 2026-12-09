@@ -75,7 +75,9 @@ func onlineViolation(invariant, format string, args ...any) Violation {
 // connection or of a server that a fault ended, or with LEADER_UNAVAILABLE,
 // of a server that stops, excuses a request of the worker of the changes or
 // a Transaction across a change that fails otherwise than its plan gives
-// it.
+// it. A batch of the worker of the changes that kept conflicting with the
+// other workers, and failed with TX_CONFLICT, is also excused
+// (keptConflicting).
 //
 // frames are the committed CommitLog frames of every shard in their order,
 // and ops the history of the run.
@@ -320,13 +322,32 @@ var oldDefinition = map[string]bool{
 	reasons.NotNullViolation.Reason():    true,
 }
 
+// keptConflicting reports whether op is a batch that failed with
+// TX_CONFLICT. A batch of the worker of the changes writes rows that the
+// other workers write too, such as a hot row of altTypes, so it can conflict
+// in each of its runs at the same time as the other batches. The server then
+// runs it alone only when it is short, and fails it with TX_CONFLICT when it
+// is long. The server decides which batches are long, by their run time: a
+// batch whose last run took the limit of the server or longer is long in
+// every life, also on a busy runner, and in a life with the clock fault
+// faultShortBatchLimit each batch is long. A batch with a tenant ID that
+// reads a SHARED table also fails with TX_CONFLICT when it conflicts in each
+// of its runs alone. The error does not say which of these happened, and its
+// message is not for programs, so a TX_CONFLICT of a batch is no violation
+// in any life. The batch committed nothing, which the check of the
+// transactions checks.
+func keptConflicting(op Op) bool {
+	return op.Request.Method == MethodExecuteTx && op.Reason == reasons.TxConflict.Reason()
+}
+
 // checkPlanned checks the requests of the worker of the changes of ops, in
 // each life. Each succeeds, or fails with the reason that its plan gives it
 // (Request.FailsWith): the first that fails otherwise, while each one before
 // it succeeded, breaks SH-3 with an error of an old definition, and OP-1
-// with another error. Only a failure without an answer of the server is no
-// violation (noAnswer). A request that does not succeed by its plan
-// ends the check of the life, as the requests after it need it.
+// with another error. Only a failure without an answer of the server
+// (noAnswer), and a batch that kept conflicting (keptConflicting), are no
+// violation. A request that does not succeed by its plan ends the check of
+// the life, as the requests after it need it.
 func checkPlanned(ops []Op) []Violation {
 	var vs []Violation
 	broken := map[int]bool{}
@@ -338,7 +359,7 @@ func checkPlanned(ops []Op) []Violation {
 		switch {
 		case broken[life], op.Outcome == OK:
 		case op.Outcome == Fail && op.Request.FailsWith != "" && op.Reason == op.Request.FailsWith:
-		case op.Outcome == Fail && noAnswer(op.Reason):
+		case op.Outcome == Fail && (noAnswer(op.Reason) || keptConflicting(op)):
 			broken[life] = true
 		case op.Outcome == Fail && oldDefinition[op.Reason]:
 			vs = append(vs, onlineViolation("SH-3", "operation %d of the worker of the changes, with the catalog version %q of the changes before it, which succeeded, failed with %s, an error of a definition before them: %s", op.ID, op.Request.MinCatalogVersion, op.Reason, strings.TrimSpace(op.Error)))

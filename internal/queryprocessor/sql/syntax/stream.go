@@ -1,6 +1,10 @@
 package syntax
 
-import "github.com/osmiadb/osmia/internal/gen/defs/statements"
+import (
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+)
 
 // Setting is <name> = <value> in the settings of a DDL statement, such as
 // max_age = '7 days'. The parser keeps the value as an expression: the
@@ -15,15 +19,37 @@ type CreateStream struct {
 	At          int
 	IfNotExists bool
 	Name        *ObjectName
+	Columns     []*ColumnDef
+	Constraints []*Constraint
+	Indexes     []*IndexDef
+	Links       []*LinkDef
+	Shares      []int
+	TenantKeys  []*Ident
+	TimeIndexes []*Ident
+	TTL         Expr
+	TTLAt       int
+	// WithSettings is true when settings were written after WITH (...).
+	WithSettings bool
 	// Settings is nil when the statement writes no settings.
 	Settings []*Setting
 }
 
-// AlterStream is ALTER STREAM ... SET (...). Settings is not empty.
+// HasSchemaOrWith reports whether the statement uses the typed Stream syntax:
+// column/constraint/table elements, a trailing TTL clause, or WITH (...).
+func (n *CreateStream) HasSchemaOrWith() bool {
+	return n.WithSettings || len(n.Columns) > 0 || len(n.Constraints) > 0 ||
+		len(n.Indexes) > 0 || len(n.Links) > 0 || len(n.Shares) > 0 ||
+		len(n.TenantKeys) > 0 || len(n.TimeIndexes) > 0 || n.TTL != nil
+}
+
+// AlterStream is ALTER STREAM ... SET (...) or ALTER STREAM ... <action>.
 type AlterStream struct {
 	At       int
 	Name     *ObjectName
 	Settings []*Setting
+	// Alter holds a column, constraint, rename, or other table-style action
+	// when Settings is nil.
+	Alter *AlterTable
 }
 
 // DropStream is DROP STREAM.
@@ -44,7 +70,12 @@ type TruncateStream struct {
 type Emit struct {
 	At     int
 	Stream *ObjectName
-	Type   Expr
+	// Type is non-nil only for the legacy EMIT INTO <stream> TYPE <expr> form.
+	Type Expr
+	// Columns and Values hold (<column>, ...) VALUES (<expr>, ...), ... for
+	// typed EMIT statements. Both are nil for 0-column / all-omitted EMIT.
+	Columns []*Ident
+	Values  [][]Expr
 	// OrderingKey is nil when the statement has no ORDERING KEY.
 	OrderingKey Expr
 	// Headers is nil when the statement has no HEADERS.
@@ -133,8 +164,9 @@ func (*Emit) Kind() statements.Kind { return statements.Emit }
 // Kind returns statements.Cancel.
 func (*Cancel) Kind() statements.Kind { return statements.Cancel }
 
-// createStream parses CREATE STREAM [IF NOT EXISTS] <stream> [(<setting>,
-// ...)].
+// createStream parses CREATE STREAM [IF NOT EXISTS] <stream> [(<column or
+// constraint>, ...)] [WITH (<setting>, ...)] (as well as the legacy
+// (<setting> = <value>, ...) form).
 func (p *parser) createStream() *CreateStream {
 	c := &CreateStream{At: p.advance().pos}
 	p.expectKeyword("STREAM")
@@ -145,19 +177,69 @@ func (p *parser) createStream() *CreateStream {
 		c.IfNotExists = true
 	}
 	c.Name = p.objectName("the name of a stream")
+	hasElems := false
 	if p.peek().kind == tLParen {
+		if !p.startsStreamElements() {
+			c.Settings = p.settings()
+			return c
+		}
+		hasElems = true
+		elems := &CreateTable{}
+		p.tableElements(elems)
+		c.Columns = elems.Columns
+		c.Constraints = elems.Constraints
+		c.Indexes = elems.Indexes
+		c.Links = elems.Links
+		c.Shares = elems.Shares
+		c.TenantKeys = elems.TenantKeys
+		c.TimeIndexes = elems.TimeIndexes
+	}
+	if p.acceptKeyword("WITH") {
+		c.WithSettings = true
 		c.Settings = p.settings()
+	}
+	if (hasElems || c.WithSettings) && isWord(p.peek(), "TTL") {
+		c.TTLAt = p.peek().pos
+		p.acceptKeyword("TTL")
+		c.TTL = p.expr()
 	}
 	return c
 }
 
-// alterStream parses ALTER STREAM <stream> SET (<setting>, ...).
+// startsStreamElements reports whether a '(' after the Stream name in CREATE
+// STREAM begins column or constraint definitions rather than legacy
+// (<setting> = <value>, ...) settings.
+func (p *parser) startsStreamElements() bool {
+	t1, t2 := p.peekAt(1), p.peekAt(2)
+	if isKeyword(t1, "CONSTRAINT") || isKeyword(t1, "PRIMARY") || isKeyword(t1, "UNIQUE") || isKeyword(t1, "CHECK") {
+		return true
+	}
+	if (isWord(t1, "INDEX") && t2.kind == tLParen) || (isWord(t1, "SHARED") && (t2.kind == tComma || t2.kind == tRParen)) {
+		return true
+	}
+	if (isWord(t1, "TENANT") && isWord(t2, "KEY")) || (isWord(t1, "TIME") && isWord(t2, "INDEX")) {
+		return true
+	}
+	if isWord(t1, "LINK") && (isName(t2) || t2.kind == tKeyword) {
+		return true
+	}
+	return isName(t1) && (isName(t2) || isKeyword(t2, "ARRAY") || isKeyword(t2, "MAP"))
+}
+
+// alterStream parses ALTER STREAM <stream> SET (<setting>, ...) or
+// ALTER STREAM <stream> <action> [IN BACKGROUND].
 func (p *parser) alterStream() *AlterStream {
 	a := &AlterStream{At: p.advance().pos}
 	p.expectKeyword("STREAM")
 	a.Name = p.objectName("the name of a stream")
-	p.expectKeyword("SET")
-	a.Settings = p.settings()
+	if isWord(p.peek(), "SET") && !isWord(p.peekAt(1), "TTL") {
+		p.expectKeyword("SET")
+		a.Settings = p.settings()
+		return a
+	}
+	act := &AlterTable{At: a.At, Name: a.Name}
+	p.alterAction(act, "the name of a stream")
+	a.Alter = act
 	return a
 }
 
@@ -229,8 +311,26 @@ func (p *parser) emit() *Emit {
 	e := &Emit{At: p.advance().pos}
 	p.expectKeyword("INTO")
 	e.Stream = p.objectName("the name of a stream")
-	p.expectKeyword("TYPE")
-	e.Type = p.expr()
+	switch {
+	case p.acceptKeyword("TYPE"):
+		e.Type = p.expr()
+	case p.peek().kind == tLParen:
+		e.Columns = p.identList("the name of a column")
+		p.expectKeyword("VALUES")
+		for {
+			p.expect(tLParen)
+			p.enter()
+			e.Values = append(e.Values, p.exprList())
+			p.leave()
+			p.expect(tRParen)
+			if p.peek().kind != tComma {
+				break
+			}
+			p.advance()
+		}
+	case isWord(p.peek(), "VALUES") && p.peekAt(1).kind == tLParen:
+		fail(p.peek().pos, fmt.Sprintf("expected the list of the columns that the EMIT writes, found %s; an EMIT with VALUES names its columns after the name of the stream", p.peek().kind))
+	}
 	if p.acceptKeyword("ORDERING") {
 		p.expectKeyword("KEY")
 		e.OrderingKey = p.expr()
@@ -238,13 +338,17 @@ func (p *parser) emit() *Emit {
 	if p.acceptKeyword("HEADERS") {
 		e.Headers = p.expr()
 	}
-	if p.acceptKeyword("PAYLOAD") {
+	if e.Type != nil && p.acceptKeyword("PAYLOAD") {
 		e.Payload = p.expr()
 	}
 	if isWord(p.peek(), "VISIBLE") {
 		e.Visibility = p.visibility()
 	}
+	fromPos := p.peek().pos
 	if p.acceptKeyword("FROM") {
+		if len(e.Values) > 1 {
+			fail(fromPos, "an EMIT with FROM takes at most one VALUES row")
+		}
 		e.From = p.from()
 		if p.acceptKeyword("WHERE") {
 			e.Where = p.expr()

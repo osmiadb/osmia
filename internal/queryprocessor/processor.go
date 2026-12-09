@@ -611,6 +611,13 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 		}
 		return walkSelectItemsForShared(s.Returning, cat)
 	case *syntax.Emit:
+		for _, row := range s.Values {
+			for _, e := range row {
+				if ok, err := walkExprForShared(e, cat); err != nil || ok {
+					return ok, err
+				}
+			}
+		}
 		for _, e := range []syntax.Expr{s.Type, s.OrderingKey, s.Headers, s.Payload, s.Where} {
 			if ok, err := walkExprForShared(e, cat); err != nil || ok {
 				return ok, err

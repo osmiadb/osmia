@@ -120,14 +120,14 @@ CREATE TABLE plans (
 
 | 文 | 送り方 | 対象 | `CROSS TENANT SELECT` 権限 |
 | --- | --- | --- | --- |
-| `FROM <stream>`、`dead_letters()`、`scheduled_events()`（`tenant IS NULL` の条件なし） | `Query` | すべてのイベント（全シャード横断） | 対象にテナント ID を持つイベントが 1 件でもあれば要る。なければ要らない |
-| 上の文に `tenant IS NULL` の条件を書いたもの | `Query` | テナントなしのイベント（Shard 0） | 要らない |
-| 上の文に特定の `tenant` の値の条件を書いたもの | `Query` | そのテナントのイベント | 要る（イベントの有無によらない） |
+| `FROM <stream>`、`dead_letters()`、`scheduled_events()`（`_tenant IS NULL` の条件なし） | `Query` | すべてのイベント（全シャード横断） | 対象にテナント ID を持つイベントが 1 件でもあれば要る。なければ要らない |
+| 上の文に `_tenant IS NULL` の条件を書いたもの | `Query` | テナントなしのイベント（Shard 0） | 要らない |
+| 上の文に特定の `_tenant` の値の条件を書いたもの | `Query` | そのテナントのイベント | 要る（イベントの有無によらない） |
 | `FROM <stream>`、`dead_letters()`、`scheduled_events()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、`TRUNCATE STREAM`、`EMIT`、`TRIGGER SCHEDULE` | トランザクション（Shard 0） | テナントなしのイベントだけ（Shard 0） | 要らない |
 | `PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT` | テナント未指定トランザクション | 実行できない（`INVALID_REQUEST`）。リクエストの `tenant` を指定して送る | — |
 | `ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL` | テナント未指定トランザクション | テナントなしのイベントだけ。テナント ID を持つイベントの `receipt` はエラー（`TENANT_MISMATCH`） | 要らない |
 
-* 「対象に、テナント ID を持つイベントがあるか」は、その `Query` が読む Stream、DLQ、または、まだ見えていないイベントの全体で判定する。判定に使う条件は、`tenant` の条件だけである。`type` や `seq` などの条件は、使わない。条件に一致するかどうかで判定すると、読めないイベントの中身や位置が、エラーの有無から分かるためである。
+* 「対象に、テナント ID を持つイベントがあるか」は、その `Query` が読む Stream、DLQ、または、まだ見えていないイベントの全体で判定する。判定に使う条件は、`_tenant` の条件だけである。Stream の定義列や `_seq` などの条件は、使わない。条件に一致するかどうかで判定すると、読めないイベントの中身や位置が、エラーの有無から分かるためである。
 * テナントを使わないアプリは、横断の権限なしで、Shard 0 に対するすべての文を書ける。テナント ID を持つイベントが、ないためである。
 * 複数テナントをまとめて `REDRIVE`・DLQ 削除・`SEEK`・`TRUNCATE` したい場合は、アプリまたは CLI（`osmia dlq redrive` / `osmia dlq delete` 等）が対象テナントごとに単一テナントのトランザクションを発行する。
 
@@ -158,7 +158,7 @@ ROLLBACK;
 ```sql
 BEGIN FOR TENANT 'tenant_42';
   UPDATE invoices SET status = 'PAID' WHERE id = 7;
-  EMIT INTO domain_events TYPE 'invoice.paid' PAYLOAD ?;
+  EMIT INTO invoice_paid (invoice_id, amount) VALUES (7, ?);
 COMMIT;
 ```
 
@@ -243,7 +243,7 @@ UNFENCE TENANT 'tenant_42';
   * `FORCE` を付けない場合は、リクエストの `fence_token` が現在の有効な値と一致するときだけ成功し、省略または不一致の場合はエラー（`TENANT_FENCED`）とする。`FORCE` を付けた場合は、`fence_token` なしで解除できる（途中失敗した復元の手動解除に使う）。
 * **Fence 中の遮断と影響範囲：**
   * **単一テナントの `Query` とトランザクション：** 対象テナントが Fence されている間、リクエストの `fence_token`（[設計方針](api.ja.md#設計方針)）が現在の有効な値と一致しないリクエストは、文を 1 つも実行せずに `TENANT_FENCED` で拒否する。ただし、先頭の文が `FENCE TENANT <式> REPLACE` または `UNFENCE TENANT <式> FORCE` であるトランザクションに限り、`fence_token` なしで開始を受け付ける（先頭の文の実行によって新しい `fence_token` への置き換えまたは解除が行われるため、同じトランザクションの後続の文もそのまま実行できる）。`FENCE TENANT` がコミットした時点で進行中だった当該テナントの対話型トランザクション（新しい `fence_token` と一致しないもの）も、次のステップまたはコミットで `TENANT_FENCED` によりアボートする。
-  * **横断 `Query`：** `CROSS TENANT SELECT` の横断 `Query` が読む範囲に Fence 中のテナントが含まれる場合は、中途半端な行を返さず、対象を黙って絞ることもしないため、`TENANT_FENCED` で失敗する（`WHERE` の `tenant` 条件でそのテナントが読む範囲から除かれていれば成功する）。
+  * **横断 `Query`：** `CROSS TENANT SELECT` の横断 `Query` が読む範囲に Fence 中のテナントが含まれる場合は、中途半端な行を返さず、対象を黙って絞ることもしないため、`TENANT_FENCED` で失敗する（`WHERE` のテナントキー列または `_tenant` の条件でそのテナントが読む範囲から除かれていれば成功する）。
   * **配信・決着・バックグラウンド処理：** Fence 中のテナントは、担当 Data Shard の Consumer 配信対象およびラウンドロビン公平配分から一時除外され（[配信と順序](consumers.ja.md#配信と順序)）、`Settle` RPC でそのテナントの有効な `receipt` に対する操作が送られた場合は該当要素の `SettleResult.error_reason` に `TENANT_FENCED` を返す。通常テーブルのバックグラウンド `TTL` は Fence 中のテナントをスキップして `UNFENCE TENANT` の後に再開し（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)）、未完了の DML のジョブが Fence 中のテナントの塊を実行しようとした場合は `TENANT_FENCED` で `FAILED` になって止まり、`UNFENCE TENANT` の後に `RESUME JOB` でその塊から再開できる（[状態と操作](jobs.ja.md#状態と操作)）。
   * **永続性と状態移動：** Fence 状態は担当 Data Shard の永続状態の一部であり、再起動、リーダーの交代、シャードの移動・分割、`PIN TENANT` / `UNPIN TENANT` の後も保たれる。現在 Fence 中のテナントは [`system.tenant_fences`](system-views.ja.md#systemtenant_fences) と `osmia_fenced_tenants`（[監視指標](operations.ja.md#監視指標)）で確認できる。
 

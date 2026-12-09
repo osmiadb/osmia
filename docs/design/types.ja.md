@@ -319,13 +319,13 @@ CREATE TYPE plan_id      AS STRING;
 ```
 
 * `CREATE TYPE` は、基底スカラー型と同じ値域・順序・物理表現を持ちながら、型検査の上では他の型と区別される**名目型**（nominal type）を名前空間の中に定義する。
-* 通常テーブルの主キー、[`LINK`](tables.ja.md#リンク)の構成列、`TENANT KEY`、[Append-Only テーブル](tables.ja.md#append-only-テーブル)の列、`Array(T)`・`Struct`・`Map(K, V)` の要素、`SHARED` 共有テーブルのキー、DB 外の外部 ID まで、同じ対象を表す ID やドメイン値をすべて同じ 1 つの名目型で統一できる。
+* 通常テーブルの主キー、[`LINK`](tables.ja.md#リンク)の構成列、`TENANT KEY`、[Append-Only テーブル](tables.ja.md#append-only-テーブル)の列、[Stream](streams.ja.md#create-stream) の列、`Array(T)`・`Struct`・`Map(K, V)` の要素、`SHARED` 共有テーブルのキー、DB 外の外部 ID まで、同じ対象を表す ID やドメイン値をすべて同じ 1 つの名目型で統一できる。
 * **基底に指定できる型：** `<` で順序を比較できるスカラー 11 型（`BOOL`、`INT64`、`UINT64`、`DECIMAL(p, s)`、`FLOAT64`、`STRING`、`BYTES`、`UUID`、`TIMESTAMP` / `TIMESTAMP('<tz>')`、`DATE`、`INTERVAL`）に限る。
   * 別の名目型を基底にする入れ子の定義（`CREATE TYPE b AS a`）、および `JSON`・`Nullable`・`Array`・`Struct`・`Map` を基底にする定義はできない（`INVALID_REQUEST`）。
-  * 型自体に `CHECK` 制約を持たせる構文（ドメイン制約）は持たない。値の範囲や書式の制約はテーブルの `CHECK` 制約に書く（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+  * 型自体に `CHECK` 制約を持たせる構文（ドメイン制約）は持たない。値の範囲や書式の制約はテーブルまたは Stream の `CHECK` 制約に書く（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * **型の能力：** 名目型は、基底スカラー型の能力をそのまま引き継ぐ。
   * 等値比較（`=`、`!=`、`[NOT] IN`、`IS [NOT] DISTINCT FROM`）、順序比較（`<`、`<=`、`>`、`>=`、`[NOT] BETWEEN`、`ORDER BY`、`min`、`max`）、`GROUP BY`、`DISTINCT` に使える。
-  * 主キー、`UNIQUE` 制約、単一列索引（`INDEX`）、`Nullable(T)`、`Array(T)`（multi-valued index を含む）、`Struct` のフィールド、`Map(K, V)` のキーと値に使える。
+  * 主キー、`UNIQUE` 制約、単一列索引（`INDEX`）、テーブルと Stream の列、`Nullable(T)`、`Array(T)`（multi-valued index を含む）、`Struct` のフィールド、`Map(K, V)` のキーと値に使える。
   * 基底型が `STRING`、`UUID`、`INT64`、`UINT64` の名目型は `TENANT KEY` に使える（[宣言](tenants.ja.md#宣言)）。
   * 基底型が `INT64` または `UINT64` の名目型は `AUTO_INCREMENT` と `last_insert_value()` に使える（[自動採番](tables.ja.md#自動採番)）。
   * Append-Only テーブルでは、基底型が `TIMESTAMP` の名目型を `TIME INDEX` に、`BOOL` 以外の名目型を `INDEX` に使える（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。
@@ -336,11 +336,11 @@ CREATE TYPE plan_id      AS STRING;
   * 一方、文脈から期待される型が名目型 `M`（基底型 `B`）に定まっている位置（列への代入、`M` の列や式との比較・`IN`・`BETWEEN`、`CASE` / `COALESCE` / `NULLIF`、`Array(M)` 等）では、次の値を変換なしでそのまま `M` として受け付ける。
     * `B` として有効な定数リテラル（[定数リテラルの型](#定数リテラルの型)の数値・文字列リテラル規則、および `UUID '...'`・`TIMESTAMP '...'`・`DATE '...'`・`INTERVAL '...'` の型付きリテラル）。
     * パラメータ `?`（[パラメータと型推論](expressions.ja.md#パラメータと型推論)）。
-    * `B` が `UUID` のときの `uuidv7()` と `uuidv4()`、`B` が `TIMESTAMP` のときの `NOW()`（`DEFAULT`、`INSERT`、`UPDATE`、比較式のすべてを含む）。
+    * `B` が `UUID` のときの `uuidv7()` と `uuidv4()`、`B` が `TIMESTAMP` のときの `NOW()`（`DEFAULT`、`INSERT`、`UPDATE`、`EMIT`、比較式のすべてを含む）。
 * **明示的な `CAST` とオンライン型変更：**
   * 名目型 `M`（基底スカラー型 `B`）に対して直接許可する `CAST` は、`CAST(<式> AS B)`、`CAST(<B の式> AS M)`、同じ名目型への `CAST(<M の式> AS M)`、および `JSON` との相互 `CAST`（`Array`・`Struct`・`Map` の要素やフィールドに名目型を含む場合を含む。基底スカラー型 `B` の JSON 変換規則に従う）に限る。
   * 異なる名目型どうしの直接変換 `CAST(<M1 の式> AS M2)`（`M1 != M2`）、および `B` でも `JSON` でもない他の組み込み型 `T` との直接変換（`CAST(<M の式> AS T)`、`CAST(<T の式> AS M)`）は、**`B` や `T` が `STRING` であっても許可せず、エラー（`TYPE_MISMATCH`）とする**（[明示的な型変換（`CAST`）](#明示的な型変換cast)の `STRING` 変換表の例外）。別の型へ変換する場合は、`CAST(CAST(x AS B) AS STRING)` や `CAST(CAST(x AS B) AS M2)`（基底型が異なる名目型間では `CAST(CAST(CAST(x AS B1) AS B2) AS M2)`）のように基底型を経由して意図を明示する。
-  * 既存の列の型を名目型 `M` とその基底スカラー型 `B` の間で切り替える `ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE` は、物理表現が同一であるため行や索引の書き換えなしで即座に完了する（[変更できるもの](schema-changes.ja.md#変更できるもの)）。
+  * 既存の列の型を名目型 `M` とその基底スカラー型 `B` の間で切り替える `ALTER { TABLE | STREAM } ... ALTER COLUMN ... SET DATA TYPE` は、物理表現が同一であるため行・索引・`.seg`・DLQ の書き換えなしで即座に完了する（[変更できるもの](schema-changes.ja.md#変更できるもの)）。
 * **表現と削除：**
-  * Protobuf と HTTP/JSON の `Value` は、基底スカラー型のフィールドをそのまま使う。結果セットの `Column.type`（[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)）と `system.columns.data_type` は、`<名前空間>.<型名>`（例：`public.task_id`、`Nullable(public.user_id)`、`Array(public.tag_id)`）の形で名目型名を返す。これにより、クライアントや静的コード生成器は既定の名前空間に依存せず各言語の Newtype / Branded Type へ 1 対 1 に対応付けられる。
-  * テーブルの列（`Nullable`・`Array`・`Struct`・`Map` の内部を含む）で使用されている名目型の `DROP TYPE` は、エラー（`DEPENDENTS_EXIST`）とする（[削除](schema-changes.ja.md#削除)）。
+  * Protobuf と HTTP/JSON の `Value` は、基底スカラー型のフィールドをそのまま使う。結果セットおよび `Consume` の `Column.type`（[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)）と `system.columns.data_type`・`system.stream_columns.data_type` は、`<名前空間>.<型名>`（例：`public.task_id`、`Nullable(public.user_id)`、`Array(public.tag_id)`）の形で名目型名を返す。これにより、クライアントや静的コード生成器は既定の名前空間に依存せず各言語の Newtype / Branded Type へ 1 対 1 に対応付けられる。
+  * テーブルまたは Stream の列（`Nullable`・`Array`・`Struct`・`Map` の内部を含む）で使用されている名目型の `DROP TYPE` は、エラー（`DEPENDENTS_EXIST`）とする（[削除](schema-changes.ja.md#削除)）。

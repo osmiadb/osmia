@@ -337,6 +337,6 @@ message DeliveredMessage {
   map<string, string> headers = 8;
   bytes payload = 9;
   string ordering_key = 10;      // The ordering key. Empty if the event has none.
-  uint64 redrive_count = 11;     // The number of times the event was redriven.
+  uint64 redrive_count = 11;     // The number of times the event was redriven. A SEEK that makes the event wait again resets it to 0.
   google.protobuf.Duration ack_wait = 12;  // The time until the processing deadline of this delivery.
 }

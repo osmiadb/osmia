@@ -3056,7 +3056,7 @@ type DeliveredMessage struct {
 	Headers       map[string]string      `protobuf:"bytes,8,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	Payload       []byte                 `protobuf:"bytes,9,opt,name=payload,proto3" json:"payload,omitempty"`
 	OrderingKey   string                 `protobuf:"bytes,10,opt,name=ordering_key,json=orderingKey,proto3" json:"ordering_key,omitempty"`     // The ordering key. Empty if the event has none.
-	RedriveCount  uint64                 `protobuf:"varint,11,opt,name=redrive_count,json=redriveCount,proto3" json:"redrive_count,omitempty"` // The number of times the event was redriven.
+	RedriveCount  uint64                 `protobuf:"varint,11,opt,name=redrive_count,json=redriveCount,proto3" json:"redrive_count,omitempty"` // The number of times the event was redriven. A SEEK that makes the event wait again resets it to 0.
 	AckWait       *durationpb.Duration   `protobuf:"bytes,12,opt,name=ack_wait,json=ackWait,proto3" json:"ack_wait,omitempty"`                 // The time until the processing deadline of this delivery.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -47,6 +47,8 @@ type pass struct {
 	// stopped says that stress stopped the pass. After the stop, the pass
 	// still shows the output, and names no more failures.
 	stopped bool
+	// ran says that a test of the pass started.
+	ran bool
 	// failed says that the pass named a failure.
 	failed bool
 	// err is the first error of a write to out or log.
@@ -188,6 +190,7 @@ func (p *pass) handle(line []byte, now time.Time) {
 	t := pkg.tests[ev.Test]
 	switch ev.Action {
 	case "run":
+		p.ran = true
 		pkg.runs++
 		pkg.tests[ev.Test] = &testRun{seq: pkg.runs}
 	case "pause", "cont":

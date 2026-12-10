@@ -258,17 +258,21 @@ jobs:
           DEADLINE: ${{ matrix.deadline }}
           RUN: ${{ inputs.run }}
           STALL: ${{ inputs.stall || '10m' }}
+          # The name of the artifact of the results of this job.
+          ARTIFACT: ${{ matrix.attempt && format('again-{0}-{1}', matrix.name, matrix.attempt) || format('unit-{0}', matrix.name) }}
           # In the job again: the results of the runner in the job part, and
           # whether the runner failed outside its tests.
-          AGAIN: ${{ matrix.attempt && format('{0}/again', runner.temp) || '' }}
+          AGAIN: ${{ matrix.attempt && format('{0}/first/unit-{1}', runner.temp, matrix.name) || '' }}
           AGAIN_ALL: ${{ matrix.all && 'true' || '' }}
           OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
           OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
         run: |
-          # out has the results of the runner. output.txt has the output of
-          # stress: the output of the tests that failed, and a line for each
-          # pass.
-          out="$RUNNER_TEMP/unit"
+          # out has the results of the runner, in a directory named for their
+          # artifact. The artifact holds that directory, so a download of one
+          # artifact and a download of many give the same layout. output.txt
+          # has the output of stress: the output of the tests that failed,
+          # and a line for each pass.
+          out="$RUNNER_TEMP/results/$ARTIFACT"
           output="$RUNNER_TEMP/output.txt"
           mkdir -p "$out"
           : > "$output"
@@ -607,7 +611,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unit-${{ matrix.name }}
-          path: ${{ runner.temp }}/unit
+          path: ${{ runner.temp }}/results
           if-no-files-found: ignore
           retention-days: 7
       - name: Keep the output of the tests
@@ -617,7 +621,7 @@ jobs:
           name: output-${{ matrix.name }}
           path: |
             ${{ runner.temp }}/output.txt
-            ${{ runner.temp }}/unit
+            ${{ runner.temp }}/results
             ${{ runner.temp }}/harness
             ${{ runner.temp }}/recovery
           if-no-files-found: ignore
@@ -637,11 +641,14 @@ jobs:
       failed: ${{ steps.again.outputs.failed }}
       again: ${{ steps.again.outputs.again }}
     steps:
+      # Each artifact holds a directory named for itself, so the results of
+      # the runner x are in units/unit-x, for one artifact and for many.
       - name: Get the results of the runners
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: unit-*
           path: ${{ runner.temp }}/units
+          merge-multiple: true
       # runners.tsv has a line for each runner: its name, its result, its
       # passes, and the seconds of its job. rows.tsv has a line for each
       # failure: the runner, the package, the test, the kind of the failure,
@@ -758,14 +765,14 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unit-${{ matrix.name }}
-          path: ${{ runner.temp }}/again
+          path: ${{ runner.temp }}/first
       - *run-units
       - name: Keep the results of the run again
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: again-${{ matrix.name }}-${{ matrix.attempt }}
-          path: ${{ runner.temp }}/unit
+          path: ${{ runner.temp }}/results
           if-no-files-found: ignore
           retention-days: 7
       - name: Keep the output of the tests
@@ -775,7 +782,7 @@ jobs:
           name: output-${{ matrix.name }}-again-${{ matrix.attempt }}
           path: |
             ${{ runner.temp }}/output.txt
-            ${{ runner.temp }}/unit
+            ${{ runner.temp }}/results
             ${{ runner.temp }}/harness
             ${{ runner.temp }}/recovery
           if-no-files-found: ignore
@@ -807,14 +814,18 @@ jobs:
         with:
           name: round
           path: ${{ runner.temp }}/round
+      # As in the job round, the results of the runner x are in
+      # units/unit-x, and those of its run again n in again/again-x-n.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: unit-*
           path: ${{ runner.temp }}/units
+          merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: again-*
           path: ${{ runner.temp }}/again
+          merge-multiple: true
       - name: Write the failures, and the issues to file
         env:
           GH_TOKEN: ${{ github.token }}

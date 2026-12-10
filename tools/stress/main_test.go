@@ -245,6 +245,37 @@ func TestNoPassStartsWithLessThanASecondLeft(t *testing.T) {
 	})
 }
 
+// A -run that matches no test makes each pass start no test. The first such
+// pass is the last, and stress writes an empty file of the times.
+func TestAPassThatStartsNoTestIsTheLastPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		empty := &fakeGo{steps: steps(ev("start", "p", ""),
+			out("p", "", "testing: warning: no tests to run\n"),
+			frame("p", "", "ok  \tp\t0.010s [no tests to run]\n"),
+			ended("pass", "p", "", 0.01))}
+		f := &fakeEnv{runs: []*fakeGo{empty, passTaking(time.Second, true)}}
+		times := filepath.Join(t.TempDir(), "times.tsv")
+		code, _, stderr := runStress(f, "-budget=10m", "-deadline=20m", "-times", times, "--", "-run", "^TestNoTestHasThisName$", "./tools/...")
+		if code != 0 {
+			t.Fatalf("code %d, stderr %q; want 0", code, stderr)
+		}
+		if len(f.calls) != 1 {
+			t.Errorf("%d passes, want 1", len(f.calls))
+		}
+		want := "stress: pass 1 passed in 0s\nstress: pass 1 started no test, so no later pass starts\n"
+		if stderr != want {
+			t.Errorf("stderr\n%s\nwant\n%s", stderr, want)
+		}
+		b, err := os.ReadFile(times)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b) != 0 {
+			t.Errorf("the file of the times is %q, want it empty", b)
+		}
+	})
+}
+
 func TestAFailedPassFailsStressAfterTheLaterPasses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &fakeEnv{runs: []*fakeGo{

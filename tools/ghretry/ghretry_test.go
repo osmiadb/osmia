@@ -24,6 +24,11 @@ import (
 //     with 502).
 //   - issues has a line for each issue: its number, a tab, and its title.
 //   - comments has a line for each comment: the number of its issue.
+//   - dispatches has a line for each run of a workflow that gh started.
+//   - api has the output of gh api for each path, in a file named for the
+//     path (see apiFile). gh api pages writes two pages.
+//   - download has a directory for each run: gh run download writes its
+//     files.
 const fakeGh = `#!/usr/bin/env bash
 set -eu
 state=$FAKE_GH
@@ -69,7 +74,23 @@ case "$1 $2" in
       fail 502
     fi
     echo "page 2" ;;
-  "api repos/o/r/milestones?state=open") echo "Milestone 1" ;;
+  "api "*)
+    response="$state/api/$(printf '%s' "$2" | tr -c 'A-Za-z0-9' '_')"
+    if [ ! -f "$response" ]; then
+      echo "the fake gh has no response for gh api $2" >&2
+      exit 2
+    fi
+    cat "$response" ;;
+  "run download")
+    id=$3
+    while [ $# -gt 0 ]; do
+      if [ "$1" = --dir ]; then
+        mkdir -p "$2"
+        cp -R "$state/download/$id/." "$2/"
+      fi
+      shift
+    done ;;
+  "workflow run") printf '%s\n' "$*" >> "$state/dispatches" ;;
   *)
     echo "the fake gh has no command $1 $2" >&2
     exit 2 ;;
@@ -94,7 +115,7 @@ type fake struct {
 func newFake(t *testing.T, plan, issues string) *fake {
 	t.Helper()
 	f := &fake{state: t.TempDir(), bin: t.TempDir()}
-	for name, content := range map[string]string{"plan": plan, "issues": issues, "calls": "", "comments": "", "sleeps": ""} {
+	for name, content := range map[string]string{"plan": plan, "issues": issues, "calls": "", "comments": "", "sleeps": "", "dispatches": ""} {
 		if err := os.WriteFile(filepath.Join(f.state, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -105,6 +126,34 @@ func newFake(t *testing.T, plan, issues string) *fake {
 		}
 	}
 	return f
+}
+
+// apiFile returns the name of the file of the output of gh api path: the
+// path with each character other than a letter and a digit replaced by _.
+func apiFile(path string) string {
+	return strings.Map(func(r rune) rune {
+		if 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' {
+			return r
+		}
+		return '_'
+	}, path)
+}
+
+// respond makes gh api path write output.
+func (f *fake) respond(t *testing.T, path, output string) {
+	t.Helper()
+	write(t, filepath.Join(f.state, "api", apiFile(path)), output)
+}
+
+// write writes content to the file at path, and makes its directory.
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // read returns the lines of the file name of the state of f.
@@ -134,7 +183,9 @@ func (f *fake) bash(t *testing.T, script string, env ...string) (int, string, st
 	if err := os.WriteFile(path, []byte(script), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", "--noprofile", "--norc", "-eo", "pipefail", path)
+	// A file of the step holds at most 64 MiB, so that a step that writes
+	// without end fails before it fills the disk.
+	cmd := exec.Command("bash", "--noprofile", "--norc", "-c", `ulimit -f 65536 && exec bash --noprofile --norc -eo pipefail "$0"`, path)
 	cmd.Env = append(os.Environ(), "PATH="+f.bin+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_GH="+f.state, "GITHUB_WORKSPACE="+root)
 	cmd.Env = append(cmd.Env, env...)
 	var stdout, stderr bytes.Buffer
@@ -198,26 +249,37 @@ func TestGhRetryTriesAgainOnlyOnAnErrorOfTheServerOrOfTheNetwork(t *testing.T) {
 	}
 }
 
-// runBlock returns the script of the one step of the composite action in
-// the file at path: the lines of its run block, without their indentation.
-func runBlock(t *testing.T, path string) string {
+// runBlock returns the script of a step in the file at path: the lines of
+// its run block, without their indentation. The step is the one with the
+// name step, or the one step of the file when step is "".
+func runBlock(t *testing.T, path, step string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.SplitAfter(string(b), "\n")
-	start := -1
+	start, named := -1, step == ""
 	for i, line := range lines {
-		if strings.TrimSpace(line) == "run: |" {
-			if start >= 0 {
+		trimmed := strings.TrimSpace(line)
+		if step != "" && (trimmed == "- name: "+step || trimmed == "name: "+step) {
+			if named {
+				t.Fatalf("%s has two steps with the name %q, want one", path, step)
+			}
+			named = true
+			continue
+		}
+		if named && trimmed == "run: |" {
+			if start >= 0 && step == "" {
 				t.Fatalf("%s has two run blocks, want one", path)
 			}
-			start = i
+			if start < 0 {
+				start = i
+			}
 		}
 	}
 	if start < 0 {
-		t.Fatalf("%s has no run block", path)
+		t.Fatalf("%s has no run block of the step %q", path, step)
 	}
 	// The block ends at the first line that is not blank and is not
 	// indented more than the line of run.
@@ -262,13 +324,14 @@ func TestTheActionFailureIssuesFilesAnIssueOnceAfterA502(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFake(t, c.plan, c.issues)
+			f.respond(t, "repos/o/r/milestones?state=open", "Milestone 1\n")
 			dir := t.TempDir()
 			for ext, content := range map[string]string{"title": title, "label": "bug", "body": "the body", "comment": "the comment"} {
 				if err := os.WriteFile(filepath.Join(dir, "bug-1."+ext), []byte(content+"\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
-			script := runBlock(t, filepath.Join("..", "..", ".github", "actions", "failure-issues", "action.yml"))
+			script := runBlock(t, filepath.Join("..", "..", ".github", "actions", "failure-issues", "action.yml"), "")
 			code, _, stderr := f.bash(t, script, "DIR="+dir, "GH_REPO=o/r", "GH_TOKEN=token", "RUNNER_TEMP="+t.TempDir())
 			if code != c.code {
 				t.Errorf("exit code %d, want %d; stderr:\n%s", code, c.code, stderr)

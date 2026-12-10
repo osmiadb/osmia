@@ -160,6 +160,11 @@ jobs:
       issues: ${{ steps.plan.outputs.issues }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
+      # The steps of the job call gh through tools/ghretry/ghretry.sh, so
+      # the job checks out that directory of the commit of the workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/ghretry
       - id: plan
         name: Resolve the commit, and list the runners
         env:
@@ -171,7 +176,8 @@ jobs:
           STALL: ${{ inputs.stall }}
           FILE_ISSUES: ${{ inputs.file-issues }}
         run: |
-          sha=$(gh api "repos/$GH_REPO/commits/$REF" --jq .sha)
+          . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
+          sha=$(gh_retry api "repos/$GH_REPO/commits/$REF" --jq .sha)
           # A round of main with the default inputs is a standard round. Its
           # failures are filed as issues, and the history of the passes of
           # main reads only the standard rounds.
@@ -293,6 +299,11 @@ jobs:
       failed: ${{ steps.again.outputs.failed }}
       again: ${{ steps.again.outputs.again }}
     steps:
+      # The steps of the job call gh through tools/ghretry/ghretry.sh, so
+      # the job checks out that directory of the commit of the workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/ghretry
       # Each artifact holds a directory named for itself, so the results of
       # the runner x are in units/unit-x, for one artifact and for many.
       - name: Get the results of the runners
@@ -314,11 +325,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           MATRIX: ${{ needs.plan.outputs.matrix }}
         run: |
+          . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
           dir="$RUNNER_TEMP/round"
           mkdir -p "$dir"
           : > "$dir/runners.tsv"
           : > "$dir/rows.tsv"
-          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate \
+          gh_retry api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate \
             --jq '.jobs[] | select((.name | startswith("part (")) and .started_at != null and .completed_at != null) | [(.name | ltrimstr("part (") | rtrimstr(")")), ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601))] | @tsv' > "$dir/jobs.tsv"
           while IFS= read -r name; do
             u="$RUNNER_TEMP/units/unit-$name"
@@ -727,20 +739,28 @@ jobs:
       # To list the runs of this workflow, and to start one.
       actions: write
     steps:
+      # The steps of the job call gh through tools/ghretry/ghretry.sh, so
+      # the job checks out that directory of the commit of the workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/ghretry
       - name: Start the next round on main, unless a run waits
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
           # A run that is not complete, other than this run and the runs of
           # the schedule, waits for this run, and runs next.
-          waiting=$(gh api "repos/$GH_REPO/actions/workflows/explore.yml/runs?per_page=50" \
+          waiting=$(gh_retry api "repos/$GH_REPO/actions/workflows/explore.yml/runs?per_page=50" \
             --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and .event != \"schedule\" and .status != \"completed\")] | length")
           if [ "$waiting" -gt 0 ]; then
             echo "a run of explore.yml waits, so this round starts none"
             exit 0
           fi
-          gh workflow run explore.yml --ref main
+          # A try that failed may have started the run. The run of a later
+          # try then takes its place while it waits, so one round runs next.
+          gh_retry workflow run explore.yml --ref main
 
   # restart starts a round on main when no run of this workflow, other than
   # the runs of the schedule, is waiting or running, and none ended in the
@@ -754,18 +774,24 @@ jobs:
       contents: read
       actions: write
     steps:
+      # The steps of the job call gh through tools/ghretry/ghretry.sh, so
+      # the job checks out that directory of the commit of the workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/ghretry
       - name: Start a round on main when none ran for three hours
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          recent=$(gh api "repos/$GH_REPO/actions/workflows/explore.yml/runs?per_page=50" \
+          . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
+          recent=$(gh_retry api "repos/$GH_REPO/actions/workflows/explore.yml/runs?per_page=50" \
             --jq '[.workflow_runs[] | select(.event != "schedule") | select(.status != "completed" or (now - (.updated_at | fromdateiso8601)) < 10800)] | length')
           if [ "$recent" -gt 0 ]; then
             echo "a round runs, waits, or ended in the last three hours"
             exit 0
           fi
-          gh workflow run explore.yml --ref main
+          gh_retry workflow run explore.yml --ref main
 
   # daily writes, for each part, the passes of its runners in the standard
   # rounds that ended in the last 24 hours, and the runner-minutes of one
@@ -781,24 +807,30 @@ jobs:
       actions: read
       issues: write
     steps:
+      # The steps of the job call gh through tools/ghretry/ghretry.sh, so
+      # the job checks out that directory of the commit of the workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/ghretry
       - name: Report the passes of the last 24 hours
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
           dir="$RUNNER_TEMP/daily"
           mkdir -p "$dir"
           since=$(date -u -d '24 hours ago' +%s)
-          gh api "repos/$GH_REPO/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=100" \
+          gh_retry api "repos/$GH_REPO/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=100" \
             --jq ".workflow_runs[] | select(.display_title == \"explore main\" and (.updated_at | fromdateiso8601) >= $since) | .id" > "$dir/runs"
           : > "$dir/all.tsv"
           while IFS= read -r id; do
-            found=$(gh api "repos/$GH_REPO/actions/runs/$id/artifacts?name=round" --jq '.artifacts | length')
+            found=$(gh_retry api "repos/$GH_REPO/actions/runs/$id/artifacts?name=round" --jq '.artifacts | length')
             if [ "$found" -eq 0 ]; then
               continue
             fi
-            gh run download "$id" --name round --dir "$dir/$id"
+            gh_retry run download "$id" --name round --dir "$dir/$id"
             cat "$dir/$id/runners.tsv" >> "$dir/all.tsv"
           done < "$dir/runs"
           # Each part of the table PARTS, with the passes and the seconds of
@@ -825,13 +857,14 @@ jobs:
             sed 's/^/* /' "$dir/none"
             printf '\nThe summary of that run has the passes of each part.\n'
           } > "$dir/body"
-          number=$(gh issue list --state open --limit 1000 --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          gh_retry issue list --state open --limit 1000 --json number,title --jq '.[] | [.number, .title] | @tsv' > "$dir/open"
+          number=$(awk -F '\t' -v t="$title" '$2 == t { print $1; exit }' "$dir/open")
           if [ -n "$number" ]; then
-            gh issue comment "$number" --body-file "$dir/body"
+            gh_retry issue comment "$number" --body-file "$dir/body"
           else
             # The issue asks the maintainer what to do, so it has the label
             # discussion and no GitHub milestone.
-            gh issue create --title "$title" --body-file "$dir/body" --label discussion
+            gh_create_issue "$title" --body-file "$dir/body" --label discussion
           fi
           echo "parts with no pass in 24 hours: $(paste -sd ' ' "$dir/none")"
           exit 1

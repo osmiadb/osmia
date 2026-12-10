@@ -761,7 +761,10 @@ jobs:
           save: "false"
       - name: Build stress
         run: go build -o "$RUNNER_TEMP/stress" ./tools/stress
+      # A runner that failed outside its tests runs again whole, and may
+      # have no results.
       - name: Get the results of the runner
+        if: ${{ !matrix.all }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unit-${{ matrix.name }}

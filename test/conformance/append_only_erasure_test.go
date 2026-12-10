@@ -22,8 +22,10 @@ import (
 // of the server:
 //
 //   - A server that keeps taking writes: after the deletion, the test writes
-//     to another table until the server makes a checkpoint. Then no .cpart
-//     file and no file of the KV Store holds the bytes.
+//     to another table until the server makes a checkpoint. Then the bytes
+//     leave every .cpart file and every file of the KV Store. A file that a
+//     step of the Columnar Store still reads, which started before the
+//     deletion, leaves when that step ends, so the test waits for that.
 //   - A stop: the test stops the server with SIGTERM. Then no file of the
 //     data directory, the WAL included, holds the bytes, and a restart does
 //     not bring them back.
@@ -208,15 +210,35 @@ func (e *erasureServer) appendRecent(t *testing.T, table, tenant string, at time
 	return rows
 }
 
-// checkErased fails the test when a file holds the bytes of a row of gone:
-// a .cpart file or a file of the KV Store, and a file of the WAL when wal is
-// true. It also fails it unless a .cpart file holds the bytes of each row of
-// kept.
-func (e *erasureServer) checkErased(t *testing.T, what string, wal bool, gone, kept erasureRows) {
+// checkErased fails the test when a file of the data directory, the WAL
+// included, holds the bytes of a row of gone. It also fails it unless a
+// .cpart file holds the bytes of each row of kept.
+func (e *erasureServer) checkErased(t *testing.T, what string, gone, kept erasureRows) {
 	t.Helper()
-	cparts, others := e.files(t, wal)
+	cparts, others := e.files(t, true)
 	if left := append(filesHolding(e.dir, cparts, gone), filesHolding(e.dir, others, gone)...); len(left) > 0 {
 		t.Errorf("%s, the files %v hold the bytes of the deleted rows", what, left)
+	}
+	e.checkStored(t, "the rows that stay "+what, kept)
+}
+
+// awaitErased waits until no .cpart file and no file of the KV Store holds
+// the bytes of a row of gone. A file of a
+// deleted row stays while a step of the Columnar Store that started before
+// the deletion reads it, and leaves when the step ends.
+func (e *erasureServer) awaitErased(t *testing.T, what string, gone, kept erasureRows) {
+	t.Helper()
+	deadline := osClock.Now().Add(erasurePatience)
+	for {
+		cparts, others := e.files(t, false)
+		left := append(filesHolding(e.dir, cparts, gone), filesHolding(e.dir, others, gone)...)
+		if len(left) == 0 {
+			break
+		}
+		if osClock.Now().After(deadline) {
+			t.Fatalf("%s, the files %v hold the bytes of the deleted rows after %s", what, left, erasurePatience)
+		}
+		pause(t, 20*time.Millisecond)
 	}
 	e.checkStored(t, "the rows that stay "+what, kept)
 }
@@ -267,11 +289,11 @@ func (e *erasureServer) checkBothForms(t *testing.T, what string, gone, kept era
 	t.Helper()
 	e.awaitGauge(t, "osmia_columnar_deleted_data_parts", 0)
 	e.checkpointed(t)
-	e.checkErased(t, "after "+what+" and a checkpoint", false, gone, kept)
+	e.awaitErased(t, "after "+what+" and a checkpoint", gone, kept)
 	e.stop(t)
-	e.checkErased(t, "after "+what+" and a stop", true, gone, kept)
+	e.checkErased(t, "after "+what+" and a stop", gone, kept)
 	e.start(t)
-	e.checkErased(t, "after "+what+" and a restart", true, gone, kept)
+	e.checkErased(t, "after "+what+" and a restart", gone, kept)
 }
 
 // rewriteBytes returns the bytes that the rewrites of the Columnar Store

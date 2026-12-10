@@ -1,0 +1,1147 @@
+name: explore
+
+# explore runs the tests of main again and again, in rounds, to find the
+# failures that only some runs of a test show, and the inputs that break a
+# fuzz target. The checks of ci.yml run each test once, mostly with fixed
+# seeds. No pull request waits for this workflow.
+#
+# A round runs each part of the table PARTS below once. A part with time as
+# its input repeats its tests through tools/stress while the next pass fits
+# in its budget: the number of passes is its output, and the end of the
+# budget is not a failure. A part with a fixed amount (the short run on
+# every fixed seed) runs one pass, and fails when the amount does not
+# finish. stress stops a pass when a running
+# package writes no event for the time of the stall, and names the tests
+# that went silent. A runner that ran no test fails ("no unit ran").
+#
+# The jobs of a round, in order:
+#   plan    resolves the commit, and lists the runners of the parts that the
+#           round runs.
+#   part    runs one runner of a part. At most 6 runners run at once.
+#   round   lists the failures.
+#   again   runs the failed tests of a runner again, three times, each time
+#           on a runner of its own, with the same commit and the same
+#           arguments. At most 6 run at once.
+#   report  writes what failed, and files the issues.
+#   next    starts the next round on main.
+#
+# Each round starts the next round on main with the default inputs, unless
+# a run of this workflow already waits. All the rounds share one
+# concurrency group, so a round never cancels a running round, and a
+# dispatch on another ref, or with other inputs, waits for the running
+# round. GitHub keeps one waiting run of a concurrency group, and cancels
+# the waiting run when a newer one arrives. The schedule starts a round
+# when none ran for three hours, and reports the passes of each runner once
+# a day.
+run-name: >-
+  ${{ github.event_name == 'schedule' && 'explore: the schedule' ||
+  format('explore {0}{1}{2}{3}', inputs.ref,
+  inputs.parts && format(' parts={0}', inputs.parts) || '',
+  inputs.run && format(' run={0}', inputs.run) || '',
+  inputs.stall && format(' stall={0}', inputs.stall) || '') }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch, tag, or commit to test
+        type: string
+        default: main
+      parts:
+        description: A regular expression; the round runs only the parts and runners whose names match it (empty runs every part)
+        type: string
+        default: ""
+      run:
+        description: A regular expression that replaces the -run of every go test command, and selects the fuzz targets (empty keeps each part's own)
+        type: string
+        default: ""
+      stall:
+        description: The time without an event after which stress stops a pass (empty is 10m)
+        type: string
+        default: ""
+      file-issues:
+        description: File issues for the failures of a round that is not a round of main with the default inputs
+        type: boolean
+        default: false
+  schedule:
+    # Every three hours: start a round when none ran for three hours.
+    - cron: "23 */3 * * *"
+    # Once a day (04:47 JST): report the passes of the last 24 hours.
+    - cron: "47 19 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'schedule' && 'explore-schedule' || 'explore' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    # With this shell, a step fails when a command before a pipe fails.
+    shell: bash
+
+env:
+  # PARTS is the table of the parts of a round. Each line is a part: its
+  # name, its width (the number of runners that run it; runner k of a part
+  # of width n has the shard k, from 0 to n-1, and the name <part>-<k> when
+  # n is more than 1), the kind of job of ci.yml whose cache has what it
+  # builds, its budget, and its deadline. Each runner of a part runs the
+  # same command line, so a wider part gets more passes; the runners of the
+  # part fuzz share its fuzz targets instead. stress starts a pass while the
+  # pass fits in the budget, and each pass ends by the deadline. A budget of
+  # 1s runs one pass: the part has a fixed amount, and it fails when the
+  # amount does not finish by the deadline. A fuzz runner fuzzes each of its
+  # targets for an equal share of the budget, in a pass of its own that ends
+  # by the deadline. "save" marks the part whose first runner saves the
+  # cache of its kind on main. A line that starts with # is a comment. The
+  # step "Run the units of the runner" gives the command line of each part.
+  #
+  # The widths give each group of parts a share of the runner time of a
+  # round. With the median time of a runner of each part, measured on the
+  # runners of GitHub, or estimated from the jobs of ci.yml that run the
+  # same tests, the shares are about:
+  #   the harness with the race detector and new seeds   48%
+  #     (harness-a to harness-d, harness-short-1, harness-short-4: 36
+  #     runners of 8 to 22 minutes)
+  #   the harness without the race detector               15%
+  #     (harness-no-race, harness-defects, harness-short-fixed: 14 runners
+  #     of about 12 minutes)
+  #   the tests of the merge queue again                  26%
+  #     (units*, recovery, conformance*, early-connection: 20 runners of 7
+  #     to 26 minutes)
+  #   fuzz                                                11%
+  #     (fuzz: 4 runners of about 30 minutes)
+  # A round takes about 1,100 runner-minutes: about three hours on 6
+  # runners.
+  PARTS: |
+    # part                          width  kind            budget  deadline  cache
+      units                         1      race-rest       13m     25m       save
+      units-storage                 1      race-rest       13m     25m
+      units-adjudicator             1      race-rest       12m     35m
+      units-tools                   1      race-rest       13m     25m
+      units-query                   1      race-rest       13m     25m
+      units-release                 1      test-release    13m     25m
+      recovery                      1      race-rest       12m     25m
+      harness-a                     6      race-harness    12m     30m       save
+      harness-b                     6      race-harness    12m     30m
+      harness-c                     6      race-harness    12m     30m
+      harness-d                     6      race-harness    12m     30m
+      harness-short-1               6      race-harness    12m     30m
+      harness-short-4               6      race-harness    12m     30m
+      harness-no-race               12     test-osmiatest  12m     30m
+      harness-defects               1      test-osmiatest  12m     35m
+      harness-short-fixed           1      test-osmiatest  1s      35m
+      conformance-release-a         1      test-release    12m     25m
+      conformance-release-b         1      test-release    12m     25m
+      conformance-osmiatest-a       1      test-osmiatest  12m     25m
+      conformance-osmiatest-b       1      test-osmiatest  12m     25m
+      conformance-race-release-a    1      race-rest       12m     35m
+      conformance-race-release-b    1      race-rest       12m     35m
+      conformance-race-release-c    1      race-rest       12m     35m
+      conformance-race-release-d    1      race-rest       12m     35m
+      conformance-race-osmiatest-a  1      race-rest       12m     35m
+      conformance-race-osmiatest-b  1      race-rest       12m     35m
+      conformance-race-osmiatest-c  1      race-rest       12m     35m
+      conformance-race-osmiatest-d  1      race-rest       12m     35m
+      early-connection              1      test-release    5m      25m
+      fuzz                          4      test-osmiatest  20m     10m
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      main: ${{ steps.plan.outputs.main }}
+      issues: ${{ steps.plan.outputs.issues }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        name: Resolve the commit, and list the runners
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref }}
+          SELECT: ${{ inputs.parts }}
+          RUN: ${{ inputs.run }}
+          STALL: ${{ inputs.stall }}
+          FILE_ISSUES: ${{ inputs.file-issues }}
+        run: |
+          sha=$(gh api "repos/$GH_REPO/commits/$REF" --jq .sha)
+          # A round of main with the default inputs is a standard round. Its
+          # failures are filed as issues, and the history of the passes of
+          # main reads only the standard rounds.
+          main=false
+          standard=false
+          if [ "$REF" = main ]; then
+            main=true
+            if [ -z "$SELECT$RUN$STALL" ]; then
+              standard=true
+            fi
+          fi
+          issues=$standard
+          if [ "$FILE_ISSUES" = true ]; then
+            issues=true
+          fi
+          # Each line of PARTS becomes one runner for each shard. A runner
+          # runs when the input parts is empty, or matches the name of its
+          # part or its own name.
+          matrix=$(printf '%s\n' "$PARTS" | awk -v OFS='\t' '
+            NF == 0 || /^#/ { next }
+            {
+              for (k = 0; k < $2; k++) {
+                name = $2 > 1 ? $1 "-" k : $1
+                if (ENVIRON["SELECT"] == "" || $1 ~ ENVIRON["SELECT"] || name ~ ENVIRON["SELECT"])
+                  print name, $1, k, $2, $3, $4, $5, (k == 0 && $6 == "save")
+              }
+            }' | jq -Rnc '[inputs | split("\t") | {name: .[0], part: .[1], shard: (.[2] | tonumber), width: (.[3] | tonumber), kind: .[4], budget: .[5], deadline: .[6], save: (.[7] == "1")}] | {include: .}')
+          count=$(jq '.include | length' <<< "$matrix")
+          if [ "$count" -eq 0 ]; then
+            echo "no part or runner has a name that matches the input parts: $SELECT"
+            exit 1
+          fi
+          {
+            echo "sha=$sha"
+            echo "main=$main"
+            echo "issues=$issues"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "Commit: \`$sha\` of \`$REF\`"
+            echo ""
+            echo "Runners: $count. Issues: $issues."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  part:
+    name: part (${{ matrix.name }})
+    needs: [plan]
+    runs-on: ubuntu-latest
+    # A limit for a broken tool, not tied to the amount of work.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+      - id: go
+        uses: ./.github/actions/go
+        with:
+          kind: ${{ matrix.kind }}
+          save: ${{ matrix.save && needs.plan.outputs.main == 'true' && 'true' || 'false' }}
+      # The cache of the kind race-rest has what the job race (rest) of
+      # ci.yml builds: the tests of every package except test/conformance
+      # and test/harness, with the race detector. The part units runs only
+      # some of them, so the runner that saves the cache builds the others
+      # first. -exec /bin/true builds each test and runs none.
+      - name: Build the tests of the cache of the kind
+        if: matrix.save && matrix.kind == 'race-rest' && needs.plan.outputs.main == 'true' && steps.go.outputs.cache-hit != 'true'
+        run: |
+          list=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
+          mapfile -t packages <<< "$list"
+          go test -race -tags osmiatest -exec /bin/true "${packages[@]}"
+      - name: Build stress
+        run: go build -o "$RUNNER_TEMP/stress" ./tools/stress
+      - &run-units
+        name: Run the units of the runner
+        env:
+          NAME: ${{ matrix.name }}
+          PART: ${{ matrix.part }}
+          SHARD: ${{ matrix.shard }}
+          WIDTH: ${{ matrix.width }}
+          KIND: ${{ matrix.kind }}
+          BUDGET: ${{ matrix.budget }}
+          DEADLINE: ${{ matrix.deadline }}
+          RUN: ${{ inputs.run }}
+          STALL: ${{ inputs.stall || '10m' }}
+          # In the job again: the results of the runner in the job part, and
+          # whether the runner failed outside its tests.
+          AGAIN: ${{ matrix.attempt && format('{0}/again', runner.temp) || '' }}
+          AGAIN_ALL: ${{ matrix.all && 'true' || '' }}
+          OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
+          OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
+        run: |
+          # out has the results of the runner. output.txt has the output of
+          # stress: the output of the tests that failed, and a line for each
+          # pass.
+          out="$RUNNER_TEMP/unit"
+          output="$RUNNER_TEMP/output.txt"
+          mkdir -p "$out"
+          : > "$output"
+          case "$KIND" in
+            race-*) ;;
+            # The jobs of ci.yml without the race detector build without
+            # cgo, and their caches have that build.
+            *) export CGO_ENABLED=0 ;;
+          esac
+          budget=$BUDGET
+          n=0
+          errors=0
+
+          # run_stress runs stress once. Its first argument names the files
+          # of the failures and of the times, its second is the budget, and
+          # the others go to go test. stress exits with 1 when a test failed
+          # and with 2 when it could not run go test.
+          run_stress() {
+            local id=$1 b=$2 code=0
+            shift 2
+            "$RUNNER_TEMP/stress" -budget "$b" -deadline "$DEADLINE" -stall "$STALL" \
+              -failures "$out/$id.failures" -times "$out/$id.times" -- "$@" 2>&1 | tee -a "$output" || code=$?
+            if [ "$code" -gt 1 ]; then
+              errors=$((errors + 1))
+            fi
+          }
+
+          # unit runs one command line of go test: its flags, "--", its
+          # packages, and then "-args" and the arguments of the test
+          # binaries, if any. The input run replaces the -run of the flags.
+          # The job part runs it within the budget. The job again runs it
+          # once, with only the tests that failed in the job part: for a
+          # package that failed with no failed test, every test of the
+          # package. When the runner failed outside its tests, the job again
+          # runs each command line once, whole. The units of a runner run in
+          # the same order in both jobs, so the number n of a unit names its
+          # failures in both.
+          unit() {
+            n=$((n + 1))
+            local flags=() packages=() binary=() failed pkg tests m=0
+            while [ $# -gt 0 ] && [ "$1" != -- ]; do
+              flags+=("$1")
+              shift
+            done
+            shift
+            while [ $# -gt 0 ] && [ "$1" != -args ]; do
+              packages+=("$1")
+              shift
+            done
+            binary=("$@")
+            if [ -n "$RUN" ]; then
+              flags+=(-run "$RUN")
+            fi
+            if [ -z "$AGAIN" ]; then
+              run_stress "$n" "$budget" "${flags[@]}" "${packages[@]}" "${binary[@]}"
+              return
+            fi
+            if [ -n "$AGAIN_ALL" ]; then
+              run_stress "$n" 1s "${flags[@]}" "${packages[@]}" "${binary[@]}"
+              return
+            fi
+            failed="$AGAIN/$n.failures"
+            if [ ! -s "$failed" ]; then
+              return
+            fi
+            while IFS= read -r pkg; do
+              m=$((m + 1))
+              if awk -F '\t' -v p="$pkg" '$1 == p && $2 == "-" { found = 1 } END { exit !found }' "$failed"; then
+                run_stress "$n-$m" 1s "${flags[@]}" "$pkg" "${binary[@]}"
+              else
+                tests=$(awk -F '\t' -v p="$pkg" '$1 == p { print $2 }' "$failed" | sort -u | paste -sd '|')
+                run_stress "$n-$m" 1s "${flags[@]}" -run "^($tests)\$" "$pkg" "${binary[@]}"
+              fi
+            done < <(cut -f 1 "$failed" | sort -u)
+          }
+
+          # With the race detector, the tests of the harness run in six
+          # parts: harness-a runs the tests whose names match HARNESS_A,
+          # harness-b the other tests that match HARNESS_B, harness-c the
+          # tests that match HARNESS_C, and harness-d the other tests except
+          # TestShortRun. harness-short-1 runs TestShortRun with one CPU, and
+          # harness-short-4 with four. So each test runs in one part with
+          # each -cpu. A part has at most one run of TestShortRun: its layer
+          # faults took 380 to 525 seconds in each run on 24 busy CPUs with
+          # the race detector.
+          HARNESS_A='^TestCrashPoints'
+          HARNESS_B='^TestC'
+          HARNESS_C='^TestR'
+          # In the same way, the conformance parts without the race detector
+          # whose names end in -a run the tests whose names match
+          # CONFORMANCE_A, and the parts whose names end in -b the others.
+          # Each part runs TestOutputCheckOfEveryTest, which reports the
+          # output check of the other tests of its part.
+          CONFORMANCE_A='^Test[A-D]'
+          # With the race detector, the conformance parts whose names end in
+          # -a run the tests that match CONFORMANCE_RACE_A, -b those that
+          # match CONFORMANCE_RACE_B, and so on. Each test name of Test and
+          # an upper-case letter matches one of the four.
+          CONFORMANCE_RACE_A='^Test(A[A-Z]|[P-R])'
+          CONFORMANCE_RACE_B='^Test(A[a-z]|[B-O])'
+          CONFORMANCE_RACE_C='^TestS'
+          CONFORMANCE_RACE_D='^Test[T-Z]'
+          # The one conformance test that connects before the line of
+          # server_started.
+          EARLY_CONNECTION=TestEndpointsCountLogLinesThatCannotBeWritten
+
+          # Most parts run each test with one CPU and then with four (-cpu
+          # 1,4), in a random order: a pass with -count=5 runs each test 10
+          # times in one process.
+          case "$PART" in
+            # The package tests with the race detector run in five parts:
+            # internal/storage, internal/adjudicator, tools, and
+            # internal/queryprocessor with test/querygen each have a part,
+            # and units runs the other packages. Each of these parts has a
+            # test binary that takes long with the race detector: with
+            # -count=5, internal/storage/kv/internal/engine took 1,197
+            # seconds of a pass and tools/defgen 807 seconds, and one run of
+            # internal/adjudicator took 830 seconds. So a pass runs the tests
+            # of internal/storage 3 times with each -cpu, and those of
+            # internal/adjudicator, internal/queryprocessor, and
+            # test/querygen once: three tests of internal/queryprocessor
+            # hold 64 MiB or more to check the limit statement_memory.
+            units)
+              list=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/test/querygen$')
+              mapfile -t packages <<< "$list"
+              unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- "${packages[@]}" ;;
+            units-storage)
+              unit -cpu 1,4 -shuffle=on -race -count=3 -tags osmiatest -- ./internal/storage/... ;;
+            units-adjudicator)
+              unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/adjudicator ;;
+            units-tools)
+              unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- ./tools/... ;;
+            units-query)
+              unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/queryprocessor ./test/querygen ;;
+            # The package tests of the release build, as the job test
+            # (release) of ci.yml runs them, without the conformance tests,
+            # which have parts of their own.
+            units-release)
+              list=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$')
+              mapfile -t packages <<< "$list"
+              unit -cpu 1,4 -shuffle=on -count=1 -- "${packages[@]}" ;;
+            recovery)
+              unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- ./test/recovery ;;
+            # With -seed=new, each run of a test of the harness draws a new
+            # seed instead of repeating the fixed seeds.
+            harness-a | harness-b | harness-c | harness-d)
+              case "$PART" in
+                harness-a) filter=(-run "$HARNESS_A") ;;
+                harness-b) filter=(-run "$HARNESS_B" -skip "$HARNESS_A") ;;
+                harness-c) filter=(-run "$HARNESS_C") ;;
+                harness-d) filter=(-skip "$HARNESS_B|$HARNESS_C|^TestShortRun\$") ;;
+              esac
+              unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest "${filter[@]}" -- ./test/harness -args -seed=new ;;
+            harness-short-1 | harness-short-4)
+              unit -cpu "${PART#harness-short-}" -shuffle=on -race -count=1 -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -seed=new ;;
+            # Without the race detector, the tests of the harness that start
+            # processes run more lives in the same time, with other timing.
+            # This part runs them with new seeds, except TestShortRun and the
+            # tests with a defect switch, which have parts of their own.
+            harness-no-race)
+              unit -cpu 1,4 -shuffle=on -count=1 -tags osmiatest -skip '^TestShortRun$|^TestRunFaults' -- ./test/harness -args -seed=new ;;
+            # The tests that run the faults with a defect switch skip
+            # themselves with the race detector. Their names start with
+            # TestRunFaults. Each runs with its default seed.
+            harness-defects)
+              unit -count=1 -shuffle=on -tags osmiatest -run '^TestRunFaults' -- ./test/harness ;;
+            # TestShortRun on every fixed seed, without the race detector.
+            # With every fixed seed, it also checks the scenes of the short
+            # run, which need them all.
+            harness-short-fixed)
+              unit -count=1 -shuffle=on -tags osmiatest -run '^TestShortRun$' -- ./test/harness ;;
+            conformance-release-? | conformance-osmiatest-?)
+              tags=()
+              if [[ $PART == conformance-osmiatest-* ]]; then
+                tags=(-tags osmiatest)
+              fi
+              if [[ $PART == *-a ]]; then
+                filter=(-run "$CONFORMANCE_A|^TestOutputCheckOfEveryTest\$")
+              else
+                filter=(-skip "$CONFORMANCE_A")
+              fi
+              unit -cpu 1,4 -shuffle=on -count=2 "${tags[@]}" "${filter[@]}" -- ./test/conformance ;;
+            # With the race detector in the tests, the conformance tests
+            # build osmia with the race detector too. So these parts check
+            # the server process, which no job of ci.yml does.
+            conformance-race-release-? | conformance-race-osmiatest-?)
+              tags=()
+              if [[ $PART == conformance-race-osmiatest-* ]]; then
+                tags=(-tags osmiatest)
+              fi
+              case "$PART" in
+                *-a) pattern="$CONFORMANCE_RACE_A|^TestOutputCheckOfEveryTest\$" ;;
+                *-b) pattern=$CONFORMANCE_RACE_B ;;
+                *-c) pattern="$CONFORMANCE_RACE_C|^TestOutputCheckOfEveryTest\$" ;;
+                *-d) pattern="$CONFORMANCE_RACE_D|^TestOutputCheckOfEveryTest\$" ;;
+              esac
+              unit -cpu 1,4 -shuffle=on -race -count=1 "${tags[@]}" -run "$pattern" -- ./test/conformance ;;
+            # Every other conformance test waits for the line of
+            # server_started before it connects, so it cannot see a server
+            # that answers before it wrote the line. This test can. It sees
+            # such a server only in some runs: in the ones where the server
+            # waits for a CPU at the wrong moment. That happens most often
+            # with about half of the CPUs busy. So a pass runs the test
+            # 10,000 times, beside loops that keep half of the CPUs busy.
+            early-connection)
+              for _ in $(seq $(( $(nproc) / 2 ))); do
+                (while :; do :; done) > /dev/null 2>&1 &
+              done
+              trap 'kill $(jobs -p) 2> /dev/null' EXIT
+              unit -count=10000 -cpu 4 -run "^$EARLY_CONNECTION\$" -- ./test/conformance ;;
+            # The fuzz targets of every module of the workspace, on the
+            # test-only build, so that the self-checks of the storage and of
+            # the engine run while they fuzz. The runner with shard k fuzzes
+            # each target whose index in the sorted list, modulo the width,
+            # is k, for an equal share of the budget. Go writes an input that
+            # breaks a target to testdata/fuzz of the package of the target.
+            fuzz)
+              targets="$RUNNER_TEMP/fuzz-targets.tsv"
+              : > "$targets"
+              while IFS= read -r mod_dir <&3; do
+                while IFS=$'\t' read -r pkg_path pkg_dir <&4; do
+                  if ! grep -q '^func Fuzz' "$pkg_dir"/*_test.go 2> /dev/null; then
+                    continue
+                  fi
+                  rel_dir=.
+                  if [ "$pkg_dir" != "$mod_dir" ]; then
+                    rel_dir="./${pkg_dir#"$mod_dir"/}"
+                  fi
+                  go test -C "$mod_dir" -tags osmiatest -list '^Fuzz' "$rel_dir" < /dev/null | awk -v pkg="$pkg_path" '/^Fuzz/ { print pkg "\t" $0 }' >> "$targets"
+                done 4< <(go list -C "$mod_dir" -tags osmiatest -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{"\t"}}{{.Dir}}{{end}}' ./...)
+              done 3< <(go list -m -f '{{.Dir}}' | LC_ALL=C sort -u)
+              LC_ALL=C sort -u -o "$targets" "$targets"
+              if [ ! -s "$targets" ]; then
+                echo "no fuzz target found"
+                exit 1
+              fi
+              mine="$RUNNER_TEMP/fuzz-mine.tsv"
+              awk -F '\t' -v k="$SHARD" -v n="$WIDTH" '(NR - 1) % n == k' "$targets" | while IFS=$'\t' read -r pkg target; do
+                if [ -z "$RUN" ] || [[ $target =~ $RUN ]]; then
+                  printf '%s\t%s\n' "$pkg" "$target"
+                fi
+              done > "$mine"
+              case "$BUDGET" in
+                *m) seconds=$(( ${BUDGET%m} * 60 )) ;;
+                *s) seconds=${BUDGET%s} ;;
+                *)
+                  echo "the budget $BUDGET of the part fuzz is not in minutes (m) or seconds (s)"
+                  exit 1 ;;
+              esac
+              count=$(wc -l < "$mine")
+              if [ "$count" -gt 0 ]; then
+                fuzztime="$(( seconds / count > 0 ? seconds / count : 1 ))s"
+              fi
+              budget=1s
+              while IFS=$'\t' read -r pkg target <&3; do
+                unit -tags osmiatest -run '^$' -fuzz "^$target\$" -fuzztime "$fuzztime" -- "$pkg"
+              done 3< "$mine"
+              # Keep the inputs that broke a target.
+              git ls-files -z --others --exclude-standard -- '*/testdata/fuzz/*' | xargs -0 -r cp --parents -t "$out" ;;
+            *)
+              echo "the part $PART has no command line in this step"
+              exit 1 ;;
+          esac
+
+          # The result of the runner: error when stress could not run go
+          # test, failed when a test or a package failed or stress stopped a
+          # pass, none when no test ran, and passed otherwise. A pass that
+          # ended counts, and a stopped pass does not. With no test, no pass
+          # counts.
+          any() {
+            local f
+            for f in "$out"/*."$1"; do
+              if [ -s "$f" ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          if [ "$errors" -gt 0 ]; then
+            result=error
+          elif any failures; then
+            result=failed
+          elif ! any times; then
+            result=none
+          else
+            result=passed
+          fi
+          echo "$result" > "$out/result"
+          if [ "$result" = none ]; then
+            echo 0 > "$out/passes"
+          else
+            awk '/^stress: pass [0-9]+ (passed|failed) in / { n++ } END { print n + 0 }' "$output" > "$out/passes"
+          fi
+          # The seeds that the harness printed in the output of each test
+          # that failed or did not end, one line for each test and seed.
+          awk -v OFS='\t' '
+            /^(--- FAIL: |=== RUN   )/ { name = $3; sub(/\/.*/, "", name); next }
+            /^[^ \t]/ { name = "" }
+            name != "" {
+              line = $0
+              while (match(line, /(-seed=|seed is |the seed )[0-9]+/)) {
+                seed = substr(line, RSTART, RLENGTH)
+                gsub(/[^0-9]/, "", seed)
+                print name, seed
+                line = substr(line, RSTART + RLENGTH)
+              }
+            }' "$output" | sort -u > "$out/seeds.tsv"
+          {
+            echo "### ${NAME}: $result, $(cat "$out/passes") passes"
+            if any failures; then
+              echo ""
+              echo "| Package | Test | Kind | Runs |"
+              echo "| --- | --- | --- | --- |"
+              cat "$out"/*.failures | awk -F '\t' '{ printf "| `%s` | `%s` | %s | %s |\n", $1, $2, $3, $4 }'
+            fi
+            if grep -q '^stress: pass [0-9]*: no event' "$output"; then
+              echo ""
+              echo '```'
+              grep '^stress: pass [0-9]*: no event' "$output"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$result" in
+            passed) ;;
+            none)
+              echo "no unit ran: no test of the runner $NAME matched its filters"
+              exit 1 ;;
+            error)
+              echo "stress could not run go test in the runner $NAME"
+              exit 1 ;;
+            failed)
+              exit 1 ;;
+          esac
+      - name: Keep the results of the runner
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-${{ matrix.name }}
+          path: ${{ runner.temp }}/unit
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Keep the output of the tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: output-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/output.txt
+            ${{ runner.temp }}/unit
+            ${{ runner.temp }}/harness
+            ${{ runner.temp }}/recovery
+          if-no-files-found: ignore
+          retention-days: 30
+
+  round:
+    name: round (${{ needs.plan.outputs.sha }})
+    needs: [plan, part]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # To read the time of each job of the run.
+      actions: read
+    outputs:
+      failed: ${{ steps.again.outputs.failed }}
+      again: ${{ steps.again.outputs.again }}
+    steps:
+      - name: Get the results of the runners
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unit-*
+          path: ${{ runner.temp }}/units
+      # runners.tsv has a line for each runner: its name, its result, its
+      # passes, and the seconds of its job. rows.tsv has a line for each
+      # failure: the runner, the package, the test, the kind of the failure,
+      # and the number of runs with it. A runner that failed outside its
+      # tests has a line with "-" as the package and the test, and the kind
+      # none (no unit ran), error (stress could not run go test), or job
+      # (the job ended without a result).
+      - name: List the failures of the round
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: |
+          dir="$RUNNER_TEMP/round"
+          mkdir -p "$dir"
+          : > "$dir/runners.tsv"
+          : > "$dir/rows.tsv"
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | select((.name | startswith("part (")) and .started_at != null and .completed_at != null) | [(.name | ltrimstr("part (") | rtrimstr(")")), ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601))] | @tsv' > "$dir/jobs.tsv"
+          while IFS= read -r name; do
+            u="$RUNNER_TEMP/units/unit-$name"
+            result=job
+            passes=0
+            if [ -f "$u/result" ]; then
+              result=$(cat "$u/result")
+              passes=$(cat "$u/passes")
+            fi
+            seconds=$(awk -F '\t' -v n="$name" '$1 == n { print $2 }' "$dir/jobs.tsv")
+            printf '%s\t%s\t%s\t%s\n' "$name" "$result" "$passes" "${seconds:-0}" >> "$dir/runners.tsv"
+            if [ "$result" = passed ]; then
+              continue
+            fi
+            for f in "$u"/*.failures; do
+              if [ -s "$f" ]; then
+                cat "$f"
+              fi
+            done | awk -F '\t' -v OFS='\t' -v name="$name" '
+              { runs[$1 OFS $2 OFS $3] += $4 }
+              END { for (k in runs) print name, k, runs[k] }' | sort >> "$dir/rows.tsv"
+            if [ "$result" != failed ]; then
+              printf '%s\t-\t-\t%s\t1\n' "$name" "$result" >> "$dir/rows.tsv"
+            fi
+          done < <(jq -r '.include[].name' <<< "$MATRIX")
+      - id: again
+        name: List the runners to run again
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: |
+          dir="$RUNNER_TEMP/round"
+          # Each runner with a failure runs again three times. all says that
+          # it failed outside its tests, so each run again runs it whole.
+          again=$(jq -c --rawfile rows "$dir/rows.tsv" '
+            ($rows | split("\n") | map(select(. != "") | split("\t"))) as $rows
+            | [.include[] as $u
+                | ($rows | map(select(.[0] == $u.name))) as $mine
+                | select($mine | length > 0)
+                | range(1; 4) as $attempt
+                | $u + {attempt: $attempt, all: ($mine | any(.[1] == "-"))}]
+            | {include: .}' <<< "$MATRIX")
+          failed=false
+          if [ -s "$dir/rows.tsv" ]; then
+            failed=true
+          fi
+          {
+            echo "failed=$failed"
+            echo "again=$again"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "| Runner | Result | Passes | Minutes |"
+            echo "| --- | --- | --- | --- |"
+            awk -F '\t' '{ printf "| %s | %s | %s | %.1f |\n", $1, $2, $3, $4 / 60 }' "$dir/runners.tsv"
+            if [ "$failed" = true ]; then
+              echo ""
+              echo "| Runner | Package | Test | Kind | Runs |"
+              echo "| --- | --- | --- | --- | --- |"
+              awk -F '\t' '{ printf "| %s | `%s` | `%s` | %s | %s |\n", $1, $2, $3, $4, $5 }' "$dir/rows.tsv"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      # The daily report reads runners.tsv of each round.
+      - name: Keep the results of the round
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: round
+          path: |
+            ${{ runner.temp }}/round/runners.tsv
+            ${{ runner.temp }}/round/rows.tsv
+          if-no-files-found: error
+          retention-days: 7
+
+  again:
+    name: again (${{ matrix.name }}, ${{ matrix.attempt }})
+    needs: [plan, round]
+    if: ${{ !cancelled() && needs.round.outputs.failed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.round.outputs.again) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+      - uses: ./.github/actions/go
+        with:
+          kind: ${{ matrix.kind }}
+          save: "false"
+      - name: Build stress
+        run: go build -o "$RUNNER_TEMP/stress" ./tools/stress
+      # A runner that failed outside its tests runs again whole, and may
+      # have no results.
+      - name: Get the results of the runner
+        if: ${{ !matrix.all }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unit-${{ matrix.name }}
+          path: ${{ runner.temp }}/again
+      - *run-units
+      - name: Keep the results of the run again
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: again-${{ matrix.name }}-${{ matrix.attempt }}
+          path: ${{ runner.temp }}/unit
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Keep the output of the tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: output-${{ matrix.name }}-again-${{ matrix.attempt }}
+          path: |
+            ${{ runner.temp }}/output.txt
+            ${{ runner.temp }}/unit
+            ${{ runner.temp }}/harness
+            ${{ runner.temp }}/recovery
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # report writes each failure of the round with the results of its runs
+  # again. A failure that failed in all three runs again is a regression: one
+  # issue with the label regression has all of them. A failure that passed
+  # in a run again is a bug: one issue with the labels bug and accepted for
+  # each test. The action failure-issues files them, or adds a comment to
+  # the open issue with the same title.
+  report:
+    needs: [plan, round, again]
+    if: ${{ !cancelled() && needs.round.outputs.failed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # To find the last round of main where a runner passed.
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          # The facts of an issue count the commits between two rounds.
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: round
+          path: ${{ runner.temp }}/round
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unit-*
+          path: ${{ runner.temp }}/units
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: again-*
+          path: ${{ runner.temp }}/again
+      - name: Write the failures, and the issues to file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          REF: ${{ inputs.ref }}
+          ISSUES: ${{ needs.plan.outputs.issues }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          dir="$RUNNER_TEMP/report"
+          mkdir -p "$dir"
+          # outcome writes the outcome of the row of runner $1, package $2,
+          # and test $3 in the run again $4: pass, fail, or lost when the run
+          # again has no result.
+          outcome() {
+            local a="$RUNNER_TEMP/again/again-$1-$4"
+            if [ ! -f "$a/result" ]; then
+              echo lost
+              return
+            fi
+            : > "$dir/f"
+            : > "$dir/t"
+            for f in "$a"/*.failures; do
+              if [ -f "$f" ]; then
+                cat "$f" >> "$dir/f"
+              fi
+            done
+            for f in "$a"/*.times; do
+              if [ -f "$f" ]; then
+                cat "$f" >> "$dir/t"
+              fi
+            done
+            if [ "$2" = - ]; then
+              [ "$(cat "$a/result")" = passed ] && echo pass || echo fail
+            elif [ "$3" = - ]; then
+              if ! awk -F '\t' -v p="$2" '$1 == p { found = 1 } END { exit !found }' "$dir/f" &&
+                awk -F '\t' -v p="$2" '$1 == p { found = 1 } END { exit !found }' "$dir/t"; then
+                echo pass
+              else
+                echo fail
+              fi
+            elif ! awk -F '\t' -v p="$2" -v t="$3" '$1 == p && $2 == t { found = 1 } END { exit !found }' "$dir/f" &&
+              awk -F '\t' -v p="$2" -v t="$3" '$1 == p && $2 == t { found = 1 } END { exit !found }' "$dir/t"; then
+              echo pass
+            else
+              echo fail
+            fi
+          }
+          # classified.tsv has each row of the round, then the runs again that
+          # failed, the seeds, and the verdict: regression or bug.
+          : > "$dir/classified.tsv"
+          while IFS=$'\t' read -r name pkg test kind runs; do
+            seeds=-
+            if [ "$test" != - ] && [ -f "$RUNNER_TEMP/units/unit-$name/seeds.tsv" ]; then
+              seeds=$(awk -F '\t' -v t="$test" '$1 == t { print $2 }' "$RUNNER_TEMP/units/unit-$name/seeds.tsv" | paste -sd ',')
+              seeds=${seeds:--}
+            fi
+            passes=0
+            fails=0
+            lost=0
+            for attempt in 1 2 3; do
+              case "$(outcome "$name" "$pkg" "$test" "$attempt")" in
+                pass) passes=$((passes + 1)) ;;
+                fail) fails=$((fails + 1)) ;;
+                lost) lost=$((lost + 1)) ;;
+              esac
+            done
+            again="$fails of 3 failed"
+            if [ "$lost" -gt 0 ]; then
+              again="$again, $lost of 3 without a result"
+            fi
+            verdict=bug
+            if [ "$passes" -eq 0 ]; then
+              verdict=regression
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$pkg" "$test" "$kind" "$runs" "$again" "$seeds" "$verdict" >> "$dir/classified.tsv"
+          done < "$RUNNER_TEMP/round/rows.tsv"
+
+          # history.tsv has, for each runner with a failure, the last commit
+          # of a standard round where its job passed, the number of commits
+          # since, and whether test/harness changed between them. A round
+          # names its commit in the name of its job round.
+          awk -F '\t' '!seen[$1]++ { print $1 }' "$dir/classified.tsv" > "$dir/wanted"
+          : > "$dir/last.tsv"
+          gh api "repos/$GH_REPO/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=50" \
+            --jq ".workflow_runs[] | select(.display_title == \"explore main\" and .id != $GITHUB_RUN_ID) | .id" > "$dir/runs"
+          while IFS= read -r id; do
+            if [ "$(wc -l < "$dir/last.tsv")" -eq "$(wc -l < "$dir/wanted")" ]; then
+              break
+            fi
+            gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" --paginate --jq '.jobs[] | [.name, .conclusion] | @tsv' > "$dir/jobs"
+            sha=$(awk -F '\t' '$1 ~ /^round \([0-9a-f]+\)$/ { s = $1; sub(/^round \(/, "", s); sub(/\)$/, "", s); print s }' "$dir/jobs")
+            if [ -z "$sha" ]; then
+              continue
+            fi
+            while IFS= read -r name; do
+              if ! awk -F '\t' -v n="$name" '$1 == n { found = 1 } END { exit !found }' "$dir/last.tsv" &&
+                awk -F '\t' -v j="part ($name)" '$1 == j && $2 == "success" { found = 1 } END { exit !found }' "$dir/jobs"; then
+                printf '%s\t%s\n' "$name" "$sha" >> "$dir/last.tsv"
+              fi
+            done < "$dir/wanted"
+          done < "$dir/runs"
+          : > "$dir/history.tsv"
+          while IFS= read -r name; do
+            last=$(awk -F '\t' -v n="$name" '$1 == n { print $2 }' "$dir/last.tsv")
+            if [ -z "$last" ]; then
+              printf '%s\tnone found\t-\t-\n' "$name" >> "$dir/history.tsv"
+              continue
+            fi
+            since=$(git rev-list --count "$last..$SHA")
+            changed=no
+            if ! git diff --quiet "$last" "$SHA" -- test/harness; then
+              changed=yes
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$name" "$last" "$since" "$changed" >> "$dir/history.tsv"
+          done < "$dir/wanted"
+
+          # table writes the table of the rows of classified.tsv on its
+          # standard input.
+          table() {
+            echo "| Test | Package | Runner | Kind of failure | Failed runs | Runs again | Seed | Last pass of the runner on main | Commits since | test/harness changed |"
+            echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            while IFS=$'\t' read -r name pkg test kind runs again seeds _; do
+              IFS=$'\t' read -r _ last since changed < <(awk -F '\t' -v n="$name" '$1 == n' "$dir/history.tsv")
+              case "$kind" in
+                failed) kind="the test failed" ;;
+                stopped) kind="stopped for no progress" ;;
+                package) kind="the package failed before any test output" ;;
+                none) kind="no unit ran" ;;
+                error) kind="stress could not run go test" ;;
+                job) kind="the job ended without a result" ;;
+              esac
+              # The backticks are the code spans of Markdown.
+              # shellcheck disable=SC2016
+              printf '| `%s` | `%s` | %s | %s | %s | %s | %s | %s | %s | %s |\n' "$test" "$pkg" "$name" "$kind" "$runs" "$again" "$seeds" "$last" "$since" "$changed"
+            done
+          }
+          {
+            echo "Commit \`$SHA\` of \`$REF\`."
+            echo ""
+            table < "$dir/classified.tsv"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # The files of the issues, for the action failure-issues: for each
+          # issue, its title, its label, its body, and the comment for an
+          # open issue with the same title.
+          issues="$RUNNER_TEMP/issues"
+          mkdir -p "$issues"
+          about="the runs of \`$REF\` at $SHA in $RUN_URL"
+          facts="The output of each runner that failed, and the runs that the harness kept, are artifacts of the run: output-<runner> for the round, and output-<runner>-again-<n> for each run again. A run again runs the failed tests of the runner on the same commit with the same arguments."
+          # The name of a failure in a title: the test and its package, the
+          # package, or the runner.
+          short() {
+            if [ "$3" != - ]; then
+              echo "$3 of ${2#github.com/osmiadb/osmia/}"
+            elif [ "$2" != - ]; then
+              echo "${2#github.com/osmiadb/osmia/}"
+            else
+              echo "The runner $1"
+            fi
+          }
+          # One issue has every regression of the round.
+          if awk -F '\t' '$8 == "regression" { found = 1 } END { exit !found }' "$dir/classified.tsv"; then
+            awk -F '\t' '$8 == "regression"' "$dir/classified.tsv" | table > "$dir/table"
+            count=$(awk -F '\t' '$8 == "regression"' "$dir/classified.tsv" | wc -l)
+            IFS=$'\t' read -r name pkg test _ < <(awk -F '\t' '$8 == "regression"' "$dir/classified.tsv")
+            title="$(short "$name" "$pkg" "$test") fails in every run on $REF"
+            if [ "$count" -gt 1 ]; then
+              title="$(short "$name" "$pkg" "$test") and $((count - 1)) more fail in every run on $REF"
+            fi
+            echo "$title" > "$issues/regression.title"
+            echo regression > "$issues/regression.label"
+            {
+              printf '%s found these failures. Each failed again in every one of three runs again.\n\n' "${about^}"
+              cat "$dir/table"
+              printf '\n%s\n' "$facts"
+            } > "$issues/regression.body"
+            { printf '%s found these failures again:\n\n' "${about^}"; cat "$dir/table"; } > "$issues/regression.comment"
+          fi
+          # One issue for each test that passed in a run again.
+          n=0
+          while IFS=$'\t' read -r name pkg test; do
+            n=$((n + 1))
+            if [ "$pkg" = - ]; then
+              awk -F '\t' -v n="$name" '$8 == "bug" && $1 == n && $2 == "-"' "$dir/classified.tsv" | table > "$dir/table"
+            else
+              awk -F '\t' -v p="$pkg" -v t="$test" '$8 == "bug" && $2 == p && $3 == t' "$dir/classified.tsv" | table > "$dir/table"
+            fi
+            echo "$(short "$name" "$pkg" "$test") fails in some runs on $REF" > "$issues/bug-$n.title"
+            echo bug > "$issues/bug-$n.label"
+            {
+              printf '%s found this failure. It passed in a run again.\n\n' "${about^}"
+              cat "$dir/table"
+              printf '\n%s\n' "$facts"
+            } > "$issues/bug-$n.body"
+            { printf '%s found this failure again:\n\n' "${about^}"; cat "$dir/table"; } > "$issues/bug-$n.comment"
+          done < <(awk -F '\t' -v OFS='\t' '$8 == "bug" && !seen[$2 OFS $3 OFS ($2 == "-" ? $1 : "")]++ { print $1, $2, $3 }' "$dir/classified.tsv")
+          if [ "$ISSUES" != true ]; then
+            echo "The round files no issue: it is not a standard round of main, and the input file-issues is false."
+          fi
+      - if: needs.plan.outputs.issues == 'true'
+        uses: ./.github/actions/failure-issues
+        with:
+          dir: ${{ runner.temp }}/issues
+
+  # next starts the next round. After a standard round whose plan failed, it
+  # starts none, so that a plan that fails each time does not start rounds
+  # one after another; the schedule starts the next round. After a round
+  # with other inputs, it starts the next round even when the plan failed,
+  # as on an input that names no part.
+  next:
+    needs: [plan, part, round, again, report]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (needs.plan.result == 'success' ||
+      inputs.ref != 'main' || inputs.parts != '' || inputs.run != '' || inputs.stall != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # To list the runs of this workflow, and to start one.
+      actions: write
+    steps:
+      - name: Start the next round on main, unless a run waits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # A run that is not complete, other than this run and the runs of
+          # the schedule, waits for this run, and runs next.
+          waiting=$(gh api "repos/$GH_REPO/actions/workflows/explore.yml/runs?per_page=50" \
+            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and .event != \"schedule\" and .status != \"completed\")] | length")
+          if [ "$waiting" -gt 0 ]; then
+            echo "a run of explore.yml waits, so this round starts none"
+            exit 0
+          fi
+          gh workflow run explore.yml --ref main
+
+  # restart starts a round on main when no run of this workflow, other than
+  # the runs of the schedule, is waiting or running, and none ended in the
+  # last three hours. So the rounds start again after a round that did not
+  # start the next one.
+  restart:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Start a round on main when none ran for three hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          recent=$(gh api "repos/$GH_REPO/actions/workflows/explore.yml/runs?per_page=50" \
+            --jq '[.workflow_runs[] | select(.event != "schedule") | select(.status != "completed" or (now - (.updated_at | fromdateiso8601)) < 10800)] | length')
+          if [ "$recent" -gt 0 ]; then
+            echo "a round runs, waits, or ended in the last three hours"
+            exit 0
+          fi
+          gh workflow run explore.yml --ref main
+
+  # daily writes, for each part, the passes of its runners in the standard
+  # rounds that ended in the last 24 hours, and the runner-minutes of one
+  # pass. When a part had no pass, the job fails, and it opens one issue, or
+  # adds a comment to the open one, that names the parts.
+  daily:
+    if: github.event.schedule == '47 19 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # To read the runs of this workflow and their artifacts.
+      actions: read
+      issues: write
+    steps:
+      - name: Report the passes of the last 24 hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          dir="$RUNNER_TEMP/daily"
+          mkdir -p "$dir"
+          since=$(date -u -d '24 hours ago' +%s)
+          gh api "repos/$GH_REPO/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=100" \
+            --jq ".workflow_runs[] | select(.display_title == \"explore main\" and (.updated_at | fromdateiso8601) >= $since) | .id" > "$dir/runs"
+          : > "$dir/all.tsv"
+          while IFS= read -r id; do
+            found=$(gh api "repos/$GH_REPO/actions/runs/$id/artifacts?name=round" --jq '.artifacts | length')
+            if [ "$found" -eq 0 ]; then
+              continue
+            fi
+            gh run download "$id" --name round --dir "$dir/$id"
+            cat "$dir/$id/runners.tsv" >> "$dir/all.tsv"
+          done < "$dir/runs"
+          # Each part of the table PARTS, with the passes and the seconds of
+          # its runners.
+          printf '%s\n' "$PARTS" | awk -v OFS='\t' 'NF > 0 && !/^#/ { for (k = 0; k < $2; k++) print ($2 > 1 ? $1 "-" k : $1), $1 }' > "$dir/names"
+          awk -F '\t' -v OFS='\t' '
+            FILENAME == ARGV[1] { part[$1] = $2; if (!($2 in seen)) { seen[$2] = 1; order[++n] = $2 }; next }
+            $1 in part { passes[part[$1]] += $3; seconds[part[$1]] += $4 }
+            END { for (i = 1; i <= n; i++) print order[i], passes[order[i]] + 0, seconds[order[i]] + 0 }' "$dir/names" "$dir/all.tsv" > "$dir/sums.tsv"
+          {
+            echo "Rounds of main that ended in the last 24 hours: $(wc -l < "$dir/runs")."
+            echo ""
+            echo "| Part | Passes | Runner-minutes of one pass |"
+            echo "| --- | --- | --- |"
+            awk -F '\t' '{ printf "| %s | %d | %s |\n", $1, $2, ($2 > 0 ? sprintf("%.1f", $3 / 60 / $2) : "-") }' "$dir/sums.tsv"
+          } >> "$GITHUB_STEP_SUMMARY"
+          awk -F '\t' '$2 == 0 { print $1 }' "$dir/sums.tsv" > "$dir/none"
+          if [ ! -s "$dir/none" ]; then
+            exit 0
+          fi
+          title="Parts of the runs on main had no pass in 24 hours"
+          {
+            printf 'In the 24 hours before %s, these parts of explore.yml had no pass in a round of main:\n\n' "$RUN_URL"
+            sed 's/^/* /' "$dir/none"
+            printf '\nThe summary of that run has the passes of each part.\n'
+          } > "$dir/body"
+          number=$(gh issue list --state open --limit 1000 --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file "$dir/body"
+          else
+            # The issue asks the maintainer what to do, so it has the label
+            # discussion and no GitHub milestone.
+            gh issue create --title "$title" --body-file "$dir/body" --label discussion
+          fi
+          echo "parts with no pass in 24 hours: $(paste -sd ' ' "$dir/none")"
+          exit 1

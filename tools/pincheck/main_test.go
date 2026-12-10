@@ -383,23 +383,15 @@ jobs:
           packages=$(go list ./... ./api/go/... ./sdk/go/... | grep -v '/test/conformance$')
           go test -count=2 $packages
 `,
-		".github/workflows/stress.yml": `permissions:
+		".github/workflows/explore.yml": `permissions:
   contents: read
 jobs:
-  stress:
+  part:
     runs-on: ubuntu-latest
     steps:
       - run: |
           packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v '/test/conformance$')
-          echo "$packages"
-`,
-		".github/workflows/fuzz.yml": `permissions:
-  contents: read
-jobs:
-  fuzz:
-    runs-on: ubuntu-latest
-    steps:
-      - run: |
+          go test -count=1 ./test/harness
           while IFS= read -r mod; do
             go test -C "$mod" -tags osmiatest -list '^Fuzz' ./...
           done < <(go list -m -f '{{.Dir}}')
@@ -440,24 +432,17 @@ jobs:
           packages=$(go list -tags osmiatest ./cmd/... ./internal/... | grep -v '/test/conformance$')
           go test $packages
 `,
-		".github/workflows/stress.yml": `permissions:
+		".github/workflows/explore.yml": `permissions:
   contents: read
 jobs:
-  stress:
+  part:
     runs-on: ubuntu-latest
     steps:
       - run: |
           packages=$(go list -tags osmiatest ./... ./api/go/...)
           echo "$packages"
-`,
-		".github/workflows/fuzz.yml": `permissions:
-  contents: read
-jobs:
-  fuzz:
-    runs-on: ubuntu-latest
-    steps:
-      - run: |
           go test -tags osmiatest -list '^Fuzz' ./internal/...
+          go test -count=1 ./... ./api/go/... ./sdk/go/...
 `,
 	})
 	code, stdout, stderr := runPincheck(root)
@@ -471,8 +456,8 @@ jobs:
 		".github/workflows/ci.yml:11: golangci-lint args do not cover go.work modules ./api/go/..., ./sdk/go/...\n",
 		".github/workflows/ci.yml:12: golangci-lint args do not cover go.work modules ./..., ./api/go/..., ./sdk/go/...\n",
 		".github/workflows/ci.yml:19: go list does not cover go.work modules ./..., ./api/go/..., ./sdk/go/...\n",
-		".github/workflows/fuzz.yml:8: fuzz workflow does not cover go.work modules ./..., ./api/go/..., ./sdk/go/...; discover modules with \"go list -m\" and \"go test -C\"\n",
-		".github/workflows/stress.yml:8: go list does not cover go.work modules ./sdk/go/...\n",
+		".github/workflows/explore.yml:8: go list does not cover go.work modules ./sdk/go/...\n",
+		".github/workflows/explore.yml:10: the discovery of fuzz targets does not cover go.work modules ./..., ./api/go/..., ./sdk/go/...; discover modules with \"go list -m\" and \"go test -C\"\n",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, ""), strings.Join(want, ""))

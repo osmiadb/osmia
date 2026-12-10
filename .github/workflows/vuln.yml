@@ -11,7 +11,7 @@ name: vuln
 # a module.
 on:
   schedule:
-    # Once a day off-peak, at a minute distinct from stress.yml and fuzz.yml.
+    # Once a day off-peak, at a minute distinct from the other schedules.
     - cron: "13 5 * * *"
   workflow_dispatch:
 

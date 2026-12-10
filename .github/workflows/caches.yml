@@ -2,8 +2,9 @@ name: caches
 
 # caches finds out whether main has the cache of each kind of job of ci.yml.
 # A pull request reads the caches of main. When main has no cache of a kind,
-# caches starts a workflow_dispatch run of ci.yml on main so its jobs save
-# their caches.
+# caches starts a workflow_dispatch run on main of the workflow that saves
+# it: ci.yml saves the caches static, test-release, and test-osmiatest, and
+# explore.yml saves the caches race-harness and race-rest.
 on:
   push:
     branches: [main]
@@ -65,13 +66,19 @@ jobs:
         with:
           kind: race-rest
           lookup: true
-      - name: Start a run that saves the caches that main does not have
+      - name: Start a run of ci.yml that saves the caches that main does not have
         if: >-
           ${{ !(steps.static.outputs.cache-hit == 'true'
           && steps.test-release.outputs.cache-hit == 'true'
-          && steps.test-osmiatest.outputs.cache-hit == 'true'
-          && steps.race-harness.outputs.cache-hit == 'true'
-          && steps.race-rest.outputs.cache-hit == 'true') }}
+          && steps.test-osmiatest.outputs.cache-hit == 'true') }}
         run: gh workflow run ci.yml --ref "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # The round waits for the round of explore.yml that runs.
+      - name: Start a round of explore.yml that saves the caches that main does not have
+        if: >-
+          ${{ !(steps.race-harness.outputs.cache-hit == 'true'
+          && steps.race-rest.outputs.cache-hit == 'true') }}
+        run: gh workflow run explore.yml --ref "$GITHUB_REF_NAME"
         env:
           GH_TOKEN: ${{ github.token }}

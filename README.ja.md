@@ -346,7 +346,7 @@ OsmiaDB は、自動で確かめる手段がない保証を仕様に入れませ
 | **多軸の適合テストと規模検査** | 失敗経路、上限の境界値、外部標準のテストベクタを含むすべての仕様の約束を、gRPC と HTTP/JSON、`--in-memory` とディスク、一括と対話型トランザクションの組み合わせで検証します。規模の検査では入力を 10 倍にしたときの資源増加を実測し、削除や消費のあとにディスク容量が戻ることも確かめます。 | [`test/conformance`](test/conformance)、[`test/boundary`](test/boundary) |
 | **決定論的な障害注入ハーネス** | 並行負荷を流しながら、種（seed）から決まる `SIGKILL` 強制終了、書き込みと `fsync` の全境界での総当たり停止、ディスク I/O エラー、確定済みバイトの破損、OS 時計の進み・戻り、クライアント切断を注入します。さらに WAL・Stream・memtable・チェックポイントの内部閾値を極小化した実行を行い、閉じたカウンタによってすべての切り替え・復旧経路を実際に通過したことを検証します。 | [`test/harness`](test/harness)、[`test/recovery`](test/recovery)、[`defs/testports.txtpb`](defs/testports.txtpb) |
 | **独立オラクルによる復旧照合** | コミットされたトランザクションをコミット順に 1 件ずつ再実行し、各文の結果と最終状態が直列実行オラクルと一致することを確かめます。あわせて空の状態からの WAL 再生とチェックポイントからの再生が一致すること、索引と行の整合、テナント隔離、構造化エラーとログの出力不変条件を照合します。 | [`serial.go`](test/harness/serial.go)、[`state.go`](test/harness/state.go)、[`judge.yml`](.github/workflows/judge.yml) |
-| **オラクル自身の検証と定期実行** | テスト専用ビルドで State Machine に故意の欠陥を仕込み、すべての WAL 再生が同じ誤った状態を再現する状況でも独立モデルと直列オラクルが確実に検知することをテストします。定期ワークフローが 1 日 4 回の新 seed による並列レース・ストレステストと日次の並列ファジングを実行し、失敗時は再現データを保存して自動でバグ issue を起票します。 | [`defect_test.go`](test/harness/defect_test.go)、[`stress.yml`](.github/workflows/stress.yml)、[`fuzz.yml`](.github/workflows/fuzz.yml) |
+| **オラクル自身の検証と定期実行** | テスト専用ビルドで State Machine に故意の欠陥を仕込み、すべての WAL 再生が同じ誤った状態を再現する状況でも独立モデルと直列オラクルが確実に検知することをテストします。`main` のワークフローが新 seed によるレース・ストレステストとファジングを実行し、失敗について issue を起票します。 | [`defect_test.go`](test/harness/defect_test.go)、[`explore.yml`](.github/workflows/explore.yml) |
 
 ## なぜ OsmiaDB を作るのか・名前の由来
 

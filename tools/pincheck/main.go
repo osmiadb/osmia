@@ -22,9 +22,9 @@
 //
 //  4. Workspace module coverage: when go.work exists at the repository root,
 //     every module listed in go.work is covered by ci.yml (msgcheck,
-//     testcheck, golangci-lint, and unit/race go list commands), stress.yml
-//     (units go list command), and fuzz.yml (multi-module discovery via
-//     go list -m and go test -C, or explicit module patterns).
+//     testcheck, golangci-lint, and unit/race go list commands) and
+//     explore.yml (its go list commands, and the discovery of the fuzz
+//     targets via go list -m and go test -C, or explicit module patterns).
 //
 // It reads .github/workflows/*.yml and *.yaml, and every action.yml and
 // action.yaml under .github/actions. Each problem is printed to standard
@@ -672,8 +672,8 @@ func workspaceModules(fsys fs.FS) ([]string, error) {
 	return patterns, nil
 }
 
-// checkWorkspaceCoverage checks that ci.yml, stress.yml, and fuzz.yml cover
-// every module listed in go.work.
+// checkWorkspaceCoverage checks that ci.yml and explore.yml cover every
+// module listed in go.work.
 func checkWorkspaceCoverage(name string, info workflowInfo, mods []string) []problem {
 	var probs []problem
 	switch name {
@@ -717,7 +717,11 @@ func checkWorkspaceCoverage(name string, info workflowInfo, mods []string) []pro
 				})
 			}
 		}
-	case ".github/workflows/stress.yml":
+	case ".github/workflows/explore.yml":
+		hasGoListM := false
+		hasGoTestC := false
+		firstGoTestLine := 0
+		var goCmds strings.Builder
 		for _, script := range info.runs {
 			for _, cmd := range logicalShellLines(script) {
 				if isWorkspaceGoList(cmd.text) {
@@ -728,24 +732,21 @@ func checkWorkspaceCoverage(name string, info workflowInfo, mods []string) []pro
 						})
 					}
 				}
-			}
-		}
-	case ".github/workflows/fuzz.yml":
-		hasGoListM := false
-		hasGoTestC := false
-		firstGoTestLine := 0
-		var goCmds strings.Builder
-		for _, script := range info.runs {
-			for _, cmd := range logicalShellLines(script) {
 				toks := shellTokens(cmd.text)
 				if hasSubsequence(toks, "go", "list", "-m") {
 					hasGoListM = true
 				}
+				// The other go test commands of the workflow run the tests
+				// of named packages, so only a command that lists or runs
+				// fuzz targets counts for the discovery.
+				if !slices.ContainsFunc(toks, isFuzzToken) {
+					continue
+				}
 				if hasSubsequence(toks, "go", "test", "-C") {
 					hasGoTestC = true
 				}
-				if hasSubsequence(toks, "go", "test") || hasSubsequence(toks, "go", "list") {
-					if firstGoTestLine == 0 && hasSubsequence(toks, "go", "test") {
+				if hasSubsequence(toks, "go", "test") {
+					if firstGoTestLine == 0 {
 						firstGoTestLine = cmd.line
 					}
 					goCmds.WriteByte(' ')
@@ -761,12 +762,18 @@ func checkWorkspaceCoverage(name string, info workflowInfo, mods []string) []pro
 				}
 				probs = append(probs, problem{
 					line: line,
-					msg:  fmt.Sprintf("fuzz workflow does not cover go.work modules %s; discover modules with \"go list -m\" and \"go test -C\"", strings.Join(miss, ", ")),
+					msg:  fmt.Sprintf("the discovery of fuzz targets does not cover go.work modules %s; discover modules with \"go list -m\" and \"go test -C\"", strings.Join(miss, ", ")),
 				})
 			}
 		}
 	}
 	return probs
+}
+
+// isFuzzToken reports whether a token of a go test command names fuzz
+// targets: the flag -fuzz, or a pattern of their names.
+func isFuzzToken(tok string) bool {
+	return tok == "-fuzz" || strings.Contains(tok, "Fuzz")
 }
 
 // logicalShellLines strips comment lines and joins backslash-continued lines

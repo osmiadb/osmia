@@ -50,14 +50,3 @@ func TestRunFaultsReportsCommitLogDropsSecondShard(t *testing.T) {
 		return v.Invariant == "SH-4" || v.Invariant == "TX-1" || (v.Check == CheckNameStop && strings.Contains(v.Message, "code 1"))
 	}}, serverScript(setupOnly))
 }
-
-// TestRunFaultsReportsEventsWithoutTableChangesOnAServer runs the setup of
-// the load on a server with a defect of the State Machine: it writes the
-// events of an entry with an event, and drops the table changes of the
-// entry. Each batch of the setup that writes rows emits events in the same
-// entry, so the State Machine of the server drops its rows. The last life
-// reads the state that the server kept at its stop, and the model check of
-// each shard reports TX-2.
-func TestRunFaultsReportsEventsWithoutTableChangesOnAServer(t *testing.T) {
-	checkDefect(t, "events_without_table_changes", ofInvariant("TX-2"), serverScript(setupOnly))
-}

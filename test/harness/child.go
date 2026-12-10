@@ -69,7 +69,7 @@ func runLife(path string) error {
 		testport.SetDefect(name, true)
 	}
 	if spec.Race {
-		raceOnPurpose()
+		raceOnPurpose(nil)
 	}
 	ctx := context.Background()
 	rec := &recorder{}

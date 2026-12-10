@@ -133,7 +133,7 @@ func runServer(path string) serverexitcodes.Item {
 		testport.SetDefect(name, true)
 	}
 	if spec.Race {
-		raceOnPurpose()
+		raceOnPurpose(nil)
 	}
 	defer writeScenes(spec.Scenes)
 	if err := testport.Start(); err != nil {

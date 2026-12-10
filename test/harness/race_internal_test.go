@@ -3,11 +3,17 @@ package harness
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 )
+
+// lateWriteEnv names the environment variable that makes
+// TestARaceOnPurposeIsReportedAfterALateWrite run as the test binary that
+// races.
+const lateWriteEnv = "OSMIA_HARNESS_TEST_LATE_WRITE"
 
 // TestARaceReportFailsTheLife makes a child process race on purpose: a
 // server process that SIGTERM stops, one that SIGKILL ends, and a life of a
@@ -59,5 +65,46 @@ func TestARaceReportFailsTheLife(t *testing.T) {
 				t.Errorf("the kept stderr is %q, want a report of the race detector", kept)
 			}
 		})
+	}
+}
+
+// TestARaceOnPurposeIsReportedAfterALateWrite makes the second write of
+// raceOnPurpose late, as a busy machine can: it comes after the first
+// write, and after the race detector recorded a long history of another
+// goroutine. The detector reports the race all the same.
+//
+// A race fails the test in which it happens. So a second test binary runs
+// the race, and this test reads the report in its stderr.
+func TestARaceOnPurposeIsReportedAfterALateWrite(t *testing.T) {
+	if !raceBuild {
+		t.Skip("a report of a data race needs the race detector; run the tests with -race")
+	}
+	if _, ok := os.LookupEnv(lateWriteEnv); ok {
+		// This is the test binary that races.
+		raceOnPurpose(recordHistory)
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), lateWriteEnv+"=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	if !raceReported(stderr.Bytes()) {
+		t.Fatalf("the test binary that races ended with %v, and its stderr is %q, want a report of the race detector", err, stderr.Bytes())
+	}
+}
+
+// recordHistory makes the race detector record about a million events of
+// the calling goroutine: a write to each word of a new slice. The detector
+// keeps a bounded history, so it reuses the history of goroutines that have
+// ended for these events.
+func recordHistory() {
+	s := make([]int, 1<<20)
+	for i := range s {
+		s[i] = i
 	}
 }

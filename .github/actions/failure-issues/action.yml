@@ -6,8 +6,9 @@ description: >
   the title; .label, bug or regression; .body, the body of a new issue; and
   .comment, the comment for an open issue. A bug issue also gets the label
   accepted and the GitHub milestone of the current milestone. The body of
-  each new issue ends with the condition that closes it. The job needs the
-  permission to write issues.
+  each new issue ends with the condition that closes it. When an issue
+  cannot be opened or commented on, the step still files the other issues,
+  and then fails. The job needs the permission to write issues.
 
 inputs:
   dir:
@@ -35,6 +36,7 @@ runs:
         if [ -n "$milestones" ] && [ "$(wc -l <<< "$milestones")" -eq 1 ]; then
           milestone=(--milestone "$milestones")
         fi
+        failed=0
         for t in "$DIR"/*.title; do
           if [ ! -f "$t" ]; then
             continue
@@ -44,17 +46,24 @@ runs:
           label=$(cat "$key.label")
           number=$(awk -F '\t' -v t="$title" '$2 == t { print $1; exit }' "$open")
           if [ -n "$number" ]; then
-            gh issue comment "$number" --body-file "$key.comment"
+            if ! gh issue comment "$number" --body-file "$key.comment"; then
+              echo "::error::could not add a comment to the issue $number, $title"
+              failed=1
+            fi
             continue
           fi
           printf '\n%s\n' "$closing" >> "$key.body"
           case "$label" in
-            bug)
-              gh issue create --title "$title" --body-file "$key.body" --label bug --label accepted "${milestone[@]}" ;;
-            regression)
-              gh issue create --title "$title" --body-file "$key.body" --label regression ;;
+            bug) labels=(--label bug --label accepted "${milestone[@]}") ;;
+            regression) labels=(--label regression) ;;
             *)
-              echo "the issue $key has the label $label, and the label of an issue of a failure is bug or regression"
-              exit 1 ;;
+              echo "::error::the issue $key has the label $label, and the label of an issue of a failure is bug or regression"
+              failed=1
+              continue ;;
           esac
+          if ! gh issue create --title "$title" --body-file "$key.body" "${labels[@]}"; then
+            echo "::error::could not open the issue $title"
+            failed=1
+          fi
         done
+        exit "$failed"

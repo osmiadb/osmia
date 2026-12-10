@@ -89,7 +89,7 @@ Before creating GitHub issues or writing production code, present a concise blue
 
 ### Closing condition
 
-<One verifiable sentence naming the promises, the boundary and concurrency cases, the bounds, and the tests that gate them on `main`.>
+<One verifiable sentence naming the promises, the boundary and concurrency cases, the bounds, and the tests that check them.>
 ```
 
 ## What done looks like

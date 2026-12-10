@@ -22,9 +22,10 @@
 //
 //  4. Workspace module coverage: when go.work exists at the repository root,
 //     every module listed in go.work is covered by ci.yml (msgcheck,
-//     testcheck, golangci-lint, and unit/race go list commands) and
-//     explore.yml (its go list commands, and the discovery of the fuzz
-//     targets via go list -m and go test -C, or explicit module patterns).
+//     testcheck, golangci-lint, and unit/race go list commands), explore.yml
+//     (its go list commands), and the action .github/actions/part (its go
+//     list commands, and the discovery of the fuzz targets via go list -m and
+//     go test -C, or explicit module patterns).
 //
 // It reads .github/workflows/*.yml and *.yaml, and every action.yml and
 // action.yaml under .github/actions. Each problem is printed to standard
@@ -672,8 +673,8 @@ func workspaceModules(fsys fs.FS) ([]string, error) {
 	return patterns, nil
 }
 
-// checkWorkspaceCoverage checks that ci.yml and explore.yml cover every
-// module listed in go.work.
+// checkWorkspaceCoverage checks that ci.yml, explore.yml, and the action
+// part cover every module listed in go.work.
 func checkWorkspaceCoverage(name string, info workflowInfo, mods []string) []problem {
 	var probs []problem
 	switch name {
@@ -718,6 +719,19 @@ func checkWorkspaceCoverage(name string, info workflowInfo, mods []string) []pro
 			}
 		}
 	case ".github/workflows/explore.yml":
+		for _, script := range info.runs {
+			for _, cmd := range logicalShellLines(script) {
+				if isWorkspaceGoList(cmd.text) {
+					if miss := missingModules(cmd.text, mods); len(miss) > 0 {
+						probs = append(probs, problem{
+							line: cmd.line,
+							msg:  fmt.Sprintf("go list does not cover go.work modules %s", strings.Join(miss, ", ")),
+						})
+					}
+				}
+			}
+		}
+	case ".github/actions/part/action.yml":
 		hasGoListM := false
 		hasGoTestC := false
 		firstGoTestLine := 0

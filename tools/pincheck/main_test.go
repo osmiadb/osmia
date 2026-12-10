@@ -391,10 +391,19 @@ jobs:
     steps:
       - run: |
           packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v '/test/conformance$')
-          go test -count=1 ./test/harness
-          while IFS= read -r mod; do
-            go test -C "$mod" -tags osmiatest -list '^Fuzz' ./...
-          done < <(go list -m -f '{{.Dir}}')
+          go test -race -exec /bin/true $packages
+`,
+		".github/actions/part/action.yml": `name: part
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v '/test/conformance$')
+        go test -count=1 ./test/harness
+        while IFS= read -r mod; do
+          go test -C "$mod" -tags osmiatest -list '^Fuzz' ./...
+        done < <(go list -m -f '{{.Dir}}')
 `,
 	})
 	code, stdout, stderr := runPincheck(root)
@@ -441,8 +450,16 @@ jobs:
       - run: |
           packages=$(go list -tags osmiatest ./... ./api/go/...)
           echo "$packages"
-          go test -tags osmiatest -list '^Fuzz' ./internal/...
-          go test -count=1 ./... ./api/go/... ./sdk/go/...
+`,
+		".github/actions/part/action.yml": `name: part
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        packages=$(go list -tags osmiatest ./... ./api/go/...)
+        go test -tags osmiatest -list '^Fuzz' ./internal/...
+        go test -count=1 ./... ./api/go/... ./sdk/go/...
 `,
 	})
 	code, stdout, stderr := runPincheck(root)
@@ -451,18 +468,19 @@ jobs:
 	}
 	got := slices.Collect(strings.Lines(stdout))
 	want := []string{
+		".github/actions/part/action.yml:7: go list does not cover go.work modules ./sdk/go/...\n",
+		".github/actions/part/action.yml:8: the discovery of fuzz targets does not cover go.work modules ./..., ./api/go/..., ./sdk/go/...; discover modules with \"go list -m\" and \"go test -C\"\n",
 		".github/workflows/ci.yml:7: testcheck does not cover go.work modules ./sdk/go/...\n",
 		".github/workflows/ci.yml:8: msgcheck does not cover go.work modules ./api/go/..., ./sdk/go/...\n",
 		".github/workflows/ci.yml:11: golangci-lint args do not cover go.work modules ./api/go/..., ./sdk/go/...\n",
 		".github/workflows/ci.yml:12: golangci-lint args do not cover go.work modules ./..., ./api/go/..., ./sdk/go/...\n",
 		".github/workflows/ci.yml:19: go list does not cover go.work modules ./..., ./api/go/..., ./sdk/go/...\n",
 		".github/workflows/explore.yml:8: go list does not cover go.work modules ./sdk/go/...\n",
-		".github/workflows/explore.yml:10: the discovery of fuzz targets does not cover go.work modules ./..., ./api/go/..., ./sdk/go/...; discover modules with \"go list -m\" and \"go test -C\"\n",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, ""), strings.Join(want, ""))
 	}
-	if stderr != "pincheck: workflow problems: 7\n" {
+	if stderr != "pincheck: workflow problems: 8\n" {
 		t.Errorf("stderr %q", stderr)
 	}
 }

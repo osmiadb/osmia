@@ -102,7 +102,7 @@ func resolveCompletionSeed(flagVal string, newSeed func() harness.Seed) (harness
 }
 
 // shortRunSeeds returns the seeds of the short run: the fixed seeds by
-// default, one new seed with -seed=new, or the seed of -seed.
+// default, one new seed with -seed=new, or else the seed of -seed.
 func shortRunSeeds(t *testing.T) []harness.Seed {
 	t.Helper()
 	seeds, drawn, err := resolveShortRunSeeds(*seedFlag, harness.NewSeed)

@@ -346,6 +346,9 @@ func endServer(p *serverProcess, dir string, i int, sig syscall.Signal) (_ Stop,
 			return Stop{}, false, fmt.Errorf("keep the %s of the server process: %w", name, err)
 		}
 	}
+	if raceReported(p.stderr.Bytes()) {
+		return Stop{}, false, fmt.Errorf("the server process of life %d reported a data race; its stderr is kept in %s", i, filepath.Join(dir, fmt.Sprintf("life-%d.stderr", i)))
+	}
 	if code == childFailed {
 		return Stop{}, false, fmt.Errorf("the server process could not run the server: %s", strings.TrimSpace(p.stderr.String()))
 	}

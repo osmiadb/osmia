@@ -279,7 +279,7 @@ VERIFICATION_TEXT = {
         "o3": "Index, tenant & log invariants",
         "b1_t": "5. Deliberate Defect Injection (defect_test)",
         "b1_s": "Plants State Machine bugs to prove the oracles fail",
-        "b2_t": "6. Stress Testing & Fuzzing (stress · fuzz)",
+        "b2_t": "6. Stress Testing & Fuzzing",
         "b2_s": "Fresh seeds and fuzz inputs search for new failures",
     },
     "ja": {
@@ -313,7 +313,7 @@ VERIFICATION_TEXT = {
         "o3": "索引・テナント隔離・出力不変条件",
         "b1_t": "5. 故意の欠陥注入によるオラクル検証 (defect_test)",
         "b1_s": "State Machine に欠陥を仕込み、オラクルが見抜くことを検証",
-        "b2_t": "6. ストレステストと並列ファジング (stress · fuzz)",
+        "b2_t": "6. ストレステストと並列ファジング",
         "b2_s": "新しい種とファズ入力で、未知の失敗を探す",
     },
 }

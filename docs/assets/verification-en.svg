@@ -103,6 +103,6 @@
   <text x="54" y="429" fill="#64748b" font-size="10.2">Plants State Machine bugs to prove the oracles fail</text>
 
   <rect x="468" y="388" width="416" height="54" rx="10" fill="#ebf9f7" stroke="#96ddd6" stroke-width="1.1"/>
-  <text x="486" y="410" fill="#0c6b66" font-size="11.3" font-weight="700">6. Stress Testing &amp; Fuzzing (stress · fuzz)</text>
+  <text x="486" y="410" fill="#0c6b66" font-size="11.3" font-weight="700">6. Stress Testing &amp; Fuzzing</text>
   <text x="486" y="429" fill="#334155" font-size="10.2">Fresh seeds and fuzz inputs search for new failures</text>
 </svg>

@@ -37,7 +37,7 @@ Check each axis that applies to this slice:
 * **Determinism and recovery:** Put any new persistent state into checkpoints, state summaries, and replay checks. Keep the State Machine deterministic.
 * **Errors and logs:** Follow [/AGENTS.md](/AGENTS.md#rules-for-errors-and-logs). Pass no secrets or data values into error or log builders, and test every new `reason` and `event`.
 
-## 4. Write falsifiable tests, vet numbers, and ratchet the gate
+## 4. Write falsifiable tests and vet numbers
 
 * **Keep promises and code choices separate:**
   * Check specification promises in `test/conformance` (across active axes: gRPC/HTTP, `--in-memory`/disk, batch/interactive) and `test/harness` ([/docs/roadmap.ja.md](/docs/roadmap.ja.md#適合テスト)). Never assert unspecified error precedence, unspecified ordering, or `message` text there.
@@ -45,7 +45,7 @@ Check each axis that applies to this slice:
 * **Use strong oracles:** Prefer reference-model, metamorphic, and generated-input checks over a few hand-written happy-path cases.
 * **Prove sensitivity:** Temporarily disable each new conflict check, invariant check, or bound you added, confirm that a test fails, and restore it. When a check passes too easily, suspect the test setup before trusting the result.
 * **Vet every measurement:** For scale checks ([/docs/roadmap.ja.md](/docs/roadmap.ja.md#規模の検査)) and performance changes, verify on the release build that the work actually ran inside the measured region, error counts are zero, and the result agrees with the resource limiter.
-* **Extend the verification harness:** When the slice adds a new invariant, fault, or scene from [/docs/roadmap.ja.md](/docs/roadmap.ja.md), wire it into `test/harness` (including `TestCompletionRun` where applicable) in the same change so CI keeps checking it.
+* **Extend the verification harness:** When the slice adds a new invariant, fault, or scene from [/docs/roadmap.ja.md](/docs/roadmap.ja.md), wire it into `test/harness` (including `TestCompletionRun` where applicable) in the same change. Before the push, run the changed load with several new seeds, and sort each finding into a defect of the product or a defect of the checker.
 
 ## 5. Settle documentation, verify, and open a pull request
 
@@ -56,7 +56,7 @@ Check each axis that applies to this slice:
   * `go run ./tools/detcheck ./internal/storage/statemachine/... ./internal/format/logentry/...` (default and `GOFLAGS=-tags=osmiatest`)
   * `go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...` (default and `GOFLAGS=-tags=osmiatest`)
   * `go run ./tools/msgcheck ./...` (default and `GOFLAGS=-tags=osmiatest`)
-  * `go test -count=2 -shuffle=on` and `go test -race -count=1 -shuffle=on -tags osmiatest` on affected packages, plus the relevant `test/conformance` and `test/harness` suites.
+  * `go test -count=2 -shuffle=on` on affected packages, plus the relevant `test/conformance` and `test/harness` suites.
 * **Open the PR ready for review (`draft: false`), under 40 lines**, using these `##` headings in order (drop empty ones):
   * `## Why`: start with the goal and `Closes #<issue>`.
   * `## What changed`: concise summary of the change.

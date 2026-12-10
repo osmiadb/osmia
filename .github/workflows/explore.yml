@@ -95,7 +95,7 @@ env:
   # targets for an equal share of the budget, in a pass of its own that ends
   # by the deadline. "save" marks the part whose first runner saves the
   # cache of its kind on main. A line that starts with # is a comment. The
-  # step "Run the units of the runner" gives the command line of each part.
+  # action .github/actions/part gives the command lines of each part.
   #
   # The widths give each group of parts a share of the runner time of a
   # round. With the median time of a runner of each part, measured on the
@@ -244,368 +244,18 @@ jobs:
           list=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
           mapfile -t packages <<< "$list"
           go test -race -tags osmiatest -exec /bin/true "${packages[@]}"
-      - name: Build stress
-        run: go build -o "$RUNNER_TEMP/stress" ./tools/stress
-      - &run-units
-        name: Run the units of the runner
-        env:
-          NAME: ${{ matrix.name }}
-          PART: ${{ matrix.part }}
-          SHARD: ${{ matrix.shard }}
-          WIDTH: ${{ matrix.width }}
-          KIND: ${{ matrix.kind }}
-          BUDGET: ${{ matrix.budget }}
-          DEADLINE: ${{ matrix.deadline }}
-          RUN: ${{ inputs.run }}
-          STALL: ${{ inputs.stall || '10m' }}
-          # The name of the artifact of the results of this job.
-          ARTIFACT: ${{ matrix.attempt && format('again-{0}-{1}', matrix.name, matrix.attempt) || format('unit-{0}', matrix.name) }}
-          # In the job again: the results of the runner in the job part, and
-          # whether the runner failed outside its tests.
-          AGAIN: ${{ matrix.attempt && format('{0}/first/unit-{1}', runner.temp, matrix.name) || '' }}
-          AGAIN_ALL: ${{ matrix.all && 'true' || '' }}
-          OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
-          OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
-        run: |
-          # out has the results of the runner, in a directory named for their
-          # artifact. The artifact holds that directory, so a download of one
-          # artifact and a download of many give the same layout. output.txt
-          # has the output of stress: the output of the tests that failed,
-          # and a line for each pass.
-          out="$RUNNER_TEMP/results/$ARTIFACT"
-          output="$RUNNER_TEMP/output.txt"
-          mkdir -p "$out"
-          : > "$output"
-          case "$KIND" in
-            race-*) ;;
-            # The jobs of ci.yml without the race detector build without
-            # cgo, and their caches have that build.
-            *) export CGO_ENABLED=0 ;;
-          esac
-          budget=$BUDGET
-          n=0
-          errors=0
-
-          # run_stress runs stress once. Its first argument names the files
-          # of the failures and of the times, its second is the budget, and
-          # the others go to go test. stress exits with 1 when a test failed
-          # and with 2 when it could not run go test.
-          run_stress() {
-            local id=$1 b=$2 code=0
-            shift 2
-            "$RUNNER_TEMP/stress" -budget "$b" -deadline "$DEADLINE" -stall "$STALL" \
-              -failures "$out/$id.failures" -times "$out/$id.times" -- "$@" 2>&1 | tee -a "$output" || code=$?
-            if [ "$code" -gt 1 ]; then
-              errors=$((errors + 1))
-            fi
-          }
-
-          # unit runs one command line of go test: its flags, "--", its
-          # packages, and then "-args" and the arguments of the test
-          # binaries, if any. The input run replaces the -run of the flags.
-          # The job part runs it within the budget. The job again runs it
-          # once, with only the tests that failed in the job part: for a
-          # package that failed with no failed test, every test of the
-          # package. When the runner failed outside its tests, the job again
-          # runs each command line once, whole. The units of a runner run in
-          # the same order in both jobs, so the number n of a unit names its
-          # failures in both.
-          unit() {
-            n=$((n + 1))
-            local flags=() packages=() binary=() failed pkg tests m=0
-            while [ $# -gt 0 ] && [ "$1" != -- ]; do
-              flags+=("$1")
-              shift
-            done
-            shift
-            while [ $# -gt 0 ] && [ "$1" != -args ]; do
-              packages+=("$1")
-              shift
-            done
-            binary=("$@")
-            if [ -n "$RUN" ]; then
-              flags+=(-run "$RUN")
-            fi
-            if [ -z "$AGAIN" ]; then
-              run_stress "$n" "$budget" "${flags[@]}" "${packages[@]}" "${binary[@]}"
-              return
-            fi
-            if [ -n "$AGAIN_ALL" ]; then
-              run_stress "$n" 1s "${flags[@]}" "${packages[@]}" "${binary[@]}"
-              return
-            fi
-            failed="$AGAIN/$n.failures"
-            if [ ! -s "$failed" ]; then
-              return
-            fi
-            while IFS= read -r pkg; do
-              m=$((m + 1))
-              if awk -F '\t' -v p="$pkg" '$1 == p && $2 == "-" { found = 1 } END { exit !found }' "$failed"; then
-                run_stress "$n-$m" 1s "${flags[@]}" "$pkg" "${binary[@]}"
-              else
-                tests=$(awk -F '\t' -v p="$pkg" '$1 == p { print $2 }' "$failed" | sort -u | paste -sd '|')
-                run_stress "$n-$m" 1s "${flags[@]}" -run "^($tests)\$" "$pkg" "${binary[@]}"
-              fi
-            done < <(cut -f 1 "$failed" | sort -u)
-          }
-
-          # With the race detector, the tests of the harness run in six
-          # parts: harness-a runs the tests whose names match HARNESS_A,
-          # harness-b the other tests that match HARNESS_B, harness-c the
-          # tests that match HARNESS_C, and harness-d the other tests except
-          # TestShortRun. harness-short-1 runs TestShortRun with one CPU, and
-          # harness-short-4 with four. So each test runs in one part with
-          # each -cpu. A part has at most one run of TestShortRun: its layer
-          # faults took 380 to 525 seconds in each run on 24 busy CPUs with
-          # the race detector.
-          HARNESS_A='^TestCrashPoints'
-          HARNESS_B='^TestC'
-          HARNESS_C='^TestR'
-          # In the same way, the conformance parts without the race detector
-          # whose names end in -a run the tests whose names match
-          # CONFORMANCE_A, and the parts whose names end in -b the others.
-          # Each part runs TestOutputCheckOfEveryTest, which reports the
-          # output check of the other tests of its part.
-          CONFORMANCE_A='^Test[A-D]'
-          # With the race detector, the conformance parts whose names end in
-          # -a run the tests that match CONFORMANCE_RACE_A, -b those that
-          # match CONFORMANCE_RACE_B, and so on. Each test name of Test and
-          # an upper-case letter matches one of the four.
-          CONFORMANCE_RACE_A='^Test(A[A-Z]|[P-R])'
-          CONFORMANCE_RACE_B='^Test(A[a-z]|[B-O])'
-          CONFORMANCE_RACE_C='^TestS'
-          CONFORMANCE_RACE_D='^Test[T-Z]'
-          # The one conformance test that connects before the line of
-          # server_started.
-          EARLY_CONNECTION=TestEndpointsCountLogLinesThatCannotBeWritten
-
-          # Most parts run each test with one CPU and then with four (-cpu
-          # 1,4), in a random order: a pass with -count=5 runs each test 10
-          # times in one process.
-          case "$PART" in
-            # The package tests with the race detector run in five parts:
-            # internal/storage, internal/adjudicator, tools, and
-            # internal/queryprocessor with test/querygen each have a part,
-            # and units runs the other packages. Each of these parts has a
-            # test binary that takes long with the race detector: with
-            # -count=5, internal/storage/kv/internal/engine took 1,197
-            # seconds of a pass and tools/defgen 807 seconds, and one run of
-            # internal/adjudicator took 830 seconds. So a pass runs the tests
-            # of internal/storage 3 times with each -cpu, and those of
-            # internal/adjudicator, internal/queryprocessor, and
-            # test/querygen once: three tests of internal/queryprocessor
-            # hold 64 MiB or more to check the limit statement_memory.
-            units)
-              list=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/test/querygen$')
-              mapfile -t packages <<< "$list"
-              unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- "${packages[@]}" ;;
-            units-storage)
-              unit -cpu 1,4 -shuffle=on -race -count=3 -tags osmiatest -- ./internal/storage/... ;;
-            units-adjudicator)
-              unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/adjudicator ;;
-            units-tools)
-              unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- ./tools/... ;;
-            units-query)
-              unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/queryprocessor ./test/querygen ;;
-            # The package tests of the release build, as the job test
-            # (release) of ci.yml runs them, without the conformance tests,
-            # which have parts of their own.
-            units-release)
-              list=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$')
-              mapfile -t packages <<< "$list"
-              unit -cpu 1,4 -shuffle=on -count=1 -- "${packages[@]}" ;;
-            recovery)
-              unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- ./test/recovery ;;
-            # With -seed=new, each run of a test of the harness draws a new
-            # seed instead of repeating the fixed seeds.
-            harness-a | harness-b | harness-c | harness-d)
-              case "$PART" in
-                harness-a) filter=(-run "$HARNESS_A") ;;
-                harness-b) filter=(-run "$HARNESS_B" -skip "$HARNESS_A") ;;
-                harness-c) filter=(-run "$HARNESS_C") ;;
-                harness-d) filter=(-skip "$HARNESS_B|$HARNESS_C|^TestShortRun\$") ;;
-              esac
-              unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest "${filter[@]}" -- ./test/harness -args -seed=new ;;
-            harness-short-1 | harness-short-4)
-              unit -cpu "${PART#harness-short-}" -shuffle=on -race -count=1 -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -seed=new ;;
-            # Without the race detector, the tests of the harness that start
-            # processes run more lives in the same time, with other timing.
-            # This part runs them with new seeds, except TestShortRun and the
-            # tests with a defect switch, which have parts of their own.
-            harness-no-race)
-              unit -cpu 1,4 -shuffle=on -count=1 -tags osmiatest -skip '^TestShortRun$|^TestRunFaults' -- ./test/harness -args -seed=new ;;
-            # The tests that run the faults with a defect switch skip
-            # themselves with the race detector. Their names start with
-            # TestRunFaults. Each runs with its default seed.
-            harness-defects)
-              unit -count=1 -shuffle=on -tags osmiatest -run '^TestRunFaults' -- ./test/harness ;;
-            # TestShortRun on every fixed seed, without the race detector.
-            # With every fixed seed, it also checks the scenes of the short
-            # run, which need them all.
-            harness-short-fixed)
-              unit -count=1 -shuffle=on -tags osmiatest -run '^TestShortRun$' -- ./test/harness ;;
-            conformance-release-? | conformance-osmiatest-?)
-              tags=()
-              if [[ $PART == conformance-osmiatest-* ]]; then
-                tags=(-tags osmiatest)
-              fi
-              if [[ $PART == *-a ]]; then
-                filter=(-run "$CONFORMANCE_A|^TestOutputCheckOfEveryTest\$")
-              else
-                filter=(-skip "$CONFORMANCE_A")
-              fi
-              unit -cpu 1,4 -shuffle=on -count=2 "${tags[@]}" "${filter[@]}" -- ./test/conformance ;;
-            # With the race detector in the tests, the conformance tests
-            # build osmia with the race detector too. So these parts check
-            # the server process, which no job of ci.yml does.
-            conformance-race-release-? | conformance-race-osmiatest-?)
-              tags=()
-              if [[ $PART == conformance-race-osmiatest-* ]]; then
-                tags=(-tags osmiatest)
-              fi
-              case "$PART" in
-                *-a) pattern="$CONFORMANCE_RACE_A|^TestOutputCheckOfEveryTest\$" ;;
-                *-b) pattern=$CONFORMANCE_RACE_B ;;
-                *-c) pattern="$CONFORMANCE_RACE_C|^TestOutputCheckOfEveryTest\$" ;;
-                *-d) pattern="$CONFORMANCE_RACE_D|^TestOutputCheckOfEveryTest\$" ;;
-              esac
-              unit -cpu 1,4 -shuffle=on -race -count=1 "${tags[@]}" -run "$pattern" -- ./test/conformance ;;
-            # Every other conformance test waits for the line of
-            # server_started before it connects, so it cannot see a server
-            # that answers before it wrote the line. This test can. It sees
-            # such a server only in some runs: in the ones where the server
-            # waits for a CPU at the wrong moment. That happens most often
-            # with about half of the CPUs busy. So a pass runs the test
-            # 10,000 times, beside loops that keep half of the CPUs busy.
-            early-connection)
-              for _ in $(seq $(( $(nproc) / 2 ))); do
-                (while :; do :; done) > /dev/null 2>&1 &
-              done
-              trap 'kill $(jobs -p) 2> /dev/null' EXIT
-              unit -count=10000 -cpu 4 -run "^$EARLY_CONNECTION\$" -- ./test/conformance ;;
-            # The fuzz targets of every module of the workspace, on the
-            # test-only build, so that the self-checks of the storage and of
-            # the engine run while they fuzz. The runner with shard k fuzzes
-            # each target whose index in the sorted list, modulo the width,
-            # is k, for an equal share of the budget. Go writes an input that
-            # breaks a target to testdata/fuzz of the package of the target.
-            fuzz)
-              targets="$RUNNER_TEMP/fuzz-targets.tsv"
-              : > "$targets"
-              while IFS= read -r mod_dir <&3; do
-                while IFS=$'\t' read -r pkg_path pkg_dir <&4; do
-                  if ! grep -q '^func Fuzz' "$pkg_dir"/*_test.go 2> /dev/null; then
-                    continue
-                  fi
-                  rel_dir=.
-                  if [ "$pkg_dir" != "$mod_dir" ]; then
-                    rel_dir="./${pkg_dir#"$mod_dir"/}"
-                  fi
-                  go test -C "$mod_dir" -tags osmiatest -list '^Fuzz' "$rel_dir" < /dev/null | awk -v pkg="$pkg_path" '/^Fuzz/ { print pkg "\t" $0 }' >> "$targets"
-                done 4< <(go list -C "$mod_dir" -tags osmiatest -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{"\t"}}{{.Dir}}{{end}}' ./...)
-              done 3< <(go list -m -f '{{.Dir}}' | LC_ALL=C sort -u)
-              LC_ALL=C sort -u -o "$targets" "$targets"
-              if [ ! -s "$targets" ]; then
-                echo "no fuzz target found"
-                exit 1
-              fi
-              mine="$RUNNER_TEMP/fuzz-mine.tsv"
-              awk -F '\t' -v k="$SHARD" -v n="$WIDTH" '(NR - 1) % n == k' "$targets" | while IFS=$'\t' read -r pkg target; do
-                if [ -z "$RUN" ] || [[ $target =~ $RUN ]]; then
-                  printf '%s\t%s\n' "$pkg" "$target"
-                fi
-              done > "$mine"
-              case "$BUDGET" in
-                *m) seconds=$(( ${BUDGET%m} * 60 )) ;;
-                *s) seconds=${BUDGET%s} ;;
-                *)
-                  echo "the budget $BUDGET of the part fuzz is not in minutes (m) or seconds (s)"
-                  exit 1 ;;
-              esac
-              count=$(wc -l < "$mine")
-              if [ "$count" -gt 0 ]; then
-                fuzztime="$(( seconds / count > 0 ? seconds / count : 1 ))s"
-              fi
-              budget=1s
-              while IFS=$'\t' read -r pkg target <&3; do
-                unit -tags osmiatest -run '^$' -fuzz "^$target\$" -fuzztime "$fuzztime" -- "$pkg"
-              done 3< "$mine"
-              # Keep the inputs that broke a target.
-              git ls-files -z --others --exclude-standard -- '*/testdata/fuzz/*' | xargs -0 -r cp --parents -t "$out" ;;
-            *)
-              echo "the part $PART has no command line in this step"
-              exit 1 ;;
-          esac
-
-          # The result of the runner: error when stress could not run go
-          # test, failed when a test or a package failed or stress stopped a
-          # pass, none when no test ran, and passed otherwise. A pass that
-          # ended counts, and a stopped pass does not. With no test, no pass
-          # counts.
-          any() {
-            local f
-            for f in "$out"/*."$1"; do
-              if [ -s "$f" ]; then
-                return 0
-              fi
-            done
-            return 1
-          }
-          if [ "$errors" -gt 0 ]; then
-            result=error
-          elif any failures; then
-            result=failed
-          elif ! any times; then
-            result=none
-          else
-            result=passed
-          fi
-          echo "$result" > "$out/result"
-          if [ "$result" = none ]; then
-            echo 0 > "$out/passes"
-          else
-            awk '/^stress: pass [0-9]+ (passed|failed) in / { n++ } END { print n + 0 }' "$output" > "$out/passes"
-          fi
-          # The seeds that the harness printed in the output of each test
-          # that failed or did not end, one line for each test and seed.
-          awk -v OFS='\t' '
-            /^(--- FAIL: |=== RUN   )/ { name = $3; sub(/\/.*/, "", name); next }
-            /^[^ \t]/ { name = "" }
-            name != "" {
-              line = $0
-              while (match(line, /(-seed=|seed is |the seed )[0-9]+/)) {
-                seed = substr(line, RSTART, RLENGTH)
-                gsub(/[^0-9]/, "", seed)
-                print name, seed
-                line = substr(line, RSTART + RLENGTH)
-              }
-            }' "$output" | sort -u > "$out/seeds.tsv"
-          {
-            echo "### ${NAME}: $result, $(cat "$out/passes") passes"
-            if any failures; then
-              echo ""
-              echo "| Package | Test | Kind | Runs |"
-              echo "| --- | --- | --- | --- |"
-              cat "$out"/*.failures | awk -F '\t' '{ printf "| `%s` | `%s` | %s | %s |\n", $1, $2, $3, $4 }'
-            fi
-            if grep -q '^stress: pass [0-9]*: no event' "$output"; then
-              echo ""
-              echo '```'
-              grep '^stress: pass [0-9]*: no event' "$output"
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          case "$result" in
-            passed) ;;
-            none)
-              echo "no unit ran: no test of the runner $NAME matched its filters"
-              exit 1 ;;
-            error)
-              echo "stress could not run go test in the runner $NAME"
-              exit 1 ;;
-            failed)
-              exit 1 ;;
-          esac
+      - uses: ./.github/actions/part
+        with:
+          name: ${{ matrix.name }}
+          part: ${{ matrix.part }}
+          shard: ${{ matrix.shard }}
+          width: ${{ matrix.width }}
+          kind: ${{ matrix.kind }}
+          budget: ${{ matrix.budget }}
+          deadline: ${{ matrix.deadline }}
+          run: ${{ inputs.run }}
+          stall: ${{ inputs.stall || '10m' }}
+          artifact: unit-${{ matrix.name }}
       - name: Keep the results of the runner
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -756,8 +406,6 @@ jobs:
         with:
           kind: ${{ matrix.kind }}
           save: "false"
-      - name: Build stress
-        run: go build -o "$RUNNER_TEMP/stress" ./tools/stress
       # A runner that failed outside its tests runs again whole, and may
       # have no results.
       - name: Get the results of the runner
@@ -766,7 +414,20 @@ jobs:
         with:
           name: unit-${{ matrix.name }}
           path: ${{ runner.temp }}/first
-      - *run-units
+      - uses: ./.github/actions/part
+        with:
+          name: ${{ matrix.name }}
+          part: ${{ matrix.part }}
+          shard: ${{ matrix.shard }}
+          width: ${{ matrix.width }}
+          kind: ${{ matrix.kind }}
+          budget: ${{ matrix.budget }}
+          deadline: ${{ matrix.deadline }}
+          run: ${{ inputs.run }}
+          stall: ${{ inputs.stall || '10m' }}
+          artifact: again-${{ matrix.name }}-${{ matrix.attempt }}
+          again: ${{ runner.temp }}/first/unit-${{ matrix.name }}
+          again-all: ${{ matrix.all && 'true' || '' }}
       - name: Keep the results of the run again
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -944,11 +605,23 @@ jobs:
           done < "$dir/wanted"
 
           # table writes the table of the rows of classified.tsv on its
-          # standard input.
+          # standard input. With an argument, it writes at most that many
+          # rows, at most 3 seeds in a row, and then the number of the rows
+          # that it left out, so that the body of an issue stays within the
+          # limit of GitHub, 65,536 characters. The summary of the run has
+          # every row.
           table() {
+            local most=${1:-0} rows=0
             echo "| Test | Package | Runner | Kind of failure | Failed runs | Runs again | Seed | Last pass of the runner on main | Commits since | test/harness changed |"
             echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
             while IFS=$'\t' read -r name pkg test kind runs again seeds _; do
+              rows=$((rows + 1))
+              if [ "$most" -gt 0 ] && [ "$rows" -gt "$most" ]; then
+                continue
+              fi
+              if [ "$most" -gt 0 ]; then
+                seeds=$(awk -F ',' '{ printf "%s", $1; for (i = 2; i <= NF && i <= 3; i++) printf ",%s", $i; if (NF > 3) printf " and %d more", NF - 3 }' <<< "$seeds")
+              fi
               IFS=$'\t' read -r _ last since changed < <(awk -F '\t' -v n="$name" '$1 == n' "$dir/history.tsv")
               case "$kind" in
                 failed) kind="the test failed" ;;
@@ -962,6 +635,9 @@ jobs:
               # shellcheck disable=SC2016
               printf '| `%s` | `%s` | %s | %s | %s | %s | %s | %s | %s | %s |\n' "$test" "$pkg" "$name" "$kind" "$runs" "$again" "$seeds" "$last" "$since" "$changed"
             done
+            if [ "$most" -gt 0 ] && [ "$rows" -gt "$most" ]; then
+              printf '\nAnd %d more rows: the summary of the run has every row.\n' "$((rows - most))"
+            fi
           }
           {
             echo "Commit \`$SHA\` of \`$REF\`."
@@ -989,7 +665,7 @@ jobs:
           }
           # One issue has every regression of the round.
           if awk -F '\t' '$8 == "regression" { found = 1 } END { exit !found }' "$dir/classified.tsv"; then
-            awk -F '\t' '$8 == "regression"' "$dir/classified.tsv" | table > "$dir/table"
+            awk -F '\t' '$8 == "regression"' "$dir/classified.tsv" | table 50 > "$dir/table"
             count=$(awk -F '\t' '$8 == "regression"' "$dir/classified.tsv" | wc -l)
             IFS=$'\t' read -r name pkg test _ < <(awk -F '\t' '$8 == "regression"' "$dir/classified.tsv")
             title="$(short "$name" "$pkg" "$test") fails in every run on $REF"
@@ -1010,9 +686,9 @@ jobs:
           while IFS=$'\t' read -r name pkg test; do
             n=$((n + 1))
             if [ "$pkg" = - ]; then
-              awk -F '\t' -v n="$name" '$8 == "bug" && $1 == n && $2 == "-"' "$dir/classified.tsv" | table > "$dir/table"
+              awk -F '\t' -v n="$name" '$8 == "bug" && $1 == n && $2 == "-"' "$dir/classified.tsv" | table 50 > "$dir/table"
             else
-              awk -F '\t' -v p="$pkg" -v t="$test" '$8 == "bug" && $2 == p && $3 == t' "$dir/classified.tsv" | table > "$dir/table"
+              awk -F '\t' -v p="$pkg" -v t="$test" '$8 == "bug" && $2 == p && $3 == t' "$dir/classified.tsv" | table 50 > "$dir/table"
             fi
             echo "$(short "$name" "$pkg" "$test") fails in some runs on $REF" > "$issues/bug-$n.title"
             echo bug > "$issues/bug-$n.label"

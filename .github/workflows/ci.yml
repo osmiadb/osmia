@@ -9,9 +9,8 @@ permissions:
   contents: read
 
 # In the test-only build, the names of the tests of test/harness that run the
-# faults with a defect switch match OSMIATEST_HARNESS_DEFECTS. The job
-# harness-defects runs the tests that match it, and the job test runs the
-# other tests of test/harness.
+# faults with a defect switch match OSMIATEST_HARNESS_DEFECTS. The job test
+# runs the other tests of test/harness, and the job harness runs them all.
 env:
   OSMIATEST_HARNESS_DEFECTS: ^TestRunFaults
 
@@ -33,16 +32,15 @@ jobs:
   # that checks the change skips. workflow_dispatch always runs every job so
   # caches.yml can warm all caches on main.
   #
-  # changes also finds out whether the run has the jobs harness-defects and
-  # race-harness. They start server processes of the verification harness
-  # under load and faults, and their results change from run to run by
-  # design. In the merge queue, their failure would stop whichever change is
-  # in the queue, not the change that caused it. So the merge queue does not
-  # run them, and the rounds of explore.yml run their tests on main. A
-  # pull request runs them when it changes a file under test/harness or
-  # .github, or when the changed files are not known. workflow_dispatch runs
-  # them. A file that moves counts as a change of its old path and of its new
-  # path.
+  # changes also finds out whether the run has the job harness. It starts
+  # server processes of the verification harness under load and faults with
+  # new seeds, and its result changes from run to run by design. In the
+  # merge queue, its failure would stop whichever change is in the queue,
+  # not the change that caused it. So the merge queue does not run it, and
+  # the rounds of explore.yml run these tests on main. A pull request runs
+  # it when it changes a file under test/harness or .github, or when the
+  # changed files are not known. workflow_dispatch runs it. A file that
+  # moves counts as a change of its old path and of its new path.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -159,8 +157,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
 
-  # The jobs static, test, harness-defects, scenes, conformance, race, and
-  # race-harness check a change. The job milestone needs them all.
+  # The jobs static, test, scenes, conformance, race, and harness check a
+  # change. The job milestone needs them all.
 
   static:
     needs: [changes]
@@ -369,52 +367,6 @@ jobs:
           path: ${{ runner.temp }}/recovery
           if-no-files-found: ignore
 
-  # harness-defects runs the tests of test/harness that match
-  # OSMIATEST_HARNESS_DEFECTS, in the test-only build without the race
-  # detector. A test that runs the faults with a defect switch starts server
-  # processes with a seeded defect, runs a load with faults, and checks that
-  # the harness reports the defect. It ends at its first run that finds the
-  # defect. The job changes decides whether a run has this job. The part a
-  # runs the tests that match OSMIATEST_HARNESS_DEFECTS_A, and the part b runs
-  # the rest of them, so each test runs in one part. go test has a timeout of
-  # 15 minutes (-timeout 15m), which ends a run that hangs, and leaves room
-  # inside timeout-minutes: 20 for setup.
-  harness-defects:
-    name: test (osmiatest-harness-defects-${{ matrix.part }})
-    needs: [changes]
-    if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.harness == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [a, b]
-    env:
-      OSMIATEST_HARNESS_DEFECTS_A: ^TestRunFaultsReports(ANowThatGoesBack|AReadThatSkipsChecksums|ACommitWithoutAConflictCheck|AUUIDv7ThatGoesBack|ANullInAColumnThatDoesNotAllowNull|AStatementThatRecordsItsFirstTableOnly|ADiskThatKeepsNoFailure)$
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/go
-        with:
-          kind: test-osmiatest
-      - name: Run the tests with a defect switch
-        run: |
-          case "${{ matrix.part }}" in
-            a)
-              go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
-            b)
-              go test -count=1 -shuffle=on -timeout 15m -tags osmiatest -run "$OSMIATEST_HARNESS_DEFECTS" -skip "$OSMIATEST_HARNESS_DEFECTS_A" ./test/harness ;;
-          esac
-        env:
-          CGO_ENABLED: "0"
-          OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
-      - name: Keep the runs of the verification harness that found a violation
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: harness-runs-test-osmiatest-harness-defects-${{ matrix.part }}
-          path: ${{ runner.temp }}/harness
-          if-no-files-found: ignore
-
   # scenes checks the scenes of the short run that need every fixed seed. The
   # jobs osmiatest-harness-other-a and -b each run a part of the fixed seeds,
   # and write the scenes of their part.
@@ -464,7 +416,7 @@ jobs:
   # race runs the tests of the test-only build with the race detector. It
   # leaves out the conformance tests: they build osmia without the race
   # detector, so the race detector would see only the tests. It also leaves
-  # out test/harness, which the job race-harness runs. Each test binary runs
+  # out test/harness, which the job harness runs. Each test binary runs
   # its tests in a random order, and writes "-test.shuffle" with the seed.
   race:
     name: race (rest)
@@ -494,95 +446,95 @@ jobs:
           path: ${{ runner.temp }}/recovery
           if-no-files-found: ignore
 
-  # race-harness runs the tests of test/harness with the race detector, in
-  # seven shards. The job changes decides whether a run has this job. The
-  # shards harness-a and harness-b run every test of the harness except
-  # TestShortRun: harness-a the tests whose names match RACE_HARNESS_A, and
-  # harness-b the others. The shards harness-c through harness-g run
-  # TestShortRun, each on a fifth of the fixed seeds: -short-part=k/5 takes
-  # the seeds whose index is k modulo 5. So each test and each fixed seed
-  # runs in one shard. The checks of the scenes of TestShortRun need every
-  # fixed seed, and the job scenes runs them. The runs with a defect switch,
-  # and the measures of the scale, skip themselves with the race detector.
-  race-harness:
-    name: race (${{ matrix.shard }})
+  # harness runs the tests of test/harness that start processes, in three
+  # runners. Each runner repeats its tests with new seeds through
+  # tools/stress while the next pass fits in a budget of 15 minutes; the
+  # end of the budget is not a failure, and stress stops a pass that makes
+  # no progress. The runner harness-processes runs the tests that start
+  # processes and the tests with a defect switch, in a random order, and
+  # the runner harness-short-new runs lives of the short run, both without
+  # the race detector. The runner harness-short-4 runs lives of the short
+  # run with the race detector. The action .github/actions/part gives the
+  # command lines of these parts, as it does for the rounds of explore.yml.
+  # A pull request reads the caches, and saves none: explore.yml saves the
+  # cache race-harness on main.
+  harness:
+    name: harness (${{ matrix.part }})
     needs: [changes]
     if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.harness == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A limit for a broken tool, not tied to the amount of work.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [harness-a, harness-b, harness-c, harness-d, harness-e, harness-f, harness-g]
-    env:
-      RACE_HARNESS_A: ^Test[A-C]
+        include:
+          - part: harness-processes
+            kind: test-osmiatest
+          - part: harness-short-new
+            kind: test-osmiatest
+          - part: harness-short-4
+            kind: race-harness
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go
         with:
-          kind: race-harness
-      # -timeout 25m leaves room inside timeout-minutes: 30 for setup and
-      # artifact upload. It also makes go test print goroutine stacks on
-      # timeout.
-      - name: Run the tests of the harness with the race detector
-        run: |
-          case "${{ matrix.shard }}" in
-            harness-a)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run "$RACE_HARNESS_A" ./test/harness ;;
-            harness-b)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -skip "^TestShortRun\$|$RACE_HARNESS_A" ./test/harness ;;
-            harness-c)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=0/5 ;;
-            harness-d)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=1/5 ;;
-            harness-e)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=2/5 ;;
-            harness-f)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=3/5 ;;
-            harness-g)
-              go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestShortRun$' ./test/harness -args -short-part=4/5 ;;
-          esac
-        env:
-          OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
-      - name: Keep the runs of the verification harness that found a violation
+          kind: ${{ matrix.kind }}
+          save: "false"
+      - uses: ./.github/actions/part
+        with:
+          name: ${{ matrix.part }}
+          part: ${{ matrix.part }}
+          kind: ${{ matrix.kind }}
+          budget: 15m
+          # One pass of harness-processes took 13 to 15 minutes, and a
+          # runner can be more than twice as slow as another.
+          deadline: 35m
+          artifact: harness-${{ matrix.part }}
+      - name: Keep the output of the tests and the runs that the harness kept
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: harness-runs-race-${{ matrix.shard }}
-          path: ${{ runner.temp }}/harness
+          name: harness-runs-${{ matrix.part }}
+          path: |
+            ${{ runner.temp }}/output.txt
+            ${{ runner.temp }}/results
+            ${{ runner.temp }}/harness
+            ${{ runner.temp }}/recovery
           if-no-files-found: ignore
+          retention-days: 30
 
   # milestone is the check that a pull request needs to merge. It passes when
   # each job that checks the change passed or skipped, as the outputs of the
-  # job changes say. It runs when one of them failed, or did not run, too: a
-  # job that is skipped counts as passed for a pull request.
+  # job changes say: the job harness must pass when the output harness is
+  # true, and must be skipped when it is false. It runs when one of them
+  # failed, or did not run, too: a job that is skipped counts as passed for
+  # a pull request.
   milestone:
     if: ${{ always() }}
-    needs: [changes, static, test, harness-defects, scenes, conformance, race, race-harness]
+    needs: [changes, static, test, scenes, conformance, race, harness]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check that every job of the change passed
         run: |
-          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, harness: $HARNESS, static: $STATIC, test: $TEST, harness-defects: $HARNESS_DEFECTS, scenes: $SCENES, conformance: $CONFORMANCE, race: $RACE, race-harness: $RACE_HARNESS"
+          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, harness: $HARNESS, static: $STATIC, test: $TEST, scenes: $SCENES, conformance: $CONFORMANCE, race: $RACE, harness job: $HARNESS_JOB"
           [ "$CHANGES" = "success" ]
           if [ "$ALREADY_VERIFIED" = "true" ]; then
             [ "$EVENT_NAME" = "merge_group" ]
             [ "$STATIC" = "skipped" ] || [ "$STATIC" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
-            [ "$HARNESS_DEFECTS" = "skipped" ] || [ "$HARNESS_DEFECTS" = "success" ]
             [ "$SCENES" = "skipped" ] || [ "$SCENES" = "success" ]
             [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
             [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
-            [ "$RACE_HARNESS" = "skipped" ] || [ "$RACE_HARNESS" = "success" ]
+            [ "$HARNESS_JOB" = "skipped" ] || [ "$HARNESS_JOB" = "success" ]
           elif [ "$DOCS_ONLY" = "true" ]; then
             [ "$STATIC" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
-            [ "$HARNESS_DEFECTS" = "skipped" ] || [ "$HARNESS_DEFECTS" = "success" ]
             [ "$SCENES" = "skipped" ] || [ "$SCENES" = "success" ]
             [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
             [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
-            [ "$RACE_HARNESS" = "skipped" ] || [ "$RACE_HARNESS" = "success" ]
+            [ "$HARNESS_JOB" = "skipped" ] || [ "$HARNESS_JOB" = "success" ]
           else
             [ "$STATIC" = "success" ]
             [ "$TEST" = "success" ]
@@ -590,11 +542,9 @@ jobs:
             [ "$CONFORMANCE" = "success" ]
             [ "$RACE" = "success" ]
             if [ "$HARNESS" = "true" ]; then
-              [ "$HARNESS_DEFECTS" = "success" ]
-              [ "$RACE_HARNESS" = "success" ]
+              [ "$HARNESS_JOB" = "success" ]
             else
-              [ "$HARNESS_DEFECTS" = "skipped" ]
-              [ "$RACE_HARNESS" = "skipped" ]
+              [ "$HARNESS_JOB" = "skipped" ]
             fi
           fi
         env:
@@ -605,11 +555,10 @@ jobs:
           HARNESS: ${{ needs.changes.outputs.harness }}
           STATIC: ${{ needs.static.result }}
           TEST: ${{ needs.test.result }}
-          HARNESS_DEFECTS: ${{ needs.harness-defects.result }}
           SCENES: ${{ needs.scenes.result }}
           CONFORMANCE: ${{ needs.conformance.result }}
           RACE: ${{ needs.race.result }}
-          RACE_HARNESS: ${{ needs.race-harness.result }}
+          HARNESS_JOB: ${{ needs.harness.result }}
       # Record the verified base and tree in the step name so a merge_group
       # run for the exact same merge result can skip the jobs that check the
       # change.

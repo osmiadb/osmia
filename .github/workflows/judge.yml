@@ -236,10 +236,14 @@ jobs:
           n=0
           while IFS= read -r signature; do
             n=$((n + 1))
+            # At most 50 rows, so that the body of an issue stays within the
+            # limit of GitHub, 65,536 characters.
             {
               echo "| Job | Step that failed |"
               echo "| --- | --- |"
-              awk -F '\t' -v s="$signature" '$1 == s { printf "| %s | %s |\n", $2, $3 }' "$dir/rows.tsv"
+              awk -F '\t' -v s="$signature" '
+                $1 == s && ++n <= 50 { printf "| %s | %s |\n", $2, $3 }
+                END { if (n > 50) printf "\nAnd %d more rows: the run has every job.\n", n - 50 }' "$dir/rows.tsv"
             } > "$dir/table"
             echo "$signature fails in the daily completion run on main" > "$issues/$n.title"
             echo bug > "$issues/$n.label"

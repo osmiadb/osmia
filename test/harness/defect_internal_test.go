@@ -5,6 +5,7 @@ package harness
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -26,6 +27,15 @@ type violationKind struct {
 // ofInvariant returns the kind of the violations of the invariant.
 func ofInvariant(invariant string) violationKind {
 	return violationKind{name: invariant, is: func(v Violation) bool { return v.Invariant == invariant }}
+}
+
+// ofViolation returns the kind of the violations of the invariant whose
+// message holds part, so that a test with a defect names the check that
+// reports it.
+func ofViolation(invariant, part string) violationKind {
+	return violationKind{name: invariant + " that says " + part, is: func(v Violation) bool {
+		return v.Invariant == invariant && strings.Contains(v.Message, part)
+	}}
 }
 
 // defectRun runs a run with the seed s in a new directory under root, with

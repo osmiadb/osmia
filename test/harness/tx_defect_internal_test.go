@@ -1,0 +1,213 @@
+//go:build osmiatest
+
+package harness
+
+import (
+	"context"
+	"math/rand/v2"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
+)
+
+// The defects of the transactions and of the tenants run on a server. The
+// setup of each load creates the tables, and inserts a row at each hot key
+// of txLoad.tables that it creates, a row of each tenant at each hot key of
+// the tables with a tenant column, and the rows of the tables of the rules.
+// The requests after the setup meet the defects that the setup does not
+// meet, one after the other. A read and a write across a commit meet in an
+// interactive transaction, whose client sends the commit between its first
+// statements and the statements that it decides. The last life reads every
+// table.
+
+// straddle returns a Transaction that runs read, then the batch between,
+// and then the insert of its marker, and commits. The batch commits after
+// the read and before the commit of the Transaction, and changes what read
+// returns, so that the Transaction conflicts with it.
+func straddle(p *planner, read Step, between []Step) []txOp {
+	batch := txOp{method: MethodExecuteTx, steps: p.marked(between)}
+	mark := p.marked(nil)
+	return []txOp{{method: MethodTransaction, steps: []Step{read}, between: &batch, decide: func([]StepResult) ([]Step, bool) { return mark, false }}}
+}
+
+// TestRunFaultsReportsACommitWithoutAConflictCheck runs a Transaction on a
+// server with a defect of the commit: the leader checks no conflict on the
+// rows that a transaction read. The Transaction reads a hot row, a batch
+// changes the row, and the Transaction then commits. Its read differs from
+// what its statement gives on the state before its entry, and the history
+// check reports TX-3.
+func TestRunFaultsReportsACommitWithoutAConflictCheck(t *testing.T) {
+	checkDefect(t, "commit_without_conflict_check", ofInvariant("TX-3"), serverScript(func(l txLoad, p *planner) []txOp {
+		name := l.tables[0]
+		return straddle(p, pointRead(name, 0), []Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = ? WHERE k = 0", Params: []Value{p.writer()}}})
+	}))
+}
+
+// TestRunFaultsReportsAStatementThatRecordsItsFirstTableOnly runs a
+// Transaction on a server with a defect of the record of the reads: a
+// statement records the reads of the rows of only the first table whose
+// rows it reads. The statement of the Transaction reads the rows of
+// ncTable whose link names a row of npTable with c = 0, which reads both
+// tables. A batch then changes c of a row of npTable, and the Transaction
+// commits. Its read differs from what its statement gives on the state
+// before its entry, and the history check reports TX-3.
+func TestRunFaultsReportsAStatementThatRecordsItsFirstTableOnly(t *testing.T) {
+	checkDefect(t, "statement_records_first_table_only", ofInvariant("TX-3"), serverScript(func(_ txLoad, p *planner) []txOp {
+		read := Step{SQL: "SELECT c.id, c.w FROM " + ncTable + " AS c WHERE c.p IN (SELECT x.id FROM " + npTable + " AS x WHERE x.c = 0)"}
+		return straddle(p, read, []Step{{SQL: "UPDATE " + ncTable + " SET w = ? WHERE id = 0", Params: []Value{p.writer()}}})
+	}))
+}
+
+// TestRunFaultsReportsASnapshotThatMissesTheLastCommit runs a batch and a
+// Query of a tenant on a server with a defect of the snapshots: a batch
+// that does not run alone, or a query, reads the view of the state of the
+// snapshot before it, which can miss the last commit. The batch changes the
+// row of the tenant at a hot key, and the Query, which starts after the
+// batch committed, reads the view of the snapshot of the batch on the Data
+// Shard of the tenant, without its change. The history check reports TX-4.
+func TestRunFaultsReportsASnapshotThatMissesTheLastCommit(t *testing.T) {
+	checkDefect(t, "snapshot_misses_last_commit", ofInvariant("TX-4"), serverScript(func(l txLoad, p *planner) []txOp {
+		tn, name := l.tenants[0], l.tenantTables[0]
+		return []txOp{
+			{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = ? WHERE k = 0", Params: []Value{p.writer()}}})},
+			{method: MethodQuery, tenant: tn, steps: []Step{pointRead(name, 0)}},
+		}
+	}))
+}
+
+// TestRunFaultsReportsANullInAColumnThatDoesNotAllowNull runs a batch on a
+// server with a defect of the writes of rows: a statement writes NULL into
+// a column that does not allow NULL. The batch sets the amount of a hot row
+// to NULL, and the server commits it. The state check reports TX-5 for the
+// entry and for the row in the state.
+func TestRunFaultsReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
+	checkDefect(t, "null_in_not_null_column", ofInvariant("TX-5"), serverScript(func(l txLoad, p *planner) []txOp {
+		name := l.tables[0]
+		return []txOp{{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "UPDATE " + name + " SET n = ?, w = ? WHERE k = 0", Params: []Value{NullValue(), p.writer()}}})}}
+	}))
+}
+
+// TestRunFaultsReportsAnEntryThatAnUpdateKeeps runs a batch on a server
+// with a defect of the entries: an UPDATE that changes the values of the
+// columns of an index keeps the entry of the old values of the row. The
+// batch changes the indexed column c of a row of npTable, so the state
+// check reports TX-5 for an entry that no row gives.
+func TestRunFaultsReportsAnEntryThatAnUpdateKeeps(t *testing.T) {
+	checkDefect(t, "entry_kept_on_update", ofInvariant("TX-5"), serverScript(func(_ txLoad, p *planner) []txOp {
+		return []txOp{{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "UPDATE " + npTable + " SET c = 1, w = ? WHERE id = 0", Params: []Value{p.writer()}}})}}
+	}))
+}
+
+// TestRunFaultsReportsAStatementThatIgnoresItsTenant runs a Query with a
+// tenant ID on a server with a defect of the statements: the tables of a
+// statement of a transaction with a tenant ID do not get the tenant ID. A
+// batch of another tenant of the Data Shard of the first tenant of the load
+// (appendLoad.tenants) first inserts a row into a table with a tenant
+// column. The Query of the first tenant then reads that row too, and the
+// history check reports TN-1.
+func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
+	checkDefect(t, "statement_ignores_tenant", ofInvariant("TN-1"), serverScript(func(l txLoad, p *planner) []txOp {
+		name, other := l.tenantTables[0], newAppendLoad(l.tenants).tenants[0]
+		insert := Step{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES (?, ?, NULL, ?)", Params: []Value{Int64Value(uniqueKeys), p.writer(), Int64Value(startAmount)}}
+		return []txOp{
+			{method: MethodExecuteTx, tenant: other, steps: p.markedIn(other, []Step{insert})},
+			{method: MethodQuery, tenant: l.tenants[0], steps: []Step{selectAll(name)}},
+		}
+	}))
+}
+
+// purgeFirstTenant is the script of a PURGE TENANT of the first tenant of
+// the load, with its tenant ID, whose rows and events the setup wrote.
+func purgeFirstTenant(l txLoad, p *planner) []txOp {
+	tn := l.tenants[0]
+	return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tn)}}})}}
+}
+
+// TestRunFaultsReportsAPurgeThatKeepsRowsOfLaterTables runs a PURGE TENANT
+// on a server with a defect: it removes the rows of the tenant only from
+// the first table with a tenant column. The setup inserts rows of each
+// tenant into the tables with a tenant column, the read of every table in
+// the last life returns the rows of the tenant in the later tables, and
+// the history check reports TN-2.
+func TestRunFaultsReportsAPurgeThatKeepsRowsOfLaterTables(t *testing.T) {
+	checkDefect(t, "purge_keeps_later_tables", ofInvariant("TN-2"), serverScript(purgeFirstTenant))
+}
+
+// TestRunFaultsReportsARecordOfAKeyThatTheLeaderIgnores runs a batch with
+// an idempotency key twice on a server, with a defect of the idempotency
+// keys: the leader takes each record of a key for an expired one. The
+// second send, after the answer of the first, runs the batch again, which
+// fails on its marker, and the history check reports TX-6.
+func TestRunFaultsReportsARecordOfAKeyThatTheLeaderIgnores(t *testing.T) {
+	checkDefect(t, "idempotency_record_ignored", ofInvariant("TX-6"), serverScript(func(l txLoad, p *planner) []txOp {
+		name := l.tables[0]
+		steps := p.marked([]Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = ? WHERE k = 0", Params: []Value{p.writer()}}})
+		op := txOp{method: MethodExecuteTx, steps: steps, key: "key-defect", ttlSeconds: longTTLSeconds}
+		return []txOp{op, op}
+	}))
+}
+
+// TestRunFaultsReportsATenantRoutedToWrongShard runs a setup on a server
+// with a defect of the routing: the requests of a tenant go to the next
+// Data Shard. The setup writes the rows of each tenant, and the check of
+// the placement of the rows reports SH-1.
+func TestRunFaultsReportsATenantRoutedToWrongShard(t *testing.T) {
+	checkDefect(t, "route_tenant_to_wrong_shard", ofInvariant("SH-1"), serverScript(setupOnly))
+}
+
+// TestRunFaultsReportsIgnoredMinCatalogVersion runs the changes of the
+// definitions on a server with a defect of the routing: a request with
+// x-osmia-min-catalog-version does not wait for the sync of that version
+// to its shards. The requests of the worker of the changes carry the
+// version of the change before them, and the check of the sync of the
+// catalog reports SH-3.
+func TestRunFaultsReportsIgnoredMinCatalogVersion(t *testing.T) {
+	checkDefect(t, "ignore_min_catalog_version", ofInvariant("SH-3"), serverScript(alterWorker))
+}
+
+// clockBack returns the run of a defect of the clock on a server: its life
+// with the load runs the setup of the load and a batch that inserts values
+// of uuidv7() and NOW(), and its second life starts with the clock of the
+// operating system, as the server reads it, stopped an hour before the
+// start of the run, and reads every table, with the Query of uuidv7() and
+// NOW().
+func clockBack(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
+	at := clock.Real{}.Now().Add(-time.Hour)
+	lives := []serverLife{{load: true, small: true}, {small: true, clockAt: at}}
+	return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects, script: func(_ txLoad, p *planner) []txOp {
+		insert := p.idInsert(rand.New(rand.NewPCG(0, 0)), 0)
+		return []txOp{{method: MethodExecuteTx, steps: p.marked([]Step{insert})}}
+	}})
+}
+
+// TestRunFaultsReportsALeaderTimeThatGoesBack runs a server whose clock
+// goes back an hour between two lives, with a defect of the leader clock:
+// the leader time goes back with the clock under it. The leader times of
+// the entries of the second life go back, and the harness reports TX-7.
+func TestRunFaultsReportsALeaderTimeThatGoesBack(t *testing.T) {
+	checkDefect(t, "leader_time_goes_back", ofInvariant("TX-7"), clockBack)
+}
+
+// TestRunFaultsReportsANowThatGoesBack runs a server whose clock goes back
+// an hour between two lives, with a defect of NOW(): NOW() takes the time
+// of the clock of the operating system, as the server reads it, and not
+// the transaction time. The leader time does not go back, so the second
+// life runs, and its Query of NOW() gets a time before the NOW() and the
+// commit of the batch of the first life. The history check reports TX-7.
+func TestRunFaultsReportsANowThatGoesBack(t *testing.T) {
+	checkDefect(t, "now_goes_back", ofViolation("TX-7", "NOW()"), clockBack)
+}
+
+// TestRunFaultsReportsAUUIDv7ThatGoesBack runs a server whose clock goes
+// back an hour between two lives, with a defect of uuidv7(): a UUID takes
+// the millisecond of the clock under the leader, with a random counter. The
+// Query of uuidv7() of the second life gets a UUID less than that of the
+// values of the batch of the first life, and the history check reports
+// that the values of uuidv7() do not grow in the order of their generation.
+func TestRunFaultsReportsAUUIDv7ThatGoesBack(t *testing.T) {
+	checkDefect(t, "uuidv7_goes_back", violationKind{name: "the order of uuidv7()", is: func(v Violation) bool {
+		return v.Check == CheckNameHistory && strings.Contains(v.Message, "the values of uuidv7() grow in the order of their generation")
+	}}, clockBack)
+}

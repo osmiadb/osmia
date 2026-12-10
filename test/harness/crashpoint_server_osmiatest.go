@@ -441,7 +441,10 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 	err = runTxWorkers(ctx, addr, 0, plan.workers, rec)
 	if err == nil && smallThresholds {
 		var cerr error
-		cMarks, cerr = driveCompactStreamConsumerMarked(ctx, addr, 0, driver+1, rec)
+		// The crash points are at the operations of the disk that the load
+		// made, whether a compaction ran or not, so the scenario goes on
+		// when the drive is stuck.
+		cMarks, _, cerr = driveCompactStreamConsumerMarked(ctx, addr, 0, driver+1, rec)
 		if cerr != nil {
 			err = cerr
 		}

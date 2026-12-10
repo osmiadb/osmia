@@ -38,7 +38,7 @@ jobs:
   # under load and faults, and their results change from run to run by
   # design. In the merge queue, their failure would stop whichever change is
   # in the queue, not the change that caused it. So the merge queue does not
-  # run them, and the stress runs of stress.yml run their tests on main. A
+  # run them, and the rounds of explore.yml run their tests on main. A
   # pull request runs them when it changes a file under test/harness or
   # .github, or when the changed files are not known. workflow_dispatch runs
   # them. A file that moves counts as a change of its old path and of its new

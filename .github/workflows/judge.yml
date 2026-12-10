@@ -99,6 +99,7 @@ jobs:
     # slowest part takes about 12 minutes, well under -timeout 20m.
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     env:

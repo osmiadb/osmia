@@ -3,7 +3,9 @@ package harness
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/rand/v2"
 	"os"
@@ -13,8 +15,10 @@ import (
 	"syscall"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
 // The scenes of the faults of the Stream Store on a server.
@@ -198,17 +202,131 @@ type consumeMark struct {
 	done   int
 }
 
-// driveCompactStreamConsumer attaches to c_work via Consume, delivers 3 events
-// one credit at a time, ACKs the first 2 so segment 0 drops below 50% live
-// (records=3, live=1), and leaves the 3rd delivery unacked in-flight. Every
-// delivery and settlement is recorded in rec. If the server disconnects or
-// stops mid-way (e.g. under a fault), it returns nil so the caller checks stop.
-func driveCompactStreamConsumer(ctx context.Context, addr string, life, w int, rec *recorder) error {
-	_, err := driveCompactStreamConsumerMarked(ctx, addr, life, w, rec)
-	return err
+// compactAcks is the number of the events of the first segment of
+// cwWorkStream that the drive of a compaction acknowledges. The segment holds
+// three events, and a segment fewer than half of whose records are live is
+// compactable.
+const compactAcks = 2
+
+// driveCompactStreamConsumer attaches to c_work via Consume, takes its
+// deliveries one credit at a time, and ACKs them until compactAcks ACKs
+// succeeded, so that segment 0 drops below 50% live (records=3, live=1). Then
+// it leaves the next delivery unacked in-flight. An ACK that the server
+// refuses, as it refuses the ACK of a delivery whose ack_wait passed, deletes
+// no event, and the event comes again. Every delivery and settlement is
+// recorded in rec. If the server disconnects or stops mid-way (e.g. under a
+// fault), it returns nil so the caller checks stop.
+//
+// It reports stuck when c_work has no event to deliver before compactAcks
+// ACKs succeeded. Then no segment of cwWorkStream becomes compactable.
+func driveCompactStreamConsumer(ctx context.Context, addr string, life, w int, rec *recorder) (stuck bool, _ error) {
+	_, stuck, err := driveCompactStreamConsumerMarked(ctx, addr, life, w, rec)
+	return stuck, err
 }
 
-func driveCompactStreamConsumerMarked(ctx context.Context, addr string, life, w int, rec *recorder) ([]consumeMark, error) {
+func driveCompactStreamConsumerMarked(ctx context.Context, addr string, life, w int, rec *recorder) ([]consumeMark, bool, error) {
+	client, err := newServerClient(addr, EntryGRPC)
+	if err != nil {
+		return nil, false, err
+	}
+	defer client.close()
+
+	consumeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := client.db.Consume(consumeCtx)
+	if err != nil {
+		return nil, false, nil
+	}
+	return driveCompact(ctx, &compactConsume{client: client, stream: stream, cancel: cancel}, life, w, rec)
+}
+
+// compactSide is the server of the drive of a compaction: a stream of
+// Consume of c_work, and the requests that the drive sends beside it.
+type compactSide interface {
+	// waiting reports whether c_work has an event that waits for a delivery
+	// or is in process. While it has none, no delivery comes. Its error
+	// wraps errNoAnswer when the server gave no answer.
+	waiting(ctx context.Context) (bool, error)
+	send(req *osmiav1.ConsumeRequest) error
+	receive() (*osmiav1.ConsumeResponse, error)
+	settle(ctx context.Context, req *osmiav1.SettleRequest) (*osmiav1.SettleResponse, error)
+	// close ends the stream of Consume.
+	close()
+}
+
+// compactConsume is the compactSide of a server.
+type compactConsume struct {
+	client *serverClient
+	stream osmiav1connect.DatabaseServiceConsumeClientStream
+	cancel context.CancelFunc
+}
+
+// compactWaitingSQL counts the Consumers c_work that have an event that waits
+// for a delivery or is in process.
+const compactWaitingSQL = "SELECT count(*) FROM system.consumers WHERE consumer_name = '" + cwWorkName + "' AND (lag_count > 0 OR inflight_count > 0)"
+
+// errNoAnswer is the error of a request of the drive of a compaction to which
+// the server gave no answer, or an error that a server that stops gives.
+var errNoAnswer = errors.New("the server gave no answer")
+
+func (c *compactConsume) waiting(ctx context.Context) (bool, error) {
+	rows, err := c.query(ctx, compactWaitingSQL)
+	if err != nil {
+		o, _, reason, oerr := outcomeOf(err)
+		if oerr == nil && (o == Unknown || reason == reasons.LeaderUnavailable.Reason()) {
+			return false, fmt.Errorf("%w: %w", errNoAnswer, err)
+		}
+		return false, fmt.Errorf("count the Consumers %s that have an event to deliver: %w", cwWorkName, errors.Join(err, oerr))
+	}
+	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
+		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver has %d rows, want one row of one value", cwWorkName, len(rows))
+	}
+	n, err := valueOfProto(rows[0].GetValues()[0])
+	if err != nil {
+		return false, err
+	}
+	if n.Int64 == nil {
+		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver is not an INT64", cwWorkName)
+	}
+	return *n.Int64 > 0, nil
+}
+
+// query sends the Query sql, and returns its rows.
+func (c *compactConsume) query(ctx context.Context, sql string) (_ []*osmiav1.Row, err error) {
+	in, err := c.client.db.Query(ctx, &osmiav1.QueryRequest{Sql: sql})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, in.Close()) }()
+	var rows []*osmiav1.Row
+	for {
+		part, err := in.Receive()
+		if errors.Is(err, io.EOF) {
+			return rows, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, part.GetRows()...)
+	}
+}
+
+func (c *compactConsume) send(req *osmiav1.ConsumeRequest) error { return c.stream.Send(req) }
+
+func (c *compactConsume) receive() (*osmiav1.ConsumeResponse, error) { return c.stream.Receive() }
+
+func (c *compactConsume) settle(ctx context.Context, req *osmiav1.SettleRequest) (*osmiav1.SettleResponse, error) {
+	return c.client.db.Settle(ctx, req)
+}
+
+func (c *compactConsume) close() {
+	c.cancel()
+	_ = c.stream.Close()
+}
+
+// driveCompact runs the drive of a compaction of driveCompactStreamConsumer
+// on side, and returns the marks of its records, and whether it is stuck.
+func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recorder) (_ []consumeMark, stuck bool, _ error) {
 	markNow := func() int {
 		if rec.mark == nil {
 			return 0
@@ -217,30 +335,32 @@ func driveCompactStreamConsumerMarked(ctx context.Context, addr string, life, w 
 		defer rec.mu.Unlock()
 		return rec.mark()
 	}
-	client, err := newServerClient(addr, EntryGRPC)
-	if err != nil {
-		return nil, err
-	}
-	defer client.close()
-
-	consumeCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stream, err := client.db.Consume(consumeCtx)
-	if err != nil {
-		return nil, nil
-	}
 	initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: cwWorkName}}}
-	if err := stream.Send(initReq); err != nil {
-		return nil, nil
+	if err := side.send(initReq); err != nil {
+		return nil, false, nil
 	}
-	if err := stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}); err != nil {
-		return nil, nil
+	credit := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}
+	if err := side.send(credit); err != nil {
+		return nil, false, nil
 	}
 	var marks []consumeMark
-	unsettled := 0
-	for i := range 3 {
+	acked, unsettled := 0, 0
+	for {
+		// A request without an answer tells that the server ended, as a
+		// stream that ends does.
+		more, err := side.waiting(ctx)
+		if errors.Is(err, errNoAnswer) {
+			break
+		}
+		if err != nil {
+			return marks, false, err
+		}
+		if !more {
+			stuck = acked < compactAcks
+			break
+		}
 		inv := markNow()
-		res, rerr := stream.Receive()
+		res, rerr := side.receive()
 		if rerr != nil {
 			break
 		}
@@ -253,48 +373,50 @@ func driveCompactStreamConsumerMarked(ctx context.Context, addr string, life, w 
 		}
 		rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeDelivery, Consumer: cwWorkName, Conn: 1, Delivery: d})
 		marks = append(marks, consumeMark{invoke: inv, done: done})
-		if i < 2 {
-			actions := []Settlement{{Receipt: msg.GetReceipt(), Action: SettleAck}}
-			in, perr := protoSettleActions(actions)
-			if perr != nil {
-				return marks, perr
-			}
-			srec := &SettleRecord{Invoked: rec.position(), Actions: actions}
-			sInv := markNow()
-			out, serr := client.db.Settle(ctx, &osmiav1.SettleRequest{Actions: in})
-			sDone := markNow()
-			o, _, reason, oerr := outcomeOf(serr)
-			if oerr != nil {
-				return marks, fmt.Errorf("worker %d: compact stream Settle: %w", w, oerr)
-			}
-			srec.Outcome, srec.Reason = o, reason
-			if serr != nil {
-				srec.Error = serr.Error()
-			}
-			if o == OK {
-				for _, r := range out.GetResults() {
-					srec.Reasons = append(srec.Reasons, r.GetErrorReason())
-				}
-			}
-			rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeSettle, Consumer: cwWorkName, Settle: srec})
-			marks = append(marks, consumeMark{invoke: sInv, done: sDone})
-			if o != OK {
-				unsettled++
-				break
-			}
-			if err := stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}); err != nil {
-				break
-			}
-		} else {
+		if acked == compactAcks {
 			unsettled++
+			break
+		}
+		actions := []Settlement{{Receipt: msg.GetReceipt(), Action: SettleAck}}
+		in, perr := protoSettleActions(actions)
+		if perr != nil {
+			return marks, false, perr
+		}
+		srec := &SettleRecord{Invoked: rec.position(), Actions: actions}
+		sInv := markNow()
+		out, serr := side.settle(ctx, &osmiav1.SettleRequest{Actions: in})
+		sDone := markNow()
+		o, _, reason, oerr := outcomeOf(serr)
+		if oerr != nil {
+			return marks, false, fmt.Errorf("worker %d: compact stream Settle: %w", w, oerr)
+		}
+		srec.Outcome, srec.Reason = o, reason
+		if serr != nil {
+			srec.Error = serr.Error()
+		}
+		if o == OK {
+			for _, r := range out.GetResults() {
+				srec.Reasons = append(srec.Reasons, r.GetErrorReason())
+			}
+		}
+		rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeSettle, Consumer: cwWorkName, Settle: srec})
+		marks = append(marks, consumeMark{invoke: sInv, done: sDone})
+		if o != OK {
+			unsettled++
+			break
+		}
+		if len(srec.Reasons) == 1 && srec.Reasons[0] == "" {
+			acked++
+		}
+		if err := side.send(credit); err != nil {
+			break
 		}
 	}
-	cancel()
-	_ = stream.Close()
+	side.close()
 	discMark := markNow()
 	rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeDisconnect, Consumer: cwWorkName, Conn: 1, Unsettled: unsettled})
 	marks = append(marks, consumeMark{invoke: discMark, done: discMark})
-	return marks, nil
+	return marks, stuck, nil
 }
 
 // planServerStreamWrite returns the lives of a run with a foreground write or

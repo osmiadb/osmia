@@ -858,8 +858,19 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		}
 	}
 	if life.compactStream && !l.exited(p) {
-		if err := driveCompactStreamConsumer(ctx, p.addr, 0, l.driver()+1, l.rec); err != nil {
+		stuck, err := driveCompactStreamConsumer(ctx, p.addr, 0, l.driver()+1, l.rec)
+		if err != nil {
 			return 0, err
+		}
+		if stuck {
+			// No segment of the Stream Store becomes compactable, so the
+			// fault of the life cannot land. A defect switch can make the
+			// server lose the events of the Consumer, and the checks of the
+			// run report what the defect broke.
+			if len(l.run.defects) == 0 {
+				return 0, fmt.Errorf("the Consumer %s has no event to deliver before %d ACKs succeeded, so no segment of the Stream %s becomes compactable, and the fault of the life cannot land", cwWorkName, compactAcks, cwWorkStream)
+			}
+			fault = false
 		}
 		if !l.exited(p) {
 			if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{streamCompactCheckpointOp(0)}, l.rec); err != nil {

@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// processesFlag is the flag -processes of the test binary. The harness
+// processesFlag holds the flag -processes of the test binary. The harness
 // starts a child process or a server process only when it is set.
 var processesFlag = flag.Bool("processes", false, "let the harness start child processes and server processes; without it, the tests that start processes skip")
 

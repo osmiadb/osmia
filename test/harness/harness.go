@@ -1,4 +1,4 @@
-// Package harness is the verification harness. It runs a load that a seed
+// Package harness is the verification harness (check of the job harness). It runs a load that a seed
 // decides against the DB, records the history of the operations and their
 // responses, and checks the invariants on the history, on the committed
 // entries, and on the state.

@@ -235,5 +235,5 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 * `receipt` と `fence_token` は、秘密として扱う。持っていれば、決着や `CANCEL`・`EXTEND`、または Fence 中のテナントへの操作に使えるためである。
 * DML と問い合わせの文は、ログに書かない。リテラルにデータの値が入るためである。
 * この規則は、`debug` を含むすべてのレベルに当てはめる。`debug` のログも、不具合の報告に貼られて外へ出るためである。
-* エラーとログを組み立てる呼び出しがこの規則に従うことは、CI の静的解析で確かめる（[実装言語と最初の公式 SDK](architecture.ja.md#実装言語と最初の公式-sdk)）。
+* エラーとログを組み立てる呼び出しがこの規則に従うことは、静的解析で確かめる（[実装言語と最初の公式 SDK](architecture.ja.md#実装言語と最初の公式-sdk)）。
 * **広く定着した形との違い（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)）：** PostgreSQL や CockroachDB は、一意制約の違反のエラーに、衝突したキーの値を含める。OsmiaDB は含めない。エラーの文面は、アプリのログや利用者の画面にそのまま出ることが多く、そこに個人のデータが残るのを、既定で防ぐためである。どの制約に違反したかは、`metadata` で分かる。

@@ -251,7 +251,7 @@ VERIFICATION_TEXT = {
     "en": {
         "title": "Verification Pipeline & Oracles",
         "leg_c": "Guards & fault injection",
-        "leg_s": "Oracles & scheduled runs",
+        "leg_s": "Oracles & exploration",
         "s1_t": "1. Single-Source Codegen & Compile-Time Guards",
         "s1_r": "defs/ · proto/ · tools/*",
         "g1_t": "defgen",
@@ -279,13 +279,13 @@ VERIFICATION_TEXT = {
         "o3": "Index, tenant & log invariants",
         "b1_t": "5. Deliberate Defect Injection (defect_test)",
         "b1_s": "Plants State Machine bugs to prove the oracles fail",
-        "b2_t": "6. Scheduled Stress & Fuzzing (stress · fuzz)",
-        "b2_s": "Fresh race seeds 4×/day · Daily fuzzing · Auto-files bug issues",
+        "b2_t": "6. Stress Testing & Fuzzing",
+        "b2_s": "Fresh seeds and fuzz inputs search for new failures",
     },
     "ja": {
         "title": "多層検証パイプラインと照合オラクル",
         "leg_c": "構造検査・障害注入",
-        "leg_s": "独立オラクル・定期実行",
+        "leg_s": "独立オラクル・探索",
         "s1_t": "1. 単一正本コード生成とビルド時の構造検査",
         "s1_r": "defs/ · proto/ · tools/*",
         "g1_t": "defgen",
@@ -313,8 +313,8 @@ VERIFICATION_TEXT = {
         "o3": "索引・テナント隔離・出力不変条件",
         "b1_t": "5. 故意の欠陥注入によるオラクル検証 (defect_test)",
         "b1_s": "State Machine に欠陥を仕込み、オラクルが見抜くことを検証",
-        "b2_t": "6. 定期ストレステストと並列ファジング (stress · fuzz)",
-        "b2_s": "1 日 4 回の新 seed 実行と日次ファジングで失敗時に自動起票",
+        "b2_t": "6. ストレステストと並列ファジング",
+        "b2_s": "新しい種とファズ入力で、未知の失敗を探す",
     },
 }
 

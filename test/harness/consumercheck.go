@@ -301,6 +301,22 @@ type consumerChecker struct {
 	// SEEK gives and that did not wait for a delivery or come into process
 	// since.
 	owed map[cgroup]*seekOwed
+	// dlqCounts holds the REDRIVEs and the deletes from a DLQ of the
+	// committed entries, with the number of the events that each took, for
+	// checkDLQCounts.
+	dlqCounts []dlqCount
+}
+
+// dlqCount is the REDRIVE or the delete from a DLQ what, statement step of
+// the batch of operation op, whose committed entry at lsn took moved events
+// from the DLQ of the tenant of group.
+type dlqCount struct {
+	lsn   logentry.LSN
+	op    int
+	step  int
+	what  string
+	group cgroup
+	moved int
 }
 
 // seekOwed is the events that the SEEK seek gives, by their event IDs: the
@@ -1390,11 +1406,11 @@ func (c *txChecker) checkDLQOverlap(lsn logentry.LSN, s *cshard, before map[ceve
 // counts SceneRedriveWhileDelivering. fromDLQ holds the events of each
 // tenant that left the DLQ in the entry: back to waiting for a REDRIVE, and
 // out of the state for a delete. Each statement moves as many events as its
-// result counts, and when the checks follow its selection (dlqSel), the
-// events that it selects: no event that it does not select, and, up to its
-// LIMIT, the oldest that it selects, by dead_lettered_at and event ID. A
-// REDRIVE also puts its events after each event of the tenant that waited
-// before it (EV-6).
+// result counts, which checkDLQCounts checks, and when the checks follow its
+// selection (dlqSel), the events that it selects: no event that it does not
+// select, and, up to its LIMIT, the oldest that it selects, by
+// dead_lettered_at and event ID. A REDRIVE also puts its events after each
+// event of the tenant that waited before it (EV-6).
 func (c *txChecker) checkDLQStatements(lsn logentry.LSN, i int, s *cshard, stmts entryDLQStmts, fromDLQ map[cgroup][]cval) {
 	cc := c.consumers
 	for _, kind := range []struct {
@@ -1417,11 +1433,7 @@ func (c *txChecker) checkDLQStatements(lsn logentry.LSN, i int, s *cshard, stmts
 			}
 			name := cc.consumerName(d.group.consumer)
 			at := fmt.Sprintf("the committed entry at LSN %d of the %s of the Consumer %s of operation %d %s", lsn, kind.what, name, c.ops[i].ID, describeGroupTenant(d.group))
-			if op := c.ops[i]; op.Outcome == OK && op.Response != nil && !op.Response.Replayed && d.step < len(op.Response.Results) {
-				if n := op.Response.Results[d.step].Count; n != uint64(len(moved)) {
-					c.add("TX-3", "%s takes %d events from the DLQ, and the statement returned the count %d", at, len(moved), n)
-				}
-			}
+			cc.dlqCounts = append(cc.dlqCounts, dlqCount{lsn: lsn, op: i, step: d.step, what: kind.what, group: d.group, moved: len(moved)})
 			if kind.what == "REDRIVE" {
 				c.checkRedrivePlaces(s, d.group, moved, at)
 				if len(moved) > 0 && c.consumerDelivering(s, d.group.consumer) {
@@ -1431,6 +1443,27 @@ func (c *txChecker) checkDLQStatements(lsn logentry.LSN, i int, s *cshard, stmts
 			if d.sel.known {
 				c.checkDLQSelection(s, d, moved, at)
 			}
+		}
+	}
+}
+
+// checkDLQCounts checks that each REDRIVE and each delete from a DLQ of
+// dlqCounts returned the count of the events that its committed entry took
+// from the DLQ, in the results of the send that made the commit
+// (commitResults). The sends of an idempotency key that committed again
+// after PURGE TENANT or the expiry of its record share the marker, so the
+// check runs after assignMultiCommitOps gave each commit its send. It
+// leaves out a commit whose send the history does not tell, and a send
+// without results of its own.
+func (c *txChecker) checkDLQCounts() {
+	cc := c.consumers
+	for _, d := range cc.dlqCounts {
+		i, got, ok := c.commitResults(d.lsn, d.op)
+		if !ok || d.step >= len(got) {
+			continue
+		}
+		if n := got[d.step].Count; n != uint64(d.moved) {
+			c.add("TX-3", "the committed entry at LSN %d of the %s of the Consumer %s of operation %d %s takes %d events from the DLQ, and the statement returned the count %d", d.lsn, d.what, cc.consumerName(d.group.consumer), c.ops[i].ID, describeGroupTenant(d.group), d.moved, n)
 		}
 	}
 }
@@ -1890,12 +1923,14 @@ func (c *txChecker) checkPurge(lsn logentry.LSN, i int, shard string, writes map
 }
 
 // checkConsumerEnds runs the checks of the Consumers that need every
-// commit: each delivery that a worker got is a delivery that a committed
-// entry started, each action of Settle that succeeded settled its delivery,
-// and the tables of the effects hold at most one row of each event of each
-// Consumer.
+// commit: each REDRIVE and each delete from a DLQ returned the count of the
+// events that it took, each delivery that a worker got is a delivery that a
+// committed entry started, each action of Settle that succeeded settled its
+// delivery, and the tables of the effects hold at most one row of each event
+// of each Consumer.
 func (c *txChecker) checkConsumerEnds() {
 	cc := c.consumers
+	c.checkDLQCounts()
 	c.checkDeliveries()
 	c.checkSeeksGave()
 	effects := map[[2]string]int{}

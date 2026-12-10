@@ -785,28 +785,30 @@ func results(op Op) []StepResult {
 	return op.Response.Results
 }
 
+// commitResults returns the send that made the commit at lsn of the marker
+// of operation op, and the results of its statements: those of op, or for a
+// key, those of entryResults, or for a key that committed more than once,
+// those of the send that assignMultiCommitOps gave the commit. It returns
+// false when the history does not tell which send of such a key made the
+// commit. It runs after assignMultiCommitOps.
+func (c *txChecker) commitResults(lsn logentry.LSN, op int) (int, []StepResult, bool) {
+	switch {
+	case c.group[op] < 0:
+		return op, results(c.ops[op]), true
+	case len(c.committed[op]) == 1:
+		return op, c.entryResults(op), true
+	case !c.multiAssigned[lsn]:
+		return 0, nil, false
+	}
+	i := c.commitOp[lsn]
+	return i, results(c.ops[i]), true
+}
+
 // checkEntryReads compares each recorded model read result from checkEntry
 // against the client response of the operation matched to that commit.
 func (c *txChecker) checkEntryReads() {
-	resolveOp := func(lsn logentry.LSN, op int) (int, []StepResult, bool) {
-		opIdx := op
-		var got []StepResult
-		switch {
-		case c.group[op] < 0:
-			got = results(c.ops[op])
-		case len(c.committed[op]) == 1:
-			got = c.entryResults(op)
-		default:
-			if !c.multiAssigned[lsn] {
-				return 0, nil, false
-			}
-			opIdx = c.commitOp[lsn]
-			got = results(c.ops[opIdx])
-		}
-		return opIdx, got, true
-	}
 	for _, rc := range c.entryReads {
-		opIdx, got, ok := resolveOp(rc.lsn, rc.op)
+		opIdx, got, ok := c.commitResults(rc.lsn, rc.op)
 		if !ok || rc.step >= len(got) {
 			continue
 		}
@@ -816,7 +818,7 @@ func (c *txChecker) checkEntryReads() {
 	}
 	stepBoundsByLSN := map[logentry.LSN]map[string]pageBoundary{}
 	for _, pc := range c.entryPages {
-		opIdx, got, ok := resolveOp(pc.lsn, pc.op)
+		opIdx, got, ok := c.commitResults(pc.lsn, pc.op)
 		if !ok || pc.step >= len(got) {
 			continue
 		}

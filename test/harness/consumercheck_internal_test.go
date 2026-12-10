@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // The tests of the checks of the Consumers give the checks committed entries
@@ -42,21 +41,25 @@ func newConsumerHistory(t *testing.T, ops ...Op) *consumerHistory {
 	c := &txChecker{
 		ops: ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{}, shardOf: map[logentry.LSN]string{},
 		leaderTime: map[logentry.LSN]time.Time{}, streams: newStreamChecker(), consumers: newConsumerChecker(), scenes: Scenes{},
+		byMarker: map[int64]int{}, marker: make([]int64, len(ops)), multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 	}
-	for _, op := range ops {
-		var stmts []syntax.Statement
-		for _, s := range op.Request.Steps {
-			p, err := syntax.Parse(s.SQL)
-			if err != nil {
-				t.Fatal(err)
-			}
-			stmts = append(stmts, p.Statement)
-		}
-		c.statements = append(c.statements, stmts)
+	if err := c.readRequests(); err != nil {
+		t.Fatal(err)
 	}
 	c.consumers.defs[testConsumer] = testConsumerDef()
 	c.consumers.names[testConsumer] = "c_test"
 	return &consumerHistory{t: t, c: c, now: 10e6}
+}
+
+// addOp adds the operation op to the history, after the entries that it
+// has, and reads the requests of the history again.
+func (h *consumerHistory) addOp(op Op) {
+	h.t.Helper()
+	h.c.ops = append(h.c.ops, op)
+	h.c.byMarker, h.c.marker, h.c.groups = map[int64]int{}, make([]int64, len(h.c.ops)), nil
+	if err := h.c.readRequests(); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 // settled records an action of Settle that succeeded on the delivery of
@@ -68,7 +71,9 @@ func (h *consumerHistory) settled(receipt, action string) {
 }
 
 // entry applies a committed entry of the batch of operation op, or of no
-// batch for -1, with the mutations of the state of the Consumer muts.
+// batch for -1, with the mutations of the state of the Consumer muts. The
+// entry of a batch with an idempotency key is a commit of each send of the
+// key, as apply makes it.
 func (h *consumerHistory) entry(op int, muts ...logentry.Mutation) {
 	h.t.Helper()
 	h.entryOn(shardA, op, muts...)
@@ -78,9 +83,12 @@ func (h *consumerHistory) entry(op int, muts ...logentry.Mutation) {
 func (h *consumerHistory) entryOn(shard string, op int, muts ...logentry.Mutation) {
 	h.t.Helper()
 	h.lsn++
+	h.c.lsns = append(h.c.lsns, h.lsn)
 	h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = shard, time.UnixMicro(h.now)
 	if op >= 0 {
-		h.c.committed[op] = append(h.c.committed[op], h.lsn)
+		for _, j := range h.c.sends(op) {
+			h.c.committed[j] = append(h.c.committed[j], h.lsn)
+		}
 		h.c.commitOp[h.lsn] = op
 	}
 	if h.lsn == 1 {
@@ -241,8 +249,20 @@ func expectOnly(t *testing.T, vs []Violation, invariant, want string) {
 // to the DLQ.
 func keepRules(t *testing.T) *consumerHistory {
 	h := newConsumerHistory(t)
+	h.settleKeepRules()
+	h.keepRules()
+	return h
+}
+
+// settleKeepRules records the actions of Settle of keepRules. They come
+// before the first entry of the history.
+func (h *consumerHistory) settleKeepRules() {
 	h.settled(h.receiptOf("a", 1, 11), SettleAck)
 	h.settled(h.receiptOf("a", 2, 13), SettleTerm)
+}
+
+// keepRules applies the entries of keepRules to h, after settleKeepRules.
+func (h *consumerHistory) keepRules() {
 	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
@@ -251,7 +271,6 @@ func keepRules(t *testing.T) *consumerHistory {
 	h.entry(-1, h.inflight("a", 2, "", 1, 12, h.now-1e6, true))
 	h.entry(-1, h.inflight("a", 2, "", 2, 13, h.now+1e6, false))
 	h.entry(-1, h.delInflight("a", 2), h.dlq("a", 2, 100, keyspace.DeadLetterTerm))
-	return h
 }
 
 func TestTheChecksOfTheConsumersFindNoViolationInAHistoryThatKeepsTheirRules(t *testing.T) {
@@ -879,6 +898,56 @@ func TestTheChecksOfTheConsumersReportARedriveWithAnotherCount(t *testing.T) {
 	expectOnly(t, h.violations(), "TX-3", "takes 1 events from the DLQ, and the statement returned the count 2")
 }
 
+// keyRedriveRules is a history in which the REDRIVE of the idempotency key
+// k of the tenant a commits twice. Operation 0 REDRIVEs the empty DLQ and
+// gets the count 0. Operation 1 purges the tenant, which removes the record
+// of the key. Then the entries of keepRules move the event 2 to the DLQ, and
+// operation 2, a twin of operation 0 that started after the purge, runs the
+// REDRIVE again, moves the event 2 back from the DLQ, and gets the count
+// count. Each entry of the key is of the batch of operation 0, as apply
+// finds the batch of an entry by its marker.
+func keyRedriveRules(t *testing.T, count uint64) *consumerHistory {
+	t.Helper()
+	redrive := func(id int, count uint64) Op {
+		return Op{
+			ID: id, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Key: "k", Steps: []Step{{SQL: "REDRIVE CONSUMER c_test"}, markerStepIn("a", 1)}},
+			Outcome: OK, Invoked: 2 * id, Ended: 2*id + 1, Response: &Response{Results: []StepResult{{Count: count}, {Count: 1}}},
+		}
+	}
+	purge := Op{
+		ID: 1, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}, markerStepIn("a", 2)}},
+		Outcome: OK, Invoked: 2, Ended: 3, Response: &Response{Results: []StepResult{{Count: 0}, {Count: 1}}},
+	}
+	h := newConsumerHistory(t, redrive(0, 0), purge, redrive(2, count))
+	h.settleKeepRules()
+	h.entry(0)
+	h.entry(1)
+	h.keepRules()
+	dead := h.now
+	h.now++
+	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
+	h.c.assignMultiCommitOps()
+	return h
+}
+
+// The sends of an idempotency key share the marker of their batch, so the
+// key that commits again after PURGE TENANT has two commits of one marker.
+// Each commit has the count of the send that made it: the second, of the
+// twin, took one event from the DLQ, and the twin got the count 1.
+func TestTheChecksOfTheConsumersTakeTheCountOfTheSendThatMadeTheCommit(t *testing.T) {
+	h := keyRedriveRules(t, 1)
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for a REDRIVE of a key that committed again after PURGE TENANT", vs)
+	}
+}
+
+// The count of the commit of the twin is the count that the twin got: a
+// twin that got another count breaks TX-3.
+func TestTheChecksOfTheConsumersReportACountOfTheSendThatMadeTheCommit(t *testing.T) {
+	h := keyRedriveRules(t, 2)
+	expectOnly(t, h.violations(), "TX-3", "the REDRIVE of the Consumer c_test of operation 2 of the tenant a takes 1 events from the DLQ, and the statement returned the count 2")
+}
+
 // A REDRIVE with LIMIT 1 moves the oldest event of the DLQ that it selects.
 func TestTheChecksOfTheConsumersReportARedriveThatSkipsTheOldestEvent(t *testing.T) {
 	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test WHERE type = 't' LIMIT 1", 1))
@@ -921,12 +990,7 @@ func TestTheChecksOfTheConsumersTakeAnEventThatASeekGivesAfterADeleteFromTheDLQ(
 	}
 	for _, seek := range []bool{true, false} {
 		h := redriveRules(t, ops[0])
-		h.c.ops, h.c.statements = append(h.c.ops, ops[1]), append(h.c.statements, h.c.statements[0])
-		p, err := syntax.Parse(ops[1].Request.Steps[0].SQL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h.c.statements[1] = []syntax.Statement{p.Statement}
+		h.addOp(ops[1])
 		dead := h.now
 		h.entry(0, h.delDLQ("a", 2, dead))
 		op := -1
@@ -958,12 +1022,7 @@ func redriveSeekRules(t *testing.T, count uint64) *consumerHistory {
 		dlqOp(1, "a", "SEEK CONSUMER c_test TO SEQ 2", 0),
 	}
 	h := redriveRules(t, ops[0])
-	h.c.ops = append(h.c.ops, ops[1])
-	p, err := syntax.Parse(ops[1].Request.Steps[0].SQL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.c.statements = append(h.c.statements, []syntax.Statement{p.Statement})
+	h.addOp(ops[1])
 	dead := h.now
 	h.now++
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
@@ -1167,12 +1226,7 @@ func TestTheChecksOfTheConsumersTakeASeekThatGoesOn(t *testing.T) {
 // gives again, as an event that a SEEK keeps in the DLQ is not.
 func TestTheChecksOfTheConsumersReportASeekThatDoesNotGiveAnEventDeletedFromTheDLQ(t *testing.T) {
 	h := redriveRules(t, dlqOp(0, "a", "DELETE FROM dead_letters(c_test)", 1))
-	seek := dlqOp(1, "a", "SEEK CONSUMER c_test TO EARLIEST", 0)
-	p, err := syntax.Parse(seek.Request.Steps[0].SQL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.c.ops, h.c.statements = append(h.c.ops, seek), append(h.c.statements, []syntax.Statement{p.Statement})
+	h.addOp(dlqOp(1, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
 	h.entry(0, h.delDLQ("a", 2, h.now))
 	h.entry(1, h.transient("a"), h.stats("a", 1), h.pending("a", 1, ""))
 	expectOnly(t, h.violations(), "EV-2", "and the event e2.0, which its Stream held as visible then and which the SEEK takes, did not wait for a delivery after it")
@@ -1220,12 +1274,7 @@ func TestTheScenesOfTheConsumersCountASeekWhoseBackfillEnds(t *testing.T) {
 		}, 0},
 	} {
 		h := seekHistory(t, "SEEK CONSUMER c_test TO EARLIEST")
-		latest := dlqOp(1, "a", "SEEK CONSUMER c_test TO LATEST", 0)
-		p, err := syntax.Parse(latest.Request.Steps[0].SQL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h.c.ops, h.c.statements = append(h.c.ops, latest), append(h.c.statements, []syntax.Statement{p.Statement})
+		h.addOp(dlqOp(1, "a", "SEEK CONSUMER c_test TO LATEST", 0))
 		key, kerr := keyspace.ConsumerSeekKey(testConsumer, tenantOfTest("a"))
 		if kerr != nil {
 			t.Fatal(kerr)

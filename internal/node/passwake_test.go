@@ -68,7 +68,7 @@ func readState[T any](t *testing.T, sh *shardUnit, read func(v *statemachine.Vie
 
 // A change of the catalog that adds a Consumer that starts at the earliest
 // event wakes the pass, which backfills the Consumer with the events from
-// before it.
+// before it. createConsumer returns after the pass ran.
 func TestANewConsumerWakesItsBackfill(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := standingNode(t)
@@ -78,7 +78,6 @@ func TestANewConsumerWakesItsBackfill(t *testing.T) {
 		c := consumerDef("#")
 		c.StartAt = catalog.StartEarliest
 		id := createConsumer(t, n, "w", def, "jobs", c)
-		synctest.Wait()
 		meta := readState(t, shardOf(n, "tenant-a"), func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
 			m, _, err := consumerMeta(v, uint64(id))
 			return m, err

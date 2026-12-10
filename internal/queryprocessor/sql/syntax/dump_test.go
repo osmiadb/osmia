@@ -198,6 +198,9 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 	case *Query:
 		items := []any{}
+		if n.CrossTenant {
+			items = append(items, "cross-tenant")
+		}
 		for _, c := range n.With {
 			items = append(items, fmt.Sprintf("(with %s %s)", c.Name.Name, dump(c.Query)))
 		}
@@ -318,7 +321,11 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.Table != nil {
 			items = append(items, n.Table)
 		} else {
-			items = append(items, "(dead-letters "+dump(n.DeadLetters)+")")
+			dl := "(dead-letters " + dump(n.DeadLetters)
+			if n.Alias != nil {
+				dl += " as " + dump(n.Alias)
+			}
+			items = append(items, dl+")")
 		}
 		if n.Where != nil {
 			items = append(items, "(where "+dump(n.Where)+")")
@@ -499,6 +506,14 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "if-not-exists")
 		}
 		items = append(items, n.Name, "(on "+dump(n.Stream)+")")
+		switch n.StartAt {
+		case SeekEarliest:
+			items = append(items, "(start-at earliest)")
+		case SeekLatest:
+			items = append(items, "(start-at latest)")
+		case SeekTimestamp:
+			items = append(items, "(start-at (timestamp "+dump(n.StartValue)+"))")
+		}
 		if n.Settings != nil {
 			items = append(items, settings(n.Settings))
 		}
@@ -592,14 +607,28 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		list(strings.ToLower(n.Kind().Name()), items...)
 	case *RedriveConsumer:
-		items := []any{n.Consumer}
+		items := []any{}
+		if n.DeadLetters != nil {
+			dl := "(dead-letters " + dump(n.DeadLetters)
+			if n.Alias != nil {
+				dl += " as " + dump(n.Alias)
+			}
+			items = append(items, dl+")")
+		} else {
+			items = append(items, n.Consumer)
+		}
 		if n.Where != nil {
 			items = append(items, "(where "+dump(n.Where)+")")
 		}
 		if n.Limit != nil {
 			items = append(items, "(limit "+dump(n.Limit)+")")
 		}
-		list("redrive-consumer", items...)
+		items = appendTail(items, n.Returning, false)
+		if n.DeadLetters != nil {
+			list("redrive", items...)
+		} else {
+			list("redrive-consumer", items...)
+		}
 	case *SeekConsumer:
 		var to string
 		switch n.To {

@@ -88,6 +88,9 @@ func consumer(name *syntax.ObjectName, c catalog.Reader) (*catalog.Consumer, cat
 // another Consumer of the Stream fails with INVALID_REQUEST: the filters
 // split the events of the Stream among its Consumers.
 func (b *binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error) {
+	if s.StartAt != 0 {
+		return nil, notBuilt("this server does not build START AT on CREATE CONSUMER")
+	}
 	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
 	if err != nil {
 		return nil, err

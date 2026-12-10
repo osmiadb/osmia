@@ -10,6 +10,9 @@ func TestConsumerStatements(t *testing.T) {
 		sql, want string
 	}{
 		{"CREATE CONSUMER w ON s", "(create-consumer w (on s))"},
+		{"CREATE CONSUMER w ON s START AT EARLIEST", "(create-consumer w (on s) (start-at earliest))"},
+		{"CREATE CONSUMER w ON s START AT LATEST (ack_wait = '30 seconds')", "(create-consumer w (on s) (start-at latest) (settings ack_wait = '30 seconds'))"},
+		{"CREATE CONSUMER w ON s START AT TIMESTAMP '2026-04-01T00:00:00Z' (max_deliver = 5)", "(create-consumer w (on s) (start-at (timestamp (TIMESTAMP '2026-04-01T00:00:00Z'))) (settings max_deliver = 5))"},
 		{
 			"create consumer if not exists app.email_worker on billing.async_jobs (filter = 'email.send.*', max_deliver = 5, dead_letter_max_size = NULL);",
 			"(create-consumer if-not-exists app.email_worker (on billing.async_jobs) (settings filter = 'email.send.*', max_deliver = 5, dead_letter_max_size = NULL))",

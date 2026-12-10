@@ -16,7 +16,11 @@ import (
 // spellings.
 func WriteCanonicalQuery(w io.Writer, sql string, q *Query) {
 	p := &parser{lex: lexer{src: sql, off: q.Pos()}, folded: map[int]struct{}{}}
-	p.query()
+	if q.CrossTenant {
+		p.crossTenantQuery()
+	} else {
+		p.query()
+	}
 
 	lex := lexer{src: sql, off: q.Pos()}
 	var hdr [1 + binary.MaxVarintLen64]byte

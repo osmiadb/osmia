@@ -16,6 +16,14 @@ func (p *parser) createTable() *CreateTable {
 	}
 	c.Name = p.objectName("the name of a table")
 	p.tableElements(c)
+	switch {
+	case !c.AppendOnly && isWord(p.peek(), "SHARED"):
+		c.Shares = append(c.Shares, p.expectKeyword("SHARED"))
+		c.TrailingScope = true
+	case isWord(p.peek(), "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
+		c.TenantKeys = append(c.TenantKeys, p.tenantKey())
+		c.TrailingScope = true
+	}
 	if t := p.peek(); isWord(t, "TTL") {
 		c.TTLAt = t.pos
 		p.acceptKeyword("TTL")

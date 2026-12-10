@@ -1,21 +1,22 @@
 # テーブル
 
-Table と Stream の関係および名前空間の規則は、[オブジェクトと名前空間](objects.ja.md)にある。列に使える型は[型](types.ja.md)に、オンラインでの変更と削除は[スキーマの変更](schema-changes.ja.md)にある。
+Table・Stream・Queue の関係および名前空間の規則は、[オブジェクトと名前空間](objects.ja.md)にある。列に使える型は[型](types.ja.md)に、オンラインでの変更と削除は[スキーマの変更](schema-changes.ja.md)にある。
 
 ## `CREATE TABLE`
 
 ```sql
 CREATE TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | TENANT KEY (<列>) | SHARED | <制約の定義> | <リンクの定義> | <索引の定義> }, ...
-) [TTL <timestamp式>];
+  { <列の定義> | <制約の定義> | <リンクの定義> | <索引の定義> }, ...
+) [ TENANT KEY (<列>) | SHARED ] [ TTL <timestamp式> ];
 ```
 
-| 要素 | 構文 |
+| 要素・後置句 | 構文 |
 | --- | --- |
 | `<列の定義>` | `<列> <型> [ DEFAULT <式> \| AUTO_INCREMENT \| AS (<式>) STORED ] [ TTL <timestamp式> SET <式> ]` |
 | `<制約の定義>` | `[CONSTRAINT <名前>] { PRIMARY KEY (<列>, ...) \| UNIQUE (<列>, ...) \| CHECK (<条件>) }` |
 | `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル> [ENFORCED]` |
 | `<索引の定義>` | `INDEX (<列>)` |
+| `[ TENANT KEY (<列>) \| SHARED ]` | クラスタ上の配置と可視性スコープ（`TENANT KEY` は Tenant Shard 分割、`SHARED` は全テナント参照可能な共有マスタ、省略時は非公開の Global Shard） |
 
 ```sql
 CREATE TENANT TYPE tenant_id AS STRING;
@@ -27,17 +28,17 @@ CREATE TABLE invoices (
   amount     DECIMAL(12, 2),
   status     STRING DEFAULT 'OPEN',
   deleted_at Nullable(TIMESTAMP),
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   UNIQUE (number),
   CHECK (amount >= 0)
-);
+) TENANT KEY (tenant_id);
 ```
 
+* DDL は、`CREATE ...`（ストアと更新モデルの種類）、`(...)`（1 パーティション内のタプル構造：列・主キー・制約・リンク・索引のみ）、および `)` 直後の後置句（配置・可視性スコープと `TTL`）の 3 層に分離する。`(...)` の中に `TENANT KEY` や `SHARED` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定は文法上成立しない（`SQL_SYNTAX`）。
 * 列は名前と型を持つ。列は既定で `NULL` を許さない（[NULL](types.ja.md#null)）。
 * `DEFAULT <式>` で、挿入時に省略された場合の既定値を宣言できる。既定値には、定数式と `uuidv7()`、`uuidv4()`、`NOW()` を使える。同じ行の他の列は参照できない。
-* `TENANT KEY (<列>)` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
-* `SHARED` で、テナント ID を指定した `Query` およびトランザクションからも `SELECT` できる共有マスタテーブルを宣言できる。`TENANT KEY` とは同時に宣言できない。規則は[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)にある。
+* 後置句 `TENANT KEY (<列>)` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
+* 後置句 `SHARED` で、テナントを指定した `Query`（および `CROSS TENANT` クエリ）やトランザクションからも `SELECT` できる共有マスタテーブルを宣言できる。規則は[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)にある。
 
 ## 主キー
 
@@ -95,9 +96,8 @@ CREATE TABLE users (
   tenant_id workspace_id,
   id        user_id DEFAULT uuidv7(),
   name      STRING,
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id)
-);
+) TENANT KEY (tenant_id);
 
 CREATE TABLE projects (
   tenant_id workspace_id,
@@ -105,20 +105,18 @@ CREATE TABLE projects (
   owner_id  user_id,
   name      STRING,
   status    STRING,
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   LINK owner (owner_id) TO users ENFORCED
-);
+) TENANT KEY (tenant_id);
 
 CREATE TABLE milestones (
   tenant_id    workspace_id,
   project_id   project_id,
   milestone_no INT64,
   title        STRING,
-  TENANT KEY (tenant_id),
   PRIMARY KEY (project_id, milestone_no),
   LINK project (project_id) TO projects ENFORCED
-);
+) TENANT KEY (tenant_id);
 
 CREATE TABLE tasks (
   tenant_id    workspace_id,
@@ -127,34 +125,32 @@ CREATE TABLE tasks (
   milestone_no Nullable(INT64),
   assignee_id  Nullable(user_id),
   title        STRING,
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   LINK project   (project_id)               TO projects   ENFORCED,
   LINK milestone (project_id, milestone_no) TO milestones ENFORCED,
   LINK assignee  (assignee_id)              TO users
-);
+) TENANT KEY (tenant_id);
 
 CREATE TABLE employees (
   tenant_id  workspace_id,
   id         user_id DEFAULT uuidv7(),
   name       STRING,
   manager_id Nullable(user_id),
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   LINK manager (manager_id) TO employees ENFORCED
-);
+) TENANT KEY (tenant_id);
 ```
 
 * 要素 `LINK <リンク名> (<列>, ...) TO <テーブル> [ENFORCED]` は、平坦な 1 つ以上の通常列の上に、対象通常テーブルの主キーへの参照関係（リンク）を宣言する。指される行を親、指す行（またはイベント）を子と呼ぶ。独立した参照用の列型やタプル列は作らず、ID 型の区別は [`CREATE TYPE`](types.ja.md#名目型) で、読み取りパス導出（既定の `LINK`）と参照整合性の強制（`LINK ... ENFORCED`）は `LINK` の加算的な修飾で直交して表す。
-  * **既定のリンク（`ENFORCED` なし、通常テーブル・Append-Only テーブル・Stream 共通）：** 対象通常テーブル（同じパーティションの通常テーブル、または Shared Shard の `SHARED` 共有マスタテーブル）への単方向の読み取りパスを宣言する。書き込み時・削除時の存在検査も自動索引の作成も行わず、読み取り時に `<別名>.<リンク名>` をたどったときだけ対象テーブルの主キーを引く（対象行が存在しない場合は未設定と同じく `NULL` に評価する。[リンクをたどる](expressions.ja.md#リンクをたどる)）。
-  * **強制リンク（`LINK ... ENFORCED`、通常テーブルのみ）：** 同一書き込みパーティション内の通常テーブルどうしについて、読み取りパスに加えて参照整合性を強制する。DB は書き込み時に指す行があること、および親の削除・主キー変更時に指している子が残っていないことを確かめ（[リンクの検査](#リンクの検査)）、必要な単一列ビットマップ索引を自動で保つ（[リンクの自動索引](#リンクの自動索引)）。
+  * **既定のリンク（`ENFORCED` なし、通常テーブル・Append-Only テーブル・Stream・Queue 共通）：** 対象通常テーブル（同じスコープの通常テーブル、または `SHARED` 共有マスタテーブル。ただし `SHARED` テーブルから非 `SHARED` の `GLOBAL` テーブルへのリンクは不可）への単方向の読み取りパスを宣言する。書き込み時・削除時の存在検査も自動索引の作成も行わず、読み取り時に `<別名>.<リンク名>` をたどったときだけ対象テーブルの主キーを引く（対象行が存在しない場合は未設定と同じく `NULL` に評価する。[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+  * **強制リンク（`LINK ... ENFORCED`、通常テーブルのみ）：** 同一合意シャード内の通常テーブルどうし（同一テナント型の `TENANT` テーブルどうし、`SHARED` テーブルどうし、`GLOBAL` テーブルどうし、および単一 Global Shard で共に合意される `GLOBAL` 通常テーブルから `SHARED` 通常テーブルへの参照）について、読み取りパスに加えて参照整合性を強制する。DB は書き込み時に指す行があること、および親の削除・主キー変更時に指している子が残っていないことを確かめ（[リンクの検査](#リンクの検査)）、必要な単一列ビットマップ索引を自動で保つ（[リンクの自動索引](#リンクの自動索引)）。
 * 文は `<別名>.<リンク名>` を起点に `.` や複数項目射影 `.(...)` で親をたどり（[リンクをたどる](expressions.ja.md#リンクをたどる)）、子の一覧は `ARRAY(<query>)`、0..1 件の関連行はスカラーサブクエリ `(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。`SELECT *` および `<table>.*` の出力には列だけが含まれ、`<リンク名>` は含まれない。
-* `<リンク名>` は、同じテーブルまたは Stream の列名（Stream では `_` 始まりのシステム列を含む）および他のリンク名と重なってはならない（[名前の一意性](objects.ja.md#名前の一意性)）。
+* `<リンク名>` は、同じテーブル・Stream・Queue の列名（Stream と Queue では `_` 始まりのシステム列を含む）および他のリンク名と重なってはならない（[名前の一意性](objects.ja.md#名前の一意性)）。
 * 複数のリンクが同じ列を共有できる。上の `tasks` では `project` と `milestone` が `project_id` を共有しており、タスクの `project_id` とマイルストーンの `project_id` が食い違う状態を構造で防げる（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。また、子・孫の多階層集約では `PRIMARY KEY (invoice_id, line_no, tax_code)` のように平坦な複合主キーの上に `LINK line (invoice_id, line_no) TO invoice_lines ENFORCED` を宣言することで、同じ親の下の兄弟行が物理的に連続して並び、`WHERE invoice_id = $invoice_id` のような祖先プレフィックス検索・削除も主キー前方一致だけで実行できる。
 * テナントとシャードの規則は、[リンクとテナント](tenants.ja.md#リンクとテナント)にある。
-* `CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`ALTER TABLE`、`ALTER STREAM` は、構成列と対象を確かめる。
-  * 対象 `<テーブル>` は、すでにある**通常テーブル**か、その文が作る通常テーブル自身でなければならない。対象がない場合はエラー（`OBJECT_NOT_FOUND`）、主キーを持たない Append-Only テーブルや Stream などを指した場合はエラー（`INVALID_REQUEST`）とする。
-  * 構成列 `(<列>, ...)` は、同じオブジェクトの互いに異なる通常列（1 列以上）であり、生成列（`AS (...) STORED`）や Stream のシステム列は指定できない（`INVALID_REQUEST`）。
+* `CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE QUEUE`、`ALTER TABLE`、`ALTER STREAM`、`ALTER QUEUE` は、構成列と対象を確かめる。
+  * 対象 `<テーブル>` は、すでにある**通常テーブル**か、その文が作る通常テーブル自身でなければならない。対象がない場合はエラー（`OBJECT_NOT_FOUND`）、主キーを持たない Append-Only テーブル・Stream・Queue などを指した場合はエラー（`INVALID_REQUEST`）とする。
+  * 構成列 `(<列>, ...)` は、同じオブジェクトの互いに異なる通常列（1 列以上）であり、生成列（`AS (...) STORED`）や Stream・Queue のシステム列は指定できない（`INVALID_REQUEST`）。
   * 構成列の数と並びは、対象テーブルの `PRIMARY KEY` の列の数と並びに 1 対 1 で対応し、各構成列の `Nullable` を除いた型が対応する主キー列の型と一致しなければならない（型が違う場合は `TYPE_MISMATCH`、列数が違う場合は `INVALID_REQUEST`）。
 * `CHECK` 制約、生成列、`DEFAULT`、および行・列の `TTL` の式は、他の行を読まないためリンクをたどれない。
 * **すべての構成列が `Nullable` でない強制リンク（`LINK ... ENFORCED`）**だけで通常テーブルの間（自己参照を含む）に循環ができる定義は、エラー（`INVALID_REQUEST`）とする。最初の行をどの順でも挿入できないためである。構成列のうち 1 つ以上が `Nullable` であるリンク、または既定の非強制 `LINK`（`ENFORCED` なし）は循環を切る。上の `employees` の `LINK manager` がその例である。
@@ -201,12 +197,11 @@ CREATE TABLE invoices (
   created_at TIMESTAMP DEFAULT NOW(),
   tags       Array(STRING),
   ...
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   INDEX (status),
   INDEX (created_at),
   INDEX (tags)
-);
+) TENANT KEY (tenant_id);
 ```
 
 * 索引は**単一列のみ**とし、名前や `ASC` / `DESC` の並び順指定は持たない。複数列の複合セカンダリ索引は持たない。
@@ -266,7 +261,7 @@ CREATE TABLE users (
 * 欠番が生じることがある。番号に穴が空かないことは保証しない。
 * 番号は、`INSERT` を実行した時点で決まる。コミットのときではない。そのため、同じトランザクションの後の文から、その番号を使える。
 * 番号は、採番した順に大きくなる。コミットした順とは、一致しないことがある。番号の大きい行が、番号の小さい行より先にコミットされることがある。
-* そのため、「前回読んだ番号より大きい行を読む」という方法で行を追いかけると、行を読み落とすことがある。追加された行を、もれなく順に処理する場合は、同じトランザクションで `EMIT` し、Consumer で受け取る（[Stream](streams.ja.md)）。
+* そのため、「前回読んだ番号より大きい行を読む」という方法で行を追いかけると、行を読み落とすことがある。追加された行を、もれなく順に処理する場合は、同じトランザクションで `EMIT` し、Consumer または Queue で受け取る（[Stream](streams.ja.md)、[Queue](queues.ja.md)）。
 * 一括トランザクションをサーバーがやり直した場合は、やり直すたびに採番し直す。前の試行の番号は、欠番になる。
 * 同じトランザクションの中で直前に挿入した値を取得するには、[`last_insert_value()`](expressions.ja.md#直前の挿入値の取得)を使う。
 * 現在のカウンタ値は [`system.auto_increments`](system-views.ja.md#systemauto_increments) で参照でき、削除された末尾の行の分を含めてカウンタを明示的に先へ進めるには次の文を使う（[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import) が採番位置を復元するときにも使う）。
@@ -279,7 +274,7 @@ SET AUTO_INCREMENT ON <テーブル> (<列>) = <式>;
 SET AUTO_INCREMENT ON invoices (id) = 1050;
 ```
 
-  * `<テーブル>` は通常テーブル、`<列>` は `AUTO_INCREMENT` を宣言した列でなければならず、満たさない場合はエラー（`INVALID_REQUEST`）とする。`TENANT KEY` を宣言したテーブルではテナント ID を指定したトランザクションでそのテナントのカウンタを進め、非テナントテーブルではテナント ID を指定しないトランザクション（Shard 0）で進める（必要な権限は対象テーブルの `INSERT` 権限とする）。
+  * `<テーブル>` は通常テーブル、`<列>` は `AUTO_INCREMENT` を宣言した列でなければならず、満たさない場合はエラー（`INVALID_REQUEST`）とする。`TENANT KEY` を宣言したテーブルではテナント ID を指定したトランザクションでそのテナントのカウンタを進め、非テナントテーブル（`GLOBAL` および `SHARED`）ではテナント ID を指定しないトランザクション（Global Shard）で進める（必要な権限は対象テーブルの `INSERT` 権限とする）。
   * `<式>` は `<列>` と同じ型（`INT64`、`UINT64`、またはそれらを基底とする名目型）の式とする。`NULL` が渡った場合は `INVALID_VALUE`、負の値が渡った場合は `VALUE_OUT_OF_RANGE` とする。`<式>` の値が現在のカウンタより大きいときだけカウンタをその値へ進め（同じトランザクションの後続の `INSERT` からはその次の値以降が採番され、コミットで永続化する）、`0` 以上かつ現在のカウンタ以下のときは現在のカウンタを戻さずにそのまま保つ。
 
 ## 通常テーブルの行の TTL と列の TTL
@@ -292,10 +287,8 @@ CREATE TABLE sessions (
   id         UUID DEFAULT uuidv7(),
   expires_at TIMESTAMP,
   ...
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id)
-)
-TTL expires_at;
+) TENANT KEY (tenant_id) TTL expires_at;
 ```
 
 ```sql
@@ -323,7 +316,7 @@ tags    Array(STRING)    TTL created_at + INTERVAL '30 days' SET ARRAY[]
 
 ### 実行と可視性の規則
 
-* **バックグラウンドでの反映：** 期限を過ぎた行の削除と列の上書きは、各 Data Shard（`SHARED` テーブルは Shared Shard、それ以外の非テナントテーブルは Shard 0）のリーダーがバックグラウンドで塊に分けてトランザクションとして確定する。期限切れの直後に読み取り側で動的に隠すことはしない。索引・制約・スナップショットとの整合を単純に保つためであり、厳密に期限内の値だけを読むクエリは `WHERE` で絞り込む。
+* **バックグラウンドでの反映：** 期限を過ぎた行の削除と列の上書きは、担当するデータシャード（`TENANT` テーブルは各 Tenant Shard、`GLOBAL` および `SHARED` テーブルは Global Shard）のリーダーがバックグラウンドで塊に分けてトランザクションとして確定する。期限切れの直後に読み取り側で動的に隠すことはしない。索引・制約・スナップショットとの整合を単純に保つためであり、厳密に期限内の値だけを読むクエリは `WHERE` で絞り込む。
 * **期限の判定：** 期限を過ぎたかどうかは、リーダーの時刻で判定する（テストでは仮想時計が進んだ時刻を使う。[開発とテスト](operations.ja.md#開発とテスト)）。期限より前に削除または上書きすることはない（`JB-5`）。
 * **行の TTL と列の TTL が重なった場合：** 同じ行で行の TTL も期限切れになっている場合は、列の上書きではなく行ごと削除する。
 * **索引・生成列・制約の維持：**
@@ -345,15 +338,13 @@ Append-Only テーブルは、売上明細、課金イベント、監査ログ�
 ```sql
 CREATE APPEND ONLY TABLE [IF NOT EXISTS] <テーブル> (
   { <列の定義>
-  | TENANT KEY (<列>)
   | TIME KEY (<列>)
   | DEDUP KEY (<列>, ...)
   | SUBJECT KEY (<列>)
   | <CHECK 制約>
   | LINK <リンク名> (<列>, ...) TO <テーブル>
   | INDEX (<列>) }, ...
-)
-[TTL <timestamp式>];
+) [ TENANT KEY (<列>) ] [ TTL <timestamp式> ];
 
 PURGE SUBJECT <式> FROM <テーブル>;
 ```
@@ -370,7 +361,6 @@ CREATE APPEND ONLY TABLE order_facts (
   tags        Array(STRING),
   amount      DECIMAL(12, 2),
   latency_ms  INT64,
-  TENANT KEY (tenant_id),
   TIME KEY (occurred_at),
   DEDUP KEY (event_id),
   SUBJECT KEY (customer_id),
@@ -378,8 +368,7 @@ CREATE APPEND ONLY TABLE order_facts (
   INDEX (category),
   INDEX (tags),
   CHECK (amount >= 0)
-)
-TTL occurred_at + INTERVAL '180 days';
+) TENANT KEY (tenant_id) TTL occurred_at + INTERVAL '180 days';
 ```
 
 ### 宣言と制約の規則
@@ -387,14 +376,14 @@ TTL occurred_at + INTERVAL '180 days';
 * `CREATE APPEND ONLY TABLE` は、**`TIME KEY (<列>)` をちょうど 1 つ必須**とする。
   * `TIME KEY` に指定できる列は `TIMESTAMP`（または `TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)）で `Nullable` でない 1 列に限る。生成列は指定できない。
   * `TIME KEY` は時間パーティションの分割軸、シャード内のテナントごとの物理ソート順 `(time_key, _seq)`、時間範囲プルーニング、および[ページング](api.ja.md#ページング)の基準となる。ページングで補う一意なキーは、コミット順の内部連番 `_seq` である。キーの順に読める `ORDER BY` は、`TIME KEY` の列だけのものである（[書き込み・スナップショット・併合](columnar-storage.ja.md#書き込みスナップショット併合)）。
-* `PRIMARY KEY`、`UNIQUE` 制約、`AUTO_INCREMENT`、`SHARED` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
+* `PRIMARY KEY`、`UNIQUE` 制約、`AUTO_INCREMENT` は持たない（指定した場合は `INVALID_REQUEST`）。後置句の `SHARED` は文法上書けない（`SQL_SYNTAX`）。
 * **`DEDUP KEY (<列>, ...)`（任意、最大 1 つ）：** 外部 Webhook やテレメトリの再送バッチに対する、事象日単位の重複排除キーを宣言する。
   * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の列とする（違反および重複列の指定は `INVALID_REQUEST`、列数の上限 16 の超過は `INVALID_VALUE`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。生成列も非 `Nullable` の比較可能スカラー型であれば指定できる。
-  * **事象日スコープの一意性：** 同じテナント（非テナントテーブルでは Shard 0）かつ **`TIME KEY` の列の値が属する同一 UTC 暦日（`00:00:00Z`〜`23:59:59.999999Z`）** の中で、`DEDUP KEY` のすべての列の値の組が一意であることを保証する。コミット時刻（壁時計）には依存しないため、[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import) で異なる事象日の同一キー行を一括再投入しても衝突しない。
+  * **事象日スコープの一意性：** 同じテナント（非テナントテーブルでは Global Shard）かつ **`TIME KEY` の列の値が属する同一 UTC 暦日（`00:00:00Z`〜`23:59:59.999999Z`）** の中で、`DEDUP KEY` のすべての列の値の組が一意であることを保証する。コミット時刻（壁時計）には依存しないため、[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import) で異なる事象日の同一キー行を一括再投入しても衝突しない。
   * 深夜 `00:00:00Z` をまたぐ再送でも重複排除を働かせるには、`TIME KEY` の列に `DEFAULT NOW()` ではなく事象発生時の固定タイムスタンプを渡す。
 * **`SUBJECT KEY (<列>)`（任意、最大 1 つ）：** 契約テナントを維持したまま特定のエンドユーザー（個人・被験者）の事実データだけを [`PURGE SUBJECT`](#操作の規則) で消去するための対象列を宣言する。
   * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の 1 列に限る（違反は `INVALID_REQUEST`）。
-* **リンク（`LINK <リンク名> (<列>, ...) TO <テーブル>`）：** 同じテナント型の通常テーブル（非テナント表では Shard 0 の非 `SHARED` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](#リンク) を宣言でき、`<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法（対象行が削除済みなら `NULL`）を通常テーブルとまったく同じ形で使える（[リンクをたどる](expressions.ja.md#リンクをたどる)）。`ENFORCED` は指定できない（指定した場合はエラー `INVALID_REQUEST`。Append-Only テーブルの行は `TTL`・`TRUNCATE`・`PURGE` でしか消えないため、強制リンクを持つと親の通常テーブル行の削除を止め続けるためである）。主キーを持たないため、リンクの対象（`TO` の側）にはならない。
+* **リンク（`LINK <リンク名> (<列>, ...) TO <テーブル>`）：** 同じテナント型の通常テーブル（非テナント表では Global Shard の `GLOBAL` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](#リンク) を宣言でき、`<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法（対象行が削除済みなら `NULL`）を通常テーブルとまったく同じ形で使える（[リンクをたどる](expressions.ja.md#リンクをたどる)）。`ENFORCED` は指定できない（指定した場合はエラー `INVALID_REQUEST`。Append-Only テーブルの行は `TTL`・`TRUNCATE`・`PURGE` でしか消えないため、強制リンクを持つと親の通常テーブル行の削除を止め続けるためである）。主キーを持たないため、リンクの対象（`TO` の側）にはならない。
 * **索引（`INDEX (<列>)`）：** 通常テーブルと同じ `INDEX (<列>)`（既存テーブルへは `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND` / `DROP INDEX (<列>)`）で、`.cpart` ごとの**パート内転置ビットマップ索引**（辞書＋パート内行オフセット `0 .. total_rows - 1` の Roaring Bitmap）を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[パーティションとファイル構造](columnar-storage.ja.md#パーティションとファイル構造)）。
   * 索引に指定できる型は、`BOOL`（および `BOOL` を基底とする名目型）を除く比較可能なスカラー型（名目型を含む）、およびそれを要素とする `Array(T)`（multi-valued index）とする。`JSON`、`Struct`、`Map`、および `TIME KEY` の列には張れない（指定した場合は `INVALID_REQUEST`）。
   * この索引は、スカラー列への `=`・`IS NOT DISTINCT FROM`・`IN (<式>, ...)`・`IN (<query>)`・`IS NULL`・`has(<配列式>, <列>)`・範囲比較（`<`、`<=`、`>`、`>=`、`BETWEEN`）、`Array(T)` 列への `has`・`has_any`・`has_all`、および複数索引列の `AND`・`OR`・`NOT` 結合（[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) で有効になった項を含む）によるパート内行オフセットの絞り込み（遅延実体化）に使い、`ORDER BY` の並べ替えには使われない。読み取りの結果および競合の条件（`(tenant_id, time_key の範囲)`）は変えない。
@@ -415,7 +404,7 @@ TTL occurred_at + INTERVAL '180 days';
 * **`UPDATE`、`DELETE`（`IN BACKGROUND` を含む）：** 禁止する（`INVALID_REQUEST`）。
 * **`PURGE SUBJECT <式> FROM <テーブル>`：** `SUBJECT KEY` を宣言した Append-Only テーブルから、指定した被験者の行を消去する（未宣言または通常テーブルは `INVALID_REQUEST`）。
   * `<式>` は `SUBJECT KEY` の列と同じ型の式とし（[パラメータと型推論](expressions.ja.md#パラメータと型推論)）、評価結果が `NULL` の場合はエラー（`INVALID_VALUE`）とする。
-  * `TENANT KEY` を宣言したテーブルではリクエストの `tenant` を指定したトランザクションからのみ実行でき、非テナントテーブルでは `tenant` を指定しないトランザクション（Shard 0）からのみ実行できる（違反は `INVALID_REQUEST`）。返す件数（`count`）は `0` とする。
+  * `TENANT KEY` を宣言したテーブルではリクエストの `tenant` を指定したトランザクションからのみ実行でき、非テナントテーブルでは `tenant` を指定しないトランザクション（Global Shard）からのみ実行できる（違反は `INVALID_REQUEST`）。返す件数（`count`）は `0` とする。
   * コミット時点で、それまでに確定していた該当被験者の行および同じトランザクションで先に追記していた未コミットの該当行は読み取りから即座に除外され、同じトランザクションの後続の文（および構造化 `AppendBatch`）や後のトランザクションが追記する行は残る。物理ファイルと Tombstone のバイト列は上限時間（24 時間）以内にディスクから消去する（[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
   * 必要な権限は対象テーブルの `PURGE` 権限（`TENANT KEY` テーブルではそのテナント型の `ANY TENANT` も必要）とし、テナントに縛られた JWT からの実行は常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。ノードが `DISK_FULL` の間は `DISK_FULL` で拒否し、シャードの未回収 Subject Tombstone が上限に達している間は `SERVER_BUSY` を返す（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **`TRUNCATE TABLE` および `PURGE TENANT`：** 通常テーブルと同じく使える。コミット時点で読み取りから即座に見えなくなり、物理ファイルは上限時間内にディスクから消去する（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
@@ -429,19 +418,17 @@ CREATE TABLE products (
   id        UUID DEFAULT uuidv7(),
   name      STRING,
   category  STRING,
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id)
-);
+) TENANT KEY (tenant_id);
 
 CREATE APPEND ONLY TABLE sale_facts (
   tenant_id   tenant_id,
   occurred_at TIMESTAMP DEFAULT NOW(),
   product_id  UUID,
   amount      DECIMAL(12, 2),
-  TENANT KEY (tenant_id),
   TIME KEY (occurred_at),
   LINK product (product_id) TO products
-);
+) TENANT KEY (tenant_id);
 
 WITH by_product AS (
   SELECT f.product_id, f.product.category AS category, sum(f.amount) AS amount

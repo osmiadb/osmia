@@ -50,7 +50,7 @@ ORDER BY t.project.name ASC
 LIMIT 50;
 ```
 
-* `<起点>.<リンク名>.<列>` は、[`LINK`](tables.ja.md#リンク)（`LINK ... ENFORCED` を含む）が指す親の通常テーブルの行を読み、その列を返す。`<起点>` は `FROM` のテーブルまたは Stream（別名またはオブジェクト名、`scheduled_events(<stream>)` と `dead_letters(<consumer>)` を含む）または前の段のリンクである。`<起点>.<リンク名>` 単体は値ではなく、後ろに `.<列>`、`.<次のリンク名>...`、または下記の複数項目射影 `.(...)` を続けて書く。例のテーブルは、[リンク](tables.ja.md#リンク)にある。
+* `<起点>.<リンク名>.<列>` は、[`LINK`](tables.ja.md#リンク)（`LINK ... ENFORCED` を含む）が指す親の通常テーブルの行を読み、その列を返す。`<起点>` は `FROM` のテーブル・Stream・Queue（別名またはオブジェクト名、`scheduled_events(<stream|queue>)` と `dead_letters(<consumer|queue>)` を含む。`REDRIVE FROM dead_letters(...) [AS <別名>]` と `DELETE FROM dead_letters(...) [AS <別名>]` を含む）または前の段のリンクである。`<起点>.<リンク名>` 単体は値ではなく、後ろに `.<列>`、`.<次のリンク名>...`、または下記の複数項目射影 `.(...)` を続けて書く。例のテーブルは、[リンク](tables.ja.md#リンク)にある。
 * `e.manager.manager.name` のように、`.` でリンクをたどる段の並びを、パスと呼ぶ。対象の `Struct` の列には、`t.project.address.city` のようにフィールドの参照を続けられる。
 * 名前は、`Struct` のフィールドと同じ規則で解決する（[フィールドの参照](#フィールドの参照)）。テーブル内の列とリンクの名前は同じ範囲で一意であるため（[名前の一意性](objects.ja.md#名前の一意性)）、`t.<名前>` が `Struct` 列とリンクのどちらであるかは一意に決まる。先頭の名前が、`FROM` の名前と列の両方に当たる場合は、エラー（`INVALID_REQUEST`）とする。対象のテーブルの列でもリンクでもない名前は、エラー（`OBJECT_NOT_FOUND`）とする。
 * **単純な `.` チェーンの既定の出力列名：** `SELECT` や `RETURNING` の選択リストで `AS` を省略したとき、`a.b.c` のような単純な `.` チェーン（リンクのたどり、`Struct` のフィールド参照、またはその組み合わせ）の出力列名は、末尾の名前 `c` とする。

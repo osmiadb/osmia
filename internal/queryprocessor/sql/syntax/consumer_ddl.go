@@ -8,6 +8,10 @@ type CreateConsumer struct {
 	IfNotExists bool
 	Name        *ObjectName
 	Stream      *ObjectName
+	// StartAt is 0 when the statement has no START AT clause; otherwise it is
+	// SeekLatest, SeekEarliest, or SeekTimestamp (with StartValue).
+	StartAt    SeekTo
+	StartValue Expr
 	// Settings is nil when the statement writes no settings.
 	Settings []*Setting
 }
@@ -47,7 +51,8 @@ func (*AlterConsumer) Kind() statements.Kind { return statements.AlterConsumer }
 func (*DropConsumer) Kind() statements.Kind { return statements.DropConsumer }
 
 // createConsumer parses CREATE CONSUMER [IF NOT EXISTS] <consumer> ON
-// <stream> [(<setting>, ...)].
+// <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <expression> }]
+// [(<setting>, ...)].
 func (p *parser) createConsumer() *CreateConsumer {
 	c := &CreateConsumer{At: p.advance().pos}
 	p.expectKeyword("CONSUMER")
@@ -60,6 +65,21 @@ func (p *parser) createConsumer() *CreateConsumer {
 	c.Name = p.objectName("the name of a consumer")
 	p.expectKeyword("ON")
 	c.Stream = p.objectName("the name of a stream")
+	if p.acceptKeyword("START") {
+		p.expectKeyword("AT")
+		switch t := p.peek(); {
+		case p.acceptKeyword("EARLIEST"):
+			c.StartAt = SeekEarliest
+		case p.acceptKeyword("LATEST"):
+			c.StartAt = SeekLatest
+		case isWord(t, "TIMESTAMP") && p.peekAt(1).kind == tString:
+			c.StartAt, c.StartValue = SeekTimestamp, p.expr()
+		case p.acceptKeyword("TIMESTAMP"):
+			c.StartAt, c.StartValue = SeekTimestamp, p.expr()
+		default:
+			p.unexpected("LATEST, EARLIEST, or TIMESTAMP")
+		}
+	}
 	if p.peek().kind == tLParen {
 		c.Settings = p.settings()
 	}

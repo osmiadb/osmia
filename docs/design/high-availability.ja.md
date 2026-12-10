@@ -1,21 +1,25 @@
 # 高可用性と水平スケール構成（Tenant-Sharded Multi-Raft）
 
-OsmiaDB は、単一ノード起動でも複数ノードのクラスタ構成でも、**Tenant-Sharded Multi-Raft** 構造で動く。クラスタは 1 つの **Meta Raft グループ** と、複数の **Data Shard Raft グループ** からなり、テナント単位のシャード分割によって 2 相コミット（2PC）なしで書き込み・同時実行数・容量を水平にスケールさせる（[責務と、その境界](architecture.ja.md#責務とその境界)）。
+OsmiaDB は、単一ノード起動でも複数ノードのクラスタ構成でも、**Tenant-Sharded Multi-Raft** 構造で動く。クラスタは 1 つの **Meta Shard**、1 つの **Global Shard**、および複数の **Tenant Shard** からなり、合意ドメインとシャード種別を 1 対 1 に揃えつつ、テナント単位のシャード分割によって 2 相コミット（2PC）なしで書き込み・同時実行数・容量を水平にスケールさせる（[責務と、その境界](architecture.ja.md#責務とその境界)）。データを保持する Global Shard と Tenant Shard の総称としてのみ「データシャード」と呼ぶ。
 
 ## シャードとテナント配置
 
-* **Meta Raft（1 グループ）：** カタログ（スキーマ定義・ロール・権限・トークン・発行元・マイグレーションの記録・バックグラウンド静止状態）と、シャード配置表（`ShardMap`：`epoch`、仮想バケットの割当、専用ピン留めテナント、各シャードのレプリカ一覧）を管理する。
-* **Shared Shard（`SHARED` 参照プレーン、1 グループ）：** `SHARED` を宣言した共有マスタ通常テーブル（および `SHARED` 書き込みトランザクションが出した送信 Outbox・冪等キー・統計）だけを保持する専用シャードである。各 Data Shard および Shard 0 のリーダーが 2 相コミット（2PC）なしでローカルに `SHARED` テーブルのスナップショット読み取りと `CommitHistory` 競合検査を行えるよう、Shared Shard はクラスタ内のすべてのノードにレプリカを保持する（3 台または 5 台の投票レプリカを超えたノードには自動で Read-only Learner を配置する）。非公開の通常テーブル、Append-Only テーブル、Stream、Schedule の書き込みはここへは入らないため、全ノード複製とローカル `CommitHistory` が非参照データの書き込みで汚染・退避されることはない。
-* **Shard 0（非テナントデータシャード、1 グループ）：** `TENANT KEY` も `SHARED` も宣言していない非テナント通常テーブル、非テナント Append-Only テーブル、グローバル Stream（`TENANT KEY` なし）、および `Schedule` の発火状態を保持する単一のシャードである（[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)）。全ノードへの自動 Learner 複製は行わず、通常の Data Shard と同じく 3 台または 5 台の投票レプリカ（および手動の `ADD LEARNER`）で運用する。Shard 0 のトランザクションや `Query` が `SHARED` テーブルを読むときは、Data Shard と同じローカル Shared Shard レプリカのスナップショットと `CommitHistory` 競合検査を使う。
-* **Data Shard（$N$ グループ）：** 各シャードが独立した Adjudicator、Raft ログ、State Machine、KV Store、Stream Store、Columnar Store を持つ。1 つのテナントの Table、Append-Only Table、Stream は必ず同一の Data Shard に同居する。
-* **テナントからシャードへの写像：**
+| 概念名 | `system.shards.shard_kind` | `shard_id` | 役割と対応するトランザクション入口 |
+| --- | --- | --- | --- |
+| **Meta Shard** | `'META'` | `'meta'` | カタログ（スキーマ定義・ロール・権限・トークン・発行元・マイグレーション記録・バックグラウンド静止状態）、`ShardMap`、横断バックグラウンドジョブ管理。`ExecuteCatalogTx`（`BEGIN CATALOG` / `[[catalog_tx]]`） |
+| **Global Shard** | `'GLOBAL'` | `'global'` | すべての非テナントデータ（`GLOBAL` 表・`SHARED` 表・グローバル Stream・グローバル Queue・`Schedule` の発火状態）を単一 Raft グループ（3 または 5 レプリカ＋任意の手動 Learner）で合意・永続化する。`tenant` 省略の `ExecuteTx` / `Transaction`（`BEGIN`）および通常 `Query` |
+| **Tenant Shard** | `'TENANT'` | `'shard_1'`, `'shard_2'`, ... | 仮想バケット区間またはピン留めテナントのデータ（`TENANT` 表・`TENANT` Stream・`TENANT` Queue）。`tenant` 指定の `ExecuteTx` / `Transaction`（`BEGIN FOR TENANT`）および単一テナント `Query`（横断読取は `CROSS TENANT <query>`） |
+
+* **`SHARED` テーブルの全ノード軽量投影（`RefKV`）：** Global Shard は全ノードへの Raft Learner 複製を行わず、確定したエントリのうち `SHARED` テーブルの差分連鎖（`prev_ref_lsn -> last_ref_lsn`）だけをクラスタ内の全ノード上の軽量参照ミラー（`RefKV` ＋ 専用 `RefCommitHistory`）へ投影する（[`SHARED` テーブルの参照投影（`RefKV`）](architecture.ja.md#shared-テーブルの参照投影refkv)）。これにより、50 ノード環境でも非公開 `GLOBAL` テーブルやグローバル Stream・Queue の書き込み・WAL を 3〜5 台の Global Shard レプリカに閉じ込めたまま、外側 API にシャード分離を一切漏らさず、Global Shard 内での `SHARED` 更新・`GLOBAL` 台帳更新・同期 `EMIT INTO` の単一トランザクション原子性と、全 Tenant Shard からの 2PC なしローカル `SHARED` 参照を両立する。
+* **各データシャードの構成：** Global Shard と各 Tenant Shard は、それぞれ独立した Adjudicator、Raft ログ、State Machine、KV Store、Stream Store、Columnar Store を持つ。1 つのテナントの Table、Append-Only Table、Stream、Queue は必ず同一の Tenant Shard に同居する。
+* **テナントから Tenant Shard への写像：**
   1. **専用ピン留め（Pinned Tenants）：** 明示的に専用シャードへ割り当てたテナント `(tenant_type_id, canonical_id)`（大口テナントの負荷隔離など）は、その `shard_id` に固定する。
-  2. **仮想バケット（Virtual Buckets）：** ピン留めされていないテナントは、テナント型の内部 ID と正規形式のテナント ID の組に対する決定論的ハッシュ（`hash(tenant_type_id, canonical_id) mod 1024`）で 0〜1023 の仮想バケットに写像し、各 Data Shard が重ならない連続区間 `[start, end)` を担当する。同じテナント型かつ同じテナント ID のテーブル行と Stream イベントは、すべて同じ仮想バケット（または同じピン留めシャード）に同居する。
-* **単一ノード構成でも同じシャード抽象：** 単一ノード起動時も、1 プロセス内に Meta 領域と複数（既定 8 個）の論理シャードを同居させて動かす。ノード内の複数シャードの WAL 追記は、ノード共有の CommitLog（グループコミット＋単一 `fsync`）に束ねるため、1 台構成でも物理 I/O はシーケンシャル 1 本に保たれる。後からノードを追加すると、シャードのリーダーを分散するだけで即座に書き込みが水平スケールする。
+  2. **仮想バケット（Virtual Buckets）：** ピン留めされていないテナントは、テナント型の内部 ID と正規形式のテナント ID の組に対する決定論的ハッシュ（`hash(tenant_type_id, canonical_id) mod 1024`）で 0〜1023 の仮想バケットに写像し、各 Tenant Shard が重ならない連続区間 `[start, end)` を担当する。同じテナント型かつ同じテナント ID のテーブル行と Stream・Queue イベントは、すべて同じ仮想バケット（または同じピン留めシャード）に同居する。
+* **単一ノード構成でも同じシャード抽象：** 単一ノード起動時も、1 プロセス内に `'meta'`、`'global'`、および複数（既定 8 個：`'shard_1'`〜`'shard_8'`）の Tenant Shard を同居させて動かす。ノード内の複数シャードの WAL 追記は、ノード共有の CommitLog（グループコミット＋単一 `fsync`）に束ねるため、1 台構成でも物理 I/O はシーケンシャル 1 本に保たれる。後からノードを追加すると、シャードのリーダーを分散するだけで即座に書き込みが水平スケールする。
 
 ## 耐えられる障害
 
-* 各シャード（Meta Raft および各 Data Shard Raft）は、3 台または 5 台のノードにレプリカを配置する。
+* 各シャード（Meta Shard、Global Shard、および各 Tenant Shard）は、3 台または 5 台のノードに投票レプリカを配置する。
 * コミットの成功は、そのシャードの過半数のレプリカがその変更を永続化してから返す。
 * シャードごとに過半数のレプリカが動いていれば、そのシャードの書き込みと読み取りを続ける。3 レプリカ構成は 1 台、5 レプリカ構成は 2 台までの停止に耐える。
 * コミットに成功した変更は、そのシャードの過半数のレプリカのデータが残る限り、失われない。
@@ -33,7 +37,7 @@ osmia \
   --raft-ca /etc/osmia/ca.crt
 ```
 
-* 各ノードは、`--node-id`、`--raft-listen`、`--raft-peers` を指定して起動する。`--raft-peers` は初回のクラスタ形成時にだけ使い、起動後は Meta Raft に永続化されたメンバー構成と `ShardMap` を正とする。
+* 各ノードは、`--node-id`、`--raft-listen`、`--raft-peers` を指定して起動する。`--raft-peers` は初回のクラスタ形成時にだけ使い、起動後は Meta Shard に永続化されたメンバー構成と `ShardMap` を正とする。
 * 起動したノードの動きは、データの有無とフラグで決まる。
 
 | データ | `--raft-listen` | `--raft-peers` | 動き |
@@ -48,7 +52,7 @@ osmia \
 * データが空で `--raft-peers` を指定する場合、`--raft-peers` には重複のないノード ID の一覧を含め、自分の `--node-id` が自分の告知アドレス（`--raft-advertise`、省略時は `--raft-listen`）と同じ値で含まれていなければならない。満たさない場合は、起動しない（終了コード `3`）。
 * データが空で `--raft-peers` を指定して起動したノードがクラスタを形成する前に、`--raft-peers` の他のノードからすでに形成済みのクラスタ（確定した DB の ID を持つノード）の応答を受けた場合は、新しいクラスタを作らずに起動しない（終了コード `3`）。ディスクを失って空になったノードが `--raft-peers` を残したまま再起動したときに、別クラスタの形成を試み続けるのを防ぐためである。`--backup-url` をあわせて指定している場合は、[バックアップと復元](operations.ja.md#バックアップと復元)の印の検査にも従う。
 * 形成済みのクラスタは、構成に入っている `--node-id` であっても、データディレクトリが空のノード（そのクラスタの DB の ID と参加時のメンバー記録を持たないノード）からのレプリカとしての通信を断る。ディスクを失ったノードが同じ `--node-id` で空のデータディレクトリから起動しても、Raft が前提にする永続記録を失ったまま投票やログ複製に加わることはない（復旧の手順は[止まり続けるときの復旧](errors-and-logs.ja.md#止まり続けるときの復旧)のデータの破損と同じである）。
-* ノードが他のノードへ伝え、Meta Raft（[`system.cluster`](system-views.ja.md#systemcluster) の `raft_address`）に記録するアドレスは、名前解決後の IP アドレスではなく告知アドレスの `<host>:<port>` 文字列そのものとする。ノード間の接続と再接続のたびに名前解決を行うため、コンテナや仮想マシンの再作成で IP アドレスが変わっても同じ DNS 名のまま再接続できる。
+* ノードが他のノードへ伝え、Meta Shard（[`system.cluster`](system-views.ja.md#systemcluster) の `raft_address`）に記録するアドレスは、名前解決後の IP アドレスではなく告知アドレスの `<host>:<port>` 文字列そのものとする。ノード間の接続と再接続のたびに名前解決を行うため、コンテナや仮想マシンの再作成で IP アドレスが変わっても同じ DNS 名のまま再接続できる。
 * ノード間通信では、既定で `--tls-cert`、`--tls-key`、`--raft-ca` による mTLS を必須とし、接続先の `<host>`（DNS 名の場合は証明書の DNS SAN、IP アドレスの場合は IP SAN）に対して相手の証明書を検証する。`--insecure` を明示したときだけ平文を許す（[既定の状態](security.ja.md#既定の状態)）。
 * 高可用性構成は、`--in-memory` とは、組み合わせられない（[開発とテスト](operations.ja.md#開発とテスト)）。
 
@@ -56,11 +60,11 @@ osmia \
 
 * すべてのトランザクションおよび `Query` のリクエストは、先頭に `tenant` フィールドを持つ（[API](api.ja.md#grpc-サービス定義)）。
 * **透過プロキシ（全クライアント共通）：** 公式 SDK、CLI、HTTP/JSON クライアント、ロードバランサ経由の接続のいずれも、クラスタの任意のノードへ接続できる。リクエストを受け取ったノード（入口ノード）の API / Router 層が、最新の `ShardMap` を引いて担当シャードへ内部転送して応答する（自分が担当シャードのリーダーであればローカルで処理する）。
-  * カタログ変更・認証と権限・全テナント横断の DML ジョブ登録・マイグレーション記録（すべて専用の `ExecuteCatalogTx` RPC）、およびクラスタ制御・バックグラウンド静止（`PAUSE / RESUME BACKGROUND`）・Outbox 一時停止（`PAUSE / RESUME OUTBOX`）・Consumer と Schedule の一時停止・DDL ジョブと全テナント横断の DML ジョブの制御の `Control` 文は、Meta Raft のリーダーへ転送する（単一テナントおよび非テナントの DML ジョブの制御は対象シャードへ転送し、`DROP OUTBOX` は `FROM` では送信元シャードへ転送し `TO` では全シャードへ並列に送って件数を合算する）。
-  * テナント ID を指定したデータトランザクション（`ExecuteTx` / `Transaction`）と `Query` は、担当 Data Shard へ転送する（書き込みトランザクションはリーダー、読み取り専用 `Query` はサーバーが自動で最適なレプリカへ振り分ける）。
-  * テナント ID を指定しないデータトランザクションは、`SHARED` テーブルへ書き込む場合は Shared Shard のリーダーへ、それ以外（非 `SHARED` テーブル、グローバル Stream、`TRIGGER SCHEDULE`、読み取りのみ）は Shard 0 のリーダーへ転送する（対話型 `Transaction` では `BeginTx.shared_write = true` で Shared Shard 書き込みトランザクションを明示し、既定の `false` では Shard 0 へ転送する）。
-  * `Settle` は、不透明な `receipt` に含まれる不変のテナント情報（テナント型の内部 ID とテナント ID。グローバル Stream では Shard 0）から現行の `ShardMap` で担当シャードのリーダーへ転送する。複数シャードにまたがる複数の操作を 1 回の `Settle` で受けた場合は、シャードごとに並列転送し、一部シャードが応答できない場合も RPC 全体を `UNAVAILABLE` にせず該当する `SettleResult` にエラー理由を返す（[API](api.ja.md#設計方針)）。
-  * `CROSS TENANT` の横断 `Query` と複数シャードにまたがる `Consume` は、入口ノードが対象となる Data Shard へ内部リクエストを発行して束ねる（[読み取りの一貫性](#読み取りの一貫性)）。
+  * カタログ変更・認証と権限・全テナント横断の DML ジョブ登録・マイグレーション記録（すべて専用の `ExecuteCatalogTx` RPC）、およびクラスタ制御・バックグラウンド静止（`PAUSE / RESUME BACKGROUND`）・Outbox 一時停止（`PAUSE / RESUME OUTBOX`）・Consumer／Queue／Schedule の一時停止・DDL ジョブと全テナント横断の DML ジョブの制御の `Control` 文は、Meta Shard のリーダーへ転送する（単一テナントおよび Global Shard の DML ジョブの制御は対象データシャードへ転送し、`DROP OUTBOX` は `FROM` では送信元の Tenant Shard または Global Shard へ転送し `TO` では全データシャードへ並列に送って件数を合算する）。
+  * テナント ID を指定したデータトランザクション（`ExecuteTx` / `Transaction`）と `Query` は、担当 Tenant Shard へ転送する（書き込みトランザクションはリーダー、読み取り専用 `Query` はサーバーが自動で最適なレプリカへ振り分ける）。
+  * テナント ID を指定しないデータトランザクション（`ExecuteTx` / `Transaction`）と通常の `Query`（`CROSS TENANT` のない `Query`）は、SQL を覗き見することなく常に **Global Shard** へ転送する（書き込みトランザクションは Global Shard のリーダー、通常 `Query` は Global Shard の最適なレプリカへ振り分ける）。
+  * `Settle` は、不透明な `receipt` に含まれる不変のテナント情報（テナント型の内部 ID とテナント ID。グローバル Stream・グローバル Queue では Global Shard）から現行の `ShardMap` で担当シャードのリーダーへ転送する。複数シャードにまたがる複数の操作を 1 回の `Settle` で受けた場合は、シャードごとに並列転送し、一部シャードが応答できない場合も RPC 全体を `UNAVAILABLE` にせず該当する `SettleResult` にエラー理由を返す（[API](api.ja.md#設計方針)）。
+  * `CROSS TENANT <query>` の横断 `Query` と複数シャードにまたがる `Consume`（`TENANT` Consumer および `TENANT` Queue）は、入口ノードが対象となる Tenant Shard へ内部リクエストを発行して束ねる（グローバル Consumer・グローバル Queue の `Consume` は Global Shard のリーダーへ転送する。[読み取りの一貫性](#読み取りの一貫性)）。
 * 内部転送の途中でリーダー交代やシャードの移動・分割により転送先から拒否された場合、リクエストが未実行であることが確実であれば、入口ノードが最新の `ShardMap` とリーダー情報を取り直して内部でやり直す。リーダーが不在のとき、または転送先が定まらないときは、クライアントへ `LEADER_UNAVAILABLE` を返す。
 * 入口ノード自身が停止した場合や、ロードバランサの振り分け先が変わった場合は、クライアント（公式 SDK）が接続先へ再接続して自動でやり直す。
 * ロードバランサの振り分けと生存確認には `/readyz` を使う（[エンドポイントと認証](operations.ja.md#エンドポイントと認証)）。
@@ -82,13 +86,13 @@ osmia \
   * 担当シャードに追いついている Read-only Learner がある場合、`Query`（とくに Append-Only テーブルを読むクエリ）を優先して Learner へ振り分ける（OLTP リーダーの CPU とキャッシュを圧迫しないため）。
   * Learner がない場合、入口ノード自身が担当シャードのリーダーまたは追いついているフォロワーであればローカルで `ReadIndex` 実行し、そうでなければ担当シャードのリーダーまたは追いついているフォロワーへ転送する。
 * リーダーでなくなったノードが、古い状態を返すことはない。
-* **`SHARED` テーブルを参照する Data Shard および Shard 0 のリクエスト：** 担当シャード（Data Shard または Shard 0）を処理するノードは、`SHARED` テーブルを参照する `Query`・`ExecuteTx`、およびカタログに `SHARED` テーブルがあるときの対話型 `Transaction`（Shared Shard 自身の書き込みトランザクションを除く）の開始時だけ、先にローカルの Shared Shard レプリカに対してバッチ `ReadIndex` を行い、Shared Shard リーダーの確定位置まで適用を追いつかせてローカルの Shared Shard スナップショットを固定し、その後に担当シャード側でその時点までに `SHARED` 競合検査を通過して提案済みとなったエントリを含む確定位置まで適用を追いつかせて同じ `catalog_version` の担当シャードスナップショットを固定する（フォロワー／Read-only Learner で `Query` を実行する場合も、担当シャードのリーダーが返すこの下限位置まで適用を追いつかせてから読む。TX-3、TX-4、TX-5）。また、実際に `SHARED` テーブルを読んだ Data Shard または Shard 0 の書き込みトランザクションがコミットするときだけ、コミット判定の直前にもバッチ `ReadIndex` でローカルの Shared Shard を最新確定位置まで追いつかせてからローカル Shared Shard `CommitHistory` と競合を照合する（TX-3。[整合性・性能・運用を支える内部設計と周辺部品](architecture.ja.md#整合性性能運用を支える内部設計と周辺部品)）。`SHARED` テーブルを使わない通常の読み書きは Shared Shard の `ReadIndex` を一切行わない。
-* **`CROSS TENANT` の横断 `Query`：** 入口ノードが対象となる全 Data Shard へ並列に `Query` を発行し、結果をマージ（必要に応じてシャードごとの部分集計→最終集約）して返す。各シャード内は線形化可能な最新スナップショットを読むが、異なるシャード間の厳密な同一瞬間スナップショットは約束しない（[保証](../guarantees.ja.md#同一テナント内での順序)）。横断 `Query` の作業メモリの数え方は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
-* **複数シャードをまたぐ `Consume`：** 各 Data Shard のリーダーがローカルでテナント間の公平配信（`max_inflight_per_tenant` と順序キー直列化）を行い、入口ノードが全 Data Shard からクレジットをラウンドロビン配分して受け取る。
+* **`SHARED` テーブルを参照する Tenant Shard のリクエスト：** Global Shard は `SHARED` テーブルの正本自身を持つため単一シャード読み取りで完結する。Tenant Shard を処理するノードは、`SHARED` テーブルを参照する `Query`・`ExecuteTx` の開始時、および対話型 `Transaction` で初めて `SHARED` テーブルを参照するステップの実行時に、Global Shard リーダーへのバッチ `RefReadIndex` でローカル `RefKV` を確定参照位置 `last_ref_lsn` まで追いつかせて同じ `catalog_version` の `RefKV` スナップショットを固定し、担当 Tenant Shard 側も先行する参照検査チケットが完了した `barrier_lsn` 以上でスナップショットを固定する（フォロワー／Learner での `Query` も担当リーダーが返す `barrier_lsn` まで適用を待ってから読む。TX-3、TX-4、TX-5）。さらに、実際に `SHARED` テーブルを読んだ Tenant Shard の書き込みトランザクションがコミットするときだけ、Adjudicator の直列ロックを握らずに単調チケット発行と `RefReadIndex` 追いつきを行い、ローカル `RefCommitHistory` と競合を照合する（[`SHARED` テーブルの参照投影（`RefKV`）](architecture.ja.md#shared-テーブルの参照投影refkv)）。`SHARED` テーブルを使わない通常の読み書き（対話型 `BeginTx` を含む）は Global Shard との通信を一切行わない。
+* **`CROSS TENANT <query>` の横断 `Query`：** 入口ノードが対象となる全 Tenant Shard へ並列に `Query` を発行し、結果をマージ（必要に応じてシャードごとの部分集計→最終集約）して返す。各シャード内（および `SHARED` テーブルを参照する場合は各ワーカーのローカル `RefKV`）は線形化可能な最新スナップショットを読むが、異なるシャード間の厳密な同一瞬間スナップショットは約束しない（[保証](../guarantees.ja.md#同一テナント内での順序)）。横断 `Query` の作業メモリの数え方は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
+* **複数シャードをまたぐ `Consume`：** 各 Tenant Shard のリーダーがローカルでテナント間の公平配信（`max_inflight_per_tenant` と順序キー直列化）を行い、入口ノードが全 Tenant Shard からクレジットをラウンドロビン配分して受け取る。
 
 ## メンバー変更とリーダー移譲
 
-通常のシャード配置・レプリカ数維持（3 または 5 レプリカ）・ノード追加時の分散・ノード削除時のシャード退避・サイズ増加時のシャード分割は、Meta Raft が自動で調整する。運用者が手動で行う操作は必要最小限の宣言的コマンドに限る（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+通常のシャード配置・レプリカ数維持（3 または 5 レプリカ）・ノード追加時の分散・ノード削除時のシャード退避・サイズ増加時のシャード分割は、Meta Shard が自動で調整する。運用者が手動で行う操作は必要最小限の宣言的コマンドに限る（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 
 ```sql
 ALTER CLUSTER ADD NODE <式> AT <式>;
@@ -114,10 +118,10 @@ osmia finalize
 
 * `PIN TENANT` と `UNPIN TENANT` の `<型名>` は[テナント型](types.ja.md#テナント型)、`<式>` はそのテナント型の式（`NULL` や非正規形式は `INVALID_VALUE`）であり、CLI の `<tenant-type>:<tenant-id>` は最初の `:` で型名（`.` を含まない場合は `public.<型名>`）と ID に分ける。その他の文の `<式>` は、ノード ID、アドレス、シャード ID を表す `STRING` の式である。`ALTER CLUSTER ADD NODE`（`osmia cluster add`）のアドレスには、[起動と設定](operations.ja.md#起動と設定)の `--raft-advertise` と同じ規則（ホスト名または未指定でない IP アドレスと、`1`〜`65535` のポート）を適用し、合わない場合はエラー（`INVALID_VALUE`）とする。
 * これらの文は、`admin` のロールを持つ認証情報だけが実行できる。運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。
-* **シャード移動と自動リバランス：** ノードの追加・削除や負荷の偏りに応じ、Meta Raft が対象シャードの Raft グループへ移動先ノードを Learner として追加し、`InstallSnapshot` で追いつかせてから Voter へ昇格し、必要ならリーダーを移譲したうえで移動元ノードを外す（ただし Shared Shard は稼働中の全ノードにレプリカを保つため、投票レプリカ数を超えるクラスタで稼働中ノードから Shared Shard の Voter を別ノードへ移すときは、移動元ノードを Read-only Learner へ降格して残す。Shard 0 は通常の Data Shard と同じく移動元ノードから外せる）。書き込みと読み取りを止めずに行う。
-* **シャード分割（自動）：** シャードのデータ量や負荷が閾値を超えた場合、対象シャードが担当する仮想バケット区間 `[a, b)` を `[a, m)` と `[m, b)` に 2 分割する。元のチェックポイントから 2 つの新シャードを構築して追いつかせた後、移動元シャードの Raft ログで移行対象区間の新規コミットを永続的に遮断し、その遮断位置まで新シャードを追いつかせたうえで、Meta Raft で `ShardMap` の `epoch` を条件付きで原子的に切り替える（切替の短い間に対象区間へ届いた未実行リクエストは `LEADER_UNAVAILABLE` となり、[クライアントからの接続](#クライアントからの接続)に従って自動でやり直される。[整合性・性能・運用を支える内部設計と周辺部品](architecture.ja.md#整合性性能運用を支える内部設計と周辺部品)）。テナント付き KV キーは `tenant_id` の直前に 2 バイトの `bucket_id` を持つため、切替後に不要になったバケット区間は範囲の削除で回収する（[キーの種類](architecture.ja.md#キーの種類)）。
-* **大口テナントの専用シャード化（`PIN TENANT` / `UNPIN TENANT`）：** `PIN TENANT <型名> <式>` は指定テナント `(type, id)`（KV キー、Stream イベント、Columnar パート、未配送の送信 Outbox と受信重複排除記録、Fence 状態、ジョブ進捗、統計を含む）を自動で新しい専用シャードへ切り出して他テナントから物理的に隔離する。`UNPIN TENANT <型名> <式>` は共有の仮想バケットシャードへ戻す。どちらもシャード分割と同じく移動元の永続遮断と追いつきを経て Meta Raft の `ShardMap` `epoch` 切替で所有権を移し、コミット済みトランザクションや非同期 Outbox イベントの消失・二重確定を起こさない（[不変条件](architecture.ja.md#不変条件)の SH-2、EV-11）。
-* **Read-only Learner 管理（`ADD LEARNER` / `REMOVE LEARNER`）：** 集計クエリ負荷の隔離用に、指定シャード（Data Shard および Shard 0）の投票権なしレプリカ（Learner）を任意ノードへ追加・削除する。なお、Shared Shard については投票レプリカ数（3 または 5 台）を超えるすべてのノードに Meta Raft が自動で Read-only Learner を維持するため、稼働中ノードから Shared Shard の Learner を手動で外す `REMOVE LEARNER` は `INVALID_STATE` で拒否する。
+* **シャード移動と自動リバランス：** ノードの追加・削除や負荷の偏りに応じ、Meta Shard が対象データシャード（Global Shard または Tenant Shard）の Raft グループへ移動先ノードを Learner として追加し、`InstallSnapshot` で追いつかせてから Voter へ昇格し、必要ならリーダーを移譲したうえで移動元ノードを外す。書き込みと読み取りを止めずに行う。
+* **シャード分割（自動）：** シャードのデータ量や負荷が閾値を超えた場合、対象シャードが担当する仮想バケット区間 `[a, b)` を `[a, m)` と `[m, b)` に 2 分割する。元のチェックポイントから 2 つの新シャードを構築して追いつかせた後、移動元シャードの Raft ログで移行対象区間の新規コミットを永続的に遮断し、その遮断位置まで新シャードを追いつかせたうえで、Meta Shard で `ShardMap` の `epoch` を条件付きで原子的に切り替える（切替の短い間に対象区間へ届いた未実行リクエストは `LEADER_UNAVAILABLE` となり、[クライアントからの接続](#クライアントからの接続)に従って自動でやり直される。[整合性・性能・運用を支える内部設計と周辺部品](architecture.ja.md#整合性性能運用を支える内部設計と周辺部品)）。テナント付き KV キーは `tenant_id` の直前に 2 バイトの `bucket_id` を持つため、切替後に不要になったバケット区間は範囲の削除で回収する（[キーの種類](architecture.ja.md#キーの種類)）。
+* **大口テナントの専用シャード化（`PIN TENANT` / `UNPIN TENANT`）：** `PIN TENANT <型名> <式>` は指定テナント `(type, id)`（KV キー、Stream・Queue イベント、Columnar パート、未配送の送信 Outbox と受信重複排除記録、Fence 状態、ジョブ進捗、統計を含む）を自動で新しい専用シャードへ切り出して他テナントから物理的に隔離する。`UNPIN TENANT <型名> <式>` は共有の仮想バケットシャードへ戻す。どちらもシャード分割と同じく移動元の永続遮断と追いつきを経て Meta Shard の `ShardMap` `epoch` 切替で所有権を移し、コミット済みトランザクションや非同期 Outbox イベントの消失・二重確定を起こさない（[不変条件](architecture.ja.md#不変条件)の SH-2、EV-11）。
+* **Read-only Learner 管理（`ADD LEARNER` / `REMOVE LEARNER`）：** 集計クエリ負荷の隔離用に、指定したデータシャード（Global Shard または Tenant Shard）の投票権なしレプリカ（Learner）を任意ノードへ追加・削除する（Meta Shard への指定は `INVALID_REQUEST`）。
 * **遅れたフォロワー／Learner 向けの Raft ログ保持上限：** 停止または分断したレプリカのためにリーダーがチェックポイント済みの古い Raft ログ（WAL セグメント）を無制限に保持してディスクを使い切るのを防ぐため、各シャードが追いつき用に保持するチェックポイント済みログ量には上限（`4 GiB`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を設ける。保持量がこの上限を超えた場合、またはノードの空き容量が `DISK_FULL` 閾値に近づいた場合は、リーダーはチェックポイント済みの古いログセグメントを切り捨て、復帰したレプリカにはログ差分の代わりに最新のチェックポイント（`InstallSnapshot`）を送って追いつかせる。保持量と各ピアの遅れは `osmia_wal_retained_bytes` と `osmia_raft_peer_lag_bytes` で監視できる（[監視指標](operations.ja.md#監視指標)）。
 * 1 ノードに配置できるシャード数には上限を設ける（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。上限を超える配置・ピン留め・Learner 追加は `INVALID_STATE` で拒否する。
 * `ALTER CLUSTER FINALIZE UPGRADE` は、新しいディスクフォーマットへ切り替える（[アップグレード](operations.ja.md#アップグレード)）。すべてのノードが新しいバイナリで動いているときだけ成功する。そうでなければ、エラー（`INVALID_STATE`）とする。
@@ -144,7 +148,7 @@ osmia finalize
 
 * 各シャードのリーダーは、前の照合のエントリの時刻から 24 時間たったら、そのシャードの照合のエントリを Journal へ渡す。照合のエントリがまだなければ、すぐに渡す。
 * 照合のエントリは、その時刻をシャードの状態に記録する。それ以外の状態は変えない。リーダーが替わっても、新しいリーダーは記録した時刻から数える。
-* 各レプリカは、照合のエントリを適用したら、その位置のシャードの状態の要約（KV Store、Stream Store、Columnar Store のすべてを含む。[バックアップ・復旧・チェックポイント統一](architecture.ja.md#バックアップ復旧チェックポイント統一)、[Raft の Journal](architecture.ja.md#raft-の-journal)）を計算して、シャードのリーダーに伝える。計算の間も、後のエントリの適用は止めない。
+* 各レプリカは、照合のエントリを適用したら、その位置のシャードの状態の要約（KV Store、Stream Store、Columnar Store のすべてを含む。[バックアップ・復旧・チェックポイント統一](architecture.ja.md#バックアップ復旧チェックポイント統一)、[Raft の Journal](architecture.ja.md#raft-の-journal)）を計算して、シャードのリーダーに伝える。計算の間も、後のエントリの適用は止めない。あわせて Global Shard の照合エントリでは、`SHARED` テーブルキー範囲のみの要約（`ref_digest`）も計算・確定し、Global Shard のレプリカを持たないノードを含む全ノードが自ノードのローカル `RefKV` の同一位置の要約と照合する（不一致のノードはレプリカの不一致と同じく停止する。[`SHARED` テーブルの参照投影（`RefKV`）](architecture.ja.md#shared-テーブルの参照投影refkv)）。
 * 要約は、照合のエントリの位置の状態を読む視点から計算する。状態の写しは書かない。視点は、計算を終えるまで、その位置の状態を保つ。
 * チェックポイントを受け取って、照合のエントリの位置を飛ばしたレプリカは、その照合に加わらない。
 * 投票レプリカ（Voter）のうち、過半数が同じ要約を伝えたら、それを正しい要約とする。Read-only Learner も要約を計算してリーダーに伝える。正しい要約と違う要約を伝えたノード（リーダー・フォロワー・Read-only Learner のすべてを含む）は止まる。
@@ -155,7 +159,7 @@ osmia finalize
 
 ## バックアップとアップグレード
 
-* バックアップは、Meta Raft および各 Data Shard のリーダーが、それぞれ自分のベースチェックポイントと WAL を `--backup-url` 配下のシャード別領域へ送信する（[バックアップと復元](operations.ja.md#バックアップと復元)）。
+* バックアップは、Meta Shard（`'meta'`）、Global Shard（`'global'`）、および各 Tenant Shard（`'shard_1'`, ...）のリーダーが、それぞれ自分のベースチェックポイントと WAL を `--backup-url` 配下のシャード別領域（`shards/meta/...`、`shards/global/...`、`shards/shard_1/...`）へ送信する（[バックアップと復元](operations.ja.md#バックアップと復元)）。
 * アップグレードは、ノードを 1 台ずつバイナリ差し替えとリーダー移譲・再起動を行うことで無停止で行える（[アップグレード](operations.ja.md#アップグレード)）。
 
 ## 過半数喪失時の復旧

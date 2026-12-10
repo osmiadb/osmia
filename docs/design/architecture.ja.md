@@ -50,11 +50,11 @@
 
 エントリは、SQL の文ではなく、文を実行した結果の書き込みを持つ。現在の時刻、乱数、採番の値、トランザクションの順序は、段階 2 までに決まり、エントリに入る。そのため、段階 4 は、同じエントリの列から、いつでも、どのノードでも、同じ状態を作る。
 
-テーブルの行、Stream のイベント、カタログは、確定したエントリを `LSN` の順に適用した結果である。再起動、バックアップからの復元、新しいノードの追加は、どれも、ある `LSN` の時点の永続した状態に、その後のエントリを適用して、状態を作る。この永続した状態を、チェックポイントと呼ぶ。チェックポイントを置く元だけが違う。再起動ではローカルのディスク、復元ではバックアップ、新しいノードではリーダーである。
+テーブルの行、Stream・Queue のイベント、カタログは、確定したエントリを `LSN` の順に適用した結果である。再起動、バックアップからの復元、新しいノードの追加は、どれも、ある `LSN` の時点の永続した状態に、その後のエントリを適用して、状態を作る。この永続した状態を、チェックポイントと呼ぶ。チェックポイントを置く元だけが違う。再起動ではローカルのディスク、復元ではバックアップ、新しいノードではリーダーである。
 
 責務のほかに、次のものがある。
 
-* **シャードと Meta Raft：** クラスタは 1 つの Meta Raft グループ（カタログ・認証・`ShardMap`）と、複数の Data Shard Raft グループ（Shard 0 のグローバル領域、およびテナント別シャード）からなる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。上の 4 つの責務は、シャードごとに独立して動く。単一ノード構成でも、1 つのプロセスの中に Meta 領域と複数シャードを同居させて同じ境界で動かす。
+* **3 種類のシャード：** クラスタは 1 つの Meta Shard（`'meta'`：カタログ・認証・`ShardMap`）、1 つの Global Shard（`'global'`：全非テナントデータ）、および複数の Tenant Shard（`'shard_1'`, `'shard_2'`, ...：テナント分割データ）からなる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。上の 4 つの責務は、各シャードごとに独立して動く。単一ノード構成でも、1 つのプロセスの中に `'meta'`・`'global'`・複数 Tenant Shard を同居させて同じ境界で動かす。
 * **Storage（3 つの Store）：** 各シャードの Storage は、State Machine、KV Store、Stream Store、Columnar Store からなる。State Machine がエントリを適用し、3 つの Store が状態を保つ。
 * **位置（`LSN`）：** 位置はシャードごとに `LSN` で表す。スナップショットの時点、チェックポイントの時点、エントリの位置、適用が済んだ位置が、これに当たる。エントリは、コミット時刻を 1 つ持つ（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。
 * **ノードと共有 CommitLog：** ノードは、自分が担当する複数シャードの責務と API / Router 層を 1 つのプロセスにまとめ、始め、止める。シャードごとに、リーダーかフォロワーか Learner かの役割を持つ。Adjudicator を動かすのは、そのシャードのリーダーだけである（[高可用性構成](high-availability.ja.md)）。ノード内の複数シャードの WAL / Raft ログ追記は、ノード共有の CommitLog（グループコミット＋単一 `fsync`）に束ねる。ノードはプロセスの全体の状態を持たないため、1 つのプロセスがテストで複数のノードを持てる。
@@ -84,9 +84,9 @@
    * コミットの検証と読み取りを始める位置の規則は、リーダーを選び直したときにも、リーダーを移譲したとき（`ALTER CLUSTER TRANSFER LEADER`）にも、当てはまる。
 
 2. **Journal（ノード共有 CommitLog ＋ シャード別 Raft）**
-   * シャード内では、複数トランザクションの「Table 差分＋Append-Only 行追記＋Stream イベント群＋決着・`SEEK` 操作＋冪等キー」を束ねてシャードの `LSN` を採番する。ノード内に同居する複数シャードの追記は、ノード共有 CommitLog で CRC チェックサム付き 1 回のシーケンシャル `write` と明示的 `fsync` に束ねる。非同期フラッシュによる永続性の欠損は許容しない。
+   * シャード内では、複数トランザクションの「Table 差分＋Append-Only 行追記＋Stream・Queue イベント群＋決着・`SEEK` 操作＋冪等キー」を束ねてシャードの `LSN` を採番する。ノード内に同居する複数シャードの追記は、ノード共有 CommitLog で CRC チェックサム付き 1 回のシーケンシャル `write` と明示的 `fsync` に束ねる。非同期フラッシュによる永続性の欠損は許容しない。
    * **単一ノード構成：** 1 プロセス内の複数シャードをノード共有 CommitLog に書き込み、オブジェクトストレージへ非同期でシャード別 WAL をアーカイブする（[バックアップと復元](operations.ja.md#バックアップと復元)）。
-   * **高可用性構成（Multi-Raft）：** Meta Raft（1 グループ）と Data Shard ごとの Raft グループ（各 3 台または 5 台）で複製する。同一テナントの Table、Append-Only Table、Stream を 1 本のシャード Raft ログで複製し、2 相コミット（2PC）の発生を構造的に防ぎながら書き込みを水平スケールさせる（[高可用性構成](high-availability.ja.md)）。
+   * **高可用性構成（Multi-Raft）：** Meta Shard（1 グループ）、Global Shard（1 グループ）、および Tenant Shard ごとの Raft グループ（各 3 台または 5 台）で複製する。同一テナントの Table、Append-Only Table、Stream、Queue を 1 本の Tenant Shard Raft ログで（非テナントデータは単一の Global Shard Raft ログで）複製し、2 相コミット（2PC）の発生を構造的に防ぎながら書き込みを水平スケールさせる（[高可用性構成](high-availability.ja.md)）。
    * **`--in-memory`：** 永続化しない Journal を使う。プロセスが動いている間は、下の約束を守る（[開発とテスト](operations.ja.md#開発とテスト)）。
    * Journal は、どの構成でも、各シャードについて次のことを約束する。
      * エントリに、受け取った順に `LSN` を採番する。
@@ -109,7 +109,7 @@
 | 投影先 | 物理構造 | 設計規律と最適化 |
 | --- | --- | --- |
 | **KV Store** | ソート済み KV へのエンコード。キーの種類と形は、[キーの種類](#キーの種類)にある。 | 通常 Table・索引・カタログ・メタデータを持つ。トランザクションと `Query` のために任意の `LSN` 時点のスナップショット（MVCC）を提供する。添付ファイルなどの大きな値は KV 本体とは別の領域へ分離し、コンパクションでの書き直しを抑える。 |
-| **Stream Store** | Stream 別の追記専用セグメントファイル（`.seg`）＋ メタデータ | イベントの列の値はテーブル行と同じ列 ID タグ付き TLV で符号化し（即時 `ALTER STREAM` で `.seg` の書き直しを不要にする）、配信や読み取りまで不要な展開を抑えて OS ページキャッシュを活用する（gRPC・TLS と両立しない `sendfile` は使わない）。過去ログの大量読み取り時は `posix_fadvise(DONTNEED)` 等で OLTP キャッシュの汚染を防ぐ。セグメント単位の独立 RW ロックと同時 I/O 上限で、バックグラウンド I/O が OLTP を圧迫しないようにする。 |
+| **Stream Store** | Stream・Queue 別の追記専用セグメントファイル（`.seg`）＋ メタデータ | イベントの列の値はテーブル行と同じ列 ID タグ付き TLV で符号化し（即時 `ALTER { STREAM | QUEUE }` で `.seg` の書き直しを不要にする）、配信や読み取りまで不要な展開を抑えて OS ページキャッシュを活用する（gRPC・TLS と両立しない `sendfile` は使わない）。過去ログの大量読み取り時は `posix_fadvise(DONTNEED)` 等で OLTP キャッシュの汚染を防ぐ。セグメント単位の独立 RW ロックと同時 I/O 上限で、バックグラウンド I/O が OLTP を圧迫しないようにする。 |
 | **Columnar Store** | 時間パーティション別の不変列指向ファイル（`.cpart`）＋ KV 上のパート一覧 | Append-Only Table（[列指向ストレージ](columnar-storage.ja.md)）を持つ。Row Group 単位の列圧縮と ZoneMap により不要列・不要時間帯を読み飛ばす。KV ブロックキャッシュとは独立した有界キャッシュを使い、集計スキャンが OLTP キャッシュを汚染しないようにする。 |
 
 ## KV Store の符号化
@@ -137,8 +137,8 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
   * `DROP TABLE`、`ALTER TABLE ... DROP INDEX`、ユニーク制約の削除、`DROP LINK` で不要になった自動ビットマップ索引、`DROP COLUMN` で消える単一列索引と採番カウンタ、索引の追加、ユニーク制約の追加、テナント ID を指定していないトランザクションの `TRUNCATE TABLE`、テナント ID を指定していないトランザクションの走査、`system.table_tenants` の 1 行が、これに当たる。`DROP TABLE` は、通常テーブルでは行、Row ID カウンタと対応表、索引のエントリ、ユニーク制約のエントリ、採番のカウンタの範囲を消す（Append-Only テーブルのキーと `.cpart` の消し方は [TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除) にある）。
   * `PURGE TENANT` は、`TENANT KEY` を宣言した通常テーブルごとに、行、Row ID カウンタと対応表、索引、ユニーク制約、`AUTO_INCREMENT` の列のそれぞれについて、そのテナントの範囲を 1 つ使う（Append-Only テーブルは [TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除) にある）。冪等キーとテナントの統計については、それぞれ、そのテナントの範囲を 1 つ使う。
   * 理由：テーブルの数は、スキーマで決まり、運用者が管理する。テナントの数は、データで決まり、上限がない。上限のない単位をキーの先頭に置くと、1 つのテーブルへの操作の費用が、データベースの全体のテナントの数に比例する。
-* Consumer の状態のキーは、Consumer の ID、テナント ID の順に絞れる。そのため、1 つの Consumer の状態は、1 つの範囲である。そのうち、1 つのテナントの分も、1 つの範囲である。`DROP CONSUMER` は、その Consumer の範囲を 1 つ消す。`PURGE TENANT` は、Consumer ごとに、そのテナントの範囲を 1 つ使う。
-  * 理由：状態のキーが Consumer の名前を持つと、同じ名前で作り直した Consumer が、古い状態を読む。Consumer の ID を先頭に置くと、`DROP CONSUMER` が 1 つの範囲で済む。テナント ID を次に置くと、`PURGE TENANT` が 1 つの Consumer に 1 つの範囲で済む。テーブルのキーと同じ考え方である。
+* Consumer および Queue の消費状態（待機・処理中・期限タイマー・順序キー・DLQ・完了記録）のキーは、対象オブジェクトの ID（Consumer の ID または Queue の ID）、`(bucket_id, tenant_id)` の順に絞れる。そのため、1 つの Consumer または 1 つの Queue の消費状態は 1 つの範囲であり、そのうち 1 つのテナントの分も 1 つの範囲である。`Queue` は単一の `ObjectID` で Stream Store（`.seg` と可視・未可視イベント索引）と単一消費状態キー空間を一体として使い、`DROP CONSUMER` / `DROP QUEUE` はその ID の範囲を消し、`PURGE TENANT` は各 Consumer・各 Queue ごとにそのテナントの範囲を 1 つ使う（Stream 側で未マッチイベントを追跡する `StreamUnmatchedKey` や `DROP CONSUMER` 時の差し戻しは不要であり持たない）。
+  * 理由：状態のキーがオブジェクトの名前を持つと、同じ名前で作り直したオブジェクトが古い状態を読む。オブジェクトの ID を先頭に置くと、`DROP` が 1 つの範囲で済み、テナント ID を次に置くと `PURGE TENANT` が 1 オブジェクトにつき 1 つの範囲で済む。テーブルのキーと同じ考え方である。
 * Schedule の最後に数えた予定の時刻（[出す規則](schedules.ja.md#出す規則)）は、`schedule_state` のキーに、Schedule の ID で持つ。
   * 理由：キーが Schedule の名前を持つと、同じ名前で作り直した Schedule が、古い Schedule の時刻を引き継ぐ。CR-3 は、その Schedule が有効である間の予定の時刻を、1 回ずつ数える。古い時刻を引き継ぐと、新しい Schedule が、古い Schedule の予定の時刻を数える。
 * ユニーク制約のエントリのキーは、索引のエントリと同じく、行の主キーで終わる。そのため、制約の列に `NULL` を持つ行も、1 つのエントリを持つ。
@@ -148,19 +148,19 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 
 ### カタログ
 
-* カタログは、名前空間、名目型、テーブル、Stream、Consumer、Schedule の定義と、ロール、権限、トークン、トークンの発行元、およびマイグレーションの記録（[記録](migrations.ja.md#記録)）である。カタログのキーの種類は、[`defs/keys.txtpb`](../../defs/keys.txtpb) で `kind` が `KEY_KIND_CATALOG` のものである。どれも、テナント ID の部分を持たない。
-  * 理由：カタログは、どのテナントにも属さず、Meta Raft が一元管理する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
-* 名前空間、名目型、テーブル、Stream、Consumer、Schedule の定義は、Meta Raft の KV Store の `descriptor` キーに、その ID で持つ。テーブルの定義は、列、リンク、`SHARED` の有無、索引、制約、最大の ID、キーの符号化の版を持つ。Stream の定義は、列、制約、最大の ID、その Stream を購読する Consumer の一覧、およびその Stream へ発行する Schedule の一覧を持つ。
-  * 理由：定義を Meta Raft の KV Store に置くことで、同じ定義を変える 2 つの DDL トランザクション（同じ Stream 上の `CREATE CONSUMER`、`DROP CONSUMER`、`CREATE SCHEDULE`、`DROP SCHEDULE`、`ALTER STREAM`、`DROP STREAM` を含む）は普通の競合の条件で競合する（[競合の条件](transactions.ja.md#競合の条件)）。Data Shard は Meta Raft からカタログの差分を非同期に同期してローカルキャッシュする。
+* カタログは、名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule の定義と、ロール、権限、トークン、トークン発行元、およびマイグレーションの記録（[記録](migrations.ja.md#記録)）である。カタログのキーの種類は、[`defs/keys.txtpb`](../../defs/keys.txtpb) で `kind` が `KEY_KIND_CATALOG` のものである。どれも、テナント ID の部分を持たない。
+  * 理由：カタログは、どのテナントにも属さず、Meta Shard が一元管理する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
+* 名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule の定義は、Meta Shard の KV Store の `descriptor` キーに、その ID で持つ。テーブルの定義は、列、リンク、スコープ（`TENANT` / `GLOBAL` / `SHARED`）、索引、制約、最大の ID、キーの符号化の版を持つ。Stream の定義は、列、リンク、制約、スコープ、最大の ID、その Stream を購読する Consumer の一覧、およびその Stream へ発行する Schedule の一覧を持つ。Queue の定義は、列、リンク、制約、スコープ、配信・DLQ・完了記録の設定、最大の ID、およびその Queue へ発行する Schedule の一覧を持つ。
+  * 理由：定義を Meta Shard の KV Store に置くことで、同じ定義を変える 2 つの DDL トランザクション（同じ Stream や Queue 上の `CREATE CONSUMER`、`DROP CONSUMER`、`CREATE SCHEDULE`、`DROP SCHEDULE`、`ALTER`、`DROP` を含む）は普通の競合の条件で競合する（[競合の条件](transactions.ja.md#競合の条件)）。各データシャードは Meta Shard からカタログの差分を非同期に同期してローカルキャッシュする。
 * 名前は、`name` のキーに持つ。キーは、名前空間の ID と名前である。値は、オブジェクトの種類と ID である。名前空間の名前は、名前空間の ID の部分が空のキーに持つ。
-  * 理由：名前を定義とは別のキーにすると、名前の変更は、小さな書き込み 1 つで済む。行と索引のエントリのキーは、名前ではなく ID を持つので、変わらない。名目型、テーブル、Stream、Consumer、Schedule は、1 つの名前空間の中で、名前を共有する（[名前の一意性](objects.ja.md#名前の一意性)）。そのため、名前の種類は 1 つでよい。
-* Consumer と Schedule の定義、ならびにインスタンス全体のバックグラウンド静止状態（`PAUSE / RESUME BACKGROUND`）と Outbox 配送の一時停止状態（`PAUSE / RESUME OUTBOX`）は、止めているかどうかをカタログに持つ（[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)、[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)）。
-  * 理由：止めた状態は、再起動、リーダーの交代、復元、複製の後も変わらない。カタログは、Meta Raft の KV Store の状態なので、これを満たす。
+  * 理由：名前を定義とは別のキーにすると、名前の変更は、小さな書き込み 1 つで済む。行と索引のエントリのキーは、名前ではなく ID を持つので、変わらない。名目型、テーブル、Stream、Queue、Consumer、Schedule は、1 つの名前空間の中で、名前を共有する（[名前の一意性](objects.ja.md#名前の一意性)）。そのため、名前の種類は 1 つでよい。
+* Consumer・Queue・Schedule の定義、ならびにインスタンス全体のバックグラウンド静止状態（`PAUSE / RESUME BACKGROUND`）と Outbox 配送の一時停止状態（`PAUSE / RESUME OUTBOX`）は、止めているかどうかをカタログに持つ（[一時停止](consumers.ja.md#一時停止)、[一時停止](queues.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)、[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)）。
+  * 理由：止めた状態は、再起動、リーダーの交代、復元、複製の後も変わらない。カタログは、Meta Shard の KV Store の状態なので、これを満たす。
 * ロール、権限、トークン、トークンの発行元、およびマイグレーションの記録は、カタログの一部である。
-  * 理由：これらは、Meta Raft 上のトランザクションで変わる。定義と同じキーの空間に置くと、`REVOKE` と同じ権限を変える・確かめる並行の文は普通の競合の条件で競合し（[競合の条件](transactions.ja.md#競合の条件)）、DDL・権限変更・全テナント横断 DML ジョブの登録とマイグレーションの記録も 2 相コミットなしに 1 回の Meta Raft コミットで原子的に確定できる。
+  * 理由：これらは、Meta Shard 上のトランザクションで変わる。定義と同じキーの空間に置くと、`REVOKE` と同じ権限を変える・確かめる並行の文は普通の競合の条件で競合し（[競合の条件](transactions.ja.md#競合の条件)）、DDL・権限変更・全テナント横断 DML ジョブの登録とマイグレーションの記録も 2 相コミットなしに 1 回の Meta Shard コミットで原子的に確定できる。
 * DB が発行したトークンは、値のハッシュから、`token_hash` のキーで引く。
   * 理由：認証は、リクエストごとに行い、メモリにキャッシュする。キャッシュにないときは、リクエストが送った値から、トークンを引くキーが要る。
-* カタログの版（`catalog_version`）は、Meta Raft でカタログのキーを書いた、または消した、最後のエントリの `LSN` である。各 Data Shard の適用の記録は、そのシャードが同期しているローカルカタログの版を持ち、エントリと同じ書き込みで永続する。そのため、スナップショットは、データ、`LSN`、ローカルカタログの版を、1 つの状態から渡す。
+* カタログの版（`catalog_version`）は、Meta Shard でカタログのキーを書いた、または消した、最後のエントリの `LSN` である。各データシャード（Global Shard および各 Tenant Shard）の適用の記録は、そのシャードが同期しているローカルカタログの版を持ち、エントリと同じ書き込みで永続する。そのため、スナップショットは、データ、`LSN`、ローカルカタログの版を、1 つの状態から渡す。
   * 理由：同じカタログの版のスナップショットは、同じカタログを持つ。そのため、Query Processor は、定義を、版ごとに 1 回だけ解けばよい。定義が変わらないテーブルへの文は、定義を解かない。版を状態とは別に読むと、ある `LSN` のデータと、別の `LSN` の定義を組み合わせうる。
 * 文は、自分のスナップショットのカタログの版の定義を使う。DDL トランザクションの中でカタログのキーを書いた後の文は、そのトランザクションの書き込みを重ねたカタログを使う。
   * 理由：版のカタログは、まだコミットしていない書き込みを含まない。同じ DDL トランザクションの `CREATE TYPE` や `CREATE TABLE` の後の別テーブルの定義変更や `LINK` 定義などは、作った型やテーブルの定義を使う。
@@ -188,9 +188,9 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 
 ### ID の規則
 
-* 名前空間、名目型、テーブル、列、リンク、索引、制約、Stream、Consumer、Schedule、トークンは、作るときに ID を受け取る。一度与えた ID は、別のオブジェクトに与えない。オブジェクトを削除した後も、同じである。
-  * 理由：行は、値を列の ID の下に持つ。削除した列の値は、その行を次に書くまで、行に残る（[領域の回収](schema-changes.ja.md#領域の回収)）。新しい列が同じ ID を受け取ると、古い値が、新しい列の値として現れる。型が違えば、古いバイト列を、新しい列の型で読む。どの場合も、エラーにはならない。
-* テーブルと Stream ごとに、そのオブジェクトが列、リンク、索引、制約のそれぞれに与えた最大の ID を持つ。名前空間、名目型、テーブル、Stream、Consumer、Schedule、トークンの ID については、インスタンスが、これらに与えた最大の ID を 1 つ持つ（`id_counter`）。これらの値は、増えるだけである。新しい ID は、この値より大きい。
+* 名前空間、名目型、テーブル、列、リンク、索引、制約、Stream、Queue、Consumer、Schedule、トークン、トークン発行元は、作るときに ID を受け取る。一度与えた ID は、別のオブジェクトに与えない。オブジェクトを削除した後も、同じである。
+  * 理由：行とイベントは、値を列の ID の下に持つ。削除した列の値は、その行を次に書くまで、行に残る（[領域の回収](schema-changes.ja.md#領域の回収)）。新しい列が同じ ID を受け取ると、古い値が、新しい列の値として現れる。型が違えば、古いバイト列を、新しい列の型で読む。どの場合も、エラーにはならない。
+* テーブル・Stream・Queue ごとに、そのオブジェクトが列、リンク、索引、制約のそれぞれに与えた最大の ID を持つ。名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule、トークン、トークン発行元の ID については、インスタンスが、これらに与えた最大の ID を 1 つ持つ（`id_counter`）。これらの値は、増えるだけである。新しい ID は、この値より大きい。
   * 理由：次の ID を、使っている ID の最大に 1 を足して決めると、最後の列を削除した後に、その列の ID をもう一度与える。
 * これらの値は、カタログの一部であり、チェックポイントに入る。そのため、復元の後も、リーダーが替わった後も、戻らない。
 
@@ -216,15 +216,25 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 * ストレージエンジンは、範囲の削除のフラッシュとファイルの書き直しを、他の書き込みと呼び出しを待たずに行う（[範囲の削除](storage-engine.ja.md#範囲の削除)）。ディスクから消えるまでの上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)にある。
   * 理由：書き込みの少ないサーバーでも、消したデータの空きを戻すためである。書き込みを断っている間に、空きを作るために消した場合が、これに当たる（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。
 
+### `SHARED` テーブルの参照投影（`RefKV`）
+
+非公開 `GLOBAL` テーブルやグローバル Stream・Queue の書き込み・WAL をクラスタ全ノードへ複製することなく、かつ外側の API にシャード分離を漏らさずに全ノードから 2 相コミットなしで `SHARED` テーブルを読むため、Global Shard から全ノード上の軽量ミラー **RefKV**（および専用 **RefCommitHistory** `128 MiB`）へ `SHARED` テーブルの確定差分連鎖（`prev_ref_lsn -> last_ref_lsn`）だけを投影する。この投影は、次の 5 つの規範規則を満たさなければならない。
+
+1. **単調チケットによる逆依存閉路の遮断と非閉塞（`TX-3`）：** `SHARED` テーブルを読んだ Tenant Shard の書き込みトランザクションがコミット時の `RefReadIndex` を行う際、担当 Adjudicator の直列ロックをネットワーク越しに握り続けてはならない。代わりに `RefReadIndex` の前に単調増加の `inflight_ref_ticket` を発行して直列ロックを放し、`SHARED` テーブルを読む後続リクエストが `barrier_lsn` を算出するときだけ先行チケットの判定完了を待つ（Global Shard → Tenant Shard の同期依存は存在しないためデッドロックは構造的に起きず、`SHARED` テーブルを読まない純テナントトランザクションは一切ブロックされない）。
+2. **値ファイル解決済みの論理 `RefSnapshot` と専用 `RefDelta` 保持枠（`SE-7`）：** KV Store の値ファイル分離をまたがないよう、初期同期・追いつき用の `RefSnapshot` は SSTable の生ファイルコピーではなく、Global Shard の `KVStore` スナップショットから `SHARED` テーブルのキー範囲（`table_row`・`row_id` 対応表・`index`・`unique`。採番は Global Shard リーダーのみで行うため `auto_increment` は不要）の値を解決した `(key, value)` ストリームとして転送する。また、グローバル Stream 等の大量書き込みで Global Shard の Raft WAL（`4 GiB`）が回転しても短期停止ノードが `RefSnapshot` 再取得に落ちないよう、Global Shard は直近 `128 MiB` の `RefDelta` リングを別途保持する。
+3. **非 DML エントリの `last_ref_lsn` 組込み（`TX-5`・`SE-8`）：** `SHARED` テーブルへの DML と `TRUNCATE TABLE` だけでなく、バックグラウンド索引・ユニーク制約構築のチャンク書き込み、行と列のバックグラウンド `TTL`、およびテーブル・列・索引削除の `ABSENT` 遷移時の物理消去 `DeleteRange` もすべて `last_ref_lsn` 連鎖に含め、全ノードの `RefKV` で索引完全性と 24 時間以内の物理消去を守る。`RefReadIndex(min_catalog_version)` は Global Shard リーダーのカタログがその版以上に追いついた後に応答する。
+4. **対話型 `Transaction` の遅延 `RefReadIndex`（障害隔離）：** カタログに `SHARED` テーブルが存在するだけで全テナントの `BeginTx` が毎回 Global Shard と通信すると、Global Shard の一時的なクォーラム喪失で純テナントの対話型トランザクションまで停止する。そのため Tenant Shard の `BeginTx` はローカルの `(d_snap, local_ref_floor)` 記録のみで即座に開始し、実際に `SHARED` テーブルに触れた最初のステップでだけ `RefReadIndex` を行う（ステップ 2 以降で初めて `SHARED` テーブルに触れ、かつ `BeginTx` 後に `SHARED` テーブルが更新されていた場合は `TX_CONFLICT` で安全に再試行させる）。
+5. **24 時間全ノード状態一致検証への `ref_digest` 追加（`OP-3`）：** Global Shard のレプリカを持たないノードも `RefKV` の無破損・完全一致を検証できるよう、Global Shard の定期状態照合（[状態の照合](high-availability.ja.md#状態の照合)）ではシャード全体の LtHash に加えて `SHARED` テーブルキー範囲のみの LtHash（`ref_digest`）も確定記録し、全ノードが自ノードの `RefKV` の同一 `last_ref_lsn` 視点と照合する。
+
 ## ルーティング・公平スケジューラ・領域回収（GC）
 
 位置づけ：参考
 
-### Consumer の即時起床
+### Consumer と Queue の即時起床
 
-* Consumer は常に購読先 Stream の全体を購読する（`'WORKQUEUE'` は最大 1 個、`'LIMITS'` は 0 個以上）。
-* コミット確定時に、その Stream を購読して待機中の Pull Consumer をメモリ通知で即座に起床させ、ポーリング遅延をなくす。
-* Data Shard が Consumer の作成・削除を含むカタログ版を同期したときは、上限付きのエントリで待機の整理と未消費イベントの編入（`'WORKQUEUE'` で後から作成された Consumer、または `start_at` で過去を含む `'LIMITS'` の Consumer）を版の順に完了させてから、その Consumer の新しい配信を払い出し、該当する Pull Consumer を起床させる。
+* Consumer は常に購読先 Stream の全体を購読し（`0` 個以上作成可）、Queue は自身が単一の競合消費窓口を持つ。
+* コミット確定時に、その Stream の Consumer またはその Queue に接続して待機中のワーカーをメモリ通知で即座に起床させ、ポーリング遅延をなくす。
+* データシャードが Consumer の作成・削除を含むカタログ版を同期したときは、上限付きのエントリで待機の整理と過去イベントの編入（`START AT EARLIEST` または過去の `START AT TIMESTAMP` を指定した Consumer）を版の順に完了させてから、その Consumer の新しい配信を払い出し、待機中のワーカーを起床させる。
 
 ### テナント数に依存しない公平スケジューリング
 
@@ -232,7 +242,7 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 * メモリ上の Active Tenant Scheduler には、「現在未処理イベントが 1 件以上あるテナント」だけをリングキューとして保持する。アイドル状態のテナントはメモリを消費しないため、稼働中のテナント数 $O(\text{Active Tenants})$ に比例してスケールする。
 * 配信時はリングを巡回し、期限が到来した再配信待ち・先送り待ちのイベント、および `inflight < max_inflight_per_tenant` のテナントの待機のイベントから順に払い出す。`inflight` には `NAK` や期限切れで再配信を待っているイベントと `DEFER` で先送り待ちのイベントも含める。
 * テナント内では順序キーごとの待ち行列を持つ。処理中のイベントがある順序キーは、そのイベントが決着するまで払い出しの対象から外す。払い出すのは、止められていない順序キーと順序キーのないイベントのうち最も古い `_seq` とする。メモリ消費量は未処理イベントを持つ順序キーの数に比例する。
-* グローバル Stream（`TENANT KEY` なし、Shard 0）の Consumer では、その Stream 全体の処理中件数に対して `max_inflight` を適用する。
+* グローバル Stream（`TENANT KEY` なし、Global Shard）の Consumer およびグローバル Queue では、その対象全体の処理中件数に対して `max_inflight` を適用する（`TENANT KEY` Queue ではテナントごとに `max_inflight_per_tenant` を適用する）。
 
 ### 時刻指定イベント
 
@@ -250,7 +260,7 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 * 公平配信により時系列とは異なる順序で `ACK` が返るため、先頭ポインタ単体ではなく、セグメント単位の **Roaring Bitmap**（65,536 件ごとのチャンクを Run・Array・Bitmap の 3 表現で自動切替する完全厳密・決定論的なビットマップ）と未完了カウントで回収を管理する。連続して `ACK` された区間は Run 表現、一部の遅いテナントや `NAK` 再配信待ちで疎に残ったイベントは Array 表現に収まるため、メモリと永続領域を抑えつつ、`SEEK` や `PURGE TENANT` に伴う集合演算を正確に行える。
 * 未完了数が 0 になったセグメントは順不同で $O(1)$ に `unlink` する。`max_age` を超過したセグメントは未完了数にかかわらず削除する。
 * `.seg` の位置のうち、生きているイベントの最小の位置より前のものは、回収できる。最小の位置は、`stream_meta` の、位置を持つ者ごとの目印の最初のキーで決まる。位置を持つ者は、今はテナントのイベント（見えているものと、まだ見えていないもの）であり、Consumer の配信と DLQ の状態は、位置を持つ者の別の種類として、同じ目印に加える。まだ見えていないイベントは、後から `EMIT` した見えているイベントより前の位置にありうる。そのため、最も古い見えているイベントの位置は、回収の境界にならない。
-* `'WORKQUEUE'` で歯抜け残存が長期化した場合は、生きているイベントが 50% 未満になったセグメントだけをブロック単位コンパクションで回収する。50% を閾値とすることで、Stream が使用するディスク容量を保持イベント量の最大およそ 2 倍以内に抑えつつ、詰め直しの書き込み負荷を抑制する。
+* `Queue` で順不同の `ACK` による歯抜け残存が長期化した場合は、生きているイベントが 50% 未満になったセグメントだけをブロック単位コンパクションで回収する。50% を閾値とすることで、`Queue` が使用するディスク容量を保持イベント量の最大およそ 2 倍以内に抑えつつ、詰め直しの書き込み負荷を抑制する。
 
 ### パーティション横断の非同期 Outbox（`EMIT ASYNC INTO`）
 
@@ -262,7 +272,7 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 
 位置づけ：規範
 
-Table・Row ID カウンタと対応表・単一列ビットマップ索引・Stream セグメント・Consumer の状態・送信 Outbox と受信重複排除の状態・Schedule ごとの最後に数えた予定の時刻・採番カウンタ・冪等キー・テナント遮断状態・ジョブの状態・文の統計・テナントの統計・最後の照合の時刻・フォーマットの版と移行の進み具合のすべてを、「単一の `LSN = N` 時点の一貫したチェックポイント」として書き出せる設計にする。
+Table・Row ID カウンタと対応表・単一列ビットマップ索引・Stream と Queue のセグメント・Consumer と Queue の消費状態・送信 Outbox と受信重複排除の状態・Schedule ごとの最後に数えた予定の時刻・採番カウンタ・冪等キー・テナント遮断状態・ジョブの状態・文の統計・テナントの統計・最後の照合の時刻・フォーマットの版と移行の進み具合のすべてを、「単一の `LSN = N` 時点の一貫したチェックポイント」として書き出せる設計にする。
 
 * **単一ノード構成（PITR）：** 定期のベースのチェックポイントと確定済み WAL セグメントのオブジェクトストレージ退避により、任意時点への復元を実現する。
 * **高可用性構成（Raft）：** 同一のチェックポイントの機構を Raft の `InstallSnapshot` にそのまま用いる。
@@ -280,21 +290,21 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | TX-2 | トランザクションの効果（行、イベント、決着、`SEEK`、`REDRIVE`、冪等キー、定義の変更、権限の変更、ジョブの登録）は、すべて現れるか、まったく現れないかの、どちらかである。エラーを返したトランザクションの効果は、現れない。結果が分からないトランザクションも、どちらか一方になる | [保証](../guarantees.ja.md#原子性分離性永続性) |
 | TX-3 | コミットしたトランザクションの読み取りと書き込みの結果（テナント指定トランザクションからの `SHARED` テーブル読み取りを含む）は、実時間順を保つ全順序で 1 つずつ実行した場合と一致する | [トランザクション](transactions.ja.md) |
 | TX-4 | あるトランザクションが成功を返した後に始めたトランザクションと `Query` は、その効果を読む | [読み取りの一貫性](transactions.ja.md#読み取りの一貫性) |
-| TX-5 | コミット済みの状態は、テーブルと Stream の主キー、ユニーク制約、`CHECK` 制約、`NULL` を許さない列、リンクの規則を満たす。索引を使った読み取りは、索引を使わない読み取りと同じ結果を返す | [制約](tables.ja.md#制約)、[`CREATE STREAM`](streams.ja.md#create-stream)、[リンク](tables.ja.md#リンク)、[索引](tables.ja.md#索引) |
+| TX-5 | コミット済みの状態は、テーブル・Stream・Queue の主キー、ユニーク制約、`CHECK` 制約、`NULL` を許さない列、リンクの規則を満たす。索引を使った読み取りは、索引を使わない読み取りと同じ結果を返す | [制約](tables.ja.md#制約)、[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[リンク](tables.ja.md#リンク)、[索引](tables.ja.md#索引) |
 | TX-6 | 同じテナント（テナント型とテナント ID の組。または同じシャードのテナントなし／DDL）と同じ冪等キーを持つトランザクションは、TTL の間か、そのテナントの `PURGE TENANT` までの、早いほうの間、多くても 1 回だけ効く。再送には、最初の応答を返す | [冪等キー](transactions.ja.md#冪等キーidempotency_key) |
 | TX-7 | 同じシャードのコミット時刻は、コミット順に並べたとき、戻らない | [トランザクションの時刻](transactions.ja.md#トランザクションの時刻) |
-| EV-1 | `_event_id` はインスタンス全体で一意であり、変わらない。`_seq` は同じ `TENANT KEY` Stream かつ同じテナントのイベントの中、および同じグローバル Stream のイベントの中で一意であり、格納確定順に増える | [識別子](streams.ja.md#識別子) |
-| EV-2 | コミットしたイベントは、その Stream を購読して待機または処理中に入った各 Consumer で、完了か DLQ になるまで、配信の対象であり続ける。その前になくなるのは、仕様が定めた削除のときだけである（`'WORKQUEUE'` の `DROP CONSUMER` で再投入でない待機・処理中のイベントが未消費として Stream に戻る場合を除く） | [イベントの状態](consumers.ja.md#イベントの状態)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer) |
-| EV-3 | `ACK` をコミットしたイベントは、`SEEK` をしない限り、その Consumer に再び配信しない。DLQ のイベントは、`REDRIVE` をしない限り、配信しない | [イベントの状態](consumers.ja.md#イベントの状態) |
-| EV-4 | 1 つの Consumer で、1 つのイベントの有効な `receipt` は、同時に 1 つまでである。無効な `receipt` による決着、`CANCEL`、`EXTEND` は、成功しない | [`receipt`](consumers.ja.md#receipt)、[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend) |
-| EV-5 | イベントは、`_visible_at` より前に、配信されず、`FROM <stream>` に現れない。`CANCEL` をコミットしたイベントは、配信されない。まだ見えていないイベントの `receipt` は、見えるようになった後と `CANCEL` の後は無効である。同じ Stream、同じテナント、同じ名前の、まだ見えていないイベントは、1 つまでである | [時刻指定のイベント](streams.ja.md#時刻指定のイベント)、[`CANCEL`](streams.ja.md#cancel) |
-| EV-6 | 1 つの Consumer で、同じ順序キーのイベントが、同時に 2 件以上、処理中にならない。待機にある同じ順序キーのイベントは、見えるようになった順（再投入したイベントは末尾）に配信する | [順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信) |
-| EV-7 | `TENANT KEY` Stream の Consumer ではテナントごとの処理中のイベントの数が `max_inflight_per_tenant` を、グローバル Stream の Consumer では処理中のイベントの数が `max_inflight` を超えない（`ALTER CONSUMER` で引き下げた後は、それを下回るまで新たな待機のイベントを配信しない） | [配信と順序](consumers.ja.md#配信と順序) |
-| EV-8 | 同じ Data Shard に属し、Fence されておらず、配信できるイベントを持ち続けている 2 つのテナントについて、その間に配信した件数の差は、1 を超えない | [配信と順序](consumers.ja.md#配信と順序) |
-| EV-9 | 各シャードの Stream が保持する容量は `max_size` を、テナントごとの容量は `max_size_per_tenant` を、各シャードの DLQ の容量は `dead_letter_max_size` を、完了イベント記録の容量は `completed_max_size` を超えない | [`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer) |
-| EV-10 | `PAUSE CONSUMER`（またはインスタンス全体の `PAUSE BACKGROUND`）が成功を返した後、対応する再開が確定するまで、その Consumer は配信しない | [一時停止](consumers.ja.md#一時停止)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製) |
-| EV-11 | コミットした `EMIT ASYNC INTO` のイベントは、送信元の `PURGE TENANT ... FORCE`、`DROP OUTBOX`、宛先 Stream の削除、または宛先スキーマの非互換変更で破棄されない限り、リーダー交代やシャードの分割・移動を挟んでも送信元の `_event_id`・`_emitted_at`・`_caused_by` を保ったまま宛先 Stream へ重複なくちょうど 1 回格納され、`_visible_at >= _emitted_at` かつ同一の送信元パーティションから同一の宛先パーティションへの格納順は送信元のコミット順と一致する | [パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) |
-| EV-12 | Consumer の決着（`ACK`、および DLQ 移行を伴う `TERM`・`max_deliver`・`max_defer`）が確定したイベントは、`completed_max_age > 0` の範囲で `completed_events(<consumer>)` に記録され（`TRUNCATE STREAM`・`PURGE TENANT`・`DROP CONSUMER` で即座に消え）、決着と同じトランザクションが出したイベントの `_caused_by` はそのトランザクションで先に決着した配信の `_event_id` 列と一致する | [完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク) |
+| EV-1 | `_event_id` はインスタンス全体で一意であり、変わらない。`_seq` は同じ `TENANT KEY` Stream または Queue かつ同じテナントのイベントの中、および同じグローバル Stream またはグローバル Queue のイベントの中で一意であり、格納確定順に増える | [識別子](streams.ja.md#識別子) |
+| EV-2 | コミットしたイベントは、待機または処理中に入った各消費窓口（Stream を購読する各 Consumer、または Queue 自身）で、完了か DLQ になるまで配信の対象であり続ける。その前になくなるのは、仕様が定めた削除のときだけである | [イベントの状態](consumers.ja.md#イベントの状態)、[`CREATE QUEUE`](queues.ja.md#create-queue) |
+| EV-3 | `ACK` をコミットしたイベントは、Queue では再び配信せず、Consumer でも `SEEK CONSUMER` をしない限り再び配信しない。DLQ のイベントは、`REDRIVE FROM dead_letters()` をしない限り配信しない | [イベントの状態](consumers.ja.md#イベントの状態) |
+| EV-4 | 1 つの Consumer または 1 つの Queue で、1 つのイベントの有効な `receipt` は、同時に 1 つまでである。無効な `receipt` による決着、`CANCEL`、`EXTEND` は、成功しない | [`receipt`](consumers.ja.md#receipt)、[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend) |
+| EV-5 | イベントは、`_visible_at` より前に、配信されず、`FROM <stream>` および `FROM <queue>` に現れない。`CANCEL` をコミットしたイベントは、配信されない。まだ見えていないイベントの `receipt` は、見えるようになった後と `CANCEL` の後は無効である。同じ対象（Stream または Queue）、同じテナント、同じ名前の、まだ見えていないイベントは、1 つまでである | [時刻指定のイベント](streams.ja.md#時刻指定のイベント)、[`CANCEL`](streams.ja.md#cancel) |
+| EV-6 | 1 つの Consumer または 1 つの Queue で、同じ順序キーのイベントが、同時に 2 件以上、処理中にならない。待機にある同じ順序キーのイベントは、見えるようになった順（再投入したイベントは末尾）に配信する | [順序キーによる直列配信](consumers.ja.md#順序キーによる直列配信) |
+| EV-7 | `TENANT KEY` 付きの Consumer および Queue ではテナントごとの処理中のイベントの数が `max_inflight_per_tenant` を、グローバルの Consumer および Queue では処理中のイベントの数が `max_inflight` を超えない（`ALTER` で引き下げた後は、それを下回るまで新たな待機のイベントを配信しない） | [配信と順序](consumers.ja.md#配信と順序) |
+| EV-8 | 同じ Tenant Shard に属し、Fence されておらず、配信できるイベントを持ち続けている 2 つのテナントについて、その間に配信した件数の差は、1 を超えない | [配信と順序](consumers.ja.md#配信と順序) |
+| EV-9 | 各シャードの Stream と Queue が保持する容量は `max_size` を、テナントごとの容量は `max_size_per_tenant` を（`REDRIVE` による Queue への再投入を含む）、各シャードの DLQ の容量は `dead_letter_max_size` を、完了イベント記録の容量は `completed_max_size` を超えない | [`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer) |
+| EV-10 | `PAUSE CONSUMER`、`PAUSE QUEUE`、またはインスタンス全体の `PAUSE BACKGROUND` が成功を返した後、対応する再開が確定するまで、その対象は配信しない | [一時停止](consumers.ja.md#一時停止)、[一時停止](queues.ja.md#一時停止)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製) |
+| EV-11 | コミットした `EMIT ASYNC INTO` のイベントは、送信元の `PURGE TENANT ... FORCE`、`DROP OUTBOX`、宛先オブジェクト（Stream または Queue）の削除、または宛先スキーマの非互換変更で破棄されない限り、リーダー交代やシャードの分割・移動を挟んでも送信元の `_event_id`・`_emitted_at`・`_caused_by` を保ったまま宛先へ重複なくちょうど 1 回格納され、`_visible_at >= _emitted_at` かつ同一の送信元パーティションから同一の宛先パーティション・同一対象への格納順は送信元のコミット順と一致する | [パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) |
+| EV-12 | Consumer または Queue の決着（`ACK`、および DLQ 移行を伴う `TERM`・`max_deliver`・`max_defer`）が確定したイベントは、`completed_max_age > 0` の範囲で `completed_events(<target>)` に記録され（`TRUNCATE`・`PURGE TENANT`・`DROP CONSUMER`・`DROP QUEUE` で即座に消え）、決着と同じトランザクションが出したイベントの `_caused_by` はそのトランザクションで先に決着した配信の `_event_id` 列と一致する | [完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク) |
 | CR-1 | Schedule が自動で出したイベントの `_emitted_at` は、`_scheduled_at` 以後である。`_scheduled_at` は、出した時点の `cron` と `time_zone` が表す予定の時刻である | [出す規則](schedules.ja.md#出す規則) |
 | CR-2 | 1 つの Schedule で、自動で出したイベントの `_scheduled_at` は、出した順に増える。同じ予定の時刻の自動発火は、再起動、リーダーの交代、復元をまたいでも、2 件出ない | [出す規則](schedules.ja.md#出す規則) |
 | CR-3 | Schedule が一時停止でない間に過ぎた予定の時刻は、自動発火になったか、出さなかった回に数えたか、出せずに待っているかの、どれか 1 つである | [出す規則](schedules.ja.md#出す規則) |
@@ -304,9 +314,9 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | TN-3 | テーブルの行とイベントを対象にする文が成功したとき、その対象と結果は、リクエストと DB の状態だけで決まる。認証情報と権限は、成功するかどうかだけを変える | [トランザクションとテナント](tenants.ja.md#トランザクションとテナント) |
 | TN-4 | `FENCE TENANT` が確定してから `UNFENCE TENANT` が確定するまでの間、有効な `fence_token` を持たないそのテナントへの読み書き（先頭が `FENCE TENANT ... REPLACE` または `UNFENCE TENANT ... FORCE` のトランザクションを除く）と決着は成功せず、そのテナントのイベントの配信およびそのテナントを発行元または宛先とする Outbox 配送は行われない | [`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) |
 | OP-1 | オンラインのスキーマ変更の間も、この表の不変条件が成り立つ。失敗または強制終了した DDL のジョブの後は、変更前のスキーマの状態になる | [スキーマの変更](schema-changes.ja.md)、[ジョブ](jobs.ja.md) |
-| OP-2 | ある時点への復元の結果は、各シャードについてその時点までにコミットしたトランザクションをコミット順に実行した状態と一致し、Meta Raft は全 Data Shard が参照するカタログ版および `ShardMap` と整合している。Consumer の状態、最後に数えた予定の時刻、採番のカウンタ、冪等キー、テナント遮断状態、その時点までに保存した文の統計とテナントの統計を含む | [バックアップと復元](operations.ja.md#バックアップと復元) |
+| OP-2 | ある時点への復元の結果は、各データシャードについてその時点までにコミットしたトランザクションをコミット順に実行した状態と一致し、Meta Shard は全データシャードが参照するカタログ版および `ShardMap` と整合している。Consumer と Queue の消費状態、最後に数えた予定の時刻、採番のカウンタ、冪等キー、テナント遮断状態、その時点までに保存した文の統計とテナントの統計を含む | [バックアップと復元](operations.ja.md#バックアップと復元) |
 | OP-3 | 高可用性構成のすべてのノードは、同じ位置まで適用したとき、同じ状態になる | [高可用性構成](high-availability.ja.md) |
-| OP-4 | インスタンスのバックグラウンド静止（`--quiesce`、`osmia clone`、`osmia restore --quiesce`、または `PAUSE BACKGROUND`）が有効な間は、Consumer 配信・期限切れ遷移、Schedule 自動発火、Outbox 配送、バックグラウンド Job チャンク、および論理期限切れ（TTL・可視化）のエントリは一切確定しない | [バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製) |
+| OP-4 | インスタンスのバックグラウンド静止（`--quiesce`、`osmia clone`、`osmia restore --quiesce`、または `PAUSE BACKGROUND`）が有効な間は、Consumer・Queue 配信・期限切れ遷移、Schedule 自動発火、Outbox 配送、バックグラウンド Job チャンク、および論理期限切れ（TTL・可視化）のエントリは一切確定しない | [バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製) |
 | JB-1 | 1 つの DML のジョブは、それぞれの行（`TENANT KEY` を宣言したテーブルではテナント ID と主キーの組、非テナントテーブルでは主キー）に、文を多くても 1 回だけ当てる。成功したジョブは、ジョブの間ずっと存在し、他のトランザクションが書き換えなかった行に、文をちょうど 1 回当てている。`INSERT ... SELECT` のジョブでは、読む元のテーブルのキーと行を指す | [処理のしかた](jobs.ja.md#処理のしかた)、[読む元と入れる先](jobs.ja.md#読む元と入れる先) |
 | JB-2 | DML のジョブの塊について、行の変更と、ジョブが進んだ位置は、どちらも現れるか、どちらも現れないかである | [処理のしかた](jobs.ja.md#処理のしかた) |
 | JB-3 | `PAUSE JOB` または `KILL JOB` が成功を返した後は、そのジョブの塊は、確定しない | [状態と操作](jobs.ja.md#状態と操作) |
@@ -327,7 +337,7 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | EL-2 | エラー 1 つの大きさは、上限を超えない | [大きさ](errors-and-logs.ja.md#大きさ) |
 | EL-3 | プロセスを止めると定めた場合には、必ず止まる。再起動した後の状態は、この表の不変条件を満たす | [プロセスを止める場合](errors-and-logs.ja.md#プロセスを止める場合) |
 | EL-4 | ログの各行は、JSON として読める。`info` 以上の行は、一覧にある `event` を持つ | [ログ](errors-and-logs.ja.md#ログ) |
-| SH-1 | 任意の `ShardMap` の `epoch` において、すべてのテナント（テナント型とテナント ID の組）は厳密に 1 つの Data Shard にのみ属する | [シャードとテナント配置](high-availability.ja.md#シャードとテナント配置) |
+| SH-1 | 任意の `ShardMap` の `epoch` において、すべてのテナント（テナント型とテナント ID の組）は厳密に 1 つの Tenant Shard にのみ属する | [シャードとテナント配置](high-availability.ja.md#シャードとテナント配置) |
 | SH-2 | シャードの移動・分割および `PIN TENANT` / `UNPIN TENANT` の最中および直後に、コミット済みのトランザクションが消失・二重確定しない。古い `ShardMap` の `epoch` に基づく内部転送、および移行のため移動元シャードで遮断された範囲への書き込みは担当シャードが拒否し、受け付けない | [メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲) |
 | SH-3 | クラスタ内で同時に書き込みに使われるカタログ版は隣接する 2 版を超えない。DDL 完了後に `min_catalog_version` を添えたデータトランザクションは、必ずその DDL を反映したカタログで実行される | [DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション) |
 | SH-4 | 任意のクラッシュ時点で、ノード共有 CommitLog が確定を返したすべてのシャードのエントリが、再起動後に各シャードの Raft ログへ過不足なく復元される | [責務と、その境界](#責務とその境界) |
@@ -336,7 +346,7 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | CL-3 | 同じ呼び出し列と時刻から生成される `.cpart` ファイル名（SHA-256）は、シャード内の全レプリカで完全一致する | [列指向ストレージ](columnar-storage.ja.md) |
 | CL-4 | `PURGE TENANT`、`PURGE SUBJECT`、`TRUNCATE`、`DROP`、`TTL`（多日併合 `.cpart` の先頭日期限切れを含む）で消したデータは、上限時間後にどの `.cpart` にも KV Store（Subject Tombstone を含む）にもバイト列が残らない | [列指向ストレージ](columnar-storage.ja.md)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間) |
 
-検証ハーネスは、障害を注入しながら、並行の更新・対話型トランザクション・一括トランザクション・冪等キーの再送・テナント隔離と `PURGE TENANT`・Append-Only テーブルへの追記と集計・`EMIT`・公平消費・`SEEK`・`REDRIVE`・Schedule の自動発火と一時停止・Consumer の一時停止・オンラインのスキーマ変更・DML のジョブと通常テーブルの TTL・シャードの移動と分割を回し、この表の不変条件が 1 件も破られないことを確かめ続ける。注入する障害、照合の方法、合格の基準、作る時期は、[ロードマップ](../roadmap.ja.md#検証ハーネス)にある。新しく機能を追加するときは、その機能の不変条件をこの表に足し、検証ハーネスに加える。
+検証ハーネスは、障害を注入しながら、並行の更新・対話型トランザクション・一括トランザクション・冪等キーの再送・テナント隔離と `PURGE TENANT`・Append-Only テーブルへの追記と集計・`EMIT`・公平消費・`SEEK`・`REDRIVE`・Schedule の自動発火と一時停止・Consumer・Queue の一時停止・オンラインのスキーマ変更・DML のジョブと通常テーブルの TTL・シャードの移動と分割を回し、この表の不変条件が 1 件も破られないことを確かめ続ける。注入する障害、照合の方法、合格の基準、作る時期は、[ロードマップ](../roadmap.ja.md#検証ハーネス)にある。新しく機能を追加するときは、その機能の不変条件をこの表に足し、検証ハーネスに加える。
 
 ## 技術選定
 
@@ -397,14 +407,14 @@ Go の型検査では防げない誤りを抑えるため、静的解析で次�
 * **Stream の回収とスナップショット：** `Query` とトランザクションは、スナップショットを保持している間、その時点のイベントを読む。状態の照合の視点も、同じである。そのため、`ACK` による `unlink`、`max_age` による削除、ブロックコンパクションで消すデータは、それより古い `LSN` のスナップショットと視点がすべて解放されるまで、ディスクに残す。`Query` とトランザクションのために待つ時間は、長くても[スナップショットを保持できる時間](limits.ja.md#大きさと時間の上限)までである。照合の視点のために待つ時間は、要約の計算を終えるまでである。
 * **内部シリアライズ（前方互換と順序保存）：** KV キーは自前の順序保存エンコーディング、WAL メタ・カタログ・適用の記録は内部 Protobuf、Table 行本体はカラム ID タグ付き TLV とする。キーと値の符号化の規則は、[KV Store の符号化](#kv-store-の符号化)にある。WAL 内の大容量ペイロードはメタ Protobuf の後ろへ生バイト列として分散書き出しし、コピーを抑える。
 * **競合検証（OCC）：** conflict history（`CommitHistory`）は、上限超過時に古いエントリから退避するための FIFO のエントリ列と、各内部節に部分木の最大終端（`maxEnd`）と最大 `LSN`（`maxLSN`）を拡張して持つ **`maxLSN` 拡張 Interval B-Tree** で保持する。
-  * 履歴には、[競合の条件](transactions.ja.md#競合の条件)が書き込みとして数えるものをすべて入れる。Table と索引のキー、Stream のイベントが足される・消える・見えるようになる範囲、`NAMED` の名前、定義の変更である。
+  * 履歴には、[競合の条件](transactions.ja.md#競合の条件)が書き込みとして数えるものをすべて入れる。Table と索引のキー、Stream・Queue のイベントが足される・消える・見えるようになる範囲、`NAMED` の名前、定義の変更である。
   * 履歴は、リーダーになった後のエントリを、上限まで、キーの粒度のまま保持する。生きているスナップショットの一覧は使わない。粗い区間へ畳み込まない。畳み込むと、競合の条件にない競合が起き、テナントが異なる `TENANT KEY` のテーブルどうしの競合も起きるためである。
   * 検証時は、`maxLSN <= snapshot` の部分木と読んだ範囲に重ならない部分木を $O(1)$ で枝刈りし、長いスナップショットの直列検証でも履歴エントリ数に比例させず $O(|R| \log N)$ で終わらせる。
   * 履歴の大きさの上限と、上限を超えたときの扱いは、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
-  * **`SHARED` テーブル参照の 2PC なし競合検証（Shared Shard 分離）：** `SHARED` テーブルだけを保持する Shared Shard はクラスタ内の全ノードにレプリカ（投票メンバーまたは自動 Read-only Learner）を持ち、Shared Shard についてはリーダーの Adjudicator だけでなくフォロワー／Learner を含む各ノードの State Machine 適用ストリームからも同じ `maxLSN` 拡張 Interval B-Tree のローカル `CommitHistory` を維持する（非 `SHARED` のグローバル表・Append-Only 表・グローバル Stream・Schedule は通常レプリカ数の Shard 0 に分離されるため、それらの書き込みが全ノードへ複製されたり Shared Shard の `CommitHistory` を押し流したりすることはない。ノード起動時および Raft `InstallSnapshot` 受信時に連続適用下限 `floor_lsn` を更新し、`shared_lsn < floor_lsn` の古いスナップショットは上限退避と同じく競合扱いにする）。`SHARED` テーブルを参照する Data Shard または Shard 0 の `Query`・`ExecuteTx`、およびカタログに `SHARED` テーブルがあるときの対話型 `Transaction`（Shared Shard 書き込みトランザクションを除く）の開始時だけ、先に Shared Shard のバッチ `ReadIndex` で最新コミット位置まで適用を追いつかせてスナップショット `shared_lsn` を固定し、続けて担当シャード側で `barrier_lsn = max(target_read_index, last_shared_proposed_lsn)`（`shared_lsn` 観測時点で既に Adjudicator の Shared Shard 競合検査を通過して Journal へ提案済みとなった最大 `LSN` 以上の確定位置）まで適用を追いつかせて同じ `catalog_version` の担当シャードスナップショットを固定する（フォロワー／Read-only Learner での `Query` もリーダーが返す `barrier_lsn` まで適用を待ってから読むことで、Shared Shard 検査通過後から Raft 確定までの窓で Shared Shard 更新を先に読んだ後続リクエストが未確定の書き込みを読み落とす逆依存閉路を防ぐ）。さらに、実際に `SHARED` テーブルを読んだ Data Shard または Shard 0 の**書き込みトランザクション**がコミットするときだけ、担当 Adjudicator の判定入口でも Shared Shard のバッチ `ReadIndex` 追いつきを 1 回挟んでからローカル Shared Shard `CommitHistory` で `shared_lsn` 以降の読取キー範囲の競合（および `floor_lsn` / 履歴上限退避）を検査する。これにより、Shared Shard 側のロックも 2 相コミットも一切使わず、`SHARED` テーブルを使わない通常の読み書きには Shared Shard 通信を一切発生させないまま Strict Serializability（TX-3）、線形化可能性（TX-4）、単一カタログ版の一貫性（TX-5）を厳密に保つ。
-* **`BitmapPK` と関係横断の双方向適応ビットマップ実行：** ビットマップ索引を持つ通常テーブルの `table_row` 値は先頭に `[0x00, uvarint(row_id)]` を持つ。`BitmapPK` 葉ノードはこの既存の `row_id` を直接読み出すことで、重複した単一列索引や追加 KV キーを一切増やさずに `pk IN (<query>)` と複合主キー前方一致をビットマップ集合演算へ閉包する。`LINK` をまたぐ条件では、統計情報を一切持たず、自テーブル側の `B_local` と参照先側の `B_target` の Roaring Bitmap 厳密濃度 `Cardinality()` を実行時に比較し、`|B_target|` が小さいときは前方ビットマップ（`0x00`）へ引き戻し、`|B_local|` が小さいときは `B_local`（自テーブル側に他の絞り込み索引や `ORDER BY` キーがない場合は、そのリンク自身の索引または主キー前方一致）から逆引き（`0x01`）＋文内メモ化付きの参照先 `PeekRowID ∈ B_target` で遅延判定して `LIMIT` / `page_size` で即打ち切る（$O(\min(|B_{\text{local}}|, |B_{\text{target}}|))$、読取記録 `4 MiB` 上限爆発を回避しつつ静的な `EXPLAIN`・`TX_CONFLICT` メタデータとの一致および TX-3 を維持）。また選択リストのパスと相関サブクエリは、ページ出力確定行に対して対象キー昇順の前方マルチシークで一括取得する。
-* **全テナント横断 DML ジョブの 2PC なし排他と進捗引き継ぎ：** Meta Raft は未完了の全テナント横断 DML ジョブの対象テーブル定義に枠予約 ID を保持してカタログ同期で各 Data Shard へ伝播させ（単一テナント DML ジョブの登録はローカルカタログ参照だけで `JOB_IN_PROGRESS` を即判定でき、通常の読み書きには一切影響しない）、横断 DML ジョブの新規登録時だけ全 Data Shard リーダーへの 1 往復の未完了単一テナント枠確認と一時受付保留を経て Meta Raft の 1 エントリで登録を確定する。停止（`PAUSE JOB`・`KILL JOB`・他シャードの失敗）には単調増加の `fence_seq` を用い、全 Data Shard リーダーの停止確認を集めてから全体状態を確定することで `JB-3` を守る。進捗の正本は各 Data Shard の KV Store 上の `[2B bucket_id]` 付き `job_progress` キー（通常時は仮想バケット `0..1023` ごとの 1 キーに留まりテナント数に比例しない）に置き、1 チャンク（単一シャード・単一テナント内の主キー範囲）の行変更と同一 `LSN` で更新する（`JB-2`）。自動シャード分割ではチェックポイント複製と不要バケット区間の範囲削除でそのまま引き継ぎ、`PIN TENANT` / `UNPIN TENANT` では `(job_id, bucket_id, tenant_id)` のテナント個別カーソルを切り出し・持ち帰りしてバケット走査との二重適用と未処理漏れを防ぐ（`JB-1`）。また `PURGE TENANT` は、そのシャード上で該当テナント内に位置している `job_progress` カーソルから主キー値のバイト列を取り除いてテナント終端へ進める更新を同じコミットエントリで行い、`PAUSED` / `FAILED` 中のジョブがあっても 24 時間以内の物理消去（`SE-8`）を守る。
-* **シャード分割と `PIN TENANT` の 2PC なし所有権移行：** バケット区間の自動分割および `PIN TENANT` / `UNPIN TENANT` による担当シャードの切り替えでは、データストアに未確定の書き込み（intent）を持ち込まず、Meta Raft 上の `ShardMap` を唯一の決定レコード（single source of truth）として 3 段階で進める。① 移動元 Data Shard が現行 `epoch = E` の下で移行対象のバケット区間またはテナントへの新規コミット受付を遮断するフェンスエントリを自身の Raft ログ位置 `LSN_cut` で確定させる（未保存の `tenant_stats` 差分も遮断までに確定させる）。以後、移動元の Adjudicator は対象範囲への書き込みを `LEADER_UNAVAILABLE` で拒否し、リーダー交代や再起動が起きても遮断状態を失わない。② 移動先 Data Shard が `LSN_cut` までの確定状態を漏れなく取り込み、自身の Raft ログで準備完了を永続化する。③ 調整役が Meta Raft に対して「`ShardMap` が `epoch = E` のままであれば新配置と `epoch = E + 1` へ更新する」線形化可能な条件付き書き込みを 1 回コミットし、この確定をもって所有権移行の決定とする。途中で調整役やリーダーが停止・一時停止した場合、回復側は Meta Raft の `ShardMap` を線形化可能に読み、`epoch` が進んでいれば移動先を有効化して移動元の不要範囲を範囲の削除で回収し、進んでいなければ `LSN_cut` からの引き継ぎを完遂するか Meta Raft で同じ `epoch = E` を確かめたうえで移動元にフェンス解除エントリを書いて巻き戻す。これにより、一時停止から復帰した旧リーダーが古いメモリ状態で書き込みを確定させる食い違いを構造的に防ぎ、2PC なしで `SH-1`、`SH-2`、`TX-1` を守る。
+  * **`SHARED` テーブル参照の 2PC なし競合検証（単一 Global Shard ＋ `RefKV` 差分投影）：** すべての非テナントデータを単一の Global Shard（3 または 5 レプリカ）で合意しつつ、確定エントリのうち `SHARED` テーブルに関わる差分連鎖（`prev_ref_lsn -> last_ref_lsn`）だけを全ノードの軽量ミラー `RefKV` と専用 `RefCommitHistory`（`128 MiB`）へ投影する（規範規則は [`SHARED` テーブルの参照投影（`RefKV`）](#shared-テーブルの参照投影refkv) にある）。ノード起動時および `RefSnapshot` 受信時に連続適用下限 `floor_lsn` を更新し、`ref_lsn < floor_lsn` の古いスナップショットは上限退避と同じく競合扱いにする。Tenant Shard の書き込みトランザクションが `SHARED` テーブルを読んだ場合だけ、Adjudicator の直列ロックの外で `inflight_ref_ticket` の発行とバッチ `RefReadIndex` 追いつきを行い、ローカル `RefCommitHistory` で `ref_lsn` 以降の読取キー範囲の競合を照合する。
+* **`BitmapPK` と関係横断の双方向適応ビットマップ実行：** ビットマップ索引を持つ通常テーブルの `table_row` 値は先頭に `[0x00, uvarint(row_id)]` を持つ。`BitmapPK` 葉ノードはこの既存の `row_id` を直接読み出すことで、重複した単一列索引や追加 KV キーを一切増やさずに `pk IN (<query>)` と複合主キー前方一致をビットマップ集合演算へ閉包する。`LINK` をまたぐ条件（既定の非強制 `LINK` では正の比較条件で子側に明示索引または主キー前方一致があるときに限り、`IS NULL`・`NOT` 引き戻しおよび参照先索引順 `ORDER BY` は `LINK ... ENFORCED` に限定する。[索引の選び方](sql.ja.md#索引の選び方)）では、統計情報を一切持たず、自テーブル側の `B_local` と参照先側の `B_target` の Roaring Bitmap 厳密濃度 `Cardinality()` を実行時に比較し、`|B_target|` が小さいときは前方ビットマップ（`0x00`）へ引き戻し、`|B_local|` が小さいときは `B_local`（自テーブル側に他の絞り込み索引や `ORDER BY` キーがない場合は、そのリンク自身の索引または主キー前方一致）から逆引き（`0x01`）＋文内メモ化付きの参照先 `PeekRowID ∈ B_target` で遅延判定して `LIMIT` / `page_size` で即打ち切る（$O(\min(|B_{\text{local}}|, |B_{\text{target}}|))$、読取記録 `4 MiB` 上限爆発を回避しつつ静的な `EXPLAIN`・`TX_CONFLICT` メタデータとの一致および TX-3 を維持）。また選択リストのパスと相関サブクエリは、ページ出力確定行に対して対象キー昇順の前方マルチシークで一括取得する。
+* **全テナント横断 DML ジョブの 2PC なし排他と進捗引き継ぎ：** Meta Shard は未完了の全テナント横断 DML ジョブの対象テーブル定義に枠予約 ID を保持してカタログ同期で各 Tenant Shard へ伝播させ（単一テナント DML ジョブの登録はローカルカタログ参照だけで `JOB_IN_PROGRESS` を即判定でき、通常の読み書きには一切影響しない）、横断 DML ジョブの新規登録時だけ全 Tenant Shard リーダーへの 1 往復の未完了単一テナント枠確認と一時受付保留を経て Meta Shard の 1 エントリで登録を確定する。停止（`PAUSE JOB`・`KILL JOB`・他シャードの失敗）には単調増加の `fence_seq` を用い、全 Tenant Shard リーダーの停止確認を集めてから全体状態を確定することで `JB-3` を守る。進捗の正本は各 Tenant Shard の KV Store 上の `[2B bucket_id]` 付き `job_progress` キー（通常時は仮想バケット `0..1023` ごとの 1 キーに留まりテナント数に比例しない）に置き、1 チャンク（単一シャード・単一テナント内の主キー範囲）の行変更と同一 `LSN` で更新する（`JB-2`）。自動シャード分割ではチェックポイント複製と不要バケット区間の範囲削除でそのまま引き継ぎ、`PIN TENANT` / `UNPIN TENANT` では `(job_id, bucket_id, tenant_id)` のテナント個別カーソルを切り出し・持ち帰りしてバケット走査との二重適用と未処理漏れを防ぐ（`JB-1`）。また `PURGE TENANT` は、そのシャード上で該当テナント内に位置している `job_progress` カーソルから主キー値のバイト列を取り除いてテナント終端へ進める更新を同じコミットエントリで行い、`PAUSED` / `FAILED` 中のジョブがあっても 24 時間以内の物理消去（`SE-8`）を守る。
+* **シャード分割と `PIN TENANT` の 2PC なし所有権移行：** バケット区間の自動分割および `PIN TENANT` / `UNPIN TENANT` による担当シャードの切り替えでは、データストアに未確定の書き込み（intent）を持ち込まず、Meta Shard 上の `ShardMap` を唯一の決定レコード（single source of truth）として 3 段階で進める。① 移動元 Tenant Shard が現行 `epoch = E` の下で移行対象のバケット区間またはテナントへの新規コミット受付を遮断するフェンスエントリを自身の Raft ログ位置 `LSN_cut` で確定させる（未保存の `tenant_stats` 差分も遮断までに確定させる）。以後、移動元の Adjudicator は対象範囲への書き込みを `LEADER_UNAVAILABLE` で拒否し、リーダー交代や再起動が起きても遮断状態を失わない。② 移動先 Tenant Shard が `LSN_cut` までの確定状態を漏れなく取り込み、自身の Raft ログで準備完了を永続化する。③ 調整役が Meta Shard に対して「`ShardMap` が `epoch = E` のままであれば新配置と `epoch = E + 1` へ更新する」線形化可能な条件付き書き込みを 1 回コミットし、この確定をもって所有権移行の決定とする。途中で調整役やリーダーが停止・一時停止した場合、回復側は Meta Shard の `ShardMap` を線形化可能に読み、`epoch` が進んでいれば移動先を有効化して移動元の不要範囲を範囲の削除で回収し、進んでいなければ `LSN_cut` からの引き継ぎを完遂するか Meta Shard で同じ `epoch = E` を確かめたうえで移動元にフェンス解除エントリを書いて巻き戻す。これにより、一時停止から復帰した旧リーダーが古いメモリ状態で書き込みを確定させる食い違いを構造的に防ぎ、2PC なしで `SH-1`、`SH-2`、`TX-1` を守る。
 * **大容量行とメモリの予算管理：** 一括トランザクションは入口の重み付きセマフォ（`golang.org/x/sync/semaphore`）で同時作業メモリを制限し、空きを待つ（仕様外のエラーは増やさない）。対話型トランザクションの大容量書き込みは VFS 上の一時ファイルへステージングし、セマフォのデッドロックとヒープ占有を防ぐ。読み取り・ソート・結合では、大きな値を、ストレージエンジンの値の参照のまま運び、出力直前に実体化する（[大きな値](storage-engine.ja.md#大きな値)）。`sync.Pool` は 256 KiB 以下に限定し、Go のランタイムのメモリの上限は、OS ページキャッシュ用に余白を残して決める（[メモリの上限](operations.ja.md#メモリの上限)）。冪等キーの同一性比較は、`tag` を除いたリクエストの SHA-256 ハッシュだけを保存して行う。
 * **書き込みの帯域：** 大きな値は、WAL に 1 回、フラッシュで値ファイルかデータファイルに 1 回書く。値ファイルに分けた値は、併合で書き直さない。[トランザクションの書き込みの上限](limits.ja.md#大きさと時間の上限)が見積もる待ち時間は WAL の直列の書き込みだけだが、ストレージエンジンのステップも同じディスクの帯域を使う。ストレージエンジンは、次の 2 つで、ステップが WAL の書き込みを圧迫するのを和らげる。
   * ファイルを書く途中で、同期の間隔ごとに `fsync` する（[入れ替えの手順](storage-engine.ja.md#入れ替えの手順)）。OS がたまった書き込みをまとめて書き戻し、ディスクを長く占めるのを防ぐ。

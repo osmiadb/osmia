@@ -92,6 +92,8 @@ func TestRedriveConsumerStatements(t *testing.T) {
 		sql, want string
 	}{
 		{"REDRIVE CONSUMER w", "(redrive-consumer w)"},
+		{"REDRIVE FROM dead_letters(w)", "(redrive (dead-letters w))"},
+		{"REDRIVE FROM dead_letters(billing.worker) AS d WHERE d._dead_letter_reason = 'MAX_DELIVER' LIMIT 10 RETURNING d._event_id", "(redrive (dead-letters billing.worker as d) (where (= d._dead_letter_reason 'MAX_DELIVER')) (limit 10) (returning [d._event_id]))"},
 		{"redrive consumer billing.w;", "(redrive-consumer billing.w)"},
 		{"REDRIVE CONSUMER w WHERE type = 'x' AND dead_lettered_at > ? LIMIT 10", "(redrive-consumer w (where (and (= type 'x') (> dead_lettered_at ?0))) (limit 10))"},
 		{"REDRIVE CONSUMER w LIMIT ?", "(redrive-consumer w (limit ?0))"},

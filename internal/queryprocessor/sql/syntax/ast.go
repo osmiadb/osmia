@@ -514,8 +514,9 @@ type Statement interface {
 // LIMIT. It is the statement SELECT, and also the query in a subquery, in
 // WITH, and in INSERT ... SELECT.
 type Query struct {
-	At   int
-	With []*CTE
+	At          int
+	CrossTenant bool
+	With        []*CTE
 	// Selects has the SELECT parts in order. Unions has one item for each
 	// SELECT after the first: Unions[i] joins Selects[i+1] to the result
 	// before it.
@@ -717,8 +718,9 @@ type Delete struct {
 	At int
 	// The statement has either Table or DeadLetters.
 	Table *ObjectName
-	// DeadLetters is the argument of dead_letters().
+	// DeadLetters is the argument of dead_letters(), with an optional AS alias.
 	DeadLetters Expr
+	Alias       *Ident
 	Where       Expr
 	// Limit is the LIMIT of a delete from dead_letters(), or nil when the
 	// statement has no LIMIT. A delete from a table has no LIMIT, and a
@@ -733,8 +735,9 @@ type CreateTable struct {
 	At          int
 	IfNotExists bool
 	// AppendOnly is true for CREATE APPEND ONLY TABLE.
-	AppendOnly  bool
-	Name        *ObjectName
+	AppendOnly    bool
+	TrailingScope bool
+	Name          *ObjectName
 	Columns     []*ColumnDef
 	Constraints []*Constraint
 	Indexes     []*IndexDef

@@ -67,6 +67,9 @@ func (sel *selectPart) orderByResult() {
 
 // bindSelect binds the statement SELECT.
 func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
+	if q.CrossTenant {
+		return nil, notBuilt("this server does not build CROSS TENANT queries")
+	}
 	if b.paginated {
 		return b.bindPaginatedSelect(q)
 	}

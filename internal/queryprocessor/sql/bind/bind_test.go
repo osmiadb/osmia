@@ -380,6 +380,14 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"TERM ON w 'r'",
 		"CANCEL ON s 'r'",
 		"SELECT * FROM completed_events(w)",
+		"CREATE TABLE tr_t (tn STRING, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+		"CREATE TABLE tr_sh (id INT64, PRIMARY KEY (id)) SHARED",
+		"CROSS TENANT SELECT * FROM t",
+		"EXPLAIN CROSS TENANT SELECT * FROM t",
+		"CREATE CONSUMER c2 ON s START AT EARLIEST",
+		"REDRIVE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
+		"DELETE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
+		"CREATE OR REPLACE TOKEN ISSUER company_auth (issuer = 'https://auth.example.com', roles = ARRAY['app'])",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
 			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)

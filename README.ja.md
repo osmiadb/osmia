@@ -21,7 +21,7 @@
 
 **データベース、ジョブキュー、スケジューラをひとつに。マルチテナントなアプリのために。**
 
-データの保存、イベントの発行、将来の処理の予約を、ひとつの原子的なトランザクションで行えます。テーブル、索引、Stream、Consumer、Schedule、権限のすべてを、ひとつの SQL スキーマで宣言的に定義できます。公式のマイグレーション、バックアップ、SDK までそろえた設定不要の単一バイナリから始められ、サーバーを足すだけでスケールできます。
+データの保存、イベントの発行、将来の処理の予約を、ひとつの原子的なトランザクションで行えます。テーブル、索引、Stream、Queue、Consumer、Schedule、権限のすべてを、ひとつの SQL スキーマで宣言的に定義できます。公式のマイグレーション、バックアップ、SDK までそろえた設定不要の単一バイナリから始められ、サーバーを足すだけでスケールできます。
 
 > [!WARNING]
 > OsmiaDB は現在も活発に開発中であり、まだ安定版をリリースしていません。最初の安定版までは、設計、SQL、API が変わる可能性があります。[開発状況](#開発状況)と[ロードマップ](docs/roadmap.ja.md)を参照してください。
@@ -46,19 +46,20 @@ OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデ
 | 複合索引の組み合わせ爆発、実行計画の劣化、索引ヒント調整 | `CREATE TABLE` 内に単一列 `INDEX (<列>)` を書くだけで、読み取り時に自動結合 |
 | 別立てのマイグレーション道具、バックアップ常駐、`sleep` テスト | `osmia migrate`・S3 バックアップ・仮想時計入りの単一バイナリ `osmia` |
 
-## 基本となる 5 つのオブジェクト
+## 基本となる 6 つのオブジェクト
 
-OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 5 つの第一級オブジェクトを配置し、データの隔離はそれらすべてを貫くテナント単位で行います。
+OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 6 つの第一級オブジェクトを配置し、データの隔離はそれらすべてを貫くテナント単位で行います。
 
 | オブジェクト | 役割 | 使いどころ |
 | --- | --- | --- |
 | **Table**（`CREATE TABLE`） | 現在の状態 | 主キー、`LINK` リンク、制約、`SHARED` 共有テーブル、行・列の `TTL` を持つ通常のアプリデータ |
 | **Append-Only Table**（`CREATE APPEND ONLY TABLE`） | 過去の事実 | 監査ログ、活動履歴、ダッシュボード集計向けの `TTL` 付き列指向テーブル |
-| **Stream**（`CREATE STREAM`） | 非同期の動作・通知 | ドメインイベント、バックグラウンドジョブ、遅延リマインダー用の永続イベントログ（`EMIT`、`VISIBLE AFTER` / `AT`） |
-| **Consumer**（`CREATE CONSUMER`） | 配信の受け口 | Stream を購読し、リトライ、`ORDERING KEY` による直列化、テナント間公平配信、内蔵 DLQ を管理 |
-| **Schedule**（`CREATE SCHEDULE`） | 定期実行の引き金 | cron 式に従って Stream へイベントを発行し、`PAUSE` / `RESUME` と手動発火 `TRIGGER SCHEDULE` に対応 |
+| **Stream**（`CREATE STREAM`） | 出来事の配信ログ | ドメインイベントや複数購読・リプレイ向けの 1 対多の永続イベントログ（`EMIT`、`VISIBLE AFTER` / `AT`） |
+| **Queue**（`CREATE QUEUE`） | 仕事の競合キュー | 単一オブジェクトでリトライ、`ORDERING KEY`、テナント間公平配信、内蔵 DLQ、`ACK` 時の即時破棄を備える 1 対 1 ジョブキュー |
+| **Consumer**（`CREATE CONSUMER`） | Stream の購読窓口 | Stream を独立に購読（`START AT`、`SEEK CONSUMER`）し、リトライ、公平配信、専用 DLQ を管理 |
+| **Schedule**（`CREATE SCHEDULE`） | 定期実行の引き金 | cron 式に従ってグローバル Queue または Stream へイベントを発行し、`PAUSE` / `RESUME` と手動発火 `TRIGGER SCHEDULE` に対応 |
 
-`SCHEMA` は機能領域（`app` など）ごとにオブジェクトを整理する単位であり、**テナント**はユーザーアカウント・ゲームのプレイヤー・ワークスペース・ショップ・プロジェクト・AI エージェント・組織など、隔離したい任意の単位に割り当てられます（1 つのアプリの中で店舗と顧客のように複数のテナント軸を `CREATE TENANT TYPE` で定義し、`EMIT ASYNC INTO` でつなぐこともできます）。`TENANT KEY` はそのテナントのテーブル・履歴テーブル・Stream 全体を一貫して隔離し、動いていないテナントが何百万あってもコストはかかりません。
+`SCHEMA` は機能領域（`app` など）ごとにオブジェクトを整理する単位であり、**テナント**はユーザーアカウント・ゲームのプレイヤー・ワークスペース・ショップ・プロジェクト・AI エージェント・組織など、隔離したい任意の単位に割り当てられます（1 つのアプリの中で店舗と顧客のように複数のテナント軸を `CREATE TENANT TYPE` で定義し、`EMIT ASYNC INTO` でつなぐこともできます）。`TENANT KEY` はそのテナントのテーブル・履歴テーブル・Stream・Queue 全体を一貫して隔離し、動いていないテナントが何百万あってもコストはかかりません。
 
 ## すべてを SQL で宣言する
 
@@ -76,9 +77,8 @@ CREATE TABLE projects (
   tenant_id workspace_id,
   id        project_id DEFAULT uuidv7(),
   name      STRING,
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id)
-);
+) TENANT KEY (tenant_id);
 
 CREATE TABLE tasks (
   tenant_id  workspace_id,
@@ -89,13 +89,12 @@ CREATE TABLE tasks (
   status     STRING DEFAULT 'OPEN',
   created_at TIMESTAMP DEFAULT NOW(),
   ...
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
   LINK project (project_id) TO projects, -- . でたどる宣言的リンク（ENFORCED で参照強制と自動索引）
   UNIQUE (number),
   INDEX (status),                        -- 単一列の索引（名前も ASC/DESC も不要）
   INDEX (created_at)
-);
+) TENANT KEY (tenant_id);
 
 CREATE TABLE subtasks (
   tenant_id workspace_id,
@@ -103,10 +102,9 @@ CREATE TABLE subtasks (
   seq       INT64,
   title     STRING,
   done      BOOL DEFAULT FALSE,
-  TENANT KEY (tenant_id),
   PRIMARY KEY (task_id, seq),
   LINK task (task_id) TO tasks           -- 親タスクへの宣言的なリンク
-);
+) TENANT KEY (tenant_id);
 
 -- 過去の事実：自動 TTL 付きの Append-Only 列指向テーブル
 CREATE APPEND ONLY TABLE activity_logs (
@@ -114,30 +112,26 @@ CREATE APPEND ONLY TABLE activity_logs (
   occurred_at TIMESTAMP DEFAULT NOW(),
   task_id     task_id,
   action      STRING,
-  TENANT KEY (tenant_id),
   TIME KEY (occurred_at),
   INDEX (task_id)
-)
-TTL occurred_at + INTERVAL '180 days';
+) TENANT KEY (tenant_id) TTL occurred_at + INTERVAL '180 days';
 
--- 非同期の動作・通知：型付き永続イベント Stream とワーカー用 Consumer
-CREATE STREAM task_events (
+-- 非同期ジョブとドメインイベント：1 対 1 ジョブは Queue、1 対多配信は Stream ＋ Consumer
+CREATE QUEUE task_jobs (
   tenant_id workspace_id,
   task_id   task_id,
-  action    STRING,
-  TENANT KEY (tenant_id)
-) WITH (retention = 'WORKQUEUE');
+  action    STRING
+) TENANT KEY (tenant_id);
 
 CREATE STREAM notifications (
   tenant_id workspace_id,
   task_id   task_id,
-  kind      STRING,
-  TENANT KEY (tenant_id)
-);
+  kind      STRING
+) TENANT KEY (tenant_id);
 
-CREATE STREAM digest_ticks WITH (retention = 'WORKQUEUE');
+CREATE CONSUMER notification_worker ON notifications;
 
-CREATE CONSUMER task_worker ON task_events;
+CREATE QUEUE digest_ticks;
 
 -- 定期実行の引き金：cron に従って digest_ticks へ日次イベントを発行
 CREATE SCHEDULE daily_digest ON digest_ticks (
@@ -165,7 +159,7 @@ COMMIT;
 BEGIN FOR TENANT workspace_id 'tenant_42';
   UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
   INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
-  ACK ON task_worker $receipt;  -- 受け取ったイベントの受領トークンで完了にする
+  ACK ON task_jobs $receipt;  -- 受け取ったジョブの受領トークンで完了にする
 COMMIT;
 ```
 
@@ -236,7 +230,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### 初日から組み込まれたマルチテナント
 
-* **書き忘れようのない隔離。** `CREATE TENANT TYPE` と `TENANT KEY` を宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントの読み書きと、`SHARED` を明示した共有マスタテーブル（料金プランなど）の読み取りだけを行えます（別のテナント・別のテナント軸・グローバル Stream へのイベント連携は `EMIT ASYNC INTO` で安全に届けられます）。全テナント横断の読み取りには専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
+* **書き忘れようのない隔離。** `CREATE TENANT TYPE` と `TENANT KEY` を宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントの読み書きと、`SHARED` を明示した共有マスタテーブル（料金プランなど）の読み取りだけを行えます（別のテナント・別のテナント軸・グローバル Stream へのイベント連携は `EMIT ASYNC INTO` で安全に届けられます）。全テナント横断の読み取りには明示的な `CROSS TENANT SELECT` 構文と専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
 * **テナントごとの採番と制約。** `AUTO_INCREMENT` はテナントごとに 1 から始まり、`UNIQUE` 制約もテナントの中で効きます。
 * **ノイジーネイバー対策を標準で内蔵。** イベント配信、同時実行数、ストレージ容量の上限をデータベース側でテナントごとに管理するため、特定のテナントに負荷が集中してもほかのテナントの処理が止まりません。アプリ側でテナント別キューや公平スケジューラ、負荷制御の仕組みを作り込む必要はありません。
 * **休止テナントのコストはゼロ。** テナントを増やしてもテーブルやキューやワーカーは増えないため、動いていないテナントが何百万あってもコストはかかりません。

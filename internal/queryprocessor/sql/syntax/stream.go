@@ -202,6 +202,9 @@ func (p *parser) createStream() *CreateStream {
 		c.TimeKeys = elems.TimeKeys
 		c.DedupKeys = elems.DedupKeys
 		c.SubjectKeys = elems.SubjectKeys
+		if isWord(p.peek(), "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen {
+			c.TenantKeys = append(c.TenantKeys, p.tenantKey())
+		}
 	}
 	if p.acceptKeyword("WITH") {
 		c.WithSettings = true

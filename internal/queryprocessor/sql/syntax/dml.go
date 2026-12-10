@@ -97,19 +97,21 @@ func (p *parser) update() *Update {
 	return u
 }
 
-// delete parses DELETE, from a table or from dead_letters(<consumer>). Only
-// a delete from dead_letters() takes LIMIT, and only a delete from a table
-// takes IN BACKGROUND.
+// delete parses DELETE, from a table or from dead_letters(<target>) [AS
+// <alias>]. Only a delete from dead_letters() takes AS <alias> or LIMIT, and
+// only a delete from a table takes IN BACKGROUND.
 func (p *parser) delete() *Delete {
 	d := &Delete{At: p.advance().pos}
 	p.expectKeyword("FROM")
 	if t := p.peek(); isWord(t, "DEAD_LETTERS") && p.peekAt(1).kind == tLParen {
+		p.markFold(t.pos)
 		p.advance()
 		p.advance()
 		p.enter()
 		d.DeadLetters = p.expr()
 		p.leave()
 		p.expect(tRParen)
+		d.Alias = p.alias()
 	} else {
 		d.Table = p.objectName("the name of a table")
 	}

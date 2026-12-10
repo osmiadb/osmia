@@ -33,7 +33,7 @@
 * 値は、すべての出所のものを確かめる。優先順位の高い出所が上書きした値も、確かめる。有効でない値が 1 つでもあれば、起動しない（例：`--in-memory` と、`OSMIA_IN_MEMORY=yes`）。
 * `--listen` と `--raft-listen` のホストは、IP アドレスで書く。`localhost` のような名前は、エラーとする。
 * `--raft-advertise` と `--raft-peers` の各要素のアドレスには、ホスト名（DNS 名）または IP アドレスと、`1`〜`65535` のポートを書く。告知するアドレス（`--raft-advertise` を省略した場合は `--raft-listen` の値）のホストに未指定アドレス（`0.0.0.0`、`::`）は指定できず、ポートに `0` も指定できない（`--raft-listen` に `0.0.0.0` や `::` を指定する場合は、`--raft-advertise` に他のノードから到達できるアドレスを指定しなければならない）。満たさない場合は、起動しない。
-* Stream や Consumer などの設定はすべて DDL で行う。サーバーの設定項目は [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) のものに限る。
+* Stream、Queue、Consumer などの設定はすべて DDL で行う。サーバーの設定項目は [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) のものに限る。
 * フラグに関わる規則は、次の節にもある。`--auth`・`--insecure`・`--tls-cert`・`--tls-key` は[既定の状態](security.ja.md#既定の状態)、`--admin-token` は[最初の管理者](security.ja.md#最初の管理者)、`--log-level` と監査イベントは[監査](errors-and-logs.ja.md#監査)、`--node-id`・`--raft-listen`・`--raft-advertise`・`--raft-peers`・`--raft-ca` は[起動と通信](high-availability.ja.md#起動と通信)、`--quiesce` は[バックグラウンドの静止と複製](#バックグラウンドの静止と複製)にある。
 * `--backup-retention` の値は、`14 days` のように、`INTERVAL` のリテラルと同じ書式で書く（[`INTERVAL`](types.ja.md#interval)）。1 秒以上でなければならない。上限は設けない。範囲の外の値と、書式に合わない値では、起動しない。
 * `SIGTERM` を受けたら、新しいリクエストを断ってから、終了する。
@@ -93,19 +93,19 @@
 | 起動中（WAL の再生と、データの移行） | 開いている | `200` | `503` |
 | 単一ノードで、リクエストを受け付けている | 開いている | `200` | `200` |
 | `DISK_FULL` で書き込みを断っている | 開いている | `200` | `200` |
-| 高可用性構成で、Meta Raft と疎通してリクエストを転送できるノード | 開いている | `200` | `200` |
-| 高可用性構成で、起動中・クラスタ参加待ち・Meta Raft と疎通できないノード | 開いている | `200` | `503` |
+| 高可用性構成で、Meta Shard と疎通してリクエストを転送できるノード | 開いている | `200` | `200` |
+| 高可用性構成で、起動中・クラスタ参加待ち・Meta Shard と疎通できないノード | 開いている | `200` | `503` |
 | `SIGTERM` の後 | 閉じている。新しい接続を断る | — | — |
 | サーバーが自分でプロセスを止めた後 | 閉じている | — | — |
 
 * ポートは、WAL の再生の前に開く。プローブが、起動中のサーバーと、動いていないサーバーを見分けられるようにするためである。再生が長いときに、オーケストレータが、復旧の途中のサーバーを止め直すことがない。
 * 起動中は、RPC を処理せず、`LEADER_UNAVAILABLE` を返す。`/metrics` は、起動中も答える。
 * `/readyz` が `200` を返すのは、`server_started` の行を書いた後である（[`event` の一覧](errors-and-logs.ja.md#event-の一覧)）。
-* `/readyz` は、オーケストレータとロードバランサに「このノードは構成の一員としてリクエストを受け付け、API / Router 層で担当シャードへ転送できる」ことを伝える。特定の Data Shard の一時的な遅延や障害だけでノード全体を `503` にしないことで、健全な他シャードのリクエストがロードバランサから外れる巻き添えを防ぐ（個別のシャード状態は `system.shards` と `/metrics` で監視する）。
+* `/readyz` は、オーケストレータとロードバランサに「このノードは構成の一員としてリクエストを受け付け、API / Router 層で担当シャードへ転送できる」ことを伝える。特定の Tenant Shard や Global Shard の一時的な遅延や障害だけでノード全体を `503` にしないことで、健全な他シャードのリクエストがロードバランサから外れる巻き添えを防ぐ（個別のシャード状態は `system.shards` と `/metrics` で監視する）。
 * `DISK_FULL` の間も、`/readyz` は `200` を返す。読み取りと、空きを作る削除は続けられる。ロードバランサから外すと、書き込みのクライアントは、理由の分かる `DISK_FULL` の代わりに、接続の失敗を受けることになるためである。
 * シェルや `curl` を持たない最小コンテナイメージ（distroless など）の内部から準備完了を確かめるヘルスチェック（Docker Compose の `healthcheck` など）には、`/readyz` を呼び出す [`osmia ready`](cli.ja.md#osmia-ready) を使う。公式コンテナイメージには固定の `HEALTHCHECK` を埋め込まない。待ち受けアドレスや TLS の変更、および長い WAL の再生中に、固定の検査が失敗してコンテナが異常と判定されたり再起動されたりするのを防ぐためである。
 * `/metrics` はオブジェクト名や稼働量を含むため、認証有効時は `monitor` または `admin` ロールのトークンを必須とする（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
-* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標と稼働量は `system.table_tenants`、`system.stream_tenants`、`system.consumer_tenants`、`system.outbox`、`system.tenant_stats` で参照する（[システムビュー](system-views.ja.md)）。
+* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標と稼働量は `system.table_tenants`、`system.stream_tenants`、`system.queue_tenants`、`system.consumer_tenants`、`system.outbox`、`system.tenant_stats` で参照する（[システムビュー](system-views.ja.md)）。
 
 ## 監視指標
 
@@ -121,22 +121,21 @@
 * カウンタは、そのノードが数え始めてからの数である。再起動やリーダーの交代で、0 に戻る。
 * ゲージは、確定した変更を、そのシャードが適用した後に反映する。確定を返した直後の取得にその変更が現れることは、約束しない。
 * ヒストグラムの区切りの値は、約束しない。
-* 高可用性構成では、各ノードが自分の指標を返す。`nodes` が `METRIC_NODES_LEADER` の指標は、クラスタ全体・カタログに関わるものは Meta Raft のリーダーだけが返し、シャードごとの処理・データに関わるものは各シャードのリーダーを務めるノードがそのシャード分を返す。すべてのレプリカが返すと合計が重複するためである。
+* 高可用性構成では、各ノードが自分の指標を返す。`nodes` が `METRIC_NODES_LEADER` の指標は、クラスタ全体・カタログに関わるものは Meta Shard のリーダーだけが返し、シャードごとの処理・データに関わるものは各シャードのリーダーを務めるノードがそのシャード分を返す。すべてのレプリカが返すと合計が重複するためである。
 * 監視指標の一覧は [`defs/metrics.txtpb`](../../defs/metrics.txtpb) にある。
 
 * `osmia_build_info` のラベルは、[`osmia version`](cli.ja.md#osmia-version) の同じ名前の項目と同じ値である。障害の報告で、どのビルドかを、動いているサーバーから答えられるようにするためである。
 * `kind` の値は、[`system.queries`](system-views.ja.md#systemqueries-と-kill-query) の `kind` と同じである。ジョブの塊のトランザクションは、`'JOB'` とする。
 * `method` の値は、RPC の名前である（`ExecuteTx`、`ExecuteCatalogTx` など）。
-* `state`、`action`、`dead_letter_reason` の値は、システムビューと SQL での書き方と同じである（`DEFER` による決着と `Settle` の失敗は `action = 'DEFER'`、`max_defer` による DLQ 移行は `dead_letter_reason = 'MAX_DEFER'` となり、`osmia_consumer_delivered_events_total` は先送り後の再配信も含めて数える。実装する変更で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に反映する）。
+* **Stream・Queue・Consumer の共通監視指標：** Stream と Queue のバッファ保持・イベント発行は `target_kind`（`"stream"` または `"queue"`）・`schema_name`・`target_name` をラベルとする `osmia_buffer_events`・`osmia_buffer_size_bytes`・`osmia_buffer_max_size_bytes`・`osmia_emitted_events_total`（同期 `EMIT INTO`、構造化 `EmitMutation`、`Schedule`、および Outbox から到着した `EMIT ASYNC INTO` の宛先格納確定分）に統一し、Consumer と Queue の配信・決着・DLQ・完了記録は `target_kind`（`"consumer"` または `"queue"`）・`schema_name`・`target_name` をラベルとする `osmia_delivery_workers`・`osmia_delivery_lag_events`・`osmia_delivery_inflight_events`・`osmia_delivery_oldest_pending_age_seconds`・`osmia_delivery_blocked_ordering_keys`・`osmia_delivery_paused`・`osmia_delivered_events_total`（先送り後の再配信を含む）・`osmia_settled_events_total`（`action` に `'DEFER'` を含む）・`osmia_expired_deliveries_total`・`osmia_dead_lettered_events_total`（`dead_letter_reason` に `'MAX_DEFER'` を含む）・`osmia_dead_letter_events`・`osmia_dead_letter_size_bytes`・`osmia_dead_letter_dropped_events_total`・`osmia_redriven_events_total`・`osmia_completed_events`・`osmia_completed_size_bytes` に統一する（Stream の `max_age` や `DROP_OLDEST` により未消費のまま消えた件数だけを Consumer 固有の `osmia_consumer_dropped_unconsumed_events_total` で数え、旧 `osmia_stream_unmatched_*` は除く。実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に反映する）。
 * `osmia_disk_space_low` の見込みの立て方は、[ディスクの空きと書き込みの失敗](#ディスクの空きと書き込みの失敗)にある。
-* `osmia_stream_emitted_events_total` は宛先 Stream への格納が確定したイベント（同期 `EMIT INTO`、構造化 `EmitMutation`、`Schedule`、および Outbox から到着した `EMIT ASYNC INTO`）を数え、DLQ への移動件数は `osmia_consumer_dead_lettered_events_total` で数える（Consumer は常に Stream 全体を購読するため、`osmia_stream_unmatched_events` と `osmia_stream_oldest_unmatched_age_seconds` は実装する変更で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) から除く）。
 * `osmia_schedule_skipped_total` が数える、出さなかった回は、[出す規則](schedules.ja.md#出す規則)にある。`osmia_schedule_overdue_seconds` は、書けずに待っている予定の時刻からの経過秒数を示す。どちらもラベルは `schema_name` と `schedule_name` である。
 * 通常テーブルの行の `TTL` と列の `TTL` の進み具合とスキップ件数は、`osmia_table_ttl_deleted_rows_total`（ラベル：`schema_name`、`table_name`）、`osmia_table_ttl_cleared_columns_total`（ラベル：`schema_name`、`table_name`、`column_name`）、`osmia_table_ttl_skipped_rows_total`（ラベル：`schema_name`、`table_name`、`reason`）、および `osmia_table_ttl_oldest_overdue_seconds`（ラベル：`schema_name`、`table_name`）で示す（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)）。
 * 削除されたテーブルに書き込んだトランザクションのコミットの失敗（[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)）は、`osmia_tx_conflicts_total` に数えない。スキーマの変更による失敗は、競合ではないためである。
 * 一括トランザクションは、競合をクライアントに見せない。そのため、conflict history の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）が競合を起こしていることは、`osmia_tx_history_limit_conflicts_total` だけが示す。
 * [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断中のテナント数は、`osmia_fenced_tenants`（シャードのリーダーが返すゲージ。実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）で示す。
-* [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の送信 Outbox の状態は、Meta Raft リーダーが返す一時停止状態 `osmia_outbox_paused`（`0` または `1`）、各シャードのリーダーが返す `osmia_outbox_pending_events`、`osmia_outbox_pending_bytes`、`osmia_outbox_oldest_age_seconds`、`osmia_outbox_delivered_events_total`（いずれもラベルは `shard_id`）、および破棄件数 `osmia_outbox_discarded_events_total`（ラベルは `shard_id` と `cause`：`stream_dropped`、`schema_incompatible`、`tenant_purged`、`manual_drop`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
-* インスタンス全体のバックグラウンド静止状態（[バックグラウンドの静止と複製](#バックグラウンドの静止と複製)）は Meta Raft リーダーが返す `osmia_background_paused`（`0` または `1`）で、ジョブの状態別件数と保持記録容量（[状態と操作](jobs.ja.md#状態と操作)）は各 Raft グループリーダーが返す `osmia_jobs`（ラベルは `shard_id` と `state`）および `osmia_job_records_bytes`（ラベルは `shard_id`）で、遅れたレプリカ向けの Raft ログ保持量と遅れ（[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)）は `osmia_wal_retained_bytes`（ラベルは `shard_id`）および `osmia_raft_peer_lag_bytes`（ラベルは `shard_id` と `peer_node_id`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
+* [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の送信 Outbox の状態は、Meta Shard リーダーが返す一時停止状態 `osmia_outbox_paused`（`0` または `1`）、各シャードのリーダーが返す `osmia_outbox_pending_events`、`osmia_outbox_pending_bytes`、`osmia_outbox_oldest_age_seconds`、`osmia_outbox_delivered_events_total`（いずれもラベルは `shard_id`）、および破棄件数 `osmia_outbox_discarded_events_total`（ラベルは `shard_id`：`'global'`・`'shard_1'` 等と `cause`：`target_dropped`、`schema_incompatible`、`tenant_purged`、`manual_drop`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
+* インスタンス全体のバックグラウンド静止状態（[バックグラウンドの静止と複製](#バックグラウンドの静止と複製)）は Meta Shard リーダーが返す `osmia_background_paused`（`0` または `1`）で、ジョブの状態別件数と保持記録容量（[状態と操作](jobs.ja.md#状態と操作)）は各 Raft グループリーダーが返す `osmia_jobs`（ラベルは `shard_id` と `state`）および `osmia_job_records_bytes`（ラベルは `shard_id`）で、遅れたレプリカ向けの Raft ログ保持量と遅れ（[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)）は `osmia_wal_retained_bytes`（ラベルは `shard_id`）および `osmia_raft_peer_lag_bytes`（ラベルは `shard_id` と `peer_node_id`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
 
 ## ログ
 
@@ -171,8 +170,8 @@
 * 既定で 14 日分を残す（`--backup-retention`）。この期間の中の任意の時点に戻せる。
 * 保持の期間の中のどの時点への復元にも使わないファイルは、消す。
 * 復元は `osmia restore --from <URL> [--to-time <時刻>] [--quiesce] --data-dir <新しいディレクトリ>` で行う。時刻を省略すると、送り先にある最後のエントリまでを戻す。新しいディレクトリに復元するため、既存のデータは壊さない。
-* Multi-Raft 構成では、Meta Raft と各 Data Shard のリーダーが、それぞれ `--backup-url` 配下のシャード別領域（`shards/<shard_id>/...`）へベースチェックポイントと WAL を退避する（前回の送信以降に新規エントリがあるシャードだけ WAL を送る）。シャード分割やピン留め解除で廃止されたシャードの期限切れバックアップの削除は Meta リーダーが担う。
-* 各 Data Shard のエントリには実行時の `catalog_version` と `shard_map_epoch` を記録する。時刻 `T` への復元（`osmia restore --to-time T`）は、各 Data Shard を時刻 `T` 以前のエントリまで再生したうえで、Meta Raft を「時刻 `T` 以前」かつ「復元された全 Data Shard が参照する最大の `catalog_version` と `shard_map_epoch` を含む位置」まで整合復元する。これにより、Meta と Data Shard のわずかな時計ずれで存在しないテーブル ID の行が残る事故を防ぐ。各シャード内はコミット順と一致するが、異なるシャード間の厳密な同時点は約束しない（[保証](../guarantees.ja.md#同一テナント内での順序)）。なお、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) は宛先格納時刻 $T_3$ が常に送信元コミット時刻 $T_1$ 以上（$T_1 \le T_3$）であるため、時刻 $T$ で巻き戻された送信元トランザクションのイベントが宛先シャードに孤児として残ることはなく、時刻 $T$ 以前に送信元でコミットされ時刻 $T$ の時点では未配送だったイベントは復元後の送信元 Outbox から通常どおり（`T` 以前に配送済みだった分は `inbox_dedup` で重複排除されて）配送される。
+* Multi-Raft 構成では、Meta Shard（`shards/meta/...`）、Global Shard（`shards/global/...`）、および各 Tenant Shard（`shards/shard_1/...` など）のリーダーが、それぞれ `--backup-url` 配下のシャード別領域へベースチェックポイントと WAL を退避する（前回の送信以降に新規エントリがあるシャードだけ WAL を送る）。シャード分割やピン留め解除で廃止されたシャードの期限切れバックアップの削除は Meta リーダーが担う。
+* 各データシャードのエントリには実行時の `catalog_version` と `shard_map_epoch` を記録する。時刻 `T` への復元（`osmia restore --to-time T`）は、各データシャードを時刻 `T` 以前のエントリまで再生したうえで、Meta Shard を「時刻 `T` 以前」かつ「復元された全データシャードが参照する最大の `catalog_version` と `shard_map_epoch` を含む位置」まで整合復元する。これにより、Meta Shard とデータシャードのわずかな時計ずれで存在しないテーブル ID の行が残る事故を防ぐ。各シャード内はコミット順と一致するが、異なるシャード間の厳密な同時点は約束しない（[保証](../guarantees.ja.md#同一テナント内での順序)）。なお、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) は宛先格納時刻 $T_3$ が常に送信元コミット時刻 $T_1$ 以上（$T_1 \le T_3$）であるため、時刻 $T$ で巻き戻された送信元トランザクションのイベントが宛先シャードに孤児として残ることはなく、時刻 $T$ 以前に送信元でコミットされ時刻 $T$ の時点では未配送だったイベントは復元後の送信元 Outbox から通常どおり（`T` 以前に配送済みだった分は `inbox_dedup` で重複排除されて）配送される。
 * 時刻 `T` への復元は、時刻が `T` 以前のエントリを、すべて適用した状態を作る。エントリの時刻は、そのエントリのシャードリーダーの時刻である（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。ベースのチェックポイントの時刻は、その位置のエントリの時刻である。
 * 復元は、時刻が `T` 以前のベースのチェックポイントのうち、最も新しいものから始める。その後のエントリを、`T` まで再生する。
 * 戻せる時刻の範囲は、送り先にある最も古いベースのチェックポイントの時刻から、最後のエントリの時刻の前までである。最後のエントリの時刻は、範囲に含めない。同じ時刻を持つ次のエントリが、まだ送れていないことがあるためである。最後のエントリまで戻すには、時刻を省略する。
@@ -215,15 +214,15 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 
 * **バックグラウンド静止（`PAUSE BACKGROUND` / `RESUME BACKGROUND`、`--quiesce`）：**
   * `PAUSE BACKGROUND` と `RESUME BACKGROUND` は運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は `admin` ロール（テナント縛り JWT からは `PERMISSION_DENIED`）とし、監査イベントを出力する。
-  * `PAUSE BACKGROUND` は Meta Raft のカタログで `background_paused = TRUE` を確定した後、全シャード（Shared Shard・Shard 0・全 Data Shard）へ通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。すでに静止中の `PAUSE BACKGROUND` と、静止していないときの `RESUME BACKGROUND` は `INVALID_STATE` とする。
+  * `PAUSE BACKGROUND` は Meta Shard のカタログで `background_paused = TRUE` を確定した後、全データシャード（Global Shard および全 Tenant Shard）へ通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。すでに静止中の `PAUSE BACKGROUND` と、静止していないときの `RESUME BACKGROUND` は `INVALID_STATE` とする。
   * サーバー起動フラグ `--quiesce`（実装する Milestone で [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) に加える）を指定して起動した場合、または `osmia restore --quiesce` / `osmia clone` で作られたデータディレクトリを起動した場合は、RPC 待ち受けやワーカーを起動する前の時点で `background_paused = TRUE` となっており、1 件の自律遷移も走らない。状態は再起動やリーダー交代を挟んでも保たれ、[`system.server`](system-views.ja.md#systemserver) の `background_paused` と `osmia_background_paused` 指標で確認できる。
   * **`background_paused = TRUE` の間に止まる処理と動く処理：**
-    * **止まる自律遷移（`OP-4`）：** Consumer への新規・再配信と `ack_wait` 期限切れ遷移、Schedule の自動発火（静止中に過ぎた予定時刻は [`PAUSE SCHEDULE`](schedules.ja.md#一時停止) と同じく `skipped_count` に数えず、`RESUME BACKGROUND` 後の最初の予定時刻から出す）、Outbox のバックグラウンド配送、DDL / DML ジョブのチャンク実行、および論理的な時間遷移（テーブル行・列の `TTL`、Append-Only テーブルの `TTL`、Stream の `max_age` 削除、未可視時刻指定イベントの可視化）。
+    * **止まる自律遷移（`OP-4`）：** Consumer および Queue への新規・再配信と `ack_wait` 期限切れ遷移、Schedule の自動発火（静止中に過ぎた予定時刻は [`PAUSE SCHEDULE`](schedules.ja.md#一時停止) と同じく `skipped_count` に数えず、`RESUME BACKGROUND` 後の最初の予定時刻から出す）、Outbox のバックグラウンド配送、DDL / DML ジョブのチャンク実行、および論理的な時間遷移（テーブル行・列の `TTL`、Append-Only テーブルの `TTL`、Stream の `max_age` 削除、未可視時刻指定イベントの可視化）。
     * **通常どおり動く処理：** クライアントが明示的に送る `Query`、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`Settle`、`Control`、Raft レプリケーション、WAL のチェックポイント、および物理ストレージのコンパクション。そのため、静止させた複製 DB の上で状態を SQL で調査したり、マイグレーションや修復 DML をそのまま検証したりできる。
 * **物理インスタンス複製（`osmia clone`）：**
   * `osmia clone --from <接続先アドレスまたは停止中データディレクトリ> --data-dir <新しいディレクトリ>` は、バックアップストレージ（`--backup-url`）を経由せずに、稼働中のサーバー（`admin` ロールが必要）または停止中のローカルデータディレクトリから、新しい独立インスタンスのデータディレクトリを直接作成する（[CLI](cli.ja.md#osmia-clone)）。
-  * 稼働中サーバーからのオンライン複製では、各シャードのチェックポイントと追従 WAL を転送し、すべてのシャードが参照する最大の `catalog_version` と `shard_map_epoch` を含む整合した Meta Raft 位置まで揃えて再生する（元のサーバーの読み書きは止めない）。
-  * 複製された DB は **`osmia restore` と同じ安全分離**を自動で適用する。すなわち、① **新しい DB ID** を採番し（元の `--backup-url` を誤指定しても印不一致で起動を拒否する）、② 高可用性構成であっても古い Raft ピア情報を除去して**単一ノード構成**に書き換え、③ カタログの **`background_paused = TRUE`**（および未完了 DML ジョブの `'PAUSED'`）を永続化した状態で完成させる。これにより、複製先を起動した瞬間に本番クラスタへ合流したり、未処理イベントの配信や Schedule 発火が暴発したりする事故を構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+  * 稼働中サーバーからのオンライン複製では、各シャードのチェックポイントと追従 WAL を転送し、すべてのシャードが参照する最大の `catalog_version` と `shard_map_epoch` を含む整合した Meta Shard 位置まで揃えて再生する（元のサーバーの読み書きは止めない）。
+  * 複製された DB は **`osmia restore` と同じ安全分離**を自動で適用する。すなわち、① **新しい DB ID** を採番し（元の `--backup-url` を誤指定しても印不一致で起動を拒否する）、② 高可用性構成であっても古い Raft ピア情報を除去して**単一ノード構成**に書き換え、③ カタログの **`background_paused = TRUE`**（および未完了 DML ジョブの `'PAUSED'`）を永続化した状態で完成させる。これにより、複製先を起動した瞬間に本番クラスタへ合流したり、未処理イベントの配信や Schedule 発火が暴発したりする事故を構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)。なお、`osmia clone` や `osmia restore --quiesce` で本番データをステージング・調査環境へ持ち込んだ場合は、`background_paused = TRUE` の静止状態の間に `ExecuteCatalogTx` で本番の `TOKEN` および `TOKEN ISSUER` を削除して環境用の [`CREATE OR REPLACE TOKEN ISSUER`](security.ja.md#外部の認証基盤が発行する-jwt) へ入れ替えてから、`RESUME BACKGROUND` を実行する）。
 
 ## 消したデータが残る時間
 
@@ -255,7 +254,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 * データディレクトリの上限が延びた場合は、送り先の上限も、同じ時間だけ延びる。
 * 次のものは、対象の外である。
   * `DELETE` で消した行、`UPDATE` が書き換える前の値、ならびに `DELETE FROM dead_letters()` で個別に消した DLQ イベントと `CANCEL` で取り消した時刻指定イベント。これらが消える時点は、決めない。
-    * 理由：これらは、範囲を持たない。上限を設けるには、1 行または 1 イベントを消すたびに、それを持つデータファイルや Stream の `.seg` セグメント（セグメント全体が不要になった時点、または `'WORKQUEUE'` の生存率 50% 未満コンパクションで回収される）を書き直すことになる。多くのデータを、上限のある形で消すには、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`DROP CONSUMER`（`'WORKQUEUE'` の DLQ 削除）、`PURGE SUBJECT`、または `PURGE TENANT` を使う。
+    * 理由：これらは、範囲を持たない。上限を設けるには、1 行または 1 イベントを消すたびに、それを持つデータファイルや Stream・Queue の `.seg` セグメント（セグメント全体が不要になった時点、または `Queue` の生存率 50% 未満コンパクションで回収される）を書き直すことになる。多くのデータを、上限のある形で消すには、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`DROP CONSUMER`、`DROP QUEUE`、`PURGE SUBJECT`、または `PURGE TENANT` を使う。
   * 期限を過ぎて消えた冪等キーの記録（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。`DELETE` で消した行と同じく、ファイルから消える時点は、決めない。
     * 理由：記録は、`DELETE` で消した行と同じく、範囲を持たない。
   * 削除した列の値。その行を次に書くまで、行に残る（[領域の回収](schema-changes.ja.md#領域の回収)）。
@@ -289,7 +288,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
     * 理由：扱えるより新しいフォーマットのデータディレクトリでは、起動しない（下の古いバイナリの規則）。この検査は、ストレージエンジンがマニフェストの他の部分を読む前に行う（[起動とクラッシュ](storage-engine.ja.md#起動とクラッシュ)）。KV Store のマニフェストは、永続した状態の根なので、その版が、状態のフォーマットを表す（[責務と、その境界](architecture.ja.md#責務とその境界)）。
   * WAL のエントリのフォーマットは、ログの中の位置で決まる。finalize のエントリより後のエントリは、すべて新しいフォーマットである。フォーマットは、エントリを追記するときに決まる。確定や適用のときには決まらない。
     * 理由：WAL は、State Machine が適用する前に、エントリを追記する。適用で境目を決めると、境目が、ノードごとの適用の速さで変わる。ログの中の位置で決めると、同じログを持つノードは、同じ境目を持つ（[不変条件](architecture.ja.md#不変条件)の OP-3）。
-  * Multi-Raft 構成では、`ALTER CLUSTER FINALIZE UPGRADE` が Meta Raft で目標フォーマットを確定すると、各 Data Shard のリーダーが自シャードの Raft ログへ finalize エントリと移行エントリを順に流す。全シャード（Meta Raft と全 Data Shard）の移行エントリが確定した時点でインスタンス全体の finalize が完了する。
+  * Multi-Raft 構成では、`ALTER CLUSTER FINALIZE UPGRADE` が Meta Shard で目標フォーマットを確定すると、各データシャード のリーダーが自シャードの Raft ログへ finalize エントリと移行エントリを順に流す。全シャード（Meta Shard と全データシャード）の移行エントリが確定した時点でインスタンス全体の finalize が完了する。
   * ノード共有 CommitLog には複数シャードのエントリが混在するため、フォーマットの版は CommitLog セグメント全体ではなくレコード（シャードエントリ）単位で保持する。各シャードの Raft ログ内では、finalize のエントリより後のエントリがすべて新しいフォーマットになる。
   * リーダーは、自シャードの finalize エントリより後に提案するエントリを新しいフォーマットで作る。確定していない末尾が切り詰められて finalize エントリが取り消された場合は、その後に追記するエントリは古いフォーマットに戻る。
   * ノードは、新しく作るマニフェストを、`cluster_state` のフォーマットで書く。ファイルのヘッダの版と `cluster_state` が違う場合は、次のとおりである。
@@ -304,7 +303,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 * 古いバイナリは、知らない種類の効果を読んだ場合、データの破損として止まる（[プロセスを止める場合](errors-and-logs.ja.md#プロセスを止める場合)）。扱えるより新しいフォーマットのデータディレクトリでは、起動しない。
 * 現在のフォーマット、finalize の状態、戻せるリリースは `system.server`（[`system.server`](system-views.ja.md#systemserver)）と `osmia status` で確認できる。
 * `osmia upgrade-check` で、新しいバイナリで移行できるかをデータを変えずに事前に確かめられる。
-* 使える機能のレベルはインスタンス全体で 1 つとする。Meta Raft が目標フォーマットと機能レベルを一元管理し、全シャードで移行が完了した時点で切り替えるため、オブジェクトごとに別バージョンは持たない。キーの符号化の版は、これとは別に、テーブル、索引、ユニーク制約ごとに持つ（[キーの符号化の版](architecture.ja.md#キーの符号化の版)）。
+* 使える機能のレベルはインスタンス全体で 1 つとする。Meta Shard が目標フォーマットと機能レベルを一元管理し、全シャードで移行が完了した時点で切り替えるため、オブジェクトごとに別バージョンは持たない。キーの符号化の版は、これとは別に、テーブル、索引、ユニーク制約ごとに持つ（[キーの符号化の版](architecture.ja.md#キーの符号化の版)）。
 * クライアントは `GetServerInfo` でサーバーのバージョンと機能レベルを取得できる。公式 SDK は接続時にこれを取得し、サーバーが対応していない機能が呼ばれた場合は送信前にエラーを返す。互換モードの間は古いレベルを返すため、finalize 前のサーバーで新しい機能を使ってしまうことはない。
 
 ### 組み込みのデータ

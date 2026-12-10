@@ -4,9 +4,11 @@ name: stress
 # The checks of ci.yml run each test one time with deterministic seeds. Four
 # times a day, this workflow runs each test many times, with one CPU and with
 # four, in a random order, and with fresh harness seeds (-seed=new), until the
-# time of its part ends. Most of its parts have the race detector. Once a day
-# off-peak, it runs the completion size of the verification harness with a new
-# seed. No pull request waits for it.
+# time of its part ends. Most of its parts have the race detector. The part
+# harness-defects runs the tests of the verification harness whose names start
+# with TestRunFaults once, without the race detector. Once a day off-peak, it
+# runs the completion size of the verification harness with a new seed. No
+# pull request waits for it.
 #
 # A job that fails here found a defect, in the code or in a test. The output
 # of the job is an artifact of the run. The job report opens a bug issue for
@@ -77,6 +79,8 @@ jobs:
           - part: harness-short-4
             kind: race-harness
             cpu: "4"
+          - part: harness-defects
+            kind: test-osmiatest
           - part: conformance-release-a
             kind: test-release
           - part: conformance-release-b
@@ -104,12 +108,12 @@ jobs:
           - part: early-connection
             kind: test-release
     env:
-      # The tests of the harness run in six parts. harness-a runs the tests
-      # whose names match HARNESS_A. harness-b runs the other tests that
-      # match HARNESS_B, and harness-c the tests that match HARNESS_C.
-      # harness-short-1 runs TestShortRun with one CPU, and harness-short-4
-      # runs it with four. harness-d runs the other tests. So each test runs
-      # in one part with each -cpu.
+      # With the race detector, the tests of the harness run in six parts.
+      # harness-a runs the tests whose names match HARNESS_A. harness-b runs
+      # the other tests that match HARNESS_B, and harness-c the tests that
+      # match HARNESS_C. harness-short-1 runs TestShortRun with one CPU, and
+      # harness-short-4 runs it with four. harness-d runs the other tests. So
+      # each test runs in one part with each -cpu.
       #
       # A part has at most one run of TestShortRun: its layer faults took
       # 380 to 525 seconds in each run on 24 busy CPUs with the race
@@ -229,6 +233,15 @@ jobs:
               stress 12m 30m -race -count=1 -tags osmiatest -skip "$HARNESS_B|$HARNESS_C|^TestShortRun\$" ./test/harness -args -seed=new ;;
             harness-short-1 | harness-short-4)
               stress 12m 30m -race -count=1 -tags osmiatest -run '^TestShortRun$' ./test/harness -args -seed=new ;;
+            # The tests that run the faults with a defect switch skip
+            # themselves with the race detector, and every other part that
+            # runs the harness has it. So this part runs the tests whose names
+            # start with TestRunFaults, which hold them, without the race
+            # detector. It runs each test once, with its default seed.
+            # -timeout 25m ends a run that hangs within the timeout-minutes of
+            # the job, and makes go test print goroutine stacks.
+            harness-defects)
+              CGO_ENABLED=0 go test -count=1 -shuffle=on -timeout 25m -tags osmiatest -run '^TestRunFaults' ./test/harness 2>&1 | tee -a "$output" ;;
             # A pass of all the conformance tests without the race detector
             # took 19m34s to 25m58s on a runner, so it did not always fit in
             # the deadline. So each build runs in two parts. The tests that

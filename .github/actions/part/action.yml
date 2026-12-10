@@ -271,6 +271,10 @@ runs:
             unit -count=1 -shuffle=on -tags osmiatest -skip '^TestShortRun$' -- ./test/harness -args -processes -seed=new ;;
           harness-short-new)
             unit -count=1 -shuffle=on -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -processes -seed=new ;;
+          # The flag -large-all runs each scenario of large values in every
+          # combination of the matrix, where ci.yml runs one. With the race
+          # detector, such a scenario runs in one combination even with the
+          # flag, so the parts with the race detector do not pass it.
           conformance-release-? | conformance-osmiatest-?)
             tags=()
             if [[ $PART == conformance-osmiatest-* ]]; then
@@ -281,7 +285,7 @@ runs:
             else
               filter=(-skip "$CONFORMANCE_A")
             fi
-            unit -cpu 1,4 -shuffle=on -count=2 "${tags[@]}" "${filter[@]}" -- ./test/conformance ;;
+            unit -cpu 1,4 -shuffle=on -count=2 "${tags[@]}" "${filter[@]}" -- ./test/conformance -args -large-all ;;
           # With the race detector in the tests, the conformance tests
           # build osmia with the race detector too. So these parts check
           # the server process, which no job of ci.yml does.

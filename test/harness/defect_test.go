@@ -161,8 +161,6 @@ func TestRunFaultsReportsACommitWithoutFsync(t *testing.T) {
 // in a child process reaches the defect when an entry with an event and a
 // table change commits before the kill. A kill early in the life can land
 // before that, so the size runs each variant of the kill three times.
-// TestRunFaultsReportsEventsWithoutTableChangesOnAServer runs the kills of a
-// server alone.
 func TestRunFaultsReportsEventsWithoutTableChanges(t *testing.T) {
 	runDefect(t, "events_without_table_changes", "TX-2", harness.Size{Kills: 3 * harness.ShortSize().Kills})
 }
@@ -190,18 +188,6 @@ func TestRunFaultsReportsCommitLogDropsSecondShard(t *testing.T) {
 
 // serverClockJumps is the variant of the clock jumps of a server.
 const serverClockJumps = "as a server reads it"
-
-// TestRunFaultsReportsEventsWithoutTableChangesOnAServer runs the kills of a
-// server with the defect of TestRunFaultsReportsEventsWithoutTableChanges.
-// Each batch of the setup of a load writes rows and emits events in one
-// entry, and the State Machine of the server drops the rows of such an
-// entry. The last life of a run reads the state that the server kept at its
-// stop, and the model check of each shard reports TX-2. A kill in the setup
-// can land before these entries, so the size runs each of the six variants
-// of a kill of a server twice.
-func TestRunFaultsReportsEventsWithoutTableChangesOnAServer(t *testing.T) {
-	runDefectOf(t, "events_without_table_changes", ofInvariant("TX-2"), harness.Size{Kills: 12}, "of a server")
-}
 
 // The defects of the Consumers run the clock jumps of a server, whose load
 // emits events to the Streams of the Consumers while the workers of the

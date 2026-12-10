@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-// goCommand is the command that stress runs as "go".
+// goCommand is the command that stress runs as "go" (check of the job harness, outside test/harness).
 var goCommand = "go"
 
 // env starts go for stress.

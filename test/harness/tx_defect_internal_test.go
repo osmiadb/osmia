@@ -211,3 +211,14 @@ func TestRunFaultsReportsAUUIDv7ThatGoesBack(t *testing.T) {
 		return v.Check == CheckNameHistory && strings.Contains(v.Message, "the values of uuidv7() grow in the order of their generation")
 	}}, clockBack)
 }
+
+// TestRunFaultsReportsEventsWithoutTableChangesOnAServer runs the setup of
+// the load on a server with a defect of the State Machine: it writes the
+// events of an entry with an event, and drops the table changes of the
+// entry. Each batch of the setup that writes rows emits events in the same
+// entry, so the State Machine of the server drops its rows. The last life
+// reads the state that the server kept at its stop, and the model check of
+// each shard reports TX-2.
+func TestRunFaultsReportsEventsWithoutTableChangesOnAServer(t *testing.T) {
+	checkDefect(t, "events_without_table_changes", ofInvariant("TX-2"), serverScript(setupOnly))
+}

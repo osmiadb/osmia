@@ -464,7 +464,7 @@ jobs:
     if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.harness == 'true' }}
     runs-on: ubuntu-latest
     # A limit for a broken tool, not tied to the amount of work.
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -487,7 +487,9 @@ jobs:
           part: ${{ matrix.part }}
           kind: ${{ matrix.kind }}
           budget: 15m
-          deadline: 25m
+          # One pass of harness-processes took 13 to 15 minutes, and a
+          # runner can be more than twice as slow as another.
+          deadline: 35m
           artifact: harness-${{ matrix.part }}
       - name: Keep the output of the tests and the runs that the harness kept
         if: failure()

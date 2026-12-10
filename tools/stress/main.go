@@ -1,27 +1,84 @@
-// Command stress runs "go test" again and again, until a time budget ends.
+// Command stress runs "go test" again and again, until a time budget ends,
+// and names each test that failed and each test that stopped making
+// progress.
 //
 // The stress run of CI looks for the failures that only some runs of a test
 // show. A fixed count of runs takes a time that grows with the tests of the
-// package. When that time passes the timeout of "go test", the test binary
-// fails with no defect in a test. So stress repeats one run of "go test", a
-// pass, while the next pass fits in the budget. A package that grows gets
-// fewer passes, and no timeout.
+// package. So stress repeats one run of "go test", a pass, while the next
+// pass fits in the budget. A package that grows gets fewer passes. The end
+// of the budget is not a failure.
 //
-// stress starts the first pass at once. It starts each later pass only when
-// the time since its own start, with the longest pass so far, is within the
-// budget. Each pass gets the time left until the deadline as its -timeout.
-// So a test binary that still runs at the deadline ends with a panic that
-// names its running tests, before the job of CI ends with no names.
+// # Passes
 //
-// The arguments after "--" go to "go test", which writes its output to the
-// standard output and the standard error of stress. After each pass, stress
-// writes a line with its number, its result, and its time to the standard
-// error. The exit code is 0 when every pass passed, 1 when a pass failed, and
-// 2 when stress cannot run "go test".
+// The arguments after "--" go to "go test -json". stress starts the first
+// pass at once. It starts each later pass only when the time since its own
+// start, with the longest pass so far, is within the budget. Each pass gets
+// the time left until the deadline as its -timeout, so the arguments set no
+// -timeout. The -timeout ends a test binary that still runs at the
+// deadline. It is a limit for a broken stress, and not the way a hang ends.
+//
+// # A stop on no progress
+//
+// stress reads the events of "go test -json". A package is running from the
+// event that starts it to the event that ends it. go writes the event that
+// starts a package after it built the test binary, so the time of a build
+// does not count. While a package runs, go builds and runs other packages,
+// and their events do not count for it. When a running package writes no
+// event for the time of -stall, 10 minutes by default, stress stops the
+// pass: it sends SIGQUIT to go and to every process that go started, so that
+// each test binary writes its goroutines and ends, and SIGKILL one minute
+// later. It names the tests of the silent package that ran: each test that
+// is not paused and has no subtest that runs and is not paused. The stop
+// ends the other packages of the pass too, and names none of their tests.
+//
+// # Output
+//
+// stress writes to its standard output the text that "go test" without -v
+// writes: the line of each package, and the output of each test that failed
+// and of each package that failed. A test that did not end, because its test
+// binary ended or because stress stopped the pass, shows its whole output,
+// after its line of "=== RUN". The standard error of go goes to the standard
+// error of stress. After each pass, stress writes a line with its number,
+// its result (passed, failed, or stopped), and its time to the standard
+// error. When it stops a pass, it also writes a line that names the tests.
+//
+// # Files
+//
+// With -failures, stress writes a file with one line for each test that
+// failed in any pass, with four fields separated by tabs: the import path of
+// the package, the name of the top-level test, the kind of the failure, and
+// the number of runs of the test with that kind of failure. The kinds are:
+//
+//   - failed: the test failed, or its test binary ended while it ran.
+//   - stopped: stress stopped the pass while the test ran with no event.
+//   - package: the package failed, and no test of it failed or ran at the
+//     end: it did not build, or its test binary failed outside a test. The
+//     name of the test is "-". A package that stress stopped while no test
+//     of it ran has this name too, with the kind stopped.
+//
+// With -times, stress writes a file with one line for each test that ended
+// in any pass, subtests included, with five fields separated by tabs: the
+// import path of the package, the name of the test, the number of its runs
+// that ended, and their total time and their longest time, in seconds.
+//
+// The lines of both files are sorted, and the files have no header. stress
+// writes them after the last pass, when its exit code is 0 or 1.
+//
+// # Exit code
+//
+// The exit code is 0 when nothing failed, 1 when a test or a package failed
+// or a pass was stopped, and 2 when stress could not run "go test": go did
+// not start, ended on a signal that stress did not send, or exited with an
+// error and named no failure.
+//
+// go and the processes that it starts run in a process group of their own.
+// So a signal that the terminal or CI sends to stress does not reach them.
+// When such a signal ends stress, go ends at its next write, and each test
+// binary at its next write or at its -timeout.
 //
 // Usage:
 //
-//	go run ./tools/stress -budget <duration> -deadline <duration> -- <arguments of go test>
+//	go run ./tools/stress -budget <duration> -deadline <duration> [-stall <duration>] [-failures <file>] [-times <file>] -- <arguments of go test>
 package main
 
 import (
@@ -30,9 +87,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
 const (
@@ -40,107 +98,96 @@ const (
 	exitError  = 2
 )
 
-// goCommand is the command that stress runs as "go".
-var goCommand = "go"
+// killDelay is the time from the SIGQUIT of a stop to its SIGKILL. A test
+// binary ends at SIGQUIT once it wrote its goroutines, and go then ends, so
+// the SIGKILL reaches only a process that does not end at SIGQUIT.
+const killDelay = time.Minute
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stderr, system{}))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, system{stderr: os.Stderr}))
 }
 
-// env is what stress uses from outside: the clock and "go test".
-type env interface {
-	now() time.Time
-	// goTest runs go with args. It returns false when the tests failed, and
-	// an error when go could not run.
-	goTest(args []string) (bool, error)
+// config is what the command line of stress gives.
+type config struct {
+	budget, deadline, stall time.Duration
+	failures, times         string
+	testArgs                []string
 }
 
-// system is the env of the process.
-type system struct{}
-
-func (system) now() time.Time { return time.Now() }
-
-func (system) goTest(args []string) (bool, error) {
-	cmd := exec.Command(goCommand, args...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	err := cmd.Run()
-	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.Exited() {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("run %s: %w", goCommand, err)
-	}
-	return true, nil
-}
-
-func run(args []string, stderr io.Writer, e env) int {
-	budget, deadline, testArgs, err := parse(args)
+func run(args []string, stdout, stderr io.Writer, e env) int {
+	cfg, err := parse(args)
 	if err != nil {
 		return fail(stderr, err)
 	}
-	start := e.now()
+	c := clock.Real{}
+	res := newResults()
+	start := c.Now()
 	begin := start
 	var longest time.Duration
-	failed := 0
-	for pass := 1; ; pass++ {
-		left := (deadline - begin.Sub(start)).Truncate(time.Second)
+	for n := 1; ; n++ {
+		left := (cfg.deadline - begin.Sub(start)).Truncate(time.Second)
 		// A -timeout of 0 has no limit, so a pass needs at least a second.
 		if left < time.Second {
 			break
 		}
-		passed, err := e.goTest(append([]string{"test", "-timeout=" + left.String()}, testArgs...))
+		p := &pass{n: n, out: stdout, log: stderr, stall: cfg.stall, res: res, pkgs: map[string]*pkgRun{}}
+		result, err := p.run(e, append([]string{"test", "-json", "-timeout=" + left.String()}, cfg.testArgs...))
 		if err != nil {
 			return fail(stderr, err)
 		}
-		end := e.now()
+		end := c.Now()
 		took := end.Sub(begin)
 		longest = max(longest, took)
-		result := "passed"
-		if !passed {
-			result = "failed"
-			failed++
-		}
-		if _, err := fmt.Fprintf(stderr, "stress: pass %d %s in %s\n", pass, result, took.Round(time.Second)); err != nil {
+		if _, err := fmt.Fprintf(stderr, "stress: pass %d %s in %s\n", n, result, took.Round(time.Second)); err != nil {
 			return fail(stderr, err)
 		}
-		if end.Sub(start)+longest > budget {
+		if end.Sub(start)+longest > cfg.budget {
 			break
 		}
 		begin = end
 	}
-	if failed > 0 {
+	if err := res.write(cfg.failures, cfg.times); err != nil {
+		return fail(stderr, err)
+	}
+	if len(res.failures) > 0 {
 		return exitFailed
 	}
 	return 0
 }
 
-// parse returns the budget, the deadline, and the arguments of "go test".
-func parse(args []string) (budget, deadline time.Duration, testArgs []string, err error) {
+// parse returns the configuration of the command line.
+func parse(args []string) (config, error) {
+	var cfg config
 	fs := flag.NewFlagSet("stress", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.DurationVar(&budget, "budget", 0, "the time in which stress starts passes")
-	fs.DurationVar(&deadline, "deadline", 0, "the time by which every pass ends")
-	usage := errors.New("usage: stress -budget <duration> -deadline <duration> -- <arguments of go test>")
+	fs.DurationVar(&cfg.budget, "budget", 0, "the time in which stress starts passes")
+	fs.DurationVar(&cfg.deadline, "deadline", 0, "the time by which every pass ends")
+	fs.DurationVar(&cfg.stall, "stall", 10*time.Minute, "the time without an event of a running package after which stress stops the pass")
+	fs.StringVar(&cfg.failures, "failures", "", "the file of the tests that failed")
+	fs.StringVar(&cfg.times, "times", "", "the file of the times of the tests")
+	usage := errors.New("usage: stress -budget <duration> -deadline <duration> [-stall <duration>] [-failures <file>] [-times <file>] -- <arguments of go test>")
 	if err := fs.Parse(args); err != nil {
-		return 0, 0, nil, fmt.Errorf("%w: %w", usage, err)
+		return config{}, fmt.Errorf("%w: %w", usage, err)
 	}
-	testArgs = fs.Args()
+	cfg.testArgs = fs.Args()
 	switch {
-	case budget <= 0:
-		return 0, 0, nil, fmt.Errorf("%w: the budget is %s, and it must be more than 0", usage, budget)
-	case deadline < budget:
-		return 0, 0, nil, fmt.Errorf("%w: the deadline %s is before the end of the budget %s", usage, deadline, budget)
-	case deadline < time.Second:
-		return 0, 0, nil, fmt.Errorf("%w: the deadline is %s, and the timeout of a pass must be at least 1s", usage, deadline)
-	case len(testArgs) == 0:
-		return 0, 0, nil, fmt.Errorf("%w: no arguments of go test", usage)
+	case cfg.budget <= 0:
+		return config{}, fmt.Errorf("%w: the budget is %s, and it must be more than 0", usage, cfg.budget)
+	case cfg.deadline < cfg.budget:
+		return config{}, fmt.Errorf("%w: the deadline %s is before the end of the budget %s", usage, cfg.deadline, cfg.budget)
+	case cfg.deadline < time.Second:
+		return config{}, fmt.Errorf("%w: the deadline is %s, and the timeout of a pass must be at least 1s", usage, cfg.deadline)
+	case cfg.stall <= 0:
+		return config{}, fmt.Errorf("%w: the stall is %s, and it must be more than 0", usage, cfg.stall)
+	case len(cfg.testArgs) == 0:
+		return config{}, fmt.Errorf("%w: no arguments of go test", usage)
 	}
-	for _, a := range testArgs {
+	for _, a := range cfg.testArgs {
 		if name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "="); strings.HasPrefix(a, "-") && (name == "timeout" || name == "test.timeout") {
-			return 0, 0, nil, fmt.Errorf("%w: the argument %s of go test sets the timeout, which stress sets for each pass", usage, a)
+			return config{}, fmt.Errorf("%w: the argument %s of go test sets the timeout, which stress sets for each pass", usage, a)
 		}
 	}
-	return budget, deadline, testArgs, nil
+	return cfg, nil
 }
 
 func fail(stderr io.Writer, err error) int {

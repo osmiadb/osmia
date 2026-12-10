@@ -134,6 +134,10 @@
 //
 // A run that finds a violation keeps its seed, its history, and its data
 // directory.
+//
+// A run fails with an error when a child process wrote a report of the race
+// detector to its stderr, also when a kill ended the process. The error
+// names the life, and the run keeps that stderr in its directory.
 package harness
 
 import (

@@ -195,10 +195,3 @@ linters:
         linters:
           - forbidigo
         text: time\.(Now|Since|Sleep)
-      # tools/stress measures the runs of go test of the stress run of CI on
-      # the clock of the operating system. It is a tool of CI, and no code of
-      # the DB.
-      - path: tools/stress/main\.go
-        linters:
-          - forbidigo
-        text: time\.Now

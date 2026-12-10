@@ -108,6 +108,9 @@ type serverSpec struct {
 	// otherwise. Tests set it to fix the order of such a stop and SIGTERM.
 	SelfStop       string `json:"self_stop,omitempty"`
 	SelfStopInTerm bool   `json:"self_stop_in_term,omitempty"`
+	// Race makes the process race on purpose before the server starts: see
+	// raceOnPurpose.
+	Race bool `json:"race,omitempty"`
 }
 
 // runServer runs the server of the spec in the file at path, as the osmia
@@ -128,6 +131,9 @@ func runServer(path string) serverexitcodes.Item {
 	}
 	for _, name := range spec.Defects {
 		testport.SetDefect(name, true)
+	}
+	if spec.Race {
+		raceOnPurpose()
 	}
 	defer writeScenes(spec.Scenes)
 	if err := testport.Start(); err != nil {

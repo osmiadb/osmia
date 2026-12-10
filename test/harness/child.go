@@ -68,6 +68,9 @@ func runLife(path string) error {
 	for _, name := range spec.Defects {
 		testport.SetDefect(name, true)
 	}
+	if spec.Race {
+		raceOnPurpose()
+	}
 	ctx := context.Background()
 	rec := &recorder{}
 	// The files of the history and of the trace get each line with one

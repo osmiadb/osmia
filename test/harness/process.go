@@ -220,6 +220,9 @@ type childSpec struct {
 	Trace string `json:"trace"`
 	// Out is the file of the record of a life that ends.
 	Out string `json:"out"`
+	// Race makes the process race on purpose before the life starts: see
+	// raceOnPurpose.
+	Race bool `json:"race,omitempty"`
 }
 
 // childKill is a Kill in a childSpec.
@@ -760,6 +763,9 @@ func runChild(ctx context.Context, dir string, i int, spec childSpec) (Stop, *li
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("life-%d.%s", i, name)), out, 0o644); err != nil {
 			return fail("keep the %s of the child process: %v", name, err)
 		}
+	}
+	if raceReported(stderr.Bytes()) {
+		return fail("the child process reported a data race; its stderr is kept in %s", filepath.Join(dir, fmt.Sprintf("life-%d.stderr", i)))
 	}
 	code, killed := 0, false
 	if runErr != nil {

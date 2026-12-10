@@ -757,12 +757,13 @@ type CreateTable struct {
 	TTLAt int
 }
 
-// LinkDef defines a link of a table: LINK <name> (<column>, ...) TO <table>.
+// LinkDef defines a link: LINK <name> (<column>, ...) TO <table> [UNENFORCED].
 type LinkDef struct {
-	At      int
-	Name    *Ident
-	Columns []*Ident
-	Target  *ObjectName
+	At         int
+	Name       *Ident
+	Columns    []*Ident
+	Target     *ObjectName
+	Unenforced bool
 }
 
 // IndexDef defines a single-column inline index inside CREATE TABLE:

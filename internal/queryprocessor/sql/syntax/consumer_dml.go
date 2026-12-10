@@ -2,14 +2,16 @@ package syntax
 
 import "github.com/osmiadb/osmia/internal/gen/defs/statements"
 
-// Settle is ACK <receipt>, NAK <receipt> [DELAY <delay>] [REASON <reason>],
-// or TERM <receipt> [REASON <reason>]: the settlement of a delivery by its
-// receipt.
+// Settle is ACK [ON <consumer>] <receipt>, NAK [ON <consumer>] <receipt>
+// [DELAY <delay>] [REASON <reason>], or TERM [ON <consumer>] <receipt>
+// [REASON <reason>]: the settlement of a delivery by its receipt.
 type Settle struct {
 	At int
 	// Action is statements.Ack, statements.Nak, or statements.Term.
-	Action  statements.Kind
-	Receipt Expr
+	Action statements.Kind
+	// Consumer is nil when the statement omits ON <consumer>.
+	Consumer *ObjectName
+	Receipt  Expr
 	// Delay is nil when the statement has no DELAY, which only a NAK has.
 	// Reason is nil when the statement has no REASON, which an ACK does not
 	// have.
@@ -23,11 +25,15 @@ func (n *Settle) Pos() int { return n.At }
 // Kind returns the action of the statement.
 func (n *Settle) Kind() statements.Kind { return n.Action }
 
-// settle parses ACK <expression>, NAK <expression> [DELAY <expression>]
-// [REASON <expression>], or TERM <expression> [REASON <expression>], whose
-// kind is action.
+// settle parses ACK [ON <consumer>] <expression>, NAK [ON <consumer>]
+// <expression> [DELAY <expression>] [REASON <expression>], or TERM [ON
+// <consumer>] <expression> [REASON <expression>], whose kind is action.
 func (p *parser) settle(action statements.Kind) *Settle {
-	s := &Settle{At: p.advance().pos, Action: action, Receipt: p.expr()}
+	s := &Settle{At: p.advance().pos, Action: action}
+	if p.acceptKeyword("ON") {
+		s.Consumer = p.objectName("the name of a consumer")
+	}
+	s.Receipt = p.expr()
 	if action == statements.Nak && p.acceptKeyword("DELAY") {
 		s.Delay = p.expr()
 	}

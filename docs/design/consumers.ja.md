@@ -37,6 +37,8 @@ CREATE CONSUMER email_worker ON email.welcome_jobs (
 | `retry_delay_max` | `'5 minutes'` | 遅延を指定しない `NAK` の後の待ち時間の上限 |
 | `dead_letter_max_age` | `NULL`（上限なし） | DLQ に移したイベントを保持する期間 |
 | `dead_letter_max_size` | `NULL`（上限なし） | 1 シャードあたり DLQ に保持する容量の上限。超えたらそのシャードの古いイベントから削除する |
+| `completed_max_age` | `'24 hours'` | [`completed_events(<consumer>)`](#完了したイベントの記録と因果リンク) に完了・隔離の記録を保持する期間。`'0 seconds'` を指定すると完了記録を保存しない（無制限の肥大化を防ぐため `NULL` は指定できない） |
+| `completed_max_size` | `'64 MiB'` | 1 シャードあたり `completed_events(<consumer>)` に保持する完了記録の容量の上限。超えたらそのシャードの古い記録から削除する（`NULL` は指定できない） |
 
 * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
 * Consumer は常に購読先 Stream の全体を購読する（部分購読のフィルタは持たない）。
@@ -44,12 +46,13 @@ CREATE CONSUMER email_worker ON email.welcome_jobs (
   * 理由：複数のワーカープロセスで負荷を分散するには、1 つの Consumer に複数の `Consume` ストリームをつなぐ（[配信と順序](#配信と順序)）。Stream 全体を購読するモデルでは `'WORKQUEUE'` に 2 つ目の Consumer を置く意味がなく、最大 `1` 個に限定することで Consumer 間の競合規則が不要になる。
 * `'WORKQUEUE'` の Stream で `DROP CONSUMER` により Consumer を削除したときは、その Consumer の DLQ（および [`REDRIVE`](#再投入) で待機に戻したイベント）を削除し、通常の待機と処理中にあったイベントは未消費の可視イベントとして元の `_visible_at` と `_seq` の順で Stream に戻る（後から Consumer を作成すると再び配信対象に入る）。
 * 一時的な Consumer は持たない。その場で中身を見るときは、[Stream を読む](streams.ja.md#stream-を読む)を使う。
-* `ALTER CONSUMER` で変更できるのは、`ack_wait`、`max_deliver`、`max_defer`、`retry_delay_min`、`retry_delay_max`、`max_inflight_per_tenant`（`TENANT KEY` Stream の Consumer のみ）、`max_inflight`（グローバル Stream の Consumer のみ）、`dead_letter_max_age`、`dead_letter_max_size` とする。購読する Stream は変えられない。`start_at` は作成時にだけ意味を持つ。
+* `ALTER CONSUMER` で変更できるのは、`ack_wait`、`max_deliver`、`max_defer`、`retry_delay_min`、`retry_delay_max`、`max_inflight_per_tenant`（`TENANT KEY` Stream の Consumer のみ）、`max_inflight`（グローバル Stream の Consumer のみ）、`dead_letter_max_age`、`dead_letter_max_size`、`completed_max_age`、`completed_max_size` とする。購読する Stream は変えられない。`start_at` は作成時にだけ意味を持つ。
 * 既定値は、無設定で安全に運用できることを基準に決める（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
   * `start_at = 'LATEST'`：既存の `'LIMITS'` Stream へ新しく Consumer を追加したときに、過去のイベントが一気に配信されるのを防ぐ。
   * `max_deliver = 20`（既定のバックオフと合わせて約 1 時間）：依存先の短時間障害や対応開始までの間にイベントを DLQ へ落とさず自動回復させる。回復見込みのない不測の失敗はワーカーが `TERM` で明示的に DLQ へ隔離する。
   * `max_defer = 100`：外部サービスのレート制限（HTTP 429 `Retry-After` など）やメンテナンス待機で `deliver_count` を消費せずに十分な回数だけ待機でき、かつアプリの不具合による無限先送りで処理中枠や順序キーが永久に塞がるのを防ぐ。
   * `dead_letter_max_age = NULL` / `dead_letter_max_size = NULL`：Stream の `max_age = NULL`・`max_size = NULL` と同じく、コミット済み・隔離済みのイベントを既定で黙って削除しない。古い隔離イベントの自動破棄を許容する用途では、利用者が明示的に上限を設定する。
+  * `completed_max_age = '24 hours'` / `completed_max_size = '64 MiB'`：ペイロードを持たない固定長の完了メタデータだけを有限のリング予算で保持することで、「`'WORKQUEUE'` を含む特定のイベントをこの Consumer がいつ処理し終えたか」を直近 24 時間そのまま SQL で調査でき、かつディスク消費がシャードあたり最大 `64 MiB` に必ず収まる（不要な Consumer では `completed_max_age = '0 seconds'` で無効化できる）。
 
 ## イベントの状態
 
@@ -130,34 +133,35 @@ Consumer は、受け取る対象のイベントごとに、次の状態のど�
 ## `ACK` / `NAK` / `DEFER` / `TERM`
 
 ```sql
-ACK <receipt>;
-NAK <receipt> [DELAY <式>] [REASON <式>];
-DEFER <receipt> DELAY <式> [REASON <式>];
-TERM <receipt> [REASON <式>];
+ACK ON <consumer> <receipt>;
+NAK ON <consumer> <receipt> [DELAY <式>] [REASON <式>];
+DEFER ON <consumer> <receipt> DELAY <式> [REASON <式>];
+TERM ON <consumer> <receipt> [REASON <式>];
 ```
 
 ```sql
-ACK $receipt;
-NAK $receipt DELAY INTERVAL '10 minutes';
-NAK $receipt REASON 'payment API timeout';
-DEFER $receipt DELAY INTERVAL '30 seconds' REASON 'rate limited (Retry-After: 30)';
-TERM $receipt REASON 'unexpected downstream payload';
+ACK ON billing_worker $receipt;
+NAK ON billing_worker $receipt DELAY INTERVAL '10 minutes';
+NAK ON billing_worker $receipt REASON 'payment API timeout';
+DEFER ON billing_worker $receipt DELAY INTERVAL '30 seconds' REASON 'rate limited (Retry-After: 30)';
+TERM ON billing_worker $receipt REASON 'unexpected downstream payload';
 ```
 
-* 受け取ったイベントの決着を、テーブルの更新や `EMIT` と同じトランザクションで確定できる。構造化フィールド（`Settlement`）でも同じ操作を行える（[API](api.ja.md#設計方針)）。
+* 受け取ったイベントの決着を、テーブルの更新や `EMIT` と同じトランザクションで確定できる。トランザクション内の構造化 `Settlement`（`TxStep.settle` および `CommitTx.steps`）でも対象 Consumer 名 `target` と `receipt` を指定して同じ操作を行える（トランザクションの外の `Settle` RPC では不透明な `receipt` から担当シャードへ直接ルーティングする。[API](api.ja.md#設計方針)。対象を省いた旧 `ACK <receipt>` 等の構文は対象明示構文の実装と同時に退役させる）。文と構造化ステップに対象 `<consumer>` を明示することで、[`osmia lint`](cli.ja.md#osmia-lint)・[`osmia query check`](cli.ja.md#osmia-query-check)・[文の統計](system-views.ja.md#文の統計)が外部の設定ヒントなしに SQL とスキーマだけで対象 Consumer の存在・パーティション軸・`CONSUME` 権限を静的に検証・集計できる。
+* `<consumer>` が存在しない場合は `OBJECT_NOT_FOUND`、`<consumer>` の購読先 Stream のパーティション軸（`TENANT KEY` Stream では同じテナント型の `tenant`、グローバル Stream では Shard 0）とトランザクションの指定が合わない場合は `INVALID_REQUEST` とする。
 * **失敗と異常の使い分け：**
   * **一時的な障害・待機：** 外部 API の一時失敗は `NAK`、レート制限やメンテナンス待機は `DEFER`、下流全体の長期停止は [`PAUSE CONSUMER`](#一時停止) で扱う。
   * **想定内の業務失敗と状態補償：** 決済拒否、退会済み宛先、重複排除ロックの解放、業務テーブルの `status = 'FAILED'` 記録、ファンインの完了判定といったアプリケーションの正常な状態遷移は、DLQ を業務フローの分岐として使わず、同じトランザクション内でテーブル更新（および必要に応じた通知 Stream への `EMIT`）と **`ACK`** で原子的に完了させる。ワーカープロセスのクラッシュが繰り返された最終試行での自動補償は、公式 SDK の最終試行失敗コールバックで行う（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。
   * **想定外の毒イベント（Poison Event）の隔離：** バグや想定外データでアプリが処理しきれなかったイベントだけを、`TERM` または `max_deliver`・`max_defer` 到達によって [DLQ](#dlq) へ隔離し、順序キーと `max_inflight_per_tenant` の詰まりを解除して人間や運用ツールによる調査・再投入へ回す。
 * `<receipt>` と `REASON` は `STRING` の式で、`DELAY` は `INTERVAL` の式で書く。`DELAY` の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
 * `NAK` の `DELAY` と、各決着の `REASON` に `NULL` が渡った場合は、指定なしとして扱う（Protobuf の `Nak`、`Defer`、`Term` では、`reason` の空文字列を指定なしとして扱う）。`<receipt>` または `DEFER` の `DELAY` に `NULL` が渡った場合（および Protobuf の `Defer` で `delay` を省略した場合）はエラー（`INVALID_VALUE`）とする。
-* `Settle` RPC で `Nak` または `Defer` の `delay`、あるいは `Nak`、`Defer`、`Term` の `reason` が `INVALID_VALUE` となる場合は、RPC 全体を断らず、その要素の `SettleResult.error_reason` に `INVALID_VALUE` を返し、他の要素は独立に適用する（値の検査は `receipt` の照合より先に行う）。トランザクション内の SQL 文および構造化 `Settlement`（`TxStep.settle` と `CommitTx.settlements`）では、トランザクション全体を `INVALID_VALUE` でアボートする。
+* `Settle` RPC で `Nak` または `Defer` の `delay`、あるいは `Nak`、`Defer`、`Term` の `reason` が `INVALID_VALUE` となる場合は、RPC 全体を断らず、その要素の `SettleResult.error_reason` に `INVALID_VALUE` を返し、他の要素は独立に適用する（値の検査は `receipt` の照合より先に行う）。トランザクション内の SQL 文および構造化 `Settlement`（`TxStep.settle` と `CommitTx.steps`）では、トランザクション全体を `INVALID_VALUE` でアボートする。
 * `DEFER` は、失敗ではない待機（外部サービスのレート制限やメンテナンス待機、ワーカー終了時の未着手イベントの返却など）のために、次の再配信で `deliver_count` を増やさずに指定時間後に同じイベントを再配信させる。すでに `defer_count` が `max_defer` 以上であれば、エラーにはせずコミット時に DLQ へ移す（`_dead_letter_reason = 'MAX_DEFER'`）。
 * `NAK` と `DEFER` の遅延は、コミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）から数える。
 * `NAK`、`DEFER`、`TERM` には `REASON` で任意の理由を付けられる。長さの上限は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。`REASON` を指定した場合は、その回で DLQ に移らないときもそのイベントの最後の理由を上書きし、指定しなかった場合はそれまでの理由を保つ。記録された理由は DLQ 移行時に `_last_error` として残る。
 * `TERM` したイベントは DLQ へ移す。
 * 決着はコミットしたときにだけ効く。トランザクションがアボートした場合、イベントは処理中のまま残り、`ack_wait` を過ぎると再配信される。
-* コミットのときに `receipt` が有効であることを確かめる（[`receipt`](#receipt)）。無効な場合は、トランザクション全体をアボートする（`RECEIPT_INVALID`）。
+* コミットのときに `receipt` が指定した `<consumer>`（およびトランザクションのテナント）の現在有効な配信 `receipt` であることを確かめる（[`receipt`](#receipt)）。別のテナントの `receipt` は `TENANT_MISMATCH`、別の Consumer や未可視イベントの `receipt`・期限切れや決着済みの `receipt` は `RECEIPT_INVALID` でトランザクション全体をアボートする。
 * 1 つのトランザクションに同じ `receipt` を 2 回書いた場合（[`CANCEL`](streams.ja.md#cancel) や構造化 `Settlement` との重複を含む）はエラー（`INVALID_REQUEST`）とする。
 * `EXTEND` はトランザクションに含めない（`Settle` RPC で送る）。公式 SDK の自動延長とハンドラ実行時間の上限は、[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)にある。
 
@@ -169,11 +173,11 @@ TERM $receipt REASON 'unexpected downstream payload';
 * DLQ の容量は、Stream の `max_size` と `max_size_per_tenant` に数えない。
 * DLQ は SQL の `dead_letters(<consumer>)` で読める。購読先 Stream の型付き列（`TENANT KEY` 列を含む）を引き継ぐため、`CAST` や JSON パースなしで業務テーブルをサブクエリで読み合わせて、テナント別・エラー別に調査できる。[ページング](api.ja.md#ページング)で補う一意なキーは、`_event_id` である。キーの順に読める `ORDER BY` は、`_dead_lettered_at` だけのものである。
 * [`osmia import`](cli.ja.md#osmia-export-と-osmia-import) による DLQ 状態の復元や結合テストの初期データ投入では、`ExecuteTx` の構造化 `DeadLetterMutation`（[設計方針](api.ja.md#設計方針)）によって、同じ Stream の他の Consumer へ配信することなく指定した Consumer の DLQ へイベントを直接格納できる。
-  * 各要素は対象 `consumer`、購読先 Stream の通常列を指定する `columns` と `values`、`headers`、任意の `ordering_key` と `name`、`dead_letter_reason`（`'MAX_DELIVER'`、`'MAX_DEFER'`、または `'TERM'`。それ以外は `INVALID_VALUE`）、任意の `last_error`（1 KiB 超は `INVALID_VALUE`）、`deliver_count`（1 以上。`0` は `INVALID_VALUE`）、`redrive_count`、`defer_count`（`dead_letter_reason = 'MAX_DEFER'` で `0` の場合は `INVALID_VALUE`）を持ち、`TENANT KEY` Stream の Consumer では同じテナント型を `tenant` に指定したトランザクションでそのテナントの DLQ に、グローバル Stream の Consumer ではテナント未指定（Shard 0）のトランザクションでその Consumer の DLQ に入る（パーティション軸が合わない場合は `INVALID_REQUEST`）。`columns`・`values`（`TENANT KEY` 列の省略時自動補完と不一致時の `TENANT_MISMATCH`、省略列への `DEFAULT` 適用、生成列の計算、`NOT NULL`・`CHECK` 制約検証）と `headers`・イベントサイズの上限は購読先 Stream への同期 `EMIT INTO` と同じ規則で検証し（予約ヘッダは `INVALID_VALUE`）、コミット時にリーダーが新しい `_event_id` と対象 Stream の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え、`dead_letter_max_size` の上限（古いイベントからの削除）を適用する。必要な権限は対象 Consumer の `REDRIVE` と `DELETE` の両方（`TENANT KEY` Stream ではそのテナント型の `ANY TENANT` も）とする。
+  * 各要素は対象 `consumer`、購読先 Stream の通常列を指定する `columns` と `values`、`headers`、任意の `ordering_key` と `name`、`dead_letter_reason`（`'MAX_DELIVER'`、`'MAX_DEFER'`、または `'TERM'`。それ以外は `INVALID_VALUE`）、任意の `last_error`（1 KiB 超は `INVALID_VALUE`）、`deliver_count`（1 以上。`0` は `INVALID_VALUE`）、`redrive_count`、`defer_count`（`dead_letter_reason = 'MAX_DEFER'` で `0` の場合は `INVALID_VALUE`）を持ち、`TENANT KEY` Stream の Consumer では同じテナント型を `tenant` に指定したトランザクションでそのテナントの DLQ に、グローバル Stream の Consumer ではテナント未指定（Shard 0）のトランザクションでその Consumer の DLQ に入る（パーティション軸が合わない場合は `INVALID_REQUEST`）。`columns`・`values`（`TENANT KEY` 列の省略時自動補完と不一致時の `TENANT_MISMATCH`、省略列への `DEFAULT` 適用、生成列の計算、`NOT NULL`・`CHECK` 制約検証）と `headers`・イベントサイズの上限は購読先 Stream への同期 `EMIT INTO` と同じ規則で検証し、コミット時にリーダーが新しい `_event_id` と対象 Stream の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え（`_schedule`・`_scheduled_at`・`_schedule_trigger` は `NULL`、`_caused_by` は同じトランザクションで先に決着した配信があればその `_event_id` 列）、`dead_letter_max_size` の上限（古いイベントからの削除）を適用する。必要な権限は対象 Consumer の `REDRIVE` と `DELETE` の両方（`TENANT KEY` Stream ではそのテナント型の `ANY TENANT` も）とする。
 
 ### DLQ のイベントの列
 
-`dead_letters(<consumer>)` は、[Stream を読む](streams.ja.md#stream-を読む)のシステム列 7 列の直後に次のシステム列 6 列を返し、その後に購読先 Stream の定義列（`TENANT KEY` 列を含む、定義順）を返す。
+`dead_letters(<consumer>)` は、[Stream を読む](streams.ja.md#stream-を読む)のシステム列 11 列の直後に次のシステム列 6 列を返し、その後に購読先 Stream の定義列（`TENANT KEY` 列を含む、定義順）を返す。
 
 | システム列 | 型 | 内容 |
 | --- | --- | --- |
@@ -244,8 +248,45 @@ DELETE FROM dead_letters(email_worker)
 * 消したイベントは、`REDRIVE` で戻せない。その Consumer には、配信しない。ただし、`'LIMITS'` の Stream にイベントが残っている場合は、`SEEK` で巻き戻すと、再び配信の対象になる。DLQ の上限によって削除されたイベントも、同じである。
 * 消した件数を返す（[文の結果](sql.ja.md#文の結果)）。
 * 消す量は、トランザクションの書き込みの上限に数える。上限を超える場合は、`LIMIT` 付きで、消した件数が 0 になるまで繰り返す。
-* `DELETE` を書けるのは、`dead_letters()` だけである。`FROM <stream>` と `scheduled_events()` には、書けない。まだ見えていないイベントを取り消すには、[`CANCEL`](streams.ja.md#cancel) を使う。
+* `DELETE` を書けるのは、`dead_letters()` だけである。`FROM <stream>`、`scheduled_events()`、`completed_events()` には、書けない。まだ見えていないイベントを取り消すには、[`CANCEL`](streams.ja.md#cancel) を使う。
 * **CLI：** `osmia dlq delete <consumer> [--where <条件>] [--dry-run]` で、対象の件数と内訳を確かめ、分割しながら消せる。
+
+## 完了したイベントの記録と因果リンク
+
+```sql
+SELECT _event_id, _seq, _completed_at, _outcome, _deliver_count, _defer_count, _last_error
+FROM completed_events(billing_worker)
+WHERE _completed_at >= NOW() - INTERVAL '1 hour'
+ORDER BY _completed_at DESC;
+```
+
+`'WORKQUEUE'` Stream（消費と同時にイベント本体を破棄する）や複数段の非同期パイプラインにおいて、アプリケーション側に別途監査テーブルを作らなくても「特定の `_event_id` をどの Consumer がいつ完了・隔離し、そこからどの下流イベントが派生したか」を SQL でそのまま追跡できるよう、**ペイロードを持たない有界の完了記録 `completed_events(<consumer>)`** と **トランザクション内の自動因果リンク `_caused_by`** を提供する（`EV-12`）。
+
+* **記録のタイミングと `completed_events(<consumer>)` の列：**
+  * Consumer の設定 `completed_max_age` が `'0 seconds'` より大きい間、イベントの配信が **`ACK` で完了**したとき、または **`TERM`・`max_deliver` 到達・`max_defer` 到達で DLQ へ移行**したときに、そのコミット（期限切れによる DLQ 移行では期限切れ遷移の確定エントリ）と同じ `LSN` で 1 件の完了記録を書く（`SEEK` による位置移動や `REDRIVE` 前の途中 `NAK` / `DEFER` では完了記録を書かない。`REDRIVE` 後に再び `ACK` または DLQ 移行したときは、その時点の新しい完了記録が追加される）。
+  * `'WORKQUEUE'` の即時破棄とディスク効率を損なわないよう、イベントの定義列や `_headers` は複製せず、次の固定メタデータ列だけを返す。
+
+| 列 | 型 | 内容 |
+| --- | --- | --- |
+| `_event_id` | `UUID` | イベントの ID |
+| `_seq` | `UINT64` | 購読先 Stream におけるイベントの番号 |
+| `<TENANT KEY の列>` | 購読先 Stream のテナント型 | 購読先 Stream が `TENANT KEY` を宣言している場合のみ、その定義列名とテナント型で返す（グローバル Stream の Consumer では持たない） |
+| `_completed_at` | `TIMESTAMP` | `ACK` または DLQ 移行が確定した時刻 |
+| `_outcome` | `STRING` | `'ACK'`、`'TERM'`、`'MAX_DELIVER'`、または `'MAX_DEFER'` |
+| `_deliver_count` | `UINT64` | 確定時点までに配信した回数（先送り後の再配信を除く） |
+| `_defer_count` | `UINT64` | 確定時点までに `DEFER` で先送りした回数 |
+| `_redrive_count` | `UINT64` | 確定時点までに `REDRIVE` された回数 |
+| `_last_error` | `Nullable(STRING)` | 最後に `NAK`・`DEFER`・`TERM` で付いていた理由（なければ `NULL`） |
+
+* **保持・容量上限・消去：**
+  * 各シャードで `completed_max_age` を過ぎた記録と `completed_max_size` を超えた古い記録（`_completed_at` 昇順）を自動削除する。この容量は Stream の `max_size`・`max_size_per_tenant` および `dead_letter_max_size` には数えない。`ALTER CONSUMER ... SET (completed_max_age = '0 seconds')` に変更すると新規記録を止め、既存の記録もバックグラウンドで回収する。
+  * `TRUNCATE STREAM`、`PURGE TENANT`（物理消去 24 時間上限 `SE-8` を含む）、および `DROP CONSUMER` は、対象範囲の完了記録も即座に消す。
+* **権限・ページング・競合範囲：**
+  * `completed_events(<consumer>)` を読むのに必要な権限は、購読先 Stream の `SELECT` 権限（`TENANT KEY` Stream を `tenant` 未指定の `Query` で横断参照するときは、あわせてそのテナント型の `CROSS TENANT SELECT` 権限）である（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
+  * [ページング](api.ja.md#ページング)で補う一意なキーは `(_completed_at, _seq)`（`_completed_at` がすでに `ORDER BY` にある場合は `_seq`）であり、キーの順に読める `ORDER BY` は `_completed_at` だけのものである。`_completed_at`、`_event_id`、および `TENANT KEY` の列への条件は走査範囲とトランザクションの読んだ範囲（[競合の条件](transactions.ja.md#競合の条件)）を狭め、[`EXPLAIN`](sql.ja.md#explain) にも `object_type = 'completed_events'` として現れる。
+* **トランザクション内の自動因果リンク（`_caused_by`）：**
+  * 1 つのトランザクション（`ExecuteTx` または `Transaction`）の中で 1 件以上の Consumer 配信を決着（`ACK`・`NAK`・`DEFER`・`TERM`、SQL 文・構造化 `TxStep.settle`・`CommitTx.steps` のいずれも含む）した**後**にイベントを発行（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、`TRIGGER SCHEDULE`、または構造化 `TxStep.emit`）すると、発行された各イベントのシステム列 `_caused_by`（`Array(UUID)`）に、その時点までに同じトランザクション内で決着した配信の `_event_id` が決着の実行順で自動的に記録される（決着より前に発行したイベントや、決着を含まないトランザクションが出したイベントでは空配列 `[]` となる）。
+  * `_caused_by` は `EMIT ASYNC INTO` の Outbox 転送でもそのまま宛先 Stream へ引き継がれるため（`EV-11`）、テナント軸やグローバル領域をまたぐ非同期イベント連鎖でも `WHERE has(_caused_by, $upstream_event_id)` で下流イベントを正確にたどれる。
 
 ## `SEEK`
 

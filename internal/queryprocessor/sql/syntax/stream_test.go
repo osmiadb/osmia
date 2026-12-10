@@ -95,6 +95,7 @@ func TestStreamStatements(t *testing.T) {
 
 		// CANCEL.
 		{"CANCEL ?", "(cancel ?0)"},
+		{"CANCEL ON orders.payment_timers $receipt", "(cancel (on orders.payment_timers) $receipt)"},
 		{"cancel 'abc';", "(cancel 'abc')"},
 		{"CANCEL (SELECT receipt FROM scheduled_events(s) WHERE name = ?)", "(cancel (subquery (query (select [receipt] (from (func scheduled_events s)) (where (= name ?0))))))"},
 		{"CANCEL r || x", "(cancel (|| r x))"},

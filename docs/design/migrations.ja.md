@@ -161,9 +161,9 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | 宣言にだけある列 | `ADD COLUMN` を書く。テーブルでジョブになる種類の列は `IN BACKGROUND` を付け、既存の Stream に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
 | 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更はテーブルでは `IN BACKGROUND` を付け、Stream では止まる）。`DECIMAL` の桁を広げる変更。`TIMESTAMP` のタイムゾーンの引数の変更。生成列を普通の列にする変更。テーブルと列の `TTL` の違い | 変える文を書く |
 | `NULL` を許さないようにする変更 | テーブルでは `IN BACKGROUND` を付けて変える文を書く。Stream では変える文がないため止まる |
-| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | テーブルでは `ALTER TABLE ... ADD ... IN BACKGROUND` を書く。既存の Stream への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER STREAM ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
+| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 非強制リンク（`LINK ... UNENFORCED`）は即座に終わる `ALTER { TABLE \| STREAM } ... ADD LINK ... UNENFORCED` を書く。それ以外（索引、強制 `LINK`、ユニーク制約、既存テーブルへの `CHECK` 制約）は `ALTER TABLE ... ADD ... IN BACKGROUND` を書く。既存の Stream への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER STREAM ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
 | Stream、Consumer、Schedule の、変更できる設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値を書く |
-| ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER TABLE ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM } ... DROP CONSTRAINT <制約名>`） |
+| ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER { TABLE \| STREAM } ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM } ... DROP CONSTRAINT <制約名>`） |
 | 名目型の基底型またはテナント型かどうか（`CREATE TYPE` と `CREATE TENANT TYPE`）の違い | 古い型を消す文と、新しい定義で作る文を書く（使っている列や権限が残っていれば、検証の段階で止まる） |
 | ディレクトリの側にだけある、テーブル、列、Stream、Consumer、Schedule | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
 | 変える文がない属性の違い | 利用者の指定を求める。`--drop` で指定された場合は、消す文と、作り直す文を書く |
@@ -242,7 +242,7 @@ osmia migrate diff drop_balance --drop accounts.balance    # リリース 2
 | 注意 | 対象の文 |
 | --- | --- |
 | `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP CONSUMER`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、Stream の保持を短くする変更 |
-| `data_dependent`（既存の行によって失敗する） | リンク（`LINK`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
+| `data_dependent`（既存の行によって失敗する） | 強制リンク（`UNENFORCED` のない `LINK`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
 | `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、リンクと制約の追加、`REVOKE`、`DROP EXPRESSION` |
 
 * 注意は、表示するだけである。コマンドの成功と失敗を、変えない。
@@ -302,17 +302,17 @@ osmia migrate rebase 20261130093000
 | `applied_at` | `TIMESTAMP` | 記録または確定したトランザクションの時刻 |
 | `job_id` | `Nullable(UUID)` | `IN BACKGROUND` のファイルの場合は、登録したジョブの ID |
 
-* マイグレーション記録の書き込み（`ExecuteTxRequest.migration`。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）には `admin` ロールを要し、`tenant` を指定したリクエストや `dry_run = true` とは併用できない（`INVALID_REQUEST`）。通常の DML や `DROP TABLE` では書き換えも削除もできない。
+* マイグレーション記録の書き込み（`ExecuteCatalogTxRequest.migration`。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）には `admin` ロールを要し、`dry_run = true` とは併用できない（`INVALID_REQUEST`）。通常の DML や `DROP TABLE` では書き換えも削除もできない。
 * **2 相コミットを使わない記録の一貫性：**
-  * **Meta Raft で実行するファイル（DDL、認証・権限の文、および `TENANT KEY` テーブルに対する全テナント横断 `IN BACKGROUND` DML ジョブの登録）：** ファイルの文と `ExecuteTxRequest.migration` の記録を、**同じ Meta Raft の 1 回の `ExecuteTx` で原子的に確定**する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
-  * **Shard 0 で実行する非テナントデータ DML のファイル（`SHARED` を含む非テナントテーブルへの通常 DML、および非テナントテーブルの `IN BACKGROUND` DML ジョブ登録）：** Meta Raft と Shard 0 の間の 2 相コミットを避けるため、① Meta Raft の `ExecuteTx` で対象 `(version, name, checksum)` を `'APPLYING'` 状態で予約し、② `(version, checksum)` から決定論的に導出した `idempotency_key`（TTL `7 days`）を付けて Shard 0 の `ExecuteTx` を実行し（未コミットが確実なエラーで失敗した場合は ① の `'APPLYING'` 予約を消して未適用に戻す）、③ 成功（および該当時の `job_id`）を Meta Raft の `ExecuteTx` で確定する。
+  * **Meta Raft で実行するファイル（DDL、認証・権限の文、および `TENANT KEY` テーブルに対する全テナント横断 `IN BACKGROUND` DML ジョブの登録）：** ファイルの文と `ExecuteCatalogTxRequest.migration` の記録を、**同じ Meta Raft の 1 回の `ExecuteCatalogTx` で原子的に確定**する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
+  * **Shared Shard または Shard 0 で実行する非テナントデータ DML のファイル（`SHARED` テーブルへの通常 DML / `IN BACKGROUND` DML ジョブ登録、および非 `SHARED` 非テナントテーブル・グローバル Stream へのデータ DML / `IN BACKGROUND` DML ジョブ登録）：** Meta Raft とデータシャードの間の 2 相コミットを避けるため、① `ExecuteCatalogTx` で対象 `(version, name, checksum)` を `'APPLYING'` 状態で予約し、② `(version, checksum)` から決定論的に導出した `idempotency_key`（TTL `7 days`）を付けて Shared Shard または Shard 0 の `ExecuteTx` を実行し（未コミットが確実なエラーで失敗した場合は ① の `'APPLYING'` 予約を消して未適用に戻す）、③ 成功（および該当時の `job_id`）を `ExecuteCatalogTx` で確定する。
 
 版の状態は、次のとおりである。
 
 | 状態 | 条件 |
 | --- | --- |
 | `PENDING`（未適用） | `system.migrations` に行がない |
-| `APPLYING`（適用中） | Shard 0 データ DML ファイルの予約記録があり、Shard 0 での完了確定前である |
+| `APPLYING`（適用中） | Shared Shard または Shard 0 データ DML ファイルの予約記録があり、完了確定前である |
 | `APPLIED`（適用済み） | 確定済みの記録があり、`job_id` がないか、そのジョブが成功した |
 | `RUNNING`（実行中） | 確定済みの記録があり、そのジョブが動いている |
 | `PAUSED`（一時停止） | 確定済みの記録があり、そのジョブが一時停止している |
@@ -328,8 +328,8 @@ osmia migrate up
 
 `system.migrations` を読み、未適用のファイルを、版の順に、1 つずつ適用する。1 つのファイルの適用は、次の順である。
 
-1. Meta Raft のファイルは、ファイルの文と `ExecuteTxRequest.migration` を 1 回の Meta Raft `ExecuteTx` で実行して確定する。
-2. Shard 0 のデータ DML ファイルは、上の 3 段階（Meta Raft での `'APPLYING'` 予約 → 決定論的 `idempotency_key` による Shard 0 `ExecuteTx` → Meta Raft での完了確定）で適用する。
+1. Meta Raft のファイルは、ファイルの文と `ExecuteCatalogTxRequest.migration` を 1 回の `ExecuteCatalogTx` で実行して確定する。
+2. Shared Shard または Shard 0 のデータ DML ファイルは、上の 3 段階（`ExecuteCatalogTx` での `'APPLYING'` 予約 → 決定論的 `idempotency_key` による `ExecuteTx` → `ExecuteCatalogTx` での完了確定）で適用する。
 3. ジョブを登録した場合は、進み具合を表示しながら、完了を待つ。
 
 `system.migrations` に行がある版は、状態によって、次のように扱う。
@@ -337,10 +337,10 @@ osmia migrate up
 | 状態 | `up` がすること |
 | --- | --- |
 | `APPLIED` | 何もしない |
-| `APPLYING` | 同じ決定論的 `idempotency_key` で Shard 0 の `ExecuteTx` を送り直し（すでに Shard 0 で確定済みなら二重実行せず最初の応答を受け取り、未確定のエラーなら予約を消して止まる）、Meta Raft の記録を確定してから先へ進む |
+| `APPLYING` | 同じ決定論的 `idempotency_key` で対象シャード（Shared Shard または Shard 0）の `ExecuteTx` を送り直し（すでに確定済みなら二重実行せず最初の応答を受け取り、未確定のエラーなら予約を消して止まる）、`ExecuteCatalogTx` で記録を確定してから先へ進む |
 | `RUNNING` | 進み具合を表示しながら、完了を待つ |
 | `PAUSED` | 再開しない。一時停止していることを表示して、終わる |
-| `FAILED`（DDL のジョブ） | ジョブを登録し直す。新しい `job_id` を、同じ Meta Raft `ExecuteTx` で記録する |
+| `FAILED`（DDL のジョブ） | ジョブを登録し直す。新しい `job_id` を、同じ `ExecuteCatalogTx` で記録する |
 | `FAILED`（DML のジョブ） | `RESUME JOB` で、同じジョブを、止まった位置から続ける。登録し直さない |
 | `KILLED` | 何もしない。その版で止まる。その版のファイルを消すまで、毎回止まる |
 
@@ -360,8 +360,8 @@ osmia migrate up
 
 | 起きたこと | 結果 | 運用者がすること |
 | --- | --- | --- |
-| 文が失敗した | そのファイルは、何も適用されない（Shard 0 データ DML の `'APPLYING'` 予約も消去される）。ファイルの名前、文の番号、`reason`、`message` を表示して止まる | ファイルを直して、もう一度 `up` |
-| コミットの前に、道具が止まった、または接続が切れた | Meta Raft のファイルは何も適用されない。Shard 0 データ DML で `'APPLYING'` が残った場合は次の実行が決定論的 `idempotency_key` で完結させる | もう一度 `up` |
+| 文が失敗した | そのファイルは、何も適用されない（データ DML の `'APPLYING'` 予約も消去される）。ファイルの名前、文の番号、`reason`、`message` を表示して止まる | ファイルを直して、もう一度 `up` |
+| コミットの前に、道具が止まった、または接続が切れた | Meta Raft のファイルは何も適用されない。データ DML で `'APPLYING'` が残った場合は次の実行が決定論的 `idempotency_key` で完結させる | もう一度 `up` |
 | コミットの結果が分からない | 次の実行が、`system.migrations`（および `'APPLYING'` 時は決定論的 `idempotency_key`）で判断して重複なく完結させる | もう一度 `up` |
 | ジョブの途中で、道具が止まった | ジョブは続く。次の実行が、記録した `job_id` で待ちを続ける | もう一度 `up` |
 | DDL のジョブが失敗した | 定義は、変更前のままである。ジョブのエラーを表示して止まる | データを直して、もう一度 `up` |
@@ -371,8 +371,8 @@ osmia migrate up
 | 2 つの `up` が、同時に動いた | Meta Raft のマイグレーション台帳への書き込みが競合し、片方だけが適用する。もう片方は、`system.migrations` を読み直して続ける | — |
 
 * 文が失敗した場合、ジョブが失敗した場合、一時停止または強制終了した版で止まった場合の終了コードは、`1` である。
-* `--dry-run` を付けると、未適用のファイルを、接続先サーバーの `ExecuteTx`（`dry_run = true`。[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)）で実行して検証だけを行い、何も適用しない。
-  * Meta Raft の未適用ファイルが続く区間は 1 回の Meta Raft `ExecuteTx(dry_run = true)` に束ねてオーバーレイカタログ上で順に検証し、先行する未適用 DDL がない Shard 0 データ DML ファイルは Shard 0 の `ExecuteTx(dry_run = true)` で検証する。確かめるのは、最初の `IN BACKGROUND` のファイル、または未適用 DDL の後に続く Shard 0 データ DML ファイルの手前までである（ジョブの結果や未確定 DDL の Shard 0 伝播に依存する後続ファイルは確かめない）。どの版まで確かめたかを、表示する。
+* `--dry-run` を付けると、未適用のファイル列を接続先サーバー上の読み取りスナップショットとインメモリ・オーバーレイ（`(CatalogOverlay, SharedShardOverlay, Shard0Overlay)`）の上で連続実行して検証だけを行い、何も適用しない（[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)）。
+  * 即時完了する Meta Raft ファイル（`CREATE TABLE SHARED` や `ADD COLUMN` などの DDL・権限変更）と、その直後に続く Shared Shard / Shard 0 の初期マスタ投入・データ更新 DML ファイルが混在する一連の未適用ファイルも、オーバーレイカタログと Copy-on-Write ストレージオーバーレイを引き継いで途中で打ち切らずに通しで検証する。確かめるのは、最初の `IN BACKGROUND` ファイルの手前までである（バックグラウンドジョブによる全シャード走査の結果に依存する後続ファイルは確かめない）。どの版まで確かめたかを、表示する。
   * `APPLIED` でない版がある場合は、何も確かめない。その旨を表示する。
   * ジョブは登録されないので、バックグラウンドジョブによる既存の行の検証（一意性など）は行われない。
   * 未適用のファイルの注意（[注意の表示](#注意の表示)）を、表示する。

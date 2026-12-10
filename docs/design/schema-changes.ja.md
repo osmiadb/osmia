@@ -23,9 +23,9 @@ ALTER CONSUMER <consumer> SET (<項目> = <値>, ...);
 
 ## DDL とトランザクション
 
-DDL と認証・権限の文は、**Meta Raft で実行する専用の一括トランザクション（`ExecuteTx`）**として確定する（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。1 回の `ExecuteTx` に複数の DDL や認証・権限の文をまとめて原子的に確定できる。対話型トランザクション（`Transaction`）には書けず、**DDL（および認証・権限の文）と、テーブルや Stream に対するデータ DML も、同じトランザクションに混ぜられない**（混ぜた場合や `Transaction` で送った場合はエラー `INVALID_REQUEST` とする）。
+DDL、認証・権限の文、および全テナント横断の `IN BACKGROUND` DML ジョブ登録は、**Meta Raft 専用の単一 RPC `ExecuteCatalogTx`** として確定する（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)、[設計方針](api.ja.md#設計方針)）。1 回の `ExecuteCatalogTx` に複数の DDL や認証・権限の文をまとめて原子的に確定できる（全テナント横断の `IN BACKGROUND` DML ジョブ登録はその 1 文単独で送る）。データプレーンの `ExecuteTx` や対話型 `Transaction` には書けず、**DDL（および認証・権限の文）と、テーブルや Stream に対するデータ DML も、同じトランザクションに混ぜられない**（誤った RPC で送った場合や混ぜた場合はエラー `INVALID_REQUEST` とする）。
 
-* **理由：** カタログは全シャード共通の Meta Raft に置き、データ行とイベントは各 Data Shard Raft に置く。両者を 1 つのトランザクションで原子的に確定するには 2 相コミット（2PC）が必要になる。また、`ExecuteTx` 専用にすることで、入口ノードがリクエスト受信時に全 SQL を見て Meta Raft 宛てであることを即座に判別でき、`BeginTx` 時のルーティングと `idempotency_key` の所属の曖昧さをなくせる。
+* **理由：** カタログは全シャード共通の Meta Raft に置き、データ行とイベントは Data Shard・Shared Shard・Shard 0 の各 Raft に置く。両者を 1 つのトランザクションで原子的に確定するには 2 相コミット（2PC）が必要になる。Meta Raft 専用の `ExecuteCatalogTx` をデータプレーンの `ExecuteTx` / `Transaction` から分離することで、SQL 文のパースによる暗黙の宛先推測やデータ用 RPC への `MigrationRecord` の露出をなくし、`ExecuteTx` と `Transaction` の完全な同型性を保てる。
 * 同じ DDL トランザクションの中の後の文からは、前の DDL による定義の変更が見える（例：`CREATE TYPE` の直後にその名目型を使うテーブルや Stream、または `CREATE TABLE` の直後に同じ DDL トランザクション内でそのテーブルへ `LINK` を張る別テーブル・`ALTER TABLE` を書ける）。
 * 他のトランザクションからは、コミットするまで見えない。アボートした場合は、何も残らない。
 * **DDL の直後の別トランザクションでのデータ操作：** DDL トランザクションがコミットすると、サーバーは確定した `catalog_version` を応答ヘッダで返す（[gRPC サービス定義](api.ja.md#grpc-サービス定義)）。公式 SDK はこの `catalog_version` を記憶し、直後のデータトランザクションや `Query` に `min_catalog_version` として添付する。Data Shard は自分のローカルカタログが `min_catalog_version` 未満であれば Meta Raft から差分を取得して追いついてから実行するため、`CREATE TABLE` 完了直後の別トランザクションでの `INSERT` は確実に成功する。
@@ -36,7 +36,7 @@ DDL と認証・権限の文は、**Meta Raft で実行する専用の一括ト�
   * `DROP` がデータを消すために書く範囲の削除（[領域の回収](#領域の回収)）も、書き込みの上限に数えない。範囲の削除が WAL に書くのは、消すオブジェクトごとに決まった数の範囲の両端のキーだけで、その大きさは消すデータの量によらず小さいためである。
 * 既存の行を処理する仕事は、トランザクションの中では行わない。ジョブになる（[変更できるもの](#変更できるもの)）。
 * 他のトランザクションとの競合は、[競合の条件](transactions.ja.md#競合の条件)にある。
-* 定義の変更を、スキーマの宣言から作って適用する方法は、[マイグレーション](migrations.ja.md)にある。Meta Raft で実行するマイグレーションのファイルは、Meta Raft カタログ内のマイグレーション台帳（[`system.migrations`](system-views.ja.md#systemmigrations)）への記録も同じ 1 回の Meta Raft `ExecuteTx` で原子的に確定する（[記録](migrations.ja.md#記録)）。
+* 定義の変更を、スキーマの宣言から作って適用する方法は、[マイグレーション](migrations.ja.md)にある。Meta Raft で実行するマイグレーションのファイルは、Meta Raft カタログ内のマイグレーション台帳（[`system.migrations`](system-views.ja.md#systemmigrations)）への記録も同じ 1 回の `ExecuteCatalogTx` で原子的に確定する（[記録](migrations.ja.md#記録)）。
 * 作成する文には `IF NOT EXISTS` を、削除する文には `IF EXISTS` を書ける。オブジェクトの種類の直後に書く（`CREATE TYPE IF NOT EXISTS <型名> AS <基底型>`、`CREATE TABLE IF NOT EXISTS <テーブル>`、`CREATE APPEND ONLY TABLE IF NOT EXISTS <テーブル>`、`DROP STREAM IF EXISTS <stream>`）。
 * `IF NOT EXISTS` を付けた文は、同じ名前のオブジェクトがすでにあれば、何もせずに成功する。定義が同じかどうかは比べない。`IF EXISTS` を付けた文は、オブジェクトがなければ、何もせずに成功する。
   * 理由：`IF NOT EXISTS` の役目は、同じ文をもう一度実行しても失敗しないことである。定義を比べるには比べ方の規則が要り、その規則はマイグレーションの道具が持つ（[定義の比べ方](migrations.ja.md#定義の比べ方)）。比べると、同じ規則を 2 か所に持つことになる。
@@ -66,8 +66,8 @@ ALTER STREAM <stream> <操作>;
 | `ADD INDEX (<列>)` | 単一列の索引を足す（テーブルのみ） |
 | `DROP INDEX (<列>)` | 単一列の索引を消す（テーブルのみ） |
 | `REBUILD INDEX (<列>)` | 単一列の索引を、最新のキーの符号化の版で作り直す（通常テーブルのみ） |
-| `ADD LINK <リンク名> (<列>, ...) TO <テーブル>` | リンクを足す（通常テーブルのみ。[リンク](tables.ja.md#リンク)） |
-| `DROP LINK <リンク名>` | リンクを消す（通常テーブルのみ） |
+| `ADD LINK <リンク名> (<列>, ...) TO <テーブル> [UNENFORCED]` | リンクを足す（強制 `LINK` は通常テーブルのみ、`UNENFORCED` は通常テーブル・Append-Only テーブル・Stream 共通。[リンク](tables.ja.md#リンク)） |
+| `DROP LINK <リンク名>` | リンクを消す（通常テーブル・Append-Only テーブル・Stream 共通） |
 | `ADD [CONSTRAINT <名前>] UNIQUE (<列>, ...)` | ユニーク制約を足す（通常テーブルのみ） |
 | `ADD [CONSTRAINT <名前>] CHECK (<条件>)` | `CHECK` 制約を足す |
 | `DROP CONSTRAINT <名前>` | ユニーク制約または `CHECK` 制約を消す |
@@ -78,12 +78,12 @@ ALTER STREAM <stream> <操作>;
 | `ALTER COLUMN <列> DROP TTL` | 通常テーブルの列の TTL を解除する |
 
 * 1 つの `ALTER TABLE` または `ALTER STREAM` に書ける操作は 1 つとする（`ALTER STREAM ... SET (<項目> = <値>, ...)` では保持設定を複数まとめて書ける）。
-* Append-Only テーブルでは、`ADD COLUMN`（`Nullable`、または定数・`NOW()` の `DEFAULT` 付き）、`DROP COLUMN`、`RENAME TO`、`RENAME COLUMN`、`ALTER COLUMN ... SET DEFAULT / DROP DEFAULT / SET DATA TYPE`（`Nullable` 化、名目型と基底スカラー型の間の変更、`DECIMAL` 桁拡張、`TIMESTAMP` タイムゾーン変更）、`ADD / DROP CHECK`、`SET TTL`、`DROP TTL`、およびパート内転置ビットマップ索引の `ADD INDEX (<列>)`（既存テーブルでは `IN BACKGROUND`、`Array(T)` を含む） / `DROP INDEX (<列>)` を行える。`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の列は削除・`Nullable` 化できず（`TIME KEY` の列はタイムゾーン変更を含む型変更もできず、`DEDUP KEY` と `SUBJECT KEY` の列は名目型とその基底スカラー型の間の変更を除き型変更もできない）、主キー・ユニーク制約・`DEDUP KEY`・`SUBJECT KEY`・`LINK`・`AUTO_INCREMENT` は後から追加・変更できない（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。Append-Only テーブルの索引は KV キー符号化の版を持たないため、`REBUILD INDEX (<列>)` は行えない（`INVALID_REQUEST`）。
+* Append-Only テーブルでは、`ADD COLUMN`（`Nullable`、または定数・`NOW()` の `DEFAULT` 付き）、`DROP COLUMN`、`RENAME TO`、`RENAME COLUMN`、`ALTER COLUMN ... SET DEFAULT / DROP DEFAULT / SET DATA TYPE`（`Nullable` 化、名目型と基底スカラー型の間の変更、`DECIMAL` 桁拡張、`TIMESTAMP` タイムゾーン変更）、`ADD / DROP CHECK`、`ADD LINK ... UNENFORCED`（即時） / `DROP LINK`、`SET TTL`、`DROP TTL`、およびパート内転置ビットマップ索引の `ADD INDEX (<列>)`（既存テーブルでは `IN BACKGROUND`、`Array(T)` を含む） / `DROP INDEX (<列>)` を行える。`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の列は削除・`Nullable` 化できず（`TIME KEY` の列はタイムゾーン変更を含む型変更もできず、`DEDUP KEY` と `SUBJECT KEY` の列は名目型とその基底スカラー型の間の変更を除き型変更もできない）、主キー・ユニーク制約・`DEDUP KEY`・`SUBJECT KEY`・強制 `LINK`（`UNENFORCED` なし）・`AUTO_INCREMENT` は追加・変更できない（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。Append-Only テーブルの索引は KV キー符号化の版を持たないため、`REBUILD INDEX (<列>)` は行えない（`INVALID_REQUEST`）。
 * **Stream の変更（すべて物理書き換えなしの即時操作）：** Stream と DLQ のイベントは不変ログでありバックグラウンド書き換えジョブ（`IN BACKGROUND`）を持たないため、`ALTER STREAM` では `.seg` や DLQ の書き換えを伴わずに即座に完了する操作だけを許可する（`IN BACKGROUND` や対象外の操作を指定した場合は `INVALID_REQUEST`）。
   * `SET (max_age = ..., max_size = ..., max_size_per_tenant = ..., on_full = ...)`：`retention` 以外の保持設定を変更する（`retention` は変更不可）。
-  * `ADD COLUMN <列の定義>`：既存の Stream には、`Nullable` の通常列（定数または `NOW()` の `DEFAULT` 付きも可）または定数もしくは `NOW()` を `DEFAULT` に持つ非 `Nullable` の通常列だけを追加できる（`uuidv7()` / `uuidv4()` を `DEFAULT` に持つ列と生成列 `AS (...) STORED` は既存の Stream には追加できない。ただし、同じ DDL の `ExecuteTx` 内で新規作成した空の Stream に限り制約なく追加できる）。追加前に `.seg`・未可視予約・DLQ にあったイベントは、読み取りと Consumer 配信の双方で追加時点の既定値（なければ `NULL`、`NOW()` は DDL 実行時刻）を返す。
-  * `DROP COLUMN <列>`（`TENANT KEY` の列を除く）、`RENAME TO <名前>`、`RENAME COLUMN <列> TO <名前>`、`ALTER COLUMN <列> { SET DEFAULT <式> | DROP DEFAULT }`（`TENANT KEY` の列への `SET DEFAULT` を除く）、`ALTER COLUMN <列> SET DATA TYPE <型>`（`TENANT KEY` の列を除く。`Nullable` 化、名目型と基底スカラー型の間の `NULL` 可否を変えない変更（ただし `STRING` または `Nullable(STRING)` から `STRING` 基底のテナント型またはその `Nullable` への変更は文字種制約が加わるため既存の Stream には行えず、同じ DDL トランザクション内で新規作成した空の Stream に限る）、`DECIMAL` の整数桁拡張、`TIMESTAMP` のタイムゾーン変更）、`ALTER COLUMN <列> DROP EXPRESSION`、`ALTER COLUMN <列> { ADD FIELD <フィールド> <Nullable の型> | RENAME FIELD <フィールド> TO <名前> | DROP FIELD <フィールド> }`、`DROP CONSTRAINT <名前>`：テーブルのすぐ終わる変更と同じ規則で即座に適用する。
-  * `ADD [CONSTRAINT <名前>] CHECK (<条件>)`：次のいずれかの場合に限り即座に追加できる。(a) 同じ DDL の `ExecuteTx` 内で新規作成した空の Stream である場合、または (b) `<条件>` が**同じ DDL の `ExecuteTx` 内で `ADD COLUMN` した列だけ**を参照しており、それらの列の追加時点の既定値（`origin_default`、なければ `NULL`）に対する 1 回の評価結果が `FALSE` にならない場合（`FALSE` になる場合は `CHECK_VIOLATION`、既存の列を 1 つでも参照する場合は過去イベントの検証を伴うため `INVALID_REQUEST`）。これにより、`ADD COLUMN status STRING DEFAULT 'V1'` と `ADD CHECK (status IN ('V1', 'V2'))` を同じマイグレーションで安全に追加できる。
+  * `ADD COLUMN <列の定義>`：既存の Stream には、`Nullable` の通常列（定数または `NOW()` の `DEFAULT` 付きも可）または定数もしくは `NOW()` を `DEFAULT` に持つ非 `Nullable` の通常列だけを追加できる（`uuidv7()` / `uuidv4()` を `DEFAULT` に持つ列と生成列 `AS (...) STORED` は既存の Stream には追加できない。ただし、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream に限り制約なく追加できる）。追加前に `.seg`・未可視予約・DLQ にあったイベントは、読み取りと Consumer 配信の双方で追加時点の既定値（なければ `NULL`、`NOW()` は DDL 実行時刻）を返す。
+  * `DROP COLUMN <列>`（`TENANT KEY` の列を除く）、`RENAME TO <名前>`、`RENAME COLUMN <列> TO <名前>`、`ALTER COLUMN <列> { SET DEFAULT <式> | DROP DEFAULT }`（`TENANT KEY` の列への `SET DEFAULT` を除く）、`ALTER COLUMN <列> SET DATA TYPE <型>`（`TENANT KEY` の列を除く。`Nullable` 化、名目型と基底スカラー型の間の `NULL` 可否を変えない変更（ただし `STRING` または `Nullable(STRING)` から `STRING` 基底のテナント型またはその `Nullable` への変更は文字種制約が加わるため既存の Stream には行えず、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream に限る）、`DECIMAL` の整数桁拡張、`TIMESTAMP` のタイムゾーン変更）、`ALTER COLUMN <列> DROP EXPRESSION`、`ALTER COLUMN <列> { ADD FIELD <フィールド> <Nullable の型> | RENAME FIELD <フィールド> TO <名前> | DROP FIELD <フィールド> }`、`ADD LINK <リンク名> (<列>, ...) TO <テーブル> UNENFORCED`、`DROP LINK <リンク名>`、`DROP CONSTRAINT <名前>`：すぐ終わる変更として即座に適用する（Stream に `UNENFORCED` のない強制 `LINK` は追加できない）。
+  * `ADD [CONSTRAINT <名前>] CHECK (<条件>)`：次のいずれかの場合に限り即座に追加できる。(a) 同じ `ExecuteCatalogTx` 内で新規作成した空の Stream である場合、または (b) `<条件>` が**同じ `ExecuteCatalogTx` 内で `ADD COLUMN` した列だけ**を参照しており、それらの列の追加時点の既定値（`origin_default`、なければ `NULL`）に対する 1 回の評価結果が `FALSE` にならない場合（`FALSE` になる場合は `CHECK_VIOLATION`、既存の列を 1 つでも参照する場合は過去イベントの検証を伴うため `INVALID_REQUEST`）。これにより、`ADD COLUMN status STRING DEFAULT 'V1'` と `ADD CHECK (status IN ('V1', 'V2'))` を同じマイグレーションで安全に追加できる。
   * Schedule が 1 つ以上紐付いている Stream に対して、[発行先 Stream の列と制約の条件](schedules.ja.md#create-schedule)を破る変更を行う場合は、エラー（`DEPENDENTS_EXIST`）とする。
 * `<フィールド>` は、列の型の中の `Struct` のフィールドを、`address.city` のように、`.` で区切った名前の並びで指す。`Array` の要素と `Map` の値の `Struct` は、名前を書かずに通る。たとえば、`Array(Struct(...))` の列では、要素の `Struct` のフィールドを、そのフィールドの名前で指す。
 * `REBUILD INDEX (<列>)` は、その列の索引を、最新のキーの符号化の版で作り直す。作り直しの規則は、[キーの符号化の版](architecture.ja.md#キーの符号化の版)にある。
@@ -95,8 +95,9 @@ ALTER STREAM <stream> <操作>;
 | --- | --- | --- |
 | すぐ終わる | `Nullable` の列の追加、定数または `NOW()` を既定値にした列の追加 | テーブルや Stream の大きさによらず、すぐ終わる。既存の行とイベントは、足した列の値として、既定値を持つ（既定値のない `Nullable` の列では `NULL`）。`NOW()` の場合は、既存のすべての行とイベントに、DDL を実行した時刻を入れる |
 | | 列の削除 | すぐに見えなくなる。行やイベントに残る値の扱いは、[領域の回収](#領域の回収)にある。参照されている列の規則は、[参照されている列](#参照されている列)にある。削除した列の ID の扱いは、[ID の規則](architecture.ja.md#id-の規則)にある |
-| | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`。ただし `TENANT KEY` 列と、`STRING` ⇔ `STRING` 基底のテナント型のうち文字種制約が加わる向きを除く） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`LINK` の構成列と対象主キー列の型の一致検査は、DDL の `ExecuteTx` の終わりで行う（[参照されている列](#参照されている列)） |
-| | リンクの削除（`DROP LINK`） | 参照検査が止まる。構成列のうち、他の非主キー先頭一致の `LINK` にも明示の `INDEX (<列>)` にも使われていない列の自動ビットマップ索引を消す（[リンクの自動索引](tables.ja.md#リンクの自動索引)） |
+| | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`。ただし `TENANT KEY` 列と、`STRING` ⇔ `STRING` 基底のテナント型のうち文字種制約が加わる向きを除く） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`LINK` の構成列と対象主キー列の型の一致検査は、`ExecuteCatalogTx` の終わりで行う（[参照されている列](#参照されている列)） |
+| | 非強制リンクの追加（`ADD LINK ... UNENFORCED`） | 既存行・イベントの検査や自動索引の作成を行わず、通常テーブル・Append-Only テーブル・Stream のすべてで即座に終わる（`IN BACKGROUND` は書けない） |
+| | リンクの削除（`DROP LINK`） | 強制リンクでは参照検査が止まり、構成列のうち他の非主キー先頭一致の強制 `LINK` にも明示の `INDEX (<列>)` にも使われていない列の自動ビットマップ索引を消す（[リンクの自動索引](tables.ja.md#リンクの自動索引)） |
 | | テーブル・Stream・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、テーブルと列の `TTL` の設定・変更・解除 | `TTL` の設定・変更は、既存の行をその場で書き換えず、バックグラウンドの TTL 処理に任せる |
 | | `NULL` を許すように変える（`STRING` を `Nullable(STRING)` にする） | |
 | | `DECIMAL` の桁を広げる（`DECIMAL(12, 2)` を `DECIMAL(18, 2)` にする） | 小数点以下の桁数は変えられない。行・イベントと索引を書き直さないための符号化の規則は、[値の符号化](architecture.ja.md#値の符号化)にある |
@@ -106,7 +107,7 @@ ALTER STREAM <stream> <操作>;
 | バックグラウンドで処理する（テーブルのみ） | 索引の作成、ユニーク制約の追加 | 作成中も、テーブルへの読み書きは止まらない。完了した時点で、すべての行が索引に入っている。違反する行があれば取り消して、エラー（`UNIQUE_VIOLATION`）を返す |
 | | `NULL` を許さないように変える、既存列を参照する `CHECK` 制約の追加、`STRING`（または `Nullable(STRING)`）から `STRING` 基底のテナント型（またはその `Nullable`）への変更 | 既存の行を検証する。違反があれば取り消して、エラー（`NOT_NULL_VIOLATION`、`CHECK_VIOLATION`、または `INVALID_VALUE`）を返す |
 | | `uuidv7()` か `uuidv4()` を既定値にした列の追加、生成列の追加 | 既存の行に値を埋める |
-| | リンクの追加（`ADD LINK`） | 既存のすべての行（全構成列が非 `NULL` の行）が対象の行を指しているか確かめ、リンク全体が主キーの先頭と一致しない場合は構成列ごとの単一列ビットマップ索引（未作成の列のみ）を作る（[リンク](tables.ja.md#リンク)）。ない行を指す行があれば取り消して、エラー（`REFERENCE_VIOLATION`）を返す |
+| | 強制リンクの追加（`UNENFORCED` なしの `ADD LINK`、通常テーブルのみ） | 既存のすべての行（全構成列が非 `NULL` の行）が対象の行を指しているか確かめ、リンク全体が主キーの先頭と一致しない場合は構成列ごとの単一列ビットマップ索引（未作成の列のみ）を作る（[リンク](tables.ja.md#リンク)）。ない行を指す行があれば取り消して、エラー（`REFERENCE_VIOLATION`）を返す |
 | | `AUTO_INCREMENT` の列の追加 | 既存の行に、主キーの順に番号を振る。`TENANT KEY` を宣言したテーブルでは、テナントごとに振る。ジョブの間に挿入した行の番号が、間に入ることがある |
 | | 索引とユニーク制約の作り直し | 作り直しの間も、テーブルへの読み書きは止まらない。成功したときに、古いものと入れ替える（[キーの符号化の版](architecture.ja.md#キーの符号化の版)） |
 | できない | 主キーの変更、`TENANT KEY` の変更、`SHARED` の変更、`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の変更、Stream の `retention` の変更 | 変える操作は、持たない（[主キーと `TENANT KEY`](#主キーと-tenant-key)） |
@@ -121,8 +122,8 @@ ALTER STREAM <stream> <操作>;
 
 | 書き方 | 書ける場所 | 振る舞い |
 | --- | --- | --- |
-| `IN BACKGROUND` を付ける | DDL の `ExecuteTx` の中。他の DDL 文と一緒に書ける | Meta Raft に DDL ジョブを登録し、`job_id` を即座に返す（[登録](jobs.ja.md#登録)）。変更は、ジョブが全シャードで成功したときに効く |
-| 同じトランザクションで作ったテーブル（または Stream）に対して書く | DDL の `ExecuteTx` の中。他の DDL 文と一緒に書ける | ジョブにしない。まだ行やイベントが存在しないため、その場で適用する。`IN BACKGROUND` は書けない |
+| `IN BACKGROUND` を付ける | `ExecuteCatalogTx` の中。他の DDL 文と一緒に書ける | Meta Raft に DDL ジョブを登録し、`job_id` を即座に返す（[登録](jobs.ja.md#登録)）。変更は、ジョブが全シャードで成功したときに効く |
+| 同じトランザクションで作ったテーブル（または Stream）に対して書く | `ExecuteCatalogTx` の中。他の DDL 文と一緒に書ける | ジョブにしない。まだ行やイベントが存在しないため、その場で適用する。`IN BACKGROUND` は書けない |
 
 * バックグラウンドで処理する操作を既存のテーブルに対して行う場合は、`IN BACKGROUND` を必須とする（付けない場合は `INVALID_REQUEST`）。
 * 同時に登録できるジョブの数は、[枠](jobs.ja.md#枠)にある。
@@ -130,7 +131,7 @@ ALTER STREAM <stream> <操作>;
 
 ### 参照されている列
 
-列は、主キー、`TENANT KEY`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約、生成列の式、および行・列の `TTL` の式から参照される（Stream の列は `CHECK` 制約と生成列の式から参照され、Schedule が紐付いている Stream の列は Schedule の発行条件からも参照される）。参照されている列への操作は、次のとおりとする。
+列は、主キー、`TENANT KEY`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、索引、リンク（`LINK`、`UNENFORCED` を含む）、ユニーク制約、`CHECK` 制約、生成列の式、および行・列の `TTL` の式から参照される（Stream の列は `LINK ... UNENFORCED`、`CHECK` 制約、生成列の式から参照され、Schedule が紐付いている Stream の列は Schedule の発行条件からも参照される）。参照されている列への操作は、次のとおりとする。
 
 | 操作 | 主キーの列、`TENANT KEY` の列、`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の列 | リンク（`LINK`）、ユニーク制約、`CHECK` 制約、生成列、または他の列・テーブルの `TTL` の式が参照する列 |
 | --- | --- | --- |
@@ -144,7 +145,7 @@ ALTER STREAM <stream> <操作>;
 * `SET NULL` を持つ列の `TTL` が設定された列を `NULL` を許さないように変える操作、および `UNIQUE` 制約の追加によって列の `TTL` の規則（[宣言の規則](tables.ja.md#宣言の規則)）に反することになる操作は、エラー（`DEPENDENTS_EXIST`）とする。
 * `DROP FIELD` と `RENAME FIELD` にも、`DROP COLUMN` と `RENAME COLUMN` の規則を適用する。フィールドを参照する `CHECK` 制約、生成列、または `TTL` の式がある場合、`DROP FIELD` はエラー（`DEPENDENTS_EXIST`）とする。`RENAME FIELD` の後も、それらは、名前を変えたフィールドを参照し続ける。
 * タイムゾーンの引数の変更には、上の規則も適用する。
-* 他のテーブルのリンクが指す主キーの列の型の変更は、エラー（`DEPENDENTS_EXIST`）とする。ただし、名目型 `M` とその基底スカラー型 `B` の間の `NULL` の可否を変えない型変更については、1 つの DDL トランザクション（`ExecuteTx`）の中で主キー列とそれを指すすべての `LINK` 構成列を一緒に揃えられ、トランザクションが終わる時点で型が一致していなければエラー（`DEPENDENTS_EXIST`）とする。リンクの対象のテーブルと、その主キーの列の名前を変えても、リンクは、そのテーブルを指し続ける。
+* 他のテーブルや Stream のリンク（`UNENFORCED` を含む）が指す主キーの列の型の変更は、エラー（`DEPENDENTS_EXIST`）とする。ただし、名目型 `M` とその基底スカラー型 `B` の間の `NULL` の可否を変えない型変更については、1 つの `ExecuteCatalogTx` の中で主キー列とそれを指すすべての `LINK` 構成列を一緒に揃えられ、トランザクションが終わる時点で型が一致していなければエラー（`DEPENDENTS_EXIST`）とする。リンクの対象のテーブルと、その主キーの列の名前を変えても、リンクは、そのテーブルを指し続ける。
 
 ### 列の値を変換する
 
@@ -246,8 +247,8 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | CONSUMER | SCHEDULE } [IF EXISTS] <名�
 
 * Consumer を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その Consumer を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`）で終了する。
 * 既定の名前空間 `public` と予約名前空間 `system` は削除できない。
-* 他のテーブルのリンクが指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、行の削除と同じく、指しているリンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つテーブルを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は他のテーブルのリンクを勝手に削除しない。他の名前空間のテーブルまたは Stream の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
-  * 理由：オブジェクトを削除する文が、削除対象の外にある別のテーブルや Stream の参照整合性の制約や列の定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指しているリンク（`ALTER TABLE ... DROP LINK`）またはそのテーブル・列を先に削除すれば、同じトランザクションで削除できる。
+* 他のテーブルまたは Stream のリンク（強制 `LINK` および `LINK ... UNENFORCED`）が指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、カタログ内に存在しない対象テーブルを指す壊れた定義を残さないため、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、指しているリンクを `<オブジェクト>.<リンク名>` で示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つテーブルや Stream を同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は削除対象外のオブジェクトのリンクを勝手に削除しない。他の名前空間のテーブルまたは Stream の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
+  * 理由：オブジェクトを削除する文が、削除対象の外にある別のテーブルや Stream の定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指しているリンク（`ALTER { TABLE | STREAM } ... DROP LINK`）またはそのオブジェクト・列を先に削除すれば、同じ `ExecuteCatalogTx` で削除できる。
 * Meta Raft 上に未完了の **DDL ジョブまたは全テナント横断の DML ジョブ**（[枠](jobs.ja.md#枠)）があるテーブル（`INSERT ... SELECT` の読む元と入れる先の両方を含む）や名前空間に対する `DROP` は既定でエラー（`JOB_IN_PROGRESS`）とする。`CASCADE` を付けた場合は、その未完了のジョブを強制終了してから削除する。各 Data Shard（および Shard 0）上で動いている単一テナント・非テナントの DML ジョブは `DROP` の検査対象とせず、テーブル削除後に次の塊で `OBJECT_NOT_FOUND` により自然に失敗する（[状態と操作](jobs.ja.md#状態と操作)）。
 * 削除したものを取り消す仕組みは持たない。
 

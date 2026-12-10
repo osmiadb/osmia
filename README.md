@@ -165,7 +165,7 @@ Background workers get the same guarantee when consuming events. A worker update
 BEGIN FOR TENANT workspace_id 'tenant_42';
   UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
   INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
-  ACK $receipt;  -- marks the received event as done using its receipt
+  ACK ON task_worker $receipt;  -- marks the received event as done using its receipt
 COMMIT;
 ```
 

@@ -175,14 +175,15 @@ func (p *parser) startsLink() bool {
 	return isWord(next(), "TO")
 }
 
-// linkDef parses LINK <name> (<column>, ...) TO <table>.
+// linkDef parses LINK <name> (<column>, ...) TO <table> [UNENFORCED].
 func (p *parser) linkDef() *LinkDef {
 	at := p.expectKeyword("LINK")
 	name := p.ident("the name of a link")
 	cols := p.identList("the name of a column")
 	p.expectKeyword("TO")
 	target := p.objectName("the name of a table")
-	return &LinkDef{At: at, Name: name, Columns: cols, Target: target}
+	unenforced := p.acceptKeyword("UNENFORCED")
+	return &LinkDef{At: at, Name: name, Columns: cols, Target: target, Unenforced: unenforced}
 }
 
 // tenantKey parses TENANT KEY (<column>) and returns the column.

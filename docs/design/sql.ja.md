@@ -37,13 +37,13 @@
 
 OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consumer・テナント・認証・運用を操作する独自の SQL 文を持つ。文は、区分に分かれる。区分は、文を送れる RPC（[文の送り方](#文の送り方)）と、`EXPLAIN` を付けられるかどうかを決める。文と区分の一覧は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
-* クエリ：`SELECT` は、テーブル、`FROM <stream>`、`dead_letters()`、`scheduled_events()`、`system.*` ビューを読む。仕様の正本は、[SQL のスコープ](#sql-のスコープ)、[`EXPLAIN`](#explain)、[Stream を読む](streams.ja.md#stream-を読む)、[システムビュー](system-views.ja.md)である。
-* テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む。`TRUNCATE TABLE`、`PURGE SUBJECT`、`SET AUTO_INCREMENT` を含む。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
-* Stream / Consumer 操作（DML）：`TRUNCATE STREAM`、`TRIGGER SCHEDULE`、`FENCE TENANT`、`UNFENCE TENANT` を含む。仕様の正本は、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
-* DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、および `CREATE / ALTER / DROP STREAM`（`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` を含む）は、`TENANT KEY`、`SHARED`、`LINK`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Raft 専用の `ExecuteTx` トランザクションとして実行し、対話型 `Transaction` やデータ DML とは混ぜられない（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
+* クエリ：`SELECT` は、テーブル、`FROM <stream>`、`dead_letters()`、`scheduled_events()`、`completed_events()`、`system.*` ビューを読む。仕様の正本は、[SQL のスコープ](#sql-のスコープ)、[`EXPLAIN`](#explain)、[Stream を読む](streams.ja.md#stream-を読む)、[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)、[システムビュー](system-views.ja.md)である。
+* テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む（全テナント横断の `IN BACKGROUND` DML ジョブ登録は `ExecuteCatalogTx`、単一パーティションは `ExecuteTx` / `Transaction` で送る）。`TRUNCATE TABLE`、`PURGE SUBJECT`、`SET AUTO_INCREMENT` を含む。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
+* Stream / Consumer 操作（DML）：対象を明示した `ACK / NAK / DEFER / TERM ON <consumer>`、`CANCEL ON <stream>`、`CANCEL FROM <stream> NAMED`、`TRUNCATE STREAM`、`TRIGGER SCHEDULE`、`FENCE TENANT`、`UNFENCE TENANT` を含む。仕様の正本は、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
+* DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、および `CREATE / ALTER / DROP STREAM`（`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` を含む）は、`TENANT KEY`、`SHARED`、`LINK ... [UNENFORCED]`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Raft 専用の `ExecuteCatalogTx` として実行し、データプレーンの `ExecuteTx` / `Transaction` とは分離する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
 * 認証・権限：仕様の正本は、[認証と権限](security.ja.md)である。
-* 運用制御：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[運用による滞留イベントの手動破棄（`DROP OUTBOX`）](streams.ja.md#運用による滞留イベントの手動破棄drop-outbox)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
-* トランザクション制御：`BEGIN` は、`FOR TENANT` を含む。`osmia sql` が解釈する。サーバーに送る文には書けない。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[API](api.ja.md)である。
+* 運用制御：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
+* トランザクション制御：`BEGIN` は、`CATALOG`、`SHARED`、`FOR TENANT` を含む。`osmia sql` が解釈する。サーバーに送る文には書けない。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[API](api.ja.md)である。
 
 ### 文の送り方
 
@@ -51,7 +51,7 @@ OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consum
 
 * 送れない組み合わせは、エラー（`INVALID_REQUEST`）とする。
 * DDL と認証・権限の文をテナント ID を指定したトランザクションに書けない理由は、[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)にある。
-* **トランザクションの文と運用制御（`Control` RPC）の境界：** 効果が 1 つのシャードの 1 回の Raft コミットの中に閉じ、他のデータ更新や定義変更と原子的に組み合わせられる操作（単一 Data Shard 上の `FENCE TENANT`・`PURGE TENANT` や、Meta Raft 上の複数 DDL など）はトランザクションの文（`ExecuteTx` / `Transaction`）とする。これに対し、コミット後に複数シャードへの同期完了待ちや全シャード横断のファンアウトを伴う操作（`PAUSE / RESUME CONSUMER`、`PAUSE / RESUME SCHEDULE`、`PAUSE / RESUME / KILL JOB`、`DROP OUTBOX`、`ALTER CLUSTER`、`FINALIZE UPGRADE`）および Raft の外にある実行中プロセスのメモリ状態を止める操作（`KILL QUERY`）は、2 相コミットなしに単一シャードのトランザクションへ混ぜてロールバックできないため、トランザクション外の運用制御の文として `Control` RPC に分離する。
+* **データプレーン（`ExecuteTx` ≅ `Transaction`）・メタプレーン（`ExecuteCatalogTx`）・運用制御（`Control`）の境界：** 単一データパーティション（Data Shard・Shared Shard・Shard 0）の 1 回の Raft コミットに閉じるデータ操作（通常 DML、Stream / Consumer 操作、`FENCE TENANT`・`PURGE TENANT`、単一パーティション `IN BACKGROUND` DML ジョブ登録）は完全に同型な `ExecuteTx` と `Transaction` で送る。Meta Raft のカタログコミットに閉じる定義変更・認証と権限・全テナント横断 `IN BACKGROUND` DML ジョブ登録は専用の `ExecuteCatalogTx` で送る。これに対し、コミット後に複数シャードへの同期完了待ちや全シャード横断のファンアウトを伴う操作（`PAUSE / RESUME BACKGROUND`、`PAUSE / RESUME OUTBOX`、`PAUSE / RESUME CONSUMER`、`PAUSE / RESUME SCHEDULE`、`PAUSE / RESUME / KILL JOB`、`DROP OUTBOX`、`ALTER CLUSTER`、`FINALIZE UPGRADE`）および Raft の外にある実行中プロセスのメモリ状態を止める操作（`KILL QUERY`）は、2 相コミットなしにトランザクションへ混ぜてロールバックできないため、トランザクション外の運用制御の文として `Control` RPC に分離する。
 * 運用制御の文は、トランザクションではない。実行した時点で効き、取り消せない。
 * `Control` には、1 つの文だけを送る。テナント ID と冪等キーは、持たない。
 * `Control` の結果が分からない場合は、公式 SDK は、自動ではやり直さない。状態遷移の文（`PAUSE`、`RESUME`、`KILL JOB` など）はすでにその状態にあるとき `INVALID_STATE` を返すため、呼び出し側がシステムビューで状態を確かめる（`DROP OUTBOX` は未配送イベントの破棄であり、同じ文を再実行して冪等に完了できる）。
@@ -79,7 +79,7 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 | `UPDATE ... FROM`、`DELETE ... USING` | 持たない。サブクエリで書く |
 | `SELECT ... FOR UPDATE` / `SKIP LOCKED` | 持たない。Serializable なのでロックは要らず、キューは Stream で作る |
 | ビュー、トリガー、ストアドプロシージャ、ユーザー定義関数、一時テーブル、シーケンス | 持たない。トリガーの役目は `EMIT` と Consumer が担い、ロジックはアプリに置く |
-| リンク（`LINK`）と、リンクをたどる `.` および複数項目射影 `.(...)` | 採用（[リンク](tables.ja.md#リンク)、[リンクをたどる](expressions.ja.md#リンクをたどる)） |
+| リンク（強制 `LINK` と 3 Store・`SHARED` 横断の非強制 `LINK ... UNENFORCED`）と、リンクをたどる `.` および複数項目射影 `.(...)` | 採用（[リンク](tables.ja.md#リンク)、[リンクをたどる](expressions.ja.md#リンクをたどる)） |
 | 外部キー（`FOREIGN KEY`、`REFERENCES`） | 持たない。テーブルの間の関係は、リンクで宣言する |
 | 塊に分けて実行する、原子的でない更新、削除、挿入 | 採用。`UPDATE`、`DELETE`、`INSERT ... SELECT` に `IN BACKGROUND` を付ける（[バックグラウンドの `UPDATE` と `DELETE`](jobs.ja.md#バックグラウンドの-update-と-delete)、[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)） |
 
@@ -239,16 +239,16 @@ EXPLAIN UPDATE orders SET customer_name = $customer_name WHERE customer_id = $cu
 * 文は、実行しない。そのため、どの文に付けても、クエリとして扱う。`Query` でも送れる（[文の送り方](#文の送り方)）。
 * パラメータは、元の文と同じように渡す。必要な権限は、元の文と同じである。
 * 文が読むテーブルと Stream ごとに、使用するキー（`PRIMARY_KEY` または `UNIQUE`）および単一列索引（絞り込み用の各索引および `ORDER BY` 用の索引）ごとに 1 行を返す。行は、対象が文に現れる順に並ぶ。1 つの読み取りで `PRIMARY_KEY` と 1 つ以上の単一列索引（`'INDEX'`）を併せて使う場合は、`PRIMARY_KEY` の行を先に置き、その後に `'INDEX'` の行を `key_name`（列名）の UTF-8 バイト順に並べる。サブクエリと `WITH` が読む対象も、含める。
-* 行にするのは、テーブルと、`FROM <stream>` の読み取りである。それ以外の読み取りは、行にしない。`dead_letters()`、`scheduled_events()`、システムビュー、`unnest` が、これに当たる。
-* 走査しない読み取りも、行にしない。`INSERT` が、キーがまだないことを読んだとみなす場合などである。
-* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、行を読むリンク段（例：`t.<リンク>`）ごとに、その段の対象テーブルで使うキーおよび単一列索引の行（同じ段で非主キー列の取得と `WHERE` / `ORDER BY` の単一列索引を併せて使う場合は、上の規則どおり `PRIMARY_KEY` の後に `key_name` 順の `'INDEX'`）を返す。参照先の主キー列だけをたどる段（`t.project.id` や `t.project.(id)`）は対象テーブルを読まないため行を返さない。パスの行は、パスが始まる読み取りの行のすぐ後に置き、1 つの読み取りから始まる異なるリンク段は文に初めて現れる順に並べる。なお、リンクをまたぐ `WHERE` や `ORDER BY` がある場合、起点側の読み取り（`path = 't'`）にもそのリンクが使うキー（主キー前方一致なら `PRIMARY_KEY`、そうでなければ各構成列の `'INDEX'`。ただし単一列の主キー列を含む場合はその列に `PRIMARY_KEY`）が含まれる。
-* リンクの検査の読み取り（[リンクの検査](tables.ja.md#リンクの検査)）も、走査しなくても、行にする。検査の行は、他のすべての行の後に置く。親の `DELETE` や主キー更新で子のテーブルのリンクを検査するときは、そのリンクが主キー前方一致なら `PRIMARY_KEY`（`range_columns` はリンクの構成列）の 1 行を、そうでなければ各構成列の `'INDEX'`（`range_columns` はその列。単一列の主キー列を含む場合はその列のみ `PRIMARY_KEY`）を `key_name` 順に返す。検査の読み取りも、競合の判定に入るためである。
+* **行にする読み取り（`TX_CONFLICT` の走査項目との 1 対 1 一致）：** 行にするのは、ストレージを走査して[競合の条件](transactions.ja.md#競合の条件)および[エラー](api.ja.md#エラー)の `TX_CONFLICT` メタデータと対応するすべての読み取り、すなわち通常テーブル、Append-Only テーブル、`FROM <stream>`（`object_type = 'stream'`、`key_type = 'STREAM_SEQ'`）、`scheduled_events(<stream>)`（`object_type = 'scheduled_events'`、`key_type = 'VISIBLE_AT'`）、`dead_letters(<consumer>)`（`object_type = 'dead_letters'`、`key_type = 'DEAD_LETTERED_AT'`。`REDRIVE CONSUMER` と `DELETE FROM dead_letters()` の読み取りを含む）、および `completed_events(<consumer>)`（`object_type = 'completed_events'`、`key_type = 'COMPLETED_AT'`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。行にしないのは、競合範囲を持たない `system.*` システムビューと `unnest` だけである。
+* 走査しない点検査のうち、`INSERT` がキー不在を読んだとみなす読み取りや `NAMED` イベントの名前の点読み取りは行にしない（[エラー](api.ja.md#エラー)）。
+* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、行を読むリンク段（例：`t.<リンク>`）ごとに、その段の対象テーブルで使うキーおよび単一列索引の行（同じ段で非主キー列の取得と `WHERE` / `ORDER BY` の単一列索引を併せて使う場合は、上の規則どおり `PRIMARY_KEY` の後に `key_name` 順の `'INDEX'`）を返す。強制リンク（`UNENFORCED` なし）で参照先の主キー列だけをたどる段（`t.project.id` や `t.project.(id)`）は対象テーブルを読まないため行を返さないが、`LINK ... UNENFORCED` では主キー列だけへたどる段も対象テーブルの主キー存在を確認するため `PRIMARY_KEY` の行を返す。パスの行は、パスが始まる読み取りの行のすぐ後に置き、1 つの読み取りから始まる異なるリンク段は文に初めて現れる順に並べる。なお、リンクをまたぐ `WHERE` や `ORDER BY` がある場合、起点側の読み取り（`path = 't'`）にもそのリンクが使うキー（主キー前方一致なら `PRIMARY_KEY`、そうでなければ各構成列の `'INDEX'`。ただし単一列の主キー列を含む場合はその列に `PRIMARY_KEY`）が含まれる。
+* 強制リンクの検査の読み取り（[リンクの検査](tables.ja.md#リンクの検査)）も、走査しなくても、行にする。検査の行は、他のすべての行の後に置く。親の `DELETE` や主キー更新で子のテーブルの強制リンクを検査するときは、そのリンクが主キー前方一致なら `PRIMARY_KEY`（`range_columns` はリンクの構成列）の 1 行を、そうでなければ各構成列の `'INDEX'`（`range_columns` はその列。単一列の主キー列を含む場合はその列のみ `PRIMARY_KEY`）を `key_name` 順に返す。検査の読み取りも、競合の判定に入るためである（`LINK ... UNENFORCED` は検査を行わないため検査の行を返さない）。
 * 行にする読み取りがない文では、0 行を返す。
 * 結果の列の一覧は [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb)（`EXPLAIN`）にある。
 
 * テーブルでは、`range_columns` は、使うキーの列を、先頭から並べたものである。条件によって範囲を狭めている列までを含む。使うキーとは、`key_type` と `key_name` が示すキーである（単一列索引の `key_type` は `'INDEX'`、`key_name` は列名とし、`ORDER BY` の並べ替えだけに使う索引では `range_columns` を空とする）。
 * Append-Only テーブルでは、`key_type` は `'TIME_KEY'`（実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) を `'TIME_INDEX'` から更新する）とし、`range_columns` には時間範囲のプルーニングおよび競合判定に使う `TIME KEY` 列を含める。`filter_indexes` は、パート内転置ビットマップ索引の絞り込みに使う索引（[Append-Only テーブル](tables.ja.md#宣言と制約の規則)）である。
-* Stream では、`range_columns` は、`_seq`、`_emitted_at`、および `TENANT KEY` Stream における `TENANT KEY` の列のうち、条件によって範囲を狭めている列である（[Stream を読む](streams.ja.md#stream-を読む)）。
+* Stream と Consumer の読み取りでは、`range_columns` は条件によって範囲を狭めている列（`FROM <stream>` では `_seq`・`_emitted_at`、`scheduled_events()` では `_visible_at`、`dead_letters()` では `_dead_lettered_at`・`_event_id`、`completed_events()` では `_completed_at`・`_event_id`、および `TENANT KEY` Stream では `TENANT KEY` の列）である（[Stream を読む](streams.ja.md#stream-を読む)、[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)）。
 * トランザクションのテナント ID による絞り込みは、`range_columns` に含めない。その絞り込みは、常に働く（[競合の条件](transactions.ja.md#競合の条件)）。
 * `path` は、同じテーブルを 2 回読む文で、どの行がどの読み取りかを示す。
 * `optional`（`BOOL`）、`sort_branch`（`Nullable(STRING)`）、および `key_ordered`（`Nullable(BOOL)`）は、動的 SQL とページングの静的検査のために次の値を返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
@@ -275,7 +275,7 @@ EXPLAIN SELECT e.name,
 ## 文の結果
 
 * 各文は、件数を 1 つ返す。行を返す文は、行も返す。
-* トランザクションの SQL ステップでは、件数を `StepResult` の `count` で返し、行を `rows` で返す（構造化ステップの結果は[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)にある）。`Query` RPC は、行だけを返す。`Control` RPC は行を返さず、`ControlResponse.count` で件数だけを返す（[`DROP OUTBOX`](streams.ja.md#運用による滞留イベントの手動破棄drop-outbox) は破棄したイベント件数を返し、それ以外の運用制御の文は `0` を返す。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
+* トランザクションの SQL ステップでは、件数を `StepResult` の `count` で返し、行を `rows` で返す（構造化ステップの結果は[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)にある）。`Query` RPC は、行だけを返す。`Control` RPC は行を返さず、`ControlResponse.count` で件数だけを返す（[`DROP OUTBOX`](streams.ja.md#outbox-の一時停止と手動破棄) は破棄したイベント件数を返し、それ以外の運用制御の文は `0` を返す。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 * 文ごとの件数と行の定義は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
 * `INSERT` の `DO NOTHING` と `DO UPDATE` は、[upsert](#upsert)にある。

@@ -170,23 +170,23 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | 名前空間 | `CREATE`（その中に名目型、テナント型、テーブル、Stream、Consumer、Schedule を作る）、`ALTER`（その中のオブジェクトを変更する。リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限。ただし `ON TENANT TYPE` の権限は含まない） |
 | テナント型（`TENANT TYPE`） | `ANY TENANT`、`CROSS TENANT SELECT`、`PURGE TENANT`（下表） |
 | テーブル | `SELECT`、`INSERT`（`SET AUTO_INCREMENT` を含む）、`UPDATE`、`DELETE`、`TRUNCATE`、`PURGE`（`SUBJECT KEY` を宣言した Append-Only テーブルでの `PURGE SUBJECT`。`TENANT KEY` テーブルではそのテナント型の `ANY TENANT` も要り、テナントに縛られた JWT からは実行不可） |
-| Stream | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Stream への Schedule の作成。`EMIT ASYNC INTO` では宛先 Stream の `EMIT` 権限があれば宛先テナント型の `ANY TENANT` は要らないが、テナントに縛られた JWT からは実行不可）、`CONSUME`（その Stream に Consumer を作れる。名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>`、`scheduled_events()` で読む）、`TRUNCATE` |
+| Stream | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Stream への Schedule の作成。`EMIT ASYNC INTO` では宛先 Stream の `EMIT` 権限があれば宛先テナント型の `ANY TENANT` は要らないが、テナントに縛られた JWT からは実行不可）、`CONSUME`（その Stream に Consumer を作れる。名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>`、`scheduled_events()`、およびその Stream を購読する Consumer の `completed_events()` で読む）、`TRUNCATE` |
 | Consumer | `CONSUME`（購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクションの中での決着もこの権限で判断し、`TENANT KEY` Stream 上の Consumer ではそのテナント型の `ANY TENANT` も必要）、`SEEK`、`SELECT`（`dead_letters()` で DLQ を読む）、`REDRIVE`（`REDRIVE` で DLQ のイベントを再投入する。`WHERE` で戻す対象を選ぶために DLQ を読むことも、この権限で判断する）、`DELETE`（`DELETE FROM dead_letters()` で DLQ のイベントを消す。`WHERE` で消す対象を選ぶために DLQ を読むことも、この権限で判断する。構造化 `DeadLetterMutation` による DLQ への直接投入には `REDRIVE` と `DELETE` の両方を要する）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
 | Schedule | `TRIGGER`（`TRIGGER SCHEDULE` で手動発火する）、`PAUSE`（`PAUSE SCHEDULE` と `RESUME SCHEDULE` で自動発火を止め、再開する） |
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |
 | --- | --- |
 | `ANY TENANT` | そのテナント型の任意のテナント ID を指定してトランザクションや `Query` を実行できる。テナントを指定せずに、そのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。そのテナント型を `TENANT KEY` に持つ Stream 上の Consumer の購読・決着を行える（テナントに縛られた JWT からは不可） |
-| `CROSS TENANT SELECT` | テナントを指定せずに、読み取り専用の `Query` でそのテナント型を `TENANT KEY` に持つテーブルと Stream（DLQ・未可視イベントを含む）を横断して読める |
+| `CROSS TENANT SELECT` | テナントを指定せずに、読み取り専用の `Query` でそのテナント型を `TENANT KEY` に持つテーブルと Stream（DLQ・未可視イベント・完了記録 `completed_events()` を含む）を横断して読める |
 | `PURGE TENANT` | そのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）、`FENCE TENANT`、`UNFENCE TENANT` を実行できる（同じテナント型の `ANY TENANT` も必要） |
 
 * テナント型に対する権限がどの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナントを指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
 
 ### リンクと権限
 
-* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、それが読むすべてのテーブルの `SELECT` が要る。足りない場合は、エラー（`PERMISSION_DENIED`）とし、`message` にパスを書く。
-* リンクの検査（[リンクの検査](tables.ja.md#リンクの検査)）には、相手のテーブルの権限は要らない。検査はリンクの一部であり、ユニーク制約の検査が、その制約の一部であるのと同じである。
-* リンクを作るには、テーブルを作るか変える権限に加えて、対象のテーブルの名前空間の `ALTER` が要る。リンクは、対象のテーブルの `DELETE` と `DROP TABLE` を止めるので、他の利用者が対象にできることを狭めるためである。同じ名前空間の中では、テーブルを変える文が、すでにこの権限を要る。
+* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、それが読むすべてのテーブル（起点のテーブルまたは Stream を含む）の `SELECT` が要る。足りない場合は、エラー（`PERMISSION_DENIED`）とし、`message` にパスを書く。
+* 強制リンクの検査（[リンクの検査](tables.ja.md#リンクの検査)）には、相手のテーブルの権限は要らない。検査はリンクの一部であり、ユニーク制約の検査が、その制約の一部であるのと同じである。
+* リンク（強制 `LINK` および `LINK ... UNENFORCED`）を作るには、リンク元オブジェクト（テーブルまたは Stream）を作るか変える権限に加えて、対象の通常テーブルの名前空間の `ALTER` が要る。リンクは対象のテーブルの `DROP TABLE` と主キー列の非互換な型変更（強制 `LINK` では行の `DELETE` と `TRUNCATE TABLE` も）を止めるので、他の利用者が対象にできることを狭めるためである。同じ名前空間の中では、オブジェクトを変える文が、すでにこの権限を要る。
 
 ### ロールの入れ子
 
@@ -209,7 +209,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | `DROP TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンで張られている接続を、すぐに切る |
 | トークンの有効期限切れ（`EXPIRES AT` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |
 
-* 文による変更（`REVOKE`、`DROP TOKEN` など）は、その文を含むトランザクションがコミットしたときに起きる。
+* 文による変更（`REVOKE`、`DROP TOKEN` など）は、その文を含む `ExecuteCatalogTx` がコミットしたときに起きる。
 
 ## 組み込みのロール
 

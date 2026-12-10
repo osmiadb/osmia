@@ -75,6 +75,9 @@ var tableKernels = functions.TableKernels[tableKernel](tableFunctions{})
 // function in an expression.
 func (b *binder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
 	name := lowerASCII(f.Name.Name)
+	if name == "completed_events" {
+		return nil, notBuilt("this server does not build completed_events")
+	}
 	fn, ok := functions.Lookup(name)
 	if !ok || fn.Kind() != functions.KindTable {
 		//msgcheck:allow the name of a function is a name in the text of the statement, which the rule allows

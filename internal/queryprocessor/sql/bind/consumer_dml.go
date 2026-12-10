@@ -34,6 +34,9 @@ func (*Settle) bound() {}
 // and DELAY takes INTERVAL. Each also takes NULL, which the statement
 // checks when it runs.
 func (b *binder) bindSettle(s *syntax.Settle) (Statement, error) {
+	if s.Consumer != nil {
+		return nil, notBuilt("this server does not build ON <consumer> settlements")
+	}
 	out := &Settle{Action: s.Action}
 	parts := []struct {
 		name string

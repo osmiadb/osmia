@@ -372,6 +372,14 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"EMIT ASYNC INTO s (id) VALUES (1)",
 		"PURGE TENANT tenant_id 'tenant_42'",
 		"PURGE TENANT tenant_id 'tenant_42' FORCE",
+		"CREATE TABLE u_lnk (id INT64, PRIMARY KEY (id), LINK p (id) TO t UNENFORCED)",
+		"CREATE APPEND ONLY TABLE ao_lnk (ts TIMESTAMP, id INT64, TIME INDEX (ts), LINK p (id) TO t UNENFORCED)",
+		"ALTER TABLE t ADD LINK p (id) TO t UNENFORCED",
+		"ACK ON w 'r'",
+		"NAK ON w 'r'",
+		"TERM ON w 'r'",
+		"CANCEL ON s 'r'",
+		"SELECT * FROM completed_events(w)",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
 			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)

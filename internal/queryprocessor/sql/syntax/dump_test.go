@@ -570,13 +570,20 @@ func dumpTo(b *strings.Builder, n any) {
 		items = appendTail(items, n.Returning, false)
 		list("emit", items...)
 	case *Cancel:
-		if n.Stream != nil {
+		switch {
+		case n.Stream != nil && n.Name != nil:
 			list("cancel", n.Stream, "(named "+dump(n.Name)+")")
-		} else {
+		case n.Stream != nil:
+			list("cancel", "(on "+dump(n.Stream)+")", n.Receipt)
+		default:
 			list("cancel", n.Receipt)
 		}
 	case *Settle:
-		items := []any{n.Receipt}
+		items := []any{}
+		if n.Consumer != nil {
+			items = append(items, "(on "+dump(n.Consumer)+")")
+		}
+		items = append(items, n.Receipt)
 		if n.Delay != nil {
 			items = append(items, "(delay "+dump(n.Delay)+")")
 		}
@@ -721,7 +728,11 @@ var binaryNames = map[BinaryOp]string{
 }
 
 func dumpLink(l *LinkDef) string {
-	return "(link " + dump(l.Name) + " (" + dumpList(idents(l.Columns)) + ") " + dump(l.Target) + ")"
+	s := "(link " + dump(l.Name) + " (" + dumpList(idents(l.Columns)) + ") " + dump(l.Target)
+	if l.Unenforced {
+		s += " unenforced"
+	}
+	return s + ")"
 }
 
 func dumpProjectItems(list []*ProjectItem) string {

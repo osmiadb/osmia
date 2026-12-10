@@ -12,6 +12,9 @@ func TestSettleStatements(t *testing.T) {
 		sql, want string
 	}{
 		{"ACK ?", "(ack ?0)"},
+		{"ACK ON email_worker $receipt", "(ack (on email_worker) $receipt)"},
+		{"NAK ON billing.worker $receipt DELAY INTERVAL '10 minutes' REASON 'timeout'", "(nak (on billing.worker) $receipt (delay (INTERVAL '10 minutes')) (reason 'timeout'))"},
+		{"TERM ON billing.worker $receipt REASON 'poison'", "(term (on billing.worker) $receipt (reason 'poison'))"},
 		{"ack 'abc';", "(ack 'abc')"},
 		{"ACK (SELECT receipt FROM jobs WHERE id = ?)", "(ack (subquery (query (select [receipt] (from jobs) (where (= id ?0))))))"},
 		{"NAK ?", "(nak ?0)"},

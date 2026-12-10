@@ -165,7 +165,7 @@ COMMIT;
 BEGIN FOR TENANT workspace_id 'tenant_42';
   UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
   INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
-  ACK $receipt;  -- 受け取ったイベントの受領トークンで完了にする
+  ACK ON task_worker $receipt;  -- 受け取ったイベントの受領トークンで完了にする
 COMMIT;
 ```
 

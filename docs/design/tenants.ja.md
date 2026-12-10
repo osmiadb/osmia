@@ -63,10 +63,9 @@ CREATE TABLE plans (
 * テナントを持たない行とイベントを、まとめて「テナントなしのデータ」（data with no tenant）と呼ぶ。
 * テナントなしのデータには、`TENANT KEY` を宣言していないテーブル（`SHARED` を含む）の行と、`TENANT KEY` を宣言していないグローバル Stream のイベントが含まれる。
 * これにより、すべての行とすべてのイベントは、どれか 1 つのテナント `(type, id)` に属するか、テナントなしであるかの、どちらかになる。
-* テナントなしのデータは、クラスタ内の単一のグローバル領域（Shard 0）に配置する（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。書き込みを水平にスケールさせたいテーブルと Stream には、`TENANT KEY` を宣言する。
-* `TENANT KEY` を宣言していない Shard 0 のオブジェクト（通常テーブル、Append-Only テーブル、およびグローバル Stream）は、すべてのストアで共通の安全な既定規則に従う。
-  * **既定の Shard 0 非公開（`SHARED` なしの通常テーブル、非テナント Append-Only テーブル、グローバル Stream）：** テナントを指定していないトランザクションおよび `Query` からのみ直接読み書きできる。いずれかのテナントを指定したトランザクションおよび `Query` からは直接の読み取り（`SELECT`）も書き込み（同期 `EMIT INTO` を含む）もできない（`INVALID_REQUEST` とする）。どのストアでも、`TENANT KEY` の書き忘れによって全テナントから見えるグローバルデータが黙って作られる事故を防ぐためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。テナント指定トランザクションとグローバル Stream の間のイベント連携は、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) によって非同期に行う。
-  * **共有マスタテーブル（`SHARED` を宣言した通常テーブル）：** 料金プラン、機能フラグ、国・通貨コードなど全テナント共通の参照マスタ向けに、`CREATE TABLE` で `SHARED` を明示した通常テーブルだけは、**いずれかのテナントを指定した `Query` およびトランザクションからも `SELECT`（サブクエリを含む読み取り）ができる**（全テナントに共有する参照データの置き場を通常テーブルの `SHARED` 1 つに統一する。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。`SHARED` テーブルへの書き込み（`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE TABLE`）は、テナントを指定していないトランザクション（Shard 0）からのみ行え、テナントを指定したトランザクションからは行えない（`INVALID_REQUEST`）。`SHARED` はテーブル作成時にだけ宣言でき、後から変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。
+* テナントなしのデータは、その性質（全シャードから参照される共有マスタか、非公開の単一パーティション状態か）に応じて物理シャードを明確に分離する（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。書き込みを水平にスケールさせたいテーブルと Stream には、`TENANT KEY` を宣言する。
+  * **既定の Shard 0 非公開（`SHARED` なしの通常テーブル、非テナント Append-Only テーブル、グローバル Stream）：** 通常レプリカ数の **Shard 0** に配置され、テナントを指定していないトランザクションおよび `Query` からのみ直接読み書きできる。いずれかのテナントを指定したトランザクションおよび `Query` からは直接の読み取り（`SELECT`）も書き込み（同期 `EMIT INTO` を含む）もできない（`INVALID_REQUEST` とする）。どのストアでも、`TENANT KEY` の書き忘れによって全テナントから見えるグローバルデータが黙って作られる事故を防ぎ、かつ非公開データの書き込みがクラスタ全ノードへ複製されないようにするためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。テナント指定トランザクション（および Shared Shard の書き込みトランザクション）とグローバル Stream の間のイベント連携は、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) によって非同期に行う。
+  * **共有マスタテーブル（`SHARED` を宣言した通常テーブル）：** 料金プラン、機能フラグ、国・通貨コードなど全テナント共通の参照マスタ向けに、`CREATE TABLE` で `SHARED` を明示した通常テーブルだけは全ノード複製の専用 **Shared Shard** に配置され、**いずれかのテナントを指定した `Query` およびトランザクション（ならびに Shard 0 の `Query` とトランザクション）からも `SELECT`（非強制リンク `LINK ... UNENFORCED` によるパス参照やサブクエリを含む）ができる**（全テナントに共有する参照データの置き場を通常テーブルの `SHARED` 1 つに統一する。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。`SHARED` テーブルへの書き込み（`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE TABLE`、単一シャード `IN BACKGROUND` DML、`SET AUTO_INCREMENT`）は、テナントを指定していない Shared Shard トランザクションからのみ行え、テナントを指定したトランザクションからは行えず、同じトランザクションの中で非 `SHARED` の Shard 0 テーブルへの書き込みやグローバル Stream への同期 `EMIT INTO` とも混ぜられない（`INVALID_REQUEST`。2 相コミットなしに単一シャード確定を保つため）。`SHARED` はテーブル作成時にだけ宣言でき、後から変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。
 
 テナントごとの上限（`max_size_per_tenant`、`max_inflight_per_tenant`）と `PURGE TENANT`・`FENCE TENANT` は、テナントを持つデータとイベントにだけ適用する。テナントなしのデータには適用しない。イベントのテナント別のシステムビューと [`system.tenant_stats`](system-views.ja.md#systemtenant_stats) は、テナントなしの分も 1 つの行（`tenant_type IS NULL` かつ `tenant IS NULL`）として返す。
 
@@ -74,7 +73,7 @@ CREATE TABLE plans (
 
 単一のテナント軸を持つアプリで「テナント自身を管理するテーブル」や「全テナント共通のマスタ」を作る場合は、要件に応じて次の 3 つを使い分ける。
 
-* **各テナントの処理から参照したい全テナント共通マスタ（料金プラン、ロール定義、システム定数など）：** `SHARED` を宣言した通常テーブル（Shard 0）に置く。テナント指定の `Query` やトランザクションからそのまま `SELECT`（スカラーサブクエリや `IN (SELECT ...)` を含む）で参照でき、更新はテナント未指定のトランザクションで行う。
+* **各テナントの処理から参照したい全テナント共通マスタ（料金プラン、ロール定義、システム定数など）：** `SHARED` を宣言した通常テーブル（Shared Shard）に置く。テナント指定の `Query` やトランザクションから `LINK ... UNENFORCED` のドット記法や `SELECT`（スカラーサブクエリや `IN (SELECT ...)` を含む）でそのまま参照でき、更新はテナント未指定の Shared Shard トランザクションで行う。
 * **テナント処理からは触らせない全社一意の台帳（`slug` の予約表、メールアドレスからテナント ID への逆引き表など）：** `TENANT KEY` も `SHARED` も宣言しない非テナントテーブル（Shard 0）に置く。テナント指定リクエストからは遮断され、ログイン前や管理処理のテナント未指定 `Query` / トランザクションからのみ扱う。
 * **テナントの業務データと 1 トランザクションで原子的に更新・削除したい設定やプロフィール：** `TENANT KEY (id)` を宣言したテーブルにする。そのテナントの他のテーブルや Stream と同じ Data Shard に同居し、`PURGE TENANT` で一括削除される。
 
@@ -184,7 +183,7 @@ INSERT INTO shop.customer_directory (name, phone, version)
 EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
   VALUES (h.shop, h.customer, $name, $phone, $version)
   FROM shop.card_holders AS h;
-ACK $receipt;
+ACK ON shop.profile_listener $receipt;
 
 -- (3) 店舗で初めての予約を受け、カード開設を顧客軸へ知らせる（shop、店舗のテナント）
 INSERT INTO shop.customers (customer) VALUES ($customer) ON CONFLICT (customer) DO NOTHING;
@@ -196,7 +195,7 @@ INSERT INTO shop.card_holders (shop) VALUES ($shop) ON CONFLICT (shop) DO NOTHIN
 EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
   VALUES ($shop, d.customer, d.name, d.phone, d.version)
   FROM shop.customer_directory AS d;
-ACK $receipt;
+ACK ON shop.card_opener $receipt;
 
 -- (5) 店舗の顧客カードを新しい版のときだけ更新する（shop.card_updater、店舗のテナント）
 INSERT INTO shop.customers (customer, name, phone, version)
@@ -204,7 +203,7 @@ INSERT INTO shop.customers (customer, name, phone, version)
   ON CONFLICT (customer) DO UPDATE
   SET name = excluded.name, phone = excluded.phone, version = excluded.version
   WHERE customers.version < excluded.version;
-ACK $receipt;
+ACK ON shop.card_updater $receipt;
 ```
 
 ## トランザクションとテナント
@@ -233,16 +232,16 @@ ACK $receipt;
 
 | データ | テナント `(T, id)` を指定したトランザクション / `Query` | 指定していないトランザクション（書き込み含む） | 指定していない `Query`（読み取り専用） |
 | --- | --- | --- | --- |
-| `SHARED` を宣言した通常テーブルの行 | 読み取れる（Shard 0。対象の `SELECT` 権限が要る）。書き込めない（`INVALID_REQUEST`） | 読み書きできる（Shard 0） | 読み取れる（Shard 0） |
-| `TENANT KEY` も `SHARED` も宣言していないテーブルの行 | 読み書きできない（`INVALID_REQUEST`） | 読み書きできる（Shard 0） | 読み取れる（Shard 0） |
-| 同じテナント型 `T` を `TENANT KEY` に宣言したテーブルの行 | 指定した `id` の行だけを読み書きできる（担当 Data Shard） | 直接の読み書きはできない（`INVALID_REQUEST`）。全テナント横断の DML ジョブの登録（`IN BACKGROUND`）だけを `ExecuteTx` で受け付ける（`T` の `ANY TENANT` が要る。[テナントと権限](jobs.ja.md#テナントと権限)） | すべての行を読み取れる（`T` の `CROSS TENANT SELECT` が要る） |
+| `SHARED` を宣言した通常テーブルの行 | 読み取れる（Shared Shard。対象の `SELECT` 権限が要る）。書き込めない（`INVALID_REQUEST`） | 読み書きできる（書き込みは Shared Shard、Shard 0 トランザクションからは読み取りのみ可） | 読み取れる（Shared Shard） |
+| `TENANT KEY` も `SHARED` も宣言していないテーブルの行 | 読み書きできない（`INVALID_REQUEST`） | 読み書きできる（Shard 0。`SHARED` テーブルへの書き込みとは混ぜられない） | 読み取れる（Shard 0） |
+| 同じテナント型 `T` を `TENANT KEY` に宣言したテーブルの行 | 指定した `id` の行だけを読み書きできる（担当 Data Shard） | データトランザクション（`ExecuteTx` / `Transaction`）からは読み書きできない（`INVALID_REQUEST`）。全テナント横断の DML ジョブの登録（`IN BACKGROUND`）は専用の `ExecuteCatalogTx` で受け付ける（`T` の `ANY TENANT` が要る。[テナントと権限](jobs.ja.md#テナントと権限)） | すべての行を読み取れる（`T` の `CROSS TENANT SELECT` が要る） |
 | 異なるテナント型 `T' != T` を `TENANT KEY` に宣言したテーブルの行 | 読み書きできない（`INVALID_REQUEST`） | 上と同じ（`T'` の `ANY TENANT` で横断 DML ジョブの登録のみ可） | すべての行を読み取れる（`T'` の `CROSS TENANT SELECT` が要る） |
 | 同じテナント型 `T` を `TENANT KEY` に宣言した Stream のイベント | 指定した `id` のイベントだけを読み書き（同期 `EMIT INTO` を含む）できる（担当 Data Shard）。`EMIT ASYNC INTO` は任意の宛先 `id` へ送れる（Stream の `EMIT` 権限が要り、テナント縛り JWT は不可） | 読み取り・同期 `EMIT INTO`・Stream 操作はできない（`INVALID_REQUEST`）。`EMIT ASYNC INTO` による非同期発行だけはできる（Stream の `EMIT` 権限のみでよく、`T` の `ANY TENANT` は不要） | すべてのイベントを読み取れる（`T` の `CROSS TENANT SELECT` が要る） |
 | 異なるテナント型 `T' != T` を `TENANT KEY` に宣言した Stream のイベント | 読み取り・同期 `EMIT INTO`・Stream 操作はできない（`INVALID_REQUEST`）。`EMIT ASYNC INTO` による非同期発行だけはできる（Stream の `EMIT` 権限のみでよく、`T'` の `ANY TENANT` は不要。テナント縛り JWT は不可） | 上と同じ（`EMIT ASYNC INTO` のみ Stream の `EMIT` 権限で可） | すべてのイベントを読み取れる（`T'` の `CROSS TENANT SELECT` が要る） |
 | グローバル Stream（`TENANT KEY` なし）のイベント | 読み取り・同期 `EMIT INTO`・Stream 操作はできない（`INVALID_REQUEST`）。`EMIT ASYNC INTO` による非同期発行だけはできる（Stream の `EMIT` 権限が要り、テナント縛り JWT は不可） | 読み書きできる（Shard 0） | 読み取れる（Shard 0） |
 
 * 横断の読み取り権限は、対象のテーブルまたは Stream が宣言する各テナント型に対する `CROSS TENANT SELECT` である（[権限](security.ja.md#権限)）。1 つの横断 `Query` が複数のテナント型のテーブルや Stream を読む場合は、それらすべてのテナント型に対する `CROSS TENANT SELECT` を静的に検査し、1 つでも足りなければエラー（`PERMISSION_DENIED`）とする。対象を黙って絞ることはしない。
-* **横断 `Query` における相関サブクエリの規則：** `tenant` を指定していない横断 `Query` の中で `TENANT KEY` テーブルを読む相関サブクエリ（選択リストや `WHERE` のスカラーサブクエリ、`EXISTS`、`IN (SELECT ...)`、`ARRAY(SELECT ...)`）を書く場合、内側のテーブルの `TENANT KEY` 列が、そのサブクエリの `WHERE` 句の最上位の `AND` 項で外側の式（同じテナント型）と `=` で結ばれていなければならない（例：`WHERE inner_tbl.shop = outer_row.shop AND ...`）。満たさない相関サブクエリは、外側 1 行ごとに全シャード走査が走るのを構造的に防ぐためエラー（`INVALID_REQUEST`）とする。`tenant` を指定した `Query` では内側も同じ単一テナントに固定されるため不要であり、`SHARED` テーブルや非テナントテーブルを読む相関サブクエリは Shard 0 の単一シャード読み取りなのでこの制約を受けない。
+* **横断 `Query` における相関サブクエリの規則：** `tenant` を指定していない横断 `Query` の中で `TENANT KEY` テーブルを読む相関サブクエリ（選択リストや `WHERE` のスカラーサブクエリ、`EXISTS`、`IN (SELECT ...)`、`ARRAY(SELECT ...)`）を書く場合、内側のテーブルの `TENANT KEY` 列が、そのサブクエリの `WHERE` 句の最上位の `AND` 項で外側の式（同じテナント型）と `=` で結ばれていなければならない（例：`WHERE inner_tbl.shop = outer_row.shop AND ...`）。満たさない相関サブクエリは、外側 1 行ごとに全シャード走査が走るのを構造的に防ぐためエラー（`INVALID_REQUEST`）とする。`tenant` を指定した `Query` では内側も同じ単一テナントに固定されるため不要であり、`SHARED` テーブルや非テナントテーブルを読む相関サブクエリは Shared Shard または Shard 0 の単一シャード読み取りなのでこの制約を受けない。
 * 単一テナントのデータやイベントを対象とするすべての直接書き込み操作（`PURGE TENANT`、`PURGE SUBJECT`、`FENCE TENANT`、`UNFENCE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、同期 `EMIT INTO`、`CANCEL`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、単一テナントの DML ジョブ）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Data Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
 * `TENANT KEY` の列の値は、`UPDATE` で変更できない。変更しようとした場合はエラー（`INVALID_REQUEST`）とする。
 * `PURGE TENANT` の対象となるデータはすべて 1 つの Data Shard に存在するため、シャードをまたぐ 2 相コミットなしで 1 シャード内のトランザクションとして確定する。
@@ -262,13 +261,13 @@ ACK $receipt;
 
 ### テナント ID を指定していないトランザクションの文
 
-テナントを指定しないトランザクションは Shard 0（非テナントテーブルおよびグローバル Stream）だけを対象とする（`EMIT ASYNC INTO` による他パーティションへの非同期発行と、全テナント横断 DML ジョブの登録を除く）。`TENANT KEY` を宣言したテーブルや Stream を横断して読めるのは、読み取り専用の `Query` に限る。
+テナントを指定しないデータトランザクション（`ExecuteTx` / `Transaction`）は Shared Shard（`SHARED` 通常テーブル）または Shard 0（非テナントテーブルおよびグローバル Stream）のいずれか 1 つだけを対象とする（`EMIT ASYNC INTO` による他パーティションへの非同期発行を除く。全テナント横断 DML ジョブの登録は専用の `ExecuteCatalogTx` で行う）。`TENANT KEY` を宣言したテーブルや Stream を横断して読めるのは、読み取り専用の `Query` に限る。
 
 | 対象の Stream と文 | 送り方 | 対象 | `CROSS TENANT SELECT` 権限 |
 | --- | --- | --- | --- |
-| グローバル Stream（`TENANT KEY` なし）の `FROM <stream>`、`dead_letters()`、`scheduled_events()` | `Query` またはトランザクション（Shard 0） | グローバル Stream のイベント（Shard 0） | 要らない |
+| グローバル Stream（`TENANT KEY` なし）の `FROM <stream>`、`dead_letters()`、`scheduled_events()`、`completed_events()` | `Query` またはトランザクション（Shard 0） | グローバル Stream のイベント（Shard 0） | 要らない |
 | グローバル Stream の同期 `EMIT INTO`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK`、`TRUNCATE STREAM`、`TRIGGER SCHEDULE`、`CANCEL`、決着 | トランザクション（Shard 0） | グローバル Stream のイベント（`TENANT KEY` Stream の `receipt` は `TENANT_MISMATCH`） | 要らない |
-| `TENANT KEY` Stream（テナント型 `T`）の `FROM <stream>`、`dead_letters()`、`scheduled_events()` | `Query` | その Stream の全テナントのイベント（`WHERE` の `TENANT KEY` 列条件で対象範囲を絞れる） | `T` に対する `CROSS TENANT SELECT` が常に要る（イベントの有無や `WHERE` 条件によらず静的に判定する） |
+| `TENANT KEY` Stream（テナント型 `T`）の `FROM <stream>`、`dead_letters()`、`scheduled_events()`、`completed_events()` | `Query` | その Stream の全テナントのイベント（`WHERE` の `TENANT KEY` 列条件で対象範囲を絞れる） | `T` に対する `CROSS TENANT SELECT` が常に要る（イベントの有無や `WHERE` 条件によらず静的に判定する） |
 | `TENANT KEY` Stream（テナント型 `T`）への読み取り・同期 `EMIT INTO`・`REDRIVE`・`DELETE FROM dead_letters()`・`SEEK`・`TRUNCATE STREAM` | テナント未指定トランザクション | 実行できない（`INVALID_REQUEST`）。単一テナントの `tenant` を指定して送る（非同期発行は `EMIT ASYNC INTO` を使う） | — |
 | `PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT` | テナント未指定トランザクション | 実行できない（`INVALID_REQUEST`）。リクエストの `tenant` を指定して送る | — |
 
@@ -295,7 +294,7 @@ ACK $receipt;
 ### 対話型トランザクションでの指定
 
 ```sql
-BEGIN [FOR TENANT <型名> '<テナント ID>'];
+BEGIN [CATALOG | SHARED | FOR TENANT <型名> '<テナント ID>'];
 COMMIT;
 ROLLBACK;
 ```
@@ -307,20 +306,23 @@ BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
 COMMIT;
 ```
 
-* この 3 つは `osmia sql` への指示であり、SQL としてサーバーに送られることはない。`osmia sql` は、`BEGIN` で `Transaction` RPC を開始し、`COMMIT` または `ROLLBACK` でそれを終える（[API](api.ja.md)）。`<型名>` はテナント型の名前（`<名前空間>.<型名>`、または `public` の `<型名>`）で書き、テナント ID は正規形式の文字列リテラルで書く。
-* サーバーに `BEGIN`、`COMMIT`、`ROLLBACK` を送った場合はエラー（`INVALID_REQUEST`）とし、一括トランザクションまたは対話型トランザクションの API を使うよう伝える。
+* この 3 つは `osmia sql` への指示であり、SQL としてサーバーに送られることはない。`osmia sql` は、`BEGIN [FOR TENANT ...]` で Shard 0 または指定テナントの `Transaction` RPC を、`BEGIN SHARED` で Shared Shard 書き込み用の `Transaction` RPC（`BeginTx.shared_write = true`）を開始し、`COMMIT` または `ROLLBACK` でそれを終える。また、`BEGIN CATALOG` は後続の DDL・認証と権限・全テナント横断 `IN BACKGROUND` DML ジョブ登録の文をクライアント側で溜め、`COMMIT` で 1 回の `ExecuteCatalogTx` として原子的に確定する（`ROLLBACK` は溜めた文を破棄する。[API](api.ja.md)、[CLI](cli.ja.md#osmia-sql)）。`<型名>` はテナント型の名前（`<名前空間>.<型名>`、または `public` の `<型名>`）で書き、テナント ID は正規形式の文字列リテラルで書く。
+* サーバーに `BEGIN`、`COMMIT`、`ROLLBACK` を送った場合はエラー（`INVALID_REQUEST`）とし、`ExecuteTx`、`Transaction`、または `ExecuteCatalogTx` の API を使うよう伝える。
 * テナントは、トランザクションの開始時に一度だけ指定する。
 * 接続ごとの変数としてテナントを持つ仕組みは設けない。
 
 ## リンクとテナント
 
-[リンク](tables.ja.md#リンク)は、シャードの外へ出ない（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。そのため、テナントをまたがない。この節は、そのための規則である。
+[リンク](tables.ja.md#リンク)は、「書き込み時の参照整合性強制（既定の `LINK`）」と「読み取り専用の単方向パス導出（`LINK ... UNENFORCED`）」を直交分離することで、2 相コミットや別シャードへの散布読み取りを一切起こさないまま 3 Store と `SHARED` テーブルをまたぐ型付きパス参照を提供する。
 
-* `TENANT KEY` を宣言した通常テーブルの `LINK` は、**同じテナント型**を `TENANT KEY` に宣言した通常テーブルだけを指せる。指す行は、同じテナント（同じテナント型かつ同じテナント ID）の行である。
-* `TENANT KEY` を宣言していない通常テーブル（`SHARED` を宣言した通常テーブルを含む）の `LINK` は、`TENANT KEY` を宣言していない通常テーブルだけを指せる。どちらも Shard 0 にある。
-* それ以外の定義（異なるテナント型を `TENANT KEY` に持つテーブルの間の `LINK`、および `TENANT KEY` テーブルと非テナント・`SHARED` テーブルの間の `LINK`）は、`CREATE TABLE` / `ALTER TABLE` の時点でエラー（`INVALID_REQUEST`）とする。
-  * 理由：異なるテナント型や `SHARED` テーブルの行を削除・主キー更新するトランザクションから別シャード上の参照有無を検査するには、全シャード横断の読み取りまたは 2 相コミットが要る。DDL の時点でパーティション軸をまたぐ `LINK` を断つことで、書き込みを常に 1 シャードに閉じさせる。
-  * 異なるテナント型のエンティティや `SHARED` テーブルの行を参照するときは、対象の主キーと同じ[名目型](types.ja.md#名目型)（テナント型を含む）の列を `LINK` なしで持たせ、`SHARED` テーブルは `SELECT`（サブクエリを含む）で引き、他テナント軸のデータは [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) で連携した自分の軸の写しテーブルへ `LINK` を張る（[複数のテナント軸を持つアプリの設計パターン](#複数のテナント軸を持つアプリの設計パターン)）。
+* **強制リンク（`UNENFORCED` を付けない `LINK`、通常テーブルのみ）：** 親の削除・主キー更新時に子の参照有無を同一書き込みシャード内で検査するため、**同じ書き込みパーティションの通常テーブルどうし**に限る。
+  * `TENANT KEY` を宣言した通常テーブルの強制 `LINK` は、**同じテナント型**を `TENANT KEY` に宣言した通常テーブルだけを指せる（同じテナント ID の行を指す）。
+  * `SHARED` を宣言した通常テーブルの強制 `LINK` は、**`SHARED` を宣言した通常テーブル**だけを指せる（どちらも Shared Shard にある。`SHARED` テーブルから非 `SHARED` テーブルへのリンクは強制・非強制を問わず不可）。
+  * `TENANT KEY` も `SHARED` も宣言していない通常テーブルの強制 `LINK` は、`TENANT KEY` も `SHARED` も宣言していない通常テーブルだけを指せる（どちらも Shard 0 にある）。
+* **非強制リンク（`LINK ... UNENFORCED`、通常テーブル・Append-Only テーブル・Stream 共通）：** 親の削除をブロックせず、読み取り時にローカルで参照可能な通常テーブルへ単方向にたどる。対象にできるのは次の 2 つに限る。
+  * **同じパーティションの通常テーブル：** `TENANT KEY`（テナント型 `T`）を持つ通常テーブル・Append-Only テーブル・Stream から同じテナント型 `T` の通常テーブルへの参照、または Shard 0 の非 `SHARED` オブジェクトから Shard 0 の非 `SHARED` 通常テーブルへの参照。
+  * **`SHARED` を宣言した通常テーブル：** 任意の通常テーブル・Append-Only テーブル・Stream から `SHARED` 通常テーブルへの参照（各ノードのローカル Shared Shard スナップショットと `CommitHistory` で 2PC なしに一貫して読める）。
+* それ以外の定義（異なるテナント型の間のリンク、`SHARED` テーブルから非 `SHARED` テーブルへのリンク、およびパーティションをまたぐ強制 `LINK`）は、`CREATE` / `ALTER` の時点でエラー（`INVALID_REQUEST`）とする。異なるテナント型のエンティティを参照するときは、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) で連携した自分の軸の写しテーブルへ `LINK` を張る（[複数のテナント軸を持つアプリの設計パターン](#複数のテナント軸を持つアプリの設計パターン)）。
 * **書き込み：** `TENANT KEY` テーブルのリンク検査は、書く行と同じテナントの中で指す行を探す。他のテナントにだけある主キーの値は、エラー（`REFERENCE_VIOLATION`）とする。
 * **たどる読み取り：** `TENANT KEY` を宣言したテーブルの行からリンクをたどると、常にその行と同じテナントの中で対象を読む（[リンクをたどる](expressions.ja.md#リンクをたどる)）。そのため、テナントを指定していない横断 `Query` でリンクをたどっても、テナントをまたいで別のテナントの行につながることはない。TN-1（[不変条件](architecture.ja.md#不変条件)）は、この構造で守られる。
 * `PURGE TENANT` は、リンクを確かめない。リンクが `PURGE TENANT` を止めることはない。リンクは 1 つのテナントの中に閉じており、テナントの外の行がテナントの中の行を指すことはないためである。
@@ -349,9 +351,9 @@ PURGE TENANT account.customer_id $customer_id FORCE;
   * テナント `(T, id)` を指定したトランザクションでは、同じテナント型 `T` を `TENANT KEY` に宣言したテーブルと Stream について、そのテナント `id` のデータだけを消す（異なるテナント型のオブジェクト、非テナントテーブル、グローバル Stream への実行は `INVALID_REQUEST`）。
   * テナントを指定していないトランザクションでは、`TENANT KEY` を宣言していない非テナントテーブル（`SHARED` を含む）の行、およびグローバル Stream（`TENANT KEY` なし）のイベントだけを消す（`TENANT KEY` を宣言したテーブルや Stream への実行は `INVALID_REQUEST`）。
 * `TRUNCATE TABLE` は、採番のカウンタを戻さない。
-* 他のテーブルのリンクが指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、行の削除と同じく、指しているリンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、指しているテーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、そのテーブルへ行を書いていてはならない。
+* 他のテーブルの**強制リンク**（`UNENFORCED` でない `LINK`）が指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする（`LINK ... UNENFORCED` は `TRUNCATE TABLE` を止めない）。`metadata` は、行の削除と同じく、指している強制リンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、強制リンクで指しているテーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、そのテーブルへ行を書いていてはならない。
   * 例：テストのためにデータを空にする場合は、子のテーブルを先に、親のテーブルを後に `TRUNCATE TABLE` する。
-* `TRUNCATE STREAM` は、まだ見えていないイベントと、その Stream の Consumer の DLQ にあるイベントも消す（他シャードや自シャードの送信 Outbox に残っている未配送の `EMIT ASYNC INTO` イベントまでは消さない）。
+* `TRUNCATE STREAM` は、まだ見えていないイベント、その Stream の Consumer の DLQ にあるイベント、および完了イベントの記録（`completed_events()`）も消す（他シャードや自シャードの送信 Outbox に残っている未配送の `EMIT ASYNC INTO` イベントまでは消さない）。
 * **`PURGE TENANT <型名> <式> [FORCE]` のドレイン確認と消去範囲：**
   * `<型名>` にはリクエストの `tenant.type` と同じテナント型を、`<式>` には `tenant.id` と一致するそのテナント型の値を指定し、対象テナント型の `PURGE TENANT` と `ANY TENANT` の両方の権限を要する（[権限](security.ja.md#権限)）。
   * **`FORCE` を付けない場合（既定）：** `PURGE TENANT` を実行する時点の**トランザクション内状態**（同じトランザクションの前の文で行った `ACK`、`TERM`、`CANCEL`、`DELETE FROM dead_letters()` を反映し、かつ同じトランザクションの前の文で行った `EMIT` や `EMIT ASYNC INTO` も含めた状態）において、当該テナントに次の未完了イベントが 1 件も残っていないことを確かめる。

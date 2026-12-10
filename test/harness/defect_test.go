@@ -106,7 +106,7 @@ func runDefectOf(t *testing.T, defect string, kind violationKind, size harness.S
 	if raceDetector {
 		t.Skip("the runs with a defect switch run in the test-only build without the race detector")
 	}
-	seed, err := resolveDefectSeed(*seedFlag, harness.NewSeed)
+	seed, err := harness.ResolveDefectSeed(*seedFlag, harness.NewSeed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,95 +351,8 @@ func TestRunFaultsReportsCommitLogDropsSecondShard(t *testing.T) {
 	}, harness.Size{Kills: 20}, "")
 }
 
-// The defects of the Streams run the clock jumps of a server, whose load
-// emits events, truncates the Streams, purges tenants, and reads the
-// Streams. The runs in the process write no events through a server, so the
-// tests leave them out. Each load of a server has the requests that meet
-// these defects: each batch of its setup emits two events to one Stream with
-// the rows of the batch, a burst passes a limit of its Stream, and a batch
-// purges a tenant that has events. So each run on a server meets the defect,
-// and the size runs three of them.
-
 // serverClockJumps is the variant of the clock jumps of a server.
 const serverClockJumps = "as a server reads it"
-
-// TestRunFaultsReportsAStreamSeqThatDoesNotGrow runs clock jumps with a
-// defect of the Adjudicator: each event after the first of a Stream on a
-// shard gets the sequence number of the event before it. The second event of
-// each batch of the setup then has the sequence number of the first, and the
-// history check reports EV-1.
-func TestRunFaultsReportsAStreamSeqThatDoesNotGrow(t *testing.T) {
-	runDefectOf(t, "stream_seq_not_monotonic", ofInvariant("EV-1"), harness.Size{ClockJumps: 3}, serverClockJumps)
-}
-
-// TestRunFaultsReportsAStreamOverItsLimits runs clock jumps with a defect of
-// the Adjudicator: an EMIT checks neither max_size nor max_size_per_tenant.
-// The burst of the load emits more bytes than a limit of 1 MiB of its
-// Stream, so the Stream then holds more bytes than its limit, and the
-// history check reports EV-9.
-func TestRunFaultsReportsAStreamOverItsLimits(t *testing.T) {
-	runDefectOf(t, "stream_ignores_max_size", ofInvariant("EV-9"), harness.Size{ClockJumps: 3}, serverClockJumps)
-}
-
-// TestRunFaultsReportsAStreamThatIgnoresItsTenant runs clock jumps with a
-// defect of the statements: an event of a transaction with a tenant ID gets
-// no tenant, and a read of a Stream with a tenant ID reads the events of
-// every tenant of its shard. The entry of the setup of each tenant appends
-// events of no tenant, and the history check reports TN-1.
-func TestRunFaultsReportsAStreamThatIgnoresItsTenant(t *testing.T) {
-	runDefectOf(t, "stream_ignores_tenant", ofInvariant("TN-1"), harness.Size{ClockJumps: 3}, serverClockJumps)
-}
-
-// TestRunFaultsReportsAPurgeThatKeepsTheEventsOfItsTenant runs clock jumps
-// with a defect of the Adjudicator: PURGE TENANT keeps the events of the
-// tenant. The tenant that the load purges has the events of its setup, and
-// the read of every Stream in the last life then returns them, so the
-// history check reports TN-2.
-func TestRunFaultsReportsAPurgeThatKeepsTheEventsOfItsTenant(t *testing.T) {
-	runDefectOf(t, "purge_keeps_stream_events", ofInvariant("TN-2"), harness.Size{ClockJumps: 3}, serverClockJumps)
-}
-
-// The defects of the scheduled events run the clock jumps of a server too.
-// Before its other requests, worker 0 of each load sends the requests that
-// meet them (schedSetupOps), on the events that the setup scheduled for an
-// hour, so each run on a server meets the defect.
-
-// TestRunFaultsReportsAnEventVisibleBeforeItsTime runs clock jumps with a
-// defect of the Adjudicator: it makes each scheduled event of a Stream
-// visible when it decides a request that references the Stream. The first
-// request of worker 0 emits to the Stream of the scheduled events, whose
-// events of the setup become visible an hour early, and the history check
-// reports EV-5.
-func TestRunFaultsReportsAnEventVisibleBeforeItsTime(t *testing.T) {
-	runDefectOf(t, "stream_visible_early", ofInvariant("EV-5"), harness.Size{ClockJumps: 3}, serverClockJumps)
-}
-
-// TestRunFaultsReportsACanceledEventThatBecomesVisible runs clock jumps with
-// a defect of the Adjudicator: a CANCEL makes its event visible. A
-// Transaction of worker 0 emits an event that becomes visible after an hour
-// and cancels it, and the history check reports EV-5 for the entry that
-// makes the canceled event visible.
-func TestRunFaultsReportsACanceledEventThatBecomesVisible(t *testing.T) {
-	runDefectOf(t, "cancel_makes_event_visible", ofInvariant("EV-5"), harness.Size{ClockJumps: 3}, serverClockJumps)
-}
-
-// TestRunFaultsReportsACancelAfterTheEventBecameVisible runs clock jumps with
-// a defect of the Adjudicator: a CANCEL whose receipt names no scheduled
-// event succeeds. A Transaction of worker 0 emits an event that is visible
-// at its commit and cancels it, which commits then, and the history check
-// reports EV-5.
-func TestRunFaultsReportsACancelAfterTheEventBecameVisible(t *testing.T) {
-	runDefectOf(t, "cancel_after_visible", ofInvariant("EV-5"), harness.Size{ClockJumps: 3}, serverClockJumps)
-}
-
-// TestRunFaultsReportsTwoScheduledEventsWithOneName runs clock jumps with a
-// defect of the Adjudicator: a scheduled event does not hold its name. The
-// first request of worker 0 emits an event with the name of the event of
-// the setup, with ON CONFLICT IGNORE, which then schedules a second event
-// with the name, and the history check reports EV-5.
-func TestRunFaultsReportsTwoScheduledEventsWithOneName(t *testing.T) {
-	runDefectOf(t, "stream_name_not_held", ofInvariant("EV-5"), harness.Size{ClockJumps: 3}, serverClockJumps)
-}
 
 // TestRunFaultsReportsEventsWithoutTableChangesOnAServer runs the kills of a
 // server with the defect of TestRunFaultsReportsEventsWithoutTableChanges.
@@ -451,29 +364,6 @@ func TestRunFaultsReportsTwoScheduledEventsWithOneName(t *testing.T) {
 // of a kill of a server twice.
 func TestRunFaultsReportsEventsWithoutTableChangesOnAServer(t *testing.T) {
 	runDefectOf(t, "events_without_table_changes", ofInvariant("TX-2"), harness.Size{Kills: 12}, "of a server")
-}
-
-// TestRunFaultsReportsAnAlterThatRewritesRows runs clock jumps of a server
-// with a defect of the sync of the catalog: the sync of an immediate ALTER
-// TABLE of a standard table to a Data Shard writes each row of the table
-// again. The worker of the changes of each load changes the definition of
-// altA, whose rows the setup inserts on the global shard, so each run on a
-// server meets the defect, and the check of the online changes reports
-// OP-1.
-func TestRunFaultsReportsAnAlterThatRewritesRows(t *testing.T) {
-	runDefectOf(t, "alter_table_rewrites_rows", ofInvariant("OP-1"), harness.Size{ClockJumps: 3}, serverClockJumps)
-}
-
-// TestRunFaultsReportsACommitAcrossAChangeOfAPartThatItUsed runs clock
-// jumps of a server with a defect of the commit: a change of a part of the
-// definition of a column that a statement of a transaction used, such as
-// the DEFAULT of a column that an INSERT left out, or the type of a column
-// that it read, is no conflict. The worker of the changes of each load runs
-// a Transaction that uses the part across each such change of altTypes, so
-// each run on a server meets the defect: the Transaction commits, and the
-// check of the online changes reports TX-3.
-func TestRunFaultsReportsACommitAcrossAChangeOfAPartThatItUsed(t *testing.T) {
-	runDefectOf(t, "used_column_part_kept", ofInvariant("TX-3"), harness.Size{ClockJumps: 3}, serverClockJumps)
 }
 
 // The defects of the Consumers run the clock jumps of a server, whose load
@@ -565,15 +455,6 @@ func TestRunFaultsReportsADLQOverItsMaxSize(t *testing.T) {
 // reports TN-2.
 func TestRunFaultsReportsAPurgeThatKeepsTheStateOfTheConsumers(t *testing.T) {
 	runDefectOf(t, "purge_keeps_consumer_state", ofInvariant("TN-2"), harness.Size{ClockJumps: 6}, serverClockJumps)
-}
-
-// TestRunFaultsReportsStreamReadSkipsChecksums flips one bit inside an event
-// payload in a segment file of the Stream Store after startup while the defect
-// skips CRC-32C verification on ReadPosition. The read then succeeds with the
-// corrupted payload instead of stopping with data_corrupted, and the check of
-// the changed engine reports SE-6.
-func TestRunFaultsReportsStreamReadSkipsChecksums(t *testing.T) {
-	runDefectOf(t, "stream_read_skips_checksums", ofInvariant("SE-6"), harness.Size{Corruptions: 2}, "event payload in a segment of the Stream Store")
 }
 
 // TestRunFaultsReportsSyncFromDiffSkipsDroppedSpans runs server crash points

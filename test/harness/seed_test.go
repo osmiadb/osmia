@@ -70,7 +70,7 @@ func TestSeedSelection(t *testing.T) {
 
 	t.Run("defect", func(t *testing.T) {
 		var calls int
-		got, err := resolveDefectSeed("", stubNew(&calls))
+		got, err := harness.ResolveDefectSeed("", stubNew(&calls))
 		if err != nil {
 			t.Fatalf("empty -seed returned error: %v", err)
 		}
@@ -79,7 +79,7 @@ func TestSeedSelection(t *testing.T) {
 		}
 
 		calls = 0
-		got, err = resolveDefectSeed("new", stubNew(&calls))
+		got, err = harness.ResolveDefectSeed("new", stubNew(&calls))
 		if err != nil {
 			t.Fatalf("-seed=new returned error: %v", err)
 		}
@@ -88,7 +88,7 @@ func TestSeedSelection(t *testing.T) {
 		}
 
 		calls = 0
-		got, err = resolveDefectSeed("42", stubNew(&calls))
+		got, err = harness.ResolveDefectSeed("42", stubNew(&calls))
 		if err != nil {
 			t.Fatalf("-seed=42 returned error: %v", err)
 		}
@@ -97,7 +97,7 @@ func TestSeedSelection(t *testing.T) {
 		}
 
 		calls = 0
-		if _, err := resolveDefectSeed("invalid", stubNew(&calls)); err == nil {
+		if _, err := harness.ResolveDefectSeed("invalid", stubNew(&calls)); err == nil {
 			t.Fatal("invalid -seed returned nil error, want parse error")
 		} else if calls != 0 {
 			t.Fatalf("invalid -seed called newSeed %d times, want 0", calls)

@@ -49,6 +49,7 @@ const (
 // events from scratch gives, and the events of the other tenant once, from
 // before the SEEK.
 func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
+	NeedProcesses(t)
 	dir := t.TempDir()
 	p, err := startServer(t.Context(), dir, "life-0.spec.json", serverSpec{Args: serverArgs(filepath.Join(dir, "data"))}, nil)
 	if err != nil {

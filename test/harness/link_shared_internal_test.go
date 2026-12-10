@@ -24,6 +24,7 @@ import (
 // multi-shard commits, shard map, merged state, and per-shard layers/commits.
 func runMultiScript(t *testing.T, reqs []txOp, want []Outcome) ([]Op, []Commit, map[logentry.LSN]string, Model, map[string]Model, map[string][]Commit) {
 	t.Helper()
+	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}

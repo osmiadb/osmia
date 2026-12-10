@@ -104,6 +104,7 @@ func TestStopCheckOnAReadOfADataFileAfterTheStart(t *testing.T) {
 // lands, the server does not stop, and the harness ends it with SIGKILL. The
 // stop check reports EL-3.
 func TestStopCheckReportsAServerThatDoesNotStopAfterAFailedSync(t *testing.T) {
+	NeedProcesses(t)
 	lives := []serverLife{{load: true, disk: []DiskFault{{Op: DiskSync, File: ".wal", After: 0, Errno: syscall.EIO, Served: true}}, want: "write_failed"}, {}}
 	res, _, err := runServerFault(t.Context(), t.TempDir(), serverRun{seed: 5, lives: lives, defects: []string{"ignore_failed_fsync"}})
 	if err != nil {
@@ -141,6 +142,7 @@ func TestClockJumpsOfAServer(t *testing.T) {
 // which the hold keeps until SIGTERM. The life serves the read of the
 // entries, and stops at SIGTERM.
 func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.T) {
+	NeedProcesses(t)
 	const rows = 8
 	life := planServerClock(5)[1]
 	if !life.holdSteps {
@@ -187,6 +189,7 @@ func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.
 // server process that would hold the steps of the storage engine with the
 // small thresholds. The process does not run the server.
 func TestAServerProcessDoesNotHoldTheStepsWithTheSmallThresholds(t *testing.T) {
+	NeedProcesses(t)
 	dir := t.TempDir()
 	spec := serverSpec{Args: serverArgs(filepath.Join(dir, "data")), SmallThresholds: true, HoldSteps: true}
 	p, err := startServer(t.Context(), dir, "life-0.spec.json", spec, nil)
@@ -205,6 +208,7 @@ func TestAServerProcessDoesNotHoldTheStepsWithTheSmallThresholds(t *testing.T) {
 // The server stops in the setup batch, and the run reports TX-7 instead of
 // an error.
 func TestClockJumpBackInTheSetupOfAServerWithADefect(t *testing.T) {
+	NeedProcesses(t)
 	lives := []serverLife{{load: true, small: true, clock: []clockJump{{At: 1, By: -time.Hour}}}, {small: true}}
 	res, _, err := runServerFault(t.Context(), t.TempDir(), serverRun{seed: 5, lives: lives, defects: []string{"leader_time_goes_back"}})
 	if err != nil {
@@ -220,6 +224,7 @@ func TestClockJumpBackInTheSetupOfAServerWithADefect(t *testing.T) {
 // marks of the history do not go down, and stay within the recording. Each
 // crash recovers, and the checks pass.
 func TestCrashPointsOfAServer(t *testing.T) {
+	NeedProcesses(t)
 	const seed = 4
 	sc, stopped, err := recordServerScenario(t.Context(), t.TempDir(), seed, nil)
 	if err != nil || len(stopped) > 0 {
@@ -264,6 +269,7 @@ var commitWithoutFsyncServerCrashRun = serverCrashRun{
 // without the sync of its frame. A crash that loses what is not durable then
 // loses the entry of a batch that succeeded, and the harness reports TX-1.
 func TestCrashPointsOfAServerReportACommitWithoutFsync(t *testing.T) {
+	NeedProcesses(t)
 	res, _, err := runServerCrashPointsWith(t.Context(), t.TempDir(), commitWithoutFsyncServerCrashRun)
 	if err != nil {
 		t.Fatal(err)
@@ -283,6 +289,7 @@ func TestCrashPointsOfAServerReportACommitWithoutFsync(t *testing.T) {
 // its start stops with data_corrupted. The crash at the end of the load
 // reports one of the two.
 func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *testing.T) {
+	NeedProcesses(t)
 	run := commitWithoutFsyncServerCrashRun
 	sc, stopped, err := recordServerScenarioWith(t.Context(), t.TempDir(), run.seed, run.smallThresholds, run.defects)
 	if err != nil || len(stopped) > 0 {
@@ -356,6 +363,7 @@ func TestColumnarFlipOfAServerAfterALoadThatTruncatesTheAppendOnlyTables(t *test
 // harness sent SIGTERM, so the stop is not Terminated, and the stop check
 // reports EL-3.
 func TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt(t *testing.T) {
+	NeedProcesses(t)
 	const file = "1.data"
 	run := func(t *testing.T, s *selfStop, defects ...string) Stop {
 		t.Helper()

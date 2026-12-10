@@ -91,6 +91,7 @@ func TestTraceTellsWhereAKillLanded(t *testing.T) {
 // on an error of the harness and on each violation.
 func runServerFaultLives(t *testing.T, run serverRun) *Result {
 	t.Helper()
+	NeedProcesses(t)
 	res, injected, err := runServerFault(t.Context(), t.TempDir(), run)
 	if err != nil {
 		t.Fatal(err)
@@ -152,6 +153,7 @@ type killCase struct {
 // testKills runs each kill of cases on a server with the seed, and starts
 // the server again. The restart recovers, and the checks pass.
 func testKills(t *testing.T, seed Seed, cases []killCase) {
+	NeedProcesses(t)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			k := tc.kill

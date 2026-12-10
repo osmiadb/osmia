@@ -23,6 +23,7 @@ func TestARaceReportFailsTheLife(t *testing.T) {
 	if !raceBuild {
 		t.Skip("a report of a data race needs the race detector; run the tests with -race")
 	}
+	NeedProcesses(t)
 	server := func(sig syscall.Signal) func(t *testing.T, dir string) error {
 		return func(t *testing.T, dir string) error {
 			p, err := startServer(t.Context(), dir, "life-0.spec.json", serverSpec{Args: serverArgs(filepath.Join(dir, "data")), Race: true}, nil)
@@ -84,6 +85,7 @@ func TestARaceOnPurposeIsReportedAfterALateWrite(t *testing.T) {
 		raceOnPurpose(recordHistory)
 		return
 	}
+	NeedProcesses(t)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

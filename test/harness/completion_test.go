@@ -232,9 +232,9 @@ func TestCompletionRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	if part.Total > 1 {
-		t.Logf("the seed is %s (part %s); run this part again with: go test -tags osmiatest ./test/harness -run '^TestCompletionRun$' -completion -seed=%s -completion-part=%s", seed, part, seed, part)
+		t.Logf("the seed is %s (part %s); run this part again with: go test -tags osmiatest ./test/harness -run '^TestCompletionRun$' -processes -completion -seed=%s -completion-part=%s", seed, part, seed, part)
 	} else {
-		t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^TestCompletionRun$' -completion -seed=%s", seed, seed)
+		t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^TestCompletionRun$' -processes -completion -seed=%s", seed, seed)
 	}
 	size := harness.CompletionSize
 	rep := runFaultsPart(t, seed, size, part)

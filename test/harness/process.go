@@ -713,8 +713,12 @@ func readHistoryFile(path string, killed bool) ([]Event, error) {
 // childCommand returns the command of the child process that runs the life
 // in the file at specPath. The command runs the test binary itself. The child
 // process ends when ctx ends. See endWithTestBinary for a test binary that
-// ends before the child process.
+// ends before the child process. It returns errNoProcesses without the flag
+// -processes.
 func childCommand(ctx context.Context, specPath string) (*exec.Cmd, error) {
+	if err := canStart(); err != nil {
+		return nil, err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("find the test binary: %w", err)

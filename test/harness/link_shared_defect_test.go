@@ -19,6 +19,7 @@ import (
 // final state.
 func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]Op, []Commit, map[logentry.LSN]string, Model) {
 	t.Helper()
+	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	keep := filepath.Join(dir, removedWALDir)

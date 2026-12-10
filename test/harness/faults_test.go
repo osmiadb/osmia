@@ -151,6 +151,7 @@ func TestRunFaultsInjectsTheClockJumps(t *testing.T) {
 // load truncates the table after its last append. The run still expires a
 // day.
 func TestARunPastTheTTLExpiresADay(t *testing.T) {
+	harness.NeedProcesses(t)
 	if !testport.Enabled {
 		t.Skip("the clock of a server stands at a time only in the test-only build")
 	}
@@ -193,6 +194,7 @@ func TestRunFaultsRefusesANegativeSize(t *testing.T) {
 // one at a time, with an Enough that says so for the second run. The run of
 // the faults then starts no third run.
 func TestEnoughEndsTheRunsOfTheFaults(t *testing.T) {
+	harness.NeedProcesses(t)
 	calls := 0
 	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: 1, Root: t.TempDir(), Size: harness.Size{Kills: 4, Parallel: 1}, Enough: func(*harness.Result) bool {
 		calls++

@@ -101,18 +101,18 @@ env:
   # round. With the median time of a runner of each part, measured on the
   # runners of GitHub, or estimated from the jobs of ci.yml that run the
   # same tests, the shares are about:
-  #   the harness with the race detector and new seeds   48%
+  #   the harness with the race detector and new seeds   47%
   #     (harness-a to harness-d, harness-short-1, harness-short-4: 36
   #     runners of 8 to 22 minutes)
-  #   the harness without the race detector               15%
-  #     (harness-no-race, harness-defects, harness-short-fixed: 14 runners
-  #     of about 12 minutes)
+  #   the harness without the race detector               16%
+  #     (harness-no-race, harness-defects, harness-short-fixed,
+  #     harness-release: 15 runners of about 12 minutes)
   #   the tests of the merge queue again                  26%
   #     (units*, recovery, conformance*, early-connection: 20 runners of 7
   #     to 26 minutes)
   #   fuzz                                                11%
   #     (fuzz: 4 runners of about 30 minutes)
-  # A round takes about 1,100 runner-minutes: about three hours on 6
+  # A round takes about 1,110 runner-minutes: about three hours on 6
   # runners.
   PARTS: |
     # part                          width  kind            budget  deadline  cache
@@ -132,6 +132,7 @@ env:
       harness-no-race               12     test-osmiatest  12m     30m
       harness-defects               1      test-osmiatest  12m     35m
       harness-short-fixed           1      test-osmiatest  1s      35m
+      harness-release               1      test-release    12m     30m
       conformance-release-a         1      test-release    12m     25m
       conformance-release-b         1      test-release    12m     25m
       conformance-osmiatest-a       1      test-osmiatest  12m     25m

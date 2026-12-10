@@ -102,6 +102,7 @@ func ofInvariant(invariant string) violationKind {
 // a defect, which the race detector checks in the other tests.
 func runDefectOf(t *testing.T, defect string, kind violationKind, size harness.Size, variant string) {
 	t.Helper()
+	harness.NeedProcesses(t)
 	if raceDetector {
 		t.Skip("the runs with a defect switch run in the test-only build without the race detector")
 	}
@@ -109,7 +110,7 @@ func runDefectOf(t *testing.T, defect string, kind violationKind, size harness.S
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^%s$' -seed=%s", seed, t.Name(), seed)
+	t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^%s$' -processes -seed=%s", seed, t.Name(), seed)
 	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: seed, Root: t.TempDir(), Size: size, Defects: []string{defect}, Variant: variant, Enough: func(res *harness.Result) bool {
 		return slices.ContainsFunc(res.Violations, kind.is)
 	}})

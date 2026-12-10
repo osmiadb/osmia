@@ -23,6 +23,7 @@ const stopSeed harness.Seed = 20261130
 // violation that the checkers found.
 func runLives(t *testing.T, lives []harness.Life) *harness.Result {
 	t.Helper()
+	harness.NeedProcesses(t)
 	res, err := harness.RunProcess(t.Context(), harness.ProcessConfig{Seed: stopSeed, Root: keepRoot(), Lives: lives})
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +139,7 @@ func TestStopCheckDoesNotStopOnATornTail(t *testing.T) {
 // where the DB stops, and a life that stops without such a fault. It keeps
 // the run with the output of each life.
 func TestRunProcessReportsAStopThatTheFaultsDoNotExplain(t *testing.T) {
+	harness.NeedProcesses(t)
 	root := t.TempDir()
 	res, err := harness.RunProcess(t.Context(), harness.ProcessConfig{Seed: stopSeed, Root: root, Lives: []harness.Life{
 		{Load: true, Want: "write_failed"},

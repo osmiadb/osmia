@@ -141,33 +141,6 @@ func TestSeedSelection(t *testing.T) {
 	})
 }
 
-// TestTheShortRunPartsTakeEachFixedSeedOnce checks that the parts k/n of
-// the fixed seeds, for k from 0 to n-1, take each fixed seed once, and that
-// -short-part refuses a part that is not k/n with 0 <= k < n.
-func TestTheShortRunPartsTakeEachFixedSeedOnce(t *testing.T) {
-	fixed := harness.FixedSeeds()
-	for n := 1; n <= len(fixed)+1; n++ {
-		var all []harness.Seed
-		for k := range n {
-			part, err := shortRunPart(fixed, fmt.Sprintf("%d/%d", k, n))
-			if err != nil {
-				t.Fatalf("the part %d/%d: %v", k, n, err)
-			}
-			all = append(all, part...)
-		}
-		slices.Sort(all)
-		want := slices.Sorted(slices.Values(fixed))
-		if !slices.Equal(all, want) {
-			t.Errorf("the parts of %d take the seeds %v, want each fixed seed once: %v", n, all, want)
-		}
-	}
-	for _, part := range []string{"", "2/2", "-1/2", "0/0", "1", "a/b", "0/2x", "01/2"} {
-		if _, err := shortRunPart(fixed, part); err == nil {
-			t.Errorf("the part %q was taken, want an error", part)
-		}
-	}
-}
-
 func TestCompletionConfigAndReportMerge(t *testing.T) {
 	const drawnSeed harness.Seed = 777777
 	var calls int
@@ -284,75 +257,4 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 			t.Error("unknown fault name succeeded, want an error")
 		}
 	})
-}
-
-func TestShortRunPartReportsMergeToEveryFixedSeed(t *testing.T) {
-	fixed := harness.FixedSeeds()
-	write := func(t *testing.T, dir, name, part string, seeds []harness.Seed, scene string) {
-		t.Helper()
-		err := writeShortPartReport(filepath.Join(dir, name), part, seeds, harness.Scenes{scene + "_server": 1}, harness.Scenes{scene: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	partSeeds := func(t *testing.T, part string) []harness.Seed {
-		t.Helper()
-		seeds, err := shortRunPart(fixed, part)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return seeds
-	}
-
-	dir := t.TempDir()
-	write(t, dir, "part-0.json", "0/2", partSeeds(t, "0/2"), "a")
-	write(t, dir, "part-1.json", "1/2", partSeeds(t, "1/2"), "b")
-	servers, all, parts, err := mergeShortPartReports(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if parts != 2 || servers["a_server"] != 1 || servers["b_server"] != 1 || all["a"] != 1 || all["b"] != 1 {
-		t.Errorf("the merge = (%v, %v, %d), want the scenes of both parts of 2", servers, all, parts)
-	}
-
-	if err := writeShortPartReport(filepath.Join(t.TempDir(), "r.json"), "", fixed, harness.Scenes{}, harness.Scenes{}); err == nil {
-		t.Error("a report without -short-part was written, want an error")
-	}
-	for _, tc := range []struct {
-		name  string
-		write func(t *testing.T, dir string)
-	}{
-		{"no report", func(t *testing.T, dir string) {}},
-		{"a missing part", func(t *testing.T, dir string) {
-			write(t, dir, "part-0.json", "0/2", partSeeds(t, "0/2"), "a")
-		}},
-		{"a part twice", func(t *testing.T, dir string) {
-			write(t, dir, "part-0.json", "0/2", partSeeds(t, "0/2"), "a")
-			write(t, dir, "part-0-again.json", "0/2", partSeeds(t, "0/2"), "a")
-		}},
-		{"parts of two splits", func(t *testing.T, dir string) {
-			write(t, dir, "part-0.json", "0/2", partSeeds(t, "0/2"), "a")
-			write(t, dir, "part-1.json", "1/3", partSeeds(t, "1/3"), "b")
-		}},
-		{"other seeds than the fixed seeds of the part", func(t *testing.T, dir string) {
-			write(t, dir, "part-0.json", "0/2", partSeeds(t, "1/2"), "a")
-			write(t, dir, "part-1.json", "1/2", partSeeds(t, "1/2"), "b")
-		}},
-		{"not a part", func(t *testing.T, dir string) {
-			write(t, dir, "part-0.json", "2/2", partSeeds(t, "0/2"), "a")
-		}},
-		{"an unknown field", func(t *testing.T, dir string) {
-			if err := os.WriteFile(filepath.Join(dir, "part-0.json"), []byte(`{"part":"0/1","other":1}`), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			tc.write(t, dir)
-			if _, _, _, err := mergeShortPartReports(dir); err == nil {
-				t.Error("the reports were merged, want an error")
-			}
-		})
-	}
 }

@@ -26,6 +26,12 @@ const (
 const (
 	// TestServiceAdvanceClockProcedure is the procedure name of the TestService's AdvanceClock RPC.
 	TestServiceAdvanceClockProcedure = "/osmia.v1.TestService/AdvanceClock"
+	// TestServiceFreezeClockProcedure is the procedure name of the TestService's FreezeClock RPC.
+	TestServiceFreezeClockProcedure = "/osmia.v1.TestService/FreezeClock"
+	// TestServiceUnfreezeClockProcedure is the procedure name of the TestService's UnfreezeClock RPC.
+	TestServiceUnfreezeClockProcedure = "/osmia.v1.TestService/UnfreezeClock"
+	// TestServiceGetClockProcedure is the procedure name of the TestService's GetClock RPC.
+	TestServiceGetClockProcedure = "/osmia.v1.TestService/GetClock"
 )
 
 var (
@@ -36,12 +42,39 @@ var (
 			Procedure:  TestServiceAdvanceClockProcedure,
 		}
 	})
+	testServiceFreezeClockSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_test_service_proto.Services().ByName("TestService").Methods().ByName("FreezeClock"),
+			Procedure:  TestServiceFreezeClockProcedure,
+		}
+	})
+	testServiceUnfreezeClockSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_test_service_proto.Services().ByName("TestService").Methods().ByName("UnfreezeClock"),
+			Procedure:  TestServiceUnfreezeClockProcedure,
+		}
+	})
+	testServiceGetClockSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_test_service_proto.Services().ByName("TestService").Methods().ByName("GetClock"),
+			Procedure:  TestServiceGetClockProcedure,
+		}
+	})
 )
 
 // TestServiceClient is a client for the osmia.v1.TestService service.
 type TestServiceClient interface {
 	// Advances the virtual clock by the given duration.
 	AdvanceClock(context.Context, *v1.AdvanceClockRequest) (*v1.AdvanceClockResponse, error)
+	// Stops the virtual clock at its current time.
+	FreezeClock(context.Context, *v1.FreezeClockRequest) (*v1.FreezeClockResponse, error)
+	// Makes a stopped virtual clock run again from the time at which it stands.
+	UnfreezeClock(context.Context, *v1.UnfreezeClockRequest) (*v1.UnfreezeClockResponse, error)
+	// Reads the virtual clock without moving it.
+	GetClock(context.Context, *v1.GetClockRequest) (*v1.GetClockResponse, error)
 }
 
 // NewTestServiceClient constructs a client for the osmia.v1.TestService service. Multiple service
@@ -54,6 +87,12 @@ func NewTestServiceClient(client *connect.Client) TestServiceClient {
 type TestServiceHandler interface {
 	// Advances the virtual clock by the given duration.
 	AdvanceClock(context.Context, *v1.AdvanceClockRequest) (*v1.AdvanceClockResponse, error)
+	// Stops the virtual clock at its current time.
+	FreezeClock(context.Context, *v1.FreezeClockRequest) (*v1.FreezeClockResponse, error)
+	// Makes a stopped virtual clock run again from the time at which it stands.
+	UnfreezeClock(context.Context, *v1.UnfreezeClockRequest) (*v1.UnfreezeClockResponse, error)
+	// Reads the virtual clock without moving it.
+	GetClock(context.Context, *v1.GetClockRequest) (*v1.GetClockResponse, error)
 }
 
 // RegisterTestServiceHandler registers svc as the osmia.v1.TestService implementation on server.
@@ -61,6 +100,9 @@ func RegisterTestServiceHandler(server *connect.Server, svc TestServiceHandler) 
 	adapter := testServiceHandler{svc: svc}
 	server.Register(
 		connect.Method{Spec: testServiceAdvanceClockSpec(), Handler: adapter.advanceClock},
+		connect.Method{Spec: testServiceFreezeClockSpec(), Handler: adapter.freezeClock},
+		connect.Method{Spec: testServiceUnfreezeClockSpec(), Handler: adapter.unfreezeClock},
+		connect.Method{Spec: testServiceGetClockSpec(), Handler: adapter.getClock},
 	)
 }
 
@@ -69,6 +111,18 @@ type UnimplementedTestServiceHandler struct{}
 
 func (UnimplementedTestServiceHandler) AdvanceClock(context.Context, *v1.AdvanceClockRequest) (*v1.AdvanceClockResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.TestService.AdvanceClock is not implemented")
+}
+
+func (UnimplementedTestServiceHandler) FreezeClock(context.Context, *v1.FreezeClockRequest) (*v1.FreezeClockResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.TestService.FreezeClock is not implemented")
+}
+
+func (UnimplementedTestServiceHandler) UnfreezeClock(context.Context, *v1.UnfreezeClockRequest) (*v1.UnfreezeClockResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.TestService.UnfreezeClock is not implemented")
+}
+
+func (UnimplementedTestServiceHandler) GetClock(context.Context, *v1.GetClockRequest) (*v1.GetClockResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.TestService.GetClock is not implemented")
 }
 
 type testServiceClient struct {
@@ -83,6 +137,30 @@ func (c *testServiceClient) AdvanceClock(ctx context.Context, req *v1.AdvanceClo
 	return &res, nil
 }
 
+func (c *testServiceClient) FreezeClock(ctx context.Context, req *v1.FreezeClockRequest) (*v1.FreezeClockResponse, error) {
+	var res v1.FreezeClockResponse
+	if err := c.client.CallUnary(ctx, testServiceFreezeClockSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *testServiceClient) UnfreezeClock(ctx context.Context, req *v1.UnfreezeClockRequest) (*v1.UnfreezeClockResponse, error) {
+	var res v1.UnfreezeClockResponse
+	if err := c.client.CallUnary(ctx, testServiceUnfreezeClockSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *testServiceClient) GetClock(ctx context.Context, req *v1.GetClockRequest) (*v1.GetClockResponse, error) {
+	var res v1.GetClockResponse
+	if err := c.client.CallUnary(ctx, testServiceGetClockSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 type testServiceHandler struct{ svc TestServiceHandler }
 
 func (h testServiceHandler) advanceClock(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
@@ -91,6 +169,42 @@ func (h testServiceHandler) advanceClock(ctx context.Context, _ connect.Spec, st
 		return err
 	}
 	res, err := h.svc.AdvanceClock(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h testServiceHandler) freezeClock(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.FreezeClockRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.FreezeClock(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h testServiceHandler) unfreezeClock(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.UnfreezeClockRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.UnfreezeClock(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h testServiceHandler) getClock(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetClockRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetClock(ctx, &req)
 	if err != nil {
 		return err
 	}

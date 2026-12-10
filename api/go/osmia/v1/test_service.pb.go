@@ -69,7 +69,8 @@ func (x *AdvanceClockRequest) GetDelta() *durationpb.Duration {
 
 type AdvanceClockResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Now           *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=now,proto3" json:"now,omitempty"` // The virtual time after the clock advanced.
+	Now           *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=now,proto3" json:"now,omitempty"`        // The virtual time after the clock advanced.
+	Frozen        bool                   `protobuf:"varint,2,opt,name=frozen,proto3" json:"frozen,omitempty"` // Whether the virtual clock is stopped.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -111,17 +112,304 @@ func (x *AdvanceClockResponse) GetNow() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *AdvanceClockResponse) GetFrozen() bool {
+	if x != nil {
+		return x.Frozen
+	}
+	return false
+}
+
+type FreezeClockRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FreezeClockRequest) Reset() {
+	*x = FreezeClockRequest{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FreezeClockRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FreezeClockRequest) ProtoMessage() {}
+
+func (x *FreezeClockRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FreezeClockRequest.ProtoReflect.Descriptor instead.
+func (*FreezeClockRequest) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{2}
+}
+
+type FreezeClockResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Now           *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=now,proto3" json:"now,omitempty"`        // The virtual time at which the clock stands.
+	Frozen        bool                   `protobuf:"varint,2,opt,name=frozen,proto3" json:"frozen,omitempty"` // Whether the virtual clock is stopped: true.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FreezeClockResponse) Reset() {
+	*x = FreezeClockResponse{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FreezeClockResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FreezeClockResponse) ProtoMessage() {}
+
+func (x *FreezeClockResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FreezeClockResponse.ProtoReflect.Descriptor instead.
+func (*FreezeClockResponse) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *FreezeClockResponse) GetNow() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Now
+	}
+	return nil
+}
+
+func (x *FreezeClockResponse) GetFrozen() bool {
+	if x != nil {
+		return x.Frozen
+	}
+	return false
+}
+
+type UnfreezeClockRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnfreezeClockRequest) Reset() {
+	*x = UnfreezeClockRequest{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnfreezeClockRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnfreezeClockRequest) ProtoMessage() {}
+
+func (x *UnfreezeClockRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnfreezeClockRequest.ProtoReflect.Descriptor instead.
+func (*UnfreezeClockRequest) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{4}
+}
+
+type UnfreezeClockResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Now           *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=now,proto3" json:"now,omitempty"`        // The virtual time from which the clock runs.
+	Frozen        bool                   `protobuf:"varint,2,opt,name=frozen,proto3" json:"frozen,omitempty"` // Whether the virtual clock is stopped: false.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnfreezeClockResponse) Reset() {
+	*x = UnfreezeClockResponse{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnfreezeClockResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnfreezeClockResponse) ProtoMessage() {}
+
+func (x *UnfreezeClockResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnfreezeClockResponse.ProtoReflect.Descriptor instead.
+func (*UnfreezeClockResponse) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *UnfreezeClockResponse) GetNow() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Now
+	}
+	return nil
+}
+
+func (x *UnfreezeClockResponse) GetFrozen() bool {
+	if x != nil {
+		return x.Frozen
+	}
+	return false
+}
+
+type GetClockRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetClockRequest) Reset() {
+	*x = GetClockRequest{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetClockRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetClockRequest) ProtoMessage() {}
+
+func (x *GetClockRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetClockRequest.ProtoReflect.Descriptor instead.
+func (*GetClockRequest) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{6}
+}
+
+type GetClockResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Now           *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=now,proto3" json:"now,omitempty"`        // The virtual time.
+	Frozen        bool                   `protobuf:"varint,2,opt,name=frozen,proto3" json:"frozen,omitempty"` // Whether the virtual clock is stopped.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetClockResponse) Reset() {
+	*x = GetClockResponse{}
+	mi := &file_osmia_v1_test_service_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetClockResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetClockResponse) ProtoMessage() {}
+
+func (x *GetClockResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_test_service_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetClockResponse.ProtoReflect.Descriptor instead.
+func (*GetClockResponse) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_test_service_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *GetClockResponse) GetNow() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Now
+	}
+	return nil
+}
+
+func (x *GetClockResponse) GetFrozen() bool {
+	if x != nil {
+		return x.Frozen
+	}
+	return false
+}
+
 var File_osmia_v1_test_service_proto protoreflect.FileDescriptor
 
 const file_osmia_v1_test_service_proto_rawDesc = "" +
 	"\n" +
 	"\x1bosmia/v1/test_service.proto\x12\bosmia.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"F\n" +
 	"\x13AdvanceClockRequest\x12/\n" +
-	"\x05delta\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\x05delta\"D\n" +
+	"\x05delta\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\x05delta\"\\\n" +
 	"\x14AdvanceClockResponse\x12,\n" +
-	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now2\\\n" +
+	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\x12\x16\n" +
+	"\x06frozen\x18\x02 \x01(\bR\x06frozen\"\x14\n" +
+	"\x12FreezeClockRequest\"[\n" +
+	"\x13FreezeClockResponse\x12,\n" +
+	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\x12\x16\n" +
+	"\x06frozen\x18\x02 \x01(\bR\x06frozen\"\x16\n" +
+	"\x14UnfreezeClockRequest\"]\n" +
+	"\x15UnfreezeClockResponse\x12,\n" +
+	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\x12\x16\n" +
+	"\x06frozen\x18\x02 \x01(\bR\x06frozen\"\x11\n" +
+	"\x0fGetClockRequest\"X\n" +
+	"\x10GetClockResponse\x12,\n" +
+	"\x03now\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x03now\x12\x16\n" +
+	"\x06frozen\x18\x02 \x01(\bR\x06frozen2\xbd\x02\n" +
 	"\vTestService\x12M\n" +
-	"\fAdvanceClock\x12\x1d.osmia.v1.AdvanceClockRequest\x1a\x1e.osmia.v1.AdvanceClockResponseB\x93\x01\n" +
+	"\fAdvanceClock\x12\x1d.osmia.v1.AdvanceClockRequest\x1a\x1e.osmia.v1.AdvanceClockResponse\x12J\n" +
+	"\vFreezeClock\x12\x1c.osmia.v1.FreezeClockRequest\x1a\x1d.osmia.v1.FreezeClockResponse\x12P\n" +
+	"\rUnfreezeClock\x12\x1e.osmia.v1.UnfreezeClockRequest\x1a\x1f.osmia.v1.UnfreezeClockResponse\x12A\n" +
+	"\bGetClock\x12\x19.osmia.v1.GetClockRequest\x1a\x1a.osmia.v1.GetClockResponseB\x93\x01\n" +
 	"\fcom.osmia.v1B\x10TestServiceProtoP\x01Z0github.com/osmiadb/osmia/api/go/osmia/v1;osmiav1\xa2\x02\x03OXX\xaa\x02\bOsmia.V1\xca\x02\bOsmia\\V1\xe2\x02\x14Osmia\\V1\\GPBMetadata\xea\x02\tOsmia::V1b\x06proto3"
 
 var (
@@ -136,23 +424,38 @@ func file_osmia_v1_test_service_proto_rawDescGZIP() []byte {
 	return file_osmia_v1_test_service_proto_rawDescData
 }
 
-var file_osmia_v1_test_service_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_osmia_v1_test_service_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_osmia_v1_test_service_proto_goTypes = []any{
 	(*AdvanceClockRequest)(nil),   // 0: osmia.v1.AdvanceClockRequest
 	(*AdvanceClockResponse)(nil),  // 1: osmia.v1.AdvanceClockResponse
-	(*durationpb.Duration)(nil),   // 2: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil), // 3: google.protobuf.Timestamp
+	(*FreezeClockRequest)(nil),    // 2: osmia.v1.FreezeClockRequest
+	(*FreezeClockResponse)(nil),   // 3: osmia.v1.FreezeClockResponse
+	(*UnfreezeClockRequest)(nil),  // 4: osmia.v1.UnfreezeClockRequest
+	(*UnfreezeClockResponse)(nil), // 5: osmia.v1.UnfreezeClockResponse
+	(*GetClockRequest)(nil),       // 6: osmia.v1.GetClockRequest
+	(*GetClockResponse)(nil),      // 7: osmia.v1.GetClockResponse
+	(*durationpb.Duration)(nil),   // 8: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil), // 9: google.protobuf.Timestamp
 }
 var file_osmia_v1_test_service_proto_depIdxs = []int32{
-	2, // 0: osmia.v1.AdvanceClockRequest.delta:type_name -> google.protobuf.Duration
-	3, // 1: osmia.v1.AdvanceClockResponse.now:type_name -> google.protobuf.Timestamp
-	0, // 2: osmia.v1.TestService.AdvanceClock:input_type -> osmia.v1.AdvanceClockRequest
-	1, // 3: osmia.v1.TestService.AdvanceClock:output_type -> osmia.v1.AdvanceClockResponse
-	3, // [3:4] is the sub-list for method output_type
-	2, // [2:3] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	8, // 0: osmia.v1.AdvanceClockRequest.delta:type_name -> google.protobuf.Duration
+	9, // 1: osmia.v1.AdvanceClockResponse.now:type_name -> google.protobuf.Timestamp
+	9, // 2: osmia.v1.FreezeClockResponse.now:type_name -> google.protobuf.Timestamp
+	9, // 3: osmia.v1.UnfreezeClockResponse.now:type_name -> google.protobuf.Timestamp
+	9, // 4: osmia.v1.GetClockResponse.now:type_name -> google.protobuf.Timestamp
+	0, // 5: osmia.v1.TestService.AdvanceClock:input_type -> osmia.v1.AdvanceClockRequest
+	2, // 6: osmia.v1.TestService.FreezeClock:input_type -> osmia.v1.FreezeClockRequest
+	4, // 7: osmia.v1.TestService.UnfreezeClock:input_type -> osmia.v1.UnfreezeClockRequest
+	6, // 8: osmia.v1.TestService.GetClock:input_type -> osmia.v1.GetClockRequest
+	1, // 9: osmia.v1.TestService.AdvanceClock:output_type -> osmia.v1.AdvanceClockResponse
+	3, // 10: osmia.v1.TestService.FreezeClock:output_type -> osmia.v1.FreezeClockResponse
+	5, // 11: osmia.v1.TestService.UnfreezeClock:output_type -> osmia.v1.UnfreezeClockResponse
+	7, // 12: osmia.v1.TestService.GetClock:output_type -> osmia.v1.GetClockResponse
+	9, // [9:13] is the sub-list for method output_type
+	5, // [5:9] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_osmia_v1_test_service_proto_init() }
@@ -166,7 +469,7 @@ func file_osmia_v1_test_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_osmia_v1_test_service_proto_rawDesc), len(file_osmia_v1_test_service_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

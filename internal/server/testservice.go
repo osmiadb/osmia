@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -46,7 +47,7 @@ func newTestService(d Deps) *testService {
 // after the response sees them.
 func (s *testService) AdvanceClock(ctx context.Context, req *osmiav1.AdvanceClockRequest) (*osmiav1.AdvanceClockResponse, error) {
 	if s.clock == nil {
-		return nil, dberr.New(reasons.InvalidState, "the virtual clock cannot advance, because the server did not start with --in-memory")
+		return nil, notInMemory("advance")
 	}
 	// A request without delta asks for an advance by 0.
 	delta := req.GetDelta()
@@ -57,15 +58,62 @@ func (s *testService) AdvanceClock(ctx context.Context, req *osmiav1.AdvanceCloc
 	if delta != nil && !proto.Equal(durationpb.New(d), delta) {
 		return nil, dberr.New(reasons.InvalidValue, "the field delta of AdvanceClockRequest is larger than the virtual clock can advance by")
 	}
-	now, err := s.clock.Advance(d)
+	r, err := s.clock.Advance(d)
 	if err != nil {
-		//msgcheck:allow the error of the virtual clock names only durations
+		//msgcheck:allow the error of the virtual clock names only durations and the last time of a timestamp
 		return nil, dberr.New(reasons.InvalidValue, err.Error())
 	}
-	if t := s.transitions.Load(); t != nil {
-		if err := (*t).AdvanceTransitions(ctx, now); err != nil {
-			return nil, err
-		}
+	if err := s.transition(ctx, r.Now); err != nil {
+		return nil, err
 	}
-	return &osmiav1.AdvanceClockResponse{Now: timestamppb.New(now)}, nil
+	return &osmiav1.AdvanceClockResponse{Now: timestamppb.New(r.Now), Frozen: r.Frozen}, nil
+}
+
+// FreezeClock stops the virtual clock at its time. Then it runs the changes
+// of the state that the time made up to that time, so that a request after
+// the response sees them, and no later change runs while the clock stands.
+func (s *testService) FreezeClock(ctx context.Context, _ *osmiav1.FreezeClockRequest) (*osmiav1.FreezeClockResponse, error) {
+	if s.clock == nil {
+		return nil, notInMemory("freeze")
+	}
+	r := s.clock.Freeze()
+	if err := s.transition(ctx, r.Now); err != nil {
+		return nil, err
+	}
+	return &osmiav1.FreezeClockResponse{Now: timestamppb.New(r.Now), Frozen: r.Frozen}, nil
+}
+
+// UnfreezeClock makes the virtual clock run again from the time at which it
+// stands.
+func (s *testService) UnfreezeClock(_ context.Context, _ *osmiav1.UnfreezeClockRequest) (*osmiav1.UnfreezeClockResponse, error) {
+	if s.clock == nil {
+		return nil, notInMemory("unfreeze")
+	}
+	r := s.clock.Unfreeze()
+	return &osmiav1.UnfreezeClockResponse{Now: timestamppb.New(r.Now), Frozen: r.Frozen}, nil
+}
+
+// GetClock reads the virtual clock. It runs no change of the state.
+func (s *testService) GetClock(_ context.Context, _ *osmiav1.GetClockRequest) (*osmiav1.GetClockResponse, error) {
+	if s.clock == nil {
+		return nil, notInMemory("be read")
+	}
+	r := s.clock.Read()
+	return &osmiav1.GetClockResponse{Now: timestamppb.New(r.Now), Frozen: r.Frozen}, nil
+}
+
+// notInMemory is the error of a request of the virtual clock to a server
+// that did not start with --in-memory. what is the verb of the request.
+func notInMemory(what string) error {
+	return dberr.New(reasons.InvalidState, fmt.Sprintf("the virtual clock cannot %s, because the server did not start with --in-memory", what))
+}
+
+// transition runs the changes of the state that the time made up to now,
+// once the node leads.
+func (s *testService) transition(ctx context.Context, now time.Time) error {
+	t := s.transitions.Load()
+	if t == nil {
+		return nil
+	}
+	return (*t).AdvanceTransitions(ctx, now)
 }

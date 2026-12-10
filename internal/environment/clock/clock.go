@@ -5,6 +5,7 @@
 package clock
 
 import (
+	"container/heap"
 	"fmt"
 	"math"
 	"sync"
@@ -25,41 +26,273 @@ type Real struct{}
 // Now returns the current time of the operating system.
 func (Real) Now() time.Time { return testport.OSClock(time.Now()) }
 
-// Virtual is a clock that a test can advance. Its time is the time of a base
-// clock plus the total of the advances. It starts at the time of the base
-// clock, and moves with it. It can only move forward.
+// Virtual is a clock that a test can advance, freeze, and unfreeze. It
+// starts at the time of a base clock, and runs with it: its time is the time
+// of the base clock plus the total of the advances. A frozen Virtual stands
+// at the time at which it froze, and moves only when a test advances it. An
+// unfrozen Virtual runs again from the time at which it stood, so the time
+// for which it stood frozen does not count, and its time no longer follows
+// the wall clock of the base clock. No operation moves it back.
+//
+// The times of a Virtual hold no monotonic clock reading, so that times of
+// a Virtual compare by their wall clock.
+//
+// A Virtual makes its own timers, which fire when its time reaches their
+// deadline: at an advance, or, while it runs on Real, once the time of the
+// operating system passed. A frozen Virtual fires its timers only at an
+// advance. A Virtual starts no goroutine: a timer of the operating system
+// calls it back when the first deadline comes, so a Virtual that a test
+// drops needs no close.
 type Virtual struct {
 	base Clock
+	// osTimers is whether a timer of the operating system wakes the
+	// timers of the Virtual while it runs. It is true when the base clock
+	// is Real, the only base that moves with the time of the operating
+	// system.
+	osTimers bool
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// advance is the total of the advances.
 	advance time.Duration
+	run     runMode
+	// at is the time at which the Virtual stands while it is frozen. Once
+	// it resumed, it is the time at which it ran again, when the base clock
+	// read since.
+	at, since time.Time
+	// timers holds the timers that did not fire and were not stopped, with
+	// the first deadline first.
+	timers timerHeap
+	// host is the timer of the operating system that wakes the Virtual at
+	// the first deadline of timers. It is nil until a timer needs it.
+	host *time.Timer
 }
 
-// NewVirtual returns a Virtual that starts at the time of base.
-func NewVirtual(base Clock) *Virtual { return &Virtual{base: base} }
+// runMode is how a Virtual reads its time.
+type runMode uint8
 
-// Now returns the time of the base clock plus the total of the advances.
-func (v *Virtual) Now() time.Time {
+const (
+	// following reads the time of the base clock plus the total of the
+	// advances.
+	following runMode = iota
+	// frozen reads at.
+	frozen
+	// resumed reads at plus the time that the base clock moved since since.
+	resumed
+)
+
+// NewVirtual returns a Virtual that starts at the time of base.
+func NewVirtual(base Clock) *Virtual {
+	_, onOS := base.(Real)
+	return &Virtual{base: base, osTimers: onOS}
+}
+
+// Reading is the time of a Virtual, and whether it was frozen, at one
+// instant.
+type Reading struct {
+	Now    time.Time
+	Frozen bool
+}
+
+// Now returns the time of the Virtual.
+func (v *Virtual) Now() time.Time { return v.Read().Now }
+
+// Read returns the time of the Virtual, and whether it is frozen.
+func (v *Virtual) Read() Reading {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.base.Now().Add(v.advance)
+	return v.readingLocked()
 }
 
 // maxAdvance is the largest total of the advances of a Virtual.
 const maxAdvance = time.Duration(math.MaxInt64)
 
-// Advance moves the clock forward by d, and returns the time after the move.
-// It fails, and does not move the clock, when d is not positive, or when the
-// total of the advances would pass maxAdvance.
-func (v *Virtual) Advance(d time.Duration) (time.Time, error) {
+// maxTime is the last time of a timestamp.
+var maxTime = time.Date(9999, time.December, 31, 23, 59, 59, 999_999_999, time.UTC)
+
+// Advance moves the clock forward by d, fires each timer whose deadline it
+// passed, and returns the time after the move. A frozen clock stays frozen.
+// It fails, and does not move the clock, when d is not positive, when the
+// total of the advances would pass maxAdvance, or when the time after the
+// move would be after the last time of a timestamp.
+func (v *Virtual) Advance(d time.Duration) (Reading, error) {
 	if d <= 0 {
-		return time.Time{}, fmt.Errorf("the virtual clock moves only forward, and cannot advance by %s", d)
+		return Reading{}, fmt.Errorf("the virtual clock moves only forward, and cannot advance by %s", d)
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if d > maxAdvance-v.advance {
-		return time.Time{}, fmt.Errorf("the virtual clock cannot advance by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", d, maxAdvance, v.advance)
+		return Reading{}, fmt.Errorf("the virtual clock cannot advance by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", d, maxAdvance, v.advance)
+	}
+	if v.now().Add(d).After(maxTime) {
+		return Reading{}, fmt.Errorf("the virtual clock cannot advance by %s; the time after the advance would pass %s, the last time of a timestamp", d, maxTime.Format(time.RFC3339Nano))
 	}
 	v.advance += d
-	return v.base.Now().Add(v.advance), nil
+	if v.run != following {
+		v.at = v.at.Add(d)
+	}
+	r := v.readingLocked()
+	v.fireLocked(r.Now)
+	v.armLocked(r.Now)
+	return r, nil
+}
+
+// Freeze stops the clock at its time, fires each timer whose deadline came,
+// and returns the time at which the clock stands. A frozen clock stays at
+// its time.
+func (v *Virtual) Freeze() Reading {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.run != frozen {
+		v.at, v.run = v.now(), frozen
+		v.fireLocked(v.at)
+		v.armLocked(v.at)
+	}
+	return v.readingLocked()
+}
+
+// Unfreeze makes a frozen clock run again from the time at which it stands,
+// and returns that time. A clock that runs keeps running.
+func (v *Virtual) Unfreeze() Reading {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.run != frozen {
+		return v.readingLocked()
+	}
+	v.since, v.run = v.base.Now(), resumed
+	v.armLocked(v.at)
+	return Reading{Now: v.at}
+}
+
+// readingLocked returns the reading of v. The caller holds mu.
+func (v *Virtual) readingLocked() Reading {
+	return Reading{Now: v.now(), Frozen: v.run == frozen}
+}
+
+// now returns the time of v. The caller holds mu. The time that the base
+// clock moved since the Virtual resumed is measured on the monotonic clock
+// reading of the base clock when it has one, so a jump of the wall clock of
+// the operating system does not move a resumed Virtual.
+func (v *Virtual) now() time.Time {
+	switch v.run {
+	case frozen:
+		return v.at
+	case resumed:
+		return wall(v.at.Add(v.base.Now().Sub(v.since)))
+	case following:
+	}
+	return wall(v.base.Now().Add(v.advance))
+}
+
+// wall returns t without its monotonic clock reading.
+func wall(t time.Time) time.Time { return t.Round(0) }
+
+// NewTimer returns a timer that fires once the time of v passed d. A timer
+// whose d is not positive has fired.
+func (v *Virtual) NewTimer(d time.Duration) Timer {
+	tm := &virtualTimer{v: v, c: make(chan time.Time, 1), index: -1}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now := v.now()
+	if d <= 0 {
+		tm.c <- now
+		return tm
+	}
+	tm.deadline = now.Add(d)
+	heap.Push(&v.timers, tm)
+	v.armLocked(now)
+	return tm
+}
+
+// fireLocked fires each timer whose deadline is at now or before it. The
+// caller holds mu.
+func (v *Virtual) fireLocked(now time.Time) {
+	for len(v.timers) > 0 && !v.timers[0].deadline.After(now) {
+		tm := heap.Pop(&v.timers).(*virtualTimer)
+		tm.c <- now
+	}
+}
+
+// armLocked sets the timer of the operating system to the first deadline of
+// the timers of v, now being the time of v, or stops it when no timer of v
+// waits for the time of the operating system. The caller holds mu.
+func (v *Virtual) armLocked(now time.Time) {
+	if !v.osTimers || v.run == frozen || len(v.timers) == 0 {
+		if v.host != nil {
+			v.host.Stop()
+		}
+		return
+	}
+	d := v.timers[0].deadline.Sub(now)
+	if v.host == nil {
+		v.host = afterOS(d, v.wake)
+		return
+	}
+	v.host.Reset(d)
+}
+
+// wake runs when the timer of the operating system fires. It fires the
+// timers whose deadline came, and sets the timer of the operating system to
+// the next deadline. A call that a Freeze, an advance, or a Stop overtook
+// compares the deadlines with the time of v as it is now, so it fires no
+// timer early, and no timer twice.
+func (v *Virtual) wake() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now := v.now()
+	v.fireLocked(now)
+	v.armLocked(now)
+}
+
+// virtualTimer is a timer of a Virtual.
+type virtualTimer struct {
+	v        *Virtual
+	deadline time.Time
+	c        chan time.Time
+	// index is the place of the timer in the timers of v, or -1 when the
+	// timer fired or stopped. v.mu guards it.
+	index int
+}
+
+func (tm *virtualTimer) C() <-chan time.Time { return tm.c }
+
+func (tm *virtualTimer) Stop() bool {
+	v := tm.v
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if tm.index < 0 {
+		return false
+	}
+	first := tm.index == 0
+	heap.Remove(&v.timers, tm.index)
+	if first {
+		v.armLocked(v.now())
+	}
+	return true
+}
+
+// timerHeap is a heap of timers with the first deadline first.
+type timerHeap []*virtualTimer
+
+func (h timerHeap) Len() int { return len(h) }
+
+func (h timerHeap) Less(i, j int) bool { return h[i].deadline.Before(h[j].deadline) }
+
+func (h timerHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+
+func (h *timerHeap) Push(x any) {
+	tm := x.(*virtualTimer)
+	tm.index = len(*h)
+	*h = append(*h, tm)
+}
+
+func (h *timerHeap) Pop() any {
+	old := *h
+	tm := old[len(old)-1]
+	old[len(old)-1] = nil
+	tm.index = -1
+	*h = old[:len(old)-1]
+	return tm
 }

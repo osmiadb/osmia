@@ -49,3 +49,42 @@ func TestAdvanceClockRunsTheTransitionsOfTheNode(t *testing.T) {
 		t.Errorf("AdvanceClock with failed transitions = %v, want %v", err, rec.err)
 	}
 }
+
+// FreezeClock runs the transitions of the node at the time at which the
+// clock stands, before it answers, and fails with their error. GetClock and
+// UnfreezeClock run none. Each response says whether the clock is frozen.
+func TestFreezeClockRunsTheTransitionsAtTheTimeAtWhichTheClockStands(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	s := newTestService(Deps{Clock: clk})
+	rec := &recordedTransitions{}
+	var tr transitioner = rec
+	s.transitions.Store(&tr)
+	frozen, err := s.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{})
+	if err != nil {
+		t.Fatalf("FreezeClock: %v", err)
+	}
+	at := frozen.GetNow().AsTime()
+	if !frozen.GetFrozen() || len(rec.times) != 1 || !rec.times[0].Equal(at) {
+		t.Fatalf("FreezeClock = %v, and ran the transitions at %v, want frozen, and once at %v", frozen, rec.times, at)
+	}
+	got, err := s.GetClock(t.Context(), &osmiav1.GetClockRequest{})
+	if err != nil || !got.GetNow().AsTime().Equal(at) || !got.GetFrozen() {
+		t.Errorf("GetClock of a frozen clock = %v, %v, want %v and frozen", got, err, at)
+	}
+	adv, err := s.AdvanceClock(t.Context(), &osmiav1.AdvanceClockRequest{Delta: durationpb.New(time.Hour)})
+	if err != nil || !adv.GetNow().AsTime().Equal(at.Add(time.Hour)) || !adv.GetFrozen() {
+		t.Errorf("AdvanceClock of a frozen clock = %v, %v, want %v and frozen", adv, err, at.Add(time.Hour))
+	}
+	un, err := s.UnfreezeClock(t.Context(), &osmiav1.UnfreezeClockRequest{})
+	if err != nil || !un.GetNow().AsTime().Equal(at.Add(time.Hour)) || un.GetFrozen() {
+		t.Errorf("UnfreezeClock = %v, %v, want %v and not frozen", un, err, at.Add(time.Hour))
+	}
+	if len(rec.times) != 2 {
+		t.Errorf("the RPCs ran the transitions at %v, want once for FreezeClock and once for AdvanceClock", rec.times)
+	}
+	clk.Freeze()
+	rec.err = errors.New("the transitions failed")
+	if _, err := s.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{}); !errors.Is(err, rec.err) {
+		t.Errorf("FreezeClock with failed transitions = %v, want %v", err, rec.err)
+	}
+}

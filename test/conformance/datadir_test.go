@@ -103,21 +103,30 @@ func TestDataDirRefusesAFile(t *testing.T) {
 }
 
 // The test service works only on a server that started with --in-memory. A
-// server that keeps its data on the disk refuses its requests with
+// server that keeps its data on the disk refuses each of its requests with
 // INVALID_STATE.
 func TestTestServiceRefusesAServerWithoutInMemory(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
-		config: DiskOnly("TestService.AdvanceClock is refused only on a server without --in-memory"),
-		send:   NoTransactions("calls AdvanceClock only"),
+		config: DiskOnly("TestService is refused only on a server without --in-memory"),
+		send:   NoTransactions("calls TestService only"),
 		run: func(t *testing.T, c combination) {
 			s := startDiskServer(t, []string{"--data-dir", t.TempDir()}, nil)
 			cl := newClient(t, s, c.entryPoint)
+			var got []outcome
 			res, err := cl.test.AdvanceClock(t.Context(), &osmiav1.AdvanceClockRequest{Delta: durationpb.New(time.Hour)})
-			got := record(t, "AdvanceClock", res, err)
-			if got.code != connect.CodeFailedPrecondition || got.reason != "INVALID_STATE" || len(got.metadata) != 0 {
-				t.Errorf("AdvanceClock on a server without --in-memory = %+v, want FAILED_PRECONDITION with INVALID_STATE and no metadata", got)
+			got = append(got, record(t, "AdvanceClock", res, err))
+			fr, err := cl.test.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{})
+			got = append(got, record(t, "FreezeClock", fr, err))
+			un, err := cl.test.UnfreezeClock(t.Context(), &osmiav1.UnfreezeClockRequest{})
+			got = append(got, record(t, "UnfreezeClock", un, err))
+			rd, err := cl.test.GetClock(t.Context(), &osmiav1.GetClockRequest{})
+			got = append(got, record(t, "GetClock", rd, err))
+			for _, o := range got {
+				if o.code != connect.CodeFailedPrecondition || o.reason != "INVALID_STATE" || len(o.metadata) != 0 {
+					t.Errorf("%s on a server without --in-memory = %+v, want FAILED_PRECONDITION with INVALID_STATE and no metadata", o.method, o)
+				}
 			}
 		},
 	})

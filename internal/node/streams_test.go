@@ -309,11 +309,14 @@ func TestTheTimerDeletesTheExpiredEvents(t *testing.T) {
 }
 
 // A snapshot of a Data Shard after the time at which its next event expires
-// wakes the pass at once, without the timer.
+// wakes the pass at once, without the timer. The clock of the node jumps
+// past the expiry and makes no timers, as the clock of the operating system
+// that a test of the test-only build moves, so the timer of the pass does
+// not fire at the jump.
 func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		n := streamNode(t, clk, nil)
+		n := streamNode(t, struct{ clock.Clock }{clk}, nil)
 		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
@@ -635,11 +638,13 @@ func visibleOn(t *testing.T, n *Node, id catalog.ObjectID, tenant string, seq ui
 // A pass of the transitions makes the scheduled events whose visible_at came
 // visible on every Data Shard, and writes no entry before their time or once
 // they are visible. The time of the next transition of a shard is the time
-// of its next scheduled event, and a snapshot after it wakes the pass.
+// of its next scheduled event, and a snapshot after it wakes the pass. The
+// clock of the node jumps and makes no timers, as in
+// TestASnapshotAfterTheNextExpiryWakesThePass.
 func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		n := streamNode(t, clk, nil)
+		n := streamNode(t, struct{ clock.Clock }{clk}, nil)
 		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
 		id := createStream(t, n, "s", def)
 		due := clk.Now().Add(5 * time.Second)

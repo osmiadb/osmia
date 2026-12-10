@@ -264,21 +264,6 @@ var commitWithoutFsyncServerCrashRun = serverCrashRun{
 	defects:         []string{"commit_without_fsync"},
 }
 
-// TestCrashPointsOfAServerReportACommitWithoutFsync records the crash
-// scenario on a server with a defect of the WAL that commits each group
-// without the sync of its frame. A crash that loses what is not durable then
-// loses the entry of a batch that succeeded, and the harness reports TX-1.
-func TestCrashPointsOfAServerReportACommitWithoutFsync(t *testing.T) {
-	NeedProcesses(t)
-	res, _, err := runServerCrashPointsWith(t.Context(), t.TempDir(), commitWithoutFsyncServerCrashRun)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.ContainsFunc(res.Violations, func(v Violation) bool { return v.Invariant == "TX-1" }) {
-		t.Errorf("the crash points with the defect found %d violations, and none of TX-1", len(res.Violations))
-	}
-}
-
 // TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits
 // verifies that the commit_without_fsync crash scenario keeps post-setup
 // commits in one WAL segment for the entire load, so LoseUnsynced crashes

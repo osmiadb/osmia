@@ -122,8 +122,7 @@ jobs:
       # seconds, the tests that match HARNESS_A took 775, the other tests
       # that match HARNESS_B 559, the tests that match HARNESS_C 712, and the
       # other tests 754. TestCrashPointsOfAServer took 631 seconds with one
-      # CPU, and 100 with four. Move tests between harness-a, harness-b,
-      # harness-c, and harness-d when a part nears its deadline.
+      # CPU, and 100 with four.
       HARNESS_A: ^TestCrashPoints
       HARNESS_B: ^TestC
       HARNESS_C: ^TestR
@@ -184,9 +183,7 @@ jobs:
             # test/querygen, and units runs the rest. With tools in units, a
             # pass of units took 33m32s on a runner: tools took 1,673 seconds
             # of package time, and beside them the other packages took 5,168
-            # seconds, against 2,807 seconds and 13m45s without them. Move a
-            # package between units and units-storage when a part nears the
-            # deadline.
+            # seconds, against 2,807 seconds and 13m45s without them.
             units)
               packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/test/querygen$')
               stress 13m 25m -race -count=5 -tags osmiatest $packages ;;
@@ -268,8 +265,7 @@ jobs:
             # each build runs in four parts: ^Test[S-Z] is split in two, and
             # the tests ^Test[P-R], which took 27% of the time of the second
             # part with the race detector on 24 CPUs with -cpu 4, moved to
-            # the first. Move tests between the parts when a part nears the
-            # deadline.
+            # the first.
             conformance-race-release-a)
               stress 12m 35m -race -count=1 -run "$CONFORMANCE_RACE_A|^TestOutputCheckOfEveryTest\$" ./test/conformance ;;
             conformance-race-release-b)
@@ -321,7 +317,9 @@ jobs:
       # The job report reads this file. It has a line for each test that
       # failed: the name of the test, its package, and the number of its runs
       # that failed. A package that failed with no failed test, such as a
-      # package that did not build, has a line with "-" as the name.
+      # package that did not build or a test binary that ran past its
+      # deadline, has a line with "-" as the name. A test that was still
+      # running at the deadline did not fail, so the file does not name it.
       - name: Name the tests that failed
         if: failure()
         run: |
@@ -330,15 +328,6 @@ jobs:
             # The line of a test that failed. The line of a subtest starts
             # with spaces.
             /^--- FAIL: / { failures[$3]++; next }
-            # A test binary that timed out names the tests that were running.
-            /^\trunning tests:$/ { running = 1; next }
-            running && /^\t\t/ {
-              name = $1
-              sub(/\/.*/, "", name)
-              if (!(name in timedOut)) { timedOut[name] = 1; failures[name]++ }
-              next
-            }
-            { running = 0 }
             # The line that ends the output of a package. Each pass ends the
             # output of each of its packages, so the failures of a test in
             # all the passes add up.
@@ -349,7 +338,6 @@ jobs:
                 if (!named) total["-\t" $2]++
               }
               split("", failures)
-              split("", timedOut)
             }
             END { for (key in total) print key "\t" total[key] }
           ' "$RUNNER_TEMP/stress.txt" | sort > "$RUNNER_TEMP/failed-${{ matrix.part }}.tsv"
@@ -450,14 +438,6 @@ jobs:
           touch "$RUNNER_TEMP/stress.txt"
           awk '
             /^--- FAIL: / { failures[$3]++; next }
-            /^\trunning tests:$/ { running = 1; next }
-            running && /^\t\t/ {
-              name = $1
-              sub(/\/.*/, "", name)
-              if (!(name in timedOut)) { timedOut[name] = 1; failures[name]++ }
-              next
-            }
-            { running = 0 }
             /^(ok|FAIL) *\t/ {
               if ($1 == "FAIL") {
                 named = 0
@@ -465,7 +445,6 @@ jobs:
                 if (!named) total["-\t" $2]++
               }
               split("", failures)
-              split("", timedOut)
             }
             END { for (key in total) print key "\t" total[key] }
           ' "$RUNNER_TEMP/stress.txt" | sort > "$RUNNER_TEMP/failed-completion-$SHARD.tsv"
@@ -531,14 +510,6 @@ jobs:
           touch "$RUNNER_TEMP/stress.txt"
           awk '
             /^--- FAIL: / { failures[$3]++; next }
-            /^\trunning tests:$/ { running = 1; next }
-            running && /^\t\t/ {
-              name = $1
-              sub(/\/.*/, "", name)
-              if (!(name in timedOut)) { timedOut[name] = 1; failures[name]++ }
-              next
-            }
-            { running = 0 }
             /^(ok|FAIL) *\t/ {
               if ($1 == "FAIL") {
                 named = 0
@@ -546,7 +517,6 @@ jobs:
                 if (!named) total["-\t" $2]++
               }
               split("", failures)
-              split("", timedOut)
             }
             END { for (key in total) print key "\t" total[key] }
           ' "$RUNNER_TEMP/stress.txt" | sort > "$RUNNER_TEMP/failed-completion.tsv"
@@ -684,4 +654,6 @@ jobs:
           if [ -n "$milestones" ] && [ "$(wc -l <<< "$milestones")" -eq 1 ]; then
             milestone=(--milestone "$milestones")
           fi
-          gh issue create --title "$title" --body-file "$dir/issue" --label bug --label needs-decision "${milestone[@]}"
+          # A failure of the stress run needs a fix, not a decision, so the
+          # issue has the label accepted.
+          gh issue create --title "$title" --body-file "$dir/issue" --label bug --label accepted "${milestone[@]}"

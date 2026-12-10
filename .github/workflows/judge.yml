@@ -96,8 +96,7 @@ jobs:
     # two seeds, a part took from 275 to 925 seconds, and the median was
     # 515 seconds. The slowest runner took 3.4 times as long as the
     # fastest. In 16 parts, a part has three quarters of that work, so the
-    # slowest part takes about 12 minutes, well under -timeout 20m. When a
-    # part nears the timeout, add parts.
+    # slowest part takes about 12 minutes, well under -timeout 20m.
     strategy:
       fail-fast: false
       matrix:

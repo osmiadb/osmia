@@ -253,4 +253,6 @@ jobs:
           if [ -n "$milestones" ] && [ "$(printf '%s\n' "$milestones" | wc -l)" -eq 1 ]; then
             milestone=(--milestone "$milestones")
           fi
-          gh issue create --title "$title" --body-file "$dir/issue" --label bug --label needs-decision "${milestone[@]}"
+          # A failure of the fuzz run needs a fix, not a decision, so the
+          # issue has the label accepted.
+          gh issue create --title "$title" --body-file "$dir/issue" --label bug --label accepted "${milestone[@]}"

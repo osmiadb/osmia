@@ -57,6 +57,16 @@
 // The last wakes the pass and does not wait for it: a snapshot can be taken
 // while a run alone holds the Adjudicator, which the pass needs.
 //
+// A write that leaves work for the pass that no time drives wakes it too,
+// so that the work does not wait for the timer: a SEEK, a TRUNCATE STREAM,
+// or a PURGE TENANT that the Query Processor of a Data Shard commits, and a
+// change of the catalog that a Data Shard applies, which can add a Consumer
+// or change where it starts. A commit wakes the pass once the Journal
+// committed its entry, which the shard can apply later, so the pass on each
+// shard first waits until the shard applied every committed entry. The
+// timer serves the times: the next transition of each shard, and the
+// deadlines of the deliveries.
+//
 // The drop of a Stream on Meta reaches each Data Shard through the
 // CatalogSyncer, which adds the deletion of the keys of the events and of
 // the counts of the Stream, and its drop from the Stream layer.
@@ -70,9 +80,9 @@
 // TYPE with catalog.MatchTopic. A worker attaches to a Consumer with
 // Subscribe and asks for events with credits, and the node asks the shards
 // that can have events to deliver for deliveries, in turn, and gives the
-// events to the workers with credits. The same pass of the timer runs the
-// backfill of the Consumers, the expiry of their deliveries, and the limits
-// of their DLQs, and sleeps until the next deadline of a delivery, at most
+// events to the workers with credits. The same pass runs the backfill of
+// the Consumers, the expiry of their deliveries, and the limits of their
+// DLQs, and sleeps until the next deadline of a delivery, at most
 // transitionInterval. Each request of a Consumer first catches the catalog
 // of its shard up with Meta, so that it takes the last settings of the
 // Consumer. A SIGTERM ends the workers through the server, and Close stops

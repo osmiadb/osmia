@@ -178,6 +178,7 @@ func (v *Virtual) now() time.Time {
 		return v.at
 	case resumed:
 		return wall(v.at.Add(v.base.Now().Sub(v.since)))
+	case following:
 	}
 	return wall(v.base.Now().Add(v.advance))
 }
@@ -223,7 +224,7 @@ func (v *Virtual) armLocked(now time.Time) {
 	}
 	d := v.timers[0].deadline.Sub(now)
 	if v.host == nil {
-		v.host = time.AfterFunc(d, v.wake)
+		v.host = afterOS(d, v.wake)
 		return
 	}
 	v.host.Reset(d)

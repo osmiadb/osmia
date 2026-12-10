@@ -183,11 +183,11 @@ linters:
         linters:
           - forbidigo
         text: time\.Now
-      # The timer of the operating system is the one place that waits on it.
+      # The timers of the operating system are the one place that waits on it.
       - path: internal/environment/clock/timer\.go
         linters:
           - forbidigo
-        text: time\.NewTimer
+        text: time\.(NewTimer|AfterFunc)
       # The goroutines that remain after the tests end on the clock of the
       # operating system, such as a goroutine that waits for the network. So
       # the check of them waits on that clock.

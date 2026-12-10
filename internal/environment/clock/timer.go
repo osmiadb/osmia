@@ -35,6 +35,10 @@ func NewTimer(c Clock, d time.Duration) Timer {
 	return osTimer{time.NewTimer(d)}
 }
 
+// afterOS calls f in a goroutine of its own once d passed on the monotonic
+// clock of the operating system, and returns the timer that measures it.
+func afterOS(d time.Duration, f func()) *time.Timer { return time.AfterFunc(d, f) }
+
 // osTimer is a timer of the operating system.
 type osTimer struct{ t *time.Timer }
 

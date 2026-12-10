@@ -212,12 +212,13 @@ jobs:
           SEED: ${{ needs.prepare.outputs.seed }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
           dir="$RUNNER_TEMP/judge"
           issues="$RUNNER_TEMP/issues"
           mkdir -p "$dir" "$issues"
           # rows.tsv has a line for each job that did not pass: the signature
           # of its failure, the job, and its first step that failed.
-          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate \
+          gh_retry api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate \
             --jq '.jobs[] | select(.name != "report" and .conclusion != "success" and .conclusion != "skipped") | [.name, ([.steps[] | select(.conclusion == "failure") | .name] | first // "-")] | @tsv' |
             while IFS=$'\t' read -r job step; do
               case "$step" in

@@ -8,7 +8,10 @@ description: >
   accepted and the GitHub milestone of the current milestone. The body of
   each new issue ends with the condition that closes it. When an issue
   cannot be opened or commented on, the step still files the other issues,
-  and then fails. The job needs the permission to write issues.
+  and then fails. A call of the GitHub API that fails on an error of the
+  server or of the network runs again, a few times, as
+  tools/ghretry/ghretry.sh says. The job needs the permission to write
+  issues, and a checkout of the repository.
 
 inputs:
   dir:
@@ -24,14 +27,15 @@ runs:
         GH_REPO: ${{ github.repository }}
         DIR: ${{ inputs.dir }}
       run: |
+        . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
         closing="Close this issue when a fix merges with a test that fails without it, or when the runs on main have not reported this failure for seven days."
         open="$RUNNER_TEMP/failure-issues-open"
-        gh issue list --state open --limit 1000 --json number,title --jq '.[] | [.number, .title] | @tsv' > "$open"
+        gh_retry issue list --state open --limit 1000 --json number,title --jq '.[] | [.number, .title] | @tsv' > "$open"
         # The current milestone is the one open GitHub milestone. With none
         # open, or more than one, a person chooses the GitHub milestone of a
         # bug issue. A regression issue has the GitHub milestone of its
         # completion condition, which a person chooses.
-        milestones=$(gh api "repos/$GH_REPO/milestones?state=open" --jq '.[].title')
+        milestones=$(gh_retry api "repos/$GH_REPO/milestones?state=open" --jq '.[].title')
         milestone=()
         if [ -n "$milestones" ] && [ "$(wc -l <<< "$milestones")" -eq 1 ]; then
           milestone=(--milestone "$milestones")
@@ -46,7 +50,7 @@ runs:
           label=$(cat "$key.label")
           number=$(awk -F '\t' -v t="$title" '$2 == t { print $1; exit }' "$open")
           if [ -n "$number" ]; then
-            if ! gh issue comment "$number" --body-file "$key.comment"; then
+            if ! gh_retry issue comment "$number" --body-file "$key.comment"; then
               echo "::error::could not add a comment to the issue $number, $title"
               failed=1
             fi
@@ -61,7 +65,7 @@ runs:
               failed=1
               continue ;;
           esac
-          if ! gh issue create --title "$title" --body-file "$key.body" "${labels[@]}"; then
+          if ! gh_create_issue "$title" --body-file "$key.body" "${labels[@]}"; then
             echo "::error::could not open the issue $title"
             failed=1
           fi

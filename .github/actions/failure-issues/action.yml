@@ -1,0 +1,60 @@
+name: File the issues of failures
+description: >
+  Opens one issue for each failure that a run on main found, or adds a
+  comment to the open issue with the same title. The directory dir has four
+  files for each issue, with the same name and these extensions: .title,
+  the title; .label, bug or regression; .body, the body of a new issue; and
+  .comment, the comment for an open issue. A bug issue also gets the label
+  accepted and the GitHub milestone of the current milestone. The body of
+  each new issue ends with the condition that closes it. The job needs the
+  permission to write issues.
+
+inputs:
+  dir:
+    description: The directory of the files of the issues.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        DIR: ${{ inputs.dir }}
+      run: |
+        closing="Close this issue when a fix merges with a test that fails without it, or when the runs on main have not reported this failure for seven days."
+        open="$RUNNER_TEMP/failure-issues-open"
+        gh issue list --state open --limit 1000 --json number,title --jq '.[] | [.number, .title] | @tsv' > "$open"
+        # The current milestone is the one open GitHub milestone. With none
+        # open, or more than one, a person chooses the GitHub milestone of a
+        # bug issue. A regression issue has the GitHub milestone of its
+        # completion condition, which a person chooses.
+        milestones=$(gh api "repos/$GH_REPO/milestones?state=open" --jq '.[].title')
+        milestone=()
+        if [ -n "$milestones" ] && [ "$(wc -l <<< "$milestones")" -eq 1 ]; then
+          milestone=(--milestone "$milestones")
+        fi
+        for t in "$DIR"/*.title; do
+          if [ ! -f "$t" ]; then
+            continue
+          fi
+          key=${t%.title}
+          title=$(cat "$t")
+          label=$(cat "$key.label")
+          number=$(awk -F '\t' -v t="$title" '$2 == t { print $1; exit }' "$open")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file "$key.comment"
+            continue
+          fi
+          printf '\n%s\n' "$closing" >> "$key.body"
+          case "$label" in
+            bug)
+              gh issue create --title "$title" --body-file "$key.body" --label bug --label accepted "${milestone[@]}" ;;
+            regression)
+              gh issue create --title "$title" --body-file "$key.body" --label regression ;;
+            *)
+              echo "the issue $key has the label $label, and the label of an issue of a failure is bug or regression"
+              exit 1 ;;
+          esac
+        done

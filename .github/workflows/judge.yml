@@ -1,10 +1,15 @@
 name: judge
 
 # judge runs the sharded completion run of the verification harness on demand
-# to judge milestone completion at a specific commit on main. Each dispatch has
-# its own concurrency group so later pushes or other dispatches never cancel an
-# in-flight completion run.
+# to judge milestone completion at a specific commit on main, and once a day
+# on main with a new seed. Each run has its own concurrency group so later
+# pushes or other runs never cancel an in-flight completion run. A failure of
+# the daily run files an issue.
 on:
+  schedule:
+    # Once a day off-peak (02:53 JST), at a minute distinct from the other
+    # schedules.
+    - cron: "53 17 * * *"
   workflow_dispatch:
     inputs:
       commit:
@@ -180,3 +185,72 @@ jobs:
           SEED: ${{ needs.prepare.outputs.seed }}
         run: |
           echo "Judged commit \`$SHA\` with seed \`$SEED\`." >> "$GITHUB_STEP_SUMMARY"
+
+  # report runs after a daily run that did not pass. It files one issue for
+  # each signature of a failure: the test of the step that failed, or the
+  # job that failed outside its test. The action failure-issues files them,
+  # or adds a comment to the open issue with the same title.
+  report:
+    needs: [prepare, shard, judge]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'schedule' &&
+      (needs.prepare.result != 'success' || needs.shard.result != 'success' || needs.judge.result != 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # To find the jobs of the run that did not pass.
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Write the issues to file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          SEED: ${{ needs.prepare.outputs.seed }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          dir="$RUNNER_TEMP/judge"
+          issues="$RUNNER_TEMP/issues"
+          mkdir -p "$dir" "$issues"
+          # rows.tsv has a line for each job that did not pass: the signature
+          # of its failure, the job, and its first step that failed.
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | select(.name != "report" and .conclusion != "success" and .conclusion != "skipped") | [.name, ([.steps[] | select(.conclusion == "failure") | .name] | first // "-")] | @tsv' |
+            while IFS=$'\t' read -r job step; do
+              case "$step" in
+                "Run shard of the completion run") signature="TestCompletionRun of test/harness" ;;
+                "Merge shard reports, verify scenes, and measure purge cost") signature="TestCompletionMerge of test/harness" ;;
+                *) signature="The job ${job%% (*}" ;;
+              esac
+              printf '%s\t%s\t%s\n' "$signature" "$job" "$step"
+            done > "$dir/rows.tsv"
+          if [ ! -s "$dir/rows.tsv" ]; then
+            echo "a job of the run did not pass, and the run has no job that did not pass"
+            exit 1
+          fi
+          about="the daily completion run $RUN_URL of \`main\` at $SHA, with the seed $SEED,"
+          rerun="go test -tags osmiatest ./test/harness -run '^TestCompletionRun\$' -completion -seed=$SEED"
+          n=0
+          while IFS= read -r signature; do
+            n=$((n + 1))
+            {
+              echo "| Job | Step that failed |"
+              echo "| --- | --- |"
+              awk -F '\t' -v s="$signature" '$1 == s { printf "| %s | %s |\n", $2, $3 }' "$dir/rows.tsv"
+            } > "$dir/table"
+            echo "$signature fails in the daily completion run on main" > "$issues/$n.title"
+            echo bug > "$issues/$n.label"
+            {
+              printf '%s found this failure.\n\n' "${about^}"
+              cat "$dir/table"
+              echo ""
+              echo "The runs that the harness kept are artifacts of the run: harness-runs-judge-<shard>. Run the completion run of the seed again with: \`$rerun\`"
+            } > "$issues/$n.body"
+            { printf '%s found this failure again:\n\n' "${about^}"; cat "$dir/table"; } > "$issues/$n.comment"
+          done < <(cut -f 1 "$dir/rows.tsv" | sort -u)
+      - uses: ./.github/actions/failure-issues
+        with:
+          dir: ${{ runner.temp }}/issues

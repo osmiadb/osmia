@@ -65,7 +65,7 @@ CREATE TABLE plans (
 * これにより、すべての行とすべてのイベントは、どれか 1 つのテナント `(type, id)` に属するか、テナントなしであるかの、どちらかになる。
 * テナントなしのデータは、その性質（全シャードから参照される共有マスタか、非公開の単一パーティション状態か）に応じて物理シャードを明確に分離する（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。書き込みを水平にスケールさせたいテーブルと Stream には、`TENANT KEY` を宣言する。
   * **既定の Shard 0 非公開（`SHARED` なしの通常テーブル、非テナント Append-Only テーブル、グローバル Stream）：** 通常レプリカ数の **Shard 0** に配置され、テナントを指定していないトランザクションおよび `Query` からのみ直接読み書きできる。いずれかのテナントを指定したトランザクションおよび `Query` からは直接の読み取り（`SELECT`）も書き込み（同期 `EMIT INTO` を含む）もできない（`INVALID_REQUEST` とする）。どのストアでも、`TENANT KEY` の書き忘れによって全テナントから見えるグローバルデータが黙って作られる事故を防ぎ、かつ非公開データの書き込みがクラスタ全ノードへ複製されないようにするためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。テナント指定トランザクション（および Shared Shard の書き込みトランザクション）とグローバル Stream の間のイベント連携は、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) によって非同期に行う。
-  * **共有マスタテーブル（`SHARED` を宣言した通常テーブル）：** 料金プラン、機能フラグ、国・通貨コードなど全テナント共通の参照マスタ向けに、`CREATE TABLE` で `SHARED` を明示した通常テーブルだけは全ノード複製の専用 **Shared Shard** に配置され、**いずれかのテナントを指定した `Query` およびトランザクション（ならびに Shard 0 の `Query` とトランザクション）からも `SELECT`（非強制リンク `LINK ... UNENFORCED` によるパス参照やサブクエリを含む）ができる**（全テナントに共有する参照データの置き場を通常テーブルの `SHARED` 1 つに統一する。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。`SHARED` テーブルへの書き込み（`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE TABLE`、単一シャード `IN BACKGROUND` DML、`SET AUTO_INCREMENT`）は、テナントを指定していない Shared Shard トランザクションからのみ行え、テナントを指定したトランザクションからは行えず、同じトランザクションの中で非 `SHARED` の Shard 0 テーブルへの書き込みやグローバル Stream への同期 `EMIT INTO` とも混ぜられない（`INVALID_REQUEST`。2 相コミットなしに単一シャード確定を保つため）。`SHARED` はテーブル作成時にだけ宣言でき、後から変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。
+  * **共有マスタテーブル（`SHARED` を宣言した通常テーブル）：** 料金プラン、機能フラグ、国・通貨コードなど全テナント共通の参照マスタ向けに、`CREATE TABLE` で `SHARED` を明示した通常テーブルだけは全ノード複製の専用 **Shared Shard** に配置され、**いずれかのテナントを指定した `Query` およびトランザクション（ならびに Shard 0 の `Query` とトランザクション）からも `SELECT`（既定の `LINK` によるパス参照やサブクエリを含む）ができる**（全テナントに共有する参照データの置き場を通常テーブルの `SHARED` 1 つに統一する。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。`SHARED` テーブルへの書き込み（`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE TABLE`、単一シャード `IN BACKGROUND` DML、`SET AUTO_INCREMENT`）は、テナントを指定していない Shared Shard トランザクションからのみ行え、テナントを指定したトランザクションからは行えず、同じトランザクションの中で非 `SHARED` の Shard 0 テーブルへの書き込みやグローバル Stream への同期 `EMIT INTO` とも混ぜられない（`INVALID_REQUEST`。2 相コミットなしに単一シャード確定を保つため）。`SHARED` はテーブル作成時にだけ宣言でき、後から変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。
 
 テナントごとの上限（`max_size_per_tenant`、`max_inflight_per_tenant`）と `PURGE TENANT`・`FENCE TENANT` は、テナントを持つデータとイベントにだけ適用する。テナントなしのデータには適用しない。イベントのテナント別のシステムビューと [`system.tenant_stats`](system-views.ja.md#systemtenant_stats) は、テナントなしの分も 1 つの行（`tenant_type IS NULL` かつ `tenant IS NULL`）として返す。
 
@@ -73,7 +73,7 @@ CREATE TABLE plans (
 
 単一のテナント軸を持つアプリで「テナント自身を管理するテーブル」や「全テナント共通のマスタ」を作る場合は、要件に応じて次の 3 つを使い分ける。
 
-* **各テナントの処理から参照したい全テナント共通マスタ（料金プラン、ロール定義、システム定数など）：** `SHARED` を宣言した通常テーブル（Shared Shard）に置く。テナント指定の `Query` やトランザクションから `LINK ... UNENFORCED` のドット記法や `SELECT`（スカラーサブクエリや `IN (SELECT ...)` を含む）でそのまま参照でき、更新はテナント未指定の Shared Shard トランザクションで行う。
+* **各テナントの処理から参照したい全テナント共通マスタ（料金プラン、ロール定義、システム定数など）：** `SHARED` を宣言した通常テーブル（Shared Shard）に置く。テナント指定の `Query` やトランザクションから `LINK` のドット記法や `SELECT`（スカラーサブクエリや `IN (SELECT ...)` を含む）でそのまま参照でき、更新はテナント未指定の Shared Shard トランザクションで行う。
 * **テナント処理からは触らせない全社一意の台帳（`slug` の予約表、メールアドレスからテナント ID への逆引き表など）：** `TENANT KEY` も `SHARED` も宣言しない非テナントテーブル（Shard 0）に置く。テナント指定リクエストからは遮断され、ログイン前や管理処理のテナント未指定 `Query` / トランザクションからのみ扱う。
 * **テナントの業務データと 1 トランザクションで原子的に更新・削除したい設定やプロフィール：** `TENANT KEY (id)` を宣言したテーブルにする。そのテナントの他のテーブルや Stream と同じ Data Shard に同居し、`PURGE TENANT` で一括削除される。
 
@@ -132,7 +132,7 @@ CREATE TABLE shop.reservations (
   starts_at TIMESTAMP,
   TENANT KEY (shop),
   PRIMARY KEY (id),
-  LINK card (customer) TO shop.customers
+  LINK card (customer) TO shop.customers ENFORCED
 );
 CREATE STREAM shop.card_refresh (
   shop     shop.shop_id,
@@ -313,16 +313,16 @@ COMMIT;
 
 ## リンクとテナント
 
-[リンク](tables.ja.md#リンク)は、「書き込み時の参照整合性強制（既定の `LINK`）」と「読み取り専用の単方向パス導出（`LINK ... UNENFORCED`）」を直交分離することで、2 相コミットや別シャードへの散布読み取りを一切起こさないまま 3 Store と `SHARED` テーブルをまたぐ型付きパス参照を提供する。
+[リンク](tables.ja.md#リンク)は、「読み取り専用の単方向パス導出（既定の `LINK`）」を基底とし、同一書き込みパーティション内の通常テーブルどうしにだけ「書き込み時・削除時の参照整合性強制（`LINK ... ENFORCED`）」を加算できる構造とすることで、2 相コミットや別シャードへの散布読み取りを一切起こさないまま 3 Store と `SHARED` テーブルをまたぐ型付きパス参照を提供する。
 
-* **強制リンク（`UNENFORCED` を付けない `LINK`、通常テーブルのみ）：** 親の削除・主キー更新時に子の参照有無を同一書き込みシャード内で検査するため、**同じ書き込みパーティションの通常テーブルどうし**に限る。
-  * `TENANT KEY` を宣言した通常テーブルの強制 `LINK` は、**同じテナント型**を `TENANT KEY` に宣言した通常テーブルだけを指せる（同じテナント ID の行を指す）。
-  * `SHARED` を宣言した通常テーブルの強制 `LINK` は、**`SHARED` を宣言した通常テーブル**だけを指せる（どちらも Shared Shard にある。`SHARED` テーブルから非 `SHARED` テーブルへのリンクは強制・非強制を問わず不可）。
-  * `TENANT KEY` も `SHARED` も宣言していない通常テーブルの強制 `LINK` は、`TENANT KEY` も `SHARED` も宣言していない通常テーブルだけを指せる（どちらも Shard 0 にある）。
-* **非強制リンク（`LINK ... UNENFORCED`、通常テーブル・Append-Only テーブル・Stream 共通）：** 親の削除をブロックせず、読み取り時にローカルで参照可能な通常テーブルへ単方向にたどる。対象にできるのは次の 2 つに限る。
-  * **同じパーティションの通常テーブル：** `TENANT KEY`（テナント型 `T`）を持つ通常テーブル・Append-Only テーブル・Stream から同じテナント型 `T` の通常テーブルへの参照、または Shard 0 の非 `SHARED` オブジェクトから Shard 0 の非 `SHARED` 通常テーブルへの参照。
+* **既定のリンク（`ENFORCED` を付けない `LINK`、通常テーブル・Append-Only テーブル・Stream 共通）：** 親の削除をブロックせず、読み取り時にローカルで参照可能な通常テーブルへ単方向にたどる。対象にできるのは次の 2 つに限る。
+  * **同じパーティションの通常テーブル：** `TENANT KEY`（テナント型 `T`）を持つ通常テーブル・Append-Only テーブル・Stream から同じテナント型 `T` の通常テーブルへの参照、`SHARED` 通常テーブルから `SHARED` 通常テーブルへの参照、または Shard 0 の非 `SHARED` オブジェクトから Shard 0 の非 `SHARED` 通常テーブルへの参照。
   * **`SHARED` を宣言した通常テーブル：** 任意の通常テーブル・Append-Only テーブル・Stream から `SHARED` 通常テーブルへの参照（各ノードのローカル Shared Shard スナップショットと `CommitHistory` で 2PC なしに一貫して読める）。
-* それ以外の定義（異なるテナント型の間のリンク、`SHARED` テーブルから非 `SHARED` テーブルへのリンク、およびパーティションをまたぐ強制 `LINK`）は、`CREATE` / `ALTER` の時点でエラー（`INVALID_REQUEST`）とする。異なるテナント型のエンティティを参照するときは、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) で連携した自分の軸の写しテーブルへ `LINK` を張る（[複数のテナント軸を持つアプリの設計パターン](#複数のテナント軸を持つアプリの設計パターン)）。
+* **強制リンク（`LINK ... ENFORCED`、通常テーブルのみ）：** 親の削除・主キー更新時に子の参照有無を同一書き込みシャード内で検査するため、**同じ書き込みパーティションの通常テーブルどうし**に限る。
+  * `TENANT KEY` を宣言した通常テーブルの `LINK ... ENFORCED` は、**同じテナント型**を `TENANT KEY` に宣言した通常テーブルだけを指せる（同じテナント ID の行を指す）。
+  * `SHARED` を宣言した通常テーブルの `LINK ... ENFORCED` は、**`SHARED` を宣言した通常テーブル**だけを指せる（どちらも Shared Shard にある。`SHARED` テーブルから非 `SHARED` テーブルへのリンクは `ENFORCED` の有無を問わず不可）。
+  * `TENANT KEY` も `SHARED` も宣言していない通常テーブルの `LINK ... ENFORCED` は、`TENANT KEY` も `SHARED` も宣言していない通常テーブルだけを指せる（どちらも Shard 0 にある）。
+* それ以外の定義（異なるテナント型の間のリンク、`SHARED` テーブルから非 `SHARED` テーブルへのリンク、Append-Only テーブルや Stream 上の `LINK ... ENFORCED`、およびパーティションをまたぐ `LINK ... ENFORCED`）は、`CREATE` / `ALTER` の時点でエラー（`INVALID_REQUEST`）とする。異なるテナント型のエンティティを参照するときは、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) で連携した自分の軸の写しテーブルへ `LINK` を張る（[複数のテナント軸を持つアプリの設計パターン](#複数のテナント軸を持つアプリの設計パターン)）。
 * **書き込み：** `TENANT KEY` テーブルのリンク検査は、書く行と同じテナントの中で指す行を探す。他のテナントにだけある主キーの値は、エラー（`REFERENCE_VIOLATION`）とする。
 * **たどる読み取り：** `TENANT KEY` を宣言したテーブルの行からリンクをたどると、常にその行と同じテナントの中で対象を読む（[リンクをたどる](expressions.ja.md#リンクをたどる)）。そのため、テナントを指定していない横断 `Query` でリンクをたどっても、テナントをまたいで別のテナントの行につながることはない。TN-1（[不変条件](architecture.ja.md#不変条件)）は、この構造で守られる。
 * `PURGE TENANT` は、リンクを確かめない。リンクが `PURGE TENANT` を止めることはない。リンクは 1 つのテナントの中に閉じており、テナントの外の行がテナントの中の行を指すことはないためである。
@@ -351,7 +351,7 @@ PURGE TENANT account.customer_id $customer_id FORCE;
   * テナント `(T, id)` を指定したトランザクションでは、同じテナント型 `T` を `TENANT KEY` に宣言したテーブルと Stream について、そのテナント `id` のデータだけを消す（異なるテナント型のオブジェクト、非テナントテーブル、グローバル Stream への実行は `INVALID_REQUEST`）。
   * テナントを指定していないトランザクションでは、`TENANT KEY` を宣言していない非テナントテーブル（`SHARED` を含む）の行、およびグローバル Stream（`TENANT KEY` なし）のイベントだけを消す（`TENANT KEY` を宣言したテーブルや Stream への実行は `INVALID_REQUEST`）。
 * `TRUNCATE TABLE` は、採番のカウンタを戻さない。
-* 他のテーブルの**強制リンク**（`UNENFORCED` でない `LINK`）が指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする（`LINK ... UNENFORCED` は `TRUNCATE TABLE` を止めない）。`metadata` は、行の削除と同じく、指している強制リンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、強制リンクで指しているテーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、そのテーブルへ行を書いていてはならない。
+* 他のテーブルの**強制リンク**（`LINK ... ENFORCED`）が指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする（`ENFORCED` を付けない既定の `LINK` は `TRUNCATE TABLE` を止めない）。`metadata` は、行の削除と同じく、指している強制リンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、強制リンクで指しているテーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、そのテーブルへ行を書いていてはならない。
   * 例：テストのためにデータを空にする場合は、子のテーブルを先に、親のテーブルを後に `TRUNCATE TABLE` する。
 * `TRUNCATE STREAM` は、まだ見えていないイベント、その Stream の Consumer の DLQ にあるイベント、および完了イベントの記録（`completed_events()`）も消す（他シャードや自シャードの送信 Outbox に残っている未配送の `EMIT ASYNC INTO` イベントまでは消さない）。
 * **`PURGE TENANT <型名> <式> [FORCE]` のドレイン確認と消去範囲：**

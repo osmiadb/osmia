@@ -14,7 +14,7 @@ CREATE TABLE [IF NOT EXISTS] <テーブル> (
 | --- | --- |
 | `<列の定義>` | `<列> <型> [ DEFAULT <式> \| AUTO_INCREMENT \| AS (<式>) STORED ] [ TTL <timestamp式> SET <式> ]` |
 | `<制約の定義>` | `[CONSTRAINT <名前>] { PRIMARY KEY (<列>, ...) \| UNIQUE (<列>, ...) \| CHECK (<条件>) }` |
-| `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル> [UNENFORCED]` |
+| `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル> [ENFORCED]` |
 | `<索引の定義>` | `INDEX (<列>)` |
 
 ```sql
@@ -107,7 +107,7 @@ CREATE TABLE projects (
   status    STRING,
   TENANT KEY (tenant_id),
   PRIMARY KEY (id),
-  LINK owner (owner_id) TO users
+  LINK owner (owner_id) TO users ENFORCED
 );
 
 CREATE TABLE milestones (
@@ -117,7 +117,7 @@ CREATE TABLE milestones (
   title        STRING,
   TENANT KEY (tenant_id),
   PRIMARY KEY (project_id, milestone_no),
-  LINK project (project_id) TO projects
+  LINK project (project_id) TO projects ENFORCED
 );
 
 CREATE TABLE tasks (
@@ -129,8 +129,8 @@ CREATE TABLE tasks (
   title        STRING,
   TENANT KEY (tenant_id),
   PRIMARY KEY (id),
-  LINK project   (project_id)               TO projects,
-  LINK milestone (project_id, milestone_no) TO milestones,
+  LINK project   (project_id)               TO projects   ENFORCED,
+  LINK milestone (project_id, milestone_no) TO milestones ENFORCED,
   LINK assignee  (assignee_id)              TO users
 );
 
@@ -141,28 +141,28 @@ CREATE TABLE employees (
   manager_id Nullable(user_id),
   TENANT KEY (tenant_id),
   PRIMARY KEY (id),
-  LINK manager (manager_id) TO employees
+  LINK manager (manager_id) TO employees ENFORCED
 );
 ```
 
-* 要素 `LINK <リンク名> (<列>, ...) TO <テーブル> [UNENFORCED]` は、平坦な 1 つ以上の通常列の上に、対象通常テーブルの主キーへの参照関係（リンク）を宣言する。指される行を親、指す行（またはイベント）を子と呼ぶ。独立した参照用の列型やタプル列は作らず、ID 型の区別は [`CREATE TYPE`](types.ja.md#名目型) で、参照整合性（強制 `LINK`）と読み取りパス導出（`LINK ... UNENFORCED` を含むすべてのリンク）は `LINK` で直交して表す。
-  * **強制リンク（`UNENFORCED` なし、通常テーブルのみ）：** 同一書き込みパーティション内の通常テーブルどうしの関係を宣言する。DB は書き込み時に指す行があること、および親の削除・主キー変更時に指している子が残っていないことを確かめ（[リンクの検査](#リンクの検査)）、必要な単一列ビットマップ索引を自動で保つ（[リンクの自動索引](#リンクの自動索引)）。
-  * **非強制リンク（`LINK ... UNENFORCED`、通常テーブル・Append-Only テーブル・Stream 共通）：** 親が後から削除されうる事実データ・イベントストリーム、または別シャード（Shared Shard）にある `SHARED` 共有マスタテーブルへの単方向の参照パスを宣言する。書き込み時・削除時の存在検査も自動索引の作成も行わず、読み取り時に `<別名>.<リンク名>` をたどったときだけ対象テーブルの主キーを引く（対象行が存在しない場合は未設定と同じく `NULL` に評価する。[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+* 要素 `LINK <リンク名> (<列>, ...) TO <テーブル> [ENFORCED]` は、平坦な 1 つ以上の通常列の上に、対象通常テーブルの主キーへの参照関係（リンク）を宣言する。指される行を親、指す行（またはイベント）を子と呼ぶ。独立した参照用の列型やタプル列は作らず、ID 型の区別は [`CREATE TYPE`](types.ja.md#名目型) で、読み取りパス導出（既定の `LINK`）と参照整合性の強制（`LINK ... ENFORCED`）は `LINK` の加算的な修飾で直交して表す。
+  * **既定のリンク（`ENFORCED` なし、通常テーブル・Append-Only テーブル・Stream 共通）：** 対象通常テーブル（同じパーティションの通常テーブル、または Shared Shard の `SHARED` 共有マスタテーブル）への単方向の読み取りパスを宣言する。書き込み時・削除時の存在検査も自動索引の作成も行わず、読み取り時に `<別名>.<リンク名>` をたどったときだけ対象テーブルの主キーを引く（対象行が存在しない場合は未設定と同じく `NULL` に評価する。[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+  * **強制リンク（`LINK ... ENFORCED`、通常テーブルのみ）：** 同一書き込みパーティション内の通常テーブルどうしについて、読み取りパスに加えて参照整合性を強制する。DB は書き込み時に指す行があること、および親の削除・主キー変更時に指している子が残っていないことを確かめ（[リンクの検査](#リンクの検査)）、必要な単一列ビットマップ索引を自動で保つ（[リンクの自動索引](#リンクの自動索引)）。
 * 文は `<別名>.<リンク名>` を起点に `.` や複数項目射影 `.(...)` で親をたどり（[リンクをたどる](expressions.ja.md#リンクをたどる)）、子の一覧は `ARRAY(<query>)`、0..1 件の関連行はスカラーサブクエリ `(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。`SELECT *` および `<table>.*` の出力には列だけが含まれ、`<リンク名>` は含まれない。
 * `<リンク名>` は、同じテーブルまたは Stream の列名（Stream では `_` 始まりのシステム列を含む）および他のリンク名と重なってはならない（[名前の一意性](objects.ja.md#名前の一意性)）。
-* 複数のリンクが同じ列を共有できる。上の `tasks` では `project` と `milestone` が `project_id` を共有しており、タスクの `project_id` とマイルストーンの `project_id` が食い違う状態を構造で防げる（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。また、子・孫の多階層集約では `PRIMARY KEY (invoice_id, line_no, tax_code)` のように平坦な複合主キーの上に `LINK line (invoice_id, line_no) TO invoice_lines` を宣言することで、同じ親の下の兄弟行が物理的に連続して並び、`WHERE invoice_id = $invoice_id` のような祖先プレフィックス検索・削除も主キー前方一致だけで実行できる。
+* 複数のリンクが同じ列を共有できる。上の `tasks` では `project` と `milestone` が `project_id` を共有しており、タスクの `project_id` とマイルストーンの `project_id` が食い違う状態を構造で防げる（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。また、子・孫の多階層集約では `PRIMARY KEY (invoice_id, line_no, tax_code)` のように平坦な複合主キーの上に `LINK line (invoice_id, line_no) TO invoice_lines ENFORCED` を宣言することで、同じ親の下の兄弟行が物理的に連続して並び、`WHERE invoice_id = $invoice_id` のような祖先プレフィックス検索・削除も主キー前方一致だけで実行できる。
 * テナントとシャードの規則は、[リンクとテナント](tenants.ja.md#リンクとテナント)にある。
 * `CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`ALTER TABLE`、`ALTER STREAM` は、構成列と対象を確かめる。
   * 対象 `<テーブル>` は、すでにある**通常テーブル**か、その文が作る通常テーブル自身でなければならない。対象がない場合はエラー（`OBJECT_NOT_FOUND`）、主キーを持たない Append-Only テーブルや Stream などを指した場合はエラー（`INVALID_REQUEST`）とする。
   * 構成列 `(<列>, ...)` は、同じオブジェクトの互いに異なる通常列（1 列以上）であり、生成列（`AS (...) STORED`）や Stream のシステム列は指定できない（`INVALID_REQUEST`）。
   * 構成列の数と並びは、対象テーブルの `PRIMARY KEY` の列の数と並びに 1 対 1 で対応し、各構成列の `Nullable` を除いた型が対応する主キー列の型と一致しなければならない（型が違う場合は `TYPE_MISMATCH`、列数が違う場合は `INVALID_REQUEST`）。
 * `CHECK` 制約、生成列、`DEFAULT`、および行・列の `TTL` の式は、他の行を読まないためリンクをたどれない。
-* **すべての構成列が `Nullable` でない強制リンク（`UNENFORCED` なし）**だけで通常テーブルの間（自己参照を含む）に循環ができる定義は、エラー（`INVALID_REQUEST`）とする。最初の行をどの順でも挿入できないためである。構成列のうち 1 つ以上が `Nullable` であるリンク、または `LINK ... UNENFORCED` は循環を切る。上の `employees` の `LINK manager` がその例である。
+* **すべての構成列が `Nullable` でない強制リンク（`LINK ... ENFORCED`）**だけで通常テーブルの間（自己参照を含む）に循環ができる定義は、エラー（`INVALID_REQUEST`）とする。最初の行をどの順でも挿入できないためである。構成列のうち 1 つ以上が `Nullable` であるリンク、または既定の非強制 `LINK`（`ENFORCED` なし）は循環を切る。上の `employees` の `LINK manager` がその例である。
 * 1 つのテーブルに宣言できるリンクの数と、1 つのテーブルを指すリンクの数には上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 
 ### リンクの検査
 
-以下の書き込み時・削除時の検査と自動索引は、**強制リンク（`UNENFORCED` のない `LINK`）にのみ適用**する（`LINK ... UNENFORCED` は書き込み・削除の検査も自動索引の作成も行わない）。
+以下の書き込み時・削除時の検査と自動索引は、**強制リンク（`LINK ... ENFORCED`）にのみ適用**する（`ENFORCED` を付けない既定の `LINK` は書き込み・削除の検査も自動索引の作成も行わない）。
 
 * **部分 `NULL` と存在強制：**
   * リンクの構成列のうち **1 つでも `NULL` があれば**、そのリンクは未設定とみなし、対象テーブルの存在検査を行わない。
@@ -317,7 +317,7 @@ tags    Array(STRING)    TTL created_at + INTERVAL '30 days' SET ARRAY[]
   * `Nullable` でない列に `SET NULL` は書けない（`TYPE_MISMATCH`）。
   * 暗黙のゼロ値や `DEFAULT` を流用せず、必ず `SET <式>` で明示する。`DATE` や `UUID` などの型で意図しない値に置き換わるのを防ぎ、`INSERT` 時に省略を許さない列にも列の TTL を宣言できるようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 * **列の TTL を宣言できない列：**
-  * 主キーの列、`TENANT KEY` の列、`AUTO_INCREMENT` の列、生成列（`AS (...) STORED`）、および強制 [`LINK`](#リンク)（`UNENFORCED` なし）の構成列のうち `Nullable` でない列には宣言できない（`INVALID_REQUEST`）。強制 `LINK` の構成列のうち `Nullable` の列には `SET NULL` だけを書ける（期限切れ時にリンクを未設定にする。`LINK ... UNENFORCED` の構成列には存在強制がないため任意の定数置換値を宣言できる）。
+  * 主キーの列、`TENANT KEY` の列、`AUTO_INCREMENT` の列、生成列（`AS (...) STORED`）、および強制リンク（[`LINK ... ENFORCED`](#リンク)）の構成列のうち `Nullable` でない列には宣言できない（`INVALID_REQUEST`）。強制リンクの構成列のうち `Nullable` の列には `SET NULL` だけを書ける（期限切れ時にリンクを未設定にする。`ENFORCED` を付けない既定の `LINK` の構成列には存在強制がないため任意の定数置換値を宣言できる）。
   * `UNIQUE` 制約に含まれる列には `SET NULL` だけを書ける。`NULL` 以外の定数では 2 行目の期限切れで必ず重複するため、宣言の時点でエラー（`INVALID_REQUEST`）とする。
   * その列だけを参照する `CHECK` 制約があり、置換値で必ず `FALSE` になる場合は、宣言の時点でエラー（`INVALID_REQUEST`）とする。
 
@@ -350,7 +350,7 @@ CREATE APPEND ONLY TABLE [IF NOT EXISTS] <テーブル> (
   | DEDUP KEY (<列>, ...)
   | SUBJECT KEY (<列>)
   | <CHECK 制約>
-  | LINK <リンク名> (<列>, ...) TO <テーブル> UNENFORCED
+  | LINK <リンク名> (<列>, ...) TO <テーブル>
   | INDEX (<列>) }, ...
 )
 [TTL <timestamp式>];
@@ -394,7 +394,7 @@ TTL occurred_at + INTERVAL '180 days';
   * 深夜 `00:00:00Z` をまたぐ再送でも重複排除を働かせるには、`TIME KEY` の列に `DEFAULT NOW()` ではなく事象発生時の固定タイムスタンプを渡す。
 * **`SUBJECT KEY (<列>)`（任意、最大 1 つ）：** 契約テナントを維持したまま特定のエンドユーザー（個人・被験者）の事実データだけを [`PURGE SUBJECT`](#操作の規則) で消去するための対象列を宣言する。
   * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の 1 列に限る（違反は `INVALID_REQUEST`）。
-* 強制リンク（`UNENFORCED` のない [`LINK`](#リンク)）は宣言できない（指定した場合はエラー `INVALID_REQUEST`。Append-Only テーブルの行は `TTL`・`TRUNCATE`・`PURGE` でしか消えないため、強制リンクを持つと親の通常テーブル行の削除を止め続けるためである）。一方、親の削除を止めない**非強制リンク（`LINK <リンク名> (<列>, ...) TO <テーブル> UNENFORCED`）**は、同じテナント型の通常テーブル（非テナント表では Shard 0 の非 `SHARED` 通常テーブル）および `SHARED` 通常テーブルに対して宣言でき、`<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法（対象行が削除済みなら `NULL`）を通常テーブルとまったく同じ形で使える（[リンクをたどる](expressions.ja.md#リンクをたどる)）。主キーを持たないため、リンクの対象（`TO` の側）にはならない。
+* **リンク（`LINK <リンク名> (<列>, ...) TO <テーブル>`）：** 同じテナント型の通常テーブル（非テナント表では Shard 0 の非 `SHARED` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](#リンク) を宣言でき、`<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法（対象行が削除済みなら `NULL`）を通常テーブルとまったく同じ形で使える（[リンクをたどる](expressions.ja.md#リンクをたどる)）。`ENFORCED` は指定できない（指定した場合はエラー `INVALID_REQUEST`。Append-Only テーブルの行は `TTL`・`TRUNCATE`・`PURGE` でしか消えないため、強制リンクを持つと親の通常テーブル行の削除を止め続けるためである）。主キーを持たないため、リンクの対象（`TO` の側）にはならない。
 * **索引（`INDEX (<列>)`）：** 通常テーブルと同じ `INDEX (<列>)`（既存テーブルへは `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND` / `DROP INDEX (<列>)`）で、`.cpart` ごとの**パート内転置ビットマップ索引**（辞書＋パート内行オフセット `0 .. total_rows - 1` の Roaring Bitmap）を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[パーティションとファイル構造](columnar-storage.ja.md#パーティションとファイル構造)）。
   * 索引に指定できる型は、`BOOL`（および `BOOL` を基底とする名目型）を除く比較可能なスカラー型（名目型を含む）、およびそれを要素とする `Array(T)`（multi-valued index）とする。`JSON`、`Struct`、`Map`、および `TIME KEY` の列には張れない（指定した場合は `INVALID_REQUEST`）。
   * この索引は、スカラー列への `=`・`IS NOT DISTINCT FROM`・`IN (<式>, ...)`・`IN (<query>)`・`IS NULL`・`has(<配列式>, <列>)`・範囲比較（`<`、`<=`、`>`、`>=`、`BETWEEN`）、`Array(T)` 列への `has`・`has_any`・`has_all`、および複数索引列の `AND`・`OR`・`NOT` 結合（[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) で有効になった項を含む）によるパート内行オフセットの絞り込み（遅延実体化）に使い、`ORDER BY` の並べ替えには使われない。読み取りの結果および競合の条件（`(tenant_id, time_key の範囲)`）は変えない。
@@ -440,7 +440,7 @@ CREATE APPEND ONLY TABLE sale_facts (
   amount      DECIMAL(12, 2),
   TENANT KEY (tenant_id),
   TIME KEY (occurred_at),
-  LINK product (product_id) TO products UNENFORCED
+  LINK product (product_id) TO products
 );
 
 WITH by_product AS (
@@ -456,7 +456,7 @@ GROUP BY b.category
 ORDER BY revenue DESC;
 ```
 
-* 例は、売上の事実を、非強制リンク `product` が指す商品の分類ごとに合計する。`GROUP BY f.product_id` にリンクの構成列が含まれているため、`f.product.category` はグループ（商品）ごとに 1 回だけ読まれ、事実の行ごとには読まない（[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+* 例は、売上の事実を、リンク `product` が指す商品の分類ごとに合計する。`GROUP BY f.product_id` にリンクの構成列が含まれているため、`f.product.category` はグループ（商品）ごとに 1 回だけ読まれ、事実の行ごとには読まない（[リンクをたどる](expressions.ja.md#リンクをたどる)）。
 * `WHERE c.category IS NOT NULL` は、もう存在しない商品の事実を除く。除かなければ、それらの合計は、分類が `NULL` の 1 行になる。
 * 読む値は、文を実行した時点の分類である。事実が起きた時点の分類が要る場合は、上の `order_facts` の `category` のように、事実の行に入れる。
 * 監査ログや履歴の一覧で、個人情報を通常テーブル側に分離したまま複数の属性（氏名・メールアドレスなど）をまとめて引くには、2 列以上のスカラーサブクエリ `(SELECT u.name, u.email FROM users AS u WHERE u.id = f.actor_id)`（結果は `Nullable(Struct(...))`、対象ユーザーが削除済みなら `NULL`。[入れ子の結果](expressions.ja.md#入れ子の結果)）を選択リストに書く。`LIMIT` や 1 ページ分の出力行が確定した後に対象キーの昇順でまとめて前方マルチシークされる（[索引の選び方](sql.ja.md#索引の選び方)）。

@@ -65,7 +65,7 @@ func TestStatements(t *testing.T) {
 
 		// CREATE TABLE.
 		{"CREATE TABLE t (id INT64, PRIMARY KEY (id))", "(create-table t (column id INT64) (primary-key (id)))"},
-		{"CREATE TABLE t (id INT64, plan_id INT64, PRIMARY KEY (id), LINK plan (plan_id) TO plans UNENFORCED)", "(create-table t (column id INT64) (column plan_id INT64) (primary-key (id)) (link plan (plan_id) plans unenforced))"},
+		{"CREATE TABLE t (id INT64, plan_id INT64, PRIMARY KEY (id), LINK plan (plan_id) TO plans ENFORCED)", "(create-table t (column id INT64) (column plan_id INT64) (primary-key (id)) (link plan (plan_id) plans enforced))"},
 		{"CREATE TABLE IF NOT EXISTS s.t (a STRING, b BOOL, PRIMARY KEY (a, b))", "(create-table if-not-exists s.t (column a STRING) (column b BOOL) (primary-key (a b)))"},
 		{
 			"CREATE TABLE t (a UUID DEFAULT uuidv7(), n INT64 AUTO_INCREMENT, c STRING AS (body->>'c') STORED, d Nullable(TIMESTAMP), TENANT KEY (c), CONSTRAINT pk PRIMARY KEY (a), UNIQUE (n), CONSTRAINT positive CHECK (n > 0))",

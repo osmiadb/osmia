@@ -200,8 +200,8 @@ func checkTableKind(s *syntax.CreateTable, full string) error {
 	if len(s.TimeKeys) > 0 || len(s.DedupKeys) > 0 || len(s.SubjectKeys) > 0 {
 		return notBuilt("this server does not build TIME KEY, DEDUP KEY, or SUBJECT KEY")
 	}
-	if slices.ContainsFunc(s.Links, func(l *syntax.LinkDef) bool { return l.Unenforced }) {
-		return notBuilt("this server does not build UNENFORCED links")
+	if slices.ContainsFunc(s.Links, func(l *syntax.LinkDef) bool { return l.Enforced }) {
+		return notBuilt("this server does not build ENFORCED links")
 	}
 	if !s.AppendOnly {
 		if len(s.TimeIndexes) > 0 {

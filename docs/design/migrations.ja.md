@@ -161,13 +161,13 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | 宣言にだけある列 | `ADD COLUMN` を書く。テーブルでジョブになる種類の列は `IN BACKGROUND` を付け、既存の Stream に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
 | 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更はテーブルでは `IN BACKGROUND` を付け、Stream では止まる）。`DECIMAL` の桁を広げる変更。`TIMESTAMP` のタイムゾーンの引数の変更。生成列を普通の列にする変更。テーブルと列の `TTL` の違い | 変える文を書く |
 | `NULL` を許さないようにする変更 | テーブルでは `IN BACKGROUND` を付けて変える文を書く。Stream では変える文がないため止まる |
-| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 非強制リンク（`LINK ... UNENFORCED`）は即座に終わる `ALTER { TABLE \| STREAM } ... ADD LINK ... UNENFORCED` を書く。それ以外（索引、強制 `LINK`、ユニーク制約、既存テーブルへの `CHECK` 制約）は `ALTER TABLE ... ADD ... IN BACKGROUND` を書く。既存の Stream への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER STREAM ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
+| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 既定の非強制リンク（`ENFORCED` なしの `LINK`）は即座に終わる `ALTER { TABLE \| STREAM } ... ADD LINK ...` を書く。それ以外（索引、強制リンク `LINK ... ENFORCED`、ユニーク制約、既存テーブルへの `CHECK` 制約）は `ALTER TABLE ... ADD ... IN BACKGROUND` を書く。既存の Stream への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER STREAM ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
 | Stream、Consumer、Schedule の、変更できる設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値を書く |
 | ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER { TABLE \| STREAM } ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM } ... DROP CONSTRAINT <制約名>`） |
 | 名目型の基底型またはテナント型かどうか（`CREATE TYPE` と `CREATE TENANT TYPE`）の違い | 古い型を消す文と、新しい定義で作る文を書く（使っている列や権限が残っていれば、検証の段階で止まる） |
 | ディレクトリの側にだけある、テーブル、列、Stream、Consumer、Schedule | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
 | 変える文がない属性の違い | 利用者の指定を求める。`--drop` で指定された場合は、消す文と、作り直す文を書く |
-| 名前が同じで、定義が違うリンク（`LINK`）または制約 | 止まる。宣言で、新しい名前を付ける |
+| 名前が同じで、定義が違うリンク（`LINK`、`ENFORCED` の有無の違いを含む）または制約 | 止まる。宣言で、新しい名前を付ける |
 | `NULL` を許さず、既定値も、生成の式も、`AUTO_INCREMENT` も持たない列の追加 | 止まる。足す文が、ないためである |
 
 * どの操作がすぐ終わり、どの操作がジョブになるかは、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。
@@ -242,7 +242,7 @@ osmia migrate diff drop_balance --drop accounts.balance    # リリース 2
 | 注意 | 対象の文 |
 | --- | --- |
 | `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP CONSUMER`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、Stream の保持を短くする変更 |
-| `data_dependent`（既存の行によって失敗する） | 強制リンク（`UNENFORCED` のない `LINK`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
+| `data_dependent`（既存の行によって失敗する） | 強制リンク（`LINK ... ENFORCED`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
 | `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、リンクと制約の追加、`REVOKE`、`DROP EXPRESSION` |
 
 * 注意は、表示するだけである。コマンドの成功と失敗を、変えない。

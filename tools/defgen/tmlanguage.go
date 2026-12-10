@@ -34,6 +34,7 @@ var contextualSQLKeywords = []string{
 	"DEDUP",
 	"DELAY",
 	"EARLIEST",
+	"ENFORCED",
 	"ESCAPE",
 	"EXISTS",
 	"EXPIRES",
@@ -103,7 +104,6 @@ var contextualSQLKeywords = []string{
 	"TRIGGER",
 	"TTL",
 	"TYPE",
-	"UNENFORCED",
 	"UNFENCE",
 	"UNIQUE",
 	"UNPIN",
@@ -126,6 +126,7 @@ var dialectSQLKeywords = []string{
 	"DELAY",
 	"EARLIEST",
 	"EMIT",
+	"ENFORCED",
 	"HEADERS",
 	"LATEST",
 	"LINK",
@@ -145,7 +146,6 @@ var dialectSQLKeywords = []string{
 	"TENANT",
 	"TERM",
 	"TTL",
-	"UNENFORCED",
 }
 
 // dialectSQLPhrases are multi-word OsmiaDB SQL clauses that receive a

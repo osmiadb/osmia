@@ -91,7 +91,7 @@ CREATE TABLE tasks (
   ...
   TENANT KEY (tenant_id),
   PRIMARY KEY (id),
-  LINK project (project_id) TO projects, -- declared link (indexed automatically)
+  LINK project (project_id) TO projects, -- declared link for . traversal (add ENFORCED for FK check & auto-index)
   UNIQUE (number),
   INDEX (status),                        -- single-column index (no name, no ASC/DESC)
   INDEX (created_at)
@@ -171,7 +171,7 @@ COMMIT;
 
 ### 3. Read related rows without `JOIN`, and paginate natively
 
-Because `tasks` declares `LINK project (project_id) TO projects` and `subtasks` declares `LINK task (task_id) TO tasks`, you follow links with `.` (including multi-field projections like `t.project.(id, name)`) and fetch child rows with `ARRAY(SELECT ...)`. OsmiaDB checks referential integrity and maintains indexes for `LINK` columns automatically.
+Because `tasks` declares `LINK project (project_id) TO projects` and `subtasks` declares `LINK task (task_id) TO tasks`, you follow links with `.` (including multi-field projections like `t.project.(id, name)`) and fetch child rows with `ARRAY(SELECT ...)`. Adding `ENFORCED` on same-tenant standard-table links enforces referential integrity and maintains indexes automatically.
 
 ```sql
 SELECT t.number,

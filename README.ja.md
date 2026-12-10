@@ -91,7 +91,7 @@ CREATE TABLE tasks (
   ...
   TENANT KEY (tenant_id),
   PRIMARY KEY (id),
-  LINK project (project_id) TO projects, -- 宣言的なリンク（自動で索引が付く）
+  LINK project (project_id) TO projects, -- . でたどる宣言的リンク（ENFORCED で参照強制と自動索引）
   UNIQUE (number),
   INDEX (status),                        -- 単一列の索引（名前も ASC/DESC も不要）
   INDEX (created_at)
@@ -171,7 +171,7 @@ COMMIT;
 
 ### 3. `JOIN` なしで関連データを読み、そのままページングする
 
-`tasks` に `LINK project (project_id) TO projects`、`subtasks` に `LINK task (task_id) TO tasks` と宣言してあるので、`.` で親をたどり（`t.project.(id, name)` のような複数項目射影を含む）、`ARRAY(SELECT ...)` で子の一覧をまとめて取得できます。OsmiaDB は参照整合性を自動で確かめ、`LINK` 構成列の逆引き用インデックスも自動で維持します。
+`tasks` に `LINK project (project_id) TO projects`、`subtasks` に `LINK task (task_id) TO tasks` と宣言してあるので、`.` で親をたどり（`t.project.(id, name)` のような複数項目射影を含む）、`ARRAY(SELECT ...)` で子の一覧をまとめて取得できます。同一テナントの通常テーブル間のリンクに `ENFORCED` を付ければ、参照整合性の検査と逆引き用インデックスの自動維持も行われます。
 
 ```sql
 SELECT t.number,

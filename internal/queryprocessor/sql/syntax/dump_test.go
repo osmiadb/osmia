@@ -729,8 +729,8 @@ var binaryNames = map[BinaryOp]string{
 
 func dumpLink(l *LinkDef) string {
 	s := "(link " + dump(l.Name) + " (" + dumpList(idents(l.Columns)) + ") " + dump(l.Target)
-	if l.Unenforced {
-		s += " unenforced"
+	if l.Enforced {
+		s += " enforced"
 	}
 	return s + ")"
 }

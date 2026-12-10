@@ -56,8 +56,8 @@ func (*AlterTable) bound() {}
 // the TTLs in alter_ttl.go, and the types, the fields, and the indexes and
 // constraints that a statement adds or rebuilds in alter_types.go.
 func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
-	if s.Action == syntax.AlterAddLink && s.Link != nil && s.Link.Unenforced {
-		return nil, notBuilt("this server does not build UNENFORCED links")
+	if s.Action == syntax.AlterAddLink && s.Link != nil && s.Link.Enforced {
+		return nil, notBuilt("this server does not build ENFORCED links")
 	}
 	t, nsName, err := table(s.Name, b.catalog.Reads)
 	if err != nil {

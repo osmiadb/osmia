@@ -17,7 +17,7 @@ ALTER STREAM <stream> <操作>;
 | `<列の定義>` | `<列> <型> [ DEFAULT <式> \| AS (<式>) STORED ]` |
 | `TENANT KEY (<列>)` | イベントをテナントに分割するテナントキー（[宣言](tenants.ja.md#宣言)）。省略すると Shard 0 のグローバル Stream になる |
 | `<制約の定義>` | `[CONSTRAINT <名前>] CHECK (<条件>)` |
-| `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル> UNENFORCED` |
+| `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル>` |
 | `WITH (<項目> = <値>, ...)` | 保持方式と期間・容量の上限（下表） |
 
 ```sql
@@ -70,8 +70,8 @@ CREATE STREAM billing.daily_report_ticks WITH (
   * Stream は `0` 個以上の型付き列、最大 `1` つの `TENANT KEY (<列>)`、および `CHECK` 制約を持つ。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `WITH ()` は文法外（`SQL_SYNTAX`）とする。
   * 列と制約の名前の予約（`_` で始まる名前の禁止、`INVALID_VALUE`）と一意性の範囲、ならびに列数と `CHECK` 制約数の上限は、[名前の一意性](objects.ja.md#名前の一意性)と[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
   * `TENANT KEY (<列>)` を宣言した Stream はテナント分割された Stream となり、`<列>` の[テナント型](types.ja.md#テナント型)と値によって各イベントの所属テナントと担当 Data Shard が決まる（[宣言](tenants.ja.md#宣言)と同じく、`<列>` は非 `Nullable` のテナント型の通常列であり、`DEFAULT` や生成列は指定できない）。`TENANT KEY` を宣言しない Stream は Shard 0 に置かれる**グローバル Stream**（テナントなしイベントの Stream）となる。どちらの Stream も、暗黙の `_tenant` システム列は持たない（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
-  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、強制 [`LINK`](tables.ja.md#リンク)（`UNENFORCED` なし）、行と列の `TTL`、`SHARED`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする。
-    * 強制 `LINK` を持たない理由は [Append-Only テーブル](tables.ja.md#宣言と制約の規則)と同じである（保持期間や DLQ に残るイベントが通常テーブルの親行の `DELETE` を止め続けないようにするため）。一方、親の削除を止めない**非強制リンク（`LINK <リンク名> (<列>, ...) TO <テーブル> UNENFORCED`）**は、同じテナント型の通常テーブル（グローバル Stream では Shard 0 の非 `SHARED` 通常テーブル）および `SHARED` 通常テーブルに対して宣言でき、`FROM <stream>`・`scheduled_events(<stream>)`・`dead_letters(<consumer>)` から `<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法でそのまま参照できる（[リンクとテナント](tenants.ja.md#リンクとテナント)、[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+  * 同じテナント型の通常テーブル（グローバル Stream では Shard 0 の非 `SHARED` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](tables.ja.md#リンク)（`LINK <リンク名> (<列>, ...) TO <テーブル>`）を宣言でき、`FROM <stream>`・`scheduled_events(<stream>)`・`dead_letters(<consumer>)` から `<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法でそのまま参照できる（[リンクとテナント](tenants.ja.md#リンクとテナント)、[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、強制リンク（`LINK ... ENFORCED`）、行と列の `TTL`、`SHARED`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は持たない。指定した場合はエラー（`INVALID_REQUEST`）とする（強制リンクを持たない理由は [Append-Only テーブル](tables.ja.md#宣言と制約の規則)と同じく、保持期間や DLQ に残るイベントが通常テーブルの親行の `DELETE` を止め続けないようにするためである）。
 * **保持設定と `ALTER STREAM`：**
   * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
   * 保持方式（`retention`）と、期間・容量の上限（`max_age`、`max_size`、`max_size_per_tenant`）は独立に働く。`'WORKQUEUE'` でも `on_full = 'DROP_OLDEST'` を選べる。

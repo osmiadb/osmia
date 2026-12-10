@@ -152,6 +152,7 @@ func scriptRun(t *testing.T) ([]Op, []Commit) {
 // operation ends with its outcome in want.
 func runScript(t *testing.T, reqs []txOp, want []Outcome) ([]Op, []Commit, Model) {
 	t.Helper()
+	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}

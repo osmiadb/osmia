@@ -16,6 +16,7 @@ import (
 // invalid/mismatched page_token EL-1 probes).
 func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 	t.Helper()
+	NeedProcesses(t)
 	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
 	reqs := []txOp{
 		{
@@ -173,6 +174,7 @@ func TestPaginationScriptPassesChecksAndSerial(t *testing.T) {
 // bounds (returned row and lookahead entry), and commits cleanly when a
 // concurrent write modifies a row strictly outside scanned page bounds.
 func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
+	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
@@ -308,6 +310,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 // consistent snapshot while another worker commits target-row mutations between
 // pages, passes all checks, and counts SceneInteractiveSameSnapshotPagination.
 func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
+	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}

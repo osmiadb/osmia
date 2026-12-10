@@ -136,6 +136,7 @@ func TestHashShardDir(t *testing.T) {
 }
 
 func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
+	NeedProcesses(t)
 	seed := Seed(5)
 	sc, stopped, err := recordServerScenario(t.Context(), t.TempDir(), seed, nil)
 	if err != nil {
@@ -457,6 +458,7 @@ func TestHashNodeDiskAndCriticalFates(t *testing.T) {
 }
 
 func TestNodeResumptionProbesExerciseAllFiveProbes(t *testing.T) {
+	NeedProcesses(t)
 	sc, stopped, err := recordServerScenario(t.Context(), t.TempDir(), Seed(4), nil)
 	if err != nil || len(stopped) > 0 {
 		t.Fatalf("recordServerScenario: stopped=%v err=%v", stopped, err)

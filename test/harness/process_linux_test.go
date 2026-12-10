@@ -39,6 +39,7 @@ const leftoverLimit = 10 * time.Second
 // process waits where it opens the file: it writes nothing, and it does not
 // end by itself.
 func TestChildProcessEndsWithTheTestBinary(t *testing.T) {
+	NeedProcesses(t)
 	if life, ok := os.LookupEnv(starterEnv); ok {
 		// This is the test binary that starts the child process. The child
 		// process gets its stdout, so the stdout stays open while the child
@@ -76,7 +77,7 @@ func TestChildProcessEndsWithTheTestBinary(t *testing.T) {
 			t.Errorf("close the stdout of the test binary: %v", err)
 		}
 	}()
-	starter := exec.Command(exe, "-test.run=^TestChildProcessEndsWithTheTestBinary$")
+	starter := exec.Command(exe, "-test.run=^TestChildProcessEndsWithTheTestBinary$", "-processes")
 	starter.Env = append(os.Environ(), starterEnv+"="+life)
 	starter.Stdout = w
 	var stderr bytes.Buffer

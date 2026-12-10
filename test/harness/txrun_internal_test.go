@@ -16,6 +16,7 @@ import (
 // records of the idempotency keys, and the WAL keeps it after the
 // checkpoint.
 func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
+	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	stop, err := runServerLife(t.Context(), dir, 0, dataDir, func(addr string) error {

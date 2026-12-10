@@ -85,7 +85,7 @@ jobs:
             echo ""
             echo "Reproduce locally:"
             echo '```sh'
-            echo "go test -tags osmiatest ./test/harness -run '^TestCompletionRun\$' -completion -seed=$seed"
+            echo "go test -tags osmiatest ./test/harness -run '^TestCompletionRun\$' -processes -completion -seed=$seed"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -130,7 +130,7 @@ jobs:
         run: |
           go test -v -count=1 -shuffle=on -timeout 20m -tags osmiatest \
             -run '^TestCompletionRun$' ./test/harness \
-            -args -completion -seed="$SEED" \
+            -args -processes -completion -seed="$SEED" \
             -completion-part="$SHARD/$SHARDS" \
             -completion-report="$RUNNER_TEMP/report/part-$SHARD.json"
       - name: Upload shard completion report
@@ -232,7 +232,7 @@ jobs:
             exit 1
           fi
           about="the daily completion run $RUN_URL of \`main\` at $SHA, with the seed $SEED,"
-          rerun="go test -tags osmiatest ./test/harness -run '^TestCompletionRun\$' -completion -seed=$SEED"
+          rerun="go test -tags osmiatest ./test/harness -run '^TestCompletionRun\$' -processes -completion -seed=$SEED"
           n=0
           while IFS= read -r signature; do
             n=$((n + 1))

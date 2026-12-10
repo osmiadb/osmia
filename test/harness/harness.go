@@ -17,6 +17,12 @@
 // RunFaults injects each fault both ways: into the runs at the boundary, and
 // into the server processes of runs on a server.
 //
+// The harness starts a child process or a server process only when the flag
+// -processes of the test binary is set. Without the flag, such a start fails
+// with an error that names the flag, and NeedProcesses skips a test that
+// starts processes. So the test binary without the flag runs only the tests
+// that start no process.
+//
 // The checkers are functions of the record of a run, so that a test can give
 // each checker a record that breaks its invariant:
 //

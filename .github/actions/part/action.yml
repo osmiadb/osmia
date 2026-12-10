@@ -216,16 +216,19 @@ runs:
           units-query)
             unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/queryprocessor ./test/querygen ;;
           # The package tests of the release build, as the job test
-          # (release) of ci.yml runs them, without the conformance tests,
-          # which have parts of their own.
+          # (release) of ci.yml runs them, without the conformance tests and
+          # test/harness, which have parts of their own.
           units-release)
-            list=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$')
+            list=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
             mapfile -t packages <<< "$list"
             unit -cpu 1,4 -shuffle=on -count=1 -- "${packages[@]}" ;;
           recovery)
             unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- ./test/recovery ;;
-          # With -seed=new, each run of a test of the harness draws a new
-          # seed instead of repeating the fixed seeds.
+          # Each part of the harness gives its test binary the flag
+          # -processes, with which the harness starts child processes and
+          # server processes. Without it, the tests that start processes
+          # skip. With -seed=new, each run of a test of the harness draws a
+          # new seed instead of repeating the fixed seeds.
           harness-a | harness-b | harness-c | harness-d)
             case "$PART" in
               harness-a) filter=(-run "$HARNESS_A") ;;
@@ -233,34 +236,41 @@ runs:
               harness-c) filter=(-run "$HARNESS_C") ;;
               harness-d) filter=(-skip "$HARNESS_B|$HARNESS_C|^TestShortRun\$") ;;
             esac
-            unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest "${filter[@]}" -- ./test/harness -args -seed=new ;;
+            unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest "${filter[@]}" -- ./test/harness -args -processes -seed=new ;;
           harness-short-1 | harness-short-4)
-            unit -cpu "${PART#harness-short-}" -shuffle=on -race -count=1 -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -seed=new ;;
+            unit -cpu "${PART#harness-short-}" -shuffle=on -race -count=1 -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -processes -seed=new ;;
           # Without the race detector, the tests of the harness that start
           # processes run more lives in the same time, with other timing.
           # This part runs them with new seeds, except TestShortRun and the
-          # tests with a defect switch, which have parts of their own.
+          # tests with a defect switch, which have parts of their own. It
+          # also runs the tests of the scale (TestScale*), which measure
+          # memory and disk, and which the merge queue leaves out.
           harness-no-race)
-            unit -cpu 1,4 -shuffle=on -count=1 -tags osmiatest -skip '^TestShortRun$|^TestRunFaults' -- ./test/harness -args -seed=new ;;
+            unit -cpu 1,4 -shuffle=on -count=1 -tags osmiatest -skip '^TestShortRun$|^TestRunFaults' -- ./test/harness -args -processes -seed=new ;;
           # The tests that run the faults with a defect switch skip
           # themselves with the race detector. Their names start with
           # TestRunFaults. Each runs with its default seed.
           harness-defects)
-            unit -count=1 -shuffle=on -tags osmiatest -run '^TestRunFaults' -- ./test/harness ;;
+            unit -count=1 -shuffle=on -tags osmiatest -run '^TestRunFaults' -- ./test/harness -args -processes ;;
           # TestShortRun on every fixed seed, without the race detector.
           # With every fixed seed, it also checks the scenes of the short
           # run, which need them all.
           harness-short-fixed)
-            unit -count=1 -shuffle=on -tags osmiatest -run '^TestShortRun$' -- ./test/harness ;;
+            unit -count=1 -shuffle=on -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -processes ;;
+          # The tests of the harness in the release build, with new seeds.
+          # The tests that start processes run the server of the release
+          # build, which the other parts of the harness do not run.
+          harness-release)
+            unit -cpu 1,4 -shuffle=on -count=1 -- ./test/harness -args -processes -seed=new ;;
           # The parts of the job harness of a pull request, without the race
           # detector: the tests of the harness that start processes and the
           # tests with a defect switch, with new seeds, in a random order;
           # and lives of the short run with new seeds. The job also runs the
           # part harness-short-4, with the race detector.
           harness-processes)
-            unit -count=1 -shuffle=on -tags osmiatest -skip '^TestShortRun$' -- ./test/harness -args -seed=new ;;
+            unit -count=1 -shuffle=on -tags osmiatest -skip '^TestShortRun$' -- ./test/harness -args -processes -seed=new ;;
           harness-short-new)
-            unit -count=1 -shuffle=on -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -seed=new ;;
+            unit -count=1 -shuffle=on -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -processes -seed=new ;;
           conformance-release-? | conformance-osmiatest-?)
             tags=()
             if [[ $PART == conformance-osmiatest-* ]]; then

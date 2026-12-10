@@ -80,6 +80,22 @@ type serverRun struct {
 	// the Consumers runs. It gets the load and its planner, which gives
 	// the next markers. Tests set it to aim a run at one path.
 	script func(l txLoad, p *planner) []txOp
+	// drive, when it is not nil, runs in the life with the load after the
+	// requests of script. Tests set it to take the deliveries of a
+	// Consumer, settle them, and move the clock of the server one step at a
+	// time.
+	drive func(ctx context.Context, s scriptServer) error
+}
+
+// scriptServer is the server of the life with the load of a run with a
+// script, as serverRun.drive gets it: its address, its control connection,
+// or nil, the recorder of the run, and the worker of the history after the
+// driver, for a worker of the Consumers.
+type scriptServer struct {
+	addr   string
+	ctl    *control
+	rec    *recorder
+	worker int
 }
 
 // serverLife is one life of a run on a server.
@@ -819,6 +835,11 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 	if life.compactLoad || l.run.script != nil {
 		if err := runTxWorkers(ctx, p.addr, 0, workers, l.rec); err != nil {
 			return 0, err
+		}
+		if l.run.drive != nil && !l.exited(p) {
+			if err := l.run.drive(ctx, scriptServer{addr: p.addr, ctl: p.control, rec: l.rec, worker: l.driver() + 1}); err != nil {
+				return 0, err
+			}
 		}
 	} else {
 		if err := runLoadWorkers(ctx, p.addr, 0, workers, l.run.seed, l.rec, forward); err != nil {

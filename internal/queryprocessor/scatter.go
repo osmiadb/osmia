@@ -522,7 +522,11 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		mv.snapEntry = p.snapshots.add(metaSnap.view.LSN(), metaSnap.taken)
 		p.snapshots.watch(mv.snapEntry, holderQuery, mv.expire)
 
-		tokens, err := exec.StreamPage(mv, mv.acct.Statement(), pl, params, p.lead, page, out)
+		st, err := p.statement(mv.acct)
+		var tokens exec.PageTokens
+		if err == nil {
+			tokens, err = exec.StreamPage(mv, st, pl, params, p.lead, page, out)
+		}
 		if werr := mv.wrote(); err == nil {
 			err = werr
 		}

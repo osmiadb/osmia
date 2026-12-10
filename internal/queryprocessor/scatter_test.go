@@ -908,17 +908,24 @@ func (c *cancelAfterRows) Row([]types.Value) error {
 	return nil
 }
 
+// A statement of MultiView counts the same working memory as a statement of
+// a single store, and both reach the limit statement_memory at the same
+// byte. Each statement holds all but budget bytes of the limit from its
+// start, so that the rows of the test reach the limit with a few KiB.
 func TestMultiViewStatementMemoryParity(t *testing.T) {
+	const budget = 64 << 10
 	e := newMultiEnv(t)
+	e.query.held = account.MemoryMax - budget
+	e.ref.held = account.MemoryMax - budget
 	e.ddl(step("CREATE TABLE big (tn STRING, id INT64, payload STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
 
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	sids := shardmap.DefaultDataShardIDs()
 
-	// Insert 7 rows of ~8 MiB across shards 1..7, then size row 8 on shard_8 so
-	// ORDER BY id holds exactly account.MemoryMax (64 MiB) across both MultiView
-	// and ref.
-	chunk := strings.Repeat("m", (8<<20)-512)
+	// Insert 7 rows of ~8 KiB across shards 1..7, then size row 8 on shard_8 so
+	// ORDER BY id holds exactly the budget, and so the limit, across both
+	// MultiView and ref.
+	chunk := strings.Repeat("m", (8<<10)-512)
 	for i := range 7 {
 		e.execTenant(byShard[sids[i]][0], step("INSERT INTO big (id, payload) VALUES (?, ?)", i64(int64(i+1)), types.StringValue(chunk)))
 	}
@@ -944,10 +951,10 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 			types.Int64Value(8),
 			types.StringValue(""),
 		})
-	payloadLen := account.MemoryMax - usedMem - row8Base
+	payloadLen := budget - usedMem - row8Base
 	e.execTenant(probeTn, step("UPDATE big SET payload = ? WHERE id = 8", types.StringValue(strings.Repeat("m", payloadLen))))
 
-	// ORDER BY at exact 64 MiB succeeds on both MultiView and ref.
+	// ORDER BY at exactly the limit succeeds on both MultiView and ref.
 	assertSameQuery(t, e, "SELECT id FROM big ORDER BY id")
 
 	// Add 1 byte -> ORDER BY fails with SIZE_LIMIT_EXCEEDED (statement_memory) on both.
@@ -957,14 +964,15 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 		p    *Processor
 	}{{"multi", e.query}, {"ref", e.ref}} {
 		_, err := runQueryResult(t.Context(), pair.p, tenant.ID{}, "SELECT id FROM big ORDER BY id")
-		wantLimit(t, pair.name+" ORDER BY 64MiB+1", err, reasons.SizeLimitExceeded, "statement_memory")
+		wantLimit(t, pair.name+" ORDER BY limit+1", err, reasons.SizeLimitExceeded, "statement_memory")
 	}
 
 	// Also verify GROUP BY, DISTINCT, IN (<query>), and ARRAY(<query>) exceed
 	// statement_memory identically across both MultiView and single store when
-	// holding > 64 MiB of distinct/grouped/array values across the 8 shards.
+	// holding more than the budget of distinct/grouped/array values across the
+	// 8 shards.
 	e.ddl(step("CREATE TABLE vals (tn STRING, id INT64, v STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
-	valChunk := strings.Repeat("v", 9<<20)
+	valChunk := strings.Repeat("v", 9<<10)
 	for i := range 8 {
 		e.execTenant(byShard[sids[i]][0], step("INSERT INTO vals (id, v) VALUES (?, ?)", i64(int64(i+1)), types.StringValue(fmt.Sprintf("%d_%s", i, valChunk))))
 	}
@@ -2096,15 +2104,20 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	}
 }
 
-// midScanBound is the most memory that a merged scan over the blobs of
-// newBlobsEnv may hold at one time: one large row (~10 MiB) and its decoded
-// copies. Eager multi-shard prefetch or buffering of all 8 large values holds
-// ~160 MiB.
-const midScanBound = 65 << 20
+// blobBytes is the size of the value of a row of newBlobsEnv. A merged scan
+// leaves a value out of a chunk when the value is larger than
+// queryChunkBytes, and blobBytes is four times as large.
+const blobBytes = 4 * queryChunkBytes
 
-// newBlobsEnv stores 2 rows of 10 MiB in each of the 8 Data Shards, 160 MiB in
-// all. Each shard has its own bytes, so compression cannot hide the memory
-// that a scan holds.
+// midScanBound is the most memory that a merged scan over the blobs of
+// newBlobsEnv may hold at one time: one large row and its decoded copies.
+// Eager multi-shard prefetch or buffering of the large values of the 8
+// shards holds 8 rows or more.
+const midScanBound = 13 * blobBytes / 2
+
+// newBlobsEnv stores 2 rows of blobBytes in each of the 8 Data Shards. Each
+// shard has its own bytes, so compression cannot hide the memory that a scan
+// holds.
 func newBlobsEnv(t *testing.T) *multiEnv {
 	e := newMultiEnv(t)
 	e.ddl(step("CREATE TABLE blobs (tn STRING, id INT64, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
@@ -2112,7 +2125,7 @@ func newBlobsEnv(t *testing.T) *multiEnv {
 	for i, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
 		for r := range 2 {
-			payload := strings.Repeat(string(byte('a'+i)), 10<<20)
+			payload := strings.Repeat(string(byte('a'+i)), blobBytes)
 			e.execTenant(tn, step("INSERT INTO blobs (id, body) VALUES (?, ?)", i64(int64(r+1)), types.StringValue(payload)))
 		}
 	}
@@ -2127,8 +2140,11 @@ func newBlobsEnv(t *testing.T) *multiEnv {
 // scanHeldBytes returns the bytes in use whose allocation stack passes through
 // the merged scan. The Data Shard stores run steps on their own goroutines
 // during the scan, and these steps read large values too. A measure of the
-// whole heap counts them; this measure does not. It needs
-// runtime.MemProfileRate = 1, so that the profile records every allocation.
+// whole heap counts them; this measure does not. It also leaves out the
+// blocks that the storage engine reads for the scan and keeps in its cache
+// and its iterators: they are the memory of the store, which has bounds of
+// its own. It needs runtime.MemProfileRate = 1, so that the profile records
+// every allocation.
 func scanHeldBytes(t *testing.T) uint64 {
 	t.Helper()
 	runtime.GC()
@@ -2152,10 +2168,20 @@ func scanHeldBytes(t *testing.T) uint64 {
 	return held
 }
 
+// underMergedScan reports whether stack passes through the merged scan, and
+// the function of this module that made the allocation is not one of the
+// storage engine.
 func underMergedScan(stack []uintptr) bool {
 	frames := runtime.CallersFrames(stack)
+	allocator := ""
 	for {
 		f, more := frames.Next()
+		if allocator == "" && strings.HasPrefix(f.Function, "github.com/osmiadb/osmia/") {
+			allocator = f.Function
+			if strings.HasPrefix(allocator, "github.com/osmiadb/osmia/internal/storage/") {
+				return false
+			}
+		}
 		for _, name := range []string{
 			"queryprocessor.(*MultiView).scanMerged",
 			"queryprocessor.scanChunkFromSnap",
@@ -2195,7 +2221,7 @@ func probeMergedScan(t *testing.T, e *multiEnv, onRow func(row []types.Value)) (
 		},
 	}
 	if err := e.query.Query(t.Context(), tenant.ID{}, "SELECT tn, id, body FROM blobs", nil, probe); err != nil {
-		t.Fatalf("streaming Query over 8x2x10MiB blobs failed: %v", err)
+		t.Fatalf("streaming Query over the blobs of 8 shards failed: %v", err)
 	}
 	if want := 2 * len(shardmap.DefaultDataShardIDs()); rows != want {
 		t.Fatalf("rows = %d, want %d", rows, want)
@@ -2206,15 +2232,15 @@ func probeMergedScan(t *testing.T, e *multiEnv, onRow func(row []types.Value)) (
 // Layer 2 MidScanProbe for MultiView.scanMerged: streaming large rows across
 // all 8 Data Shards must not amplify live heap via eager multi-shard chunk
 // prefetching or buffering all 8 large values simultaneously in the merge heap.
-// Another goroutine holds 96 MiB during the probes, as the steps of the stores
-// can, and the measure must not count it.
+// Another goroutine holds the memory of 10 rows during the probes, as the
+// steps of the stores can, and the measure must not count it.
 func TestMultiViewScanMergedMidScanProbeBoundedHeap(t *testing.T) {
 	e := newBlobsEnv(t)
 
 	grow, grown, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	other := testworkers.Start(1, func(int) error {
 		<-grow
-		held := make([]byte, 96<<20)
+		held := make([]byte, 10*blobBytes)
 		grown <- struct{}{}
 		<-release
 		runtime.KeepAlive(held)
@@ -2233,9 +2259,9 @@ func TestMultiViewScanMergedMidScanProbeBoundedHeap(t *testing.T) {
 		t.Fatalf("other goroutine: %v", err)
 	}
 
-	t.Logf("MultiView.scanMerged MidScanProbe: rows=%d peakScanHeld=%d MiB (bound=%d MiB)", rows, peak>>20, midScanBound>>20)
+	t.Logf("MultiView.scanMerged MidScanProbe: rows=%d peakScanHeld=%d KiB (bound=%d KiB)", rows, peak>>10, midScanBound>>10)
 	if peak > midScanBound {
-		t.Fatalf("MultiView.scanMerged MidScanProbe scan held %d MiB, exceeds bound %d MiB (unbounded multi-shard chunk buffering/prefetch)", peak>>20, midScanBound>>20)
+		t.Fatalf("MultiView.scanMerged MidScanProbe scan held %d KiB, exceeds bound %d KiB (unbounded multi-shard chunk buffering/prefetch)", peak>>10, midScanBound>>10)
 	}
 }
 
@@ -2249,9 +2275,9 @@ func TestMultiViewScanMergedMidScanProbeSeesUnboundedBuffer(t *testing.T) {
 		kept = append(kept, slices.Clone(row))
 	})
 	runtime.KeepAlive(kept)
-	t.Logf("MultiView.scanMerged MidScanProbe with kept rows: peakScanHeld=%d MiB (bound=%d MiB)", peak>>20, midScanBound>>20)
+	t.Logf("MultiView.scanMerged MidScanProbe with kept rows: peakScanHeld=%d KiB (bound=%d KiB)", peak>>10, midScanBound>>10)
 	if peak <= midScanBound {
-		t.Fatalf("probe saw %d MiB with every row kept, want more than the bound %d MiB", peak>>20, midScanBound>>20)
+		t.Fatalf("probe saw %d KiB with every row kept, want more than the bound %d KiB", peak>>10, midScanBound>>10)
 	}
 }
 

@@ -1,8 +1,11 @@
 package access
 
 import (
+	"bytes"
 	"errors"
+	"maps"
 	"runtime"
+	"slices"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -14,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -196,11 +200,115 @@ func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 	}
 }
 
-// Measure live HeapAlloc vs account.Statement.Memory() and verify zero leaked
-// accounting bytes across EvalBitmap, ScanBitmap ORDER BY, and ScanBitmapPage.
+// quietTxn reads the keys of a bitmapMemTxn without recording the reads,
+// and walks the keys in an order that it sorts once, so that a read keeps no
+// heap of its own while an operator holds what it holds.
+type quietTxn struct {
+	*bitmapMemTxn
+	sorted []string
+}
+
+func newQuietTxn(m *bitmapMemTxn) *quietTxn {
+	return &quietTxn{bitmapMemTxn: m, sorted: slices.Sorted(maps.Keys(m.keys))}
+}
+
+func (q *quietTxn) Get(_ txn.Source, key []byte) ([]byte, bool, error) { return q.Lookup(key) }
+
+func (q *quietTxn) Lookup(key []byte) ([]byte, bool, error) {
+	v, ok := q.keys[string(key)]
+	return bytes.Clone(v), ok, nil
+}
+
+func (q *quietTxn) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+	return q.LookupRange(lower, upper, fn)
+}
+
+func (q *quietTxn) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+	return q.LookupRangeReverse(lower, upper, fn)
+}
+
+func (q *quietTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	for _, k := range q.sorted {
+		if k < string(lower) || (upper != nil && k >= string(upper)) {
+			continue
+		}
+		if err := fn([]byte(k), bytes.Clone(q.keys[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (q *quietTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	for i := len(q.sorted) - 1; i >= 0; i-- {
+		k := q.sorted[i]
+		if k < string(lower) || (upper != nil && k >= string(upper)) {
+			continue
+		}
+		if err := fn([]byte(k), bytes.Clone(q.keys[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (q *quietTxn) RecordReadRange(txn.Source, []byte, []byte) error { return nil }
+func (q *quietTxn) RecordReadKey(txn.Source, []byte) error           { return nil }
+
+// liveHeap returns the live heap of the process after a full collection.
+func liveHeap() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// heldAmplification returns the growth of the live heap while n calls of an
+// operator hold what they hold at once, divided by the memory that the n
+// calls account. Each call accounts its memory in its own statement. One
+// call accounts only a few KB, and the runtime and the test framework
+// allocate KBs of their own, so one call alone would measure them. hold
+// starts call i, and calls next while the call holds its memory; next
+// starts the next call, or, after the last, measures. hold returns the
+// memory that call i accounted at that time.
+func heldAmplification(t *testing.T, n int, hold func(i int, next func()) int64) float64 {
+	t.Helper()
+	accounted := make([]int64, n)
+	var before, peak uint64
+	var step func(i int)
+	step = func(i int) {
+		if i == n {
+			peak = liveHeap()
+			return
+		}
+		accounted[i] = hold(i, func() { step(i + 1) })
+	}
+	before = liveHeap()
+	step(0)
+	var total int64
+	for i, a := range accounted {
+		if a <= 0 {
+			t.Fatalf("call %d accounted %d B", i, a)
+		}
+		total += a
+	}
+	var delta uint64
+	if peak > before {
+		delta = peak - before
+	}
+	amp := float64(delta) / float64(total)
+	t.Logf("%d calls: accounted=%d B liveHeapDelta=%d B amplification=%.2fx", n, total, delta, amp)
+	return amp
+}
+
+// The memory that EvalBitmap, ScanBitmap ORDER BY, and ScanBitmapPage hold
+// is accounted: the live heap that several calls hold at once grows by at
+// most a few times the memory that they account. Each operator also leaves
+// no accounted bytes after it ends.
 func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 	tbl, idxA, idxB := bitmapMemoryTestTable(t)
-	tx := newBitmapMemTxn()
+	m := newBitmapMemTxn()
 	at := Table{Def: tbl}
 
 	// Insert 3,000 rows with interleaved values so bitmaps stay non-trivial
@@ -218,92 +326,85 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 		}
 		changes = append(changes, Change{New: &r, N: i})
 	}
-	if err := Apply(tx, newBitmapAcct(t), &at, "seed", changes...); err != nil {
+	if err := Apply(m, newBitmapAcct(t), &at, "seed", changes...); err != nil {
 		t.Fatal(err)
 	}
+	tx := newQuietTxn(m)
 
-	liveHeap := func() uint64 {
-		runtime.GC()
-		runtime.GC()
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
-		return m.HeapAlloc
-	}
-
-	// 1. EvalBitmap: RoaringBitmap tracks exact heap bytes (ratio <= 6x).
+	// 1. EvalBitmap: the result holds its bitmap until Release. One result
+	// accounts about 3 KB, so 256 results hold about 780 KB at once.
 	t.Run("EvalBitmap", func(t *testing.T) {
-		acct := newBitmapAcct(t)
-		before := liveHeap()
-		res, err := EvalBitmap(tx, acct, at, &BitmapExpr{
-			Kind: BitmapAnd,
-			Children: []*BitmapExpr{
-				{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
-				{Kind: BitmapRange, IndexID: uint32(idxB), Lower: []Bound{{Value: types.Int64Value(1), Inclusive: true}}},
-			},
+		const calls = 256
+		accts := make([]*account.Statement, calls)
+		results := make([]*BitmapEvalResult, calls)
+		for i := range accts {
+			accts[i] = newBitmapAcct(t)
+		}
+		amp := heldAmplification(t, calls, func(i int, next func()) int64 {
+			res, err := EvalBitmap(tx, accts[i], at, &BitmapExpr{
+				Kind: BitmapAnd,
+				Children: []*BitmapExpr{
+					{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
+					{Kind: BitmapRange, IndexID: uint32(idxB), Lower: []Bound{{Value: types.Int64Value(1), Inclusive: true}}},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			results[i] = res
+			next()
+			return accts[i].Memory()
 		})
-		if err != nil {
-			t.Fatal(err)
+		for i, res := range results {
+			res.Release()
+			if accts[i].Memory() != 0 {
+				t.Fatalf("EvalBitmap leaked %d bytes after Release", accts[i].Memory())
+			}
+			if res.Rows != nil {
+				t.Fatalf("EvalBitmap kept its rows after Release")
+			}
 		}
-		peakAcct := acct.Memory()
-		peakHeap := liveHeap()
-		runtime.KeepAlive(res)
-		res.Release()
-		if acct.Memory() != 0 {
-			t.Fatalf("EvalBitmap leaked %d bytes after Release", acct.Memory())
-		}
-		if peakAcct <= 0 || res.Rows != nil {
-			t.Fatalf("EvalBitmap peakAcct=%d", peakAcct)
-		}
-		var delta uint64
-		if peakHeap > before {
-			delta = peakHeap - before
-		}
-		amp := float64(delta) / float64(peakAcct)
-		t.Logf("EvalBitmap: accounted=%d B liveHeapDelta=%d B amplification=%.2fx", peakAcct, delta, amp)
 		if amp > 4 {
 			t.Errorf("EvalBitmap amplification %.2fx exceeds bound 4x", amp)
 		}
 	})
 
-	// 2. ScanBitmap ORDER BY: measures live heap while candidates are retained,
-	// and verifies zero leak on normal completion and mid-stream callback error.
+	// 2. ScanBitmap ORDER BY: each scan holds its candidates while it calls
+	// back with its first row, and the next scan starts there. It verifies
+	// zero leak on normal completion and mid-stream callback error.
 	t.Run("ScanBitmap/OrderBy", func(t *testing.T) {
-		acct := newBitmapAcct(t)
-		before := liveHeap()
-		var peakAcct int64
-		var peakHeap uint64
-		count := 0
-		err := ScanBitmap(tx, acct, at, BitmapScanOptions{
-			Where:   &BitmapExpr{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
-			OrderBy: []BitmapOrderCol{{IndexID: uint32(idxB)}},
-		}, func(Row, int) (bool, error) {
-			if count == 0 {
-				peakAcct = acct.Memory()
-				peakHeap = liveHeap()
+		const calls = 8
+		amp := heldAmplification(t, calls, func(i int, next func()) int64 {
+			acct := newBitmapAcct(t)
+			var held int64
+			count := 0
+			err := ScanBitmap(tx, acct, at, BitmapScanOptions{
+				Where:   &BitmapExpr{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
+				OrderBy: []BitmapOrderCol{{IndexID: uint32(idxB)}},
+			}, func(Row, int) (bool, error) {
+				if count == 0 {
+					held = acct.Memory()
+					next()
+				}
+				count++
+				return true, nil
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-			count++
-			return true, nil
+			if count != nRows/2 || acct.Memory() != 0 {
+				t.Fatalf("ScanBitmap ORDER BY: count=%d memory=%d, want %d and 0", count, acct.Memory(), nRows/2)
+			}
+			return held
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if count != nRows/2 || acct.Memory() != 0 {
-			t.Fatalf("ScanBitmap ORDER BY: count=%d memory=%d, want %d and 0", count, acct.Memory(), nRows/2)
-		}
-		var delta uint64
-		if peakHeap > before {
-			delta = peakHeap - before
-		}
-		amp := float64(delta) / float64(peakAcct)
-		t.Logf("ScanBitmap ORDER BY: rows=%d accounted=%d B liveHeapDelta=%d B amplification=%.2fx", count, peakAcct, delta, amp)
 		if amp > 6 {
 			t.Errorf("ScanBitmap ORDER BY amplification %.2fx exceeds bound 6x", amp)
 		}
 
 		// Mid-stream error must leave zero leaked bytes.
 		boom := errors.New("stop scan")
-		acct = newBitmapAcct(t)
-		err = ScanBitmap(tx, acct, at, BitmapScanOptions{
+		acct := newBitmapAcct(t)
+		err := ScanBitmap(tx, acct, at, BitmapScanOptions{
 			Where:   &BitmapExpr{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
 			OrderBy: []BitmapOrderCol{{IndexID: uint32(idxB)}},
 		}, func(Row, int) (bool, error) { return false, boom })
@@ -312,40 +413,37 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 		}
 	})
 
-	// 3. ScanBitmapPage tie group (non-covering PK tie-break): measures live
-	// heap while ties are retained, and verifies zero leak on PageStop / error.
+	// 3. ScanBitmapPage tie group (non-covering PK tie-break): each page
+	// holds its ties while it calls back with its first row, and the next
+	// page starts there. It verifies zero leak on PageStop.
 	t.Run("ScanBitmapPage/TieGroup", func(t *testing.T) {
-		acct := newBitmapAcct(t)
-		before := liveHeap()
-		var peakAcct int64
-		var peakHeap uint64
-		count := 0
-		_, err := ScanBitmapPage(tx, acct, at, BitmapPageOptions{
-			OrderIndexID: uint32(idxA),
-			ScanLimit:    PageScanNoLimit,
-		}, func(Row, int) (PageAction, error) {
-			if count == 0 {
-				peakAcct = acct.Memory()
-				peakHeap = liveHeap()
+		const calls = 8
+		amp := heldAmplification(t, calls, func(i int, next func()) int64 {
+			acct := newBitmapAcct(t)
+			var held int64
+			count := 0
+			_, err := ScanBitmapPage(tx, acct, at, BitmapPageOptions{
+				OrderIndexID: uint32(idxA),
+				ScanLimit:    PageScanNoLimit,
+			}, func(Row, int) (PageAction, error) {
+				if count == 0 {
+					held = acct.Memory()
+					next()
+				}
+				count++
+				if count == 10 {
+					return PageStop, nil
+				}
+				return PageContinue, nil
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-			count++
-			if count == 10 {
-				return PageStop, nil
+			if count != 10 || acct.Memory() != 0 {
+				t.Fatalf("ScanBitmapPage tie group: count=%d memory=%d, want 10 and 0", count, acct.Memory())
 			}
-			return PageContinue, nil
+			return held
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if count != 10 || acct.Memory() != 0 {
-			t.Fatalf("ScanBitmapPage tie group: count=%d memory=%d, want 10 and 0", count, acct.Memory())
-		}
-		var delta uint64
-		if peakHeap > before {
-			delta = peakHeap - before
-		}
-		amp := float64(delta) / float64(peakAcct)
-		t.Logf("ScanBitmapPage tie group: accounted=%d B liveHeapDelta=%d B amplification=%.2fx", peakAcct, delta, amp)
 		if amp > 6 {
 			t.Errorf("ScanBitmapPage tie group amplification %.2fx exceeds bound 6x", amp)
 		}

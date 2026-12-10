@@ -1,4 +1,4 @@
-// Package testworkers runs parts of a test on several goroutines.
+// Package testworkers runs the parts of a test on several goroutines.
 //
 // A test with many parts that do not depend on each other, such as a crash
 // at each point of a recording, is slow when it runs them one after the

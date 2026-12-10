@@ -156,7 +156,7 @@ func TestARunPastTheTTLExpiresADay(t *testing.T) {
 		t.Skip("the clock of a server stands at a time only in the test-only build")
 	}
 	size := harness.Size{ClockJumps: 1}
-	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: 9472641251533938065, Root: keepRoot(), Size: size, Variant: "TTL"})
+	rep, err := harness.RunFaults(harness.Context(t), harness.FaultConfig{Seed: 9472641251533938065, Root: keepRoot(), Size: size, Variant: "TTL"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestRunFaultsInjectsTheCutsOfConnections(t *testing.T) {
 // size that it cannot run, before it runs anything.
 func TestRunFaultsRefusesANegativeSize(t *testing.T) {
 	root := t.TempDir()
-	if rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: 1, Root: root, Size: harness.Size{Kills: -1}}); err == nil {
+	if rep, err := harness.RunFaults(harness.Context(t), harness.FaultConfig{Seed: 1, Root: root, Size: harness.Size{Kills: -1}}); err == nil {
 		t.Fatalf("RunFaults = %+v, want an error", rep)
 	}
 	emptyDir(t, root)
@@ -196,7 +196,7 @@ func TestRunFaultsRefusesANegativeSize(t *testing.T) {
 func TestEnoughEndsTheRunsOfTheFaults(t *testing.T) {
 	harness.NeedProcesses(t)
 	calls := 0
-	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: 1, Root: t.TempDir(), Size: harness.Size{Kills: 4, Parallel: 1}, Enough: func(*harness.Result) bool {
+	rep, err := harness.RunFaults(harness.Context(t), harness.FaultConfig{Seed: 1, Root: t.TempDir(), Size: harness.Size{Kills: 4, Parallel: 1}, Enough: func(*harness.Result) bool {
 		calls++
 		return calls == 2
 	}})
@@ -222,7 +222,7 @@ func TestRunFaultsRefusesAnInvalidPart(t *testing.T) {
 	} {
 		root := t.TempDir()
 		cfg.Seed, cfg.Root = 1, root
-		if rep, err := harness.RunFaults(t.Context(), cfg); err == nil {
+		if rep, err := harness.RunFaults(harness.Context(t), cfg); err == nil {
 			t.Fatalf("RunFaults(%+v) = %+v, want an error", cfg, rep)
 		}
 		emptyDir(t, root)

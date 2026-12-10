@@ -32,14 +32,14 @@ func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]Op, []Commi
 		SmallThresholds: true,
 		Defects:         defects,
 	}
-	p, err := startServer(t.Context(), dir, "life-0.spec.json", spec, nil)
+	p, err := startServer(Context(t), dir, "life-0.spec.json", spec, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rec := &recorder{}
 	var loadErr error
 	if p.addr != "" {
-		loadErr = sendAll(t.Context(), p.addr, EntryGRPC, 0, 0, reqs, rec)
+		loadErr = sendAll(Context(t), p.addr, EntryGRPC, 0, 0, reqs, rec)
 	}
 	stop, _, stopErr := endServer(p, dir, 0, syscall.SIGTERM)
 	if err := errors.Join(loadErr, stopErr); err != nil {
@@ -52,7 +52,7 @@ func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]Op, []Commi
 	if err != nil {
 		t.Fatal(err)
 	}
-	mr, err := readMultiCommits(t.Context(), filepath.Join(dataDir, serverWALDir), keep, filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), keep, filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}

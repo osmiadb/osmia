@@ -92,7 +92,7 @@ func TestShortRun(t *testing.T) {
 	for _, ll := range logLayers {
 		for _, seed := range seeds {
 			t.Run(ll.Name+"/seed="+seed.String(), func(t *testing.T) {
-				res, err := harness.Run(t.Context(), harness.Config{Seed: seed, LogLayer: ll, Root: keepRoot()})
+				res, err := harness.Run(harness.Context(t), harness.Config{Seed: seed, LogLayer: ll, Root: keepRoot()})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -105,7 +105,7 @@ func TestShortRun(t *testing.T) {
 	servers := harness.Scenes{}
 	for _, seed := range seeds {
 		t.Run(harness.ServerLogLayer+"/seed="+seed.String(), func(t *testing.T) {
-			res, err := harness.RunServer(t.Context(), harness.ServerConfig{Seed: seed, Root: keepRoot()})
+			res, err := harness.RunServer(harness.Context(t), harness.ServerConfig{Seed: seed, Root: keepRoot()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -182,7 +182,7 @@ func runFaults(t *testing.T, seed harness.Seed, size harness.Size) *harness.Faul
 func runFaultsPart(t *testing.T, seed harness.Seed, size harness.Size, part harness.FaultPart) *harness.FaultReport {
 	t.Helper()
 	harness.NeedProcesses(t)
-	rep, err := harness.RunFaults(t.Context(), harness.FaultConfig{Seed: seed, Root: keepRoot(), Size: size, Part: part})
+	rep, err := harness.RunFaults(harness.Context(t), harness.FaultConfig{Seed: seed, Root: keepRoot(), Size: size, Part: part})
 	if err != nil {
 		t.Fatal(err)
 	}

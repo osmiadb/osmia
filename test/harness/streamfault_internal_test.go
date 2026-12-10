@@ -107,7 +107,7 @@ func (s *compactServer) held() []string {
 // again, and then the next event, before it keeps a delivery in process.
 func TestCompactDriveAcksTwoEventsAfterALateAck(t *testing.T) {
 	s := newCompactServer(t, []string{"e0", "e1", "e2", "e3"}, map[int]bool{0: true})
-	_, stuck, err := driveCompact(t.Context(), s, 0, 0, &recorder{})
+	_, stuck, err := driveCompact(Context(t), s, 0, 0, &recorder{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestCompactDriveAcksTwoEventsAfterALateAck(t *testing.T) {
 func TestCompactDriveIsStuckWithoutEvents(t *testing.T) {
 	for _, pending := range [][]string{nil, {"e0"}} {
 		s := newCompactServer(t, pending, nil)
-		_, stuck, err := driveCompact(t.Context(), s, 0, 0, &recorder{})
+		_, stuck, err := driveCompact(Context(t), s, 0, 0, &recorder{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -157,7 +157,7 @@ func TestCompactDriveIsStuckWithoutEvents(t *testing.T) {
 func TestCompactDriveEndsWithTheServer(t *testing.T) {
 	s := newCompactServer(t, []string{"e0", "e1", "e2"}, nil)
 	s.waitErr = fmt.Errorf("%w: the connection ended", errNoAnswer)
-	_, stuck, err := driveCompact(t.Context(), s, 0, 0, &recorder{})
+	_, stuck, err := driveCompact(Context(t), s, 0, 0, &recorder{})
 	if err != nil || stuck {
 		t.Errorf("the drive ended with the error %v and stuck %v, want no error and not stuck", err, stuck)
 	}
@@ -168,7 +168,7 @@ func TestCompactDriveEndsWithTheServer(t *testing.T) {
 	unread := errors.New("the count is not an INT64")
 	s = newCompactServer(t, []string{"e0", "e1", "e2"}, nil)
 	s.waitErr = unread
-	if _, _, err := driveCompact(t.Context(), s, 0, 0, &recorder{}); !errors.Is(err, unread) {
+	if _, _, err := driveCompact(Context(t), s, 0, 0, &recorder{}); !errors.Is(err, unread) {
 		t.Errorf("the drive ended with the error %v, want %v", err, unread)
 	}
 }

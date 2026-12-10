@@ -27,7 +27,7 @@ func skipScaleWithRace(t *testing.T) {
 // many tenants, within the error.
 func TestScaleTheMemoryOfTheConsumersDoesNotGrowWithIdleTenants(t *testing.T) {
 	skipScaleWithRace(t)
-	m, err := harness.MeasureConsumerMemory(t.Context(), t.TempDir())
+	m, err := harness.MeasureConsumerMemory(harness.Context(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestScaleTheMemoryOfTheConsumersDoesNotGrowWithIdleTenants(t *testing.T) {
 // partly deleted.
 func TestScaleTheDiskOfTheConsumersStaysBoundedWithOutOfOrderAcks(t *testing.T) {
 	skipScaleWithRace(t)
-	d, err := harness.MeasureConsumerDisk(t.Context(), t.TempDir())
+	d, err := harness.MeasureConsumerDisk(harness.Context(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

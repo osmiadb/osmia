@@ -29,7 +29,7 @@ func TestModelCheckReportsADefectThatEveryStateMachineRepeats(t *testing.T) {
 		t.Run(tc.defect, func(t *testing.T) {
 			testport.SetDefect(tc.defect, true)
 			t.Cleanup(func() { testport.SetDefect(tc.defect, false) })
-			res, err := harness.Run(t.Context(), harness.Config{Seed: harness.FixedSeeds()[0], LogLayer: harness.Mem, Root: t.TempDir()})
+			res, err := harness.Run(harness.Context(t), harness.Config{Seed: harness.FixedSeeds()[0], LogLayer: harness.Mem, Root: t.TempDir()})
 			if err != nil {
 				t.Fatal(err)
 			}

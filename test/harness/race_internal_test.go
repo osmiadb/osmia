@@ -26,7 +26,7 @@ func TestARaceReportFailsTheLife(t *testing.T) {
 	NeedProcesses(t)
 	server := func(sig syscall.Signal) func(t *testing.T, dir string) error {
 		return func(t *testing.T, dir string) error {
-			p, err := startServer(t.Context(), dir, "life-0.spec.json", serverSpec{Args: serverArgs(filepath.Join(dir, "data")), Race: true}, nil)
+			p, err := startServer(Context(t), dir, "life-0.spec.json", serverSpec{Args: serverArgs(filepath.Join(dir, "data")), Race: true}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -47,7 +47,7 @@ func TestARaceReportFailsTheLife(t *testing.T) {
 				t.Fatal(err)
 			}
 			spec := childSpec{Data: data, History: filepath.Join(dir, fileHistory), Trace: filepath.Join(dir, "life-0.trace"), Out: filepath.Join(dir, "life-0.json"), Race: true}
-			_, _, err := runChild(t.Context(), dir, 0, spec)
+			_, _, err := runChild(Context(t), dir, 0, spec)
 			return err
 		}, "life 0: the child process reported a data race"},
 	} {

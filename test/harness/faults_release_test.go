@@ -19,14 +19,14 @@ func TestRunFaultsRefusesTheFaultsOfTheTestOnlyBuild(t *testing.T) {
 		{Size: harness.Size{Kills: 1}, Defects: []string{"events_without_table_changes"}},
 	} {
 		cfg.Seed, cfg.Root = 1, t.TempDir()
-		if rep, err := harness.RunFaults(t.Context(), cfg); err == nil {
+		if rep, err := harness.RunFaults(harness.Context(t), cfg); err == nil {
 			t.Fatalf("RunFaults(%+v) = %+v, want an error", cfg, rep)
 		}
 		emptyDir(t, cfg.Root)
 	}
 	root := t.TempDir()
 	cfg := harness.ProcessConfig{Seed: 1, Root: root, Lives: []harness.Life{{Load: true}}, Defects: []string{"events_without_table_changes"}}
-	if res, err := harness.RunProcess(t.Context(), cfg); err == nil {
+	if res, err := harness.RunProcess(harness.Context(t), cfg); err == nil {
 		t.Fatalf("RunProcess(%+v) = %+v, want an error", cfg, res)
 	}
 	emptyDir(t, root)

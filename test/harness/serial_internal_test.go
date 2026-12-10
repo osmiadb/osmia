@@ -57,7 +57,7 @@ func runSerialCheck(t *testing.T, ops []Op, commits []Commit, state Model) []Vio
 	if err != nil {
 		t.Fatal(err)
 	}
-	vs, err := checkSerial(t.Context(), filepath.Join(t.TempDir(), "serial"), c, state)
+	vs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, state)
 	if err != nil {
 		t.Fatal(err)
 	}

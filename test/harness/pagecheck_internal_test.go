@@ -124,8 +124,8 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(t.Context(), dir, 0, dataDir, func(addr string) error {
-		return sendAll(t.Context(), addr, EntryGRPC, 0, 0, reqs, rec)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
+		return sendAll(Context(t), addr, EntryGRPC, 0, 0, reqs, rec)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +137,7 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mr, err := readMultiCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
 
-	stop, err := runServerLife(t.Context(), dir, 0, dataDir, func(addr string) error {
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
 		c1, err := newServerClient(addr, EntryGRPC)
 		if err != nil {
 			return err
@@ -213,7 +213,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 				},
 			},
 		}
-		if err := sendAll(t.Context(), addr, EntryGRPC, 0, 0, setup, rec); err != nil {
+		if err := sendAll(Context(t), addr, EntryGRPC, 0, 0, setup, rec); err != nil {
 			return err
 		}
 
@@ -229,7 +229,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 				tenant: tn,
 				steps:  []Step{page1},
 				decide: func(results []StepResult) ([]Step, bool) {
-					_, _, _, concurrentErr = c2.sendOp(t.Context(), 0, 1, txOp{
+					_, _, _, concurrentErr = c2.sendOp(Context(t), 0, 1, txOp{
 						method: MethodExecuteTx,
 						tenant: tn,
 						steps: []Step{
@@ -243,7 +243,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 					}, false
 				},
 			}
-			o, _, _, err := c1.sendOp(t.Context(), 0, 0, tx1, rec)
+			o, _, _, err := c1.sendOp(Context(t), 0, 0, tx1, rec)
 			if err != nil {
 				t.Fatalf("%s: sendOp tx1: %v", name, err)
 			}
@@ -292,7 +292,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mr, err := readMultiCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
 
-	stop, err := runServerLife(t.Context(), dir, 0, dataDir, func(addr string) error {
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
 		c1, err := newServerClient(addr, EntryGRPC)
 		if err != nil {
 			return err
@@ -341,7 +341,7 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 				},
 			},
 		}
-		if err := sendAll(t.Context(), addr, EntryGRPC, 0, 0, setup, rec); err != nil {
+		if err := sendAll(Context(t), addr, EntryGRPC, 0, 0, setup, rec); err != nil {
 			return err
 		}
 
@@ -356,7 +356,7 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 			steps:  []Step{{SQL: baseSQL, PageSize: 2, PageDir: PageForward}},
 			decide: func(results []StepResult) ([]Step, bool) {
 				page2Tok = results[0].NextPageToken
-				_, _, _, w1Err = c2.sendOp(t.Context(), 0, 1, txOp{
+				_, _, _, w1Err = c2.sendOp(Context(t), 0, 1, txOp{
 					method: MethodExecuteTx,
 					steps: []Step{
 						{SQL: "DELETE FROM t0 WHERE k = 4"},
@@ -367,7 +367,7 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 				return []Step{{SQL: baseSQL, PageSize: 2, PageToken: page2Tok, PageDir: PageForward}}, false
 			},
 		}
-		o, _, res, err := c1.sendOp(t.Context(), 0, 0, tx, rec)
+		o, _, res, err := c1.sendOp(Context(t), 0, 0, tx, rec)
 		if err != nil {
 			return err
 		}
@@ -393,7 +393,7 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mr, err := readMultiCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}

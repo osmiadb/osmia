@@ -92,7 +92,7 @@ func TestTraceTellsWhereAKillLanded(t *testing.T) {
 func runServerFaultLives(t *testing.T, run serverRun) *Result {
 	t.Helper()
 	NeedProcesses(t)
-	res, injected, err := runServerFault(t.Context(), t.TempDir(), run)
+	res, injected, err := runServerFault(Context(t), t.TempDir(), run)
 	if err != nil {
 		t.Fatal(err)
 	}

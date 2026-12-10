@@ -138,7 +138,7 @@ func TestHashShardDir(t *testing.T) {
 func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	NeedProcesses(t)
 	seed := Seed(5)
-	sc, stopped, err := recordServerScenario(t.Context(), t.TempDir(), seed, nil)
+	sc, stopped, err := recordServerScenario(Context(t), t.TempDir(), seed, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,11 +184,11 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 
 	for _, b := range sampled {
 		fate := fateAt(seed, b)
-		gotVs, gotScenes, err := checkServerCrash(t.Context(), sc, b, fate)
+		gotVs, gotScenes, err := checkServerCrash(Context(t), sc, b, fate)
 		if err != nil {
 			t.Fatalf("cached checkServerCrash(%d): %v", b, err)
 		}
-		wantVs, wantScenes, err := checkServerCrash(t.Context(), uncached, b, fate)
+		wantVs, wantScenes, err := checkServerCrash(Context(t), uncached, b, fate)
 		if err != nil {
 			t.Fatalf("uncached checkServerCrash(%d): %v", b, err)
 		}
@@ -223,7 +223,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 			continue
 		}
 		var probeFrames []commitlog.FrameEntry
-		_ = clProbe.ScanFrames(t.Context(), func(fes []commitlog.FrameEntry) error {
+		_ = clProbe.ScanFrames(Context(t), func(fes []commitlog.FrameEntry) error {
 			probeFrames = append(probeFrames, fes...)
 			return nil
 		})
@@ -286,11 +286,11 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		noUniqueCache:     true,
 		skipProbes:        true,
 	}
-	gotSH4Vs, gotSH4Scenes, err := checkServerCrash(t.Context(), sh4Cached, lastB, keepFate)
+	gotSH4Vs, gotSH4Scenes, err := checkServerCrash(Context(t), sh4Cached, lastB, keepFate)
 	if err != nil {
 		t.Fatalf("sh4 cached checkServerCrash: %v", err)
 	}
-	wantSH4Vs, wantSH4Scenes, err := checkServerCrash(t.Context(), sh4Uncached, lastB, keepFate)
+	wantSH4Vs, wantSH4Scenes, err := checkServerCrash(Context(t), sh4Uncached, lastB, keepFate)
 	if err != nil {
 		t.Fatalf("sh4 uncached checkServerCrash: %v", err)
 	}
@@ -345,7 +345,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		stopSc.leaderTimeByShard[sid] = [][]Violation{{}}
 	}
 	stopBoundary := len(stopRec.Ops())
-	wantStopVs, _, err := checkServerCrash(t.Context(), stopSc, stopBoundary, keepFate)
+	wantStopVs, _, err := checkServerCrash(Context(t), stopSc, stopBoundary, keepFate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 
 	if err := testworkers.EachOn(4, 16, func(i int) error {
 		fate := fateAt(seed, lastB)
-		vs, _, cerr := checkServerCrash(t.Context(), sh4Cached, lastB, fate)
+		vs, _, cerr := checkServerCrash(Context(t), sh4Cached, lastB, fate)
 		if cerr != nil {
 			return cerr
 		}
@@ -369,7 +369,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 			vs[j].Message = fmt.Sprintf("worker-%d: %s", i, vs[j].Message)
 		}
 
-		svs, _, serr := checkServerCrash(t.Context(), stopSc, stopBoundary, keepFate)
+		svs, _, serr := checkServerCrash(Context(t), stopSc, stopBoundary, keepFate)
 		if serr != nil {
 			return serr
 		}
@@ -385,7 +385,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	}
 
 	// Confirm cached SH-4 violations remained unmutated after parallel mutations.
-	postSH4Vs, _, err := checkServerCrash(t.Context(), sh4Cached, lastB, keepFate)
+	postSH4Vs, _, err := checkServerCrash(Context(t), sh4Cached, lastB, keepFate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +459,7 @@ func TestHashNodeDiskAndCriticalFates(t *testing.T) {
 
 func TestNodeResumptionProbesExerciseAllFiveProbes(t *testing.T) {
 	NeedProcesses(t)
-	sc, stopped, err := recordServerScenario(t.Context(), t.TempDir(), Seed(4), nil)
+	sc, stopped, err := recordServerScenario(Context(t), t.TempDir(), Seed(4), nil)
 	if err != nil || len(stopped) > 0 {
 		t.Fatalf("recordServerScenario: stopped=%v err=%v", stopped, err)
 	}
@@ -475,7 +475,7 @@ func TestNodeResumptionProbesExerciseAllFiveProbes(t *testing.T) {
 			continue
 		}
 		for _, f := range []crashFate{loseFate, keepFate} {
-			vs, _, cerr := checkServerCrash(t.Context(), sc, b, f)
+			vs, _, cerr := checkServerCrash(Context(t), sc, b, f)
 			if cerr != nil {
 				t.Fatalf("checkServerCrash(%d, %s): %v", b, f.name, cerr)
 			}

@@ -16,6 +16,8 @@
 // the time left until the deadline as its -timeout, so the arguments set no
 // -timeout. The -timeout ends a test binary that still runs at the
 // deadline. It is a limit for a broken stress, and not the way a hang ends.
+// A pass in which no test starts is the last pass: each pass runs the same
+// tests, so a later pass would start none either.
 //
 // # A stop on no progress
 //
@@ -41,6 +43,7 @@
 // error of stress. After each pass, stress writes a line with its number,
 // its result (passed, failed, or stopped), and its time to the standard
 // error. When it stops a pass, it also writes a line that names the tests.
+// After a pass that started no test, it writes a line that says so.
 //
 // # Files
 //
@@ -140,6 +143,12 @@ func run(args []string, stdout, stderr io.Writer, e env) int {
 		longest = max(longest, took)
 		if _, err := fmt.Fprintf(stderr, "stress: pass %d %s in %s\n", n, result, took.Round(time.Second)); err != nil {
 			return fail(stderr, err)
+		}
+		if !p.ran {
+			if _, err := fmt.Fprintf(stderr, "stress: pass %d started no test, so no later pass starts\n", n); err != nil {
+				return fail(stderr, err)
+			}
+			break
 		}
 		if end.Sub(start)+longest > cfg.budget {
 			break

@@ -497,6 +497,7 @@ jobs:
           ISSUES: ${{ needs.plan.outputs.issues }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
           dir="$RUNNER_TEMP/report"
           mkdir -p "$dir"
           # outcome writes the outcome of the row of runner $1, package $2,
@@ -572,13 +573,13 @@ jobs:
           # names its commit in the name of its job round.
           awk -F '\t' '!seen[$1]++ { print $1 }' "$dir/classified.tsv" > "$dir/wanted"
           : > "$dir/last.tsv"
-          gh api "repos/$GH_REPO/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=50" \
+          gh_retry api "repos/$GH_REPO/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=50" \
             --jq ".workflow_runs[] | select(.display_title == \"explore main\" and .id != $GITHUB_RUN_ID) | .id" > "$dir/runs"
           while IFS= read -r id; do
             if [ "$(wc -l < "$dir/last.tsv")" -eq "$(wc -l < "$dir/wanted")" ]; then
               break
             fi
-            gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" --paginate --jq '.jobs[] | [.name, .conclusion] | @tsv' > "$dir/jobs"
+            gh_retry api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" --paginate --jq '.jobs[] | [.name, .conclusion] | @tsv' > "$dir/jobs"
             sha=$(awk -F '\t' '$1 ~ /^round \([0-9a-f]+\)$/ { s = $1; sub(/^round \(/, "", s); sub(/\)$/, "", s); print s }' "$dir/jobs")
             if [ -z "$sha" ]; then
               continue

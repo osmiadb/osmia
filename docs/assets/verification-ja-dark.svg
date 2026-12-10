@@ -23,7 +23,7 @@
   <circle cx="566" cy="36" r="4" fill="#6c8cff"/>
   <text x="578" y="40" fill="#a8bfff" font-size="11.5" font-weight="600">構造検査・障害注入</text>
   <circle cx="734" cy="36" r="4" fill="#4cd4c7"/>
-  <text x="746" y="40" fill="#8beae0" font-size="11.5" font-weight="600">独立オラクル・定期実行</text>
+  <text x="746" y="40" fill="#8beae0" font-size="11.5" font-weight="600">独立オラクル・探索</text>
 
   <!-- Stage 1: Single-Source Codegen & Compile-Time Guards -->
   <rect x="36" y="58" width="848" height="110" rx="12" fill="#121824" stroke="#1f293b" stroke-width="1"/>
@@ -103,6 +103,6 @@
   <text x="54" y="429" fill="#94a3b8" font-size="10.2">State Machine に欠陥を仕込み、オラクルが見抜くことを検証</text>
 
   <rect x="468" y="388" width="416" height="54" rx="10" fill="#102830" stroke="#236168" stroke-width="1.1"/>
-  <text x="486" y="410" fill="#8beae0" font-size="11.3" font-weight="700">6. 定期ストレステストと並列ファジング (stress · fuzz)</text>
-  <text x="486" y="429" fill="#cbd5e1" font-size="10.2">1 日 4 回の新 seed 実行と日次ファジングで失敗時に自動起票</text>
+  <text x="486" y="410" fill="#8beae0" font-size="11.3" font-weight="700">6. ストレステストと並列ファジング (stress · fuzz)</text>
+  <text x="486" y="429" fill="#cbd5e1" font-size="10.2">新しい種とファズ入力で、未知の失敗を探す</text>
 </svg>

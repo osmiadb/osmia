@@ -28,10 +28,13 @@ import (
 // chunkStore simulates the KV Store state applied from journal entries for
 // ReadChunk calls in Adjudicator bitmap tests.
 type chunkStore struct {
-	mu       sync.Mutex
-	j        *journal
-	applied  logentry.LSN
-	chunks   map[string][]byte
+	mu      sync.Mutex
+	j       *journal
+	applied logentry.LSN
+	chunks  map[string][]byte
+	// keys holds the keys of chunks in order, for the reads of a range. Each
+	// write of chunks goes through put or del, which keep it.
+	keys     []string
 	reads    []chunkRead
 	readHook func(key string, from logentry.LSN)
 	readErr  error
@@ -57,6 +60,24 @@ func newChunkStore(j *journal) *chunkStore {
 	return &chunkStore{j: j, chunks: map[string][]byte{}, streams: map[logentry.StreamID]*testStream{}}
 }
 
+// put writes the value of key, and del deletes key.
+func (cs *chunkStore) put(key string, value []byte) {
+	if _, in := cs.chunks[key]; !in {
+		i, _ := slices.BinarySearch(cs.keys, key)
+		cs.keys = slices.Insert(cs.keys, i, key)
+	}
+	cs.chunks[key] = value
+}
+
+func (cs *chunkStore) del(key string) {
+	if _, in := cs.chunks[key]; !in {
+		return
+	}
+	i, _ := slices.BinarySearch(cs.keys, key)
+	cs.keys = slices.Delete(cs.keys, i, i+1)
+	delete(cs.chunks, key)
+}
+
 // applyLocked advances cs up to the latest entry in cs.j.
 func (cs *chunkStore) applyLocked() {
 	cs.j.mu.Lock()
@@ -73,15 +94,19 @@ func (cs *chunkStore) applyLocked() {
 			case logentry.TablePut:
 				// A key with an empty value is a key: the KV Store reads it
 				// back with a value that is not nil.
-				cs.chunks[string(m.Key)] = append([]byte{}, m.Value...)
+				cs.put(string(m.Key), append([]byte{}, m.Value...))
 			case logentry.TableDelete:
-				delete(cs.chunks, string(m.Key))
+				cs.del(string(m.Key))
 			case logentry.TableDeleteRange:
-				for k := range cs.chunks {
-					if bytes.Compare([]byte(k), m.Lower) >= 0 && (m.Upper == nil || bytes.Compare([]byte(k), m.Upper) < 0) {
-						delete(cs.chunks, k)
-					}
+				lo, _ := slices.BinarySearch(cs.keys, string(m.Lower))
+				hi := len(cs.keys)
+				if m.Upper != nil {
+					hi, _ = slices.BinarySearch(cs.keys, string(m.Upper))
 				}
+				for _, k := range cs.keys[lo:hi] {
+					delete(cs.chunks, k)
+				}
+				cs.keys = slices.Delete(cs.keys, lo, hi)
 			case logentry.StreamAppend:
 				st := cs.streams[m.Stream]
 				if st == nil {
@@ -92,7 +117,7 @@ func (cs *chunkStore) applyLocked() {
 					panic(fmt.Sprintf("the entry at LSN %d appends to stream %d at position %d, and the stream has %d events", cs.applied, m.Stream, m.Position, len(st.events)))
 				}
 				st.events = append(st.events, m.Events...)
-				cs.chunks[string(keyspace.StreamEndKey(uint64(m.Stream)))] = binary.BigEndian.AppendUint64(nil, uint64(len(st.events)))
+				cs.put(string(keyspace.StreamEndKey(uint64(m.Stream))), binary.BigEndian.AppendUint64(nil, uint64(len(st.events))))
 			case logentry.StreamDelete:
 				st := cs.streams[m.Stream]
 				for _, r := range m.Ranges {
@@ -169,7 +194,7 @@ func TestConcurrentBitmapEditsMergeWithoutLostUpdatesOrFalseConflicts(t *testing
 	for i := range uint16(8) {
 		seed.Set(i)
 	}
-	cs.chunks[string(k)] = seed.Encode()
+	cs.put(string(k), seed.Encode())
 
 	const workers = 16
 	const bitsPerWorker = 32

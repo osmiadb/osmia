@@ -115,7 +115,7 @@ func TestConcurrentColumnarAppendsGetContiguousSequenceNumbers(t *testing.T) {
 	tenants := []string{"t1", "t2"}
 	keyOf := map[string][]byte{"t1": seqKey(t, 7, "t1"), "t2": seqKey(t, 7, "t2")}
 	// The state holds the counter of t2, which the cache does not hold.
-	cs.chunks[string(keyOf["t2"])] = encodeSeqCounter(100)
+	cs.put(string(keyOf["t2"]), encodeSeqCounter(100))
 
 	const workers, steps = 8, 16
 	calls := testworkers.Start(workers, func(id int) error {
@@ -173,7 +173,7 @@ func TestConcurrentPreloadsOfACounterGiveNumbersThatDoNotOverlap(t *testing.T) {
 		j := newJournal(0)
 		cs := newChunkStore(j)
 		key := seqKey(t, 3, "")
-		cs.chunks[string(key)] = encodeSeqCounter(10)
+		cs.put(string(key), encodeSeqCounter(10))
 		bothReading := make(chan struct{}, 2)
 		release := make(chan struct{})
 		cs.readHook = func(string, logentry.LSN) {
@@ -355,7 +355,7 @@ func TestAnAppendPastTheHighestSequenceNumberFails(t *testing.T) {
 	cs := newChunkStore(j)
 	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
 	key := seqKey(t, 9, "t1")
-	cs.chunks[string(key)] = encodeSeqCounter(math.MaxUint64 - 3)
+	cs.put(string(key), encodeSeqCounter(math.MaxUint64-3))
 
 	_, err := a.Commit(t.Context(), Request{ColumnarAppends: []commitrequest.ColumnarAppend{
 		columnarAppend(key, 9, "t1", 2),

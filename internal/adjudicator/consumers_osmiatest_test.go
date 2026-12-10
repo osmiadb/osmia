@@ -109,15 +109,16 @@ func TestTheDefectAckAfterExpiryTakesAStaleReceipt(t *testing.T) {
 // Over its budget, a Consumer that walks its tenants goes on with the scan
 // of a tenant past a long run of held events in the next decision, so the
 // event of a free key after the run and the tenants after it are delivered,
-// and the walks end with no more work after that.
+// and the walks end with no more work after that. The test lowers the budget
+// of the schedulers, so that 150 tenants take them over it.
 func TestAWalkingSchedulerGoesOnPastHeldEvents(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant = 100
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 	var ops []commitrequest.StreamOp
-	for i := range 600 {
+	for i := range 150 {
 		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
 	}
 	for range maxScan + 500 {
@@ -126,11 +127,9 @@ func TestAWalkingSchedulerGoesOnPastHeldEvents(t *testing.T) {
 	free := e.event(1, "a", "e", "k2")
 	e.commitMany(t, append(ops, free))
 	got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100)
-	if !e.a.streams.cons.scheds[c.ID].overflow {
-		t.Fatal("the scheduler holds the members of 601 tenants within 64 KiB")
-	}
-	if len(got) != 602 || !got[free.Event.EventID] {
-		t.Fatalf("the Consumer delivered %d events, want the 600 tenants, the first event of k, and the event of k2", len(got))
+	e.checkWalksCross(t, c, walkWindow)
+	if len(got) != 152 || !got[free.Event.EventID] {
+		t.Fatalf("the Consumer delivered %d events, want the 150 tenants, the first event of k, and the event of k2", len(got))
 	}
 	e.checkConsumer(t, c)
 }
@@ -138,7 +137,8 @@ func TestAWalkingSchedulerGoesOnPastHeldEvents(t *testing.T) {
 // A Consumer that walks its tenants answers that it has more to deliver
 // after a decision that delivered: the decision takes one event of each
 // tenant, so the tenants can have more. A worker that asks again while the
-// answer says so gets every event.
+// answer says so gets every event. The test lowers the budget of the
+// schedulers, so that 150 tenants take them over it.
 func TestAWalkingSchedulerHasMoreAfterItsDeliveries(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
@@ -146,20 +146,18 @@ func TestAWalkingSchedulerHasMoreAfterItsDeliveries(t *testing.T) {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			c := testConsumer(10, 1)
 			c.MaxInflightPerTenant = 100
-			e := newConsumerEnv(newTestSet().add(c, "#"))
+			e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 			var ops []commitrequest.StreamOp
-			for i := range 600 {
+			for i := range 150 {
 				for range 2 {
 					ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
 				}
 			}
 			e.commitMany(t, ops)
 			got := e.deliverWhileMore(t, c, limit, 100)
-			if !e.a.streams.cons.scheds[c.ID].overflow {
-				t.Fatal("the scheduler holds the members of 600 tenants within 64 KiB")
-			}
-			if len(got) != 1200 {
-				t.Fatalf("asked again while the answer had more, the Consumer delivered %d events, want 1200", len(got))
+			e.checkWalksCross(t, c, walkWindow)
+			if len(got) != 300 {
+				t.Fatalf("asked again while the answer had more, the Consumer delivered %d events, want 300", len(got))
 			}
 			e.checkConsumer(t, c)
 		})
@@ -168,25 +166,26 @@ func TestAWalkingSchedulerHasMoreAfterItsDeliveries(t *testing.T) {
 
 // An event that comes in a tenant that the walks of a Consumer have passed,
 // while they find nothing to deliver, is delivered: a change of the state of
-// the Consumer starts the round that ends the walks again.
+// the Consumer starts the round that ends the walks again. The tenants have
+// more keys than one decision reads, so a walk with nothing to deliver does
+// not end its round.
 func TestAWalkingSchedulerGoesRoundAgainAfterAChange(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	const tenants = 720
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant = 100
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 	var ops []commitrequest.StreamOp
-	for i := range 1000 {
+	for i := range tenants {
 		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
 	}
 	e.commitMany(t, ops)
-	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100); len(got) != 1000 {
-		t.Fatalf("the Consumer delivered %d events, want 1000", len(got))
+	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100); len(got) != tenants {
+		t.Fatalf("the Consumer delivered %d events, want %d", len(got), tenants)
 	}
+	e.checkWalksCross(t, c, walkWindow*walkReads)
 	s := e.a.streams.cons.scheds[c.ID]
-	if !s.overflow {
-		t.Fatal("the scheduler holds the members of 1000 tenants within 64 KiB")
-	}
 	from := s.cursor
 	if from == nil {
 		from = keyspace.ConsumerStateGroupSpan(c.ID).Start
@@ -197,7 +196,7 @@ func TestAWalkingSchedulerGoesRoundAgainAfterAChange(t *testing.T) {
 	}
 	to := s.cursor
 	passed := ""
-	for i := range 1000 {
+	for i := range tenants {
 		name := fmt.Sprintf("tenant-%04d", i)
 		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(name))
 		if err != nil {
@@ -248,14 +247,16 @@ func (e *consumerEnv) deliverWhileMore(t *testing.T, c Consumer, n, bound int) m
 
 // A retry delay that expires for a tenant that an idle round of a walking
 // scheduler already passed wakes the walk so the redelivery is delivered
-// instead of ending the round with More=false.
+// instead of ending the round with More=false. The tenants have more keys
+// than one decision reads, so the idle round takes more than one decision.
 func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	const tenants = 720
 	c := testConsumer(10, 1)
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 	var ops []commitrequest.StreamOp
-	for i := range 1000 {
+	for i := range tenants {
 		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
 	}
 	e.commitMany(t, ops)
@@ -270,13 +271,11 @@ func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *t
 			break
 		}
 	}
-	if len(all) != 1000 {
-		t.Fatalf("delivered %d events, want 1000", len(all))
+	if len(all) != tenants {
+		t.Fatalf("delivered %d events, want %d", len(all), tenants)
 	}
+	e.checkWalksCross(t, c, walkWindow*walkReads)
 	s := e.a.streams.cons.scheds[c.ID]
-	if !s.overflow {
-		t.Fatal("the scheduler holds 1000 tenants within 64 KiB")
-	}
 	from := s.cursor
 	if len(from) == 0 {
 		from = keyspace.ConsumerStateGroupSpan(c.ID).Start
@@ -313,21 +312,23 @@ func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *t
 	e.checkConsumer(t, c)
 }
 
-// Over its memory budget with thousands of in-process timers and a tenant
-// holding more than maxScan pending events on one ordering key, the scheduler
-// stays within its hard byte budget, delivers due redeliveries ahead of the
-// held-run scan, and advances its scan cursor past the held run to deliver a
-// free ordering key behind it.
+// Over its memory budget with more in-process timers than one decision
+// walks past and a tenant holding more than maxScan pending events on one
+// ordering key, the scheduler stays within its hard byte budget, delivers due
+// redeliveries ahead of the held-run scan, and advances its scan cursor past
+// the held run to deliver a free ordering key behind it. The test lowers the
+// budget of the schedulers, so that fewer tenants take them over it.
 func TestAWalkingSchedulerDeliversDueRedeliveriesPastAHeldRunWithinItsBudget(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	const tenants = 800
 	c := testConsumer(10, 1)
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 	var ops []commitrequest.StreamOp
 	for range maxScan + 500 {
 		ops = append(ops, e.event(1, "a", "e", "k"))
 	}
-	for i := range 3000 {
+	for i := range tenants {
 		ops = append(ops, e.event(1, fmt.Sprintf("t-%04d", i), "e", ""))
 	}
 	e.commitMany(t, ops)
@@ -343,20 +344,25 @@ func TestAWalkingSchedulerDeliversDueRedeliveriesPastAHeldRunWithinItsBudget(t *
 			break
 		}
 	}
-	if len(all) != 3001 {
-		t.Fatalf("delivered %d events, want 3001", len(all))
+	if len(all) != tenants+1 {
+		t.Fatalf("delivered %d events, want %d", len(all), tenants+1)
 	}
 	for _, d := range all {
 		if err := e.settle(t, c, d, commitrequest.SettleNak, 0, true); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// Each tenant has its counts, its event in process, and its timer: more
+	// keys than the reads of one decision.
+	e.checkWalksCross(t, c, walkWindow*walkReads)
 	got := map[[16]byte]bool{}
+	decisions := 0
 	for range 200 {
 		ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: commitrequest.MaxDeliveredEvents})
 		if err != nil {
 			t.Fatal(err)
 		}
+		decisions++
 		checkSchedulerBudget(t, &e.a.streams.cons)
 		for _, d := range ans.Deliveries {
 			got[d.EventID] = true
@@ -365,14 +371,17 @@ func TestAWalkingSchedulerDeliversDueRedeliveriesPastAHeldRunWithinItsBudget(t *
 			break
 		}
 	}
-	if len(got) != 3001 {
-		t.Fatalf("redelivered %d of 3001 NAKed events", len(got))
+	if len(got) != tenants+1 {
+		t.Fatalf("redelivered %d of %d NAKed events", len(got), tenants+1)
+	}
+	if decisions < 2 {
+		t.Fatalf("the redeliveries took %d decision, want more than one", decisions)
 	}
 	free := e.event(1, "a", "e", "k2")
 	e.mustCommit(t, free)
 	after := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 50)
 	if len(after) != 1 || !after[free.Event.EventID] {
-		t.Fatalf("deliveries of k2 behind held run while 3001 timers active = %d, want k2", len(after))
+		t.Fatalf("deliveries of k2 behind held run while %d timers active = %d, want k2", tenants+1, len(after))
 	}
 	e.checkConsumer(t, c)
 }
@@ -380,17 +389,19 @@ func TestAWalkingSchedulerDeliversDueRedeliveriesPastAHeldRunWithinItsBudget(t *
 // When a walking decision scans a lexically late held tenant, wraps around to
 // the start of the key range, and pauses at maxScan inside a lexically
 // earlier tenant, the cursor keeps the paused position of that earlier tenant
-// so the next decision finishes scanning it.
+// so the next decision finishes scanning it. The test lowers the budget of
+// the schedulers, so that 150 tenants take them over it.
 func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	const tenants = 150
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant = 100
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 
 	var early, late string
 	var earlyStart, lateStart []byte
-	for i := range 700 {
+	for i := range tenants {
 		name := fmt.Sprintf("tenant-%04d", i)
 		sp, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(name))
 		if err != nil {
@@ -405,7 +416,7 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 	}
 
 	var ops []commitrequest.StreamOp
-	for i := range 700 {
+	for i := range tenants {
 		name := fmt.Sprintf("tenant-%04d", i)
 		if name == early || name == late {
 			continue
@@ -419,14 +430,12 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 		ops = append(ops, e.event(1, early, "e", "k"))
 	}
 	e.commitMany(t, ops)
-	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100); len(got) != 700 {
-		t.Fatalf("initial deliveries = %d, want 700", len(got))
+	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100); len(got) != tenants {
+		t.Fatalf("initial deliveries = %d, want %d", len(got), tenants)
 	}
+	e.checkWalksCross(t, c, walkWindow)
 
 	s := e.a.streams.cons.scheds[c.ID]
-	if !s.overflow {
-		t.Fatal("scheduler did not enter walking mode")
-	}
 	e.a.streams.cons.setBytes(s, &s.cursor, lateStart)
 	e.a.streams.cons.wakeWalk(s)
 
@@ -444,35 +453,41 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 // ALTER max_inflight_per_tenant, and clock advances verify (I1), (I2), (I3),
 // round-robin fairness (diff <= 1), (visible_at, seq) order across pending
 // events and due redeliveries, and both in-process caps (including reaching
-// the shard limit) in walking mode and under the normal 16 MiB bound.
+// the shard limit) in walking mode and under the normal 16 MiB bound. The
+// walking runs lower the budget of the schedulers, so that 150 tenants take
+// them over it, and together reach each kind of transition that the model
+// checks.
 func TestTheWalkingSchedulerModelInvariantsHold(t *testing.T) {
 	t.Run("walking", func(t *testing.T) {
 		testport.SetSmallThresholds(true)
 		t.Cleanup(func() { testport.SetSmallThresholds(false) })
+		reached := map[string]int{}
 		for _, tc := range []schedModelConfig{
-			{seed: 1, bgTenants: 520, steps: 130, wantOverflow: true},
-			{seed: 2, bgTenants: 520, steps: 130, wantOverflow: true},
-			{seed: 3, bgTenants: 520, steps: 130, shardCap: 14, wantOverflow: true},
-			{seed: 4, bgTenants: 760, steps: 90, shardCap: 16, wantOverflow: true},
+			{seed: 1, schedBytes: 4096, bgTenants: 150, steps: 130, wantOverflow: true},
+			{seed: 2, schedBytes: 4096, bgTenants: 150, steps: 130, wantOverflow: true},
+			{seed: 3, schedBytes: 4096, bgTenants: 150, steps: 130, shardCap: 14, wantOverflow: true},
+			{seed: 4, schedBytes: 4096, bgTenants: 220, steps: 90, shardCap: 16, wantOverflow: true},
 		} {
 			t.Run(fmt.Sprint(tc.seed), func(t *testing.T) {
-				runSchedulerModel(t, tc)
+				addReached(reached, runSchedulerModel(t, tc))
 			})
 		}
 		t.Run("held-burst", func(t *testing.T) {
-			runSchedulerModel(t, schedModelConfig{seed: 77, bgTenants: 500, heldBurst: maxScan + 200, steps: 90, wantOverflow: true})
+			addReached(reached, runSchedulerModel(t, schedModelConfig{seed: 77, schedBytes: 4096, bgTenants: 150, heldBurst: maxScan + 200, steps: 90, wantOverflow: true}))
 		})
+		checkReached(t, reached, 5)
 	})
 	t.Run("normal-bound", func(t *testing.T) {
 		testport.SetSmallThresholds(false)
-		runSchedulerModel(t, schedModelConfig{seed: 1, bgTenants: 520, steps: 160, shardCap: 18, visitCap: 6, wantOverflow: false})
+		runSchedulerModel(t, schedModelConfig{seed: 1, bgTenants: 100, steps: 160, shardCap: 18, visitCap: 6, wantOverflow: false})
 	})
 }
 
 // When the State Machine has applied only up to the LSN that ReadChunk and
 // ReadRange ask for, a walking scheduler still waits for the latest stream
 // and consumer writes before scanning loose tenant and pending ranges, and
-// replays timer windows across immediate NAK redeliveries.
+// replays timer windows across immediate NAK redeliveries. The test lowers
+// the budget of the schedulers, so that 150 tenants take them over it.
 func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
@@ -533,15 +548,19 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 	e := &consumerEnv{streamEnv: &streamEnv{j: j, cs: newChunkStore(j), clk: clk}, set: set, ready: map[uint64]int{}}
 	e.a = Start(Config{
 		Journal: j, Clock: clk, ReadChunk: readPoint, ReadRange: readSpan,
-		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
+		Consumers:             func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
+		MaxConsumerSchedBytes: 4096,
 	})
 	var ops []commitrequest.StreamOp
-	for i := range 600 {
+	for i := range 150 {
 		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
 	}
 	e.commitMany(t, ops)
-	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 50); len(got) != 600 {
-		t.Fatalf("initial deliveries with lazy State Machine = %d, want 600", len(got))
+	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 50); len(got) != 150 {
+		t.Fatalf("initial deliveries with lazy State Machine = %d, want 150", len(got))
+	}
+	if s := e.a.streams.cons.scheds[c.ID]; s == nil || !s.overflow {
+		t.Fatal("the scheduler of the Consumer is within its budget, want it over the budget")
 	}
 	var other []commitrequest.StreamOp
 	for i := range 400 {

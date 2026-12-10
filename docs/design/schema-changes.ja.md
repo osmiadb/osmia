@@ -36,7 +36,7 @@ DDL と認証・権限の文は、**Meta Raft で実行する専用の一括ト�
   * `DROP` がデータを消すために書く範囲の削除（[領域の回収](#領域の回収)）も、書き込みの上限に数えない。範囲の削除が WAL に書くのは、消すオブジェクトごとに決まった数の範囲の両端のキーだけで、その大きさは消すデータの量によらず小さいためである。
 * 既存の行を処理する仕事は、トランザクションの中では行わない。ジョブになる（[変更できるもの](#変更できるもの)）。
 * 他のトランザクションとの競合は、[競合の条件](transactions.ja.md#競合の条件)にある。
-* 定義の変更を、スキーマの宣言から作って適用する方法は、[マイグレーション](migrations.ja.md)にある。
+* 定義の変更を、スキーマの宣言から作って適用する方法は、[マイグレーション](migrations.ja.md)にある。Meta Raft で実行するマイグレーションのファイルは、Meta Raft カタログ内のマイグレーション台帳（[`system.migrations`](system-views.ja.md#systemmigrations)）への記録も同じ 1 回の Meta Raft `ExecuteTx` で原子的に確定する（[記録](migrations.ja.md#記録)）。
 * 作成する文には `IF NOT EXISTS` を、削除する文には `IF EXISTS` を書ける。オブジェクトの種類の直後に書く（`CREATE TYPE IF NOT EXISTS <型名> AS <基底型>`、`CREATE TABLE IF NOT EXISTS <テーブル>`、`CREATE APPEND ONLY TABLE IF NOT EXISTS <テーブル>`、`DROP STREAM IF EXISTS <stream>`）。
 * `IF NOT EXISTS` を付けた文は、同じ名前のオブジェクトがすでにあれば、何もせずに成功する。定義が同じかどうかは比べない。`IF EXISTS` を付けた文は、オブジェクトがなければ、何もせずに成功する。
   * 理由：`IF NOT EXISTS` の役目は、同じ文をもう一度実行しても失敗しないことである。定義を比べるには比べ方の規則が要り、その規則はマイグレーションの道具が持つ（[定義の比べ方](migrations.ja.md#定義の比べ方)）。比べると、同じ規則を 2 か所に持つことになる。

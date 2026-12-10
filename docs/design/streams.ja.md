@@ -189,7 +189,7 @@ EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
   * 送信元と宛先がたまたま同じテナント（または同じ Shard 0）である場合も、同期パスへ暗黙に短絡せず**常に Outbox を経由して非同期に配送**する。宛先の値によって配送タイミングの前提や `RETURNING` の規則が変わらないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 * **宛先テナント列の指定と権限：**
   * 対象が `TENANT KEY (<col>)` を宣言した Stream の場合、`EMIT ASYNC INTO` では `(<列>, ...)` に `<col>` を**必ず明示**しなければならない。省略した場合は、送信元トランザクションが同じテナント型であっても自動補完せずエラー（`INVALID_REQUEST`）とする。`<col>` の評価結果が `NULL` の場合は `NOT_NULL_VIOLATION` とする。対象がグローバル Stream の場合は `TENANT KEY` 列がないため通常の列指定に従う。
-  * 必要な権限は、対象 Stream の `EMIT` 権限に加え、対象が `TENANT KEY` Stream（テナント型 `T_dst`）である場合は `T_dst` に対する `ANY TENANT` 権限（`GRANT ANY TENANT ON TENANT TYPE T_dst`）である（対象がグローバル Stream の場合は `EMIT` 権限のみでよい）。テナントに縛られた JWT からの `EMIT ASYNC INTO` は、宛先にかかわらず常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)）。
+  * 必要な権限は、送信元トランザクション自身の実行権限（送信元がテナント指定トランザクションであればその送信元テナント型の `ANY TENANT` 権限）に加えて、**宛先 Stream の `EMIT` 権限だけ**である（宛先 Stream が `TENANT KEY` Stream であっても、宛先テナント型に対する `ANY TENANT` 権限は要らない。別テナント軸のサービスへ自身の軸の直接操作権限を渡さずに Stream 連携だけを許可できるようにするためである。[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。テナントに縛られた JWT からの `EMIT ASYNC INTO`（および `async = true` の構造化 `EmitMutation`）は、宛先にかかわらず常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)）。
 * **使えない句と `RETURNING`：**
   * `VISIBLE AT`、`VISIBLE AFTER`、`NAMED`、`ON CONFLICT` は `EMIT ASYNC INTO` には指定できない（`INVALID_REQUEST`。構造化 `EmitMutation` で `async = true` と `visible_at` / `visible_after` / `named` を併用した場合も同じ）。配送遅延を伴う非同期転送と、宛先シャード上の未可視タイマー予約や `receipt` 取り消しを混ぜないためである（遅延実行が要る場合は、宛先 Consumer がイベントを受け取ったトランザクションの中で同期 `EMIT INTO ... VISIBLE AT / AFTER` を使う）。
   * `_seq` と `_visible_at` は宛先シャードへの格納確定時に決まり、`_receipt` は発行されないため、`EMIT ASYNC INTO` の `RETURNING` に `_seq`、`_visible_at`、`_receipt`、およびそれらを含む `RETURNING *` は書けない（`INVALID_REQUEST`）。書けるのは `_event_id`、`_emitted_at`（一括トランザクションの `ExecuteTx` に限る。対話型トランザクションの途中ではコミット時刻が未確定のため `INVALID_REQUEST`）、`_ordering_key`、`_name`（常に `NULL`）、`_headers`、および Stream の定義列である。
@@ -207,20 +207,20 @@ EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
 #### 運用による滞留イベントの手動破棄（`DROP OUTBOX`）
 
 ```sql
-DROP OUTBOX { FROM | TO } { TENANT <型名> <式> | GLOBAL };
+DROP OUTBOX { FROM | TO } { TENANT <型名> <式> | GLOBAL } [ON STREAM <stream>];
 ```
 
 ```sql
 DROP OUTBOX TO TENANT shop.shop_id '019512ef-0000-7000-8000-000000000002';
-DROP OUTBOX FROM GLOBAL;
+DROP OUTBOX FROM GLOBAL ON STREAM shop.card_refresh;
 ```
 
 宛先 Stream の恒久的な満杯や、単一テナントの上書き復元（[`osmia import`](cli.ja.md#osmia-export-と-osmia-import) の `--discard-incoming-outbox`）において、未配送の Outbox イベントを運用者が明示的に破棄する。
 
-* 運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は `admin` ロール（すべての権限）とし、テナントに縛られた JWT からは実行できない（`PERMISSION_DENIED`）。実行時は監査イベントを出力し（[監査](security.ja.md#監査)）、破棄した件数を `count` と `osmia_outbox_discarded_events_total` に記録する。
-* `<型名>` は[テナント型](types.ja.md#テナント型)、`<式>` はそのテナント型の定数式またはパラメータとし、`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
-* `FROM TENANT <型名> <式>`（または `FROM GLOBAL`）は、指定した送信元テナント（または Shard 0）の担当シャードに残っている未配送の送信 Outbox イベントをすべて破棄する。
-* `TO TENANT <型名> <式>`（または `TO GLOBAL`）は、クラスタ内の全シャード（Shard 0 を含む）に対して、指定した宛先テナント（またはグローバル Stream の Shard 0）へ向かうその時点の未配送 Outbox イベントをすべて破棄してから成功を返す。応答しないシャードがある場合はエラーを返し、同じ文を再実行して冪等に完了できる。
+* 運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は `admin` ロール（すべての権限）とし、テナントに縛られた JWT からは実行できない（`PERMISSION_DENIED`）。実行時は監査イベントを出力し（[監査](security.ja.md#監査)）、破棄した合計件数を `ControlResponse.count`（[文の結果](sql.ja.md#文の結果)）で返すとともに `osmia_outbox_discarded_events_total` に記録する。
+* `<型名>` は[テナント型](types.ja.md#テナント型)、`<式>` はそのテナント型の定数式またはパラメータとし、`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。`ON STREAM <stream>` を指定した場合は、宛先が `<stream>` である未配送 Outbox イベントだけを破棄する（`<stream>` が存在しない場合は `OBJECT_NOT_FOUND`、`TO GLOBAL` に `TENANT KEY` Stream を指定した場合、または `TO TENANT <型名> <式>` にグローバル Stream もしくは `<型名>` と異なるテナント型の Stream を指定した場合は `INVALID_REQUEST` とする）。
+* `FROM TENANT <型名> <式>`（または `FROM GLOBAL`）は、指定した送信元テナント（または Shard 0）の担当シャードに残っている該当の未配送送信 Outbox イベントをすべて破棄する。
+* `TO TENANT <型名> <式>`（または `TO GLOBAL`）は、クラスタ内の全シャード（Shard 0 を含む）に対して、指定した宛先テナント（またはグローバル Stream の Shard 0）へ向かうその時点の該当未配送 Outbox イベントをすべて破棄してから成功を返す。応答しないシャードがある場合はエラーを返し、同じ文を再実行して冪等に完了できる。
 
 ### 時刻指定のイベント
 

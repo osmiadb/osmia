@@ -148,7 +148,7 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 
 ### カタログ
 
-* カタログは、名前空間、名目型、テーブル、Stream、Consumer、Schedule の定義と、ロール、権限、トークン、トークンの発行元である。カタログのキーの種類は、[`defs/keys.txtpb`](../../defs/keys.txtpb) で `kind` が `KEY_KIND_CATALOG` のものである。どれも、テナント ID の部分を持たない。
+* カタログは、名前空間、名目型、テーブル、Stream、Consumer、Schedule の定義と、ロール、権限、トークン、トークンの発行元、およびマイグレーションの記録（[記録](migrations.ja.md#記録)）である。カタログのキーの種類は、[`defs/keys.txtpb`](../../defs/keys.txtpb) で `kind` が `KEY_KIND_CATALOG` のものである。どれも、テナント ID の部分を持たない。
   * 理由：カタログは、どのテナントにも属さず、Meta Raft が一元管理する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
 * 名前空間、名目型、テーブル、Stream、Consumer、Schedule の定義は、Meta Raft の KV Store の `descriptor` キーに、その ID で持つ。テーブルの定義は、列、リンク、`SHARED` の有無、索引、制約、最大の ID、キーの符号化の版を持つ。Stream の定義は、列、制約、最大の ID、その Stream を購読する Consumer の一覧、およびその Stream へ発行する Schedule の一覧を持つ。
   * 理由：定義を Meta Raft の KV Store に置くことで、同じ定義を変える 2 つの DDL トランザクション（同じ Stream 上の `CREATE CONSUMER`、`DROP CONSUMER`、`CREATE SCHEDULE`、`DROP SCHEDULE`、`ALTER STREAM`、`DROP STREAM` を含む）は普通の競合の条件で競合する（[競合の条件](transactions.ja.md#競合の条件)）。Data Shard は Meta Raft からカタログの差分を非同期に同期してローカルキャッシュする。
@@ -156,8 +156,8 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
   * 理由：名前を定義とは別のキーにすると、名前の変更は、小さな書き込み 1 つで済む。行と索引のエントリのキーは、名前ではなく ID を持つので、変わらない。名目型、テーブル、Stream、Consumer、Schedule は、1 つの名前空間の中で、名前を共有する（[名前の一意性](objects.ja.md#名前の一意性)）。そのため、名前の種類は 1 つでよい。
 * Consumer と Schedule の定義は、止めているかどうかを持つ（[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)）。
   * 理由：止めた状態は、再起動、リーダーの交代、復元の後も変わらない。カタログは、Meta Raft の KV Store の状態なので、これを満たす。
-* ロール、権限、トークン、トークンの発行元は、カタログの一部である。
-  * 理由：これらは、Meta Raft 上のトランザクションの文で変わる。定義と同じキーの空間に置くと、`REVOKE` と、同じ権限を変える、または確かめる並行の文は、普通の競合の条件で競合する（[競合の条件](transactions.ja.md#競合の条件)）。
+* ロール、権限、トークン、トークンの発行元、およびマイグレーションの記録は、カタログの一部である。
+  * 理由：これらは、Meta Raft 上のトランザクションで変わる。定義と同じキーの空間に置くと、`REVOKE` と同じ権限を変える・確かめる並行の文は普通の競合の条件で競合し（[競合の条件](transactions.ja.md#競合の条件)）、DDL・権限変更・全テナント横断 DML ジョブの登録とマイグレーションの記録も 2 相コミットなしに 1 回の Meta Raft コミットで原子的に確定できる。
 * DB が発行したトークンは、値のハッシュから、`token_hash` のキーで引く。
   * 理由：認証は、リクエストごとに行い、メモリにキャッシュする。キャッシュにないときは、リクエストが送った値から、トークンを引くキーが要る。
 * カタログの版（`catalog_version`）は、Meta Raft でカタログのキーを書いた、または消した、最後のエントリの `LSN` である。各 Data Shard の適用の記録は、そのシャードが同期しているローカルカタログの版を持ち、エントリと同じ書き込みで永続する。そのため、スナップショットは、データ、`LSN`、ローカルカタログの版を、1 つの状態から渡す。

@@ -185,7 +185,7 @@ func testFuncs(file string) ([]string, error) {
 	return names, nil
 }
 
-// isTestName reports whether name is the name of a Test function: Test, or
+// isTestName reports whether name is the name of a Test function: "Test", or
 // Test and a character that is not a lower-case letter.
 func isTestName(name string) bool {
 	rest, ok := strings.CutPrefix(name, "Test")

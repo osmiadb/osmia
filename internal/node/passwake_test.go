@@ -1,0 +1,191 @@
+package node
+
+import (
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+)
+
+// The tests in this file run the node on a standingClock, whose timers
+// never fire, so the pass of the transitions runs only when a write wakes
+// it.
+
+// standingClock is a clock that stands at one time, and makes timers that
+// never fire.
+type standingClock struct{ at time.Time }
+
+func (c standingClock) Now() time.Time { return c.at }
+
+func (standingClock) NewTimer(time.Duration) clock.Timer { return standingTimer{} }
+
+type standingTimer struct{}
+
+func (standingTimer) C() <-chan time.Time { return nil }
+
+func (standingTimer) Stop() bool { return true }
+
+// standingNode opens a node on a standingClock.
+func standingNode(t *testing.T) *Node {
+	t.Helper()
+	return streamNode(t, standingClock{at: time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)}, nil)
+}
+
+// commitAsProcessor commits req on sh through the Adjudicator that the Query
+// Processor of sh uses, and fails the test when it does not commit.
+func commitAsProcessor(t *testing.T, n *Node, sh *shardUnit, req commitrequest.Request) {
+	t.Helper()
+	ans, err := shardAdjudicator{Adjudicator: sh.adj, n: n, sh: sh}.Commit(t.Context(), req)
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
+	}
+	sh.adj.Release(ans.LSN)
+}
+
+// readState reads the last state of sh with read.
+func readState[T any](t *testing.T, sh *shardUnit, read func(v *statemachine.View) (T, error)) T {
+	t.Helper()
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := read(v)
+	if cerr := v.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// A change of the catalog that adds a Consumer that starts at the earliest
+// event wakes the pass, which backfills the Consumer with the events from
+// before it.
+func TestANewConsumerWakesItsBackfill(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := standingNode(t)
+		def := catalog.NewStream(0)
+		def.ID = createStream(t, n, "jobs", *def)
+		emitEvents(t, n, def.ID, *def, "tenant-a", 2)
+		c := consumerDef("#")
+		c.StartAt = catalog.StartEarliest
+		id := createConsumer(t, n, "w", def, "jobs", c)
+		synctest.Wait()
+		meta := readState(t, shardOf(n, "tenant-a"), func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
+			m, _, err := consumerMeta(v, uint64(id))
+			return m, err
+		})
+		if !meta.BackfillDone {
+			t.Errorf("the state of the Consumer on the shard is %+v, want the backfill done", meta)
+		}
+	})
+}
+
+// A SEEK with more events than its entry gives wakes the pass, which
+// backfills the rest, and then ends the SEEK.
+func TestASeekWakesItsBackfill(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := standingNode(t)
+		def := catalog.NewStream(0)
+		def.ID = createStream(t, n, "jobs", *def)
+		id := createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		emitEvents(t, n, def.ID, *def, "tenant-a", commitrequest.MaxSeekEvents+1)
+		sh := shardOf(n, "tenant-a")
+		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+			commitrequest.ConsumerSeek{Stream: logentry.StreamID(def.ID), Consumer: uint64(id), HasTenant: true, Tenant: "tenant-a", To: commitrequest.SeekEarliest},
+		}})
+		synctest.Wait()
+		seeking := readState(t, sh, func(v *statemachine.View) (bool, error) {
+			_, _, found, err := firstKey(v, keyspace.ConsumerSeekSpan(uint64(id)))
+			return found, err
+		})
+		if seeking {
+			t.Error("the SEEK still goes on: no pass backfilled the rest of its events")
+		}
+	})
+}
+
+// A TRUNCATE STREAM and a PURGE TENANT wake the pass, which retires the
+// positions of the events that they deleted.
+func TestATruncateAndAPurgeWakeTheRetirement(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		op   func(id catalog.ObjectID, tenant string) commitrequest.StreamOp
+	}{
+		{"truncate", func(id catalog.ObjectID, tenant string) commitrequest.StreamOp {
+			return commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: tenant}
+		}},
+		{"purge", func(id catalog.ObjectID, tenant string) commitrequest.StreamOp {
+			return commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(id), Tenant: tenant}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := standingNode(t)
+				def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+				id := createStream(t, n, "s", def)
+				emitEvents(t, n, id, def, "tenant-a", 3)
+				sh := shardOf(n, "tenant-a")
+				commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{c.op(id, "tenant-a")}})
+				synctest.Wait()
+				if got := readStream(t, sh, id); got.runs != 1 || len(got.live) != 0 {
+					t.Errorf("after the %s, the stream has %d runs of deleted positions and the events at %v, want 1 run and none", c.name, got.runs, got.live)
+				}
+			})
+		})
+	}
+}
+
+// The pass that a commit wakes reads the entry of the commit, also when the
+// shard applies it after the pass woke: the hook holds the apply of the
+// entry before the TRUNCATE, an event of another tenant of the shard, so the
+// TRUNCATE commits and wakes the pass while the shard has not applied it.
+func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := standingNode(t)
+		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+		id := createStream(t, n, "s", def)
+		a, b := sameShardTenants(t)
+		emitEvents(t, n, id, def, a, 3)
+		sh := shardOf(n, a)
+		held := sh.log.CommittedLSN() + 1
+		paused, resume := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		hook := func(lsn logentry.LSN) {
+			if lsn == held {
+				once.Do(func() {
+					close(paused)
+					<-resume
+				})
+			}
+		}
+		n.afterApply.Store(&hook)
+		var eid [16]byte
+		eid[0] = 0x03
+		ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Type: "test.held", HasTenant: true, Tenant: b, Payload: []byte("held")}},
+		}})
+		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {
+			t.Fatalf("the commit of the held entry = %+v, %v, want committed at LSN %d", ans, err, held)
+		}
+		sh.adj.Release(ans.LSN)
+		<-paused
+		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: held, Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+			commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: a},
+		}})
+		synctest.Wait()
+		close(resume)
+		synctest.Wait()
+		if got := readStream(t, sh, id); len(got.live) != 1 || got.runs != 1 {
+			t.Errorf("after the truncate, the stream has %d runs of deleted positions and the events at %v, want 1 run below the held event", got.runs, got.live)
+		}
+	})
+}

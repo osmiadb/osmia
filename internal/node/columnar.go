@@ -108,7 +108,8 @@ func (n *Node) admitAppends(ctx context.Context, sh *shardUnit) error {
 
 // shardAdjudicator is the Adjudicator of a Data Shard as its Query
 // Processor uses it: a commit that appends rows waits in admitAppends
-// first.
+// first, and a commit that leaves work for the pass of the transitions wakes
+// it.
 type shardAdjudicator struct {
 	*adjudicator.Adjudicator
 	n  *Node
@@ -137,7 +138,9 @@ func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 			return commitrequest.Answer{}, err
 		}
 	}
-	return a.Adjudicator.Commit(ctx, req)
+	ans, err := a.Adjudicator.Commit(ctx, req)
+	a.n.wakeForWork(req, ans, err)
+	return ans, err
 }
 
 func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
@@ -149,7 +152,8 @@ func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, erro
 }
 
 // shardAlone is a run alone of a Data Shard: its commit that appends rows
-// waits in admitAppends first.
+// waits in admitAppends first, and its commit that leaves work for the pass
+// of the transitions wakes it.
 type shardAlone struct {
 	*adjudicator.Alone
 	a shardAdjudicator
@@ -166,7 +170,9 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 			return commitrequest.Answer{}, err
 		}
 	}
-	return r.Alone.Commit(ctx, req)
+	ans, err := r.Alone.Commit(ctx, req)
+	r.a.n.wakeForWork(req, ans, err)
+	return ans, err
 }
 
 // runColumnarSteps runs the background steps of the Columnar Stores until

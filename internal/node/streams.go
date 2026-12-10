@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -297,6 +298,30 @@ func (n *Node) wakeTransitions(sh *shardUnit) {
 	}
 }
 
+// wakeForWork makes the goroutine of the passes run a pass when req, which
+// committed with the answer ans and the error err, leaves work that only the
+// pass does and that no time drives: a SEEK leaves the backfill of the
+// events after the ones that its entry gives, and TRUNCATE STREAM and PURGE
+// TENANT leave positions to retire. It does not wait.
+func (n *Node) wakeForWork(req commitrequest.Request, ans commitrequest.Answer, err error) {
+	if err != nil || ans.Kind != commitrequest.Committed {
+		return
+	}
+	if slices.ContainsFunc(req.StreamOps, leavesWork) {
+		signal(n.transitionWake)
+	}
+}
+
+// leavesWork reports whether op leaves work for the pass of the
+// transitions, as wakeForWork says.
+func leavesWork(op commitrequest.StreamOp) bool {
+	switch op.(type) {
+	case commitrequest.ConsumerSeek, commitrequest.StreamTruncate, commitrequest.StreamPurgeTenant:
+		return true
+	}
+	return false
+}
+
 // transitions runs one pass over the Data Shards, one pass at a time.
 func (n *Node) transitions(ctx context.Context) error {
 	n.transitionMu.Lock()
@@ -312,6 +337,9 @@ func (n *Node) transitions(ctx context.Context) error {
 // shardTransitions runs the pass on the shard sh, and then sets the time of
 // the next transition of sh.
 func (n *Node) shardTransitions(ctx context.Context, sh *shardUnit) error {
+	if err := waitShardApplied(ctx, sh); err != nil {
+		return err
+	}
 	v, err := sh.machine.Views().View()
 	if err != nil {
 		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")

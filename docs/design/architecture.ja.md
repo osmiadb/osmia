@@ -255,7 +255,7 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 ### パーティション横断の非同期 Outbox（`EMIT ASYNC INTO`）
 
 * **単一シャードコミットと宛先別キュー：** `EMIT ASYNC INTO` は送信元トランザクションの確定エントリの中で、送信元シャードの KV Store に宛先パーティション別の軽量メタデータ `outbox_meta`（順序キー `(origin_shard_map_epoch, source_lsn, emit_ordinal)`）と、発行時刻の UTC 1 時間バケットを先頭に持つ `outbox_payload(emit_epoch_hour, source_tenant_type_id, bucket_id, source_tenant_id, ...)` を書き込む。2 相コミットは一切使わず、宛先ごとに独立して配送を進めるため、特定の宛先の `FENCE TENANT` や満杯が他の宛先を塞がない。
-* **因果時刻（HLC）と重複排除：** 送信元で確定した `_event_id` と `_emitted_at = T_1` をそのまま運び、宛先シャードの Adjudicator は自シャードの論理時計を $\max(	ext{local clock}, T_1)$ 以上に進めた時刻 $T_3$（$T_1 \le T_3$）で格納エントリを確定して `_visible_at = T_3` と宛先の `_seq` を採番する。宛先シャードは `inbox_dedup` に `(dest_origin, source_origin)` ごとの適用済みカーソルと直近の `_event_id` を記録し、再送やシャード分割・`PIN` / `UNPIN` による経路変更を挟んでも二重格納を防ぐ（`EV-11`）。
+* **因果時刻（HLC）と重複排除：** 送信元で確定した `_event_id` と `_emitted_at = T_1` をそのまま運び、宛先シャードの Adjudicator は自シャードの論理時計を $\max(\text{local clock}, T_1)$ 以上に進めた時刻 $T_3$（$T_1 \le T_3$）で格納エントリを確定して `_visible_at = T_3` と宛先の `_seq` を採番する。宛先シャードは `inbox_dedup` に `(dest_origin, source_origin)` ごとの適用済みカーソルと直近の `_event_id` を記録し、再送やシャード分割・`PIN` / `UNPIN` による経路変更を挟んでも二重格納を防ぐ（`EV-11`）。
 * **24 時間以内の物理消去（`SE-8` の維持）：** 個別キーの `Delete` だけに頼ると下位レベルに古いペイロードや重複排除 ID が残り続けうるため、全エントリの配送が完了した過去の `outbox_payload` 時間バケットと、送信元での削除確認から 2 時間経過して時間バケット別の `retired_dedup(retire_epoch_hour, _event_id)` へ移した重複排除記録を、それぞれ 1 時間単位の範囲の削除（`TableDeleteRange`）で一括回収する。また `UNPIN TENANT` で専用シャードを共有シャードへ戻す際は、Stream Store のセグメント番号 `segment_id` を移動先の最大値より先から採番し、Columnar Store の内部順序比較を `(shard_map_epoch, lsn)` で行うことでファイル名や順序の衝突を防ぐ。
 
 ## バックアップ・復旧・チェックポイント統一

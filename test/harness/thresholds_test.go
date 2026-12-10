@@ -67,7 +67,7 @@ func TestSmallThresholdsReachEachPath(t *testing.T) {
 		before[name] = testport.SceneCount(name)
 	}
 	for _, seed := range harness.FixedSeeds() {
-		res, err := harness.Run(t.Context(), harness.Config{Seed: seed, LogLayer: walLayer, Root: keepRoot()})
+		res, err := harness.Run(harness.Context(t), harness.Config{Seed: seed, LogLayer: walLayer, Root: keepRoot()})
 		if err != nil {
 			t.Fatal(err)
 		}

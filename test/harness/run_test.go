@@ -137,7 +137,7 @@ func emptyDir(t *testing.T, dir string) {
 func TestRunReadsTheDataDirectoryAfterARestart(t *testing.T) {
 	root := t.TempDir()
 	faults := &recordedFaults{}
-	res, err := harness.Run(t.Context(), harness.Config{Seed: 7, LogLayer: restartable(0), Root: root, Faults: faults})
+	res, err := harness.Run(harness.Context(t), harness.Config{Seed: 7, LogLayer: restartable(0), Root: root, Faults: faults})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestRunReplaysFromACheckpoint(t *testing.T) {
 		return out
 	}
 	t.Run("a log layer that drops the entries of the checkpoint", func(t *testing.T) {
-		res, err := harness.Run(t.Context(), harness.Config{Seed: 7, LogLayer: harness.Mem, Root: t.TempDir()})
+		res, err := harness.Run(harness.Context(t), harness.Config{Seed: 7, LogLayer: harness.Mem, Root: t.TempDir()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -207,7 +207,7 @@ func TestRunReplaysFromACheckpoint(t *testing.T) {
 			Name: "over-checkpoint",
 			Open: func(vfs.FS, string) (journal.Log, error) { return overCheckpointLog{mem.New()}, nil },
 		}
-		res, err := harness.Run(t.Context(), harness.Config{Seed: 7, LogLayer: ll, Root: t.TempDir()})
+		res, err := harness.Run(harness.Context(t), harness.Config{Seed: 7, LogLayer: ll, Root: t.TempDir()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -228,7 +228,7 @@ func TestRunReplaysFromACheckpoint(t *testing.T) {
 
 func TestRunKeepsTheSeedTheHistoryAndTheDataDirectoryOfARunWithAViolation(t *testing.T) {
 	root := t.TempDir()
-	res, err := harness.Run(t.Context(), harness.Config{Seed: 7, LogLayer: restartable(1), Root: root})
+	res, err := harness.Run(harness.Context(t), harness.Config{Seed: 7, LogLayer: restartable(1), Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestRunReportsAStopThatNoFaultCauses(t *testing.T) {
 		Name: "stopping",
 		Open: func(vfs.FS, string) (journal.Log, error) { return stoppingLog{mem.New()}, nil },
 	}
-	res, err := harness.Run(t.Context(), harness.Config{Seed: 7, LogLayer: ll, Root: t.TempDir()})
+	res, err := harness.Run(harness.Context(t), harness.Config{Seed: 7, LogLayer: ll, Root: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ var lateLayer = harness.LogLayer{
 // with the last LSN, and the restart commits it unless the run waits for it.
 // The state of the run must have that entry.
 func TestRunWaitsForTheEntriesThatNoWorkerWaitsFor(t *testing.T) {
-	res, err := harness.Run(t.Context(), harness.Config{Seed: 452, LogLayer: lateLayer, Root: t.TempDir()})
+	res, err := harness.Run(harness.Context(t), harness.Config{Seed: 452, LogLayer: lateLayer, Root: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,7 +400,7 @@ func TestRunReportsAStopWhenTheLastEntryIsNotCommitted(t *testing.T) {
 		Name: "uncommitting",
 		Open: func(vfs.FS, string) (journal.Log, error) { return uncommittingLog{mem.New()}, nil },
 	}
-	res, err := harness.Run(t.Context(), harness.Config{Seed: 7, LogLayer: ll, Root: t.TempDir()})
+	res, err := harness.Run(harness.Context(t), harness.Config{Seed: 7, LogLayer: ll, Root: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}

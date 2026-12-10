@@ -14,14 +14,14 @@ import (
 // acknowledges entries before it syncs them would. A crash at the start then
 // keeps no entry, and the check reports each acknowledged entry as lost.
 func TestCrashPointReportsAnAcknowledgedEntryThatTheCrashLost(t *testing.T) {
-	sc, err := recordScenario(t.Context(), 5)
+	sc, err := recordScenario(Context(t), 5)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := range sc.rec.marks {
 		sc.rec.marks[i] = 0
 	}
-	vs, _, err := checkCrash(t.Context(), sc, 0, crashFate{name: "lose what is not durable", crash: func() vfs.Crash { return vfs.LoseUnsynced }})
+	vs, _, err := checkCrash(Context(t), sc, 0, crashFate{name: "lose what is not durable", crash: func() vfs.Crash { return vfs.LoseUnsynced }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestCrashPointReportsAnAcknowledgedEntryThatTheCrashLost(t *testing.T) {
 }
 
 func TestCrashPointRunChecksEveryBoundary(t *testing.T) {
-	res, points, err := runCrashPoints(t.Context(), t.TempDir(), 9, 4)
+	res, points, err := runCrashPoints(Context(t), t.TempDir(), 9, 4)
 	if err != nil {
 		t.Fatal(err)
 	}

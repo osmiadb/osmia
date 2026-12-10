@@ -51,7 +51,7 @@ const (
 func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 	NeedProcesses(t)
 	dir := t.TempDir()
-	p, err := startServer(t.Context(), dir, "life-0.spec.json", serverSpec{Args: serverArgs(filepath.Join(dir, "data"))}, nil)
+	p, err := startServer(Context(t), dir, "life-0.spec.json", serverSpec{Args: serverArgs(filepath.Join(dir, "data"))}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.close()
-	ctx := t.Context()
+	ctx := Context(t)
 	for _, sql := range []string{
 		"CREATE STREAM " + resetStream,
 		"CREATE CONSUMER " + resetConsumer + " ON " + resetStream + " (start_at = 'EARLIEST', ack_wait = '1 minute', max_inflight_per_tenant = 100)",

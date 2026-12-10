@@ -106,7 +106,7 @@ func TestStopCheckOnAReadOfADataFileAfterTheStart(t *testing.T) {
 func TestStopCheckReportsAServerThatDoesNotStopAfterAFailedSync(t *testing.T) {
 	NeedProcesses(t)
 	lives := []serverLife{{load: true, disk: []DiskFault{{Op: DiskSync, File: ".wal", After: 0, Errno: syscall.EIO, Served: true}}, want: "write_failed"}, {}}
-	res, _, err := runServerFault(t.Context(), t.TempDir(), serverRun{seed: 5, lives: lives, defects: []string{"ignore_failed_fsync"}})
+	res, _, err := runServerFault(Context(t), t.TempDir(), serverRun{seed: 5, lives: lives, defects: []string{"ignore_failed_fsync"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.
 	}
 	dir := t.TempDir()
 	spec := serverSpec{Args: serverArgs(filepath.Join(dir, "data")), SmallThresholds: life.small, HoldSteps: life.holdSteps}
-	p, err := startServer(t.Context(), dir, "life-0.spec.json", spec, nil)
+	p, err := startServer(Context(t), dir, "life-0.spec.json", spec, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.
 	rec := &recorder{}
 	var loadErr error
 	if p.addr != "" {
-		loadErr = sendAll(t.Context(), p.addr, EntryGRPC, 0, 0, ops, rec)
+		loadErr = sendAll(Context(t), p.addr, EntryGRPC, 0, 0, ops, rec)
 	}
 	stop, _, err := endServer(p, dir, 0, syscall.SIGTERM)
 	if err := errors.Join(loadErr, err); err != nil {
@@ -192,7 +192,7 @@ func TestAServerProcessDoesNotHoldTheStepsWithTheSmallThresholds(t *testing.T) {
 	NeedProcesses(t)
 	dir := t.TempDir()
 	spec := serverSpec{Args: serverArgs(filepath.Join(dir, "data")), SmallThresholds: true, HoldSteps: true}
-	p, err := startServer(t.Context(), dir, "life-0.spec.json", spec, nil)
+	p, err := startServer(Context(t), dir, "life-0.spec.json", spec, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestAServerProcessDoesNotHoldTheStepsWithTheSmallThresholds(t *testing.T) {
 func TestClockJumpBackInTheSetupOfAServerWithADefect(t *testing.T) {
 	NeedProcesses(t)
 	lives := []serverLife{{load: true, small: true, clock: []clockJump{{At: 1, By: -time.Hour}}}, {small: true}}
-	res, _, err := runServerFault(t.Context(), t.TempDir(), serverRun{seed: 5, lives: lives, defects: []string{"leader_time_goes_back"}})
+	res, _, err := runServerFault(Context(t), t.TempDir(), serverRun{seed: 5, lives: lives, defects: []string{"leader_time_goes_back"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestClockJumpBackInTheSetupOfAServerWithADefect(t *testing.T) {
 func TestCrashPointsOfAServer(t *testing.T) {
 	NeedProcesses(t)
 	const seed = 4
-	sc, stopped, err := recordServerScenario(t.Context(), t.TempDir(), seed, nil)
+	sc, stopped, err := recordServerScenario(Context(t), t.TempDir(), seed, nil)
 	if err != nil || len(stopped) > 0 {
 		t.Fatalf("record the scenario: %v, %v", stopped, err)
 	}
@@ -237,7 +237,7 @@ func TestCrashPointsOfAServer(t *testing.T) {
 	if len(sc.commits) == 0 {
 		t.Fatal("the scenario committed no entry")
 	}
-	res, points, err := runServerCrashPoints(t.Context(), t.TempDir(), seed, 4, nil)
+	res, points, err := runServerCrashPoints(Context(t), t.TempDir(), seed, 4, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ var commitWithoutFsyncServerCrashRun = serverCrashRun{
 func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *testing.T) {
 	NeedProcesses(t)
 	run := commitWithoutFsyncServerCrashRun
-	sc, stopped, err := recordServerScenarioWith(t.Context(), t.TempDir(), run.seed, run.smallThresholds, run.defects)
+	sc, stopped, err := recordServerScenarioWith(Context(t), t.TempDir(), run.seed, run.smallThresholds, run.defects)
 	if err != nil || len(stopped) > 0 {
 		t.Fatalf("record the scenario: %v, %v", stopped, err)
 	}
@@ -305,7 +305,7 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 		return v.Check == CheckNameStop && strings.Contains(v.Message, "past the end of its WAL") && strings.Contains(v.Message, "data_corrupted")
 	}
 	for b := setupEnd; b <= loadEnd; b++ {
-		vs, _, err := checkServerCrash(t.Context(), sc, b, lose)
+		vs, _, err := checkServerCrash(Context(t), sc, b, lose)
 		if err != nil {
 			t.Fatalf("check crash at boundary %d: %v", b, err)
 		}
@@ -315,7 +315,7 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 			}
 		}
 	}
-	vs, _, err := checkServerCrash(t.Context(), sc, loadEnd, lose)
+	vs, _, err := checkServerCrash(Context(t), sc, loadEnd, lose)
 	if err != nil {
 		t.Fatalf("check crash at load end boundary %d: %v", loadEnd, err)
 	}
@@ -356,12 +356,12 @@ func TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, err := l.life(t.Context(), 0, serverLife{load: true}); err != nil {
+		if _, _, _, err := l.life(Context(t), 0, serverLife{load: true}); err != nil {
 			t.Fatal(err)
 		}
 		// The harness changes no bit of a file here: the hook of the
 		// server process stands for the step that reads the changed bit.
-		stop, _, _, err := l.life(t.Context(), 1, serverLife{engineFlip: &Flip{}, selfStop: s})
+		stop, _, _, err := l.life(Context(t), 1, serverLife{engineFlip: &Flip{}, selfStop: s})
 		if err != nil {
 			t.Fatal(err)
 		}

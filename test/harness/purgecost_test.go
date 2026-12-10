@@ -11,7 +11,7 @@ import (
 // one range deletion at the first measure, and PurgeCostFactor times as many
 // at the second, in each run.
 func TestMeasurePurgeCostKeepsTenTimesAsManyRangeDeletions(t *testing.T) {
-	c, err := harness.MeasurePurgeCost(t.Context())
+	c, err := harness.MeasurePurgeCost(harness.Context(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,8 +19,8 @@ func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
 	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
-	stop, err := runServerLife(t.Context(), dir, 0, dataDir, func(addr string) error {
-		return sendAll(t.Context(), addr, EntryGRPC, 0, 0, scriptRequests()[:opInsertA+1], &recorder{})
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
+		return sendAll(Context(t), addr, EntryGRPC, 0, 0, scriptRequests()[:opInsertA+1], &recorder{})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +28,7 @@ func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
 	if vs := CheckStop(stop); len(vs) > 0 {
 		t.Fatalf("the server stopped by itself: %v", vs)
 	}
-	mr, err := readMultiCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}

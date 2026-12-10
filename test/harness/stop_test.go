@@ -24,7 +24,7 @@ const stopSeed harness.Seed = 20261130
 func runLives(t *testing.T, lives []harness.Life) *harness.Result {
 	t.Helper()
 	harness.NeedProcesses(t)
-	res, err := harness.RunProcess(t.Context(), harness.ProcessConfig{Seed: stopSeed, Root: keepRoot(), Lives: lives})
+	res, err := harness.RunProcess(harness.Context(t), harness.ProcessConfig{Seed: stopSeed, Root: keepRoot(), Lives: lives})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestStopCheckDoesNotStopOnATornTail(t *testing.T) {
 func TestRunProcessReportsAStopThatTheFaultsDoNotExplain(t *testing.T) {
 	harness.NeedProcesses(t)
 	root := t.TempDir()
-	res, err := harness.RunProcess(t.Context(), harness.ProcessConfig{Seed: stopSeed, Root: root, Lives: []harness.Life{
+	res, err := harness.RunProcess(harness.Context(t), harness.ProcessConfig{Seed: stopSeed, Root: root, Lives: []harness.Life{
 		{Load: true, Want: "write_failed"},
 		{Before: flipCommittedByte},
 	}})
@@ -193,7 +193,7 @@ func TestRunProcessRefusesALifeThatItCannotRun(t *testing.T) {
 	for name, lives := range cases {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
-			if res, err := harness.RunProcess(t.Context(), harness.ProcessConfig{Seed: stopSeed, Root: root, Lives: lives}); err == nil {
+			if res, err := harness.RunProcess(harness.Context(t), harness.ProcessConfig{Seed: stopSeed, Root: root, Lives: lives}); err == nil {
 				t.Fatalf("RunProcess = %+v, want an error", res)
 			}
 			if names, err := os.ReadDir(root); err != nil || len(names) > 0 {

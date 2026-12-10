@@ -71,7 +71,7 @@ func checkDefect(t *testing.T, defect string, kind violationKind, run defectRun)
 			t.Logf("violation %d: check=%q invariant=%q msg=%q", i, v.Check, v.Invariant, v.Message)
 		}
 	}
-	res, _, err := run(t.Context(), t.TempDir(), seed, nil)
+	res, _, err := run(Context(t), t.TempDir(), seed, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func checkDefect(t *testing.T, defect string, kind violationKind, run defectRun)
 		t.Fatalf("without a defect, the run reported %d violations, want none", len(res.Violations))
 	}
 	testport.SetDefect(defect, true)
-	res, _, err = run(t.Context(), t.TempDir(), seed, []string{defect})
+	res, _, err = run(Context(t), t.TempDir(), seed, []string{defect})
 	testport.SetDefect(defect, false)
 	if err != nil {
 		t.Fatal(err)

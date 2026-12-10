@@ -156,8 +156,8 @@ func runScript(t *testing.T, reqs []txOp, want []Outcome) ([]Op, []Commit, Model
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(t.Context(), dir, 0, dataDir, func(addr string) error {
-		return sendAll(t.Context(), addr, EntryGRPC, 0, 0, reqs, rec)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
+		return sendAll(Context(t), addr, EntryGRPC, 0, 0, reqs, rec)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +174,7 @@ func runScript(t *testing.T, reqs []txOp, want []Outcome) ([]Op, []Commit, Model
 			t.Fatalf("operation %d of the script ended with %s (%s), want %s", i, op.Outcome, op.Error, want[i])
 		}
 	}
-	mr, err := readMultiCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}

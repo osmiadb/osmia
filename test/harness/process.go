@@ -754,6 +754,7 @@ func runChild(ctx context.Context, dir string, i int, spec childSpec) (Stop, *li
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	logStart(ctx, specPath)
 	// On Linux, the kernel ends the child process when the thread that
 	// started it ends. The Go runtime ends a thread when a goroutine that
 	// keeps the thread returns. So this goroutine keeps its thread from the

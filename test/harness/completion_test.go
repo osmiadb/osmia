@@ -208,7 +208,7 @@ func checkCompletionOutcome(t *testing.T, size harness.Size, injected map[string
 
 func measureCompletionPurgeCost(t *testing.T) {
 	t.Helper()
-	cost, err := harness.MeasurePurgeCost(t.Context())
+	cost, err := harness.MeasurePurgeCost(harness.Context(t))
 	if err != nil {
 		t.Fatalf("measure the cost of the range deletions of PURGE TENANT: %v", err)
 	}

@@ -420,6 +420,7 @@ func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *co
 		cmd.Env = append(cmd.Env, testport.ControlEnv+"="+ctl.path)
 	}
 	endWithTestBinary(cmd)
+	logStart(ctx, specPath)
 	life, endLife := context.WithCancel(context.Background())
 	p := &serverProcess{cmd: cmd, out: newStartedLines(), exited: make(chan struct{}), life: life, endLife: endLife, limit: limit, cancel: cancel}
 	cmd.Stdout, cmd.Stderr = p.out, &p.stderr

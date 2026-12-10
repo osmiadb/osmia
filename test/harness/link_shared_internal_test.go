@@ -28,8 +28,8 @@ func runMultiScript(t *testing.T, reqs []txOp, want []Outcome) ([]Op, []Commit, 
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(t.Context(), dir, 0, dataDir, func(addr string) error {
-		return sendAll(t.Context(), addr, EntryGRPC, 0, 0, reqs, rec)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
+		return sendAll(Context(t), addr, EntryGRPC, 0, 0, reqs, rec)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func runMultiScript(t *testing.T, reqs []txOp, want []Outcome) ([]Op, []Commit, 
 			}
 		}
 	}
-	mr, err := readMultiCommits(t.Context(), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 	if vs := CheckShardPlacement(byShard, commitsByShard); len(vs) > 0 {
 		t.Fatalf("CheckShardPlacement violations: %v", vs)
 	}
-	serialVs, err := checkSerial(t.Context(), filepath.Join(t.TempDir(), "serial"), c, layers)
+	serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers)
 	if err != nil {
 		t.Fatalf("checkSerial: %v", err)
 	}
@@ -909,7 +909,7 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 	if _, err := c.serialSteps(); !errors.Is(err, errSharedOrderCycle) {
 		t.Fatalf("serialSteps err = %v, want %v", err, errSharedOrderCycle)
 	}
-	vs, err := checkSerial(t.Context(), filepath.Join(t.TempDir(), "serial"), c, Model{})
+	vs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, Model{})
 	if err != nil {
 		t.Fatalf("checkSerial returned unexpected error: %v", err)
 	}
@@ -1264,7 +1264,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if got := c.sharedLinearize[d1LSN]; got != g0LSN {
 			t.Fatalf("sharedLinearize[D1=%d] = %d, want G0=%d", d1LSN, got, g0LSN)
 		}
-		serialVs, err := checkSerial(t.Context(), filepath.Join(t.TempDir(), "serial"), c, layers)
+		serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers)
 		if err != nil {
 			t.Fatalf("checkSerial: %v", err)
 		}
@@ -1337,7 +1337,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if len(c.violations) > 0 {
 			t.Fatalf("valid M2 -> D1 -> G1 schedule falsely rejected: %v", c.violations)
 		}
-		serialVs, err := checkSerial(t.Context(), filepath.Join(t.TempDir(), "serial"), c, isLayers)
+		serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, isLayers)
 		if err != nil {
 			t.Fatalf("checkSerial: %v", err)
 		}

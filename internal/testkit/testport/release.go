@@ -8,7 +8,7 @@ import "time"
 // release build.
 const Enabled = false
 
-// Start does nothing in the release build. It ignores ControlEnv.
+// Start does nothing in the release build, and ignores ControlEnv.
 func Start() error { return nil }
 
 // Fault reports false in the release build.

@@ -76,6 +76,14 @@ type consumerEnv struct {
 }
 
 func newConsumerEnv(set *testSet) *consumerEnv {
+	return newConsumerEnvWithBudget(set, 0)
+}
+
+// newConsumerEnvWithBudget is newConsumerEnv with the memory budget
+// schedBytes of the schedulers of the deliveries (MaxConsumerSchedBytes), or
+// the default budget for 0. A test of the walking schedulers lowers it, so
+// that fewer tenants take the schedulers over their budget.
+func newConsumerEnvWithBudget(set *testSet, schedBytes int64) *consumerEnv {
 	e := &consumerEnv{streamEnv: &streamEnv{j: newJournal(0), clk: &streamClock{now: t0}}, set: set, ready: map[uint64]int{}}
 	e.cs = newChunkStore(e.j)
 	e.a = Start(Config{
@@ -86,8 +94,36 @@ func newConsumerEnv(set *testSet) *consumerEnv {
 				e.ready[id]++
 			}
 		},
+		MaxConsumerSchedBytes: schedBytes,
 	})
 	return e
+}
+
+// stateKeys returns the number of the keys of the state of the Consumer c in
+// the store, which its walks read walkWindow at a time.
+func (e *consumerEnv) stateKeys(c Consumer) int {
+	e.cs.mu.Lock()
+	defer e.cs.mu.Unlock()
+	e.cs.applyLocked()
+	span := keyspace.ConsumerStateGroupSpan(c.ID)
+	lo, _ := slices.BinarySearch(e.cs.keys, string(span.Start))
+	hi, _ := slices.BinarySearch(e.cs.keys, string(span.End))
+	return hi - lo
+}
+
+// checkWalksCross fails the test unless the walks of the Consumer c read
+// more than min keys of its state, and its scheduler is over its budget. A
+// test that checks the walks over more than one window, or over more than
+// the reads of one decision, calls it, so that a smaller test fails instead
+// of passing without the walks that it checks.
+func (e *consumerEnv) checkWalksCross(t *testing.T, c Consumer, min int) {
+	t.Helper()
+	if s := e.a.streams.cons.scheds[c.ID]; s == nil || !s.overflow {
+		t.Fatalf("the scheduler of the Consumer %d is within its budget of %d bytes, want it over the budget", c.ID, e.a.streams.cons.maxBytes)
+	}
+	if n := e.stateKeys(c); n <= min {
+		t.Fatalf("the Consumer %d has %d keys of its state, want more than %d", c.ID, n, min)
+	}
 }
 
 // alter gives the Consumer c its new settings in a new catalog version, as
@@ -1456,6 +1492,9 @@ type schedRefModel struct {
 	lastDelivery     map[string]refDelivery
 	shardCap         uint64
 	maxTenantCapSeen uint64
+	// reached counts each kind of transition and of check that the run
+	// reached (runSchedulerModel checks that it reached each one).
+	reached map[string]int
 }
 
 type refDelivery struct {
@@ -1467,6 +1506,7 @@ func newSchedRefModel(shardCap, initialTenantCap uint64) *schedRefModel {
 		byID:             map[[16]byte]*refEvent{},
 		deliverableSince: map[string]int{},
 		lastDelivery:     map[string]refDelivery{},
+		reached:          map[string]int{},
 		shardCap:         shardCap,
 		maxTenantCapSeen: initialTenantCap,
 	}
@@ -1487,6 +1527,7 @@ func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, now int64, op c
 	if visAt > now {
 		status = refScheduled
 	}
+	m.reached["emit "+map[refEventStatus]string{refPending: "visible", refScheduled: "scheduled"}[status]]++
 	ev := &refEvent{
 		id:          op.Event.EventID,
 		tenant:      op.Event.Tenant,
@@ -1506,6 +1547,7 @@ func (m *schedRefModel) promoteAt(now int64) {
 	for _, ev := range m.events {
 		if ev.status == refScheduled && ev.visibleAt <= now {
 			ev.status = refPending
+			m.reached["promotion"]++
 		}
 	}
 }
@@ -1513,8 +1555,9 @@ func (m *schedRefModel) promoteAt(now int64) {
 func (m *schedRefModel) truncateTenant(tn string) {
 	hasTn := tn != ""
 	for _, ev := range m.events {
-		if ev.hasTenant == hasTn && ev.tenant == tn {
+		if ev.hasTenant == hasTn && ev.tenant == tn && ev.status != refDone {
 			ev.status = refDone
+			m.reached["truncation of an event"]++
 		}
 	}
 	delete(m.lastDelivery, tn)
@@ -1581,8 +1624,10 @@ func (m *schedRefModel) expireAt(now int64, maxDeliver uint64, stillExpired []*t
 		}
 		if ev.deliveries >= maxDeliver {
 			ev.status = refDLQ
+			m.reached["expiry to the DLQ"]++
 		} else {
 			ev.status = refRetry
+			m.reached["expiry to a redelivery"]++
 		}
 	}
 }
@@ -1627,15 +1672,20 @@ func (m *schedRefModel) snapshot(t *testing.T, step int, c Consumer, now int64) 
 			t.Fatalf("step %d: tenant %q has %d events in process, max limit seen is %d", step, tn, n, m.maxTenantCapSeen)
 		}
 	}
+	if shardInflight == m.shardCap {
+		m.reached["shard at its limit"]++
+	}
 	if shardInflight < m.shardCap {
 		for _, ev := range m.events {
 			if ev.status != refPending {
 				continue
 			}
 			if ev.hasTenant && tenantInflight[ev.tenant] >= c.MaxInflightPerTenant {
+				m.reached["tenant at its limit"]++
 				continue
 			}
 			if ev.hasKey && locks[ev.tenant][ev.orderingKey] {
+				m.reached["ordering key held"]++
 				continue
 			}
 			cur := picks[ev.tenant]
@@ -1706,6 +1756,7 @@ func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consume
 			t.Fatalf("step %d: first delivery of %x violated caps (shard=%d/%d tenant=%d/%d)", step, d.EventID, shardInflight, m.shardCap, tenantInflight, c.MaxInflightPerTenant)
 		}
 	}
+	m.reached[map[refEventStatus]string{refPending: "first delivery", refRetry: "redelivery"}[want.status]]++
 	m.deliveries++
 	m.lastDelivery[u] = refDelivery{check: m.checks, n: m.deliveries}
 	want.status = refDelivering
@@ -1721,6 +1772,7 @@ func (m *schedRefModel) verifyNoDeliverableNow(t *testing.T, step int, c Consume
 	if m.hasExpiredDelivering(now) {
 		t.Fatalf("step %d: decision answered More=false while an in-flight delivery had expired at %d", step, now)
 	}
+	m.reached["decision with no more to deliver"]++
 	picks, _ := m.snapshot(t, step, c, now)
 	if len(picks) > 0 {
 		tn := slices.Sorted(maps.Keys(picks))[0]
@@ -1743,6 +1795,7 @@ func (m *schedRefModel) verifyScanCursors(t *testing.T, step int, e *consumerEnv
 		if len(skip) == 0 {
 			return
 		}
+		m.reached["scan cursor inside a tenant"]++
 		tnID, hasTn := tn.ID()
 		if !hasTn {
 			tnID = ""
@@ -1772,7 +1825,9 @@ func (m *schedRefModel) verifyScanCursors(t *testing.T, step int, e *consumerEnv
 }
 
 type schedModelConfig struct {
-	seed         uint64
+	seed uint64
+	// schedBytes is the budget of the schedulers, or the default for 0.
+	schedBytes   int64
 	bgTenants    int
 	heldBurst    int
 	steps        int
@@ -1781,7 +1836,7 @@ type schedModelConfig struct {
 	wantOverflow bool
 }
 
-func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
+func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]int) {
 	t.Helper()
 	rnd := rand.New(rand.NewPCG(cfg.seed, 99))
 	c := testConsumer(10, 1)
@@ -1790,7 +1845,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 	c.AckWaitMicros = 6_000_000
 	c.RetryDelayMinMicros = 1_000_000
 	c.RetryDelayMaxMicros = 4_000_000
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), cfg.schedBytes)
 	shardCap := uint64(MaxShardInflight)
 	if cfg.shardCap > 0 {
 		shardCap = cfg.shardCap
@@ -1834,8 +1889,8 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 	}
 
 	s := e.a.streams.cons.scheds[c.ID]
-	if cfg.wantOverflow && (s == nil || !s.overflow) {
-		t.Fatalf("seed %d: scheduler did not enter walking mode (bytes=%d/%d)", cfg.seed, e.a.streams.cons.bytes, e.a.streams.cons.maxBytes)
+	if cfg.wantOverflow {
+		e.checkWalksCross(t, c, walkWindow)
 	}
 	if !cfg.wantOverflow && s != nil && s.overflow {
 		t.Fatalf("seed %d: scheduler entered walking mode under normal budget", cfg.seed)
@@ -1858,10 +1913,12 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 			}
 			switch {
 			case !wasLoaded:
+				m.reached["loader step"]++
 				if len(ans.Deliveries) != 0 || !ans.More {
 					t.Fatalf("step %d: loader step = %+v, want 0 deliveries and More=true", step, ans)
 				}
 			case hadExpired:
+				m.reached["expiry step"]++
 				if len(ans.Deliveries) != 0 || !ans.More {
 					t.Fatalf("step %d: expiry step = %+v, want 0 deliveries and More=true", step, ans)
 				}
@@ -1890,10 +1947,12 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 			}
 			switch {
 			case !wasLoaded:
+				m.reached["loader step"]++
 				if len(ans.Deliveries) != 0 || !ans.More {
 					t.Fatalf("step %d: loader step = %+v", step, ans)
 				}
 			case hadExpired:
+				m.reached["expiry step"]++
 				if len(ans.Deliveries) != 0 || !ans.More {
 					t.Fatalf("step %d: expiry step = %+v", step, ans)
 				}
@@ -1970,6 +2029,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 				if !hasReason(err, reasons.ReceiptInvalid) {
 					t.Fatalf("step %d: settle of expired delivery %x = %v, want RECEIPT_INVALID", step, ev.id, err)
 				}
+				m.reached["settlement of an expired delivery"]++
 				continue
 			}
 			if err != nil {
@@ -1978,13 +2038,20 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 			switch {
 			case action == commitrequest.SettleAck:
 				ev.status = refDone
-			case action == commitrequest.SettleTerm, action == commitrequest.SettleNak && ev.deliveries >= c.MaxDeliver:
+				m.reached["ACK"]++
+			case action == commitrequest.SettleTerm:
 				ev.status = refDLQ
+				m.reached["TERM"]++
+			case action == commitrequest.SettleNak && ev.deliveries >= c.MaxDeliver:
+				ev.status = refDLQ
+				m.reached["NAK at max_deliver"]++
 			case action == commitrequest.SettleNak && hasDelay:
 				ev.status = refRetry
 				ev.dueAt = now + delay.Microseconds()
+				m.reached[map[bool]string{true: "NAK with no delay", false: "NAK with a delay"}[delay == 0]]++
 			case action == commitrequest.SettleNak:
 				ev.status = refRetry
+				m.reached["NAK with backoff"]++
 				lo := backoff(c, ev.deliveries, func(int64) int64 { return 0 })
 				hi := backoff(c, ev.deliveries, func(n int64) int64 { return n - 1 })
 				tn := keyspace.NoTenant()
@@ -2015,13 +2082,16 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 				m.promoteAt(now)
 				e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
 				m.expireAt(now, c.MaxDeliver, nil)
+				m.reached["ConsumerExpire"]++
 			}
+			m.reached["clock advance"]++
 		case r == 13:
 			tn := hot[rnd.IntN(len(hot))]
 			now := e.clk.now.UnixMicro()
 			m.promoteAt(now)
 			e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: tn != "", Tenant: tn})
 			m.truncateTenant(tn)
+			m.reached["TRUNCATE"]++
 			ten := tenantOf(tn != "", tn)
 			skey, err := keyspace.ConsumerTenantStatsKey(c.ID, ten)
 			if err != nil {
@@ -2034,6 +2104,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 			c.MaxInflightPerTenant = 1 + uint64(rnd.IntN(5))
 			m.maxTenantCapSeen = max(m.maxTenantCapSeen, c.MaxInflightPerTenant)
 			e.alter(t, c)
+			m.reached["ALTER of max_inflight_per_tenant"]++
 		}
 		m.pruneWaiting(t, step, c, e.clk.now.UnixMicro())
 		checkSchedulerBudget(t, &e.a.streams.cons)
@@ -2084,6 +2155,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 	if gotPending != wantPending || gotInflight != wantInflight || gotDLQ != wantDLQ {
 		t.Fatalf("seed %d: KV counts (pending=%d inflight=%d dlq=%d) != model (%d %d %d)", cfg.seed, gotPending, gotInflight, gotDLQ, wantPending, wantInflight, wantDLQ)
 	}
+	return m.reached
 }
 
 // Random sequences of immediate and scheduled EMITs, deliveries, ACK, NAK,
@@ -2092,6 +2164,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) {
 // (I1), (I2), and (I3), round-robin fairness (diff <= 1), (visible_at, seq)
 // delivery order across pending events and due redeliveries, and both caps.
 func TestTheSchedulerModelInvariantsHold(t *testing.T) {
+	reached := map[string]int{}
 	for _, tc := range []schedModelConfig{
 		{seed: 1, bgTenants: 8, steps: 260},
 		{seed: 2, bgTenants: 8, steps: 260},
@@ -2099,8 +2172,52 @@ func TestTheSchedulerModelInvariantsHold(t *testing.T) {
 		{seed: 4, bgTenants: 28, steps: 260, shardCap: 10, visitCap: 5},
 	} {
 		t.Run(fmt.Sprint(tc.seed), func(t *testing.T) {
-			runSchedulerModel(t, tc)
+			addReached(reached, runSchedulerModel(t, tc))
 		})
+	}
+	checkReached(t, reached, 4)
+}
+
+// schedModelKinds are the kinds of transition and of check that the runs of
+// one test of the scheduler model reach together (schedRefModel.reached).
+var schedModelKinds = []string{
+	"emit visible", "emit scheduled", "promotion", "loader step",
+	"first delivery", "redelivery", "decision with no more to deliver",
+	"ACK", "TERM", "NAK at max_deliver", "NAK with no delay", "NAK with a delay", "NAK with backoff",
+	"settlement of an expired delivery", "clock advance", "ConsumerExpire", "expiry step",
+	"expiry to a redelivery", "expiry to the DLQ", "TRUNCATE", "truncation of an event",
+	"ALTER of max_inflight_per_tenant", "shard at its limit", "tenant at its limit",
+	"ordering key held", "scan cursor inside a tenant",
+}
+
+// addReached adds the counts of a run of the model to to, and counts the
+// run under the key "".
+func addReached(to, from map[string]int) {
+	for k, n := range from {
+		to[k] += n
+	}
+	to[""]++
+}
+
+// checkReached fails the test unless its runs reached each of
+// schedModelKinds, so that a smaller run fails instead of passing without a
+// transition that the model checks. It checks only when all the runs of the
+// test ran, runs of them: -run can choose some.
+func checkReached(t *testing.T, reached map[string]int, runs int) {
+	t.Helper()
+	if t.Failed() || reached[""] != runs {
+		return
+	}
+	delete(reached, "")
+	for _, k := range schedModelKinds {
+		if reached[k] == 0 {
+			t.Errorf("the runs of the model did not reach %q (reached %v)", k, reached)
+		}
+	}
+	for k := range reached {
+		if !slices.Contains(schedModelKinds, k) {
+			t.Errorf("the model reached %q, which is not one of schedModelKinds", k)
+		}
 	}
 }
 

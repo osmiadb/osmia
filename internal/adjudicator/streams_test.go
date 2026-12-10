@@ -66,16 +66,10 @@ func (cs *chunkStore) readRange(_ context.Context, lower, upper []byte, limit in
 		return nil, 0, cs.readErr
 	}
 	cs.applyLocked()
-	var ks []string
-	for k := range cs.chunks {
-		if k >= string(lower) && k < string(upper) {
-			ks = append(ks, k)
-		}
-	}
-	slices.Sort(ks)
 	out := []commitrequest.KeyValue{}
-	for _, k := range ks[:min(len(ks), limit)] {
-		out = append(out, commitrequest.KeyValue{Key: []byte(k), Value: bytes.Clone(cs.chunks[k])})
+	i, _ := slices.BinarySearch(cs.keys, string(lower))
+	for ; i < len(cs.keys) && cs.keys[i] < string(upper) && len(out) < limit; i++ {
+		out = append(out, commitrequest.KeyValue{Key: []byte(cs.keys[i]), Value: bytes.Clone(cs.chunks[cs.keys[i]])})
 	}
 	return out, max(cs.applied, from), nil
 }
@@ -820,7 +814,7 @@ func TestRejectRefusesTheEventBeforeTheEntry(t *testing.T) {
 // A stream that has given the highest sequence number takes no event.
 func TestAStreamThatGaveEverySequenceNumberRejectsAnEvent(t *testing.T) {
 	e := newStreamEnv(0)
-	e.cs.chunks[string(keyspace.StreamShardStatsKey(4))] = keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: math.MaxUint64 - 1})
+	e.cs.put(string(keyspace.StreamShardStatsKey(4)), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: math.MaxUint64 - 1}))
 	if ans := e.mustCommit(t, e.emit(4, "a", 10, commitrequest.StreamLimits{})); ans.Emits[0].Seq != math.MaxUint64-1 {
 		t.Fatalf("the event got the sequence number %d, want %d", ans.Emits[0].Seq, uint64(math.MaxUint64-1))
 	}

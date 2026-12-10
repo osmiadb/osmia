@@ -2,7 +2,7 @@ module github.com/osmiadb/osmia
 
 go 1.27
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	buf.build/gen/go/bufbuild/bufplugin/protocolbuffers/go v1.36.12-20261002170247-538130002972.2 // indirect

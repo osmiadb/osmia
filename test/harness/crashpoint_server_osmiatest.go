@@ -660,6 +660,7 @@ func checkServerCrashes(ctx context.Context, dir string, run serverCrashRun, res
 		scenes Scenes
 	}
 	outs := make([]outcome, len(tasks))
+	prog := newProgress(ctx, len(tasks), fmt.Sprintf("crash points of the recording on a server in %s", dir))
 	err = testworkers.EachOn(run.parallel, len(tasks), func(i int) error {
 		task := tasks[i]
 		vs, scenes, err := checkServerCrash(ctx, sc, task.b, task.fate)
@@ -667,6 +668,7 @@ func checkServerCrashes(ctx context.Context, dir string, run serverCrashRun, res
 		if err != nil {
 			return fmt.Errorf("%s: %w", where, err)
 		}
+		prog.step()
 		for j := range vs {
 			vs[j].Message = where + ": " + vs[j].Message
 		}

@@ -179,6 +179,7 @@ func runCrashPoints(ctx context.Context, root string, s Seed, parallel int) (*Re
 		scenes Scenes
 	}
 	outs := make([]outcome, points)
+	prog := newProgress(ctx, points, fmt.Sprintf("crash points of the recording of the seed %s in the test binary", s))
 	err = testworkers.EachOn(parallel, points, func(b int) error {
 		fate := fateAt(s, b)
 		vs, scenes, err := checkCrash(ctx, sc, b, fate)
@@ -186,6 +187,7 @@ func runCrashPoints(ctx context.Context, root string, s Seed, parallel int) (*Re
 		if err != nil {
 			return fmt.Errorf("%s: %w", where, err)
 		}
+		prog.step()
 		for i := range vs {
 			vs[i].Message = where + ": " + vs[i].Message
 		}

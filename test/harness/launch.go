@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
 // processesFlag is the flag -processes of the test binary. The harness
@@ -35,12 +39,15 @@ func NeedProcesses(t testing.TB) {
 // logKey is the key of the log of a test in a context.
 type logKey struct{}
 
-// Context returns the context of t, with which the harness writes a line to
-// the log of t each time it starts a child process or a server process: at
-// the start of each life. go test -json writes the line as an event at once.
-// So a test that runs many lives writes an event in each life, and a tool
-// that stops a test that writes no event for a time, such as tools/stress,
-// stops it only when a life or the work between two lives takes that time.
+// Context returns the context of t, with which the harness writes lines to
+// the log of t while it makes progress: a line each time it starts a child
+// process or a server process, at the start of each life, and a line at
+// least once in progressEvery while it checks the crash points of a
+// recording in the test binary. go test -json writes each line as an event
+// at once. So a test that runs many lives or checks writes events while it
+// makes progress, and a tool that stops a test that writes no event for a
+// time, such as tools/stress, stops it only when one life or one check takes
+// that time.
 func Context(t testing.TB) context.Context {
 	return withLog(t.Context(), t.Logf)
 }
@@ -50,10 +57,66 @@ func withLog(ctx context.Context, logf func(format string, args ...any)) context
 	return context.WithValue(ctx, logKey{}, logf)
 }
 
+// logOf returns the log of ctx, or nil when ctx has none.
+func logOf(ctx context.Context) func(format string, args ...any) {
+	logf, _ := ctx.Value(logKey{}).(func(format string, args ...any))
+	return logf
+}
+
 // logStart writes a line to the log of ctx, if it has one, at the start of
 // the process of the life in the file at specPath.
 func logStart(ctx context.Context, specPath string) {
-	if logf, ok := ctx.Value(logKey{}).(func(format string, args ...any)); ok {
+	if logf := logOf(ctx); logf != nil {
 		logf("start the process of %s", specPath)
+	}
+}
+
+// progressEvery is the longest time between two lines of a progress.
+const progressEvery = time.Minute
+
+// progress writes to the log of a context how many of the checks of a loop
+// ended: a line at the start, and a line when a check ends after
+// progressEvery without a line. A loop that makes no progress writes no
+// line. A nil progress writes nothing.
+type progress struct {
+	logf  func(format string, args ...any)
+	now   func() time.Time
+	what  string
+	total int
+
+	mu   sync.Mutex
+	done int
+	last time.Time
+}
+
+// newProgress returns the progress of total checks of what, or nil when ctx
+// has no log.
+func newProgress(ctx context.Context, total int, what string) *progress {
+	logf := logOf(ctx)
+	if logf == nil {
+		return nil
+	}
+	return startProgress(logf, clock.Real{}.Now, total, what)
+}
+
+// startProgress returns the progress of total checks of what, which writes
+// to logf, and reads the time from now. It writes the line of the start.
+func startProgress(logf func(format string, args ...any), now func() time.Time, total int, what string) *progress {
+	p := &progress{logf: logf, now: now, what: what, total: total, last: now()}
+	logf("check %d %s", total, what)
+	return p
+}
+
+// step counts a check that ended. Checks end on several goroutines at once.
+func (p *progress) step() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.done++
+	if now := p.now(); now.Sub(p.last) >= progressEvery {
+		p.last = now
+		p.logf("checked %d of %d %s", p.done, p.total, p.what)
 	}
 }

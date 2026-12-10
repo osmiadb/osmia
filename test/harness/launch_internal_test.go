@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // TestTheHarnessStartsNoProcessWithoutTheFlag checks that both places that
@@ -83,4 +84,34 @@ func TestEachLifeWritesALineToTheLogOfTheTest(t *testing.T) {
 	if want := []string{"start the process of " + filepath.Join(dir, "life-0.spec.json")}; !slices.Equal(lines, want) {
 		t.Errorf("a life of a server wrote the lines %q to the log, want %q", lines, want)
 	}
+}
+
+// TestAProgressWritesALineAtLeastOnceInProgressEvery checks the lines of the
+// progress of a loop of checks: a line at the start, and a line when a check
+// ends after progressEvery without a line. A check that ends sooner writes
+// no line, and a context without a log has no progress.
+func TestAProgressWritesALineAtLeastOnceInProgressEvery(t *testing.T) {
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	start := time.Date(2026, time.December, 11, 0, 0, 0, 0, time.UTC)
+	now := start
+	p := startProgress(logf, func() time.Time { return now }, 5, "crash points of a recording")
+	// The checks end 30s, 61s, 110s, 121s, and 122s after the start.
+	for _, after := range []time.Duration{30 * time.Second, progressEvery + time.Second, progressEvery + 50*time.Second, 2*progressEvery + time.Second, 2*progressEvery + 2*time.Second} {
+		now = start.Add(after)
+		p.step()
+	}
+	want := []string{
+		"check 5 crash points of a recording",
+		"checked 2 of 5 crash points of a recording",
+		"checked 4 of 5 crash points of a recording",
+	}
+	if !slices.Equal(lines, want) {
+		t.Errorf("the progress wrote %q, want %q", lines, want)
+	}
+	if p := newProgress(t.Context(), 5, "crash points"); p != nil {
+		t.Errorf("newProgress on a context without a log returned %+v, want nil", p)
+	}
+	var none *progress
+	none.step()
 }

@@ -7,6 +7,12 @@ import "google/protobuf/timestamp.proto";
 service TestService {
   // Advances the virtual clock by the given duration.
   rpc AdvanceClock(AdvanceClockRequest) returns (AdvanceClockResponse);
+  // Stops the virtual clock at its current time.
+  rpc FreezeClock(FreezeClockRequest) returns (FreezeClockResponse);
+  // Makes a stopped virtual clock run again from the time at which it stands.
+  rpc UnfreezeClock(UnfreezeClockRequest) returns (UnfreezeClockResponse);
+  // Reads the virtual clock without moving it.
+  rpc GetClock(GetClockRequest) returns (GetClockResponse);
 }
 
 message AdvanceClockRequest {
@@ -15,4 +21,26 @@ message AdvanceClockRequest {
 
 message AdvanceClockResponse {
   google.protobuf.Timestamp now = 1;  // The virtual time after the clock advanced.
+  bool frozen = 2;                    // Whether the virtual clock is stopped.
+}
+
+message FreezeClockRequest {}
+
+message FreezeClockResponse {
+  google.protobuf.Timestamp now = 1;  // The virtual time at which the clock stands.
+  bool frozen = 2;                    // Whether the virtual clock is stopped: true.
+}
+
+message UnfreezeClockRequest {}
+
+message UnfreezeClockResponse {
+  google.protobuf.Timestamp now = 1;  // The virtual time from which the clock runs.
+  bool frozen = 2;                    // Whether the virtual clock is stopped: false.
+}
+
+message GetClockRequest {}
+
+message GetClockResponse {
+  google.protobuf.Timestamp now = 1;  // The virtual time.
+  bool frozen = 2;                    // Whether the virtual clock is stopped.
 }

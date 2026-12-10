@@ -11,8 +11,8 @@ type Timer interface {
 	Stop() bool
 }
 
-// Timers is a Clock that makes its own timers. A clock that moves only when a
-// test moves it is one: it fires each timer whose time it passes.
+// Timers is a Clock that makes its own timers. A clock that a test moves is
+// one, such as a Virtual: it fires each timer whose time it passes.
 type Timers interface {
 	Clock
 	NewTimer(d time.Duration) Timer
@@ -22,12 +22,12 @@ type Timers interface {
 // when c is a Timers, and a timer of the operating system otherwise.
 //
 // A timer of the operating system measures d on the monotonic clock of the
-// operating system. It does not follow a clock that jumps, such as a Virtual
-// that a test advances, or the clock of the operating system that a test of
-// the test-only build stops and moves. So a goroutine that waits on it for a
-// time of such a clock can wake before that time or after it, and reads the
-// clock again when it wakes. In a bubble of testing/synctest, the timer of
-// the operating system runs on the virtual time of the bubble.
+// operating system. It does not follow a clock that jumps, such as the clock
+// of the operating system that a test of the test-only build stops and
+// moves. So a goroutine that waits on it for a time of such a clock can wake
+// before that time or after it, and reads the clock again when it wakes. In
+// a bubble of testing/synctest, the timer of the operating system runs on
+// the virtual time of the bubble.
 func NewTimer(c Clock, d time.Duration) Timer {
 	if t, ok := c.(Timers); ok {
 		return t.NewTimer(d)

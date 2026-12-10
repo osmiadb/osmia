@@ -2,7 +2,6 @@ package clock_test
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,12 +9,15 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
-// sleep waits for d of the virtual time of the bubble of t.
+// sleep waits for d of the virtual time of the bubble of t, and then until
+// each goroutine that the time woke, such as the callback of a timer, is
+// done.
 func sleep(t *testing.T, d time.Duration) {
 	//testcheck:allow only tests in a bubble of testing/synctest call sleep, so the limit is virtual time
 	ctx, cancel := context.WithTimeout(t.Context(), d)
 	defer cancel()
 	<-ctx.Done()
+	synctest.Wait()
 }
 
 // fired reports whether the channel of tm has a value, without waiting.
@@ -25,6 +27,19 @@ func fired(tm clock.Timer) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// firedAt returns the time with which tm fired, without waiting. It fails
+// the test when tm did not fire.
+func firedAt(t *testing.T, tm clock.Timer) time.Time {
+	t.Helper()
+	select {
+	case at := <-tm.C():
+		return at
+	default:
+		t.Fatal("the timer did not fire")
+		return time.Time{}
 	}
 }
 
@@ -67,68 +82,21 @@ func TestAStoppedTimerNeverFires(t *testing.T) {
 // t0 is a time of the clocks of the tests.
 var t0 = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 
-// stepClock is a clock that moves only when the test moves it, and fires
-// each timer whose time it passes.
-type stepClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers []*stepTimer
-}
-
-func (c *stepClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *stepClock) NewTimer(d time.Duration) clock.Timer {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	tm := &stepTimer{at: c.now.Add(d), c: make(chan time.Time, 1)}
-	c.timers = append(c.timers, tm)
-	return tm
-}
-
-// advance moves the clock by d, and fires each timer whose time it passed.
-func (c *stepClock) advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(d)
-	for _, tm := range c.timers {
-		if !tm.at.After(c.now) && !tm.done {
-			tm.done = true
-			tm.c <- c.now
-		}
-	}
-}
-
-type stepTimer struct {
-	at   time.Time
-	c    chan time.Time
-	done bool
-}
-
-func (s *stepTimer) C() <-chan time.Time { return s.c }
-
-func (s *stepTimer) Stop() bool {
-	stopped := !s.done
-	s.done = true
-	return stopped
-}
-
-// TestNewTimerTakesTheTimerOfAClockThatMakesTimers makes a timer on a clock
-// that moves when the test moves it. The timer follows that clock, and not
-// the time of the operating system.
+// TestNewTimerTakesTheTimerOfAClockThatMakesTimers makes a timer on a
+// Virtual on a base clock that does not run. The timer follows the Virtual,
+// and not the time of the operating system.
 func TestNewTimerTakesTheTimerOfAClockThatMakesTimers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := &stepClock{now: t0}
-		tm := clock.NewTimer(c, time.Hour)
+		v := clock.NewVirtual(&setClock{now: t0})
+		tm := clock.NewTimer(v, time.Hour)
 		sleep(t, 2*time.Hour)
 		if fired(tm) {
 			t.Fatal("the timer fired on the time of the operating system, not on the time of its clock")
 		}
-		c.advance(time.Hour)
-		if at := <-tm.C(); !at.Equal(t0.Add(time.Hour)) {
+		if _, err := v.Advance(time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if at := firedAt(t, tm); !at.Equal(t0.Add(time.Hour)) {
 			t.Errorf("the timer fired at %s, want %s", at, t0.Add(time.Hour))
 		}
 	})

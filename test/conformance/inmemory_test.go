@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 )
@@ -215,6 +216,128 @@ func TestAdvanceClockRefusesDeltasThatAreNotDurations(t *testing.T) {
 				"nanos out of range":  {Delta: &durationpb.Duration{Seconds: 1, Nanos: 1_000_000_000}},
 				"seconds over 10000y": {Delta: &durationpb.Duration{Seconds: 315_576_000_001}},
 			})
+		},
+	})
+}
+
+// clockResponse is a response of TestService that reads the virtual clock.
+type clockResponse interface {
+	GetNow() *timestamppb.Timestamp
+	GetFrozen() bool
+}
+
+// clockOf returns the time of the virtual clock that the response res of
+// method gives, and whether the clock is frozen. It fails the test when the
+// call failed. It does not record the call, because the time differs from
+// call to call.
+func clockOf(t *testing.T, method string, res clockResponse, err error) (time.Time, bool) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: %v", method, err)
+	}
+	if err := res.GetNow().CheckValid(); err != nil {
+		t.Fatalf("%s returned a time that is not valid: %v", method, err)
+	}
+	return res.GetNow().AsTime(), res.GetFrozen()
+}
+
+// readClock calls GetClock, and checks that the virtual clock reads want,
+// and is frozen as frozen.
+func readClock(t *testing.T, c *client, want time.Time, frozen bool) {
+	t.Helper()
+	res, err := c.test.GetClock(t.Context(), &osmiav1.GetClockRequest{})
+	if now, f := clockOf(t, "GetClock", res, err); !now.Equal(want) || f != frozen {
+		t.Errorf("GetClock = %s, frozen %v, want %s, frozen %v", now, f, want, frozen)
+	}
+}
+
+// freezeClock calls FreezeClock, and returns the time at which the virtual
+// clock stands. It fails the test when the response does not say that the
+// clock is frozen.
+func freezeClock(t *testing.T, c *client) time.Time {
+	t.Helper()
+	res, err := c.test.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{})
+	now, frozen := clockOf(t, "FreezeClock", res, err)
+	if !frozen {
+		t.Errorf("FreezeClock says that the clock is not frozen")
+	}
+	return now
+}
+
+// FreezeClock stops the virtual clock at its time. The clock does not move
+// with real time, a second FreezeClock changes nothing, and AdvanceClock
+// moves it by exactly its delta and leaves it frozen. UnfreezeClock makes
+// it run again from the time at which it stood, with no jump for the time
+// for which it stood. GetClock reads the clock and does not move it.
+func TestFreezeClockStopsTheVirtualClock(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: InMemoryOnly("TestService is served only with --in-memory"),
+		send:   NoTransactions("calls TestService only"),
+		run: func(t *testing.T, c combination) {
+			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
+			before := osClock.Now()
+			at := freezeClock(t, cl)
+			if after := osClock.Now(); at.Before(before) || at.After(after) {
+				t.Errorf("FreezeClock stopped the clock at %s, want between %s and %s", at, before, after)
+			}
+			const wait = 100 * time.Millisecond
+			pause(t, wait)
+			readClock(t, cl, at, true)
+			if again := freezeClock(t, cl); !again.Equal(at) {
+				t.Errorf("a second FreezeClock stopped the clock at %s, want %s", again, at)
+			}
+			res, err := cl.test.AdvanceClock(t.Context(), &osmiav1.AdvanceClockRequest{Delta: durationpb.New(time.Hour)})
+			at = at.Add(time.Hour)
+			if now, frozen := clockOf(t, "AdvanceClock", res, err); !now.Equal(at) || !frozen {
+				t.Errorf("AdvanceClock(1h) of a frozen clock = %s, frozen %v, want %s, frozen", now, frozen, at)
+			}
+			pause(t, wait)
+			readClock(t, cl, at, true)
+			start := osClock.Now()
+			un, err := cl.test.UnfreezeClock(t.Context(), &osmiav1.UnfreezeClockRequest{})
+			if now, frozen := clockOf(t, "UnfreezeClock", un, err); !now.Equal(at) || frozen {
+				t.Errorf("UnfreezeClock = %s, frozen %v, want %s, not frozen", now, frozen, at)
+			}
+			pause(t, wait)
+			res2, err := cl.test.GetClock(t.Context(), &osmiav1.GetClockRequest{})
+			now, frozen := clockOf(t, "GetClock", res2, err)
+			if elapsed := osClock.Now().Sub(start); frozen || now.Before(at.Add(wait)) || now.After(at.Add(elapsed)) {
+				t.Errorf("GetClock %s after UnfreezeClock = %s, frozen %v, want between %s and %s, not frozen", wait, now, frozen, at.Add(wait), at.Add(elapsed))
+			}
+			un, err = cl.test.UnfreezeClock(t.Context(), &osmiav1.UnfreezeClockRequest{})
+			if again, frozen := clockOf(t, "UnfreezeClock", un, err); again.Before(now) || frozen {
+				t.Errorf("UnfreezeClock of a clock that runs = %s, frozen %v, want %s or later, not frozen", again, frozen, now)
+			}
+		},
+	})
+}
+
+// A test reaches the visible_at of a scheduled event exactly: it freezes the
+// virtual clock, and advances it by the time from the frozen time to the
+// visible_at. AdvanceClock to 1 ns before the visible_at leaves the event
+// not visible, and AdvanceClock by the last 1 ns makes it visible before the
+// response.
+func TestAFrozenClockReachesTheVisibleAtOfAnEventExactly(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: InMemoryOnly("TestService is served only with --in-memory"),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			at := freezeClock(t, cl)
+			due := at.Truncate(time.Second).Add(time.Hour)
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'due' PAYLOAD X'01' VISIBLE AT ?", timestampValue(due.Unix(), 0)))
+			const sql = "SELECT type FROM ev"
+			advance(t, cl, due.Sub(at)-time.Nanosecond)
+			cl.checkQueryIn(t, "", sql, typeColumn, nil, true)
+			if now := advance(t, cl, time.Nanosecond); !now.Equal(due) {
+				t.Fatalf("the virtual clock is at %s after the advances, want %s", now, due)
+			}
+			cl.checkQueryIn(t, "", sql, typeColumn, typeRows("due"), true)
 		},
 	})
 }

@@ -51,9 +51,10 @@ OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consum
 
 * 送れない組み合わせは、エラー（`INVALID_REQUEST`）とする。
 * DDL と認証・権限の文をテナント ID を指定したトランザクションに書けない理由は、[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)にある。
+* **トランザクションの文と運用制御（`Control` RPC）の境界：** 効果が 1 つのシャードの 1 回の Raft コミットの中に閉じ、他のデータ更新や定義変更と原子的に組み合わせられる操作（単一 Data Shard 上の `FENCE TENANT`・`PURGE TENANT` や、Meta Raft 上の複数 DDL など）はトランザクションの文（`ExecuteTx` / `Transaction`）とする。これに対し、コミット後に複数シャードへの同期完了待ちや全シャード横断のファンアウトを伴う操作（`PAUSE / RESUME CONSUMER`、`PAUSE / RESUME SCHEDULE`、`PAUSE / RESUME / KILL JOB`、`DROP OUTBOX`、`ALTER CLUSTER`、`FINALIZE UPGRADE`）および Raft の外にある実行中プロセスのメモリ状態を止める操作（`KILL QUERY`）は、2 相コミットなしに単一シャードのトランザクションへ混ぜてロールバックできないため、トランザクション外の運用制御の文として `Control` RPC に分離する。
 * 運用制御の文は、トランザクションではない。実行した時点で効き、取り消せない。
 * `Control` には、1 つの文だけを送る。テナント ID と冪等キーは、持たない。
-* `Control` の結果が分からない場合は、公式 SDK は、自動ではやり直さない。呼び出し側が、システムビューで状態を確かめる。
+* `Control` の結果が分からない場合は、公式 SDK は、自動ではやり直さない。状態遷移の文（`PAUSE`、`RESUME`、`KILL JOB` など）はすでにその状態にあるとき `INVALID_STATE` を返すため、呼び出し側がシステムビューで状態を確かめる（`DROP OUTBOX` は未配送イベントの破棄であり、同じ文を再実行して冪等に完了できる）。
 
 ## SQL のスコープ
 
@@ -274,7 +275,7 @@ EXPLAIN SELECT e.name,
 ## 文の結果
 
 * 各文は、件数を 1 つ返す。行を返す文は、行も返す。
-* トランザクションでは、件数を `StepResult` の `count` で返し、行を `rows` で返す（[API](api.ja.md#grpc-サービス定義)）。`Query` RPC は、行だけを返す。`Control` RPC は、どちらも返さない。
+* トランザクションの SQL ステップでは、件数を `StepResult` の `count` で返し、行を `rows` で返す（構造化ステップの結果は[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)にある）。`Query` RPC は、行だけを返す。`Control` RPC は行を返さず、`ControlResponse.count` で件数だけを返す（[`DROP OUTBOX`](streams.ja.md#運用による滞留イベントの手動破棄drop-outbox) は破棄したイベント件数を返し、それ以外の運用制御の文は `0` を返す。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 * 文ごとの件数と行の定義は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
 * `INSERT` の `DO NOTHING` と `DO UPDATE` は、[upsert](#upsert)にある。
@@ -285,13 +286,13 @@ EXPLAIN SELECT e.name,
 
 ### `assert`
 
-* `assert` は、文の件数に付ける条件である。条件は `count_eq`（ちょうど n）、`count_min`（n 以上）、`count_max`（n 以下）のどれか 1 つとする。
-* `assert` は、文を実行した時点の件数で判定する。
+* `assert` は、トランザクションの各ステップ（`TxStep`）が返す件数に付ける条件である。条件は `count_eq`（ちょうど n）、`count_min`（n 以上）、`count_max`（n 以下）のどれか 1 つとする。
+* `assert` は、そのステップを実行した時点の件数で判定する。SQL ステップでは文の `count`、構造化 `AppendBatch` では実際に追記された行数（`AppendResult.count`）、構造化 `EmitMutation` では発行件数（`ON_CONFLICT_IGNORE` で出さなかったときは `0`、それ以外は `1`）、構造化 `DeadLetterMutation` と構造化 `Settlement` では `1` が判定対象となる。
 * 件数が条件を満たさなければ、トランザクション全体をアボートする（`ASSERTION_FAILED`）。
-* 件数を持たない文に `assert` を付けた場合は、エラー（`INVALID_REQUEST`）とする。
-* この判定は、文を実行した後に、文の結果で行う。そのため、文そのものが失敗した場合は、文のエラーを返す。件数を持つかどうかを文の結果で決めれば、文の種類から決める規則を別に持たなくてよいためである。
+* 件数を持たない SQL 文（`IN BACKGROUND` を付けたジョブ登録など）のステップに `assert` を付けた場合は、エラー（`INVALID_REQUEST`）とする。
+* この判定は、ステップを実行した後に、その結果で行う。そのため、ステップそのものが失敗した場合は、そのエラーを返す。件数を持つかどうかを実行結果で決めれば、文の種類から決める規則を別に持たなくてよいためである。
 * 条件を持たない `assert` は、エラー（`INVALID_REQUEST`）とする。何も確かめない `assert` は、送り手の誤りであることが多いためである。
-* `assert` は、一括トランザクションでも対話型トランザクションでも使える。構造化 `AppendBatch`、`EmitMutation`、および `Settlement` には付けられない。
+* `assert` は、一括トランザクション（`ExecuteTxRequest.steps`）でも対話型トランザクション（`TransactionRequest.execute`）でも同じ規則で使える。
 
 ## upsert
 

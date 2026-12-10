@@ -46,6 +46,11 @@
 
 名前空間ごとに 1 行を返す。`public` と `system` も含む。
 
+### `system.migrations`
+
+Meta Raft のカタログに記録されたマイグレーションの版ごとに 1 行を返す（[記録](migrations.ja.md#記録)）。
+
+* 列は、`version`（`UINT64`）、`name`（`STRING`）、`checksum`（`STRING`）、`state`（`STRING`：`'APPLYING'`、`'APPLIED'`、`'RUNNING'`、`'PAUSED'`、`'FAILED'`、`'KILLED'`）、`applied_at`（`TIMESTAMP`）、`job_id`（`Nullable(UUID)`）であり、閲覧範囲は `authenticated`（テナントに縛られた JWT からは閲覧不可。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.types`
 

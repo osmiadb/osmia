@@ -94,30 +94,33 @@
 
 ## 一括トランザクションの結果
 
-* `statements`、`appends`、`emits`、`dead_letters`、`settlements` のどれも持たない一括は、エラー（`INVALID_REQUEST`）とする。空の一括は、クライアントの誤りであることが多いためである。
-* 結果は文ごとに、送った順に返す。文ごとの結果の内容は、[文の結果](sql.ja.md#文の結果)にある。
-* 構造化 `AppendBatch` の結果も、送った順に、送った要素ごとに挿入行数（`count`）を返す。
-* 構造化 `Emit` の結果も、送った順に、送った要素ごとに 1 つずつ返す。`ON_CONFLICT_IGNORE` により出さなかった要素は、`ignored` を付けて返し、他の項目は空にする。`async = true`（非同期 Outbox 発行）の要素は、`event_id`、`emitted_at`、および `queued_in_outbox = true` を返し、`seq` と `visible_at` は持たない。
-* 構造化 `DeadLetterMutation` の結果も、送った順に、送った要素ごとに `event_id` と `seq`（SQL の列名は `_event_id` と `_seq`）を 1 つずつ返す。
+* `steps` が空（ステップを 1 つも持たず、`migration` も持たない）の一括は、エラー（`INVALID_REQUEST`）とする。空の一括は、クライアントの誤りであることが多いためである。
+* 結果（`ExecuteTxResponse.results`）は、`ExecuteTxRequest.steps` の各ステップと 1 対 1 に対応し、送った順に `TxStepResult` として返す。
+  * SQL ステップ（`TxStep.sql`）：`StepResult`（[文の結果](sql.ja.md#文の結果)）。
+  * 構造化 `AppendBatch`（`TxStep.append`）：実際に追記された行数（`AppendResult.count`）。
+  * 構造化 `EmitMutation`（`TxStep.emit`）：`EmitResult`。`ON_CONFLICT_IGNORE` により出さなかった要素は `ignored = true` を付けて他の項目を空にし、`async = true`（非同期 Outbox 発行）の要素は `event_id`、`emitted_at`、および `queued_in_outbox = true` を返して `seq` と `visible_at` は持たない。
+  * 構造化 `DeadLetterMutation`（`TxStep.dead_letter`）：`DeadLetterResult`（`event_id` と `seq`。SQL の列名は `_event_id` と `_seq`）。
+  * 構造化 `Settlement`（`TxStep.settle`）：空の成功結果 `SettleStepResult`（`assert` の判定件数は `1`）。
+* `ExecuteTxRequest.dry_run = true` を指定した場合は、担当シャードの最新スナップショット（および Meta Raft DDL ではオーバーレイカタログ）の上で権限検査・型検査・制約検査・`assert`・ジョブ枠検査を含む全ステップを実行し、Journal への提案を行わずに書き込みを破棄して結果だけを返す（状態は一切変更されず、イベントも出ず、トークンも永続化されない。`dry_run = true` に空でない `idempotency_key` または `migration` を併用した場合は `INVALID_REQUEST` とする）。
 * 途中で失敗した場合は全体を取り消し、部分的な結果は返さない。エラーだけを返す。
-* 一括の中に `SELECT` を書ける。同じ一括の中で先に書いた内容も読める。
+* 一括の中に `SELECT` を書ける。同じ一括の中で先に実行した SQL ステップや構造化 `AppendBatch` ステップがテーブルに書いた内容もそのまま読める。
 * 応答の大きさには上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。大量の行を読む場合は `Query` を使う。
 * 応答が上限を超える一括は、コミットしない。何も反映しない。エラーを返したトランザクションの効果は現れないためである（[原子性・分離性・永続性](../guarantees.ja.md#原子性分離性永続性)）。
-* 前の文の結果を、後の文のパラメータとして使うことはできない。前の文の結果によって後の文を実行するかを変える条件分岐も持たない。後の文で使いたい値は、サブクエリや `last_insert_value` で書く。アプリのコードで判断する必要があれば、対話型トランザクションを使う。
+* 前のステップの結果を、後のステップのパラメータとして使うことはできない。前のステップの結果によって後のステップを実行するかを変える条件分岐も持たない。後のステップで使いたい値は、サブクエリや `last_insert_value` で書く。アプリのコードで判断する必要があれば、対話型トランザクションを使う。
 
 ## 対話型トランザクションの結果
 
-* 文が一つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
-* コミットのときに決まる列は、途中の `EMIT ... RETURNING` や `TRIGGER SCHEDULE ... RETURNING` では返せない（[`EMIT`](streams.ja.md#emit)）。それらの値は、コミットの応答の `emits` で返す。`_event_id`、`_receipt`、および Stream の定義列は途中でも返せる。
-* コミット要求（`CommitTx`）には、決着や未可視イベント取り消しの構造化 `settlements` を添えて同じコミットで原子的に確定できる（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。
-* コミットの応答の `emits` には、そのトランザクションの `EMIT`、`TRIGGER SCHEDULE`、および構造化 `EmitMutation` で出したイベントをすべて、出した順に並べる。各要素は `event_id` と `emitted_at` を持ち、同一パーティションへの同期発行では `seq` と `visible_at`（および時刻指定があれば `receipt`）を、非同期 `EMIT ASYNC INTO`（`async = true`）では `queued_in_outbox = true` を持つ。途中の `RETURNING _event_id` で受け取った値と照らせば、どの `EMIT` で出したイベントかが分かる。
+* 対話型トランザクションの `TransactionRequest.execute` にも、一括と同じ `TxStep`（`sql`、`append`、`emit`、`dead_letter`、`settle`、および任意の `assert`）を 1 つずつ送れる。ステップが 1 つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
+* コミットのときに決まる項目は、途中の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および構造化 `TxStep.emit` / `TxStep.dead_letter` の途中応答では返せない（[`EMIT`](streams.ja.md#emit)。途中の `EmitResult` は `event_id` と、該当時の `receipt`・`ignored`・`queued_in_outbox` だけを返し、`seq`・`emitted_at`・`visible_at` は未設定とする）。それらの確定値は、コミットの応答の `emits` で返す。`_event_id`、`_receipt`、および Stream の定義列は途中でも返せる。
+* コミット要求（`CommitTx`）には、最終往復を増やさずに決着や未可視イベント取り消しを同乗させる構造化 `settlements` を添えて同じコミットで原子的に確定できる（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。
+* コミットの応答の `emits` には、そのトランザクションの `EMIT`、`TRIGGER SCHEDULE`、および構造化 `TxStep.emit` で出したイベントをすべて、出した順に並べる。各要素は `event_id` と `emitted_at` を持ち、同一パーティションへの同期発行では `seq` と `visible_at`（および時刻指定があれば `receipt`）を、非同期 `EMIT ASYNC INTO`（`async = true`）では `queued_in_outbox = true` を持つ。途中の `RETURNING _event_id` または `EmitResult.event_id` で受け取った値と照らせば、どのステップで出したイベントかが分かる。
 
 ## 冪等キー（`idempotency_key`）
 
 * キーは、対象となる 1 つのシャードとテナントの組ごとに一意とする（テナント付きトランザクションはテナント型とテナント ID の組ごと、非テナントテーブル／テナントなしのトランザクションは Shard 0 で 1 つの組、DDL トランザクションは Meta Raft で 1 つの組として扱う）。
 * キーは、コミットと同時に記録する。コミットしたトランザクションのキーが記録されないことはない。コミットしていないトランザクションのキーが記録されることもない。アボートしたトランザクションのキーは記録しない。やり直せば、もう一度実行される。
 * 記録済みのキーで同じリクエストが届いた場合は、実行せずに最初の応答をそのまま返し、`replayed` を付ける（ただし `CREATE TOKEN` と `FENCE TENANT` が返した秘密のトークン値の行は記録に含めない。[DB が発行するトークン](security.ja.md#db-が発行するトークン)、[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)）。
-* 記録済みのキーで中身の違うリクエストが届いた場合は、`IDEMPOTENCY_KEY_REUSED` のエラーとする。同じリクエストとは、`ExecuteTxRequest` の、`tag` を除くすべての項目（各 `SqlStep.params` マップはキーの UTF-8 バイト順に正規化し、未指定と `null_value` を区別して比較する）が等しいリクエストである。
+* 記録済みのキーで中身の違うリクエストが届いた場合は、`IDEMPOTENCY_KEY_REUSED` のエラーとする。同じリクエストとは、`ExecuteTxRequest` の、`tag` を除くすべての項目（`steps` の順序と各 `TxStep` の内容を含み、各 `SqlStep.params` マップはキーの UTF-8 バイト順に正規化し、未指定と `null_value` を区別して比較する）が等しいリクエストである。
 * 同じキーのリクエストが同時に届いた場合は、どちらか一方だけを実行する。もう一方には、実行したほうの応答を返す。
 * TTL の既定値は 1 時間とする。指定できる範囲は、1 秒以上、7 日以下である。範囲の外の値は、エラー（`INVALID_VALUE`）とする。1 時間は、SDK のやり直しやデプロイ・再起動の後にクライアントが再送するまでをまかなえる長さである。外部サービスからの数日後の再送のように長く重複を防ぎたい場合は、利用者が TTL を指定する。上限の 7 日は、数日間にわたる Webhook の再送にも余裕をもって対応できる長さとして決める。
 * 公式 SDK は、利用者がキーを付けていなければ、キーを自動で付ける。利用者が付けたキーと、仕組みも TTL の既定値も同じである。

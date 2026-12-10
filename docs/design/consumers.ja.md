@@ -151,7 +151,7 @@ TERM $receipt REASON 'unexpected downstream payload';
   * **想定外の毒イベント（Poison Event）の隔離：** バグや想定外データでアプリが処理しきれなかったイベントだけを、`TERM` または `max_deliver`・`max_defer` 到達によって [DLQ](#dlq) へ隔離し、順序キーと `max_inflight_per_tenant` の詰まりを解除して人間や運用ツールによる調査・再投入へ回す。
 * `<receipt>` と `REASON` は `STRING` の式で、`DELAY` は `INTERVAL` の式で書く。`DELAY` の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
 * `NAK` の `DELAY` と、各決着の `REASON` に `NULL` が渡った場合は、指定なしとして扱う（Protobuf の `Nak`、`Defer`、`Term` では、`reason` の空文字列を指定なしとして扱う）。`<receipt>` または `DEFER` の `DELAY` に `NULL` が渡った場合（および Protobuf の `Defer` で `delay` を省略した場合）はエラー（`INVALID_VALUE`）とする。
-* `Settle` RPC で `Nak` または `Defer` の `delay`、あるいは `Nak`、`Defer`、`Term` の `reason` が `INVALID_VALUE` となる場合は、RPC 全体を断らず、その要素の `SettleResult.error_reason` に `INVALID_VALUE` を返し、他の要素は独立に適用する（値の検査は `receipt` の照合より先に行う）。トランザクション内の SQL 文および `ExecuteTxRequest.settlements` では、トランザクション全体を `INVALID_VALUE` でアボートする。
+* `Settle` RPC で `Nak` または `Defer` の `delay`、あるいは `Nak`、`Defer`、`Term` の `reason` が `INVALID_VALUE` となる場合は、RPC 全体を断らず、その要素の `SettleResult.error_reason` に `INVALID_VALUE` を返し、他の要素は独立に適用する（値の検査は `receipt` の照合より先に行う）。トランザクション内の SQL 文および構造化 `Settlement`（`TxStep.settle` と `CommitTx.settlements`）では、トランザクション全体を `INVALID_VALUE` でアボートする。
 * `DEFER` は、失敗ではない待機（外部サービスのレート制限やメンテナンス待機、ワーカー終了時の未着手イベントの返却など）のために、次の再配信で `deliver_count` を増やさずに指定時間後に同じイベントを再配信させる。すでに `defer_count` が `max_defer` 以上であれば、エラーにはせずコミット時に DLQ へ移す（`_dead_letter_reason = 'MAX_DEFER'`）。
 * `NAK` と `DEFER` の遅延は、コミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）から数える。
 * `NAK`、`DEFER`、`TERM` には `REASON` で任意の理由を付けられる。長さの上限は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。`REASON` を指定した場合は、その回で DLQ に移らないときもそのイベントの最後の理由を上書きし、指定しなかった場合はそれまでの理由を保つ。記録された理由は DLQ 移行時に `_last_error` として残る。

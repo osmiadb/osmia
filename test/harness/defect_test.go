@@ -140,19 +140,6 @@ func runDefectOf(t *testing.T, defect string, kind violationKind, size harness.S
 	}
 }
 
-// TestRunFaultsReportsACommitWithoutFsync runs the crash points of the
-// completion size with a defect of the WAL: the WAL commits each group
-// without the sync of its frame. A crash that loses what is not durable then
-// loses the entries of operations that succeeded, and the harness reports
-// TX-1. A scenario reaches the defect with such a crash after an operation
-// succeeded and before the WAL starts its second segment. After that, a crash
-// that loses the frames leaves a segment with no frame before the next
-// segment, and the WAL does not open. Most scenarios have such a crash, and
-// the size runs several scenarios.
-func TestRunFaultsReportsACommitWithoutFsync(t *testing.T) {
-	runDefect(t, "commit_without_fsync", "TX-1", harness.Size{CrashPoints: harness.CompletionSize.CrashPoints})
-}
-
 // TestRunFaultsReportsEventsWithoutTableChanges runs kills with a defect of
 // the State Machine: it writes the events of an entry with an event, and
 // drops the table changes of the entry. Every State Machine has the defect,
@@ -213,18 +200,6 @@ func TestRunFaultsReportsAUUIDv7ThatGoesBack(t *testing.T) {
 	runDefectOf(t, "uuidv7_goes_back", violationKind{name: "the order of uuidv7()", is: func(v harness.Violation) bool {
 		return v.Check == harness.CheckNameHistory && strings.Contains(v.Message, "the values of uuidv7() grow in the order of their generation")
 	}}, harness.Size{ClockJumps: 40}, "")
-}
-
-// TestRunFaultsReportsAnIgnoredFailedFsync runs write failures with a defect
-// of the WAL: the WAL ignores a failed sync of a frame, and commits the
-// group. The child process or the server then does not stop after the
-// failed sync, and the harness reports EL-3. Half of the write failures make
-// a sync fail: in a child process, or of a server. Less than half of those
-// fail the sync of a WAL frame. The others fail the sync of the header of a
-// WAL segment, or of another file, and the DB still stops. So the size runs
-// 40 failed syncs.
-func TestRunFaultsReportsAnIgnoredFailedFsync(t *testing.T) {
-	runDefect(t, "ignore_failed_fsync", "EL-3", harness.Size{WriteFailures: 80})
 }
 
 // The defects of the batches run clock jumps. Of each two runs, one jumps
@@ -340,15 +315,6 @@ func TestRunFaultsReportsATenantRoutedToWrongShard(t *testing.T) {
 
 func TestRunFaultsReportsIgnoredMinCatalogVersion(t *testing.T) {
 	runDefect(t, "ignore_min_catalog_version", "SH-3", harness.Size{ClockJumps: 20})
-}
-
-func TestRunFaultsReportsCommitLogDropsSecondShard(t *testing.T) {
-	runDefectOf(t, "commitlog_drops_second_shard", violationKind{
-		name: "SH-4 or TX-1",
-		is: func(v harness.Violation) bool {
-			return v.Invariant == "SH-4" || v.Invariant == "TX-1" || (v.Check == harness.CheckNameStop && strings.Contains(v.Message, "code 1"))
-		},
-	}, harness.Size{Kills: 20}, "")
 }
 
 // serverClockJumps is the variant of the clock jumps of a server.

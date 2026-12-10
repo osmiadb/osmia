@@ -507,11 +507,12 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		items = append(items, n.Name, "(on "+dump(n.Stream)+")")
 		switch n.StartAt {
-		case SeekEarliest:
+		case ConsumerStartNone:
+		case ConsumerStartEarliest:
 			items = append(items, "(start-at earliest)")
-		case SeekLatest:
+		case ConsumerStartLatest:
 			items = append(items, "(start-at latest)")
-		case SeekTimestamp:
+		case ConsumerStartTimestamp:
 			items = append(items, "(start-at (timestamp "+dump(n.StartValue)+"))")
 		}
 		if n.Settings != nil {

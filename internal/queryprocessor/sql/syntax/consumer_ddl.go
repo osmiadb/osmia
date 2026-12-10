@@ -8,13 +8,25 @@ type CreateConsumer struct {
 	IfNotExists bool
 	Name        *ObjectName
 	Stream      *ObjectName
-	// StartAt is 0 when the statement has no START AT clause; otherwise it is
-	// SeekLatest, SeekEarliest, or SeekTimestamp (with StartValue).
-	StartAt    SeekTo
+	// StartAt is ConsumerStartNone when the statement has no START AT clause;
+	// otherwise it is ConsumerStartLatest, ConsumerStartEarliest, or
+	// ConsumerStartTimestamp (with StartValue).
+	StartAt    ConsumerStart
 	StartValue Expr
 	// Settings is nil when the statement writes no settings.
 	Settings []*Setting
 }
+
+// ConsumerStart is the initial position of a CREATE CONSUMER.
+type ConsumerStart uint8
+
+// The initial positions of a CREATE CONSUMER.
+const (
+	ConsumerStartNone ConsumerStart = iota
+	ConsumerStartEarliest
+	ConsumerStartLatest
+	ConsumerStartTimestamp
+)
 
 // AlterConsumer is ALTER CONSUMER ... SET (...). Settings is not empty.
 type AlterConsumer struct {
@@ -69,13 +81,13 @@ func (p *parser) createConsumer() *CreateConsumer {
 		p.expectKeyword("AT")
 		switch t := p.peek(); {
 		case p.acceptKeyword("EARLIEST"):
-			c.StartAt = SeekEarliest
+			c.StartAt = ConsumerStartEarliest
 		case p.acceptKeyword("LATEST"):
-			c.StartAt = SeekLatest
+			c.StartAt = ConsumerStartLatest
 		case isWord(t, "TIMESTAMP") && p.peekAt(1).kind == tString:
-			c.StartAt, c.StartValue = SeekTimestamp, p.expr()
+			c.StartAt, c.StartValue = ConsumerStartTimestamp, p.expr()
 		case p.acceptKeyword("TIMESTAMP"):
-			c.StartAt, c.StartValue = SeekTimestamp, p.expr()
+			c.StartAt, c.StartValue = ConsumerStartTimestamp, p.expr()
 		default:
 			p.unexpected("LATEST, EARLIEST, or TIMESTAMP")
 		}

@@ -10,7 +10,7 @@ ALTER CONSUMER <consumer> SET (<項目> = <値>, ...);
 ```
 
 ```sql
-CREATE CONSUMER email_worker ON email.welcome_jobs (
+CREATE CONSUMER billing_worker ON billing.invoice_paid (
   max_inflight_per_tenant = 4,
   ack_wait                = '30 seconds',
   max_deliver             = 5,
@@ -18,12 +18,18 @@ CREATE CONSUMER email_worker ON email.welcome_jobs (
   dead_letter_max_age     = '30 days',
   dead_letter_max_size    = '1 GiB'
 );
+
+CREATE CONSUMER email_worker ON email.welcome_jobs (
+  max_inflight = 16,
+  ack_wait     = '30 seconds'
+);
 ```
 
 | 項目 | 既定値 | 内容 |
 | --- | --- | --- |
 | `start_at` | `'LATEST'` | どこから受け取り始めるか。`'EARLIEST'` は保持されている最初から、`'LATEST'` は Consumer を作成した後に見えるようになるイベントから、時刻を書けば `_visible_at` がその時刻以降のイベントから。`'LIMITS'` の Stream の Consumer にだけ働く。`'WORKQUEUE'` の Stream の Consumer には、書けない。その Consumer は、保持されている可視イベントをすべて受け取る（[`CREATE STREAM`](streams.ja.md#create-stream)） |
-| `max_inflight_per_tenant` | `16` | 1 つのテナントについて、同時に処理中にできるイベントの数 |
+| `max_inflight_per_tenant` | `16`（`TENANT KEY` Stream のみ） | 1 つのテナントについて、同時に処理中にできるイベントの数。`TENANT KEY` を宣言した Stream の Consumer にだけ設定でき、グローバル Stream（`TENANT KEY` なし）の Consumer に指定した場合はエラー（`INVALID_REQUEST`）とする |
+| `max_inflight` | `16`（グローバル Stream のみ） | グローバル Stream（`TENANT KEY` なし）の Consumer において、同時に処理中にできるイベントの数。グローバル Stream の Consumer にだけ設定でき、`TENANT KEY` を宣言した Stream の Consumer に指定した場合はエラー（`INVALID_REQUEST`）とする |
 | `ack_wait` | `'30 seconds'` | 配信してから ACK を待つ時間。過ぎたら再配信する |
 | `max_deliver` | `20` | 先送り後の再配信を除いた配信の最大回数。この回数以上に達し、最後の配信が `NAK` か期限切れで終わったら、DLQ へ移す |
 | `max_defer` | `100` | `DEFER` で先送りできる最大回数。この回数以上に達した状態でさらに `DEFER` されたら、DLQ へ移す |
@@ -38,7 +44,7 @@ CREATE CONSUMER email_worker ON email.welcome_jobs (
   * 理由：複数のワーカープロセスで負荷を分散するには、1 つの Consumer に複数の `Consume` ストリームをつなぐ（[配信と順序](#配信と順序)）。Stream 全体を購読するモデルでは `'WORKQUEUE'` に 2 つ目の Consumer を置く意味がなく、最大 `1` 個に限定することで Consumer 間の競合規則が不要になる。
 * `'WORKQUEUE'` の Stream で `DROP CONSUMER` により Consumer を削除したときは、その Consumer の DLQ（および [`REDRIVE`](#再投入) で待機に戻したイベント）を削除し、通常の待機と処理中にあったイベントは未消費の可視イベントとして元の `_visible_at` と `_seq` の順で Stream に戻る（後から Consumer を作成すると再び配信対象に入る）。
 * 一時的な Consumer は持たない。その場で中身を見るときは、[Stream を読む](streams.ja.md#stream-を読む)を使う。
-* `ALTER CONSUMER` で変更できるのは、`ack_wait`、`max_deliver`、`max_defer`、`retry_delay_min`、`retry_delay_max`、`max_inflight_per_tenant`、`dead_letter_max_age`、`dead_letter_max_size` とする。購読する Stream は変えられない。`start_at` は作成時にだけ意味を持つ。
+* `ALTER CONSUMER` で変更できるのは、`ack_wait`、`max_deliver`、`max_defer`、`retry_delay_min`、`retry_delay_max`、`max_inflight_per_tenant`（`TENANT KEY` Stream の Consumer のみ）、`max_inflight`（グローバル Stream の Consumer のみ）、`dead_letter_max_age`、`dead_letter_max_size` とする。購読する Stream は変えられない。`start_at` は作成時にだけ意味を持つ。
 * 既定値は、無設定で安全に運用できることを基準に決める（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
   * `start_at = 'LATEST'`：既存の `'LIMITS'` Stream へ新しく Consumer を追加したときに、過去のイベントが一気に配信されるのを防ぐ。
   * `max_deliver = 20`（既定のバックオフと合わせて約 1 時間）：依存先の短時間障害や対応開始までの間にイベントを DLQ へ落とさず自動回復させる。回復見込みのない不測の失敗はワーカーが `TERM` で明示的に DLQ へ隔離する。
@@ -102,13 +108,11 @@ Consumer は、受け取る対象のイベントごとに、次の状態のど�
 * テナント ID を持つイベントを購読できる認証情報の規則は、[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)にある。
 * 同じ Data Shard に属するテナント（[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) で遮断中のテナントを除く）の間では、ラウンドロビンで公平に配信する（再配信待ち・先送り待ちからの再配信を含め、配信件数の差は 1 を超えない）。Fence 中のテナントのイベントは `UNFENCE TENANT` まで配信しない。異なるシャードにまたがる配信では、入口ノードが対象シャード間でクレジットを配分する（[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)）。
 * テナントごとに配信の割合を変える設定（重み）は、持たない。同じシャードに属するテナントは、同じ割合で配信を受ける。特定のテナントに多くの処理を割り当てたい場合は、そのテナントを専用シャードへピン留めするか、別の Stream と Consumer で受け取る。
-* テナントなしのイベントは、まとめて 1 つのテナントと同じように、ラウンドロビンに加わる。
-* 配信のために使うメモリは、未処理のイベントを持つテナントと順序キーの数に比例する。未処理のイベントのないテナントは、メモリを使わない。
-* テナントの中では、見えるようになった順に配信する。この順は、`_visible_at` と `_seq` で決まる（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)）。`NAK` や `DEFER` によってイベントの `_visible_at` は変わらず、待ち時間を過ぎた再配信待ち・先送り待ちのイベントと配信できる待機のイベントが同時にあるときは、元の `_visible_at` と `_seq` の順に配信する。
-* `max_inflight_per_tenant` は、処理中のイベント（配信中、再配信待ち、先送り待ち）を数える（[イベントの状態](#イベントの状態)）。処理中の数が `max_inflight_per_tenant` 以上である間は、そのテナントの新たな待機のイベントを配信しない。ただし、すでに処理中として数えている再配信待ちと先送り待ちのイベントは、`ALTER CONSUMER` で `max_inflight_per_tenant` を引き下げた後であっても、待ち時間が過ぎれば再配信する。
-* テナントなしのイベントには、`max_inflight_per_tenant` を適用しない。
-* 1 つの Consumer の、1 シャードの処理中のイベントの数には、テナントなしのイベントを含めて、上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。上限に達した後のクレジットは、エラーにならずに待つ。
-* `max_inflight_per_tenant = 1` を指定すると、同じテナントのイベントは同時に処理されず、見えるようになった順に 1 件ずつ処理される。`NAK` または `DEFER` されたイベントが完了するか DLQ に移るまで、そのテナントの後続イベントは配信しない。
+* 配信のために使うメモリは、未処理のイベントを持つテナント（グローバル Stream ではその Stream）と順序キーの数に比例する。未処理のイベントのないテナントは、メモリを使わない。
+* 同じテナント（グローバル Stream ではその Stream）の中では、見えるようになった順に配信する。この順は、`_visible_at` と `_seq` で決まる（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)）。`NAK` や `DEFER` によってイベントの `_visible_at` は変わらず、待ち時間を過ぎた再配信待ち・先送り待ちのイベントと配信できる待機のイベントが同時にあるときは、元の `_visible_at` と `_seq` の順に配信する。
+* `max_inflight_per_tenant`（`TENANT KEY` Stream の Consumer）および `max_inflight`（グローバル Stream の Consumer）は、それぞれの範囲における処理中のイベント（配信中、再配信待ち、先送り待ち）を数える（[イベントの状態](#イベントの状態)）。処理中の数が上限以上である間は、その範囲の新たな待機のイベントを配信しない。ただし、すでに処理中として数えている再配信待ちと先送り待ちのイベントは、`ALTER CONSUMER` で上限を引き下げた後であっても、待ち時間が過ぎれば再配信する。
+* 1 つの Consumer の、1 シャードの処理中のイベントの数には、上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。上限に達した後のクレジットは、エラーにならずに待つ。
+* `max_inflight_per_tenant = 1`（グローバル Stream では `max_inflight = 1`）を指定すると、その範囲のイベントは同時に処理されず、見えるようになった順に 1 件ずつ処理される。`NAK` または `DEFER` されたイベントが完了するか DLQ に移るまで、後続イベントは配信しない。
 * 遅延を指定しない `NAK` の後は、`deliver_count` に応じて `retry_delay_min` から倍々に待ち時間を延ばし、`retry_delay_max` で頭打ちにする（ゆらぎを加える。`defer_count` はこの計算に含めない）。`NAK` または `DEFER` で遅延を指定した場合は、その時間だけ待つ。`ack_wait` を過ぎた場合は、すぐに再配信する。
 * ワーカーとの `Consume` 接続が切れても、処理中のイベントは即座には再配信せず、`ack_wait` の期限切れを待ってから再配信する。一時的な通信断でワーカー側の処理が継続している場合に外部副作用が二重に起きるのを防ぐためである（[性能より整合性と安全性](../principles.ja.md#性能より整合性と安全性)）。
 
@@ -160,16 +164,16 @@ TERM $receipt REASON 'unexpected downstream payload';
 ## DLQ
 
 * Consumer を作ると、その Consumer 専用の型付き隔離領域（DLQ）が自動で用意される。Consumer を削除すると、その DLQ も削除される。
-* `deliver_count` が `max_deliver` 以上に達し最後の配信が `NAK` か期限切れで終わったイベント、`defer_count` が `max_defer` 以上に達した状態でさらに `DEFER` されたイベント、および `TERM` されたイベントを DLQ へ移す。移行したイベントは元のテナント ID と Stream の型付き列の値をそのまま引き継ぐ。
+* `deliver_count` が `max_deliver` 以上に達し最後の配信が `NAK` か期限切れで終わったイベント、`defer_count` が `max_defer` 以上に達した状態でさらに `DEFER` されたイベント、および `TERM` されたイベントを DLQ へ移す。移行したイベントは購読先 Stream の型付き列（`TENANT KEY` 列を含む）の値をそのまま引き継ぐ。
 * DLQ は `dead_letter_max_age` と `dead_letter_max_size` の範囲で保持し、上限が設定されていてそれに達した場合は古いイベントから削除する。
 * DLQ の容量は、Stream の `max_size` と `max_size_per_tenant` に数えない。
-* DLQ は SQL の `dead_letters(<consumer>)` で読める。元のテナント ID と購読先 Stream の型付き列を引き継ぐため、`CAST` や JSON パースなしで業務テーブルをサブクエリで読み合わせて、テナント別・エラー別に調査できる。[ページング](api.ja.md#ページング)で補う一意なキーは、`_event_id` である。キーの順に読める `ORDER BY` は、`_dead_lettered_at` だけのものである。
+* DLQ は SQL の `dead_letters(<consumer>)` で読める。購読先 Stream の型付き列（`TENANT KEY` 列を含む）を引き継ぐため、`CAST` や JSON パースなしで業務テーブルをサブクエリで読み合わせて、テナント別・エラー別に調査できる。[ページング](api.ja.md#ページング)で補う一意なキーは、`_event_id` である。キーの順に読める `ORDER BY` は、`_dead_lettered_at` だけのものである。
 * [`osmia import`](cli.ja.md#osmia-export-と-osmia-import) による DLQ 状態の復元や結合テストの初期データ投入では、`ExecuteTx` の構造化 `DeadLetterMutation`（[設計方針](api.ja.md#設計方針)）によって、同じ Stream の他の Consumer へ配信することなく指定した Consumer の DLQ へイベントを直接格納できる。
-  * 各要素は対象 `consumer`、購読先 Stream の通常列を指定する `columns` と `values`、`headers`、任意の `ordering_key` と `name`、`dead_letter_reason`（`'MAX_DELIVER'`、`'MAX_DEFER'`、または `'TERM'`。それ以外は `INVALID_VALUE`）、任意の `last_error`（1 KiB 超は `INVALID_VALUE`）、`deliver_count`（1 以上。`0` は `INVALID_VALUE`）、`redrive_count`、`defer_count`（`dead_letter_reason = 'MAX_DEFER'` で `0` の場合は `INVALID_VALUE`）を持ち、トランザクションのテナント ID（省略時はテナントなし）でその Consumer の DLQ に入る。`columns`・`values`（省略列への `DEFAULT` 適用、生成列の計算、`NOT NULL`・`CHECK` 制約検証）と `headers`・イベントサイズの上限は購読先 Stream への `EMIT` と同じ規則で検証し（予約ヘッダは `INVALID_VALUE`）、コミット時にリーダーが新しい `_event_id` と対象 Stream の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え、`dead_letter_max_size` の上限（古いイベントからの削除）を適用する。必要な権限は対象 Consumer の `REDRIVE` と `DELETE` の両方（テナント指定時は `ANY TENANT` も）とする。
+  * 各要素は対象 `consumer`、購読先 Stream の通常列を指定する `columns` と `values`、`headers`、任意の `ordering_key` と `name`、`dead_letter_reason`（`'MAX_DELIVER'`、`'MAX_DEFER'`、または `'TERM'`。それ以外は `INVALID_VALUE`）、任意の `last_error`（1 KiB 超は `INVALID_VALUE`）、`deliver_count`（1 以上。`0` は `INVALID_VALUE`）、`redrive_count`、`defer_count`（`dead_letter_reason = 'MAX_DEFER'` で `0` の場合は `INVALID_VALUE`）を持ち、`TENANT KEY` Stream の Consumer では同じテナント型を `tenant` に指定したトランザクションでそのテナントの DLQ に、グローバル Stream の Consumer ではテナント未指定（Shard 0）のトランザクションでその Consumer の DLQ に入る（パーティション軸が合わない場合は `INVALID_REQUEST`）。`columns`・`values`（`TENANT KEY` 列の省略時自動補完と不一致時の `TENANT_MISMATCH`、省略列への `DEFAULT` 適用、生成列の計算、`NOT NULL`・`CHECK` 制約検証）と `headers`・イベントサイズの上限は購読先 Stream への同期 `EMIT INTO` と同じ規則で検証し（予約ヘッダは `INVALID_VALUE`）、コミット時にリーダーが新しい `_event_id` と対象 Stream の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え、`dead_letter_max_size` の上限（古いイベントからの削除）を適用する。必要な権限は対象 Consumer の `REDRIVE` と `DELETE` の両方（`TENANT KEY` Stream ではそのテナント型の `ANY TENANT` も）とする。
 
 ### DLQ のイベントの列
 
-`dead_letters(<consumer>)` は、[Stream を読む](streams.ja.md#stream-を読む)のシステム列 8 列の直後に次のシステム列 6 列を返し、その後に購読先 Stream の定義列（定義順）を返す。
+`dead_letters(<consumer>)` は、[Stream を読む](streams.ja.md#stream-を読む)のシステム列 7 列の直後に次のシステム列 6 列を返し、その後に購読先 Stream の定義列（`TENANT KEY` 列を含む、定義順）を返す。
 
 | システム列 | 型 | 内容 |
 | --- | --- | --- |
@@ -196,20 +200,20 @@ REDRIVE CONSUMER email_worker
   LIMIT 10;
 
 -- テーブルのデータを修正してから同じトランザクションで再投入する
-BEGIN FOR TENANT 'tenant_42';
-  UPDATE customers SET email = $email WHERE id = $customer_id;
-  REDRIVE CONSUMER email_worker WHERE user_id = $user_id;
+BEGIN FOR TENANT billing.workspace_id '019512ef-0000-7000-8000-000000000001';
+  UPDATE billing.invoices SET amount = $amount WHERE id = $invoice_id;
+  REDRIVE CONSUMER billing_worker WHERE invoice_id = $invoice_id;
 COMMIT;
 
 -- イベントの列の値自体が壊れていた場合は、修正した値で再 EMIT して DLQ から消す
-BEGIN FOR TENANT 'tenant_42';
-  EMIT INTO email.welcome_jobs (user_id, email)
-    VALUES (d.user_id, lower(trim(d.email)))
+BEGIN FOR TENANT billing.workspace_id '019512ef-0000-7000-8000-000000000001';
+  EMIT INTO billing.invoice_paid (invoice_id, amount)
+    VALUES (d.invoice_id, $amount)
     ORDERING KEY d._ordering_key
     HEADERS d._headers
-    FROM dead_letters(email_worker) AS d
+    FROM dead_letters(billing_worker) AS d
     WHERE d._event_id = $event_id;
-  DELETE FROM dead_letters(email_worker) WHERE _event_id = $event_id;
+  DELETE FROM dead_letters(billing_worker) WHERE _event_id = $event_id;
 COMMIT;
 ```
 

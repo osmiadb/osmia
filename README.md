@@ -38,7 +38,7 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 
 | Plumbing you usually maintain | Built into OsmiaDB |
 | --- | --- |
-| Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, plus retries, ordering keys, and SQL-queryable DLQ |
+| Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, cross-tenant `EMIT ASYNC INTO`, retries, ordering keys, and SQL-queryable DLQ |
 | Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, and row/column `TTL` |
 | `WHERE tenant_id = $tenant_id`, noisy-neighbor guards, and manual sharding | `TENANT KEY` isolation, built-in per-tenant fairness and quotas, and automatic sharding |
 | Separate analytics DB for in-app dashboards and audit logs | Built-in `APPEND ONLY` columnar tables with automatic `TTL` |
@@ -58,7 +58,7 @@ OsmiaDB organizes everything into five first-class objects inside SQL namespaces
 | **Consumer** (`CREATE CONSUMER`) | Delivery worker group | Subscribes to a Stream with retries, `ORDERING KEY` serialization, per-tenant fairness, and a built-in DLQ |
 | **Schedule** (`CREATE SCHEDULE`) | Recurring trigger | Fires cron-based events into a Stream on schedule, with `PAUSE` / `RESUME` and manual `TRIGGER SCHEDULE` |
 
-A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization. `TENANT KEY` isolates every table, history table, and stream in that tenant, and millions of idle tenants cost nothing.
+A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization (one app can also define multiple tenant axes with `CREATE TENANT TYPE`, such as shops and customers, and connect them with `EMIT ASYNC INTO`). `TENANT KEY` isolates every table, history table, and stream in that tenant, and millions of idle tenants cost nothing.
 
 ## Everything declared in SQL
 
@@ -67,9 +67,9 @@ A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any b
 Domain ID types, tables, relationships, indexes, history tables, event streams, consumers, schedules, and permissions are all declared as SQL DDL. You do not maintain separate queue YAML, cron configs, or external migration tools.
 
 ```sql
-CREATE TYPE workspace_id AS STRING;
-CREATE TYPE project_id   AS UUID;
-CREATE TYPE task_id      AS UUID;
+CREATE TENANT TYPE workspace_id AS STRING;
+CREATE TYPE project_id          AS UUID;
+CREATE TYPE task_id             AS UUID;
 
 -- Current state: regular tables isolated per tenant
 CREATE TABLE projects (
@@ -122,13 +122,17 @@ TTL occurred_at + INTERVAL '180 days';
 
 -- Async actions: durable typed event streams and a consumer for background workers
 CREATE STREAM task_events (
-  task_id task_id,
-  action  STRING
+  tenant_id workspace_id,
+  task_id   task_id,
+  action    STRING,
+  TENANT KEY (tenant_id)
 ) WITH (retention = 'WORKQUEUE');
 
 CREATE STREAM notifications (
-  task_id task_id,
-  kind    STRING
+  tenant_id workspace_id,
+  task_id   task_id,
+  kind      STRING,
+  TENANT KEY (tenant_id)
 );
 
 CREATE STREAM digest_ticks WITH (retention = 'WORKQUEUE');
@@ -147,7 +151,7 @@ CREATE SCHEDULE daily_digest ON digest_ticks (
 When your app creates a task, it saves the row, emits an event, and schedules a 7-day reminder in one transaction. All three commit together, or none of them do. The transaction is scoped to `tenant_42`, so it cannot touch any other tenant's data.
 
 ```sql
-BEGIN FOR TENANT 'tenant_42';
+BEGIN FOR TENANT workspace_id 'tenant_42';
   INSERT INTO tasks (project_id, title) VALUES ($project_id, $title);
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.created');
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.remind')
@@ -158,7 +162,7 @@ COMMIT;
 Background workers get the same guarantee when consuming events. A worker updates the tenant's data, appends an activity log, and marks the received event done (`ACK`) in the same commit. If anything fails, nothing is written and the event retries automatically.
 
 ```sql
-BEGIN FOR TENANT 'tenant_42';
+BEGIN FOR TENANT workspace_id 'tenant_42';
   UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
   INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
   ACK $receipt;  -- marks the received event as done using its receipt
@@ -232,11 +236,11 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### Multi-tenancy built in from day one
 
-* **Isolation you cannot forget.** Declare `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events, plus read tables explicitly marked `SHARED` (such as pricing plans). Cross-tenant reads require a dedicated privilege, and cross-tenant write transactions are disallowed.
+* **Isolation you cannot forget.** Declare `CREATE TENANT TYPE` and `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events, plus read tables explicitly marked `SHARED` (such as pricing plans) and global Streams (while cross-tenant or cross-axis events travel safely via `EMIT ASYNC INTO`). Cross-tenant reads require a dedicated privilege, and cross-tenant write transactions are disallowed.
 * **Per-tenant numbering and constraints.** `AUTO_INCREMENT` starts from 1 for each tenant, and `UNIQUE` constraints apply within each tenant.
 * **Built-in noisy-neighbor protection.** Because event delivery, concurrency limits, and storage caps are managed per tenant inside the database, a traffic spike from one heavy tenant does not starve or block everyone else. You do not have to build per-tenant queues, custom fair schedulers, or throttling glue in your app.
 * **Zero cost for idle tenants.** Adding a tenant creates no tables, queues, or workers, so millions of idle tenants cost nothing.
-* **One-statement tenant cleanup.** When a user or organization leaves, `PURGE TENANT 'tenant_42'` deletes all of their rows, history, and events together.
+* **One-statement tenant cleanup.** When a user or organization leaves, `PURGE TENANT workspace_id 'tenant_42'` deletes all of their rows, history, and events together.
 
 ## A natural fit for AI coding agents
 
@@ -248,7 +252,7 @@ osmia --in-memory --listen 127.0.0.1:17600 &
 osmia export | osmia import --addr 127.0.0.1:17600
 
 # Or pull just one buggy tenant from staging to reproduce and fix locally
-osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42 \
+osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace_id:tenant_42 \
   | osmia import --addr 127.0.0.1:17600
 ```
 
@@ -264,7 +268,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42
 * **Automatic sharding by tenant.** As your data and tenants grow, OsmiaDB automatically partitions, splits, and rebalances shards by tenant. Your application never thinks about shard keys, shard maps, or manual resharding.
 * **Scale just by adding nodes.** Start with 1 server. Grow to 3 servers for 3-way replication and automatic failover, then keep adding servers (4, 5, 6, ...) to scale throughput and storage. Once you have 3 or more nodes, you do not need an odd number of nodes.
 * **No load balancer required.** Connect your app directly to any node (or place a load balancer in front if you prefer). Every node routes each request to the right shard automatically.
-* **Isolate heavy tenants on demand.** If one large team or account outgrows shared shards, move them onto a dedicated shard with one command (`ALTER CLUSTER PIN TENANT 'tenant_large'`) without changing a line of app code.
+* **Isolate heavy tenants on demand.** If one large team or account outgrows shared shards, move them onto a dedicated shard with one command (`ALTER CLUSTER PIN TENANT workspace_id 'tenant_large'`) without changing a line of app code.
 
 ## Guarantees, trade-offs, and fit
 
@@ -303,7 +307,7 @@ OsmiaDB fits any application where state, history, and background work belong to
 ### When not to use OsmiaDB
 
 * You need PostgreSQL wire compatibility, existing ORMs, or extensions such as PostGIS.
-* You need atomic writes across multiple tenants (such as account-to-account money transfers, cross-user flash-sale inventory contention, or global social timelines).
+* You need synchronous atomic writes across multiple tenants (such as simultaneous account-to-account transfers, cross-user flash-sale inventory contention, or global social timelines; eventually consistent cross-tenant or cross-axis workflows fit `EMIT ASYNC INTO`).
 * You need petabyte-scale ad-hoc analytics or company-wide BI queries across all data.
 * You need a front-door buffer to absorb massive traffic spikes before they reach the database, or a pipeline for millions of raw telemetry events per second. Streams handle async work tied to application state. A dedicated broker in front of the database is the right tool for smoothing out raw ingress bursts.
 

@@ -188,6 +188,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 * `kind` と `state` の値は、[`system.jobs`](system-views.ja.md#systemjobs) の列と同じである。
 * `disk_space_low` と `writes_rejected` の条件は、[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)にある。
 * 最初の `admin` のトークンを登録する手順は、[最初の管理者](security.ja.md#最初の管理者)にある。
+* `outbox_event_discarded`（レベル `warn`）は、宛先 Stream の削除または非互換なスキーマ変更によって [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の未配送イベントを破棄したときに `shard_id`、`stream_schema`、`stream_name`、`cause` を記録する（実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) に加える）。
 * `audit` のフィールドの内容は、[監査](#監査)にある。
 
 ### 監査
@@ -225,7 +226,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
   * 名前：オブジェクト、列、制約、ロール、トークン、発行元、ノード、`tag`
   * 定義：型、設定項目とその値、DDL と認証・権限の文
   * DB が発行した ID：ジョブ ID、実行 ID、`_event_id`、`_seq`、trace ID
-  * テナント ID
+  * テナント型とテナント ID
   * 監査イベントの `subject`（[監査](#監査)）
   * ノードのアドレス
   * 位置：文の番号、パラメータの番号、SQL の中の位置

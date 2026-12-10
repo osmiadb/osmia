@@ -19,6 +19,9 @@ import (
 // (case-insensitively, including Nullable) fail with INVALID_REQUEST, and the
 // base type must be one of the 11 built-in ordered scalar types.
 func (b *binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
+	if s.Tenant {
+		return nil, notBuilt("this server does not build CREATE TENANT TYPE")
+	}
 	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
 	if err != nil {
 		return nil, err

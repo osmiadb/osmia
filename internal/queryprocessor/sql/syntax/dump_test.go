@@ -405,7 +405,11 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.IfNotExists {
 			items = append(items, "if-not-exists")
 		}
-		list("create-type", append(items, n.Name, n.Base)...)
+		head := "create-type"
+		if n.Tenant {
+			head = "create-tenant-type"
+		}
+		list(head, append(items, n.Name, n.Base)...)
 	case *DropType:
 		items := []any{}
 		if n.IfExists {
@@ -419,7 +423,15 @@ func dumpTo(b *strings.Builder, n any) {
 	case *TruncateTable:
 		list("truncate-table", n.Table)
 	case *PurgeTenant:
-		list("purge-tenant", n.Tenant)
+		items := []any{}
+		if n.Type != nil {
+			items = append(items, "(type "+dump(n.Type)+")")
+		}
+		items = append(items, n.Tenant)
+		if n.Force {
+			items = append(items, "force")
+		}
+		list("purge-tenant", items...)
 	case *CreateStream:
 		items := []any{}
 		if n.IfNotExists {
@@ -506,7 +518,11 @@ func dumpTo(b *strings.Builder, n any) {
 	case *TruncateStream:
 		list("truncate-stream", n.Stream)
 	case *Emit:
-		items := []any{n.Stream}
+		items := []any{}
+		if n.Async {
+			items = append(items, "async")
+		}
+		items = append(items, n.Stream)
 		if n.Type != nil {
 			items = append(items, "(type "+dump(n.Type)+")")
 		}

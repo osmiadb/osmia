@@ -40,9 +40,9 @@ OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consum
 * クエリ：`SELECT` は、テーブル、`FROM <stream>`、`dead_letters()`、`scheduled_events()`、`system.*` ビューを読む。仕様の正本は、[SQL のスコープ](#sql-のスコープ)、[`EXPLAIN`](#explain)、[Stream を読む](streams.ja.md#stream-を読む)、[システムビュー](system-views.ja.md)である。
 * テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む。`TRUNCATE TABLE`、`PURGE SUBJECT`、`SET AUTO_INCREMENT` を含む。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
 * Stream / Consumer 操作（DML）：`TRUNCATE STREAM`、`TRIGGER SCHEDULE`、`FENCE TENANT`、`UNFENCE TENANT` を含む。仕様の正本は、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
-* DDL：`CREATE / DROP TYPE`、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、および `CREATE / ALTER / DROP STREAM`（`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` を含む）は、`TENANT KEY`、`SHARED`、`LINK`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Raft 専用の `ExecuteTx` トランザクションとして実行し、対話型 `Transaction` やデータ DML とは混ぜられない（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
+* DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、および `CREATE / ALTER / DROP STREAM`（`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` を含む）は、`TENANT KEY`、`SHARED`、`LINK`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Raft 専用の `ExecuteTx` トランザクションとして実行し、対話型 `Transaction` やデータ DML とは混ぜられない（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
 * 認証・権限：仕様の正本は、[認証と権限](security.ja.md)である。
-* 運用制御：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
+* 運用制御：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[運用による滞留イベントの手動破棄（`DROP OUTBOX`）](streams.ja.md#運用による滞留イベントの手動破棄drop-outbox)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
 * トランザクション制御：`BEGIN` は、`FOR TENANT` を含む。`osmia sql` が解釈する。サーバーに送る文には書けない。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[API](api.ja.md)である。
 
 ### 文の送り方
@@ -63,7 +63,7 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 
 | 機能 | 扱い |
 | --- | --- |
-| 厳格な型定義、名目型（`CREATE TYPE`）、主キー、単一列ビットマップ索引（読み取り時の集合演算結合）、ユニーク制約、`CHECK` 制約、生成列（`STORED`）、`Array(T)` の列への multi-valued index、自動採番、`SHARED` 共有テーブル | 採用（[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[テナント](tenants.ja.md#テナントなしのデータ)） |
+| 厳格な型定義、名目型とテナント型（`CREATE [TENANT] TYPE`）、主キー、単一列ビットマップ索引（読み取り時の集合演算結合）、ユニーク制約、`CHECK` 制約、生成列（`STORED`）、`Array(T)` の列への multi-valued index、自動採番、`SHARED` 共有テーブル | 採用（[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[テナント](tenants.ja.md#テナントなしのデータ)） |
 | Append-Only テーブル（`CREATE APPEND ONLY TABLE`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`PURGE SUBJECT`、`TTL`）、時系列集計・ギャップ補完（`GROUP BY ... FILL`、`date_trunc`、`time_bucket`、`date_part`、`percentile`）、条件付き集計（`FILTER (WHERE ...)`）、および決定論的スケッチ集計（`approx_count_distinct`、`approx_percentile`） | 採用（[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[時系列バケットの補完（`GROUP BY ... FILL`）](#時系列バケットの補完group-by--fill)、[式と関数](expressions.ja.md)） |
 | 演算子、条件式、組み込み関数（`non_null` を含む）、集計関数、ID 生成関数、`last_insert_value()`、名前付きパラメータ（`$<名前>`）と静的パラメータ型推論 | 採用（[式と関数](expressions.ja.md)） |
 | `SELECT` の基本（`WHERE`、`ORDER BY`、`LIMIT`、`DISTINCT`、`GROUP BY` / `HAVING`）、宣言的な動的句（`OPTIONAL`、`ORDER BY SWITCH`）、および `FROM unnest(...)` | 採用（[オプショナルな条件と代入（`OPTIONAL`）](#オプショナルな条件と代入optional)、[動的な並べ替え（`ORDER BY SWITCH`）](#動的な並べ替えorder-by-switch)、[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
@@ -247,7 +247,7 @@ EXPLAIN UPDATE orders SET customer_name = $customer_name WHERE customer_id = $cu
 
 * テーブルでは、`range_columns` は、使うキーの列を、先頭から並べたものである。条件によって範囲を狭めている列までを含む。使うキーとは、`key_type` と `key_name` が示すキーである（単一列索引の `key_type` は `'INDEX'`、`key_name` は列名とし、`ORDER BY` の並べ替えだけに使う索引では `range_columns` を空とする）。
 * Append-Only テーブルでは、`key_type` は `'TIME_KEY'`（実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) を `'TIME_INDEX'` から更新する）とし、`range_columns` には時間範囲のプルーニングおよび競合判定に使う `TIME KEY` 列を含める。`filter_indexes` は、パート内転置ビットマップ索引の絞り込みに使う索引（[Append-Only テーブル](tables.ja.md#宣言と制約の規則)）である。
-* Stream では、`range_columns` は、`_seq`、`_emitted_at`、`_tenant` のうち、条件によって範囲を狭めている列である（[Stream を読む](streams.ja.md#stream-を読む)）。
+* Stream では、`range_columns` は、`_seq`、`_emitted_at`、および `TENANT KEY` Stream における `TENANT KEY` の列のうち、条件によって範囲を狭めている列である（[Stream を読む](streams.ja.md#stream-を読む)）。
 * トランザクションのテナント ID による絞り込みは、`range_columns` に含めない。その絞り込みは、常に働く（[競合の条件](transactions.ja.md#競合の条件)）。
 * `path` は、同じテーブルを 2 回読む文で、どの行がどの読み取りかを示す。
 * `optional`（`BOOL`）、`sort_branch`（`Nullable(STRING)`）、および `key_ordered`（`Nullable(BOOL)`）は、動的 SQL とページングの静的検査のために次の値を返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。

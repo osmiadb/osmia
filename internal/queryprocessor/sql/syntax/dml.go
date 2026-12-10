@@ -134,12 +134,46 @@ func (p *parser) truncateTable() *TruncateTable {
 	return tr
 }
 
-// purgeTenant parses PURGE TENANT <expression>.
+// purgeTenant parses PURGE TENANT [<type_name>] <expression> [FORCE].
 func (p *parser) purgeTenant() *PurgeTenant {
 	pt := &PurgeTenant{At: p.advance().pos}
-	p.advance()
+	p.expectKeyword("TENANT")
+	if p.startsPurgeTenantType() {
+		pt.Type = p.objectName("the name of a tenant type")
+	}
 	pt.Tenant = p.expr()
+	if pt.Type != nil {
+		pt.Force = p.acceptKeyword("FORCE")
+	}
 	return pt
+}
+
+// startsPurgeTenantType reports whether the tokens after PURGE TENANT begin
+// <type_name> followed by a tenant ID expression, rather than a standalone
+// tenant ID expression.
+func (p *parser) startsPurgeTenantType() bool {
+	if !isName(p.peek()) {
+		return false
+	}
+	afterIdx, qualified := 1, false
+	if p.peekAt(1).kind == tDot && isName(p.peekAt(2)) {
+		afterIdx, qualified = 3, true
+	}
+	after := p.peekAt(afterIdx)
+	// The other kinds take the path after the switch.
+	//exhaustive:ignore
+	switch after.kind {
+	case tString, tBytes, tInt, tDecimal, tFloat, tParam:
+		return true
+	case tLParen:
+		return qualified
+	}
+	if isName(after) && !isWord(after, "FORCE") {
+		return true
+	}
+	return isKeyword(after, "CAST") || isKeyword(after, "CASE") ||
+		isKeyword(after, "NULL") || isKeyword(after, "TRUE") || isKeyword(after, "FALSE") ||
+		isKeyword(after, "ARRAY") || isKeyword(after, "MAP")
 }
 
 // returning parses RETURNING <item>, ..., or returns nil when the next token

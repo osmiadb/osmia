@@ -393,6 +393,9 @@ const receiptColumn = "receipt"
 // takes BYTES, VISIBLE AT takes TIMESTAMP, and VISIBLE AFTER takes
 // INTERVAL. ON CONFLICT is REJECT when the statement does not write it.
 func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
+	if s.Async {
+		return nil, notBuilt("this server does not build EMIT ASYNC INTO")
+	}
 	if s.Type == nil {
 		return nil, notBuilt("this server does not build typed EMIT")
 	}

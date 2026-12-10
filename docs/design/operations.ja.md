@@ -105,7 +105,7 @@
 * `DISK_FULL` の間も、`/readyz` は `200` を返す。読み取りと、空きを作る削除は続けられる。ロードバランサから外すと、書き込みのクライアントは、理由の分かる `DISK_FULL` の代わりに、接続の失敗を受けることになるためである。
 * シェルや `curl` を持たない最小コンテナイメージ（distroless など）の内部から準備完了を確かめるヘルスチェック（Docker Compose の `healthcheck` など）には、`/readyz` を呼び出す [`osmia ready`](cli.ja.md#osmia-ready) を使う。公式コンテナイメージには固定の `HEALTHCHECK` を埋め込まない。待ち受けアドレスや TLS の変更、および長い WAL の再生中に、固定の検査が失敗してコンテナが異常と判定されたり再起動されたりするのを防ぐためである。
 * `/metrics` はオブジェクト名や稼働量を含むため、認証有効時は `monitor` または `admin` ロールのトークンを必須とする（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
-* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標と稼働量は `system.table_tenants`、`system.stream_tenants`、`system.consumer_tenants`、`system.tenant_stats` で参照する（[システムビュー](system-views.ja.md)）。
+* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標と稼働量は `system.table_tenants`、`system.stream_tenants`、`system.consumer_tenants`、`system.outbox`、`system.tenant_stats` で参照する（[システムビュー](system-views.ja.md)）。
 
 ## 監視指標
 
@@ -129,12 +129,13 @@
 * `method` の値は、RPC の名前である（`ExecuteTx` など）。
 * `state`、`action`、`dead_letter_reason` の値は、システムビューと SQL での書き方と同じである（`DEFER` による決着と `Settle` の失敗は `action = 'DEFER'`、`max_defer` による DLQ 移行は `dead_letter_reason = 'MAX_DEFER'` となり、`osmia_consumer_delivered_events_total` は先送り後の再配信も含めて数える。実装する変更で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に反映する）。
 * `osmia_disk_space_low` の見込みの立て方は、[ディスクの空きと書き込みの失敗](#ディスクの空きと書き込みの失敗)にある。
-* `osmia_stream_emitted_events_total` は利用者の `EMIT`（構造化 `EmitMutation` を含む）と `Schedule`（自動発火および `TRIGGER SCHEDULE`）が発行したイベントを数え、DLQ への移動件数は `osmia_consumer_dead_lettered_events_total` で数える（Consumer は常に Stream 全体を購読するため、`osmia_stream_unmatched_events` と `osmia_stream_oldest_unmatched_age_seconds` は実装する変更で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) から除く）。
+* `osmia_stream_emitted_events_total` は宛先 Stream への格納が確定したイベント（同期 `EMIT INTO`、構造化 `EmitMutation`、`Schedule`、および Outbox から到着した `EMIT ASYNC INTO`）を数え、DLQ への移動件数は `osmia_consumer_dead_lettered_events_total` で数える（Consumer は常に Stream 全体を購読するため、`osmia_stream_unmatched_events` と `osmia_stream_oldest_unmatched_age_seconds` は実装する変更で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) から除く）。
 * `osmia_schedule_skipped_total` が数える、出さなかった回は、[出す規則](schedules.ja.md#出す規則)にある。`osmia_schedule_overdue_seconds` は、書けずに待っている予定の時刻からの経過秒数を示す。どちらもラベルは `schema_name` と `schedule_name` である。
 * 通常テーブルの行の `TTL` と列の `TTL` の進み具合とスキップ件数は、`osmia_table_ttl_deleted_rows_total`（ラベル：`schema_name`、`table_name`）、`osmia_table_ttl_cleared_columns_total`（ラベル：`schema_name`、`table_name`、`column_name`）、`osmia_table_ttl_skipped_rows_total`（ラベル：`schema_name`、`table_name`、`reason`）、および `osmia_table_ttl_oldest_overdue_seconds`（ラベル：`schema_name`、`table_name`）で示す（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)）。
 * 削除されたテーブルに書き込んだトランザクションのコミットの失敗（[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)）は、`osmia_tx_conflicts_total` に数えない。スキーマの変更による失敗は、競合ではないためである。
 * 一括トランザクションは、競合をクライアントに見せない。そのため、conflict history の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）が競合を起こしていることは、`osmia_tx_history_limit_conflicts_total` だけが示す。
-* [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断中のテナント数は、`osmia_fenced_tenants`（シャードのリーダーが返すゲージ。実装する PR で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）で示す。
+* [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断中のテナント数は、`osmia_fenced_tenants`（シャードのリーダーが返すゲージ。実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）で示す。
+* [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の送信 Outbox の状態は、各シャードのリーダーが返す `osmia_outbox_pending_events`、`osmia_outbox_pending_bytes`、`osmia_outbox_oldest_age_seconds`、`osmia_outbox_delivered_events_total`（いずれもラベルは `shard_id`）、および破棄件数 `osmia_outbox_discarded_events_total`（ラベルは `shard_id` と `cause`：`stream_dropped`、`schema_incompatible`、`tenant_purged`、`manual_drop`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
 
 ## ログ
 
@@ -145,7 +146,7 @@
 ## ディスクの空きと書き込みの失敗
 
 * 空き容量が「ストレージエンジンが最悪の場合に一時的に使う量（コンパクションの作業領域など）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値はストレージエンジンで決まる。本当に満杯になってからでは、コンパクションや WAL の書き込みが途中で失敗し復旧が難しくなるためである。
-* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、通常テーブルの行の `TTL` と Append-Only テーブルの `TTL` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
+* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、通常テーブルの行の `TTL` と Append-Only テーブルの `TTL` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
   * 消したデータの空きが戻るまでの上限は、[消したデータが残る時間](#消したデータが残る時間)にある。
 * 空き容量が戻ったら、自動で書き込みを再開する。
 * 高可用性構成での判定は、[ディスクの空き](high-availability.ja.md#ディスクの空き)にある。
@@ -170,7 +171,7 @@
 * 保持の期間の中のどの時点への復元にも使わないファイルは、消す。
 * 復元は `osmia restore --from <URL> [--to-time <時刻>] --data-dir <新しいディレクトリ>` で行う。時刻を省略すると、送り先にある最後のエントリまでを戻す。新しいディレクトリに復元するため、既存のデータは壊さない。
 * Multi-Raft 構成では、Meta Raft と各 Data Shard のリーダーが、それぞれ `--backup-url` 配下のシャード別領域（`shards/<shard_id>/...`）へベースチェックポイントと WAL を退避する（前回の送信以降に新規エントリがあるシャードだけ WAL を送る）。シャード分割やピン留め解除で廃止されたシャードの期限切れバックアップの削除は Meta リーダーが担う。
-* 各 Data Shard のエントリには実行時の `catalog_version` と `shard_map_epoch` を記録する。時刻 `T` への復元（`osmia restore --to-time T`）は、各 Data Shard を時刻 `T` 以前のエントリまで再生したうえで、Meta Raft を「時刻 `T` 以前」かつ「復元された全 Data Shard が参照する最大の `catalog_version` と `shard_map_epoch` を含む位置」まで整合復元する。これにより、Meta と Data Shard のわずかな時計ずれで存在しないテーブル ID の行が残る事故を防ぐ。各シャード内はコミット順と一致するが、異なるシャード間の厳密な同時点は約束しない（[保証](../guarantees.ja.md#同一テナント内での順序)）。
+* 各 Data Shard のエントリには実行時の `catalog_version` と `shard_map_epoch` を記録する。時刻 `T` への復元（`osmia restore --to-time T`）は、各 Data Shard を時刻 `T` 以前のエントリまで再生したうえで、Meta Raft を「時刻 `T` 以前」かつ「復元された全 Data Shard が参照する最大の `catalog_version` と `shard_map_epoch` を含む位置」まで整合復元する。これにより、Meta と Data Shard のわずかな時計ずれで存在しないテーブル ID の行が残る事故を防ぐ。各シャード内はコミット順と一致するが、異なるシャード間の厳密な同時点は約束しない（[保証](../guarantees.ja.md#同一テナント内での順序)）。なお、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) は宛先格納時刻 $T_3$ が常に送信元コミット時刻 $T_1$ 以上（$T_1 \le T_3$）であるため、時刻 $T$ で巻き戻された送信元トランザクションのイベントが宛先シャードに孤児として残ることはなく、時刻 $T$ 以前に送信元でコミットされ時刻 $T$ の時点では未配送だったイベントは復元後の送信元 Outbox から通常どおり（`T` 以前に配送済みだった分は `inbox_dedup` で重複排除されて）配送される。
 * 時刻 `T` への復元は、時刻が `T` 以前のエントリを、すべて適用した状態を作る。エントリの時刻は、そのエントリのシャードリーダーの時刻である（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。ベースのチェックポイントの時刻は、その位置のエントリの時刻である。
 * 復元は、時刻が `T` 以前のベースのチェックポイントのうち、最も新しいものから始める。その後のエントリを、`T` まで再生する。
 * 戻せる時刻の範囲は、送り先にある最も古いベースのチェックポイントの時刻から、最後のエントリの時刻の前までである。最後のエントリの時刻は、範囲に含めない。同じ時刻を持つ次のエントリが、まだ送れていないことがあるためである。最後のエントリまで戻すには、時刻を省略する。
@@ -207,7 +208,7 @@
 | データディレクトリのすべてのファイル | 24 時間 |
 | バックアップの送り先のすべてのファイル | 保持の期間（`--backup-retention`）に、8 日を足した時間 |
 
-* 対象は、`DROP`、`TRUNCATE`、`PURGE TENANT`、Append-Only テーブルの `PURGE SUBJECT`（KV Store 上の Subject Tombstone を含む）および `TTL` 期限切れ削除（多日併合 `.cpart` の先頭日期限切れトリミングを含む）、ならびに [領域の回収](schema-changes.ja.md#領域の回収)が挙げる DDL が消したデータである。消すものと、読み取りと配信から消える時点は、それぞれの文の節にある（[削除](schema-changes.ja.md#削除)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[Append-Only テーブル](tables.ja.md#操作の規則)、[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)）。
+* 対象は、`DROP`、`TRUNCATE`、`PURGE TENANT`、`DROP OUTBOX`、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の配送完了済み送信 Outbox ペイロードおよび退役した受信重複排除記録、Append-Only テーブルの `PURGE SUBJECT`（KV Store 上の Subject Tombstone を含む）および `TTL` 期限切れ削除（多日併合 `.cpart` の先頭日期限切れトリミングを含む）、ならびに [領域の回収](schema-changes.ja.md#領域の回収)が挙げる DDL が消したデータである。消すものと、読み取りと配信から消える時点は、それぞれの文の節にある（[削除](schema-changes.ja.md#削除)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[Append-Only テーブル](tables.ja.md#操作の規則)、[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)）。
 * 上限を過ぎた後は、その場所のどのファイルも、消したデータのバイト列を持たない。
 * 時間は、その文のエントリを適用した時点から数える。高可用性構成では、ノードごとに、そのノードが適用した時点から数える。送り先では、リーダーが適用した時点から数える。
 * WAL の上限は、チェックポイントで守る。DB は、前のチェックポイントの後にエントリを適用したら、WAL の上限の時間の中で、次のチェックポイントを取る。

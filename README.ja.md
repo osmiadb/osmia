@@ -38,7 +38,7 @@ OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデ
 
 | ふだん保守している配管 | OsmiaDB に最初から入っているもの |
 | --- | --- |
-| Outbox テーブル、CDC / Debezium、別立てブローカー、DLQ 管理基盤 | 同一トランザクション内の `EMIT`・`ACK`、リトライ、順序キー、SQL で扱える DLQ |
+| Outbox テーブル、CDC / Debezium、別立てブローカー、DLQ 管理基盤 | 同一トランザクション内の `EMIT`・`ACK`、テナント横断の `EMIT ASYNC INTO`、リトライ、順序キー、SQL で扱える DLQ |
 | 別立ての cron、遅延ジョブキュー、期限切れ削除バッチ | `SCHEDULE`（手動 `TRIGGER` 付き）、`VISIBLE AFTER`、行・列の `TTL` |
 | 全クエリへの `WHERE tenant_id = $tenant_id`、ノイジーネイバー対策、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信・上限、自動シャーディング |
 | アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 自動 `TTL` 付きの `APPEND ONLY` 列指向テーブル |
@@ -58,7 +58,7 @@ OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 5 つの第一級オ
 | **Consumer**（`CREATE CONSUMER`） | 配信の受け口 | Stream を購読し、リトライ、`ORDERING KEY` による直列化、テナント間公平配信、内蔵 DLQ を管理 |
 | **Schedule**（`CREATE SCHEDULE`） | 定期実行の引き金 | cron 式に従って Stream へイベントを発行し、`PAUSE` / `RESUME` と手動発火 `TRIGGER SCHEDULE` に対応 |
 
-`SCHEMA` は機能領域（`app` など）ごとにオブジェクトを整理する単位であり、**テナント**はユーザーアカウント・ゲームのプレイヤー・ワークスペース・ショップ・プロジェクト・AI エージェント・組織など、隔離したい任意の単位に割り当てられます。`TENANT KEY` はそのテナントのテーブル・履歴テーブル・Stream 全体を一貫して隔離し、動いていないテナントが何百万あってもコストはかかりません。
+`SCHEMA` は機能領域（`app` など）ごとにオブジェクトを整理する単位であり、**テナント**はユーザーアカウント・ゲームのプレイヤー・ワークスペース・ショップ・プロジェクト・AI エージェント・組織など、隔離したい任意の単位に割り当てられます（1 つのアプリの中で店舗と顧客のように複数のテナント軸を `CREATE TENANT TYPE` で定義し、`EMIT ASYNC INTO` でつなぐこともできます）。`TENANT KEY` はそのテナントのテーブル・履歴テーブル・Stream 全体を一貫して隔離し、動いていないテナントが何百万あってもコストはかかりません。
 
 ## すべてを SQL で宣言する
 
@@ -67,9 +67,9 @@ OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 5 つの第一級オ
 ドメインの ID 型、テーブル、テーブル間の関係、索引、履歴テーブル、イベント用の Stream、Consumer、Schedule、そして権限まで、すべて SQL の DDL として宣言的に定義できます。キュー用の別 YAML や cron 設定ファイル、外部のマイグレーションツールを管理する必要はありません。
 
 ```sql
-CREATE TYPE workspace_id AS STRING;
-CREATE TYPE project_id   AS UUID;
-CREATE TYPE task_id      AS UUID;
+CREATE TENANT TYPE workspace_id AS STRING;
+CREATE TYPE project_id          AS UUID;
+CREATE TYPE task_id             AS UUID;
 
 -- 現在の状態：テナントごとに隔離される通常テーブル
 CREATE TABLE projects (
@@ -122,13 +122,17 @@ TTL occurred_at + INTERVAL '180 days';
 
 -- 非同期の動作・通知：型付き永続イベント Stream とワーカー用 Consumer
 CREATE STREAM task_events (
-  task_id task_id,
-  action  STRING
+  tenant_id workspace_id,
+  task_id   task_id,
+  action    STRING,
+  TENANT KEY (tenant_id)
 ) WITH (retention = 'WORKQUEUE');
 
 CREATE STREAM notifications (
-  task_id task_id,
-  kind    STRING
+  tenant_id workspace_id,
+  task_id   task_id,
+  kind      STRING,
+  TENANT KEY (tenant_id)
 );
 
 CREATE STREAM digest_ticks WITH (retention = 'WORKQUEUE');
@@ -147,7 +151,7 @@ CREATE SCHEDULE daily_digest ON digest_ticks (
 アプリがタスクを作るとき、行の保存、イベントの発行、7 日後のリマインダー予約をひとつのトランザクションでまとめられます。この 3 つはすべて一緒に確定するか、どれも確定しないかのどちらかです。トランザクションは `tenant_42` に限定されているため、ほかのテナントのデータに触れることはできません。
 
 ```sql
-BEGIN FOR TENANT 'tenant_42';
+BEGIN FOR TENANT workspace_id 'tenant_42';
   INSERT INTO tasks (project_id, title) VALUES ($project_id, $title);
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.created');
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.remind')
@@ -158,7 +162,7 @@ COMMIT;
 イベントを受け取るバックグラウンドワーカーでも、同じ保証が働きます。ワーカーはテナントのデータを更新し、活動履歴を追記し、受け取ったイベントの完了（`ACK`）まで同じコミットで確定します。途中で失敗すれば何も書き込まれず、イベントは自動でリトライされます。
 
 ```sql
-BEGIN FOR TENANT 'tenant_42';
+BEGIN FOR TENANT workspace_id 'tenant_42';
   UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
   INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
   ACK $receipt;  -- 受け取ったイベントの受領トークンで完了にする
@@ -232,11 +236,11 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### 初日から組み込まれたマルチテナント
 
-* **書き忘れようのない隔離。** `TENANT KEY` を一度宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントの読み書きと、`SHARED` を明示した共有マスタテーブル（料金プランなど）の読み取りだけを行えます。全テナント横断の読み取りには専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
+* **書き忘れようのない隔離。** `CREATE TENANT TYPE` と `TENANT KEY` を宣言するだけです。テナント指定トランザクションは、そのテナントの行・履歴・イベントの読み書きと、`SHARED` を明示した共有マスタテーブル（料金プランなど）およびグローバル Stream の読み取りだけを行えます（別のテナントや別のテナント軸へのイベント連携は `EMIT ASYNC INTO` で安全に届けられます）。全テナント横断の読み取りには専用権限が必要で、全テナント横断の書き込みトランザクションは許されません。
 * **テナントごとの採番と制約。** `AUTO_INCREMENT` はテナントごとに 1 から始まり、`UNIQUE` 制約もテナントの中で効きます。
 * **ノイジーネイバー対策を標準で内蔵。** イベント配信、同時実行数、ストレージ容量の上限をデータベース側でテナントごとに管理するため、特定のテナントに負荷が集中してもほかのテナントの処理が止まりません。アプリ側でテナント別キューや公平スケジューラ、負荷制御の仕組みを作り込む必要はありません。
 * **休止テナントのコストはゼロ。** テナントを増やしてもテーブルやキューやワーカーは増えないため、動いていないテナントが何百万あってもコストはかかりません。
-* **退会・解約時の完全削除も 1 文で。** ユーザーや組織が退会・解約したら、`PURGE TENANT 'tenant_42'` だけでそのテナントの行・履歴・イベントをまとめて削除できます。
+* **退会・解約時の完全削除も 1 文で。** ユーザーや組織が退会・解約したら、`PURGE TENANT workspace_id 'tenant_42'` だけでそのテナントの行・履歴・イベントをまとめて削除できます。
 
 ## AI コーディングエージェントとの相性
 
@@ -248,7 +252,7 @@ osmia --in-memory --listen 127.0.0.1:17600 &
 osmia export | osmia import --addr 127.0.0.1:17600
 
 # ステージングで見つかったバグも、その 1 テナントだけ切り出して手元で再現
-osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42 \
+osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace_id:tenant_42 \
   | osmia import --addr 127.0.0.1:17600
 ```
 
@@ -264,7 +268,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant tenant_42
 * **テナント単位の自動シャーディング。** データやテナントが増えるにつれて、OsmiaDB がテナント単位でシャードの分割と再配置を自動で行います。アプリ側でシャードキーや配置表を意識したり、手動でリシャーディングしたりする必要はありません。
 * **ノードを足すだけで性能も容量も伸びる。** 最初は 1 台から始められます。3 台に増やすと 3 重レプリケーションと自動フェイルオーバーが有効になり、そこからさらに 4 台、5 台、6 台……と足すだけでスループットと容量がスケールします。3 台以上であれば奇数台にする必要はありません。
 * **ロードバランサーなしでもつながる。** アプリから任意のノードへそのまま接続できます（必要なら前にロードバランサーを置いても構いません）。どのノードも、リクエストを担当シャードへ自動で転送します。
-* **負荷の大きいテナントの隔離もコマンド 1 つで。** 大規模なチームやアカウントの負荷が大きくなったら、アプリコードを 1 行も変えずに `ALTER CLUSTER PIN TENANT 'tenant_large'` で専用シャードへ切り出せます。
+* **負荷の大きいテナントの隔離もコマンド 1 つで。** 大規模なチームやアカウントの負荷が大きくなったら、アプリコードを 1 行も変えずに `ALTER CLUSTER PIN TENANT workspace_id 'tenant_large'` で専用シャードへ切り出せます。
 
 ## 保証、意図的なトレードオフ、向く用途・向かない用途
 
@@ -303,7 +307,7 @@ OsmiaDB は、ユーザー・ワークスペース・ショップ・AI エージ
 ### OsmiaDB を使わないほうがよいケース
 
 * PostgreSQL のワイヤプロトコル互換、既存の ORM、PostGIS のような拡張機能が必要な場合。
-* 複数テナントにまたがる原子的な書き込み（口座間送金、ユーザー間の瞬間的な在庫争奪、SNS のグローバルタイムラインなど）が必要な場合。
+* 複数テナントにまたがる同期の原子的な書き込み（口座間の同時引き落とし、ユーザー間の瞬間的な在庫争奪、SNS のグローバルタイムラインなど。結果整合でよいテナント間・テナント軸間の連携には `EMIT ASYNC INTO` が使えます）が必要な場合。
 * ペタバイト級のアドホック分析や、全データ横断の汎用 BI クエリが必要な場合。
 * データベースに届く前の突発的な大量流入を受け止める前段バッファや、毎秒数百万件の生テレメトリを流し込む収集基盤が必要な場合。Stream はアプリの状態に紐づく非同期処理を担います。データベースの手前で生の流入バーストを平準化する用途には、専用のブローカーが適しています。
 

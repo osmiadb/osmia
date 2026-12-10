@@ -5,11 +5,11 @@ OsmiaDB は、単一ノード起動でも複数ノードのクラスタ構成で
 ## シャードとテナント配置
 
 * **Meta Raft（1 グループ）：** カタログ（スキーマ定義・ロール・権限・トークン・発行元）と、シャード配置表（`ShardMap`：`epoch`、仮想バケットの割当、専用ピン留めテナント、各シャードのレプリカ一覧）を管理する。
-* **Shard 0（グローバル領域）：** `TENANT KEY` を宣言していないテーブル（`SHARED` 共有マスタテーブルを含む）と、テナントなしのイベントを保持する単一のシャードである。テナント ID を指定しないトランザクションおよび `Query` がここへ到達する（[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)）。各 Data Shard のリーダーがローカルで `SHARED` テーブルのスナップショット読み取りと `CommitHistory` 競合検査を行えるよう、Shard 0 はクラスタ内のすべてのノードにレプリカを保持する（3 台または 5 台の投票レプリカを超えたノードには自動で Read-only Learner を配置する）。
+* **Shard 0（グローバル領域）：** `TENANT KEY` を宣言していないテーブル（`SHARED` 共有マスタテーブルを含む）と、グローバル Stream（`TENANT KEY` なし）のテナントなしイベントを保持する単一のシャードである。テナントを指定しないトランザクションおよび `Query` がここへ到達する（[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)）。各 Data Shard のリーダーがローカルで `SHARED` テーブルのスナップショット読み取りと `CommitHistory` 競合検査を行えるよう、Shard 0 はクラスタ内のすべてのノードにレプリカを保持する（3 台または 5 台の投票レプリカを超えたノードには自動で Read-only Learner を配置する）。
 * **Data Shard（$N$ グループ）：** 各シャードが独立した Adjudicator、Raft ログ、State Machine、KV Store、Stream Store、Columnar Store を持つ。1 つのテナントの Table、Append-Only Table、Stream は必ず同一の Data Shard に同居する。
 * **テナントからシャードへの写像：**
-  1. **専用ピン留め（Pinned Tenants）：** 明示的に専用シャードへ割り当てたテナント（大口テナントの負荷隔離など）は、その `shard_id` に固定する。
-  2. **仮想バケット（Virtual Buckets）：** ピン留めされていないテナントは、決定論的ハッシュ（`hash(tenant_id) mod 1024`）で 0〜1023 の仮想バケットに写像し、各 Data Shard が重ならない連続区間 `[start, end)` を担当する。
+  1. **専用ピン留め（Pinned Tenants）：** 明示的に専用シャードへ割り当てたテナント `(tenant_type_id, canonical_id)`（大口テナントの負荷隔離など）は、その `shard_id` に固定する。
+  2. **仮想バケット（Virtual Buckets）：** ピン留めされていないテナントは、テナント型の内部 ID と正規形式のテナント ID の組に対する決定論的ハッシュ（`hash(tenant_type_id, canonical_id) mod 1024`）で 0〜1023 の仮想バケットに写像し、各 Data Shard が重ならない連続区間 `[start, end)` を担当する。同じテナント型かつ同じテナント ID のテーブル行と Stream イベントは、すべて同じ仮想バケット（または同じピン留めシャード）に同居する。
 * **単一ノード構成でも同じシャード抽象：** 単一ノード起動時も、1 プロセス内に Meta 領域と複数（既定 8 個）の論理シャードを同居させて動かす。ノード内の複数シャードの WAL 追記は、ノード共有の CommitLog（グループコミット＋単一 `fsync`）に束ねるため、1 台構成でも物理 I/O はシーケンシャル 1 本に保たれる。後からノードを追加すると、シャードのリーダーを分散するだけで即座に書き込みが水平スケールする。
 
 ## 耐えられる障害
@@ -58,7 +58,7 @@ osmia \
   * DDL トランザクションと全テナント横断の DML ジョブの登録（どちらも `ExecuteTx` 専用）、およびクラスタ制御・Consumer と Schedule の一時停止・DDL ジョブと全テナント横断の DML ジョブの制御の `Control` 文は、Meta Raft のリーダーへ転送する（単一テナントおよび非テナントの DML ジョブの制御は対象シャードへ転送する）。
   * テナント ID を指定したトランザクションと `Query` は、担当 Data Shard へ転送する（書き込みトランザクションはリーダー、読み取り専用 `Query` はサーバーが自動で最適なレプリカへ振り分ける）。
   * テナント ID を指定しないトランザクションは、Shard 0 のリーダーへ転送する。
-  * `Settle` は、不透明な `receipt` に含まれる不変のテナント情報から現行の `ShardMap` で担当シャードのリーダーへ転送する。複数シャードにまたがる複数の操作を 1 回の `Settle` で受けた場合は、シャードごとに並列転送し、一部シャードが応答できない場合も RPC 全体を `UNAVAILABLE` にせず該当する `SettleResult` にエラー理由を返す（[API](api.ja.md#設計方針)）。
+  * `Settle` は、不透明な `receipt` に含まれる不変のテナント情報（テナント型の内部 ID とテナント ID。グローバル Stream では Shard 0）から現行の `ShardMap` で担当シャードのリーダーへ転送する。複数シャードにまたがる複数の操作を 1 回の `Settle` で受けた場合は、シャードごとに並列転送し、一部シャードが応答できない場合も RPC 全体を `UNAVAILABLE` にせず該当する `SettleResult` にエラー理由を返す（[API](api.ja.md#設計方針)）。
   * `CROSS TENANT` の横断 `Query` と複数シャードにまたがる `Consume` は、入口ノードが対象となる Data Shard へ内部リクエストを発行して束ねる（[読み取りの一貫性](#読み取りの一貫性)）。
 * 内部転送の途中でリーダー交代やシャードの移動・分割により転送先から拒否された場合、リクエストが未実行であることが確実であれば、入口ノードが最新の `ShardMap` とリーダー情報を取り直して内部でやり直す。リーダーが不在のとき、または転送先が定まらないときは、クライアントへ `LEADER_UNAVAILABLE` を返す。
 * 入口ノード自身が停止した場合や、ロードバランサの振り分け先が変わった場合は、クライアント（公式 SDK）が接続先へ再接続して自動でやり直す。
@@ -93,8 +93,8 @@ osmia \
 ALTER CLUSTER ADD NODE <式> AT <式>;
 ALTER CLUSTER REMOVE NODE <式>;
 ALTER CLUSTER TRANSFER LEADER OF SHARD <式> TO <式>;
-ALTER CLUSTER PIN TENANT <式>;
-ALTER CLUSTER UNPIN TENANT <式>;
+ALTER CLUSTER PIN TENANT <型名> <式>;
+ALTER CLUSTER UNPIN TENANT <型名> <式>;
 ALTER CLUSTER ADD LEARNER <式> TO SHARD <式>;
 ALTER CLUSTER REMOVE LEARNER <式> FROM SHARD <式>;
 ALTER CLUSTER FINALIZE UPGRADE;
@@ -104,18 +104,18 @@ ALTER CLUSTER FINALIZE UPGRADE;
 osmia cluster add <node-id> <raft-address>
 osmia cluster remove <node-id>
 osmia cluster transfer-leader <shard-id> <node-id>
-osmia cluster pin-tenant <tenant-id>
-osmia cluster unpin-tenant <tenant-id>
+osmia cluster pin-tenant <tenant-type>:<tenant-id>
+osmia cluster unpin-tenant <tenant-type>:<tenant-id>
 osmia cluster add-learner <shard-id> <node-id>
 osmia cluster remove-learner <shard-id> <node-id>
 osmia finalize
 ```
 
-* `<式>` は、ノード ID、アドレス、シャード ID、テナント ID を表す `STRING` の式である。`ALTER CLUSTER ADD NODE`（`osmia cluster add`）のアドレスには、[起動と設定](operations.ja.md#起動と設定)の `--raft-advertise` と同じ規則（ホスト名または未指定でない IP アドレスと、`1`〜`65535` のポート）を適用し、合わない場合はエラー（`INVALID_VALUE`）とする。
+* `PIN TENANT` と `UNPIN TENANT` の `<型名>` は[テナント型](types.ja.md#テナント型)、`<式>` はそのテナント型の式（`NULL` や非正規形式は `INVALID_VALUE`）であり、CLI の `<tenant-type>:<tenant-id>` は最初の `:` で型名（`.` を含まない場合は `public.<型名>`）と ID に分ける。その他の文の `<式>` は、ノード ID、アドレス、シャード ID を表す `STRING` の式である。`ALTER CLUSTER ADD NODE`（`osmia cluster add`）のアドレスには、[起動と設定](operations.ja.md#起動と設定)の `--raft-advertise` と同じ規則（ホスト名または未指定でない IP アドレスと、`1`〜`65535` のポート）を適用し、合わない場合はエラー（`INVALID_VALUE`）とする。
 * これらの文は、`admin` のロールを持つ認証情報だけが実行できる。運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。
 * **シャード移動と自動リバランス：** ノードの追加・削除や負荷の偏りに応じ、Meta Raft が対象シャードの Raft グループへ移動先ノードを Learner として追加し、`InstallSnapshot` で追いつかせてから Voter へ昇格し、必要ならリーダーを移譲したうえで移動元ノードを外す（ただし Shard 0 は稼働中の全ノードにレプリカを保つため、投票レプリカ数を超えるクラスタで稼働中ノードから Shard 0 の Voter を別ノードへ移すときは、移動元ノードを Read-only Learner へ降格して残す）。書き込みと読み取りを止めずに行う。
 * **シャード分割（自動）：** シャードのデータ量や負荷が閾値を超えた場合、対象シャードが担当する仮想バケット区間 `[a, b)` を `[a, m)` と `[m, b)` に 2 分割する。元のチェックポイントから 2 つの新シャードを構築して追いつかせた後、移動元シャードの Raft ログで移行対象区間の新規コミットを永続的に遮断し、その遮断位置まで新シャードを追いつかせたうえで、Meta Raft で `ShardMap` の `epoch` を条件付きで原子的に切り替える（切替の短い間に対象区間へ届いた未実行リクエストは `LEADER_UNAVAILABLE` となり、[クライアントからの接続](#クライアントからの接続)に従って自動でやり直される。[整合性・性能・運用を支える内部設計と周辺部品](architecture.ja.md#整合性性能運用を支える内部設計と周辺部品)）。テナント付き KV キーは `tenant_id` の直前に 2 バイトの `bucket_id` を持つため、切替後に不要になったバケット区間は範囲の削除で回収する（[キーの種類](architecture.ja.md#キーの種類)）。
-* **大口テナントの専用シャード化（`PIN TENANT` / `UNPIN TENANT`）：** `PIN TENANT <tenant-id>` は指定テナントを自動で新しい専用シャードへ切り出して他テナントから物理的に隔離する。`UNPIN TENANT <tenant-id>` は共有の仮想バケットシャードへ戻す。どちらもシャード分割と同じく移動元の永続遮断と追いつきを経て Meta Raft の `ShardMap` `epoch` 切替で所有権を移し、コミット済みトランザクションの消失や二重確定を起こさない（[不変条件](architecture.ja.md#不変条件)の SH-2）。
+* **大口テナントの専用シャード化（`PIN TENANT` / `UNPIN TENANT`）：** `PIN TENANT <型名> <式>` は指定テナント `(type, id)`（KV キー、Stream イベント、Columnar パート、未配送の送信 Outbox と受信重複排除記録、Fence 状態、ジョブ進捗、統計を含む）を自動で新しい専用シャードへ切り出して他テナントから物理的に隔離する。`UNPIN TENANT <型名> <式>` は共有の仮想バケットシャードへ戻す。どちらもシャード分割と同じく移動元の永続遮断と追いつきを経て Meta Raft の `ShardMap` `epoch` 切替で所有権を移し、コミット済みトランザクションや非同期 Outbox イベントの消失・二重確定を起こさない（[不変条件](architecture.ja.md#不変条件)の SH-2、EV-11）。
 * **Read-only Learner 管理（`ADD LEARNER` / `REMOVE LEARNER`）：** 集計クエリ負荷の隔離用に、指定シャードの投票権なしレプリカ（Learner）を任意ノードへ追加・削除する。なお、Shard 0 については投票レプリカ数（3 または 5 台）を超えるすべてのノードに Meta Raft が自動で Read-only Learner を維持するため、稼働中ノードから Shard 0 の Learner を手動で外す `REMOVE LEARNER` は `INVALID_STATE` で拒否する。
 * 1 ノードに配置できるシャード数には上限を設ける（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。上限を超える配置・ピン留め・Learner 追加は `INVALID_STATE` で拒否する。
 * `ALTER CLUSTER FINALIZE UPGRADE` は、新しいディスクフォーマットへ切り替える（[アップグレード](operations.ja.md#アップグレード)）。すべてのノードが新しいバイナリで動いているときだけ成功する。そうでなければ、エラー（`INVALID_STATE`）とする。

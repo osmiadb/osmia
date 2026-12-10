@@ -74,6 +74,12 @@ type serverRun struct {
 	// they wait for it, as when the harness reaps a killed process after the
 	// workers of the load end. Tests set it to fix that order.
 	lateExit bool
+	// script, when it is not nil, gives the requests of the life with the
+	// load in place of the workers of the load: after the setup of the
+	// load, one worker sends them one after the other, and no worker of
+	// the Consumers runs. It gets the load and its planner, which gives
+	// the next markers. Tests set it to aim a run at one path.
+	script func(l txLoad, p *planner) []txOp
 }
 
 // serverLife is one life of a run on a server.
@@ -324,6 +330,11 @@ func newServerLives(run serverRun, dir string) (*serverLives, error) {
 	plan := newTxLoad(run.seed)
 	if len(run.lives) > 0 && run.lives[0].compactLoad {
 		plan = newCrashTxLoad(run.seed)
+	}
+	if run.script != nil {
+		var p *planner
+		plan, p = newTxLoadWithPlanner(run.seed)
+		plan.workers = []txWorker{{entry: EntryGRPC, ops: run.script(plan, p)}}
 	}
 	l := &serverLives{
 		run: run, dir: dir, dataDir: filepath.Join(dir, "data"), plan: plan, rec: &recorder{},
@@ -805,7 +816,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 	if life.cut != cutNone {
 		workers = l.plan.withCuts(l.run.seed, life.cut)
 	}
-	if life.compactLoad {
+	if life.compactLoad || l.run.script != nil {
 		if err := runTxWorkers(ctx, p.addr, 0, workers, l.rec); err != nil {
 			return 0, err
 		}

@@ -1,7 +1,6 @@
 package harness_test
 
 import (
-	"flag"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,9 +9,9 @@ import (
 	"github.com/osmiadb/osmia/test/harness"
 )
 
-var seedFlag = flag.String("seed", "", `the seed: empty uses each test's default (the fixed seeds for the short run, the first fixed seed for runs with a defect switch, and a new seed for the completion run), "new" draws one new seed, and a decimal integer runs that seed`)
+var seedFlag = harness.SeedFlag
 
-const seedNew = "new"
+const seedNew = harness.SeedNew
 
 // keepEnv names the environment variable that holds the directory for the
 // runs that find a violation. Without it, the runs go to the directory
@@ -45,20 +44,6 @@ func resolveShortRunSeeds(flagVal string, newSeed func() harness.Seed) (seeds []
 			return nil, false, err
 		}
 		return []harness.Seed{s}, false, nil
-	}
-}
-
-// resolveDefectSeed returns the seed of a run with a defect switch for
-// flagVal: the first fixed seed by default, a fresh seed for "new", or the
-// parsed decimal seed.
-func resolveDefectSeed(flagVal string, newSeed func() harness.Seed) (harness.Seed, error) {
-	switch flagVal {
-	case "":
-		return harness.FixedSeeds()[0], nil
-	case seedNew:
-		return newSeed(), nil
-	default:
-		return harness.ParseSeed(flagVal)
 	}
 }
 

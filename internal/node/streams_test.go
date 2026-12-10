@@ -52,7 +52,9 @@ func streamNode(t *testing.T, clk clock.Clock, reg *metrics.Registry) *Node {
 }
 
 // changeCatalog commits mutations that change the catalog on Meta, and syncs
-// them to every Data Shard.
+// them to every Data Shard. The sync wakes the pass of the transitions, so
+// changeCatalog returns when every goroutine of the node waits: the pass ran
+// before the test moves the clock.
 func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks []commitrequest.Mark) {
 	t.Helper()
 	v, err := n.meta.machine.Views().View()
@@ -74,6 +76,7 @@ func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks [
 	if err := n.syncer.SyncAllTo(t.Context(), ans.LSN); err != nil {
 		t.Fatalf("sync the catalog: %v", err)
 	}
+	synctest.Wait()
 }
 
 // createStream creates the Stream def with the name name in the namespace

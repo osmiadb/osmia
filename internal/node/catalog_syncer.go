@@ -411,7 +411,13 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		case commitrequest.Committed:
 		}
 		defer sh.adj.Release(ans.LSN)
-		return waitShardAppliedLSN(ctx, sh, ans.LSN)
+		if err := waitShardAppliedLSN(ctx, sh, ans.LSN); err != nil {
+			return err
+		}
+		// The change can add a Consumer, or change where it starts, and
+		// the pass of the transitions backfills it.
+		signal(s.node.transitionWake)
+		return nil
 	}
 }
 
